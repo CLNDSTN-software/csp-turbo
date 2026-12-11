@@ -1050,7 +1050,61 @@ inline bool read_pwstring_seh(const uint8_t* pwstr, wchar_t* out_buf, size_t cap
     }
 }
 
-// Reads SubTool 16B UUID (+0x80) and display name (+0x90) from PWToolVariantData* ([vd + 0x30] -> node).
+// Windows Ink / stylus single-tap deduplication state for padlock clicks.
+struct PadlockClickDedupState {
+    uint64_t last_toggle_ms       = 0ULL;
+    uint64_t last_pointer_down_ms = 0ULL;
+    uint64_t last_pointer_up_ms   = 0ULL;
+};
+
+// Returns true if an icon-down message should toggle the lock state; suppresses Windows Ink
+// synthesized WM_LBUTTONDOWN / WM_LBUTTONDBLCLK duplicates emitted alongside WM_POINTERDOWN
+// as well as immediate (< 80 ms) hardware bounce, while preserving intentional mouse double-clicks.
+inline bool should_toggle_on_icon_down(
+    PadlockClickDedupState& st,
+    UINT                    msg,
+    uint64_t                now_ms,
+    uintptr_t               extra_info
+) noexcept {
+    constexpr uintptr_t kPenSigMask = 0xFFFFFF00ULL;
+    constexpr uintptr_t kPenSigVal  = 0xFF515700ULL; // MI_WP_SIGNATURE (pen/touch synthesized mouse)
+    const bool is_pen_synth_mouse = ((extra_info & kPenSigMask) == kPenSigVal);
+
+    if (msg == 0x0246u /*WM_POINTERDOWN*/) {
+        if (st.last_toggle_ms != 0ULL && now_ms >= st.last_toggle_ms &&
+            (now_ms - st.last_toggle_ms) < 80ULL) {
+            st.last_pointer_down_ms = now_ms;
+            return false;
+        }
+        st.last_pointer_down_ms = now_ms;
+        st.last_toggle_ms       = now_ms;
+        return true;
+    }
+
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+        if (st.last_pointer_down_ms != 0ULL && now_ms >= st.last_pointer_down_ms) {
+            const uint64_t dt_pd = now_ms - st.last_pointer_down_ms;
+            if (dt_pd < 350ULL || (is_pen_synth_mouse && dt_pd < 1000ULL)) {
+                return false;
+            }
+        }
+        if (st.last_pointer_up_ms != 0ULL && now_ms >= st.last_pointer_up_ms) {
+            const uint64_t dt_pu = now_ms - st.last_pointer_up_ms;
+            if (dt_pu < 250ULL || (is_pen_synth_mouse && dt_pu < 800ULL)) {
+                return false;
+            }
+        }
+        if (st.last_toggle_ms != 0ULL && now_ms >= st.last_toggle_ms &&
+            (now_ms - st.last_toggle_ms) < 80ULL) {
+            return false;
+        }
+        st.last_toggle_ms = now_ms;
+        return true;
+    }
+    return false;
+}
+
+// Reads SubTool 16B UUID (+0x80) and display name (+0x90, localized fallback +0x118) from PWToolVariantData* ([vd + 0x30] -> node).
 inline bool read_subtool_identity_from_vdata_seh(
     const void*     vd_ptr,
     SubToolUuidKey& out_uuid,
@@ -1076,7 +1130,11 @@ inline bool read_subtool_identity_from_vdata_seh(
         out_uuid.hi = *reinterpret_cast<const uint64_t*>(node + 0x88);
         ok = out_uuid.valid();
         if (ok && out_name) {
-            read_pwstring_seh(node + 0x90, name_buf, 128u, name_len);
+            if (!read_pwstring_seh(node + 0x90, name_buf, 128u, name_len) || name_len == 0u) {
+                if (*reinterpret_cast<const int32_t*>(node + 0x110) != 0) {
+                    read_pwstring_seh(node + 0x118, name_buf, 128u, name_len);
+                }
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         out_uuid = SubToolUuidKey{};
@@ -1287,7 +1345,9 @@ using NotifyVariantPropFn     = void(__fastcall*)(void* tm, int32_t prop_id, Boo
 
 class BrushSizeLockEngine {
 public:
-    using GetMainToolMgrFn  = void*(__fastcall*)();
+    // CRITICAL x64 ABI: PWToolManager::GetMainToolMgr (0x142B11380) returns boost::shared_ptr<PWToolManager>
+    // BY VALUE via hidden sret pointer in RCX (writes {ptr, ctrl} to *out_tm_sp and returns out_tm_sp).
+    using GetMainToolMgrFn  = BoostSharedPtr*(__fastcall*)(BoostSharedPtr* out_tm_sp);
     using GetActiveVDataFn  = BoostSharedPtr*(__fastcall*)(void* tm, BoostSharedPtr* out_vd, int32_t shift_flag);
     using Void1Fn           = void(__fastcall*)(void*);
     using PWStrCtorFn       = void*(__fastcall*)(void* pwstr, const char* ascii);
@@ -1314,6 +1374,14 @@ public:
     void init(uint8_t* exe_base) noexcept {
         shutting_down_.store(false, std::memory_order_release);
         exe_base_ = exe_base;
+        if (!exe_base_) {
+            // Headless / test isolation: never read or write live data_dir() unless explicitly overridden.
+            state_ini_override_.clear();
+            fn_get_main_tm_   = nullptr;
+            fn_get_active_vd_ = nullptr;
+            fn_notify_prop_   = nullptr;
+            fn_sp_dtor_       = nullptr;
+        }
         cur_hand_ = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649) /* IDC_HAND */);
         if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll")) {
             fn_alpha_blend_ = reinterpret_cast<GdiAlphaBlendFn>(GetProcAddress(gdi, "GdiAlphaBlend"));
@@ -1321,9 +1389,11 @@ public:
         if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
             fn_get_dpi_for_win_ = reinterpret_cast<GetDpiForWinFn>(GetProcAddress(u32, "GetDpiForWindow"));
         }
-        rebind_symbols();
-        load_locks_from_ini();
-        refresh_active_tool_state();
+        if (exe_base_) {
+            rebind_symbols();
+            load_locks_from_ini();
+            refresh_active_tool_state();
+        }
     }
 
     void rebind_symbols() noexcept {
@@ -1363,6 +1433,32 @@ public:
 
     void bind_raw_set_class_long_ptr(RawSetClassLongFn fn) noexcept {
         fn_raw_set_class_long_ = fn;
+    }
+
+    // Test-only hooks so unit tests can directly exercise the real x64 sret GetMainToolMgr ABI,
+    // GetActiveVData, SharedPtr::Dtor, and %TEMP%-isolated INI persistence without touching live state.
+    void bind_tool_apis_for_test(
+        GetMainToolMgrFn fn_get_main_tm,
+        GetActiveVDataFn fn_get_active_vd,
+        Void1Fn          fn_sp_dtor
+    ) noexcept {
+        fn_get_main_tm_   = fn_get_main_tm;
+        fn_get_active_vd_ = fn_get_active_vd;
+        fn_sp_dtor_       = fn_sp_dtor;
+    }
+
+    void set_state_ini_path_for_test(const std::wstring& path) {
+        state_ini_override_ = path;
+    }
+
+    void reload_locks_for_test() noexcept {
+        store_.clear_all();
+        load_locks_from_ini();
+        refresh_active_tool_state();
+    }
+
+    void refresh_active_tool_state_for_test() noexcept {
+        refresh_active_tool_state();
     }
 
     // Queried by BOTH iat_SetClassLongPtrW(GCLP_HCURSOR) and iat_SetCursor so CSP never resets
@@ -1412,7 +1508,14 @@ public:
         BoostSharedPtr owned_vd{};
         const void* vd_ptr = resolve_target_vdata(tm, shift_flag, owned_vd);
         brush_lock_util::SubToolUuidKey uuid{};
-        if (vd_ptr && brush_lock_util::read_subtool_identity_from_vdata_seh(vd_ptr, uuid, nullptr) &&
+        bool have_uuid = vd_ptr &&
+            brush_lock_util::read_subtool_identity_from_vdata_seh(vd_ptr, uuid, nullptr);
+        if (!have_uuid && tm && vd_ptr && is_common_vdata_seh(tm, vd_ptr)) {
+            if (const void* cur_vd = read_cur_vdata_nonowning_seh(tm)) {
+                have_uuid = brush_lock_util::read_subtool_identity_from_vdata_seh(cur_vd, uuid, nullptr);
+            }
+        }
+        if (have_uuid &&
             brush_lock_util::should_block_size_mutation(true, false, prop_id, uuid, store_)) {
             stat_blocked_resizes_.fetch_add(1ULL, std::memory_order_relaxed);
             trigger_blocked_pulse();
@@ -1462,8 +1565,18 @@ public:
         }
 
         brush_lock_util::SubToolUuidKey uuid{};
-        if (vd_byval->ptr &&
-            brush_lock_util::read_subtool_identity_from_vdata_seh(vd_byval->ptr, uuid, nullptr) &&
+        bool have_uuid = vd_byval->ptr &&
+            brush_lock_util::read_subtool_identity_from_vdata_seh(vd_byval->ptr, uuid, nullptr);
+        // If CSP targets the shared common variant ([vm + 0xB0], which has no subtool node at +0x30),
+        // check the active subtool's lock state so common-brush-size tools cannot bypass the lock.
+        if (!have_uuid && tm && vd_byval->ptr && is_common_vdata_seh(tm, vd_byval->ptr)) {
+            BoostSharedPtr active_vd{};
+            if (const void* avd = resolve_target_vdata(tm, 0, active_vd)) {
+                have_uuid = brush_lock_util::read_subtool_identity_from_vdata_seh(avd, uuid, nullptr);
+            }
+            release_sp_seh(active_vd);
+        }
+        if (have_uuid &&
             brush_lock_util::should_block_size_mutation(true, false, prop_id, uuid, store_)) {
             NotifyVariantPropFn notify_fn = orig_notify ? orig_notify : fn_notify_prop_;
             // Safety invariant: vd_byval is passed BY VALUE; never swallow unless we can destroy it cleanly!
@@ -1517,8 +1630,16 @@ public:
             // PWBrushSizeChange::MouseDrag passes shift_flag = 1 to SetParamSLength
             const void* vd_ptr = resolve_target_vdata(tm, 1, owned_vd);
             brush_lock_util::SubToolUuidKey uuid{};
-            const bool blocked = vd_ptr &&
-                brush_lock_util::read_subtool_identity_from_vdata_seh(vd_ptr, uuid, nullptr) &&
+            bool have_uuid = vd_ptr &&
+                brush_lock_util::read_subtool_identity_from_vdata_seh(vd_ptr, uuid, nullptr);
+            if (!have_uuid && tm) {
+                BoostSharedPtr alt_vd{};
+                if (const void* avd = resolve_target_vdata(tm, 0, alt_vd)) {
+                    have_uuid = brush_lock_util::read_subtool_identity_from_vdata_seh(avd, uuid, nullptr);
+                }
+                release_sp_seh(alt_vd);
+            }
+            const bool blocked = have_uuid &&
                 brush_lock_util::should_block_size_mutation(true, false, prop_id, uuid, store_);
             release_sp_seh(owned_vd);
             if (blocked) {
@@ -1560,6 +1681,7 @@ public:
         if (!active) {
             clear_hover_and_tooltip();
             icon_click_consumed_ = false;
+            click_dedup_ = {};
             pulse_start_ms_.store(0ULL, std::memory_order_relaxed);
 
             const HWND host = host_hwnd_.load(std::memory_order_acquire);
@@ -1810,6 +1932,9 @@ public:
 
         // Consume matching mouse/pointer up immediately if we consumed the padlock click-down!
         if (is_up && icon_click_consumed_) {
+            if (m == 0x0247u /*WM_POINTERUP*/) {
+                click_dedup_.last_pointer_up_ms = GetTickCount64();
+            }
             icon_click_consumed_ = false;
             palette_rect_valid_.store(false, std::memory_order_release);
             last_geom_scan_ms_ = 0ULL;
@@ -1897,14 +2022,17 @@ public:
             }
             if (is_down) {
                 const uint64_t now_t = GetTickCount64();
+                const uintptr_t extra = static_cast<uintptr_t>(GetMessageExtraInfo());
                 icon_click_consumed_ = true;
-                if (m != WM_LBUTTONDOWN || (now_t - last_icon_toggle_ms_) >= 40ULL) {
-                    last_icon_toggle_ms_ = now_t;
+                if (brush_lock_util::should_toggle_on_icon_down(click_dedup_, m, now_t, extra)) {
                     toggle_active_tool_lock(sounds_enabled);
                 }
                 return true;
             }
             if (is_up) {
+                if (m == 0x0247u /*WM_POINTERUP*/) {
+                    click_dedup_.last_pointer_up_ms = GetTickCount64();
+                }
                 icon_click_consumed_ = false;
                 return true;
             }
@@ -1938,6 +2066,8 @@ public:
             return;
         }
         clear_hover_and_tooltip();
+        icon_click_consumed_ = false;
+        click_dedup_ = {};
         destroy_tooltip_window();
         release_icon_cache();
         invalidate_icon_rect();
@@ -1959,7 +2089,13 @@ private:
     static inline thread_local int  t_bypass_depth_   = 0;
     static inline thread_local bool t_in_lock_notify_ = false;
 
-    static std::wstring state_ini_path() {
+    std::wstring state_ini_path() const {
+        if (!state_ini_override_.empty()) {
+            return state_ini_override_;
+        }
+        if (!exe_base_) {
+            return {};
+        }
         std::wstring p(paths::data_dir());
         if (!p.empty() && p.back() != L'\\') p.push_back(L'\\');
         p.append(L"csp_turbo_brush_size_lock.ini");
@@ -1969,6 +2105,7 @@ private:
     void load_locks_from_ini() noexcept {
         try {
             const std::wstring ini = state_ini_path();
+            if (ini.empty()) return;
             HANDLE h = CreateFileW(ini.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (h == INVALID_HANDLE_VALUE) return;
@@ -1991,6 +2128,7 @@ private:
     void save_locks_to_ini() const noexcept {
         try {
             const std::wstring ini = state_ini_path();
+            if (ini.empty()) return;
             const std::wstring tmp = ini + L".tmp";
             const std::string body = store_.serialize_locks_utf8();
             HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -2009,13 +2147,78 @@ private:
     }
 
     void release_sp_seh(BoostSharedPtr& sp) const noexcept {
-        if ((sp.ptr || sp.ctrl) && fn_sp_dtor_) {
-            __try {
-                fn_sp_dtor_(&sp);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (sp.ptr || sp.ctrl) {
+            if (fn_sp_dtor_) {
+                __try {
+                    fn_sp_dtor_(&sp);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            } else if (sp.ctrl && reinterpret_cast<uintptr_t>(sp.ctrl) >= 0x10000ULL) {
+                // Exact fallback matching CSP's boost::detail::sp_counted_base release
+                // (use_count @ +0x08, weak_count @ +0x0C, dispose = vt[1], destroy = vt[2]).
+                uint8_t* pn = sp.ctrl;
+                __try {
+                    if (_InterlockedDecrement(reinterpret_cast<volatile long*>(pn + 0x08)) == 0) {
+                        using VFn = void(__fastcall*)(void*);
+                        void** vt = *reinterpret_cast<void***>(pn);
+                        if (vt && reinterpret_cast<uintptr_t>(vt) >= 0x10000ULL && vt[1]) {
+                            reinterpret_cast<VFn>(vt[1])(pn);
+                        }
+                        if (_InterlockedDecrement(reinterpret_cast<volatile long*>(pn + 0x0C)) == 0) {
+                            if (vt && reinterpret_cast<uintptr_t>(vt) >= 0x10000ULL && vt[2]) {
+                                reinterpret_cast<VFn>(vt[2])(pn);
+                            }
+                        }
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
             }
         }
         sp = BoostSharedPtr{};
+    }
+
+    bool acquire_main_tool_mgr_seh(BoostSharedPtr& out_tm_sp) const noexcept {
+        out_tm_sp = BoostSharedPtr{};
+        if (!fn_get_main_tm_) return false;
+        bool ok = false;
+        __try {
+            fn_get_main_tm_(&out_tm_sp);
+            ok = (out_tm_sp.ptr != nullptr && reinterpret_cast<uintptr_t>(out_tm_sp.ptr) >= 0x10000ULL);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_tm_sp = BoostSharedPtr{};
+            return false;
+        }
+        if (!ok) {
+            release_sp_seh(out_tm_sp);
+        }
+        return ok;
+    }
+
+    static const void* read_cur_vdata_nonowning_seh(void* tm) noexcept {
+        if (!tm || reinterpret_cast<uintptr_t>(tm) < 0x10000ULL) return nullptr;
+        __try {
+            const auto* vm = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(tm) + 0x40);
+            if (vm && reinterpret_cast<uintptr_t>(vm) >= 0x10000ULL) {
+                const void* cur_vd = *reinterpret_cast<const void* const*>(vm + 0xC0);
+                if (cur_vd && reinterpret_cast<uintptr_t>(cur_vd) >= 0x10000ULL) {
+                    return cur_vd;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        return nullptr;
+    }
+
+    static bool is_common_vdata_seh(void* tm, const void* vd_ptr) noexcept {
+        if (!tm || !vd_ptr || reinterpret_cast<uintptr_t>(tm) < 0x10000ULL) return false;
+        __try {
+            const auto* vm = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(tm) + 0x40);
+            if (!vm || reinterpret_cast<uintptr_t>(vm) < 0x10000ULL) return false;
+            const void* com_vd = *reinterpret_cast<const void* const*>(vm + 0xB0);
+            return com_vd != nullptr && com_vd == vd_ptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
     }
 
     const void* resolve_target_vdata(void* tm, int32_t shift_flag, BoostSharedPtr& out_owned_sp) const noexcept {
@@ -2032,17 +2235,7 @@ private:
             }
         }
         // Fallback: read [tm + 0x40] -> [+0xC0] (current PWToolVariantData*, non-owning)
-        __try {
-            const auto* vm = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(tm) + 0x40);
-            if (vm && reinterpret_cast<uintptr_t>(vm) >= 0x10000ULL) {
-                const void* cur_vd = *reinterpret_cast<const void* const*>(vm + 0xC0);
-                if (cur_vd && reinterpret_cast<uintptr_t>(cur_vd) >= 0x10000ULL) {
-                    return cur_vd;
-                }
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
-        return nullptr;
+        return read_cur_vdata_nonowning_seh(tm);
     }
 
     static bool read_drag_context_seh(void* self, void* ctx, int32_t& out_prop_id, void*& out_tm) noexcept {
@@ -2069,37 +2262,42 @@ private:
         out_name.clear();
         out_size = 0.0;
         out_unit = 0;
-        if (!fn_get_main_tm_) return false;
-        void* tm = nullptr;
-        __try {
-            tm = fn_get_main_tm_();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            tm = nullptr;
-        }
-        if (!tm || reinterpret_cast<uintptr_t>(tm) < 0x10000ULL) return false;
+
+        BoostSharedPtr tm_sp{};
+        if (!acquire_main_tool_mgr_seh(tm_sp)) return false;
+        void* const tm = tm_sp.ptr;
 
         BoostSharedPtr owned_vd{};
         const void* vd = resolve_target_vdata(tm, 0, owned_vd);
         bool ok = false;
         if (vd) {
             ok = brush_lock_util::read_subtool_identity_from_vdata_seh(vd, out_uuid, &out_name);
-            if (ok) {
-                if (!brush_lock_util::read_brush_size_from_vdata_seh(vd, out_size, out_unit)) {
-                    // Check common vdata fallback ([vm + 0xB0]) if brush size is stored on common variant
-                    __try {
-                        const auto* vm = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(tm) + 0x40);
-                        if (vm && reinterpret_cast<uintptr_t>(vm) >= 0x10000ULL) {
-                            const void* com_vd = *reinterpret_cast<const void* const*>(vm + 0xB0);
-                            if (com_vd) {
-                                brush_lock_util::read_brush_size_from_vdata_seh(com_vd, out_size, out_unit);
-                            }
+        }
+        if (!ok) {
+            if (const void* cur_vd = read_cur_vdata_nonowning_seh(tm)) {
+                if (cur_vd != vd) {
+                    vd = cur_vd;
+                    ok = brush_lock_util::read_subtool_identity_from_vdata_seh(vd, out_uuid, &out_name);
+                }
+            }
+        }
+        if (ok && vd) {
+            if (!brush_lock_util::read_brush_size_from_vdata_seh(vd, out_size, out_unit)) {
+                // Check common vdata fallback ([vm + 0xB0]) if brush size is stored on common variant
+                __try {
+                    const auto* vm = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(tm) + 0x40);
+                    if (vm && reinterpret_cast<uintptr_t>(vm) >= 0x10000ULL) {
+                        const void* com_vd = *reinterpret_cast<const void* const*>(vm + 0xB0);
+                        if (com_vd) {
+                            brush_lock_util::read_brush_size_from_vdata_seh(com_vd, out_size, out_unit);
                         }
-                    } __except (EXCEPTION_EXECUTE_HANDLER) {
                     }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
                 }
             }
         }
         release_sp_seh(owned_vd);
+        release_sp_seh(tm_sp);
         return ok;
     }
 
@@ -2986,8 +3184,9 @@ private:
 
     std::atomic<bool>     icon_hovered_{false};
     bool                  icon_click_consumed_  = false;
-    uint64_t              last_icon_toggle_ms_  = 0ULL;
+    brush_lock_util::PadlockClickDedupState click_dedup_{};
     uint64_t              last_boot_probe_ms_   = 0ULL;
+    std::wstring          state_ini_override_{};
     uint64_t              hover_enter_ms_       = 0ULL;
     std::atomic<uint64_t> pulse_start_ms_{0ULL};
     std::atomic<uint64_t> last_pulse_inv_ms_{0ULL};

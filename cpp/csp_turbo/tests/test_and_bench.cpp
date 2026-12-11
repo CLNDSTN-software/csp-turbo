@@ -12349,6 +12349,135 @@ static int run_brush_size_lock_tests() {
         eng.shutdown(false);
     }
 
+    // 4. Regression test (Issue #2): real x64 sret GetMainToolMgr ABI, refcount balance,
+    //    common-vdata SetParamSLengthOnVData blocking, Windows Ink double-toggle dedup, %TEMP% INI
+    {
+        struct MockCtrl { void* vt = nullptr; int32_t use = 10; int32_t weak = 1; };
+        struct alignas(16) MockNode { uint8_t raw[0x160]{}; };
+        struct alignas(16) MockVd   { uint8_t raw[0x60]{}; };
+        struct alignas(16) MockVm   { uint8_t raw[0xE0]{}; };
+        struct alignas(16) MockTm   { uint8_t raw[0x60]{}; };
+
+        static MockTm*   s_tm      = nullptr;
+        static MockCtrl* s_tm_ctrl = nullptr;
+        static MockVd*   s_vd      = nullptr;
+        static MockCtrl* s_vd_ctrl = nullptr;
+        static int       s_set_n = 0, s_vd_n = 0, s_not_n = 0;
+
+        auto mock_get_tm = +[](BoostSharedPtr* out_sp) -> BoostSharedPtr* {
+            out_sp->ptr  = s_tm;
+            out_sp->ctrl = reinterpret_cast<uint8_t*>(s_tm_ctrl);
+            if (s_tm_ctrl) ++s_tm_ctrl->use;
+            return out_sp;
+        };
+        auto mock_get_vd = +[](void* tm_arg, BoostSharedPtr* out_vd, int32_t) -> BoostSharedPtr* {
+            if (tm_arg == s_tm && s_vd) {
+                out_vd->ptr  = s_vd;
+                out_vd->ctrl = reinterpret_cast<uint8_t*>(s_vd_ctrl);
+                if (s_vd_ctrl) ++s_vd_ctrl->use;
+            } else {
+                out_vd->ptr = nullptr;
+                out_vd->ctrl = nullptr;
+            }
+            return out_vd;
+        };
+        auto mock_dtor = +[](void* p) {
+            auto* sp = reinterpret_cast<BoostSharedPtr*>(p);
+            if (sp && sp->ctrl) {
+                --reinterpret_cast<MockCtrl*>(sp->ctrl)->use;
+                sp->ptr = nullptr;
+                sp->ctrl = nullptr;
+            }
+        };
+        auto fn_set    = +[](void*, int32_t, int32_t, const void*) { ++s_set_n; };
+        auto fn_set_vd = +[](void*, int32_t, BoostSharedPtr* vd, const void*) {
+            ++s_vd_n;
+            if (vd && vd->ctrl) --reinterpret_cast<MockCtrl*>(vd->ctrl)->use;
+        };
+        auto fn_notify = +[](void*, int32_t, BoostSharedPtr* vd) {
+            ++s_not_n;
+            if (vd && vd->ctrl) --reinterpret_cast<MockCtrl*>(vd->ctrl)->use;
+        };
+
+        SubToolUuidKey u_pen{}, u_era{};
+        parse_uuid_hex("C430AA9DC9FE40AB8C3EC21BEB441CFC", 32, u_pen);
+        parse_uuid_hex("11112222333344445555666677778888", 32, u_era);
+        MockCtrl node_ctrl{ nullptr, 5, 1 }, tm_ctrl{ nullptr, 10, 1 }, vd_ctrl{ nullptr, 20, 1 };
+        MockNode n_pen{}, n_era{};
+        *reinterpret_cast<uint64_t*>(n_pen.raw + 0x80) = u_pen.lo;
+        *reinterpret_cast<uint64_t*>(n_pen.raw + 0x88) = u_pen.hi;
+        *reinterpret_cast<uint64_t*>(n_era.raw + 0x80) = u_era.lo;
+        *reinterpret_cast<uint64_t*>(n_era.raw + 0x88) = u_era.hi;
+
+        MockVd vd_pen{}, vd_era{}, vd_common{};
+        *reinterpret_cast<void**>(vd_pen.raw + 0x30) = &n_pen;
+        *reinterpret_cast<void**>(vd_pen.raw + 0x38) = &node_ctrl;
+        *reinterpret_cast<void**>(vd_era.raw + 0x30) = &n_era;
+        *reinterpret_cast<void**>(vd_era.raw + 0x38) = &node_ctrl;
+
+        MockVm vm{};
+        *reinterpret_cast<void**>(vm.raw + 0xB0) = &vd_common;
+        *reinterpret_cast<void**>(vm.raw + 0xC0) = &vd_pen;
+        MockTm tm{};
+        *reinterpret_cast<void**>(tm.raw + 0x40) = &vm;
+
+        s_tm = &tm; s_tm_ctrl = &tm_ctrl; s_vd = &vd_pen; s_vd_ctrl = &vd_ctrl;
+        s_set_n = s_vd_n = s_not_n = 0;
+
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_bsl_issue2_test.ini";
+        DeleteFileW(tmp_ini.c_str());
+
+        BrushSizeLockEngine eng;
+        eng.init(nullptr);
+        eng.bind_tool_apis_for_test(mock_get_tm, mock_get_vd, mock_dtor);
+        eng.set_state_ini_path_for_test(tmp_ini);
+
+        chk(eng.toggle_active_tool_lock(false) && eng.is_active_tool_locked(), "sret toggle_active_tool_lock locks active tool");
+        chk(tm_ctrl.use == 10 && vd_ctrl.use == 20, "sret toggle_active_tool_lock leaks 0 refcounts");
+
+        // Common-vdata SetParamSLengthOnVData while Pen is locked must block & consume vd_byval
+        double sl[2] = { 32.0, 0.0 };
+        MockCtrl com_ctrl{ nullptr, 4, 1 };
+        BoostSharedPtr com_sp{ &vd_common, reinterpret_cast<uint8_t*>(&com_ctrl) };
+        eng.on_set_param_slength_on_vdata(fn_set_vd, fn_notify, &tm, 0x03E8, &com_sp, sl, true);
+        chk(s_vd_n == 0 && s_not_n == 1 && com_ctrl.use == 3 && vd_ctrl.use == 20, "common_vdata blocked when active tool locked");
+
+        // Switch to unlocked Eraser -> refresh flips active_locked_ = false -> common_vdata passes through
+        *reinterpret_cast<void**>(vm.raw + 0xC0) = &vd_era;
+        s_vd = &vd_era;
+        eng.refresh_active_tool_state_for_test();
+        chk(!eng.is_active_tool_locked() && tm_ctrl.use == 10 && vd_ctrl.use == 20, "switch to unlocked tool refreshes cleanly");
+        com_ctrl.use = 4;
+        com_sp = BoostSharedPtr{ &vd_common, reinterpret_cast<uint8_t*>(&com_ctrl) };
+        eng.on_set_param_slength_on_vdata(fn_set_vd, fn_notify, &tm, 0x03E8, &com_sp, sl, true);
+        chk(s_vd_n == 1 && com_ctrl.use == 3, "common_vdata allowed when active tool unlocked");
+
+        // Switch back to Pen -> unlock via toggle_active_tool_lock() -> resize passes through
+        *reinterpret_cast<void**>(vm.raw + 0xC0) = &vd_pen;
+        s_vd = &vd_pen;
+        eng.refresh_active_tool_state_for_test();
+        chk(eng.is_active_tool_locked() && !eng.toggle_active_tool_lock(false) && !eng.is_active_tool_locked(), "sret toggle unlocks");
+        eng.on_set_param_slength(fn_set, fn_notify, &tm, 0x03E8, 0, sl, true);
+        chk(s_set_n == 1 && tm_ctrl.use == 10 && vd_ctrl.use == 20, "unlocked resize passes with 0 leaks");
+
+        // Windows Ink / stylus single-tap dedup
+        PadlockClickDedupState dd{};
+        chk(should_toggle_on_icon_down(dd, 0x0246u, 1000ULL, 0ULL), "WM_POINTERDOWN toggles");
+        dd.last_pointer_up_ms = 1040ULL;
+        chk(!should_toggle_on_icon_down(dd, WM_LBUTTONDOWN, 1120ULL, 0xFF515701ULL), "synthesized pen LBUTTONDOWN suppressed");
+        chk(!should_toggle_on_icon_down(dd, WM_LBUTTONDBLCLK, 1200ULL, 0xFF515701ULL), "synthesized pen DBLCLK suppressed");
+        chk(should_toggle_on_icon_down(dd, 0x0246u, 1400ULL, 0ULL), "second intentional pen tap toggles");
+        PadlockClickDedupState dm{};
+        chk(should_toggle_on_icon_down(dm, WM_LBUTTONDOWN, 2000ULL, 0ULL), "mouse click 1 toggles");
+        chk(should_toggle_on_icon_down(dm, WM_LBUTTONDBLCLK, 2180ULL, 0ULL), "mouse double-click toggles");
+
+        eng.shutdown(false);
+        DeleteFileW(tmp_ini.c_str());
+    }
+
+
     if (fails == 0) {
         std::printf("  [PASS] Per-Tool Brush Size Lock tests (store/INI/hooks/byval/drag)   (ALL PASSED)\n");
     }
