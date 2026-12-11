@@ -7506,6 +7506,7 @@ static void __fastcall detour_canvas_model_dtor(void* canvas_model) {
     void* expected = canvas_model;
     g_last_canvas_model.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     g_redo_recovery.on_canvas_dtor(canvas_model);
+    if (g_p_file_history) g_p_file_history->on_canvas_model_destroyed(canvas_model);
     g_orig_canvas_model_dtor(canvas_model);
 }
 
@@ -9619,6 +9620,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             const bool tex_cached = p.all_surround ||
                 g_d3d11_presenter.has_cached_canvas_tex(p.src_lvl0_off, p.lvl0_w, p.lvl0_h, cur_gen, vis_rc);
             if (want_bypass && p.active && (p.all_surround || (csp_vis_clean && tex_cached))) {
+                if (g_p_file_history) g_p_file_history->on_canvas_view_painted(self, canvas_dc, cur_gen);
                 capture_smart_fill_viewport_transform_seh(self, canvas_dc);
                 release_boost_sp_ctrl_exact(lvl_ctrl);
                 tl_gpu_vp = p;
@@ -9645,6 +9647,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             mark_cpu_canvas_paint_coverage_seh(canvas_dc, dirty_cli_rect);
 
             const uint64_t post_gen = g_canvas_content_gen.load(std::memory_order_acquire);
+            if (g_p_file_history) g_p_file_history->on_canvas_view_painted(self, canvas_dc, post_gen);
             if (live_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill) {
                 capture_smart_fill_viewport_transform_seh(self, canvas_dc);
             }
@@ -9667,6 +9670,9 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
     }
     g_orig_canvas_view_paint(self, canvas_dc, dirty_cli_rect);
     if (is_ui) {
+        if (g_p_file_history) {
+            g_p_file_history->on_canvas_view_painted(self, canvas_dc, g_canvas_content_gen.load(std::memory_order_acquire));
+        }
         if (live_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill &&
             (g_smart_fill.has_active_session() || !timeline_3d_state().is_active_brush_stroke(400ULL))) {
             capture_smart_fill_viewport_transform_seh(self, canvas_dc);
