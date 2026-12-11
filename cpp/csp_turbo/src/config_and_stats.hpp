@@ -283,6 +283,8 @@ struct TurboConfigExt {
     // v3.8.5 Shift-Line Pressure min/max bounds (1..100%)
     uint32_t shift_line_min_pressure_pct    = 1u;   // 1..100 (default 1% = 0.01)
     uint32_t shift_line_max_pressure_pct    = 100u; // 1..100 (default 100% = 1.00)
+    // v1.0.1 Smart Fill interactive leak detection max open-gap width (16..512 px, default 120 px)
+    uint32_t smart_fill_max_gap_px          = 120u;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -990,6 +992,8 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         ext.shift_line_min_pressure_pct = ext.shift_line_max_pressure_pct;
         ext.shift_line_max_pressure_pct = tmp;
     }
+    ext.smart_fill_max_gap_px          = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"smart_fill_max_gap_px", 120, ini_path), 16, 512));
     ext.exp_brush_size_lock            = GetPrivateProfileIntW(L"csp_turbo", L"exp_brush_size_lock", 1, ini_path) != 0;
     {
         wchar_t bsl_hk_buf[40]{};
@@ -1162,6 +1166,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_bool("exp_shift_line_pressure",             ext->exp_shift_line_pressure);
         add_u32 ("shift_line_min_pressure_pct",         ext->shift_line_min_pressure_pct);
         add_u32 ("shift_line_max_pressure_pct",         ext->shift_line_max_pressure_pct);
+        add_u32 ("smart_fill_max_gap_px",               ext->smart_fill_max_gap_px == 0u ? 120u : std::clamp<uint32_t>(ext->smart_fill_max_gap_px, 16u, 512u));
         add_bool("exp_brush_size_lock",                 ext->exp_brush_size_lock);
         add_wstr("brush_size_lock_hotkey",              ext->brush_size_lock_hotkey);
         add_bool("exp_vertical_panel_dock",             ext->exp_vertical_panel_dock);

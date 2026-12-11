@@ -5495,7 +5495,7 @@ static void __fastcall detour_screen_blit(
             if (!skip_gdi_overlays) {
                 const bool ovr_live = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
                 if ((canvas || tracked_canvas_hwnd) && hdc) {
-                    if (ovr_live) g_smart_fill.draw_overlay(hdc, hwnd);
+                    if (ovr_live && (large_canvas || tracked_canvas_hwnd)) g_smart_fill.draw_overlay(hdc, hwnd);
                     g_playback_scrub.draw_hud_pill(hdc, hwnd, g_cfg, g_cfg_ext);
                     if (ovr_live) g_redo_recovery.draw_hud_pill(hdc, hwnd, g_cfg_ext);
                 }
@@ -9506,6 +9506,7 @@ static void capture_smart_fill_viewport_transform_seh(void* self, void* canvas_d
     using ComputeViewRectFn  = int32_t*(__fastcall*)(void* self, int32_t* out_rc4, void* canvas_dc, const int32_t* cli_rc4);
     using ViewToClientRectFn = int32_t*(__fastcall*)(void* self, int32_t* out_rc4, void* canvas_dc, const int32_t* view_rc4);
     using GetDcOriginFn      = void*(__fastcall*)(void* dst_dc, int32_t* out_pt2);
+    using GetDpiScaleFn      = double(__fastcall*)(void* dst_dc);
     static ComputeViewRectFn  fn_comp_vr = nullptr;
     static ViewToClientRectFn fn_v2c_rc  = nullptr;
     if (!fn_comp_vr) {
@@ -9518,6 +9519,10 @@ static void capture_smart_fill_viewport_transform_seh(void* self, void* canvas_d
         const auto* dc = reinterpret_cast<const uint8_t*>(canvas_dc);
         void* dst_dc   = *reinterpret_cast<void* const*>(dc);
         if (!dst_dc) return;
+        // Require main window backing offscreen so floating Sub Views / secondary views never hijack viewport_xf_!
+        void* const win_off    = g_last_window_backing_off.load(std::memory_order_acquire);
+        void* const dc_tgt_off = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(dst_dc) + 0x128);
+        if (win_off && dc_tgt_off && dc_tgt_off != win_off) return;
         const int32_t* wrc = reinterpret_cast<const int32_t*>(dc + 8);
         if ((wrc[2] - wrc[0]) < 400 || (wrc[3] - wrc[1]) < 300) return; // Main canvas only (skip Navigator)
         const int32_t mip_lvl = *reinterpret_cast<const int32_t*>(r + 0x90);
@@ -9525,29 +9530,46 @@ static void capture_smart_fill_viewport_transform_seh(void* self, void* canvas_d
         void** vtbl = *reinterpret_cast<void***>(dst_dc);
         int32_t dc_org[2]{ 0, 0 };
         reinterpret_cast<GetDcOriginFn>(vtbl[0x10 / 8])(dst_dc, dc_org);
+        const double dpi = reinterpret_cast<GetDpiScaleFn>(vtbl[0x28 / 8])(dst_dc);
+        if (!std::isfinite(dpi) || dpi < 0.5 || dpi > 4.5) return;
 
         int32_t view_rc[4]{};
         fn_comp_vr(self, view_rc, canvas_dc, wrc);
         if (view_rc[2] <= view_rc[0] || view_rc[3] <= view_rc[1]) return;
         int32_t dst_cli_rc[4]{};
         fn_v2c_rc(self, dst_cli_rc, canvas_dc, view_rc);
-        if ((dst_cli_rc[2] - dst_cli_rc[0]) != (view_rc[2] - view_rc[0]) ||
-            (dst_cli_rc[3] - dst_cli_rc[1]) != (view_rc[3] - view_rc[1])) {
+        const double cli_w = static_cast<double>(dst_cli_rc[2] - dst_cli_rc[0]);
+        const double cli_h = static_cast<double>(dst_cli_rc[3] - dst_cli_rc[1]);
+        const double vw    = static_cast<double>(view_rc[2] - view_rc[0]);
+        const double vh    = static_cast<double>(view_rc[3] - view_rc[1]);
+        if (cli_w <= 0.0 || cli_h <= 0.0 ||
+            std::fabs(cli_w * dpi - vw) > 4.0 || std::fabs(cli_h * dpi - vh) > 4.0) {
             return;
         }
 
         CanvasViewportTransform xf{};
-        xf.valid      = true;
-        xf.origin_x   = (dst_cli_rc[0] - view_rc[0]) + dc_org[0];
-        xf.origin_y   = (dst_cli_rc[1] - view_rc[1]) + dc_org[1];
-        xf.clip_x0    = wrc[0] + dc_org[0];
-        xf.clip_y0    = wrc[1] + dc_org[1];
-        xf.clip_x1    = wrc[2] + dc_org[0];
-        xf.clip_y1    = wrc[3] + dc_org[1];
+        xf.valid          = true;
+        xf.dpi_scale      = dpi;
+        if (std::fabs(dpi - 1.0) <= 1e-4) {
+            xf.origin_x    = (dst_cli_rc[0] - view_rc[0]) + dc_org[0];
+            xf.origin_y    = (dst_cli_rc[1] - view_rc[1]) + dc_org[1];
+            xf.view_bias_x = 0.0;
+            xf.view_bias_y = 0.0;
+        } else {
+            xf.origin_x    = dst_cli_rc[0] + dc_org[0];
+            xf.origin_y    = dst_cli_rc[1] + dc_org[1];
+            xf.view_bias_x = static_cast<double>(view_rc[0]);
+            xf.view_bias_y = static_cast<double>(view_rc[1]);
+        }
+        xf.clip_x0        = wrc[0] + dc_org[0];
+        xf.clip_y0        = wrc[1] + dc_org[1];
+        xf.clip_x1        = wrc[2] + dc_org[0];
+        xf.clip_y1        = wrc[3] + dc_org[1];
         std::memcpy(xf.matrix6, r + 0xC8, sizeof(xf.matrix6));
-        xf.mip_scale  = static_cast<double>(1 << mip_lvl);
-        xf.zoom_scale = *reinterpret_cast<const double*>(r + 0x100);
-        xf.stamp_ms   = GetTickCount64();
+        xf.mip_scale      = static_cast<double>(1 << mip_lvl);
+        xf.zoom_scale     = *reinterpret_cast<const double*>(r + 0x100);
+        xf.half_px_center = *reinterpret_cast<const int32_t*>(r + 0x1374);
+        xf.stamp_ms       = GetTickCount64();
         g_smart_fill.update_viewport_transform(xf);
         g_playback_scrub.note_canvas_viewport_rect(
             reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)),
@@ -9626,6 +9648,9 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
 
             const uint64_t post_gen = g_canvas_content_gen.load(std::memory_order_acquire);
             if (g_p_file_history) g_p_file_history->on_canvas_view_painted(self, canvas_dc, post_gen);
+            if (live_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill) {
+                capture_smart_fill_viewport_transform_seh(self, canvas_dc);
+            }
             const bool did_comp = g_gpu_vp_cpu_paint_composited.load(std::memory_order_acquire);
             if (lvl_off && !p.all_surround && !g_gpu_canvas_write_dirty.load(std::memory_order_acquire)) {
                 if (!g_d3d11_presenter.ensure_canvas_tex_uploaded(
@@ -9649,7 +9674,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             g_p_file_history->on_canvas_view_painted(self, canvas_dc, g_canvas_content_gen.load(std::memory_order_acquire));
         }
         if (live_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill &&
-            !timeline_3d_state().is_active_brush_stroke(400ULL)) {
+            (g_smart_fill.has_active_session() || !timeline_3d_state().is_active_brush_stroke(400ULL))) {
             capture_smart_fill_viewport_transform_seh(self, canvas_dc);
         }
         mark_cpu_canvas_paint_coverage_seh(canvas_dc, dirty_cli_rect);
