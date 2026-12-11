@@ -40,4 +40,5 @@ Initial public release for Clip Studio Paint `5.2.1.0` (Windows x64).
 - Targets Clip Studio Paint `5.2.1.0` (Windows x64) only; other versions automatically boot in stock passthrough mode.
 - Smart Fill vector-path and stop-color options fall back to stock Fill, and soft-brush or tight-corner edge cases may still occur.
 - Time-Travel Backup captures raster strokes ~1 second after pen lift and structural edits at the next idle checkpoint (10 s default); keep normal `.clip` saves alongside it.
+- Time-Travel History (File Recovery) snapshot preview thumbnails may display an outdated or incorrect preview image.
 - Bug reports are encouraged on GitHub Issues with reproduction steps and logs from `%LOCALAPPDATA%\CSP-Turbo\logs\`.
