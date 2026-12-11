@@ -13302,6 +13302,199 @@ static int run_backup_and_custom_ui_fix_tests() {
         }
     }
 
+    // 7. Time-Travel History Per-Commit & Compacted Preview Tests (Issue #1)
+    {
+        bool ok = true;
+        auto chk = [&](bool cond, const char* label) {
+            if (!cond) {
+                std::printf("  [FAIL] History Preview (Issue #1): %s\n", label);
+                ok = false;
+                ++fails;
+            }
+        };
+
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring root = std::wstring(tmp_dir) + L"csp_turbo_issue1_prev_test_" +
+                                  std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                  std::to_wstring(GetTickCount64());
+        history_util::ensure_directory_recursive(root);
+
+        auto make_solid_bgra = [](int w, int h, uint8_t b, uint8_t g, uint8_t r, uint8_t a) {
+            std::vector<uint8_t> buf(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+            for (size_t i = 0; i < buf.size(); i += 4u) {
+                buf[i + 0] = b; buf[i + 1] = g; buf[i + 2] = r; buf[i + 3] = a;
+            }
+            return buf;
+        };
+
+        std::vector<uint8_t> png_white, png_blue, png_red;
+        {
+            auto b_w = make_solid_bgra(64, 64, 250, 250, 250, 255);
+            auto b_b = make_solid_bgra(64, 64, 240, 60, 20, 255);
+            auto b_r = make_solid_bgra(64, 64, 30, 40, 235, 255);
+            chk(RunningFileHistoryEngine::encode_bgra_to_png_for_test(b_w.data(), 64, 64, png_white) && png_white.size() > 32,
+                "WIC PNG encode white base preview");
+            chk(RunningFileHistoryEngine::encode_bgra_to_png_for_test(b_b.data(), 64, 64, png_blue) && png_blue.size() > 32,
+                "WIC PNG encode blue commit preview");
+            chk(RunningFileHistoryEngine::encode_bgra_to_png_for_test(b_r.data(), 64, 64, png_red) && png_red.size() > 32,
+                "WIC PNG encode red commit preview");
+            chk(png_white != png_blue && png_blue != png_red, "distinct encoded PNG payloads");
+        }
+
+        const std::string ext_id = "extrnlid11223344556677889900AABBCCDDEEFF";
+        const std::wstring base_clip = root + L"\\base.clip";
+        std::vector<uint8_t> empty_tile(64u * 64u * 5u, 0u);
+        std::string err;
+        chk(build_synthetic_test_clip(base_clip, ext_id, { empty_tile }, 64, 64, err, &png_white),
+            "build synthetic base .clip with embedded white CanvasPreview");
+
+        // 7a. Schema upgrade from legacy history.db (without preview_blobs / preview_hash)
+        {
+            const std::wstring legacy_root = root + L"\\legacy_upgrade";
+            history_util::ensure_directory_recursive(legacy_root);
+            const std::wstring legacy_db = legacy_root + L"\\history.db";
+            const auto& sq = WinSqlite3Api::get();
+            void* db = nullptr;
+            if (sq.open_v2(wide_to_utf8(legacy_db).c_str(), &db, WinSqlite3Api::kOpenRW | WinSqlite3Api::kOpenCreate, nullptr) == WinSqlite3Api::kOk && db) {
+                sq.exec(db,
+                    "CREATE TABLE documents(doc_id TEXT PRIMARY KEY, file_path TEXT NOT NULL, display_name TEXT NOT NULL, last_open_utc TEXT, last_save_utc TEXT, last_save_epoch INTEGER DEFAULT 0, last_commit_id INTEGER DEFAULT 0);"
+                    "CREATE TABLE checkpoints(checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT NOT NULL, created_utc TEXT NOT NULL, created_epoch INTEGER NOT NULL, reason TEXT NOT NULL, file_path TEXT NOT NULL, file_size INTEGER NOT NULL, source_mtime INTEGER DEFAULT 0);"
+                    "CREATE TABLE commits(commit_id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT NOT NULL, checkpoint_id INTEGER NOT NULL, created_utc TEXT NOT NULL, created_epoch INTEGER NOT NULL, op_kind INTEGER NOT NULL, dirty_tiles INTEGER NOT NULL, is_structural INTEGER DEFAULT 0, session_id TEXT);"
+                    "CREATE TABLE tile_blobs(hash BLOB PRIMARY KEY, codec INTEGER NOT NULL, raw_len INTEGER NOT NULL, comp_len INTEGER NOT NULL, data BLOB NOT NULL, last_used_epoch INTEGER NOT NULL);"
+                    "CREATE TABLE commit_tiles(commit_id INTEGER NOT NULL, external_id TEXT NOT NULL, tile_idx INTEGER NOT NULL, tile_w INTEGER NOT NULL, tile_h INTEGER NOT NULL, raw_len INTEGER NOT NULL, is_empty INTEGER NOT NULL, tile_hash BLOB, PRIMARY KEY(commit_id, external_id, tile_idx));"
+                    "CREATE TABLE sessions(session_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, started_utc TEXT NOT NULL, started_epoch INTEGER NOT NULL, last_heartbeat_epoch INTEGER NOT NULL, clean_exit INTEGER DEFAULT 0);",
+                    nullptr, nullptr, nullptr);
+                sq.close_v2(db);
+            }
+            HistoryJournalStore up_store;
+            std::string uerr;
+            chk(up_store.open(legacy_root, uerr) && up_store.ensure_preview_schema(),
+                "legacy history.db upgrades cleanly with preview_blobs & preview_hash");
+            up_store.close(true);
+        }
+
+        // 7b. Per-commit live previews, dedup, bg_compact CanvasPreview embedding, and legacy delta synthesis
+        {
+            HistoryJournalStore store;
+            std::string serr;
+            chk(store.open(root, serr), "open fresh HistoryJournalStore in %TEMP%");
+            const std::string doc_id = "doc_issue1_test";
+            const int64_t cp1 = store.register_checkpoint(doc_id, root + L"\\art.clip", base_clip, "open", 1000);
+            chk(cp1 > 0, "register base checkpoint");
+
+            // Base checkpoint returns embedded white preview
+            std::vector<uint8_t> got_png;
+            HistoryPreviewSource got_src = HistoryPreviewSource::None;
+            chk(store.get_snapshot_preview_png(0, cp1, got_png, nullptr, nullptr, &got_src) &&
+                got_src == HistoryPreviewSource::CheckpointEmbedded && got_png == png_white,
+                "base checkpoint returns embedded white CanvasPreview");
+
+            // Commit 1 with blue live preview
+            JournalTileInput t1{};
+            t1.external_id = ext_id;
+            t1.tile_index  = 0;
+            t1.width       = 64;
+            t1.height      = 64;
+            t1.raw_len     = 64u * 64u * 5u;
+            t1.raw_pixels.assign(t1.raw_len, 0x11u);
+            PreviewBlobInput pb1{ 64, 64, 512, 512, png_blue };
+            const int64_t cid1 = store.append_tile_commit(doc_id, cp1, 2, false, { t1 }, nullptr, nullptr, &pb1);
+            chk(cid1 > 0, "append commit 1 with blue preview");
+
+            // Commit 2 with red live preview (same base checkpoint cp1!)
+            JournalTileInput t2 = t1;
+            t2.raw_pixels.assign(t2.raw_len, 0x22u);
+            PreviewBlobInput pb2{ 64, 64, 512, 512, png_red };
+            const int64_t cid2 = store.append_tile_commit(doc_id, cp1, 2, false, { t2 }, nullptr, nullptr, &pb2);
+            chk(cid2 > cid1, "append commit 2 with red preview");
+
+            int32_t cw = 0, ch = 0;
+            chk(store.get_snapshot_preview_png(cid1, cp1, got_png, &cw, &ch, &got_src) &&
+                got_src == HistoryPreviewSource::LiveSnapshot && got_png == png_blue && cw == 512 && ch == 512,
+                "commit 1 returns distinct blue LiveSnapshot preview (not base white)");
+            chk(store.get_snapshot_preview_png(cid2, cp1, got_png, &cw, &ch, &got_src) &&
+                got_src == HistoryPreviewSource::LiveSnapshot && got_png == png_red,
+                "commit 2 returns distinct red LiveSnapshot preview (not commit 1 or base)");
+
+            // Compacted / reconstructed .clip MUST embed commit 2's red CanvasPreview (NOT stale white!)
+            const std::wstring compact_clip = root + L"\\compacted.clip";
+            PreviewBlobInput used_prev{};
+            std::string rerr;
+            chk(store.reconstruct_snapshot_to_clip(doc_id, cid2, cp1, compact_clip, rerr, nullptr, &used_prev),
+                "reconstruct_snapshot_to_clip succeeds with updated CanvasPreview");
+            std::vector<uint8_t> embedded_after;
+            chk(extract_canvas_preview_png_from_clip(compact_clip, embedded_after) && embedded_after == png_red,
+                "compacted .clip embeds up-to-date red CanvasPreview.ImageData (fixes stale bg_compact bug)");
+            chk(verify_clip_file(compact_clip, rerr, true), "compacted .clip passes full structural verify_clip_file");
+
+            // Register compacted checkpoint with preview_hash -> returns red preview immediately
+            const int64_t cp2 = store.register_checkpoint(doc_id, root + L"\\art.clip", compact_clip, "bg_compact", 1001, &used_prev);
+            chk(cp2 > cp1, "register bg_compact checkpoint with preview_hash");
+            chk(store.get_snapshot_preview_png(0, cp2, got_png, &cw, &ch, &got_src) &&
+                got_src == HistoryPreviewSource::LiveSnapshot && got_png == png_red,
+                "bg_compact checkpoint returns live red preview");
+
+            // Legacy commit WITHOUT preview_hash (NULL) -> delta-tile fallback synthesizes bright green pixels!
+            JournalTileInput t3{};
+            t3.external_id = ext_id;
+            t3.tile_index  = 0;
+            t3.width       = 64;
+            t3.height      = 64;
+            t3.raw_len     = 64u * 64u * 5u;
+            t3.raw_pixels.resize(t3.raw_len, 0u);
+            // Alpha plane [0..4096) = 255; BGRX plane [4096..20480) = (B=10, G=245, R=15, X=0)
+            std::memset(t3.raw_pixels.data(), 255, 64u * 64u);
+            for (size_t pi = 0; pi < 64u * 64u; ++pi) {
+                uint8_t* p = t3.raw_pixels.data() + 64u * 64u + pi * 4u;
+                p[0] = 10u; p[1] = 245u; p[2] = 15u; p[3] = 0u;
+            }
+            const int64_t cid_legacy = store.append_tile_commit(doc_id, cp1, 2, false, { t3 }, nullptr, nullptr, nullptr);
+            chk(cid_legacy > cid2, "append legacy commit with NULL preview_hash");
+            chk(!store.get_snapshot_preview_png(cid_legacy, cp1, got_png, nullptr, nullptr, &got_src),
+                "legacy commit has no stored live snapshot blob");
+
+            std::vector<uint8_t> synth_bgra;
+            int sw = 0, sh = 0, scw = 0, sch = 0;
+            chk(RunningFileHistoryEngine::synthesize_legacy_commit_preview_for_test(
+                    store, doc_id, cid_legacy, cp1, 64, 64, synth_bgra, sw, sh, scw, sch) &&
+                sw == 64 && sh == 64 && synth_bgra.size() == 64u * 64u * 4u,
+                "legacy delta-tile fallback synthesis succeeds");
+            // Center pixel must now be bright green (G >= 230, R <= 30, B <= 30) instead of base white (250,250,250)!
+            const size_t mid = (32u * 64u + 32u) * 4u;
+            chk(synth_bgra[mid + 1] >= 230u && synth_bgra[mid + 2] <= 30u && synth_bgra[mid + 0] <= 30u,
+                "synthesized legacy preview visibly composites green delta stroke over white base");
+
+            // Prune cleans unreferenced preview_blobs without crashing
+            const auto pstats = store.prune_to_budget(1ULL, 0u);
+            chk(pstats.checkpoints_pruned >= 1u, "prune_to_budget prunes oldest checkpoint & preview_blobs");
+            store.close(true);
+        }
+
+        // Cleanup %TEMP% test folder
+        DeleteFileW(base_clip.c_str());
+        DeleteFileW((root + L"\\compacted.clip").c_str());
+        DeleteFileW((root + L"\\history.db").c_str());
+        DeleteFileW((root + L"\\history.db-wal").c_str());
+        DeleteFileW((root + L"\\history.db-shm").c_str());
+        DeleteFileW((root + L"\\legacy_upgrade\\history.db").c_str());
+        DeleteFileW((root + L"\\legacy_upgrade\\history.db-wal").c_str());
+        DeleteFileW((root + L"\\legacy_upgrade\\history.db-shm").c_str());
+        RemoveDirectoryW((root + L"\\legacy_upgrade\\checkpoints").c_str());
+        RemoveDirectoryW((root + L"\\legacy_upgrade\\recovered").c_str());
+        RemoveDirectoryW((root + L"\\legacy_upgrade\\atomic_guard").c_str());
+        RemoveDirectoryW((root + L"\\legacy_upgrade").c_str());
+        RemoveDirectoryW((root + L"\\checkpoints").c_str());
+        RemoveDirectoryW((root + L"\\recovered").c_str());
+        RemoveDirectoryW((root + L"\\atomic_guard").c_str());
+        RemoveDirectoryW(root.c_str());
+
+        if (ok) {
+            std::printf("  [PASS] History preview per-commit + bg_compact + legacy synthesis   (OK)\n");
+        }
+    }
+
+
     return fails;
 }
 

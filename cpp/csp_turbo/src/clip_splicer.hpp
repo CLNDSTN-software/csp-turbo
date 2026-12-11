@@ -723,7 +723,10 @@ inline bool splice_clip_tiles(
     const std::wstring& base_clip_path,
     const std::wstring& out_clip_path,
     const std::unordered_map<std::string, std::vector<ClipTileOverride>>& overrides_by_ext_id,
-    std::string& err
+    std::string& err,
+    const std::vector<uint8_t>* override_preview_png = nullptr,
+    int32_t override_preview_w = 0,
+    int32_t override_preview_h = 0
 ) {
     const auto& sq = WinSqlite3Api::get();
     if (!sq.ready()) { err = "winsqlite3.dll not available"; return false; }
@@ -738,8 +741,10 @@ inline bool splice_clip_tiles(
         return false;
     }
 
-    // Fast path: no tile overrides -> clean copy & verify
-    if (overrides_by_ext_id.empty()) {
+    const bool has_preview_override = (override_preview_png != nullptr && override_preview_png->size() >= 16u);
+
+    // Fast path: no tile overrides and no preview update -> clean copy & verify
+    if (overrides_by_ext_id.empty() && !has_preview_override) {
         const std::wstring tmp_out = out_clip_path + L".tmp";
         if (!write_file_bytes(tmp_out, src.data(), src.size())) {
             err = "Failed to write copied .clip";
@@ -878,6 +883,41 @@ inline bool splice_clip_tiles(
                 }
             }
             sq.finalize(st);
+        }
+        if (sql_ok && has_preview_override) {
+            bool has_img_data = false, has_img_w = false, has_img_h = false;
+            void* ti = nullptr;
+            if (sq.prepare_v2(db, "PRAGMA table_info(CanvasPreview);", -1, &ti, nullptr) == WinSqlite3Api::kOk && ti) {
+                while (sq.step(ti) == WinSqlite3Api::kRow) {
+                    const auto* cname = sq.column_text(ti, 1);
+                    if (!cname) continue;
+                    const char* cs = reinterpret_cast<const char*>(cname);
+                    if (std::strcmp(cs, "ImageData") == 0)   has_img_data = true;
+                    if (std::strcmp(cs, "ImageWidth") == 0)  has_img_w    = true;
+                    if (std::strcmp(cs, "ImageHeight") == 0) has_img_h    = true;
+                }
+                sq.finalize(ti);
+            }
+            if (has_img_data) {
+                void* pst = nullptr;
+                const bool set_dims = (has_img_w && has_img_h && override_preview_w > 0 && override_preview_h > 0);
+                const char* psql = set_dims
+                    ? "UPDATE CanvasPreview SET ImageWidth = ?1, ImageHeight = ?2, ImageData = ?3;"
+                    : "UPDATE CanvasPreview SET ImageData = ?1;";
+                if (sq.prepare_v2(db, psql, -1, &pst, nullptr) == WinSqlite3Api::kOk && pst) {
+                    if (set_dims) {
+                        sq.bind_int(pst, 1, override_preview_w);
+                        sq.bind_int(pst, 2, override_preview_h);
+                        sq.bind_blob(pst, 3, override_preview_png->data(), static_cast<int>(override_preview_png->size()), WinSqlite3Api::transient_dtor());
+                    } else {
+                        sq.bind_blob(pst, 1, override_preview_png->data(), static_cast<int>(override_preview_png->size()), WinSqlite3Api::transient_dtor());
+                    }
+                    if (sq.step(pst) != WinSqlite3Api::kDone) {
+                        sql_ok = false;
+                    }
+                    sq.finalize(pst);
+                }
+            }
         }
         if (sql_ok) {
             sql_ok = (sq.exec(db, "COMMIT;", nullptr, nullptr, nullptr) == WinSqlite3Api::kOk);
@@ -1150,6 +1190,193 @@ inline bool extract_canvas_preview_png_from_clip(const std::wstring& clip_path, 
     }
     DeleteFileW(tmp_db);
     return found;
+}
+
+// ============================================================================
+// Extract Canvas Dimensions, Embedded Preview PNG & Layer Tile Grids from .clip
+// Used strictly for legacy fallback preview synthesis (commits with NULL preview_hash).
+// ============================================================================
+struct ClipPreviewLayerGrid {
+    int32_t off_w      = 0;
+    int32_t off_h      = 0;
+    int32_t tiles_x    = 0;
+    int32_t tiles_y    = 0;
+    int32_t offset_x   = 0;
+    int32_t offset_y   = 0;
+    int32_t opacity    = 256;
+    bool    visible    = true;
+    bool    is_mask    = false;
+};
+
+struct ClipPreviewLayout {
+    int32_t                                               canvas_w = 0;
+    int32_t                                               canvas_h = 0;
+    std::vector<uint8_t>                                  preview_png;
+    std::unordered_map<std::string, ClipPreviewLayerGrid> ext_grids;
+};
+
+inline bool extract_clip_preview_layout(const std::wstring& clip_path, ClipPreviewLayout& out) {
+    out = {};
+    const auto& sq = WinSqlite3Api::get();
+    if (!sq.ready() || clip_path.empty()) return false;
+
+    HANDLE h = CreateFileW(clip_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    uint8_t hdr[80]{};
+    DWORD got = 0;
+    if (!ReadFile(h, hdr, sizeof(hdr), &got, nullptr) || got < 64u ||
+        std::memcmp(hdr, "CSFCHUNK", 8) != 0 || std::memcmp(hdr + 24, "CHNKHead", 8) != 0) {
+        CloseHandle(h);
+        return false;
+    }
+    const uint64_t sqli_off = clip_be::read64(hdr + 0x30);
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(sqli_off);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) { CloseHandle(h); return false; }
+
+    uint8_t sq_hdr[16]{};
+    if (!ReadFile(h, sq_hdr, 16, &got, nullptr) || got != 16 || std::memcmp(sq_hdr, "CHNKSQLi", 8) != 0) {
+        CloseHandle(h);
+        return false;
+    }
+    const uint64_t sq_len = clip_be::read64(sq_hdr + 8);
+    if (sq_len < 100u || sq_len > (64ULL << 20)) { CloseHandle(h); return false; }
+
+    std::vector<uint8_t> sq_bytes(static_cast<size_t>(sq_len));
+    size_t off = 0;
+    while (off < sq_bytes.size()) {
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(sq_bytes.size() - off, 8u * 1024u * 1024u));
+        if (!ReadFile(h, sq_bytes.data() + off, want, &got, nullptr) || got == 0) {
+            CloseHandle(h);
+            return false;
+        }
+        off += got;
+    }
+    CloseHandle(h);
+
+    wchar_t tmp_dir[MAX_PATH]{};
+    const DWORD td_len = GetTempPathW(MAX_PATH, tmp_dir);
+    static std::atomic<uint32_t> s_lay_seq{1};
+    wchar_t tmp_db[MAX_PATH + 64]{};
+    std::swprintf(tmp_db, MAX_PATH + 64, L"%scspturbo_play_%u_%u.sqlite",
+                  (td_len > 0 && td_len < MAX_PATH) ? tmp_dir : L"",
+                  static_cast<unsigned>(GetCurrentProcessId()),
+                  static_cast<unsigned>(s_lay_seq.fetch_add(1, std::memory_order_relaxed)));
+
+    if (!write_file_bytes(tmp_db, sq_bytes.data(), sq_bytes.size())) return false;
+
+    bool opened = false;
+    void* db = nullptr;
+    const std::string tmp_u8 = wide_to_utf8(tmp_db);
+    if (sq.open_v2(tmp_u8.c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+        opened = true;
+        auto has_col = [&](const char* tbl, const char* col) -> bool {
+            std::string q = std::string("PRAGMA table_info(") + tbl + ");";
+            void* st = nullptr;
+            bool f = false;
+            if (sq.prepare_v2(db, q.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                while (sq.step(st) == WinSqlite3Api::kRow) {
+                    const auto* n = sq.column_text(st, 1);
+                    if (n && std::strcmp(reinterpret_cast<const char*>(n), col) == 0) { f = true; break; }
+                }
+                sq.finalize(st);
+            }
+            return f;
+        };
+
+        // 1. CanvasPreview PNG
+        if (has_col("CanvasPreview", "ImageData")) {
+            void* st = nullptr;
+            if (sq.prepare_v2(db, "SELECT ImageData FROM CanvasPreview LIMIT 1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                if (sq.step(st) == WinSqlite3Api::kRow) {
+                    const auto* blob = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 0));
+                    const int   blen = sq.column_bytes(st, 0);
+                    static constexpr uint8_t kPngSig[8] = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+                    if (blob && blen >= 16 && std::memcmp(blob, kPngSig, 8) == 0) {
+                        out.preview_png.assign(blob, blob + static_cast<size_t>(blen));
+                    }
+                }
+                sq.finalize(st);
+            }
+        }
+
+        // 2. CanvasWidth / CanvasHeight
+        if (has_col("Canvas", "CanvasWidth") && has_col("Canvas", "CanvasHeight")) {
+            void* st = nullptr;
+            if (sq.prepare_v2(db, "SELECT CAST(CanvasWidth AS INTEGER), CAST(CanvasHeight AS INTEGER) FROM Canvas LIMIT 1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                if (sq.step(st) == WinSqlite3Api::kRow) {
+                    out.canvas_w = sq.column_int(st, 0);
+                    out.canvas_h = sq.column_int(st, 1);
+                }
+                sq.finalize(st);
+            }
+        }
+
+        // 3. Offscreen -> Layer grid geometry (width/height/tiles_x/tiles_y/offsets/visibility/opacity)
+        const char* mip_id = has_col("Mipmap", "MainId")     ? "MainId" : (has_col("Mipmap", "_PW_ID")     ? "_PW_ID" : nullptr);
+        const char* mi_id  = has_col("MipmapInfo", "MainId") ? "MainId" : (has_col("MipmapInfo", "_PW_ID") ? "_PW_ID" : nullptr);
+        const char* off_id = has_col("Offscreen", "MainId")  ? "MainId" : (has_col("Offscreen", "_PW_ID")  ? "_PW_ID" : nullptr);
+        const bool  has_attr = has_col("Offscreen", "Attribute");
+        if (mip_id && mi_id && off_id && has_col("Offscreen", "BlockData") && has_col("Layer", "LayerRenderMipmap")) {
+            const bool has_off_xy = has_col("Layer", "LayerOffsetX") && has_col("Layer", "LayerOffsetY");
+            const bool has_rof_xy = has_col("Layer", "LayerRenderOffscrOffsetX") && has_col("Layer", "LayerRenderOffscrOffsetY");
+            const bool has_vis    = has_col("Layer", "LayerVisibility");
+            const bool has_op     = has_col("Layer", "LayerOpacity");
+            std::string sql =
+                std::string("SELECT CAST(o.BlockData AS TEXT), ") +
+                (has_attr ? "o.Attribute, " : "NULL, ") +
+                (has_off_xy ? "COALESCE(l.LayerOffsetX,0), COALESCE(l.LayerOffsetY,0), " : "0, 0, ") +
+                (has_rof_xy ? "COALESCE(l.LayerRenderOffscrOffsetX,0), COALESCE(l.LayerRenderOffscrOffsetY,0), " : "0, 0, ") +
+                (has_vis ? "COALESCE(l.LayerVisibility,1), " : "1, ") +
+                (has_op  ? "COALESCE(l.LayerOpacity,256) " : "256 ") +
+                "FROM Layer l "
+                "JOIN Mipmap m ON m." + mip_id + " = l.LayerRenderMipmap "
+                "JOIN MipmapInfo mi ON mi." + mi_id + " = m.BaseMipmapInfo "
+                "JOIN Offscreen o ON o." + off_id + " = mi.Offscreen;";
+            void* st = nullptr;
+            if (sq.prepare_v2(db, sql.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                while (sq.step(st) == WinSqlite3Api::kRow) {
+                    const auto* extp = sq.column_text(st, 0);
+                    if (!extp || std::strlen(reinterpret_cast<const char*>(extp)) != 40u) continue;
+                    ClipPreviewLayerGrid g{};
+                    g.offset_x = sq.column_int(st, 2) + sq.column_int(st, 4);
+                    g.offset_y = sq.column_int(st, 3) + sq.column_int(st, 5);
+                    g.visible  = (sq.column_int(st, 6) != 0);
+                    g.opacity  = std::clamp(sq.column_int(st, 7), 0, 256);
+                    g.is_mask  = false;
+                    const auto* ab = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 1));
+                    const int   al = sq.column_bytes(st, 1);
+                    // Offscreen.Attribute fixed-16.16 header verified on CSP 5.2.1.0:
+                    //   u32_be[10]>>16 = off_w, u32_be[11]>>16 = off_h, u32_be[12]>>16 = tiles_x, u32_be[13]>>16 = tiles_y
+                    if (ab && al >= 56) {
+                        const uint32_t ow = clip_be::read32(ab + 40) >> 16;
+                        const uint32_t oh = clip_be::read32(ab + 44) >> 16;
+                        const uint32_t tx = clip_be::read32(ab + 48) >> 16;
+                        const uint32_t ty = clip_be::read32(ab + 52) >> 16;
+                        if (ow > 0 && ow <= 65536 && oh > 0 && oh <= 65536 && tx > 0 && tx <= 512 && ty > 0 && ty <= 512) {
+                            g.off_w   = static_cast<int32_t>(ow);
+                            g.off_h   = static_cast<int32_t>(oh);
+                            g.tiles_x = static_cast<int32_t>(tx);
+                            g.tiles_y = static_cast<int32_t>(ty);
+                        }
+                    }
+                    if (g.off_w <= 0 || g.tiles_x <= 0) {
+                        g.off_w   = (out.canvas_w > 0) ? out.canvas_w : 256;
+                        g.off_h   = (out.canvas_h > 0) ? out.canvas_h : 256;
+                        g.tiles_x = std::max(1, (g.off_w + 255) / 256);
+                        g.tiles_y = std::max(1, (g.off_h + 255) / 256);
+                    }
+                    out.ext_grids[reinterpret_cast<const char*>(extp)] = g;
+                }
+                sq.finalize(st);
+            }
+        }
+        sq.close_v2(db);
+    }
+    DeleteFileW(tmp_db);
+    return opened && (!out.preview_png.empty() || out.canvas_w > 0);
 }
 
 // ============================================================================
