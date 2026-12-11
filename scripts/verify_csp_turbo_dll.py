@@ -123,7 +123,13 @@ def verify_source_guardrails(repo_root: Path) -> None:
             f"INI drift detected: {ini_root} != {ini_bin}. Mirror all INI changes to both files."
         )
 
-    print("[PASS] Project guardrails verified (0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws, INI mirrored, 0 local dev paths)")
+    # Guardrail 6: VERSION file exists and follows X.Y.Z semver (single source of truth).
+    ver_file = repo_root / "VERSION"
+    assert ver_file.exists(), f"Missing VERSION file at {ver_file}"
+    base_ver = ver_file.read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"\d+\.\d+\.\d+", base_ver), f"Invalid VERSION format: {base_ver!r}"
+
+    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws, INI mirrored, 0 local dev paths)")
 
 
 def main() -> None:
@@ -367,6 +373,21 @@ def main() -> None:
 
     dll_file = Path(args.dll) if args.dll else (repo_root / "bin" / "CSP-Turbo-Core.dll")
     assert dll_file.exists(), f"DLL not found: {dll_file}"
+
+    # Verify embedded version matches dev ("X.Y.Z_dev_N") vs release ("X.Y.Z") convention
+    base_ver = (repo_root / "VERSION").read_text(encoding="utf-8").strip()
+    dll_bytes = dll_file.read_bytes()
+    dev_prefix = f"{base_ver}_dev_".encode("ascii")
+    rel_exact = f"{base_ver}\x00".encode("ascii")
+    is_release_dll = (dll_file.name.lower() == "csp-turbo.dll")
+    if is_release_dll:
+        assert rel_exact in dll_bytes, f"Release {dll_file.name} missing clean version '{base_ver}'"
+        assert dev_prefix not in dll_bytes, f"Release {dll_file.name} must not contain dev suffix '{base_ver}_dev_'"
+        print(f"[PASS] {dll_file.name} embedded release version = {base_ver}")
+    else:
+        m_dev = re.search(rf"{re.escape(base_ver)}_dev_(\d+)\x00".encode("ascii"), dll_bytes)
+        assert m_dev, f"Dev {dll_file.name} missing '{base_ver}_dev_<N>' version string"
+        print(f"[PASS] {dll_file.name} embedded dev version = {base_ver}_dev_{m_dev.group(1).decode('ascii')}")
 
     # Verify the compiled DLL imports ONLY built-in Windows OS DLLs (zero external VC++ runtime dependencies)
     dll_pe = PE64Analyzer(dll_file)

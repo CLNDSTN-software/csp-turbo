@@ -1341,7 +1341,19 @@ static std::atomic<uint64_t> g_swap_fast_zlib_calls{0};
 static std::atomic<uint64_t> g_swap_fast_zlib_raw_bytes{0};
 static std::atomic<uint64_t> g_swap_fast_zlib_comp_bytes{0};
 
-static constexpr const char* kTurboVersionStr = "3.7.45";
+#if defined(CSP_TURBO_SINGLE_DLL)
+#  if __has_include("turbo_version_release.hpp")
+#    include "turbo_version_release.hpp"
+#  endif
+#else
+#  if __has_include("turbo_version.hpp")
+#    include "turbo_version.hpp"
+#  endif
+#endif
+#ifndef CSP_TURBO_VERSION_STR
+#  define CSP_TURBO_VERSION_STR "3.7.46_dev_0"
+#endif
+static constexpr const char* kTurboVersionStr = CSP_TURBO_VERSION_STR;
 // v3.7.43/44 Engine 73: Guide-Layer Structural Filter Cache hooks & runtime state (all 5 guide objects)
 static InlineHookX64         g_layer_iter_next_hook;
 static InlineHookX64         g_guide_ruler_draw_hook;
@@ -3070,8 +3082,8 @@ static void apply_title_tag_to_hwnd(HWND hwnd, const TitleTagCtx* ctx) {
     } else if (ctx->live_on) {
         const uint32_t gen = g_stats.hot_reload_gen.load(std::memory_order_relaxed);
         const char* ver_a = g_active_gen_cb.version_str ? g_active_gen_cb.version_str : kTurboVersionStr;
-        wchar_t ver_w[24]{};
-        for (int i = 0; i < 23 && ver_a[i]; ++i) ver_w[i] = static_cast<wchar_t>(ver_a[i]);
+        wchar_t ver_w[48]{};
+        for (int i = 0; i < 47 && ver_a[i]; ++i) ver_w[i] = static_cast<wchar_t>(ver_a[i]);
         if (gen > 0) {
             std::swprintf(desired, 560, L"[Turbo %s #g%u] %s", ver_w, gen, base_title);
         } else {

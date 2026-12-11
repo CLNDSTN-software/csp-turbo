@@ -630,12 +630,12 @@ inline bool maybe_tag_custom_title_bar(
         ends_with(wstr, str_len, kSuffixBase, 17);
     if (!matched) return false;
 
-    const char* ver = (version_str && version_str[0]) ? version_str : "3.5.17";
-    wchar_t tag_buf[40]{};
+    const char* ver = (version_str && version_str[0]) ? version_str : "3.7.46";
+    wchar_t tag_buf[64]{};
     static constexpr wchar_t kPrefix[] = L" [Turbo ";
     int32_t tag_len = 8;
     std::memcpy(tag_buf, kPrefix, static_cast<size_t>(tag_len) * sizeof(wchar_t));
-    for (int32_t i = 0; ver[i] != '\0' && tag_len < 36; ++i) {
+    for (int32_t i = 0; ver[i] != '\0' && tag_len < 60; ++i) {
         tag_buf[tag_len++] = static_cast<wchar_t>(static_cast<unsigned char>(ver[i]));
     }
     tag_buf[tag_len++] = L']';
