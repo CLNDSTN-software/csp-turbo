@@ -80,6 +80,16 @@ If an action uses the `ManualHotkey` trigger, is bound in Clip Studio Paint's **
 3. OS key-repeat events while holding the key are suppressed automatically unless the action explicitly tests for `repeat` or `key.is_repeat`.
 4. Releasing the shortcut runs the action with `key.state = "up"`, setting `key.was_tap = "true"` if released in under `250 ms` or `key.is_held = "true"` if held `250 ms` or longer.
 
+```text
+# Bind in File -> Shortcut Settings... with trigger "When I press Play or shortcut"
+if key.state equals "down"
+  select_subtool "Soft Eraser"
+elif key.state equals "long_hold"
+  set_state tool.brush_size = 80
+elif key.state equals "hold_release"
+  restore_prev_tool 1 ignore_modifiers
+```
+
 ### Supported key names
 
 `key.name`, `key.combo`, `key.is_down`, and `key.held_keys` recognize these key names (case-insensitive on input; left and right modifier keys normalize to `Ctrl`, `Shift`, and `Alt`):
@@ -272,6 +282,19 @@ If you omit `<operator>` and `<value>`, the parser defaults to `is_true`. For `i
 
 When the subject is `key.combo`, `key.name`, `key.held_keys`, or `key.is_down`, `+`, `-`, `*`, and `/` on the right-hand side are kept as literal key characters instead of being evaluated as arithmetic.
 
+```text
+# String, list, wildcard, regex, numeric, and live key checks
+if layer.name any_of "Line, Ink, Pen"
+  select_subtool "G-pen"
+elif layer.name wildcard "Cut*_BG*"
+  layer_op lock_layer = "true"
+elif layer.name regex "^[0-9]+[a-z]?$"
+and layer.opacity > "50"
+  log "Matched cel $layer.name at $layer.opacity%"
+elif key.is_down equals "Ctrl+Shift"
+  set_state view.flip_h = toggle
+```
+
 ### Special `key.state` aliases
 
 When testing `key.state` with `equals`, `not_equals`, or `any_of`, these ergonomic aliases are evaluated in addition to exact state names:
@@ -331,23 +354,93 @@ Function names are case-insensitive, and arguments can be nested expressions.
 | `regex_replace(text, pattern, repl)` | 3 | Case-insensitive ECMAScript regex replacement. Returns `text` unchanged if `pattern` is invalid. |
 | `shift_cel_name(name, delta [, min])` | 2 or 3 | Alias `cel_shift`. Shifts the primary cel number in `name` by integer `delta` while preserving in-between guide suffixes, zero padding, and prefixes. Optional `min` clamps the lowest allowed number (default `0`; pass `"none"` to allow negative numbers). |
 
-Examples of `shift_cel_name`:
+#### `lower(text)`
 
-- `shift_cel_name("1a", 1)` returns `"2a"`
-- `shift_cel_name("009a", 1)` returns `"010a"`
-- `shift_cel_name("Cut02_3a-1", 1)` returns `"Cut02_4a-1"`
-- `shift_cel_name("1.5", 2)` returns `"3.5"`
-- `shift_cel_name("BG", 1)` returns `"BG"` (no cel number, unchanged)
+Converts text to lowercase.
+
+```text
+set tag = lower($layer.name)
+if tag equals "lineart"
+  select_subtool "G-pen"
+```
+
+#### `upper(text)`
+
+Converts text to uppercase.
+
+```text
+set upper_name = upper($layer.name)
+layer_op rename = "$upper_name"
+```
+
+#### `trim(text)`
+
+Removes leading and trailing spaces or tabs.
+
+```text
+prompt raw_name "New layer name?" "  Shadow  "
+set clean_name = trim($raw_name)
+layer_op rename = "$clean_name"
+```
+
+#### `len(text)`
+
+Returns the character count of a string.
+
+```text
+set name_len = len($layer.name)
+if name_len > "20"
+  log "Long layer name ($name_len chars): $layer.name"
+```
+
+#### `replace(text, find, with)`
+
+Replaces every literal occurrence of `find` with `with`.
+
+```text
+set cleaned = replace($layer.name, " copy", "")
+layer_op rename = "$cleaned"
+```
+
+#### `pad(text, width)`
+
+Left-pads `text` with `'0'` up to `width` (`1` through `16`, default `2`).
+
+```text
+for_each_frame 1 12
+  set num = pad($frame, 3)
+  log "Frame label: Cel_$num"
+```
+
+#### `regex_replace(text, pattern, repl)`
+
+Performs a case-insensitive ECMAScript regex replacement (returns `text` unchanged if `pattern` is invalid).
+
+```text
+set renamed = regex_replace($layer.name, "^rough[_ ]*", "Clean_")
+layer_op rename = "$renamed"
+```
+
+#### `shift_cel_name(name, delta [, min])`
+
+Alias: `cel_shift(name, delta [, min])`. Shifts the primary cel number while preserving in-between guides (`1a` -> `2a`, `009a` -> `010a`, `Cut02_3a-1` -> `Cut02_4a-1`, `1.5` -> `3.5`; non-numbered names like `BG` stay unchanged).
+
+```text
+set next_cel = shift_cel_name($layer.name, 1, 1)
+layer_op rename = "$next_cel"
+```
 
 ---
 
 ## Command reference
 
-Every one of the 33 Actions+ blocks is listed below with its exact Script View keyword, aliases, syntax, and runtime behavior.
+Every one of the 33 Actions+ blocks is listed below with its exact Script View syntax, aliases, behavior, and a runnable Actions+ example.
 
 ### Control flow
 
 #### `if`, `elif`, `else`
+
+Syntax:
 
 ```text
 if <subject> <op> "<value>" [exact_case=1]
@@ -361,7 +454,42 @@ else
 - `elseif` is accepted as an alias for `elif`.
 - `elif` and `else` must sit at the same indentation level as their matching `if`.
 
+Example:
+
+```text
+if layer.kind equals "Vector"
+  select_subtool "G-pen"
+elif layer.name contains "Shadow"
+  select_subtool "Fill"
+else
+  select_subtool "Pencil"
+```
+
+#### `and`, `or`, `xor`, `and_not`, `nand`, `nor`
+
+Syntax (placed directly below `if`, `elif`, or `while` at the same indentation level):
+
+```text
+if <subject> <op> "<value>"
+and <subject> <op> "<value>"
+and_not <subject> <op> "<value>"
+  <steps>
+```
+
+- `not` is accepted as an alias for `and_not`.
+
+Example:
+
+```text
+if layer.kind equals "Raster"
+and layer.visible is_true
+and_not layer.locked is_true
+  layer_op opacity = "75"
+```
+
 #### `for_each_layer`
+
+Syntax:
 
 ```text
 for_each_layer [scope] [kind_filter]
@@ -373,7 +501,17 @@ Iterates over matching layers, selecting each layer in Clip Studio Paint and ref
 - `scope` (default `folder`): `folder` (or `parent`, `current folder`) scans immediate children of the current folder; `subtree` scans recursively under the current layer or folder; `selected` scans multi-selected layers (honoring both Timeline cel multi-selection and Layer Palette multi-selection); `document` (or `whole document`) scans the entire layer tree (capped at `4096` nodes).
 - `kind_filter` (optional): matches `layer.kind` case-insensitively (for example `Raster`, `Vector`, `Folder`).
 
+Example:
+
+```text
+for_each_layer folder Raster
+  if layer.name contains "Sketch"
+    layer_op visible = "false"
+```
+
 #### `for_each_frame`
+
+Syntax:
 
 ```text
 for_each_frame <start_expr> <end_expr>
@@ -382,7 +520,17 @@ for_each_frame <start_expr> <end_expr>
 
 Loops integer variable `$frame` from `<start_expr>` through `<end_expr>` inclusive (defaults `1` to `24`). The span per loop is capped at `1000` frames (`end <= start + 1000`). Use `timeline jump $frame` inside the body to move the playhead.
 
+Example:
+
+```text
+for_each_frame 1 6
+  timeline jump $frame
+  log "Visited frame $frame on layer $layer.name"
+```
+
 #### `repeat`
+
+Syntax:
 
 ```text
 repeat <count_expr>
@@ -391,7 +539,17 @@ repeat <count_expr>
 
 Runs the body `<count_expr>` times (clamped to `0` through `2000`, default `3`), setting 1-based loop counter `$i` on each iteration.
 
+Example:
+
+```text
+repeat 3
+  csp_cmd "New Raster Layer"
+  layer_op rename = "Pass_$i"
+```
+
 #### `while`
+
+Syntax:
 
 ```text
 while <subject> <op> "<value>" [exact_case=1]
@@ -400,7 +558,18 @@ while <subject> <op> "<value>" [exact_case=1]
 
 Repeats the body while the condition (plus any attached boolean combiners) evaluates to true. Capped at `1000` iterations in live runs (`500` iterations in Dry-Run).
 
+Example:
+
+```text
+set step = 1
+while step <= "4"
+  timeline next
+  set step = $step + 1
+```
+
 #### `undo_group`
+
+Syntax:
 
 ```text
 undo_group "<label>"
@@ -409,9 +578,20 @@ undo_group "<label>"
 
 Groups child steps logically and logs an `UNDO_GROUP` marker.
 
+Example:
+
+```text
+undo_group "Prepare Lineart Layer"
+  csp_cmd "New Vector Layer"
+  layer_op rename = "Lineart"
+  layer_op color_tag = "Blue"
+```
+
 ### Variables, state, and sub-actions
 
 #### `set`
+
+Syntax:
 
 ```text
 set <var_name> = <expr>
@@ -421,7 +601,17 @@ set <var_name> = <expr>
 - Leading `$` on `<var_name>` is stripped automatically.
 - Names starting with `global.` persist across runs for the current session.
 
+Example:
+
+```text
+set next_opacity = $layer.opacity - 10
+set global.last_layer = $layer.name
+layer_op opacity = "$next_opacity"
+```
+
 #### `get_state`
+
+Syntax:
 
 ```text
 get_state <state_key> -> <var_name>
@@ -431,7 +621,17 @@ get_state <state_key> <var_name>
 - Alias: `get`.
 - Queries live Clip Studio Paint state for `<state_key>` (including any `tool.prop.<id>`), updates `<state_key>` in context, and stores the value in `<var_name>` (persisting if `<var_name>` starts with `global.`).
 
+Example:
+
+```text
+get_state tool.brush_size -> global.saved_size
+get_state color.main_hex -> global.saved_color
+log "Saved brush $global.saved_size px ($global.saved_color)"
+```
+
 #### `set_state`
+
+Syntax:
 
 ```text
 set_state <state_key> = <expr>
@@ -439,7 +639,18 @@ set_state <state_key> = <expr>
 
 Writes any Read/Write `layer.*`, `tool.*`, `tool.prop.<id>`, `color.*`, `timeline.*`, or `view.*` state key directly into Clip Studio Paint and refreshes context. Supports `toggle`, `invert`, and `flip` on all boolean keys and `color.slot`.
 
+Example:
+
+```text
+set_state tool.brush_size = 12
+set_state color.main_hex = #1E2430
+set_state view.flip_h = toggle
+set_state timeline.onion_skin = true
+```
+
 #### `prompt`
+
+Syntax:
 
 ```text
 prompt <var_name> "<question>" "<default_value>"
@@ -447,7 +658,16 @@ prompt <var_name> "<question>" "<default_value>"
 
 Displays a theme-matched modal input dialog and stores the user's text in `<var_name>` (persisting if `global.`). When prompts are suppressed (such as automated background triggers), uses `<default_value>` directly.
 
+Example:
+
+```text
+prompt cel_tag "Prefix for this layer?" "Shot01_"
+layer_op rename = "${cel_tag}$layer.name"
+```
+
 #### `call_action`
+
+Syntax:
 
 ```text
 call_action "<action_name>"
@@ -455,7 +675,16 @@ call_action "<action_name>"
 
 Calls another Actions+ action by name (case-insensitive) sharing the current variable context. Skips disabled sub-actions without failing. Fails if the target name does not exist. Maximum recursion depth is `16` (`kMaxCallDepth`).
 
+Example:
+
+```text
+set target_opacity = 40
+call_action "Setup Shadow Layer"
+```
+
 #### `log`
+
+Syntax:
 
 ```text
 log "<message>"
@@ -463,9 +692,17 @@ log "<message>"
 
 Interpolates `$var` / `${var}` in `<message>` and writes a `NOTE` entry to the Actions+ Studio execution log.
 
+Example:
+
+```text
+log "Active layer: $layer.name ($layer.kind, $layer.opacity%), tool: $tool.name"
+```
+
 ### Layer search, tools, and Clip Studio Paint commands
 
 #### `find_layer`
+
+Syntax:
 
 ```text
 find_layer <matcher> "<query>" "<scope>|<pick>|<missing>" [exact_case=1]
@@ -478,7 +715,16 @@ Searches layers by name and selects the best match in Clip Studio Paint, refresh
 - `pick` (default `closest`): tie-breaker within the winning folder tier. Accepts `closest`, `topmost` (`first`), or `bottommost` (`last`).
 - `missing` (default `skip`): `skip` continues quietly if no layer matches; `stop` fails the step with an error.
 
+Example:
+
+```text
+find_layer any_of "Line, Ink, Pen" "folder|closest|stop"
+layer_op reference = "true"
+```
+
 #### `select_subtool`
+
+Syntax:
 
 ```text
 select_subtool "<subtool_name>" [uuid=<32_hex_uuid>]
@@ -486,7 +732,16 @@ select_subtool "<subtool_name>" [uuid=<32_hex_uuid>]
 
 Switches Clip Studio Paint's active sub-tool. If `uuid=` is provided, Actions+ tries the exact UUID first and falls back to name lookup. Interpolates `$var` in `<subtool_name>`.
 
+Example:
+
+```text
+select_subtool "G-pen"
+set_state tool.brush_size = 8
+```
+
 #### `restore_prev_tool`
+
+Syntax:
 
 ```text
 restore_prev_tool [steps_back] [ignore_modifiers | include_modifiers]
@@ -497,7 +752,18 @@ restore_prev_tool [steps_back] [ignore_modifiers | include_modifiers]
 - `ignore_modifiers` (default; aliases `ignore`, `no_modifiers`): skips temporary modifier-held tools such as Hand (`Space`) or Eyedropper (`Alt`).
 - `include_modifiers` (alias `include`): includes temporary modifier tools in history.
 
+Example:
+
+```text
+if key.state equals "down"
+  select_subtool "Hard Eraser"
+elif key.state equals "hold_release"
+  restore_prev_tool 1 ignore_modifiers
+```
+
 #### `layer_op`
+
+Syntax:
 
 ```text
 layer_op <property> = "<expr>"
@@ -524,7 +790,18 @@ Updates a property on the active layer using Clip Studio Paint's official `PWCan
 | `editing_mask` | none | Boolean |
 | `expr_color` | `expression_color` | `Color` (`0`), `Gray` (`grey`, `1`), `Monochrome` (`mono`, `2`) |
 
+Example:
+
+```text
+layer_op blend = "Multiply"
+layer_op opacity = "45"
+layer_op clip = "true"
+layer_op color_tag = "Purple"
+```
+
 #### `csp_cmd`
+
+Syntax:
 
 ```text
 csp_cmd "<menu_command_or_event_spec>"
@@ -541,7 +818,17 @@ Executes any Clip Studio Paint menu command on the UI thread using four resoluti
 3. **Live Main Menu walk:** walks Clip Studio Paint's live root menu bar and matches any menu item title (exact match first, then substring match), stripping `&` mnemonics, shortcut suffixes, and trailing ellipses.
 4. **Raw ASCII event ID fallback:** dispatches a bare internal ASCII event name (for example `"layernew"` or `"selectdeselect"`) against the CSP and PW event namespaces.
 
+Example:
+
+```text
+csp_cmd "Duplicate Layer"
+csp_cmd "Flip Layer Horizontal"
+csp_cmd "Deselect"
+```
+
 #### `csp_action`
+
+Syntax:
 
 ```text
 csp_action "<Action Set Name>" "<Action Name>"
@@ -549,7 +836,15 @@ csp_action "<Action Set Name>" "<Action Name>"
 
 Plays a stock Clip Studio Paint Auto Action directly via `AutoActionMgr::RunAutoAction`. Matches set and action names case-insensitively (exact match first, then substring fallback). Fails if another stock Auto Action is already playing or if the action is not found.
 
+Example:
+
+```text
+csp_action "Default" "Create shadow"
+```
+
 #### `timeline`
+
+Syntax:
 
 ```text
 timeline <operation> [arg]
@@ -566,7 +861,17 @@ timeline <operation> [arg]
 | `end` | `last` | Jump to end frame. |
 | `jump <frame>` | `goto`, `set` | Jump playhead directly to 1-based `<frame>` with full canvas and timeline redraw. |
 
+Example:
+
+```text
+timeline jump 1
+timeline next_cel
+timeline play
+```
+
 #### `shift_cel_names`
+
+Syntax:
 
 ```text
 shift_cel_names <delta> [selected | anim_folder | folder] [min=<int|none>]
@@ -578,9 +883,17 @@ shift_cel_names <delta> [selected | anim_folder | folder] [min=<int|none>]
 - Scopes: `selected` (default; uses Timeline cel/range multi-selection when active, otherwise Layer Palette multi-selection, resolving sub-layers inside an Animation Folder up to their enclosing cel), `anim_folder` (all cels in the active Animation Folder), `folder` (direct children of the active folder).
 - `min=` (optional, default `0`): lowest allowed shifted number (`min=1` clamps at `1`, `min=none` removes the floor).
 
+Example:
+
+```text
+shift_cel_names +1 selected min=1
+```
+
 ### CSP-Turbo engine blocks
 
 #### `turbo_redo`
+
+Syntax:
 
 ```text
 turbo_redo <mode> ["<label>"]
@@ -594,7 +907,15 @@ Controls CSP-Turbo's Undo Tree / Redo Recovery engine.
 | `open_picker` | Opens the Redo Recovery picker window. |
 | `bookmark` | Saves a named bookmark with `"<label>"`. |
 
+Example:
+
+```text
+turbo_redo bookmark "Before lighting pass"
+```
+
 #### `turbo_checkpoint`
+
+Syntax:
 
 ```text
 turbo_checkpoint "<label>"
@@ -602,7 +923,16 @@ turbo_checkpoint "<label>"
 
 Writes an immediate named Time-Travel History snapshot for the active `.clip` document. Requires the document to have been saved at least once.
 
+Example:
+
+```text
+turbo_checkpoint "Before merge visible"
+csp_cmd "Merge visible"
+```
+
 #### `turbo_avx2_empty`
+
+Syntax:
 
 ```text
 turbo_avx2_empty [var_name]
@@ -610,7 +940,18 @@ turbo_avx2_empty [var_name]
 
 Runs CSP-Turbo's AVX2 empty-layer tile scan on the active layer and writes `"true"` or `"false"` into `layer.is_empty` (and the opposite into `layer.has_pixels`). If `var_name` is specified, also stores the result in `var_name`.
 
+Example:
+
+```text
+turbo_avx2_empty is_blank
+if is_blank is_true
+and_not layer.locked is_true
+  csp_cmd "Delete Layer"
+```
+
 #### `turbo_temp_loop`
+
+Syntax:
 
 ```text
 turbo_temp_loop <mode> ["<radius>"]
@@ -624,7 +965,18 @@ Controls CSP-Turbo's Temporary Timeline Loop Points.
 | `cel_range` | Sets loop handles to the current animation cel range. |
 | `clear` | Clears the temporary loop and restores normal playback range. |
 
+Example:
+
+```text
+if timeline.temp_loop_active is_true
+  turbo_temp_loop clear
+else
+  turbo_temp_loop around_playhead "6"
+```
+
 #### `turbo_fast_op`
+
+Syntax:
 
 ```text
 turbo_fast_op <mode> ["<arg>"]
@@ -634,6 +986,13 @@ turbo_fast_op <mode> ["<arg>"]
 | --- | --- |
 | `paste_folder` | Runs CSP-Turbo's fast folder paste path (falls back to native `Paste`). |
 | `smart_fill` | Runs CSP-Turbo's Smart Fill path (falls back to native `Fill`). |
+
+Example:
+
+```text
+csp_cmd "Copy"
+turbo_fast_op paste_folder
+```
 
 ---
 
