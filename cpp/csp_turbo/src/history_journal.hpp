@@ -41,6 +41,21 @@ struct JournalTileInput {
     std::vector<uint8_t> raw_pixels;  // uncompressed Alpha + Image planes
 };
 
+struct PreviewBlobInput {
+    int32_t              width    = 0;
+    int32_t              height   = 0;
+    int32_t              canvas_w = 0;
+    int32_t              canvas_h = 0;
+    std::vector<uint8_t> png_bytes;
+};
+
+enum class HistoryPreviewSource : uint8_t {
+    None               = 0,
+    LiveSnapshot       = 1,
+    CheckpointEmbedded = 2,
+    SynthesizedDelta   = 3,
+};
+
 struct HistoryDocSummary {
     std::string  doc_id;
     std::wstring file_path;
@@ -753,6 +768,8 @@ public:
             return false;
         }
 
+        ensure_preview_schema_locked();
+
         // Start session record (clean_exit = 0 until graceful shutdown!)
         const int64_t now = history_util::utc_now_epoch_sec();
         const DWORD pid = GetCurrentProcessId();
@@ -851,6 +868,13 @@ public:
         return db_ != nullptr;
     }
 
+    // Safe, idempotent schema upgrade for preview_blobs + preview_hash columns
+    // (also called on hot-reload when history.db is already open from Generation 0).
+    bool ensure_preview_schema() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return ensure_preview_schema_locked();
+    }
+
     std::wstring root_dir() const { return root_dir_; }
     std::wstring checkpoints_dir() const { return checkpoints_dir_; }
     std::wstring recovered_dir() const { return recovered_dir_; }
@@ -901,12 +925,19 @@ public:
     }
 
     int64_t register_checkpoint(
-        const std::string&  doc_id,
-        const std::wstring& original_file_path,
-        const std::wstring& checkpoint_clip_path,
-        const std::string&  reason,
-        int64_t             source_mtime_epoch
+        const std::string&      doc_id,
+        const std::wstring&     original_file_path,
+        const std::wstring&     checkpoint_clip_path,
+        const std::string&      reason,
+        int64_t                 source_mtime_epoch,
+        const PreviewBlobInput* preview = nullptr
     ) {
+        bool has_prev = (preview != nullptr && preview->png_bytes.size() >= 16u);
+        std::array<uint8_t, 16> prev_hash{};
+        if (has_prev) {
+            prev_hash = history_util::hash128_bytes(preview->png_bytes.data(), preview->png_bytes.size());
+        }
+
         std::lock_guard<std::mutex> lk(mtx_);
         if (!db_) return 0;
         const auto& sq = WinSqlite3Api::get();
@@ -937,11 +968,19 @@ public:
             }
         }
 
+        if (has_prev) {
+            if (!store_preview_blob_locked(prev_hash, *preview, now)) {
+                has_prev = false;
+            }
+        }
+
         int64_t cp_id = 0;
         void* st = nullptr;
-        const char* sql =
-            "INSERT INTO checkpoints(doc_id,created_utc,created_epoch,reason,file_path,file_size,source_mtime) "
-            "VALUES(?1,?2,?3,?4,?5,?6,?7);";
+        const char* sql = has_prev
+            ? "INSERT INTO checkpoints(doc_id,created_utc,created_epoch,reason,file_path,file_size,source_mtime,preview_hash) "
+              "VALUES(?1,?2,?3,?4,?5,?6,?7,?8);"
+            : "INSERT INTO checkpoints(doc_id,created_utc,created_epoch,reason,file_path,file_size,source_mtime) "
+              "VALUES(?1,?2,?3,?4,?5,?6,?7);";
         if (sq.prepare_v2(db_, sql, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
             sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
             sq.bind_text(st, 2, now_iso.c_str(), -1, WinSqlite3Api::transient_dtor());
@@ -950,6 +989,9 @@ public:
             sq.bind_text(st, 5, cp_u8.c_str(), -1, WinSqlite3Api::transient_dtor());
             sq.bind_int64(st, 6, fsz);
             sq.bind_int64(st, 7, source_mtime_epoch);
+            if (has_prev) {
+                sq.bind_blob(st, 8, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
+            }
             if (sq.step(st) == WinSqlite3Api::kDone && sq.last_insert_rowid) {
                 cp_id = sq.last_insert_rowid(db_);
             }
@@ -965,11 +1007,18 @@ public:
         bool                                 is_structural,
         const std::vector<JournalTileInput>& tiles,
         uint64_t*                            out_bytes_written = nullptr,
-        uint64_t*                            out_dedup_hits    = nullptr
+        uint64_t*                            out_dedup_hits    = nullptr,
+        const PreviewBlobInput*              preview           = nullptr
     ) {
         if (out_bytes_written) *out_bytes_written = 0;
         if (out_dedup_hits)    *out_dedup_hits    = 0;
         if (tiles.empty() && !is_structural) return 0;
+
+        bool has_prev = (preview != nullptr && preview->png_bytes.size() >= 16u);
+        std::array<uint8_t, 16> prev_hash{};
+        if (has_prev) {
+            prev_hash = history_util::hash128_bytes(preview->png_bytes.data(), preview->png_bytes.size());
+        }
 
         // Compress + hash tiles OUTSIDE the SQLite lock!
         struct PreparedTile {
@@ -1026,12 +1075,25 @@ public:
         int64_t commit_id = 0;
         bool ok = true;
 
+        // 0. Insert deduplicated preview PNG blob if supplied
+        if (has_prev) {
+            if (store_preview_blob_locked(prev_hash, *preview, now)) {
+                if (out_bytes_written && sq.changes && sq.changes(db_) > 0) {
+                    *out_bytes_written += preview->png_bytes.size();
+                }
+            } else {
+                has_prev = false;
+            }
+        }
+
         // 1. Insert commit row
         {
             void* st = nullptr;
-            const char* csql =
-                "INSERT INTO commits(doc_id,checkpoint_id,created_utc,created_epoch,op_kind,dirty_tiles,is_structural,session_id) "
-                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8);";
+            const char* csql = has_prev
+                ? "INSERT INTO commits(doc_id,checkpoint_id,created_utc,created_epoch,op_kind,dirty_tiles,is_structural,session_id,preview_hash) "
+                  "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9);"
+                : "INSERT INTO commits(doc_id,checkpoint_id,created_utc,created_epoch,op_kind,dirty_tiles,is_structural,session_id) "
+                  "VALUES(?1,?2,?3,?4,?5,?6,?7,?8);";
             if (sq.prepare_v2(db_, csql, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
                 sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
                 sq.bind_int64(st, 2, checkpoint_id);
@@ -1041,6 +1103,9 @@ public:
                 sq.bind_int(st, 6, static_cast<int>(prepped.size()));
                 sq.bind_int(st, 7, is_structural ? 1 : 0);
                 sq.bind_text(st, 8, session_id_.c_str(), -1, WinSqlite3Api::transient_dtor());
+                if (has_prev) {
+                    sq.bind_blob(st, 9, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
+                }
                 if (sq.step(st) == WinSqlite3Api::kDone && sq.last_insert_rowid) {
                     commit_id = sq.last_insert_rowid(db_);
                 } else {
@@ -1117,15 +1182,24 @@ public:
     }
 
     // Reconstruct any commit (or pure checkpoint) into a 100% verified standalone .clip file!
+    // Automatically embeds the snapshot's up-to-date CanvasPreview PNG into CHNKSQLi when available.
     bool reconstruct_snapshot_to_clip(
-        const std::string&  doc_id,
-        int64_t             target_commit_id,     // 0 = export pure checkpoint_id
-        int64_t             target_checkpoint_id, // if 0, inferred from target_commit_id
-        const std::wstring& out_clip_path,
-        std::string&        err
+        const std::string&      doc_id,
+        int64_t                 target_commit_id,     // 0 = export pure checkpoint_id
+        int64_t                 target_checkpoint_id, // if 0, inferred from target_commit_id
+        const std::wstring&     out_clip_path,
+        std::string&            err,
+        const PreviewBlobInput* override_preview = nullptr,
+        PreviewBlobInput*       out_used_preview = nullptr
     ) {
         std::wstring base_cp_path;
         std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> latest_tiles;
+        PreviewBlobInput chosen_preview{};
+        bool have_preview = false;
+        if (override_preview && override_preview->png_bytes.size() >= 16u) {
+            chosen_preview = *override_preview;
+            have_preview   = true;
+        }
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -1161,6 +1235,35 @@ public:
             }
 
             if (target_commit_id > 0) {
+                if (!have_preview) {
+                    // Prefer the target commit's own preview, or the newest preview <= target_commit_id on this checkpoint
+                    const char* pq =
+                        "SELECT p.width, p.height, p.canvas_w, p.canvas_h, p.data "
+                        "FROM commits c "
+                        "JOIN preview_blobs p ON p.hash = c.preview_hash "
+                        "WHERE c.doc_id = ?1 AND c.checkpoint_id = ?2 AND c.commit_id <= ?3 AND c.preview_hash IS NOT NULL "
+                        "ORDER BY c.commit_id DESC LIMIT 1;";
+                    void* pst = nullptr;
+                    if (sq.prepare_v2(db_, pq, -1, &pst, nullptr) == WinSqlite3Api::kOk && pst) {
+                        sq.bind_text(pst, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        sq.bind_int64(pst, 2, cp_id);
+                        sq.bind_int64(pst, 3, target_commit_id);
+                        if (sq.step(pst) == WinSqlite3Api::kRow) {
+                            const auto* b = reinterpret_cast<const uint8_t*>(sq.column_blob(pst, 4));
+                            const int   n = sq.column_bytes(pst, 4);
+                            if (b && n >= 16) {
+                                chosen_preview.width    = sq.column_int(pst, 0);
+                                chosen_preview.height   = sq.column_int(pst, 1);
+                                chosen_preview.canvas_w = sq.column_int(pst, 2);
+                                chosen_preview.canvas_h = sq.column_int(pst, 3);
+                                chosen_preview.png_bytes.assign(b, b + static_cast<size_t>(n));
+                                have_preview = true;
+                            }
+                        }
+                        sq.finalize(pst);
+                    }
+                }
+
                 // Replay all commit_tiles belonging to cp_id up to target_commit_id in ascending commit_id order!
                 const char* q =
                     "SELECT ct.external_id, ct.tile_idx, ct.tile_w, ct.tile_h, ct.raw_len, ct.is_empty, "
@@ -1221,7 +1324,73 @@ public:
                 vec.push_back(std::move(tkv.second));
             }
         }
-        return splice_clip_tiles(base_cp_path, out_clip_path, by_ext, err);
+        const bool ok = splice_clip_tiles(
+            base_cp_path, out_clip_path, by_ext, err,
+            have_preview ? &chosen_preview.png_bytes : nullptr,
+            have_preview ? chosen_preview.width  : 0,
+            have_preview ? chosen_preview.height : 0
+        );
+        if (ok && have_preview && out_used_preview) {
+            *out_used_preview = std::move(chosen_preview);
+        }
+        return ok;
+    }
+
+    // Load accumulated latest delta tiles for a commit (used by legacy fallback preview synthesis).
+    bool load_accumulated_commit_tiles(
+        const std::string& doc_id,
+        int64_t            target_commit_id,
+        int64_t            target_checkpoint_id,
+        std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>>& out_latest_tiles
+    ) const {
+        out_latest_tiles.clear();
+        if (target_commit_id <= 0 || target_checkpoint_id <= 0) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!db_) return false;
+        const auto& sq = WinSqlite3Api::get();
+
+        const char* q =
+            "SELECT ct.external_id, ct.tile_idx, ct.tile_w, ct.tile_h, ct.raw_len, ct.is_empty, "
+            "       tb.codec, tb.data "
+            "FROM commit_tiles ct "
+            "JOIN commits c ON c.commit_id = ct.commit_id "
+            "LEFT JOIN tile_blobs tb ON tb.hash = ct.tile_hash "
+            "WHERE c.doc_id = ?1 AND c.checkpoint_id = ?2 AND c.commit_id <= ?3 "
+            "ORDER BY c.commit_id ASC;";
+        void* st = nullptr;
+        if (sq.prepare_v2(db_, q, -1, &st, nullptr) != WinSqlite3Api::kOk || !st) return false;
+        sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+        sq.bind_int64(st, 2, target_checkpoint_id);
+        sq.bind_int64(st, 3, target_commit_id);
+        while (sq.step(st) == WinSqlite3Api::kRow) {
+            const auto* eidp = sq.column_text(st, 0);
+            if (!eidp) continue;
+            std::string eid(reinterpret_cast<const char*>(eidp));
+            ClipTileOverride ov{};
+            ov.tile_index = static_cast<uint32_t>(sq.column_int(st, 1));
+            ov.width      = static_cast<uint32_t>(sq.column_int(st, 2));
+            ov.height     = static_cast<uint32_t>(sq.column_int(st, 3));
+            ov.raw_len    = static_cast<uint32_t>(sq.column_int(st, 4));
+            ov.is_empty   = (sq.column_int(st, 5) != 0);
+            if (!ov.is_empty) {
+                const int codec = sq.column_int(st, 6);
+                const auto* b   = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 7));
+                const int bn    = sq.column_bytes(st, 7);
+                if (!b || bn <= 0) continue;
+                if (codec == 1) {
+                    if (ov.raw_len == 0 || ov.raw_len > (4u << 20)) continue;
+                    ov.raw_pixels.resize(ov.raw_len);
+                    if (!lz4_decompress_block(b, static_cast<uint32_t>(bn), ov.raw_pixels.data(), ov.raw_len)) {
+                        continue;
+                    }
+                } else {
+                    ov.raw_pixels.assign(b, b + static_cast<size_t>(bn));
+                }
+            }
+            out_latest_tiles[eid][ov.tile_index] = std::move(ov);
+        }
+        sq.finalize(st);
+        return !out_latest_tiles.empty();
     }
 
     // Detect documents from dead unclean sessions that have unsaved work or atomic pre-save backups
@@ -1469,6 +1638,86 @@ public:
         return extract_canvas_preview_png_from_clip(cp_path, out_png);
     }
 
+    // Resolve the exact preview PNG for any snapshot (per-commit live snapshot, compacted checkpoint blob,
+    // or base .clip CanvasPreview). Returns false for legacy commits whose preview_hash is NULL so caller
+    // can synthesize a delta-tile preview from the base checkpoint.
+    bool get_snapshot_preview_png(
+        int64_t               commit_id,
+        int64_t               checkpoint_id,
+        std::vector<uint8_t>& out_png,
+        int32_t*              out_canvas_w = nullptr,
+        int32_t*              out_canvas_h = nullptr,
+        HistoryPreviewSource* out_source   = nullptr
+    ) const {
+        out_png.clear();
+        if (out_canvas_w) *out_canvas_w = 0;
+        if (out_canvas_h) *out_canvas_h = 0;
+        if (out_source)   *out_source   = HistoryPreviewSource::None;
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!db_) return false;
+            const auto& sq = WinSqlite3Api::get();
+
+            if (commit_id > 0) {
+                const char* q =
+                    "SELECT p.canvas_w, p.canvas_h, p.data "
+                    "FROM commits c "
+                    "JOIN preview_blobs p ON p.hash = c.preview_hash "
+                    "WHERE c.commit_id = ?1 AND c.preview_hash IS NOT NULL LIMIT 1;";
+                void* st = nullptr;
+                if (sq.prepare_v2(db_, q, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                    sq.bind_int64(st, 1, commit_id);
+                    if (sq.step(st) == WinSqlite3Api::kRow) {
+                        const auto* b = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 2));
+                        const int   n = sq.column_bytes(st, 2);
+                        if (b && n >= 16) {
+                            if (out_canvas_w) *out_canvas_w = sq.column_int(st, 0);
+                            if (out_canvas_h) *out_canvas_h = sq.column_int(st, 1);
+                            out_png.assign(b, b + static_cast<size_t>(n));
+                            if (out_source) *out_source = HistoryPreviewSource::LiveSnapshot;
+                            sq.finalize(st);
+                            return true;
+                        }
+                    }
+                    sq.finalize(st);
+                }
+                return false;
+            }
+
+            if (checkpoint_id > 0) {
+                const char* q =
+                    "SELECT p.canvas_w, p.canvas_h, p.data "
+                    "FROM checkpoints cp "
+                    "JOIN preview_blobs p ON p.hash = cp.preview_hash "
+                    "WHERE cp.checkpoint_id = ?1 AND cp.preview_hash IS NOT NULL LIMIT 1;";
+                void* st = nullptr;
+                if (sq.prepare_v2(db_, q, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                    sq.bind_int64(st, 1, checkpoint_id);
+                    if (sq.step(st) == WinSqlite3Api::kRow) {
+                        const auto* b = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 2));
+                        const int   n = sq.column_bytes(st, 2);
+                        if (b && n >= 16) {
+                            if (out_canvas_w) *out_canvas_w = sq.column_int(st, 0);
+                            if (out_canvas_h) *out_canvas_h = sq.column_int(st, 1);
+                            out_png.assign(b, b + static_cast<size_t>(n));
+                            if (out_source) *out_source = HistoryPreviewSource::LiveSnapshot;
+                            sq.finalize(st);
+                            return true;
+                        }
+                    }
+                    sq.finalize(st);
+                }
+            }
+        }
+
+        if (checkpoint_id > 0 && extract_checkpoint_preview_png(checkpoint_id, out_png)) {
+            if (out_source) *out_source = HistoryPreviewSource::CheckpointEmbedded;
+            return true;
+        }
+        return false;
+    }
+
     // Measure total disk usage of history.db (+WAL/SHM) + all checkpoint .clip files
     uint64_t measure_total_bytes() const {
         uint64_t total = history_util::file_size_bytes(db_path_)
@@ -1583,10 +1832,16 @@ public:
             }
         }
 
-        // 3. Garbage-collect unreferenced tile_blobs + incremental vacuum + WAL truncate
+        // 3. Garbage-collect unreferenced tile_blobs & preview_blobs + incremental vacuum + WAL truncate
         if (st_out.commits_pruned > 0 || st_out.checkpoints_pruned > 0) {
             sq.exec(db_, "DELETE FROM tile_blobs WHERE hash NOT IN (SELECT DISTINCT tile_hash FROM commit_tiles WHERE tile_hash IS NOT NULL);", nullptr, nullptr, nullptr);
             if (sq.changes) st_out.blobs_pruned = static_cast<uint64_t>(sq.changes(db_));
+            sq.exec(db_,
+                "DELETE FROM preview_blobs "
+                "WHERE hash NOT IN (SELECT DISTINCT preview_hash FROM commits WHERE preview_hash IS NOT NULL) "
+                "  AND hash NOT IN (SELECT DISTINCT preview_hash FROM checkpoints WHERE preview_hash IS NOT NULL);",
+                nullptr, nullptr, nullptr);
+            if (sq.changes) st_out.blobs_pruned += static_cast<uint64_t>(sq.changes(db_));
             sq.exec(db_, "PRAGMA incremental_vacuum(512);", nullptr, nullptr, nullptr);
             sq.exec(db_, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
         }
@@ -1606,6 +1861,78 @@ public:
     }
 
 private:
+    bool table_has_column_locked(const char* table, const char* col) const noexcept {
+        if (!db_ || !table || !col) return false;
+        const auto& sq = WinSqlite3Api::get();
+        std::string q = std::string("PRAGMA table_info(") + table + ");";
+        void* st = nullptr;
+        bool found = false;
+        if (sq.prepare_v2(db_, q.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            while (sq.step(st) == WinSqlite3Api::kRow) {
+                const auto* nm = sq.column_text(st, 1);
+                if (nm && std::strcmp(reinterpret_cast<const char*>(nm), col) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            sq.finalize(st);
+        }
+        return found;
+    }
+
+    bool ensure_preview_schema_locked() {
+        if (!db_) return false;
+        const auto& sq = WinSqlite3Api::get();
+        const char* tbl_sql =
+            "CREATE TABLE IF NOT EXISTS preview_blobs ("
+            "  hash BLOB PRIMARY KEY,"
+            "  width INTEGER NOT NULL,"
+            "  height INTEGER NOT NULL,"
+            "  canvas_w INTEGER DEFAULT 0,"
+            "  canvas_h INTEGER DEFAULT 0,"
+            "  data BLOB NOT NULL,"
+            "  last_used_epoch INTEGER NOT NULL"
+            ");";
+        if (sq.exec(db_, tbl_sql, nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
+            return false;
+        }
+        if (!table_has_column_locked("commits", "preview_hash")) {
+            sq.exec(db_, "ALTER TABLE commits ADD COLUMN preview_hash BLOB;", nullptr, nullptr, nullptr);
+        }
+        if (!table_has_column_locked("checkpoints", "preview_hash")) {
+            sq.exec(db_, "ALTER TABLE checkpoints ADD COLUMN preview_hash BLOB;", nullptr, nullptr, nullptr);
+        }
+        sq.exec(db_, "CREATE INDEX IF NOT EXISTS idx_cm_prev ON commits(preview_hash);", nullptr, nullptr, nullptr);
+        sq.exec(db_, "CREATE INDEX IF NOT EXISTS idx_cp_prev ON checkpoints(preview_hash);", nullptr, nullptr, nullptr);
+        return true;
+    }
+
+    bool store_preview_blob_locked(
+        const std::array<uint8_t, 16>& hash,
+        const PreviewBlobInput&        preview,
+        int64_t                        now_epoch
+    ) {
+        if (!db_ || preview.png_bytes.size() < 16u) return false;
+        const auto& sq = WinSqlite3Api::get();
+        void* st = nullptr;
+        const char* sql =
+            "INSERT OR IGNORE INTO preview_blobs(hash,width,height,canvas_w,canvas_h,data,last_used_epoch) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7);";
+        if (sq.prepare_v2(db_, sql, -1, &st, nullptr) != WinSqlite3Api::kOk || !st) {
+            return false;
+        }
+        sq.bind_blob(st, 1, hash.data(), 16, WinSqlite3Api::transient_dtor());
+        sq.bind_int(st, 2, preview.width);
+        sq.bind_int(st, 3, preview.height);
+        sq.bind_int(st, 4, preview.canvas_w);
+        sq.bind_int(st, 5, preview.canvas_h);
+        sq.bind_blob(st, 6, preview.png_bytes.data(), static_cast<int>(preview.png_bytes.size()), WinSqlite3Api::transient_dtor());
+        sq.bind_int64(st, 7, now_epoch);
+        const bool ok = (sq.step(st) == WinSqlite3Api::kDone);
+        sq.finalize(st);
+        return ok;
+    }
+
     mutable std::mutex mtx_;
     void*              db_ = nullptr;
     std::wstring       root_dir_;
