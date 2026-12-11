@@ -400,7 +400,7 @@ public:
                     active_->seed_y = snap.seed_y;
                     if (apply_session_refill(cfg)) {
                         show_hud(L"Smart Fill: Undid last dam / opening adjustment", 1400ULL);
-                        if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::TempLoopOff);
+                        if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
                     }
                     return true;
                 }
@@ -495,7 +495,7 @@ public:
             if (hit.kind != SmartFillPinHitKind::None &&
                 ((!shift && !ctrl) || (ctrl && !shift && hit.kind == SmartFillPinHitKind::PinchPin))) {
                 suppress_pen_until_ms_ = GetTickCount64() + 260ULL;
-                handle_pin_click(hit, cfg);
+                handle_pin_click(hit, cfg, ext);
                 return true;
             }
 
@@ -533,14 +533,14 @@ public:
                 // Short Shift+click: either hit a pin or attempt Far-Side Flip across an existing dam!
                 const SmartFillPinHit hit = hit_test_pins(static_cast<double>(cl.x), static_cast<double>(cl.y), 16.0);
                 if (hit.kind != SmartFillPinHitKind::None) {
-                    handle_pin_click(hit, cfg);
+                    handle_pin_click(hit, cfg, ext);
                 } else if (drag_kind_ == SmartFillOpKind::Dam) {
-                    try_far_side_flip(static_cast<int32_t>(std::floor(cx)), static_cast<int32_t>(std::floor(cy)), cfg);
+                    try_far_side_flip(static_cast<int32_t>(std::floor(cx)), static_cast<int32_t>(std::floor(cy)), cfg, ext);
                 } else {
                     invalidate_canvas();
                 }
             } else {
-                apply_manual_swipe(drag_kind_, drag_ax_, drag_ay_, drag_bx_, drag_by_, cfg);
+                apply_manual_swipe(drag_kind_, drag_ax_, drag_ay_, drag_bx_, drag_by_, cfg, ext);
             }
             return true;
         }
@@ -1435,7 +1435,7 @@ private:
         (void)cfg;
     }
 
-    void handle_pin_click(const SmartFillPinHit& hit, const TurboConfig& cfg) {
+    void handle_pin_click(const SmartFillPinHit& hit, const TurboConfig& cfg, const TurboConfigExt& ext) {
         if (!active_) return;
         active_->hist.push_back(SmartFillHistSnap{ active_->ops, active_->seed_x, active_->seed_y });
         if (active_->hist.size() > 32u) active_->hist.erase(active_->hist.begin());
@@ -1472,13 +1472,13 @@ private:
                                   active_->leak_pins.size(), active_->leak_pins.size() == 1u ? L"" : L"s");
                 }
                 show_hud(msg, 1800ULL);
-                if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::Activate);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Activate);
             }
         } else if (hit.kind == SmartFillPinHitKind::ClosedDam && hit.index < active_->ops.size()) {
             active_->ops.erase(active_->ops.begin() + static_cast<ptrdiff_t>(hit.index));
             if (apply_session_refill(cfg)) {
                 show_hud(L"Dam removed \u2014 gap reopened", 1400ULL);
-                if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::TempLoopOff);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
             }
         } else if (hit.kind == SmartFillPinHitKind::PinchPin && hit.index < active_->pinch_pins.size()) {
             const SmartFillPinchPin p = active_->pinch_pins[hit.index];
@@ -1497,20 +1497,21 @@ private:
             active_->ops.push_back(std::move(op));
             if (apply_session_refill(cfg)) {
                 show_hud(L"Let through \u2014 paint flowed past pinch", 1600ULL);
-                if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::TempLoopOn);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOn);
             }
         } else if (hit.kind == SmartFillPinHitKind::OpenedPinch && hit.index < active_->ops.size()) {
             active_->ops.erase(active_->ops.begin() + static_cast<ptrdiff_t>(hit.index));
             if (apply_session_refill(cfg)) {
                 show_hud(L"Blocked again \u2014 paint pulled back out of pocket", 1400ULL);
-                if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::TempLoopOff);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
             }
         }
         hovered_ = SmartFillPinHit{};
     }
 
     void apply_manual_swipe(
-        SmartFillOpKind kind, double ax, double ay, double bx, double by, const TurboConfig& cfg
+        SmartFillOpKind kind, double ax, double ay, double bx, double by,
+        const TurboConfig& cfg, const TurboConfigExt& ext
     ) {
         ensure_async_analysis_ready();
         if (!active_) return;
@@ -1552,7 +1553,7 @@ private:
                          ? L"Dam sealed nothing \u2014 Shift+drag from line to line across the gap"
                          : L"No empty space behind that line \u2014 Ctrl+drag across a line to let through",
                      1800ULL);
-            if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::HotReloadFail);
+            if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::HotReloadFail);
             invalidate_canvas();
             return;
         }
@@ -1563,15 +1564,15 @@ private:
                              ? L"Closed off \u2014 paint pulled back to the dam"
                              : L"Closed off \u2014 additional gap(s) still open",
                          1700ULL);
-                if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::Activate);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Activate);
             } else {
                 show_hud(L"Let through \u2014 paint flowed across the barrier", 1700ULL);
-                if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::TempLoopOn);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOn);
             }
         }
     }
 
-    void try_far_side_flip(int32_t click_x, int32_t click_y, const TurboConfig& cfg) {
+    void try_far_side_flip(int32_t click_x, int32_t click_y, const TurboConfig& cfg, const TurboConfigExt& ext) {
         ensure_async_analysis_ready();
         if (!active_) return;
         bool has_dam = false;
@@ -1603,7 +1604,7 @@ private:
         active_->seed_y = click_y;
         if (apply_session_refill(cfg)) {
             show_hud(L"Moved fill to this side \u2014 dam stays in place", 1600ULL);
-            if (cfg.hotkey_beep) play_turbo_sound_async(TurboSoundId::Refresh);
+            if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Refresh);
         }
     }
 

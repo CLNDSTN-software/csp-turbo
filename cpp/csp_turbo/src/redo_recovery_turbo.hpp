@@ -1591,7 +1591,7 @@ private:
                           32, ctx.previewed_label.c_str(),
                           remaining_branches);
             show_hud_toast(toast, ext);
-            if (ext.redo_recovery_beep) play_turbo_sound_async(TurboSoundId::RedoRecover);
+            if (ext.tool_sounds_enabled && ext.redo_recovery_beep) play_turbo_sound_async(TurboSoundId::RedoRecover);
             return true;
         }
 
@@ -1771,7 +1771,7 @@ private:
                       remaining_branches);
         show_hud_toast(toast, ext);
 
-        if (ext.redo_recovery_beep) {
+        if (ext.tool_sounds_enabled && ext.redo_recovery_beep) {
             play_turbo_sound_async(TurboSoundId::RedoRecover);
         }
         invalidate_palette_ui();

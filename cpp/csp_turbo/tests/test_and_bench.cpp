@@ -8993,6 +8993,28 @@ static int run_wave_b_audit_tests() {
                             }
                         }
                     }
+                    // v3.8.1: Tool sound chimes toggle defaults to ON and round-trips through TurboConfigExt INI
+                    {
+                        TurboConfigExt def_ext{};
+                        ok = ok && def_ext.tool_sounds_enabled;
+                        paths::ensure_log_dir();
+                        const std::wstring tmp_ini = paths::log_file(L"test_tool_sounds_toggle.ini");
+                        DeleteFileW(tmp_ini.c_str());
+                        // Missing key defaults to true
+                        ok = ok && load_config_ext(tmp_ini.c_str()).tool_sounds_enabled;
+                        // Round-trip false -> 0 -> false
+                        TurboConfig cfg{};
+                        TurboConfigExt ext_off{};
+                        ext_off.tool_sounds_enabled = false;
+                        save_config_to_ini(cfg, tmp_ini.c_str(), &ext_off);
+                        ok = ok && !load_config_ext(tmp_ini.c_str()).tool_sounds_enabled;
+                        // Round-trip true -> 1 -> true
+                        TurboConfigExt ext_on{};
+                        ext_on.tool_sounds_enabled = true;
+                        save_config_to_ini(cfg, tmp_ini.c_str(), &ext_on);
+                        ok = ok && load_config_ext(tmp_ini.c_str()).tool_sounds_enabled;
+                        DeleteFileW(tmp_ini.c_str());
+                    }
                     // v3.7.64: E69v6 pan/zoom-only pacer gate & E72 D3D11 flip default-off guard
                     {
                         TurboConfigExt def_ext{};

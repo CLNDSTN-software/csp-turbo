@@ -320,7 +320,7 @@ public:
         }
 
         invalidate_all_overlays();
-        if (cfg.hotkey_beep) {
+        if (ext.tool_sounds_enabled) {
             play_turbo_sound_async(next_on ? TurboSoundId::TempLoopOn : TurboSoundId::TempLoopOff);
         }
     }

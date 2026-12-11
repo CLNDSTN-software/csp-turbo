@@ -1488,6 +1488,8 @@ private:
         kWChkScrubNoteMerged,
         // 1 Streamlined Dropdown ("Scrubbing works: While playing / Any time")
         kWDdScrubWhen,
+        // v3.8.1 Tool sound chimes toggle (appended strictly at end — zero ABI impact)
+        kWChkToolSounds,
     };
 
     enum EditId : int {
@@ -2351,9 +2353,11 @@ private:
 
             // 2. Panel
             if (begin_section(kWSecGenPanel, L"Panel", false, kWNone, 0, 0, g0)) {
-                add_chk(kWChkOpenOnStart, L"Open this panel when CSP starts",        ix, y, iw); y += 22;
-                add_chk(kWChkTitleTag,    L"Show [Turbo] in the title bar",          ix, y, iw); y += 22;
-                add_chk(kWChkHotkeyBeep,  L"Beep when Turbo switches on or off",     ix, y, iw); y += 22;
+                add_chk(kWChkOpenOnStart, L"Open this panel when CSP starts",            ix, y, iw); y += 22;
+                add_chk(kWChkTitleTag,    L"Show [Turbo] in the title bar",              ix, y, iw); y += 22;
+                add_chk(kWChkHotkeyBeep,  L"Play sound when Turbo switches on or off",   ix, y, iw); y += 22;
+                add_chk(kWChkToolSounds,  L"Play sound chimes for tools",                ix, y, iw); y += 20;
+                add_help(L"Soft confirmation chimes for Smart Fill leak actions and other tools.", ix, y, iw, 22, 4);
                 end_section(g0);
             }
 
@@ -2467,6 +2471,7 @@ private:
             case kWChkOpenOnStart:     return cfg_.features_panel_open_on_start;
             case kWChkTitleTag:        return cfg_.startup_title_tag;
             case kWChkHotkeyBeep:      return cfg_.hotkey_beep;
+            case kWChkToolSounds:      return live_ext().tool_sounds_enabled;
             case kWChkAutoHotReload:   return cfg_.auto_hot_reload;
             case kWChkExpBrushDrawTurbo:return live_ext().exp_brush_draw_turbo;
             case kWChkExpGlStateShadow:return cfg_.accel_gl_state_shadow;
@@ -2610,6 +2615,7 @@ private:
             case kWChkOpenOnStart:     cfg_.features_panel_open_on_start = !cfg_.features_panel_open_on_start; break;
             case kWChkTitleTag:        cfg_.startup_title_tag          = !cfg_.startup_title_tag; break;
             case kWChkHotkeyBeep:      cfg_.hotkey_beep                = !cfg_.hotkey_beep; break;
+            case kWChkToolSounds:      if (auto* e = live_ext_mut()) e->tool_sounds_enabled = !e->tool_sounds_enabled; break;
             case kWChkAutoHotReload:   cfg_.auto_hot_reload            = !cfg_.auto_hot_reload; break;
             case kWChkExpBrushDrawTurbo:if (auto* e = live_ext_mut()) e->exp_brush_draw_turbo = !e->exp_brush_draw_turbo; break;
             case kWChkExpGlStateShadow: {

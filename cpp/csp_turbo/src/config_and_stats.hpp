@@ -257,6 +257,8 @@ struct TurboConfigExt {
     bool     exp_smart_fill_retro_unfill   = true;
     // v3.8.0 Streamlined Settings Panel: bitmask of open folding sections (default: Smart Fill | Canvas&VP | Hotkeys | Panel)
     uint32_t panel_open_sections_mask      = 0x0C21u;
+    // v3.8.1 Soft confirmation sound chimes for tools (Smart Fill leak actions, Temp Loop, Redo Recovery)
+    bool     tool_sounds_enabled           = true;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -925,6 +927,7 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.exp_smart_fill_retro_unfill    = GetPrivateProfileIntW(L"csp_turbo", L"exp_smart_fill_retro_unfill", 1, ini_path) != 0;
     ext.panel_open_sections_mask       = static_cast<uint32_t>(
         GetPrivateProfileIntW(L"csp_turbo", L"panel_open_sections_mask", 0x0C21, ini_path));
+    ext.tool_sounds_enabled            = GetPrivateProfileIntW(L"csp_turbo", L"tool_sounds_enabled", 1, ini_path) != 0;
     return ext;
 }
 
@@ -1075,6 +1078,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("exp_wt_prox_stale_ms",                ext->exp_wt_prox_stale_ms);
         add_bool("exp_smart_fill_retro_unfill",         ext->exp_smart_fill_retro_unfill);
         add_u32 ("panel_open_sections_mask",            ext->panel_open_sections_mask);
+        add_bool("tool_sounds_enabled",                 ext->tool_sounds_enabled);
     }
 
     std::string existing;
