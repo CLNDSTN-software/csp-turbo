@@ -1569,6 +1569,8 @@ private:
         // v3.8.5 Shift-Line Pressure min/max bounds (appended strictly at end — zero ABI impact)
         kWDdShiftLineMinPressure,
         kWDdShiftLineMaxPressure,
+        // v1.0.1 Smart Fill interactive leak detection max gap size (appended strictly at end — zero ABI impact)
+        kWDdSmartLeakMaxGap,
     };
 
     enum EditId : int {
@@ -2147,6 +2149,9 @@ private:
                 if (cfg_.feature_smart_fill) {
                     add_chk(kWChkExpSmartFillRetroUnfill, L"Mark leaks to fix after a fill", ix, y, iw); y += 20;
                     add_help(L"Rings show where color got out. Click one to close it.", ix, y, iw, 22, 6);
+                    if (ext.exp_smart_fill_retro_unfill) {
+                        add_dd_row(L"Detect gaps up to", kWDdSmartLeakMaxGap, ix, iw);
+                    }
                     add_dd_row(L"Fill onto", kWDdSmartMode, ix, iw);
                     add_num_row(L"Close gaps up to", kEdtSmartGap, 50, L"px", 20, ix, iw);
                     add_help(L"0 uses the Fill tool's setting", ix, y, iw, 0, 4);
@@ -3237,6 +3242,31 @@ private:
                 }
                 return items;
             }
+            case kWDdSmartLeakMaxGap: {
+                static constexpr uint32_t kPresets[7] = { 32u, 64u, 120u, 180u, 256u, 384u, 512u };
+                const uint32_t raw = live_ext().smart_fill_max_gap_px;
+                const uint32_t v = std::clamp<uint32_t>(raw == 0u ? 120u : raw, 16u, 512u);
+                std::vector<std::wstring> items = {
+                    L"32 px (Small)",
+                    L"64 px (Medium)",
+                    L"120 px (Default)",
+                    L"180 px (Large)",
+                    L"256 px (Very large)",
+                    L"384 px (Extra large)",
+                    L"512 px (Maximum)"
+                };
+                out_sel = -1;
+                for (int i = 0; i < 7; ++i) {
+                    if (kPresets[i] == v) { out_sel = i; break; }
+                }
+                if (out_sel < 0) {
+                    wchar_t cbuf[32]{};
+                    std::swprintf(cbuf, 32, L"%u px", v);
+                    items.push_back(cbuf);
+                    out_sel = 7;
+                }
+                return items;
+            }
             case kWDdPlayLmbAction:
                 out_sel = static_cast<int>(std::min<uint32_t>(live_ext().playback_lmb_action, 4u));
                 return {
@@ -3425,6 +3455,16 @@ private:
                         if (e->shift_line_min_pressure_pct > e->shift_line_max_pressure_pct) {
                             e->shift_line_min_pressure_pct = e->shift_line_max_pressure_pct;
                         }
+                        cfg_changed = true;
+                    }
+                }
+                break;
+            }
+            case kWDdSmartLeakMaxGap: {
+                static constexpr uint32_t kPresets[7] = { 32u, 64u, 120u, 180u, 256u, 384u, 512u };
+                if (idx >= 0 && idx < 7) {
+                    if (auto* e = live_ext_mut()) {
+                        e->smart_fill_max_gap_px = kPresets[idx];
                         cfg_changed = true;
                     }
                 }

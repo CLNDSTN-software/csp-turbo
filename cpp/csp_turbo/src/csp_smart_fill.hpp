@@ -575,6 +575,7 @@ private:
         sf::fill::smart::SmartFillMode    out_mode = sf::fill::smart::SmartFillMode::SameTransparent;
         bool                               use_behind = false;
         bool                               binarize_aa = false;
+        int32_t                            max_gap_px = 120;
         uint64_t                           session_gen = 0ULL;
 
         // Cached snapshot tiles for <5ms offline re-runs
@@ -605,6 +606,7 @@ private:
         int32_t                          bounds_x = 0;
         int32_t                          bounds_y = 0;
         int32_t                          gap_hint = 0;
+        int32_t                          max_gap_px = 120;
         int32_t                          seed_x = INT32_MIN;
         int32_t                          seed_y = INT32_MIN;
         SmartFillAnalysisResult          result{};
@@ -1393,11 +1395,12 @@ private:
             job->owner    = this;
             job->gen      = active_->session_gen;
             job->trace    = std::move(active_->trace);
-            job->bounds_x = active_->bounds.left;
-            job->bounds_y = active_->bounds.top;
-            job->gap_hint = active_->opts.gap;
-            job->seed_x   = active_->seed_x;
-            job->seed_y   = active_->seed_y;
+            job->bounds_x   = active_->bounds.left;
+            job->bounds_y   = active_->bounds.top;
+            job->gap_hint   = active_->opts.gap;
+            job->max_gap_px = active_->max_gap_px;
+            job->seed_x     = active_->seed_x;
+            job->seed_y     = active_->seed_y;
             {
                 std::lock_guard<std::mutex> lk(async_mtx_);
                 async_job_ = std::move(job);
@@ -1417,7 +1420,8 @@ private:
                         j->result = analyze_smart_fill_bottlenecks(
                             j->trace, j->bounds_x, j->bounds_y, {}, true, 0, 64,
                             j->gap_hint, j->seed_x, j->seed_y,
-                            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size());
+                            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+                            j->max_gap_px);
                         {
                             std::lock_guard<std::mutex> lk(b->async_mtx_);
                             j->done = true;
@@ -1436,7 +1440,8 @@ private:
                 async_job_->result = analyze_smart_fill_bottlenecks(
                     async_job_->trace, async_job_->bounds_x, async_job_->bounds_y, {}, true, 0, 64,
                     async_job_->gap_hint, async_job_->seed_x, async_job_->seed_y,
-                    lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size());
+                    lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+                    async_job_->max_gap_px);
                 async_job_->done = true;
                 async_pending_.store(false, std::memory_order_release);
                 active_->trace         = std::move(async_job_->trace);
@@ -1690,7 +1695,8 @@ private:
         auto analysis = analyze_smart_fill_bottlenecks(
             tr, active_->bounds.left, active_->bounds.top, active_->ops, true, 0, 64,
             active_->opts.gap, active_->seed_x, active_->seed_y,
-            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size()
+            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+            active_->max_gap_px
         );
 
         // 4. Atomic native Undo(1) + CommitFill(phase=3) with RedoRecovery capture suppressed!
@@ -1959,6 +1965,8 @@ private:
                 s->out_mode       = out_mode;
                 s->use_behind     = use_behind;
                 s->binarize_aa    = binarize_aa;
+                s->max_gap_px     = static_cast<int32_t>(std::clamp<uint32_t>(
+                    ext.smart_fill_max_gap_px == 0u ? 120u : ext.smart_fill_max_gap_px, 16u, 512u));
                 s->snapshot       = std::move(snap);
                 s->trace          = std::move(sf_trace);
                 s->execute_count  = 1u;
