@@ -254,6 +254,24 @@ public:
         show_frameless_fallback(owner_hwnd);
     }
 
+    bool is_visible() const noexcept {
+        if (fallback_frame_hwnd_ && IsWindow(fallback_frame_hwnd_) && IsWindowVisible(fallback_frame_hwnd_)) {
+            return true;
+        }
+        if (child_hwnd_ && IsWindow(child_hwnd_) && IsWindowVisible(child_hwnd_)) {
+            return true;
+        }
+        if (native_registered_ && native_view_ptr_) {
+            HWND host = nullptr;
+            int32_t rc[4]{};
+            bool vis = false;
+            if (query_native_view_rect_seh(native_view_ptr_, host, rc, vis) && vis) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void hide() noexcept {
         if (native_registered_ && fn_set_pal_vis_ && evt_show_id_ != 0) {
             __try {

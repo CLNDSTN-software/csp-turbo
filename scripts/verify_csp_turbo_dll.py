@@ -19,6 +19,113 @@ sys.path.insert(0, str(Path(__file__).parent))
 from map_vtables import PE64Analyzer
 
 
+def verify_source_guardrails(repo_root: Path) -> None:
+    """Enforce project-wide bug-prevention guardrails on C++ sources and INI configs."""
+    src_dir = repo_root / "cpp" / "csp_turbo" / "src"
+    test_dir = repo_root / "cpp" / "csp_turbo" / "tests"
+    src_files = sorted(list(src_dir.glob("*.hpp")) + list(src_dir.glob("*.cpp")))
+
+    def strip_line_comment(line: str) -> str:
+        # Remove // comments outside string literals
+        in_str = False
+        esc = False
+        for idx, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+            elif not in_str and ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+                return line[:idx]
+        return line
+
+    # Guardrail 1: No raw Win32 MessageBox* / DialogBox* calls in production UI headers/sources.
+    raw_dlg_re = re.compile(r"\b(?:MessageBox[AW]?|DialogBox(?:Param|Indirect|IndirectParam)?[AW]?)\s*\(")
+    raw_dlg_hits: list[str] = []
+
+    # Guardrail 2: Every RegisterClass* with a custom lpfnWndProc must use a per-generation unique class name
+    # (never a static string literal that causes 0xC0000005 after DLL hot-reload).
+    reg_cls_re = re.compile(r"\bRegisterClass(?:Ex)?[AW]\s*\(")
+    static_cls_re = re.compile(r'lpszClassName\s*=\s*L?"[^"]+"\s*;')
+    static_kcls_re = re.compile(r'kCls\s*\[\s*\]\s*=\s*L?"[^"]+"\s*;')
+    bad_regcls_hits: list[str] = []
+
+    # Guardrail 3: No hardcoded real user profile paths or local workspace paths in source/test files
+    # (allows only generic synthetic placeholders like Users\a, Users\u, Users\user, Users\artist, Users\test).
+    local_path_re = re.compile(
+        r"(?:[A-Za-z]:\\\\Users\\\\(?!(?:a|u|user|artist|test)(?:\\\\|$))"
+        r"|[A-Za-z]:/Users/(?!(?:a|u|user|artist|test)(?:/|$))"
+        r"|[D-Z]:(?:\\\\|/)T3(?:\\\\|/))",
+        re.I,
+    )
+    local_path_hits: list[str] = []
+
+    for f in src_files:
+        lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for i, raw_ln in enumerate(lines, 1):
+            code_ln = strip_line_comment(raw_ln)
+            if not code_ln.strip():
+                continue
+            if raw_dlg_re.search(code_ln):
+                raw_dlg_hits.append(f"{f.name}:{i}: {code_ln.strip()}")
+            if reg_cls_re.search(code_ln):
+                ctx = "\n".join(strip_line_comment(x) for x in lines[max(0, i - 18) : i + 1])
+                uses_def_wndproc = "DefWindowProcW" in ctx or "DefWindowProcA" in ctx
+                if not uses_def_wndproc and (static_cls_re.search(ctx) or static_kcls_re.search(ctx)):
+                    bad_regcls_hits.append(f"{f.name}:{i}: static lpszClassName with custom WndProc (use _%p per-generation name)")
+            if f.name != "paths.hpp" and local_path_re.search(code_ln):
+                local_path_hits.append(f"{f.name}:{i}: {code_ln.strip()}")
+
+    if test_dir.exists():
+        for tf in sorted(test_dir.glob("*.cpp")):
+            for i, raw_ln in enumerate(tf.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                code_ln = strip_line_comment(raw_ln)
+                if local_path_re.search(code_ln):
+                    local_path_hits.append(f"{tf.name}:{i}: {code_ln.strip()}")
+
+    assert not raw_dlg_hits, (
+        "Raw Win32 MessageBox/DialogBox forbidden (use show_csp_modal_dialog + query_csp_theme from csp_theme.hpp):\n  "
+        + "\n  ".join(raw_dlg_hits)
+    )
+    assert not bad_regcls_hits, (
+        "Static Win32 window class names crash CSP after hot-reload (format with _%p or _%llX):\n  "
+        + "\n  ".join(bad_regcls_hits)
+    )
+    assert not local_path_hits, (
+        "Hardcoded local user/dev paths forbidden in source/tests:\n  "
+        + "\n  ".join(local_path_hits)
+    )
+
+    # Guardrail 4: Every Timeline UI draw detour (detour_tl_*_draw) in dllmain.cpp must enter ScopedPureUiOverlayOp
+    # so UI offscreen writes never poison is_active_brush_stroke(), GPU dirty flags, or RunningFileHistory.
+    dll_lines = (src_dir / "dllmain.cpp").read_text(encoding="utf-8").splitlines()
+    tl_draw_re = re.compile(r"^\s*static\s+void\s+__fastcall\s+(detour_tl_[a-z0-9_]*draw)\s*\(")
+    missing_ui_scope: list[str] = []
+    for i, raw_ln in enumerate(dll_lines, 1):
+        m = tl_draw_re.match(raw_ln)
+        if m:
+            body_head = "\n".join(dll_lines[i : min(len(dll_lines), i + 10)])
+            if "ScopedPureUiOverlayOp" not in body_head:
+                missing_ui_scope.append(f"dllmain.cpp:{i} ({m.group(1)}) missing ScopedPureUiOverlayOp")
+    assert not missing_ui_scope, (
+        "Timeline UI draw detours must enter ScopedPureUiOverlayOp:\n  "
+        + "\n  ".join(missing_ui_scope)
+    )
+
+    # Guardrail 5: Root csp_turbo.ini and bin/csp_turbo.ini must stay mirrored when both exist.
+    ini_root = repo_root / "csp_turbo.ini"
+    ini_bin = repo_root / "bin" / "csp_turbo.ini"
+    if ini_root.exists() and ini_bin.exists():
+        assert ini_root.read_text(encoding="utf-8") == ini_bin.read_text(encoding="utf-8"), (
+            f"INI drift detected: {ini_root} != {ini_bin}. Mirror all INI changes to both files."
+        )
+
+    print("[PASS] Project guardrails verified (0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws, INI mirrored, 0 local dev paths)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Verify CSP-Turbo DLL hooks, symbol map, and LoadLibrary smoke test.")
     parser.add_argument("--dll", type=str, default=None, help="Path to DLL to smoke-test (default: bin/CSP-Turbo-Core.dll)")
@@ -26,6 +133,7 @@ def main() -> None:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
+    verify_source_guardrails(repo_root)
     exe = Path(r"C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\CLIPStudioPaint.exe")
     dll_src = (repo_root / "cpp" / "csp_turbo" / "src" / "dllmain.cpp").read_text(encoding="utf-8")
     pe = PE64Analyzer(exe)
@@ -95,6 +203,17 @@ def main() -> None:
         ("CanvasView::SetRotationCore", 0x2AEA6A0, "kPrologueCanvasSetRotationCore"),
         ("CanvasView::SetZoomCore", 0x2AEC5A0, "kPrologueCanvasSetZoomCore"),
         ("PWToolManager::SelectSubTool", 0x2B210C0, "kPrologueSelectSubTool"),
+        ("URToolBarModel::SaveDefault", 0x11378F0, "kPrologueToolBarSaveDefault"),
+        ("URToolBarModel::NotifyChanged", 0x1138120, "kPrologueToolBarNotifyChanged"),
+        ("URToolBarView::PlaceButtons", 0x1142690, "kPrologueToolBarPlaceButtons"),
+        ("PWVectorStroke::FinishPoints", 0x2412A90, "kPrologueStrokeFinishPoints"),
+        ("PWBrushTool::MouseDrag", 0x3006730, "kPrologueBrushMouseDrag"),
+        ("PWBrushToolStroke::DrawStraightLine", 0x326A270, "kPrologueBrushDrawStraightLine"),
+        ("CanvasViewRenderer::ClearPreCache", 0x2508500, "kPrologueClearPreCache"),
+        ("CanvasViewRenderer::LoadPreCachedFrame", 0x2508870, "kPrologueLoadPreCachedFrame"),
+        ("PlayMgr::Start", 0x2EE2BF0, "kProloguePlayMgrStart"),
+        ("PlayMgr::Stop", 0x2EE3C00, "kProloguePlayMgrStop"),
+        ("PlayMgr::PlayStartCmd", 0x2EE4CF0, "kProloguePlayStartCmd"),
         ("PWTimeLineController::StartPlayback", 0x2BB4190, "kPrologueTimelineCtrlStart"),
         ("PWTimeLineController::SetTrackOpenImpl", 0x2BBDDA0, "kPrologueTlSetTrackOpenImpl"),
         ("AutoActionMgr::GetAutoActionMenu", 0x2BE2E50, "kPrologueGetAutoActionMenu"),
@@ -177,6 +296,12 @@ def main() -> None:
         ("TileCursor::LockCurrentTile", 0x34AE200, "kPrologueTileCursorLockCurrent"),
         ("CanvasViewRenderer::Paint", 0x2508AE0, "kPrologueCanvasViewPaint"),
         ("CanvasRulerView::RebuildCache", 0x2FEF6C0, "kPrologueCanvasRulerRebuild"),
+        ("PWBooth::ExecuteDrop", 0x1CA2010, "kPrologueBoothExecuteDrop"),
+        ("PWBooth::OnDropView", 0x1CAC4D0, "kPrologueBoothOnDropView"),
+        ("PWDock::OnChildRemoved", 0x1C7A2E0, "kPrologueDockOnChildRemoved"),
+        ("PWToolManager::SetParamSLength", 0x04A8190, "kPrologueSetParamSLength"),
+        ("PWToolManager::SetParamSLengthOnVData", 0x04A83B0, "kPrologueSetParamSLengthOnVData"),
+        ("PWBrushSizeChange::MouseDrag", 0x30F3CE0, "kPrologueBrushSizeChangeDrag"),
     ]
     for name, rva, sym in hooks:
         m = re.search(rf"{sym}\[\d+\]\s*=\s*\{{([^}}]+)\}}", dll_src)

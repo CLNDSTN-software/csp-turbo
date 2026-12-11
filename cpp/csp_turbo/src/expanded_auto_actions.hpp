@@ -3312,6 +3312,12 @@ public:
         }
     }
 
+    // Native CSP Play/Stop command dispatcher ("animationplaystop") so PlaybackScrubEngine resumes
+    // through CSP's official PlayMgr::Start (keeping [PlayMgr + 0x78] and the Play/Stop button synced).
+    bool trigger_native_play_stop_command() const noexcept {
+        return dispatch_evtid_by_ascii("742DEA58-ED6B-4402-BC11-20DFC6D08040", "animationplaystop");
+    }
+
     void sync_timeline_to_layer_selection_on_ui_thread(bool feature_enabled) noexcept {
         if (!feature_enabled) {
             parity_state_ = actions_dsl::TimelineParityState{};
@@ -4585,6 +4591,35 @@ public:
 
     void open_visual_studio(HWND owner_hwnd = nullptr);
     void open_my_actions_window(HWND owner_hwnd = nullptr);
+
+    uint32_t hide_windows_for_stock_mode() noexcept {
+        uint32_t mask = 0u;
+        if (palette_host_.is_visible())    mask |= 1u;
+        if (my_actions_host_.is_visible()) mask |= 2u;
+        recording_active_.store(false, std::memory_order_release);
+        pending_parity_sync_.store(false, std::memory_order_release);
+        if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
+            KillTimer(mh, kTimerLayerTrigger);
+            KillTimer(mh, kTimerKeyHold);
+            KillTimer(mh, kTimerRecorderPoll);
+            KillTimer(mh, kTimerTimelineParity);
+        }
+        MSG deact{};
+        deact.message = WM_ACTIVATEAPP;
+        deact.wParam  = 0;
+        on_pretranslate_key_msg(&deact, false);
+        if (HWND th = toast_hwnd_.load(std::memory_order_acquire); th && IsWindow(th)) {
+            ShowWindow(th, SW_HIDE);
+        }
+        palette_host_.hide();
+        my_actions_host_.hide();
+        return mask;
+    }
+
+    void restore_windows_from_stock_mode(uint32_t mask, HWND owner_hwnd) noexcept {
+        if ((mask & 1u) != 0u) open_visual_studio(owner_hwnd);
+        if ((mask & 2u) != 0u) open_my_actions_window(owner_hwnd);
+    }
 
     // Called when a hot-reload deactivates this generation: tear down ONLY per-generation
     // hidden message/toast HWNDs (keep palette_host_ & my_actions_host_ alive for the new generation to adopt!).
@@ -10085,8 +10120,18 @@ private:
                 return TRUE;
             }
             if (m == WM_SETCURSOR && s) {
+                HCURSOR want = csp_arrow_cursor();
+                if (reinterpret_cast<HWND>(wp) == h && LOWORD(lp) == HTCLIENT) {
+                    POINT pt{};
+                    RECT cr{};
+                    if (GetCursorPos(&pt) && ScreenToClient(h, &pt) && GetClientRect(h, &cr)) {
+                        if (pt.y >= 1 && pt.y < 25 && pt.x >= cr.right - 26 && pt.x < cr.right - 1) {
+                            want = csp_hand_cursor();
+                        }
+                    }
+                }
                 LRESULT cres = 0;
-                if (handle_csp_hosted_setcursor(h, wp, lp, cres)) return cres;
+                if (handle_csp_hosted_setcursor(h, wp, lp, cres, want)) return cres;
             }
             if (m == WM_NCHITTEST && s) {
                 POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -14700,6 +14745,9 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::studio_wnd_proc(HWND hwnd, UI
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_SHOWWINDOW:
+            if (wp == FALSE && st) close_all_studio_popups(st);
+            break;
         case WM_NCPAINT:
             return 0;
         case WM_NCCALCSIZE:
@@ -14709,8 +14757,13 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::studio_wnd_proc(HWND hwnd, UI
         case WM_NCHITTEST:
             return HTCLIENT;
         case WM_SETCURSOR: {
+            const bool over_interactive =
+                (st->hover_action != -1 || st->hover_act_chk != -1 || st->hover_act_del != -1 ||
+                 st->hover_palette != -1 || st->hover_canvas != -1 || st->hover_canvas_btn != -1 ||
+                 st->hover_doc != -1 || st->hover_btn != -1 || st->hover_sb != -1 ||
+                 st->dragging || st->drag_act || st->drag_sb_pane != -1);
             LRESULT cur_res = 0;
-            if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res)) {
+            if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res, over_interactive ? csp_hand_cursor() : csp_arrow_cursor())) {
                 return cur_res;
             }
             break;
@@ -15270,6 +15323,10 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::studio_wnd_proc(HWND hwnd, UI
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
                 InvalidateRect(hwnd, nullptr, FALSE);
+                const bool over_interactive =
+                    (nha != -1 || nhac != -1 || nhad != -1 || nhp != -1 ||
+                     nhc != -1 || nhcb != -1 || nhd != -1 || nhb != -1 || nhsb != -1);
+                sync_hosted_hover_cursor(hwnd, over_interactive);
             }
             return 0;
         }
@@ -17102,8 +17159,11 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::my_actions_wnd_proc(HWND hwnd
         case WM_NCHITTEST:
             return HTCLIENT;
         case WM_SETCURSOR: {
+            const bool over_interactive =
+                (st->hover_btn != -1 || st->hover_idx != -1 || st->hover_sb != 0 ||
+                 st->drag_sb || st->drag_act);
             LRESULT cur_res = 0;
-            if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res)) {
+            if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res, over_interactive ? csp_hand_cursor() : csp_arrow_cursor())) {
                 return cur_res;
             }
             break;
@@ -17219,10 +17279,12 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::my_actions_wnd_proc(HWND hwnd
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
                 InvalidateRect(hwnd, nullptr, FALSE);
+                sync_hosted_hover_cursor(hwnd, nhb != -1 || nhsb != 0 || nhi != -1);
             }
             return 0;
         }
         case WM_MOUSELEAVE: {
+            notify_csp_cursor_changed();
             if (st->hover_btn != -1 || st->hover_sb != 0 || st->hover_idx != -1) {
                 st->hover_btn = -1;
                 st->hover_sb  = 0;

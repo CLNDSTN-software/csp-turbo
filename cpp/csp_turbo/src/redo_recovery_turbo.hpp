@@ -215,6 +215,21 @@ public:
         invalidate_palette_ui();
     }
 
+    bool is_palette_visible() const noexcept { return palette_host_.is_visible(); }
+
+    void hide_for_stock_mode() noexcept {
+        palette_host_.hide();
+        if (hud_until_ms_.exchange(0ULL, std::memory_order_acq_rel) != 0ULL) {
+            if (HWND ch = canvas_hwnd_.load(std::memory_order_acquire); ch && IsWindow(ch)) {
+                RECT cr{};
+                if (GetClientRect(ch, &cr) && cr.right > 0 && cr.bottom > 0) {
+                    RECT hrc{ 0, 0, cr.right, (cr.bottom < 96) ? cr.bottom : 96 };
+                    RedrawWindow(ch, &hrc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                }
+            }
+        }
+    }
+
     void bind_live_ext_ptr(const TurboConfigExt* ext) noexcept {
         live_ext_ptr_ = ext;
     }
@@ -2887,8 +2902,9 @@ private:
                 return 0;
             }
             case WM_SETCURSOR: {
+                const bool over_interactive = (st->hov_btn != -1 || st->hov_idx != -1);
                 LRESULT cres = 0;
-                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cres)) return cres;
+                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cres, over_interactive ? csp_hand_cursor() : csp_arrow_cursor())) return cres;
                 break;
             }
             case WM_APP + 0x51:
@@ -2939,10 +2955,12 @@ private:
                     TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                     TrackMouseEvent(&tme);
                     InvalidateRect(hwnd, nullptr, FALSE);
+                    sync_hosted_hover_cursor(hwnd, hb != -1 || hr != -1);
                 }
                 return 0;
             }
             case WM_MOUSELEAVE:
+                notify_csp_cursor_changed();
                 if (st->hov_btn != -1 || st->hov_idx != -1) {
                     st->hov_btn = -1;
                     st->hov_idx = -1;

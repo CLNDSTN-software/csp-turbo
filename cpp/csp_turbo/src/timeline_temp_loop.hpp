@@ -91,36 +91,48 @@ public:
         fn_raw_set_class_long_ = fn;
     }
 
-    // Queried by iat_SetClassLongPtrW(GCLP_HCURSOR) so CSP's own WM_SETCURSOR/WM_MOUSEMOVE
-    // never resets the class cursor back to IDC_ARROW while hovering our button or loop handles!
-    HCURSOR desired_cursor_for_hwnd(HWND hwnd) const noexcept {
-        if (!hwnd) return nullptr;
-        if (btn_hover_ && btn_valid_.load(std::memory_order_acquire)) {
+    // Queried by BOTH iat_SetClassLongPtrW(GCLP_HCURSOR) and iat_SetCursor so CSP's own
+    // WM_SETCURSOR/WM_MOUSEMOVE/Wintab never resets the cursor back to IDC_ARROW while hovering
+    // our button or loop handles (including first-frame WM_SETCURSOR before WM_MOUSEMOVE!).
+    HCURSOR desired_cursor_for_hwnd(HWND hwnd, const POINT* opt_spt = nullptr) const noexcept {
+        if (drag_mode_ != kDragNone) {
+            HWND host = drag_host_ ? drag_host_ : ruler_host_hwnd_.load(std::memory_order_acquire);
+            if (host && (!hwnd || hwnd == host || IsChild(host, hwnd))) {
+                return (drag_mode_ == kDragBand) ? cur_sizeall_ : cur_sizewe_;
+            }
+        }
+        const bool has_btn   = btn_valid_.load(std::memory_order_acquire);
+        const bool has_ruler = loop_on_.load(std::memory_order_acquire) && ruler_valid_.load(std::memory_order_acquire);
+        if (!has_btn && !has_ruler) return nullptr;
+
+        POINT spt{};
+        if (opt_spt) spt = *opt_spt;
+        else if (!GetCursorPos(&spt)) return nullptr;
+
+        if (screen_tl_valid_.load(std::memory_order_acquire) && !is_screen_pt_near_timeline(spt, 24)) {
+            return nullptr;
+        }
+        if (has_btn) {
             HWND bhost = btn_host_hwnd_.load(std::memory_order_acquire);
-            if (bhost && (hwnd == bhost || IsChild(bhost, hwnd))) {
-                POINT spt{};
-                if (GetCursorPos(&spt) && is_cursor_on_host(bhost, spt)) {
-                    POINT cpt = spt;
-                    if (ScreenToClient(bhost, &cpt) && PtInRect(&btn_rc_, cpt)) {
-                        return cur_hand_;
-                    }
+            if (bhost && (!hwnd || hwnd == bhost || IsChild(bhost, hwnd)) && is_cursor_on_host(bhost, spt)) {
+                POINT cpt = spt;
+                if (ScreenToClient(bhost, &cpt) && PtInRect(&btn_rc_, cpt)) {
+                    return cur_hand_;
                 }
             }
         }
-        if (!loop_on_.load(std::memory_order_acquire) || !ruler_valid_.load(std::memory_order_acquire)) {
-            return nullptr;
-        }
-        HWND host = ruler_host_hwnd_.load(std::memory_order_acquire);
-        if (!host || (hwnd != host && !IsChild(host, hwnd))) return nullptr;
-        if (drag_mode_ != kDragNone) {
-            return (drag_mode_ == kDragBand) ? cur_sizeall_ : cur_sizewe_;
-        }
-        if (hover_part_ != kDragNone) {
-            POINT spt{};
-            if (GetCursorPos(&spt) && is_cursor_on_host(host, spt)) {
-                POINT cpt = spt;
-                if (ScreenToClient(host, &cpt) && PtInRect(&ruler_rect_, cpt)) {
-                    return (hover_part_ == kDragBand) ? cur_sizeall_ : cur_sizewe_;
+        if (has_ruler) {
+            HWND rhost = ruler_host_hwnd_.load(std::memory_order_acquire);
+            if (rhost && (!hwnd || hwnd == rhost || IsChild(rhost, hwnd)) && is_cursor_on_host(rhost, spt)) {
+                POINT rpt = spt;
+                if (ScreenToClient(rhost, &rpt) && PtInRect(&ruler_rect_, rpt)) {
+                    if (hover_part_ != kDragNone) {
+                        return (hover_part_ == kDragBand) ? cur_sizeall_ : cur_sizewe_;
+                    }
+                    const DragMode hit = hit_test_ruler_core(rpt.x, rpt.y, drag_band_enabled_.load(std::memory_order_relaxed));
+                    if (hit != kDragNone) {
+                        return (hit == kDragBand) ? cur_sizeall_ : cur_sizewe_;
+                    }
                 }
             }
         }
@@ -138,6 +150,56 @@ public:
         btn_valid_.store(false, std::memory_order_release);
         frame_data_valid_.store(false, std::memory_order_release);
         cleanup_all_orphan_buttons_in_process();
+    }
+
+    void on_settings_changed(bool active) noexcept {
+        if (!active) {
+            abort_drag();
+            restore_hover_cursor();
+            btn_hover_          = false;
+            hover_part_         = kDragNone;
+            btn_click_consumed_ = false;
+
+            const HWND bh = btn_host_hwnd_.load(std::memory_order_acquire);
+            const HWND rh = ruler_host_hwnd_.load(std::memory_order_acquire);
+            const HWND fh = frame_data_host_hwnd_.load(std::memory_order_acquire);
+            const RECT brc = btn_rc_;
+            const RECT rrc = ruler_rect_;
+            const RECT frc = frame_data_rc_;
+
+            btn_valid_.store(false, std::memory_order_release);
+            ruler_valid_.store(false, std::memory_order_release);
+            frame_data_valid_.store(false, std::memory_order_release);
+            screen_tl_valid_.store(false, std::memory_order_release);
+
+            auto redraw_rect = [](HWND h, const RECT& r) noexcept {
+                if (h && IsWindow(h) && r.right > r.left && r.bottom > r.top) {
+                    RECT ir = r;
+                    InflateRect(&ir, 4, 4);
+                    RedrawWindow(h, &ir, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                }
+            };
+            redraw_rect(bh, brc);
+            redraw_rect(rh, rrc);
+            redraw_rect(fh, frc);
+            return;
+        }
+
+        screen_tl_valid_.store(false, std::memory_order_release);
+        last_child_scan_ms_ = 0ULL;
+        const HWND lh = layout_host_hwnd_.load(std::memory_order_acquire);
+        const HWND bh = btn_host_hwnd_.load(std::memory_order_acquire);
+        const HWND rh = ruler_host_hwnd_.load(std::memory_order_acquire);
+        if (lh && IsWindow(lh)) InvalidateRect(lh, nullptr, FALSE);
+        if (bh && bh != lh && IsWindow(bh)) InvalidateRect(bh, nullptr, FALSE);
+        if (rh && rh != lh && rh != bh && IsWindow(rh)) InvalidateRect(rh, nullptr, FALSE);
+    }
+
+    bool has_visible_overlay_state() const noexcept {
+        return btn_valid_.load(std::memory_order_acquire) ||
+               ruler_valid_.load(std::memory_order_acquire) ||
+               frame_data_valid_.load(std::memory_order_acquire) ||
+               btn_hover_ || hover_part_ != kDragNone || drag_mode_ != kDragNone;
     }
 
     bool is_loop_active(const TurboConfig& cfg, const TurboConfigExt& ext) const noexcept {
@@ -191,7 +253,10 @@ public:
     void on_layout_draw(void* layout_view, const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
         if (!layout_view) return;
         layout_view_.store(layout_view, std::memory_order_release);
-        refresh_live_geometry(cfg, ext, true);
+        // v3.8.7: Never force two 256-384 node SEH view-tree walks on every Timeline pan frame!
+        // refresh_live_geometry() already rescans immediately whenever layout_rect_/ruler_rect_
+        // changes, btn_valid_ is false, or 1000ms has elapsed.
+        refresh_live_geometry(cfg, ext, false);
     }
 
     // Non-destructive scoped override for PWTimeLinePlayer::Start & OnTimerTick!
@@ -261,7 +326,14 @@ public:
         return screen_tl_valid_.load(std::memory_order_acquire);
     }
 
-    bool get_layout_rect(RECT& out) const noexcept {
+    bool get_layout_rect(RECT& out, HWND expected_host = nullptr) const noexcept {
+        if (!layout_valid_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (expected_host != nullptr &&
+            layout_host_hwnd_.load(std::memory_order_acquire) != expected_host) {
+            return false;
+        }
         if (layout_rect_.right > layout_rect_.left && layout_rect_.bottom > layout_rect_.top) {
             out = layout_rect_;
             return true;
@@ -399,6 +471,8 @@ public:
             }
         }
 
+        drag_band_enabled_.store(ext.temp_loop_drag_band != 0, std::memory_order_relaxed);
+
         // 2. Active handle / band drag (takes priority while dragging)
         if (drag_mode_ != kDragNone) {
             HWND host = drag_host_ ? drag_host_ : ruler_host_hwnd_.load(std::memory_order_acquire);
@@ -407,8 +481,8 @@ public:
                 restore_hover_cursor();
                 return false;
             }
-            if (m == WM_MOUSEMOVE) {
-                if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+            if (m == WM_MOUSEMOVE || m == 0x0245u /*WM_POINTERUPDATE*/ || m == 0x7FF0u /*WT_PACKET*/) {
+                if (m == WM_MOUSEMOVE && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
                     end_drag(false);
                     restore_hover_cursor();
                     return false;
@@ -422,14 +496,22 @@ public:
                 if (want && GetCursor() != want) SetCursor(want);
                 return true;
             }
-            if (m == WM_LBUTTONUP || m == WM_CAPTURECHANGED) {
+            if (m == WM_LBUTTONUP || m == 0x0247u /*WM_POINTERUP*/ || m == WM_CAPTURECHANGED) {
                 end_drag(false);
                 restore_hover_cursor();
-                return (m == WM_LBUTTONUP);
+                return (m == WM_LBUTTONUP || m == 0x0247u);
             }
             if (m == WM_RBUTTONDOWN || ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && msg->wParam == VK_ESCAPE)) {
                 end_drag(true /* cancel & revert */);
                 restore_hover_cursor();
+                return true;
+            }
+            return false;
+        }
+
+        if (m == WM_LBUTTONUP || m == 0x0247u /*WM_POINTERUP*/) {
+            if (btn_click_consumed_) {
+                btn_click_consumed_ = false;
                 return true;
             }
             return false;
@@ -452,19 +534,29 @@ public:
             return false;
         }
 
-        if (m != WM_MOUSEMOVE && m != WM_LBUTTONDOWN && m != WM_LBUTTONDBLCLK) {
+        const bool is_wintab_pkt = (m == 0x7FF0u /*WT_PACKET*/);
+        const bool is_move = (m == WM_MOUSEMOVE || m == 0x0245u /*WM_POINTERUPDATE*/ || is_wintab_pkt);
+        const bool is_down = (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK || m == 0x0246u /*WM_POINTERDOWN*/);
+        if (!is_move && !is_down) {
             return false;
         }
-        // v3.7.6: Zero hover/geometry/WindowFromPoint overhead while panning, zooming, or drawing on canvas!
+        // v3.7.6 / v3.8.7: Zero hover/geometry/WindowFromPoint overhead while panning, zooming, or drawing!
+        // Covers BOTH WM_MOUSEMOVE AND Wintab WT_PACKET / WM_POINTERUPDATE during Space/MMB/button drags.
         if (m == WM_MOUSEMOVE && (msg->wParam & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) != 0) {
+            return false;
+        }
+        if (is_move &&
+            (((GetKeyState(VK_SPACE) | GetKeyState(VK_MBUTTON)) & 0x8000) != 0 ||
+             (m != WM_MOUSEMOVE && (GetKeyState(VK_LBUTTON) & 0x8000) != 0))) {
             return false;
         }
 
         // v3.7.33: 0-syscall screen-space fast reject for BOTH main_hwnd AND child canvas HWNDs
         // (eliminates 100% of live-measured NtUserWindowFromPoint + GetCursorPos + IsChild storms
         //  during canvas pen/mouse hover and brush strokes!).
-        if (screen_tl_valid_.load(std::memory_order_acquire) &&
-            !is_screen_pt_near_timeline(msg->pt, 32)) {
+        const bool have_msg_pt = (msg->pt.x != 0 || msg->pt.y != 0);
+        if (screen_tl_valid_.load(std::memory_order_acquire) && have_msg_pt &&
+            !is_screen_pt_near_timeline(msg->pt, is_wintab_pkt ? 48 : 32)) {
             if (btn_hover_ || hover_part_ != kDragNone) {
                 btn_hover_ = false;
                 hover_part_ = kDragNone;
@@ -474,11 +566,22 @@ public:
             return false;
         }
 
-        // Refresh live geometry when mouse is on a Timeline host so hit-tests NEVER use stale rects!
+        // Refresh live geometry when mouse/stylus is on a Timeline host (or bootstrap once if uncached!)
         HWND bhost = btn_host_hwnd_.load(std::memory_order_acquire);
         HWND rhost = ruler_host_hwnd_.load(std::memory_order_acquire);
-        const bool on_btn_win   = (bhost && (msg->hwnd == bhost || (IsWindow(bhost) && IsChild(bhost, msg->hwnd))));
-        const bool on_ruler_win = (rhost && (msg->hwnd == rhost || (IsWindow(rhost) && IsChild(rhost, msg->hwnd))));
+        if (!bhost && !rhost) {
+            const uint64_t now_boot = GetTickCount64();
+            if ((now_boot - last_boot_probe_ms_) >= 250ULL) {
+                last_boot_probe_ms_ = now_boot;
+                refresh_live_geometry(cfg, ext, false);
+                bhost = btn_host_hwnd_.load(std::memory_order_acquire);
+                rhost = ruler_host_hwnd_.load(std::memory_order_acquire);
+            }
+        }
+        // Note: Wintab WT_PACKET (0x7FF0) is posted to CSP's main frame HWND even for floating palettes,
+        // so bypass msg->hwnd matching for is_wintab_pkt and rely on WindowFromPoint(spt) below!
+        const bool on_btn_win   = (bhost && (is_wintab_pkt || msg->hwnd == bhost || (IsWindow(bhost) && IsChild(bhost, msg->hwnd))));
+        const bool on_ruler_win = (rhost && (is_wintab_pkt || msg->hwnd == rhost || (IsWindow(rhost) && IsChild(rhost, msg->hwnd))));
         if (!on_btn_win && !on_ruler_win) {
             if (btn_hover_ || hover_part_ != kDragNone) {
                 btn_hover_ = false;
@@ -509,11 +612,11 @@ public:
         rhost = ruler_host_hwnd_.load(std::memory_order_acquire);
 
         POINT spt{};
-        GetCursorPos(&spt);
+        if (!GetCursorPos(&spt)) spt = msg->pt;
 
         // 3. Native Timeline-attached Toggle Button hover & click (runs even when Temp Loop is OFF!)
         if (btn_valid_.load(std::memory_order_acquire) && bhost && IsWindow(bhost) &&
-            (msg->hwnd == bhost || IsChild(bhost, msg->hwnd)) &&
+            (is_wintab_pkt || msg->hwnd == bhost || IsChild(bhost, msg->hwnd)) &&
             is_cursor_on_host(bhost, spt)) {
             POINT cpt = spt;
             ScreenToClient(bhost, &cpt);
@@ -522,19 +625,24 @@ public:
                     hover_part_ = kDragNone;
                     invalidate_ruler();
                 }
-                if (m == WM_MOUSEMOVE) {
+                if (is_move) {
                     if (!btn_hover_) {
                         btn_hover_ = true;
                         invalidate_button();
                     }
                     if (cur_hand_) {
-                        apply_hover_cursor(msg->hwnd, cur_hand_);
+                        apply_hover_cursor(is_wintab_pkt ? bhost : msg->hwnd, cur_hand_);
                         if (GetCursor() != cur_hand_) SetCursor(cur_hand_);
                     }
                     return true;
                 }
-                if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) {
-                    toggle_temp_loop(cfg, ext);
+                if (is_down) {
+                    const uint64_t now_t = GetTickCount64();
+                    btn_click_consumed_ = true;
+                    if (m != WM_LBUTTONDOWN || (now_t - last_btn_toggle_ms_) >= 40ULL) {
+                        last_btn_toggle_ms_ = now_t;
+                        toggle_temp_loop(cfg, ext);
+                    }
                     return true;
                 }
             }
@@ -550,7 +658,7 @@ public:
 
         // 4. Ruler handle / outline band hover & drag (only when Temp Loop is ON)
         if (!loop_on_.load(std::memory_order_acquire) || !ruler_valid_.load(std::memory_order_acquire) ||
-            !rhost || !IsWindow(rhost) || !(msg->hwnd == rhost || IsChild(rhost, msg->hwnd)) ||
+            !rhost || !IsWindow(rhost) || !(is_wintab_pkt || msg->hwnd == rhost || IsChild(rhost, msg->hwnd)) ||
             !is_cursor_on_host(rhost, spt)) {
             if (hover_part_ != kDragNone) {
                 hover_part_ = kDragNone;
@@ -576,14 +684,14 @@ public:
         }
 
         const DragMode hit = hit_test_ruler(rpt.x, rpt.y, ext);
-        if (m == WM_MOUSEMOVE) {
+        if (is_move) {
             if (hit != hover_part_) {
                 hover_part_ = hit;
                 invalidate_ruler();
             }
             if (hit != kDragNone) {
                 HCURSOR want = (hit == kDragBand) ? cur_sizeall_ : cur_sizewe_;
-                apply_hover_cursor(msg->hwnd, want);
+                apply_hover_cursor(is_wintab_pkt ? rhost : msg->hwnd, want);
                 if (want && GetCursor() != want) SetCursor(want);
                 return true;
             }
@@ -591,7 +699,7 @@ public:
             return false;
         }
 
-        if (m == WM_LBUTTONDOWN && hit != kDragNone) {
+        if ((m == WM_LBUTTONDOWN || m == 0x0246u /*WM_POINTERDOWN*/) && hit != kDragNone) {
             drag_mode_     = hit;
             drag_host_     = rhost;
             drag_start_x_  = rpt.x;
@@ -1054,7 +1162,7 @@ private:
         RestoreDC(hdc, saved);
     }
 
-    DragMode hit_test_ruler(int32_t client_x, int32_t client_y, const TurboConfigExt& ext) const noexcept {
+    DragMode hit_test_ruler_core(int32_t client_x, int32_t client_y, bool allow_band) const noexcept {
         const double fw = frame_width_.load(std::memory_order_relaxed);
         const int32_t sx = scroll_x_.load(std::memory_order_relaxed);
         if (fw <= 0.1) return kDragNone;
@@ -1070,7 +1178,7 @@ private:
         if (d_in <= 8 && d_in <= d_out) return kDragIn;
         if (d_out <= 8) return kDragOut;
 
-        if (ext.temp_loop_drag_band && client_x > x_in + 8 && client_x < x_out - 8) {
+        if (allow_band && client_x > x_in + 8 && client_x < x_out - 8) {
             // Top 10px edge strip OR Shift+drag inside the loop range slides both handles!
             const bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if ((client_y - ruler_rect_.top) <= 10 || shift_down) {
@@ -1078,6 +1186,10 @@ private:
             }
         }
         return kDragNone;
+    }
+
+    DragMode hit_test_ruler(int32_t client_x, int32_t client_y, const TurboConfigExt& ext) const noexcept {
+        return hit_test_ruler_core(client_x, client_y, ext.temp_loop_drag_band != 0);
     }
 
     int32_t snap_frame_if_needed(int32_t raw_frame, const TurboConfigExt& ext) const noexcept {
@@ -1832,6 +1944,7 @@ private:
         }
         set_cls(target, GCLP_HCURSOR, reinterpret_cast<LONG_PTR>(want));
         active_override_cursor_ = want;
+        notify_csp_cursor_changed();
     }
 
     void restore_hover_cursor() noexcept {
@@ -1844,6 +1957,7 @@ private:
         if (IsWindow(h)) {
             auto set_cls = fn_raw_set_class_long_ ? fn_raw_set_class_long_ : &SetClassLongPtrW;
             set_cls(h, GCLP_HCURSOR, reinterpret_cast<LONG_PTR>(orig));
+            notify_csp_cursor_changed();
             if (orig && GetCursor() != orig) SetCursor(orig);
         }
     }
@@ -1943,6 +2057,10 @@ private:
     std::atomic<int32_t> scroll_x_{0};
 
     bool                 btn_hover_              = false;
+    bool                 btn_click_consumed_     = false;
+    uint64_t             last_btn_toggle_ms_     = 0ULL;
+    uint64_t             last_boot_probe_ms_     = 0ULL;
+    std::atomic<bool>    drag_band_enabled_{true};
     DragMode             drag_mode_              = kDragNone;
     DragMode             hover_part_             = kDragNone;
     HWND                 drag_host_              = nullptr;

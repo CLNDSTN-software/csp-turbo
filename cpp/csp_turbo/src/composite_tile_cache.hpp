@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <list>
@@ -23,27 +24,220 @@
 
 namespace csp_turbo {
 
-// Lock-free 65536-slot generation table incremented ONLY by TileEntry::UnlockWrite (0x14343DEB0).
-// Guarantees 0% false misses during read-only animation playback and instant invalidation on any pixel write!
-// Plain uint64_t array + std::atomic_ref avoids expanding 65536 std::atomic AST initializers at compile time!
+// Exact pointer-keyed per-TileEntry write-generation table (v3.7.47).
+// Eliminates 100% of hash collisions between real cached layer TileEntry* addresses and
+// unrelated temp / viewport / StorePreCachedFrame offscreens (20,880+ writes per pass!).
+//   - Fast-path Bloom filter (256 KB = 2,097,152 bits, 2 hashes): ~99.8% of non-layer
+//     TileEntry::UnlockWrite calls bail out in ~2 ns with ZERO locks and ZERO table bloat!
+//   - 64 independent SRWLOCK shards of exact (uintptr_t te, uint32_t gen) entries backed by
+//     noexcept calloc/free storage (safe inside SEH call stacks, zero C++ exceptions).
+//   - BOTH read_or_track() (already-present fast path) and bump() take ONLY AcquireSRWLockShared,
+//     allowing full multi-core read/write concurrency across all render threads!
 struct TileWriteGenTable {
-    static constexpr size_t kSlots = 65536u;
-    alignas(64) uint64_t gens[kSlots];
+    static constexpr size_t kShards      = 64u;
+    static constexpr size_t kBloomWords  = 32768u; // 256 KB = 2,097,152 bits
+    static constexpr size_t kMaxPerShard = 8192u;  // up to 524,288 tracked layer tiles
 
-    static inline size_t slot(const void* te) noexcept {
-        uint64_t x = reinterpret_cast<uintptr_t>(te) >> 6;
-        x ^= x >> 16;
-        x *= 0x45D9F3BULL;
-        x ^= x >> 16;
-        return static_cast<size_t>(x & (kSlots - 1));
+    struct Entry {
+        uintptr_t te  = 0;
+        uint32_t  gen = 0;
+        uint32_t  pad = 0;
+    };
+
+    struct alignas(64) Shard {
+        SRWLOCK  lock         = SRWLOCK_INIT;
+        Entry*   slots        = nullptr;
+        size_t   cap          = 0;
+        size_t   count        = 0;
+        uint64_t overflow_gen = 0;
+    };
+
+    alignas(64) uint64_t bloom_[kBloomWords]{};
+    Shard                shards_[kShards]{};
+
+    ~TileWriteGenTable() noexcept {
+        for (size_t s = 0; s < kShards; ++s) {
+            if (shards_[s].slots) {
+                std::free(shards_[s].slots);
+                shards_[s].slots = nullptr;
+                shards_[s].cap   = 0;
+                shards_[s].count = 0;
+            }
+        }
+    }
+
+    static inline uint64_t hash1(const void* te) noexcept {
+        uint64_t x = reinterpret_cast<uintptr_t>(te) >> 3;
+        x ^= x >> 33;
+        x *= 0xFF51AFD7ED558CCDULL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    static inline uint64_t hash2(uint64_t h1) noexcept {
+        uint64_t x = h1 * 0xC4CEB9FE1A85EC53ULL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    static inline size_t shard_idx(uint64_t h1) noexcept {
+        return static_cast<size_t>(h1 & (kShards - 1u));
+    }
+
+    inline bool bloom_might_contain(uint64_t h1) const noexcept {
+        const uint64_t h2 = hash2(h1);
+        const size_t b1 = static_cast<size_t>((h1 >> 6) & ((kBloomWords * 64u) - 1u));
+        const size_t b2 = static_cast<size_t>((h2 >> 6) & ((kBloomWords * 64u) - 1u));
+        const uint64_t w1 = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(bloom_[b1 >> 6])).load(std::memory_order_acquire);
+        if ((w1 & (1ULL << (b1 & 63u))) == 0ULL) return false;
+        const uint64_t w2 = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(bloom_[b2 >> 6])).load(std::memory_order_acquire);
+        return (w2 & (1ULL << (b2 & 63u))) != 0ULL;
+    }
+
+    inline void bloom_add(uint64_t h1) noexcept {
+        const uint64_t h2 = hash2(h1);
+        const size_t b1 = static_cast<size_t>((h1 >> 6) & ((kBloomWords * 64u) - 1u));
+        const size_t b2 = static_cast<size_t>((h2 >> 6) & ((kBloomWords * 64u) - 1u));
+        std::atomic_ref<uint64_t>(bloom_[b1 >> 6]).fetch_or(1ULL << (b1 & 63u), std::memory_order_release);
+        std::atomic_ref<uint64_t>(bloom_[b2 >> 6]).fetch_or(1ULL << (b2 & 63u), std::memory_order_release);
+    }
+
+    static inline Entry* find_slot_locked(Entry* slots, size_t cap, uintptr_t key, uint64_t h1) noexcept {
+        if (!slots || cap == 0u) return nullptr;
+        const size_t mask = cap - 1u;
+        size_t i = static_cast<size_t>((h1 >> 6) & mask);
+        for (size_t step = 0; step < cap; ++step) {
+            Entry& e = slots[i];
+            if (e.te == key) return &e;
+            if (e.te == 0u)  return nullptr;
+            i = (i + 1u) & mask;
+        }
+        return nullptr;
+    }
+
+    static inline bool rehash_locked(Shard& sh, size_t new_cap) noexcept {
+        Entry* ns = static_cast<Entry*>(std::calloc(new_cap, sizeof(Entry)));
+        if (!ns) return false;
+        const size_t mask = new_cap - 1u;
+        if (sh.slots && sh.cap > 0u) {
+            for (size_t k = 0; k < sh.cap; ++k) {
+                const Entry& e = sh.slots[k];
+                if (e.te == 0u) continue;
+                const uint64_t h1 = hash1(reinterpret_cast<const void*>(e.te));
+                size_t i = static_cast<size_t>((h1 >> 6) & mask);
+                while (ns[i].te != 0u) i = (i + 1u) & mask;
+                ns[i] = e;
+            }
+            std::free(sh.slots);
+        }
+        sh.slots = ns;
+        sh.cap   = new_cap;
+        return true;
     }
 
     inline void bump(const void* te) noexcept {
-        std::atomic_ref<uint64_t>(gens[slot(te)]).fetch_add(1, std::memory_order_release);
+        if (!te) return;
+        const uintptr_t key = reinterpret_cast<uintptr_t>(te);
+        const uint64_t  h1  = hash1(te);
+        if (!bloom_might_contain(h1)) return;
+        Shard& sh = shards_[shard_idx(h1)];
+        AcquireSRWLockShared(&sh.lock);
+        if (Entry* e = find_slot_locked(sh.slots, sh.cap, key, h1)) {
+            std::atomic_ref<uint32_t>(e->gen).fetch_add(1u, std::memory_order_release);
+        } else if (sh.count >= kMaxPerShard) {
+            std::atomic_ref<uint64_t>(sh.overflow_gen).fetch_add(1ULL, std::memory_order_release);
+        }
+        ReleaseSRWLockShared(&sh.lock);
+    }
+
+    inline uint64_t read_or_track(const void* te) noexcept {
+        if (!te) return 0ULL;
+        const uintptr_t key = reinterpret_cast<uintptr_t>(te);
+        const uint64_t  h1  = hash1(te);
+        Shard& sh = shards_[shard_idx(h1)];
+
+        AcquireSRWLockShared(&sh.lock);
+        if (Entry* e = find_slot_locked(sh.slots, sh.cap, key, h1)) {
+            const uint64_t g = std::atomic_ref<uint32_t>(e->gen).load(std::memory_order_acquire);
+            ReleaseSRWLockShared(&sh.lock);
+            return g;
+        }
+        const bool at_cap = (sh.count >= kMaxPerShard);
+        const uint64_t ov = at_cap ? std::atomic_ref<uint64_t>(sh.overflow_gen).load(std::memory_order_acquire) : 0ULL;
+        ReleaseSRWLockShared(&sh.lock);
+        if (at_cap) return ov;
+
+        AcquireSRWLockExclusive(&sh.lock);
+        if (Entry* e = find_slot_locked(sh.slots, sh.cap, key, h1)) {
+            const uint64_t g = std::atomic_ref<uint32_t>(e->gen).load(std::memory_order_acquire);
+            ReleaseSRWLockExclusive(&sh.lock);
+            return g;
+        }
+        if (sh.count >= kMaxPerShard) {
+            const uint64_t ov2 = std::atomic_ref<uint64_t>(sh.overflow_gen).load(std::memory_order_acquire);
+            ReleaseSRWLockExclusive(&sh.lock);
+            return ov2;
+        }
+        if (sh.cap == 0u) {
+            if (!rehash_locked(sh, 128u)) {
+                const uint64_t ov2 = std::atomic_ref<uint64_t>(sh.overflow_gen).load(std::memory_order_acquire);
+                ReleaseSRWLockExclusive(&sh.lock);
+                return ov2;
+            }
+        } else if ((sh.count + 1u) * 10u >= sh.cap * 7u) {
+            if (!rehash_locked(sh, sh.cap * 2u)) {
+                const uint64_t ov2 = std::atomic_ref<uint64_t>(sh.overflow_gen).load(std::memory_order_acquire);
+                ReleaseSRWLockExclusive(&sh.lock);
+                return ov2;
+            }
+        }
+        const size_t mask = sh.cap - 1u;
+        size_t i = static_cast<size_t>((h1 >> 6) & mask);
+        while (sh.slots[i].te != 0u) i = (i + 1u) & mask;
+        sh.slots[i] = Entry{ key, 0u, 0u };
+        ++sh.count;
+        bloom_add(h1);
+        ReleaseSRWLockExclusive(&sh.lock);
+        return 0ULL;
     }
 
     inline uint64_t read(const void* te) noexcept {
-        return std::atomic_ref<uint64_t>(gens[slot(te)]).load(std::memory_order_acquire);
+        if (!te) return 0ULL;
+        const uintptr_t key = reinterpret_cast<uintptr_t>(te);
+        const uint64_t  h1  = hash1(te);
+        if (!bloom_might_contain(h1)) return 0ULL;
+        Shard& sh = shards_[shard_idx(h1)];
+        AcquireSRWLockShared(&sh.lock);
+        uint64_t g = 0ULL;
+        if (Entry* e = find_slot_locked(sh.slots, sh.cap, key, h1)) {
+            g = std::atomic_ref<uint32_t>(e->gen).load(std::memory_order_acquire);
+        } else if (sh.count >= kMaxPerShard) {
+            g = std::atomic_ref<uint64_t>(sh.overflow_gen).load(std::memory_order_acquire);
+        }
+        ReleaseSRWLockShared(&sh.lock);
+        return g;
+    }
+
+    inline void clear() noexcept {
+        for (size_t s = 0; s < kShards; ++s) {
+            AcquireSRWLockExclusive(&shards_[s].lock);
+        }
+        for (size_t s = 0; s < kShards; ++s) {
+            if (shards_[s].slots) {
+                std::free(shards_[s].slots);
+                shards_[s].slots = nullptr;
+            }
+            shards_[s].cap          = 0;
+            shards_[s].count        = 0;
+            shards_[s].overflow_gen = 0;
+        }
+        for (size_t w = 0; w < kBloomWords; ++w) {
+            std::atomic_ref<uint64_t>(bloom_[w]).store(0ULL, std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        for (size_t s = 0; s < kShards; ++s) {
+            ReleaseSRWLockExclusive(&shards_[s].lock);
+        }
     }
 };
 
@@ -56,9 +250,122 @@ inline void bump_tile_write_gen(const void* te) noexcept {
     tile_write_gen_table().bump(te);
 }
 
+inline uint64_t track_and_get_tile_write_gen(const void* te) noexcept {
+    return tile_write_gen_table().read_or_track(te);
+}
+
 inline uint64_t get_tile_write_gen(const void* te) noexcept {
     return tile_write_gen_table().read(te);
 }
+
+inline void clear_tile_write_gens() noexcept {
+    tile_write_gen_table().clear();
+}
+
+// Exact 2x3 affine matrix (row-major: x' = a*x + b*y + tx, y' = c*x + d*y + ty)
+// mapping child/leaf Level-0 pixels -> canvas Level-0 pixels.
+// Verified byte-for-byte from CSP 5.2.1.0 PWResizableImageInfo::ApplyMatrix (0x14256BE90)
+// and Rotate (0x1421B1F70):
+//   local(p) = T(dst_c) * R(rot_deg) * R(angle_deg) * S(sx, sy) * R(-angle_deg) * Submat * T(-src_c) * p
+struct LayerAffine2x3 {
+    double a = 1.0, b = 0.0, tx = 0.0;
+    double c = 0.0, d = 1.0, ty = 0.0;
+
+    static inline LayerAffine2x3 identity() noexcept { return LayerAffine2x3{}; }
+
+    static inline LayerAffine2x3 translation(double dx, double dy) noexcept {
+        return LayerAffine2x3{ 1.0, 0.0, dx, 0.0, 1.0, dy };
+    }
+
+    static inline LayerAffine2x3 scale(double sx, double sy) noexcept {
+        return LayerAffine2x3{ sx, 0.0, 0.0, 0.0, sy, 0.0 };
+    }
+
+    static inline LayerAffine2x3 rotation_deg(double deg) noexcept {
+        if (deg == 0.0) return identity();
+        constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+        const double r  = deg * kDegToRad;
+        const double co = std::cos(r);
+        const double si = std::sin(r);
+        return LayerAffine2x3{ co, -si, 0.0, si, co, 0.0 };
+    }
+
+    static inline LayerAffine2x3 mul(const LayerAffine2x3& L, const LayerAffine2x3& R) noexcept {
+        return LayerAffine2x3{
+            L.a * R.a + L.b * R.c,
+            L.a * R.b + L.b * R.d,
+            L.a * R.tx + L.b * R.ty + L.tx,
+            L.c * R.a + L.d * R.c,
+            L.c * R.b + L.d * R.d,
+            L.c * R.tx + L.d * R.ty + L.ty
+        };
+    }
+
+    static inline LayerAffine2x3 from_csp_resizable_info(
+        const double core[8],
+        double       angle_deg,
+        const double submat[6]
+    ) noexcept {
+        LayerAffine2x3 m = translation(-core[6], -core[7]);
+        const bool sub_valid = std::isfinite(submat[0]) && std::isfinite(submat[1]) &&
+                               std::isfinite(submat[2]) && std::isfinite(submat[3]) &&
+                               std::isfinite(submat[4]) && std::isfinite(submat[5]) &&
+                               (submat[0] != 0.0 || submat[1] != 0.0 || submat[3] != 0.0 || submat[4] != 0.0);
+        if (sub_valid) {
+            const LayerAffine2x3 sm{ submat[0], submat[1], submat[2], submat[3], submat[4], submat[5] };
+            m = mul(sm, m);
+        }
+        if (angle_deg != 0.0) m = mul(rotation_deg(-angle_deg), m);
+        m = mul(scale(core[0], core[1]), m);
+        if (angle_deg != 0.0) m = mul(rotation_deg(angle_deg), m);
+        if (core[2]   != 0.0) m = mul(rotation_deg(core[2]), m);
+        m = mul(translation(core[4], core[5]), m);
+        return m;
+    }
+
+    inline bool is_identity(double eps = 1e-6) const noexcept {
+        return std::abs(a - 1.0) <= eps && std::abs(b) <= eps && std::abs(tx) <= eps &&
+               std::abs(c) <= eps && std::abs(d - 1.0) <= eps && std::abs(ty) <= eps;
+    }
+
+    inline bool map_canvas_rect_to_local(
+        int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1,
+        int32_t margin,
+        int32_t& out_x0, int32_t& out_y0, int32_t& out_x1, int32_t& out_y1
+    ) const noexcept {
+        const double det = a * d - b * c;
+        if (!std::isfinite(det) || std::abs(det) < 1e-6) return false;
+        const double inv_det = 1.0 / det;
+        const double ia =  d * inv_det;
+        const double ib = -b * inv_det;
+        const double ic = -c * inv_det;
+        const double id =  a * inv_det;
+
+        const double xs[2] = { static_cast<double>(cx0), static_cast<double>(cx1) };
+        const double ys[2] = { static_cast<double>(cy0), static_cast<double>(cy1) };
+        double min_x =  1e30, min_y =  1e30;
+        double max_x = -1e30, max_y = -1e30;
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int ix = 0; ix < 2; ++ix) {
+                const double ux = xs[ix] - tx;
+                const double uy = ys[iy] - ty;
+                const double lx = ia * ux + ib * uy;
+                const double ly = ic * ux + id * uy;
+                if (!std::isfinite(lx) || !std::isfinite(ly)) return false;
+                if (lx < min_x) min_x = lx;
+                if (lx > max_x) max_x = lx;
+                if (ly < min_y) min_y = ly;
+                if (ly > max_y) max_y = ly;
+            }
+        }
+        if (min_x < -1e8 || max_x > 1e8 || min_y < -1e8 || max_y > 1e8) return false;
+        out_x0 = static_cast<int32_t>(std::floor(min_x)) - margin;
+        out_y0 = static_cast<int32_t>(std::floor(min_y)) - margin;
+        out_x1 = static_cast<int32_t>(std::ceil(max_x))  + margin;
+        out_y1 = static_cast<int32_t>(std::ceil(max_y))  + margin;
+        return true;
+    }
+};
 
 // ============================================================================
 // Timeline & 3D Scene Edit Epoch Tracker (v3.4.0 Engine 15v7)
@@ -232,6 +539,10 @@ struct Timeline3DState {
     void bump_edit_epoch() noexcept {
         undo_redo_epoch.fetch_add(1, std::memory_order_acq_rel);
         non_raster_edit_epoch.fetch_add(1, std::memory_order_acq_rel);
+        scene_edit_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void bump_3d_only_epoch() noexcept {
+        edit_epoch_3d.fetch_add(1, std::memory_order_acq_rel);
         scene_edit_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
     void bump_3d_edit_epoch() noexcept {
@@ -940,7 +1251,7 @@ public:
     }
 
     void set_budget_mb(uint32_t mb) { lru_.set_budget_mb(mb); }
-    void clear() { lru_.clear(); }
+    void clear() { lru_.clear(); clear_tile_write_gens(); }
     uint64_t trim_to_bytes(size_t target_bytes) { return lru_.trim_to_bytes(target_bytes); }
     size_t bytes_used() const noexcept { return lru_.total_bytes(); }
     size_t entries_count() const noexcept { return lru_.total_entries(); }
@@ -1112,20 +1423,39 @@ public:
         h.add_u32(static_cast<uint32_t>(oh));
         h.add_u32(static_cast<uint32_t>(def_fill));
 
+        auto mix_tile_entry = [&](int32_t idx, const uint8_t* te) noexcept {
+            const uint64_t wg       = track_and_get_tile_write_gen(te);
+            const uint64_t tb_ptr   = *reinterpret_cast<const uintptr_t*>(te + 0x38);
+            const uint32_t te_flags = *reinterpret_cast<const uint32_t*>(te + 0x08);
+            const uint32_t uni_flag = *reinterpret_cast<const uint32_t*>(te + 0x14);
+            const uint64_t uni_lo   = *reinterpret_cast<const uint64_t*>(te + 0x18);
+            const uint64_t uni_hi   = *reinterpret_cast<const uint64_t*>(te + 0x20);
+            // Hash exact TileBlock* pointer + uniform fill state (matching TileEntry::CopyFrom @ 0x1434D1110)
+            // alongside outside-composite TileWriteGen so pure-raster Ctrl+Z / Ctrl+Y swaps invalidate
+            // ONLY the specific reverted/redone tiles without wiping the entire Render Preview cache!
+            if (wg != 0ULL || tb_ptr != 0ULL || te_flags != 0u || uni_flag != 0u || uni_lo != 0ULL || uni_hi != 0ULL) {
+                const uint64_t tag = (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 32) |
+                                     (wg & 0xFFFFFFFFULL);
+                h.add_u64(tag);
+                h.add_u64(tb_ptr);
+                if (te_flags != 0u || uni_flag != 0u || uni_lo != 0ULL || uni_hi != 0ULL) {
+                    h.add_u64((static_cast<uint64_t>(te_flags) << 32) | static_cast<uint64_t>(uni_flag));
+                    h.add_u64(uni_lo);
+                    h.add_u64(uni_hi);
+                }
+                if (wg != 0ULL)     mix_sub(sub.tile_write_gen, (static_cast<uint64_t>(static_cast<uint32_t>(idx)) << 32) ^ wg);
+                if (tb_ptr != 0ULL) mix_sub(sub.tile_tb_ptr,    (static_cast<uint64_t>(static_cast<uint32_t>(idx)) + 1ULL) ^ tb_ptr);
+                if (te_flags != 0u || uni_flag != 0u || uni_lo != 0ULL || uni_hi != 0ULL) {
+                    mix_sub(sub.tile_tb_ptr, ((static_cast<uint64_t>(te_flags) << 32) | uni_flag) ^ uni_lo ^ uni_hi);
+                }
+            }
+        };
+
         if (hash_all_tiles) {
             if (num_tiles > 4096) return false;
             for (int32_t idx = 0; idx < num_tiles; ++idx) {
                 const uint8_t* te = te_beg + static_cast<size_t>(idx) * 0x48u;
-                const uint64_t wg     = get_tile_write_gen(te);
-                const uint64_t has_tb = (*reinterpret_cast<const void* const*>(te + 0x38) != nullptr) ? 1ULL : 0ULL;
-                if (wg != 0ULL || has_tb != 0ULL) {
-                    const uint64_t tag = (static_cast<uint64_t>(idx) << 33) |
-                                         ((wg & 0xFFFFFFFFULL) << 1) |
-                                         has_tb;
-                    h.add_u64(tag);
-                    mix_sub(sub.tile_write_gen, wg);
-                    mix_sub(sub.tile_tb_ptr, has_tb);
-                }
+                mix_tile_entry(idx, te);
             }
             return true;
         }
@@ -1152,16 +1482,7 @@ public:
                 const int32_t idx = ty * tiles_x + tx;
                 if (idx < 0 || idx >= num_tiles) continue;
                 const uint8_t* te = te_beg + static_cast<size_t>(idx) * 0x48u;
-                const uint64_t wg     = get_tile_write_gen(te);
-                const uint64_t has_tb = (*reinterpret_cast<const void* const*>(te + 0x38) != nullptr) ? 1ULL : 0ULL;
-                if (wg != 0ULL || has_tb != 0ULL) {
-                    const uint64_t tag = (static_cast<uint64_t>(idx) << 33) |
-                                         ((wg & 0xFFFFFFFFULL) << 1) |
-                                         has_tb;
-                    h.add_u64(tag);
-                    mix_sub(sub.tile_write_gen, wg);
-                    mix_sub(sub.tile_tb_ptr, has_tb);
-                }
+                mix_tile_entry(idx, te);
             }
         }
         return true;
@@ -1701,6 +2022,19 @@ private:
         return true;
     }
 
+    static bool map_tile_rect_through_affine(
+        const int32_t*        tile_rect,
+        double                zoom,
+        const LayerAffine2x3& leaf_xf,
+        int32_t               out_rect[4]
+    ) noexcept {
+        int32_t cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+        if (!map_tile_rect_to_level0(tile_rect, zoom, 0, 0, 4, 0, cx0, cy0, cx1, cy1)) {
+            return false;
+        }
+        return leaf_xf.map_canvas_rect_to_local(cx0, cy0, cx1, cy1, 8, out_rect[0], out_rect[1], out_rect[2], out_rect[3]);
+    }
+
     static bool hash_mipmap_level0_live(
         DualHasher128&         h,
         const uint8_t*         mipmap,
@@ -1708,6 +2042,7 @@ private:
         const int32_t*         tile_rect,
         int32_t                layer_ox,
         int32_t                layer_oy,
+        const LayerAffine2x3&  parent_xf,
         bool                   hash_all_tiles,
         CompositeKeySubHashes& sub
     ) noexcept {
@@ -1731,9 +2066,18 @@ private:
             return hash_offscreen_tiles_rev(h, off, nullptr, true, sub);
         }
         int32_t mapped[4]{};
-        if (!map_tile_rect_to_level0(tile_rect, zoom, layer_ox, layer_oy, 4, 0,
-                                     mapped[0], mapped[1], mapped[2], mapped[3])) {
-            return false;
+        if (parent_xf.is_identity()) {
+            if (!map_tile_rect_to_level0(tile_rect, zoom, layer_ox, layer_oy, 4, 0,
+                                         mapped[0], mapped[1], mapped[2], mapped[3])) {
+                return false;
+            }
+        } else {
+            const LayerAffine2x3 leaf_xf = (layer_ox != 0 || layer_oy != 0)
+                ? LayerAffine2x3::mul(parent_xf, LayerAffine2x3::translation(layer_ox, layer_oy))
+                : parent_xf;
+            if (!map_tile_rect_through_affine(tile_rect, zoom, leaf_xf, mapped)) {
+                return hash_offscreen_tiles_rev(h, off, nullptr, true, sub);
+            }
         }
         return hash_offscreen_tiles_rev(h, off, mapped, false, sub);
     }
@@ -1745,6 +2089,7 @@ private:
         const int32_t*         tile_rect,
         int32_t                layer_ox,
         int32_t                layer_oy,
+        const LayerAffine2x3&  parent_xf,
         bool                   hash_all_tiles,
         CompositeKeySubHashes& sub
     ) const noexcept {
@@ -1783,15 +2128,24 @@ private:
             const uint8_t* off = *reinterpret_cast<const uint8_t* const*>(lvl + 0x68);
             if (off) {
                 if (hash_all_tiles) {
-                    if (!hash_mipmap_level0_live(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, true, sub)) {
+                    if (!hash_mipmap_level0_live(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, parent_xf, true, sub)) {
                         return false;
                     }
                     return true;
                 }
                 int32_t mapped[4]{};
-                if (!map_tile_rect_to_level0(tile_rect, zoom, layer_ox, layer_oy, 4, 0,
-                                             mapped[0], mapped[1], mapped[2], mapped[3])) {
-                    return false;
+                if (parent_xf.is_identity()) {
+                    if (!map_tile_rect_to_level0(tile_rect, zoom, layer_ox, layer_oy, 4, 0,
+                                                 mapped[0], mapped[1], mapped[2], mapped[3])) {
+                        return false;
+                    }
+                } else {
+                    const LayerAffine2x3 leaf_xf = (layer_ox != 0 || layer_oy != 0)
+                        ? LayerAffine2x3::mul(parent_xf, LayerAffine2x3::translation(layer_ox, layer_oy))
+                        : parent_xf;
+                    if (!map_tile_rect_through_affine(tile_rect, zoom, leaf_xf, mapped)) {
+                        return hash_offscreen_tiles_rev(h, off, nullptr, true, sub);
+                    }
                 }
                 if (!hash_offscreen_tiles(h, off, mapped, sub)) return false;
             } else {
@@ -1987,7 +2341,8 @@ private:
         bool                   allow_scrub_3d_cache,
         bool                   use_frame_epoch_mode,
         bool                   allow_sparse_skip,
-        bool                   in_transformed_ancestor,
+        const LayerAffine2x3&  parent_xf,
+        bool                   in_nonlinear_transform,
         bool                   next_sibling_clips_to_me,
         bool&                  out_any_keyframed,
         bool&                  out_any_non_id_kf,
@@ -2110,9 +2465,11 @@ private:
         //      lazy/unmaterialized Vector/Text/Tone/Raster cel on first timeline scrub!).
         //   2) Non-3D, non-masked 2D keyframed layer/folder: evaluate its exact PWLayerTransform2D
         //      (PropID 0x0834 / 0x0064 / 0x0A8C) & PropID 0x0AA0!
-        bool     kf_resolved_exact = false;
-        bool     kf_is_identity_xf = true;
-        int32_t  kf_xf_mode = 0;
+        bool           kf_resolved_exact = false;
+        bool           kf_is_identity_xf = true;
+        bool           kf_has_affine     = false;
+        LayerAffine2x3 kf_local_affine   = LayerAffine2x3::identity();
+        int32_t        kf_xf_mode = 0;
         double   kf_xf_core[8]{};
         double   kf_xf_bounds[4]{};
         double   kf_xf_angle = 0.0;
@@ -2166,11 +2523,17 @@ private:
                         fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x0AA0, &kf_prop_aa0);
                     }
                     kf_resolved_exact = true;
-                    kf_is_identity_xf = fn_xf_is_identity_
-                        ? (fn_xf_is_identity_(const_cast<uint8_t*>(xf)) != 0)
-                        : (kf_xf_core[0] == 1.0 && kf_xf_core[1] == 1.0 &&
-                           kf_xf_core[2] == 0.0 && kf_xf_core[3] == 0.0 &&
-                           kf_xf_core[4] == 0.0 && kf_xf_core[5] == 0.0);
+                    if (kf_xf_mode == 0 && kf_xf_core[3] == 0.0) {
+                        kf_local_affine = LayerAffine2x3::from_csp_resizable_info(kf_xf_core, kf_xf_angle, kf_xf_submat);
+                        kf_has_affine   = true;
+                        kf_is_identity_xf = fn_xf_is_identity_
+                            ? (fn_xf_is_identity_(const_cast<uint8_t*>(xf)) != 0)
+                            : kf_local_affine.is_identity();
+                    } else {
+                        kf_is_identity_xf = fn_xf_is_identity_
+                            ? (fn_xf_is_identity_(const_cast<uint8_t*>(xf)) != 0)
+                            : false;
+                    }
 
                     // One-shot diagnostic trace (first 12 unique transform states -> csp_turbo_diag.log)
                     static std::atomic<uint64_t> s_last_kf_sig{0};
@@ -2319,7 +2682,11 @@ private:
         h.add_u64(reinterpret_cast<uintptr_t>(mask_obj));
         h.add_u64(reinterpret_cast<uintptr_t>(mask_c8));
         mix_sub(sub.mask, reinterpret_cast<uintptr_t>(mask_obj) ^ reinterpret_cast<uintptr_t>(mask_c8));
-        const bool layer_in_transform = in_transformed_ancestor || kf_blocks_sparse;
+        const bool node_nonlinear_kf = kf_blocks_sparse && !kf_has_affine;
+        const bool layer_nonlinear   = in_nonlinear_transform || node_nonlinear_kf;
+        const LayerAffine2x3 node_xf_before_ox = (kf_blocks_sparse && kf_has_affine)
+            ? LayerAffine2x3::mul(parent_xf, kf_local_affine)
+            : parent_xf;
         auto hash_one_mask = [&](const uint8_t* mo, int32_t mox, int32_t moy) noexcept -> bool {
             if (!mo) return true;
             const uint64_t mvtbl = *reinterpret_cast<const uint64_t*>(mo);
@@ -2328,12 +2695,25 @@ private:
             const uint8_t* mask_mip = *reinterpret_cast<const uint8_t* const*>(mo + 0xB8);
             bool mask_ok = false;
             if (mask_mip) {
-                mask_ok = hash_mipmap_level0_live(h, mask_mip, zoom, tile_rect, mox, moy, layer_in_transform, sub);
+                mask_ok = hash_mipmap_level0_live(h, mask_mip, zoom, tile_rect, mox, moy, node_xf_before_ox, layer_nonlinear, sub);
             } else {
                 int32_t mrect[4]{};
-                if (map_tile_rect_to_level0(tile_rect, zoom, mox, moy, 4, 0,
-                                            mrect[0], mrect[1], mrect[2], mrect[3])) {
-                    mask_ok = hash_offscreen_tiles_rev(h, mo, mrect, layer_in_transform, sub);
+                if (layer_nonlinear) {
+                    mask_ok = hash_offscreen_tiles_rev(h, mo, nullptr, true, sub);
+                } else if (node_xf_before_ox.is_identity()) {
+                    if (map_tile_rect_to_level0(tile_rect, zoom, mox, moy, 4, 0,
+                                                mrect[0], mrect[1], mrect[2], mrect[3])) {
+                        mask_ok = hash_offscreen_tiles_rev(h, mo, mrect, false, sub);
+                    }
+                } else {
+                    const LayerAffine2x3 mxf = (mox != 0 || moy != 0)
+                        ? LayerAffine2x3::mul(node_xf_before_ox, LayerAffine2x3::translation(mox, moy))
+                        : node_xf_before_ox;
+                    if (map_tile_rect_through_affine(tile_rect, zoom, mxf, mrect)) {
+                        mask_ok = hash_offscreen_tiles_rev(h, mo, mrect, false, sub);
+                    } else {
+                        mask_ok = hash_offscreen_tiles_rev(h, mo, nullptr, true, sub);
+                    }
                 }
             }
             if (!mask_ok) {
@@ -2430,7 +2810,7 @@ private:
                     h.add_u64(ep3d);
                     mix_sub(sub.layer_hdr, (node_keyframed ? frame_bits : 0ULL) ^ ep3d);
                 } else if (mipmap) {
-                    if (!hash_mipmap_for_zoom(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, layer_in_transform, sub)) {
+                    if (!hash_mipmap_for_zoom(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, node_xf_before_ox, layer_nonlinear, sub)) {
                         if (use_frame_epoch_mode) {
                             out_uses_non_tile_state = true;
                         } else {
@@ -2477,7 +2857,7 @@ private:
                 h.add_u64(reinterpret_cast<uintptr_t>(custom_cb));
                 mix_sub(sub.leaf_nomip, reinterpret_cast<uintptr_t>(custom_cb));
                 if (mipmap) {
-                    if (!hash_mipmap_level0_live(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, layer_in_transform, sub)) {
+                    if (!hash_mipmap_level0_live(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, node_xf_before_ox, layer_nonlinear, sub)) {
                         out_uses_non_tile_state = true;
                     }
                 } else if (custom_cb != nullptr && !is_paper_fill_node) {
@@ -2486,7 +2866,7 @@ private:
                     h.add_bytes(layer + tail_off, 0x38);
                 }
             } else if (mipmap) {
-                if (!hash_mipmap_for_zoom(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, layer_in_transform, sub)) {
+                if (!hash_mipmap_for_zoom(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, node_xf_before_ox, layer_nonlinear, sub)) {
                     unc_reason |= (1u << 7);
                     return false;
                 }
@@ -2536,10 +2916,13 @@ private:
         if (nchildren > 0) {
             if (nchildren > 512) { unc_reason |= (1u << 3); return false; }
             h.add_u32(static_cast<uint32_t>(nchildren));
-            // Disable sparse skip AND enable full-tile live hashing inside folders with non-zero
-            // folder offset, non-identity keyframe transform, or folder mask!
+            // Disable sparse skip inside folders with non-zero folder offset, keyframe transform, or mask,
+            // while propagating exact 2D affine transforms per-tile so single-dot edits inside panning/
+            // zooming/rotating folders only invalidate overlapping tiles!
             const bool child_allow_sparse = allow_sparse_skip && !kf_blocks_sparse && !has_any_mask && (layer_ox == 0) && (layer_oy == 0);
-            const bool child_transformed  = layer_in_transform || (layer_ox != 0) || (layer_oy != 0);
+            const LayerAffine2x3 child_xf = (layer_ox != 0 || layer_oy != 0)
+                ? LayerAffine2x3::mul(node_xf_before_ox, LayerAffine2x3::translation(layer_ox, layer_oy))
+                : node_xf_before_ox;
             for (ptrdiff_t i = 0; i < nchildren; ++i) {
                 const auto* child = reinterpret_cast<const uint8_t*>(ch_beg[i].ptr);
                 if (child) {
@@ -2562,7 +2945,7 @@ private:
                     if (!hash_layer_recursive(h, child, zoom, tile_rect, dst_w, dst_h, arg11,
                                               excl_keys, excl_count, depth + 1, node_budget,
                                               allow_flag10_cache, allow_scrub_3d_cache, use_frame_epoch_mode,
-                                              child_allow_sparse, child_transformed, next_clips,
+                                              child_allow_sparse, child_xf, layer_nonlinear, next_clips,
                                               out_any_keyframed, out_any_non_id_kf, out_uses_non_tile_state, child_contributed, out_sparse_skips,
                                               sub, unc_reason, unc_cb20_rva)) {
                         return false;
@@ -2765,7 +3148,7 @@ private:
         out_sub.params_ren = h.a ^ h.b;
 
         // 4. Recursive visible layer tree (disable sparse-skip inside sub-folders so every child is hashed in full!)
-        int node_budget = 512;
+        int node_budget = 2048;
         bool any_keyframed = false;
         bool uses_non_tile_state = false;
         bool root_contributed = false;
@@ -2773,7 +3156,7 @@ private:
         if (!hash_layer_recursive(h, reinterpret_cast<const uint8_t*>(root_layer), zoom, tile_rect,
                                   dst_w, dst_h, arg11, excl_keys, excl_count, 0, node_budget,
                                   allow_flag10_cache, allow_scrub_3d_cache, use_frame_epoch_mode,
-                                  allow_sparse_skip, false, false,
+                                  allow_sparse_skip, LayerAffine2x3::identity(), false, false,
                                   any_keyframed, out_any_non_id_kf, uses_non_tile_state, root_contributed, out_sparse_skips,
                                   out_sub, unc_reason, unc_cb20_rva)) {
             return false;

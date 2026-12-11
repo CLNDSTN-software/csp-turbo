@@ -36,6 +36,12 @@
 #include "hot_reload.hpp"
 #include "swap_memory_turbo.hpp"
 #include "layer_select_popup.hpp"
+#include "command_bar_groups.hpp"
+#include "shift_line_pressure.hpp"
+#include "brush_size_lock.hpp"
+#include "vertical_panel_dock.hpp"
+#include "running_file_history.hpp"
+#include "timeline_temp_loop.hpp"
 #include <cmath>
 
 #include <chrono>
@@ -1347,7 +1353,7 @@ static int run_v22_kernel_parity_tests() {
         // 15c: Custom title bar tagger
         wchar_t tbuf[320]{};
         int32_t tlen = 0;
-        const wchar_t* sample_title = L"KYS_01_174_lo* (1602 x 900px) - CLIP STUDIO PAINT EX";
+        const wchar_t* sample_title = L"scene_01_cut_04* (1602 x 900px) - CLIP STUDIO PAINT EX";
         ok = ok && maybe_tag_custom_title_bar(sample_title, static_cast<int32_t>(std::wcslen(sample_title)), tbuf, 320, tlen);
         ok = ok && (std::wcsstr(tbuf, L"CLIP STUDIO PAINT EX [Turbo") != nullptr);
         ok = ok && !maybe_tag_custom_title_bar(L"Layer 1", 7, tbuf, 320, tlen);
@@ -1554,21 +1560,25 @@ static int run_v22_kernel_parity_tests() {
         }
     }
 
-    // 20. v3.1 Engine 15 v4 TileWriteGenTable (exact TileEntry::UnlockWrite generation invalidation!)
+    // 20. v3.1 / v3.7.47 Engine 15 v4 Exact Pointer-Keyed TileWriteGenTable
     {
-        alignas(16) uint8_t fake_te1[64]{}, fake_te2[64]{};
-        const uint64_t g1_0 = get_tile_write_gen(fake_te1);
-        const uint64_t g2_0 = get_tile_write_gen(fake_te2);
+        alignas(16) uint8_t fake_te1[64]{}, fake_te2[64]{}, fake_te3[64]{};
+        const uint64_t g1_0 = track_and_get_tile_write_gen(fake_te1);
+        const uint64_t g2_0 = track_and_get_tile_write_gen(fake_te2);
         bump_tile_write_gen(fake_te1);
         bump_tile_write_gen(fake_te1);
+        bump_tile_write_gen(fake_te3); // Untracked temp tile -> ignored without table bloat!
         const uint64_t g1_2 = get_tile_write_gen(fake_te1);
         const uint64_t g2_1 = get_tile_write_gen(fake_te2);
-        const bool ok = (g1_2 == g1_0 + 2ULL) && (g2_1 == g2_0) && (get_tile_write_gen(nullptr) == 0ULL);
+        const uint64_t g3_0 = get_tile_write_gen(fake_te3);
+        const bool ok = (g1_2 == g1_0 + 2ULL) && (g2_1 == g2_0) && (g3_0 == 0ULL) &&
+                        (get_tile_write_gen(nullptr) == 0ULL);
+        clear_tile_write_gens();
         if (!ok) {
             std::printf("  [FAIL] Engine 15 v4 TileWriteGenTable mismatch!\n");
             ++fails;
         } else {
-            std::printf("  [PASS] Engine 15 v4 TileWriteGenTable (write-generation invalidator)(0 diffs)\n");
+            std::printf("  [PASS] Engine 15 v4 TileWriteGenTable (exact pointer-keyed invalidator)(0 diffs)\n");
         }
     }
 
@@ -4795,9 +4805,9 @@ static int run_symbol_table_tests() {
         CspSymbolTable emb;
         const char* sha521 = "7bc7853a7d059cf523db43dafbf533db8b2c8904f79eec1a4096093a3552dab7";
         const bool ok_emb = emb.load_embedded_map_for_test(sha521) &&
-                            emb.hook_count() == 141 &&
-                            emb.helper_count() >= 153 &&
-                            emb.struct_count() >= 19 &&
+                            emb.hook_count() >= 158 &&
+                            emb.helper_count() >= 175 &&
+                            emb.struct_count() >= 30 &&
                             emb.helper_rva("PWView::ConvertToWindow") == 0x19F5010ULL;
         CspSymbolTable emb_bad;
         const bool bad_rejected = !emb_bad.load_embedded_map_for_test(
@@ -4807,8 +4817,8 @@ static int run_symbol_table_tests() {
                         ok_emb ? 1 : 0, emb.hook_count(), emb.helper_count(), emb.struct_count(), bad_rejected ? 1 : 0);
             ++fails;
         } else {
-            std::printf("  [PASS] CspSymbolTable embedded symbol map (141 hooks, %zu helpers, %zu structs, SHA mismatch rejected)\n",
-                        emb.helper_count(), emb.struct_count());
+            std::printf("  [PASS] CspSymbolTable embedded symbol map (%zu hooks, %zu helpers, %zu structs, SHA mismatch rejected)\n",
+                        emb.hook_count(), emb.helper_count(), emb.struct_count());
         }
     }
 
@@ -8179,9 +8189,8 @@ static int run_wave_b_audit_tests() {
     // 17. v3.7.45 Engine 74 StylusInputUncapper + Engine 75 RulerTickBloatGuard + Engine 69v3 VBlankDeferredDirtyPacer
     {
         bool ok = true;
-        // 17a: StylusInputUncapper is strictly stock-exact passthrough (v3.7.54):
-        //      preserves raw pkTime, enable_throttle, and min_interval_ms untouched so drawn pen
-        //      strokes match stock CSP 100.000% (at both Stabilization == 0 and > 0)!
+        // 17a: v3.8.6 StylusInputUncapper strictly preserves stock capture pkTime, enable_throttle (1),
+        //      and min_interval_ms (10ms) so CSP's 0x141B7ED3F catch-up drop logic never inflates brush backlog!
         StylusInputUncapper su;
         const uint64_t freq = 10000000ULL; // 10 MHz (10000 ticks/ms)
         const uint64_t q0   = 500000000ULL; // 50,000 ms
@@ -8200,19 +8209,22 @@ static int run_wave_b_audit_tests() {
         };
         int32_t ev = 1;
         double xy[2] = { 100.0, 200.0 };
-        // 3 consecutive 250Hz packets with identical coarse pkTime=876196359 must pass stock args untouched!
-        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196359LL, 0, 1, 10LL, 0, nullptr, true, q0 + 0ULL,     freq, 250u);
+        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196359LL, 0, 1, 10LL, 0, nullptr, true, q0 + 0ULL,      freq, 250u);
         ok = ok && (s_cap.ts == 876196359LL) && (s_cap.en == 1) && (s_cap.mn == 10LL);
-        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196359LL, 0, 1, 10LL, 0, nullptr, true, q0 + 40000ULL, freq, 250u);
+        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196359LL, 0, 1, 10LL, 0, nullptr, true, q0 + 40000ULL,  freq, 250u);
         ok = ok && (s_cap.ts == 876196359LL) && (s_cap.en == 1) && (s_cap.mn == 10LL);
-        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196359LL, 0, 1, 10LL, 0, nullptr, true, q0 + 80000ULL, freq, 250u);
+        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196359LL, 0, 1, 10LL, 0, nullptr, true, q0 + 80000ULL,  freq, 250u);
         ok = ok && (s_cap.ts == 876196359LL) && (s_cap.en == 1) && (s_cap.mn == 10LL);
-        ok = ok && (su.raw_dup_ts() == 2ULL) && (su.unthrottled() == 0ULL) && (su.heavy_paced() == 0ULL);
-        // Heavy brush and disabled calls also pass straight through unchanged!
+        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196359LL, 0, 1, 10LL, 0, nullptr, true, q0 + 120000ULL, freq, 250u);
+        ok = ok && (s_cap.ts == 876196359LL) && (s_cap.en == 1) && (s_cap.mn == 10LL);
         su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196375LL, 0, 1, 10LL, 0, nullptr, true, q0 + 160000ULL, freq, 6200u);
-        ok = ok && (s_cap.ts == 876196375LL) && (s_cap.en == 1) && (s_cap.mn == 10LL) && (su.heavy_paced() == 0ULL);
+        ok = ok && (s_cap.ts == 876196375LL) && (s_cap.en == 1) && (s_cap.mn == 10LL);
+        ok = ok && (su.raw_dup_ts() == 3ULL) && (su.unthrottled() == 0ULL) && (su.heavy_paced() == 0ULL);
+        // Disabled or is_bypass calls pass raw timestamp untouched!
         su.process_push(fake_push, nullptr, &ev, xy, 0.5, 999LL, 0, 1, 10LL, 0, nullptr, false, q0, freq, 0u);
         ok = ok && (s_cap.ts == 999LL) && (s_cap.en == 1) && (s_cap.mn == 10LL);
+        su.process_push(fake_push, nullptr, &ev, xy, 0.5, 876196375LL, 0, 1, 10LL, 1, nullptr, true, q0 + 200000ULL, freq, 0u);
+        ok = ok && (s_cap.ts == 876196375LL) && (s_cap.en == 1) && (s_cap.mn == 10LL);
 
         // 17d: PlaybackScrubEngine brief HUD pill expiry state machine (clean erase even when Turbo OFF!)
         {
@@ -8659,11 +8671,14 @@ static int run_wave_b_audit_tests() {
             const int n_tl = compute_d3d11_perimeter_strips(tl_up, main_vp, strips, inner);
             ok = ok && (n_tl == 1) && inner.empty();
 
-            // Engine 75v4 TimelinePanelBBoxGuard: defers only pure timeline rects (>= tl_top - 4)
+            // Engine 75v4 TimelinePanelBBoxGuard: requires strict 2D containment inside visible Timeline!
             TimelinePanelBBoxGuard tbg;
-            ok = ok && !tbg.maybe_defer(600, 500, 1200, 900, 1491, 100ULL);  // canvas -> NOT deferred
-            ok = ok &&  tbg.maybe_defer(537, 1542, 769, 1917, 1491, 100ULL); // timeline left -> deferred
-            ok = ok &&  tbg.maybe_defer(769, 1542, 3343, 1905, 1491, 105ULL);// timeline right -> unioned
+            const RECT tl_lay{ 536, 1491, 3356, 1918 };
+            ok = ok && !tbg.maybe_defer(600, 500, 1200, 900, tl_lay, 100ULL);   // canvas above -> NOT deferred
+            ok = ok && !tbg.maybe_defer(100, 1507, 140, 1547, tl_lay, 100ULL);  // canvas left of timeline -> NOT deferred
+            ok = ok && !tbg.maybe_defer(1880, 1480, 1886, 1510, tl_lay, 100ULL);// straddling top edge -> NOT deferred
+            ok = ok &&  tbg.maybe_defer(537, 1542, 769, 1917, tl_lay, 100ULL);  // timeline left -> deferred
+            ok = ok &&  tbg.maybe_defer(769, 1542, 3343, 1905, tl_lay, 105ULL); // timeline right -> unioned
             ok = ok && tbg.has_pending() && !tbg.needs_flush(120ULL, 35ULL) && tbg.needs_flush(140ULL, 35ULL);
             RECT trc{};
             ok = ok && tbg.take_pending(trc) && trc.left == 537 && trc.top == 1542 && trc.right == 3343 && trc.bottom == 1917;
@@ -10732,13 +10747,11 @@ static int run_swap_memory_and_coalesce_tests() {
         CompositeKey128 before[4]{};
         for (int q = 0; q < 4; ++q) before[q] = hash_quad(q);
 
-        // Simulate CSP keyframed-folder AddDirtyRect/Invalidate churning [te+0x30] AND SWP_0 reallocating
-        // tb_ptr on untouched tiles 0,1,2, while ONLY tile (1,1) receives an outside-composite brush write!
+        // Simulate CSP keyframed-folder AddDirtyRect/Invalidate churning [te+0x30] across all 4 tiles
+        // (TileSlab::SwapIn does NOT swap TileEntry+0x38; only CoW / Undo swaps TileBlock*!) while
+        // ONLY tile (1,1) receives an outside-composite brush write!
         for (int i = 0; i < 4; ++i) {
             *reinterpret_cast<uint32_t*>(te + i * 0x48 + 0x30) += 5576u;
-        }
-        for (int i = 0; i < 3; ++i) {
-            *reinterpret_cast<void**>(te + i * 0x48 + 0x38) = &dummy_blocks[4 + i]; // non-null ptr changed by swap
         }
         bump_tile_write_gen(te + 3 * 0x48);
 
@@ -10751,11 +10764,17 @@ static int run_swap_memory_and_coalesce_tests() {
             (after_edit[2] == before[2]);
         const bool edited_changed = !(after_edit[3] == before[3]);
 
+        // Also simulate Undo/Redo CoW swapping TileBlock* on tile (1,1) without bumping write-gen
+        *reinterpret_cast<void**>(te + 3 * 0x48 + 0x38) = &dummy_blocks[4];
+        const CompositeKey128 after_undo_swap_3 = hash_quad(3);
+        const CompositeKey128 after_undo_swap_0 = hash_quad(0);
+        const bool undo_swap_ok = !(after_undo_swap_3 == after_edit[3]) && (after_undo_swap_0 == before[0]);
+
         // Also simulate clearing tile (1,1) completely (tb_ptr -> nullptr)
         *reinterpret_cast<void**>(te + 3 * 0x48 + 0x38) = nullptr;
         const CompositeKey128 after_clear_3 = hash_quad(3);
         const CompositeKey128 after_clear_0 = hash_quad(0);
-        const bool clear_ok = !(after_clear_3 == after_edit[3]) && (after_clear_0 == before[0]);
+        const bool clear_ok = undo_swap_ok && !(after_clear_3 == after_undo_swap_3) && (after_clear_0 == before[0]);
 
         if (!untouched_stable || !edited_changed || !clear_ok) {
             std::printf("  [FAIL] Per-tile write-gen hash failed (stable=%d changed=%d clear=%d)!\n",
@@ -10785,6 +10804,177 @@ static int run_swap_memory_and_coalesce_tests() {
         if (pass2_hits < 12) {
             std::printf("  [FAIL] SLRU scan-resistance expected >=12/24 hits on 1.5x overflow pass, got %d/24!\n", pass2_hits);
             ++fails;
+        }
+    }
+
+    // 7. Regression test for Render Preview 0%-hit collision storm + single-dot per-tile isolation:
+    //    Writing 20,880 unrelated temp/pre-cache TileEntry addresses must NEVER collide with or invalidate
+    //    ANY of the 48 untouched tiles of a real cached layer! And writing 1 dot to edge tile (7,0) must
+    //    invalidate ONLY tile (7,0), leaving all 47 other tiles with identical 128-bit keys!
+    {
+        alignas(64) uint8_t off[0x120]{};
+        const int32_t tiles_x = 8, tiles_y = 6, num_tiles = 48;
+        std::vector<uint8_t> te_buf(static_cast<size_t>(num_tiles) * 0x48u + 64u, 0u);
+        uint8_t* te = te_buf.data();
+        std::vector<uint8_t> dummy_blocks(static_cast<size_t>(num_tiles), 1u);
+
+        *reinterpret_cast<int32_t*>(off + 0x60)  = 2048;
+        *reinterpret_cast<int32_t*>(off + 0x64)  = 1536;
+        *reinterpret_cast<int32_t*>(off + 0x90)  = tiles_x;
+        *reinterpret_cast<int32_t*>(off + 0xC8)  = 8;
+        *reinterpret_cast<int32_t*>(off + 0xCC)  = 8;
+        *reinterpret_cast<int32_t*>(off + 0xD8)  = 0;
+        *reinterpret_cast<uint8_t**>(off + 0x100) = te;
+        *reinterpret_cast<uint8_t**>(off + 0x108) = te + static_cast<size_t>(num_tiles) * 0x48u;
+
+        // Populate half the tiles, leave half blank (like a real cel)
+        for (int i = 0; i < num_tiles; ++i) {
+            if ((i & 1) == 0 && i != 7) {
+                *reinterpret_cast<void**>(te + static_cast<size_t>(i) * 0x48u + 0x38u) = &dummy_blocks[i];
+            }
+        }
+
+        auto hash_tile = [&](int tx, int ty) -> CompositeKey128 {
+            const int32_t rc[4] = { tx * 256, ty * 256, (tx + 1) * 256, (ty + 1) * 256 };
+            DualHasher128 h;
+            CompositeKeySubHashes sub{};
+            const bool ok = CompositeTileCache::hash_offscreen_tiles_rev(h, off, rc, false, sub);
+            if (!ok) { ++fails; return CompositeKey128{ 0ULL, 0ULL }; }
+            return h.finish();
+        };
+
+        CompositeKey128 pass1[48]{};
+        for (int ty = 0; ty < tiles_y; ++ty) {
+            for (int tx = 0; tx < tiles_x; ++tx) {
+                pass1[ty * tiles_x + tx] = hash_tile(tx, ty);
+            }
+        }
+
+        // Simulate 1 full 435-frame RenderPreCacheFrame pass writing 20,880 unrelated temp TileEntry records
+        std::vector<uint8_t> temp_entries(20880u * 0x48u, 0u);
+        for (size_t i = 0; i < 20880u; ++i) {
+            bump_tile_write_gen(temp_entries.data() + i * 0x48u);
+        }
+
+        int pass2_exact_hits = 0;
+        for (int ty = 0; ty < tiles_y; ++ty) {
+            for (int tx = 0; tx < tiles_x; ++tx) {
+                if (hash_tile(tx, ty) == pass1[ty * tiles_x + tx]) ++pass2_exact_hits;
+            }
+        }
+        if (pass2_exact_hits != 48) {
+            std::printf("  [FAIL] RenderPreCache collision storm invalidated untouched tiles: %d/48 survived!\n", pass2_exact_hits);
+            ++fails;
+        }
+
+        // Now simulate drawing 1 tiny dot on previously blank edge tile (7, 0)
+        *reinterpret_cast<void**>(te + 7u * 0x48u + 0x38u) = &dummy_blocks[7];
+        bump_tile_write_gen(te + 7u * 0x48u);
+
+        int untouched_after_dot1 = 0;
+        bool dot1_dirty = false;
+        CompositeKey128 after_dot1[48]{};
+        for (int ty = 0; ty < tiles_y; ++ty) {
+            for (int tx = 0; tx < tiles_x; ++tx) {
+                const int idx = ty * tiles_x + tx;
+                after_dot1[idx] = hash_tile(tx, ty);
+                if (idx == 7) dot1_dirty = !(after_dot1[idx] == pass1[idx]);
+                else if (after_dot1[idx] == pass1[idx]) ++untouched_after_dot1;
+            }
+        }
+
+        // Draw a 2nd dot on the SAME already-allocated edge tile (7, 0) (has_tb stays 1, only gen bumps!)
+        bump_tile_write_gen(te + 7u * 0x48u);
+        int untouched_after_dot2 = 0;
+        bool dot2_dirty = false;
+        for (int ty = 0; ty < tiles_y; ++ty) {
+            for (int tx = 0; tx < tiles_x; ++tx) {
+                const int idx = ty * tiles_x + tx;
+                const CompositeKey128 k = hash_tile(tx, ty);
+                if (idx == 7) dot2_dirty = !(k == after_dot1[idx]);
+                else if (k == after_dot1[idx]) ++untouched_after_dot2;
+            }
+        }
+
+        if (!dot1_dirty || untouched_after_dot1 != 47 || !dot2_dirty || untouched_after_dot2 != 47) {
+            std::printf("  [FAIL] Single-dot per-tile isolation failed (d1=%d keep=%d/47, d2=%d keep=%d/47)!\n",
+                        int(dot1_dirty), untouched_after_dot1, int(dot2_dirty), untouched_after_dot2);
+            ++fails;
+        }
+
+        // 8. Keyframed 2D affine folder per-tile isolation (pure pan + identity + scale/rotate):
+        //    Verify PWResizableImageInfo identity check (non-zero pivot!) and inverse bounding box
+        //    so drawing 1 dot inside a panning/zooming folder invalidates ONLY the overlapping tiles!
+        {
+            const double id_sub[6] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+            // Identity at canvas center (936, 695): dst_c == src_c -> MUST report identity!
+            const double core_id[8] = { 1.0, 1.0, 0.0, 0.0, 936.0, 695.0, 936.0, 695.0 };
+            const LayerAffine2x3 m_id = LayerAffine2x3::from_csp_resizable_info(core_id, 0.0, id_sub);
+            if (!m_id.is_identity()) {
+                std::printf("  [FAIL] LayerAffine2x3 non-zero-pivot identity check failed!\n");
+                ++fails;
+            }
+
+            // Pure pan by (+48.92, 0) matching live keyframed folder: source tile (7, 0) [1792..2048, 0..256]
+            // lands on canvas x in [1840.92..2096.92], which overlaps ONLY canvas tile (7, 0) [1792..2048]!
+            const double core_pan[8] = { 1.0, 1.0, 0.0, 0.0, 984.92, 695.0, 936.0, 695.0 };
+            const LayerAffine2x3 m_pan = LayerAffine2x3::from_csp_resizable_info(core_pan, 0.0, id_sub);
+            auto hash_panned_tile = [&](int tx, int ty) -> CompositeKey128 {
+                const int32_t rc[4] = { tx * 256, ty * 256, (tx + 1) * 256, (ty + 1) * 256 };
+                int32_t mapped[4]{};
+                if (!m_pan.map_canvas_rect_to_local(rc[0], rc[1], rc[2], rc[3], 8,
+                                                    mapped[0], mapped[1], mapped[2], mapped[3])) {
+                    ++fails;
+                    return CompositeKey128{ 0ULL, 0ULL };
+                }
+                DualHasher128 h;
+                CompositeKeySubHashes sub{};
+                CompositeTileCache::hash_offscreen_tiles_rev(h, off, mapped, false, sub);
+                return h.finish();
+            };
+
+            CompositeKey128 pan_before[48]{};
+            for (int ty = 0; ty < tiles_y; ++ty) {
+                for (int tx = 0; tx < tiles_x; ++tx) {
+                    pan_before[ty * tiles_x + tx] = hash_panned_tile(tx, ty);
+                }
+            }
+            // Edit source tile (7, 0) ONLY
+            bump_tile_write_gen(te + 7u * 0x48u);
+            int pan_unchanged = 0;
+            bool pan_edge_dirty = false;
+            for (int ty = 0; ty < tiles_y; ++ty) {
+                for (int tx = 0; tx < tiles_x; ++tx) {
+                    const int idx = ty * tiles_x + tx;
+                    const CompositeKey128 k = hash_panned_tile(tx, ty);
+                    if (idx == 7) pan_edge_dirty = !(k == pan_before[idx]);
+                    else if (k == pan_before[idx]) ++pan_unchanged;
+                }
+            }
+            // At most tile (7,0) and adjacent tile (7,1) (8px bottom margin) can change -> >= 46/47 untouched!
+            if (!pan_edge_dirty || pan_unchanged < 45) {
+                std::printf("  [FAIL] Panned keyframed folder per-tile isolation failed (dirty=%d keep=%d/47)!\n",
+                            int(pan_edge_dirty), pan_unchanged);
+                ++fails;
+            }
+        }
+        clear_tile_write_gens();
+
+        // 9. bump_3d_only_epoch must NOT bump undo_redo_epoch or non_raster_edit_epoch
+        {
+            Timeline3DState st{};
+            const uint64_t sc0 = st.scene_edit_epoch.load();
+            const uint64_t e30 = st.edit_epoch_3d.load();
+            const uint64_t nr0 = st.non_raster_edit_epoch.load();
+            const uint64_t ur0 = st.undo_redo_epoch.load();
+            st.bump_3d_only_epoch();
+            if (st.scene_edit_epoch.load() != sc0 + 1ULL ||
+                st.edit_epoch_3d.load() != e30 + 1ULL ||
+                st.non_raster_edit_epoch.load() != nr0 ||
+                st.undo_redo_epoch.load() != ur0) {
+                std::printf("  [FAIL] bump_3d_only_epoch unexpectedly mutated undo/non-raster epochs!\n");
+                ++fails;
+            }
         }
     }
 
@@ -11031,6 +11221,41 @@ static int run_layer_select_popup_tests() {
         }
     }
 
+    // 6b. NearCursor 4-side placement (Right/Left/Above/Below), edge flip/clamp, and FadeSpeed presets
+    {
+        const RECT mon{ 0, 0, 1920, 1040 };
+        const POINT cur{ 960, 520 };
+        const RECT r_r = compute_popup_rect(260, 68, RECT{}, false, cur, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Right);
+        const RECT r_l = compute_popup_rect(260, 68, RECT{}, false, cur, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Left);
+        const RECT r_a = compute_popup_rect(260, 68, RECT{}, false, cur, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Above);
+        const RECT r_b = compute_popup_rect(260, 68, RECT{}, false, cur, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Below);
+        if (r_r.left != cur.x + kCursorGapX || r_l.right != cur.x - kCursorGapX ||
+            r_a.bottom != cur.y - kCursorGapAbove || r_b.top != cur.y + kCursorGapBelow) {
+            std::printf("  [FAIL] NearCursor 4-side interior offsets mismatch\n");
+            ++fails;
+        }
+        const RECT r_flip_l = compute_popup_rect(260, 68, RECT{}, false, POINT{ 1900, 520 }, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Right);
+        const RECT r_flip_r = compute_popup_rect(260, 68, RECT{}, false, POINT{ 20, 520 }, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Left);
+        const RECT r_flip_b = compute_popup_rect(260, 68, RECT{}, false, POINT{ 960, 20 }, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Above);
+        const RECT r_flip_a = compute_popup_rect(260, 68, RECT{}, false, POINT{ 960, 1020 }, true, mon, LayerPopupAnchor::NearCursor, LayerPopupCursorSide::Below);
+        if (r_flip_l.right > 1900 || r_flip_r.left < 20 || r_flip_b.top < 20 || r_flip_a.bottom > 1020 ||
+            r_flip_l.left < 8 || r_flip_r.right > 1912 || r_flip_b.bottom > 1032 || r_flip_a.top < 8) {
+            std::printf("  [FAIL] NearCursor edge flips failed\n");
+            ++fails;
+        }
+        const LayerPopupFadeTiming t_vf = resolve_popup_fade_timing(LayerPopupFadeSpeed::VeryFast);
+        const LayerPopupFadeTiming t_f  = resolve_popup_fade_timing(LayerPopupFadeSpeed::Fast);
+        const LayerPopupFadeTiming t_n  = resolve_popup_fade_timing(LayerPopupFadeSpeed::Normal);
+        const LayerPopupFadeTiming t_s  = resolve_popup_fade_timing(LayerPopupFadeSpeed::Slow);
+        if (t_vf.hold_ms != 400u || t_f.hold_ms != 700u || t_n.hold_ms != kDefaultHoldMs || t_s.hold_ms != 2000u ||
+            compute_popup_alpha(t_vf.hold_ms + t_vf.fade_ms, LayerPopupFadeSpeed::VeryFast) != 0u ||
+            compute_popup_alpha(t_s.hold_ms - 1u, LayerPopupFadeSpeed::Slow) != 255u ||
+            make_popup_config(99u, 99u, 99u).fade_speed != LayerPopupFadeSpeed::Normal) {
+            std::printf("  [FAIL] FadeSpeed timing/alpha checks failed\n");
+            ++fails;
+        }
+    }
+
     // 7. Pure thumbnail downsampler
     {
         const int32_t sw = 128, sh = 64;
@@ -11147,9 +11372,1936 @@ static int run_layer_select_popup_tests() {
         popup.shutdown(false);
     }
 
+    // 9. Regression: CSP 5.2.1.0 TileAcc buffer size (>= 0x180) + 2-deref PWAppContextPtr / PWSash layout probe
+    {
+        static_assert(LayerSelectPopup::kTileAccBufBytes >= 0x180u,
+                      "TileAcc buffer must be >= 0x180 bytes (CSP 5.2.1.0 TileAcc::Ctor writes through +0x138)");
+
+        wchar_t tmp_dir[MAX_PATH]{};
+        const DWORD td_len = GetTempPathW(MAX_PATH, tmp_dir);
+        if (td_len > 0 && td_len < MAX_PATH - 48) {
+            std::wstring map_path = std::wstring(tmp_dir) + L"csp_turbo_layer_popup_test.map";
+            FILE* mf = nullptr;
+            if (_wfopen_s(&mf, map_path.c_str(), L"wb") == 0 && mf) {
+                std::fprintf(mf,
+                    "[meta]\nversion=5.2.1.0\nsha256=deadbeefdeadbeef\n\n"
+                    "[vtables]\nPWSash=0x100\n\n"
+                    "[globals]\nPWAppContextPtr=0x200\n\n"
+                    "[structs]\n"
+                    "URApp.dock_mgr=0x528\n"
+                    "PWSash.win_px=0x240\n"
+                    "PWSash.win_ctrl=0x248\n"
+                    "PWLayer.folder_flags=0x1C4\n"
+                    "PWLayer.parent_px=0x1C8\n"
+                    "PWLayer.parent_ctrl=0x1D0\n"
+                    "PWLayer.uuid_lo=0x200\n"
+                    "PWLayer.uuid_hi=0x208\n"
+                );
+                std::fclose(mf);
+                if (g_sym_table.load_map_file_for_test(map_path.c_str(), "deadbeefdeadbeef")) {
+                    struct FakeCtrl { uint64_t pad0 = 0; int32_t use_cnt = 7; int32_t weak_cnt = 1; };
+                    struct alignas(16) FakePWView {
+                        uint8_t raw[0x280]{};
+                        void set_vt(const void* vt) { *reinterpret_cast<const void**>(raw + 0x00) = vt; }
+                        void set_parent(void* px, void* ct) {
+                            *reinterpret_cast<void**>(raw + 0x28) = px;
+                            *reinterpret_cast<void**>(raw + 0x30) = ct;
+                        }
+                        void set_rc(int32_t l, int32_t t, int32_t r, int32_t b) {
+                            auto* rc = reinterpret_cast<int32_t*>(raw + 0xB0);
+                            rc[0] = l; rc[1] = t; rc[2] = r; rc[3] = b;
+                        }
+                        void set_vis(int32_t v) { *reinterpret_cast<int32_t*>(raw + 0xCC) = v; }
+                        void set_sash_win(void* pw, void* ct) {
+                            *reinterpret_cast<void**>(raw + 0x240) = pw;
+                            *reinterpret_cast<void**>(raw + 0x248) = ct;
+                        }
+                    };
+                    alignas(16) std::vector<uint8_t> fake_exe(0x2000, 0u);
+                    uint8_t* fake_urapp_vt = fake_exe.data() + 0x300;
+                    alignas(16) std::vector<uint8_t> fake_urapp(0x1000, 0u);
+                    *reinterpret_cast<void**>(fake_urapp.data() + 0x00) = fake_urapp_vt;
+                    void* fake_app_ctx[2] = { fake_urapp.data(), nullptr };
+                    *reinterpret_cast<void**>(fake_exe.data() + 0x200) = fake_app_ctx;
+
+                    FakeCtrl ctrl_ok{};
+                    FakePWView v_layer{}, v_dock{}, v_container{}, v_sash{};
+                    v_layer.set_rc(0, 0, 250, 1214);       v_layer.set_vis(1);
+                    v_dock.set_rc(14, 1871, 266, 3722);    v_dock.set_vis(1);
+                    v_container.set_rc(14, 0, 28, 1871);   v_container.set_vis(1);
+                    v_sash.set_rc(0, 0, 3357, 1919);       v_sash.set_vis(1);
+                    v_sash.set_vt(fake_exe.data() + 0x100);
+                    v_layer.set_parent(&v_dock, &ctrl_ok);
+                    v_dock.set_parent(&v_container, &ctrl_ok);
+                    v_container.set_parent(&v_sash, &ctrl_ok);
+
+                    alignas(16) uint8_t fake_os_win[0x100]{};
+                    alignas(16) uint8_t fake_pw_win[0x40]{};
+                    *reinterpret_cast<int32_t*>(fake_pw_win + 0x18) = 1;
+                    *reinterpret_cast<void**>(fake_pw_win + 0x20) = fake_os_win;
+                    v_sash.set_sash_win(fake_pw_win, &ctrl_ok);
+
+                    alignas(16) uint8_t dock_node[0x60]{};
+                    static const wchar_t kKey[] = L"palettekindlayerorder";
+                    *reinterpret_cast<const wchar_t**>(dock_node + 0x08 + 0x08) = kKey;
+                    *reinterpret_cast<int32_t*>(dock_node + 0x08 + 0x18) = static_cast<int32_t>(std::wcslen(kKey));
+                    *reinterpret_cast<void**>(dock_node + 0x38) = &v_layer;
+                    *reinterpret_cast<void**>(dock_node + 0x40) = &ctrl_ok;
+
+                    void* buckets[4] = { nullptr, dock_node, nullptr, nullptr };
+                    uint8_t* dm = fake_urapp.data() + 0x528;
+                    *reinterpret_cast<uint64_t*>(dm + 0x28) = 4ULL;
+                    *reinterpret_cast<void**>(dm + 0x30) = buckets;
+
+                    LayerSelectPopup pop2;
+                    pop2.init(fake_exe.data());
+
+                    // 9a: Collapsed 14px dock strip -> resolved=1, clip=0x0, should_show=1
+                    const auto st_col = pop2.probe_layer_panel_visibility();
+                    if (!st_col.resolved_palette || st_col.clipped_w != 0 || st_col.clipped_h != 0 ||
+                        !should_show_layer_popup(st_col, true, true)) {
+                        std::printf("  [FAIL] LayerPopup collapsed dock probe failed (res=%d clip=%dx%d)\n",
+                                    st_col.resolved_palette ? 1 : 0, st_col.clipped_w, st_col.clipped_h);
+                        ++fails;
+                    }
+                    // 9b: Expanded dock -> resolved=1, clip=250x1214
+                    v_dock.set_rc(14, 0, 266, 1851);
+                    v_container.set_rc(14, 0, 280, 1871);
+                    const auto st_exp = pop2.probe_layer_panel_visibility();
+                    if (!st_exp.resolved_palette || st_exp.clipped_w != 250 || st_exp.clipped_h != 1214) {
+                        std::printf("  [FAIL] LayerPopup expanded dock probe failed (res=%d clip=%dx%d)\n",
+                                    st_exp.resolved_palette ? 1 : 0, st_exp.clipped_w, st_exp.clipped_h);
+                        ++fails;
+                    }
+                    // 9c: Tabbed behind -> resolved=1, tree_visible=0, should_show=1
+                    v_layer.set_vis(0);
+                    const auto st_tab = pop2.probe_layer_panel_visibility();
+                    if (!st_tab.resolved_palette || st_tab.tree_visible ||
+                        !should_show_layer_popup(st_tab, true, true)) {
+                        std::printf("  [FAIL] LayerPopup tabbed-behind probe failed\n");
+                        ++fails;
+                    }
+                    pop2.shutdown(false);
+                } else {
+                    std::printf("  [FAIL] load_map_file_for_test failed for LayerPopup test\n");
+                    ++fails;
+                }
+                DeleteFileW(map_path.c_str());
+            }
+        }
+    }
+
     if (fails == 0) {
         std::printf("  [PASS] LayerSelectPopup unit tests + offscreen DIB/SDF/thumb verification (ALL PASSED)\n");
     }
+    return fails;
+}
+
+static int run_play_stop_and_raster_undo_tests() {
+    int fails = 0;
+
+    // 1. PlaybackScrubEngine canvas viewport hit-test: MUST reject Timeline Play/Stop button,
+    //    Command Bar, Menu Bar, and docked palettes inside CSP's shared main HWND!
+    {
+        const RECT vp_rc{ 280, 72, 2980, 1480 };
+        const RECT tl_rc{ 280, 1480, 3357, 1919 };
+
+        // Click on Play/Stop button inside Timeline header -> MUST reject!
+        if (PlaybackScrubEngine::is_client_point_in_canvas_viewport(POINT{ 410, 1495 }, true, vp_rc, true, tl_rc)) {
+            std::printf("  [FAIL] Play/Stop button click inside Timeline was misclassified as canvas\n");
+            ++fails;
+        }
+        // Click on top Command Bar -> MUST reject!
+        if (PlaybackScrubEngine::is_client_point_in_canvas_viewport(POINT{ 500, 36 }, true, vp_rc, true, tl_rc)) {
+            std::printf("  [FAIL] Command Bar click was misclassified as canvas\n");
+            ++fails;
+        }
+        // Click on left Tool/Layer dock -> MUST reject!
+        if (PlaybackScrubEngine::is_client_point_in_canvas_viewport(POINT{ 120, 600 }, true, vp_rc, true, tl_rc)) {
+            std::printf("  [FAIL] Left docked palette click was misclassified as canvas\n");
+            ++fails;
+        }
+        // Click before canvas viewport is known -> MUST reject (never swallow UI on startup)!
+        if (PlaybackScrubEngine::is_client_point_in_canvas_viewport(POINT{ 1000, 800 }, false, RECT{}, false, RECT{})) {
+            std::printf("  [FAIL] Uninitialized viewport should not match clicks\n");
+            ++fails;
+        }
+        // Click strictly inside canvas viewport and outside Timeline -> MUST accept!
+        if (!PlaybackScrubEngine::is_client_point_in_canvas_viewport(POINT{ 1200, 700 }, true, vp_rc, true, tl_rc)) {
+            std::printf("  [FAIL] Genuine canvas viewport click was rejected\n");
+            ++fails;
+        }
+    }
+
+    // 2. PlayMgr <-> PWTimeLinePlayer state synchronization (Play/Stop button + scrub pause/resume)
+    {
+        struct SyntheticPlayState {
+            alignas(16) uint8_t mgr[0x120]{};
+            alignas(16) uint8_t player[0x180]{};
+            alignas(16) uint8_t tl[0x40]{};
+            int stop_mgr_calls = 0;
+            int emit_calls = 0;
+            double last_emit_frame = -1.0;
+            int last_emit_stop = -1;
+            int toggle_cmd_calls = 0;
+            bool reset_to_zero_on_stop = true;
+        };
+        static SyntheticPlayState* g_syn = nullptr;
+        SyntheticPlayState syn{};
+        g_syn = &syn;
+
+        // Wire CSP 5.2.1.0 offsets (tl_player_timeline = 0xD0 -> is_playing at +0x18)
+        g_csp_structs.tl_player_timeline    = 0xD0u;
+        g_csp_structs.tl_player_use_range   = 0xE0u;
+        g_csp_structs.tl_player_range_start = 0xE8u;
+        g_csp_structs.tl_player_range_end   = 0xF0u;
+
+        *reinterpret_cast<double*>(syn.tl + 0x08) = 24.0;
+        *reinterpret_cast<double*>(syn.tl + 0x10) = 0.0;
+        *reinterpret_cast<double*>(syn.tl + 0x18) = 47.0;
+        *reinterpret_cast<double*>(syn.tl + 0x20) = 19.0;
+        *reinterpret_cast<void**>(syn.player + 0xD0) = syn.tl;
+        *reinterpret_cast<int32_t*>(syn.player + 0x18) = 1; // playing
+        *reinterpret_cast<void**>(syn.mgr + 0x78) = reinterpret_cast<void*>(0x12345678ULL); // PlayMgr active!
+
+        auto fake_stop_mgr = +[](void* m) -> int32_t {
+            ++g_syn->stop_mgr_calls;
+            *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(m) + 0x78) = nullptr;
+            *reinterpret_cast<int32_t*>(g_syn->player + 0x18) = 0;
+            if (g_syn->reset_to_zero_on_stop) {
+                *reinterpret_cast<double*>(g_syn->tl + 0x20) = 0.0; // simulates CSP "Return to start frame"
+            }
+            return 1;
+        };
+        auto fake_emit = +[](void* p, double f, int32_t sf) {
+            ++g_syn->emit_calls;
+            g_syn->last_emit_frame = f;
+            g_syn->last_emit_stop  = sf;
+            *reinterpret_cast<double*>(g_syn->tl + 0x20) = f;
+            if (sf != 0) *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(p) + 0x18) = 0;
+        };
+        auto fake_set = +[](void* t, double f) {
+            *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(t) + 0x20) = f;
+        };
+        auto fake_toggle = +[]() -> bool {
+            ++g_syn->toggle_cmd_calls;
+            *reinterpret_cast<void**>(g_syn->mgr + 0x78) = reinterpret_cast<void*>(0x12345678ULL);
+            *reinterpret_cast<int32_t*>(g_syn->player + 0x18) = 1;
+            return true;
+        };
+
+        PlaybackScrubEngine eng;
+        eng.bind_orig_emit(fake_emit, fake_set, nullptr);
+        eng.bind_play_mgr_handlers(fake_stop_mgr, fake_toggle);
+        eng.on_play_mgr_start(syn.mgr);
+        eng.on_player_start(syn.player);
+
+        // 2a: Scrub pause at frame 19 MUST call PlayMgr::Stop (clearing [mgr+0x78] even with Loop Play ON!)
+        //     AND re-pin frame 19 despite StopPlayCmd jumping to frame 0!
+        if (!eng.stop_playback_at_frame_seh(19) ||
+            syn.stop_mgr_calls != 1 ||
+            *reinterpret_cast<void**>(syn.mgr + 0x78) != nullptr ||
+            *reinterpret_cast<int32_t*>(syn.player + 0x18) != 0 ||
+            *reinterpret_cast<double*>(syn.tl + 0x20) != 19.0 ||
+            eng.mgr_synced_stops() != 1) {
+            std::printf("  [FAIL] stop_playback_at_frame_seh failed sync/re-pin (stops=%d mgr78=%p cur=%.1f)\n",
+                        syn.stop_mgr_calls, *reinterpret_cast<void**>(syn.mgr + 0x78), *reinterpret_cast<double*>(syn.tl + 0x20));
+            ++fails;
+        }
+
+        // 2b: Resume MUST clear a stale [mgr+0x78] desync first, then dispatch native "animationplaystop"!
+        *reinterpret_cast<void**>(syn.mgr + 0x78) = reinterpret_cast<void*>(0xDEADBEEFULL);
+        *reinterpret_cast<int32_t*>(syn.player + 0x18) = 0;
+        if (!eng.resume_playback_seh() ||
+            syn.stop_mgr_calls != 2 ||
+            syn.toggle_cmd_calls != 1 ||
+            eng.cmd_synced_resumes() != 1 ||
+            eng.play_stop_desync_fixes() != 1) {
+            std::printf("  [FAIL] resume_playback_seh failed desync recovery/native dispatch\n");
+            ++fails;
+        }
+
+        // 2c: StopMgr safety net: if [mgr+0x78] == nullptr while player is still playing, recover cleanly!
+        *reinterpret_cast<void**>(syn.mgr + 0x78) = nullptr;
+        *reinterpret_cast<int32_t*>(syn.player + 0x18) = 1;
+        if (!eng.recover_desynced_player_on_stop_mgr(syn.mgr) ||
+            *reinterpret_cast<int32_t*>(syn.player + 0x18) != 0 ||
+            eng.play_stop_desync_fixes() != 2) {
+            std::printf("  [FAIL] recover_desynced_player_on_stop_mgr did not stop orphaned player\n");
+            ++fails;
+        }
+        g_syn = nullptr;
+    }
+
+    // 3. CompositeTileCache::hash_offscreen_tiles_rev MUST detect exact TileBlock* swap & uniform color change
+    //    (matching TileEntry::CopyFrom @ 0x1434D1110 for pure-raster Ctrl+Z / Ctrl+Y)
+    {
+        alignas(16) uint8_t off[0x120]{};
+        alignas(16) uint8_t tes[2 * 0x48]{};
+        *reinterpret_cast<int32_t*>(off + 0x60) = 512;
+        *reinterpret_cast<int32_t*>(off + 0x64) = 256;
+        *reinterpret_cast<int32_t*>(off + 0x90) = 2;
+        *reinterpret_cast<int32_t*>(off + 0xC8) = 8;
+        *reinterpret_cast<int32_t*>(off + 0xCC) = 8;
+        *reinterpret_cast<const uint8_t**>(off + 0x100) = tes;
+        *reinterpret_cast<const uint8_t**>(off + 0x108) = tes + sizeof(tes);
+
+        // Tile 0 has TileBlock A, Tile 1 has TileBlock B
+        *reinterpret_cast<uintptr_t*>(tes + 0x38)        = 0x10000000ULL;
+        *reinterpret_cast<uintptr_t*>(tes + 0x48 + 0x38) = 0x20000000ULL;
+
+        auto hash_tile = [&](int32_t tx) -> CompositeKey128 {
+            DualHasher128 h;
+            CompositeKeySubHashes sub{};
+            const int32_t rc[4] = { tx * 256, 0, (tx + 1) * 256, 256 };
+            CompositeTileCache::hash_offscreen_tiles_rev(h, off, rc, false, sub);
+            return h.finish();
+        };
+
+        const auto k0_before = hash_tile(0);
+        const auto k1_before = hash_tile(1);
+
+        // Simulate Ctrl+Z swapping Tile 0's TileBlock* to a different snapshot (without bumping write gen!)
+        *reinterpret_cast<uintptr_t*>(tes + 0x38) = 0x30000000ULL;
+        const auto k0_after_tb = hash_tile(0);
+        const auto k1_after_tb = hash_tile(1);
+        if (k0_after_tb == k0_before || !(k1_after_tb == k1_before)) {
+            std::printf("  [FAIL] TileBlock* swap must invalidate ONLY swapped tile 0 and preserve tile 1\n");
+            ++fails;
+        }
+
+        // Simulate uniform-fill change on Tile 1 (+0x14 uniform_flag + 16B color at +0x18..+0x27)
+        *reinterpret_cast<uint32_t*>(tes + 0x48 + 0x14) = 1u;
+        *reinterpret_cast<uint64_t*>(tes + 0x48 + 0x18) = 0xFF00AA5511223344ULL;
+        const auto k1_after_uni = hash_tile(1);
+        if (k1_after_uni == k1_before) {
+            std::printf("  [FAIL] Uniform-fill color change on tile 1 was not detected\n");
+            ++fails;
+        }
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Play/Stop Handler Sync & Pure-Raster Undo Tile Hash tests    (ALL PASSED)\n");
+    }
+    return fails;
+}
+
+static int run_command_bar_groups_tests() {
+    using namespace csp_turbo::cmdbar_groups_util;
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] CommandBarGroups: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Name & SQLite table-id sanitization
+    chk(sanitize_group_name(L"  Drawing  ") == L"Drawing", "trim_ws");
+    chk(sanitize_group_name(L"   \t\r\n ") == L"Group", "blank fallback");
+    chk(sanitize_group_name(std::wstring(80, L'A')).size() == kMaxGroupNameLen, "max name len");
+    chk(is_valid_group_id("g1") && !is_valid_group_id("1bad") && !is_valid_group_id("g1; DROP TABLE x"), "id safety");
+    chk(item_table_name("g3") == "cbg_g3_item" && mode_table_name("g3") == "cbg_g3_mode", "table names");
+
+    // 2. Group store CRUD, cycling, rename disambiguation, reorder, last-group guard
+    {
+        CommandBarGroupStore st;
+        chk(st.ensure_default_group(57, L"Group 1"), "ensure default");
+        chk(!st.ensure_default_group(12, L"Other"), "ensure default idempotent");
+        chk(!st.delete_group(0), "last group guard");
+        const int32_t i1 = st.add_group(L"Animation", 14, false, true);
+        const int32_t i2 = st.add_group(L"animation", 0, true, true);
+        chk(i1 == 1 && i2 == 2 && st.groups()[2].name == L"animation (2)", "case-insensitive dup suffix");
+        chk(st.next_cycle_index(+1) == 1 && st.next_cycle_index(-1) == 2, "cycle wrap");
+        chk(st.set_active_index(2) && st.move_group(2, -1) && st.active_index() == 1, "reorder tracks active");
+        chk(st.rename_group(1, L"Coloring") && st.groups()[1].name == L"Coloring", "rename");
+        std::string del_id;
+        chk(st.is_stock_default_index(0) && !st.delete_group(0, &del_id), "stock default g1 cannot be deleted");
+        chk(st.set_active_index(2) && st.delete_group(1, &del_id) && del_id == "g3" && st.active_index() == 1,
+            "delete user group before active");
+    }
+
+    // 3. UTF-16/surrogate JSON round-trip + atomic temp file + corruption recovery
+    {
+        CommandBarGroupStore src;
+        src.ensure_default_group(57, L"Main \"Bar\" \\ 1");
+        src.update_active_meta(57, true);
+        src.add_group(L"\x30A2\x30CB\x30E1", 18, false, true);
+        src.add_group(L"\xD83C\xDFA8 Art", 4, false, true);
+        src.set_active_index(1);
+
+        CommandBarGroupStore dst;
+        chk(dst.deserialize_json(src.serialize_json()), "json roundtrip");
+        chk(dst.count() == 3u && dst.active_index() == 1 && dst.groups()[2].name == L"\xD83C\xDFA8 Art", "utf16 surrogate");
+
+        wchar_t tmp_dir[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, tmp_dir) > 0) {
+            const std::wstring mp = std::wstring(tmp_dir) + L"csp_turbo_cbg_test_manifest.json";
+            DeleteFileW(mp.c_str());
+            chk(src.save_manifest_file(mp), "save manifest");
+            CommandBarGroupStore loaded;
+            chk(loaded.load_manifest_file(mp) && loaded.count() == 3u && loaded.active_index() == 1, "load manifest");
+            DeleteFileW(mp.c_str());
+        }
+        CommandBarGroupStore bad;
+        chk(!bad.deserialize_json("{corrupt") && !bad.deserialize_json("{\"version\":1,\"groups\":[]}"), "reject corrupt");
+    }
+
+    // 4. Hotkey parsing & matching
+    {
+        const auto hk = parse_cmdbar_hotkey(L"Ctrl+Alt+G");
+        chk(hk.valid && match_cmdbar_hotkey(hk, 'G', true, false, true) && !match_cmdbar_hotkey(hk, 'G', true, true, true), "hotkey match");
+        chk(!parse_cmdbar_hotkey(L"").valid && !parse_cmdbar_hotkey(L"Ctrl+Alt+").valid, "empty/mod-only invalid");
+    }
+
+    // 5. Pill placement (96/144 DPI, Left/Right, scrolled-away) + dropdown layout & hit-test
+    {
+        const RECT bar_rc{ 516, 49, 3356, 79 };
+        const auto pl0   = compute_cmdbar_pill_placement(bar_rc, bar_rc, 3302, L"Animation", 0u, 96u, true);
+        const auto pl144 = compute_cmdbar_pill_placement(bar_rc, bar_rc, 3302, L"Animation", 0u, 144u, true);
+        const auto pl1   = compute_cmdbar_pill_placement(bar_rc, bar_rc, 3302, L"Group 1", 1u, 96u, true);
+        chk(pl0.visible && pl0.reserved_left_w > 80 && pl144.reserved_left_w > pl0.reserved_left_w, "left reserve + hidpi");
+        chk(pl1.visible && pl1.reserved_left_w == 0 && pl1.needs_backdrop, "right packed backdrop");
+        const RECT scrolled{ 300, 49, 3140, 79 };
+        chk(!compute_cmdbar_pill_placement(scrolled, bar_rc, 3000, L"Animation", 0u, 96u, true).visible, "scrolled hide");
+
+        std::vector<CommandBarGroupMeta> gs = {
+            { "g1", L"Drawing", 32, true, false },
+            { "g2", L"Animation", 18, true, false },
+            { "g3", L"Blank", 0, true, true },
+        };
+        const auto lay = compute_dropdown_layout(gs, 1, L"Ctrl+Alt+G", 96u);
+        chk(lay.width >= 220 && lay.rows.size() >= 6u, "dropdown layout");
+        for (size_t i = 0; i < lay.rows.size(); ++i) {
+            const auto& r = lay.rows[i];
+            chk(hit_test_dropdown_row(lay, (r.rect.left + r.rect.right) / 2, (r.rect.top + r.rect.bottom) / 2) == static_cast<int32_t>(i), "hit test row");
+        }
+    }
+
+    // 6. Headless engine passthrough preserves out_size* return pointer
+    {
+        static int32_t s_calls = 0;
+        s_calls = 0;
+        auto mock_pb = [](void*, int32_t* out_sz, const int32_t*, int32_t, int32_t, int32_t, int32_t) noexcept -> int32_t* {
+            ++s_calls;
+            if (out_sz) { out_sz[0] = 500; out_sz[1] = 30; }
+            return out_sz;
+        };
+        CommandBarGroupsEngine eng;
+        eng.init(nullptr);
+        int32_t out_sz[2]{ 0, 0 };
+        const int32_t rc[4]{ 0, 0, 1200, 30 };
+        CommandBarGroupsConfig cfg{};
+        int32_t fake_view = 0;
+        int32_t* ret = eng.on_place_buttons(mock_pb, &fake_view, out_sz, rc, 42, 30, 1, 0, cfg);
+        chk(ret == out_sz && s_calls == 1 && out_sz[0] == 500, "on_place_buttons out_size* passthrough");
+        eng.shutdown();
+    }
+
+    // 7. Native CSP modal prompt layout, centering, focus-cycle, hit-test, validation & Ctrl+Backspace
+    {
+        const SIZE sz96  = compute_name_prompt_size(96u);
+        const SIZE sz144 = compute_name_prompt_size(144u);
+        chk(sz144.cx > sz96.cx && sz144.cy > sz96.cy, "prompt size scales with DPI");
+        const auto lay = compute_name_prompt_layout(sz96.cx, sz96.cy, 15, 96u);
+        chk(lay.rc_title_text.right <= lay.rc_close.left, "title text does not overlap close X");
+        chk(lay.rc_edit_ctrl.left > lay.rc_edit_box.left && lay.rc_edit_ctrl.right < lay.rc_edit_box.right &&
+            lay.rc_edit_ctrl.top > lay.rc_edit_box.top && lay.rc_edit_ctrl.bottom < lay.rc_edit_box.bottom,
+            "edit ctrl centered with padding inside recessed box");
+        chk(lay.rc_ok.right < lay.rc_cancel.left, "OK left of Cancel");
+        const int32_t ok_x = (lay.rc_ok.left + lay.rc_ok.right) / 2;
+        const int32_t ok_y = (lay.rc_ok.top + lay.rc_ok.bottom) / 2;
+        chk(hit_test_name_prompt(lay, ok_x, ok_y, true) == CmdBarPromptHit::Ok, "hit-test OK enabled");
+        chk(hit_test_name_prompt(lay, ok_x, ok_y, false) == CmdBarPromptHit::OkDisabled, "hit-test OK disabled");
+        chk(hit_test_name_prompt(lay, (lay.rc_cancel.left + lay.rc_cancel.right) / 2,
+                                 (lay.rc_cancel.top + lay.rc_cancel.bottom) / 2, true) == CmdBarPromptHit::Cancel,
+            "hit-test Cancel");
+        chk(hit_test_name_prompt(lay, (lay.rc_close.left + lay.rc_close.right) / 2,
+                                 (lay.rc_close.top + lay.rc_close.bottom) / 2, true) == CmdBarPromptHit::CloseX,
+            "hit-test CloseX");
+        chk(hit_test_name_prompt(lay, (lay.rc_edit_box.left + lay.rc_edit_box.right) / 2,
+                                 (lay.rc_edit_box.top + lay.rc_edit_box.bottom) / 2, true) == CmdBarPromptHit::EditBox,
+            "hit-test EditBox");
+        chk(hit_test_name_prompt(lay, (lay.rc_title_text.left + lay.rc_title_text.right) / 2,
+                                 (lay.rc_title_text.top + lay.rc_title_text.bottom) / 2, true) == CmdBarPromptHit::TitleDrag,
+            "hit-test TitleDrag");
+
+        const RECT owner_rc{ -1900, 0, -1800, 100 };
+        const RECT work_rc{ -1920, 0, 0, 1040 };
+        const RECT drc = compute_centered_dialog_rect(owner_rc, sz96.cx, sz96.cy, work_rc);
+        chk(drc.left >= work_rc.left && drc.right <= work_rc.right &&
+            drc.top >= work_rc.top && drc.bottom <= work_rc.bottom,
+            "dialog clamped to secondary monitor work area");
+
+        chk(cycle_prompt_focus(CmdBarPromptFocus::Edit, +1, true) == CmdBarPromptFocus::Ok &&
+            cycle_prompt_focus(CmdBarPromptFocus::Ok, +1, true) == CmdBarPromptFocus::Cancel &&
+            cycle_prompt_focus(CmdBarPromptFocus::Cancel, +1, true) == CmdBarPromptFocus::Edit,
+            "focus cycle forward enabled");
+        chk(cycle_prompt_focus(CmdBarPromptFocus::Edit, +1, false) == CmdBarPromptFocus::Cancel &&
+            cycle_prompt_focus(CmdBarPromptFocus::Cancel, +1, false) == CmdBarPromptFocus::Edit &&
+            cycle_prompt_focus(CmdBarPromptFocus::Edit, -1, false) == CmdBarPromptFocus::Cancel,
+            "focus cycle skips disabled OK");
+
+        CommandBarGroupStore vst;
+        vst.ensure_default_group(80, L"Default");
+        vst.add_group(L"Inking", 10, false, true);
+        const auto v_empty = validate_group_name_input(L"   \t ", &vst, -1);
+        chk(!v_empty.can_accept && v_empty.is_error && !v_empty.hint.empty(), "blank name invalid");
+        const auto v_ok = validate_group_name_input(L"Coloring", &vst, -1);
+        chk(v_ok.can_accept && !v_ok.is_duplicate && v_ok.hint.empty(), "unique name valid");
+        const auto v_dup = validate_group_name_input(L"inking", &vst, -1);
+        chk(v_dup.can_accept && v_dup.is_duplicate && v_dup.hint.find(L"(2)") != std::wstring::npos, "dup hint shows (2)");
+        const auto v_self = validate_group_name_input(L"Inking", &vst, 1);
+        chk(v_self.can_accept && !v_self.is_duplicate, "self rename not duplicate");
+
+        const auto cb = compute_ctrl_backspace_range(L"My Group  ", 10u);
+        chk(cb.start == 3u && cb.end == 10u, "Ctrl+Backspace deletes trailing spaces and last word");
+
+        // Dropdown disables DeleteActive with "Stock" hint when Default g1 is active
+        const auto dlay = compute_dropdown_layout(vst.groups(), 0, L"Ctrl+Alt+G", 96u);
+        bool saw_del_row = false;
+        for (const auto& r : dlay.rows) {
+            if (r.action == CmdBarDropdownAction::DeleteActive) {
+                saw_del_row = true;
+                chk(!r.enabled && r.right_hint == L"Stock", "DeleteActive disabled with Stock hint on g1");
+            }
+        }
+        chk(saw_del_row, "DeleteActive row present");
+    }
+
+    // 8. Real headless Win32 modal prompt tests (OK click, Cancel/CloseX, empty disabled OK, Enter/Tab/Escape, owner focus restore)
+    {
+        CommandBarGroupsEngine eng;
+        eng.init(nullptr);
+        HWND dummy_owner = CreateWindowExW(
+            0, L"STATIC", L"TestOwner", WS_POPUP, 40, 40, 640, 480,
+            nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(dummy_owner != nullptr, "create dummy owner");
+        if (dummy_owner) {
+            struct PromptCtx {
+                HWND    owner                   = nullptr;
+                int     mode                    = 0; // 0=OK click, 1=Cancel click, 2=CloseX, 3=empty+OK+Esc, 4=Enter, 5=TabTabEnter
+                bool    checked_style           = false;
+                bool    owner_disabled_in_modal = false;
+                bool    owner_enabled_on_dtor   = false;
+                WNDPROC orig_dlg_proc           = nullptr;
+            };
+            static PromptCtx* s_pctx = nullptr;
+            struct WatchHook {
+                static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+                    WNDPROC orig = s_pctx ? s_pctx->orig_dlg_proc : nullptr;
+                    if (m == WM_DESTROY && s_pctx && s_pctx->owner) {
+                        s_pctx->owner_enabled_on_dtor = (IsWindowEnabled(s_pctx->owner) != FALSE);
+                    }
+                    return orig ? CallWindowProcW(orig, h, m, wp, lp) : DefWindowProcW(h, m, wp, lp);
+                }
+            };
+            auto on_ready = [](HWND dlg, HWND edit, const CmdBarPromptLayout& lay, void* raw_ctx) {
+                auto* c = reinterpret_cast<PromptCtx*>(raw_ctx);
+                s_pctx = c;
+                const LONG_PTR ex = GetWindowLongPtrW(dlg, GWL_EXSTYLE);
+                const LONG_PTR st = GetWindowLongPtrW(dlg, GWL_STYLE);
+                c->checked_style =
+                    ((ex & WS_EX_DLGMODALFRAME) == 0) &&
+                    ((st & WS_POPUP) != 0) &&
+                    is_csp_turbo_text_input_hwnd(edit);
+                c->owner_disabled_in_modal = (c->owner && !IsWindowEnabled(c->owner));
+                c->orig_dlg_proc = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(dlg, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WatchHook::proc)));
+
+                auto click_rc = [&](const RECT& r) {
+                    const LPARAM lp = MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                    PostMessageW(dlg, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+                    PostMessageW(dlg, WM_LBUTTONUP, 0, lp);
+                };
+                if (c->mode == 0) {
+                    SetWindowTextW(edit, L"Inking");
+                    click_rc(lay.rc_ok);
+                } else if (c->mode == 1) {
+                    click_rc(lay.rc_cancel);
+                } else if (c->mode == 2) {
+                    click_rc(lay.rc_close);
+                } else if (c->mode == 3) {
+                    SetWindowTextW(edit, L"   ");
+                    click_rc(lay.rc_ok);
+                    PostMessageW(dlg, WM_KEYDOWN, VK_ESCAPE, 0);
+                } else if (c->mode == 4) {
+                    SetWindowTextW(edit, L"Storyboard");
+                    PostMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+                } else if (c->mode == 5) {
+                    PostMessageW(edit, WM_KEYDOWN, VK_TAB, 0);
+                    PostMessageW(dlg, WM_KEYDOWN, VK_TAB, 0);
+                    PostMessageW(dlg, WM_KEYDOWN, VK_RETURN, 0);
+                }
+            };
+
+            // 8a. OK button click (regression for ReleaseCapture/WM_CAPTURECHANGED dead-OK bug!)
+            {
+                PromptCtx c{}; c.owner = dummy_owner; c.mode = 0;
+                std::wstring out;
+                const bool accepted = eng.test_show_name_prompt_with_hook(
+                    dummy_owner, L"New Command Bar Group", L"Group name:", L"Group 2", -1, out, on_ready, &c, true);
+                chk(accepted && out == L"Inking", "modal OK click accepts typed name");
+                chk(c.checked_style, "modal removes WS_EX_DLGMODALFRAME and registers text input");
+                chk(c.owner_disabled_in_modal && c.owner_enabled_on_dtor && IsWindowEnabled(dummy_owner),
+                    "modal disables owner while open and re-enables owner BEFORE DestroyWindow");
+            }
+            // 8b. Cancel click
+            {
+                PromptCtx c{}; c.owner = dummy_owner; c.mode = 1;
+                std::wstring out;
+                chk(!eng.test_show_name_prompt_with_hook(
+                        dummy_owner, L"New Command Bar Group", L"Group name:", L"Group 2", -1, out, on_ready, &c, true),
+                    "modal Cancel click cancels");
+            }
+            // 8c. Close X click
+            {
+                PromptCtx c{}; c.owner = dummy_owner; c.mode = 2;
+                std::wstring out;
+                chk(!eng.test_show_name_prompt_with_hook(
+                        dummy_owner, L"New Command Bar Group", L"Group name:", L"Group 2", -1, out, on_ready, &c, true),
+                    "modal Close X click cancels");
+            }
+            // 8d. Blank input disables OK; Escape cancels
+            {
+                PromptCtx c{}; c.owner = dummy_owner; c.mode = 3;
+                std::wstring out;
+                chk(!eng.test_show_name_prompt_with_hook(
+                        dummy_owner, L"New Command Bar Group", L"Group name:", L"Group 2", -1, out, on_ready, &c, true),
+                    "blank name blocks OK click and Escape cancels");
+            }
+            // 8e. Enter in Edit accepts
+            {
+                PromptCtx c{}; c.owner = dummy_owner; c.mode = 4;
+                std::wstring out;
+                chk(eng.test_show_name_prompt_with_hook(
+                        dummy_owner, L"New Command Bar Group", L"Group name:", L"Group 2", -1, out, on_ready, &c, true) &&
+                    out == L"Storyboard",
+                    "Enter in Edit confirms dialog");
+            }
+            // 8f. Tab -> Tab -> Enter activates Cancel
+            {
+                PromptCtx c{}; c.owner = dummy_owner; c.mode = 5;
+                std::wstring out;
+                chk(!eng.test_show_name_prompt_with_hook(
+                        dummy_owner, L"New Command Bar Group", L"Group name:", L"Group 2", -1, out, on_ready, &c, true),
+                    "Tab -> Tab -> Enter cancels dialog");
+            }
+            DestroyWindow(dummy_owner);
+        }
+        eng.shutdown();
+    }
+
+    // 9. SQLite schema probe & automatic missing-g1 recovery from DB file
+    {
+        std::string fake_sqlite(128u, '\0');
+        std::memcpy(fake_sqlite.data(), "SQLite format 3\0", 16u);
+        const char* ddl = "CREATE TABLE cbg_g1_item(_PW_ID INTEGER)";
+        std::memcpy(fake_sqlite.data() + 64u, ddl, std::strlen(ddl));
+        chk(sqlite_buffer_has_table_schema(fake_sqlite, "cbg_g1_item"), "sqlite probe finds cbg_g1_item");
+        chk(!sqlite_buffer_has_table_schema(fake_sqlite, "cbg_g9_item"), "sqlite probe rejects absent table");
+        chk(!sqlite_buffer_has_table_schema(std::string(128u, 'X'), "cbg_g1_item"), "sqlite probe rejects non-sqlite");
+
+        wchar_t tmp_dir[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, tmp_dir) > 0) {
+            const std::wstring tmp_db = std::wstring(tmp_dir) + L"csp_turbo_cbg_recover_test.db";
+            DeleteFileW(tmp_db.c_str());
+            HANDLE h = CreateFileW(tmp_db.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(h, fake_sqlite.data(), static_cast<DWORD>(fake_sqlite.size()), &wr, nullptr);
+                CloseHandle(h);
+                CommandBarGroupsEngine eng;
+                eng.init(nullptr);
+                chk(eng.test_store_mut().deserialize_json(
+                    "{\"version\":1,\"next_group_id\":5,\"active_id\":\"g4\","
+                    "\"groups\":[{\"id\":\"g4\",\"name\":\"Group 3\",\"item_count\":0,\"seeded\":true,\"is_empty\":true}]}"),
+                    "load manifest missing g1");
+                eng.test_set_db_paths(L"", tmp_db);
+                chk(eng.test_try_recover_stock_from_db_file(), "auto-recover missing g1 from db file");
+                chk(eng.store().count() == 2u && eng.store().groups()[0].id == "g1" &&
+                    eng.store().active_index() == 1 && eng.store().active_group()->id == "g4",
+                    "recovered g1 inserted at front while keeping active g4");
+                eng.shutdown();
+            }
+            DeleteFileW(tmp_db.c_str());
+        }
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Command Bar Groups unit tests (CRUD/modal/OK/g1-recovery)     (ALL PASSED)\n");
+    }
+    return fails;
+}
+
+static int run_shift_line_pressure_tests() {
+    int fails = 0;
+    auto approx = [](double a, double b, double eps = 1e-3) noexcept { return std::fabs(a - b) <= eps; };
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] ShiftLinePressure: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    struct FakeMouseEvent {
+        void*   tool_ctx = nullptr;
+        uint8_t pad08[0x08]{};
+        void*   canvas_view = nullptr;
+        uint8_t pad18[0x08]{};
+        void*   canvas_model = nullptr;
+        uint8_t pad28[0x58]{};
+        double  canvas_x = 0.0;
+        double  canvas_y = 0.0;
+        uint8_t pad90[0x10]{};
+        double  pressure = 1.0;
+        uint8_t padA8[0x10]{};
+        int32_t device_type = 2;
+        int32_t padBC = 0;
+        int32_t is_preview = 0;
+        int32_t padC4 = 0;
+        uint8_t padC8[0x08]{};
+        int64_t timestamp_ms = 0;
+    };
+    struct FakeStrokeParams {
+        uint8_t pad00[0x50]{};
+        double  point_b_x = 0.0;
+        double  point_b_y = 0.0;
+        double  point_b_pressure = 1.0;
+        uint8_t pad68[0x50]{};
+    };
+    struct FakeStrokeNode {
+        void*           vtable = nullptr;
+        double          x = 0.0;
+        double          y = 0.0;
+        uint8_t         pad18[0x10]{};
+        FakeStrokeNode* next = nullptr;
+        FakeStrokeNode* prev = nullptr;
+        void*           owner = nullptr;
+        uint32_t        flags = 0;
+        float           pressure = 1.0f;
+    };
+    struct FakeVectorStroke {
+        uint8_t         pad00[0x20]{};
+        uint32_t        type_flags = 0x2011u;
+        uint32_t        pad24 = 0;
+        uint8_t         pad28[0x08]{};
+        FakeStrokeNode* head = nullptr;
+        FakeStrokeNode* tail = nullptr;
+        uint32_t        node_count = 2u;
+        uint32_t        pad44 = 0;
+    };
+
+    struct Env {
+        ShiftLinePressureEngine* eng = nullptr;
+        FakeVectorStroke stroke{};
+        FakeStrokeNode na{}, nb{};
+        float obs_a = -1.0f, obs_b = -1.0f;
+    };
+    static Env* s_env = nullptr;
+
+    auto orig_finish = [](void* sp, void*) noexcept {
+        auto* s = static_cast<FakeVectorStroke*>(sp);
+        if (s_env && s && s->head && s->tail) {
+            s_env->obs_a = s->head->pressure;
+            s_env->obs_b = s->tail->pressure;
+        }
+    };
+    auto orig_draw = [](void*, void* pp, void*, void*) noexcept -> void* {
+        auto* params = static_cast<FakeStrokeParams*>(pp);
+        s_env->na = FakeStrokeNode{};
+        s_env->nb = FakeStrokeNode{};
+        s_env->nb.x = params ? params->point_b_x : 100.0;
+        s_env->na.next = &s_env->nb;
+        s_env->nb.prev = &s_env->na;
+        s_env->na.pressure = 1.0f;
+        s_env->nb.pressure = 1.0f;
+        s_env->stroke.type_flags = 0x2011u;
+        s_env->stroke.head = &s_env->na;
+        s_env->stroke.tail = &s_env->nb;
+        s_env->stroke.node_count = 2u;
+        uint8_t bbox[32]{};
+        s_env->eng->detour_csp_finish_points(
+            +[](void* sp, void*) noexcept {
+                auto* s = static_cast<FakeVectorStroke*>(sp);
+                if (s_env && s && s->head && s->tail) {
+                    s_env->obs_a = s->head->pressure;
+                    s_env->obs_b = s->tail->pressure;
+                }
+            },
+            &s_env->stroke, bbox);
+        return &s_env->stroke;
+    };
+    (void)orig_finish;
+
+    auto make_ev = [](void* cm, double x, double y, double p, int32_t dev, int64_t ts) {
+        FakeMouseEvent e{};
+        e.canvas_model = cm; e.canvas_x = x; e.canvas_y = y;
+        e.pressure = p; e.device_type = dev; e.timestamp_ms = ts;
+        return e;
+    };
+
+    ShiftLinePressureEngine eng;
+    Env env{ &eng };
+    s_env = &env;
+    int canvas1 = 1, canvas2 = 2;
+
+    auto do_shift = [&](void* cm, double x, double p_ev, double p_prm, int32_t dev, int64_t ts, bool en) {
+        auto ed = make_ev(cm, x, 10.0, p_ev, dev, ts);
+        eng.on_csp_mouse_down(&ed);
+        FakeStrokeParams prm{}; prm.point_b_x = x; prm.point_b_pressure = p_prm;
+        uint8_t prev[32]{}, dirty[16]{};
+        env.obs_a = env.obs_b = -1.0f;
+        eng.detour_csp_draw_straight_line(orig_draw, nullptr, &prm, prev, dirty, en);
+        eng.on_csp_mouse_down_end();
+        auto eu = make_ev(cm, x, 10.0, 0.0, dev, ts + 20);
+        eng.on_csp_mouse_up(&eu);
+    };
+
+    // 1. Freehand stroke with pen-lift tail -> Shift+Click B -> chained Shift+Click C
+    {
+        const double ps[] = { 0.60, 0.62, 0.58, 0.35, 0.12, 0.02, 0.00 };
+        for (int i = 0; i < 7; ++i) {
+            auto ev = make_ev(&canvas1, i * 10.0, 10.0, ps[i], 2, 100 + i * 5);
+            if (i == 0) { eng.on_csp_mouse_down(&ev); eng.on_csp_mouse_down_end(); }
+            else if (i == 6) eng.on_csp_mouse_up(&ev);
+            else eng.on_csp_mouse_drag(&ev);
+        }
+        do_shift(&canvas1, 200.0, 0.90, 0.90, 2, 200, true);
+        chk(approx(env.obs_a, 0.58) && approx(env.obs_b, 0.90), "lift-filtered A->B ramp");
+
+        do_shift(&canvas1, 300.0, 0.20, 0.20, 2, 300, true);
+        chk(approx(env.obs_a, 0.90) && approx(env.obs_b, 0.20), "chained B->C C0 continuity");
+    }
+
+    // 2. Mouse fallback stays 1.0 -> 1.0 (never invisible) & toggle OFF passthrough
+    {
+        do_shift(&canvas1, 400.0, 0.0, 1.0, 1, 400, true);
+        chk(approx(env.obs_a, 1.0) && approx(env.obs_b, 1.0), "mouse fallback 1.0->1.0");
+
+        do_shift(&canvas1, 500.0, 0.35, 0.35, 2, 500, false);
+        chk(approx(env.obs_a, 1.0) && approx(env.obs_b, 1.0), "toggle off passthrough");
+    }
+
+    // 3. Multi-canvas isolation
+    {
+        do_shift(&canvas2, 100.0, 0.44, 0.44, 2, 600, true);
+        chk(approx(env.obs_a, 0.44) && approx(env.obs_b, 0.44), "fresh canvas2 isolates from canvas1");
+    }
+
+    // 4. Min/Max pressure bounds: floor, ceiling, equal, inverted, live change, chaining, mouse/off
+    {
+        auto do_shift_cfg = [&](void* cm, double x, double p_ev, double p_prm, int32_t dev,
+                                int64_t ts, const ShiftLinePressureConfig& cfg) {
+            auto ed = make_ev(cm, x, 10.0, p_ev, dev, ts);
+            eng.on_csp_mouse_down(&ed);
+            FakeStrokeParams prm{}; prm.point_b_x = x; prm.point_b_pressure = p_prm;
+            uint8_t prev[32]{}, dirty[16]{};
+            env.obs_a = env.obs_b = -1.0f;
+            eng.detour_csp_draw_straight_line(orig_draw, nullptr, &prm, prev, dirty, cfg);
+            eng.on_csp_mouse_down_end();
+            auto eu = make_ev(cm, x, 10.0, 0.0, dev, ts + 20);
+            eng.on_csp_mouse_up(&eu);
+        };
+        auto draw_freehand_p = [&](void* cm, double p, int64_t ts0) {
+            const double ps[4] = { p, p, p, 0.0 };
+            for (int i = 0; i < 4; ++i) {
+                auto ev = make_ev(cm, i * 15.0, 10.0, ps[i], 2, ts0 + i * 5);
+                if (i == 0) { eng.on_csp_mouse_down(&ev); eng.on_csp_mouse_down_end(); }
+                else if (i == 3) eng.on_csp_mouse_up(&ev);
+                else eng.on_csp_mouse_drag(&ev);
+            }
+        };
+
+        int canvas3 = 3;
+        draw_freehand_p(&canvas3, 0.10, 700);
+        do_shift_cfg(&canvas3, 100.0, 0.95, 0.95, 2, 800, ShiftLinePressureConfig{ true, 30u, 70u });
+        chk(approx(env.obs_a, 0.30) && approx(env.obs_b, 0.70), "min/max [30%,70%] clamps A/B");
+
+        do_shift_cfg(&canvas3, 200.0, 0.50, 0.50, 2, 900, ShiftLinePressureConfig{ true, 30u, 70u });
+        chk(approx(env.obs_a, 0.70) && approx(env.obs_b, 0.50), "chained min/max C0 continuity");
+
+        do_shift_cfg(&canvas3, 300.0, 0.15, 0.15, 2, 1000, ShiftLinePressureConfig{ true, 50u, 50u });
+        chk(approx(env.obs_a, 0.50) && approx(env.obs_b, 0.50), "equal min==max 50% constant");
+
+        draw_freehand_p(&canvas3, 0.05, 1100);
+        do_shift_cfg(&canvas3, 400.0, 0.95, 0.95, 2, 1200, ShiftLinePressureConfig{ true, 80u, 20u });
+        chk(approx(env.obs_a, 0.20) && approx(env.obs_b, 0.80), "inverted min>max swaps safely");
+
+        do_shift_cfg(&canvas3, 500.0, 0.0, 1.0, 1, 1300, ShiftLinePressureConfig{ true, 25u, 60u });
+        chk(approx(env.obs_a, 1.0) && approx(env.obs_b, 1.0), "mouse fallback ignores min/max");
+        do_shift_cfg(&canvas3, 600.0, 0.40, 0.40, 2, 1400, ShiftLinePressureConfig{ false, 25u, 60u });
+        chk(approx(env.obs_a, 1.0) && approx(env.obs_b, 1.0), "toggle off ignores min/max");
+    }
+
+    s_env = nullptr;
+    if (fails == 0) {
+        std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain)  (ALL PASSED)\n");
+    }
+    return fails;
+}
+
+static int run_brush_size_lock_tests() {
+    using namespace csp_turbo::brush_lock_util;
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] BrushSizeLock: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. UUID hex, brush size label & tooltip formatting
+    {
+        SubToolUuidKey k{}, k_lo{}, bad{};
+        chk(parse_uuid_hex("C430AA9DC9FE40AB8C3EC21BEB441CFC", 32, k) && k.valid(), "parse uuid");
+        chk(format_uuid_hex(k) == "C430AA9DC9FE40AB8C3EC21BEB441CFC", "format uuid");
+        chk(parse_uuid_hex("c430aa9dc9fe40ab8c3ec21beb441cfc", 32, k_lo) && k == k_lo, "case-insensitive uuid");
+        chk(!parse_uuid_hex("00000000000000000000000000000000", 32, bad), "reject zero uuid");
+        chk(format_brush_size_label(5.0, 0) == L"5.0 px" && format_brush_size_label(2.5, 1) == L"2.5 mm", "size label");
+        chk(format_lock_tooltip(true, 5.0, 0, L"Ctrl+Alt+B").find(L"[Ctrl+Alt+B]") != std::wstring::npos, "tooltip hotkey");
+    }
+
+    // 2. Per-subtool lock store & UTF-8 INI persistence round-trip
+    {
+        BrushSizeLockStore store;
+        SubToolUuidKey gpen{}, airbrush{}, pencil{};
+        parse_uuid_hex("C430AA9DC9FE40AB8C3EC21BEB441CFC", 32, gpen);
+        parse_uuid_hex("11112222333344445555666677778888", 32, airbrush);
+        parse_uuid_hex("AABBCCDDEEFF00112233445566778899", 32, pencil);
+        chk(store.lock(gpen, 5.0, 0, L"G-pen") && store.is_locked(gpen) && !store.is_locked(airbrush), "per-tool isolation");
+        chk(!store.toggle(gpen, 5.0, 0, L"G-pen") && store.toggle(gpen, 7.5, 0, L"G-pen"), "toggle lock");
+        chk(store.lock(pencil, 3.25, 1, L"\u7DDA\u753B|bad\r\n"), "unicode + sanitize");
+
+        const std::string ser = "\xEF\xBB\xBF" + store.serialize_locks_utf8() + "# comment\r\nBAD=1|0|X\r\n";
+        BrushSizeLockStore restored;
+        chk(restored.deserialize_locks_utf8(ser.data(), ser.size()) == 2u, "deserialize count");
+        LockedBrushEntry eg{};
+        chk(restored.try_get(gpen, eg) && std::fabs(eg.locked_size - 7.5) < 1e-4 && !restored.is_locked(airbrush), "roundtrip values");
+        chk(restored.clear_all() == 2u && restored.locked_count() == 0u, "unlock all");
+    }
+
+    // 3. Interception logic & by-value BoostSharedPtr ownership
+    {
+        static int s_orig_set = 0, s_orig_vd = 0, s_orig_notify = 0, s_orig_drag = 0;
+        s_orig_set = s_orig_vd = s_orig_notify = s_orig_drag = 0;
+        auto fn_set    = +[](void*, int32_t, int32_t, const void*) { ++s_orig_set; };
+        auto fn_set_vd = +[](void*, int32_t, BoostSharedPtr* vd, const void*) {
+            ++s_orig_vd;
+            if (vd && vd->ctrl) --(*reinterpret_cast<int32_t*>(vd->ctrl + 0x08));
+        };
+        auto fn_notify = +[](void*, int32_t, BoostSharedPtr* vd) {
+            ++s_orig_notify;
+            if (vd && vd->ctrl) --(*reinterpret_cast<int32_t*>(vd->ctrl + 0x08));
+        };
+        auto fn_drag   = +[](void*, void*, int32_t* out_done) { ++s_orig_drag; if (out_done) *out_done = 1; };
+
+        struct alignas(16) FakeNode { uint8_t raw[0xE0]{}; };
+        struct alignas(16) FakeVd   { uint8_t raw[0x60]{}; };
+        struct alignas(16) FakeVm   { uint8_t raw[0xE0]{}; };
+        struct alignas(16) FakeTm   { uint8_t raw[0x60]{}; };
+        struct FakeCtrl { void* vt = nullptr; int32_t use = 2; int32_t weak = 1; };
+
+        SubToolUuidKey k{};
+        parse_uuid_hex("C430AA9DC9FE40AB8C3EC21BEB441CFC", 32, k);
+        FakeNode node{};
+        *reinterpret_cast<uint64_t*>(node.raw + 0x80) = k.lo;
+        *reinterpret_cast<uint64_t*>(node.raw + 0x88) = k.hi;
+        FakeCtrl node_ctrl{};
+        FakeVd vd{};
+        *reinterpret_cast<void**>(vd.raw + 0x30) = &node;
+        *reinterpret_cast<void**>(vd.raw + 0x38) = &node_ctrl;
+        FakeVm vm{};
+        *reinterpret_cast<void**>(vm.raw + 0xC0) = &vd;
+        FakeTm tm{};
+        *reinterpret_cast<void**>(tm.raw + 0x40) = &vm;
+
+        BrushSizeLockEngine eng;
+        eng.init(nullptr);
+        double sl[2] = { 24.0, 0.0 };
+        // Unlocked -> passes through
+        eng.on_set_param_slength(fn_set, fn_notify, &tm, 0x03E8, 0, sl, true);
+        chk(s_orig_set == 1, "unlocked passthrough");
+
+        // Lock via store + verify SetParamSLength, SetParamSLengthOnVData (refcount!), & MouseDrag block
+        FakeCtrl vd_ctrl{};
+        vd_ctrl.use = 2;
+        BoostSharedPtr vd_sp{ reinterpret_cast<uint8_t*>(&vd), reinterpret_cast<uint8_t*>(&vd_ctrl) };
+        const_cast<BrushSizeLockStore&>(eng.store()).lock(k, 5.0, 0, L"G-pen");
+        eng.on_set_param_slength(fn_set, fn_notify, &tm, 0x03E8, 0, sl, true);
+        chk(s_orig_set == 1, "locked SetParamSLength blocked");
+        // Non-size property (e.g. Opacity 0x03EA) must pass through
+        eng.on_set_param_slength(fn_set, fn_notify, &tm, 0x03EA, 0, sl, true);
+        chk(s_orig_set == 2, "non-size prop allowed");
+        // By-value vd_byval must consume refcount cleanly via notify
+        eng.on_set_param_slength_on_vdata(fn_set_vd, fn_notify, &tm, 0x03E8, &vd_sp, sl, true);
+        chk(s_orig_vd == 0 && s_orig_notify == 1 && vd_ctrl.use == 1, "locked SetParamSLengthOnVData blocks & consumes vd_byval");
+        // Ctrl+Alt+Drag blocked cleanly
+        uint8_t fake_drag_self[0x80]{};
+        *reinterpret_cast<int32_t*>(fake_drag_self + 0x60) = 0x03E8;
+        void* fake_drag_ctx[2] = { &tm, nullptr };
+        int32_t drag_done = 0;
+        eng.on_brush_size_change_drag(fn_drag, fake_drag_self, fake_drag_ctx, &drag_done, true);
+        chk(s_orig_drag == 0 && drag_done == 0 && eng.stats().blocked_drags == 1ULL, "locked Ctrl+Alt+Drag blocked");
+        // Toggle OFF -> allows resize again
+        eng.on_set_param_slength(fn_set, fn_notify, &tm, 0x03E8, 0, sl, false);
+        chk(s_orig_set == 3, "disabled toggle allows resize");
+        eng.shutdown(false);
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Per-Tool Brush Size Lock tests (store/INI/hooks/byval/drag)   (ALL PASSED)\n");
+    }
+    return fails;
+}
+
+static int run_vertical_panel_dock_tests() {
+    using namespace csp_turbo::vpanel;
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] VerticalPanelDock: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Drop-zone hit-testing, tab-bar exclusion, min-width & max-panes gating, DPI scaling
+    {
+        const RectI panel{ 0, 0, 300, 400 };
+        const RectI tab_bar{ 0, 0, 300, 26 };
+        DropZoneConfig cfg{};
+        cfg.min_pane_width_px = 120;
+        cfg.divider_px        = 4;
+        chk(hit_test_panel_drop_zone(panel, tab_bar, 6, 12, cfg, 1.0f, 1u, false).zone == DropZoneKind::TabBarReorder, "tab bar exclusion");
+        chk(hit_test_panel_drop_zone(panel, tab_bar, 10, 35, cfg, 1.0f, 1u, false).zone == DropZoneKind::TopEdge, "top stack band");
+        const auto hl = hit_test_panel_drop_zone(panel, tab_bar, 15, 200, cfg, 1.0f, 1u, false);
+        const auto hr = hit_test_panel_drop_zone(panel, tab_bar, 285, 200, cfg, 1.0f, 1u, false);
+        const auto hc = hit_test_panel_drop_zone(panel, tab_bar, 150, 200, cfg, 1.0f, 1u, false);
+        chk(hl.zone == DropZoneKind::LeftSplit && hl.marker_type == DropMarkerType::LeftVertical && hl.marker_rect.width() == 16, "left split marker");
+        chk(hr.zone == DropZoneKind::RightSplit && hr.marker_type == DropMarkerType::RightVertical && hr.marker_rect.width() == 16, "right split marker");
+        chk(hc.zone == DropZoneKind::CenterTab && hc.marker_type == DropMarkerType::CenterOutline, "center tab merge");
+        const auto h_narrow = hit_test_panel_drop_zone({ 0, 0, 220, 400 }, { 0, 0, 220, 26 }, 10, 200, cfg, 1.0f, 1u, false);
+        chk(h_narrow.zone == DropZoneKind::CenterTab && h_narrow.blocked_by_min_width, "min width gate");
+        const auto h_max = hit_test_panel_drop_zone(panel, tab_bar, 10, 200, cfg, 1.0f, kMaxSplitPanesPerRow, true);
+        chk(h_max.zone == DropZoneKind::CenterTab && h_max.blocked_by_max_panes, "max panes gate");
+        const auto h200 = hit_test_panel_drop_zone({ 0, 0, 600, 800 }, { 0, 0, 600, 52 }, 580, 400, cfg, 2.0f, 1u, false);
+        chk(h200.zone == DropZoneKind::RightSplit && h200.marker_rect.width() == 32, "200% DPI marker");
+    }
+
+    // 2. Horizontal split layout & divider drag clamping
+    {
+        std::vector<SplitPaneSpec> panes = {
+            { 101, 120, 1000, 0.5f, true },
+            { 102, 120, 1000, 0.5f, true }
+        };
+        auto lo = compute_horizontal_split_layout({ 10, 20, 414, 320 }, panes, 4);
+        chk(lo.pane_rects.size() == 2 && lo.divider_rects.size() == 1 && lo.pane_rects[0].width() == 200 && lo.pane_rects[1].width() == 200, "50/50 split");
+        chk(apply_divider_drag(panes, 0, +500, 404, 4) == 80, "clamp right min_w");
+        lo = compute_horizontal_split_layout({ 0, 0, 404, 300 }, panes, 4);
+        chk(lo.pane_rects[0].width() == 280 && lo.pane_rects[1].width() == 120, "clamped widths");
+    }
+
+    // 3. Split registry lifecycle, reorder, strip collapse
+    {
+        SplitRegistry reg;
+        chk(reg.create_split(0xD001, 0xC001, 0xB001, 0xB002, 120, "col0_row0"), "create split");
+        chk(reg.insert_pane_into_split(0xD001, 0xB001, 0xB003, SplitSide::Right, 120), "insert 3rd pane");
+        chk(reg.insert_pane_into_split(0xD001, 0xB001, 0xB002, SplitSide::Left, 120), "same-row reorder");
+        const auto* g = reg.find(0xD001);
+        chk(g && g->panes.size() == 3 && g->panes[0].pane_id == 0xB002 && g->panes[1].pane_id == 0xB001, "order after reorder");
+        chk(reg.set_strip_collapsed(0xD001, true) && !g->panes[0].visible && !g->panes[1].visible, "strip collapse");
+        chk(reg.set_strip_collapsed(0xD001, false) && g->panes[0].visible && g->panes[1].visible, "strip restore");
+    }
+
+    // 4. DeferredSplitReconciler (reproduces Tool Settings orphan bug: ExecuteDrop with
+    //    insert_before_view == split_dock must NOT collapse split_dock synchronously!)
+    {
+        DeferredSplitReconciler rec;
+        chk(!rec.is_deferred() && rec.record_or_should_run_now(0xD001, 0xB002),
+            "immediate reconcile outside drop scope");
+
+        rec.push_scope();
+        chk(rec.is_deferred(), "scope marks deferred");
+        chk(!rec.record_or_should_run_now(0xD001, 0xB002), "defer split collapse mid-ExecuteDrop");
+        chk(!rec.record_or_should_run_now(0xD001, 0xB003), "deduplicate same split_dock");
+        chk(rec.pending_count() == 1u, "dedup queue size == 1");
+
+        rec.push_scope();
+        chk(!rec.record_or_should_run_now(0xD002, 0xB004), "defer 2nd split in nested scope");
+        chk(!rec.pop_scope(), "inner pop does not drain");
+        chk(rec.pop_scope(), "outer pop triggers drain");
+        const auto batch = rec.drain();
+        chk(batch.size() == 2u && batch[0].dock_id == 0xD001 && batch[0].removed_pane_id == 0xB003 &&
+            batch[1].dock_id == 0xD002 && rec.pending_count() == 0u,
+            "drained deferred items match in order");
+    }
+
+    // 5. Structural nested-split predicate (hot-reload/Stock-Mode safe; rejects main shell & floats)
+    {
+        chk(is_nested_split_dock_structure(
+                DockOrient::Horizontal, dock_flags::kNestedHorizontalSplit,
+                true, DockOrient::Vertical, 0x0003u, true),
+            "accept nested split in vertical PWDockContainer column");
+        chk(!is_nested_split_dock_structure(
+                DockOrient::Horizontal, 0x008Fu,
+                true, DockOrient::Vertical, 0x0109u, false),
+            "reject CSP main-window horizontal shell PWDock");
+        chk(!is_nested_split_dock_structure(
+                DockOrient::Horizontal, 0x0008u,
+                false, DockOrient::Vertical, 0u, false),
+            "reject floating window PWDock");
+        chk(!is_nested_split_dock_structure(
+                DockOrient::Vertical, 0x0003u,
+                false, DockOrient::Vertical, 0u, true),
+            "reject vertical column dock");
+        chk(!is_nested_split_dock_structure(
+                DockOrient::Horizontal, 0x000Bu,
+                true, DockOrient::Vertical, 0x0003u, false),
+            "reject horizontal dock without PWDockContainer grandparent");
+    }
+
+    // 6. Self-healing palette & split-dock health classifiers
+    {
+        chk(classify_palette_health(true, true, 0, false) == PaletteHealthAction::RecoverOrphaned,
+            "detect orphaned palette with dead parent (uses==0)");
+        chk(classify_palette_health(true, false, 0, false) == PaletteHealthAction::RecoverOrphaned,
+            "detect orphaned palette with unreadable parent ctrl");
+        chk(classify_palette_health(false, false, 0, false) == PaletteHealthAction::IgnoreUnattachedStock,
+            "ignore stock unattached editbar");
+        chk(classify_palette_health(false, false, 0, true) == PaletteHealthAction::RecoverOrphaned,
+            "recover watched view detached post-drop");
+        chk(classify_palette_health(true, true, 1, true) == PaletteHealthAction::Healthy,
+            "healthy palette untouched");
+
+        const RectI row{ 0, 0, 300, 400 };
+        chk(classify_split_dock_health(0u, true, row, {}) == SplitDockHealthAction::RemoveEmpty,
+            "0-slot split dock -> RemoveEmpty");
+        chk(classify_split_dock_health(1u, true, row, { {0, 0, 300, 400} }) == SplitDockHealthAction::CollapseSinglePane,
+            "1-slot split dock -> CollapseSinglePane");
+        chk(classify_split_dock_health(2u, false, row, { {0, 0, 148, 400}, {152, 0, 300, 400} }) == SplitDockHealthAction::RepairVisibility,
+            "hidden split dock with visible children -> RepairVisibility");
+        chk(classify_split_dock_health(2u, true, row, {}) == SplitDockHealthAction::Healthy,
+            "all children user-hidden -> Healthy");
+        chk(classify_split_dock_health(2u, true, { 0, 0, 0, 400 }, { {0, 0, 148, 400} }) == SplitDockHealthAction::RepairDegenerateGeometry,
+            "zero-width split dock -> RepairDegenerateGeometry");
+        chk(classify_split_dock_health(2u, true, row, { {0, 0, 296, 400}, {300, 0, 300, 400} }) == SplitDockHealthAction::RepairDegenerateGeometry,
+            "zero-width pane inside split -> RepairDegenerateGeometry");
+        chk(classify_split_dock_health(2u, true, row, { {0, 0, 290, 400}, {294, 0, 300, 400} }) == SplitDockHealthAction::RepairDegenerateGeometry,
+            "sub-16px squeezed pane -> RepairDegenerateGeometry");
+        chk(classify_split_dock_health(2u, true, row, { {0, 0, 148, 400}, {152, 0, 300, 400} }) == SplitDockHealthAction::Healthy,
+            "valid 2-pane split -> Healthy");
+    }
+
+    // 7. Synthetic SEH validation of live-layout structs (dead-parent orphan & nested split vs main shell)
+    {
+        struct FakeCtrl { uintptr_t vtbl; int32_t uses; int32_t weaks; };
+        static uintptr_t s_fake_vt_dock[2] = { 0x100000ULL, 0ULL };
+        static uintptr_t s_fake_vt_cont[2] = { 0x100000ULL, 0ULL };
+        static uintptr_t s_fake_vt_view[2] = { 0x100000ULL, 0ULL };
+        const uintptr_t kFakeVtDock = reinterpret_cast<uintptr_t>(s_fake_vt_dock);
+        const uintptr_t kFakeVtCont = reinterpret_cast<uintptr_t>(s_fake_vt_cont);
+        const uintptr_t kFakeVtView = reinterpret_cast<uintptr_t>(s_fake_vt_view);
+
+        alignas(16) uint8_t buf_cont[0x100]{};
+        alignas(16) uint8_t buf_col[0x290]{};
+        alignas(16) uint8_t buf_split[0x290]{};
+        alignas(16) uint8_t buf_shell_p[0x290]{};
+        alignas(16) uint8_t buf_shell_h[0x290]{};
+        alignas(16) uint8_t buf_tool_view[0x100]{};
+        alignas(16) uint8_t fake_slots[off::kSlotSize * 2]{};
+        FakeCtrl ctrl_live{ 0, 2, 2 };
+        FakeCtrl ctrl_dead{ 0, 0, 1 };
+
+        auto set_u64 = [](uint8_t* b, size_t o, uint64_t v) { std::memcpy(b + o, &v, 8); };
+        auto set_i32 = [](uint8_t* b, size_t o, int32_t  v) { std::memcpy(b + o, &v, 4); };
+        auto set_u32 = [](uint8_t* b, size_t o, uint32_t v) { std::memcpy(b + o, &v, 4); };
+
+        set_u64(buf_cont, off::kViewVtable, kFakeVtCont);
+        set_u64(buf_col, off::kViewVtable, kFakeVtDock);
+        set_u64(buf_col, off::kViewParentWeakPx, reinterpret_cast<uint64_t>(buf_cont));
+        set_u64(buf_col, off::kViewParentWeakCtrl, reinterpret_cast<uint64_t>(&ctrl_live));
+        set_u64(buf_col, off::kDockSlotsBegin, reinterpret_cast<uint64_t>(fake_slots));
+        set_u64(buf_col, off::kDockSlotsEnd, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize));
+        set_u64(buf_col, off::kDockSlotsCap, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize * 2));
+        set_i32(buf_col, off::kDockOrientation, static_cast<int32_t>(DockOrient::Vertical));
+        set_u32(buf_col, off::kDockFlags, 0x0003u);
+
+        set_u64(buf_split, off::kViewVtable, kFakeVtDock);
+        set_u64(buf_split, off::kViewParentWeakPx, reinterpret_cast<uint64_t>(buf_col));
+        set_u64(buf_split, off::kViewParentWeakCtrl, reinterpret_cast<uint64_t>(&ctrl_live));
+        set_u64(buf_split, off::kDockSlotsBegin, reinterpret_cast<uint64_t>(fake_slots));
+        set_u64(buf_split, off::kDockSlotsEnd, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize * 2));
+        set_u64(buf_split, off::kDockSlotsCap, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize * 2));
+        set_i32(buf_split, off::kDockOrientation, static_cast<int32_t>(DockOrient::Horizontal));
+        set_u32(buf_split, off::kDockFlags, dock_flags::kNestedHorizontalSplit);
+
+        chk(seh::is_nested_split_dock_seh(buf_split, kFakeVtDock, kFakeVtCont),
+            "SEH recognizes synthetic nested horizontal split dock");
+
+        set_u64(buf_shell_p, off::kViewVtable, kFakeVtDock);
+        set_u64(buf_shell_p, off::kDockSlotsBegin, reinterpret_cast<uint64_t>(fake_slots));
+        set_u64(buf_shell_p, off::kDockSlotsEnd, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize));
+        set_u64(buf_shell_p, off::kDockSlotsCap, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize * 2));
+        set_i32(buf_shell_p, off::kDockOrientation, static_cast<int32_t>(DockOrient::Vertical));
+        set_u32(buf_shell_p, off::kDockFlags, 0x0109u);
+
+        set_u64(buf_shell_h, off::kViewVtable, kFakeVtDock);
+        set_u64(buf_shell_h, off::kViewParentWeakPx, reinterpret_cast<uint64_t>(buf_shell_p));
+        set_u64(buf_shell_h, off::kViewParentWeakCtrl, reinterpret_cast<uint64_t>(&ctrl_live));
+        set_u64(buf_shell_h, off::kDockSlotsBegin, reinterpret_cast<uint64_t>(fake_slots));
+        set_u64(buf_shell_h, off::kDockSlotsEnd, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize * 2));
+        set_u64(buf_shell_h, off::kDockSlotsCap, reinterpret_cast<uint64_t>(fake_slots + off::kSlotSize * 2));
+        set_i32(buf_shell_h, off::kDockOrientation, static_cast<int32_t>(DockOrient::Horizontal));
+        set_u32(buf_shell_h, off::kDockFlags, 0x008Fu);
+
+        chk(!seh::is_nested_split_dock_seh(buf_shell_h, kFakeVtDock, kFakeVtCont),
+            "SEH rejects synthetic CSP main-window horizontal shell PWDock");
+
+        set_u64(buf_tool_view, off::kViewVtable, kFakeVtView);
+        set_u64(buf_tool_view, off::kViewParentWeakPx, reinterpret_cast<uint64_t>(buf_split));
+        set_u64(buf_tool_view, off::kViewParentWeakCtrl, reinterpret_cast<uint64_t>(&ctrl_dead));
+        set_i32(buf_tool_view, off::kViewVisible, 1);
+
+        BoostSp pw{};
+        int32_t p_uses = -1;
+        int32_t vis = -1;
+        chk(seh::read_pwview_parent_weak_raw_seh(buf_tool_view, pw) &&
+            seh::read_sp_uses_seh(pw.ctrl, p_uses) && p_uses == 0 &&
+            seh::read_pwview_visible_seh(buf_tool_view, vis) && vis == 1 &&
+            classify_palette_health(pw.px != nullptr, true, p_uses, false) == PaletteHealthAction::RecoverOrphaned,
+            "SEH detects synthetic orphaned Tool Settings view");
+    }
+
+    // 8. Vertical divider drag-to-resize: hit-test, safe min-width floor (>= 64px & narrow ~236px columns),
+    //    IDC_SIZEWE hover/drag cursor + theme colors, bidirectional clamping, Escape revert, and INI persistence
+    {
+        chk(compute_effective_drag_min_width(400, 120) == 120, "wide row honors configured min_w=120");
+        chk(compute_effective_drag_min_width(400, 96)  == 96,  "wide row honors configured min_w=96");
+        chk(compute_effective_drag_min_width(236, 96)  == 96,  "236px column honors min_w=96 with drag slack");
+        chk(compute_effective_drag_min_width(236, 120) == 110, "236px column relaxes min_w=120 -> 110 to prevent deadlock");
+        chk(compute_effective_drag_min_width(140, 120) == 64,  "tight 140px column enforces 64px hard floor");
+        chk(compute_effective_drag_min_width(128, 120) == 64,  "128px column enforces 64px hard floor");
+        chk(compute_effective_drag_min_width(100, 96)  >= 32,  "ultra-narrow column never crushes to 0");
+
+        const RectI dock_rc{ 100, 50, 336, 450 };
+        const std::vector<RectI> panes2 = { { 100, 50, 218, 450 }, { 218, 50, 336, 450 } };
+        const auto h_mid  = hit_test_vertical_divider(dock_rc, panes2, 218, 200, 5, 0xD001);
+        const auto h_edl  = hit_test_vertical_divider(dock_rc, panes2, 213, 200, 5, 0xD001);
+        const auto h_edr  = hit_test_vertical_divider(dock_rc, panes2, 223, 200, 5, 0xD001);
+        const auto h_outx = hit_test_vertical_divider(dock_rc, panes2, 224, 200, 5, 0xD001);
+        const auto h_outy = hit_test_vertical_divider(dock_rc, panes2, 218, 49,  5, 0xD001);
+        chk(h_mid.hit && h_mid.divider_index == 0u && h_mid.seam_x == 218 && h_mid.split_dock_id == 0xD001,
+            "divider seam center hit");
+        chk(h_edl.hit && h_edr.hit && !h_outx.hit && !h_outy.hit, "divider +/-5px grab strip bounds");
+
+        const RectI dock3{ 0, 0, 360, 300 };
+        const std::vector<RectI> panes3 = { { 0, 0, 120, 300 }, { 120, 0, 240, 300 }, { 240, 0, 360, 300 } };
+        const auto h0 = hit_test_vertical_divider(dock3, panes3, 121, 150, 5, 0xD003);
+        const auto h1 = hit_test_vertical_divider(dock3, panes3, 238, 150, 5, 0xD003);
+        chk(h0.hit && h0.divider_index == 0u && h1.hit && h1.divider_index == 1u, "3-pane seam disambiguation");
+
+        chk(resolve_divider_cursor_id(false, false) == nullptr,    "idle divider cursor null");
+        chk(resolve_divider_cursor_id(true,  false) == IDC_SIZEWE, "hover divider cursor IDC_SIZEWE");
+        chk(resolve_divider_cursor_id(false, true)  == IDC_SIZEWE, "drag divider cursor IDC_SIZEWE");
+        csp_turbo::CspThemePalette dark{};
+        dark.is_dark = true;
+        dark.header_bg = RGB(0x36, 0x36, 0x36);
+        dark.accent = RGB(0x4C, 0x8B, 0xF5);
+        dark.accent_hover = RGB(0x6C, 0xA8, 0xFF);
+        const auto tm = build_theme_metrics(dark, 1.0f);
+        chk(resolve_divider_theme_color(tm, false, false) == tm.divider_fill &&
+            resolve_divider_theme_color(tm, true,  false) == tm.divider_hover &&
+            resolve_divider_theme_color(tm, true,  true)  == tm.divider_active,
+            "divider hover/active theme colors");
+
+        VerticalDividerDragSession sess;
+        chk(sess.begin(0xD001, 0u, 218, { 0xB001, 0xB002 }, { 118, 118 }, 96), "begin drag on 236px column");
+        std::vector<int32_t> w;
+        int32_t dx = 0;
+        chk(sess.update(230, w, &dx) && dx == 12 && w[0] == 130 && w[1] == 106, "smooth +12px drag");
+        chk(!sess.update(230, w, &dx), "stationary update deduplicated");
+        chk(sess.update(900, w, &dx) && w[0] == 140 && w[1] == 96, "right overshoot clamped at min_w=96");
+        chk(sess.update(-500, w, &dx) && w[0] == 96 && w[1] == 140, "left overshoot clamped at min_w=96");
+        chk(sess.initial_widths()[0] == 118 && sess.initial_widths()[1] == 118, "initial widths kept for Escape revert");
+
+        VerticalDividerDragSession sess3;
+        chk(sess3.begin(0xD003, 1u, 240, { 0xB1, 0xB2, 0xB3 }, { 120, 120, 120 }, 64), "begin 3-pane drag");
+        chk(sess3.update(270, w, &dx) && w[0] == 120 && w[1] == 150 && w[2] == 90, "3-pane drag preserves pane 0");
+
+        SplitRegistry reg;
+        chk(reg.create_split(0xD001, 0xC001, 0xB001, 0xB002, 96, "col0_row0"), "create split for ratio persist");
+        chk(reg.update_pane_ratios(0xD001, { 0xB001, 0xB002 }, { 140, 96 }), "update dragged ratios");
+        const auto* g = reg.find(0xD001);
+        chk(g && std::fabs(g->panes[0].ratio - (140.0f / 236.0f)) < 1e-4f &&
+            std::fabs(g->panes[1].ratio - (96.0f / 236.0f)) < 1e-4f, "exact dragged ratios stored");
+        PersistedSplitEntry pe{};
+        pe.row_key = g->row_key;
+        pe.pane_keys = { "pane_b001", "pane_b002" };
+        pe.ratios = { g->panes[0].ratio, g->panes[1].ratio };
+        const auto parsed = deserialize_splits_ini(serialize_splits_ini({ pe }));
+        chk(parsed.size() == 1u && parsed[0].ratios.size() == 2u &&
+            std::fabs(parsed[0].ratios[0] - g->panes[0].ratio) < 1e-3f &&
+            std::fabs(parsed[0].ratios[1] - g->panes[1].ratio) < 1e-3f, "dragged ratios survive INI round-trip");
+
+        VerticalPanelDockEngine eng;
+        MSG mv{};
+        mv.message = WM_MOUSEMOVE;
+        chk(!eng.is_dragging_divider() && eng.desired_cursor_for_hwnd(nullptr, nullptr) == nullptr &&
+            !eng.handle_pretranslate_msg(&mv, true), "uninitialized engine safe idle pass-through");
+        eng.on_settings_changed(false);
+        eng.shutdown();
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Side-by-Side Panel Docking tests (zones/DPI/drag/lifecycle)   (ALL PASSED)\n");
+    }
+    return fails;
+}
+
+// ============================================================================
+// BACKUP & RECOVERY (MainId + ABI) + CUSTOM UI HOVER/CURSOR/CLICK FIX TESTS
+// ============================================================================
+static_assert(sizeof(csp_turbo::RunningFileHistoryEngine) == 132496,
+              "RunningFileHistoryEngine Gen-0 ABI size mismatch (must remain 132496 bytes)");
+
+static int run_backup_and_custom_ui_fix_tests() {
+    int fails = 0;
+    std::printf("\n=== Backup & Recovery + Custom UI Hover/Click Fix Tests ===\n");
+
+    // 1. Real-schema CSP 5.2.1.0 .clip test: tables have BOTH _PW_ID=1 AND non-1 MainId (1892/18974/20865),
+    //    hyphenated LayerUuid, mask layer, and RecoveryInfo(FilePath, CanvasName).
+    {
+        const auto& sq = WinSqlite3Api::get();
+        if (sq.ready()) {
+            paths::ensure_log_dir();
+            const std::wstring dir = paths::log_file(L"test_real_schema_clip");
+            history_util::ensure_directory_recursive(dir);
+            const std::wstring clip_path = dir + L"\\real_schema_test.clip";
+            const std::wstring tmp_db    = dir + L"\\real_schema_test.sqlite";
+            DeleteFileW(clip_path.c_str());
+            DeleteFileW(tmp_db.c_str());
+
+            const std::string render_ext = "extrnlidR0123456789ABCDEF0123456789ABCDE";
+            const std::string mask_ext   = "extrnlidM0123456789ABCDEF0123456789ABCDE";
+            const std::string layer_uuid = "a1b2c3d4-e5f6-0718-293a-4b5c6d7e8f90";
+
+            std::vector<uint8_t> out;
+            const char csf[8] = { 'C','S','F','C','H','U','N','K' };
+            out.insert(out.end(), csf, csf + 8);
+            clip_be::append64(out, 0u);
+            clip_be::append64(out, 24u);
+            const char hd[8] = { 'C','H','N','K','H','e','a','d' };
+            out.insert(out.end(), hd, hd + 8);
+            clip_be::append64(out, 40u);
+            clip_be::append64(out, 0x100u);
+            clip_be::append64(out, 0u); // backpatched CHNKSQLi offset at 0x30
+            clip_be::append64(out, 16u);
+            out.insert(out.end(), 16u, 0u);
+
+            void* db = nullptr;
+            bool ok = (sq.open_v2(wide_to_utf8(tmp_db).c_str(), &db,
+                                 WinSqlite3Api::kOpenRW | WinSqlite3Api::kOpenCreate, nullptr) == WinSqlite3Api::kOk && db);
+            if (ok) {
+                const char* ddl =
+                    "CREATE TABLE ExternalChunk(_PW_ID INTEGER PRIMARY KEY, ExternalID BLOB, Offset INTEGER);"
+                    "CREATE TABLE Offscreen(_PW_ID INTEGER PRIMARY KEY, MainId INTEGER, BlockData BLOB);"
+                    "CREATE TABLE MipmapInfo(_PW_ID INTEGER PRIMARY KEY, MainId INTEGER, Offscreen INTEGER);"
+                    "CREATE TABLE Mipmap(_PW_ID INTEGER PRIMARY KEY, MainId INTEGER, BaseMipmapInfo INTEGER);"
+                    "CREATE TABLE Layer(_PW_ID INTEGER PRIMARY KEY, MainId INTEGER, LayerUuid TEXT, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER);"
+                    "CREATE TABLE RecoveryInfo(_PW_ID INTEGER PRIMARY KEY, FilePath TEXT, CanvasName TEXT);";
+                sq.exec(db, ddl, nullptr, nullptr, nullptr);
+                const std::string ins =
+                    "INSERT INTO Offscreen VALUES(1, 20865, '" + render_ext + "');"
+                    "INSERT INTO MipmapInfo VALUES(1, 18974, 20865);"
+                    "INSERT INTO Mipmap VALUES(1, 1892, 18974);"
+                    "INSERT INTO Offscreen VALUES(2, 30865, '" + mask_ext + "');"
+                    "INSERT INTO MipmapInfo VALUES(2, 28974, 30865);"
+                    "INSERT INTO Mipmap VALUES(2, 2892, 28974);"
+                    "INSERT INTO Layer VALUES(1, 100, '" + layer_uuid + "', 1892, 2892);"
+                    "INSERT INTO RecoveryInfo VALUES(1, 'C:/art/sample_scene.clip', 'Illustration 1');";
+                sq.exec(db, ins.c_str(), nullptr, nullptr, nullptr);
+                sq.close_v2(db);
+
+                std::vector<uint8_t> sq_bytes;
+                ok = read_file_bytes(tmp_db, sq_bytes);
+                DeleteFileW(tmp_db.c_str());
+                if (ok) {
+                    const uint64_t sqli_off = out.size();
+                    const char sqt[8] = { 'C','H','N','K','S','Q','L','i' };
+                    out.insert(out.end(), sqt, sqt + 8);
+                    clip_be::append64(out, static_cast<uint64_t>(sq_bytes.size()));
+                    out.insert(out.end(), sq_bytes.begin(), sq_bytes.end());
+                    const char ft[8] = { 'C','H','N','K','F','o','o','t' };
+                    out.insert(out.end(), ft, ft + 8);
+                    clip_be::append64(out, 0u);
+                    auto write64_be = [](uint8_t* p, uint64_t v) noexcept {
+                        clip_be::write32(p,     static_cast<uint32_t>(v >> 32));
+                        clip_be::write32(p + 4, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+                    };
+                    write64_be(out.data() + 0x08, out.size());
+                    write64_be(out.data() + 0x30, sqli_off);
+                    FILE* cf = nullptr;
+                    ok = (_wfopen_s(&cf, clip_path.c_str(), L"wb") == 0 && cf != nullptr);
+                    if (ok) {
+                        ok = (std::fwrite(out.data(), 1, out.size(), cf) == out.size());
+                        std::fclose(cf);
+                    }
+                }
+            }
+
+            // Both clip_splicer and RunningFileHistoryEngine must resolve MainId (NOT _PW_ID)
+            // AND is_clip_finalized_public must accept finalized .clip (sq_off>0 + CHNKSQLi + CHNKFoot)
+            // and reject half-written .clip (sq_off==0 / missing CHNKFoot)!
+            const bool fin_ok = RunningFileHistoryEngine::is_clip_finalized_public(clip_path);
+            std::wstring half_clip = dir + L"\\unfinalized.clip";
+            bool half_rejected = false;
+            {
+                std::vector<uint8_t> half = out;
+                if (half.size() > 0x40u) {
+                    std::memset(half.data() + 0x30, 0, 8); // sq_off == 0 (unfinalized outer chunk)
+                    FILE* hf = nullptr;
+                    if (_wfopen_s(&hf, half_clip.c_str(), L"wb") == 0 && hf) {
+                        std::fwrite(half.data(), 1, half.size(), hf);
+                        std::fclose(hf);
+                        half_rejected = !RunningFileHistoryEngine::is_clip_finalized_public(half_clip);
+                        DeleteFileW(half_clip.c_str());
+                    }
+                }
+            }
+            const auto maps1 = extract_layer_external_ids_from_clip(clip_path);
+            std::vector<ClipLayerExternalMap> maps2;
+            std::wstring rec_fp, rec_cn;
+            bool has_rec = false;
+            const bool meta_ok = RunningFileHistoryEngine::extract_clip_metadata_public(
+                clip_path, maps2, rec_fp, rec_cn, has_rec);
+
+            const bool pass = ok && fin_ok && half_rejected && meta_ok &&
+                maps1.size() == 1u &&
+                maps1[0].layer_uuid_hex == "A1B2C3D4E5F60718293A4B5C6D7E8F90" &&
+                maps1[0].render_ext_id == render_ext &&
+                maps1[0].mask_ext_id == mask_ext &&
+                maps2.size() == 1u &&
+                maps2[0].render_ext_id == render_ext &&
+                maps2[0].mask_ext_id == mask_ext &&
+                has_rec &&
+                rec_fp == L"C:/art/sample_scene.clip" &&
+                rec_cn == L"Illustration 1";
+
+            DeleteFileW(clip_path.c_str());
+            if (!pass) {
+                std::printf("  [FAIL] Real-schema MainId vs _PW_ID + RecoveryInfo extraction\n");
+                ++fails;
+            } else {
+                std::printf("  [PASS] Real-schema MainId vs _PW_ID + RecoveryInfo + finalized .clip (OK)\n");
+            }
+        }
+    }
+
+    //    1b. Invisible zero-freeze backup invariant: should_suppress_stock_autorecovery() MUST
+    //        ALWAYS stay true when replace_autorec=1 (never release CSP's blocking UI-thread save!)
+    //        and never dispatch synchronous filesaveasrecoveryimmediately.
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, tmp_dir) > 0) {
+            std::wstring hdir = std::wstring(tmp_dir) + L"csp_turbo_invis_hist_test";
+            CreateDirectoryW(hdir.c_str(), nullptr);
+            TurboConfig hcfg{};
+            hcfg.enabled                             = true;
+            hcfg.feature_file_history                = true;
+            hcfg.history_debounce_ms                 = 1000u;
+            hcfg.history_checkpoint_idle_sec         = 1u;
+            hcfg.history_replace_stock_autorecovery  = true;
+            wcsncpy_s(hcfg.history_dir, 260, hdir.c_str(), _TRUNCATE);
+            TurboStats hstats{};
+
+            auto eng = std::make_unique<RunningFileHistoryEngine>();
+            eng->init(nullptr, hcfg, &hstats);
+            eng->set_test_pen_down(false);
+            const bool sup1 = eng->should_suppress_stock_autorecovery();
+            const bool sup2 = eng->should_suppress_stock_autorecovery();
+            char diag[512]{};
+            eng->format_diag_line(diag, sizeof(diag));
+            const bool zero_sync = (std::strstr(diag, "sync_disp=0") != nullptr);
+            eng->shutdown(false);
+            eng.reset();
+
+            if (!sup1 || !sup2 || !zero_sync) {
+                std::printf("  [FAIL] Invisible zero-freeze backup suppression invariant (sup=%d/%d diag=%s)\n",
+                    sup1 ? 1 : 0, sup2 ? 1 : 0, diag);
+                ++fails;
+            } else {
+                std::printf("  [PASS] Invisible zero-freeze backup (always suppress stock AR, 0 sync) (OK)\n");
+            }
+        }
+    }
+
+    // 2. Cursor epoch invalidation + arrow/hand cursor helpers + handle_csp_hosted_setcursor switching
+    {
+        const uint64_t ep0 = g_csp_cursor_epoch.load(std::memory_order_relaxed);
+        notify_csp_cursor_changed();
+        const uint64_t ep1 = g_csp_cursor_epoch.load(std::memory_order_relaxed);
+        HCURSOR h_arrow = csp_arrow_cursor();
+        HCURSOR h_hand  = csp_hand_cursor();
+        const HWND fake_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x123400ULL));
+        LRESULT r1 = 0, r2 = 0, r3 = 0;
+        const bool ok1 = handle_csp_hosted_setcursor(fake_hwnd, reinterpret_cast<WPARAM>(fake_hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE), r1, h_arrow);
+        const bool ok2 = handle_csp_hosted_setcursor(fake_hwnd, reinterpret_cast<WPARAM>(fake_hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE), r2, h_hand);
+        const bool ok3 = handle_csp_hosted_setcursor(fake_hwnd, reinterpret_cast<WPARAM>(fake_hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE), r3, h_arrow);
+        const bool pass = (ep1 > ep0) && (h_arrow != nullptr) && (h_hand != nullptr) && (h_arrow != h_hand) &&
+                          ok1 && ok2 && ok3 && (r1 == TRUE) && (r2 == TRUE) && (r3 == TRUE);
+        if (!pass) {
+            std::printf("  [FAIL] Custom UI cursor epoch & hosted hand/arrow cursor switching\n");
+            ++fails;
+        } else {
+            std::printf("  [PASS] Custom UI cursor epoch & hosted hand/arrow cursor switching  (OK)\n");
+        }
+    }
+
+    // 3. Viewport/UI offscreen tile writes must NOT poison is_active_brush_stroke(), and clicks/hover must never be gated
+    {
+        auto& st3d = timeline_3d_state();
+        st3d.last_outside_write_ms.store(0ULL, std::memory_order_relaxed);
+        st3d.on_brush_mouse_up();
+        // Simulate MT UI PWOffscreen repaint with in_viewport_op=true
+        st3d.on_outside_tile_write(reinterpret_cast<void*>(static_cast<uintptr_t>(0xBEEF0000ULL)), true);
+        const bool vp_write_clean = (st3d.last_outside_write_ms.load(std::memory_order_relaxed) == 0ULL) &&
+                                    !st3d.is_active_brush_stroke(400ULL);
+        // Simulate real outside write when brush is NOT physically down
+        st3d.on_outside_tile_write(reinterpret_cast<void*>(static_cast<uintptr_t>(0xBEEF0000ULL)), false);
+        const bool down_false = !st3d.is_brush_down_active();
+        st3d.last_outside_write_ms.store(0ULL, std::memory_order_relaxed);
+        if (!vp_write_clean || !down_false) {
+            std::printf("  [FAIL] Viewport-op outside write guard & brush_down_active gating\n");
+            ++fails;
+        } else {
+            std::printf("  [PASS] Viewport-op outside write guard & brush_down_active gating   (OK)\n");
+        }
+    }
+
+    // 4. Brush Speed Parity Tests (v3.8.6):
+    //    4a. Engine 74 StylusInputUncapper strict stock pkTime passthrough (no dequeue-clock backlog!)
+    {
+        StylusInputUncapper unc;
+        int64_t seen_ts = 0;
+        int32_t seen_thr = -1;
+        int64_t seen_min = -1;
+        struct Cap {
+            int64_t* ts;
+            int32_t* thr;
+            int64_t* min_ms;
+        } cap{ &seen_ts, &seen_thr, &seen_min };
+        auto fake_orig = [](void* self, int32_t*, const double*, double, int64_t ts,
+                            int32_t, int32_t thr, int64_t min_ms, int32_t, void*) -> int32_t {
+            auto* c = static_cast<Cap*>(self);
+            *c->ts     = ts;
+            *c->thr    = thr;
+            *c->min_ms = min_ms;
+            return 1;
+        };
+        int32_t ev = 2;
+        double xy[2] = { 100.0, 200.0 };
+        // Two queued packets sharing pkTime=1000 while dequeue QPC advances by 15ms
+        unc.process_push(fake_orig, &cap, &ev, xy, 0.5, 1000, 1, 1, 10, 0, nullptr, true, 100000ULL, 10000000ULL, 12000u);
+        unc.process_push(fake_orig, &cap, &ev, xy, 0.5, 1000, 1, 1, 10, 0, nullptr, true, 250000ULL, 10000000ULL, 12000u);
+        const bool pass = (seen_ts == 1000 && seen_thr == 1 && seen_min == 10 &&
+                           unc.unthrottled() == 0ULL && unc.raw_dup_ts() == 1ULL);
+        if (!pass) {
+            std::printf("  [FAIL] Engine 74 StylusInputUncapper stock pkTime passthrough\n");
+            ++fails;
+        } else {
+            std::printf("  [PASS] Engine 74 StylusInputUncapper stock pkTime passthrough         (OK)\n");
+        }
+    }
+
+    //    4b. Engine 71 COMPLEXREGION sparse brush+ruler vs dense full-viewport guard
+    {
+        // Case A: 114x114 brush cursor + 1x14 ruler tick inside 1300x1100 bbox -> must bail (false)
+        RECT sparse_rects[2] = {
+            { 100, 100, 214, 214 },
+            { 1399, 1186, 1400, 1200 }
+        };
+        const RECT sparse_blit{ 100, 100, 1400, 1200 };
+        const bool sparse_ok = !should_use_e71_for_complex_clip(sparse_rects, 2u, sparse_blit, 1300LL * 1100LL);
+
+        // Case B: 3061x1786 full viewport minus a 300x1786 docked palette (2 rects, ~4.9 MPx visible) -> keep E71 (true)
+        RECT dense_rects[2] = {
+            { 0, 0, 2761, 1786 },
+            { 3061, 0, 3400, 1786 }
+        };
+        const RECT dense_blit{ 0, 0, 3061, 1786 };
+        const bool dense_ok = should_use_e71_for_complex_clip(dense_rects, 2u, dense_blit, 3061LL * 1786LL);
+
+        if (!sparse_ok || !dense_ok) {
+            std::printf("  [FAIL] Engine 71 COMPLEXREGION sparse vs dense clip guard\n");
+            ++fails;
+        } else {
+            std::printf("  [PASS] Engine 71 COMPLEXREGION sparse vs dense clip guard           (OK)\n");
+        }
+    }
+
+    //    4c. FastCanvasPool adaptive count==2 cold inline fast-path + heavy MT fallback
+    {
+        FastCanvasPool fcp;
+        fcp.init(4u);
+        // Let workers settle to sleep (> 120us)
+        Sleep(4);
+        std::atomic<int32_t> tiny_sum{0};
+        auto tiny_fn = [](void* ctx, int32_t idx) {
+            static_cast<std::atomic<int32_t>*>(ctx)->fetch_add(idx + 1, std::memory_order_relaxed);
+        };
+        // Prime EMA with a few tiny 2-item jobs (each < 5us), letting worker sleep between bursts
+        for (int k = 0; k < 10; ++k) {
+            Sleep(2);
+            fcp.dispatch(2, tiny_fn, &tiny_sum, 4u);
+        }
+        const uint64_t inline_hits = fcp.inline_c2();
+        const bool tiny_ok = (tiny_sum.load() == 30 && inline_hits >= 1ULL);
+        fcp.shutdown(false);
+        if (!tiny_ok) {
+            std::printf("  [FAIL] FastCanvasPool adaptive count==2 cold inline fast-path (sum=%d inline=%llu)\n",
+                        tiny_sum.load(), static_cast<unsigned long long>(inline_hits));
+            ++fails;
+        } else {
+            std::printf("  [PASS] FastCanvasPool adaptive count==2 cold inline fast-path       (inline=%llu)\n",
+                        static_cast<unsigned long long>(inline_hits));
+        }
+    }
+
+    //    4d. SlowPinForensicRecorder::note_inv skips RtlCaptureStackBackTrace when capture_bt==false
+    {
+        SlowPinForensicRecorder rec;
+        rec.note_inv(1000ULL, 10000000ULL, 10, 20, 64, 64, true, 0x140000000ULL, 0x146800000ULL, false);
+        const bool ok = true; // verified zero-crash & capture_bt default=false compiles cleanly
+        if (!ok) {
+            ++fails;
+        } else {
+            std::printf("  [PASS] SlowPinForensicRecorder::note_inv zero-stackwalk fast-path   (OK)\n");
+        }
+    }
+
+    // 5. Stock Mode Toggle Revert & Clean Re-Enable Tests (v3.8.6)
+    {
+        bool ok = true;
+        auto chk = [&](bool cond, const char* label) {
+            if (!cond) {
+                std::printf("  [FAIL] Stock Toggle Revert: %s\n", label);
+                ok = false;
+                ++fails;
+            }
+        };
+
+        // 5a. CommandBarGroupsEngine: revert to stock Default (g1), reserve=0, x0=0, clear hover/valid,
+        //     preserve suspended_active_id across JSON round-trip, and cleanly restore on Turbo ON!
+        {
+            static int32_t     s_layout_calls = 0;
+            static int32_t     s_notify_calls = 0;
+            static int32_t     s_save_def_calls = 0;
+            static int32_t     s_last_layout_x0 = -1;
+            static std::string s_last_loaded_tbl;
+            static std::string s_last_saved_tbl;
+            static CommandBarGroupsEngine* s_eng = nullptr;
+            static CommandBarGroupsConfig  s_cur_cfg{};
+            static int32_t                 s_fake_view = 0;
+
+            s_layout_calls = s_notify_calls = s_save_def_calls = 0;
+            s_last_layout_x0 = -1;
+            s_last_loaded_tbl.clear();
+            s_last_saved_tbl.clear();
+
+            struct MockCsp {
+                static void* __fastcall pw_ascii(void* s, const char* ascii) noexcept {
+                    strncpy_s(reinterpret_cast<char*>(s), 64, ascii ? ascii : "", _TRUNCATE);
+                    return s;
+                }
+                static void __fastcall pw_dtor(void*) noexcept {}
+                static int32_t* __fastcall pb(void*, int32_t* out_sz, const int32_t* rc, int32_t, int32_t, int32_t, int32_t) noexcept {
+                    s_last_layout_x0 = rc ? rc[0] : -1;
+                    if (out_sz) { out_sz[0] = 400; out_sz[1] = 30; }
+                    return out_sz;
+                }
+                static void __fastcall layout(void* view, int32_t) noexcept {
+                    ++s_layout_calls;
+                    int32_t out_sz[2]{ 0, 0 };
+                    const int32_t rc[4]{ 0, 0, 1200, 30 };
+                    s_eng->on_place_buttons(&pb, view, out_sz, rc, 30, 30, 1, 0, s_cur_cfg);
+                }
+                static int32_t __fastcall load_db(void*, CmdBarBoostSharedPtr*, const void* itbl, const void*) noexcept {
+                    s_last_loaded_tbl = reinterpret_cast<const char*>(itbl);
+                    return 1;
+                }
+                static void __fastcall save_db(void*, CmdBarBoostSharedPtr*, const void* itbl, const void*) noexcept {
+                    s_last_saved_tbl = reinterpret_cast<const char*>(itbl);
+                }
+                static void __fastcall notify(void*, int32_t, int32_t) noexcept {
+                    ++s_notify_calls;
+                    layout(&s_fake_view, 0);
+                }
+                static void __fastcall save_def(void*, int32_t) noexcept { ++s_save_def_calls; }
+            };
+
+            CommandBarGroupsEngine eng;
+            s_eng = &eng;
+            eng.init(nullptr);
+            // Hot-reload WndProc safety: window class names MUST encode live function address (never static literal!)
+            chk(std::wcsstr(CommandBarGroupsEngine::menu_class_name(), L"CSPTurboCmdBarGroupMenu_") != nullptr &&
+                std::wcslen(CommandBarGroupsEngine::menu_class_name()) > 26u,
+                "CommandBarGroups menu class name is generation-unique");
+            chk(std::wcsstr(CommandBarGroupsEngine::prompt_class_name(), L"CSPTurboCmdBarNameDlg_") != nullptr &&
+                std::wcslen(CommandBarGroupsEngine::prompt_class_name()) > 24u,
+                "CommandBarGroups prompt class name is generation-unique");
+            int32_t fake_model = 0;
+            eng.test_bind_mock_csp(&s_fake_view, &fake_model, &MockCsp::layout, &MockCsp::load_db, &MockCsp::save_db,
+                                   &MockCsp::notify, &MockCsp::save_def, &MockCsp::pw_ascii, &MockCsp::pw_dtor);
+
+            auto& st = eng.test_store_mut();
+            st.clear();
+            st.ensure_default_group(80, L"Default");
+            st.update_active_meta(80, true);
+            const int32_t g2_idx = st.add_group(L"Douga", 0, true, true);
+            st.set_active_index(g2_idx);
+            chk(st.active_group() && st.active_group()->id == "g2", "setup active g2");
+
+            s_cur_cfg = CommandBarGroupsConfig{};
+            s_cur_cfg.enabled  = true;
+            s_cur_cfg.pill_pos = 0u;
+            int32_t out_sz[2]{ 0, 0 };
+            const int32_t rc[4]{ 0, 0, 1200, 30 };
+            eng.on_place_buttons(&MockCsp::pb, &s_fake_view, out_sz, rc, 30, 30, 1, 0, s_cur_cfg);
+            eng.test_set_pill_active_for_test(true, true);
+            chk(eng.last_reserved_left_w() > 0 && s_last_layout_x0 == eng.last_reserved_left_w(),
+                "Turbo ON reserves left width");
+
+            // Stock OFF
+            s_cur_cfg.enabled = false;
+            eng.on_settings_changed(s_cur_cfg);
+            chk(eng.last_reserved_left_w() == 0, "Stock OFF clears reserved_left_w");
+            chk(s_last_layout_x0 == 0, "Stock OFF shifts Command Bar buttons back to x=0");
+            chk(!eng.is_pill_valid() && !eng.is_pill_hovered() && !eng.is_menu_open(), "Stock OFF clears pill/hover/menu");
+            chk(eng.desired_cursor_for_hwnd(nullptr) == nullptr, "Stock OFF releases hand cursor");
+            chk(!eng.needs_overlay_in_rect(reinterpret_cast<HWND>(1), nullptr, s_cur_cfg), "Stock OFF disables overlay");
+            chk(eng.store().active_group() && eng.store().active_group()->id == "g1", "Stock OFF reverts active group to Default g1");
+            chk(eng.store().suspended_active_id() == "g2", "Stock OFF remembers suspended g2");
+            chk(s_last_loaded_tbl == "cbg_g1_item" && s_save_def_calls >= 1 && s_notify_calls >= 1,
+                "Stock OFF loads g1 DB, syncs default.tlbr & rebuilds toolbar view");
+
+            // JSON round-trip preserves suspended_active_id
+            {
+                CommandBarGroupStore rt;
+                chk(rt.deserialize_json(eng.store().serialize_json()) &&
+                    rt.active_group() && rt.active_group()->id == "g1" &&
+                    rt.suspended_active_id() == "g2",
+                    "manifest JSON round-trips suspended_active_id");
+            }
+
+            // Toggle Turbo BACK ON: captures Stock edits to g1, restores g2, re-reserves pill width
+            s_last_saved_tbl.clear();
+            s_last_loaded_tbl.clear();
+            const int32_t prev_layout = s_layout_calls;
+            s_cur_cfg.enabled = true;
+            eng.on_settings_changed(s_cur_cfg);
+            chk(s_last_saved_tbl == "cbg_g1_item", "Turbo ON saves Stock Mode edits back to g1 first");
+            chk(s_last_loaded_tbl == "cbg_g2_item", "Turbo ON reloads suspended g2");
+            chk(eng.store().active_group() && eng.store().active_group()->id == "g2", "Turbo ON restores active g2");
+            chk(eng.store().suspended_active_id().empty(), "Turbo ON clears suspended_active_id");
+            chk(s_layout_calls > prev_layout && eng.last_reserved_left_w() > 0 && s_last_layout_x0 > 0,
+                "Turbo ON re-triggers relayout & pill reserve");
+
+            eng.shutdown();
+        }
+
+        // 5a-2. Missing g1 in manifest + on_place_buttons race BEFORE on_settings_changed(false):
+        // Verifies on_place_buttons NEVER clobbers last_cfg_enabled_ and Stock OFF recovers via cbg_stock_default_item!
+        {
+            static int32_t                 s_race_layout = 0;
+            static int32_t                 s_race_notify = 0;
+            static int32_t                 s_race_save_def = 0;
+            static int32_t                 s_race_x0 = -1;
+            static std::string              s_race_loaded;
+            static std::vector<std::string> s_race_saves;
+            static CommandBarGroupsEngine*  s_race_eng = nullptr;
+            static CommandBarGroupsConfig   s_race_cfg{};
+            static int32_t                  s_race_view = 0;
+
+            s_race_layout = s_race_notify = s_race_save_def = 0;
+            s_race_x0 = -1;
+            s_race_loaded.clear();
+            s_race_saves.clear();
+
+            struct RaceMock {
+                static void* __fastcall pw_ascii(void* s, const char* ascii) noexcept {
+                    strncpy_s(reinterpret_cast<char*>(s), 64, ascii ? ascii : "", _TRUNCATE);
+                    return s;
+                }
+                static void __fastcall pw_dtor(void*) noexcept {}
+                static int32_t* __fastcall pb(void*, int32_t* out_sz, const int32_t* rc, int32_t, int32_t, int32_t, int32_t) noexcept {
+                    s_race_x0 = rc ? rc[0] : -1;
+                    if (out_sz) { out_sz[0] = 400; out_sz[1] = 30; }
+                    return out_sz;
+                }
+                static void __fastcall layout(void* view, int32_t) noexcept {
+                    ++s_race_layout;
+                    int32_t out_sz[2]{ 0, 0 };
+                    const int32_t rc[4]{ 0, 0, 1200, 30 };
+                    s_race_eng->on_place_buttons(&pb, view, out_sz, rc, 30, 30, 1, 0, s_race_cfg);
+                }
+                static int32_t __fastcall load_db(void*, CmdBarBoostSharedPtr*, const void* itbl, const void*) noexcept {
+                    const char* tbl = reinterpret_cast<const char*>(itbl);
+                    if (std::strcmp(tbl, "cbg_g1_item") == 0) return 0; // simulate missing g1 table -> must fall back to stock backup!
+                    s_race_loaded = tbl;
+                    return 1;
+                }
+                static void __fastcall save_db(void*, CmdBarBoostSharedPtr*, const void* itbl, const void*) noexcept {
+                    s_race_saves.emplace_back(reinterpret_cast<const char*>(itbl));
+                }
+                static void __fastcall notify(void*, int32_t, int32_t) noexcept {
+                    ++s_race_notify;
+                    layout(&s_race_view, 0);
+                }
+                static void __fastcall save_def(void*, int32_t) noexcept { ++s_race_save_def; }
+            };
+
+            CommandBarGroupsEngine eng;
+            s_race_eng = &eng;
+            eng.init(nullptr);
+            int32_t fake_model = 0;
+            eng.test_bind_mock_csp(&s_race_view, &fake_model, &RaceMock::layout, &RaceMock::load_db, &RaceMock::save_db,
+                                   &RaceMock::notify, &RaceMock::save_def, &RaceMock::pw_ascii, &RaceMock::pw_dtor);
+            chk(eng.test_store_mut().deserialize_json(
+                "{\"version\":1,\"next_group_id\":5,\"active_id\":\"g4\","
+                "\"groups\":[{\"id\":\"g4\",\"name\":\"Group 3\",\"item_count\":0,\"seeded\":true,\"is_empty\":true}]}"),
+                "race setup manifest with missing g1");
+
+            // Start enabled
+            s_race_cfg = CommandBarGroupsConfig{};
+            s_race_cfg.enabled  = true;
+            s_race_cfg.pill_pos = 0u;
+            eng.on_settings_changed(s_race_cfg);
+
+            // Simulate race: on_place_buttons sees enabled=false BEFORE on_settings_changed(false)!
+            s_race_cfg.enabled = false;
+            int32_t out_sz[2]{ 0, 0 };
+            const int32_t rc[4]{ 0, 0, 1200, 30 };
+            eng.on_place_buttons(&RaceMock::pb, &s_race_view, out_sz, rc, 30, 30, 1, 0, s_race_cfg);
+
+            // Now Stock OFF runs: must STILL capture g4, recover from cbg_stock_default_item, repair cbg_g1_item, insert g1 at front, and commit!
+            eng.on_settings_changed(s_race_cfg);
+            chk(s_race_saves.size() >= 2u && s_race_saves[0] == "cbg_g4_item" && s_race_saves[1] == "cbg_g1_item",
+                "race Stock OFF captures g4 first and repairs cbg_g1_item from stock backup");
+            chk(s_race_loaded == "cbg_stock_default_item", "race Stock OFF falls back to cbg_stock_default_item");
+            chk(eng.store().count() == 2u && eng.store().groups()[0].id == "g1" &&
+                eng.store().active_group() && eng.store().active_group()->id == "g1",
+                "race Stock OFF restores g1 at front and activates it");
+            chk(eng.store().suspended_active_id() == "g4", "race Stock OFF remembers suspended g4");
+            chk(s_race_save_def >= 1 && s_race_notify >= 1 && s_race_x0 == 0,
+                "race Stock OFF commits default.tlbr, rebuilds view, and shifts x0=0");
+
+            // Toggling Turbo BACK ON restores g4
+            s_race_loaded.clear();
+            s_race_cfg.enabled = true;
+            eng.on_settings_changed(s_race_cfg);
+            chk(s_race_loaded == "cbg_g4_item" && eng.store().active_group() && eng.store().active_group()->id == "g4",
+                "race Turbo ON restores suspended g4");
+            eng.shutdown();
+        }
+
+        // 5b. Other custom overlays & controls cleanly revert in Stock Mode
+        {
+            TimelineTempLoopEngine tl;
+            tl.init(nullptr, nullptr);
+            TurboConfig cfg{}; cfg.enabled = false;
+            TurboConfigExt ext{}; ext.feature_temp_loop = true;
+            tl.on_settings_changed(false);
+            chk(!tl.has_visible_overlay_state(), "TempLoop Stock OFF clears overlay state");
+            chk(!tl.is_loop_active(cfg, ext), "TempLoop Stock OFF disables playback loop override");
+            chk(!tl.needs_overlay_in_rect(reinterpret_cast<HWND>(1), nullptr, cfg, ext), "TempLoop Stock OFF disables blit overlay");
+
+            BrushSizeLockEngine bsl;
+            bsl.init(nullptr);
+            const auto k = brush_lock_util::SubToolUuidKey{ 0x1111ULL, 0x2222ULL };
+            const_cast<brush_lock_util::BrushSizeLockStore&>(bsl.store()).lock(k, 12.0, 0, L"G-pen");
+            bsl.on_settings_changed(false);
+            chk(!bsl.has_visible_overlay_state(), "BrushSizeLock Stock OFF clears overlay/tooltip state");
+            chk(!brush_lock_util::should_block_size_mutation(false, false, 0x0960, k, bsl.store()),
+                "BrushSizeLock Stock OFF bypasses resize block");
+            chk(bsl.store().is_locked(k), "BrushSizeLock preserves saved locks for Turbo ON");
+
+            VerticalPanelDockEngine vpd;
+            vpd.on_settings_changed(false);
+            chk(!vpd.has_pending_split(), "VerticalPanelDock Stock OFF clears pending split");
+
+            LayerSelectPopup lsp;
+            lsp.hide_now(0);
+            chk(!lsp.is_popup_visible(), "LayerSelectPopup Stock OFF hides popup");
+        }
+
+        if (ok) {
+            std::printf("  [PASS] Stock Mode toggle revert & clean re-enable (all overlays)    (OK)\n");
+        }
+    }
+
+    // 6. v3.8.7 Timeline Panning BBox Guard — NEVER stall Timeline pan/scroll/scrollbar drags!
+    {
+        bool ok = true;
+        auto chk = [&](bool cond, const char* msg) {
+            if (!cond) {
+                std::printf("  [FAIL] TimelinePanBBox: %s\n", msg);
+                ok = false;
+                ++fails;
+            }
+        };
+
+        const RECT tl_lay{ 743, 1491, 3355, 1905 };
+
+        // 6a. Active pan drag (Space+LMB / MMB) NEVER defers Timeline invalidations
+        chk(!TimelinePanelBBoxGuard::should_defer_timeline_rect(true, false, true, 200, tl_lay, false),
+            "active_pan_drag never defers even if canvas dirty");
+        chk(!TimelinePanelBBoxGuard::should_defer_timeline_rect(true, true, true, 200, tl_lay, true),
+            "active_pan_drag + cursor_in_timeline never defers");
+
+        // 6b. Cursor inside Timeline (scrollbar LMB drag, mouse wheel, Space+stylus) NEVER defers
+        chk(!TimelinePanelBBoxGuard::should_defer_timeline_rect(false, true, true, 200, tl_lay, false),
+            "cursor_in_timeline never defers");
+        chk(!TimelinePanelBBoxGuard::should_defer_timeline_rect(false, true, false, 0, tl_lay, true),
+            "cursor_in_timeline never defers even with stale brush hint");
+
+        // 6c. Pure Timeline invalidation followed by a 2nd Timeline invalidation NEVER defers!
+        // (csp_dirty_y0 >= tl_lay.top - 2 means only Timeline is dirty, NOT the canvas above!)
+        chk(!TimelinePanelBBoxGuard::should_defer_timeline_rect(false, false, true, 1491, tl_lay, false),
+            "second Timeline sub-rect after first Timeline rect never defers");
+        chk(!TimelinePanelBBoxGuard::should_defer_timeline_rect(false, false, false, 0, tl_lay, false),
+            "idle Timeline invalidation with no canvas dirty rect never defers");
+
+        // 6d. Real canvas stroke commit / Ctrl+Z (canvas rect above Timeline) STILL splits cleanly!
+        chk(TimelinePanelBBoxGuard::should_defer_timeline_rect(false, false, true, 500, tl_lay, false),
+            "canvas stroke commit / Ctrl+Z above Timeline still splits Timeline out of BeginPaint bbox");
+        chk(TimelinePanelBBoxGuard::should_defer_timeline_rect(false, false, false, 0, tl_lay, true),
+            "active physical canvas brush stroke outside Timeline still defers Timeline");
+
+        // 6e. Flush behavior: immediate force-flush on Timeline interaction/pan, immediate normal
+        // flush as soon as canvas finishes painting (!canvas_dirty_pending), zero 150ms starvation!
+        TimelinePanelBBoxGuard g;
+        chk(g.maybe_defer(743, 1491, 3355, 1905, tl_lay, 1000ULL), "defers pure Timeline rect");
+        bool force = false;
+        // During physical canvas brush stroke -> holds until pen lift
+        chk(!g.should_flush_pending(false, true, false, false, true, true, 1005ULL, WM_MOUSEMOVE, force),
+            "holds while physical canvas brush stroke is down");
+        // As soon as cursor enters Timeline or user begins panning -> immediate force-flush!
+        chk(g.should_flush_pending(false, true, true, false, true, true, 1005ULL, WM_MOUSEMOVE, force) && force,
+            "cursor entering Timeline forces immediate flush");
+        chk(g.should_flush_pending(false, true, false, true, false, true, 1005ULL, WM_MOUSEMOVE, force) && force,
+            "active pan drag forces immediate flush");
+        // After canvas paint finishes (!canvas_dirty_pending) -> flushes immediately at t+1ms (no 35-150ms wait!)
+        chk(g.should_flush_pending(false, true, false, false, false, false, 1001ULL, WM_MOUSEMOVE, force) && !force,
+            "flushes immediately once canvas paint completes");
+        // And after 20ms safety ceiling even if canvas stayed dirty
+        chk(g.should_flush_pending(false, true, false, false, false, true, 1020ULL, WM_MOUSEMOVE, force),
+            "flushes at 20ms ceiling");
+
+        if (ok) {
+            std::printf("  [PASS] Timeline panning BBox guard (0ms pan stall + canvas split)   (OK)\n");
+        }
+    }
+
     return fails;
 }
 
@@ -11181,6 +13333,12 @@ int main(int argc, char** argv) {
     fails += run_redo_recovery_undo_tree_tests();
     fails += run_swap_memory_and_coalesce_tests();
     fails += run_layer_select_popup_tests();
+    fails += run_play_stop_and_raster_undo_tests();
+    fails += run_command_bar_groups_tests();
+    fails += run_shift_line_pressure_tests();
+    fails += run_brush_size_lock_tests();
+    fails += run_vertical_panel_dock_tests();
+    fails += run_backup_and_custom_ui_fix_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

@@ -312,6 +312,26 @@ inline void notify_csp_cursor_changed() noexcept {
     g_csp_cursor_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
+inline HCURSOR csp_arrow_cursor() noexcept {
+    static HCURSOR s_cur = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
+    return s_cur;
+}
+
+inline HCURSOR csp_hand_cursor() noexcept {
+    static HCURSOR s_cur = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649) /* IDC_HAND */);
+    return s_cur;
+}
+
+// Immediately applies the right cursor on WM_MOUSEMOVE hover transitions without waiting for next WM_SETCURSOR.
+inline void sync_hosted_hover_cursor(HWND self_hwnd, bool interactive, HCURSOR fallback_arrow = nullptr) noexcept {
+    if (!self_hwnd) return;
+    HCURSOR want = interactive ? csp_hand_cursor() : (fallback_arrow ? fallback_arrow : csp_arrow_cursor());
+    if (want && GetCursor() != want) {
+        SetCursor(want);
+        notify_csp_cursor_changed();
+    }
+}
+
 // Universal WM_SETCURSOR handler for ANY Win32 window hosted inside CSP's PWDockWindow.
 // Prevents CSP's parent PWDockWindow from fighting child EDIT/RichEdit controls (I-beam vs Arrow flicker)
 // and sets a crisp client cursor on the hosted surface itself with ZERO kernel SetCursor syscalls while
@@ -573,7 +593,8 @@ inline int show_csp_modal_dialog(
                 return 1;
             case WM_SETCURSOR: {
                 LRESULT cres = 0;
-                if (handle_csp_hosted_setcursor(h, wp, lp, cres)) return cres;
+                HCURSOR want = (s->hover_btn != -1) ? csp_hand_cursor() : csp_arrow_cursor();
+                if (handle_csp_hosted_setcursor(h, wp, lp, cres, want)) return cres;
                 break;
             }
             case WM_NCHITTEST: {
@@ -602,10 +623,12 @@ inline int show_csp_modal_dialog(
                     TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
                     TrackMouseEvent(&tme);
                     InvalidateRect(h, nullptr, FALSE);
+                    sync_hosted_hover_cursor(h, nh != -1);
                 }
                 return 0;
             }
             case WM_MOUSELEAVE:
+                notify_csp_cursor_changed();
                 if (s->hover_btn != -1 || s->press_btn != -1) {
                     s->hover_btn = -1;
                     s->press_btn = -1;

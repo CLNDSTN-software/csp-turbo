@@ -264,6 +264,25 @@ struct TurboConfigExt {
     // v3.8.3 Experimental (Tools): Quick Layer Selection Preview Popup when Layer palette is hidden
     bool     exp_layer_select_popup        = true;
     uint32_t layer_select_popup_pos        = 0u; // 0=TopCenter, 1=TopLeft, 2=TopRight, 3=BottomLeft, 4=NearCursor
+    // v3.8.4 Experimental (Tools): Command Bar Groups (multiple named pinned item sets)
+    bool     exp_command_bar_groups        = true;
+    uint32_t cmdbar_group_pill_pos         = 0u; // 0=Left of Command Bar, 1=Right edge of Command Bar
+    wchar_t  cmdbar_group_next_hotkey[40]  = L"Ctrl+Alt+G";
+    wchar_t  cmdbar_group_menu_hotkey[40]  = L"";
+    // v3.8.4 Experimental (Tools): Shift-drawn straight brush lines react to stylus pressure at each endpoint
+    bool     exp_shift_line_pressure       = true;
+    // v3.8.5 Experimental (Tools): Per-Tool Brush Size Lock icon beside Brush Size slider
+    bool     exp_brush_size_lock           = true;
+    wchar_t  brush_size_lock_hotkey[40]    = L"";
+    // v3.8.5 Experimental (General): Side-by-Side Panel Docking with native vertical divider
+    bool     exp_vertical_panel_dock       = true;
+    uint32_t vertical_panel_dock_min_width = 120u; // 64..400 px @ 100% DPI
+    // v3.8.5 Layer Preview Popup cursor side & fade speed
+    uint32_t layer_select_popup_cursor_side = 0u; // 0=Right, 1=Left, 2=Above, 3=Below (used when pos=4 NearCursor)
+    uint32_t layer_select_popup_fade_speed  = 2u; // 0=VeryFast (0.4s), 1=Fast (0.7s), 2=Normal (1.2s), 3=Slow (2.0s)
+    // v3.8.5 Shift-Line Pressure min/max bounds (1..100%)
+    uint32_t shift_line_min_pressure_pct    = 1u;   // 1..100 (default 1% = 0.01)
+    uint32_t shift_line_max_pressure_pct    = 100u; // 1..100 (default 100% = 1.00)
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -946,6 +965,40 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.exp_layer_select_popup         = GetPrivateProfileIntW(L"csp_turbo", L"exp_layer_select_popup", 1, ini_path) != 0;
     ext.layer_select_popup_pos         = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"layer_select_popup_pos", 0, ini_path), 0, 4));
+    ext.layer_select_popup_cursor_side = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"layer_select_popup_cursor_side", 0, ini_path), 0, 3));
+    ext.layer_select_popup_fade_speed  = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"layer_select_popup_fade_speed", 2, ini_path), 0, 3));
+    ext.exp_command_bar_groups         = GetPrivateProfileIntW(L"csp_turbo", L"exp_command_bar_groups", 1, ini_path) != 0;
+    ext.cmdbar_group_pill_pos          = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"cmdbar_group_pill_pos", 0, ini_path), 0, 1));
+    {
+        wchar_t cbg_next_buf[40]{};
+        GetPrivateProfileStringW(L"csp_turbo", L"cmdbar_group_next_hotkey", L"Ctrl+Alt+G", cbg_next_buf, 40, ini_path);
+        wcsncpy_s(ext.cmdbar_group_next_hotkey, cbg_next_buf, _TRUNCATE);
+        wchar_t cbg_menu_buf[40]{};
+        GetPrivateProfileStringW(L"csp_turbo", L"cmdbar_group_menu_hotkey", L"", cbg_menu_buf, 40, ini_path);
+        wcsncpy_s(ext.cmdbar_group_menu_hotkey, cbg_menu_buf, _TRUNCATE);
+    }
+    ext.exp_shift_line_pressure        = GetPrivateProfileIntW(L"csp_turbo", L"exp_shift_line_pressure", 1, ini_path) != 0;
+    ext.shift_line_min_pressure_pct    = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"shift_line_min_pressure_pct", 1, ini_path), 1, 100));
+    ext.shift_line_max_pressure_pct    = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"shift_line_max_pressure_pct", 100, ini_path), 1, 100));
+    if (ext.shift_line_min_pressure_pct > ext.shift_line_max_pressure_pct) {
+        const uint32_t tmp = ext.shift_line_min_pressure_pct;
+        ext.shift_line_min_pressure_pct = ext.shift_line_max_pressure_pct;
+        ext.shift_line_max_pressure_pct = tmp;
+    }
+    ext.exp_brush_size_lock            = GetPrivateProfileIntW(L"csp_turbo", L"exp_brush_size_lock", 1, ini_path) != 0;
+    {
+        wchar_t bsl_hk_buf[40]{};
+        GetPrivateProfileStringW(L"csp_turbo", L"brush_size_lock_hotkey", L"", bsl_hk_buf, 40, ini_path);
+        wcsncpy_s(ext.brush_size_lock_hotkey, bsl_hk_buf, _TRUNCATE);
+    }
+    ext.exp_vertical_panel_dock        = GetPrivateProfileIntW(L"csp_turbo", L"exp_vertical_panel_dock", 1, ini_path) != 0;
+    ext.vertical_panel_dock_min_width  = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"vertical_panel_dock_min_width", 120, ini_path), 64, 400));
     return ext;
 }
 
@@ -1100,6 +1153,19 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("redo_recovery_max_children",          ext->redo_recovery_max_children);
         add_bool("exp_layer_select_popup",              ext->exp_layer_select_popup);
         add_u32 ("layer_select_popup_pos",              ext->layer_select_popup_pos);
+        add_u32 ("layer_select_popup_cursor_side",      ext->layer_select_popup_cursor_side);
+        add_u32 ("layer_select_popup_fade_speed",       ext->layer_select_popup_fade_speed);
+        add_bool("exp_command_bar_groups",              ext->exp_command_bar_groups);
+        add_u32 ("cmdbar_group_pill_pos",               ext->cmdbar_group_pill_pos);
+        add_wstr("cmdbar_group_next_hotkey",            ext->cmdbar_group_next_hotkey);
+        add_wstr("cmdbar_group_menu_hotkey",            ext->cmdbar_group_menu_hotkey);
+        add_bool("exp_shift_line_pressure",             ext->exp_shift_line_pressure);
+        add_u32 ("shift_line_min_pressure_pct",         ext->shift_line_min_pressure_pct);
+        add_u32 ("shift_line_max_pressure_pct",         ext->shift_line_max_pressure_pct);
+        add_bool("exp_brush_size_lock",                 ext->exp_brush_size_lock);
+        add_wstr("brush_size_lock_hotkey",              ext->brush_size_lock_hotkey);
+        add_bool("exp_vertical_panel_dock",             ext->exp_vertical_panel_dock);
+        add_u32 ("vertical_panel_dock_min_width",       ext->vertical_panel_dock_min_width);
     }
 
     std::string existing;

@@ -1003,23 +1003,26 @@ inline std::vector<ClipLayerExternalMap> extract_layer_external_ids_from_clip(co
             return found;
         };
 
-        const char* id_col  = has_col("Mipmap", "_PW_ID") ? "_PW_ID" : "MainId";
+        const char* mip_id  = has_col("Mipmap", "MainId")     ? "MainId" : (has_col("Mipmap", "_PW_ID")     ? "_PW_ID" : nullptr);
+        const char* mi_id   = has_col("MipmapInfo", "MainId") ? "MainId" : (has_col("MipmapInfo", "_PW_ID") ? "_PW_ID" : nullptr);
+        const char* off_id  = has_col("Offscreen", "MainId")  ? "MainId" : (has_col("Offscreen", "_PW_ID")  ? "_PW_ID" : nullptr);
         const char* msk_col = has_col("Layer", "LayerLayerMaskMipmap") ? "LayerLayerMaskMipmap"
                             : (has_col("Layer", "LayerMaskMipmap") ? "LayerMaskMipmap" : nullptr);
 
-        if (has_col("Layer", "LayerUuid") && has_col("Layer", "LayerRenderMipmap") &&
+        if (mip_id && mi_id && off_id &&
+            has_col("Layer", "LayerUuid") && has_col("Layer", "LayerRenderMipmap") &&
             has_col("Mipmap", "BaseMipmapInfo") && has_col("Offscreen", "BlockData")) {
             std::string sql =
                 std::string("SELECT l.LayerUuid, CAST(or1.BlockData AS TEXT), ") +
                 (msk_col ? "CAST(om1.BlockData AS TEXT) " : "NULL ") +
                 "FROM Layer l "
-                "LEFT JOIN Mipmap mr ON mr." + id_col + " = l.LayerRenderMipmap "
-                "LEFT JOIN MipmapInfo mir ON mir." + id_col + " = mr.BaseMipmapInfo "
-                "LEFT JOIN Offscreen or1 ON or1." + id_col + " = mir.Offscreen ";
+                "LEFT JOIN Mipmap mr ON mr." + mip_id + " = l.LayerRenderMipmap "
+                "LEFT JOIN MipmapInfo mir ON mir." + mi_id + " = mr.BaseMipmapInfo "
+                "LEFT JOIN Offscreen or1 ON or1." + off_id + " = mir.Offscreen ";
             if (msk_col) {
-                sql += std::string("LEFT JOIN Mipmap mm ON mm.") + id_col + " = l." + msk_col + " "
-                       "LEFT JOIN MipmapInfo mim ON mim." + id_col + " = mm.BaseMipmapInfo "
-                       "LEFT JOIN Offscreen om1 ON om1." + id_col + " = mim.Offscreen ";
+                sql += std::string("LEFT JOIN Mipmap mm ON mm.") + mip_id + " = l." + msk_col + " "
+                       "LEFT JOIN MipmapInfo mim ON mim." + mi_id + " = mm.BaseMipmapInfo "
+                       "LEFT JOIN Offscreen om1 ON om1." + off_id + " = mim.Offscreen ";
             }
             sql += ";";
 

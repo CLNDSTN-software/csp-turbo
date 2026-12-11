@@ -107,20 +107,19 @@ public:
         uint32_t                last_wt_cpu_us
     ) noexcept {
         calls_.fetch_add(1, std::memory_order_relaxed);
-        if (enabled && enable_throttle != 0 && is_bypass == 0) {
-            if (have_last_raw_ && timestamp_ms == last_raw_ms_) {
-                raw_dup_ts_.fetch_add(1, std::memory_order_relaxed);
-            }
-            last_raw_ms_   = timestamp_ms;
-            have_last_raw_ = true;
-        }
+        (void)enabled;
         (void)qpc_now;
         (void)qpc_freq;
         (void)last_wt_cpu_us;
-
-        // v3.7.54: Strictly stock-exact passthrough! Never mutate enable_throttle,
-        // min_interval_ms, or timestamp_ms so PWBrushTool's Bézier control-point density,
-        // velocity dynamics, taper, and Stabilization==0 lines match stock CSP 100.000%.
+        // v3.8.6 FIX: Strictly preserve stock capture timestamp (pkTime), enable_throttle, and
+        // min_interval_ms (10ms @ 0x145B7C5A0). Replacing capture pkTime with dequeue QPC time
+        // defeated CSP's 0x141B7ED3F catch-up drop logic during >=4-10ms brush dabs, causing
+        // 1.56x-3.4x more queued stroke renders behind the live pen tip!
+        if (have_last_raw_ && timestamp_ms == last_raw_ms_) {
+            raw_dup_ts_.fetch_add(1, std::memory_order_relaxed);
+        }
+        last_raw_ms_   = timestamp_ms;
+        have_last_raw_ = true;
         return orig(self, inout_ev_type, in_xy, pressure, timestamp_ms,
                     arg6_stab_flag, enable_throttle, min_interval_ms, is_bypass, out_smoothed);
     }
@@ -333,9 +332,15 @@ public:
         std::memset(this, 0, sizeof(*this));
     }
 
-    bool maybe_defer(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t tl_top, uint64_t now_ms) noexcept {
-        if (tl_top < 400 || x0 >= x1 || y0 >= y1) return false;
-        if (y0 < tl_top - 4) return false;
+    bool maybe_defer(int32_t x0, int32_t y0, int32_t x1, int32_t y1, const RECT& tl_lay, uint64_t now_ms) noexcept {
+        if (tl_lay.top < 400 || tl_lay.right <= tl_lay.left || tl_lay.bottom <= tl_lay.top) return false;
+        if (x0 >= x1 || y0 >= y1) return false;
+        // Require the invalidation rect to lie STRICTLY inside the visible Timeline panel bounds
+        // (with 2px border tolerance) so canvas strokes to the left/above/below are NEVER swallowed!
+        if (x0 < tl_lay.left - 2 || x1 > tl_lay.right + 2 ||
+            y0 < tl_lay.top  - 2 || y1 > tl_lay.bottom + 2) {
+            return false;
+        }
         if (!has_pending_) {
             x0_ = x0; y0_ = y0; x1_ = x1; y1_ = y1;
             has_pending_    = true;
@@ -348,6 +353,48 @@ public:
         }
         deferred_.fetch_add(1, std::memory_order_relaxed);
         return true;
+    }
+
+    // Pure deferral gate (v3.8.7): ONLY split a pure-Timeline invalidation away from a
+    // genuinely dirty canvas stroke/Ctrl+Z rect above the Timeline — NEVER during active
+    // Timeline/canvas panning (Space+LMB / MMB), NEVER while the cursor is on the Timeline,
+    // and NEVER when the only already-pending dirty rect is another Timeline sub-rect!
+    static bool should_defer_timeline_rect(
+        bool        active_pan_drag,
+        bool        cursor_in_timeline,
+        bool        csp_dirty_valid,
+        int32_t     csp_dirty_y0,
+        const RECT& tl_lay,
+        bool        brush_down_active
+    ) noexcept {
+        if (active_pan_drag || cursor_in_timeline) return false;
+        if (tl_lay.top < 400 || tl_lay.right <= tl_lay.left || tl_lay.bottom <= tl_lay.top) return false;
+        const bool has_non_tl_dirty = csp_dirty_valid && (csp_dirty_y0 < tl_lay.top - 2);
+        return has_non_tl_dirty || brush_down_active;
+    }
+
+    bool should_flush_pending(
+        bool     pacer_disabled,
+        bool     tl_still_visible,
+        bool     cursor_in_timeline,
+        bool     active_pan_drag,
+        bool     brush_down_active,
+        bool     canvas_dirty_pending,
+        uint64_t now_ms,
+        uint32_t msg_id,
+        bool&    out_force_flush
+    ) const noexcept {
+        out_force_flush = false;
+        if (!has_pending_) return false;
+        const bool is_tl_interact_msg =
+            (msg_id == WM_LBUTTONDOWN || msg_id == WM_MBUTTONDOWN ||
+             msg_id == WM_MOUSEWHEEL  || msg_id == WM_MOUSEHWHEEL);
+        if (pacer_disabled || !tl_still_visible || cursor_in_timeline || active_pan_drag || is_tl_interact_msg) {
+            out_force_flush = true;
+            return true;
+        }
+        if (brush_down_active) return false;
+        return !canvas_dirty_pending || needs_flush(now_ms, 20ULL) || (msg_id == WM_TIMER);
     }
 
     bool has_pending() const noexcept { return has_pending_; }
@@ -1346,6 +1393,24 @@ public:
         const bool is_dn = (m == WM_LBUTTONDOWN);
         const bool is_mv = (m == WM_MOUSEMOVE);
         if (!is_dn && !is_mv) return false;
+
+        // v3.8.6 FAST-REJECT (0 syscalls, 0 SEH!): During active stylus drawing/hovering,
+        // WM_MOUSEMOVE arrives 0..4ms after WT_PACKET while mv_thresh >= 350ms. Reject
+        // BEFORE read_csp_flags_seh(), GetMessageExtraInfo(), and 2x PeekMessageW()!
+        if (is_mv) {
+            uint64_t base_stale_us = (stale_ms > 0u)
+                ? (static_cast<uint64_t>(stale_ms) * 1000ULL)
+                : kDefaultStaleUs;
+            if (base_stale_us < 40000ULL)   base_stale_us = 40000ULL;
+            if (base_stale_us > 5000000ULL) base_stale_us = 5000000ULL;
+            const uint64_t mv_thresh = std::max<uint64_t>(base_stale_us * 3ULL, kMinMoveStaleUs);
+            uint64_t latest_wt_us = init_us_;
+            if (last_wt_pkt_us_ > latest_wt_us)        latest_wt_us = last_wt_pkt_us_;
+            if (last_wt_prox_enter_us_ > latest_wt_us) latest_wt_us = last_wt_prox_enter_us_;
+            const uint64_t age_us = (now_us > latest_wt_us) ? (now_us - latest_wt_us) : 0ULL;
+            if (age_us < mv_thresh) return false;
+            if (have_wt_pt_ && msg->pt.x == last_wt_pt_x_ && msg->pt.y == last_wt_pt_y_) return false;
+        }
 
         // Ultra-fast 0-syscall check: 99.9% of mouse events when pen is away have all flags == 0!
         const uint32_t flags = read_csp_flags_seh();

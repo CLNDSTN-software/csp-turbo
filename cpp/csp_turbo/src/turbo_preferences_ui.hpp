@@ -1495,8 +1495,21 @@ private:
             case WM_ERASEBKGND:
                 return 1; // prevent flicker — WM_PAINT double-buffers entire client area!
             case WM_SETCURSOR: {
+                HCURSOR want = (self->hover_id_ != kWNone || self->sb_dragging_) ? csp_hand_cursor() : csp_arrow_cursor();
+                if (reinterpret_cast<HWND>(wp) == hwnd && LOWORD(lp) == HTCLIENT && !self->sb_dragging_) {
+                    POINT pt{};
+                    RECT cr{};
+                    if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &cr)) {
+                        const int w = cr.right - cr.left;
+                        const int h = cr.bottom - cr.top;
+                        RECT tr{}, th{};
+                        self->get_scrollbar_rects(w, h, tr, th);
+                        const bool over_sb = (pt.x >= tr.left && pt.x <= tr.right && pt.y >= tr.top && pt.y <= tr.bottom);
+                        want = (over_sb || self->hit_test(pt.x, pt.y) != nullptr) ? csp_hand_cursor() : csp_arrow_cursor();
+                    }
+                }
                 LRESULT cur_res = 0;
-                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res)) {
+                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res, want)) {
                     return cur_res;
                 }
                 break;
@@ -1544,12 +1557,14 @@ private:
                 if (nh != self->hover_id_) {
                     self->hover_id_ = nh;
                     InvalidateRect(hwnd, nullptr, FALSE);
+                    sync_hosted_hover_cursor(hwnd, nh != kWNone);
                 }
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
                 return 0;
             }
             case WM_MOUSELEAVE:
+                notify_csp_cursor_changed();
                 if (self->hover_id_ != kWNone) {
                     self->hover_id_ = kWNone;
                     InvalidateRect(hwnd, nullptr, FALSE);

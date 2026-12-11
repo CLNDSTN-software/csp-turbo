@@ -38,6 +38,10 @@
 #include "guide_layer_cache.hpp"
 #include "stylus_input_turbo.hpp"
 #include "layer_select_popup.hpp"
+#include "command_bar_groups.hpp"
+#include "shift_line_pressure.hpp"
+#include "brush_size_lock.hpp"
+#include "vertical_panel_dock.hpp"
 #include "autobench_harness.hpp"
 #include "version_and_trace.hpp"
 #include "hot_reload.hpp"
@@ -312,6 +316,68 @@ static constexpr uint8_t  kPrologueBrushMouseDown[14] = {
 static constexpr uint64_t kRvaBrushMouseUp = 0x3007DC0ULL;
 static constexpr uint8_t  kPrologueBrushMouseUp[14] = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55
+};
+// v3.8.4 Experimental (Tools): Shift-Line Per-Point Pen Pressure (CSP 5.2.1.0)
+static constexpr uint64_t kRvaBrushMouseDrag = 0x3006730ULL;
+static constexpr uint8_t  kPrologueBrushMouseDrag[14] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55
+};
+static constexpr uint64_t kRvaBrushDrawStraightLine = 0x326A270ULL;
+static constexpr uint8_t  kPrologueBrushDrawStraightLine[17] = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x48, 0xFF, 0xFF, 0xFF
+};
+static constexpr uint64_t kRvaStrokeFinishPoints = 0x2412A90ULL;
+static constexpr uint8_t  kPrologueStrokeFinishPoints[19] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40,
+    0x48, 0x8B, 0x05, 0x5D, 0x6C, 0x77, 0x03
+};
+// v3.8.4 Experimental (Tools): Command Bar Groups (CSP 5.2.1.0)
+static constexpr uint64_t kRvaToolBarPlaceButtons = 0x1142690ULL;
+static constexpr uint8_t  kPrologueToolBarPlaceButtons[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57,
+    0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+static constexpr uint64_t kRvaToolBarNotifyChanged = 0x1138120ULL;
+static constexpr uint8_t  kPrologueToolBarNotifyChanged[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x50
+};
+static constexpr uint64_t kRvaToolBarSaveDefault = 0x11378F0ULL;
+static constexpr uint8_t  kPrologueToolBarSaveDefault[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x55
+};
+// v3.8.5 Experimental (Tools): Per-Tool Brush Size Lock (CSP 5.2.1.0)
+static constexpr uint64_t kRvaSetParamSLength = 0x04A8190ULL;
+static constexpr uint8_t  kPrologueSetParamSLength[20] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
+    0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20
+};
+static constexpr uint64_t kRvaSetParamSLengthOnVData = 0x04A83B0ULL;
+static constexpr uint8_t  kPrologueSetParamSLengthOnVData[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x4C, 0x89, 0x4C, 0x24, 0x20,
+    0x4C, 0x89, 0x44, 0x24, 0x18, 0x55
+};
+static constexpr uint64_t kRvaBrushSizeChangeDrag = 0x30F3CE0ULL;
+static constexpr uint8_t  kPrologueBrushSizeChangeDrag[17] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20,
+    0x55, 0x57, 0x41, 0x56, 0x48, 0x8B, 0xEC
+};
+// v3.8.5 Experimental (General): Side-by-Side Panel Docking (CSP 5.2.1.0)
+static constexpr uint64_t kRvaBoothOnDropView    = 0x1CAC4D0ULL;
+static constexpr uint8_t  kPrologueBoothOnDropView[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57,
+    0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+static constexpr uint64_t kRvaBoothExecuteDrop   = 0x1CA2010ULL;
+static constexpr uint8_t  kPrologueBoothExecuteDrop[21] = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    0x48, 0x8D, 0xAC, 0x24, 0xF8, 0xFE, 0xFF, 0xFF
+};
+static constexpr uint64_t kRvaDockOnChildRemoved = 0x1C7A2E0ULL;
+static constexpr uint8_t  kPrologueDockOnChildRemoved[19] = {
+    0x48, 0x89, 0x54, 0x24, 0x10, 0x53, 0x55, 0x56, 0x57,
+    0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x60
 };
 
 // v3.0 Engine 26: Scanline-Coherent AVX2 Nearest/Affine Viewport Resampler (0x14343AD50) - 15B branch-free, RIP-free
@@ -775,6 +841,28 @@ static constexpr uint64_t kRvaTimelinePlayerTick = 0x30EFE20ULL;
 static constexpr uint8_t  kPrologueTimelinePlayerTick[14] = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55
 };
+// 3) Play/Stop Manager & Pre-Cache hooks (CSP 5.2.1.0, all 0-RIP-rel prologues):
+static constexpr uint64_t kRvaPlayMgrStart = 0x2EE2BF0ULL;
+static constexpr uint8_t  kProloguePlayMgrStart[18] = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    0x48, 0x8D, 0x6C, 0x24, 0xB8
+};
+static constexpr uint64_t kRvaPlayMgrStop = 0x2EE3C00ULL;
+static constexpr uint8_t  kProloguePlayMgrStop[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+static constexpr uint64_t kRvaPlayStartCmd = 0x2EE4CF0ULL;
+static constexpr uint8_t  kProloguePlayStartCmd[18] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+static constexpr uint64_t kRvaClearPreCache = 0x2508500ULL;
+static constexpr uint8_t  kPrologueClearPreCache[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20
+};
+static constexpr uint64_t kRvaLoadPreCachedFrame = 0x2508870ULL;
+static constexpr uint8_t  kPrologueLoadPreCachedFrame[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
 // v3.5.30 Feature 9 (Experimental): Redo Recovery (Bidirectional Undo Tree)
 // 1) PWDoCommandStack::EraseRange (5.2.1.0 @ 0x141BEEEF0) - 15B clean prologue (0 RIP-rel)
 static constexpr uint64_t kRvaStackEraseRange = 0x1BEEEF0ULL;
@@ -1018,6 +1106,18 @@ static InlineHookX64       g_spinlock_uncond_hook;
 static InlineHookX64       g_spinlock_retry_hook;
 static InlineHookX64       g_brush_mouse_down_hook;
 static InlineHookX64       g_brush_mouse_up_hook;
+static InlineHookX64       g_brush_mouse_drag_hook;
+static InlineHookX64       g_brush_draw_straight_line_hook;
+static InlineHookX64       g_stroke_finish_points_hook;
+static InlineHookX64       g_tb_place_buttons_hook;
+static InlineHookX64       g_tb_notify_changed_hook;
+static InlineHookX64       g_tb_save_default_hook;
+static InlineHookX64       g_set_param_slength_hook;
+static InlineHookX64       g_set_param_slength_vd_hook;
+static InlineHookX64       g_brush_size_drag_hook;
+static InlineHookX64       g_booth_ondrop_hook;
+static InlineHookX64       g_booth_execdrop_hook;
+static InlineHookX64       g_dock_childrem_hook;
 static InlineHookX64       g_viewport_nearest_hook;
 static InlineHookX64       g_virt_alloc_hook;
 static InlineHookX64       g_virt_free_hook;
@@ -1084,6 +1184,11 @@ static InlineHookX64       g_tile_slab_lock_slot_hook;
 static InlineHookX64       g_tile_slab_swap_in_hook;
 static InlineHookX64       g_tile_slab_swap_out_hook;
 static InlineHookX64       g_render_precache_frame_hook;
+static InlineHookX64       g_clear_precache_hook;
+static InlineHookX64       g_load_precached_frame_hook;
+static InlineHookX64       g_play_mgr_start_hook;
+static InlineHookX64       g_play_mgr_stop_hook;
+static InlineHookX64       g_play_start_cmd_hook;
 static InlineHookX64       g_pwoff_lock_tile_hook;
 static InlineHookX64       g_tl_track_eff_color_hook;
 static InlineHookX64       g_tl_find_track_hook;
@@ -1110,7 +1215,10 @@ static InlineHookX64        g_tl_layout_draw_hook;
 static TimelineRulerDrawFn  g_orig_tl_ruler_draw        = nullptr;
 static TimelineLayoutDrawFn g_orig_tl_layout_draw       = nullptr;
 static TimelineTempLoopEngine g_temp_loop;
-static LayerSelectPopup       g_layer_select_popup;
+static LayerSelectPopup        g_layer_select_popup;
+static CommandBarGroupsEngine  g_cmdbar_groups;
+static BrushSizeLockEngine     g_brush_size_lock;
+static VerticalPanelDockEngine g_vertical_panel_dock;
 static InlineHookX64             g_tl_set_track_open_hook;
 static TimelineSetTrackOpenImplFn g_orig_tl_set_track_open = nullptr;
 static TimelineFolderClickEngine g_tl_folder_click;
@@ -1313,6 +1421,8 @@ static thread_local bool     tl_ui_space_dn       = false;
 static thread_local bool     tl_ui_ctrl_dn        = false;
 static thread_local bool     tl_ui_shift_dn       = false;
 static thread_local uint64_t tl_ui_keys_sync_ms   = 0ULL;
+static thread_local POINT    tl_ui_cursor_pt      = {0, 0};
+static thread_local bool     tl_ui_cursor_valid   = false;
 static thread_local bool     tl_in_wt_synth_mm    = false;
 static GuideLayerFilterCache g_guide_layer_cache;
 static thread_local GuideLayerFilterCache::ActiveScope tl_guide_scope;
@@ -1323,6 +1433,20 @@ static SpinLockUncondFn      g_orig_spinlock_uncond      = nullptr;
 static SpinLockRetryNFn      g_orig_spinlock_retry       = nullptr;
 static BrushToolMouseFn      g_orig_brush_mouse_down     = nullptr;
 static BrushToolMouseFn      g_orig_brush_mouse_up       = nullptr;
+static BrushToolMouseFn      g_orig_brush_mouse_drag     = nullptr;
+using BrushDrawStraightLineFn = ShiftLinePressureEngine::DrawStraightLineFn;
+using StrokeFinishPointsFn    = ShiftLinePressureEngine::FinishPointsFn;
+static BrushDrawStraightLineFn g_orig_brush_draw_straight_line = nullptr;
+static StrokeFinishPointsFn    g_orig_stroke_finish_points     = nullptr;
+static ToolBarPlaceButtonsFn       g_orig_tb_place_buttons     = nullptr;
+static ToolBarModelNotifyChangedFn g_orig_tb_notify_changed    = nullptr;
+static ToolBarModelSaveDefaultFn   g_orig_tb_save_default      = nullptr;
+static SetParamSLengthFn           g_orig_set_param_slength    = nullptr;
+static SetParamSLengthOnVDataFn    g_orig_set_param_slength_vd = nullptr;
+static BrushSizeChangeDragFn       g_orig_brush_size_drag      = nullptr;
+static VerticalPanelDockEngine::FnBoothOnDropView    g_orig_booth_ondrop   = nullptr;
+static VerticalPanelDockEngine::FnBoothExecuteDrop   g_orig_booth_execdrop = nullptr;
+static VerticalPanelDockEngine::FnDockOnChildRemoved g_orig_dock_childrem  = nullptr;
 static SetCursorFn           g_orig_SetCursor            = nullptr;
 static TlTrackEffColorFn     g_orig_tl_track_eff_color   = nullptr;
 static TlFindTrackByLayerFn  g_orig_tl_find_track        = nullptr;
@@ -1713,7 +1837,7 @@ public:
         if (slot->ptr != nullptr) {
             // CSP already has a cached offscreen for this view — let native 0.15ms blit run!
             if (!spec.is_ruler) sk_slot_.fetch_add(1, std::memory_order_relaxed);
-            if (st.epoch != cur_ep || (st.overscan_off.ptr && now_ms > st.last_ms && (now_ms - st.last_ms) > 400ULL)) {
+            if (st.epoch != cur_ep || (st.overscan_off.ptr && now_ms > st.last_ms && (now_ms - st.last_ms) > 1000ULL)) {
                 release_slot(st);
             }
             st.view        = view;
@@ -1746,7 +1870,7 @@ public:
         const bool same_ctx =
             (st.view == view && st.reader == reader && st.frame_width == fw &&
              st.view_w == W && st.view_h == H && st.epoch == cur_ep &&
-             now_ms >= st.last_ms && (now_ms - st.last_ms) <= 350ULL);
+             now_ms >= st.last_ms && (now_ms - st.last_ms) <= 1000ULL);
         if (!same_ctx) {
             if (!spec.is_ruler) sk_ctx_.fetch_add(1, std::memory_order_relaxed);
             release_slot(st);
@@ -1795,14 +1919,17 @@ public:
             return false;
         }
 
+        // v3.8.7: Axis-selective overscan padding so pure horizontal Timeline pans never
+        // waste +70% height rendering offscreen vertical rows, and pure vertical scrolls never
+        // waste +40% width rendering offscreen frames (2x faster overscan rebuilds!).
         const int32_t dsx = sx - st.last_sx;
         const int32_t dsy = spec.allow_y ? (sy - st.last_sy) : 0;
-        const int32_t want_l = (dsx < 0) ? 1024 : 512;
-        const int32_t pad_l  = std::min<int32_t>(want_l, std::max<int32_t>(0, sx + 128));
-        const int32_t pad_r  = (dsx > 0) ? 1024 : 512;
-        const int32_t want_t = (dsy < 0) ? 256 : 128;
-        const int32_t pad_t  = spec.allow_y ? std::min<int32_t>(want_t, std::max<int32_t>(0, sy)) : 0;
-        const int32_t pad_b  = spec.allow_y ? ((dsy > 0) ? 256 : 128) : 0;
+        const int32_t want_l = (dsx != 0) ? ((dsx < 0) ? 1024 : 256) : 0;
+        const int32_t pad_l  = std::min<int32_t>(want_l, std::max<int32_t>(0, sx));
+        const int32_t pad_r  = (dsx != 0) ? ((dsx > 0) ? 1024 : 256) : 0;
+        const int32_t want_t = (spec.allow_y && dsy != 0) ? ((dsy < 0) ? 256 : 64) : 0;
+        const int32_t pad_t  = (spec.allow_y && dsy != 0) ? std::min<int32_t>(want_t, std::max<int32_t>(0, sy)) : 0;
+        const int32_t pad_b  = (spec.allow_y && dsy != 0) ? ((dsy > 0) ? 256 : 64) : 0;
         const int32_t ov_w = W + pad_l + pad_r;
         const int32_t ov_h = H + pad_t + pad_b;
         if (ov_w > 8192 || ov_h > 4096 || (pad_l == 0 && pad_r == 0 && pad_t == 0 && pad_b == 0)) {
@@ -2066,6 +2193,12 @@ static std::atomic<uint64_t> g_ab_nonpb_intervals[2]{};
 static std::atomic<uint64_t> g_ab_nonpb_us_sum[2]{};
 static std::atomic<uint64_t> g_ab_prev_end_qpc{0};
 static std::atomic<int32_t>  g_ab_prev_live{-1};
+// v3.8.6: Apples-to-apples size-bucketed A/B telemetry (eliminates Simpson's Paradox!)
+// Bucket 0 = small brush (<262k px), 1 = med (262k..1.5M px), 2 = full viewport (>=1.5M px)
+static std::atomic<uint64_t> g_ab_bkt_cnt[2][3]{};
+static std::atomic<uint64_t> g_ab_bkt_rend_us[2][3]{};
+static std::atomic<uint64_t> g_ab_bkt_blit_us[2][3]{};
+static std::atomic<int32_t>  g_last_canvas_vp_rc[4]{};
 // v3.7.34: Engine 69 (120+ FPS Viewport Paint Pacer) + FPS percentile ring + blit size split + non-playback PWTimer buckets
 static std::atomic<uint32_t> g_canvas_blit_tid{0};
 static std::atomic<bool>     g_pacer_dirty_pending{false};
@@ -2319,11 +2452,13 @@ struct RenderFrameAcc {
     uint32_t dyncast_calls   = 0;
     uint64_t inv_pt_ticks    = 0;
     uint32_t inv_pt_calls    = 0;
-    void begin(uint64_t now_q, uint64_t ch, uint64_t cm) noexcept {
+    void begin(uint64_t now_q, uint64_t ch, uint64_t cm, bool skip_cyc = false) noexcept {
         *this = RenderFrameAcc{};
         active          = true;
         entry_qpc       = now_q;
-        QueryThreadCycleTime(GetCurrentThread(), &entry_cyc);
+        if (!skip_cyc) {
+            QueryThreadCycleTime(GetCurrentThread(), &entry_cyc);
+        }
         start_comp_hits = ch;
         start_comp_miss = cm;
     }
@@ -2490,6 +2625,16 @@ static IndirectHookPool*          g_hot_pool         = &g_hot_pool_storage;
 #define g_file_history   (*g_p_file_history)
 #define g_features_panel (*g_p_features_panel)
 
+static inline CommandBarGroupsConfig current_cmdbar_groups_cfg() noexcept {
+    CommandBarGroupsConfig c{};
+    c.enabled             = g_cfg.enabled && g_cfg_ext.exp_command_bar_groups && g_live_enabled.load(std::memory_order_relaxed);
+    c.pill_pos            = g_cfg_ext.cmdbar_group_pill_pos;
+    c.next_hotkey         = g_cfg_ext.cmdbar_group_next_hotkey;
+    c.menu_hotkey         = g_cfg_ext.cmdbar_group_menu_hotkey;
+    c.tool_sounds_enabled = g_cfg_ext.tool_sounds_enabled;
+    return c;
+}
+
 static void fg_timer_set(bool want_active) noexcept {
     const bool prev = g_fg_1ms_timer_active.exchange(want_active, std::memory_order_acq_rel);
     if (!prev && want_active) {
@@ -2546,13 +2691,15 @@ static Render3DLayerTileCache    g_render3d_cache;
 static thread_local int32_t      t_in_composite_or_3d = 0;
 static thread_local int32_t      t_in_canvas_viewport_op = 0;
 static thread_local int32_t      t_in_pure_ui_overlay_op = 0;
+static std::atomic<int32_t>      g_in_canvas_viewport_op_active{0};
+static std::atomic<int32_t>      g_in_pure_ui_overlay_op_active{0};
 struct ScopedCanvasViewportOp {
-    ScopedCanvasViewportOp() noexcept  { ++t_in_canvas_viewport_op; }
-    ~ScopedCanvasViewportOp() noexcept { --t_in_canvas_viewport_op; }
+    ScopedCanvasViewportOp() noexcept  { ++t_in_canvas_viewport_op; g_in_canvas_viewport_op_active.fetch_add(1, std::memory_order_relaxed); }
+    ~ScopedCanvasViewportOp() noexcept { g_in_canvas_viewport_op_active.fetch_sub(1, std::memory_order_relaxed); --t_in_canvas_viewport_op; }
 };
 struct ScopedPureUiOverlayOp {
-    ScopedPureUiOverlayOp() noexcept  { ++t_in_canvas_viewport_op; ++t_in_pure_ui_overlay_op; }
-    ~ScopedPureUiOverlayOp() noexcept { --t_in_pure_ui_overlay_op; --t_in_canvas_viewport_op; }
+    ScopedPureUiOverlayOp() noexcept  { ++t_in_canvas_viewport_op; ++t_in_pure_ui_overlay_op; g_in_canvas_viewport_op_active.fetch_add(1, std::memory_order_relaxed); g_in_pure_ui_overlay_op_active.fetch_add(1, std::memory_order_relaxed); }
+    ~ScopedPureUiOverlayOp() noexcept { g_in_pure_ui_overlay_op_active.fetch_sub(1, std::memory_order_relaxed); g_in_canvas_viewport_op_active.fetch_sub(1, std::memory_order_relaxed); --t_in_pure_ui_overlay_op; --t_in_canvas_viewport_op; }
 };
 static ExternalChunkIndexCache   g_extchunk_cache;
 static OffscreenScanTurbo        g_offscreen_scan;
@@ -2596,14 +2743,97 @@ static TileSlabSwapIoFn          g_orig_tile_slab_swap_out    = nullptr;
 static CspMemPressureMonitor     g_mem_pressure;
 static CoalescedSwapIoEngine     g_swap_io_coalesce;
 using RenderPreCacheFrameFn    = void(__fastcall*)(void* sp_canvas_view, double frame);
+using ClearPreCacheFn          = void(__fastcall*)(void* renderer);
+using LoadPreCachedFrameFn     = void(__fastcall*)(void* renderer, int32_t* out_loaded, int32_t frame_int);
+using PlayMgrStartFn           = int32_t(__fastcall*)(void* mgr, void* a2, void* a3, void* a4, void* a5);
+using PlayStartCmdFn           = int32_t(__fastcall*)(void* mgr, void* play_settings, int32_t clear_precache);
 static RenderPreCacheFrameFn     g_orig_render_precache_frame = nullptr;
+static ClearPreCacheFn           g_orig_clear_precache        = nullptr;
+static LoadPreCachedFrameFn      g_orig_load_precached_frame  = nullptr;
+static PlayMgrStartFn            g_orig_play_mgr_start        = nullptr;
+static PlayMgrStopFn             g_orig_play_mgr_stop         = nullptr;
+static PlayStartCmdFn            g_orig_play_start_cmd        = nullptr;
 static std::atomic<int32_t>      g_in_playback_prerender{0};
 static std::atomic<uint64_t>     g_prerender_frames{0};
 static std::atomic<uint64_t>     g_prerender_tile_hits{0};
 static std::atomic<uint64_t>     g_prerender_tile_misses{0};
 static std::atomic<uint64_t>     g_undo_pure_raster_edits{0};
 static std::atomic<uint64_t>     g_undo_full_epoch_bumps{0};
+static std::atomic<uint64_t>     g_undo_batch_raster_hits{0};
 static thread_local int32_t      t_in_raster_commit_depth = 0;
+
+// Bounded ring-set of known pure-raster PWDoCommand* pointers recorded by PWUndoModel::NotifySingle
+// so PWUndoModel::NotifyBatch (Ctrl+Z / Ctrl+Y) preserves Render Preview tile cache across pure-raster
+// undos/redos while bumping full epochs for any unknown or structural/3D/layer command!
+class PureRasterUndoSet {
+public:
+    static constexpr size_t kCap = 1024;
+    void record(void* action_ptr) noexcept {
+        if (!action_ptr) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        ring_[head_ % kCap] = action_ptr;
+        ++head_;
+        if (count_ < kCap) ++count_;
+    }
+    void clear() noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        head_  = 0;
+        count_ = 0;
+    }
+    bool contains(void* action_ptr) const noexcept {
+        if (!action_ptr) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0; i < count_; ++i) {
+            if (ring_[i] == action_ptr) return true;
+        }
+        return false;
+    }
+private:
+    mutable std::mutex mu_;
+    void*  ring_[kCap]{};
+    size_t head_  = 0;
+    size_t count_ = 0;
+};
+static PureRasterUndoSet g_pure_raster_undo_set;
+
+// Playback-start QPC latency profiler & zero-copy pre-cache telemetry
+struct PlayStartLatencyStats {
+    std::atomic<uint64_t> starts{0};
+    std::atomic<uint64_t> last_total_us{0};
+    std::atomic<uint64_t> last_preloop_us{0};
+    std::atomic<uint64_t> last_loop_us{0};
+    std::atomic<uint64_t> last_postloop_us{0};
+    std::atomic<uint64_t> last_ctrl_start_us{0};
+    std::atomic<uint64_t> last_to_first_emit_us{0};
+    std::atomic<uint64_t> last_frames{0};
+    std::atomic<uint64_t> last_zc_skips{0};
+    std::atomic<uint64_t> last_load_hits{0};
+    std::atomic<uint64_t> last_load_misses{0};
+    std::atomic<uint64_t> total_zc_skips{0};
+    std::atomic<uint64_t> total_load_hits{0};
+    std::atomic<uint64_t> total_load_misses{0};
+    std::atomic<uint64_t> total_clear_calls{0};
+    std::atomic<uint64_t> last_clear_caller_rva{0};
+    std::atomic<uint64_t> last_clear_caller2_rva{0};
+    std::atomic<int32_t>  last_clear_flag{0};
+    std::atomic<uint64_t> pending_play_done_qpc{0};
+};
+static PlayStartLatencyStats g_play_start_stats;
+
+struct PlayStartTraceCtx {
+    bool     active            = false;
+    uint64_t t_enter           = 0;
+    uint64_t t_first_pre       = 0;
+    uint64_t t_last_pre_end    = 0;
+    uint64_t t_ctrl_enter      = 0;
+    uint64_t t_ctrl_exit       = 0;
+    uint64_t frames            = 0;
+    uint64_t zc_skips          = 0;
+    uint64_t load_hits         = 0;
+    uint64_t load_misses       = 0;
+    int32_t  clear_flag        = 0;
+};
+static thread_local PlayStartTraceCtx tl_play_start;
 
 static void enforce_mem_pressure(bool force = false) noexcept {
     if (!g_live_enabled.load(std::memory_order_relaxed)) return;
@@ -3023,14 +3253,72 @@ static bool is_csp_foreground() {
     return fg_pid == GetCurrentProcessId();
 }
 
+static HWND resolve_csp_owner_hwnd() noexcept;
+
+// Per-generation Stock Mode UI sync state (ZERO ABI impact on HotReloadHostContext!)
+static uint32_t g_stock_hidden_palettes_mask = 0u; // bit0=Studio, bit1=MyActions, bit2=History, bit3=Redo
+static bool     g_applied_ui_live_state      = true;
+static uint64_t g_applied_ui_toggle_count    = 0ULL;
+
+static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool preserve_forced_toggle_hud) noexcept {
+    g_applied_ui_live_state   = live_on;
+    g_applied_ui_toggle_count = g_stats.toggle_count.load(std::memory_order_acquire);
+
+    // 1. Keep Window -> CSP Turbo panel visible & synced with live g_cfg.enabled
+    g_features_panel.sync_from_live_cfg();
+
+    // 2. Running File History enablement tracks cfg.enabled && feature_file_history
+    g_file_history.update_config(g_cfg);
+
+    // 3. Command Bar Groups: revert to Stock/Default group + relayout x=0 + erase pill (or restore on ON)
+    g_cmdbar_groups.on_settings_changed(current_cmdbar_groups_cfg());
+
+    // 4. All native overlay controls
+    const bool eff_on = live_on && g_cfg.enabled;
+    g_temp_loop.on_settings_changed(eff_on && g_cfg_ext.feature_temp_loop);
+    g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
+    g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
+
+    if (!live_on) {
+        g_smart_fill.commit_and_clear_session(true); // invalidate=true so leak rings vanish immediately!
+        g_layer_select_popup.hide_now(g_ui_tid.load(std::memory_order_relaxed));
+        g_playback_scrub.on_stock_mode_enter(preserve_forced_toggle_hud);
+        if (g_active_gen_cb.on_cancel_smooth) g_active_gen_cb.on_cancel_smooth();
+        else g_smooth_viewport.cancel_on_ui_thread();
+
+        // Hide custom docked feature palettes (preserve visibility mask to restore on Turbo ON).
+        // Window -> CSP Turbo (g_features_panel) stays visible so the user can re-enable Turbo!
+        uint32_t mask = g_expanded_actions.hide_windows_for_stock_mode(); // bits 0..1
+        if (g_file_history.is_history_palette_visible()) {
+            mask |= 4u;
+            g_file_history.hide_history_palette();
+        }
+        if (g_redo_recovery.is_palette_visible()) {
+            mask |= 8u;
+        }
+        g_redo_recovery.hide_for_stock_mode(); // always clears Redo HUD pill too!
+        if (mask != 0u) {
+            g_stock_hidden_palettes_mask |= mask;
+        }
+    } else if (g_stock_hidden_palettes_mask != 0u) {
+        const uint32_t mask = g_stock_hidden_palettes_mask;
+        g_stock_hidden_palettes_mask = 0u;
+        HWND owner = resolve_csp_owner_hwnd();
+        g_expanded_actions.restore_windows_from_stock_mode(mask & 3u, owner);
+        if ((mask & 4u) != 0u && g_cfg.feature_file_history) {
+            g_file_history.open_history_browser(owner);
+        }
+        if ((mask & 8u) != 0u && g_cfg_ext.feature_redo_recovery) {
+            g_redo_recovery.show_native_palette(owner, &g_cfg_ext);
+        }
+    }
+}
+
 static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
     g_cfg.enabled = new_state;
     g_live_enabled.store(new_state, std::memory_order_release);
     g_stats.live_enabled.store(new_state, std::memory_order_relaxed);
-    g_stats.toggle_count.fetch_add(1, std::memory_order_relaxed);
-    if (HWND ph = g_features_panel.panel_hwnd(); ph && IsWindow(ph)) {
-        InvalidateRect(ph, nullptr, FALSE);
-    }
+    g_stats.toggle_count.fetch_add(1, std::memory_order_release);
     g_comp_cache.clear();
     g_render3d_cache.clear();
     if (g_active_gen_cb.on_clear_caches) g_active_gen_cb.on_clear_caches();
@@ -3038,10 +3326,13 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
     g_stats.comp_cache_entries.store(0, std::memory_order_relaxed);
     g_stats.render3d_cache_bytes.store(0, std::memory_order_relaxed);
     g_stats.render3d_cache_entries.store(0, std::memory_order_relaxed);
+    const DWORD cur_tid = GetCurrentThreadId();
+    const DWORD ui_tid  = g_ui_tid.load(std::memory_order_relaxed);
+    const bool on_ui_thread = (ui_tid != 0 && cur_tid == ui_tid) ||
+                              (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed));
     if (!new_state) {
-        g_smart_fill.commit_and_clear_session(false);
         if (HWND dh = g_d3d11_presenter.active_hwnd()) {
-            if (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+            if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
                 g_d3d11_presenter.shutdown(true);
             } else if (IsWindow(dh)) {
                 InvalidateRect(dh, nullptr, FALSE);
@@ -3051,10 +3342,19 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
         g_stats.slab_pool_bytes.store(0, std::memory_order_relaxed);
         playback_release_all();
         fg_timer_set(false);
+        g_fast_canvas_pool.set_brush_warm(false);
+    }
+    if (on_ui_thread) {
+        sync_all_ui_features_for_state_on_ui_thread(new_state, from_hotkey);
+    } else {
+        // Off-UI-thread toggle (e.g. Gen 0 stats_flusher_proc INI reload): wake active Gen N UI thread!
         HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
         if (mh && IsWindow(mh)) {
-            PostMessageW(mh, SmoothViewportEngine::kMsgSmoothTick, 0, 0);
+            if (!new_state) PostMessageW(mh, SmoothViewportEngine::kMsgSmoothTick, 0, 0);
+            PostMessageW(mh, WM_NULL, 0, 0);
         }
+        HWND ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
+        if (ch && IsWindow(ch)) PostMessageW(ch, WM_NULL, 0, 0);
     }
     if (from_hotkey) {
         play_turbo_sound(new_state ? TurboSoundId::Activate : TurboSoundId::Deactivate);
@@ -3459,9 +3759,17 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
                     pending_dll_mtime   = cur_dll;
                     pending_dll_seen_ms = now;
                 } else if (now - pending_dll_seen_ms >= 600ULL) {
-                    last_dll_mtime    = cur_dll;
+                    // Only stamp last_dll_mtime if staging actually succeeded or SHA already matched;
+                    // a transient sharing violation while the linker/AV holds the DLL will retry cleanly.
+                    uint64_t p_sz = 0;
+                    char p_sha[65]{};
+                    const bool same_sha = hot_reload_sec::hash_file_only(hot_reload_sec::core_src_path(), &p_sz, p_sha) &&
+                                          g_loaded_core_sha256[0] != '\0' &&
+                                          std::strcmp(p_sha, g_loaded_core_sha256) == 0;
+                    if (same_sha || stage_and_post_hot_reload(false)) {
+                        last_dll_mtime = cur_dll;
+                    }
                     pending_dll_mtime = 0;
-                    stage_and_post_hot_reload(false);
                 }
             }
         }
@@ -3826,6 +4134,10 @@ static void __fastcall detour_swap_decompress(void* self, void* dst, uint32_t ds
 // ENGINE 3 DETOURS: PWTimeLinePlayer 1ms precision timer
 // ============================================================================
 static void __fastcall detour_timeline_ctrl_start(void* ctrl, int32_t a2, int32_t a3, int32_t a4) {
+    if (tl_play_start.active && tl_play_start.t_ctrl_enter == 0ULL) {
+        LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+        tl_play_start.t_ctrl_enter = static_cast<uint64_t>(q.QuadPart);
+    }
     timeline_3d_state().touch_frame_activity();
     if (ctrl) {
         g_playback_scrub.on_controller_start(ctrl, a2, a3, a4);
@@ -3834,12 +4146,94 @@ static void __fastcall detour_timeline_ctrl_start(void* ctrl, int32_t a2, int32_
         }
     }
     g_orig_timeline_ctrl_start(ctrl, a2, a3, a4);
+    if (tl_play_start.active) {
+        LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+        tl_play_start.t_ctrl_exit = static_cast<uint64_t>(q.QuadPart);
+    }
     if (ctrl) {
         g_playback_scrub.on_controller_start(ctrl, a2, a3, a4);
         if (void* tl = g_playback_scrub.get_active_timeline()) {
             timeline_3d_state().set_active_timeline(tl);
         }
     }
+}
+
+static int32_t __fastcall detour_play_mgr_start(void* mgr, void* a2, void* a3, void* a4, void* a5) {
+    g_playback_scrub.on_play_mgr_start(mgr);
+    return g_orig_play_mgr_start(mgr, a2, a3, a4, a5);
+}
+
+static int32_t __fastcall detour_play_mgr_stop(void* mgr) {
+    g_playback_scrub.on_play_mgr_stop(mgr);
+    // Safety net: if StopMgr was invoked while [mgr + 0x78] == nullptr yet PWTimeLinePlayer is still
+    // playing, stop the player cleanly so clicking Stop NEVER silently no-ops!
+    g_playback_scrub.recover_desynced_player_on_stop_mgr(mgr);
+    return g_orig_play_mgr_stop(mgr);
+}
+
+static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, int32_t clear_precache) {
+    g_playback_scrub.on_play_mgr_start(mgr);
+    const PlayStartTraceCtx prev = tl_play_start;
+    tl_play_start = PlayStartTraceCtx{};
+    tl_play_start.active     = true;
+    tl_play_start.clear_flag = clear_precache;
+    LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
+    tl_play_start.t_enter = static_cast<uint64_t>(q0.QuadPart);
+
+    const int32_t ret = g_orig_play_start_cmd(mgr, play_settings, clear_precache);
+
+    LARGE_INTEGER q1{}; QueryPerformanceCounter(&q1);
+    const uint64_t t_end = static_cast<uint64_t>(q1.QuadPart);
+    const uint64_t tot_us = (t_end > tl_play_start.t_enter) ? rb_qpc_to_us(t_end - tl_play_start.t_enter) : 0ULL;
+    const uint64_t pre_us = (tl_play_start.t_first_pre > tl_play_start.t_enter)
+        ? rb_qpc_to_us(tl_play_start.t_first_pre - tl_play_start.t_enter) : 0ULL;
+    const uint64_t lp_us  = (tl_play_start.t_last_pre_end > tl_play_start.t_first_pre && tl_play_start.t_first_pre > 0ULL)
+        ? rb_qpc_to_us(tl_play_start.t_last_pre_end - tl_play_start.t_first_pre) : 0ULL;
+    const uint64_t post_ref = (tl_play_start.t_last_pre_end > 0ULL) ? tl_play_start.t_last_pre_end : tl_play_start.t_enter;
+    const uint64_t post_us = (tl_play_start.t_ctrl_enter > post_ref)
+        ? rb_qpc_to_us(tl_play_start.t_ctrl_enter - post_ref) : 0ULL;
+    const uint64_t ctrl_us = (tl_play_start.t_ctrl_exit > tl_play_start.t_ctrl_enter && tl_play_start.t_ctrl_enter > 0ULL)
+        ? rb_qpc_to_us(tl_play_start.t_ctrl_exit - tl_play_start.t_ctrl_enter) : 0ULL;
+
+    g_play_start_stats.starts.fetch_add(1, std::memory_order_relaxed);
+    g_play_start_stats.last_total_us.store(tot_us, std::memory_order_relaxed);
+    g_play_start_stats.last_preloop_us.store(pre_us, std::memory_order_relaxed);
+    g_play_start_stats.last_loop_us.store(lp_us, std::memory_order_relaxed);
+    g_play_start_stats.last_postloop_us.store(post_us, std::memory_order_relaxed);
+    g_play_start_stats.last_ctrl_start_us.store(ctrl_us, std::memory_order_relaxed);
+    g_play_start_stats.last_frames.store(tl_play_start.frames, std::memory_order_relaxed);
+    g_play_start_stats.last_zc_skips.store(tl_play_start.zc_skips, std::memory_order_relaxed);
+    g_play_start_stats.last_load_hits.store(tl_play_start.load_hits, std::memory_order_relaxed);
+    g_play_start_stats.last_load_misses.store(tl_play_start.load_misses, std::memory_order_relaxed);
+    g_play_start_stats.last_clear_flag.store(clear_precache, std::memory_order_relaxed);
+    if (ret != 0) {
+        g_play_start_stats.pending_play_done_qpc.store(t_end, std::memory_order_release);
+    }
+
+    static std::atomic<int> s_ps_logs{0};
+    if (s_ps_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+        FILE* df = nullptr;
+        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+            std::fprintf(df,
+                "[PLAY-START] ret=%d clr=%d total=%.2fms (pre=%.2f loop=%.2f post=%.2f ctrl=%.2f) frames=%llu zc_skip=%llu hit=%llu miss=%llu clears=%llu(rva=0x%llX/0x%llX)\n",
+                ret, clear_precache,
+                static_cast<double>(tot_us) / 1000.0,
+                static_cast<double>(pre_us) / 1000.0,
+                static_cast<double>(lp_us) / 1000.0,
+                static_cast<double>(post_us) / 1000.0,
+                static_cast<double>(ctrl_us) / 1000.0,
+                static_cast<unsigned long long>(tl_play_start.frames),
+                static_cast<unsigned long long>(tl_play_start.zc_skips),
+                static_cast<unsigned long long>(tl_play_start.load_hits),
+                static_cast<unsigned long long>(tl_play_start.load_misses),
+                static_cast<unsigned long long>(g_play_start_stats.total_clear_calls.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.last_clear_caller_rva.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.last_clear_caller2_rva.load(std::memory_order_relaxed)));
+            std::fclose(df);
+        }
+    }
+    tl_play_start = prev;
+    return ret;
 }
 
 static void __fastcall detour_timeline_player_tick(void* player) {
@@ -3907,6 +4301,10 @@ static inline void ensure_tl_scroll_cache_helpers() noexcept {
 }
 
 static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
+    // v3.8.7: Mark Timeline UI offscreen drawing as pure UI so TileEntry::UnlockWrite
+    // (including worker threads in copy_rect_simple_mt) NEVER falsely trips
+    // is_active_brush_stroke(150ms), g_gpu_canvas_write_dirty, or RunningFileHistory!
+    ScopedPureUiOverlayOp ui_op;
     if (track_view && gc &&
         g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_timeline_ui_turbo &&
@@ -3930,6 +4328,7 @@ static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
 }
 
 static void __fastcall detour_tl_ruler_draw(void* ruler_view, void* gc) {
+    ScopedPureUiOverlayOp ui_op;
     bool handled = false;
     if (ruler_view && gc &&
         g_live_enabled.load(std::memory_order_relaxed) &&
@@ -3960,6 +4359,7 @@ static void __fastcall detour_tl_ruler_draw(void* ruler_view, void* gc) {
 }
 
 static void __fastcall detour_tl_layout_draw(void* layout_view, void* gc) {
+    ScopedPureUiOverlayOp ui_op;
     g_orig_tl_layout_draw(layout_view, gc);
     if (layout_view && g_live_enabled.load(std::memory_order_relaxed)) {
         g_temp_loop.on_layout_draw(layout_view, g_cfg, g_cfg_ext);
@@ -3993,9 +4393,21 @@ static void __fastcall detour_timeline_stop_thread(void* self) {
 }
 
 static void __fastcall detour_timeline_emit_frame(void* player, double frame, int32_t stop_first) {
+    if (stop_first == 0) {
+        const uint64_t pending_qpc = g_play_start_stats.pending_play_done_qpc.exchange(0ULL, std::memory_order_acq_rel);
+        if (pending_qpc != 0ULL) {
+            LARGE_INTEGER qe{}; QueryPerformanceCounter(&qe);
+            const uint64_t cur_qpc = static_cast<uint64_t>(qe.QuadPart);
+            if (cur_qpc > pending_qpc) {
+                g_play_start_stats.last_to_first_emit_us.store(rb_qpc_to_us(cur_qpc - pending_qpc), std::memory_order_relaxed);
+            }
+        }
+    }
     if (player) {
         const uint32_t off_tl = g_csp_structs.tl_player_timeline;
-        g_playback_scrub.on_player_start(player);
+        if (stop_first == 0) {
+            g_playback_scrub.on_player_start(player);
+        }
         void* tl = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(player) + off_tl);
         if (tl) timeline_3d_state().set_active_timeline(tl);
         if (stop_first != 0) {
@@ -4252,15 +4664,19 @@ static void __fastcall detour_show_window_inner(void* pw_win, int32_t visible) {
         }
         g_win_pt_cache.invalidate();
     g_temp_loop.invalidate_screen_rect();
+        g_cmdbar_groups.invalidate_screen_rect();
+        g_brush_size_lock.invalidate_screen_rect();
         notify_csp_cursor_changed();
         if (g_cfg.enable_stats) g_stats.show_window_called.fetch_add(1, std::memory_order_relaxed);
     }
     g_orig_show_window(pw_win, visible);
     if (visible != 0) {
         g_features_panel.sync_if_native_ready();
-        g_expanded_actions.sync_if_native_ready();
-        g_file_history.sync_if_native_ready();
-        g_redo_recovery.sync_if_native_ready();
+        if (g_live_enabled.load(std::memory_order_relaxed)) {
+            g_expanded_actions.sync_if_native_ready();
+            g_file_history.sync_if_native_ready();
+            g_redo_recovery.sync_if_native_ready();
+        }
     }
 }
 
@@ -4271,30 +4687,73 @@ static void* __fastcall detour_window_from_point(const int32_t* pt) {
     return g_orig_win_from_pt(pt);
 }
 
+// Shared overlay cursor override helper for BOTH Engine 12b (SetClassLongPtrW) and Engine 12c (SetCursor).
+// Zero-syscall fast path during active brush strokes or when cursor is outside all overlay screen bounds!
+static HCURSOR resolve_overlay_desired_cursor(HWND hwnd) noexcept {
+    if (!g_live_enabled.load(std::memory_order_relaxed) || !g_cfg.enabled) return nullptr;
+    if (!g_temp_loop.is_dragging() && !g_vertical_panel_dock.is_dragging_divider() &&
+        timeline_3d_state().is_brush_down_active()) {
+        return nullptr;
+    }
+    const bool en_tl  = g_cfg_ext.feature_temp_loop != 0;
+    const bool en_cb  = g_cfg_ext.exp_command_bar_groups != 0;
+    const bool en_bsl = g_cfg_ext.exp_brush_size_lock != 0;
+    const bool en_vp  = g_cfg_ext.exp_vertical_panel_dock != 0;
+    if (!en_tl && !en_cb && !en_bsl && !en_vp) return nullptr;
+
+    if (en_tl && g_temp_loop.is_dragging()) {
+        if (HCURSOR ovr = g_temp_loop.desired_cursor_for_hwnd(hwnd, nullptr)) return ovr;
+    }
+    if (en_vp && g_vertical_panel_dock.is_dragging_divider()) {
+        if (HCURSOR ovr = g_vertical_panel_dock.desired_cursor_for_hwnd(hwnd, nullptr)) return ovr;
+    }
+
+    POINT spt{};
+    if (!GetCursorPos(&spt)) return nullptr;
+
+    if (en_tl) {
+        if (HCURSOR ovr = g_temp_loop.desired_cursor_for_hwnd(hwnd, &spt)) return ovr;
+    }
+    if (en_cb) {
+        if (HCURSOR ovr = g_cmdbar_groups.desired_cursor_for_hwnd(hwnd, &spt)) return ovr;
+    }
+    if (en_bsl) {
+        if (HCURSOR ovr = g_brush_size_lock.desired_cursor_for_hwnd(hwnd, &spt)) return ovr;
+    }
+    if (en_vp) {
+        if (HCURSOR ovr = g_vertical_panel_dock.desired_cursor_for_hwnd(hwnd, &spt)) return ovr;
+    }
+    return nullptr;
+}
+
 // Engine 12b: Redundant SetClassLongPtrW(hwnd, GCLP_HCURSOR, hCursor) Syscall Guard
 // Eliminates ~9.7% UI thread time spent in win32u!NtUserSetClassLongPtr during playback/hover!
 static ULONG_PTR WINAPI iat_SetClassLongPtrW(HWND hwnd, int nIndex, LONG_PTR dwNewLong) {
     if (nIndex == GCLP_HCURSOR && hwnd &&
         g_live_enabled.load(std::memory_order_relaxed)) {
-        // Feature 10: prevent CSP's WM_MOUSEMOVE/WM_SETCURSOR from resetting cursor back to IDC_ARROW
-        // while hovering or dragging Temporary Timeline Loop handles!
-        if (HCURSOR ovr = g_temp_loop.desired_cursor_for_hwnd(hwnd)) {
+        if (HCURSOR ovr = resolve_overlay_desired_cursor(hwnd)) {
             dwNewLong = reinterpret_cast<LONG_PTR>(ovr);
         }
         if (g_cfg.accel_win32_ui_guards) {
-            static thread_local HWND      t_last_hwnd = nullptr;
-            static thread_local LONG_PTR  t_last_val  = 0;
-            static thread_local uint64_t  t_last_ms   = 0;
-            const uint64_t now = GetTickCount64();
-            if (hwnd == t_last_hwnd && dwNewLong == t_last_val && (now - t_last_ms) < 1000ULL) {
+            static thread_local HWND      t_last_hwnd  = nullptr;
+            static thread_local LONG_PTR  t_last_val   = 0;
+            static thread_local uint64_t  t_last_epoch = 0;
+            static thread_local uint64_t  t_last_ms    = 0;
+            const uint64_t epoch = g_csp_cursor_epoch.load(std::memory_order_relaxed);
+            const uint64_t now   = GetTickCount64();
+            if (hwnd == t_last_hwnd && dwNewLong == t_last_val &&
+                epoch == t_last_epoch && (now - t_last_ms) < 1000ULL) {
                 if (g_cfg.enable_stats) g_stats.cursor_class_skipped.fetch_add(1, std::memory_order_relaxed);
                 return static_cast<ULONG_PTR>(t_last_val);
             }
             const ULONG_PTR prev = g_orig_SetClassLongPtrW(hwnd, nIndex, dwNewLong);
-            notify_csp_cursor_changed();
-            t_last_hwnd = hwnd;
-            t_last_val  = dwNewLong;
-            t_last_ms   = now;
+            if (dwNewLong != t_last_val || hwnd != t_last_hwnd) {
+                notify_csp_cursor_changed();
+            }
+            t_last_hwnd  = hwnd;
+            t_last_val   = dwNewLong;
+            t_last_epoch = g_csp_cursor_epoch.load(std::memory_order_relaxed);
+            t_last_ms    = now;
             if (g_cfg.enable_stats) g_stats.cursor_class_called.fetch_add(1, std::memory_order_relaxed);
             return prev;
         }
@@ -4307,28 +4766,37 @@ static ULONG_PTR WINAPI iat_SetClassLongPtrW(HWND hwnd, int nIndex, LONG_PTR dwN
 // Engine 12c (v3.7.2): Redundant USER32!SetCursor Syscall Guard (live-measured 12.1% of UI wait samples!)
 // NEVER caches nullptr (CSP uses SetCursor(nullptr) to hide the cursor cleanly).
 static HCURSOR WINAPI iat_SetCursor(HCURSOR hCursor) {
-    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_win32_ui_guards) {
-        static thread_local HCURSOR  t_last_cur   = nullptr;
-        static thread_local uint64_t t_last_epoch = 0;
-        static thread_local uint64_t t_last_ms    = 0;
-        const uint64_t epoch = g_csp_cursor_epoch.load(std::memory_order_relaxed);
-        const uint64_t now   = GetTickCount64();
-        if (hCursor != nullptr &&
-            hCursor == t_last_cur &&
-            epoch == t_last_epoch &&
-            (now - t_last_ms) < 250ULL) {
-            if (g_cfg.enable_stats) g_stats.cursor_class_skipped.fetch_add(1, std::memory_order_relaxed);
-            return t_last_cur;
+    if (g_live_enabled.load(std::memory_order_relaxed)) {
+        // Override CSP's SetCursor(orig_hCur) that executes 2 instructions after SetClassLongPtrW!
+        // Never override nullptr (CSP hides cursor intentionally with SetCursor(nullptr)).
+        if (hCursor != nullptr) {
+            if (HCURSOR ovr = resolve_overlay_desired_cursor(nullptr)) {
+                hCursor = ovr;
+            }
         }
-        const HCURSOR prev = g_orig_SetCursor(hCursor);
-        if (hCursor != t_last_cur) {
-            notify_csp_cursor_changed();
+        if (g_cfg.accel_win32_ui_guards) {
+            static thread_local HCURSOR  t_last_cur   = nullptr;
+            static thread_local uint64_t t_last_epoch = 0;
+            static thread_local uint64_t t_last_ms    = 0;
+            const uint64_t epoch = g_csp_cursor_epoch.load(std::memory_order_relaxed);
+            const uint64_t now   = GetTickCount64();
+            if (hCursor != nullptr &&
+                hCursor == t_last_cur &&
+                epoch == t_last_epoch &&
+                (now - t_last_ms) < 250ULL) {
+                if (g_cfg.enable_stats) g_stats.cursor_class_skipped.fetch_add(1, std::memory_order_relaxed);
+                return t_last_cur;
+            }
+            const HCURSOR prev = g_orig_SetCursor(hCursor);
+            if (hCursor != t_last_cur) {
+                notify_csp_cursor_changed();
+            }
+            t_last_cur   = hCursor;
+            t_last_epoch = g_csp_cursor_epoch.load(std::memory_order_relaxed);
+            t_last_ms    = now;
+            if (g_cfg.enable_stats) g_stats.cursor_class_called.fetch_add(1, std::memory_order_relaxed);
+            return prev;
         }
-        t_last_cur   = hCursor;
-        t_last_epoch = g_csp_cursor_epoch.load(std::memory_order_relaxed);
-        t_last_ms    = now;
-        if (g_cfg.enable_stats) g_stats.cursor_class_called.fetch_add(1, std::memory_order_relaxed);
-        return prev;
     }
     const HCURSOR prev = g_orig_SetCursor(hCursor);
     notify_csp_cursor_changed();
@@ -4418,8 +4886,27 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
             const uint32_t interactive_cap = (phys > 2u) ? (phys - 1u) : phys;
             if (eff_threads > interactive_cap) eff_threads = interactive_cap;
         }
-        const bool did_parallel = g_fast_canvas_pool.dispatch(
-            count, invoke, payload, eff_threads);
+        bool did_parallel = false;
+        if (t_in_composite_or_3d > 0 || t_in_pure_ui_overlay_op > 0) {
+            struct ScopedParallelCtx {
+                ParallelForInvokeFn orig_invoke;
+                void*               orig_payload;
+                bool                in_comp;
+                bool                in_ov;
+            };
+            ScopedParallelCtx pctx{ invoke, payload, t_in_composite_or_3d > 0, t_in_pure_ui_overlay_op > 0 };
+            auto wrapped_invoke = [](void* p, int32_t idx) {
+                auto* ctx = reinterpret_cast<ScopedParallelCtx*>(p);
+                if (ctx->in_comp) ++t_in_composite_or_3d;
+                if (ctx->in_ov)   ++t_in_pure_ui_overlay_op;
+                ctx->orig_invoke(ctx->orig_payload, idx);
+                if (ctx->in_ov)   --t_in_pure_ui_overlay_op;
+                if (ctx->in_comp) --t_in_composite_or_3d;
+            };
+            did_parallel = g_fast_canvas_pool.dispatch(count, wrapped_invoke, &pctx, eff_threads);
+        } else {
+            did_parallel = g_fast_canvas_pool.dispatch(count, invoke, payload, eff_threads);
+        }
         if (g_cfg.enable_stats) {
             g_stats.parallel_for_calls.fetch_add(1, std::memory_order_relaxed);
             g_stats.parallel_for_items.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
@@ -4438,10 +4925,134 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
 // ============================================================================
 static thread_local bool t_ren_b8_bc_zero = false;
 
+static bool try_zero_copy_precache_hit_seh(void* renderer, int32_t frame_int) noexcept {
+    if (!renderer) return false;
+    using GetLevelFn = BoostSharedPtr*(__fastcall*)(void* mip_chain, BoostSharedPtr* out_sp, int32_t level);
+    static GetLevelFn fn_get_level = nullptr;
+    if (!fn_get_level) {
+        fn_get_level = g_sym_table.helper_fn<GetLevelFn>("CanvasMipChain::GetLevel");
+    }
+    if (!fn_get_level) return false;
+    bool hit = false;
+    BoostSharedPtr sp_dst{ nullptr, nullptr };
+    __try {
+        const auto* r = reinterpret_cast<const uint8_t*>(renderer);
+        // Verified in CanvasViewRenderer::LoadPreCachedFrame (0x142508870):
+        //   +0x13CC = precache_enabled, +0x13F0 = has_cached_mip, +0x13F4 = cached_mip, +0x90 = cur_mip
+        if (*reinterpret_cast<const int32_t*>(r + 0x13CC) == 0) return false;
+        const int32_t cur_mip = *reinterpret_cast<const int32_t*>(r + 0x90);
+        if (*reinterpret_cast<const uint8_t*>(r + 0x13F0) != 0u &&
+            *reinterpret_cast<const int32_t*>(r + 0x13F4) != cur_mip) {
+            return false; // Let orig clear stale mip-level pre-cache map
+        }
+        const auto* head = *reinterpret_cast<const uint8_t* const*>(r + 0x13E0);
+        if (!head) return false;
+        const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(head + 0x08);
+        const uint8_t* cand = head;
+        int guard = 0;
+        while (node && *(node + 0x19) == 0u && guard < 64) {
+            ++guard;
+            if (*reinterpret_cast<const int32_t*>(node + 0x20) < frame_int) {
+                node = *reinterpret_cast<const uint8_t* const*>(node + 0x10);
+            } else {
+                cand = node;
+                node = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+            }
+        }
+        if (!cand || cand == head || *(cand + 0x19) != 0u ||
+            frame_int < *reinterpret_cast<const int32_t*>(cand + 0x20)) {
+            return false;
+        }
+        const auto* cached_off = *reinterpret_cast<const uint8_t* const*>(cand + 0x28);
+        if (!cached_off) return false;
+
+        void* mip_chain = (*reinterpret_cast<const int32_t*>(r + 0x132C) != 0)
+            ? *reinterpret_cast<void* const*>(r + 0x38)
+            : *reinterpret_cast<void* const*>(r + 0x28);
+        if (!mip_chain) return false;
+        fn_get_level(mip_chain, &sp_dst, cur_mip);
+        if (sp_dst.ptr) {
+            const auto* dst_off = reinterpret_cast<const uint8_t*>(sp_dst.ptr);
+            const int32_t cw = *reinterpret_cast<const int32_t*>(cached_off + 0x60);
+            const int32_t ch = *reinterpret_cast<const int32_t*>(cached_off + 0x64);
+            const int32_t dw = *reinterpret_cast<const int32_t*>(dst_off + 0x60);
+            const int32_t dh = *reinterpret_cast<const int32_t*>(dst_off + 0x64);
+            if (cw > 0 && ch > 0 && cw == dw && ch == dh) {
+                hit = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hit = false;
+    }
+    if (sp_dst.ctrl) {
+        release_boost_sp_ctrl_exact(sp_dst.ctrl);
+    }
+    return hit;
+}
+
+static void __fastcall detour_clear_precache(void* renderer) {
+    g_play_start_stats.total_clear_calls.fetch_add(1, std::memory_order_relaxed);
+    void* frames[3]{};
+    const USHORT n = RtlCaptureStackBackTrace(1, 3, frames, nullptr);
+    const uint64_t base = g_exe_base;
+    if (base != 0ULL) {
+        if (n >= 1 && reinterpret_cast<uintptr_t>(frames[0]) > base) {
+            g_play_start_stats.last_clear_caller_rva.store(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(frames[0]) - base),
+                std::memory_order_relaxed);
+        }
+        if (n >= 2 && reinterpret_cast<uintptr_t>(frames[1]) > base) {
+            g_play_start_stats.last_clear_caller2_rva.store(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(frames[1]) - base),
+                std::memory_order_relaxed);
+        }
+    }
+    g_orig_clear_precache(renderer);
+}
+
+static void __fastcall detour_load_precached_frame(void* renderer, int32_t* out_loaded, int32_t frame_int) {
+    // Zero-copy pre-cache hit skip during PlayStartCmd's pre-render loop:
+    // Renderer::RenderPreCacheFrame (0x14250ACF0) returns immediately when *out_loaded != 0 without
+    // reading dst_off, so copying all 48 CoW tiles into dst_off on every cached frame is wasted work!
+    if (out_loaded &&
+        g_in_playback_prerender.load(std::memory_order_relaxed) > 0 &&
+        g_live_enabled.load(std::memory_order_relaxed) &&
+        g_cfg.accel_composite_cache &&
+        try_zero_copy_precache_hit_seh(renderer, frame_int)) {
+        *out_loaded = 1;
+        g_play_start_stats.total_zc_skips.fetch_add(1, std::memory_order_relaxed);
+        if (tl_play_start.active) ++tl_play_start.zc_skips;
+        return;
+    }
+    g_orig_load_precached_frame(renderer, out_loaded, frame_int);
+    if (g_in_playback_prerender.load(std::memory_order_relaxed) > 0 && out_loaded) {
+        if (*out_loaded != 0) {
+            g_play_start_stats.total_load_hits.fetch_add(1, std::memory_order_relaxed);
+            if (tl_play_start.active) ++tl_play_start.load_hits;
+        } else {
+            g_play_start_stats.total_load_misses.fetch_add(1, std::memory_order_relaxed);
+            if (tl_play_start.active) ++tl_play_start.load_misses;
+        }
+    }
+}
+
 static void __fastcall detour_render_precache_frame(void* sp_canvas_view, double frame) {
+    if (tl_play_start.active) {
+        ++tl_play_start.frames;
+        if (tl_play_start.t_first_pre == 0ULL) {
+            LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+            tl_play_start.t_first_pre = static_cast<uint64_t>(q.QuadPart);
+        }
+    }
     struct ScopedPreRender {
-        ScopedPreRender() noexcept { g_in_playback_prerender.fetch_add(1, std::memory_order_acq_rel); }
-        ~ScopedPreRender() noexcept { g_in_playback_prerender.fetch_sub(1, std::memory_order_release); }
+        ScopedPreRender() noexcept {
+            g_in_playback_prerender.fetch_add(1, std::memory_order_acq_rel);
+            ++t_in_composite_or_3d;
+        }
+        ~ScopedPreRender() noexcept {
+            --t_in_composite_or_3d;
+            g_in_playback_prerender.fetch_sub(1, std::memory_order_release);
+        }
     } guard;
     g_prerender_frames.fetch_add(1, std::memory_order_relaxed);
     if (std::isfinite(frame)) {
@@ -4450,6 +5061,10 @@ static void __fastcall detour_render_precache_frame(void* sp_canvas_view, double
     }
     enforce_mem_pressure(false);
     g_orig_render_precache_frame(sp_canvas_view, frame);
+    if (tl_play_start.active) {
+        LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+        tl_play_start.t_last_pre_end = static_cast<uint64_t>(q.QuadPart);
+    }
 }
 
 static void __fastcall detour_composite_stack(
@@ -4488,7 +5103,7 @@ static void __fastcall detour_composite_stack(
     if (g_live_enabled.load(std::memory_order_relaxed) &&
         (g_cfg.accel_composite_cache || g_cfg.accel_direct_renderer)) {
         const bool is_root_comp = (tls_composite_stack_depth() == 0);
-        if (is_root_comp) {
+        if (is_root_comp && !timeline_3d_state().is_active_brush_stroke(400ULL)) {
             enforce_mem_pressure(false);
         }
         const bool prerender_now = (g_in_playback_prerender.load(std::memory_order_relaxed) > 0);
@@ -4787,6 +5402,12 @@ static void __fastcall detour_screen_blit(
         dst_arr[1].store(dst_pt[1], std::memory_order_relaxed);
         dst_arr[2].store(size_wh[0], std::memory_order_relaxed);
         dst_arr[3].store(size_wh[1], std::memory_order_relaxed);
+        if (is_large_canvas_blit && blit_area_px >= 1000000LL) {
+            g_last_canvas_vp_rc[0].store(dst_pt[0], std::memory_order_relaxed);
+            g_last_canvas_vp_rc[1].store(dst_pt[1], std::memory_order_relaxed);
+            g_last_canvas_vp_rc[2].store(dst_pt[0] + size_wh[0], std::memory_order_relaxed);
+            g_last_canvas_vp_rc[3].store(dst_pt[1] + size_wh[1], std::memory_order_relaxed);
+        }
     }
     const bool live_entry = g_live_enabled.load(std::memory_order_relaxed);
     TopDownFrameRec td_snap{};
@@ -4802,7 +5423,9 @@ static void __fastcall detour_screen_blit(
         g_wmpaint_sampler.set_in_wmpaint(false);
         const uint64_t b0 = static_cast<uint64_t>(blit_t0.QuadPart);
         ULONG64 end_cyc = 0ULL;
-        QueryThreadCycleTime(GetCurrentThread(), &end_cyc);
+        if (tl_rf.entry_cyc != 0ULL) {
+            QueryThreadCycleTime(GetCurrentThread(), &end_cyc);
+        }
         if (b0 > tl_rf.entry_qpc) {
             const uint64_t dt = b0 - tl_rf.entry_qpc;
             const uint64_t r_tot = rb_qpc_to_us(dt);
@@ -4858,13 +5481,21 @@ static void __fastcall detour_screen_blit(
         bool td_has_probe;
         ~ScopedPaintNotify() noexcept {
             if (!skip_gdi_overlays) {
+                const bool ovr_live = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
                 if ((canvas || tracked_canvas_hwnd) && hdc) {
-                    g_smart_fill.draw_overlay(hdc, hwnd);
+                    if (ovr_live) g_smart_fill.draw_overlay(hdc, hwnd);
                     g_playback_scrub.draw_hud_pill(hdc, hwnd, g_cfg, g_cfg_ext);
-                    g_redo_recovery.draw_hud_pill(hdc, hwnd, g_cfg_ext);
+                    if (ovr_live) g_redo_recovery.draw_hud_pill(hdc, hwnd, g_cfg_ext);
                 }
                 if (hdc && hwnd) {
                     g_temp_loop.draw_ruler_overlay(hdc, hwnd, has_rc ? &rc : nullptr, g_cfg, g_cfg_ext);
+                    g_cmdbar_groups.draw_overlay(hdc, hwnd, has_rc ? &rc : nullptr, current_cmdbar_groups_cfg());
+                    g_brush_size_lock.draw_overlay(
+                        hdc, hwnd, has_rc ? &rc : nullptr,
+                        ovr_live && g_cfg_ext.exp_brush_size_lock);
+                    g_vertical_panel_dock.draw_divider_overlay(
+                        hdc, hwnd, has_rc ? &rc : nullptr,
+                        ovr_live && g_cfg_ext.exp_vertical_panel_dock);
                 }
             }
             if (hdc && hwnd) {
@@ -5006,6 +5637,17 @@ static void __fastcall detour_screen_blit(
                         }
                     }
                 }
+                if ((tracked_canvas_hwnd || large_canvas) && t0_qpc > 0 && area_px > 0 &&
+                    g_stats.playback_active_timers.load(std::memory_order_relaxed) == 0) {
+                    const int ab  = live_at_start ? 1 : 0;
+                    const int bkt = (area_px < 262144LL) ? 0 : (area_px < 1500000LL) ? 1 : 2;
+                    const int64_t b_us = ((li.QuadPart - t0_qpc) * 1000000LL) / s_freq;
+                    if (b_us >= 0 && b_us < 1000000LL) {
+                        g_ab_bkt_cnt[ab][bkt].fetch_add(1, std::memory_order_relaxed);
+                        g_ab_bkt_blit_us[ab][bkt].fetch_add(static_cast<uint64_t>(b_us), std::memory_order_relaxed);
+                        g_ab_bkt_rend_us[ab][bkt].fetch_add(static_cast<uint64_t>(td.render_us), std::memory_order_relaxed);
+                    }
+                }
                 if (large_canvas && t0_qpc > 0) {
                     const int ab = live_at_start ? 1 : 0;
                     const int64_t dur_us = ((li.QuadPart - t0_qpc) * 1000000LL) / s_freq;
@@ -5079,16 +5721,26 @@ static void __fastcall detour_screen_blit(
         if (blit_threads > interactive_cap) blit_threads = interactive_cap;
         const bool active_stroke = g_cfg_ext.exp_brush_draw_turbo &&
             timeline_3d_state().is_active_brush_stroke(1500ULL);
+        const bool ovr_live = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
         const bool hud_now =
-            g_smart_fill.needs_overlay() ||
+            (ovr_live && g_smart_fill.needs_overlay()) ||
             g_playback_scrub.is_hud_visible(blit_hwnd, g_cfg, g_cfg_ext) ||
-            g_redo_recovery.is_hud_visible(blit_hwnd, g_cfg_ext);
-        const bool tl_ovr = g_temp_loop.needs_overlay_in_rect(blit_hwnd, has_blit_rc ? &blit_rc : nullptr, g_cfg, g_cfg_ext);
+            (ovr_live && g_redo_recovery.is_hud_visible(blit_hwnd, g_cfg_ext));
+        const bool bsl_on = ovr_live && g_cfg_ext.exp_brush_size_lock;
+        const bool vp_on  = ovr_live && g_cfg_ext.exp_vertical_panel_dock;
+        const bool tl_ovr = g_temp_loop.needs_overlay_in_rect(blit_hwnd, has_blit_rc ? &blit_rc : nullptr, g_cfg, g_cfg_ext)
+                         || g_cmdbar_groups.needs_overlay_in_rect(blit_hwnd, has_blit_rc ? &blit_rc : nullptr, current_cmdbar_groups_cfg())
+                         || g_brush_size_lock.needs_overlay_in_rect(blit_hwnd, has_blit_rc ? &blit_rc : nullptr, bsl_on)
+                         || g_vertical_panel_dock.needs_overlay_in_rect(blit_hwnd, has_blit_rc ? &blit_rc : nullptr, vp_on);
         auto draw_gdi_cb = [](HDC surf_dc, HWND hw, const RECT& drc, void* /*ctx*/) {
-            g_smart_fill.draw_overlay(surf_dc, hw);
+            const bool live_cb = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+            if (live_cb) g_smart_fill.draw_overlay(surf_dc, hw);
             g_playback_scrub.draw_hud_pill(surf_dc, hw, g_cfg, g_cfg_ext);
-            g_redo_recovery.draw_hud_pill(surf_dc, hw, g_cfg_ext);
+            if (live_cb) g_redo_recovery.draw_hud_pill(surf_dc, hw, g_cfg_ext);
             g_temp_loop.draw_ruler_overlay(surf_dc, hw, &drc, g_cfg, g_cfg_ext);
+            g_cmdbar_groups.draw_overlay(surf_dc, hw, &drc, current_cmdbar_groups_cfg());
+            g_brush_size_lock.draw_overlay(surf_dc, hw, &drc, live_cb && g_cfg_ext.exp_brush_size_lock);
+            g_vertical_panel_dock.draw_divider_overlay(surf_dc, hw, &drc, live_cb && g_cfg_ext.exp_vertical_panel_dock);
         };
         D3D11FlipTimings f_tm{};
         tl_td_probe.active = false;
@@ -5248,9 +5900,10 @@ static void __fastcall detour_screen_blit(
     // Keeps small/medium brush blits (< 1.0 MPx, already 0.17 ms) on stock direct StretchDIBits,
     // while replacing ~30-66 per-tile GDI StretchDIBits kernel calls on large viewport frames (>= 1.0 MPx,
     // 1:1 scale) with 7-core write-only AVX2 gather during active pan/zoom + exact tile-diff zero-skip/partial-span otherwise!
+    const bool e71_active_stroke = timeline_3d_state().is_active_brush_stroke(400ULL);
     if (!vsync_active && live && g_cfg_ext.exp_viewport_fast_blit && g_cfg.accel_screen_blit_mt &&
         !st.active && dc_wrapper && dst_pt && offscreen && src_pt && size_wh &&
-        blit_area_px >= 1048576LL) {
+        blit_area_px >= (e71_active_stroke ? 1500000LL : 1048576LL)) {
         if (scale > 0.999999 && scale < 1.000001) {
             const uint32_t phys = detect_physical_core_count();
             const uint32_t interactive_cap = (phys > 2u) ? (phys - 1u) : phys;
@@ -5263,10 +5916,13 @@ static void __fastcall detour_screen_blit(
             const bool did_mt = g_screen_blit_mt.try_blit_mt(
                 dc_wrapper, dst_pt, offscreen, src_pt, size_wh,
                 st, g_fast_canvas_pool, blit_threads,
-                g_stats, g_cfg.enable_stats, false, &tm,
+                g_stats, g_cfg.enable_stats, e71_active_stroke, &tm,
                 allow_diff, cur_epoch, csp_dirty_covers_blit
             );
             if (did_mt) {
+                paint_notify.td.path    = 1u;
+                paint_notify.td.copy_us = static_cast<uint32_t>(std::min<uint64_t>(tm.copy_us, 999999ULL));
+                paint_notify.td.pres_us = static_cast<uint32_t>(std::min<uint64_t>(tm.bitblt_us, 999999ULL));
                 g_e71_hits.fetch_add(1, std::memory_order_relaxed);
                 g_e71_prep_us.fetch_add(tm.prep_us, std::memory_order_relaxed);
                 g_e71_copy_us.fetch_add(tm.copy_us, std::memory_order_relaxed);
@@ -5362,6 +6018,7 @@ static inline void flush_ruler_ticks_to_hwnd(HWND ch, bool force_flush) noexcept
     if (::GetUpdateRect(ch, nullptr, FALSE)) {
         if (!force_flush) return;
         tl_flushing_ruler = true;
+        g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::UpdateWindow(ch);
         tl_flushing_ruler = false;
     }
@@ -5370,9 +6027,11 @@ static inline void flush_ruler_ticks_to_hwnd(HWND ch, bool force_flush) noexcept
     if (g_ruler_tick_guard.take_pending(top_rc, got_top, left_rc, got_left)) {
         tl_flushing_ruler = true;
         if (got_top) {
+            g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
             ::RedrawWindow(ch, &top_rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
         }
         if (got_left) {
+            g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
             ::RedrawWindow(ch, &left_rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
         }
         tl_flushing_ruler = false;
@@ -5386,12 +6045,14 @@ static inline void flush_chrome_strip_to_hwnd(HWND ch, bool force_flush) noexcep
     if (::GetUpdateRect(ch, nullptr, FALSE)) {
         if (!force_flush) return;
         tl_flushing_chrome = true;
+        g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::UpdateWindow(ch);
         tl_flushing_chrome = false;
     }
     RECT rc{};
     if (g_chrome_strip_guard.take_pending(rc)) {
         tl_flushing_chrome = true;
+        g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::RedrawWindow(ch, &rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
         tl_flushing_chrome = false;
     }
@@ -5404,12 +6065,14 @@ static inline void flush_timeline_bbox_to_hwnd(HWND ch, bool force_flush) noexce
     if (::GetUpdateRect(ch, nullptr, FALSE)) {
         if (!force_flush) return;
         tl_flushing_tl = true;
+        g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::UpdateWindow(ch);
         tl_flushing_tl = false;
     }
     RECT rc{};
     if (g_timeline_bbox_guard.take_pending(rc)) {
         tl_flushing_tl = true;
+        g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::RedrawWindow(ch, &rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
         tl_flushing_tl = false;
     }
@@ -5441,15 +6104,11 @@ static void __fastcall detour_invalidate_rect_inner(void* pw_win, const int32_t*
     if (live_on && is_tracked_canvas && is_ui_thread &&
         g_cfg_ext.exp_viewport_120fps_pacer && g_cfg_ext.exp_brush_draw_turbo &&
         (g_stats.playback_active_timers.load(std::memory_order_relaxed) == 0) &&
-        !active_pan_drag &&
+        !active_pan_drag && !spc_dn && !mmb_dn &&
         !g_playback_scrub.is_dragging() &&
         !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
-        const bool active_brush = lmb_dn && !spc_dn && timeline_3d_state().is_active_brush_stroke(250ULL);
-        const bool pure_hover   = !lmb_dn && !mmb_dn && !spc_dn;
-        if (active_brush || pure_hover) {
-            if (g_ruler_tick_guard.maybe_defer(rect[0], rect[1], rect[2], rect[3], GetTickCount64())) {
-                return;
-            }
+        if (g_ruler_tick_guard.maybe_defer(rect[0], rect[1], rect[2], rect[3], GetTickCount64())) {
+            return;
         }
     }
 
@@ -5467,20 +6126,31 @@ static void __fastcall detour_invalidate_rect_inner(void* pw_win, const int32_t*
         }
     }
 
-    // Engine 75v4 (v3.7.52, Experimental): Canvas/Timeline BBox-Union Split Guard!
+    // Engine 75v4 (v3.7.52 / v3.8.7, Experimental): Canvas/Timeline BBox-Union Split Guard!
     // Prevents WM_LBUTTONUP (stroke commit) and Ctrl+Z from unioning canvas dirty rects
-    // (y ~ 116..1460) with Timeline dirty rects (y ~ 1542..1917) into a 2806x1801 15-40ms freeze!
+    // (y ~ 116..1460) with Timeline dirty rects (y ~ 1542..1917) into a 2806x1801 15-40ms freeze.
+    // v3.8.7 FIX: NEVER defer during active pan drags (Space+LMB/MMB), NEVER while the cursor is
+    // on the Timeline, and NEVER unless an actual NON-Timeline canvas dirty rect (or physical
+    // canvas brush stroke) is pending — fixes the 150ms / 6.4 FPS Timeline panning lock!
     if (live_on && is_tracked_canvas && is_ui_thread &&
         g_cfg_ext.exp_viewport_120fps_pacer && g_cfg_ext.exp_brush_draw_turbo &&
         (g_stats.playback_active_timers.load(std::memory_order_relaxed) == 0) &&
         !g_playback_scrub.is_dragging() &&
         !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
         RECT tl_lay{};
-        if (g_temp_loop.get_layout_rect(tl_lay) && tl_lay.top >= 400) {
-            const bool canvas_dirty_now =
-                g_pacer_dirty_pending.load(std::memory_order_relaxed) ||
-                timeline_3d_state().is_active_brush_stroke(150ULL);
-            if (canvas_dirty_now && g_timeline_bbox_guard.maybe_defer(rect[0], rect[1], rect[2], rect[3], tl_lay.top, GetTickCount64())) {
+        if (g_temp_loop.get_layout_rect(tl_lay, inv_hwnd) && tl_lay.top >= 400) {
+            const bool cursor_on_tl =
+                tl_ui_cursor_valid &&
+                g_temp_loop.has_screen_timeline_rect() &&
+                g_temp_loop.is_screen_pt_near_timeline(tl_ui_cursor_pt, 16);
+            if (TimelinePanelBBoxGuard::should_defer_timeline_rect(
+                    active_pan_drag || spc_dn || mmb_dn,
+                    cursor_on_tl,
+                    g_csp_dirty_valid.load(std::memory_order_relaxed),
+                    g_csp_dirty_y0.load(std::memory_order_relaxed),
+                    tl_lay,
+                    timeline_3d_state().is_brush_down_active()) &&
+                g_timeline_bbox_guard.maybe_defer(rect[0], rect[1], rect[2], rect[3], tl_lay, GetTickCount64())) {
                 return;
             }
         }
@@ -5560,9 +6230,13 @@ static void __fastcall detour_invalidate_rect_inner(void* pw_win, const int32_t*
             uint64_t exp = 0ULL;
             if (g_pacer_first_dirty_qpc.compare_exchange_strong(exp, inv_qpc_now, std::memory_order_relaxed)) {
                 is_first_dirty_now = true;
-                ULONG64 dcyc = 0ULL;
-                QueryThreadCycleTime(GetCurrentThread(), &dcyc);
-                g_pacer_first_dirty_cyc.store(dcyc, std::memory_order_relaxed);
+                if (!timeline_3d_state().is_brush_down_active()) {
+                    ULONG64 dcyc = 0ULL;
+                    QueryThreadCycleTime(GetCurrentThread(), &dcyc);
+                    g_pacer_first_dirty_cyc.store(dcyc, std::memory_order_relaxed);
+                } else {
+                    g_pacer_first_dirty_cyc.store(0ULL, std::memory_order_relaxed);
+                }
                 const UINT dm = g_cur_dispatch_msg.load(std::memory_order_relaxed);
                 if (dm >= WM_MOUSEFIRST && dm <= WM_MOUSELAST) g_trig_mouse.fetch_add(1, std::memory_order_relaxed);
                 else if (dm >= 0x7FF0u && dm <= 0x7FFFu)       g_trig_wt.fetch_add(1, std::memory_order_relaxed);
@@ -5718,7 +6392,12 @@ static ScopedYieldLock* __fastcall detour_spinlock_retry_n(
 
 static bool get_active_layer_sp_seh(void** out_layer_ptr, void** out_layer_ctrl) noexcept;
 static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* ev, void* a4) {
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
+    if (live_on && g_cfg_ext.exp_shift_line_pressure) {
+        shift_line_pressure_engine().on_csp_mouse_down(ctx);
+    }
     timeline_3d_state().on_brush_mouse_down();
+    if (live_on) g_fast_canvas_pool.set_brush_warm(true);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     if (!g_comp_cache.has_active_layer_ancestors()) {
         void* cur_layer_px = nullptr;
@@ -5727,10 +6406,24 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
             g_comp_cache.set_active_layer_ancestors(cur_layer_px);
         }
     }
-    return g_orig_brush_mouse_down(self, ctx, ev, a4);
+    const uint64_t ret = g_orig_brush_mouse_down(self, ctx, ev, a4);
+    if (live_on && g_cfg_ext.exp_shift_line_pressure) {
+        shift_line_pressure_engine().on_csp_mouse_down_end();
+    }
+    return ret;
+}
+
+static uint64_t __fastcall detour_brush_mouse_drag(void* self, void* ctx, void* ev, void* a4) {
+    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_shift_line_pressure) {
+        shift_line_pressure_engine().on_csp_mouse_drag(ctx);
+    }
+    return g_orig_brush_mouse_drag(self, ctx, ev, a4);
 }
 
 static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev, void* a4) {
+    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_shift_line_pressure) {
+        shift_line_pressure_engine().on_csp_mouse_up(ctx);
+    }
     if (!g_comp_cache.has_active_layer_ancestors()) {
         void* cur_layer_px = nullptr;
         void* cur_layer_ctrl = nullptr;
@@ -5741,9 +6434,96 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     ++t_in_raster_commit_depth;
     const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
     --t_in_raster_commit_depth;
+    g_fast_canvas_pool.set_brush_warm(false);
     timeline_3d_state().on_brush_mouse_up();
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     return ret;
+}
+
+static void* __fastcall detour_brush_draw_straight_line(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect) {
+    const ShiftLinePressureConfig slp_cfg{
+        g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_shift_line_pressure,
+        g_cfg_ext.shift_line_min_pressure_pct,
+        g_cfg_ext.shift_line_max_pressure_pct
+    };
+    return shift_line_pressure_engine().detour_csp_draw_straight_line(
+        g_orig_brush_draw_straight_line, stroke_tool, params, prev_pt, dirty_rect, slp_cfg);
+}
+
+static void __fastcall detour_stroke_finish_points(void* stroke, void* out_bbox) {
+    shift_line_pressure_engine().detour_csp_finish_points(g_orig_stroke_finish_points, stroke, out_bbox);
+}
+
+static int32_t* __fastcall detour_tb_place_buttons(
+    void* view, int32_t* out_size, const int32_t* layout_rc,
+    int32_t btn_w, int32_t btn_h, int32_t apply, int32_t arg6
+) noexcept {
+    return g_cmdbar_groups.on_place_buttons(
+        g_orig_tb_place_buttons, view, out_size, layout_rc, btn_w, btn_h, apply, arg6,
+        current_cmdbar_groups_cfg());
+}
+
+static void __fastcall detour_tb_notify_changed(void* model, int32_t flag, int32_t set_idx) noexcept {
+    g_orig_tb_notify_changed(model, flag, set_idx);
+    g_cmdbar_groups.on_model_notify_changed_post(model, current_cmdbar_groups_cfg());
+}
+
+static void __fastcall detour_tb_save_default(void* model, int32_t only_if_dirty) noexcept {
+    g_orig_tb_save_default(model, only_if_dirty);
+    g_cmdbar_groups.on_model_save_default_post(model, current_cmdbar_groups_cfg());
+}
+
+static void __fastcall detour_set_param_slength(
+    void* tm, int32_t prop_id, int32_t shift_flag, const void* slength_ptr
+) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_set_param_slength(
+        g_orig_set_param_slength, g_orig_tool_prop_notify,
+        tm, prop_id, shift_flag, slength_ptr, on);
+}
+
+static void __fastcall detour_set_param_slength_on_vdata(
+    void* tm, int32_t prop_id, BoostSharedPtr* vd_byval, const void* slength_ptr
+) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_set_param_slength_on_vdata(
+        g_orig_set_param_slength_vd, g_orig_tool_prop_notify,
+        tm, prop_id, vd_byval, slength_ptr, on);
+}
+
+static void __fastcall detour_brush_size_change_drag(
+    void* self, void* ctx, int32_t* out_done
+) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_brush_size_change_drag(
+        g_orig_brush_size_drag, self, ctx, out_done, on);
+}
+
+static int32_t __fastcall detour_booth_on_drop_view(void* booth_this, void* drop_evt) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock;
+    g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
+    return g_vertical_panel_dock.on_booth_drop_view(g_orig_booth_ondrop, booth_this, drop_evt, on);
+}
+
+static void __fastcall detour_booth_execute_drop(
+    void* source_booth, vpanel::BoostSp* dragged_view_byval,
+    const int32_t* drag_rect, const void* drop_result
+) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock;
+    g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
+    g_vertical_panel_dock.on_booth_execute_drop(
+        g_orig_booth_execdrop, source_booth, dragged_view_byval, drag_rect, drop_result, on);
+}
+
+static void __fastcall detour_dock_on_child_removed(void* dock_this, vpanel::BoostSp* removed_child_byval) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock;
+    g_vertical_panel_dock.on_dock_child_removed(g_orig_dock_childrem, dock_this, removed_child_byval, on);
 }
 
 // ============================================================================
@@ -5814,7 +6594,8 @@ static void __fastcall detour_viewport_nearest_live(
 // Note: detour_virt_free_wrap NEVER calls trampoline (0x1420FD380 ends in RIP-rel jmp)!
 // ============================================================================
 static void* __fastcall detour_virt_alloc_wrap(int32_t size) {
-    enforce_mem_pressure(false);
+    thread_local uint32_t tl_va_mp_seq = 0;
+    if ((++tl_va_mp_seq & 255u) == 0u) enforce_mem_pressure(false);
     const bool active = g_live_enabled.load(std::memory_order_relaxed) &&
                         g_cfg.accel_tile_slab_pool &&
                         !g_mem_pressure.pause_slab_pool();
@@ -5822,7 +6603,8 @@ static void* __fastcall detour_virt_alloc_wrap(int32_t size) {
 }
 
 static BOOL __fastcall detour_virt_free_wrap(void* ptr) {
-    enforce_mem_pressure(false);
+    thread_local uint32_t tl_vf_mp_seq = 0;
+    if ((++tl_vf_mp_seq & 255u) == 0u) enforce_mem_pressure(false);
     const bool active = g_live_enabled.load(std::memory_order_relaxed) &&
                         g_cfg.accel_tile_slab_pool &&
                         !g_mem_pressure.pause_slab_pool();
@@ -5860,10 +6642,15 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
         } else {
             g_tile_clean_table.invalidate(te);
         }
-        // v3.5.16: ONLY bump tile_write_gen on real user/tool writes OUTSIDE composite/3D render!
-        // Lazy Vector/Text/Mipmap/3D writes during CompositeLayerStackIntoOffscreen (t_in_composite_or_3d > 0)
-        // never drift the write generation -> 0% scrubbing drift + 0.00ms live pen drawing invalidation!
-        if (t_in_composite_or_3d == 0 && t_in_pure_ui_overlay_op == 0) {
+        // v3.5.16 / v3.8.7: ONLY bump tile_write_gen on real user/tool writes OUTSIDE composite/3D
+        // AND outside pure UI/Timeline/WM_PAINT offscreen repaints (including worker threads)!
+        // Lazy Vector/Text/Mipmap/3D writes and Timeline/UI offscreen paints never drift the
+        // write generation or falsely trip is_active_brush_stroke(150ms) during Timeline panning!
+        const bool in_pure_ui_op =
+            (t_in_pure_ui_overlay_op > 0) ||
+            (g_in_parallel_for && g_in_pure_ui_overlay_op_active.load(std::memory_order_relaxed) > 0) ||
+            tl_rf.active;
+        if (t_in_composite_or_3d == 0 && !in_pure_ui_op) {
             if (!g_gpu_canvas_write_dirty.load(std::memory_order_relaxed)) {
                 g_gpu_canvas_write_dirty.store(true, std::memory_order_release);
                 g_canvas_content_gen.fetch_add(1, std::memory_order_release);
@@ -5871,7 +6658,10 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
             if (g_comp_cache.needs_tile_write_gen()) {
                 bump_tile_write_gen(te);
             }
-            timeline_3d_state().on_outside_tile_write(te, t_in_canvas_viewport_op > 0);
+            const bool in_vp_op =
+                (t_in_canvas_viewport_op > 0) ||
+                (g_in_parallel_for && g_in_canvas_viewport_op_active.load(std::memory_order_relaxed) > 0);
+            timeline_3d_state().on_outside_tile_write(te, in_vp_op);
             g_file_history.on_tile_lock_write(te);
         }
         if (g_cfg.enable_stats) {
@@ -5979,6 +6769,14 @@ static void commit_prefs_from_ui(
     if (g_cfg.enabled != prev_enabled) {
         apply_live_toggle(g_cfg.enabled, true);
     } else {
+        const bool live_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+        g_cmdbar_groups.on_settings_changed(current_cmdbar_groups_cfg());
+        g_temp_loop.on_settings_changed(live_on && g_cfg_ext.feature_temp_loop);
+        g_brush_size_lock.on_settings_changed(live_on && g_cfg_ext.exp_brush_size_lock);
+        g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
+        if (!live_on || !g_cfg_ext.exp_layer_select_popup) {
+            g_layer_select_popup.hide_now(g_ui_tid.load(std::memory_order_relaxed));
+        }
         refresh_title_tag();
     }
 
@@ -6196,7 +6994,8 @@ static bool can_cmd_reach_app_root_seh(void* cmd_mgr, uint32_t evt_id, uint32_t 
 }
 
 static int32_t __fastcall detour_cmd_inner(void* cmd_mgr, uint32_t evt_id, uint32_t sub_id, uint32_t flags) {
-    if (evt_id != 0u && g_turbo_action_evts_ready.load(std::memory_order_acquire)) {
+    const bool exp_act_live = g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.feature_expanded_actions;
+    if (exp_act_live && evt_id != 0u && g_turbo_action_evts_ready.load(std::memory_order_acquire)) {
         for (size_t i = 0; i < kMaxTurboShortcutActions; ++i) {
             if (g_turbo_action_evt_ids[i] == evt_id) {
                 // Never execute a global Turbo+ Action when a modal dialog (like Shortcut Settings!),
@@ -6213,7 +7012,7 @@ static int32_t __fastcall detour_cmd_inner(void* cmd_mgr, uint32_t evt_id, uint3
     const int32_t rc = g_orig_cmd_inner(cmd_mgr, evt_id, sub_id, flags);
     if (rc != 0 && evt_id != 0u) {
         g_guide_layer_cache.bump_epoch();
-        if (g_expanded_actions.is_recording_fast()) {
+        if (exp_act_live && g_expanded_actions.is_recording_fast()) {
             g_expanded_actions.on_csp_command_event(evt_id);
         }
     }
@@ -6444,7 +7243,11 @@ static void __fastcall detour_canvas_set_cur_layer(
             g_ui_tid.load(std::memory_order_relaxed),
             g_cfg_ext.exp_layer_select_popup,
             g_live_enabled.load(std::memory_order_relaxed),
-            static_cast<LayerPopupAnchor>(std::min<uint32_t>(g_cfg_ext.layer_select_popup_pos, 4u))
+            layer_popup_util::make_popup_config(
+                g_cfg_ext.layer_select_popup_pos,
+                g_cfg_ext.layer_select_popup_cursor_side,
+                g_cfg_ext.layer_select_popup_fade_speed
+            )
         );
     }
     if (clear_others != 0 &&
@@ -6483,7 +7286,11 @@ static void __fastcall detour_layer_mgr_set_cur(
             g_ui_tid.load(std::memory_order_relaxed),
             g_cfg_ext.exp_layer_select_popup,
             g_live_enabled.load(std::memory_order_relaxed),
-            static_cast<LayerPopupAnchor>(std::min<uint32_t>(g_cfg_ext.layer_select_popup_pos, 4u))
+            layer_popup_util::make_popup_config(
+                g_cfg_ext.layer_select_popup_pos,
+                g_cfg_ext.layer_select_popup_cursor_side,
+                g_cfg_ext.layer_select_popup_fade_speed
+            )
         );
     }
     if (clear_others != 0 &&
@@ -6565,6 +7372,17 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
             std::fclose(df);
         }
     }
+    if (op_type == 0) {
+        g_pure_raster_undo_set.clear();
+    } else if (pure_raster_edit && sp_action) {
+        void* act_px = nullptr;
+        __try {
+            act_px = *reinterpret_cast<void* const*>(sp_action);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            act_px = nullptr;
+        }
+        if (act_px) g_pure_raster_undo_set.record(act_px);
+    }
     if (pure_raster_edit) {
         timeline_3d_state().bump_raster_edit_epoch();
         g_undo_pure_raster_edits.fetch_add(1, std::memory_order_relaxed);
@@ -6589,7 +7407,29 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
         g_expanded_actions.on_edit_committed_event();
     }
     if (g_live_enabled.load(std::memory_order_relaxed)) {
-        g_file_history.on_undo_commit(self, op_type, g_ui_tid.load(std::memory_order_relaxed));
+        g_file_history.on_undo_commit(self, op_type, g_ui_tid.load(std::memory_order_relaxed), !pure_raster_edit);
+    }
+}
+
+static bool is_undo_batch_all_pure_raster_seh(void* vec_actions, size_t& out_count) noexcept {
+    out_count = 0;
+    if (!vec_actions) return false;
+    __try {
+        // Verified at 0x141BEA000: vec_actions + 0x00 = BoostSharedPtr* begin, + 0x08 = end (16B/elem)
+        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(vec_actions);
+        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(reinterpret_cast<const uint8_t*>(vec_actions) + 8);
+        if (!beg || end <= beg) return false;
+        const ptrdiff_t n = end - beg;
+        if (n <= 0 || n > 256) return false;
+        out_count = static_cast<size_t>(n);
+        for (ptrdiff_t i = 0; i < n; ++i) {
+            if (!beg[i].ptr || !g_pure_raster_undo_set.contains(beg[i].ptr)) {
+                return false;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
 }
 
@@ -6598,10 +7438,29 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
-    // NotifyBatch is strictly Undo (op_type=3) or Redo (op_type=4), which can revert/reapply
-    // arbitrary tiles or structural edits, so always bump the full undo/3D epoch.
-    timeline_3d_state().bump_3d_edit_epoch();
-    g_undo_full_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
+    // NotifyBatch is Undo (op_type=3) or Redo (op_type=4). If every action in the batch was recorded
+    // as a pure tile-backed raster edit, hash_offscreen_tiles_rev hashes exact TileBlock* + uniform
+    // color so untouched tiles stay 100% valid across Ctrl+Z / Ctrl+Y without wiping Render Preview!
+    size_t batch_cnt = 0;
+    const bool all_pure_raster =
+        (op_type == 3 || op_type == 4) && is_undo_batch_all_pure_raster_seh(vec_actions, batch_cnt);
+    static std::atomic<int> s_batch_cls_logs{0};
+    if (s_batch_cls_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        FILE* df = nullptr;
+        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+            std::fprintf(df, "[UNDO-CLASS] batch op=%d count=%zu all_raster=%d -> %s\n",
+                op_type, batch_cnt, all_pure_raster ? 1 : 0, all_pure_raster ? "RASTER" : "FULL");
+            std::fclose(df);
+        }
+    }
+    if (all_pure_raster) {
+        timeline_3d_state().bump_raster_edit_epoch();
+        g_undo_pure_raster_edits.fetch_add(1, std::memory_order_relaxed);
+        g_undo_batch_raster_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        timeline_3d_state().bump_3d_edit_epoch();
+        g_undo_full_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
+    }
     if (self) g_redo_recovery.note_active_canvas_model(self);
     if (op_type == 1) {
         g_expanded_actions.on_undo_event();
@@ -6609,7 +7468,7 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
         g_expanded_actions.on_edit_committed_event();
     }
     if (g_live_enabled.load(std::memory_order_relaxed)) {
-        g_file_history.on_undo_commit(self, op_type, g_ui_tid.load(std::memory_order_relaxed));
+        g_file_history.on_undo_commit(self, op_type, g_ui_tid.load(std::memory_order_relaxed), !all_pure_raster);
     }
 }
 
@@ -6703,6 +7562,14 @@ static bool query_temp_loop_for_scrub(int32_t& out_in, int32_t& out_out, uint32_
     return g_temp_loop.query_active_loop(g_cfg, g_cfg_ext, out_in, out_out, out_scrub_mode);
 }
 
+static bool query_timeline_layout_rect_for_scrub(RECT& out_client_rc) {
+    return g_temp_loop.get_layout_rect(out_client_rc);
+}
+
+static bool toggle_native_play_stop_for_scrub() {
+    return g_expanded_actions.trigger_native_play_stop_command();
+}
+
 static void on_ui_temp_loop_toggle() {
     if (!g_live_enabled.load(std::memory_order_relaxed)) return;
     g_temp_loop.toggle_temp_loop(g_cfg, g_cfg_ext);
@@ -6712,19 +7579,57 @@ static void on_ui_temp_loop_status(wchar_t* out_buf, size_t cap) {
     g_temp_loop.get_status_text(out_buf, cap);
 }
 
+static void on_cmdbar_hud_toast(const wchar_t* text, uint64_t duration_ms) noexcept {
+    HWND ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
+    g_playback_scrub.show_brief_hud_message(text, duration_ms, true, ch, true);
+}
+
+static void on_cmdbar_chime(bool /*is_switch*/) noexcept {
+    if (g_cfg_ext.tool_sounds_enabled) {
+        play_turbo_sound_async(TurboSoundId::TempLoopOn);
+    }
+}
+
+static void on_ui_cmdbar_open_menu() {
+    const auto cfg = current_cmdbar_groups_cfg();
+    if (!cfg.enabled) return;
+    g_cmdbar_groups.open_dropdown_menu(cfg);
+}
+
+static void on_ui_cmdbar_status(wchar_t* out_buf, size_t cap) {
+    g_cmdbar_groups.get_status_text(out_buf, cap);
+}
+
+static void on_ui_brush_lock_toggle() {
+    if (!g_live_enabled.load(std::memory_order_relaxed) || !g_cfg.enabled || !g_cfg_ext.exp_brush_size_lock) return;
+    g_brush_size_lock.toggle_active_tool_lock(g_cfg_ext.tool_sounds_enabled);
+}
+
+static void on_ui_brush_lock_unlock_all() {
+    g_brush_size_lock.unlock_all();
+}
+
+static void on_ui_brush_lock_status(wchar_t* out_buf, size_t cap) {
+    g_brush_size_lock.get_status_text(out_buf, cap);
+}
+
 static void on_ui_exp_actions_studio() {
+    if (!g_live_enabled.load(std::memory_order_relaxed)) return;
     g_expanded_actions.open_visual_studio(g_features_panel.panel_hwnd());
 }
 
 static void on_ui_exp_actions_my_list() {
+    if (!g_live_enabled.load(std::memory_order_relaxed)) return;
     g_expanded_actions.open_my_actions_window(g_features_panel.panel_hwnd());
 }
 
 static void on_ui_exp_actions_record() {
+    if (!g_live_enabled.load(std::memory_order_relaxed)) return;
     g_expanded_actions.toggle_recording(0);
 }
 
 static void on_ui_exp_actions_run() {
+    if (!g_live_enabled.load(std::memory_order_relaxed)) return;
     g_expanded_actions.run_action_by_index(0, true);
 }
 
@@ -7069,6 +7974,7 @@ static int32_t __fastcall detour_select_subtool(void* tool_mgr, BoostSharedPtr* 
         g_tool_switch_trace.record_select_subtool(tool_mgr, prev_name, tname, rc);
         g_expanded_actions.on_manual_subtool_event(tuuid, tname);
     }
+    g_brush_size_lock.on_subtool_selected();
     return rc;
 }
 
@@ -7280,6 +8186,9 @@ static void gen_cb_on_deactivate() {
     g_cel_label_cache.clear();
     g_expanded_actions.deactivate_runtime_only();
     g_temp_loop.shutdown();
+    g_cmdbar_groups.shutdown();
+    g_brush_size_lock.shutdown(false);
+    g_vertical_panel_dock.shutdown();
     g_layer_select_popup.shutdown(false);
     playback_release_all();
     fg_timer_set(false);
@@ -7427,6 +8336,7 @@ static void __fastcall detour_update_tool_prop_view(BoostSharedPtr* view_sp) {
         g_stats,
         g_cfg.enable_stats
     );
+    g_brush_size_lock.on_tool_prop_rebuilt();
 }
 
 static void __fastcall detour_rebuild_tool_opt_ctrls(
@@ -7441,6 +8351,7 @@ static void __fastcall detour_rebuild_tool_opt_ctrls(
         g_stats,
         g_cfg.enable_stats
     );
+    g_brush_size_lock.on_tool_prop_rebuilt();
 }
 
 // ============================================================================
@@ -7521,7 +8432,11 @@ static void __cdecl on_process_atexit() {
 
 static void create_ui_panel_msg_hwnd() noexcept {
     if (g_ui_panel_msg_hwnd.load(std::memory_order_acquire) != nullptr) return;
-    static constexpr wchar_t kCls[] = L"CSPTurboPanelDispatchMsgV1";
+    static wchar_t kCls[64]{};
+    if (kCls[0] == L'\0') {
+        std::swprintf(kCls, 64, L"CSPTurboPanelDispatchMsg_%p",
+                      reinterpret_cast<const void*>(&ui_panel_msg_wnd_proc));
+    }
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = &ui_panel_msg_wnd_proc;
@@ -7706,12 +8621,15 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
     const bool use_r3d_cache = live_on && g_cfg_ext.exp_render3d_tile_cache;
     Render3DLayerTileCache::CallContext r3d_ctx;
     if (use_r3d_cache && dst_off_sp && *dst_off_sp) {
-        const bool is_playing = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
+        const bool is_playing =
+            (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) ||
+            (g_in_playback_prerender.load(std::memory_order_relaxed) > 0);
+        const bool active_pure_raster = g_comp_cache.is_active_layer_pure_tile_backed_seh();
         g_render3d_cache.pre_pass(
             layer_sp, scene_sp, dst_off_sp, dirty_rect, offset_xy,
             scale, render_id, mode_flag, is_playing,
             &g_fast_canvas_pool, g_cfg.parallel_for_threads,
-            r3d_ctx, g_stats, g_cfg.enable_stats
+            r3d_ctx, g_stats, g_cfg.enable_stats, active_pure_raster
         );
     }
 
@@ -7840,9 +8758,9 @@ static uint64_t __fastcall detour_render3d_preview(
     uint64_t       a7,
     uint64_t       a8
 ) {
-    // v3.5.11: Interactive 3D gizmo/camera drag -> invalidate 3D & composite caches instantaneously!
+    // v3.5.11 / v3.7.47: Interactive 3D gizmo/camera drag -> invalidate 3D layers cleanly without wiping 2D undo epoch!
     timeline_3d_state().clear_raster_tool_commit();
-    timeline_3d_state().bump_3d_edit_epoch();
+    timeline_3d_state().bump_3d_only_epoch();
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     GlStateShadowTurbo::update_config(
         live_on && g_cfg.accel_gl_state_shadow,
@@ -8618,6 +9536,9 @@ static void capture_smart_fill_viewport_transform_seh(void* self, void* canvas_d
         xf.zoom_scale = *reinterpret_cast<const double*>(r + 0x100);
         xf.stamp_ms   = GetTickCount64();
         g_smart_fill.update_viewport_transform(xf);
+        g_playback_scrub.note_canvas_viewport_rect(
+            reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)),
+            xf.clip_x0, xf.clip_y0, xf.clip_x1, xf.clip_y1);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
@@ -8709,7 +9630,8 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
     }
     g_orig_canvas_view_paint(self, canvas_dc, dirty_cli_rect);
     if (is_ui) {
-        if (live_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill) {
+        if (live_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill &&
+            !timeline_3d_state().is_active_brush_stroke(400ULL)) {
             capture_smart_fill_viewport_transform_seh(self, canvas_dc);
         }
         mark_cpu_canvas_paint_coverage_seh(canvas_dc, dirty_cli_rect);
@@ -8974,6 +9896,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 g_live_enabled.load(std::memory_order_relaxed) &&
                 WmTimerStarvationGuard::should_pump_keyboard_before(mm) &&
                 t_in_composite_or_3d == 0 && t_in_pure_ui_overlay_op == 0 && !tl_rf.active &&
+                ((GetQueueStatus(QS_KEY) & (QS_KEY | (QS_KEY << 16))) != 0u) &&
                 !is_csp_modal_dialog_blocking_shortcuts(0u)) {
                 tl_pumping_key = true;
                 MSG km{};
@@ -8995,10 +9918,12 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     g_wm_timer_guard.note_timer_dispatched(tmr_now_us);
                 } else if (!tl_pumping_wmtimer && !tl_pumping_key && !tl_in_e69_flush &&
                            g_live_enabled.load(std::memory_order_relaxed) &&
-                           t_in_composite_or_3d == 0 && t_in_pure_ui_overlay_op == 0 && !tl_rf.active &&
-                           !is_csp_modal_dialog_blocking_shortcuts(0u)) {
+                           t_in_composite_or_3d == 0 && t_in_pure_ui_overlay_op == 0 && !tl_rf.active) {
                     const auto pump = g_wm_timer_guard.decide_pump(tmr_now_us, mm);
-                    if (pump != WmTimerStarvationGuard::PumpAction::None) {
+                    if (pump != WmTimerStarvationGuard::PumpAction::None &&
+                        !(pump == WmTimerStarvationGuard::PumpAction::PeekOnly &&
+                          timeline_3d_state().is_active_brush_stroke(150ULL)) &&
+                        !is_csp_modal_dialog_blocking_shortcuts(0u)) {
                         tl_pumping_wmtimer = true;
                         MSG tm{};
                         if (WmTimerStarvationGuard::peek_msg_remove_preserve_quit(&tm, canvas_h_cur, WM_TIMER, WM_TIMER)) {
@@ -9030,7 +9955,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 const uint64_t dt_us = rb_qpc_to_us(entry_now_q - tl_prev_msg_end_qpc);
                 prev_wall_us_rec = static_cast<uint32_t>(std::min<uint64_t>(dt_us, 999999ULL));
                 ULONG64 d_cyc = 0ULL;
-                if (dt_us >= 200ULL && dt_us <= 150000ULL) {
+                if (tl_prev_msg_end_cyc != 0ULL && dt_us >= 1500ULL && dt_us <= 150000ULL) {
                     ULONG64 now_cyc = 0ULL;
                     QueryThreadCycleTime(GetCurrentThread(), &now_cyc);
                     d_cyc = (now_cyc > tl_prev_msg_end_cyc) ? (now_cyc - tl_prev_msg_end_cyc) : 0ULL;
@@ -9069,6 +9994,10 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             }
             // v3.7.50: Fast cached UI-thread modifier/button state (0 syscalls on WM_MOUSEMOVE hot path!)
             const uint64_t cur_tick_ms = GetTickCount64();
+            if (msg->pt.x != 0 || msg->pt.y != 0) {
+                tl_ui_cursor_pt    = msg->pt;
+                tl_ui_cursor_valid = true;
+            }
             const bool need_full_key_sync =
                 (mm == WM_KEYDOWN || mm == WM_SYSKEYDOWN || mm == WM_KEYUP || mm == WM_SYSKEYUP ||
                  mm == WM_LBUTTONDOWN || mm == WM_LBUTTONUP || mm == WM_NCLBUTTONUP ||
@@ -9135,12 +10064,11 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     flush_vblank_deferred_to_hwnd(canvas_h_cur, false);
                 }
                 if (g_ruler_tick_guard.has_pending()) {
-                    const bool in_brush_stroke = is_lmb_held_now && !is_space_held_now &&
-                        timeline_3d_state().is_active_brush_stroke(250ULL);
-                    // v3.7.54 FIX: Defer ruler hairline ticks for the entire brush stroke and flush
-                    // cleanly on pen-up/release (previously two synchronous RedrawWindow(RDW_UPDATENOW)
-                    // calls every 120ms mid-stroke burned 2 full VSync flips = 33ms of lost brush frames!).
-                    const bool should_flush_ruler = in_brush_stroke
+                    const bool in_stroke_or_drag =
+                        (is_lmb_held_now && !is_space_held_now) ||
+                        (!is_space_held_now && !is_mmb_held_now &&
+                         timeline_3d_state().is_active_brush_stroke(250ULL));
+                    const bool should_flush_ruler = in_stroke_or_drag
                         ? (pacer_disabled || is_release_or_state_msg)
                         : (pacer_disabled || is_space_held_now || is_mmb_held_now || is_release_or_state_msg ||
                            mm == WM_LBUTTONDOWN || mm == 0x0246u ||
@@ -9158,12 +10086,25 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     flush_chrome_strip_to_hwnd(canvas_h_cur, force_c);
                 }
                 if (g_timeline_bbox_guard.has_pending()) {
-                    const bool in_brush_now = is_lmb_held_now && !is_space_held_now &&
-                        timeline_3d_state().is_active_brush_stroke(150ULL);
-                    if (pacer_disabled ||
-                        (!in_brush_now && (g_timeline_bbox_guard.needs_flush(cur_tick_ms, 35ULL) ||
-                                           mm == WM_TIMER || mm == WM_LBUTTONDOWN || mm == WM_MOUSEWHEEL))) {
-                        flush_timeline_bbox_to_hwnd(canvas_h_cur, pacer_disabled || mm == WM_LBUTTONDOWN || mm == WM_MOUSEWHEEL);
+                    RECT cur_tl{};
+                    const bool tl_still_visible = g_temp_loop.get_layout_rect(cur_tl, canvas_h_cur);
+                    const bool cursor_on_tl =
+                        tl_ui_cursor_valid &&
+                        g_temp_loop.has_screen_timeline_rect() &&
+                        g_temp_loop.is_screen_pt_near_timeline(tl_ui_cursor_pt, 16);
+                    const bool pan_drag_now = is_mmb_held_now || is_space_held_now;
+                    bool force_tl_flush = false;
+                    if (g_timeline_bbox_guard.should_flush_pending(
+                            pacer_disabled,
+                            tl_still_visible,
+                            cursor_on_tl,
+                            pan_drag_now,
+                            timeline_3d_state().is_brush_down_active(),
+                            g_pacer_dirty_pending.load(std::memory_order_relaxed),
+                            cur_tick_ms,
+                            mm,
+                            force_tl_flush)) {
+                        flush_timeline_bbox_to_hwnd(canvas_h_cur, force_tl_flush);
                     }
                 }
                 // Engine 72v2: Trigger ONE clean CPU settle paint after pan/zoom/rotate ends or pauses > 45ms
@@ -9232,7 +10173,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             // non-modifier key press, menu/command, or activation event (Space+Drag pan/zoom stays cached!).
             const bool is_space_held = is_space_held_now;
             if (mm == WM_COMMAND || mm == WM_ACTIVATE || mm == WM_SETFOCUS ||
-                mm == WM_RBUTTONDOWN || mm == WM_RBUTTONUP || mm == WM_MBUTTONUP ||
+                mm == WM_RBUTTONDOWN || mm == WM_RBUTTONUP ||
                 mm == WM_SIZE || mm == WM_DISPLAYCHANGE || mm == 0x02E0u) {
                 if (mm == WM_COMMAND) g_canvas_content_gen.fetch_add(1, std::memory_order_release);
                 g_guide_layer_cache.bump_epoch();
@@ -9242,12 +10183,27 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 g_tl_scroll_cache.bump_epoch();
             } else if ((mm == WM_LBUTTONDOWN || mm == WM_LBUTTONUP ||
                         mm == 0x0246u /*WM_POINTERDOWN*/ || mm == 0x0247u /*WM_POINTERUP*/) &&
-                       !(is_space_held && msg->hwnd == canvas_h_cur)) {
+                       !(is_space_held && msg->hwnd == canvas_h_cur) &&
+                       !(msg->hwnd == canvas_h_cur &&
+                         timeline_3d_state().is_active_brush_stroke(3000ULL) &&
+                         [&]() noexcept {
+                             const int32_t l = g_last_canvas_vp_rc[0].load(std::memory_order_relaxed);
+                             const int32_t t = g_last_canvas_vp_rc[1].load(std::memory_order_relaxed);
+                             const int32_t r = g_last_canvas_vp_rc[2].load(std::memory_order_relaxed);
+                             const int32_t b = g_last_canvas_vp_rc[3].load(std::memory_order_relaxed);
+                             if (r <= l || b <= t) return false;
+                             POINT cpt = msg->pt;
+                             return ScreenToClient(canvas_h_cur, &cpt) &&
+                                    cpt.x >= l && cpt.x < r && cpt.y >= t && cpt.y < b;
+                         }())) {
                 g_guide_layer_cache.bump_epoch();
                 g_tl_track_color_cache.bump_epoch();
                 g_tl_find_track_cache.bump_epoch();
                 g_tl_layer_color_cache.bump_epoch();
                 g_tl_scroll_cache.bump_epoch();
+            }
+            if (mm == WM_LBUTTONUP || mm == WM_NCLBUTTONUP || mm == WM_CAPTURECHANGED || mm == WM_CANCELMODE) {
+                g_fast_canvas_pool.set_brush_warm(false);
             } else if (mm == WM_KEYDOWN || mm == WM_SYSKEYDOWN) {
                 const WPARAM vk = msg->wParam;
                 if (vk != VK_SPACE && vk != VK_CONTROL && vk != VK_LCONTROL && vk != VK_RCONTROL &&
@@ -9295,15 +10251,27 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 g_pacer_first_dirty_qpc.load(std::memory_order_relaxed) == 0ULL) {
                 uint64_t exp_i = 0ULL;
                 if (g_pacer_first_input_qpc.compare_exchange_strong(exp_i, iq, std::memory_order_relaxed)) {
-                    ULONG64 icyc = 0ULL;
-                    QueryThreadCycleTime(GetCurrentThread(), &icyc);
-                    g_pacer_first_input_cyc.store(icyc, std::memory_order_relaxed);
+                    if (!timeline_3d_state().is_brush_down_active()) {
+                        ULONG64 icyc = 0ULL;
+                        QueryThreadCycleTime(GetCurrentThread(), &icyc);
+                        g_pacer_first_input_cyc.store(icyc, std::memory_order_relaxed);
+                    } else {
+                        g_pacer_first_input_cyc.store(0ULL, std::memory_order_relaxed);
+                    }
                 }
                 g_pacer_msgs_before_dirty.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
     if (msg && msg->hwnd) {
+        // v3.8.6: Cross-gen / off-UI-thread Stock Mode sync (handles Gen 0 INI reload cleanly on Gen N UI thread!)
+        {
+            const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
+            const uint64_t tog_now  = g_stats.toggle_count.load(std::memory_order_acquire);
+            if (live_now != g_applied_ui_live_state || tog_now != g_applied_ui_toggle_count) {
+                sync_all_ui_features_for_state_on_ui_thread(live_now, false);
+            }
+        }
         // v3.7.6: Advance per-HWND InvalidateRectCoalescer epoch on EVERY WM_PAINT so neither GDI nor D2D
         // UI windows can ever be throttled below the monitor refresh rate!
         if (msg->message == WM_PAINT) {
@@ -9324,7 +10292,8 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     g_slow_pin_rec.note_paint_enter(q, s_wp_freq, false);
                 }
                 tl_rf.begin(q, g_stats.comp_cache_hits.load(std::memory_order_relaxed),
-                               g_stats.comp_cache_misses.load(std::memory_order_relaxed));
+                               g_stats.comp_cache_misses.load(std::memory_order_relaxed),
+                               timeline_3d_state().is_brush_down_active());
                 g_wmpaint_sampler.set_in_wmpaint(true);
                 g_fast_canvas_pool.set_in_frame(true);
             }
@@ -9422,13 +10391,55 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             trigger_canvas_render_refresh();
             return 1;
         }
+        // v3.8.6 FIX: NEVER gate fresh UI clicks, wheel, mouseleave, or button-up hover moves behind
+        // is_active_brush_stroke(400ULL) (which also tripped falsely on MT UI PWOffscreen repaints!).
+        // Only bypass overlay hit-testing during an ACTUAL active brush drag stroke (pen/LMB down).
+        const bool is_click_or_release_msg =
+            (msg->message == WM_LBUTTONDOWN || msg->message == WM_LBUTTONDBLCLK ||
+             msg->message == WM_LBUTTONUP   || msg->message == WM_RBUTTONDOWN   ||
+             msg->message == WM_MOUSEWHEEL  || msg->message == WM_MOUSELEAVE    ||
+             msg->message == WM_CAPTURECHANGED ||
+             msg->message == 0x0246u /*WM_POINTERDOWN*/ || msg->message == 0x0247u /*WM_POINTERUP*/);
+        const bool on_ui_tid_ovr =
+            (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
+        const bool ui_pan_or_drag_held =
+            on_ui_tid_ovr && (tl_ui_space_dn || tl_ui_mmb_dn || tl_ui_lmb_dn);
+        const bool is_hover_move_no_btn =
+            (msg->message == WM_MOUSEMOVE &&
+             (msg->wParam & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0 &&
+             !(on_ui_tid_ovr && tl_ui_space_dn));
+        const bool brush_stroke_physically_down =
+            timeline_3d_state().is_brush_down_active();
+        const bool overlay_skip_brush =
+            !is_key_msg && !is_click_or_release_msg && !is_hover_move_no_btn &&
+            (brush_stroke_physically_down || ui_pan_or_drag_held);
+
         // Feature 10 (v3.5.34, Experimental): Temporary Timeline Loop Points (hotkey + ruler handle drag)
-        // v3.7.33: Bypass mouse-message hit testing completely while actively drawing a brush stroke!
-        const bool temp_loop_skip_brush =
-            !is_key_msg && !g_temp_loop.is_dragging() &&
-            timeline_3d_state().is_active_brush_stroke(400ULL);
+        const bool temp_loop_skip_brush = overlay_skip_brush && !g_temp_loop.is_dragging();
         if (!csp_modal_key_blocked && !temp_loop_skip_brush && g_live_enabled.load(std::memory_order_relaxed) &&
             g_temp_loop.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg, g_cfg_ext)) {
+            return 1;
+        }
+        // Feature 15 (v3.8.4, Experimental): Command Bar Groups (switcher pill + dropdown + hotkeys)
+        const bool cmdbar_skip_brush = overlay_skip_brush && !g_cmdbar_groups.is_menu_open();
+        if (!cmdbar_skip_brush && g_live_enabled.load(std::memory_order_relaxed) &&
+            g_cmdbar_groups.handle_pretranslate_msg(const_cast<MSG*>(msg), current_cmdbar_groups_cfg(), csp_modal_key_blocked)) {
+            return 1;
+        }
+        // Feature 16 (v3.8.5, Experimental): Per-Tool Brush Size Lock (lock icon hover/click + hotkey)
+        if (!csp_modal_key_blocked && !overlay_skip_brush &&
+            g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
+            g_brush_size_lock.handle_pretranslate_msg(
+                const_cast<MSG*>(msg), g_cfg_ext.exp_brush_size_lock,
+                g_cfg_ext.tool_sounds_enabled, g_cfg_ext.brush_size_lock_hotkey)) {
+            return 1;
+        }
+        // Feature 17 (Experimental): Side-by-Side Vertical Divider Drag-to-Resize (mouse + Windows Ink + Wintab)
+        const bool vpanel_skip_brush = overlay_skip_brush && !g_vertical_panel_dock.is_dragging_divider();
+        if (!csp_modal_key_blocked && !vpanel_skip_brush &&
+            g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
+            g_vertical_panel_dock.handle_pretranslate_msg(
+                const_cast<MSG*>(msg), g_cfg_ext.exp_vertical_panel_dock != 0)) {
             return 1;
         }
         // Feature 8 & 8b (Experimental): Playback Mouse Clicks & Scrubbing on canvas
@@ -9445,7 +10456,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             }
         }
         // Feature 9 (v3.5.30, Experimental): Redo Recovery hotkey (default Ctrl+Shift+Alt+Z)
-        if (!csp_modal_key_blocked && g_live_enabled.load(std::memory_order_relaxed) &&
+        if (is_key_msg && !csp_modal_key_blocked && g_live_enabled.load(std::memory_order_relaxed) &&
             g_redo_recovery.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg.enabled, g_cfg_ext, resolve_csp_owner_hwnd())) {
             return 1;
         }
@@ -9610,12 +10621,15 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             dm != WM_PAINT && dm != WM_NCPAINT && dm != WM_ERASEBKGND &&
             dm != WM_KEYDOWN && dm != WM_SYSKEYDOWN && dm != WM_KEYUP && dm != WM_SYSKEYUP && dm != WM_CHAR &&
             dm != WM_QUIT && dm != WM_CLOSE && dm != WM_DESTROY && dm != WM_NCDESTROY;
+        const bool active_pan_zoom_e69 =
+            (tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || g_smooth_viewport.is_animating();
         const bool worth_post =
             safe_msg &&
+            active_pan_zoom_e69 &&
             (g_pacer_dirty_pending.load(std::memory_order_relaxed) ||
              g_vblank_dirty_pacer.has_pending() ||
              dm == WM_MOUSEMOVE || dm == 0x7FF0u || dm == 0x8002u ||
-             dm == WM_MOUSEWHEEL || dm == WM_MOUSEHWHEEL || dm == WM_TIMER);
+             dm == WM_MOUSEWHEEL || dm == WM_MOUSEHWHEEL);
         static thread_local int tl_e69_disp_depth = 0;
         if (worth_post && tl_e69_disp_depth == 0) {
             ++tl_e69_disp_depth;
@@ -9640,7 +10654,11 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             tl_prev_msg_wp      = msg->wParam;
             tl_prev_msg_hwnd    = msg->hwnd;
             tl_prev_msg_end_qpc = rb_qpc_now();
-            QueryThreadCycleTime(GetCurrentThread(), &tl_prev_msg_end_cyc);
+            if (!timeline_3d_state().is_brush_down_active()) {
+                QueryThreadCycleTime(GetCurrentThread(), &tl_prev_msg_end_cyc);
+            } else {
+                tl_prev_msg_end_cyc = 0ULL;
+            }
             return 1;
         }
     }
@@ -9649,7 +10667,11 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         tl_prev_msg_wp      = msg->wParam;
         tl_prev_msg_hwnd    = msg->hwnd;
         tl_prev_msg_end_qpc = rb_qpc_now();
-        QueryThreadCycleTime(GetCurrentThread(), &tl_prev_msg_end_cyc);
+        if (!timeline_3d_state().is_brush_down_active()) {
+            QueryThreadCycleTime(GetCurrentThread(), &tl_prev_msg_end_cyc);
+        } else {
+            tl_prev_msg_end_cyc = 0ULL;
+        }
     }
     return res;
 }
@@ -9976,6 +10998,8 @@ static BOOL WINAPI iat_MoveWindow(
 ) {
     g_win_pt_cache.invalidate();
     g_temp_loop.invalidate_screen_rect();
+    g_cmdbar_groups.invalidate_screen_rect();
+    g_brush_size_lock.invalidate_screen_rect();
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_win32_ui_guards) {
         return fast_move_window_iat(
             g_orig_MoveWindow, hWnd, X, Y, nWidth, nHeight, bRepaint, g_stats, g_cfg.enable_stats
@@ -10050,7 +11074,7 @@ static void write_wave_b_stats_file() noexcept {
             const uint64_t pr_misses = g_prerender_tile_misses.load(std::memory_order_relaxed);
             const uint64_t pr_tot    = pr_hits + pr_misses;
             const double   pr_pct    = (pr_tot > 0ULL) ? (100.0 * static_cast<double>(pr_hits) / static_cast<double>(pr_tot)) : 0.0;
-            std::fprintf(f, "prerender_cache: frames=%llu tile_hits=%llu tile_misses=%llu hit_rate=%.1f%% held=%llu epochs(sc=%llu e3=%llu nr=%llu ur=%llu) undo(raster=%llu full=%llu)\n",
+            std::fprintf(f, "prerender_cache: frames=%llu tile_hits=%llu tile_misses=%llu hit_rate=%.1f%% held=%llu epochs(sc=%llu e3=%llu nr=%llu ur=%llu) undo(raster=%llu batch_raster=%llu full=%llu)\n",
                 static_cast<unsigned long long>(pr_frames),
                 static_cast<unsigned long long>(pr_hits),
                 static_cast<unsigned long long>(pr_misses),
@@ -10061,21 +11085,116 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(timeline_3d_state().non_raster_edit_epoch.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(timeline_3d_state().undo_redo_epoch.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_undo_pure_raster_edits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_undo_batch_raster_hits.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_undo_full_epoch_bumps.load(std::memory_order_relaxed)));
+            std::fprintf(f, "play_start_latency: starts=%llu last(tot=%.2fms pre=%.2f loop=%.2f post=%.2f ctrl=%.2f emit=%.2f f=%llu clr=%d zc=%llu hit=%llu miss=%llu) tot(zc=%llu hit=%llu miss=%llu clears=%llu rva=0x%llX/0x%llX) play_stop(ui_pass=%llu mgr_stop=%llu cmd_res=%llu desync=%llu)\n",
+                static_cast<unsigned long long>(g_play_start_stats.starts.load(std::memory_order_relaxed)),
+                static_cast<double>(g_play_start_stats.last_total_us.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<double>(g_play_start_stats.last_preloop_us.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<double>(g_play_start_stats.last_loop_us.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<double>(g_play_start_stats.last_postloop_us.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<double>(g_play_start_stats.last_ctrl_start_us.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<double>(g_play_start_stats.last_to_first_emit_us.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<unsigned long long>(g_play_start_stats.last_frames.load(std::memory_order_relaxed)),
+                g_play_start_stats.last_clear_flag.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(g_play_start_stats.last_zc_skips.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.last_load_hits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.last_load_misses.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.total_zc_skips.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.total_load_hits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.total_load_misses.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.total_clear_calls.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.last_clear_caller_rva.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_play_start_stats.last_clear_caller2_rva.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_playback_scrub.ui_clicks_passed_through()),
+                static_cast<unsigned long long>(g_playback_scrub.mgr_synced_stops()),
+                static_cast<unsigned long long>(g_playback_scrub.cmd_synced_resumes()),
+                static_cast<unsigned long long>(g_playback_scrub.play_stop_desync_fixes()));
         }
         {
             const auto lp = g_layer_select_popup.stats();
             char last_lp[128]{};
             g_layer_select_popup.copy_last_layer_utf8(last_lp, sizeof(last_lp));
-            std::fprintf(f, "layer_select_popup: shown=%llu sup_vis=%llu sup_same=%llu sup_unfoc=%llu thumbs=%llu icons=%llu panel_vis=%d last=\"%s\"\n",
+            std::fprintf(f, "layer_select_popup: shown=%llu sup_vis=%llu sup_unres=%llu sup_same=%llu sup_unfoc=%llu sup_dis=%llu fail(pid=%llu rd=%llu pr=%llu) thumbs=%llu icons=%llu res=%d panel_vis=%d pos=%u side=%u fade=%u last=\"%s\"\n",
                 static_cast<unsigned long long>(lp.popups_shown),
                 static_cast<unsigned long long>(lp.suppressed_panel_visible),
+                static_cast<unsigned long long>(lp.suppressed_unresolved),
                 static_cast<unsigned long long>(lp.suppressed_same_layer),
                 static_cast<unsigned long long>(lp.suppressed_unfocused),
+                static_cast<unsigned long long>(lp.suppressed_disabled),
+                static_cast<unsigned long long>(lp.probe_id_failed),
+                static_cast<unsigned long long>(lp.read_info_failed),
+                static_cast<unsigned long long>(lp.present_failed),
                 static_cast<unsigned long long>(lp.thumbs_rendered),
                 static_cast<unsigned long long>(lp.icons_rendered),
+                lp.last_resolved_palette ? 1 : 0,
                 lp.last_panel_visible ? 1 : 0,
+                g_cfg_ext.layer_select_popup_pos,
+                g_cfg_ext.layer_select_popup_cursor_side,
+                g_cfg_ext.layer_select_popup_fade_speed,
                 last_lp);
+        }
+        {
+            wchar_t cbg_w[128]{};
+            g_cmdbar_groups.get_status_text(cbg_w, 128);
+            char cbg_u8[256]{};
+            WideCharToMultiByte(CP_UTF8, 0, cbg_w, -1, cbg_u8, sizeof(cbg_u8), nullptr, nullptr);
+            std::fprintf(f, "command_bar_groups: enabled=%d pill_pos=%u status=\"%s\"\n",
+                (g_cfg.enabled && g_cfg_ext.exp_command_bar_groups) ? 1 : 0,
+                g_cfg_ext.cmdbar_group_pill_pos,
+                cbg_u8);
+        }
+        {
+            char hist_diag[512]{};
+            g_file_history.format_diag_line(hist_diag, sizeof(hist_diag));
+            std::fprintf(f, "running_file_history_diag: %s\n", hist_diag);
+        }
+        {
+            const auto slp = shift_line_pressure_engine().stats();
+            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu range=%u..%u%% last=%.3f->%.3f\n",
+                static_cast<unsigned long long>(slp.shift_lines_enhanced),
+                static_cast<unsigned long long>(slp.points_modulated),
+                static_cast<unsigned long long>(slp.bounds_clamped),
+                static_cast<unsigned long long>(slp.mouse_fallbacks),
+                static_cast<unsigned long long>(slp.lift_tail_filtered),
+                static_cast<unsigned long long>(slp.bypass_disabled),
+                static_cast<unsigned long long>(slp.finish_rejected),
+                g_cfg_ext.shift_line_min_pressure_pct,
+                g_cfg_ext.shift_line_max_pressure_pct,
+                slp.last_p_start,
+                slp.last_p_end);
+        }
+        {
+            const auto bsl = g_brush_size_lock.stats();
+            std::fprintf(f, "brush_size_lock: locked=%u active=%d vis=%d paints=%llu toggles=%llu blk(sz=%llu drag=%llu sld=%llu)\n",
+                bsl.locked_tools_count,
+                bsl.active_tool_locked ? 1 : 0,
+                bsl.icon_visible ? 1 : 0,
+                static_cast<unsigned long long>(bsl.icon_paints),
+                static_cast<unsigned long long>(bsl.toggles),
+                static_cast<unsigned long long>(bsl.blocked_resizes),
+                static_cast<unsigned long long>(bsl.blocked_drags),
+                static_cast<unsigned long long>(bsl.blocked_slider_input));
+        }
+        {
+            const auto vd = g_vertical_panel_dock.stats();
+            std::fprintf(f, "vertical_panel_dock: ht=%llu lr=%llu created=%llu appended=%llu collapsed=%llu emptied=%llu active=%llu seh=%llu saves=%llu def=%llu rec=%llu heal=%llu hov=%llu drag=%llu/%llu/%llu\n",
+                static_cast<unsigned long long>(vd.hittest_calls),
+                static_cast<unsigned long long>(vd.hittest_lr_hits),
+                static_cast<unsigned long long>(vd.splits_created),
+                static_cast<unsigned long long>(vd.splits_appended),
+                static_cast<unsigned long long>(vd.splits_collapsed),
+                static_cast<unsigned long long>(vd.splits_emptied),
+                static_cast<unsigned long long>(vd.active_split_rows),
+                static_cast<unsigned long long>(vd.seh_guards_tripped),
+                static_cast<unsigned long long>(vd.persistence_saves),
+                static_cast<unsigned long long>(vd.deferred_reconciles),
+                static_cast<unsigned long long>(vd.palettes_recovered),
+                static_cast<unsigned long long>(vd.degenerate_heals),
+                static_cast<unsigned long long>(vd.divider_hover_hits),
+                static_cast<unsigned long long>(vd.divider_drags_started),
+                static_cast<unsigned long long>(vd.divider_drags_completed),
+                static_cast<unsigned long long>(vd.divider_drags_canceled));
         }
         const uint64_t b_cnt = g_canvas_blit_count.load(std::memory_order_relaxed);
         const uint64_t b_us  = g_canvas_blit_total_us.load(std::memory_order_relaxed);
@@ -10115,7 +11234,7 @@ static void write_wave_b_stats_file() noexcept {
                 }
             }
         }
-        std::fprintf(f, "v376_canvas_pacing: phys_cores=%u workers=%u l3_mb=%.1f fg_1ms=%d dispatches=%llu warm=%llu cold=%llu blits=%llu avg_blit_ms=%.2f all_fps=%.1f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f last_blit=%dx%d mon=%s\n",
+        std::fprintf(f, "v376_canvas_pacing: phys_cores=%u workers=%u l3_mb=%.1f fg_1ms=%d dispatches=%llu warm=%llu cold=%llu inline_c2=%llu blits=%llu avg_blit_ms=%.2f all_fps=%.1f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f last_blit=%dx%d mon=%s\n",
             detect_physical_core_count(),
             g_fast_canvas_pool.worker_count(),
             static_cast<double>(detect_l3_cache_bytes()) / (1024.0 * 1024.0),
@@ -10123,6 +11242,7 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_fast_canvas_pool.dispatches()),
             static_cast<unsigned long long>(g_fast_canvas_pool.warm_wakes()),
             static_cast<unsigned long long>(g_fast_canvas_pool.cold_wakes()),
+            static_cast<unsigned long long>(g_fast_canvas_pool.inline_c2()),
             static_cast<unsigned long long>(b_cnt),
             avg_blit_ms,
             est_fps,
@@ -10152,6 +11272,25 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(t_nint), t_nms, t_fps,
                 static_cast<unsigned long long>(s_blits), s_bms,
                 static_cast<unsigned long long>(s_nint), s_nms, s_fps);
+            static const char* const kBktNames[3] = { "small(<262k)", "med(262k-1.5M)", "full(>=1.5M)" };
+            for (int bi = 0; bi < 3; ++bi) {
+                const uint64_t on_n  = g_ab_bkt_cnt[1][bi].load(std::memory_order_relaxed);
+                const uint64_t on_r  = g_ab_bkt_rend_us[1][bi].load(std::memory_order_relaxed);
+                const uint64_t on_b  = g_ab_bkt_blit_us[1][bi].load(std::memory_order_relaxed);
+                const uint64_t off_n = g_ab_bkt_cnt[0][bi].load(std::memory_order_relaxed);
+                const uint64_t off_r = g_ab_bkt_rend_us[0][bi].load(std::memory_order_relaxed);
+                const uint64_t off_b = g_ab_bkt_blit_us[0][bi].load(std::memory_order_relaxed);
+                if (on_n > 0 || off_n > 0) {
+                    const double on_rms  = on_n  ? (static_cast<double>(on_r)  / (static_cast<double>(on_n)  * 1000.0)) : 0.0;
+                    const double on_bms  = on_n  ? (static_cast<double>(on_b)  / (static_cast<double>(on_n)  * 1000.0)) : 0.0;
+                    const double off_rms = off_n ? (static_cast<double>(off_r) / (static_cast<double>(off_n) * 1000.0)) : 0.0;
+                    const double off_bms = off_n ? (static_cast<double>(off_b) / (static_cast<double>(off_n) * 1000.0)) : 0.0;
+                    std::fprintf(f, "v386_ab_%s: on(n=%llu rend=%.2fms blit=%.2fms) | off(n=%llu rend=%.2fms blit=%.2fms)\n",
+                        kBktNames[bi],
+                        static_cast<unsigned long long>(on_n), on_rms, on_bms,
+                        static_cast<unsigned long long>(off_n), off_rms, off_bms);
+                }
+            }
         }
         const uint64_t cel_h = g_cel_label_cache.hits();
         const uint64_t cel_m = g_cel_label_cache.misses();
@@ -11048,6 +12187,9 @@ static uint64_t __fastcall detour_apply_workspace(void* ur_app, void* a2, int32_
         g_file_history.on_after_first_workspace_applied();
         g_redo_recovery.on_after_first_workspace_applied();
     }
+    g_cmdbar_groups.on_workspace_applied(current_cmdbar_groups_cfg());
+    g_brush_size_lock.invalidate_screen_rect();
+    g_vertical_panel_dock.on_workspace_applied();
     return ret;
 }
 
@@ -11231,6 +12373,8 @@ static void initialize_once() {
     g_features_panel.set_hot_reload_callback(&request_hot_reload_from_ui);
     TurboFeaturesPanel::set_redo_recovery_hooks(&on_ui_redo_recover, &on_ui_redo_status);
     TurboFeaturesPanel::set_temp_loop_hooks(&on_ui_temp_loop_toggle, &on_ui_temp_loop_status);
+    TurboFeaturesPanel::set_cmdbar_groups_hooks(&on_ui_cmdbar_open_menu, &on_ui_cmdbar_status);
+    TurboFeaturesPanel::set_brush_size_lock_hooks(&on_ui_brush_lock_toggle, &on_ui_brush_lock_unlock_all, &on_ui_brush_lock_status);
     TurboFeaturesPanel::set_refresh_canvas_hook(&trigger_canvas_render_refresh);
     TurboFeaturesPanel::set_expanded_actions_hooks(
         &on_ui_exp_actions_studio, &on_ui_exp_actions_record, &on_ui_exp_actions_run, &on_ui_exp_actions_status);
@@ -11246,10 +12390,16 @@ static void initialize_once() {
     g_d3d11_presenter.init(base);
     g_playback_scrub.init(base);
     g_playback_scrub.bind_temp_loop_query(&query_temp_loop_for_scrub);
+    g_playback_scrub.bind_timeline_exclude_rect(&query_timeline_layout_rect_for_scrub);
     g_redo_recovery.init(base);
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    g_cmdbar_groups.init(base);
+    g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
+    g_brush_size_lock.init(base);
+    g_vertical_panel_dock.init(reinterpret_cast<uintptr_t>(base), paths::data_dir());
+    g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
     g_layer_select_popup.init(base);
     create_ui_panel_msg_hwnd();
     g_prefs_ui.init(base, &g_auto_tool, &g_file_history, &commit_prefs_from_ui, &open_features_panel_from_prefs);
@@ -11279,6 +12429,8 @@ static void initialize_once() {
     const int active = install_all_hooks(hMain, base, false);
     VersionAndTraceManager::finish_hook_session_summary(active);
     g_active_gen_cb = make_this_gen_callbacks();
+    g_applied_ui_live_state   = g_live_enabled.load(std::memory_order_acquire);
+    g_applied_ui_toggle_count = g_stats.toggle_count.load(std::memory_order_acquire);
 
     // Register normal-exit hook (runs BEFORE ExitProcess terminates worker threads / takes Loader Lock!)
     std::atexit(&on_process_atexit);
@@ -11491,6 +12643,9 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                 reinterpret_cast<void*>(&iat_SetClassLongPtrW), g_my_generation, &orig_sclp)) {
             g_orig_SetClassLongPtrW = reinterpret_cast<SetClassLongPtrWFn>(orig_sclp);
             g_temp_loop.bind_raw_set_class_long_ptr(g_orig_SetClassLongPtrW);
+            g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, g_orig_SetClassLongPtrW);
+            g_brush_size_lock.bind_raw_set_class_long_ptr(g_orig_SetClassLongPtrW);
+            g_vertical_panel_dock.bind_raw_set_class_long_ptr(g_orig_SetClassLongPtrW);
             if (!is_hot_reload) {
                 log_init("[CSP-Turbo v3.5.6] Engine 12b ACTIVE: SetClassLongPtrW(GCLP_HCURSOR) Indirect IAT Guard.");
             }
@@ -11554,6 +12709,24 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                              reinterpret_cast<void*>(&detour_brush_mouse_up),
                              kRvaBrushMouseUp, kPrologueBrushMouseUp, sizeof(kPrologueBrushMouseUp))) {
             g_orig_brush_mouse_up = reinterpret_cast<BrushToolMouseFn>(g_brush_mouse_up_hook.trampoline());
+        }
+        if (install_sym_hook(g_brush_mouse_drag_hook, base, "PWBrushTool::MouseDrag",
+                             reinterpret_cast<void*>(&detour_brush_mouse_drag),
+                             kRvaBrushMouseDrag, kPrologueBrushMouseDrag, sizeof(kPrologueBrushMouseDrag))) {
+            g_orig_brush_mouse_drag = reinterpret_cast<BrushToolMouseFn>(g_brush_mouse_drag_hook.trampoline());
+        }
+        if (install_sym_hook(g_brush_draw_straight_line_hook, base, "PWBrushToolStroke::DrawStraightLine",
+                             reinterpret_cast<void*>(&detour_brush_draw_straight_line),
+                             kRvaBrushDrawStraightLine, kPrologueBrushDrawStraightLine, sizeof(kPrologueBrushDrawStraightLine)) &&
+            install_sym_hook_rip(g_stroke_finish_points_hook, base, "PWVectorStroke::FinishPoints",
+                                 reinterpret_cast<void*>(&detour_stroke_finish_points), 12,
+                                 kRvaStrokeFinishPoints, kPrologueStrokeFinishPoints, sizeof(kPrologueStrokeFinishPoints))) {
+            g_orig_brush_draw_straight_line = reinterpret_cast<BrushDrawStraightLineFn>(g_brush_draw_straight_line_hook.trampoline());
+            g_orig_stroke_finish_points     = reinterpret_cast<StrokeFinishPointsFn>(g_stroke_finish_points_hook.trampoline());
+            ++active;
+            if (!is_hot_reload) {
+                log_init("[CSP-Turbo v3.8.4] Shift-Line Pressure ACTIVE: PWBrushTool::MouseDrag + DrawStraightLine (0x14326A270) + FinishPoints (0x142412A90).");
+            }
         }
         log_init("[CSP-Turbo v3.7.2] Engine 15 v4 + Engine 25 ACTIVE: PWTimeLineFrame Cache + Held-Frame Dedup + Zero-Syscall Brush Tracker.");
     } else {
@@ -12392,6 +13565,106 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     } else {
         log_init("[CSP-Turbo v3.7.46] Engine 82 SKIPPED: prologue mismatch.");
     }
+    // Engine 82b: Pre-Cache Clear & Zero-Copy LoadPreCachedFrame + PlayMgr Start/Stop/PlayStartCmd hooks
+    if (install_sym_hook(g_clear_precache_hook, base, "CanvasViewRenderer::ClearPreCache",
+            reinterpret_cast<void*>(&detour_clear_precache),
+            kRvaClearPreCache, kPrologueClearPreCache, sizeof(kPrologueClearPreCache))) {
+        g_orig_clear_precache = reinterpret_cast<ClearPreCacheFn>(g_clear_precache_hook.trampoline());
+        ++active;
+    }
+    if (install_sym_hook(g_load_precached_frame_hook, base, "CanvasViewRenderer::LoadPreCachedFrame",
+            reinterpret_cast<void*>(&detour_load_precached_frame),
+            kRvaLoadPreCachedFrame, kPrologueLoadPreCachedFrame, sizeof(kPrologueLoadPreCachedFrame))) {
+        g_orig_load_precached_frame = reinterpret_cast<LoadPreCachedFrameFn>(g_load_precached_frame_hook.trampoline());
+        ++active;
+    }
+    if (install_sym_hook(g_play_mgr_start_hook, base, "PlayMgr::Start",
+            reinterpret_cast<void*>(&detour_play_mgr_start),
+            kRvaPlayMgrStart, kProloguePlayMgrStart, sizeof(kProloguePlayMgrStart))) {
+        g_orig_play_mgr_start = reinterpret_cast<PlayMgrStartFn>(g_play_mgr_start_hook.trampoline());
+        ++active;
+    }
+    if (install_sym_hook(g_play_mgr_stop_hook, base, "PlayMgr::Stop",
+            reinterpret_cast<void*>(&detour_play_mgr_stop),
+            kRvaPlayMgrStop, kProloguePlayMgrStop, sizeof(kProloguePlayMgrStop))) {
+        g_orig_play_mgr_stop = reinterpret_cast<PlayMgrStopFn>(g_play_mgr_stop_hook.trampoline());
+        ++active;
+    }
+    if (install_sym_hook(g_play_start_cmd_hook, base, "PlayMgr::PlayStartCmd",
+            reinterpret_cast<void*>(&detour_play_start_cmd),
+            kRvaPlayStartCmd, kProloguePlayStartCmd, sizeof(kProloguePlayStartCmd))) {
+        g_orig_play_start_cmd = reinterpret_cast<PlayStartCmdFn>(g_play_start_cmd_hook.trampoline());
+        ++active;
+    }
+    // Feature 15 (v3.8.4, Experimental): Command Bar Groups
+    if (install_sym_hook(g_tb_place_buttons_hook, base, "URToolBarView::PlaceButtons",
+            reinterpret_cast<void*>(&detour_tb_place_buttons),
+            kRvaToolBarPlaceButtons, kPrologueToolBarPlaceButtons, sizeof(kPrologueToolBarPlaceButtons)) &&
+        install_sym_hook(g_tb_notify_changed_hook, base, "URToolBarModel::NotifyChanged",
+            reinterpret_cast<void*>(&detour_tb_notify_changed),
+            kRvaToolBarNotifyChanged, kPrologueToolBarNotifyChanged, sizeof(kPrologueToolBarNotifyChanged)) &&
+        install_sym_hook(g_tb_save_default_hook, base, "URToolBarModel::SaveDefault",
+            reinterpret_cast<void*>(&detour_tb_save_default),
+            kRvaToolBarSaveDefault, kPrologueToolBarSaveDefault, sizeof(kPrologueToolBarSaveDefault))) {
+        g_orig_tb_place_buttons  = reinterpret_cast<ToolBarPlaceButtonsFn>(g_tb_place_buttons_hook.trampoline());
+        g_orig_tb_notify_changed = reinterpret_cast<ToolBarModelNotifyChangedFn>(g_tb_notify_changed_hook.trampoline());
+        g_orig_tb_save_default   = reinterpret_cast<ToolBarModelSaveDefaultFn>(g_tb_save_default_hook.trampoline());
+        g_cmdbar_groups.bind_trampolines(g_orig_tb_notify_changed, g_orig_tb_save_default);
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v3.8.4] Command Bar Groups ACTIVE: URToolBarView::PlaceButtons + URToolBarModel::NotifyChanged/SaveDefault.");
+        }
+    }
+    // Feature 16 (v3.8.5, Experimental): Per-Tool Brush Size Lock
+    if (g_sym_table.require_engine("Feature 16 (Brush Size Lock)",
+            {"PWToolManager::SetParamSLength", "PWToolManager::SetParamSLengthOnVData", "PWBrushSizeChange::MouseDrag"},
+            {"PWToolManager::GetMainToolMgr", "PWToolManager::GetActiveVData", "SharedPtr::Dtor"},
+            {"PWAppContextPtr"},
+            {"URApp.dock_mgr", "PWSash.win_px", "PWSash.win_ctrl"},
+            {},
+            is_hot_reload ? nullptr : &log_init) &&
+        install_sym_hook(g_set_param_slength_hook, base, "PWToolManager::SetParamSLength",
+            reinterpret_cast<void*>(&detour_set_param_slength),
+            kRvaSetParamSLength, kPrologueSetParamSLength, sizeof(kPrologueSetParamSLength)) &&
+        install_sym_hook(g_set_param_slength_vd_hook, base, "PWToolManager::SetParamSLengthOnVData",
+            reinterpret_cast<void*>(&detour_set_param_slength_on_vdata),
+            kRvaSetParamSLengthOnVData, kPrologueSetParamSLengthOnVData, sizeof(kPrologueSetParamSLengthOnVData)) &&
+        install_sym_hook(g_brush_size_drag_hook, base, "PWBrushSizeChange::MouseDrag",
+            reinterpret_cast<void*>(&detour_brush_size_change_drag),
+            kRvaBrushSizeChangeDrag, kPrologueBrushSizeChangeDrag, sizeof(kPrologueBrushSizeChangeDrag))) {
+        g_orig_set_param_slength    = reinterpret_cast<SetParamSLengthFn>(g_set_param_slength_hook.trampoline());
+        g_orig_set_param_slength_vd = reinterpret_cast<SetParamSLengthOnVDataFn>(g_set_param_slength_vd_hook.trampoline());
+        g_orig_brush_size_drag      = reinterpret_cast<BrushSizeChangeDragFn>(g_brush_size_drag_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v3.8.5] Brush Size Lock ACTIVE: SetParamSLength + SetParamSLengthOnVData + PWBrushSizeChange::MouseDrag.");
+        }
+    }
+    // Feature 17 (v3.8.5, Experimental): Side-by-Side Panel Docking (Vertical Divider Splits)
+    if (g_sym_table.require_engine("Feature 17 (Vertical Panel Docking)",
+            {"PWBooth::OnDropView", "PWBooth::ExecuteDrop", "PWDock::OnChildRemoved"},
+            {"PWDock::Create", "PWDock::InsertBefore", "PWDock::Append"},
+            {"DropViewEventSymAnchor"},
+            {"PWDock.slots_beg", "PWDock.orient", "PWDock.flags"},
+            {"PWDock", "PWBooth"},
+            is_hot_reload ? nullptr : &log_init) &&
+        install_sym_hook(g_booth_ondrop_hook, base, "PWBooth::OnDropView",
+            reinterpret_cast<void*>(&detour_booth_on_drop_view),
+            kRvaBoothOnDropView, kPrologueBoothOnDropView, sizeof(kPrologueBoothOnDropView)) &&
+        install_sym_hook(g_booth_execdrop_hook, base, "PWBooth::ExecuteDrop",
+            reinterpret_cast<void*>(&detour_booth_execute_drop),
+            kRvaBoothExecuteDrop, kPrologueBoothExecuteDrop, sizeof(kPrologueBoothExecuteDrop)) &&
+        install_sym_hook(g_dock_childrem_hook, base, "PWDock::OnChildRemoved",
+            reinterpret_cast<void*>(&detour_dock_on_child_removed),
+            kRvaDockOnChildRemoved, kPrologueDockOnChildRemoved, sizeof(kPrologueDockOnChildRemoved))) {
+        g_orig_booth_ondrop   = reinterpret_cast<VerticalPanelDockEngine::FnBoothOnDropView>(g_booth_ondrop_hook.trampoline());
+        g_orig_booth_execdrop = reinterpret_cast<VerticalPanelDockEngine::FnBoothExecuteDrop>(g_booth_execdrop_hook.trampoline());
+        g_orig_dock_childrem  = reinterpret_cast<VerticalPanelDockEngine::FnDockOnChildRemoved>(g_dock_childrem_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v3.8.5] Side-by-Side Panel Docking ACTIVE: PWBooth::OnDropView + ExecuteDrop + PWDock::OnChildRemoved.");
+        }
+    }
     // Engine 49v2: Universal WM_PAINT partial-row slab-zero guard (PWOffscreen::LockTile @ 0x3455C90)
     if (install_sym_hook(g_pwoff_lock_tile_hook, base, "PWOffscreen::LockTile",
             reinterpret_cast<void*>(&detour_pwoff_lock_tile),
@@ -12514,6 +13787,7 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         if (ok_cs) g_orig_timeline_ctrl_start  = reinterpret_cast<TimelineCtrlStartFn>(g_timeline_ctrl_start_hook.trampoline());
         if (ok_tk) g_orig_timeline_player_tick = reinterpret_cast<TimelinePlayerTickFn>(g_timeline_player_tick_hook.trampoline());
         g_playback_scrub.bind_orig_emit(g_orig_timeline_emit_frame, &detour_timeline_set_frame, g_orig_timeline_ctrl_start);
+        g_playback_scrub.bind_play_mgr_handlers(g_orig_play_mgr_stop, &toggle_native_play_stop_for_scrub);
         if (ok_cs && ok_tk) {
             ++active;
             log_init("[CSP-Turbo v3.7.0] Feature 8 ACTIVE (Experimental): Playback Mouse Scrubbing & Clicks.");
@@ -13024,13 +14298,21 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_d3d11_presenter.init(base);
     g_playback_scrub.init(base);
     g_playback_scrub.bind_temp_loop_query(&query_temp_loop_for_scrub);
+    g_playback_scrub.bind_timeline_exclude_rect(&query_timeline_layout_rect_for_scrub);
     g_redo_recovery.init(base);
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    g_cmdbar_groups.init(base);
+    g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
+    g_brush_size_lock.init(base);
+    g_vertical_panel_dock.init(reinterpret_cast<uintptr_t>(base), paths::data_dir());
+    g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
     g_layer_select_popup.init(base);
     TurboFeaturesPanel::set_redo_recovery_hooks(&on_ui_redo_recover, &on_ui_redo_status);
     TurboFeaturesPanel::set_temp_loop_hooks(&on_ui_temp_loop_toggle, &on_ui_temp_loop_status);
+    TurboFeaturesPanel::set_cmdbar_groups_hooks(&on_ui_cmdbar_open_menu, &on_ui_cmdbar_status);
+    TurboFeaturesPanel::set_brush_size_lock_hooks(&on_ui_brush_lock_toggle, &on_ui_brush_lock_unlock_all, &on_ui_brush_lock_status);
     TurboFeaturesPanel::set_refresh_canvas_hook(&trigger_canvas_render_refresh);
     TurboFeaturesPanel::set_expanded_actions_hooks(
         &on_ui_exp_actions_studio, &on_ui_exp_actions_record, &on_ui_exp_actions_run, &on_ui_exp_actions_status);
@@ -13063,6 +14345,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_features_panel.hot_upgrade_wndproc(&g_cfg, &commit_prefs_from_ui, &request_hot_reload_from_ui);
     g_auto_tool.hot_upgrade_wndproc(base, &g_orig_select_subtool, &log_init);
     g_expanded_actions.rebind_palette_symbols(base);
+    g_file_history.update_config(g_cfg);
     g_file_history.rebind_palette_symbols(base);
     g_redo_recovery.rebind_palette_symbols(base);
     g_file_history.mark_session_running_fast();
@@ -13076,6 +14359,18 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_active_engines_count  = active;
     ctx->out_callbacks      = make_this_gen_callbacks();
     ctx->out_active_engines = active;
+    g_applied_ui_live_state   = g_live_enabled.load(std::memory_order_acquire);
+    g_applied_ui_toggle_count = g_stats.toggle_count.load(std::memory_order_acquire);
+    if (!g_applied_ui_live_state) {
+        // If CSP was already toggled to Stock Mode before hot-reload, ensure all Gen N overlays & Command Bar are reverted!
+        sync_all_ui_features_for_state_on_ui_thread(false, false);
+    }
+    if (const uint32_t healed = g_vertical_panel_dock.recover_orphaned_palettes_ui_thread(); healed > 0) {
+        char hmsg[160]{};
+        std::snprintf(hmsg, sizeof(hmsg),
+            "[CSP-Turbo] VerticalPanelDock self-healed %u orphaned/degenerate palette(s) on hot-reload.", healed);
+        log_init(hmsg);
+    }
     g_autobench.start(make_autobench_callbacks());
     if (active > 0) {
         play_turbo_sound(TurboSoundId::HotReloadOk);
@@ -13116,6 +14411,9 @@ static void on_dll_process_detach(bool process_terminating) {
             g_smart_fill.commit_and_clear_session(false);
             sf::fill::smart::clearSmartFillScratchPool();
             g_temp_loop.shutdown();
+            g_cmdbar_groups.shutdown();
+            g_brush_size_lock.shutdown(false);
+            g_vertical_panel_dock.shutdown();
             g_layer_select_popup.shutdown(false);
             g_redo_recovery.shutdown_release_all();
             g_ui_cache.release_all();
@@ -13147,6 +14445,9 @@ static void on_dll_process_detach(bool process_terminating) {
         g_tl_scroll_cache.release_all();
         g_expanded_actions.shutdown();
         g_temp_loop.shutdown();
+        g_cmdbar_groups.shutdown();
+        g_brush_size_lock.shutdown(false);
+        g_vertical_panel_dock.shutdown();
         g_layer_select_popup.shutdown(false);
         g_redo_recovery.shutdown_release_all();
         flush_wave_b_stats_log(true);

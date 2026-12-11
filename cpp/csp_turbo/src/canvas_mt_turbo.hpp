@@ -990,6 +990,21 @@ public:
                         blend_mode, opacity, flags, use_color, color_ptr, use_mask, mask_ptr);
         }
 
+        // v3.8.6 FAST-BAIL: Avoid 8 indirect CSP helper calls on 70,707+ tiny or non-Normal
+        // brush-dab calls that cannot use either direct_sparse_ok or MT!
+        const int64_t raw_area = (w > 0 && h > 0) ? (static_cast<int64_t>(w) * static_cast<int64_t>(h)) : 0LL;
+        if (raw_area <= 0LL) {
+            return orig(dst_off, dst_x, dst_y, w, h, src_off, src_x, src_y,
+                        blend_mode, opacity, flags, use_color, color_ptr, use_mask, mask_ptr);
+        }
+        const int64_t fast_min_mt = prefer_inline ? 786432LL : 524288LL;
+        const bool can_sparse = (blend_mode == 0 && use_color == 0 && use_mask == 0 && raw_area >= 4096LL);
+        const bool can_mt     = (max_threads > 1 && w >= 256 && raw_area >= fast_min_mt);
+        if (!can_sparse && !can_mt && !(blend_mode == 0 && opacity == 0 && use_mask == 0)) {
+            return orig(dst_off, dst_x, dst_y, w, h, src_off, src_x, src_y,
+                        blend_mode, opacity, flags, use_color, color_ptr, use_mask, mask_ptr);
+        }
+
         const int32_t dw = fn_get_w_(dst_off);
         const int32_t dh = fn_get_h_(dst_off);
         const int32_t sw = fn_get_w_(src_off);
@@ -1050,7 +1065,8 @@ public:
                 int32_t by0[kMaxBands]{}, by1[kMaxBands]{};
                 int32_t nb = 1;
                 const bool wide_strip_mt =
-                    (max_threads > 1 && adj_h <= tile_h * 2 && adj_w >= tile_w * 2 && area >= 262144LL);
+                    (max_threads > 1 && adj_h <= tile_h * 2 && adj_w >= tile_w * 2 &&
+                     area >= (prefer_inline ? 524288LL : 262144LL));
                 if (wide_strip_mt) {
                     const int32_t req_bands = static_cast<int32_t>(std::min<uint32_t>(max_threads, static_cast<uint32_t>(kMaxBands)));
                     nb = split_tile_aligned_bands(adj_dx, adj_dx + adj_w, tile_w, req_bands, bx0, bx1);
@@ -1461,7 +1477,8 @@ public:
             int32_t by0[kMaxBands]{}, by1[kMaxBands]{};
             int32_t nb = 1;
             const bool wide_strip_mt =
-                (max_threads > 1 && ch <= tile_h * 2 && cw >= tile_w * 2 && area >= 262144LL);
+                (max_threads > 1 && ch <= tile_h * 2 && cw >= tile_w * 2 &&
+                 area >= (prefer_inline ? 524288LL : 262144LL));
             if (wide_strip_mt) {
                 const int32_t req_bands = static_cast<int32_t>(std::min<uint32_t>(max_threads, static_cast<uint32_t>(kMaxBands)));
                 nb = split_tile_aligned_bands(x0, x1, tile_w, req_bands, bx0, bx1);
@@ -1743,7 +1760,8 @@ public:
             int32_t by0[kMaxBands]{}, by1[kMaxBands]{};
             int32_t nb = 1;
             const bool wide_strip_mt =
-                (max_threads > 1 && adj_h <= tile_h * 2 && adj_w >= tile_w * 2 && area >= 262144LL);
+                (max_threads > 1 && adj_h <= tile_h * 2 && adj_w >= tile_w * 2 &&
+                 area >= (prefer_inline ? 524288LL : 262144LL));
             if (wide_strip_mt) {
                 const int32_t req_bands = static_cast<int32_t>(std::min<uint32_t>(max_threads, static_cast<uint32_t>(kMaxBands)));
                 nb = split_tile_aligned_bands(adj_dx, adj_dx + adj_w, tile_w, req_bands, bx0, bx1);

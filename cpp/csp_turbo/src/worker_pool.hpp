@@ -500,11 +500,13 @@ public:
         // are never starved, while intra-frame ClearRect->ParallelFor->CopyRect->Blit wakes in <0.5us!).
         warm_ticks_          = (qpc_freq_.QuadPart * 120LL) / 1000000LL;
         burst_warm_ticks_    = (qpc_freq_.QuadPart * 1200LL) / 1000000LL;
+        stroke_warm_ticks_   = (qpc_freq_.QuadPart * 4500LL) / 1000000LL;
         burst_window_ticks_  = (qpc_freq_.QuadPart * 30000LL) / 1000000LL;
 
         const uint32_t phys = detect_physical_core_count();
-        // Reserve 2 physical cores for OS/DWM/input hooks on >=6-core CPUs (UI + up to 5 workers on 8C)
-        uint32_t target_total = (phys >= 6u) ? (phys - 2u) : phys;
+        // Reserve 1 physical core for OS/DWM/Wintab (matches interactive_cap = phys - 1 in detour_parallel_for:
+        // UI + 6 workers = 7 physical cores on 8C X3D for large soft brushes, 0 core starvation!).
+        uint32_t target_total = (phys > 2u) ? (phys - 1u) : phys;
         if (requested_total_threads >= 2u && requested_total_threads < target_total) {
             target_total = requested_total_threads;
         }
@@ -553,11 +555,13 @@ public:
     uint64_t dispatches()   const noexcept { return stat_dispatches_.load(std::memory_order_relaxed); }
     uint64_t warm_wakes()   const noexcept { return stat_warm_wakes_.load(std::memory_order_relaxed); }
     uint64_t cold_wakes()   const noexcept { return stat_cold_wakes_.load(std::memory_order_relaxed); }
+    uint64_t inline_c2()    const noexcept { return stat_inline_c2_.load(std::memory_order_relaxed); }
     bool     is_busy()      const noexcept { return busy_.load(std::memory_order_acquire); }
     const std::atomic<bool>* busy_flag_ptr() const noexcept { return &busy_; }
     int64_t  warm_ticks()   const noexcept { return warm_ticks_; }
     int64_t  qpc_freq()     const noexcept { return qpc_freq_.QuadPart; }
     void     set_in_frame(bool active) noexcept { in_frame_.store(active, std::memory_order_release); }
+    void     set_brush_warm(bool active) noexcept { brush_warm_.store(active, std::memory_order_release); }
 
     bool dispatch(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) noexcept {
         if (count <= 0) return false;
@@ -570,6 +574,32 @@ public:
             }
             g_in_parallel_for = prev;
             return false;
+        }
+
+        // v3.8.6 FIX: Tiny 2-item brush dabs (15x14..114x114) take <20-60us inline vs 150-250us
+        // cold WaitOnAddress wakeup! When worker 0 is sleeping AND recent count==2 items averaged
+        // < 130us/item, run inline with 0 kernel wakes. Probe every 32nd call so heavy multi-layer
+        // 2-tile dabs (>=130us/item) immediately re-enable MT!
+        if (count == 2 && workers_[0].sleeping.load(std::memory_order_relaxed)) {
+            const uint32_t ema_us = ema_c2_item_us_.load(std::memory_order_relaxed);
+            const uint32_t seq    = c2_probe_seq_.fetch_add(1, std::memory_order_relaxed);
+            if (ema_us < 130u && (seq & 31u) != 0u) {
+                LARGE_INTEGER t0{}, t1{};
+                QueryPerformanceCounter(&t0);
+                const bool prev = g_in_parallel_for;
+                g_in_parallel_for = true;
+                invoke(payload, 0);
+                invoke(payload, 1);
+                g_in_parallel_for = prev;
+                QueryPerformanceCounter(&t1);
+                const uint64_t per_item_us = (t1.QuadPart > t0.QuadPart)
+                    ? static_cast<uint64_t>(((t1.QuadPart - t0.QuadPart) * 500000LL) / qpc_freq_.QuadPart)
+                    : 1ULL;
+                const uint32_t clamped = static_cast<uint32_t>(std::min<uint64_t>(per_item_us, 50000ULL));
+                ema_c2_item_us_.store((ema_us * 3u + clamped) >> 2, std::memory_order_relaxed);
+                stat_inline_c2_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
         }
 
         bool expected = false;
@@ -629,7 +659,22 @@ public:
 
         const bool prev = g_in_parallel_for;
         g_in_parallel_for = true;
-        drain_work();
+        if (count == 2) {
+            LARGE_INTEGER c2_t0{}, c2_t1{};
+            QueryPerformanceCounter(&c2_t0);
+            const int32_t done_here = drain_work_counted();
+            QueryPerformanceCounter(&c2_t1);
+            if (done_here > 0) {
+                const uint64_t elapsed_us = (c2_t1.QuadPart > c2_t0.QuadPart)
+                    ? static_cast<uint64_t>(((c2_t1.QuadPart - c2_t0.QuadPart) * 1000000LL) / qpc_freq_.QuadPart)
+                    : 1ULL;
+                const uint32_t per_item = static_cast<uint32_t>(std::min<uint64_t>(elapsed_us / static_cast<uint64_t>(done_here), 50000ULL));
+                const uint32_t old_ema  = ema_c2_item_us_.load(std::memory_order_relaxed);
+                ema_c2_item_us_.store((old_ema * 3u + per_item) >> 2, std::memory_order_relaxed);
+            }
+        } else {
+            drain_work();
+        }
         g_in_parallel_for = prev;
 
         uint32_t rem = remaining_.load(std::memory_order_acquire);
@@ -655,16 +700,23 @@ private:
         uint32_t        worker_idx;
     };
 
-    inline void drain_work() noexcept {
+    inline int32_t drain_work_counted() noexcept {
         const int32_t cnt = job_count_;
         const ParallelForInvokeFn fn = job_invoke_;
         void* const ctx = job_payload_;
+        int32_t done = 0;
         while (true) {
             if (next_idx_.load(std::memory_order_relaxed) >= cnt) break;
             const int32_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
             if (idx >= cnt) break;
             fn(ctx, idx);
+            ++done;
         }
+        return done;
+    }
+
+    inline void drain_work() noexcept {
+        (void)drain_work_counted();
     }
 
     void drain_work_seh() noexcept {
@@ -687,9 +739,13 @@ private:
         while (true) {
             uint32_t cur_gen = w.wake_gen.load(std::memory_order_acquire);
             if (cur_gen == seen_gen && had_job && warm_ticks_ > 0) {
-                const uint32_t burst_w = active_burst_workers_.load(std::memory_order_relaxed);
-                const bool     in_frm  = in_frame_.load(std::memory_order_acquire);
-                const int64_t  eff_warm = (in_frm && worker_idx < burst_w) ? burst_warm_ticks_ : warm_ticks_;
+                const uint32_t burst_w  = active_burst_workers_.load(std::memory_order_relaxed);
+                const bool     in_frm   = in_frame_.load(std::memory_order_acquire);
+                const bool     stroke_w = brush_warm_.load(std::memory_order_acquire);
+                const int64_t  eff_warm =
+                    (in_frm && worker_idx < burst_w) ? burst_warm_ticks_ :
+                    (stroke_w && worker_idx < 2u && burst_w >= 1u) ? stroke_warm_ticks_ :
+                    warm_ticks_;
                 LARGE_INTEGER t0{}, t1{};
                 QueryPerformanceCounter(&t0);
                 while (cur_gen == seen_gen) {
@@ -701,7 +757,10 @@ private:
                     QueryPerformanceCounter(&t1);
                     const int64_t elapsed = t1.QuadPart - t0.QuadPart;
                     if (elapsed >= eff_warm) break;
-                    if (in_frm && !in_frame_.load(std::memory_order_relaxed) && elapsed >= warm_ticks_) break;
+                    const bool still_frm = in_frame_.load(std::memory_order_relaxed);
+                    const bool still_stk = (worker_idx < 2u && brush_warm_.load(std::memory_order_relaxed));
+                    if (in_frm && !still_frm && !still_stk && elapsed >= warm_ticks_) break;
+                    if (stroke_w && !still_stk && !still_frm && elapsed >= warm_ticks_) break;
                 }
             }
             while (cur_gen == seen_gen) {
@@ -731,12 +790,16 @@ private:
     std::atomic<bool>      stop_{false};
     std::atomic<bool>      busy_{false};
     std::atomic<bool>      in_frame_{false};
+    std::atomic<bool>      brush_warm_{false};
     LARGE_INTEGER          qpc_freq_{};
     int64_t                warm_ticks_         = 0;
     int64_t                burst_warm_ticks_   = 0;
+    int64_t                stroke_warm_ticks_  = 0;
     int64_t                burst_window_ticks_ = 0;
     std::atomic<int64_t>   last_dispatch_qpc_{0};
     std::atomic<uint32_t>  active_burst_workers_{0};
+    std::atomic<uint32_t>  ema_c2_item_us_{200u};
+    std::atomic<uint32_t>  c2_probe_seq_{0u};
 
     alignas(64) std::atomic<int32_t>  next_idx_{0};
     alignas(64) std::atomic<uint32_t> remaining_{0};
@@ -753,6 +816,7 @@ private:
     std::atomic<uint64_t>  stat_dispatches_{0};
     std::atomic<uint64_t>  stat_warm_wakes_{0};
     std::atomic<uint64_t>  stat_cold_wakes_{0};
+    std::atomic<uint64_t>  stat_inline_c2_{0};
 };
 
 } // namespace csp_turbo

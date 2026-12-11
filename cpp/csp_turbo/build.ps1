@@ -302,7 +302,7 @@ if (-not $SkipTests -and (Test-NeedBuild "$build\csp_turbo_tests.exe" @($pchTest
     Write-Host "=== Linking csp_turbo_tests.exe ==="
     & link /nologo /STACK:8388608 "/OUT:$build\csp_turbo_tests.exe" `
         $pchTestObj "$build\kernels_ref.obj" "$build\kernels_phase2_ref.obj" "$build\kernels_avx2.obj" "$build\kernels_phase2_avx2.obj" "$build\hook_x64.obj" "$build\test_and_bench.obj" $sfLib `
-        Synchronization.lib gdi32.lib user32.lib bcrypt.lib
+        Synchronization.lib gdi32.lib user32.lib shell32.lib bcrypt.lib
     if ($LASTEXITCODE -ne 0) { throw "csp_turbo_tests.exe link failed" }
 }
 

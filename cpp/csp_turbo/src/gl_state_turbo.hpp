@@ -1842,7 +1842,8 @@ public:
         uint32_t         max_threads,
         CallContext&     ctx,
         TurboStats&      stats,
-        bool             track
+        bool             track,
+        bool             active_layer_is_pure_raster = false
     ) {
         ctx.active = false;
         ctx.all_tiles_valid = false;
@@ -1856,9 +1857,11 @@ public:
         }
         if (render_id == -1) return;
 
-        // v3.7.2 Engine 51v4 Live 3D Edit Bypass (zero worker-thread GetAsyncKeyState syscalls!):
-        if (!is_playing && timeline_3d_state().is_actively_drawing_non_playback()) {
-            timeline_3d_state().bump_3d_edit_epoch();
+        // v3.7.2 / v3.7.47 Engine 51v4 Live 3D Edit Bypass:
+        // ONLY invalidate 3D cache when actively editing a NON-raster (3D) layer outside playback/pre-render!
+        // Never bump 3D or undo epochs while drawing a 2D brush stroke on a raster layer!
+        if (!is_playing && !active_layer_is_pure_raster && timeline_3d_state().is_actively_drawing_non_playback()) {
+            timeline_3d_state().bump_3d_only_epoch();
             return;
         }
 

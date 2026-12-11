@@ -183,9 +183,27 @@ public:
         s_on_redo_status_  = fn_status;
     }
 
+    using OpenCmdBarMenuFn    = void(*)();
+    using QueryCmdBarStatusFn = void(*)(wchar_t* out_buf, size_t cap);
+
     static void set_temp_loop_hooks(TriggerTempLoopFn fn_toggle, QueryTempLoopStFn fn_status) noexcept {
         s_on_temp_loop_toggle_ = fn_toggle;
         s_on_temp_loop_status_ = fn_status;
+    }
+
+    static void set_cmdbar_groups_hooks(OpenCmdBarMenuFn fn_open, QueryCmdBarStatusFn fn_status) noexcept {
+        s_on_cmdbar_open_menu_ = fn_open;
+        s_on_cmdbar_status_    = fn_status;
+    }
+
+    static void set_brush_size_lock_hooks(
+        TriggerTempLoopFn fn_toggle,
+        TriggerTempLoopFn fn_unlock_all,
+        QueryTempLoopStFn fn_status
+    ) noexcept {
+        s_on_brush_lock_toggle_     = fn_toggle;
+        s_on_brush_lock_unlock_all_ = fn_unlock_all;
+        s_on_brush_lock_status_     = fn_status;
     }
 
     static void set_refresh_canvas_hook(TriggerTempLoopFn fn_refresh) noexcept {
@@ -263,6 +281,9 @@ public:
                     else if (target == 2) e->temp_loop_hotkey[0] = L'\0';
                     else if (target == 3) e->refresh_canvas_hotkey[0] = L'\0';
                     else if (target == 4) e->turbo_toggle_hotkey[0] = L'\0';
+                    else if (target == 5) e->cmdbar_group_next_hotkey[0] = L'\0';
+                    else if (target == 6) e->cmdbar_group_menu_hotkey[0] = L'\0';
+                    else if (target == 7) e->brush_size_lock_hotkey[0] = L'\0';
                     self->commit_live(false);
                 }
             }
@@ -310,6 +331,12 @@ public:
                     wcsncpy_s(e->refresh_canvas_hotkey, combo.c_str(), _TRUNCATE);
                 } else if (target == 4) {
                     wcsncpy_s(e->turbo_toggle_hotkey, combo.c_str(), _TRUNCATE);
+                } else if (target == 5) {
+                    wcsncpy_s(e->cmdbar_group_next_hotkey, combo.c_str(), _TRUNCATE);
+                } else if (target == 6) {
+                    wcsncpy_s(e->cmdbar_group_menu_hotkey, combo.c_str(), _TRUNCATE);
+                } else if (target == 7) {
+                    wcsncpy_s(e->brush_size_lock_hotkey, combo.c_str(), _TRUNCATE);
                 }
                 self->commit_live(false);
             }
@@ -391,6 +418,21 @@ public:
 
     bool is_native_registered() const noexcept { return native_registered_; }
     HWND panel_hwnd() const noexcept { return panel_hwnd_; }
+
+    void sync_from_live_cfg() noexcept {
+        if (!live_cfg_ptr_) return;
+        const bool changed = (cfg_.enabled != live_cfg_ptr_->enabled);
+        cfg_.enabled = live_cfg_ptr_->enabled;
+        if (panel_hwnd_ && IsWindow(panel_hwnd_)) {
+            if (changed) {
+                RECT cr{};
+                if (GetClientRect(panel_hwnd_, &cr) && (cr.right - cr.left) > 0) {
+                    layout_controls(cr.right - cr.left);
+                }
+            }
+            InvalidateRect(panel_hwnd_, nullptr, FALSE);
+        }
+    }
 
     // ABI-safe access to v3.5.28+ TurboConfigExt inside PaddedTurboConfig::abi_pad
     // (keeps TurboFeaturesPanel member offsets 100% bit-identical to Gen 0 forever!)
@@ -1222,7 +1264,7 @@ private:
         ensure_panel_class_registered();
         panel_hwnd_ = CreateWindowExW(
             0,
-            L"CSPTurboFeaturesPanelV1",
+            panel_class_name(),
             L"CSP Turbo",
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             x, y, std::max(100, w), std::max(100, h),
@@ -1499,6 +1541,34 @@ private:
         kWSecLayerPopup,
         kWChkExpLayerSelectPopup,
         kWDdLayerPopupPos,
+        // v3.8.4 Command Bar Groups & Shift-Line Pressure (appended strictly at end — zero ABI impact)
+        kWSecCmdBarGroups,
+        kWChkExpCmdBarGroups,
+        kWDdCmdBarPillPos,
+        kWBtnCmdBarNextHotkey,
+        kWBtnCmdBarNextHotkeyReset,
+        kWBtnCmdBarMenuHotkey,
+        kWBtnCmdBarMenuHotkeyReset,
+        kWBtnCmdBarOpenMenu,
+        kWLblCmdBarStatus,
+        kWSecShiftLinePressure,
+        kWChkExpShiftLinePressure,
+        // v3.8.5 Brush Size Lock & Side-by-Side Panel Docking (appended strictly at end — zero ABI impact)
+        kWSecBrushSizeLock,
+        kWChkExpBrushSizeLock,
+        kWBtnBrushLockHotkey,
+        kWBtnBrushLockHotkeyReset,
+        kWBtnBrushLockUnlockAll,
+        kWLblBrushLockStatus,
+        kWSecVerticalPanelDock,
+        kWChkExpVerticalPanelDock,
+        kWDdVerticalDockMinWidth,
+        // v3.8.5 Layer Preview Popup cursor side & fade speed (appended strictly at end — zero ABI impact)
+        kWDdLayerPopupCursorSide,
+        kWDdLayerPopupFadeSpeed,
+        // v3.8.5 Shift-Line Pressure min/max bounds (appended strictly at end — zero ABI impact)
+        kWDdShiftLineMinPressure,
+        kWDdShiftLineMaxPressure,
     };
 
     enum EditId : int {
@@ -1539,11 +1609,20 @@ private:
     }
 
     static constexpr bool is_section_header(WidgetId id) noexcept {
-        return (id >= kWSecSmartFill && id <= kWSecGenDev) || id == kWSecLayerPopup;
+        return (id >= kWSecSmartFill && id <= kWSecGenDev) ||
+               id == kWSecLayerPopup ||
+               id == kWSecCmdBarGroups ||
+               id == kWSecShiftLinePressure ||
+               id == kWSecBrushSizeLock ||
+               id == kWSecVerticalPanelDock;
     }
 
     static constexpr uint32_t section_mask_bit(WidgetId sec_id) noexcept {
-        if (sec_id == kWSecLayerPopup) return 1u << 13u;
+        if (sec_id == kWSecLayerPopup)        return 1u << 13u;
+        if (sec_id == kWSecCmdBarGroups)      return 1u << 14u;
+        if (sec_id == kWSecShiftLinePressure) return 1u << 15u;
+        if (sec_id == kWSecBrushSizeLock)     return 1u << 16u;
+        if (sec_id == kWSecVerticalPanelDock) return 1u << 17u;
         return 1u << static_cast<uint32_t>(sec_id - kWSecSmartFill);
     }
 
@@ -1635,9 +1714,17 @@ private:
         }
     }
 
+    static const wchar_t* panel_class_name() noexcept {
+        static wchar_t s_cls[64]{};
+        if (s_cls[0] == L'\0') {
+            std::swprintf(s_cls, 64, L"CSPTurboFeaturesPanel_%p",
+                          reinterpret_cast<const void*>(&TurboFeaturesPanel::panel_wnd_proc));
+        }
+        return s_cls;
+    }
+
     void ensure_panel_class_registered() noexcept {
         static bool cls_reg = false;
-        static constexpr wchar_t kCls[] = L"CSPTurboFeaturesPanelV1";
         if (!cls_reg) {
             WNDCLASSEXW wc{};
             wc.cbSize        = sizeof(wc);
@@ -1646,7 +1733,7 @@ private:
             wc.hInstance     = GetModuleHandleW(nullptr);
             wc.hCursor       = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
             wc.hbrBackground = nullptr;
-            wc.lpszClassName = kCls;
+            wc.lpszClassName = panel_class_name();
             RegisterClassExW(&wc);
             cls_reg = true;
         }
@@ -1744,7 +1831,7 @@ private:
 
         panel_hwnd_ = CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            L"CSPTurboFeaturesPanelV1",
+            panel_class_name(),
             L"CSP Turbo",
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             x, y, init_w, init_h,
@@ -2259,6 +2346,62 @@ private:
                 add_help(L"Briefly shows the selected layer's name, folder path, blend mode, and thumbnail when CSP's Layer panel is hidden.", ix, y, iw, 0, 6);
                 if (ext.exp_layer_select_popup) {
                     add_dd_row(L"Position", kWDdLayerPopupPos, ix, iw);
+                    if (ext.layer_select_popup_pos == 4u) {
+                        add_dd_row(L"Cursor side", kWDdLayerPopupCursorSide, ix, iw);
+                    }
+                    add_dd_row(L"Fade speed", kWDdLayerPopupFadeSpeed, ix, iw);
+                } else {
+                    add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
+                }
+                end_section(g0);
+            }
+
+            // 7. Command Bar Groups (experimental)
+            if (begin_section(kWSecCmdBarGroups, L"Command Bar Groups", true, kWChkExpCmdBarGroups, 0, 0, g0)) {
+                add_help(L"Keep separate groups of pinned items on CSP's top Command Bar and switch via the bar dropdown, mouse wheel, or hotkey.", ix, y, iw, 0, 6);
+                if (ext.exp_command_bar_groups) {
+                    add_dd_row(L"Bar switcher", kWDdCmdBarPillPos, ix, iw);
+                    add_hk_row(L"Next group", 5, ext.cmdbar_group_next_hotkey, L"None", kWBtnCmdBarNextHotkey, kWBtnCmdBarNextHotkeyReset, ix, iw);
+                    add_hk_row(L"Open menu",  6, ext.cmdbar_group_menu_hotkey, L"None", kWBtnCmdBarMenuHotkey, kWBtnCmdBarMenuHotkeyReset, ix, iw);
+                    wchar_t cbuf[160]{};
+                    if (s_on_cmdbar_status_) s_on_cmdbar_status_(cbuf, 160);
+                    if (cbuf[0]) {
+                        widgets_.push_back({ kWLblCmdBarStatus, WKind::SubLabel, { ix, y, ix + iw, y + 18 }, cbuf, 0, false, true });
+                        y += 20;
+                    }
+                    widgets_.push_back({ kWBtnCmdBarOpenMenu, WKind::Button, { ix, y, ix + std::min(iw, 150), y + 24 }, L"Manage Groups\x2026", 0 });
+                    y += 28;
+                } else {
+                    add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
+                }
+                end_section(g0);
+            }
+
+            // 8. Shift-Line Pressure (experimental)
+            if (begin_section(kWSecShiftLinePressure, L"Shift-Line Pressure", true, kWChkExpShiftLinePressure, 0, 0, g0)) {
+                add_help(L"Shift-drawn straight brush lines follow your stylus pressure at each endpoint instead of full 100% pressure. Mouse clicks stay unchanged.", ix, y, iw, 0, 6);
+                if (ext.exp_shift_line_pressure) {
+                    add_dd_row(L"Min pressure", kWDdShiftLineMinPressure, ix, iw);
+                    add_dd_row(L"Max pressure", kWDdShiftLineMaxPressure, ix, iw);
+                } else {
+                    add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
+                }
+                end_section(g0);
+            }
+
+            // 9. Brush Size Lock (experimental)
+            if (begin_section(kWSecBrushSizeLock, L"Brush Size Lock", true, kWChkExpBrushSizeLock, 0, 0, g0)) {
+                add_help(L"Adds a lock icon beside the Brush Size slider in Tool Property to prevent accidental resizing (shortcuts, Ctrl+Alt+Drag, presets, slider) per sub-tool.", ix, y, iw, 0, 6);
+                if (ext.exp_brush_size_lock) {
+                    add_hk_row(L"Toggle lock", 7, ext.brush_size_lock_hotkey, L"None", kWBtnBrushLockHotkey, kWBtnBrushLockHotkeyReset, ix, iw);
+                    wchar_t bbuf[160]{};
+                    if (s_on_brush_lock_status_) s_on_brush_lock_status_(bbuf, 160);
+                    if (bbuf[0]) {
+                        widgets_.push_back({ kWLblBrushLockStatus, WKind::SubLabel, { ix, y, ix + iw, y + 18 }, bbuf, 0, false, true });
+                        y += 20;
+                    }
+                    widgets_.push_back({ kWBtnBrushLockUnlockAll, WKind::Button, { ix, y, ix + std::min(iw, 130), y + 24 }, L"Unlock All Tools", 0 });
+                    y += 28;
                 } else {
                     add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
                 }
@@ -2391,6 +2534,17 @@ private:
                 end_section(g0);
             }
 
+            // 3. Side-by-Side Panel Docking (experimental)
+            if (begin_section(kWSecVerticalPanelDock, L"Side-by-Side Panel Docking", true, kWChkExpVerticalPanelDock, 0, 0, g0)) {
+                add_help(L"Drag a panel to the left or right edge of any docked panel to dock them side by side with a vertical divider.", ix, y, iw, 0, 6);
+                if (ext.exp_vertical_panel_dock) {
+                    add_dd_row(L"Minimum panel width", kWDdVerticalDockMinWidth, ix, iw);
+                } else {
+                    add_help(L"Off. Tick the box above to enable side-by-side panel docking.", ix, y, iw, 0, 4);
+                }
+                end_section(g0);
+            }
+
 #ifndef CSP_TURBO_SINGLE_DLL
             // 3. Developer (folded shut by default; hidden in single-DLL end-user builds)
             if (begin_section(kWSecGenDev, L"Developer", false, kWNone, 0, 0, g0)) {
@@ -2479,7 +2633,7 @@ private:
             case kWChkHistAtomicSave:  return cfg_.history_atomic_save;
             case kWChkHistCrashPrompt: return cfg_.history_crash_prompt;
             case kWChkHistReplaceAR:   return cfg_.history_replace_stock_autorecovery;
-            case kWChkMasterEnable:    return cfg_.enabled;
+            case kWChkMasterEnable:    return live_cfg_ptr_ ? live_cfg_ptr_->enabled : cfg_.enabled;
             case kWChkSmoothViewport:  return cfg_.smooth_zoom_rotate;
             case kWChkRotDragPivot:    return cfg_.rotate_from_drag_start;
             case kWChkCompCache:       return cfg_.accel_composite_cache;
@@ -2563,6 +2717,10 @@ private:
             case kWChkExpTlLayerSelParity: return live_ext().exp_timeline_layer_sel_parity;
             case kWChkExpSmartFillRetroUnfill: return live_ext().exp_smart_fill_retro_unfill;
             case kWChkExpLayerSelectPopup:     return live_ext().exp_layer_select_popup;
+            case kWChkExpCmdBarGroups:         return live_ext().exp_command_bar_groups;
+            case kWChkExpShiftLinePressure:    return live_ext().exp_shift_line_pressure;
+            case kWChkExpBrushSizeLock:        return live_ext().exp_brush_size_lock;
+            case kWChkExpVerticalPanelDock:    return live_ext().exp_vertical_panel_dock;
             case kWChkFastViewMerged: {
                 const auto& e = live_ext();
                 return cfg_.accel_screen_blit_mt || cfg_.accel_viewport_nearest ||
@@ -2595,7 +2753,10 @@ private:
             case kWChkHistAtomicSave:  cfg_.history_atomic_save        = !cfg_.history_atomic_save; break;
             case kWChkHistCrashPrompt: cfg_.history_crash_prompt       = !cfg_.history_crash_prompt; break;
             case kWChkHistReplaceAR:   cfg_.history_replace_stock_autorecovery = !cfg_.history_replace_stock_autorecovery; break;
-            case kWChkMasterEnable:    cfg_.enabled                    = !cfg_.enabled; break;
+            case kWChkMasterEnable:
+                if (live_cfg_ptr_) cfg_.enabled = live_cfg_ptr_->enabled;
+                cfg_.enabled = !cfg_.enabled;
+                break;
             case kWChkSmoothViewport:  cfg_.smooth_zoom_rotate         = !cfg_.smooth_zoom_rotate; break;
             case kWChkRotDragPivot:    cfg_.rotate_from_drag_start     = !cfg_.rotate_from_drag_start; break;
             case kWChkCompCache:       cfg_.accel_composite_cache      = !cfg_.accel_composite_cache; break;
@@ -2738,6 +2899,10 @@ private:
             case kWChkExpTlLayerSelParity: if (auto* e = live_ext_mut()) e->exp_timeline_layer_sel_parity = !e->exp_timeline_layer_sel_parity; break;
             case kWChkExpSmartFillRetroUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_retro_unfill = !e->exp_smart_fill_retro_unfill; break;
             case kWChkExpLayerSelectPopup:     if (auto* e = live_ext_mut()) e->exp_layer_select_popup = !e->exp_layer_select_popup; break;
+            case kWChkExpCmdBarGroups:         if (auto* e = live_ext_mut()) e->exp_command_bar_groups = !e->exp_command_bar_groups; break;
+            case kWChkExpShiftLinePressure:    if (auto* e = live_ext_mut()) e->exp_shift_line_pressure = !e->exp_shift_line_pressure; break;
+            case kWChkExpBrushSizeLock:        if (auto* e = live_ext_mut()) e->exp_brush_size_lock = !e->exp_brush_size_lock; break;
+            case kWChkExpVerticalPanelDock:    if (auto* e = live_ext_mut()) e->exp_vertical_panel_dock = !e->exp_vertical_panel_dock; break;
             case kWChkFastViewMerged: {
                 const bool nv = !get_checkbox_value(kWChkFastViewMerged);
                 cfg_.accel_screen_blit_mt     = nv;
@@ -3007,6 +3172,71 @@ private:
                     L"Bottom left of canvas",
                     L"Near cursor"
                 };
+            case kWDdLayerPopupCursorSide:
+                out_sel = static_cast<int>(std::min<uint32_t>(live_ext().layer_select_popup_cursor_side, 3u));
+                return {
+                    L"Right",
+                    L"Left",
+                    L"Above",
+                    L"Below"
+                };
+            case kWDdLayerPopupFadeSpeed:
+                out_sel = static_cast<int>(std::min<uint32_t>(live_ext().layer_select_popup_fade_speed, 3u));
+                return {
+                    L"Very fast (0.4s)",
+                    L"Fast (0.7s)",
+                    L"Normal (1.2s)",
+                    L"Slow (2.0s)"
+                };
+            case kWDdCmdBarPillPos:
+                out_sel = static_cast<int>(std::min<uint32_t>(live_ext().cmdbar_group_pill_pos, 1u));
+                return {
+                    L"Left of Command Bar",
+                    L"Right edge of Command Bar"
+                };
+            case kWDdVerticalDockMinWidth: {
+                const uint32_t w = live_ext().vertical_panel_dock_min_width;
+                out_sel = (w <= 96u) ? 0 : (w <= 120u) ? 1 : (w <= 150u) ? 2 : 3;
+                return { L"96 px (compact)", L"120 px (default)", L"150 px (wide)", L"180 px (extra wide)" };
+            }
+            case kWDdShiftLineMinPressure: {
+                static constexpr uint32_t kPresets[11] = { 1u, 5u, 10u, 15u, 20u, 30u, 40u, 50u, 60u, 75u, 100u };
+                const uint32_t v = std::clamp<uint32_t>(live_ext().shift_line_min_pressure_pct, 1u, 100u);
+                std::vector<std::wstring> items = {
+                    L"1% (full range)", L"5%", L"10%", L"15%", L"20%", L"30%",
+                    L"40%", L"50%", L"60%", L"75%", L"100%"
+                };
+                out_sel = -1;
+                for (int i = 0; i < 11; ++i) {
+                    if (kPresets[i] == v) { out_sel = i; break; }
+                }
+                if (out_sel < 0) {
+                    wchar_t cbuf[32]{};
+                    std::swprintf(cbuf, 32, L"%u%%", v);
+                    items.push_back(cbuf);
+                    out_sel = 11;
+                }
+                return items;
+            }
+            case kWDdShiftLineMaxPressure: {
+                static constexpr uint32_t kPresets[10] = { 25u, 40u, 50u, 60u, 70u, 80u, 85u, 90u, 95u, 100u };
+                const uint32_t v = std::clamp<uint32_t>(live_ext().shift_line_max_pressure_pct, 1u, 100u);
+                std::vector<std::wstring> items = {
+                    L"25%", L"40%", L"50%", L"60%", L"70%", L"80%",
+                    L"85%", L"90%", L"95%", L"100% (full range)"
+                };
+                out_sel = -1;
+                for (int i = 0; i < 10; ++i) {
+                    if (kPresets[i] == v) { out_sel = i; break; }
+                }
+                if (out_sel < 0) {
+                    wchar_t cbuf[32]{};
+                    std::swprintf(cbuf, 32, L"%u%%", v);
+                    items.push_back(cbuf);
+                    out_sel = 10;
+                }
+                return items;
+            }
             case kWDdPlayLmbAction:
                 out_sel = static_cast<int>(std::min<uint32_t>(live_ext().playback_lmb_action, 4u));
                 return {
@@ -3076,6 +3306,7 @@ private:
     void set_dropdown_selection(WidgetId id, int idx) {
         if (idx < 0) return;
         bool cfg_changed = false;
+        bool relayout    = false;
         switch (id) {
             case kWDdAutoMode:     cfg_.auto_tool_switch_mode = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; break;
             case kWDdSmartMode:    cfg_.smart_fill_mode       = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; break;
@@ -3147,7 +3378,58 @@ private:
                 }
                 break;
             }
-            case kWDdLayerPopupPos:if (auto* e = live_ext_mut()) { e->layer_select_popup_pos  = static_cast<uint32_t>(std::min(idx, 4)); cfg_changed = true; } break;
+            case kWDdLayerPopupPos:
+                if (auto* e = live_ext_mut()) {
+                    const uint32_t next_pos = static_cast<uint32_t>(std::min(idx, 4));
+                    relayout = ((e->layer_select_popup_pos == 4u) != (next_pos == 4u));
+                    e->layer_select_popup_pos = next_pos;
+                    cfg_changed = true;
+                }
+                break;
+            case kWDdLayerPopupCursorSide:
+                if (auto* e = live_ext_mut()) {
+                    e->layer_select_popup_cursor_side = static_cast<uint32_t>(std::min(idx, 3));
+                    cfg_changed = true;
+                }
+                break;
+            case kWDdLayerPopupFadeSpeed:
+                if (auto* e = live_ext_mut()) {
+                    e->layer_select_popup_fade_speed = static_cast<uint32_t>(std::min(idx, 3));
+                    cfg_changed = true;
+                }
+                break;
+            case kWDdCmdBarPillPos:if (auto* e = live_ext_mut()) { e->cmdbar_group_pill_pos   = static_cast<uint32_t>(std::min(idx, 1)); cfg_changed = true; } break;
+            case kWDdVerticalDockMinWidth: if (auto* e = live_ext_mut()) {
+                static constexpr uint32_t kChoices[4] = { 96u, 120u, 150u, 180u };
+                e->vertical_panel_dock_min_width = kChoices[std::clamp(idx, 0, 3)];
+                cfg_changed = true;
+            } break;
+            case kWDdShiftLineMinPressure: {
+                static constexpr uint32_t kPresets[11] = { 1u, 5u, 10u, 15u, 20u, 30u, 40u, 50u, 60u, 75u, 100u };
+                if (idx >= 0 && idx < 11) {
+                    if (auto* e = live_ext_mut()) {
+                        e->shift_line_min_pressure_pct = kPresets[idx];
+                        if (e->shift_line_max_pressure_pct < e->shift_line_min_pressure_pct) {
+                            e->shift_line_max_pressure_pct = e->shift_line_min_pressure_pct;
+                        }
+                        cfg_changed = true;
+                    }
+                }
+                break;
+            }
+            case kWDdShiftLineMaxPressure: {
+                static constexpr uint32_t kPresets[10] = { 25u, 40u, 50u, 60u, 70u, 80u, 85u, 90u, 95u, 100u };
+                if (idx >= 0 && idx < 10) {
+                    if (auto* e = live_ext_mut()) {
+                        e->shift_line_max_pressure_pct = kPresets[idx];
+                        if (e->shift_line_min_pressure_pct > e->shift_line_max_pressure_pct) {
+                            e->shift_line_min_pressure_pct = e->shift_line_max_pressure_pct;
+                        }
+                        cfg_changed = true;
+                    }
+                }
+                break;
+            }
             case kWDdPlayLmbAction:if (auto* e = live_ext_mut()) { e->playback_lmb_action      = static_cast<uint32_t>(std::min(idx, 4)); cfg_changed = true; } break;
             case kWDdPlayRmbAction:if (auto* e = live_ext_mut()) { e->playback_rmb_action      = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; } break;
             case kWDdPlayDeadzone: if (auto* e = live_ext_mut()) { e->playback_click_deadzone_px = (idx == 0) ? 5u : (idx == 1) ? 8u : 12u; cfg_changed = true; } break;
@@ -3159,6 +3441,15 @@ private:
             default: break;
         }
         if (cfg_changed) commit_live(false);
+        if (relayout && panel_hwnd_ && IsWindow(panel_hwnd_)) {
+            RECT cr{};
+            GetClientRect(panel_hwnd_, &cr);
+            const int pw = std::max(120, static_cast<int>(cr.right - cr.left));
+            const int ph = std::max(1, static_cast<int>(cr.bottom - cr.top));
+            layout_controls(pw);
+            scroll_y_ = std::clamp(scroll_y_, 0, std::max(0, content_h_ - ph));
+            reposition_edits();
+        }
         if (panel_hwnd_) InvalidateRect(panel_hwnd_, nullptr, FALSE);
     }
 
@@ -3377,6 +3668,14 @@ private:
                 EndPaint(hwnd, &ps);
                 return 0;
             }
+            case WM_SETCURSOR: {
+                if (LOWORD(lp) == HTCLIENT) {
+                    SetCursor(csp_hand_cursor());
+                    notify_csp_cursor_changed();
+                    return TRUE;
+                }
+                break;
+            }
             case WM_MOUSEMOVE: {
                 const int idx = self->popup_scroll_ + (GET_Y_LPARAM(lp) - 1) / kRowH;
                 if (idx >= 0 && idx < static_cast<int>(self->popup_items_.size()) && idx != self->popup_hover_) {
@@ -3466,6 +3765,9 @@ private:
 
     void paint_panel(HDC hdc, int w, int h, const RECT* dirty_rc = nullptr) {
         if (w <= 0 || h <= 0) return;
+        if (live_cfg_ptr_ && cfg_.enabled != live_cfg_ptr_->enabled) {
+            cfg_.enabled = live_cfg_ptr_->enabled;
+        }
         ensure_fonts();
         ensure_backbuffer(hdc, w, h);
         HDC mdc = bb_dc_ ? bb_dc_ : hdc;
@@ -3519,19 +3821,21 @@ private:
                         LineTo(mdc, bx.left + 11, cy - 3);
                         SelectObject(mdc, op);
                     }
-                    if (!wg.text.empty() && r.right > r.left + 24) {
+                    const wchar_t* lbl_txt = (wg.id == kWChkMasterEnable) ? (chk ? L"Turbo on" : L"Turbo off") : wg.text.c_str();
+                    const int lbl_len = static_cast<int>(std::wcslen(lbl_txt));
+                    if (lbl_len > 0 && r.right > r.left + 24) {
                         SetTextColor(mdc, s_theme_.text);
                         if (wg.caveat && (r.right - (r.left + 22)) > exp_tag_w + 48) {
                             SIZE ts{};
-                            GetTextExtentPoint32W(mdc, wg.text.c_str(), static_cast<int>(wg.text.size()), &ts);
+                            GetTextExtentPoint32W(mdc, lbl_txt, lbl_len, &ts);
                             const int avail_lbl = std::max(24, static_cast<int>(r.right - (r.left + 22)) - exp_tag_w - 8);
                             const int draw_w = std::min<int>(ts.cx + 2, avail_lbl);
                             RECT tr{ r.left + 22, r.top, r.left + 22 + draw_w, r.bottom };
-                            DrawTextW(mdc, wg.text.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                            DrawTextW(mdc, lbl_txt, lbl_len, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                             draw_exp_tag(mdc, tr.right + 5, cy, r.right);
                         } else {
                             RECT tr{ r.left + 22, r.top, r.right, r.bottom };
-                            DrawTextW(mdc, wg.text.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                            DrawTextW(mdc, lbl_txt, lbl_len, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
                         }
                     }
                     break;
@@ -3619,7 +3923,9 @@ private:
                             right_limit = std::min<int>(right_limit, static_cast<int>(crc.left) - 6);
                         } else if (wg.id == kWSecSmartFill || wg.id == kWSecUndoTree ||
                                    wg.id == kWSecActionsPlus || wg.id == kWSecBackup ||
-                                   wg.id == kWSecLayerPopup) {
+                                   wg.id == kWSecLayerPopup || wg.id == kWSecCmdBarGroups ||
+                                   wg.id == kWSecShiftLinePressure || wg.id == kWSecBrushSizeLock ||
+                                   wg.id == kWSecVerticalPanelDock) {
                             right_limit = r.right - 26;
                         }
 
@@ -3845,6 +4151,12 @@ private:
         }
     }
 
+    static constexpr bool is_interactive_widget(const Widget* wg) noexcept {
+        if (!wg || wg->id == kWNone) return false;
+        return wg->kind == WKind::Button   || wg->kind == WKind::CheckBox ||
+               wg->kind == WKind::DropDown || wg->kind == WKind::RuleList;
+    }
+
     const Widget* hit_test(int mx, int my, int w, int h) const noexcept {
         if (my < s_scroll_top_y_) {
             for (auto it = widgets_.rbegin(); it != widgets_.rend(); ++it) {
@@ -3942,8 +4254,20 @@ private:
                 break;
 
             case WM_SETCURSOR: {
+                HCURSOR want = self->arrow_cursor_;
+                if (reinterpret_cast<HWND>(wp) == hwnd && LOWORD(lp) == HTCLIENT) {
+                    POINT pt{};
+                    RECT cr{};
+                    if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &cr)) {
+                        const int w = cr.right - cr.left, h = cr.bottom - cr.top;
+                        const bool over_sb = (pt.y >= s_scroll_top_y_ && pt.x >= w - 14 && self->content_h_ > h);
+                        if (over_sb || is_interactive_widget(self->hit_test(pt.x, pt.y, w, h))) {
+                            want = csp_hand_cursor();
+                        }
+                    }
+                }
                 LRESULT cur_res = 0;
-                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res, self->arrow_cursor_)) {
+                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res, want)) {
                     return cur_res;
                 }
                 break;
@@ -4049,13 +4373,22 @@ private:
                     return 0;
                 }
                 WidgetId nh = kWNone;
-                if (my >= s_scroll_top_y_ && mx >= w - 14 && self->content_h_ > h) nh = kWScrollBar;
-                else if (const Widget* wg = self->hit_test(mx, my, w, h)) nh = wg->id;
+                bool nh_interactive = false;
+                if (my >= s_scroll_top_y_ && mx >= w - 14 && self->content_h_ > h) {
+                    nh = kWScrollBar;
+                    nh_interactive = true;
+                } else if (const Widget* wg = self->hit_test(mx, my, w, h)) {
+                    nh = wg->id;
+                    nh_interactive = is_interactive_widget(wg);
+                }
                 if (nh != self->hover_id_) {
                     const WidgetId old_h = self->hover_id_;
                     self->hover_id_ = nh;
+                    TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                    TrackMouseEvent(&tme);
                     self->invalidate_widget_by_id(hwnd, old_h);
                     self->invalidate_widget_by_id(hwnd, nh);
+                    sync_hosted_hover_cursor(hwnd, nh_interactive, self->arrow_cursor_);
                 }
                 return 0;
             }
@@ -4257,6 +4590,60 @@ private:
                         case kWBtnTempLoopToggleNow:
                             if (s_on_temp_loop_toggle_) s_on_temp_loop_toggle_();
                             self->layout_controls(w);
+                            break;
+                        case kWBtnCmdBarNextHotkey: {
+                            const int cur = s_hotkey_capture_target_.load(std::memory_order_acquire);
+                            s_hotkey_capture_panel_.store(self, std::memory_order_release);
+                            s_hotkey_capture_target_.store(cur == 5 ? 0 : 5, std::memory_order_release);
+                            self->layout_controls(w);
+                            break;
+                        }
+                        case kWBtnCmdBarNextHotkeyReset:
+                            s_hotkey_capture_target_.store(0, std::memory_order_release);
+                            if (auto* e = self->live_ext_mut()) {
+                                wcsncpy_s(e->cmdbar_group_next_hotkey, L"Ctrl+Alt+G", _TRUNCATE);
+                                self->commit_live(false);
+                            }
+                            self->layout_controls(w);
+                            break;
+                        case kWBtnCmdBarMenuHotkey: {
+                            const int cur = s_hotkey_capture_target_.load(std::memory_order_acquire);
+                            s_hotkey_capture_panel_.store(self, std::memory_order_release);
+                            s_hotkey_capture_target_.store(cur == 6 ? 0 : 6, std::memory_order_release);
+                            self->layout_controls(w);
+                            break;
+                        }
+                        case kWBtnCmdBarMenuHotkeyReset:
+                            s_hotkey_capture_target_.store(0, std::memory_order_release);
+                            if (auto* e = self->live_ext_mut()) {
+                                e->cmdbar_group_menu_hotkey[0] = L'\0';
+                                self->commit_live(false);
+                            }
+                            self->layout_controls(w);
+                            break;
+                        case kWBtnCmdBarOpenMenu:
+                            if (s_on_cmdbar_open_menu_) s_on_cmdbar_open_menu_();
+                            self->layout_controls(w);
+                            break;
+                        case kWBtnBrushLockHotkey: {
+                            const int cur = s_hotkey_capture_target_.load(std::memory_order_acquire);
+                            s_hotkey_capture_panel_.store(self, std::memory_order_release);
+                            s_hotkey_capture_target_.store(cur == 7 ? 0 : 7, std::memory_order_release);
+                            self->layout_controls(w);
+                            break;
+                        }
+                        case kWBtnBrushLockHotkeyReset:
+                            s_hotkey_capture_target_.store(0, std::memory_order_release);
+                            if (auto* e = self->live_ext_mut()) {
+                                e->brush_size_lock_hotkey[0] = L'\0';
+                                self->commit_live(false);
+                            }
+                            self->layout_controls(w);
+                            break;
+                        case kWBtnBrushLockUnlockAll:
+                            if (s_on_brush_lock_unlock_all_) s_on_brush_lock_unlock_all_();
+                            self->layout_controls(w);
+                            InvalidateRect(hwnd, nullptr, FALSE);
                             break;
                         case kWBtnExpActionsStudio:
                             if (s_on_exp_actions_studio_) s_on_exp_actions_studio_();
@@ -4507,6 +4894,11 @@ private:
     static inline QueryRedoStatusFn               s_on_redo_status_        = nullptr;
     static inline TriggerTempLoopFn               s_on_temp_loop_toggle_   = nullptr;
     static inline QueryTempLoopStFn               s_on_temp_loop_status_   = nullptr;
+    static inline OpenCmdBarMenuFn                s_on_cmdbar_open_menu_      = nullptr;
+    static inline QueryCmdBarStatusFn             s_on_cmdbar_status_         = nullptr;
+    static inline TriggerTempLoopFn               s_on_brush_lock_toggle_     = nullptr;
+    static inline TriggerTempLoopFn               s_on_brush_lock_unlock_all_ = nullptr;
+    static inline QueryTempLoopStFn               s_on_brush_lock_status_     = nullptr;
     static inline TriggerTempLoopFn               s_on_refresh_canvas_     = nullptr;
     static inline TriggerTempLoopFn               s_on_exp_actions_studio_  = nullptr;
     static inline TriggerTempLoopFn               s_on_exp_actions_my_list_ = nullptr;

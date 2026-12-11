@@ -1,0 +1,950 @@
+#pragma once
+// ============================================================================
+// CSP-Turbo: Shift-Line Pen Pressure Engine (CSP 5.2.1.0)
+//
+// Reverse-engineered pipeline in CLIPStudioPaint.exe 5.2.1.0 (ImageBase 0x140000000):
+//   1. PWBrushTool::MouseDown  (RVA 0x3003650, rdx = MouseEvent*)
+//      PWBrushTool::MouseDrag  (RVA 0x3006730, rdx = MouseEvent*)
+//      PWBrushTool::MouseUp    (RVA 0x3007DC0, rdx = MouseEvent*)
+//      MouseEvent layout (verified in disassembly):
+//        +0x00 : void*    tool_ctx
+//        +0x10 : void*    canvas_view
+//        +0x20 : void*    canvas_model   (unique per document)
+//        +0x80 : double   canvas_x
+//        +0x88 : double   canvas_y
+//        +0xA0 : double   pressure       (post-global-curve stylus pressure [0..1])
+//        +0xB8 : int32_t  device_type    (1=Mouse, 2=Pen tip, 3=Eraser, 4=Touch)
+//        +0xC0 : int32_t  is_preview     (0=real input, nonzero=predictive/preview)
+//        +0xD0 : int64_t  timestamp_ms
+//   2. PWCanvasModel::SetPrevPts (RVA 0x2AB6B30) / GetPrevPts (RVA 0x2A81D60)
+//      Stores 32-byte Planeswalker::SBrushStraightLineOrigin {x, y, tilt, azimuth}
+//      with NO pressure field.
+//   3. PWBrushToolStroke::DrawStraightLine (RVA 0x326A270, sole caller 0x30056D9)
+//      Creates a type-0x2010 PWVectorStroke, appends nodeA (Point A) and nodeB
+//      (Point B), explicitly overwrites BOTH ptA.pressure (0x326A34A) and
+//      ptB.pressure (0x326A3E1) with 1.0 (0x144B54E40), calls SetPoint (0x2410300)
+//      which writes float pressure to [node + 0x44], then calls:
+//   4. PWVectorStroke::FinishPoints (RVA 0x2412A90)
+//      Finalizes per-node pressure-scaled bounding boxes (NodeFinalizeBBox 0x240FB30),
+//      after which DrawStraightLine renders the stroke via RenderStroke (0x26AFD20).
+//      BOTH RenderSegmentRaster (0x240F080) and RenderSegmentVector (0x240D850)
+//      natively interpolate nodeA->pressure -> nodeB->pressure linearly across every
+//      stamp: P(t) = (1 - t) * P_A + t * P_B, honoring full brush dynamics, vector
+//      layers, symmetry rulers, and undo history.
+//
+// Design:
+//   - Passively tracks raw settled stylus pressure from MouseDown/MouseDrag/MouseUp
+//     per canvas_model (16-entry LRU) with a pen-lift tail filter so trailing lift-off
+//     packets (0.00 / falling ramp / ADC bounce) never zero out Point A's pressure.
+//   - On DrawStraightLine (enabled + stylus input), resolves (P_A, P_B), clamps BOTH
+//     endpoints to the live configured [min_pressure, max_pressure] bounds (default
+//     [0.01, 1.00]; inverted bounds auto-normalized), carries the clamped painted P_B
+//     for C0 vertex continuity on chained Shift+Clicks, and arms an atomic TID-scoped
+//     gate (zero static PE TLS).
+//   - On FinishPoints (fast-path single atomic load when disarmed), validates the
+//     2-node 0x2010 stroke under SEH, injects float P_A and P_B at [node+0x44],
+//     disarms immediately, and lets CSP compute exact pressure-scaled bboxes and
+//     render the interpolated straight line natively.
+//   - Mouse / Touch inputs (device_type != 2 && != 3) and toggle-OFF take a pure
+//     passthrough preserving stock 1.0 -> 1.0 behavior (never invisible lines).
+// ============================================================================
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+
+namespace csp_turbo {
+
+// Verified CSP 5.2.1.0 struct offsets (CLIPStudioPaint.exe SHA-256 7bc7853a...)
+struct ShiftLineCspOffsets {
+    // MouseEvent (rdx in PWBrushTool::MouseDown / MouseDrag / MouseUp)
+    static constexpr size_t kEvToolCtx     = 0x00; // void*
+    static constexpr size_t kEvCanvasView  = 0x10; // void*
+    static constexpr size_t kEvCanvasModel = 0x20; // void*
+    static constexpr size_t kEvCanvasX     = 0x80; // double
+    static constexpr size_t kEvCanvasY     = 0x88; // double
+    static constexpr size_t kEvPressure    = 0xA0; // double
+    static constexpr size_t kEvDeviceType  = 0xB8; // int32_t (1=Mouse, 2=Pen, 3=Eraser, 4=Touch)
+    static constexpr size_t kEvIsPreview   = 0xC0; // int32_t (0=real, nonzero=preview)
+    static constexpr size_t kEvTimestampMs = 0xD0; // int64_t
+
+    // StrokeParams (rdx in PWBrushToolStroke::DrawStraightLine, RVA 0x326A270)
+    static constexpr size_t kParamsPointBX        = 0x50; // double
+    static constexpr size_t kParamsPointBY        = 0x58; // double
+    static constexpr size_t kParamsPointBPressure = 0x60; // double
+
+    // PWVectorStroke (rcx in PWVectorStroke::FinishPoints, RVA 0x2412A90)
+    static constexpr size_t   kStrokeTypeFlags       = 0x20; // uint32_t (0x2011 for straight-line)
+    static constexpr size_t   kStrokeHead            = 0x30; // PWStrokeNode*
+    static constexpr size_t   kStrokeTail            = 0x38; // PWStrokeNode*
+    static constexpr size_t   kStrokeNodeCount       = 0x40; // uint32_t (2 for straight-line)
+    static constexpr uint32_t kStrokeStraightMask    = 0x2010u;
+
+    // PWStrokeNode (allocated by PWVectorStroke::AppendNode, RVA 0x24110A0)
+    static constexpr size_t kNodeX        = 0x08; // double
+    static constexpr size_t kNodeY        = 0x10; // double
+    static constexpr size_t kNodeNext     = 0x28; // PWStrokeNode*
+    static constexpr size_t kNodePrev     = 0x30; // PWStrokeNode*
+    static constexpr size_t kNodePressure = 0x44; // float
+};
+
+enum class ShiftLineDeviceType : int32_t {
+    Unknown = 0,
+    Mouse   = 1,
+    Pen     = 2,
+    Eraser  = 3,
+    Touch   = 4,
+};
+
+struct ShiftLineMouseSample {
+    const void* canvas_model = nullptr;
+    double      x            = 0.0;
+    double      y            = 0.0;
+    double      pressure     = 1.0;
+    int32_t     device_type  = 0;
+    int32_t     is_preview   = 0;
+    int64_t     timestamp_ms = 0;
+};
+
+struct ShiftLinePressureConfig {
+    bool     enabled          = true;
+    uint32_t min_pressure_pct = 1u;   // 1..100 -> 0.01..1.00
+    uint32_t max_pressure_pct = 100u; // 1..100 -> 0.01..1.00
+};
+
+struct ShiftLinePressureStats {
+    uint64_t shift_lines_enhanced = 0;
+    uint64_t points_modulated     = 0;
+    uint64_t mouse_fallbacks      = 0;
+    uint64_t lift_tail_filtered   = 0;
+    uint64_t bypass_disabled      = 0;
+    uint64_t finish_rejected      = 0;
+    uint64_t bounds_clamped       = 0;
+    double   last_p_start         = 1.0;
+    double   last_p_end           = 1.0;
+};
+
+// ============================================================================
+// Pure SEH-guarded POD accessors for live CSP pointers (no C++ unwind objects)
+// ============================================================================
+namespace detail {
+
+inline bool read_csp_mouse_event_seh(const void* ev, ShiftLineMouseSample* out) noexcept {
+    if (!ev || !out) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(ev);
+        out->canvas_model = *reinterpret_cast<void* const*>(base + ShiftLineCspOffsets::kEvCanvasModel);
+        out->x            = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvCanvasX);
+        out->y            = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvCanvasY);
+        out->pressure     = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvPressure);
+        out->device_type  = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kEvDeviceType);
+        out->is_preview   = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kEvIsPreview);
+        out->timestamp_ms = *reinterpret_cast<const int64_t*>(base + ShiftLineCspOffsets::kEvTimestampMs);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool read_csp_params_pressure_seh(const void* params, double* out_pressure) noexcept {
+    if (!params || !out_pressure) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(params);
+        *out_pressure = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kParamsPointBPressure);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool patch_csp_stroke_nodes_seh(void* stroke, float p_start, float p_end) noexcept {
+    if (!stroke) return false;
+    __try {
+        auto* sbase = static_cast<uint8_t*>(stroke);
+        const uint32_t type_flags = *reinterpret_cast<const uint32_t*>(sbase + ShiftLineCspOffsets::kStrokeTypeFlags);
+        if ((type_flags & ShiftLineCspOffsets::kStrokeStraightMask) != ShiftLineCspOffsets::kStrokeStraightMask) {
+            return false;
+        }
+        const uint32_t node_count = *reinterpret_cast<const uint32_t*>(sbase + ShiftLineCspOffsets::kStrokeNodeCount);
+        if (node_count != 2u) {
+            return false;
+        }
+        auto* head = *reinterpret_cast<uint8_t**>(sbase + ShiftLineCspOffsets::kStrokeHead);
+        auto* tail = *reinterpret_cast<uint8_t**>(sbase + ShiftLineCspOffsets::kStrokeTail);
+        if (!head || !tail || head == tail) {
+            return false;
+        }
+        auto* head_next = *reinterpret_cast<uint8_t**>(head + ShiftLineCspOffsets::kNodeNext);
+        auto* tail_prev = *reinterpret_cast<uint8_t**>(tail + ShiftLineCspOffsets::kNodePrev);
+        if (head_next != tail || tail_prev != head) {
+            return false;
+        }
+        *reinterpret_cast<float*>(head + ShiftLineCspOffsets::kNodePressure) = p_start;
+        *reinterpret_cast<float*>(tail + ShiftLineCspOffsets::kNodePressure) = p_end;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+} // namespace detail
+
+// ============================================================================
+// ShiftLinePressureEngine
+//
+// Zero static PE TLS. Lock-free fast path on FinishPoints. Lightweight SRWLOCK
+// around stroke/canvas tracking (never held across any CSP original call).
+// ============================================================================
+class ShiftLinePressureEngine {
+public:
+    static constexpr double   kMinStylusPressure     = 0.01;
+    static constexpr double   kMaxStylusPressure     = 1.0;
+    static constexpr uint32_t kMinPressurePct        = 1u;
+    static constexpr uint32_t kMaxPressurePct        = 100u;
+    static constexpr double  kTapDistThresholdPx    = 3.0;
+    static constexpr double  kNearZeroPressure      = 0.015;
+    static constexpr double  kLiftDropRatio         = 0.75;
+    static constexpr double  kBounceDropRatio       = 0.50;
+    static constexpr double  kBounceRestoreRatio    = 0.70;
+    static constexpr double  kMonotonicEps          = 0.005;
+    static constexpr int64_t kRecentWindowMs        = 80;
+    static constexpr int64_t kLiftTailWindowMs      = 60;
+    static constexpr int64_t kBounceMaxPlateauMs    = 20;
+    static constexpr size_t  kMaxRingSamples        = 32;
+    static constexpr size_t  kMaxRecentSamples      = 12;
+    static constexpr size_t  kFallbackWindowSamples = 8;
+    static constexpr size_t  kCanvasSlots           = 16;
+
+    using DrawStraightLineFn = void* (__fastcall*)(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect);
+    using FinishPointsFn     = void  (__fastcall*)(void* stroke, void* out_bbox);
+
+    ShiftLinePressureEngine() noexcept = default;
+
+    // Exact linear interpolation formula used natively by CSP's
+    // RenderSegmentRaster (0x240F080) and RenderSegmentVector (0x240D850).
+    static double evaluate_linear_pressure(double p_start, double p_end, double t) noexcept {
+        const double tc = std::clamp(t, 0.0, 1.0);
+        return (1.0 - tc) * p_start + tc * p_end;
+    }
+
+    static void sample_linear_ramp(double p_start, double p_end, double* out, size_t count) noexcept {
+        if (!out || count == 0u) return;
+        if (count == 1u) {
+            out[0] = p_end;
+            return;
+        }
+        const double inv = 1.0 / static_cast<double>(count - 1u);
+        for (size_t i = 0; i < count; ++i) {
+            out[i] = evaluate_linear_pressure(p_start, p_end, static_cast<double>(i) * inv);
+        }
+    }
+
+    static constexpr bool is_stylus_device(int32_t device_type) noexcept {
+        return device_type == static_cast<int32_t>(ShiftLineDeviceType::Pen) ||
+               device_type == static_cast<int32_t>(ShiftLineDeviceType::Eraser);
+    }
+
+    static double sanitize_stylus_pressure(double raw) noexcept {
+        if (!std::isfinite(raw) || raw <= 0.0) return 0.0;
+        return std::clamp(raw, kMinStylusPressure, kMaxStylusPressure);
+    }
+
+    static double pct_to_pressure(uint32_t pct) noexcept {
+        const uint32_t clamped = std::clamp(pct, kMinPressurePct, kMaxPressurePct);
+        return static_cast<double>(clamped) * 0.01;
+    }
+
+    static void normalize_pressure_bounds(double min_pressure, double max_pressure,
+                                          double& out_lo, double& out_hi) noexcept {
+        double lo = std::isfinite(min_pressure)
+                        ? std::clamp(min_pressure, kMinStylusPressure, kMaxStylusPressure)
+                        : kMinStylusPressure;
+        double hi = std::isfinite(max_pressure)
+                        ? std::clamp(max_pressure, kMinStylusPressure, kMaxStylusPressure)
+                        : kMaxStylusPressure;
+        if (lo > hi) {
+            std::swap(lo, hi);
+        }
+        out_lo = lo;
+        out_hi = hi;
+    }
+
+    static double clamp_stylus_pressure_to_bounds(double pressure,
+                                                  double min_pressure,
+                                                  double max_pressure) noexcept {
+        double lo = kMinStylusPressure;
+        double hi = kMaxStylusPressure;
+        normalize_pressure_bounds(min_pressure, max_pressure, lo, hi);
+        if (!std::isfinite(pressure) || pressure <= 0.0) return lo;
+        return std::clamp(pressure, lo, hi);
+    }
+
+    // ------------------------------------------------------------------------
+    // Raw-value event tracking API (used by both CSP wrappers and unit tests)
+    // ------------------------------------------------------------------------
+    void on_mouse_down(const ShiftLineMouseSample& sample) noexcept {
+        if (sample.is_preview != 0) return;
+
+        AcquireSRWLockExclusive(&lock_);
+        active_stroke_                       = ActiveStroke{};
+        active_stroke_.active                = true;
+        active_stroke_.canvas_model          = sample.canvas_model;
+        active_stroke_.device_type           = sample.device_type;
+        active_stroke_.is_stylus             = is_stylus_device(sample.device_type);
+        active_stroke_.down_pressure_raw     = std::isfinite(sample.pressure) ? sample.pressure : 0.0;
+        active_stroke_.down_pressure_clamped = active_stroke_.is_stylus
+                                                   ? sanitize_stylus_pressure(sample.pressure)
+                                                   : 1.0;
+        active_stroke_.peak_pressure         = active_stroke_.down_pressure_clamped;
+        active_stroke_.last_x                = sample.x;
+        active_stroke_.last_y                = sample.y;
+        active_stroke_.has_last_xy           = std::isfinite(sample.x) && std::isfinite(sample.y);
+        push_sample_locked(active_stroke_.is_stylus ? std::clamp(active_stroke_.down_pressure_raw, 0.0, 1.0) : 1.0,
+                           sample.timestamp_ms);
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    void on_mouse_down_end() noexcept {
+        AcquireSRWLockExclusive(&lock_);
+        if (active_stroke_.active && active_stroke_.shift_line_triggered && active_stroke_.canvas_model) {
+            // Proactively store Point B's settled pressure right after MouseDown's
+            // symmetry loop completes, so chained Shift+Clicks always have C0 vertex
+            // continuity even if a MouseUp is ever dropped or reordered.
+            store_canvas_prev_locked(
+                active_stroke_.canvas_model,
+                active_stroke_.shift_end_pressure,
+                active_stroke_.shift_end_is_stylus
+            );
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    void on_mouse_drag(const ShiftLineMouseSample& sample) noexcept {
+        if (sample.is_preview != 0) return;
+
+        AcquireSRWLockExclusive(&lock_);
+        if (!active_stroke_.active) {
+            ReleaseSRWLockExclusive(&lock_);
+            return;
+        }
+        if (sample.canvas_model && active_stroke_.canvas_model &&
+            sample.canvas_model != active_stroke_.canvas_model) {
+            ReleaseSRWLockExclusive(&lock_);
+            return;
+        }
+        if (std::isfinite(sample.x) && std::isfinite(sample.y)) {
+            if (active_stroke_.has_last_xy) {
+                const double dx = sample.x - active_stroke_.last_x;
+                const double dy = sample.y - active_stroke_.last_y;
+                active_stroke_.total_dist_px += std::hypot(dx, dy);
+            }
+            active_stroke_.last_x      = sample.x;
+            active_stroke_.last_y      = sample.y;
+            active_stroke_.has_last_xy = true;
+        }
+        if (is_stylus_device(sample.device_type)) {
+            active_stroke_.is_stylus   = true;
+            active_stroke_.device_type = sample.device_type;
+        }
+        const double raw_p = std::isfinite(sample.pressure) ? std::clamp(sample.pressure, 0.0, 1.0) : 0.0;
+        const double sample_p = active_stroke_.is_stylus ? raw_p : 1.0;
+        if (active_stroke_.is_stylus && sample_p > active_stroke_.peak_pressure) {
+            active_stroke_.peak_pressure = sample_p;
+        }
+        push_sample_locked(sample_p, sample.timestamp_ms);
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    void on_mouse_up(const ShiftLineMouseSample& sample) noexcept {
+        if (sample.is_preview != 0) return;
+
+        bool filtered_tail = false;
+        AcquireSRWLockExclusive(&lock_);
+        if (active_stroke_.active) {
+            const void* canvas = active_stroke_.canvas_model ? active_stroke_.canvas_model : sample.canvas_model;
+            if (std::isfinite(sample.x) && std::isfinite(sample.y) && active_stroke_.has_last_xy) {
+                const double dx = sample.x - active_stroke_.last_x;
+                const double dy = sample.y - active_stroke_.last_y;
+                active_stroke_.total_dist_px += std::hypot(dx, dy);
+                active_stroke_.last_x = sample.x;
+                active_stroke_.last_y = sample.y;
+            }
+
+            if (active_stroke_.is_stylus) {
+                const double raw_up = std::isfinite(sample.pressure) ? std::clamp(sample.pressure, 0.0, 1.0) : 0.0;
+                if (raw_up > active_stroke_.peak_pressure) {
+                    active_stroke_.peak_pressure = raw_up;
+                }
+                push_sample_locked(raw_up, sample.timestamp_ms);
+
+                double settled = 1.0;
+                if (active_stroke_.shift_line_triggered && active_stroke_.total_dist_px < kTapDistThresholdPx) {
+                    // Stationary Shift+Click: carry exact painted Point B pressure for C0 vertex continuity.
+                    settled = active_stroke_.shift_end_pressure;
+                } else if (!active_stroke_.shift_line_triggered && active_stroke_.total_dist_px < kTapDistThresholdPx) {
+                    // Stationary non-Shift stylus tap at Point A: match the rendered dot's peak pressure.
+                    settled = (active_stroke_.peak_pressure > 0.0)
+                                  ? std::clamp(active_stroke_.peak_pressure, kMinStylusPressure, kMaxStylusPressure)
+                                  : 1.0;
+                    if (raw_up <= kNearZeroPressure && settled > kNearZeroPressure) {
+                        filtered_tail = true;
+                    }
+                } else {
+                    // Freehand stroke (or Shift+Click followed by freehand drag): apply pen-lift tail filter.
+                    settled = compute_settled_end_pressure_locked(filtered_tail);
+                }
+                if (canvas) {
+                    store_canvas_prev_locked(canvas, settled, true);
+                }
+            } else {
+                // Mouse / Touch stroke: record 1.0 stock weight.
+                if (canvas) {
+                    store_canvas_prev_locked(canvas, 1.0, false);
+                }
+            }
+            active_stroke_.active = false;
+        }
+        ReleaseSRWLockExclusive(&lock_);
+
+        if (filtered_tail) {
+            lift_tail_filtered_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Straight-line arming & FinishPoints modulation (raw + CSP pointer API)
+    // ------------------------------------------------------------------------
+    struct ArmResult {
+        bool   armed   = false;
+        float  p_start = 1.0f;
+        float  p_end   = 1.0f;
+    };
+
+    ArmResult arm_for_straight_line(
+        bool   enabled,
+        double params_point_b_pressure,
+        double min_pressure = kMinStylusPressure,
+        double max_pressure = kMaxStylusPressure
+    ) noexcept {
+        ArmResult res{};
+        if (!enabled) {
+            bypass_disabled_.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
+
+        double   p_start           = 1.0;
+        double   p_end             = 1.0;
+        bool     do_arm            = false;
+        bool     mouse_fb          = false;
+        uint64_t clamped_endpoints = 0u;
+
+        AcquireSRWLockExclusive(&lock_);
+        const bool is_stylus = active_stroke_.active ? active_stroke_.is_stylus : false;
+        if (!is_stylus) {
+            // Mouse / Touch / unknown input: preserve stock 1.0 -> 1.0 (never invisible).
+            mouse_fb = true;
+            if (active_stroke_.active) {
+                active_stroke_.shift_line_triggered = true;
+                active_stroke_.shift_end_pressure   = 1.0;
+                active_stroke_.shift_end_is_stylus  = false;
+            }
+        } else {
+            double lo = kMinStylusPressure;
+            double hi = kMaxStylusPressure;
+            normalize_pressure_bounds(min_pressure, max_pressure, lo, hi);
+
+            // Look up previous endpoint pressure for this canvas (stored raw for freehand/tap
+            // strokes so live min/max adjustments immediately take effect on the next Shift+Click).
+            double prev_p   = 1.0;
+            bool   has_prev = false;
+            if (active_stroke_.canvas_model) {
+                if (const CanvasSlot* slot = find_canvas_slot_locked(active_stroke_.canvas_model)) {
+                    prev_p   = slot->prev_pressure;
+                    has_prev = true;
+                }
+            }
+
+            // Resolve Point B pressure: prefer raw MouseDown ev->pressure (immune to Starting fade),
+            // falling back to StrokeParams+0x60 -> prev_p -> 1.0 if hardware emitted 0.0 on contact.
+            double resolved_b = active_stroke_.down_pressure_clamped;
+            if (resolved_b <= 0.0) {
+                resolved_b = sanitize_stylus_pressure(params_point_b_pressure);
+            }
+            if (resolved_b <= 0.0) {
+                resolved_b = has_prev ? std::clamp(prev_p, kMinStylusPressure, kMaxStylusPressure) : 1.0;
+            }
+
+            // First Shift+Click after DLL attach/reload with no prior stroke recorded: match P_B.
+            const double resolved_a = has_prev
+                                          ? std::clamp(prev_p, kMinStylusPressure, kMaxStylusPressure)
+                                          : resolved_b;
+
+            // Clamp both endpoints to the live [lo, hi] pressure bounds.
+            const double clamped_a = std::clamp(resolved_a, lo, hi);
+            const double clamped_b = std::clamp(resolved_b, lo, hi);
+            if (clamped_a != resolved_a) ++clamped_endpoints;
+            if (clamped_b != resolved_b) ++clamped_endpoints;
+
+            p_start = clamped_a;
+            p_end   = clamped_b;
+            do_arm  = true;
+
+            active_stroke_.shift_line_triggered = true;
+            // Carry clamped painted P_B for exact C0 vertex continuity on chained Shift+Clicks.
+            active_stroke_.shift_end_pressure   = clamped_b;
+            active_stroke_.shift_end_is_stylus  = true;
+        }
+        ReleaseSRWLockExclusive(&lock_);
+
+        if (mouse_fb) {
+            mouse_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            return res;
+        }
+        if (clamped_endpoints > 0u) {
+            bounds_clamped_.fetch_add(clamped_endpoints, std::memory_order_relaxed);
+        }
+        if (do_arm) {
+            res.armed   = true;
+            res.p_start = static_cast<float>(p_start);
+            res.p_end   = static_cast<float>(p_end);
+            armed_p_start_.store(res.p_start, std::memory_order_relaxed);
+            armed_p_end_.store(res.p_end, std::memory_order_relaxed);
+            armed_tid_.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            armed_.store(true, std::memory_order_release);
+        }
+        return res;
+    }
+
+    ArmResult arm_for_straight_line(
+        const ShiftLinePressureConfig& cfg,
+        double                         params_point_b_pressure
+    ) noexcept {
+        return arm_for_straight_line(
+            cfg.enabled,
+            params_point_b_pressure,
+            pct_to_pressure(cfg.min_pressure_pct),
+            pct_to_pressure(cfg.max_pressure_pct)
+        );
+    }
+
+    void disarm_straight_line() noexcept {
+        armed_.store(false, std::memory_order_release);
+        armed_tid_.store(0u, std::memory_order_relaxed);
+    }
+
+    // Fast-path check + node pressure injection called from PWVectorStroke::FinishPoints detour.
+    // Returns true if nodes were modulated.
+    bool try_modulate_csp_stroke(void* stroke) noexcept {
+        if (!armed_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (armed_tid_.load(std::memory_order_relaxed) != GetCurrentThreadId()) {
+            return false;
+        }
+        const float ps = armed_p_start_.load(std::memory_order_relaxed);
+        const float pe = armed_p_end_.load(std::memory_order_relaxed);
+
+        // Consume the gate immediately so only the target straight-line stroke is touched.
+        armed_.store(false, std::memory_order_release);
+        armed_tid_.store(0u, std::memory_order_relaxed);
+
+        if (!detail::patch_csp_stroke_nodes_seh(stroke, ps, pe)) {
+            finish_rejected_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+
+        shift_lines_enhanced_.fetch_add(1, std::memory_order_relaxed);
+        points_modulated_.fetch_add(2, std::memory_order_relaxed);
+        last_p_start_milli_.store(
+            static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(static_cast<double>(ps) * 1000.0)), 0, 1000)),
+            std::memory_order_relaxed);
+        last_p_end_milli_.store(
+            static_cast<uint32_t>(std::clamp(static_cast<int>(std::lround(static_cast<double>(pe) * 1000.0)), 0, 1000)),
+            std::memory_order_relaxed);
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // Safe CSP ABI wrappers (called directly from dllmain.cpp detours)
+    // ------------------------------------------------------------------------
+    void on_csp_mouse_down(const void* mouse_event) noexcept {
+        ShiftLineMouseSample s{};
+        if (detail::read_csp_mouse_event_seh(mouse_event, &s)) {
+            on_mouse_down(s);
+        }
+    }
+
+    void on_csp_mouse_down_end() noexcept {
+        on_mouse_down_end();
+    }
+
+    void on_csp_mouse_drag(const void* mouse_event) noexcept {
+        ShiftLineMouseSample s{};
+        if (detail::read_csp_mouse_event_seh(mouse_event, &s)) {
+            on_mouse_drag(s);
+        }
+    }
+
+    void on_csp_mouse_up(const void* mouse_event) noexcept {
+        ShiftLineMouseSample s{};
+        if (detail::read_csp_mouse_event_seh(mouse_event, &s)) {
+            on_mouse_up(s);
+        }
+    }
+
+    void* detour_csp_draw_straight_line(
+        DrawStraightLineFn orig,
+        void*              stroke_tool,
+        void*              params,
+        void*              prev_pt,
+        void*              dirty_rect,
+        bool               enabled,
+        double             min_pressure = kMinStylusPressure,
+        double             max_pressure = kMaxStylusPressure
+    ) noexcept {
+        if (!orig) return nullptr;
+        if (!enabled) {
+            bypass_disabled_.fetch_add(1, std::memory_order_relaxed);
+            return orig(stroke_tool, params, prev_pt, dirty_rect);
+        }
+
+        double params_p = 0.0;
+        (void)detail::read_csp_params_pressure_seh(params, &params_p);
+        const ArmResult arm = arm_for_straight_line(true, params_p, min_pressure, max_pressure);
+
+        struct ScopedDisarm {
+            ShiftLinePressureEngine* self;
+            bool                     was_armed;
+            ~ScopedDisarm() noexcept {
+                if (was_armed) self->disarm_straight_line();
+            }
+        } guard{ this, arm.armed };
+
+        return orig(stroke_tool, params, prev_pt, dirty_rect);
+    }
+
+    void* detour_csp_draw_straight_line(
+        DrawStraightLineFn             orig,
+        void*                          stroke_tool,
+        void*                          params,
+        void*                          prev_pt,
+        void*                          dirty_rect,
+        const ShiftLinePressureConfig& cfg
+    ) noexcept {
+        return detour_csp_draw_straight_line(
+            orig, stroke_tool, params, prev_pt, dirty_rect,
+            cfg.enabled,
+            pct_to_pressure(cfg.min_pressure_pct),
+            pct_to_pressure(cfg.max_pressure_pct)
+        );
+    }
+
+    void detour_csp_finish_points(
+        FinishPointsFn orig,
+        void*          stroke,
+        void*          out_bbox
+    ) noexcept {
+        if (armed_.load(std::memory_order_acquire)) {
+            (void)try_modulate_csp_stroke(stroke);
+        }
+        if (orig) {
+            orig(stroke, out_bbox);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Inspection, Telemetry & Reset (lock-free stats; test helpers)
+    // ------------------------------------------------------------------------
+    ShiftLinePressureStats stats() const noexcept {
+        ShiftLinePressureStats s{};
+        s.shift_lines_enhanced = shift_lines_enhanced_.load(std::memory_order_relaxed);
+        s.points_modulated     = points_modulated_.load(std::memory_order_relaxed);
+        s.mouse_fallbacks      = mouse_fallbacks_.load(std::memory_order_relaxed);
+        s.lift_tail_filtered   = lift_tail_filtered_.load(std::memory_order_relaxed);
+        s.bypass_disabled      = bypass_disabled_.load(std::memory_order_relaxed);
+        s.finish_rejected      = finish_rejected_.load(std::memory_order_relaxed);
+        s.bounds_clamped       = bounds_clamped_.load(std::memory_order_relaxed);
+        s.last_p_start         = static_cast<double>(last_p_start_milli_.load(std::memory_order_relaxed)) * 0.001;
+        s.last_p_end           = static_cast<double>(last_p_end_milli_.load(std::memory_order_relaxed)) * 0.001;
+        return s;
+    }
+
+    bool query_canvas_prev_pressure(const void* canvas_model, double& out_pressure, bool& out_is_stylus) noexcept {
+        if (!canvas_model) return false;
+        AcquireSRWLockShared(&lock_);
+        const CanvasSlot* slot = find_canvas_slot_locked(canvas_model);
+        const bool found = (slot != nullptr);
+        if (found) {
+            out_pressure  = slot->prev_pressure;
+            out_is_stylus = slot->prev_is_stylus;
+        }
+        ReleaseSRWLockShared(&lock_);
+        return found;
+    }
+
+    void reset_all() noexcept {
+        disarm_straight_line();
+        AcquireSRWLockExclusive(&lock_);
+        active_stroke_ = ActiveStroke{};
+        for (auto& slot : canvas_slots_) slot = CanvasSlot{};
+        lru_tick_ = 0u;
+        ReleaseSRWLockExclusive(&lock_);
+
+        shift_lines_enhanced_.store(0u, std::memory_order_relaxed);
+        points_modulated_.store(0u, std::memory_order_relaxed);
+        mouse_fallbacks_.store(0u, std::memory_order_relaxed);
+        lift_tail_filtered_.store(0u, std::memory_order_relaxed);
+        bypass_disabled_.store(0u, std::memory_order_relaxed);
+        finish_rejected_.store(0u, std::memory_order_relaxed);
+        bounds_clamped_.store(0u, std::memory_order_relaxed);
+        last_p_start_milli_.store(1000u, std::memory_order_relaxed);
+        last_p_end_milli_.store(1000u, std::memory_order_relaxed);
+    }
+
+private:
+    struct SamplePoint {
+        double  pressure     = 0.0;
+        int64_t timestamp_ms = 0;
+    };
+
+    struct ActiveStroke {
+        bool        active                = false;
+        const void* canvas_model          = nullptr;
+        int32_t     device_type           = 0;
+        bool        is_stylus             = false;
+        bool        has_last_xy           = false;
+        bool        shift_line_triggered  = false;
+        bool        shift_end_is_stylus   = false;
+        double      down_pressure_raw     = 0.0;
+        double      down_pressure_clamped = 1.0;
+        double      peak_pressure         = 0.0;
+        double      shift_end_pressure    = 1.0;
+        double      last_x                = 0.0;
+        double      last_y                = 0.0;
+        double      total_dist_px         = 0.0;
+        size_t      ring_head             = 0;
+        size_t      ring_count            = 0;
+        SamplePoint ring[kMaxRingSamples]{};
+    };
+
+    struct CanvasSlot {
+        const void* canvas_model   = nullptr;
+        double      prev_pressure  = 1.0;
+        bool        prev_is_stylus = false;
+        uint64_t    last_used_tick = 0;
+    };
+
+    void push_sample_locked(double pressure, int64_t timestamp_ms) noexcept {
+        if (timestamp_ms <= 0 && active_stroke_.ring_count > 0u) {
+            const size_t prev_slot = (active_stroke_.ring_head + kMaxRingSamples - 1u) % kMaxRingSamples;
+            if (active_stroke_.ring[prev_slot].timestamp_ms > 0) {
+                timestamp_ms = active_stroke_.ring[prev_slot].timestamp_ms;
+            }
+        }
+        active_stroke_.ring[active_stroke_.ring_head] = SamplePoint{ pressure, timestamp_ms };
+        active_stroke_.ring_head = (active_stroke_.ring_head + 1u) % kMaxRingSamples;
+        if (active_stroke_.ring_count < kMaxRingSamples) {
+            ++active_stroke_.ring_count;
+        }
+    }
+
+    SamplePoint get_ring_sample_locked(size_t logical_idx) const noexcept {
+        const size_t start = (active_stroke_.ring_head + kMaxRingSamples - active_stroke_.ring_count) % kMaxRingSamples;
+        return active_stroke_.ring[(start + logical_idx) % kMaxRingSamples];
+    }
+
+    // Pen-lift tail filter for freehand stroke endpoints:
+    //   1. Extracts the recent end window (last 80ms up to 12 samples, or last 8 samples
+    //      if timestamps are unavailable/constant).
+    //   2. Strips trailing near-zero lift-off packets (<= 0.015, or <= 0.03 when < 15% peak).
+    //   3. Walks back across a monotonically falling lift-off tail within 60ms while below
+    //      75% of the recent window peak.
+    //   4. Noisy-bounce guard: if a 1-2 packet ADC jitter spike interrupted the falling ramp
+    //      within <= 20ms at < 50% of window peak, recovers the last sample >= 70% of peak.
+    double compute_settled_end_pressure_locked(bool& out_filtered) const noexcept {
+        out_filtered = false;
+        const size_t n = active_stroke_.ring_count;
+        if (n == 0u) {
+            return (active_stroke_.peak_pressure > 0.0)
+                       ? std::clamp(active_stroke_.peak_pressure, kMinStylusPressure, kMaxStylusPressure)
+                       : 1.0;
+        }
+
+        SamplePoint seq[kMaxRingSamples]{};
+        for (size_t i = 0; i < n; ++i) {
+            seq[i] = get_ring_sample_locked(i);
+        }
+
+        const int64_t t_end = seq[n - 1u].timestamp_ms;
+        const bool has_valid_time = (t_end > 0) && (seq[n - 1u].timestamp_ms > seq[0].timestamp_ms);
+
+        size_t win_start = n - 1u;
+        if (has_valid_time) {
+            const size_t min_start = (n > kMaxRecentSamples) ? (n - kMaxRecentSamples) : 0u;
+            while (win_start > min_start) {
+                const int64_t dt = t_end - seq[win_start - 1u].timestamp_ms;
+                if (dt > kRecentWindowMs) break;
+                --win_start;
+            }
+        } else {
+            win_start = (n > kFallbackWindowSamples) ? (n - kFallbackWindowSamples) : 0u;
+        }
+
+        double window_peak = 0.0;
+        for (size_t i = win_start; i < n; ++i) {
+            if (seq[i].pressure > window_peak) window_peak = seq[i].pressure;
+        }
+        if (window_peak <= 0.0) {
+            return (active_stroke_.peak_pressure > 0.0)
+                       ? std::clamp(active_stroke_.peak_pressure, kMinStylusPressure, kMaxStylusPressure)
+                       : 1.0;
+        }
+
+        size_t idx = n - 1u;
+
+        // Step 1: Strip trailing near-zero lift-off packets.
+        while (idx > win_start) {
+            const double p = seq[idx].pressure;
+            const bool is_zero_tail = (p <= kNearZeroPressure) ||
+                                      (p <= 0.03 && p < 0.15 * window_peak);
+            if (!is_zero_tail) break;
+            --idx;
+            out_filtered = true;
+        }
+
+        const size_t idx_after_zero = idx;
+
+        // Step 2: Strip monotonically falling lift-off ramp inside the lift window.
+        size_t steps_back = 0u;
+        while (idx > win_start) {
+            const bool in_lift_window = has_valid_time
+                                            ? ((t_end - seq[idx].timestamp_ms) <= kLiftTailWindowMs)
+                                            : (steps_back < 6u);
+            if (!in_lift_window) break;
+            if (seq[idx].pressure >= kLiftDropRatio * window_peak) break;
+            if (seq[idx - 1u].pressure <= seq[idx].pressure + kMonotonicEps) break;
+            --idx;
+            ++steps_back;
+            out_filtered = true;
+        }
+
+        // Step 3: Noisy-bounce guard — only if we stopped deeply below window_peak (< 50%)
+        // on a very brief low-pressure tail (<= 2 low samples or <= 20ms plateau), never on
+        // an intentional settled light taper!
+        if (seq[idx].pressure < kBounceDropRatio * window_peak) {
+            size_t low_run_count = 0u;
+            size_t low_run_first = idx;
+            for (size_t j = idx_after_zero + 1u; j > win_start; --j) {
+                const size_t k = j - 1u;
+                if (seq[k].pressure < kBounceDropRatio * window_peak) {
+                    ++low_run_count;
+                    low_run_first = k;
+                } else {
+                    break;
+                }
+            }
+            const int64_t low_span_ms = has_valid_time
+                                            ? (seq[idx_after_zero].timestamp_ms - seq[low_run_first].timestamp_ms)
+                                            : 0;
+            const bool short_bounce = (low_run_count <= 2u) ||
+                                      (has_valid_time && low_span_ms <= kBounceMaxPlateauMs && low_run_count <= 3u);
+            if (short_bounce) {
+                for (size_t j = idx; j > win_start; --j) {
+                    const size_t k = j - 1u;
+                    const bool within_window = has_valid_time
+                                                   ? ((t_end - seq[k].timestamp_ms) <= kLiftTailWindowMs)
+                                                   : ((idx - k) <= 6u);
+                    if (!within_window) break;
+                    if (seq[k].pressure >= kBounceRestoreRatio * window_peak) {
+                        idx = k;
+                        out_filtered = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const double chosen = seq[idx].pressure;
+        if (chosen <= 0.0) {
+            out_filtered = true;
+            return std::clamp(window_peak, kMinStylusPressure, kMaxStylusPressure);
+        }
+        return std::clamp(chosen, kMinStylusPressure, kMaxStylusPressure);
+    }
+
+    const CanvasSlot* find_canvas_slot_locked(const void* canvas_model) const noexcept {
+        for (const auto& slot : canvas_slots_) {
+            if (slot.canvas_model == canvas_model) return &slot;
+        }
+        return nullptr;
+    }
+
+    void store_canvas_prev_locked(const void* canvas_model, double pressure, bool is_stylus) noexcept {
+        if (!canvas_model) return;
+        const double clamped = std::isfinite(pressure)
+                                   ? std::clamp(pressure, kMinStylusPressure, kMaxStylusPressure)
+                                   : 1.0;
+        ++lru_tick_;
+        size_t victim = 0u;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0; i < kCanvasSlots; ++i) {
+            if (canvas_slots_[i].canvas_model == canvas_model) {
+                canvas_slots_[i].prev_pressure  = clamped;
+                canvas_slots_[i].prev_is_stylus = is_stylus;
+                canvas_slots_[i].last_used_tick = lru_tick_;
+                return;
+            }
+            if (canvas_slots_[i].canvas_model == nullptr) {
+                victim = i;
+                oldest = 0u;
+            } else if (canvas_slots_[i].last_used_tick < oldest) {
+                oldest = canvas_slots_[i].last_used_tick;
+                victim = i;
+            }
+        }
+        canvas_slots_[victim].canvas_model   = canvas_model;
+        canvas_slots_[victim].prev_pressure  = clamped;
+        canvas_slots_[victim].prev_is_stylus = is_stylus;
+        canvas_slots_[victim].last_used_tick = lru_tick_;
+    }
+
+    SRWLOCK      lock_ = SRWLOCK_INIT;
+    ActiveStroke active_stroke_{};
+    CanvasSlot   canvas_slots_[kCanvasSlots]{};
+    uint64_t     lru_tick_ = 0;
+
+    // Atomic TID-scoped arming gate (zero static PE TLS)
+    std::atomic<bool>     armed_{false};
+    std::atomic<uint32_t> armed_tid_{0u};
+    std::atomic<float>    armed_p_start_{1.0f};
+    std::atomic<float>    armed_p_end_{1.0f};
+
+    // Lock-free telemetry counters
+    std::atomic<uint64_t> shift_lines_enhanced_{0u};
+    std::atomic<uint64_t> points_modulated_{0u};
+    std::atomic<uint64_t> mouse_fallbacks_{0u};
+    std::atomic<uint64_t> lift_tail_filtered_{0u};
+    std::atomic<uint64_t> bypass_disabled_{0u};
+    std::atomic<uint64_t> finish_rejected_{0u};
+    std::atomic<uint64_t> bounds_clamped_{0u};
+    std::atomic<uint32_t> last_p_start_milli_{1000u};
+    std::atomic<uint32_t> last_p_end_milli_{1000u};
+};
+
+inline ShiftLinePressureEngine& shift_line_pressure_engine() noexcept {
+    static ShiftLinePressureEngine s_engine;
+    return s_engine;
+}
+
+} // namespace csp_turbo

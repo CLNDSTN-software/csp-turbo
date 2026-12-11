@@ -15,8 +15,14 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a standard reversible 
 
 ### Drawing and Fill
 - **Smart Fill:** Anti-aliased sub-pixel flood fill with gap closing and interactive post-fill leak fixing (click leak rings to seal and unfill, `Shift + drag` to draw a custom dam, `Shift + click` to flip the kept side, `Ctrl + drag` to let color through a pinch) directly inside Clip Studio Paint's Fill tool.
+- **Shift-Line Per-Point Pressure:** Holding `Shift` to draw straight lines responds to stylus pressure at each point along the line, with configurable min and max pressure clamp options.
+- **Per-Tool Brush Size Lock:** Native lock icon right next to the Brush Size slider in Tool Property so you can lock individual tools against accidental resizing by hotkey, slider, or drag.
 - **Undo Tree / Redo Recovery:** Archives overwritten redo branches when you undo and draw again so you can recover steps by hotkey or browse and swap branches without losing current strokes.
-- **Layer Preview Popup:** Briefly shows the selected layer's name, folder path, kind, blend mode, opacity, and thumbnail when Clip Studio Paint's Layer palette is hidden (closed, collapsed, tabbed behind, or Tab-hidden).
+- **Layer Preview Popup:** Briefly shows the selected layer's name, folder path, kind, blend mode, opacity, and thumbnail when Clip Studio Paint's Layer palette is hidden (closed, collapsed, tabbed behind, or Tab-hidden), with configurable screen/cursor-side placement and fade speed.
+
+### Workspace and Navigation
+- **Command Bar Groups:** Maintain multiple custom Command Bar presets and switch between them from a native pill dropdown on the Command Bar or via hotkey.
+- **Side-by-Side Panel Docking (Vertical Dividers):** Drag any docked panel onto the left or right edge of another docked panel to dock them side by side with a draggable vertical resize divider.
 
 ### Animation and Timeline
 - **Temporary Loop Points:** Non-destructive draggable In and Out handles on the Timeline ruler with frame or cel snapping.
@@ -25,7 +31,7 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a standard reversible 
 
 ### Safety and Automation
 - **Actions+:** Visual block editor and script runner for auto-actions with live Clip Studio Paint step recording, `If` conditions, loops, layer search, and triggers on layer selection, cel changes, open, save, or shortcuts.
-- **Continuous Time-Travel Backup & Crash Recovery:** Background SQLite WAL tile snapshots with safe save protection, crash recovery into a separate copy, and optional suppression of Clip Studio Paint's freezing 15-minute auto-recovery.
+- **Invisible 1-Second Time-Travel Backup & Crash Recovery:** Captures micro-budgeted (`<= 2 ms`) tile snapshots as soon as 1 second after pen lift and compacts checkpoints on a low-I/O background thread with zero wait cursors, freezes, or input blocking, plus atomic `Ctrl+S` save protection, crash recovery into a separate copy, and optional suppression of Clip Studio Paint's freezing 15-minute auto-recovery.
 
 ### Native Clip Studio Paint Panels
 All panels register as native dockable Clip Studio Paint palettes in the `Window` menu and sync live with Clip Studio Paint's Dark and Light themes:

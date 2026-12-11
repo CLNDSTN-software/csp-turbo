@@ -831,12 +831,15 @@ public:
     void note_inv(
         uint64_t now_qpc, uint64_t qpc_freq,
         int32_t x0, int32_t y0, int32_t w, int32_t h,
-        bool is_first_dirty, uint64_t exe_base, uint64_t exe_end
+        bool is_first_dirty, uint64_t exe_base, uint64_t exe_end,
+        bool capture_bt = false
     ) noexcept {
         if (cur_.frame_start_qpc == 0ULL) cur_.frame_start_qpc = now_qpc;
         uint32_t rva0 = 0u, rva1 = 0u;
         if (is_first_dirty) cur_.inv_bt_count = 0u;
-        if (exe_base != 0ULL && exe_end > exe_base && (is_first_dirty || cur_.inv_bt_count < 4u)) {
+        // v3.8.6 FIX: Never run 4x RtlCaptureStackBackTrace(10 frames) unconditionally on every brush dab!
+        // Live trace proved INV #1..#4 burned ~100-120us (35-45% of WT_PACKET CPU) per dab!
+        if (capture_bt && exe_base != 0ULL && exe_end > exe_base && (is_first_dirty || cur_.inv_bt_count < 4u)) {
             ++cur_.inv_bt_count;
             void* bt[10]{};
             const USHORT n = RtlCaptureStackBackTrace(1u, 10u, bt, nullptr);

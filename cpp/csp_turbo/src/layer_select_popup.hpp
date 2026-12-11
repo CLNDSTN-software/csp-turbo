@@ -56,7 +56,32 @@ enum class LayerPopupAnchor : uint32_t {
     CanvasTopLeft   = 1, // Top-left corner of active canvas
     CanvasTopRight  = 2, // Top-right corner of active canvas
     CanvasBottomLeft= 3, // Bottom-left corner of active canvas
-    NearCursor      = 4, // Offset cleanly above-right of cursor
+    NearCursor      = 4, // Offset cleanly beside cursor (configurable side: Right/Left/Above/Below)
+};
+
+enum class LayerPopupCursorSide : uint32_t {
+    Right = 0, // Vertically centered to the right of cursor (flips Left at right edge)
+    Left  = 1, // Vertically centered to the left of cursor (flips Right at left edge)
+    Above = 2, // Horizontally centered above cursor (flips Below at top edge)
+    Below = 3, // Horizontally centered below cursor (flips Above at bottom edge)
+};
+
+enum class LayerPopupFadeSpeed : uint32_t {
+    VeryFast = 0, // Crisp ~0.4s hold + 140ms fade (0.54s total)
+    Fast     = 1, // Brisk ~0.7s hold + 200ms fade (0.90s total)
+    Normal   = 2, // Balanced ~1.2s hold + 260ms fade (1.46s total; default)
+    Slow     = 3, // Relaxed ~2.0s hold + 400ms fade (2.40s total)
+};
+
+struct LayerPopupFadeTiming {
+    uint32_t hold_ms = 1200u;
+    uint32_t fade_ms = 260u;
+};
+
+struct LayerSelectPopupConfig {
+    LayerPopupAnchor     anchor      = LayerPopupAnchor::CanvasTopCenter;
+    LayerPopupCursorSide cursor_side = LayerPopupCursorSide::Right;
+    LayerPopupFadeSpeed  fade_speed  = LayerPopupFadeSpeed::Normal;
 };
 
 struct LayerPopupInfo {
@@ -109,6 +134,44 @@ static constexpr int32_t  kMinVisiblePanelDimPx = 48;    // Rejects 14px collaps
 static constexpr uint32_t kDefaultHoldMs        = 1200u; // Crisp 1.2s display before fade
 static constexpr uint32_t kDefaultFadeMs        = 260u;  // Smooth ~250ms ease-out fade
 static constexpr int32_t  kMaxThumbDimPx        = 34;
+static constexpr int32_t  kCursorGapX           = 22;    // Horizontal clearance from cursor hot spot
+static constexpr int32_t  kCursorGapAbove       = 18;    // Vertical clearance above cursor hot spot
+static constexpr int32_t  kCursorGapBelow       = 24;    // Vertical clearance below cursor (clears pointer tail)
+
+inline constexpr LayerPopupAnchor clamp_popup_anchor(uint32_t raw) noexcept {
+    return static_cast<LayerPopupAnchor>(raw <= 4u ? raw : 0u);
+}
+
+inline constexpr LayerPopupCursorSide clamp_cursor_side(uint32_t raw) noexcept {
+    return static_cast<LayerPopupCursorSide>(raw <= 3u ? raw : 0u);
+}
+
+inline constexpr LayerPopupFadeSpeed clamp_fade_speed(uint32_t raw) noexcept {
+    return static_cast<LayerPopupFadeSpeed>(
+        raw <= 3u ? raw : static_cast<uint32_t>(LayerPopupFadeSpeed::Normal));
+}
+
+inline constexpr LayerSelectPopupConfig make_popup_config(
+    uint32_t anchor_raw,
+    uint32_t cursor_side_raw = 0u,
+    uint32_t fade_speed_raw  = static_cast<uint32_t>(LayerPopupFadeSpeed::Normal)
+) noexcept {
+    return LayerSelectPopupConfig{
+        clamp_popup_anchor(anchor_raw),
+        clamp_cursor_side(cursor_side_raw),
+        clamp_fade_speed(fade_speed_raw)
+    };
+}
+
+inline constexpr LayerPopupFadeTiming resolve_popup_fade_timing(LayerPopupFadeSpeed speed) noexcept {
+    switch (speed) {
+        case LayerPopupFadeSpeed::VeryFast: return LayerPopupFadeTiming{ 400u,  140u };
+        case LayerPopupFadeSpeed::Fast:     return LayerPopupFadeTiming{ 700u,  200u };
+        case LayerPopupFadeSpeed::Normal:   return LayerPopupFadeTiming{ kDefaultHoldMs, kDefaultFadeMs };
+        case LayerPopupFadeSpeed::Slow:     return LayerPopupFadeTiming{ 2000u, 400u };
+        default:                            return LayerPopupFadeTiming{ kDefaultHoldMs, kDefaultFadeMs };
+    }
+}
 
 inline const wchar_t* popup_layer_kind_label(CspLayerKind kind) noexcept {
     switch (kind) {
@@ -374,24 +437,39 @@ inline uint8_t compute_popup_alpha(
     return static_cast<uint8_t>(std::clamp(a, 0, 255));
 }
 
+inline uint8_t compute_popup_alpha(
+    uint64_t            elapsed_ms,
+    LayerPopupFadeSpeed speed
+) noexcept {
+    const LayerPopupFadeTiming t = resolve_popup_fade_timing(speed);
+    return compute_popup_alpha(elapsed_ms, t.hold_ms, t.fade_ms);
+}
+
 // Pure popup placement + monitor work-area clamping.
 // Positions the popup cleanly inside the active canvas viewport without blocking
 // the user's drawing point (nudges neatly if the cursor sits directly inside the
-// anchor zone) and clamps strictly inside monitor_work with an 8px margin.
+// anchor zone; flips gracefully to the opposite side when NearCursor clips an edge)
+// and clamps strictly inside monitor_work with an 8px margin.
 inline RECT compute_popup_rect(
-    int32_t          popup_w,
-    int32_t          popup_h,
-    const RECT&      canvas_screen_rc,
-    bool             has_canvas_rect,
-    const POINT&     cursor_pt,
-    bool             has_cursor_pt,
-    const RECT&      monitor_work,
-    LayerPopupAnchor anchor = LayerPopupAnchor::CanvasTopCenter
+    int32_t              popup_w,
+    int32_t              popup_h,
+    const RECT&          canvas_screen_rc,
+    bool                 has_canvas_rect,
+    const POINT&         cursor_pt,
+    bool                 has_cursor_pt,
+    const RECT&          monitor_work,
+    LayerPopupAnchor     anchor      = LayerPopupAnchor::CanvasTopCenter,
+    LayerPopupCursorSide cursor_side = LayerPopupCursorSide::Right
 ) noexcept {
     const int32_t w = std::max<int32_t>(1, popup_w);
     const int32_t h = std::max<int32_t>(1, popup_h);
     constexpr int32_t kEdgePad  = 16;
     constexpr int32_t kClampPad = 8;
+
+    const int32_t min_x = monitor_work.left + kClampPad;
+    const int32_t min_y = monitor_work.top + kClampPad;
+    const int32_t max_x = std::max<int32_t>(min_x, monitor_work.right - w - kClampPad);
+    const int32_t max_y = std::max<int32_t>(min_y, monitor_work.bottom - h - kClampPad);
 
     const RECT ref = (has_canvas_rect &&
                       (canvas_screen_rc.right - canvas_screen_rc.left) >= 120 &&
@@ -435,13 +513,56 @@ inline RECT compute_popup_rect(
             break;
         case LayerPopupAnchor::NearCursor: {
             if (has_cursor_pt) {
-                x = cursor_pt.x + 22;
-                y = cursor_pt.y - h - 16;
-                if (x + w > monitor_work.right - kClampPad) {
-                    x = cursor_pt.x - w - 22;
-                }
-                if (y < monitor_work.top + kClampPad) {
-                    y = cursor_pt.y + 24;
+                switch (cursor_side) {
+                    case LayerPopupCursorSide::Right:
+                    default: {
+                        x = cursor_pt.x + kCursorGapX;
+                        y = cursor_pt.y - h / 2;
+                        if (x > max_x) {
+                            const int32_t alt_x = cursor_pt.x - w - kCursorGapX;
+                            if (alt_x >= min_x ||
+                                (cursor_pt.x - monitor_work.left) > (monitor_work.right - cursor_pt.x)) {
+                                x = alt_x;
+                            }
+                        }
+                        break;
+                    }
+                    case LayerPopupCursorSide::Left: {
+                        x = cursor_pt.x - w - kCursorGapX;
+                        y = cursor_pt.y - h / 2;
+                        if (x < min_x) {
+                            const int32_t alt_x = cursor_pt.x + kCursorGapX;
+                            if (alt_x <= max_x ||
+                                (monitor_work.right - cursor_pt.x) > (cursor_pt.x - monitor_work.left)) {
+                                x = alt_x;
+                            }
+                        }
+                        break;
+                    }
+                    case LayerPopupCursorSide::Above: {
+                        x = cursor_pt.x - w / 2;
+                        y = cursor_pt.y - h - kCursorGapAbove;
+                        if (y < min_y) {
+                            const int32_t alt_y = cursor_pt.y + kCursorGapBelow;
+                            if (alt_y <= max_y ||
+                                (monitor_work.bottom - cursor_pt.y) > (cursor_pt.y - monitor_work.top)) {
+                                y = alt_y;
+                            }
+                        }
+                        break;
+                    }
+                    case LayerPopupCursorSide::Below: {
+                        x = cursor_pt.x - w / 2;
+                        y = cursor_pt.y + kCursorGapBelow;
+                        if (y > max_y) {
+                            const int32_t alt_y = cursor_pt.y - h - kCursorGapAbove;
+                            if (alt_y >= min_y ||
+                                (cursor_pt.y - monitor_work.top) > (monitor_work.bottom - cursor_pt.y)) {
+                                y = alt_y;
+                            }
+                        }
+                        break;
+                    }
                 }
             }
             break;
@@ -450,14 +571,26 @@ inline RECT compute_popup_rect(
             break;
     }
 
-    const int32_t min_x = monitor_work.left + kClampPad;
-    const int32_t min_y = monitor_work.top + kClampPad;
-    const int32_t max_x = std::max<int32_t>(min_x, monitor_work.right - w - kClampPad);
-    const int32_t max_y = std::max<int32_t>(min_y, monitor_work.bottom - h - kClampPad);
     x = std::clamp(x, min_x, max_x);
     y = std::clamp(y, min_y, max_y);
 
     return RECT{ x, y, x + w, y + h };
+}
+
+inline RECT compute_popup_rect(
+    int32_t                       popup_w,
+    int32_t                       popup_h,
+    const RECT&                   canvas_screen_rc,
+    bool                          has_canvas_rect,
+    const POINT&                  cursor_pt,
+    bool                          has_cursor_pt,
+    const RECT&                   monitor_work,
+    const LayerSelectPopupConfig& cfg
+) noexcept {
+    return compute_popup_rect(
+        popup_w, popup_h, canvas_screen_rc, has_canvas_rect,
+        cursor_pt, has_cursor_pt, monitor_work, cfg.anchor, cfg.cursor_side
+    );
 }
 
 // Pure aspect-preserving area-box downsampler from CSP's straight BGRX/Gray + Alpha
@@ -565,10 +698,21 @@ public:
         uint64_t thumbs_rendered          = 0;
         uint64_t icons_rendered           = 0;
         bool     last_panel_visible       = false;
+        // v3.8.4 diagnostic counters (appended; existing fields unchanged)
+        uint64_t suppressed_unresolved    = 0;
+        uint64_t suppressed_disabled      = 0;
+        uint64_t probe_id_failed          = 0;
+        uint64_t read_info_failed         = 0;
+        uint64_t present_failed           = 0;
+        bool     last_resolved_palette    = false;
     };
+
+    static constexpr size_t kTileAccBufBytes = 0x180u; // CSP 5.2.1.0 TileAcc::Ctor writes through +0x138
 
     void init(uint8_t* exe_base) noexcept {
         shutting_down_.store(false, std::memory_order_release);
+        active_hold_ms_.store(layer_popup_util::kDefaultHoldMs, std::memory_order_relaxed);
+        active_fade_ms_.store(layer_popup_util::kDefaultFadeMs, std::memory_order_relaxed);
         exe_base_ = exe_base;
         rebind_symbols();
         sync_theme();
@@ -623,14 +767,27 @@ public:
         }
     }
 
+    // Immediately cancel pending show & hide floating popup (safe from any thread!)
+    void hide_now(DWORD ui_tid = 0) noexcept {
+        {
+            std::lock_guard<std::mutex> lk(pending_mu_);
+            has_pending_ = false;
+        }
+        hide_if_visible_safe(ui_tid);
+    }
+
+    bool is_popup_visible() const noexcept {
+        return is_visible_.load(std::memory_order_acquire);
+    }
+
     // Main entry point wired into PWCanvasModel::SetCurrentLayer & PWLayerManager::SetCurrentLayer
     // (called AFTER original CSP SetCurrentLayer completes so selection/mask flags are up to date).
     void on_layer_selected(
-        const void*      pw_layer,
-        DWORD            ui_tid,
-        bool             feature_enabled,
-        bool             live_enabled,
-        LayerPopupAnchor anchor = LayerPopupAnchor::CanvasTopCenter
+        const void*                   pw_layer,
+        DWORD                         ui_tid,
+        bool                          feature_enabled,
+        bool                          live_enabled,
+        const LayerSelectPopupConfig& cfg
     ) noexcept {
         if (!pw_layer || shutting_down_.load(std::memory_order_acquire)) return;
 
@@ -640,6 +797,7 @@ public:
         bool editing_mask = false;
         bool is_doc_root  = false;
         if (!probe_layer_identity_seh(reinterpret_cast<const uint8_t*>(pw_layer), uuid, editing_mask, is_doc_root)) {
+            stat_probe_id_failed_.fetch_add(1ULL, std::memory_order_relaxed);
             return;
         }
         if (is_doc_root) return;
@@ -654,7 +812,11 @@ public:
             return;
         }
 
-        if (!feature_enabled || !live_enabled) return;
+        if (!feature_enabled || !live_enabled) {
+            stat_suppressed_disabled_.fetch_add(1ULL, std::memory_order_relaxed);
+            hide_now(ui_tid);
+            return;
+        }
 
         // 2. Only show while Clip Studio Paint is the active foreground process.
         if (!is_csp_foreground()) {
@@ -664,12 +826,15 @@ public:
 
         // 3. Probe CSP's real Layer palette ("palettekindlayerorder") visibility state.
         const LayerPanelVisibilityState vis_state = probe_layer_panel_visibility();
+        last_resolved_palette_.store(vis_state.resolved_palette, std::memory_order_relaxed);
         last_panel_visible_.store(layer_popup_util::is_layer_panel_actually_visible(vis_state),
                                   std::memory_order_relaxed);
 
         if (!layer_popup_util::should_show_layer_popup(vis_state, feature_enabled, live_enabled)) {
             if (vis_state.resolved_palette) {
                 stat_suppressed_panel_vis_.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                stat_suppressed_unresolved_.fetch_add(1ULL, std::memory_order_relaxed);
             }
             // If the popup was currently fading out and the user just reopened the Layer panel, hide it cleanly.
             hide_if_visible_safe(ui_tid);
@@ -679,6 +844,7 @@ public:
         // 4. Extract full layer metadata + compact mipmap thumbnail (<0.1ms, SEH-guarded).
         LayerPopupInfo info{};
         if (!read_layer_popup_info_safe(reinterpret_cast<const uint8_t*>(pw_layer), info)) {
+            stat_read_info_failed_.fetch_add(1ULL, std::memory_order_relaxed);
             return;
         }
 
@@ -695,19 +861,38 @@ public:
         // 5. Display / update in-place on UI thread (zero focus steal, zero flicker).
         const DWORD cur_tid = GetCurrentThreadId();
         if (ui_tid == 0 || cur_tid == ui_tid) {
-            present_popup_on_ui_thread(std::move(info), anchor);
+            present_popup_on_ui_thread(std::move(info), cfg);
         } else {
             HWND h = popup_hwnd_.load(std::memory_order_acquire);
             if (h && IsWindow(h)) {
                 {
                     std::lock_guard<std::mutex> lk(pending_mu_);
-                    pending_info_   = std::move(info);
-                    pending_anchor_ = anchor;
-                    has_pending_    = true;
+                    pending_info_ = std::move(info);
+                    pending_cfg_  = cfg;
+                    has_pending_  = true;
                 }
                 PostMessageW(h, kMsgShowPending, 0, 0);
+            } else {
+                stat_present_failed_.fetch_add(1ULL, std::memory_order_relaxed);
             }
         }
+    }
+
+    // Backward-compatible overload accepting individual placement/fade arguments.
+    void on_layer_selected(
+        const void*          pw_layer,
+        DWORD                ui_tid,
+        bool                 feature_enabled,
+        bool                 live_enabled,
+        LayerPopupAnchor     anchor      = LayerPopupAnchor::CanvasTopCenter,
+        LayerPopupCursorSide cursor_side = LayerPopupCursorSide::Right,
+        LayerPopupFadeSpeed  fade_speed  = LayerPopupFadeSpeed::Normal
+    ) noexcept {
+        LayerSelectPopupConfig cfg{};
+        cfg.anchor      = anchor;
+        cfg.cursor_side = cursor_side;
+        cfg.fade_speed  = fade_speed;
+        on_layer_selected(pw_layer, ui_tid, feature_enabled, live_enabled, cfg);
     }
 
     // Safe live probe exposed for diagnostics / verification.
@@ -721,7 +906,6 @@ public:
         void* layer_view = find_layer_palette_view_seh(ur_app);
         if (!layer_view) return out;
 
-        out.resolved_palette = true;
         HWND host_hwnd = nullptr;
         int32_t win_rc[4]{ 0, 0, 0, 0 };
         int32_t clipped_rc[4]{ 0, 0, 0, 0 };
@@ -732,6 +916,7 @@ public:
         if (!query_palette_view_state_seh(layer_view, host_hwnd, loc_w, loc_h, win_rc, clipped_rc, tree_vis, pw_win_vis)) {
             return out;
         }
+        out.resolved_palette = true;
 
         out.tree_visible    = tree_vis;
         out.pw_window_shown = pw_win_vis;
@@ -802,6 +987,12 @@ public:
         s.thumbs_rendered          = stat_thumbs_rendered_.load(std::memory_order_relaxed);
         s.icons_rendered           = stat_icons_rendered_.load(std::memory_order_relaxed);
         s.last_panel_visible       = last_panel_visible_.load(std::memory_order_relaxed);
+        s.suppressed_unresolved    = stat_suppressed_unresolved_.load(std::memory_order_relaxed);
+        s.suppressed_disabled      = stat_suppressed_disabled_.load(std::memory_order_relaxed);
+        s.probe_id_failed          = stat_probe_id_failed_.load(std::memory_order_relaxed);
+        s.read_info_failed         = stat_read_info_failed_.load(std::memory_order_relaxed);
+        s.present_failed           = stat_present_failed_.load(std::memory_order_relaxed);
+        s.last_resolved_palette    = last_resolved_palette_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -810,6 +1001,9 @@ public:
         std::lock_guard<std::mutex> lk(diag_mu_);
         strncpy_s(dst, cap, last_layer_utf8_, _TRUNCATE);
     }
+
+    uint32_t active_hold_ms() const noexcept { return active_hold_ms_.load(std::memory_order_relaxed); }
+    uint32_t active_fade_ms() const noexcept { return active_fade_ms_.load(std::memory_order_relaxed); }
 
     // Pure offscreen DIB render smoke-test helper (creates ZERO windows; safe for headless unit tests).
     bool test_render_card_offscreen(
@@ -885,9 +1079,15 @@ private:
         __try {
             const uint64_t rva = g_sym_table.global_rva("PWAppContextPtr");
             if (!rva) return nullptr;
-            const auto* ctx_p = *reinterpret_cast<const uint8_t* const* const*>(exe_base_ + rva);
-            if (ctx_p && *ctx_p) {
-                ur_app = *reinterpret_cast<void* const*>(*ctx_p);
+            // PWAppContextPtr is a global pointer slot holding PWAppContext*; [PWAppContext* + 0] is URApplication*.
+            // (Same 2-deref chain as csp_native_palette_host.hpp & expanded_auto_actions.hpp — NOT 3 derefs!)
+            const auto* ctx_slot = reinterpret_cast<void* const*>(exe_base_ + rva);
+            void* const app_ctx  = ctx_slot ? *ctx_slot : nullptr;
+            if (app_ctx && reinterpret_cast<uintptr_t>(app_ctx) >= 0x10000ULL) {
+                void* const candidate = *reinterpret_cast<void* const*>(app_ctx);
+                if (candidate && reinterpret_cast<uintptr_t>(candidate) >= 0x10000ULL) {
+                    ur_app = candidate;
+                }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             ur_app = nullptr;
@@ -912,11 +1112,19 @@ private:
                 fn_pwstr_dtor_(key_str);
 
                 const auto* entry = (res && *res) ? reinterpret_cast<const uint8_t*>(*res) : nullptr;
-                if (entry) {
-                    void* vpx = *reinterpret_cast<void* const*>(entry + 0x38);
-                    const auto* vctrl = *reinterpret_cast<const uint8_t* const*>(entry + 0x40);
-                    if (vpx && vctrl && *reinterpret_cast<const int32_t*>(vctrl + 0x08) > 0) {
-                        view = vpx;
+                if (entry && reinterpret_cast<uintptr_t>(entry) >= 0x10000ULL) {
+                    wchar_t verify_key[64]{};
+                    size_t vklen = 0;
+                    if (read_pwstring_pod_seh(entry + 0x08, verify_key, 64, vklen) &&
+                        vklen == 21u && std::wcscmp(verify_key, L"palettekindlayerorder") == 0) {
+                        void* vpx = *reinterpret_cast<void* const*>(entry + 0x38);
+                        const auto* vctrl = *reinterpret_cast<const uint8_t* const*>(entry + 0x40);
+                        if (vpx && vctrl &&
+                            reinterpret_cast<uintptr_t>(vpx) >= 0x10000ULL &&
+                            reinterpret_cast<uintptr_t>(vctrl) >= 0x10000ULL &&
+                            *reinterpret_cast<const int32_t*>(vctrl + 0x08) > 0) {
+                            view = vpx;
+                        }
                     }
                 }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -983,6 +1191,8 @@ private:
         }
         if (!view || reinterpret_cast<uintptr_t>(view) < 0x10000ULL) return false;
 
+        bool ok = false;
+        BoostSharedPtr root_sp{};
         __try {
             const auto* v = reinterpret_cast<const uint8_t*>(view);
 
@@ -1007,18 +1217,21 @@ private:
             // 3. Walk parent PWView chain up to root PWSash, clipping bounds at EVERY container!
             //    This catches collapsed dock bars (e.g. PWDockContainer width=14px) and shaded
             //    floating titlebars (height=0px) even when PWView::IsTreeVisible returns 1!
-            int32_t cl = 0, ct = 0, cr = out_local_w, cb = out_local_h;
+            bool clipped_empty = (out_local_w <= 0 || out_local_h <= 0);
+            int32_t cl = 0, ct = 0, cr = clipped_empty ? 0 : out_local_w, cb = clipped_empty ? 0 : out_local_h;
             const uint8_t* cur  = v;
             const uint8_t* root = v;
             for (int depth = 0; depth < 32 && cur; ++depth) {
                 if (*reinterpret_cast<const int32_t*>(cur + 0xCC) == 0) {
                     tree_vis = false;
                 }
-                const auto* rc = reinterpret_cast<const int32_t*>(cur + 0xB0);
-                cl += rc[0];
-                cr += rc[0];
-                ct += rc[1];
-                cb += rc[1];
+                if (!clipped_empty) {
+                    const auto* rc = reinterpret_cast<const int32_t*>(cur + 0xB0);
+                    cl += rc[0];
+                    cr += rc[0];
+                    ct += rc[1];
+                    cb += rc[1];
+                }
                 root = cur;
 
                 const auto* pctrl = *reinterpret_cast<const uint8_t* const*>(cur + 0x30);
@@ -1029,13 +1242,19 @@ private:
                 }
                 if (*reinterpret_cast<const int32_t*>(pctrl + 0x08) <= 0) break;
 
-                const auto* prc = reinterpret_cast<const int32_t*>(ppx + 0xB0);
-                const int32_t pw = prc[2] - prc[0];
-                const int32_t ph = prc[3] - prc[1];
-                if (cl < 0)  cl = 0;
-                if (ct < 0)  ct = 0;
-                if (cr > pw) cr = pw;
-                if (cb > ph) cb = ph;
+                if (!clipped_empty) {
+                    const auto* prc = reinterpret_cast<const int32_t*>(ppx + 0xB0);
+                    const int32_t pw = prc[2] - prc[0];
+                    const int32_t ph = prc[3] - prc[1];
+                    if (cl < 0)  cl = 0;
+                    if (ct < 0)  ct = 0;
+                    if (cr > pw) cr = pw;
+                    if (cb > ph) cb = ph;
+                    if (cl >= cr || ct >= cb) {
+                        clipped_empty = true;
+                        cl = cr = ct = cb = 0;
+                    }
+                }
                 cur = ppx;
             }
 
@@ -1054,15 +1273,21 @@ private:
             out_tree_vis      = tree_vis;
 
             // 4. Resolve root PWSash -> PWWindow -> OSWindow -> Win32 HWND
+            //    Guard with PWSash vtable when known so a detached palette never reads +0x240 on a non-PWSash!
             const uint8_t* rv = root;
-            BoostSharedPtr root_sp{};
             if (fn_view_get_root_ && fn_sp_dtor_) {
                 fn_view_get_root_(view, &root_sp);
                 if (root_sp.ptr) {
                     rv = reinterpret_cast<const uint8_t*>(root_sp.ptr);
                 }
             }
-            if (rv && g_csp_structs.pwsash_win_px != kMissingOffset &&
+            const uint64_t sash_vt_rva = g_sym_table.vtable_rva("PWSash");
+            const void* const sash_vt  = (exe_base_ && sash_vt_rva)
+                ? static_cast<const void*>(exe_base_ + sash_vt_rva)
+                : nullptr;
+            const bool is_sash = rv && reinterpret_cast<uintptr_t>(rv) >= 0x10000ULL &&
+                (!sash_vt || *reinterpret_cast<const void* const*>(rv) == sash_vt);
+            if (is_sash && g_csp_structs.pwsash_win_px != kMissingOffset &&
                 g_csp_structs.pwsash_win_ctrl != kMissingOffset) {
                 const auto* pw_win  = *reinterpret_cast<const uint8_t* const*>(rv + g_csp_structs.pwsash_win_px);
                 const auto* pw_ctrl = *reinterpret_cast<const uint8_t* const*>(rv + g_csp_structs.pwsash_win_ctrl);
@@ -1077,13 +1302,14 @@ private:
                     }
                 }
             }
-            if ((root_sp.ptr || root_sp.ctrl) && fn_sp_dtor_) {
-                fn_sp_dtor_(&root_sp);
-            }
-            return true;
+            ok = true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
+            ok = false;
         }
+        if ((root_sp.ptr || root_sp.ctrl) && fn_sp_dtor_) {
+            __try { fn_sp_dtor_(&root_sp); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        return ok;
     }
 
     static bool probe_layer_identity_seh(
@@ -1338,7 +1564,8 @@ private:
         }
 
         bool ok = false;
-        alignas(16) uint8_t lock_buf[0x100]{};
+        // CRITICAL: CSP 5.2.1.0 TileAcc::Ctor writes through +0x138 ([rdi+0x120..0x130]); must be >= 0x180!
+        alignas(16) uint8_t lock_buf[kTileAccBufBytes]{};
         bool constructed = false;
         __try {
             fn_lock_ctor_(lock_buf, const_cast<uint8_t*>(off));
@@ -1354,7 +1581,9 @@ private:
                 if (rptr && (rbpp == 4 || rbpp == 1) && (abpp == 0 || (abpp == 1 && aptr))) {
                     const size_t rrow_bytes = static_cast<size_t>(w) * static_cast<size_t>(rbpp);
                     const size_t arow_bytes = static_cast<size_t>(w);
-                    if (rrow_bytes * static_cast<size_t>(h) <= scratch_rgb_cap &&
+                    if (rstr >= static_cast<int32_t>(rrow_bytes) &&
+                        (abpp == 0 || astr >= static_cast<int32_t>(arow_bytes)) &&
+                        rrow_bytes * static_cast<size_t>(h) <= scratch_rgb_cap &&
                         (abpp == 0 || arow_bytes * static_cast<size_t>(h) <= scratch_alpha_cap)) {
                         for (int32_t y = 0; y < h; ++y) {
                             std::memcpy(scratch_rgb + static_cast<size_t>(y) * rrow_bytes,
@@ -2015,7 +2244,14 @@ private:
         return true;
     }
 
-    bool resolve_anchor_rects(RECT& out_canvas_rc, bool& out_has_canvas, POINT& out_cursor, bool& out_has_cursor, RECT& out_mon_work) const noexcept {
+    bool resolve_anchor_rects(
+        LayerPopupAnchor anchor,
+        RECT&            out_canvas_rc,
+        bool&            out_has_canvas,
+        POINT&           out_cursor,
+        bool&            out_has_cursor,
+        RECT&            out_mon_work
+    ) const noexcept {
         out_has_canvas = false;
         out_has_cursor = (GetCursorPos(&out_cursor) != FALSE);
         out_canvas_rc  = RECT{ 0, 0, 0, 0 };
@@ -2043,9 +2279,14 @@ private:
             }
         }
 
-        HMONITOR hmon = out_has_canvas
-            ? MonitorFromRect(&out_canvas_rc, MONITOR_DEFAULTTONEAREST)
-            : (out_has_cursor ? MonitorFromPoint(out_cursor, MONITOR_DEFAULTTONEAREST) : nullptr);
+        HMONITOR hmon = nullptr;
+        if (anchor == LayerPopupAnchor::NearCursor && out_has_cursor) {
+            hmon = MonitorFromPoint(out_cursor, MONITOR_DEFAULTTONEAREST);
+        } else if (out_has_canvas) {
+            hmon = MonitorFromRect(&out_canvas_rc, MONITOR_DEFAULTTONEAREST);
+        } else if (out_has_cursor) {
+            hmon = MonitorFromPoint(out_cursor, MONITOR_DEFAULTTONEAREST);
+        }
         MONITORINFO mi{ sizeof(mi) };
         if (hmon && GetMonitorInfoW(hmon, &mi)) {
             out_mon_work = mi.rcWork;
@@ -2055,10 +2296,13 @@ private:
         return true;
     }
 
-    void present_popup_on_ui_thread(LayerPopupInfo&& info, LayerPopupAnchor anchor) noexcept {
+    void present_popup_on_ui_thread(LayerPopupInfo&& info, const LayerSelectPopupConfig& cfg) noexcept {
         if (shutting_down_.load(std::memory_order_acquire)) return;
         HWND h = ensure_popup_hwnd_on_ui_thread();
-        if (!h) return;
+        if (!h) {
+            stat_present_failed_.fetch_add(1ULL, std::memory_order_relaxed);
+            return;
+        }
 
         // Refresh CSP live theme cheaply (handles user switching Light <-> Dark live!)
         if (exe_base_) {
@@ -2070,7 +2314,10 @@ private:
         int32_t win_w = 0, win_h = 0;
         {
             std::lock_guard<std::mutex> lk(ui_mu_);
-            if (!render_card_to_dib_locked(info, win_w, win_h)) return;
+            if (!render_card_to_dib_locked(info, win_w, win_h)) {
+                stat_present_failed_.fetch_add(1ULL, std::memory_order_relaxed);
+                return;
+            }
             cur_win_w_ = win_w;
             cur_win_h_ = win_h;
         }
@@ -2078,10 +2325,10 @@ private:
         RECT canvas_rc{}, mon_work{};
         POINT cursor_pt{};
         bool has_canvas = false, has_cursor = false;
-        resolve_anchor_rects(canvas_rc, has_canvas, cursor_pt, has_cursor, mon_work);
+        resolve_anchor_rects(cfg.anchor, canvas_rc, has_canvas, cursor_pt, has_cursor, mon_work);
 
         const RECT rc = layer_popup_util::compute_popup_rect(
-            win_w, win_h, canvas_rc, has_canvas, cursor_pt, has_cursor, mon_work, anchor
+            win_w, win_h, canvas_rc, has_canvas, cursor_pt, has_cursor, mon_work, cfg
         );
 
         POINT pt_dst{ rc.left, rc.top };
@@ -2093,19 +2340,30 @@ private:
         bf.SourceConstantAlpha = 255u;
         bf.AlphaFormat         = AC_SRC_ALPHA;
 
+        BOOL ulw_ok = FALSE;
         {
             std::lock_guard<std::mutex> lk(ui_mu_);
             cur_pos_ = pt_dst;
-            if (!dib_dc_) return;
+            if (!dib_dc_) {
+                stat_present_failed_.fetch_add(1ULL, std::memory_order_relaxed);
+                return;
+            }
             HDC screen_dc = GetDC(nullptr);
-            UpdateLayeredWindow(h, screen_dc, &pt_dst, &sz_wnd, dib_dc_, &pt_src, 0, &bf, ULW_ALPHA);
+            ulw_ok = UpdateLayeredWindow(h, screen_dc, &pt_dst, &sz_wnd, dib_dc_, &pt_src, 0, &bf, ULW_ALPHA);
             if (screen_dc) ReleaseDC(nullptr, screen_dc);
+        }
+        if (!ulw_ok) {
+            stat_present_failed_.fetch_add(1ULL, std::memory_order_relaxed);
+            return;
         }
 
         if (!IsWindowVisible(h)) {
             SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
+        const LayerPopupFadeTiming timing = layer_popup_util::resolve_popup_fade_timing(cfg.fade_speed);
+        active_hold_ms_.store(timing.hold_ms, std::memory_order_relaxed);
+        active_fade_ms_.store(timing.fade_ms, std::memory_order_relaxed);
         is_visible_.store(true, std::memory_order_release);
         show_start_ms_.store(GetTickCount64(), std::memory_order_release);
         last_alpha_.store(255u, std::memory_order_relaxed);
@@ -2118,12 +2376,12 @@ private:
             hide_popup_on_ui_thread(h);
             return;
         }
-        const uint64_t now   = GetTickCount64();
-        const uint64_t start = show_start_ms_.load(std::memory_order_acquire);
-        const uint64_t elap  = (now >= start) ? (now - start) : 0ULL;
-        const uint8_t  alpha = layer_popup_util::compute_popup_alpha(
-            elap, layer_popup_util::kDefaultHoldMs, layer_popup_util::kDefaultFadeMs
-        );
+        const uint64_t now     = GetTickCount64();
+        const uint64_t start   = show_start_ms_.load(std::memory_order_acquire);
+        const uint32_t hold_ms = active_hold_ms_.load(std::memory_order_relaxed);
+        const uint32_t fade_ms = active_fade_ms_.load(std::memory_order_relaxed);
+        const uint64_t elap    = (now >= start) ? (now - start) : 0ULL;
+        const uint8_t  alpha   = layer_popup_util::compute_popup_alpha(elap, hold_ms, fade_ms);
         if (alpha == 0u) {
             hide_popup_on_ui_thread(h);
             return;
@@ -2167,19 +2425,19 @@ private:
             case kMsgShowPending:
                 if (self) {
                     LayerPopupInfo info{};
-                    LayerPopupAnchor anchor = LayerPopupAnchor::CanvasTopCenter;
+                    LayerSelectPopupConfig cfg{};
                     bool have = false;
                     {
                         std::lock_guard<std::mutex> lk(self->pending_mu_);
                         if (self->has_pending_) {
-                            info   = std::move(self->pending_info_);
-                            anchor = self->pending_anchor_;
+                            info = std::move(self->pending_info_);
+                            cfg  = self->pending_cfg_;
                             self->has_pending_ = false;
                             have = true;
                         }
                     }
                     if (have) {
-                        self->present_popup_on_ui_thread(std::move(info), anchor);
+                        self->present_popup_on_ui_thread(std::move(info), cfg);
                     }
                     return 0;
                 }
@@ -2233,15 +2491,17 @@ private:
     std::atomic<bool>     has_canvas_vp_{ false };
     std::atomic<bool>     is_visible_{ false };
     std::atomic<uint64_t> show_start_ms_{ 0ULL };
+    std::atomic<uint32_t> active_hold_ms_{ layer_popup_util::kDefaultHoldMs };
+    std::atomic<uint32_t> active_fade_ms_{ layer_popup_util::kDefaultFadeMs };
     std::atomic<uint8_t>  last_alpha_{ 0u };
 
     mutable std::mutex    dedup_mu_;
     LayerChangeDedupState dedup_{};
 
-    mutable std::mutex    pending_mu_;
-    LayerPopupInfo        pending_info_{};
-    LayerPopupAnchor      pending_anchor_ = LayerPopupAnchor::CanvasTopCenter;
-    bool                  has_pending_    = false;
+    mutable std::mutex     pending_mu_;
+    LayerPopupInfo         pending_info_{};
+    LayerSelectPopupConfig pending_cfg_{};
+    bool                   has_pending_ = false;
 
     mutable std::mutex    ui_mu_;
     CspThemePalette       theme_{};
@@ -2268,6 +2528,12 @@ private:
     std::atomic<uint64_t> stat_thumbs_rendered_{ 0ULL };
     std::atomic<uint64_t> stat_icons_rendered_{ 0ULL };
     std::atomic<bool>     last_panel_visible_{ false };
+    std::atomic<uint64_t> stat_suppressed_unresolved_{ 0ULL };
+    std::atomic<uint64_t> stat_suppressed_disabled_{ 0ULL };
+    std::atomic<uint64_t> stat_probe_id_failed_{ 0ULL };
+    std::atomic<uint64_t> stat_read_info_failed_{ 0ULL };
+    std::atomic<uint64_t> stat_present_failed_{ 0ULL };
+    std::atomic<bool>     last_resolved_palette_{ false };
 
     mutable std::mutex    diag_mu_;
     char                  last_layer_utf8_[128]{};

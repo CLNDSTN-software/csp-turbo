@@ -287,6 +287,8 @@ public:
 
     void commit_and_clear_session(bool invalidate = true) noexcept {
         cancel_async_analysis();
+        drag_active_ = false;
+        hovered_     = SmartFillPinHit{};
         if (pending_) {
             release_session_handles(*pending_);
             pending_.reset();
@@ -298,8 +300,6 @@ public:
             release_session_handles(*active_);
             active_.reset();
         }
-        drag_active_ = false;
-        hovered_ = SmartFillPinHit{};
         if (invalidate && host_cbs_.invalidate_canvas_fn) {
             host_cbs_.invalidate_canvas_fn();
         }

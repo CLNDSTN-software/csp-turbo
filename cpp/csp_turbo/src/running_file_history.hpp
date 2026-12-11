@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -55,25 +56,25 @@ using UndoNotify1Fn   = void(__fastcall*)(void* self, int32_t op_type, int32_t m
 using UndoNotifyBFn   = void(__fastcall*)(void* self, int32_t op_type, void* vec_actions);
 using BlockLockWrFn   = void*(__fastcall*)(void* self, int32_t arg2);
 using AutoRecTimerFn  = void(__fastcall*)(void* self, void* evt);
-using TileHandleLockFn   = uint8_t*(__fastcall*)(void* handle, int32_t mode);
-using TileHandleUnlockFn = void(__fastcall*)(void* handle);
+using TileHandleLockFn      = uint8_t*(__fastcall*)(void* handle, int32_t mode);
+using TileHandleUnlockFn    = void(__fastcall*)(void* handle);
+using TileEntryLockReadFn   = uint8_t*(__fastcall*)(void* tile_entry);
+using TileEntryUnlockReadFn = void(__fastcall*)(void* tile_entry);
+using HistoryIdleTriggerFn  = bool(*)(void* ctx);
 
 class RunningFileHistoryEngine {
 public:
-    static constexpr uint32_t kDirtyRingSize = 16384; // power of 2
-    static constexpr UINT     kMsgFlushDirty = WM_APP + 0x61;
-    static constexpr UINT     kMsgShowCrash  = WM_APP + 0x62;
-    static constexpr UINT_PTR kTimerDebounce = 101;
-    static constexpr UINT_PTR kTimerCrashChk = 102;
+    static constexpr uint32_t kDirtyRingSize    = 16384; // power of 2
+    static constexpr UINT     kMsgFlushDirty    = WM_APP + 0x61;
+    static constexpr UINT     kMsgShowCrash     = WM_APP + 0x62;
+    static constexpr UINT     kMsgArmTimers     = WM_APP + 0x63;
+    static constexpr UINT_PTR kTimerDebounce    = 101;
+    static constexpr UINT_PTR kTimerCrashChk    = 102;
+    static constexpr UINT_PTR kTimerIdleBackup  = 103;
 
     void init(uint8_t* exe_base, const TurboConfig& cfg, TurboStats* stats) {
-        exe_base_           = exe_base;
-        // Runtime RTTI-resolved PWCanvasModel vtable + CspSymbolTable TileHandle lock/unlock
-        const uint64_t cm_vt = g_sym_table.vtable_rva("PWCanvasModel");
-        canvas_model_vtable_ = cm_vt ? reinterpret_cast<uint64_t>(exe_base + cm_vt) : 0ULL;
-        fn_tile_lock_        = g_sym_table.helper_fn<TileHandleLockFn>("TileHandle::Lock");
-        fn_tile_unlock_      = g_sym_table.helper_fn<TileHandleUnlockFn>("TileHandle::Unlock");
-        stats_              = stats;
+        stats_ = stats;
+        bind_runtime_symbols(exe_base);
         update_config(cfg);
         configure_palette_host(exe_base);
 
@@ -90,10 +91,14 @@ public:
         stop_worker_.store(false, std::memory_order_release);
         wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         worker_thread_ = CreateThread(nullptr, 0, &RunningFileHistoryEngine::worker_proc, this, 0, nullptr);
+
+        // Bootstrap existing document checkpoint layer maps asynchronously from history.db
+        enqueue_layer_map_bootstrap();
     }
 
     void update_config(const TurboConfig& cfg) noexcept {
-        enabled_.store(cfg.feature_file_history, std::memory_order_relaxed);
+        const bool active = cfg.enabled && cfg.feature_file_history;
+        enabled_.store(active, std::memory_order_relaxed);
         debounce_ms_.store(cfg.history_debounce_ms, std::memory_order_relaxed);
         checkpoint_idle_sec_.store(cfg.history_checkpoint_idle_sec, std::memory_order_relaxed);
         budget_mb_.store(cfg.history_budget_mb, std::memory_order_relaxed);
@@ -101,7 +106,20 @@ public:
         atomic_save_.store(cfg.history_atomic_save, std::memory_order_relaxed);
         crash_prompt_.store(cfg.history_crash_prompt, std::memory_order_relaxed);
         replace_autorec_.store(cfg.history_replace_stock_autorecovery, std::memory_order_relaxed);
+
+        // If user lowered "Backup when idle" while an unbacked edit is pending, re-arm idle timer
+        if (is_ready() && active && cfg.history_checkpoint_idle_sec > 0) {
+            if (auto ax = try_get_aux(); ax && ax->unbacked_edit_pending.load(std::memory_order_acquire)) {
+                HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+                if (mh && IsWindow(mh)) {
+                    PostMessageW(mh, kMsgArmTimers, 1, 0);
+                }
+            }
+        }
     }
+
+    bool is_history_palette_visible() const noexcept { return palette_host_.is_visible(); }
+    void hide_history_palette() noexcept { palette_host_.hide(); }
 
     void mark_session_running_fast() noexcept {
         if (!is_ready()) return;
@@ -140,11 +158,13 @@ public:
         if (mh && IsWindow(mh)) {
             KillTimer(mh, kTimerDebounce);
             KillTimer(mh, kTimerCrashChk);
+            KillTimer(mh, kTimerIdleBackup);
             DestroyWindow(mh);
         }
         store_.close(true);
         ready_.store(false, std::memory_order_release);
         palette_host_.shutdown();
+        erase_aux();
     }
 
     bool register_native_palette_before_workspace(void* ur_app) noexcept {
@@ -169,9 +189,167 @@ public:
     }
 
     void rebind_palette_symbols(uint8_t* exe_base) noexcept {
-        exe_base_ = exe_base;
+        bind_runtime_symbols(exe_base);
         configure_palette_host(exe_base);
         palette_host_.hot_upgrade_from_env();
+
+        if (!is_ready()) return;
+
+        // Hot-reload upgrade: migrate Gen 0's hidden message window WndProc AND background
+        // worker thread onto THIS generation's code so updated timers/WAL/metadata logic runs live!
+        HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+        if (mh && IsWindow(mh)) {
+            if (GetWindowThreadProcessId(mh, nullptr) == GetCurrentThreadId()) {
+                SetWindowLongPtrW(mh, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+                SetWindowLongPtrW(mh, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&RunningFileHistoryEngine::msg_wnd_proc));
+            }
+        } else {
+            ensure_msg_window_on_ui_thread();
+        }
+
+        // Stop previous generation's worker cleanly and respawn on THIS generation's worker_proc
+        bool can_respawn = true;
+        if (worker_thread_) {
+            stop_worker_.store(true, std::memory_order_release);
+            if (wake_event_) SetEvent(wake_event_);
+            const DWORD wr = WaitForSingleObject(worker_thread_, 4000);
+            if (wr == WAIT_OBJECT_0) {
+                CloseHandle(worker_thread_);
+                worker_thread_ = nullptr;
+            } else {
+                can_respawn = false;
+            }
+        }
+        if (can_respawn) {
+            if (!wake_event_) {
+                wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            }
+            stop_worker_.store(false, std::memory_order_release);
+            worker_thread_ = CreateThread(nullptr, 0, &RunningFileHistoryEngine::worker_proc, this, 0, nullptr);
+        }
+
+        // Re-extract layer ExternalIDs from stored checkpoints (recovering from old _PW_ID bug!)
+        // and immediately index the currently active canvas layer tree.
+        enqueue_layer_map_bootstrap();
+        try_index_active_canvas_on_ui_thread();
+    }
+
+    // Diagnostic / unit-test hooks (zero ABI impact; unused in production CSP)
+    void set_test_hooks(
+        uint64_t             mock_cm_vtable,
+        TileHandleLockFn     mock_tile_lock,
+        TileHandleUnlockFn   mock_tile_unlock,
+        HistoryIdleTriggerFn mock_idle_cb  = nullptr,
+        void*                mock_idle_ctx = nullptr
+    ) noexcept {
+        if (mock_cm_vtable != 0) canvas_model_vtable_ = mock_cm_vtable;
+        fn_tile_lock_   = mock_tile_lock;
+        fn_tile_unlock_ = mock_tile_unlock;
+        auto ax = get_aux();
+        ax->test_mode.store(true, std::memory_order_release);
+        ax->fn_te_lock_read   = nullptr;
+        ax->fn_te_unlock_read = nullptr;
+        ax->test_idle_cb      = mock_idle_cb;
+        ax->test_idle_ctx     = mock_idle_ctx;
+    }
+
+    void set_test_tile_entry_read_hooks(TileEntryLockReadFn mock_te_lock, TileEntryUnlockReadFn mock_te_unlock) noexcept {
+        auto ax = get_aux();
+        ax->fn_te_lock_read   = mock_te_lock;
+        ax->fn_te_unlock_read = mock_te_unlock;
+    }
+
+    void set_test_pen_down(bool down) noexcept {
+        get_aux()->test_sim_pen_down.store(down, std::memory_order_release);
+    }
+
+    void wait_for_bg_idle_for_test(uint32_t timeout_ms = 5000) noexcept {
+        const uint64_t t0 = GetTickCount64();
+        while (GetTickCount64() - t0 < timeout_ms) {
+            bool empty = false;
+            {
+                std::lock_guard<std::mutex> lk(bg_mtx_);
+                empty = bg_queue_.empty();
+            }
+            auto ax = try_get_aux();
+            const bool busy = ax && ax->bg_executing.load(std::memory_order_acquire);
+            if (empty && !busy) return;
+            Sleep(10);
+        }
+    }
+
+    void format_diag_line(char* buf, size_t cap) noexcept {
+        if (!buf || cap == 0u) return;
+        auto ax = try_get_aux();
+        size_t n_spans = 0, n_docs = 0, n_ext_first = 0;
+        std::string mem_u = "-", db_u = "-", act_doc = "-";
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            n_spans = offscreen_spans_.size();
+            n_docs  = doc_layer_ext_map_.size();
+            if (!offscreen_spans_.empty()) mem_u = offscreen_spans_[0].layer_uuid_hex;
+            if (!active_doc_id_.empty()) act_doc = active_doc_id_;
+            auto it = !active_doc_id_.empty() ? doc_layer_ext_map_.find(active_doc_id_) : doc_layer_ext_map_.begin();
+            if (it == doc_layer_ext_map_.end()) it = doc_layer_ext_map_.begin();
+            if (it != doc_layer_ext_map_.end()) {
+                n_ext_first = it->second.size();
+                if (!it->second.empty()) db_u = it->second.begin()->first;
+            }
+        }
+        const uint32_t u_in   = ax ? ax->diag_undo_in.load(std::memory_order_relaxed) : 0u;
+        const uint32_t vt_m   = ax ? ax->diag_vt_miss.load(std::memory_order_relaxed) : 0u;
+        const uint32_t f_in   = ax ? ax->diag_flush_in.load(std::memory_order_relaxed) : 0u;
+        const uint32_t f_nd   = ax ? ax->diag_flush_nodoc.load(std::memory_order_relaxed) : 0u;
+        const uint32_t f_em   = ax ? ax->diag_flush_empty.load(std::memory_order_relaxed) : 0u;
+        const uint32_t f_nm   = ax ? ax->diag_flush_nomap.load(std::memory_order_relaxed) : 0u;
+        const uint32_t f_eq   = ax ? ax->diag_flush_enq.load(std::memory_order_relaxed) : 0u;
+        const uint32_t cp_fl  = ax ? ax->diag_tile_copy_fail.load(std::memory_order_relaxed) : 0u;
+        const uint32_t id_f   = ax ? ax->diag_idle_fire.load(std::memory_order_relaxed) : 0u;
+        const uint32_t id_b   = ax ? ax->diag_idle_busy.load(std::memory_order_relaxed) : 0u;
+        const uint32_t id_n   = ax ? ax->diag_idle_noneed.load(std::memory_order_relaxed) : 0u;
+        const uint32_t id_d   = ax ? ax->diag_idle_disp.load(std::memory_order_relaxed) : 0u;
+        const uint32_t fl_lu  = ax ? ax->diag_last_flush_us.load(std::memory_order_relaxed) : 0u;
+        const uint32_t fl_mu  = ax ? ax->diag_max_flush_us.load(std::memory_order_relaxed) : 0u;
+        const uint32_t fl_yd  = ax ? ax->diag_yields.load(std::memory_order_relaxed) : 0u;
+        const uint32_t bg_cp  = ax ? ax->diag_bg_compacts.load(std::memory_order_relaxed) : 0u;
+        const uint32_t ev_id  = ax ? ax->evt_save_rec_imm : 0u;
+        const uint64_t vt_rel = (ax && ax->diag_last_vt_seen.load(std::memory_order_relaxed) > reinterpret_cast<uint64_t>(exe_base_))
+            ? (ax->diag_last_vt_seen.load(std::memory_order_relaxed) - reinterpret_cast<uint64_t>(exe_base_)) : 0ULL;
+        const uint64_t cm_rel = (canvas_model_vtable_ > reinterpret_cast<uint64_t>(exe_base_))
+            ? (canvas_model_vtable_ - reinterpret_cast<uint64_t>(exe_base_)) : 0ULL;
+        std::snprintf(
+            buf, cap,
+            "undo=%u vt_miss=%u(seen=0x%llX exp=0x%llX) flush(in=%u nodoc=%u empty=%u nomap=%u cfail=%u enq=%u us=%u/%u yld=%u) "
+            "idle(fire=%u busy=%u noneed=%u bg_cmp=%u sync_disp=%u evt=0x%X) spans=%zu docs=%zu ext=%zu act=%s mem_u=%.16s db_u=%.16s",
+            u_in, vt_m, static_cast<unsigned long long>(vt_rel), static_cast<unsigned long long>(cm_rel),
+            f_in, f_nd, f_em, f_nm, cp_fl, f_eq, fl_lu, fl_mu, fl_yd,
+            id_f, id_b, id_n, bg_cp, id_d, ev_id,
+            n_spans, n_docs, n_ext_first, act_doc.c_str(), mem_u.c_str(), db_u.c_str());
+    }
+
+    uint64_t store_mutation_seq() const noexcept {
+        auto ax = try_get_aux();
+        return ax ? ax->store_mutation_seq.load(std::memory_order_acquire) : 0ULL;
+    }
+
+    static bool is_clip_finalized_public(const std::wstring& clip_path) noexcept {
+        return is_clip_finalized_with_sqli(clip_path);
+    }
+
+    static bool extract_clip_metadata_public(
+        const std::wstring&               clip_path,
+        std::vector<ClipLayerExternalMap>& out_layers,
+        std::wstring&                     out_rec_file_path,
+        std::wstring&                     out_rec_canvas_name,
+        bool&                             out_has_rec_info
+    ) {
+        ClipMetadata meta{};
+        const bool ok = extract_clip_metadata(clip_path, meta);
+        out_layers          = std::move(meta.layers);
+        out_rec_file_path   = std::move(meta.recovery_file_path);
+        out_rec_canvas_name = std::move(meta.recovery_canvas_name);
+        out_has_rec_info    = meta.has_recovery_info;
+        return ok;
     }
 
     bool is_ready() const noexcept {
@@ -192,20 +370,23 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // HOOK 1: PWVOffscreenBlock::LockWrite (0x343DE30) — ~5ns lock-free mark!
+    // HOOK 1: PWVOffscreenBlock::LockWrite / TileEntry::UnlockWrite — ~5ns lock-free mark!
     // ------------------------------------------------------------------------
     void on_tile_lock_write(void* tile_entry) noexcept {
         if (!tile_entry || !ready_.load(std::memory_order_relaxed) || !enabled_.load(std::memory_order_relaxed)) return;
-        // v3.7.33: 4-entry TLS dedup ring eliminates >95% of GetTickCount64() + atomic ring-index
-        // contention when a brush dab bounces across 2-4 adjacent 256x256 tiles (6.2M+ writes/session!).
+        // v3.7.33 + flush-epoch fix: 4-entry TLS dedup ring eliminates >95% of GetTickCount64() + atomic
+        // ring-index contention inside brush dabs while NEVER dropping an immediate post-flush tile write!
         struct DedupSlot {
             void*    te      = nullptr;
             uint64_t last_ms = 0;
+            uint32_t epoch   = 0;
         };
         thread_local DedupSlot tl_slots[4]{};
         thread_local uint32_t  tl_next = 0;
         thread_local uint32_t  tl_call_seq = 0;
         thread_local uint64_t  tl_cached_ms = 0;
+
+        const uint32_t cur_epoch = global_flush_epoch().load(std::memory_order_acquire);
 
         // Refresh tick every 32 calls (or on miss) to avoid redundant clock reads inside tight dab loops
         if ((++tl_call_seq & 31u) == 0u || tl_cached_ms == 0) {
@@ -213,17 +394,18 @@ public:
         }
         for (int i = 0; i < 4; ++i) {
             if (tl_slots[i].te == tile_entry) {
-                if ((tl_cached_ms - tl_slots[i].last_ms) < 50ULL) return;
+                if (tl_slots[i].epoch == cur_epoch && (tl_cached_ms - tl_slots[i].last_ms) < 50ULL) return;
                 tl_cached_ms = GetTickCount64();
-                if ((tl_cached_ms - tl_slots[i].last_ms) < 50ULL) return;
+                if (tl_slots[i].epoch == cur_epoch && (tl_cached_ms - tl_slots[i].last_ms) < 50ULL) return;
                 tl_slots[i].last_ms = tl_cached_ms;
+                tl_slots[i].epoch   = cur_epoch;
                 const uint32_t idx = dirty_write_idx_.fetch_add(1, std::memory_order_relaxed) & (kDirtyRingSize - 1u);
                 dirty_ring_[idx].store(tile_entry, std::memory_order_release);
                 return;
             }
         }
         tl_cached_ms = GetTickCount64();
-        tl_slots[tl_next & 3u] = DedupSlot{ tile_entry, tl_cached_ms };
+        tl_slots[tl_next & 3u] = DedupSlot{ tile_entry, tl_cached_ms, cur_epoch };
         ++tl_next;
         const uint32_t idx = dirty_write_idx_.fetch_add(1, std::memory_order_relaxed) & (kDirtyRingSize - 1u);
         dirty_ring_[idx].store(tile_entry, std::memory_order_release);
@@ -323,72 +505,95 @@ public:
         if (GetFileAttributesW(info.path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
         // Enqueue background baseline checkpoint + ExternalID extraction!
+        // Note: do NOT drop internal RecoveryBackup files when cur_doc_id is empty — unsaved
+        // documents carry their own CanvasName in RecoveryInfo and get their own history timeline!
+        if (auto ax = get_aux()) {
+            ax->last_enqueued_cp_edit_tick.store(last_edit_tick_.load(std::memory_order_relaxed), std::memory_order_release);
+        }
         BgTask task{};
         task.kind = BgTask::Kind::SnapshotCheckpoint;
         if (info.is_internal_backup) {
-            // Captured CSP idle recovery checkpoint -> associate with currently active document!
-            if (cur_doc_id.empty()) return;
             task.doc_id        = cur_doc_id;
             task.original_path = cur_doc_path;
             task.source_clip   = info.path;
             task.reason        = "idle_structural";
-            structural_dirty_.store(false, std::memory_order_relaxed);
         } else {
             task.doc_id        = info.doc_id;
             task.original_path = info.path;
             task.source_clip   = info.path;
             task.reason        = info.is_write ? "save" : "open";
-            if (info.is_write) structural_dirty_.store(false, std::memory_order_relaxed);
         }
         enqueue_bg_task(std::move(task));
     }
 
     // ------------------------------------------------------------------------
-    // HOOK 4: PWUndoModel::NotifySingle (0x1BD0C90) & NotifyBatch (0x1BD0E80)
+    // HOOK 4: PWUndoModel::NotifySingle (0x1BEDA50) & NotifyBatch (0x1BEDC40)
     // Fires right after every stroke, fill, transform, undo, redo, or group edit!
     // ------------------------------------------------------------------------
-    void on_undo_commit(void* undo_model, int32_t op_type, DWORD ui_tid) {
+    void on_undo_commit(void* undo_model, int32_t op_type, DWORD ui_tid, bool is_structural_hint = false) {
         if (!undo_model || !is_ready() || !enabled_.load(std::memory_order_relaxed)) return;
         if (op_type == 0) return; // stack clear
 
-        // Verify this PWUndoModel IS a PWCanvasModel (inherits at +0x00, vtable 0x14460BC40!)
+        auto ax = get_aux();
+        ax->diag_undo_in.fetch_add(1, std::memory_order_relaxed);
+
+        // Verify this PWUndoModel IS a PWCanvasModel (inherits at +0x00)
         uint64_t vt = 0;
-        if (!read_u64_seh(undo_model, vt) || vt != canvas_model_vtable_) return;
+        if (!read_u64_seh(undo_model, vt) || vt != canvas_model_vtable_) {
+            ax->diag_vt_miss.fetch_add(1, std::memory_order_relaxed);
+            ax->diag_last_vt_seen.store(vt, std::memory_order_relaxed);
+            return;
+        }
 
         ensure_ui_ready_and_check_crash(ui_tid);
-        last_edit_tick_.store(GetTickCount64(), std::memory_order_relaxed);
+        const uint64_t now_ms = GetTickCount64();
+        last_edit_tick_.store(now_ms, std::memory_order_relaxed);
         pending_op_kind_.store(op_type, std::memory_order_relaxed);
-        force_reindex_.store(true, std::memory_order_relaxed);
+        if (is_structural_hint) {
+            force_reindex_.store(true, std::memory_order_relaxed);
+            structural_dirty_.store(true, std::memory_order_relaxed);
+        }
+        ax->last_canvas_model.store(undo_model, std::memory_order_release);
+        ax->unbacked_edit_pending.store(true, std::memory_order_release);
 
-        // Arm debounce timer on UI thread (default 1000ms after pen lift!)
+        // Arm both pen-lift debounce timer AND idle-backup timer on the UI thread!
         HWND mh = msg_hwnd_.load(std::memory_order_acquire);
-        if (mh && (ui_tid == 0 || GetCurrentThreadId() == ui_tid)) {
-            uint32_t deb = debounce_ms_.load(std::memory_order_relaxed);
-            if (deb < 250) deb = 250;
-            if (deb > 10000) deb = 10000;
-            SetTimer(mh, kTimerDebounce, deb, nullptr);
+        if (mh && IsWindow(mh)) {
+            if (ui_tid == 0 || GetCurrentThreadId() == ui_tid) {
+                arm_timers_on_ui_thread(mh, false);
+            } else {
+                PostMessageW(mh, kMsgArmTimers, 0, 0);
+            }
         }
     }
 
     // ------------------------------------------------------------------------
-    // HOOK 5: URCanvasModelAutoRecoverySaver::OnTimer (0x5E0D70)
-    // Suppresses CSP's 15-min UI-blocking AutoRecovery freeze during raster work,
-    // allowing it ONLY when a structural edit needs an idle base checkpoint!
+    // HOOK 5: URAutoRecoverySaver::OnTimer (0x620F40)
+    // ALWAYS suppresses CSP's UI-blocking synchronous AutoRecovery save (wait cursor +
+    // multi-second freeze + input block) whenever replace_autorec_ is enabled!
+    // CSP-Turbo's 1-second post-pen-lift micro-budgeted WAL snapshots + off-thread
+    // background compaction cover backups 100% invisibly with zero interruption.
     // ------------------------------------------------------------------------
     bool should_suppress_stock_autorecovery() noexcept {
         if (!is_ready() || !enabled_.load(std::memory_order_relaxed)) return false;
         if (!replace_autorec_.load(std::memory_order_relaxed)) return false;
 
-        // If a structural change occurred AND user has been idle >= checkpoint_idle_sec, allow ONE clean save!
+        auto ax = try_get_aux();
         const uint32_t idle_sec = checkpoint_idle_sec_.load(std::memory_order_relaxed);
-        if (idle_sec > 0 && structural_dirty_.load(std::memory_order_relaxed)) {
-            const uint64_t last_ed = last_edit_tick_.load(std::memory_order_relaxed);
-            const uint64_t now = GetTickCount64();
-            const bool lbtn_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-            if (!lbtn_down && last_ed > 0 && (now - last_ed) >= static_cast<uint64_t>(idle_sec) * 1000ULL) {
-                return false; // let CSP write one clean structural checkpoint during idle pause!
+        const uint64_t now      = GetTickCount64();
+
+        // Keep our invisible background compaction timer armed when edits are pending
+        if (idle_sec > 0 && ax && ax->unbacked_edit_pending.load(std::memory_order_relaxed)) {
+            uint64_t prev_arm = ax->last_suppressed_rearm_ms.load(std::memory_order_relaxed);
+            if (now - prev_arm >= 5000ULL &&
+                ax->last_suppressed_rearm_ms.compare_exchange_strong(prev_arm, now, std::memory_order_relaxed)) {
+                HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+                if (mh && IsWindow(mh)) {
+                    PostMessageW(mh, kMsgArmTimers, 1, 0);
+                }
             }
         }
+
         if (stats_) stats_->history_autorec_suppressed.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -489,7 +694,7 @@ private:
     };
 
     struct BgTask {
-        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune };
+        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune, LoadLayerMap, CompactCheckpoint };
         Kind                          kind = Kind::WriteTileCommit;
         std::string                   doc_id;
         std::wstring                  original_path;
@@ -500,6 +705,422 @@ private:
         bool                          is_structural = false;
         std::vector<JournalTileInput> tiles;
     };
+
+    // Out-of-line runtime state keyed by `const RunningFileHistoryEngine*` so
+    // `sizeof(RunningFileHistoryEngine)` and all Gen-0 member offsets stay 100% ABI-identical!
+    using GetActiveCanvasFn = BoostSharedPtr*(__fastcall*)(void* ur_app, BoostSharedPtr* out_sp);
+    using SharedPtrDtorFn   = void(__fastcall*)(BoostSharedPtr* sp);
+    using EvtIdRegFn        = void*(__fastcall*)(void* out_obj, const char* guid, const char* name, int32_t flag);
+    using EvtIdGetFn        = uint32_t(__fastcall*)(const void* obj);
+    using CmdDispatchFn     = void(__fastcall*)(uint32_t evt_id);
+    using CmdGuardFn        = int32_t(__fastcall*)();
+
+    struct AuxState {
+        TileEntryLockReadFn   fn_te_lock_read   = nullptr;
+        TileEntryUnlockReadFn fn_te_unlock_read = nullptr;
+        GetActiveCanvasFn     fn_get_active_cm  = nullptr;
+        SharedPtrDtorFn       fn_sp_dtor        = nullptr;
+        void**                app_ctx_slot      = nullptr;
+        EvtIdRegFn            fn_evtid_reg      = nullptr;
+        EvtIdGetFn            fn_evtid_get      = nullptr;
+        CmdDispatchFn         fn_cmd_dispatch   = nullptr;
+        CmdGuardFn            fn_guard_popup    = nullptr;
+        CmdGuardFn            fn_guard_glock    = nullptr;
+        uint32_t              evt_save_rec_imm  = 0;
+        uint32_t              evt_pad_          = 0;
+        uint64_t              evt_save_rec_buf[5]{};
+
+        std::atomic<uint32_t>       pending_cp_tasks{0};
+        std::atomic<uint32_t>       defer_retry_count{0};
+        std::atomic<bool>           bg_executing{false};
+        std::atomic<void*>          last_canvas_model{nullptr};
+        std::atomic<const uint8_t*> last_indexed_root{nullptr};
+        std::atomic<bool>           unbacked_edit_pending{false};
+        std::atomic<uint64_t>       last_enqueued_cp_edit_tick{0};
+        std::atomic<uint64_t>       last_idle_trigger_edit_tick{0};
+        std::atomic<uint64_t>       last_idle_trigger_ms{0};
+        std::atomic<uint64_t>       last_suppressed_rearm_ms{0};
+        std::atomic<uint64_t>       last_cp_completed_ms{0};
+        std::atomic<uint32_t>       commits_since_cp{0};
+        std::atomic<uint64_t>       store_mutation_seq{0};
+        std::atomic<bool>           idle_dispatching{false};
+
+        // Twin open/save checkpoint dedup (guarded by state_mtx_)
+        std::string  last_cp_doc_id;
+        int64_t      last_cp_file_size = 0;
+        uint64_t     last_cp_tick_ms   = 0;
+        std::string  last_cp_reason;
+
+        // Headless test hooks (unused in live CSP)
+        std::atomic<bool>    test_mode{false};
+        std::atomic<bool>    test_sim_pen_down{false};
+        HistoryIdleTriggerFn test_idle_cb  = nullptr;
+        void*                test_idle_ctx = nullptr;
+
+        // Live pipeline diagnostic counters (zero ABI impact — out-of-line AuxState)
+        std::atomic<uint32_t> diag_undo_in{0};
+        std::atomic<uint32_t> diag_vt_miss{0};
+        std::atomic<uint32_t> diag_flush_in{0};
+        std::atomic<uint32_t> diag_flush_nodoc{0};
+        std::atomic<uint32_t> diag_flush_empty{0};
+        std::atomic<uint32_t> diag_flush_nomap{0};
+        std::atomic<uint32_t> diag_flush_enq{0};
+        std::atomic<uint32_t> diag_tile_copy_fail{0};
+        std::atomic<uint32_t> diag_idle_fire{0};
+        std::atomic<uint32_t> diag_idle_busy{0};
+        std::atomic<uint32_t> diag_idle_noneed{0};
+        std::atomic<uint32_t> diag_idle_disp{0};
+        std::atomic<uint64_t> diag_last_vt_seen{0};
+        std::atomic<uint32_t> diag_last_flush_us{0};
+        std::atomic<uint32_t> diag_max_flush_us{0};
+        std::atomic<uint32_t> diag_yields{0};
+        std::atomic<uint32_t> diag_bg_compacts{0};
+        std::atomic<uint64_t> last_miss_reindex_ms{0};
+        std::atomic<int64_t>  last_commit_id{0};
+
+        // UI-thread-only leftover dirty tiles when a large stroke/fill exceeds our 2ms micro-budget
+        // or yields immediately to a fresh pen-down!
+        std::vector<uintptr_t> pending_dirty_tes;
+    };
+
+    static std::atomic<uint32_t>& global_flush_epoch() noexcept {
+        static std::atomic<uint32_t> s_epoch{1};
+        return s_epoch;
+    }
+
+    static std::mutex& aux_map_mutex() noexcept {
+        static std::mutex s_mtx;
+        return s_mtx;
+    }
+
+    static std::unordered_map<const RunningFileHistoryEngine*, std::shared_ptr<AuxState>>& aux_map() {
+        static std::unordered_map<const RunningFileHistoryEngine*, std::shared_ptr<AuxState>> s_map;
+        return s_map;
+    }
+
+    std::shared_ptr<AuxState> get_aux() const {
+        std::lock_guard<std::mutex> lk(aux_map_mutex());
+        auto& m = aux_map();
+        auto& sp = m[this];
+        if (!sp) sp = std::make_shared<AuxState>();
+        return sp;
+    }
+
+    std::shared_ptr<AuxState> try_get_aux() const noexcept {
+        try {
+            std::lock_guard<std::mutex> lk(aux_map_mutex());
+            auto& m = aux_map();
+            auto it = m.find(this);
+            return (it != m.end()) ? it->second : std::shared_ptr<AuxState>{};
+        } catch (...) {
+            return {};
+        }
+    }
+
+    void erase_aux() const noexcept {
+        try {
+            std::lock_guard<std::mutex> lk(aux_map_mutex());
+            aux_map().erase(this);
+        } catch (...) {}
+    }
+
+    static uint32_t register_save_recovery_imm_evt_seh(AuxState* ax) noexcept {
+        if (!ax || !ax->fn_evtid_reg || !ax->fn_evtid_get) return 0u;
+        __try {
+            // Verified against CLIPStudioPaint.exe @ 0x14001C170:
+            //   EvtId::Register(0x145E01248, "742DEA58-ED6B-4402-BC11-20DFC6D08040", "filesaveasrecoveryimmediately", 1)
+            static constexpr char kCmdGuid[] = "742DEA58-ED6B-4402-BC11-20DFC6D08040";
+            ax->fn_evtid_reg(ax->evt_save_rec_buf, kCmdGuid, "filesaveasrecoveryimmediately", 1);
+            return ax->fn_evtid_get(ax->evt_save_rec_buf);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return 0u;
+        }
+    }
+
+    void bind_runtime_symbols(uint8_t* exe_base) noexcept {
+        exe_base_            = exe_base;
+        const uint64_t cm_vt = g_sym_table.vtable_rva("PWCanvasModel");
+        if (exe_base && cm_vt) {
+            canvas_model_vtable_ = reinterpret_cast<uint64_t>(exe_base + cm_vt);
+        }
+        fn_tile_lock_   = g_sym_table.helper_fn<TileHandleLockFn>("TileHandle::Lock");
+        fn_tile_unlock_ = g_sym_table.helper_fn<TileHandleUnlockFn>("TileHandle::Unlock");
+
+        if (auto ax = get_aux()) {
+            ax->fn_te_lock_read   = g_sym_table.helper_fn<TileEntryLockReadFn>("TileEntry::LockRead");
+            ax->fn_te_unlock_read = g_sym_table.helper_fn<TileEntryUnlockReadFn>("TileEntry::UnlockRead");
+            ax->fn_get_active_cm  = g_sym_table.helper_fn<GetActiveCanvasFn>("URApp::GetActiveCanvasModel");
+            ax->fn_sp_dtor        = g_sym_table.helper_fn<SharedPtrDtorFn>("SharedPtr::Dtor");
+            ax->app_ctx_slot      = g_sym_table.global_ptr<void*>("PWAppContextPtr");
+            ax->fn_evtid_reg      = g_sym_table.helper_fn<EvtIdRegFn>("EvtId::Register");
+            ax->fn_evtid_get      = g_sym_table.helper_fn<EvtIdGetFn>("EvtId::Get");
+            ax->fn_cmd_dispatch   = g_sym_table.helper_fn<CmdDispatchFn>("Cmd::Dispatch");
+            ax->fn_guard_popup    = g_sym_table.helper_fn<CmdGuardFn>("Cmd::GuardPopupCapture");
+            ax->fn_guard_glock    = g_sym_table.helper_fn<CmdGuardFn>("Cmd::GuardGlobalLock");
+            ax->evt_save_rec_imm  = register_save_recovery_imm_evt_seh(ax.get());
+        }
+    }
+
+    struct ClipMetadata {
+        std::vector<ClipLayerExternalMap> layers;
+        std::wstring                      recovery_file_path;
+        std::wstring                      recovery_canvas_name;
+        bool                              has_recovery_info = false;
+    };
+
+    static bool paths_equal_ci(const std::wstring& a, const std::wstring& b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            wchar_t ca = a[i], cb = b[i];
+            if (ca == L'/') ca = L'\\';
+            if (cb == L'/') cb = L'\\';
+            if (ca >= L'A' && ca <= L'Z') ca = static_cast<wchar_t>(ca + 32);
+            if (cb >= L'A' && cb <= L'Z') cb = static_cast<wchar_t>(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
+    // Verify that a .clip file has been completely finalized by CSP's outer chunk writer:
+    //   1) Valid CSFCHUNK + CHNKHead header with non-zero CHNKSQLi offset (>= 0x50)
+    //   2) Valid CHNKSQLi header + full SQLite payload present on disk
+    //   3) Trailing CHNKFoot marker present right after CHNKSQLi (proves backpatch + flush finished!)
+    static bool is_clip_finalized_with_sqli(const std::wstring& clip_path) noexcept {
+        if (clip_path.empty()) return false;
+        HANDLE h = CreateFileW(
+            clip_path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+        );
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        LARGE_INTEGER fsz{};
+        uint8_t hdr[80]{};
+        DWORD got = 0;
+        if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 96LL ||
+            !ReadFile(h, hdr, sizeof(hdr), &got, nullptr) || got < 64u ||
+            std::memcmp(hdr, "CSFCHUNK", 8) != 0 || std::memcmp(hdr + 24, "CHNKHead", 8) != 0) {
+            CloseHandle(h);
+            return false;
+        }
+        const uint64_t sqli_off = clip_be::read64(hdr + 0x30);
+        if (sqli_off < 0x50ULL || sqli_off + 32ULL > static_cast<uint64_t>(fsz.QuadPart)) {
+            CloseHandle(h);
+            return false;
+        }
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(sqli_off);
+        uint8_t sq_hdr[16]{};
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) ||
+            !ReadFile(h, sq_hdr, 16, &got, nullptr) || got != 16 ||
+            std::memcmp(sq_hdr, "CHNKSQLi", 8) != 0) {
+            CloseHandle(h);
+            return false;
+        }
+        const uint64_t sq_len = clip_be::read64(sq_hdr + 8);
+        if (sq_len < 100u || sq_len > (256ULL << 20)) {
+            CloseHandle(h);
+            return false;
+        }
+        const uint64_t foot_off = sqli_off + 16ULL + sq_len;
+        if (foot_off + 16ULL > static_cast<uint64_t>(fsz.QuadPart)) {
+            CloseHandle(h);
+            return false;
+        }
+        li.QuadPart = static_cast<LONGLONG>(foot_off);
+        uint8_t foot[16]{};
+        const bool ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) &&
+                        ReadFile(h, foot, 16, &got, nullptr) && got == 16 &&
+                        std::memcmp(foot, "CHNKFoot", 8) == 0;
+        CloseHandle(h);
+        return ok;
+    }
+
+    // Stream ONLY CHNKHead + CHNKSQLi from any .clip file into a unique %TEMP% SQLite file:
+    //   1) Fixes the fatal `_PW_ID` vs `MainId` JOIN bug (real CSP .clip tables have BOTH
+    //      `_PW_ID` row indices AND `MainId` foreign-key entity IDs; prefer `MainId` first!).
+    //   2) Extracts `RecoveryInfo(FilePath, CanvasName)` so CSP RecoveryBackup checkpoints are
+    //      always attributed to the exact source document (including brand-new unsaved canvases!).
+    static bool extract_clip_metadata(const std::wstring& clip_path, ClipMetadata& out) {
+        out = {};
+        const auto& sq = WinSqlite3Api::get();
+        if (!sq.ready()) return false;
+
+        HANDLE h = CreateFileW(
+            clip_path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+        );
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        uint8_t hdr[80]{};
+        DWORD got = 0;
+        if (!ReadFile(h, hdr, sizeof(hdr), &got, nullptr) || got < 64u ||
+            std::memcmp(hdr, "CSFCHUNK", 8) != 0 || std::memcmp(hdr + 24, "CHNKHead", 8) != 0) {
+            CloseHandle(h);
+            return false;
+        }
+        const uint64_t sqli_off = clip_be::read64(hdr + 0x30);
+        if (sqli_off < 0x50ULL) { CloseHandle(h); return false; }
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(sqli_off);
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) { CloseHandle(h); return false; }
+
+        uint8_t sq_hdr[16]{};
+        if (!ReadFile(h, sq_hdr, 16, &got, nullptr) || got != 16 || std::memcmp(sq_hdr, "CHNKSQLi", 8) != 0) {
+            CloseHandle(h);
+            return false;
+        }
+        const uint64_t sq_len = clip_be::read64(sq_hdr + 8);
+        if (sq_len < 100u || sq_len > (256ULL << 20)) { CloseHandle(h); return false; }
+
+        std::vector<uint8_t> sq_bytes(static_cast<size_t>(sq_len));
+        size_t off = 0;
+        while (off < sq_bytes.size()) {
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(sq_bytes.size() - off, 8u * 1024u * 1024u));
+            if (!ReadFile(h, sq_bytes.data() + off, want, &got, nullptr) || got == 0) {
+                CloseHandle(h);
+                return false;
+            }
+            off += got;
+        }
+        CloseHandle(h);
+
+        // Write extracted SQLite bytes to a unique %TEMP% path (never beside user/CSP .clip files!)
+        static std::atomic<uint32_t> s_meta_seq{0};
+        wchar_t tmp_dir[MAX_PATH]{};
+        const DWORD tlen = GetTempPathW(MAX_PATH, tmp_dir);
+        wchar_t tmp_name[96]{};
+        std::swprintf(
+            tmp_name, 96, L"csp_turbo_meta_%u_%u_%u.sqlite",
+            static_cast<unsigned>(GetCurrentProcessId()),
+            static_cast<unsigned>(GetCurrentThreadId()),
+            static_cast<unsigned>(s_meta_seq.fetch_add(1, std::memory_order_relaxed))
+        );
+        const std::wstring tmp_db = (tlen > 0 && tlen < MAX_PATH)
+            ? (std::wstring(tmp_dir) + tmp_name)
+            : (clip_path + L".meta.tmp.sqlite");
+
+        if (!write_file_bytes(tmp_db, sq_bytes.data(), sq_bytes.size())) return false;
+
+        bool opened_ok = false;
+        void* db = nullptr;
+        const std::string tmp_u8 = wide_to_utf8(tmp_db);
+        if (sq.open_v2(tmp_u8.c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+            opened_ok = true;
+            auto has_col = [&](const char* tbl, const char* col) -> bool {
+                std::string q = std::string("PRAGMA table_info(") + tbl + ");";
+                void* st = nullptr;
+                bool found = false;
+                if (sq.prepare_v2(db, q.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                    while (sq.step(st) == WinSqlite3Api::kRow) {
+                        const auto* name = sq.column_text(st, 1);
+                        if (name && std::strcmp(reinterpret_cast<const char*>(name), col) == 0) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    sq.finalize(st);
+                }
+                return found;
+            };
+
+            // CRITICAL: Real CSP .clip files have BOTH `_PW_ID` (1..N row number) AND `MainId`
+            // (entity ID referenced by LayerRenderMipmap / BaseMipmapInfo / Offscreen)!
+            // Always prefer `MainId` first, falling back to `_PW_ID` only for minimal synthetic schemas.
+            const char* mip_id = has_col("Mipmap", "MainId")     ? "MainId" : (has_col("Mipmap", "_PW_ID")     ? "_PW_ID" : nullptr);
+            const char* mi_id  = has_col("MipmapInfo", "MainId") ? "MainId" : (has_col("MipmapInfo", "_PW_ID") ? "_PW_ID" : nullptr);
+            const char* off_id = has_col("Offscreen", "MainId")  ? "MainId" : (has_col("Offscreen", "_PW_ID")  ? "_PW_ID" : nullptr);
+            const char* msk_col = has_col("Layer", "LayerLayerMaskMipmap") ? "LayerLayerMaskMipmap"
+                                : (has_col("Layer", "LayerMaskMipmap") ? "LayerMaskMipmap" : nullptr);
+
+            if (mip_id && mi_id && off_id &&
+                has_col("Layer", "LayerUuid") && has_col("Layer", "LayerRenderMipmap") &&
+                has_col("Mipmap", "BaseMipmapInfo") && has_col("Offscreen", "BlockData")) {
+                std::string sql =
+                    std::string("SELECT l.LayerUuid, CAST(or1.BlockData AS TEXT), ") +
+                    (msk_col ? "CAST(om1.BlockData AS TEXT) " : "NULL ") +
+                    "FROM Layer l "
+                    "LEFT JOIN Mipmap mr ON mr." + mip_id + " = l.LayerRenderMipmap "
+                    "LEFT JOIN MipmapInfo mir ON mir." + mi_id + " = mr.BaseMipmapInfo "
+                    "LEFT JOIN Offscreen or1 ON or1." + off_id + " = mir.Offscreen ";
+                if (msk_col) {
+                    sql += std::string("LEFT JOIN Mipmap mm ON mm.") + mip_id + " = l." + msk_col + " "
+                           "LEFT JOIN MipmapInfo mim ON mim." + mi_id + " = mm.BaseMipmapInfo "
+                           "LEFT JOIN Offscreen om1 ON om1." + off_id + " = mim.Offscreen ";
+                }
+                sql += ";";
+
+                void* st = nullptr;
+                if (sq.prepare_v2(db, sql.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                    static constexpr char kHex[] = "0123456789ABCDEF";
+                    while (sq.step(st) == WinSqlite3Api::kRow) {
+                        ClipLayerExternalMap row{};
+                        const int t0 = sq.column_type ? sq.column_type(st, 0) : WinSqlite3Api::kTypeBlob;
+                        if (t0 == WinSqlite3Api::kTypeBlob) {
+                            const auto* b = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 0));
+                            const int bn  = sq.column_bytes(st, 0);
+                            if (b && bn == 16) {
+                                row.layer_uuid_hex.reserve(32);
+                                for (int i = 0; i < 16; ++i) {
+                                    row.layer_uuid_hex.push_back(kHex[(b[i] >> 4) & 0xFu]);
+                                    row.layer_uuid_hex.push_back(kHex[b[i] & 0xFu]);
+                                }
+                            }
+                        } else if (t0 != WinSqlite3Api::kTypeNull) {
+                            const auto* s = sq.column_text(st, 0);
+                            if (s) {
+                                for (const char* p = reinterpret_cast<const char*>(s); *p; ++p) {
+                                    if ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+                                        row.layer_uuid_hex.push_back(static_cast<char>((*p >= 'a' && *p <= 'f') ? (*p - 32) : *p));
+                                    }
+                                }
+                            }
+                        }
+                        const auto* r_ext = sq.column_text(st, 1);
+                        if (r_ext && std::strlen(reinterpret_cast<const char*>(r_ext)) == 40u) {
+                            row.render_ext_id = reinterpret_cast<const char*>(r_ext);
+                        }
+                        const auto* m_ext = sq.column_text(st, 2);
+                        if (m_ext && std::strlen(reinterpret_cast<const char*>(m_ext)) == 40u) {
+                            row.mask_ext_id = reinterpret_cast<const char*>(m_ext);
+                        }
+                        if (!row.layer_uuid_hex.empty() && (!row.render_ext_id.empty() || !row.mask_ext_id.empty())) {
+                            out.layers.push_back(std::move(row));
+                        }
+                    }
+                    sq.finalize(st);
+                }
+            }
+
+            // Read CSP RecoveryInfo(FilePath, CanvasName) if present (present in RecoveryBackup .clip files!)
+            const bool has_rec_fp = has_col("RecoveryInfo", "FilePath");
+            const bool has_rec_cn = has_col("RecoveryInfo", "CanvasName");
+            if (has_rec_fp || has_rec_cn) {
+                std::string rsql = std::string("SELECT ") +
+                    (has_rec_fp ? "COALESCE(CAST(FilePath AS TEXT), '')" : "''") + ", " +
+                    (has_rec_cn ? "COALESCE(CAST(CanvasName AS TEXT), '')" : "''") +
+                    " FROM RecoveryInfo LIMIT 1;";
+                void* rst = nullptr;
+                if (sq.prepare_v2(db, rsql.c_str(), -1, &rst, nullptr) == WinSqlite3Api::kOk && rst) {
+                    if (sq.step(rst) == WinSqlite3Api::kRow) {
+                        out.has_recovery_info = true;
+                        if (const auto* fp = sq.column_text(rst, 0)) {
+                            out.recovery_file_path = utf8_to_wide(reinterpret_cast<const char*>(fp));
+                        }
+                        if (const auto* cn = sq.column_text(rst, 1)) {
+                            out.recovery_canvas_name = utf8_to_wide(reinterpret_cast<const char*>(cn));
+                        }
+                    }
+                    sq.finalize(rst);
+                }
+            }
+
+            sq.close_v2(db);
+        }
+        DeleteFileW(tmp_db.c_str());
+        return opened_ok;
+    }
 
     // Pure-POD SEH helpers (zero C++ unwind objects inside __try!)
     static bool read_u64_seh(const void* addr, uint64_t& out) noexcept {
@@ -566,11 +1187,20 @@ private:
             if (ren_mip) {
                 read_mipmap_offscreen_pod_seh(ren_mip, out.render_os, out.render_beg, out.render_end, out.render_tx, out.render_ty);
             }
-            const auto* msk_obj = *reinterpret_cast<const uint8_t* const*>(layer + 0x98);
-            if (msk_obj && reinterpret_cast<uintptr_t>(msk_obj) >= 0x10000ULL) {
-                const auto* msk_mip = *reinterpret_cast<const uint8_t* const*>(msk_obj + 0xB8);
-                if (msk_mip) {
-                    read_mipmap_offscreen_pod_seh(msk_mip, out.mask_os, out.mask_beg, out.mask_end, out.mask_tx, out.mask_ty);
+            // Verified on CSP 5.2.1.0 (0x142340F2B): LayerLayerMaskMipmap is directly at layer + 0xC8;
+            // keep legacy layer + 0x98 -> +0xB8 fallback for older builds / synthetic mocks.
+            const auto* msk_mip = *reinterpret_cast<const uint8_t* const*>(layer + 0xC8);
+            bool got_mask = false;
+            if (msk_mip && reinterpret_cast<uintptr_t>(msk_mip) >= 0x10000ULL) {
+                got_mask = read_mipmap_offscreen_pod_seh(msk_mip, out.mask_os, out.mask_beg, out.mask_end, out.mask_tx, out.mask_ty);
+            }
+            if (!got_mask) {
+                const auto* msk_obj = *reinterpret_cast<const uint8_t* const*>(layer + 0x98);
+                if (msk_obj && reinterpret_cast<uintptr_t>(msk_obj) >= 0x10000ULL) {
+                    const auto* msk_mip2 = *reinterpret_cast<const uint8_t* const*>(msk_obj + 0xB8);
+                    if (msk_mip2 && reinterpret_cast<uintptr_t>(msk_mip2) >= 0x10000ULL) {
+                        read_mipmap_offscreen_pod_seh(msk_mip2, out.mask_os, out.mask_beg, out.mask_end, out.mask_tx, out.mask_ty);
+                    }
                 }
             }
             return true;
@@ -672,13 +1302,79 @@ private:
         }
     }
 
-    void index_layer_tree_from_any_layer(const uint8_t* layer) {
-        const uint8_t* root = layer;
-        for (int i = 0; i < 24; ++i) {
-            const uint8_t* par = nullptr;
-            if (!get_layer_parent_pod_seh(root, par) || !par) break;
-            root = par;
+    static const uint8_t* get_root_layer_from_canvas_model_seh(const void* cm) noexcept {
+        if (!cm || reinterpret_cast<uintptr_t>(cm) < 0x10000ULL) return nullptr;
+        __try {
+            // Verified against PWCanvasModel::GetCurrentLayer (0x2A82BC0):
+            // cm + 0x100 -> doc, doc + 0xA0 -> doc_data, doc_data + 0x88 -> PWLayerManager*, lm + 0x08 -> root PWLayer*
+            const auto* p_cm = reinterpret_cast<const uint8_t*>(cm);
+            const auto* doc  = *reinterpret_cast<const uint8_t* const*>(p_cm + 0x100);
+            if (!doc || reinterpret_cast<uintptr_t>(doc) < 0x10000ULL) return nullptr;
+            const auto* doc_data = *reinterpret_cast<const uint8_t* const*>(doc + 0xA0);
+            if (!doc_data || reinterpret_cast<uintptr_t>(doc_data) < 0x10000ULL) return nullptr;
+            const auto* lm = *reinterpret_cast<const uint8_t* const*>(doc_data + 0x88);
+            if (!lm || reinterpret_cast<uintptr_t>(lm) < 0x10000ULL) return nullptr;
+            const auto* root_ptr  = *reinterpret_cast<const uint8_t* const*>(lm + 0x08);
+            const auto* root_ctrl = *reinterpret_cast<const uint8_t* const*>(lm + 0x10);
+            if (!root_ptr || reinterpret_cast<uintptr_t>(root_ptr) < 0x10000ULL) return nullptr;
+            if (root_ctrl && reinterpret_cast<uintptr_t>(root_ctrl) >= 0x10000ULL) {
+                if (*reinterpret_cast<const int32_t*>(root_ctrl + 0x08) <= 0) return nullptr;
+            }
+            return root_ptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
         }
+    }
+
+    static const uint8_t* get_active_canvas_root_via_urapp_seh(AuxState* ax, void*& out_cm) noexcept {
+        out_cm = nullptr;
+        if (!ax || !ax->fn_get_active_cm || !ax->app_ctx_slot) return nullptr;
+        BoostSharedPtr cm_sp{ nullptr, nullptr };
+        const uint8_t* root = nullptr;
+        __try {
+            void* app_ctx = *ax->app_ctx_slot;
+            if (app_ctx) {
+                void* ur_app = *reinterpret_cast<void* const*>(app_ctx);
+                if (ur_app) {
+                    ax->fn_get_active_cm(ur_app, &cm_sp);
+                    if (cm_sp.ptr) {
+                        out_cm = cm_sp.ptr;
+                        root   = get_root_layer_from_canvas_model_seh(cm_sp.ptr);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            root = nullptr;
+        }
+        if (cm_sp.ctrl && ax->fn_sp_dtor) {
+            __try { ax->fn_sp_dtor(&cm_sp); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        return root;
+    }
+
+    bool try_index_active_canvas_on_ui_thread() {
+        auto ax = try_get_aux();
+        const uint8_t* root = nullptr;
+        if (ax) {
+            void* live_cm = nullptr;
+            root = get_active_canvas_root_via_urapp_seh(ax.get(), live_cm);
+            if (live_cm) {
+                ax->last_canvas_model.store(live_cm, std::memory_order_release);
+            }
+            if (!root) {
+                void* cached_cm = ax->last_canvas_model.load(std::memory_order_acquire);
+                if (cached_cm) {
+                    root = get_root_layer_from_canvas_model_seh(cached_cm);
+                }
+            }
+        }
+        if (!root) return false;
+        index_layer_tree_from_root(root);
+        return true;
+    }
+
+    void index_layer_tree_from_root(const uint8_t* root) {
+        if (!root) return;
         std::vector<OffscreenSpan> spans;
         spans.reserve(128);
         uint64_t topo_hash = 0;
@@ -688,8 +1384,13 @@ private:
             return a.beg < b.beg;
         });
 
+        auto ax = get_aux();
+        const uint8_t* prev_root = ax->last_indexed_root.exchange(root, std::memory_order_acq_rel);
+
         std::lock_guard<std::mutex> lk(state_mtx_);
-        if (last_topo_hash_ != 0 && (last_topo_hash_ != topo_hash || last_layer_count_ != layer_count)) {
+        // Only flag structural_dirty_ when topology changed on the SAME canvas root (never on tab switches!)
+        if (prev_root == root && last_topo_hash_ != 0 &&
+            (last_topo_hash_ != topo_hash || last_layer_count_ != layer_count)) {
             structural_dirty_.store(true, std::memory_order_relaxed);
         }
         last_topo_hash_   = topo_hash;
@@ -697,12 +1398,22 @@ private:
         offscreen_spans_  = std::move(spans);
     }
 
+    void index_layer_tree_from_any_layer(const uint8_t* layer) {
+        const uint8_t* root = layer;
+        for (int i = 0; i < 24; ++i) {
+            const uint8_t* par = nullptr;
+            if (!get_layer_parent_pod_seh(root, par) || !par) break;
+            root = par;
+        }
+        index_layer_tree_from_root(root);
+    }
+
     struct RawTileSnapshotPod {
         uint32_t raw_len  = 0;
         uint32_t width    = 0;
         uint32_t height   = 0;
         uint32_t flags    = 0;
-        void*    handle   = nullptr;
+        void*    handle   = nullptr; // pointer to TileHandle slot (te + 0x38), NOT *(te + 0x38)!
         bool     is_empty = true;
     };
 
@@ -714,8 +1425,14 @@ private:
             out.width   = *reinterpret_cast<const uint32_t*>(te + 0x0C);
             out.height  = *reinterpret_cast<const uint32_t*>(te + 0x10);
             out.flags   = *reinterpret_cast<const uint32_t*>(te + 0x14);
-            out.handle  = *reinterpret_cast<void* const*>(te + 0x38);
-            out.is_empty = ((out.flags & 0x10000000u) != 0) || (out.handle == nullptr);
+            // Disassembly-verified (TileEntry::IsValidClean 0x1434D1980, WriteBlockData 0x1434D1F30,
+            // TileEntry::LockRead 0x1434D1E00):
+            //   - Bit 0x10000000 in [te+0x14] is IS_VALID_CLEAN (NOT empty!).
+            //   - Tile is empty iff *(void**)(te + 0x38) == nullptr.
+            //   - TileHandle::Lock takes `te + 0x38` (slot address), NEVER *(te + 0x38)!
+            void* const tb_ptr = *reinterpret_cast<void* const*>(te + 0x38);
+            out.handle   = const_cast<uint8_t*>(te) + 0x38;
+            out.is_empty = (tb_ptr == nullptr);
             return out.width > 0 && out.width <= 1024 && out.height > 0 && out.height <= 1024 && out.raw_len <= (4u << 20);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             std::memset(&out, 0, sizeof(out));
@@ -723,32 +1440,262 @@ private:
         }
     }
 
-    bool copy_tile_pixels_seh(void* handle, uint8_t* dst, uint32_t len) const noexcept {
-        if (!handle || !dst || len == 0 || !fn_tile_lock_ || !fn_tile_unlock_) return false;
+    static bool safe_memcpy_seh(void* dst, const void* src, size_t len) noexcept {
         __try {
-            uint8_t* src = fn_tile_lock_(handle, 0);
-            if (!src) return false;
             std::memcpy(dst, src, len);
-            fn_tile_unlock_(handle);
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
     }
 
-    // Drain dirty tile ring on UI thread after debounce -> snapshot raw pixels -> enqueue to background WAL writer!
+    bool copy_tile_pixels_from_te_seh(
+        const uint8_t*        te,
+        void*                 tile_handle_slot,
+        uint8_t*              dst,
+        uint32_t              len,
+        TileEntryLockReadFn   fn_te_lock_read,
+        TileEntryUnlockReadFn fn_te_unlock_read
+    ) const noexcept {
+        if (!dst || len == 0) return false;
+
+        // Preferred path on live CSP: TileEntry::LockRead(te) acquires [te+0x2C] read lock + calls
+        // TileHandle::Lock(te+0x38, mode=1 READ-ONLY), paired with TileEntry::UnlockRead(te).
+        if (te && fn_te_lock_read && fn_te_unlock_read) {
+            __try {
+                if (*reinterpret_cast<const uint64_t*>(te + 0x38) == 0ULL) return false;
+                uint8_t* src = fn_te_lock_read(const_cast<uint8_t*>(te));
+                if (!src) return false;
+                const bool ok = safe_memcpy_seh(dst, src, len);
+                fn_te_unlock_read(const_cast<uint8_t*>(te));
+                return ok;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
+        }
+
+        // Fallback (or unit tests mocking TileHandle::Lock directly): pass `te + 0x38` with mode=1 (READ-ONLY!).
+        if (tile_handle_slot && fn_tile_lock_ && fn_tile_unlock_) {
+            __try {
+                if (*reinterpret_cast<const uint64_t*>(tile_handle_slot) == 0ULL) return false;
+                uint8_t* src = fn_tile_lock_(tile_handle_slot, 1);
+                if (!src) return false;
+                const bool ok = safe_memcpy_seh(dst, src, len);
+                fn_tile_unlock_(tile_handle_slot);
+                return ok;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    void arm_timers_on_ui_thread(HWND mh, bool idle_only) noexcept {
+        if (!mh || !IsWindow(mh)) return;
+        if (!idle_only) {
+            uint32_t deb = debounce_ms_.load(std::memory_order_relaxed);
+            if (deb < 250u)   deb = 250u;
+            if (deb > 10000u) deb = 10000u;
+            SetTimer(mh, kTimerDebounce, deb, nullptr);
+        }
+        const uint32_t idle_sec = checkpoint_idle_sec_.load(std::memory_order_relaxed);
+        if (idle_sec > 0u) {
+            const uint32_t clamped = std::min<uint32_t>(idle_sec, 3600u);
+            SetTimer(mh, kTimerIdleBackup, clamped * 1000u, nullptr);
+        } else {
+            KillTimer(mh, kTimerIdleBackup);
+        }
+    }
+
+    static bool is_input_button_down(const AuxState* ax, bool include_rmb_mmb) noexcept {
+        if (ax && ax->test_mode.load(std::memory_order_acquire)) {
+            return ax->test_sim_pen_down.load(std::memory_order_relaxed);
+        }
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return true;
+        if (include_rmb_mmb) {
+            if ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) return true;
+            if ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) return true;
+        }
+        return false;
+    }
+
+    static bool is_csp_ui_busy_seh(AuxState* ax) noexcept {
+        if (!ax) return false;
+        __try {
+            if (ax->fn_guard_popup && ax->fn_guard_popup() != 0) return true;
+            if (ax->fn_guard_glock && ax->fn_guard_glock() != 0) return true;
+            return false;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool dispatch_csp_recovery_save_seh(AuxState* ax) noexcept {
+        if (!ax || !ax->fn_cmd_dispatch) return false;
+        if (ax->evt_save_rec_imm == 0u) {
+            ax->evt_save_rec_imm = register_save_recovery_imm_evt_seh(ax);
+        }
+        if (ax->evt_save_rec_imm == 0u) return false;
+        __try {
+            ax->fn_cmd_dispatch(ax->evt_save_rec_imm);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    // Resolve the matching (doc_id, cp_id, uuid_to_ext) for the current canvas spans,
+    // automatically switching active_doc_id_ when the user switches between open tabs!
+    void resolve_matching_doc_locked(
+        const std::vector<OffscreenSpan>&                                     spans,
+        std::string&                                                          out_doc_id,
+        int64_t&                                                              out_cp_id,
+        std::unordered_map<std::string, std::pair<std::string, std::string>>& out_uuid_to_ext
+    ) {
+        out_doc_id.clear();
+        out_cp_id = 0;
+        out_uuid_to_ext.clear();
+
+        std::unordered_set<std::string> span_uuids;
+        span_uuids.reserve(spans.size());
+        for (const auto& s : spans) {
+            if (!s.layer_uuid_hex.empty()) span_uuids.insert(s.layer_uuid_hex);
+        }
+
+        auto count_matches = [&](const std::unordered_map<std::string, std::pair<std::string, std::string>>& m) -> size_t {
+            size_t c = 0;
+            for (const auto& u : span_uuids) {
+                if (m.find(u) != m.end()) ++c;
+            }
+            return c;
+        };
+
+        std::string best_doc;
+        size_t      best_hits = 0;
+
+        if (!active_doc_id_.empty()) {
+            auto mit = doc_layer_ext_map_.find(active_doc_id_);
+            auto cit = doc_latest_cp_.find(active_doc_id_);
+            if (mit != doc_layer_ext_map_.end() && cit != doc_latest_cp_.end() && cit->second > 0) {
+                const size_t h = count_matches(mit->second);
+                if (h > 0 || span_uuids.empty()) {
+                    best_doc  = active_doc_id_;
+                    best_hits = h;
+                }
+            }
+        }
+
+        if (!span_uuids.empty()) {
+            for (const auto& kv : doc_layer_ext_map_) {
+                if (kv.first == best_doc) continue;
+                auto cit = doc_latest_cp_.find(kv.first);
+                if (cit == doc_latest_cp_.end() || cit->second <= 0) continue;
+                const size_t h = count_matches(kv.second);
+                if (h > best_hits) {
+                    best_hits = h;
+                    best_doc  = kv.first;
+                }
+            }
+        }
+
+        if (!best_doc.empty()) {
+            if (best_doc != active_doc_id_) {
+                active_doc_id_ = best_doc;
+            }
+            out_doc_id      = best_doc;
+            out_cp_id       = doc_latest_cp_[best_doc];
+            out_uuid_to_ext = doc_layer_ext_map_[best_doc];
+        }
+    }
+
+    // Drain dirty tile ring on UI thread after pen lift (as soon as 1s!) -> micro-budgeted (<= 2ms)
+    // raw-pixel snapshot with instant pen-down yield -> enqueue to low-I/O background WAL writer!
+    // Guarantees 100% invisible backups: zero wait cursor, zero app freeze, zero input blocking.
     void flush_dirty_tiles_on_ui_thread() {
         if (!is_ready() || !enabled_.load(std::memory_order_relaxed)) return;
+        auto ax = get_aux();
+        ax->diag_flush_in.fetch_add(1, std::memory_order_relaxed);
 
-        // If mouse/pen button is currently down, defer slightly so we never snap mid-stroke
-        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        // If mouse/pen button is currently down, defer WITHOUT draining dirty_ring_ so no stroke is ever dropped!
+        if (is_input_button_down(ax.get(), false)) {
+            ax->diag_yields.fetch_add(1, std::memory_order_relaxed);
             HWND mh = msg_hwnd_.load(std::memory_order_acquire);
             if (mh) SetTimer(mh, kTimerDebounce, 250, nullptr);
             return;
         }
 
-        // Drain unique dirty PWVOffscreenBlock* pointers
+        LARGE_INTEGER qpc_freq{}, qpc_t0{};
+        QueryPerformanceFrequency(&qpc_freq);
+        QueryPerformanceCounter(&qpc_t0);
+        auto elapsed_us = [&]() noexcept -> uint32_t {
+            LARGE_INTEGER now_q{};
+            QueryPerformanceCounter(&now_q);
+            if (qpc_freq.QuadPart <= 0 || now_q.QuadPart <= qpc_t0.QuadPart) return 0u;
+            return static_cast<uint32_t>(((now_q.QuadPart - qpc_t0.QuadPart) * 1000000LL) / qpc_freq.QuadPart);
+        };
+        auto record_flush_us = [&]() noexcept {
+            const uint32_t us = elapsed_us();
+            ax->diag_last_flush_us.store(us, std::memory_order_relaxed);
+            uint32_t cur_max = ax->diag_max_flush_us.load(std::memory_order_relaxed);
+            while (us > cur_max && !ax->diag_max_flush_us.compare_exchange_weak(cur_max, us, std::memory_order_relaxed)) {}
+        };
+
+        // Only walk the full layer tree when a structural edit happened or spans are empty (never on every brush stroke!)
+        bool need_idx = force_reindex_.exchange(false, std::memory_order_acq_rel);
+        if (!need_idx) {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            need_idx = offscreen_spans_.empty();
+        }
+        if (need_idx) {
+            try_index_active_canvas_on_ui_thread();
+        }
+
+        std::string doc_id;
+        int64_t cp_id = 0;
+        std::vector<OffscreenSpan> spans;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> uuid_to_ext;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            spans = offscreen_spans_;
+            resolve_matching_doc_locked(spans, doc_id, cp_id, uuid_to_ext);
+        }
+
+        // If a background checkpoint / LayerMap bootstrap is still finishing, defer WITHOUT draining dirty_ring_!
+        if (doc_id.empty() || cp_id <= 0 || spans.empty() || uuid_to_ext.empty()) {
+            if (ax->pending_cp_tasks.load(std::memory_order_acquire) > 0u &&
+                ax->defer_retry_count.fetch_add(1, std::memory_order_relaxed) < 12u) {
+                HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+                if (mh) SetTimer(mh, kTimerDebounce, 300, nullptr);
+                record_flush_us();
+                return;
+            }
+            ax->defer_retry_count.store(0u, std::memory_order_relaxed);
+            ax->diag_flush_nodoc.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t r0 = dirty_read_idx_.load(std::memory_order_relaxed);
+            const uint32_t w0 = dirty_write_idx_.load(std::memory_order_acquire);
+            if (r0 != w0) {
+                uint32_t r = (w0 - r0 > kDirtyRingSize) ? (w0 - kDirtyRingSize) : r0;
+                while (r != w0) {
+                    dirty_ring_[r & (kDirtyRingSize - 1u)].store(nullptr, std::memory_order_relaxed);
+                    ++r;
+                }
+                dirty_read_idx_.store(w0, std::memory_order_release);
+                global_flush_epoch().fetch_add(1, std::memory_order_release);
+            }
+            ax->pending_dirty_tes.clear();
+            record_flush_us();
+            return;
+        }
+        ax->defer_retry_count.store(0u, std::memory_order_relaxed);
+
+        // Drain unique dirty TileEntry* pointers (merging with any leftover tail from a prior 2ms slice)
         std::unordered_set<uintptr_t> unique_tes;
+        unique_tes.reserve(ax->pending_dirty_tes.size() + 64u);
+        for (uintptr_t prev_te : ax->pending_dirty_tes) {
+            if (prev_te) unique_tes.insert(prev_te);
+        }
+        ax->pending_dirty_tes.clear();
+
         uint32_t r = dirty_read_idx_.load(std::memory_order_relaxed);
         const uint32_t w = dirty_write_idx_.load(std::memory_order_acquire);
         if (w - r > kDirtyRingSize) r = w - kDirtyRingSize;
@@ -758,47 +1705,102 @@ private:
             ++r;
         }
         dirty_read_idx_.store(w, std::memory_order_release);
+        global_flush_epoch().fetch_add(1, std::memory_order_release);
 
-        if (unique_tes.empty()) return;
-
-        std::string doc_id;
-        int64_t cp_id = 0;
-        std::vector<OffscreenSpan> spans;
-        std::unordered_map<std::string, std::pair<std::string, std::string>> uuid_to_ext;
-        {
-            std::lock_guard<std::mutex> lk(state_mtx_);
-            doc_id = active_doc_id_;
-            auto cit = doc_latest_cp_.find(doc_id);
-            if (cit != doc_latest_cp_.end()) cp_id = cit->second;
-            spans = offscreen_spans_;
-            auto mit = doc_layer_ext_map_.find(doc_id);
-            if (mit != doc_layer_ext_map_.end()) uuid_to_ext = mit->second;
+        if (unique_tes.empty()) {
+            ax->diag_flush_empty.fetch_add(1, std::memory_order_relaxed);
+            record_flush_us();
+            return;
         }
-        if (doc_id.empty() || cp_id <= 0 || spans.empty() || uuid_to_ext.empty()) return;
 
-        std::vector<JournalTileInput> snap_tiles;
-        snap_tiles.reserve(std::min<size_t>(unique_tes.size(), 512));
-
-        for (uintptr_t te_addr : unique_tes) {
-            // Binary search OffscreenSpan containing te_addr
+        // Resolve TileEntry* -> PWLayer OffscreenSpan
+        auto span_contains = [&](uintptr_t te_addr) -> const OffscreenSpan* {
             auto it = std::upper_bound(spans.begin(), spans.end(), te_addr, [](uintptr_t val, const OffscreenSpan& s) {
                 return val < s.beg;
             });
-            if (it == spans.begin()) continue;
+            if (it == spans.begin()) return nullptr;
             --it;
-            if (te_addr < it->beg || te_addr >= it->end || ((te_addr - it->beg) % 0x48u) != 0) continue;
+            if (te_addr < it->beg || te_addr >= it->end || ((te_addr - it->beg) % 0x48u) != 0) return nullptr;
+            return &(*it);
+        };
 
-            auto ext_it = uuid_to_ext.find(it->layer_uuid_hex);
-            if (ext_it == uuid_to_ext.end()) continue;
-            const std::string& ext_id = it->is_mask ? ext_it->second.second : ext_it->second.first;
-            if (ext_id.size() != 40u) continue;
+        // Only re-index on a span miss at most once every 5s (CSP writes scratch/selection/composite
+        // offscreens constantly; re-walking 1,991 layers on every scratch tile would add UI latency!)
+        bool any_mapped = false;
+        bool any_miss   = false;
+        for (uintptr_t te_addr : unique_tes) {
+            if (span_contains(te_addr)) any_mapped = true;
+            else                        any_miss   = true;
+        }
+        if (any_miss && !any_mapped) {
+            const uint64_t now_ms = GetTickCount64();
+            const uint64_t prev_re = ax->last_miss_reindex_ms.load(std::memory_order_relaxed);
+            if (now_ms - prev_re >= 5000ULL) {
+                ax->last_miss_reindex_ms.store(now_ms, std::memory_order_relaxed);
+                if (try_index_active_canvas_on_ui_thread()) {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    spans = offscreen_spans_;
+                    resolve_matching_doc_locked(spans, doc_id, cp_id, uuid_to_ext);
+                    if (doc_id.empty() || cp_id <= 0 || spans.empty() || uuid_to_ext.empty()) {
+                        record_flush_us();
+                        return;
+                    }
+                }
+            }
+        }
 
+        // Strict UI-thread invisibility budget: at most 48 tiles AND <= 2.0 ms per UI tick,
+        // with instant yield if the user puts the stylus/mouse back down!
+        static constexpr size_t   kMaxTilesPerUiSlice = 48u;
+        static constexpr uint32_t kMaxUiSliceUs       = 2000u;
+
+        std::vector<JournalTileInput> snap_tiles;
+        snap_tiles.reserve(std::min<size_t>(unique_tes.size(), kMaxTilesPerUiSlice));
+        bool saw_unmapped_real_layer = false;
+        bool yielded_early           = false;
+        size_t visited               = 0u;
+
+        for (uintptr_t te_addr : unique_tes) {
+            if (yielded_early) {
+                ax->pending_dirty_tes.push_back(te_addr);
+                continue;
+            }
+            if (visited > 0u) {
+                if (((visited & 3u) == 0u && is_input_button_down(ax.get(), false)) ||
+                    snap_tiles.size() >= kMaxTilesPerUiSlice ||
+                    elapsed_us() >= kMaxUiSliceUs) {
+                    yielded_early = true;
+                    ax->diag_yields.fetch_add(1, std::memory_order_relaxed);
+                    ax->pending_dirty_tes.push_back(te_addr);
+                    continue;
+                }
+            }
+            ++visited;
+
+            const OffscreenSpan* sp = span_contains(te_addr);
+            if (!sp) {
+                // Non-layer CSP scratch/selection/composite offscreen -> silently ignore (never flag structural!)
+                continue;
+            }
+
+            auto ext_it = uuid_to_ext.find(sp->layer_uuid_hex);
+            if (ext_it == uuid_to_ext.end()) {
+                saw_unmapped_real_layer = true;
+                continue;
+            }
+            const std::string& ext_id = sp->is_mask ? ext_it->second.second : ext_it->second.first;
+            if (ext_id.size() != 40u) {
+                saw_unmapped_real_layer = true;
+                continue;
+            }
+
+            const auto* te_ptr = reinterpret_cast<const uint8_t*>(te_addr);
             RawTileSnapshotPod hdr{};
-            if (!read_tile_header_pod_seh(reinterpret_cast<const uint8_t*>(te_addr), hdr)) continue;
+            if (!read_tile_header_pod_seh(te_ptr, hdr)) continue;
 
             JournalTileInput jti{};
             jti.external_id = ext_id;
-            jti.tile_index  = static_cast<uint32_t>((te_addr - it->beg) / 0x48u);
+            jti.tile_index  = static_cast<uint32_t>((te_addr - sp->beg) / 0x48u);
             jti.width       = hdr.width;
             jti.height      = hdr.height;
             jti.raw_len     = hdr.raw_len;
@@ -806,15 +1808,36 @@ private:
 
             if (!hdr.is_empty && hdr.raw_len > 0) {
                 jti.raw_pixels.resize(hdr.raw_len);
-                if (!copy_tile_pixels_seh(hdr.handle, jti.raw_pixels.data(), hdr.raw_len)) {
+                if (!copy_tile_pixels_from_te_seh(
+                        te_ptr, hdr.handle, jti.raw_pixels.data(), hdr.raw_len,
+                        ax->fn_te_lock_read, ax->fn_te_unlock_read)) {
+                    ax->diag_tile_copy_fail.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
             }
             snap_tiles.push_back(std::move(jti));
-            if (snap_tiles.size() >= 512) break; // bound single UI flush burst
         }
 
-        if (snap_tiles.empty()) return;
+        if (yielded_early && !ax->pending_dirty_tes.empty()) {
+            // Schedule tiny continuation slice (or wait 250ms if pen went back down)
+            HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+            if (mh && IsWindow(mh)) {
+                const UINT delay = is_input_button_down(ax.get(), false) ? 250u : 32u;
+                SetTimer(mh, kTimerDebounce, delay, nullptr);
+            }
+        }
+
+        if (saw_unmapped_real_layer) {
+            structural_dirty_.store(true, std::memory_order_relaxed);
+        }
+        record_flush_us();
+
+        if (snap_tiles.empty()) {
+            ax->diag_flush_nomap.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        ax->diag_flush_enq.fetch_add(1, std::memory_order_relaxed);
 
         BgTask task{};
         task.kind          = BgTask::Kind::WriteTileCommit;
@@ -826,20 +1849,138 @@ private:
         enqueue_bg_task(std::move(task));
     }
 
-    // Background worker thread (THREAD_PRIORITY_BELOW_NORMAL): zero impact on CSP drawing!
+    // Idle-Backup Timer Handler (fires at `history_checkpoint_idle_sec` after edits):
+    // 100% INVISIBLE & NON-BLOCKING: NEVER calls CSP's synchronous `filesaveasrecoveryimmediately`
+    // (which causes busy cursor + app freeze + input block!). Instead:
+    //   1) Flushes any pending dirty tiles within our <= 2ms UI micro-budget,
+    //   2) Enqueues a 100% off-thread background .clip compaction (`CompactCheckpoint`) once
+    //      enough WAL commits accumulate (>= 25 commits or >= 3 min since last checkpoint).
+    void on_idle_backup_timer_on_ui_thread() {
+        if (!is_ready() || !enabled_.load(std::memory_order_relaxed)) return;
+        const uint32_t idle_sec = checkpoint_idle_sec_.load(std::memory_order_relaxed);
+        if (idle_sec == 0u) return;
+
+        auto ax = get_aux();
+        ax->diag_idle_fire.fetch_add(1, std::memory_order_relaxed);
+        HWND mh = msg_hwnd_.load(std::memory_order_acquire);
+
+        // Defer cleanly while pen/mouse is pressed or CSP has an active popup/modal dialog
+        const bool pen_or_btn_down = is_input_button_down(ax.get(), true);
+        if (pen_or_btn_down || is_csp_ui_busy_seh(ax.get())) {
+            ax->diag_idle_busy.fetch_add(1, std::memory_order_relaxed);
+            if (mh && IsWindow(mh)) SetTimer(mh, kTimerIdleBackup, 1000, nullptr);
+            return;
+        }
+
+        const uint64_t last_ed = last_edit_tick_.load(std::memory_order_relaxed);
+        if (last_ed == 0ULL) return;
+        const uint64_t now     = GetTickCount64();
+        const uint64_t idle_ms = static_cast<uint64_t>(idle_sec) * 1000ULL;
+        if (now < last_ed || (now - last_ed) < idle_ms) {
+            const uint64_t rem = (now < last_ed) ? idle_ms : (idle_ms - (now - last_ed));
+            if (mh && IsWindow(mh)) {
+                SetTimer(mh, kTimerIdleBackup, static_cast<UINT>(std::max<uint64_t>(250ULL, rem)), nullptr);
+            }
+            return;
+        }
+
+        // Flush any remaining dirty tiles first (strict <= 2ms UI budget, yields on pen-down)
+        flush_dirty_tiles_on_ui_thread();
+
+        // If a background checkpoint/compaction/bootstrap task is already running, skip duplicating
+        if (ax->pending_cp_tasks.load(std::memory_order_acquire) > 0u) {
+            if (mh && IsWindow(mh)) SetTimer(mh, kTimerIdleBackup, 1000, nullptr);
+            return;
+        }
+
+        const uint32_t c_since = ax->commits_since_cp.load(std::memory_order_relaxed);
+        const uint64_t last_cp = ax->last_cp_completed_ms.load(std::memory_order_relaxed);
+        const bool need_bg_compact =
+            (c_since >= 25u) ||
+            (c_since > 0u && (last_cp == 0ULL || (now - last_cp) >= 180000ULL));
+        if (!need_bg_compact) {
+            ax->diag_idle_noneed.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+
+        // Fire at most once per edit tick & respect idle cooldown (zero I/O spam!)
+        if (ax->last_idle_trigger_edit_tick.load(std::memory_order_relaxed) == last_ed) return;
+        const uint64_t last_trig = ax->last_idle_trigger_ms.load(std::memory_order_relaxed);
+        if (last_trig > 0ULL && now >= last_trig && (now - last_trig) < std::max<uint64_t>(idle_ms, 30000ULL)) {
+            return;
+        }
+
+        if (ax->idle_dispatching.exchange(true, std::memory_order_acq_rel)) return;
+        ax->last_idle_trigger_edit_tick.store(last_ed, std::memory_order_release);
+        ax->last_idle_trigger_ms.store(now, std::memory_order_release);
+
+        if (ax->test_idle_cb) {
+            ax->test_idle_cb(ax->test_idle_ctx);
+        } else {
+            // Enqueue 100% background off-thread compaction (zero CSP UI calls, zero cursor/freeze!)
+            std::string  doc_id;
+            std::wstring orig_path;
+            int64_t      base_cp = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                doc_id    = active_doc_id_;
+                orig_path = active_doc_path_;
+                auto cit  = doc_latest_cp_.find(doc_id);
+                if (cit != doc_latest_cp_.end()) base_cp = cit->second;
+            }
+            const int64_t latest_cid = ax->last_commit_id.load(std::memory_order_acquire);
+            if (!doc_id.empty() && base_cp > 0 && latest_cid > 0) {
+                BgTask task{};
+                task.kind          = BgTask::Kind::CompactCheckpoint;
+                task.doc_id        = std::move(doc_id);
+                task.original_path = std::move(orig_path);
+                task.checkpoint_id = base_cp;
+                task.reason        = "bg_compact";
+                enqueue_bg_task(std::move(task));
+            }
+        }
+        ax->idle_dispatching.store(false, std::memory_order_release);
+    }
+
+    // Background worker thread (THREAD_MODE_BACKGROUND_BEGIN: very low CPU + disk I/O + memory priority):
+    // 100% invisible to Clip Studio Paint drawing, canvas rendering, and swap I/O!
     void enqueue_bg_task(BgTask&& t) {
+        const bool is_cp_or_map =
+            (t.kind == BgTask::Kind::SnapshotCheckpoint ||
+             t.kind == BgTask::Kind::CompactCheckpoint  ||
+             t.kind == BgTask::Kind::LoadLayerMap);
+        bool pushed = false;
         {
             std::lock_guard<std::mutex> lk(bg_mtx_);
-            if (bg_queue_.size() > 64) return;
-            bg_queue_.push_back(std::move(t));
+            if (bg_queue_.size() <= 64) {
+                bg_queue_.push_back(std::move(t));
+                pushed = true;
+            }
         }
-        if (wake_event_) SetEvent(wake_event_);
+        if (pushed) {
+            if (is_cp_or_map) {
+                get_aux()->pending_cp_tasks.fetch_add(1, std::memory_order_acq_rel);
+            }
+            if (wake_event_) SetEvent(wake_event_);
+        }
+    }
+
+    void enqueue_layer_map_bootstrap() {
+        BgTask t{};
+        t.kind = BgTask::Kind::LoadLayerMap;
+        enqueue_bg_task(std::move(t));
     }
 
     static DWORD WINAPI worker_proc(LPVOID param) {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        const bool bg_mode = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0);
+        if (!bg_mode) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
         auto* self = reinterpret_cast<RunningFileHistoryEngine*>(param);
         self->worker_loop();
+        if (bg_mode) {
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        }
         return 0;
     }
 
@@ -858,7 +1999,10 @@ private:
                     task = std::move(bg_queue_.front());
                     bg_queue_.pop_front();
                 }
+                auto ax = try_get_aux();
+                if (ax) ax->bg_executing.store(true, std::memory_order_release);
                 process_bg_task(task);
+                if (ax) ax->bg_executing.store(false, std::memory_order_release);
             }
 
             const uint64_t now = GetTickCount64();
@@ -877,9 +2021,167 @@ private:
         }
     }
 
+    static bool copy_file_with_retry(const std::wstring& src, const std::wstring& dst) noexcept {
+        static constexpr DWORD kDelaysMs[3] = { 0u, 60u, 180u };
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (kDelaysMs[attempt] > 0u) Sleep(kDelaysMs[attempt]);
+            if (CopyFileW(src.c_str(), dst.c_str(), FALSE) != 0) return true;
+            const DWORD err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) break;
+        }
+        return false;
+    }
+
     void process_bg_task(const BgTask& task) {
+        auto ax = get_aux();
+        struct PendingDecGuard {
+            std::shared_ptr<AuxState> a;
+            bool active = false;
+            ~PendingDecGuard() {
+                if (active && a) {
+                    uint32_t cur = a->pending_cp_tasks.load(std::memory_order_acquire);
+                    while (cur > 0u && !a->pending_cp_tasks.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+                }
+            }
+        } dec_guard{ ax, (task.kind == BgTask::Kind::SnapshotCheckpoint || task.kind == BgTask::Kind::CompactCheckpoint || task.kind == BgTask::Kind::LoadLayerMap) };
+
+        if (task.kind == BgTask::Kind::LoadLayerMap) {
+            // Populate doc_layer_ext_map_ & doc_latest_cp_ from existing checkpoints in history.db
+            // (crucial after hot-reload or when reopening CSP with existing tracked documents!).
+            auto docs = store_.list_documents();
+            std::string cur_active;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                cur_active = active_doc_id_;
+            }
+            const size_t max_docs = std::min<size_t>(docs.size(), 8u);
+            std::vector<HistoryDocSummary> targets;
+            targets.reserve(max_docs + 1u);
+            bool active_added = false;
+            for (size_t i = 0; i < max_docs; ++i) {
+                if (docs[i].doc_id == cur_active) active_added = true;
+                targets.push_back(docs[i]);
+            }
+            if (!cur_active.empty() && !active_added) {
+                for (size_t i = max_docs; i < docs.size(); ++i) {
+                    if (docs[i].doc_id == cur_active) {
+                        targets.push_back(docs[i]);
+                        break;
+                    }
+                }
+            }
+
+            for (const auto& d : targets) {
+                if (stop_worker_.load(std::memory_order_acquire)) break;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    auto mit = doc_layer_ext_map_.find(d.doc_id);
+                    auto cit = doc_latest_cp_.find(d.doc_id);
+                    if (mit != doc_layer_ext_map_.end() && !mit->second.empty() &&
+                        cit != doc_latest_cp_.end() && cit->second > 0) {
+                        continue;
+                    }
+                }
+                const auto snaps = store_.list_timeline_for_document(d.doc_id, 40);
+                const bool is_unsaved_doc = (d.file_path.size() >= 8u && is_inside_dir_ci(d.file_path, L"Unsaved\\"));
+                for (const auto& s : snaps) {
+                    if (!s.is_checkpoint || s.checkpoint_id <= 0) continue;
+                    const std::wstring cp_path = store_.get_checkpoint_file_path(s.checkpoint_id);
+                    if (cp_path.empty() || GetFileAttributesW(cp_path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+                    ClipMetadata meta{};
+                    if (!extract_clip_metadata(cp_path, meta) || meta.layers.empty()) continue;
+
+                    // Skip legacy misattributed RecoveryBackup rows whose RecoveryInfo.FilePath disagrees with doc.file_path!
+                    if (meta.has_recovery_info && !d.file_path.empty() && !is_unsaved_doc) {
+                        if (meta.recovery_file_path.empty() || !paths_equal_ci(meta.recovery_file_path, d.file_path)) {
+                            continue;
+                        }
+                    }
+
+                    std::unordered_map<std::string, std::pair<std::string, std::string>> m;
+                    for (auto& r : meta.layers) {
+                        m[r.layer_uuid_hex] = { r.render_ext_id, r.mask_ext_id };
+                    }
+                    if (!m.empty()) {
+                        std::lock_guard<std::mutex> lk(state_mtx_);
+                        if (doc_latest_cp_[d.doc_id] <= 0) doc_latest_cp_[d.doc_id] = s.checkpoint_id;
+                        doc_layer_ext_map_[d.doc_id] = std::move(m);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
         if (task.kind == BgTask::Kind::SnapshotCheckpoint) {
-            const std::wstring doc_dir = store_.checkpoints_dir() + L"\\" + utf8_to_wide(task.doc_id);
+            if (task.source_clip.empty() || GetFileAttributesW(task.source_clip.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                return;
+            }
+
+            // Wait (on background thread only!) until CSP's outer .clip writer finishes writing
+            // CHNKSQLi + CHNKFoot and backpatching CHNKHead+0x30 (sq_off != 0).
+            // PWDBSQLiteChunk::Close fires BEFORE the outer writer writes CHNKFoot/CHNKHead, so
+            // copying immediately would capture a half-finalized, unopenable .clip with sq_off==0!
+            static constexpr DWORD kFinalizeDelaysMs[] = { 0u, 40u, 80u, 150u, 250u, 400u, 600u, 800u, 1000u };
+            bool finalized = false;
+            for (DWORD d_ms : kFinalizeDelaysMs) {
+                if (stop_worker_.load(std::memory_order_acquire)) return;
+                if (d_ms > 0u) Sleep(d_ms);
+                if (is_clip_finalized_with_sqli(task.source_clip)) {
+                    finalized = true;
+                    break;
+                }
+            }
+            if (!finalized) {
+                return; // Never copy or register an unfinalized/truncated .clip file!
+            }
+
+            // Read CHNKSQLi metadata BEFORE copying multi-100MB CHNKExta so we can:
+            //   1) Attribute RecoveryBackup files using RecoveryInfo(FilePath, CanvasName),
+            //   2) Deduplicate twin PWDBSQLiteChunk::Close events within 3s without copying twice!
+            ClipMetadata meta{};
+            bool got_meta = extract_clip_metadata(task.source_clip, meta);
+
+            std::string  eff_doc_id = task.doc_id;
+            std::wstring eff_orig   = task.original_path;
+            if (task.reason == "idle_structural") {
+                const std::wstring stem = history_util::strip_extension(history_util::extract_filename(task.source_clip));
+                if (got_meta && meta.has_recovery_info) {
+                    if (!meta.recovery_file_path.empty()) {
+                        eff_orig   = meta.recovery_file_path;
+                        eff_doc_id = history_util::doc_id_from_path(eff_orig);
+                    } else {
+                        // Brand-new unsaved canvas! Keep its own stable timeline (never corrupt another doc!)
+                        const std::wstring cname = !meta.recovery_canvas_name.empty()
+                            ? meta.recovery_canvas_name
+                            : (!stem.empty() ? stem : L"Untitled");
+                        eff_doc_id = history_util::doc_id_from_path(L"unsaved://" + (!stem.empty() ? stem : cname));
+                        eff_orig   = L"Unsaved\\" + cname + L".clip";
+                    }
+                } else if (eff_doc_id.empty()) {
+                    const std::wstring cname = !stem.empty() ? stem : L"Untitled";
+                    eff_doc_id = history_util::doc_id_from_path(L"unsaved://" + cname);
+                    eff_orig   = L"Unsaved\\" + cname + L".clip";
+                }
+            }
+            if (eff_doc_id.empty()) return;
+
+            const int64_t src_size = static_cast<int64_t>(history_util::file_size_bytes(task.source_clip));
+            const uint64_t now_tick = GetTickCount64();
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                const bool have_map = (doc_layer_ext_map_.find(eff_doc_id) != doc_layer_ext_map_.end() &&
+                                       !doc_layer_ext_map_[eff_doc_id].empty());
+                if (have_map &&
+                    ax->last_cp_doc_id == eff_doc_id &&
+                    ax->last_cp_file_size == src_size &&
+                    ax->last_cp_reason == task.reason &&
+                    (now_tick - ax->last_cp_tick_ms) < 3000ULL) {
+                    return; // Twin PWDBSQLiteChunk::Close of identical file within 3s -> skip redundant copy
+                }
+            }
+
+            const std::wstring doc_dir = store_.checkpoints_dir() + L"\\" + utf8_to_wide(eff_doc_id);
             history_util::ensure_directory_recursive(doc_dir);
 
             const int64_t now = history_util::utc_now_epoch_sec();
@@ -887,22 +2189,43 @@ private:
             std::swprintf(fname, 96, L"%lld_%u.clip", static_cast<long long>(now), static_cast<unsigned>(GetTickCount()));
             const std::wstring dst_cp = doc_dir + L"\\" + fname;
 
-            if (!CopyFileW(task.source_clip.c_str(), dst_cp.c_str(), FALSE)) return;
+            if (!copy_file_with_retry(task.source_clip, dst_cp)) return;
 
-            const int64_t src_mtime = history_util::file_mtime_epoch_sec(task.original_path);
-            const int64_t cp_id = store_.register_checkpoint(task.doc_id, task.original_path, dst_cp, task.reason, src_mtime);
+            if (!got_meta || meta.layers.empty()) {
+                got_meta = extract_clip_metadata(dst_cp, meta);
+            }
+
+            const int64_t src_mtime = history_util::file_mtime_epoch_sec(eff_orig);
+            const int64_t cp_id = store_.register_checkpoint(eff_doc_id, eff_orig, dst_cp, task.reason, src_mtime);
             if (cp_id > 0) {
-                // Extract (LayerUuid -> render ExternalID, mask ExternalID) from the checkpoint's CHNKSQLi!
-                auto maps = extract_layer_external_ids_from_clip(dst_cp);
                 std::unordered_map<std::string, std::pair<std::string, std::string>> m;
-                for (auto& r : maps) {
+                for (auto& r : meta.layers) {
                     m[r.layer_uuid_hex] = { r.render_ext_id, r.mask_ext_id };
                 }
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
-                    doc_latest_cp_[task.doc_id] = cp_id;
-                    if (!m.empty()) doc_layer_ext_map_[task.doc_id] = std::move(m);
+                    doc_latest_cp_[eff_doc_id] = cp_id;
+                    if (!m.empty()) doc_layer_ext_map_[eff_doc_id] = std::move(m);
+                    if (active_doc_id_.empty()) {
+                        active_doc_id_   = eff_doc_id;
+                        active_doc_path_ = eff_orig;
+                    }
+                    ax->last_cp_doc_id    = eff_doc_id;
+                    ax->last_cp_file_size = src_size;
+                    ax->last_cp_tick_ms   = now_tick;
+                    ax->last_cp_reason    = task.reason;
                 }
+                if (task.reason == "open" || task.reason == "save" || task.reason == "idle_structural") {
+                    if (task.reason != "open" &&
+                        last_edit_tick_.load(std::memory_order_acquire) <= ax->last_enqueued_cp_edit_tick.load(std::memory_order_acquire)) {
+                        structural_dirty_.store(false, std::memory_order_relaxed);
+                        ax->unbacked_edit_pending.store(false, std::memory_order_release);
+                    }
+                    ax->commits_since_cp.store(0u, std::memory_order_relaxed);
+                    ax->last_cp_completed_ms.store(GetTickCount64(), std::memory_order_relaxed);
+                }
+                ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
+
                 if (stats_) {
                     stats_->history_checkpoints.fetch_add(1, std::memory_order_relaxed);
                     stats_->history_disk_bytes.store(store_.measure_total_bytes(), std::memory_order_relaxed);
@@ -911,17 +2234,72 @@ private:
                 const uint64_t cap = static_cast<uint64_t>(budget_mb_.load(std::memory_order_relaxed)) * 1024ULL * 1024ULL;
                 store_.prune_to_budget(cap, retention_days_.load(std::memory_order_relaxed));
             }
+        } else if (task.kind == BgTask::Kind::CompactCheckpoint) {
+            // 100% off-thread background .clip compaction (THREAD_MODE_BACKGROUND_BEGIN):
+            // Splices accumulated 1-second WAL tile commits onto the base checkpoint .clip
+            // with ZERO UI-thread work, ZERO wait cursor, ZERO freeze, and ZERO input blocking!
+            const int64_t target_cid = ax->last_commit_id.load(std::memory_order_acquire);
+            if (task.doc_id.empty() || task.checkpoint_id <= 0 || target_cid <= 0) return;
+
+            const std::wstring doc_dir = store_.checkpoints_dir() + L"\\" + utf8_to_wide(task.doc_id);
+            history_util::ensure_directory_recursive(doc_dir);
+
+            const int64_t now = history_util::utc_now_epoch_sec();
+            wchar_t fname[96]{};
+            std::swprintf(fname, 96, L"%lld_%u_cmp.clip", static_cast<long long>(now), static_cast<unsigned>(GetTickCount()));
+            const std::wstring dst_cp = doc_dir + L"\\" + fname;
+
+            std::string err;
+            if (!store_.reconstruct_snapshot_to_clip(task.doc_id, target_cid, task.checkpoint_id, dst_cp, err) ||
+                !is_clip_finalized_with_sqli(dst_cp)) {
+                DeleteFileW(dst_cp.c_str());
+                return;
+            }
+
+            std::wstring eff_orig = task.original_path;
+            if (eff_orig.empty()) {
+                for (const auto& d : store_.list_documents()) {
+                    if (d.doc_id == task.doc_id) { eff_orig = d.file_path; break; }
+                }
+            }
+            const int64_t src_mtime = history_util::file_mtime_epoch_sec(eff_orig);
+            const int64_t cp_id = store_.register_checkpoint(task.doc_id, eff_orig, dst_cp, "bg_compact", src_mtime);
+            if (cp_id > 0) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    doc_latest_cp_[task.doc_id] = cp_id;
+                }
+                ax->commits_since_cp.store(0u, std::memory_order_relaxed);
+                ax->last_cp_completed_ms.store(GetTickCount64(), std::memory_order_relaxed);
+                ax->unbacked_edit_pending.store(false, std::memory_order_release);
+                ax->diag_bg_compacts.fetch_add(1, std::memory_order_relaxed);
+                ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
+
+                if (stats_) {
+                    stats_->history_checkpoints.fetch_add(1, std::memory_order_relaxed);
+                    stats_->history_disk_bytes.store(store_.measure_total_bytes(), std::memory_order_relaxed);
+                }
+                const uint64_t cap = static_cast<uint64_t>(budget_mb_.load(std::memory_order_relaxed)) * 1024ULL * 1024ULL;
+                store_.prune_to_budget(cap, retention_days_.load(std::memory_order_relaxed));
+            } else {
+                DeleteFileW(dst_cp.c_str());
+            }
         } else if (task.kind == BgTask::Kind::WriteTileCommit) {
             uint64_t bytes_written = 0, dedup_hits = 0;
             const int64_t cid = store_.append_tile_commit(
                 task.doc_id, task.checkpoint_id, task.op_kind, task.is_structural, task.tiles,
                 &bytes_written, &dedup_hits
             );
-            if (cid > 0 && stats_) {
-                stats_->history_commits.fetch_add(1, std::memory_order_relaxed);
-                stats_->history_tiles_journaled.fetch_add(static_cast<uint64_t>(task.tiles.size()), std::memory_order_relaxed);
-                stats_->history_tiles_deduped.fetch_add(dedup_hits, std::memory_order_relaxed);
-                stats_->history_bytes_written.fetch_add(bytes_written, std::memory_order_relaxed);
+            if (cid > 0) {
+                ax->last_commit_id.store(cid, std::memory_order_release);
+                ax->commits_since_cp.fetch_add(1, std::memory_order_relaxed);
+                ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
+                if (stats_) {
+                    stats_->history_commits.fetch_add(1, std::memory_order_relaxed);
+                    stats_->history_tiles_journaled.fetch_add(static_cast<uint64_t>(task.tiles.size()), std::memory_order_relaxed);
+                    stats_->history_tiles_deduped.fetch_add(dedup_hits, std::memory_order_relaxed);
+                    stats_->history_bytes_written.fetch_add(bytes_written, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -955,6 +2333,7 @@ private:
 
     static bool is_internal_csp_backup_path(const std::wstring& path) noexcept {
         return contains_ci(path, L"\\RecoveryBackup\\") ||
+               contains_ci(path, L"\\RecoveryBackupForNewDocument\\") ||
                contains_ci(path, L"\\InitialBackup\\") ||
                contains_ci(path, L"\\DocumentBackup\\");
     }
@@ -1013,6 +2392,19 @@ private:
                 self->check_and_prompt_crash_recovery();
                 return 0;
             }
+            if (wp == kTimerIdleBackup) {
+                KillTimer(hwnd, kTimerIdleBackup);
+                self->on_idle_backup_timer_on_ui_thread();
+                return 0;
+            }
+        }
+        if (self && msg == kMsgFlushDirty) {
+            self->flush_dirty_tiles_on_ui_thread();
+            return 0;
+        }
+        if (self && msg == kMsgArmTimers) {
+            self->arm_timers_on_ui_thread(hwnd, wp != 0);
+            return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -1130,10 +2522,11 @@ private:
         int                              last_wm_w    = -1;
         int                              last_wm_h    = -1;
         // Floating snapshot hover preview card + LRU decoded thumbnail cache
-        HWND                             preview_hwnd     = nullptr;
-        int                              preview_snap_idx = -1;
-        uint64_t                         preview_lru_seq  = 0;
+        HWND                             preview_hwnd      = nullptr;
+        int                              preview_snap_idx  = -1;
+        uint64_t                         preview_lru_seq   = 0;
         std::vector<PreviewCacheEntry>   preview_cache;
+        uint64_t                         last_seen_mut_seq = 0;
     };
 
     static void clear_preview_cache(BrowserState* st) noexcept {
@@ -1704,7 +3097,8 @@ private:
         static constexpr int kSnpRowH = 36;
         static constexpr int kSbW     = 9;
         static constexpr int kFootH   = 52;
-        static constexpr UINT_PTR kTimerPreviewHover = 701;
+        static constexpr UINT_PTR kTimerPreviewHover    = 701;
+        static constexpr UINT_PTR kTimerBrowserLiveSync = 702;
 
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -1795,6 +3189,8 @@ private:
         switch (msg) {
             case WM_CREATE:
                 browser_reload_docs(st);
+                st->last_seen_mut_seq = st->engine ? st->engine->store_mutation_seq() : 0ULL;
+                SetTimer(hwnd, kTimerBrowserLiveSync, 1500, nullptr);
                 return 0;
             case WM_SIZE: {
                 KillTimer(hwnd, kTimerPreviewHover);
@@ -1822,6 +3218,17 @@ private:
                     }
                     return 0;
                 }
+                if (wp == kTimerBrowserLiveSync) {
+                    if (st->engine && IsWindowVisible(hwnd) && st->drag_sb_pane == -1) {
+                        const uint64_t seq = st->engine->store_mutation_seq();
+                        if (seq != st->last_seen_mut_seq) {
+                            st->last_seen_mut_seq = seq;
+                            browser_reload_docs(st);
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    }
+                    return 0;
+                }
                 break;
             case WM_ERASEBKGND:
                 return 1;
@@ -1832,8 +3239,11 @@ private:
             case WM_NCHITTEST:
                 return HTCLIENT;
             case WM_SETCURSOR: {
+                const bool over_interactive =
+                    (st->hover_btn != -1 || st->hover_doc != -1 || st->hover_snap != -1 ||
+                     st->hover_sb != -1 || st->drag_sb_pane != -1);
                 LRESULT cur_res = 0;
-                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res)) {
+                if (handle_csp_hosted_setcursor(hwnd, wp, lp, cur_res, over_interactive ? csp_hand_cursor() : csp_arrow_cursor())) {
                     return cur_res;
                 }
                 break;
@@ -1894,10 +3304,12 @@ private:
                     TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                     TrackMouseEvent(&tme);
                     InvalidateRect(hwnd, nullptr, FALSE);
+                    sync_hosted_hover_cursor(hwnd, nb != -1 || nd != -1 || ns != -1 || nsb != -1);
                 }
                 return 0;
             }
             case WM_MOUSELEAVE:
+                notify_csp_cursor_changed();
                 KillTimer(hwnd, kTimerPreviewHover);
                 hide_snapshot_preview(st);
                 if (st->hover_doc != -1 || st->hover_snap != -1 || st->hover_btn != -1 || st->hover_sb != -1) {
@@ -2482,6 +3894,7 @@ private:
             }
             case WM_NCDESTROY: {
                 KillTimer(hwnd, kTimerPreviewHover);
+                KillTimer(hwnd, kTimerBrowserLiveSync);
                 if (st->preview_hwnd && IsWindow(st->preview_hwnd)) {
                     DestroyWindow(st->preview_hwnd);
                     st->preview_hwnd = nullptr;

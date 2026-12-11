@@ -66,6 +66,9 @@ using TrackGetLayerFn      = BoostSharedPtr*(__fastcall*)(void* track, BoostShar
 using SpDtorFn2            = void(__fastcall*)(BoostSharedPtr* sp);
 using PwStrEqFn            = int32_t(__fastcall*)(const void* s1, const void* s2, int32_t flags);
 using ClipGetSpeedFn       = double(__fastcall*)(const void* clip);
+using PlayMgrStopFn        = int32_t(__fastcall*)(void* play_mgr);
+using TogglePlayStopCmdFn  = bool(*)();
+using ExcludeRectQueryFn   = bool(*)(RECT& out_client_rc);
 
 class PlaybackScrubEngine {
 public:
@@ -133,9 +136,97 @@ public:
         orig_ctrl_start_ = fn_ctrl_start;
     }
 
+    void bind_play_mgr_handlers(PlayMgrStopFn fn_stop_mgr, TogglePlayStopCmdFn fn_toggle_cmd) noexcept {
+        orig_stop_mgr_       = fn_stop_mgr;
+        toggle_play_stop_cmd_= fn_toggle_cmd;
+    }
+
+    void bind_timeline_exclude_rect(ExcludeRectQueryFn fn) noexcept {
+        timeline_exclude_query_ = fn;
+    }
+
     void bind_temp_loop_query(TempLoopQueryFn fn) noexcept {
         temp_loop_query_ = fn;
     }
+
+    void on_play_mgr_start(void* mgr) noexcept {
+        if (mgr) active_play_mgr_.store(mgr, std::memory_order_release);
+        if (drag_active_.load(std::memory_order_acquire)) abort_drag();
+        cancel_pending_click();
+        paused_by_scrub_.store(false, std::memory_order_release);
+    }
+
+    void on_play_mgr_stop(void* mgr) noexcept {
+        if (mgr) active_play_mgr_.store(mgr, std::memory_order_release);
+        if (!in_internal_stop_mgr_.load(std::memory_order_acquire)) {
+            if (drag_active_.load(std::memory_order_acquire)) abort_drag();
+            cancel_pending_click();
+            paused_by_scrub_.store(false, std::memory_order_release);
+        }
+    }
+
+    // Safety net called before orig StopMgr(mgr): CSP's StopMgr (0x142EE3C00) returns early when
+    // [mgr + 0x78] == nullptr. If PWTimeLinePlayer is somehow still playing despite [mgr + 0x78] == 0
+    // (e.g. a controller-only start or mid-session desync), stop the player cleanly so the Stop
+    // button/command NEVER silently no-ops!
+    bool recover_desynced_player_on_stop_mgr(void* mgr) noexcept {
+        if (!mgr || is_mgr_playing_seh(mgr)) return false;
+        void* player = active_player_.load(std::memory_order_acquire);
+        if (!player || !is_player_playing_seh(player) || !orig_emit_frame_) return false;
+        int32_t r_start = 0, r_end = 0, r_cur = 0;
+        double r_fps = 24.0;
+        if (!read_playback_range_seh(player, active_tl_.load(std::memory_order_acquire), r_start, r_end, r_cur, r_fps)) {
+            r_cur = 0;
+        }
+        __try {
+            orig_emit_frame_(player, static_cast<double>(r_cur), 1);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        play_stop_desync_fixes_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Exact main canvas viewport rect in client coordinates of the primary canvas HWND,
+    // captured from CanvasViewRenderer::Paint (excludes Timeline, Command Bar, and docked palettes).
+    void note_canvas_viewport_rect(HWND hwnd, int32_t x0, int32_t y0, int32_t x1, int32_t y1) noexcept {
+        if (x1 <= x0 + 64 || y1 <= y0 + 64) return;
+        if (hwnd) {
+            canvas_vp_hwnd_.store(hwnd, std::memory_order_release);
+        }
+        canvas_vp_x0_.store(x0, std::memory_order_relaxed);
+        canvas_vp_y0_.store(y0, std::memory_order_relaxed);
+        canvas_vp_x1_.store(x1, std::memory_order_relaxed);
+        canvas_vp_y1_.store(y1, std::memory_order_relaxed);
+        canvas_vp_valid_.store(true, std::memory_order_release);
+    }
+
+    // Pure unit-testable canvas viewport hit-test in client coordinates.
+    // Prevents PlaybackScrubEngine from ever swallowing clicks on CSP's Timeline Play/Stop button,
+    // Command Bar, Menu Bar, or docked palettes inside CSP's shared main HWND.
+    static bool is_client_point_in_canvas_viewport(
+        POINT       cli_pt,
+        bool        has_vp_rect,
+        const RECT& vp_rc,
+        bool        has_timeline_rect,
+        const RECT& timeline_rc
+    ) noexcept {
+        if (has_timeline_rect &&
+            timeline_rc.right > timeline_rc.left &&
+            timeline_rc.bottom > timeline_rc.top &&
+            PtInRect(&timeline_rc, cli_pt)) {
+            return false;
+        }
+        if (!has_vp_rect || vp_rc.right <= vp_rc.left || vp_rc.bottom <= vp_rc.top) {
+            return false;
+        }
+        return PtInRect(&vp_rc, cli_pt) != FALSE;
+    }
+
+    uint64_t play_stop_desync_fixes() const noexcept { return play_stop_desync_fixes_.load(std::memory_order_relaxed); }
+    uint64_t ui_clicks_passed_through() const noexcept { return ui_clicks_passed_through_.load(std::memory_order_relaxed); }
+    uint64_t mgr_synced_stops() const noexcept { return mgr_synced_stops_.load(std::memory_order_relaxed); }
+    uint64_t cmd_synced_resumes() const noexcept { return cmd_synced_resumes_.load(std::memory_order_relaxed); }
 
     void on_controller_start(void* ctrl, int32_t a2 = 0, int32_t a3 = 0, int32_t a4 = 0) noexcept {
         if (!ctrl) return;
@@ -178,6 +269,25 @@ public:
                                     std::vector<int32_t>& out_stops) const noexcept {
         bool fb = false;
         build_stops_for_scope(kScopeCurrentLayer, kKindCelsOnly, range_start, range_end, fps, out_stops, fb);
+    }
+
+    void on_stock_mode_enter(bool preserve_forced_toggle_hud = true) noexcept {
+        if (drag_active_.load(std::memory_order_acquire)) abort_drag();
+        cancel_pending_click();
+        paused_by_scrub_.store(false, std::memory_order_release);
+        if (!preserve_forced_toggle_hud || !click_hud_force_.load(std::memory_order_acquire)) {
+            const uint64_t prev = click_hud_until_ms_.exchange(0ULL, std::memory_order_acq_rel);
+            click_hud_force_.store(false, std::memory_order_relaxed);
+            if (prev != 0ULL) {
+                if (HWND ch = canvas_hwnd_.load(std::memory_order_acquire); ch && IsWindow(ch)) {
+                    RECT cr{};
+                    if (GetClientRect(ch, &cr) && cr.right > 0 && cr.bottom > 0) {
+                        RECT hrc{ 0, 0, cr.right, (cr.bottom < 96) ? cr.bottom : 96 };
+                        RedrawWindow(ch, &hrc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                    }
+                }
+            }
+        }
     }
 
     void show_brief_hud_message(
@@ -1057,15 +1167,56 @@ private:
         return cfg.playback_scrub_mode;
     }
 
+    bool is_mgr_playing_seh(void* mgr) const noexcept {
+        if (!mgr) return false;
+        __try {
+            // Verified at 0x142492640 (PlayMgr::IsPlaying): cmp qword ptr [rcx+0x78], 0; setne al
+            return (*reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(mgr) + 0x78)) != nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     bool is_point_on_canvas(HWND msg_hwnd, POINT pt, HWND turbo_panel_hwnd) const noexcept {
         if (!msg_hwnd || msg_hwnd == turbo_panel_hwnd) return false;
         if (turbo_panel_hwnd && IsChild(turbo_panel_hwnd, msg_hwnd)) return false;
+
+        // Reject clicks over any floating palette, popup, or modal dialog overlapping the canvas.
+        const HWND pt_hwnd = WindowFromPoint(pt);
+        if (pt_hwnd && pt_hwnd != msg_hwnd && !IsChild(msg_hwnd, pt_hwnd) && !IsChild(pt_hwnd, msg_hwnd)) {
+            return false;
+        }
+
         const HWND ch = canvas_hwnd_.load(std::memory_order_acquire);
-        if (ch && IsWindow(ch)) {
-            const bool hwnd_match = (msg_hwnd == ch) || IsChild(ch, msg_hwnd) || IsChild(msg_hwnd, ch);
-            RECT crc{};
-            const bool in_rect = GetWindowRect(ch, &crc) && PtInRect(&crc, pt);
-            if (!hwnd_match && !in_rect) return false;
+        if (!ch || !IsWindow(ch)) return false;
+        const bool hwnd_match = (msg_hwnd == ch) || IsChild(ch, msg_hwnd) || IsChild(msg_hwnd, ch);
+        if (!hwnd_match) return false;
+
+        // Convert screen point into primary canvas HWND client coords and require it to sit
+        // strictly inside the active CanvasViewRenderer viewport (never on Timeline Play/Stop,
+        // Command Bar, Layer palette, Tool Property, or Menu Bar!).
+        POINT cli_pt = pt;
+        if (!ScreenToClient(ch, &cli_pt)) return false;
+
+        RECT tl_rc{};
+        const bool has_tl = (timeline_exclude_query_ != nullptr) && timeline_exclude_query_(tl_rc);
+
+        bool has_vp = canvas_vp_valid_.load(std::memory_order_acquire);
+        RECT vp_rc{};
+        if (has_vp) {
+            const HWND vp_h = canvas_vp_hwnd_.load(std::memory_order_acquire);
+            if (vp_h && vp_h != ch) {
+                has_vp = false;
+            } else {
+                vp_rc.left   = canvas_vp_x0_.load(std::memory_order_relaxed);
+                vp_rc.top    = canvas_vp_y0_.load(std::memory_order_relaxed);
+                vp_rc.right  = canvas_vp_x1_.load(std::memory_order_relaxed);
+                vp_rc.bottom = canvas_vp_y1_.load(std::memory_order_relaxed);
+            }
+        }
+        if (!is_client_point_in_canvas_viewport(cli_pt, has_vp, vp_rc, has_tl, tl_rc)) {
+            ui_clicks_passed_through_.fetch_add(1, std::memory_order_relaxed);
+            return false;
         }
         return true;
     }
@@ -1088,7 +1239,94 @@ private:
         }
     }
 
+public:
+    // Synchronized playback stop at exact frame: calls CSP's official PlayMgr::Stop (0x142EE3C00)
+    // whenever [PlayMgr + 0x78] != nullptr so PlayMgr clears its active session, restores onion
+    // skin/grid/precache mode, and flips the Timeline Play/Stop button back to "Play" even when
+    // Loop Play (g_loop_play == 1) is enabled! Then pins the playhead to target_frame (protecting
+    // against CSP's "Return to start frame after playback" jumping away from the paused/scrubbed frame).
+    bool stop_playback_at_frame_seh(int32_t target_frame) noexcept {
+        void* mgr    = active_play_mgr_.load(std::memory_order_acquire);
+        void* player = active_player_.load(std::memory_order_acquire);
+        void* tl     = active_tl_.load(std::memory_order_acquire);
+
+        bool used_mgr = false;
+        if (mgr && orig_stop_mgr_ && is_mgr_playing_seh(mgr)) {
+            in_internal_stop_mgr_.store(true, std::memory_order_release);
+            __try {
+                orig_stop_mgr_(mgr);
+                used_mgr = true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                used_mgr = false;
+            }
+            in_internal_stop_mgr_.store(false, std::memory_order_release);
+            if (used_mgr) {
+                mgr_synced_stops_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        // Ensure PWTimeLinePlayer itself is stopped if PlayMgr didn't own it or failed.
+        if (player && is_player_playing_seh(player) && orig_emit_frame_) {
+            __try {
+                orig_emit_frame_(player, static_cast<double>(target_frame), 1);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return true;
+        }
+
+        // Pin exact paused/scrubbed frame (overrides StopPlayCmd's optional jump-to-start only when needed).
+        if (used_mgr) {
+            int32_t s_a = 0, e_a = 0, c_a = target_frame;
+            double fps_a = 24.0;
+            const bool have_after = read_playback_range_seh(player, tl, s_a, e_a, c_a, fps_a);
+            if (have_after && c_a == target_frame) {
+                return true;
+            }
+        }
+        if (player && orig_emit_frame_) {
+            __try {
+                orig_emit_frame_(player, static_cast<double>(target_frame), used_mgr ? 0 : 1);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return true;
+        }
+        if (tl && orig_set_frame_) {
+            __try {
+                orig_set_frame_(tl, static_cast<double>(target_frame));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return true;
+        }
+        return used_mgr;
+    }
+
     bool resume_playback_seh() noexcept {
+        void* player = active_player_.load(std::memory_order_acquire);
+        if (player && is_player_playing_seh(player)) return true;
+
+        // If PlayMgr was left with a stale active session while player is stopped, clear it first
+        // so CSP's official Play/Stop command enters StartMgr cleanly on the very first dispatch!
+        void* mgr = active_play_mgr_.load(std::memory_order_acquire);
+        if (mgr && orig_stop_mgr_ && is_mgr_playing_seh(mgr)) {
+            in_internal_stop_mgr_.store(true, std::memory_order_release);
+            __try { orig_stop_mgr_(mgr); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            in_internal_stop_mgr_.store(false, std::memory_order_release);
+            play_stop_desync_fixes_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // Preferred path: invoke CSP's official "animationplaystop" command so StartMgr (0x142EE2BF0)
+        // sets [PlayMgr + 0x78], flips the Play/Stop button to Stop, and keeps Play/Stop 100% synced!
+        if (toggle_play_stop_cmd_) {
+            bool ok = false;
+            __try {
+                ok = toggle_play_stop_cmd_();
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                ok = false;
+            }
+            if (ok) {
+                cmd_synced_resumes_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+
+        // Fallback if command dispatcher is unavailable
         void* ctrl = active_ctrl_.load(std::memory_order_acquire);
         if (!ctrl || !orig_ctrl_start_) return false;
         const int32_t a2 = has_start_args_.load(std::memory_order_acquire) ? last_start_a2_.load(std::memory_order_relaxed) : 0;
@@ -1102,6 +1340,7 @@ private:
         }
     }
 
+private:
     int32_t step_cel_direction(int32_t dir, int32_t r_start, int32_t r_end, int32_t r_cur, double r_fps) const noexcept {
         std::vector<int32_t> stops;
         bool fb = false;
@@ -1140,11 +1379,7 @@ private:
 
         wchar_t msg[128]{};
         auto do_pause_at = [&](int32_t frame, const wchar_t* prefix) {
-            if (player && orig_emit_frame_) {
-                __try { orig_emit_frame_(player, static_cast<double>(frame), 1); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            } else if (tl && orig_set_frame_) {
-                __try { orig_set_frame_(tl, static_cast<double>(frame)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            }
+            stop_playback_at_frame_seh(frame);
             std::swprintf(msg, 128, L"%ls \x2014 Frame %d", prefix, frame + 1);
             show_click_hud(msg, ext);
         };
@@ -1555,7 +1790,7 @@ private:
             emit_target_frame(drag_start_frame_, false);
         } else if (cfg.playback_scrub_on_release == kReleasePause && (drag_was_playing_ || drag_continued_pause_)) {
             if (drag_was_playing_) {
-                emit_target_frame(drag_cur_frame_, true /* stop playback here */);
+                stop_playback_at_frame_seh(drag_cur_frame_);
             }
             paused_by_scrub_.store(true, std::memory_order_release);
         } else if (drag_was_playing_ && drag_player_) {
@@ -1598,11 +1833,16 @@ private:
     PwStrEqFn            fn_pwstr_eq_        = nullptr;
     ClipGetSpeedFn       fn_clip_speed_      = nullptr;
     const void*          cel_param_name_     = nullptr;
-    TimelineEmitFrameFn2 orig_emit_frame_    = nullptr;
-    TimelineSetFrameFn2  orig_set_frame_     = nullptr;
-    TimelineCtrlStartFn  orig_ctrl_start_    = nullptr;
-    TempLoopQueryFn      temp_loop_query_    = nullptr;
+    TimelineEmitFrameFn2 orig_emit_frame_       = nullptr;
+    TimelineSetFrameFn2  orig_set_frame_        = nullptr;
+    TimelineCtrlStartFn  orig_ctrl_start_       = nullptr;
+    PlayMgrStopFn        orig_stop_mgr_         = nullptr;
+    TogglePlayStopCmdFn  toggle_play_stop_cmd_  = nullptr;
+    ExcludeRectQueryFn   timeline_exclude_query_= nullptr;
+    TempLoopQueryFn      temp_loop_query_       = nullptr;
 
+    std::atomic<void*>   active_play_mgr_{nullptr};
+    std::atomic<bool>    in_internal_stop_mgr_{false};
     std::atomic<void*>   active_ctrl_{nullptr};
     std::atomic<int32_t> last_start_a2_{0};
     std::atomic<int32_t> last_start_a3_{0};
@@ -1615,6 +1855,16 @@ private:
     std::atomic<HWND>    canvas_hwnd_{nullptr};
     std::atomic<int64_t> canvas_hwnd_area_{0};
     std::atomic<uint64_t> canvas_hwnd_time_{0};
+    std::atomic<HWND>    canvas_vp_hwnd_{nullptr};
+    std::atomic<int32_t> canvas_vp_x0_{0};
+    std::atomic<int32_t> canvas_vp_y0_{0};
+    std::atomic<int32_t> canvas_vp_x1_{0};
+    std::atomic<int32_t> canvas_vp_y1_{0};
+    std::atomic<bool>    canvas_vp_valid_{false};
+    mutable std::atomic<uint64_t> ui_clicks_passed_through_{0};
+    std::atomic<uint64_t> play_stop_desync_fixes_{0};
+    std::atomic<uint64_t> mgr_synced_stops_{0};
+    std::atomic<uint64_t> cmd_synced_resumes_{0};
 
     enum ClickMode : uint8_t { kClickNone = 0, kClickLmbPlayback = 1, kClickAltResume = 2 };
     std::atomic<bool>    click_pending_{false};
