@@ -8,12 +8,35 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a single reversible ru
 >
 > Built with AI. CSP-Turbo is an independent open-source project and is not affiliated with or endorsed by CELSYS, Inc.
 
-## Requirements
+## System requirements and resource usage
 
-- Windows 10 or Windows 11 (64-bit, x64 CPU with AVX2 support)
-- Clip Studio Paint `5.2.1.0` (Windows x64)
+CSP-Turbo trades extra RAM, burst multi-core CPU, and optional disk space for lower latency. On default settings it uses more system resources than stock Clip Studio Paint.
+
+| Resource | Minimum | Recommended |
+| --- | --- | --- |
+| OS | Windows 10 or Windows 11 (64-bit) | Windows 10 or Windows 11 (64-bit) |
+| Host app | Clip Studio Paint `5.2.1.0` (Windows x64) | Clip Studio Paint `5.2.1.0` (Windows x64) |
+| CPU | x64 CPU with **AVX2** support (Intel 4th-gen Core / 2013 or newer, AMD Excavator / Ryzen or newer), 4 physical cores | 6 to 8+ physical cores with AVX2 |
+| RAM | 8 GB (lower cache limits in `csp_turbo.ini` on large files) | 16 GB for illustration; 32 GB+ for long 4K animations or 3D-heavy canvases |
+| Storage | 50 MB for plugin and logs | SSD with 2 GB+ free for Time-Travel History (`%LOCALAPPDATA%\CSP-Turbo\`) |
+| GPU (optional) | Any GPU supported by Clip Studio Paint | 4 GB+ VRAM when using experimental 3D layer acceleration |
 
 If you update Clip Studio Paint to a newer version that does not have a verified symbol map yet, CSP-Turbo starts in safe stock passthrough mode so Clip Studio Paint opens normally.
+
+### How CSP-Turbo uses more resources than stock Clip Studio Paint
+
+- **RAM (caches and buffer pools):** CSP-Turbo keeps optional caches in memory to avoid recomputing tiles and triggering OS page faults. Default caps are `composite_cache_mb=2048` (up to 2 GB LZ4-compressed per-tile composite cache), `tile_slab_pool_mb=384` (up to 384 MB virtual-memory tile buffer pool), up to 1 GB for the 3D layer tile cache (allocated only when 3D layers are rendered), and `sqlite_cache_kb=65536` (up to 64 MB per open SQLite database). Every 200 ms, CSP-Turbo monitors Clip Studio Paint's live `MemCheck` ceiling, keeps up to 768 MB reserved for Clip Studio Paint's own tile slabs, and trims or pauses its caches automatically before pushing Clip Studio Paint into disk swap thrashing.
+- **CPU (short multi-core bursts):** Stock Clip Studio Paint leaves several compositing and viewport passes single-threaded. CSP-Turbo dispatches work across worker threads (`worker_threads=4`, `parallel_for_threads=12` capped to physical cores). Frames finish sooner, but peak CPU load, fan speed, and laptop battery draw can be higher during continuous panning, zooming, or timeline scrubbing.
+- **Disk (Time-Travel History):** With Time-Travel Backup enabled, a low-priority background thread writes deduplicated tile journals and rolling checkpoints under `%LOCALAPPDATA%\CSP-Turbo\history\` up to `history_budget_mb=2048` (2 GB default, pruned after 14 days or when full).
+- **GPU VRAM (3D layers only):** 2D compositing runs on the CPU. Experimental 3D macro-tile FBO batching allocates larger offscreen OpenGL targets (up to `macro_tile_3d_max_dim=4096`) only while rendering 3D layers.
+
+### Tuning for 8 GB RAM or battery-powered laptops
+
+To run closer to stock Clip Studio Paint's footprint, edit `%LOCALAPPDATA%\CSP-Turbo\csp_turbo.ini` (reloads live without restarting):
+
+- Lower `composite_cache_mb` to `256` or `512` and `tile_slab_pool_mb` to `128`.
+- Lower `parallel_for_threads` to `4` (or half your physical cores) to reduce fan noise and battery draw.
+- Disable **Time-Travel Backup** or **3D layer acceleration** in **Window -> CSP Turbo** if you want zero background disk writes or extra GPU memory usage.
 
 ## Installation
 
@@ -69,6 +92,69 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 
 - **Actions+:** Visual block editor and two-way text scripting engine with live Clip Studio Paint step recording, `if` / `elif` / `else` conditions, compound boolean combiners, loops, tiered layer search, key-state lifecycle triggers (tap, hold, long hold, release, double-tap), and native **File -> Shortcut Settings...** integration. See [Actions+ script reference](docs/TURBO_ACTIONS_SCRIPT_REFERENCE.md).
 - **Invisible 1-second Time-Travel backup and crash recovery:** Captures micro-budgeted (`<= 2 ms`) tile snapshots as soon as 1 second after pen lift and compacts checkpoints on a low-priority background thread with zero wait cursors or input stalls. Includes atomic `Ctrl+S` save protection, non-destructive recovery into a separate `.clip` copy, and optional suppression of Clip Studio Paint's 15-minute auto-recovery freeze.
+
+## Performance metrics
+
+### 1. Layer compositing and blending
+
+**Measured kernel speedup (4K, 10 layers):** `8.9x` to `31.9x` faster across blended, masked, and Light Table passes on 6 threads (`1.9x` to `15.4x` single-threaded). Plain unmasked full-opacity copies stay at `1.0x` because they are already memory-bandwidth bound.
+
+- Replaces Clip Studio Paint's scalar per-pixel integer division loops with bit-exact AVX2 SIMD kernels and precomputed L2 lookup tables, dispatched in parallel strips across CPU cores.
+
+| Compositing workload (10 layers, 3840x2160) | Stock scalar ref | AVX2 1 thread | AVX2 6 threads | 6-thread speedup |
+| --- | --- | --- | --- | --- |
+| Normal 100% (opaque canvas) | 103.3 ms | 16.4 ms (6.3x) | 7.4 ms | 13.9x |
+| Normal masked 70% | 202.5 ms | 29.7 ms (6.8x) | 9.1 ms | 22.3x |
+| Multiply 70% | 332.6 ms | 51.5 ms (6.5x) | 20.9 ms | 15.9x |
+| Screen 70% | 412.2 ms | 34.0 ms (12.1x) | 12.9 ms | 31.9x |
+| LightTable RGB Layer Color 50% | 581.8 ms | 102.6 ms (5.7x) | 25.8 ms | 22.6x |
+| LightTable Grayscale Cel 50% | 281.0 ms | 36.8 ms (7.6x) | 14.3 ms | 19.7x |
+| Normal Alpha-Only (mask) | 69.0 ms | 4.5 ms (15.4x) | 2.2 ms | 31.1x |
+| Copy Mode30 Masked 70% | 356.7 ms | 191.0 ms (1.9x) | 40.1 ms | 8.9x |
+| Copy Mode30 Full 100% | 12.1 ms | 13.9 ms (0.9x) | 12.5 ms | 1.0x (memory-bound) |
+
+### 2. Zoomed-out viewport and canvas navigation
+
+**Measured kernel speedup (4K, 10 layers):** `11.4x` to `43.9x` faster on zoomed-out downsampling passes on 6 threads (`3.9x` to `13.5x` single-threaded).
+
+| Viewport downsample workload (10 layers, 3840x2160) | Stock scalar ref | AVX2 1 thread | AVX2 6 threads | 6-thread speedup |
+| --- | --- | --- | --- | --- |
+| Zoom-out 50% (2x2) Normal | 202.4 ms | 15.0 ms (13.5x) | 4.6 ms | 43.9x |
+| Zoom-out 25% (4x4) Normal | 103.0 ms | 26.7 ms (3.9x) | 9.0 ms | 11.4x |
+
+- Multi-core AVX2 viewport clear, fill, copy, nearest/bilinear/area-box resampling, and batched screen blits cut per-frame CPU overhead while panning, zooming, and rotating.
+- Sparse-tile skipping avoids blending empty canvas regions.
+
+### 3. Animation playback, scrubbing, and localized edits
+
+**Improvement:** Reuses untouched 256x256 tiles across animation frames and brush edits instead of re-compositing the entire layer stack every frame.
+
+- **Per-tile LZ4 composite cache:** Caches composited 256x256 tiles in RAM (up to 2 GB default, automatically trimmed under memory pressure) so looped playback, timeline scrubbing, and localized strokes re-render only modified tiles.
+- **Playback pacing:** VSync-aligned presentation and 1 ms timer resolution active during playback reduce frame-pacing jitter and tearing.
+- **3D layers (experimental):** OpenGL state shadowing, batched macro-tile FBO rendering, AVX2 readback un-premultiply, and a 3D tile cache (up to 1 GB) skip redundant 3D passes while scrubbing.
+
+### 4. Disk swap, file I/O, and background backups
+
+**Improvement:** Up to `80x` fewer swap file syscalls per 1.25 MB slab and `<= 2 ms` UI-thread backup slices instead of multi-second auto-recovery freezes.
+
+- **Contiguous swap I/O coalescing (`SWP_0`):** Merges contiguous 16 KB tile slots inside each 1.25 MB swap slab into a single `ReadFile` or `WriteFile` call under Clip Studio Paint's global swap lock (collapsing up to 80 separate syscalls into 1).
+- **Memory-pressure protection:** Samples Clip Studio Paint's `MemCheck` threshold every 200 ms and trims CSP-Turbo caches first so Clip Studio Paint avoids swap-file thrashing.
+- **Faster `.clip` loading and saving:** Uses fast zero-alloc RFC 1951 inflate, AVX2 Adler-32 checksums, sequential file-read hints, SQLite page caching and WAL tuning, and faster undo/swap compression.
+- **Invisible 1-second backups:** Replaces Clip Studio Paint's blocking 15-minute full-file auto-recovery save with `<= 2 ms` UI-thread tile capture ~1 second after pen lift plus low-priority background SQLite WAL writes.
+
+### 5. UI responsiveness (copy, paste, undo, and palette dragging)
+
+**Improvement:** Cuts Win32 invalidation storms, redundant UI rebuilds, and repeated database lookups that cause hitches during copy, paste, undo, and window dragging.
+
+- Coalesces burst `InvalidateRect` calls, tooltip floods, and cascading Tool Property panel rebuilds.
+- Caches repeated GDI text rendering and measurement, monitor DPI queries, `RTDynamicCast` lookups, and SQLite preference and schema checks.
+- Isolates Timeline UI drawing from canvas dirty flags and bounds background work so active brush strokes and Timeline panning do not stall.
+
+### Benchmark methodology and real-world note
+
+- All millisecond numbers above come from a single run of `.\cpp\csp_turbo\build\csp_turbo_tests.exe` on an 8-core, 16-thread Windows x64 desktop CPU (6 worker threads). Both sides compile with MSVC `/O2`; the reference side runs Clip Studio Paint's scalar formulas (`kernels_ref.obj`), and the CSP-Turbo side runs `/O2 /arch:AVX2` (`kernels_avx2.obj`). Every blend kernel passes 0-ULP bit-exact verification across all 65,536 `(src_alpha, dst_alpha)` pairs before timing (~82.9 million pixel blends per case).
+- Run `.\cpp\csp_turbo\build\csp_turbo_tests.exe` after building from source to measure these kernels on your own CPU.
+- **Real-world frame speedups are smaller than isolated kernel numbers.** Live Clip Studio Paint sessions also spend time in brush dab generation, GDI presentation, Windows DWM composition, tablet input dispatch, and UI updates. Formal end-to-end A/B frame benchmarks across diverse canvases and hardware have not yet been published.
 
 ## Default keyboard shortcuts
 
