@@ -6,7 +6,7 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a single reversible ru
 
 > **Early public release:** CSP-Turbo has not been fully tested across all hardware, tablet drivers, or workflows and may be unstable. Some features (especially those marked **experimental** in **Window -> CSP Turbo**) may be buggy or behave unexpectedly. Keep regular backups of important `.clip` files, toggle Turbo off anytime with `Ctrl+Alt+Home`, and please file bug reports on the **Issues** tab.
 >
-> Built with AI. CSP-Turbo is an independent open-source project and is not affiliated with or endorsed by CELSYS, Inc.
+> Built with AI, co-authored with Claude and Gemini. CSP-Turbo is an independent open-source project and is not affiliated with or endorsed by CELSYS, Inc.
 
 ## System requirements and resource usage
 
