@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -153,27 +155,35 @@ public:
         orig_notify_children_ = orig_notify_children;
     }
 
+    static inline std::unique_ptr<BatchState>& tls_slot() noexcept {
+        static thread_local std::unique_ptr<BatchState> s_tls_ptr;
+        return s_tls_ptr;
+    }
+
     static inline BatchState& tls() noexcept {
-        static thread_local BatchState s_tls{};
-        return s_tls;
+        auto& p = tls_slot();
+        if (!p) p.reset(new BatchState());
+        return *p;
     }
 
     static inline bool is_deferring_whole_doc() noexcept {
-        const BatchState& st = tls();
-        return st.paste_depth > 0 || st.flushing_layer_added;
+        const auto& p = tls_slot();
+        if (!p) return false;
+        return p->paste_depth > 0 || p->flushing_layer_added;
     }
 
     static inline bool is_in_paste_batch() noexcept {
-        return tls().paste_depth > 0;
+        const auto& p = tls_slot();
+        return p && p->paste_depth > 0;
     }
 
     void note_swap_zlib_tile(uint32_t raw_bytes, uint32_t comp_bytes) noexcept {
         telemetry_.swap_fast_zlib_calls.fetch_add(1, std::memory_order_relaxed);
         telemetry_.swap_fast_zlib_bytes_in.fetch_add(raw_bytes, std::memory_order_relaxed);
         telemetry_.swap_fast_zlib_bytes_out.fetch_add(comp_bytes, std::memory_order_relaxed);
-        BatchState& st = tls();
-        if (st.paste_depth > 0) {
-            ++st.swap_tiles_in_batch;
+        const auto& p = tls_slot();
+        if (p && p->paste_depth > 0) {
+            ++p->swap_tiles_in_batch;
         }
     }
 

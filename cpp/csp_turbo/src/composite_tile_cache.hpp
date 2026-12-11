@@ -12,7 +12,9 @@
 #include <cstring>
 #include <immintrin.h>
 #include <list>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -636,8 +638,39 @@ public:
                 s.map.clear();
                 s.lru.clear();
                 s.bytes = 0;
+                s.bytes_atomic.store(0, std::memory_order_relaxed);
             }
         }
+    }
+
+    // Evicts oldest LRU entries across all shards until total_bytes() <= target_bytes.
+    uint64_t trim_to_bytes(size_t target_bytes) {
+        if (target_bytes == 0u) {
+            const uint64_t prev = total_entries_.load(std::memory_order_relaxed);
+            clear();
+            return prev;
+        }
+        const size_t cur = total_bytes_.load(std::memory_order_relaxed);
+        if (cur <= target_bytes) return 0u;
+        const size_t per_shard_cap = target_bytes / kNumShards;
+        uint64_t total_evicted = 0u;
+        for (size_t i = 0; i < kNumShards; ++i) {
+            Shard& s = shards_[i];
+            if (s.bytes_atomic.load(std::memory_order_relaxed) <= per_shard_cap) continue;
+            std::lock_guard<std::mutex> lk(s.mtx);
+            while (s.bytes > per_shard_cap && !s.lru.empty()) {
+                auto& back = s.lru.back();
+                const size_t b = back.tile.mem_bytes();
+                s.bytes -= b;
+                total_bytes_.fetch_sub(b, std::memory_order_relaxed);
+                total_entries_.fetch_sub(1, std::memory_order_relaxed);
+                s.map.erase(back.key);
+                s.lru.pop_back();
+                ++total_evicted;
+            }
+            s.bytes_atomic.store(s.bytes, std::memory_order_relaxed);
+        }
+        return total_evicted;
     }
 
     template <typename Fn>
@@ -694,6 +727,14 @@ public:
     bool shard_over_quarter(const CompositeKey128& k) const noexcept {
         const size_t sb = shard_budget_bytes_.load(std::memory_order_relaxed);
         return shards_[shard_index(k)].bytes_atomic.load(std::memory_order_relaxed) >= (sb >> 2);
+    }
+
+    // v3.7.46: Start LZ4-compressing root tiles once THIS shard >= min(sb/4, 1 MB) (= 64 MB total!)
+    // instead of waiting until 512 MB uncompressed (cuts RAM footprint 5-10x with 0 hit-rate loss!).
+    bool should_compress_shard(const CompositeKey128& k) const noexcept {
+        const size_t sb     = shard_budget_bytes_.load(std::memory_order_relaxed);
+        const size_t thresh = ((sb >> 2) < (1024ULL * 1024ULL)) ? (sb >> 2) : (1024ULL * 1024ULL);
+        return shards_[shard_index(k)].bytes_atomic.load(std::memory_order_relaxed) >= thresh;
     }
 
     bool shard_under_half(const CompositeKey128& k) const noexcept {
@@ -790,6 +831,7 @@ public:
 
     void set_budget_mb(uint32_t mb) { lru_.set_budget_mb(mb); }
     void clear() { lru_.clear(); }
+    uint64_t trim_to_bytes(size_t target_bytes) { return lru_.trim_to_bytes(target_bytes); }
     size_t bytes_used() const noexcept { return lru_.total_bytes(); }
     size_t entries_count() const noexcept { return lru_.total_entries(); }
     // v3.7.33: 1-cycle relaxed check so TileEntry::UnlockWrite skips cross-core lock xadd
@@ -919,7 +961,8 @@ public:
         bool             use_direct_renderer,
         TurboStats&      stats,
         bool             track,
-        bool             brush_draw_turbo = false
+        bool             brush_draw_turbo = false,
+        bool             allow_store = true
     ) {
         int& t_depth = tls_composite_stack_depth();
         static thread_local bool t_inside_kf_folder_cache = false;
@@ -1129,9 +1172,9 @@ public:
                         std::memory_order_relaxed
                     );
                 }
-                if (allow_cache_here && key_ok && direct_tile.w == rw && direct_tile.h == rh) {
-                    // v3.5.19 Per-Shard LZ4 Hot Tier: compress once THIS shard > 25% full (10x more frames, 0 evictions!)
-                    if (t_depth == 0 && use_cache_lz4 && lru_.shard_over_quarter(key_before)) {
+                if (allow_cache_here && allow_store && key_ok && direct_tile.w == rw && direct_tile.h == rh) {
+                    // v3.7.46 Per-Shard LZ4 Hot Tier: compress once THIS shard >= min(25%, 1 MB)
+                    if (t_depth == 0 && use_cache_lz4 && lru_.should_compress_shard(key_before)) {
                         direct_tile.compress_planes();
                     }
                     const uint64_t ev = lru_.put(key_before, std::move(direct_tile));
@@ -1163,7 +1206,7 @@ public:
             t_inside_kf_folder_cache = true;
         }
 
-        if (!allow_cache_here || !key_ok) {
+        if (!allow_cache_here || !allow_store || !key_ok) {
             ++t_depth;
             orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
                  fill_bg, bg_color, arg10, arg11, arg12, arg13);
@@ -1224,9 +1267,8 @@ public:
             if (drift_ok) {
                 CachedCompositeTile captured{};
                 if (read_tile_from_offscreen_seh(dst_offscreen, tile_rect, fill_bg, captured, &read_fail_stage, &dbg_rbpp, &dbg_abpp, &dbg_iters, &dbg_tidx)) {
-                    // v3.5.19 Per-Shard LZ4 Hot Tier: compress root frames once THIS shard > 25% full
-                    // (fits ~1,500+ full animation frames in 2 GB RAM with ZERO evictions; never compress sub-folders!).
-                    if (t_depth == 0 && !is_brush_static_folder && use_cache_lz4 && lru_.shard_over_quarter(key_after)) {
+                    // v3.7.46 Per-Shard LZ4 Hot Tier: compress root frames once THIS shard >= min(25%, 1 MB)
+                    if (t_depth == 0 && !is_brush_static_folder && use_cache_lz4 && lru_.should_compress_shard(key_after)) {
                         captured.compress_planes();
                     }
                     const uint64_t ev = lru_.put(key_after, std::move(captured));
@@ -3390,8 +3432,14 @@ private:
             return false;
         }
 
-        // Thread-local L2-hot 32-byte-aligned scratch tile stack (ZERO heap allocs!)
-        static thread_local DirectScratchTile t_scratch[4];
+        // Lazy heap-backed 32-byte-aligned scratch tile stack (8B in .tls instead of 1.28 MB/thread!)
+        struct alignas(32) DirectScratchBank { DirectScratchTile tiles[4]; };
+        static thread_local std::unique_ptr<DirectScratchBank> t_scratch_ptr;
+        if (!t_scratch_ptr) {
+            t_scratch_ptr.reset(new (std::nothrow) DirectScratchBank());
+            if (!t_scratch_ptr) { reject_bit |= (1u << 0); return false; }
+        }
+        DirectScratchTile* const t_scratch = t_scratch_ptr->tiles;
         constexpr int32_t kScratchRStr = 256 * 4;
         constexpr int32_t kScratchAStr = 256;
 

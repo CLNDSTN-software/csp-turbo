@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstring>
 #include <intrin.h>
+#include <memory>
+#include <new>
 
 namespace csp_turbo {
 
@@ -55,7 +57,12 @@ inline uint32_t lz4_compress_block(
     static constexpr uint32_t kMfLimit  = 12u;
     static constexpr uint32_t kLastLit  = 5u;
 
-    thread_local uint32_t hash_table[kHashSize];
+    static thread_local std::unique_ptr<uint32_t[]> hash_table_ptr;
+    if (!hash_table_ptr) {
+        hash_table_ptr.reset(new (std::nothrow) uint32_t[kHashSize]{});
+        if (!hash_table_ptr) return 0;
+    }
+    uint32_t* const hash_table = hash_table_ptr.get();
     // Reset hash table with a rolling epoch or zero? Actually for <= 1.25 MB tiles,
     // we can store exact offset + validate match bytes directly (no stale match can pass memcmp!),
     // as long as we check ref < ip and ip - ref <= 65535 and ref >= src!

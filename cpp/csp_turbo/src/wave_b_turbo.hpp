@@ -11,7 +11,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -795,7 +797,12 @@ public:
             TlsCurveSlot slots[4]{};
             uint32_t     next_evict = 0;
         };
-        static thread_local TlsCache tl{};
+        static thread_local std::unique_ptr<TlsCache> tl_ptr;
+        if (!tl_ptr) {
+            tl_ptr.reset(new (std::nothrow) TlsCache());
+            if (!tl_ptr) return orig_fn(curve, x);
+        }
+        TlsCache& tl = *tl_ptr;
 
         TlsCurveSlot* slot = nullptr;
         for (int i = 0; i < 4; ++i) {

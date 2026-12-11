@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <memory>
 #include <new>
 
 #define WIN32_LEAN_AND_MEAN
@@ -178,7 +179,15 @@ public:
             int32_t  len       = 0;
         };
         static constexpr size_t kSlots = 64;
-        thread_local Slot slots[kSlots]{};
+        static thread_local std::unique_ptr<Slot[]> slots_ptr;
+        if (!slots_ptr) {
+            slots_ptr.reset(new (std::nothrow) Slot[kSlots]{});
+            if (!slots_ptr) {
+                orig(conn, table_name, col_name);
+                return;
+            }
+        }
+        Slot* const slots = slots_ptr.get();
         thread_local size_t next_evict = 0;
 
         if (count > 0) {

@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import re
 import shutil
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -140,6 +141,8 @@ def main() -> None:
         ("Bilinear4_Helper", 0x34D0150, "kPrologueBilinear4Helper"),
         ("TileEntry::UnlockWrite", 0x34D1780, "kPrologueTileUnlockWrite"),
         ("TileSlabBlock::LockSlot", 0x34EBCD0, "kPrologueTileSlabLockSlot"),
+        ("TileSlab::SwapIn", 0x34EBEC0, "kPrologueTileSlabSwapIn"),
+        ("TileSlab::SwapOut", 0x34EC180, "kPrologueTileSlabSwapOut"),
         ("PWOffscreen::LockTile", 0x3455C90, "kProloguePWOffLockTile"),
         ("PWTimeLineTrack::GetEffectiveLabelColor", 0x3797520, "kPrologueTlTrackEffColor"),
         ("PWTimeLine::FindTrackByLayer", 0x37B5430, "kPrologueTlFindTrackByLayer"),
@@ -248,6 +251,21 @@ def main() -> None:
     bad_imports = [d for d in imported_dlls if not d.startswith(allowed_prefixes)]
     assert not bad_imports, f"Unexpected non-OS DLL imports in {dll_file.name}: {bad_imports}"
     print(f"[PASS] {dll_file.name} imports only built-in Windows OS DLLs ({len(imported_dlls)} DLLs, {dll_file.stat().st_size / (1024*1024):.2f} MB)")
+
+    # Verify static PE TLS template size stays compact (<= 16 KB) so per-thread OS allocation
+    # never inflates host PrivateUsage and triggers premature SWP_0 slab eviction.
+    tls_rva, tls_dir_sz = dll_pe.data_dirs[9] if len(dll_pe.data_dirs) > 9 else (0, 0)
+    tls_total = 0
+    if tls_rva and tls_dir_sz >= 36:
+        tls_off = dll_pe.rva_to_off(tls_rva)
+        assert tls_off is not None, f"Invalid TLS directory RVA 0x{tls_rva:X}"
+        start_va, end_va, _addr_idx, _addr_cb, zero_fill = struct.unpack_from("<QQQQI", dll_pe.data, tls_off)
+        tls_total = max(0, end_va - start_va) + zero_fill
+    assert tls_total <= 16384, (
+        f"Static PE TLS template bloat in {dll_file.name}: {tls_total} B (> 16384 B limit)! "
+        f"Move large thread_local buffers to lazy std::unique_ptr."
+    )
+    print(f"[PASS] {dll_file.name} static PE TLS template = {tls_total} B (<= 16384 B budget)")
 
     smoke_dir = None
     smoke_path = str(dll_file)

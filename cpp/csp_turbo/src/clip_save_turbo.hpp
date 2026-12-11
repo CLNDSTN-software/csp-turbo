@@ -28,6 +28,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <cstring>
 #include <vector>
 
@@ -449,7 +451,12 @@ private:
 
     CspZStream* get_tls_stream(int32_t level) noexcept {
         if (level < 0 || level > 9) return nullptr;
-        static thread_local TlsDeflateBank t_bank;
+        static thread_local std::unique_ptr<TlsDeflateBank> t_bank_ptr;
+        if (!t_bank_ptr) {
+            t_bank_ptr.reset(new (std::nothrow) TlsDeflateBank());
+            if (!t_bank_ptr) return nullptr;
+        }
+        TlsDeflateBank& t_bank = *t_bank_ptr;
         t_bank.fn_end = fn_end_;
         if (!t_bank.inited[level]) {
             std::memset(&t_bank.streams[level], 0, sizeof(CspZStream));

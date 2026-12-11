@@ -34,6 +34,7 @@
 #include "guide_layer_cache.hpp"
 #include "stylus_input_turbo.hpp"
 #include "hot_reload.hpp"
+#include "swap_memory_turbo.hpp"
 #include <cmath>
 
 #include <chrono>
@@ -4793,8 +4794,8 @@ static int run_symbol_table_tests() {
         CspSymbolTable emb;
         const char* sha521 = "7bc7853a7d059cf523db43dafbf533db8b2c8904f79eec1a4096093a3552dab7";
         const bool ok_emb = emb.load_embedded_map_for_test(sha521) &&
-                            emb.hook_count() == 138 &&
-                            emb.helper_count() >= 151 &&
+                            emb.hook_count() == 140 &&
+                            emb.helper_count() >= 153 &&
                             emb.struct_count() >= 19 &&
                             emb.helper_rva("PWView::ConvertToWindow") == 0x19F5010ULL;
         CspSymbolTable emb_bad;
@@ -4805,7 +4806,7 @@ static int run_symbol_table_tests() {
                         ok_emb ? 1 : 0, emb.hook_count(), emb.helper_count(), emb.struct_count(), bad_rejected ? 1 : 0);
             ++fails;
         } else {
-            std::printf("  [PASS] CspSymbolTable embedded symbol map (138 hooks, %zu helpers, %zu structs, SHA mismatch rejected)\n",
+            std::printf("  [PASS] CspSymbolTable embedded symbol map (140 hooks, %zu helpers, %zu structs, SHA mismatch rejected)\n",
                         emb.helper_count(), emb.struct_count());
         }
     }
@@ -10343,6 +10344,334 @@ static int run_redo_recovery_undo_tree_tests() {
     return fails;
 }
 
+static int run_swap_memory_and_coalesce_tests() {
+    std::printf("\n=== Swap Memory Pressure, Cache Trim & Coalesced SWP_0 I/O Tests ===\n");
+    int fails = 0;
+
+    // 1. compute_memory_budgets across live pressure, healthy, tapered, hard-headroom & fallback states
+    {
+        constexpr uint64_t kMB = 1024ULL * 1024ULL;
+        const uint64_t mem_limit = 10117575475ULL; // exact 25% VramLimitPercent on 47.11 GiB RAM
+
+        // 1a. Live over-limit thrash scenario: PrivateUsage 10.652 GB > 10.118 GB with 898 MB comp + 224 MB slab
+        const auto b_over = compute_memory_budgets(
+            mem_limit, 10652000000ULL, 898ULL * kMB, 224ULL * kMB, 2048u, 384u);
+        if (!b_over.under_pressure || !b_over.pause_slab_pool || !b_over.pause_comp_cache ||
+            b_over.eff_comp_cache_bytes != 0ULL || b_over.eff_slab_pool_bytes != 0ULL) {
+            std::printf("  [FAIL] Over-limit budget mismatch: press=%d ps=%d pc=%d comp=%llu slab=%llu\n",
+                        int(b_over.under_pressure), int(b_over.pause_slab_pool), int(b_over.pause_comp_cache),
+                        static_cast<unsigned long long>(b_over.eff_comp_cache_bytes),
+                        static_cast<unsigned long long>(b_over.eff_slab_pool_bytes));
+            ++fails;
+        }
+
+        // 1b. Healthy headroom scenario: PrivateUsage 6.5 GB (plenty of room below 10.118 GB)
+        const auto b_ok = compute_memory_budgets(
+            mem_limit, 6500ULL * kMB, 90ULL * kMB, 200ULL * kMB, 2048u, 384u);
+        if (b_ok.under_pressure || b_ok.pause_slab_pool || b_ok.pause_comp_cache ||
+            b_ok.eff_slab_pool_bytes != 384ULL * kMB || b_ok.eff_comp_cache_bytes < 1024ULL * kMB) {
+            std::printf("  [FAIL] Healthy budget mismatch: press=%d ps=%d pc=%d comp=%llu slab=%llu\n",
+                        int(b_ok.under_pressure), int(b_ok.pause_slab_pool), int(b_ok.pause_comp_cache),
+                        static_cast<unsigned long long>(b_ok.eff_comp_cache_bytes),
+                        static_cast<unsigned long long>(b_ok.eff_slab_pool_bytes));
+            ++fails;
+        }
+
+        // 1c. Tapered mid-pressure scenario: gracefully shrinks budgets without pausing
+        const auto b_mid = compute_memory_budgets(
+            mem_limit, 8600ULL * kMB, 256ULL * kMB, 128ULL * kMB, 2048u, 384u);
+        if (b_mid.under_pressure || b_mid.pause_slab_pool || b_mid.pause_comp_cache ||
+            b_mid.eff_slab_pool_bytes >= 384ULL * kMB || b_mid.eff_slab_pool_bytes == 0ULL ||
+            b_mid.eff_comp_cache_bytes >= 2048ULL * kMB || b_mid.eff_comp_cache_bytes == 0ULL) {
+            std::printf("  [FAIL] Tapered budget mismatch: press=%d ps=%d pc=%d comp=%llu slab=%llu\n",
+                        int(b_mid.under_pressure), int(b_mid.pause_slab_pool), int(b_mid.pause_comp_cache),
+                        static_cast<unsigned long long>(b_mid.eff_comp_cache_bytes),
+                        static_cast<unsigned long long>(b_mid.eff_slab_pool_bytes));
+            ++fails;
+        }
+
+        // 1d. Hard headroom (<256 MB) pauses new stores while retaining dynamic trim targets
+        const auto b_hard = compute_memory_budgets(
+            mem_limit, mem_limit - 180ULL * kMB, 1024ULL * kMB, 256ULL * kMB, 2048u, 384u);
+        if (!b_hard.under_pressure || !b_hard.pause_slab_pool || !b_hard.pause_comp_cache ||
+            b_hard.eff_comp_cache_bytes == 0ULL || b_hard.eff_slab_pool_bytes == 0ULL) {
+            std::printf("  [FAIL] Hard-headroom budget mismatch: press=%d ps=%d pc=%d comp=%llu slab=%llu\n",
+                        int(b_hard.under_pressure), int(b_hard.pause_slab_pool), int(b_hard.pause_comp_cache),
+                        static_cast<unsigned long long>(b_hard.eff_comp_cache_bytes),
+                        static_cast<unsigned long long>(b_hard.eff_slab_pool_bytes));
+            ++fails;
+        }
+
+        // 1e. Unknown mem_limit fallback honors configured MB directly
+        const auto b_unk = compute_memory_budgets(0ULL, 5000ULL * kMB, 0ULL, 0ULL, 1024u, 256u);
+        if (b_unk.under_pressure || b_unk.pause_slab_pool || b_unk.pause_comp_cache ||
+            b_unk.eff_comp_cache_bytes != 1024ULL * kMB || b_unk.eff_slab_pool_bytes != 256ULL * kMB) {
+            std::printf("  [FAIL] Fallback mem_limit=0 budget mismatch!\n");
+            ++fails;
+        }
+    }
+
+    // 2. ShardedCompositeLRU::trim_to_bytes and early 64 MB LZ4 compression trigger
+    {
+        ShardedCompositeLRU lru;
+        lru.set_budget_mb(2048u); // 32 MB per shard; old threshold was 8 MB/shard (512 MB total)
+
+        // Populate 128 tiles across all 64 shards (2 per shard, 64 KB each = ~8 MB total)
+        for (uint64_t i = 0; i < 128; ++i) {
+            CompositeKey128 k{ i, (i & 63ULL) ^ ((i >> 6) * 0x9E3779B97F4A7C15ULL) };
+            // Place explicitly into shard (i & 63) by setting h2=0 and h1 = (i & 63) | ((i >> 6) << 8)
+            k.h1 = (i & 63ULL) | ((i >> 6) << 8);
+            k.h2 = 0ULL;
+            CachedCompositeTile t{};
+            t.w = 128;
+            t.h = 128;
+            t.rgb.assign(65536u, static_cast<uint8_t>(i));
+            lru.put(k, std::move(t));
+        }
+
+        const size_t full_bytes = lru.total_bytes();
+        const size_t full_entries = lru.total_entries();
+        if (full_entries != 128u || full_bytes < 128u * 65536u) {
+            std::printf("  [FAIL] ShardedCompositeLRU populate failed: entries=%zu bytes=%zu\n", full_entries, full_bytes);
+            ++fails;
+        }
+
+        const size_t half_target = 64u * 65536u + 64u * 1024u;
+        const uint64_t evicted_half = lru.trim_to_bytes(half_target);
+        if (evicted_half == 0u || lru.total_bytes() > half_target || lru.total_entries() == 0u) {
+            std::printf("  [FAIL] ShardedCompositeLRU trim_to_bytes(half) failed: ev=%llu entries=%zu bytes=%zu target=%zu\n",
+                        static_cast<unsigned long long>(evicted_half), lru.total_entries(), lru.total_bytes(), half_target);
+            ++fails;
+        }
+
+        const uint64_t evicted_zero = lru.trim_to_bytes(0u);
+        if (evicted_zero == 0u || lru.total_bytes() != 0u || lru.total_entries() != 0u) {
+            std::printf("  [FAIL] ShardedCompositeLRU trim_to_bytes(0) failed: ev=%llu entries=%zu bytes=%zu\n",
+                        static_cast<unsigned long long>(evicted_zero), lru.total_entries(), lru.total_bytes());
+            ++fails;
+        }
+
+        // Verify should_compress_shard triggers at 1 MB/shard (64 MB total) even with 2048 MB budget
+        CompositeKey128 k0{ 0ULL, 0ULL };
+        if (lru.should_compress_shard(k0)) {
+            std::printf("  [FAIL] Empty shard unexpectedly triggered should_compress_shard!\n");
+            ++fails;
+        }
+        for (uint64_t j = 0; j < 17; ++j) {
+            CompositeKey128 kj{ j << 8, 0ULL }; // all land in shard 0
+            CachedCompositeTile t{};
+            t.rgb.assign(65536u, static_cast<uint8_t>(j));
+            lru.put(kj, std::move(t));
+        }
+        if (!lru.should_compress_shard(k0) || lru.shard_over_quarter(k0)) {
+            std::printf("  [FAIL] should_compress_shard did not trigger cleanly at 1 MB/shard (should=%d quarter=%d)!\n",
+                        int(lru.should_compress_shard(k0)), int(lru.shard_over_quarter(k0)));
+            ++fails;
+        }
+    }
+
+    // 3. coalesce_slot_runs across full 80-slot slab, sparse word-boundary runs, and empty mask
+    {
+        uint64_t full80[4]{ ~0ULL, 0xFFFFULL, 0ULL, 0ULL };
+        SwapIoRun runs[64]{};
+        const int32_t n_full = coalesce_slot_runs(full80, 80, runs, 64);
+        if (n_full != 1 || runs[0].start_slot != 0 || runs[0].slot_count != 80) {
+            std::printf("  [FAIL] coalesce_slot_runs(full80) expected 1 run [0,80), got %d\n", n_full);
+            ++fails;
+        }
+
+        uint64_t sparse[4]{};
+        const int32_t bits[] = { 0, 1, 2, 10, 62, 63, 64, 65, 79 };
+        for (int32_t b : bits) sparse[b >> 6] |= (1ULL << (b & 63));
+        const int32_t n_sp = coalesce_slot_runs(sparse, 80, runs, 64);
+        const bool sp_ok = (n_sp == 4 &&
+                            runs[0].start_slot == 0  && runs[0].slot_count == 3 &&
+                            runs[1].start_slot == 10 && runs[1].slot_count == 1 &&
+                            runs[2].start_slot == 62 && runs[2].slot_count == 4 &&
+                            runs[3].start_slot == 79 && runs[3].slot_count == 1);
+        if (!sp_ok) {
+            std::printf("  [FAIL] coalesce_slot_runs(sparse word-boundary) mismatch (n=%d)!\n", n_sp);
+            ++fails;
+        }
+
+        uint64_t empty[4]{};
+        if (coalesce_slot_runs(empty, 80, runs, 64) != 0) {
+            std::printf("  [FAIL] coalesce_slot_runs(empty) != 0!\n");
+            ++fails;
+        }
+    }
+
+    // 4. CoalescedSwapIoEngine end-to-end mock TileSlab + BoostSharedPtr + SwapRead/SwapWrite verification
+    {
+        struct MockSwapFile {
+            std::vector<uint8_t> disk;
+            int32_t read_calls  = 0;
+            int32_t write_calls = 0;
+        };
+        struct MockSwapViewInner {
+            MockSwapFile* file;
+            int64_t       base_offset;
+            uint32_t      slab_bytes;
+            uint32_t      pad;
+        };
+        struct MockSwapView {
+            MockSwapFile*      file;
+            MockSwapViewInner* inner;
+        };
+
+        auto mock_read = [](void* view_v, void* dst, int64_t rel_off, uint32_t nbytes) -> int32_t {
+            auto* v = reinterpret_cast<MockSwapView*>(view_v);
+            if (!v || !v->inner || !v->inner->file) return 0;
+            auto* f = v->inner->file;
+            const int64_t abs_off = v->inner->base_offset + rel_off;
+            if (abs_off < 0 || static_cast<size_t>(abs_off) + nbytes > f->disk.size()) return 0;
+            std::memcpy(dst, f->disk.data() + abs_off, nbytes);
+            ++f->read_calls;
+            return 1;
+        };
+        auto mock_write = [](void* view_v, const void* src, int64_t rel_off, uint32_t nbytes) -> int32_t {
+            auto* v = reinterpret_cast<MockSwapView*>(view_v);
+            if (!v || !v->inner || !v->inner->file) return 0;
+            auto* f = v->inner->file;
+            const int64_t abs_off = v->inner->base_offset + rel_off;
+            if (abs_off < 0 || static_cast<size_t>(abs_off) + nbytes > f->disk.size()) return 0;
+            std::memcpy(f->disk.data() + abs_off, src, nbytes);
+            ++f->write_calls;
+            return 1;
+        };
+        auto orig_should_not_run = [](void*, void*) -> int32_t { return -99; };
+
+        struct alignas(8) MockCtrl {
+            void*   vtable = nullptr;
+            long    use_count = 1;
+            long    weak_count = 1;
+        };
+        struct alignas(8) MockTile {
+            uint8_t  pad0[0x18]{};
+            uint8_t  slot_idx = 0;
+            uint8_t  pad1[3]{};
+            uint32_t flags = 0;
+        };
+        struct alignas(8) MockSlab {
+            uint8_t         pad0[0x18]{};
+            int32_t         slot_bytes = 0;
+            int32_t         slot_cap   = 0;
+            uint8_t         pad1[0x08]{};
+            int64_t         file_base  = 0;
+            uint8_t         pad2[0x08]{};
+            uint8_t*        slab_buf   = nullptr;
+            int32_t         buf_sz     = 0;
+            uint8_t         pad3[0x14]{};
+            BoostSharedPtr* vec_beg    = nullptr;
+            BoostSharedPtr* vec_end    = nullptr;
+        };
+
+        CoalescedSwapIoEngine eng;
+        eng.init(nullptr, mock_read, mock_write);
+
+        // 4a. Full 80/80 contiguous active+dirty slab -> 1 single write + 1 single read (80x reduction!)
+        constexpr int32_t kSlotBytes = 256;
+        constexpr int32_t kSlotCap   = 80;
+        constexpr int64_t kFileBase  = 4096;
+        MockSwapFile file{};
+        file.disk.assign(static_cast<size_t>(kFileBase) + kSlotBytes * kSlotCap + 1024u, 0u);
+
+        std::vector<uint8_t> slab_ram(kSlotBytes * kSlotCap, 0u);
+        std::vector<uint8_t> golden(kSlotBytes * kSlotCap, 0u);
+        for (size_t i = 0; i < golden.size(); ++i) {
+            golden[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        }
+        slab_ram = golden;
+
+        std::vector<MockCtrl> ctrls(kSlotCap);
+        std::vector<MockTile> tiles(kSlotCap);
+        std::vector<BoostSharedPtr> weaks(kSlotCap);
+        for (int32_t s = 0; s < kSlotCap; ++s) {
+            tiles[s].slot_idx = static_cast<uint8_t>(s);
+            tiles[s].flags    = 1u | 2u; // dirty + active
+            weaks[s].ptr      = &tiles[s];
+            weaks[s].ctrl     = reinterpret_cast<uint8_t*>(&ctrls[s]);
+        }
+
+        MockSlab slab{};
+        slab.slot_bytes = kSlotBytes;
+        slab.slot_cap   = kSlotCap;
+        slab.file_base  = kFileBase;
+        slab.slab_buf   = slab_ram.data();
+        slab.buf_sz     = kSlotBytes * kSlotCap;
+        slab.vec_beg    = weaks.data();
+        slab.vec_end    = weaks.data() + weaks.size();
+
+        const int32_t out_ok = eng.swap_out(orig_should_not_run, &slab, &file, true);
+        bool flags_after_out = true;
+        bool refs_ok = true;
+        for (int32_t s = 0; s < kSlotCap; ++s) {
+            if ((tiles[s].flags & 1u) != 0u || (tiles[s].flags & 4u) == 0u) flags_after_out = false;
+            if (ctrls[s].use_count != 1) refs_ok = false;
+        }
+
+        std::fill(slab_ram.begin(), slab_ram.end(), static_cast<uint8_t>(0xCCu));
+        const int32_t in_ok = eng.swap_in(orig_should_not_run, &slab, &file, true);
+        bool flags_after_in = true;
+        for (int32_t s = 0; s < kSlotCap; ++s) {
+            if ((tiles[s].flags & 4u) != 0u) flags_after_in = false;
+            if (ctrls[s].use_count != 1) refs_ok = false;
+        }
+        const bool bytes_exact = (slab_ram == golden);
+        if (out_ok != 1 || in_ok != 1 || file.write_calls != 1 || file.read_calls != 1 ||
+            !flags_after_out || !flags_after_in || !refs_ok || !bytes_exact || eng.fallbacks() != 0ULL) {
+            std::printf("  [FAIL] CoalescedSwapIoEngine 80/80 test failed (out=%d in=%d wc=%d rc=%d fo=%d fi=%d ref=%d eq=%d fb=%llu)!\n",
+                        out_ok, in_ok, file.write_calls, file.read_calls,
+                        int(flags_after_out), int(flags_after_in), int(refs_ok), int(bytes_exact),
+                        static_cast<unsigned long long>(eng.fallbacks()));
+            ++fails;
+        }
+
+        // 4b. Sparse slab with expired weak_ptrs (slots 20 & 55 dead) + non-dirty slot 40 -> exact 3 runs on write, 3 runs on read
+        file.write_calls = 0;
+        file.read_calls  = 0;
+        std::fill(file.disk.begin(), file.disk.end(), static_cast<uint8_t>(0x5Au));
+        slab_ram = golden;
+        for (int32_t s = 0; s < kSlotCap; ++s) {
+            ctrls[s].use_count = (s == 20 || s == 55) ? 0 : 1;
+            tiles[s].flags     = (s == 40) ? 2u : (1u | 2u);
+        }
+        const int32_t out_sp = eng.swap_out(orig_should_not_run, &slab, &file, true);
+        // Write runs: [0..19], [21..39], [41..54], [56..79] = 4 runs (instead of 77 individual writes!)
+        std::fill(slab_ram.begin(), slab_ram.end(), static_cast<uint8_t>(0xEEu));
+        // Slot 40 wasn't written (not dirty), mark its disk bytes golden too so we can verify active read
+        std::memcpy(file.disk.data() + kFileBase + 40 * kSlotBytes, golden.data() + 40 * kSlotBytes, kSlotBytes);
+        const int32_t in_sp = eng.swap_in(orig_should_not_run, &slab, &file, true);
+        // Read runs: [0..19], [21..54], [56..79] = 3 runs (instead of 78 individual reads!)
+        bool sparse_bytes_ok = true;
+        for (int32_t s = 0; s < kSlotCap; ++s) {
+            const uint8_t* slot_p = slab_ram.data() + s * kSlotBytes;
+            if (s == 20 || s == 55) {
+                for (int32_t k = 0; k < kSlotBytes; ++k) if (slot_p[k] != 0xEEu) sparse_bytes_ok = false;
+            } else {
+                if (std::memcmp(slot_p, golden.data() + s * kSlotBytes, kSlotBytes) != 0) sparse_bytes_ok = false;
+                if (ctrls[s].use_count != 1 || (tiles[s].flags & 4u) != 0u) sparse_bytes_ok = false;
+            }
+        }
+        if (out_sp != 1 || in_sp != 1 || file.write_calls != 4 || file.read_calls != 3 ||
+            !sparse_bytes_ok || eng.out_orig_ios() != 157ULL || eng.out_coalesced_ios() != 5ULL ||
+            eng.in_orig_ios() != 158ULL || eng.in_coalesced_ios() != 4ULL) {
+            std::printf("  [FAIL] CoalescedSwapIoEngine sparse test failed (wc=%d rc=%d ok=%d out=%llu->%llu in=%llu->%llu)!\n",
+                        file.write_calls, file.read_calls, int(sparse_bytes_ok),
+                        static_cast<unsigned long long>(eng.out_orig_ios()),
+                        static_cast<unsigned long long>(eng.out_coalesced_ios()),
+                        static_cast<unsigned long long>(eng.in_orig_ios()),
+                        static_cast<unsigned long long>(eng.in_coalesced_ios()));
+            ++fails;
+        }
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Memory-Pressure Budget + LRU Trim + Coalesced SWP_0 Slab I/O (80->1 syscalls, ALL BIT-EXACT)\n");
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -10369,6 +10698,7 @@ int main(int argc, char** argv) {
     fails += run_wave_b_audit_tests();
     fails += run_smart_fill_retro_unfill_tests();
     fails += run_redo_recovery_undo_tree_tests();
+    fails += run_swap_memory_and_coalesce_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -426,7 +428,12 @@ inline bool inflate_buffer(
         end -= 4; // reserve trailing 4-byte Adler-32
     }
 
-    static thread_local ThreadLocalTables tbl;
+    static thread_local std::unique_ptr<ThreadLocalTables> tbl_ptr;
+    if (!tbl_ptr) {
+        tbl_ptr.reset(new (std::nothrow) ThreadLocalTables());
+        if (!tbl_ptr) return false;
+    }
+    ThreadLocalTables& tbl = *tbl_ptr;
     BitReader br{ p, end, 0, 0 };
 
     uint8_t* out     = dst;

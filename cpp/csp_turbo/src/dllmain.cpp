@@ -4,6 +4,7 @@
 #include "worker_pool.hpp"
 #include "swap_lz4.hpp"
 #include "swap_fast_zlib.hpp"
+#include "swap_memory_turbo.hpp"
 #include "ux_d2d_cache.hpp"
 #include "sqlite_turbo.hpp"
 #include "hotspot_profiler.hpp"
@@ -674,6 +675,19 @@ static constexpr uint8_t  kPrologueTileSlabLockSlot[15] = {
     0x48, 0x89, 0x6C, 0x24, 0x18,             // mov [rsp+18h], rbp
     0x48, 0x89, 0x7C, 0x24, 0x20              // mov [rsp+20h], rdi
 };
+// v3.7.46 Engine 81: Coalesced Contiguous-Run SWP_0 TileSlab::SwapIn & SwapOut (CSP 5.2.1.0 @ 0x34EBEC0 / 0x34EC180)
+static constexpr uint64_t kRvaTileSlabSwapIn = 0x34EBEC0ULL;
+static constexpr uint8_t  kPrologueTileSlabSwapIn[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+08h], rbx
+    0x48, 0x89, 0x6C, 0x24, 0x10,             // mov [rsp+10h], rbp
+    0x48, 0x89, 0x74, 0x24, 0x18              // mov [rsp+18h], rsi
+};
+static constexpr uint64_t kRvaTileSlabSwapOut = 0x34EC180ULL;
+static constexpr uint8_t  kPrologueTileSlabSwapOut[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+08h], rbx
+    0x48, 0x89, 0x6C, 0x24, 0x10,             // mov [rsp+10h], rbp
+    0x48, 0x89, 0x74, 0x24, 0x18              // mov [rsp+18h], rsi
+};
 // v3.7.47 Engine 49v2: Universal WM_PAINT partial-row slab-zero guard (PWOffscreen::LockTile @ 0x3455C90)
 static constexpr uint64_t kRvaPWOffLockTile = 0x3455C90ULL;
 static constexpr uint8_t  kProloguePWOffLockTile[15] = {
@@ -1059,6 +1073,8 @@ static InlineHookX64       g_3d_readback_begin_hook;
 static InlineHookX64       g_3d_resize_fbo_main_hook;
 static InlineHookX64       g_3d_resize_fbo_simple_hook;
 static InlineHookX64       g_tile_slab_lock_slot_hook;
+static InlineHookX64       g_tile_slab_swap_in_hook;
+static InlineHookX64       g_tile_slab_swap_out_hook;
 static InlineHookX64       g_pwoff_lock_tile_hook;
 static InlineHookX64       g_tl_track_eff_color_hook;
 static InlineHookX64       g_tl_find_track_hook;
@@ -2565,6 +2581,59 @@ static MacroTile3DRenderer::ReadbackMgrBeginFn g_orig_3d_readback_begin = nullpt
 static MacroTile3DRenderer::Resize3DFboFn      g_orig_3d_resize_fbo_main   = nullptr;
 static MacroTile3DRenderer::Resize3DFboFn      g_orig_3d_resize_fbo_simple = nullptr;
 static TileSlabLockSlotFn        g_orig_tile_slab_lock_slot   = nullptr;
+static TileSlabSwapIoFn          g_orig_tile_slab_swap_in     = nullptr;
+static TileSlabSwapIoFn          g_orig_tile_slab_swap_out    = nullptr;
+static CspMemPressureMonitor     g_mem_pressure;
+static CoalescedSwapIoEngine     g_swap_io_coalesce;
+
+static void enforce_mem_pressure(bool force = false) noexcept {
+    if (!g_live_enabled.load(std::memory_order_relaxed)) return;
+    const uint64_t cur_comp = g_comp_cache.bytes_used();
+    const uint64_t cur_slab = g_slab_pool.cached_bytes();
+    MemPressureBudgets b{};
+    if (!g_mem_pressure.maybe_refresh(
+            cur_comp, cur_slab,
+            g_cfg.composite_cache_mb, g_cfg.tile_slab_pool_mb,
+            b, force)) {
+        return;
+    }
+
+    // 1. Dynamically steer VirtualTileSlabPool (E27) — 100% Gen-0 ABI-safe!
+    if (b.pause_slab_pool || cur_slab > b.eff_slab_pool_bytes + (32ULL * 1024ULL * 1024ULL)) {
+        if (cur_slab > 0ULL && g_mem_pressure.try_begin_drain()) {
+            g_slab_pool.drain();
+            g_mem_pressure.note_slab_drain();
+            g_stats.slab_pool_bytes.store(g_slab_pool.cached_bytes(), std::memory_order_relaxed);
+            g_mem_pressure.end_drain();
+        }
+    }
+    const uint32_t eff_slab_mb = static_cast<uint32_t>(
+        (b.eff_slab_pool_bytes >= 32ULL * 1024ULL * 1024ULL)
+            ? (b.eff_slab_pool_bytes / (1024ULL * 1024ULL))
+            : 32ULL
+    );
+    g_slab_pool.set_budget_mb(eff_slab_mb);
+
+    // 2. Dynamically steer CompositeTileCache (E15)
+    if (b.pause_comp_cache || cur_comp > b.eff_comp_cache_bytes + (32ULL * 1024ULL * 1024ULL)) {
+        const size_t target = b.pause_comp_cache ? 0u : static_cast<size_t>(b.eff_comp_cache_bytes);
+        const uint64_t ev = g_comp_cache.trim_to_bytes(target);
+        if (ev > 0ULL) {
+            g_mem_pressure.note_comp_trim();
+            if (g_cfg.enable_stats) {
+                g_stats.comp_cache_evictions.fetch_add(ev, std::memory_order_relaxed);
+                g_stats.comp_cache_bytes.store(g_comp_cache.bytes_used(), std::memory_order_relaxed);
+                g_stats.comp_cache_entries.store(g_comp_cache.entries_count(), std::memory_order_relaxed);
+            }
+        }
+    }
+    const uint32_t eff_comp_mb = static_cast<uint32_t>(
+        (b.eff_comp_cache_bytes >= 64ULL * 1024ULL * 1024ULL)
+            ? (b.eff_comp_cache_bytes / (1024ULL * 1024ULL))
+            : 64ULL
+    );
+    g_comp_cache.set_budget_mb(eff_comp_mb);
+}
 static PWOffLockTileFn           g_orig_pwoff_lock_tile       = nullptr;
 static std::atomic<uint64_t>     g_diag_lt_lt256{0};
 static std::atomic<uint64_t>     g_diag_lt_ge256{0};
@@ -4368,14 +4437,18 @@ static void __fastcall detour_composite_stack(
     }
     if (g_live_enabled.load(std::memory_order_relaxed) &&
         (g_cfg.accel_composite_cache || g_cfg.accel_direct_renderer)) {
+        if (tls_composite_stack_depth() == 0) {
+            enforce_mem_pressure(false);
+        }
         const bool playback_active = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
+        const bool allow_cache_store = !g_mem_pressure.pause_comp_cache();
         g_comp_cache.run(
             g_orig_composite_stack,
             renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
             fill_bg, bg_color, arg10, arg11, arg12, arg13,
             g_cfg.accel_composite_cache, g_cfg.composite_cache_lz4, playback_active,
             g_cfg.composite_cache_3d_scrub, false /* panning folder cache removed v3.7.4 */, g_cfg.accel_direct_renderer,
-            g_stats, g_cfg.enable_stats, g_cfg_ext.exp_brush_draw_turbo
+            g_stats, g_cfg.enable_stats, g_cfg_ext.exp_brush_draw_turbo, allow_cache_store
         );
         t_ren_b8_bc_zero = prev_b8_zero;
         --t_in_composite_or_3d;
@@ -5669,12 +5742,18 @@ static void __fastcall detour_viewport_nearest_live(
 // Note: detour_virt_free_wrap NEVER calls trampoline (0x1420FD380 ends in RIP-rel jmp)!
 // ============================================================================
 static void* __fastcall detour_virt_alloc_wrap(int32_t size) {
-    const bool active = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_tile_slab_pool;
+    enforce_mem_pressure(false);
+    const bool active = g_live_enabled.load(std::memory_order_relaxed) &&
+                        g_cfg.accel_tile_slab_pool &&
+                        !g_mem_pressure.pause_slab_pool();
     return g_slab_pool.alloc(size, active, &g_stats, g_cfg.enable_stats);
 }
 
 static BOOL __fastcall detour_virt_free_wrap(void* ptr) {
-    const bool active = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_tile_slab_pool;
+    enforce_mem_pressure(false);
+    const bool active = g_live_enabled.load(std::memory_order_relaxed) &&
+                        g_cfg.accel_tile_slab_pool &&
+                        !g_mem_pressure.pause_slab_pool();
     return g_slab_pool.free(ptr, active, &g_stats, g_cfg.enable_stats);
 }
 
@@ -8551,6 +8630,16 @@ static void* __fastcall detour_tile_slab_lock_slot(
     return g_orig_tile_slab_lock_slot(slab, slot_ref, read_only);
 }
 
+static int32_t __fastcall detour_tile_slab_swap_in(void* slab, void* pwfile) {
+    const bool en = g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_swap_fast_zlib;
+    return g_swap_io_coalesce.swap_in(g_orig_tile_slab_swap_in, slab, pwfile, en);
+}
+
+static int32_t __fastcall detour_tile_slab_swap_out(void* slab, void* pwfile) {
+    const bool en = g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_swap_fast_zlib;
+    return g_swap_io_coalesce.swap_out(g_orig_tile_slab_swap_out, slab, pwfile, en);
+}
+
 static void* __fastcall detour_pwoff_lock_tile(
     void*   off,
     int32_t tile_idx,
@@ -9801,6 +9890,24 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_swap_fast_zlib_calls.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_swap_fast_zlib_raw_bytes.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_swap_fast_zlib_comp_bytes.load(std::memory_order_relaxed)));
+        std::fprintf(f, "mem_pressure: limit_mb=%.1f priv_mb=%.1f eff_comp_mb=%.1f eff_slab_mb=%.1f pressure=%d pause(slab=%d comp=%d) drains=%llu trims=%llu\n",
+            static_cast<double>(g_mem_pressure.last_mem_limit()) / (1024.0 * 1024.0),
+            static_cast<double>(g_mem_pressure.last_priv_usage()) / (1024.0 * 1024.0),
+            static_cast<double>(g_mem_pressure.last_eff_comp_bytes()) / (1024.0 * 1024.0),
+            static_cast<double>(g_mem_pressure.last_eff_slab_bytes()) / (1024.0 * 1024.0),
+            g_mem_pressure.under_pressure() ? 1 : 0,
+            g_mem_pressure.pause_slab_pool() ? 1 : 0,
+            g_mem_pressure.pause_comp_cache() ? 1 : 0,
+            static_cast<unsigned long long>(g_mem_pressure.slab_drains()),
+            static_cast<unsigned long long>(g_mem_pressure.comp_trims()));
+        std::fprintf(f, "swap_io_coalesce: in(slabs=%llu orig_ios=%llu coal_ios=%llu) out(slabs=%llu orig_ios=%llu coal_ios=%llu) fb=%llu\n",
+            static_cast<unsigned long long>(g_swap_io_coalesce.in_slabs()),
+            static_cast<unsigned long long>(g_swap_io_coalesce.in_orig_ios()),
+            static_cast<unsigned long long>(g_swap_io_coalesce.in_coalesced_ios()),
+            static_cast<unsigned long long>(g_swap_io_coalesce.out_slabs()),
+            static_cast<unsigned long long>(g_swap_io_coalesce.out_orig_ios()),
+            static_cast<unsigned long long>(g_swap_io_coalesce.out_coalesced_ios()),
+            static_cast<unsigned long long>(g_swap_io_coalesce.fallbacks()));
         const uint64_t b_cnt = g_canvas_blit_count.load(std::memory_order_relaxed);
         const uint64_t b_us  = g_canvas_blit_total_us.load(std::memory_order_relaxed);
         const uint64_t i_cnt = g_canvas_blit_active_intervals.load(std::memory_order_relaxed);
@@ -10924,6 +11031,17 @@ static void initialize_once() {
     g_comp_cache.init(base, g_cfg.composite_cache_mb);
     g_schema_fast_skip.init(base);
     g_slab_pool.set_budget_mb(g_cfg.tile_slab_pool_mb);
+    {
+        uint64_t sm_rva = g_sym_table.global_rva("SwapManager::Global");
+        if (sm_rva == 0ULL && !g_sym_table.map_loaded()) sm_rva = CspMemPressureMonitor::kRvaSwapMgrSingleton;
+        g_mem_pressure.init(base, sm_rva);
+        g_swap_io_coalesce.init(
+            base,
+            g_sym_table.helper_fn<SwapViewReadFn>("SwapView::Read"),
+            g_sym_table.helper_fn<SwapViewWriteFn>("SwapView::Write")
+        );
+        enforce_mem_pressure(true);
+    }
     g_viewport_nearest.init(base);
     g_fn_tb_unlock = g_sym_table.helper_fn<void(__fastcall*)(void*)>("TileHandle::Unlock");
     g_fn_rw_unlock = g_sym_table.helper_fn<void(__fastcall*)(void*)>("ScopedLock::Unlock");
@@ -12059,6 +12177,29 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     } else {
         log_init("[CSP-Turbo v3.7.1] Engine 49 SKIPPED: prologue mismatch.");
     }
+    // Engine 81 (v3.7.46): Coalesced Contiguous-Run SWP_0 TileSlab::SwapIn & SwapOut (0x34EBEC0 / 0x34EC180)
+    if (install_sym_hook(g_tile_slab_swap_in_hook, base, "TileSlab::SwapIn",
+            reinterpret_cast<void*>(&detour_tile_slab_swap_in),
+            kRvaTileSlabSwapIn, kPrologueTileSlabSwapIn, sizeof(kPrologueTileSlabSwapIn))) {
+        g_orig_tile_slab_swap_in = reinterpret_cast<TileSlabSwapIoFn>(g_tile_slab_swap_in_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v3.7.46] Engine 81a ACTIVE: Coalesced SWP_0 TileSlab::SwapIn (0x34EBEC0).");
+        }
+    } else {
+        log_init("[CSP-Turbo v3.7.46] Engine 81a SKIPPED: prologue mismatch.");
+    }
+    if (install_sym_hook(g_tile_slab_swap_out_hook, base, "TileSlab::SwapOut",
+            reinterpret_cast<void*>(&detour_tile_slab_swap_out),
+            kRvaTileSlabSwapOut, kPrologueTileSlabSwapOut, sizeof(kPrologueTileSlabSwapOut))) {
+        g_orig_tile_slab_swap_out = reinterpret_cast<TileSlabSwapIoFn>(g_tile_slab_swap_out_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v3.7.46] Engine 81b ACTIVE: Coalesced SWP_0 TileSlab::SwapOut (0x34EC180).");
+        }
+    } else {
+        log_init("[CSP-Turbo v3.7.46] Engine 81b SKIPPED: prologue mismatch.");
+    }
     // Engine 49v2: Universal WM_PAINT partial-row slab-zero guard (PWOffscreen::LockTile @ 0x3455C90)
     if (install_sym_hook(g_pwoff_lock_tile_hook, base, "PWOffscreen::LockTile",
             reinterpret_cast<void*>(&detour_pwoff_lock_tile),
@@ -12670,6 +12811,17 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_drag_coalescer.init();
     g_comp_cache.init(base, g_cfg.composite_cache_mb);
     g_schema_fast_skip.init(base);
+    {
+        uint64_t sm_rva = g_sym_table.global_rva("SwapManager::Global");
+        if (sm_rva == 0ULL && !g_sym_table.map_loaded()) sm_rva = CspMemPressureMonitor::kRvaSwapMgrSingleton;
+        g_mem_pressure.init(base, sm_rva);
+        g_swap_io_coalesce.init(
+            base,
+            g_sym_table.helper_fn<SwapViewReadFn>("SwapView::Read"),
+            g_sym_table.helper_fn<SwapViewWriteFn>("SwapView::Write")
+        );
+        enforce_mem_pressure(true);
+    }
     g_viewport_nearest.init(base);
     g_fn_tb_unlock = g_sym_table.helper_fn<void(__fastcall*)(void*)>("TileHandle::Unlock");
     g_fn_rw_unlock = g_sym_table.helper_fn<void(__fastcall*)(void*)>("ScopedLock::Unlock");

@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -572,7 +574,18 @@ inline bool cached_get_logfontw(HFONT hFont, LOGFONTW& out_lf) noexcept {
         LOGFONTW lf{};
     };
     static constexpr size_t kSlots = 64;
-    static thread_local Slot t_slots[kSlots]{};
+    static thread_local std::unique_ptr<Slot[]> t_slots_ptr;
+    if (!t_slots_ptr) {
+        t_slots_ptr.reset(new (std::nothrow) Slot[kSlots]{});
+        if (!t_slots_ptr) {
+            LOGFONTW lf{};
+            if (GetObjectW(hFont, sizeof(LOGFONTW), &lf) <= 0) return false;
+            normalize_logfont(lf);
+            out_lf = lf;
+            return true;
+        }
+    }
+    Slot* const t_slots = t_slots_ptr.get();
     const uint64_t now = GetTickCount64();
     const size_t idx = (reinterpret_cast<uintptr_t>(hFont) * 11400714819323198485ULL) >> (64 - 6);
     Slot& s = t_slots[idx];
@@ -1916,7 +1929,12 @@ public:
             bool     is_large_canvas   = false;
         };
         static constexpr size_t kSlots = 16;
-        thread_local Slot slots[kSlots]{};
+        static thread_local std::unique_ptr<Slot[]> slots_ptr;
+        if (!slots_ptr) {
+            slots_ptr.reset(new (std::nothrow) Slot[kSlots]{});
+            if (!slots_ptr) return false;
+        }
+        Slot* const slots = slots_ptr.get();
         thread_local size_t next_evict = 0;
 
         // v3.7.40 Engine 19v2: Retain all invalidated rects in rects[0..7] across the ENTIRE

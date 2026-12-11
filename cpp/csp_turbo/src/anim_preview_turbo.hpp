@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
+#include <memory>
+#include <new>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -701,8 +703,9 @@ struct TlsBlitStage {
 class ScreenBlitBatcher {
 public:
     static inline TlsBlitStage& tls() noexcept {
-        static thread_local TlsBlitStage s;
-        return s;
+        static thread_local std::unique_ptr<TlsBlitStage> s_ptr;
+        if (!s_ptr) s_ptr.reset(new TlsBlitStage());
+        return *s_ptr;
     }
 
     static bool patch_iat_slot(void** slot, void* expected_orig, void* detour) noexcept {

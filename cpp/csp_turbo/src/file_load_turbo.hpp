@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
+#include <memory>
+#include <new>
 #include <unordered_map>
 
 #define WIN32_LEAN_AND_MEAN
@@ -1882,7 +1884,7 @@ public:
         // (eliminates 8,836 fb_mask=0x20 fallbacks on sparse animation/drawing layers!).
         alignas(32) static const uint8_t kZeroAlphaRow[2048]{};
         alignas(32) static const uint8_t kZeroRgbRow[2048 * 4]{};
-        static thread_local uint8_t tl_const_alpha_row[2048]{};
+        static thread_local std::unique_ptr<uint8_t[]> tl_const_alpha_ptr;
         static thread_local uint8_t tl_const_alpha_val = 0;
         if (!src_alpha) {
             const uint8_t def_a = static_cast<uint8_t>(*reinterpret_cast<const int32_t*>(sb + 0x298) & 0xFF);
@@ -1899,11 +1901,20 @@ public:
                     }
                 }
             } else if (src_rgb || num_ch == 0) {
+                if (!tl_const_alpha_ptr) {
+                    tl_const_alpha_ptr.reset(new (std::nothrow) uint8_t[2048]);
+                    tl_const_alpha_val = 0;
+                }
+                if (!tl_const_alpha_ptr) {
+                    note_fb(32u);
+                    orig(self, src_rect, dst_rect, scale_x, scale_y, off_x, off_y);
+                    return;
+                }
                 if (tl_const_alpha_val != def_a) {
-                    std::memset(tl_const_alpha_row, def_a, sizeof(tl_const_alpha_row));
+                    std::memset(tl_const_alpha_ptr.get(), def_a, 2048u);
                     tl_const_alpha_val = def_a;
                 }
-                src_alpha = tl_const_alpha_row;
+                src_alpha = tl_const_alpha_ptr.get();
                 src_astr  = 0;
             } else {
                 note_fb(32u);

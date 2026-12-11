@@ -4,6 +4,8 @@
 #include <cstring>
 #include <immintrin.h>
 #include <intrin.h>
+#include <memory>
+#include <new>
 
 namespace csp_turbo {
 
@@ -454,7 +456,12 @@ inline uint32_t fast_zlib_compress_stream(
     static constexpr uint32_t kMaxMatch = 258u;
     static constexpr uint32_t kMfLimit  = 12u;
 
-    thread_local uint32_t hash_table[kHashSize];
+    static thread_local std::unique_ptr<uint32_t[]> hash_table_ptr;
+    if (!hash_table_ptr) {
+        hash_table_ptr.reset(new (std::nothrow) uint32_t[kHashSize]{});
+        if (!hash_table_ptr) return fast_zlib_stored_stream(src, src_len, dst, dst_cap);
+    }
+    uint32_t* const hash_table = hash_table_ptr.get();
 
     const uint8_t* ip      = src;
     const uint8_t* iend    = src + src_len;
