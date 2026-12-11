@@ -604,6 +604,9 @@ private:
         sf::fill::smart::SmartFillTrace trace{};
         int32_t                          bounds_x = 0;
         int32_t                          bounds_y = 0;
+        int32_t                          gap_hint = 0;
+        int32_t                          seed_x = INT32_MIN;
+        int32_t                          seed_y = INT32_MIN;
         SmartFillAnalysisResult          result{};
         bool                             done = false;
     };
@@ -1336,13 +1339,13 @@ private:
         };
         for (size_t i = 0; i < active_->leak_pins.size(); ++i) {
             check(SmartFillPinHitKind::LeakPin, i,
-                  static_cast<double>(active_->leak_pins[i].x) + 0.5,
-                  static_cast<double>(active_->leak_pins[i].y) + 0.5);
+                  active_->leak_pins[i].center_x(),
+                  active_->leak_pins[i].center_y());
         }
         for (size_t i = 0; i < active_->ops.size(); ++i) {
             const auto& op = active_->ops[i];
             check(op.kind == SmartFillOpKind::Dam ? SmartFillPinHitKind::ClosedDam : SmartFillPinHitKind::OpenedPinch,
-                  i, op.pin_x + 0.5, op.pin_y + 0.5);
+                  i, op.pin_x, op.pin_y);
         }
         if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
             for (size_t i = 0; i < active_->pinch_pins.size(); ++i) {
@@ -1392,6 +1395,9 @@ private:
             job->trace    = std::move(active_->trace);
             job->bounds_x = active_->bounds.left;
             job->bounds_y = active_->bounds.top;
+            job->gap_hint = active_->opts.gap;
+            job->seed_x   = active_->seed_x;
+            job->seed_y   = active_->seed_y;
             {
                 std::lock_guard<std::mutex> lk(async_mtx_);
                 async_job_ = std::move(job);
@@ -1406,8 +1412,12 @@ private:
                         j = b->async_job_.get();
                     }
                     if (j) {
+                        const std::vector<int8_t> lab0_snap = j->trace.deferredLab0;
                         sf::fill::smart::finishDeferredTrace(j->trace);
-                        j->result = analyze_smart_fill_bottlenecks(j->trace, j->bounds_x, j->bounds_y, {}, true);
+                        j->result = analyze_smart_fill_bottlenecks(
+                            j->trace, j->bounds_x, j->bounds_y, {}, true, 0, 64,
+                            j->gap_hint, j->seed_x, j->seed_y,
+                            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size());
                         {
                             std::lock_guard<std::mutex> lk(b->async_mtx_);
                             j->done = true;
@@ -1421,8 +1431,12 @@ private:
                 SubmitThreadpoolWork(async_work_);
             } else {
                 // Synchronous fallback if threadpool work creation ever fails
+                const std::vector<int8_t> lab0_snap = async_job_->trace.deferredLab0;
                 sf::fill::smart::finishDeferredTrace(async_job_->trace);
-                async_job_->result = analyze_smart_fill_bottlenecks(async_job_->trace, async_job_->bounds_x, async_job_->bounds_y, {}, true);
+                async_job_->result = analyze_smart_fill_bottlenecks(
+                    async_job_->trace, async_job_->bounds_x, async_job_->bounds_y, {}, true, 0, 64,
+                    async_job_->gap_hint, async_job_->seed_x, async_job_->seed_y,
+                    lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size());
                 async_job_->done = true;
                 async_pending_.store(false, std::memory_order_release);
                 active_->trace         = std::move(async_job_->trace);
@@ -1446,16 +1460,17 @@ private:
             op.kind  = SmartFillOpKind::Dam;
             op.ax    = pin.ax; op.ay = pin.ay;
             op.bx    = pin.bx; op.by = pin.by;
-            op.pin_x = static_cast<double>(pin.x);
-            op.pin_y = static_cast<double>(pin.y);
+            op.pin_x = pin.center_x();
+            op.pin_y = pin.center_y();
             op.dir_x = pin.dir_x; op.dir_y = pin.dir_y;
             op.cells = pin.dam_cells;
             active_->ops.push_back(op);
-            // Re-run; if thin line cut didn't seal a diagonal gap, widen cleanly to disc_cells (exact demo rule!)
+            // Re-run; if thin line cut didn't seal a diagonal/wide gap, widen cleanly to disc_cells!
             if (apply_session_refill(cfg)) {
+                const double near_tol = std::max(6.0, 0.5 * static_cast<double>(pin.width_px) + 3.0);
                 bool still_near = false;
                 for (const auto& q : active_->leak_pins) {
-                    if (std::abs(q.x - pin.x) <= 6 && std::abs(q.y - pin.y) <= 6) {
+                    if (std::hypot(q.center_x() - pin.center_x(), q.center_y() - pin.center_y()) <= near_tol) {
                         still_near = true;
                         break;
                     }
@@ -1489,7 +1504,7 @@ private:
             SmartFillVirtualOp op{};
             op.kind  = SmartFillOpKind::Open;
             op.ax    = ax; op.ay = ay; op.bx = bx; op.by = by;
-            op.pin_x = p.x; op.pin_y = p.y;
+            op.pin_x = p.x + 0.5; op.pin_y = p.y + 0.5;
             op.dir_x = p.dir_x; op.dir_y = p.dir_y;
             op.cells = smart_fill_line_cells(ax, ay, bx, by, 1.35,
                                              active_->bounds.left, active_->bounds.top,
@@ -1645,6 +1660,7 @@ private:
         active_->snapshot->overrides().rebuild_from_ops(active_->ops, active_->bounds.left, active_->bounds.top);
         CspTileSink sink(active_->out_mode, active_->binarize_aa);
         sf::fill::smart::SmartFillTrace tr{};
+        tr.deferBfs = true;
         sf::fill::smart::SmartFillOptions opts = active_->opts;
         opts.knownInks = std::span<const sf::fill::smart::Rgb8>(active_->known_inks_buf, active_->known_inks_cnt);
         const auto res = sf::fill::smart::runSmartFillTiled(
@@ -1653,6 +1669,8 @@ private:
             opts, nullptr, &tr, nullptr
         );
         if (!res.ok()) return false;
+        const std::vector<int8_t> lab0_snap = tr.deferredLab0;
+        if (tr.hasDeferred) sf::fill::smart::finishDeferredTrace(tr);
 
         // 2. Build fresh native CSP 8-bit alpha PWOffscreen
         BoostSharedPtr new_mask{ nullptr, nullptr };
@@ -1670,7 +1688,9 @@ private:
 
         // 3. Re-analyze bottlenecks & pinches for the updated region
         auto analysis = analyze_smart_fill_bottlenecks(
-            tr, active_->bounds.left, active_->bounds.top, active_->ops, true
+            tr, active_->bounds.left, active_->bounds.top, active_->ops, true, 0, 64,
+            active_->opts.gap, active_->seed_x, active_->seed_y,
+            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size()
         );
 
         // 4. Atomic native Undo(1) + CommitFill(phase=3) with RedoRecovery capture suppressed!
