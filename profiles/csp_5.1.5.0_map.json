@@ -1,0 +1,5989 @@
+{
+  "generated_utc": "2026-12-07T21:25:49Z",
+  "ref_version": "5.1.5.0",
+  "target_version": "5.1.5.0",
+  "target_sha256": "6a80a8ff77f1b58cfbab73af6b7b3319706e0a6cbbbc44e87f09845ff5a31946",
+  "target_pe_timestamp": "0x6AA92D65",
+  "summary": {
+    "EXACT": 266,
+    "MISSING": 17
+  },
+  "results": [
+    {
+      "old_rva": "0x2670",
+      "new_rva": "0x2670",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 493,
+          "sym": "fn_lock_get_off_  = reinterpret_cast<Ptr1Fn>(exe_base + 0x0002670ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 941,
+          "sym": "fn_lock_get_off_ = reinterpret_cast<Ptr1Fn>(exe_base + 0x0002670ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x183290",
+      "new_rva": "0x183290",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 578,
+          "sym": "fn_sp_dtor_     = reinterpret_cast<Void1Fn>(exe_base + 0x183290ULL);"
+        },
+        {
+          "file": "playback_scrub_turbo.hpp",
+          "line": 122,
+          "sym": "fn_sp_dtor_         = exe_base ? reinterpret_cast<SpDtorFn2>(exe_base + 0x183290"
+        },
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 74,
+          "sym": "fn_sp_dtor_       = reinterpret_cast<SpDtorFn3>(exe_base + 0x183290ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 318,
+          "sym": "fn_sp_dtor_       = reinterpret_cast<SpDtorFn>(exe_base + 0x0183290ULL);"
+        },
+        {
+          "file": "turbo_preferences_ui.hpp",
+          "line": 52,
+          "sym": "fn_sp_dtor_            = reinterpret_cast<SpDtorFn>(exe_base + 0x183290ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x18F010",
+      "new_rva": "0x18F010",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "paste_folder_turbo.hpp",
+          "line": 137,
+          "sym": "fn_vec_emplace_realloc_ = reinterpret_cast<VecEmplaceReallocFn>(exe_base + 0x18F"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1C7A60",
+      "new_rva": "0x1C7A60",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_preferences_ui.hpp",
+          "line": 48,
+          "sym": "fn_make_pwstr_counted_ = reinterpret_cast<MakeCountedFn>(exe_base + 0x1C7A60ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x317920",
+      "new_rva": "0x317920",
+      "section": ".text",
+      "hook_name": "URApp::ApplyWorkspace",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 575,
+          "sym": "kRvaApplyWorkspace"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4053565741544155415641574881ECC0070000"
+      }
+    },
+    {
+      "old_rva": "0x554AC0",
+      "new_rva": "0x554AC0",
+      "section": ".text",
+      "hook_name": "PWDoCommandStack::dtor",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 831,
+          "sym": "kRvaStackDtor"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "old_rva": "0x5E0D70",
+      "new_rva": "0x5E0D70",
+      "section": ".text",
+      "hook_name": "URAutoRecoverySaver::OnTimer",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 467,
+          "sym": "kRvaAutoRecOnTimer"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4488958084889701048897820"
+      }
+    },
+    {
+      "old_rva": "0x5E34A0",
+      "new_rva": "0x5E34A0",
+      "section": ".text",
+      "hook_name": "PropertyBag::GetInt32",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 595,
+          "sym": "fn_get_prop_int_     = reinterpret_cast<GetPropIntFn>(exe_base + 0x5E34A0ULL);"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 674,
+          "sym": "kRvaPropBagGetInt32"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1717,
+          "sym": "fn_get_prop_int_ = reinterpret_cast<GetPropIntFn>(exe_base + 0x05E34A0ULL);"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084889742410574883EC40"
+      }
+    },
+    {
+      "old_rva": "0x5E35B0",
+      "new_rva": "0x5E35B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 601,
+          "sym": "fn_get_prop_color_   = reinterpret_cast<GetPropColorFn>(exe_base + 0x5E35B0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x6D3090",
+      "new_rva": null,
+      "section": ".text",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "ux_d2d_cache.hpp",
+          "line": 51,
+          "sym": "fn_width_  = reinterpret_cast<UXGetIntFn>(exe_base + 0x6D3090ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x738EF0",
+      "new_rva": "0x738EF0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "ux_d2d_cache.hpp",
+          "line": 52,
+          "sym": "fn_height_ = reinterpret_cast<UXGetIntFn>(exe_base + 0x738EF0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x7FC260",
+      "new_rva": "0x7FC260",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 699,
+          "sym": "fn_lock_tile_idx_ = reinterpret_cast<Int1Fn>(exe_base + 0x7FC260ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x8103D0",
+      "new_rva": "0x8103D0",
+      "section": ".text",
+      "hook_name": "PasteLayersFromVector",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 861,
+          "sym": "kRvaOuterPasteVec"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "44894C24204C894424184889542410"
+      }
+    },
+    {
+      "old_rva": "0x877CB0",
+      "new_rva": "0x877CB0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 328,
+          "sym": "fn_acc_astr_      = reinterpret_cast<OffIntFn>(exe_base + 0x0877CB0ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 586,
+          "sym": "fn_alpha_str_   = reinterpret_cast<Int1Fn>(exe_base + 0x877CB0ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 113,
+          "sym": "fn_alpha_stride_     = reinterpret_cast<Int1Fn>(exe_base + 0x877CB0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 937,
+          "sym": "fn_alpha_stride_ = reinterpret_cast<Int1Fn>(exe_base + 0x0877CB0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1792,
+          "sym": "fn_alpha_stride_ = reinterpret_cast<Int1Fn>(exe_base + 0x0877CB0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1073,
+          "sym": "fn_alpha_str_  = reinterpret_cast<Int1Fn>(exe_base + 0x877CB0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1727,
+          "sym": "fn_alpha_str_    = reinterpret_cast<Int1Fn>(exe_base + 0x0877CB0ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 352,
+          "sym": "fn_acc_astr_      = reinterpret_cast<TileAccIntFn>(exe_base + 0x0877CB0ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 695,
+          "sym": "fn_alpha_stride_  = reinterpret_cast<Int1Fn>(exe_base + 0x877CB0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 654,
+          "sym": "fn_alpha_str_   = reinterpret_cast<Int1Fn>(exe_base + 0x877CB0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x8A14C0",
+      "new_rva": null,
+      "section": ".text",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "freeze_killers_v27.hpp",
+          "line": 107,
+          "sym": "fn_str_len_  = reinterpret_cast<Int1Fn>(exe_base + 0x8A14C0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 639,
+          "sym": "fn_str_len_     = reinterpret_cast<Int1Fn>(exe_base + 0x8A14C0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 1507,
+          "sym": "fn_str_len_    = reinterpret_cast<Int1Fn>(exe_base + 0x8A14C0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x8A14F0",
+      "new_rva": null,
+      "section": ".text",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "ux_d2d_cache.hpp",
+          "line": 53,
+          "sym": "fn_pitch_  = reinterpret_cast<UXGetIntFn>(exe_base + 0x8A14F0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x8EFFA0",
+      "new_rva": "0x8EFFA0",
+      "section": ".text",
+      "hook_name": "PasteClipboardDocument",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 867,
+          "sym": "kRvaOuterPasteClip"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "488BC45356574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0xA22F60",
+      "new_rva": "0xA22F60",
+      "section": ".text",
+      "hook_name": "GetSlateDeviceUseScaling",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 259,
+          "sym": "kRvaGetSlateScaling"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24184889742420574883EC40"
+      }
+    },
+    {
+      "old_rva": "0xAF63D0",
+      "new_rva": "0xAF63D0",
+      "section": ".text",
+      "hook_name": "URLayerOrderView::SetCachedCur",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 389,
+          "sym": "kRvaLayerOrderSetCur"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C242048895424105556574156"
+      }
+    },
+    {
+      "old_rva": "0xB613B0",
+      "new_rva": "0xB613B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "auto_tool_switch.hpp",
+          "line": 645,
+          "sym": "s_fn_node_get_vdata    = reinterpret_cast<NodeGetVDataFn>(exe_base + 0x0B613B0UL"
+        }
+      ]
+    },
+    {
+      "old_rva": "0xDB3420",
+      "new_rva": null,
+      "section": ".text",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 934,
+          "sym": "fn_get_w_      = reinterpret_cast<OffIntFn>(exe_base + 0x0DB3420ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 315,
+          "sym": "fn_get_w_         = reinterpret_cast<OffIntFn>(exe_base + 0x0DB3420ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 118,
+          "sym": "fn_off_w_            = reinterpret_cast<Int1Fn>(exe_base + 0xDB3420ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 942,
+          "sym": "fn_off_w_        = reinterpret_cast<Int1Fn>(exe_base + 0x0DB3420ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1715,
+          "sym": "fn_get_w_        = reinterpret_cast<Int1Fn>(exe_base + 0x0DB3420ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 700,
+          "sym": "fn_off_w_         = reinterpret_cast<Int1Fn>(exe_base + 0xDB3420ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 645,
+          "sym": "fn_off_w_       = reinterpret_cast<Int1Fn>(exe_base + 0xDB3420ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0xDC74C0",
+      "new_rva": "0xDC74C0",
+      "section": ".text",
+      "hook_name": "URPreferenceDialog::DoModal",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 373,
+          "sym": "kRvaPrefDoModal"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "488954241048894C2408555356574154"
+      }
+    },
+    {
+      "old_rva": "0xDC7970",
+      "new_rva": "0xDC7970",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_preferences_ui.hpp",
+          "line": 50,
+          "sym": "fn_get_selected_idx_   = reinterpret_cast<GetSelIdxFn>(exe_base + 0xDC7970ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0xDC81D0",
+      "new_rva": "0xDC81D0",
+      "section": ".text",
+      "hook_name": "URPreferenceDialog::LayoutAndInit",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 378,
+          "sym": "kRvaPrefLayoutInit"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0xDCA5E0",
+      "new_rva": "0xDCA5E0",
+      "section": ".text",
+      "hook_name": "URPreferenceDialog::UpdatePage",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 383,
+          "sym": "kRvaPrefUpdatePage"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C2410488974241848897C242055"
+      }
+    },
+    {
+      "old_rva": "0xDF4140",
+      "new_rva": "0xDF4140",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_preferences_ui.hpp",
+          "line": 49,
+          "sym": "fn_push_category_      = reinterpret_cast<PushCategoryFn>(exe_base + 0xDF4140ULL"
+        }
+      ]
+    },
+    {
+      "old_rva": "0xE7E000",
+      "new_rva": "0xE7E000",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 936,
+          "sym": "fn_get_tile_w_ = reinterpret_cast<OffIntFn>(exe_base + 0x0E7E000ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 317,
+          "sym": "fn_get_tile_w_    = reinterpret_cast<OffIntFn>(exe_base + 0x0E7E000ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 494,
+          "sym": "fn_off_tile_w_    = reinterpret_cast<Int1Fn>(exe_base + 0x0E7E000ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0xFAB410",
+      "new_rva": null,
+      "section": ".text",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 935,
+          "sym": "fn_get_h_      = reinterpret_cast<OffIntFn>(exe_base + 0x0FAB410ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 316,
+          "sym": "fn_get_h_         = reinterpret_cast<OffIntFn>(exe_base + 0x0FAB410ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 119,
+          "sym": "fn_off_h_            = reinterpret_cast<Int1Fn>(exe_base + 0xFAB410ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 943,
+          "sym": "fn_off_h_        = reinterpret_cast<Int1Fn>(exe_base + 0x0FAB410ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1716,
+          "sym": "fn_get_h_        = reinterpret_cast<Int1Fn>(exe_base + 0x0FAB410ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 701,
+          "sym": "fn_off_h_         = reinterpret_cast<Int1Fn>(exe_base + 0xFAB410ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 646,
+          "sym": "fn_off_h_       = reinterpret_cast<Int1Fn>(exe_base + 0xFAB410ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0xFAB430",
+      "new_rva": "0xFAB430",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 330,
+          "sym": "fn_acc_fmt_       = reinterpret_cast<OffIntFn>(exe_base + 0x0FAB430ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x10C10E0",
+      "new_rva": "0x10C10E0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 937,
+          "sym": "fn_get_tile_h_ = reinterpret_cast<OffIntFn>(exe_base + 0x10C10E0ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 318,
+          "sym": "fn_get_tile_h_    = reinterpret_cast<OffIntFn>(exe_base + 0x10C10E0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 495,
+          "sym": "fn_off_tile_h_    = reinterpret_cast<Int1Fn>(exe_base + 0x10C10E0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x11444E0",
+      "new_rva": "0x11444E0",
+      "section": ".text",
+      "hook_name": "RTDynamicCastNotifyLoop",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 110,
+          "sym": "kRvaDynCastNotifyLoop"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C24184889742420"
+      }
+    },
+    {
+      "old_rva": "0x11A92E0",
+      "new_rva": "0x11A92E0",
+      "section": ".text",
+      "hook_name": "RebuildToolOptionControls",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 569,
+          "sym": "kRvaRebuildToolOptCtrls"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C241848894C2408"
+      }
+    },
+    {
+      "old_rva": "0x11C8100",
+      "new_rva": "0x11C8100",
+      "section": ".text",
+      "hook_name": "UpdateToolPropertyView",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 563,
+          "sym": "kRvaUpdateToolPropView"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C2418488974242048894C2408"
+      }
+    },
+    {
+      "old_rva": "0x162B240",
+      "new_rva": "0x162B240",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 702,
+          "sym": "fn_off_tiles_x_   = reinterpret_cast<Int1Fn>(exe_base + 0x162B240ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19C60A0",
+      "new_rva": "0x19C60A0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "redo_recovery_turbo.hpp",
+          "line": 161,
+          "sym": "fn_list_insert_     = exe_base ? reinterpret_cast<StackListInsertFn>(exe_base + "
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19C7500",
+      "new_rva": "0x19C7500",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 71,
+          "sym": "fn_view_loc_rect_ = reinterpret_cast<PWViewLocRectFn>(exe_base + 0x19C7500ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 335,
+          "sym": "fn_view_loc_rect_ = reinterpret_cast<PWViewLocRectFn>(exe_base + 0x19C7500ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19C9AC0",
+      "new_rva": "0x19C9AC0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_preferences_ui.hpp",
+          "line": 51,
+          "sym": "fn_find_ctrl_by_id_    = reinterpret_cast<FindCtrlByIdFn>(exe_base + 0x19C9AC0UL"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19CD130",
+      "new_rva": "0x19CD130",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 70,
+          "sym": "fn_view_get_win_  = reinterpret_cast<PWViewGetWinFn>(exe_base + 0x19CD130ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 334,
+          "sym": "fn_view_get_win_  = reinterpret_cast<PWViewGetWinFn>(exe_base + 0x19CD130ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19CFD90",
+      "new_rva": "0x19CFD90",
+      "section": ".text",
+      "hook_name": "UIWidget::IsTreeVisible",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 538,
+          "sym": "kRvaUIWidgetTreeVisible"
+        },
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 73,
+          "sym": "fn_view_is_vis_   = reinterpret_cast<PWViewIsVisFn>(exe_base + 0x19CFD90ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 337,
+          "sym": "fn_view_is_vis_   = reinterpret_cast<PWViewIsVisFn>(exe_base + 0x19CFD90ULL);"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "4883EC5883B9CC00000000488BD1"
+      }
+    },
+    {
+      "old_rva": "0x19D0EB0",
+      "new_rva": "0x19D0EB0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 72,
+          "sym": "fn_view_conv_win_ = reinterpret_cast<PWViewConvWinFn>(exe_base + 0x19D0EB0ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 336,
+          "sym": "fn_view_conv_win_ = reinterpret_cast<PWViewConvWinFn>(exe_base + 0x19D0EB0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19D1600",
+      "new_rva": "0x19D1600",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 333,
+          "sym": "fn_view_create_   = reinterpret_cast<PWViewCreateFn>(exe_base + 0x19D1600ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19E4FE0",
+      "new_rva": "0x19E4FE0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 354,
+          "sym": "fn_icon_create_   = reinterpret_cast<PWIconCreateFn>(exe_base + 0x19E4FE0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19E5840",
+      "new_rva": "0x19E5840",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 319,
+          "sym": "fn_evtid_reg_     = reinterpret_cast<EvtIdRegFn>(exe_base + 0x19E5840ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x19E5870",
+      "new_rva": "0x19E5870",
+      "section": ".text",
+      "hook_name": "SymId_Eq",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 301,
+          "sym": "kRvaSymIdEq"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48895C2408574883EC308BFA48894C2428"
+      }
+    },
+    {
+      "old_rva": "0x19E58B0",
+      "new_rva": "0x19E58B0",
+      "section": ".text",
+      "hook_name": "SymId_Neq",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 310,
+          "sym": "kRvaSymIdNeq"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48895C2408574883EC308BFA48894C2428"
+      }
+    },
+    {
+      "old_rva": "0x19E58F0",
+      "new_rva": "0x19E58F0",
+      "section": ".text",
+      "hook_name": "SymId_Get",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 293,
+          "sym": "kRvaSymIdGet"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 320,
+          "sym": "fn_evtid_get_     = reinterpret_cast<EvtIdGetFn>(exe_base + 0x19E58F0ULL);"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "40534883EC30488BD948894C2428"
+      }
+    },
+    {
+      "old_rva": "0x1A22BB0",
+      "new_rva": "0x1A22BB0",
+      "section": ".text",
+      "hook_name": "PWTimer::Stop",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 89,
+          "sym": "kRvaTimerStop"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "48895C2408574883EC20488B4108"
+      }
+    },
+    {
+      "old_rva": "0x1A23310",
+      "new_rva": "0x1A23310",
+      "section": ".text",
+      "hook_name": "PWTimer::StartImpl",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 84,
+          "sym": "kRvaTimerStartImpl"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "40555356574156488D6C24C94881ECE0000000"
+      }
+    },
+    {
+      "old_rva": "0x1A23740",
+      "new_rva": "0x1A23740",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 353,
+          "sym": "fn_icon_entry_    = reinterpret_cast<PWIconEntryCtorFn>(exe_base + 0x1A23740ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A24760",
+      "new_rva": "0x1A24760",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 938,
+          "sym": "fn_get_bpc_    = reinterpret_cast<OffIntFn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 331,
+          "sym": "fn_acc_abpp_      = reinterpret_cast<OffIntFn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 588,
+          "sym": "fn_alpha_bpp_   = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 115,
+          "sym": "fn_alpha_bpp_        = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 496,
+          "sym": "fn_off_alpha_bpp_ = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 939,
+          "sym": "fn_alpha_bpp_    = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1794,
+          "sym": "fn_alpha_bpp_    = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1729,
+          "sym": "fn_alpha_bpp_    = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 697,
+          "sym": "fn_alpha_bpp_     = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 655,
+          "sym": "fn_alpha_bpp_   = reinterpret_cast<Int1Fn>(exe_base + 0x1A24760ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A248E0",
+      "new_rva": "0x1A248E0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 332,
+          "sym": "fn_acc_rbpp_      = reinterpret_cast<OffIntFn>(exe_base + 0x1A248E0ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 587,
+          "sym": "fn_rgb_bpp_     = reinterpret_cast<Int1Fn>(exe_base + 0x1A248E0ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 114,
+          "sym": "fn_rgb_bpp_          = reinterpret_cast<Int1Fn>(exe_base + 0x1A248E0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 940,
+          "sym": "fn_rgb_bpp_      = reinterpret_cast<Int1Fn>(exe_base + 0x1A248E0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1795,
+          "sym": "fn_rgb_bpp_      = reinterpret_cast<Int1Fn>(exe_base + 0x1A248E0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1728,
+          "sym": "fn_rgb_bpp_      = reinterpret_cast<Int1Fn>(exe_base + 0x1A248E0ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 696,
+          "sym": "fn_rgb_bpp_       = reinterpret_cast<Int1Fn>(exe_base + 0x1A248E0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A24900",
+      "new_rva": "0x1A24900",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 319,
+          "sym": "fn_get_fmt_       = reinterpret_cast<OffIntFn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 329,
+          "sym": "fn_acc_rstr_      = reinterpret_cast<OffIntFn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 585,
+          "sym": "fn_rgb_stride_  = reinterpret_cast<Int1Fn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 112,
+          "sym": "fn_rgb_stride_       = reinterpret_cast<Int1Fn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 938,
+          "sym": "fn_rgb_stride_   = reinterpret_cast<Int1Fn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1793,
+          "sym": "fn_rgb_stride_   = reinterpret_cast<Int1Fn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1072,
+          "sym": "fn_rgb_stride_ = reinterpret_cast<Int1Fn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1726,
+          "sym": "fn_rgb_stride_   = reinterpret_cast<Int1Fn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 351,
+          "sym": "fn_acc_rstr_      = reinterpret_cast<TileAccIntFn>(exe_base + 0x1A24900ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 694,
+          "sym": "fn_rgb_stride_    = reinterpret_cast<Int1Fn>(exe_base + 0x1A24900ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A39F00",
+      "new_rva": "0x1A39F00",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 326,
+          "sym": "fn_acc_alpha_     = reinterpret_cast<AccPtrFn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 584,
+          "sym": "fn_alpha_ptr_   = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 111,
+          "sym": "fn_alpha_ptr_        = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 499,
+          "sym": "fn_alpha_ptr_     = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 935,
+          "sym": "fn_alpha_ptr_    = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1790,
+          "sym": "fn_alpha_ptr_    = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1071,
+          "sym": "fn_alpha_ptr_  = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1725,
+          "sym": "fn_alpha_ptr_    = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 350,
+          "sym": "fn_acc_alpha_     = reinterpret_cast<TileAccPtrFn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 693,
+          "sym": "fn_alpha_ptr_     = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 653,
+          "sym": "fn_alpha_ptr_   = reinterpret_cast<Ptr1Fn>(exe_base + 0x1A39F00ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A3B440",
+      "new_rva": "0x1A3B440",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 331,
+          "sym": "fn_menu_add_item_ = reinterpret_cast<MenuAddItemFn>(exe_base + 0x1A3B440ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A3B4E0",
+      "new_rva": "0x1A3B4E0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 327,
+          "sym": "fn_menu_find_evt_ = reinterpret_cast<MenuFindEvtFn>(exe_base + 0x1A3B4E0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A3B670",
+      "new_rva": "0x1A3B670",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 326,
+          "sym": "fn_menu_find_     = reinterpret_cast<MenuFindItemFn>(exe_base + 0x1A3B670ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A3B870",
+      "new_rva": "0x1A3B870",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 328,
+          "sym": "fn_menu_find_idx_ = reinterpret_cast<MenuFindIdxFn>(exe_base + 0x1A3B870ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A41DD0",
+      "new_rva": "0x1A41DD0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 324,
+          "sym": "fn_cmd_dispatch_  = reinterpret_cast<CmdDispatchFn>(exe_base + 0x1A41DD0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A75160",
+      "new_rva": "0x1A75160",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 329,
+          "sym": "fn_item_submenu_  = reinterpret_cast<MenuItemSubMenuFn>(exe_base + 0x1A75160ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A75690",
+      "new_rva": "0x1A75690",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 330,
+          "sym": "fn_item_create_   = reinterpret_cast<MenuItemCreateFn>(exe_base + 0x1A75690ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1A88AC0",
+      "new_rva": "0x1A88AC0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 332,
+          "sym": "fn_set_menumgr_   = reinterpret_cast<SetMenuMgrFn>(exe_base + 0x1A88AC0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1AADD40",
+      "new_rva": "0x1AADD40",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 325,
+          "sym": "fn_menu_get_      = reinterpret_cast<MenuGetFn>(exe_base + 0x1AADD40ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1AE1060",
+      "new_rva": "0x1AE1060",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 333,
+          "sym": "fn_clip_line_     = reinterpret_cast<ClipLineFn>(exe_base + 0x1AE1060ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1AE4080",
+      "new_rva": "0x1AE4080",
+      "section": ".text",
+      "hook_name": "DrawOverlayIntLine",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 695,
+          "sym": "kRvaDrawOverlayIntLine"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "40535556574154415641574881ECB0000000"
+      }
+    },
+    {
+      "old_rva": "0x1AE4730",
+      "new_rva": "0x1AE4730",
+      "section": ".text",
+      "hook_name": "DrawOverlayLine",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 688,
+          "sym": "kRvaDrawOverlayLine"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "405356574154415541564881ECF8000000"
+      }
+    },
+    {
+      "old_rva": "0x1AE6B10",
+      "new_rva": "0x1AE6B10",
+      "section": ".text",
+      "hook_name": "DrawOverlayPixel",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 654,
+          "sym": "kRvaDrawOverlayPixel"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048896C241844894C242056"
+      }
+    },
+    {
+      "old_rva": "0x1B0EF00",
+      "new_rva": "0x1B0EF00",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "ux_d2d_cache.hpp",
+          "line": 54,
+          "sym": "fn_pixels_ = reinterpret_cast<UXGetPixelsFn>(exe_base + 0x1B0EF00ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1B1F9A0",
+      "new_rva": "0x1B1F9A0",
+      "section": ".text",
+      "hook_name": "PreTranslateMessage",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 771,
+          "sym": "kRvaPreTranslateMsg"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "405557488D6C24B14881ECC8000000"
+      }
+    },
+    {
+      "old_rva": "0x1B42650",
+      "new_rva": "0x1B42650",
+      "section": ".text",
+      "hook_name": "TooltipAdd",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 250,
+          "sym": "kRvaTooltipAdd"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "48895C24185556574154415541564157488D6C24D9"
+      }
+    },
+    {
+      "old_rva": "0x1B443A0",
+      "new_rva": "0x1B443A0",
+      "section": ".text",
+      "hook_name": "ScreenBlitOffscreenToHDC",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 219,
+          "sym": "kRvaScreenBlit"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC2448FEFBFF"
+      }
+    },
+    {
+      "old_rva": "0x1B45090",
+      "new_rva": "0x1B45090",
+      "section": ".text",
+      "hook_name": "WindowFromPoint",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 141,
+          "sym": "kRvaWindowFromPoint"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "40534883EC208B01894424308B410489442434"
+      }
+    },
+    {
+      "old_rva": "0x1B4E7F0",
+      "new_rva": "0x1B4E7F0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 5393,
+          "sym": "g_fn_show_window_tail = reinterpret_cast<ShowWindowTailFn>(base + 0x1B4E7F0ULL);"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 6638,
+          "sym": "g_fn_show_window_tail = reinterpret_cast<ShowWindowTailFn>(base + 0x1B4E7F0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1B4EBB5",
+      "new_rva": "0x1B4EBB5",
+      "section": ".text",
+      "hook_name": "InvalidateRectInner",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 241,
+          "sym": "kRvaInvalidateRectInner"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4883EC48488B0568C767034833C44889442430"
+      }
+    },
+    {
+      "old_rva": "0x1B50625",
+      "new_rva": "0x1B50625",
+      "section": ".text",
+      "hook_name": "ShowWindowInner",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 133,
+          "sym": "kRvaShowWindowInner"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "534883EC20488BD9488B89D0000000"
+      }
+    },
+    {
+      "old_rva": "0x1B61450",
+      "new_rva": "0x1B61450",
+      "section": ".text",
+      "hook_name": "GetMonitorInfoAndDpi",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 754,
+          "sym": "kRvaGetMonInfoDpi"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "40555356574156488BEC4881EC80000000"
+      }
+    },
+    {
+      "old_rva": "0x1B689A0",
+      "new_rva": "0x1B689A0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 641,
+          "sym": "fn_conv_flags_  = reinterpret_cast<IntIntFn>(exe_base + 0x1B689A0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 1509,
+          "sym": "fn_conv_flags_ = reinterpret_cast<IntIntFn>(exe_base + 0x1B689A0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1B69C59",
+      "new_rva": "0x1B69C59",
+      "section": ".text",
+      "hook_name": "GDITextRenderInner",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 125,
+          "sym": "kRvaGDITextRenderInner"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "53565741544155415641574881ECB0020000"
+      }
+    },
+    {
+      "old_rva": "0x1B6A1F0",
+      "new_rva": "0x1B6A1F0",
+      "section": ".text",
+      "hook_name": "GDITextMeasure",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 153,
+          "sym": "kRvaGDITextMeasure"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 20,
+        "hex": "4154415641574881ECE0000000488B0524116603"
+      }
+    },
+    {
+      "old_rva": "0x1B6B460",
+      "new_rva": "0x1B6B460",
+      "section": ".text",
+      "hook_name": "AddFontResourceExW_Loop",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 442,
+          "sym": "kRvaAddFontResLoop"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "40555356574154415541564157488D6C24E1"
+      }
+    },
+    {
+      "old_rva": "0x1BCEE40",
+      "new_rva": "0x1BCEE40",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "redo_recovery_turbo.hpp",
+          "line": 158,
+          "sym": "fn_get_stack_       = exe_base ? reinterpret_cast<UndoGetStackFn>(exe_base + 0x1"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1BD08D0",
+      "new_rva": "0x1BD08D0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "redo_recovery_turbo.hpp",
+          "line": 160,
+          "sym": "fn_redo_count_      = exe_base ? reinterpret_cast<UndoStepCountFn>(exe_base + 0x"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1BD0C90",
+      "new_rva": "0x1BD0C90",
+      "section": ".text",
+      "hook_name": "PWUndoModel::NotifySingle",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 459,
+          "sym": "kRvaUndoNotifySingle"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104C894C2420"
+      }
+    },
+    {
+      "old_rva": "0x1BD0E80",
+      "new_rva": "0x1BD0E80",
+      "section": ".text",
+      "hook_name": "PWUndoModel::NotifyBatch",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 463,
+          "sym": "kRvaUndoNotifyBatch"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "48895C240848896C241056574156"
+      }
+    },
+    {
+      "old_rva": "0x1BD1430",
+      "new_rva": "0x1BD1430",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "redo_recovery_turbo.hpp",
+          "line": 159,
+          "sym": "fn_undo_count_      = exe_base ? reinterpret_cast<UndoStepCountFn>(exe_base + 0x"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1BDCF20",
+      "new_rva": "0x1BDCF20",
+      "section": ".text",
+      "hook_name": "PrefDB_DropOrWrite1",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 277,
+          "sym": "kRvaPrefDbDropWrite1"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x1BDD4D0",
+      "new_rva": "0x1BDD4D0",
+      "section": ".text",
+      "hook_name": "PrefDB_Write2",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 284,
+          "sym": "kRvaPrefDbWrite2"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "48895C2420555657415641574881EC10010000"
+      }
+    },
+    {
+      "old_rva": "0x1C011A0",
+      "new_rva": "0x1C011A0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 321,
+          "sym": "fn_reg_palette_   = reinterpret_cast<DockRegPaletteFn>(exe_base + 0x1C011A0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1C1DD80",
+      "new_rva": "0x1C1DD80",
+      "section": ".text",
+      "hook_name": "CommandUIUpdateBroadcaster",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 901,
+          "sym": "kRvaCmdUiBroadcast"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "48895C241048896C241856574154"
+      }
+    },
+    {
+      "old_rva": "0x1C8D0D0",
+      "new_rva": "0x1C8D0D0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 323,
+          "sym": "fn_set_pal_vis_   = reinterpret_cast<DockSetPalVisFn>(exe_base + 0x1C8D0D0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1C8D260",
+      "new_rva": "0x1C8D260",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 322,
+          "sym": "fn_reg_bubble_    = reinterpret_cast<DockRegBubbleFn>(exe_base + 0x1C8D260ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1D4EC70",
+      "new_rva": "0x1D4EC70",
+      "section": ".text",
+      "hook_name": "PWDoCommandStack::EraseRange",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 816,
+          "sym": "kRvaStackEraseRange"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "old_rva": "0x1E27B60",
+      "new_rva": "0x1E27B60",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 218,
+          "sym": "fn_get_id_     = reinterpret_cast<GetItemIdFn>(exe_base + 0x1E27B60ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1E288B0",
+      "new_rva": "0x1E288B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 219,
+          "sym": "fn_notify_one_ = reinterpret_cast<NotifyItemMatchFn>(exe_base + 0x1E288B0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x1E71DE0",
+      "new_rva": "0x1E71DE0",
+      "section": ".text",
+      "hook_name": "DragHandler",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 763,
+          "sym": "kRvaDragHandler"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x2026BE0",
+      "new_rva": "0x2026BE0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "auto_tool_switch.hpp",
+          "line": 643,
+          "sym": "s_fn_get_variant_mgr   = reinterpret_cast<GetVariantMgrFn>(exe_base + 0x2026BE0U"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x202AC50",
+      "new_rva": "0x202AC50",
+      "section": ".text",
+      "hook_name": "PWTimeLine::GetCurrentFrame",
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 557,
+          "sym": "kRvaTimelineGetFrame"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "F20F104120C3CCCCCCCCCCCCCCCCCCCC"
+      }
+    },
+    {
+      "old_rva": "0x202ACF0",
+      "new_rva": "0x202ACF0",
+      "section": ".text",
+      "hook_name": "PWTimeLine::SetCurrentFrame",
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 551,
+          "sym": "kRvaTimelineSetFrame"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "F20F114920C3CCCCCCCCCCCCCCCCCCCC"
+      }
+    },
+    {
+      "old_rva": "0x20C7320",
+      "new_rva": "0x20C7320",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "playback_scrub_turbo.hpp",
+          "line": 124,
+          "sym": "fn_clip_speed_      = exe_base ? reinterpret_cast<ClipGetSpeedFn>(exe_base + 0x2"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20EADA0",
+      "new_rva": "0x20EADA0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 316,
+          "sym": "fn_pwstr_ctor_    = reinterpret_cast<PWStrCtorFn>(exe_base + 0x20EADA0ULL);"
+        },
+        {
+          "file": "turbo_preferences_ui.hpp",
+          "line": 47,
+          "sym": "fn_pwstr_ctor_ascii_   = reinterpret_cast<PWStrCtorAsciiFn>(exe_base + 0x20EADA0"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20EAF70",
+      "new_rva": "0x20EAF70",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 317,
+          "sym": "fn_pwstr_dtor_    = reinterpret_cast<PWStrDtorFn>(exe_base + 0x20EAF70ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20EB3F0",
+      "new_rva": "0x20EB3F0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "freeze_killers_v27.hpp",
+          "line": 108,
+          "sym": "fn_str_data_ = reinterpret_cast<WStr1Fn>(exe_base + 0x20EB3F0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 640,
+          "sym": "fn_str_data_    = reinterpret_cast<WStr1Fn>(exe_base + 0x20EB3F0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 1508,
+          "sym": "fn_str_data_   = reinterpret_cast<WStr1Fn>(exe_base + 0x20EB3F0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20F0F40",
+      "new_rva": "0x20F0F40",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "playback_scrub_turbo.hpp",
+          "line": 123,
+          "sym": "fn_pwstr_eq_        = exe_base ? reinterpret_cast<PwStrEqFn>(exe_base + 0x20F0F4"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20F74C0",
+      "new_rva": "0x20F74C0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 93,
+          "sym": "fn_buf_resize_   = reinterpret_cast<PWByteBufResizeFn>(exe_base + 0x20F74C0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20F81E0",
+      "new_rva": "0x20F81E0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 91,
+          "sym": "fn_stream_read_  = reinterpret_cast<PWStreamReadFn>(exe_base + 0x20F81E0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20F87B0",
+      "new_rva": null,
+      "section": ".text",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 92,
+          "sym": "fn_stream_be64_  = reinterpret_cast<PWStreamReadBE64Fn>(exe_base + 0x20F87B0ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20F87E0",
+      "new_rva": "0x20F87E0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 90,
+          "sym": "fn_stream_seek_  = reinterpret_cast<PWStreamSeekFn>(exe_base + 0x20F87E0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20F92E0",
+      "new_rva": "0x20F92E0",
+      "section": ".text",
+      "hook_name": "SpinLock_Lock",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 328,
+          "sym": "kRvaSpinLockLock"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C2408574883EC20488911488BFA"
+      }
+    },
+    {
+      "old_rva": "0x20F9E20",
+      "new_rva": "0x20F9E20",
+      "section": ".text",
+      "hook_name": "ScopedLock::Ctor",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 781,
+          "sym": "kRvaScopedLockCtor"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "40534883EC20488D0583FD4D0248895108"
+      }
+    },
+    {
+      "old_rva": "0x20F9F10",
+      "new_rva": "0x20F9F10",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 5367,
+          "sym": "g_fn_rw_unlock = reinterpret_cast<void(__fastcall*)(void*)>(base + 0x20F9F10ULL)"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 6616,
+          "sym": "g_fn_rw_unlock = reinterpret_cast<void(__fastcall*)(void*)>(base + 0x20F9F10ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20F9F20",
+      "new_rva": "0x20F9F20",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 5060,
+          "sym": "const auto fn_te_notify    = reinterpret_cast<TeNotifyFn>(exe_base + 0x20F9F20UL"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x20FD360",
+      "new_rva": "0x20FD360",
+      "section": ".text",
+      "hook_name": "VirtualAllocWrap",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 346,
+          "sym": "kRvaVirtAllocWrap"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "4863D141B80030100033C9448D4904"
+      }
+    },
+    {
+      "old_rva": "0x20FD380",
+      "new_rva": "0x20FD380",
+      "section": ".text",
+      "hook_name": "VirtualFreeWrap",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 355,
+          "sym": "kRvaVirtFreeWrap"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "33D241B80080000048FF2581F32E02"
+      }
+    },
+    {
+      "old_rva": "0x20FDD20",
+      "new_rva": "0x20FDD20",
+      "section": ".text",
+      "hook_name": "PWFile::CreateFileW_Wrapper",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 432,
+          "sym": "kRvaPWFileCreateWrap"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 20,
+        "hex": "48895C2408488974241048897C24184C89642420"
+      }
+    },
+    {
+      "old_rva": "0x210CB40",
+      "new_rva": "0x210CB40",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 604,
+          "sym": "fn_color_b_          = reinterpret_cast<ColorByteFn>(exe_base + 0x210CB40ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x210CB50",
+      "new_rva": "0x210CB50",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 603,
+          "sym": "fn_color_g_          = reinterpret_cast<ColorByteFn>(exe_base + 0x210CB50ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x210CB60",
+      "new_rva": "0x210CB60",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 602,
+          "sym": "fn_color_r_          = reinterpret_cast<ColorByteFn>(exe_base + 0x210CB60ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x22A1100",
+      "new_rva": "0x22A1100",
+      "section": ".text",
+      "hook_name": "IsDescendantLayer",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 161,
+          "sym": "kRvaIsDescendantLayer"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241848896C24204889542410"
+      }
+    },
+    {
+      "old_rva": "0x22A1260",
+      "new_rva": "0x22A1260",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 592,
+          "sym": "fn_is_passthrough_ = reinterpret_cast<Int1Fn>(exe_base + 0x22A1260ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x22A15E0",
+      "new_rva": "0x22A15E0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 600,
+          "sym": "fn_has_prop_         = reinterpret_cast<HasPropFn>(exe_base + 0x22A15E0ULL);"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 4942,
+          "sym": "const auto fn_has_prop = reinterpret_cast<HasPropFn>(exe_base + 0x22A15E0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x22A2250",
+      "new_rva": "0x22A2250",
+      "section": ".text",
+      "hook_name": "PWLayer::HasAncestorFlag16C",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 500,
+          "sym": "kRvaAncestorFlag16C"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48896C2420564883EC20F6816C01000001"
+      }
+    },
+    {
+      "old_rva": "0x22A2550",
+      "new_rva": "0x22A2550",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 593,
+          "sym": "fn_has_flag_       = reinterpret_cast<Int2Fn>(exe_base + 0x22A2550ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x22ADB30",
+      "new_rva": "0x22ADB30",
+      "section": ".text",
+      "hook_name": "CountLayersRecursive",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 920,
+          "sym": "kRvaCountLayersRec"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C242048894C2408"
+      }
+    },
+    {
+      "old_rva": "0x22AE6D0",
+      "new_rva": "0x22AE6D0",
+      "section": ".text",
+      "hook_name": "CollectSelectedLayersRec",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 914,
+          "sym": "kRvaCollectSelected"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C24184889742420"
+      }
+    },
+    {
+      "old_rva": "0x22B0B50",
+      "new_rva": "0x22B0B50",
+      "section": ".text",
+      "hook_name": "PWLayerManager::SetCurrentLayer",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 394,
+          "sym": "kRvaLayerMgrSetCur"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241848897424204889542410"
+      }
+    },
+    {
+      "old_rva": "0x22C5C70",
+      "new_rva": "0x22C5C70",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 598,
+          "sym": "fn_get_prop_sp_      = reinterpret_cast<GetPropSpFn>(exe_base + 0x22C5C70ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x22D9790",
+      "new_rva": "0x22D9790",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 597,
+          "sym": "fn_get_prop_cb20_    = reinterpret_cast<GetPropPtrFn>(exe_base + 0x22D9790ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x22D99B0",
+      "new_rva": "0x22D99B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 596,
+          "sym": "fn_get_prop_ptr_     = reinterpret_cast<GetPropPtrFn>(exe_base + 0x22D99B0ULL);"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 4943,
+          "sym": "const auto fn_get_ptr  = reinterpret_cast<GetPropPtrFn>(exe_base + 0x22D99B0ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2490BE0",
+      "new_rva": "0x2490BE0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 591,
+          "sym": "fn_mip_scale_      = reinterpret_cast<Double1Fn>(exe_base + 0x2490BE0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x24D7E30",
+      "new_rva": "0x24D7E30",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 599,
+          "sym": "fn_xf_is_identity_   = reinterpret_cast<Int1Fn>(exe_base + 0x24D7E30ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x250FF30",
+      "new_rva": "0x250FF30",
+      "section": ".text",
+      "hook_name": "CompositeLayerStackIntoOffscreen",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 179,
+          "sym": "kRvaCompositeStack"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC24A8FAFFFF"
+      }
+    },
+    {
+      "old_rva": "0x25D5690",
+      "new_rva": "0x25D5690",
+      "section": ".text",
+      "hook_name": "Render3DLayerPreview",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 593,
+          "sym": "kRvaRender3DPreview"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC2458F9FFFF"
+      }
+    },
+    {
+      "old_rva": "0x25D6020",
+      "new_rva": "0x25D6020",
+      "section": ".text",
+      "hook_name": "Render3DLayerToOffscreen",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 587,
+          "sym": "kRvaRender3DToOffscreen"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4555356574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x26B6C30",
+      "new_rva": "0x26B6C30",
+      "section": ".text",
+      "hook_name": "Copy3DReadbackToOffscreen",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 473,
+          "sym": "kRvaCopy3DReadback"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24184889742420"
+      }
+    },
+    {
+      "old_rva": "0x26B7220",
+      "new_rva": "0x26B7220",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1471,
+          "sym": "fn_reset_mgr_    = reinterpret_cast<ResetMgrFn>(exe_base + 0x26B7220ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x26B7290",
+      "new_rva": "0x26B7290",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1472,
+          "sym": "fn_init_mgr_     = reinterpret_cast<InitMgrFn>(exe_base + 0x26B7290ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x26B7A60",
+      "new_rva": "0x26B7A60",
+      "section": ".text",
+      "hook_name": "C3DReadbackMgr::Begin",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 718,
+          "sym": "kRvaReadbackMgrBegin"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084889542410574883EC30"
+      }
+    },
+    {
+      "old_rva": "0x26D0ED0",
+      "new_rva": "0x26D0ED0",
+      "section": ".text",
+      "hook_name": "PWFloodFill::Execute",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 405,
+          "sym": "kRvaFloodFillExecute"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "4C8BDC55535657498D6BA14881ECF8000000"
+      }
+    },
+    {
+      "old_rva": "0x26D7B30",
+      "new_rva": "0x26D7B30",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 100,
+          "sym": "fn_render_ref_rect_  = reinterpret_cast<RenderRefRectFn>(exe_base + 0x26D7B30ULL"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x29BBEA0",
+      "new_rva": "0x29BBEA0",
+      "section": ".text",
+      "hook_name": "PWCanvasModel::dtor_body",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 823,
+          "sym": "kRvaCanvasModelDtor"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084889742410574883EC20"
+      }
+    },
+    {
+      "old_rva": "0x29BD700",
+      "new_rva": "0x29BD700",
+      "section": ".text",
+      "hook_name": "RebuildAllLayerPanelViews",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 886,
+          "sym": "kRvaRebuildLayerPanels"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048896C2418488974242057"
+      }
+    },
+    {
+      "old_rva": "0x29F3580",
+      "new_rva": "0x29F3580",
+      "section": ".text",
+      "hook_name": "NotifyChildrenChanged",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 908,
+          "sym": "kRvaNotifyChildren"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895424105356574881EC80000000"
+      }
+    },
+    {
+      "old_rva": "0x2A060C0",
+      "new_rva": "0x2A060C0",
+      "section": ".text",
+      "hook_name": "SyncTimelineTracksAndNotify",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 879,
+          "sym": "kRvaSyncTimelineTracks"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048896C2418488974242057"
+      }
+    },
+    {
+      "old_rva": "0x2A70A80",
+      "new_rva": "0x2A70A80",
+      "section": ".text",
+      "hook_name": "Rebuild3DSpecialLayerIndex",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 893,
+          "sym": "kRvaRebuild3DIndex"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 22,
+        "hex": "48895C2410574883EC40488BD148C744242000000000"
+      }
+    },
+    {
+      "old_rva": "0x2A83530",
+      "new_rva": "0x2A83530",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "auto_tool_switch.hpp",
+          "line": 642,
+          "sym": "s_fn_get_main_tool_mgr = reinterpret_cast<GetMainToolMgrFn>(exe_base + 0x2A83530"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2A86C80",
+      "new_rva": "0x2A86C80",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "auto_tool_switch.hpp",
+          "line": 607,
+          "sym": "fn_is_busy_      = reinterpret_cast<IsBusyFn>(exe_base + 0x2A86C80ULL);"
+        },
+        {
+          "file": "auto_tool_switch.hpp",
+          "line": 654,
+          "sym": "fn_is_busy_ = reinterpret_cast<IsBusyFn>(exe_base + 0x2A86C80ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2A93DF0",
+      "new_rva": "0x2A93DF0",
+      "section": ".text",
+      "hook_name": "PWToolManager::SelectSubTool",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 399,
+          "sym": "kRvaSelectSubTool"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241848897424204889542410"
+      }
+    },
+    {
+      "old_rva": "0x2A9BA70",
+      "new_rva": "0x2A9BA70",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "smooth_viewport.hpp",
+          "line": 197,
+          "sym": "fn_canvas_to_view_ = reinterpret_cast<CanvasCanvasToViewFn>(exe_base + 0x2A9BA70"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2AA1610",
+      "new_rva": "0x2AA1610",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "smooth_viewport.hpp",
+          "line": 194,
+          "sym": "fn_get_rot_        = reinterpret_cast<CanvasGetRotationFn>(exe_base + 0x2AA1610U"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2AA2360",
+      "new_rva": "0x2AA2360",
+      "section": ".text",
+      "hook_name": "CanvasView::GetScale",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 624,
+          "sym": "kRvaCanvasGetScale"
+        },
+        {
+          "file": "smooth_viewport.hpp",
+          "line": 193,
+          "sym": "fn_get_scale_      = reinterpret_cast<CanvasGetScaleFn>(exe_base + 0x2AA2360ULL)"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048897C241855488D6C24C0"
+      }
+    },
+    {
+      "old_rva": "0x2AAD610",
+      "new_rva": "0x2AAD610",
+      "section": ".text",
+      "hook_name": "CanvasView::SetRotationCore",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 615,
+          "sym": "kRvaCanvasSetRotationCore"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4488958104889701855574156"
+      }
+    },
+    {
+      "old_rva": "0x2AAD880",
+      "new_rva": "0x2AAD880",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "smooth_viewport.hpp",
+          "line": 195,
+          "sym": "fn_set_rot_anchor_ = reinterpret_cast<CanvasSetRotAnchorFn>(exe_base + 0x2AAD880"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2AAE5F0",
+      "new_rva": "0x2AAE5F0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "smooth_viewport.hpp",
+          "line": 198,
+          "sym": "fn_scroll_by_      = reinterpret_cast<CanvasScrollByFn>(exe_base + 0x2AAE5F0ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2AAF840",
+      "new_rva": "0x2AAF840",
+      "section": ".text",
+      "hook_name": "CanvasView::SetZoomCore",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 607,
+          "sym": "kRvaCanvasSetZoomCore"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "488BC44889581055565741564157488D68C8"
+      }
+    },
+    {
+      "old_rva": "0x2AB5BC0",
+      "new_rva": "0x2AB5BC0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "smooth_viewport.hpp",
+          "line": 196,
+          "sym": "fn_view_to_canvas_ = reinterpret_cast<CanvasViewToCanvasFn>(exe_base + 0x2AB5BC0"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2AFFDE0",
+      "new_rva": "0x2AFFDE0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "auto_tool_switch.hpp",
+          "line": 644,
+          "sym": "s_fn_find_node_by_uuid = reinterpret_cast<FindNodeByUuidFn>(exe_base + 0x2AFFDE0"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x2CFAB50",
+      "new_rva": "0x2CFAB50",
+      "section": ".text",
+      "hook_name": "PWTimeLineCtrl::StartPlayback",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 799,
+          "sym": "kRvaTimelineCtrlStart"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48896C2410488974241848897C2420"
+      }
+    },
+    {
+      "old_rva": "0x2D553D0",
+      "new_rva": "0x2D553D0",
+      "section": ".text",
+      "hook_name": "PWTimeLineLayoutView::Draw",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 851,
+          "sym": "kRvaTlLayoutDraw"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "48895C241848896C2420565741564881EC90000000"
+      }
+    },
+    {
+      "old_rva": "0x2EC54E0",
+      "new_rva": "0x2EC54E0",
+      "section": ".text",
+      "hook_name": "PasteLayerSubtreeRecursive",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 873,
+          "sym": "kRvaPasteSubtree"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4555356574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x2FA4260",
+      "new_rva": "0x2FA4260",
+      "section": ".text",
+      "hook_name": "PWTimeControllBarView::Draw",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 839,
+          "sym": "kRvaTlRulerDraw"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x30637F0",
+      "new_rva": "0x30637F0",
+      "section": ".text",
+      "hook_name": "PWTimeLinePlayer::dtor",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 79,
+          "sym": "kRvaTimelineDtor"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "old_rva": "0x3063D50",
+      "new_rva": "0x3063D50",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "playback_scrub_turbo.hpp",
+          "line": 119,
+          "sym": "fn_get_clock_us_    = exe_base ? reinterpret_cast<TimelineGetClockUsFn>(exe_base"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x3063F20",
+      "new_rva": "0x3063F20",
+      "section": ".text",
+      "hook_name": "PWTimeLinePlayer::Start",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 74,
+          "sym": "kRvaTimelineStart"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "48895C24104889742418574881EC80000000"
+      }
+    },
+    {
+      "old_rva": "0x3064180",
+      "new_rva": "0x3064180",
+      "section": ".text",
+      "hook_name": "PWTimeLinePlayer::EmitFrame",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 544,
+          "sym": "kRvaTimelineEmitFrame"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048896C2418488974242057"
+      }
+    },
+    {
+      "old_rva": "0x3064500",
+      "new_rva": "0x3064500",
+      "section": ".text",
+      "hook_name": "PWTimeLinePlayer::OnTimerTick",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 806,
+          "sym": "kRvaTimelinePlayerTick"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "488BC448895810488968184889702057"
+      }
+    },
+    {
+      "old_rva": "0x30C2B00",
+      "new_rva": "0x30C2B00",
+      "section": ".text",
+      "hook_name": "RotateTool::MouseDown",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 632,
+          "sym": "kRvaRotateToolMouseDown"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48895C242055565741564157488D6C24F0"
+      }
+    },
+    {
+      "old_rva": "0x30C2DB0",
+      "new_rva": "0x30C2DB0",
+      "section": ".text",
+      "hook_name": "RotateTool::MouseDrag",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 639,
+          "sym": "kRvaRotateToolMouseDrag"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "488BC44889581855565741564157488D6C2480"
+      }
+    },
+    {
+      "old_rva": "0x32E4170",
+      "new_rva": "0x32E4170",
+      "section": ".text",
+      "hook_name": "ParallelFor",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 169,
+          "sym": "kRvaParallelFor"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C2410574883EC50488BDA8BF9"
+      }
+    },
+    {
+      "old_rva": "0x33BF290",
+      "new_rva": "0x33BF290",
+      "section": ".text",
+      "hook_name": "PWOffscreen::MarkRectDirty",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 790,
+          "sym": "kRvaMarkRectDirty"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4053555741544155415641574881EC90000000"
+      }
+    },
+    {
+      "old_rva": "0x33BF710",
+      "new_rva": "0x33BF710",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 104,
+          "sym": "fn_off_init_alpha_   = reinterpret_cast<OffInitAlphaFn>(exe_base + 0x33BF710ULL)"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 642,
+          "sym": "fn_resize_      = reinterpret_cast<ResizeFn>(exe_base + 0x33BF710ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C05F0",
+      "new_rva": "0x33C05F0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 343,
+          "sym": "fn_off_init_      = reinterpret_cast<PWOffInitRgbaFn>(exe_base + 0x33C05F0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C0AA0",
+      "new_rva": "0x33C0AA0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 103,
+          "sym": "fn_off_create_sp_    = reinterpret_cast<OffCreateSpFn>(exe_base + 0x33C0AA0ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 342,
+          "sym": "fn_off_create_    = reinterpret_cast<PWOffCreateFn>(exe_base + 0x33C0AA0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C1EE0",
+      "new_rva": "0x33C1EE0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 101,
+          "sym": "fn_off_tile_idx_     = reinterpret_cast<OffTileIdxFn>(exe_base + 0x33C1EE0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 500,
+          "sym": "fn_get_tile_idx_  = reinterpret_cast<GetTileIdxFn>(exe_base + 0x33C1EE0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C2050",
+      "new_rva": "0x33C2050",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 102,
+          "sym": "fn_off_tile_rect_    = reinterpret_cast<OffTileRectFn>(exe_base + 0x33C2050ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C29D0",
+      "new_rva": "0x33C29D0",
+      "section": ".text",
+      "hook_name": "PWOffscreen::BoundsScan",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 506,
+          "sym": "kRvaOffscreenBounds"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "4C89442418488954241053555657"
+      }
+    },
+    {
+      "old_rva": "0x33C3390",
+      "new_rva": "0x33C3390",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 320,
+          "sym": "fn_get_def_alpha_ = reinterpret_cast<OffIntFn>(exe_base + 0x33C3390ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C3AB0",
+      "new_rva": "0x33C3AB0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1470,
+          "sym": "fn_is_valid_     = reinterpret_cast<IsTileValidFn>(exe_base + 0x33C3AB0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1718,
+          "sym": "fn_is_valid_     = reinterpret_cast<IsValidFn>(exe_base + 0x33C3AB0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C3BD0",
+      "new_rva": "0x33C3BD0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 321,
+          "sym": "fn_is_tile_alloc_ = reinterpret_cast<OffTileAllocFn>(exe_base + 0x33C3BD0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C76C0",
+      "new_rva": "0x33C76C0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1719,
+          "sym": "fn_mark_valid_   = reinterpret_cast<MarkValidFn>(exe_base + 0x33C76C0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C8560",
+      "new_rva": "0x33C8560",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 939,
+          "sym": "fn_acc_ctor_   = reinterpret_cast<AccCtorFn>(exe_base + 0x33C8560ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 322,
+          "sym": "fn_acc_ctor_      = reinterpret_cast<AccCtorFn>(exe_base + 0x33C8560ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 579,
+          "sym": "fn_lock_ctor_   = reinterpret_cast<LockCtorFn>(exe_base + 0x33C8560ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 106,
+          "sym": "fn_lock_ctor_        = reinterpret_cast<LockCtorFn>(exe_base + 0x33C8560ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1066,
+          "sym": "fn_lock_ctor_  = reinterpret_cast<LockCtorFn>(exe_base + 0x33C8560ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1720,
+          "sym": "fn_lock_ctor_    = reinterpret_cast<LockCtorFn>(exe_base + 0x33C8560ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 345,
+          "sym": "fn_acc_ctor_      = reinterpret_cast<TileAccCtorFn>(exe_base + 0x33C8560ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 647,
+          "sym": "fn_lock_ctor_   = reinterpret_cast<LockCtorFn>(exe_base + 0x33C8560ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C85B0",
+      "new_rva": "0x33C85B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 940,
+          "sym": "fn_acc_dtor_   = reinterpret_cast<AccDtorFn>(exe_base + 0x33C85B0ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 323,
+          "sym": "fn_acc_dtor_      = reinterpret_cast<AccDtorFn>(exe_base + 0x33C85B0ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 580,
+          "sym": "fn_lock_dtor_   = reinterpret_cast<Void1Fn>(exe_base + 0x33C85B0ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 107,
+          "sym": "fn_lock_dtor_        = reinterpret_cast<Void1Fn>(exe_base + 0x33C85B0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1067,
+          "sym": "fn_lock_dtor_  = reinterpret_cast<Void1Fn>(exe_base + 0x33C85B0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1721,
+          "sym": "fn_lock_dtor_    = reinterpret_cast<Void1Fn>(exe_base + 0x33C85B0ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 346,
+          "sym": "fn_acc_dtor_      = reinterpret_cast<TileAccDtorFn>(exe_base + 0x33C85B0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 648,
+          "sym": "fn_lock_dtor_   = reinterpret_cast<Void1Fn>(exe_base + 0x33C85B0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C8740",
+      "new_rva": "0x33C8740",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 492,
+          "sym": "fn_lock_get_info_ = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8740ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C8750",
+      "new_rva": "0x33C8750",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.98,
+      "method": "caller_graph",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 943,
+          "sym": "fn_acc_rgb_    = reinterpret_cast<AccRgbFn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 327,
+          "sym": "fn_acc_rgb_       = reinterpret_cast<AccPtrFn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 583,
+          "sym": "fn_rgb_ptr_     = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 110,
+          "sym": "fn_rgb_ptr_          = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 498,
+          "sym": "fn_rgb_ptr_       = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 936,
+          "sym": "fn_rgb_ptr_      = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1791,
+          "sym": "fn_rgb_ptr_      = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1070,
+          "sym": "fn_rgb_ptr_    = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1724,
+          "sym": "fn_rgb_ptr_      = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 349,
+          "sym": "fn_acc_rgb_       = reinterpret_cast<TileAccPtrFn>(exe_base + 0x33C8750ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 692,
+          "sym": "fn_rgb_ptr_       = reinterpret_cast<Ptr1Fn>(exe_base + 0x33C8750ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C8780",
+      "new_rva": "0x33C8780",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 942,
+          "sym": "fn_acc_move_   = reinterpret_cast<AccMoveFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 325,
+          "sym": "fn_move_to_       = reinterpret_cast<TileAccMoveFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 582,
+          "sym": "fn_lock_seek_   = reinterpret_cast<LockSeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 109,
+          "sym": "fn_lock_seek_        = reinterpret_cast<LockSeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 5610,
+          "sym": "g_fn_lock_seek = reinterpret_cast<LockSeekFn>(base + 0x33C8780ULL);"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 6639,
+          "sym": "g_fn_lock_seek        = reinterpret_cast<LockSeekFn>(base + 0x33C8780ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 497,
+          "sym": "fn_lock_seek_     = reinterpret_cast<SeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 934,
+          "sym": "fn_lock_seek_    = reinterpret_cast<SeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1789,
+          "sym": "fn_lock_seek_    = reinterpret_cast<SeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1069,
+          "sym": "fn_lock_seek_  = reinterpret_cast<LockSeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1723,
+          "sym": "fn_lock_seek_    = reinterpret_cast<LockSeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 348,
+          "sym": "fn_acc_move_      = reinterpret_cast<TileAccMoveFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "turbo_renderer.hpp",
+          "line": 691,
+          "sym": "fn_lock_seek_     = reinterpret_cast<LockSeekFn>(exe_base + 0x33C8780ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 650,
+          "sym": "fn_lock_seek_   = reinterpret_cast<Void3IntFn>(exe_base + 0x33C8780ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C87B0",
+      "new_rva": "0x33C87B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "anim_preview_turbo.hpp",
+          "line": 941,
+          "sym": "fn_acc_lock_   = reinterpret_cast<AccLockFn>(exe_base + 0x33C87B0ULL);"
+        },
+        {
+          "file": "canvas_mt_turbo.hpp",
+          "line": 324,
+          "sym": "fn_acc_lock_      = reinterpret_cast<AccLockFn>(exe_base + 0x33C87B0ULL);"
+        },
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 581,
+          "sym": "fn_lock_rect_   = reinterpret_cast<LockRectFn>(exe_base + 0x33C87B0ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 108,
+          "sym": "fn_lock_rect_        = reinterpret_cast<LockRectFn>(exe_base + 0x33C87B0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1068,
+          "sym": "fn_lock_rect_  = reinterpret_cast<LockRectFn>(exe_base + 0x33C87B0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1722,
+          "sym": "fn_lock_rect_    = reinterpret_cast<LockRectFn>(exe_base + 0x33C87B0ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 347,
+          "sym": "fn_acc_lock_      = reinterpret_cast<TileAccLockFn>(exe_base + 0x33C87B0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33C89B0",
+      "new_rva": "0x33C89B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 649,
+          "sym": "fn_lock_all_    = reinterpret_cast<Int2Fn>(exe_base + 0x33C89B0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33CD050",
+      "new_rva": "0x33CD050",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 105,
+          "sym": "fn_off_clip_sel_     = reinterpret_cast<OffClipSelFn>(exe_base + 0x33CD050ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33CE280",
+      "new_rva": "0x33CE280",
+      "section": ".text",
+      "hook_name": "PWOffscreen::ClearRect",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 648,
+          "sym": "kRvaPWOffClearRect"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x33CE760",
+      "new_rva": "0x33CE760",
+      "section": ".text",
+      "hook_name": "DrawLineAlphaZero",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 208,
+          "sym": "kRvaDrawLineAlphaZero"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "4053565741554883EC48418BF1418BD8"
+      }
+    },
+    {
+      "old_rva": "0x33CEEF0",
+      "new_rva": "0x33CEEF0",
+      "section": ".text",
+      "hook_name": "PWOffscreen::CompositeRect",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 661,
+          "sym": "kRvaPWOffCompositeRect"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC2468FCFFFF"
+      }
+    },
+    {
+      "old_rva": "0x33D07C0",
+      "new_rva": "0x33D07C0",
+      "section": ".text",
+      "hook_name": "PWOffscreen::CopyRectSimple",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 681,
+          "sym": "kRvaPWOffCopyRectSimple"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 20,
+        "hex": "48895C2408488974241048897C24184C89742420"
+      }
+    },
+    {
+      "old_rva": "0x33D5160",
+      "new_rva": "0x33D5160",
+      "section": ".text",
+      "hook_name": "PWOffscreen::FillRect",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 667,
+          "sym": "kRvaPWOffFillRect"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4055535657415441564157488DAC2420FFFFFF"
+      }
+    },
+    {
+      "old_rva": "0x33D68C0",
+      "new_rva": "0x33D68C0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1076,
+          "sym": "fn_mark_dirty_ = reinterpret_cast<Void1Fn>(exe_base + 0x33D68C0ULL);"
+        },
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 344,
+          "sym": "fn_mark_dirty_    = reinterpret_cast<PWOffMarkDirtyFn>(exe_base + 0x33D68C0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33D6CD0",
+      "new_rva": "0x33D6CD0",
+      "section": ".text",
+      "hook_name": "PWOffscreen::UniformTileCheck",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 512,
+          "sym": "kRvaUniformTileCheck"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "old_rva": "0x33DC090",
+      "new_rva": "0x33DC090",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1798,
+          "sym": "fn_read_col_     = reinterpret_cast<ReadRightColFn>(exe_base + 0x33DC090ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33DC280",
+      "new_rva": "0x33DC280",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1799,
+          "sym": "fn_read_row_     = reinterpret_cast<ReadBotRowFn>(exe_base + 0x33DC280ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33E1860",
+      "new_rva": "0x33E1860",
+      "section": ".text",
+      "hook_name": "PWOffscreen::BilinearResample",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 526,
+          "sym": "kRvaBilinearResample"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24205556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x33E3970",
+      "new_rva": "0x33E3970",
+      "section": ".text",
+      "hook_name": "PWOffscreen::AreaBoxResample",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 520,
+          "sym": "kRvaAreaBoxResample"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4555356574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x33EBD20",
+      "new_rva": "0x33EBD20",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 944,
+          "sym": "fn_iter_ctor_    = reinterpret_cast<IterCtorFn>(exe_base + 0x33EBD20ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1796,
+          "sym": "fn_iter_ctor_    = reinterpret_cast<IterCtorFn>(exe_base + 0x33EBD20ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33EBD70",
+      "new_rva": "0x33EBD70",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 589,
+          "sym": "fn_iter_ctor_   = reinterpret_cast<IterCtorFn>(exe_base + 0x33EBD70ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 116,
+          "sym": "fn_iter_ctor_        = reinterpret_cast<IterCtorFn>(exe_base + 0x33EBD70ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1074,
+          "sym": "fn_iter_ctor_  = reinterpret_cast<IterCtorFn>(exe_base + 0x33EBD70ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 651,
+          "sym": "fn_iter_ctor_   = reinterpret_cast<IterCtorFn>(exe_base + 0x33EBD70ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x33EBF00",
+      "new_rva": "0x33EBF00",
+      "section": ".text",
+      "hook_name": "TileIterator::Init",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 599,
+          "sym": "kRvaTileIteratorInit"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C2420555657415641574883EC60"
+      }
+    },
+    {
+      "old_rva": "0x33EC0E0",
+      "new_rva": "0x33EC0E0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 590,
+          "sym": "fn_iter_next_   = reinterpret_cast<IterNextFn>(exe_base + 0x33EC0E0ULL);"
+        },
+        {
+          "file": "csp_smart_fill.hpp",
+          "line": 117,
+          "sym": "fn_iter_next_        = reinterpret_cast<IterNextFn>(exe_base + 0x33EC0E0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 945,
+          "sym": "fn_iter_next_    = reinterpret_cast<IterNextFn>(exe_base + 0x33EC0E0ULL);"
+        },
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 1797,
+          "sym": "fn_iter_next_    = reinterpret_cast<IterNextFn>(exe_base + 0x33EC0E0ULL);"
+        },
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1075,
+          "sym": "fn_iter_next_  = reinterpret_cast<IterNextFn>(exe_base + 0x33EC0E0ULL);"
+        },
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 652,
+          "sym": "fn_iter_next_   = reinterpret_cast<IterNextFn>(exe_base + 0x33EC0E0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x3406890",
+      "new_rva": "0x3406890",
+      "section": ".text",
+      "hook_name": "PWBlockRender::Render",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 52,
+          "sym": "kRvaPWBlockRender"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "40534883EC408B8198000000488BD9"
+      }
+    },
+    {
+      "old_rva": "0x340FFE0",
+      "new_rva": "0x340FFE0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "running_file_history.hpp",
+          "line": 63,
+          "sym": "fn_tile_lock_       = reinterpret_cast<TileHandleLockFn>(exe_base + 0x340FFE0ULL"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x3410040",
+      "new_rva": "0x3410040",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 5366,
+          "sym": "g_fn_tb_unlock = reinterpret_cast<void(__fastcall*)(void*)>(base + 0x3410040ULL)"
+        },
+        {
+          "file": "dllmain.cpp",
+          "line": 6615,
+          "sym": "g_fn_tb_unlock = reinterpret_cast<void(__fastcall*)(void*)>(base + 0x3410040ULL)"
+        },
+        {
+          "file": "running_file_history.hpp",
+          "line": 64,
+          "sym": "fn_tile_unlock_     = reinterpret_cast<TileHandleUnlockFn>(exe_base + 0x3410040U"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x3415DB0",
+      "new_rva": "0x3415DB0",
+      "section": ".text",
+      "hook_name": "PWZLib::Adler32",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 422,
+          "sym": "kRvaPWZLibAdler32"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C2408574883EC208BFA488BD9"
+      }
+    },
+    {
+      "old_rva": "0x3415F20",
+      "new_rva": "0x3415F20",
+      "section": ".text",
+      "hook_name": "PWZLib::DeflateCore",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 68,
+          "sym": "kRvaPWZLibDeflateCore"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4053565741544155415641574881EC70010000"
+      }
+    },
+    {
+      "old_rva": "0x3416270",
+      "new_rva": "0x3416270",
+      "section": ".text",
+      "hook_name": "PWZLib::InflateCore",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 412,
+          "sym": "kRvaPWZLibInflateCore"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4C8BDC49895B084989731845894B2049895310"
+      }
+    },
+    {
+      "old_rva": "0x3418360",
+      "new_rva": "0x3418360",
+      "section": ".text",
+      "hook_name": "SQLite::SchemaPairFind",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 532,
+          "sym": "kRvaSqlSchemaPairFind"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "old_rva": "0x3418CD0",
+      "new_rva": "0x3418CD0",
+      "section": ".text",
+      "hook_name": "EnsureTableColumnsCached",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 268,
+          "sym": "kRvaEnsureTableCols"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "48895C240848895424105556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x341B6E0",
+      "new_rva": "0x341B6E0",
+      "section": ".text",
+      "hook_name": "FillTileSubRect",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 702,
+          "sym": "kRvaFillTileSubRect"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "4C8BDC4D894B205356574883EC70"
+      }
+    },
+    {
+      "old_rva": "0x341BFB0",
+      "new_rva": "0x341BFB0",
+      "section": ".text",
+      "hook_name": "FillTileFull",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 709,
+          "sym": "kRvaFillTileFull"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "488BC457415441564883EC704883791800"
+      }
+    },
+    {
+      "old_rva": "0x3423AA0",
+      "new_rva": "0x3423AA0",
+      "section": ".text",
+      "hook_name": "ViewportBilinear1Px",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 747,
+          "sym": "kRvaViewportBilinear1Px"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x3424790",
+      "new_rva": "0x3424790",
+      "section": ".text",
+      "hook_name": "ViewportBilinear4Px",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 117,
+          "sym": "kRvaViewportBilinear4Px"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x3425180",
+      "new_rva": "0x3425180",
+      "section": ".text",
+      "hook_name": "ViewportAreaBox4Px",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 200,
+          "sym": "kRvaViewportAreaBox4Px"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x343AD50",
+      "new_rva": "0x343AD50",
+      "section": ".text",
+      "hook_name": "ViewportNearestResample",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 338,
+          "sym": "kRvaViewportNearest"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4535556574154415541564157"
+      }
+    },
+    {
+      "old_rva": "0x343CB20",
+      "new_rva": "0x343CB20",
+      "section": ".text",
+      "hook_name": "Bilinear4_Helper",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 188,
+          "sym": "kRvaBilinear4Helper"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 25,
+        "hex": "488BC44889580848896810488970184889782041564883EC60"
+      }
+    },
+    {
+      "old_rva": "0x343DB90",
+      "new_rva": "0x343DB90",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 5061,
+          "sym": "const auto fn_mark_partial = reinterpret_cast<MarkPartialFn>(exe_base + 0x343DB9"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x343DC50",
+      "new_rva": "0x343DC50",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1792,
+          "sym": "const auto fn_tile_inv = reinterpret_cast<Void1Fn>(exe_base + 0x343DC50ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x343DEB0",
+      "new_rva": "0x343DEB0",
+      "section": ".text",
+      "hook_name": "TileEntry::UnlockWrite",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 363,
+          "sym": "kRvaTileUnlockWrite"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "40534883EC20488BD94883C138E87E21FDFF"
+      }
+    },
+    {
+      "old_rva": "0x3458940",
+      "new_rva": "0x3458940",
+      "section": ".text",
+      "hook_name": "TileSlabBlock::LockSlot",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 740,
+          "sym": "kRvaTileSlabLockSlot"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C241848897C2420"
+      }
+    },
+    {
+      "old_rva": "0x345CF00",
+      "new_rva": "0x345CF00",
+      "section": ".text",
+      "hook_name": "PWZLibSwapCompressor::Compress",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 57,
+          "sym": "kRvaSwapCompress"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C24184889742420"
+      }
+    },
+    {
+      "old_rva": "0x345CF90",
+      "new_rva": "0x345CF90",
+      "section": ".text",
+      "hook_name": "PWZLibSwapCompressor::Decompress",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 62,
+          "sym": "kRvaSwapDecompress"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "old_rva": "0x3468E50",
+      "new_rva": "0x3468E50",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 84,
+          "sym": "fn_prepare16_v2_ = reinterpret_cast<SqlitePrepare16V2Fn34>(exe_base + 0x3468E50U"
+        },
+        {
+          "file": "sqlite_turbo.hpp",
+          "line": 192,
+          "sym": "fn_prepare16_v2_ = reinterpret_cast<SqlitePrepare16V2Fn>(exe_base + 0x3468E50ULL"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x3469970",
+      "new_rva": "0x3469970",
+      "section": ".text",
+      "hook_name": "SQLite_winAccess",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 231,
+          "sym": "kRvaSqliteWinAccess"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "40554154415641574883EC78488B05A519D601"
+      }
+    },
+    {
+      "old_rva": "0x3469BB0",
+      "new_rva": "0x3469BB0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 85,
+          "sym": "fn_step_         = reinterpret_cast<SqliteStepFn34>(exe_base + 0x3469BB0ULL);"
+        },
+        {
+          "file": "sqlite_turbo.hpp",
+          "line": 193,
+          "sym": "fn_step_         = reinterpret_cast<SqliteStepFn>(exe_base + 0x3469BB0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x346A7B0",
+      "new_rva": "0x346A7B0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 89,
+          "sym": "fn_col_int64_    = reinterpret_cast<SqliteColInt64Fn>(exe_base + 0x346A7B0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x346A8A0",
+      "new_rva": "0x346A8A0",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 87,
+          "sym": "fn_col_text_     = reinterpret_cast<SqliteColTextFn>(exe_base + 0x346A8A0ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x346AB60",
+      "new_rva": "0x346AB60",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 88,
+          "sym": "fn_col_bytes_    = reinterpret_cast<SqliteColBytesFn>(exe_base + 0x346AB60ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x346AE20",
+      "new_rva": "0x346AE20",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "file_load_turbo.hpp",
+          "line": 86,
+          "sym": "fn_finalize_     = reinterpret_cast<SqliteFinalizeFn34>(exe_base + 0x346AE20ULL)"
+        },
+        {
+          "file": "sqlite_turbo.hpp",
+          "line": 194,
+          "sym": "fn_finalize_     = reinterpret_cast<SqliteFinalizeFn>(exe_base + 0x346AE20ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x34983C0",
+      "new_rva": "0x34983C0",
+      "section": ".text",
+      "hook_name": "sqlite3_open_v2",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 104,
+          "sym": "kRvaSqliteOpenV2"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "488954241055574154415541574883EC60"
+      }
+    },
+    {
+      "old_rva": "0x34B09E0",
+      "new_rva": "0x34B09E0",
+      "section": ".text",
+      "hook_name": "sqlite3Close",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 492,
+          "sym": "kRvaSqliteCloseImpl"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48897C242041564883EC30448BF2488BF9"
+      }
+    },
+    {
+      "old_rva": "0x3703F40",
+      "new_rva": "0x3703F40",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "playback_scrub_turbo.hpp",
+          "line": 121,
+          "sym": "fn_track_get_layer_ = exe_base ? reinterpret_cast<TrackGetLayerFn>(exe_base + 0x"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x3723840",
+      "new_rva": "0x3723840",
+      "section": ".text",
+      "hook_name": "FindLayerItem",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 320,
+          "sym": "kRvaFindLayerItem"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084C894424184889542410"
+      }
+    },
+    {
+      "old_rva": "0x372D430",
+      "new_rva": "0x372D430",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "playback_scrub_turbo.hpp",
+          "line": 120,
+          "sym": "fn_tl_end_frame_    = exe_base ? reinterpret_cast<TimelineEndFrameFn>(exe_base +"
+        },
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 75,
+          "sym": "fn_tl_end_frame_  = reinterpret_cast<TlEndFrameFn>(exe_base + 0x372D430ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x39D3DB8",
+      "new_rva": "0x39D3DB8",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "turbo_preferences_ui.hpp",
+          "line": 46,
+          "sym": "fn_csp_new_            = reinterpret_cast<CspNewFn>(exe_base + 0x39D3DB8ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x39D539A",
+      "new_rva": "0x39D539A",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 217,
+          "sym": "fn_dyn_cast_   = reinterpret_cast<RTDynamicCastFn>(exe_base + 0x39D539AULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x3B476C0",
+      "new_rva": "0x3B476C0",
+      "section": ".text",
+      "hook_name": "PWDBSQLiteChunk::Close",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 455,
+          "sym": "kRvaDbChunkClose"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C2410488974241848897C2420"
+      }
+    },
+    {
+      "old_rva": "0x3B47B10",
+      "new_rva": "0x3B47B10",
+      "section": ".text",
+      "hook_name": "PWDBSQLiteChunk::Open",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 451,
+          "sym": "kRvaDbChunkOpen"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "40555356574156488DAC2410FFFFFF"
+      }
+    },
+    {
+      "old_rva": "0x3B4B060",
+      "new_rva": "0x3B4B060",
+      "section": ".text",
+      "hook_name": "PWDBSQLiteChunk::ReadChunkSlot",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 481,
+          "sym": "kRvaReadChunkSlot"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4053565741544155415641574881EC10040000"
+      }
+    },
+    {
+      "old_rva": "0x3B4E010",
+      "new_rva": "0x3B4E010",
+      "section": ".text",
+      "hook_name": "PWDBSQLiteChunk::ExecChunkSqlRw",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 486,
+          "sym": "kRvaExecChunkSqlRw"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24184889742420574883EC70"
+      }
+    },
+    {
+      "old_rva": "0x3EF3830",
+      "new_rva": "0x3EF3830",
+      "section": ".text",
+      "hook_name": "RendererSimple::ResizeFBO",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 733,
+          "sym": "kRva3DResizeFboSimple"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24204C894424184889542410"
+      }
+    },
+    {
+      "old_rva": "0x3EF54A0",
+      "new_rva": "0x3EF54A0",
+      "section": ".text",
+      "hook_name": "RendererMain::ResizeFBO",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 727,
+          "sym": "kRva3DResizeFboMain"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "4C894424184889542410555356574156"
+      }
+    },
+    {
+      "old_rva": "0x403F1F1",
+      "new_rva": "0x403F1F1",
+      "section": ".text",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 283,
+          "sym": "kRvaPostReadPixelsFinishRet"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x40B9A90",
+      "new_rva": "0x40B9A90",
+      "section": ".text",
+      "hook_name": "PWLegacyUXWindowSurfaceImpl::dtor",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 99,
+          "sym": "kRvaUXSurfaceDtor"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "old_rva": "0x40BA560",
+      "new_rva": "0x40BA560",
+      "section": ".text",
+      "hook_name": "PWLegacyUXWindowSurfaceImpl::Draw",
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "same_rva_exact",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 94,
+          "sym": "kRvaUXSurfaceDraw"
+        }
+      ],
+      "prologue_audit": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "48895C241848896C2420565741564883EC70"
+      }
+    },
+    {
+      "old_rva": "0x43EC3A0",
+      "new_rva": "0x43EC3A0",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 226,
+          "sym": "kRvaIatStretchDIBits"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43EC3A8",
+      "new_rva": "0x43EC3A8",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 227,
+          "sym": "kRvaIatSelectClipRgn"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43EC7C8",
+      "new_rva": "0x43EC7C8",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 439,
+          "sym": "kRvaIatCreateFileW"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED1A0",
+      "new_rva": "0x43ED1A0",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 269,
+          "sym": "kRvaIatWglGetCurrentContext"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED1A8",
+      "new_rva": "0x43ED1A8",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 270,
+          "sym": "kRvaIatWglDeleteContext"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED1D0",
+      "new_rva": "0x43ED1D0",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 271,
+          "sym": "kRvaIatWglMakeCurrent"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED238",
+      "new_rva": "0x43ED238",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 272,
+          "sym": "kRvaIatGlReadPixels"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED290",
+      "new_rva": "0x43ED290",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 273,
+          "sym": "kRvaIatGlBindTexture"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED3B0",
+      "new_rva": "0x43ED3B0",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 274,
+          "sym": "kRvaIatGlDeleteTextures"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED410",
+      "new_rva": "0x43ED410",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 275,
+          "sym": "kRvaIatGlFinish"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED418",
+      "new_rva": "0x43ED418",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 276,
+          "sym": "kRvaIatGlFlush"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED460",
+      "new_rva": "0x43ED460",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 277,
+          "sym": "kRvaIatGlGetIntegerv"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED488",
+      "new_rva": "0x43ED488",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 278,
+          "sym": "kRvaIatGlIsTexture"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED4C8",
+      "new_rva": "0x43ED4C8",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 279,
+          "sym": "kRvaIatGlPixelStorei"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED4F8",
+      "new_rva": "0x43ED4F8",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 280,
+          "sym": "kRvaIatGlPopClientAttrib"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x43ED768",
+      "new_rva": "0x43ED768",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 228,
+          "sym": "kRvaIatSetClassLongPtrW"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x4595408",
+      "new_rva": "0x4595408",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "turbo_features_panel.hpp",
+          "line": 338,
+          "sym": "base_view_vtable_ = reinterpret_cast<void**>(exe_base + 0x4595408ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x460BC40",
+      "new_rva": "0x460BC40",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "running_file_history.hpp",
+          "line": 62,
+          "sym": "canvas_model_vtable_ = reinterpret_cast<uint64_t>(exe_base + 0x460BC40ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x4657EF0",
+      "new_rva": "0x4657EF0",
+      "section": ".rdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "composite_tile_cache.hpp",
+          "line": 83,
+          "sym": "expected_tl_vtable = exe_base ? reinterpret_cast<void*>(exe_base + 0x4657EF0ULL)"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x51C456C",
+      "new_rva": "0x51C456C",
+      "section": ".data",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 77,
+          "sym": "p_g_loop_play_    = reinterpret_cast<int32_t*>(exe_base + 0x51C456CULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x51D6850",
+      "new_rva": "0x51D6850",
+      "section": ".data",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 220,
+          "sym": "src_rtti_      = exe_base + 0x51D6850ULL;"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5238688",
+      "new_rva": "0x5238688",
+      "section": ".data",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "ui_turbo_engines.hpp",
+          "line": 221,
+          "sym": "dst_rtti_      = exe_base + 0x5238688ULL;"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x556A7E0",
+      "new_rva": "0x556A7E0",
+      "section": ".data",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "csp_theme.hpp",
+          "line": 5,
+          "sym": "// Reads Planeswalker::PWApplicationColor singleton at exe_base + 0x556A7E0:"
+        },
+        {
+          "file": "csp_theme.hpp",
+          "line": 88,
+          "sym": "const auto* app_col = *reinterpret_cast<const uint8_t* const*>(exe_base + 0x556A"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x559B5F4",
+      "new_rva": "0x559B5F4",
+      "section": ".data",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 286,
+          "sym": "kRvaGlewInitedFlag"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x55B17F0",
+      "new_rva": "0x55B17F0",
+      "section": ".data",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 1469,
+          "sym": "mgr_             = reinterpret_cast<C3DReadbackMgrLayout*>(exe_base + 0x55B17F0U"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x55D8F94",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "timeline_temp_loop.hpp",
+          "line": 76,
+          "sym": "p_toolbar_h_      = reinterpret_cast<const int32_t*>(exe_base + 0x55D8F94ULL);"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x56279D0",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "playback_scrub_turbo.hpp",
+          "line": 125,
+          "sym": "cel_param_name_     = exe_base ? reinterpret_cast<const void*>(exe_base + 0x5627"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5640C10",
+      "new_rva": "0x5640C10",
+      "section": ".data",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 1.0,
+      "method": "data_xref",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 287,
+          "sym": "kRvaBssGlCreateProgram"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5640C20",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 288,
+          "sym": "kRvaBssGlDeleteProgram"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5640CD0",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 289,
+          "sym": "kRvaBssGlIsProgram"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5640DA0",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 290,
+          "sym": "kRvaBssGlUseProgram"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5641968",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 291,
+          "sym": "kRvaBssGlBindFramebuffer"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5641988",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 292,
+          "sym": "kRvaBssGlDeleteFramebuffers"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x56419E8",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 293,
+          "sym": "kRvaBssGlIsFramebuffer"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5643878",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 294,
+          "sym": "kRvaBssGlBindFramebufferEXT"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5643890",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 295,
+          "sym": "kRvaBssGlDeleteFbosEXT"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x56438E8",
+      "new_rva": null,
+      "section": ".data",
+      "hook_name": null,
+      "status": "MISSING",
+      "confidence": 0.0,
+      "method": "none",
+      "refs": [
+        {
+          "file": "gl_state_turbo.hpp",
+          "line": 296,
+          "sym": "kRvaBssGlIsFramebufferEXT"
+        }
+      ]
+    },
+    {
+      "old_rva": "0x5800000",
+      "new_rva": "0x5800000",
+      "section": ".pdata",
+      "hook_name": null,
+      "status": "EXACT",
+      "confidence": 0.95,
+      "method": "same_rva_data",
+      "refs": [
+        {
+          "file": "dllmain.cpp",
+          "line": 5173,
+          "sym": "key_va >= g_exe_base && key_va < (g_exe_base + 0x5800000ULL) &&"
+        }
+      ]
+    }
+  ]
+}

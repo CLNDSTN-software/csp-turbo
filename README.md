@@ -1,0 +1,66 @@
+# CSP-Turbo
+
+Performance accelerator and workflow extension plugin for Clip Studio Paint (Windows x64).
+
+CSP-Turbo loads from Clip Studio Paint's plugin folder as a standard reversible runtime plugin. It never modifies `CLIPStudioPaint.exe` on disk and verifies the host binary SHA-256 against a versioned symbol map before attaching any hooks.
+
+## Features
+
+### Performance
+- Multi-core AVX2 layer compositing and viewport pan, zoom, and rotate.
+- Monitor-matched smooth zoom and rotate, plus orbital rotation around where your drag starts.
+- RAM frame and tile cache so timeline playback and scrubbing skip redrawing unchanged frames.
+- Accelerated brush strokes, 3D layer OpenGL state shadowing and readback, Timeline rendering, tear-free VSync playback, and high-precision playback timing.
+- Faster `.clip` loading and saving (fast RFC 1951 inflate, AVX2 Adler-32, SQLite tuning, fast undo/swap compression), faster startup, and lower UI lag on palette dragging, copy, paste, and undo.
+
+### Drawing and Fill
+- **Smart Fill:** Anti-aliased sub-pixel flood fill with gap closing and interactive post-fill leak fixing (click leak rings to seal and unfill, `Shift + drag` to draw a custom dam, `Shift + click` to flip the kept side, `Ctrl + drag` to let color through a pinch) directly inside Clip Studio Paint's Fill tool.
+- **Undo Tree / Redo Recovery:** Archives overwritten redo branches when you undo and draw again so you can recover steps by hotkey or browse and swap branches without losing current strokes.
+
+### Animation and Timeline
+- **Temporary Loop Points:** Non-destructive draggable In and Out handles on the Timeline ruler with frame or cel snapping.
+- **Canvas Playback Scrubbing & Clicks:** Drag sideways on the canvas during playback to scrub frames or cels, and click to pause or jump.
+- **Timeline Modifiers & Selection Sync:** `Ctrl`/`Alt` folder expand modifiers matching the Layer palette, plus automatic Timeline-to-Layer multi-cel selection sync.
+
+### Safety and Automation
+- **Actions+:** Visual block editor and script runner for auto-actions with live Clip Studio Paint step recording, `If` conditions, loops, layer search, and triggers on layer selection, cel changes, open, save, or shortcuts.
+- **Continuous Time-Travel Backup & Crash Recovery:** Background SQLite WAL tile snapshots with safe save protection, crash recovery into a separate copy, and optional suppression of Clip Studio Paint's freezing 15-minute auto-recovery.
+
+### Native Clip Studio Paint Panels
+All panels register as native dockable Clip Studio Paint palettes in the `Window` menu and sync live with Clip Studio Paint's Dark and Light themes:
+- `Window -> CSP Turbo` (streamlined `Tools`, `Performance`, and `General` tabs with folding sections and a pinned `Turbo on` / `Refresh canvas` bar)
+- `Window -> Redo Recovery`
+- `Window -> Time-Travel History`
+- `Window -> Actions+ Studio` and `Window -> My Actions+`
+
+## Directory Layout
+
+| Path | Purpose |
+| --- | --- |
+| `cpp/csp_turbo/` | C++20 plugin source (`CSP-Turbo-Core.dll`, loader shim `CSP-Turbo.dll`, unit and parity tests, and `build.ps1`). |
+| `profiles/` | Versioned SHA-256-pinned symbol and struct-offset maps (`csp_<sha8>.map`) and migration references. |
+| `docs/` | Architecture guides, Actions+ scripting reference, and CSP version migration playbook. |
+| `specs/` | Technical design specifications. |
+| `scripts/` | Build verifier (`verify_csp_turbo_dll.py`), symbol map builder (`build_csp_symbol_map.py`), version migration helper (`migrate_csp_version.py`), and history recovery CLI (`csp_history_recover.py`). |
+| `csp_turbo.ini` | Default live-reloading plugin configuration. |
+
+## Building from Source (Windows x64 / MSVC)
+
+Requires Visual Studio 2022 or newer with the Desktop C++ x64 build tools, PowerShell (`pwsh`), and Python 3 (`py -3`).
+
+```powershell
+# Build CSP-Turbo-Core.dll (bin\), CSP-Turbo.dll (cpp\csp_turbo\build\), and unit tests
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\cpp\csp_turbo\build.ps1
+
+# Run unit and bit-exact parity tests
+.\cpp\csp_turbo\build\csp_turbo_tests.exe
+
+# Verify hook prologues against installed CLIPStudioPaint.exe
+py -3 .\scripts\verify_csp_turbo_dll.py
+```
+
+## Installation
+
+1. Copy `cpp/csp_turbo/build/CSP-Turbo.dll`, `bin/CSP-Turbo-Core.dll`, `csp_turbo.ini`, and the `profiles/` folder into your Clip Studio Paint `PlugIn\PAINT\` directory (or compile the loader shim with `-DCSP_TURBO_CORE_DIR` to point at a separate core directory).
+2. Launch Clip Studio Paint. Press `Ctrl+Alt+T` or open `Window -> CSP Turbo` to configure settings.
+3. To disable CSP-Turbo without removing files, create an empty file named `DISABLED` next to `CSP-Turbo-Core.dll` or set `enabled=0` in `csp_turbo.ini`.

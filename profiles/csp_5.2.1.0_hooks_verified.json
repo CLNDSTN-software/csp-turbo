@@ -1,0 +1,1699 @@
+{
+  "counts": {
+    "MISSING": 23,
+    "VERIFIED_EXACT": 66,
+    "VERIFIED_PROLOGUE_UPD": 17,
+    "CHECK_MANUAL": 11,
+    "PROLOGUE_NEEDS_CUSTOM": 1
+  },
+  "hooks": [
+    {
+      "hook_name": "URApp::ApplyWorkspace",
+      "prologue_sym": "kPrologueApplyWorkspace",
+      "old_rva": "0x317920",
+      "new_rva": "0x33D440",
+      "delta": "+25B20",
+      "status": "MISSING",
+      "score": 0.608,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWDoCommandStack::dtor",
+      "prologue_sym": "kPrologueStackDtor",
+      "old_rva": "0x554AC0",
+      "new_rva": "0x596F80",
+      "delta": "+424C0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "hook_name": "URAutoRecoverySaver::OnTimer",
+      "prologue_sym": "kPrologueAutoRecOnTimer",
+      "old_rva": "0x5E0D70",
+      "new_rva": "0x620F40",
+      "delta": "+401D0",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.966,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "488BC4488958084889681048897020",
+        "c_bytes": "0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x20"
+      }
+    },
+    {
+      "hook_name": "PropertyBag::GetInt32",
+      "prologue_sym": "kProloguePropBagGetInt32",
+      "old_rva": "0x5E34A0",
+      "new_rva": "0x623700",
+      "delta": "+40260",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084889742410574883EC40"
+      }
+    },
+    {
+      "hook_name": "PasteLayersFromVector",
+      "prologue_sym": "kPrologueOuterPasteVec",
+      "old_rva": "0x8103D0",
+      "new_rva": "0x758260",
+      "delta": "-B8170",
+      "status": "MISSING",
+      "score": 0.635,
+      "prologue": null
+    },
+    {
+      "hook_name": "PasteClipboardDocument",
+      "prologue_sym": "kPrologueOuterPasteClip",
+      "old_rva": "0x8EFFA0",
+      "new_rva": "0x89B410",
+      "delta": "-54B90",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "488BC45356574154415541564157"
+      }
+    },
+    {
+      "hook_name": "GetSlateDeviceUseScaling",
+      "prologue_sym": "kPrologueGetSlateScaling",
+      "old_rva": "0xA22F60",
+      "new_rva": "0xA4C630",
+      "delta": "+296D0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24184889742420574883EC40"
+      }
+    },
+    {
+      "hook_name": "URLayerOrderView::SetCachedCur",
+      "prologue_sym": "kPrologueLayerOrderSetCur",
+      "old_rva": "0xAF63D0",
+      "new_rva": "0xA2A660",
+      "delta": "-CBD70",
+      "status": "MISSING",
+      "score": 0.612,
+      "prologue": null
+    },
+    {
+      "hook_name": "URPreferenceDialog::DoModal",
+      "prologue_sym": "kProloguePrefDoModal",
+      "old_rva": "0xDC74C0",
+      "new_rva": "0xDDE4B0",
+      "delta": "+16FF0",
+      "status": "VERIFIED_EXACT",
+      "score": 0.91,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "488954241048894C2408555356574154"
+      }
+    },
+    {
+      "hook_name": "URPreferenceDialog::LayoutAndInit",
+      "prologue_sym": "kProloguePrefLayoutInit",
+      "old_rva": "0xDC81D0",
+      "new_rva": "0xD9CAF0",
+      "delta": "-2B6E0",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.831,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 14,
+        "hex": "48895C2420555657415441554156",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56"
+      }
+    },
+    {
+      "hook_name": "URPreferenceDialog::UpdatePage",
+      "prologue_sym": "kProloguePrefUpdatePage",
+      "old_rva": "0xDCA5E0",
+      "new_rva": "0xDDFB20",
+      "delta": "+15540",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C2410488974241848897C242055"
+      }
+    },
+    {
+      "hook_name": "RTDynamicCastNotifyLoop",
+      "prologue_sym": "kPrologueDynCastNotifyLoop",
+      "old_rva": "0x11444E0",
+      "new_rva": "0x114A540",
+      "delta": "+6060",
+      "status": "MISSING",
+      "score": 0.659,
+      "prologue": null
+    },
+    {
+      "hook_name": "RebuildToolOptionControls",
+      "prologue_sym": "kPrologueRebuildToolOptCtrls",
+      "old_rva": "0x11A92E0",
+      "new_rva": "0x114CAC0",
+      "delta": "-5C820",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C241848894C2408"
+      }
+    },
+    {
+      "hook_name": "UpdateToolPropertyView",
+      "prologue_sym": "kPrologueUpdateToolPropView",
+      "old_rva": "0x11C8100",
+      "new_rva": "0x11CA490",
+      "delta": "+2390",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C2418488974242048894C2408"
+      }
+    },
+    {
+      "hook_name": "UIWidget::IsTreeVisible",
+      "prologue_sym": "kPrologueUIWidgetTreeVisible",
+      "old_rva": "0x19CFD90",
+      "new_rva": "0x19F3EE0",
+      "delta": "+24150",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.929,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 14,
+        "hex": "4883EC4883B9CC00000000488BD1",
+        "c_bytes": "0x48, 0x83, 0xEC, 0x48, 0x83, 0xB9, 0xCC, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD1"
+      }
+    },
+    {
+      "hook_name": "SymId_Eq",
+      "prologue_sym": "kPrologueSymIdEq",
+      "old_rva": "0x19E5870",
+      "new_rva": "0x1A09720",
+      "delta": "+23EB0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48895C2408574883EC308BFA48894C2428"
+      }
+    },
+    {
+      "hook_name": "SymId_Neq",
+      "prologue_sym": "kPrologueSymIdNeq",
+      "old_rva": "0x19E58B0",
+      "new_rva": "0x1A09760",
+      "delta": "+23EB0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48895C2408574883EC308BFA48894C2428"
+      }
+    },
+    {
+      "hook_name": "SymId_Get",
+      "prologue_sym": "kPrologueSymIdGet",
+      "old_rva": "0x19E58F0",
+      "new_rva": "0x1A097A0",
+      "delta": "+23EB0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "40534883EC30488BD948894C2428"
+      }
+    },
+    {
+      "hook_name": "PWTimer::Stop",
+      "prologue_sym": "kPrologueTimerStop",
+      "old_rva": "0x1A22BB0",
+      "new_rva": "0x1A44F40",
+      "delta": "+22390",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "48895C2408574883EC20488B4108"
+      }
+    },
+    {
+      "hook_name": "PWTimer::StartImpl",
+      "prologue_sym": "kPrologueTimerStartImpl",
+      "old_rva": "0x1A23310",
+      "new_rva": "0x1A45620",
+      "delta": "+22310",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "40555356574156488D6C24C94881ECE0000000"
+      }
+    },
+    {
+      "hook_name": "DrawOverlayIntLine",
+      "prologue_sym": "kPrologueDrawOverlayIntLine",
+      "old_rva": "0x1AE4080",
+      "new_rva": "0x1B0D500",
+      "delta": "+29480",
+      "status": "CHECK_MANUAL",
+      "score": 0.744,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 17,
+        "hex": "4C8BDC564154415541574881ECB8000000",
+        "c_bytes": "0x4C, 0x8B, 0xDC, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xB8, 0x00, 0x00, 0x00"
+      }
+    },
+    {
+      "hook_name": "DrawOverlayLine",
+      "prologue_sym": "kPrologueDrawOverlayLine",
+      "old_rva": "0x1AE4730",
+      "new_rva": "0x1B08D20",
+      "delta": "+245F0",
+      "status": "CHECK_MANUAL",
+      "score": 0.705,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 17,
+        "hex": "48895C241855564154415641574883EC50",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50"
+      }
+    },
+    {
+      "hook_name": "DrawOverlayPixel",
+      "prologue_sym": "kPrologueDrawOverlayPixel",
+      "old_rva": "0x1AE6B10",
+      "new_rva": "0x1AC6950",
+      "delta": "-201C0",
+      "status": "MISSING",
+      "score": 0.61,
+      "prologue": null
+    },
+    {
+      "hook_name": "PreTranslateMessage",
+      "prologue_sym": "kProloguePreTranslateMsg",
+      "old_rva": "0x1B1F9A0",
+      "new_rva": "0x1B3FA20",
+      "delta": "+20080",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "405557488D6C24B14881ECC8000000"
+      }
+    },
+    {
+      "hook_name": "TooltipAdd",
+      "prologue_sym": "kPrologueTooltipAdd",
+      "old_rva": "0x1B42650",
+      "new_rva": "0x1B63280",
+      "delta": "+20C30",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "48895C24185556574154415541564157488D6C24D9"
+      }
+    },
+    {
+      "hook_name": "ScreenBlitOffscreenToHDC",
+      "prologue_sym": "kPrologueScreenBlit",
+      "old_rva": "0x1B443A0",
+      "new_rva": "0x1B64F70",
+      "delta": "+20BD0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC2448FEFBFF"
+      }
+    },
+    {
+      "hook_name": "WindowFromPoint",
+      "prologue_sym": "kPrologueWindowFromPoint",
+      "old_rva": "0x1B45090",
+      "new_rva": "0x1B65CB0",
+      "delta": "+20C20",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "40534883EC208B01894424308B410489442434"
+      }
+    },
+    {
+      "hook_name": "InvalidateRectInner",
+      "prologue_sym": "kPrologueInvalidateRectInner",
+      "old_rva": "0x1B4EBB5",
+      "new_rva": "0x1B6F5A5",
+      "delta": "+209F0",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "install_reloc_rip_mov_rax",
+        "rip_mov_offset": 4,
+        "stolen_len": 14,
+        "hex": "4883EC48488B0550A101044833C4",
+        "c_bytes": "0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, 0x50, 0xA1, 0x01, 0x04, 0x48, 0x33, 0xC4"
+      }
+    },
+    {
+      "hook_name": "ShowWindowInner",
+      "prologue_sym": "kPrologueShowWindowInner",
+      "old_rva": "0x1B50625",
+      "new_rva": "0x1B71045",
+      "delta": "+20A20",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "534883EC20488BD9488B89D0000000"
+      }
+    },
+    {
+      "hook_name": "GetMonitorInfoAndDpi",
+      "prologue_sym": "kPrologueGetMonInfoDpi",
+      "old_rva": "0x1B61450",
+      "new_rva": "0x1B817B0",
+      "delta": "+20360",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.942,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "48895C2420555657488BEC4883EC70",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x70"
+      }
+    },
+    {
+      "hook_name": "GDITextRenderInner",
+      "prologue_sym": "kPrologueGDITextRenderInner",
+      "old_rva": "0x1B69C59",
+      "new_rva": "0x1B89071",
+      "delta": "+1F418",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.931,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 18,
+        "hex": "53565741544155415641574881ECC0020000",
+        "c_bytes": "0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xC0, 0x02, 0x00, 0x00"
+      }
+    },
+    {
+      "hook_name": "GDITextMeasure",
+      "prologue_sym": "kPrologueGDITextMeasure",
+      "old_rva": "0x1B6A1F0",
+      "new_rva": "0x1B896A0",
+      "delta": "+1F4B0",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "install_reloc_rip_mov_rax",
+        "rip_mov_offset": 13,
+        "stolen_len": 20,
+        "hex": "4154415641574881ECE0000000488B054C000004",
+        "c_bytes": "0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x4C, 0x00, 0x00, 0x04"
+      }
+    },
+    {
+      "hook_name": "AddFontResourceExW_Loop",
+      "prologue_sym": "kPrologueAddFontResLoop",
+      "old_rva": "0x1B6B460",
+      "new_rva": "0x1B7FD60",
+      "delta": "+14900",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 18,
+        "hex": "40555356574154415541564157488D6C24E1"
+      }
+    },
+    {
+      "hook_name": "PWUndoModel::NotifySingle",
+      "prologue_sym": "kPrologueUndoNotifySingle",
+      "old_rva": "0x1BD0C90",
+      "new_rva": "0x1CBF9C0",
+      "delta": "+EED30",
+      "status": "CHECK_MANUAL",
+      "score": 0.718,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18"
+      }
+    },
+    {
+      "hook_name": "PWUndoModel::NotifyBatch",
+      "prologue_sym": "kPrologueUndoNotifyBatch",
+      "old_rva": "0x1BD0E80",
+      "new_rva": "0x1CB43F0",
+      "delta": "+E3570",
+      "status": "MISSING",
+      "score": 0.64,
+      "prologue": null
+    },
+    {
+      "hook_name": "PrefDB_DropOrWrite1",
+      "prologue_sym": "kProloguePrefDbDropWrite1",
+      "old_rva": "0x1BDCF20",
+      "new_rva": "0x1BE6920",
+      "delta": "+9A00",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "PrefDB_Write2",
+      "prologue_sym": "kProloguePrefDbWrite2",
+      "old_rva": "0x1BDD4D0",
+      "new_rva": "0x1BE6ED0",
+      "delta": "+9A00",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "48895C2420555657415641574881EC10010000"
+      }
+    },
+    {
+      "hook_name": "CommandUIUpdateBroadcaster",
+      "prologue_sym": "kPrologueCmdUiBroadcast",
+      "old_rva": "0x1C1DD80",
+      "new_rva": "0x1C68E40",
+      "delta": "+4B0C0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 14,
+        "hex": "48895C241048896C241856574154"
+      }
+    },
+    {
+      "hook_name": "PWDoCommandStack::EraseRange",
+      "prologue_sym": "kPrologueStackEraseRange",
+      "old_rva": "0x1D4EC70",
+      "new_rva": "0x1C7FF20",
+      "delta": "-CED50",
+      "status": "MISSING",
+      "score": 0.562,
+      "prologue": null
+    },
+    {
+      "hook_name": "DragHandler",
+      "prologue_sym": "kPrologueDragHandler",
+      "old_rva": "0x1E71DE0",
+      "new_rva": "0x1F58110",
+      "delta": "+E6330",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "PWTimeLine::GetCurrentFrame",
+      "prologue_sym": "kPrologueTimelineGetFrame",
+      "old_rva": "0x202AC50",
+      "new_rva": "0x2062AF0",
+      "delta": "+37EA0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "F20F104120C3CCCCCCCCCCCCCCCCCCCC"
+      }
+    },
+    {
+      "hook_name": "PWTimeLine::SetCurrentFrame",
+      "prologue_sym": "kPrologueTimelineSetFrame",
+      "old_rva": "0x202ACF0",
+      "new_rva": "0x2062BB0",
+      "delta": "+37EC0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "F20F114920C3CCCCCCCCCCCCCCCCCCCC"
+      }
+    },
+    {
+      "hook_name": "SpinLock_Lock",
+      "prologue_sym": "kPrologueSpinLockLock",
+      "old_rva": "0x20F92E0",
+      "new_rva": "0x218FD80",
+      "delta": "+96AA0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C2408574883EC20488911488BFA"
+      }
+    },
+    {
+      "hook_name": "ScopedLock::Ctor",
+      "prologue_sym": "kPrologueScopedLockCtor",
+      "old_rva": "0x20F9E20",
+      "new_rva": "0x21908B0",
+      "delta": "+96A90",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "install_reloc_rip_mov_rax",
+        "rip_mov_offset": 6,
+        "stolen_len": 17,
+        "hex": "40534883EC20488D05B364B80248895108",
+        "c_bytes": "0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x05, 0xB3, 0x64, 0xB8, 0x02, 0x48, 0x89, 0x51, 0x08"
+      }
+    },
+    {
+      "hook_name": "VirtualAllocWrap",
+      "prologue_sym": "kPrologueVirtAllocWrap",
+      "old_rva": "0x20FD360",
+      "new_rva": "0x2185E6A",
+      "delta": "+88B0A",
+      "status": "MISSING",
+      "score": 0.323,
+      "prologue": null
+    },
+    {
+      "hook_name": "VirtualFreeWrap",
+      "prologue_sym": "kPrologueVirtFreeWrap",
+      "old_rva": "0x20FD380",
+      "new_rva": "0x218E511",
+      "delta": "+91191",
+      "status": "MISSING",
+      "score": 0.418,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWFile::CreateFileW_Wrapper",
+      "prologue_sym": "kProloguePWFileCreateWrap",
+      "old_rva": "0x20FDD20",
+      "new_rva": "0x21B3340",
+      "delta": "+B5620",
+      "status": "MISSING",
+      "score": 0.63,
+      "prologue": null
+    },
+    {
+      "hook_name": "IsDescendantLayer",
+      "prologue_sym": "kPrologueIsDescendantLayer",
+      "old_rva": "0x22A1100",
+      "new_rva": "0x233AB90",
+      "delta": "+99A90",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241848896C24204889542410"
+      }
+    },
+    {
+      "hook_name": "PWLayer::HasAncestorFlag16C",
+      "prologue_sym": "kPrologueAncestorFlag16C",
+      "old_rva": "0x22A2250",
+      "new_rva": "0x233BD60",
+      "delta": "+99B10",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48896C2420564883EC20F6816C01000001"
+      }
+    },
+    {
+      "hook_name": "CountLayersRecursive",
+      "prologue_sym": "kPrologueCountLayersRec",
+      "old_rva": "0x22ADB30",
+      "new_rva": "0x2346F30",
+      "delta": "+99400",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C242048894C2408"
+      }
+    },
+    {
+      "hook_name": "CollectSelectedLayersRec",
+      "prologue_sym": "kPrologueCollectSelected",
+      "old_rva": "0x22AE6D0",
+      "new_rva": "0x2347A50",
+      "delta": "+99380",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C24184889742420"
+      }
+    },
+    {
+      "hook_name": "PWLayerManager::SetCurrentLayer",
+      "prologue_sym": "kPrologueLayerMgrSetCur",
+      "old_rva": "0x22B0B50",
+      "new_rva": "0x2349C30",
+      "delta": "+990E0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241848897424204889542410"
+      }
+    },
+    {
+      "hook_name": "CompositeLayerStackIntoOffscreen",
+      "prologue_sym": "kPrologueCompositeStack",
+      "old_rva": "0x250FF30",
+      "new_rva": "0x2526C10",
+      "delta": "+16CE0",
+      "status": "CHECK_MANUAL",
+      "score": 0.794,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC2428FDFFFF",
+        "c_bytes": "0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x28, 0xFD, 0xFF, 0xFF"
+      }
+    },
+    {
+      "hook_name": "Render3DLayerPreview",
+      "prologue_sym": "kPrologueRender3DPreview",
+      "old_rva": "0x25D5690",
+      "new_rva": "0x26696D0",
+      "delta": "+94040",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.844,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC2458FCFFFF",
+        "c_bytes": "0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x58, 0xFC, 0xFF, 0xFF"
+      }
+    },
+    {
+      "hook_name": "Render3DLayerToOffscreen",
+      "prologue_sym": "kPrologueRender3DToOffscreen",
+      "old_rva": "0x25D6020",
+      "new_rva": "0x25AC550",
+      "delta": "-29AD0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4555356574154415541564157"
+      }
+    },
+    {
+      "hook_name": "Copy3DReadbackToOffscreen",
+      "prologue_sym": "kPrologueCopy3DReadback",
+      "old_rva": "0x26B6C30",
+      "new_rva": "0x26C3290",
+      "delta": "+C660",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24184889742420"
+      }
+    },
+    {
+      "hook_name": "C3DReadbackMgr::Begin",
+      "prologue_sym": "kPrologueReadbackMgrBegin",
+      "old_rva": "0x26B7A60",
+      "new_rva": "0x26C41F0",
+      "delta": "+C790",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084889542410574883EC30"
+      }
+    },
+    {
+      "hook_name": "PWFloodFill::Execute",
+      "prologue_sym": "kPrologueFloodFillExecute",
+      "old_rva": "0x26D0ED0",
+      "new_rva": "0x278D080",
+      "delta": "+BC1B0",
+      "status": "MISSING",
+      "score": 0.533,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWCanvasModel::dtor_body",
+      "prologue_sym": "kPrologueCanvasModelDtor",
+      "old_rva": "0x29BBEA0",
+      "new_rva": "0x2A604E0",
+      "delta": "+A4640",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084889742410574883EC20"
+      }
+    },
+    {
+      "hook_name": "RebuildAllLayerPanelViews",
+      "prologue_sym": "kPrologueRebuildLayerPanels",
+      "old_rva": "0x29BD700",
+      "new_rva": "0x2A73610",
+      "delta": "+B5F10",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048896C2418488974242057"
+      }
+    },
+    {
+      "hook_name": "NotifyChildrenChanged",
+      "prologue_sym": "kPrologueNotifyChildren",
+      "old_rva": "0x29F3580",
+      "new_rva": "0x2A969B0",
+      "delta": "+A3430",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895424105356574881EC80000000"
+      }
+    },
+    {
+      "hook_name": "SyncTimelineTracksAndNotify",
+      "prologue_sym": "kPrologueSyncTimelineTracks",
+      "old_rva": "0x2A060C0",
+      "new_rva": "0x2AA8270",
+      "delta": "+A21B0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048896C2418488974242057"
+      }
+    },
+    {
+      "hook_name": "Rebuild3DSpecialLayerIndex",
+      "prologue_sym": "kPrologueRebuild3DIndex",
+      "old_rva": "0x2A70A80",
+      "new_rva": "0x2A7F710",
+      "delta": "+EC90",
+      "status": "MISSING",
+      "score": 0.591,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWToolManager::SelectSubTool",
+      "prologue_sym": "kPrologueSelectSubTool",
+      "old_rva": "0x2A93DF0",
+      "new_rva": "0x2AB7E30",
+      "delta": "+24040",
+      "status": "MISSING",
+      "score": 0.644,
+      "prologue": null
+    },
+    {
+      "hook_name": "CanvasView::GetScale",
+      "prologue_sym": "kPrologueCanvasGetScale",
+      "old_rva": "0x2AA2360",
+      "new_rva": "0x2AEA4F0",
+      "delta": "+48190",
+      "status": "MISSING",
+      "score": 0.644,
+      "prologue": null
+    },
+    {
+      "hook_name": "CanvasView::SetRotationCore",
+      "prologue_sym": "kPrologueCanvasSetRotationCore",
+      "old_rva": "0x2AAD610",
+      "new_rva": "0x2AEC5A0",
+      "delta": "+3EF90",
+      "status": "MISSING",
+      "score": 0.618,
+      "prologue": null
+    },
+    {
+      "hook_name": "CanvasView::SetZoomCore",
+      "prologue_sym": "kPrologueCanvasSetZoomCore",
+      "old_rva": "0x2AAF840",
+      "new_rva": "0x2AEC5A0",
+      "delta": "+3CD60",
+      "status": "CHECK_MANUAL",
+      "score": 0.819,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "488BC4488958104889702055574156",
+        "c_bytes": "0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x20, 0x55, 0x57, 0x41, 0x56"
+      }
+    },
+    {
+      "hook_name": "PWTimeLineCtrl::StartPlayback",
+      "prologue_sym": "kPrologueTimelineCtrlStart",
+      "old_rva": "0x2CFAB50",
+      "new_rva": "0x2BB4190",
+      "delta": "-1469C0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48896C2410488974241848897C2420"
+      }
+    },
+    {
+      "hook_name": "PWTimeLineLayoutView::Draw",
+      "prologue_sym": "kPrologueTlLayoutDraw",
+      "old_rva": "0x2D553D0",
+      "new_rva": "0x2BF57D0",
+      "delta": "-15FC00",
+      "status": "CHECK_MANUAL",
+      "score": 0.801,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 18,
+        "hex": "48895C24184889742420574881EC50010000",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x81, 0xEC, 0x50, 0x01, 0x00, 0x00"
+      }
+    },
+    {
+      "hook_name": "PasteLayerSubtreeRecursive",
+      "prologue_sym": "kProloguePasteSubtree",
+      "old_rva": "0x2EC54E0",
+      "new_rva": "0x2DF67C0",
+      "delta": "-CED20",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4555356574154415541564157"
+      }
+    },
+    {
+      "hook_name": "PWTimeControllBarView::Draw",
+      "prologue_sym": "kPrologueTlRulerDraw",
+      "old_rva": "0x2FA4260",
+      "new_rva": "0x2E221F0",
+      "delta": "-182070",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "PWTimeLinePlayer::dtor",
+      "prologue_sym": "kPrologueTimelineDtor",
+      "old_rva": "0x30637F0",
+      "new_rva": "0x30EEA90",
+      "delta": "+8B2A0",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.924,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "48895C24084889742410574883EC20",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20"
+      }
+    },
+    {
+      "hook_name": "PWTimeLinePlayer::Start",
+      "prologue_sym": "kPrologueTimelineStart",
+      "old_rva": "0x3063F20",
+      "new_rva": "0x309C140",
+      "delta": "+38220",
+      "status": "MISSING",
+      "score": 0.483,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWTimeLinePlayer::EmitFrame",
+      "prologue_sym": "kPrologueTimelineEmitFrame",
+      "old_rva": "0x3064180",
+      "new_rva": "0x30EF7B0",
+      "delta": "+8B630",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C241048896C2418488974242057"
+      }
+    },
+    {
+      "hook_name": "PWTimeLinePlayer::OnTimerTick",
+      "prologue_sym": "kPrologueTimelinePlayerTick",
+      "old_rva": "0x3064500",
+      "new_rva": "0x30CCB10",
+      "delta": "+68610",
+      "status": "MISSING",
+      "score": 0.668,
+      "prologue": null
+    },
+    {
+      "hook_name": "RotateTool::MouseDown",
+      "prologue_sym": "kPrologueRotateToolMouseDown",
+      "old_rva": "0x30C2B00",
+      "new_rva": "0x3198800",
+      "delta": "+D5D00",
+      "status": "CHECK_MANUAL",
+      "score": 0.708,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 17,
+        "hex": "48895C241855565741564157488D6C24C9",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC9"
+      }
+    },
+    {
+      "hook_name": "RotateTool::MouseDrag",
+      "prologue_sym": "kPrologueRotateToolMouseDrag",
+      "old_rva": "0x30C2DB0",
+      "new_rva": "0x3158410",
+      "delta": "+95660",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.901,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "488BC4488958184889702055574156",
+        "c_bytes": "0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x70, 0x20, 0x55, 0x57, 0x41, 0x56"
+      }
+    },
+    {
+      "hook_name": "ParallelFor",
+      "prologue_sym": "kPrologueParallelFor",
+      "old_rva": "0x32E4170",
+      "new_rva": "0x3375620",
+      "delta": "+914B0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C2410574883EC50488BDA8BF9"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::MarkRectDirty",
+      "prologue_sym": "kPrologueMarkRectDirty",
+      "old_rva": "0x33BF290",
+      "new_rva": "0x3468580",
+      "delta": "+A92F0",
+      "status": "CHECK_MANUAL",
+      "score": 0.681,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "48895C24185556574881EC90010000",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x90, 0x01, 0x00, 0x00"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::BoundsScan",
+      "prologue_sym": "kPrologueOffscreenBounds",
+      "old_rva": "0x33C29D0",
+      "new_rva": "0x3452DA0",
+      "delta": "+903D0",
+      "status": "CHECK_MANUAL",
+      "score": 0.794,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "4C8944241848895424105356574154",
+        "c_bytes": "0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x53, 0x56, 0x57, 0x41, 0x54"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::ClearRect",
+      "prologue_sym": "kProloguePWOffClearRect",
+      "old_rva": "0x33CE280",
+      "new_rva": "0x345EF40",
+      "delta": "+90CC0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "DrawLineAlphaZero",
+      "prologue_sym": "kPrologueDrawLineAlphaZero",
+      "old_rva": "0x33CE760",
+      "new_rva": "0x345F420",
+      "delta": "+90CC0",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 16,
+        "hex": "4053565741574883EC38418BF1418BF8",
+        "c_bytes": "0x40, 0x53, 0x56, 0x57, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x41, 0x8B, 0xF1, 0x41, 0x8B, 0xF8"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::CompositeRect",
+      "prologue_sym": "kProloguePWOffCompositeRect",
+      "old_rva": "0x33CEEF0",
+      "new_rva": "0x3441BB0",
+      "delta": "+72CC0",
+      "status": "CHECK_MANUAL",
+      "score": 0.75,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 21,
+        "hex": "40555356574154415541564157488DAC2468FFFFFF",
+        "c_bytes": "0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x68, 0xFF, 0xFF, 0xFF"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::CopyRectSimple",
+      "prologue_sym": "kProloguePWOffCopyRectSimple",
+      "old_rva": "0x33D07C0",
+      "new_rva": "0x34614C0",
+      "delta": "+90D00",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 20,
+        "hex": "48895C2408488974241048897C24184C89742420"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::FillRect",
+      "prologue_sym": "kProloguePWOffFillRect",
+      "old_rva": "0x33D5160",
+      "new_rva": "0x3466C10",
+      "delta": "+91AB0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4055535657415441564157488DAC2420FFFFFF"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::UniformTileCheck",
+      "prologue_sym": "kPrologueUniformTileCheck",
+      "old_rva": "0x33D6CD0",
+      "new_rva": "0x3468820",
+      "delta": "+91B50",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.93,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24184889742420",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::BilinearResample",
+      "prologue_sym": "kPrologueBilinearResample",
+      "old_rva": "0x33E1860",
+      "new_rva": "0x3473E50",
+      "delta": "+925F0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24205556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "PWOffscreen::AreaBoxResample",
+      "prologue_sym": "kPrologueAreaBoxResample",
+      "old_rva": "0x33E3970",
+      "new_rva": "0x3475F80",
+      "delta": "+92610",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4555356574154415541564157"
+      }
+    },
+    {
+      "hook_name": "TileIterator::Init",
+      "prologue_sym": "kPrologueTileIteratorInit",
+      "old_rva": "0x33EBF00",
+      "new_rva": "0x347E410",
+      "delta": "+92510",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.847,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 16,
+        "hex": "48895C2420555657415641574883EC50",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50"
+      }
+    },
+    {
+      "hook_name": "PWBlockRender::Render",
+      "prologue_sym": "kPrologueBlockRender",
+      "old_rva": "0x3406890",
+      "new_rva": "0x3498C90",
+      "delta": "+92400",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "40534883EC408B8198000000488BD9"
+      }
+    },
+    {
+      "hook_name": "PWZLib::Adler32",
+      "prologue_sym": "kProloguePWZLibAdler32",
+      "old_rva": "0x3415DB0",
+      "new_rva": "0x34A7A20",
+      "delta": "+91C70",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C2408574883EC208BFA488BD9"
+      }
+    },
+    {
+      "hook_name": "PWZLib::DeflateCore",
+      "prologue_sym": "kProloguePWZLibDeflateCore",
+      "old_rva": "0x3415F20",
+      "new_rva": "0x34A7B90",
+      "delta": "+91C70",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4053565741544155415641574881EC70010000"
+      }
+    },
+    {
+      "hook_name": "PWZLib::InflateCore",
+      "prologue_sym": "kProloguePWZLibInflateCore",
+      "old_rva": "0x3416270",
+      "new_rva": "0x34A7ED0",
+      "delta": "+91C60",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 19,
+        "hex": "4C8BDC49895B084989731845894B2049895310"
+      }
+    },
+    {
+      "hook_name": "SQLite::SchemaPairFind",
+      "prologue_sym": "kPrologueSqlSchemaPairFind",
+      "old_rva": "0x3418360",
+      "new_rva": "0x34A9F80",
+      "delta": "+91C20",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "hook_name": "EnsureTableColumnsCached",
+      "prologue_sym": "kPrologueEnsureTableCols",
+      "old_rva": "0x3418CD0",
+      "new_rva": "0x34AA8F0",
+      "delta": "+91C20",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 21,
+        "hex": "48895C240848895424105556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "FillTileSubRect",
+      "prologue_sym": "kPrologueFillTileSubRect",
+      "old_rva": "0x341B6E0",
+      "new_rva": "0x34AD070",
+      "delta": "+91990",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.995,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 15,
+        "hex": "4C8BDC4D894B20535641574883EC70",
+        "c_bytes": "0x4C, 0x8B, 0xDC, 0x4D, 0x89, 0x4B, 0x20, 0x53, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x70"
+      }
+    },
+    {
+      "hook_name": "FillTileFull",
+      "prologue_sym": "kPrologueFillTileFull",
+      "old_rva": "0x341BFB0",
+      "new_rva": "0x34AD9B0",
+      "delta": "+91A00",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "488BC457415441564883EC704883791800"
+      }
+    },
+    {
+      "hook_name": "ViewportBilinear1Px",
+      "prologue_sym": "kPrologueViewportBilinear1Px",
+      "old_rva": "0x3423AA0",
+      "new_rva": "0x34B60F0",
+      "delta": "+92650",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "ViewportBilinear4Px",
+      "prologue_sym": "kPrologueViewportBilinear4Px",
+      "old_rva": "0x3424790",
+      "new_rva": "0x34B63F0",
+      "delta": "+91C60",
+      "status": "VERIFIED_EXACT",
+      "score": 0.974,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "ViewportAreaBox4Px",
+      "prologue_sym": "kPrologueViewportAreaBox4Px",
+      "old_rva": "0x3425180",
+      "new_rva": "0x34B6F20",
+      "delta": "+91DA0",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 16,
+        "hex": "48895C24185556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "ViewportNearestResample",
+      "prologue_sym": "kPrologueViewportNearest",
+      "old_rva": "0x343AD50",
+      "new_rva": "0x34CCFB0",
+      "delta": "+92260",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "488BC4535556574154415541564157"
+      }
+    },
+    {
+      "hook_name": "Bilinear4_Helper",
+      "prologue_sym": "kPrologueBilinear4Helper",
+      "old_rva": "0x343CB20",
+      "new_rva": "0x34D0150",
+      "delta": "+93630",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 25,
+        "hex": "488BC44889580848896810488970184889782041564883EC60"
+      }
+    },
+    {
+      "hook_name": "TileEntry::UnlockWrite",
+      "prologue_sym": "kPrologueTileUnlockWrite",
+      "old_rva": "0x343DEB0",
+      "new_rva": "0x34D1780",
+      "delta": "+938D0",
+      "status": "PROLOGUE_NEEDS_CUSTOM",
+      "score": 1.0,
+      "prologue": {
+        "safe": false,
+        "reason": "branch_or_unsupported_rip_in_prologue",
+        "stolen_len": 18,
+        "hex": "40534883EC20488BD94883C138E85E06FDFF",
+        "c_bytes": "0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x83, 0xC1, 0x38, 0xE8, 0x5E, 0x06, 0xFD, 0xFF"
+      }
+    },
+    {
+      "hook_name": "TileSlabBlock::LockSlot",
+      "prologue_sym": "kPrologueTileSlabLockSlot",
+      "old_rva": "0x3458940",
+      "new_rva": "0x34EBCD0",
+      "delta": "+93390",
+      "status": "VERIFIED_EXACT",
+      "score": 0.897,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C241048896C241848897C2420"
+      }
+    },
+    {
+      "hook_name": "PWZLibSwapCompressor::Compress",
+      "prologue_sym": "kPrologueSwapCompress",
+      "old_rva": "0x345CF00",
+      "new_rva": "0x34F7820",
+      "delta": "+9A920",
+      "status": "MISSING",
+      "score": 0.506,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWZLibSwapCompressor::Decompress",
+      "prologue_sym": "kPrologueSwapDecompress",
+      "old_rva": "0x345CF90",
+      "new_rva": "0x34AF890",
+      "delta": "+52900",
+      "status": "MISSING",
+      "score": 0.528,
+      "prologue": null
+    },
+    {
+      "hook_name": "SQLite_winAccess",
+      "prologue_sym": "kPrologueSqliteWinAccess",
+      "old_rva": "0x3469970",
+      "new_rva": "0x35040D0",
+      "delta": "+9A760",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "install_reloc_rip_mov_rax",
+        "rip_mov_offset": 12,
+        "stolen_len": 19,
+        "hex": "40554154415641574883EC78488B051D566802",
+        "c_bytes": "0x40, 0x55, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x78, 0x48, 0x8B, 0x05, 0x1D, 0x56, 0x68, 0x02"
+      }
+    },
+    {
+      "hook_name": "sqlite3_open_v2",
+      "prologue_sym": "kPrologueSqliteOpenV2",
+      "old_rva": "0x34983C0",
+      "new_rva": "0x352B440",
+      "delta": "+93080",
+      "status": "MISSING",
+      "score": 0.563,
+      "prologue": null
+    },
+    {
+      "hook_name": "sqlite3Close",
+      "prologue_sym": "kPrologueSqliteCloseImpl",
+      "old_rva": "0x34B09E0",
+      "new_rva": "0x3542E20",
+      "delta": "+92440",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 17,
+        "hex": "48897C242041564883EC30448BF2488BF9"
+      }
+    },
+    {
+      "hook_name": "FindLayerItem",
+      "prologue_sym": "kPrologueFindLayerItem",
+      "old_rva": "0x3723840",
+      "new_rva": "0x37B5840",
+      "delta": "+92000",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24084C894424184889542410"
+      }
+    },
+    {
+      "hook_name": "PWDBSQLiteChunk::Close",
+      "prologue_sym": "kPrologueDbChunkClose",
+      "old_rva": "0x3B476C0",
+      "new_rva": "0x4263940",
+      "delta": "+71C280",
+      "status": "MISSING",
+      "score": 0.571,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWDBSQLiteChunk::Open",
+      "prologue_sym": "kPrologueDbChunkOpen",
+      "old_rva": "0x3B47B10",
+      "new_rva": "0x4263D90",
+      "delta": "+71C280",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "40555356574156488DAC2410FFFFFF"
+      }
+    },
+    {
+      "hook_name": "PWDBSQLiteChunk::ReadChunkSlot",
+      "prologue_sym": "kPrologueReadChunkSlot",
+      "old_rva": "0x3B4B060",
+      "new_rva": "0x42672F0",
+      "delta": "+71C290",
+      "status": "CHECK_MANUAL",
+      "score": 0.701,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 19,
+        "hex": "4053565741544155415641574881ECE0030000",
+        "c_bytes": "0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xE0, 0x03, 0x00, 0x00"
+      }
+    },
+    {
+      "hook_name": "PWDBSQLiteChunk::ExecChunkSqlRw",
+      "prologue_sym": "kPrologueExecChunkSqlRw",
+      "old_rva": "0x3B4E010",
+      "new_rva": "0x3BC6D60",
+      "delta": "+78D50",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C24184889742420574883EC70"
+      }
+    },
+    {
+      "hook_name": "RendererSimple::ResizeFBO",
+      "prologue_sym": "kPrologue3DResizeFboSimple",
+      "old_rva": "0x3EF3830",
+      "new_rva": "0x46DAEA0",
+      "delta": "+7E7670",
+      "status": "MISSING",
+      "score": 0.652,
+      "prologue": null
+    },
+    {
+      "hook_name": "RendererMain::ResizeFBO",
+      "prologue_sym": "kPrologue3DResizeFboMain",
+      "old_rva": "0x3EF54A0",
+      "new_rva": "0x45AAAD0",
+      "delta": "+6B5630",
+      "status": "MISSING",
+      "score": 0.623,
+      "prologue": null
+    },
+    {
+      "hook_name": "PWLegacyUXWindowSurfaceImpl::dtor",
+      "prologue_sym": "kPrologueUXSurfaceDtor",
+      "old_rva": "0x40B9A90",
+      "new_rva": "0x4783DE0",
+      "delta": "+6CA350",
+      "status": "VERIFIED_EXACT",
+      "score": 1.0,
+      "prologue": {
+        "safe": true,
+        "mode": "unchanged",
+        "stolen_len": 15,
+        "hex": "48895C240848896C24104889742418"
+      }
+    },
+    {
+      "hook_name": "PWLegacyUXWindowSurfaceImpl::Draw",
+      "prologue_sym": "kPrologueUXSurfaceDraw",
+      "old_rva": "0x40BA560",
+      "new_rva": "0x4784AE0",
+      "delta": "+6CA580",
+      "status": "VERIFIED_PROLOGUE_UPD",
+      "score": 0.938,
+      "prologue": {
+        "safe": true,
+        "mode": "install",
+        "stolen_len": 16,
+        "hex": "48895C2418555657415641574883EC70",
+        "c_bytes": "0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x70"
+      }
+    }
+  ]
+}

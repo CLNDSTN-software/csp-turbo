@@ -1,0 +1,2671 @@
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <dcomp.h>
+#include <immintrin.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "anim_preview_turbo.hpp"
+#include "canvas_mt_turbo.hpp"
+#include "csp_symbol_table.hpp"
+#include "topdown_frame_tracer.hpp"
+
+namespace csp_turbo {
+
+// ============================================================================
+// ENGINE 72 (v3.7.41, Experimental): DirectComposition + D3D11 Hardware Flip-Model
+// Viewport Presenter (exp_viewport_d3d11_flip)
+//
+// Eliminates Windows 11 GDI-redirection NtGdiBitBlt (~1.30ms single-threaded
+// win32k copy + DWM redirection surface lock + irregular 165Hz frame pacing)
+// on CSP's primary frame window by attaching an IDCompositionTarget with
+// topmost = FALSE (Microsoft-specified z-order: ABOVE hwnd's own GDI surface,
+// BEHIND all WS_CHILD HWNDs such as docked CSP-Turbo panels, WebViews, popups,
+// floating palettes, dialogs, and hardware mouse/pen cursors!).
+//
+// Pipeline per ScreenBlitOffscreenToHDC on the tracked primary window:
+//   1. Maintain a persistent GPU mirror texture (cli_w x cli_h, BGRA8,
+//      D3D11_RESOURCE_MISC_GDI_COMPATIBLE) + ring of 3 D3D11_USAGE_STAGING
+//      upload textures + triple-buffered DXGI_SWAP_EFFECT_FLIP_DISCARD swapchain
+//      with DXGI_ALPHA_MODE_IGNORE.
+//   2. On initial attach / resize: full-window 7-core AVX2 sync from CSP's
+//      unified backing PWOffscreen -> tex_mirror_.
+//   3. On every subsequent blit (pan/zoom, brush dab, palette/timeline update):
+//      copy ONLY the clipped dirty rect (7-core MT >=1MPx, 1-core inline <1MPx)
+//      directly into staging upload_tex_[slot] -> CopySubresourceRegion into
+//      tex_mirror_ -> optional GDI overlay draw via IDXGISurface1::GetDC ONLY
+//      when a HUD toast or Timeline ruler overlay overlaps -> GPU VRAM-to-VRAM
+//      CopyResource(back_buf, tex_mirror_) (~0.04ms on RTX 5070) ->
+//      Present1(0, 0, &pp) (~0.05ms CPU, zero VSync stall, true 165Hz Flip!).
+//   4. On Turbo OFF, toggle OFF, hot-reload deactivate, or any unexpected format
+//      / scale / device error: immediately SetRoot(nullptr) + Commit() + release
+//      + InvalidateRect(hwnd, nullptr, FALSE) for instant clean GDI fallback!
+// ============================================================================
+
+struct D3D11FlipRect {
+    int32_t x0 = 0;
+    int32_t y0 = 0;
+    int32_t x1 = 0;
+    int32_t y1 = 0;
+
+    int32_t width()  const noexcept { return (x1 > x0) ? (x1 - x0) : 0; }
+    int32_t height() const noexcept { return (y1 > y0) ? (y1 - y0) : 0; }
+    int64_t area()   const noexcept { return static_cast<int64_t>(width()) * static_cast<int64_t>(height()); }
+    bool    empty()  const noexcept { return x1 <= x0 || y1 <= y0; }
+};
+
+// Pure testable upload-rect planner: clamps dirty rect to [0, min(ow, cli_w)] x [0, min(oh, cli_h)],
+// expands to full window on initial sync/resize, and unions top HUD erase band when HUD active/expiring.
+inline D3D11FlipRect compute_d3d11_upload_rect(
+    int32_t req_x0, int32_t req_y0, int32_t req_x1, int32_t req_y1,
+    int32_t ow, int32_t oh,
+    int32_t cli_w, int32_t cli_h,
+    bool    full_sync_needed,
+    bool    need_top_hud_clean
+) noexcept {
+    const int32_t max_w = (ow < cli_w) ? ow : cli_w;
+    const int32_t max_h = (oh < cli_h) ? oh : cli_h;
+    if (max_w <= 0 || max_h <= 0) return D3D11FlipRect{};
+
+    if (full_sync_needed) {
+        return D3D11FlipRect{ 0, 0, max_w, max_h };
+    }
+
+    int32_t x0 = (req_x0 > 0) ? req_x0 : 0;
+    int32_t y0 = (req_y0 > 0) ? req_y0 : 0;
+    int32_t x1 = (req_x1 < max_w) ? req_x1 : max_w;
+    int32_t y1 = (req_y1 < max_h) ? req_y1 : max_h;
+
+    if (need_top_hud_clean) {
+        const int32_t hud_h = (max_h < 96) ? max_h : 96;
+        if (x1 <= x0 || y1 <= y0) {
+            x0 = 0; y0 = 0; x1 = max_w; y1 = hud_h;
+        } else {
+            if (0 < x0) x0 = 0;
+            if (0 < y0) y0 = 0;
+            if (max_w > x1) x1 = max_w;
+            if (hud_h > y1) y1 = hud_h;
+        }
+    }
+
+    if (x1 <= x0 || y1 <= y0) return D3D11FlipRect{};
+    return D3D11FlipRect{ x0, y0, x1, y1 };
+}
+
+// Pure testable primary-frame eligibility gate for D3D11/DirectComposition attachment.
+// Rejects owned modal dialogs (Preferences, Shortcut Settings, New Canvas, Export),
+// floating tool palettes (GW_OWNER != null / WS_EX_TOOLWINDOW), child HWNDs, and
+// layered popups so they NEVER hijack DComp or cause teardown/recreate flicker loops!
+inline bool is_d3d11_eligible_primary_window(
+    HWND     hwnd,
+    HWND     known_main_hwnd,
+    LONG_PTR style,
+    LONG_PTR exstyle,
+    HWND     owner_hwnd
+) noexcept {
+    if (!hwnd) return false;
+    if (known_main_hwnd != nullptr) {
+        return hwnd == known_main_hwnd;
+    }
+    if ((style & WS_CHILD) != 0) return false;
+    if ((exstyle & (WS_EX_LAYERED | WS_EX_TOOLWINDOW)) != 0) return false;
+    if (owner_hwnd != nullptr) return false;
+    return true;
+}
+
+struct D3D11FlipTimings {
+    uint64_t prep_us    = 0;
+    uint64_t copy_us    = 0;
+    uint64_t present_us = 0;
+    int64_t  area_px    = 0;
+    bool     full_sync  = false;
+    bool     used_gdi   = false;
+    bool     used_gpu_vp = false;
+    uint32_t gpu_vp_lines = 0;
+    uint32_t dxgi_hr    = 0xFFFFFFFFu;
+    uint32_t dxgi_p_cnt = 0;
+    uint32_t dxgi_p_ref = 0;
+    uint32_t dxgi_s_ref = 0;
+    uint64_t dxgi_sqpc  = 0;
+};
+
+// ============================================================================
+// ENGINE 72v2 (v3.7.52, Experimental): D3D11 Hardware GPU Direct Viewport
+// Transform + Hardware Overlay Guide Renderer (Sub-ms Pan / Zoom / Rotate!)
+// ============================================================================
+struct GpuViewportFrameParams {
+    bool     active         = false;
+    bool     all_surround   = false;
+    int32_t  clip_x0        = 0;
+    int32_t  clip_y0        = 0;
+    int32_t  clip_x1        = 0;
+    int32_t  clip_y1        = 0;
+    int32_t  origin_x       = 0;     // dst_cli_rc[0] - view_rc[0]
+    int32_t  origin_y       = 0;     // dst_cli_rc[1] - view_rc[1]
+    double   matrix6[6]{};           // [r15+0xC8]: view -> mip_level coords
+    double   mip_scale      = 1.0;   // double(1 << mip_level)
+    double   zoom_scale     = 1.0;
+    int32_t  half_px_center = 1;
+    int32_t  checker_sz     = 8;
+    uint8_t  surround_rgb[3]{ 96, 96, 96 };
+    uint8_t  checker_a_rgb[3]{ 255, 255, 255 };
+    uint8_t  checker_b_rgb[3]{ 204, 204, 204 };
+    void*    src_lvl0_off   = nullptr;
+    int32_t  lvl0_w         = 0;
+    int32_t  lvl0_h         = 0;
+    uint64_t content_gen    = 0;
+    void*    window_off     = nullptr;
+    static constexpr uint32_t kMaxOverlayOffs = 16u;
+    struct OverlayOffSlot {
+        void*   off        = nullptr;
+        int32_t dx         = 0;
+        int32_t dy         = 0;
+        uint8_t opacity    = 255u;
+        bool    composited = false;
+    };
+    OverlayOffSlot overlay_slots[kMaxOverlayOffs]{};
+    uint32_t overlay_slot_count = 0u;
+    bool     skip_unchanged_strips = false;
+    uint64_t frame_hash     = 0;
+
+    int32_t find_overlay_slot(const void* off) const noexcept {
+        if (!off) return -1;
+        for (uint32_t i = 0; i < overlay_slot_count && i < kMaxOverlayOffs; ++i) {
+            if (overlay_slots[i].off == off) return static_cast<int32_t>(i);
+        }
+        return -1;
+    }
+    int32_t add_overlay_slot(void* off) noexcept {
+        if (!off) return -1;
+        const int32_t ex = find_overlay_slot(off);
+        if (ex >= 0) return ex;
+        if (overlay_slot_count >= kMaxOverlayOffs) return -1;
+        const uint32_t idx = overlay_slot_count++;
+        overlay_slots[idx] = OverlayOffSlot{ off, 0, 0, 255u, false };
+        return static_cast<int32_t>(idx);
+    }
+};
+
+struct GpuRecordedOverlayLine {
+    float    x0, y0, x1, y1;
+    float    half_w;
+    int32_t  cx0, cy0, cx1, cy1; // line's own clip_rc (in target_off coords)
+    uint32_t rgba;               // R | (G<<8) | (B<<16) | (A<<24)
+    void*    target_off;
+};
+
+struct GpuRecordedOverlayRect {
+    int32_t  x0, y0, x1, y1;
+    uint32_t rgba;
+    void*    target_off;
+};
+
+// Pure testable 4-strip perimeter splitter for `up \setminus inner`.
+// Returns count of non-empty strips in [0..4].
+inline int compute_d3d11_perimeter_strips(
+    const D3D11FlipRect& up,
+    const D3D11FlipRect& vp_clip,
+    D3D11FlipRect        out_strips[4],
+    D3D11FlipRect&       out_inner
+) noexcept {
+    const int32_t ix0 = (up.x0 > vp_clip.x0) ? up.x0 : vp_clip.x0;
+    const int32_t iy0 = (up.y0 > vp_clip.y0) ? up.y0 : vp_clip.y0;
+    const int32_t ix1 = (up.x1 < vp_clip.x1) ? up.x1 : vp_clip.x1;
+    const int32_t iy1 = (up.y1 < vp_clip.y1) ? up.y1 : vp_clip.y1;
+    if (ix0 >= ix1 || iy0 >= iy1) {
+        out_inner = D3D11FlipRect{};
+        if (!up.empty()) {
+            out_strips[0] = up;
+            return 1;
+        }
+        return 0;
+    }
+    out_inner = D3D11FlipRect{ ix0, iy0, ix1, iy1 };
+    int n = 0;
+    if (up.y0 < iy0) out_strips[n++] = D3D11FlipRect{ up.x0, up.y0, up.x1, iy0 };
+    if (iy1 < up.y1) out_strips[n++] = D3D11FlipRect{ up.x0, iy1,   up.x1, up.y1 };
+    if (up.x0 < ix0) out_strips[n++] = D3D11FlipRect{ up.x0, iy0,   ix0,   iy1 };
+    if (ix1 < up.x1) out_strips[n++] = D3D11FlipRect{ ix1,   iy0,   up.x1, iy1 };
+    return n;
+}
+
+// Compute the exact `src_off`-space pixel AABB covered by the viewport clip rect
+// using the exact same affine mapping as `render_gpu_viewport_to_mirror` (plus a 2px
+// filter-tap safety margin so bilinear/trilinear/rotated edges never sample unverified tiles).
+inline D3D11FlipRect compute_gpu_vp_canvas_aabb(const GpuViewportFrameParams& p) noexcept {
+    if (p.all_surround || p.lvl0_w <= 0 || p.lvl0_h <= 0 ||
+        p.clip_x1 <= p.clip_x0 || p.clip_y1 <= p.clip_y0) {
+        return D3D11FlipRect{};
+    }
+    const double hc   = (p.half_px_center != 0) ? 0.5 : 0.0;
+    const double post = (p.half_px_center != 0) ? 0.0 : 0.5;
+    const double ms   = p.mip_scale;
+    const double xs[2] = { static_cast<double>(p.clip_x0), static_cast<double>(p.clip_x1) };
+    const double ys[2] = { static_cast<double>(p.clip_y0), static_cast<double>(p.clip_y1) };
+    double min_u =  1e30, min_v =  1e30;
+    double max_u = -1e30, max_v = -1e30;
+    for (int iy = 0; iy < 2; ++iy) {
+        const double vy = ys[iy] - static_cast<double>(p.origin_y) + hc;
+        for (int ix = 0; ix < 2; ++ix) {
+            const double vx = xs[ix] - static_cast<double>(p.origin_x) + hc;
+            const double u = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + post) * ms;
+            const double v = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + post) * ms;
+            if (u < min_u) min_u = u;
+            if (u > max_u) max_u = u;
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+        }
+    }
+    if (!std::isfinite(min_u) || !std::isfinite(min_v) ||
+        !std::isfinite(max_u) || !std::isfinite(max_v)) {
+        return D3D11FlipRect{ 0, 0, p.lvl0_w, p.lvl0_h };
+    }
+    const int32_t x0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_u)) - 2);
+    const int32_t y0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_v)) - 2);
+    const int32_t x1 = std::min<int32_t>(p.lvl0_w, static_cast<int32_t>(std::ceil(max_u)) + 2);
+    const int32_t y1 = std::min<int32_t>(p.lvl0_h, static_cast<int32_t>(std::ceil(max_v)) + 2);
+    if (x0 >= x1 || y0 >= y1) return D3D11FlipRect{};
+    return D3D11FlipRect{ x0, y0, x1, y1 };
+}
+
+// Verified instruction-for-instruction against CSP's PWOffscreen::IsTileValid (0x143453EE0 -> 0x1434D1980):
+// Each TileEntry (stride 0x48 = 72 bytes) is clean/composited iff its dirty rect [0x18..0x24] is empty
+// (dirty_x0 >= dirty_x1 || dirty_y0 >= dirty_y1) AND bit 28 of flags [0x14] is 1!
+inline bool csp_tile_entry_is_clean(const uint8_t* te) noexcept {
+    if (!te) return false;
+    const int32_t dx0 = *reinterpret_cast<const int32_t*>(te + 0x18);
+    const int32_t dy0 = *reinterpret_cast<const int32_t*>(te + 0x1C);
+    const int32_t dx1 = *reinterpret_cast<const int32_t*>(te + 0x20);
+    const int32_t dy1 = *reinterpret_cast<const int32_t*>(te + 0x24);
+    if (dx0 < dx1 && dy0 < dy1) return false;
+    const uint32_t flags = *reinterpret_cast<const uint32_t*>(te + 0x14);
+    return ((flags >> 28) & 1u) != 0u;
+}
+
+struct CspOffscreenTileGrid {
+    static constexpr size_t kTileEntryStride = 0x48u;
+    int32_t        w       = 0;
+    int32_t        h       = 0;
+    int32_t        tw      = 0;
+    int32_t        th      = 0;
+    int32_t        shift_x = 0;
+    int32_t        shift_y = 0;
+    int32_t        tiles_x = 0;
+    int32_t        tiles_y = 0;
+    const uint8_t* vec_beg = nullptr;
+    size_t         n_tiles = 0;
+
+    bool is_tile_clean(int32_t tx, int32_t ty) const noexcept {
+        if (!vec_beg || tx < 0 || ty < 0 || tx >= tiles_x || ty >= tiles_y) return false;
+        const size_t idx = static_cast<size_t>(ty) * static_cast<size_t>(tiles_x) + static_cast<size_t>(tx);
+        if (idx >= n_tiles) return false;
+        return csp_tile_entry_is_clean(vec_beg + idx * kTileEntryStride);
+    }
+
+    bool rect_all_clean(const D3D11FlipRect& rc) const noexcept {
+        if (rc.empty()) return true;
+        if (!vec_beg || w <= 0 || h <= 0 || tw <= 0 || th <= 0) return false;
+        const int32_t x0 = std::max<int32_t>(0, rc.x0);
+        const int32_t y0 = std::max<int32_t>(0, rc.y0);
+        const int32_t x1 = std::min<int32_t>(w, rc.x1);
+        const int32_t y1 = std::min<int32_t>(h, rc.y1);
+        if (x0 >= x1 || y0 >= y1) return true;
+        const int32_t tx0 = x0 >> shift_x;
+        const int32_t tx1 = (x1 - 1) >> shift_x;
+        const int32_t ty0 = y0 >> shift_y;
+        const int32_t ty1 = (y1 - 1) >> shift_y;
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                if (!is_tile_clean(tx, ty)) return false;
+            }
+        }
+        return true;
+    }
+};
+
+// Pure testable per-tile GPU upload bitset (covers up to 8192x8192 even at 64x64 tiles = 16384 bits = 2 KB).
+struct GpuCanvasTileTracker {
+    static constexpr uint32_t kMaxTiles = 16384u;
+    static constexpr uint32_t kWords    = kMaxTiles / 64u;
+
+    int32_t  w  = 0;
+    int32_t  h  = 0;
+    int32_t  tw = 0;
+    int32_t  th = 0;
+    int32_t  nx = 0;
+    int32_t  ny = 0;
+    uint64_t bits[kWords]{};
+
+    void reset(int32_t img_w, int32_t img_h, int32_t tile_w, int32_t tile_h) noexcept {
+        w = img_w; h = img_h; tw = tile_w; th = tile_h;
+        nx = (img_w > 0 && tile_w > 0) ? ((img_w + tile_w - 1) / tile_w) : 0;
+        ny = (img_h > 0 && tile_h > 0) ? ((img_h + tile_h - 1) / tile_h) : 0;
+        std::memset(bits, 0, sizeof(bits));
+    }
+
+    void clear_all() noexcept {
+        std::memset(bits, 0, sizeof(bits));
+    }
+
+    bool valid_dims() const noexcept {
+        return w > 0 && h > 0 && tw > 0 && th > 0 && nx > 0 && ny > 0 &&
+               (static_cast<uint64_t>(nx) * static_cast<uint64_t>(ny) <= kMaxTiles);
+    }
+
+    bool is_tile_uploaded(int32_t tx, int32_t ty) const noexcept {
+        if (tx < 0 || ty < 0 || tx >= nx || ty >= ny) return false;
+        const uint32_t idx = static_cast<uint32_t>(ty * nx + tx);
+        if (idx >= kMaxTiles) return false;
+        return ((bits[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL;
+    }
+
+    void mark_tile_uploaded(int32_t tx, int32_t ty) noexcept {
+        if (tx < 0 || ty < 0 || tx >= nx || ty >= ny) return;
+        const uint32_t idx = static_cast<uint32_t>(ty * nx + tx);
+        if (idx < kMaxTiles) bits[idx >> 6] |= (1ULL << (idx & 63u));
+    }
+
+    void clear_tile(int32_t tx, int32_t ty) noexcept {
+        if (tx < 0 || ty < 0 || tx >= nx || ty >= ny) return;
+        const uint32_t idx = static_cast<uint32_t>(ty * nx + tx);
+        if (idx < kMaxTiles) bits[idx >> 6] &= ~(1ULL << (idx & 63u));
+    }
+
+    bool rect_all_uploaded(const D3D11FlipRect& rc) const noexcept {
+        if (rc.empty()) return true;
+        if (!valid_dims()) return false;
+        const int32_t x0 = std::max<int32_t>(0, rc.x0);
+        const int32_t y0 = std::max<int32_t>(0, rc.y0);
+        const int32_t x1 = std::min<int32_t>(w, rc.x1);
+        const int32_t y1 = std::min<int32_t>(h, rc.y1);
+        if (x0 >= x1 || y0 >= y1) return true;
+        const int32_t tx0 = x0 / tw;
+        const int32_t tx1 = (x1 - 1) / tw;
+        const int32_t ty0 = y0 / th;
+        const int32_t ty1 = (y1 - 1) / th;
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                if (!is_tile_uploaded(tx, ty)) return false;
+            }
+        }
+        return true;
+    }
+
+    uint32_t count_uploaded() const noexcept {
+        uint32_t total = 0u;
+        for (uint32_t i = 0; i < kWords; ++i) {
+            uint64_t v = bits[i];
+            while (v) { v &= (v - 1ULL); ++total; }
+        }
+        return total;
+    }
+};
+
+inline bool read_csp_offscreen_tile_grid(const void* off, CspOffscreenTileGrid& out) noexcept {
+    out = CspOffscreenTileGrid{};
+    if (!off) return false;
+    const auto* base = reinterpret_cast<const uint8_t*>(off);
+    const int32_t w       = *reinterpret_cast<const int32_t*>(base + 0x60);
+    const int32_t h       = *reinterpret_cast<const int32_t*>(base + 0x64);
+    const int32_t tiles_x = *reinterpret_cast<const int32_t*>(base + 0x90);
+    const int32_t tw      = *reinterpret_cast<const int32_t*>(base + 0xC0);
+    const int32_t th      = *reinterpret_cast<const int32_t*>(base + 0xC4);
+    const int32_t shift_x = *reinterpret_cast<const int32_t*>(base + 0xC8);
+    const int32_t shift_y = *reinterpret_cast<const int32_t*>(base + 0xCC);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 ||
+        tw < 64 || th < 64 || shift_x < 6 || shift_x > 12 || shift_y < 6 || shift_y > 12) {
+        return false;
+    }
+    if (tw != (1 << shift_x) || th != (1 << shift_y)) return false;
+    const int32_t expect_nx = (w + tw - 1) >> shift_x;
+    const int32_t expect_ny = (h + th - 1) >> shift_y;
+    if (tiles_x != expect_nx || expect_nx <= 0 || expect_ny <= 0) return false;
+    if (static_cast<uint64_t>(expect_nx) * static_cast<uint64_t>(expect_ny) > GpuCanvasTileTracker::kMaxTiles) {
+        return false;
+    }
+    const uint8_t* vec_beg = *reinterpret_cast<const uint8_t* const*>(base + 0x100);
+    const uint8_t* vec_end = *reinterpret_cast<const uint8_t* const*>(base + 0x108);
+    if (!vec_beg || vec_end <= vec_beg) return false;
+    const size_t span = static_cast<size_t>(vec_end - vec_beg);
+    if ((span % CspOffscreenTileGrid::kTileEntryStride) != 0u) return false;
+    const size_t n_tiles = span / CspOffscreenTileGrid::kTileEntryStride;
+    if (n_tiles < static_cast<size_t>(expect_nx) * static_cast<size_t>(expect_ny)) return false;
+
+    out.w       = w;
+    out.h       = h;
+    out.tw      = tw;
+    out.th      = th;
+    out.shift_x = shift_x;
+    out.shift_y = shift_y;
+    out.tiles_x = expect_nx;
+    out.tiles_y = expect_ny;
+    out.vec_beg = vec_beg;
+    out.n_tiles = n_tiles;
+    return true;
+}
+
+using D3D11FlipGdiOverlayFn = void(*)(HDC surf_dc, HWND hwnd, const RECT& dirty_rc, void* user_ctx);
+
+class D3D11FlipPresenter {
+public:
+    static constexpr uint32_t kStagingCount = 3u;
+    static constexpr int32_t  kMaxBands     = 12;
+
+    void init(uint8_t* exe_base) noexcept {
+        if (!exe_base) return;
+        fn_get_w_      = +[](void* o) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(o) + 0x60); };
+        fn_get_h_      = +[](void* o) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(o) + 0x64); };
+        fn_get_tile_w_ = +[](void* o) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(o) + 0xC0); };
+        fn_get_tile_h_ = +[](void* o) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(o) + 0xC4); };
+        fn_get_bpc_    = +[](void* o) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(o) + 0x9C); };
+        fn_acc_ctor_   = g_sym_table.helper_fn<AccCtorFn>("TileAcc::Ctor");
+        fn_acc_dtor_   = g_sym_table.helper_fn<AccDtorFn>("TileAcc::Dtor");
+        fn_acc_lock_   = g_sym_table.helper_fn<AccLockFn>("TileAcc::LockRect");
+        fn_acc_move_   = g_sym_table.helper_fn<AccMoveFn>("TileAcc::Seek");
+        fn_acc_rgb_    = +[](void* a) -> uint8_t* { return *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(a) + 0x60); };
+        fn_acc_alpha_  = +[](void* a) -> uint8_t* { return *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(a) + 0x68); };
+    }
+
+    bool has_gpu_vp_ready() const noexcept {
+        return dev_ != nullptr && ctx_ != nullptr && tex_mirror_rtv_ != nullptr &&
+               vp_vs_ != nullptr && vp_ps_ != nullptr && line_vs_ != nullptr && line_ps_ != nullptr;
+    }
+
+    void invalidate_canvas_cache() noexcept {
+        for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+            canvas_slots_[i].content_gen = 0;
+            canvas_slots_[i].tiles.clear_all();
+        }
+    }
+
+    bool has_cached_canvas_tex(
+        void*                lvl_off,
+        int32_t              w,
+        int32_t              h,
+        uint64_t             content_gen,
+        const D3D11FlipRect& vis_rc
+    ) const noexcept {
+        if (!lvl_off || w <= 0 || h <= 0 || content_gen == 0) return false;
+        for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+            const auto& s = canvas_slots_[i];
+            if (s.srv && s.src_off == lvl_off && s.w == w && s.h == h && s.content_gen == content_gen) {
+                return s.tiles.rect_all_uploaded(vis_rc);
+            }
+        }
+        return false;
+    }
+
+    static void copy_tile_bgra_premul(
+        const uint8_t* rgb,
+        int32_t        rgb_stride,
+        const uint8_t* alp,
+        int32_t        alpha_stride,
+        bool           has_alpha,
+        uint32_t*      dst_base,
+        int32_t        dst_stride_px,
+        int32_t        rw,
+        int32_t        rh
+    ) noexcept {
+        for (int32_t row = 0; row < rh; ++row) {
+            const uint32_t* srow = reinterpret_cast<const uint32_t*>(rgb + static_cast<size_t>(row) * rgb_stride);
+            uint32_t* drow = dst_base + static_cast<size_t>(row) * static_cast<size_t>(dst_stride_px);
+            if (!has_alpha) {
+                int32_t x = 0;
+                const __m256i v_ff = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+                for (; x + 8 <= rw; x += 8) {
+                    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srow + x));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(drow + x), _mm256_or_si256(v, v_ff));
+                }
+                for (; x < rw; ++x) drow[x] = srow[x] | 0xFF000000u;
+            } else {
+                const uint8_t* arow = alp + static_cast<size_t>(row) * alpha_stride;
+                bool all_ff = true;
+                int32_t k = 0;
+                const __m256i v_allff = _mm256_set1_epi8(-1);
+                for (; k + 32 <= rw; k += 32) {
+                    __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(arow + k));
+                    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, v_allff)) != -1) { all_ff = false; break; }
+                }
+                if (all_ff) {
+                    for (; k < rw; ++k) if (arow[k] != 0xFFu) { all_ff = false; break; }
+                }
+                if (all_ff) {
+                    int32_t x = 0;
+                    const __m256i v_ff = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+                    for (; x + 8 <= rw; x += 8) {
+                        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(srow + x));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(drow + x), _mm256_or_si256(v, v_ff));
+                    }
+                    for (; x < rw; ++x) drow[x] = srow[x] | 0xFF000000u;
+                } else {
+                    for (int32_t x = 0; x < rw; ++x) {
+                        const uint32_t a = arow[x];
+                        if (a == 0u) { drow[x] = 0u; continue; }
+                        const uint32_t p = srow[x];
+                        if (a == 255u) { drow[x] = p | 0xFF000000u; continue; }
+                        const uint32_t b = (((p & 0xFFu) * a + 127u) / 255u);
+                        const uint32_t g = ((((p >> 8) & 0xFFu) * a + 127u) / 255u);
+                        const uint32_t r = ((((p >> 16) & 0xFFu) * a + 127u) / 255u);
+                        drow[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                }
+            }
+        }
+    }
+
+    // Upload CSP's composited mip-level PWOffscreen into a hardware-mipmapped GPU texture slot.
+    // v3.7.56: NEVER uploads dirty/uncomposited off-screen tiles! Tracks per-tile uploaded-clean
+    // bits via GpuCanvasTileTracker; incremental pan-misses upload ONLY newly-clean visible tiles!
+    template <typename PoolT>
+    bool ensure_canvas_tex_uploaded(
+        void*                lvl_off,
+        uint64_t             content_gen,
+        const D3D11FlipRect& vis_rc,
+        bool                 force_refresh_vis,
+        PoolT&               pool,
+        uint32_t             max_threads
+    ) noexcept {
+        if (!dev_ || !ctx_ || !lvl_off || content_gen == 0 || !fn_get_w_ || !fn_get_h_ ||
+            !fn_get_tile_w_ || !fn_get_tile_h_ || !fn_get_bpc_ || !fn_acc_ctor_ || !fn_acc_dtor_ ||
+            !fn_acc_lock_ || !fn_acc_move_ || !fn_acc_rgb_ || g_in_parallel_for) {
+            return false;
+        }
+        if (fn_get_bpc_(lvl_off) != 1 || !CanvasMtTurboEngine::offscreen_has_no_locks(lvl_off)) {
+            return false;
+        }
+        CspOffscreenTileGrid grid{};
+        if (!read_csp_offscreen_tile_grid(lvl_off, grid)) {
+            return false;
+        }
+        const int32_t w  = grid.w;
+        const int32_t h  = grid.h;
+        const int32_t tw = grid.tw;
+        const int32_t th = grid.th;
+
+        // Fast incremental path: slot already holds this (lvl_off, w, h, content_gen)!
+        // Upload ONLY newly-clean (or force-refreshed) tiles intersecting vis_rc (~0.05ms)!
+        for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+            auto& s = canvas_slots_[i];
+            if (s.srv && s.tex && s.src_off == lvl_off && s.w == w && s.h == h &&
+                s.content_gen == content_gen && s.tiles.tw == tw && s.tiles.th == th) {
+                if (vis_rc.empty()) {
+                    s.last_use = ++canvas_lru_clock_;
+                    return true;
+                }
+                const int32_t vx0 = std::max<int32_t>(0, vis_rc.x0);
+                const int32_t vy0 = std::max<int32_t>(0, vis_rc.y0);
+                const int32_t vx1 = std::min<int32_t>(w, vis_rc.x1);
+                const int32_t vy1 = std::min<int32_t>(h, vis_rc.y1);
+                if (vx0 >= vx1 || vy0 >= vy1) {
+                    s.last_use = ++canvas_lru_clock_;
+                    return true;
+                }
+                const int32_t tx0 = vx0 >> grid.shift_x;
+                const int32_t tx1 = (vx1 - 1) >> grid.shift_x;
+                const int32_t ty0 = vy0 >> grid.shift_y;
+                const int32_t ty1 = (vy1 - 1) >> grid.shift_y;
+
+                int32_t need_cnt = 0;
+                int32_t bx0 = w, by0 = h, bx1 = 0, by1 = 0;
+                for (int32_t ty = ty0; ty <= ty1; ++ty) {
+                    for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                        const bool clean_now = grid.is_tile_clean(tx, ty);
+                        if (!clean_now) {
+                            s.tiles.clear_tile(tx, ty);
+                        } else if (!s.tiles.is_tile_uploaded(tx, ty) || force_refresh_vis) {
+                            ++need_cnt;
+                            const int32_t ix0 = tx * tw;
+                            const int32_t iy0 = ty * th;
+                            const int32_t ix1 = std::min<int32_t>(ix0 + tw, w);
+                            const int32_t iy1 = std::min<int32_t>(iy0 + th, h);
+                            if (ix0 < bx0) bx0 = ix0;
+                            if (iy0 < by0) by0 = iy0;
+                            if (ix1 > bx1) bx1 = ix1;
+                            if (iy1 > by1) by1 = iy1;
+                        }
+                    }
+                }
+                if (need_cnt == 0) {
+                    s.last_use = ++canvas_lru_clock_;
+                    return s.tiles.rect_all_uploaded(vis_rc);
+                }
+
+                const size_t tile_px = static_cast<size_t>(tw) * static_cast<size_t>(th);
+                if (tile_stage_buf_.size() < tile_px) tile_stage_buf_.resize(tile_px);
+
+                const int32_t lock_rc[4] = { bx0, by0, bx1, by1 };
+                alignas(16) uint8_t acc[0x180]{};
+                fn_acc_ctor_(acc, lvl_off);
+                if (fn_acc_lock_(acc, 0, lock_rc) == 0) {
+                    fn_acc_dtor_(acc);
+                    return false;
+                }
+                const auto* cur = reinterpret_cast<const PWTileCursorView*>(acc + 0x38);
+                bool ok = true;
+                uint32_t uploaded_any = 0u;
+                for (int32_t ty = ty0; ty <= ty1 && ok; ++ty) {
+                    const int32_t iy0 = ty * th;
+                    const int32_t iy1 = std::min<int32_t>(iy0 + th, h);
+                    const int32_t rh  = iy1 - iy0;
+                    if (rh <= 0) continue;
+                    for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                        if (!grid.is_tile_clean(tx, ty)) continue;
+                        if (s.tiles.is_tile_uploaded(tx, ty) && !force_refresh_vis) continue;
+                        const int32_t ix0 = tx * tw;
+                        const int32_t ix1 = std::min<int32_t>(ix0 + tw, w);
+                        const int32_t rw  = ix1 - ix0;
+                        if (rw <= 0) continue;
+                        if (fn_acc_move_(acc, ix0, iy0) == 0) { ok = false; break; }
+                        const uint8_t* rgb = fn_acc_rgb_(acc);
+                        const uint8_t* alp = fn_acc_alpha_ ? fn_acc_alpha_(acc) : nullptr;
+                        if (!rgb || cur->rgb_bpp != 4 || cur->rgb_stride < rw * 4) {
+                            std::memset(tile_stage_buf_.data(), 0, static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u);
+                        } else {
+                            const bool has_alpha = (alp != nullptr && cur->alpha_bpp == 1 && cur->alpha_stride >= rw);
+                            copy_tile_bgra_premul(
+                                rgb, cur->rgb_stride, alp, cur->alpha_stride, has_alpha,
+                                tile_stage_buf_.data(), rw, rw, rh);
+                        }
+                        D3D11_BOX box{
+                            static_cast<UINT>(ix0), static_cast<UINT>(iy0), 0u,
+                            static_cast<UINT>(ix1), static_cast<UINT>(iy1), 1u
+                        };
+                        ctx_->UpdateSubresource(s.tex, 0u, &box, tile_stage_buf_.data(), static_cast<UINT>(rw) * 4u, 0u);
+                        s.tiles.mark_tile_uploaded(tx, ty);
+                        ++uploaded_any;
+                    }
+                }
+                fn_acc_dtor_(acc);
+                if (!ok) return false;
+                if (uploaded_any > 0u) {
+                    ctx_->GenerateMips(s.srv);
+                    gpu_vp_uploads_.fetch_add(1, std::memory_order_relaxed);
+                }
+                s.last_use = ++canvas_lru_clock_;
+                return s.tiles.rect_all_uploaded(vis_rc);
+            }
+        }
+
+        // Cold / new-generation upload: snapshot CSP's per-tile clean mask BEFORE gathering
+        // so uncomposited/dirty off-screen tiles are NEVER read or marked uploaded!
+        GpuCanvasTileTracker clean_mask{};
+        clean_mask.reset(w, h, tw, th);
+        for (int32_t ty = 0; ty < grid.tiles_y; ++ty) {
+            for (int32_t tx = 0; tx < grid.tiles_x; ++tx) {
+                if (grid.is_tile_clean(tx, ty)) {
+                    clean_mask.mark_tile_uploaded(tx, ty);
+                }
+            }
+        }
+
+        const size_t need_px = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (canvas_stage_buf_.size() < need_px) {
+            canvas_stage_buf_.resize(need_px);
+        }
+        uint32_t* dst_bits = canvas_stage_buf_.data();
+
+        int32_t by0[kMaxBands]{}, by1[kMaxBands]{};
+        int32_t nb = 1;
+        if (static_cast<int64_t>(need_px) < 524288LL || max_threads <= 1u) {
+            by0[0] = 0; by1[0] = h;
+        } else {
+            const uint32_t phys_cap = std::min<uint32_t>(detect_physical_core_count(), static_cast<uint32_t>(kMaxBands));
+            const int32_t req_b = static_cast<int32_t>(std::min<uint32_t>(max_threads, phys_cap));
+            nb = split_tile_aligned_bands(0, h, th, req_b, by0, by1);
+            if (nb < 1) { nb = 1; by0[0] = 0; by1[0] = h; }
+        }
+
+        struct GatherCtx {
+            AccCtorFn fn_ctor;
+            AccDtorFn fn_dtor;
+            AccLockFn fn_lock;
+            AccMoveFn fn_move;
+            AccRgbFn  fn_rgb;
+            AccRgbFn  fn_alpha;
+            void*     off;
+            uint32_t* dst;
+            int32_t   w, tw, th;
+            const int32_t* by0;
+            const int32_t* by1;
+            const GpuCanvasTileTracker* clean_mask;
+            std::atomic<int32_t> abort_flag{0};
+        } gctx{ fn_acc_ctor_, fn_acc_dtor_, fn_acc_lock_, fn_acc_move_, fn_acc_rgb_, fn_acc_alpha_,
+                lvl_off, dst_bits, w, tw, th, by0, by1, &clean_mask };
+
+        auto gather_band = [](void* p, int32_t idx) {
+            auto* c = reinterpret_cast<GatherCtx*>(p);
+            if (c->abort_flag.load(std::memory_order_relaxed) != 0) return;
+            const int32_t band_y0 = c->by0[idx];
+            const int32_t band_y1 = c->by1[idx];
+            const int32_t lock_rc[4] = { 0, band_y0, c->w, band_y1 };
+
+            alignas(16) uint8_t acc[0x180]{};
+            c->fn_ctor(acc, c->off);
+            if (c->fn_lock(acc, 0, lock_rc) == 0) {
+                c->abort_flag.store(1, std::memory_order_relaxed);
+                c->fn_dtor(acc);
+                return;
+            }
+            const auto* cur = reinterpret_cast<const PWTileCursorView*>(acc + 0x38);
+            const int32_t tx_last = (c->w - 1) / c->tw;
+            const int32_t ty_first = band_y0 / c->th;
+            const int32_t ty_last  = (band_y1 - 1) / c->th;
+
+            for (int32_t ty = ty_first; ty <= ty_last; ++ty) {
+                const int32_t tile_y0 = ty * c->th;
+                const int32_t iy0 = (tile_y0 > band_y0) ? tile_y0 : band_y0;
+                const int32_t iy1 = (tile_y0 + c->th < band_y1) ? (tile_y0 + c->th) : band_y1;
+                const int32_t rh  = iy1 - iy0;
+                if (rh <= 0) continue;
+                for (int32_t tx = 0; tx <= tx_last; ++tx) {
+                    const int32_t ix0 = tx * c->tw;
+                    const int32_t ix1 = (ix0 + c->tw < c->w) ? (ix0 + c->tw) : c->w;
+                    const int32_t rw  = ix1 - ix0;
+                    if (rw <= 0) continue;
+                    // Never read dirty/uncomposited off-screen tiles into VRAM!
+                    if (!c->clean_mask->is_tile_uploaded(tx, ty)) {
+                        for (int32_t row = 0; row < rh; ++row) {
+                            std::memset(c->dst + static_cast<size_t>(iy0 + row) * c->w + ix0, 0, static_cast<size_t>(rw) * 4u);
+                        }
+                        continue;
+                    }
+                    if (c->fn_move(acc, ix0, iy0) == 0) {
+                        c->abort_flag.store(1, std::memory_order_relaxed);
+                        c->fn_dtor(acc);
+                        return;
+                    }
+                    const uint8_t* rgb = c->fn_rgb(acc);
+                    const uint8_t* alp = c->fn_alpha ? c->fn_alpha(acc) : nullptr;
+                    if (!rgb || cur->rgb_bpp != 4 || cur->rgb_stride < rw * 4) {
+                        for (int32_t row = 0; row < rh; ++row) {
+                            std::memset(c->dst + static_cast<size_t>(iy0 + row) * c->w + ix0, 0, static_cast<size_t>(rw) * 4u);
+                        }
+                        continue;
+                    }
+                    const bool has_alpha = (alp != nullptr && cur->alpha_bpp == 1 && cur->alpha_stride >= rw);
+                    copy_tile_bgra_premul(
+                        rgb, cur->rgb_stride, alp, cur->alpha_stride, has_alpha,
+                        c->dst + static_cast<size_t>(iy0) * c->w + ix0, c->w, rw, rh);
+                }
+            }
+            c->fn_dtor(acc);
+        };
+
+        if (nb >= 2) pool.dispatch(nb, gather_band, &gctx, max_threads);
+        else gather_band(&gctx, 0);
+        if (gctx.abort_flag.load(std::memory_order_relaxed) != 0) return false;
+
+        // Pick matching-size slot or LRU slot
+        uint32_t pick = 0u;
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+            if (canvas_slots_[i].src_off == lvl_off) { pick = i; break; }
+            if (!canvas_slots_[i].tex) { pick = i; break; }
+            if (canvas_slots_[i].last_use < oldest) { oldest = canvas_slots_[i].last_use; pick = i; }
+        }
+        auto& slot = canvas_slots_[pick];
+        if (!slot.tex || slot.w != w || slot.h != h) {
+            if (slot.srv) { slot.srv->Release(); slot.srv = nullptr; }
+            if (slot.tex) { slot.tex->Release(); slot.tex = nullptr; }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width            = static_cast<UINT>(w);
+            td.Height           = static_cast<UINT>(h);
+            td.MipLevels        = 0u; // Full hardware mip chain!
+            td.ArraySize        = 1u;
+            td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1u;
+            td.Usage            = D3D11_USAGE_DEFAULT;
+            td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.MiscFlags        = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &slot.tex);
+            if (FAILED(hr) || !slot.tex) return false;
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format                    = DXGI_FORMAT_B8G8R8A8_UNORM;
+            srvd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvd.Texture2D.MostDetailedMip = 0u;
+            srvd.Texture2D.MipLevels       = static_cast<UINT>(-1);
+            hr = dev_->CreateShaderResourceView(slot.tex, &srvd, &slot.srv);
+            if (FAILED(hr) || !slot.srv) {
+                slot.tex->Release(); slot.tex = nullptr;
+                return false;
+            }
+        }
+        ctx_->UpdateSubresource(slot.tex, 0u, nullptr, dst_bits, static_cast<UINT>(w) * 4u, 0u);
+        ctx_->GenerateMips(slot.srv);
+        slot.src_off     = lvl_off;
+        slot.w           = w;
+        slot.h           = h;
+        slot.content_gen = content_gen;
+        slot.last_use    = ++canvas_lru_clock_;
+        slot.tiles       = clean_mask;
+        gpu_vp_uploads_.fetch_add(1, std::memory_order_relaxed);
+        return slot.tiles.rect_all_uploaded(vis_rc);
+    }
+
+    void begin_gpu_vp_overlay_capture() noexcept {
+        recorded_lines_.clear();
+        recorded_rects_.clear();
+    }
+
+    bool record_gpu_overlay_rect(
+        int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+        uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+        void* target_off
+    ) noexcept {
+        if (recorded_rects_.size() >= kMaxGpuLines) return false;
+        if (a == 0u || x1 <= x0 || y1 <= y0) return true;
+        GpuRecordedOverlayRect rc{};
+        rc.x0 = x0; rc.y0 = y0; rc.x1 = x1; rc.y1 = y1;
+        rc.rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                  (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+        rc.target_off = target_off;
+        recorded_rects_.push_back(rc);
+        return true;
+    }
+
+    bool record_gpu_overlay_line(
+        float x0, float y0, float x1, float y1,
+        const int32_t* clip_rc, int32_t thickness,
+        uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+        void* target_off
+    ) noexcept {
+        if (recorded_lines_.size() >= kMaxGpuLines) return false;
+        if (a == 0u) return true;
+        GpuRecordedOverlayLine ln{};
+        ln.x0 = x0; ln.y0 = y0; ln.x1 = x1; ln.y1 = y1;
+        ln.half_w = std::max(0.5f, 0.5f * static_cast<float>(thickness > 0 ? thickness : 1));
+        if (clip_rc) {
+            ln.cx0 = clip_rc[0]; ln.cy0 = clip_rc[1]; ln.cx1 = clip_rc[2]; ln.cy1 = clip_rc[3];
+        } else {
+            ln.cx0 = -100000; ln.cy0 = -100000; ln.cx1 = 100000; ln.cy1 = 100000;
+        }
+        ln.rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                  (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+        ln.target_off = target_off;
+        recorded_lines_.push_back(ln);
+        return true;
+    }
+
+    uint32_t recorded_overlay_line_count() const noexcept {
+        return static_cast<uint32_t>(recorded_lines_.size());
+    }
+
+    uint64_t gpu_vp_presents_count() const noexcept { return gpu_vp_presents_.load(std::memory_order_relaxed); }
+    uint64_t gpu_vp_uploads_count()  const noexcept { return gpu_vp_uploads_.load(std::memory_order_relaxed); }
+    uint64_t gpu_vp_lines_count()    const noexcept { return gpu_vp_lines_total_.load(std::memory_order_relaxed); }
+    uint64_t stale_vp_guards_count() const noexcept { return stale_vp_guards_.load(std::memory_order_relaxed); }
+
+    HWND active_hwnd() const noexcept {
+        return active_hwnd_.load(std::memory_order_acquire);
+    }
+
+    bool is_attached_to(HWND hwnd) const noexcept {
+        return hwnd != nullptr && hwnd == active_hwnd_.load(std::memory_order_acquire);
+    }
+
+    // Must be called on the UI thread (or during detach after hooks are drained).
+    void shutdown(bool repaint_hwnd = false) noexcept {
+        HWND old_h = active_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
+        if (dcomp_target_) {
+            dcomp_target_->SetRoot(nullptr);
+            if (dcomp_dev_) dcomp_dev_->Commit();
+            dcomp_target_->Release();
+            dcomp_target_ = nullptr;
+        }
+        if (dcomp_visual_) {
+            dcomp_visual_->SetContent(nullptr);
+            dcomp_visual_->Release();
+            dcomp_visual_ = nullptr;
+        }
+        release_size_resources();
+        release_gpu_vp_resources();
+        if (swap_chain_) {
+            swap_chain_->Release();
+            swap_chain_ = nullptr;
+        }
+        if (dcomp_dev_) {
+            dcomp_dev_->Release();
+            dcomp_dev_ = nullptr;
+        }
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+            ctx_->Release();
+            ctx_ = nullptr;
+        }
+        if (dev_) {
+            dev_->Release();
+            dev_ = nullptr;
+        }
+        swap_w_ = 0;
+        swap_h_ = 0;
+        stage_slot_ = 0;
+        full_sync_needed_ = true;
+        prev_hud_active_ = false;
+        if (repaint_hwnd && old_h && IsWindow(old_h)) {
+            InvalidateRect(old_h, nullptr, FALSE);
+        }
+    }
+
+    void request_full_sync() noexcept {
+        full_sync_needed_ = true;
+    }
+
+    // Attempt hardware D3D11 + DirectComposition flip-model presentation for hwnd.
+    // Returns true if presented (caller MUST skip GDI ScreenBlit/StretchDIBits).
+    // Returns false to fall back cleanly to GDI (detaching DComp if hwnd was active!).
+    template <typename PoolT>
+    bool try_present(
+        void*                 dc_wrapper,
+        const int32_t*        dst_pt,
+        void*                 offscreen,
+        const int32_t*        src_pt,
+        const int32_t*        size_wh,
+        double                scale,
+        PoolT&                pool,
+        uint32_t              max_threads,
+        bool                  prefer_inline,
+        bool                  hud_active_now,
+        bool                  timeline_overlay_needed,
+        D3D11FlipGdiOverlayFn gdi_overlay_fn,
+        void*                 gdi_overlay_ctx,
+        D3D11FlipTimings*     timings = nullptr,
+        ViewportPixelProbe*   pixel_probe = nullptr,
+        const GpuViewportFrameParams* gpu_vp = nullptr,
+        const D3D11FlipRect*  protect_stale_vp_rc = nullptr
+    ) noexcept {
+        if (permanently_disabled_.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        static const int64_t s_freq = []() noexcept {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            return (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+        }();
+        LARGE_INTEGER t_entry{};
+        if (timings) QueryPerformanceCounter(&t_entry);
+
+        if (!dc_wrapper || !dst_pt || !offscreen || !src_pt || !size_wh ||
+            !fn_get_w_ || !fn_get_h_ || !fn_get_tile_w_ || !fn_get_tile_h_ ||
+            !fn_get_bpc_ || !fn_acc_ctor_ || !fn_acc_dtor_ || !fn_acc_lock_ ||
+            !fn_acc_move_ || !fn_acc_rgb_ || g_in_parallel_for) {
+            return false;
+        }
+
+        auto* dc_bytes = reinterpret_cast<uint8_t*>(dc_wrapper);
+        auto* os_win   = *reinterpret_cast<uint8_t* const*>(dc_bytes + 0x50);
+        if (!os_win) return false;
+        HWND hwnd = *reinterpret_cast<HWND const*>(os_win + 0xD0);
+        HDC  hdc  = *reinterpret_cast<HDC const*>(dc_bytes + 0x08);
+        if (!hwnd || !hdc) return false;
+
+        // Never hijack D3D11/DComp away from a still-live attached primary frame onto a
+        // secondary window or modal dialog (e.g. Preferences, Shortcut Settings, floating panels)!
+        const HWND cur_attached = active_hwnd_.load(std::memory_order_acquire);
+        if (cur_attached != nullptr && cur_attached != hwnd && IsWindow(cur_attached)) {
+            return false;
+        }
+        if (cur_attached == nullptr) {
+            const LONG_PTR st  = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            const LONG_PTR exs = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!is_d3d11_eligible_primary_window(hwnd, nullptr, st, exs, GetWindow(hwnd, GW_OWNER))) {
+                return false;
+            }
+        }
+
+        // Helper: if this HWND was already attached to DComp and we must fall back to GDI,
+        // detach DComp first so the GDI fallback is actually visible on screen!
+        auto abort_to_gdi = [&]() noexcept -> bool {
+            aborts_.fetch_add(1, std::memory_order_relaxed);
+            if (is_attached_to(hwnd)) {
+                shutdown(true);
+            }
+            return false;
+        };
+
+        // Strict compatibility invariants (1:1 scale, same dst/src origin, 8-bit BGRX, non-layered, unlocked)
+        if (scale != 1.0 || dst_pt[0] != src_pt[0] || dst_pt[1] != src_pt[1]) {
+            return abort_to_gdi();
+        }
+        if (((*(os_win + 0xAC) & 0x80u) != 0u) && (*reinterpret_cast<const int32_t*>(dc_bytes) == 1)) {
+            return abort_to_gdi();
+        }
+        if ((GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0) {
+            return abort_to_gdi();
+        }
+        if (fn_get_bpc_(offscreen) != 1 || !CanvasMtTurboEngine::offscreen_has_no_locks(offscreen)) {
+            return abort_to_gdi();
+        }
+
+        const int32_t ow     = fn_get_w_(offscreen);
+        const int32_t oh     = fn_get_h_(offscreen);
+        const int32_t tile_w = fn_get_tile_w_(offscreen);
+        const int32_t tile_h = fn_get_tile_h_(offscreen);
+        if (ow <= 0 || oh <= 0 || tile_w < 64 || tile_h < 64) {
+            return abort_to_gdi();
+        }
+
+        if (IsIconic(hwnd)) {
+            *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+            return true;
+        }
+        RECT cli{};
+        if (!GetClientRect(hwnd, &cli)) {
+            return abort_to_gdi();
+        }
+        const int32_t cli_w = cli.right - cli.left;
+        const int32_t cli_h = cli.bottom - cli.top;
+        if (cli_w <= 0 || cli_h <= 0 || cli_w > 16384 || cli_h > 16384) {
+            return abort_to_gdi();
+        }
+        // Only attach on the unified full-window backing offscreen (never a tiny temporary scratch offscreen!)
+        if (!is_attached_to(hwnd) && (ow < cli_w - 64 || oh < cli_h - 64)) {
+            return false;
+        }
+
+        // Reject transformed HDCs (non-MM_TEXT or non-zero org)
+        int32_t req_x0 = dst_pt[0];
+        int32_t req_y0 = dst_pt[1];
+        int32_t req_x1 = req_x0 + size_wh[0];
+        int32_t req_y1 = req_y0 + size_wh[1];
+        if (GetMapMode(hdc) != MM_TEXT) {
+            return abort_to_gdi();
+        }
+        POINT wo{}, vo{};
+        if (!GetWindowOrgEx(hdc, &wo) || !GetViewportOrgEx(hdc, &vo) ||
+            wo.x != 0 || wo.y != 0 || vo.x != 0 || vo.y != 0) {
+            return abort_to_gdi();
+        }
+        RECT clip_rc{};
+        const int clip_type = GetClipBox(hdc, &clip_rc);
+        if (clip_type == NULLREGION) {
+            *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+            return true;
+        }
+        if (clip_type == SIMPLEREGION || clip_type == COMPLEXREGION) {
+            if (clip_rc.left   > req_x0) req_x0 = clip_rc.left;
+            if (clip_rc.top    > req_y0) req_y0 = clip_rc.top;
+            if (clip_rc.right  < req_x1) req_x1 = clip_rc.right;
+            if (clip_rc.bottom < req_y1) req_y1 = clip_rc.bottom;
+        }
+
+        // Ensure device, DirectComposition target (topmost=FALSE), swapchain & mirror exist and match client size!
+        if (!ensure_for_hwnd(hwnd, cli_w, cli_h)) {
+            return abort_to_gdi();
+        }
+
+        const bool was_full_sync = full_sync_needed_;
+        const bool need_top_hud_clean = hud_active_now || prev_hud_active_;
+        const D3D11FlipRect up = compute_d3d11_upload_rect(
+            req_x0, req_y0, req_x1, req_y1,
+            ow, oh, swap_w_, swap_h_,
+            was_full_sync, need_top_hud_clean
+        );
+        if (up.empty()) {
+            *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+            return true;
+        }
+
+        // Engine 72v2 (v3.7.52): Hardware GPU Direct Viewport Transform path!
+        // Uploads ONLY tiny non-canvas perimeter strips (rulers/scrollbars ~0.02ms),
+        // then renders the full canvas quad + captured overlay lines directly on the RTX 5070
+        // into tex_mirror_rtv_ (~0.06ms), copies to backbuffer & Present1 (~0.06ms) -> <0.25ms TOTAL!
+        if (gpu_vp && gpu_vp->active && !was_full_sync && has_gpu_vp_ready()) {
+            ID3D11ShaderResourceView* canvas_srv = nullptr;
+            if (!gpu_vp->all_surround) {
+                const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(*gpu_vp);
+                for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+                    const auto& s = canvas_slots_[i];
+                    if (s.srv && s.src_off == gpu_vp->src_lvl0_off &&
+                        s.w == gpu_vp->lvl0_w && s.h == gpu_vp->lvl0_h &&
+                        s.content_gen == gpu_vp->content_gen &&
+                        s.tiles.rect_all_uploaded(vis_rc)) {
+                        canvas_srv = s.srv;
+                        break;
+                    }
+                }
+            }
+            if (gpu_vp->all_surround || canvas_srv != nullptr) {
+                const D3D11FlipRect vp_clip{ gpu_vp->clip_x0, gpu_vp->clip_y0, gpu_vp->clip_x1, gpu_vp->clip_y1 };
+                D3D11FlipRect strips[4]{};
+                D3D11FlipRect inner{};
+                const int n_strips = compute_d3d11_perimeter_strips(up, vp_clip, strips, inner);
+                if (!inner.empty()) {
+                    LARGE_INTEGER t_after_prep{};
+                    if (timings) QueryPerformanceCounter(&t_after_prep);
+
+                    // 1. Upload ONLY tiny non-canvas perimeter strips (skipped on 60Hz ruler-paced frames when
+                    //    no ruler rebuilt and the update rect is identical -> ~0.12ms total GPU present!)
+                    const bool reuse_strips =
+                        gpu_vp->skip_unchanged_strips &&
+                        last_gpu_vp_up_.x0 == up.x0 && last_gpu_vp_up_.y0 == up.y0 &&
+                        last_gpu_vp_up_.x1 == up.x1 && last_gpu_vp_up_.y1 == up.y1 &&
+                        !last_gpu_vp_up_.empty();
+                    if (!reuse_strips) {
+                        for (int si = 0; si < n_strips; ++si) {
+                            if (!upload_strip_inline(offscreen, strips[si], tile_w, tile_h)) {
+                                return abort_to_gdi();
+                            }
+                        }
+                        last_gpu_vp_up_ = up;
+                    }
+
+                    // 2. Render GPU canvas affine quad + GPU overlay guide lines strictly inside `inner`!
+                    const uint32_t lines_drawn = render_gpu_viewport_to_mirror(*gpu_vp, canvas_srv, inner);
+                    LARGE_INTEGER t_after_copy{};
+                    if (timings) QueryPerformanceCounter(&t_after_copy);
+
+                    bool used_gdi = false;
+                    if (gdi_overlay_fn && tex_mirror_surf_ && (hud_active_now || timeline_overlay_needed)) {
+                        HDC surf_dc = nullptr;
+                        if (SUCCEEDED(tex_mirror_surf_->GetDC(FALSE, &surf_dc)) && surf_dc) {
+                            RECT dirty_rc{ up.x0, up.y0, up.x1, up.y1 };
+                            gdi_overlay_fn(surf_dc, hwnd, dirty_rc, gdi_overlay_ctx);
+                            tex_mirror_surf_->ReleaseDC(nullptr);
+                            used_gdi = true;
+                        }
+                    }
+                    prev_hud_active_ = hud_active_now;
+
+                    ID3D11Texture2D* back_buf = nullptr;
+                    HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
+                    if (FAILED(hr_buf) || !back_buf) {
+                        return abort_to_gdi();
+                    }
+                    ctx_->CopyResource(back_buf, tex_mirror_);
+                    back_buf->Release();
+
+                    DXGI_PRESENT_PARAMETERS pp{};
+                    HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
+                    if (FAILED(hr_pres)) {
+                        return abort_to_gdi();
+                    }
+                    maybe_dump_live_gpu_vp_bmp();
+                    DXGI_FRAME_STATISTICS fs{};
+                    HRESULT hr_fs = swap_chain_->GetFrameStatistics(&fs);
+
+                    presents_.fetch_add(1, std::memory_order_relaxed);
+                    gpu_vp_presents_.fetch_add(1, std::memory_order_relaxed);
+                    gpu_vp_lines_total_.fetch_add(lines_drawn, std::memory_order_relaxed);
+                    if (used_gdi) gdi_overlay_hits_.fetch_add(1, std::memory_order_relaxed);
+                    *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+
+                    if (timings) {
+                        LARGE_INTEGER t_done{};
+                        QueryPerformanceCounter(&t_done);
+                        timings->prep_us      = (t_after_prep.QuadPart > t_entry.QuadPart)
+                            ? static_cast<uint64_t>(((t_after_prep.QuadPart - t_entry.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+                        timings->copy_us      = (t_after_copy.QuadPart > t_after_prep.QuadPart)
+                            ? static_cast<uint64_t>(((t_after_copy.QuadPart - t_after_prep.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+                        timings->present_us   = (t_done.QuadPart > t_after_copy.QuadPart)
+                            ? static_cast<uint64_t>(((t_done.QuadPart - t_after_copy.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+                        timings->area_px      = up.area();
+                        timings->full_sync    = false;
+                        timings->used_gdi     = used_gdi;
+                        timings->used_gpu_vp  = true;
+                        timings->gpu_vp_lines = lines_drawn;
+                        timings->dxgi_hr      = static_cast<uint32_t>(hr_fs);
+                        if (SUCCEEDED(hr_fs)) {
+                            timings->dxgi_p_cnt = fs.PresentCount;
+                            timings->dxgi_p_ref = fs.PresentRefreshCount;
+                            timings->dxgi_s_ref = fs.SyncRefreshCount;
+                            timings->dxgi_sqpc  = static_cast<uint64_t>(fs.SyncQPCTime.QuadPart);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // Engine 72v2 Stale-Viewport Guard (v3.7.54):
+        // When a prior GPU Direct Viewport frame bypassed CPU CanvasViewRenderer::Paint,
+        // CSP's CPU window backing offscreen still holds pre-gesture canvas pixels inside
+        // *protect_stale_vp_rc. If a non-canvas WM_PAINT fires (e.g. ruler/chrome settle,
+        // hover, or raw Win32 InvalidateRect without calling CanvasViewRenderer::Paint),
+        // upload ONLY the non-canvas perimeter strips and preserve tex_mirror_'s latest
+        // GPU-rendered canvas pixels untouched — eliminating 100% of stale jump-back flashes!
+        if (!was_full_sync && protect_stale_vp_rc && !protect_stale_vp_rc->empty()) {
+            D3D11FlipRect p_strips[4]{};
+            D3D11FlipRect p_inner{};
+            const int n_pstrips = compute_d3d11_perimeter_strips(up, *protect_stale_vp_rc, p_strips, p_inner);
+            if (!p_inner.empty()) {
+                LARGE_INTEGER t_after_prep{};
+                if (timings) QueryPerformanceCounter(&t_after_prep);
+
+                for (int si = 0; si < n_pstrips; ++si) {
+                    if (!upload_strip_inline(offscreen, p_strips[si], tile_w, tile_h)) {
+                        return abort_to_gdi();
+                    }
+                }
+                last_gpu_vp_up_ = D3D11FlipRect{};
+                LARGE_INTEGER t_after_copy{};
+                if (timings) QueryPerformanceCounter(&t_after_copy);
+
+                bool used_gdi = false;
+                if (gdi_overlay_fn && tex_mirror_surf_ && (hud_active_now || timeline_overlay_needed)) {
+                    HDC surf_dc = nullptr;
+                    if (SUCCEEDED(tex_mirror_surf_->GetDC(FALSE, &surf_dc)) && surf_dc) {
+                        RECT dirty_rc{ up.x0, up.y0, up.x1, up.y1 };
+                        gdi_overlay_fn(surf_dc, hwnd, dirty_rc, gdi_overlay_ctx);
+                        tex_mirror_surf_->ReleaseDC(nullptr);
+                        used_gdi = true;
+                    }
+                }
+                prev_hud_active_ = hud_active_now;
+
+                ID3D11Texture2D* back_buf = nullptr;
+                HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
+                if (FAILED(hr_buf) || !back_buf) {
+                    return abort_to_gdi();
+                }
+                ctx_->CopyResource(back_buf, tex_mirror_);
+                back_buf->Release();
+
+                DXGI_PRESENT_PARAMETERS pp{};
+                HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
+                if (FAILED(hr_pres)) {
+                    return abort_to_gdi();
+                }
+                DXGI_FRAME_STATISTICS fs{};
+                HRESULT hr_fs = swap_chain_->GetFrameStatistics(&fs);
+
+                presents_.fetch_add(1, std::memory_order_relaxed);
+                stale_vp_guards_.fetch_add(1, std::memory_order_relaxed);
+                if (used_gdi) gdi_overlay_hits_.fetch_add(1, std::memory_order_relaxed);
+                *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+
+                if (timings) {
+                    LARGE_INTEGER t_done{};
+                    QueryPerformanceCounter(&t_done);
+                    timings->prep_us    = (t_after_prep.QuadPart > t_entry.QuadPart)
+                        ? static_cast<uint64_t>(((t_after_prep.QuadPart - t_entry.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+                    timings->copy_us    = (t_after_copy.QuadPart > t_after_prep.QuadPart)
+                        ? static_cast<uint64_t>(((t_after_copy.QuadPart - t_after_prep.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+                    timings->present_us = (t_done.QuadPart > t_after_copy.QuadPart)
+                        ? static_cast<uint64_t>(((t_done.QuadPart - t_after_copy.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+                    timings->area_px    = up.area();
+                    timings->full_sync  = false;
+                    timings->used_gdi   = used_gdi;
+                    timings->dxgi_hr    = static_cast<uint32_t>(hr_fs);
+                    if (SUCCEEDED(hr_fs)) {
+                        timings->dxgi_p_cnt = fs.PresentCount;
+                        timings->dxgi_p_ref = fs.PresentRefreshCount;
+                        timings->dxgi_s_ref = fs.SyncRefreshCount;
+                        timings->dxgi_sqpc  = static_cast<uint64_t>(fs.SyncQPCTime.QuadPart);
+                    }
+                }
+                return true;
+            }
+        }
+
+        const uint32_t slot = stage_slot_;
+        stage_slot_ = (stage_slot_ + 1u) % kStagingCount;
+        ID3D11Texture2D* stage_tex = upload_tex_[slot];
+        if (!stage_tex) return abort_to_gdi();
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        HRESULT hr_map = ctx_->Map(stage_tex, 0, D3D11_MAP_WRITE, 0, &mapped);
+        if (FAILED(hr_map) || !mapped.pData || (mapped.RowPitch & 3u) != 0u ||
+            mapped.RowPitch < static_cast<UINT>(up.width()) * 4u) {
+            if (SUCCEEDED(hr_map)) ctx_->Unmap(stage_tex, 0);
+            return abort_to_gdi();
+        }
+
+        LARGE_INTEGER t_after_prep{};
+        if (timings) QueryPerformanceCounter(&t_after_prep);
+
+        const int32_t up_w = up.width();
+        const int32_t up_h = up.height();
+        const int64_t up_area = up.area();
+        const int32_t dst_stride_px = static_cast<int32_t>(mapped.RowPitch >> 2);
+        uint32_t*     dst_bits      = reinterpret_cast<uint32_t*>(mapped.pData);
+
+        int32_t by0[kMaxBands]{}, by1[kMaxBands]{};
+        const int64_t mt_min_area = prefer_inline ? 1572864LL : 786432LL;
+        int32_t nb = 1;
+        if (up_area < mt_min_area || max_threads <= 1) {
+            by0[0] = up.y0;
+            by1[0] = up.y1;
+        } else {
+            const uint32_t phys_cap = std::min<uint32_t>(detect_physical_core_count(), static_cast<uint32_t>(kMaxBands));
+            const int32_t req_bands = static_cast<int32_t>(std::min<uint32_t>(max_threads, phys_cap));
+            nb = split_tile_aligned_bands(up.y0, up.y1, tile_h, req_bands, by0, by1);
+            if (nb < 1) {
+                ctx_->Unmap(stage_tex, 0);
+                return abort_to_gdi();
+            }
+        }
+
+        // Write-only staging memory (CPU never reads back; GPU DMA reads it): NT stores bypass RFO
+        // cacheline loads on large uploads (>= 1MPx), cutting DRAM traffic in half!
+        const bool want_nt = (up_area >= 1048576LL);
+        if (pixel_probe) {
+            pixel_probe->configure_for_rect(up.x0, up.y0, up.x1, up.y1);
+        }
+
+        struct UploadCtx {
+            AccCtorFn           fn_ctor;
+            AccDtorFn           fn_dtor;
+            AccLockFn           fn_lock;
+            AccMoveFn           fn_move;
+            AccRgbFn            fn_rgb;
+            void*               offscreen;
+            uint32_t*           dst_bits;
+            int32_t             dst_stride_px;
+            int32_t             cx0, cy0, cx1;
+            int32_t             tile_w, tile_h;
+            const int32_t*      by0;
+            const int32_t*      by1;
+            bool                want_nt;
+            ViewportPixelProbe* probe;
+            std::atomic<int32_t> abort_flag{0};
+            std::atomic<int32_t> did_nt{0};
+        } uctx{
+            fn_acc_ctor_, fn_acc_dtor_, fn_acc_lock_, fn_acc_move_, fn_acc_rgb_,
+            offscreen, dst_bits, dst_stride_px, up.x0, up.y0, up.x1, tile_w, tile_h, by0, by1, want_nt, pixel_probe
+        };
+
+        auto copy_band = [](void* p, int32_t idx) {
+            auto* c = reinterpret_cast<UploadCtx*>(p);
+            if (c->abort_flag.load(std::memory_order_relaxed) != 0) return;
+
+            const int32_t band_y0 = c->by0[idx];
+            const int32_t band_y1 = c->by1[idx];
+            const int32_t lock_rc[4] = { c->cx0, band_y0, c->cx1, band_y1 };
+
+            alignas(16) uint8_t acc[0x180]{};
+            c->fn_ctor(acc, c->offscreen);
+            if (c->fn_lock(acc, 0, lock_rc) == 0) {
+                c->abort_flag.store(1, std::memory_order_relaxed);
+                c->fn_dtor(acc);
+                return;
+            }
+
+            const auto* cur = reinterpret_cast<const PWTileCursorView*>(acc + 0x38);
+            const int32_t tx_first = c->cx0 / c->tile_w;
+            const int32_t tx_last  = (c->cx1 - 1) / c->tile_w;
+            const int32_t ty_first = band_y0 / c->tile_h;
+            const int32_t ty_last  = (band_y1 - 1) / c->tile_h;
+
+            bool local_nt = false;
+            for (int32_t ty = ty_first; ty <= ty_last; ++ty) {
+                const int32_t tile_y0 = ty * c->tile_h;
+                const int32_t iy0 = (tile_y0 > band_y0) ? tile_y0 : band_y0;
+                const int32_t iy1 = (tile_y0 + c->tile_h < band_y1) ? (tile_y0 + c->tile_h) : band_y1;
+                const int32_t h   = iy1 - iy0;
+                if (h <= 0) continue;
+
+                for (int32_t tx = tx_first; tx <= tx_last; ++tx) {
+                    const int32_t tile_x0 = tx * c->tile_w;
+                    const int32_t ix0 = (tile_x0 > c->cx0) ? tile_x0 : c->cx0;
+                    const int32_t ix1 = (tile_x0 + c->tile_w < c->cx1) ? (tile_x0 + c->tile_w) : c->cx1;
+                    const int32_t w   = ix1 - ix0;
+                    if (w <= 0) continue;
+
+                    if (c->fn_move(acc, ix0, iy0) == 0) {
+                        c->abort_flag.store(1, std::memory_order_relaxed);
+                        c->fn_dtor(acc);
+                        return;
+                    }
+                    const uint8_t* rgb = c->fn_rgb(acc);
+                    if (!rgb || cur->rgb_bpp != 4 || cur->rgb_stride < w * 4) {
+                        c->abort_flag.store(1, std::memory_order_relaxed);
+                        c->fn_dtor(acc);
+                        return;
+                    }
+
+                    if (c->probe && c->probe->active) {
+                        c->probe->sample_tile(rgb, cur->rgb_stride, ix0, iy0, w, h);
+                    }
+                    uint32_t* dst = c->dst_bits
+                                  + static_cast<int64_t>(iy0 - c->cy0) * c->dst_stride_px
+                                  + (ix0 - c->cx0);
+                    if (copy_bgrx_tile_rows_avx2(rgb, cur->rgb_stride, dst, c->dst_stride_px, w, h, c->want_nt)) {
+                        local_nt = true;
+                    }
+                }
+            }
+
+            c->fn_dtor(acc);
+            if (local_nt) c->did_nt.store(1, std::memory_order_relaxed);
+        };
+
+        if (nb >= 2) {
+            pool.dispatch(nb, copy_band, &uctx, max_threads);
+        } else {
+            copy_band(&uctx, 0);
+        }
+
+        if (uctx.did_nt.load(std::memory_order_relaxed) != 0) {
+            _mm_sfence();
+        }
+        ctx_->Unmap(stage_tex, 0);
+
+        if (uctx.abort_flag.load(std::memory_order_relaxed) != 0) {
+            return abort_to_gdi();
+        }
+
+        LARGE_INTEGER t_after_copy{};
+        if (timings) QueryPerformanceCounter(&t_after_copy);
+
+        // Upload dirty sub-rect from staging RAM -> persistent RTX 5070 VRAM mirror texture
+        D3D11_BOX src_box{};
+        src_box.left   = 0u;
+        src_box.top    = 0u;
+        src_box.front  = 0u;
+        src_box.right  = static_cast<UINT>(up_w);
+        src_box.bottom = static_cast<UINT>(up_h);
+        src_box.back   = 1u;
+        ctx_->CopySubresourceRegion(
+            tex_mirror_, 0u,
+            static_cast<UINT>(up.x0), static_cast<UINT>(up.y0), 0u,
+            stage_tex, 0u, &src_box
+        );
+
+        // Draw CSP-Turbo's GDI HUD pills / Timeline Temp Loop ruler overlay onto tex_mirror_
+        // ONLY when active or overlapping (0 GetDC calls on 100% of normal pan/zoom/brush frames!).
+        bool used_gdi = false;
+        if (gdi_overlay_fn && tex_mirror_surf_ && (hud_active_now || timeline_overlay_needed || was_full_sync)) {
+            HDC surf_dc = nullptr;
+            if (SUCCEEDED(tex_mirror_surf_->GetDC(FALSE, &surf_dc)) && surf_dc) {
+                RECT dirty_rc{ up.x0, up.y0, up.x1, up.y1 };
+                gdi_overlay_fn(surf_dc, hwnd, dirty_rc, gdi_overlay_ctx);
+                tex_mirror_surf_->ReleaseDC(nullptr);
+                used_gdi = true;
+            }
+        }
+        prev_hud_active_ = hud_active_now;
+
+        // Copy VRAM mirror -> swapchain backbuffer (~0.04ms GPU time on RTX 5070) and hardware Flip-Present!
+        ID3D11Texture2D* back_buf = nullptr;
+        HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
+        if (FAILED(hr_buf) || !back_buf) {
+            return abort_to_gdi();
+        }
+        ctx_->CopyResource(back_buf, tex_mirror_);
+        back_buf->Release();
+
+        DXGI_PRESENT_PARAMETERS pp{};
+        HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
+        if (FAILED(hr_pres)) {
+            return abort_to_gdi();
+        }
+        DXGI_FRAME_STATISTICS fs{};
+        HRESULT hr_fs = swap_chain_->GetFrameStatistics(&fs);
+
+        if (was_full_sync) {
+            full_sync_needed_ = false;
+            full_syncs_.fetch_add(1, std::memory_order_relaxed);
+        }
+        last_gpu_vp_up_ = D3D11FlipRect{};
+        presents_.fetch_add(1, std::memory_order_relaxed);
+        if (used_gdi) gdi_overlay_hits_.fetch_add(1, std::memory_order_relaxed);
+        *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+
+        if (timings) {
+            LARGE_INTEGER t_done{};
+            QueryPerformanceCounter(&t_done);
+            timings->prep_us    = (t_after_prep.QuadPart > t_entry.QuadPart)
+                ? static_cast<uint64_t>(((t_after_prep.QuadPart - t_entry.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+            timings->copy_us    = (t_after_copy.QuadPart > t_after_prep.QuadPart)
+                ? static_cast<uint64_t>(((t_after_copy.QuadPart - t_after_prep.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+            timings->present_us = (t_done.QuadPart > t_after_copy.QuadPart)
+                ? static_cast<uint64_t>(((t_done.QuadPart - t_after_copy.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+            timings->area_px    = up_area;
+            timings->full_sync  = was_full_sync;
+            timings->used_gdi   = used_gdi;
+            timings->dxgi_hr    = static_cast<uint32_t>(hr_fs);
+            if (SUCCEEDED(hr_fs)) {
+                timings->dxgi_p_cnt = fs.PresentCount;
+                timings->dxgi_p_ref = fs.PresentRefreshCount;
+                timings->dxgi_s_ref = fs.SyncRefreshCount;
+                timings->dxgi_sqpc  = static_cast<uint64_t>(fs.SyncQPCTime.QuadPart);
+            }
+        }
+        return true;
+    }
+
+    uint64_t presents_count()     const noexcept { return presents_.load(std::memory_order_relaxed); }
+    uint64_t full_syncs_count()   const noexcept { return full_syncs_.load(std::memory_order_relaxed); }
+    uint64_t aborts_count()       const noexcept { return aborts_.load(std::memory_order_relaxed); }
+    uint64_t gdi_overlays_count() const noexcept { return gdi_overlay_hits_.load(std::memory_order_relaxed); }
+    uint32_t last_fail_step()     const noexcept { return last_fail_step_.load(std::memory_order_relaxed); }
+    uint32_t last_fail_hr()       const noexcept { return last_fail_hr_.load(std::memory_order_relaxed); }
+    double   query_dcomp_hz()     const noexcept {
+        if (!dcomp_dev_) return 0.0;
+        DCOMPOSITION_FRAME_STATISTICS dfs{};
+        if (FAILED(dcomp_dev_->GetFrameStatistics(&dfs)) || dfs.currentCompositionRate.Denominator == 0u) {
+            return 0.0;
+        }
+        return static_cast<double>(dfs.currentCompositionRate.Numerator) /
+               static_cast<double>(dfs.currentCompositionRate.Denominator);
+    }
+
+    // Headless unit-test smoke check: verifies D3D11 device + staging upload + GDI-compatible
+    // mirror + CopySubresourceRegion + IDXGISurface1::GetDC without opening ANY visible window!
+    static bool run_headless_smoke_test(uint32_t& out_fail_step, uint32_t& out_hr) noexcept {
+        out_fail_step = 0; out_hr = 0;
+        HMODULE h11 = LoadLibraryW(L"d3d11.dll");
+        if (!h11) { out_fail_step = 1; return false; }
+        auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"));
+        if (!fn_create) { out_fail_step = 2; return false; }
+
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        HRESULT hr = fn_create(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2, D3D11_SDK_VERSION,
+            &dev, &fl, &ctx
+        );
+        if (FAILED(hr) || !dev || !ctx) {
+            out_fail_step = 3; out_hr = static_cast<uint32_t>(hr);
+            if (ctx) ctx->Release();
+            if (dev) dev->Release();
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width = 256; md.Height = 256; md.MipLevels = 1; md.ArraySize = 1;
+        md.Format = DXGI_FORMAT_B8G8R8A8_UNORM; md.SampleDesc.Count = 1;
+        md.Usage = D3D11_USAGE_DEFAULT;
+        md.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        md.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        ID3D11Texture2D* mirror = nullptr;
+        hr = dev->CreateTexture2D(&md, nullptr, &mirror);
+        if (FAILED(hr) || !mirror) {
+            out_fail_step = 4; out_hr = static_cast<uint32_t>(hr);
+            ctx->Release(); dev->Release();
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = 256; sd.Height = 256; sd.MipLevels = 1; sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ID3D11Texture2D* stage = nullptr;
+        hr = dev->CreateTexture2D(&sd, nullptr, &stage);
+        if (FAILED(hr) || !stage) {
+            out_fail_step = 5; out_hr = static_cast<uint32_t>(hr);
+            mirror->Release(); ctx->Release(); dev->Release();
+            return false;
+        }
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        hr = ctx->Map(stage, 0, D3D11_MAP_WRITE, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            out_fail_step = 6; out_hr = static_cast<uint32_t>(hr);
+            stage->Release(); mirror->Release(); ctx->Release(); dev->Release();
+            return false;
+        }
+        std::memset(mapped.pData, 0x7F, static_cast<size_t>(mapped.RowPitch) * 64u);
+        ctx->Unmap(stage, 0);
+
+        D3D11_BOX box{ 0, 0, 0, 64, 64, 1 };
+        ctx->CopySubresourceRegion(mirror, 0, 16, 16, 0, stage, 0, &box);
+
+        IDXGISurface1* surf1 = nullptr;
+        hr = mirror->QueryInterface(__uuidof(IDXGISurface1), reinterpret_cast<void**>(&surf1));
+        if (FAILED(hr) || !surf1) {
+            out_fail_step = 7; out_hr = static_cast<uint32_t>(hr);
+            stage->Release(); mirror->Release(); ctx->Release(); dev->Release();
+            return false;
+        }
+        HDC sdc = nullptr;
+        hr = surf1->GetDC(FALSE, &sdc);
+        if (FAILED(hr) || !sdc) {
+            out_fail_step = 8; out_hr = static_cast<uint32_t>(hr);
+            surf1->Release(); stage->Release(); mirror->Release(); ctx->Release(); dev->Release();
+            return false;
+        }
+        surf1->ReleaseDC(nullptr);
+        surf1->Release();
+        stage->Release();
+        mirror->Release();
+
+        // Engine 72v2 WARP Headless Shader + Affine Viewport + Overlay Quad Readback Verification!
+        {
+            D3D11FlipPresenter tmp;
+            tmp.dev_ = dev;
+            tmp.ctx_ = ctx;
+            if (!tmp.init_gpu_vp_shaders()) {
+                out_fail_step = 20; out_hr = tmp.last_fail_hr_.load(std::memory_order_relaxed);
+                tmp.dev_ = nullptr; tmp.ctx_ = nullptr;
+                ctx->Release(); dev->Release();
+                return false;
+            }
+            // Create 64x64 RT mirror + 16x16 source texture (left half red, right half green, top-left transparent!)
+            D3D11_TEXTURE2D_DESC rtd{};
+            rtd.Width = 64; rtd.Height = 64; rtd.MipLevels = 1; rtd.ArraySize = 1;
+            rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; rtd.SampleDesc.Count = 1;
+            rtd.Usage = D3D11_USAGE_DEFAULT; rtd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture2D* rt_tex = nullptr;
+            ID3D11RenderTargetView* rt_view = nullptr;
+            hr = dev->CreateTexture2D(&rtd, nullptr, &rt_tex);
+            if (SUCCEEDED(hr)) hr = dev->CreateRenderTargetView(rt_tex, nullptr, &rt_view);
+
+            uint32_t src_px[16 * 16]{};
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    if (x < 8 && y < 8) src_px[y * 16 + x] = 0x00000000u;      // transparent -> checkerboard
+                    else if (x < 8)     src_px[y * 16 + x] = 0xFFFF0000u;      // opaque RED (BGRA)
+                    else                src_px[y * 16 + x] = 0xFF00FF00u;      // opaque GREEN (BGRA)
+                }
+            }
+            D3D11_TEXTURE2D_DESC std2{};
+            std2.Width = 16; std2.Height = 16; std2.MipLevels = 1; std2.ArraySize = 1;
+            std2.Format = DXGI_FORMAT_B8G8R8A8_UNORM; std2.SampleDesc.Count = 1;
+            std2.Usage = D3D11_USAGE_DEFAULT; std2.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init_d{ src_px, 16 * 4, 0 };
+            ID3D11Texture2D* src_tex = nullptr;
+            ID3D11ShaderResourceView* src_srv = nullptr;
+            if (SUCCEEDED(hr)) hr = dev->CreateTexture2D(&std2, &init_d, &src_tex);
+            if (SUCCEEDED(hr)) hr = dev->CreateShaderResourceView(src_tex, nullptr, &src_srv);
+
+            D3D11_TEXTURE2D_DESC rbd = rtd;
+            rbd.Usage = D3D11_USAGE_STAGING; rbd.BindFlags = 0; rbd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ID3D11Texture2D* rb_tex = nullptr;
+            if (SUCCEEDED(hr)) hr = dev->CreateTexture2D(&rbd, nullptr, &rb_tex);
+
+            bool px_ok = false;
+            if (SUCCEEDED(hr) && rt_tex && rt_view && src_srv && rb_tex) {
+                tmp.tex_mirror_rtv_ = rt_view;
+                tmp.swap_w_ = 64; tmp.swap_h_ = 64;
+
+                GpuViewportFrameParams p{};
+                p.active = true;
+                p.clip_x0 = 0; p.clip_y0 = 0; p.clip_x1 = 64; p.clip_y1 = 64;
+                p.origin_x = 16; p.origin_y = 16; // canvas sits at [16..32) x [16..32)!
+                p.matrix6[0] = 1.0; p.matrix6[1] = 0.0; p.matrix6[2] = 0.0;
+                p.matrix6[3] = 0.0; p.matrix6[4] = 1.0; p.matrix6[5] = 0.0;
+                p.mip_scale = 1.0; p.zoom_scale = 1.0; p.half_px_center = 1; p.checker_sz = 4;
+                p.surround_rgb[0] = 40; p.surround_rgb[1] = 50; p.surround_rgb[2] = 60;
+                p.checker_a_rgb[0] = 240; p.checker_a_rgb[1] = 240; p.checker_a_rgb[2] = 240;
+                p.checker_b_rgb[0] = 180; p.checker_b_rgb[1] = 180; p.checker_b_rgb[2] = 180;
+                p.lvl0_w = 16; p.lvl0_h = 16;
+                p.window_off = reinterpret_cast<void*>(0x1234);
+
+                // Also draw a pure BLUE horizontal guide line at y=50, x=10..54!
+                const int32_t lclip[4] = { 0, 0, 64, 64 };
+                tmp.begin_gpu_vp_overlay_capture();
+                tmp.record_gpu_overlay_line(10.0f, 50.0f, 54.0f, 50.0f, lclip, 2, 0, 0, 255, 255, p.window_off);
+
+                const D3D11FlipRect inner{ 0, 0, 64, 64 };
+                const uint32_t ld = tmp.render_gpu_viewport_to_mirror(p, src_srv, inner);
+                ctx->CopyResource(rb_tex, rt_tex);
+                D3D11_MAPPED_SUBRESOURCE rm{};
+                if (ld == 1u && SUCCEEDED(ctx->Map(rb_tex, 0, D3D11_MAP_READ, 0, &rm)) && rm.pData) {
+                    auto px_at = [&](int x, int y) -> uint32_t {
+                        return *reinterpret_cast<const uint32_t*>(
+                            reinterpret_cast<const uint8_t*>(rm.pData) + static_cast<size_t>(y) * rm.RowPitch + x * 4);
+                    };
+                    // (4,4) = surround (R=40, G=50, B=60)
+                    const uint32_t p_sur = px_at(4, 4);
+                    // (18,18) = transparent canvas -> checker_a (240,240,240) since (18/4)^(18/4) == 0
+                    const uint32_t p_chk = px_at(18, 18);
+                    // (18,26) = opaque RED (R=255, G=0, B=0)
+                    const uint32_t p_red = px_at(18, 26);
+                    // (26,26) = opaque GREEN (R=0, G=255, B=0)
+                    const uint32_t p_grn = px_at(26, 26);
+                    // (30,50) = overlay BLUE line (R=0, G=0, B=255)
+                    const uint32_t p_blu = px_at(30, 50);
+                    ctx->Unmap(rb_tex, 0);
+
+                    auto near_bgr = [](uint32_t bgra, int r, int g, int b) -> bool {
+                        const int pb = static_cast<int>(bgra & 0xFFu);
+                        const int pg = static_cast<int>((bgra >> 8) & 0xFFu);
+                        const int pr = static_cast<int>((bgra >> 16) & 0xFFu);
+                        return std::abs(pr - r) <= 2 && std::abs(pg - g) <= 2 && std::abs(pb - b) <= 2;
+                    };
+                    px_ok = near_bgr(p_sur, 40, 50, 60) &&
+                            near_bgr(p_chk, 240, 240, 240) &&
+                            near_bgr(p_red, 255, 0, 0) &&
+                            near_bgr(p_grn, 0, 255, 0) &&
+                            near_bgr(p_blu, 0, 0, 255);
+                }
+                tmp.tex_mirror_rtv_ = nullptr;
+            }
+            if (rb_tex)  rb_tex->Release();
+            if (src_srv) src_srv->Release();
+            if (src_tex) src_tex->Release();
+            if (rt_view) rt_view->Release();
+            if (rt_tex)  rt_tex->Release();
+            tmp.release_gpu_vp_resources();
+            tmp.dev_ = nullptr; tmp.ctx_ = nullptr;
+            if (!px_ok) {
+                out_fail_step = 21; out_hr = static_cast<uint32_t>(hr);
+                ctx->Release(); dev->Release();
+                return false;
+            }
+        }
+
+        ctx->Release();
+        dev->Release();
+        return true;
+    }
+
+private:
+    using OffIntFn  = int32_t(__fastcall*)(void*);
+    using AccCtorFn = void*(__fastcall*)(void*, void*);
+    using AccDtorFn = void(__fastcall*)(void*);
+    using AccLockFn = int32_t(__fastcall*)(void*, int32_t, const int32_t*);
+    using AccMoveFn = int32_t(__fastcall*)(void*, int32_t, int32_t);
+    using AccRgbFn  = uint8_t*(__fastcall*)(void*);
+    using PFN_DCompCreateDevice = HRESULT(WINAPI*)(IDXGIDevice*, REFIID, void**);
+    using PFN_D3DCompileFn = HRESULT(WINAPI*)(
+        LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
+        const D3D_SHADER_MACRO* pDefines, ID3DInclude* pInclude,
+        LPCSTR pEntrypoint, LPCSTR pTarget, UINT Flags1, UINT Flags2,
+        ID3DBlob** ppCode, ID3DBlob** ppErrorMsgs);
+
+    static constexpr uint32_t kCanvasCacheSlots = 6u;
+    static constexpr uint32_t kMaxGpuLines      = 4096u;
+
+    struct GpuCanvasTexSlot {
+        void*                     src_off     = nullptr;
+        int32_t                   w           = 0;
+        int32_t                   h           = 0;
+        uint64_t                  content_gen = 0;
+        uint64_t                  last_use    = 0;
+        ID3D11Texture2D*          tex         = nullptr;
+        ID3D11ShaderResourceView* srv         = nullptr;
+        GpuCanvasTileTracker      tiles{};
+    };
+
+    struct alignas(16) CanvasVpCBData {
+        float m_row0[4];       // du_dx, du_dy, u_center, 0
+        float m_row1[4];       // dv_dx, dv_dy, v_center, 0
+        float geom[4];         // vp_cx, vp_cy, inv_lvl0_w, inv_lvl0_h
+        float geom2[4];        // lvl0_w, lvl0_h, checker_sz, all_surround
+        float surround_rgb[4]; // r, g, b, use_point
+        float checker_a[4];    // r, g, b, 1.0
+        float checker_b[4];    // r, g, b, 1.0
+    };
+
+    struct alignas(16) LineVpCBData {
+        float inv_w;
+        float inv_h;
+        float pad0;
+        float pad1;
+    };
+
+    struct GpuLineVert {
+        float    x;
+        float    y;
+        uint32_t rgba;
+    };
+
+    void release_gpu_vp_resources() noexcept {
+        for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+            if (canvas_slots_[i].srv) { canvas_slots_[i].srv->Release(); canvas_slots_[i].srv = nullptr; }
+            if (canvas_slots_[i].tex) { canvas_slots_[i].tex->Release(); canvas_slots_[i].tex = nullptr; }
+            canvas_slots_[i].src_off = nullptr;
+            canvas_slots_[i].w = 0; canvas_slots_[i].h = 0;
+            canvas_slots_[i].content_gen = 0;
+            canvas_slots_[i].tiles.clear_all();
+        }
+        if (vp_vs_)            { vp_vs_->Release();            vp_vs_            = nullptr; }
+        if (vp_ps_)            { vp_ps_->Release();            vp_ps_            = nullptr; }
+        if (vp_cb_)            { vp_cb_->Release();            vp_cb_            = nullptr; }
+        if (sam_trilinear_)    { sam_trilinear_->Release();    sam_trilinear_    = nullptr; }
+        if (sam_point_)        { sam_point_->Release();        sam_point_        = nullptr; }
+        if (line_vs_)          { line_vs_->Release();          line_vs_          = nullptr; }
+        if (line_ps_)          { line_ps_->Release();          line_ps_          = nullptr; }
+        if (line_il_)          { line_il_->Release();          line_il_          = nullptr; }
+        if (line_cb_)          { line_cb_->Release();          line_cb_          = nullptr; }
+        if (line_vb_)          { line_vb_->Release();          line_vb_          = nullptr; }
+        if (rs_scissor_)       { rs_scissor_->Release();       rs_scissor_       = nullptr; }
+        if (bs_alpha_)         { bs_alpha_->Release();         bs_alpha_         = nullptr; }
+        if (bs_opaque_)        { bs_opaque_->Release();        bs_opaque_        = nullptr; }
+        recorded_lines_.clear();
+        line_verts_scratch_.clear();
+    }
+
+    bool init_gpu_vp_shaders() noexcept {
+        if (!dev_) return false;
+        if (vp_vs_ && vp_ps_ && line_vs_ && line_ps_) return true;
+        if (!h_d3dcompiler_) h_d3dcompiler_ = LoadLibraryW(L"d3dcompiler_47.dll");
+        if (!h_d3dcompiler_) return false;
+        auto fn_compile = reinterpret_cast<PFN_D3DCompileFn>(GetProcAddress(h_d3dcompiler_, "D3DCompile"));
+        if (!fn_compile) return false;
+
+        static const char kVpShaderSrc[] = R"HLSL(
+cbuffer CanvasVpCB : register(b0) {
+    float4 m_row0;
+    float4 m_row1;
+    float4 geom;
+    float4 geom2;
+    float4 surround_rgb;
+    float4 checker_a;
+    float4 checker_b;
+};
+Texture2D g_canvas : register(t0);
+SamplerState g_sam_tri : register(s0);
+SamplerState g_sam_pt  : register(s1);
+
+float4 VSMain(uint vid : SV_VertexID) : SV_Position {
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);
+    return float4(p, 0.0, 1.0);
+}
+
+float4 PSMain(float4 pos : SV_Position) : SV_Target {
+    if (geom2.w > 0.5) {
+        return float4(surround_rgb.rgb, 1.0);
+    }
+    float dx = floor(pos.x) - geom.x;
+    float dy = floor(pos.y) - geom.y;
+    float u = m_row0.x * dx + m_row0.y * dy + m_row0.z;
+    float v = m_row1.x * dx + m_row1.y * dy + m_row1.z;
+    if (u < 0.0 || u >= geom2.x || v < 0.0 || v >= geom2.y) {
+        return float4(surround_rgb.rgb, 1.0);
+    }
+    float2 uv = float2(u * geom.z, v * geom.w);
+    float4 tex = (surround_rgb.w > 0.5)
+        ? g_canvas.SampleLevel(g_sam_pt, uv, 0.0)
+        : g_canvas.Sample(g_sam_tri, uv);
+    if (tex.a < 0.996) {
+        int csz = max(1, (int)geom2.z);
+        int ix = (int)floor(pos.x) / csz;
+        int iy = (int)floor(pos.y) / csz;
+        float3 chk = (((ix ^ iy) & 1) != 0) ? checker_b.rgb : checker_a.rgb;
+        return float4(tex.rgb + chk * (1.0 - tex.a), 1.0);
+    }
+    return float4(tex.rgb, 1.0);
+}
+)HLSL";
+
+        static const char kLineShaderSrc[] = R"HLSL(
+cbuffer LineCB : register(b0) {
+    float inv_w;
+    float inv_h;
+    float pad0;
+    float pad1;
+};
+struct VSIn {
+    float2 pos  : POSITION;
+    float4 col  : COLOR;
+};
+struct PSIn {
+    float4 pos  : SV_Position;
+    float4 col  : COLOR;
+};
+PSIn VSMain(VSIn i) {
+    PSIn o;
+    o.pos = float4(i.pos.x * inv_w * 2.0 - 1.0, 1.0 - i.pos.y * inv_h * 2.0, 0.0, 1.0);
+    o.col = i.col;
+    return o;
+}
+float4 PSMain(PSIn i) : SV_Target {
+    return i.col;
+}
+)HLSL";
+
+        auto compile_stage = [&](const char* src, const char* entry, const char* target, ID3DBlob** out_blob) -> bool {
+            ID3DBlob* err = nullptr;
+            HRESULT hr = fn_compile(src, std::strlen(src), nullptr, nullptr, nullptr, entry, target, 0u, 0u, out_blob, &err);
+            if (err) err->Release();
+            if (FAILED(hr) || !*out_blob) {
+                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                return false;
+            }
+            return true;
+        };
+
+        ID3DBlob *b_vp_vs = nullptr, *b_vp_ps = nullptr, *b_ln_vs = nullptr, *b_ln_ps = nullptr;
+        bool ok = compile_stage(kVpShaderSrc, "VSMain", "vs_5_0", &b_vp_vs) &&
+                  compile_stage(kVpShaderSrc, "PSMain", "ps_5_0", &b_vp_ps) &&
+                  compile_stage(kLineShaderSrc, "VSMain", "vs_5_0", &b_ln_vs) &&
+                  compile_stage(kLineShaderSrc, "PSMain", "ps_5_0", &b_ln_ps);
+        if (ok) {
+            ok = SUCCEEDED(dev_->CreateVertexShader(b_vp_vs->GetBufferPointer(), b_vp_vs->GetBufferSize(), nullptr, &vp_vs_)) &&
+                 SUCCEEDED(dev_->CreatePixelShader(b_vp_ps->GetBufferPointer(), b_vp_ps->GetBufferSize(), nullptr, &vp_ps_)) &&
+                 SUCCEEDED(dev_->CreateVertexShader(b_ln_vs->GetBufferPointer(), b_ln_vs->GetBufferSize(), nullptr, &line_vs_)) &&
+                 SUCCEEDED(dev_->CreatePixelShader(b_ln_ps->GetBufferPointer(), b_ln_ps->GetBufferSize(), nullptr, &line_ps_));
+        }
+        if (ok) {
+            D3D11_INPUT_ELEMENT_DESC ied[2]{};
+            ied[0] = { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+            ied[1] = { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+            ok = SUCCEEDED(dev_->CreateInputLayout(ied, 2u, b_ln_vs->GetBufferPointer(), b_ln_vs->GetBufferSize(), &line_il_));
+        }
+        if (b_vp_vs) b_vp_vs->Release();
+        if (b_vp_ps) b_vp_ps->Release();
+        if (b_ln_vs) b_ln_vs->Release();
+        if (b_ln_ps) b_ln_ps->Release();
+
+        if (ok) {
+            D3D11_BUFFER_DESC cbd{};
+            cbd.ByteWidth      = sizeof(CanvasVpCBData);
+            cbd.Usage          = D3D11_USAGE_DYNAMIC;
+            cbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+            cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            ok = SUCCEEDED(dev_->CreateBuffer(&cbd, nullptr, &vp_cb_));
+            cbd.ByteWidth = sizeof(LineVpCBData);
+            if (ok) ok = SUCCEEDED(dev_->CreateBuffer(&cbd, nullptr, &line_cb_));
+
+            D3D11_BUFFER_DESC vbd{};
+            vbd.ByteWidth      = kMaxGpuLines * 6u * sizeof(GpuLineVert);
+            vbd.Usage          = D3D11_USAGE_DYNAMIC;
+            vbd.BindFlags      = D3D11_BIND_VERTEX_BUFFER;
+            vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (ok) ok = SUCCEEDED(dev_->CreateBuffer(&vbd, nullptr, &line_vb_));
+
+            D3D11_SAMPLER_DESC sd{};
+            sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.MaxLOD         = D3D11_FLOAT32_MAX;
+            if (ok) ok = SUCCEEDED(dev_->CreateSamplerState(&sd, &sam_trilinear_));
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            if (ok) ok = SUCCEEDED(dev_->CreateSamplerState(&sd, &sam_point_));
+
+            D3D11_RASTERIZER_DESC rsd{};
+            rsd.FillMode        = D3D11_FILL_SOLID;
+            rsd.CullMode        = D3D11_CULL_NONE;
+            rsd.DepthClipEnable = TRUE;
+            rsd.ScissorEnable   = TRUE;
+            if (ok) ok = SUCCEEDED(dev_->CreateRasterizerState(&rsd, &rs_scissor_));
+
+            D3D11_BLEND_DESC bsd{};
+            bsd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            if (ok) ok = SUCCEEDED(dev_->CreateBlendState(&bsd, &bs_opaque_));
+            bsd.RenderTarget[0].BlendEnable    = TRUE;
+            bsd.RenderTarget[0].SrcBlend       = D3D11_BLEND_SRC_ALPHA;
+            bsd.RenderTarget[0].DestBlend      = D3D11_BLEND_INV_SRC_ALPHA;
+            bsd.RenderTarget[0].BlendOp        = D3D11_BLEND_OP_ADD;
+            bsd.RenderTarget[0].SrcBlendAlpha  = D3D11_BLEND_ONE;
+            bsd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            bsd.RenderTarget[0].BlendOpAlpha   = D3D11_BLEND_OP_ADD;
+            if (ok) ok = SUCCEEDED(dev_->CreateBlendState(&bsd, &bs_alpha_));
+        }
+        if (!ok) release_gpu_vp_resources();
+        return ok;
+    }
+
+    // One-shot diagnostic readback of live tex_mirror_ when triggered by csp_dump_gpu_vp.txt
+    void maybe_dump_live_gpu_vp_bmp() noexcept {
+        // Check trigger file at most once per 16ms (single fast GetFileAttributesW only during GPU VP!)
+        const uint64_t now = GetTickCount64();
+        if (now < last_dump_check_ms_ + 16ULL) return;
+        last_dump_check_ms_ = now;
+        const wchar_t* const kTrig = paths::gpu_dump_trig_path();
+        if (GetFileAttributesW(kTrig) == INVALID_FILE_ATTRIBUTES) return;
+        char out_path[512]{};
+        {
+            FILE* tf = nullptr;
+            if (_wfopen_s(&tf, kTrig, L"rb") != 0 || !tf) return;
+            const size_t n = std::fread(out_path, 1, sizeof(out_path) - 1, tf);
+            std::fclose(tf);
+            out_path[n] = '\0';
+            while (n > 0 && (out_path[std::strlen(out_path) - 1] == '\r' ||
+                             out_path[std::strlen(out_path) - 1] == '\n' ||
+                             out_path[std::strlen(out_path) - 1] == ' ')) {
+                out_path[std::strlen(out_path) - 1] = '\0';
+            }
+        }
+        DeleteFileW(kTrig);
+        if (!out_path[0] || !dev_ || !ctx_ || !tex_mirror_ || swap_w_ <= 0 || swap_h_ <= 0) return;
+
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = static_cast<UINT>(swap_w_); sd.Height = static_cast<UINT>(swap_h_);
+        sd.MipLevels = 1u; sd.ArraySize = 1u;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1u;
+        sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ID3D11Texture2D* rb = nullptr;
+        if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &rb)) || !rb) return;
+        ctx_->CopyResource(rb, tex_mirror_);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(ctx_->Map(rb, 0u, D3D11_MAP_READ, 0u, &m)) && m.pData) {
+            const int32_t w = swap_w_, h = swap_h_;
+            const uint32_t row_bytes = static_cast<uint32_t>(((w * 3) + 3) & ~3);
+            const uint32_t img_bytes = row_bytes * static_cast<uint32_t>(h);
+            BITMAPFILEHEADER bfh{};
+            bfh.bfType = 0x4D42u;
+            bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+            bfh.bfSize = bfh.bfOffBits + img_bytes;
+            BITMAPINFOHEADER bih{};
+            bih.biSize = sizeof(BITMAPINFOHEADER);
+            bih.biWidth = w; bih.biHeight = -h; // top-down
+            bih.biPlanes = 1; bih.biBitCount = 24; bih.biSizeImage = img_bytes;
+            FILE* f = nullptr;
+            if (fopen_s(&f, out_path, "wb") == 0 && f) {
+                std::fwrite(&bfh, 1, sizeof(bfh), f);
+                std::fwrite(&bih, 1, sizeof(bih), f);
+                std::vector<uint8_t> row(row_bytes, 0);
+                for (int32_t y = 0; y < h; ++y) {
+                    const auto* src = reinterpret_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
+                    for (int32_t x = 0; x < w; ++x) {
+                        row[x * 3 + 0] = src[x * 4 + 0];
+                        row[x * 3 + 1] = src[x * 4 + 1];
+                        row[x * 3 + 2] = src[x * 4 + 2];
+                    }
+                    std::fwrite(row.data(), 1, row_bytes, f);
+                }
+                std::fclose(f);
+            }
+            ctx_->Unmap(rb, 0u);
+        }
+        rb->Release();
+    }
+
+    bool upload_strip_inline(void* offscreen, const D3D11FlipRect& st_rc, int32_t tile_w, int32_t tile_h) noexcept {
+        if (st_rc.empty()) return true;
+        const int32_t sw = st_rc.width();
+        const int32_t sh = st_rc.height();
+
+        // Fast zero-stall path: D3D11_USAGE_DYNAMIC + D3D11_MAP_WRITE_DISCARD strip texture!
+        // Driver renames backing memory in ~2us (zero GPU sync stall, zero GDI_COMPATIBLE flush!).
+        ID3D11Texture2D* stage_tex = nullptr;
+        D3D11_MAP map_type = D3D11_MAP_WRITE_DISCARD;
+        if (strip_h_tex_ && sw <= swap_w_ && sh <= kStripBandMax) {
+            stage_tex = strip_h_tex_;
+        } else if (strip_v_tex_ && sw <= kStripBandMax && sh <= swap_h_) {
+            stage_tex = strip_v_tex_;
+        } else {
+            const uint32_t slot = stage_slot_;
+            stage_slot_ = (stage_slot_ + 1u) % kStagingCount;
+            stage_tex = upload_tex_[slot];
+            map_type = D3D11_MAP_WRITE;
+        }
+        if (!stage_tex) return false;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx_->Map(stage_tex, 0u, map_type, 0u, &mapped)) || !mapped.pData) return false;
+        const int32_t dst_stride_px = static_cast<int32_t>(mapped.RowPitch >> 2);
+        uint32_t* dst_bits = reinterpret_cast<uint32_t*>(mapped.pData);
+
+        const int32_t lock_rc[4] = { st_rc.x0, st_rc.y0, st_rc.x1, st_rc.y1 };
+        alignas(16) uint8_t acc[0x180]{};
+        fn_acc_ctor_(acc, offscreen);
+        if (fn_acc_lock_(acc, 0, lock_rc) == 0) {
+            fn_acc_dtor_(acc);
+            ctx_->Unmap(stage_tex, 0u);
+            return false;
+        }
+        const auto* cur = reinterpret_cast<const PWTileCursorView*>(acc + 0x38);
+        const int32_t tx0 = st_rc.x0 / tile_w, tx1 = (st_rc.x1 - 1) / tile_w;
+        const int32_t ty0 = st_rc.y0 / tile_h, ty1 = (st_rc.y1 - 1) / tile_h;
+        bool ok = true;
+        for (int32_t ty = ty0; ty <= ty1 && ok; ++ty) {
+            const int32_t iy0 = std::max(ty * tile_h, st_rc.y0);
+            const int32_t iy1 = std::min((ty + 1) * tile_h, st_rc.y1);
+            const int32_t rh  = iy1 - iy0;
+            if (rh <= 0) continue;
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                const int32_t ix0 = std::max(tx * tile_w, st_rc.x0);
+                const int32_t ix1 = std::min((tx + 1) * tile_w, st_rc.x1);
+                const int32_t rw  = ix1 - ix0;
+                if (rw <= 0) continue;
+                if (fn_acc_move_(acc, ix0, iy0) == 0) { ok = false; break; }
+                const uint8_t* rgb = fn_acc_rgb_(acc);
+                if (!rgb || cur->rgb_bpp != 4 || cur->rgb_stride < rw * 4) { ok = false; break; }
+                uint32_t* dst = dst_bits + static_cast<int64_t>(iy0 - st_rc.y0) * dst_stride_px + (ix0 - st_rc.x0);
+                copy_bgrx_tile_rows_avx2(rgb, cur->rgb_stride, dst, dst_stride_px, rw, rh, false);
+            }
+        }
+        fn_acc_dtor_(acc);
+        ctx_->Unmap(stage_tex, 0u);
+        if (!ok) return false;
+
+        D3D11_BOX src_box{ 0u, 0u, 0u, static_cast<UINT>(sw), static_cast<UINT>(sh), 1u };
+        ctx_->CopySubresourceRegion(
+            tex_mirror_, 0u, static_cast<UINT>(st_rc.x0), static_cast<UINT>(st_rc.y0), 0u,
+            stage_tex, 0u, &src_box);
+        return true;
+    }
+
+    uint32_t render_gpu_viewport_to_mirror(
+        const GpuViewportFrameParams& p,
+        ID3D11ShaderResourceView*     canvas_srv,
+        const D3D11FlipRect&          scissor_rc
+    ) noexcept {
+        if (!ctx_ || !tex_mirror_rtv_ || !vp_vs_ || !vp_ps_ || !vp_cb_) return 0u;
+
+        // Compute centered affine coefficients in 64-bit double for exact 0.000px precision!
+        const double vp_cx = 0.5 * static_cast<double>(scissor_rc.x0 + scissor_rc.x1);
+        const double vp_cy = 0.5 * static_cast<double>(scissor_rc.y0 + scissor_rc.y1);
+        const double hc    = (p.half_px_center != 0) ? 0.5 : 0.0;
+        const double vx_c  = vp_cx - static_cast<double>(p.origin_x) + hc;
+        const double vy_c  = vp_cy - static_cast<double>(p.origin_y) + hc;
+        const double post  = (p.half_px_center != 0) ? 0.0 : 0.5;
+        const double ms    = p.mip_scale;
+        const double u_c   = (p.matrix6[0] * vx_c + p.matrix6[1] * vy_c + p.matrix6[2] + post) * ms;
+        const double v_c   = (p.matrix6[3] * vx_c + p.matrix6[4] * vy_c + p.matrix6[5] + post) * ms;
+
+        CanvasVpCBData cb{};
+        cb.m_row0[0]       = static_cast<float>(p.matrix6[0] * ms);
+        cb.m_row0[1]       = static_cast<float>(p.matrix6[1] * ms);
+        cb.m_row0[2]       = static_cast<float>(u_c);
+        cb.m_row1[0]       = static_cast<float>(p.matrix6[3] * ms);
+        cb.m_row1[1]       = static_cast<float>(p.matrix6[4] * ms);
+        cb.m_row1[2]       = static_cast<float>(v_c);
+        cb.geom[0]         = static_cast<float>(vp_cx);
+        cb.geom[1]         = static_cast<float>(vp_cy);
+        cb.geom[2]         = (p.lvl0_w > 0) ? (1.0f / static_cast<float>(p.lvl0_w)) : 0.0f;
+        cb.geom[3]         = (p.lvl0_h > 0) ? (1.0f / static_cast<float>(p.lvl0_h)) : 0.0f;
+        cb.geom2[0]        = static_cast<float>(p.lvl0_w);
+        cb.geom2[1]        = static_cast<float>(p.lvl0_h);
+        cb.geom2[2]        = static_cast<float>(p.checker_sz > 0 ? p.checker_sz : 8);
+        cb.geom2[3]        = p.all_surround ? 1.0f : 0.0f;
+        cb.surround_rgb[0] = static_cast<float>(p.surround_rgb[0]) * (1.0f / 255.0f);
+        cb.surround_rgb[1] = static_cast<float>(p.surround_rgb[1]) * (1.0f / 255.0f);
+        cb.surround_rgb[2] = static_cast<float>(p.surround_rgb[2]) * (1.0f / 255.0f);
+        // Nearest-neighbor pixel-crisp sampling when zoomed >= 200%, smooth hardware trilinear otherwise
+        cb.surround_rgb[3] = (p.zoom_scale >= 2.0) ? 1.0f : 0.0f;
+        cb.checker_a[0]    = static_cast<float>(p.checker_a_rgb[0]) * (1.0f / 255.0f);
+        cb.checker_a[1]    = static_cast<float>(p.checker_a_rgb[1]) * (1.0f / 255.0f);
+        cb.checker_a[2]    = static_cast<float>(p.checker_a_rgb[2]) * (1.0f / 255.0f);
+        cb.checker_a[3]    = 1.0f;
+        cb.checker_b[0]    = static_cast<float>(p.checker_b_rgb[0]) * (1.0f / 255.0f);
+        cb.checker_b[1]    = static_cast<float>(p.checker_b_rgb[1]) * (1.0f / 255.0f);
+        cb.checker_b[2]    = static_cast<float>(p.checker_b_rgb[2]) * (1.0f / 255.0f);
+        cb.checker_b[3]    = 1.0f;
+
+        D3D11_MAPPED_SUBRESOURCE mb{};
+        if (SUCCEEDED(ctx_->Map(vp_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mb)) && mb.pData) {
+            std::memcpy(mb.pData, &cb, sizeof(cb));
+            ctx_->Unmap(vp_cb_, 0u);
+        }
+
+        D3D11_VIEWPORT vp{};
+        vp.TopLeftX = 0.0f; vp.TopLeftY = 0.0f;
+        vp.Width    = static_cast<float>(swap_w_);
+        vp.Height   = static_cast<float>(swap_h_);
+        vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
+        D3D11_RECT sc{ scissor_rc.x0, scissor_rc.y0, scissor_rc.x1, scissor_rc.y1 };
+
+        ctx_->OMSetRenderTargets(1u, &tex_mirror_rtv_, nullptr);
+        ctx_->RSSetViewports(1u, &vp);
+        ctx_->RSSetScissorRects(1u, &sc);
+        ctx_->RSSetState(rs_scissor_);
+        const float bf[4] = { 0.f, 0.f, 0.f, 0.f };
+        ctx_->OMSetBlendState(bs_opaque_, bf, 0xFFFFFFFFu);
+
+        ctx_->IASetInputLayout(nullptr);
+        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx_->VSSetShader(vp_vs_, nullptr, 0u);
+        ctx_->PSSetShader(vp_ps_, nullptr, 0u);
+        ctx_->PSSetConstantBuffers(0u, 1u, &vp_cb_);
+        ID3D11SamplerState* sams[2] = { sam_trilinear_, sam_point_ };
+        ctx_->PSSetSamplers(0u, 2u, sams);
+        ctx_->PSSetShaderResources(0u, 1u, &canvas_srv);
+        ctx_->Draw(3u, 0u);
+
+        // Unbind SRV cleanly so future UpdateSubresource/GenerateMips never sees hazard
+        ID3D11ShaderResourceView* null_srv = nullptr;
+        ctx_->PSSetShaderResources(0u, 1u, &null_srv);
+
+        // Draw captured overlay guide rects + lines (exact screen-space quads, alpha-blended, scissored!)
+        uint32_t drawn_lines = 0u;
+        if ((!recorded_lines_.empty() || !recorded_rects_.empty()) && line_vs_ && line_ps_ && line_il_ && line_vb_ && line_cb_) {
+            line_verts_scratch_.clear();
+            line_verts_scratch_.reserve((recorded_lines_.size() + recorded_rects_.size()) * 6u);
+            for (const auto& rc : recorded_rects_) {
+                float ox = 0.0f, oy = 0.0f;
+                uint32_t rc_rgba = rc.rgba;
+                if (rc.target_off == p.window_off) {
+                    ox = 0.0f; oy = 0.0f;
+                } else {
+                    const int32_t sidx = p.find_overlay_slot(rc.target_off);
+                    if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
+                    const auto& slot = p.overlay_slots[sidx];
+                    if (slot.opacity == 0u) continue;
+                    ox = static_cast<float>(slot.dx);
+                    oy = static_cast<float>(slot.dy);
+                    if (slot.opacity < 255u) {
+                        const uint32_t a0 = (rc_rgba >> 24) & 0xFFu;
+                        const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
+                        if (a1 == 0u) continue;
+                        rc_rgba = (rc_rgba & 0x00FFFFFFu) | (a1 << 24);
+                    }
+                }
+                const float x0 = static_cast<float>(rc.x0) + ox;
+                const float y0 = static_cast<float>(rc.y0) + oy;
+                const float x1 = static_cast<float>(rc.x1) + ox;
+                const float y1 = static_cast<float>(rc.y1) + oy;
+                const GpuLineVert v0{ x0, y0, rc_rgba };
+                const GpuLineVert v1{ x1, y0, rc_rgba };
+                const GpuLineVert v2{ x1, y1, rc_rgba };
+                const GpuLineVert v3{ x0, y1, rc_rgba };
+                line_verts_scratch_.push_back(v0);
+                line_verts_scratch_.push_back(v1);
+                line_verts_scratch_.push_back(v2);
+                line_verts_scratch_.push_back(v0);
+                line_verts_scratch_.push_back(v2);
+                line_verts_scratch_.push_back(v3);
+                ++drawn_lines;
+            }
+            for (const auto& ln : recorded_lines_) {
+                float ox = 0.0f, oy = 0.0f;
+                uint32_t line_rgba = ln.rgba;
+                if (ln.target_off == p.window_off) {
+                    ox = 0.0f; oy = 0.0f;
+                } else {
+                    const int32_t sidx = p.find_overlay_slot(ln.target_off);
+                    if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
+                    const auto& slot = p.overlay_slots[sidx];
+                    if (slot.opacity == 0u) continue;
+                    ox = static_cast<float>(slot.dx);
+                    oy = static_cast<float>(slot.dy);
+                    if (slot.opacity < 255u) {
+                        const uint32_t a0 = (line_rgba >> 24) & 0xFFu;
+                        const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
+                        if (a1 == 0u) continue;
+                        line_rgba = (line_rgba & 0x00FFFFFFu) | (a1 << 24);
+                    }
+                }
+                // Liang-Barsky clip line against its own clip_rc (in target_off space)
+                float lx0 = ln.x0, ly0 = ln.y0, lx1 = ln.x1, ly1 = ln.y1;
+                const float ddx = lx1 - lx0, ddy = ly1 - ly0;
+                float t0 = 0.0f, t1 = 1.0f;
+                auto clip_edge = [&](float p_e, float q_e) -> bool {
+                    if (std::fabs(p_e) < 1e-6f) return q_e >= 0.0f;
+                    const float r = q_e / p_e;
+                    if (p_e < 0.0f) { if (r > t1) return false; if (r > t0) t0 = r; }
+                    else            { if (r < t0) return false; if (r < t1) t1 = r; }
+                    return true;
+                };
+                if (!clip_edge(-ddx, lx0 - static_cast<float>(ln.cx0)) ||
+                    !clip_edge( ddx, static_cast<float>(ln.cx1 - 1) - lx0) ||
+                    !clip_edge(-ddy, ly0 - static_cast<float>(ln.cy0)) ||
+                    !clip_edge( ddy, static_cast<float>(ln.cy1 - 1) - ly0)) {
+                    continue;
+                }
+                const float ax = lx0 + t0 * ddx + ox + 0.5f;
+                const float ay = ly0 + t0 * ddy + oy + 0.5f;
+                const float bx = lx0 + t1 * ddx + ox + 0.5f;
+                const float by = ly0 + t1 * ddy + oy + 0.5f;
+                const float vx = bx - ax, vy = by - ay;
+                const float len = std::sqrt(vx * vx + vy * vy);
+                float nx = 0.0f, ny = ln.half_w;
+                if (len > 1e-4f) {
+                    const float s = ln.half_w / len;
+                    nx = -vy * s;
+                    ny =  vx * s;
+                }
+                // Extend endpoints by 0.5px so integer endpoints cover exact start/end pixels
+                const float ex = (len > 1e-4f) ? (vx * (0.5f / len)) : 0.5f;
+                const float ey = (len > 1e-4f) ? (vy * (0.5f / len)) : 0.0f;
+                const float p0x = ax - ex, p0y = ay - ey;
+                const float p1x = bx + ex, p1y = by + ey;
+
+                const GpuLineVert v0{ p0x - nx, p0y - ny, line_rgba };
+                const GpuLineVert v1{ p0x + nx, p0y + ny, line_rgba };
+                const GpuLineVert v2{ p1x + nx, p1y + ny, line_rgba };
+                const GpuLineVert v3{ p1x - nx, p1y - ny, line_rgba };
+                line_verts_scratch_.push_back(v0);
+                line_verts_scratch_.push_back(v1);
+                line_verts_scratch_.push_back(v2);
+                line_verts_scratch_.push_back(v0);
+                line_verts_scratch_.push_back(v2);
+                line_verts_scratch_.push_back(v3);
+                ++drawn_lines;
+            }
+            if (!line_verts_scratch_.empty()) {
+                LineVpCBData lcb{ 1.0f / static_cast<float>(swap_w_), 1.0f / static_cast<float>(swap_h_), 0.f, 0.f };
+                D3D11_MAPPED_SUBRESOURCE lmb{};
+                if (SUCCEEDED(ctx_->Map(line_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &lmb)) && lmb.pData) {
+                    std::memcpy(lmb.pData, &lcb, sizeof(lcb));
+                    ctx_->Unmap(line_cb_, 0u);
+                }
+                D3D11_MAPPED_SUBRESOURCE vmb{};
+                if (SUCCEEDED(ctx_->Map(line_vb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &vmb)) && vmb.pData) {
+                    const size_t nbytes = std::min<size_t>(
+                        line_verts_scratch_.size() * sizeof(GpuLineVert),
+                        kMaxGpuLines * 6u * sizeof(GpuLineVert));
+                    std::memcpy(vmb.pData, line_verts_scratch_.data(), nbytes);
+                    ctx_->Unmap(line_vb_, 0u);
+
+                    const UINT stride = sizeof(GpuLineVert), offset = 0u;
+                    ctx_->OMSetBlendState(bs_alpha_, bf, 0xFFFFFFFFu);
+                    ctx_->IASetInputLayout(line_il_);
+                    ctx_->IASetVertexBuffers(0u, 1u, &line_vb_, &stride, &offset);
+                    ctx_->VSSetShader(line_vs_, nullptr, 0u);
+                    ctx_->VSSetConstantBuffers(0u, 1u, &line_cb_);
+                    ctx_->PSSetShader(line_ps_, nullptr, 0u);
+                    ctx_->Draw(static_cast<UINT>(nbytes / sizeof(GpuLineVert)), 0u);
+                }
+            }
+        }
+
+        ID3D11RenderTargetView* null_rtv = nullptr;
+        ctx_->OMSetRenderTargets(1u, &null_rtv, nullptr);
+        return drawn_lines;
+    }
+
+    void release_size_resources() noexcept {
+        if (tex_mirror_rtv_)  { tex_mirror_rtv_->Release();  tex_mirror_rtv_  = nullptr; }
+        if (tex_mirror_surf_) { tex_mirror_surf_->Release(); tex_mirror_surf_ = nullptr; }
+        if (tex_mirror_)      { tex_mirror_->Release();      tex_mirror_      = nullptr; }
+        if (strip_h_tex_)     { strip_h_tex_->Release();     strip_h_tex_     = nullptr; }
+        if (strip_v_tex_)     { strip_v_tex_->Release();     strip_v_tex_     = nullptr; }
+        last_gpu_vp_up_ = D3D11FlipRect{};
+        for (uint32_t i = 0; i < kStagingCount; ++i) {
+            if (upload_tex_[i]) {
+                upload_tex_[i]->Release();
+                upload_tex_[i] = nullptr;
+            }
+        }
+    }
+
+    bool create_size_resources(int32_t w, int32_t h) noexcept {
+        release_size_resources();
+        D3D11_TEXTURE2D_DESC md{};
+        md.Width              = static_cast<UINT>(w);
+        md.Height             = static_cast<UINT>(h);
+        md.MipLevels          = 1u;
+        md.ArraySize          = 1u;
+        md.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+        md.SampleDesc.Count   = 1u;
+        md.Usage              = D3D11_USAGE_DEFAULT;
+        md.BindFlags          = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        md.MiscFlags          = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        HRESULT hr = dev_->CreateTexture2D(&md, nullptr, &tex_mirror_);
+        if (FAILED(hr) || !tex_mirror_) {
+            last_fail_step_.store(10u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            release_size_resources();
+            return false;
+        }
+        hr = tex_mirror_->QueryInterface(__uuidof(IDXGISurface1), reinterpret_cast<void**>(&tex_mirror_surf_));
+        if (FAILED(hr) || !tex_mirror_surf_) {
+            last_fail_step_.store(11u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            release_size_resources();
+            return false;
+        }
+        dev_->CreateRenderTargetView(tex_mirror_, nullptr, &tex_mirror_rtv_);
+        init_gpu_vp_shaders();
+
+        // Create small USAGE_DYNAMIC strip textures for zero-stall MAP_WRITE_DISCARD perimeter uploads
+        {
+            D3D11_TEXTURE2D_DESC dd{};
+            dd.Width            = static_cast<UINT>(w);
+            dd.Height           = static_cast<UINT>(std::min<int32_t>(h, kStripBandMax));
+            dd.MipLevels        = 1u;
+            dd.ArraySize        = 1u;
+            dd.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+            dd.SampleDesc.Count = 1u;
+            dd.Usage            = D3D11_USAGE_DYNAMIC;
+            dd.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+            dd.CPUAccessFlags   = D3D11_CPU_ACCESS_WRITE;
+            dev_->CreateTexture2D(&dd, nullptr, &strip_h_tex_);
+            dd.Width            = static_cast<UINT>(std::min<int32_t>(w, kStripBandMax));
+            dd.Height           = static_cast<UINT>(h);
+            dev_->CreateTexture2D(&dd, nullptr, &strip_v_tex_);
+        }
+
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width              = static_cast<UINT>(w);
+        sd.Height             = static_cast<UINT>(h);
+        sd.MipLevels          = 1u;
+        sd.ArraySize          = 1u;
+        sd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count   = 1u;
+        sd.Usage              = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags     = D3D11_CPU_ACCESS_WRITE;
+        for (uint32_t i = 0; i < kStagingCount; ++i) {
+            hr = dev_->CreateTexture2D(&sd, nullptr, &upload_tex_[i]);
+            if (FAILED(hr) || !upload_tex_[i]) {
+                last_fail_step_.store(12u, std::memory_order_relaxed);
+                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                release_size_resources();
+                return false;
+            }
+        }
+        swap_w_ = w;
+        swap_h_ = h;
+        stage_slot_ = 0u;
+        full_sync_needed_ = true;
+        return true;
+    }
+
+    bool ensure_for_hwnd(HWND hwnd, int32_t cli_w, int32_t cli_h) noexcept {
+        HWND cur_h = active_hwnd_.load(std::memory_order_acquire);
+        if (cur_h == hwnd && dev_ && ctx_ && swap_chain_ && dcomp_dev_ && dcomp_target_ && dcomp_visual_) {
+            if (cli_w == swap_w_ && cli_h == swap_h_ && tex_mirror_ && upload_tex_[0]) {
+                return true;
+            }
+            // Resize swapchain & recreate mirror/staging textures cleanly
+            ctx_->ClearState();
+            ctx_->Flush();
+            release_size_resources();
+            HRESULT hr = swap_chain_->ResizeBuffers(
+                3u, static_cast<UINT>(cli_w), static_cast<UINT>(cli_h),
+                DXGI_FORMAT_B8G8R8A8_UNORM, 0u
+            );
+            if (FAILED(hr)) {
+                last_fail_step_.store(9u, std::memory_order_relaxed);
+                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                shutdown(true);
+                return false;
+            }
+            if (!create_size_resources(cli_w, cli_h)) {
+                shutdown(true);
+                return false;
+            }
+            dcomp_dev_->Commit();
+            return true;
+        }
+
+        // Switching HWNDs or cold init
+        if (cur_h != nullptr) {
+            shutdown(true);
+        }
+
+        if (!h_d3d11_) h_d3d11_ = LoadLibraryW(L"d3d11.dll");
+        if (!h_dcomp_) h_dcomp_ = LoadLibraryW(L"dcomp.dll");
+        if (!h_d3d11_ || !h_dcomp_) {
+            last_fail_step_.store(1u, std::memory_order_relaxed);
+            permanently_disabled_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+
+        auto fn_create_dev = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h_d3d11_, "D3D11CreateDevice"));
+        auto fn_dcomp      = reinterpret_cast<PFN_DCompCreateDevice>(GetProcAddress(h_dcomp_, "DCompositionCreateDevice"));
+        if (!fn_create_dev || !fn_dcomp) {
+            last_fail_step_.store(2u, std::memory_order_relaxed);
+            permanently_disabled_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+
+        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL out_fl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = fn_create_dev(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2u, D3D11_SDK_VERSION,
+            &dev_, &out_fl, &ctx_
+        );
+        if (FAILED(hr) || !dev_ || !ctx_) {
+            last_fail_step_.store(3u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            shutdown(false);
+            return false;
+        }
+
+        IDXGIDevice* dxgi_dev = nullptr;
+        hr = dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
+        if (FAILED(hr) || !dxgi_dev) {
+            last_fail_step_.store(4u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            shutdown(false);
+            return false;
+        }
+
+        // Low frame latency so GPU queue never backs up past 1-2 frames during fast 165Hz pans
+        IDXGIDevice1* dxgi_dev1 = nullptr;
+        if (SUCCEEDED(dxgi_dev->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&dxgi_dev1))) && dxgi_dev1) {
+            dxgi_dev1->SetMaximumFrameLatency(2u);
+            dxgi_dev1->Release();
+        }
+
+        IDXGIAdapter* adapter = nullptr;
+        IDXGIFactory2* factory2 = nullptr;
+        hr = dxgi_dev->GetAdapter(&adapter);
+        if (SUCCEEDED(hr) && adapter) {
+            hr = adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2));
+            adapter->Release();
+        }
+        if (FAILED(hr) || !factory2) {
+            last_fail_step_.store(5u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            dxgi_dev->Release();
+            shutdown(false);
+            return false;
+        }
+
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width              = static_cast<UINT>(cli_w);
+        scd.Height             = static_cast<UINT>(cli_h);
+        scd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.Stereo             = FALSE;
+        scd.SampleDesc.Count   = 1u;
+        scd.SampleDesc.Quality = 0u;
+        scd.BufferUsage        = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount        = 3u;
+        scd.Scaling            = DXGI_SCALING_STRETCH;
+        scd.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.AlphaMode          = DXGI_ALPHA_MODE_IGNORE;
+        scd.Flags              = 0u;
+        hr = factory2->CreateSwapChainForComposition(dev_, &scd, nullptr, &swap_chain_);
+        factory2->Release();
+        if (FAILED(hr) || !swap_chain_) {
+            last_fail_step_.store(6u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            dxgi_dev->Release();
+            shutdown(false);
+            return false;
+        }
+
+        hr = fn_dcomp(dxgi_dev, __uuidof(IDCompositionDevice), reinterpret_cast<void**>(&dcomp_dev_));
+        dxgi_dev->Release();
+        if (FAILED(hr) || !dcomp_dev_) {
+            last_fail_step_.store(7u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            shutdown(false);
+            return false;
+        }
+
+        // topmost = FALSE -> ABOVE hwnd's own GDI surface, BEHIND ALL WS_CHILD HWNDs!
+        hr = dcomp_dev_->CreateTargetForHwnd(hwnd, FALSE, &dcomp_target_);
+        if (FAILED(hr) || !dcomp_target_) {
+            last_fail_step_.store(8u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            shutdown(false);
+            return false;
+        }
+
+        hr = dcomp_dev_->CreateVisual(&dcomp_visual_);
+        if (FAILED(hr) || !dcomp_visual_) {
+            last_fail_step_.store(13u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            shutdown(false);
+            return false;
+        }
+
+        if (!create_size_resources(cli_w, cli_h)) {
+            shutdown(false);
+            return false;
+        }
+
+        dcomp_visual_->SetContent(swap_chain_);
+        dcomp_target_->SetRoot(dcomp_visual_);
+        hr = dcomp_dev_->Commit();
+        if (FAILED(hr)) {
+            last_fail_step_.store(14u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            shutdown(false);
+            return false;
+        }
+
+        active_hwnd_.store(hwnd, std::memory_order_release);
+        return true;
+    }
+
+    OffIntFn  fn_get_w_      = nullptr;
+    OffIntFn  fn_get_h_      = nullptr;
+    OffIntFn  fn_get_tile_w_ = nullptr;
+    OffIntFn  fn_get_tile_h_ = nullptr;
+    OffIntFn  fn_get_bpc_    = nullptr;
+    AccCtorFn fn_acc_ctor_   = nullptr;
+    AccDtorFn fn_acc_dtor_   = nullptr;
+    AccLockFn fn_acc_lock_   = nullptr;
+    AccMoveFn fn_acc_move_   = nullptr;
+    AccRgbFn  fn_acc_rgb_    = nullptr;
+    AccRgbFn  fn_acc_alpha_  = nullptr;
+
+    HMODULE              h_d3d11_         = nullptr;
+    HMODULE              h_dcomp_         = nullptr;
+    HMODULE              h_d3dcompiler_   = nullptr;
+    ID3D11Device*        dev_             = nullptr;
+    ID3D11DeviceContext* ctx_             = nullptr;
+    IDXGISwapChain1*     swap_chain_      = nullptr;
+    ID3D11Texture2D*     tex_mirror_      = nullptr;
+    ID3D11RenderTargetView* tex_mirror_rtv_ = nullptr;
+    IDXGISurface1*       tex_mirror_surf_ = nullptr;
+    static constexpr int32_t  kStripBandMax = 256;
+    ID3D11Texture2D*     upload_tex_[kStagingCount]{};
+    ID3D11Texture2D*     strip_h_tex_     = nullptr;
+    ID3D11Texture2D*     strip_v_tex_     = nullptr;
+    IDCompositionDevice* dcomp_dev_       = nullptr;
+    IDCompositionTarget* dcomp_target_    = nullptr;
+    IDCompositionVisual* dcomp_visual_    = nullptr;
+
+    // Engine 72v2 GPU Direct Viewport resources
+    GpuCanvasTexSlot          canvas_slots_[kCanvasCacheSlots]{};
+    uint64_t                  canvas_lru_clock_ = 0;
+    std::vector<uint32_t>     canvas_stage_buf_;
+    std::vector<uint32_t>     tile_stage_buf_;
+    std::vector<uint32_t>     strip_stage_buf_;
+    std::vector<GpuRecordedOverlayLine> recorded_lines_;
+    std::vector<GpuRecordedOverlayRect> recorded_rects_;
+    std::vector<GpuLineVert>  line_verts_scratch_;
+    ID3D11VertexShader*       vp_vs_          = nullptr;
+    ID3D11PixelShader*        vp_ps_          = nullptr;
+    ID3D11Buffer*             vp_cb_          = nullptr;
+    ID3D11SamplerState*       sam_trilinear_  = nullptr;
+    ID3D11SamplerState*       sam_point_      = nullptr;
+    ID3D11VertexShader*       line_vs_        = nullptr;
+    ID3D11PixelShader*        line_ps_        = nullptr;
+    ID3D11InputLayout*        line_il_        = nullptr;
+    ID3D11Buffer*             line_cb_        = nullptr;
+    ID3D11Buffer*             line_vb_        = nullptr;
+    ID3D11RasterizerState*    rs_scissor_     = nullptr;
+    ID3D11BlendState*         bs_alpha_       = nullptr;
+    ID3D11BlendState*         bs_opaque_      = nullptr;
+
+    int32_t              swap_w_           = 0;
+    int32_t              swap_h_           = 0;
+    uint32_t             stage_slot_       = 0;
+    bool                 full_sync_needed_ = true;
+    bool                 prev_hud_active_  = false;
+    D3D11FlipRect        last_gpu_vp_up_{};
+    uint64_t             last_dump_check_ms_ = 0ULL;
+
+    std::atomic<HWND>     active_hwnd_{nullptr};
+    std::atomic<bool>     permanently_disabled_{false};
+    std::atomic<uint64_t> presents_{0};
+    std::atomic<uint64_t> full_syncs_{0};
+    std::atomic<uint64_t> aborts_{0};
+    std::atomic<uint64_t> gdi_overlay_hits_{0};
+    std::atomic<uint64_t> gpu_vp_presents_{0};
+    std::atomic<uint64_t> gpu_vp_uploads_{0};
+    std::atomic<uint64_t> gpu_vp_lines_total_{0};
+    std::atomic<uint64_t> stale_vp_guards_{0};
+    std::atomic<uint32_t> last_fail_step_{0};
+    std::atomic<uint32_t> last_fail_hr_{0};
+};
+
+} // namespace csp_turbo

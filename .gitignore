@@ -1,0 +1,29 @@
+# Build outputs
+cpp/csp_turbo/build/
+bin/
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.pch
+*.dll
+*.exe
+*.log
+
+# Runtime user data and caches
+history/
+actions/
+logs/
+tmp/
+evidence/
+bench_results/
+csp_turbo_temp_loop.ini
+csp_turbo_tool_rules.ini
+DISABLED
+
+# Python / IDE
+__pycache__/
+*.pyc
+.vs/
+.vscode/

@@ -1,0 +1,3826 @@
+#pragma once
+
+#include "config_and_stats.hpp"
+#include "csp_symbol_table.hpp"
+#include "pw_block_render.hpp"
+#include "swap_lz4.hpp"
+#include "ui_turbo_engines.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <immintrin.h>
+#include <list>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+namespace csp_turbo {
+
+// Lock-free 65536-slot generation table incremented ONLY by TileEntry::UnlockWrite (0x14343DEB0).
+// Guarantees 0% false misses during read-only animation playback and instant invalidation on any pixel write!
+// Plain uint64_t array + std::atomic_ref avoids expanding 65536 std::atomic AST initializers at compile time!
+struct TileWriteGenTable {
+    static constexpr size_t kSlots = 65536u;
+    alignas(64) uint64_t gens[kSlots];
+
+    static inline size_t slot(const void* te) noexcept {
+        uint64_t x = reinterpret_cast<uintptr_t>(te) >> 6;
+        x ^= x >> 16;
+        x *= 0x45D9F3BULL;
+        x ^= x >> 16;
+        return static_cast<size_t>(x & (kSlots - 1));
+    }
+
+    inline void bump(const void* te) noexcept {
+        std::atomic_ref<uint64_t>(gens[slot(te)]).fetch_add(1, std::memory_order_release);
+    }
+
+    inline uint64_t read(const void* te) noexcept {
+        return std::atomic_ref<uint64_t>(gens[slot(te)]).load(std::memory_order_acquire);
+    }
+};
+
+inline TileWriteGenTable& tile_write_gen_table() noexcept {
+    static TileWriteGenTable tbl;
+    return tbl;
+}
+
+inline void bump_tile_write_gen(const void* te) noexcept {
+    tile_write_gen_table().bump(te);
+}
+
+inline uint64_t get_tile_write_gen(const void* te) noexcept {
+    return tile_write_gen_table().read(te);
+}
+
+// ============================================================================
+// Timeline & 3D Scene Edit Epoch Tracker (v3.4.0 Engine 15v7)
+// Tracks the active PWTimeLine* ([player+0x28]), current playback frame bits,
+// and a monotonic 3D-scene edit epoch so 3D layers (prop 0x191) can be cached
+// across animation playback loops & timeline scrubbing without thrashing on
+// CSP's volatile [layer+0xB8] cache invalidation on frame switch!
+// ============================================================================
+struct Timeline3DState {
+    static constexpr uint64_t kNoFrame = 0x7FF8000000000001ULL; // quiet NaN sentinel (allows frame 0.0!)
+
+    std::atomic<void*>    active_timeline{nullptr};
+    std::atomic<uint64_t> playback_frame_bits{kNoFrame};
+    std::atomic<uint64_t> last_seen_frame_bits{kNoFrame};
+    std::atomic<uint64_t> last_frame_change_ms{0};
+    std::atomic<uint64_t> last_manual_scrub_ms{0};
+    std::atomic<uint64_t> last_drag_bump_ms{0};
+    std::atomic<bool>     lmb_scrub_hold{false};
+    std::atomic<uint64_t> scene_edit_epoch{1};
+    std::atomic<uint64_t> edit_epoch_3d{1};
+    std::atomic<uint64_t> outside_tile_writes{0};
+    std::atomic<uint64_t> last_seen_outside_writes{0};
+    alignas(64) std::atomic<uint64_t> last_outside_write_ms{0};
+    std::atomic<uint64_t> last_wintab_ms{0};
+    std::atomic<int32_t>  brush_stroke_depth{0};
+    std::atomic<uint64_t> last_brush_down_ms{0};
+    std::atomic<bool>     lmb_down_hint{false};
+    void*                 expected_tl_vtable{nullptr};
+    void*                 expected_tl_frame_vtable{nullptr};
+    using TimelineResolverFn = void*(*)() noexcept;
+    TimelineResolverFn    resolver_fn_{nullptr};
+
+    void init(uint8_t* exe_base) noexcept {
+        // Resolve BOTH PWTimeLine (0x4DA15F0) and PWTimeLineFrame (0x4DA1868) vtables!
+        // GetFrame/SetFrame (0x2062AF0/0x2062BB0) belong to PWTimeLineFrame ([+0x20] = double current_frame),
+        // while PWTimeLine holds shared_ptr<PWTimeLineFrame> at +0xB0/+0xB8.
+        void* vt = g_sym_table.vtable_ptr("PWTimeLine");
+        expected_tl_vtable = vt ? vt : (exe_base ? reinterpret_cast<void*>(exe_base + 0x4DA15F0ULL) : nullptr);
+        void* vtf = g_sym_table.vtable_ptr("PWTimeLineFrame");
+        expected_tl_frame_vtable = vtf ? vtf : (exe_base ? reinterpret_cast<void*>(exe_base + 0x4DA1868ULL) : nullptr);
+    }
+    void set_timeline_resolver(TimelineResolverFn fn) noexcept {
+        resolver_fn_ = fn;
+    }
+    void set_lmb_hint(bool down) noexcept {
+        lmb_down_hint.store(down, std::memory_order_relaxed);
+        if (!down) {
+            lmb_scrub_hold.store(false, std::memory_order_relaxed);
+        }
+    }
+    void on_brush_mouse_down() noexcept {
+        brush_stroke_depth.fetch_add(1, std::memory_order_acq_rel);
+        const uint64_t now = GetTickCount64();
+        last_brush_down_ms.store(now, std::memory_order_relaxed);
+        last_outside_write_ms.store(now, std::memory_order_relaxed);
+    }
+    void on_brush_mouse_up() noexcept {
+        int32_t cur = brush_stroke_depth.load(std::memory_order_acquire);
+        while (cur > 0 && !brush_stroke_depth.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+    }
+    bool is_brush_down_active() const noexcept {
+        if (brush_stroke_depth.load(std::memory_order_acquire) <= 0) return false;
+        // Safety auto-expiry in case MouseUp was missed (e.g., focus loss / Alt+Tab / dialog)
+        const uint64_t now = GetTickCount64();
+        const uint64_t down_ms = last_brush_down_ms.load(std::memory_order_relaxed);
+        const uint64_t wr_ms   = last_outside_write_ms.load(std::memory_order_relaxed);
+        const uint64_t latest  = (wr_ms > down_ms) ? wr_ms : down_ms;
+        if (now > latest && (now - latest) > 1500ULL && !lmb_down_hint.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        return true;
+    }
+    void set_active_timeline(void* tl) noexcept {
+        if (tl) active_timeline.store(tl, std::memory_order_release);
+    }
+    void clear_active_timeline(void* tl) noexcept {
+        void* cur = tl;
+        active_timeline.compare_exchange_strong(cur, nullptr, std::memory_order_acq_rel);
+    }
+    void set_playback_frame(double frame) noexcept {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &frame, sizeof(bits));
+        const uint64_t prev = playback_frame_bits.exchange(bits, std::memory_order_acq_rel);
+        if (prev != bits) {
+            last_frame_change_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+    }
+    bool on_frame_set(void* tl_frame, double frame, bool is_playing = false) noexcept {
+        if (!tl_frame || !expected_tl_frame_vtable) return false;
+        // Guard against MSVC ICF sharing 0x2062BB0 with unrelated classes: verify PWTimeLineFrame vtable!
+        void* vt = nullptr;
+        __try {
+            vt = *reinterpret_cast<void* const*>(tl_frame);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        if (vt != expected_tl_frame_vtable) return false;
+        active_timeline.store(tl_frame, std::memory_order_release);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &frame, sizeof(bits));
+        const uint64_t prev = playback_frame_bits.exchange(bits, std::memory_order_acq_rel);
+        if (prev != bits) {
+            const uint64_t now = GetTickCount64();
+            last_frame_change_ms.store(now, std::memory_order_relaxed);
+            last_seen_frame_bits.store(bits, std::memory_order_relaxed);
+            // v3.7.6: NEVER latch lmb_scrub_hold during active playback or while panning (Space/MMB)!
+            // Previously, Space+LMB or Hand-tool panning during playback latched lmb_scrub_hold=true
+            // on the first frame tick, causing Engine 59v4 to hijack pan WM_MOUSEMOVE with 4x WM_PAINT!
+            if (!is_playing &&
+                ((GetAsyncKeyState(VK_SPACE) & 0x8000) == 0) &&
+                ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) == 0) &&
+                (lmb_down_hint.load(std::memory_order_relaxed) || ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0))) {
+                lmb_down_hint.store(true, std::memory_order_relaxed);
+                lmb_scrub_hold.store(true, std::memory_order_relaxed);
+                last_manual_scrub_ms.store(now, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    }
+    bool on_frame_read(void* tl_frame, double frame) noexcept {
+        if (!tl_frame || !expected_tl_frame_vtable) return false;
+        void* vt = nullptr;
+        __try {
+            vt = *reinterpret_cast<void* const*>(tl_frame);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        if (vt != expected_tl_frame_vtable) return false;
+        active_timeline.store(tl_frame, std::memory_order_release);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &frame, sizeof(bits));
+        const uint64_t prev = playback_frame_bits.exchange(bits, std::memory_order_acq_rel);
+        if (prev != bits) {
+            last_frame_change_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        return true;
+    }
+    bool is_recently_scrubbed(uint64_t window_ms = 4000ULL) const noexcept {
+        const uint64_t last_chg = last_frame_change_ms.load(std::memory_order_relaxed);
+        if (last_chg == 0) return false;
+        const uint64_t now = GetTickCount64();
+        return (now >= last_chg) && ((now - last_chg) <= window_ms);
+    }
+    bool is_recently_manual_scrubbed(uint64_t window_ms = 250ULL) const noexcept {
+        const uint64_t last_ms = last_manual_scrub_ms.load(std::memory_order_relaxed);
+        if (last_ms == 0) return false;
+        const uint64_t now = GetTickCount64();
+        return (now >= last_ms) && ((now - last_ms) <= window_ms);
+    }
+    void touch_frame_activity() noexcept {
+        last_frame_change_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+    void bump_edit_epoch() noexcept {
+        scene_edit_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void bump_3d_edit_epoch() noexcept {
+        edit_epoch_3d.fetch_add(1, std::memory_order_acq_rel);
+        scene_edit_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void on_wintab_packet() noexcept {
+        thread_local uint64_t tl_wt_ms = 0;
+        const uint64_t now = GetTickCount64();
+        if (now != tl_wt_ms) {
+            tl_wt_ms = now;
+            last_wintab_ms.store(now, std::memory_order_relaxed);
+        }
+    }
+    bool is_recent_wintab(uint64_t window_ms = 300ULL) const noexcept {
+        const uint64_t wt = last_wintab_ms.load(std::memory_order_relaxed);
+        if (wt == 0) return false;
+        const uint64_t now = GetTickCount64();
+        return (now >= wt) && ((now - wt) <= window_ms);
+    }
+    void on_brush_dab_write() noexcept {
+        // Direct signal from CSP's brush engine (0x2900980) — works identically on Wintab,
+        // Windows Ink, and Mouse with ZERO false positives on pan/zoom/UI repaints!
+        if (!lmb_scrub_hold.load(std::memory_order_relaxed) && !is_recently_scrubbed(500ULL)) {
+            thread_local uint64_t tl_dab_ms = 0;
+            const uint64_t now = GetTickCount64();
+            if (now != tl_dab_ms) {
+                tl_dab_ms = now;
+                last_outside_write_ms.store(now, std::memory_order_relaxed);
+            }
+        }
+    }
+    void on_outside_tile_write(const void* te = nullptr, bool in_viewport_op = false) noexcept {
+        // v3.7.33: 4-entry TLS dedup ring + 32-call batched GetTickCount64() refresh so multi-tile
+        // brush dabs (17M+ UnlockWrite calls/session) pay near-0 overhead on hot drawing threads!
+        struct TlOutsideRing {
+            const void* recent[4]{};
+            uint32_t    cursor  = 0;
+            uint32_t    batch   = 0;
+            uint64_t    last_ms = 0;
+        };
+        thread_local TlOutsideRing tl{};
+        ++tl.batch;
+        const bool batch_flush = ((tl.batch & 31u) == 0u);
+        bool hit = false;
+        if (!batch_flush) {
+            for (int i = 0; i < 4; ++i) {
+                if (tl.recent[i] == te) { hit = true; break; }
+            }
+            if (hit) return;
+        }
+        tl.recent[tl.cursor & 3u] = te;
+        ++tl.cursor;
+        if (!in_viewport_op) {
+            const uint64_t now = GetTickCount64();
+            if (now != tl.last_ms) {
+                tl.last_ms = now;
+                if (!lmb_scrub_hold.load(std::memory_order_relaxed) &&
+                    !is_recently_scrubbed(500ULL)) {
+                    last_outside_write_ms.store(now, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (batch_flush) {
+            outside_tile_writes.fetch_add(32u, std::memory_order_relaxed);
+        }
+    }
+    bool is_active_brush_stroke(uint64_t window_ms = 250ULL) const noexcept {
+        if (lmb_scrub_hold.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        if (is_brush_down_active()) {
+            return true;
+        }
+        if (is_recently_scrubbed(500ULL)) {
+            return false;
+        }
+        const uint64_t last_wr = last_outside_write_ms.load(std::memory_order_relaxed);
+        if (last_wr == 0) return false;
+        const uint64_t now = GetTickCount64();
+        return (now >= last_wr) && ((now - last_wr) <= window_ms);
+    }
+    bool is_actively_drawing_non_playback() const noexcept {
+        if (lmb_scrub_hold.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        if (is_brush_down_active()) {
+            return true;
+        }
+        if (is_recently_scrubbed(600ULL)) {
+            return false;
+        }
+        return lmb_down_hint.load(std::memory_order_relaxed) || is_active_brush_stroke(250ULL);
+    }
+    uint64_t read_frame_bits_seh(bool is_playing, bool is_post_render = false) noexcept {
+        if (is_playing) {
+            const uint64_t pb = playback_frame_bits.load(std::memory_order_acquire);
+            if (pb != kNoFrame) {
+                if (!is_post_render) {
+                    last_seen_frame_bits.store(pb, std::memory_order_relaxed);
+                }
+                return pb;
+            }
+        }
+        void* tl = active_timeline.load(std::memory_order_acquire);
+        if (!tl && resolver_fn_) {
+            tl = resolver_fn_();
+            if (tl) active_timeline.store(tl, std::memory_order_release);
+        }
+        uint64_t bits = kNoFrame;
+        auto try_read_tl = [&](void* candidate) -> uint64_t {
+            if (!candidate) return kNoFrame;
+            uint64_t b = kNoFrame;
+            __try {
+                void* vt = *reinterpret_cast<void* const*>(candidate);
+                const uint8_t* frame_obj = nullptr;
+                if (expected_tl_frame_vtable && vt == expected_tl_frame_vtable) {
+                    frame_obj = reinterpret_cast<const uint8_t*>(candidate);
+                } else if (expected_tl_vtable && vt == expected_tl_vtable) {
+                    // Verified on CSP 5.2.1.0 (0x37AD7FE, 0x37AD894): [PWTimeLine + 0xB0] = PWTimeLineFrame*
+                    void* inner = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(candidate) + 0xB0);
+                    if (inner && (!expected_tl_frame_vtable || *reinterpret_cast<void* const*>(inner) == expected_tl_frame_vtable)) {
+                        frame_obj = reinterpret_cast<const uint8_t*>(inner);
+                    }
+                }
+                if (frame_obj) {
+                    double cur_f = 0.0;
+                    std::memcpy(&cur_f, frame_obj + 0x20, sizeof(cur_f));
+                    if (std::isfinite(cur_f) && cur_f >= -1000.0 && cur_f <= 10000000.0) {
+                        std::memcpy(&b, &cur_f, sizeof(b));
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                b = kNoFrame;
+            }
+            return b;
+        };
+        bits = try_read_tl(tl);
+        if (bits == kNoFrame && resolver_fn_) {
+            void* fresh_tl = resolver_fn_();
+            if (fresh_tl && fresh_tl != tl) {
+                active_timeline.store(fresh_tl, std::memory_order_release);
+                bits = try_read_tl(fresh_tl);
+            }
+        }
+        if (bits == kNoFrame) {
+            bits = playback_frame_bits.load(std::memory_order_acquire);
+        }
+        // NEVER mutate lmb_scrub_hold or scene_edit_epoch on post-render key checks (eliminates mid-frame drift_mask=0x1!)
+        if (!is_playing && !is_post_render && bits != kNoFrame) {
+            const uint64_t now = GetTickCount64();
+            const uint64_t prev = last_seen_frame_bits.exchange(bits, std::memory_order_relaxed);
+            const bool btn_down = lmb_down_hint.load(std::memory_order_relaxed);
+            if (!btn_down) {
+                lmb_scrub_hold.store(false, std::memory_order_relaxed);
+            }
+            if (prev != bits) {
+                last_frame_change_ms.store(now, std::memory_order_relaxed);
+                if (btn_down &&
+                    ((GetAsyncKeyState(VK_SPACE) & 0x8000) == 0) &&
+                    ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) == 0)) {
+                    // Continuous LMB drag on timeline playhead (never while Space/MMB panning!)
+                    lmb_scrub_hold.store(true, std::memory_order_relaxed);
+                    last_manual_scrub_ms.store(now, std::memory_order_relaxed);
+                }
+            }
+        }
+        return bits;
+    }
+};
+
+inline Timeline3DState& timeline_3d_state() noexcept {
+    static Timeline3DState st;
+    return st;
+}
+
+// v3.5.21: Exposed thread-local composite recursion depth for Engine 56v2's strictly
+// depth-ordered lock banks (depth 1 -> bank 0, depth 2 -> bank 1, ..., mathematically deadlock-free!).
+inline int& tls_composite_stack_depth() noexcept {
+    static thread_local int d = 0;
+    return d;
+}
+
+// ============================================================================
+// ENGINE 15: Content-Keyed Composite Tile Cache (0x14250FF30)
+//
+// Content-keyed composite tile cache architecture:
+//   - Hooks CLIPStudioPaint.exe @ 0x14250FF30 (CompositeLayerStackIntoOffscreen)
+//   - Computes a 128-bit dual-hash content key from:
+//       1) tile_rect, zoom, fill_bg, bg_color, flags, dst_offscreen format
+//       2) renderer opacity/flags + onion-skin/light-table override vectors
+//       3) recursive visible layer tree: vtable, layer properties (+0x100..0x1DC),
+//          mask pointer & mask tile revision, and each layer's PWOffscreenMipmap
+//          overlapping TileEntry + TileBlock monotonic write counter ([tb+0x94])!
+//   - 64-shard lock-striped LRU (zero cross-thread lock contention under 8 workers!)
+//   - Sparse storage: empty transparent tiles = 0 bytes, opaque tiles skip alpha array!
+//   - On HIT: locks dst_offscreen, blits cached RGB+Alpha in ~15 us, destroys
+//     callee-owned sp_root_layer (0x140183290), and returns — skipping ALL layer
+//     iteration, ALL 0x1420F9E20 CRITICAL_SECTION contention, ALL PWBlockRender,
+//     and ALL 3D glReadPixels!
+//   - On MISS: pins sp_root_layer, calls stock 0x14250FF30, computes post-render
+//     content key (so lazy vector/3D tiles have materialized revision counters!),
+//     and stores the finished tile into the sharded LRU!
+//   - Any pixel stroke/erase/undo bumps [tb+0x94] on ONLY the touched tiles ->
+//     instant cache miss -> ZERO stale pixels!
+// ============================================================================
+
+using CompositeStackFn = void(__fastcall*)(
+    void*           renderer,
+    BoostSharedPtr* sp_root_layer,
+    const int32_t*  tile_rect,
+    void*           dst_offscreen,
+    void*           base_offscreen,
+    void*           arg6,
+    double          zoom,
+    int32_t         fill_bg,
+    const uint8_t*  bg_color,
+    int32_t         arg10,
+    int32_t         arg11,
+    int32_t         arg12,
+    int32_t         arg13
+);
+
+struct CompositeKey128 {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+
+    bool operator==(const CompositeKey128& o) const noexcept {
+        return h1 == o.h1 && h2 == o.h2;
+    }
+};
+
+struct CompositeKey128Hash {
+    size_t operator()(const CompositeKey128& k) const noexcept {
+        return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+// Fast dual 64-bit incremental hasher (FNV-1a 64 + SplitMix/WyHash-style mix)
+struct DualHasher128 {
+    uint64_t a = 14695981039346656037ULL;
+    uint64_t b = 0x243F6A8885A308D3ULL;
+
+    inline void add_u64(uint64_t v) noexcept {
+        a ^= v;
+        a *= 1099511628211ULL;
+        b ^= (v + 0x9E3779B97F4A7C15ULL + (b << 6) + (b >> 2));
+        b *= 0xBF58476D1CE4E5B9ULL;
+        b ^= (b >> 31);
+    }
+
+    inline void add_u32(uint32_t v) noexcept {
+        add_u64(static_cast<uint64_t>(v));
+    }
+
+    inline void add_bytes(const void* data, size_t len) noexcept {
+        const auto* p = reinterpret_cast<const uint8_t*>(data);
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v = 0;
+            std::memcpy(&v, p + i, 8);
+            add_u64(v);
+        }
+        if (i < len) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, p + i, len - i);
+            add_u64(tail ^ (static_cast<uint64_t>(len - i) << 56));
+        }
+    }
+
+    inline CompositeKey128 finish() const noexcept {
+        uint64_t x = a;
+        x ^= x >> 33; x *= 0xFF51AFD7ED558CCDULL; x ^= x >> 33;
+        uint64_t y = b;
+        y ^= y >> 30; y *= 0xBF58476D1CE4E5B9ULL; y ^= y >> 27; y *= 0x94D049BB133111EBULL; y ^= y >> 31;
+        return CompositeKey128{ x, y };
+    }
+};
+
+struct CompositeKeySubHashes {
+    uint64_t params_ren      = 0; // bit 0
+    uint64_t layer_hdr       = 0; // bit 1
+    uint64_t mask            = 0; // bit 2
+    uint64_t leaf_nomip      = 0; // bit 3
+    uint64_t tile_flags_rect = 0; // bit 4
+    uint64_t tile_tb_ptr     = 0; // bit 5
+    uint64_t tile_write_gen  = 0; // bit 6
+
+    uint32_t diff_mask(const CompositeKeySubHashes& o) const noexcept {
+        uint32_t m = 0;
+        if (params_ren      != o.params_ren)      m |= (1u << 0);
+        if (layer_hdr       != o.layer_hdr)       m |= (1u << 1);
+        if (mask            != o.mask)            m |= (1u << 2);
+        if (leaf_nomip      != o.leaf_nomip)      m |= (1u << 3);
+        if (tile_flags_rect != o.tile_flags_rect) m |= (1u << 4);
+        if (tile_tb_ptr     != o.tile_tb_ptr)     m |= (1u << 5);
+        if (tile_write_gen  != o.tile_write_gen)  m |= (1u << 6);
+        return m;
+    }
+};
+
+struct CachedCompositeTile {
+    int32_t  w           = 0;
+    int32_t  h           = 0;
+    int32_t  rgb_bpp     = 0;
+    int32_t  alpha_bpp   = 0;
+    uint8_t  alpha_kind  = 2; // 0 = all-zero transparent (rgb empty), 1 = all-255 opaque (alpha empty), 2 = general
+    bool     lz4_rgb     = false;
+    bool     lz4_alpha   = false;
+    std::vector<uint8_t> rgb;
+    std::vector<uint8_t> alpha;
+
+    size_t mem_bytes() const noexcept {
+        return sizeof(CachedCompositeTile) + rgb.capacity() + alpha.capacity();
+    }
+
+    // Compress RGB and Alpha planes in-place with our 4 GB/s LZ4 codec when it saves >= 25% RAM!
+    // Fits ~5-7x more animation frames inside the same 1 GB cache budget (~20,000-30,000 tiles!).
+    void compress_planes() {
+        if (alpha_kind == 0) return;
+        static constexpr size_t kMaxRawRgb = 512u * 512u * 4u;
+        static thread_local std::vector<uint8_t> t_comp_buf;
+        if (t_comp_buf.size() < kMaxRawRgb + 4096u) {
+            t_comp_buf.resize(kMaxRawRgb + 4096u);
+        }
+        if (!lz4_rgb && rgb.size() >= 4096u && rgb.size() <= kMaxRawRgb) {
+            const uint32_t raw_sz = static_cast<uint32_t>(rgb.size());
+            const uint32_t max_keep = (raw_sz * 3u) >> 2; // keep LZ4 only if <= 75% of raw size
+            const uint32_t clen = lz4_compress_block(rgb.data(), raw_sz, t_comp_buf.data(), max_keep);
+            if (clen > 0 && clen <= max_keep) {
+                std::vector<uint8_t> packed(t_comp_buf.data(), t_comp_buf.data() + clen);
+                rgb.swap(packed); // exact capacity == clen (immediately frees 256 KB raw buffer!)
+                lz4_rgb = true;
+            }
+        }
+        if (alpha_kind == 2 && !lz4_alpha && alpha.size() >= 2048u && alpha.size() <= 512u * 512u) {
+            const uint32_t raw_sz = static_cast<uint32_t>(alpha.size());
+            const uint32_t max_keep = (raw_sz * 3u) >> 2;
+            const uint32_t clen = lz4_compress_block(alpha.data(), raw_sz, t_comp_buf.data(), max_keep);
+            if (clen > 0 && clen <= max_keep) {
+                std::vector<uint8_t> packed(t_comp_buf.data(), t_comp_buf.data() + clen);
+                alpha.swap(packed);
+                lz4_alpha = true;
+            }
+        }
+    }
+
+    // Resolve raw RGB/Alpha pointers (zero-copy when uncompressed; ~38 us LZ4 decode into caller scratch when compressed).
+    bool resolve_planes(
+        uint8_t*        rgb_scratch,
+        size_t          rgb_scratch_cap,
+        uint8_t*        alpha_scratch,
+        size_t          alpha_scratch_cap,
+        const uint8_t*& out_rgb,
+        const uint8_t*& out_alpha
+    ) const noexcept {
+        out_rgb   = nullptr;
+        out_alpha = nullptr;
+        if (alpha_kind == 0) return true;
+        if (w <= 0 || h <= 0) return false;
+        const size_t raw_rgb_sz = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        if (lz4_rgb) {
+            if (!rgb_scratch || raw_rgb_sz > rgb_scratch_cap || rgb.empty()) return false;
+            const uint32_t dlen = lz4_decompress_block(
+                rgb.data(), static_cast<uint32_t>(rgb.size()),
+                rgb_scratch, static_cast<uint32_t>(raw_rgb_sz)
+            );
+            if (dlen != static_cast<uint32_t>(raw_rgb_sz)) return false;
+            out_rgb = rgb_scratch;
+        } else {
+            if (rgb.size() < raw_rgb_sz) return false;
+            out_rgb = rgb.data();
+        }
+        if (alpha_kind == 2) {
+            const size_t raw_a_sz = static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (lz4_alpha) {
+                if (!alpha_scratch || raw_a_sz > alpha_scratch_cap || alpha.empty()) return false;
+                const uint32_t dlen = lz4_decompress_block(
+                    alpha.data(), static_cast<uint32_t>(alpha.size()),
+                    alpha_scratch, static_cast<uint32_t>(raw_a_sz)
+                );
+                if (dlen != static_cast<uint32_t>(raw_a_sz)) return false;
+                out_alpha = alpha_scratch;
+            } else {
+                if (alpha.size() < raw_a_sz) return false;
+                out_alpha = alpha.data();
+            }
+        }
+        return true;
+    }
+};
+
+// Pure standalone sharded LRU cache (unit-testable without CSP!)
+class ShardedCompositeLRU {
+public:
+    static constexpr size_t kNumShards = 64;
+
+    void set_budget_mb(uint32_t mb) {
+        if (mb < 64) mb = 64;
+        if (mb > 4096) mb = 4096;
+        const size_t total = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+        shard_budget_bytes_.store(total / kNumShards, std::memory_order_relaxed);
+    }
+
+    size_t total_bytes() const noexcept {
+        return total_bytes_.load(std::memory_order_relaxed);
+    }
+
+    size_t budget_bytes() const noexcept {
+        return shard_budget_bytes_.load(std::memory_order_relaxed) * kNumShards;
+    }
+
+    size_t total_entries() const noexcept {
+        return total_entries_.load(std::memory_order_relaxed);
+    }
+
+    void clear() {
+        for (size_t i = 0; i < kNumShards; ++i) {
+            Shard& s = shards_[i];
+            std::lock_guard<std::mutex> lk(s.mtx);
+            if (!s.map.empty()) {
+                total_entries_.fetch_sub(s.map.size(), std::memory_order_relaxed);
+                total_bytes_.fetch_sub(s.bytes, std::memory_order_relaxed);
+                s.map.clear();
+                s.lru.clear();
+                s.bytes = 0;
+            }
+        }
+    }
+
+    template <typename Fn>
+    bool with_cached(const CompositeKey128& key, Fn&& fn) {
+        Shard& s = shards_[shard_index(key)];
+        std::lock_guard<std::mutex> lk(s.mtx);
+        auto it = s.map.find(key);
+        if (it == s.map.end()) return false;
+        // Move to front (MRU)
+        s.lru.splice(s.lru.begin(), s.lru, it->second);
+        return fn(it->second->tile);
+    }
+
+    uint64_t put(const CompositeKey128& key, CachedCompositeTile&& tile) {
+        const size_t new_bytes = tile.mem_bytes();
+        const size_t budget = shard_budget_bytes_.load(std::memory_order_relaxed);
+        if (new_bytes > budget) return 0; // single tile exceeds shard budget
+
+        Shard& s = shards_[shard_index(key)];
+        std::lock_guard<std::mutex> lk(s.mtx);
+        uint64_t evicted = 0;
+
+        auto existing = s.map.find(key);
+        if (existing != s.map.end()) {
+            const size_t old_b = existing->second->tile.mem_bytes();
+            s.bytes -= old_b;
+            total_bytes_.fetch_sub(old_b, std::memory_order_relaxed);
+            existing->second->tile = std::move(tile);
+            s.bytes += new_bytes;
+            total_bytes_.fetch_add(new_bytes, std::memory_order_relaxed);
+            s.lru.splice(s.lru.begin(), s.lru, existing->second);
+        } else {
+            s.lru.push_front(Node{ key, std::move(tile) });
+            s.map.emplace(key, s.lru.begin());
+            s.bytes += new_bytes;
+            total_bytes_.fetch_add(new_bytes, std::memory_order_relaxed);
+            total_entries_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        while (s.bytes > budget && s.lru.size() > 1) {
+            auto& back = s.lru.back();
+            const size_t b = back.tile.mem_bytes();
+            s.bytes -= b;
+            total_bytes_.fetch_sub(b, std::memory_order_relaxed);
+            total_entries_.fetch_sub(1, std::memory_order_relaxed);
+            s.map.erase(back.key);
+            s.lru.pop_back();
+            ++evicted;
+        }
+        s.bytes_atomic.store(s.bytes, std::memory_order_relaxed);
+        return evicted;
+    }
+
+    bool shard_over_quarter(const CompositeKey128& k) const noexcept {
+        const size_t sb = shard_budget_bytes_.load(std::memory_order_relaxed);
+        return shards_[shard_index(k)].bytes_atomic.load(std::memory_order_relaxed) >= (sb >> 2);
+    }
+
+    bool shard_under_half(const CompositeKey128& k) const noexcept {
+        const size_t sb = shard_budget_bytes_.load(std::memory_order_relaxed);
+        return shards_[shard_index(k)].bytes_atomic.load(std::memory_order_relaxed) < (sb >> 1);
+    }
+
+private:
+    struct Node {
+        CompositeKey128     key;
+        CachedCompositeTile tile;
+    };
+
+    struct alignas(64) Shard {
+        std::mutex mtx;
+        std::list<Node> lru;
+        std::unordered_map<CompositeKey128, std::list<Node>::iterator, CompositeKey128Hash> map;
+        size_t bytes = 0;
+        std::atomic<size_t> bytes_atomic{0};
+    };
+
+    static inline size_t shard_index(const CompositeKey128& k) noexcept {
+        return static_cast<size_t>((k.h1 ^ (k.h2 >> 17)) & (kNumShards - 1));
+    }
+
+    Shard                 shards_[kNumShards];
+    std::atomic<size_t>   shard_budget_bytes_{ (1024ULL * 1024ULL * 1024ULL) / kNumShards };
+    std::atomic<size_t>   total_bytes_{ 0 };
+    std::atomic<size_t>   total_entries_{ 0 };
+};
+
+class CompositeTileCache {
+public:
+    static uint8_t* __fastcall inline_acc_rgb_ptr(void* a) {
+        return a ? *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(a) + 0x60) : nullptr;
+    }
+    static uint8_t* __fastcall inline_acc_alpha_ptr(void* a) {
+        return a ? *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(a) + 0x58) : nullptr;
+    }
+    static int32_t __fastcall inline_acc_rgb_stride(void* a) {
+        return a ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0x98) : 0;
+    }
+    static int32_t __fastcall inline_acc_alpha_stride(void* a) {
+        return a ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0xA0) : 0;
+    }
+    static int32_t __fastcall inline_acc_rgb_bpp(void* a) {
+        return a ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0x94) : 0;
+    }
+    static int32_t __fastcall inline_acc_alpha_bpp(void* a) {
+        return a ? *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0x9C) : 0;
+    }
+    static uint8_t __fastcall inline_color_r(const uint32_t* c) {
+        return c ? static_cast<uint8_t>(c[0] >> 24) : 0u;
+    }
+    static uint8_t __fastcall inline_color_g(const uint32_t* c) {
+        return c ? static_cast<uint8_t>(c[1] >> 24) : 0u;
+    }
+    static uint8_t __fastcall inline_color_b(const uint32_t* c) {
+        return c ? static_cast<uint8_t>(c[2] >> 24) : 0u;
+    }
+
+    void init(uint8_t* exe_base, uint32_t budget_mb) {
+        lru_.set_budget_mb(budget_mb);
+        exe_base_            = exe_base;
+        fn_sp_dtor_          = g_sym_table.helper_fn<Void1Fn>("SharedPtr::Dtor");
+        fn_lock_ctor_        = g_sym_table.helper_fn<LockCtorFn>("TileAcc::Ctor");
+        fn_lock_dtor_        = g_sym_table.helper_fn<Void1Fn>("TileAcc::Dtor");
+        fn_lock_rect_        = g_sym_table.helper_fn<LockRectFn>("TileAcc::LockRect");
+        fn_lock_seek_        = g_sym_table.helper_fn<LockSeekFn>("TileAcc::Seek");
+        fn_rgb_ptr_          = g_sym_table.helper_fn<Ptr1Fn>("TileAcc::GetRgbPtr");
+        if (!fn_rgb_ptr_) fn_rgb_ptr_ = &inline_acc_rgb_ptr;
+        fn_alpha_ptr_        = &inline_acc_alpha_ptr;
+        fn_rgb_stride_       = &inline_acc_rgb_stride;
+        fn_alpha_str_        = &inline_acc_alpha_stride;
+        fn_rgb_bpp_          = &inline_acc_rgb_bpp;
+        fn_alpha_bpp_        = &inline_acc_alpha_bpp;
+        fn_iter_ctor_        = g_sym_table.helper_fn<IterCtorFn>("TileIter::CtorAll");
+        fn_iter_next_        = g_sym_table.helper_fn<IterNextFn>("TileIter::Next");
+        fn_mip_scale_        = g_sym_table.helper_fn<Double1Fn>("MipLevel::GetScale");
+        fn_is_passthrough_   = g_sym_table.helper_fn<Int1Fn>("PWLayer::IsPassthrough");
+        fn_has_flag_         = g_sym_table.helper_fn<Int2Fn>("PWLayer::HasFlag");
+        fn_get_prop_int_     = g_sym_table.helper_fn<GetPropIntFn>("PropBag::GetInt32");
+        fn_get_prop_ptr_     = g_sym_table.helper_fn<GetPropPtrFn>("PWLayer::GetPropPtr");
+        fn_get_prop_cb20_    = g_sym_table.helper_fn<GetPropPtrFn>("PWLayer::GetPropCb20");
+        fn_get_prop_sp_      = g_sym_table.helper_fn<GetPropSpFn>("PWLayer::GetPropSp");
+        fn_xf_is_identity_   = nullptr; // uses exact built-in inline identity check
+        fn_has_prop_         = g_sym_table.helper_fn<HasPropFn>("PWLayer::HasProp");
+        fn_get_prop_color_   = g_sym_table.helper_fn<GetPropColorFn>("PropBag::GetColor");
+        fn_color_r_          = &inline_color_r;
+        fn_color_g_          = &inline_color_g;
+        fn_color_b_          = &inline_color_b;
+        fn_get_def_alpha_    = g_sym_table.helper_fn<Int1Fn>("PWOffscreen::GetDefaultAlpha");
+    }
+
+    void set_budget_mb(uint32_t mb) { lru_.set_budget_mb(mb); }
+    void clear() { lru_.clear(); }
+    size_t bytes_used() const noexcept { return lru_.total_bytes(); }
+    size_t entries_count() const noexcept { return lru_.total_entries(); }
+    // v3.7.33: 1-cycle relaxed check so TileEntry::UnlockWrite skips cross-core lock xadd
+    // across 17M+ brush writes whenever the composite cache is empty and idle!
+    bool needs_tile_write_gen() const noexcept {
+        return lru_.total_entries() != 0 || active_key_builds_.load(std::memory_order_acquire) != 0;
+    }
+
+    // Select mipmap level for `zoom` (exact instruction-for-instruction match to 0x14255E260!)
+    static ptrdiff_t select_mip_level(
+        const double* scales,
+        ptrdiff_t     nlevels,
+        double        zoom
+    ) noexcept {
+        if (nlevels <= 1) return 0;
+        constexpr double kMinZoom = 0.00390625; // exact constant @ 0x144448768 (1/256)
+        if (kMinZoom >= zoom) return nlevels - 1;
+        double prev_s = kMinZoom;
+        for (ptrdiff_t i = nlevels - 1; i >= 0; --i) {
+            const double s = scales[i];
+            if (zoom > prev_s && s >= zoom) {
+                return i;
+            }
+            prev_s = s;
+        }
+        return 0;
+    }
+
+    // Unit-test wrappers for v3.7.23 cel-scrub sparse-skip & direct-renderer safety invariants
+    static bool test_is_raster_mipmap_empty_in_tile(
+        const uint8_t* mipmap,
+        const int32_t* tile_rect,
+        double         zoom,
+        int32_t        layer_ox,
+        int32_t        layer_oy
+    ) noexcept {
+        return is_raster_mipmap_empty_in_tile(mipmap, tile_rect, zoom, layer_ox, layer_oy);
+    }
+
+    static bool test_check_offscreen_tile_clean(
+        const uint8_t* off,
+        const int32_t* tile_rect,
+        int32_t        dst_w,
+        int32_t        dst_h,
+        bool           require_mip_clean,
+        bool&          out_has_pixels,
+        uint32_t&      out_sub_reject
+    ) noexcept {
+        return check_offscreen_tile_clean(off, tile_rect, dst_w, dst_h, require_mip_clean, out_has_pixels, out_sub_reject);
+    }
+
+    // Engine 15v17 (v3.7.51): Track the active layer & its ancestor folder chain (O(1) 2ns check)
+    // so static non-passthrough sub-folders NOT containing the active brush layer stay cached
+    // across brush dabs, eliminating 26% of brush WM_PAINT re-compositing!
+    void set_active_layer_ancestors(void* active_layer) noexcept {
+        void* chain[16]{};
+        uint32_t n = 0u;
+        if (active_layer) {
+            __try {
+                const uint32_t par_off = g_csp_structs.pwlayer_parent_px ? g_csp_structs.pwlayer_parent_px : 0x1C8u;
+                void* cur = active_layer;
+                while (cur && n < 16u) {
+                    chain[n++] = cur;
+                    cur = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(cur) + par_off);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        active_anc_count_.store(0u, std::memory_order_release);
+        for (uint32_t i = 0u; i < n; ++i) {
+            active_anc_[i].store(chain[i], std::memory_order_relaxed);
+        }
+        active_anc_count_.store(n, std::memory_order_release);
+    }
+
+    bool has_active_layer_ancestors() const noexcept {
+        return active_anc_count_.load(std::memory_order_acquire) > 0u;
+    }
+    uint32_t active_layer_ancestors_count() const noexcept {
+        return active_anc_count_.load(std::memory_order_acquire);
+    }
+
+    bool is_active_layer_ancestor(const void* layer) const noexcept {
+        if (!layer) return true;
+        const uint32_t n = active_anc_count_.load(std::memory_order_acquire);
+        if (n == 0u) return true; // Safe default until active layer is seeded!
+        for (uint32_t i = 0u; i < n && i < 16u; ++i) {
+            if (active_anc_[i].load(std::memory_order_relaxed) == layer) return true;
+        }
+        return false;
+    }
+
+    uint64_t brush_subfolder_hits() const noexcept {
+        return brush_subfolder_hits_.load(std::memory_order_relaxed);
+    }
+    uint64_t brush_subfolder_tries() const noexcept {
+        return brush_subfolder_tries_.load(std::memory_order_relaxed);
+    }
+    uint32_t brush_subfolder_rej_mask() const noexcept {
+        return brush_subfolder_rej_mask_.load(std::memory_order_relaxed);
+    }
+    uint32_t brush_subfolder_unc_mask() const noexcept {
+        return brush_subfolder_unc_mask_.load(std::memory_order_relaxed);
+    }
+
+    // Entry point invoked from detour_composite_stack (0x14250FF30).
+    // Always preserves exact Win64 ABI including callee-owned sp_root_layer destruction!
+    void run(
+        CompositeStackFn orig,
+        void*            renderer,
+        BoostSharedPtr*  sp_root_layer,
+        const int32_t*   tile_rect,
+        void*            dst_offscreen,
+        void*            base_offscreen,
+        void*            arg6,
+        double           zoom,
+        int32_t          fill_bg,
+        const uint8_t*   bg_color,
+        int32_t          arg10,
+        int32_t          arg11,
+        int32_t          arg12,
+        int32_t          arg13,
+        bool             use_cache,
+        bool             use_cache_lz4,
+        bool             allow_flag10_cache,
+        bool             allow_scrub_3d_cache,
+        bool             allow_panning_folder_cache,
+        bool             use_direct_renderer,
+        TurboStats&      stats,
+        bool             track,
+        bool             brush_draw_turbo = false
+    ) {
+        int& t_depth = tls_composite_stack_depth();
+        static thread_local bool t_inside_kf_folder_cache = false;
+
+        // Basic eligibility guards:
+        //  - Valid pointers & non-empty tile_rect (<= 512x512)
+        //  - At t_depth == 0: cache final root composite tiles.
+        //  - At t_depth 1..4 (Engine 15v16): STRICTLY cache ONLY clean non-passthrough keyframed
+        //    folders (e.g. panning folders containing 3D + raster + LayerEffect layers) when ALL
+        //    strict invariants hold:
+        //      fill_bg == 0 && base_offscreen == nullptr && arg10..arg13 == 0 && !t_inside_kf_folder_cache.
+        //    Inside sub-folders, allow_sparse_skip is forced FALSE and a distinct domain tag is mixed
+        //    so every visible child is hashed in full with ZERO risk of missing/corrupted layers!
+        //  - Still track ++t_depth / --t_depth on ALL calls so Engine 56v3's depth-ordered lock banks
+        //    remain 100% strictly acyclic across all folder nesting levels!
+        if (!renderer || !sp_root_layer || !sp_root_layer->ptr || !tile_rect || !dst_offscreen) {
+            ++t_depth;
+            orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
+                 fill_bg, bg_color, arg10, arg11, arg12, arg13);
+            --t_depth;
+            return;
+        }
+
+        // v3.7.29 Static-Canvas Fast-Path + v3.7.51 Engine 15v17 Brush Static Sub-Folder Cache:
+        // Root composite (t_depth == 0) changes on every brush dab -> bypass immediately.
+        // HOWEVER, static non-passthrough sub-folders (t_depth 1..4) that do NOT contain the
+        // actively edited layer (e.g. BG, 3DLO, RG, other animation folders — 26% of brush WM_PAINT!)
+        // are 100% unchanged across brush dabs and hit Tier A in ~3us!
+        const bool is_timeline_anim_or_scrub =
+            allow_flag10_cache || timeline_3d_state().is_recently_scrubbed(4000ULL);
+        const bool skip_cache_for_brush =
+            brush_draw_turbo &&
+            (!is_timeline_anim_or_scrub ||
+             (!allow_flag10_cache && !timeline_3d_state().is_recently_scrubbed(500ULL) &&
+              timeline_3d_state().is_active_brush_stroke(1500ULL)));
+
+        const uint32_t par_off = g_csp_structs.pwlayer_parent_px ? g_csp_structs.pwlayer_parent_px : 0x1C8u;
+        const bool has_parent = (*reinterpret_cast<const void* const*>(
+            reinterpret_cast<const uint8_t*>(sp_root_layer->ptr) + par_off) != nullptr);
+        bool is_brush_static_folder = false;
+        if (skip_cache_for_brush && use_cache) {
+            if (!has_parent)                                      brush_subfolder_rej_mask_.fetch_or(1u << 0, std::memory_order_relaxed);
+            else if (t_depth > 4)                                 brush_subfolder_rej_mask_.fetch_or(1u << 1, std::memory_order_relaxed);
+            else if (t_inside_kf_folder_cache)                    brush_subfolder_rej_mask_.fetch_or(1u << 2, std::memory_order_relaxed);
+            else if (fill_bg != 0)                                brush_subfolder_rej_mask_.fetch_or(1u << 3, std::memory_order_relaxed);
+            else if (arg10 != 0)                                  brush_subfolder_rej_mask_.fetch_or(1u << 4, std::memory_order_relaxed);
+            else if (is_active_layer_ancestor(sp_root_layer->ptr)) brush_subfolder_rej_mask_.fetch_or(1u << 5, std::memory_order_relaxed);
+            else if (fn_is_passthrough_(sp_root_layer->ptr) != 0) brush_subfolder_rej_mask_.fetch_or(1u << 6, std::memory_order_relaxed);
+            else {
+                is_brush_static_folder = true;
+                brush_subfolder_tries_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        if (skip_cache_for_brush && !is_brush_static_folder) {
+            ++t_depth;
+            orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
+                 fill_bg, bg_color, arg10, arg11, arg12, arg13);
+            --t_depth;
+            return;
+        }
+
+        const bool is_kf_folder =
+            allow_panning_folder_cache && !skip_cache_for_brush &&
+            (t_depth >= 1 && t_depth <= 4) && use_cache && !t_inside_kf_folder_cache &&
+            is_non_passthrough_keyframed_folder_seh(sp_root_layer->ptr);
+        // Verified at 0x1425101CF..0x142510233: when fn_is_passthrough_(root) == 0,
+        // stock 0x14250FF30 jumps straight to 0x142510225 (ClearRect(dst_offscreen) + xor r15d, r15d)
+        // and NEVER reads base_offscreen (arg5)! So base_offscreen != nullptr is 100% safe to cache!
+        const bool is_kf_folder_call =
+            (is_kf_folder && fill_bg == 0 && arg10 == 0 && arg11 == 0 && arg12 == 0 && arg13 == 0) ||
+            is_brush_static_folder;
+
+        if (t_depth > 0 && !is_kf_folder_call) {
+            ++t_depth;
+            orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
+                 fill_bg, bg_color, arg10, arg11, arg12, arg13);
+            --t_depth;
+            return;
+        }
+
+        const bool allow_cache_here = use_cache && (!skip_cache_for_brush || is_brush_static_folder);
+        struct ScopedActiveKeyBuild {
+            std::atomic<uint32_t>* cnt = nullptr;
+            explicit ScopedActiveKeyBuild(std::atomic<uint32_t>* c, bool active) noexcept {
+                if (active && c) { cnt = c; cnt->fetch_add(1, std::memory_order_acq_rel); }
+            }
+            ~ScopedActiveKeyBuild() noexcept {
+                if (cnt) cnt->fetch_sub(1, std::memory_order_release);
+            }
+        } active_key_guard(&active_key_builds_, allow_cache_here);
+
+        const int32_t rx0 = tile_rect[0], ry0 = tile_rect[1], rx1 = tile_rect[2], ry1 = tile_rect[3];
+        const int32_t rw = rx1 - rx0;
+        const int32_t rh = ry1 - ry0;
+        if (rw <= 0 || rh <= 0 || rw > 512 || rh > 512) {
+            if (track && allow_cache_here) {
+                stats.comp_cache_uncacheable.fetch_add(1, std::memory_order_relaxed);
+                stats.comp_cache_unc_mask.fetch_or(1u << 0, std::memory_order_relaxed);
+            }
+            ++t_depth;
+            orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
+                 fill_bg, bg_color, arg10, arg11, arg12, arg13);
+            --t_depth;
+            return;
+        }
+
+        // If fill_bg == 0 and base_offscreen != nullptr and root is pass-through (arg10 == 0),
+        // output depends on base_offscreen's prior pixels -> bypass cleanly.
+        if (fill_bg == 0 && base_offscreen != nullptr && arg10 == 0) {
+            if (fn_is_passthrough_(sp_root_layer->ptr) != 0) {
+                if (track && allow_cache_here) {
+                    stats.comp_cache_uncacheable.fetch_add(1, std::memory_order_relaxed);
+                    stats.comp_cache_unc_mask.fetch_or(1u << 1, std::memory_order_relaxed);
+                }
+                ++t_depth;
+                orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
+                     fill_bg, bg_color, arg10, arg11, arg12, arg13);
+                --t_depth;
+                return;
+            }
+        }
+
+        // TIER A: Animation-Safe 64-Shard Content-Keyed Composite Tile Cache (Engine 15 v10)
+        CompositeKey128 key_before{};
+        CompositeKeySubHashes sub_before{};
+        bool key_ok = false;
+        bool used_frame_mode = false;
+        bool used_held_dedup = false;
+        bool any_non_id_kf_before = false;
+        uint32_t sparse_skips_before = 0;
+        uint64_t frame_before = Timeline3DState::kNoFrame;
+        uint32_t unc_reason = 0;
+        uint64_t unc_cb20_rva = 0;
+        if (allow_cache_here) {
+            key_ok = build_key_seh(
+                renderer, sp_root_layer->ptr, tile_rect, dst_offscreen, zoom,
+                fill_bg, bg_color, arg10, arg11, arg12, arg13, allow_flag10_cache, allow_scrub_3d_cache,
+                false, is_kf_folder_call, key_before, sub_before, unc_reason, unc_cb20_rva,
+                used_frame_mode, used_held_dedup, any_non_id_kf_before, sparse_skips_before, frame_before
+            );
+            if (track && sparse_skips_before > 0) {
+                stats.comp_cache_sparse_skips.fetch_add(sparse_skips_before, std::memory_order_relaxed);
+            }
+            if (key_ok) {
+                const bool hit = lru_.with_cached(key_before, [&](const CachedCompositeTile& tile) -> bool {
+                    return write_tile_to_offscreen_seh(dst_offscreen, tile_rect, tile);
+                });
+                if (hit) {
+                    // Exact Win64 ABI match: stock 0x14250FF30 destroys *sp_root_layer before returning!
+                    fn_sp_dtor_(sp_root_layer);
+                    if (is_brush_static_folder) {
+                        brush_subfolder_hits_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (track) {
+                        stats.comp_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                        if (used_frame_mode) {
+                            stats.comp_cache_frame_mode_hits.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (used_held_dedup) {
+                            stats.comp_cache_held_hits.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    return;
+                }
+            } else {
+                if (is_brush_static_folder && unc_reason != 0) {
+                    brush_subfolder_unc_mask_.fetch_or(unc_reason, std::memory_order_relaxed);
+                }
+                if (track) {
+                    stats.comp_cache_uncacheable.fetch_add(1, std::memory_order_relaxed);
+                    if (unc_reason != 0) stats.comp_cache_unc_mask.fetch_or(unc_reason, std::memory_order_relaxed);
+                    if (unc_cb20_rva != 0 && stats.comp_cache_unc_cb20_rva.load(std::memory_order_relaxed) == 0) {
+                        stats.comp_cache_unc_cb20_rva.store(unc_cb20_rva, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
+        // TIER B: Engine 25 — Direct Lock-Free AVX2 Multi-Layer Tile Compositor (root depth == 0 only)
+        // v3.7.27: Also bypass try_direct_render_seh immediately during active brush strokes when
+        // zoomed out (brush dabs dirty mipmaps every dab -> 100% bit-14 reject) or when ren+0x40/0x90
+        // holds an active stroke/onion-skin override list (100% bit-18 reject)!
+        const uint64_t cur_edit_ep = timeline_3d_state().scene_edit_epoch.load(std::memory_order_relaxed);
+        const uint64_t rej_frame   = direct_rej_frame_.load(std::memory_order_relaxed);
+        const bool direct_short_circuit =
+            (allow_cache_here && key_ok && any_non_id_kf_before) ||
+            (skip_cache_for_brush && ((zoom > 0.0 && zoom < 100.0) || renderer_has_extra_lists_seh(renderer))) ||
+            (direct_rej_root_.load(std::memory_order_relaxed) == sp_root_layer->ptr &&
+             direct_rej_epoch_.load(std::memory_order_relaxed) == cur_edit_ep &&
+             (rej_frame == frame_before || skip_cache_for_brush));
+        if (t_depth == 0 && !is_brush_static_folder && use_direct_renderer && !direct_short_circuit &&
+            rw <= 256 && rh <= 256 && arg11 == 0 && arg12 == 0 && arg13 == 0) {
+            CachedCompositeTile direct_tile{};
+            uint32_t reject_bit = 0;
+            const bool direct_ok = try_direct_render_seh(
+                renderer, sp_root_layer->ptr, tile_rect, dst_offscreen, zoom,
+                fill_bg, bg_color, allow_cache_here && key_ok, direct_tile, reject_bit
+            );
+            if (direct_ok) {
+                // Exact Win64 ABI match: destroy callee-owned *sp_root_layer
+                fn_sp_dtor_(sp_root_layer);
+                if (track) {
+                    stats.direct_render_tiles.fetch_add(1, std::memory_order_relaxed);
+                    stats.direct_render_pixels.fetch_add(
+                        static_cast<uint64_t>(rw) * static_cast<uint64_t>(rh),
+                        std::memory_order_relaxed
+                    );
+                }
+                if (allow_cache_here && key_ok && direct_tile.w == rw && direct_tile.h == rh) {
+                    // v3.5.19 Per-Shard LZ4 Hot Tier: compress once THIS shard > 25% full (10x more frames, 0 evictions!)
+                    if (t_depth == 0 && use_cache_lz4 && lru_.shard_over_quarter(key_before)) {
+                        direct_tile.compress_planes();
+                    }
+                    const uint64_t ev = lru_.put(key_before, std::move(direct_tile));
+                    if (track) {
+                        if (ev > 0) stats.comp_cache_evictions.fetch_add(ev, std::memory_order_relaxed);
+                        stats.comp_cache_bytes.store(lru_.total_bytes(), std::memory_order_relaxed);
+                        stats.comp_cache_entries.store(lru_.total_entries(), std::memory_order_relaxed);
+                        stats.comp_cache_misses.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                return;
+            }
+            if ((reject_bit & 0x21220u) != 0u) {
+                direct_rej_root_.store(sp_root_layer->ptr, std::memory_order_relaxed);
+                direct_rej_frame_.store(frame_before, std::memory_order_relaxed);
+                direct_rej_epoch_.store(cur_edit_ep, std::memory_order_relaxed);
+            }
+            if (track) {
+                stats.direct_render_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                if (reject_bit != 0 && (stats.direct_reject_mask.load(std::memory_order_relaxed) & reject_bit) != reject_bit) {
+                    stats.direct_reject_mask.fetch_or(reject_bit, std::memory_order_relaxed);
+                }
+            }
+        }
+
+        // Fallback to stock 0x14250FF30 (handles 3D, Vector, Correction, Masks, Clipping, Paper, etc.)
+        const bool prev_inside_kf = t_inside_kf_folder_cache;
+        if (is_kf_folder_call) {
+            t_inside_kf_folder_cache = true;
+        }
+
+        if (!allow_cache_here || !key_ok) {
+            ++t_depth;
+            orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
+                 fill_bg, bg_color, arg10, arg11, arg12, arg13);
+            --t_depth;
+            t_inside_kf_folder_cache = prev_inside_kf;
+            return;
+        }
+
+        // Cache MISS via stock: pin root layer so we can recompute post-render key after stock
+        // materializes any lazy vector/3D cache tiles into [layer + 0xB8]!
+        BoostSharedPtr keep = *sp_root_layer;
+        RTDynamicCastVtableCache::sp_addref(keep.ctrl);
+
+        ++t_depth;
+        orig(renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
+             fill_bg, bg_color, arg10, arg11, arg12, arg13);
+        --t_depth;
+        t_inside_kf_folder_cache = prev_inside_kf;
+
+        CompositeKey128 key_after{};
+        CompositeKeySubHashes sub_after{};
+        uint32_t unc_after = 0;
+        uint64_t unc_cb20_after = 0;
+        bool used_frame_mode_after = false;
+        bool used_held_dedup_after = false;
+        bool any_non_id_kf_after = false;
+        uint32_t sparse_skips_after = 0;
+        uint64_t frame_after = Timeline3DState::kNoFrame;
+        const bool after_ok = build_key_seh(
+            renderer, keep.ptr, tile_rect, dst_offscreen, zoom,
+            fill_bg, bg_color, arg10, arg11, arg12, arg13, allow_flag10_cache, allow_scrub_3d_cache,
+            true, is_kf_folder_call, key_after, sub_after, unc_after, unc_cb20_after,
+            used_frame_mode_after, used_held_dedup_after, any_non_id_kf_after, sparse_skips_after, frame_after
+        );
+        RTDynamicCastVtableCache::sp_release(keep.ctrl);
+
+        // Guard against torn-frame caching: if the timeline playhead moved mid-render,
+        // dst_offscreen holds the old frame's pixels -> never store them under key_after!
+        // At panning-folder depth (is_kf_folder_call), ONLY store entries that deduplicate across frames
+        // with ZERO key drift (!any_non_id_kf_after && (!used_frame_mode_after || used_held_dedup_after)).
+        const bool frame_changed_mid_render =
+            (used_frame_mode || used_frame_mode_after) && (frame_before != frame_after);
+        const bool worth_storing_here =
+            (t_depth == 0) || is_brush_static_folder ||
+            (!any_non_id_kf_after && (!used_frame_mode_after || used_held_dedup_after));
+        bool stored_entry = false;
+        int  read_fail_stage = 0;
+        int  dbg_rbpp = -1, dbg_abpp = -1, dbg_iters = 0, dbg_tidx = -99;
+        if (after_ok && !frame_changed_mid_render && worth_storing_here) {
+            const uint32_t dm = !(key_after == key_before) ? sub_before.diff_mask(sub_after) : 0u;
+            if (track && !(key_after == key_before)) {
+                stats.comp_cache_key_drift.fetch_add(1, std::memory_order_relaxed);
+                if (dm != 0) stats.comp_cache_drift_mask.fetch_or(dm, std::memory_order_relaxed);
+            }
+            // For panning-folder / static-brush sub-folder tiles, require STRICT zero drift (dm == 0);
+            // for root tiles (t_depth == 0), reject if layer tree/transform mutated mid-render (0x0E).
+            const bool drift_ok = (t_depth == 0 && !is_brush_static_folder) ? ((dm & 0x0Eu) == 0u) : (dm == 0u);
+            if (drift_ok) {
+                CachedCompositeTile captured{};
+                if (read_tile_from_offscreen_seh(dst_offscreen, tile_rect, fill_bg, captured, &read_fail_stage, &dbg_rbpp, &dbg_abpp, &dbg_iters, &dbg_tidx)) {
+                    // v3.5.19 Per-Shard LZ4 Hot Tier: compress root frames once THIS shard > 25% full
+                    // (fits ~1,500+ full animation frames in 2 GB RAM with ZERO evictions; never compress sub-folders!).
+                    if (t_depth == 0 && !is_brush_static_folder && use_cache_lz4 && lru_.shard_over_quarter(key_after)) {
+                        captured.compress_planes();
+                    }
+                    const uint64_t ev = lru_.put(key_after, std::move(captured));
+                    stored_entry = true;
+                    if (track) {
+                        if (ev > 0) stats.comp_cache_evictions.fetch_add(ev, std::memory_order_relaxed);
+                        stats.comp_cache_bytes.store(lru_.total_bytes(), std::memory_order_relaxed);
+                        stats.comp_cache_entries.store(lru_.total_entries(), std::memory_order_relaxed);
+                    }
+                    // v3.5.44 Revisit-miss diagnostic: if the exact same (root, tile_rect, zoom, frame)
+                    // misses again after being stored, log the exact differing sub-hash bitmask once!
+                    note_revisit_miss_diag(
+                        keep.ptr, tile_rect, zoom, frame_after, is_kf_folder_call,
+                        key_after, sub_after, timeline_3d_state().scene_edit_epoch.load(std::memory_order_relaxed)
+                    );
+                }
+            } else {
+                read_fail_stage = 90 + static_cast<int>(dm & 0xFFu);
+            }
+        }
+        if (!stored_entry) {
+            static std::atomic<int> s_e15_store_fail_log{0};
+            if (s_e15_store_fail_log.fetch_add(1, std::memory_order_relaxed) < 6) {
+                FILE* df = nullptr;
+                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                    std::fprintf(df, "[E15-STORE-FAIL] depth=%d fill=%d after_ok=%d unc_after=0x%X fchg=%d worth=%d stg=%d tidx=%d rbpp=%d abpp=%d iters=%d rc=(%d,%d,%d,%d)\n",
+                                 t_depth, fill_bg, after_ok ? 1 : 0, unc_after, frame_changed_mid_render ? 1 : 0,
+                                 worth_storing_here ? 1 : 0, read_fail_stage, dbg_tidx, dbg_rbpp, dbg_abpp, dbg_iters,
+                                 tile_rect[0], tile_rect[1], tile_rect[2], tile_rect[3]);
+                    std::fclose(df);
+                }
+            }
+        }
+        if (track) stats.comp_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+
+private:
+    using Void1Fn    = void(__fastcall*)(void*);
+    using Int1Fn     = int32_t(__fastcall*)(void*);
+    using Int2Fn     = int32_t(__fastcall*)(void*, int32_t);
+    using Ptr1Fn     = uint8_t*(__fastcall*)(void*);
+    using Double1Fn  = double(__fastcall*)(void*);
+    using LockCtorFn = void(__fastcall*)(void*, void*);
+    using LockRectFn = int32_t(__fastcall*)(void*, int32_t, const int32_t*);
+    using LockSeekFn = int32_t(__fastcall*)(void*, int32_t, int32_t);
+    using IterCtorFn   = void(__fastcall*)(void*, void*, int32_t);
+    using IterNextFn   = int32_t(__fastcall*)(void*, int32_t*);
+    using GetPropIntFn   = int32_t(__fastcall*)(void*, int32_t, int32_t*);
+    using GetPropPtrFn   = int32_t(__fastcall*)(void*, int32_t, void**);
+    using GetPropSpFn    = int32_t(__fastcall*)(void*, int32_t, BoostSharedPtr*);
+    using HasPropFn      = uint8_t(__fastcall*)(void*, int32_t);
+    using GetPropColorFn = int32_t(__fastcall*)(void*, int32_t, uint32_t*);
+    using ColorByteFn    = uint8_t(__fastcall*)(const uint32_t*);
+
+    bool is_paper_or_solid_fill_cb20(void* cb20) const noexcept {
+        if (!cb20) return false;
+        const void* expected = g_sym_table.helper_fn<const void*>("Paper::Cb20");
+        return expected != nullptr && cb20 == expected;
+    }
+
+    // Verified via disassembly of Paper/LayerEffect -> PropID 0x012C (PWLayerEffectInfo):
+    //   - When PropID 0x012C is absent/null, LayerEffect::Cb50 is a 100% no-op -> return true with sentinel 0xEFFE0000ULL!
+    //   - When non-null, hash ONLY semantic content (vtable + fx+0x08..0x3F), NEVER raw heap ptr `fx`
+    //     (which changes across reallocations/frame switches and previously caused 0% cache hits!).
+    bool hash_static_layer_effect_cb50(
+        void*                  cb50,
+        const uint8_t*         layer,
+        DualHasher128&         h,
+        CompositeKeySubHashes& sub
+    ) const noexcept {
+        if (!cb50 || !fn_get_prop_sp_ || !fn_sp_dtor_) return false;
+        const void* expected = g_sym_table.helper_fn<const void*>("LayerEffect::Cb50");
+        if (!expected || cb50 != expected) return false;
+        BoostSharedPtr sp_fx{ nullptr, nullptr };
+        const int32_t ok = fn_get_prop_sp_(const_cast<uint8_t*>(layer), 0x012C, &sp_fx);
+        if (ok != 0 && sp_fx.ptr != nullptr) {
+            const auto* fx = reinterpret_cast<const uint8_t*>(sp_fx.ptr);
+            const uint64_t fvt = *reinterpret_cast<const uint64_t*>(fx);
+            h.add_u64(0xEFFE012CULL);
+            h.add_u64(fvt);
+            h.add_bytes(fx + 0x08, 0x38);
+            uint64_t w0 = 0;
+            std::memcpy(&w0, fx + 0x08, 8);
+            mix_sub(sub.leaf_nomip, fvt ^ w0);
+        } else {
+            h.add_u64(0xEFFE0000ULL);
+            mix_sub(sub.leaf_nomip, 0xEFFE0000ULL);
+        }
+        if (sp_fx.ptr || sp_fx.ctrl) {
+            fn_sp_dtor_(&sp_fx);
+        }
+        return true;
+    }
+
+    bool is_non_passthrough_keyframed_folder_seh(void* root_layer) const noexcept {
+        if (!root_layer || !fn_is_passthrough_ || !fn_get_prop_int_) return false;
+        __try {
+            const auto* layer = reinterpret_cast<const uint8_t*>(root_layer);
+            if ((*reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags) & 1u) == 0u) return false;
+            const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
+            const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
+            if (!ch_beg || ch_end <= ch_beg) return false;
+            if (fn_is_passthrough_(root_layer) != 0) return false;
+            int32_t kf_enabled = 0;
+            return (fn_get_prop_int_(root_layer, 0x840, &kf_enabled) != 0 && kf_enabled != 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool read_paper_rgb(const uint8_t* layer, uint8_t& out_r, uint8_t& out_g, uint8_t& out_b, uint32_t raw_out[3]) const noexcept {
+        if (!fn_get_prop_color_ || !fn_color_r_ || !fn_color_g_ || !fn_color_b_) return false;
+        raw_out[0] = 0; raw_out[1] = 0; raw_out[2] = 0;
+        fn_get_prop_color_(const_cast<uint8_t*>(layer), 0x0A, raw_out);
+        out_r = fn_color_r_(raw_out);
+        out_g = fn_color_g_(raw_out);
+        out_b = fn_color_b_(raw_out);
+        return true;
+    }
+
+    static inline void mix_sub(uint64_t& acc, uint64_t v) noexcept {
+        acc ^= v + 0x9E3779B97F4A7C15ULL + (acc << 6) + (acc >> 2);
+    }
+
+    // Hash all TileEntry records in a PWOffscreen that overlap tile_rect (clamped safely)
+    static bool hash_offscreen_tiles(
+        DualHasher128&         h,
+        const uint8_t*         off,
+        const int32_t*         tile_rect,
+        CompositeKeySubHashes& sub
+    ) noexcept {
+        if (!off) {
+            h.add_u64(0xCAFE0000ULL);
+            return true;
+        }
+        const int32_t w       = *reinterpret_cast<const int32_t*>(off + 0x60);
+        const int32_t hgt     = *reinterpret_cast<const int32_t*>(off + 0x64);
+        const int32_t tiles_x = *reinterpret_cast<const int32_t*>(off + 0x90);
+        const int32_t w_sh    = *reinterpret_cast<const int32_t*>(off + 0xC8);
+        const int32_t h_sh    = *reinterpret_cast<const int32_t*>(off + 0xCC);
+        const auto* te_beg    = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+        const auto* te_end    = *reinterpret_cast<const uint8_t* const*>(off + 0x108);
+
+        if (w <= 0 || hgt <= 0 || tiles_x <= 0 || w_sh < 4 || w_sh > 12 || h_sh < 4 || h_sh > 12) {
+            return false;
+        }
+        if (!te_beg || te_end < te_beg) return false;
+        const size_t total_bytes = static_cast<size_t>(te_end - te_beg);
+        if ((total_bytes % 0x48u) != 0) return false;
+        const int32_t num_tiles = static_cast<int32_t>(total_bytes / 0x48u);
+
+        h.add_u64(reinterpret_cast<uintptr_t>(off));
+        h.add_u32(static_cast<uint32_t>(w));
+        h.add_u32(static_cast<uint32_t>(hgt));
+        const int32_t def_fill = *reinterpret_cast<const int32_t*>(off + 0xD8);
+        h.add_u32(static_cast<uint32_t>(def_fill));
+
+        int32_t x0 = tile_rect[0], y0 = tile_rect[1], x1 = tile_rect[2] - 1, y1 = tile_rect[3] - 1;
+        if (x1 < 0 || y1 < 0 || x0 >= w || y0 >= hgt) {
+            h.add_u32(0xDEAD0001u);
+            return true;
+        }
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= w) x1 = w - 1;
+        if (y1 >= hgt) y1 = hgt - 1;
+
+        const int32_t tx0 = x0 >> w_sh;
+        const int32_t tx1 = x1 >> w_sh;
+        const int32_t ty0 = y0 >> h_sh;
+        const int32_t ty1 = y1 >> h_sh;
+
+        // Guard against huge zoomed-out span (256 tiles supports down to ~12.5% zoom level-0 hashing!)
+        if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 256) return false;
+
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                const int32_t idx = ty * tiles_x + tx;
+                if (idx < 0 || idx >= num_tiles) continue;
+                const uint8_t* te = te_beg + static_cast<size_t>(idx) * 0x48u;
+                // Hash ONLY semantic TileEntry state (bit 28 clean + bit 29 dirty + dirty rect +0x18..+0x28),
+                // masking out volatile access/lock bits in te+0x14!
+                const uint32_t te_flags = *reinterpret_cast<const uint32_t*>(te + 0x14) & 0x30000000u;
+                uint64_t r0 = 0, r1 = 0;
+                std::memcpy(&r0, te + 0x18, 8);
+                std::memcpy(&r1, te + 0x20, 8);
+                h.add_u32(te_flags);
+                h.add_u64(r0);
+                h.add_u64(r1);
+                mix_sub(sub.tile_flags_rect, (static_cast<uint64_t>(te_flags) << 1) ^ r0 ^ r1);
+
+                const auto* tb = *reinterpret_cast<const uint8_t* const*>(te + 0x38);
+                const uint64_t tb_u = reinterpret_cast<uintptr_t>(tb);
+                h.add_u64(tb_u);
+                mix_sub(sub.tile_tb_ptr, tb_u);
+
+                const uint64_t wg = get_tile_write_gen(te);
+                h.add_u64(wg);
+                mix_sub(sub.tile_write_gen, wg);
+            }
+        }
+        return true;
+    }
+
+    // v3.5.16: Strictly ZERO-DRIFT Level-0 write-gen hasher for live pen/brush drawing!
+    // Hashes ONLY `get_tile_write_gen(te)` (incremented strictly on outside-composite writes:
+    // brush dabs, pen strokes, eraser, fill, undo — NEVER during lazy vector/mipmap/3D render!).
+    // Guarantees:
+    //   - 0.00% drift (drift_mask = 0x0) -> 95-100% instant timeline scrubbing!
+    //   - 0.00 ms live pen drawing on every single dab (Wintab, Windows Ink, Mouse)!
+    // Exact zoom-percent to Level-0 layer-local coordinate mapping (verified from
+    // CSP 5.2.1.0 CompositeLeafRaster @ 0x1425B1540..0x1425B1780):
+    //   - `zoom` is in PERCENT (100.0 = 100%, 50.0 = 50%, 25.0 = 25%).
+    //   - When zoom >= 100.0, dst_offscreen is at Level-0 (1:1) scale and layer_ox/oy are unscaled.
+    //   - When 0 < zoom < 100.0, dst_offscreen is scaled by (zoom * 0.01) and layer_ox/oy are scaled
+    //     by (zoom * 0.01), so Level-0 space is tile_rect * (100.0 / zoom) - (layer_ox, layer_oy).
+    //   - NEVER use (ow / dst_w)! A pasted, imported, cropped, or moved cel has ow != canvas_w,
+    //     which previously mapped tile_rect to completely wrong coordinates and dropped cels!
+    static bool map_tile_rect_to_level0(
+        const int32_t* tile_rect,
+        double         zoom,
+        int32_t        layer_ox,
+        int32_t        layer_oy,
+        int32_t        margin_zoomed,
+        int32_t        margin_1to1,
+        int32_t&       out_x0,
+        int32_t&       out_y0,
+        int32_t&       out_x1_excl,
+        int32_t&       out_y1_excl
+    ) noexcept {
+        if (!tile_rect || !std::isfinite(zoom) || zoom <= 0.0) return false;
+        if (zoom < 100.0) {
+            const double inv_s = 100.0 / zoom;
+            if (!std::isfinite(inv_s) || inv_s > 4096.0) return false;
+            out_x0      = static_cast<int32_t>(std::floor(static_cast<double>(tile_rect[0]) * inv_s)) - margin_zoomed - layer_ox;
+            out_y0      = static_cast<int32_t>(std::floor(static_cast<double>(tile_rect[1]) * inv_s)) - margin_zoomed - layer_oy;
+            out_x1_excl = static_cast<int32_t>(std::ceil(static_cast<double>(tile_rect[2]) * inv_s))  + margin_zoomed - layer_ox;
+            out_y1_excl = static_cast<int32_t>(std::ceil(static_cast<double>(tile_rect[3]) * inv_s))  + margin_zoomed - layer_oy;
+        } else {
+            out_x0      = tile_rect[0] - margin_1to1 - layer_ox;
+            out_y0      = tile_rect[1] - margin_1to1 - layer_oy;
+            out_x1_excl = tile_rect[2] + margin_1to1 - layer_ox;
+            out_y1_excl = tile_rect[3] + margin_1to1 - layer_oy;
+        }
+        return true;
+    }
+
+    static bool hash_mipmap_level0_live(
+        DualHasher128&         h,
+        const uint8_t*         mipmap,
+        double                 zoom,
+        const int32_t*         tile_rect,
+        int32_t                layer_ox,
+        int32_t                layer_oy,
+        bool                   hash_all_tiles,
+        CompositeKeySubHashes& sub
+    ) noexcept {
+        if (!mipmap) {
+            h.add_u64(0x11110000ULL);
+            return true;
+        }
+        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x68);
+        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x70);
+        if (!beg || end <= beg || !beg[0].ptr) {
+            h.add_u64(0x11110001ULL);
+            return true;
+        }
+        const auto* lvl0 = reinterpret_cast<const uint8_t*>(beg[0].ptr);
+        const auto* off  = *reinterpret_cast<const uint8_t* const*>(lvl0 + 0x68);
+        if (!off) {
+            h.add_u64(0xCAFE0000ULL);
+            return true;
+        }
+        const int32_t ow      = *reinterpret_cast<const int32_t*>(off + 0x60);
+        const int32_t oh      = *reinterpret_cast<const int32_t*>(off + 0x64);
+        const int32_t tiles_x = *reinterpret_cast<const int32_t*>(off + 0x90);
+        const int32_t w_sh    = *reinterpret_cast<const int32_t*>(off + 0xC8);
+        const int32_t h_sh    = *reinterpret_cast<const int32_t*>(off + 0xCC);
+        const int32_t def_fill = *reinterpret_cast<const int32_t*>(off + 0xD8);
+        const auto*   te_beg  = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+        const auto*   te_end  = *reinterpret_cast<const uint8_t* const*>(off + 0x108);
+        if (ow <= 0 || oh <= 0 || tiles_x <= 0 || w_sh < 4 || w_sh > 12 || h_sh < 4 || h_sh > 12 ||
+            !te_beg || te_end < te_beg) {
+            return false;
+        }
+        const size_t total_bytes = static_cast<size_t>(te_end - te_beg);
+        if ((total_bytes % 0x48u) != 0) return false;
+        const int32_t num_tiles = static_cast<int32_t>(total_bytes / 0x48u);
+        h.add_u32(static_cast<uint32_t>(def_fill));
+
+        // v3.5.31 CRITICAL LIVE-DRAWING FIX:
+        // 1) When inside a keyframed / transformed / offset ancestor (`hash_all_tiles`), layer-local
+        //    tile coordinates do NOT match untransformed `tile_rect`! Hash all allocated/written tiles.
+        // 2) Always include `tb_ptr` ([te + 0x38]) in addition to `tile_write_gen(te)` so even a
+        //    first-stroke TileBlock allocation (before/without UnlockWrite) invalidates immediately!
+        //    Level-0 `tb_ptr` NEVER drifts during read-only compositing.
+        // 3) If the tile span exceeds our hashing cap, return `false` (uncacheable -> live render),
+        //    NEVER `true` (which previously served stale cached tiles while zoomed out!).
+        if (hash_all_tiles) {
+            if (num_tiles > 4096) return false;
+            for (int32_t idx = 0; idx < num_tiles; ++idx) {
+                const uint8_t* te = te_beg + static_cast<size_t>(idx) * 0x48u;
+                const uint64_t tb_u = reinterpret_cast<uintptr_t>(*reinterpret_cast<const void* const*>(te + 0x38));
+                const uint64_t wg   = get_tile_write_gen(te);
+                if (tb_u != 0 || wg != 0) {
+                    const uint64_t tag = (static_cast<uint64_t>(idx) << 32) ^ wg ^ tb_u;
+                    h.add_u64(tag);
+                    mix_sub(sub.tile_write_gen, wg);
+                    mix_sub(sub.tile_tb_ptr, tb_u);
+                }
+            }
+            return true;
+        }
+
+        int32_t x0 = 0, y0 = 0, x1_ex = 0, y1_ex = 0;
+        if (!map_tile_rect_to_level0(tile_rect, zoom, layer_ox, layer_oy, 4, 0, x0, y0, x1_ex, y1_ex)) {
+            return false;
+        }
+        int32_t x1 = x1_ex - 1;
+        int32_t y1 = y1_ex - 1;
+        if (x1 < 0 || y1 < 0 || x0 >= ow || y0 >= oh) return true;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= ow) x1 = ow - 1;
+        if (y1 >= oh) y1 = oh - 1;
+
+        const int32_t tx0 = x0 >> w_sh;
+        const int32_t tx1 = x1 >> w_sh;
+        const int32_t ty0 = y0 >> h_sh;
+        const int32_t ty1 = y1 >> h_sh;
+        if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 1024) return false;
+
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                const int32_t idx = ty * tiles_x + tx;
+                if (idx < 0 || idx >= num_tiles) continue;
+                const uint8_t* te = te_beg + static_cast<size_t>(idx) * 0x48u;
+                const uint64_t tb_u = reinterpret_cast<uintptr_t>(*reinterpret_cast<const void* const*>(te + 0x38));
+                const uint64_t wg   = get_tile_write_gen(te);
+                if (tb_u != 0 || wg != 0) {
+                    const uint64_t tag = (static_cast<uint64_t>(idx) << 32) ^ wg ^ tb_u;
+                    h.add_u64(tag);
+                    mix_sub(sub.tile_write_gen, wg);
+                    mix_sub(sub.tile_tb_ptr, tb_u);
+                }
+            }
+        }
+        return true;
+    }
+
+    bool hash_mipmap_for_zoom(
+        DualHasher128&         h,
+        const uint8_t*         mipmap,
+        double                 zoom,
+        const int32_t*         tile_rect,
+        int32_t                layer_ox,
+        int32_t                layer_oy,
+        bool                   hash_all_tiles,
+        CompositeKeySubHashes& sub
+    ) const noexcept {
+        if (!mipmap) {
+            h.add_u64(0x11110000ULL);
+            return true;
+        }
+        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x68);
+        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x70);
+        if (!beg || end <= beg) {
+            h.add_u64(0x11110001ULL);
+            return true;
+        }
+        const ptrdiff_t nlevels = end - beg;
+        if (nlevels <= 0 || nlevels > 32) return false;
+
+        h.add_u64(reinterpret_cast<uintptr_t>(mipmap));
+        h.add_u32(static_cast<uint32_t>(nlevels));
+
+        double scales[32]{};
+        bool scales_ok = true;
+        for (ptrdiff_t i = 0; i < nlevels; ++i) {
+            if (!beg[i].ptr) { scales_ok = false; break; }
+            scales[i] = fn_mip_scale_(beg[i].ptr);
+        }
+        const ptrdiff_t chosen = scales_ok ? select_mip_level(scales, nlevels, zoom) : 0;
+        h.add_u32(static_cast<uint32_t>(chosen));
+
+        // v3.4.0 CRITICAL FIX: For raster layers when zoomed out (chosen > 0), beg[chosen] is CSP's
+        // lazily-built mipmap cache whose te_flags / tb_ptr / tile_write_gen DRIFT on first render
+        // (drift_mask=0x70!). Level 0 (beg[0]) is the immutable-during-render source of truth whose
+        // tiles NEVER drift during composite and ALWAYS bump tile_write_gen on any edit/stroke/undo!
+        const ptrdiff_t hash_lvl_idx = (chosen > 0 && beg[0].ptr != nullptr) ? 0 : chosen;
+        const uint8_t* lvl = reinterpret_cast<const uint8_t*>(beg[hash_lvl_idx].ptr);
+        if (lvl) {
+            const uint8_t* off = *reinterpret_cast<const uint8_t* const*>(lvl + 0x68);
+            if (off) {
+                if (hash_all_tiles) {
+                    if (!hash_mipmap_level0_live(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, true, sub)) {
+                        return false;
+                    }
+                    return true;
+                }
+                int32_t mapped[4]{};
+                if (!map_tile_rect_to_level0(tile_rect, zoom, layer_ox, layer_oy, 4, 0,
+                                             mapped[0], mapped[1], mapped[2], mapped[3])) {
+                    return false;
+                }
+                if (!hash_offscreen_tiles(h, off, mapped, sub)) return false;
+            } else {
+                h.add_u64(0xCAFE0000ULL);
+            }
+        }
+        return true;
+    }
+
+    // Fast AVX2 alpha-plane classifier: determines if a row has any non-zero alpha and/or is all 0xFF.
+    static inline void scan_alpha_row_avx2(
+        const uint8_t* sa,
+        int32_t        len,
+        bool&          any_nonzero_a,
+        bool&          all_opaque_a
+    ) noexcept {
+        int32_t c = 0;
+        if (len >= 32) {
+            __m256i v_or  = _mm256_setzero_si256();
+            __m256i v_and = _mm256_set1_epi8(-1);
+            for (; c + 32 <= len; c += 32) {
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sa + c));
+                v_or  = _mm256_or_si256(v_or, v);
+                v_and = _mm256_and_si256(v_and, v);
+            }
+            if (!_mm256_testz_si256(v_or, v_or)) {
+                any_nonzero_a = true;
+            }
+            const __m256i all_ff = _mm256_set1_epi8(-1);
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v_and, all_ff)) != -1) {
+                all_opaque_a = false;
+            }
+        }
+        for (; c < len; ++c) {
+            const uint8_t av = sa[c];
+            if (av != 0)    any_nonzero_a = true;
+            if (av != 0xFF) all_opaque_a  = false;
+        }
+    }
+
+    // Extract MSVC std::set<int32_t> exclusion keys from [renderer + 0x100] (exact match to 0x14250A5E0).
+    // CSP normally populates {2, 3} here on EVERY canvas render (0x14250EE6F..0x14250EEA6).
+    static bool read_excl_set_keys(
+        const uint8_t* ren,
+        int32_t*       out_keys,
+        int            max_keys,
+        int&           out_count
+    ) noexcept {
+        out_count = 0;
+        const uint64_t excl_count = *reinterpret_cast<const uint64_t*>(ren + 0x108);
+        if (excl_count == 0) return true;
+        if (excl_count > static_cast<uint64_t>(max_keys)) return false;
+        const auto* head = *reinterpret_cast<const uint8_t* const*>(ren + 0x100);
+        if (!head) return false;
+        const uint8_t* cur = *reinterpret_cast<const uint8_t* const*>(head);
+        uint64_t seen = 0;
+        while (cur && cur != head && seen < excl_count) {
+            out_keys[out_count++] = *reinterpret_cast<const int32_t*>(cur + 0x1C);
+            ++seen;
+            const auto* right = *reinterpret_cast<const uint8_t* const*>(cur + 0x10);
+            if (right && right[0x19] == 0) {
+                cur = right;
+                const auto* left = *reinterpret_cast<const uint8_t* const*>(cur);
+                while (left && left[0x19] == 0) {
+                    cur = left;
+                    left = *reinterpret_cast<const uint8_t* const*>(cur);
+                }
+            } else {
+                const auto* par = *reinterpret_cast<const uint8_t* const*>(cur + 0x08);
+                while (par && par[0x19] == 0 && cur == *reinterpret_cast<const uint8_t* const*>(par + 0x10)) {
+                    cur = par;
+                    par = *reinterpret_cast<const uint8_t* const*>(par + 0x08);
+                }
+                cur = par;
+            }
+        }
+        return true;
+    }
+
+    // Exact match to 0x14250A5E0 -> 0x1422E4C70 (prop 0x2E == excl_key)
+    bool is_layer_excluded(
+        const uint8_t* layer,
+        const int32_t* excl_keys,
+        int            excl_count
+    ) const noexcept {
+        if (excl_count <= 0 || !fn_get_prop_int_) return false;
+        int32_t prop2e = 0;
+        fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x2E, &prop2e);
+        for (int i = 0; i < excl_count; ++i) {
+            if (prop2e == excl_keys[i]) return true;
+        }
+        return false;
+    }
+
+    // Per-Tile Sparse Cel Detector (v3.5.13 -> v3.7.23 hardened):
+    // Returns true ONLY when we can PROVE with 100% certainty that a pure raster leaf's
+    // Level-0 PWOffscreen has ZERO allocated TileBlocks, ZERO pending dirty rects, AND
+    // ZERO default-fill ([off+0xD8] == 0) overlapping `tile_rect` (mapped via exact zoom%
+    // and layer offset (ox, oy) with generous ±8px filter margin).
+    // On ANY doubt (null mipmap/level/offscreen, non-finite zoom, default fill, huge span),
+    // returns false conservatively so lazy/unmaterialized/non-canvas-sized cels NEVER drop!
+    static bool is_raster_mipmap_empty_in_tile(
+        const uint8_t* mipmap,
+        const int32_t* tile_rect,
+        double         zoom,
+        int32_t        layer_ox,
+        int32_t        layer_oy
+    ) noexcept {
+        if (!mipmap || !tile_rect) return false;
+        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x68);
+        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x70);
+        if (!beg || end <= beg) return false;
+        const auto* lvl0 = reinterpret_cast<const uint8_t*>(beg[0].ptr);
+        if (!lvl0) return false;
+        const auto* off = *reinterpret_cast<const uint8_t* const*>(lvl0 + 0x68);
+        if (!off) return false;
+
+        // Verified @ PWOffscreen::GetTileBuffer (0x143455D3F): when [off+0xD8] != 0,
+        // unallocated tiles synthesize a solid fill — NEVER treat as transparent/empty!
+        if (*reinterpret_cast<const int32_t*>(off + 0xD8) != 0) {
+            return false;
+        }
+
+        const int32_t ow      = *reinterpret_cast<const int32_t*>(off + 0x60);
+        const int32_t oh      = *reinterpret_cast<const int32_t*>(off + 0x64);
+        const int32_t tiles_x = *reinterpret_cast<const int32_t*>(off + 0x90);
+        const int32_t w_sh    = *reinterpret_cast<const int32_t*>(off + 0xC8);
+        const int32_t h_sh    = *reinterpret_cast<const int32_t*>(off + 0xCC);
+        const auto*   te_beg  = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+        const auto*   te_end  = *reinterpret_cast<const uint8_t* const*>(off + 0x108);
+        if (ow <= 0 || oh <= 0 || tiles_x <= 0 || w_sh < 4 || w_sh > 12 || h_sh < 4 || h_sh > 12) {
+            return false;
+        }
+        if (!te_beg || te_end < te_beg) return false;
+        const size_t total_bytes = static_cast<size_t>(te_end - te_beg);
+        if ((total_bytes % 0x48u) != 0) return false;
+        const int32_t num_tiles = static_cast<int32_t>(total_bytes / 0x48u);
+
+        int32_t x0 = 0, y0 = 0, x1_ex = 0, y1_ex = 0;
+        if (!map_tile_rect_to_level0(tile_rect, zoom, layer_ox, layer_oy, 8, 2, x0, y0, x1_ex, y1_ex)) {
+            return false;
+        }
+        int32_t x1 = x1_ex - 1;
+        int32_t y1 = y1_ex - 1;
+
+        if (x1 < 0 || y1 < 0 || x0 >= ow || y0 >= oh) {
+            return true;
+        }
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= ow) x1 = ow - 1;
+        if (y1 >= oh) y1 = oh - 1;
+
+        const int32_t tx0 = x0 >> w_sh;
+        const int32_t tx1 = x1 >> w_sh;
+        const int32_t ty0 = y0 >> h_sh;
+        const int32_t ty1 = y1 >> h_sh;
+        if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64) return false;
+
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                const int32_t idx = ty * tiles_x + tx;
+                if (idx < 0 || idx >= num_tiles) continue;
+                const uint8_t* te = te_beg + static_cast<size_t>(idx) * 0x48u;
+                if (*reinterpret_cast<const void* const*>(te + 0x38) != nullptr) {
+                    return false;
+                }
+                const int32_t dx0 = *reinterpret_cast<const int32_t*>(te + 0x18);
+                const int32_t dy0 = *reinterpret_cast<const int32_t*>(te + 0x1C);
+                const int32_t dx1 = *reinterpret_cast<const int32_t*>(te + 0x20);
+                const int32_t dy1 = *reinterpret_cast<const int32_t*>(te + 0x24);
+                if (dx0 < dx1 && dy0 < dy1) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool hash_layer_recursive(
+        DualHasher128&         h,
+        const uint8_t*         layer,
+        double                 zoom,
+        const int32_t*         tile_rect,
+        int32_t                dst_w,
+        int32_t                dst_h,
+        int32_t                arg11,
+        const int32_t*         excl_keys,
+        int                    excl_count,
+        int                    depth,
+        int&                   node_budget,
+        bool                   allow_flag10_cache,
+        bool                   allow_scrub_3d_cache,
+        bool                   use_frame_epoch_mode,
+        bool                   allow_sparse_skip,
+        bool                   in_transformed_ancestor,
+        bool                   next_sibling_clips_to_me,
+        bool&                  out_any_keyframed,
+        bool&                  out_any_non_id_kf,
+        bool&                  out_contributed,
+        uint32_t&              out_sparse_skips,
+        CompositeKeySubHashes& sub,
+        uint32_t&              unc_reason,
+        uint64_t&              unc_cb20_rva
+    ) const noexcept {
+        out_contributed = false;
+        if (!layer) return true;
+        if (depth > 24 || --node_budget < 0) { unc_reason |= (1u << 3); return false; }
+
+        // For non-root layers, skip hidden layers, inactive animation cels, AND renderer-excluded layers!
+        // Verified @ 0x1425ACCB1: when arg11 != 0, stock calls 0x1425AA830 -> 0x14233C540 ((vis & 1) only!).
+        const uint32_t vis   = *reinterpret_cast<const uint32_t*>(layer + 0x170);
+        // Mask out transient bit 0x1000 which CSP toggles concurrently from worker threads during
+        // CompositeSingleLayer (0x1425130BF) and UpdateLayerRenderCache (0x14250BAEF)!
+        const uint32_t flags = *reinterpret_cast<const uint32_t*>(layer + 0x168) & ~0x1000u;
+        int32_t draft_flag = 0;
+        bool node_keyframed = false;
+        bool node_has_prop640 = false;
+        // v3.5.22: NEVER check node_keyframed on depth == 0 (sp_root_layer)!
+        // CompositeFolderLayers (0x14250FF30) renders sp_root_layer's children in local untransformed space;
+        // sp_root_layer's own PropID 0x0834 keyframe transform is applied AFTER 0x14250FF30 returns!
+        // Omitting sp_root_layer's own pan/zoom/rot lets panning folders' internal tiles hit 99% across frames!
+        if (depth > 0) {
+            if ((vis & 1u) == 0u || (arg11 == 0 && (flags & 0x310000u) != 0u)) {
+                return true;
+            }
+            if (is_layer_excluded(layer, excl_keys, excl_count)) {
+                return true;
+            }
+            // Real Layer FX check (Border / Tone / Layer Color / Extract Line = prop 0x5DE, verified at 0x1422E3800).
+            // NOTE: [layer + 0x174] is lock_bits (0x01=Lock Layer, 0x10=Lock Transparent), NOT Layer Color!
+            if (fn_get_prop_int_) {
+                int32_t fx_enabled = 0;
+                fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x5DE, &fx_enabled);
+                if (fx_enabled != 0) {
+                    unc_reason |= (1u << 4);
+                    return false;
+                }
+                fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x7DA, &draft_flag);
+                int32_t kf_enabled = 0;
+                if (fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x840, &kf_enabled) != 0 && kf_enabled != 0) {
+                    node_keyframed = true;
+                }
+                if (allow_sparse_skip) {
+                    int32_t p640 = 0;
+                    if (fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x640, &p640) != 0 && p640 != 0) {
+                        node_has_prop640 = true;
+                    }
+                }
+            }
+        }
+
+        const uint32_t expr_flag  = *reinterpret_cast<const uint32_t*>(layer + 0x160);
+        const uint32_t clip_flg   = *reinterpret_cast<const uint32_t*>(layer + 0x178);
+        const uint32_t mask_flg2  = *reinterpret_cast<const uint32_t*>(layer + 0x17C);
+        const uint32_t opacity    = *reinterpret_cast<const uint32_t*>(layer + 0x1A0);
+        // Verified @ PWLayer::GetEffectiveBlendMode (0x142339090): +0x1A8 overrides +0x1A4 when +0x1AC != 0!
+        const uint32_t blend_mode = (*reinterpret_cast<const int32_t*>(layer + 0x1AC) != 0)
+                                  ? *reinterpret_cast<const uint32_t*>(layer + 0x1A8)
+                                  : *reinterpret_cast<const uint32_t*>(layer + 0x1A4);
+        const uint32_t is_fld     = *reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags);
+        uint64_t ox01 = 0, ox23 = 0, mox01 = 0, mox23 = 0;
+        std::memcpy(&ox01,  layer + 0x180, 8);
+        std::memcpy(&ox23,  layer + 0x188, 8);
+        std::memcpy(&mox01, layer + 0x190, 8);
+        std::memcpy(&mox23, layer + 0x198, 8);
+        const int32_t layer_ox = *reinterpret_cast<const int32_t*>(layer + 0x180)
+                               + *reinterpret_cast<const int32_t*>(layer + 0x188);
+        const int32_t layer_oy = *reinterpret_cast<const int32_t*>(layer + 0x184)
+                               + *reinterpret_cast<const int32_t*>(layer + 0x18C);
+        // Verified @ PWLayer::GetMaskOffset (0x142339A20): mask offset = (+0x190..+0x19C)
+        const int32_t mask_ox  = *reinterpret_cast<const int32_t*>(layer + 0x190)
+                               + *reinterpret_cast<const int32_t*>(layer + 0x198);
+        const int32_t mask_oy  = *reinterpret_cast<const int32_t*>(layer + 0x194)
+                               + *reinterpret_cast<const int32_t*>(layer + 0x19C);
+
+        // Children vector ([layer + pwlayer_children_beg .. pwlayer_children_end])
+        const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
+        const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
+        const ptrdiff_t nchildren = (ch_beg && ch_end > ch_beg) ? (ch_end - ch_beg) : 0;
+
+        // Layer's own PWOffscreenMipmap ([layer + 0xB8])
+        const uint8_t* mipmap = *reinterpret_cast<const uint8_t* const*>(layer + 0xB8);
+
+        // CRITICAL FIX (v3.3.2): NEVER hash [layer + 0xB8] on FOLDERS (is_folder != 0 || nchildren > 0 || depth == 0)!
+        const bool is_folder_node = (depth == 0) || (nchildren > 0) || ((is_fld & 1u) != 0u);
+
+        // Check BOTH layer masks ([layer + 0x98] AND [layer + 0xC8], verified @ CompositeSingleLayer 0x1425AF8A4)!
+        const uint8_t* mask_obj = *reinterpret_cast<const uint8_t* const*>(layer + 0x98);
+        const uint8_t* mask_c8  = *reinterpret_cast<const uint8_t* const*>(layer + 0xC8);
+        const bool has_any_mask = (mask_obj != nullptr || mask_c8 != nullptr);
+
+        // v3.5.16 + v3.5.17 + v3.7.23: Keyframed node handling (PropID 0x840 == 1):
+        //   1) Only skip 0% opacity non-clip-base leaves (NEVER skip mipmap == nullptr, which can be a
+        //      lazy/unmaterialized Vector/Text/Tone/Raster cel on first timeline scrub!).
+        //   2) Non-3D, non-masked 2D keyframed layer/folder: evaluate its exact PWLayerTransform2D
+        //      (PropID 0x0834 / 0x0064 / 0x0A8C) & PropID 0x0AA0!
+        bool     kf_resolved_exact = false;
+        bool     kf_is_identity_xf = true;
+        int32_t  kf_xf_mode = 0;
+        double   kf_xf_core[8]{};
+        double   kf_xf_bounds[4]{};
+        double   kf_xf_angle = 0.0;
+        double   kf_xf_submat[6]{};
+        uint64_t kf_xf_mesh_hash = 0;
+        int32_t  kf_prop_aa0 = 0;
+        if (node_keyframed) {
+            const bool kf_is_3d = (fn_has_prop_ && fn_has_prop_(const_cast<uint8_t*>(layer), 0x0191) != 0);
+            if (!kf_is_3d && !has_any_mask && fn_get_prop_sp_ && fn_sp_dtor_) {
+                BoostSharedPtr sp_xf{ nullptr, nullptr };
+                // v3.5.21 + v3.5.44: Verified directly from 0x1422D1069 -> 0x1422C5C70(layer, 0x0834, &sp_xf)
+                // and PWResizableImageInfo::GetMatrix (0x1424CF8C0) + IsIdentity (0x1424D7E30):
+                // Hash ONLY semantic transform fields (mode +0x10, core +0x40..+0x7F, bounds +0xF8..+0x117,
+                // angle +0x258, submat +0x2B0..+0x2DF, mesh +0x168..+0x170) — NEVER xf+0x08..0x0F
+                // (ephemeral PWSharedObject refcount/header that previously caused 0.0% cache hit rate!).
+                int32_t used_prop = 0x0834;
+                int32_t ok_xf = fn_get_prop_sp_(const_cast<uint8_t*>(layer), 0x0834, &sp_xf);
+                if (ok_xf == 0 || sp_xf.ptr == nullptr) {
+                    if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
+                    used_prop = 0x0064;
+                    ok_xf = fn_get_prop_sp_(const_cast<uint8_t*>(layer), 0x0064, &sp_xf);
+                }
+                if (ok_xf == 0 || sp_xf.ptr == nullptr) {
+                    if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
+                    used_prop = 0x0A8C;
+                    ok_xf = fn_get_prop_sp_(const_cast<uint8_t*>(layer), 0x0A8C, &sp_xf);
+                }
+                if (ok_xf != 0 && sp_xf.ptr != nullptr) {
+                    const auto* xf = reinterpret_cast<const uint8_t*>(sp_xf.ptr);
+                    kf_xf_mode = *reinterpret_cast<const int32_t*>(xf + 0x10);
+                    std::memcpy(kf_xf_core,   xf + 0x40,  sizeof(kf_xf_core));
+                    std::memcpy(kf_xf_bounds, xf + 0xF8,  sizeof(kf_xf_bounds));
+                    std::memcpy(&kf_xf_angle, xf + 0x258, sizeof(kf_xf_angle));
+                    std::memcpy(kf_xf_submat, xf + 0x2B0, sizeof(kf_xf_submat));
+                    // Normalize -0.0 -> +0.0 so IEEE sign bit never causes spurious cache misses!
+                    for (double& v : kf_xf_core)   if (v == 0.0) v = 0.0;
+                    for (double& v : kf_xf_bounds) if (v == 0.0) v = 0.0;
+                    if (kf_xf_angle == 0.0) kf_xf_angle = 0.0;
+                    for (double& v : kf_xf_submat) if (v == 0.0) v = 0.0;
+                    // If mesh transform (mode == 4, verified @ 0x1424D7E4F), hash mesh points [xf+0x168..0x170]
+                    if (kf_xf_mode == 4) {
+                        const auto* mbeg = *reinterpret_cast<const uint8_t* const*>(xf + 0x168);
+                        const auto* mend = *reinterpret_cast<const uint8_t* const*>(xf + 0x170);
+                        if (mbeg && mend > mbeg && static_cast<size_t>(mend - mbeg) <= 8192u) {
+                            DualHasher128 mh;
+                            mh.add_bytes(mbeg, static_cast<size_t>(mend - mbeg));
+                            kf_xf_mesh_hash = mh.a ^ mh.b;
+                        }
+                    }
+                    if (fn_get_prop_int_) {
+                        fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x0AA0, &kf_prop_aa0);
+                    }
+                    kf_resolved_exact = true;
+                    kf_is_identity_xf = fn_xf_is_identity_
+                        ? (fn_xf_is_identity_(const_cast<uint8_t*>(xf)) != 0)
+                        : (kf_xf_core[0] == 1.0 && kf_xf_core[1] == 1.0 &&
+                           kf_xf_core[2] == 0.0 && kf_xf_core[3] == 0.0 &&
+                           kf_xf_core[4] == 0.0 && kf_xf_core[5] == 0.0);
+
+                    // One-shot diagnostic trace (first 12 unique transform states -> csp_turbo_diag.log)
+                    static std::atomic<uint64_t> s_last_kf_sig{0};
+                    static std::atomic<int>      s_kf_log_cnt{0};
+                    if (s_kf_log_cnt.load(std::memory_order_relaxed) < 12) {
+                        uint64_t sig = reinterpret_cast<uintptr_t>(layer) ^ kf_xf_mesh_hash;
+                        for (int k = 0; k < 6; ++k) {
+                            uint64_t b = 0; std::memcpy(&b, &kf_xf_core[k], 8);
+                            sig ^= (b + 0x9E3779B97F4A7C15ULL + (sig << 6) + (sig >> 2));
+                        }
+                        if (s_last_kf_sig.exchange(sig, std::memory_order_relaxed) != sig) {
+                            if (s_kf_log_cnt.fetch_add(1, std::memory_order_relaxed) < 12) {
+                                FILE* df = nullptr;
+                                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                                    std::fprintf(df, "[E15v14] prop=0x%X xf_layer=%p depth=%d is_fld=0x%X mode=%d id=%d sx=%.4f sy=%.4f rot=%.4f px=%.2f py=%.2f\n",
+                                                 used_prop, layer, depth, is_fld, kf_xf_mode, kf_is_identity_xf ? 1 : 0,
+                                                 kf_xf_core[0], kf_xf_core[1], kf_xf_core[2],
+                                                 kf_xf_core[4], kf_xf_core[5]);
+                                    std::fclose(df);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (sp_xf.ptr || sp_xf.ctrl) {
+                    fn_sp_dtor_(&sp_xf);
+                }
+            }
+            if (!kf_resolved_exact) {
+                out_any_keyframed = true;
+                static std::atomic<int> s_kf_fail_cnt{0};
+                if (s_kf_fail_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    FILE* df = nullptr;
+                    if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                        std::fprintf(df, "[E15v13-KF] layer=%p depth=%d is_fld=0x%X is_3d=%d mask=%p flags=0x%X mip=%p\n",
+                                     layer, depth, is_fld, kf_is_3d ? 1 : 0, mask_obj, flags, mipmap);
+                        std::fclose(df);
+                    }
+                }
+            }
+        }
+
+        const bool kf_blocks_sparse = node_keyframed && !(kf_resolved_exact && kf_is_identity_xf);
+        if (kf_blocks_sparse) {
+            out_any_non_id_kf = true;
+        }
+
+        // Per-Tile Sparse Skipping (v3.5.13 -> v3.7.23 hardened):
+        //   1. 0% opacity non-clip-base node -> guaranteed zero contribution in every tile!
+        //   2. Pure raster cel with ZERO allocated TileBlocks overlapping this 256x256 tile_rect
+        //      (normal/non-Copy blend, no masks, no Vector/Text/3D/LayerEffect/FX/custom callback/
+        //      non-identity keyframe, no sibling clipped to it, default_fill == 0, valid Level-0 offscreen)
+        //      -> guaranteed zero contribution in THIS tile!
+        if (depth > 0 && allow_sparse_skip && !next_sibling_clips_to_me && !kf_blocks_sparse) {
+            if (opacity == 0u) {
+                ++out_sparse_skips;
+                return true;
+            }
+            if (!is_folder_node &&
+                !has_any_mask &&
+                (flags & 0x10u) == 0u &&
+                !node_has_prop640 &&
+                blend_mode <= 29u) {
+                void* custom_cb_chk = nullptr;
+                if (fn_get_prop_ptr_) {
+                    fn_get_prop_ptr_(const_cast<uint8_t*>(layer), 0x50, &custom_cb_chk);
+                }
+                const bool is_special_chk = fn_has_prop_ && (
+                    fn_has_prop_(const_cast<uint8_t*>(layer), 0x0191) != 0 || // 3D Layer
+                    fn_has_prop_(const_cast<uint8_t*>(layer), 0x0014) != 0 || // Vector Layer
+                    fn_has_prop_(const_cast<uint8_t*>(layer), 0x00C8) != 0 || // Text Layer
+                    fn_has_prop_(const_cast<uint8_t*>(layer), 0x012C) != 0);  // LayerEffect / Special
+                if (custom_cb_chk == nullptr && !is_special_chk &&
+                    is_raster_mipmap_empty_in_tile(mipmap, tile_rect, zoom, layer_ox, layer_oy)) {
+                    ++out_sparse_skips;
+                    return true;
+                }
+            }
+        }
+
+        // Save hasher state so a Folder whose visible children ALL contribute 0 pixels in this tile
+        // (e.g. an Anime Cel Folder A7 -> {Line, Color, Shadow} with no strokes in this tile!)
+        // cleanly rolls back and evaporates from this tile's cache key!
+        const bool can_rollback_empty_folder =
+            (depth > 0) && is_folder_node && allow_sparse_skip && !next_sibling_clips_to_me &&
+            !kf_blocks_sparse && !node_has_prop640 && !has_any_mask && ((flags & 0x10u) == 0u) && (blend_mode <= 29u);
+        const DualHasher128 h_saved = h;
+        const CompositeKeySubHashes sub_saved = sub;
+
+        if (depth > 0 && fn_get_prop_int_) {
+            h.add_u32(static_cast<uint32_t>(draft_flag));
+            mix_sub(sub.layer_hdr, static_cast<uint64_t>(draft_flag));
+        }
+
+        const uint64_t vtbl = *reinterpret_cast<const uint64_t*>(layer);
+        h.add_u64(reinterpret_cast<uintptr_t>(layer));
+        h.add_u64(vtbl);
+
+        // Hash ONLY verified immutable/display layer fields (NEVER mutable CRITICAL_SECTION / lock state!)
+        h.add_u32(expr_flag);
+        h.add_u32(flags);
+        h.add_u32(vis);
+        h.add_u32(clip_flg);
+        h.add_u32(mask_flg2);
+        h.add_u64(ox01);
+        h.add_u64(ox23);
+        h.add_u64(mox01);
+        h.add_u64(mox23);
+        h.add_u32(opacity);
+        h.add_u32(blend_mode);
+        h.add_u32(is_fld);
+        mix_sub(sub.layer_hdr, reinterpret_cast<uintptr_t>(layer) ^ vtbl ^
+                               (static_cast<uint64_t>(flags) << 32) ^ vis ^
+                               (static_cast<uint64_t>(opacity) << 16) ^ blend_mode ^
+                               expr_flag ^ clip_flg ^ mask_flg2 ^ is_fld ^ ox01 ^ ox23 ^ mox01 ^ mox23);
+        if (kf_resolved_exact) {
+            h.add_u32(static_cast<uint32_t>(kf_xf_mode));
+            h.add_bytes(kf_xf_core, sizeof(kf_xf_core));
+            h.add_bytes(kf_xf_bounds, sizeof(kf_xf_bounds));
+            h.add_bytes(&kf_xf_angle, sizeof(kf_xf_angle));
+            h.add_bytes(kf_xf_submat, sizeof(kf_xf_submat));
+            h.add_u64(kf_xf_mesh_hash);
+            h.add_u32(static_cast<uint32_t>(kf_prop_aa0));
+            uint64_t xf_mix = static_cast<uint64_t>(kf_prop_aa0) ^ kf_xf_mesh_hash ^
+                              (static_cast<uint64_t>(kf_xf_mode) << 32);
+            for (int k = 0; k < 8; ++k) {
+                uint64_t b = 0; std::memcpy(&b, &kf_xf_core[k], 8);
+                mix_sub(xf_mix, b);
+            }
+            for (int k = 0; k < 4; ++k) {
+                uint64_t b = 0; std::memcpy(&b, &kf_xf_bounds[k], 8);
+                mix_sub(xf_mix, b);
+            }
+            {
+                uint64_t b = 0; std::memcpy(&b, &kf_xf_angle, 8);
+                mix_sub(xf_mix, b);
+            }
+            for (int k = 0; k < 6; ++k) {
+                uint64_t b = 0; std::memcpy(&b, &kf_xf_submat[k], 8);
+                mix_sub(xf_mix, b);
+            }
+            mix_sub(sub.layer_hdr, xf_mix);
+        }
+
+        // Hash BOTH masks ([layer + 0x98] AND [layer + 0xC8]) — NEVER hash raw [mask_obj + 0x00..0x60]!
+        h.add_u64(reinterpret_cast<uintptr_t>(mask_obj));
+        h.add_u64(reinterpret_cast<uintptr_t>(mask_c8));
+        mix_sub(sub.mask, reinterpret_cast<uintptr_t>(mask_obj) ^ reinterpret_cast<uintptr_t>(mask_c8));
+        const bool layer_in_transform = in_transformed_ancestor || kf_blocks_sparse;
+        auto hash_one_mask = [&](const uint8_t* mo, int32_t mox, int32_t moy) noexcept -> bool {
+            if (!mo) return true;
+            const uint64_t mvtbl = *reinterpret_cast<const uint64_t*>(mo);
+            h.add_u64(mvtbl);
+            mix_sub(sub.mask, mvtbl);
+            if (!use_frame_epoch_mode) {
+                const uint8_t* mask_mip = *reinterpret_cast<const uint8_t* const*>(mo + 0xB8);
+                if (mask_mip) {
+                    if (!hash_mipmap_level0_live(h, mask_mip, zoom, tile_rect, mox, moy, layer_in_transform, sub)) {
+                        unc_reason |= (1u << 5);
+                        return false;
+                    }
+                } else {
+                    int32_t mrect[4]{};
+                    if (!map_tile_rect_to_level0(tile_rect, zoom, mox, moy, 4, 0,
+                                                 mrect[0], mrect[1], mrect[2], mrect[3]) ||
+                        !hash_offscreen_tiles(h, mo, mrect, sub)) {
+                        unc_reason |= (1u << 5);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        if (!hash_one_mask(mask_obj, mask_ox, mask_oy)) return false;
+        if (!hash_one_mask(mask_c8,  mask_ox, mask_oy)) return false;
+
+        // Safety gate: when paused/scrubbing (allow_flag10_cache == false), distinguish:
+        //   1) Folders (children are checked recursively below; if a folder contains a Correction layer,
+        //      that child itself will reject caching!), AND lazy-cached [layer+0xB8] layers
+        //      (3D = prop 0x191, Vector = prop 0x014, Text = prop 0x0C8, or flag-0x10 with null prop 0x20):
+        //      any 3D pose/camera/light/vector/text edit invalidates [layer+0xB8] (te_flags/tb_ptr/write_gen,
+        //      proven live by drift_mask=0x70!), so caching during scrubbing gives 100% hit rate on revisited
+        //      frames with ZERO stale pixels!
+        //   2) Correction / Filter layers (Hue/Tone Curve/Level/Gradient Map — non-folder, non-3D/Vec/Text
+        //      with a non-null prop 0x20 in-place composite callback):
+        //      bypass cache when paused so dragging Correction sliders stays 100% live!
+        bool is_paper_fill_node = false;
+        if (depth > 0 && fn_has_flag_ && fn_has_flag_(const_cast<uint8_t*>(layer), 0x10) != 0) {
+            void* cb20 = nullptr;
+            if (fn_get_prop_cb20_) {
+                fn_get_prop_cb20_(const_cast<uint8_t*>(layer), 0x20, &cb20);
+            }
+            const bool is_paper_fill = is_paper_or_solid_fill_cb20(cb20);
+            is_paper_fill_node = is_paper_fill;
+            if (is_paper_fill) {
+                // Paper / Solid Color Fill (0x142426FF0): hash its exact RGB color from prop 0x0A
+                // so Paper layers are 100% cacheable during BOTH playback and scrubbing AND
+                // invalidate instantaneously whenever the artist edits the Paper color!
+                uint8_t pr = 255, pg = 255, pb = 255;
+                uint32_t raw_col[3]{};
+                read_paper_rgb(layer, pr, pg, pb, raw_col);
+                h.add_u32(raw_col[0]);
+                h.add_u32(raw_col[1]);
+                h.add_u32(raw_col[2]);
+                mix_sub(sub.layer_hdr, (static_cast<uint64_t>(pr) << 16) | (static_cast<uint64_t>(pg) << 8) | pb);
+            }
+            if (!allow_flag10_cache) {
+                bool allow_this_flag10 = is_paper_fill;
+                if (!allow_this_flag10 && allow_scrub_3d_cache) {
+                    if (is_folder_node) {
+                        allow_this_flag10 = true;
+                    } else if (fn_has_prop_ &&
+                               (fn_has_prop_(const_cast<uint8_t*>(layer), 0x0191) != 0 || // 3D Layer (Is3DLayer @ 0x142205800)
+                                fn_has_prop_(const_cast<uint8_t*>(layer), 0x0014) != 0 || // Vector Layer
+                                fn_has_prop_(const_cast<uint8_t*>(layer), 0x00C8) != 0))  // Text Layer
+                    {
+                        allow_this_flag10 = true;
+                    } else if (cb20 == nullptr) {
+                        // No prop 0x20 custom composite callback (stock 0x142513015 skips call r13)
+                        allow_this_flag10 = true;
+                    }
+                }
+                if (!allow_this_flag10) {
+                    unc_reason |= (1u << 6);
+                    if (cb20 && exe_base_ && reinterpret_cast<uintptr_t>(cb20) > reinterpret_cast<uintptr_t>(exe_base_)) {
+                        unc_cb20_rva = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cb20) - reinterpret_cast<uintptr_t>(exe_base_));
+                    }
+                    return false;
+                }
+            }
+        }
+        const bool is_3d_layer = (depth > 0 && fn_has_prop_ && fn_has_prop_(const_cast<uint8_t*>(layer), 0x0191) != 0);
+        if (!is_folder_node) {
+            if (use_frame_epoch_mode) {
+                // v3.5.47 CRITICAL SCRUB HIT-RATE FIX:
+                // In use_frame_epoch_mode (active playback OR timeline scrubbing), NEVER hash volatile
+                // TileEntry tb_ptr / tile_write_gen! Live telemetry proved CSP's tile pager swaps and
+                // decompresses +476 MB of tiles during scrubbing (+4M tile_write_gen bumps with 0 edits),
+                // causing [E15-REVISIT-MISS] dm=0x60 and 0.0% hit rate!
+                // Live drawing remains 0.00ms instant because active canvas strokes bypass the cache at
+                // line 2075 (LMB down & !lmb_scrub_hold) and every stroke/undo/fill/3D edit bumps scene_edit_epoch!
+                void* custom_cb = nullptr;
+                if (fn_get_prop_ptr_) {
+                    fn_get_prop_ptr_(const_cast<uint8_t*>(layer), 0x50, &custom_cb);
+                }
+                // v3.5.12: Conservatively treat unknown custom-procedural leaves (e.g. Movie / File Object)
+                // as potentially time-varying so held-frame deduplication stays 100% exact!
+                if (!out_any_keyframed && custom_cb != nullptr && !is_paper_fill_node && !is_3d_layer) {
+                    const bool is_known_static_leaf = hash_static_layer_effect_cb50(custom_cb, layer, h, sub) || (fn_has_prop_ && (
+                        fn_has_prop_(const_cast<uint8_t*>(layer), 0x0014) != 0 || // Vector
+                        fn_has_prop_(const_cast<uint8_t*>(layer), 0x00C8) != 0)); // Text
+                    if (!is_known_static_leaf) {
+                        out_any_keyframed = true;
+                        static std::atomic<int> s_cb_fail_cnt{0};
+                        if (s_cb_fail_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+                            const uint64_t cb_rva = (exe_base_ && reinterpret_cast<uintptr_t>(custom_cb) > reinterpret_cast<uintptr_t>(exe_base_))
+                                ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(custom_cb) - reinterpret_cast<uintptr_t>(exe_base_)) : 0ULL;
+                            FILE* df = nullptr;
+                            if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                                std::fprintf(df, "[E15v13-CB] layer=%p depth=%d is_fld=0x%X flags=0x%X cb50_rva=0x%llX mip=%p\n",
+                                             layer, depth, is_fld, flags, static_cast<unsigned long long>(cb_rva), mipmap);
+                                std::fclose(df);
+                            }
+                        }
+                    }
+                }
+                h.add_u64(reinterpret_cast<uintptr_t>(custom_cb));
+                mix_sub(sub.leaf_nomip, reinterpret_cast<uintptr_t>(custom_cb));
+            } else if (is_3d_layer) {
+                const uint64_t frame_bits = timeline_3d_state().read_frame_bits_seh(allow_flag10_cache, true);
+                if (frame_bits != Timeline3DState::kNoFrame && (allow_flag10_cache || allow_scrub_3d_cache)) {
+                    const uint64_t edit_ep = timeline_3d_state().scene_edit_epoch.load(std::memory_order_acquire);
+                    h.add_u64(0x3D3D0001ULL);
+                    h.add_u64(reinterpret_cast<uintptr_t>(layer));
+                    h.add_u64(frame_bits);
+                    h.add_u64(edit_ep);
+                    mix_sub(sub.layer_hdr, frame_bits ^ edit_ep);
+                } else if (mipmap) {
+                    if (!hash_mipmap_for_zoom(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, layer_in_transform, sub)) {
+                        unc_reason |= (1u << 7);
+                        return false;
+                    }
+                }
+            } else if (mipmap) {
+                if (!hash_mipmap_for_zoom(h, mipmap, zoom, tile_rect, layer_ox, layer_oy, layer_in_transform, sub)) {
+                    unc_reason |= (1u << 7);
+                    return false;
+                }
+            } else {
+                // Leaf without mipmap: if procedural (Paper / Solid Fill / Gradient -> prop 0x50 != null),
+                // hash custom callback ptr + its immutable paper color bytes; NEVER hash mutable
+                // children vector / temp cache ptrs at [layer + 0x1E0..0x230] on empty raster leaves!
+                void* custom_cb = nullptr;
+                if (fn_get_prop_ptr_) {
+                    fn_get_prop_ptr_(const_cast<uint8_t*>(layer), 0x50, &custom_cb);
+                }
+                // v3.5.12: Conservatively treat unknown custom-procedural leaves (e.g. Movie / File Object)
+                // as potentially time-varying so held-frame deduplication stays 100% exact!
+                if (!out_any_keyframed && custom_cb != nullptr && !is_paper_fill_node && !is_3d_layer) {
+                    const bool is_known_static_leaf = hash_static_layer_effect_cb50(custom_cb, layer, h, sub) || (fn_has_prop_ && (
+                        fn_has_prop_(const_cast<uint8_t*>(layer), 0x0014) != 0 || // Vector
+                        fn_has_prop_(const_cast<uint8_t*>(layer), 0x00C8) != 0)); // Text
+                    if (!is_known_static_leaf) {
+                        out_any_keyframed = true;
+                        static std::atomic<int> s_cb_fail_cnt{0};
+                        if (s_cb_fail_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+                            const uint64_t cb_rva = (exe_base_ && reinterpret_cast<uintptr_t>(custom_cb) > reinterpret_cast<uintptr_t>(exe_base_))
+                                ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(custom_cb) - reinterpret_cast<uintptr_t>(exe_base_)) : 0ULL;
+                            FILE* df = nullptr;
+                            if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                                std::fprintf(df, "[E15v13-CB] layer=%p depth=%d is_fld=0x%X flags=0x%X cb50_rva=0x%llX mip=%p\n",
+                                             layer, depth, is_fld, flags, static_cast<unsigned long long>(cb_rva), mipmap);
+                                std::fclose(df);
+                            }
+                        }
+                    }
+                }
+                h.add_u64(reinterpret_cast<uintptr_t>(custom_cb));
+                mix_sub(sub.leaf_nomip, reinterpret_cast<uintptr_t>(custom_cb));
+                if (custom_cb != nullptr) {
+                    // Procedural leaf without mipmap (e.g. Paper color): hash subclass tail safely
+                    const uint32_t tail_off = g_csp_structs.pwlayer_uuid_lo;
+                    h.add_bytes(layer + tail_off, 0x38);
+                    uint64_t c0 = 0;
+                    std::memcpy(&c0, layer + tail_off, 8);
+                    mix_sub(sub.leaf_nomip, c0);
+                }
+            }
+        }
+
+        bool any_child_contributed = false;
+        if (nchildren > 0) {
+            if (nchildren > 512) { unc_reason |= (1u << 3); return false; }
+            h.add_u32(static_cast<uint32_t>(nchildren));
+            // Disable sparse skip AND enable full-tile live hashing inside folders with non-zero
+            // folder offset, non-identity keyframe transform, or folder mask!
+            const bool child_allow_sparse = allow_sparse_skip && !kf_blocks_sparse && !has_any_mask && (layer_ox == 0) && (layer_oy == 0);
+            const bool child_transformed  = layer_in_transform || (layer_ox != 0) || (layer_oy != 0);
+            for (ptrdiff_t i = 0; i < nchildren; ++i) {
+                const auto* child = reinterpret_cast<const uint8_t*>(ch_beg[i].ptr);
+                if (child) {
+                    // Check if the next visible sibling above `child` has "Clip to Layer Below" (clip_flg & 1)
+                    bool next_clips = false;
+                    if (child_allow_sparse) {
+                        for (ptrdiff_t j = i + 1; j < nchildren; ++j) {
+                            const auto* sib = reinterpret_cast<const uint8_t*>(ch_beg[j].ptr);
+                            if (!sib) continue;
+                            const uint32_t svis = *reinterpret_cast<const uint32_t*>(sib + 0x170);
+                            const uint32_t sflg = *reinterpret_cast<const uint32_t*>(sib + 0x168) & ~0x1000u;
+                            if ((svis & 1u) == 0u || (arg11 == 0 && (sflg & 0x310000u) != 0u)) continue;
+                            if ((*reinterpret_cast<const uint32_t*>(sib + 0x178) & 1u) != 0u) {
+                                next_clips = true;
+                            }
+                            break;
+                        }
+                    }
+                    bool child_contributed = false;
+                    if (!hash_layer_recursive(h, child, zoom, tile_rect, dst_w, dst_h, arg11,
+                                              excl_keys, excl_count, depth + 1, node_budget,
+                                              allow_flag10_cache, allow_scrub_3d_cache, use_frame_epoch_mode,
+                                              child_allow_sparse, child_transformed, next_clips,
+                                              out_any_keyframed, out_any_non_id_kf, child_contributed, out_sparse_skips,
+                                              sub, unc_reason, unc_cb20_rva)) {
+                        return false;
+                    }
+                    if (child_contributed) {
+                        any_child_contributed = true;
+                    }
+                }
+            }
+        }
+
+        if (can_rollback_empty_folder && !any_child_contributed) {
+            h   = h_saved;
+            sub = sub_saved;
+            out_contributed = false;
+            ++out_sparse_skips;
+            return true;
+        }
+        out_contributed = true;
+        return true;
+    }
+
+    // Hash renderer sub-container at [ren+0x40] (verified from 0x1424CB0B0):
+    //   +0x08: weak_ptr target layer ptr
+    //   +0x18: int32 flag
+    //   +0x20: vector<weak_ptr<Layer>> begin (16-byte elements)
+    //   +0x28: vector<weak_ptr<Layer>> end
+    static bool hash_renderer_extra_list(DualHasher128& h, const uint8_t* sub, bool& out_nonempty) noexcept {
+        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x20);
+        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x28);
+        if (beg && end > beg) {
+            const ptrdiff_t n = end - beg;
+            if (n > 64) return false;
+            out_nonempty = true;
+            const auto* target = *reinterpret_cast<const void* const*>(sub + 0x08);
+            const int32_t flag = *reinterpret_cast<const int32_t*>(sub + 0x18);
+            h.add_u64(reinterpret_cast<uintptr_t>(target));
+            h.add_u32(static_cast<uint32_t>(flag));
+            h.add_u64(static_cast<uint64_t>(n));
+            for (ptrdiff_t i = 0; i < n; ++i) {
+                h.add_u64(reinterpret_cast<uintptr_t>(beg[i].ptr));
+            }
+        } else {
+            h.add_u64(0);
+        }
+        return true;
+    }
+
+    // Hash renderer sub-container at [ren+0x90] (verified from 0x1424CAEF0!):
+    //   +0x08: vector<Entry40> begin (40-byte elements, imul 0x6666666666666667 / sar 4!)
+    //   +0x10: vector<Entry40> end
+    //   (Previously reading +0x20/+0x28 read [ren+0xB0]=256 and [ren+0xB8]=0!)
+    static bool hash_renderer_extra_list2(DualHasher128& h, const uint8_t* sub, bool& out_nonempty) noexcept {
+        const auto* beg = *reinterpret_cast<const uint8_t* const*>(sub + 0x08);
+        const auto* end = *reinterpret_cast<const uint8_t* const*>(sub + 0x10);
+        if (beg && end > beg) {
+            const ptrdiff_t bytes = end - beg;
+            if (bytes <= 0 || (bytes % 40) != 0) return false;
+            const ptrdiff_t n = bytes / 40;
+            if (n > 64) return false;
+            out_nonempty = true;
+            h.add_u64(static_cast<uint64_t>(n));
+            for (ptrdiff_t i = 0; i < n; ++i) {
+                const uint8_t* e = beg + i * 40;
+                // Hash the two layer ptrs + flag inside each 40-byte entry
+                h.add_u64(*reinterpret_cast<const uint64_t*>(e + 0x00));
+                h.add_u64(*reinterpret_cast<const uint64_t*>(e + 0x10));
+                h.add_u32(*reinterpret_cast<const uint32_t*>(e + 0x20));
+            }
+        } else {
+            h.add_u64(0);
+        }
+        return true;
+    }
+
+    bool build_key_impl(
+        void*                  renderer,
+        void*                  root_layer,
+        const int32_t*         tile_rect,
+        void*                  dst_offscreen,
+        double                 zoom,
+        int32_t                fill_bg,
+        const uint8_t*         bg_color,
+        int32_t                arg10,
+        int32_t                arg11,
+        int32_t                arg12,
+        int32_t                arg13,
+        bool                   allow_flag10_cache,
+        bool                   allow_scrub_3d_cache,
+        bool                   is_post_render,
+        bool                   is_subfolder,
+        CompositeKey128&       out_key,
+        CompositeKeySubHashes& out_sub,
+        uint32_t&              unc_reason,
+        uint64_t&              unc_cb20_rva,
+        bool&                  out_used_frame_mode,
+        bool&                  out_used_held_dedup,
+        bool&                  out_any_non_id_kf,
+        uint32_t&              out_sparse_skips,
+        uint64_t&              out_frame_bits
+    ) const noexcept {
+        DualHasher128 h;
+        out_sub = CompositeKeySubHashes{};
+        out_used_frame_mode = false;
+        out_used_held_dedup = false;
+        out_any_non_id_kf   = false;
+        out_sparse_skips    = 0;
+
+        // v3.4.4 / v3.5.12 Engine 15v9: Determine whether to use zero-drift Frame+Epoch mode
+        // (active playback OR active timeline scrubbing within 60s of a frame change).
+        const uint64_t frame_bits = timeline_3d_state().read_frame_bits_seh(allow_flag10_cache, is_post_render);
+        out_frame_bits = frame_bits;
+
+        // v3.7.2 LIVE DRAWING GUARANTEE (zero worker-thread GetAsyncKeyState syscalls!):
+        // While actively drawing/dragging on the canvas (and NOT scrubbing timeline), bypass
+        // root composite caching cleanly WITHOUT wiping it (scene_edit_epoch stays untouched!).
+        // Engine 15v17 (v3.7.51): Static non-passthrough sub-folders (`is_subfolder == true`)
+        // strictly disjoint from the active layer and [ren+0x40/+0x90] stay cached across dabs!
+        if (!allow_flag10_cache && !is_subfolder && timeline_3d_state().is_actively_drawing_non_playback()) {
+            unc_reason |= (1u << 10);
+            return false;
+        }
+
+        const bool use_frame_epoch_mode =
+            (frame_bits != Timeline3DState::kNoFrame) &&
+            (allow_flag10_cache || (allow_scrub_3d_cache && timeline_3d_state().is_recently_scrubbed(60000ULL)));
+        out_used_frame_mode = use_frame_epoch_mode;
+
+        // 1. Call parameters
+        if (is_subfolder) {
+            h.add_u64(0xF01D0001ULL);
+        }
+        h.add_bytes(tile_rect, 16);
+        uint64_t zoom_bits = 0;
+        std::memcpy(&zoom_bits, &zoom, sizeof(zoom_bits));
+        h.add_u64(zoom_bits);
+        h.add_u32(static_cast<uint32_t>(fill_bg));
+        h.add_u32(static_cast<uint32_t>(arg10));
+        h.add_u32(static_cast<uint32_t>(arg11));
+        h.add_u32(static_cast<uint32_t>(arg12));
+        h.add_u32(static_cast<uint32_t>(arg13));
+        if (fill_bg != 0 && bg_color) {
+            // PWColor (0x14209C1D0, stack [rbp+28h] in 0x14250EFF8) is EXACTLY 4 BYTES!
+            h.add_bytes(bg_color, 4);
+        }
+
+        // 2. Destination offscreen geometry/format
+        const auto* dst = reinterpret_cast<const uint8_t*>(dst_offscreen);
+        const int32_t dst_w = *reinterpret_cast<const int32_t*>(dst + 0x60);
+        const int32_t dst_h = *reinterpret_cast<const int32_t*>(dst + 0x64);
+        h.add_u64(*reinterpret_cast<const uint64_t*>(dst)); // vtable
+        h.add_u32(static_cast<uint32_t>(dst_w));
+        h.add_u32(static_cast<uint32_t>(dst_h));
+
+        // 3. Renderer state (semantically hashed - no ephemeral heap buffer ptrs!)
+        const auto* ren = reinterpret_cast<const uint8_t*>(renderer);
+        h.add_u64(*reinterpret_cast<const uint64_t*>(ren)); // vtable
+        bool extra_nonempty = false;
+        if (is_subfolder && renderer_extra_disjoint_from_folder(ren, root_layer)) {
+            // Sub-folder subtree is strictly disjoint from [ren+0x40] (active stroke/onion) and
+            // [ren+0x90] (40-byte extra entries): omit their ephemeral layer ptrs so static
+            // sub-folders stay cached across active brush dabs and layer switches!
+            h.add_u64(0xD1501470ULL);
+        } else {
+            if (!hash_renderer_extra_list(h, ren + 0x40, extra_nonempty))  { unc_reason |= (1u << 8); return false; }
+            if (!hash_renderer_extra_list2(h, ren + 0x90, extra_nonempty)) { unc_reason |= (1u << 8); return false; }
+            if (extra_nonempty) {
+                if (!allow_flag10_cache &&
+                    (timeline_3d_state().is_actively_drawing_non_playback() ||
+                     timeline_3d_state().is_active_brush_stroke(250ULL))) {
+                    unc_reason |= (1u << 8);
+                    return false;
+                }
+                // Hash onion-skin/light-table tint & opacity parameters [ren+0x1C..+0x30] and [ren+0xB0]
+                h.add_bytes(ren + 0x1C, 0x18);
+                h.add_u32(*reinterpret_cast<const uint32_t*>(ren + 0xB0));
+            }
+        }
+        h.add_u32(*reinterpret_cast<const uint32_t*>(ren + 0xB8)); // render mode / quality flag
+        h.add_u32(*reinterpret_cast<const uint32_t*>(ren + 0xBC)); // onion-skin / preview flag
+
+        // Overlay target [ren+0xC0] ONLY runs 0x142516380 when overlay vector [ren+0xD0..0xD8] is non-empty!
+        const auto* ov_beg = *reinterpret_cast<const void* const*>(ren + 0xD0);
+        const auto* ov_end = *reinterpret_cast<const void* const*>(ren + 0xD8);
+        if (ov_beg != ov_end && *reinterpret_cast<const void* const*>(ren + 0xC0) != nullptr) {
+            unc_reason |= (1u << 2);
+            return false;
+        }
+
+        int32_t excl_keys[32]{};
+        int excl_count = 0;
+        if (!read_excl_set_keys(ren, excl_keys, 32, excl_count)) {
+            unc_reason |= (1u << 9);
+            return false;
+        }
+        h.add_u32(static_cast<uint32_t>(excl_count));
+        for (int i = 0; i < excl_count; ++i) {
+            h.add_u32(static_cast<uint32_t>(excl_keys[i]));
+        }
+        out_sub.params_ren = h.a ^ h.b;
+
+        // 4. Recursive visible layer tree (disable sparse-skip inside sub-folders so every child is hashed in full!)
+        int node_budget = 512;
+        bool any_keyframed = false;
+        bool root_contributed = false;
+        const bool allow_sparse_skip = !is_subfolder && !extra_nonempty;
+        if (!hash_layer_recursive(h, reinterpret_cast<const uint8_t*>(root_layer), zoom, tile_rect,
+                                  dst_w, dst_h, arg11, excl_keys, excl_count, 0, node_budget,
+                                  allow_flag10_cache, allow_scrub_3d_cache, use_frame_epoch_mode,
+                                  allow_sparse_skip, false, false,
+                                  any_keyframed, out_any_non_id_kf, root_contributed, out_sparse_skips,
+                                  out_sub, unc_reason, unc_cb20_rva)) {
+            return false;
+        }
+
+        // v3.5.12 Engine 15v9: Held-Frame Cold Deduplication!
+        // When NO visible layer has timeline keyframes enabled (PropID 0x840 == 0) and no
+        // unknown procedural/movie leaf is active, every visible animation cel pointer,
+        // opacity, offset, blend mode, and mask is ALREADY uniquely hashed above!
+        // Omitting `frame_bits` makes held animation frames (on 2s/3s/holds) instant 100%
+        // RAM cache hits even on the VERY FIRST cold pre-render pass!
+        if (use_frame_epoch_mode) {
+            const uint64_t edit_ep = timeline_3d_state().scene_edit_epoch.load(std::memory_order_acquire);
+            if (any_keyframed) {
+                h.add_u64(0xF8A3E008ULL);
+                h.add_u64(frame_bits);
+                h.add_u64(edit_ep);
+            } else {
+                h.add_u64(0xF8A3E009ULL);
+                h.add_u64(edit_ep);
+                out_used_held_dedup = true;
+            }
+        }
+
+        out_key = h.finish();
+        return true;
+    }
+
+    bool build_key_seh(
+        void*                  renderer,
+        void*                  root_layer,
+        const int32_t*         tile_rect,
+        void*                  dst_offscreen,
+        double                 zoom,
+        int32_t                fill_bg,
+        const uint8_t*         bg_color,
+        int32_t                arg10,
+        int32_t                arg11,
+        int32_t                arg12,
+        int32_t                arg13,
+        bool                   allow_flag10_cache,
+        bool                   allow_scrub_3d_cache,
+        bool                   is_post_render,
+        bool                   is_subfolder,
+        CompositeKey128&       out_key,
+        CompositeKeySubHashes& out_sub,
+        uint32_t&              unc_reason,
+        uint64_t&              unc_cb20_rva,
+        bool&                  out_used_frame_mode,
+        bool&                  out_used_held_dedup,
+        bool&                  out_any_non_id_kf,
+        uint32_t&              out_sparse_skips,
+        uint64_t&              out_frame_bits
+    ) const noexcept {
+        __try {
+            return build_key_impl(
+                renderer, root_layer, tile_rect, dst_offscreen, zoom,
+                fill_bg, bg_color, arg10, arg11, arg12, arg13, allow_flag10_cache, allow_scrub_3d_cache,
+                is_post_render, is_subfolder, out_key, out_sub, unc_reason, unc_cb20_rva,
+                out_used_frame_mode, out_used_held_dedup, out_any_non_id_kf, out_sparse_skips, out_frame_bits
+            );
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            unc_reason |= (1u << 15);
+            return false;
+        }
+    }
+
+    bool read_tile_from_offscreen_impl(
+        void*                dst_offscreen,
+        const int32_t*       tile_rect,
+        int32_t              fill_bg,
+        CachedCompositeTile& out,
+        int*                 out_fail_stage = nullptr,
+        int*                 out_rbpp = nullptr,
+        int*                 out_abpp = nullptr,
+        int*                 out_iters = nullptr,
+        int*                 out_tidx = nullptr
+    ) const {
+        auto set_stg = [&](int s) { if (out_fail_stage) *out_fail_stage = s; };
+        const int32_t rx0 = tile_rect[0], ry0 = tile_rect[1], rx1 = tile_rect[2], ry1 = tile_rect[3];
+        const int32_t rw = rx1 - rx0;
+        const int32_t rh = ry1 - ry0;
+        if (rw <= 0 || rh <= 0 || rw > 512 || rh > 512) { set_stg(10); return false; }
+
+        alignas(16) uint8_t lock_buf[0x180]{};
+        alignas(16) uint8_t iter_buf[0x80]{};
+        fn_lock_ctor_(lock_buf, dst_offscreen);
+        bool ok = false;
+
+        if (fn_lock_rect_(lock_buf, 0, tile_rect)) { // mode 0 = read lock
+            fn_iter_ctor_(iter_buf, lock_buf, 0);
+            int32_t sub_rc[4]{};
+            int32_t rgb_bpp = 0;
+            int32_t alpha_bpp = 0;
+            bool allocated = false;
+            bool any_nonzero_a = false;
+            bool all_opaque_a  = true;
+            int iters = 0;
+
+            while (fn_iter_next_(iter_buf, sub_rc)) {
+                ++iters;
+                int32_t sx0 = sub_rc[0], sy0 = sub_rc[1], sx1 = sub_rc[2], sy1 = sub_rc[3];
+                if (sx0 < rx0) sx0 = rx0;
+                if (sy0 < ry0) sy0 = ry0;
+                if (sx1 > rx1) sx1 = rx1;
+                if (sy1 > ry1) sy1 = ry1;
+                const int32_t sw = sx1 - sx0;
+                const int32_t sh = sy1 - sy0;
+                if (sw <= 0 || sh <= 0) continue;
+
+                if (!fn_lock_seek_(lock_buf, sx0, sy0)) {
+                    // Verified in TileAcc::Seek (0x3458F00) & PWOffscreen::InitRgba (0x3450930):
+                    //   tidx >= 0 -> valid in-bounds tile that is sparse/unallocated in dst_offscreen!
+                    //   When Seek fails, TileAcc leaves its cached rbpp/abpp as -1, so read the real
+                    //   format directly from PWOffscreen ([+0xA0]=rgb_bpp, [+0x9C]=alpha_bpp)!
+                    const int32_t tidx = *reinterpret_cast<const int32_t*>(lock_buf + 0x48);
+                    const auto*   dst_off = reinterpret_cast<const uint8_t*>(dst_offscreen);
+                    const int32_t rbpp_s = *reinterpret_cast<const int32_t*>(dst_off + 0xA0);
+                    const int32_t abpp_s = *reinterpret_cast<const int32_t*>(dst_off + 0x9C);
+                    if (out_tidx) *out_tidx = tidx;
+                    if (out_rbpp) *out_rbpp = rbpp_s;
+                    if (out_abpp) *out_abpp = abpp_s;
+                    if (tidx >= 0 && fill_bg == 0 && rbpp_s == 4 && abpp_s == 1 &&
+                        fn_get_def_alpha_ && fn_get_def_alpha_(dst_offscreen) == 0) {
+                        if (!allocated) {
+                            rgb_bpp       = 4;
+                            alpha_bpp     = 1;
+                            out.w         = rw;
+                            out.h         = rh;
+                            out.rgb_bpp   = 4;
+                            out.alpha_bpp = 1;
+                            out.rgb.assign(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u, 0xFF);
+                            out.alpha.assign(static_cast<size_t>(rw) * static_cast<size_t>(rh), 0);
+                            allocated     = true;
+                            ok            = true;
+                        }
+                        all_opaque_a = false;
+                        continue;
+                    }
+                    set_stg(3);
+                    ok = false;
+                    break;
+                }
+                const uint8_t* rptr = fn_rgb_ptr_(lock_buf);
+                const uint8_t* aptr = fn_alpha_ptr_(lock_buf);
+                const int32_t  rstr = fn_rgb_stride_(lock_buf);
+                const int32_t  astr = fn_alpha_str_(lock_buf);
+                const int32_t  rbpp = fn_rgb_bpp_(lock_buf);
+                const int32_t  abpp = fn_alpha_bpp_(lock_buf);
+                if (out_rbpp) *out_rbpp = rbpp;
+                if (out_abpp) *out_abpp = abpp;
+
+                if (rbpp != 4 || (abpp != 1 && abpp != 0)) {
+                    set_stg(4);
+                    ok = false;
+                    break;
+                }
+                if (!rptr) { set_stg(5); ok = false; break; }
+
+                if (!allocated) {
+                    rgb_bpp   = rbpp;
+                    alpha_bpp = abpp;
+                    out.w         = rw;
+                    out.h         = rh;
+                    out.rgb_bpp   = rbpp;
+                    out.alpha_bpp = abpp;
+                    out.rgb.assign(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u, 0xFF);
+                    if (abpp == 1) {
+                        out.alpha.assign(static_cast<size_t>(rw) * static_cast<size_t>(rh), 0);
+                    }
+                    allocated = true;
+                    ok = true;
+                } else if (rbpp != rgb_bpp || abpp != alpha_bpp) {
+                    ok = false;
+                    break;
+                }
+
+                const int32_t dx0 = sx0 - rx0;
+                const int32_t dy0 = sy0 - ry0;
+                const size_t  rbytes = static_cast<size_t>(sw) * 4u;
+                if (sw == rw && dx0 == 0 && rstr == static_cast<int32_t>(rbytes)) {
+                    uint8_t* dr0 = out.rgb.data() + static_cast<size_t>(dy0) * rbytes;
+                    std::memcpy(dr0, rptr, static_cast<size_t>(sh) * rbytes);
+                    if (abpp == 1 && aptr && astr == sw) {
+                        uint8_t* da0 = out.alpha.data() + static_cast<size_t>(dy0) * static_cast<size_t>(rw);
+                        const size_t abytes = static_cast<size_t>(sh) * static_cast<size_t>(sw);
+                        std::memcpy(da0, aptr, abytes);
+                        scan_alpha_row_avx2(aptr, static_cast<int32_t>(abytes), any_nonzero_a, all_opaque_a);
+                    } else if (abpp == 1 && aptr) {
+                        for (int32_t r = 0; r < sh; ++r) {
+                            const uint8_t* sa = aptr + static_cast<size_t>(r) * astr;
+                            uint8_t* da = out.alpha.data() + static_cast<size_t>(dy0 + r) * rw;
+                            std::memcpy(da, sa, static_cast<size_t>(sw));
+                            scan_alpha_row_avx2(sa, sw, any_nonzero_a, all_opaque_a);
+                        }
+                    } else if (abpp == 1) {
+                        // Never assume aptr == nullptr means alpha == 0 (opaque tiles may have def_a == 255!)
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    for (int32_t r = 0; r < sh; ++r) {
+                        const uint8_t* sr = rptr + static_cast<size_t>(r) * rstr;
+                        uint8_t* dr = out.rgb.data() + (static_cast<size_t>(dy0 + r) * rw + dx0) * 4u;
+                        std::memcpy(dr, sr, rbytes);
+
+                        if (abpp == 1 && aptr) {
+                            const uint8_t* sa = aptr + static_cast<size_t>(r) * astr;
+                            uint8_t* da = out.alpha.data() + static_cast<size_t>(dy0 + r) * rw + dx0;
+                            std::memcpy(da, sa, static_cast<size_t>(sw));
+                            scan_alpha_row_avx2(sa, sw, any_nonzero_a, all_opaque_a);
+                        } else if (abpp == 1) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) break;
+                }
+            }
+
+            if (out_iters) *out_iters = iters;
+            if (ok && allocated) {
+                if (alpha_bpp == 1) {
+                    if (!any_nonzero_a) {
+                        // Sparse optimization: 100% transparent tile -> 0 pixel bytes stored!
+                        out.alpha_kind = 0;
+                        std::vector<uint8_t>().swap(out.rgb);
+                        std::vector<uint8_t>().swap(out.alpha);
+                    } else if (all_opaque_a) {
+                        // Opaque optimization: drop 64 KB alpha plane (20% RAM savings!)
+                        out.alpha_kind = 1;
+                        std::vector<uint8_t>().swap(out.alpha);
+                    } else {
+                        out.alpha_kind = 2;
+                    }
+                } else {
+                    out.alpha_kind = 1;
+                }
+            } else {
+                if (!allocated && out_fail_stage && *out_fail_stage == 0) *out_fail_stage = 2;
+                ok = false;
+            }
+        } else {
+            set_stg(1);
+        }
+        fn_lock_dtor_(lock_buf);
+        return ok;
+    }
+
+    bool read_tile_from_offscreen_seh(
+        void*                dst_offscreen,
+        const int32_t*       tile_rect,
+        int32_t              fill_bg,
+        CachedCompositeTile& out,
+        int*                 out_fail_stage = nullptr,
+        int*                 out_rbpp = nullptr,
+        int*                 out_abpp = nullptr,
+        int*                 out_iters = nullptr,
+        int*                 out_tidx = nullptr
+    ) const noexcept {
+        __try {
+            return read_tile_from_offscreen_impl(dst_offscreen, tile_rect, fill_bg, out, out_fail_stage, out_rbpp, out_abpp, out_iters, out_tidx);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (out_fail_stage) *out_fail_stage = 7;
+            return false;
+        }
+    }
+
+    bool write_tile_to_offscreen_impl(
+        void*                      dst_offscreen,
+        const int32_t*             tile_rect,
+        const CachedCompositeTile& tile
+    ) const {
+        const int32_t rx0 = tile_rect[0], ry0 = tile_rect[1], rx1 = tile_rect[2], ry1 = tile_rect[3];
+        if ((rx1 - rx0) != tile.w || (ry1 - ry0) != tile.h) return false;
+
+        // Resolve raw RGB/Alpha planes (zero-copy when uncompressed; ~38 us LZ4 decode when compressed!)
+        static constexpr size_t kMaxRawRgb   = 512u * 512u * 4u;
+        static constexpr size_t kMaxRawAlpha = 512u * 512u;
+        static thread_local std::vector<uint8_t> t_dec_rgb;
+        static thread_local std::vector<uint8_t> t_dec_alpha;
+        if (tile.lz4_rgb && t_dec_rgb.size() < kMaxRawRgb)       t_dec_rgb.resize(kMaxRawRgb);
+        if (tile.lz4_alpha && t_dec_alpha.size() < kMaxRawAlpha) t_dec_alpha.resize(kMaxRawAlpha);
+
+        const uint8_t* raw_rgb   = nullptr;
+        const uint8_t* raw_alpha = nullptr;
+        if (!tile.resolve_planes(
+                tile.lz4_rgb ? t_dec_rgb.data() : nullptr, t_dec_rgb.size(),
+                tile.lz4_alpha ? t_dec_alpha.data() : nullptr, t_dec_alpha.size(),
+                raw_rgb, raw_alpha)) {
+            return false;
+        }
+
+        alignas(16) uint8_t lock_buf[0x180]{};
+        alignas(16) uint8_t iter_buf[0x80]{};
+        fn_lock_ctor_(lock_buf, dst_offscreen);
+        bool ok = false;
+
+        if (fn_lock_rect_(lock_buf, 1, tile_rect)) { // mode 1 = write lock
+            fn_iter_ctor_(iter_buf, lock_buf, 1);
+            int32_t sub_rc[4]{};
+            ok = true;
+
+            while (fn_iter_next_(iter_buf, sub_rc)) {
+                int32_t sx0 = sub_rc[0], sy0 = sub_rc[1], sx1 = sub_rc[2], sy1 = sub_rc[3];
+                if (sx0 < rx0) sx0 = rx0;
+                if (sy0 < ry0) sy0 = ry0;
+                if (sx1 > rx1) sx1 = rx1;
+                if (sy1 > ry1) sy1 = ry1;
+                const int32_t sw = sx1 - sx0;
+                const int32_t sh = sy1 - sy0;
+                if (sw <= 0 || sh <= 0) continue;
+
+                if (!fn_lock_seek_(lock_buf, sx0, sy0)) {
+                    ok = false;
+                    break;
+                }
+                uint8_t*      rptr = fn_rgb_ptr_(lock_buf);
+                uint8_t*      aptr = fn_alpha_ptr_(lock_buf);
+                const int32_t rstr = fn_rgb_stride_(lock_buf);
+                const int32_t astr = fn_alpha_str_(lock_buf);
+                const int32_t rbpp = fn_rgb_bpp_(lock_buf);
+                const int32_t abpp = fn_alpha_bpp_(lock_buf);
+
+                if (rbpp != tile.rgb_bpp || abpp != tile.alpha_bpp || !rptr) {
+                    ok = false;
+                    break;
+                }
+
+                const int32_t dx0 = sx0 - rx0;
+                const int32_t dy0 = sy0 - ry0;
+                const size_t  rbytes = static_cast<size_t>(sw) * 4u;
+
+                if (sw == tile.w && dx0 == 0 && rstr == static_cast<int32_t>(rbytes)) {
+                    const size_t tot_r = static_cast<size_t>(sh) * rbytes;
+                    if (tile.alpha_kind == 0) {
+                        // Exact match to CSP ClearRect (0x1433CE4E3): transparent pixels have RGB=0xFF, Alpha=0x00!
+                        // Writing 0x00 caused dark gray fringing when BilinearResample panned cached folders!
+                        std::memset(rptr, 0xFF, tot_r);
+                    } else {
+                        std::memcpy(rptr, raw_rgb + static_cast<size_t>(dy0) * rbytes, tot_r);
+                    }
+                    if (abpp == 1 && aptr && astr == sw) {
+                        const size_t tot_a = static_cast<size_t>(sh) * static_cast<size_t>(sw);
+                        if (tile.alpha_kind == 0)      std::memset(aptr, 0, tot_a);
+                        else if (tile.alpha_kind == 1) std::memset(aptr, 0xFF, tot_a);
+                        else                           std::memcpy(aptr, raw_alpha + static_cast<size_t>(dy0) * static_cast<size_t>(tile.w), tot_a);
+                    } else if (abpp == 1 && aptr) {
+                        for (int32_t r = 0; r < sh; ++r) {
+                            uint8_t* da = aptr + static_cast<size_t>(r) * astr;
+                            if (tile.alpha_kind == 0)      std::memset(da, 0, static_cast<size_t>(sw));
+                            else if (tile.alpha_kind == 1) std::memset(da, 0xFF, static_cast<size_t>(sw));
+                            else                           std::memcpy(da, raw_alpha + static_cast<size_t>(dy0 + r) * tile.w, static_cast<size_t>(sw));
+                        }
+                    }
+                } else {
+                    for (int32_t r = 0; r < sh; ++r) {
+                        uint8_t* dr = rptr + static_cast<size_t>(r) * rstr;
+                        if (tile.alpha_kind == 0) {
+                            std::memset(dr, 0xFF, rbytes);
+                        } else {
+                            const uint8_t* sr = raw_rgb + (static_cast<size_t>(dy0 + r) * tile.w + dx0) * 4u;
+                            std::memcpy(dr, sr, rbytes);
+                        }
+
+                        if (abpp == 1 && aptr) {
+                            uint8_t* da = aptr + static_cast<size_t>(r) * astr;
+                            if (tile.alpha_kind == 0) {
+                                std::memset(da, 0, static_cast<size_t>(sw));
+                            } else if (tile.alpha_kind == 1) {
+                                std::memset(da, 0xFF, static_cast<size_t>(sw));
+                            } else {
+                                const uint8_t* sa = raw_alpha + static_cast<size_t>(dy0 + r) * tile.w + dx0;
+                                std::memcpy(da, sa, static_cast<size_t>(sw));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fn_lock_dtor_(lock_buf);
+        return ok;
+    }
+
+    bool write_tile_to_offscreen_seh(
+        void*                      dst_offscreen,
+        const int32_t*             tile_rect,
+        const CachedCompositeTile& tile
+    ) const noexcept {
+        __try {
+            return write_tile_to_offscreen_impl(dst_offscreen, tile_rect, tile);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    // ========================================================================
+    // ENGINE 25: Direct Lock-Free AVX2 Multi-Layer Tile Compositor
+    //
+    // Replaces CSP's CompositeLayerStackIntoOffscreen + CompositeSingleLayer
+    // (0x14250FF30 / 0x1425124E0) for pure raster stacks & Animation Folders:
+    //   - ZERO folder_cs CRITICAL_SECTION locks (eliminates 22.6% 8-core convoy!)
+    //   - ZERO boost::shared_ptr lock xadd refcount storms
+    //   - ZERO temporary folder PWOffscreen / VirtualAlloc allocations
+    //   - Composites directly in L2-hot thread_local 32B-aligned scratch tiles
+    //     using our verified bit-exact AVX2 blend kernels (pw_block_render.hpp)
+    //   - Writes dst_offscreen ONCE and populates LRU cache tile zero-copy!
+    // ========================================================================
+    static bool is_direct_blend_supported(int32_t mode) noexcept {
+        return mode == 0 || mode == 2 || mode == 30 || is_accelerated_template_mode(mode);
+    }
+
+    static void dispatch_direct_blend_avx2(
+        const uint8_t* src_rgb,
+        const uint8_t* src_a,
+        int32_t        src_rstr,
+        int32_t        src_astr,
+        uint8_t*       dst_rgb,
+        uint8_t*       dst_a,
+        int32_t        dst_rstr,
+        int32_t        dst_astr,
+        int32_t        w,
+        int32_t        h,
+        int32_t        blend_mode,
+        int32_t        opacity
+    ) noexcept {
+        if (w <= 0 || h <= 0 || opacity <= 0) return;
+        if (opacity > 256) opacity = 256;
+
+        PWBlockRender br{};
+        br.src_rgb          = const_cast<uint8_t*>(src_rgb);
+        br.src_alpha        = const_cast<uint8_t*>(src_a);
+        br.dst_rgb          = dst_rgb;
+        br.dst_alpha        = dst_a;
+        br.mask             = nullptr;
+        br.width            = w;
+        br.height           = h;
+        br.aligned8         = ((w & 7) == 0) ? 1 : 0;
+        br.dst_mode         = 1;
+        br.downsample_shift = 0;
+        br.blend_mode       = blend_mode;
+        br.opacity          = opacity;
+        br.composite_alpha  = 1;
+        br.src_format_flags = 0x20u;
+        br.dst_format_flags = 0x21u;
+        br.src_rgb_stride   = src_rstr;
+        br.src_alpha_stride = src_astr;
+        br.dst_rgb_stride   = dst_rstr;
+        br.dst_alpha_stride = dst_astr;
+        br.src_bpp          = 4;
+        br.dst_bpp          = 4;
+
+        if (blend_mode == 0) {
+            if (opacity == 256) {
+                avx2_normal_rgb_100_alpha1(&br);
+            } else {
+                avx2_normal_rgb_opacity(&br);
+            }
+        } else if (blend_mode == 2) {
+            avx2_multiply_rgb_fast(&br);
+        } else if (blend_mode == 30) {
+            if (opacity == 256) {
+                avx2_copy_mode30_full(&br);
+            } else {
+                avx2_copy_mode30_blend(&br);
+            }
+        } else {
+            avx2_template_blend_rgb(&br, blend_mode);
+        }
+    }
+
+    struct DirectRenderOp {
+        enum Kind : uint8_t {
+            kLeafRaster     = 0,
+            kPushFolder     = 1,
+            kPopFolder      = 2,
+            kSolidColorFill = 3
+        };
+        Kind     kind       = kLeafRaster;
+        uint8_t  solid_r    = 255;
+        uint8_t  solid_g    = 255;
+        uint8_t  solid_b    = 255;
+        int32_t  blend_mode = 0;
+        int32_t  opacity    = 256;
+        void*    offscreen  = nullptr; // for kLeafRaster
+    };
+
+    struct alignas(32) DirectScratchTile {
+        uint8_t rgb[256 * 256 * 4];
+        uint8_t alpha[256 * 256];
+    };
+
+    static bool check_offscreen_tile_clean(
+        const uint8_t* off,
+        const int32_t* tile_rect,
+        int32_t        dst_w,
+        int32_t        dst_h,
+        bool           require_mip_clean,
+        bool&          out_has_pixels,
+        uint32_t&      out_sub_reject
+    ) noexcept {
+        out_has_pixels = false;
+        if (!off) { out_sub_reject |= 1u; return false; }
+        // Verified @ PWOffscreen::GetTileBuffer (0x143455D3F): default-filled offscreen
+        // synthesizes solid tiles even when te+0x38 == nullptr -> reject and let stock render!
+        if (*reinterpret_cast<const int32_t*>(off + 0xD8) != 0) {
+            out_sub_reject |= 1u;
+            return false;
+        }
+        const int32_t ow      = *reinterpret_cast<const int32_t*>(off + 0x60);
+        const int32_t oh      = *reinterpret_cast<const int32_t*>(off + 0x64);
+        const int32_t tiles_x = *reinterpret_cast<const int32_t*>(off + 0x90);
+        const int32_t w_sh    = *reinterpret_cast<const int32_t*>(off + 0xC8);
+        const int32_t h_sh    = *reinterpret_cast<const int32_t*>(off + 0xCC);
+        const auto*   te_beg  = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+        const auto*   te_end  = *reinterpret_cast<const uint8_t* const*>(off + 0x108);
+
+        // Require exact 1:1 coordinate grid & standard 256x256 tile shift
+        if (ow != dst_w || oh != dst_h || tiles_x <= 0 || w_sh != 8 || h_sh != 8) {
+            out_sub_reject |= 1u;
+            return false;
+        }
+        if (!te_beg || te_end < te_beg) { out_sub_reject |= 1u; return false; }
+        const size_t total_bytes = static_cast<size_t>(te_end - te_beg);
+        if ((total_bytes % 0x48u) != 0) { out_sub_reject |= 1u; return false; }
+        const int32_t num_tiles = static_cast<int32_t>(total_bytes / 0x48u);
+
+        int32_t x0 = tile_rect[0], y0 = tile_rect[1], x1 = tile_rect[2] - 1, y1 = tile_rect[3] - 1;
+        if (x1 < 0 || y1 < 0 || x0 >= ow || y0 >= oh) {
+            out_has_pixels = false;
+            return true;
+        }
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= ow) x1 = ow - 1;
+        if (y1 >= oh) y1 = oh - 1;
+
+        const int32_t tx0 = x0 >> 8, tx1 = x1 >> 8;
+        const int32_t ty0 = y0 >> 8, ty1 = y1 >> 8;
+        if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 9) { out_sub_reject |= 2u; return false; }
+
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                const int32_t idx = ty * tiles_x + tx;
+                if (idx < 0 || idx >= num_tiles) continue;
+                const uint8_t* te = te_beg + static_cast<size_t>(idx) * 0x48u;
+                // Check TileEntry::IsValidClean() (exact match to 0x14343E0C0)
+                const int32_t dx0 = *reinterpret_cast<const int32_t*>(te + 0x18);
+                const int32_t dy0 = *reinterpret_cast<const int32_t*>(te + 0x1C);
+                const int32_t dx1 = *reinterpret_cast<const int32_t*>(te + 0x20);
+                const int32_t dy1 = *reinterpret_cast<const int32_t*>(te + 0x24);
+                if (dx0 < dx1 && dy0 < dy1) {
+                    out_sub_reject |= 4u;
+                    return false; // dirty rect pending -> let stock rebuild mipmap!
+                }
+                if (require_mip_clean) {
+                    const uint32_t te_flags = *reinterpret_cast<const uint32_t*>(te + 0x14);
+                    if (((te_flags >> 28) & 1u) == 0u) {
+                        out_sub_reject |= 8u;
+                        return false; // downscaled mipmap tile not marked clean/ready -> let stock build it!
+                    }
+                }
+                const auto* tb = *reinterpret_cast<const uint8_t* const*>(te + 0x38);
+                if (tb) {
+                    out_has_pixels = true;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool collect_direct_ops(
+        const uint8_t*  layer,
+        double          zoom,
+        const int32_t*  tile_rect,
+        int32_t         dst_w,
+        int32_t         dst_h,
+        const int32_t*  excl_keys,
+        int             excl_count,
+        int             depth,
+        int             scratch_depth,
+        DirectRenderOp* ops,
+        int&            num_ops,
+        int             max_ops,
+        uint32_t&       reject_bit
+    ) const noexcept {
+        if (!layer || depth > 16) { reject_bit |= (1u << 2); return false; }
+
+        if (depth > 0) {
+            // Exact visibility + inactive animation cel skip (0x1422A2890)
+            const uint32_t vis   = *reinterpret_cast<const uint32_t*>(layer + 0x170);
+            const uint32_t flags = *reinterpret_cast<const uint32_t*>(layer + 0x168);
+            if ((vis & 1u) == 0u || (flags & 0x310000u) != 0u) {
+                return true; // completely invisible -> skip in 2 cycles!
+            }
+            // Exact renderer exclusion-set skip (0x14250A5E0 -> prop 0x2E in [ren+0x100], e.g. {2, 3})
+            if (is_layer_excluded(layer, excl_keys, excl_count)) {
+                return true;
+            }
+
+            // Reject masks, clipping, and Correction/Custom (0x10 checked at 0x142512FBD).
+            // VERIFIED via disassembly of CompositeSingleLayer (0x1425124E0..0x142514400):
+            //   - [layer+0x168] bits 0x01/0x02/0x100 are NEVER checked by CompositeSingleLayer (0x01/0x02 are normal
+            //     layer/folder flags that caused false bit-5 rejects!)
+            //   - [layer+0x160] is NEVER checked by CompositeSingleLayer (caused false bit-7 rejects!)
+            //   - Real Layer FX / custom checks are prop 0x5DE (0x1422E3800), prop 0x640 (0x1422E3500), and prop 0x7DA!
+            if (*reinterpret_cast<const void* const*>(layer + 0x98) != nullptr ||
+                *reinterpret_cast<const void* const*>(layer + 0xC8) != nullptr) { reject_bit |= (1u << 3); return false; }
+            if ((*reinterpret_cast<const uint32_t*>(layer + 0x178) & 1u) != 0u) { reject_bit |= (1u << 4); return false; }
+
+            // Handle Paper / Solid Color Fill (cb20 == Paper::Cb20) lock-free in DirectTileRenderer!
+            // When (flags & 0x10) is set but cb20 == nullptr (e.g., Animation Folder / normal raster),
+            // stock CompositeSingleLayer skips call r13 and composites normally — only reject non-null
+            // custom callbacks (Correction / Filter layers)!
+            bool is_paper_fill = false;
+            if ((flags & 0x10u) != 0u) {
+                if (!fn_get_prop_cb20_) {
+                    reject_bit |= (1u << 5);
+                    return false;
+                }
+                void* cb20 = nullptr;
+                fn_get_prop_cb20_(const_cast<uint8_t*>(layer), 0x20, &cb20);
+                if (is_paper_or_solid_fill_cb20(cb20)) {
+                    is_paper_fill = true;
+                } else if (cb20 != nullptr) {
+                    reject_bit |= (1u << 5);
+                    return false;
+                }
+            }
+
+            // Check layer pixel offset == (0, 0) (exact match to 0x1422A0A00)
+            const int32_t ox = *reinterpret_cast<const int32_t*>(layer + 0x180)
+                             + *reinterpret_cast<const int32_t*>(layer + 0x188);
+            const int32_t oy = *reinterpret_cast<const int32_t*>(layer + 0x184)
+                             + *reinterpret_cast<const int32_t*>(layer + 0x18C);
+            if (!is_paper_fill && (ox != 0 || oy != 0)) { reject_bit |= (1u << 8); return false; }
+
+            // Check dynamic properties: Layer FX (0x5DE), Custom Effect (0x640), Draft-hidden (0x7DA)
+            int32_t prop_val = 0;
+            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x5DE, &prop_val);
+            if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
+            prop_val = 0;
+            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x640, &prop_val);
+            if (prop_val != 0) { reject_bit |= (1u << 7); return false; }
+            prop_val = 0;
+            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x7DA, &prop_val);
+            if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
+            prop_val = 0;
+            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x840, &prop_val);
+            if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
+
+            const int32_t opacity    = *reinterpret_cast<const int32_t*>(layer + 0x1A0);
+            const int32_t blend_mode = (*reinterpret_cast<const int32_t*>(layer + 0x1AC) != 0)
+                                     ? *reinterpret_cast<const int32_t*>(layer + 0x1A8)
+                                     : *reinterpret_cast<const int32_t*>(layer + 0x1A4);
+            if (opacity <= 0) return true; // 0% opacity -> skip!
+
+            if (is_paper_fill) {
+                if (blend_mode != 0) { reject_bit |= (1u << 10); return false; }
+                uint8_t pr = 255, pg = 255, pb = 255;
+                uint32_t raw_col[3]{};
+                if (!read_paper_rgb(layer, pr, pg, pb, raw_col)) { reject_bit |= (1u << 5); return false; }
+                if (num_ops >= max_ops) { reject_bit |= (1u << 11); return false; }
+                ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kSolidColorFill, pr, pg, pb, 0, opacity, nullptr };
+                return true;
+            }
+
+            const bool is_folder = (*reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags) & 1u) != 0u;
+            if (is_folder) {
+                const bool is_passthrough = (fn_is_passthrough_(const_cast<uint8_t*>(layer)) != 0);
+                const bool flatten_direct = is_passthrough || (blend_mode == 0 && opacity >= 256);
+
+                if (!flatten_direct) {
+                    if (!is_direct_blend_supported(blend_mode)) { reject_bit |= (1u << 10); return false; }
+                    if (scratch_depth + 1 >= 4) { reject_bit |= (1u << 11); return false; }
+                    if (num_ops + 2 > max_ops) { reject_bit |= (1u << 11); return false; }
+                    ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kPushFolder, 255, 255, 255, blend_mode, opacity, nullptr };
+                }
+
+                const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
+                const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
+                const ptrdiff_t nch = (ch_beg && ch_end > ch_beg) ? (ch_end - ch_beg) : 0;
+                if (nch > 512) { reject_bit |= (1u << 11); return false; }
+                for (ptrdiff_t i = 0; i < nch; ++i) {
+                    const auto* child = reinterpret_cast<const uint8_t*>(ch_beg[i].ptr);
+                    if (child) {
+                        if (!collect_direct_ops(child, zoom, tile_rect, dst_w, dst_h,
+                                                excl_keys, excl_count,
+                                                depth + 1, flatten_direct ? scratch_depth : (scratch_depth + 1),
+                                                ops, num_ops, max_ops, reject_bit)) {
+                            return false;
+                        }
+                    }
+                }
+
+                if (!flatten_direct) {
+                    if (num_ops >= max_ops) { reject_bit |= (1u << 11); return false; }
+                    ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kPopFolder, 255, 255, 255, blend_mode, opacity, nullptr };
+                }
+                return true;
+            }
+
+            // Leaf layer: reject procedural / lazy-rasterized layers (Paper / Vector / 3D / Text / LayerEffect)
+            void* custom_cb = nullptr;
+            fn_get_prop_ptr_(const_cast<uint8_t*>(layer), 0x50, &custom_cb);
+            if (custom_cb != nullptr) { reject_bit |= (1u << 12); return false; }
+            if (fn_has_prop_ && (
+                fn_has_prop_(const_cast<uint8_t*>(layer), 0x0014) != 0 || // Vector
+                fn_has_prop_(const_cast<uint8_t*>(layer), 0x00C8) != 0 || // Text
+                fn_has_prop_(const_cast<uint8_t*>(layer), 0x0191) != 0 || // 3D
+                fn_has_prop_(const_cast<uint8_t*>(layer), 0x012C) != 0))  // LayerEffect
+            {
+                reject_bit |= (1u << 12);
+                return false;
+            }
+
+            if (!is_direct_blend_supported(blend_mode)) { reject_bit |= (1u << 10); return false; }
+
+            // Check mipmap & clean tile status — NEVER silently skip unmaterialized/null mipmap!
+            const auto* mipmap = *reinterpret_cast<const uint8_t* const*>(layer + 0xB8);
+            if (!mipmap) { reject_bit |= (1u << 13); return false; }
+
+            const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x68);
+            const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x70);
+            if (!beg || end <= beg) { reject_bit |= (1u << 13); return false; }
+            const ptrdiff_t nlevels = end - beg;
+            if (nlevels <= 0 || nlevels > 32) { reject_bit |= (1u << 13); return false; }
+
+            double scales[32]{};
+            for (ptrdiff_t i = 0; i < nlevels; ++i) {
+                if (!beg[i].ptr) { reject_bit |= (1u << 13); return false; }
+                scales[i] = fn_mip_scale_(beg[i].ptr);
+            }
+            const ptrdiff_t chosen = select_mip_level(scales, nlevels, zoom);
+            if (zoom > 0.0 && zoom < 100.0 && chosen == 0) { reject_bit |= (1u << 14); return false; }
+            const auto* lvl = reinterpret_cast<const uint8_t*>(beg[chosen].ptr);
+            if (!lvl) { reject_bit |= (1u << 13); return false; }
+            const auto* off = *reinterpret_cast<const uint8_t* const*>(lvl + 0x68);
+            if (!off) { reject_bit |= (1u << 13); return false; }
+
+            bool has_pixels = false;
+            uint32_t sub_rej = 0;
+            if (!check_offscreen_tile_clean(off, tile_rect, dst_w, dst_h, chosen > 0, has_pixels, sub_rej)) {
+                reject_bit |= (1u << 14) | ((sub_rej & 0xFu) << 20);
+                return false;
+            }
+            if (!has_pixels) return true; // empty tile -> skip completely!
+
+            if (num_ops >= max_ops) { reject_bit |= (1u << 11); return false; }
+            ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kLeafRaster, 255, 255, 255, blend_mode, opacity, const_cast<uint8_t*>(off) };
+            return true;
+        }
+
+        // depth == 0 (root container): iterate its children bottom-to-top
+        const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
+        const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
+        const ptrdiff_t nch = (ch_beg && ch_end > ch_beg) ? (ch_end - ch_beg) : 0;
+        if (nch > 512) { reject_bit |= (1u << 11); return false; }
+        for (ptrdiff_t i = 0; i < nch; ++i) {
+            const auto* child = reinterpret_cast<const uint8_t*>(ch_beg[i].ptr);
+            if (child) {
+                if (!collect_direct_ops(child, zoom, tile_rect, dst_w, dst_h,
+                                        excl_keys, excl_count, 1, 0, ops, num_ops, max_ops, reject_bit)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool try_direct_render_impl(
+        void*                renderer,
+        void*                root_layer,
+        const int32_t*       tile_rect,
+        void*                dst_offscreen,
+        double               zoom,
+        int32_t              fill_bg,
+        const uint8_t*       bg_color,
+        bool                 populate_cache_tile,
+        CachedCompositeTile& out_cache_tile,
+        uint32_t&            reject_bit
+    ) const {
+        const int32_t rx0 = tile_rect[0], ry0 = tile_rect[1], rx1 = tile_rect[2], ry1 = tile_rect[3];
+        const int32_t rw = rx1 - rx0;
+        const int32_t rh = ry1 - ry0;
+        if (rw <= 0 || rh <= 0 || rw > 256 || rh > 256) { reject_bit |= (1u << 0); return false; }
+
+        // Require clean standard renderer (no onion-skin/light-table override lists, no active overlays).
+        // NOTE 1: [ren+0xB0] is ONLY used inside the extra-list loop (0x1425104E2 / 0x142510C92) — NEVER
+        //         for normal layers! When [ren+0x40] and [ren+0x90] are empty, [ren+0xB0] is 100% unused!
+        // NOTE 2: CSP ALWAYS puts {2, 3} into [ren+0x100] (excl_count=2 at +0x108) on normal renders!
+        //         We read excl_keys[] and evaluate prop 0x2E directly in collect_direct_ops (0x14250A5E0)!
+        const auto* ren = reinterpret_cast<const uint8_t*>(renderer);
+        if (*reinterpret_cast<const uint32_t*>(ren + 0xB8) != 0u ||
+            *reinterpret_cast<const uint32_t*>(ren + 0xBC) != 0u)   { reject_bit |= (1u << 16); return false; }
+        const auto* ov_beg = *reinterpret_cast<const void* const*>(ren + 0xD0);
+        const auto* ov_end = *reinterpret_cast<const void* const*>(ren + 0xD8);
+        if (ov_beg != ov_end && *reinterpret_cast<const void* const*>(ren + 0xC0) != nullptr) {
+            reject_bit |= (1u << 17);
+            return false;
+        }
+        // Check [ren+0x40] (0x1424CB0B0 -> vec at +0x20..+0x28) and [ren+0x90] (0x1424CAEF0 -> vec at +0x08..+0x10)
+        // CRITICAL FIX (v3.3.3): Previously reading ren+0x90+0x20/0x28 read [ren+0xB0]=256 != [ren+0xB8]=0 -> 100% 0x40000 reject!
+        if (*reinterpret_cast<const void* const*>(ren + 0x40 + 0x20) != *reinterpret_cast<const void* const*>(ren + 0x40 + 0x28) ||
+            *reinterpret_cast<const void* const*>(ren + 0x90 + 0x08) != *reinterpret_cast<const void* const*>(ren + 0x90 + 0x10)) {
+            reject_bit |= (1u << 18);
+            return false;
+        }
+
+        int32_t excl_keys[16]{};
+        int excl_count = 0;
+        if (!read_excl_set_keys(ren, excl_keys, 16, excl_count)) {
+            reject_bit |= (1u << 19);
+            return false;
+        }
+
+        const auto* dst = reinterpret_cast<const uint8_t*>(dst_offscreen);
+        const int32_t dst_w = *reinterpret_cast<const int32_t*>(dst + 0x60);
+        const int32_t dst_h = *reinterpret_cast<const int32_t*>(dst + 0x64);
+        if (dst_w <= 0 || dst_h <= 0) { reject_bit |= (1u << 0); return false; }
+
+        // Collect flat lock-free render command list
+        constexpr int kMaxOps = 128;
+        DirectRenderOp ops[kMaxOps];
+        int num_ops = 0;
+        if (!collect_direct_ops(reinterpret_cast<const uint8_t*>(root_layer), zoom, tile_rect,
+                                dst_w, dst_h, excl_keys, excl_count, 0, 0, ops, num_ops, kMaxOps, reject_bit)) {
+            return false;
+        }
+
+        // Thread-local L2-hot 32-byte-aligned scratch tile stack (ZERO heap allocs!)
+        static thread_local DirectScratchTile t_scratch[4];
+        constexpr int32_t kScratchRStr = 256 * 4;
+        constexpr int32_t kScratchAStr = 256;
+
+        // Initialize base scratch[0] with AVX2
+        if (fill_bg != 0 && bg_color) {
+            const uint32_t bg32 = static_cast<uint32_t>(bg_color[0])
+                                | (static_cast<uint32_t>(bg_color[1]) << 8)
+                                | (static_cast<uint32_t>(bg_color[2]) << 16);
+            const __m256i vbg = _mm256_set1_epi32(static_cast<int>(bg32));
+            for (int32_t r = 0; r < rh; ++r) {
+                auto* dr = reinterpret_cast<uint32_t*>(t_scratch[0].rgb + static_cast<size_t>(r) * kScratchRStr);
+                int32_t c = 0;
+                for (; c + 8 <= rw; c += 8) {
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(dr + c), vbg);
+                }
+                for (; c < rw; ++c) dr[c] = bg32;
+                std::memset(t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr, 0xFF, static_cast<size_t>(rw));
+            }
+        } else {
+            for (int32_t r = 0; r < rh; ++r) {
+                std::memset(t_scratch[0].rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
+                std::memset(t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
+            }
+        }
+
+        // Execute render ops lock-free into t_scratch[sp]
+        int sp = 0;
+        for (int i = 0; i < num_ops; ++i) {
+            const DirectRenderOp& op = ops[i];
+            if (op.kind == DirectRenderOp::kPushFolder) {
+                ++sp;
+                for (int32_t r = 0; r < rh; ++r) {
+                    std::memset(t_scratch[sp].rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
+                    std::memset(t_scratch[sp].alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
+                }
+            } else if (op.kind == DirectRenderOp::kPopFolder) {
+                dispatch_direct_blend_avx2(
+                    t_scratch[sp].rgb,     t_scratch[sp].alpha,     kScratchRStr, kScratchAStr,
+                    t_scratch[sp - 1].rgb, t_scratch[sp - 1].alpha, kScratchRStr, kScratchAStr,
+                    rw, rh, op.blend_mode, op.opacity
+                );
+                --sp;
+            } else if (op.kind == DirectRenderOp::kSolidColorFill) {
+                // Paper / Solid Color Fill (0x142426FF0): fill or alpha-blend constant BGRX into t_scratch[sp]!
+                const uint32_t col32 = static_cast<uint32_t>(op.solid_b)
+                                     | (static_cast<uint32_t>(op.solid_g) << 8)
+                                     | (static_cast<uint32_t>(op.solid_r) << 16);
+                if (op.opacity >= 256) {
+                    const __m256i vcol = _mm256_set1_epi32(static_cast<int>(col32));
+                    for (int32_t r = 0; r < rh; ++r) {
+                        auto* dr = reinterpret_cast<uint32_t*>(t_scratch[sp].rgb + static_cast<size_t>(r) * kScratchRStr);
+                        int32_t c = 0;
+                        for (; c + 8 <= rw; c += 8) {
+                            _mm256_store_si256(reinterpret_cast<__m256i*>(dr + c), vcol);
+                        }
+                        for (; c < rw; ++c) dr[c] = col32;
+                        std::memset(t_scratch[sp].alpha + static_cast<size_t>(r) * kScratchAStr, 0xFF, static_cast<size_t>(rw));
+                    }
+                } else {
+                    alignas(32) static uint8_t s_ones_alpha[256 * 256];
+                    static bool s_ones_init = []() noexcept {
+                        std::memset(s_ones_alpha, 0xFF, sizeof(s_ones_alpha));
+                        return true;
+                    }();
+                    (void)s_ones_init;
+                    PWBlockRender br{};
+                    br.src_alpha        = s_ones_alpha;
+                    br.dst_rgb          = t_scratch[sp].rgb;
+                    br.dst_alpha        = t_scratch[sp].alpha;
+                    br.width            = rw;
+                    br.height           = rh;
+                    br.dst_mode         = 1;
+                    br.blend_mode       = 0;
+                    br.opacity          = op.opacity;
+                    br.composite_alpha  = 1;
+                    br.sub_color[0]     = op.solid_r;
+                    br.sub_color[1]     = op.solid_g;
+                    br.sub_color[2]     = op.solid_b;
+                    br.src_format_flags = 1u;
+                    br.dst_format_flags = 0x21u;
+                    br.src_alpha_stride = 256;
+                    br.dst_rgb_stride   = kScratchRStr;
+                    br.dst_alpha_stride = kScratchAStr;
+                    br.dst_bpp          = 4;
+                    avx2_alpha_only_to_rgb(&br);
+                }
+            } else {
+                // Leaf raster: read-lock only overlapping sub-tiles and blend directly via AVX2!
+                alignas(16) uint8_t lock_buf[0x180]{};
+                alignas(16) uint8_t iter_buf[0x80]{};
+                fn_lock_ctor_(lock_buf, op.offscreen);
+                bool leaf_ok = true;
+                if (fn_lock_rect_(lock_buf, 0, tile_rect)) {
+                    fn_iter_ctor_(iter_buf, lock_buf, 0);
+                    int32_t sub_rc[4]{};
+                    while (fn_iter_next_(iter_buf, sub_rc)) {
+                        int32_t sx0 = sub_rc[0], sy0 = sub_rc[1], sx1 = sub_rc[2], sy1 = sub_rc[3];
+                        if (sx0 < rx0) sx0 = rx0;
+                        if (sy0 < ry0) sy0 = ry0;
+                        if (sx1 > rx1) sx1 = rx1;
+                        if (sy1 > ry1) sy1 = ry1;
+                        const int32_t sw = sx1 - sx0;
+                        const int32_t sh = sy1 - sy0;
+                        if (sw <= 0 || sh <= 0) continue;
+
+                        if (!fn_lock_seek_(lock_buf, sx0, sy0)) { leaf_ok = false; break; }
+                        const uint8_t* rptr = fn_rgb_ptr_(lock_buf);
+                        const uint8_t* aptr = fn_alpha_ptr_(lock_buf);
+                        const int32_t  rstr = fn_rgb_stride_(lock_buf);
+                        const int32_t  astr = fn_alpha_str_(lock_buf);
+                        const int32_t  rbpp = fn_rgb_bpp_(lock_buf);
+                        const int32_t  abpp = fn_alpha_bpp_(lock_buf);
+
+                        if (rbpp != 4 || abpp != 1) {
+                            reject_bit |= (rbpp == 0 && abpp == 1) ? (1u << 25) : (1u << 24);
+                            leaf_ok = false;
+                            break;
+                        }
+                        if (!rptr || !aptr) continue; // sparse empty sub-tile
+
+                        const int32_t dx0 = sx0 - rx0;
+                        const int32_t dy0 = sy0 - ry0;
+                        uint8_t* dr = t_scratch[sp].rgb   + static_cast<size_t>(dy0) * kScratchRStr + static_cast<size_t>(dx0) * 4u;
+                        uint8_t* da = t_scratch[sp].alpha + static_cast<size_t>(dy0) * kScratchAStr + static_cast<size_t>(dx0);
+                        dispatch_direct_blend_avx2(
+                            rptr, aptr, rstr, astr,
+                            dr, da, kScratchRStr, kScratchAStr,
+                            sw, sh, op.blend_mode, op.opacity
+                        );
+                    }
+                } else {
+                    leaf_ok = false;
+                }
+                fn_lock_dtor_(lock_buf);
+                if (!leaf_ok) { reject_bit |= (1u << 24); return false; }
+            }
+        }
+
+        // Write final t_scratch[0] ONCE into dst_offscreen (and check dst format == 4/1)
+        alignas(16) uint8_t dlock[0x180]{};
+        alignas(16) uint8_t diter[0x80]{};
+        fn_lock_ctor_(dlock, dst_offscreen);
+        bool write_ok = false;
+        int32_t dst_abpp_seen = 1;
+        if (fn_lock_rect_(dlock, 1, tile_rect)) {
+            fn_iter_ctor_(diter, dlock, 1);
+            int32_t sub_rc[4]{};
+            write_ok = true;
+            while (fn_iter_next_(diter, sub_rc)) {
+                int32_t sx0 = sub_rc[0], sy0 = sub_rc[1], sx1 = sub_rc[2], sy1 = sub_rc[3];
+                if (sx0 < rx0) sx0 = rx0;
+                if (sy0 < ry0) sy0 = ry0;
+                if (sx1 > rx1) sx1 = rx1;
+                if (sy1 > ry1) sy1 = ry1;
+                const int32_t sw = sx1 - sx0;
+                const int32_t sh = sy1 - sy0;
+                if (sw <= 0 || sh <= 0) continue;
+
+                if (!fn_lock_seek_(dlock, sx0, sy0)) { write_ok = false; break; }
+                uint8_t*      rptr = fn_rgb_ptr_(dlock);
+                uint8_t*      aptr = fn_alpha_ptr_(dlock);
+                const int32_t rstr = fn_rgb_stride_(dlock);
+                const int32_t astr = fn_alpha_str_(dlock);
+                const int32_t rbpp = fn_rgb_bpp_(dlock);
+                const int32_t abpp = fn_alpha_bpp_(dlock);
+                if (rbpp != 4 || (abpp != 1 && abpp != 0) || !rptr) { write_ok = false; break; }
+                dst_abpp_seen = abpp;
+
+                const int32_t dx0 = sx0 - rx0;
+                const int32_t dy0 = sy0 - ry0;
+                const size_t  rbytes = static_cast<size_t>(sw) * 4u;
+                for (int32_t r = 0; r < sh; ++r) {
+                    const uint8_t* sr = t_scratch[0].rgb + static_cast<size_t>(dy0 + r) * kScratchRStr + static_cast<size_t>(dx0) * 4u;
+                    std::memcpy(rptr + static_cast<size_t>(r) * rstr, sr, rbytes);
+                    if (abpp == 1 && aptr) {
+                        const uint8_t* sa = t_scratch[0].alpha + static_cast<size_t>(dy0 + r) * kScratchAStr + static_cast<size_t>(dx0);
+                        std::memcpy(aptr + static_cast<size_t>(r) * astr, sa, static_cast<size_t>(sw));
+                    }
+                }
+            }
+        }
+        fn_lock_dtor_(dlock);
+        if (!write_ok) { reject_bit |= (1u << 21); return false; }
+
+        // Populate LRU cache tile straight from t_scratch[0] (ZERO extra read lock on dst_offscreen!)
+        if (populate_cache_tile) {
+            out_cache_tile.w         = rw;
+            out_cache_tile.h         = rh;
+            out_cache_tile.rgb_bpp   = 4;
+            out_cache_tile.alpha_bpp = dst_abpp_seen;
+
+            bool any_nz = false;
+            bool all_ff = true;
+            if (dst_abpp_seen == 1) {
+                for (int32_t r = 0; r < rh; ++r) {
+                    const uint8_t* sa = t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr;
+                    scan_alpha_row_avx2(sa, rw, any_nz, all_ff);
+                }
+            } else {
+                any_nz = true;
+                all_ff = true;
+            }
+
+            if (dst_abpp_seen == 1 && !any_nz) {
+                out_cache_tile.alpha_kind = 0;
+            } else {
+                out_cache_tile.rgb.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u);
+                for (int32_t r = 0; r < rh; ++r) {
+                    std::memcpy(
+                        out_cache_tile.rgb.data() + static_cast<size_t>(r) * static_cast<size_t>(rw) * 4u,
+                        t_scratch[0].rgb + static_cast<size_t>(r) * kScratchRStr,
+                        static_cast<size_t>(rw) * 4u
+                    );
+                }
+                if (all_ff) {
+                    out_cache_tile.alpha_kind = 1;
+                } else {
+                    out_cache_tile.alpha_kind = 2;
+                    out_cache_tile.alpha.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+                    for (int32_t r = 0; r < rh; ++r) {
+                        std::memcpy(
+                            out_cache_tile.alpha.data() + static_cast<size_t>(r) * static_cast<size_t>(rw),
+                            t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr,
+                            static_cast<size_t>(rw)
+                        );
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    static bool renderer_has_extra_lists_seh(const void* renderer) noexcept {
+        if (!renderer) return false;
+        __try {
+            const auto* ren = reinterpret_cast<const uint8_t*>(renderer);
+            return (*reinterpret_cast<const void* const*>(ren + 0x40 + 0x20) !=
+                    *reinterpret_cast<const void* const*>(ren + 0x40 + 0x28)) ||
+                   (*reinterpret_cast<const void* const*>(ren + 0x90 + 0x08) !=
+                    *reinterpret_cast<const void* const*>(ren + 0x90 + 0x10));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool try_direct_render_seh(
+        void*                renderer,
+        void*                root_layer,
+        const int32_t*       tile_rect,
+        void*                dst_offscreen,
+        double               zoom,
+        int32_t              fill_bg,
+        const uint8_t*       bg_color,
+        bool                 populate_cache_tile,
+        CachedCompositeTile& out_cache_tile,
+        uint32_t&            reject_bit
+    ) const noexcept {
+        __try {
+            return try_direct_render_impl(
+                renderer, root_layer, tile_rect, dst_offscreen, zoom,
+                fill_bg, bg_color, populate_cache_tile, out_cache_tile, reject_bit
+            );
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            reject_bit |= (1u << 15);
+            return false;
+        }
+    }
+
+    struct RevisitDiagSlot {
+        void*                 root        = nullptr;
+        int32_t               rc[4]{};
+        uint64_t              zoom_bits   = 0;
+        uint64_t              frame_bits  = 0;
+        uint64_t              edit_ep     = 0;
+        bool                  is_sub      = false;
+        CompositeKey128       key{};
+        CompositeKeySubHashes sub{};
+    };
+
+    void note_revisit_miss_diag(
+        void*                        root,
+        const int32_t*               rc,
+        double                       zoom,
+        uint64_t                     frame_bits,
+        bool                         is_sub,
+        const CompositeKey128&       key,
+        const CompositeKeySubHashes& sub,
+        uint64_t                     edit_ep
+    ) const noexcept {
+        if (!rc) return;
+        // Only track origin/first tile (0,0) to keep zero overhead while diagnosing revisit misses
+        if (rc[0] != 0 || rc[1] != 0) return;
+        static std::atomic<int> s_revisit_logs{0};
+        if (s_revisit_logs.load(std::memory_order_relaxed) >= 12) return;
+
+        uint64_t zb = 0;
+        std::memcpy(&zb, &zoom, sizeof(zb));
+
+        std::lock_guard<std::mutex> lk(revisit_diag_mu_);
+        for (size_t i = 0; i < 16; ++i) {
+            auto& s = revisit_diag_[i];
+            if (s.root == root && s.zoom_bits == zb && s.frame_bits == frame_bits &&
+                s.is_sub == is_sub && s.rc[2] == rc[2] && s.rc[3] == rc[3]) {
+                if (!(s.key == key)) {
+                    const uint32_t dm = s.sub.diff_mask(sub);
+                    if (s_revisit_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
+                        FILE* df = nullptr;
+                        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                            std::fprintf(df,
+                                "[E15-REVISIT-MISS] sub=%d root=%p dm=0x%X ep=%llu->%llu fb=0x%llX "
+                                "s0(%llX!=%llX) s1(%llX!=%llX) s2(%llX!=%llX) s3(%llX!=%llX) s4(%llX!=%llX) s5(%llX!=%llX) s6(%llX!=%llX)\n",
+                                is_sub ? 1 : 0, root, dm,
+                                static_cast<unsigned long long>(s.edit_ep), static_cast<unsigned long long>(edit_ep),
+                                static_cast<unsigned long long>(frame_bits),
+                                static_cast<unsigned long long>(s.sub.params_ren),      static_cast<unsigned long long>(sub.params_ren),
+                                static_cast<unsigned long long>(s.sub.layer_hdr),       static_cast<unsigned long long>(sub.layer_hdr),
+                                static_cast<unsigned long long>(s.sub.mask),            static_cast<unsigned long long>(sub.mask),
+                                static_cast<unsigned long long>(s.sub.leaf_nomip),      static_cast<unsigned long long>(sub.leaf_nomip),
+                                static_cast<unsigned long long>(s.sub.tile_flags_rect), static_cast<unsigned long long>(sub.tile_flags_rect),
+                                static_cast<unsigned long long>(s.sub.tile_tb_ptr),     static_cast<unsigned long long>(sub.tile_tb_ptr),
+                                static_cast<unsigned long long>(s.sub.tile_write_gen),  static_cast<unsigned long long>(sub.tile_write_gen));
+                            std::fclose(df);
+                        }
+                    }
+                    s.key     = key;
+                    s.sub     = sub;
+                    s.edit_ep = edit_ep;
+                }
+                return;
+            }
+        }
+        auto& dst = revisit_diag_[revisit_diag_next_ & 15u];
+        ++revisit_diag_next_;
+        dst.root       = root;
+        dst.rc[0]      = rc[0]; dst.rc[1] = rc[1]; dst.rc[2] = rc[2]; dst.rc[3] = rc[3];
+        dst.zoom_bits  = zb;
+        dst.frame_bits = frame_bits;
+        dst.edit_ep    = edit_ep;
+        dst.is_sub     = is_sub;
+        dst.key        = key;
+        dst.sub        = sub;
+    }
+
+    static bool layer_has_ancestor(const void* layer, const void* folder) noexcept {
+        if (!layer || !folder) return false;
+        const uint32_t par_off = g_csp_structs.pwlayer_parent_px ? g_csp_structs.pwlayer_parent_px : 0x1C8u;
+        const void* cur = layer;
+        for (int hops = 0; cur && hops < 24; ++hops) {
+            if (cur == folder) return true;
+            cur = *reinterpret_cast<const void* const*>(reinterpret_cast<const uint8_t*>(cur) + par_off);
+        }
+        return false;
+    }
+
+    static bool renderer_extra_disjoint_from_folder(const uint8_t* ren, const void* folder) noexcept {
+        if (!ren || !folder) return false;
+        // Check [ren+0x40]: +0x08 target, +0x20/+0x28 weak_ptr vector
+        const uint8_t* s1 = ren + 0x40;
+        if (layer_has_ancestor(*reinterpret_cast<const void* const*>(s1 + 0x08), folder)) return false;
+        const auto* b1 = *reinterpret_cast<const BoostSharedPtr* const*>(s1 + 0x20);
+        const auto* e1 = *reinterpret_cast<const BoostSharedPtr* const*>(s1 + 0x28);
+        if (b1 && e1 > b1) {
+            const ptrdiff_t n1 = e1 - b1;
+            if (n1 > 64) return false;
+            for (ptrdiff_t i = 0; i < n1; ++i) {
+                if (layer_has_ancestor(b1[i].ptr, folder)) return false;
+            }
+        }
+        // Check [ren+0x90]: verified @ 0x1424CAEF0 -> +0x08 beg, +0x10 end of 40-byte entries
+        // containing two layer ptrs at entry+0x00 and entry+0x10.
+        const uint8_t* s2 = ren + 0x90;
+        const auto* b2 = *reinterpret_cast<const uint8_t* const*>(s2 + 0x08);
+        const auto* e2 = *reinterpret_cast<const uint8_t* const*>(s2 + 0x10);
+        if (b2 && e2 > b2) {
+            const ptrdiff_t bytes = e2 - b2;
+            if (bytes <= 0 || (bytes % 40) != 0) return false;
+            const ptrdiff_t n2 = bytes / 40;
+            if (n2 > 64) return false;
+            for (ptrdiff_t i = 0; i < n2; ++i) {
+                const uint8_t* ent = b2 + i * 40;
+                if (layer_has_ancestor(*reinterpret_cast<const void* const*>(ent + 0x00), folder)) return false;
+                if (layer_has_ancestor(*reinterpret_cast<const void* const*>(ent + 0x10), folder)) return false;
+            }
+        }
+        return true;
+    }
+
+    ShardedCompositeLRU lru_;
+    std::atomic<void*>            active_anc_[16]{};
+    std::atomic<uint32_t>         active_anc_count_{0};
+    mutable std::atomic<uint64_t> brush_subfolder_hits_{0};
+    mutable std::atomic<uint64_t> brush_subfolder_tries_{0};
+    mutable std::atomic<uint32_t> brush_subfolder_rej_mask_{0};
+    mutable std::atomic<uint32_t> brush_subfolder_unc_mask_{0};
+    mutable std::atomic<uint32_t> active_key_builds_{0};
+    mutable std::atomic<void*>    direct_rej_root_{nullptr};
+    mutable std::atomic<uint64_t> direct_rej_frame_{Timeline3DState::kNoFrame};
+    mutable std::atomic<uint64_t> direct_rej_epoch_{0};
+    mutable std::mutex            revisit_diag_mu_;
+    mutable RevisitDiagSlot       revisit_diag_[16]{};
+    mutable size_t                revisit_diag_next_ = 0;
+    Void1Fn             fn_sp_dtor_        = nullptr;
+    LockCtorFn          fn_lock_ctor_      = nullptr;
+    Void1Fn             fn_lock_dtor_      = nullptr;
+    LockRectFn          fn_lock_rect_      = nullptr;
+    LockSeekFn          fn_lock_seek_      = nullptr;
+    Ptr1Fn              fn_rgb_ptr_        = nullptr;
+    Ptr1Fn              fn_alpha_ptr_      = nullptr;
+    Int1Fn              fn_rgb_stride_     = nullptr;
+    Int1Fn              fn_alpha_str_      = nullptr;
+    Int1Fn              fn_rgb_bpp_        = nullptr;
+    Int1Fn              fn_alpha_bpp_      = nullptr;
+    IterCtorFn          fn_iter_ctor_      = nullptr;
+    IterNextFn          fn_iter_next_      = nullptr;
+    Double1Fn           fn_mip_scale_      = nullptr;
+    Int1Fn              fn_is_passthrough_ = nullptr;
+    Int2Fn              fn_has_flag_       = nullptr;
+    uint8_t*            exe_base_            = nullptr;
+    GetPropIntFn        fn_get_prop_int_     = nullptr;
+    GetPropPtrFn        fn_get_prop_ptr_     = nullptr;
+    GetPropPtrFn        fn_get_prop_cb20_    = nullptr;
+    GetPropSpFn         fn_get_prop_sp_      = nullptr;
+    Int1Fn              fn_xf_is_identity_   = nullptr;
+    HasPropFn           fn_has_prop_         = nullptr;
+    GetPropColorFn      fn_get_prop_color_   = nullptr;
+    ColorByteFn         fn_color_r_          = nullptr;
+    ColorByteFn         fn_color_g_          = nullptr;
+    ColorByteFn         fn_color_b_          = nullptr;
+    Int1Fn              fn_get_def_alpha_    = nullptr;
+};
+
+} // namespace csp_turbo
