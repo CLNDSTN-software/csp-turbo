@@ -191,7 +191,11 @@ public:
             mc.trace_verbose            = GetPrivateProfileIntW(L"migration", L"trace_verbose", 1, ini_path) != 0;
             mc.enable_crash_tracer      = GetPrivateProfileIntW(L"migration", L"enable_crash_tracer", 1, ini_path) != 0;
             mc.crash_loop_guard         = GetPrivateProfileIntW(L"migration", L"crash_loop_guard", 1, ini_path) != 0;
+#ifdef CSP_TURBO_SINGLE_DLL
+            mc.auto_resolve_new_version = false;
+#else
             mc.auto_resolve_new_version = GetPrivateProfileIntW(L"migration", L"auto_resolve_new_version", 1, ini_path) != 0;
+#endif
 
             wchar_t raw[1024]{};
             GetPrivateProfileStringW(L"migration", L"skip_rvas", L"", raw, 1024, ini_path);

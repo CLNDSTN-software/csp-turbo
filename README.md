@@ -48,19 +48,34 @@ All panels register as native dockable Clip Studio Paint palettes in the `Window
 
 Requires Visual Studio 2022 or newer with the Desktop C++ x64 build tools, PowerShell (`pwsh`), and Python 3 (`py -3`).
 
+### Single-file end-user release (`bin/CSP-Turbo.dll`)
+
+Embeds the verified symbol map directly into one standalone DLL with no external runtime dependencies, no hot-reload shim, and no Developer section.
+
 ```powershell
-# Build CSP-Turbo-Core.dll (bin\), CSP-Turbo.dll (cpp\csp_turbo\build\), and unit tests
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\cpp\csp_turbo\build.ps1
+# Build standalone single-file bin\CSP-Turbo.dll + unit tests
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\cpp\csp_turbo\build.ps1 -ReleaseSingleDll
 
 # Run unit and bit-exact parity tests
 .\cpp\csp_turbo\build\csp_turbo_tests.exe
+
+# Verify hook prologues, OS-only imports, and isolated 1-file LoadLibrary smoke test
+py -3 .\scripts\verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --isolated
+```
+
+### Developer hot-reload build (`bin/CSP-Turbo-Core.dll` + loader shim)
+
+```powershell
+# Build CSP-Turbo-Core.dll (bin\), loader shim CSP-Turbo.dll (cpp\csp_turbo\build\), and unit tests
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\cpp\csp_turbo\build.ps1
 
 # Verify hook prologues against installed CLIPStudioPaint.exe
 py -3 .\scripts\verify_csp_turbo_dll.py
 ```
 
-## Installation
+## Installation (1 File)
 
-1. Copy `cpp/csp_turbo/build/CSP-Turbo.dll`, `bin/CSP-Turbo-Core.dll`, `csp_turbo.ini`, and the `profiles/` folder into your Clip Studio Paint `PlugIn\PAINT\` directory (or compile the loader shim with `-DCSP_TURBO_CORE_DIR` to point at a separate core directory).
-2. Launch Clip Studio Paint. Press `Ctrl+Alt+T` or open `Window -> CSP Turbo` to configure settings.
-3. To disable CSP-Turbo without removing files, create an empty file named `DISABLED` next to `CSP-Turbo-Core.dll` or set `enabled=0` in `csp_turbo.ini`.
+1. Copy the single `CSP-Turbo.dll` (built with `-ReleaseSingleDll`) into your Clip Studio Paint plugin folder:
+   `C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\PlugIn\PAINT\CSP-Turbo.dll`
+2. Launch Clip Studio Paint. Press `Ctrl+Alt+T` or open `Window -> CSP Turbo` to configure settings. Settings, backups, actions, and logs are saved automatically under `%LOCALAPPDATA%\CSP-Turbo\`.
+3. To disable CSP-Turbo without removing the DLL, create an empty file named `DISABLED` in `%LOCALAPPDATA%\CSP-Turbo\` (or next to `CSP-Turbo.dll`), or turn Turbo off in the panel. To uninstall, delete `CSP-Turbo.dll`.

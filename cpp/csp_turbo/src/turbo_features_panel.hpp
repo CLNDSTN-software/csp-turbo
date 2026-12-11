@@ -2361,13 +2361,15 @@ private:
                 end_section(g0);
             }
 
-            // 3. Developer (folded shut by default)
+#ifndef CSP_TURBO_SINGLE_DLL
+            // 3. Developer (folded shut by default; hidden in single-DLL end-user builds)
             if (begin_section(kWSecGenDev, L"Developer", false, kWNone, 0, 0, g0)) {
                 add_chk(kWChkAutoHotReload, L"Reload new builds without a restart", ix, y, iw); y += 20;
                 add_help(L"A reload empties the frame cache, so the first scrub after it is slower.", ix, y, iw, 22, 6);
                 add_btn(kWBtnHotReloadNow, L"Reload now", ix, y, std::min(150, iw), false); y += 28;
                 end_section(g0);
             }
+#endif
         }
 
         add_help(L"Changes apply right away and save to csp_turbo.ini", gx + 2, y, gw - 4, 0, 10);

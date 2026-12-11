@@ -5,10 +5,13 @@
 """
 from __future__ import annotations
 
+import argparse
 import ctypes
 import hashlib
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -16,6 +19,11 @@ from map_vtables import PE64Analyzer
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Verify CSP-Turbo DLL hooks, symbol map, and LoadLibrary smoke test.")
+    parser.add_argument("--dll", type=str, default=None, help="Path to DLL to smoke-test (default: bin/CSP-Turbo-Core.dll)")
+    parser.add_argument("--isolated", action="store_true", help="Copy DLL to an empty temp folder with no profiles/ or INI before LoadLibrary smoke test")
+    args = parser.parse_args()
+
     repo_root = Path(__file__).resolve().parent.parent
     exe = Path(r"C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\CLIPStudioPaint.exe")
     dll_src = (repo_root / "cpp" / "csp_turbo" / "src" / "dllmain.cpp").read_text(encoding="utf-8")
@@ -228,14 +236,35 @@ def main() -> None:
         assert not bad_syms, f"Unknown require_engine symbols in {qnames[0]}: {bad_syms}"
     print(f"[PASS] Symbol map {map_path.name} verified byte-for-byte (hooks={map_hooks}, helpers={map_helpers}, structs={map_structs}) + all require_engine gates validated")
 
-    dll_path = str(repo_root / "bin" / "CSP-Turbo-Core.dll")
-    h = ctypes.WinDLL(dll_path)
+    dll_file = Path(args.dll) if args.dll else (repo_root / "bin" / "CSP-Turbo-Core.dll")
+    assert dll_file.exists(), f"DLL not found: {dll_file}"
+
+    # Verify the compiled DLL imports ONLY built-in Windows OS DLLs (zero external VC++ runtime dependencies)
+    dll_pe = PE64Analyzer(dll_file)
+    imported_dlls = sorted({v.split("!")[0].lower() for v in dll_pe.iat_map.values()})
+    allowed_prefixes = ("kernel32.dll", "user32.dll", "gdi32.dll", "shell32.dll", "winmm.dll",
+                        "msimg32.dll", "version.dll", "bcrypt.dll", "ole32.dll", "advapi32.dll",
+                        "api-ms-win-")
+    bad_imports = [d for d in imported_dlls if not d.startswith(allowed_prefixes)]
+    assert not bad_imports, f"Unexpected non-OS DLL imports in {dll_file.name}: {bad_imports}"
+    print(f"[PASS] {dll_file.name} imports only built-in Windows OS DLLs ({len(imported_dlls)} DLLs, {dll_file.stat().st_size / (1024*1024):.2f} MB)")
+
+    smoke_dir = None
+    smoke_path = str(dll_file)
+    if args.isolated:
+        smoke_dir = Path(tempfile.mkdtemp(prefix="csp_turbo_iso_"))
+        iso_dll = smoke_dir / dll_file.name
+        shutil.copy2(dll_file, iso_dll)
+        smoke_path = str(iso_dll)
+
+    h = ctypes.WinDLL(smoke_path)
     fn = h.TriglavPluginCall
     fn.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     res = ctypes.c_int(-99)
     fn(ctypes.byref(res), None, 0x101, None)
     assert res.value == 0, f"Unexpected TriglavPluginCall result: {res.value}"
-    print(f"[PASS] {len(hooks)}/{len(hooks)} 5.2.1.0 hooks + LoadLibrary smoke test passed (result={res.value}, popup-free!)")
+    mode_tag = "isolated 1-file LoadLibrary" if args.isolated else "LoadLibrary"
+    print(f"[PASS] {len(hooks)}/{len(hooks)} 5.2.1.0 hooks + {mode_tag} smoke test passed (result={res.value}, popup-free!)")
 
 
 if __name__ == "__main__":

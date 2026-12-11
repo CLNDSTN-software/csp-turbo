@@ -4788,6 +4788,28 @@ static int run_symbol_table_tests() {
         }
     }
 
+    // 3b. Built-in embedded symbol map loader (1-file single-DLL install with no profiles/ folder on disk)
+    {
+        CspSymbolTable emb;
+        const char* sha521 = "7bc7853a7d059cf523db43dafbf533db8b2c8904f79eec1a4096093a3552dab7";
+        const bool ok_emb = emb.load_embedded_map_for_test(sha521) &&
+                            emb.hook_count() == 138 &&
+                            emb.helper_count() >= 151 &&
+                            emb.struct_count() >= 19 &&
+                            emb.helper_rva("PWView::ConvertToWindow") == 0x19F5010ULL;
+        CspSymbolTable emb_bad;
+        const bool bad_rejected = !emb_bad.load_embedded_map_for_test(
+            "7bc7853a00000000000000000000000000000000000000000000000000000000");
+        if (!ok_emb || !bad_rejected) {
+            std::printf("  [FAIL] CspSymbolTable embedded map failed (ok=%d hooks=%zu helpers=%zu structs=%zu bad_rej=%d)\n",
+                        ok_emb ? 1 : 0, emb.hook_count(), emb.helper_count(), emb.struct_count(), bad_rejected ? 1 : 0);
+            ++fails;
+        } else {
+            std::printf("  [PASS] CspSymbolTable embedded symbol map (138 hooks, %zu helpers, %zu structs, SHA mismatch rejected)\n",
+                        emb.helper_count(), emb.struct_count());
+        }
+    }
+
     // 4. Runtime PE Import Directory (IAT) resolver on current test process
     {
         HMODULE hSelf = GetModuleHandleW(nullptr);

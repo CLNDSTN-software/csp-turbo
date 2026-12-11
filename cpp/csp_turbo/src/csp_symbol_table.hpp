@@ -27,6 +27,9 @@
 #include <windows.h>
 
 #include "turbo_paths.hpp"
+#ifdef CSP_TURBO_HAS_EMBEDDED_MAP
+#include "embedded_symbol_map.hpp"
+#endif
 
 #include <cctype>
 #include <cstdint>
@@ -343,15 +346,33 @@ public:
             return false;
         }
 
-        // Build map path: <profiles>\csp_<first8>.map
+        // Build map path: <profiles>\csp_<first8>.map (external disk override takes priority,
+        // then %LOCALAPPDATA%\CSP-Turbo\profiles\, then built-in embedded map inside the DLL).
         wchar_t sha8[12]{};
         for (int i = 0; i < 8; ++i) {
             sha8[i] = static_cast<wchar_t>(std::tolower(static_cast<unsigned char>(host_sha256_lower[i])));
         }
         wchar_t map_path[MAX_PATH]{};
+        wchar_t source_desc[MAX_PATH]{};
         swprintf_s(map_path, L"%ls\\csp_%ls.map", profiles_dir(), sha8);
 
-        if (!load_map_file(map_path, host_sha256_lower, log_fn)) {
+        bool loaded = load_map_file(map_path, host_sha256_lower, log_fn);
+        if (loaded) {
+            wcsncpy_s(source_desc, map_path, _TRUNCATE);
+        } else {
+            wchar_t data_map_path[MAX_PATH]{};
+            swprintf_s(data_map_path, L"%ls\\csp_%ls.map", paths::data_profiles_dir(), sha8);
+            if (_wcsicmp(data_map_path, map_path) != 0 &&
+                load_map_file(data_map_path, host_sha256_lower, log_fn)) {
+                loaded = true;
+                wcsncpy_s(source_desc, data_map_path, _TRUNCATE);
+            }
+        }
+        if (!loaded && load_embedded_map(host_sha256_lower, log_fn)) {
+            loaded = true;
+            swprintf_s(source_desc, L"embedded:csp_%ls.map", sha8);
+        }
+        if (!loaded) {
             return false;
         }
 
@@ -363,7 +384,7 @@ public:
             snprintf(
                 buf, sizeof(buf),
                 "[CSP-Turbo SymTable] Loaded %ls (ver=%s hooks=%zu helpers=%zu globals=%zu structs=%zu rtti_vt=%zu iat=%zu)",
-                map_path,
+                source_desc,
                 loaded_version_.c_str(),
                 hooks_.size(),
                 helpers_.size(),
@@ -381,6 +402,12 @@ public:
     bool load_map_file_for_test(const wchar_t* path, const char* expected_sha256) {
         reset();
         return load_map_file(path, expected_sha256, nullptr);
+    }
+
+    // Standalone embedded-map loader for unit tests (no disk file required)
+    bool load_embedded_map_for_test(const char* expected_sha256) {
+        reset();
+        return load_embedded_map(expected_sha256, nullptr);
     }
 
     bool is_loaded() const noexcept { return map_loaded_ && map_sha_matched_; }
@@ -605,6 +632,40 @@ private:
         CloseHandle(h);
         if (!ok || rd == 0) return false;
         content.resize(rd);
+        return load_map_text(content.data(), content.size(), expected_sha256, log_fn);
+    }
+
+    bool load_embedded_map(const char* expected_sha256, LogFn log_fn) {
+#ifdef CSP_TURBO_HAS_EMBEDDED_MAP
+        if (!expected_sha256 || std::strlen(expected_sha256) < 8) return false;
+        char sha8[9]{};
+        for (int i = 0; i < 8; ++i) {
+            sha8[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(expected_sha256[i])));
+        }
+        for (size_t i = 0; i < embedded_maps::kCount; ++i) {
+            const auto& entry = embedded_maps::kMaps[i];
+            if (entry.sha8 && _stricmp(entry.sha8, sha8) == 0 && entry.data && entry.size > 0) {
+                if (load_map_text(entry.data, entry.size, expected_sha256, log_fn)) {
+                    return true;
+                }
+            }
+        }
+#else
+        (void)expected_sha256;
+        (void)log_fn;
+#endif
+        return false;
+    }
+
+    bool load_map_text(const char* raw_data, size_t raw_len, const char* expected_sha256, LogFn log_fn) {
+        if (!raw_data || raw_len == 0) return false;
+        loaded_version_.clear();
+        loaded_sha256_.clear();
+        hooks_.clear();
+        helpers_.clear();
+        globals_.clear();
+        structs_.clear();
+        const std::string content(raw_data, raw_len);
 
         enum Section { kNone, kMeta, kHooks, kHelpers, kGlobals, kStructs, kVtables };
         Section sec = kNone;

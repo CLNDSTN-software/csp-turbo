@@ -85,12 +85,14 @@ struct ResolvedPaths {
     wchar_t data_dir[MAX_PATH]{};
     wchar_t log_dir[MAX_PATH]{};
     wchar_t profiles_dir[MAX_PATH]{};
+    wchar_t data_profiles_dir[MAX_PATH]{};
     wchar_t history_dir[MAX_PATH]{};
     wchar_t actions_dir[MAX_PATH]{};
 
     wchar_t core_src_path[MAX_PATH]{};
     wchar_t shadow_dir[MAX_PATH]{};
     wchar_t kill_switch_path[MAX_PATH]{};
+    wchar_t data_kill_switch_path[MAX_PATH]{};
     wchar_t shim_log_path[MAX_PATH]{};
 
     wchar_t ini_primary[MAX_PATH]{};
@@ -204,14 +206,16 @@ inline const ResolvedPaths& get() noexcept {
         copy_w(s_paths.root_dir,     root);
         copy_w(s_paths.data_dir,     data);
         copy_w(s_paths.log_dir,      logs);
-        copy_w(s_paths.profiles_dir, prof);
-        copy_w(s_paths.history_dir,  hist);
-        copy_w(s_paths.actions_dir,  acts);
+        copy_w(s_paths.profiles_dir,      prof);
+        copy_w(s_paths.data_profiles_dir, data + L"\\profiles");
+        copy_w(s_paths.history_dir,       hist);
+        copy_w(s_paths.actions_dir,       acts);
 
-        copy_w(s_paths.core_src_path,    bin + L"\\CSP-Turbo-Core.dll");
-        copy_w(s_paths.shadow_dir,       bin + L"\\loaded");
-        copy_w(s_paths.kill_switch_path, bin + L"\\DISABLED");
-        copy_w(s_paths.shim_log_path,    logs + L"\\csp_turbo_shim.log");
+        copy_w(s_paths.core_src_path,         bin + L"\\CSP-Turbo-Core.dll");
+        copy_w(s_paths.shadow_dir,            bin + L"\\loaded");
+        copy_w(s_paths.kill_switch_path,      bin + L"\\DISABLED");
+        copy_w(s_paths.data_kill_switch_path, data + L"\\DISABLED");
+        copy_w(s_paths.shim_log_path,         logs + L"\\csp_turbo_shim.log");
 
         copy_w(s_paths.ini_primary,        cfg_dir + L"\\csp_turbo.ini");
         copy_w(s_paths.ini_fallback,       root + L"\\csp_turbo.ini");
@@ -268,12 +272,14 @@ inline const wchar_t* root_dir() noexcept              { return detail::get().ro
 inline const wchar_t* data_dir() noexcept              { return detail::get().data_dir; }
 inline const wchar_t* log_dir() noexcept               { return detail::get().log_dir; }
 inline const wchar_t* profiles_dir() noexcept          { return detail::get().profiles_dir; }
+inline const wchar_t* data_profiles_dir() noexcept     { return detail::get().data_profiles_dir; }
 inline const wchar_t* history_dir() noexcept           { return detail::get().history_dir; }
 inline const wchar_t* actions_dir() noexcept           { return detail::get().actions_dir; }
 
 inline const wchar_t* core_src_path() noexcept         { return detail::get().core_src_path; }
 inline const wchar_t* shadow_dir() noexcept            { return detail::get().shadow_dir; }
 inline const wchar_t* kill_switch_path() noexcept      { return detail::get().kill_switch_path; }
+inline const wchar_t* data_kill_switch_path() noexcept { return detail::get().data_kill_switch_path; }
 inline const wchar_t* shim_log_path() noexcept         { return detail::get().shim_log_path; }
 
 inline const wchar_t* ini_primary_path() noexcept      { return detail::get().ini_primary; }

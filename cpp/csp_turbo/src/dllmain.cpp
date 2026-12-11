@@ -3081,7 +3081,11 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     g_cfg.smooth_zoom_rotate         = fresh.smooth_zoom_rotate;
     g_cfg.smooth_zoom_speed          = fresh.smooth_zoom_speed;
     g_cfg.rotate_from_drag_start     = fresh.rotate_from_drag_start;
+#ifdef CSP_TURBO_SINGLE_DLL
+    g_cfg.auto_hot_reload            = false;
+#else
     g_cfg.auto_hot_reload            = fresh.auto_hot_reload;
+#endif
     const bool prev_pan_cache        = g_cfg.exp_panning_folder_cache;
     const bool prev_r3d_cache        = g_cfg_ext.exp_render3d_tile_cache;
     const bool prev_tl_ui_turbo      = g_cfg_ext.exp_timeline_ui_turbo;
@@ -3296,6 +3300,7 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
             }
             toggle_was_down = tog_down;
 
+#ifndef CSP_TURBO_SINGLE_DLL
             if (prof_down && !profile_was_down) {
                 if (g_profiler.is_running()) {
                     g_profile_cancel.store(true, std::memory_order_relaxed);
@@ -3304,6 +3309,10 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
                 }
             }
             profile_was_down = prof_down;
+#else
+            (void)prof_down;
+            (void)profile_was_down;
+#endif
 
             if (panel_down && !panel_was_down) {
                 play_turbo_sound(TurboSoundId::PanelToggle);
@@ -3311,10 +3320,15 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
             }
             panel_was_down = panel_down;
 
+#ifndef CSP_TURBO_SINGLE_DLL
             if (reload_down && !reload_was_down) {
                 g_hot_reload_requested.store(true, std::memory_order_release);
             }
             reload_was_down = reload_down;
+#else
+            (void)reload_down;
+            (void)reload_was_down;
+#endif
         } else {
             toggle_was_down  = false;
             profile_was_down = false;
@@ -3322,6 +3336,7 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
             reload_was_down  = false;
         }
 
+#ifndef CSP_TURBO_SINGLE_DLL
         // Manual hot-reload request (Ctrl+Alt+R or CSP Turbo panel button)
         if (g_hot_reload_requested.exchange(false, std::memory_order_acq_rel)) {
             const uint64_t cur_dll = get_file_mtime(hot_reload_sec::core_src_path());
@@ -3344,6 +3359,12 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
                 }
             }
         }
+#else
+        (void)last_dll_mtime;
+        (void)pending_dll_mtime;
+        (void)pending_dll_seen_ms;
+        (void)last_dll_ms;
+#endif
 
         // v3.7.54: Always poll brief HUD pill expiry even when CSP is idle or Turbo is OFF,
         // so "CSP-Turbo: ON / OFF" pills erase cleanly after 1.4s without moving the CSP window!
@@ -10798,8 +10819,20 @@ static void initialize_once() {
         &self_pin
     );
 
+    // Kill switch: if a DISABLED file exists next to the DLL or in %LOCALAPPDATA%\CSP-Turbo, run stock CSP.
+    if (GetFileAttributesW(paths::kill_switch_path()) != INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(paths::data_kill_switch_path()) != INVALID_FILE_ATTRIBUTES) {
+        log_init("[CSP-Turbo] DISABLED file detected; running Clip Studio Paint stock.");
+        return;
+    }
+
     g_cfg     = load_config(resolve_ini_path());
     g_cfg_ext = load_config_ext(resolve_ini_path());
+    g_cfg.feature_turbo_prefs_ui = false;
+    g_cfg.toggle_vk              = 0;
+#ifdef CSP_TURBO_SINGLE_DLL
+    g_cfg.auto_hot_reload        = false;
+#endif
     g_live_enabled.store(g_cfg.enabled, std::memory_order_release);
     g_stats.live_enabled.store(g_cfg.enabled, std::memory_order_relaxed);
 
@@ -10838,9 +10871,11 @@ static void initialize_once() {
         g_hot_pool = &g_hot_pool_storage;
     }
 
+#ifndef CSP_TURBO_SINGLE_DLL
     // Record current on-disk core DLL SHA-256 so auto-watch only reloads future builds
     uint64_t boot_sz = 0;
     hot_reload_sec::hash_file_only(hot_reload_sec::core_src_path(), &boot_sz, g_loaded_core_sha256);
+#endif
 
     g_ui_cache.init(base);
     g_sqlite_turbo.init(base);
@@ -10921,6 +10956,9 @@ static void initialize_once() {
                   g_hot_pool ? g_hot_pool->iat_count() : 0u);
     log_init(msg);
 
+#ifdef CSP_TURBO_SINGLE_DLL
+    g_flusher_thread = CreateThread(nullptr, 0, stats_flusher_proc, nullptr, 0, nullptr);
+#else
     g_profiler.set_recorder_enabled(g_cfg.profile_ring_enabled);
     g_profiler.set_auto_write_enabled(g_cfg.profile_auto_write);
     g_profiler.set_auto_write_config(paths::live_profile_path(), g_exe_base, g_cfg.profile_duration_sec, &g_stats.auto_profile_flushes);
@@ -10928,6 +10966,7 @@ static void initialize_once() {
     g_recorder_thread = CreateThread(nullptr, 0, flight_recorder_proc, nullptr, 0, nullptr);
     g_flusher_thread  = CreateThread(nullptr, 0, stats_flusher_proc, nullptr, 0, nullptr);
     g_autobench.start(make_autobench_callbacks());
+#endif
 }
 
 // v3.7.0 Hybrid Self-Healing Address Library hook installers:

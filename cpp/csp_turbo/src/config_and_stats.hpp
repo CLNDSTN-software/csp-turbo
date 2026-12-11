@@ -683,7 +683,7 @@ inline TurboConfig load_config(const wchar_t* ini_path) {
     );
     if (cfg.tile_slab_pool_mb < 32)   cfg.tile_slab_pool_mb = 32;
     if (cfg.tile_slab_pool_mb > 2048) cfg.tile_slab_pool_mb = 2048;
-    cfg.feature_turbo_prefs_ui    = GetPrivateProfileIntW(L"csp_turbo", L"feature_turbo_prefs_ui", 1, ini_path) != 0;
+    cfg.feature_turbo_prefs_ui    = GetPrivateProfileIntW(L"csp_turbo", L"feature_turbo_prefs_ui", 0, ini_path) != 0;
     cfg.feature_auto_tool_switch  = GetPrivateProfileIntW(L"csp_turbo", L"feature_auto_tool_switch", 1, ini_path) != 0;
     cfg.auto_tool_switch_mode     = static_cast<uint32_t>(
         GetPrivateProfileIntW(L"csp_turbo", L"auto_tool_switch_mode", 2, ini_path)
@@ -804,12 +804,20 @@ inline TurboConfig load_config(const wchar_t* ini_path) {
     cfg.mt_min_pixels            = static_cast<int32_t>(
         GetPrivateProfileIntW(L"csp_turbo", L"mt_min_pixels", 262144, ini_path)
     );
+#ifdef CSP_TURBO_SINGLE_DLL
+    cfg.enable_stats             = GetPrivateProfileIntW(L"csp_turbo", L"enable_stats", 0, ini_path) != 0;
+#else
     cfg.enable_stats             = GetPrivateProfileIntW(L"csp_turbo", L"enable_stats", 1, ini_path) != 0;
+#endif
     cfg.stats_flush_interval_sec = static_cast<uint32_t>(
         GetPrivateProfileIntW(L"csp_turbo", L"stats_flush_interval_sec", 10, ini_path)
     );
     cfg.verify_host_sha256       = GetPrivateProfileIntW(L"csp_turbo", L"verify_host_sha256", 1, ini_path) != 0;
+#ifdef CSP_TURBO_SINGLE_DLL
+    cfg.auto_hot_reload          = false;
+#else
     cfg.auto_hot_reload          = GetPrivateProfileIntW(L"csp_turbo", L"auto_hot_reload", 1, ini_path) != 0;
+#endif
     cfg.exp_panning_folder_cache = false; // Removed v3.7.4 pending rework
     cfg.exp_mark_rect_dirty_fast = false; // Removed v3.7.4 pending rework
     cfg.feature_playback_scrub   = GetPrivateProfileIntW(L"csp_turbo", L"feature_playback_scrub", 1, ini_path) != 0;
