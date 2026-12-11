@@ -322,6 +322,7 @@ public:
         const uint32_t pv_tl  = ax ? ax->diag_prev_tiles.load(std::memory_order_relaxed) : 0u;
         const uint32_t pv_us  = ax ? ax->diag_prev_last_us.load(std::memory_order_relaxed) : 0u;
         const uint32_t pv_fl  = ax ? ax->diag_prev_fail.load(std::memory_order_relaxed) : 0u;
+        const uint32_t pv_fm  = ax ? ax->diag_prev_fail_mask.load(std::memory_order_relaxed) : 0u;
         const uint32_t ev_id  = ax ? ax->evt_save_rec_imm : 0u;
         const uint64_t vt_rel = (ax && ax->diag_last_vt_seen.load(std::memory_order_relaxed) > reinterpret_cast<uint64_t>(exe_base_))
             ? (ax->diag_last_vt_seen.load(std::memory_order_relaxed) - reinterpret_cast<uint64_t>(exe_base_)) : 0ULL;
@@ -330,11 +331,11 @@ public:
         std::snprintf(
             buf, cap,
             "undo=%u vt_miss=%u(seen=0x%llX exp=0x%llX) flush(in=%u nodoc=%u empty=%u nomap=%u cfail=%u enq=%u us=%u/%u yld=%u) "
-            "prev(ok=%u tiles=%u us=%u fail=%u) "
+            "prev(ok=%u tiles=%u us=%u fail=%u fmask=0x%X) "
             "idle(fire=%u busy=%u noneed=%u bg_cmp=%u sync_disp=%u evt=0x%X) spans=%zu docs=%zu ext=%zu act=%s mem_u=%.16s db_u=%.16s",
             u_in, vt_m, static_cast<unsigned long long>(vt_rel), static_cast<unsigned long long>(cm_rel),
             f_in, f_nd, f_em, f_nm, cp_fl, f_eq, fl_lu, fl_mu, fl_yd,
-            pv_ok, pv_tl, pv_us, pv_fl,
+            pv_ok, pv_tl, pv_us, pv_fl, pv_fm,
             id_f, id_b, id_n, bg_cp, id_d, ev_id,
             n_spans, n_docs, n_ext_first, act_doc.c_str(), mem_u.c_str(), db_u.c_str());
     }
@@ -400,7 +401,18 @@ public:
         if (rel2) release_weak_ctrl_seh(rel2);
     }
 
-    // Headless test helpers for PNG round-trip & legacy delta-tile preview synthesis
+    // Headless test helpers for PNG round-trip, PWOffscreen layout check & legacy delta-tile preview synthesis
+    static bool read_offscreen_meta_for_test(
+        const void* off, int32_t& out_w, int32_t& out_h, int32_t& out_tw, int32_t& out_th,
+        int32_t& out_tiles_x, int32_t& out_tiles_y, int32_t& out_bpc, bool& out_unlocked
+    ) noexcept {
+        OffscreenMetaPod m{};
+        if (!read_offscreen_meta_seh(off, m)) return false;
+        out_w = m.w; out_h = m.h; out_tw = m.tw; out_th = m.th;
+        out_tiles_x = m.tiles_x; out_tiles_y = m.tiles_y; out_bpc = m.bpc; out_unlocked = m.unlocked;
+        return true;
+    }
+
     static bool encode_bgra_to_png_for_test(const uint8_t* bgra, int32_t w, int32_t h, std::vector<uint8_t>& out_png) noexcept {
         return encode_bgra_to_png_bytes(bgra, w, h, out_png);
     }
@@ -933,6 +945,7 @@ private:
         std::atomic<uint32_t> diag_prev_tiles{0};
         std::atomic<uint32_t> diag_prev_last_us{0};
         std::atomic<uint32_t> diag_prev_fail{0};
+        std::atomic<uint32_t> diag_prev_fail_mask{0};
         std::atomic<uint64_t> last_miss_reindex_ms{0};
         std::atomic<int64_t>  last_commit_id{0};
 
@@ -1135,9 +1148,17 @@ private:
             if (!root || reinterpret_cast<uintptr_t>(root) < 0x10000ULL) return false;
 
             const int32_t use_alt = *reinterpret_cast<const int32_t*>(r + 0x132C);
-            const size_t  mc_off  = use_alt ? 0x38u : 0x28u;
-            void* mc_px   = *reinterpret_cast<void* const*>(r + mc_off);
-            void* mc_ctrl = *reinterpret_cast<void* const*>(r + mc_off + 8u);
+            void* mc_px   = nullptr;
+            void* mc_ctrl = nullptr;
+            if (use_alt != 0) {
+                mc_px   = *reinterpret_cast<void* const*>(r + 0x38u);
+                mc_ctrl = *reinterpret_cast<void* const*>(r + 0x40u);
+            }
+            if (!mc_px || !mc_ctrl || reinterpret_cast<uintptr_t>(mc_px) < 0x10000ULL ||
+                reinterpret_cast<uintptr_t>(mc_ctrl) < 0x10000ULL) {
+                mc_px   = *reinterpret_cast<void* const*>(r + 0x28u);
+                mc_ctrl = *reinterpret_cast<void* const*>(r + 0x30u);
+            }
             if (!mc_px || !mc_ctrl || reinterpret_cast<uintptr_t>(mc_px) < 0x10000ULL ||
                 reinterpret_cast<uintptr_t>(mc_ctrl) < 0x10000ULL) return false;
             const int32_t mip_lvl = *reinterpret_cast<const int32_t*>(r + 0x90);
@@ -2905,8 +2926,10 @@ private:
             const auto* p = reinterpret_cast<const uint8_t*>(off);
             out.w        = *reinterpret_cast<const int32_t*>(p + 0x60);
             out.h        = *reinterpret_cast<const int32_t*>(p + 0x64);
-            out.tw       = *reinterpret_cast<const int32_t*>(p + 0x78);
-            out.th       = *reinterpret_cast<const int32_t*>(p + 0x7C);
+            // Verified against PWOffscreen::GetTileW (0xE957E0: [rcx+0xC0]) / GetTileH (0x10CBAB0: [rcx+0xC4]).
+            // Note: +0x68..+0x8F is cached content-bounds rect, zeroed by LockRect/ResizeOrAlloc!
+            out.tw       = *reinterpret_cast<const int32_t*>(p + 0xC0);
+            out.th       = *reinterpret_cast<const int32_t*>(p + 0xC4);
             out.tiles_x  = *reinterpret_cast<const int32_t*>(p + 0x90);
             out.tiles_y  = *reinterpret_cast<const int32_t*>(p + 0x94);
             out.bpc      = *reinterpret_cast<const int32_t*>(p + 0x9C);
@@ -3147,6 +3170,7 @@ private:
             auto it = ax->mip_refs.find(root_layer);
             if (it == ax->mip_refs.end()) {
                 ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
+                ax->diag_prev_fail_mask.fetch_or(1u << 0, std::memory_order_relaxed);
                 return false;
             }
             main_s = it->second.main_mip;
@@ -3172,6 +3196,7 @@ private:
         }
         if (!locked_mc_px) {
             ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
+            ax->diag_prev_fail_mask.fetch_or(1u << 1, std::memory_order_relaxed);
             return false;
         }
 
@@ -3184,6 +3209,7 @@ private:
         if (!read_mip_level_sp_seh(ax->fn_get_mip_lvl, locked_mc_px, target_lvl, sp_lvl) || !sp_lvl.ptr) {
             if (sp_lvl.ctrl) release_strong_ctrl_seh(sp_lvl.ctrl);
             ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
+            ax->diag_prev_fail_mask.fetch_or(1u << 2, std::memory_order_relaxed);
             return false;
         }
         StrongGuard lvl_guard{ sp_lvl.ctrl };
@@ -3191,6 +3217,7 @@ private:
         OffscreenMetaPod meta{};
         if (!read_offscreen_meta_seh(sp_lvl.ptr, meta) || meta.bpc != 1 || !meta.unlocked) {
             ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
+            ax->diag_prev_fail_mask.fetch_or(1u << 3, std::memory_order_relaxed);
             return false;
         }
 

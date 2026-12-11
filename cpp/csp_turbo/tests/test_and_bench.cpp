@@ -13486,6 +13486,33 @@ static int run_backup_and_custom_ui_fix_tests() {
         RemoveDirectoryW((root + L"\\legacy_upgrade").c_str());
         RemoveDirectoryW((root + L"\\checkpoints").c_str());
         RemoveDirectoryW((root + L"\\recovered").c_str());
+        // 7f. Verify read_offscreen_meta_seh reads PWOffscreen tile size from +0xC0/+0xC4 (NOT +0x78/+0x7C,
+        //     which CSP LockRect/ResizeOrAlloc explicitly zeroes on every write lock!)
+        {
+            alignas(16) uint8_t fake_off[0x140]{};
+            std::vector<uint8_t> fake_tes(16u * 0x48u, 0u);
+            *reinterpret_cast<int32_t*>(fake_off + 0x60) = 1024; // w
+            *reinterpret_cast<int32_t*>(fake_off + 0x64) = 1024; // h
+            *reinterpret_cast<int32_t*>(fake_off + 0x78) = 0;    // content-bounds rect zeroed by LockRect!
+            *reinterpret_cast<int32_t*>(fake_off + 0x7C) = 0;
+            *reinterpret_cast<int32_t*>(fake_off + 0x90) = 4;    // tiles_x
+            *reinterpret_cast<int32_t*>(fake_off + 0x94) = 4;    // tiles_y
+            *reinterpret_cast<int32_t*>(fake_off + 0x9C) = 1;    // bpc = 1 (8-bit RGBA)
+            *reinterpret_cast<int32_t*>(fake_off + 0xC0) = 256;  // real tile_w (PWOffscreen::GetTileW)
+            *reinterpret_cast<int32_t*>(fake_off + 0xC4) = 256;  // real tile_h (PWOffscreen::GetTileH)
+            *reinterpret_cast<uintptr_t*>(fake_off + 0x100) = reinterpret_cast<uintptr_t>(fake_tes.data());
+            *reinterpret_cast<uintptr_t*>(fake_off + 0x108) = reinterpret_cast<uintptr_t>(fake_tes.data() + fake_tes.size());
+            *reinterpret_cast<void**>(fake_off + 0x118) = nullptr;
+            *reinterpret_cast<void**>(fake_off + 0x120) = nullptr;
+            int32_t ow = 0, oh = 0, otw = 0, oth = 0, otx = 0, oty = 0, obpc = 0;
+            bool ounl = false;
+            const bool meta_ok = RunningFileHistoryEngine::read_offscreen_meta_for_test(
+                fake_off, ow, oh, otw, oth, otx, oty, obpc, ounl);
+            chk(meta_ok && ow == 1024 && oh == 1024 && otw == 256 && oth == 256 &&
+                otx == 4 && oty == 4 && obpc == 1 && ounl,
+                "PWOffscreen meta reads tile_w/tile_h from +0xC0/+0xC4 with +0x78/+0x7C zeroed");
+        }
+
         RemoveDirectoryW((root + L"\\atomic_guard").c_str());
         RemoveDirectoryW(root.c_str());
 
@@ -13493,7 +13520,6 @@ static int run_backup_and_custom_ui_fix_tests() {
             std::printf("  [PASS] History preview per-commit + bg_compact + legacy synthesis   (OK)\n");
         }
     }
-
 
     return fails;
 }
