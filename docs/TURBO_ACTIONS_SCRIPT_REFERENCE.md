@@ -1,240 +1,744 @@
-# CSP-Turbo Actions+ Script Syntax & Reference Guide
+# Actions+ script reference
 
-Actions+ scripts and Visual Blocks are **100% interchangeable** inside the Actions+ Studio (`Window -> CSP Turbo -> Actions+ Studio`). Every visual block serializes cleanly to script lines, and every script parses back into visual blocks.
+Actions+ is the visual block editor and scripting engine built into CSP-Turbo. Open the editor from **Window -> Actions+ Studio** and the compact run panel from **Window -> My Actions+**.
 
----
+Every action stores a flat list of indented blocks (`ActionBlock`). **Visual Blocks** mode and **Script View** mode edit the same block list with lossless two-way conversion. Saving an action writes it to `%LOCALAPPDATA%\CSP-Turbo\actions\expanded_actions.ini` (or `<data_dir>\actions\expanded_actions.ini` in portable layouts).
 
-## 1. Quick Start & Syntax Rules
-
-- **One command per line.** Blank lines and lines beginning with `#` are ignored.
-- **2-space indentation** defines nested bodies for container commands (`if`, `elif`, `else`, `for_each_layer`, `for_each_frame`, `repeat`, `while`, `undo_group`).
-- **Double quotes `"..."`** wrap any text argument containing spaces.
-- **`$variable` interpolation** expands variables anywhere inside strings or expressions (e.g. `"$layer.name"`, `$frame`, `$my_var`).
-- **Case-insensitive by default.** Append `exact_case=1` to any `if`, `elif`, `while`, or `find_layer` line for strict case-sensitive matching.
-- **Safety:** Press **ESC** anytime to abort a running action. Execution is capped at 10,000 steps per run and 500 iterations per `while` / `for_each_frame` loop.
-- **Native Shortcuts:** Bind any Turbo+ Action to a CSP keyboard shortcut via **File → Shortcut Settings → Auto actions → Turbo+ Actions**.
-- **Renaming Actions:** Click **Ren** in `MY ACTIONS`, double-click an action name, or press **F2** — the updated name syncs immediately to Shortcut Settings.
+Every command, state key, operator, trigger, and limit on this page matches `cpp/csp_turbo/src/expanded_auto_actions.hpp`.
 
 ---
 
-## 2. Built-in Context Variables
+## Syntax and layout
 
-Refreshed live from CSP's active document at the start of every action, after `find_layer`, and on every iteration of `for_each_layer`:
+### Lines, indentation, and comments
 
-| Variable | Description | Example Values |
-|---|---|---|
-| `layer.name` | Current layer's exact name | `"Shadow Fill"`, `"Lineart"` |
-| `layer.parent_name` | Immediate parent folder name (`""` if top-level) | `"Character_A"`, `""` |
-| `layer.kind` | Layer type | `Raster`, `Vector`, `Folder`, `3D`, `Text`, `Paper` |
-| `layer.color_tag` | Layer palette color tag | `None`, `Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Purple`, `Pink` |
-| `layer.opacity` | Opacity percentage (`0`..`100`) | `100`, `65` |
-| `layer.blend` | Blend mode name | `Normal`, `Multiply`, `Screen`, `Overlay`, ... |
-| `layer.is_visible` | Visibility state | `"true"`, `"false"` |
-| `layer.is_locked` | Layer lock state | `"true"`, `"false"` |
-| `layer.is_clipped` | Clip to Layer Below state | `"true"`, `"false"` |
-| `layer.is_empty` | Updated by `turbo_avx2_empty` | `"true"`, `"false"` |
-| `layer.has_pixels` | Inverse of `layer.is_empty` | `"true"`, `"false"` |
-| `frame` | Current frame inside `for_each_frame` | `1`, `24` |
+- One command sits on one line. Blank lines and lines whose first non-space character is `#` are comments and are ignored by the parser.
+- Two spaces equal one indentation level. One tab character also counts as two spaces (one indentation level).
+- Indentation depth is clamped to `0` through `6`.
+- Container blocks (`if`, `elif`, `else`, `for_each_layer`, `for_each_frame`, `repeat`, `while`, `undo_group`) own all following lines whose indentation is strictly greater than the container's own indentation.
+- When **Script View** parses a script, `auto_detect_block_nesting` snaps mis-indented `else`, `elif`, or boolean combiners back to their enclosing header, and auto-indents flat statements directly below an empty container. Explicit indentation is preserved as written.
 
-> Write variable names **without `$`** as the `<subject>` of `if` / `elif` / `while` (`if layer.name contains "Shadow"`), and **with `$`** inside strings or expressions (`log "On $layer.name"`).
+### Strings and case sensitivity
 
----
+- Wrap arguments that contain spaces in straight double quotes (`"`). Unclosed quotes produce a validator error.
+- String matchers (`contains`, `not_contains`, `equals`, `not_equals`, `starts_with`, `ends_with`, `any_of`, `wildcard`, `regex`) ignore letter case and collapse repeated whitespace by default.
+- Append `exact_case=1` to the end of an `if`, `elif`, `while`, boolean combiner, or `find_layer` line to require exact case and whitespace matching.
 
-## 3. Match Operators & Arithmetic Expressions
-
-### Text Operators
-- `contains` — substring match (`if layer.name contains "Shadow"`)
-- `not_contains` — negated substring match
-- `equals` / `not_equals` — full-string match
-- `starts_with` / `ends_with` — prefix / suffix match
-- `any_of` — comma-separated list (`if layer.name any_of "Line, Ink, Pen"`)
-- `wildcard` — glob pattern with `*` (any characters) and `?` (single character) (`if layer.name wildcard "Shot*_BG?"`)
-- `regex` — full ECMAScript regular expression (`if layer.name regex "^Cel_[0-9]+$"`)
-
-### Boolean & Numeric Operators
-- `is_true` / `is_false` — checks `"true"`/`"1"`/`"yes"` vs `"false"`/`"0"`/`"no"`/`""`
-- `>`, `<`, `>=`, `<=` — numeric comparisons (`if layer.opacity > "50"`)
-
-### Arithmetic & String Functions in `set` & Expressions
-Supports `+`, `-`, `*`, `/`, `%` with numbers and `$variables`, plus built-in functions `lower(s)`, `upper(s)`, `trim(s)`, `len(s)`, `pad(s, width)`, `replace(s, from, to)`, `regex_replace(s, rx, to)`, and **`shift_cel_name(name, delta[, min])`** (alias `cel_shift`):
 ```text
-set next_op = $layer.opacity - 15
-set i = $i + 1
-set next_cel = shift_cel_name($layer.name, 1)    # "1a" -> "2a", "3b" -> "4b", "01a" -> "02a"
-set prev_cel = shift_cel_name($layer.name, -1, 1) # clamps at min=1
+if layer.name equals "Lineart" exact_case=1
+  select_subtool "G-pen"
+```
+
+### Variables and persistent globals
+
+- Define local variables with `set`, `get_state`, or `prompt`. Read them with `$name` or `${name}` inside strings, or by bare name in expressions and condition subjects.
+- Built-in CSP state keys (such as `layer.name`, `tool.brush_size`, or `timeline.frame`) can be read with or without a leading `$`.
+- Variable lookups are case-insensitive when an exact-case key is not found.
+- Any variable whose name starts with `global.` (for example `global.saved_size` or `global.toggle_mode`) persists in memory across action runs for the lifetime of the Clip Studio Paint session. Local variables reset on every run.
+
+### Action recording and native shortcuts
+
+- **Record** captures live Clip Studio Paint menu commands, sub-tool switches, layer selections, layer property changes, color changes, timeline edits, and view toggle changes directly into blocks.
+- Consecutive edits to the same property (such as dragging an opacity slider) and consecutive sub-tool switches while picking a brush are coalesced into a single step. Pressing `Ctrl+Z` while recording pops the last recorded step.
+- Actions+ registers each action into Clip Studio Paint's native **File -> Shortcut Settings...** dialog under its menu category, so you can bind any action to a native Clip Studio Paint shortcut key or stylus button.
+
+---
+
+## Triggers and key-state lifecycle
+
+Each action selects one trigger (`ActionTriggerKind`) in Actions+ Studio.
+
+| Trigger label in Actions+ Studio | Enum name | When it fires |
+| --- | --- | --- |
+| When I press Play or shortcut | `ManualHotkey` | When you click Play, run from **My Actions+**, or press the assigned Clip Studio Paint shortcut. |
+| When I select a layer | `OnLayerSelected` | Whenever the active layer changes in the Layer palette or Timeline. |
+| When animation cel changes | `OnCelChange` | Whenever the active animation cel changes. |
+| When a document opens | `OnDocumentOpen` | When a canvas document finishes opening. |
+| Before saving / exporting | `BeforeSave` | Before Clip Studio Paint writes a document to disk. |
+| When a key is pressed (Key Down) | `OnKeyDown` | On initial physical key press (`WM_KEYDOWN`, `WM_SYSKEYDOWN`, `WM_XBUTTONDOWN`). OS key-repeat is excluded. |
+| When a key is held (Key Hold) | `OnKeyHold` | Once a key has been held continuously for at least `250 ms`. |
+| When a key is released (Key Up) | `OnKeyUp` | When a key is released (`WM_KEYUP`, `WM_SYSKEYUP`, `WM_XBUTTONUP`). |
+| When a key is double-tapped | `OnKeyDoubleTap` | When the same key is pressed again within `350 ms` of the previous press (`key.tap_count >= 2`). |
+| On any key state (Down / Hold / Up / Double-Tap) | `OnKeyEvent` | On every state transition (`down`, `hold`, `up`, `double_tap`, and OS `repeat`). |
+
+Key triggers do not fire while keyboard focus sits inside a Win32 text input box, and they do not re-enter while another action is already running.
+
+### Timing thresholds
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `kKeyHoldMs` | `250 ms` | Minimum hold time before `key.state` enters `hold` and `key.is_held` becomes `true`. Releasing before `250 ms` sets `key.was_tap = true`. |
+| `kKeyLongHoldMs` | `650 ms` | Threshold for the `long_hold` alias in `key.state` conditions. |
+| `kKeyDoubleTapMs` | `350 ms` | Maximum gap between consecutive presses to increment `key.tap_count` (capped at `10`) and emit `double_tap`. |
+
+### Native Clip Studio Paint shortcut lifecycle
+
+If an action uses the `ManualHotkey` trigger, is bound in Clip Studio Paint's **File -> Shortcut Settings...**, and contains a condition that reads `key.state`, `key.is_held`, `key.was_tap`, `key.hold_ms`, `key.tap_count`, or `key.is_repeat`, Actions+ automatically attaches the full key-state lifecycle to that shortcut key:
+
+1. Pressing the shortcut runs the action with `key.state = "down"` (and also emits `double_tap` when `key.tap_count >= 2`).
+2. Holding the shortcut past `250 ms` runs the action with `key.state = "hold"` (and again at `650 ms` if the script checks `long_hold` or `key.hold_ms`).
+3. OS key-repeat events while holding the key are suppressed automatically unless the action explicitly tests for `repeat` or `key.is_repeat`.
+4. Releasing the shortcut runs the action with `key.state = "up"`, setting `key.was_tap = "true"` if released in under `250 ms` or `key.is_held = "true"` if held `250 ms` or longer.
+
+### Supported key names
+
+`key.name`, `key.combo`, `key.is_down`, and `key.held_keys` recognize these key names (case-insensitive on input; left and right modifier keys normalize to `Ctrl`, `Shift`, and `Alt`):
+
+| Category | Canonical names | Accepted input aliases |
+| --- | --- | --- |
+| Letters and digits | `A` through `Z`, `0` through `9` | Same |
+| Function keys | `F1` through `F24` | Same |
+| Numpad | `Num0` through `Num9`, `Num+`, `Num-`, `Num*`, `Num/` | Same |
+| Navigation and edit | `Space`, `Tab`, `Enter`, `Esc`, `Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Left`, `Right`, `Up`, `Down` | `spacebar`, `return`, `escape`, `bs`, `back`, `del`, `ins`, `pgup`, `pgdn`, `arrowleft`, `arrowright`, `arrowup`, `arrowdown` |
+| Modifiers and locks | `Ctrl`, `Shift`, `Alt`, `CapsLock` | `control`, `menu`, `caps` |
+| Punctuation | `[`, `]`, `-`, `=`, `,`, `.`, `/`, `;`, `'`, `\`, `` ` `` | `~` (maps to `` ` ``) |
+| Mouse buttons | `MouseLeft`, `MouseRight`, `MouseMiddle`, `Mouse4`, `Mouse5` | `lmb`, `rmb`, `mmb`, `xbutton1`, `xbutton2` |
+| Raw virtual-key code | `VK_XX` (two-digit hex, `0x01` through `0xFE`) | Same |
+
+Combos join modifiers in fixed order: `Ctrl+Shift+Alt+<Key>` (for example `Ctrl+E`, `Shift+Space`).
+
+---
+
+## Live state keys and variables
+
+Every key below is populated automatically before execution, refreshed after commands that mutate Clip Studio Paint state, and readable on demand with `get_state`. Keys marked **Read/Write** can be changed with `set_state`.
+
+For any boolean Read/Write key, `set_state` accepts `true`, `on`, `1`, `yes` to enable, `false`, `off`, `0`, `no` to disable, or `toggle`, `invert`, `flip` to invert the live value. `color.slot` also supports `toggle` (swaps between `Main` and `Sub`).
+
+### Layer properties
+
+| Key | Access | Values and notes |
+| --- | --- | --- |
+| `layer.name` | Read/Write | Active layer name. Writing renames the active layer through Clip Studio Paint's native undoable rename call. |
+| `layer.parent_name` | Read-only | Immediate parent folder name (empty at document root). |
+| `layer.name_or_parent` | Read-only (condition subject) | Special condition subject. Positive operators match if either `layer.name` or `layer.parent_name` matches. Negative operators (`not_contains`, `not_equals`, `!=`) require both to not match. |
+| `layer.kind` | Read-only | `Raster`, `Vector`, `3D`, `Text`, `Folder`, `Anim Folder`, `Frame Border`, `2D Camera`, `Correction`, `Gradient`, `Paper`, `Solid Fill`, or `Other`. |
+| `layer.blend` | Read/Write | `Normal`, `Darken`, `Multiply`, `Color Burn`, `Linear Burn`, `Subtract`, `Lighten`, `Screen`, `Color Dodge`, `Glow Dodge`, `Add`, `Add (Glow)`, `Overlay`, `Soft Light`, `Hard Light`, `Difference`, `Hue`, `Saturation`, `Color`, `Brightness` (alias `Luminosity`), `Through` (folders only; falls back to `Normal` on non-folders), `Divide`. |
+| `layer.opacity` | Read/Write | Integer percentage `0` through `100`. |
+| `layer.color_tag` | Read/Write | Read values: `No Tag`, `Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Purple`, `Custom Color`. Write values: `none` (`no tag`, `off`, `clear`), `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, or any `#RRGGBB` hex color. |
+| `layer.expr_color` | Read/Write | `Color` (`0`), `Gray` (`grey`, `1`), or `Monochrome` (`mono`, `2`). |
+| `layer.uuid` | Read-only | 32-character hexadecimal UUID of the active layer. |
+
+### Layer states and toggles
+
+| Key | Access | Values and notes |
+| --- | --- | --- |
+| `layer.visible` | Read/Write | `true` or `false` (eye visibility toggle). |
+| `layer.locked` | Read/Write | `true` or `false` (Lock Layer). |
+| `layer.lock_alpha` | Read/Write | `true` or `false` (Lock Transparent Pixels). |
+| `layer.clipped` | Read/Write | `true` or `false` (Clip to Layer Below). |
+| `layer.reference` | Read/Write | `true` or `false` (Set as Reference Layer). |
+| `layer.draft` | Read/Write | `true` or `false` (Set as Draft Layer). |
+| `layer.layer_color` | Read/Write | `true` or `false` (Layer Color Effect). |
+| `layer.has_mask` | Read-only | `true` if a layer mask is attached. |
+| `layer.mask_enabled` | Read/Write | `true` or `false` (Enable Mask). |
+| `layer.mask_linked` | Read/Write | `true` or `false` (Link Mask to Layer). |
+| `layer.show_mask_area` | Read/Write | `true` or `false` (Show Mask Area overlay). |
+| `layer.editing_mask` | Read/Write | `true` when the mask thumbnail is selected for editing, `false` for layer pixels. |
+| `layer.is_empty` | Read-only | `true` if AVX2 tile scan finds zero drawn pixels on the active layer. |
+| `layer.has_pixels` | Read-only | Opposite of `layer.is_empty`. |
+| `layer.is_folder` | Read-only | `true` if the active layer is a folder or animation folder. |
+| `layer.in_anim_folder` | Read-only | `true` if the active layer is inside an animation folder. |
+
+### Selected tool
+
+| Key | Access | Values and notes |
+| --- | --- | --- |
+| `tool.name` | Read/Write | Active sub-tool name. Writing switches to that sub-tool by name. |
+| `tool.uuid` | Read/Write | 32-character hex UUID of the active sub-tool. Writing switches to that sub-tool by UUID. |
+| `tool.prev_name` | Read-only | Name of the previous non-modifier sub-tool recorded in tool history. |
+| `tool.prev_uuid` | Read-only | 32-character hex UUID of the previous non-modifier sub-tool. |
+| `tool.group` | Read-only | Sub-tool group name containing the active sub-tool. |
+| `tool.category` | Read-only | Top-level tool category (such as `Pen`, `Eraser`, `Fill`, `Brush`). |
+
+### Tool settings and arbitrary properties
+
+Writing any tool setting calls Clip Studio Paint's native `PWToolManager::SetParameter` and refreshes the brush preview automatically.
+
+| Key | Access | Property ID | Values and notes |
+| --- | --- | --- | --- |
+| `tool.brush_size` | Read/Write | `0x03E8` | Number clamped to `0.01` through `5000.0` (preserves active length unit). |
+| `tool.opacity` | Read/Write | `0x0406` | Integer `0` through `100`. |
+| `tool.anti_alias` | Read/Write | `0x0407` | `None` (`0`, `off`), `Weak` (`1`, `low`), `Medium` (`2`, `middle`, `mid`), `Strong` (`3`, `high`). |
+| `tool.blend` | Read/Write | `0x0408` | Same blend mode names as `layer.blend`. |
+| `tool.stabilization` | Read/Write | `0x041A` | Integer `0` through `100`. |
+| `tool.density` | Read/Write | `0x0427` | Integer `0` through `100` (Brush Density). |
+| `tool.hardness` | Read/Write | `0x0460` | Integer `0` through `100`. |
+| `tool.color_mixing` | Read/Write | `0x046F` | Boolean (`true` / `false`). |
+| `tool.post_correction` | Read/Write | `0x0482` | Boolean. |
+| `tool.vector_eraser` | Read/Write | `0x04BC` | Boolean. |
+| `tool.erase_all_layers` | Read/Write | `0x04C4` | Boolean. |
+| `tool.enable_snap` | Read/Write | `0x04CE` | Boolean (Able to snap). |
+| `tool.do_not_exceed_ref` | Read/Write | `0x04E2` | Boolean (Do not exceed line of reference layer). |
+| `tool.dual_brush` | Read/Write | `0x0776` | Boolean. |
+| `tool.refer_multiple` | Read/Write | `0x1388` | Boolean (Refer multiple layers on Fill or Auto Select). |
+| `tool.fill_vector_center` | Read/Write | `0x139C` | Boolean (Fill up to vector path). |
+| `tool.close_gap` | Read/Write | `0x13EC` | Boolean. |
+| `tool.area_scaling` | Read/Write | `0x13F6` | Boolean. |
+| `tool.tolerance` | Read/Write | `0x1400` | Number (Color margin / Tolerance). |
+| `tool.fill_anti_alias` | Read/Write | `0x140A` | Boolean (Fill anti-aliasing). |
+| `tool.prop.<id>` | Read/Write | `<id>` | Reads or writes any numeric Clip Studio Paint tool property ID (decimal or `0x` hex, such as `tool.prop.0x0406`). Automatically detects the holder type (`Int32`, `Uint32`, `Double`, `SLength`, or `RgbColor` as `#RRGGBB`). |
+
+### Drawing color
+
+| Key | Access | Values and notes |
+| --- | --- | --- |
+| `color.slot` | Read/Write | `Main` (`primary`, `0`), `Sub` (`secondary`, `1`), or `Transparent` (`clear`, `-1`). Supports `toggle` between `Main` and `Sub`. |
+| `color.is_transparent` | Read/Write | `true` switches to transparent drawing color; `false` restores the previous Main or Sub slot. |
+| `color.main_hex` | Read/Write | Active Main color in `#RRGGBB` format (for example `#1A2B3C`). |
+| `color.sub_hex` | Read/Write | Active Sub color in `#RRGGBB` format. |
+
+### Canvas and view
+
+| Key | Access | Values and notes |
+| --- | --- | --- |
+| `canvas.has_selection` | Read-only | `true` if a selection marquee is active. |
+| `view.zoom` | Read/Write | Viewport magnification percentage clamped to `1.0` through `12800.0` (`100` = 100%). |
+| `view.rotation` | Read/Write | Viewport rotation angle in degrees. |
+| `view.flip_h` | Read/Write | Boolean (View Flip Horizontal). |
+| `view.flip_v` | Read/Write | Boolean (View Flip Vertical). |
+| `view.grid` | Read/Write | Boolean (View Grid). |
+| `view.ruler_bar` | Read/Write | Boolean (View Ruler Bar). |
+| `view.snap_ruler` | Read/Write | Boolean (Snap to Ruler). |
+| `view.snap_special_ruler` | Read/Write | Boolean (Snap to Special Ruler). |
+| `view.snap_grid` | Read/Write | Boolean (Snap to Grid). |
+| `view.snap_object` | Read/Write | Boolean (Snap to Object). |
+| `view.snap_control_point` | Read/Write | Boolean (Snap to Control Point). |
+| `view.snap_canvas` | Read/Write | Boolean (Snap to Canvas). |
+
+### Timeline and animation
+
+| Key | Access | Values and notes |
+| --- | --- | --- |
+| `timeline.frame` | Read/Write | Current 1-based playhead frame number. |
+| `timeline.start_frame` | Read/Write | 1-based playback start frame. |
+| `timeline.end_frame` | Read/Write | 1-based playback end frame. |
+| `timeline.fps` | Read/Write | Timeline frame rate clamped to `1.0` through `240.0`. |
+| `timeline.is_playing` | Read/Write | Boolean. Setting `true` or `false` dispatches Play/Stop only if the current state differs. |
+| `timeline.loop_play` | Read/Write | Boolean (Timeline Loop Play). |
+| `timeline.onion_skin` | Read/Write | Boolean (Enable Onion Skin). |
+| `timeline.enabled` | Read/Write | Boolean (Enable Timeline on active canvas). |
+| `timeline.visible` | Read/Write | Boolean (Timeline palette window open). |
+| `timeline.temp_loop_active` | Read/Write | Boolean (CSP-Turbo Temporary Timeline Loop active; writing `true` sets an around-playhead loop of radius `4`, writing `false` clears it). |
+
+### Key states
+
+All `key.*` variables are read-only.
+
+| Key | Values and notes |
+| --- | --- |
+| `key.state` | Event state: `down`, `hold`, `up`, `double_tap`, `repeat`, or `none`. In conditions, also matches aliases `tap` (`short_press`), `hold_release` (`held_up`), and `long_hold` (`hold_ms >= 650`). |
+| `key.name` | Canonical name of the trigger key (for example `E`, `Space`, `F5`, `Mouse4`). |
+| `key.combo` | Modifier plus key chord (for example `Ctrl+E`, `Shift+Space`). |
+| `key.is_down` | Live physical key check in conditions (via `GetAsyncKeyState`). Supports single keys (`Space`), chords (`Ctrl+E`), and comma lists with `any_of` (`"Space, Alt, Ctrl+E"`). You can also test `key.is_down.<Key>` (for example `if key.is_down.Space is_true`). |
+| `key.is_held` | `true` once the key has been held for at least `250 ms`. |
+| `key.was_tap` | `true` on `up` when released in under `250 ms`. |
+| `key.hold_ms` | Elapsed hold duration in milliseconds. |
+| `key.tap_count` | Consecutive rapid tap count within `350 ms` (`1` through `10`). |
+| `key.is_repeat` | `true` for OS auto-repeat events. |
+| `key.ctrl` | Live check whether `Ctrl` is currently held (`true` or `false`). |
+| `key.shift` | Live check whether `Shift` is currently held (`true` or `false`). |
+| `key.alt` | Live check whether `Alt` is currently held (`true` or `false`). |
+| `key.held_keys` | Comma-separated list of all keys currently held (for example `"Ctrl, E"`). |
+
+---
+
+## Conditions, operators, and boolean combiners
+
+### Condition syntax
+
+```text
+if <subject> <operator> "<value>" [exact_case=1]
+```
+
+If you omit `<operator>` and `<value>`, the parser defaults to `is_true`. For `is_true` and `is_false`, the `<value>` argument is optional.
+
+### Condition operators
+
+| Operator | Aliases | Behavior |
+| --- | --- | --- |
+| `contains` | `~` | Substring match (false if pattern is empty). |
+| `not_contains` | `!~` | Negated substring match (true if pattern is empty). |
+| `equals` | `==`, `=` | Full string equality (case and repeated spaces normalized unless `exact_case=1`). |
+| `not_equals` | `!=` | Negated equality. |
+| `starts_with` | none | Prefix match. |
+| `ends_with` | none | Suffix match. |
+| `any_of` | `matches_any_of` | Comma-separated list (for example `"Line, Ink, Pen"`). True if the subject contains any non-empty token. For `key.state` and `key.is_down`, matches any listed state alias or key chord. |
+| `wildcard` | `matches_wildcard` | Glob match supporting `*` (zero or more characters) and `?` (one character). |
+| `regex` | `~=` | ECMAScript regular expression search (`std::regex_search`, case-insensitive unless `exact_case=1`). |
+| `is_true` | empty operator | True when value is non-empty, not `"0"`, and not `"false"`. |
+| `is_false` | none | True when value is empty, `"0"`, or `"false"`. |
+| `>`, `>=`, `<`, `<=` | none | Numeric comparisons (both sides must parse as numbers). |
+
+When the subject is `key.combo`, `key.name`, `key.held_keys`, or `key.is_down`, `+`, `-`, `*`, and `/` on the right-hand side are kept as literal key characters instead of being evaluated as arithmetic.
+
+### Special `key.state` aliases
+
+When testing `key.state` with `equals`, `not_equals`, or `any_of`, these ergonomic aliases are evaluated in addition to exact state names:
+
+| Alias | Equivalent condition |
+| --- | --- |
+| `tap`, `short_press` | `key.state == "up"` and `key.was_tap == "true"` (released under `250 ms`). |
+| `hold_release`, `held_up` | `key.state == "up"` and `key.is_held == "true"` (held `250 ms` or longer, then released). |
+| `long_hold` | `key.state` is `"hold"` or `"up"` and `key.hold_ms >= 650`. |
+
+### Compound boolean combiners
+
+Place one or more combiner lines immediately below an `if`, `elif`, or `while` line at the **same indentation level**. Combiners fold left to right (`acc = op(acc, cur)`) with no short-circuiting.
+
+| Keyword | Alias | Truth rule (`acc` combined with `cur`) |
+| --- | --- | --- |
+| `and` | none | `acc && cur` |
+| `or` | none | `acc || cur` |
+| `xor` | none | `acc != cur` (exactly one true) |
+| `and_not` | `not` | `acc && !cur` |
+| `nand` | none | `!(acc && cur)` |
+| `nor` | none | `!(acc || cur)` |
+
+```text
+if layer.kind equals "Raster"
+and layer.locked is_false
+and_not layer.name any_of "BG, Paper"
+  layer_op opacity = "60"
 ```
 
 ---
 
-## 4. Control Flow
+## Expressions and built-in functions
 
-### `if`, `elif`, `else`
+Expressions are evaluated in `set`, `set_state`, `layer_op`, `repeat`, `for_each_frame`, `while`, `if`, `timeline`, `shift_cel_names`, `restore_prev_tool`, and `turbo_temp_loop`.
+
+### Evaluation rules
+
+- Quoted strings interpolate `$var` and `${var}` without splitting on math operators.
+- Arithmetic operators `+`, `-`, `*`, `/`, and `%` follow standard precedence (`*`, `/`, `%` bind tighter than `+`, `-`, evaluated left to right).
+- To distinguish binary subtraction from a hyphenated word or negative number, `-` is treated as subtraction only when preceded by whitespace (write `$a - 1`, not `$a-1`).
+- If both sides of `+` parse as numbers, `+` adds them numerically. Otherwise `+` concatenates them as strings.
+- Whole-number results format as integers (`12`); non-integers format with `%.4g`.
+
+### Built-in functions
+
+Function names are case-insensitive, and arguments can be nested expressions.
+
+| Function | Arguments | Return value |
+| --- | --- | --- |
+| `lower(text)` | 1 | Lowercase copy of `text`. |
+| `upper(text)` | 1 | Uppercase copy of `text`. |
+| `trim(text)` | 1 | `text` with leading and trailing whitespace removed. |
+| `len(text)` | 1 | Character count of `text`. |
+| `replace(text, find, with)` | 3 | Replaces every literal occurrence of `find` in `text` with `with`. |
+| `pad(text, width)` | 2 | Left-pads `text` with `'0'` up to `width` (`1` through `16`, default `2`). |
+| `regex_replace(text, pattern, repl)` | 3 | Case-insensitive ECMAScript regex replacement. Returns `text` unchanged if `pattern` is invalid. |
+| `shift_cel_name(name, delta [, min])` | 2 or 3 | Alias `cel_shift`. Shifts the primary cel number in `name` by integer `delta` while preserving in-between guide suffixes, zero padding, and prefixes. Optional `min` clamps the lowest allowed number (default `0`; pass `"none"` to allow negative numbers). |
+
+Examples of `shift_cel_name`:
+
+- `shift_cel_name("1a", 1)` returns `"2a"`
+- `shift_cel_name("009a", 1)` returns `"010a"`
+- `shift_cel_name("Cut02_3a-1", 1)` returns `"Cut02_4a-1"`
+- `shift_cel_name("1.5", 2)` returns `"3.5"`
+- `shift_cel_name("BG", 1)` returns `"BG"` (no cel number, unchanged)
+
+---
+
+## Command reference
+
+Every one of the 33 Actions+ blocks is listed below with its exact Script View keyword, aliases, syntax, and runtime behavior.
+
+### Control flow
+
+#### `if`, `elif`, `else`
+
 ```text
-if layer.name any_of "Line, Ink, Clean"
-  select_subtool "LO Pen"
-elif layer.name contains "Shadow"
-  select_subtool "LO Pen Fill"
-elif layer.name starts_with "SH_" exact_case=1
-  layer_op blend = "Multiply"
+if <subject> <op> "<value>" [exact_case=1]
+  <steps>
+elif <subject> <op> "<value>" [exact_case=1]
+  <steps>
 else
-  select_subtool "G-Pen"
-```
-*Gotcha:* `elif` and `else` must be at the **exact same indentation level** as their matching `if`.
-
-### `for_each_layer <scope> [kind]`
-- **`<scope>`:** `selected` (all currently selected layers / cels, including multi-select), `folder` (siblings in parent folder), `subtree` (folder + nested children), `document` (whole active document).
-- **`[kind]`:** optional filter (`Raster`, `Vector`, `Folder`, `3D`, `Text`, `Paper`).
-
-```text
-undo_group "Normalize Shadows"
-  for_each_layer document Raster
-    if layer.name contains "Shadow"
-      layer_op blend = "Multiply"
-      layer_op opacity = "60"
+  <steps>
 ```
 
-### `for_each_frame <start> <end>`
-```text
-for_each_frame 1 24
-  timeline jump $frame
-  log "Processed frame $frame"
-```
+- `elseif` is accepted as an alias for `elif`.
+- `elif` and `else` must sit at the same indentation level as their matching `if`.
 
-### `repeat <N>` & `while <subject> <op> "<value>"`
-```text
-set i = 1
-repeat 5
-  log "Pass #$i"
-  set i = $i + 1
-```
+#### `for_each_layer`
 
 ```text
-set step = 0
-while step < "10"
-  timeline next
-  set step = $step + 1
+for_each_layer [scope] [kind_filter]
+  <steps>
 ```
 
-### `undo_group "<Label>"`
+Iterates over matching layers, selecting each layer in Clip Studio Paint and refreshing `layer.*` context variables before running the body. After the loop completes, Actions+ restores the originally selected layer.
+
+- `scope` (default `folder`): `folder` (or `parent`, `current folder`) scans immediate children of the current folder; `subtree` scans recursively under the current layer or folder; `selected` scans multi-selected layers (honoring both Timeline cel multi-selection and Layer Palette multi-selection); `document` (or `whole document`) scans the entire layer tree (capped at `4096` nodes).
+- `kind_filter` (optional): matches `layer.kind` case-insensitively (for example `Raster`, `Vector`, `Folder`).
+
+#### `for_each_frame`
+
 ```text
-undo_group "Prep Shadow Layer"
-  find_layer equals "Shadow Fill" "document|closest|skip"
-  layer_op blend = "Multiply"
-  layer_op opacity = "65"
-  layer_op clip = "true"
+for_each_frame <start_expr> <end_expr>
+  <steps>
 ```
+
+Loops integer variable `$frame` from `<start_expr>` through `<end_expr>` inclusive (defaults `1` to `24`). The span per loop is capped at `1000` frames (`end <= start + 1000`). Use `timeline jump $frame` inside the body to move the playhead.
+
+#### `repeat`
+
+```text
+repeat <count_expr>
+  <steps>
+```
+
+Runs the body `<count_expr>` times (clamped to `0` through `2000`, default `3`), setting 1-based loop counter `$i` on each iteration.
+
+#### `while`
+
+```text
+while <subject> <op> "<value>" [exact_case=1]
+  <steps>
+```
+
+Repeats the body while the condition (plus any attached boolean combiners) evaluates to true. Capped at `1000` iterations in live runs (`500` iterations in Dry-Run).
+
+#### `undo_group`
+
+```text
+undo_group "<label>"
+  <steps>
+```
+
+Groups child steps logically and logs an `UNDO_GROUP` marker.
+
+### Variables, state, and sub-actions
+
+#### `set`
+
+```text
+set <var_name> = <expr>
+```
+
+- Alias: `let`.
+- Leading `$` on `<var_name>` is stripped automatically.
+- Names starting with `global.` persist across runs for the current session.
+
+#### `get_state`
+
+```text
+get_state <state_key> -> <var_name>
+get_state <state_key> <var_name>
+```
+
+- Alias: `get`.
+- Queries live Clip Studio Paint state for `<state_key>` (including any `tool.prop.<id>`), updates `<state_key>` in context, and stores the value in `<var_name>` (persisting if `<var_name>` starts with `global.`).
+
+#### `set_state`
+
+```text
+set_state <state_key> = <expr>
+```
+
+Writes any Read/Write `layer.*`, `tool.*`, `tool.prop.<id>`, `color.*`, `timeline.*`, or `view.*` state key directly into Clip Studio Paint and refreshes context. Supports `toggle`, `invert`, and `flip` on all boolean keys and `color.slot`.
+
+#### `prompt`
+
+```text
+prompt <var_name> "<question>" "<default_value>"
+```
+
+Displays a theme-matched modal input dialog and stores the user's text in `<var_name>` (persisting if `global.`). When prompts are suppressed (such as automated background triggers), uses `<default_value>` directly.
+
+#### `call_action`
+
+```text
+call_action "<action_name>"
+```
+
+Calls another Actions+ action by name (case-insensitive) sharing the current variable context. Skips disabled sub-actions without failing. Fails if the target name does not exist. Maximum recursion depth is `16` (`kMaxCallDepth`).
+
+#### `log`
+
+```text
+log "<message>"
+```
+
+Interpolates `$var` / `${var}` in `<message>` and writes a `NOTE` entry to the Actions+ Studio execution log.
+
+### Layer search, tools, and Clip Studio Paint commands
+
+#### `find_layer`
+
+```text
+find_layer <matcher> "<query>" "<scope>|<pick>|<missing>" [exact_case=1]
+```
+
+Searches layers by name and selects the best match in Clip Studio Paint, refreshing `layer.*` variables.
+
+- `matcher`: `contains`, `equals`, `starts_with`, `ends_with`, `any_of`, `wildcard`, or `regex`.
+- `scope` (default `folder`): `folder`, `subtree`, `selected`, or `document`. In `folder` mode, Actions+ searches with folder-hierarchy priority tiers: direct children of your current folder (tier 0) always win over subfolders of your folder (tier 1), which always win over your parent folder's direct children (tier 2) and outer ancestors.
+- `pick` (default `closest`): tie-breaker within the winning folder tier. Accepts `closest`, `topmost` (`first`), or `bottommost` (`last`).
+- `missing` (default `skip`): `skip` continues quietly if no layer matches; `stop` fails the step with an error.
+
+#### `select_subtool`
+
+```text
+select_subtool "<subtool_name>" [uuid=<32_hex_uuid>]
+```
+
+Switches Clip Studio Paint's active sub-tool. If `uuid=` is provided, Actions+ tries the exact UUID first and falls back to name lookup. Interpolates `$var` in `<subtool_name>`.
+
+#### `restore_prev_tool`
+
+```text
+restore_prev_tool [steps_back] [ignore_modifiers | include_modifiers]
+```
+
+- Aliases: `restore_previous_tool`, `prev_tool`.
+- `steps_back` (optional integer or `$var`, clamped to `1` through `32`, default `1`): how many entries back in tool history to restore.
+- `ignore_modifiers` (default; aliases `ignore`, `no_modifiers`): skips temporary modifier-held tools such as Hand (`Space`) or Eyedropper (`Alt`).
+- `include_modifiers` (alias `include`): includes temporary modifier tools in history.
+
+#### `layer_op`
+
+```text
+layer_op <property> = "<expr>"
+```
+
+Updates a property on the active layer using Clip Studio Paint's official `PWCanvasModel` layer setters (creating proper undo steps, Layer palette sync, and canvas redraw).
+
+| Property | Aliases | Accepted values |
+| --- | --- | --- |
+| `opacity` | none | `0` through `100` |
+| `visible` | `visibility` | Boolean (`true`/`false`, `on`/`off`, `1`/`0`, `yes`/`no`) |
+| `blend` | `blend_mode` | Any blend mode listed under `layer.blend` |
+| `lock_layer` | `locked`, `lock` | Boolean |
+| `lock_alpha` | `lock_transparent` | Boolean |
+| `clip` | `clipped` | Boolean |
+| `reference` | `refer` | Boolean |
+| `draft` | none | Boolean |
+| `layer_color` | `layer_color_effect` | Boolean |
+| `color_tag` | `palette_color` | `none`/`clear`/`off`, `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, or `#RRGGBB` |
+| `rename` | `name` | Non-empty new layer name |
+| `mask_enabled` | none | Boolean |
+| `mask_linked` | none | Boolean |
+| `show_mask_area` | none | Boolean |
+| `editing_mask` | none | Boolean |
+| `expr_color` | `expression_color` | `Color` (`0`), `Gray` (`grey`, `1`), `Monochrome` (`mono`, `2`) |
+
+#### `csp_cmd`
+
+```text
+csp_cmd "<menu_command_or_event_spec>"
+```
+
+Executes any Clip Studio Paint menu command on the UI thread using four resolution stages in order:
+
+1. **Recorded bracket tag or namespace spec:** `"Display Title [evt_spec]"`, `"csp:<ascii_id>"`, `"pw:<ascii_id>"`, or `"<GUID>:<ascii_id>"`. Recorded actions append `[evt_spec]` automatically whenever a menu title is ambiguous.
+2. **Built-in fast command table** (case-insensitive, picks dialog-free variants automatically):
+   - Layer: `New Raster Layer` (`New Layer`), `New Vector Layer`, `New Layer Folder` (`New Folder`), `Create folder and insert layer`, `Duplicate Layer`, `Delete Layer`, `Merge with layer below` (`Merge Down`), `Merge selected layers`, `Merge visible`, `Flatten Image`, `Rasterize`
+   - Edit and Selection: `Clear` (`Delete`), `Clear outside selection`, `Fill`, `Deselect`, `Invert selected area` (`Invert Selection`), `Select All`, `Undo`, `Redo`, `Cut`, `Copy`, `Paste`
+   - Flip: `Flip Horizontal` (`Flip Canvas Horizontal`), `Flip Vertical` (`Flip Canvas Vertical`), `Flip Layer Horizontal`, `Flip Layer Vertical`, `Flip View Horizontal`, `Flip View Vertical`
+   - Animation: `Play/Stop` (`Play`), `Next Frame`, `Previous Frame`, `Next Cel`, `Previous Cel`, `Go to start frame`, `Go to end frame`
+3. **Live Main Menu walk:** walks Clip Studio Paint's live root menu bar and matches any menu item title (exact match first, then substring match), stripping `&` mnemonics, shortcut suffixes, and trailing ellipses.
+4. **Raw ASCII event ID fallback:** dispatches a bare internal ASCII event name (for example `"layernew"` or `"selectdeselect"`) against the CSP and PW event namespaces.
+
+#### `csp_action`
+
+```text
+csp_action "<Action Set Name>" "<Action Name>"
+```
+
+Plays a stock Clip Studio Paint Auto Action directly via `AutoActionMgr::RunAutoAction`. Matches set and action names case-insensitively (exact match first, then substring fallback). Fails if another stock Auto Action is already playing or if the action is not found.
+
+#### `timeline`
+
+```text
+timeline <operation> [arg]
+```
+
+| Operation | Aliases | Effect |
+| --- | --- | --- |
+| `next` | `next_frame` | Move to next frame. |
+| `prev` | `prev_frame` | Move to previous frame. |
+| `play` | `play_toggle`, `stop` | Toggle timeline playback. |
+| `next_cel` | none | Select next animation cel. |
+| `prev_cel` | none | Select previous animation cel. |
+| `start` | `first` | Jump to start frame. |
+| `end` | `last` | Jump to end frame. |
+| `jump <frame>` | `goto`, `set` | Jump playhead directly to 1-based `<frame>` with full canvas and timeline redraw. |
+
+#### `shift_cel_names`
+
+```text
+shift_cel_names <delta> [selected | anim_folder | folder] [min=<int|none>]
+```
+
+- Alias: `shift_cel_name`.
+- Shifts animation cel or layer numbers by integer `<delta>` (for example `+1`, `-1`, or `$step`) while preserving in-between guide suffixes (`1a` -> `2a`, `3a-1` -> `4a-1`, `01a` -> `02a`).
+- Performs collision-free simultaneous renames in both the Layer palette and the Animation Timeline track assignments.
+- Scopes: `selected` (default; uses Timeline cel/range multi-selection when active, otherwise Layer Palette multi-selection, resolving sub-layers inside an Animation Folder up to their enclosing cel), `anim_folder` (all cels in the active Animation Folder), `folder` (direct children of the active folder).
+- `min=` (optional, default `0`): lowest allowed shifted number (`min=1` clamps at `1`, `min=none` removes the floor).
+
+### CSP-Turbo engine blocks
+
+#### `turbo_redo`
+
+```text
+turbo_redo <mode> ["<label>"]
+```
+
+Controls CSP-Turbo's Undo Tree / Redo Recovery engine.
+
+| Mode | Effect |
+| --- | --- |
+| `restore_latest` | Restores the most recently archived redo branch (default). |
+| `open_picker` | Opens the Redo Recovery picker window. |
+| `bookmark` | Saves a named bookmark with `"<label>"`. |
+
+#### `turbo_checkpoint`
+
+```text
+turbo_checkpoint "<label>"
+```
+
+Writes an immediate named Time-Travel History snapshot for the active `.clip` document. Requires the document to have been saved at least once.
+
+#### `turbo_avx2_empty`
+
+```text
+turbo_avx2_empty [var_name]
+```
+
+Runs CSP-Turbo's AVX2 empty-layer tile scan on the active layer and writes `"true"` or `"false"` into `layer.is_empty` (and the opposite into `layer.has_pixels`). If `var_name` is specified, also stores the result in `var_name`.
+
+#### `turbo_temp_loop`
+
+```text
+turbo_temp_loop <mode> ["<radius>"]
+```
+
+Controls CSP-Turbo's Temporary Timeline Loop Points.
+
+| Mode | Effect |
+| --- | --- |
+| `around_playhead` | Sets In/Out loop handles around the current playhead using `<radius>` frames (clamped `1` through `240`, default `4`). |
+| `cel_range` | Sets loop handles to the current animation cel range. |
+| `clear` | Clears the temporary loop and restores normal playback range. |
+
+#### `turbo_fast_op`
+
+```text
+turbo_fast_op <mode> ["<arg>"]
+```
+
+| Mode | Effect |
+| --- | --- |
+| `paste_folder` | Runs CSP-Turbo's fast folder paste path (falls back to native `Paste`). |
+| `smart_fill` | Runs CSP-Turbo's Smart Fill path (falls back to native `Fill`). |
 
 ---
 
-## 5. Layer Search & CSP Actions
+## Execution limits, error handling, and syntax validator
 
-### `find_layer <op> "<query>" "<scope|pick|missing>" [exact_case=1]`
-Searches CSP's live active document, selects the matched layer via native `PWCanvasModel::SetCurrentLayer` (syncing Layer Palette highlight, Canvas, and Timeline), and updates all `$layer.*` variables.
+### Runtime safety limits
 
-- **`<scope>`:** `document` (recommended), `folder`, `subtree`
-- **`<pick>`:** `closest` (nearest to current layer), `first` (topmost), `last` (bottommost)
-- **`<missing>`:** `skip` (continue remaining steps), `stop` (abort and notify)
+| Limit | Value | Behavior when reached |
+| --- | --- | --- |
+| `kMaxStepsPerRun` | `10000` | Stops the run cleanly to prevent infinite loops. |
+| `kMaxCallDepth` | `16` | Nested `call_action` calls deeper than `16` return immediately. |
+| `while` loop cap | `1000` live (`500` dry-run) | Exits the `while` loop once the iteration cap is reached. |
+| `repeat` count cap | `2000` | Counts above `2000` clamp to `2000`; negative counts clamp to `0`. |
+| `for_each_frame` span cap | `1000` frames | Clamps `end` to `start + 1000`. |
+| Instant cancel | `Esc` key | Checked before every block. Holding `Esc` aborts execution and logs `ABORT`. |
 
-```text
-find_layer equals "Shadow Fill" "document|closest|skip"
-select_subtool "LO Pen Fill"
-```
+### Error and undo options
 
-### `select_subtool "<Tool Name>" [uuid=<32-hex>]`
-Switches CSP's active sub-tool by name or exact recorded UUID.
-```text
-select_subtool "LO Pen Fill"
-```
+- **`single_undo_default` (`single_undo=1` in INI):** Wraps the run so a single `Ctrl+Z` undoes it where supported by Clip Studio Paint.
+- **`skip_on_error` (`skip_err=0` in INI):** When `0` (default), the first failing step stops the action, highlights the failing block index in Actions+ Studio, and shows a toast notification. When `1`, failed steps are logged and execution continues.
+- **Dry-Run:** Simulates control flow, expressions, and variable updates without mutating Clip Studio Paint layers, tools, or documents, writing every simulated step to the log.
 
-### `layer_op <property> = "<value>"`
-Supported properties:
-- `blend`: `Normal`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`, `Color Dodge`, `Glow Dodge`, `Add`, `Add (Glow)`, `Color Burn`, `Linear Burn`, `Soft Light`, `Hard Light`, `Difference`, `Hue`, `Saturation`, `Color`, `Luminosity`, `Through`
-- `opacity`: `0`..`100` (supports math/vars)
-- `visible`: `"true"` / `"false"`
-- `lock_layer`: `"true"` / `"false"`
-- `lock_alpha`: `"true"` / `"false"`
-- `clip`: `"true"` / `"false"`
-- `color_tag`: `None`, `Red`, `Orange`, `Yellow`, `Green`, `Blue`, `Purple`, `Pink`
-- `rename`: new layer name (supports expressions, e.g. `layer_op rename = "shift_cel_name($layer.name, 1)"`)
+### Live syntax validator diagnostics
 
-### `shift_cel_names <+N|-N> [selected|anim_folder|folder] [min=0|1|none]`
-Atomically increments or decrements selected animation cel names (or all cels in the active Animation Folder) in **one single Ctrl+Z Undo step**, updating both the Layer Palette and all Timeline cel links simultaneously with zero collisions and zero duplicate-cel popups. Preserves in-between guide frame conventions (`1a -> 2a`, `1b -> 2b`, `3a -> 4a`, `1a1 -> 2a1`, `1.5 -> 2.5`, `01a -> 02a`, `A_3a -> A_4a`, `1a-1 -> 2a-1`) and automatically targets the enclosing cel folder even if a sublayer inside it (like `Black` or `Shadow Fill`) is selected.
-```text
-shift_cel_names +1 selected
-shift_cel_names -1 selected
-shift_cel_names -1 selected min=1
-shift_cel_names +1 anim_folder
-```
+Script View runs `validate_script` live and highlights errors in red and warnings in amber:
 
-### `csp_cmd "<Menu>"` & `csp_action "<Set>" "<Action>"`
-```text
-csp_cmd "New Raster Layer"
-csp_action "Default" "Flatten and Export"
-```
-
-### `timeline <jump N | next | prev | play>`
-```text
-timeline jump 1
-```
+| Diagnostic | Severity | Trigger condition |
+| --- | --- | --- |
+| Unclosed string quote | Error | Odd number of `"` characters on a non-comment line. |
+| Unknown command | Error | First token is not in `is_known_script_keyword` (provides typo hints for `switch_tool`, `for`, `layer`, `find`, `cmd`, `action`, `checkpoint`, `redo`). |
+| Unexpected indentation | Warning | Line is indented with no enclosing container block at `indent - 1`. |
+| Orphan `elif` / `else` / combiner | Error | `elif` or `else` has no matching `if` at the same indent, or a combiner does not follow `if`, `elif`, or `while` at the same indent. |
+| Unknown condition or `find_layer` operator | Error | Operator is not in `is_valid_cond_op` or `is_valid_find_op`. |
+| Missing condition value | Error | Non-unary operator without a right-hand value. |
+| Invalid regular expression | Error | `regex` pattern fails `std::wregex` compilation. |
+| Malformed arguments | Error | Missing `=` in `set`/`set_state`/`layer_op`, missing target in `get_state`, fewer than 2 quotes in `prompt`/`find_layer`, fewer than 4 quotes in `csp_action`, non-positive `repeat`/`restore_prev_tool` count, or zero/invalid `shift_cel_names` delta or `min=` value. |
+| Unknown scope or `layer_op` property | Warning | `for_each_layer` scope outside `folder`/`subtree`/`selected`/`document`, unknown `shift_cel_names` option, or `layer_op` property outside the core validator list. |
 
 ---
 
-## 6. CSP-Turbo Integrations
+## Recipes
 
-- **`turbo_checkpoint "<Label>"`** — Immediately saves a named crash-proof Time-Travel History snapshot.
-- **`turbo_redo <restore_latest | open_picker | bookmark> "<arg>"`** — Restores an archived redo branch or opens the Redo Recovery picker.
-- **`turbo_avx2_empty [var]`** — Fast AVX2 pixel scan; updates `layer.is_empty`, `layer.has_pixels`, and optional `[var]`.
-- **`turbo_temp_loop <around_playhead | cel_range | clear> "<radius>"`** — Controls Temporary Timeline Loop Points.
-- **`turbo_fast_op <paste_folder | smart_fill> ""`** — Runs accelerated Paste Folder or Smart Fill.
+### Spring-loaded eraser on hold, switch brush on quick tap
 
----
+Bind this action to a key in **File -> Shortcut Settings...** with trigger **When I press Play or shortcut**.
 
-## 7. Variables, Sub-Actions & Debugging
-
-- **`set <var> = <expr>`** — Assigns a string or calculated number.
-- **`prompt <var> "<Question>" "<Default>"`** — Shows a dark CSP-themed input modal.
-- **`call_action "<Name>"`** — Calls another Turbo+ Action by name (max depth 16).
-- **`log "<Message>"`** — Appends a timestamped line with `$var` expansion to `csp_turbo_actions.log`.
-
----
-
-## 8. Complete Real-World Recipes
-
-### Recipe 1: Instant Hotkey Jump to Shadow Fill + Fill Pen
 ```text
-find_layer equals "Shadow Fill" "document|closest|skip"
-select_subtool "LO Pen Fill"
+if key.state equals "down"
+  select_subtool "Soft Eraser"
+elif key.state equals "hold_release"
+  restore_prev_tool 1 ignore_modifiers
 ```
 
-### Recipe 2: Smart Auto-Tool Switcher (`Trigger: On Layer Selected`)
+### Auto-switch sub-tool by layer or parent folder name
+
+Set trigger to **When I select a layer**.
+
 ```text
-if layer.name any_of "Line, Ink, LO"
-  select_subtool "LO Pen"
-elif layer.name contains "Shadow"
-  select_subtool "LO Pen Fill"
-elif layer.name wildcard "*Sketch*, *Rough*"
+if layer.name_or_parent any_of "Line, Ink, Pen"
+  select_subtool "G-pen"
+elif layer.name_or_parent any_of "Shadow, Shade"
+and layer.kind equals "Raster"
+  select_subtool "Fill"
+elif layer.name contains "Sketch"
   select_subtool "Pencil"
+```
+
+### Persistent toggle that remembers and restores live brush size
+
+Uses `global.` variables so state survives across runs.
+
+```text
+if global.detail_mode equals "on"
+  set_state tool.brush_size = $global.prev_brush_size
+  set_state tool.stabilization = $global.prev_stab
+  set global.detail_mode = "off"
 else
-  select_subtool "G-Pen"
+  get_state tool.brush_size -> global.prev_brush_size
+  get_state tool.stabilization -> global.prev_stab
+  set_state tool.brush_size = 3
+  set_state tool.stabilization = 20
+  set global.detail_mode = "on"
 ```
 
-### Recipe 3: Flag Empty Raster Layers in Current Folder
+### Interactive shadow layer setup
+
 ```text
-turbo_checkpoint "Before Empty Check"
+prompt opacity "Shadow layer opacity (0-100)?" "35"
+undo_group "Create Shadow Layer"
+  csp_cmd "New Raster Layer"
+  layer_op rename = "Shadow"
+  layer_op blend = "Multiply"
+  layer_op opacity = $opacity
+  layer_op clip = "true"
+  layer_op color_tag = "Blue"
+```
+
+### Batch shift animation cels and checkpoint before cleaning empty layers
+
+```text
+turbo_checkpoint "Before cel renumber and cleanup"
+shift_cel_names +1 anim_folder min=1
 for_each_layer folder Raster
-  turbo_avx2_empty is_empty
-  if is_empty is_true ""
-    layer_op color_tag = "Red"
-    log "Empty layer: $layer.name"
-```
-
-### Recipe 4: Interactive Shadow Pass Setup
-```text
-prompt sh_op "Shadow opacity (0-100)?" "60"
-undo_group "Shadow Pass Setup"
-  for_each_layer document Raster
-    if layer.name contains "Shadow"
-      layer_op blend = "Multiply"
-      layer_op opacity = "$sh_op"
-      layer_op clip = "true"
+  turbo_avx2_empty is_blank
+  if is_blank is_true
+  and_not layer.locked is_true
+    csp_cmd "Delete Layer"
 ```

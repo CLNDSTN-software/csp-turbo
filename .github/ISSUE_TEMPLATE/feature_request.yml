@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest a new performance optimization, workflow tool, or Actions+ capability.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the Clip Studio Paint bottleneck or workflow friction you run into.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed behavior
+      description: Describe how you expect the feature to behave inside Clip Studio Paint.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Add screenshots, workflow steps, or related Actions+ scripts if helpful.
+    validations:
+      required: false

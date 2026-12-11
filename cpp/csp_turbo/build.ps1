@@ -118,7 +118,7 @@ if ($writeEmb) {
 #     - Dev builds (default / -SkipShim):       "{next-version}_dev_{build-number}" (auto-incremented per dev build)
 #     - Release builds (-ReleaseSingleDll):     "{version}" (clean release parity string, no _dev_ suffix)
 $versionFile = Join-Path $repoRoot 'VERSION'
-$baseVersion = if (Test-Path $versionFile) { (Get-Content -Path $versionFile -Raw -Encoding UTF8).Trim() } else { '3.7.46' }
+$baseVersion = if (Test-Path $versionFile) { (Get-Content -Path $versionFile -Raw -Encoding UTF8).Trim() } else { '1.0.0' }
 if ($baseVersion -notmatch '^\d+\.\d+\.\d+$') {
     throw "Invalid VERSION format in ${versionFile}: '${baseVersion}' (expected X.Y.Z)"
 }

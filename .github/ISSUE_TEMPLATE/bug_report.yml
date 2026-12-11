@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a crash, visual issue, freeze, or broken feature in CSP-Turbo.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please include your exact CSP-Turbo version and Clip Studio Paint version so the issue can be reproduced.
+  - type: input
+    id: turbo_version
+    attributes:
+      label: CSP-Turbo version
+      description: Shown in the Clip Studio Paint title bar (for example 1.0.0) or in Window -> CSP Turbo.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: csp_version
+    attributes:
+      label: Clip Studio Paint version
+      description: Found under Help -> Version Information.
+      placeholder: "5.2.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Performance / Viewport / Playback
+        - Smart Fill
+        - Brush / Input / Shift-Line / Brush Size Lock
+        - Actions+ / Scripting
+        - Command Bar Groups / Panel Docking / UI
+        - Time-Travel Backup / Crash Recovery
+        - Redo Recovery / Undo Tree
+        - Installation / Startup / Crash
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly, including whether turning Turbo off (Ctrl+Alt+Home) makes it stop.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a canvas ...
+        2. Enable setting ...
+        3. Click / draw ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      description: Attach relevant lines from %LOCALAPPDATA%\CSP-Turbo\logs\ (do not include personal artwork you do not want public).
+    validations:
+      required: false

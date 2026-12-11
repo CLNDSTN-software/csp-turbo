@@ -630,7 +630,7 @@ inline bool maybe_tag_custom_title_bar(
         ends_with(wstr, str_len, kSuffixBase, 17);
     if (!matched) return false;
 
-    const char* ver = (version_str && version_str[0]) ? version_str : "3.7.46";
+    const char* ver = (version_str && version_str[0]) ? version_str : "1.0.0";
     wchar_t tag_buf[64]{};
     static constexpr wchar_t kPrefix[] = L" [Turbo ";
     int32_t tag_len = 8;
