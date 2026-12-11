@@ -923,7 +923,10 @@ static const wchar_t* resolve_ini_path() {
     if (GetFileAttributesW(paths::ini_primary_path()) != INVALID_FILE_ATTRIBUTES) {
         return paths::ini_primary_path();
     }
-    return paths::ini_fallback_path();
+    if (GetFileAttributesW(paths::ini_fallback_path()) != INVALID_FILE_ATTRIBUTES) {
+        return paths::ini_fallback_path();
+    }
+    return paths::ini_primary_path();
 }
 
 struct PWDuration {
