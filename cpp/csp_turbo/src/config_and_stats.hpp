@@ -187,8 +187,8 @@ struct TurboConfigExt {
     bool     feature_redo_recovery        = true;
     uint32_t redo_recovery_action         = 1;     // 0=Step1, 1=ApplyAll, 2=QueueOnly, 3=PickerPopup
     uint32_t redo_recovery_multi_mode     = 1;     // 0=Cycle, 1=PickerIf2+, 2=LatestOnly
-    uint32_t redo_recovery_max_branches   = 12;    // Max archived branches per document (1..64)
-    uint32_t redo_recovery_max_steps      = 100;   // Max total archived steps per document (10..1000)
+    uint32_t redo_recovery_max_branches   = 64;    // Max archived branches per document (1..256)
+    uint32_t redo_recovery_max_steps      = 500;   // Max steps per branch / undo reach back (10..5000)
     bool     redo_recovery_hud            = true;  // Brief canvas HUD pill on recovery
     bool     redo_recovery_panel          = true;  // Show archived branch status + Recover button in panel
     bool     redo_recovery_beep           = false; // Subtle audio cue on recovery
@@ -259,6 +259,8 @@ struct TurboConfigExt {
     uint32_t panel_open_sections_mask      = 0x0C21u;
     // v3.8.1 Soft confirmation sound chimes for tools (Smart Fill leak actions, Temp Loop, Redo Recovery)
     bool     tool_sounds_enabled           = true;
+    // v3.8.2 Redo Recovery Undo Tree: max child branches kept per branch point (1..64)
+    uint32_t redo_recovery_max_children    = 16;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -853,12 +855,12 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     if (ext.redo_recovery_action > 3) ext.redo_recovery_action = 1;
     ext.redo_recovery_multi_mode   = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_multi_mode", 1, ini_path));
     if (ext.redo_recovery_multi_mode > 2) ext.redo_recovery_multi_mode = 1;
-    ext.redo_recovery_max_branches = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_max_branches", 12, ini_path));
-    if (ext.redo_recovery_max_branches < 1)  ext.redo_recovery_max_branches = 1;
-    if (ext.redo_recovery_max_branches > 64) ext.redo_recovery_max_branches = 64;
-    ext.redo_recovery_max_steps    = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_max_steps", 100, ini_path));
+    ext.redo_recovery_max_branches = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_max_branches", 64, ini_path));
+    if (ext.redo_recovery_max_branches < 1)   ext.redo_recovery_max_branches = 1;
+    if (ext.redo_recovery_max_branches > 256) ext.redo_recovery_max_branches = 256;
+    ext.redo_recovery_max_steps    = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_max_steps", 500, ini_path));
     if (ext.redo_recovery_max_steps < 10)   ext.redo_recovery_max_steps = 10;
-    if (ext.redo_recovery_max_steps > 1000) ext.redo_recovery_max_steps = 1000;
+    if (ext.redo_recovery_max_steps > 5000) ext.redo_recovery_max_steps = 5000;
     ext.redo_recovery_hud          = GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_hud", 1, ini_path) != 0;
     ext.redo_recovery_panel        = GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_panel", 1, ini_path) != 0;
     ext.redo_recovery_beep         = GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_beep", 0, ini_path) != 0;
@@ -936,6 +938,8 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.panel_open_sections_mask       = static_cast<uint32_t>(
         GetPrivateProfileIntW(L"csp_turbo", L"panel_open_sections_mask", 0x0C21, ini_path));
     ext.tool_sounds_enabled            = GetPrivateProfileIntW(L"csp_turbo", L"tool_sounds_enabled", 1, ini_path) != 0;
+    ext.redo_recovery_max_children     = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_max_children", 16, ini_path), 1, 64));
     return ext;
 }
 
@@ -1087,6 +1091,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_bool("exp_smart_fill_retro_unfill",         ext->exp_smart_fill_retro_unfill);
         add_u32 ("panel_open_sections_mask",            ext->panel_open_sections_mask);
         add_bool("tool_sounds_enabled",                 ext->tool_sounds_enabled);
+        add_u32 ("redo_recovery_max_children",          ext->redo_recovery_max_children);
     }
 
     std::string existing;

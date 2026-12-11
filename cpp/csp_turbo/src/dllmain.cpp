@@ -6442,10 +6442,43 @@ static void on_ui_redo_recover(bool force_picker) {
     g_redo_recovery.trigger_recovery_on_ui_thread(g_cfg_ext, owner, false);
 }
 
+static bool query_live_active_canvas_model_for_redo_seh(void*& out_model) noexcept {
+    out_model = nullptr;
+    using GetActiveCmFn = BoostSharedPtr*(__fastcall*)(void* ur_app, BoostSharedPtr* out_sp);
+    using SpDtorFn      = void(__fastcall*)(BoostSharedPtr* sp);
+    auto fn_get_cm      = g_sym_table.helper_fn<GetActiveCmFn>("URApp::GetActiveCanvasModel");
+    auto fn_sp_dtor     = g_sym_table.helper_fn<SpDtorFn>("SharedPtr::Dtor");
+    auto** app_ctx_slot = g_sym_table.global_ptr<void*>("PWAppContextPtr");
+    if (!fn_get_cm || !app_ctx_slot) return false;
+    BoostSharedPtr cm_sp{ nullptr, nullptr };
+    bool queried = false;
+    __try {
+        void* app_ctx = *app_ctx_slot;
+        if (!app_ctx) return false;
+        void* ur_app = *reinterpret_cast<void* const*>(app_ctx);
+        if (!ur_app) return false;
+        fn_get_cm(ur_app, &cm_sp);
+        out_model = cm_sp.ptr;
+        if (out_model) {
+            g_last_canvas_model.store(out_model, std::memory_order_release);
+        }
+        queried = true;
+        if (fn_sp_dtor && cm_sp.ctrl) {
+            fn_sp_dtor(&cm_sp);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_model = nullptr;
+        queried   = false;
+    }
+    return queried;
+}
+
 static void on_ui_redo_status(wchar_t* out_buf, size_t cap) {
     if (!out_buf || cap == 0) return;
     const auto snap = g_redo_recovery.get_active_status();
-    if (snap.branch_count == 0) {
+    if (!snap.has_active_canvas) {
+        wcsncpy_s(out_buf, cap, L"No active canvas open", _TRUNCATE);
+    } else if (snap.branch_count == 0) {
         wcsncpy_s(out_buf, cap, L"0 branches saved for this canvas", _TRUNCATE);
     } else {
         std::swprintf(out_buf, cap, L"%zu %ls saved for this canvas (%zu %ls)",
@@ -10917,6 +10950,7 @@ static void initialize_once() {
     g_playback_scrub.bind_temp_loop_query(&query_temp_loop_for_scrub);
     g_redo_recovery.init(base);
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
+    g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
     create_ui_panel_msg_hwnd();
     g_prefs_ui.init(base, &g_auto_tool, &g_file_history, &commit_prefs_from_ui, &open_features_panel_from_prefs);
@@ -12647,6 +12681,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_playback_scrub.bind_temp_loop_query(&query_temp_loop_for_scrub);
     g_redo_recovery.init(base);
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
+    g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
     TurboFeaturesPanel::set_redo_recovery_hooks(&on_ui_redo_recover, &on_ui_redo_status);
     TurboFeaturesPanel::set_temp_loop_hooks(&on_ui_temp_loop_toggle, &on_ui_temp_loop_status);

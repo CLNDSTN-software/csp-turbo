@@ -10027,6 +10027,288 @@ static int run_smart_fill_retro_unfill_tests() {
     return fails;
 }
 
+static int run_redo_recovery_undo_tree_tests() {
+    int fails = 0;
+
+    // 1. Multi-tab active canvas isolation (live query callback always wins over stale passive cache)
+    {
+        static void* s_live_tab = nullptr;
+        auto query_cb = +[](void*& out_model) noexcept -> bool {
+            out_model = s_live_tab;
+            return true;
+        };
+
+        RedoRecoveryEngine eng;
+        eng.bind_active_model_query(query_cb);
+
+        TurboConfigExt ext{};
+        ext.redo_recovery_max_branches = 64;
+        ext.redo_recovery_max_steps    = 500;
+        ext.redo_recovery_max_children = 16;
+
+        void* tabA = reinterpret_cast<void*>(0x110000ULL);
+        void* tabB = reinterpret_cast<void*>(0x220000ULL);
+        void* tabC = reinterpret_cast<void*>(0x330000ULL);
+        void* bpA  = reinterpret_cast<void*>(0xA001ULL);
+        void* bpC  = reinterpret_cast<void*>(0xC001ULL);
+
+        eng.test_add_synthetic_branch(tabA, bpA, { reinterpret_cast<void*>(0xA101ULL), reinterpret_cast<void*>(0xA102ULL) }, L"TabA_1", 100, ext);
+        eng.test_add_synthetic_branch(tabA, bpA, { reinterpret_cast<void*>(0xA201ULL) }, L"TabA_2", 200, ext);
+        eng.test_add_synthetic_branch(tabA, bpA, { reinterpret_cast<void*>(0xA301ULL), reinterpret_cast<void*>(0xA302ULL), reinterpret_cast<void*>(0xA303ULL) }, L"TabA_3", 300, ext);
+        eng.test_add_synthetic_branch(tabC, bpC, { reinterpret_cast<void*>(0xC101ULL) }, L"TabC_1", 400, ext);
+
+        // Simulate passive cache stuck on Tab A while user switches to Tab B
+        eng.note_active_canvas_model(tabA);
+        s_live_tab = tabA;
+        const auto stA = eng.get_active_status();
+        std::vector<RedoRecoveryEngine::BranchPreview> pvA;
+        eng.test_query_active_tree(pvA);
+
+        s_live_tab = tabB; // Switch tab WITHOUT drawing on Tab B!
+        const auto stB = eng.get_active_status();
+        std::vector<RedoRecoveryEngine::BranchPreview> pvB;
+        eng.test_query_active_tree(pvB);
+
+        s_live_tab = tabC;
+        const auto stC = eng.get_active_status();
+        std::vector<RedoRecoveryEngine::BranchPreview> pvC;
+        eng.test_query_active_tree(pvC);
+
+        s_live_tab = nullptr; // All tabs closed
+        const auto stNone = eng.get_active_status();
+        std::vector<RedoRecoveryEngine::BranchPreview> pvNone;
+        eng.test_query_active_tree(pvNone);
+
+        s_live_tab = tabA; // Switch back to Tab A
+        const auto stA2 = eng.get_active_status();
+
+        const bool ok =
+            stA.has_active_canvas && stA.branch_count == 3 && stA.total_steps == 6 && pvA.size() == 3 &&
+            stB.has_active_canvas && stB.branch_count == 0 && stB.total_steps == 0 && pvB.empty() &&
+            stC.has_active_canvas && stC.branch_count == 1 && stC.total_steps == 1 && pvC.size() == 1 && pvC[0].label == L"TabC_1" &&
+            !stNone.has_active_canvas && stNone.branch_count == 0 && pvNone.empty() &&
+            stA2.has_active_canvas && stA2.branch_count == 3;
+        if (!ok) {
+            std::printf("  [FAIL] Redo Recovery multi-tab isolation failed (A=%zu B=%zu C=%zu none=%d/%zu A2=%zu)!\n",
+                        stA.branch_count, stB.branch_count, stC.branch_count,
+                        int(stNone.has_active_canvas), stNone.branch_count, stA2.branch_count);
+            ++fails;
+        }
+    }
+
+    // 2. Long branches + "How far back" depth cap (redo_recovery_max_steps)
+    {
+        RedoRecoveryEngine eng;
+        void* doc = reinterpret_cast<void*>(0x440000ULL);
+        eng.note_active_canvas_model(doc);
+
+        TurboConfigExt ext{};
+        ext.redo_recovery_max_branches = 64;
+        ext.redo_recovery_max_steps    = 500;
+        ext.redo_recovery_max_children = 16;
+
+        // 5 long branches of 250 steps each (1250 total > old 100 cap): ALL 5 must survive!
+        for (int b = 0; b < 5; ++b) {
+            std::vector<void*> cmds;
+            cmds.reserve(250);
+            for (int s = 0; s < 250; ++s) {
+                cmds.push_back(reinterpret_cast<void*>(0x100000ULL + static_cast<uintptr_t>(b) * 0x1000ULL + static_cast<uintptr_t>(s + 1)));
+            }
+            eng.test_add_synthetic_branch(doc, reinterpret_cast<void*>(0x5000ULL), cmds, L"Long", static_cast<uint64_t>(1000 + b * 10), ext);
+        }
+        const auto st5 = eng.get_active_status();
+
+        // A 600-step branch must be cleanly tail-trimmed to 500 steps
+        std::vector<void*> over_cmds;
+        over_cmds.reserve(600);
+        for (int s = 0; s < 600; ++s) {
+            over_cmds.push_back(reinterpret_cast<void*>(0x200000ULL + static_cast<uintptr_t>(s + 1)));
+        }
+        eng.test_add_synthetic_branch(doc, reinterpret_cast<void*>(0x5000ULL), over_cmds, L"Trim600", 2000, ext);
+        const auto st6 = eng.get_active_status();
+
+        // Undo reach ("how far back"): on a 300-step trunk, fork at step 50 (250 back) stays at max_steps=500,
+        // and ages out when max_steps=100 while fork at step 250 (50 back) stays!
+        RedoRecoveryEngine eng_reach;
+        void* doc_r = reinterpret_cast<void*>(0x450000ULL);
+        eng_reach.note_active_canvas_model(doc_r);
+        std::vector<void*> trunk300;
+        trunk300.reserve(300);
+        for (int i = 0; i < 300; ++i) trunk300.push_back(reinterpret_cast<void*>(0x300000ULL + static_cast<uintptr_t>(i + 1)));
+
+        eng_reach.test_add_synthetic_branch(doc_r, trunk300[49],  { reinterpret_cast<void*>(0x310001ULL) }, L"FarFork",  100, ext, &trunk300);
+        eng_reach.test_add_synthetic_branch(doc_r, trunk300[249], { reinterpret_cast<void*>(0x320001ULL) }, L"NearFork", 200, ext, &trunk300);
+        std::vector<RedoRecoveryEngine::BranchPreview> pv_wide;
+        eng_reach.test_query_active_tree(pv_wide, &trunk300);
+
+        TurboConfigExt ext_short = ext;
+        ext_short.redo_recovery_max_steps = 100;
+        eng_reach.test_add_synthetic_branch(doc_r, trunk300[279], { reinterpret_cast<void*>(0x330001ULL) }, L"NewFork", 300, ext_short, &trunk300);
+        std::vector<RedoRecoveryEngine::BranchPreview> pv_short;
+        eng_reach.test_query_active_tree(pv_short, &trunk300);
+
+        bool far_gone = true;
+        for (const auto& p : pv_short) if (p.label == L"FarFork") far_gone = false;
+
+        const bool ok =
+            st5.branch_count == 5 && st5.total_steps == 1250 &&
+            st6.branch_count == 6 && st6.total_steps == 1750 &&
+            pv_wide.size() == 2 && pv_short.size() == 2 && far_gone;
+        if (!ok) {
+            std::printf("  [FAIL] Redo Recovery long-branch / reach test failed (st5=%zu/%zu st6=%zu/%zu wide=%zu short=%zu far_gone=%d)!\n",
+                        st5.branch_count, st5.total_steps, st6.branch_count, st6.total_steps,
+                        pv_wide.size(), pv_short.size(), int(far_gone));
+            ++fails;
+        }
+    }
+
+    // 3. Broad branches + "How many children" per branch point (redo_recovery_max_children)
+    {
+        RedoRecoveryEngine eng;
+        void* doc = reinterpret_cast<void*>(0x550000ULL);
+        eng.note_active_canvas_model(doc);
+
+        TurboConfigExt ext{};
+        ext.redo_recovery_max_branches = 64;
+        ext.redo_recovery_max_steps    = 500;
+        ext.redo_recovery_max_children = 4;
+
+        void* bp1 = reinterpret_cast<void*>(0x6001ULL);
+        void* bp2 = reinterpret_cast<void*>(0x6002ULL);
+        for (int i = 0; i < 7; ++i) {
+            wchar_t lbl[32]{};
+            std::swprintf(lbl, 32, L"Fork1_%d", i);
+            eng.test_add_synthetic_branch(doc, bp1, { reinterpret_cast<void*>(0x6100ULL + static_cast<uintptr_t>(i)) }, lbl, static_cast<uint64_t>(100 + i * 10), ext);
+        }
+        for (int i = 0; i < 3; ++i) {
+            wchar_t lbl[32]{};
+            std::swprintf(lbl, 32, L"Fork2_%d", i);
+            eng.test_add_synthetic_branch(doc, bp2, { reinterpret_cast<void*>(0x6200ULL + static_cast<uintptr_t>(i)) }, lbl, static_cast<uint64_t>(200 + i * 10), ext);
+        }
+
+        std::vector<RedoRecoveryEngine::BranchPreview> pv;
+        eng.test_query_active_tree(pv);
+        bool has_old_fork1 = false;
+        int fork1_cnt = 0, fork2_cnt = 0;
+        for (const auto& p : pv) {
+            if (p.label == L"Fork1_0" || p.label == L"Fork1_1" || p.label == L"Fork1_2") has_old_fork1 = true;
+            if (p.label.rfind(L"Fork1_", 0) == 0) ++fork1_cnt;
+            if (p.label.rfind(L"Fork2_", 0) == 0) ++fork2_cnt;
+        }
+
+        // Broad case: 24 children at one fork with max_children=24
+        RedoRecoveryEngine eng24;
+        void* doc24 = reinterpret_cast<void*>(0x560000ULL);
+        eng24.note_active_canvas_model(doc24);
+        TurboConfigExt ext24 = ext;
+        ext24.redo_recovery_max_children = 24;
+        for (int i = 0; i < 24; ++i) {
+            eng24.test_add_synthetic_branch(doc24, bp1, { reinterpret_cast<void*>(0x7000ULL + static_cast<uintptr_t>(i)) }, L"BroadChild", static_cast<uint64_t>(10 + i), ext24);
+        }
+        const auto st24 = eng24.get_active_status();
+
+        const bool ok = (fork1_cnt == 4 && fork2_cnt == 3 && !has_old_fork1 && st24.branch_count == 24);
+        if (!ok) {
+            std::printf("  [FAIL] Redo Recovery max_children test failed (f1=%d f2=%d old=%d b24=%zu)!\n",
+                        fork1_cnt, fork2_cnt, int(has_old_fork1), st24.branch_count);
+            ++fails;
+        }
+    }
+
+    // 4. Multi-level nested Undo Tree (depth 0 -> 1 -> 2) + lossless splice switch
+    {
+        RedoRecoveryEngine eng;
+        void* doc = reinterpret_cast<void*>(0x770000ULL);
+        eng.note_active_canvas_model(doc);
+
+        TurboConfigExt ext{};
+        ext.redo_recovery_max_branches = 64;
+        ext.redo_recovery_max_steps    = 500;
+        ext.redo_recovery_max_children = 16;
+
+        void* c1 = reinterpret_cast<void*>(0x8001ULL);
+        void* c2 = reinterpret_cast<void*>(0x8002ULL);
+        void* c3 = reinterpret_cast<void*>(0x8003ULL);
+        void* c4 = reinterpret_cast<void*>(0x8004ULL);
+        void* c5 = reinterpret_cast<void*>(0x8005ULL);
+        void* a3 = reinterpret_cast<void*>(0x8103ULL);
+        void* a4 = reinterpret_cast<void*>(0x8104ULL);
+        void* a5 = reinterpret_cast<void*>(0x8105ULL);
+        void* a6 = reinterpret_cast<void*>(0x8106ULL);
+        void* b5 = reinterpret_cast<void*>(0x8205ULL);
+        void* b6 = reinterpret_cast<void*>(0x8206ULL);
+        void* b7 = reinterpret_cast<void*>(0x8207ULL);
+        void* g7 = reinterpret_cast<void*>(0x8307ULL);
+        void* g8 = reinterpret_cast<void*>(0x8308ULL);
+
+        std::vector<void*> trunk = { c1, c2, c3, c4, c5 };
+        const uint64_t idA   = eng.test_add_synthetic_branch(doc, c2, { a3, a4, a5, a6 }, L"BranchA",   100, ext, &trunk);
+        const uint64_t idA1  = eng.test_add_synthetic_branch(doc, a4, { b5, b6, b7 },     L"ChildA1",   200, ext, &trunk);
+        const uint64_t idA1a = eng.test_add_synthetic_branch(doc, b6, { g7, g8 },         L"GrandA1a",  300, ext, &trunk);
+
+        std::vector<RedoRecoveryEngine::BranchPreview> pv_before;
+        eng.test_query_active_tree(pv_before, &trunk);
+
+        bool tree_ok = (pv_before.size() == 3 &&
+                        pv_before[0].id == idA   && pv_before[0].tree_depth == 0 && pv_before[0].child_count == 1 && pv_before[0].steps_back == 3 &&
+                        pv_before[1].id == idA1  && pv_before[1].tree_depth == 1 && pv_before[1].parent_id == idA && pv_before[1].child_count == 1 &&
+                        pv_before[2].id == idA1a && pv_before[2].tree_depth == 2 && pv_before[2].parent_id == idA1 && pv_before[2].total_path_steps == 6);
+
+        // Switch directly to depth-2 Grandchild A1a!
+        const bool sw_ok = eng.test_simulate_nested_switch(doc, idA1a, trunk, ext);
+        const std::vector<void*> expected_trunk = { c1, c2, a3, a4, b5, b6, g7, g8 };
+        const bool trunk_ok = (trunk == expected_trunk);
+
+        // All 3 remaining branches must be preserved and reachable directly off the new live trunk:
+        //   displaced [c3,c4,c5] at c2 (3 steps), remainder A [a5,a6] at a4 (2 steps), remainder A1 [b7] at b6 (1 step)
+        std::vector<RedoRecoveryEngine::BranchPreview> pv_after;
+        eng.test_query_active_tree(pv_after, &trunk);
+        size_t total_after_steps = 0;
+        bool all_depth0 = true;
+        for (const auto& p : pv_after) {
+            total_after_steps += p.step_count;
+            if (p.tree_depth != 0) all_depth0 = false;
+        }
+
+        const bool ok = tree_ok && sw_ok && trunk_ok && pv_after.size() == 3 && total_after_steps == 6 && all_depth0;
+        if (!ok) {
+            std::printf("  [FAIL] Redo Recovery nested undo-tree test failed (tree=%d sw=%d trunk=%d after=%zu/%zu d0=%d)!\n",
+                        int(tree_ok), int(sw_ok), int(trunk_ok), pv_after.size(), total_after_steps, int(all_depth0));
+            ++fails;
+        }
+    }
+
+    // 5. INI round-trip for redo_recovery_max_steps, redo_recovery_max_children, redo_recovery_max_branches
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        wchar_t tmp_ini[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        std::swprintf(tmp_ini, MAX_PATH, L"%ls\\csp_turbo_redo_tree_test_%lu.ini", tmp_dir, GetCurrentProcessId());
+
+        TurboConfig cfg{};
+        TurboConfigExt ext{};
+        ext.redo_recovery_max_steps    = 2000;
+        ext.redo_recovery_max_children = 32;
+        ext.redo_recovery_max_branches = 128;
+        save_config_to_ini(cfg, tmp_ini, &ext);
+        const TurboConfigExt loaded = load_config_ext(tmp_ini);
+        DeleteFileW(tmp_ini);
+
+        if (loaded.redo_recovery_max_steps != 2000 ||
+            loaded.redo_recovery_max_children != 32 ||
+            loaded.redo_recovery_max_branches != 128) {
+            std::printf("  [FAIL] Redo Recovery INI round-trip failed (steps=%u children=%u branches=%u)!\n",
+                        loaded.redo_recovery_max_steps, loaded.redo_recovery_max_children, loaded.redo_recovery_max_branches);
+            ++fails;
+        }
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Redo Recovery Multi-Tab Isolation + Deep/Broad Nested Undo Tree (ALL OK)\n");
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -10052,6 +10334,7 @@ int main(int argc, char** argv) {
     fails += run_wave_a_audit_tests();
     fails += run_wave_b_audit_tests();
     fails += run_smart_fill_retro_unfill_tests();
+    fails += run_redo_recovery_undo_tree_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -146,13 +147,30 @@ public:
         kMultiLatestOnly   = 2, // Simple A/B toggle with latest branch only
     };
 
+    using QueryActiveModelFn = bool (*)(void*& out_model) noexcept;
+
     struct SavedBranch {
         uint64_t                    id               = 0;
         void*                       branch_point_cmd = nullptr; // nullptr == bottom of stack
+        uint64_t                    bottom_epoch     = 0;       // matches DocArchive::bottom_epoch when branch_point_cmd == nullptr
         std::vector<BoostSharedPtr> commands;
         std::vector<std::wstring>   step_names;
         uint64_t                    saved_tick_ms    = 0;
         std::wstring                summary_label;
+    };
+
+    struct BranchPreview {
+        uint64_t     id               = 0;
+        uint64_t     parent_id        = 0;     // 0 = direct child of live trunk
+        uint32_t     tree_depth       = 0;     // 0 = trunk child, 1+ = nested child branch
+        uint32_t     steps_back       = 0;     // steps behind live stack tip
+        uint32_t     child_count      = 0;     // archived direct children hanging off this branch
+        size_t       step_count       = 0;     // steps in this branch segment
+        size_t       total_path_steps = 0;     // full spliced step count from trunk anchor
+        int32_t      root_bp_pos      = 0;
+        void*        root_bp_cmd      = nullptr;
+        uint64_t     saved_tick_ms    = 0;
+        std::wstring label;
     };
 
     void init(uint8_t* exe_base) noexcept {
@@ -201,6 +219,28 @@ public:
         live_ext_ptr_ = ext;
     }
 
+    void bind_active_model_query(QueryActiveModelFn fn) noexcept {
+        fn_query_active_model_ = fn;
+    }
+
+    uint64_t archive_revision() const noexcept {
+        return archive_rev_.load(std::memory_order_acquire);
+    }
+
+    void* resolve_active_canvas_model() const noexcept {
+        if (fn_query_active_model_) {
+            void* live = nullptr;
+            if (fn_query_active_model_(live)) {
+                if (live && canvas_vtable_va_ && !is_canvas_model_seh(live)) {
+                    live = nullptr;
+                }
+                active_model_.store(live, std::memory_order_release);
+                return live;
+            }
+        }
+        return active_model_.load(std::memory_order_acquire);
+    }
+
     void bind_trampolines(
         StackEraseRangeFn    orig_erase,
         UndoNotifyBatchRawFn orig_notify_batch
@@ -210,8 +250,11 @@ public:
     }
 
     void note_active_canvas_model(void* model) noexcept {
-        if (!model || !is_canvas_model_seh(model)) return;
-        active_model_.store(model, std::memory_order_release);
+        if (!model || (canvas_vtable_va_ && !is_canvas_model_seh(model))) return;
+        void* prev = active_model_.exchange(model, std::memory_order_acq_rel);
+        if (prev != model) {
+            invalidate_palette_ui();
+        }
     }
 
     void note_canvas_hwnd(HWND hwnd) noexcept {
@@ -221,7 +264,7 @@ public:
     }
 
     bool force_notify_active_model() noexcept {
-        void* model = active_model_.load(std::memory_order_acquire);
+        void* model = resolve_active_canvas_model();
         if (!model || !orig_notify_batch_ || !is_canvas_model_seh(model)) return false;
         __try {
             struct EmptyVec { void* a = nullptr; void* b = nullptr; void* c = nullptr; } ev{};
@@ -254,38 +297,62 @@ public:
         if (!inspect_stack_owner_seh(stack, canvas_model, list_head)) return;
         if (!canvas_model || !list_head) return;
 
-        // Only archive redo-tail truncation: [cursor .. list_head)
-        if (last != list_head) return;
-
-        active_model_.store(canvas_model, std::memory_order_release);
-
-        SavedBranch br{};
-        if (!capture_range_seh(first, last, list_head, br)) return;
-        if (br.commands.empty()) return;
-
-        std::lock_guard<std::mutex> lk(mu_);
-        br.id            = ++next_branch_id_;
-        br.saved_tick_ms = GetTickCount64();
-        br.summary_label = format_branch_summary(br.step_names);
-
-        auto& doc = docs_[canvas_model];
-        doc.last_stack = stack;
-        stack_to_model_[stack] = canvas_model;
-
-        // Deduplicate if identical head+count already archived at same branch point
-        for (auto it = doc.branches.begin(); it != doc.branches.end(); ++it) {
-            if (it->branch_point_cmd == br.branch_point_cmd &&
-                it->commands.size() == br.commands.size() &&
-                !it->commands.empty() &&
-                it->commands[0].ptr == br.commands[0].ptr) {
-                release_branch_commands(*it);
-                doc.branches.erase(it);
-                break;
+        // Detect bottom-of-stack max_undo eviction ([list_head->next .. cutoff) with last != list_head)
+        // so branches anchored to nullptr (pre-history blank state) are cleanly invalidated.
+        if (last != list_head) {
+            if (is_list_first_node_seh(list_head, first)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto dit = docs_.find(canvas_model);
+                if (dit != docs_.end()) {
+                    ++dit->second.bottom_epoch;
+                    archive_rev_.fetch_add(1, std::memory_order_release);
+                }
             }
+            return;
         }
 
-        doc.branches.insert(doc.branches.begin(), std::move(br));
-        enforce_limits_locked(doc, ext);
+        // Only archive redo-tail truncation: [cursor .. list_head)
+        active_model_.store(canvas_model, std::memory_order_release);
+
+        const size_t max_steps_cap = std::clamp<size_t>(ext.redo_recovery_max_steps, 10u, 5000u);
+        SavedBranch br{};
+        if (!capture_range_seh(first, last, list_head, max_steps_cap, br)) return;
+        if (br.commands.empty()) return;
+
+        // Snapshot surviving trunk prefix [list_head->next .. first) before CSP erases [first .. list_head)
+        StackSnapshot snap{};
+        snapshot_stack_seh(stack, first, snap);
+
+        std::vector<BoostSharedPtr> to_release;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& doc = docs_[canvas_model];
+            doc.last_stack = stack;
+            stack_to_model_[stack] = canvas_model;
+
+            br.id            = ++next_branch_id_;
+            br.bottom_epoch  = doc.bottom_epoch;
+            br.saved_tick_ms = GetTickCount64();
+            br.summary_label = format_branch_summary(br.step_names);
+
+            // Deduplicate if identical head+count already archived at same branch point
+            for (auto it = doc.branches.begin(); it != doc.branches.end(); ++it) {
+                if (it->branch_point_cmd == br.branch_point_cmd &&
+                    it->bottom_epoch == br.bottom_epoch &&
+                    it->commands.size() == br.commands.size() &&
+                    !it->commands.empty() &&
+                    it->commands[0].ptr == br.commands[0].ptr) {
+                    move_branch_cmds_to_vec(*it, to_release);
+                    doc.branches.erase(it);
+                    break;
+                }
+            }
+
+            doc.branches.insert(doc.branches.begin(), std::move(br));
+            enforce_limits_locked(doc, ext, snap.valid ? &snap : nullptr, to_release);
+            archive_rev_.fetch_add(1, std::memory_order_release);
+        }
+        release_cmd_vec(to_release);
         invalidate_palette_ui();
     }
 
@@ -304,10 +371,12 @@ public:
                 to_release.swap(it->second.branches);
                 docs_.erase(it);
             }
+            archive_rev_.fetch_add(1, std::memory_order_release);
         }
         for (auto& br : to_release) {
             release_branch_commands(br);
         }
+        invalidate_palette_ui();
     }
 
     void on_stack_dtor(void* stack) noexcept {
@@ -325,10 +394,12 @@ public:
                     docs_.erase(dit);
                 }
             }
+            archive_rev_.fetch_add(1, std::memory_order_release);
         }
         for (auto& br : to_release) {
             release_branch_commands(br);
         }
+        invalidate_palette_ui();
     }
 
     void shutdown_release_all() noexcept {
@@ -344,6 +415,7 @@ public:
             }
             docs_.clear();
             stack_to_model_.clear();
+            archive_rev_.fetch_add(1, std::memory_order_release);
         }
         for (auto& br : to_release) {
             release_branch_commands(br);
@@ -386,7 +458,7 @@ public:
             return false;
         }
 
-        void* model = active_model_.load(std::memory_order_acquire);
+        void* model = resolve_active_canvas_model();
         if (!model || !is_canvas_model_seh(model)) {
             show_hud_toast(L"No active canvas history yet", ext);
             return false;
@@ -410,33 +482,30 @@ public:
             return false;
         }
 
-        // Prune unreachable branches whose branch point was already evicted by max_undo_count
+        // Resolve full reachable undo tree (including nested child branches!) and prune genuinely dead roots
+        StackSnapshot snap{};
+        snapshot_stack_seh(sp_stack.ptr, nullptr, snap);
         std::vector<BranchPreview> previews;
         {
-            std::vector<SavedBranch> pruned;
+            std::vector<BoostSharedPtr> to_release;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto dit = docs_.find(model);
                 if (dit != docs_.end()) {
-                    auto& vec = dit->second.branches;
-                    for (auto it = vec.begin(); it != vec.end(); ) {
-                        int32_t bp_pos = 0, cur_pos = 0;
-                        if (!find_branch_positions_seh(sp_stack.ptr, it->branch_point_cmd, cur_pos, bp_pos)) {
-                            pruned.push_back(std::move(*it));
-                            it = vec.erase(it);
-                        } else {
-                            BranchPreview bp{};
-                            bp.id            = it->id;
-                            bp.step_count    = it->commands.size();
-                            bp.saved_tick_ms = it->saved_tick_ms;
-                            bp.label         = it->summary_label;
-                            previews.push_back(std::move(bp));
-                            ++it;
-                        }
+                    std::vector<ResolvedBranch> resolved;
+                    std::vector<uint64_t> unreachable;
+                    resolve_tree_locked(dit->second, snap.valid ? &snap : nullptr, resolved, unreachable);
+                    if (!unreachable.empty()) {
+                        erase_ids_locked(dit->second, unreachable, to_release);
+                        archive_rev_.fetch_add(1, std::memory_order_release);
+                    }
+                    previews.reserve(resolved.size());
+                    for (const auto& rb : resolved) {
+                        previews.push_back(to_branch_preview(rb));
                     }
                 }
             }
-            for (auto& p : pruned) release_branch_commands(p);
+            release_cmd_vec(to_release);
         }
 
         if (previews.empty()) {
@@ -474,7 +543,7 @@ public:
         const wchar_t*        label
     ) noexcept {
         if (!ext.feature_redo_recovery || !fn_get_stack_) return false;
-        void* model = active_model_.load(std::memory_order_acquire);
+        void* model = resolve_active_canvas_model();
         if (!model || !is_canvas_model_seh(model)) return false;
 
         BoostSharedPtr sp_stack{ nullptr, nullptr };
@@ -493,38 +562,50 @@ public:
         PWDoCommandListNode* cursor = read_stack_cursor_seh(sp_stack.ptr);
         if (!cursor || cursor == list_head) return false;
 
+        const size_t max_steps_cap = std::clamp<size_t>(ext.redo_recovery_max_steps, 10u, 5000u);
         SavedBranch br{};
-        if (!capture_range_seh(cursor, list_head, list_head, br) || br.commands.empty()) {
+        if (!capture_range_seh(cursor, list_head, list_head, max_steps_cap, br) || br.commands.empty()) {
             return false;
         }
 
+        StackSnapshot snap{};
+        snapshot_stack_seh(sp_stack.ptr, nullptr, snap);
+
         std::wstring lbl = (label && label[0]) ? std::wstring(label) : format_branch_summary(br.step_names);
+        std::vector<BoostSharedPtr> to_release;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            br.id            = ++next_branch_id_;
-            br.saved_tick_ms = GetTickCount64();
-            br.summary_label = lbl;
-
             auto& doc = docs_[model];
             doc.last_stack = sp_stack.ptr;
             stack_to_model_[sp_stack.ptr] = model;
+
+            br.id            = ++next_branch_id_;
+            br.bottom_epoch  = doc.bottom_epoch;
+            br.saved_tick_ms = GetTickCount64();
+            br.summary_label = lbl;
+
             doc.branches.insert(doc.branches.begin(), std::move(br));
-            enforce_limits_locked(doc, ext);
+            enforce_limits_locked(doc, ext, snap.valid ? &snap : nullptr, to_release);
+            archive_rev_.fetch_add(1, std::memory_order_release);
         }
+        release_cmd_vec(to_release);
+        invalidate_palette_ui();
         show_hud_toast((L"Bookmarked redo branch: " + lbl).c_str(), ext);
         return true;
     }
 
     struct StatusSnapshot {
-        size_t       branch_count = 0;
-        size_t       total_steps  = 0;
+        bool         has_active_canvas = false;
+        size_t       branch_count      = 0;
+        size_t       total_steps       = 0;
         std::wstring latest_label;
     };
 
     StatusSnapshot get_active_status() const noexcept {
         StatusSnapshot snap{};
-        void* model = active_model_.load(std::memory_order_acquire);
+        void* model = resolve_active_canvas_model();
         if (!model) return snap;
+        snap.has_active_canvas = true;
         std::lock_guard<std::mutex> lk(mu_);
         auto it = docs_.find(model);
         if (it == docs_.end()) return snap;
@@ -536,6 +617,125 @@ public:
             snap.latest_label = it->second.branches[0].summary_label;
         }
         return snap;
+    }
+
+    // Synthetic test helpers (safe with nullptr control blocks; no CSP hooks needed)
+    uint64_t test_add_synthetic_branch(
+        void*                           model,
+        void*                           branch_point_cmd,
+        const std::vector<void*>&       cmd_ptrs,
+        const std::wstring&             label,
+        uint64_t                        tick_ms,
+        const TurboConfigExt&           ext,
+        const std::vector<void*>*       opt_trunk = nullptr
+    ) {
+        if (!model || cmd_ptrs.empty()) return 0;
+        SavedBranch br{};
+        br.branch_point_cmd = branch_point_cmd;
+        for (size_t i = 0; i < cmd_ptrs.size(); ++i) {
+            br.commands.push_back(BoostSharedPtr{ cmd_ptrs[i], nullptr });
+            br.step_names.push_back(label.empty() ? L"Stroke" : label);
+        }
+        StackSnapshot snap{};
+        if (opt_trunk) {
+            snap.valid     = true;
+            snap.stack_len = static_cast<int32_t>(opt_trunk->size());
+            snap.cur_pos   = snap.stack_len;
+            snap.trunk_pos[nullptr] = 0;
+            for (size_t i = 0; i < opt_trunk->size(); ++i) {
+                snap.trunk_pos[(*opt_trunk)[i]] = static_cast<int32_t>(i + 1);
+            }
+        }
+        uint64_t out_id = 0;
+        std::vector<BoostSharedPtr> to_release;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& doc = docs_[model];
+            br.id            = ++next_branch_id_;
+            br.bottom_epoch  = doc.bottom_epoch;
+            br.saved_tick_ms = tick_ms;
+            br.summary_label = label.empty() ? format_branch_summary(br.step_names) : label;
+            out_id           = br.id;
+            doc.branches.insert(doc.branches.begin(), std::move(br));
+            enforce_limits_locked(doc, ext, snap.valid ? &snap : nullptr, to_release);
+            archive_rev_.fetch_add(1, std::memory_order_release);
+        }
+        return out_id;
+    }
+
+    bool test_query_active_tree(
+        std::vector<BranchPreview>& out_previews,
+        const std::vector<void*>*   opt_trunk = nullptr
+    ) const {
+        out_previews.clear();
+        void* model = resolve_active_canvas_model();
+        if (!model) return false;
+        StackSnapshot snap{};
+        if (opt_trunk) {
+            snap.valid     = true;
+            snap.stack_len = static_cast<int32_t>(opt_trunk->size());
+            snap.cur_pos   = snap.stack_len;
+            snap.trunk_pos[nullptr] = 0;
+            for (size_t i = 0; i < opt_trunk->size(); ++i) {
+                snap.trunk_pos[(*opt_trunk)[i]] = static_cast<int32_t>(i + 1);
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto dit = docs_.find(model);
+        if (dit == docs_.end()) return true;
+        std::vector<ResolvedBranch> resolved;
+        std::vector<uint64_t> unreachable;
+        resolve_tree_locked(dit->second, snap.valid ? &snap : nullptr, resolved, unreachable);
+        out_previews.reserve(resolved.size());
+        for (const auto& rb : resolved) out_previews.push_back(to_branch_preview(rb));
+        return true;
+    }
+
+    bool test_simulate_nested_switch(
+        void*                     model,
+        uint64_t                  target_id,
+        std::vector<void*>&       io_trunk,
+        const TurboConfigExt&     ext
+    ) {
+        if (!model || !target_id) return false;
+        StackSnapshot snap{};
+        snap.valid     = true;
+        snap.stack_len = static_cast<int32_t>(io_trunk.size());
+        snap.cur_pos   = snap.stack_len;
+        snap.trunk_pos[nullptr] = 0;
+        for (size_t i = 0; i < io_trunk.size(); ++i) {
+            snap.trunk_pos[io_trunk[i]] = static_cast<int32_t>(i + 1);
+        }
+
+        SplicePlan plan{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto dit = docs_.find(model);
+            if (dit == docs_.end()) return false;
+            if (!build_splice_plan_locked(dit->second, snap, target_id, plan)) return false;
+        }
+
+        // Capture displaced trunk suffix from root_bp_pos .. end
+        SavedBranch displaced{};
+        displaced.branch_point_cmd = plan.root_bp_cmd;
+        for (size_t i = static_cast<size_t>(plan.root_bp_pos); i < io_trunk.size(); ++i) {
+            displaced.commands.push_back(BoostSharedPtr{ io_trunk[i], nullptr });
+            displaced.step_names.push_back(L"TrunkStep");
+        }
+
+        // Splice combined_cmds onto io_trunk at root_bp_pos
+        io_trunk.resize(static_cast<size_t>(plan.root_bp_pos));
+        for (const auto& sp : plan.combined_cmds) {
+            io_trunk.push_back(sp.ptr);
+        }
+
+        std::vector<BoostSharedPtr> to_release;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& doc = docs_[model];
+            commit_splice_plan_locked(doc, plan, std::move(displaced), ext, to_release);
+        }
+        return true;
     }
 
     bool is_hud_visible(HWND blit_hwnd, const TurboConfigExt& ext) const noexcept {
@@ -612,16 +812,66 @@ public:
 
 private:
     struct DocArchive {
-        void*                    last_stack = nullptr;
+        void*                    last_stack   = nullptr;
+        uint64_t                 bottom_epoch = 0;
         std::vector<SavedBranch> branches; // newest first
     };
 
-    struct BranchPreview {
-        uint64_t     id            = 0;
-        size_t       step_count    = 0;
-        uint64_t     saved_tick_ms = 0;
-        std::wstring label;
+    struct StackSnapshot {
+        bool                                     valid     = false;
+        int32_t                                  cur_pos   = 0;
+        int32_t                                  stack_len = 0;
+        std::unordered_map<const void*, int32_t> trunk_pos; // cmd_px -> 1..stack_len (nullptr -> 0)
     };
+
+    struct AncestorStep {
+        uint64_t branch_id = 0;
+        size_t   split_idx = 0;
+        void*    split_cmd = nullptr;
+    };
+
+    struct ResolvedBranch {
+        uint64_t                  branch_id        = 0;
+        uint64_t                  parent_id        = 0;
+        uint32_t                  tree_depth       = 0;
+        uint32_t                  steps_back       = 0;
+        uint32_t                  child_count      = 0;
+        int32_t                   root_bp_pos      = 0;
+        void*                     root_bp_cmd      = nullptr;
+        size_t                    step_count       = 0;
+        size_t                    total_path_steps = 0;
+        uint64_t                  saved_tick_ms    = 0;
+        std::wstring              label;
+        std::vector<AncestorStep> ancestors; // outermost (trunk child) -> immediate parent
+    };
+
+    struct SplicePlan {
+        bool                        valid        = false;
+        uint64_t                    target_id    = 0;
+        void*                       root_bp_cmd  = nullptr;
+        int32_t                     root_bp_pos  = 0;
+        size_t                      prefix_steps = 0;
+        size_t                      target_steps = 0;
+        std::wstring                label;
+        std::vector<AncestorStep>   ancestors;
+        std::vector<BoostSharedPtr> combined_cmds;
+    };
+
+    static BranchPreview to_branch_preview(const ResolvedBranch& rb) {
+        BranchPreview bp{};
+        bp.id               = rb.branch_id;
+        bp.parent_id        = rb.parent_id;
+        bp.tree_depth       = rb.tree_depth;
+        bp.steps_back       = rb.steps_back;
+        bp.child_count      = rb.child_count;
+        bp.step_count       = rb.step_count;
+        bp.total_path_steps = rb.total_path_steps;
+        bp.root_bp_pos      = rb.root_bp_pos;
+        bp.root_bp_cmd      = rb.root_bp_cmd;
+        bp.saved_tick_ms    = rb.saved_tick_ms;
+        bp.label            = rb.label;
+        return bp;
+    }
 
     static bool& tls_in_internal_splice() noexcept {
         static thread_local bool flag = false;
@@ -657,11 +907,107 @@ private:
         }
     }
 
+    static void release_cmd_vec(std::vector<BoostSharedPtr>& cmds) noexcept {
+        for (auto& sp : cmds) {
+            release_sp_seh(sp);
+        }
+        cmds.clear();
+    }
+
+    static void move_branch_cmds_to_vec(SavedBranch& br, std::vector<BoostSharedPtr>& dst) {
+        for (auto& sp : br.commands) {
+            dst.push_back(sp);
+        }
+        br.commands.clear();
+    }
+
     static void release_branch_commands(SavedBranch& br) noexcept {
         for (auto& sp : br.commands) {
             release_sp_seh(sp);
         }
         br.commands.clear();
+    }
+
+    static bool is_list_first_node_seh(PWDoCommandListNode* list_head, PWDoCommandListNode* node) noexcept {
+        if (!list_head || !node) return false;
+        __try {
+            return list_head->next == node;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_stack_heads_seh(
+        const void*           stack,
+        PWDoCommandListNode*& out_head,
+        PWDoCommandListNode*& out_first,
+        PWDoCommandListNode*& out_cursor
+    ) noexcept {
+        out_head   = nullptr;
+        out_first  = nullptr;
+        out_cursor = nullptr;
+        if (!stack) return false;
+        __try {
+            const auto* s = reinterpret_cast<const uint8_t*>(stack);
+            out_head      = *reinterpret_cast<PWDoCommandListNode* const*>(s + 0x00);
+            out_cursor    = *reinterpret_cast<PWDoCommandListNode* const*>(s + 0x20);
+            if (!out_head || !out_cursor) return false;
+            out_first = out_head->next;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_head   = nullptr;
+            out_first  = nullptr;
+            out_cursor = nullptr;
+            return false;
+        }
+    }
+
+    static bool snapshot_stack_seh(
+        const void*          stack,
+        PWDoCommandListNode* stop_before_node,
+        StackSnapshot&       out_snap
+    ) noexcept {
+        out_snap.valid     = false;
+        out_snap.cur_pos   = 0;
+        out_snap.stack_len = 0;
+        out_snap.trunk_pos.clear();
+        if (!stack) return false;
+
+        PWDoCommandListNode* list_head = nullptr;
+        PWDoCommandListNode* cur       = nullptr;
+        PWDoCommandListNode* cursor    = nullptr;
+        if (!read_stack_heads_seh(stack, list_head, cur, cursor) || !list_head) return false;
+
+        out_snap.trunk_pos[nullptr] = 0;
+        bool found_cur = (cursor == cur);
+        int32_t idx = 0;
+        int guard = 0;
+        while (cur && cur != list_head && cur != stop_before_node && guard < 65536) {
+            ++guard;
+            if (cur == cursor) {
+                out_snap.cur_pos = idx;
+                found_cur        = true;
+            }
+            PWDoCommandListNode* next_node = nullptr;
+            BoostSharedPtr sp{ nullptr, nullptr };
+            if (!read_node_step_seh(cur, next_node, sp)) {
+                out_snap.trunk_pos.clear();
+                return false;
+            }
+            ++idx;
+            if (sp.ptr) {
+                out_snap.trunk_pos[sp.ptr] = idx;
+            }
+            cur = next_node;
+        }
+        if (!found_cur && (cursor == list_head || cursor == stop_before_node)) {
+            out_snap.cur_pos = idx;
+            found_cur        = true;
+        }
+        out_snap.stack_len = idx;
+        if (!found_cur) out_snap.cur_pos = idx;
+        out_snap.valid = true;
+        return true;
     }
 
     bool is_canvas_model_seh(const void* ptr) const noexcept {
@@ -751,6 +1097,7 @@ private:
         PWDoCommandListNode* first,
         PWDoCommandListNode* last,
         PWDoCommandListNode* list_head,
+        size_t               max_steps_cap,
         SavedBranch&         out_br
     ) noexcept {
         out_br.commands.clear();
@@ -762,9 +1109,10 @@ private:
             return false;
         }
 
+        const size_t limit = std::clamp<size_t>(max_steps_cap, 10u, 8192u);
         PWDoCommandListNode* cur = first;
-        int guard = 0;
-        while (cur && cur != last && guard < 2048) {
+        size_t guard = 0;
+        while (cur && cur != last && guard < limit) {
             ++guard;
             PWDoCommandListNode* next_node = nullptr;
             BoostSharedPtr sp{ nullptr, nullptr };
@@ -842,23 +1190,502 @@ private:
         return buf;
     }
 
-    static void enforce_limits_locked(DocArchive& doc, const TurboConfigExt& ext) noexcept {
-        const size_t max_br = std::clamp<size_t>(ext.redo_recovery_max_branches, 1u, 64u);
-        const size_t max_st = std::clamp<size_t>(ext.redo_recovery_max_steps, 10u, 1000u);
+    // Resolve full multi-level undo tree (trunk children + arbitrarily nested sub-branches).
+    // When snap != nullptr && snap->valid, strictly verifies reachability to CSP's live stack.
+    // When snap == nullptr, resolves parent->child relationships among archived branches for display.
+    static void resolve_tree_locked(
+        const DocArchive&            doc,
+        const StackSnapshot*         snap,
+        std::vector<ResolvedBranch>& out_ordered,
+        std::vector<uint64_t>&       out_unreachable
+    ) {
+        out_ordered.clear();
+        out_unreachable.clear();
+        const size_t n = doc.branches.size();
+        if (n == 0) return;
 
-        while (doc.branches.size() > max_br) {
-            release_branch_commands(doc.branches.back());
-            doc.branches.pop_back();
+        const bool have_snap = (snap && snap->valid);
+        struct CmdOwner { size_t br_idx; size_t cmd_idx; };
+        std::unordered_map<const void*, CmdOwner> cmd_owner;
+        cmd_owner.reserve(n * 8);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& br = doc.branches[i];
+            for (size_t k = 0; k < br.commands.size(); ++k) {
+                const void* p = br.commands[k].ptr;
+                if (!p) continue;
+                if (have_snap && snap->trunk_pos.find(p) != snap->trunk_pos.end()) continue;
+                if (cmd_owner.find(p) == cmd_owner.end()) {
+                    cmd_owner[p] = CmdOwner{ i, k };
+                }
+            }
         }
+
+        std::vector<ResolvedBranch> raw;
+        raw.reserve(n);
+        std::unordered_map<uint64_t, size_t> id_to_raw;
+        id_to_raw.reserve(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            const auto& br = doc.branches[i];
+            std::vector<AncestorStep> rev_anc;
+            std::unordered_set<size_t> visited;
+            visited.insert(i);
+
+            size_t cur_idx = i;
+            bool reachable = false;
+            int32_t root_pos = 0;
+            void* root_cmd = nullptr;
+
+            for (int depth_guard = 0; depth_guard < 64; ++depth_guard) {
+                const auto& cur_br = doc.branches[cur_idx];
+                void* bp = cur_br.branch_point_cmd;
+
+                if (have_snap) {
+                    if (bp == nullptr) {
+                        if (cur_br.bottom_epoch == doc.bottom_epoch) {
+                            reachable = true;
+                            root_pos  = 0;
+                            root_cmd  = nullptr;
+                        }
+                        break;
+                    }
+                    auto tit = snap->trunk_pos.find(bp);
+                    if (tit != snap->trunk_pos.end()) {
+                        reachable = true;
+                        root_pos  = tit->second;
+                        root_cmd  = bp;
+                        break;
+                    }
+                    auto oit = cmd_owner.find(bp);
+                    if (oit != cmd_owner.end() && visited.find(oit->second.br_idx) == visited.end()) {
+                        const size_t p_idx = oit->second.br_idx;
+                        rev_anc.push_back(AncestorStep{ doc.branches[p_idx].id, oit->second.cmd_idx, bp });
+                        visited.insert(p_idx);
+                        cur_idx = p_idx;
+                        continue;
+                    }
+                    break;
+                } else {
+                    if (bp != nullptr) {
+                        auto oit = cmd_owner.find(bp);
+                        if (oit != cmd_owner.end() && visited.find(oit->second.br_idx) == visited.end()) {
+                            const size_t p_idx = oit->second.br_idx;
+                            rev_anc.push_back(AncestorStep{ doc.branches[p_idx].id, oit->second.cmd_idx, bp });
+                            visited.insert(p_idx);
+                            cur_idx = p_idx;
+                            continue;
+                        }
+                    }
+                    reachable = true;
+                    root_pos  = 0;
+                    root_cmd  = bp;
+                    break;
+                }
+            }
+
+            if (!reachable) {
+                out_unreachable.push_back(br.id);
+                continue;
+            }
+
+            std::reverse(rev_anc.begin(), rev_anc.end());
+            ResolvedBranch rb{};
+            rb.branch_id     = br.id;
+            rb.parent_id     = rev_anc.empty() ? 0ULL : rev_anc.back().branch_id;
+            rb.tree_depth    = static_cast<uint32_t>(rev_anc.size());
+            rb.root_bp_pos   = root_pos;
+            rb.root_bp_cmd   = root_cmd;
+            rb.steps_back    = (have_snap && snap->stack_len > root_pos)
+                               ? static_cast<uint32_t>(snap->stack_len - root_pos) : 0u;
+            rb.step_count    = br.commands.size();
+            size_t total_st  = br.commands.size();
+            for (const auto& anc : rev_anc) total_st += (anc.split_idx + 1u);
+            rb.total_path_steps = total_st;
+            rb.saved_tick_ms    = br.saved_tick_ms;
+            rb.label            = br.summary_label;
+            rb.ancestors        = std::move(rev_anc);
+
+            id_to_raw[rb.branch_id] = raw.size();
+            raw.push_back(std::move(rb));
+        }
+
+        // Compute direct child counts and build parent -> children adjacency list
+        std::unordered_map<uint64_t, std::vector<size_t>> children_of;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            uint64_t pid = raw[i].parent_id;
+            if (pid != 0 && id_to_raw.find(pid) == id_to_raw.end()) {
+                pid = 0;
+                raw[i].parent_id = 0;
+            }
+            children_of[pid].push_back(i);
+            if (pid != 0) {
+                ++raw[id_to_raw[pid]].child_count;
+            }
+        }
+
+        // Compute newest activity timestamp per subtree so recently touched subtrees float to top
+        std::vector<uint64_t> sub_tick(raw.size(), 0ULL);
+        std::vector<uint8_t>  sub_done(raw.size(), 0u);
+        auto compute_sub_tick = [&](auto&& self_fn, size_t idx) -> uint64_t {
+            if (sub_done[idx]) return sub_tick[idx];
+            sub_done[idx] = 1u;
+            uint64_t best = raw[idx].saved_tick_ms;
+            auto cit = children_of.find(raw[idx].branch_id);
+            if (cit != children_of.end()) {
+                for (size_t cidx : cit->second) {
+                    const uint64_t ct = self_fn(self_fn, cidx);
+                    if (ct > best) best = ct;
+                }
+            }
+            sub_tick[idx] = best;
+            return best;
+        };
+        for (size_t i = 0; i < raw.size(); ++i) compute_sub_tick(compute_sub_tick, i);
+
+        for (auto& kv : children_of) {
+            auto& vec = kv.second;
+            std::sort(vec.begin(), vec.end(), [&](size_t a, size_t b) {
+                if (sub_tick[a] != sub_tick[b]) return sub_tick[a] > sub_tick[b];
+                if (raw[a].saved_tick_ms != raw[b].saved_tick_ms) return raw[a].saved_tick_ms > raw[b].saved_tick_ms;
+                return raw[a].branch_id > raw[b].branch_id;
+            });
+        }
+
+        out_ordered.reserve(raw.size());
+        auto emit_dfs = [&](auto&& self_fn, uint64_t parent_id) -> void {
+            auto cit = children_of.find(parent_id);
+            if (cit == children_of.end()) return;
+            for (size_t idx : cit->second) {
+                const uint64_t bid = raw[idx].branch_id;
+                out_ordered.push_back(raw[idx]);
+                self_fn(self_fn, bid);
+            }
+        };
+        emit_dfs(emit_dfs, 0ULL);
+    }
+
+    static void erase_ids_locked(
+        DocArchive&                   doc,
+        const std::vector<uint64_t>&  ids,
+        std::vector<BoostSharedPtr>&  out_release
+    ) {
+        if (ids.empty()) return;
+        std::unordered_set<uint64_t> kill_set(ids.begin(), ids.end());
+        for (auto it = doc.branches.begin(); it != doc.branches.end(); ) {
+            if (kill_set.find(it->id) != kill_set.end()) {
+                move_branch_cmds_to_vec(*it, out_release);
+                it = doc.branches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    static void erase_branch_and_descendants_locked(
+        DocArchive&                  doc,
+        uint64_t                     root_id,
+        const StackSnapshot*         snap,
+        std::vector<BoostSharedPtr>& out_release
+    ) {
+        const bool have_snap = (snap && snap->valid);
+        std::unordered_set<uint64_t> kill_ids;
+        std::unordered_set<const void*> dead_cmds;
+        kill_ids.insert(root_id);
+
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            for (const auto& br : doc.branches) {
+                if (kill_ids.find(br.id) != kill_ids.end()) {
+                    for (const auto& sp : br.commands) {
+                        if (sp.ptr && (!have_snap || snap->trunk_pos.find(sp.ptr) == snap->trunk_pos.end())) {
+                            if (dead_cmds.insert(sp.ptr).second) grew = true;
+                        }
+                    }
+                }
+            }
+            for (const auto& br : doc.branches) {
+                if (kill_ids.find(br.id) != kill_ids.end()) continue;
+                if (br.branch_point_cmd && dead_cmds.find(br.branch_point_cmd) != dead_cmds.end()) {
+                    kill_ids.insert(br.id);
+                    grew = true;
+                }
+            }
+        }
+        std::vector<uint64_t> vec(kill_ids.begin(), kill_ids.end());
+        erase_ids_locked(doc, vec, out_release);
+    }
+
+    static bool branch_has_archived_children_locked(
+        const DocArchive&    doc,
+        size_t               idx,
+        const StackSnapshot* snap
+    ) {
+        if (idx >= doc.branches.size()) return false;
+        const bool have_snap = (snap && snap->valid);
+        std::unordered_set<const void*> own_cmds;
+        for (const auto& sp : doc.branches[idx].commands) {
+            if (sp.ptr && (!have_snap || snap->trunk_pos.find(sp.ptr) == snap->trunk_pos.end())) {
+                own_cmds.insert(sp.ptr);
+            }
+        }
+        if (own_cmds.empty()) return false;
+        for (size_t j = 0; j < doc.branches.size(); ++j) {
+            if (j == idx) continue;
+            if (doc.branches[j].branch_point_cmd &&
+                own_cmds.find(doc.branches[j].branch_point_cmd) != own_cmds.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static uint64_t pick_evict_candidate_locked(
+        const DocArchive&          doc,
+        const std::vector<size_t>& indices,
+        const StackSnapshot*       snap
+    ) {
+        if (indices.empty()) return 0;
+        bool found_leaf = false;
+        size_t best_leaf = indices[0];
+        size_t best_any  = indices[0];
+        auto is_older = [&](size_t a, size_t b) {
+            const auto& ba = doc.branches[a];
+            const auto& bb = doc.branches[b];
+            if (ba.saved_tick_ms != bb.saved_tick_ms) return ba.saved_tick_ms < bb.saved_tick_ms;
+            return ba.id < bb.id;
+        };
+        for (size_t idx : indices) {
+            if (is_older(idx, best_any)) best_any = idx;
+            if (!branch_has_archived_children_locked(doc, idx, snap)) {
+                if (!found_leaf || is_older(idx, best_leaf)) {
+                    best_leaf  = idx;
+                    found_leaf = true;
+                }
+            }
+        }
+        return doc.branches[found_leaf ? best_leaf : best_any].id;
+    }
+
+    static void enforce_limits_locked(
+        DocArchive&                  doc,
+        const TurboConfigExt&        ext,
+        const StackSnapshot*         snap,
+        std::vector<BoostSharedPtr>& out_release
+    ) noexcept {
+        const size_t max_steps    = std::clamp<size_t>(ext.redo_recovery_max_steps,    10u, 5000u);
+        const size_t max_children = std::clamp<size_t>(ext.redo_recovery_max_children, 1u,  64u);
+        const size_t max_branches = std::max<size_t>(
+            std::clamp<size_t>(ext.redo_recovery_max_branches, 1u, 256u),
+            max_children
+        );
+        const size_t max_total_steps = std::max<size_t>(
+            max_steps,
+            std::min<size_t>(max_branches * max_steps, 16384u)
+        );
+
+        // 1. Per-branch depth cap (trim tail beyond max_steps cleanly)
+        for (auto& br : doc.branches) {
+            if (br.commands.size() > max_steps) {
+                for (size_t k = max_steps; k < br.commands.size(); ++k) {
+                    out_release.push_back(br.commands[k]);
+                }
+                br.commands.resize(max_steps);
+                if (br.step_names.size() > max_steps) br.step_names.resize(max_steps);
+                br.summary_label = format_branch_summary(br.step_names);
+            }
+        }
+
+        // 2. Reachability + "How far back" depth cap when live stack snapshot is available
+        if (snap && snap->valid) {
+            std::vector<ResolvedBranch> resolved;
+            std::vector<uint64_t> unreachable;
+            resolve_tree_locked(doc, snap, resolved, unreachable);
+            if (!unreachable.empty()) {
+                erase_ids_locked(doc, unreachable, out_release);
+            }
+            std::vector<uint64_t> too_far_roots;
+            for (const auto& rb : resolved) {
+                if (rb.steps_back > max_steps) {
+                    too_far_roots.push_back(rb.branch_id);
+                }
+            }
+            for (uint64_t rid : too_far_roots) {
+                erase_branch_and_descendants_locked(doc, rid, snap, out_release);
+            }
+        }
+
+        // 3. Per-branch-point breadth cap ("How many children")
+        for (int guard = 0; guard < 512; ++guard) {
+            uint64_t evict_id = 0;
+            for (size_t i = 0; i < doc.branches.size(); ++i) {
+                const void* bp = doc.branches[i].branch_point_cmd;
+                const uint64_t ep = doc.branches[i].bottom_epoch;
+                std::vector<size_t> siblings;
+                for (size_t j = 0; j < doc.branches.size(); ++j) {
+                    if (doc.branches[j].branch_point_cmd == bp &&
+                        (bp != nullptr || doc.branches[j].bottom_epoch == ep)) {
+                        siblings.push_back(j);
+                    }
+                }
+                if (siblings.size() > max_children) {
+                    evict_id = pick_evict_candidate_locked(doc, siblings, snap);
+                    break;
+                }
+            }
+            if (!evict_id) break;
+            erase_branch_and_descendants_locked(doc, evict_id, snap, out_release);
+        }
+
+        // 4. Per-canvas total branch cap (evict oldest leaf branches first)
+        while (doc.branches.size() > max_branches) {
+            std::vector<size_t> all_idx(doc.branches.size());
+            for (size_t i = 0; i < doc.branches.size(); ++i) all_idx[i] = i;
+            const uint64_t evict_id = pick_evict_candidate_locked(doc, all_idx, snap);
+            if (!evict_id) break;
+            erase_branch_and_descendants_locked(doc, evict_id, snap, out_release);
+        }
+
+        // 5. Per-canvas total step memory safety ceiling
         auto count_steps = [&]() -> size_t {
             size_t total = 0;
             for (const auto& b : doc.branches) total += b.commands.size();
             return total;
         };
-        while (doc.branches.size() > 1 && count_steps() > max_st) {
-            release_branch_commands(doc.branches.back());
-            doc.branches.pop_back();
+        while (doc.branches.size() > 1 && count_steps() > max_total_steps) {
+            std::vector<size_t> all_idx(doc.branches.size());
+            for (size_t i = 0; i < doc.branches.size(); ++i) all_idx[i] = i;
+            const uint64_t evict_id = pick_evict_candidate_locked(doc, all_idx, snap);
+            if (!evict_id) break;
+            erase_branch_and_descendants_locked(doc, evict_id, snap, out_release);
         }
+    }
+
+    static bool build_splice_plan_locked(
+        const DocArchive&    doc,
+        const StackSnapshot& snap,
+        uint64_t             target_id,
+        SplicePlan&          out_plan
+    ) {
+        out_plan = SplicePlan{};
+        if (!snap.valid || !target_id) return false;
+
+        std::vector<ResolvedBranch> resolved;
+        std::vector<uint64_t> unreachable;
+        resolve_tree_locked(doc, &snap, resolved, unreachable);
+
+        const ResolvedBranch* target_rb = nullptr;
+        for (const auto& rb : resolved) {
+            if (rb.branch_id == target_id) {
+                target_rb = &rb;
+                break;
+            }
+        }
+        if (!target_rb) return false;
+
+        auto find_br = [&](uint64_t bid) -> const SavedBranch* {
+            for (const auto& b : doc.branches) {
+                if (b.id == bid) return &b;
+            }
+            return nullptr;
+        };
+
+        const SavedBranch* target_br = find_br(target_id);
+        if (!target_br || target_br->commands.empty()) return false;
+
+        out_plan.target_id   = target_id;
+        out_plan.root_bp_cmd = target_rb->root_bp_cmd;
+        out_plan.root_bp_pos = target_rb->root_bp_pos;
+        out_plan.label       = target_br->summary_label;
+        out_plan.ancestors   = target_rb->ancestors;
+        out_plan.combined_cmds.reserve(target_rb->total_path_steps);
+
+        size_t prefix_count = 0;
+        for (const auto& anc : target_rb->ancestors) {
+            const SavedBranch* abr = find_br(anc.branch_id);
+            if (!abr || anc.split_idx >= abr->commands.size()) {
+                release_cmd_vec(out_plan.combined_cmds);
+                out_plan = SplicePlan{};
+                return false;
+            }
+            for (size_t k = 0; k <= anc.split_idx; ++k) {
+                BoostSharedPtr sp = abr->commands[k];
+                retain_sp_seh(sp.ctrl);
+                out_plan.combined_cmds.push_back(sp);
+                ++prefix_count;
+            }
+        }
+        for (const auto& sp_orig : target_br->commands) {
+            BoostSharedPtr sp = sp_orig;
+            retain_sp_seh(sp.ctrl);
+            out_plan.combined_cmds.push_back(sp);
+        }
+        out_plan.prefix_steps = prefix_count;
+        out_plan.target_steps = target_br->commands.size();
+        out_plan.valid        = !out_plan.combined_cmds.empty();
+        return out_plan.valid;
+    }
+
+    size_t commit_splice_plan_locked(
+        DocArchive&                  doc,
+        const SplicePlan&            plan,
+        SavedBranch&&                displaced,
+        const TurboConfigExt&        ext,
+        std::vector<BoostSharedPtr>& out_release
+    ) {
+        // 1. Remove target branch from archive (its steps are now live on CSP's stack)
+        for (auto it = doc.branches.begin(); it != doc.branches.end(); ++it) {
+            if (it->id == plan.target_id) {
+                move_branch_cmds_to_vec(*it, out_release);
+                doc.branches.erase(it);
+                break;
+            }
+        }
+
+        // 2. For every spliced ancestor branch, keep its unapplied suffix anchored at split_cmd
+        for (const auto& anc : plan.ancestors) {
+            for (auto it = doc.branches.begin(); it != doc.branches.end(); ++it) {
+                if (it->id != anc.branch_id) continue;
+                const size_t cut = anc.split_idx + 1u;
+                for (size_t k = 0; k < std::min(cut, it->commands.size()); ++k) {
+                    out_release.push_back(it->commands[k]);
+                }
+                if (cut < it->commands.size()) {
+                    it->branch_point_cmd = anc.split_cmd;
+                    it->commands.erase(it->commands.begin(), it->commands.begin() + static_cast<ptrdiff_t>(cut));
+                    if (cut < it->step_names.size()) {
+                        it->step_names.erase(it->step_names.begin(), it->step_names.begin() + static_cast<ptrdiff_t>(cut));
+                    } else {
+                        it->step_names.clear();
+                    }
+                    it->summary_label = format_branch_summary(it->step_names);
+                } else {
+                    doc.branches.erase(it);
+                }
+                break;
+            }
+        }
+
+        // 3. Store displaced active trunk tail back into archive
+        if (!displaced.commands.empty()) {
+            displaced.id            = ++next_branch_id_;
+            displaced.bottom_epoch  = doc.bottom_epoch;
+            displaced.saved_tick_ms = GetTickCount64();
+            displaced.summary_label = format_branch_summary(displaced.step_names);
+            if (ext.redo_recovery_multi_mode == kMultiLatestOnly) {
+                for (auto& old : doc.branches) move_branch_cmds_to_vec(old, out_release);
+                doc.branches.clear();
+                doc.branches.push_back(std::move(displaced));
+            } else if (ext.redo_recovery_multi_mode == kMultiCycle) {
+                doc.branches.push_back(std::move(displaced));
+            } else {
+                doc.branches.insert(doc.branches.begin(), std::move(displaced));
+            }
+        }
+
+        enforce_limits_locked(doc, ext, nullptr, out_release);
+        archive_rev_.fetch_add(1, std::memory_order_release);
+        return doc.branches.size();
     }
 
     static bool find_node_at_pos_seh(
@@ -985,34 +1812,48 @@ private:
     }
 
     struct LivePickerContext {
-        RedoRecoveryEngine*               engine            = nullptr;
-        void*                             model             = nullptr;
-        void*                             stack             = nullptr;
-        const TurboConfigExt*             ext               = nullptr;
-        const std::vector<BranchPreview>* previews          = nullptr;
-        int32_t                           min_bp_pos        = 0;
-        int32_t                           orig_cur_pos      = 0;
-        void*                             min_bp_cmd        = nullptr;
+        RedoRecoveryEngine*               engine               = nullptr;
+        void*                             model                = nullptr;
+        void*                             stack                = nullptr;
+        const TurboConfigExt*             ext                  = nullptr;
+        const std::vector<BranchPreview>* previews             = nullptr;
+        int32_t                           min_bp_pos           = 0;
+        int32_t                           orig_cur_pos         = 0;
+        void*                             min_bp_cmd           = nullptr;
         std::vector<BoostSharedPtr>       baseline_cmds;
         std::vector<std::wstring>         baseline_names;
 
-        uint64_t                          previewed_id      = 0;
-        void*                             previewed_bp_cmd  = nullptr;
-        int32_t                           previewed_bp_pos  = 0;
-        size_t                            previewed_steps   = 0;
+        uint64_t                          previewed_id         = 0;
+        void*                             previewed_bp_cmd     = nullptr;
+        int32_t                           previewed_bp_pos     = 0;
+        size_t                            previewed_prefix     = 0;
+        size_t                            previewed_steps      = 0;
+        size_t                            previewed_total      = 0;
         std::wstring                      previewed_label;
+        std::vector<AncestorStep>         previewed_ancestors;
 
-        int                               sel_row           = 0; // 0 = Current Canvas, 1..N = previews[row-1]
-        int                               row_count         = 1;
-        bool                              done              = false;
-        bool                              confirmed         = false;
-        uint64_t                          chosen_id         = 0;
+        int                               sel_row              = 0; // 0 = Current Canvas, 1..N = previews[row-1]
+        int                               row_count            = 1;
+        int                               visible_rows         = 1;
+        int                               scroll_row           = 0;
+        bool                              done                 = false;
+        bool                              confirmed            = false;
+        uint64_t                          chosen_id            = 0;
         CspThemePalette                   theme{};
 
-        static constexpr int kHeaderH = 30;
-        static constexpr int kRowH    = 28;
-        static constexpr int kFooterH = 24;
-        static constexpr int kWinW    = 430;
+        static constexpr int kHeaderH        = 30;
+        static constexpr int kRowH           = 28;
+        static constexpr int kFooterH        = 24;
+        static constexpr int kWinW           = 460;
+        static constexpr int kMaxVisibleRows = 16;
+
+        void ensure_sel_visible() noexcept {
+            const int vis = std::max(1, visible_rows);
+            if (sel_row < scroll_row) scroll_row = sel_row;
+            if (sel_row >= scroll_row + vis) scroll_row = sel_row - vis + 1;
+            const int max_sr = std::max(0, row_count - vis);
+            scroll_row = std::clamp(scroll_row, 0, max_sr);
+        }
     };
 
     bool picker_restore_baseline(LivePickerContext& ctx) noexcept {
@@ -1050,8 +1891,11 @@ private:
             ctx.previewed_id     = 0;
             ctx.previewed_bp_cmd = nullptr;
             ctx.previewed_bp_pos = 0;
+            ctx.previewed_prefix = 0;
             ctx.previewed_steps  = 0;
+            ctx.previewed_total  = 0;
             ctx.previewed_label.clear();
+            ctx.previewed_ancestors.clear();
             hud_until_ms_.store(0, std::memory_order_release);
             repaint_canvas_now();
         }
@@ -1062,6 +1906,7 @@ private:
         if (row < 0) row = 0;
         if (row >= ctx.row_count) row = ctx.row_count - 1;
         ctx.sel_row = row;
+        ctx.ensure_sel_visible();
 
         if (row == 0) {
             picker_restore_baseline(ctx);
@@ -1071,42 +1916,29 @@ private:
         const uint64_t target_id = (*ctx.previews)[static_cast<size_t>(row - 1)].id;
         if (target_id == ctx.previewed_id) return;
 
-        // Always restore baseline first so target's branch_point_cmd is guaranteed in stack!
+        // Always restore baseline first so target's root anchor is guaranteed in stack!
         if (!picker_restore_baseline(ctx)) return;
 
-        void* bp_cmd = nullptr;
-        std::vector<BoostSharedPtr> tmp_cmds;
-        std::wstring label;
+        StackSnapshot snap{};
+        if (!snapshot_stack_seh(ctx.stack, nullptr, snap) || !snap.valid) return;
+
+        SplicePlan plan{};
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto dit = docs_.find(ctx.model);
             if (dit != docs_.end()) {
-                for (const auto& br : dit->second.branches) {
-                    if (br.id == target_id) {
-                        bp_cmd = br.branch_point_cmd;
-                        label  = br.summary_label;
-                        tmp_cmds.reserve(br.commands.size());
-                        for (const auto& sp : br.commands) {
-                            retain_sp_seh(sp.ctrl);
-                            tmp_cmds.push_back(sp);
-                        }
-                        break;
-                    }
-                }
+                build_splice_plan_locked(dit->second, snap, target_id, plan);
             }
         }
-        if (tmp_cmds.empty()) return;
+        if (!plan.valid || plan.combined_cmds.empty()) return;
 
-        struct TmpCleanup {
+        struct PlanCleanup {
             std::vector<BoostSharedPtr>& v;
-            ~TmpCleanup() noexcept {
-                for (auto& sp : v) release_sp_seh(sp);
-                v.clear();
-            }
-        } tmp_guard{ tmp_cmds };
+            ~PlanCleanup() noexcept { release_cmd_vec(v); }
+        } plan_guard{ plan.combined_cmds };
 
         int32_t cur_pos = 0, bp_pos = 0;
-        if (!find_branch_positions_seh(ctx.stack, bp_cmd, cur_pos, bp_pos)) return;
+        if (!find_branch_positions_seh(ctx.stack, plan.root_bp_cmd, cur_pos, bp_pos)) return;
 
         bool splice_ok = false;
         {
@@ -1119,25 +1951,29 @@ private:
             PWDoCommandListNode* list_head = nullptr;
             PWDoCommandListNode* cursor    = nullptr;
             if (navigate_to_bp_and_read_tail_seh(ctx.model, ctx.stack, cur_pos, bp_pos, list_head, cursor)) {
-                splice_ok = erase_and_splice_seh(ctx.stack, list_head, cursor, tmp_cmds.data(), tmp_cmds.size());
+                splice_ok = erase_and_splice_seh(ctx.stack, list_head, cursor,
+                                                 plan.combined_cmds.data(), plan.combined_cmds.size());
             }
             if (splice_ok) {
                 // Show full branch tip on canvas so user sees the exact branch artwork live!
-                redo_n_steps_seh(ctx.model, static_cast<int32_t>(tmp_cmds.size()));
+                redo_n_steps_seh(ctx.model, static_cast<int32_t>(plan.combined_cmds.size()));
             }
         }
 
         if (splice_ok) {
-            ctx.previewed_id     = target_id;
-            ctx.previewed_bp_cmd = bp_cmd;
-            ctx.previewed_bp_pos = bp_pos;
-            ctx.previewed_steps  = tmp_cmds.size();
-            ctx.previewed_label  = label;
+            ctx.previewed_id        = target_id;
+            ctx.previewed_bp_cmd    = plan.root_bp_cmd;
+            ctx.previewed_bp_pos    = bp_pos;
+            ctx.previewed_prefix    = plan.prefix_steps;
+            ctx.previewed_steps     = plan.target_steps;
+            ctx.previewed_total     = plan.combined_cmds.size();
+            ctx.previewed_label     = plan.label;
+            ctx.previewed_ancestors = std::move(plan.ancestors);
 
             wchar_t toast[160]{};
             std::swprintf(toast, 160, L"Live Preview  \u2022  +%zu %ls (%.*ls)",
-                          tmp_cmds.size(), (tmp_cmds.size() == 1 ? L"step" : L"steps"),
-                          36, label.c_str());
+                          ctx.previewed_steps, (ctx.previewed_steps == 1 ? L"step" : L"steps"),
+                          36, ctx.previewed_label.c_str());
             if (ctx.ext && ctx.ext->redo_recovery_hud) {
                 {
                     std::lock_guard<std::mutex> lk(hud_mu_);
@@ -1159,6 +1995,17 @@ private:
             }
             case WM_ERASEBKGND:
                 return 1;
+            case WM_MOUSEWHEEL: {
+                if (!ctx) return 0;
+                const int max_sr = std::max(0, ctx->row_count - ctx->visible_rows);
+                if (max_sr > 0) {
+                    const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                    const int step  = (delta > 0) ? -3 : 3;
+                    ctx->scroll_row = std::clamp(ctx->scroll_row + step, 0, max_sr);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             case WM_PAINT: {
                 PAINTSTRUCT ps{};
                 HDC hdc = BeginPaint(hwnd, &ps);
@@ -1173,8 +2020,11 @@ private:
                     HBRUSH hdr_br = CreateSolidBrush(th.header_bg);
                     HBRUSH sel_br = CreateSolidBrush(th.list_sel);
                     HBRUSH cur_br = CreateSolidBrush(th.ctrl_fill);
+                    HBRUSH trk_br = CreateSolidBrush(th.sb_track);
+                    HBRUSH thb_br = CreateSolidBrush(th.sb_thumb);
                     HPEN   sep_pn = CreatePen(PS_SOLID, 1, th.group_border);
                     HPEN   brd_pn = CreatePen(PS_SOLID, 1, th.accent_bdr);
+                    HPEN   tre_pn = CreatePen(PS_SOLID, 1, th.muted);
 
                     FillRect(hdc, &cr, bg_br);
 
@@ -1194,18 +2044,29 @@ private:
                     SetBkMode(hdc, TRANSPARENT);
                     if (f_hdr) SelectObject(hdc, f_hdr);
                     SetTextColor(hdc, th.group_title);
+                    wchar_t hdr_buf[128]{};
+                    std::swprintf(hdr_buf, 128, L"Redo Branches (%zu)  \x00B7  Hover or \x2191\x2193 to Live-Preview",
+                                  ctx->previews ? ctx->previews->size() : 0u);
                     RECT hdr_txt{ 12, 0, w - 12, LivePickerContext::kHeaderH };
-                    DrawTextW(hdc, L"Redo Branches  \x00B7  Hover or \x2191\x2193 to Live-Preview", -1, &hdr_txt,
-                              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(hdc, hdr_buf, -1, &hdr_txt,
+                              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                     SelectObject(hdc, sep_pn);
                     MoveToEx(hdc, 0, LivePickerContext::kHeaderH - 1, nullptr);
                     LineTo(hdc, w, LivePickerContext::kHeaderH - 1);
 
+                    const bool need_sb = (ctx->row_count > ctx->visible_rows);
+                    const int sb_w     = need_sb ? 10 : 0;
+                    const int row_right = w - sb_w;
+                    const int list_top  = LivePickerContext::kHeaderH;
+                    const int list_h    = ctx->visible_rows * LivePickerContext::kRowH;
+
                     const uint64_t now = GetTickCount64();
-                    for (int r = 0; r < ctx->row_count; ++r) {
-                        const int y0 = LivePickerContext::kHeaderH + r * LivePickerContext::kRowH;
-                        RECT rrc{ 4, y0 + 1, w - 4, y0 + LivePickerContext::kRowH - 1 };
+                    for (int vr = 0; vr < ctx->visible_rows; ++vr) {
+                        const int r = ctx->scroll_row + vr;
+                        if (r >= ctx->row_count) break;
+                        const int y0 = list_top + vr * LivePickerContext::kRowH;
+                        RECT rrc{ 4, y0 + 1, row_right - 4, y0 + LivePickerContext::kRowH - 1 };
                         const bool is_sel = (r == ctx->sel_row);
                         if (is_sel) {
                             FillRect(hdc, &rrc, sel_br);
@@ -1214,28 +2075,55 @@ private:
                         }
 
                         if (f_row) SelectObject(hdc, f_row);
-                        wchar_t line[220]{};
+                        int text_left = 12;
+                        wchar_t line[240]{};
                         if (r == 0) {
                             SetTextColor(hdc, is_sel ? th.accent_text : th.muted);
-                            wcscpy_s(line, L"0. Current Canvas  (Original \x2014 Keep As-Is)");
+                            wcscpy_s(line, L"0. Current Canvas  (Original - Keep As-Is)");
                         } else {
                             const auto& p = (*ctx->previews)[static_cast<size_t>(r - 1)];
+                            const int indent = static_cast<int>(std::min<uint32_t>(p.tree_depth, 5u)) * 14;
+                            if (indent > 0) {
+                                const int cx = 12 + indent - 8;
+                                const int cy = y0 + LivePickerContext::kRowH / 2;
+                                SelectObject(hdc, tre_pn);
+                                MoveToEx(hdc, cx, y0 + 4, nullptr);
+                                LineTo(hdc, cx, cy);
+                                LineTo(hdc, cx + 6, cy);
+                                text_left = 12 + indent;
+                            }
                             const uint64_t age_s = (now > p.saved_tick_ms) ? ((now - p.saved_tick_ms) / 1000ULL) : 0ULL;
                             wchar_t age_buf[32]{};
                             if (age_s < 60ULL) {
-                                std::swprintf(age_buf, 32, L"%llus ago", static_cast<unsigned long long>(age_s));
+                                std::swprintf(age_buf, 32, L"%llus", static_cast<unsigned long long>(age_s));
                             } else {
-                                std::swprintf(age_buf, 32, L"%llum ago", static_cast<unsigned long long>(age_s / 60ULL));
+                                std::swprintf(age_buf, 32, L"%llum", static_cast<unsigned long long>(age_s / 60ULL));
                             }
                             SetTextColor(hdc, is_sel ? th.accent_text : th.text);
-                            std::swprintf(line, 220, L"%d. %.*ls  (+%zu %ls, %ls)",
-                                          r, 42, p.label.c_str(),
-                                          p.step_count, (p.step_count == 1 ? L"step" : L"steps"),
-                                          age_buf);
+                            if (p.steps_back > 0 && p.tree_depth == 0) {
+                                std::swprintf(line, 240, L"%d. %.*ls  (+%zu, %u back, %ls)",
+                                              r, 38, p.label.c_str(),
+                                              p.step_count, p.steps_back, age_buf);
+                            } else {
+                                std::swprintf(line, 240, L"%d. %.*ls  (+%zu %ls, %ls)",
+                                              r, 40, p.label.c_str(),
+                                              p.step_count, (p.step_count == 1 ? L"step" : L"steps"),
+                                              age_buf);
+                            }
                         }
-                        RECT trc{ 12, y0, w - 12, y0 + LivePickerContext::kRowH };
+                        RECT trc{ text_left, y0, row_right - 10, y0 + LivePickerContext::kRowH };
                         DrawTextW(hdc, line, -1, &trc,
                                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    }
+
+                    if (need_sb && list_h > 12) {
+                        RECT trk{ w - sb_w, list_top, w - 1, list_top + list_h };
+                        FillRect(hdc, &trk, trk_br);
+                        const int max_sr  = std::max(1, ctx->row_count - ctx->visible_rows);
+                        const int thumb_h = std::max(24, (list_h * ctx->visible_rows) / std::max(1, ctx->row_count));
+                        const int thumb_y = list_top + ((list_h - thumb_h) * ctx->scroll_row) / max_sr;
+                        RECT thb{ w - sb_w + 2, thumb_y, w - 3, thumb_y + thumb_h };
+                        FillRect(hdc, &thb, thb_br);
                     }
 
                     const int fy = h - LivePickerContext::kFooterH;
@@ -1247,8 +2135,10 @@ private:
                     if (f_sub) SelectObject(hdc, f_sub);
                     SetTextColor(hdc, th.muted);
                     RECT ftxt{ 10, fy, w - 10, h };
-                    DrawTextW(hdc, L"Click / Enter: Apply   \x00B7   Esc / Outside: Revert", -1, &ftxt,
-                              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DrawTextW(hdc, need_sb
+                                  ? L"Wheel / \x2191\x2193: Browse   \x00B7   Click / Enter: Apply   \x00B7   Esc: Revert"
+                                  : L"Click / Enter: Apply   \x00B7   Esc / Outside: Revert",
+                              -1, &ftxt, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     // Crisp outer border
                     SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
@@ -1262,8 +2152,11 @@ private:
                     DeleteObject(hdr_br);
                     DeleteObject(sel_br);
                     DeleteObject(cur_br);
+                    DeleteObject(trk_br);
+                    DeleteObject(thb_br);
                     DeleteObject(sep_pn);
                     DeleteObject(brd_pn);
+                    DeleteObject(tre_pn);
                 }
                 EndPaint(hwnd, &ps);
                 return 0;
@@ -1272,8 +2165,8 @@ private:
                 if (!ctx) return 0;
                 const int my = static_cast<int>(static_cast<int16_t>(HIWORD(lParam)));
                 const int rel = my - LivePickerContext::kHeaderH;
-                if (rel >= 0) {
-                    const int row = rel / LivePickerContext::kRowH;
+                if (rel >= 0 && rel < ctx->visible_rows * LivePickerContext::kRowH) {
+                    const int row = ctx->scroll_row + (rel / LivePickerContext::kRowH);
                     if (row >= 0 && row < ctx->row_count && row != ctx->sel_row) {
                         ctx->engine->picker_preview_row(*ctx, row);
                         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1298,8 +2191,8 @@ private:
                 }
                 if (msg == WM_LBUTTONUP) {
                     const int rel = my - LivePickerContext::kHeaderH;
-                    if (rel >= 0) {
-                        const int row = rel / LivePickerContext::kRowH;
+                    if (rel >= 0 && rel < ctx->visible_rows * LivePickerContext::kRowH) {
+                        const int row = ctx->scroll_row + (rel / LivePickerContext::kRowH);
                         if (row >= 0 && row < ctx->row_count) {
                             ctx->sel_row   = row;
                             ctx->confirmed = (row > 0);
@@ -1348,6 +2241,28 @@ private:
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
+                if (wParam == VK_PRIOR) {
+                    const int target = std::max(0, ctx->sel_row - ctx->visible_rows);
+                    ctx->engine->picker_preview_row(*ctx, target);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (wParam == VK_NEXT) {
+                    const int target = std::min(ctx->row_count - 1, ctx->sel_row + ctx->visible_rows);
+                    ctx->engine->picker_preview_row(*ctx, target);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (wParam == VK_HOME) {
+                    ctx->engine->picker_preview_row(*ctx, 0);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (wParam == VK_END) {
+                    ctx->engine->picker_preview_row(*ctx, ctx->row_count - 1);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 if (wParam >= '0' && wParam <= '9') {
                     const int row = static_cast<int>(wParam - '0');
                     if (row < ctx->row_count) {
@@ -1386,28 +2301,17 @@ private:
         HWND host = (owner_hwnd && IsWindow(owner_hwnd)) ? owner_hwnd : canvas_hwnd_.load(std::memory_order_acquire);
         if (!host || !IsWindow(host)) host = GetForegroundWindow();
 
-        // 1. Compute lowest branch-point position across all reachable branches so we can
-        //    snapshot and restore the exact original undo/redo tail losslessly!
-        int32_t orig_cur_pos = 0;
-        int32_t min_bp_pos   = INT32_MAX;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto dit = docs_.find(model);
-            if (dit == docs_.end()) return false;
-            for (const auto& p : previews) {
-                for (const auto& br : dit->second.branches) {
-                    if (br.id == p.id) {
-                        int32_t cp = 0, bp = 0;
-                        if (find_branch_positions_seh(stack, br.branch_point_cmd, cp, bp)) {
-                            orig_cur_pos = cp;
-                            if (bp < min_bp_pos) min_bp_pos = bp;
-                        }
-                        break;
-                    }
-                }
-            }
+        // 1. Compute lowest root branch-point position across all reachable branches (including nested children!)
+        StackSnapshot snap{};
+        if (!snapshot_stack_seh(stack, nullptr, snap) || !snap.valid) {
+            return execute_branch_swap(model, stack, previews[0].id, ext);
         }
-        if (min_bp_pos == INT32_MAX) return false;
+        const int32_t orig_cur_pos = snap.cur_pos;
+        int32_t min_bp_pos = INT32_MAX;
+        for (const auto& p : previews) {
+            if (p.root_bp_pos < min_bp_pos) min_bp_pos = p.root_bp_pos;
+        }
+        if (min_bp_pos == INT32_MAX || min_bp_pos < 0) return false;
 
         LivePickerContext ctx{};
         ctx.engine       = this;
@@ -1417,7 +2321,9 @@ private:
         ctx.previews     = &previews;
         ctx.min_bp_pos   = min_bp_pos;
         ctx.orig_cur_pos = orig_cur_pos;
-        ctx.row_count    = 1 + static_cast<int>(std::min<size_t>(previews.size(), 18u));
+        ctx.row_count    = 1 + static_cast<int>(previews.size());
+        ctx.visible_rows = std::min(ctx.row_count, LivePickerContext::kMaxVisibleRows);
+        ctx.scroll_row   = 0;
         ctx.theme        = query_csp_theme(exe_base_);
 
         if (!capture_from_pos_seh(stack, min_bp_pos, ctx.min_bp_cmd, ctx.baseline_cmds, ctx.baseline_names)) {
@@ -1455,7 +2361,7 @@ private:
         }
 
         const int win_w = LivePickerContext::kWinW;
-        const int win_h = LivePickerContext::kHeaderH + ctx.row_count * LivePickerContext::kRowH + LivePickerContext::kFooterH;
+        const int win_h = LivePickerContext::kHeaderH + ctx.visible_rows * LivePickerContext::kRowH + LivePickerContext::kFooterH;
 
         POINT pt{};
         GetCursorPos(&pt);
@@ -1500,10 +2406,15 @@ private:
                 ctx.chosen_id = 0;
                 break;
             }
+            if (msg.message == WM_MOUSEWHEEL) {
+                picker_wnd_proc(popup, msg.message, msg.wParam, msg.lParam);
+                continue;
+            }
             if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
                 const WPARAM vk = msg.wParam;
                 if (vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE ||
                     vk == VK_UP || vk == VK_DOWN || vk == VK_TAB ||
+                    vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME || vk == VK_END ||
                     (vk >= '0' && vk <= '9')) {
                     picker_wnd_proc(popup, msg.message, msg.wParam, msg.lParam);
                     continue;
@@ -1536,8 +2447,8 @@ private:
             // Adjust step count if owner configured Step-1 or Queue-Only instead of Apply-All
             if (ext.redo_recovery_action == kActionStepOne && ctx.previewed_steps > 1) {
                 undo_n_steps_seh(model, static_cast<int32_t>(ctx.previewed_steps - 1));
-            } else if (ext.redo_recovery_action == kActionQueueOnly && ctx.previewed_steps > 0) {
-                undo_n_steps_seh(model, static_cast<int32_t>(ctx.previewed_steps));
+            } else if (ext.redo_recovery_action == kActionQueueOnly && ctx.previewed_total > 0) {
+                undo_n_steps_seh(model, static_cast<int32_t>(ctx.previewed_total));
             }
 
             // Build displaced sibling branch from baseline_cmds[previewed_bp_pos - min_bp_pos .. end]
@@ -1554,36 +2465,23 @@ private:
                 }
             }
 
+            SplicePlan commit_plan{};
+            commit_plan.valid       = true;
+            commit_plan.target_id   = ctx.chosen_id;
+            commit_plan.root_bp_cmd = ctx.previewed_bp_cmd;
+            commit_plan.root_bp_pos = ctx.previewed_bp_pos;
+            commit_plan.ancestors   = std::move(ctx.previewed_ancestors);
+
             size_t remaining_branches = 0;
+            std::vector<BoostSharedPtr> to_release;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto& doc = docs_[model];
                 doc.last_stack = stack;
-                // Remove chosen branch from archive (releasing its archive ref)
-                for (auto it = doc.branches.begin(); it != doc.branches.end(); ++it) {
-                    if (it->id == ctx.chosen_id) {
-                        release_branch_commands(*it);
-                        doc.branches.erase(it);
-                        break;
-                    }
-                }
-                if (!displaced.commands.empty()) {
-                    displaced.id            = ++next_branch_id_;
-                    displaced.saved_tick_ms = GetTickCount64();
-                    displaced.summary_label = format_branch_summary(displaced.step_names);
-                    if (ext.redo_recovery_multi_mode == kMultiLatestOnly) {
-                        for (auto& old : doc.branches) release_branch_commands(old);
-                        doc.branches.clear();
-                        doc.branches.push_back(std::move(displaced));
-                    } else if (ext.redo_recovery_multi_mode == kMultiCycle) {
-                        doc.branches.push_back(std::move(displaced));
-                    } else {
-                        doc.branches.insert(doc.branches.begin(), std::move(displaced));
-                    }
-                    enforce_limits_locked(doc, ext);
-                }
-                remaining_branches = doc.branches.size();
+                remaining_branches = commit_splice_plan_locked(doc, commit_plan, std::move(displaced), ext, to_release);
             }
+            release_cmd_vec(to_release);
+            invalidate_palette_ui();
 
             wchar_t toast[160]{};
             std::swprintf(toast, 160, L"Redo Recovered  \u2022  +%zu %ls (%.*ls)  [%zu archived]",
@@ -1655,12 +2553,13 @@ private:
         }
     }
 
-    void apply_restored_steps_seh(void* model, uint32_t action, size_t restored_count) noexcept {
+    void apply_restored_steps_seh(void* model, uint32_t action, size_t prefix_steps, size_t total_steps) noexcept {
         __try {
             if (action == kActionStepOne) {
-                fn_redo_count_(model, 1);
+                const size_t n = std::min<size_t>(total_steps, prefix_steps + 1u);
+                if (n > 0) fn_redo_count_(model, static_cast<int32_t>(n));
             } else if (action == kActionApplyAll || action == kActionPickerPopup) {
-                fn_redo_count_(model, static_cast<int32_t>(restored_count));
+                if (total_steps > 0) fn_redo_count_(model, static_cast<int32_t>(total_steps));
             } else if (orig_notify_batch_) {
                 struct EmptyVec { void* a = nullptr; void* b = nullptr; void* c = nullptr; } ev{};
                 orig_notify_batch_(model, 3, &ev);
@@ -1675,41 +2574,40 @@ private:
         uint64_t              branch_id,
         const TurboConfigExt& ext
     ) noexcept {
-        // 1. Extract chosen branch from archive
-        SavedBranch target{};
-        bool found = false;
+        // 1. Snapshot live stack and build full ancestor + target splice plan
+        StackSnapshot snap{};
+        if (!snapshot_stack_seh(stack, nullptr, snap) || !snap.valid) {
+            show_hud_toast(L"Undo stack busy or unavailable", ext);
+            return false;
+        }
+
+        SplicePlan plan{};
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto dit = docs_.find(model);
             if (dit != docs_.end()) {
-                auto& vec = dit->second.branches;
-                for (auto it = vec.begin(); it != vec.end(); ++it) {
-                    if (it->id == branch_id) {
-                        target = std::move(*it);
-                        vec.erase(it);
-                        found = true;
-                        break;
-                    }
-                }
+                build_splice_plan_locked(dit->second, snap, branch_id, plan);
             }
         }
-        if (!found || target.commands.empty()) return false;
-
-        struct TargetCleanup {
-            SavedBranch& br;
-            ~TargetCleanup() noexcept { release_branch_commands(br); }
-        } target_cleanup{ target };
-
-        // 2. Compute exact distance to branch point S
-        int32_t cur_pos = 0, bp_pos = 0;
-        if (!find_branch_positions_seh(stack, target.branch_point_cmd, cur_pos, bp_pos)) {
+        if (!plan.valid || plan.combined_cmds.empty()) {
             show_hud_toast(L"Branch point was pruned by Max Undo", ext);
             return false;
         }
 
-        // 3. Navigate cleanly to S, save displaced branch as sibling, and splice target!
-        const size_t restored_count = target.commands.size();
-        const std::wstring restored_label = target.summary_label;
+        struct PlanCleanup {
+            std::vector<BoostSharedPtr>& v;
+            ~PlanCleanup() noexcept { release_cmd_vec(v); }
+        } plan_cleanup{ plan.combined_cmds };
+
+        // 2. Compute exact distance to root trunk anchor S
+        int32_t cur_pos = 0, bp_pos = 0;
+        if (!find_branch_positions_seh(stack, plan.root_bp_cmd, cur_pos, bp_pos)) {
+            show_hud_toast(L"Branch point was pruned by Max Undo", ext);
+            return false;
+        }
+
+        // 3. Navigate cleanly to S, capture displaced trunk tail as sibling, and splice full chain!
+        const size_t max_steps_cap = std::clamp<size_t>(ext.redo_recovery_max_steps, 10u, 5000u);
         SavedBranch displaced{};
         bool splice_ok = false;
 
@@ -1724,50 +2622,37 @@ private:
             PWDoCommandListNode* cursor    = nullptr;
             if (navigate_to_bp_and_read_tail_seh(model, stack, cur_pos, bp_pos, list_head, cursor)) {
                 if (cursor && list_head && cursor != list_head) {
-                    capture_range_seh(cursor, list_head, list_head, displaced);
+                    capture_range_seh(cursor, list_head, list_head, max_steps_cap, displaced);
                 }
-                splice_ok = erase_and_splice_seh(stack, list_head, cursor, target.commands.data(), target.commands.size());
+                splice_ok = erase_and_splice_seh(stack, list_head, cursor,
+                                                 plan.combined_cmds.data(), plan.combined_cmds.size());
             }
-        }
-
-        // Store displaced sibling branch (if any) back into archive
-        size_t remaining_branches = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto& doc = docs_[model];
-            doc.last_stack = stack;
-            if (!displaced.commands.empty()) {
-                displaced.id            = ++next_branch_id_;
-                displaced.saved_tick_ms = GetTickCount64();
-                displaced.summary_label = format_branch_summary(displaced.step_names);
-                if (ext.redo_recovery_multi_mode == kMultiLatestOnly) {
-                    for (auto& old : doc.branches) release_branch_commands(old);
-                    doc.branches.clear();
-                    doc.branches.push_back(std::move(displaced));
-                } else {
-                    if (ext.redo_recovery_multi_mode == kMultiCycle) {
-                        doc.branches.push_back(std::move(displaced));
-                    } else {
-                        doc.branches.insert(doc.branches.begin(), std::move(displaced));
-                    }
-                }
-                enforce_limits_locked(doc, ext);
-            }
-            remaining_branches = doc.branches.size();
         }
 
         if (!splice_ok) {
+            release_branch_commands(displaced);
             show_hud_toast(L"Redo Recovery splice failed", ext);
             return false;
         }
 
-        // 4. Apply restored steps per configured action mode.
-        apply_restored_steps_seh(model, ext.redo_recovery_action, restored_count);
+        // 4. Commit tree update atomically (remove target, preserve ancestor suffixes, archive displaced trunk)
+        size_t remaining_branches = 0;
+        std::vector<BoostSharedPtr> to_release;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& doc = docs_[model];
+            doc.last_stack = stack;
+            remaining_branches = commit_splice_plan_locked(doc, plan, std::move(displaced), ext, to_release);
+        }
+        release_cmd_vec(to_release);
+
+        // 5. Apply restored steps per configured action mode.
+        apply_restored_steps_seh(model, ext.redo_recovery_action, plan.prefix_steps, plan.combined_cmds.size());
 
         wchar_t toast[160]{};
         std::swprintf(toast, 160, L"Redo Recovered  \u2022  +%zu %ls (%.*ls)  [%zu archived]",
-                      restored_count, (restored_count == 1 ? L"step" : L"steps"),
-                      32, restored_label.c_str(),
+                      plan.target_steps, (plan.target_steps == 1 ? L"step" : L"steps"),
+                      32, plan.label.c_str(),
                       remaining_branches);
         show_hud_toast(toast, ext);
 
@@ -1781,17 +2666,23 @@ private:
     // ========================================================================
     // Native CSP Dockable PWView Palette: Window -> Redo Recovery
     // ========================================================================
+    static constexpr UINT_PTR kRedoPollTimerId = 0x5201u;
+
     struct RedoPanelState {
-        RedoRecoveryEngine*        engine   = nullptr;
+        RedoRecoveryEngine*        engine            = nullptr;
         CspThemePalette            theme{};
-        HFONT                      font_ui  = nullptr;
-        HFONT                      font_sm  = nullptr;
-        HFONT                      font_bd  = nullptr;
+        HFONT                      font_ui           = nullptr;
+        HFONT                      font_sm           = nullptr;
+        HFONT                      font_bd           = nullptr;
         std::vector<BranchPreview> rows;
-        int                        sel_idx  = 0;
-        int                        hov_idx  = -1;
-        int                        hov_btn  = -1; // 0=Recover, 1=Refresh
-        int                        scroll_y = 0;
+        void*                      last_model        = nullptr;
+        uint64_t                   last_rev          = 0;
+        bool                       has_active_canvas = false;
+        size_t                     total_steps       = 0;
+        int                        sel_idx           = 0;
+        int                        hov_idx           = -1;
+        int                        hov_btn           = -1; // 0=Recover, 1=Refresh
+        int                        scroll_y          = 0;
         RECT                       rc_btn_recover{};
         RECT                       rc_btn_refresh{};
         RECT                       rc_list{};
@@ -1804,28 +2695,61 @@ private:
         }
     }
 
-    void collect_active_branches(std::vector<BranchPreview>& out) noexcept {
+    void collect_active_branches(
+        std::vector<BranchPreview>& out,
+        void**                      out_model       = nullptr,
+        size_t*                     out_total_steps = nullptr
+    ) noexcept {
         out.clear();
-        void* model = active_model_.load(std::memory_order_acquire);
+        if (out_total_steps) *out_total_steps = 0;
+
+        void* model = resolve_active_canvas_model();
+        if (out_model) *out_model = model;
         if (!model) return;
-        std::lock_guard<std::mutex> lk(mu_);
-        auto dit = docs_.find(model);
-        if (dit == docs_.end()) return;
-        for (const auto& br : dit->second.branches) {
-            BranchPreview bp{};
-            bp.id            = br.id;
-            bp.step_count    = br.commands.size();
-            bp.saved_tick_ms = br.saved_tick_ms;
-            bp.label         = br.summary_label;
-            out.push_back(std::move(bp));
+
+        // Acquire live stack snapshot when available so nested tree depths, steps-back, and reachability are exact
+        StackSnapshot snap{};
+        if (fn_get_stack_ && (!canvas_vtable_va_ || is_canvas_model_seh(model))) {
+            BoostSharedPtr sp_stack{ nullptr, nullptr };
+            if (acquire_live_stack_seh(model, sp_stack) && sp_stack.ptr) {
+                void* owner_px = nullptr;
+                PWDoCommandListNode* list_head = nullptr;
+                if (inspect_stack_owner_seh(sp_stack.ptr, owner_px, list_head) && owner_px == model && list_head) {
+                    snapshot_stack_seh(sp_stack.ptr, nullptr, snap);
+                }
+                release_sp_seh(sp_stack);
+            }
         }
+
+        std::vector<BoostSharedPtr> to_release;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto dit = docs_.find(model);
+            if (dit == docs_.end()) return;
+
+            std::vector<ResolvedBranch> resolved;
+            std::vector<uint64_t> unreachable;
+            resolve_tree_locked(dit->second, snap.valid ? &snap : nullptr, resolved, unreachable);
+            if (snap.valid && !unreachable.empty()) {
+                erase_ids_locked(dit->second, unreachable, to_release);
+                archive_rev_.fetch_add(1, std::memory_order_release);
+            }
+            size_t total_st = 0;
+            out.reserve(resolved.size());
+            for (const auto& rb : resolved) {
+                total_st += rb.step_count;
+                out.push_back(to_branch_preview(rb));
+            }
+            if (out_total_steps) *out_total_steps = total_st;
+        }
+        release_cmd_vec(to_release);
     }
 
     bool restore_branch_by_id_from_panel(uint64_t branch_id) noexcept {
         if (!branch_id || !fn_get_stack_ || !fn_undo_count_ || !fn_redo_count_ || !fn_list_insert_ || !orig_erase_range_) {
             return false;
         }
-        void* model = active_model_.load(std::memory_order_acquire);
+        void* model = resolve_active_canvas_model();
         if (!model || !is_canvas_model_seh(model)) return false;
         BoostSharedPtr sp_stack{ nullptr, nullptr };
         if (!acquire_live_stack_seh(model, sp_stack) || !sp_stack.ptr) return false;
@@ -1892,7 +2816,9 @@ private:
         st->font_ui = CreateFontW(-12, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         st->font_sm = CreateFontW(-11, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         st->font_bd = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        self->collect_active_branches(st->rows);
+        self->collect_active_branches(st->rows, &st->last_model, &st->total_steps);
+        st->last_rev          = self->archive_revision();
+        st->has_active_canvas = (st->last_model != nullptr);
 
         RECT cr{};
         GetClientRect(parent_hwnd, &cr);
@@ -1907,6 +2833,7 @@ private:
             delete st;
             return nullptr;
         }
+        SetTimer(h, kRedoPollTimerId, 250, nullptr);
         return h;
     }
 
@@ -1924,7 +2851,17 @@ private:
         constexpr int kRowH  = 30;
 
         auto refresh_rows = [&]() {
-            if (st->engine) st->engine->collect_active_branches(st->rows);
+            if (st->engine) {
+                void* prev_model = st->last_model;
+                st->engine->collect_active_branches(st->rows, &st->last_model, &st->total_steps);
+                st->last_rev          = st->engine->archive_revision();
+                st->has_active_canvas = (st->last_model != nullptr);
+                if (st->last_model != prev_model) {
+                    st->scroll_y = 0;
+                    st->sel_idx  = 0;
+                    st->hov_idx  = -1;
+                }
+            }
             if (st->sel_idx >= static_cast<int>(st->rows.size())) {
                 st->sel_idx = st->rows.empty() ? 0 : static_cast<int>(st->rows.size()) - 1;
             }
@@ -1934,6 +2871,21 @@ private:
         switch (msg) {
             case WM_ERASEBKGND:
                 return 1;
+            case WM_TIMER: {
+                if (wp == kRedoPollTimerId && st->engine && IsWindowVisible(hwnd)) {
+                    void* cur_model = st->engine->resolve_active_canvas_model();
+                    const uint64_t cur_rev = st->engine->archive_revision();
+                    const CspThemePalette nt = query_csp_theme(st->engine->exe_base_);
+                    if (cur_model != st->last_model || cur_rev != st->last_rev) {
+                        if (nt.signature != st->theme.signature) st->theme = nt;
+                        refresh_rows();
+                    } else if (nt.signature != st->theme.signature) {
+                        st->theme = nt;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+                return 0;
+            }
             case WM_SETCURSOR: {
                 LRESULT cres = 0;
                 if (handle_csp_hosted_setcursor(hwnd, wp, lp, cres)) return cres;
@@ -1942,6 +2894,27 @@ private:
             case WM_APP + 0x51:
                 refresh_rows();
                 return 0;
+            case WM_KEYDOWN: {
+                if (st->rows.empty()) return 0;
+                const int n = static_cast<int>(st->rows.size());
+                if (wp == VK_DOWN) {
+                    st->sel_idx = std::min(n - 1, st->sel_idx + 1);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (wp == VK_UP) {
+                    st->sel_idx = std::max(0, st->sel_idx - 1);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (wp == VK_RETURN && st->engine) {
+                    const int idx = std::clamp(st->sel_idx, 0, n - 1);
+                    st->engine->restore_branch_by_id_from_panel(st->rows[static_cast<size_t>(idx)].id);
+                    refresh_rows();
+                    return 0;
+                }
+                return 0;
+            }
             case WM_MOUSEWHEEL: {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wp);
                 st->scroll_y = std::max(0, st->scroll_y - (delta / 120) * (kRowH * 2));
@@ -2057,9 +3030,15 @@ private:
                 st->rc_btn_recover = { std::max<LONG>(8L, st->rc_btn_refresh.left - 78L), btn_y,
                                        std::max<LONG>(8L, st->rc_btn_refresh.left - 6L), btn_y + btn_h };
 
-                wchar_t cnt_buf[64]{};
-                std::swprintf(cnt_buf, 64, L"%zu %ls", st->rows.size(),
-                              (st->rows.size() == 1 ? L"branch" : L"branches"));
+                wchar_t cnt_buf[96]{};
+                if (!st->rows.empty() && cw >= 290) {
+                    std::swprintf(cnt_buf, 96, L"%zu %ls \x00B7 %zu %ls",
+                                  st->rows.size(), (st->rows.size() == 1 ? L"branch" : L"branches"),
+                                  st->total_steps, (st->total_steps == 1 ? L"step" : L"steps"));
+                } else {
+                    std::swprintf(cnt_buf, 96, L"%zu %ls", st->rows.size(),
+                                  (st->rows.size() == 1 ? L"branch" : L"branches"));
+                }
                 SelectObject(mem, st->font_ui);
                 SetTextColor(mem, st->theme.group_title);
                 RECT tr_cnt{ 10, 0, std::max<LONG>(10L, st->rc_btn_recover.left - 6L), kHdrH };
@@ -2100,11 +3079,15 @@ private:
                     SelectObject(mem, st->font_ui);
                     SetTextColor(mem, st->theme.muted);
                     RECT er{ 14, list_top + 18, std::max(20, cw - 14), list_bot - 8 };
-                    DrawTextW(mem, L"No saved branches yet for this canvas.\nUndo a few steps, then draw or edit to archive the overwritten redo branch.",
+                    DrawTextW(mem, st->has_active_canvas
+                                  ? L"No saved branches yet for this canvas.\nUndo a few steps, then draw or edit to archive the overwritten redo branch."
+                                  : L"No active canvas open.",
                               -1, &er, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
                 } else {
                     HRGN clip = CreateRectRgn(st->rc_list.left, st->rc_list.top, st->rc_list.right, st->rc_list.bottom);
                     SelectClipRgn(mem, clip);
+                    HPEN tre_pn = CreatePen(PS_SOLID, 1, st->theme.muted);
+                    HGDIOBJ old_pen = tre_pn ? SelectObject(mem, tre_pn) : nullptr;
                     const uint64_t now = GetTickCount64();
                     for (int i = 0; i < static_cast<int>(st->rows.size()); ++i) {
                         const int ry = list_top + i * kRowH - st->scroll_y;
@@ -2118,24 +3101,44 @@ private:
 
                         const auto& p = st->rows[static_cast<size_t>(i)];
                         const uint64_t age_s = (now > p.saved_tick_ms) ? ((now - p.saved_tick_ms) / 1000ULL) : 0ULL;
-                        wchar_t meta[48]{};
+                        wchar_t age_sbuf[20]{};
                         if (age_s < 60ULL) {
-                            std::swprintf(meta, 48, L"+%zu · %llus", p.step_count, static_cast<unsigned long long>(age_s));
+                            std::swprintf(age_sbuf, 20, L"%llus", static_cast<unsigned long long>(age_s));
                         } else {
-                            std::swprintf(meta, 48, L"+%zu · %llum", p.step_count, static_cast<unsigned long long>(age_s / 60ULL));
+                            std::swprintf(age_sbuf, 20, L"%llum", static_cast<unsigned long long>(age_s / 60ULL));
                         }
+                        wchar_t meta[64]{};
+                        if (p.steps_back > 0 && p.tree_depth == 0 && cw >= 280) {
+                            std::swprintf(meta, 64, L"+%zu \x00B7 %u back \x00B7 %ls", p.step_count, p.steps_back, age_sbuf);
+                        } else {
+                            std::swprintf(meta, 64, L"+%zu \x00B7 %ls", p.step_count, age_sbuf);
+                        }
+                        const LONG meta_w = (p.steps_back > 0 && p.tree_depth == 0 && cw >= 280) ? 128L : 84L;
                         SelectObject(mem, st->font_sm);
                         SetTextColor(mem, is_sel ? st->theme.accent_text : st->theme.muted);
-                        RECT mrc{ std::max<LONG>(10L, st->rc_list.right - 84L), ry, st->rc_list.right - 8L, ry + kRowH };
+                        RECT mrc{ std::max<LONG>(10L, st->rc_list.right - meta_w), ry, st->rc_list.right - 8L, ry + kRowH };
                         DrawTextW(mem, meta, -1, &mrc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-                        wchar_t line[180]{};
-                        std::swprintf(line, 180, L"%d. %.*ls", i + 1, 48, p.label.c_str());
+                        const int indent = static_cast<int>(std::min<uint32_t>(p.tree_depth, 5u)) * 14;
+                        LONG text_left = 10L;
+                        if (indent > 0 && tre_pn) {
+                            const int cx = 10 + indent - 8;
+                            const int cy = ry + kRowH / 2;
+                            MoveToEx(mem, cx, ry + 4, nullptr);
+                            LineTo(mem, cx, cy);
+                            LineTo(mem, cx + 6, cy);
+                            text_left = 10L + static_cast<LONG>(indent);
+                        }
+
+                        wchar_t line[196]{};
+                        std::swprintf(line, 196, L"%d. %.*ls", i + 1, 48, p.label.c_str());
                         SelectObject(mem, st->font_ui);
                         SetTextColor(mem, is_sel ? st->theme.accent_text : st->theme.text);
-                        RECT trc{ 10, ry, std::max<LONG>(16L, mrc.left - 6L), ry + kRowH };
+                        RECT trc{ text_left, ry, std::max<LONG>(text_left + 12L, mrc.left - 6L), ry + kRowH };
                         DrawTextW(mem, line, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     }
+                    if (old_pen) SelectObject(mem, old_pen);
+                    if (tre_pn) DeleteObject(tre_pn);
                     SelectClipRgn(mem, nullptr);
                     DeleteObject(clip);
 
@@ -2166,6 +3169,7 @@ private:
                 return 0;
             }
             case WM_NCDESTROY: {
+                KillTimer(hwnd, kRedoPollTimerId);
                 if (st->font_ui) DeleteObject(st->font_ui);
                 if (st->font_sm) DeleteObject(st->font_sm);
                 if (st->font_bd) DeleteObject(st->font_bd);
@@ -2199,11 +3203,13 @@ private:
     UndoStepCountFn      fn_redo_count_     = nullptr;
     StackListInsertFn    fn_list_insert_    = nullptr;
     StackEraseRangeFn    orig_erase_range_  = nullptr;
-    UndoNotifyBatchRawFn orig_notify_batch_ = nullptr;
+    UndoNotifyBatchRawFn         orig_notify_batch_     = nullptr;
+    QueryActiveModelFn           fn_query_active_model_ = nullptr;
 
-    std::atomic<void*>   active_model_{nullptr};
-    std::atomic<HWND>    canvas_hwnd_{nullptr};
-    std::atomic<bool>    suppress_capture_{false};
+    mutable std::atomic<void*>   active_model_{nullptr};
+    std::atomic<HWND>            canvas_hwnd_{nullptr};
+    std::atomic<bool>            suppress_capture_{false};
+    std::atomic<uint64_t>        archive_rev_{0};
 
     mutable std::mutex                             mu_;
     uint64_t                                       next_branch_id_ = 0;

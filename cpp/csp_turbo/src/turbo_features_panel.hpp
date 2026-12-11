@@ -1490,6 +1490,11 @@ private:
         kWDdScrubWhen,
         // v3.8.1 Tool sound chimes toggle (appended strictly at end — zero ABI impact)
         kWChkToolSounds,
+        // v3.8.2 Redo Recovery depth & children settings (appended strictly at end — zero ABI impact)
+        kWDdRedoMaxSteps,
+        kWDdRedoMaxChildren,
+        kWDdRedoMaxBranches,
+        kWLblRedoStatus,
     };
 
     enum EditId : int {
@@ -2079,14 +2084,18 @@ private:
 
             // 2. Undo Tree (experimental)
             if (begin_section(kWSecUndoTree, L"Undo Tree", true, kWChkRedoEnable, 0, 0, g0)) {
-                add_help(L"Keeps the redo steps CSP throws away when you undo and then draw. The hotkey brings them back.", ix, y, iw, 0, 6);
+                add_help(L"Keeps the redo steps CSP throws away when you undo and then draw, including nested branches. The hotkey brings them back.", ix, y, iw, 0, 6);
                 if (ext.feature_redo_recovery) {
                     add_hk_row(L"Hotkey", 1, ext.redo_recovery_hotkey, L"Ctrl+Shift+Alt+Z", kWBtnRedoHotkey, kWBtnRedoHotkeyReset, ix, iw);
                     add_dd_row(L"Hotkey does", kWDdRedoAction, ix, iw);
+                    add_dd_row(L"Keep branches back", kWDdRedoMaxSteps, ix, iw);
+                    add_dd_row(L"Children per point", kWDdRedoMaxChildren, ix, iw);
                     add_chk(kWChkRedoHud, L"Note on canvas when recovered", ix, y, iw); y += 22;
                     wchar_t st_buf[160] = L"0 branches saved for this canvas";
                     if (s_on_redo_status_) s_on_redo_status_(st_buf, 160);
+                    wcsncpy_s(s_last_redo_status_, st_buf, _TRUNCATE);
                     add_help(st_buf, ix, y, iw, 0, 6);
+                    if (!widgets_.empty()) widgets_.back().id = kWLblRedoStatus;
                     if (iw >= 230) {
                         const int bw = (iw - 6) / 2;
                         add_btn(kWBtnRedoRecoverNow, L"Recover now", ix, y, bw, true);
@@ -2097,6 +2106,7 @@ private:
                         add_btn(kWBtnRedoPickerNow, L"Branch picker...", ix, y, iw, false); y += 28;
                     }
                     if (add_more(kWMoreUndo, L"More options", ix, iw)) {
+                        add_dd_row(L"Max branches", kWDdRedoMaxBranches, ix, iw);
                         add_dd_row(L"Several branches", kWDdRedoMulti, ix, iw);
                         add_chk(kWChkRedoBeep, L"Sound when recovered", ix, y, iw); y += 22;
                     }
@@ -2911,6 +2921,61 @@ private:
                     L"Ask me which one",
                     L"Swap between the last two"
                 };
+            case kWDdRedoMaxSteps: {
+                static constexpr uint32_t kPresets[7] = { 50u, 100u, 250u, 500u, 1000u, 2000u, 5000u };
+                const uint32_t v = std::clamp<uint32_t>(live_ext().redo_recovery_max_steps, 10u, 5000u);
+                std::vector<std::wstring> items = {
+                    L"50 steps", L"100 steps", L"250 steps", L"500 steps",
+                    L"1000 steps", L"2000 steps", L"5000 steps"
+                };
+                out_sel = -1;
+                for (int i = 0; i < 7; ++i) {
+                    if (kPresets[i] == v) { out_sel = i; break; }
+                }
+                if (out_sel < 0) {
+                    wchar_t cbuf[48]{};
+                    std::swprintf(cbuf, 48, L"%u steps (custom)", v);
+                    items.push_back(cbuf);
+                    out_sel = 7;
+                }
+                return items;
+            }
+            case kWDdRedoMaxChildren: {
+                static constexpr uint32_t kPresets[5] = { 4u, 8u, 16u, 32u, 64u };
+                const uint32_t v = std::clamp<uint32_t>(live_ext().redo_recovery_max_children, 1u, 64u);
+                std::vector<std::wstring> items = {
+                    L"4 children", L"8 children", L"16 children", L"32 children", L"64 children"
+                };
+                out_sel = -1;
+                for (int i = 0; i < 5; ++i) {
+                    if (kPresets[i] == v) { out_sel = i; break; }
+                }
+                if (out_sel < 0) {
+                    wchar_t cbuf[48]{};
+                    std::swprintf(cbuf, 48, L"%u children (custom)", v);
+                    items.push_back(cbuf);
+                    out_sel = 5;
+                }
+                return items;
+            }
+            case kWDdRedoMaxBranches: {
+                static constexpr uint32_t kPresets[5] = { 16u, 32u, 64u, 128u, 256u };
+                const uint32_t v = std::clamp<uint32_t>(live_ext().redo_recovery_max_branches, 1u, 256u);
+                std::vector<std::wstring> items = {
+                    L"16 branches", L"32 branches", L"64 branches", L"128 branches", L"256 branches"
+                };
+                out_sel = -1;
+                for (int i = 0; i < 5; ++i) {
+                    if (kPresets[i] == v) { out_sel = i; break; }
+                }
+                if (out_sel < 0) {
+                    wchar_t cbuf[48]{};
+                    std::swprintf(cbuf, 48, L"%u branches (custom)", v);
+                    items.push_back(cbuf);
+                    out_sel = 5;
+                }
+                return items;
+            }
             case kWDdPlayLmbAction:
                 out_sel = static_cast<int>(std::min<uint32_t>(live_ext().playback_lmb_action, 4u));
                 return {
@@ -3024,6 +3089,33 @@ private:
             case kWDdScrubEdge:    cfg_.playback_scrub_edge       = static_cast<uint32_t>(std::min(idx, 1)); cfg_changed = true; break;
             case kWDdRedoAction:   if (auto* e = live_ext_mut()) { e->redo_recovery_action     = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; } break;
             case kWDdRedoMulti:    if (auto* e = live_ext_mut()) { e->redo_recovery_multi_mode = static_cast<uint32_t>(std::min(idx, 2)); cfg_changed = true; } break;
+            case kWDdRedoMaxSteps: {
+                static constexpr uint32_t kPresets[7] = { 50u, 100u, 250u, 500u, 1000u, 2000u, 5000u };
+                if (idx >= 0 && idx < 7) {
+                    if (auto* e = live_ext_mut()) { e->redo_recovery_max_steps = kPresets[idx]; cfg_changed = true; }
+                }
+                break;
+            }
+            case kWDdRedoMaxChildren: {
+                static constexpr uint32_t kPresets[5] = { 4u, 8u, 16u, 32u, 64u };
+                if (idx >= 0 && idx < 5) {
+                    if (auto* e = live_ext_mut()) {
+                        e->redo_recovery_max_children = kPresets[idx];
+                        if (e->redo_recovery_max_branches < e->redo_recovery_max_children) {
+                            e->redo_recovery_max_branches = e->redo_recovery_max_children;
+                        }
+                        cfg_changed = true;
+                    }
+                }
+                break;
+            }
+            case kWDdRedoMaxBranches: {
+                static constexpr uint32_t kPresets[5] = { 16u, 32u, 64u, 128u, 256u };
+                if (idx >= 0 && idx < 5) {
+                    if (auto* e = live_ext_mut()) { e->redo_recovery_max_branches = kPresets[idx]; cfg_changed = true; }
+                }
+                break;
+            }
             case kWDdPlayLmbAction:if (auto* e = live_ext_mut()) { e->playback_lmb_action      = static_cast<uint32_t>(std::min(idx, 4)); cfg_changed = true; } break;
             case kWDdPlayRmbAction:if (auto* e = live_ext_mut()) { e->playback_rmb_action      = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; } break;
             case kWDdPlayDeadzone: if (auto* e = live_ext_mut()) { e->playback_click_deadzone_px = (idx == 0) ? 5u : (idx == 1) ? 8u : 12u; cfg_changed = true; } break;
@@ -3772,6 +3864,20 @@ private:
                 if (wp == kDockTrackTimerId) {
                     // Live CSP theme sync (detects Dark/Light & Interface Density slider changes automatically!)
                     self->refresh_theme_if_changed(false);
+                    if (IsWindowVisible(hwnd) && self->active_tab_ == 0 && s_on_redo_status_) {
+                        wchar_t cur_st[160]{};
+                        s_on_redo_status_(cur_st, 160);
+                        if (std::wcscmp(cur_st, s_last_redo_status_) != 0) {
+                            wcsncpy_s(s_last_redo_status_, cur_st, _TRUNCATE);
+                            for (auto& w : self->widgets_) {
+                                if (w.id == kWLblRedoStatus) {
+                                    w.text = cur_st;
+                                    InvalidateRect(hwnd, nullptr, FALSE);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if (self->native_registered_ && self->native_view_ptr_) {
                         // Skip fallback poll while user is mid-drag (vfn_view_set_rect already handles live resize/dock!)
                         if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
@@ -4384,6 +4490,7 @@ private:
     static inline uint32_t                        s_theme_sig_                = 0;
     static inline uint32_t                        s_more_open_mask_           = 0u;
     static inline int                             s_scroll_top_y_             = 68;
+    static inline wchar_t                         s_last_redo_status_[160]{};
 };
 
 } // namespace csp_turbo
