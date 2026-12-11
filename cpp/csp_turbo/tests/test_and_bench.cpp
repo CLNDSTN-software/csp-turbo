@@ -10072,6 +10072,323 @@ static int run_smart_fill_retro_unfill_tests() {
         }
     }
 
+    // 7. Issue #5 regressions: wide gaps (gap=10 + 14px leak), pencil/tapered/alpha<255 walls,
+    //    parallel gaps, zero downstream spam on unrelated shapes, backtrack bulge, non-zero ROI,
+    //    and CanvasViewportTransform half_px_center / HiDPI parity!
+    {
+        auto put_rgba = [](std::vector<uint8_t>& buf, int32_t w, int32_t h, int32_t x, int32_t y, uint8_t a) {
+            if (x < 0 || y < 0 || x >= w || y >= h) return;
+            const size_t o = (static_cast<size_t>(y) * w + x) * 4u;
+            if (a > buf[o + 3]) { buf[o] = 14; buf[o + 1] = 14; buf[o + 2] = 18; buf[o + 3] = a; }
+        };
+        auto erase_box = [](std::vector<uint8_t>& buf, int32_t w, int32_t h,
+                            int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+            for (int32_t y = std::max(0, y0); y <= std::min(h - 1, y1); ++y)
+                for (int32_t x = std::max(0, x0); x <= std::min(w - 1, x1); ++x) {
+                    const size_t o = (static_cast<size_t>(y) * w + x) * 4u;
+                    buf[o] = buf[o + 1] = buf[o + 2] = buf[o + 3] = 0u;
+                }
+        };
+        auto run_tiled_roi = [](int32_t w, int32_t h, int32_t bx, int32_t by,
+                                const std::vector<uint8_t>& rgba, int32_t sx_c, int32_t sy_c,
+                                int32_t gap, const std::vector<SmartFillVirtualOp>& ops,
+                                sf::fill::smart::SmartFillTrace& tr, std::vector<uint8_t>& mask) {
+            CachedSnapshotTileSource src{};
+            src.reset(w, h, false);
+            for (int32_t ty = 0; ty < h; ty += 256) {
+                for (int32_t tx = 0; tx < w; tx += 256) {
+                    const int32_t tw = std::min(256, w - tx);
+                    const int32_t th = std::min(256, h - ty);
+                    sf::fill::smart::ImageRgba8 img{ tw, th, std::vector<sf::fill::smart::Rgba8>(size_t(tw) * th) };
+                    for (int32_t y = 0; y < th; ++y)
+                        for (int32_t x = 0; x < tw; ++x) {
+                            const size_t o = (size_t(ty + y) * w + (tx + x)) * 4u;
+                            img.pixels[size_t(y) * tw + x] = { rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3] };
+                        }
+                    src.put_input_tile(tx, ty, std::move(img));
+                }
+            }
+            if (!ops.empty()) src.overrides().rebuild_from_ops(ops, bx, by);
+            sf::fill::smart::SmartFillOptions opt{};
+            opt.mode = sf::fill::smart::SmartFillMode::Below;
+            opt.fillColor = { 255, 64, 64 };
+            opt.gap = gap;
+            opt.tileSize = 256;
+            tr = sf::fill::smart::SmartFillTrace{};
+            tr.deferBfs = true;
+            mask.assign(size_t(w) * h, 0u);
+            TestMaskSink sink{}; sink.w = w; sink.h = h; sink.out = &mask;
+            (void)sf::fill::smart::runSmartFillTiled(src, sink, sx_c - bx, sy_c - by, opt, nullptr, &tr, nullptr);
+            if (tr.hasDeferred) sf::fill::smart::finishDeferredTrace(tr);
+        };
+
+        // 7a. Close Gap = 10 + 14px real leak with non-zero ROI -> detects exact 14px gap & dam seals!
+        {
+            const int32_t W = 320, H = 240, BX = 200, BY = 150;
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            draw_rect_wall(rgba, W, H, 40, 40, 160, 180, 4);
+            erase_box(rgba, W, H, 156, 104, 162, 117); // 14px gap at local (158, 110)
+            sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1, m2;
+            run_tiled_roi(W, H, BX, BY, rgba, BX + 100, BY + 110, 10, {}, tr, m1);
+            const auto ba = analyze_smart_fill_bottlenecks(tr, BX, BY, {}, false, 0, 64, 10, BX + 100, BY + 110);
+            bool ok = (m1[10u * W + 10u] >= 200u) && (ba.leak_pins.size() == 1u) &&
+                      std::fabs(ba.leak_pins[0].center_x() - (BX + 158.5)) <= 4.0 &&
+                      std::fabs(ba.leak_pins[0].center_y() - (BY + 110.5)) <= 4.0;
+            if (ok) {
+                SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = ba.leak_pins[0].dam_cells;
+                sf::fill::smart::SmartFillTrace tr2{};
+                run_tiled_roi(W, H, BX, BY, rgba, BX + 100, BY + 110, 10, { op }, tr2, m2);
+                ok = (m2[110u * W + 100u] >= 200u) && (m2[10u * W + 10u] == 0u);
+            }
+            if (!ok) { std::printf("  [FAIL] Issue #5 7a (gap=10 14px leak + ROI) failed (pins=%zu)!\n", ba.leak_pins.size()); ++fails; }
+        }
+
+        // 7b. Pencil/semi-opaque (alpha=210) intact stroke dip must NOT be marked over real 3px gap!
+        {
+            const int32_t W = 300, H = 240;
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            draw_rect_wall(rgba, W, H, 50, 50, 190, 190, 4);
+            erase_box(rgba, W, H, 186, 119, 192, 121); // real 3px gap at right (188, 120)
+            erase_box(rgba, W, H, 110, 49, 114, 55);   // replace 5px top stroke segment with alpha=210
+            for (int32_t y = 50; y <= 53; ++y)
+                for (int32_t x = 110; x <= 114; ++x) put_rgba(rgba, W, H, x, y, 210);
+            sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m;
+            run_tiled_roi(W, H, 0, 0, rgba, 120, 120, 0, {}, tr, m);
+            const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 120, 120);
+            if (ba.leak_pins.size() != 1u || std::abs(ba.leak_pins[0].x - 188) > 5 || std::abs(ba.leak_pins[0].y - 120) > 5) {
+                std::printf("  [FAIL] Issue #5 7b (intact alpha=210 dip vs 3px gap) failed (pins=%zu)!\n", ba.leak_pins.size());
+                ++fails;
+            }
+        }
+
+        // 7c. Mixed parallel gaps (5px + 16px) + unrelated 4px leaky box -> detects ONLY the 2 real gaps!
+        {
+            const int32_t W = 460, H = 280;
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            draw_rect_wall(rgba, W, H, 40, 50, 190, 220, 4);
+            erase_box(rgba, W, H, 39, 133, 45, 137);   // 5px left gap
+            erase_box(rgba, W, H, 186, 127, 192, 142); // 16px right gap
+            draw_rect_wall(rgba, W, H, 300, 60, 420, 200, 4);
+            erase_box(rgba, W, H, 299, 128, 305, 131); // unrelated 4px gap across canvas
+            sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1, m2;
+            run_tiled_roi(W, H, 0, 0, rgba, 115, 135, 0, {}, tr, m1);
+            const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 115, 135);
+            bool ok = (ba.leak_pins.size() == 2u);
+            if (ok) {
+                std::vector<SmartFillVirtualOp> ops;
+                for (const auto& p : ba.leak_pins) {
+                    if (p.x > 250) ok = false; // must NOT mark unrelated box!
+                    SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = p.dam_cells;
+                    ops.push_back(std::move(op));
+                }
+                sf::fill::smart::SmartFillTrace tr2{};
+                run_tiled_roi(W, H, 0, 0, rgba, 115, 135, 0, ops, tr2, m2);
+                ok = ok && (m2[135u * W + 115u] >= 200u) && (m2[10u * W + 10u] == 0u);
+            }
+            if (!ok) { std::printf("  [FAIL] Issue #5 7c (parallel gaps + no unrelated spam) failed (pins=%zu)!\n", ba.leak_pins.size()); ++fails; }
+        }
+
+        // 7d. CanvasViewportTransform exact half_px_center + HiDPI parity
+        {
+            CanvasViewportTransform xf{};
+            xf.valid = true; xf.origin_x = 120; xf.origin_y = 80;
+            xf.dpi_scale = 1.5; xf.view_bias_x = 30.0; xf.view_bias_y = -12.0;
+            xf.half_px_center = 1; xf.mip_scale = 4.0;
+            xf.matrix6[0] = 0.5; xf.matrix6[1] = 0.0; xf.matrix6[2] = 10.0;
+            xf.matrix6[3] = 0.0; xf.matrix6[4] = 0.5; xf.matrix6[5] = 20.0;
+            double cx = 0.0, cy = 0.0, rx = 0.0, ry = 0.0;
+            const double ref_cx = (0.5 * ((320.0 - 120.0) * 1.5 + 30.0 + 0.5) + 10.0) * 4.0;
+            if (!xf.client_to_canvas(320.0, 280.0, cx, cy) || !xf.canvas_to_client(cx, cy, rx, ry) ||
+                std::fabs(cx - ref_cx) > 1e-6 || std::fabs(rx - 320.0) > 1e-6 || std::fabs(ry - 280.0) > 1e-6) {
+                std::printf("  [FAIL] Issue #5 7d (viewport half_px_center + HiDPI) failed!\n");
+                ++fails;
+            }
+        }
+
+        // 7e. Low-opacity / pale anti-aliased diagonal sketch lines (alpha=54..98 & constant alpha=95)
+        //     with Close Gap = 20 and one real 26px leak: orderedFlood writes parent bucket level (1..36)
+        //     into waveLevel on solid AA walls; exact lab0 == 1 (and wl==0 && h8==0 fallback) MUST produce
+        //     ZERO false pins on solid walls and EXACTLY 1 pin on the real 26px gap!
+        {
+            const int32_t W = 360, H = 300;
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            auto draw_pale = [&](double x0, double y0, double x1, double y1, bool vary, double base_a) {
+                const double dx = x1 - x0, dy = y1 - y0;
+                const int steps = static_cast<int>(std::hypot(dx, dy) * 3.0) + 1;
+                for (int s = 0; s <= steps; ++s) {
+                    const double t = double(s) / steps;
+                    const double px = x0 + t * dx, py = y0 + t * dy;
+                    const double wave = vary ? (base_a - 19.0 + 22.0 * std::sin(t * 28.0)) : base_a;
+                    for (int oy = -2; oy <= 2; ++oy) {
+                        for (int ox = -2; ox <= 2; ++ox) {
+                            const int ix = int(std::floor(px)) + ox;
+                            const int iy = int(std::floor(py)) + oy;
+                            const double d = std::hypot((ix + 0.5) - px, (iy + 0.5) - py);
+                            if (d < 1.35) {
+                                const double f = std::clamp(1.0 - std::max(0.0, d - 0.55) / 0.80, 0.0, 1.0);
+                                put_rgba(rgba, W, H, ix, iy, static_cast<uint8_t>(std::lround(wave * f)));
+                            }
+                        }
+                    }
+                }
+            };
+            draw_pale(80, 40, 230, 40, false, 95.0);
+            draw_pale(80, 40, 60, 240, false, 95.0);
+            draw_pale(230, 40, 180, 240, true, 95.0);  // solid diagonal alpha=54..98
+            draw_pale(60, 240, 100, 240, false, 95.0);
+            draw_pale(128, 240, 180, 240, false, 95.0); // real 26px gap at x=101..127, y=240
+
+            CachedSnapshotTileSource src{};
+            src.reset(W, H, false);
+            for (int32_t ty = 0; ty < H; ty += 256) {
+                for (int32_t tx = 0; tx < W; tx += 256) {
+                    const int32_t tw = std::min(256, W - tx), th = std::min(256, H - ty);
+                    sf::fill::smart::ImageRgba8 img{ tw, th, std::vector<sf::fill::smart::Rgba8>(size_t(tw) * th) };
+                    for (int32_t y = 0; y < th; ++y)
+                        for (int32_t x = 0; x < tw; ++x) {
+                            const size_t o = (size_t(ty + y) * W + (tx + x)) * 4u;
+                            img.pixels[size_t(y) * tw + x] = { rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3] };
+                        }
+                    src.put_input_tile(tx, ty, std::move(img));
+                }
+            }
+            sf::fill::smart::SmartFillOptions opt{};
+            opt.mode = sf::fill::smart::SmartFillMode::Below;
+            opt.fillColor = { 220, 249, 255 };
+            opt.gap = 20;
+            opt.tileSize = 256;
+            sf::fill::smart::SmartFillTrace tr{}; tr.deferBfs = true;
+            std::vector<uint8_t> m1(size_t(W) * H, 0u);
+            TestMaskSink sink{}; sink.w = W; sink.h = H; sink.out = &m1;
+            (void)sf::fill::smart::runSmartFillTiled(src, sink, 140, 140, opt, nullptr, &tr, nullptr);
+            const std::vector<int8_t> lab0_snap = tr.deferredLab0;
+            if (tr.hasDeferred) sf::fill::smart::finishDeferredTrace(tr);
+
+            const auto ba = analyze_smart_fill_bottlenecks(
+                tr, 0, 0, {}, true, 0, 64, 20, 140, 140,
+                lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size());
+            const auto ba_fb = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, true, 0, 64, 20, 140, 140);
+            const bool ok = (m1[10u * W + 10u] >= 200u) &&
+                            (ba.leak_pins.size() == 1u) && (ba_fb.leak_pins.size() == 1u) &&
+                            std::fabs(ba.leak_pins[0].center_x() - 114.0) <= 4.0 &&
+                            std::fabs(ba.leak_pins[0].center_y() - 240.0) <= 4.0;
+            if (!ok) {
+                std::printf("  [FAIL] Issue #5 7e (pale AA diagonal line false pins) failed (pins=%zu fb=%zu)!\n",
+                            ba.leak_pins.size(), ba_fb.leak_pins.size());
+                ++fails;
+            }
+        }
+
+        // 7f. Close Gap = 20 with an ALREADY-CLOSED 8px gap + one REAL 26px leak (with exact lab0):
+        //     MUST ignore the closed 8px gap (`lab0 == 0`) and emit ONLY the 1 real 26px leak!
+        {
+            const int32_t W = 360, H = 280;
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            draw_rect_wall(rgba, W, H, 50, 40, 210, 220, 4);
+            erase_box(rgba, W, H, 49, 126, 55, 133);   // 8px left gap -> CLOSED by Close Gap = 20!
+            erase_box(rgba, W, H, 206, 117, 212, 142); // 26px right gap -> LEAKS!
+            CachedSnapshotTileSource src{};
+            src.reset(W, H, false);
+            for (int32_t ty = 0; ty < H; ty += 256) {
+                for (int32_t tx = 0; tx < W; tx += 256) {
+                    const int32_t tw = std::min(256, W - tx), th = std::min(256, H - ty);
+                    sf::fill::smart::ImageRgba8 img{ tw, th, std::vector<sf::fill::smart::Rgba8>(size_t(tw) * th) };
+                    for (int32_t y = 0; y < th; ++y)
+                        for (int32_t x = 0; x < tw; ++x) {
+                            const size_t o = (size_t(ty + y) * W + (tx + x)) * 4u;
+                            img.pixels[size_t(y) * tw + x] = { rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3] };
+                        }
+                    src.put_input_tile(tx, ty, std::move(img));
+                }
+            }
+            sf::fill::smart::SmartFillOptions opt{};
+            opt.mode = sf::fill::smart::SmartFillMode::Below;
+            opt.fillColor = { 255, 64, 64 };
+            opt.gap = 20;
+            opt.tileSize = 256;
+            sf::fill::smart::SmartFillTrace tr{}; tr.deferBfs = true;
+            std::vector<uint8_t> m1(size_t(W) * H, 0u);
+            TestMaskSink sink{}; sink.w = W; sink.h = H; sink.out = &m1;
+            (void)sf::fill::smart::runSmartFillTiled(src, sink, 130, 130, opt, nullptr, &tr, nullptr);
+            const std::vector<int8_t> lab0_snap = tr.deferredLab0;
+            if (tr.hasDeferred) sf::fill::smart::finishDeferredTrace(tr);
+            const auto ba = analyze_smart_fill_bottlenecks(
+                tr, 0, 0, {}, true, 0, 64, 20, 130, 130,
+                lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size());
+            bool ok = (m1[10u * W + 10u] >= 200u) && (ba.leak_pins.size() == 1u) &&
+                      std::fabs(ba.leak_pins[0].center_x() - 208.5) <= 5.0;
+            if (ok) {
+                // Verify damming ONLY that 1 wide leak lets Close Gap = 20 seal the untouched 8px left gap too!
+                SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = ba.leak_pins[0].dam_cells;
+                src.overrides().rebuild_from_ops({ op }, 0, 0);
+                sf::fill::smart::SmartFillTrace tr2{};
+                std::vector<uint8_t> m2(size_t(W) * H, 0u);
+                TestMaskSink sink2{}; sink2.w = W; sink2.h = H; sink2.out = &m2;
+                (void)sf::fill::smart::runSmartFillTiled(src, sink2, 130, 130, opt, nullptr, &tr2, nullptr);
+                ok = (m2[130u * W + 130u] >= 200u) && (m2[10u * W + 10u] == 0u);
+            }
+            if (!ok) {
+                std::printf("  [FAIL] Issue #5 7f (Close Gap=20 ignores closed 8px gap, marks only 26px leak) failed (pins=%zu)!\n",
+                            ba.leak_pins.size());
+                ++fails;
+            }
+        }
+
+        // 7g. Large 80px gap on a 560x440 shape detected & sealed at default max_gap_px=120!
+        {
+            const int32_t W = 560, H = 440;
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            draw_rect_wall(rgba, W, H, 80, 60, 380, 360, 4);
+            erase_box(rgba, W, H, 376, 170, 382, 249); // 80px wide gap at right wall (378, 210)
+            sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1, m2;
+            run_tiled_roi(W, H, 0, 0, rgba, 230, 210, 0, {}, tr, m1);
+            const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, true, 0, 64, 0, 230, 210, nullptr, 0, 120);
+            bool ok = (m1[10u * W + 10u] >= 200u) && (ba.leak_pins.size() == 1u) &&
+                      std::fabs(ba.leak_pins[0].center_x() - 378.5) <= 6.0 &&
+                      std::fabs(ba.leak_pins[0].center_y() - 210.0) <= 8.0 &&
+                      ba.leak_pins[0].width_px >= 74 && ba.leak_pins[0].width_px <= 88;
+            if (ok) {
+                SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = ba.leak_pins[0].dam_cells;
+                sf::fill::smart::SmartFillTrace tr2{};
+                run_tiled_roi(W, H, 0, 0, rgba, 230, 210, 0, { op }, tr2, m2);
+                ok = (m2[210u * W + 230u] >= 200u) && (m2[10u * W + 10u] == 0u);
+            }
+            if (!ok) {
+                std::printf("  [FAIL] Issue #5 7g (large 80px gap @ default 120px) failed (pins=%zu)!\n", ba.leak_pins.size());
+                ++fails;
+            }
+        }
+
+        // 7h. Huge 180px gap controlled by smart_fill_max_gap_px: ignored @ 64px, detected & sealed @ 256px!
+        {
+            TurboConfigExt def_ext{};
+            bool ok = (def_ext.smart_fill_max_gap_px == 120u);
+            const int32_t W = 720, H = 560;
+            std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+            draw_rect_wall(rgba, W, H, 60, 60, 480, 480, 4);
+            erase_box(rgba, W, H, 476, 180, 482, 359); // 180px wide gap at right wall (478, 270)
+            sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1, m2;
+            run_tiled_roi(W, H, 0, 0, rgba, 270, 270, 0, {}, tr, m1);
+            const auto ba_small = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, true, 0, 64, 0, 270, 270, nullptr, 0, 64);
+            const auto ba_large = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, true, 0, 64, 0, 270, 270, nullptr, 0, 256);
+            ok = ok && (m1[10u * W + 10u] >= 200u) && ba_small.leak_pins.empty() && (ba_large.leak_pins.size() == 1u) &&
+                 std::fabs(ba_large.leak_pins[0].center_x() - 478.5) <= 8.0 &&
+                 std::fabs(ba_large.leak_pins[0].center_y() - 270.0) <= 12.0 &&
+                 ba_large.leak_pins[0].disc_cells.size() < 4000u; // straight wide fallback dam, not giant round blob!
+            if (ok) {
+                SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = ba_large.leak_pins[0].dam_cells;
+                sf::fill::smart::SmartFillTrace tr2{};
+                run_tiled_roi(W, H, 0, 0, rgba, 270, 270, 0, { op }, tr2, m2);
+                ok = (m2[270u * W + 270u] >= 200u) && (m2[10u * W + 10u] == 0u);
+            }
+            if (!ok) {
+                std::printf("  [FAIL] Issue #5 7h (180px gap setting 64 vs 256) failed (small=%zu large=%zu)!\n",
+                            ba_small.leak_pins.size(), ba_large.leak_pins.size());
+                ++fails;
+            }
+        }
+    }
+
     if (fails == 0) {
         std::printf("  [PASS] Smart Fill v6 + Retro-Active Unfill + Sharp Acute Angles + Pinch Let-Through (ALL OK)\n");
     }
