@@ -35,6 +35,7 @@
 #include "stylus_input_turbo.hpp"
 #include "hot_reload.hpp"
 #include "swap_memory_turbo.hpp"
+#include "layer_select_popup.hpp"
 #include <cmath>
 
 #include <chrono>
@@ -4794,7 +4795,7 @@ static int run_symbol_table_tests() {
         CspSymbolTable emb;
         const char* sha521 = "7bc7853a7d059cf523db43dafbf533db8b2c8904f79eec1a4096093a3552dab7";
         const bool ok_emb = emb.load_embedded_map_for_test(sha521) &&
-                            emb.hook_count() == 140 &&
+                            emb.hook_count() == 141 &&
                             emb.helper_count() >= 153 &&
                             emb.struct_count() >= 19 &&
                             emb.helper_rva("PWView::ConvertToWindow") == 0x19F5010ULL;
@@ -4806,7 +4807,7 @@ static int run_symbol_table_tests() {
                         ok_emb ? 1 : 0, emb.hook_count(), emb.helper_count(), emb.struct_count(), bad_rejected ? 1 : 0);
             ++fails;
         } else {
-            std::printf("  [PASS] CspSymbolTable embedded symbol map (140 hooks, %zu helpers, %zu structs, SHA mismatch rejected)\n",
+            std::printf("  [PASS] CspSymbolTable embedded symbol map (141 hooks, %zu helpers, %zu structs, SHA mismatch rejected)\n",
                         emb.helper_count(), emb.struct_count());
         }
     }
@@ -10409,6 +10410,33 @@ static int run_swap_memory_and_coalesce_tests() {
             std::printf("  [FAIL] Fallback mem_limit=0 budget mismatch!\n");
             ++fails;
         }
+
+        // 1f. Slab-aware steady state (live CSP #g20: SlabMgr_A+B = 2,840 MB filling up to mem_limit):
+        // VirtualTileSlabPool stays paused, while CompositeTileCache gets 1/3 of poolable RAM (~950 MB)
+        // to hold ~350+ unique LZ4 frames while still leaving ~1.9 GB for CSP's SlabMgr!
+        const auto b_slab_ok = compute_memory_budgets(
+            9649ULL * kMB, 9613ULL * kMB, 0ULL, 0ULL, 2048u, 384u, 2840ULL * kMB);
+        if (!b_slab_ok.under_pressure || !b_slab_ok.pause_slab_pool || b_slab_ok.pause_comp_cache ||
+            b_slab_ok.eff_comp_cache_bytes < 768ULL * kMB || b_slab_ok.eff_comp_cache_bytes > 1280ULL * kMB ||
+            b_slab_ok.eff_slab_pool_bytes != 0ULL) {
+            std::printf("  [FAIL] Slab-aware healthy budget mismatch: press=%d ps=%d pc=%d comp=%llu slab=%llu\n",
+                        int(b_slab_ok.under_pressure), int(b_slab_ok.pause_slab_pool), int(b_slab_ok.pause_comp_cache),
+                        static_cast<unsigned long long>(b_slab_ok.eff_comp_cache_bytes),
+                        static_cast<unsigned long long>(b_slab_ok.eff_slab_pool_bytes));
+            ++fails;
+        }
+
+        // 1g. Genuine SlabMgr starvation (67.5 MB slab, 10.16 GB priv > 9.65 GB limit) MUST still pause CompositeTileCache!
+        const auto b_slab_starved = compute_memory_budgets(
+            9649ULL * kMB, 10159ULL * kMB, 0ULL, 0ULL, 2048u, 384u, 68ULL * kMB);
+        if (!b_slab_starved.under_pressure || !b_slab_starved.pause_slab_pool || !b_slab_starved.pause_comp_cache ||
+            b_slab_starved.eff_comp_cache_bytes != 0ULL || b_slab_starved.eff_slab_pool_bytes != 0ULL) {
+            std::printf("  [FAIL] Slab-starved budget mismatch: press=%d ps=%d pc=%d comp=%llu slab=%llu\n",
+                        int(b_slab_starved.under_pressure), int(b_slab_starved.pause_slab_pool), int(b_slab_starved.pause_comp_cache),
+                        static_cast<unsigned long long>(b_slab_starved.eff_comp_cache_bytes),
+                        static_cast<unsigned long long>(b_slab_starved.eff_slab_pool_bytes));
+            ++fails;
+        }
     }
 
     // 2. ShardedCompositeLRU::trim_to_bytes and early 64 MB LZ4 compression trigger
@@ -10451,10 +10479,11 @@ static int run_swap_memory_and_coalesce_tests() {
             ++fails;
         }
 
-        // Verify should_compress_shard triggers at 1 MB/shard (64 MB total) even with 2048 MB budget
+        // Verify should_compress_shard triggers on force_compress even when empty, and at 256 KB/shard normally
         CompositeKey128 k0{ 0ULL, 0ULL };
-        if (lru.should_compress_shard(k0)) {
-            std::printf("  [FAIL] Empty shard unexpectedly triggered should_compress_shard!\n");
+        if (lru.should_compress_shard(k0, false) || !lru.should_compress_shard(k0, true)) {
+            std::printf("  [FAIL] Empty shard should_compress_shard mismatch (normal=%d force=%d)!\n",
+                        int(lru.should_compress_shard(k0, false)), int(lru.should_compress_shard(k0, true)));
             ++fails;
         }
         for (uint64_t j = 0; j < 17; ++j) {
@@ -10666,8 +10695,460 @@ static int run_swap_memory_and_coalesce_tests() {
         }
     }
 
+    // 5. Per-Tile Outside-Composite Write-Gen Hashing (localized invalidation + 0% keyframed/SWP_0 drift)
+    {
+        // Build a synthetic 2x2 (512x512) PWOffscreen with four 0x48-byte TileEntry records
+        alignas(16) uint8_t off[0x120]{};
+        alignas(16) uint8_t te[4 * 0x48]{};
+        *reinterpret_cast<int32_t*>(off + 0x60) = 512; // ow
+        *reinterpret_cast<int32_t*>(off + 0x64) = 512; // oh
+        *reinterpret_cast<int32_t*>(off + 0x90) = 2;   // tiles_x
+        *reinterpret_cast<int32_t*>(off + 0xC8) = 8;   // w_sh (256px)
+        *reinterpret_cast<int32_t*>(off + 0xCC) = 8;   // h_sh (256px)
+        *reinterpret_cast<int32_t*>(off + 0xD8) = 0;   // def_fill
+        *reinterpret_cast<const uint8_t**>(off + 0x100) = te;
+        *reinterpret_cast<const uint8_t**>(off + 0x108) = te + sizeof(te);
+
+        uint8_t dummy_blocks[8]{};
+        for (int i = 0; i < 4; ++i) {
+            *reinterpret_cast<uint32_t*>(te + i * 0x48 + 0x30) = static_cast<uint32_t>(10 + i);
+            *reinterpret_cast<void**>(te + i * 0x48 + 0x38)    = &dummy_blocks[i];
+        }
+
+        const int32_t rects[4][4] = {
+            {   0,   0, 256, 256 },
+            { 256,   0, 512, 256 },
+            {   0, 256, 256, 512 },
+            { 256, 256, 512, 512 }
+        };
+        auto hash_quad = [&](int q) -> CompositeKey128 {
+            DualHasher128 h;
+            CompositeKeySubHashes sub{};
+            const bool ok = CompositeTileCache::hash_offscreen_tiles_rev(h, off, rects[q], false, sub);
+            if (!ok) { ++fails; return CompositeKey128{ 0ULL, 0ULL }; }
+            return h.finish();
+        };
+
+        CompositeKey128 before[4]{};
+        for (int q = 0; q < 4; ++q) before[q] = hash_quad(q);
+
+        // Simulate CSP keyframed-folder AddDirtyRect/Invalidate churning [te+0x30] AND SWP_0 reallocating
+        // tb_ptr on untouched tiles 0,1,2, while ONLY tile (1,1) receives an outside-composite brush write!
+        for (int i = 0; i < 4; ++i) {
+            *reinterpret_cast<uint32_t*>(te + i * 0x48 + 0x30) += 5576u;
+        }
+        for (int i = 0; i < 3; ++i) {
+            *reinterpret_cast<void**>(te + i * 0x48 + 0x38) = &dummy_blocks[4 + i]; // non-null ptr changed by swap
+        }
+        bump_tile_write_gen(te + 3 * 0x48);
+
+        CompositeKey128 after_edit[4]{};
+        for (int q = 0; q < 4; ++q) after_edit[q] = hash_quad(q);
+
+        const bool untouched_stable =
+            (after_edit[0] == before[0]) &&
+            (after_edit[1] == before[1]) &&
+            (after_edit[2] == before[2]);
+        const bool edited_changed = !(after_edit[3] == before[3]);
+
+        // Also simulate clearing tile (1,1) completely (tb_ptr -> nullptr)
+        *reinterpret_cast<void**>(te + 3 * 0x48 + 0x38) = nullptr;
+        const CompositeKey128 after_clear_3 = hash_quad(3);
+        const CompositeKey128 after_clear_0 = hash_quad(0);
+        const bool clear_ok = !(after_clear_3 == after_edit[3]) && (after_clear_0 == before[0]);
+
+        if (!untouched_stable || !edited_changed || !clear_ok) {
+            std::printf("  [FAIL] Per-tile write-gen hash failed (stable=%d changed=%d clear=%d)!\n",
+                        int(untouched_stable), int(edited_changed), int(clear_ok));
+            ++fails;
+        }
+    }
+
+    // 6. Scan-Resistant 2-Tier SLRU prevents Belady 0% thrashing on long Render Pre-Cache scans
+    {
+        ShardedCompositeLRU slru;
+        slru.set_budget_mb(64u); // 1 MB per shard -> holds ~15 x 64 KB tiles in shard 0
+        // Scan 24 unique 64 KB tiles into shard 0 (1.5x shard capacity -> pure LRU gets 0/24 hits on pass 2!)
+        for (uint64_t i = 0; i < 24; ++i) {
+            CompositeKey128 ki{ i << 8, 0ULL }; // shard 0
+            CachedCompositeTile t{};
+            t.rgb.assign(65536u, static_cast<uint8_t>(i));
+            slru.put(ki, std::move(t));
+        }
+        int pass2_hits = 0;
+        for (uint64_t i = 0; i < 24; ++i) {
+            CompositeKey128 ki{ i << 8, 0ULL };
+            const bool hit = slru.with_cached(ki, [&](const CachedCompositeTile&) { return true; });
+            if (hit) ++pass2_hits;
+        }
+        // Protected 85% holds ~13 of the first 24 tiles + probation holds the tail -> >= 12/24 hits (vs 0/24 for LRU!)
+        if (pass2_hits < 12) {
+            std::printf("  [FAIL] SLRU scan-resistance expected >=12/24 hits on 1.5x overflow pass, got %d/24!\n", pass2_hits);
+            ++fails;
+        }
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Memory-Pressure Budget + LRU Trim + Coalesced SWP_0 Slab I/O (80->1 syscalls, ALL BIT-EXACT)\n");
+        std::printf("  [PASS] Memory-Pressure Budget + SLRU + Per-Tile WriteGen + Coalesced SWP_0 I/O (ALL BIT-EXACT)\n");
+    }
+    return fails;
+}
+
+static int run_layer_select_popup_tests() {
+    using namespace csp_turbo::layer_popup_util;
+    int fails = 0;
+
+    // 1. Breadcrumb formatting & smart left-elision
+    {
+        if (!format_layer_breadcrumb({}).empty()) {
+            std::printf("  [FAIL] empty ancestors should produce empty breadcrumb\n");
+            ++fails;
+        }
+        const std::wstring b1 = format_layer_breadcrumb({ L"LO", L"RG", L"A" });
+        if (b1 != L"LO / RG / A") {
+            std::printf("  [FAIL] expected 'LO / RG / A', got '%ls'\n", b1.c_str());
+            ++fails;
+        }
+        const std::wstring b2 = format_layer_breadcrumb({ L"", L"BG", L"", L"Sky" });
+        if (b2 != L"BG / Sky") {
+            std::printf("  [FAIL] empty segments not skipped: '%ls'\n", b2.c_str());
+            ++fails;
+        }
+        const std::wstring b3 = format_layer_breadcrumb({ L"Scene_01", L"Character_Main", L"LineArt", L"Face", L"Eyes" }, 24u, 4u);
+        if (b3 != L"\u2026 / Face / Eyes") {
+            std::printf("  [FAIL] deep elision mismatch: '%ls'\n", b3.c_str());
+            ++fails;
+        }
+        const std::wstring b4 = format_layer_breadcrumb({ L"A", L"B", L"C", L"D" }, 64u, 2u);
+        if (b4 != L"\u2026 / C / D") {
+            std::printf("  [FAIL] max_segments elision mismatch: '%ls'\n", b4.c_str());
+            ++fails;
+        }
+        const std::wstring b5 = format_layer_breadcrumb({ L"VeryLongFolderNameExceedingLimit" }, 14u, 4u);
+        if (b5.size() > 14u || b5.empty() || b5.back() != L'\u2026') {
+            std::printf("  [FAIL] long single parent truncation failed: '%ls'\n", b5.c_str());
+            ++fails;
+        }
+        if (truncate_layer_name(L"Short", 12u) != L"Short" ||
+            truncate_layer_name(L"0123456789ABCDEF", 10u) != L"012345678\u2026") {
+            std::printf("  [FAIL] truncate_layer_name mismatch\n");
+            ++fails;
+        }
+    }
+
+    // 2. Layer kind labels, blend mode labels, and metadata line formatting
+    {
+        if (std::wcscmp(popup_layer_kind_label(CspLayerKind::Raster), L"Raster") != 0 ||
+            std::wcscmp(popup_layer_kind_label(CspLayerKind::Vector), L"Vector") != 0 ||
+            std::wcscmp(popup_layer_kind_label(CspLayerKind::AnimationFolder), L"Anim Folder") != 0 ||
+            std::wcscmp(popup_layer_kind_label(CspLayerKind::Layer3D), L"3D") != 0 ||
+            std::wcscmp(popup_layer_kind_label(CspLayerKind::Paper), L"Paper") != 0 ||
+            std::wcscmp(popup_layer_kind_label(CspLayerKind::Correction), L"Correction") != 0) {
+            std::printf("  [FAIL] popup_layer_kind_label mismatch\n");
+            ++fails;
+        }
+        if (std::wcscmp(popup_blend_mode_label(0), L"Normal") != 0 ||
+            std::wcscmp(popup_blend_mode_label(2), L"Multiply") != 0 ||
+            std::wcscmp(popup_blend_mode_label(12), L"Add (Glow)") != 0 ||
+            std::wcscmp(popup_blend_mode_label(30), L"Through") != 0) {
+            std::printf("  [FAIL] popup_blend_mode_label mismatch\n");
+            ++fails;
+        }
+
+        LayerPopupInfo plain{};
+        plain.kind = CspLayerKind::Raster;
+        plain.opacity_pct = 100;
+        plain.blend_mode = 0;
+        if (format_layer_meta_line(plain) != L"Raster") {
+            std::printf("  [FAIL] plain raster meta mismatch: '%ls'\n", format_layer_meta_line(plain).c_str());
+            ++fails;
+        }
+
+        LayerPopupInfo rich{};
+        rich.kind = CspLayerKind::Raster;
+        rich.blend_mode = 2;
+        rich.opacity_pct = 65;
+        rich.visible = false;
+        rich.editing_mask = true;
+        rich.toggle_flags = kToggleHasMask | kToggleClipped | kToggleLockTransparent | kToggleReference;
+        const std::wstring rm = format_layer_meta_line(rich);
+        if (rm.find(L"Raster") == std::wstring::npos ||
+            rm.find(L"Multiply") == std::wstring::npos ||
+            rm.find(L"65%") == std::wstring::npos ||
+            rm.find(L"Hidden") == std::wstring::npos ||
+            rm.find(L"Editing Mask") == std::wstring::npos ||
+            rm.find(L"Clipped") == std::wstring::npos ||
+            rm.find(L"Lock \u03B1") == std::wstring::npos ||
+            rm.find(L"Ref") == std::wstring::npos) {
+            std::printf("  [FAIL] rich meta line missing fields: '%ls'\n", rm.c_str());
+            ++fails;
+        }
+    }
+
+    // 3. Layer panel visibility gate (every real CSP hidden state)
+    {
+        LayerPanelVisibilityState vis{};
+        vis.resolved_palette = true;
+        vis.tree_visible     = true;
+        vis.pw_window_shown  = true;
+        vis.hwnd_visible     = true;
+        vis.local_w          = 250;
+        vis.local_h          = 1214;
+        vis.clipped_w        = 250;
+        vis.clipped_h        = 1214;
+        vis.on_screen        = true;
+        if (!is_layer_panel_actually_visible(vis) || should_show_layer_popup(vis, true, true)) {
+            std::printf("  [FAIL] visible docked Layer panel should suppress popup\n");
+            ++fails;
+        }
+
+        auto closed = vis;
+        closed.tree_visible = false;
+        closed.pw_window_shown = false;
+        closed.hwnd_visible = false;
+        if (is_layer_panel_actually_visible(closed) || !should_show_layer_popup(closed, true, true)) {
+            std::printf("  [FAIL] closed Layer panel should trigger popup\n");
+            ++fails;
+        }
+
+        auto tabbed = vis;
+        tabbed.tree_visible = false;
+        if (is_layer_panel_actually_visible(tabbed) || !should_show_layer_popup(tabbed, true, true)) {
+            std::printf("  [FAIL] tabbed-behind Layer panel should trigger popup\n");
+            ++fails;
+        }
+
+        auto collapsed = vis;
+        collapsed.local_w = -31;
+        collapsed.clipped_w = 0;
+        if (is_layer_panel_actually_visible(collapsed) || !should_show_layer_popup(collapsed, true, true)) {
+            std::printf("  [FAIL] collapsed-strip Layer panel should trigger popup\n");
+            ++fails;
+        }
+
+        auto shaded = vis;
+        shaded.local_h = 0;
+        shaded.clipped_h = 0;
+        if (is_layer_panel_actually_visible(shaded) || !should_show_layer_popup(shaded, true, true)) {
+            std::printf("  [FAIL] shaded floating Layer panel should trigger popup\n");
+            ++fails;
+        }
+
+        auto offscreen = vis;
+        offscreen.on_screen = false;
+        if (is_layer_panel_actually_visible(offscreen) || !should_show_layer_popup(offscreen, true, true)) {
+            std::printf("  [FAIL] offscreen Layer panel should trigger popup\n");
+            ++fails;
+        }
+
+        if (should_show_layer_popup(closed, false, true) ||
+            should_show_layer_popup(closed, true, false)) {
+            std::printf("  [FAIL] disabled feature/live flag must suppress popup\n");
+            ++fails;
+        }
+        auto unres = closed;
+        unres.resolved_palette = false;
+        if (should_show_layer_popup(unres, true, true)) {
+            std::printf("  [FAIL] unresolved palette must suppress popup safely\n");
+            ++fails;
+        }
+    }
+
+    // 4. Deduplication state machine
+    {
+        LayerChangeDedupState ds{};
+        const int dummyA = 1, dummyB = 2;
+        const LayerUuidKey uA{ 0x1111ULL, 0x2222ULL };
+        const LayerUuidKey uB{ 0x3333ULL, 0x4444ULL };
+
+        if (eval_layer_change_dedup(ds, &dummyA, uA, false)) {
+            std::printf("  [FAIL] initial observation must not fire\n");
+            ++fails;
+        }
+        if (eval_layer_change_dedup(ds, &dummyA, uA, false)) {
+            std::printf("  [FAIL] duplicate same-layer callback must not fire\n");
+            ++fails;
+        }
+        if (!eval_layer_change_dedup(ds, &dummyB, uB, false) ||
+            eval_layer_change_dedup(ds, &dummyB, uB, false)) {
+            std::printf("  [FAIL] switch A->B dedup failed\n");
+            ++fails;
+        }
+        if (!eval_layer_change_dedup(ds, &dummyB, uB, true) ||
+            eval_layer_change_dedup(ds, &dummyB, uB, true)) {
+            std::printf("  [FAIL] editing_mask toggle dedup failed\n");
+            ++fails;
+        }
+    }
+
+    // 5. Fade alpha curve
+    {
+        if (compute_popup_alpha(0, 1200, 260) != 255u ||
+            compute_popup_alpha(1199, 1200, 260) != 255u ||
+            compute_popup_alpha(1200, 1200, 260) != 255u) {
+            std::printf("  [FAIL] hold phase alpha should be 255\n");
+            ++fails;
+        }
+        const uint8_t mid = compute_popup_alpha(1330, 1200, 260);
+        if (mid < 55u || mid > 75u) {
+            std::printf("  [FAIL] mid-fade alpha expected ~64, got %u\n", unsigned(mid));
+            ++fails;
+        }
+        if (compute_popup_alpha(1460, 1200, 260) != 0u ||
+            compute_popup_alpha(5000, 1200, 260) != 0u) {
+            std::printf("  [FAIL] post-fade alpha must be 0\n");
+            ++fails;
+        }
+    }
+
+    // 6. Placement & monitor clamping (including negative-coordinate left monitor & cursor dodge)
+    {
+        const RECT mon{ 0, 0, 1920, 1040 };
+        const RECT canvas{ 300, 80, 1700, 960 };
+        const POINT far_cur{ 900, 600 };
+        const RECT r_tc = compute_popup_rect(260, 68, canvas, true, far_cur, true, mon, LayerPopupAnchor::CanvasTopCenter);
+        if (r_tc.left != 870 || r_tc.top != 96 || (r_tc.right - r_tc.left) != 260 || (r_tc.bottom - r_tc.top) != 68) {
+            std::printf("  [FAIL] CanvasTopCenter rect mismatch: (%ld,%ld,%ld,%ld)\n", r_tc.left, r_tc.top, r_tc.right, r_tc.bottom);
+            ++fails;
+        }
+
+        const POINT hit_cur{ 1010, 110 };
+        const RECT r_dodge = compute_popup_rect(260, 68, canvas, true, hit_cur, true, mon, LayerPopupAnchor::CanvasTopCenter);
+        if (hit_cur.x >= r_dodge.left && hit_cur.x <= r_dodge.right) {
+            std::printf("  [FAIL] CanvasTopCenter failed to dodge cursor: (%ld..%ld) vs cur %ld\n",
+                        r_dodge.left, r_dodge.right, hit_cur.x);
+            ++fails;
+        }
+
+        const RECT neg_mon{ -1920, 0, 0, 1040 };
+        const POINT edge_cur{ -40, 20 };
+        const RECT r_neg = compute_popup_rect(300, 68, RECT{}, false, edge_cur, true, neg_mon, LayerPopupAnchor::NearCursor);
+        if (r_neg.left < neg_mon.left + 8 || r_neg.right > neg_mon.right - 8 ||
+            r_neg.top < neg_mon.top + 8 || r_neg.bottom > neg_mon.bottom - 8) {
+            std::printf("  [FAIL] negative monitor clamp failed: (%ld,%ld,%ld,%ld)\n",
+                        r_neg.left, r_neg.top, r_neg.right, r_neg.bottom);
+            ++fails;
+        }
+    }
+
+    // 7. Pure thumbnail downsampler
+    {
+        const int32_t sw = 128, sh = 64;
+        std::vector<uint8_t> rgb(static_cast<size_t>(sw) * sh * 4u, 0u);
+        std::vector<uint8_t> alp(static_cast<size_t>(sw) * sh, 0u);
+        int32_t tw = 0, th = 0;
+        std::vector<uint32_t> out;
+
+        if (downsample_planes_to_thumb(rgb.data(), sw * 4, 4, alp.data(), sw, 1, sw, sh, 34, tw, th, out)) {
+            std::printf("  [FAIL] blank layer should not produce a thumbnail\n");
+            ++fails;
+        }
+
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * sw + x) * 4u;
+                rgb[idx + 0] = 20;
+                rgb[idx + 1] = 40;
+                rgb[idx + 2] = 220;
+                rgb[idx + 3] = 255;
+                alp[static_cast<size_t>(y) * sw + x] = 255;
+            }
+        }
+        if (!downsample_planes_to_thumb(rgb.data(), sw * 4, 4, alp.data(), sw, 1, sw, sh, 34, tw, th, out) ||
+            tw != 34 || th != 17 || out.size() != 34u * 17u) {
+            std::printf("  [FAIL] aspect-preserving thumb failed (%dx%d)\n", tw, th);
+            ++fails;
+        } else {
+            const uint32_t tl = out[0];
+            const uint32_t br = out[out.size() - 1u];
+            const uint8_t tl_r = static_cast<uint8_t>((tl >> 16) & 0xFFu);
+            const uint8_t tl_a = static_cast<uint8_t>((tl >> 24) & 0xFFu);
+            const uint8_t br_a = static_cast<uint8_t>((br >> 24) & 0xFFu);
+            if (tl_r < 210u || tl_a != 255u || br_a != 0u) {
+                std::printf("  [FAIL] thumb pixel values wrong (tl=0x%08X br=0x%08X)\n", tl, br);
+                ++fails;
+            }
+        }
+    }
+
+    // 8. Offscreen DIB rendering smoke test across all layer kinds + live thumb + Paper swatch
+    {
+        LayerSelectPopup popup;
+        CspThemePalette dark_theme{};
+        dark_theme.is_dark = true;
+        CspThemePalette light_theme{};
+        light_theme.is_dark = false;
+        light_theme.bg = RGB(0xDC, 0xDC, 0xDC);
+        light_theme.text = RGB(0x22, 0x22, 0x22);
+
+        const CspLayerKind all_kinds[] = {
+            CspLayerKind::Raster, CspLayerKind::Vector, CspLayerKind::Layer3D,
+            CspLayerKind::Text, CspLayerKind::Folder, CspLayerKind::AnimationFolder,
+            CspLayerKind::FrameBorder, CspLayerKind::Camera2D, CspLayerKind::Correction,
+            CspLayerKind::Gradient, CspLayerKind::Paper, CspLayerKind::SolidFill,
+            CspLayerKind::SpeedLine, CspLayerKind::FileObject, CspLayerKind::ImageMaterial,
+            CspLayerKind::Selection, CspLayerKind::Audio, CspLayerKind::Unknown
+        };
+        for (CspLayerKind k : all_kinds) {
+            LayerPopupInfo info{};
+            info.name = L"Layer \u30EC\u30A4\u30E4\u30FC 1";
+            info.kind = k;
+            if (k == CspLayerKind::Paper) {
+                info.has_paper_rgb = true;
+                info.paper_rgb = RGB(250, 245, 232);
+            }
+            if (k == CspLayerKind::Raster) {
+                info.ancestors = { L"LO", L"RG", L"A" };
+                info.has_palette_col = true;
+                info.palette_color = RGB(255, 90, 90);
+                info.blend_mode = 2;
+                info.opacity_pct = 75;
+            }
+            int32_t w = 0, h = 0;
+            uint8_t ia = 0, ca = 255;
+            uint32_t acc_px = 0;
+            if (!popup.test_render_card_offscreen(info, (k == CspLayerKind::Paper ? light_theme : dark_theme),
+                                                  w, h, ia, ca, acc_px)) {
+                std::printf("  [FAIL] offscreen render failed for kind=%d\n", int(k));
+                ++fails;
+            } else {
+                const int32_t exp_h = (info.ancestors.empty() ? 48 : 58) + 10;
+                if (w < 196 + 10 || w > 364 + 10 || h != exp_h || ia != 255u || ca > 70u) {
+                    std::printf("  [FAIL] offscreen metrics bad for kind=%d: %dx%d ia=%u ca=%u\n",
+                                int(k), w, h, unsigned(ia), unsigned(ca));
+                    ++fails;
+                }
+                if (k == CspLayerKind::Raster) {
+                    const uint8_t ar = static_cast<uint8_t>((acc_px >> 16) & 0xFFu);
+                    const uint8_t ag = static_cast<uint8_t>((acc_px >> 8) & 0xFFu);
+                    const uint8_t ab = static_cast<uint8_t>(acc_px & 0xFFu);
+                    if (ar != 255u || ag != 90u || ab != 90u) {
+                        std::printf("  [FAIL] palette color accent mismatch: got (%u,%u,%u)\n", ar, ag, ab);
+                        ++fails;
+                    }
+                }
+            }
+        }
+
+        LayerPopupInfo thumb_info{};
+        thumb_info.name = L"Ink Lineart";
+        thumb_info.kind = CspLayerKind::Raster;
+        thumb_info.has_thumb = true;
+        thumb_info.thumb_w = 34;
+        thumb_info.thumb_h = 24;
+        thumb_info.thumb_bgra.assign(34u * 24u, 0xFF101010u);
+        int32_t w = 0, h = 0;
+        uint8_t ia = 0, ca = 255;
+        uint32_t acc = 0;
+        if (!popup.test_render_card_offscreen(thumb_info, dark_theme, w, h, ia, ca, acc) || ia != 255u) {
+            std::printf("  [FAIL] thumbnail offscreen render failed\n");
+            ++fails;
+        }
+        popup.shutdown(false);
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] LayerSelectPopup unit tests + offscreen DIB/SDF/thumb verification (ALL PASSED)\n");
     }
     return fails;
 }
@@ -10699,6 +11180,7 @@ int main(int argc, char** argv) {
     fails += run_smart_fill_retro_unfill_tests();
     fails += run_redo_recovery_undo_tree_tests();
     fails += run_swap_memory_and_coalesce_tests();
+    fails += run_layer_select_popup_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

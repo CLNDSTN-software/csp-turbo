@@ -52,6 +52,7 @@ namespace csp_turbo {
 struct MemPressureBudgets {
     uint64_t mem_limit_bytes       = 0;
     uint64_t priv_usage_bytes      = 0;
+    uint64_t csp_slab_bytes        = 0;
     uint64_t headroom_bytes        = 0;
     uint64_t avail_for_turbo_bytes = 0;
     uint64_t eff_comp_cache_bytes  = 0;
@@ -67,11 +68,13 @@ inline MemPressureBudgets compute_memory_budgets(
     uint64_t cur_comp_bytes,
     uint64_t cur_slab_bytes,
     uint32_t cfg_comp_mb,
-    uint32_t cfg_slab_mb
+    uint32_t cfg_slab_mb,
+    uint64_t csp_slab_bytes = 0ULL
 ) noexcept {
     MemPressureBudgets out{};
     out.mem_limit_bytes  = mem_limit_bytes;
     out.priv_usage_bytes = priv_usage_bytes;
+    out.csp_slab_bytes   = csp_slab_bytes;
 
     const uint64_t cfg_comp_bytes = static_cast<uint64_t>(cfg_comp_mb) * 1024ULL * 1024ULL;
     const uint64_t cfg_slab_bytes = static_cast<uint64_t>(cfg_slab_mb) * 1024ULL * 1024ULL;
@@ -98,33 +101,72 @@ inline MemPressureBudgets compute_memory_budgets(
     out.avail_for_turbo_bytes = (mem_limit_bytes > non_turbo_priv + reserve)
         ? (mem_limit_bytes - non_turbo_priv - reserve) : 0ULL;
 
-    constexpr uint64_t kMinTurboAvail = 128ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kMinSlabBytes  =  32ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kMinCompBytes  =  64ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kHardHeadroom  = 256ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinTurboAvail      = 128ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinSlabBytes       =  32ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinCompBytes       =  64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kHardHeadroom       = 256ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kHealthyCspSlabMin  =  384ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kRichCspSlabMin     =  512ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kTightCompFloor     =  128ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kModestCompCap      =  256ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kRichCompCap        = 1280ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kOverLimitGrace     =  512ULL * 1024ULL * 1024ULL;
 
-    if (out.avail_for_turbo_bytes < kMinTurboAvail) {
-        out.under_pressure       = true;
-        out.pause_slab_pool      = true;
-        out.pause_comp_cache     = true;
-        out.eff_slab_pool_bytes  = 0ULL;
-        out.eff_comp_cache_bytes = 0ULL;
-        return out;
+    // VirtualTileSlabPool (E27) hoards freed OS slabs -> strictly gated on free headroom below mem_limit.
+    uint64_t slab_cap = 0ULL;
+    if (out.avail_for_turbo_bytes >= kMinTurboAvail) {
+        slab_cap = out.avail_for_turbo_bytes / 4ULL;
+        if (slab_cap > cfg_slab_bytes) slab_cap = cfg_slab_bytes;
+        if (slab_cap < kMinSlabBytes)  slab_cap = 0ULL;
     }
 
-    uint64_t slab_cap = out.avail_for_turbo_bytes / 4ULL;
-    if (slab_cap > cfg_slab_bytes) slab_cap = cfg_slab_bytes;
-    if (slab_cap < kMinSlabBytes)  slab_cap = 0ULL;
+    // CompositeTileCache (E15) stores LZ4-compressed composite tiles (~4-10x denser than raw CSP slabs).
+    // On large animations CSP's SlabMgr intentionally fills RAM up to mem_limit, so headroom is naturally
+    // small even when SlabMgr holds gigabytes of active slabs. Only pause CompositeTileCache when SlabMgr
+    // itself is genuinely starved (< 384 MB) or PrivateUsage is > 512 MB over mem_limit!
+    uint64_t comp_cap = 0ULL;
+    if (out.avail_for_turbo_bytes >= kMinTurboAvail) {
+        comp_cap = out.avail_for_turbo_bytes / 2ULL;
+        if (comp_cap > cfg_comp_bytes) comp_cap = cfg_comp_bytes;
+        if (comp_cap < kMinCompBytes)  comp_cap = 0ULL;
+    }
 
-    uint64_t comp_cap = out.avail_for_turbo_bytes / 2ULL;
-    if (comp_cap > cfg_comp_bytes) comp_cap = cfg_comp_bytes;
-    if (comp_cap < kMinCompBytes)  comp_cap = 0ULL;
+    const bool csp_slabs_healthy = (csp_slab_bytes >= kHealthyCspSlabMin);
+    const bool over_grace        = (priv_usage_bytes > mem_limit_bytes + kOverLimitGrace);
+    bool slab_aware_comp_ok = false;
+    if (csp_slabs_healthy && cfg_comp_bytes >= kMinCompBytes) {
+        const uint64_t pool_held     = turbo_held + csp_slab_bytes;
+        const uint64_t non_pool_priv = (priv_usage_bytes > pool_held)
+            ? (priv_usage_bytes - pool_held) : 0ULL;
+        const uint64_t poolable      = (mem_limit_bytes > non_pool_priv)
+            ? (mem_limit_bytes - non_pool_priv) : 0ULL;
+        uint64_t fair_comp = 0ULL;
+        if (over_grace) {
+            // Transient PrivateUsage spike while CSP slabs are still healthy (>= 384 MB):
+            // step down gently to 256 MB instead of wiping 8,000+ cached animation tiles to 0!
+            fair_comp = kModestCompCap;
+        } else if (csp_slab_bytes >= kRichCspSlabMin) {
+            // Plenty of live CSP slabs (e.g. 1.3-2.5 GB): give CompositeTileCache 1/3 of poolable RAM
+            // (up to 1.25 GB -> ~350-450+ unique LZ4 frames) while leaving 2/3 for SlabMgr!
+            fair_comp = poolable / 3ULL;
+            if (fair_comp < kTightCompFloor) fair_comp = kTightCompFloor;
+            if (fair_comp > kRichCompCap)    fair_comp = kRichCompCap;
+        } else {
+            fair_comp = poolable / 6ULL;
+            if (fair_comp > kModestCompCap)  fair_comp = kModestCompCap;
+        }
+        if (fair_comp > cfg_comp_bytes) fair_comp = cfg_comp_bytes;
+        if (fair_comp >= kMinCompBytes) {
+            if (fair_comp > comp_cap) comp_cap = fair_comp;
+            slab_aware_comp_ok = true;
+        }
+    }
 
     out.eff_slab_pool_bytes  = slab_cap;
     out.eff_comp_cache_bytes = comp_cap;
-    out.under_pressure       = (out.headroom_bytes < reserve);
+    out.under_pressure       = (out.headroom_bytes < reserve) || (out.avail_for_turbo_bytes < kMinTurboAvail);
     out.pause_slab_pool      = (slab_cap == 0ULL) || (out.headroom_bytes < kHardHeadroom);
-    out.pause_comp_cache     = (comp_cap == 0ULL) || (out.headroom_bytes < kHardHeadroom);
+    out.pause_comp_cache     = (comp_cap == 0ULL) || (!slab_aware_comp_ok && out.headroom_bytes < kHardHeadroom);
     return out;
 }
 
@@ -158,6 +200,9 @@ public:
     }
     uint64_t last_priv_usage() const noexcept {
         return last_priv_usage_.load(std::memory_order_relaxed);
+    }
+    uint64_t last_csp_slab_bytes() const noexcept {
+        return last_csp_slab_bytes_.load(std::memory_order_relaxed);
     }
     uint64_t last_eff_comp_bytes() const noexcept {
         return last_eff_comp_bytes_.load(std::memory_order_relaxed);
@@ -198,14 +243,31 @@ public:
             return false;
         }
 
-        const uint64_t mem_limit  = read_csp_mem_limit();
+        uint64_t csp_slab_bytes = 0ULL;
+        const uint64_t mem_limit  = read_csp_mem_state(csp_slab_bytes);
         const uint64_t priv_usage = read_process_private_usage();
         out_budgets = compute_memory_budgets(
-            mem_limit, priv_usage, cur_comp_bytes, cur_slab_bytes, cfg_comp_mb, cfg_slab_mb
+            mem_limit, priv_usage, cur_comp_bytes, cur_slab_bytes, cfg_comp_mb, cfg_slab_mb, csp_slab_bytes
         );
+
+        // Require 3 consecutive starved samples (>= 600 ms) before allowing a full cache wipe to 0,
+        // preventing transient 200 ms RenderPreCache allocation spikes from nuking 8,000+ cached tiles!
+        if (out_budgets.pause_comp_cache) {
+            const uint32_t streak = comp_starved_streak_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (streak < 3u && cur_comp_bytes > 0ULL && cfg_comp_mb >= 64u) {
+                out_budgets.pause_comp_cache = false;
+                const uint64_t floor_b = 128ULL * 1024ULL * 1024ULL;
+                if (out_budgets.eff_comp_cache_bytes < floor_b) {
+                    out_budgets.eff_comp_cache_bytes = floor_b;
+                }
+            }
+        } else {
+            comp_starved_streak_.store(0u, std::memory_order_relaxed);
+        }
 
         last_mem_limit_.store(out_budgets.mem_limit_bytes, std::memory_order_relaxed);
         last_priv_usage_.store(out_budgets.priv_usage_bytes, std::memory_order_relaxed);
+        last_csp_slab_bytes_.store(out_budgets.csp_slab_bytes, std::memory_order_relaxed);
         last_eff_comp_bytes_.store(out_budgets.eff_comp_cache_bytes, std::memory_order_relaxed);
         last_eff_slab_bytes_.store(out_budgets.eff_slab_pool_bytes, std::memory_order_relaxed);
         under_pressure_.store(out_budgets.under_pressure, std::memory_order_relaxed);
@@ -225,8 +287,10 @@ public:
     }
 
 private:
-    static uint64_t read_swap_mgr_limit_seh(const uint8_t* exe_base, uint64_t rva) noexcept {
+    static uint64_t read_swap_mgr_state_seh(const uint8_t* exe_base, uint64_t rva, uint64_t& out_csp_slab_bytes) noexcept {
+        out_csp_slab_bytes = 0ULL;
         if (!exe_base || rva == 0ULL) return 0ULL;
+        uint64_t limit = 0ULL;
         __try {
             const auto* sp_holder = *reinterpret_cast<const uint8_t* const*>(exe_base + rva);
             if (!sp_holder) return 0ULL;
@@ -236,25 +300,37 @@ private:
             if (coord) {
                 const uint64_t lim = *reinterpret_cast<const uint64_t*>(coord + 0x78u);
                 if (lim >= 512ULL * 1024ULL * 1024ULL && lim <= 2048ULL * 1024ULL * 1024ULL * 1024ULL) {
-                    return lim;
+                    limit = lim;
                 }
             }
+            uint64_t slabs = 0ULL;
             const auto* slab_a = *reinterpret_cast<const uint8_t* const*>(mgr + 0x28u);
             if (slab_a) {
-                const uint64_t lim = *reinterpret_cast<const uint64_t*>(slab_a + 0x58u);
-                if (lim >= 512ULL * 1024ULL * 1024ULL && lim <= 2048ULL * 1024ULL * 1024ULL * 1024ULL) {
-                    return lim;
+                if (limit == 0ULL) {
+                    const uint64_t lim = *reinterpret_cast<const uint64_t*>(slab_a + 0x58u);
+                    if (lim >= 512ULL * 1024ULL * 1024ULL && lim <= 2048ULL * 1024ULL * 1024ULL * 1024ULL) {
+                        limit = lim;
+                    }
                 }
+                const int64_t sa = *reinterpret_cast<const int64_t*>(slab_a + 0x48u);
+                if (sa > 0 && sa <= 512LL * 1024LL * 1024LL * 1024LL) slabs += static_cast<uint64_t>(sa);
             }
+            const auto* slab_b = *reinterpret_cast<const uint8_t* const*>(mgr + 0x38u);
+            if (slab_b) {
+                const int64_t sb = *reinterpret_cast<const int64_t*>(slab_b + 0x48u);
+                if (sb > 0 && sb <= 512LL * 1024LL * 1024LL * 1024LL) slabs += static_cast<uint64_t>(sb);
+            }
+            out_csp_slab_bytes = slabs;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return 0ULL;
+            return limit;
         }
-        return 0ULL;
+        return limit;
     }
 
-    uint64_t read_csp_mem_limit() const noexcept {
+    uint64_t read_csp_mem_state(uint64_t& out_csp_slab_bytes) const noexcept {
+        out_csp_slab_bytes = 0ULL;
         if (swap_mgr_global_rva_ != 0ULL && exe_base_) {
-            const uint64_t live = read_swap_mgr_limit_seh(exe_base_, swap_mgr_global_rva_);
+            const uint64_t live = read_swap_mgr_state_seh(exe_base_, swap_mgr_global_rva_, out_csp_slab_bytes);
             if (live >= 512ULL * 1024ULL * 1024ULL) return live;
         }
         MEMORYSTATUSEX ms{};
@@ -285,10 +361,12 @@ private:
     std::atomic<bool>     pause_comp_cache_{false};
     std::atomic<uint64_t> last_mem_limit_{0};
     std::atomic<uint64_t> last_priv_usage_{0};
+    std::atomic<uint64_t> last_csp_slab_bytes_{0};
     std::atomic<uint64_t> last_eff_comp_bytes_{0};
     std::atomic<uint64_t> last_eff_slab_bytes_{0};
     std::atomic<uint64_t> slab_drains_{0};
     std::atomic<uint64_t> comp_trims_{0};
+    std::atomic<uint32_t> comp_starved_streak_{0};
 };
 
 // ============================================================================

@@ -1495,6 +1495,10 @@ private:
         kWDdRedoMaxChildren,
         kWDdRedoMaxBranches,
         kWLblRedoStatus,
+        // v3.8.3 Layer Preview Popup (appended strictly at end — zero ABI impact)
+        kWSecLayerPopup,
+        kWChkExpLayerSelectPopup,
+        kWDdLayerPopupPos,
     };
 
     enum EditId : int {
@@ -1535,7 +1539,12 @@ private:
     }
 
     static constexpr bool is_section_header(WidgetId id) noexcept {
-        return id >= kWSecSmartFill && id <= kWSecGenDev;
+        return (id >= kWSecSmartFill && id <= kWSecGenDev) || id == kWSecLayerPopup;
+    }
+
+    static constexpr uint32_t section_mask_bit(WidgetId sec_id) noexcept {
+        if (sec_id == kWSecLayerPopup) return 1u << 13u;
+        return 1u << static_cast<uint32_t>(sec_id - kWSecSmartFill);
     }
 
     static constexpr bool is_more_toggle(WidgetId id) noexcept {
@@ -1544,7 +1553,7 @@ private:
 
     bool is_section_open(WidgetId sec_id) const noexcept {
         if (!is_section_header(sec_id)) return true;
-        const uint32_t bit = 1u << static_cast<uint32_t>(sec_id - kWSecSmartFill);
+        const uint32_t bit = section_mask_bit(sec_id);
         return (live_ext().panel_open_sections_mask & bit) != 0u;
     }
 
@@ -2244,6 +2253,17 @@ private:
                 }
                 end_section(g0);
             }
+
+            // 6. Layer Preview Popup (experimental)
+            if (begin_section(kWSecLayerPopup, L"Layer Preview Popup", true, kWChkExpLayerSelectPopup, 0, 0, g0)) {
+                add_help(L"Briefly shows the selected layer's name, folder path, blend mode, and thumbnail when CSP's Layer panel is hidden.", ix, y, iw, 0, 6);
+                if (ext.exp_layer_select_popup) {
+                    add_dd_row(L"Position", kWDdLayerPopupPos, ix, iw);
+                } else {
+                    add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
+                }
+                end_section(g0);
+            }
         }
         // ====================================================================
         // TAB 1: PERFORMANCE
@@ -2542,6 +2562,7 @@ private:
             case kWChkTlFolderClick:   return live_ext().feature_timeline_folder_click;
             case kWChkExpTlLayerSelParity: return live_ext().exp_timeline_layer_sel_parity;
             case kWChkExpSmartFillRetroUnfill: return live_ext().exp_smart_fill_retro_unfill;
+            case kWChkExpLayerSelectPopup:     return live_ext().exp_layer_select_popup;
             case kWChkFastViewMerged: {
                 const auto& e = live_ext();
                 return cfg_.accel_screen_blit_mt || cfg_.accel_viewport_nearest ||
@@ -2716,6 +2737,7 @@ private:
             case kWChkTlFolderClick:   if (auto* e = live_ext_mut()) e->feature_timeline_folder_click = !e->feature_timeline_folder_click; break;
             case kWChkExpTlLayerSelParity: if (auto* e = live_ext_mut()) e->exp_timeline_layer_sel_parity = !e->exp_timeline_layer_sel_parity; break;
             case kWChkExpSmartFillRetroUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_retro_unfill = !e->exp_smart_fill_retro_unfill; break;
+            case kWChkExpLayerSelectPopup:     if (auto* e = live_ext_mut()) e->exp_layer_select_popup = !e->exp_layer_select_popup; break;
             case kWChkFastViewMerged: {
                 const bool nv = !get_checkbox_value(kWChkFastViewMerged);
                 cfg_.accel_screen_blit_mt     = nv;
@@ -2976,6 +2998,15 @@ private:
                 }
                 return items;
             }
+            case kWDdLayerPopupPos:
+                out_sel = static_cast<int>(std::min<uint32_t>(live_ext().layer_select_popup_pos, 4u));
+                return {
+                    L"Top center of canvas",
+                    L"Top left of canvas",
+                    L"Top right of canvas",
+                    L"Bottom left of canvas",
+                    L"Near cursor"
+                };
             case kWDdPlayLmbAction:
                 out_sel = static_cast<int>(std::min<uint32_t>(live_ext().playback_lmb_action, 4u));
                 return {
@@ -3116,6 +3147,7 @@ private:
                 }
                 break;
             }
+            case kWDdLayerPopupPos:if (auto* e = live_ext_mut()) { e->layer_select_popup_pos  = static_cast<uint32_t>(std::min(idx, 4)); cfg_changed = true; } break;
             case kWDdPlayLmbAction:if (auto* e = live_ext_mut()) { e->playback_lmb_action      = static_cast<uint32_t>(std::min(idx, 4)); cfg_changed = true; } break;
             case kWDdPlayRmbAction:if (auto* e = live_ext_mut()) { e->playback_rmb_action      = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; } break;
             case kWDdPlayDeadzone: if (auto* e = live_ext_mut()) { e->playback_click_deadzone_px = (idx == 0) ? 5u : (idx == 1) ? 8u : 12u; cfg_changed = true; } break;
@@ -3586,7 +3618,8 @@ private:
                             SelectObject(mdc, ui_font_);
                             right_limit = std::min<int>(right_limit, static_cast<int>(crc.left) - 6);
                         } else if (wg.id == kWSecSmartFill || wg.id == kWSecUndoTree ||
-                                   wg.id == kWSecActionsPlus || wg.id == kWSecBackup) {
+                                   wg.id == kWSecActionsPlus || wg.id == kWSecBackup ||
+                                   wg.id == kWSecLayerPopup) {
                             right_limit = r.right - 26;
                         }
 
@@ -4098,7 +4131,7 @@ private:
                     }
                 } else if (wg->kind == WKind::Button) {
                     if (is_section_header(wg->id)) {
-                        const uint32_t bit = 1u << static_cast<uint32_t>(wg->id - kWSecSmartFill);
+                        const uint32_t bit = section_mask_bit(wg->id);
                         if (auto* e = self->live_ext_mut()) {
                             e->panel_open_sections_mask ^= bit;
                             self->commit_live(false);

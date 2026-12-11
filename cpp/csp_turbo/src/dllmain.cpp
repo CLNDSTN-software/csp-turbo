@@ -37,6 +37,7 @@
 #include "d3d11_flip_presenter.hpp"
 #include "guide_layer_cache.hpp"
 #include "stylus_input_turbo.hpp"
+#include "layer_select_popup.hpp"
 #include "autobench_harness.hpp"
 #include "version_and_trace.hpp"
 #include "hot_reload.hpp"
@@ -688,6 +689,13 @@ static constexpr uint8_t  kPrologueTileSlabSwapOut[15] = {
     0x48, 0x89, 0x6C, 0x24, 0x10,             // mov [rsp+10h], rbp
     0x48, 0x89, 0x74, 0x24, 0x18              // mov [rsp+18h], rsi
 };
+// v3.7.46 Engine 82: Playback Pre-Cache Frame Hook (CanvasView::RenderPreCacheFrame @ 0x2AE5D80)
+static constexpr uint64_t kRvaRenderPreCacheFrame = 0x2AE5D80ULL;
+static constexpr uint8_t  kPrologueRenderPreCacheFrame[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10,             // mov [rsp+10h], rbx
+    0x48, 0x89, 0x74, 0x24, 0x20,             // mov [rsp+20h], rsi
+    0x48, 0x89, 0x4C, 0x24, 0x08              // mov [rsp+08h], rcx
+};
 // v3.7.47 Engine 49v2: Universal WM_PAINT partial-row slab-zero guard (PWOffscreen::LockTile @ 0x3455C90)
 static constexpr uint64_t kRvaPWOffLockTile = 0x3455C90ULL;
 static constexpr uint8_t  kProloguePWOffLockTile[15] = {
@@ -1075,6 +1083,7 @@ static InlineHookX64       g_3d_resize_fbo_simple_hook;
 static InlineHookX64       g_tile_slab_lock_slot_hook;
 static InlineHookX64       g_tile_slab_swap_in_hook;
 static InlineHookX64       g_tile_slab_swap_out_hook;
+static InlineHookX64       g_render_precache_frame_hook;
 static InlineHookX64       g_pwoff_lock_tile_hook;
 static InlineHookX64       g_tl_track_eff_color_hook;
 static InlineHookX64       g_tl_find_track_hook;
@@ -1101,6 +1110,7 @@ static InlineHookX64        g_tl_layout_draw_hook;
 static TimelineRulerDrawFn  g_orig_tl_ruler_draw        = nullptr;
 static TimelineLayoutDrawFn g_orig_tl_layout_draw       = nullptr;
 static TimelineTempLoopEngine g_temp_loop;
+static LayerSelectPopup       g_layer_select_popup;
 static InlineHookX64             g_tl_set_track_open_hook;
 static TimelineSetTrackOpenImplFn g_orig_tl_set_track_open = nullptr;
 static TimelineFolderClickEngine g_tl_folder_click;
@@ -2585,6 +2595,15 @@ static TileSlabSwapIoFn          g_orig_tile_slab_swap_in     = nullptr;
 static TileSlabSwapIoFn          g_orig_tile_slab_swap_out    = nullptr;
 static CspMemPressureMonitor     g_mem_pressure;
 static CoalescedSwapIoEngine     g_swap_io_coalesce;
+using RenderPreCacheFrameFn    = void(__fastcall*)(void* sp_canvas_view, double frame);
+static RenderPreCacheFrameFn     g_orig_render_precache_frame = nullptr;
+static std::atomic<int32_t>      g_in_playback_prerender{0};
+static std::atomic<uint64_t>     g_prerender_frames{0};
+static std::atomic<uint64_t>     g_prerender_tile_hits{0};
+static std::atomic<uint64_t>     g_prerender_tile_misses{0};
+static std::atomic<uint64_t>     g_undo_pure_raster_edits{0};
+static std::atomic<uint64_t>     g_undo_full_epoch_bumps{0};
+static thread_local int32_t      t_in_raster_commit_depth = 0;
 
 static void enforce_mem_pressure(bool force = false) noexcept {
     if (!g_live_enabled.load(std::memory_order_relaxed)) return;
@@ -2620,6 +2639,21 @@ static void enforce_mem_pressure(bool force = false) noexcept {
         const uint64_t ev = g_comp_cache.trim_to_bytes(target);
         if (ev > 0ULL) {
             g_mem_pressure.note_comp_trim();
+            static std::atomic<int> s_trim_logs{0};
+            if (s_trim_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                FILE* df = nullptr;
+                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                    std::fprintf(df, "[MEM-TRIM] ev=%llu cur=%.1f->target=%.1fMB priv=%.1f limit=%.1f slab=%.1f pause=%d\n",
+                        static_cast<unsigned long long>(ev),
+                        static_cast<double>(cur_comp) / (1024.0 * 1024.0),
+                        static_cast<double>(target) / (1024.0 * 1024.0),
+                        static_cast<double>(b.priv_usage_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(b.mem_limit_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(b.csp_slab_bytes) / (1024.0 * 1024.0),
+                        b.pause_comp_cache ? 1 : 0);
+                    std::fclose(df);
+                }
+            }
             if (g_cfg.enable_stats) {
                 g_stats.comp_cache_evictions.fetch_add(ev, std::memory_order_relaxed);
                 g_stats.comp_cache_bytes.store(g_comp_cache.bytes_used(), std::memory_order_relaxed);
@@ -4370,7 +4404,9 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
         auto invoke = reinterpret_cast<ParallelForInvokeFn>(vtbl[1]);
         void* payload = reinterpret_cast<uint8_t*>(boost_fn) + 8;
 
-        const bool playback_now = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
+        const bool playback_now =
+            (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) ||
+            (g_in_playback_prerender.load(std::memory_order_relaxed) > 0);
         // v3.7.33: NEVER force 2-4 tile brush dabs to single-threaded (eff_threads = 1u)!
         // Live telemetry proved 57.4% (1,800/3,134) of ParallelFor calls were throttled to 1 thread
         // during drawing — making 2-4 tile multi-layer brush dabs 2x-4x SLOWER than Stock CSP's ConcRT!
@@ -4401,6 +4437,20 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
 // Lock-Free Direct AVX2 Multi-Layer Tile Renderer (0x14250FF30)
 // ============================================================================
 static thread_local bool t_ren_b8_bc_zero = false;
+
+static void __fastcall detour_render_precache_frame(void* sp_canvas_view, double frame) {
+    struct ScopedPreRender {
+        ScopedPreRender() noexcept { g_in_playback_prerender.fetch_add(1, std::memory_order_acq_rel); }
+        ~ScopedPreRender() noexcept { g_in_playback_prerender.fetch_sub(1, std::memory_order_release); }
+    } guard;
+    g_prerender_frames.fetch_add(1, std::memory_order_relaxed);
+    if (std::isfinite(frame)) {
+        timeline_3d_state().set_playback_frame(frame);
+        timeline_3d_state().touch_frame_activity();
+    }
+    enforce_mem_pressure(false);
+    g_orig_render_precache_frame(sp_canvas_view, frame);
+}
 
 static void __fastcall detour_composite_stack(
     void*           renderer,
@@ -4437,19 +4487,29 @@ static void __fastcall detour_composite_stack(
     }
     if (g_live_enabled.load(std::memory_order_relaxed) &&
         (g_cfg.accel_composite_cache || g_cfg.accel_direct_renderer)) {
-        if (tls_composite_stack_depth() == 0) {
+        const bool is_root_comp = (tls_composite_stack_depth() == 0);
+        if (is_root_comp) {
             enforce_mem_pressure(false);
         }
-        const bool playback_active = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
+        const bool prerender_now = (g_in_playback_prerender.load(std::memory_order_relaxed) > 0);
+        const bool playback_active = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) || prerender_now;
         const bool allow_cache_store = !g_mem_pressure.pause_comp_cache();
+        const bool force_lz4 = g_mem_pressure.under_pressure();
+        bool tile_hit = false;
         g_comp_cache.run(
             g_orig_composite_stack,
             renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
             fill_bg, bg_color, arg10, arg11, arg12, arg13,
             g_cfg.accel_composite_cache, g_cfg.composite_cache_lz4, playback_active,
             g_cfg.composite_cache_3d_scrub, false /* panning folder cache removed v3.7.4 */, g_cfg.accel_direct_renderer,
-            g_stats, g_cfg.enable_stats, g_cfg_ext.exp_brush_draw_turbo, allow_cache_store
+            g_stats, g_cfg.enable_stats, g_cfg_ext.exp_brush_draw_turbo, allow_cache_store, force_lz4,
+            (prerender_now && is_root_comp) ? &tile_hit : nullptr,
+            prerender_now
         );
+        if (prerender_now && is_root_comp) {
+            if (tile_hit) g_prerender_tile_hits.fetch_add(1, std::memory_order_relaxed);
+            else          g_prerender_tile_misses.fetch_add(1, std::memory_order_relaxed);
+        }
         t_ren_b8_bc_zero = prev_b8_zero;
         --t_in_composite_or_3d;
         return;
@@ -4710,6 +4770,9 @@ static void __fastcall detour_screen_blit(
         if (is_large_canvas_blit) {
             g_canvas_last_blit_hwnd.store(reinterpret_cast<uintptr_t>(blit_hwnd), std::memory_order_relaxed);
             g_canvas_blit_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            if (dst_pt) {
+                g_layer_select_popup.note_canvas_viewport(blit_hwnd, dst_pt[0], dst_pt[1], size_wh[0], size_wh[1]);
+            }
         }
         g_playback_scrub.note_canvas_blit_hwnd(blit_hwnd, size_wh[0], size_wh[1], g_features_panel.panel_hwnd());
         g_redo_recovery.note_canvas_hwnd(blit_hwnd);
@@ -5668,7 +5731,16 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
 }
 
 static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev, void* a4) {
+    if (!g_comp_cache.has_active_layer_ancestors()) {
+        void* cur_layer_px = nullptr;
+        void* cur_layer_ctrl = nullptr;
+        if (get_active_layer_sp_seh(&cur_layer_px, &cur_layer_ctrl) && cur_layer_px) {
+            g_comp_cache.set_active_layer_ancestors(cur_layer_px);
+        }
+    }
+    ++t_in_raster_commit_depth;
     const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
+    --t_in_raster_commit_depth;
     timeline_3d_state().on_brush_mouse_up();
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     return ret;
@@ -6354,16 +6426,27 @@ static void __fastcall detour_canvas_set_cur_layer(
     g_tl_scroll_cache.bump_epoch();
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     if (canvas_model) g_last_canvas_model.store(canvas_model, std::memory_order_release);
-    if (layer_byval && layer_byval->ptr) {
-        g_comp_cache.set_active_layer_ancestors(layer_byval->ptr);
-        g_playback_scrub.on_current_layer_changed(layer_byval->ptr);
+    void* const sel_layer_ptr = (layer_byval && layer_byval->ptr) ? layer_byval->ptr : nullptr;
+    if (sel_layer_ptr) {
+        g_comp_cache.set_active_layer_ancestors(sel_layer_ptr);
+        g_playback_scrub.on_current_layer_changed(sel_layer_ptr);
         const DWORD utid = g_ui_tid.load(std::memory_order_relaxed);
         const bool live = g_live_enabled.load(std::memory_order_relaxed);
         const bool use_exp = live && g_cfg_ext.feature_expanded_actions;
         g_expanded_actions.on_layer_selected_event(layer_byval, utid, use_exp);
-        g_file_history.on_layer_tree_hint(layer_byval->ptr, utid);
+        g_file_history.on_layer_tree_hint(sel_layer_ptr, utid);
     }
     g_orig_canvas_setcur_layer(canvas_model, layer_byval, clear_others, skip_flag);
+    if (sel_layer_ptr) {
+        g_layer_select_popup.note_owner_hwnd(resolve_csp_owner_hwnd());
+        g_layer_select_popup.on_layer_selected(
+            sel_layer_ptr,
+            g_ui_tid.load(std::memory_order_relaxed),
+            g_cfg_ext.exp_layer_select_popup,
+            g_live_enabled.load(std::memory_order_relaxed),
+            static_cast<LayerPopupAnchor>(std::min<uint32_t>(g_cfg_ext.layer_select_popup_pos, 4u))
+        );
+    }
     if (clear_others != 0 &&
         g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_timeline_layer_sel_parity &&
@@ -6382,16 +6465,27 @@ static void __fastcall detour_layer_mgr_set_cur(
     g_tl_scroll_cache.bump_epoch();
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     if (lm) g_last_layer_mgr.store(lm, std::memory_order_release);
-    if (layer_byval && layer_byval->ptr) {
-        g_comp_cache.set_active_layer_ancestors(layer_byval->ptr);
-        g_playback_scrub.on_current_layer_changed(layer_byval->ptr);
+    void* const sel_layer_ptr = (layer_byval && layer_byval->ptr) ? layer_byval->ptr : nullptr;
+    if (sel_layer_ptr) {
+        g_comp_cache.set_active_layer_ancestors(sel_layer_ptr);
+        g_playback_scrub.on_current_layer_changed(sel_layer_ptr);
         const DWORD utid = g_ui_tid.load(std::memory_order_relaxed);
         const bool live = g_live_enabled.load(std::memory_order_relaxed);
         const bool use_exp = live && g_cfg_ext.feature_expanded_actions;
         g_expanded_actions.on_layer_selected_event(layer_byval, utid, use_exp);
-        g_file_history.on_layer_tree_hint(layer_byval->ptr, utid);
+        g_file_history.on_layer_tree_hint(sel_layer_ptr, utid);
     }
     g_orig_layer_mgr_cur(lm, layer_byval, clear_others, out_changed);
+    if (sel_layer_ptr) {
+        g_layer_select_popup.note_owner_hwnd(resolve_csp_owner_hwnd());
+        g_layer_select_popup.on_layer_selected(
+            sel_layer_ptr,
+            g_ui_tid.load(std::memory_order_relaxed),
+            g_cfg_ext.exp_layer_select_popup,
+            g_live_enabled.load(std::memory_order_relaxed),
+            static_cast<LayerPopupAnchor>(std::min<uint32_t>(g_cfg_ext.layer_select_popup_pos, 4u))
+        );
+    }
     if (clear_others != 0 &&
         g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_timeline_layer_sel_parity &&
@@ -6439,13 +6533,49 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
-    timeline_3d_state().bump_3d_edit_epoch();
+    int32_t delay_ms = 0;
+    int32_t armed    = 0;
+    const bool have_delay = (self != nullptr) && read_undo_delay_state_seh(self, delay_ms, armed);
+    const uint64_t raster_win_ms = (have_delay && delay_ms > 1500 && delay_ms <= 60000)
+        ? (static_cast<uint64_t>(delay_ms) + 1000ULL)
+        : 2500ULL;
+    // CSP 5.2.1.0 PWUndoModel::NotifySingle op_type enum (verified via disassembly of all callers):
+    //   0 = Clear undo stack (sp_action=null), 1 = Push/Commit new action, 2 = Push/Merge action.
+    // PWUndoModel::NotifyBatch op_type enum: 3 = Undo (Ctrl+Z), 4 = Redo (Ctrl+Y).
+    const bool is_do_commit = (op_type == 1 || op_type == 2);
+    if (is_do_commit) {
+        void* cur_layer_px = nullptr;
+        void* cur_layer_ctrl = nullptr;
+        if (get_active_layer_sp_seh(&cur_layer_px, &cur_layer_ctrl) && cur_layer_px) {
+            g_comp_cache.set_active_layer_ancestors(cur_layer_px);
+        }
+    }
+    const bool in_c   = (t_in_raster_commit_depth > 0);
+    const bool rtool  = timeline_3d_state().is_recent_raster_tool_edit(raster_win_ms);
+    const bool rbrush = timeline_3d_state().is_active_brush_stroke(raster_win_ms);
+    const bool is_pure_layer = is_do_commit && g_comp_cache.is_active_layer_pure_tile_backed_seh();
+    const bool pure_raster_edit = is_do_commit && (in_c || rtool || rbrush) && is_pure_layer;
+    static std::atomic<int> s_undo_cls_logs{0};
+    if (s_undo_cls_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
+        FILE* df = nullptr;
+        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+            std::fprintf(df, "[UNDO-CLASS] single op=%d merged=%d in_c=%d rtool=%d rbrush=%d pure_l=%d -> %s act=%p delay=%d\n",
+                op_type, merged, in_c ? 1 : 0, rtool ? 1 : 0, rbrush ? 1 : 0, is_pure_layer ? 1 : 0,
+                pure_raster_edit ? "RASTER" : "FULL", g_comp_cache.active_layer_ptr(), delay_ms);
+            std::fclose(df);
+        }
+    }
+    if (pure_raster_edit) {
+        timeline_3d_state().bump_raster_edit_epoch();
+        g_undo_pure_raster_edits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        timeline_3d_state().bump_3d_edit_epoch();
+        g_undo_full_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
+    }
     if (self) {
         g_redo_recovery.note_active_canvas_model(self);
         g_wm_timer_guard.register_undo_timer(reinterpret_cast<uint8_t*>(self) + 0xA0);
-        int32_t delay_ms = 0;
-        int32_t armed    = 0;
-        if (read_undo_delay_state_seh(self, delay_ms, armed)) {
+        if (have_delay) {
             if (armed == 1 && delay_ms >= 0 && delay_ms <= 60000) {
                 g_wm_timer_guard.arm_undo_deadline(rb_now_us(), delay_ms);
             } else if (armed == 0) {
@@ -6468,7 +6598,10 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
+    // NotifyBatch is strictly Undo (op_type=3) or Redo (op_type=4), which can revert/reapply
+    // arbitrary tiles or structural edits, so always bump the full undo/3D epoch.
     timeline_3d_state().bump_3d_edit_epoch();
+    g_undo_full_epoch_bumps.fetch_add(1, std::memory_order_relaxed);
     if (self) g_redo_recovery.note_active_canvas_model(self);
     if (op_type == 1) {
         g_expanded_actions.on_undo_event();
@@ -7147,6 +7280,7 @@ static void gen_cb_on_deactivate() {
     g_cel_label_cache.clear();
     g_expanded_actions.deactivate_runtime_only();
     g_temp_loop.shutdown();
+    g_layer_select_popup.shutdown(false);
     playback_release_all();
     fg_timer_set(false);
     g_fast_canvas_pool.shutdown(false);
@@ -7707,6 +7841,7 @@ static uint64_t __fastcall detour_render3d_preview(
     uint64_t       a8
 ) {
     // v3.5.11: Interactive 3D gizmo/camera drag -> invalidate 3D & composite caches instantaneously!
+    timeline_3d_state().clear_raster_tool_commit();
     timeline_3d_state().bump_3d_edit_epoch();
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     GlStateShadowTurbo::update_config(
@@ -9890,9 +10025,10 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_swap_fast_zlib_calls.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_swap_fast_zlib_raw_bytes.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_swap_fast_zlib_comp_bytes.load(std::memory_order_relaxed)));
-        std::fprintf(f, "mem_pressure: limit_mb=%.1f priv_mb=%.1f eff_comp_mb=%.1f eff_slab_mb=%.1f pressure=%d pause(slab=%d comp=%d) drains=%llu trims=%llu\n",
+        std::fprintf(f, "mem_pressure: limit_mb=%.1f priv_mb=%.1f csp_slab_mb=%.1f eff_comp_mb=%.1f eff_slab_mb=%.1f pressure=%d pause(slab=%d comp=%d) drains=%llu trims=%llu\n",
             static_cast<double>(g_mem_pressure.last_mem_limit()) / (1024.0 * 1024.0),
             static_cast<double>(g_mem_pressure.last_priv_usage()) / (1024.0 * 1024.0),
+            static_cast<double>(g_mem_pressure.last_csp_slab_bytes()) / (1024.0 * 1024.0),
             static_cast<double>(g_mem_pressure.last_eff_comp_bytes()) / (1024.0 * 1024.0),
             static_cast<double>(g_mem_pressure.last_eff_slab_bytes()) / (1024.0 * 1024.0),
             g_mem_pressure.under_pressure() ? 1 : 0,
@@ -9908,6 +10044,39 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_swap_io_coalesce.out_orig_ios()),
             static_cast<unsigned long long>(g_swap_io_coalesce.out_coalesced_ios()),
             static_cast<unsigned long long>(g_swap_io_coalesce.fallbacks()));
+        {
+            const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
+            const uint64_t pr_hits   = g_prerender_tile_hits.load(std::memory_order_relaxed);
+            const uint64_t pr_misses = g_prerender_tile_misses.load(std::memory_order_relaxed);
+            const uint64_t pr_tot    = pr_hits + pr_misses;
+            const double   pr_pct    = (pr_tot > 0ULL) ? (100.0 * static_cast<double>(pr_hits) / static_cast<double>(pr_tot)) : 0.0;
+            std::fprintf(f, "prerender_cache: frames=%llu tile_hits=%llu tile_misses=%llu hit_rate=%.1f%% held=%llu epochs(sc=%llu e3=%llu nr=%llu ur=%llu) undo(raster=%llu full=%llu)\n",
+                static_cast<unsigned long long>(pr_frames),
+                static_cast<unsigned long long>(pr_hits),
+                static_cast<unsigned long long>(pr_misses),
+                pr_pct,
+                static_cast<unsigned long long>(g_stats.comp_cache_held_hits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(timeline_3d_state().scene_edit_epoch.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(timeline_3d_state().edit_epoch_3d.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(timeline_3d_state().non_raster_edit_epoch.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(timeline_3d_state().undo_redo_epoch.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_undo_pure_raster_edits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_undo_full_epoch_bumps.load(std::memory_order_relaxed)));
+        }
+        {
+            const auto lp = g_layer_select_popup.stats();
+            char last_lp[128]{};
+            g_layer_select_popup.copy_last_layer_utf8(last_lp, sizeof(last_lp));
+            std::fprintf(f, "layer_select_popup: shown=%llu sup_vis=%llu sup_same=%llu sup_unfoc=%llu thumbs=%llu icons=%llu panel_vis=%d last=\"%s\"\n",
+                static_cast<unsigned long long>(lp.popups_shown),
+                static_cast<unsigned long long>(lp.suppressed_panel_visible),
+                static_cast<unsigned long long>(lp.suppressed_same_layer),
+                static_cast<unsigned long long>(lp.suppressed_unfocused),
+                static_cast<unsigned long long>(lp.thumbs_rendered),
+                static_cast<unsigned long long>(lp.icons_rendered),
+                lp.last_panel_visible ? 1 : 0,
+                last_lp);
+        }
         const uint64_t b_cnt = g_canvas_blit_count.load(std::memory_order_relaxed);
         const uint64_t b_us  = g_canvas_blit_total_us.load(std::memory_order_relaxed);
         const uint64_t i_cnt = g_canvas_blit_active_intervals.load(std::memory_order_relaxed);
@@ -10646,9 +10815,19 @@ static void __fastcall detour_fill_commit(
     void*                 fill_tool,
     CspFillCommitParams*  params
 ) {
+    if (!g_comp_cache.has_active_layer_ancestors()) {
+        void* cur_layer_px = nullptr;
+        void* cur_layer_ctrl = nullptr;
+        if (get_active_layer_sp_seh(&cur_layer_px, &cur_layer_ctrl) && cur_layer_px) {
+            g_comp_cache.set_active_layer_ancestors(cur_layer_px);
+        }
+    }
     LARGE_INTEGER t0{}, t1{}, freq{};
     QueryPerformanceCounter(&t0);
+    ++t_in_raster_commit_depth;
     g_smart_fill.on_commit_fill_detour(fill_tool, params, g_cfg, g_cfg_ext);
+    --t_in_raster_commit_depth;
+    timeline_3d_state().note_raster_tool_commit();
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
     if (g_cfg.enable_stats && freq.QuadPart > 0 && g_sf_bench_has_exec) {
@@ -11071,6 +11250,7 @@ static void initialize_once() {
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    g_layer_select_popup.init(base);
     create_ui_panel_msg_hwnd();
     g_prefs_ui.init(base, &g_auto_tool, &g_file_history, &commit_prefs_from_ui, &open_features_panel_from_prefs);
     g_extchunk_cache.init(base);
@@ -12200,6 +12380,18 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     } else {
         log_init("[CSP-Turbo v3.7.46] Engine 81b SKIPPED: prologue mismatch.");
     }
+    // Engine 82 (v3.7.46): Playback Pre-Cache Frame Hook (CanvasView::RenderPreCacheFrame @ 0x2AE5D80)
+    if (install_sym_hook(g_render_precache_frame_hook, base, "CanvasView::RenderPreCacheFrame",
+            reinterpret_cast<void*>(&detour_render_precache_frame),
+            kRvaRenderPreCacheFrame, kPrologueRenderPreCacheFrame, sizeof(kPrologueRenderPreCacheFrame))) {
+        g_orig_render_precache_frame = reinterpret_cast<RenderPreCacheFrameFn>(g_render_precache_frame_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v3.7.46] Engine 82 ACTIVE: Per-Tile Render Pre-Cache Hook (0x2AE5D80).");
+        }
+    } else {
+        log_init("[CSP-Turbo v3.7.46] Engine 82 SKIPPED: prologue mismatch.");
+    }
     // Engine 49v2: Universal WM_PAINT partial-row slab-zero guard (PWOffscreen::LockTile @ 0x3455C90)
     if (install_sym_hook(g_pwoff_lock_tile_hook, base, "PWOffscreen::LockTile",
             reinterpret_cast<void*>(&detour_pwoff_lock_tile),
@@ -12836,6 +13028,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    g_layer_select_popup.init(base);
     TurboFeaturesPanel::set_redo_recovery_hooks(&on_ui_redo_recover, &on_ui_redo_status);
     TurboFeaturesPanel::set_temp_loop_hooks(&on_ui_temp_loop_toggle, &on_ui_temp_loop_status);
     TurboFeaturesPanel::set_refresh_canvas_hook(&trigger_canvas_render_refresh);
@@ -12923,6 +13116,7 @@ static void on_dll_process_detach(bool process_terminating) {
             g_smart_fill.commit_and_clear_session(false);
             sf::fill::smart::clearSmartFillScratchPool();
             g_temp_loop.shutdown();
+            g_layer_select_popup.shutdown(false);
             g_redo_recovery.shutdown_release_all();
             g_ui_cache.release_all();
             g_comp_cache.clear();
@@ -12953,6 +13147,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_tl_scroll_cache.release_all();
         g_expanded_actions.shutdown();
         g_temp_loop.shutdown();
+        g_layer_select_popup.shutdown(false);
         g_redo_recovery.shutdown_release_all();
         flush_wave_b_stats_log(true);
         GlStateShadowTurbo::uninstall();

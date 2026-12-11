@@ -261,6 +261,9 @@ struct TurboConfigExt {
     bool     tool_sounds_enabled           = true;
     // v3.8.2 Redo Recovery Undo Tree: max child branches kept per branch point (1..64)
     uint32_t redo_recovery_max_children    = 16;
+    // v3.8.3 Experimental (Tools): Quick Layer Selection Preview Popup when Layer palette is hidden
+    bool     exp_layer_select_popup        = true;
+    uint32_t layer_select_popup_pos        = 0u; // 0=TopCenter, 1=TopLeft, 2=TopRight, 3=BottomLeft, 4=NearCursor
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -940,6 +943,9 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.tool_sounds_enabled            = GetPrivateProfileIntW(L"csp_turbo", L"tool_sounds_enabled", 1, ini_path) != 0;
     ext.redo_recovery_max_children     = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_max_children", 16, ini_path), 1, 64));
+    ext.exp_layer_select_popup         = GetPrivateProfileIntW(L"csp_turbo", L"exp_layer_select_popup", 1, ini_path) != 0;
+    ext.layer_select_popup_pos         = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"layer_select_popup_pos", 0, ini_path), 0, 4));
     return ext;
 }
 
@@ -1092,6 +1098,8 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("panel_open_sections_mask",            ext->panel_open_sections_mask);
         add_bool("tool_sounds_enabled",                 ext->tool_sounds_enabled);
         add_u32 ("redo_recovery_max_children",          ext->redo_recovery_max_children);
+        add_bool("exp_layer_select_popup",              ext->exp_layer_select_popup);
+        add_u32 ("layer_select_popup_pos",              ext->layer_select_popup_pos);
     }
 
     std::string existing;

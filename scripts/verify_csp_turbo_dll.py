@@ -91,6 +91,7 @@ def main() -> None:
         ("PWCanvasModel::~PWCanvasModel", 0x2A604E0, "kPrologueCanvasModelDtor"),
         ("PWCanvasModel::SetCurrentLayer", 0x2AB7E30, "kPrologueCanvasModelSetCur"),
         ("CanvasView::GetScale", 0x2ADE4E0, "kPrologueCanvasGetScale"),
+        ("CanvasView::RenderPreCacheFrame", 0x2AE5D80, "kPrologueRenderPreCacheFrame"),
         ("CanvasView::SetRotationCore", 0x2AEA6A0, "kPrologueCanvasSetRotationCore"),
         ("CanvasView::SetZoomCore", 0x2AEC5A0, "kPrologueCanvasSetZoomCore"),
         ("PWToolManager::SelectSubTool", 0x2B210C0, "kPrologueSelectSubTool"),

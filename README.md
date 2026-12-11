@@ -9,13 +9,14 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a standard reversible 
 ### Performance
 - Multi-core AVX2 layer compositing and viewport pan, zoom, and rotate.
 - Monitor-matched smooth zoom and rotate, plus orbital rotation around where your drag starts.
-- RAM frame and tile cache so timeline playback and scrubbing skip redrawing unchanged frames.
+- RAM frame and per-tile cache (SLRU) so Render Preview, timeline playback, and scrubbing reuse untouched 256x256 tiles across frames and only re-render tiles you actually edit.
 - Accelerated brush strokes, 3D layer OpenGL state shadowing and readback, Timeline rendering, tear-free VSync playback, and high-precision playback timing.
 - Faster `.clip` loading and saving (fast RFC 1951 inflate, AVX2 Adler-32, SQLite tuning, fast undo/swap compression), faster startup, and lower UI lag on palette dragging, copy, paste, and undo.
 
 ### Drawing and Fill
 - **Smart Fill:** Anti-aliased sub-pixel flood fill with gap closing and interactive post-fill leak fixing (click leak rings to seal and unfill, `Shift + drag` to draw a custom dam, `Shift + click` to flip the kept side, `Ctrl + drag` to let color through a pinch) directly inside Clip Studio Paint's Fill tool.
 - **Undo Tree / Redo Recovery:** Archives overwritten redo branches when you undo and draw again so you can recover steps by hotkey or browse and swap branches without losing current strokes.
+- **Layer Preview Popup:** Briefly shows the selected layer's name, folder path, kind, blend mode, opacity, and thumbnail when Clip Studio Paint's Layer palette is hidden (closed, collapsed, tabbed behind, or Tab-hidden).
 
 ### Animation and Timeline
 - **Temporary Loop Points:** Non-destructive draggable In and Out handles on the Timeline ruler with frame or cel snapping.
