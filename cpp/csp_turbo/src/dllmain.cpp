@@ -7487,9 +7487,10 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
     if (live_on && g_cfg.accel_gl_state_shadow) {
         GlStateShadowTurbo::on_3d_render_begin();
     }
-    // v3.5.48 Engine 51v4: Mutually exclude from Engine 32 (accel_gl_state_shadow) so an experimental
-    // GL shadow artifact can never be cached into Engine 51!
-    const bool use_r3d_cache = live_on && g_cfg_ext.exp_render3d_tile_cache && !g_cfg.accel_gl_state_shadow;
+    // Engine 51v4: Compatible with Engine 32v2 (which resets per-frame GL scalars, re-verifies
+    // GLEW .bss hooks, and never skips wglMakeCurrent). Previously gated off whenever
+    // accel_gl_state_shadow=1, leaving 3D tile caching completely disabled under default config!
+    const bool use_r3d_cache = live_on && g_cfg_ext.exp_render3d_tile_cache;
     Render3DLayerTileCache::CallContext r3d_ctx;
     if (use_r3d_cache && dst_off_sp && *dst_off_sp) {
         const bool is_playing = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);

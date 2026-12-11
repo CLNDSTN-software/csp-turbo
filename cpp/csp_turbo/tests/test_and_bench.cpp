@@ -5386,6 +5386,40 @@ static int run_wave_a_audit_tests() {
         ScopedYieldLock lk2{};
         auto* r2 = ttas_spinlock_acquire_retry(&lk2, &mtx, 777, 3, 16, &st, true);
         ok = ok && (r2 == &lk2) && (lk2.mutex == &mtx) && (lk2.locked == 0) && (lk2.flag_c == 3) && (mtx == 1);
+        // Contended timeout at CSP's real LRU swap-evictor retry budget (0xFA0 = 4000):
+        // Must NEVER call Sleep(1) (which froze CSP for 6.1s per locked tile!).
+        // Even under 1ms timer resolution or 15.6ms timer resolution, 4000 yields must finish in < 50ms.
+        LARGE_INTEGER retry_q0{}, retry_q1{}, retry_qf{};
+        QueryPerformanceFrequency(&retry_qf);
+        QueryPerformanceCounter(&retry_q0);
+        ScopedYieldLock lk_lru{};
+        auto* r_lru = ttas_spinlock_acquire_retry(&lk_lru, &mtx, 1, 4000, 256, &st, true);
+        QueryPerformanceCounter(&retry_q1);
+        const double lru_ms = (retry_qf.QuadPart > 0)
+            ? (static_cast<double>(retry_q1.QuadPart - retry_q0.QuadPart) * 1000.0 / static_cast<double>(retry_qf.QuadPart))
+            : 0.0;
+        ok = ok && (r_lru == &lk_lru) && (lk_lru.mutex == &mtx) && (lk_lru.locked == 0) &&
+             (lk_lru.flag_c == 4000) && (mtx == 1) && (lru_ms < 50.0);
+        // Contended handoff: another thread releases mtx shortly after start -> retry lock acquires it cleanly
+        struct RetryHandoffCtx {
+            std::atomic<int32_t>* mtx;
+            std::atomic<bool>     ready{false};
+        } hctx{ reinterpret_cast<std::atomic<int32_t>*>(&mtx) };
+        HANDLE h_rel = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
+            auto* c = reinterpret_cast<RetryHandoffCtx*>(p);
+            c->ready.store(true, std::memory_order_release);
+            for (int i = 0; i < 8; ++i) SwitchToThread();
+            c->mtx->store(0, std::memory_order_release);
+            return 0;
+        }, &hctx, 0, nullptr);
+        if (h_rel) {
+            while (!hctx.ready.load(std::memory_order_acquire)) _mm_pause();
+            ScopedYieldLock lk_ho{};
+            auto* r_ho = ttas_spinlock_acquire_retry(&lk_ho, &mtx, 1, 4000, 256, &st, true);
+            WaitForSingleObject(h_rel, 2000);
+            CloseHandle(h_rel);
+            ok = ok && (r_ho == &lk_ho) && (lk_ho.locked == 1) && (mtx == 1);
+        }
         // max_retries <= 0 must not acquire even if unlocked
         mtx = 0;
         ScopedYieldLock lk3{};
@@ -5396,10 +5430,10 @@ static int run_wave_a_audit_tests() {
         auto* r4 = ttas_spinlock_acquire(&lk4, &mtx, 0, 64, &st, true);
         ok = ok && (r4 == &lk4) && (lk4.locked == 1) && (lk4.flag_c == 1) && (mtx == 1);
         if (!ok) {
-            std::printf("  [FAIL] Wave A Engine 24 SpinLock::LockRetryN ABI test failed!\n");
+            std::printf("  [FAIL] Wave A Engine 24 SpinLock::LockRetryN ABI/freeze test failed (lru_4000=%.2fms)!\n", lru_ms);
             ++fails;
         } else {
-            std::printf("  [PASS] Wave A Engine 24 SpinLock::LockRetryN exact ABI            (0 diffs)\n");
+            std::printf("  [PASS] Wave A Engine 24 SpinLock::LockRetryN ABI + 4000-retry (%.2fms < 50ms) (0 diffs)\n", lru_ms);
         }
     }
 

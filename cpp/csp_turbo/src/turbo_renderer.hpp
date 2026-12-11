@@ -187,11 +187,12 @@ inline ScopedYieldLock* ttas_spinlock_acquire(
                 yielded = true;
                 for (uint32_t p = 0; p < 32u; ++p) _mm_pause();
                 if (atom->load(std::memory_order_relaxed) == 0) break;
-                if (yields < 64u) {
+                if (yields < 128u) {
                     SwitchToThread();
                     ++yields;
-                } else if (yields < 256u) {
-                    Sleep(0);
+                } else if (yields < 512u) {
+                    if ((yields & 7u) == 0u) SwitchToThread();
+                    else                     Sleep(0);
                     ++yields;
                 } else {
                     Sleep(1);
@@ -223,8 +224,14 @@ inline ScopedYieldLock* ttas_spinlock_acquire(
 
 // Exact match to CSP 5.2.1.0 SpinLock::LockRetryN (0x218FE00):
 //   Sets self->mutex = mutex, self->locked = 0, self->flag_c = max_retries.
-//   Preserves exact bounded retry failure contract while replacing boost::thread::yield()
-//   with short TTAS _mm_pause() + SwitchToThread()!
+//   CRITICAL (v3.7.46 fix): Stock 0x14218FE00 calls boost::thread::yield() (Sleep(0))
+//   and NEVER Sleep(1). CSP's global LRU tile swap evictor (0x1434EC810) holds the global
+//   swap-pool mutex [rbp+0x48] and calls LockRetryN(tile_mutex, 1, 4000) across tiles that
+//   may already be locked by the calling thread itself or another worker waiting on [rbp+0x48].
+//   Calling Sleep(1) for attempts 80..3999 turned a ~1-3ms bounded retry failure into a 6.1s
+//   dead-sleep freeze per busy tile (12.2s for 2 tiles, 18.4s for 3 tiles) while holding the
+//   global swap-pool mutex! Never call Sleep(1) here; use brief user-mode TTAS pause only on
+//   the first 16 attempts, then pure SwitchToThread()/Sleep(0) matching stock yield semantics.
 inline ScopedYieldLock* ttas_spinlock_acquire_retry(
     ScopedYieldLock* self,
     int32_t*         mutex,
@@ -252,24 +259,30 @@ inline ScopedYieldLock* ttas_spinlock_acquire_retry(
         return self;
     }
 
-    const uint32_t eff_spins = (pause_spins > 1024u) ? 1024u : (pause_spins < 512u ? 512u : pause_spins);
-    const uint32_t per_retry_spins = (eff_spins >= 64u) ? (eff_spins >> 2) : 16u;
+    const uint32_t fast_spins = (pause_spins >= 16u) ? 16u : (pause_spins > 0u ? pause_spins : 8u);
     bool yielded = false;
     for (int32_t attempt = 1; attempt < max_retries; ++attempt) {
-        uint32_t spins = 0;
-        uint32_t backoff = 1;
-        while (atom->load(std::memory_order_relaxed) != 0 && spins < per_retry_spins) {
-            const uint32_t rem = per_retry_spins - spins;
-            const uint32_t n   = (backoff < rem) ? backoff : rem;
-            for (uint32_t i = 0; i < n; ++i) _mm_pause();
-            spins += n;
-            if (backoff < 16u) backoff <<= 1;
+        if (attempt < 16) {
+            uint32_t spins = 0;
+            uint32_t backoff = 1;
+            while (atom->load(std::memory_order_relaxed) != 0 && spins < fast_spins) {
+                const uint32_t rem = fast_spins - spins;
+                const uint32_t n   = (backoff < rem) ? backoff : rem;
+                for (uint32_t i = 0; i < n; ++i) _mm_pause();
+                spins += n;
+                if (backoff < 8u) backoff <<= 1;
+            }
         }
         if (atom->load(std::memory_order_relaxed) != 0) {
             yielded = true;
-            if (attempt < 16)      SwitchToThread();
-            else if (attempt < 80) Sleep(0);
-            else                   Sleep(1);
+            if (attempt < 64 || (attempt & 15) == 0) {
+                SwitchToThread();
+            } else {
+                Sleep(0);
+            }
+            if (atom->load(std::memory_order_relaxed) != 0) {
+                continue;
+            }
         }
         expected = 0;
         if (atom->compare_exchange_strong(
