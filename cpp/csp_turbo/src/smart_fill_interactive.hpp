@@ -3575,8 +3575,9 @@ inline void draw_smart_fill_overlay_gdi(
         draw_ring(op.pin_x, op.pin_y, (is_hov || is_sel) ? 10 : 7, col, is_dam && !is_sel, is_sel ? 3 : 2);
     }
 
-    // 2. Active leaking gap quiet rings + subtle cut span (localized 0.4s pulse on detection)
-    const uint64_t anim_age = (now_ms >= anim_start_ms) ? (now_ms - anim_start_ms) : 9999ULL;
+    // 2. Active leaking gap quiet rings + subtle cut span (rock-steady static rings, zero pulse flicker)
+    (void)anim_start_ms;
+    (void)now_ms;
     for (size_t i = 0; i < leak_pins.size(); ++i) {
         const auto& p = leak_pins[i];
         const double pcx = p.center_x();
@@ -3584,11 +3585,6 @@ inline void draw_smart_fill_overlay_gdi(
         const bool is_sel = pin_drag_on && pin_drag->mode == SmartFillPinHitKind::LeakPin && pin_drag->contains(i);
         const bool is_hov = (hovered.kind == SmartFillPinHitKind::LeakPin && hovered.index == i);
         const COLORREF col = is_sel ? RGB(240, 152, 38) : (is_hov ? RGB(255, 72, 64) : RGB(238, 86, 78));
-        if (!is_sel && anim_age < 420ULL) {
-            const double ph = static_cast<double>(anim_age) / 420.0;
-            const int pr = 11 + static_cast<int>(ph * 14.0);
-            draw_ring(pcx, pcy, pr, RGB(244, 130, 122), false, 1);
-        }
         if (is_sel) {
             draw_seg(p.ax, p.ay, p.bx, p.by, RGB(245, 162, 38), PS_SOLID, 2);
         } else if (is_hov) {

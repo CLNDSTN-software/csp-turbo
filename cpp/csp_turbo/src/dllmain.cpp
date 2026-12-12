@@ -4812,6 +4812,7 @@ static void* __fastcall detour_window_from_point(const int32_t* pt) {
 static HCURSOR resolve_overlay_desired_cursor(HWND hwnd) noexcept {
     if (!g_live_enabled.load(std::memory_order_relaxed) || !g_cfg.enabled) return nullptr;
     if (!g_temp_loop.is_dragging() && !g_vertical_panel_dock.is_dragging_divider() &&
+        !g_smart_fill.is_interacting() &&
         timeline_3d_state().is_brush_down_active()) {
         return nullptr;
     }
@@ -4819,7 +4820,10 @@ static HCURSOR resolve_overlay_desired_cursor(HWND hwnd) noexcept {
     const bool en_cb  = g_cfg_ext.exp_command_bar_groups != 0;
     const bool en_bsl = g_cfg_ext.exp_brush_size_lock != 0;
     const bool en_vp  = g_cfg_ext.exp_vertical_panel_dock != 0;
-    if (!en_tl && !en_cb && !en_bsl && !en_vp) return nullptr;
+    const bool en_sf  = g_cfg.feature_smart_fill != 0 &&
+                        g_cfg_ext.exp_smart_fill_retro_unfill != 0 &&
+                        g_smart_fill.has_active_session();
+    if (!en_tl && !en_cb && !en_bsl && !en_vp && !en_sf) return nullptr;
 
     if (en_tl && g_temp_loop.is_dragging()) {
         if (HCURSOR ovr = g_temp_loop.desired_cursor_for_hwnd(hwnd, nullptr)) return ovr;
@@ -4827,10 +4831,16 @@ static HCURSOR resolve_overlay_desired_cursor(HWND hwnd) noexcept {
     if (en_vp && g_vertical_panel_dock.is_dragging_divider()) {
         if (HCURSOR ovr = g_vertical_panel_dock.desired_cursor_for_hwnd(hwnd, nullptr)) return ovr;
     }
+    if (en_sf && g_smart_fill.is_interacting()) {
+        if (HCURSOR ovr = g_smart_fill.desired_cursor_for_hwnd(hwnd, nullptr)) return ovr;
+    }
 
     POINT spt{};
     if (!GetCursorPos(&spt)) return nullptr;
 
+    if (en_sf) {
+        if (HCURSOR ovr = g_smart_fill.desired_cursor_for_hwnd(hwnd, &spt)) return ovr;
+    }
     if (en_tl) {
         if (HCURSOR ovr = g_temp_loop.desired_cursor_for_hwnd(hwnd, &spt)) return ovr;
     }
@@ -5601,6 +5611,7 @@ static void __fastcall detour_screen_blit(
         bool tracked_canvas_hwnd;
         bool live_at_start;
         bool skip_gdi_overlays;
+        bool skip_canvas_overlays;
         int64_t t0_qpc;
         int64_t area_px;
         HDC  hdc;
@@ -5612,7 +5623,7 @@ static void __fastcall detour_screen_blit(
         ~ScopedPaintNotify() noexcept {
             if (!skip_gdi_overlays) {
                 const bool ovr_live = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
-                if ((canvas || tracked_canvas_hwnd) && hdc) {
+                if (!skip_canvas_overlays && (canvas || tracked_canvas_hwnd) && hdc) {
                     if (ovr_live && (large_canvas || tracked_canvas_hwnd)) g_smart_fill.draw_overlay(hdc, hwnd);
                     g_playback_scrub.draw_hud_pill(hdc, hwnd, g_cfg, g_cfg_ext);
                     if (ovr_live) g_redo_recovery.draw_hud_pill(hdc, hwnd, g_cfg_ext);
@@ -5823,7 +5834,7 @@ static void __fastcall detour_screen_blit(
                 }
             }
         }
-    } paint_notify{ is_canvas_blit, is_large_canvas_blit, is_tracked_canvas_hwnd, g_live_enabled.load(std::memory_order_relaxed), false, blit_t0.QuadPart, blit_area_px, blit_hdc, blit_hwnd, has_blit_rc, blit_rc, td_snap, false };
+    } paint_notify{ is_canvas_blit, is_large_canvas_blit, is_tracked_canvas_hwnd, g_live_enabled.load(std::memory_order_relaxed), false, false, blit_t0.QuadPart, blit_area_px, blit_hdc, blit_hwnd, has_blit_rc, blit_rc, td_snap, false };
     g_inv_coalescer.bump_paint_epoch_for(blit_hwnd);
     const bool live = g_live_enabled.load(std::memory_order_relaxed);
     // Engine 72 (v3.7.41, Experimental): DirectComposition + D3D11 Hardware Flip-Model Viewport Presenter
@@ -5852,8 +5863,9 @@ static void __fastcall detour_screen_blit(
         const bool active_stroke = g_cfg_ext.exp_brush_draw_turbo &&
             timeline_3d_state().is_active_brush_stroke(1500ULL);
         const bool ovr_live = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+        const bool sf_ovr_now = ovr_live && g_smart_fill.needs_overlay();
         const bool hud_now =
-            (ovr_live && g_smart_fill.needs_overlay()) ||
+            sf_ovr_now ||
             g_playback_scrub.is_hud_visible(blit_hwnd, g_cfg, g_cfg_ext) ||
             (ovr_live && g_redo_recovery.is_hud_visible(blit_hwnd, g_cfg_ext));
         const bool bsl_on = ovr_live && g_cfg_ext.exp_brush_size_lock;
@@ -5897,7 +5909,7 @@ static void __fastcall detour_screen_blit(
         const bool presented = g_d3d11_presenter.try_present(
                 dc_wrapper, dst_pt, offscreen, src_pt, size_wh, scale,
                 g_fast_canvas_pool, blit_threads, active_stroke,
-                hud_now, tl_ovr, draw_gdi_cb, nullptr, &f_tm, probe_ptr, gpu_vp_ptr, stale_protect_ptr);
+                hud_now, tl_ovr, draw_gdi_cb, nullptr, &f_tm, probe_ptr, gpu_vp_ptr, stale_protect_ptr, sf_ovr_now);
         if (presented && f_tm.full_sync) {
             g_gpu_vp_window_off_stale.store(false, std::memory_order_release);
         }
@@ -6041,15 +6053,29 @@ static void __fastcall detour_screen_blit(
             if (blit_threads > interactive_cap) blit_threads = interactive_cap;
             st.vsync_playback = false;
             const uint64_t cur_epoch = g_blit_screen_epoch.load(std::memory_order_acquire);
-            const bool allow_diff = !g_playback_scrub.is_dragging();
+            const bool e71_ovr_live = live && g_cfg.enabled;
+            const bool want_sf_pre_overlay =
+                e71_ovr_live && (is_large_canvas_blit || is_tracked_canvas_hwnd) && g_smart_fill.needs_overlay();
+            const bool allow_diff = !g_playback_scrub.is_dragging() && !want_sf_pre_overlay;
+            auto e71_pre_overlay_cb = [](HDC mem_dc, HWND hw, int32_t, int32_t, int32_t, int32_t, void*) {
+                const bool live_cb = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+                if (live_cb) g_smart_fill.draw_overlay(mem_dc, hw);
+                g_playback_scrub.draw_hud_pill(mem_dc, hw, g_cfg, g_cfg_ext);
+                if (live_cb) g_redo_recovery.draw_hud_pill(mem_dc, hw, g_cfg_ext);
+            };
             ScreenBlitMtTimings tm{};
             const bool did_mt = g_screen_blit_mt.try_blit_mt(
                 dc_wrapper, dst_pt, offscreen, src_pt, size_wh,
                 st, g_fast_canvas_pool, blit_threads,
                 g_stats, g_cfg.enable_stats, e71_active_stroke, &tm,
-                allow_diff, cur_epoch, csp_dirty_covers_blit
+                allow_diff, cur_epoch, csp_dirty_covers_blit,
+                want_sf_pre_overlay ? static_cast<ScreenBlitMtEngine::PreBitBltOverlayFn>(e71_pre_overlay_cb) : nullptr,
+                nullptr
             );
             if (did_mt) {
+                if (want_sf_pre_overlay) {
+                    paint_notify.skip_canvas_overlays = true;
+                }
                 paint_notify.td.path    = 1u;
                 paint_notify.td.copy_us = static_cast<uint32_t>(std::min<uint64_t>(tm.copy_us, 999999ULL));
                 paint_notify.td.pres_us = static_cast<uint32_t>(std::min<uint64_t>(tm.bitblt_us, 999999ULL));
@@ -12369,7 +12395,8 @@ static BoostSharedPtr* __fastcall detour_flood_fill_execute(
     }
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
-    if (g_cfg.enable_stats && freq.QuadPart > 0 && self) {
+    if (g_cfg.enable_stats && freq.QuadPart > 0 && self &&
+        !(used_smart && g_smart_fill.last_exec_was_drag_skip())) {
         const auto* ff = reinterpret_cast<const uint8_t*>(self);
         SmartFillBenchEntry e{};
         e.ts_ms = GetTickCount64();
@@ -12503,6 +12530,7 @@ static void wire_smart_fill_host_callbacks() noexcept {
         g_playback_scrub.show_brief_hud_message(msg, duration_ms, true, hud_ch, true);
     };
     cbs.invalidate_canvas_fn = []() {
+        g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
         const HWND ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
         if (ch && IsWindow(ch)) {
             InvalidateRect(ch, nullptr, FALSE);
@@ -12510,6 +12538,9 @@ static void wire_smart_fill_host_callbacks() noexcept {
     };
     cbs.suppress_redo_capture_fn = [](bool suppress) {
         g_redo_recovery.set_suppress_capture(suppress);
+    };
+    cbs.notify_cursor_changed_fn = []() {
+        notify_csp_cursor_changed();
     };
     cbs.orig_commit_fill = g_orig_fill_commit;
     g_smart_fill.set_host_callbacks(cbs);
