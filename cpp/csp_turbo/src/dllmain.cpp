@@ -1000,6 +1000,11 @@ static constexpr uint64_t kRvaViewportAreaBoxResample = 0x34CBFD0ULL;
 static constexpr uint8_t  kPrologueViewportAreaBoxResample[15] = {
     0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
 };
+// v3.8.5 Engine 70b (Experimental): ViewportAreaBoxDownscale (0x1434C6590, TransformBltFunctor<4,8,0,3,0,0/1>) - 15B clean prologue
+static constexpr uint64_t kRvaViewportAreaBoxDownscale = 0x34C6590ULL;
+static constexpr uint8_t  kPrologueViewportAreaBoxDownscale[15] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
 // v3.7.43 Engine 73 (Experimental): PWCanvasGuideObjectView Structural Guide-Layer Filter Cache (5x clean RIP-free prologues)
 static constexpr uint64_t kRvaLayerIterNext = 0x24320C0ULL;
 static constexpr uint8_t  kPrologueLayerIterNext[16] = {
@@ -2199,6 +2204,7 @@ static InlineHookX64                     g_tl_cel_label_hook;
 static InlineHookX64                     g_vp_bilinear_scanline_hook;
 static InlineHookX64                     g_viewport_nearest_live_hook;
 static InlineHookX64                     g_vp_areabox_scanline_hook;
+static InlineHookX64                     g_vp_areabox_downscale_hook;
 static FloodFillExecuteFn                g_orig_flood_fill               = nullptr;
 static FillCommitFn                      g_orig_fill_commit              = nullptr;
 static ModifierLookupActionsFn           g_orig_modifier_lookup_actions  = nullptr;
@@ -2214,6 +2220,7 @@ static DrawTimelineCelLabelFn            g_orig_draw_tl_cel_label        = nullp
 static ViewportBilinearResampleFn        g_orig_vp_bilinear_scanline     = nullptr;
 static ViewportNearestFn                 g_orig_viewport_nearest_live    = nullptr;
 static ViewportBilinearResampleFn        g_orig_vp_areabox_scanline      = nullptr;
+static ViewportBilinearResampleFn        g_orig_vp_areabox_downscale     = nullptr;
 static CspSmartFillBridge                g_smart_fill;
 static BrushMergeAlphaTurbo              g_brush_merge_turbo;
 static WindowsInkDeviceCache             g_win_ink_cache;
@@ -2223,6 +2230,7 @@ static IccTrcCacheTurbo                  g_icc_trc_turbo;
 static TimelineCelLabelCacheEngine       g_cel_label_cache;
 static TurboViewportBilinearScanlineAVX2 g_vp_bilinear_scanline;
 static TurboViewportAreaBoxScanlineAVX2  g_vp_areabox_scanline;
+static TurboViewportAreaBoxDownscaleAVX2 g_vp_areabox_downscale;
 static std::atomic<uint64_t>             g_vp_nearest_live_calls{0};
 static std::atomic<uint64_t>             g_wave_b_last_flush_ms{0};
 static std::atomic<bool>                 g_wave_b_async_busy{false};
@@ -11634,6 +11642,16 @@ static void write_wave_b_stats_file() noexcept {
             g_vp_areabox_scanline.reject_mask(),
             g_vp_areabox_scanline.last_reject_filter(),
             static_cast<unsigned long long>(g_vp_nearest_live_calls.load(std::memory_order_relaxed)));
+        std::fprintf(f, "e70b_viewport_areabox_downscale: calls=%llu pixels=%llu edge_px=%llu oob_tiles=%llu fallbacks=%llu rej_mask=0x%X flt=%d..%d last_rej_flt=%d\n",
+            static_cast<unsigned long long>(g_vp_areabox_downscale.calls()),
+            static_cast<unsigned long long>(g_vp_areabox_downscale.pixels()),
+            static_cast<unsigned long long>(g_vp_areabox_downscale.edge_pixels()),
+            static_cast<unsigned long long>(g_vp_areabox_downscale.oob_tiles()),
+            static_cast<unsigned long long>(g_vp_areabox_downscale.fallbacks()),
+            g_vp_areabox_downscale.reject_mask(),
+            g_vp_areabox_downscale.min_filter_seen(),
+            g_vp_areabox_downscale.max_filter_seen(),
+            g_vp_areabox_downscale.last_reject_filter());
         {
             const uint64_t h71 = g_e71_hits.load(std::memory_order_relaxed);
             const double p71 = h71 ? (static_cast<double>(g_e71_prep_us.load(std::memory_order_relaxed))   / (static_cast<double>(h71) * 1000.0)) : 0.0;
@@ -12440,6 +12458,30 @@ static void __fastcall detour_vp_areabox_scanline(
                                bg_info, filter_size, clamp_mode, half_pixel_center);
 }
 
+static void __fastcall detour_vp_areabox_downscale(
+    void*          dst_lock,
+    const int32_t* dst_rect,
+    const int32_t* dst_offset,
+    void*          src_lock,
+    const double*  matrix6,
+    const void*    bg_info,
+    int32_t        filter_size,
+    int32_t        clamp_mode,
+    int32_t        half_pixel_center
+) {
+    rb_mark_pfor_bit(8u);
+    ScopedRbSubTimer rb_sub(&tl_rf.top_vp_ticks);
+    ScopedPureUiOverlayOp vp_guard;
+    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_viewport_areabox_scanline) {
+        if (g_vp_areabox_downscale.try_run(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
+                                           bg_info, filter_size, clamp_mode, half_pixel_center)) {
+            return;
+        }
+    }
+    g_orig_vp_areabox_downscale(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
+                                bg_info, filter_size, clamp_mode, half_pixel_center);
+}
+
 static uint64_t __fastcall detour_apply_workspace(void* ur_app, void* a2, int32_t a3, void* a4) {
     static bool s_first_apply = true;
     const bool is_first = s_first_apply;
@@ -12707,6 +12749,7 @@ static void initialize_once() {
     g_cel_label_cache.init(base);
     g_vp_bilinear_scanline.init(base);
     g_vp_areabox_scanline.init(base);
+    g_vp_areabox_downscale.init(base);
     g_wt_prox_guard.init(base, rb_now_us());
     g_fn_show_window_tail = g_sym_table.helper_fn<ShowWindowTailFn>("ShowWindowInner::Tail");
     g_fn_lock_seek        = g_sym_table.helper_fn<LockSeekFn>("TileAcc::Seek");
@@ -14435,6 +14478,16 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         } else {
             log_init("[CSP-Turbo v3.7.34] Engine 70 SKIPPED: prologue mismatch.");
         }
+        // Engine 70b (v3.8.5, Experimental): Full-Scanline Separable AVX2 Viewport Area-Box Downscaler (0x34C6590)
+        if (install_sym_hook(g_vp_areabox_downscale_hook, base, "ViewportAreaBoxDownscale",
+                             reinterpret_cast<void*>(&detour_vp_areabox_downscale),
+                             kRvaViewportAreaBoxDownscale, kPrologueViewportAreaBoxDownscale, sizeof(kPrologueViewportAreaBoxDownscale))) {
+            g_orig_vp_areabox_downscale = reinterpret_cast<ViewportBilinearResampleFn>(g_vp_areabox_downscale_hook.trampoline());
+            ++active;
+            log_init("[CSP-Turbo v3.8.5] Engine 70b ACTIVE (Experimental): Full-Scanline Separable AVX2 Viewport Area-Box Downscaler (0x34C6590).");
+        } else {
+            log_init("[CSP-Turbo v3.8.5] Engine 70b SKIPPED: prologue mismatch.");
+        }
         log_init("[CSP-Turbo v3.7.34] Engine 69 ACTIVE (Experimental): 120+ FPS Viewport Paint Pacer (WM_PAINT starvation guard).");
         log_init("[CSP-Turbo v3.7.41] Engine 72 ACTIVE (Experimental): DirectComposition + D3D11 Hardware Flip-Model Presenter.");
         if (install_sym_hook(g_canvas_view_paint_hook, base, "CanvasViewRenderer::Paint",
@@ -14701,6 +14754,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_cel_label_cache.init(base);
     g_vp_bilinear_scanline.init(base);
     g_vp_areabox_scanline.init(base);
+    g_vp_areabox_downscale.init(base);
     g_wt_prox_guard.init(base, rb_now_us());
     g_fn_show_window_tail = g_sym_table.helper_fn<ShowWindowTailFn>("ShowWindowInner::Tail");
     g_fn_lock_seek        = g_sym_table.helper_fn<LockSeekFn>("TileAcc::Seek");
