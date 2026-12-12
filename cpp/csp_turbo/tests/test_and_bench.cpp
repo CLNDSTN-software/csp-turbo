@@ -13690,6 +13690,134 @@ static int run_vertical_panel_dock_tests() {
         eng.shutdown();
     }
 
+    // 9. Further division (up to 8 cols + 3-level H->V->H nesting), outer-rim passthrough,
+    //    bottom-panel (CenterVertShell 0x1A3) vertical division & further division, dual-axis
+    //    divider drag + T-junction hit-test, same-axis collapse flattening, Stock Mode, and INI v2
+    {
+        // 9a. Narrow already-divided pane (118px in 236px expandable col) splits further; 44px strip blocked
+        DropZoneConfig dz{};
+        dz.min_pane_width_px = 120;
+        const auto h_split3 = hit_test_panel_drop_zone({ 0, 0, 118, 400 }, { 0, 0, 118, 26 }, 10, 200, dz, 1.0f, 2u, true);
+        const auto h_strip  = hit_test_panel_drop_zone({ 0, 0, 44, 400 },  { 0, 0, 44, 24 },  5,  200, dz, 1.0f, 2u, true);
+        chk(h_split3.zone == DropZoneKind::LeftSplit && !h_split3.blocked_by_min_width, "118px pane splits into 3rd col");
+        chk(h_strip.zone == DropZoneKind::CenterTab && h_strip.blocked_by_min_width, "44px icon strip blocked");
+
+        // 9b. Perpendicular vertical sub-split + 8px outer-rim passthrough
+        dz.allow_vertical_sub_split = true;
+        dz.outer_vert_rim_px        = 8;
+        const auto h_rim = hit_test_panel_drop_zone({ 0, 0, 200, 400 }, { 0, 0, 200, 26 }, 100, 396, dz, 1.0f, 2u, true, 8);
+        const auto h_sub = hit_test_panel_drop_zone({ 0, 0, 200, 400 }, { 0, 0, 200, 26 }, 100, 375, dz, 1.0f, 2u, true, 8);
+        chk(h_rim.zone == DropZoneKind::None && h_rim.passthrough_to_parent, "8px outer rim passes to parent dock");
+        chk(h_sub.zone == DropZoneKind::BottomEdge && h_sub.marker_type == DropMarkerType::BottomHorizBar &&
+            !h_sub.passthrough_to_parent, "inner bottom band triggers pane-scoped vertical sub-split");
+
+        // 9c. Up to 8 side-by-side columns + 3-level H->V->H nesting + same-axis collapse flattening
+        SplitRegistry reg;
+        chk(kMaxSplitPanesPerRow == 8u, "max panes per row == 8");
+        chk(reg.create_split(0xD100, 0xC100, 0xB1, 0xB2, 120, "cols8"), "create 8-col row");
+        for (uint32_t i = 3; i <= kMaxSplitPanesPerRow; ++i) {
+            chk(reg.insert_pane_into_split_edge(0xD100, 0xB1 + (i - 2), 0xB0 + i, SplitEdge::Right, 120), "insert col <= 8");
+        }
+        chk(!reg.insert_pane_into_split_edge(0xD100, 0xB8, 0xB9, SplitEdge::Right, 120), "9th col blocked");
+
+        SplitRegistry nreg;
+        chk(nreg.create_split(0xD1, 0xC0, 0xA, 0xB, 100, "h_outer"), "create H_outer");
+        chk(nreg.subdivide_pane(0xD1, 0xB, 0xD2, 0xC, SplitEdge::Bottom, 80, "v_mid"), "create V_mid");
+        chk(nreg.subdivide_pane(0xD2, 0xC, 0xD3, 0xD, SplitEdge::Right, 96, "h_inner"), "create H_inner");
+        chk(nreg.depth_of(0xD3) == 3u, "3-level H->V->H depth");
+        const auto flat_res = nreg.remove_pane_cascading(0xD2, 0xB);
+        const auto* g_outer = nreg.find(0xD1);
+        chk(flat_res.outcome == RemoveOutcome::CollapsedToSingle && nreg.find(0xD2) == nullptr &&
+            nreg.find(0xD3) == nullptr && g_outer && g_outer->panes.size() == 3u &&
+            g_outer->panes[0].pane_id == 0xA && g_outer->panes[1].pane_id == 0xC && g_outer->panes[2].pane_id == 0xD,
+            "same-axis flattening collapses redundant nested H_inner into H_outer");
+
+        // 9d. Bottom-panel (CenterVertShell 0x1A3) SEH host & nested-split classification + wide Timeline drop zone
+        struct FakeCtrl2 { uintptr_t vtbl; int32_t uses; int32_t weaks; };
+        static uintptr_t s_vt_d[2] = { 0x100000ULL, 0ULL };
+        static uintptr_t s_vt_c[2] = { 0x100000ULL, 0ULL };
+        static uintptr_t s_vt_b[2] = { 0x100000ULL, 0ULL };
+        const uintptr_t kVtD = reinterpret_cast<uintptr_t>(s_vt_d);
+        const uintptr_t kVtC = reinterpret_cast<uintptr_t>(s_vt_c);
+        const uintptr_t kVtB = reinterpret_cast<uintptr_t>(s_vt_b);
+        FakeCtrl2 live{ 0, 3, 3 };
+        alignas(16) uint8_t b_ov[0x290]{}, b_oh[0x290]{}, b_cv[0x290]{}, b_cmd_d[0x290]{}, b_flt_d[0x290]{};
+        alignas(16) uint8_t b_bh[0x290]{}, b_bv[0x290]{};
+        alignas(16) uint8_t b_tl[0x2C0]{}, b_cmd_b[0x2C0]{}, b_flt_b[0x2C0]{}, b_sub_b[0x2C0]{};
+        alignas(16) uint8_t sl[off::kSlotSize * 4]{}, tb[off::kBoothTabEntrySize * 2]{};
+        auto put64 = [](uint8_t* p, size_t o, uint64_t v) { std::memcpy(p + o, &v, 8); };
+        auto put32 = [](uint8_t* p, size_t o, uint32_t v) { std::memcpy(p + o, &v, 4); };
+        auto mk_dock = [&](uint8_t* d, void* par, FakeCtrl2* pc, uint32_t sc, DockOrient ori, uint32_t fl) {
+            put64(d, off::kViewVtable, kVtD); put64(d, off::kViewParentWeakPx, reinterpret_cast<uint64_t>(par));
+            put64(d, off::kViewParentWeakCtrl, reinterpret_cast<uint64_t>(pc)); put32(d, off::kViewVisible, 1u);
+            put64(d, off::kDockSlotsBegin, reinterpret_cast<uint64_t>(sl));
+            put64(d, off::kDockSlotsEnd, reinterpret_cast<uint64_t>(sl + static_cast<size_t>(sc) * off::kSlotSize));
+            put64(d, off::kDockSlotsCap, reinterpret_cast<uint64_t>(sl + off::kSlotSize * 4));
+            put32(d, off::kDockOrientation, static_cast<uint32_t>(ori)); put32(d, off::kDockFlags, fl);
+        };
+        auto mk_booth = [&](uint8_t* b, void* par, FakeCtrl2* pc, uint32_t bfl) {
+            put64(b, off::kViewVtable, kVtB); put64(b, off::kViewParentWeakPx, reinterpret_cast<uint64_t>(par));
+            put64(b, off::kViewParentWeakCtrl, reinterpret_cast<uint64_t>(pc)); put32(b, off::kViewVisible, 1u);
+            put64(b, off::kBoothTabsBegin, reinterpret_cast<uint64_t>(tb));
+            put64(b, off::kBoothTabsEnd, reinterpret_cast<uint64_t>(tb + off::kBoothTabEntrySize));
+            put32(b, off::kBoothFlags, bfl);
+        };
+        mk_dock(b_ov,    nullptr, nullptr, 1, DockOrient::Vertical,   0x0109u);
+        mk_dock(b_oh,    b_ov,    &live,   4, DockOrient::Horizontal, 0x008Fu);
+        mk_dock(b_cv,    b_oh,    &live,   3, DockOrient::Vertical,   0x01A3u);
+        mk_dock(b_cmd_d, b_cv,    &live,   1, DockOrient::Vertical,   0x0008u);
+        mk_dock(b_flt_d, nullptr, nullptr, 1, DockOrient::Horizontal, 0x0008u);
+        mk_dock(b_bh,    b_cv,    &live,   2, DockOrient::Horizontal, dock_flags::kNestedSplit);
+        mk_dock(b_bv,    b_bh,    &live,   2, DockOrient::Vertical,   dock_flags::kNestedSplit);
+        mk_booth(b_tl,    b_cv,    &live, 0x0007u);
+        mk_booth(b_cmd_b, b_cmd_d, &live, 0x0140u);
+        mk_booth(b_flt_b, b_flt_d, &live, 0x00C0u);
+        mk_booth(b_sub_b, b_bv,    &live, 0x0007u);
+
+        void* out_p = nullptr;
+        const auto hb = seh::classify_booth_host_seh(b_tl, kVtB, kVtD, kVtC, out_p);
+        chk(hb.eligible && hb.host_kind == SplitHostKind::BottomDock && out_p == b_cv, "accept bottom Timeline booth");
+        chk(!seh::classify_booth_host_seh(b_cmd_b, kVtB, kVtD, kVtC, out_p).eligible, "reject Command Bar booth");
+        chk(!seh::classify_booth_host_seh(b_flt_b, kVtB, kVtD, kVtC, out_p).eligible, "reject floating booth");
+        chk(!seh::is_nested_split_dock_seh(b_cv, kVtD, kVtC) && !seh::is_nested_split_dock_seh(b_oh, kVtD, kVtC),
+            "reject main-shell docks");
+        const auto c_bh = seh::classify_nested_split_dock_seh(b_bh, kVtD, kVtC);
+        const auto c_bv = seh::classify_nested_split_dock_seh(b_bv, kVtD, kVtC);
+        chk(c_bh.is_managed_split && c_bh.root_host_kind == SplitHostKind::BottomDock && c_bh.nesting_depth == 1u,
+            "recognize bottom horizontal split");
+        chk(c_bv.is_managed_split && c_bv.root_host_kind == SplitHostKind::NestedSplit && c_bv.nesting_depth == 2u,
+            "recognize nested vertical sub-split inside bottom dock");
+        chk(seh::classify_booth_host_seh(b_sub_b, kVtB, kVtD, kVtC, out_p).eligible,
+            "bottom nested booth eligible for further division");
+
+        const auto h_wide = hit_test_panel_drop_zone({ 0, 0, 2786, 455 }, { 0, 0, 2786, 26 }, 110, 220, DropZoneConfig{}, 1.0f, 1u, true);
+        chk(h_wide.zone == DropZoneKind::LeftSplit && h_wide.marker_rect.height() == 455, "wide 2786px bottom Timeline hits LeftSplit at x=110");
+
+        // 9e. Vertical divider drag, IDC_SIZENS cursor, nested T-junction hit-test & INI v2 nested + bottom round-trip
+        chk(resolve_divider_cursor_id(true, false, DockOrient::Vertical) == IDC_SIZENS, "vertical split divider -> IDC_SIZENS");
+        VerticalDividerDragSession vs;
+        std::vector<int32_t> vh;
+        int32_t vdy = 0;
+        chk(vs.begin(0xDF01, 0u, 200, { 0xB1, 0xB2 }, { 160, 160 }, 80, {}, DockOrient::Vertical) &&
+            vs.update(240, vh, &vdy) && vdy == 40 && vh[0] == 200 && vh[1] == 120 &&
+            vs.update(900, vh, &vdy) && vh[0] == 240 && vh[1] == 80,
+            "vertical-axis divider drag & min_h clamping");
+
+        SplitRegistry preg;
+        chk(preg.create_split(0xD30, 0xCE, 0xE1, 0xE2, 120, "bottom_row", DockOrient::Horizontal, SplitHostKind::BottomDock), "persist bottom H");
+        chk(preg.subdivide_pane(0xD30, 0xE2, 0xD31, 0xE3, SplitEdge::Bottom, 80, "bottom_col1_v"), "persist bottom V");
+        chk(preg.update_pane_ratios(0xD30, { 0xE1, 0xD31 }, { 1800, 986 }), "persist bottom ratio");
+        const auto lo_n = compute_nested_split_layout(preg, 0xD30, { 0, 0, 404, 404 }, 4);
+        chk(lo_n.leaf_panes.size() == 3u && lo_n.dividers.size() == 2u &&
+            hit_test_nested_dividers(lo_n, 330, 202, 5).split_dock_id == 0xD31,
+            "nested layout & horizontal seam hit-test");
+        SplitRegistry restored;
+        const auto parsed = deserialize_splits_ini(serialize_splits_ini(export_registry_to_persisted(preg)));
+        chk(import_persisted_to_registry(parsed, restored) && restored.size() == 2u, "INI v2 nested + bottom round-trip");
+        chk(classify_split_dock_health(2u, true, { 0, 0, 240, 400 }, { {0, 0, 240, 390}, {0, 394, 240, 400} }, DockOrient::Vertical) ==
+            SplitDockHealthAction::RepairDegenerateGeometry, "vertical split degenerate height health check");
+    }
+
     if (fails == 0) {
         std::printf("  [PASS] Side-by-Side Panel Docking tests (zones/DPI/drag/lifecycle)   (ALL PASSED)\n");
     }
