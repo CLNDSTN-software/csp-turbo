@@ -959,6 +959,24 @@ private:
         if (!done_job || !done_job->done || !active_ || active_->session_gen != done_job->gen) {
             return;
         }
+        const auto& res_a = done_job->result;
+        if (const char* bp = paths::smart_fill_bench_u8(); bp && bp[0]) {
+            FILE* f = nullptr;
+            if (fopen_s(&f, bp, "a") == 0 && f) {
+                std::fprintf(f, "t=%llu [SMART-GAP] seed=(%d,%d) pins=%zu pinch=%zu thresh=%u phase=%u border=%d sealed=%d specks=%u max_gap=%d w=[",
+                    static_cast<unsigned long long>(GetTickCount64()),
+                    active_->seed_x, active_->seed_y,
+                    res_a.leak_pins.size(), res_a.pinch_pins.size(),
+                    static_cast<unsigned>(res_a.chosen_thresh), static_cast<unsigned>(res_a.phase_used),
+                    res_a.border_leaked ? 1 : 0, res_a.border_sealed ? 1 : 0,
+                    static_cast<unsigned>(res_a.specks_sanitized), active_->max_gap_px);
+                for (size_t i = 0; i < res_a.leak_pins.size() && i < 8u; ++i) {
+                    std::fprintf(f, "%s%d", i ? "," : "", res_a.leak_pins[i].width_px);
+                }
+                std::fprintf(f, "]\n");
+                std::fclose(f);
+            }
+        }
         active_->trace         = std::move(done_job->trace);
         active_->leak_pins     = std::move(done_job->result.leak_pins);
         active_->pinch_pins    = std::move(done_job->result.pinch_pins);
