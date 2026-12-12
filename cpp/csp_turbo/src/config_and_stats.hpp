@@ -294,6 +294,8 @@ struct TurboConfigExt {
     // v1.0.2 Experimental (Tools / Smart Fill): Ctrl+Shift Quick Unfill on Fill tool
     bool     exp_smart_fill_quick_unfill    = true;
     uint32_t smart_fill_unfill_mode         = 0u;  // 0=Transparent (default), 1=Secondary color
+    // v1.0.2 (Tools / Smart Fill): Interactive gap-fill suggestion buttons/pins (1=ON default, 0=OFF)
+    uint32_t smart_fill_gap_suggestions     = 1u;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1021,6 +1023,8 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.exp_smart_fill_quick_unfill    = GetPrivateProfileIntW(L"csp_turbo", L"exp_smart_fill_quick_unfill", 1, ini_path) != 0;
     ext.smart_fill_unfill_mode         = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"smart_fill_unfill_mode", 0, ini_path), 0, 1));
+    ext.smart_fill_gap_suggestions     =
+        (GetPrivateProfileIntW(L"csp_turbo", L"smart_fill_gap_suggestions", 1, ini_path) != 0) ? 1u : 0u;
     return ext;
 }
 
@@ -1200,6 +1204,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         }
         add_bool("exp_smart_fill_quick_unfill",         ext->exp_smart_fill_quick_unfill);
         add_u32 ("smart_fill_unfill_mode",              std::min<uint32_t>(ext->smart_fill_unfill_mode, 1u));
+        add_u32 ("smart_fill_gap_suggestions",          ext->smart_fill_gap_suggestions != 0u ? 1u : 0u);
     }
 
     std::string existing;

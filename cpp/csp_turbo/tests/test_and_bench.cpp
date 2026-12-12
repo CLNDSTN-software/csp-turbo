@@ -11313,6 +11313,213 @@ static int run_smart_fill_retro_unfill_tests() {
                 ++fails;
             }
         }
+
+        // 11. Gap Fill Suggestions toggle: ABI offsets, default=1, INI round-trip, pin suppression & immediate clear, Wintab phase-1 pending_ preservation
+        {
+            static_assert(sizeof(TurboConfig) == 828u, "TurboConfig Gen-0 ABI size changed!");
+            static_assert(kTurboConfigExtOffset == 832u, "kTurboConfigExtOffset changed!");
+            static_assert(offsetof(TurboConfigExt, smart_fill_unfill_mode) == 744u, "TurboConfigExt existing field offset shifted!");
+            static_assert(offsetof(TurboConfigExt, smart_fill_gap_suggestions) == 748u, "smart_fill_gap_suggestions offset unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 752u, "TurboConfigExt size unexpected!");
+            static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
+
+            TurboConfig def_cfg{};
+            TurboConfigExt def_ext{};
+            bool ok = (def_ext.smart_fill_gap_suggestions == 1u) &&
+                       smart_fill_should_suggest_gaps(true, true, true, true, 1u) &&
+                      !smart_fill_should_suggest_gaps(true, true, true, true, 0u) &&
+                      !smart_fill_should_suggest_gaps(false, true, true, true, 1u) &&
+                      !smart_fill_should_suggest_gaps(true, true, true, false, 1u);
+
+            wchar_t tmp_dir[MAX_PATH]{};
+            GetTempPathW(MAX_PATH, tmp_dir);
+            std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_gap_sugg_test.ini";
+            def_ext.smart_fill_gap_suggestions = 0u;
+            save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
+            const TurboConfigExt loaded0 = load_config_ext(tmp_ini.c_str());
+            def_ext.smart_fill_gap_suggestions = 1u;
+            save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
+            const TurboConfigExt loaded1 = load_config_ext(tmp_ini.c_str());
+            DeleteFileW(tmp_ini.c_str());
+            ok = ok && (loaded0.smart_fill_gap_suggestions == 0u) && (loaded1.smart_fill_gap_suggestions == 1u);
+
+            static int s_gap_inv = 0;
+            s_gap_inv = 0;
+            CspSmartFillBridge br;
+            br.init(nullptr);
+            SmartFillHostCallbacks cbs{};
+            cbs.invalidate_canvas_fn = []() { ++s_gap_inv; };
+            br.set_host_callbacks(cbs);
+
+            CanvasViewportTransform xf{};
+            xf.valid = true; xf.clip_x0 = 0; xf.clip_y0 = 0; xf.clip_x1 = 1000; xf.clip_y1 = 800;
+            SmartFillLeakPin lp{}; lp.cx = 200.0; lp.cy = 150.0; lp.has_center = true; lp.x = 200; lp.y = 150; lp.width_px = 14;
+            SmartFillPinchPin pp{}; pp.x = 300.0; pp.y = 150.0;
+            br.set_test_session_pins(xf, { lp }, { pp });
+
+            double wx = 0.0, wy = 0.0;
+            xf.canvas_to_client(200.0, 150.0, wx, wy);
+            ok = ok && br.needs_overlay() && (br.active_leak_pin_count() == 1u);
+            ok = ok && (br.test_hit_test_pins(wx, wy, 16.0, true).kind == SmartFillPinHitKind::LeakPin);
+            ok = ok && (br.test_hit_test_pins(wx, wy, 16.0, false).kind == SmartFillPinHitKind::None);
+
+            br.on_settings_changed(true, false);
+            ok = ok && !br.gap_suggestions_enabled() && (br.active_leak_pin_count() == 0u) &&
+                       (br.active_pinch_pin_count() == 0u) && !br.needs_overlay() && (s_gap_inv >= 1) &&
+                       (br.test_hit_test_pins(wx, wy, 16.0, true).kind == SmartFillPinHitKind::None);
+
+            // Wintab phase-1 fix: clearing previous active session preserves pending_ for the incoming stroke
+            br.set_test_active_and_pending_for_phase1();
+            br.clear_active_session_only(false);
+            ok = ok && !br.has_active_session() && br.has_pending_session();
+            br.commit_and_clear_session(false);
+
+            if (!ok) {
+                std::printf("  [FAIL] 11 Gap Fill Suggestions toggle / ABI / INI / bridge test failed!\n");
+                ++fails;
+            }
+        }
+
+        // 12. Multi-hop downstream gap suggestions past initial gap fill (chained leaks, mixed widths, user Open, corridor 0 FP)
+        {
+            auto find_pin_near = [](const std::vector<SmartFillLeakPin>& pins, double x, double y, double tol) -> const SmartFillLeakPin* {
+                for (const auto& p : pins) {
+                    if (std::hypot(p.center_x() - x, p.center_y() - y) <= tol) return &p;
+                }
+                return nullptr;
+            };
+            bool ok = true;
+
+            // 12a. Wider gap past narrower initial gap: Room A --12px--> Room B --48px--> Exterior
+            {
+                const int32_t W = 700, H = 440;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 60, 80, 240, 320, 4);
+                draw_rect_wall(rgba, W, H, 236, 80, 440, 320, 4);
+                erase_box(rgba, W, H, 234, 194, 242, 205); // G1: 12px
+                erase_box(rgba, W, H, 434, 176, 442, 223); // G2: 48px
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1, m2;
+                run_tiled_roi(W, H, 0, 0, rgba, 150, 200, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 150, 200, nullptr, 0, 512);
+                const auto* p1 = find_pin_near(ba.leak_pins, 238.0, 200.0, 10.0);
+                const auto* p2 = find_pin_near(ba.leak_pins, 438.0, 200.0, 12.0);
+                bool ok_a = (ba.leak_pins.size() == 2u) && p1 && p2;
+                if (ok_a) {
+                    SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = p2->dam_cells;
+                    sf::fill::smart::SmartFillTrace tr2{};
+                    run_tiled_roi(W, H, 0, 0, rgba, 150, 200, 0, { op }, tr2, m2);
+                    ok_a = (m2[200u * W + 150u] >= 200u) && (m2[200u * W + 340u] >= 200u) && (m2[10u * W + 10u] == 0u);
+                }
+                if (!ok_a) { std::printf("  [FAIL] 12a 12px->48px->ext multi-hop failed (pins=%zu)!\n", ba.leak_pins.size()); ok = false; }
+            }
+
+            // 12b. Narrower gaps past wider initial gap: Room A --80px--> Room B --(36px & 6px)--> Exterior
+            {
+                const int32_t W = 760, H = 520;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 80, 100, 320, 380, 4);
+                draw_rect_wall(rgba, W, H, 316, 100, 580, 380, 4);
+                erase_box(rgba, W, H, 314, 200, 322, 279); // G1: 80px
+                erase_box(rgba, W, H, 574, 222, 582, 257); // G2: 36px
+                erase_box(rgba, W, H, 445, 374, 450, 382); // G3: 6px
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m;
+                run_tiled_roi(W, H, 0, 0, rgba, 200, 240, 0, {}, tr, m);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 200, 240, nullptr, 0, 512);
+                const bool ok_b = (ba.leak_pins.size() == 3u) &&
+                                  find_pin_near(ba.leak_pins, 318.0, 240.0, 14.0) &&
+                                  find_pin_near(ba.leak_pins, 578.0, 240.0, 12.0) &&
+                                  find_pin_near(ba.leak_pins, 448.0, 378.0, 10.0);
+                if (!ok_b) { std::printf("  [FAIL] 12b 80px->36px&6px multi-hop failed (pins=%zu)!\n", ba.leak_pins.size()); ok = false; }
+            }
+
+            // 12c. Enclosed wider downstream gap: Room A --18px--> Room B --24px--> Room C (all enclosed)
+            {
+                const int32_t W = 680, H = 360;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 40, 50, 220, 290, 4);
+                draw_rect_wall(rgba, W, H, 216, 50, 420, 290, 4);
+                draw_rect_wall(rgba, W, H, 416, 50, 620, 290, 4);
+                erase_box(rgba, W, H, 214, 161, 222, 178); // G1: 18px
+                erase_box(rgba, W, H, 414, 158, 422, 181); // G2: 24px
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m;
+                run_tiled_roi(W, H, 0, 0, rgba, 130, 170, 0, {}, tr, m);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 130, 170, nullptr, 0, 512);
+                const bool ok_c = (ba.leak_pins.size() == 2u) &&
+                                  find_pin_near(ba.leak_pins, 218.0, 170.0, 10.0) &&
+                                  find_pin_near(ba.leak_pins, 418.0, 170.0, 10.0);
+                if (!ok_c) { std::printf("  [FAIL] 12c 18px->24px enclosed multi-hop failed (pins=%zu)!\n", ba.leak_pins.size()); ok = false; }
+            }
+
+            // 12d. User Open (Let Through) -> Room B --16px--> Exterior suggests G2 without re-pinning Open
+            {
+                const int32_t W = 620, H = 360;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 60, 60, 240, 280, 4);
+                draw_rect_wall(rgba, W, H, 236, 60, 440, 280, 4);
+                erase_box(rgba, W, H, 434, 162, 442, 177); // G2: 16px
+                SmartFillVirtualOp open_op{};
+                open_op.kind = SmartFillOpKind::Open;
+                open_op.ax = 232.0; open_op.ay = 170.0; open_op.bx = 244.0; open_op.by = 170.0;
+                open_op.pin_x = 238.0; open_op.pin_y = 170.0;
+                open_op.cells = smart_fill_line_cells(232.0, 170.0, 244.0, 170.0, 2.0, 0, 0, W, H);
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m;
+                run_tiled_roi(W, H, 0, 0, rgba, 150, 170, 0, { open_op }, tr, m);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, { open_op }, false, 0, 64, 0, 150, 170, nullptr, 0, 512);
+                const bool ok_d = (m[10u * W + 10u] >= 200u) && (ba.leak_pins.size() == 1u) &&
+                                  find_pin_near(ba.leak_pins, 438.0, 170.0, 10.0) &&
+                                  !find_pin_near(ba.leak_pins, 238.0, 170.0, 10.0);
+                if (!ok_d) { std::printf("  [FAIL] 12d Open->RoomB->16px ext failed (pins=%zu)!\n", ba.leak_pins.size()); ok = false; }
+            }
+
+            // 12e. Straight constant-width 40x80 corridor inside downstream Room B -> 0 false-positive pins!
+            {
+                const int32_t W = 720, H = 360;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 40, 60, 200, 280, 4);
+                draw_rect_wall(rgba, W, H, 196, 60, 344, 280, 4);
+                draw_rect_wall(rgba, W, H, 416, 60, 600, 280, 4);
+                for (int32_t x = 340; x <= 420; ++x)
+                    for (int32_t t = 0; t < 4; ++t) { put_rgba(rgba, W, H, x, 146 + t, 255); put_rgba(rgba, W, H, x, 190 + t, 255); }
+                erase_box(rgba, W, H, 338, 150, 422, 189);
+                erase_box(rgba, W, H, 194, 164, 202, 175); // G1: 12px
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m;
+                run_tiled_roi(W, H, 0, 0, rgba, 120, 170, 0, {}, tr, m);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 120, 170, nullptr, 0, 512);
+                const bool ok_e = (ba.leak_pins.size() == 1u) && find_pin_near(ba.leak_pins, 198.0, 170.0, 10.0);
+                if (!ok_e) { std::printf("  [FAIL] 12e downstream corridor 0 FP failed (pins=%zu)!\n", ba.leak_pins.size()); ok = false; }
+            }
+
+            // 12f. 3-hop chain (12px -> 14px -> 48px -> ext) + sequential dam refill retains remaining gaps
+            {
+                const int32_t W = 880, H = 420;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 40, 70, 220, 330, 4);
+                draw_rect_wall(rgba, W, H, 216, 70, 420, 330, 4);
+                draw_rect_wall(rgba, W, H, 416, 70, 640, 330, 4);
+                erase_box(rgba, W, H, 214, 194, 222, 205); // G1: 12px
+                erase_box(rgba, W, H, 414, 193, 422, 206); // G2: 14px
+                erase_box(rgba, W, H, 634, 176, 642, 223); // G3: 48px
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1, m2;
+                run_tiled_roi(W, H, 0, 0, rgba, 130, 200, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 130, 200, nullptr, 0, 512);
+                const auto* p3 = find_pin_near(ba.leak_pins, 638.0, 200.0, 12.0);
+                bool ok_f = (ba.leak_pins.size() == 3u) &&
+                            find_pin_near(ba.leak_pins, 218.0, 200.0, 10.0) &&
+                            find_pin_near(ba.leak_pins, 418.0, 200.0, 10.0) && p3;
+                if (ok_f) {
+                    SmartFillVirtualOp op3{}; op3.kind = SmartFillOpKind::Dam; op3.cells = p3->dam_cells;
+                    sf::fill::smart::SmartFillTrace tr2{};
+                    run_tiled_roi(W, H, 0, 0, rgba, 130, 200, 0, { op3 }, tr2, m2);
+                    const auto ba2 = analyze_smart_fill_bottlenecks(tr2, 0, 0, { op3 }, false, 0, 64, 0, 130, 200, nullptr, 0, 512);
+                    ok_f = (m2[200u * W + 130u] >= 200u) && (m2[200u * W + 320u] >= 200u) &&
+                           (m2[200u * W + 530u] >= 200u) && (m2[10u * W + 10u] == 0u) &&
+                           (ba2.leak_pins.size() == 2u);
+                }
+                if (!ok_f) { std::printf("  [FAIL] 12f 3-hop + sequential refill failed (pins=%zu)!\n", ba.leak_pins.size()); ok = false; }
+            }
+
+            if (!ok) ++fails;
+        }
     }
 
     if (fails == 0) {
