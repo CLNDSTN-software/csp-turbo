@@ -1236,6 +1236,7 @@ public:
     ) {
         std::wstring base_cp_path;
         std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> latest_tiles;
+        std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> live_layer_dims;
         PreviewBlobInput chosen_preview{};
         bool have_preview = false;
         if (override_preview && override_preview->png_bytes.size() >= 16u) {
@@ -1350,17 +1351,31 @@ public:
                                 ov.raw_pixels.assign(b, b + bn);
                             }
                         }
-                        latest_tiles[eid][ov.tile_index] = std::move(ov);
+                        LiveLayerExternalKey lk{};
+                        if (parse_live_layer_external_key(eid, lk)) {
+                            std::string norm = "live:" + lk.uuid_hex + (lk.is_mask ? ":m" : ":r");
+                            auto& dims = live_layer_dims[norm];
+                            if (lk.tiles_x > dims.first)  dims.first  = lk.tiles_x;
+                            if (lk.tiles_y > dims.second) dims.second = lk.tiles_y;
+                            latest_tiles[norm][ov.tile_index] = std::move(ov);
+                        } else {
+                            latest_tiles[eid][ov.tile_index] = std::move(ov);
+                        }
                     }
                     sq.finalize(st);
                 }
             }
         }
 
-        // Flatten map -> splice_clip_tiles
+        // Flatten map -> splice_clip_tiles (restoring max tiles_x x tiles_y onto normalized live keys!)
         std::unordered_map<std::string, std::vector<ClipTileOverride>> by_ext;
         for (auto& kv : latest_tiles) {
-            auto& vec = by_ext[kv.first];
+            std::string out_key = kv.first;
+            auto dit = live_layer_dims.find(kv.first);
+            if (dit != live_layer_dims.end() && dit->second.first > 0u && dit->second.second > 0u) {
+                out_key = kv.first + ":" + std::to_string(dit->second.first) + "x" + std::to_string(dit->second.second);
+            }
+            auto& vec = by_ext[out_key];
             vec.reserve(kv.second.size());
             for (auto& tkv : kv.second) {
                 vec.push_back(std::move(tkv.second));

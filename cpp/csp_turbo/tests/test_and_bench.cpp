@@ -15154,6 +15154,57 @@ static int run_backup_and_custom_ui_fix_tests() {
         }
     }
 
+    // 8. Newly Created Unmapped Layer WAL Backup, One-Time Seeding, .clip Synthesis & Auto-Promotion
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring root = std::wstring(tmp_dir) + L"csp_turbo_live_layer_hist_" +
+                                  std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                  std::to_wstring(GetTickCount64());
+        history_util::ensure_directory_recursive(root);
+        const std::wstring base_clip = root + L"\\base.clip";
+        const std::wstring rec1_clip = root + L"\\rec1.clip";
+        const std::wstring rec2_clip = root + L"\\rec2.clip";
+        const std::string ext_a = "extrnlidA0A1A2A3A4A5A6A7A8A9AAABACADAEAF";
+        const std::string uuid_a = "0102030405060708090A0B0C0D0E0F10";
+        const std::string uuid_b = "79FDA3B5E2114E8A1122334455667788";
+        std::vector<uint8_t> empty_tile(64u * 64u * 5u, 0u);
+        std::string err;
+        bool ok = build_synthetic_test_clip(base_clip, ext_a, { empty_tile, empty_tile, empty_tile, empty_tile }, 64, 64, err);
+        if (ok) {
+            TurboConfig hcfg{};
+            hcfg.enabled                             = true;
+            hcfg.feature_file_history                = true;
+            hcfg.history_debounce_ms                 = 1000u;
+            hcfg.history_checkpoint_idle_sec         = 60u;
+            hcfg.history_replace_stock_autorecovery  = true;
+            wcsncpy_s(hcfg.history_dir, 260, root.c_str(), _TRUNCATE);
+            TurboStats hstats{};
+            auto eng = std::make_unique<RunningFileHistoryEngine>();
+            eng->init(nullptr, hcfg, &hstats);
+            ok = eng->test_live_unmapped_layer_backup_flow(
+                base_clip, "doc_live_layer_test", uuid_a, uuid_b, rec1_clip, rec2_clip, err);
+            eng->shutdown(false);
+            eng.reset();
+        }
+        DeleteFileW(base_clip.c_str());
+        DeleteFileW(rec1_clip.c_str());
+        DeleteFileW(rec2_clip.c_str());
+        DeleteFileW((root + L"\\history.db").c_str());
+        DeleteFileW((root + L"\\history.db-wal").c_str());
+        DeleteFileW((root + L"\\history.db-shm").c_str());
+        RemoveDirectoryW((root + L"\\checkpoints").c_str());
+        RemoveDirectoryW((root + L"\\recovered").c_str());
+        RemoveDirectoryW((root + L"\\atomic_guard").c_str());
+        RemoveDirectoryW(root.c_str());
+        if (!ok) {
+            std::printf("  [FAIL] New unmapped layer WAL backup + .clip synthesis + auto-promote: %s\n", err.c_str());
+            ++fails;
+        } else {
+            std::printf("  [PASS] New unmapped layer WAL backup + .clip synthesis + auto-promote (OK)\n");
+        }
+    }
+
     return fails;
 }
 
