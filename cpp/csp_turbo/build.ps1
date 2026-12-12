@@ -3,7 +3,9 @@
     [switch]$SkipTests,
     [switch]$SkipShim,
     [switch]$OptTests,
-    [switch]$ReleaseSingleDll
+    [switch]$ReleaseSingleDll,
+    [switch]$BuildInstaller,
+    [string]$InstallerDll = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -175,9 +177,14 @@ function Wait-ClJobs([array]$jobs) {
     if ($failed) { throw "One or more cl.exe compile jobs failed." }
 }
 
+if ($BuildInstaller -and -not $InstallerDll -and -not $ReleaseSingleDll -and -not (Test-Path "$bindir\CSP-Turbo.dll")) {
+    $ReleaseSingleDll = $true
+}
+$installerOnly = $BuildInstaller -and (-not $ReleaseSingleDll) -and ($InstallerDll -ne '' -or (Test-Path "$bindir\CSP-Turbo.dll"))
+
 # 2. Build static smart_fill.lib if missing or any source/header changed
 $sfSrcNewest = (Get-ChildItem "$sfSrc\*.cpp","$sfSrc\*.hpp","$sfInc\sf\*\*.hpp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
-$needSfLib = $Clean -or -not (Test-Path $sfLib) -or ($sfSrcNewest -and ((Get-Item $sfLib).LastWriteTimeUtc -lt $sfSrcNewest))
+$needSfLib = (-not $installerOnly) -and ($Clean -or -not (Test-Path $sfLib) -or ($sfSrcNewest -and ((Get-Item $sfLib).LastWriteTimeUtc -lt $sfSrcNewest)))
 if ($needSfLib) {
     Write-Host "=== Building smart_fill.lib ==="
     $sfObjDir = "$build\sf"
@@ -196,7 +203,7 @@ $rebuiltPchTest = $false
 $pchRel         = "$build\pch_rel.pch"
 $pchRelObj      = "$build\pch_rel.obj"
 
-if (-not $ReleaseSingleDll -and ((Test-NeedBuild $pchO2 @($pchSrc) $pchHdrTime) -or -not (Test-Path $pchO2Obj))) {
+if (-not $installerOnly -and -not $ReleaseSingleDll -and ((Test-NeedBuild $pchO2 @($pchSrc) $pchHdrTime) -or -not (Test-Path $pchO2Obj))) {
     $rebuiltPchO2 = $true
     $pchJobs += Start-ClJob 'pch_o2' @(
         '/nologo','/utf-8','/std:c++20','/O2','/arch:AVX2','/cgthreads8','/EHsc','/W3','/DNOMINMAX',
@@ -214,7 +221,7 @@ if ($ReleaseSingleDll -and ((Test-NeedBuild $pchRel @($pchSrc) $pchHdrTime) -or 
         '/Yc"pch.hpp"',"`"/Fp$pchRel`"",'/c',"`"$pchSrc`"","`"/Fo$pchRelObj`""
     )
 }
-if (-not $SkipTests -and (-not $OptTests) -and ((Test-NeedBuild $pchTest @($pchSrc) $pchHdrTime) -or -not (Test-Path $pchTestObj))) {
+if (-not $installerOnly -and -not $SkipTests -and (-not $OptTests) -and ((Test-NeedBuild $pchTest @($pchSrc) $pchHdrTime) -or -not (Test-Path $pchTestObj))) {
     $rebuiltPchTest = $true
     $pchJobs += Start-ClJob "pch_$pchTestTag" @(
         '/nologo','/utf-8','/std:c++20',$pchTestFlag,'/arch:AVX2','/EHsc','/W3','/DNOMINMAX',
@@ -231,7 +238,7 @@ if ($pchJobs.Count -gt 0) {
 # 4. Launch ALL dirty translation units IN PARALLEL (reusing shared .objs + PCHs!)
 $jobs = @()
 
-if (-not $SkipTests) {
+if (-not $installerOnly -and -not $SkipTests) {
     if (Test-NeedBuild "$build\kernels_ref.obj" @("$root\src\kernels_ref.cpp") $coreHdrTime) {
         $jobs += Start-ClJob 'kernels_ref' @('/nologo','/std:c++20','/O2','/GL-','/EHsc','/W3',"`"/I$root\include`"","`"/I$root\src`"",'/c',"`"$root\src\kernels_ref.cpp`"","`"/Fo$build\kernels_ref.obj`"")
     }
@@ -240,19 +247,21 @@ if (-not $SkipTests) {
     }
 }
 
-if (Test-NeedBuild "$build\kernels_avx2.obj" @("$root\src\kernels_avx2.cpp") $coreHdrTime) {
-    $jobs += Start-ClJob 'kernels_avx2' @('/nologo','/std:c++20','/O2','/arch:AVX2','/EHsc','/W3',"`"/I$root\include`"","`"/I$root\src`"",'/c',"`"$root\src\kernels_avx2.cpp`"","`"/Fo$build\kernels_avx2.obj`"")
-}
-if (Test-NeedBuild "$build\kernels_phase2_avx2.obj" @("$root\src\kernels_phase2_avx2.cpp") $coreHdrTime) {
-    $jobs += Start-ClJob 'kernels_p2_avx2' @('/nologo','/std:c++20','/O2','/arch:AVX2','/EHsc','/W3',"`"/I$root\include`"","`"/I$root\src`"",'/c',"`"$root\src\kernels_phase2_avx2.cpp`"","`"/Fo$build\kernels_phase2_avx2.obj`"")
-}
-if (Test-NeedBuild "$build\hook_x64.obj" @("$root\src\hook_x64.cpp") $hookHdrTime) {
-    $jobs += Start-ClJob 'hook_x64' @('/nologo','/std:c++20','/O2','/arch:AVX2','/EHsc','/W3',"`"/I$root\include`"","`"/I$root\src`"",'/c',"`"$root\src\hook_x64.cpp`"","`"/Fo$build\hook_x64.obj`"")
+if (-not $installerOnly) {
+    if (Test-NeedBuild "$build\kernels_avx2.obj" @("$root\src\kernels_avx2.cpp") $coreHdrTime) {
+        $jobs += Start-ClJob 'kernels_avx2' @('/nologo','/std:c++20','/O2','/arch:AVX2','/EHsc','/W3',"`"/I$root\include`"","`"/I$root\src`"",'/c',"`"$root\src\kernels_avx2.cpp`"","`"/Fo$build\kernels_avx2.obj`"")
+    }
+    if (Test-NeedBuild "$build\kernels_phase2_avx2.obj" @("$root\src\kernels_phase2_avx2.cpp") $coreHdrTime) {
+        $jobs += Start-ClJob 'kernels_p2_avx2' @('/nologo','/std:c++20','/O2','/arch:AVX2','/EHsc','/W3',"`"/I$root\include`"","`"/I$root\src`"",'/c',"`"$root\src\kernels_phase2_avx2.cpp`"","`"/Fo$build\kernels_phase2_avx2.obj`"")
+    }
+    if (Test-NeedBuild "$build\hook_x64.obj" @("$root\src\hook_x64.cpp") $hookHdrTime) {
+        $jobs += Start-ClJob 'hook_x64' @('/nologo','/std:c++20','/O2','/arch:AVX2','/EHsc','/W3',"`"/I$root\include`"","`"/I$root\src`"",'/c',"`"$root\src\hook_x64.cpp`"","`"/Fo$build\hook_x64.obj`"")
+    }
 }
 
 $verDepsDev = @("$root\src\dllmain.cpp", $pchO2, $versionFile)
-$needDllmainDev = (-not $ReleaseSingleDll) -and ($rebuiltPchO2 -or $needSfLib -or -not (Test-Path $verHdrDev) -or (Test-NeedBuild "$build\dllmain.obj" $verDepsDev $allHdrTime))
-if (-not $ReleaseSingleDll) {
+$needDllmainDev = (-not $installerOnly) -and (-not $ReleaseSingleDll) -and ($rebuiltPchO2 -or $needSfLib -or -not (Test-Path $verHdrDev) -or (Test-NeedBuild "$build\dllmain.obj" $verDepsDev $allHdrTime))
+if (-not $installerOnly -and -not $ReleaseSingleDll) {
     $devNumFile = Join-Path $build '.dev_build_num'
     $devNum = 0
     if (Test-Path $devNumFile) {
@@ -318,7 +327,7 @@ if ($ReleaseSingleDll -and ($rebuiltPchRel -or (Test-NeedBuild "$build\dllmain_r
     )
 }
 
-if (-not $SkipTests -and ($rebuiltPchTest -or ($OptTests -and $rebuiltPchO2) -or (Test-NeedBuild "$build\test_and_bench.obj" @("$root\tests\test_and_bench.cpp",$pchTest) $allHdrTime))) {
+if (-not $installerOnly -and -not $SkipTests -and ($rebuiltPchTest -or ($OptTests -and $rebuiltPchO2) -or (Test-NeedBuild "$build\test_and_bench.obj" @("$root\tests\test_and_bench.cpp",$pchTest) $allHdrTime))) {
     $jobs += Start-ClJob "test_and_bench($pchTestTag)" @(
         '/nologo','/utf-8','/std:c++20',$pchTestFlag,'/arch:AVX2','/bigobj','/EHsc','/W3','/DNOMINMAX',
         '/DCSP_TURBO_HAS_EMBEDDED_MAP',
@@ -328,7 +337,7 @@ if (-not $SkipTests -and ($rebuiltPchTest -or ($OptTests -and $rebuiltPchO2) -or
     )
 }
 
-$needShim = (-not $ReleaseSingleDll) -and (-not $SkipShim) -and (Test-NeedBuild "$build\CSP-Turbo.dll" @("$root\src\loader_shim.cpp") $coreHdrTime)
+$needShim = (-not $installerOnly) -and (-not $ReleaseSingleDll) -and (-not $SkipShim) -and (Test-NeedBuild "$build\CSP-Turbo.dll" @("$root\src\loader_shim.cpp") $coreHdrTime)
 if ($needShim) {
     $jobs += Start-ClJob 'loader_shim' @('/nologo','/utf-8','/std:c++20','/O2','/MT','/EHsc','/W3','/c',"`"$root\src\loader_shim.cpp`"","`"/Fo$build\loader_shim.obj`"")
 }
@@ -340,6 +349,7 @@ if ($jobs.Count -gt 0) {
     Write-Host "=== All .obj files up to date (0 compiles needed) ==="
 }
 
+if (-not $installerOnly) {
 # 5. Generate & compile standard Windows VS_VERSION_INFO PE resource (.res) for clean PE metadata
 $verParts = $baseVersion.Split('.')
 $vMaj = [int]$verParts[0]; $vMin = [int]$verParts[1]; $vPat = [int]$verParts[2]
@@ -419,6 +429,45 @@ if ($needShim) {
     & link /nologo /DLL "/OUT:$build\CSP-Turbo.dll" "/IMPLIB:$build\CSP-Turbo-Shim.lib" `
         "$build\loader_shim.obj" bcrypt.lib
     if ($LASTEXITCODE -ne 0) { throw "CSP-Turbo.dll link failed" }
+}
+} # end if (-not $installerOnly)
+
+# 7. Build standalone 1-click GUI installer (bin\CSP-Turbo-Setup.exe) when -BuildInstaller is set
+if ($BuildInstaller) {
+    $payloadDll = if ($InstallerDll) { (Resolve-Path $InstallerDll).Path } else { Join-Path $bindir 'CSP-Turbo.dll' }
+    if (-not (Test-Path $payloadDll)) {
+        throw "Installer payload DLL not found: $payloadDll (pass -ReleaseSingleDll or -InstallerDll <path>)"
+    }
+    Write-Host "=== Packaging CSP-Turbo-Setup.exe payload ($payloadDll) ==="
+    & py -3 "$repoRoot\scripts\pack_installer_payload.py" --repo-root "$repoRoot" --build-dir "$build" --dll "$payloadDll"
+    if ($LASTEXITCODE -ne 0) { throw "pack_installer_payload.py failed" }
+
+    $instRc  = Join-Path $build 'csp_turbo_installer.rc'
+    $instRes = Join-Path $build 'csp_turbo_installer.res'
+    $instObj = Join-Path $build 'installer_main.obj'
+    $instExe = Join-Path $bindir 'CSP-Turbo-Setup.exe'
+    $instHdrs = (Get-ChildItem "$root\installer\*.hpp", "$build\installer_payload_meta.hpp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+
+    & rc.exe /nologo /fo "$instRes" "$instRc"
+    if ($LASTEXITCODE -ne 0) { throw "rc.exe installer resource compilation failed" }
+
+    if (Test-NeedBuild $instObj @("$root\installer\installer_main.cpp") $instHdrs) {
+        Write-Host "=== Compiling CSP-Turbo-Setup.exe ==="
+        $instJob = Start-ClJob 'installer_main' @(
+            '/nologo','/utf-8','/std:c++20','/O2','/MT','/EHsc','/W3','/DUNICODE','/D_UNICODE','/DNOMINMAX',
+            "`"/I$root\installer`"","`"/I$build`"",
+            '/c',"`"$root\installer\installer_main.cpp`"","`"/Fo$instObj`""
+        )
+        Wait-ClJobs @($instJob)
+    }
+
+    Write-Host "=== Linking CSP-Turbo-Setup.exe ==="
+    & link /nologo /RELEASE /DEBUG:NONE /SUBSYSTEM:WINDOWS /MANIFEST:NO "/OUT:$instExe" `
+        "$instObj" "$instRes" `
+        kernel32.lib user32.lib gdi32.lib gdiplus.lib dwmapi.lib shell32.lib ole32.lib advapi32.lib bcrypt.lib version.lib cabinet.lib
+    if ($LASTEXITCODE -ne 0) { throw "CSP-Turbo-Setup.exe link failed" }
+    $instMb = [math]::Round((Get-Item $instExe).Length / 1MB, 2)
+    Write-Host "=== Built $instExe ($instMb MB) ==="
 }
 
 $swTotal.Stop()
