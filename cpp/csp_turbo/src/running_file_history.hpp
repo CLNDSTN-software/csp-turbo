@@ -68,9 +68,10 @@ public:
     static constexpr UINT     kMsgFlushDirty    = WM_APP + 0x61;
     static constexpr UINT     kMsgShowCrash     = WM_APP + 0x62;
     static constexpr UINT     kMsgArmTimers     = WM_APP + 0x63;
-    static constexpr UINT_PTR kTimerDebounce    = 101;
-    static constexpr UINT_PTR kTimerCrashChk    = 102;
-    static constexpr UINT_PTR kTimerIdleBackup  = 103;
+    static constexpr UINT_PTR kTimerDebounce        = 101;
+    static constexpr UINT_PTR kTimerCrashChk        = 102;
+    static constexpr UINT_PTR kTimerIdleBackup      = 103;
+    static constexpr UINT_PTR kTimerDeferredPreview = 104;
 
     void init(uint8_t* exe_base, const TurboConfig& cfg, TurboStats* stats) {
         stats_ = stats;
@@ -159,6 +160,7 @@ public:
             KillTimer(mh, kTimerDebounce);
             KillTimer(mh, kTimerCrashChk);
             KillTimer(mh, kTimerIdleBackup);
+            KillTimer(mh, kTimerDeferredPreview);
             DestroyWindow(mh);
         }
         if (auto ax = try_get_aux()) {
@@ -450,6 +452,66 @@ public:
 
     static bool is_clip_finalized_public(const std::wstring& clip_path) noexcept {
         return is_clip_finalized_with_sqli(clip_path);
+    }
+
+    // Regression test helper (Issue #13): seeds N synthetic docs x M layers and measures cold + cached
+    // zero-copy resolve_matching_doc_id_locked() latency without touching any live CSP state.
+    bool test_zero_copy_doc_resolve(
+        size_t      num_docs,
+        size_t      layers_per_doc,
+        size_t      target_doc_idx,
+        std::string& out_doc_id,
+        int64_t&     out_cp_id,
+        uint32_t&    out_cold_us,
+        uint32_t&    out_cached_us
+    ) {
+        auto ax = get_aux();
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            offscreen_spans_.clear();
+            doc_latest_cp_.clear();
+            doc_layer_ext_map_.clear();
+            active_doc_id_.clear();
+
+            for (size_t d = 0; d < num_docs; ++d) {
+                const std::string did = "doc_" + std::to_string(d);
+                doc_latest_cp_[did] = static_cast<int64_t>(d + 100u);
+                auto& m = doc_layer_ext_map_[did];
+                m.reserve(layers_per_doc);
+                for (size_t l = 0; l < layers_per_doc; ++l) {
+                    char uuid[36]{};
+                    std::snprintf(uuid, sizeof(uuid), "%08X%08X%08X%08X",
+                                  static_cast<unsigned>(d + 1u), static_cast<unsigned>(l + 1u),
+                                  0xA5A50001u, static_cast<unsigned>((d << 16) ^ l));
+                    std::string ext(40u, '0');
+                    std::snprintf(ext.data(), 17u, "%08X%08X", static_cast<unsigned>(d + 1u), static_cast<unsigned>(l + 1u));
+                    m[uuid] = { ext, std::string() };
+                    if (d == target_doc_idx) {
+                        OffscreenSpan sp{};
+                        sp.beg = 0x10000000ULL + static_cast<uintptr_t>(l) * 0x1000ULL;
+                        sp.end = sp.beg + 16u * 0x48u;
+                        sp.layer_uuid_hex = uuid;
+                        sp.tiles_x = 4u;
+                        offscreen_spans_.push_back(std::move(sp));
+                    }
+                }
+            }
+            ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
+        }
+
+        LARGE_INTEGER freq{}, t0{}, t1{}, t2{};
+        QueryPerformanceFrequency(&freq);
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            QueryPerformanceCounter(&t0);
+            resolve_matching_doc_id_locked(ax.get(), out_doc_id, out_cp_id);
+            QueryPerformanceCounter(&t1);
+            resolve_matching_doc_id_locked(ax.get(), out_doc_id, out_cp_id);
+            QueryPerformanceCounter(&t2);
+        }
+        out_cold_us   = (freq.QuadPart > 0) ? static_cast<uint32_t>(((t1.QuadPart - t0.QuadPart) * 1000000LL) / freq.QuadPart) : 0u;
+        out_cached_us = (freq.QuadPart > 0) ? static_cast<uint32_t>(((t2.QuadPart - t1.QuadPart) * 1000000LL) / freq.QuadPart) : 0u;
+        return !out_doc_id.empty() && out_cp_id > 0;
     }
 
     static bool extract_clip_metadata_public(
@@ -810,7 +872,7 @@ private:
     };
 
     struct BgTask {
-        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune, LoadLayerMap, CompactCheckpoint };
+        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune, LoadLayerMap, CompactCheckpoint, AttachCommitPreview };
         Kind                          kind = Kind::WriteTileCommit;
         std::string                   doc_id;
         std::wstring                  original_path;
@@ -952,6 +1014,23 @@ private:
         // UI-thread-only leftover dirty tiles when a large stroke/fill exceeds our 2ms micro-budget
         // or yields immediately to a fresh pen-down!
         std::vector<uintptr_t> pending_dirty_tes;
+
+        // Cached O(1) doc-match state (guarded by state_mtx_) — eliminates 2,000-layer deep-copy on UI flush!
+        std::atomic<uint64_t> doc_map_epoch{1};
+        uint64_t              cached_match_epoch = 0;
+        std::string           cached_match_doc_id;
+        int64_t               cached_match_cp_id = 0;
+
+        // Deferred preview-only micro-slice when a large tile flush hits the 2 ms budget or pen-down (UI-thread only)
+        struct DeferredPreviewPending {
+            bool                 active        = false;
+            uint8_t              retries       = 0;
+            std::string          doc_id;
+            int64_t              checkpoint_id = 0;
+            const uint8_t*       root_layer    = nullptr;
+            std::vector<int32_t> dirty_boxes_flat;
+        };
+        DeferredPreviewPending deferred_preview;
 
         // Live composited canvas preview tracking (100% out-of-line -> zero Gen-0 ABI change!)
         std::mutex                                         mip_mtx;
@@ -1713,6 +1792,7 @@ private:
         last_topo_hash_   = topo_hash;
         last_layer_count_ = layer_count;
         offscreen_spans_  = std::move(spans);
+        ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
     }
 
     void index_layer_tree_from_any_layer(const uint8_t* layer) {
@@ -1861,67 +1941,90 @@ private:
         }
     }
 
-    // Resolve the matching (doc_id, cp_id, uuid_to_ext) for the current canvas spans,
-    // automatically switching active_doc_id_ when the user switches between open tabs!
-    void resolve_matching_doc_locked(
-        const std::vector<OffscreenSpan>&                                     spans,
-        std::string&                                                          out_doc_id,
-        int64_t&                                                              out_cp_id,
-        std::unordered_map<std::string, std::pair<std::string, std::string>>& out_uuid_to_ext
+    // Zero-copy, O(1)-cached resolution of the matching (doc_id, cp_id) for offscreen_spans_.
+    // Never allocates an unordered_set of all layer UUIDs and never copies doc_layer_ext_map_[best_doc]!
+    void resolve_matching_doc_id_locked(
+        AuxState*    ax,
+        std::string& out_doc_id,
+        int64_t&     out_cp_id
     ) {
         out_doc_id.clear();
         out_cp_id = 0;
-        out_uuid_to_ext.clear();
+        if (doc_layer_ext_map_.empty()) return;
 
-        std::unordered_set<std::string> span_uuids;
-        span_uuids.reserve(spans.size());
-        for (const auto& s : spans) {
-            if (!s.layer_uuid_hex.empty()) span_uuids.insert(s.layer_uuid_hex);
+        const uint64_t cur_ep = ax ? ax->doc_map_epoch.load(std::memory_order_acquire) : 0ULL;
+        if (ax && cur_ep != 0ULL && ax->cached_match_epoch == cur_ep &&
+            !ax->cached_match_doc_id.empty() && ax->cached_match_cp_id > 0) {
+            auto mit = doc_layer_ext_map_.find(ax->cached_match_doc_id);
+            auto cit = doc_latest_cp_.find(ax->cached_match_doc_id);
+            if (mit != doc_layer_ext_map_.end() && !mit->second.empty() &&
+                cit != doc_latest_cp_.end() && cit->second > 0) {
+                out_doc_id = ax->cached_match_doc_id;
+                out_cp_id  = cit->second;
+                return;
+            }
         }
 
-        auto count_matches = [&](const std::unordered_map<std::string, std::pair<std::string, std::string>>& m) -> size_t {
-            size_t c = 0;
-            for (const auto& u : span_uuids) {
-                if (m.find(u) != m.end()) ++c;
+        const size_t n_spans = offscreen_spans_.size();
+        auto count_matches_strided = [&](const std::unordered_map<std::string, std::pair<std::string, std::string>>& m, size_t step) -> size_t {
+            if (m.empty() || n_spans == 0u) return 0u;
+            size_t c = 0u;
+            for (size_t i = 0u; i < n_spans; i += step) {
+                const std::string& u = offscreen_spans_[i].layer_uuid_hex;
+                if (!u.empty() && m.find(u) != m.end()) ++c;
             }
             return c;
         };
 
+        auto pick_best = [&](size_t step, std::string& best_doc, size_t& best_hits) {
+            best_doc.clear();
+            best_hits = 0u;
+            if (!active_doc_id_.empty()) {
+                auto mit = doc_layer_ext_map_.find(active_doc_id_);
+                auto cit = doc_latest_cp_.find(active_doc_id_);
+                if (mit != doc_layer_ext_map_.end() && !mit->second.empty() &&
+                    cit != doc_latest_cp_.end() && cit->second > 0) {
+                    const size_t h = count_matches_strided(mit->second, step);
+                    if (h > 0u || n_spans == 0u) {
+                        best_doc  = active_doc_id_;
+                        best_hits = h;
+                    }
+                }
+            }
+            if (n_spans > 0u) {
+                for (const auto& kv : doc_layer_ext_map_) {
+                    if (kv.first == best_doc || kv.second.empty()) continue;
+                    auto cit = doc_latest_cp_.find(kv.first);
+                    if (cit == doc_latest_cp_.end() || cit->second <= 0) continue;
+                    const size_t h = count_matches_strided(kv.second, step);
+                    if (h > best_hits) {
+                        best_hits = h;
+                        best_doc  = kv.first;
+                    }
+                }
+            }
+        };
+
+        // Fast strided sample (<= 64 probes per doc, 0 heap allocs); fall back to full scan only if 0 hits!
+        const size_t sample_step = (n_spans > 64u) ? (n_spans / 64u) : 1u;
         std::string best_doc;
-        size_t      best_hits = 0;
-
-        if (!active_doc_id_.empty()) {
-            auto mit = doc_layer_ext_map_.find(active_doc_id_);
-            auto cit = doc_latest_cp_.find(active_doc_id_);
-            if (mit != doc_layer_ext_map_.end() && cit != doc_latest_cp_.end() && cit->second > 0) {
-                const size_t h = count_matches(mit->second);
-                if (h > 0 || span_uuids.empty()) {
-                    best_doc  = active_doc_id_;
-                    best_hits = h;
-                }
-            }
-        }
-
-        if (!span_uuids.empty()) {
-            for (const auto& kv : doc_layer_ext_map_) {
-                if (kv.first == best_doc) continue;
-                auto cit = doc_latest_cp_.find(kv.first);
-                if (cit == doc_latest_cp_.end() || cit->second <= 0) continue;
-                const size_t h = count_matches(kv.second);
-                if (h > best_hits) {
-                    best_hits = h;
-                    best_doc  = kv.first;
-                }
-            }
+        size_t best_hits = 0u;
+        pick_best(sample_step, best_doc, best_hits);
+        if (best_hits == 0u && sample_step > 1u) {
+            pick_best(1u, best_doc, best_hits);
         }
 
         if (!best_doc.empty()) {
             if (best_doc != active_doc_id_) {
                 active_doc_id_ = best_doc;
             }
-            out_doc_id      = best_doc;
-            out_cp_id       = doc_latest_cp_[best_doc];
-            out_uuid_to_ext = doc_layer_ext_map_[best_doc];
+            out_doc_id = best_doc;
+            out_cp_id  = doc_latest_cp_[best_doc];
+            if (ax && cur_ep != 0ULL) {
+                ax->cached_match_epoch  = cur_ep;
+                ax->cached_match_doc_id = out_doc_id;
+                ax->cached_match_cp_id  = out_cp_id;
+            }
         }
     }
 
@@ -1967,18 +2070,20 @@ private:
             try_index_active_canvas_on_ui_thread();
         }
 
+        // Fast check whether we have a matching doc/checkpoint (O(1) cached, zero heap map copies!)
         std::string doc_id;
         int64_t cp_id = 0;
-        std::vector<OffscreenSpan> spans;
-        std::unordered_map<std::string, std::pair<std::string, std::string>> uuid_to_ext;
+        bool has_spans = false;
         {
             std::lock_guard<std::mutex> lk(state_mtx_);
-            spans = offscreen_spans_;
-            resolve_matching_doc_locked(spans, doc_id, cp_id, uuid_to_ext);
+            has_spans = !offscreen_spans_.empty();
+            if (has_spans) {
+                resolve_matching_doc_id_locked(ax.get(), doc_id, cp_id);
+            }
         }
 
         // If a background checkpoint / LayerMap bootstrap is still finishing, defer WITHOUT draining dirty_ring_!
-        if (doc_id.empty() || cp_id <= 0 || spans.empty() || uuid_to_ext.empty()) {
+        if (doc_id.empty() || cp_id <= 0 || !has_spans) {
             if (ax->pending_cp_tasks.load(std::memory_order_acquire) > 0u &&
                 ax->defer_retry_count.fetch_add(1, std::memory_order_relaxed) < 12u) {
                 HWND mh = msg_hwnd_.load(std::memory_order_acquire);
@@ -2005,11 +2110,11 @@ private:
         }
         ax->defer_retry_count.store(0u, std::memory_order_relaxed);
 
-        // Drain unique dirty TileEntry* pointers (merging with any leftover tail from a prior 2ms slice)
-        std::unordered_set<uintptr_t> unique_tes;
+        // Drain unique dirty TileEntry* pointers into a compact sorted vector (zero hash-node allocs!)
+        std::vector<uintptr_t> unique_tes;
         unique_tes.reserve(ax->pending_dirty_tes.size() + 64u);
         for (uintptr_t prev_te : ax->pending_dirty_tes) {
-            if (prev_te) unique_tes.insert(prev_te);
+            if (prev_te) unique_tes.push_back(prev_te);
         }
         ax->pending_dirty_tes.clear();
 
@@ -2018,7 +2123,7 @@ private:
         if (w - r > kDirtyRingSize) r = w - kDirtyRingSize;
         while (r != w) {
             void* p = dirty_ring_[r & (kDirtyRingSize - 1u)].exchange(nullptr, std::memory_order_acq_rel);
-            if (p) unique_tes.insert(reinterpret_cast<uintptr_t>(p));
+            if (p) unique_tes.push_back(reinterpret_cast<uintptr_t>(p));
             ++r;
         }
         dirty_read_idx_.store(w, std::memory_order_release);
@@ -2029,26 +2134,95 @@ private:
             record_flush_us();
             return;
         }
+        std::sort(unique_tes.begin(), unique_tes.end());
+        unique_tes.erase(std::unique(unique_tes.begin(), unique_tes.end()), unique_tes.end());
 
-        // Resolve TileEntry* -> PWLayer OffscreenSpan
-        auto span_contains = [&](uintptr_t te_addr) -> const OffscreenSpan* {
-            auto it = std::upper_bound(spans.begin(), spans.end(), te_addr, [](uintptr_t val, const OffscreenSpan& s) {
-                return val < s.beg;
-            });
-            if (it == spans.begin()) return nullptr;
-            --it;
-            if (te_addr < it->beg || te_addr >= it->end || ((te_addr - it->beg) % 0x48u) != 0) return nullptr;
-            return &(*it);
+        // Strict UI-thread invisibility budget: at most 48 tiles AND <= 2.0 ms per UI tick,
+        // with instant yield if the user puts the stylus/mouse back down!
+        static constexpr size_t   kMaxTilesPerUiSlice = 48u;
+        static constexpr uint32_t kMaxUiSliceUs       = 2000u;
+
+        struct ResolvedDirtyTile {
+            uintptr_t   te_addr    = 0;
+            std::string ext_id;
+            uint32_t    tile_index = 0;
+            uint32_t    tiles_x    = 0;
+        };
+        std::vector<ResolvedDirtyTile> resolved_tiles;
+        resolved_tiles.reserve(std::min<size_t>(unique_tes.size(), kMaxTilesPerUiSlice));
+        bool any_mapped              = false;
+        bool any_miss                = false;
+        bool saw_unmapped_real_layer = false;
+        bool yielded_early           = false;
+
+        // Resolve ONLY the dirty TileEntry* addresses in-place under state_mtx_ (zero copying of
+        // the 2,000-element offscreen_spans_ vector or 2,000-entry doc_layer_ext_map_ hash map!).
+        auto resolve_dirty_batch_locked = [&]() -> bool {
+            resolved_tiles.clear();
+            any_mapped = false;
+            any_miss = false;
+            saw_unmapped_real_layer = false;
+            yielded_early = false;
+            ax->pending_dirty_tes.clear();
+
+            resolve_matching_doc_id_locked(ax.get(), doc_id, cp_id);
+            if (doc_id.empty() || cp_id <= 0 || offscreen_spans_.empty()) return false;
+            auto mit = doc_layer_ext_map_.find(doc_id);
+            if (mit == doc_layer_ext_map_.end() || mit->second.empty()) return false;
+            const auto& uuid_to_ext = mit->second;
+
+            auto span_contains = [&](uintptr_t te_addr) -> const OffscreenSpan* {
+                auto it = std::upper_bound(offscreen_spans_.begin(), offscreen_spans_.end(), te_addr,
+                    [](uintptr_t val, const OffscreenSpan& s) { return val < s.beg; });
+                if (it == offscreen_spans_.begin()) return nullptr;
+                --it;
+                if (te_addr < it->beg || te_addr >= it->end || ((te_addr - it->beg) % 0x48u) != 0) return nullptr;
+                return &(*it);
+            };
+
+            for (uintptr_t te_addr : unique_tes) {
+                const OffscreenSpan* sp = span_contains(te_addr);
+                if (!sp) {
+                    any_miss = true;
+                    continue;
+                }
+                any_mapped = true;
+                if (resolved_tiles.size() >= kMaxTilesPerUiSlice) {
+                    yielded_early = true;
+                    ax->pending_dirty_tes.push_back(te_addr);
+                    continue;
+                }
+                auto ext_it = uuid_to_ext.find(sp->layer_uuid_hex);
+                if (ext_it == uuid_to_ext.end()) {
+                    saw_unmapped_real_layer = true;
+                    continue;
+                }
+                const std::string& ext_id = sp->is_mask ? ext_it->second.second : ext_it->second.first;
+                if (ext_id.size() != 40u) {
+                    saw_unmapped_real_layer = true;
+                    continue;
+                }
+                resolved_tiles.push_back(ResolvedDirtyTile{
+                    te_addr, ext_id,
+                    static_cast<uint32_t>((te_addr - sp->beg) / 0x48u),
+                    sp->tiles_x
+                });
+            }
+            return true;
         };
 
-        // Only re-index on a span miss at most once every 5s (CSP writes scratch/selection/composite
-        // offscreens constantly; re-walking 1,991 layers on every scratch tile would add UI latency!)
-        bool any_mapped = false;
-        bool any_miss   = false;
-        for (uintptr_t te_addr : unique_tes) {
-            if (span_contains(te_addr)) any_mapped = true;
-            else                        any_miss   = true;
+        bool batch_ok = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            batch_ok = resolve_dirty_batch_locked();
         }
+        if (!batch_ok) {
+            record_flush_us();
+            return;
+        }
+
+        // Only re-index on a span miss at most once every 5s (CSP writes scratch/selection/composite
+        // offscreens constantly; re-walking 2,000 layers on every scratch tile would add UI latency!)
         if (any_miss && !any_mapped) {
             const uint64_t now_ms = GetTickCount64();
             const uint64_t prev_re = ax->last_miss_reindex_ms.load(std::memory_order_relaxed);
@@ -2056,9 +2230,7 @@ private:
                 ax->last_miss_reindex_ms.store(now_ms, std::memory_order_relaxed);
                 if (try_index_active_canvas_on_ui_thread()) {
                     std::lock_guard<std::mutex> lk(state_mtx_);
-                    spans = offscreen_spans_;
-                    resolve_matching_doc_locked(spans, doc_id, cp_id, uuid_to_ext);
-                    if (doc_id.empty() || cp_id <= 0 || spans.empty() || uuid_to_ext.empty()) {
+                    if (!resolve_dirty_batch_locked()) {
                         record_flush_us();
                         return;
                     }
@@ -2066,61 +2238,37 @@ private:
             }
         }
 
-        // Strict UI-thread invisibility budget: at most 48 tiles AND <= 2.0 ms per UI tick,
-        // with instant yield if the user puts the stylus/mouse back down!
-        static constexpr size_t   kMaxTilesPerUiSlice = 48u;
-        static constexpr uint32_t kMaxUiSliceUs       = 2000u;
-
         std::vector<JournalTileInput> snap_tiles;
-        snap_tiles.reserve(std::min<size_t>(unique_tes.size(), kMaxTilesPerUiSlice));
+        snap_tiles.reserve(resolved_tiles.size());
         struct DirtyTileCoord { int32_t cx0, cy0, cx1, cy1; };
         std::vector<DirtyTileCoord> dirty_canvas_boxes;
-        dirty_canvas_boxes.reserve(std::min<size_t>(unique_tes.size(), kMaxTilesPerUiSlice));
-        bool saw_unmapped_real_layer = false;
-        bool yielded_early           = false;
-        size_t visited               = 0u;
+        dirty_canvas_boxes.reserve(resolved_tiles.size());
 
-        for (uintptr_t te_addr : unique_tes) {
-            if (yielded_early) {
-                ax->pending_dirty_tes.push_back(te_addr);
+        bool copy_yielded = false;
+        for (size_t idx = 0u; idx < resolved_tiles.size(); ++idx) {
+            const auto& rt = resolved_tiles[idx];
+            if (copy_yielded) {
+                ax->pending_dirty_tes.push_back(rt.te_addr);
                 continue;
             }
-            if (visited > 0u) {
-                if (((visited & 3u) == 0u && is_input_button_down(ax.get(), false)) ||
-                    snap_tiles.size() >= kMaxTilesPerUiSlice ||
+            if (idx > 0u) {
+                if (((idx & 3u) == 0u && is_input_button_down(ax.get(), false)) ||
                     elapsed_us() >= kMaxUiSliceUs) {
+                    copy_yielded  = true;
                     yielded_early = true;
                     ax->diag_yields.fetch_add(1, std::memory_order_relaxed);
-                    ax->pending_dirty_tes.push_back(te_addr);
+                    ax->pending_dirty_tes.push_back(rt.te_addr);
                     continue;
                 }
             }
-            ++visited;
 
-            const OffscreenSpan* sp = span_contains(te_addr);
-            if (!sp) {
-                // Non-layer CSP scratch/selection/composite offscreen -> silently ignore (never flag structural!)
-                continue;
-            }
-
-            auto ext_it = uuid_to_ext.find(sp->layer_uuid_hex);
-            if (ext_it == uuid_to_ext.end()) {
-                saw_unmapped_real_layer = true;
-                continue;
-            }
-            const std::string& ext_id = sp->is_mask ? ext_it->second.second : ext_it->second.first;
-            if (ext_id.size() != 40u) {
-                saw_unmapped_real_layer = true;
-                continue;
-            }
-
-            const auto* te_ptr = reinterpret_cast<const uint8_t*>(te_addr);
+            const auto* te_ptr = reinterpret_cast<const uint8_t*>(rt.te_addr);
             RawTileSnapshotPod hdr{};
             if (!read_tile_header_pod_seh(te_ptr, hdr)) continue;
 
             JournalTileInput jti{};
-            jti.external_id = ext_id;
-            jti.tile_index  = static_cast<uint32_t>((te_addr - sp->beg) / 0x48u);
+            jti.external_id = rt.ext_id;
+            jti.tile_index  = rt.tile_index;
             jti.width       = hdr.width;
             jti.height      = hdr.height;
             jti.raw_len     = hdr.raw_len;
@@ -2135,9 +2283,9 @@ private:
                     continue;
                 }
             }
-            if (sp->tiles_x > 0u && hdr.width > 0u && hdr.height > 0u) {
-                const int32_t dtx = static_cast<int32_t>(jti.tile_index % sp->tiles_x);
-                const int32_t dty = static_cast<int32_t>(jti.tile_index / sp->tiles_x);
+            if (rt.tiles_x > 0u && hdr.width > 0u && hdr.height > 0u) {
+                const int32_t dtx = static_cast<int32_t>(jti.tile_index % rt.tiles_x);
+                const int32_t dty = static_cast<int32_t>(jti.tile_index / rt.tiles_x);
                 dirty_canvas_boxes.push_back(DirtyTileCoord{
                     dtx * static_cast<int32_t>(hdr.width),
                     dty * static_cast<int32_t>(hdr.height),
@@ -2149,6 +2297,9 @@ private:
         }
 
         if (yielded_early && !ax->pending_dirty_tes.empty()) {
+            if (!copy_yielded) {
+                ax->diag_yields.fetch_add(1, std::memory_order_relaxed);
+            }
             // Schedule tiny continuation slice (or wait 250ms if pen went back down)
             HWND mh = msg_hwnd_.load(std::memory_order_acquire);
             if (mh && IsWindow(mh)) {
@@ -2171,19 +2322,19 @@ private:
         // Reads ONLY changed clean composited tiles (typically 1..16 tiles, ~0.05..0.35 ms) from
         // CanvasMipChain; PNG compression runs 100% off-thread on the low-priority BG worker.
         std::string preview_token;
+        const uint8_t* cur_root = ax->last_indexed_root.load(std::memory_order_acquire);
+        std::vector<int32_t> dirty_boxes_flat;
+        dirty_boxes_flat.reserve(dirty_canvas_boxes.size() * 4u);
+        for (const auto& b : dirty_canvas_boxes) {
+            dirty_boxes_flat.push_back(b.cx0);
+            dirty_boxes_flat.push_back(b.cy0);
+            dirty_boxes_flat.push_back(b.cx1);
+            dirty_boxes_flat.push_back(b.cy1);
+        }
         const uint32_t used_so_far_us = elapsed_us();
         if (used_so_far_us + 200u < kMaxUiSliceUs && !is_input_button_down(ax.get(), false)) {
             const uint32_t pv_budget_us = std::min<uint32_t>(750u, kMaxUiSliceUs - used_so_far_us);
             PendingPreviewFrame pf{};
-            const uint8_t* cur_root = ax->last_indexed_root.load(std::memory_order_acquire);
-            std::vector<int32_t> dirty_boxes_flat;
-            dirty_boxes_flat.reserve(dirty_canvas_boxes.size() * 4u);
-            for (const auto& b : dirty_canvas_boxes) {
-                dirty_boxes_flat.push_back(b.cx0);
-                dirty_boxes_flat.push_back(b.cy0);
-                dirty_boxes_flat.push_back(b.cx1);
-                dirty_boxes_flat.push_back(b.cy1);
-            }
             if (capture_live_preview_frame_on_ui_thread(ax.get(), cur_root, doc_id, dirty_boxes_flat, pf, pv_budget_us)) {
                 const uint64_t tok = ax->next_prev_token.fetch_add(1, std::memory_order_relaxed);
                 {
@@ -2194,6 +2345,30 @@ private:
                     ax->pending_previews[tok] = std::move(pf);
                 }
                 preview_token = "pv:" + std::to_string(tok);
+            }
+        }
+        if (!preview_token.empty()) {
+            ax->deferred_preview.active = false;
+            ax->deferred_preview.dirty_boxes_flat.clear();
+            if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
+                KillTimer(mh, kTimerDeferredPreview);
+            }
+        } else if (cur_root && !doc_id.empty()) {
+            // Slice hit budget or pen went back down: schedule a <= 750us deferred preview-only micro-slice
+            // so the enqueued commit still receives an up-to-date live thumbnail without blocking drawing!
+            auto& dp = ax->deferred_preview;
+            if (!dp.active || dp.doc_id != doc_id || dp.checkpoint_id != cp_id || dp.root_layer != cur_root) {
+                dp.dirty_boxes_flat = dirty_boxes_flat;
+            } else if (dp.dirty_boxes_flat.size() < 256u) {
+                dp.dirty_boxes_flat.insert(dp.dirty_boxes_flat.end(), dirty_boxes_flat.begin(), dirty_boxes_flat.end());
+            }
+            dp.active        = true;
+            dp.retries       = 0u;
+            dp.doc_id        = doc_id;
+            dp.checkpoint_id = cp_id;
+            dp.root_layer    = cur_root;
+            if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
+                SetTimer(mh, kTimerDeferredPreview, 48u, nullptr);
             }
         }
         record_flush_us();
@@ -2208,6 +2383,57 @@ private:
         task.is_structural = structural_dirty_.load(std::memory_order_relaxed);
         task.reason        = std::move(preview_token);
         task.tiles         = std::move(snap_tiles);
+        enqueue_bg_task(std::move(task));
+    }
+
+    void flush_deferred_preview_on_ui_thread() {
+        if (!is_ready() || !enabled_.load(std::memory_order_relaxed)) return;
+        auto ax = get_aux();
+        auto& dp = ax->deferred_preview;
+        if (!dp.active || !dp.root_layer || dp.doc_id.empty()) {
+            dp.active = false;
+            return;
+        }
+        if (is_input_button_down(ax.get(), false)) {
+            if (++dp.retries <= 6u) {
+                if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
+                    SetTimer(mh, kTimerDeferredPreview, 120u, nullptr);
+                }
+            } else {
+                dp.active = false;
+                dp.dirty_boxes_flat.clear();
+            }
+            return;
+        }
+        PendingPreviewFrame pf{};
+        const bool ok = capture_live_preview_frame_on_ui_thread(
+            ax.get(), dp.root_layer, dp.doc_id, dp.dirty_boxes_flat, pf, 750u);
+        if (!ok) {
+            if (++dp.retries <= 3u) {
+                if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
+                    SetTimer(mh, kTimerDeferredPreview, 120u, nullptr);
+                }
+            } else {
+                dp.active = false;
+                dp.dirty_boxes_flat.clear();
+            }
+            return;
+        }
+        const uint64_t tok = ax->next_prev_token.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> plk(ax->prev_mtx);
+            if (ax->pending_previews.size() > 32u) {
+                ax->pending_previews.erase(ax->pending_previews.begin());
+            }
+            ax->pending_previews[tok] = std::move(pf);
+        }
+        BgTask task{};
+        task.kind          = BgTask::Kind::AttachCommitPreview;
+        task.doc_id        = dp.doc_id;
+        task.checkpoint_id = dp.checkpoint_id;
+        task.reason        = "pv:" + std::to_string(tok);
+        dp.active = false;
+        dp.dirty_boxes_flat.clear();
         enqueue_bg_task(std::move(task));
     }
 
@@ -2469,6 +2695,7 @@ private:
                             std::lock_guard<std::mutex> lk(state_mtx_);
                             if (doc_latest_cp_[d.doc_id] <= 0) doc_latest_cp_[d.doc_id] = s.checkpoint_id;
                             doc_layer_ext_map_[d.doc_id] = std::move(m);
+                            ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
                         }
                         seed_base_preview_from_clip_bg(ax.get(), d.doc_id, cp_path);
                         break;
@@ -2572,6 +2799,7 @@ private:
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     doc_latest_cp_[eff_doc_id] = cp_id;
                     if (!m.empty()) doc_layer_ext_map_[eff_doc_id] = std::move(m);
+                    ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
                     if (active_doc_id_.empty()) {
                         active_doc_id_   = eff_doc_id;
                         active_doc_path_ = eff_orig;
@@ -2663,6 +2891,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     doc_latest_cp_[task.doc_id] = cp_id;
+                    ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
                 }
                 ax->commits_since_cp.store(0u, std::memory_order_relaxed);
                 ax->last_cp_completed_ms.store(GetTickCount64(), std::memory_order_relaxed);
@@ -2721,6 +2950,39 @@ private:
                     stats_->history_tiles_journaled.fetch_add(static_cast<uint64_t>(task.tiles.size()), std::memory_order_relaxed);
                     stats_->history_tiles_deduped.fetch_add(dedup_hits, std::memory_order_relaxed);
                     stats_->history_bytes_written.fetch_add(bytes_written, std::memory_order_relaxed);
+                }
+            }
+        } else if (task.kind == BgTask::Kind::AttachCommitPreview) {
+            if (task.reason.size() > 3u && task.reason.compare(0, 3, "pv:") == 0) {
+                const uint64_t tok = std::strtoull(task.reason.c_str() + 3, nullptr, 10);
+                PendingPreviewFrame pf{};
+                bool found_pf = false;
+                {
+                    std::lock_guard<std::mutex> plk(ax->prev_mtx);
+                    auto pit = ax->pending_previews.find(tok);
+                    if (pit != ax->pending_previews.end()) {
+                        pf = std::move(pit->second);
+                        ax->pending_previews.erase(pit);
+                        found_pf = true;
+                    }
+                }
+                const int64_t target_cid = ax->last_commit_id.load(std::memory_order_acquire);
+                if (found_pf && target_cid > 0 && pf.w > 0 && pf.h > 0 &&
+                    pf.bgra.size() == static_cast<size_t>(pf.w) * static_cast<size_t>(pf.h) * 4u) {
+                    PreviewBlobInput encoded_preview{};
+                    if (encode_bgra_to_png_bytes(pf.bgra.data(), pf.w, pf.h, encoded_preview.png_bytes)) {
+                        encoded_preview.width    = pf.w;
+                        encoded_preview.height   = pf.h;
+                        encoded_preview.canvas_w = pf.canvas_w;
+                        encoded_preview.canvas_h = pf.canvas_h;
+                        uint64_t bytes_written = 0;
+                        if (store_.attach_commit_preview(target_cid, encoded_preview, &bytes_written)) {
+                            ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
+                            if (stats_ && bytes_written > 0) {
+                                stats_->history_bytes_written.fetch_add(bytes_written, std::memory_order_relaxed);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2817,6 +3079,11 @@ private:
             if (wp == kTimerIdleBackup) {
                 KillTimer(hwnd, kTimerIdleBackup);
                 self->on_idle_backup_timer_on_ui_thread();
+                return 0;
+            }
+            if (wp == kTimerDeferredPreview) {
+                KillTimer(hwnd, kTimerDeferredPreview);
+                self->flush_deferred_preview_on_ui_thread();
                 return 0;
             }
         }

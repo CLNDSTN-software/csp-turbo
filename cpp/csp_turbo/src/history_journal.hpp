@@ -1181,6 +1181,48 @@ public:
         return commit_id;
     }
 
+    // Attach a deferred live preview PNG to an existing commit whose preview_hash is still NULL.
+    // Strictly idempotent: never overwrites a commit that already holds a live preview.
+    bool attach_commit_preview(
+        int64_t                 commit_id,
+        const PreviewBlobInput& preview,
+        uint64_t*               out_bytes_written = nullptr
+    ) {
+        if (commit_id <= 0 || preview.png_bytes.size() < 16u) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!db_) return false;
+        const auto& sq = WinSqlite3Api::get();
+        if (sq.exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) return false;
+
+        const int64_t now = history_util::utc_now_epoch_sec();
+        const std::array<uint8_t, 16> prev_hash =
+            history_util::hash128_bytes(preview.png_bytes.data(), preview.png_bytes.size());
+
+        bool ok = store_preview_blob_locked(prev_hash, preview, now);
+        if (ok) {
+            void* ust = nullptr;
+            if (sq.prepare_v2(db_,
+                    "UPDATE commits SET preview_hash = ?1 WHERE commit_id = ?2 AND preview_hash IS NULL;",
+                    -1, &ust, nullptr) == WinSqlite3Api::kOk && ust) {
+                sq.bind_blob(ust, 1, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
+                sq.bind_int64(ust, 2, commit_id);
+                ok = (sq.step(ust) == WinSqlite3Api::kDone);
+                sq.finalize(ust);
+            } else {
+                ok = false;
+            }
+        }
+        if (ok) {
+            ok = (sq.exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == WinSqlite3Api::kOk);
+            if (ok && out_bytes_written) {
+                *out_bytes_written += preview.png_bytes.size();
+            }
+        } else {
+            sq.exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+        return ok;
+    }
+
     // Reconstruct any commit (or pure checkpoint) into a 100% verified standalone .clip file!
     // Automatically embeds the snapshot's up-to-date CanvasPreview PNG into CHNKSQLi when available.
     bool reconstruct_snapshot_to_clip(
