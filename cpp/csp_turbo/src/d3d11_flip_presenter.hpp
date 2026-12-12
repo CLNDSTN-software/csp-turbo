@@ -981,7 +981,8 @@ public:
         D3D11FlipTimings*     timings = nullptr,
         ViewportPixelProbe*   pixel_probe = nullptr,
         const GpuViewportFrameParams* gpu_vp = nullptr,
-        const D3D11FlipRect*  protect_stale_vp_rc = nullptr
+        const D3D11FlipRect*  protect_stale_vp_rc = nullptr,
+        bool                  full_canvas_overlay = false
     ) noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) {
             return false;
@@ -1103,7 +1104,8 @@ public:
             return abort_to_gdi();
         }
 
-        const bool was_full_sync = full_sync_needed_;
+        const bool need_full_overlay_clean = full_canvas_overlay || prev_full_canvas_overlay_;
+        const bool was_full_sync = full_sync_needed_ || need_full_overlay_clean;
         const bool need_top_hud_clean = hud_active_now || prev_hud_active_;
         const D3D11FlipRect up = compute_d3d11_upload_rect(
             req_x0, req_y0, req_x1, req_y1,
@@ -1175,6 +1177,7 @@ public:
                         }
                     }
                     prev_hud_active_ = hud_active_now;
+                    prev_full_canvas_overlay_ = full_canvas_overlay;
 
                     ID3D11Texture2D* back_buf = nullptr;
                     HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
@@ -1484,6 +1487,7 @@ public:
             }
         }
         prev_hud_active_ = hud_active_now;
+        prev_full_canvas_overlay_ = full_canvas_overlay;
 
         // Copy VRAM mirror -> swapchain backbuffer (~0.04ms GPU time on RTX 5070) and hardware Flip-Present!
         ID3D11Texture2D* back_buf = nullptr;
@@ -2651,6 +2655,7 @@ float4 PSMain(PSIn i) : SV_Target {
     uint32_t             stage_slot_       = 0;
     bool                 full_sync_needed_ = true;
     bool                 prev_hud_active_  = false;
+    bool                 prev_full_canvas_overlay_ = false;
     D3D11FlipRect        last_gpu_vp_up_{};
     uint64_t             last_dump_check_ms_ = 0ULL;
 

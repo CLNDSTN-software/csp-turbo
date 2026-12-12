@@ -11520,6 +11520,143 @@ static int run_smart_fill_retro_unfill_tests() {
 
             if (!ok) ++fails;
         }
+
+        // 13. Smart Fill cursor override, hover-consume anti-flicker, and outside-drag non-hijack
+        {
+            static int s_cur_notifies = 0;
+            static int s_inv_cnt      = 0;
+            s_cur_notifies = 0;
+            s_inv_cnt      = 0;
+            CspSmartFillBridge br;
+            br.init(nullptr);
+            SmartFillHostCallbacks cbs{};
+            cbs.invalidate_canvas_fn     = []() { ++s_inv_cnt; };
+            cbs.notify_cursor_changed_fn = []() { ++s_cur_notifies; };
+            br.set_host_callbacks(cbs);
+
+            CanvasViewportTransform xf{};
+            xf.valid = true; xf.clip_x0 = 0; xf.clip_y0 = 0; xf.clip_x1 = 1000; xf.clip_y1 = 800;
+            SmartFillLeakPin lp{}; lp.cx = 200.0; lp.cy = 150.0; lp.has_center = true; lp.x = 200; lp.y = 150; lp.width_px = 14;
+            br.set_test_session_pins(xf, { lp }, {});
+
+            double wx = 0.0, wy = 0.0;
+            xf.canvas_to_client(200.0, 150.0, wx, wy);
+            const HCURSOR h_hand = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649));
+
+            bool ok = true;
+            // Cursor override returns IDC_HAND directly over the pin and nullptr outside it
+            ok = ok && (br.desired_cursor_for_client_point(wx, wy) == h_hand);
+            ok = ok && (br.desired_cursor_for_client_point(wx + 80.0, wy + 80.0) == nullptr);
+            ok = ok && !br.is_interacting();
+
+            // Disabling gap suggestions immediately releases cursor override & active pin
+            br.on_settings_changed(true, false);
+            ok = ok && (br.desired_cursor_for_client_point(wx, wy) == nullptr);
+
+            // Re-enable and verify WM_MOUSEMOVE with MK_LBUTTON already held (swept from outside)
+            // NEVER hijacks into pin_drag_!
+            br.on_settings_changed(true, true);
+            br.set_test_session_pins(xf, { lp }, {});
+            TurboConfig cfg{};
+            TurboConfigExt ext{};
+            MSG drag_msg{};
+            drag_msg.message = WM_MOUSEMOVE;
+            drag_msg.wParam  = MK_LBUTTON;
+            drag_msg.pt      = POINT{ static_cast<LONG>(std::lround(wx)), static_cast<LONG>(std::lround(wy)) };
+            WNDCLASSW wc{};
+            wchar_t cls[64]{};
+            std::swprintf(cls, 64, L"CspTurboSfTest_%p", static_cast<const void*>(&br));
+            wc.lpfnWndProc   = DefWindowProcW;
+            wc.hInstance     = GetModuleHandleW(nullptr);
+            wc.lpszClassName = cls;
+            RegisterClassW(&wc);
+            HWND test_hw = CreateWindowExW(0, cls, L"", WS_POPUP, 0, 0, 1000, 800, nullptr, nullptr, wc.hInstance, nullptr);
+            if (test_hw) {
+                POINT spt{ static_cast<LONG>(std::lround(wx)), static_cast<LONG>(std::lround(wy)) };
+                ClientToScreen(test_hw, &spt);
+                POINT far_spt{ static_cast<LONG>(std::lround(wx + 120.0)), static_cast<LONG>(std::lround(wy + 120.0)) };
+                ClientToScreen(test_hw, &far_spt);
+
+                // 13a. Sweeping over a pin with MK_LBUTTON already held from outside NEVER hijacks into pin_drag_
+                drag_msg.hwnd = test_hw;
+                drag_msg.pt   = spt;
+                const bool drag_consumed = br.handle_pretranslate_msg(&drag_msg, test_hw, cfg, ext);
+                ok = ok && !drag_consumed && !br.test_pin_drag_active() && !br.is_interacting();
+
+                // 13b. Hovering over a pin consumes WM_MOUSEMOVE, notifies cursor ONCE, invalidates ONCE on enter,
+                //      and fires ZERO extra invalidations while moving steadily inside the same pin!
+                s_cur_notifies = 0;
+                s_inv_cnt      = 0;
+                MSG hov_msg{};
+                hov_msg.hwnd    = test_hw;
+                hov_msg.message = WM_MOUSEMOVE;
+                hov_msg.wParam  = 0;
+                hov_msg.pt      = spt;
+                ok = ok && br.handle_pretranslate_msg(&hov_msg, test_hw, cfg, ext);
+                ok = ok && (s_cur_notifies == 1) && (s_inv_cnt == 1);
+                hov_msg.pt.x += 1;
+                ok = ok && br.handle_pretranslate_msg(&hov_msg, test_hw, cfg, ext);
+                ok = ok && (s_cur_notifies == 1) && (s_inv_cnt == 1);
+                hov_msg.pt = far_spt;
+                ok = ok && !br.handle_pretranslate_msg(&hov_msg, test_hw, cfg, ext);
+                ok = ok && (s_cur_notifies == 2) && (s_inv_cnt == 2);
+
+                // 13c. desired_cursor_for_hwnd returns IDC_HAND over pin (both explicit & nullptr hwnd) and nullptr outside
+                ok = ok && (br.desired_cursor_for_hwnd(test_hw, &spt) == h_hand);
+                ok = ok && (br.desired_cursor_for_hwnd(nullptr, &spt) == h_hand);
+                ok = ok && (br.desired_cursor_for_hwnd(test_hw, &far_spt) == nullptr);
+                DestroyWindow(test_hw);
+            }
+            UnregisterClassW(cls, wc.hInstance);
+            br.commit_and_clear_session(false);
+            if (!ok) {
+                std::printf("  [FAIL] 13 Smart Fill cursor override / anti-flicker test failed!\n");
+                ++fails;
+            }
+        }
+
+        // 14. CSP Drag-to-Fill latched seed matching + per-commit Behind consistency (phases 1 -> skip -> 2 -> 3)
+        {
+            using sf::fill::smart::Rgba8;
+            bool ok = true;
+            // 14a. Transparent drag-to-fill: matches ONLY transparent (a==0), rejects lineart & AA fringes (a=63, 70, 128, 255)
+            const Rgba8 trans{ 0, 0, 0, 0 };
+            ok = ok &&  smart_fill_drag_seed_matches_latched(Rgba8{ 0, 0, 0, 0 }, trans, 0);
+            ok = ok &&  smart_fill_drag_seed_matches_latched(Rgba8{ 255, 128, 64, 0 }, trans, 0);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 0, 0, 0, 1 }, trans, 0);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 20, 20, 20, 63 }, trans, 0);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 20, 20, 20, 70 }, trans, 15);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 20, 20, 20, 128 }, trans, 30);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 0, 0, 0, 255 }, trans, 30);
+
+            // 14b. Opaque flat drag-to-fill: matches same flat color within tol, rejects black lineart & AA edges
+            const Rgba8 white_paper{ 255, 255, 255, 255 };
+            ok = ok &&  smart_fill_drag_seed_matches_latched(Rgba8{ 255, 255, 255, 255 }, white_paper, 0);
+            ok = ok &&  smart_fill_drag_seed_matches_latched(Rgba8{ 252, 253, 254, 255 }, white_paper, 0);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 200, 200, 200, 255 }, white_paper, 0);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 0, 0, 0, 255 }, white_paper, 20);
+            ok = ok && !smart_fill_drag_seed_matches_latched(Rgba8{ 255, 255, 255, 128 }, white_paper, 0);
+            ok = ok &&  smart_fill_drag_seed_matches_latched(Rgba8{ 238, 240, 242, 255 }, white_paper, 20);
+
+            // 14c. Per-commit Behind batching across multi-pocket drag stroke (phase 1 -> drag skip -> phase 2 -> phase 3)
+            CspSmartFillBridge br;
+            br.init(nullptr);
+            br.test_record_batch_exec(true, false);
+            ok = ok && br.test_consume_commit_behind(1);
+            br.test_record_batch_exec(false, true);
+            ok = ok && br.last_exec_was_drag_skip();
+            br.test_record_batch_exec(true, false);
+            ok = ok && !br.last_exec_was_drag_skip();
+            ok = ok && br.test_consume_commit_behind(2);
+            br.test_record_batch_exec(true, false);
+            br.test_record_batch_exec(false, false);
+            ok = ok && !br.test_consume_commit_behind(1);
+
+            if (!ok) {
+                std::printf("  [FAIL] 14 CSP Drag-to-Fill latched seed / Behind consistency test failed!\n");
+                ++fails;
+            }
+        }
     }
 
     if (fails == 0) {

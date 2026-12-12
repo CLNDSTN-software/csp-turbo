@@ -1203,6 +1203,7 @@ struct ScreenBlitMtTimings {
 class ScreenBlitMtEngine {
 public:
     static constexpr int32_t kMaxBands = 12;
+    using PreBitBltOverlayFn = void(*)(HDC mem_dc, HWND hwnd, int32_t dst_x0, int32_t dst_y0, int32_t cw, int32_t ch, void* ctx);
 
     void init(uint8_t* exe_base) noexcept {
         if (!exe_base) return;
@@ -1235,7 +1236,9 @@ public:
         ScreenBlitMtTimings* timings             = nullptr,
         bool                 enable_diff_present = false,
         uint64_t             screen_epoch        = 0,
-        bool                 csp_dirty_covers    = false
+        bool                 csp_dirty_covers    = false,
+        PreBitBltOverlayFn   pre_overlay_fn      = nullptr,
+        void*                pre_overlay_ctx     = nullptr
     ) const noexcept {
         LARGE_INTEGER tm_entry{};
         static int64_t s_tm_freq = []() noexcept {
@@ -1480,9 +1483,10 @@ public:
         if (tm_entry.QuadPart > 0 && st.last_present_qpc > 0 && tm_entry.QuadPart >= st.last_present_qpc) {
             since_prev_us = ((tm_entry.QuadPart - st.last_present_qpc) * 1000000LL) / s_tm_freq;
         }
-        const bool    motion_fast = enable_diff_present && !st.vsync_playback && same_stage_geom &&
+        const bool    eff_diff    = enable_diff_present && (pre_overlay_fn == nullptr);
+        const bool    motion_fast = eff_diff && !st.vsync_playback && same_stage_geom &&
                                     should_use_motion_fast_copy(st.pan_high_streak, st.motion_fast_seq + 1u, since_prev_us);
-        const bool    do_diff_scan = enable_diff_present && !st.vsync_playback && same_stage_geom && grid_fits && !want_nt && !motion_fast;
+        const bool    do_diff_scan = eff_diff && !st.vsync_playback && same_stage_geom && grid_fits && !want_nt && !motion_fast;
 
         uint8_t bypass_reason = 0;
         bool can_diff_present = false;
@@ -1506,7 +1510,7 @@ public:
             } else {
                 can_diff_present = true;
             }
-        } else if (enable_diff_present) {
+        } else if (eff_diff) {
             bypass_reason = 1;
         }
 
@@ -1696,6 +1700,12 @@ public:
                 did_full_sync = true;
             }
         } else {
+            if (pre_overlay_fn) {
+                POINT old_org{};
+                SetViewportOrgEx(st.mem_dc, -dst_x0, -dst_y0, &old_org);
+                pre_overlay_fn(st.mem_dc, hwnd, dst_x0, dst_y0, cw, ch, pre_overlay_ctx);
+                SetViewportOrgEx(st.mem_dc, old_org.x, old_org.y, nullptr);
+            }
             BitBlt(hdc, dst_x0, dst_y0, cw, ch, st.mem_dc, 0, 0, SRCCOPY);
             did_full_sync = true;
         }
@@ -1719,7 +1729,7 @@ public:
             st.last_dst_y0          = dst_y0;
             st.last_cw              = cw;
             st.last_ch              = ch;
-            st.last_present_epoch   = screen_epoch;
+            st.last_present_epoch   = pre_overlay_fn ? 0ULL : screen_epoch;
             st.last_clip_valid      = clip_is_valid;
             st.last_clip_rc         = cur_clip_rc;
             st.last_child_clip_hash = child_clip_hash;
