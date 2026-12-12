@@ -6594,9 +6594,10 @@ static void get_shift_line_cursor_screen_pt(double& out_x, double& out_y, double
 }
 
 static int32_t replay_deferred_shift_mouse_down(
-    void* self, void* ctx, void* a4, const ShiftLineDeferredCommit& commit
+    void* self, void* ctx, const ShiftLineDeferredCommit& commit
 ) noexcept {
     int32_t down_handled = 0;
+    int32_t down_end_cap = 0;
     ShiftLinePressureEngine::ScopedReplayShiftGate shift_gate(&shift_line_pressure_engine(), commit.tool_ctx);
     ShiftLineMouseSample down_sample{};
     down_sample.canvas_model = commit.canvas_model;
@@ -6612,7 +6613,7 @@ static int32_t replay_deferred_shift_mouse_down(
     g_fast_canvas_pool.set_brush_warm(true);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     ensure_active_layer_ancestors_cached();
-    (void)g_orig_brush_mouse_down(self, ctx, &down_handled, a4);
+    (void)g_orig_brush_mouse_down(self, ctx, &down_handled, &down_end_cap);
     shift_line_pressure_engine().on_csp_mouse_down_end();
     return down_handled;
 }
@@ -6664,7 +6665,7 @@ static uint64_t __fastcall detour_brush_mouse_drag(void* self, void* ctx, void* 
             int32_t down_handled = 0;
             {
                 ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(ctx, commit.anchor_patch, /*patch_timestamp=*/true);
-                down_handled = replay_deferred_shift_mouse_down(self, ctx, a4, commit);
+                down_handled = replay_deferred_shift_mouse_down(self, ctx, commit);
             }
             if (down_handled == 0) {
                 shift_line_pressure_engine().abort_active_stroke();
@@ -6688,18 +6689,19 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
         ShiftLineDeferredCommit commit{};
         const auto act = shift_line_pressure_engine().on_csp_deferred_up(self, ctx, slp_cfg, &commit);
         if (act == ShiftLinePressureEngine::DeferredUpAction::CancelledSwallow) {
-            csp_turbo::detail::write_out_handled_seh(ev, 0);
+            // r8 (ev) is ToolDispatcher's out_end_capture (0x2B19576): write 1 to release capture cleanly.
+            csp_turbo::detail::write_out_handled_seh(ev, 1);
             return 0;
         }
         if (act == ShiftLinePressureEngine::DeferredUpAction::CommitAndFinish) {
             ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(ctx, commit.anchor_patch, /*patch_timestamp=*/true);
-            const int32_t down_handled = replay_deferred_shift_mouse_down(self, ctx, a4, commit);
+            const int32_t down_handled = replay_deferred_shift_mouse_down(self, ctx, commit);
             if (down_handled == 0) {
                 shift_line_pressure_engine().abort_active_stroke();
                 g_fast_canvas_pool.set_brush_warm(false);
                 timeline_3d_state().on_brush_mouse_up();
                 ev_patch.restore_now();
-                csp_turbo::detail::write_out_handled_seh(ev, 0);
+                csp_turbo::detail::write_out_handled_seh(ev, 1);
                 return 0;
             }
             // Keep Point B coordinates/clamped pressure pinned while restoring real monotonic up timestamp
@@ -9469,9 +9471,14 @@ static int32_t __fastcall detour_input_stabilizer_push(
         QueryPerformanceFrequency(&f);
         return (f.QuadPart > 0) ? static_cast<uint64_t>(f.QuadPart) : 10000000ULL;
     }();
-    const bool active =
-        g_live_enabled.load(std::memory_order_relaxed) &&
-        g_cfg_ext.exp_brush_draw_turbo;
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
+    const bool active  = live_on && g_cfg_ext.exp_brush_draw_turbo;
+    if (is_bypass == 0 &&
+        shift_line_pressure_engine().should_bypass_stabilizer_for_deferred_move(
+            inout_ev_type, pressure, arg6_stab_flag, enable_throttle, out_smoothed,
+            live_on && g_cfg_ext.exp_shift_line_pressure)) {
+        is_bypass = 1;
+    }
     return g_stylus_uncapper.process_push(
         g_orig_input_stab_push,
         self, inout_ev_type, in_xy, pressure,
