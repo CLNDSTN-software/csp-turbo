@@ -11563,6 +11563,7 @@ static int run_smart_fill_retro_unfill_tests() {
             drag_msg.message = WM_MOUSEMOVE;
             drag_msg.wParam  = MK_LBUTTON;
             drag_msg.pt      = POINT{ static_cast<LONG>(std::lround(wx)), static_cast<LONG>(std::lround(wy)) };
+            // Note: with nullptr canvas_hwnd, handle_pretranslate_msg bails safely; test via a live hidden HWND!
             WNDCLASSW wc{};
             wchar_t cls[64]{};
             std::swprintf(cls, 64, L"CspTurboSfTest_%p", static_cast<const void*>(&br));
@@ -11594,9 +11595,11 @@ static int run_smart_fill_retro_unfill_tests() {
                 hov_msg.pt      = spt;
                 ok = ok && br.handle_pretranslate_msg(&hov_msg, test_hw, cfg, ext);
                 ok = ok && (s_cur_notifies == 1) && (s_inv_cnt == 1);
+                // Second move 1px away inside same pin -> still consumed, ZERO redundant cursor/repaint churn!
                 hov_msg.pt.x += 1;
                 ok = ok && br.handle_pretranslate_msg(&hov_msg, test_hw, cfg, ext);
                 ok = ok && (s_cur_notifies == 1) && (s_inv_cnt == 1);
+                // Move off pin -> passes through to CSP, notifies cursor leave ONCE, invalidates ONCE!
                 hov_msg.pt = far_spt;
                 ok = ok && !br.handle_pretranslate_msg(&hov_msg, test_hw, cfg, ext);
                 ok = ok && (s_cur_notifies == 2) && (s_inv_cnt == 2);
@@ -11641,13 +11644,17 @@ static int run_smart_fill_retro_unfill_tests() {
             // 14c. Per-commit Behind batching across multi-pocket drag stroke (phase 1 -> drag skip -> phase 2 -> phase 3)
             CspSmartFillBridge br;
             br.init(nullptr);
+            // Pocket 1 (MouseDown -> CommitFill phase 1): Behind=true
             br.test_record_batch_exec(true, false);
             ok = ok && br.test_consume_commit_behind(1);
+            // Drag crosses lineart (drag skip no-op): must NOT poison next pocket
             br.test_record_batch_exec(false, true);
             ok = ok && br.last_exec_was_drag_skip();
+            // Pocket 2 (MouseDrag -> CommitFill phase 2): Behind=true MUST be preserved!
             br.test_record_batch_exec(true, false);
             ok = ok && !br.last_exec_was_drag_skip();
             ok = ok && br.test_consume_commit_behind(2);
+            // Symmetry ruler mixed batch (1 Behind + 1 Normal in same CommitFill): safely disables Behind!
             br.test_record_batch_exec(true, false);
             br.test_record_batch_exec(false, false);
             ok = ok && !br.test_consume_commit_behind(1);
@@ -11840,6 +11847,223 @@ static int run_smart_fill_retro_unfill_tests() {
 
             if (!ok) {
                 std::printf("  [FAIL] 15 Multi-pocket drag-to-fill gap suggestions & retro-unfill test failed!\n");
+                ++fails;
+            }
+        }
+
+        // 16. Virtual dam centerline stopping (zero near-side offset, subpixel AA centerline,
+        //     horizontal + 45-deg diagonal + upgraded seal + Far-Side Flip + auto-detected pin)
+        {
+            using namespace sf::fill::smart;
+            bool ok = true;
+
+            // 16a. Analytical half-plane pixel area formula across angles
+            const double inv_s2 = 1.0 / std::sqrt(2.0);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(0.0, 0.0, -1.0) - 0.5) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(-0.25, 0.0, -1.0) - 0.75) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(+0.25, 0.0, -1.0) - 0.25) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(-0.5, 0.0, -1.0) - 1.0) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(+0.5, 0.0, -1.0) - 0.0) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(0.0, inv_s2, inv_s2) - 0.5) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(-inv_s2, inv_s2, inv_s2) - 1.0) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(+inv_s2, inv_s2, inv_s2) - 0.0) < 1e-9);
+            ok = ok && (std::fabs(smart_fill_pixel_halfplane_area(0.0, 0.3846153846, 0.9230769231) - 0.5) < 1e-9);
+
+            // Helper: run SmartFillTiled with a mask sink returning exact 8-bit alpha (Below or SameTransparent)
+            auto run_alpha_mask = [](
+                const std::vector<Rgba8>& img, int32_t W, int32_t H,
+                int32_t sx, int32_t sy, SmartFillMode mode, int32_t gap,
+                const std::vector<SmartFillVirtualOp>& ops,
+                SmartFillTrace* out_tr = nullptr
+            ) -> std::vector<uint8_t> {
+                CachedSnapshotTileSource src;
+                src.reset(W, H, false);
+                const int32_t ts = 256;
+                for (int32_t ty = 0; ty < H; ty += ts) {
+                    const int32_t th = std::min(ts, H - ty);
+                    for (int32_t tx = 0; tx < W; tx += ts) {
+                        const int32_t tw = std::min(ts, W - tx);
+                        ImageRgba8 tile{ tw, th, std::vector<Rgba8>(static_cast<size_t>(tw) * th) };
+                        for (int32_t y = 0; y < th; ++y) {
+                            std::memcpy(tile.pixels.data() + static_cast<size_t>(y) * tw,
+                                        img.data() + static_cast<size_t>(ty + y) * W + tx,
+                                        static_cast<size_t>(tw) * sizeof(Rgba8));
+                        }
+                        src.put_input_tile(tx, ty, std::move(tile));
+                    }
+                }
+                src.overrides().rebuild_from_ops(ops, 0, 0);
+
+                struct MaskSink final : public SmartTileSink {
+                    int32_t W = 0, H = 0;
+                    SmartFillMode mode = SmartFillMode::Below;
+                    std::vector<uint8_t> alpha;
+                    [[nodiscard]] bool wantsComposite() const noexcept override { return false; }
+                    sf::Result<void> writeTile(
+                        int32_t tx, int32_t ty, const ImageRgba8& px,
+                        std::span<const double> wF, std::span<const double> aInkF,
+                        std::span<const double> cov
+                    ) override {
+                        const int32_t tw = px.width, th = px.height;
+                        const size_t n = static_cast<size_t>(tw) * static_cast<size_t>(th);
+                        std::vector<uint8_t> ta;
+                        if (mode == SmartFillMode::Below && cov.size() == n) {
+                            ta.resize(n);
+                            for (size_t i = 0; i < n; ++i) {
+                                ta[i] = static_cast<uint8_t>(std::clamp<long>(
+                                    std::lround(std::clamp(cov[i], 0.0, 1.0) * 255.0), 0L, 255L));
+                            }
+                        } else if (wF.size() == n && aInkF.size() == n && cov.size() == n) {
+                            ta = computeLockAlphaAmounts(wF, aInkF, cov, mode, 1.0);
+                        } else {
+                            return {};
+                        }
+                        for (int32_t y = 0; y < th; ++y) {
+                            std::memcpy(alpha.data() + static_cast<size_t>(ty + y) * W + tx,
+                                        ta.data() + static_cast<size_t>(y) * tw,
+                                        static_cast<size_t>(tw));
+                        }
+                        return {};
+                    }
+                };
+                MaskSink sink;
+                sink.W = W; sink.H = H; sink.mode = mode;
+                sink.alpha.assign(static_cast<size_t>(W) * H, 0u);
+                SmartFillOptions opts{};
+                opts.mode      = mode;
+                opts.fillColor = Rgb8{ 0, 180, 255 };
+                opts.gap       = gap;
+                opts.tileSize  = 256;
+                SmartFillTrace local_tr{};
+                (void)runSmartFillTiled(src, sink, sx, sy, opts, nullptr, out_tr ? out_tr : &local_tr, nullptr);
+                return sink.alpha;
+            };
+
+            // 16b. Horizontal 40px gap: integer centerline (y=80.0), half-pixel centerline (y=80.5),
+            //      upgraded seal (depth=4.5), gap=3, Below + SameTransparent, and Far-Side Flip
+            {
+                const int32_t W = 220, H = 220;
+                std::vector<Rgba8> img(static_cast<size_t>(W) * H, Rgba8{ 0, 0, 0, 0 });
+                auto ink_rect = [&](int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+                    for (int32_t y = std::max(0, y0); y <= std::min(H - 1, y1); ++y)
+                        for (int32_t x = std::max(0, x0); x <= std::min(W - 1, x1); ++x)
+                            img[static_cast<size_t>(y) * W + x] = Rgba8{ 15, 15, 20, 255 };
+                };
+                // Closed box [40..180] x [79..180] with 40px gap [90..130] along top wall (center y=80.5)
+                ink_rect(40, 79, 89, 81);
+                ink_rect(131, 79, 180, 81);
+                ink_rect(40, 178, 180, 180);
+                ink_rect(40, 79, 42, 180);
+                ink_rect(178, 79, 180, 180);
+
+                for (SmartFillMode mode : { SmartFillMode::Below, SmartFillMode::SameTransparent }) {
+                    // Integer line y = 80.0 (outward normal pointing up: 0, -1)
+                    SmartFillVirtualOp op_int{};
+                    op_int.kind  = SmartFillOpKind::Dam;
+                    op_int.ax    = 88.0; op_int.ay = 80.0;
+                    op_int.bx    = 132.0; op_int.by = 80.0;
+                    op_int.dir_x = 0.0;  op_int.dir_y = -1.0;
+                    op_int.cells = smart_fill_centerline_dam_cells(88.0, 80.0, 132.0, 80.0, 0.0, -1.0, 2.6, 1.0, 0, 0, W, H);
+                    const auto m_int = run_alpha_mask(img, W, H, 110, 130, mode, 3, { op_int });
+                    ok = ok && (m_int[80u * W + 110u] == 255u); // directly on near side of y=80.0 -> FULL FILL!
+                    ok = ok && (m_int[79u * W + 110u] == 0u);   // directly on far side of y=80.0 -> SEALED!
+                    ok = ok && (m_int[20u * W + 110u] == 0u);   // zero exterior leak!
+                    ok = ok && (m_int[80u * W + 88u]  == 0u);   // never paints over real opaque ink anchor!
+
+                    // Half-pixel centerline y = 80.5 (line splits pixel row 80 dead in half)
+                    SmartFillVirtualOp op_half = op_int;
+                    op_half.ay = 80.5; op_half.by = 80.5;
+                    op_half.cells = smart_fill_centerline_dam_cells(88.0, 80.5, 132.0, 80.5, 0.0, -1.0, 2.6, 1.0, 0, 0, W, H);
+                    const auto m_half = run_alpha_mask(img, W, H, 110, 130, mode, 3, { op_half });
+                    ok = ok && (m_half[81u * W + 110u] == 255u);
+                    ok = ok && (m_half[80u * W + 110u] >= 126u && m_half[80u * W + 110u] <= 130u); // 50% on centerline!
+                    ok = ok && (m_half[79u * W + 110u] == 0u);
+                    ok = ok && (m_half[20u * W + 110u] == 0u);
+
+                    // Upgraded seal (far_depth=4.5, end_extra=3.5): zero near-side bite!
+                    SmartFillVirtualOp op_upg = op_half;
+                    op_upg.upgraded_seal = true;
+                    op_upg.cells = smart_fill_centerline_dam_cells(88.0, 80.5, 132.0, 80.5, 0.0, -1.0, 4.5, 3.5, 0, 0, W, H);
+                    const auto m_upg = run_alpha_mask(img, W, H, 110, 130, mode, 3, { op_upg });
+                    ok = ok && (m_upg[81u * W + 110u] == 255u);
+                    ok = ok && (m_upg[80u * W + 110u] >= 126u && m_upg[80u * W + 110u] <= 130u);
+                    ok = ok && (m_upg[79u * W + 110u] == 0u);
+                    ok = ok && (m_upg[20u * W + 110u] == 0u);
+
+                    // Far-Side Flip (flipped outward normal (0, +1), seed above at (110, 30)):
+                    SmartFillVirtualOp op_flip = op_half;
+                    op_flip.dir_x = 0.0; op_flip.dir_y = 1.0;
+                    op_flip.cells = smart_fill_centerline_dam_cells(88.0, 80.5, 132.0, 80.5, 0.0, 1.0, 2.6, 1.0, 0, 0, W, H);
+                    const auto m_flip = run_alpha_mask(img, W, H, 110, 30, mode, 0, { op_flip });
+                    ok = ok && (m_flip[79u * W + 110u] == 255u);
+                    ok = ok && (m_flip[80u * W + 110u] >= 126u && m_flip[80u * W + 110u] <= 130u);
+                    ok = ok && (m_flip[81u * W + 110u] == 0u);
+                    ok = ok && (m_flip[130u * W + 110u] == 0u);
+                }
+
+                // 16e. Auto-detected leak pin from analyze_smart_fill_bottlenecks stops right on centerline!
+                SmartFillTrace tr_raw{};
+                (void)run_alpha_mask(img, W, H, 110, 130, SmartFillMode::Below, 3, {}, &tr_raw);
+                const auto an = analyze_smart_fill_bottlenecks(tr_raw, 0, 0, {}, true, 0, 64, 3, 110, 130);
+                ok = ok && !an.leak_pins.empty();
+                if (!an.leak_pins.empty()) {
+                    const auto& pin = an.leak_pins[0];
+                    SmartFillVirtualOp op_auto{};
+                    op_auto.kind  = SmartFillOpKind::Dam;
+                    op_auto.ax    = pin.ax; op_auto.ay = pin.ay;
+                    op_auto.bx    = pin.bx; op_auto.by = pin.by;
+                    op_auto.pin_x = pin.center_x(); op_auto.pin_y = pin.center_y();
+                    op_auto.dir_x = pin.dir_x; op_auto.dir_y = pin.dir_y;
+                    op_auto.cells = pin.dam_cells;
+                    const auto m_auto = run_alpha_mask(img, W, H, 110, 130, SmartFillMode::Below, 3, { op_auto });
+                    ok = ok && (m_auto[20u * W + 110u] == 0u); // 100% sealed!
+                    // Pixel right on the near side of pin.cy must be filled (NOT recessed 2px below!)
+                    const int32_t near_y = static_cast<int32_t>(std::floor(pin.center_y() + 0.6));
+                    ok = ok && (near_y >= 79 && near_y <= 82);
+                    ok = ok && (m_auto[static_cast<size_t>(near_y) * W + 110u] >= 120u);
+                }
+            }
+
+            // 16c. 45-degree diagonal dam: smooth AA centerline, zero leaks, zero near-side recess
+            {
+                const int32_t W = 200, H = 200;
+                std::vector<Rgba8> img(static_cast<size_t>(W) * H, Rgba8{ 0, 0, 0, 0 });
+                auto draw_thick_seg = [&](double x0, double y0, double x1, double y1) {
+                    const auto cells = smart_fill_line_cells(x0, y0, x1, y1, 1.5, 0, 0, W, H);
+                    for (const auto& c : cells) {
+                        img[static_cast<size_t>(c.y) * W + c.x] = Rgba8{ 15, 15, 20, 255 };
+                    }
+                };
+                // Right triangle bounded by x=170, y=170, and diagonal x+y=200 with 30px gap around (100,100)
+                draw_thick_seg(170.0, 30.0, 170.0, 170.0);
+                draw_thick_seg(30.0, 170.0, 170.0, 170.0);
+                draw_thick_seg(170.0, 30.0, 115.0, 85.0);
+                draw_thick_seg(85.0, 115.0, 30.0, 170.0);
+
+                // Diagonal dam along x + y = 200.0 from (83, 117) to (117, 83), outward normal (-inv_s2, -inv_s2)
+                SmartFillVirtualOp op_diag{};
+                op_diag.kind  = SmartFillOpKind::Dam;
+                op_diag.ax    = 83.0; op_diag.ay = 117.0;
+                op_diag.bx    = 117.0; op_diag.by = 83.0;
+                op_diag.dir_x = -inv_s2; op_diag.dir_y = -inv_s2;
+                op_diag.cells = smart_fill_centerline_dam_cells(
+                    83.0, 117.0, 117.0, 83.0, -inv_s2, -inv_s2, 2.6, 1.0, 0, 0, W, H
+                );
+                for (SmartFillMode mode : { SmartFillMode::Below, SmartFillMode::SameTransparent }) {
+                    const auto m_diag = run_alpha_mask(img, W, H, 140, 140, mode, 0, { op_diag });
+                    // (100, 100) center=(100.5, 100.5): x+y=201.0 -> d = -inv_s2 <= -half_ext -> FULL 255!
+                    ok = ok && (m_diag[100u * W + 100u] == 255u);
+                    // (99, 100) center=(99.5, 100.5): x+y=200.0 -> d = 0.0 -> 50% AA centerline!
+                    ok = ok && (m_diag[100u * W + 99u] >= 126u && m_diag[100u * W + 99u] <= 130u);
+                    // (99, 99) center=(99.5, 99.5): x+y=199.0 -> d = +inv_s2 -> 0 (SEALED!)
+                    ok = ok && (m_diag[99u * W + 99u] == 0u);
+                    // Zero exterior leak
+                    ok = ok && (m_diag[30u * W + 30u] == 0u);
+                }
+            }
+
+            if (!ok) {
+                std::printf("  [FAIL] 16 Virtual dam centerline stopping & subpixel edge test failed!\n");
                 ++fails;
             }
         }
