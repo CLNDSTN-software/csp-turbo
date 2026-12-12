@@ -10070,6 +10070,152 @@ static int run_smart_fill_retro_unfill_tests() {
                 ++fails;
             }
         }
+
+        // 6j. Issue #7 regression: Soft textured charcoal strokes must not leave jagged unfilled
+        //     watershed "bites" from fringe/dry-grain pores, while preserving closed pale eyes,
+        //     closed thick charcoal rings with weak grain dips, exact D4 symmetry, and 0-byte tile parity.
+        {
+            auto hash2 = [](int x, int y) -> double {
+                uint32_t h = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u;
+                h = (h ^ (h >> 13)) * 1274126177u;
+                return double((h ^ (h >> 16)) & 0xFFFFu) / 65535.0;
+            };
+            auto smooth_noise = [&](double x, double y) -> double {
+                const int ix = int(std::floor(x)), iy = int(std::floor(y));
+                double fx = x - ix, fy = y - iy;
+                fx = fx * fx * (3.0 - 2.0 * fx);
+                fy = fy * fy * (3.0 - 2.0 * fy);
+                const double a = hash2(ix, iy), b = hash2(ix + 1, iy);
+                const double c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+                return (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy;
+            };
+            auto fbm = [&](double x, double y) -> double {
+                return 0.55 * smooth_noise(x * 0.25, y * 0.25)
+                     + 0.30 * smooth_noise(x * 0.65, y * 0.65)
+                     + 0.15 * smooth_noise(x * 1.4, y * 1.4);
+            };
+
+            bool ok_6j = true;
+
+            // (a) Floating porous charcoal stroke: 0 unfilled stroke pixels (gap=0 & gap=10), exact D4 & tile parity
+            {
+                const int32_t W = 256, H = 256;
+                sf::fill::smart::ImageRgba8 img{W, H, std::vector<sf::fill::smart::Rgba8>(size_t(W) * H, {0, 0, 0, 0})};
+                for (int32_t y = 0; y < H; ++y) {
+                    for (int32_t x = 0; x < W; ++x) {
+                        const double cx = std::clamp(double(x), 55.0, 200.0);
+                        const double d = std::hypot(double(x) - cx, double(y) - 128.0);
+                        const double base = std::clamp(1.0 - std::max(0.0, d - 14.0) / 22.0, 0.0, 1.0);
+                        if (base <= 0.0) continue;
+                        const double g = fbm(double(x) + 1.3, double(y) - 2.7);
+                        const double pore = smooth_noise(double(x) * 0.14 + 3.1, double(y) * 0.14 - 1.7);
+                        double af = base * 1.30 - (1.0 - g) * 0.72;
+                        if (d > 12.0 && pore < 0.24) af -= 0.45;
+                        af = std::clamp(af, 0.0, 0.96);
+                        const uint8_t a8 = static_cast<uint8_t>(std::lround(af * 255.0));
+                        if (a8 > 0u) img.at(x, y) = {10, 10, 14, a8};
+                    }
+                }
+                for (const int32_t gap : {0, 10}) {
+                    sf::fill::smart::SmartFillOptions opt{};
+                    opt.mode = sf::fill::smart::SmartFillMode::Below;
+                    opt.fillColor = {0, 0, 255};
+                    opt.gap = gap;
+                    const auto full = sf::fill::smart::runSmartFillFull(sf::fill::smart::viewOf(img), 10, 10, opt);
+                    for (size_t i = 0; i < img.pixels.size(); ++i) {
+                        if (img.pixels[i].a >= 40u && full.pixels[i].a < 128u) { ok_6j = false; break; }
+                    }
+                    for (const int32_t ts : {16, 29, 64}) {
+                        opt.tileSize = ts;
+                        const auto tiled = sf::fill::smart::runSmartFillTiledImage(sf::fill::smart::viewOf(img), 10, 10, opt);
+                        if (tiled.pixels != full.pixels) { ok_6j = false; break; }
+                    }
+                }
+                // Exact D4 transpose + X-flip + Y-flip symmetry of computeRegions
+                std::vector<uint8_t> h8_o(size_t(W) * H), h8_t(size_t(W) * H), h8_fx(size_t(W) * H), h8_fy(size_t(W) * H);
+                for (int32_t y = 0; y < H; ++y) {
+                    for (int32_t x = 0; x < W; ++x) {
+                        const uint8_t v = img.at(x, y).a;
+                        h8_o[size_t(y) * W + x] = v;
+                        h8_t[size_t(x) * W + y] = v;
+                        h8_fx[size_t(y) * W + (W - 1 - x)] = v;
+                        h8_fy[size_t(H - 1 - y) * W + x] = v;
+                    }
+                }
+                const auto lo  = sf::fill::smart::computeRegions(h8_o,  W, H, 10, 10, {}, 0);
+                const auto lt  = sf::fill::smart::computeRegions(h8_t,  W, H, 10, 10, {}, 0);
+                const auto lfx = sf::fill::smart::computeRegions(h8_fx, W, H, W - 1 - 10, 10, {}, 0);
+                const auto lfy = sf::fill::smart::computeRegions(h8_fy, W, H, 10, H - 1 - 10, {}, 0);
+                for (int32_t y = 0; y < H && ok_6j; ++y) {
+                    for (int32_t x = 0; x < W; ++x) {
+                        const int8_t v = lo[size_t(y) * W + x];
+                        if (lt[size_t(x) * W + y] != v || lfx[size_t(y) * W + (W - 1 - x)] != v ||
+                            lfy[size_t(H - 1 - y) * W + x] != v) {
+                            ok_6j = false; break;
+                        }
+                    }
+                }
+            }
+
+            // (b) Negative guard: closed pale small eyes (alpha=36 & alpha=60, 6x6 & 10x10) must never fill
+            for (const uint8_t alpha : {uint8_t(36), uint8_t(60)}) {
+                for (const int32_t hole : {6, 10}) {
+                    const int32_t W = 96, H = 96;
+                    sf::fill::smart::ImageRgba8 img{W, H, std::vector<sf::fill::smart::Rgba8>(size_t(W) * H, {0, 0, 0, 0})};
+                    const int32_t x0 = 40, y0 = 40, x1 = x0 + hole + 1, y1 = y0 + hole + 1;
+                    for (int32_t y = y0 - 1; y <= y1 + 1; ++y) {
+                        for (int32_t x = x0 - 1; x <= x1 + 1; ++x) {
+                            if (!(x > x0 && x < x1 && y > y0 && y < y1)) img.at(x, y) = {240, 140, 40, alpha};
+                        }
+                    }
+                    sf::fill::smart::SmartFillOptions opt{};
+                    opt.mode = sf::fill::smart::SmartFillMode::Below;
+                    opt.fillColor = {0, 0, 255};
+                    const auto out = sf::fill::smart::runSmartFillFull(sf::fill::smart::viewOf(img), 5, 5, opt);
+                    for (int32_t y = y0 + 1; y < y1; ++y)
+                        for (int32_t x = x0 + 1; x < x1; ++x)
+                            if (out.at(x, y).a != 0u) ok_6j = false;
+                }
+            }
+
+            // (c) Negative guard: closed thick charcoal donut with weak h8=80 wall dip must stay sealed both ways
+            {
+                const int32_t W = 180, H = 180;
+                sf::fill::smart::ImageRgba8 img{W, H, std::vector<sf::fill::smart::Rgba8>(size_t(W) * H, {0, 0, 0, 0})};
+                for (int32_t y = 0; y < H; ++y) {
+                    for (int32_t x = 0; x < W; ++x) {
+                        const double r = std::hypot(double(x) - 90.0, double(y) - 90.0);
+                        const double d = std::abs(r - 24.0);
+                        const double base = std::clamp(1.0 - std::max(0.0, d - 7.0) / 10.0, 0.0, 1.0);
+                        if (base <= 0.0) continue;
+                        const double g = fbm(double(x), double(y));
+                        double af = base * 1.25 - (1.0 - g) * 0.60;
+                        if (d < 7.0 && x > 90 && std::abs(y - 90) <= 2) af = std::min(af, 80.0 / 255.0);
+                        else if (d < 7.0) af = std::max(af, 0.45);
+                        const uint8_t a8 = static_cast<uint8_t>(std::lround(std::clamp(af, 0.0, 0.94) * 255.0));
+                        if (a8 > 0u) img.at(x, y) = {12, 12, 12, a8};
+                    }
+                }
+                sf::fill::smart::SmartFillOptions opt{};
+                opt.mode = sf::fill::smart::SmartFillMode::Below;
+                opt.fillColor = {0, 0, 255};
+                const auto out_ext = sf::fill::smart::runSmartFillFull(sf::fill::smart::viewOf(img), 8, 8, opt);
+                const auto out_int = sf::fill::smart::runSmartFillFull(sf::fill::smart::viewOf(img), 90, 90, opt);
+                if (out_ext.at(90, 90).a != 0u || out_int.at(8, 8).a != 0u || out_int.at(90, 90).a != 255u) {
+                    ok_6j = false;
+                }
+                opt.tileSize = 29;
+                if (sf::fill::smart::runSmartFillTiledImage(sf::fill::smart::viewOf(img), 8, 8, opt).pixels != out_ext.pixels ||
+                    sf::fill::smart::runSmartFillTiledImage(sf::fill::smart::viewOf(img), 90, 90, opt).pixels != out_int.pixels) {
+                    ok_6j = false;
+                }
+            }
+
+            if (!ok_6j) {
+                std::printf("  [FAIL] Soft textured charcoal pore rescue / negative eye & donut guard test (6j) failed!\n");
+                ++fails;
+            }
+        }
     }
 
     // 7. Issue #5 regressions: wide gaps (gap=10 + 14px leak), pencil/tapered/alpha<255 walls,

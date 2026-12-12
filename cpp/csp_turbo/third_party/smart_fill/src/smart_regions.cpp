@@ -724,46 +724,118 @@ bool canStepRegionPixel(std::span<const std::uint8_t> h8, std::span<const std::u
   return bVm && valleyHeightCompatible(hv, nv) && validDiagVmStep(ctx, x, y, dx, dy, true);
 }
 
-void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std::uint8_t> h8,
-                             std::span<const std::uint8_t> vm, std::span<const std::uint8_t> bgO,
-                             std::span<const std::uint8_t> outsideZone, std::int32_t w,
-                             std::int32_t h, bool hasAa) {
-  constexpr std::int32_t kMaxHazeDist = 24;
-  constexpr std::uint8_t kMaxHazeH8 = 24;
-  constexpr std::size_t kMaxTinyArea = 64;
-  constexpr std::int32_t kMaxTinySpan = 24;
-  constexpr std::int32_t kMaxIsoDist = 28;
-  constexpr std::uint8_t kMaxIsoH8 = 32;
-
-  const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-  if (n == 0 || lab.size() != n || h8.size() != n) {
-    return;
+bool hasLocalPeakAtLeast(const std::uint8_t* hPtr, std::int32_t w, std::int32_t h,
+                         std::int32_t cx, std::int32_t cy, std::int32_t radius,
+                         std::uint8_t thresh) noexcept {
+  // Fast 3x3 check first (resolves >90% of crisp AA borders in a few reads)
+  const std::int32_t y0f = std::max<std::int32_t>(0, cy - 1);
+  const std::int32_t y1f = std::min<std::int32_t>(h - 1, cy + 1);
+  const std::int32_t x0f = std::max<std::int32_t>(0, cx - 1);
+  const std::int32_t x1f = std::min<std::int32_t>(w - 1, cx + 1);
+  for (std::int32_t y = y0f; y <= y1f; ++y) {
+    const std::uint8_t* row = hPtr + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+    for (std::int32_t x = x0f; x <= x1f; ++x) {
+      if (row[x] >= thresh) return true;
+    }
   }
+  // Exact D4-symmetric Chebyshev square [cx - radius .. cx + radius] x [cy - radius .. cy + radius]
+  const std::int32_t y0 = std::max<std::int32_t>(0, cy - radius);
+  const std::int32_t y1 = std::min<std::int32_t>(h - 1, cy + radius);
+  const std::int32_t x0 = std::max<std::int32_t>(0, cx - radius);
+  const std::int32_t x1 = std::min<std::int32_t>(w - 1, cx + radius);
+  for (std::int32_t y = y0; y <= y1; ++y) {
+    const std::uint8_t* row = hPtr + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+    for (std::int32_t x = x0; x <= x1; ++x) {
+      if (row[x] >= thresh) return true;
+    }
+  }
+  return false;
+}
+
+struct SpeckRescueTier {
+  std::int32_t maxHazeDist;
+  std::uint8_t baseHazeH8;   // Always traversable faint haze (no peak check needed)
+  std::uint8_t texHazeH8;    // Textured-brush fringe haze (requires adjacent strong stroke peak)
+  std::uint8_t minPeakH8;    // Minimum local stroke core opacity for textured haze
+  std::int32_t peakRadius;   // Symmetric Chebyshev radius for local stroke peak
+  std::size_t maxTinyArea;
+  std::int32_t maxTinySpan;
+  std::int32_t maxIsoDist;
+  std::uint8_t baseIsoH8;
+  std::uint8_t texIsoH8;
+  std::size_t maxIsoZeroArea;   // Unreached tiny h8==0 speck size allowed during Step 3 iso scan
+  std::int32_t maxIsoZeroSpan;  // (prevents domino rejection against a distant tiny grain speck)
+};
+
+// Bounded, D4-symmetric, tile-invariant (total read reach <= kBoxMargin = 94 px) pass that rescues
+// isolated dry-grain / soft-fringe h8==0 pockets trapped near lab==1 so they do not become bogus
+// lab0==2 watershed seeds inside translucent textured brush strokes.
+void runZeroSpeckRescuePass(std::vector<std::int8_t>& lab, std::span<const std::uint8_t> h8,
+                            std::span<const std::uint8_t> bgO,
+                            std::span<const std::uint8_t> outsideZone, std::int32_t w,
+                            std::int32_t h, const SpeckRescueTier& tier,
+                            std::vector<std::pair<std::int32_t, std::int32_t>>& rescuedOut) {
+  const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
   const std::int8_t* lPtr = lab.data();
   const std::uint8_t* hPtr = h8.data();
   const std::uint8_t* bgPtr = bgO.empty() ? nullptr : bgO.data();
+  const std::uint8_t* ozPtr = outsideZone.empty() ? nullptr : outsideZone.data();
 
-  // Step 1: Collect 4-boundary pixels of lab == 1 that touch a faint haze (lab==0 && 0<h8<=16)
+  auto minPeakForH8 = [&](std::int32_t hv) noexcept -> std::int32_t {
+    // Low fringe dust (<= 48) only needs a moderate adjacent stroke (>= 96); deeper textured
+    // haze (49..96) requires tier.minPeakH8 (>= 160) so pale lines are never crossed.
+    const std::int32_t floorPk = (hv <= 48) ? 96 : static_cast<std::int32_t>(tier.minPeakH8);
+    return std::max<std::int32_t>(floorPk, (hv * 5 + 1) / 2);
+  };
+
+  auto isStep1Haze = [&](std::int32_t x, std::int32_t y, std::uint8_t hv) noexcept -> bool {
+    if (hv == 0 || hv > tier.texHazeH8) return false;
+    if (hv <= tier.baseHazeH8) return true;
+    const std::int32_t req = minPeakForH8(static_cast<std::int32_t>(hv));
+    if (req > 255) return false;
+    return hasLocalPeakAtLeast(hPtr, w, h, x, y, tier.peakRadius,
+                               static_cast<std::uint8_t>(req));
+  };
+
+  auto isStep3IsoHaze = [&](std::int32_t x, std::int32_t y, std::uint8_t hv) noexcept -> bool {
+    if (hv > tier.texIsoH8) return false;
+    if (hv <= tier.baseIsoH8) return true;
+    const std::int32_t adj = std::max<std::int32_t>(
+        0, static_cast<std::int32_t>(hv) -
+               static_cast<std::int32_t>(tier.texIsoH8 - tier.texHazeH8));
+    const std::int32_t req = minPeakForH8(adj);
+    if (req > 255) return false;
+    return hasLocalPeakAtLeast(hPtr, w, h, x, y, tier.peakRadius,
+                               static_cast<std::uint8_t>(req));
+  };
+
+  // Step 1: Collect 4-boundary pixels of lab == 1 that touch eligible haze
   struct BfsNode {
     std::int32_t x;
     std::int32_t y;
     std::int8_t d;
   };
   std::vector<BfsNode> q;
+  // seenHaze: 0 = unvisited, 1 = queued/visited, 2 = checked & rejected (avoids repeat peak scans)
   std::vector<std::uint8_t> seenHaze;
 
   auto trySeedHaze = [&](std::int32_t nx, std::int32_t ny) {
     const std::size_t ni = idx2d(nx, ny, w);
-    if (lPtr[ni] != 0 || hPtr[ni] == 0 || hPtr[ni] > kMaxHazeH8) return;
+    const std::uint8_t hv = hPtr[ni];
+    if (lPtr[ni] != 0 || hv == 0 || hv > tier.texHazeH8) return;
     if (bgPtr != nullptr && bgPtr[ni] != 0) return;
+    if (ozPtr != nullptr && ozPtr[ni] != 0) return;
+    if (!seenHaze.empty() && seenHaze[ni] != 0) return;
+    if (!isStep1Haze(nx, ny, hv)) {
+      if (!seenHaze.empty()) seenHaze[ni] = 2;
+      return;
+    }
     if (seenHaze.empty()) {
       seenHaze.assign(n, 0);
       q.reserve(4096);
     }
-    if (seenHaze[ni] == 0) {
-      seenHaze[ni] = 1;
-      q.push_back(BfsNode{nx, ny, 1});
-    }
+    seenHaze[ni] = 1;
+    q.push_back(BfsNode{nx, ny, 1});
   };
 
   for (std::int32_t y = 0; y < h; ++y) {
@@ -807,10 +879,9 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
     return;
   }
 
-  // Step 1 + Step 2: Bounded BFS from lab==1 through faint haze (0<h8<=16) AND through chained
-  // valid tiny trapped h8==0 specks (area<=64, span<=24, no border/bgO), counting every step
-  // pixel-by-pixel against kMaxHazeDist=24 so total radius stays strictly <= 24+24+28 = 76 (kCovHalo)
-  // while NEVER expanding into huge exterior h8==0 components!
+  // Step 1 + Step 2: Bounded BFS from lab==1 through eligible haze AND through chained valid tiny
+  // trapped h8==0 specks, counting every step pixel-by-pixel against maxHazeDist so total reach
+  // stays strictly <= kBoxMargin (94 px) for exact 0-byte tile invariance.
   std::vector<std::uint8_t> compState;  // 0=unvisited, 1=valid tiny, 2=rejected big/border
   std::vector<std::uint8_t> candTiny;
   std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>> tinyComps;
@@ -821,7 +892,7 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
     if (compState.empty()) {
       compState.assign(n, 0);
       candTiny.assign(n, 0);
-      cQueue.reserve(128);
+      cQueue.reserve(tier.maxTinyArea + 8);
     }
     if (compState[hi] != 0) {
       return compState[hi];
@@ -832,32 +903,41 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
     std::int32_t minX = hx, maxX = hx, minY = hy, maxY = hy;
     bool valid = true;
     std::size_t ch = 0;
-    while (ch < cQueue.size()) {
+    while (ch < cQueue.size() && valid) {
       const auto [cx, cy] = cQueue[ch++];
+      const std::size_t ci = idx2d(cx, cy, w);
       if (cx == 0 || cx + 1 == w || cy == 0 || cy + 1 == h) valid = false;
-      if (bgPtr != nullptr && bgPtr[idx2d(cx, cy, w)] != 0) valid = false;
+      if (bgPtr != nullptr && bgPtr[ci] != 0) valid = false;
+      if (ozPtr != nullptr && ozPtr[ci] != 0) valid = false;
       if (cx < minX) minX = cx;
       if (cx > maxX) maxX = cx;
       if (cy < minY) minY = cy;
       if (cy > maxY) maxY = cy;
-      if (cQueue.size() > kMaxTinyArea || (maxX - minX) > kMaxTinySpan ||
-          (maxY - minY) > kMaxTinySpan) {
+      if (!valid || cQueue.size() > tier.maxTinyArea || (maxX - minX) > tier.maxTinySpan ||
+          (maxY - minY) > tier.maxTinySpan) {
         valid = false;
-        break;  // No need to flood huge exterior components past kMaxTinyArea+1!
+        break;  // No need to flood huge exterior components past maxTinyArea+1!
       }
       for (const CardinalBackDir& de : kCardinalBackDirs) {
         const std::int32_t nx = cx + de.dx;
         const std::int32_t ny = cy + de.dy;
         if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
         const std::size_t ni = idx2d(nx, ny, w);
-        if (compState[ni] == 0 && lPtr[ni] == 0 && hPtr[ni] == 0) {
-          compState[ni] = 3;
-          cQueue.emplace_back(nx, ny);
+        if (lPtr[ni] == 0 && hPtr[ni] == 0) {
+          if (compState[ni] == 2) {
+            // Touching an already-rejected prefix of the same big component -> reject symmetrically!
+            valid = false;
+            break;
+          }
+          if (compState[ni] == 0) {
+            compState[ni] = 3;
+            cQueue.emplace_back(nx, ny);
+          }
         }
       }
     }
-    if (valid && cQueue.size() <= kMaxTinyArea && (maxX - minX) <= kMaxTinySpan &&
-        (maxY - minY) <= kMaxTinySpan) {
+    if (valid && cQueue.size() <= tier.maxTinyArea && (maxX - minX) <= tier.maxTinySpan &&
+        (maxY - minY) <= tier.maxTinySpan) {
       for (const auto& [px, py] : cQueue) {
         const std::size_t pi = idx2d(px, py, w);
         compState[pi] = 1;
@@ -876,22 +956,29 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
   std::size_t qHead = 0;
   while (qHead < q.size()) {
     const BfsNode cur = q[qHead++];
-    if (cur.d >= kMaxHazeDist) continue;
+    if (cur.d >= tier.maxHazeDist) continue;
     const std::int8_t nd = static_cast<std::int8_t>(cur.d + 1);
     for (const CardinalBackDir& de : kCardinalBackDirs) {
       const std::int32_t nx = cur.x + de.dx;
       const std::int32_t ny = cur.y + de.dy;
       if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
       const std::size_t ni = idx2d(nx, ny, w);
-      if (seenHaze[ni] != 0 || lPtr[ni] != 0 || hPtr[ni] > kMaxHazeH8) continue;
+      if (seenHaze[ni] != 0 || lPtr[ni] != 0) continue;
       if (bgPtr != nullptr && bgPtr[ni] != 0) continue;
-      seenHaze[ni] = 1;
-      if (hPtr[ni] == 0) {
-        if (classifyZeroComp(nx, ny) == 1 && nd < kMaxHazeDist) {
+      if (ozPtr != nullptr && ozPtr[ni] != 0) continue;
+      const std::uint8_t hv = hPtr[ni];
+      if (hv == 0) {
+        seenHaze[ni] = 1;
+        if (classifyZeroComp(nx, ny) == 1 && nd < tier.maxHazeDist) {
           q.push_back(BfsNode{nx, ny, nd});
         }
-      } else if (nd < kMaxHazeDist) {
-        q.push_back(BfsNode{nx, ny, nd});
+      } else if (hv <= tier.texHazeH8 && isStep1Haze(nx, ny, hv)) {
+        seenHaze[ni] = 1;
+        if (nd < tier.maxHazeDist) {
+          q.push_back(BfsNode{nx, ny, nd});
+        }
+      } else {
+        seenHaze[ni] = 2;
       }
     }
   }
@@ -899,11 +986,68 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
     return;
   }
 
-  // Step 3: Bounded fixed-point isolation verification (d <= 28, h8 <= 24, lab != 1).
-  // If any candidate speck is rejected, its candTiny bit clears and remaining specks re-verify
-  // so multi-hop chains near an exterior opening can never falsely self-validate!
+  // Step 3: Bounded fixed-point isolation verification (d <= maxIsoDist, lab != 1).
+  // Rejects any candidate speck that can reach the border, bgO, outsideZone, lab==2, a previously
+  // rejected speck, or any BIG/border-touching h8==0 exterior across eligible haze.
+  // An unreached TINY dry-grain speck (area <= maxIsoZeroArea, span <= maxIsoZeroSpan, no border/bgO/oz)
+  // just past maxHazeDist is classified lazily (compState=4) and walked through instead of causing
+  // false domino rejection — if a real big exterior lies behind it within maxIsoDist, Step 3 still rejects!
+  auto isSmallUnreachedZeroComp = [&](std::int32_t hx, std::int32_t hy) -> bool {
+    const std::size_t hi = idx2d(hx, hy, w);
+    if (compState[hi] == 4) return true;
+    if (compState[hi] == 2) return false;
+    cQueue.clear();
+    compState[hi] = 3;
+    cQueue.emplace_back(hx, hy);
+    std::int32_t minX = hx, maxX = hx, minY = hy, maxY = hy;
+    bool ok = true;
+    std::size_t ch = 0;
+    while (ch < cQueue.size() && ok) {
+      const auto [cx, cy] = cQueue[ch++];
+      const std::size_t ci = idx2d(cx, cy, w);
+      if (cx == 0 || cx + 1 == w || cy == 0 || cy + 1 == h) ok = false;
+      if (bgPtr != nullptr && bgPtr[ci] != 0) ok = false;
+      if (ozPtr != nullptr && ozPtr[ci] != 0) ok = false;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+      if (!ok || cQueue.size() > tier.maxIsoZeroArea || (maxX - minX) > tier.maxIsoZeroSpan ||
+          (maxY - minY) > tier.maxIsoZeroSpan) {
+        ok = false;
+        break;
+      }
+      for (const CardinalBackDir& de : kCardinalBackDirs) {
+        const std::int32_t nx = cx + de.dx;
+        const std::int32_t ny = cy + de.dy;
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const std::size_t ni = idx2d(nx, ny, w);
+        if (lPtr[ni] == 0 && hPtr[ni] == 0) {
+          if (compState[ni] == 2) {
+            ok = false;
+            break;
+          }
+          if (compState[ni] == 0) {
+            compState[ni] = 3;
+            cQueue.emplace_back(nx, ny);
+          }
+        }
+      }
+    }
+    const std::uint8_t mark =
+        (ok && cQueue.size() <= tier.maxIsoZeroArea && (maxX - minX) <= tier.maxIsoZeroSpan &&
+         (maxY - minY) <= tier.maxIsoZeroSpan)
+            ? 4
+            : 2;
+    for (const auto& [px, py] : cQueue) {
+      compState[idx2d(px, py, w)] = mark;
+    }
+    return mark == 4;
+  };
+
   std::vector<std::uint8_t> alive(tinyComps.size(), 1);
   std::vector<std::uint32_t> isoStamp(n, 0);
+  std::vector<std::uint8_t> isoHazeCache(n, 0);  // 0=unknown, 1=passable, 2=blocked
   std::uint32_t curStamp = 0;
   std::vector<BfsNode> isoQ;
   isoQ.reserve(2048);
@@ -924,7 +1068,7 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
       std::size_t ih = 0;
       while (ih < isoQ.size() && isolated) {
         const BfsNode cur = isoQ[ih++];
-        if (cur.d >= kMaxIsoDist) continue;
+        if (cur.d >= tier.maxIsoDist) continue;
         const std::int8_t nd = static_cast<std::int8_t>(cur.d + 1);
         for (const CardinalBackDir& de : kCardinalBackDirs) {
           const std::int32_t nx = cur.x + de.dx;
@@ -935,14 +1079,31 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
           }
           const std::size_t ni = idx2d(nx, ny, w);
           if (lPtr[ni] == 1 || isoStamp[ni] == curStamp) continue;
-          if (hPtr[ni] > kMaxIsoH8) continue;
+          const std::uint8_t hv = hPtr[ni];
+          if (hv > tier.texIsoH8) continue;
+          if (hv > 0) {
+            std::uint8_t hc = isoHazeCache[ni];
+            if (hc == 0) {
+              hc = isStep3IsoHaze(nx, ny, hv) ? 1 : 2;
+              isoHazeCache[ni] = hc;
+            }
+            if (hc == 2) continue;
+          }
           if (nx == 0 || nx + 1 == w || ny == 0 || ny + 1 == h || lPtr[ni] == 2 ||
-              (bgPtr != nullptr && bgPtr[ni] != 0) || (hPtr[ni] == 0 && candTiny[ni] == 0)) {
+              (bgPtr != nullptr && bgPtr[ni] != 0) || (ozPtr != nullptr && ozPtr[ni] != 0)) {
             isolated = false;
             break;
           }
+          if (hv == 0 && candTiny[ni] == 0) {
+            // Rejected candidate (compState==2) or big/border h8==0 exterior -> reject!
+            // Tiny unreached dry-grain speck (compState==0/4) -> verify size and walk through.
+            if (compState[ni] == 2 || !isSmallUnreachedZeroComp(nx, ny)) {
+              isolated = false;
+              break;
+            }
+          }
           isoStamp[ni] = curStamp;
-          if (nd < kMaxIsoDist) {
+          if (nd < tier.maxIsoDist) {
             isoQ.push_back(BfsNode{nx, ny, nd});
           }
         }
@@ -950,26 +1111,81 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
       if (!isolated) {
         alive[ci] = 0;
         for (const auto& [px, py] : comp) {
-          candTiny[idx2d(px, py, w)] = 0;
+          const std::size_t pi = idx2d(px, py, w);
+          candTiny[pi] = 0;
+          compState[pi] = 2;  // Mark rejected so neighbors also reject in fixed-point loop
         }
         changed = true;
       }
     }
   }
-  std::vector<std::pair<std::int32_t, std::int32_t>> rescued;
   for (std::size_t ci = 0; ci < tinyComps.size(); ++ci) {
     if (alive[ci] == 0) continue;
     for (const auto& [px, py] : tinyComps[ci]) {
       const std::size_t pi = idx2d(px, py, w);
       if (lab[pi] == 0) {
         lab[pi] = 1;
-        rescued.emplace_back(px, py);
+        rescuedOut.emplace_back(px, py);
       }
     }
   }
+}
+
+void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std::uint8_t> h8,
+                             std::span<const std::uint8_t> vm, std::span<const std::uint8_t> bgO,
+                             std::span<const std::uint8_t> outsideZone, std::int32_t w,
+                             std::int32_t h, bool hasAa) {
+  const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+  if (n == 0 || lab.size() != n || h8.size() != n) {
+    return;
+  }
+
+  std::vector<std::pair<std::int32_t, std::int32_t>> rescued;
+
+  // Tier 1: Outer wispy / feathery brush-fringe pockets (h8 <= 24 always, or 25..48 <= 40% of
+  // adjacent stroke peak >= 96; area <= 256, span <= 34).
+  // Max read reach from lab==1: 24 + 34 + 18 + 16 + 1 = 93 <= kBoxMargin (94 px).
+  constexpr SpeckRescueTier kFringeTier{
+      .maxHazeDist = 24,
+      .baseHazeH8 = 24,
+      .texHazeH8 = 48,
+      .minPeakH8 = 96,
+      .peakRadius = 10,
+      .maxTinyArea = 256,
+      .maxTinySpan = 34,
+      .maxIsoDist = 18,
+      .baseIsoH8 = 32,
+      .texIsoH8 = 56,
+      .maxIsoZeroArea = 64,
+      .maxIsoZeroSpan = 16,
+  };
+  runZeroSpeckRescuePass(lab, h8, bgO, outsideZone, w, h, kFringeTier, rescued);
+
+  // Tier 2: Tiny dry-grain micro-pores inside heavy textured strokes (25..48 <= 40% of peak >= 96,
+  // or 49..96 <= 40% of heavy core >= 160; strictly tiny area <= 32, span <= 10 so real enclosed
+  // eyes/rings never fill).
+  // Max read reach from post-Tier-1 lab==1: 16 + 10 + 16 + 16 + 1 = 59 << kBoxMargin (94 px).
+  constexpr SpeckRescueTier kMicroPoreTier{
+      .maxHazeDist = 16,
+      .baseHazeH8 = 24,
+      .texHazeH8 = 96,
+      .minPeakH8 = 160,
+      .peakRadius = 10,
+      .maxTinyArea = 32,
+      .maxTinySpan = 10,
+      .maxIsoDist = 16,
+      .baseIsoH8 = 32,
+      .texIsoH8 = 104,
+      .maxIsoZeroArea = 32,
+      .maxIsoZeroSpan = 12,
+  };
+  runZeroSpeckRescuePass(lab, h8, bgO, outsideZone, w, h, kMicroPoreTier, rescued);
+
   // Step 4: Resume Stage 2 zero/vm region flooding from newly rescued interior specks so any
   // contiguous acute valley channel past a rescued pocket (e.g. textured/charcoal tips) fills cleanly.
   if (!rescued.empty()) {
+    const std::uint8_t* hPtr = h8.data();
+    const std::uint8_t* bgPtr = bgO.empty() ? nullptr : bgO.data();
     const bool hasVm = !vm.empty();
     const std::uint8_t* ozPtr = outsideZone.empty() ? nullptr : outsideZone.data();
     constexpr std::array<std::pair<std::int32_t, std::int32_t>, 8> kNbr8 = {
