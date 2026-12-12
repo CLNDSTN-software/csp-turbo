@@ -15262,6 +15262,71 @@ static int run_backup_and_custom_ui_fix_tests() {
         }
     }
 
+    // 10. CommandBarGroups PreTranslateMessage: 0 GetClassNameW probes on non-key messages
+    {
+        CommandBarGroupsEngine cbg;
+        CommandBarGroupsConfig ccfg{};
+        ccfg.enabled     = true;
+        ccfg.next_hotkey = L"Ctrl+Alt+G";
+        ccfg.menu_hotkey = L"";
+
+        const uint64_t before_nonkey = g_csp_text_input_probe_calls.load(std::memory_order_relaxed);
+        const UINT non_key_msgs[] = { WM_PAINT, WM_TIMER, WM_MOUSEMOVE, 0x7FF0u, 0x8002u, WM_SETCURSOR, WM_KEYUP };
+        for (UINT nm : non_key_msgs) {
+            MSG m{};
+            m.message = nm;
+            m.pt      = { 500, 500 };
+            cbg.handle_pretranslate_msg(&m, ccfg, false);
+        }
+        const uint64_t after_nonkey = g_csp_text_input_probe_calls.load(std::memory_order_relaxed);
+
+        // Repeat WM_KEYDOWN (bit 30 set) must also skip text-input probe
+        {
+            MSG m{};
+            m.message = WM_KEYDOWN;
+            m.wParam  = 'A';
+            m.lParam  = (1LL << 30);
+            cbg.handle_pretranslate_msg(&m, ccfg, false);
+        }
+        const uint64_t after_repeat = g_csp_text_input_probe_calls.load(std::memory_order_relaxed);
+
+        // Fresh non-repeat WM_KEYDOWN with configured hotkey MUST probe text input guard
+        {
+            MSG m{};
+            m.message = WM_KEYDOWN;
+            m.wParam  = 'A';
+            m.lParam  = 0;
+            cbg.handle_pretranslate_msg(&m, ccfg, false);
+        }
+        const uint64_t after_keydown = g_csp_text_input_probe_calls.load(std::memory_order_relaxed);
+
+        // Empty hotkeys must skip text-input probe even on non-repeat WM_KEYDOWN
+        ccfg.next_hotkey = L"";
+        {
+            MSG m{};
+            m.message = WM_KEYDOWN;
+            m.wParam  = 'A';
+            m.lParam  = 0;
+            cbg.handle_pretranslate_msg(&m, ccfg, false);
+        }
+        const uint64_t after_empty_hk = g_csp_text_input_probe_calls.load(std::memory_order_relaxed);
+
+        const bool ok = (after_nonkey == before_nonkey) &&
+                        (after_repeat == before_nonkey) &&
+                        (after_keydown == before_nonkey + 1u) &&
+                        (after_empty_hk == after_keydown);
+        if (!ok) {
+            std::printf("  [FAIL] PreTranslateMessage 0-syscall short-circuit (probes: nonkey=%llu rep=%llu kd=%llu emp=%llu)\n",
+                        static_cast<unsigned long long>(after_nonkey - before_nonkey),
+                        static_cast<unsigned long long>(after_repeat - before_nonkey),
+                        static_cast<unsigned long long>(after_keydown - before_nonkey),
+                        static_cast<unsigned long long>(after_empty_hk - after_keydown));
+            ++fails;
+        } else {
+            std::printf("  [PASS] PreTranslateMessage 0-syscall short-circuit (0 probes/nonkey) (OK)\n");
+        }
+    }
+
     return fails;
 }
 

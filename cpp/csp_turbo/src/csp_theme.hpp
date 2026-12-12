@@ -289,9 +289,13 @@ inline bool is_win32_text_edit_class(HWND h) noexcept {
            _wcsicmp(cls, L"RICHEDIT") == 0;
 }
 
+// Diagnostic counter (for deterministic regression tests confirming non-key messages never probe GetClassNameW)
+inline std::atomic<uint64_t> g_csp_text_input_probe_calls{0};
+
 // Returns true if h is ANY Win32 EDIT/RichEdit inside ANY CSPTurbo* window/dialog/palette,
 // automatically shielding it from CSP global keyboard shortcuts in PreTranslateMessage!
 inline bool is_csp_turbo_text_input_hwnd(HWND h) noexcept {
+    g_csp_text_input_probe_calls.fetch_add(1, std::memory_order_relaxed);
     if (!is_win32_text_edit_class(h)) return false;
     HWND cur = GetParent(h);
     for (int depth = 0; depth < 6 && cur && IsWindow(cur); ++depth) {
