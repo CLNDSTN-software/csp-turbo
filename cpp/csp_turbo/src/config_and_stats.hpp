@@ -285,6 +285,8 @@ struct TurboConfigExt {
     uint32_t shift_line_max_pressure_pct    = 100u; // 1..100 (default 100% = 1.00)
     // v1.0.1 Smart Fill interactive leak detection max open-gap width (16..512 px, default 120 px)
     uint32_t smart_fill_max_gap_px          = 120u;
+    // v1.0.1 Experimental (Performance): Bit-exact AVX2 PWOffscreen::BicubicResample (Engine 81)
+    bool     exp_bicubic_resample_avx2      = true;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1003,6 +1005,7 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.exp_vertical_panel_dock        = GetPrivateProfileIntW(L"csp_turbo", L"exp_vertical_panel_dock", 1, ini_path) != 0;
     ext.vertical_panel_dock_min_width  = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"vertical_panel_dock_min_width", 120, ini_path), 64, 400));
+    ext.exp_bicubic_resample_avx2      = GetPrivateProfileIntW(L"csp_turbo", L"exp_bicubic_resample_avx2", 1, ini_path) != 0;
     return ext;
 }
 
@@ -1171,6 +1174,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_wstr("brush_size_lock_hotkey",              ext->brush_size_lock_hotkey);
         add_bool("exp_vertical_panel_dock",             ext->exp_vertical_panel_dock);
         add_u32 ("vertical_panel_dock_min_width",       ext->vertical_panel_dock_min_width);
+        add_bool("exp_bicubic_resample_avx2",           ext->exp_bicubic_resample_avx2);
     }
 
     std::string existing;

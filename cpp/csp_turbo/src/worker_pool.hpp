@@ -491,7 +491,7 @@ public:
     FastCanvasPool() = default;
     ~FastCanvasPool() { shutdown(false); }
 
-    void init(uint32_t requested_total_threads = 0) noexcept {
+    void init(uint32_t requested_total_threads = 0, bool allow_smt = false, uint32_t burst_warm_us = 1200u, bool above_normal_prio = true) noexcept {
         if (initialized_.load(std::memory_order_acquire)) return;
         QueryPerformanceFrequency(&qpc_freq_);
         if (qpc_freq_.QuadPart <= 0) qpc_freq_.QuadPart = 10000000LL;
@@ -499,16 +499,27 @@ public:
         // 120us between frames -> 0.00% CPU WaitOnAddress between frames so DWM/input hooks
         // are never starved, while intra-frame ClearRect->ParallelFor->CopyRect->Blit wakes in <0.5us!).
         warm_ticks_          = (qpc_freq_.QuadPart * 120LL) / 1000000LL;
-        burst_warm_ticks_    = (qpc_freq_.QuadPart * 1200LL) / 1000000LL;
+        burst_warm_ticks_    = (qpc_freq_.QuadPart * static_cast<int64_t>(burst_warm_us)) / 1000000LL;
         stroke_warm_ticks_   = (qpc_freq_.QuadPart * 4500LL) / 1000000LL;
         burst_window_ticks_  = (qpc_freq_.QuadPart * 30000LL) / 1000000LL;
 
-        const uint32_t phys = detect_physical_core_count();
-        // Reserve 1 physical core for OS/DWM/Wintab (matches interactive_cap = phys - 1 in detour_parallel_for:
-        // UI + 6 workers = 7 physical cores on 8C X3D for large soft brushes, 0 core starvation!).
-        uint32_t target_total = (phys > 2u) ? (phys - 1u) : phys;
-        if (requested_total_threads >= 2u && requested_total_threads < target_total) {
-            target_total = requested_total_threads;
+        uint32_t target_total = 2u;
+        if (allow_smt) {
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            const uint32_t logical = (si.dwNumberOfProcessors >= 2u) ? si.dwNumberOfProcessors : 2u;
+            target_total = (logical > 4u) ? (logical - 2u) : logical;
+            if (requested_total_threads >= 2u && requested_total_threads < target_total) {
+                target_total = requested_total_threads;
+            }
+        } else {
+            const uint32_t phys = detect_physical_core_count();
+            // Reserve 1 physical core for OS/DWM/Wintab (matches interactive_cap = phys - 1 in detour_parallel_for:
+            // UI + 6 workers = 7 physical cores on 8C X3D for large soft brushes, 0 core starvation!).
+            target_total = (phys > 2u) ? (phys - 1u) : phys;
+            if (requested_total_threads >= 2u && requested_total_threads < target_total) {
+                target_total = requested_total_threads;
+            }
         }
         if (target_total < 2u) target_total = 2u;
         uint32_t want = target_total - 1u;
@@ -523,7 +534,7 @@ public:
             args_[i].pool = this;
             args_[i].worker_idx = i;
             threads_[i] = CreateThread(nullptr, 0, &worker_entry, &args_[i], 0, nullptr);
-            if (threads_[i]) {
+            if (threads_[i] && above_normal_prio) {
                 // Match CSP's high-priority render worker level so background AV/indexers/compilers
                 // never preempt a render worker while the UI thread waits in WaitOnAddress!
                 SetThreadPriority(threads_[i], THREAD_PRIORITY_ABOVE_NORMAL);
@@ -560,7 +571,10 @@ public:
     const std::atomic<bool>* busy_flag_ptr() const noexcept { return &busy_; }
     int64_t  warm_ticks()   const noexcept { return warm_ticks_; }
     int64_t  qpc_freq()     const noexcept { return qpc_freq_.QuadPart; }
-    void     set_in_frame(bool active) noexcept { in_frame_.store(active, std::memory_order_release); }
+    void     set_in_frame(bool active) noexcept {
+        in_frame_.store(active, std::memory_order_release);
+        if (!active) active_burst_workers_.store(0u, std::memory_order_relaxed);
+    }
     void     set_brush_warm(bool active) noexcept { brush_warm_.store(active, std::memory_order_release); }
 
     bool dispatch(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) noexcept {
@@ -679,6 +693,84 @@ public:
 
         uint32_t rem = remaining_.load(std::memory_order_acquire);
         for (int spin = 0; static_cast<int32_t>(rem) > 0 && spin < 3500; ++spin) {
+            _mm_pause();
+            rem = remaining_.load(std::memory_order_acquire);
+        }
+        while (static_cast<int32_t>(rem = remaining_.load(std::memory_order_acquire)) > 0) {
+            WaitOnAddress(&remaining_, &rem, sizeof(rem), INFINITE);
+        }
+
+        busy_.store(false, std::memory_order_release);
+        return true;
+    }
+
+    // Dedicated leaf-compute dispatch (Engine 81b ResampleRect):
+    // Safe to call from inside an outer g_fast_canvas_pool ParallelFor worker because this pool
+    // is a separate leaf-only worker set whose tasks perform pure pixel math with zero CSP calls
+    // or locks (zero deadlock risk!). Keeps all active_workers warm during back-to-back bursts.
+    bool dispatch_leaf(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) noexcept {
+        if (count <= 0) return false;
+        if (count == 1 || max_threads <= 1 ||
+            !initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
+            for (int32_t i = 0; i < count; ++i) invoke(payload, i);
+            return false;
+        }
+
+        bool expected = false;
+        if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+            for (int32_t i = 0; i < count; ++i) invoke(payload, i);
+            return false;
+        }
+
+        uint32_t active_workers = worker_count_;
+        const uint32_t req_workers = static_cast<uint32_t>(count - 1);
+        const uint32_t max_workers = max_threads - 1u;
+        if (req_workers < active_workers) active_workers = req_workers;
+        if (max_workers < active_workers) active_workers = max_workers;
+        if (active_workers == 0) {
+            busy_.store(false, std::memory_order_release);
+            for (int32_t i = 0; i < count; ++i) invoke(payload, i);
+            return false;
+        }
+
+        LARGE_INTEGER now_qpc{};
+        QueryPerformanceCounter(&now_qpc);
+        const int64_t prev_qpc = last_dispatch_qpc_.exchange(now_qpc.QuadPart, std::memory_order_relaxed);
+        const bool in_burst = (prev_qpc > 0 && (now_qpc.QuadPart - prev_qpc) <= burst_window_ticks_);
+        if (in_frame_.load(std::memory_order_relaxed)) {
+            const uint32_t prev_bw = active_burst_workers_.load(std::memory_order_relaxed);
+            if (active_workers > prev_bw) {
+                active_burst_workers_.store(active_workers, std::memory_order_relaxed);
+            }
+        } else {
+            active_burst_workers_.store(in_burst ? active_workers : 0u, std::memory_order_relaxed);
+        }
+
+        job_count_   = count;
+        job_invoke_  = invoke;
+        job_payload_ = payload;
+        next_idx_.store(0, std::memory_order_relaxed);
+        remaining_.store(active_workers, std::memory_order_release);
+
+        uint64_t local_warm = 0;
+        uint64_t local_cold = 0;
+        for (uint32_t i = 0; i < active_workers; ++i) {
+            workers_[i].wake_gen.fetch_add(1, std::memory_order_seq_cst);
+            if (workers_[i].sleeping.load(std::memory_order_seq_cst)) {
+                WakeByAddressSingle(&workers_[i].wake_gen);
+                ++local_cold;
+            } else {
+                ++local_warm;
+            }
+        }
+        stat_dispatches_.fetch_add(1, std::memory_order_relaxed);
+        if (local_warm) stat_warm_wakes_.fetch_add(local_warm, std::memory_order_relaxed);
+        if (local_cold) stat_cold_wakes_.fetch_add(local_cold, std::memory_order_relaxed);
+
+        drain_work();
+
+        uint32_t rem = remaining_.load(std::memory_order_acquire);
+        for (int spin = 0; static_cast<int32_t>(rem) > 0 && spin < 20000; ++spin) {
             _mm_pause();
             rem = remaining_.load(std::memory_order_acquire);
         }

@@ -558,6 +558,14 @@ static constexpr uint64_t kRvaBilinearResample = 0x3473E50ULL;
 static constexpr uint8_t  kPrologueBilinearResample[14] = {
     0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56
 };
+static constexpr uint64_t kRvaBicubicResample = 0x3472C60ULL;
+static constexpr uint8_t  kPrologueBicubicResample[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+static constexpr uint64_t kRvaResampleRect = 0x3474E60ULL;
+static constexpr uint8_t  kPrologueResampleRect[15] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
 static constexpr uint64_t kRvaSqlSchemaPairFind = 0x34A9F80ULL;
 static constexpr uint8_t  kPrologueSqlSchemaPairFind[15] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18
@@ -1152,6 +1160,8 @@ static InlineHookX64       g_offscreen_bounds_hook;
 static InlineHookX64       g_uniform_tile_hook;
 static InlineHookX64       g_area_resample_hook;
 static InlineHookX64       g_bilinear_resample_hook;
+static InlineHookX64       g_bicubic_resample_hook;
+static InlineHookX64       g_resample_rect_hook;
 static InlineHookX64       g_sql_schema_pair_hook;
 static InlineHookX64       g_ui_widget_vis_hook;
 static InlineHookX64       g_timeline_emit_frame_hook;
@@ -1324,6 +1334,8 @@ static OffscreenBoundsScanFn g_orig_offscreen_bounds    = nullptr;
 static UniformTileCheckFn    g_orig_uniform_tile        = nullptr;
 static AreaBoxResampleFn     g_orig_area_resample       = nullptr;
 static BilinearResampleFn    g_orig_bilinear_resample   = nullptr;
+static BicubicResampleFn     g_orig_bicubic_resample    = nullptr;
+static ResampleRectFn        g_orig_resample_rect       = nullptr;
 static SqlSchemaPairFindFn   g_orig_sql_schema_pair     = nullptr;
 static UIWidgetTreeVisibleFn g_orig_ui_widget_vis       = nullptr;
 static TimelineEmitFrameFn   g_orig_timeline_emit_frame = nullptr;
@@ -2186,6 +2198,7 @@ static std::atomic<uint64_t> g_win_prop_gen{1};
 static std::atomic<uint64_t> g_win_capture_gen{1};
 // v3.7.6: Per-generation exact-count burst-warm physical-core canvas pool + foreground 1ms timer + live frame-pacing telemetry (0 Gen-0 ABI impact!)
 static FastCanvasPool        g_fast_canvas_pool;
+static FastCanvasPool        g_resample_pool;
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
 static std::atomic<uint64_t> g_canvas_blit_count{0};
@@ -2717,6 +2730,8 @@ static ExternalChunkIndexCache   g_extchunk_cache;
 static OffscreenScanTurbo        g_offscreen_scan;
 static AreaResampleTurbo         g_area_resample;
 static BilinearResampleTurbo     g_bilinear_resample;
+static BicubicResampleTurbo      g_bicubic_resample;
+static ResampleRectTurbo         g_resample_rect;
 static ToolPropertyRebuildCoalescer g_toolopt_coalescer;
 static SmoothViewportEngine      g_smooth_viewport;
 static CanvasSetZoomCoreFn       g_orig_canvas_set_zoom = nullptr;
@@ -2766,6 +2781,22 @@ static PlayMgrStartFn            g_orig_play_mgr_start        = nullptr;
 static PlayMgrStopFn             g_orig_play_mgr_stop         = nullptr;
 static PlayStartCmdFn            g_orig_play_start_cmd        = nullptr;
 static std::atomic<int32_t>      g_in_playback_prerender{0};
+static std::atomic<int32_t>      g_pool_prerender_warm_depth{0};
+struct ScopedPreRenderPoolWarm {
+    bool active = false;
+    explicit ScopedPreRenderPoolWarm(bool enable) noexcept : active(enable) {
+        if (active && g_pool_prerender_warm_depth.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            g_fast_canvas_pool.set_in_frame(true);
+            g_resample_pool.set_in_frame(true);
+        }
+    }
+    ~ScopedPreRenderPoolWarm() noexcept {
+        if (active && g_pool_prerender_warm_depth.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            g_fast_canvas_pool.set_in_frame(false);
+            g_resample_pool.set_in_frame(false);
+        }
+    }
+};
 static std::atomic<uint64_t>     g_prerender_frames{0};
 static std::atomic<uint64_t>     g_prerender_tile_hits{0};
 static std::atomic<uint64_t>     g_prerender_tile_misses{0};
@@ -4192,7 +4223,11 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
     LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
     tl_play_start.t_enter = static_cast<uint64_t>(q0.QuadPart);
 
-    const int32_t ret = g_orig_play_start_cmd(mgr, play_settings, clear_precache);
+    int32_t ret = 0;
+    {
+        ScopedPreRenderPoolWarm pool_warm(g_live_enabled.load(std::memory_order_relaxed));
+        ret = g_orig_play_start_cmd(mgr, play_settings, clear_precache);
+    }
 
     LARGE_INTEGER q1{}; QueryPerformanceCounter(&q1);
     const uint64_t t_end = static_cast<uint64_t>(q1.QuadPart);
@@ -5057,6 +5092,7 @@ static void __fastcall detour_render_precache_frame(void* sp_canvas_view, double
         }
     }
     struct ScopedPreRender {
+        ScopedPreRenderPoolWarm pool_warm{ g_live_enabled.load(std::memory_order_relaxed) };
         ScopedPreRender() noexcept {
             g_in_playback_prerender.fetch_add(1, std::memory_order_acq_rel);
             ++t_in_composite_or_3d;
@@ -8206,6 +8242,7 @@ static void gen_cb_on_deactivate() {
     playback_release_all();
     fg_timer_set(false);
     g_fast_canvas_pool.shutdown(false);
+    g_resample_pool.shutdown(false);
     g_smooth_viewport.cancel_on_ui_thread();
     g_smooth_viewport.shutdown(false);
     g_toolopt_coalescer.shutdown(false);
@@ -8552,6 +8589,42 @@ static void __fastcall detour_area_box_resample(
         g_outside_area_calls.fetch_add(1, std::memory_order_relaxed);
         if (ot1 > ot0) g_outside_area_us.fetch_add(rb_qpc_to_us(ot1 - ot0), std::memory_order_relaxed);
     }
+}
+
+static void __fastcall detour_bicubic_resample(
+    void*          self,
+    const int32_t* src_rect,
+    const int32_t* dst_rect,
+    double         scale_x,
+    double         scale_y,
+    double         off_x,
+    double         off_y
+) {
+    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_bicubic_resample_avx2) {
+        g_bicubic_resample.resample(
+            g_orig_bicubic_resample, self, src_rect, dst_rect, scale_x, scale_y, off_x, off_y,
+            g_cfg.enable_stats
+        );
+    } else {
+        g_orig_bicubic_resample(self, src_rect, dst_rect, scale_x, scale_y, off_x, off_y);
+    }
+}
+
+static int32_t __fastcall detour_resample_rect(
+    void*         self,
+    const double* dst_bounds_d,
+    int32_t*      dst_clip_rect,
+    int32_t       mode,
+    int32_t       flip_x,
+    int32_t       flip_y
+) {
+    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_bicubic_resample_avx2) {
+        return g_resample_rect.resample_rect(
+            g_orig_resample_rect, &g_resample_pool, self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y,
+            g_cfg.enable_stats
+        );
+    }
+    return g_orig_resample_rect(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
 }
 
 static void __fastcall detour_bilinear_resample(
@@ -12283,6 +12356,7 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
         else if (std::strcmp(key, "smooth_zoom_rotate") == 0)     g_cfg.smooth_zoom_rotate = b;
         else if (std::strcmp(key, "exp_timeline_ui_turbo") == 0)  g_cfg_ext.exp_timeline_ui_turbo = b;
         else if (std::strcmp(key, "exp_timeline_cel_cache") == 0) g_cfg_ext.exp_timeline_cel_cache = b;
+        else if (std::strcmp(key, "exp_bicubic_resample_avx2") == 0) g_cfg_ext.exp_bicubic_resample_avx2 = b;
         else ok = false;
         if (ok) {
             HWND ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
@@ -12361,6 +12435,7 @@ static void initialize_once() {
     }
     g_pfor_pool.init(g_cfg.parallel_for_threads >= 2 ? g_cfg.parallel_for_threads : 8u);
     g_fast_canvas_pool.init(g_cfg.parallel_for_threads);
+    g_resample_pool.init(0, true, 1500u, false);
     fg_timer_refresh_throttled(true);
 
     HMODULE hMain = GetModuleHandleW(nullptr);
@@ -12450,6 +12525,8 @@ static void initialize_once() {
     g_offscreen_scan.init(base);
     g_area_resample.init(base);
     g_bilinear_resample.init(base);
+    g_bicubic_resample.init(base);
+    g_resample_rect.init(base);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 1024u);
     g_smart_fill.init(base);
@@ -13256,6 +13333,36 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         log_init("[CSP-Turbo v3.4.2] Engine 34c ACTIVE: Fast Bit-Exact Bilinear Resampler (0x1433E1860).");
     } else {
         log_init("[CSP-Turbo v3.4.2] Engine 34c SKIPPED: prologue mismatch.");
+    }
+
+    // Engine 81 (v1.0.1, Experimental): Bit-Exact AVX2 8-bit Bicubic Resampler (0x143472C60)
+    if (g_sym_table.require_engine("Engine 81 (BicubicResample)",
+            {"PWOffscreen::BicubicResample"},
+            {"Resample::ReadRightCol", "Resample::ReadBotRow", "TileAcc::Seek", "TileIter::CtorRect", "TileIter::Next"},
+            {}, {}, {}, is_hot_reload ? nullptr : &log_init) &&
+        install_sym_hook(g_bicubic_resample_hook, base, "PWOffscreen::BicubicResample", reinterpret_cast<void*>(&detour_bicubic_resample), kRvaBicubicResample, kPrologueBicubicResample, sizeof(kPrologueBicubicResample))) {
+        g_orig_bicubic_resample = reinterpret_cast<BicubicResampleFn>(g_bicubic_resample_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v1.0.1] Engine 81 ACTIVE (Experimental): Bit-Exact AVX2 Bicubic Resampler (0x143472C60).");
+        }
+    } else if (!is_hot_reload) {
+        log_init("[CSP-Turbo v1.0.1] Engine 81 SKIPPED: prologue mismatch.");
+    }
+
+    // Engine 81b (v1.0.1, Experimental): Zero-Copy Multi-Core PWOffscreen::ResampleRect (0x143474E60)
+    if (g_sym_table.require_engine("Engine 81b (ResampleRect)",
+            {"PWOffscreen::ResampleRect"},
+            {"TileAcc::LockRect", "TileAcc::Seek", "TileIter::CtorRect", "TileIter::Next", "TileEntry::LockRead", "TileEntry::UnlockRead"},
+            {}, {}, {}, is_hot_reload ? nullptr : &log_init) &&
+        install_sym_hook(g_resample_rect_hook, base, "PWOffscreen::ResampleRect", reinterpret_cast<void*>(&detour_resample_rect), kRvaResampleRect, kPrologueResampleRect, sizeof(kPrologueResampleRect))) {
+        g_orig_resample_rect = reinterpret_cast<ResampleRectFn>(g_resample_rect_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v1.0.1] Engine 81b ACTIVE (Experimental): Multi-Core Zero-Copy Bicubic ResampleRect (0x143474E60).");
+        }
+    } else if (!is_hot_reload) {
+        log_init("[CSP-Turbo v1.0.1] Engine 81b SKIPPED: prologue mismatch.");
     }
 
     // Engine 37 (v3.4.2): O(1) SQLite Schema (Table, Column) Pair Hash Cache (0x143418360)
@@ -14310,6 +14417,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     init_turbo_luts();
     boost_csp_process_priority_if_normal();
     g_fast_canvas_pool.init(g_cfg.parallel_for_threads);
+    g_resample_pool.init(0, true, 1500u, false);
     fg_timer_refresh_throttled(true);
     g_ui_cache.init(base);
     g_sqlite_turbo.init(base);
@@ -14370,6 +14478,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_offscreen_scan.init(base);
     g_area_resample.init(base);
     g_bilinear_resample.init(base);
+    g_bicubic_resample.init(base);
+    g_resample_rect.init(base);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 1024u);
     g_unpremul_3d.init(base);
@@ -14437,6 +14547,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_wave_b_deactivated.store(true, std::memory_order_release);
         fg_timer_set(false);
         g_fast_canvas_pool.shutdown(process_terminating);
+        g_resample_pool.shutdown(process_terminating);
         g_drag_coalescer.shutdown(process_terminating);
         g_toolopt_coalescer.shutdown(process_terminating);
         g_smooth_viewport.shutdown(process_terminating);
@@ -14475,6 +14586,7 @@ static void on_dll_process_detach(bool process_terminating) {
     g_file_history.shutdown(process_terminating);
     fg_timer_set(false);
     g_fast_canvas_pool.shutdown(process_terminating);
+    g_resample_pool.shutdown(process_terminating);
     g_drag_coalescer.shutdown(process_terminating);
     g_toolopt_coalescer.shutdown(process_terminating);
     g_smooth_viewport.shutdown(process_terminating);
