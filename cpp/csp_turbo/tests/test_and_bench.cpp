@@ -12940,8 +12940,371 @@ static int run_brush_size_lock_tests() {
         DeleteFileW(tmp_ini.c_str());
     }
 
+    // 5. Regression tests (Issue #11): expandable Brush Size row slot reservation,
+    //    geometry placement (Slider/Indicator/High-DPI/Ultra-narrow fallback),
+    //    DoLayout hook SEH path + Sub Tool Detail exclusion + idempotency + Stock Mode restore
+    {
+        auto rects_overlap = [](const RECT& a, const RECT& b) -> bool {
+            return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+        };
+
+        // 5a. Standard non-expandable Brush Size row -> no slider shrink, LeftGutter placement
+        {
+            ExpandableSliderSlotInput si{};
+            si.has_left_gutter_child = false;
+            si.has_slider_set        = true;
+            si.has_dynamics_btn      = true;
+            si.dpi                   = 96;
+            si.row_local_rc          = RECT{ 0, 0, 214, 24 };
+            si.slider_local_rc       = RECT{ 28, 3, 198, 23 };
+            si.dynamics_local_rc     = RECT{ 199, 0, 214, 24 };
+            chk(!compute_expandable_slider_slot(si).should_adjust, "non-expandable row never shrinks slider");
+
+            BrushLockLayoutInput li{};
+            li.palette_resolved = li.tree_visible = li.pw_window_shown = li.hwnd_visible = true;
+            li.row_found = li.row_visible = li.has_label = li.has_slider_set = li.has_dynamics_btn = true;
+            li.has_left_gutter_child = false;
+            li.dpi              = 96;
+            li.viewport_clip_rc = RECT{ 255, 754, 475, 1044 };
+            li.row_rc           = RECT{ 258, 756, 472, 780 };
+            li.row_clip_rc      = li.row_rc;
+            li.label_rc         = RECT{ 271, 756, 321, 770 };
+            li.slider_set_rc    = RECT{ 286, 759, 456, 779 };
+            li.dynamics_rc      = RECT{ 457, 756, 472, 780 };
+            const auto res = compute_brush_lock_geometry(li);
+            chk(res.visible && res.placement == BrushLockPlacement::LeftGutter, "non-expandable row uses LeftGutter");
+        }
+
+        // 5b. Expandable Slider-mode Brush Size (exact live CSP 5.2.1.0 96-DPI coords)
+        {
+            ExpandableSliderSlotInput si{};
+            si.has_left_gutter_child = true;
+            si.has_slider_set        = true;
+            si.has_dynamics_btn      = true;
+            si.dpi                   = 96;
+            si.row_local_rc          = RECT{ 0, 0, 214, 24 };
+            si.slider_local_rc       = RECT{ 28, 3, 198, 23 };
+            si.dynamics_local_rc     = RECT{ 199, 0, 214, 24 };
+            const auto plan = compute_expandable_slider_slot(si);
+            chk(plan.should_adjust && plan.new_slider_local_rc.left == 28 && plan.new_slider_local_rc.right == 182 &&
+                plan.new_slider_local_rc.top == 3 && plan.new_slider_local_rc.bottom == 23,
+                "expandable slider slot reserves 17px right of PWSliderSet");
+
+            // Strictly idempotent on second call
+            si.slider_local_rc = plan.new_slider_local_rc;
+            chk(!compute_expandable_slider_slot(si).should_adjust, "expandable slider slot is idempotent");
+
+            // Adjusted geometry produces centered RightOfSlider with 0px overlap
+            BrushLockLayoutInput li{};
+            li.palette_resolved = li.tree_visible = li.pw_window_shown = li.hwnd_visible = true;
+            li.row_found = li.row_visible = li.has_label = li.has_slider_set = li.has_dynamics_btn = true;
+            li.has_left_gutter_child = true;
+            li.dpi              = 96;
+            li.viewport_clip_rc = RECT{ 255, 754, 475, 1044 };
+            li.row_rc           = RECT{ 258, 756, 472, 780 };
+            li.row_clip_rc      = li.row_rc;
+            li.label_rc         = RECT{ 271, 756, 321, 770 };
+            li.slider_set_rc    = RECT{ 258 + 28, 756 + 3, 258 + 182, 756 + 23 }; // 286..440
+            li.dynamics_rc      = RECT{ 457, 756, 472, 780 };
+            const RECT disc_rc  = RECT{ 259, 756, 270, 780 };
+            const auto res = compute_brush_lock_geometry(li);
+            chk(res.visible && res.placement == BrushLockPlacement::RightOfSlider, "expandable Slider-mode uses RightOfSlider");
+            chk(res.icon_rc.left == 441 && res.icon_rc.right == 456 && res.icon_rc.top == 760 && res.icon_rc.bottom == 778,
+                "expandable Slider-mode icon_rc exact centered 15x18");
+            chk(!rects_overlap(res.icon_rc, disc_rc) && !rects_overlap(res.icon_rc, li.label_rc) &&
+                !rects_overlap(res.icon_rc, li.slider_set_rc) && !rects_overlap(res.icon_rc, li.dynamics_rc),
+                "expandable Slider-mode icon has 0 overlap with all sibling controls");
+            chk(!rects_overlap(res.slider_block_rc, res.icon_rc) && !rects_overlap(res.slider_block_rc, li.dynamics_rc),
+                "slider_block_rc excludes both padlock and Dynamics");
+        }
+
+        // 5c. Expandable Indicator-mode Brush Size (both external label & inside-bar label)
+        {
+            for (int mode = 0; mode < 2; ++mode) {
+                ExpandableSliderSlotInput si{};
+                si.has_left_gutter_child = true;
+                si.has_slider_set        = true;
+                si.has_dynamics_btn      = true;
+                si.dpi                   = 96;
+                si.row_local_rc          = RECT{ 0, 0, 214, 24 };
+                si.slider_local_rc       = (mode == 0) ? RECT{ 64, 0, 198, 24 } : RECT{ 13, 0, 198, 24 };
+                si.dynamics_local_rc     = RECT{ 199, 0, 214, 24 };
+                const auto plan = compute_expandable_slider_slot(si);
+                chk(plan.should_adjust && plan.new_slider_local_rc.right == 182, "Indicator-mode shrinks to right=182");
+
+                BrushLockLayoutInput li{};
+                li.palette_resolved = li.tree_visible = li.pw_window_shown = li.hwnd_visible = true;
+                li.row_found = li.row_visible = li.has_slider_set = li.has_dynamics_btn = true;
+                li.has_left_gutter_child = true;
+                li.has_label        = (mode == 0);
+                li.dpi              = 96;
+                li.viewport_clip_rc = RECT{ 255, 754, 475, 1044 };
+                li.row_rc           = RECT{ 258, 756, 472, 780 };
+                li.row_clip_rc      = li.row_rc;
+                li.label_rc         = RECT{ 271, 756, 321, 780 };
+                li.slider_set_rc    = RECT{ 258 + plan.new_slider_local_rc.left, 756, 258 + plan.new_slider_local_rc.right, 780 };
+                li.dynamics_rc      = RECT{ 457, 756, 472, 780 };
+                const auto res = compute_brush_lock_geometry(li);
+                chk(res.visible && res.placement == BrushLockPlacement::RightOfSlider &&
+                    !rects_overlap(res.icon_rc, li.slider_set_rc) && !rects_overlap(res.icon_rc, li.dynamics_rc),
+                    "Indicator-mode RightOfSlider zero overlap");
+            }
+        }
+
+        // 5d. Expandable without Dynamics (reserved 0x40000 column vs full-width)
+        {
+            ExpandableSliderSlotInput si_res{};
+            si_res.has_left_gutter_child = true;
+            si_res.has_slider_set        = true;
+            si_res.has_dynamics_btn      = false;
+            si_res.dpi                   = 96;
+            si_res.row_local_rc          = RECT{ 0, 0, 214, 24 };
+            si_res.slider_local_rc       = RECT{ 28, 3, 198, 23 };
+            chk(!compute_expandable_slider_slot(si_res).should_adjust, "no-Dynamics reserved right column needs no shrink");
+
+            ExpandableSliderSlotInput si_full = si_res;
+            si_full.slider_local_rc = RECT{ 28, 3, 214, 23 };
+            const auto plan = compute_expandable_slider_slot(si_full);
+            chk(plan.should_adjust && plan.new_slider_local_rc.right == 197, "no-Dynamics full-width shrinks to 197");
+        }
+
+        // 5e. High-DPI scaling (144 DPI & 192 DPI)
+        for (int32_t dpi : { 144, 192 }) {
+            const float s = static_cast<float>(dpi) / 96.0f;
+            auto sc = [&](int v) -> int32_t { return static_cast<int32_t>(std::lround(v * s)); };
+            ExpandableSliderSlotInput si{};
+            si.has_left_gutter_child = true;
+            si.has_slider_set        = true;
+            si.has_dynamics_btn      = true;
+            si.dpi                   = dpi;
+            si.row_local_rc          = RECT{ 0, 0, sc(214), sc(24) };
+            si.slider_local_rc       = RECT{ sc(28), sc(3), sc(198), sc(23) };
+            si.dynamics_local_rc     = RECT{ sc(199), 0, sc(214), sc(24) };
+            const auto plan = compute_expandable_slider_slot(si);
+            chk(plan.should_adjust && plan.new_slider_local_rc.right < si.slider_local_rc.right, "HiDPI shrinks slider");
+
+            BrushLockLayoutInput li{};
+            li.palette_resolved = li.tree_visible = li.pw_window_shown = li.hwnd_visible = true;
+            li.row_found = li.row_visible = li.has_label = li.has_slider_set = li.has_dynamics_btn = true;
+            li.has_left_gutter_child = true;
+            li.dpi              = dpi;
+            li.viewport_clip_rc = RECT{ 0, 0, sc(220), sc(300) };
+            li.row_rc           = RECT{ sc(3), sc(2), sc(217), sc(26) };
+            li.row_clip_rc      = li.row_rc;
+            li.label_rc         = RECT{ sc(16), sc(2), sc(66), sc(16) };
+            li.slider_set_rc    = RECT{ sc(3) + plan.new_slider_local_rc.left, sc(2) + plan.new_slider_local_rc.top,
+                                        sc(3) + plan.new_slider_local_rc.right, sc(2) + plan.new_slider_local_rc.bottom };
+            li.dynamics_rc      = RECT{ sc(3) + si.dynamics_local_rc.left, sc(2), sc(3) + si.dynamics_local_rc.right, sc(26) };
+            const auto res = compute_brush_lock_geometry(li);
+            chk(res.visible && res.placement == BrushLockPlacement::RightOfSlider &&
+                !rects_overlap(res.icon_rc, li.slider_set_rc) && !rects_overlap(res.icon_rc, li.dynamics_rc),
+                "HiDPI RightOfSlider centered with 0 overlap");
+        }
+
+        // 5f. Ultra-narrow refusal & unhooked Slider-mode AboveSliderRightOfLabel safety fallback
+        {
+            ExpandableSliderSlotInput si{};
+            si.has_left_gutter_child = true;
+            si.has_slider_set        = true;
+            si.has_dynamics_btn      = true;
+            si.dpi                   = 96;
+            si.row_local_rc          = RECT{ 0, 0, 108, 24 };
+            si.slider_local_rc       = RECT{ 28, 3, 92, 23 }; // 64px wide (< 68px min_slider_w)
+            si.dynamics_local_rc     = RECT{ 93, 0, 108, 24 };
+            chk(!compute_expandable_slider_slot(si).should_adjust, "ultra-narrow slider refuses shrink");
+
+            // Unhooked Slider-mode fallback (unshrunk 28..198 slider + stacked label 13..63)
+            BrushLockLayoutInput li{};
+            li.palette_resolved = li.tree_visible = li.pw_window_shown = li.hwnd_visible = true;
+            li.row_found = li.row_visible = li.has_label = li.has_slider_set = li.has_dynamics_btn = true;
+            li.has_left_gutter_child = true;
+            li.dpi              = 96;
+            li.viewport_clip_rc = RECT{ 255, 754, 475, 1044 };
+            li.row_rc           = RECT{ 258, 756, 472, 780 };
+            li.row_clip_rc      = li.row_rc;
+            li.label_rc         = RECT{ 271, 756, 321, 770 };
+            li.slider_set_rc    = RECT{ 286, 759, 456, 779 };
+            li.dynamics_rc      = RECT{ 457, 756, 472, 780 };
+            const auto res = compute_brush_lock_geometry(li);
+            chk(res.visible && res.placement == BrushLockPlacement::AboveSliderRightOfLabel,
+                "unhooked expandable Slider-mode uses AboveSliderRightOfLabel fallback");
+            chk(res.icon_rc.left >= li.label_rc.right + 3 && res.icon_rc.right <= li.slider_set_rc.right - 54,
+                "AboveSliderRightOfLabel clears label and numeric readout");
+            const POINT icon_mid{ (res.icon_rc.left + res.icon_rc.right) / 2, (res.icon_rc.top + res.icon_rc.bottom) / 2 };
+            chk(hit_test_icon(res, icon_mid) && !hit_test_locked_slider(res, icon_mid, true),
+                "AboveSliderRightOfLabel icon remains clickable while locked");
+        }
+
+        // 5g. Live DoLayout detour SEH path: PWSliderSet::SetRect (vtbl[8]), idempotency, Sub Tool Detail exclusion
+        {
+            struct MockView {
+                void*   vtbl = nullptr;
+                uint8_t raw[0x250]{};
+            };
+            struct MockListNode {
+                MockListNode* next = nullptr;
+                MockListNode* prev = nullptr;
+                void*         val  = nullptr;
+            };
+            struct MockIntMapNode {
+                MockIntMapNode* left  = nullptr;
+                MockIntMapNode* parent= nullptr;
+                MockIntMapNode* right = nullptr;
+                uint8_t         color = 0;
+                uint8_t         isnil = 0;
+                uint8_t         pad[6]{};
+                int32_t         key   = 0;
+                int32_t         pad2  = 0;
+                void*           vpx   = nullptr;
+                void*           vctrl = nullptr;
+            };
+            struct MockIntMap {
+                MockIntMapNode* head = nullptr;
+                uint64_t        sz   = 0;
+            };
+            struct MockHolder {
+                void* vtbl     = nullptr;
+                void* map_ptr  = nullptr;
+                void* map_ctrl = nullptr;
+            };
+            struct MockVaultNode {
+                MockVaultNode* left   = nullptr;
+                MockVaultNode* parent = nullptr;
+                MockVaultNode* right  = nullptr;
+                uint8_t        color  = 0;
+                uint8_t        isnil  = 0;
+                uint8_t        pad[6]{};
+                uint64_t       key    = 0;
+                void*          holder = nullptr;
+            };
+            struct MockVault {
+                uint8_t        pad[0x10]{};
+                MockVaultNode* head  = nullptr;
+                uint64_t       count = 0;
+            };
+
+            static int s_set_rect_calls = 0;
+            static int s_orig_layout_calls = 0;
+            static int32_t s_last_slider_rc[4] = {};
+            s_set_rect_calls = 0;
+            s_orig_layout_calls = 0;
+
+            static void* s_vt_inner[12]{};
+            static void* s_vt_row[12]{};
+            static void* s_vt_slider[12]{};
+            static void* s_vt_btn[12]{};
+            static void* s_vt_disc[12]{};
+            static void* s_vt_holder[4]{};
+
+            auto fn_slider_set_rect = +[](void* self, const int32_t rc[4]) {
+                ++s_set_rect_calls;
+                auto* b = reinterpret_cast<uint8_t*>(self);
+                std::memcpy(b + 0xB0, rc, 16);
+                std::memcpy(s_last_slider_rc, rc, 16);
+            };
+            s_vt_slider[8] = reinterpret_cast<void*>(fn_slider_set_rect);
+
+            MockView inner{}, row{}, disc{}, slider{}, dyn{};
+            inner.vtbl  = s_vt_inner;
+            row.vtbl    = s_vt_row;
+            disc.vtbl   = s_vt_disc;
+            slider.vtbl = s_vt_slider;
+            dyn.vtbl    = s_vt_btn;
+
+            auto init_vis = [](MockView& v, int32_t l, int32_t t, int32_t r, int32_t b) {
+                auto* p = reinterpret_cast<uint8_t*>(&v);
+                *reinterpret_cast<int32_t*>(p + 0xCC) = 1;
+                *reinterpret_cast<int32_t*>(p + 0x4C) = 0;
+                int32_t rc[4] = { l, t, r, b };
+                std::memcpy(p + 0xB0, rc, 16);
+            };
+            init_vis(inner,  0, 0, 220, 300);
+            init_vis(row,    3, 2, 217, 26);
+            init_vis(disc,   1, 0, 12, 24);
+            init_vis(slider, 28, 3, 198, 23);
+            init_vis(dyn,    199, 0, 214, 24);
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(&row) + 0x244) = 0x00050114u;
+            *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(&row) + 0x28) = &inner;
+
+            // Link children list on row (+0x38)
+            MockListNode head{}, n1{}, n2{}, n3{};
+            head.next = &n1; head.prev = &n3;
+            n1.next = &n2; n1.prev = &head; n1.val = &disc;
+            n2.next = &n3; n2.prev = &n1;   n2.val = &slider;
+            n3.next = &head; n3.prev = &n2; n3.val = &dyn;
+            *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(&row) + 0x38) = &head;
+
+            // Build PWVault on inner (+0x1B0) -> holder -> map[0x03E8] = row
+            MockIntMapNode im_head{}, im_node{};
+            im_head.isnil = 1; im_head.parent = &im_node; im_head.left = &im_node; im_head.right = &im_node;
+            im_node.left = &im_head; im_node.right = &im_head; im_node.parent = &im_head;
+            im_node.key = 0x03E8; im_node.vpx = &row;
+            MockIntMap imap{ &im_head, 1 };
+            MockHolder holder{ s_vt_holder, &imap, nullptr };
+            MockVaultNode v_head{}, v_node{};
+            v_head.isnil = 1; v_head.parent = &v_node; v_head.left = &v_node; v_head.right = &v_node;
+            v_node.left = &v_head; v_node.right = &v_head; v_node.parent = &v_head;
+            v_node.holder = &holder;
+            MockVault vault{};
+            vault.head = &v_head; vault.count = 1;
+            *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(&inner) + 0x1B0) = &vault;
+
+            auto mock_orig_do_layout = +[](void* self) {
+                ++s_orig_layout_calls;
+                // Simulate CSP DoLayout resetting PWSliderSet back to full stock right=198
+                auto* rb = reinterpret_cast<uint8_t*>(self);
+                auto* hd = *reinterpret_cast<MockListNode**>(rb + 0x38);
+                for (auto* c = hd->next; c != hd; c = c->next) {
+                    if (c->val && *reinterpret_cast<void**>(c->val) == s_vt_slider) {
+                        int32_t stock_rc[4] = { 28, 3, 198, 23 };
+                        std::memcpy(reinterpret_cast<uint8_t*>(c->val) + 0xB0, stock_rc, 16);
+                    }
+                }
+            };
+
+            BrushSizeLockEngine eng;
+            eng.init(nullptr);
+            eng.bind_do_layout_trampoline(mock_orig_do_layout);
+            eng.bind_layout_vtables_for_test(
+                reinterpret_cast<uint64_t>(s_vt_inner),
+                reinterpret_cast<uint64_t>(s_vt_slider),
+                reinterpret_cast<uint64_t>(s_vt_btn),
+                reinterpret_cast<uint64_t>(s_vt_disc),
+                reinterpret_cast<uint64_t>(s_vt_holder)
+            );
+
+            // Enabled -> shrinks slider to 28..182 via vtbl[8]
+            eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, true);
+            chk(s_orig_layout_calls == 1 && s_set_rect_calls == 1 &&
+                s_last_slider_rc[0] == 28 && s_last_slider_rc[2] == 182 &&
+                eng.was_expandable_row_adjusted_for_test(),
+                "DoLayout detour adjusts expandable Brush Size slider via PWSliderSet::SetRect");
+
+            // Sub Tool Detail flag (0x400) -> strictly excluded
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(&row) + 0x244) = 0x00050514u;
+            eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, true);
+            chk(s_orig_layout_calls == 2 && s_set_rect_calls == 1 &&
+                *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(&slider) + 0xB8) == 198,
+                "Sub Tool Detail row (flags244 & 0x400) strictly excluded");
+
+            // Disabled (Stock Mode) -> restores full stock width (right=198), zero SetRect shrink
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(&row) + 0x244) = 0x00050114u;
+            eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, false);
+            chk(s_orig_layout_calls == 3 && s_set_rect_calls == 1 &&
+                *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(&slider) + 0xB8) == 198,
+                "Stock Mode DoLayout leaves slider at stock width 198");
+
+            // on_settings_changed(false) clears adjusted latch cleanly
+            eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, true);
+            chk(eng.was_expandable_row_adjusted_for_test(), "re-enabled DoLayout sets adjusted latch");
+            eng.on_settings_changed(false);
+            chk(!eng.was_expandable_row_adjusted_for_test(), "Stock Mode on_settings_changed(false) clears adjusted latch");
+            eng.shutdown(false);
+        }
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Per-Tool Brush Size Lock tests (store/INI/hooks/byval/drag)   (ALL PASSED)\n");
+        std::printf("  [PASS] Per-Tool Brush Size Lock tests (store/INI/hooks/byval/drag/expand) (ALL PASSED)\n");
     }
     return fails;
 }
