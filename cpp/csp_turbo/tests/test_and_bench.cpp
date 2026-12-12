@@ -12992,13 +12992,33 @@ static int run_shift_line_pressure_tests() {
         double  canvas_y = 0.0;
         uint8_t pad90[0x10]{};
         double  pressure = 1.0;
-        uint8_t padA8[0x10]{};
+        int32_t tilt_a = 0;
+        int32_t tilt_b = 0;
+        int32_t rotation = 0;
+        int32_t padB4 = 0;
         int32_t device_type = 2;
         int32_t padBC = 0;
         int32_t is_preview = 0;
         int32_t padC4 = 0;
         uint8_t padC8[0x08]{};
         int64_t timestamp_ms = 0;
+    };
+    struct FakeBrushTool {
+        uint8_t pad00[0x278]{};
+        int32_t curve_active_flag = 0;
+    };
+    struct FakeToolCtx {
+        uint8_t        pad00[0x130]{};
+        const int32_t* mod_beg = nullptr;
+        const int32_t* mod_end = nullptr;
+    };
+    struct FakePrevPtsVec {
+        const void* beg = nullptr;
+        const void* end = nullptr;
+    };
+    struct FakeCanvasModel {
+        uint8_t               pad00[0x2D8]{};
+        const FakePrevPtsVec* prev_pts = nullptr;
     };
     struct FakeStrokeParams {
         uint8_t pad00[0x50]{};
@@ -13171,9 +13191,378 @@ static int run_shift_line_pressure_tests() {
         chk(approx(env.obs_a, 1.0) && approx(env.obs_b, 1.0), "toggle off ignores min/max");
     }
 
+    // 5-10. Deferred Shift+Stylus MouseDown capture: peak ramp, Shift-release replay,
+    //       min/max StartStroke consistency, 3-point chaining, drag-commit, guards, locked layer, cancel.
+    {
+        ShiftLinePressureEngine deng;
+        Env denv{ &deng };
+        s_env = &denv;
+
+        FakeBrushTool   tool{};
+        FakeToolCtx     tctx{};
+        uint8_t         prev_pt_buf[0x20]{};
+        FakePrevPtsVec  prev_vec{ prev_pt_buf, prev_pt_buf + sizeof(prev_pt_buf) };
+        FakeCanvasModel cm{};
+        cm.prev_pts = &prev_vec;
+        int fake_view = 1;
+
+        int32_t shift_mod_ids[1] = { 0x64 };
+        auto set_shift_held = [&](bool held) {
+            if (held) {
+                tctx.mod_beg = shift_mod_ids;
+                tctx.mod_end = shift_mod_ids + 1;
+            } else {
+                tctx.mod_beg = nullptr;
+                tctx.mod_end = nullptr;
+            }
+        };
+
+        struct SimCounters {
+            int     down_calls        = 0;
+            int     drag_calls        = 0;
+            int     up_calls          = 0;
+            int     straight_calls    = 0;
+            int32_t next_down_handled = 1;
+            double  last_down_x       = 0.0;
+            double  last_down_y       = 0.0;
+            double  last_down_p       = -1.0;
+            int32_t last_down_tilt_a  = 0;
+            int32_t last_down_rot     = 0;
+            double  last_drag_x       = 0.0;
+            double  last_up_x         = 0.0;
+            double  last_up_p         = -1.0;
+            int64_t last_down_ts      = 0;
+            int64_t last_up_ts        = 0;
+        } sim{};
+
+        auto orig_is_mod = +[](void* tc, int32_t mod_id) noexcept -> int32_t {
+            auto* c = static_cast<FakeToolCtx*>(tc);
+            if (!c || !c->mod_beg || !c->mod_end || c->mod_end <= c->mod_beg) return 0;
+            for (const int32_t* p = c->mod_beg; p < c->mod_end; ++p) {
+                if (*p == mod_id) return 1;
+            }
+            return 0;
+        };
+
+        auto make_full_ev = [&](double x, double y, double p, int32_t dev, int64_t ts,
+                                int32_t ta = 0, int32_t tb = 0, int32_t rot = 0, int32_t prev = 0) {
+            FakeMouseEvent e{};
+            e.tool_ctx     = &tctx;
+            e.canvas_view  = &fake_view;
+            e.canvas_model = &cm;
+            e.canvas_x     = x;
+            e.canvas_y     = y;
+            e.pressure     = p;
+            e.tilt_a       = ta;
+            e.tilt_b       = tb;
+            e.rotation     = rot;
+            e.device_type  = dev;
+            e.is_preview   = prev;
+            e.timestamp_ms = ts;
+            return e;
+        };
+
+        auto run_orig_mouse_down = [&](FakeMouseEvent& e, int32_t* out_handled, const ShiftLinePressureConfig& cfg) {
+            ++sim.down_calls;
+            sim.last_down_x      = e.canvas_x;
+            sim.last_down_y      = e.canvas_y;
+            sim.last_down_p      = e.pressure;
+            sim.last_down_tilt_a = e.tilt_a;
+            sim.last_down_rot    = e.rotation;
+            sim.last_down_ts     = e.timestamp_ms;
+            if (sim.next_down_handled == 0) {
+                if (out_handled) *out_handled = 0;
+                return;
+            }
+            if (deng.detour_csp_is_modifier_active(orig_is_mod, e.tool_ctx, 0x64) != 0 &&
+                cm.prev_pts && cm.prev_pts->end > cm.prev_pts->beg) {
+                ++sim.straight_calls;
+                FakeStrokeParams prm{};
+                prm.point_b_x        = e.canvas_x;
+                prm.point_b_y        = e.canvas_y;
+                prm.point_b_pressure = e.pressure;
+                uint8_t prev[32]{}, dirty[16]{};
+                denv.obs_a = denv.obs_b = -1.0f;
+                deng.detour_csp_draw_straight_line(orig_draw, nullptr, &prm, prev, dirty, cfg);
+            }
+            if (out_handled) *out_handled = 1;
+        };
+
+        auto sim_down = [&](FakeMouseEvent& e, double sx, double sy, const ShiftLinePressureConfig& cfg, int32_t& out_h) {
+            out_h = 0;
+            if (deng.try_begin_deferred_shift_down(&tool, &e, sx, sy, cfg.enabled)) {
+                csp_turbo::detail::write_out_handled_seh(&out_h, 1);
+                return;
+            }
+            if (cfg.enabled) deng.on_csp_mouse_down(&e);
+            run_orig_mouse_down(e, &out_h, cfg);
+            if (cfg.enabled) deng.on_csp_mouse_down_end();
+        };
+
+        auto sim_drag = [&](FakeMouseEvent& e, double sx, double sy, const ShiftLinePressureConfig& cfg) {
+            if (deng.has_deferred()) {
+                ShiftLineDeferredCommit commit{};
+                const auto act = deng.on_csp_deferred_drag(&tool, &e, sx, sy, 8.0, cfg, &commit);
+                if (act == ShiftLinePressureEngine::DeferredDragAction::Swallow ||
+                    act == ShiftLinePressureEngine::DeferredDragAction::CancelledSwallow) {
+                    return;
+                }
+                if (act == ShiftLinePressureEngine::DeferredDragAction::CommitAndForward) {
+                    int32_t dh = 0;
+                    {
+                        ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(&e, commit.anchor_patch, true);
+                        ShiftLinePressureEngine::ScopedReplayShiftGate gate(&deng, commit.tool_ctx);
+                        ShiftLineMouseSample ds{};
+                        ds.canvas_model = commit.canvas_model;
+                        ds.x            = commit.anchor_patch.x;
+                        ds.y            = commit.anchor_patch.y;
+                        ds.pressure     = commit.raw_peak_pressure;
+                        ds.device_type  = commit.anchor_patch.device_type;
+                        ds.timestamp_ms = commit.anchor_patch.timestamp_ms;
+                        deng.on_mouse_down(ds);
+                        run_orig_mouse_down(e, &dh, cfg);
+                        deng.on_csp_mouse_down_end();
+                    }
+                    if (dh == 0) {
+                        deng.abort_active_stroke();
+                        return;
+                    }
+                }
+            }
+            if (cfg.enabled) deng.on_csp_mouse_drag(&e);
+            ++sim.drag_calls;
+            sim.last_drag_x = e.canvas_x;
+        };
+
+        auto sim_up = [&](FakeMouseEvent& e, const ShiftLinePressureConfig& cfg, int32_t& out_h) {
+            out_h = 0;
+            if (deng.has_deferred()) {
+                ShiftLineDeferredCommit commit{};
+                const auto act = deng.on_csp_deferred_up(&tool, &e, cfg, &commit);
+                if (act == ShiftLinePressureEngine::DeferredUpAction::CancelledSwallow) {
+                    csp_turbo::detail::write_out_handled_seh(&out_h, 0);
+                    return;
+                }
+                if (act == ShiftLinePressureEngine::DeferredUpAction::CommitAndFinish) {
+                    ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(&e, commit.anchor_patch, true);
+                    int32_t dh = 0;
+                    {
+                        ShiftLinePressureEngine::ScopedReplayShiftGate gate(&deng, commit.tool_ctx);
+                        ShiftLineMouseSample ds{};
+                        ds.canvas_model = commit.canvas_model;
+                        ds.x            = commit.anchor_patch.x;
+                        ds.y            = commit.anchor_patch.y;
+                        ds.pressure     = commit.raw_peak_pressure;
+                        ds.device_type  = commit.anchor_patch.device_type;
+                        ds.timestamp_ms = commit.anchor_patch.timestamp_ms;
+                        deng.on_mouse_down(ds);
+                        run_orig_mouse_down(e, &dh, cfg);
+                        deng.on_csp_mouse_down_end();
+                    }
+                    if (dh == 0) {
+                        deng.abort_active_stroke();
+                        ev_patch.restore_now();
+                        csp_turbo::detail::write_out_handled_seh(&out_h, 0);
+                        return;
+                    }
+                    ShiftLineMouseEventPatch up_patch = commit.anchor_patch;
+                    up_patch.timestamp_ms = ev_patch.saved.timestamp_ms;
+                    (void)csp_turbo::detail::patch_csp_mouse_event_seh(&e, up_patch, true);
+                    ShiftLineMouseSample us{};
+                    us.canvas_model = commit.canvas_model;
+                    us.x            = commit.anchor_patch.x;
+                    us.y            = commit.anchor_patch.y;
+                    us.pressure     = 0.0;
+                    us.device_type  = commit.anchor_patch.device_type;
+                    us.timestamp_ms = ev_patch.saved.timestamp_ms;
+                    deng.on_mouse_up(us);
+                    ++sim.up_calls;
+                    sim.last_up_x  = e.canvas_x;
+                    sim.last_up_p  = e.pressure;
+                    sim.last_up_ts = e.timestamp_ms;
+                    out_h = 1;
+                    return;
+                }
+            }
+            if (cfg.enabled) deng.on_csp_mouse_up(&e);
+            ++sim.up_calls;
+            sim.last_up_x  = e.canvas_x;
+            sim.last_up_p  = e.pressure;
+            sim.last_up_ts = e.timestamp_ms;
+            out_h = 1;
+        };
+
+        const ShiftLinePressureConfig cfg_full{ true, 1u, 100u };
+
+        // Seed Point A at settled pressure 0.40 via normal non-Shift stroke
+        set_shift_held(false);
+        {
+            int32_t h = 0;
+            auto d0 = make_full_ev(10.0, 10.0, 0.40, 2, 100);
+            auto d1 = make_full_ev(30.0, 10.0, 0.40, 2, 110);
+            auto u0 = make_full_ev(40.0, 10.0, 0.00, 2, 120);
+            sim_down(d0, 10.0, 10.0, cfg_full, h);
+            sim_drag(d1, 30.0, 10.0, cfg_full);
+            sim_up(u0, cfg_full, h);
+        }
+
+        // 5. Stationary Shift+Tap ramp 0.02 -> 0.35 -> 0.85 -> 0.40 -> 0.00 with 3px nib slip
+        //    AND Shift key released BEFORE MouseUp!
+        sim = SimCounters{};
+        set_shift_held(true);
+        {
+            int32_t h = 0;
+            auto ed  = make_full_ev(200.0, 50.0, 0.02, 2, 200, 10, 20, 30);
+            auto eg1 = make_full_ev(201.0, 50.5, 0.35, 2, 210, 15, 25, 35);
+            auto eg2 = make_full_ev(202.0, 51.0, 0.85, 2, 220, 42, 43, 90); // peak pressure + tilt/rot
+            auto egp = make_full_ev(250.0, 99.0, 0.99, 2, 225, 99, 99, 99, /*preview=*/1); // preview must be ignored
+            auto eg3 = make_full_ev(202.5, 51.5, 0.40, 2, 230, 12, 13, 14);
+            auto eu  = make_full_ev(203.0, 52.0, 0.00, 2, 250, 0, 0, 0);
+
+            sim_down(ed, 500.0, 300.0, cfg_full, h);
+            chk(h == 1 && deng.has_deferred() && sim.down_calls == 0 && sim.straight_calls == 0,
+                "deferred shift MouseDown holds draw until ramp completes");
+
+            sim_drag(eg1, 501.0, 300.5, cfg_full);
+            sim_drag(eg2, 502.0, 301.0, cfg_full);
+            sim_drag(egp, 550.0, 399.0, cfg_full); // preview ignored despite huge distance & 0.99 pressure
+            sim_drag(eg3, 502.5, 301.5, cfg_full);
+            chk(deng.has_deferred() && sim.down_calls == 0 && sim.drag_calls == 0,
+                "stationary ramp drags swallowed without drawing");
+
+            // Release Shift key BEFORE pen lift!
+            set_shift_held(false);
+            sim_up(eu, cfg_full, h);
+            chk(h == 1 && !deng.has_deferred() && sim.down_calls == 1 && sim.straight_calls == 1 && sim.up_calls == 1,
+                "deferred MouseUp replays MouseDown + MouseUp even after Shift released");
+            chk(approx(denv.obs_a, 0.40) && approx(denv.obs_b, 0.85),
+                "deferred peak second-point pressure applied (0.40 -> 0.85)");
+            chk(approx(sim.last_down_x, 200.0) && approx(sim.last_down_y, 50.0) && approx(sim.last_down_p, 0.85),
+                "replayed MouseDown uses exact anchor XY and peak pressure");
+            chk(sim.last_down_tilt_a == 42 && sim.last_down_rot == 90,
+                "replayed MouseDown preserves tilt/rotation from peak sample");
+            chk(approx(sim.last_up_x, 200.0) && approx(sim.last_up_p, 0.85) && sim.last_up_ts == 250 && sim.last_down_ts == 200,
+                "MouseUp pinned at anchor with monotonic timestamps");
+            chk(approx(eu.canvas_x, 203.0) && approx(eu.pressure, 0.00) && eu.timestamp_ms == 250,
+                "original MouseUp event restored after commit");
+        }
+
+        // 6. Chained Shift+Click C (light tap 0.01 -> 0.22 -> 0.00): exact C0 vertex continuity 0.85 -> 0.22
+        set_shift_held(true);
+        {
+            int32_t h = 0;
+            auto ed = make_full_ev(350.0, 80.0, 0.01, 2, 300);
+            auto eg = make_full_ev(350.5, 80.5, 0.22, 2, 310);
+            auto eu = make_full_ev(351.0, 81.0, 0.00, 2, 325);
+            sim_down(ed, 650.0, 330.0, cfg_full, h);
+            sim_drag(eg, 651.0, 331.0, cfg_full);
+            sim_up(eu, cfg_full, h);
+            chk(approx(denv.obs_a, 0.85) && approx(denv.obs_b, 0.22),
+                "chained deferred B->C C0 vertex continuity (0.85 -> 0.22)");
+        }
+
+        // 7. Deferred min/max clamping [25%, 70%] applies consistently to FinishPoints AND ctx->pressure
+        {
+            const ShiftLinePressureConfig cfg_clamp{ true, 25u, 70u };
+            const uint64_t clamped_before = deng.stats().bounds_clamped;
+            int32_t h = 0;
+            auto ed = make_full_ev(450.0, 80.0, 0.02, 2, 400);
+            auto eg = make_full_ev(450.0, 80.0, 0.92, 2, 410);
+            auto eu = make_full_ev(450.0, 80.0, 0.00, 2, 420);
+            sim_down(ed, 700.0, 330.0, cfg_clamp, h);
+            sim_drag(eg, 701.0, 330.0, cfg_clamp);
+            sim_up(eu, cfg_clamp, h);
+            chk(approx(denv.obs_a, 0.25) && approx(denv.obs_b, 0.70) && approx(sim.last_down_p, 0.70),
+                "deferred min/max [25%,70%] clamps FinishPoints and StartStroke ctx->pressure");
+            chk(deng.stats().bounds_clamped > clamped_before,
+                "deferred clamping records bounds_clamped stat");
+        }
+
+        // 8. Shift+Click-and-Drag (>= 8px screen travel): commits anchor straight line with peak, then forwards drag
+        sim = SimCounters{};
+        {
+            int32_t h = 0;
+            auto ed  = make_full_ev(500.0, 100.0, 0.03, 2, 500);
+            auto eg1 = make_full_ev(502.0, 100.0, 0.55, 2, 510); // 4px screen -> still deferred
+            auto eg2 = make_full_ev(515.0, 100.0, 0.78, 2, 520); // 10px screen -> commit + forward drag!
+            auto eu  = make_full_ev(540.0, 100.0, 0.00, 2, 540);
+            sim_down(ed, 100.0, 100.0, cfg_full, h);
+            sim_drag(eg1, 104.0, 100.0, cfg_full);
+            chk(deng.has_deferred() && sim.down_calls == 0 && sim.drag_calls == 0,
+                "drag < 8px remains deferred");
+            sim_drag(eg2, 110.0, 100.0, cfg_full);
+            chk(!deng.has_deferred() && sim.down_calls == 1 && sim.straight_calls == 1 && sim.drag_calls == 1,
+                "drag >= 8px commits deferred straight line and forwards freehand drag");
+            chk(approx(denv.obs_a, 0.70) && approx(denv.obs_b, 0.78) && approx(sim.last_down_x, 500.0) && approx(sim.last_drag_x, 515.0),
+                "drag-commit draws A->anchor at peak 0.78 then drags to 515.0");
+            sim_up(eu, cfg_full, h);
+            chk(deng.stats().deferred_drag_commits == 1u && deng.stats().deferred_commits == 3u,
+                "deferred commit & drag-commit counters accurate");
+        }
+
+        // 9. Non-deferring preconditions: Mouse, Touch, no PrevPts, Figure/Curve subtool, no Shift
+        {
+            auto e_mouse = make_full_ev(10.0, 10.0, 0.5, 1, 600);
+            auto e_touch = make_full_ev(10.0, 10.0, 0.5, 4, 601);
+            auto e_pen   = make_full_ev(10.0, 10.0, 0.5, 2, 602);
+            chk(!deng.try_begin_deferred_shift_down(&tool, &e_mouse, 0, 0, true), "mouse does not defer");
+            chk(!deng.try_begin_deferred_shift_down(&tool, &e_touch, 0, 0, true), "touch does not defer");
+            tool.curve_active_flag = 1;
+            chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "figure/curve subtool does not defer");
+            tool.curve_active_flag = 0;
+            cm.prev_pts = nullptr;
+            chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "missing PrevPts does not defer");
+            cm.prev_pts = &prev_vec;
+            set_shift_held(false);
+            chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "no Shift modifier does not defer");
+            set_shift_held(true);
+            chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, false), "disabled toggle does not defer");
+        }
+
+        // 10. Locked layer (down_handled == 0) skips MouseUp & preserves prev pressure; Stock Mode cancel swallows orphan up
+        {
+            double prev_before = 0.0;
+            bool   prev_styl   = false;
+            chk(deng.query_canvas_prev_pressure(&cm, prev_before, prev_styl), "canvas prev exists before locked test");
+            sim = SimCounters{};
+            sim.next_down_handled = 0;
+            int32_t h = 0;
+            auto ed = make_full_ev(600.0, 100.0, 0.02, 2, 700);
+            auto eu = make_full_ev(600.0, 100.0, 0.00, 2, 720);
+            sim_down(ed, 200.0, 200.0, cfg_full, h);
+            sim_up(eu, cfg_full, h);
+            double prev_after = 0.0;
+            (void)deng.query_canvas_prev_pressure(&cm, prev_after, prev_styl);
+            chk(h == 0 && sim.down_calls == 1 && sim.up_calls == 0 && approx(prev_after, prev_before),
+                "locked layer skips MouseUp and preserves prev_pressure");
+
+            // Mid-press Stock Mode disable cancels deferred cleanly & swallows orphaned drag/up
+            sim = SimCounters{};
+            sim.next_down_handled = 1;
+            const uint64_t cancels_before = deng.stats().deferred_cancels;
+            auto ed2 = make_full_ev(620.0, 100.0, 0.02, 2, 800);
+            auto eu2 = make_full_ev(620.0, 100.0, 0.00, 2, 820);
+            sim_down(ed2, 210.0, 200.0, cfg_full, h);
+            chk(deng.has_deferred(), "deferred armed before mid-press stock toggle");
+            sim_up(eu2, ShiftLinePressureConfig{ false, 1u, 100u }, h);
+            chk(!deng.has_deferred() && h == 0 && sim.down_calls == 0 && sim.up_calls == 0 &&
+                deng.stats().deferred_cancels == cancels_before + 1u,
+                "mid-press disable cancels deferred and swallows orphan MouseUp");
+
+            // Lost MouseUp -> next MouseDown cancels stale deferred press cleanly
+            auto ed3 = make_full_ev(640.0, 100.0, 0.02, 2, 900);
+            auto ed4 = make_full_ev(650.0, 100.0, 0.03, 2, 950);
+            sim_down(ed3, 220.0, 200.0, cfg_full, h);
+            sim_down(ed4, 230.0, 200.0, cfg_full, h);
+            chk(deng.has_deferred() && deng.stats().deferred_cancels == cancels_before + 2u,
+                "stale deferred cancelled cleanly on next MouseDown");
+            chk(deng.cancel_deferred() && !deng.has_deferred(), "explicit cancel_deferred clears active state");
+        }
+    }
+
     s_env = nullptr;
     if (fails == 0) {
-        std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain)  (ALL PASSED)\n");
+        std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain/deferred)  (ALL PASSED)\n");
     }
     return fails;
 }

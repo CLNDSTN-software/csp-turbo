@@ -331,6 +331,10 @@ static constexpr uint8_t  kPrologueStrokeFinishPoints[19] = {
     0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40,
     0x48, 0x8B, 0x05, 0x5D, 0x6C, 0x77, 0x03
 };
+static constexpr uint64_t kRvaToolCtxIsModActive = 0x2B0CCF0ULL;
+static constexpr uint8_t  kPrologueToolCtxIsModActive[14] = {
+    0x48, 0x8B, 0x81, 0x30, 0x01, 0x00, 0x00, 0x4C, 0x8B, 0x81, 0x38, 0x01, 0x00, 0x00
+};
 // v3.8.4 Experimental (Tools): Command Bar Groups (CSP 5.2.1.0)
 static constexpr uint64_t kRvaToolBarPlaceButtons = 0x1142690ULL;
 static constexpr uint8_t  kPrologueToolBarPlaceButtons[16] = {
@@ -1146,6 +1150,7 @@ static InlineHookX64       g_brush_mouse_up_hook;
 static InlineHookX64       g_brush_mouse_drag_hook;
 static InlineHookX64       g_brush_draw_straight_line_hook;
 static InlineHookX64       g_stroke_finish_points_hook;
+static InlineHookX64       g_tool_ctx_is_mod_active_hook;
 static InlineHookX64       g_tb_place_buttons_hook;
 static InlineHookX64       g_tb_notify_changed_hook;
 static InlineHookX64       g_tb_save_default_hook;
@@ -1490,8 +1495,10 @@ static BrushToolMouseFn      g_orig_brush_mouse_up       = nullptr;
 static BrushToolMouseFn      g_orig_brush_mouse_drag     = nullptr;
 using BrushDrawStraightLineFn = ShiftLinePressureEngine::DrawStraightLineFn;
 using StrokeFinishPointsFn    = ShiftLinePressureEngine::FinishPointsFn;
+using ToolCtxIsModActiveFn    = ShiftLinePressureEngine::IsModifierActiveFn;
 static BrushDrawStraightLineFn g_orig_brush_draw_straight_line = nullptr;
 static StrokeFinishPointsFn    g_orig_stroke_finish_points     = nullptr;
+static ToolCtxIsModActiveFn    g_orig_tool_ctx_is_mod_active   = nullptr;
 static ToolBarPlaceButtonsFn       g_orig_tb_place_buttons     = nullptr;
 static ToolBarModelNotifyChangedFn g_orig_tb_notify_changed    = nullptr;
 static ToolBarModelSaveDefaultFn   g_orig_tb_save_default      = nullptr;
@@ -3373,6 +3380,10 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     g_temp_loop.on_settings_changed(eff_on && g_cfg_ext.feature_temp_loop);
     g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
+
+    if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
+        shift_line_pressure_engine().cancel_deferred();
+    }
 
     if (!live_on) {
         g_gpu_bicubic.reset_caches();
@@ -6501,14 +6512,8 @@ static ScopedYieldLock* __fastcall detour_spinlock_retry_n(
 }
 
 static bool get_active_layer_sp_seh(void** out_layer_ptr, void** out_layer_ctrl) noexcept;
-static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* ev, void* a4) {
-    const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
-    if (live_on && g_cfg_ext.exp_shift_line_pressure) {
-        shift_line_pressure_engine().on_csp_mouse_down(ctx);
-    }
-    timeline_3d_state().on_brush_mouse_down();
-    if (live_on) g_fast_canvas_pool.set_brush_warm(true);
-    g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+
+static void ensure_active_layer_ancestors_cached() noexcept {
     if (!g_comp_cache.has_active_layer_ancestors()) {
         void* cur_layer_px = nullptr;
         void* cur_layer_ctrl = nullptr;
@@ -6516,31 +6521,182 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
             g_comp_cache.set_active_layer_ancestors(cur_layer_px);
         }
     }
+}
+
+static ShiftLinePressureConfig current_shift_line_pressure_cfg(bool live_on) noexcept {
+    return ShiftLinePressureConfig{
+        live_on && g_cfg_ext.exp_shift_line_pressure,
+        g_cfg_ext.shift_line_min_pressure_pct,
+        g_cfg_ext.shift_line_max_pressure_pct
+    };
+}
+
+static void get_shift_line_cursor_screen_pt(double& out_x, double& out_y, double* out_thresh_px) noexcept {
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+        out_x = static_cast<double>(pt.x);
+        out_y = static_cast<double>(pt.y);
+    } else {
+        out_x = 0.0;
+        out_y = 0.0;
+    }
+    if (out_thresh_px) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        static GetDpiForWindowFn s_get_dpi = reinterpret_cast<GetDpiForWindowFn>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+        double scale = 1.0;
+        if (s_get_dpi) {
+            const HWND fg = GetForegroundWindow();
+            if (fg) {
+                const UINT dpi = s_get_dpi(fg);
+                if (dpi >= 96u && dpi <= 480u) {
+                    scale = static_cast<double>(dpi) / 96.0;
+                }
+            }
+        }
+        *out_thresh_px = std::clamp(ShiftLinePressureEngine::kDeferredDragCommitScreenPx * scale, 8.0, 24.0);
+    }
+}
+
+static int32_t replay_deferred_shift_mouse_down(
+    void* self, void* ctx, void* a4, const ShiftLineDeferredCommit& commit
+) noexcept {
+    int32_t down_handled = 0;
+    ShiftLinePressureEngine::ScopedReplayShiftGate shift_gate(&shift_line_pressure_engine(), commit.tool_ctx);
+    ShiftLineMouseSample down_sample{};
+    down_sample.canvas_model = commit.canvas_model;
+    down_sample.x            = commit.anchor_patch.x;
+    down_sample.y            = commit.anchor_patch.y;
+    down_sample.pressure     = commit.raw_peak_pressure;
+    down_sample.device_type  = commit.anchor_patch.device_type;
+    down_sample.is_preview   = 0;
+    down_sample.timestamp_ms = commit.anchor_patch.timestamp_ms;
+
+    shift_line_pressure_engine().on_mouse_down(down_sample);
+    timeline_3d_state().on_brush_mouse_down();
+    g_fast_canvas_pool.set_brush_warm(true);
+    g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+    ensure_active_layer_ancestors_cached();
+    (void)g_orig_brush_mouse_down(self, ctx, &down_handled, a4);
+    shift_line_pressure_engine().on_csp_mouse_down_end();
+    return down_handled;
+}
+
+static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* ev, void* a4) {
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
+    const bool slp_on  = live_on && g_cfg_ext.exp_shift_line_pressure;
+    const bool can_defer = slp_on &&
+                           (g_orig_tool_ctx_is_mod_active != nullptr) &&
+                           (g_orig_brush_draw_straight_line != nullptr) &&
+                           (g_orig_stroke_finish_points != nullptr);
+    double sx = 0.0, sy = 0.0;
+    if (can_defer) {
+        get_shift_line_cursor_screen_pt(sx, sy, nullptr);
+    }
+    if (shift_line_pressure_engine().try_begin_deferred_shift_down(self, ctx, sx, sy, can_defer)) {
+        csp_turbo::detail::write_out_handled_seh(ev, 1);
+        return 0;
+    }
+
+    if (slp_on) {
+        shift_line_pressure_engine().on_csp_mouse_down(ctx);
+    }
+    timeline_3d_state().on_brush_mouse_down();
+    if (live_on) g_fast_canvas_pool.set_brush_warm(true);
+    g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+    ensure_active_layer_ancestors_cached();
     const uint64_t ret = g_orig_brush_mouse_down(self, ctx, ev, a4);
-    if (live_on && g_cfg_ext.exp_shift_line_pressure) {
+    if (slp_on) {
         shift_line_pressure_engine().on_csp_mouse_down_end();
     }
     return ret;
 }
 
 static uint64_t __fastcall detour_brush_mouse_drag(void* self, void* ctx, void* ev, void* a4) {
-    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_shift_line_pressure) {
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
+    const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
+    if (shift_line_pressure_engine().has_deferred()) {
+        double sx = 0.0, sy = 0.0, thresh = ShiftLinePressureEngine::kDeferredDragCommitScreenPx;
+        get_shift_line_cursor_screen_pt(sx, sy, &thresh);
+        ShiftLineDeferredCommit commit{};
+        const auto act = shift_line_pressure_engine().on_csp_deferred_drag(
+            self, ctx, sx, sy, thresh, slp_cfg, &commit);
+        if (act == ShiftLinePressureEngine::DeferredDragAction::Swallow ||
+            act == ShiftLinePressureEngine::DeferredDragAction::CancelledSwallow) {
+            return 0;
+        }
+        if (act == ShiftLinePressureEngine::DeferredDragAction::CommitAndForward) {
+            int32_t down_handled = 0;
+            {
+                ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(ctx, commit.anchor_patch, /*patch_timestamp=*/true);
+                down_handled = replay_deferred_shift_mouse_down(self, ctx, a4, commit);
+            }
+            if (down_handled == 0) {
+                shift_line_pressure_engine().abort_active_stroke();
+                g_fast_canvas_pool.set_brush_warm(false);
+                timeline_3d_state().on_brush_mouse_up();
+                return 0;
+            }
+            // Fall through with original ctx restored to forward this MouseDrag seamlessly.
+        }
+    }
+    if (slp_cfg.enabled) {
         shift_line_pressure_engine().on_csp_mouse_drag(ctx);
     }
     return g_orig_brush_mouse_drag(self, ctx, ev, a4);
 }
 
 static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev, void* a4) {
-    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_shift_line_pressure) {
-        shift_line_pressure_engine().on_csp_mouse_up(ctx);
-    }
-    if (!g_comp_cache.has_active_layer_ancestors()) {
-        void* cur_layer_px = nullptr;
-        void* cur_layer_ctrl = nullptr;
-        if (get_active_layer_sp_seh(&cur_layer_px, &cur_layer_ctrl) && cur_layer_px) {
-            g_comp_cache.set_active_layer_ancestors(cur_layer_px);
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
+    const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
+    if (shift_line_pressure_engine().has_deferred()) {
+        ShiftLineDeferredCommit commit{};
+        const auto act = shift_line_pressure_engine().on_csp_deferred_up(self, ctx, slp_cfg, &commit);
+        if (act == ShiftLinePressureEngine::DeferredUpAction::CancelledSwallow) {
+            csp_turbo::detail::write_out_handled_seh(ev, 0);
+            return 0;
+        }
+        if (act == ShiftLinePressureEngine::DeferredUpAction::CommitAndFinish) {
+            ShiftLinePressureEngine::ScopedMouseEventPatch ev_patch(ctx, commit.anchor_patch, /*patch_timestamp=*/true);
+            const int32_t down_handled = replay_deferred_shift_mouse_down(self, ctx, a4, commit);
+            if (down_handled == 0) {
+                shift_line_pressure_engine().abort_active_stroke();
+                g_fast_canvas_pool.set_brush_warm(false);
+                timeline_3d_state().on_brush_mouse_up();
+                ev_patch.restore_now();
+                csp_turbo::detail::write_out_handled_seh(ev, 0);
+                return 0;
+            }
+            // Keep Point B coordinates/clamped pressure pinned while restoring real monotonic up timestamp
+            // so MouseUp finishes cleanly at the anchor point without a nib-slip tail.
+            ShiftLineMouseEventPatch up_patch = commit.anchor_patch;
+            up_patch.timestamp_ms = ev_patch.saved.timestamp_ms;
+            (void)csp_turbo::detail::patch_csp_mouse_event_seh(ctx, up_patch, /*patch_timestamp=*/true);
+
+            ShiftLineMouseSample up_sample{};
+            up_sample.canvas_model = commit.canvas_model;
+            up_sample.x            = commit.anchor_patch.x;
+            up_sample.y            = commit.anchor_patch.y;
+            up_sample.pressure     = 0.0;
+            up_sample.device_type  = commit.anchor_patch.device_type;
+            up_sample.is_preview   = 0;
+            up_sample.timestamp_ms = ev_patch.saved.timestamp_ms;
+            shift_line_pressure_engine().on_mouse_up(up_sample);
+
+            ++t_in_raster_commit_depth;
+            const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
+            --t_in_raster_commit_depth;
+            g_fast_canvas_pool.set_brush_warm(false);
+            timeline_3d_state().on_brush_mouse_up();
+            g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+            return ret;
         }
     }
+
+    if (slp_cfg.enabled) {
+        shift_line_pressure_engine().on_csp_mouse_up(ctx);
+    }
+    ensure_active_layer_ancestors_cached();
     ++t_in_raster_commit_depth;
     const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
     --t_in_raster_commit_depth;
@@ -6550,12 +6706,13 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     return ret;
 }
 
+static int32_t __fastcall detour_tool_ctx_is_modifier_active(void* tool_ctx, int32_t mod_id) {
+    return shift_line_pressure_engine().detour_csp_is_modifier_active(
+        g_orig_tool_ctx_is_mod_active, tool_ctx, mod_id);
+}
+
 static void* __fastcall detour_brush_draw_straight_line(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect) {
-    const ShiftLinePressureConfig slp_cfg{
-        g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_shift_line_pressure,
-        g_cfg_ext.shift_line_min_pressure_pct,
-        g_cfg_ext.shift_line_max_pressure_pct
-    };
+    const auto slp_cfg = current_shift_line_pressure_cfg(g_live_enabled.load(std::memory_order_relaxed));
     return shift_line_pressure_engine().detour_csp_draw_straight_line(
         g_orig_brush_draw_straight_line, stroke_tool, params, prev_pt, dirty_rect, slp_cfg);
 }
@@ -6891,6 +7048,9 @@ static void commit_prefs_from_ui(
         g_temp_loop.on_settings_changed(live_on && g_cfg_ext.feature_temp_loop);
         g_brush_size_lock.on_settings_changed(live_on && g_cfg_ext.exp_brush_size_lock);
         g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
+        if (!live_on || !g_cfg_ext.exp_shift_line_pressure) {
+            shift_line_pressure_engine().cancel_deferred();
+        }
         if (!live_on || !g_cfg_ext.exp_layer_select_popup) {
             g_layer_select_popup.hide_now(g_ui_tid.load(std::memory_order_relaxed));
         }
@@ -8304,6 +8464,8 @@ static void gen_cb_on_deactivate() {
     g_guide_layer_cache.clear();
     g_layer_propset_fast.clear_cache();
     g_tl_scroll_cache.release_all();
+    shift_line_pressure_engine().cancel_deferred();
+    shift_line_pressure_engine().disarm_replay_shift_gate();
     flush_wave_b_stats_log(true);
     VersionAndTraceManager::uninstall_crash_handlers();
     if (g_ux_ms_dispose_slot && g_orig_ux_ms_dispose) {
@@ -11387,7 +11549,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu range=%u..%u%% last=%.3f->%.3f\n",
+            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu) range=%u..%u%% last=%.3f->%.3f\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -11395,6 +11557,9 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(slp.lift_tail_filtered),
                 static_cast<unsigned long long>(slp.bypass_disabled),
                 static_cast<unsigned long long>(slp.finish_rejected),
+                static_cast<unsigned long long>(slp.deferred_commits),
+                static_cast<unsigned long long>(slp.deferred_drag_commits),
+                static_cast<unsigned long long>(slp.deferred_cancels),
                 g_cfg_ext.shift_line_min_pressure_pct,
                 g_cfg_ext.shift_line_max_pressure_pct,
                 slp.last_p_start,
@@ -13058,9 +13223,16 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                                  kRvaStrokeFinishPoints, kPrologueStrokeFinishPoints, sizeof(kPrologueStrokeFinishPoints))) {
             g_orig_brush_draw_straight_line = reinterpret_cast<BrushDrawStraightLineFn>(g_brush_draw_straight_line_hook.trampoline());
             g_orig_stroke_finish_points     = reinterpret_cast<StrokeFinishPointsFn>(g_stroke_finish_points_hook.trampoline());
+            if (install_sym_hook(g_tool_ctx_is_mod_active_hook, base, "ToolCtx::IsModifierActive",
+                                 reinterpret_cast<void*>(&detour_tool_ctx_is_modifier_active),
+                                 kRvaToolCtxIsModActive, kPrologueToolCtxIsModActive, sizeof(kPrologueToolCtxIsModActive))) {
+                g_orig_tool_ctx_is_mod_active = reinterpret_cast<ToolCtxIsModActiveFn>(g_tool_ctx_is_mod_active_hook.trampoline());
+            }
             ++active;
             if (!is_hot_reload) {
-                log_init("[CSP-Turbo v3.8.4] Shift-Line Pressure ACTIVE: PWBrushTool::MouseDrag + DrawStraightLine (0x14326A270) + FinishPoints (0x142412A90).");
+                log_init(g_orig_tool_ctx_is_mod_active
+                    ? "[CSP-Turbo v3.8.4] Shift-Line Pressure ACTIVE: PWBrushTool::MouseDrag + DrawStraightLine (0x14326A270) + FinishPoints (0x142412A90) + Deferred Point-B Capture (ToolCtx::IsModifierActive 0x142B0CCF0)."
+                    : "[CSP-Turbo v3.8.4] Shift-Line Pressure ACTIVE: PWBrushTool::MouseDrag + DrawStraightLine (0x14326A270) + FinishPoints (0x142412A90).");
             }
         }
         log_init("[CSP-Turbo v3.7.2] Engine 15 v4 + Engine 25 ACTIVE: PWTimeLineFrame Cache + Held-Frame Dedup + Zero-Syscall Brush Tracker.");
