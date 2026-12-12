@@ -101,6 +101,7 @@ struct SmartFillLeakPin {
     int32_t room_seed_x = 0;   // Deep interior pixel of the detached clicked chamber (canvas coords)
     int32_t room_seed_y = 0;
     bool    has_room_seed = false;
+    uint32_t pocket_idx = 0u;  // Owning pocket index in multi-pocket drag-to-fill sessions
     std::vector<SmartFillPixelCoord> dam_cells;
     std::vector<SmartFillPixelCoord> disc_cells;
 
@@ -136,9 +137,10 @@ struct SmartFillVirtualOp {
 };
 
 struct SmartFillHistSnap {
-    std::vector<SmartFillVirtualOp> ops;
-    int32_t seed_x = 0;
-    int32_t seed_y = 0;
+    std::vector<SmartFillVirtualOp>  ops;
+    int32_t                          seed_x = 0;
+    int32_t                          seed_y = 0;
+    std::vector<SmartFillPixelCoord> pocket_seeds;
 };
 
 // Rasterize all pixels within Euclidean distance <= r of segment (x0,y0)-(x1,y1)
@@ -272,6 +274,82 @@ struct SmartFillAnalysisResult {
     bool                           border_leaked    = false;
     bool                           border_sealed    = false;
 };
+
+// Merge per-pocket gap analysis results across a multi-pocket drag-to-fill session.
+// Prioritizes border-leaking pockets ahead of enclosed pockets, preserves each pin's
+// owning pocket_idx for throat-side seed recovery, and deduplicates near-identical pins.
+inline SmartFillAnalysisResult merge_smart_fill_analysis_results(
+    std::span<const SmartFillAnalysisResult> parts,
+    size_t max_pins = 64u
+) {
+    SmartFillAnalysisResult out{};
+    if (parts.empty()) return out;
+    if (parts.size() == 1u) {
+        out = parts[0];
+        for (auto& p : out.leak_pins) p.pocket_idx = 0u;
+        return out;
+    }
+
+    constexpr double kDupDist2 = 16.0; // 4.0 px dedup radius
+    auto append_pocket_pins = [&](size_t idx) {
+        const auto& src = parts[idx];
+        for (const auto& pin : src.leak_pins) {
+            if (out.leak_pins.size() >= max_pins) break;
+            const double px = pin.center_x();
+            const double py = pin.center_y();
+            bool dup = false;
+            for (const auto& ex : out.leak_pins) {
+                const double dx = ex.center_x() - px;
+                const double dy = ex.center_y() - py;
+                if (dx * dx + dy * dy <= kDupDist2) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                SmartFillLeakPin copy = pin;
+                copy.pocket_idx = static_cast<uint32_t>(idx);
+                out.leak_pins.push_back(std::move(copy));
+            }
+        }
+        for (const auto& pp : src.pinch_pins) {
+            if (out.pinch_pins.size() >= max_pins) break;
+            bool dup = false;
+            for (const auto& ex : out.pinch_pins) {
+                const double dx = ex.x - pp.x;
+                const double dy = ex.y - pp.y;
+                if (dx * dx + dy * dy <= kDupDist2) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                out.pinch_pins.push_back(pp);
+            }
+        }
+    };
+
+    // Pass 1: aggregate totals & prioritize border-leaking pockets first
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto& src = parts[i];
+        out.filled_pixels    += src.filled_pixels;
+        out.specks_sanitized += src.specks_sanitized;
+        out.chosen_thresh     = std::max(out.chosen_thresh, src.chosen_thresh);
+        out.phase_used       |= src.phase_used;
+        out.border_leaked     = out.border_leaked || src.border_leaked;
+        out.border_sealed     = out.border_sealed || src.border_sealed;
+        if (src.border_leaked) {
+            append_pocket_pins(i);
+        }
+    }
+    // Pass 2: include non-border pockets' suggestions
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (!parts[i].border_leaked) {
+            append_pocket_pins(i);
+        }
+    }
+    return out;
+}
 
 struct NarrowCutResult {
     double len        = 99.0;
