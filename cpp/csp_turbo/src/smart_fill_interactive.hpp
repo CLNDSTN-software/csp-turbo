@@ -98,6 +98,9 @@ struct SmartFillLeakPin {
     double bx = 0.0, by = 0.0;
     double cx = 0.0, cy = 0.0; // Exact fractional gap center (canvas coords)
     bool   has_center = false;
+    int32_t room_seed_x = 0;   // Deep interior pixel of the detached clicked chamber (canvas coords)
+    int32_t room_seed_y = 0;
+    bool    has_room_seed = false;
     std::vector<SmartFillPixelCoord> dam_cells;
     std::vector<SmartFillPixelCoord> disc_cells;
 
@@ -1769,12 +1772,17 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 const double cy_c = static_cast<double>(oy) + mid_y;
 
                 SmartFillLeakPin pin{};
-                pin.x          = ox + mid_xi;
-                pin.y          = oy + mid_yi;
-                pin.cx         = cx_c;
-                pin.cy         = cy_c;
-                pin.has_center = true;
-                pin.width_px   = std::max(1, static_cast<int32_t>(std::lround(cut.len - 0.5)));
+                pin.x             = ox + mid_xi;
+                pin.y             = oy + mid_yi;
+                pin.cx            = cx_c;
+                pin.cy            = cy_c;
+                pin.has_center    = true;
+                if (best_ev.seed_core_p >= 0) {
+                    pin.room_seed_x   = ox + (best_ev.seed_core_p % w);
+                    pin.room_seed_y   = oy + (best_ev.seed_core_p / w);
+                    pin.has_room_seed = true;
+                }
+                pin.width_px      = std::max(1, static_cast<int32_t>(std::lround(cut.len - 0.5)));
                 pin.bfs_dist   = (dist[mid_idx] != kUn) ? dist[mid_idx] : dist[best];
                 pin.dir_x      = dx;
                 pin.dir_y      = dy;
@@ -1827,9 +1835,16 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 std::vector<uint8_t> vchk(n, 0u);
                 std::vector<int32_t> qchk;
                 qchk.reserve(4096);
-                if (phase3_blocked[static_cast<size_t>(seed_idx)] == 0u) {
-                    vchk[static_cast<size_t>(seed_idx)] = 1u;
-                    qchk.push_back(seed_idx);
+                const int32_t chk_seed = (phase3_blocked[static_cast<size_t>(seed_idx)] == 0u)
+                    ? seed_idx
+                    : ((have_best && best_ev.seed_core_p >= 0 &&
+                        phase3_blocked[static_cast<size_t>(best_ev.seed_core_p)] == 0u)
+                       ? best_ev.seed_core_p : -1);
+                if (chk_seed >= 0) {
+                    vchk[static_cast<size_t>(chk_seed)] = 1u;
+                    qchk.push_back(chk_seed);
+                } else {
+                    still_leaks_to_border = true;
                 }
                 size_t qh = 0u;
                 while (qh < qchk.size() && !still_leaks_to_border) {

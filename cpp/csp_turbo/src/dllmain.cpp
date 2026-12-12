@@ -12274,6 +12274,16 @@ struct SmartFillBenchEntry {
     int32_t  behind = 0;
     int32_t  dirty_w = 0;
     int32_t  dirty_h = 0;
+    uint32_t flags = 0u;
+    int32_t  has_single = 0;
+    int32_t  ref_ox = 0;
+    int32_t  ref_oy = 0;
+    int32_t  ref_w = 0;
+    int32_t  ref_h = 0;
+    int32_t  rbpp = -1;
+    int32_t  abpp = -1;
+    uint32_t seed_a = 0u;
+    uint32_t rendered_tiles = 0u;
     double   exec_ms = 0.0;
     double   commit_ms = 0.0;
 };
@@ -12295,10 +12305,13 @@ static void flush_smart_fill_bench_log() noexcept {
         while (rd != wr) {
             const auto& e = g_sf_bench_ring[rd & (kSfBenchCap - 1u)];
             std::fprintf(f,
-                "t=%llu engine=%s behind=%d multi=%d gap=%d seed=(%d,%d) dirty=%dx%d exec_ms=%.3f commit_ms=%.3f total_ms=%.3f\n",
+                "t=%llu engine=%s behind=%d multi=%d single=%d gap=%d flags=0x%X ref_o=(%d,%d) ref=%dx%d bpp=%d/%d seed=(%d,%d) seed_a=%u ren=%u dirty=%dx%d exec_ms=%.3f commit_ms=%.3f total_ms=%.3f\n",
                 static_cast<unsigned long long>(e.ts_ms),
                 e.used_smart ? "SMART" : "STOCK",
-                e.behind, e.is_multi, e.gap, e.seed_x, e.seed_y, e.dirty_w, e.dirty_h,
+                e.behind, e.is_multi, e.has_single, e.gap, e.flags,
+                e.ref_ox, e.ref_oy, e.ref_w, e.ref_h, e.rbpp, e.abpp,
+                e.seed_x, e.seed_y, e.seed_a, e.rendered_tiles,
+                e.dirty_w, e.dirty_h,
                 e.exec_ms, e.commit_ms, e.exec_ms + e.commit_ms);
             ++rd;
         }
@@ -12355,7 +12368,22 @@ static BoostSharedPtr* __fastcall detour_flood_fill_execute(
         e.gap = *reinterpret_cast<const int32_t*>(ff + 0x164);
         e.is_multi = (*reinterpret_cast<void* const*>(ff + 0xD8) != nullptr) ? 1 : 0;
         e.used_smart = used_smart ? 1 : 0;
-        e.behind = (used_smart && g_cfg.feature_smart_fill) ? 1 : 0;
+        e.flags = *reinterpret_cast<const uint32_t*>(ff + 0x98);
+        e.has_single = (*reinterpret_cast<void* const*>(ff + 0xF8) != nullptr) ? 1 : 0;
+        e.ref_ox = *reinterpret_cast<const int32_t*>(ff + 0xD0);
+        e.ref_oy = *reinterpret_cast<const int32_t*>(ff + 0xD4);
+        if (used_smart) {
+            const auto& diag = g_smart_fill.last_exec_diag();
+            e.behind         = diag.used_behind;
+            e.ref_w          = diag.ref_w;
+            e.ref_h          = diag.ref_h;
+            e.rbpp           = diag.rbpp;
+            e.abpp           = diag.abpp;
+            e.seed_a         = (diag.seed_rgba >> 24) & 0xFFu;
+            e.rendered_tiles = diag.rendered_tiles;
+        } else {
+            e.behind = 0;
+        }
         if (out_dirty_rect && out_dirty_rect->right > out_dirty_rect->left && out_dirty_rect->bottom > out_dirty_rect->top) {
             e.dirty_w = out_dirty_rect->right - out_dirty_rect->left;
             e.dirty_h = out_dirty_rect->bottom - out_dirty_rect->top;
