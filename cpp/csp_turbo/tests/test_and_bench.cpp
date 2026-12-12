@@ -14420,6 +14420,35 @@ static int run_backup_and_custom_ui_fix_tests() {
             chk(synth_bgra[mid + 1] >= 230u && synth_bgra[mid + 2] <= 30u && synth_bgra[mid + 0] <= 30u,
                 "synthesized legacy preview visibly composites green delta stroke over white base");
 
+            // Issue #13: Deferred attach_commit_preview() attaches live preview to NULL-preview commit
+            // and is strictly idempotent (never overwrites an existing live preview)!
+            uint64_t attach_bytes = 0;
+            chk(store.attach_commit_preview(cid_legacy, pb2, &attach_bytes) && attach_bytes == png_red.size(),
+                "attach_commit_preview attaches deferred live preview to NULL-preview commit");
+            chk(store.get_snapshot_preview_png(cid_legacy, cp1, got_png, &cw, &ch, &got_src) &&
+                got_src == HistoryPreviewSource::LiveSnapshot && got_png == png_red,
+                "commit returns deferred attached red LiveSnapshot preview");
+            // Second call with pb1 (blue) must NOT overwrite existing red preview!
+            chk(store.attach_commit_preview(cid_legacy, pb1, nullptr),
+                "attach_commit_preview idempotent call succeeds cleanly");
+            chk(store.get_snapshot_preview_png(cid_legacy, cp1, got_png, &cw, &ch, &got_src) &&
+                got_src == HistoryPreviewSource::LiveSnapshot && got_png == png_red,
+                "attach_commit_preview preserves existing live preview (idempotent)");
+
+            // Issue #13: 2,000-layer x 6-doc zero-copy doc resolution must stay well under 2,000 us UI budget
+            {
+                auto zc_eng = std::make_unique<RunningFileHistoryEngine>();
+                std::string matched_doc;
+                int64_t matched_cp = 0;
+                uint32_t cold_us = 0, cached_us = 0;
+                const bool zc_ok = zc_eng->test_zero_copy_doc_resolve(6u, 2000u, 4u, matched_doc, matched_cp, cold_us, cached_us);
+                chk(zc_ok && matched_doc == "doc_4" && matched_cp == 104,
+                    "zero-copy doc resolve matches exact target doc across 6x2000 layers");
+                chk(cold_us < 1500u && cached_us < 200u,
+                    "zero-copy 6x2000-layer doc resolve stays far under 2ms UI budget");
+                zc_eng.reset();
+            }
+
             // Prune cleans unreferenced preview_blobs without crashing
             const auto pstats = store.prune_to_budget(1ULL, 0u);
             chk(pstats.checkpoints_pruned >= 1u, "prune_to_budget prunes oldest checkpoint & preview_blobs");
