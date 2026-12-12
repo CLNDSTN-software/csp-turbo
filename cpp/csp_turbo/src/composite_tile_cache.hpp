@@ -1251,7 +1251,25 @@ public:
     }
 
     void set_budget_mb(uint32_t mb) { lru_.set_budget_mb(mb); }
-    void clear() { lru_.clear(); clear_tile_write_gens(); }
+    void clear() {
+        lru_.clear();
+        clear_tile_write_gens();
+        std::lock_guard<std::mutex> lk(revisit_diag_mu_);
+        for (auto& s : revisit_diag_)   s = RevisitDiagSlot{};
+        for (auto& s : prerender_diag_) s = PrerenderDiagSlot{};
+        revisit_diag_next_ = 0;
+    }
+
+    // Pure drift-storage eligibility predicate (unit-tested):
+    // - Root tiles (t_depth == 0, !is_brush_static_folder): reject mid-render tree/transform/mask mutation (0x0E).
+    // - Static brush sub-folder tiles (Engine 15v17): reject tree/transform/mask (0x0E) OR external write-gen (0x40),
+    //   while allowing post-render lazy tile materialization (0x20, tile_tb_ptr) to store safely under key_after.
+    // - Legacy non-root folder tiles: require strict dm == 0.
+    static constexpr bool is_drift_storable(int t_depth, bool is_brush_static_folder, uint32_t dm) noexcept {
+        if (t_depth == 0 && !is_brush_static_folder) return (dm & 0x0Eu) == 0u;
+        if (is_brush_static_folder)                  return (dm & 0x4Eu) == 0u;
+        return dm == 0u;
+    }
     uint64_t trim_to_bytes(size_t target_bytes) { return lru_.trim_to_bytes(target_bytes); }
     size_t bytes_used() const noexcept { return lru_.total_bytes(); }
     size_t entries_count() const noexcept { return lru_.total_entries(); }
@@ -1831,12 +1849,21 @@ public:
                 stats.comp_cache_key_drift.fetch_add(1, std::memory_order_relaxed);
                 if (dm != 0) stats.comp_cache_drift_mask.fetch_or(dm, std::memory_order_relaxed);
             }
-            // For panning-folder / static-brush sub-folder tiles, require STRICT zero drift (dm == 0);
-            // for root tiles (t_depth == 0), reject if layer tree/transform mutated mid-render (0x0E).
-            const bool drift_ok = (t_depth == 0 && !is_brush_static_folder) ? ((dm & 0x0Eu) == 0u) : (dm == 0u);
+            // Root tiles allow lazy tile materialization (0x20) while rejecting tree/transform mutations (0x0E);
+            // static brush sub-folders (Engine 15v17) also allow lazy read-time materialization (0x20) while
+            // rejecting both tree/transform (0x0E) and external write-gen drift (0x40).
+            const bool drift_ok = is_drift_storable(t_depth, is_brush_static_folder, dm);
             if (drift_ok) {
                 CachedCompositeTile captured{};
                 if (read_tile_from_offscreen_seh(dst_offscreen, tile_rect, fill_bg, captured, &read_fail_stage, &dbg_rbpp, &dbg_abpp, &dbg_iters, &dbg_tidx)) {
+                    // Snapshot pre-put revisit diagnostics BEFORE inserting key_after into lru_ so prev_in_lru is accurate!
+                    const bool want_pr_diag = is_prerender && t_depth == 0 && !is_brush_static_folder;
+                    if (want_pr_diag) {
+                        note_prerender_revisit_diag(
+                            keep.ptr, tile_rect, dst_offscreen, zoom, frame_after,
+                            fill_bg, arg10, arg11, key_after, sub_after
+                        );
+                    }
                     // v3.7.46 Per-Shard LZ4 Hot Tier: compress root frames once THIS shard >= min(12.5%, 256 KB) or under pressure
                     if (t_depth == 0 && !is_brush_static_folder && use_cache_lz4 && lru_.should_compress_shard(key_after, force_lz4)) {
                         captured.compress_planes();
@@ -1854,12 +1881,6 @@ public:
                         keep.ptr, tile_rect, zoom, frame_after, is_kf_folder_call,
                         key_after, sub_after, timeline_3d_state().scene_edit_epoch.load(std::memory_order_relaxed)
                     );
-                    if (is_prerender && t_depth == 0 && !is_brush_static_folder) {
-                        note_prerender_revisit_diag(
-                            keep.ptr, tile_rect, dst_offscreen, zoom, frame_after,
-                            fill_bg, arg10, arg11, key_after, sub_after
-                        );
-                    }
                 }
             } else {
                 read_fail_stage = 90 + static_cast<int>(dm & 0xFFu);
