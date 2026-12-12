@@ -658,6 +658,8 @@ public:
         if (!active_ || pin_idx >= active_->leak_pins.size()) return false;
         push_session_history();
         const SmartFillLeakPin pin = active_->leak_pins[pin_idx];
+        const size_t pidx = (pin.pocket_idx < active_->pockets.size()) ? pin.pocket_idx : 0u;
+        const uint64_t prev_pk_filled = (pidx < active_->pockets.size()) ? active_->pockets[pidx].filled_pixels : active_->filled_pixels;
         SmartFillVirtualOp op{};
         op.kind  = SmartFillOpKind::Dam;
         op.ax    = pin.ax; op.ay = pin.ay;
@@ -666,8 +668,14 @@ public:
         op.pin_y = pin.center_y();
         op.dir_x = pin.dir_x; op.dir_y = pin.dir_y;
         op.cells = pin.dam_cells;
+        const size_t op_idx = active_->ops.size();
         active_->ops.push_back(std::move(op));
-        return test_refill_active_offline(ext, out_merged_nonzero_px);
+        if (!test_refill_active_offline(ext, out_merged_nonzero_px)) return false;
+        if (should_upgrade_dam_to_disc_cells(op_idx, pin, pidx, prev_pk_filled)) {
+            active_->ops[op_idx].cells = pin.disc_cells;
+            return test_refill_active_offline(ext, out_merged_nonzero_px);
+        }
+        return true;
     }
 
     bool test_undo_op_offline(const TurboConfigExt& ext, uint64_t& out_merged_nonzero_px) {
@@ -691,6 +699,10 @@ public:
     }
 
     const std::vector<SmartFillLeakPin>* test_active_leak_pins() const noexcept {
+        return active_ ? &active_->leak_pins : nullptr;
+    }
+
+    std::vector<SmartFillLeakPin>* test_active_leak_pins_mut() noexcept {
         return active_ ? &active_->leak_pins : nullptr;
     }
 
@@ -2559,13 +2571,11 @@ private:
                 bool upgraded_any = false;
                 for (const auto& pd : placed) {
                     if (pd.op_idx >= active_->ops.size() || pd.pin.disc_cells.empty()) continue;
-                    const double near_tol = std::max(6.0, 0.5 * static_cast<double>(pd.pin.width_px) + 3.0);
-                    for (const auto& q : active_->leak_pins) {
-                        if (std::hypot(q.center_x() - pd.pin.center_x(), q.center_y() - pd.pin.center_y()) <= near_tol) {
-                            active_->ops[pd.op_idx].cells = pd.pin.disc_cells;
-                            upgraded_any = true;
-                            break;
-                        }
+                    const size_t pidx = (pd.pin.pocket_idx < active_->pockets.size()) ? pd.pin.pocket_idx : 0u;
+                    const uint64_t prev_f = (pidx < prev_pk_filled.size()) ? prev_pk_filled[pidx] : 0ULL;
+                    if (should_upgrade_dam_to_disc_cells(pd.op_idx, pd.pin, pidx, prev_f)) {
+                        active_->ops[pd.op_idx].cells = pd.pin.disc_cells;
+                        upgraded_any = true;
                     }
                 }
                 if (upgraded_any) {
@@ -2680,18 +2690,11 @@ private:
             op.dir_x = pin.dir_x; op.dir_y = pin.dir_y;
             op.cells = pin.dam_cells;
             active_->ops.push_back(op);
-            // Re-run; if thin line cut didn't seal a diagonal/wide gap, widen cleanly to disc_cells!
+            // Re-run; if thin line cut didn't seal a diagonal/wide/soft-wall gap, widen cleanly to disc_cells!
             if (apply_session_refill(cfg, ext)) {
-                const double near_tol = std::max(6.0, 0.5 * static_cast<double>(pin.width_px) + 3.0);
-                bool still_near = false;
-                for (const auto& q : active_->leak_pins) {
-                    if (std::hypot(q.center_x() - pin.center_x(), q.center_y() - pin.center_y()) <= near_tol) {
-                        still_near = true;
-                        break;
-                    }
-                }
-                if (still_near && !pin.disc_cells.empty()) {
-                    active_->ops.back().cells = pin.disc_cells;
+                const size_t op_idx = active_->ops.size() - 1u;
+                if (should_upgrade_dam_to_disc_cells(op_idx, pin, pidx, prev_pk_filled)) {
+                    active_->ops[op_idx].cells = pin.disc_cells;
                     apply_session_refill(cfg, ext);
                 }
                 // Guard against throat-side seed inversion: flip ONLY the owning pocket's seed into room_seed!
@@ -2885,6 +2888,37 @@ private:
         }
     }
 
+    bool should_upgrade_dam_to_disc_cells(
+        size_t op_idx,
+        const SmartFillLeakPin& pin,
+        size_t pidx,
+        uint64_t prev_pk_filled
+    ) const {
+        if (!active_ || op_idx >= active_->ops.size() || pin.disc_cells.empty()) return false;
+        const double near_tol = std::max(6.0, 0.5 * static_cast<double>(pin.width_px) + 3.0);
+        for (const auto& q : active_->leak_pins) {
+            if (std::hypot(q.center_x() - pin.center_x(), q.center_y() - pin.center_y()) <= near_tol) {
+                return true;
+            }
+        }
+        // Even when near_dam (radius 7) suppresses emitting a replacement pin at a 1-2 px wall-tip
+        // pinhole, check offline whether widening to disc_cells seals a real chamber/leak!
+        if (pidx >= active_->pockets.size()) return false;
+        const auto& pk = active_->pockets[pidx];
+        const uint64_t op_cells = static_cast<uint64_t>(active_->ops[op_idx].cells.size());
+        if (pk.filled_pixels + op_cells + 64ULL < prev_pk_filled) {
+            return false; // Thin dam already cut off a real chamber/leak
+        }
+        std::vector<SmartFillVirtualOp> trial_ops = active_->ops;
+        trial_ops[op_idx].cells = pin.disc_cells;
+        uint64_t disc_filled = 0ULL;
+        if (!preview_filled_count(trial_ops, pk.seed_x, pk.seed_y, disc_filled)) {
+            return false;
+        }
+        const uint64_t disc_cells = static_cast<uint64_t>(pin.disc_cells.size());
+        return (disc_filled + disc_cells + 128ULL) < pk.filled_pixels;
+    }
+
     bool preview_filled_count(
         const std::vector<SmartFillVirtualOp>& ops,
         int32_t seed_x,
@@ -3060,7 +3094,7 @@ private:
                 const double swap_ms = (rfreq.QuadPart > 0)
                     ? static_cast<double>(rt1.QuadPart - rt0.QuadPart) * 1000.0 / static_cast<double>(rfreq.QuadPart)
                     : 0.0;
-                std::fprintf(f, "t=%llu [SMART-REFILL] pockets=%zu ops=%zu filled=%llu->%llu dirty=%dx%d pins=%zu ok=%d swap_ms=%.2f\n",
+                std::fprintf(f, "t=%llu [SMART-REFILL] pockets=%zu ops=%zu filled=%llu->%llu dirty=%dx%d pins=%zu ok=%d swap_ms=%.2f",
                     static_cast<unsigned long long>(GetTickCount64()),
                     next_pockets.size(),
                     active_->ops.size(),
@@ -3071,6 +3105,25 @@ private:
                     analysis.leak_pins.size(),
                     committed ? 1 : 0,
                     swap_ms);
+                if (!active_->ops.empty()) {
+                    const auto& lop = active_->ops.back();
+                    std::fprintf(f, " op=(%.0f,%.0f):%zu", lop.pin_x, lop.pin_y, lop.cells.size());
+                }
+                std::fprintf(f, " pks=[");
+                for (size_t i = 0; i < next_pockets.size() && i < 6u; ++i) {
+                    std::fprintf(f, "%s%llu:%d@(%d,%d)", i ? "," : "",
+                                 static_cast<unsigned long long>(next_pockets[i].filled_pixels),
+                                 next_pockets[i].border_leaked ? 1 : 0,
+                                 next_pockets[i].seed_x, next_pockets[i].seed_y);
+                }
+                std::fprintf(f, "] w=[");
+                for (size_t i = 0; i < analysis.leak_pins.size() && i < 6u; ++i) {
+                    std::fprintf(f, "%s%d@(%d,%d)#%u", i ? "," : "",
+                                 analysis.leak_pins[i].width_px,
+                                 analysis.leak_pins[i].x, analysis.leak_pins[i].y,
+                                 static_cast<unsigned>(analysis.leak_pins[i].pocket_idx));
+                }
+                std::fprintf(f, "]\n");
                 std::fclose(f);
             }
         }
