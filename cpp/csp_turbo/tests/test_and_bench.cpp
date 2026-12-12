@@ -14034,7 +14034,7 @@ static int run_shift_line_pressure_tests() {
                 ShiftLineDeferredCommit commit{};
                 const auto act = deng.on_csp_deferred_up(&tool, &e, cfg, &commit);
                 if (act == ShiftLinePressureEngine::DeferredUpAction::CancelledSwallow) {
-                    csp_turbo::detail::write_out_handled_seh(&out_h, 0);
+                    csp_turbo::detail::write_out_handled_seh(&out_h, 1);
                     return;
                 }
                 if (act == ShiftLinePressureEngine::DeferredUpAction::CommitAndFinish) {
@@ -14056,7 +14056,7 @@ static int run_shift_line_pressure_tests() {
                     if (dh == 0) {
                         deng.abort_active_stroke();
                         ev_patch.restore_now();
-                        csp_turbo::detail::write_out_handled_seh(&out_h, 0);
+                        csp_turbo::detail::write_out_handled_seh(&out_h, 1);
                         return;
                     }
                     ShiftLineMouseEventPatch up_patch = commit.anchor_patch;
@@ -14195,27 +14195,44 @@ static int run_shift_line_pressure_tests() {
                 "deferred commit, drag-commit, peak-sample & zero-rej counters accurate");
         }
 
-        // 9. Non-deferring preconditions: Mouse, Touch, no PrevPts, Figure/Curve subtool (mode 1..5 & flag!=0), no Shift
+        // 9. Non-deferring preconditions: Mouse, Touch, no PrevPts, Hold-to-Shape handle-edit (mode 4..5 & flag!=0), no Shift
         {
             auto e_mouse = make_full_ev(10.0, 10.0, 0.5, 1, 600);
             auto e_touch = make_full_ev(10.0, 10.0, 0.5, 4, 601);
             auto e_pen   = make_full_ev(10.0, 10.0, 0.5, 2, 602);
             chk(!deng.try_begin_deferred_shift_down(&tool, &e_mouse, 0, 0, true), "mouse does not defer");
             chk(!deng.try_begin_deferred_shift_down(&tool, &e_touch, 0, 0, true), "touch does not defer");
-            // Normal brush (mode==0, flag==1) MUST defer!
-            tool.curve_mode = 0; tool.curve_active_flag = 1;
-            chk(deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true) && deng.cancel_deferred(),
-                "normal brush with mode=0 flag=1 defers");
-            // Figure/Curve modes 1..5 with flag==1 MUST NOT defer!
-            for (int32_t m = 1; m <= 5; ++m) {
+            // Normal brush (mode 0..3 with flag==1; mode==1 is left set after every normal CSP 5.2.1.0 stroke!) MUST defer!
+            for (int32_t m = 0; m <= 3; ++m) {
                 tool.curve_mode = m; tool.curve_active_flag = 1;
-                chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "figure/curve mode 1..5 flag=1 does not defer");
+                chk(deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true) && deng.cancel_deferred(),
+                    "brush mode 0..3 with flag=1 defers");
+            }
+            // End-to-end post-stroke normal brush (mode==1, flag==1) Shift+Tap peak capture
+            {
+                tool.curve_mode = 1; tool.curve_active_flag = 1;
+                sim = SimCounters{};
+                int32_t h_m1 = 0;
+                auto ed_m1 = make_full_ev(560.0, 100.0, 0.04, 2, 610);
+                auto eg_m1 = make_full_ev(561.0, 100.0, 0.91, 2, 615);
+                auto eu_m1 = make_full_ev(561.0, 100.0, 0.00, 2, 625);
+                sim_down(ed_m1, 150.0, 150.0, cfg_full, h_m1);
+                chk(h_m1 == 1 && deng.has_deferred() && sim.down_calls == 0, "mode=1 flag=1 defers Shift+Down");
+                sim_drag(eg_m1, 151.0, 150.0, cfg_full);
+                sim_up(eu_m1, cfg_full, h_m1);
+                chk(h_m1 == 1 && sim.straight_calls == 1 && approx(denv.obs_b, 0.91),
+                    "mode=1 flag=1 captures full second-point peak pressure 0.91");
+            }
+            // Hold-to-Shape handle-editing modes 4..5 with flag==1 MUST NOT defer (early-return at 0x300374C)!
+            for (int32_t m = 4; m <= 5; ++m) {
+                tool.curve_mode = m; tool.curve_active_flag = 1;
+                chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "hold-to-shape handle-edit mode 4..5 flag=1 does not defer");
             }
             // Inactive flag==0 with any mode still defers cleanly
-            tool.curve_mode = 1; tool.curve_active_flag = 0;
+            tool.curve_mode = 4; tool.curve_active_flag = 0;
             chk(deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true) && deng.cancel_deferred(),
                 "inactive curve flag=0 defers");
-            tool.curve_mode = 0; tool.curve_active_flag = 1;
+            tool.curve_mode = 1; tool.curve_active_flag = 1;
             cm.prev_pts = nullptr;
             chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "missing PrevPts does not defer");
             cm.prev_pts = &prev_vec;
@@ -14225,7 +14242,8 @@ static int run_shift_line_pressure_tests() {
             chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, false), "disabled toggle does not defer");
         }
 
-        // 10. Locked layer (down_handled == 0) skips MouseUp & preserves prev pressure; Stock Mode cancel swallows orphan up
+        // 10. Locked layer (down_handled == 0) skips MouseUp, sets *out_end_capture=1 & preserves prev pressure;
+        //     Stock Mode cancel swallows orphan up with *out_end_capture=1
         {
             double prev_before = 0.0;
             bool   prev_styl   = false;
@@ -14239,10 +14257,10 @@ static int run_shift_line_pressure_tests() {
             sim_up(eu, cfg_full, h);
             double prev_after = 0.0;
             (void)deng.query_canvas_prev_pressure(&cm, prev_after, prev_styl);
-            chk(h == 0 && sim.down_calls == 1 && sim.up_calls == 0 && approx(prev_after, prev_before),
-                "locked layer skips MouseUp and preserves prev_pressure");
+            chk(h == 1 && sim.down_calls == 1 && sim.up_calls == 0 && approx(prev_after, prev_before),
+                "locked layer skips MouseUp, releases capture (out_end_capture=1) and preserves prev_pressure");
 
-            // Mid-press Stock Mode disable cancels deferred cleanly & swallows orphaned drag/up
+            // Mid-press Stock Mode disable cancels deferred cleanly & releases capture (out_end_capture=1)
             sim = SimCounters{};
             sim.next_down_handled = 1;
             const uint64_t cancels_before = deng.stats().deferred_cancels;
@@ -14251,9 +14269,9 @@ static int run_shift_line_pressure_tests() {
             sim_down(ed2, 210.0, 200.0, cfg_full, h);
             chk(deng.has_deferred(), "deferred armed before mid-press stock toggle");
             sim_up(eu2, ShiftLinePressureConfig{ false, 1u, 100u }, h);
-            chk(!deng.has_deferred() && h == 0 && sim.down_calls == 0 && sim.up_calls == 0 &&
+            chk(!deng.has_deferred() && h == 1 && sim.down_calls == 0 && sim.up_calls == 0 &&
                 deng.stats().deferred_cancels == cancels_before + 1u,
-                "mid-press disable cancels deferred and swallows orphan MouseUp");
+                "mid-press disable cancels deferred, releases capture and swallows orphan MouseUp");
 
             // Lost MouseUp -> next MouseDown cancels stale deferred press cleanly
             auto ed3 = make_full_ev(640.0, 100.0, 0.02, 2, 900);
@@ -14263,6 +14281,46 @@ static int run_shift_line_pressure_tests() {
             chk(deng.has_deferred() && deng.stats().deferred_cancels == cancels_before + 2u,
                 "stale deferred cancelled cleanly on next MouseDown");
             chk(deng.cancel_deferred() && !deng.has_deferred(), "explicit cancel_deferred clears active state");
+        }
+
+        // 11. PWInputStabilizer::PushPoint deferred MOVE bypass safety guards
+        {
+            struct FakeStabOut {
+                void*   vtable = nullptr;
+                double  x = 0.0;
+                double  y = 0.0;
+                double  pressure = 0.0;
+                int32_t pad20 = 0;
+                int32_t is_flush = 0; // +0x24
+            };
+            static_assert(offsetof(FakeStabOut, is_flush) == ShiftLineCspOffsets::kStabOutIsFlush, "kStabOutIsFlush");
+            int32_t ev_move = 1, ev_down = 2, ev_up = 3;
+            FakeStabOut out_live{};  out_live.is_flush  = 0;
+            FakeStabOut out_flush{}; out_flush.is_flush = 1;
+
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_move, 0.5, 0, 1, &out_live, true),
+                "stab bypass false when not deferred");
+            auto ed = make_full_ev(660.0, 100.0, 0.04, 2, 980);
+            chk(deng.try_begin_deferred_shift_down(&tool, &ed, 240.0, 200.0, true), "arm deferred for stab bypass test");
+            chk(deng.should_bypass_stabilizer_for_deferred_move(&ev_move, 0.85, 0, 1, &out_live, true),
+                "stab bypass true for live deferred MOVE p>0");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_move, 0.85, 0, 1, &out_live, false),
+                "stab bypass false when disabled");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_down, 0.85, 0, 1, &out_live, true),
+                "stab bypass false on DOWN");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_up, 0.85, 0, 1, &out_live, true),
+                "stab bypass false on UP");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_move, 0.0, 0, 1, &out_live, true),
+                "stab bypass false on zero-pressure PenUp transition");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_move, 0.85, 1, 1, &out_live, true),
+                "stab bypass false when arg6_stab_flag != 0");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_move, 0.85, 0, 0, &out_live, true),
+                "stab bypass false on non-throttled drain loop");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(&ev_move, 0.85, 0, 1, &out_flush, true),
+                "stab bypass false on PenUp flush (out_smoothed+0x24 == 1)");
+            chk(!deng.should_bypass_stabilizer_for_deferred_move(nullptr, 0.85, 0, 1, &out_live, true),
+                "stab bypass false on null inout_ev_type");
+            chk(deng.cancel_deferred(), "cleanup deferred after stab bypass test");
         }
     }
 

@@ -90,14 +90,15 @@ struct ShiftLineCspOffsets {
     static constexpr size_t kEvIsPreview   = 0xC0; // int32_t (0=real, nonzero=preview)
     static constexpr size_t kEvTimestampMs = 0xD0; // int64_t
 
-    // PWBrushTool / ToolContext / PWCanvasModel (verified in 5.2.1.0 disassembly)
-    static constexpr size_t  kToolCurveMode         = 0x268; // int32_t (0=normal brush, 1..5=figure/curve subtools)
-    static constexpr size_t  kToolCurveActiveFlag   = 0x278; // int32_t (1 on active brushes; checked with mode 1..5)
+    // PWBrushTool / ToolContext / PWCanvasModel / PWInputStabilizer (verified in 5.2.1.0 disassembly)
+    static constexpr size_t  kToolCurveMode         = 0x268; // int32_t (Hold-to-Shape state: 0=idle, 1=post-stroke armed, 2..3=pending cleanup, 4..5=handle edit early-return)
+    static constexpr size_t  kToolCurveActiveFlag   = 0x278; // int32_t (1 on active brushes; checked with mode 4..5 at 0x326B4E0)
     static constexpr size_t  kToolCtxModVecBeg      = 0x130; // const int32_t* (ToolCtx::IsModifierActive 0x2B0CCF0)
     static constexpr size_t  kToolCtxModVecEnd      = 0x138; // const int32_t*
     static constexpr size_t  kCanvasModelPrevPtsPtr = 0x2D8; // const void* -> { beg, end } (GetPrevPts 0x2A81D60)
     static constexpr size_t  kPrevPtStride          = 0x20;  // sizeof(SBrushStraightLineOrigin)
     static constexpr int32_t kModIdStraightLine     = 0x64;  // Shift straight-line logical modifier ID
+    static constexpr size_t  kStabOutIsFlush        = 0x24;  // int32_t (out_smoothed+0x24 set by 0x1A9F780: 0=live, 1=PenUp flush)
 
     // StrokeParams (rdx in PWBrushToolStroke::DrawStraightLine, RVA 0x326A270)
     static constexpr size_t kParamsPointBX        = 0x50; // double
@@ -268,9 +269,32 @@ inline bool is_csp_brush_mode_plain_seh(
         const int32_t flag = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kToolCurveActiveFlag);
         if (out_mode) *out_mode = mode;
         if (out_flag) *out_flag = flag;
-        // Exact complement of CSP's 0x326B4E0 (mode 4..5), 0x326B620 (mode 2..5), and
-        // 0x326B640 (mode 1): normal brushes have flag==1 && mode==0 (or flag==0).
-        return (flag == 0) || (mode < 1 || mode > 5);
+        // Exact complement of CSP's early-return check 0x326B4E0 (flag != 0 && (mode == 4 || mode == 5))
+        // at PWBrushTool::MouseDown (0x300374C). Normal brushes leave mode==1, flag==1 after every
+        // completed stroke (set by 0x326B240 in MouseDown, preserved by MouseUp), and modes 1..3
+        // merely run 0x2FF4960 cleanup before falling straight through to Shift-Line (0x300553E).
+        return (flag == 0) || (mode != 4 && mode != 5);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool read_int32_seh(const int32_t* ptr, int32_t* out_val) noexcept {
+    if (!ptr || !out_val) return false;
+    __try {
+        *out_val = *ptr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool read_int32_offset_seh(const void* base_ptr, size_t offset, int32_t* out_val) noexcept {
+    if (!base_ptr || !out_val) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(base_ptr);
+        *out_val = *reinterpret_cast<const int32_t*>(base + offset);
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -652,6 +676,43 @@ public:
     // ------------------------------------------------------------------------
     bool has_deferred() const noexcept {
         return deferred_active_.load(std::memory_order_acquire);
+    }
+
+    // Strictly during a deferred Shift+Stylus Point B press, bypass PWInputStabilizer::PushPoint's
+    // 10ms packet throttle and Stabilization pressure averaging (0x1B7EE30) for live MOVE packets
+    // (ev_type == 1, pressure > 0, arg6_stab_flag == 0, enable_throttle != 0, out_smoothed+0x24 == 0).
+    // Never bypasses DOWN (2), UP (3), zero-pressure PenUp transitions (0x1B7E820), or stabilizer
+    // drain/flush loops (0x1B7FAA3 / 0x1B801BF / 0x1B80655 / 0x1B7FFE2).
+    bool should_bypass_stabilizer_for_deferred_move(
+        const int32_t* inout_ev_type,
+        double         pressure,
+        int32_t        arg6_stab_flag,
+        int32_t        enable_throttle,
+        const void*    out_smoothed,
+        bool           enabled
+    ) const noexcept {
+        if (!enabled || !deferred_active_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (arg6_stab_flag != 0 || enable_throttle == 0) {
+            return false;
+        }
+        if (!inout_ev_type || !std::isfinite(pressure) || pressure <= 0.0) {
+            return false;
+        }
+        int32_t ev_type = 0;
+        if (!detail::read_int32_seh(inout_ev_type, &ev_type) || ev_type != 1) {
+            return false;
+        }
+        if (out_smoothed) {
+            int32_t is_flush = 0;
+            if (!detail::read_int32_offset_seh(
+                    out_smoothed, ShiftLineCspOffsets::kStabOutIsFlush, &is_flush) ||
+                is_flush != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool cancel_deferred() noexcept {
