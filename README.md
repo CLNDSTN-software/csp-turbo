@@ -250,9 +250,10 @@ CSP-Turbo is an early public release and has not been fully tested across every 
 ## Safety and privacy
 
 - **Offline only:** CSP-Turbo makes zero network connections and collects zero telemetry.
-- **OS-only imports:** Release builds link only standard Windows system DLLs (verified automatically by `scripts/verify_csp_turbo_dll.py`).
+- **OS-only imports & strict W^X:** Release builds link only standard Windows system DLLs, strip all developer profiling/subprocess APIs, embed standard Windows `VS_VERSION_INFO` metadata with a valid PE checksum, and lock hook trampolines to `PAGE_EXECUTE_READ` (verified automatically by `scripts/verify_csp_turbo_dll.py`).
 - **Non-destructive:** `CLIPStudioPaint.exe` is never modified on disk, and Time-Travel crash recovery always writes to a new `.clip` file instead of overwriting your original document.
 - **Boot crash-loop guard:** If a crash occurs inside CSP-Turbo within 15 seconds of launch, the next startup skips hooks automatically and logs a diagnostic stack trace.
+- **Windows Defender / antivirus false positives:** Because CSP-Turbo is an unsigned native C++ plugin that hooks Clip Studio Paint functions in memory (`VirtualProtect`) and listens for optional tool hotkeys (`GetAsyncKeyState`), Windows Defender SmartScreen or cloud ML heuristics may occasionally flag a newly released unsigned binary as a false positive. Every release publishes exact SHA-256 checksums, all source code is public under MIT, and you can build the identical standalone `CSP-Turbo.dll` yourself locally with `build.ps1 -ReleaseSingleDll`.
 
 ## License
 
