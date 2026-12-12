@@ -4828,6 +4828,7 @@ public:
             batch.swap(action_log_pending());
         }
         paths::ensure_log_dir();
+        paths::rotate_log_if_oversized(actions_log_path());
         FILE* f = nullptr;
         if (_wfopen_s(&f, actions_log_path(), L"a") != 0 || !f) return;
         for (const auto& line : batch) {
