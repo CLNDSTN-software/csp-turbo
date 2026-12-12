@@ -991,6 +991,11 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
         std::vector<int32_t> room_area;
         std::vector<uint8_t> room_border;
         std::vector<uint8_t> room_edge_mask;
+        std::vector<int32_t> room_seed_px;
+        std::vector<int32_t> room_bx0;
+        std::vector<int32_t> room_by0;
+        std::vector<int32_t> room_bx1;
+        std::vector<int32_t> room_by1;
 
         auto flood_rooms_at = [&](uint16_t thresh, int32_t seed_p,
                                   int32_t min_seed_area,
@@ -1022,6 +1027,11 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
             room_area.clear();
             room_border.clear();
             room_edge_mask.clear();
+            room_seed_px.clear();
+            room_bx0.clear();
+            room_by0.clear();
+            room_bx1.clear();
+            room_by1.clear();
             int16_t* rmPtr = room.data();
             const uint8_t* psmPtr = (restrict_to_prev && prev_seed_mask != nullptr) ? prev_seed_mask->data() : nullptr;
 
@@ -1076,6 +1086,11 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 room_area.push_back(area);
                 room_border.push_back(bdr);
                 room_edge_mask.push_back(emask);
+                room_seed_px.push_back(sy * w + sx);
+                room_bx0.push_back(bx0);
+                room_by0.push_back(by0);
+                room_bx1.push_back(bx1);
+                room_by1.push_back(by1);
                 if (out_x0) *out_x0 = bx0;
                 if (out_y0) *out_y0 = by0;
                 if (out_x1) *out_x1 = bx1;
@@ -1438,34 +1453,21 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
             }
         }
 
-        // Shared peel-block mask carried from Phase 3 into Phase 4 border-enclosure check
+        // Shared peel-block mask carried from Phase 3 into Phase 4 border-enclosure check:
+        //   bit 0 (kBlkPeel): sealed during Phase-3 peeling (includes near_open / rejected corridors so peel never loops)
+        //   bit 1 (kBlkPin):  sealed by an actual emitted leak pin (used by Phase-4 border-enclosure check)
+        constexpr uint8_t kBlkPeel = 1u;
+        constexpr uint8_t kBlkPin  = 2u;
         std::vector<uint8_t> phase3_blocked;
 
-        // 3. Iterative Parallel-Gap Peeling strictly from the clicked chamber (`room == 0`)!
-        //    Finds ALL open gaps exiting the clicked chamber (including 8-connected diagonal 1px AA cracks),
-        //    NEVER absorbs the leaked exterior into `entered` -> ZERO downstream canvas spam!
+        // 3. Multi-Hop Iterative Parallel-Gap Peeling from the clicked chamber (`room == 0`)
+        //    AND downstream enclosed chambers reached past initial gaps (plus user `Open` passages),
+        //    while NEVER walking across the leaked canvas exterior (`room_border != 0`) -> ZERO unrelated-box spam!
         if (have_best && best_ev.other_qual >= 1) {
             out.chosen_thresh = best_ev.thresh;
             out.phase_used   |= 1u;
             const uint16_t T = best_ev.thresh;
             const int32_t max_bkt = static_cast<int32_t>(cap16);
-
-            // Build frontier of room 0 (`seed_room`)
-            std::vector<int32_t> seed_pixels;
-            std::vector<int32_t> seed_frontier;
-            seed_pixels.reserve(static_cast<size_t>(best_ev.seed_area));
-            for (size_t p = 0; p < n; ++p) {
-                if (room[p] == 0) {
-                    const int32_t pi = static_cast<int32_t>(p);
-                    seed_pixels.push_back(pi);
-                    const int32_t px = pi % w;
-                    const int32_t py = pi / w;
-                    if ((px > 0 && room[p - 1] != 0) || (px + 1 < w && room[p + 1] != 0) ||
-                        (py > 0 && room[p - w] != 0) || (py + 1 < h && room[p + w] != 0)) {
-                        seed_frontier.push_back(pi);
-                    }
-                }
-            }
 
             phase3_blocked.assign(n, 0u);
             auto& peel_blocked = phase3_blocked;
@@ -1474,133 +1476,44 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
             std::vector<int32_t>  touched;
             std::vector<std::vector<int32_t>> buckets(static_cast<size_t>(max_bkt) + 1u);
 
-            auto block_segment_in_peel = [&](double ax_l, double ay_l, double bx_l, double by_l, double rad) {
+            auto block_segment_in_peel = [&](double ax_l, double ay_l, double bx_l, double by_l, double rad, uint8_t mask) {
                 const auto cells = smart_fill_line_cells(ax_l, ay_l, bx_l, by_l, rad, 0, 0, w, h);
                 for (const auto& c : cells) {
-                    peel_blocked[static_cast<size_t>(c.y) * static_cast<size_t>(w) + static_cast<size_t>(c.x)] = 1u;
+                    peel_blocked[static_cast<size_t>(c.y) * static_cast<size_t>(w) + static_cast<size_t>(c.x)] |= mask;
                 }
             };
 
-            constexpr size_t kMaxLeakPins = 48u;
-            constexpr int32_t kMaxPeelIters = 96;
-            for (int32_t iter = 0; iter < kMaxPeelIters && out.leak_pins.size() < kMaxLeakPins; ++iter) {
-                for (int32_t t : touched) {
-                    best_cap[t] = 0u;
-                    par[t] = -1;
-                }
-                touched.clear();
-                for (auto& b : buckets) b.clear();
+            auto emit_pin_from_path = [&](
+                const std::vector<int32_t>& path,
+                int32_t lo,
+                uint16_t max_thresh,
+                int32_t src_room_area,
+                int32_t dst_room_area,
+                bool    dst_is_border,
+                bool    is_hop0,
+                auto&&  is_src_px,
+                bool&   out_hit_near_open,
+                bool&   out_emitted_pin
+            ) {
+                out_hit_near_open = false;
+                out_emitted_pin   = false;
 
-                for (int32_t p : seed_pixels) {
-                    best_cap[p] = cap16;
-                    touched.push_back(p);
-                }
-                for (int32_t p : seed_frontier) {
-                    buckets[static_cast<size_t>(max_bkt)].push_back(p);
-                }
-
-                int32_t found = -1;
-                int32_t lo = 0;
-                for (int32_t cap = max_bkt; cap >= 1 && found < 0; --cap) {
-                    auto& b = buckets[static_cast<size_t>(cap)];
-                    size_t head = 0;
-                    while (head < b.size()) {
-                        const int32_t a = b[head++];
-                        if (best_cap[a] != static_cast<uint16_t>(cap)) continue;
-                        const int16_t ra = room[a];
-                        if (ra > 0 && room_area[static_cast<size_t>(ra)] >= room_min_px) {
-                            found = a;
-                            lo = cap;
-                            break;
-                        }
-                        const int32_t x = a % w;
-                        const int32_t y = a / w;
-                        const int32_t nbs[4] = {
-                            (x > 0)     ? (a - 1) : -1,
-                            (x < w - 1) ? (a + 1) : -1,
-                            (y > 0)     ? (a - w) : -1,
-                            (y < h - 1) ? (a + w) : -1
-                        };
-                        for (int32_t j : nbs) {
-                            if (j < 0 || cdPtr[j] == 0u || peel_blocked[j] != 0u) continue;
-                            const uint16_t cj = cdPtr[j];
-                            const uint16_t nc = (cj < static_cast<uint16_t>(cap)) ? cj : static_cast<uint16_t>(cap);
-                            if (nc > best_cap[j]) {
-                                if (best_cap[j] == 0u) touched.push_back(j);
-                                best_cap[j] = nc;
-                                par[j] = a;
-                                const int16_t rj = room[j];
-                                if (rj > 0 && room_area[static_cast<size_t>(rj)] >= room_min_px) {
-                                    found = j;
-                                    lo = nc;
-                                    break;
-                                }
-                                buckets[static_cast<size_t>(nc)].push_back(j);
-                            }
-                        }
-                        // Support 8-connected diagonal 1px AA-skirt / soft-flank / valley cracks (zero cost off 1px boundary!).
-                        // Matches Stage 2 canStepRegionPixel: allow when at least one flank is soft AA (min <= 128)
-                        // and orderedFlood actually entered a flank, while NEVER crossing solid 1px aliased 45-deg walls!
-                        if (found < 0 && has_h8 && cdPtr[a] <= 3u) {
-                            static constexpr int32_t kDiag[4][2] = { {-1,-1}, {1,-1}, {-1,1}, {1,1} };
-                            for (const auto& d : kDiag) {
-                                const int32_t nx = x + d[0];
-                                const int32_t ny = y + d[1];
-                                if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-                                const int32_t j = ny * w + nx;
-                                if (cdPtr[j] == 0u || peel_blocked[j] != 0u) continue;
-                                const int32_t f1 = y * w + nx;
-                                const int32_t f2 = ny * w + x;
-                                if (cdPtr[f1] != 0u || cdPtr[f2] != 0u || peel_blocked[f1] != 0u || peel_blocked[f2] != 0u) continue;
-                                const uint8_t h1 = h8Ptr[f1];
-                                const uint8_t h2 = h8Ptr[f2];
-                                if (std::min(h1, h2) > 128u) continue;
-                                if (dist[f1] == kUn && dist[f2] == kUn) continue;
-                                const uint16_t nc = std::min<uint16_t>(cdPtr[j], static_cast<uint16_t>(cap));
-                                if (nc > best_cap[j]) {
-                                    if (best_cap[j] == 0u) touched.push_back(j);
-                                    best_cap[j] = nc;
-                                    par[j] = a;
-                                    const int16_t rj = room[j];
-                                    if (rj > 0 && room_area[static_cast<size_t>(rj)] >= room_min_px) {
-                                        found = j;
-                                        lo = nc;
-                                        break;
-                                    }
-                                    buckets[static_cast<size_t>(nc)].push_back(j);
-                                }
-                            }
-                        }
-                        if (found >= 0) break;
-                    }
-                }
-
-                if (found < 0 || lo <= 0 || lo > static_cast<int32_t>(T)) break;
-
-                // Backtrack strictly until we re-enter `room == 0` (NEVER truncate on small intermediate bulges!)
-                std::vector<int32_t> path;
-                for (int32_t j = found; j >= 0 && path.size() < 200000u; j = par[j]) {
-                    path.push_back(j);
-                    if (room[j] == 0) break;
-                }
-                if (path.size() < 2u || room[path.back()] != 0) break;
-
-                // Collect bottleneck candidate pixels along `path` (strictly outside room 0,
+                // Collect bottleneck candidate pixels along `path` (strictly outside source room,
                 // within +1 Chamfer unit of `lo` so diagonal steps are evenly represented).
                 std::vector<size_t> tie;
                 for (size_t q = 0; q < path.size(); ++q) {
                     const int32_t p = path[q];
-                    if (room[p] == 0) continue;
+                    if (is_src_px(p)) continue;
                     if (cdPtr[p] <= static_cast<uint16_t>(std::min<int32_t>(65535, lo + 1))) {
                         tie.push_back(q);
                     }
                 }
                 if (tie.empty()) {
                     for (size_t q = 0; q < path.size(); ++q) {
-                        if (cdPtr[path[q]] <= T) tie.push_back(q);
+                        if (cdPtr[path[q]] <= max_thresh) tie.push_back(q);
                     }
                 }
-                if (tie.empty()) break;
+                if (tie.empty()) return;
 
                 // Subsample long wide-gap bottleneck plateaus to <= 32 evenly spaced candidates (< 0.5 ms even at 400 px!)
                 if (tie.size() > 32u) {
@@ -1641,9 +1554,8 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     }
                 }
                 if (thin_idx.empty()) {
-                    // Block the bottleneck pixel so peeling cannot loop
-                    peel_blocked[path[tie[tie.size() >> 1]]] = 1u;
-                    continue;
+                    peel_blocked[path[tie[tie.size() >> 1]]] |= kBlkPeel;
+                    return;
                 }
                 const size_t pick_k2 = thin_idx[thin_idx.size() >> 1];
                 const size_t bi      = tie[pick_k2];
@@ -1678,39 +1590,46 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 const double bx_l = mid_x + cut.ux * (cut.e1 + 1.5);
                 const double by_l = mid_y + cut.uy * (cut.e1 + 1.5);
 
-                // Always seal this passage in `peel_blocked` so subsequent iterations find OTHER parallel gaps!
-                block_segment_in_peel(ax_l, ay_l, bx_l, by_l, 2.0);
-                peel_blocked[best] = 1u;
-
                 const int32_t mid_xi = std::clamp(static_cast<int32_t>(std::floor(mid_x)), 0, w - 1);
                 const int32_t mid_yi = std::clamp(static_cast<int32_t>(std::floor(mid_y)), 0, h - 1);
                 const int32_t mid_idx = mid_yi * w + mid_xi;
 
+                // User-placed `Open` (Let Through) passage: skip emitting a pin and NEVER set `kBlkPin`
+                // so Phase 4 and downstream hops still explore gaps past the opened passage!
                 if (has_ops && (near_open[best] != 0u || near_open[mid_idx] != 0u)) {
-                    continue;
+                    block_segment_in_peel(ax_l, ay_l, bx_l, by_l, 2.0, kBlkPeel);
+                    peel_blocked[best] |= kBlkPeel;
+                    out_hit_near_open = true;
+                    return;
                 }
 
-                // Enclosed-only guards:
+                // Enclosed-only guards (applied to all Hop-0 enclosed fills AND all downstream non-border transitions):
                 //   1) Never place fake gaps anchored on small floating interior islands (freckles/buttons/specks).
-                //   2) If an extra passage out of an enclosed fill is a long constant-width corridor (not a sharp gap)
-                //      into a non-dominant room, skip it cleanly.
-                if (!any_open_border) {
+                //   2) Reject long constant-width corridors (must flare sharply on both sides when > 10.5px).
+                const bool apply_enclosed_guards = (!any_open_border) || (!is_hop0 && !dst_is_border);
+                if (apply_enclosed_guards) {
                     if (cut_hits_small_interior_island(mid_x, mid_y, cut)) {
-                        continue;
+                        block_segment_in_peel(ax_l, ay_l, bx_l, by_l, 2.0, kBlkPeel);
+                        peel_blocked[best] |= kBlkPeel;
+                        return;
                     }
                     if (cut.len > 10.5) {
-                        const int16_t tr = room[static_cast<size_t>(found)];
-                        const int32_t tr_area = (tr > 0) ? room_area[static_cast<size_t>(tr)] : 0;
-                        if (tr_area < (best_ev.seed_area * 3) / 2 &&
+                        const bool dom_ok = is_hop0 && (dst_room_area >= (src_room_area * 3) / 2);
+                        if (!dom_ok &&
                             !smart_fill_is_sharp_enclosed_gap(is_open.data(), w, h, mid_x, mid_y, cut)) {
-                            continue;
+                            block_segment_in_peel(ax_l, ay_l, bx_l, by_l, 2.0, kBlkPeel);
+                            peel_blocked[best] |= kBlkPeel;
+                            return;
                         }
                     }
                 }
 
+                // Seal this real passage in `peel_blocked` (`kBlkPeel | kBlkPin`) so subsequent iterations find other gaps!
+                block_segment_in_peel(ax_l, ay_l, bx_l, by_l, 2.0, static_cast<uint8_t>(kBlkPeel | kBlkPin));
+                peel_blocked[best] |= static_cast<uint8_t>(kBlkPeel | kBlkPin);
+
                 // Deduplicate ONLY if close, NOT separated by a real ink wall, AND either tightly coincident
-                // (<= 6px) OR aligned with / lying on the previous pin's cut segment (preserves separate
-                // perpendicular gaps around a nearby corner even beside a wide 80px gap!).
+                // (<= 6px) OR aligned with / lying on the previous pin's cut segment.
                 bool dup_near = false;
                 for (const auto& prev : out.leak_pins) {
                     const double px_l = prev.center_x() - static_cast<double>(ox);
@@ -1740,22 +1659,22 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     }
                 }
                 if (dup_near) {
-                    // Widen peel block along this opening so curved/wide mouths cannot leak again
                     if (cut.len <= 16.0) {
                         const auto disc_l = smart_fill_line_cells(
                             mid_x, mid_y, mid_x, mid_y, 0.5 * cut.len + 2.5, 0, 0, w, h
                         );
                         for (const auto& c : disc_l) {
-                            peel_blocked[static_cast<size_t>(c.y) * static_cast<size_t>(w) + static_cast<size_t>(c.x)] = 1u;
+                            peel_blocked[static_cast<size_t>(c.y) * static_cast<size_t>(w) + static_cast<size_t>(c.x)] |=
+                                static_cast<uint8_t>(kBlkPeel | kBlkPin);
                         }
                     } else {
                         block_segment_in_peel(
                             mid_x - cut.ux * (cut.e0 + 4.0), mid_y - cut.uy * (cut.e0 + 4.0),
                             mid_x + cut.ux * (cut.e1 + 4.0), mid_y + cut.uy * (cut.e1 + 4.0),
-                            4.5
+                            4.5, static_cast<uint8_t>(kBlkPeel | kBlkPin)
                         );
                     }
-                    continue;
+                    return;
                 }
 
                 double dx = -cut.uy;
@@ -1783,14 +1702,14 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     pin.has_room_seed = true;
                 }
                 pin.width_px      = std::max(1, static_cast<int32_t>(std::lround(cut.len - 0.5)));
-                pin.bfs_dist   = (dist[mid_idx] != kUn) ? dist[mid_idx] : dist[best];
-                pin.dir_x      = dx;
-                pin.dir_y      = dy;
-                pin.ax         = ax_c;
-                pin.ay         = ay_c;
-                pin.bx         = bx_c;
-                pin.by         = by_c;
-                pin.dam_cells  = smart_fill_line_cells(ax_c, ay_c, bx_c, by_c, 1.35, ox, oy, ox + w, oy + h);
+                pin.bfs_dist      = (dist[mid_idx] != kUn) ? dist[mid_idx] : dist[best];
+                pin.dir_x         = dx;
+                pin.dir_y         = dy;
+                pin.ax            = ax_c;
+                pin.ay            = ay_c;
+                pin.bx            = bx_c;
+                pin.by            = by_c;
+                pin.dam_cells     = smart_fill_line_cells(ax_c, ay_c, bx_c, by_c, 1.35, ox, oy, ox + w, oy + h);
                 if (cut.len <= 14.0) {
                     pin.disc_cells = smart_fill_line_cells(
                         cx_c, cy_c, cx_c, cy_c, 0.5 * cut.len + 2.0, ox, oy, ox + w, oy + h
@@ -1806,7 +1725,790 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     );
                 }
                 out.leak_pins.push_back(std::move(pin));
+                out_emitted_pin = true;
+            };
+
+            // Local O(room_area) collector for any room `rid` using its recorded `room_seed_px[rid]`
+            std::vector<int32_t> cur_pixels;
+            std::vector<int32_t> cur_frontier;
+            std::vector<uint8_t> gather_mark;
+            auto gather_room_pixels_and_frontier = [&](int16_t rid) {
+                cur_pixels.clear();
+                cur_frontier.clear();
+                if (rid < 0 || static_cast<size_t>(rid) >= room_seed_px.size()) return;
+                const int32_t sp_idx = room_seed_px[static_cast<size_t>(rid)];
+                if (sp_idx < 0 || room[static_cast<size_t>(sp_idx)] != rid) return;
+                cur_pixels.reserve(static_cast<size_t>(std::max(64, room_area[static_cast<size_t>(rid)])));
+                const int32_t rx0 = std::clamp(room_bx0[static_cast<size_t>(rid)], 0, w);
+                const int32_t ry0 = std::clamp(room_by0[static_cast<size_t>(rid)], 0, h);
+                const int32_t rx1 = std::clamp(room_bx1[static_cast<size_t>(rid)], rx0, w);
+                const int32_t ry1 = std::clamp(room_by1[static_cast<size_t>(rid)], ry0, h);
+                const int32_t bw  = rx1 - rx0;
+                const int32_t bh  = ry1 - ry0;
+                if (bw <= 0 || bh <= 0) return;
+                gather_mark.assign(static_cast<size_t>(bw) * static_cast<size_t>(bh), 0u);
+                const int32_t sx = sp_idx % w;
+                const int32_t sy = sp_idx / w;
+                span_stack.clear();
+                span_stack.push_back(SpanItem{ sy, sx, sx, -1, 0, -1 });
+                while (!span_stack.empty()) {
+                    const SpanItem sp = span_stack.back();
+                    span_stack.pop_back();
+                    if (sp.y < ry0 || sp.y >= ry1) continue;
+                    const size_t ro  = static_cast<size_t>(sp.y) * static_cast<size_t>(w);
+                    const size_t mro = static_cast<size_t>(sp.y - ry0) * static_cast<size_t>(bw);
+                    const int16_t* rRow = room.data() + ro;
+                    uint8_t* mRow = gather_mark.data() + mro;
+                    int32_t x = std::max(rx0, sp.x0);
+                    const int32_t xe = std::min(rx1 - 1, sp.x1);
+                    while (x <= xe) {
+                        if (rRow[x] != rid || mRow[x - rx0] != 0u) { ++x; continue; }
+                        int32_t lx = x;
+                        while (lx > rx0 && rRow[lx - 1] == rid && mRow[lx - 1 - rx0] == 0u) --lx;
+                        int32_t rx = x;
+                        while (rx + 1 < rx1 && rRow[rx + 1] == rid && mRow[rx + 1 - rx0] == 0u) ++rx;
+                        for (int32_t cx = lx; cx <= rx; ++cx) {
+                            mRow[cx - rx0] = 1u;
+                            const size_t p = ro + static_cast<size_t>(cx);
+                            const int32_t pi = static_cast<int32_t>(p);
+                            cur_pixels.push_back(pi);
+                            if ((cx > 0 && room[p - 1] != rid) || (cx + 1 < w && room[p + 1] != rid) ||
+                                (sp.y > 0 && room[p - static_cast<size_t>(w)] != rid) ||
+                                (sp.y + 1 < h && room[p + static_cast<size_t>(w)] != rid)) {
+                                cur_frontier.push_back(pi);
+                            }
+                        }
+                        auto pushR = [&](int32_t ny) {
+                            if (ny < ry0 || ny >= ry1) return;
+                            if (ny != sp.py || sp.prx < sp.plx) {
+                                span_stack.push_back(SpanItem{ ny, lx, rx, sp.y, lx, rx });
+                            } else {
+                                if (lx < sp.plx) span_stack.push_back(SpanItem{ ny, lx, std::min(rx, sp.plx - 1), sp.y, lx, rx });
+                                if (rx > sp.prx) span_stack.push_back(SpanItem{ ny, std::max(lx, sp.prx + 1), rx, sp.y, lx, rx });
+                            }
+                        };
+                        pushR(sp.y - 1);
+                        pushR(sp.y + 1);
+                        x = rx + 1;
+                    }
+                }
+            };
+
+            // Generic bounded steepest-ascent + plateau escape respecting an arbitrary `allowed_fn(p)`
+            auto climb_with_predicate = [&](int32_t start_p, uint16_t thresh, auto&& allowed_fn) -> int32_t {
+                if (start_p < 0 || !allowed_fn(start_p)) return -1;
+                int32_t cur = start_p;
+                for (int outer = 0; outer < 64; ++outer) {
+                    for (int step = 0; step < 512; ++step) {
+                        if (cdPtr[cur] > thresh) return cur;
+                        const int32_t cx = cur % w;
+                        const int32_t cy = cur / w;
+                        int32_t best_p = -1;
+                        uint16_t best_v = cdPtr[cur];
+                        for (int32_t dy = -1; dy <= 1; ++dy) {
+                            const int32_t ny = cy + dy;
+                            if (ny < 0 || ny >= h) continue;
+                            const int32_t nro = ny * w;
+                            for (int32_t dx = -1; dx <= 1; ++dx) {
+                                if (dx == 0 && dy == 0) continue;
+                                const int32_t nx = cx + dx;
+                                if (nx < 0 || nx >= w) continue;
+                                const int32_t np = nro + nx;
+                                if (cdPtr[np] > best_v && allowed_fn(np)) {
+                                    best_v = cdPtr[np];
+                                    best_p = np;
+                                }
+                            }
+                        }
+                        if (best_p < 0) break;
+                        cur = best_p;
+                    }
+                    if (cdPtr[cur] > thresh) return cur;
+
+                    const uint16_t cur_v = cdPtr[cur];
+                    if (cur_v == 0u) return -1;
+                    if (climb_mark.empty()) climb_mark.assign(n, 0u);
+                    int32_t higher_p = -1;
+                    for (int pass = 0; pass < 2 && higher_p < 0; ++pass) {
+                        if (pass == 1 && cur_v < 4u) break;
+                        const uint16_t floor_v = (pass == 0) ? cur_v : static_cast<uint16_t>(cur_v - 1u);
+                        if (++climb_gen == 0u) {
+                            std::fill(climb_mark.begin(), climb_mark.end(), 0u);
+                            climb_gen = 1u;
+                        }
+                        climb_q.clear();
+                        climb_q.push_back(cur);
+                        climb_mark[static_cast<size_t>(cur)] = climb_gen;
+                        size_t qh = 0u;
+                        constexpr size_t kMaxLocalPlateau = 16384u;
+                        while (qh < climb_q.size() && climb_q.size() < kMaxLocalPlateau && higher_p < 0) {
+                            const int32_t p = climb_q[qh++];
+                            const int32_t px = p % w;
+                            const int32_t py = p / w;
+                            for (int32_t dy = -1; dy <= 1 && higher_p < 0; ++dy) {
+                                const int32_t ny = py + dy;
+                                if (ny < 0 || ny >= h) continue;
+                                const int32_t nro = ny * w;
+                                for (int32_t dx = -1; dx <= 1; ++dx) {
+                                    if (dx == 0 && dy == 0) continue;
+                                    const int32_t nx = px + dx;
+                                    if (nx < 0 || nx >= w) continue;
+                                    const int32_t np = nro + nx;
+                                    if (!allowed_fn(np)) continue;
+                                    const uint16_t nv = cdPtr[np];
+                                    if (nv > cur_v) {
+                                        higher_p = np;
+                                        break;
+                                    }
+                                    if (nv >= floor_v && climb_mark[static_cast<size_t>(np)] != climb_gen) {
+                                        climb_mark[static_cast<size_t>(np)] = climb_gen;
+                                        climb_q.push_back(np);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (higher_p < 0) break;
+                    cur = higher_p;
+                }
+                return (cdPtr[cur] > thresh) ? cur : -1;
+            };
+
+            // Multi-hop BFS state over non-border rooms at `T` + deferred probes for border-merged rooms
+            constexpr size_t  kMaxLeakPins       = 48u;
+            constexpr int32_t kMaxPeelIters      = 96;
+            constexpr int32_t kMaxDownstreamHops = 3;
+            constexpr size_t  kMaxBorderProbes   = 8u;
+            constexpr size_t  kMaxSubSplits      = 8u;
+
+            struct HopRoomItem {
+                int16_t  room_id = -1;
+                int32_t  hop     = 0;
+                int32_t  entry_p = -1;
+            };
+            struct BorderProbeItem {
+                int32_t  p_far      = -1;
+                int32_t  hop        = 1;
+                uint16_t min_thresh = 8u;
+            };
+
+            std::vector<uint8_t> room_visited(room_area.size(), 0u);
+            std::vector<HopRoomItem> hop_q;
+            std::vector<BorderProbeItem> border_probes;
+            hop_q.push_back(HopRoomItem{ 0, 0, best_ev.seed_core_p });
+            room_visited[0] = 1u;
+            size_t sub_splits_done = 0u;
+
+            for (size_t hqi = 0; hqi < hop_q.size() && out.leak_pins.size() < kMaxLeakPins; ++hqi) {
+                const HopRoomItem cur_item = hop_q[hqi];
+                const int16_t cur_rid  = cur_item.room_id;
+                const int32_t cur_hop  = cur_item.hop;
+                const bool    is_hop0  = (cur_hop == 0);
+                const int32_t cur_area = room_area[static_cast<size_t>(cur_rid)];
+                gather_room_pixels_and_frontier(cur_rid);
+                if (cur_pixels.empty() || cur_frontier.empty()) continue;
+
+                const int32_t iter_cap = is_hop0 ? kMaxPeelIters : 24;
+                for (int32_t iter = 0; iter < iter_cap && out.leak_pins.size() < kMaxLeakPins; ++iter) {
+                    for (int32_t t : touched) {
+                        best_cap[t] = 0u;
+                        par[t] = -1;
+                    }
+                    touched.clear();
+                    for (auto& b : buckets) b.clear();
+
+                    for (int32_t p : cur_pixels) {
+                        best_cap[p] = cap16;
+                        touched.push_back(p);
+                    }
+                    for (int32_t p : cur_frontier) {
+                        buckets[static_cast<size_t>(max_bkt)].push_back(p);
+                    }
+
+                    int32_t found = -1;
+                    int32_t lo = 0;
+                    auto is_target_room = [&](int16_t rj) noexcept -> bool {
+                        if (rj < 0 || rj == cur_rid) return false;
+                        const int32_t req = (rj == 0) ? active_min_seed : room_min_px;
+                        return room_area[static_cast<size_t>(rj)] >= req;
+                    };
+
+                    for (int32_t cap = max_bkt; cap >= 1 && found < 0; --cap) {
+                        auto& b = buckets[static_cast<size_t>(cap)];
+                        size_t head = 0;
+                        while (head < b.size()) {
+                            const int32_t a = b[head++];
+                            if (best_cap[a] != static_cast<uint16_t>(cap)) continue;
+                            const int16_t ra = room[a];
+                            if (is_target_room(ra)) {
+                                found = a;
+                                lo = cap;
+                                break;
+                            }
+                            const int32_t x = a % w;
+                            const int32_t y = a / w;
+                            const int32_t nbs[4] = {
+                                (x > 0)     ? (a - 1) : -1,
+                                (x < w - 1) ? (a + 1) : -1,
+                                (y > 0)     ? (a - w) : -1,
+                                (y < h - 1) ? (a + w) : -1
+                            };
+                            for (int32_t j : nbs) {
+                                if (j < 0 || cdPtr[j] == 0u || (peel_blocked[j] & kBlkPeel) != 0u) continue;
+                                const uint16_t cj = cdPtr[j];
+                                const uint16_t nc = (cj < static_cast<uint16_t>(cap)) ? cj : static_cast<uint16_t>(cap);
+                                if (nc > best_cap[j]) {
+                                    if (best_cap[j] == 0u) touched.push_back(j);
+                                    best_cap[j] = nc;
+                                    par[j] = a;
+                                    if (is_target_room(room[j])) {
+                                        found = j;
+                                        lo = nc;
+                                        break;
+                                    }
+                                    buckets[static_cast<size_t>(nc)].push_back(j);
+                                }
+                            }
+                            if (found < 0 && has_h8 && cdPtr[a] <= 3u) {
+                                static constexpr int32_t kDiag[4][2] = { {-1,-1}, {1,-1}, {-1,1}, {1,1} };
+                                for (const auto& d : kDiag) {
+                                    const int32_t nx = x + d[0];
+                                    const int32_t ny = y + d[1];
+                                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                                    const int32_t j = ny * w + nx;
+                                    if (cdPtr[j] == 0u || (peel_blocked[j] & kBlkPeel) != 0u) continue;
+                                    const int32_t f1 = y * w + nx;
+                                    const int32_t f2 = ny * w + x;
+                                    if (cdPtr[f1] != 0u || cdPtr[f2] != 0u ||
+                                        (peel_blocked[f1] & kBlkPeel) != 0u || (peel_blocked[f2] & kBlkPeel) != 0u) continue;
+                                    const uint8_t h1 = h8Ptr[f1];
+                                    const uint8_t h2 = h8Ptr[f2];
+                                    if (std::min(h1, h2) > 128u) continue;
+                                    if (dist[f1] == kUn && dist[f2] == kUn) continue;
+                                    const uint16_t nc = std::min<uint16_t>(cdPtr[j], static_cast<uint16_t>(cap));
+                                    if (nc > best_cap[j]) {
+                                        if (best_cap[j] == 0u) touched.push_back(j);
+                                        best_cap[j] = nc;
+                                        par[j] = a;
+                                        if (is_target_room(room[j])) {
+                                            found = j;
+                                            lo = nc;
+                                            break;
+                                        }
+                                        buckets[static_cast<size_t>(nc)].push_back(j);
+                                    }
+                                }
+                            }
+                            if (found >= 0) break;
+                        }
+                    }
+
+                    if (found < 0 || lo <= 0 || lo > static_cast<int32_t>(T)) break;
+
+                    // Backtrack strictly until we re-enter `cur_rid`
+                    std::vector<int32_t> path;
+                    for (int32_t j = found; j >= 0 && path.size() < 200000u; j = par[j]) {
+                        path.push_back(j);
+                        if (room[j] == cur_rid) break;
+                    }
+                    if (path.size() < 2u || room[path.back()] != cur_rid) break;
+
+                    const int16_t dst_rid    = room[static_cast<size_t>(found)];
+                    const int32_t dst_area   = (dst_rid >= 0) ? room_area[static_cast<size_t>(dst_rid)] : 0;
+                    const bool    dst_border = (dst_rid >= 0) && (room_border[static_cast<size_t>(dst_rid)] != 0u);
+                    bool hit_near_open = false;
+                    bool emitted_pin   = false;
+                    emit_pin_from_path(
+                        path, lo, T, cur_area, dst_area, dst_border, is_hop0,
+                        [&](int32_t p) noexcept { return room[static_cast<size_t>(p)] == cur_rid; },
+                        hit_near_open, emitted_pin
+                    );
+
+                    // Queue downstream chambers past this gap (or user `Open` passage) up to kMaxDownstreamHops!
+                    if ((emitted_pin || hit_near_open) && cur_hop < kMaxDownstreamHops && dst_rid > 0) {
+                        if (!dst_border) {
+                            if (room_visited[static_cast<size_t>(dst_rid)] == 0u) {
+                                room_visited[static_cast<size_t>(dst_rid)] = 1u;
+                                hop_q.push_back(HopRoomItem{ dst_rid, cur_hop + 1, found });
+                            }
+                        } else if (r_core == 0 && border_probes.size() < kMaxBorderProbes) {
+                            border_probes.push_back(BorderProbeItem{
+                                found, cur_hop + 1, static_cast<uint16_t>(T + 1u)
+                            });
+                        }
+                    }
+                }
+
+                // Case D2a: Non-border downstream room `cur_rid > 0` may itself contain two sub-chambers
+                // separated by a WIDER sharp enclosed gap `T_sub > T` (e.g., 18px initial gap -> 24px next gap).
+                // Runs strictly inside `cur_rid`'s tight bounding box (< 0.2 ms) with sharp-gap verification!
+                if (!is_hop0 && r_core == 0 && cur_hop <= kMaxDownstreamHops &&
+                    room_border[static_cast<size_t>(cur_rid)] == 0u &&
+                    cur_area >= room_min_px * 2 &&
+                    sub_splits_done < kMaxSubSplits &&
+                    out.leak_pins.size() < kMaxLeakPins) {
+                    const int32_t rx0 = std::clamp(room_bx0[static_cast<size_t>(cur_rid)], 0, w);
+                    const int32_t ry0 = std::clamp(room_by0[static_cast<size_t>(cur_rid)], 0, h);
+                    const int32_t rx1 = std::clamp(room_bx1[static_cast<size_t>(cur_rid)], rx0, w);
+                    const int32_t ry1 = std::clamp(room_by1[static_cast<size_t>(cur_rid)], ry0, h);
+                    const int32_t bw  = rx1 - rx0;
+                    const int32_t bh  = ry1 - ry0;
+                    if (bw > 0 && bh > 0 && static_cast<uint64_t>(bw) * static_cast<uint64_t>(bh) <= 2097152ULL) {
+                        std::vector<int16_t> sub_rm(static_cast<size_t>(bw) * static_cast<size_t>(bh), int16_t{-1});
+                        std::vector<int32_t> sub_area;
+                        std::vector<int32_t> sub_seed_px;
+                        auto in_cur_rid = [&](int32_t p) noexcept -> bool {
+                            return room[static_cast<size_t>(p)] == cur_rid &&
+                                   (peel_blocked[static_cast<size_t>(p)] & kBlkPeel) == 0u;
+                        };
+                        const int32_t start_p = (cur_item.entry_p >= 0 && in_cur_rid(cur_item.entry_p))
+                            ? cur_item.entry_p : room_seed_px[static_cast<size_t>(cur_rid)];
+
+                        for (uint16_t T_sub : ladder) {
+                            if (T_sub <= T) continue;
+                            const int32_t sc = climb_with_predicate(start_p, T_sub, in_cur_rid);
+                            if (sc < 0) break;
+
+                            std::fill(sub_rm.begin(), sub_rm.end(), int16_t{-1});
+                            sub_area.clear();
+                            sub_seed_px.clear();
+
+                            auto flood_sub = [&](int32_t sx, int32_t sy) -> int16_t {
+                                if (sub_area.size() >= 1024u) return int16_t{-1};
+                                const int16_t sid = static_cast<int16_t>(sub_area.size());
+                                int32_t area = 0;
+                                span_stack.clear();
+                                span_stack.push_back(SpanItem{ sy, sx, sx, -1, 0, -1 });
+                                while (!span_stack.empty()) {
+                                    const SpanItem sp = span_stack.back();
+                                    span_stack.pop_back();
+                                    if (sp.y < ry0 || sp.y >= ry1) continue;
+                                    const size_t ro  = static_cast<size_t>(sp.y) * static_cast<size_t>(w);
+                                    const size_t sro = static_cast<size_t>(sp.y - ry0) * static_cast<size_t>(bw);
+                                    int32_t x = std::max(rx0, sp.x0);
+                                    const int32_t xe = std::min(rx1 - 1, sp.x1);
+                                    while (x <= xe) {
+                                        const size_t p = ro + static_cast<size_t>(x);
+                                        if (room[p] != cur_rid || cdPtr[p] <= T_sub ||
+                                            (peel_blocked[p] & kBlkPeel) != 0u ||
+                                            sub_rm[sro + static_cast<size_t>(x - rx0)] >= 0) {
+                                            ++x; continue;
+                                        }
+                                        int32_t lx = x;
+                                        while (lx > rx0) {
+                                            const size_t lp = ro + static_cast<size_t>(lx - 1);
+                                            if (room[lp] != cur_rid || cdPtr[lp] <= T_sub ||
+                                                (peel_blocked[lp] & kBlkPeel) != 0u ||
+                                                sub_rm[sro + static_cast<size_t>(lx - 1 - rx0)] >= 0) break;
+                                            --lx;
+                                        }
+                                        int32_t rx = x;
+                                        while (rx + 1 < rx1) {
+                                            const size_t rp = ro + static_cast<size_t>(rx + 1);
+                                            if (room[rp] != cur_rid || cdPtr[rp] <= T_sub ||
+                                                (peel_blocked[rp] & kBlkPeel) != 0u ||
+                                                sub_rm[sro + static_cast<size_t>(rx + 1 - rx0)] >= 0) break;
+                                            ++rx;
+                                        }
+                                        for (int32_t cx = lx; cx <= rx; ++cx) {
+                                            sub_rm[sro + static_cast<size_t>(cx - rx0)] = sid;
+                                        }
+                                        area += (rx - lx + 1);
+                                        auto pushR = [&](int32_t ny) {
+                                            if (ny < ry0 || ny >= ry1) return;
+                                            if (ny != sp.py || sp.prx < sp.plx) {
+                                                span_stack.push_back(SpanItem{ ny, lx, rx, sp.y, lx, rx });
+                                            } else {
+                                                if (lx < sp.plx) span_stack.push_back(SpanItem{ ny, lx, std::min(rx, sp.plx - 1), sp.y, lx, rx });
+                                                if (rx > sp.prx) span_stack.push_back(SpanItem{ ny, std::max(lx, sp.prx + 1), rx, sp.y, lx, rx });
+                                            }
+                                        };
+                                        pushR(sp.y - 1);
+                                        pushR(sp.y + 1);
+                                        x = rx + 1;
+                                    }
+                                }
+                                sub_area.push_back(area);
+                                sub_seed_px.push_back(sy * w + sx);
+                                return sid;
+                            };
+
+                            const int16_t s0 = flood_sub(sc % w, sc / w);
+                            if (s0 != 0 || sub_area[0] < room_min_px) break;
+
+                            int32_t sub_other_qual = 0;
+                            for (int32_t yy = ry0; yy < ry1; ++yy) {
+                                const size_t ro  = static_cast<size_t>(yy) * static_cast<size_t>(w);
+                                const size_t sro = static_cast<size_t>(yy - ry0) * static_cast<size_t>(bw);
+                                for (int32_t xx = rx0; xx < rx1; ++xx) {
+                                    const size_t p = ro + static_cast<size_t>(xx);
+                                    if (room[p] == cur_rid && cdPtr[p] > T_sub &&
+                                        (peel_blocked[p] & kBlkPeel) == 0u &&
+                                        sub_rm[sro + static_cast<size_t>(xx - rx0)] < 0) {
+                                        const int16_t id = flood_sub(xx, yy);
+                                        if (id > 0 && sub_area[static_cast<size_t>(id)] >= room_min_px) {
+                                            ++sub_other_qual;
+                                        }
+                                    }
+                                }
+                            }
+                            if (sub_other_qual <= 0) continue;
+
+                            auto get_sub_rm = [&](int32_t p) noexcept -> int16_t {
+                                const int32_t px = p % w;
+                                const int32_t py = p / w;
+                                if (px < rx0 || px >= rx1 || py < ry0 || py >= ry1) return int16_t{-1};
+                                return sub_rm[static_cast<size_t>(py - ry0) * static_cast<size_t>(bw) + static_cast<size_t>(px - rx0)];
+                            };
+
+                            std::vector<uint8_t> sub_vis(sub_area.size(), 0u);
+                            std::vector<int16_t> sub_q;
+                            sub_q.push_back(0);
+                            sub_vis[0] = 1u;
+                            bool emitted_any_sub = false;
+
+                            for (size_t sqi = 0; sqi < sub_q.size() && out.leak_pins.size() < kMaxLeakPins; ++sqi) {
+                                const int16_t csub = sub_q[sqi];
+                                std::vector<int32_t> spx;
+                                std::vector<int32_t> sfr;
+                                spx.reserve(static_cast<size_t>(sub_area[static_cast<size_t>(csub)]));
+                                for (int32_t yy = ry0; yy < ry1; ++yy) {
+                                    const size_t sro = static_cast<size_t>(yy - ry0) * static_cast<size_t>(bw);
+                                    const int32_t ro = yy * w;
+                                    for (int32_t xx = rx0; xx < rx1; ++xx) {
+                                        if (sub_rm[sro + static_cast<size_t>(xx - rx0)] != csub) continue;
+                                        const int32_t pi = ro + xx;
+                                        spx.push_back(pi);
+                                        const bool edge =
+                                            (xx == rx0 || sub_rm[sro + static_cast<size_t>(xx - 1 - rx0)] != csub) ||
+                                            (xx + 1 == rx1 || sub_rm[sro + static_cast<size_t>(xx + 1 - rx0)] != csub) ||
+                                            (yy == ry0 || sub_rm[sro - static_cast<size_t>(bw) + static_cast<size_t>(xx - rx0)] != csub) ||
+                                            (yy + 1 == ry1 || sub_rm[sro + static_cast<size_t>(bw) + static_cast<size_t>(xx - rx0)] != csub);
+                                        if (edge) sfr.push_back(pi);
+                                    }
+                                }
+                                if (spx.empty() || sfr.empty()) continue;
+
+                                for (int32_t siter = 0; siter < 12 && out.leak_pins.size() < kMaxLeakPins; ++siter) {
+                                    for (int32_t t : touched) {
+                                        best_cap[t] = 0u;
+                                        par[t] = -1;
+                                    }
+                                    touched.clear();
+                                    for (auto& b : buckets) b.clear();
+                                    for (int32_t p : spx) {
+                                        best_cap[p] = cap16;
+                                        touched.push_back(p);
+                                    }
+                                    for (int32_t p : sfr) {
+                                        buckets[static_cast<size_t>(max_bkt)].push_back(p);
+                                    }
+                                    int32_t sfound = -1;
+                                    int32_t slo = 0;
+                                    for (int32_t cap = max_bkt; cap >= 1 && sfound < 0; --cap) {
+                                        auto& b = buckets[static_cast<size_t>(cap)];
+                                        size_t head = 0;
+                                        while (head < b.size()) {
+                                            const int32_t a = b[head++];
+                                            if (best_cap[a] != static_cast<uint16_t>(cap)) continue;
+                                            const int16_t sa = get_sub_rm(a);
+                                            if (sa >= 0 && sa != csub && sub_area[static_cast<size_t>(sa)] >= room_min_px) {
+                                                sfound = a;
+                                                slo = cap;
+                                                break;
+                                            }
+                                            const int32_t x = a % w;
+                                            const int32_t y = a / w;
+                                            const int32_t nbs[4] = {
+                                                (x > rx0)     ? (a - 1) : -1,
+                                                (x + 1 < rx1) ? (a + 1) : -1,
+                                                (y > ry0)     ? (a - w) : -1,
+                                                (y + 1 < ry1) ? (a + w) : -1
+                                            };
+                                            for (int32_t j : nbs) {
+                                                if (j < 0 || room[static_cast<size_t>(j)] != cur_rid ||
+                                                    cdPtr[j] == 0u || (peel_blocked[j] & kBlkPeel) != 0u) continue;
+                                                const uint16_t nc = std::min<uint16_t>(cdPtr[j], static_cast<uint16_t>(cap));
+                                                if (nc > best_cap[j]) {
+                                                    if (best_cap[j] == 0u) touched.push_back(j);
+                                                    best_cap[j] = nc;
+                                                    par[j] = a;
+                                                    const int16_t sj = get_sub_rm(j);
+                                                    if (sj >= 0 && sj != csub && sub_area[static_cast<size_t>(sj)] >= room_min_px) {
+                                                        sfound = j;
+                                                        slo = nc;
+                                                        break;
+                                                    }
+                                                    buckets[static_cast<size_t>(nc)].push_back(j);
+                                                }
+                                            }
+                                            if (sfound >= 0) break;
+                                        }
+                                    }
+                                    if (sfound < 0 || slo <= 0 || slo > static_cast<int32_t>(T_sub)) break;
+
+                                    std::vector<int32_t> spath;
+                                    for (int32_t j = sfound; j >= 0 && spath.size() < 200000u; j = par[j]) {
+                                        spath.push_back(j);
+                                        if (get_sub_rm(j) == csub) break;
+                                    }
+                                    if (spath.size() < 2u || get_sub_rm(spath.back()) != csub) break;
+
+                                    const int16_t dsub = get_sub_rm(sfound);
+                                    const int32_t dsub_area = (dsub >= 0) ? sub_area[static_cast<size_t>(dsub)] : 0;
+                                    bool hit_no = false, em_pin = false;
+                                    emit_pin_from_path(
+                                        spath, slo, T_sub, sub_area[static_cast<size_t>(csub)],
+                                        dsub_area, false, false,
+                                        [&](int32_t p) noexcept { return get_sub_rm(p) == csub; },
+                                        hit_no, em_pin
+                                    );
+                                    if (em_pin) emitted_any_sub = true;
+                                    if ((em_pin || hit_no) && dsub >= 0 && sub_vis[static_cast<size_t>(dsub)] == 0u &&
+                                        sub_q.size() < 8u) {
+                                        sub_vis[static_cast<size_t>(dsub)] = 1u;
+                                        sub_q.push_back(dsub);
+                                    }
+                                }
+                            }
+                            if (emitted_any_sub) {
+                                ++sub_splits_done;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
+
+            // Case D2b: Border-merged intermediate chambers (`border_probes`).
+            // Handles e.g. Room A --12px--> Room B --48px--> Exterior where Room B was merged with the exterior
+            // at T=12 because G2 > T! Strictly requires a detached non-border chamber (!touched_border) right next
+            // to `bp.p_far` -> GUARANTEED zero false positives on open exterior or unrelated boxes (Test 7c)!
+            if (r_core == 0 && !border_probes.empty() && out.leak_pins.size() < kMaxLeakPins) {
+                std::vector<uint32_t> sub_mark(n, 0u);
+                std::vector<uint8_t>  sub_done(n, 0u);
+                uint32_t sub_gen = 0u;
+                std::vector<int32_t> sub_px;
+                std::vector<int32_t> sub_fr;
+                std::vector<int32_t> loc_q;
+                std::vector<int32_t> loc_dist;
+
+                auto is_probe_allowed = [&](int32_t p) noexcept -> bool {
+                    if (cdPtr[p] == 0u || (peel_blocked[p] & kBlkPeel) != 0u || sub_done[static_cast<size_t>(p)] != 0u) {
+                        return false;
+                    }
+                    const int16_t rp = room[static_cast<size_t>(p)];
+                    return !(rp >= 0 && room_visited[static_cast<size_t>(rp)] != 0u);
+                };
+
+                for (size_t bpi = 0; bpi < border_probes.size() && out.leak_pins.size() < kMaxLeakPins; ++bpi) {
+                    const BorderProbeItem bp = border_probes[bpi];
+                    if (bp.p_far < 0 || !is_probe_allowed(bp.p_far)) continue;
+
+                    for (uint16_t T_sub : ladder) {
+                        if (T_sub < bp.min_thresh) continue;
+                        const int32_t core_p = climb_with_predicate(bp.p_far, T_sub, is_probe_allowed);
+                        if (core_p < 0) break;
+
+                        if (++sub_gen == 0u) {
+                            std::fill(sub_mark.begin(), sub_mark.end(), 0u);
+                            sub_gen = 1u;
+                        }
+                        sub_px.clear();
+                        bool touched_border = false;
+                        span_stack.clear();
+                        span_stack.push_back(SpanItem{ core_p / w, core_p % w, core_p % w, -1, 0, -1 });
+                        while (!span_stack.empty() && !touched_border) {
+                            const SpanItem sp = span_stack.back();
+                            span_stack.pop_back();
+                            if (sp.y == 0 || sp.y == h - 1) { touched_border = true; break; }
+                            const size_t ro = static_cast<size_t>(sp.y) * static_cast<size_t>(w);
+                            int32_t x = sp.x0;
+                            while (x <= sp.x1) {
+                                const int32_t pi = static_cast<int32_t>(ro) + x;
+                                if (cdPtr[pi] <= T_sub || sub_mark[static_cast<size_t>(pi)] == sub_gen || !is_probe_allowed(pi)) {
+                                    ++x; continue;
+                                }
+                                int32_t lx = x;
+                                while (lx > 0) {
+                                    const int32_t lpi = static_cast<int32_t>(ro) + (lx - 1);
+                                    if (cdPtr[lpi] <= T_sub || sub_mark[static_cast<size_t>(lpi)] == sub_gen || !is_probe_allowed(lpi)) break;
+                                    --lx;
+                                }
+                                int32_t rx = x;
+                                while (rx + 1 < w) {
+                                    const int32_t rpi = static_cast<int32_t>(ro) + (rx + 1);
+                                    if (cdPtr[rpi] <= T_sub || sub_mark[static_cast<size_t>(rpi)] == sub_gen || !is_probe_allowed(rpi)) break;
+                                    ++rx;
+                                }
+                                if (lx == 0 || rx == w - 1) { touched_border = true; break; }
+                                for (int32_t cx = lx; cx <= rx; ++cx) {
+                                    const size_t cp = ro + static_cast<size_t>(cx);
+                                    sub_mark[cp] = sub_gen;
+                                    sub_px.push_back(static_cast<int32_t>(cp));
+                                }
+                                if (static_cast<uint64_t>(sub_px.size()) * 2ULL >= open_cnt) {
+                                    touched_border = true;
+                                    break;
+                                }
+                                auto pushR = [&](int32_t ny) {
+                                    if (ny < 0 || ny >= h) return;
+                                    if (ny != sp.py || sp.prx < sp.plx) {
+                                        span_stack.push_back(SpanItem{ ny, lx, rx, sp.y, lx, rx });
+                                    } else {
+                                        if (lx < sp.plx) span_stack.push_back(SpanItem{ ny, lx, std::min(rx, sp.plx - 1), sp.y, lx, rx });
+                                        if (rx > sp.prx) span_stack.push_back(SpanItem{ ny, std::max(lx, sp.prx + 1), rx, sp.y, lx, rx });
+                                    }
+                                };
+                                pushR(sp.y - 1);
+                                pushR(sp.y + 1);
+                                x = rx + 1;
+                            }
+                        }
+                        if (touched_border) continue;
+                        if (static_cast<int32_t>(sub_px.size()) < room_min_px) break;
+
+                        // Strict locality check: `bp.p_far` must reach `sub_px` via a short open path
+                        // within `T_sub + 24` steps without crossing walls, peel blocks, or canvas borders!
+                        bool local_ok = (sub_mark[static_cast<size_t>(bp.p_far)] == sub_gen);
+                        if (!local_ok) {
+                            if (climb_mark.empty()) climb_mark.assign(n, 0u);
+                            if (++climb_gen == 0u) {
+                                std::fill(climb_mark.begin(), climb_mark.end(), 0u);
+                                climb_gen = 1u;
+                            }
+                            loc_q.clear();
+                            loc_dist.clear();
+                            loc_q.push_back(bp.p_far);
+                            loc_dist.push_back(0);
+                            climb_mark[static_cast<size_t>(bp.p_far)] = climb_gen;
+                            const int32_t max_steps = static_cast<int32_t>(T_sub) + 24;
+                            size_t qh = 0u;
+                            while (qh < loc_q.size() && loc_q.size() < 16384u && !local_ok) {
+                                const int32_t p = loc_q[qh];
+                                const int32_t d = loc_dist[qh++];
+                                if (d >= max_steps) continue;
+                                const int32_t px = p % w;
+                                const int32_t py = p / w;
+                                if (px == 0 || px == w - 1 || py == 0 || py == h - 1) continue;
+                                const int32_t nbs[4] = { p - 1, p + 1, p - w, p + w };
+                                for (int32_t nb : nbs) {
+                                    if (sub_mark[static_cast<size_t>(nb)] == sub_gen) {
+                                        local_ok = true;
+                                        break;
+                                    }
+                                    if (climb_mark[static_cast<size_t>(nb)] != climb_gen && is_probe_allowed(nb)) {
+                                        climb_mark[static_cast<size_t>(nb)] = climb_gen;
+                                        loc_q.push_back(nb);
+                                        loc_dist.push_back(d + 1);
+                                    }
+                                }
+                            }
+                        }
+                        if (!local_ok) continue;
+
+                        // Build frontier of this detached intermediate chamber and peel all gaps exiting it!
+                        sub_fr.clear();
+                        for (int32_t pi : sub_px) {
+                            const int32_t px = pi % w;
+                            const int32_t py = pi / w;
+                            if ((px > 0 && sub_mark[static_cast<size_t>(pi - 1)] != sub_gen) ||
+                                (px + 1 < w && sub_mark[static_cast<size_t>(pi + 1)] != sub_gen) ||
+                                (py > 0 && sub_mark[static_cast<size_t>(pi - w)] != sub_gen) ||
+                                (py + 1 < h && sub_mark[static_cast<size_t>(pi + w)] != sub_gen)) {
+                                sub_fr.push_back(pi);
+                            }
+                        }
+
+                        for (int32_t piter = 0; piter < 16 && out.leak_pins.size() < kMaxLeakPins; ++piter) {
+                            for (int32_t t : touched) {
+                                best_cap[t] = 0u;
+                                par[t] = -1;
+                            }
+                            touched.clear();
+                            for (auto& b : buckets) b.clear();
+                            for (int32_t p : sub_px) {
+                                best_cap[p] = cap16;
+                                touched.push_back(p);
+                            }
+                            for (int32_t p : sub_fr) {
+                                buckets[static_cast<size_t>(max_bkt)].push_back(p);
+                            }
+
+                            int32_t pfound = -1;
+                            int32_t plo = 0;
+                            auto is_sub_target = [&](int32_t j) noexcept -> bool {
+                                return sub_mark[static_cast<size_t>(j)] != sub_gen &&
+                                       cdPtr[j] > T_sub && is_probe_allowed(j);
+                            };
+
+                            for (int32_t cap = max_bkt; cap >= 1 && pfound < 0; --cap) {
+                                auto& b = buckets[static_cast<size_t>(cap)];
+                                size_t head = 0;
+                                while (head < b.size()) {
+                                    const int32_t a = b[head++];
+                                    if (best_cap[a] != static_cast<uint16_t>(cap)) continue;
+                                    if (is_sub_target(a)) {
+                                        pfound = a;
+                                        plo = cap;
+                                        break;
+                                    }
+                                    const int32_t x = a % w;
+                                    const int32_t y = a / w;
+                                    const int32_t nbs[4] = {
+                                        (x > 0)     ? (a - 1) : -1,
+                                        (x < w - 1) ? (a + 1) : -1,
+                                        (y > 0)     ? (a - w) : -1,
+                                        (y < h - 1) ? (a + w) : -1
+                                    };
+                                    for (int32_t j : nbs) {
+                                        if (j < 0 || !is_probe_allowed(j)) continue;
+                                        const uint16_t nc = std::min<uint16_t>(cdPtr[j], static_cast<uint16_t>(cap));
+                                        if (nc > best_cap[j]) {
+                                            if (best_cap[j] == 0u) touched.push_back(j);
+                                            best_cap[j] = nc;
+                                            par[j] = a;
+                                            if (is_sub_target(j)) {
+                                                pfound = j;
+                                                plo = nc;
+                                                break;
+                                            }
+                                            buckets[static_cast<size_t>(nc)].push_back(j);
+                                        }
+                                    }
+                                    if (pfound >= 0) break;
+                                }
+                            }
+                            if (pfound < 0 || plo <= 0 || plo > static_cast<int32_t>(T_sub)) break;
+
+                            std::vector<int32_t> ppath;
+                            for (int32_t j = pfound; j >= 0 && ppath.size() < 200000u; j = par[j]) {
+                                ppath.push_back(j);
+                                if (sub_mark[static_cast<size_t>(j)] == sub_gen) break;
+                            }
+                            if (ppath.size() < 2u || sub_mark[static_cast<size_t>(ppath.back())] != sub_gen) break;
+
+                            const int16_t dst_rid    = room[static_cast<size_t>(pfound)];
+                            const bool    dst_border = (dst_rid >= 0) && (room_border[static_cast<size_t>(dst_rid)] != 0u);
+                            bool hit_no = false, em_pin = false;
+                            emit_pin_from_path(
+                                ppath, plo, T_sub, static_cast<int32_t>(sub_px.size()),
+                                0, dst_border, false,
+                                [&](int32_t p) noexcept { return sub_mark[static_cast<size_t>(p)] == sub_gen; },
+                                hit_no, em_pin
+                            );
+                            if ((em_pin || hit_no) && bp.hop < kMaxDownstreamHops &&
+                                border_probes.size() < kMaxBorderProbes) {
+                                border_probes.push_back(BorderProbeItem{ pfound, bp.hop + 1, 8u });
+                            }
+                        }
+
+                        for (int32_t pi : sub_px) sub_done[static_cast<size_t>(pi)] = 1u;
+                        break;
+                    }
+                }
+            }
+
             // If Close Gap (`eff_gap > 0`) fell back to gap=0 because a wider (> eff_gap) leak escaped,
             // omit smaller openings (`width <= eff_gap - 2`) that Close Gap auto-seals once the wider leak is dammed.
             if (eff_gap >= 4 && out.leak_pins.size() > 1u) {
@@ -1835,10 +2537,10 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 std::vector<uint8_t> vchk(n, 0u);
                 std::vector<int32_t> qchk;
                 qchk.reserve(4096);
-                const int32_t chk_seed = (phase3_blocked[static_cast<size_t>(seed_idx)] == 0u)
+                const int32_t chk_seed = ((phase3_blocked[static_cast<size_t>(seed_idx)] & kBlkPin) == 0u)
                     ? seed_idx
                     : ((have_best && best_ev.seed_core_p >= 0 &&
-                        phase3_blocked[static_cast<size_t>(best_ev.seed_core_p)] == 0u)
+                        (phase3_blocked[static_cast<size_t>(best_ev.seed_core_p)] & kBlkPin) == 0u)
                        ? best_ev.seed_core_p : -1);
                 if (chk_seed >= 0) {
                     vchk[static_cast<size_t>(chk_seed)] = 1u;
@@ -1858,7 +2560,7 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     const int32_t nbs[4] = { a - 1, a + 1, a - w, a + w };
                     for (int32_t j : nbs) {
                         if (is_open[static_cast<size_t>(j)] == 0u ||
-                            phase3_blocked[static_cast<size_t>(j)] != 0u ||
+                            (phase3_blocked[static_cast<size_t>(j)] & kBlkPin) != 0u ||
                             vchk[static_cast<size_t>(j)] != 0u) continue;
                         vchk[static_cast<size_t>(j)] = 1u;
                         qchk.push_back(j);
@@ -1871,12 +2573,13 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                             if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
                             const int32_t j = ny * w + nx;
                             if (is_open[static_cast<size_t>(j)] == 0u ||
-                                phase3_blocked[static_cast<size_t>(j)] != 0u ||
+                                (phase3_blocked[static_cast<size_t>(j)] & kBlkPin) != 0u ||
                                 vchk[static_cast<size_t>(j)] != 0u) continue;
                             const int32_t f1 = y * w + nx;
                             const int32_t f2 = ny * w + x;
                             if (is_open[static_cast<size_t>(f1)] != 0u || is_open[static_cast<size_t>(f2)] != 0u) continue;
-                            if (phase3_blocked[static_cast<size_t>(f1)] != 0u || phase3_blocked[static_cast<size_t>(f2)] != 0u) continue;
+                            if ((phase3_blocked[static_cast<size_t>(f1)] & kBlkPin) != 0u ||
+                                (phase3_blocked[static_cast<size_t>(f2)] & kBlkPin) != 0u) continue;
                             if (std::min(h8Ptr[f1], h8Ptr[f2]) > 128u) continue;
                             if (dist[f1] == kUn && dist[f2] == kUn) continue;
                             vchk[static_cast<size_t>(j)] = 1u;
@@ -1912,9 +2615,12 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 // Require >= 37.5% angular wall enclosure (or already confirmed chamber from Phase 3)
                 // plus strict final enclosure proof below so open-background clicks still emit 0 pins!
                 if (hit_rays >= 12 || !out.leak_pins.empty()) {
-                    std::vector<uint8_t> mouth_blocked = phase3_blocked.empty()
-                        ? std::vector<uint8_t>(n, 0u)
-                        : phase3_blocked;
+                    std::vector<uint8_t> mouth_blocked(n, 0u);
+                    if (!phase3_blocked.empty()) {
+                        for (size_t i = 0; i < n; ++i) {
+                            if ((phase3_blocked[i] & kBlkPin) != 0u) mouth_blocked[i] = 1u;
+                        }
+                    }
                     std::vector<int32_t> mpar(n, -1);
                     std::vector<int32_t> mvis_list;
                     std::vector<int32_t> mq;
@@ -2029,6 +2735,7 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                             const bool is_enc = c_i.valid && c_i.hit_wall_0 && c_i.hit_wall_1 && (c_i.len <= mouth_max_len);
                             if (is_enc) {
                                 // Check for sharp local flare-out past a real lip into much wider exterior space
+                                // (never trigger a fake lip right across a user-placed `Open` passage!)
                                 bool jumped = false;
                                 size_t lip_idx = 0u;
                                 double lip_w = 1e9;
@@ -2037,6 +2744,7 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                                         --k;
                                         const size_t dist_p = i - recent_w[k].idx;
                                         if (dist_p > 18u) break;
+                                        if (has_ops && near_open[static_cast<size_t>(path[recent_w[k].idx])] != 0u) continue;
                                         if (dist_p >= 4u && recent_w[k].len <= 240.0) {
                                             const double w0 = recent_w[k].len;
                                             if (c_i.len >= std::max(w0 * 2.1, w0 + 48.0) && w0 < lip_w) {

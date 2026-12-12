@@ -320,7 +320,7 @@ if ($ReleaseSingleDll -and ($rebuiltPchRel -or (Test-NeedBuild "$build\dllmain_r
 
 if (-not $SkipTests -and ($rebuiltPchTest -or ($OptTests -and $rebuiltPchO2) -or (Test-NeedBuild "$build\test_and_bench.obj" @("$root\tests\test_and_bench.cpp",$pchTest) $allHdrTime))) {
     $jobs += Start-ClJob "test_and_bench($pchTestTag)" @(
-        '/nologo','/utf-8','/std:c++20',$pchTestFlag,'/arch:AVX2','/EHsc','/W3','/DNOMINMAX',
+        '/nologo','/utf-8','/std:c++20',$pchTestFlag,'/arch:AVX2','/bigobj','/EHsc','/W3','/DNOMINMAX',
         '/DCSP_TURBO_HAS_EMBEDDED_MAP',
         "`"/I$root\include`"","`"/I$root\src`"","`"/I$build`"","`"/I$sfInc`"","`"/I$sfSrc`"",
         '/Yu"pch.hpp"','/FI"pch.hpp"',"`"/Fp$pchTest`"",

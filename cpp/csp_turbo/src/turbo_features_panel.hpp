@@ -1578,6 +1578,8 @@ private:
         // v1.0.2 Experimental (Tools / Smart Fill): Ctrl+Shift Quick Unfill (appended strictly at end — zero ABI impact)
         kWChkExpSmartFillQuickUnfill,
         kWDdSmartQuickUnfillMode,
+        // v1.0.2 (Tools / Smart Fill): Gap Fill Suggestions toggle (appended strictly at end — zero ABI impact)
+        kWChkSmartFillGapSuggestions,
     };
 
     enum EditId : int {
@@ -2157,7 +2159,16 @@ private:
                     add_chk(kWChkExpSmartFillRetroUnfill, L"Mark leaks to fix after a fill", ix, y, iw); y += 20;
                     add_help(L"Rings show where color got out. Click or drag across rings to close them.", ix, y, iw, 22, 6);
                     if (ext.exp_smart_fill_retro_unfill) {
-                        add_dd_row(L"Detect gaps up to", kWDdSmartLeakMaxGap, ix, iw);
+                        const int kx = ix + 14;
+                        const int kw = std::max(72, iw - 14);
+                        const int ky0 = y;
+                        add_chk(kWChkSmartFillGapSuggestions, L"Gap fill suggestions", kx, y, kw); y += 20;
+                        add_help(L"Show clickable gap rings after a fill. Turn off to hide pins while keeping Shift/Ctrl drag fixes.", kx, y, kw, 22, 6);
+                        if (ext.smart_fill_gap_suggestions != 0u) {
+                            add_dd_row(L"Detect gaps up to", kWDdSmartLeakMaxGap, kx, kw);
+                        }
+                        add_box(ix + 5, ky0, ix + 6, std::max(ky0 + 2, y - 4));
+                        y += 4;
                     }
                     add_dd_row(L"Fill onto", kWDdSmartMode, ix, iw);
                     add_num_row(L"Close gaps up to", kEdtSmartGap, 50, L"px", 20, ix, iw);
@@ -2746,6 +2757,7 @@ private:
             case kWChkTlFolderClick:   return live_ext().feature_timeline_folder_click;
             case kWChkExpTlLayerSelParity: return live_ext().exp_timeline_layer_sel_parity;
             case kWChkExpSmartFillRetroUnfill: return live_ext().exp_smart_fill_retro_unfill;
+            case kWChkSmartFillGapSuggestions: return live_ext().smart_fill_gap_suggestions != 0u;
             case kWChkExpSmartFillQuickUnfill: return live_ext().exp_smart_fill_quick_unfill;
             case kWChkExpLayerSelectPopup:     return live_ext().exp_layer_select_popup;
             case kWChkExpCmdBarGroups:         return live_ext().exp_command_bar_groups;
@@ -2931,6 +2943,7 @@ private:
             case kWChkTlFolderClick:   if (auto* e = live_ext_mut()) e->feature_timeline_folder_click = !e->feature_timeline_folder_click; break;
             case kWChkExpTlLayerSelParity: if (auto* e = live_ext_mut()) e->exp_timeline_layer_sel_parity = !e->exp_timeline_layer_sel_parity; break;
             case kWChkExpSmartFillRetroUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_retro_unfill = !e->exp_smart_fill_retro_unfill; break;
+            case kWChkSmartFillGapSuggestions: if (auto* e = live_ext_mut()) e->smart_fill_gap_suggestions = (e->smart_fill_gap_suggestions != 0u) ? 0u : 1u; break;
             case kWChkExpSmartFillQuickUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_quick_unfill = !e->exp_smart_fill_quick_unfill; break;
             case kWChkExpLayerSelectPopup:     if (auto* e = live_ext_mut()) e->exp_layer_select_popup = !e->exp_layer_select_popup; break;
             case kWChkExpCmdBarGroups:         if (auto* e = live_ext_mut()) e->exp_command_bar_groups = !e->exp_command_bar_groups; break;

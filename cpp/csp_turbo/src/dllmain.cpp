@@ -3380,6 +3380,10 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     g_temp_loop.on_settings_changed(eff_on && g_cfg_ext.feature_temp_loop);
     g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
+    g_smart_fill.on_settings_changed(
+        eff_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
+        g_cfg_ext.smart_fill_gap_suggestions != 0u
+    );
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
         shift_line_pressure_engine().cancel_deferred();
@@ -3616,6 +3620,11 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     g_cfg.playback_scrub_mute_audio  = fresh.playback_scrub_mute_audio;
     g_cfg.playback_scrub_invert      = fresh.playback_scrub_invert;
     g_cfg_ext                        = load_config_ext(ini_path);
+    g_smart_fill.on_settings_changed(
+        g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
+            g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
+        g_cfg_ext.smart_fill_gap_suggestions != 0u
+    );
     if (prev_tl_ui_turbo != g_cfg_ext.exp_timeline_ui_turbo) {
         g_tl_ui_turbo.reset_tracking();
     }
@@ -7018,9 +7027,10 @@ static void commit_prefs_from_ui(
     if (!g_cfg_ext.exp_render3d_tile_cache) {
         g_render3d_cache.clear();
     }
-    if (!g_cfg.feature_smart_fill || !g_cfg_ext.exp_smart_fill_retro_unfill) {
-        g_smart_fill.commit_and_clear_session(true);
-    }
+    g_smart_fill.on_settings_changed(
+        g_cfg.enabled && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
+        g_cfg_ext.smart_fill_gap_suggestions != 0u
+    );
 
     if ((prev_comp && !g_cfg.accel_composite_cache) || (prev_pan != g_cfg.exp_panning_folder_cache)) {
         g_comp_cache.clear();
@@ -12941,6 +12951,10 @@ static void initialize_once() {
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 1024u);
     g_smart_fill.init(base);
+    g_smart_fill.on_settings_changed(
+        g_cfg.enabled && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
+        g_cfg_ext.smart_fill_gap_suggestions != 0u
+    );
     g_brush_merge_turbo.init(base);
     g_mipmap_turbo.init(base);
     g_tl_ui_turbo.init(base);
@@ -14971,6 +14985,10 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_render3d_cache.init(base, 1024u);
     g_unpremul_3d.init(base);
     g_smart_fill.init(base);
+    g_smart_fill.on_settings_changed(
+        g_cfg.enabled && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
+        g_cfg_ext.smart_fill_gap_suggestions != 0u
+    );
     g_brush_merge_turbo.init(base);
     g_mipmap_turbo.init(base);
     g_tl_ui_turbo.init(base);

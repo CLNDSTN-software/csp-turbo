@@ -115,6 +115,17 @@ inline int32_t smart_fill_quick_unfill_target_slot(
     return (unfill_mode == 1u) ? kSmartFillColorSlotSecondary : kSmartFillColorSlotTransparent;
 }
 
+inline bool smart_fill_should_suggest_gaps(
+    bool     live_enabled,
+    bool     cfg_enabled,
+    bool     feature_smart_fill,
+    bool     exp_retro_unfill,
+    uint32_t gap_suggestions
+) noexcept {
+    return live_enabled && cfg_enabled && feature_smart_fill &&
+           exp_retro_unfill && (gap_suggestions != 0u);
+}
+
 class ScopedCspColorSlotOverride {
 public:
     ScopedCspColorSlotOverride(int32_t* slot_ptr, int32_t target_slot) noexcept {
@@ -279,6 +290,7 @@ public:
         test_use_mock_keys_     = false;
         stroke_quick_unfill_latched_ = false;
         stroke_quick_unfill_slot_    = kSmartFillColorSlotNone;
+        gap_suggestions_enabled_.store(true, std::memory_order_release);
         fn_render_ref_rect_        = g_sym_table.helper_fn<RenderRefRectFn>("PWFloodFill::RenderRefRect");
         fn_layer_is_editing_mask_  = g_sym_table.helper_fn<LayerIsEditingMaskFn>("PWLayer::IsEditingMask");
         fn_layer_ensure_rendered_  = g_sym_table.helper_fn<LayerEnsureRenderedFn>("PWLayer::EnsureRendered");
@@ -391,6 +403,51 @@ public:
         test_space_          = space;
     }
 
+    void set_test_session_pins(
+        const CanvasViewportTransform& xf,
+        std::vector<SmartFillLeakPin>  leaks,
+        std::vector<SmartFillPinchPin> pinches = {}
+    ) {
+        commit_and_clear_session(false);
+        viewport_xf_ = xf;
+        auto s = std::make_unique<LiveSession>();
+        s->leak_pins  = std::move(leaks);
+        s->pinch_pins = std::move(pinches);
+        active_ = std::move(s);
+        session_active_.store(true, std::memory_order_release);
+    }
+
+    size_t active_leak_pin_count() const noexcept {
+        return active_ ? active_->leak_pins.size() : 0u;
+    }
+
+    size_t active_pinch_pin_count() const noexcept {
+        return active_ ? active_->pinch_pins.size() : 0u;
+    }
+
+    bool gap_suggestions_enabled() const noexcept {
+        return gap_suggestions_enabled_.load(std::memory_order_acquire);
+    }
+
+    SmartFillPinHit test_hit_test_pins(
+        double wx, double wy, double radius_px, bool allow_gap_suggestions
+    ) const noexcept {
+        return hit_test_pins(wx, wy, radius_px, allow_gap_suggestions);
+    }
+
+    bool has_pending_session() const noexcept {
+        return pending_ != nullptr;
+    }
+
+    void set_test_active_and_pending_for_phase1() {
+        if (!active_) {
+            active_ = std::make_unique<LiveSession>();
+            session_active_.store(true, std::memory_order_release);
+        }
+        pending_ = std::make_unique<LiveSession>();
+        pending_->execute_count = 1u;
+    }
+
     uint64_t quick_unfill_commits() const noexcept {
         return quick_unfill_commits_.load(std::memory_order_relaxed);
     }
@@ -414,7 +471,9 @@ public:
         }
         const int32_t phase = params ? params->commit_phase : 0;
         if (phase == 1 && has_active_session()) {
-            commit_and_clear_session(false);
+            // Clear only the previous active session so `pending_` just created by PWFloodFill::Execute
+            // for this new stroke survives (fixes Wintab stylus follow-up fills losing gap suggestions!).
+            clear_active_session_only(true);
         }
 
         // Latch Ctrl+Shift Quick Unfill on stroke start (phase 1 or single-shot phase 0) so
@@ -467,10 +526,62 @@ public:
             if (committed_unfill_slot == kSmartFillColorSlotTransparent) {
                 pending_->use_behind = false;
             }
-            activate_pending_session(fill_tool, params, cfg);
-        } else if (phase == 3 && pending_) {
+            activate_pending_session(fill_tool, params, cfg, ext);
+        } else if ((phase == 3 || phase == 0) && pending_) {
             release_session_handles(*pending_);
             pending_.reset();
+        }
+    }
+
+    void clear_active_session_only(bool invalidate = true) noexcept {
+        cancel_async_analysis();
+        drag_active_ = false;
+        pin_drag_.reset();
+        hovered_     = SmartFillPinHit{};
+        if (!session_active_.exchange(false, std::memory_order_acq_rel) && !active_) {
+            return;
+        }
+        if (active_) {
+            release_session_handles(*active_);
+            active_.reset();
+        }
+        if (invalidate && host_cbs_.invalidate_canvas_fn) {
+            host_cbs_.invalidate_canvas_fn();
+        }
+    }
+
+    void clear_gap_suggestions(bool invalidate = true) noexcept {
+        cancel_async_analysis();
+        bool had_visual = false;
+        if (pin_drag_.active &&
+            (pin_drag_.mode == SmartFillPinHitKind::LeakPin ||
+             pin_drag_.mode == SmartFillPinHitKind::PinchPin)) {
+            pin_drag_.reset();
+            had_visual = true;
+        }
+        if (hovered_.kind == SmartFillPinHitKind::LeakPin ||
+            hovered_.kind == SmartFillPinHitKind::PinchPin) {
+            hovered_ = SmartFillPinHit{};
+            had_visual = true;
+        }
+        if (active_) {
+            if (!active_->leak_pins.empty() || !active_->pinch_pins.empty()) {
+                active_->leak_pins.clear();
+                active_->pinch_pins.clear();
+                had_visual = true;
+            }
+        }
+        if (invalidate && had_visual && host_cbs_.invalidate_canvas_fn) {
+            host_cbs_.invalidate_canvas_fn();
+        }
+    }
+
+    void on_settings_changed(bool retro_enabled, bool gap_suggestions_enabled) noexcept {
+        gap_suggestions_enabled_.store(gap_suggestions_enabled, std::memory_order_release);
+        if (!retro_enabled) {
+            commit_and_clear_session(true);
+        } else if (!gap_suggestions_enabled) {
+            clear_gap_suggestions(true);
         }
     }
 
@@ -497,13 +608,19 @@ public:
 
     // Paint native quiet rings, closed dams, pinch markers & live drag preview inside ScreenBlitOffscreenToHDC
     bool needs_overlay() const noexcept {
-        return has_active_session();
+        if (!has_active_session() || !active_) return false;
+        if (drag_active_ || pin_drag_.active || !active_->ops.empty()) return true;
+        if (!gap_suggestions_enabled_.load(std::memory_order_acquire)) return false;
+        return async_work_ != nullptr || !active_->leak_pins.empty() || !active_->pinch_pins.empty();
     }
 
     void draw_overlay(HDC hdc, HWND /*hwnd*/) noexcept {
         poll_async_analysis();
         if (!has_active_session() || !active_ || !viewport_xf_.valid) return;
-        const bool show_pinches = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+        const bool allow_sugg = gap_suggestions_enabled_.load(std::memory_order_acquire);
+        if (!allow_sugg && active_->ops.empty() && !drag_active_ && !pin_drag_.active) return;
+        const bool show_pinches = allow_sugg &&
+                                  ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
                                   ((GetKeyState(VK_SHIFT)   & 0x8000) == 0);
         const uint64_t now_ms = GetTickCount64();
         if (now_ms - last_theme_query_ms_ >= 500ULL || last_theme_query_ms_ == 0ULL) {
@@ -515,11 +632,13 @@ public:
             overlay_theme_.accent         = pal.accent;
             overlay_theme_.is_dark        = pal.is_dark;
         }
+        static const std::vector<SmartFillLeakPin>  kEmptyLeaks;
+        static const std::vector<SmartFillPinchPin> kEmptyPinches;
         draw_smart_fill_overlay_gdi(
             hdc,
             viewport_xf_,
-            active_->leak_pins,
-            active_->pinch_pins,
+            allow_sugg ? active_->leak_pins : kEmptyLeaks,
+            allow_sugg ? active_->pinch_pins : kEmptyPinches,
             active_->ops,
             hovered_,
             drag_active_,
@@ -547,6 +666,16 @@ public:
             commit_and_clear_session(true);
             return false;
         }
+        const bool allow_sugg = (ext.smart_fill_gap_suggestions != 0u);
+        gap_suggestions_enabled_.store(allow_sugg, std::memory_order_release);
+        if (!allow_sugg &&
+            (!active_->leak_pins.empty() || !active_->pinch_pins.empty() ||
+             hovered_.kind == SmartFillPinHitKind::LeakPin ||
+             hovered_.kind == SmartFillPinHitKind::PinchPin ||
+             (pin_drag_.active && (pin_drag_.mode == SmartFillPinHitKind::LeakPin ||
+                                   pin_drag_.mode == SmartFillPinHitKind::PinchPin)))) {
+            clear_gap_suggestions(true);
+        }
 
         // Verify undo stack hasn't diverged externally (e.g. Edit -> Undo menu or another tool edit)
         if (!undo_cursor_matches_session()) {
@@ -557,7 +686,7 @@ public:
         const uint64_t now_ms = GetTickCount64();
 
         // Gentle 0.4s localized pulse repaint tick (zero extra OS timers; driven by existing WM_TIMER/moves)
-        if (!active_->leak_pins.empty() && viewport_xf_.valid && canvas_hwnd && IsWindow(canvas_hwnd)) {
+        if (allow_sugg && !active_->leak_pins.empty() && viewport_xf_.valid && canvas_hwnd && IsWindow(canvas_hwnd)) {
             if (now_ms >= active_->anim_start_ms && (now_ms - active_->anim_start_ms) <= 460ULL &&
                 (now_ms - last_anim_inv_ms_) >= 20ULL) {
                 last_anim_inv_ms_ = now_ms;
@@ -589,7 +718,7 @@ public:
         // Keyboard: Esc cancels active pin-drag first (else commits & clears session);
         // Ctrl+Z steps back last virtual dam/open first; Ctrl press/release toggles Let-Through pinch rings.
         if (m == WM_KEYUP || m == WM_SYSKEYUP) {
-            if (msg->wParam == VK_CONTROL && !active_->pinch_pins.empty()) {
+            if (msg->wParam == VK_CONTROL && allow_sugg && !active_->pinch_pins.empty()) {
                 if (hovered_.kind == SmartFillPinHitKind::PinchPin) hovered_ = SmartFillPinHit{};
                 invalidate_canvas();
             }
@@ -597,7 +726,7 @@ public:
         }
         if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
             const bool is_rep = (msg->lParam & (1LL << 30)) != 0;
-            if (msg->wParam == VK_CONTROL && !is_rep && !active_->pinch_pins.empty()) {
+            if (msg->wParam == VK_CONTROL && !is_rep && allow_sugg && !active_->pinch_pins.empty()) {
                 invalidate_canvas();
                 return false;
             }
@@ -635,7 +764,7 @@ public:
                     active_->ops    = snap.ops;
                     active_->seed_x = snap.seed_x;
                     active_->seed_y = snap.seed_y;
-                    if (apply_session_refill(cfg)) {
+                    if (apply_session_refill(cfg, ext)) {
                         show_hud(L"Smart Fill: Undid last dam / opening adjustment", 1400ULL);
                         if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
                     }
@@ -687,13 +816,18 @@ public:
         const double cl_x = static_cast<double>(cl.x);
         const double cl_y = static_cast<double>(cl.y);
         const bool in_canvas = viewport_xf_.point_in_canvas_clip(cl.x, cl.y);
-        const bool show_pinches = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+        const bool show_pinches = allow_sugg &&
+                                  ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
                                   ((GetKeyState(VK_SHIFT)   & 0x8000) == 0);
 
         auto sweep_pin_drag = [&](double wx, double wy) {
+            static const std::vector<SmartFillLeakPin>  kEmptyLeaks;
+            static const std::vector<SmartFillPinchPin> kEmptyPinches;
             const size_t added = smart_fill_sweep_pins_along_segment(
                 pin_drag_, viewport_xf_,
-                active_->leak_pins, active_->pinch_pins, active_->ops,
+                allow_sugg ? active_->leak_pins : kEmptyLeaks,
+                allow_sugg ? active_->pinch_pins : kEmptyPinches,
+                active_->ops,
                 show_pinches, wx, wy, 17.0
             );
             (void)added;
@@ -736,7 +870,7 @@ public:
                 if (shift || ctrl) {
                     return true;
                 }
-                const SmartFillPinHit ph = hit_test_pins(cl_x, cl_y, 16.0);
+                const SmartFillPinHit ph = hit_test_pins(cl_x, cl_y, 16.0, allow_sugg);
                 if (ph.kind != SmartFillPinHitKind::None) {
                     if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
                         pin_drag_.begin(ph, cl_x, cl_y, viewport_xf_, true);
@@ -783,7 +917,7 @@ public:
                 }
                 return false;
             }
-            const SmartFillPinHit nh = hit_test_pins(cl_x, cl_y, 16.0);
+            const SmartFillPinHit nh = hit_test_pins(cl_x, cl_y, 16.0, allow_sugg);
             // Dragging into a gap button while LMB / pen is already held (e.g. swept in from outside)
             const bool space = (GetKeyState(VK_SPACE) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -825,7 +959,7 @@ public:
             }
 
             // 1. Direct press on any visible gap / dam / pinch button -> start click-or-drag multi-gap selection!
-            const SmartFillPinHit hit = hit_test_pins(cl_x, cl_y, 16.0);
+            const SmartFillPinHit hit = hit_test_pins(cl_x, cl_y, 16.0, allow_sugg);
             if (hit.kind != SmartFillPinHitKind::None &&
                 ((!shift && !ctrl) || (ctrl && !shift && hit.kind == SmartFillPinHitKind::PinchPin))) {
                 if (is_ptr_down) last_pointer_down_ms_ = now_ms;
@@ -876,7 +1010,7 @@ public:
             const double screen_dist = std::hypot(cl_x - drag_start_wx_, cl_y - drag_start_wy_);
             if (screen_dist < 4.5) {
                 // Short Shift+click: either hit a pin or attempt Far-Side Flip across an existing dam!
-                const SmartFillPinHit hit = hit_test_pins(cl_x, cl_y, 16.0);
+                const SmartFillPinHit hit = hit_test_pins(cl_x, cl_y, 16.0, allow_sugg);
                 if (hit.kind != SmartFillPinHitKind::None) {
                     handle_pin_click(hit, cfg, ext);
                 } else if (drag_kind_ == SmartFillOpKind::Dam) {
@@ -956,9 +1090,36 @@ private:
         int32_t                          max_gap_px = 120;
         int32_t                          seed_x = INT32_MIN;
         int32_t                          seed_y = INT32_MIN;
+        bool                             detect_gaps = true;
         SmartFillAnalysisResult          result{};
         bool                             done = false;
     };
+
+    static void compute_trace_fill_summary(
+        const sf::fill::smart::SmartFillTrace& tr,
+        uint64_t& out_filled,
+        bool&     out_border
+    ) noexcept {
+        out_filled = 0ULL;
+        out_border = false;
+        const int32_t w = tr.width;
+        const int32_t h = tr.height;
+        if (w <= 0 || h <= 0) return;
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (tr.bfsDist.size() < n) return;
+        constexpr uint32_t kUn = sf::fill::smart::SmartFillTrace::kUnreached;
+        const uint32_t* d = tr.bfsDist.data();
+        for (int32_t y = 0; y < h; ++y) {
+            const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(w);
+            const bool y_edge = (y == 0 || y == h - 1);
+            for (int32_t x = 0; x < w; ++x) {
+                if (d[ro + static_cast<size_t>(x)] != kUn) {
+                    ++out_filled;
+                    if (y_edge || x == 0 || x == w - 1) out_border = true;
+                }
+            }
+        }
+    }
 
     static void sp_addref(const BoostSharedPtr& sp) noexcept {
         if (sp.ctrl) {
@@ -1020,33 +1181,42 @@ private:
         if (!done_job || !done_job->done || !active_ || active_->session_gen != done_job->gen) {
             return;
         }
+        const bool allow_sugg = done_job->detect_gaps &&
+                                gap_suggestions_enabled_.load(std::memory_order_acquire);
         const auto& res_a = done_job->result;
-        if (const char* bp = paths::smart_fill_bench_u8(); bp && bp[0]) {
-            FILE* f = nullptr;
-            if (fopen_s(&f, bp, "a") == 0 && f) {
-                std::fprintf(f, "t=%llu [SMART-GAP] seed=(%d,%d) pins=%zu pinch=%zu thresh=%u phase=%u border=%d sealed=%d specks=%u max_gap=%d w=[",
-                    static_cast<unsigned long long>(GetTickCount64()),
-                    active_->seed_x, active_->seed_y,
-                    res_a.leak_pins.size(), res_a.pinch_pins.size(),
-                    static_cast<unsigned>(res_a.chosen_thresh), static_cast<unsigned>(res_a.phase_used),
-                    res_a.border_leaked ? 1 : 0, res_a.border_sealed ? 1 : 0,
-                    static_cast<unsigned>(res_a.specks_sanitized), active_->max_gap_px);
-                for (size_t i = 0; i < res_a.leak_pins.size() && i < 8u; ++i) {
-                    std::fprintf(f, "%s%d@(%d,%d)", i ? "," : "",
-                                 res_a.leak_pins[i].width_px,
-                                 res_a.leak_pins[i].x,
-                                 res_a.leak_pins[i].y);
+        if (allow_sugg) {
+            if (const char* bp = paths::smart_fill_bench_u8(); bp && bp[0]) {
+                FILE* f = nullptr;
+                if (fopen_s(&f, bp, "a") == 0 && f) {
+                    std::fprintf(f, "t=%llu [SMART-GAP] seed=(%d,%d) pins=%zu pinch=%zu thresh=%u phase=%u border=%d sealed=%d specks=%u max_gap=%d w=[",
+                        static_cast<unsigned long long>(GetTickCount64()),
+                        active_->seed_x, active_->seed_y,
+                        res_a.leak_pins.size(), res_a.pinch_pins.size(),
+                        static_cast<unsigned>(res_a.chosen_thresh), static_cast<unsigned>(res_a.phase_used),
+                        res_a.border_leaked ? 1 : 0, res_a.border_sealed ? 1 : 0,
+                        static_cast<unsigned>(res_a.specks_sanitized), active_->max_gap_px);
+                    for (size_t i = 0; i < res_a.leak_pins.size() && i < 8u; ++i) {
+                        std::fprintf(f, "%s%d@(%d,%d)", i ? "," : "",
+                                     res_a.leak_pins[i].width_px,
+                                     res_a.leak_pins[i].x,
+                                     res_a.leak_pins[i].y);
+                    }
+                    std::fprintf(f, "]\n");
+                    std::fclose(f);
                 }
-                std::fprintf(f, "]\n");
-                std::fclose(f);
             }
         }
         active_->trace              = std::move(done_job->trace);
-        active_->leak_pins          = std::move(done_job->result.leak_pins);
-        active_->pinch_pins         = std::move(done_job->result.pinch_pins);
         active_->filled_pixels      = done_job->result.filled_pixels;
         active_->last_border_leaked = done_job->result.border_leaked;
-        if (!active_->leak_pins.empty()) {
+        if (allow_sugg) {
+            active_->leak_pins  = std::move(done_job->result.leak_pins);
+            active_->pinch_pins = std::move(done_job->result.pinch_pins);
+        } else {
+            active_->leak_pins.clear();
+            active_->pinch_pins.clear();
+        }
+        if (allow_sugg && !active_->leak_pins.empty()) {
             wchar_t msg[160]{};
             if (active_->leak_pins.size() == 1u) {
                 std::swprintf(msg, 160,
@@ -1059,7 +1229,7 @@ private:
             }
             show_hud(msg, 2800ULL);
             invalidate_canvas();
-        } else if (!active_->pinch_pins.empty()) {
+        } else if (allow_sugg && !active_->pinch_pins.empty()) {
             invalidate_canvas();
         }
     }
@@ -1738,16 +1908,24 @@ private:
         return true;
     }
 
-    SmartFillPinHit hit_test_pins(double wx, double wy, double radius_px) const noexcept {
+    SmartFillPinHit hit_test_pins(double wx, double wy, double radius_px, bool allow_gap_suggestions) const noexcept {
         if (!active_ || !viewport_xf_.valid) return SmartFillPinHit{};
-        const bool show_pinches = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        static const std::vector<SmartFillLeakPin>  kEmptyLeaks;
+        static const std::vector<SmartFillPinchPin> kEmptyPinches;
+        const bool show_pinches = allow_gap_suggestions && ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
         return smart_fill_hit_test_pins_pure(
-            viewport_xf_, active_->leak_pins, active_->pinch_pins, active_->ops,
+            viewport_xf_,
+            allow_gap_suggestions ? active_->leak_pins : kEmptyLeaks,
+            allow_gap_suggestions ? active_->pinch_pins : kEmptyPinches,
+            active_->ops,
             show_pinches, wx, wy, radius_px
         );
     }
 
-    void activate_pending_session(void* fill_tool, const CspFillCommitParams* params, const TurboConfig& cfg) {
+    void activate_pending_session(
+        void* fill_tool, const CspFillCommitParams* params,
+        const TurboConfig& cfg, const TurboConfigExt& ext
+    ) {
         if (!pending_ || !fill_tool || !params || !params->canvas_model.ptr) {
             if (pending_) {
                 release_session_handles(*pending_);
@@ -1761,6 +1939,8 @@ private:
             pending_.reset();
             return;
         }
+        const bool allow_sugg = (ext.smart_fill_gap_suggestions != 0u);
+        gap_suggestions_enabled_.store(allow_sugg, std::memory_order_release);
         cancel_async_analysis();
         if (active_) {
             release_session_handles(*active_);
@@ -1781,15 +1961,16 @@ private:
 
         if (active_->trace.hasDeferred) {
             auto job = std::make_unique<AsyncAnalysisJob>();
-            job->owner    = this;
-            job->gen      = active_->session_gen;
-            job->trace    = std::move(active_->trace);
-            job->bounds_x   = active_->bounds.left;
-            job->bounds_y   = active_->bounds.top;
-            job->gap_hint   = active_->opts.gap;
-            job->max_gap_px = active_->max_gap_px;
-            job->seed_x     = active_->seed_x;
-            job->seed_y     = active_->seed_y;
+            job->owner       = this;
+            job->gen         = active_->session_gen;
+            job->trace       = std::move(active_->trace);
+            job->bounds_x    = active_->bounds.left;
+            job->bounds_y    = active_->bounds.top;
+            job->gap_hint    = active_->opts.gap;
+            job->max_gap_px  = active_->max_gap_px;
+            job->seed_x      = active_->seed_x;
+            job->seed_y      = active_->seed_y;
+            job->detect_gaps = allow_sugg;
             {
                 std::lock_guard<std::mutex> lk(async_mtx_);
                 async_job_ = std::move(job);
@@ -1803,21 +1984,30 @@ private:
                         std::lock_guard<std::mutex> lk(b->async_mtx_);
                         j = b->async_job_.get();
                     }
+                    bool ran_gap_detect = false;
                     if (j) {
                         const std::vector<int8_t> lab0_snap = j->trace.deferredLab0;
                         sf::fill::smart::finishDeferredTrace(j->trace);
-                        j->result = analyze_smart_fill_bottlenecks(
-                            j->trace, j->bounds_x, j->bounds_y, {}, true, 0, 64,
-                            j->gap_hint, j->seed_x, j->seed_y,
-                            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
-                            j->max_gap_px);
+                        if (j->detect_gaps && b->gap_suggestions_enabled_.load(std::memory_order_acquire)) {
+                            ran_gap_detect = true;
+                            j->result = analyze_smart_fill_bottlenecks(
+                                j->trace, j->bounds_x, j->bounds_y, {}, true, 0, 64,
+                                j->gap_hint, j->seed_x, j->seed_y,
+                                lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+                                j->max_gap_px);
+                        } else {
+                            j->result = SmartFillAnalysisResult{};
+                            compute_trace_fill_summary(j->trace, j->result.filled_pixels, j->result.border_leaked);
+                        }
                         {
                             std::lock_guard<std::mutex> lk(b->async_mtx_);
                             j->done = true;
                         }
                     }
                     b->async_pending_.store(false, std::memory_order_release);
-                    b->invalidate_canvas();
+                    if (ran_gap_detect) {
+                        b->invalidate_canvas();
+                    }
                 },
                 this, nullptr);
             if (async_work_) {
@@ -1826,11 +2016,16 @@ private:
                 // Synchronous fallback if threadpool work creation ever fails
                 const std::vector<int8_t> lab0_snap = async_job_->trace.deferredLab0;
                 sf::fill::smart::finishDeferredTrace(async_job_->trace);
-                async_job_->result = analyze_smart_fill_bottlenecks(
-                    async_job_->trace, async_job_->bounds_x, async_job_->bounds_y, {}, true, 0, 64,
-                    async_job_->gap_hint, async_job_->seed_x, async_job_->seed_y,
-                    lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
-                    async_job_->max_gap_px);
+                if (async_job_->detect_gaps && gap_suggestions_enabled_.load(std::memory_order_acquire)) {
+                    async_job_->result = analyze_smart_fill_bottlenecks(
+                        async_job_->trace, async_job_->bounds_x, async_job_->bounds_y, {}, true, 0, 64,
+                        async_job_->gap_hint, async_job_->seed_x, async_job_->seed_y,
+                        lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+                        async_job_->max_gap_px);
+                } else {
+                    async_job_->result = SmartFillAnalysisResult{};
+                    compute_trace_fill_summary(async_job_->trace, async_job_->result.filled_pixels, async_job_->result.border_leaked);
+                }
                 async_job_->done = true;
                 async_pending_.store(false, std::memory_order_release);
                 active_->trace              = std::move(async_job_->trace);
@@ -1889,7 +2084,7 @@ private:
                 active_->ops.push_back(std::move(op));
                 placed.push_back(PlacedDam{ pin, op_idx });
             }
-            if (!placed.empty() && apply_session_refill(cfg)) {
+            if (!placed.empty() && apply_session_refill(cfg, ext)) {
                 bool upgraded_any = false;
                 for (const auto& pd : placed) {
                     if (pd.op_idx >= active_->ops.size() || pd.pin.disc_cells.empty()) continue;
@@ -1903,7 +2098,7 @@ private:
                     }
                 }
                 if (upgraded_any) {
-                    apply_session_refill(cfg);
+                    apply_session_refill(cfg, ext);
                 }
                 // If click landed inside the gap throat so the dam sealed the room AWAY from seed_x/y
                 // (leaving the huge border-leaking exterior filled), flip seed into the detached chamber!
@@ -1915,7 +2110,7 @@ private:
                             room_filled > 0ULL && room_filled * 2ULL < active_->filled_pixels) {
                             active_->seed_x = pd.pin.room_seed_x;
                             active_->seed_y = pd.pin.room_seed_y;
-                            apply_session_refill(cfg);
+                            apply_session_refill(cfg, ext);
                             break;
                         }
                     }
@@ -1941,7 +2136,7 @@ private:
                     ++removed;
                 }
             }
-            if (removed > 0u && apply_session_refill(cfg)) {
+            if (removed > 0u && apply_session_refill(cfg, ext)) {
                 wchar_t msg[128]{};
                 if (mode == SmartFillPinHitKind::ClosedDam) {
                     std::swprintf(msg, 128, L"Removed %zu dams \u2014 gaps reopened", removed);
@@ -1973,7 +2168,7 @@ private:
                 active_->ops.push_back(std::move(op));
                 ++opened;
             }
-            if (opened > 0u && apply_session_refill(cfg)) {
+            if (opened > 0u && apply_session_refill(cfg, ext)) {
                 wchar_t msg[128]{};
                 std::swprintf(msg, 128, L"Let through %zu pinches \u2014 paint flowed past", opened);
                 show_hud(msg, 1600ULL);
@@ -2005,7 +2200,7 @@ private:
             op.cells = pin.dam_cells;
             active_->ops.push_back(op);
             // Re-run; if thin line cut didn't seal a diagonal/wide gap, widen cleanly to disc_cells!
-            if (apply_session_refill(cfg)) {
+            if (apply_session_refill(cfg, ext)) {
                 const double near_tol = std::max(6.0, 0.5 * static_cast<double>(pin.width_px) + 3.0);
                 bool still_near = false;
                 for (const auto& q : active_->leak_pins) {
@@ -2016,7 +2211,7 @@ private:
                 }
                 if (still_near && !pin.disc_cells.empty()) {
                     active_->ops.back().cells = pin.disc_cells;
-                    apply_session_refill(cfg);
+                    apply_session_refill(cfg, ext);
                 }
                 // Guard against throat-side seed inversion: if the dam separated the detached chamber
                 // from seed_x/y and left the huge border-leaking exterior filled, flip seed into room_seed!
@@ -2027,7 +2222,7 @@ private:
                         room_filled > 0ULL && room_filled * 2ULL < active_->filled_pixels) {
                         active_->seed_x = pin.room_seed_x;
                         active_->seed_y = pin.room_seed_y;
-                        apply_session_refill(cfg);
+                        apply_session_refill(cfg, ext);
                     }
                 }
                 wchar_t msg[128]{};
@@ -2042,7 +2237,7 @@ private:
             }
         } else if (hit.kind == SmartFillPinHitKind::ClosedDam && hit.index < active_->ops.size()) {
             active_->ops.erase(active_->ops.begin() + static_cast<ptrdiff_t>(hit.index));
-            if (apply_session_refill(cfg)) {
+            if (apply_session_refill(cfg, ext)) {
                 show_hud(L"Dam removed \u2014 gap reopened", 1400ULL);
                 if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
             }
@@ -2061,13 +2256,13 @@ private:
                                              active_->bounds.left, active_->bounds.top,
                                              active_->bounds.right, active_->bounds.bottom);
             active_->ops.push_back(std::move(op));
-            if (apply_session_refill(cfg)) {
+            if (apply_session_refill(cfg, ext)) {
                 show_hud(L"Let through \u2014 paint flowed past pinch", 1600ULL);
                 if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOn);
             }
         } else if (hit.kind == SmartFillPinHitKind::OpenedPinch && hit.index < active_->ops.size()) {
             active_->ops.erase(active_->ops.begin() + static_cast<ptrdiff_t>(hit.index));
-            if (apply_session_refill(cfg)) {
+            if (apply_session_refill(cfg, ext)) {
                 show_hud(L"Blocked again \u2014 paint pulled back out of pocket", 1400ULL);
                 if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
             }
@@ -2124,7 +2319,7 @@ private:
             return;
         }
 
-        if (apply_session_refill(cfg)) {
+        if (apply_session_refill(cfg, ext)) {
             if (kind == SmartFillOpKind::Dam) {
                 show_hud(active_->leak_pins.empty()
                              ? L"Closed off \u2014 paint pulled back to the dam"
@@ -2168,7 +2363,7 @@ private:
         active_->hist.push_back(SmartFillHistSnap{ active_->ops, active_->seed_x, active_->seed_y });
         active_->seed_x = click_x;
         active_->seed_y = click_y;
-        if (apply_session_refill(cfg)) {
+        if (apply_session_refill(cfg, ext)) {
             show_hud(L"Moved fill to this side \u2014 dam stays in place", 1600ULL);
             if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Refresh);
         }
@@ -2200,12 +2395,14 @@ private:
         return true;
     }
 
-    bool apply_session_refill(const TurboConfig& /*cfg*/) {
+    bool apply_session_refill(const TurboConfig& /*cfg*/, const TurboConfigExt& ext) {
         if (!active_ || !active_->snapshot || !retro_ready()) return false;
         if (!undo_cursor_matches_session()) {
             commit_and_clear_session(true);
             return false;
         }
+        const bool allow_sugg = (ext.smart_fill_gap_suggestions != 0u);
+        gap_suggestions_enabled_.store(allow_sugg, std::memory_order_release);
 
         // 1. Re-run Smart Fill v6 on cached snapshot + virtual dams/openings (< 5 ms)
         active_->snapshot->overrides().rebuild_from_ops(active_->ops, active_->bounds.left, active_->bounds.top);
@@ -2237,13 +2434,18 @@ private:
             return false;
         }
 
-        // 3. Re-analyze bottlenecks & pinches for the updated region
-        auto analysis = analyze_smart_fill_bottlenecks(
-            tr, active_->bounds.left, active_->bounds.top, active_->ops, true, 0, 64,
-            active_->opts.gap, active_->seed_x, active_->seed_y,
-            lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
-            active_->max_gap_px
-        );
+        // 3. Re-analyze bottlenecks & pinches for the updated region (skipped when Gap Fill Suggestions is OFF)
+        SmartFillAnalysisResult analysis{};
+        if (allow_sugg) {
+            analysis = analyze_smart_fill_bottlenecks(
+                tr, active_->bounds.left, active_->bounds.top, active_->ops, true, 0, 64,
+                active_->opts.gap, active_->seed_x, active_->seed_y,
+                lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+                active_->max_gap_px
+            );
+        } else {
+            compute_trace_fill_summary(tr, analysis.filled_pixels, analysis.border_leaked);
+        }
 
         // 4. Atomic native Undo(1) + CommitFill(phase=3) with RedoRecovery capture suppressed!
         const uint64_t prev_filled = active_->filled_pixels;
@@ -2275,8 +2477,16 @@ private:
         if (!committed) return false;
 
         active_->trace                 = std::move(tr);
-        active_->leak_pins             = std::move(analysis.leak_pins);
-        active_->pinch_pins            = std::move(analysis.pinch_pins);
+        if (allow_sugg) {
+            active_->leak_pins  = std::move(analysis.leak_pins);
+            active_->pinch_pins = std::move(analysis.pinch_pins);
+            if (!active_->leak_pins.empty()) {
+                active_->anim_start_ms = GetTickCount64();
+            }
+        } else {
+            active_->leak_pins.clear();
+            active_->pinch_pins.clear();
+        }
         active_->filled_pixels         = analysis.filled_pixels;
         active_->last_border_leaked    = analysis.border_leaked;
         active_->committed_undo_cursor = read_undo_cursor_seh(active_->canvas_model.ptr);
@@ -2660,6 +2870,7 @@ private:
     SmartFillHostCallbacks     host_cbs_{};
     SmartFillKnownInkRing      known_inks_{};
     CanvasViewportTransform    viewport_xf_{};
+    std::atomic<bool>          gap_suggestions_enabled_{ true };
     std::atomic<bool>          session_active_{ false };
     std::unique_ptr<LiveSession> pending_;
     std::unique_ptr<LiveSession> active_;
