@@ -2,6 +2,24 @@
 
 All notable changes to CSP-Turbo are documented in this file.
 
+## [1.0.1] - 2026-12-12
+
+Performance, GPU compute offload, Smart Fill, Brush Size Lock, and Time-Travel History preview release for Clip Studio Paint `5.2.1.0` (Windows x64).
+
+### Performance
+- **Fast keyframe transforms (`exp_bicubic_resample_avx2`, Engine 81 / 81b, #9):** Bit-exact multi-core zero-copy AVX2+FMA3 Keys (`a=-1.0`) 4x4 bicubic resampler with 64-bit integer mixed-alpha accumulation, lock-free `TileEntry::LockRead` tile pinning, and pre-render leaf worker pool warming (`41.27 s -> 3.50 s`, `11.8x` faster than stock Clip Studio Paint on CPU alone).
+- **GPU keyframe transforms (`exp_gpu_bicubic_resample`, Engine 81c, #10):** Persistent-VRAM D3D11 compute offload backed by a `Texture2DArray<R32_UINT>` tile pool (up to 512 MB VRAM), pure-INT32 SM5.0 HLSL compute shader (zero FP64), linearizable `TileEntry::UnlockWrite` epoch invalidation, and a 32-slot decoded-layer prefetch ring (`41.81 s -> 1.73 s` true-cold / `1.59 s` persistent-VRAM, `24x-26x` faster than stock Clip Studio Paint with 100% byte-for-byte parity).
+
+### Bug fixes and improvements
+- **Time-Travel History snapshot previews (#3, fixes #1):** Captures per-commit live canvas thumbnails (`<= 2 ms` UI micro-budget, off-thread PNG encoding into `preview_blobs`), updates embedded `CanvasPreview` inside `bg_compact` and recovered `.clip` files, synthesizes previews for legacy pre-upgrade commits, and keys the hover preview LRU cache per commit.
+- **Brush Size Lock (#4, fixes #2):** Fixed x64 sret ABI mismatch calling `PWToolManager::GetMainToolMgr`, fixed shared `common_vdata` brush size bypass, and added Windows Ink / stylus double-toggle deduplication on the padlock icon.
+- **Smart Fill open-gap detection and large gaps up to 512 px (#6, fixes #5):** Snapshots exact Stage-2 `lab0` masks so anti-aliased, soft, pencil, and tapered strokes are no longer erased from gap walls; upgrades bottleneck clearance to `uint16_t` AVX2 up to `512 px`; adds **Detect gaps up to** (`smart_fill_max_gap_px`, `32-512 px`, default `120 px`) in **Tools -> Smart Fill**; fixes parallel gap peeling, centered markers, and HiDPI main-canvas viewport alignment.
+- **Smart Fill soft textured brush strokes (#8, fixes #7):** Upgrades Stage-2 `rescueTrappedZeroSpecks()` with D4-symmetric, tile-invariant two-tier relative-contrast pore rescue and non-domino isolation checks so charcoal, pastel, and dry-brush strokes fill cleanly without jagged unfilled patches.
+
+### Verification
+- `csp_turbo_tests.exe`: `ALL TESTS PASSED BIT-EXACT!` (including Engine 81/81b/81c GPU & CPU bit-exact parity, Smart Fill Section 1-7 + textured pore rescue 6j, Brush Size Lock sret/stylus, and Time-Travel History preview suites).
+- `verify_csp_turbo_dll.py --isolated`: `160/160` 5.2.1.0 hooks, static guardrails, OS-only imports, and isolated single-file `LoadLibrary` smoke test passed.
+
 ## [1.0.0] - 2026-12-11
 
 Initial public release for Clip Studio Paint `5.2.1.0` (Windows x64).
