@@ -42,6 +42,7 @@
 #include "vertical_panel_dock.hpp"
 #include "running_file_history.hpp"
 #include "timeline_temp_loop.hpp"
+#include "version_and_trace.hpp"
 #include <cmath>
 
 #include <chrono>
@@ -15167,6 +15168,47 @@ static int run_gpu_bicubic_resample_tests() {
     return fails;
 }
 
+static int run_version_and_trace_host_gate_tests() {
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] VersionAndTrace: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Host executable name matching
+    chk(VersionAndTraceManager::is_csp_host_exe_path(L"C:\\Program Files\\CELSYS\\CLIP STUDIO 1.5\\CLIP STUDIO PAINT\\CLIPStudioPaint.exe"),
+        "accepts full Windows CLIPStudioPaint.exe path");
+    chk(VersionAndTraceManager::is_csp_host_exe_path(L"D:/Apps/clipstudiopaint.exe"),
+        "accepts forward-slash case-insensitive CLIPStudioPaint.exe");
+    chk(VersionAndTraceManager::is_csp_host_exe_path(L"CLIPStudioPaint.exe"),
+        "accepts bare CLIPStudioPaint.exe");
+    chk(!VersionAndTraceManager::is_csp_host_exe_path(L"C:\\Program Files\\CELSYS\\CLIP STUDIO 1.5\\CLIP STUDIO\\CLIPStudio.exe"),
+        "rejects companion CLIPStudio.exe");
+    chk(!VersionAndTraceManager::is_csp_host_exe_path(L"C:\\Python314\\python.exe"),
+        "rejects python.exe");
+    chk(!VersionAndTraceManager::is_csp_host_exe_path(L"csp_turbo_tests.exe"),
+        "rejects csp_turbo_tests.exe");
+    chk(!VersionAndTraceManager::is_csp_host_exe_path(L"") && !VersionAndTraceManager::is_csp_host_exe_path(nullptr),
+        "rejects empty and null paths");
+
+    // 2. Live non-CSP process bailout (Issue #12): running inside csp_turbo_tests.exe must return false
+    //    with zero log callbacks and zero VEH/UEF crash handler registration.
+    static int s_log_calls = 0;
+    s_log_calls = 0;
+    auto count_log = +[](const char*) { ++s_log_calls; };
+    const bool attached = VersionAndTraceManager::begin_session("1.0.2_test", 0u, nullptr, true, false, count_log);
+    chk(!attached, "begin_session returns false for non-CSP host");
+    chk(s_log_calls == 0, "begin_session emits zero init log lines for non-CSP host");
+    chk(!VersionAndTraceManager::crash_handlers_installed(), "begin_session installs zero crash handlers for non-CSP host");
+
+    if (fails == 0) {
+        std::printf("  [PASS] VersionAndTrace host-gate tests (Issue #12)                    (ALL PASSED)\n");
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -15203,6 +15245,7 @@ int main(int argc, char** argv) {
     fails += run_backup_and_custom_ui_fix_tests();
     fails += run_bicubic_resample_bit_exact_tests();
     fails += run_gpu_bicubic_resample_tests();
+    fails += run_version_and_trace_host_gate_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
