@@ -11370,6 +11370,25 @@ static int run_swap_memory_and_coalesce_tests() {
                         static_cast<unsigned long long>(b_zoom_trim.eff_comp_cache_bytes));
             ++fails;
         }
+
+        // 1j. Slab-aware transient recycling floor: rich live CSP slabs (5.5 GB) with 355 MB headroom below
+        // mem_limit keeps a compact 64 MB VirtualTileSlabPool without self-oscillating once filled, and
+        // immediately pauses/drains if headroom dips below 256 MB!
+        const auto b_slab_tr_empty = compute_memory_budgets(
+            9649ULL * kMB, 9294ULL * kMB, 12ULL * kMB, 0ULL, 2048u, 384u, 5534ULL * kMB);
+        const auto b_slab_tr_full = compute_memory_budgets(
+            9649ULL * kMB, 9358ULL * kMB, 12ULL * kMB, 64ULL * kMB, 2048u, 384u, 5534ULL * kMB);
+        const auto b_slab_tr_tight = compute_memory_budgets(
+            9649ULL * kMB, 9420ULL * kMB, 12ULL * kMB, 64ULL * kMB, 2048u, 384u, 5534ULL * kMB);
+        if (b_slab_tr_empty.pause_slab_pool || b_slab_tr_empty.eff_slab_pool_bytes != 64ULL * kMB ||
+            b_slab_tr_full.pause_slab_pool  || b_slab_tr_full.eff_slab_pool_bytes  != 64ULL * kMB ||
+            !b_slab_tr_tight.pause_slab_pool) {
+            std::printf("  [FAIL] Slab transient floor mismatch: empty(ps=%d slab=%llu) full(ps=%d slab=%llu) tight(ps=%d)\n",
+                        int(b_slab_tr_empty.pause_slab_pool), static_cast<unsigned long long>(b_slab_tr_empty.eff_slab_pool_bytes),
+                        int(b_slab_tr_full.pause_slab_pool),  static_cast<unsigned long long>(b_slab_tr_full.eff_slab_pool_bytes),
+                        int(b_slab_tr_tight.pause_slab_pool));
+            ++fails;
+        }
     }
 
     // 2. ShardedCompositeLRU::trim_to_bytes and early 64 MB LZ4 compression trigger
