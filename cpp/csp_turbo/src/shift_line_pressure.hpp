@@ -36,6 +36,14 @@
 //   - Passively tracks raw settled stylus pressure from MouseDown/MouseDrag/MouseUp
 //     per canvas_model (16-entry LRU) with a pen-lift tail filter so trailing lift-off
 //     packets (0.00 / falling ramp / ADC bounce) never zero out Point A's pressure.
+//   - On Shift + Stylus MouseDown (normal brush mode with PrevPts and modifier 0x64
+//     active), defers PWBrushTool::MouseDown while sampling incoming stylus packets
+//     to capture the real peak pressure ramp at Point B (avoiding the ~0.01-0.05
+//     initial nib-contact packet). Stationary presses commit on MouseUp with the
+//     anchor coordinates and peak pressure (replaying modifier 0x64 via ToolCtx::
+//     IsModifierActive even if Shift was already released); Shift+Click-and-Drag
+//     commits as soon as the cursor moves >= 8 DPI-scaled screen px from anchor,
+//     then seamlessly forwards freehand MouseDrag packets.
 //   - On DrawStraightLine (enabled + stylus input), resolves (P_A, P_B), clamps BOTH
 //     endpoints to the live configured [min_pressure, max_pressure] bounds (default
 //     [0.01, 1.00]; inverted bounds auto-normalized), carries the clamped painted P_B
@@ -75,9 +83,20 @@ struct ShiftLineCspOffsets {
     static constexpr size_t kEvCanvasX     = 0x80; // double
     static constexpr size_t kEvCanvasY     = 0x88; // double
     static constexpr size_t kEvPressure    = 0xA0; // double
+    static constexpr size_t kEvTiltA       = 0xA8; // int32_t
+    static constexpr size_t kEvTiltB       = 0xAC; // int32_t
+    static constexpr size_t kEvRotation    = 0xB0; // int32_t
     static constexpr size_t kEvDeviceType  = 0xB8; // int32_t (1=Mouse, 2=Pen, 3=Eraser, 4=Touch)
     static constexpr size_t kEvIsPreview   = 0xC0; // int32_t (0=real, nonzero=preview)
     static constexpr size_t kEvTimestampMs = 0xD0; // int64_t
+
+    // PWBrushTool / ToolContext / PWCanvasModel (verified in 5.2.1.0 disassembly)
+    static constexpr size_t  kToolCurveActiveFlag   = 0x278; // int32_t (nonzero in figure/curve subtools)
+    static constexpr size_t  kToolCtxModVecBeg      = 0x130; // const int32_t* (ToolCtx::IsModifierActive 0x2B0CCF0)
+    static constexpr size_t  kToolCtxModVecEnd      = 0x138; // const int32_t*
+    static constexpr size_t  kCanvasModelPrevPtsPtr = 0x2D8; // const void* -> { beg, end } (GetPrevPts 0x2A81D60)
+    static constexpr size_t  kPrevPtStride          = 0x20;  // sizeof(SBrushStraightLineOrigin)
+    static constexpr int32_t kModIdStraightLine     = 0x64;  // Shift straight-line logical modifier ID
 
     // StrokeParams (rdx in PWBrushToolStroke::DrawStraightLine, RVA 0x326A270)
     static constexpr size_t kParamsPointBX        = 0x50; // double
@@ -117,6 +136,35 @@ struct ShiftLineMouseSample {
     int64_t     timestamp_ms = 0;
 };
 
+struct ShiftLineMouseEventPatch {
+    double  x            = 0.0;
+    double  y            = 0.0;
+    double  pressure     = 1.0;
+    int32_t tilt_a       = 0;
+    int32_t tilt_b       = 0;
+    int32_t rotation     = 0;
+    int32_t device_type  = 0;
+    int32_t is_preview   = 0;
+    int64_t timestamp_ms = 0;
+};
+
+struct ShiftLineMouseEventFull {
+    void*                    tool_ctx     = nullptr;
+    void*                    canvas_view  = nullptr;
+    const void*              canvas_model = nullptr;
+    ShiftLineMouseEventPatch patch{};
+};
+
+struct ShiftLineDeferredCommit {
+    bool                     should_commit      = false;
+    bool                     is_drag_commit     = false;
+    void*                    tool_ctx           = nullptr;
+    const void*              canvas_model       = nullptr;
+    double                   raw_peak_pressure  = 1.0;
+    double                   clamped_b_pressure = 1.0;
+    ShiftLineMouseEventPatch anchor_patch{};
+};
+
 struct ShiftLinePressureConfig {
     bool     enabled          = true;
     uint32_t min_pressure_pct = 1u;   // 1..100 -> 0.01..1.00
@@ -124,15 +172,18 @@ struct ShiftLinePressureConfig {
 };
 
 struct ShiftLinePressureStats {
-    uint64_t shift_lines_enhanced = 0;
-    uint64_t points_modulated     = 0;
-    uint64_t mouse_fallbacks      = 0;
-    uint64_t lift_tail_filtered   = 0;
-    uint64_t bypass_disabled      = 0;
-    uint64_t finish_rejected      = 0;
-    uint64_t bounds_clamped       = 0;
-    double   last_p_start         = 1.0;
-    double   last_p_end           = 1.0;
+    uint64_t shift_lines_enhanced  = 0;
+    uint64_t points_modulated      = 0;
+    uint64_t mouse_fallbacks       = 0;
+    uint64_t lift_tail_filtered    = 0;
+    uint64_t bypass_disabled       = 0;
+    uint64_t finish_rejected       = 0;
+    uint64_t bounds_clamped        = 0;
+    uint64_t deferred_commits      = 0;
+    uint64_t deferred_drag_commits = 0;
+    uint64_t deferred_cancels      = 0;
+    double   last_p_start          = 1.0;
+    double   last_p_end            = 1.0;
 };
 
 // ============================================================================
@@ -154,6 +205,104 @@ inline bool read_csp_mouse_event_seh(const void* ev, ShiftLineMouseSample* out) 
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+inline bool read_csp_mouse_event_full_seh(const void* ev, ShiftLineMouseEventFull* out) noexcept {
+    if (!ev || !out) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(ev);
+        out->tool_ctx           = *reinterpret_cast<void* const*>(base + ShiftLineCspOffsets::kEvToolCtx);
+        out->canvas_view        = *reinterpret_cast<void* const*>(base + ShiftLineCspOffsets::kEvCanvasView);
+        out->canvas_model       = *reinterpret_cast<void* const*>(base + ShiftLineCspOffsets::kEvCanvasModel);
+        out->patch.x            = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvCanvasX);
+        out->patch.y            = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvCanvasY);
+        out->patch.pressure     = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvPressure);
+        out->patch.tilt_a       = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kEvTiltA);
+        out->patch.tilt_b       = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kEvTiltB);
+        out->patch.rotation     = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kEvRotation);
+        out->patch.device_type  = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kEvDeviceType);
+        out->patch.is_preview   = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kEvIsPreview);
+        out->patch.timestamp_ms = *reinterpret_cast<const int64_t*>(base + ShiftLineCspOffsets::kEvTimestampMs);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool patch_csp_mouse_event_seh(void* ev, const ShiftLineMouseEventPatch& patch, bool patch_timestamp) noexcept {
+    if (!ev) return false;
+    __try {
+        auto* base = static_cast<uint8_t*>(ev);
+        *reinterpret_cast<double*>(base + ShiftLineCspOffsets::kEvCanvasX)    = patch.x;
+        *reinterpret_cast<double*>(base + ShiftLineCspOffsets::kEvCanvasY)    = patch.y;
+        *reinterpret_cast<double*>(base + ShiftLineCspOffsets::kEvPressure)   = patch.pressure;
+        *reinterpret_cast<int32_t*>(base + ShiftLineCspOffsets::kEvTiltA)     = patch.tilt_a;
+        *reinterpret_cast<int32_t*>(base + ShiftLineCspOffsets::kEvTiltB)     = patch.tilt_b;
+        *reinterpret_cast<int32_t*>(base + ShiftLineCspOffsets::kEvRotation)  = patch.rotation;
+        *reinterpret_cast<int32_t*>(base + ShiftLineCspOffsets::kEvDeviceType) = patch.device_type;
+        *reinterpret_cast<int32_t*>(base + ShiftLineCspOffsets::kEvIsPreview) = patch.is_preview;
+        if (patch_timestamp) {
+            *reinterpret_cast<int64_t*>(base + ShiftLineCspOffsets::kEvTimestampMs) = patch.timestamp_ms;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool is_csp_brush_mode_plain_seh(const void* brush_tool) noexcept {
+    if (!brush_tool) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(brush_tool);
+        return *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kToolCurveActiveFlag) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool is_csp_shift_line_modifier_active_seh(const void* tool_ctx) noexcept {
+    if (!tool_ctx) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(tool_ctx);
+        const auto beg = *reinterpret_cast<const uintptr_t*>(base + ShiftLineCspOffsets::kToolCtxModVecBeg);
+        const auto end = *reinterpret_cast<const uintptr_t*>(base + ShiftLineCspOffsets::kToolCtxModVecEnd);
+        if (beg == 0u || end <= beg) return false;
+        const size_t bytes = end - beg;
+        if ((bytes & 3u) != 0u) return false;
+        const size_t count = bytes >> 2u;
+        if (count == 0u || count > 256u) return false;
+        const auto* mods = reinterpret_cast<const int32_t*>(beg);
+        for (size_t i = 0; i < count; ++i) {
+            if (mods[i] == ShiftLineCspOffsets::kModIdStraightLine) return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool has_csp_prev_pts_seh(const void* canvas_model) noexcept {
+    if (!canvas_model) return false;
+    __try {
+        const auto* cm_base = static_cast<const uint8_t*>(canvas_model);
+        const auto* vec = *reinterpret_cast<const uint8_t* const*>(cm_base + ShiftLineCspOffsets::kCanvasModelPrevPtsPtr);
+        if (!vec) return false;
+        const auto beg = *reinterpret_cast<const uintptr_t*>(vec + 0x00);
+        const auto end = *reinterpret_cast<const uintptr_t*>(vec + 0x08);
+        if (beg == 0u || end <= beg) return false;
+        const size_t bytes = end - beg;
+        return bytes >= ShiftLineCspOffsets::kPrevPtStride && bytes <= (1024u * ShiftLineCspOffsets::kPrevPtStride);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline void write_out_handled_seh(void* out_handled_ptr, int32_t value) noexcept {
+    if (!out_handled_ptr) return;
+    __try {
+        *static_cast<int32_t*>(out_handled_ptr) = value;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -212,8 +361,9 @@ public:
     static constexpr double   kMaxStylusPressure     = 1.0;
     static constexpr uint32_t kMinPressurePct        = 1u;
     static constexpr uint32_t kMaxPressurePct        = 100u;
-    static constexpr double  kTapDistThresholdPx    = 3.0;
-    static constexpr double  kNearZeroPressure      = 0.015;
+    static constexpr double  kTapDistThresholdPx        = 3.0;
+    static constexpr double  kDeferredDragCommitScreenPx = 8.0;
+    static constexpr double  kNearZeroPressure          = 0.015;
     static constexpr double  kLiftDropRatio         = 0.75;
     static constexpr double  kBounceDropRatio       = 0.50;
     static constexpr double  kBounceRestoreRatio    = 0.70;
@@ -226,8 +376,62 @@ public:
     static constexpr size_t  kFallbackWindowSamples = 8;
     static constexpr size_t  kCanvasSlots           = 16;
 
-    using DrawStraightLineFn = void* (__fastcall*)(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect);
-    using FinishPointsFn     = void  (__fastcall*)(void* stroke, void* out_bbox);
+    using DrawStraightLineFn = void*   (__fastcall*)(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect);
+    using FinishPointsFn     = void    (__fastcall*)(void* stroke, void* out_bbox);
+    using IsModifierActiveFn = int32_t (__fastcall*)(void* tool_ctx, int32_t mod_id);
+
+    enum class DeferredDragAction : uint8_t {
+        NotDeferred = 0,
+        Swallow,
+        CommitAndForward,
+        CancelledSwallow,
+        CancelledForward,
+    };
+
+    enum class DeferredUpAction : uint8_t {
+        NotDeferred = 0,
+        CommitAndFinish,
+        CancelledSwallow,
+    };
+
+    struct ScopedReplayShiftGate {
+        ShiftLinePressureEngine* eng = nullptr;
+        explicit ScopedReplayShiftGate(ShiftLinePressureEngine* e, void* tool_ctx) noexcept : eng(e) {
+            if (eng) eng->arm_replay_shift_gate(tool_ctx);
+        }
+        ~ScopedReplayShiftGate() noexcept {
+            if (eng) eng->disarm_replay_shift_gate();
+        }
+        ScopedReplayShiftGate(const ScopedReplayShiftGate&) = delete;
+        ScopedReplayShiftGate& operator=(const ScopedReplayShiftGate&) = delete;
+    };
+
+    struct ScopedMouseEventPatch {
+        void*                    ev         = nullptr;
+        ShiftLineMouseEventPatch saved{};
+        bool                     active     = false;
+        bool                     patched_ts = false;
+
+        ScopedMouseEventPatch(void* mouse_event, const ShiftLineMouseEventPatch& patch, bool patch_timestamp) noexcept
+            : ev(mouse_event), patched_ts(patch_timestamp) {
+            ShiftLineMouseEventFull cur{};
+            if (ev && detail::read_csp_mouse_event_full_seh(ev, &cur)) {
+                saved  = cur.patch;
+                active = detail::patch_csp_mouse_event_seh(ev, patch, patch_timestamp);
+            }
+        }
+        void restore_now() noexcept {
+            if (active && ev) {
+                (void)detail::patch_csp_mouse_event_seh(ev, saved, patched_ts);
+                active = false;
+            }
+        }
+        ~ScopedMouseEventPatch() noexcept {
+            restore_now();
+        }
+        ScopedMouseEventPatch(const ScopedMouseEventPatch&) = delete;
+        ScopedMouseEventPatch& operator=(const ScopedMouseEventPatch&) = delete;
+    };
 
     ShiftLinePressureEngine() noexcept = default;
 
@@ -420,6 +624,276 @@ public:
         if (filtered_tail) {
             lift_tail_filtered_.fetch_add(1, std::memory_order_relaxed);
         }
+    }
+
+    void abort_active_stroke() noexcept {
+        AcquireSRWLockExclusive(&lock_);
+        active_stroke_.active = false;
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    // ------------------------------------------------------------------------
+    // Deferred Shift+Stylus MouseDown capture (captures real Point B pressure ramp)
+    // ------------------------------------------------------------------------
+    bool has_deferred() const noexcept {
+        return deferred_active_.load(std::memory_order_acquire);
+    }
+
+    bool cancel_deferred() noexcept {
+        if (!deferred_active_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        bool was_active = false;
+        AcquireSRWLockExclusive(&lock_);
+        if (deferred_.active) {
+            deferred_  = DeferredShiftPress{};
+            was_active = true;
+        }
+        deferred_active_.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&lock_);
+        if (was_active) {
+            deferred_cancels_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return was_active;
+    }
+
+    // Returns true iff this MouseDown should be deferred (caller writes *out_handled = 1
+    // and skips g_orig_brush_mouse_down until MouseUp or drag-threshold commit).
+    bool try_begin_deferred_shift_down(
+        void*       brush_tool,
+        const void* mouse_event,
+        double      screen_x,
+        double      screen_y,
+        bool        enabled
+    ) noexcept {
+        // Any stale deferred press from a lost MouseUp (e.g. Alt+Tab) is discarded first.
+        if (deferred_active_.load(std::memory_order_acquire)) {
+            cancel_deferred();
+        }
+        if (!enabled || !brush_tool || !mouse_event) {
+            return false;
+        }
+
+        ShiftLineMouseEventFull full{};
+        if (!detail::read_csp_mouse_event_full_seh(mouse_event, &full)) {
+            return false;
+        }
+        if (!full.tool_ctx || !full.canvas_view || !full.canvas_model) {
+            return false;
+        }
+        if (full.patch.is_preview != 0) {
+            return false;
+        }
+        if (!is_stylus_device(full.patch.device_type)) {
+            return false;
+        }
+        if (!std::isfinite(full.patch.x) || !std::isfinite(full.patch.y)) {
+            return false;
+        }
+        if (!detail::is_csp_brush_mode_plain_seh(brush_tool)) {
+            return false;
+        }
+        if (!detail::is_csp_shift_line_modifier_active_seh(full.tool_ctx)) {
+            return false;
+        }
+        if (!detail::has_csp_prev_pts_seh(full.canvas_model)) {
+            return false;
+        }
+
+        const double raw_p = std::isfinite(full.patch.pressure)
+                                 ? std::clamp(full.patch.pressure, 0.0, 1.0)
+                                 : 0.0;
+
+        AcquireSRWLockExclusive(&lock_);
+        deferred_                 = DeferredShiftPress{};
+        deferred_.active          = true;
+        deferred_.tool_self       = brush_tool;
+        deferred_.tool_ctx        = full.tool_ctx;
+        deferred_.canvas_model    = full.canvas_model;
+        deferred_.anchor_patch    = full.patch;
+        deferred_.peak_pressure   = raw_p;
+        deferred_.peak_tilt_a     = full.patch.tilt_a;
+        deferred_.peak_tilt_b     = full.patch.tilt_b;
+        deferred_.peak_rotation   = full.patch.rotation;
+        deferred_.anchor_screen_x = screen_x;
+        deferred_.anchor_screen_y = screen_y;
+        deferred_active_.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&lock_);
+        return true;
+    }
+
+    DeferredDragAction on_csp_deferred_drag(
+        void*                          brush_tool,
+        const void*                    mouse_event,
+        double                         screen_x,
+        double                         screen_y,
+        double                         drag_threshold_px,
+        const ShiftLinePressureConfig& cfg,
+        ShiftLineDeferredCommit*       out_commit
+    ) noexcept {
+        if (out_commit) *out_commit = ShiftLineDeferredCommit{};
+        if (!deferred_active_.load(std::memory_order_acquire)) {
+            return DeferredDragAction::NotDeferred;
+        }
+        if (!cfg.enabled) {
+            cancel_deferred();
+            return DeferredDragAction::CancelledSwallow;
+        }
+
+        ShiftLineMouseEventFull full{};
+        if (!detail::read_csp_mouse_event_full_seh(mouse_event, &full)) {
+            return DeferredDragAction::Swallow;
+        }
+        if (full.patch.is_preview != 0) {
+            return DeferredDragAction::Swallow;
+        }
+
+        bool cancelled_mismatch = false;
+        bool committed          = false;
+        ShiftLineDeferredCommit commit{};
+
+        AcquireSRWLockExclusive(&lock_);
+        if (!deferred_.active) {
+            ReleaseSRWLockExclusive(&lock_);
+            return DeferredDragAction::NotDeferred;
+        }
+        if (deferred_.tool_self != brush_tool ||
+            (full.canvas_model && deferred_.canvas_model != full.canvas_model)) {
+            deferred_ = DeferredShiftPress{};
+            deferred_active_.store(false, std::memory_order_release);
+            cancelled_mismatch = true;
+        } else {
+            const double raw_p = std::isfinite(full.patch.pressure)
+                                     ? std::clamp(full.patch.pressure, 0.0, 1.0)
+                                     : 0.0;
+            if (raw_p > deferred_.peak_pressure) {
+                deferred_.peak_pressure = raw_p;
+                deferred_.peak_tilt_a   = full.patch.tilt_a;
+                deferred_.peak_tilt_b   = full.patch.tilt_b;
+                deferred_.peak_rotation = full.patch.rotation;
+            }
+
+            const double thresh = (std::isfinite(drag_threshold_px) && drag_threshold_px > 0.0)
+                                      ? drag_threshold_px
+                                      : kDeferredDragCommitScreenPx;
+            const double dist = (std::isfinite(screen_x) && std::isfinite(screen_y) &&
+                                 std::isfinite(deferred_.anchor_screen_x) &&
+                                 std::isfinite(deferred_.anchor_screen_y))
+                                    ? std::hypot(screen_x - deferred_.anchor_screen_x,
+                                                 screen_y - deferred_.anchor_screen_y)
+                                    : 0.0;
+
+            if (dist >= thresh) {
+                commit = build_deferred_commit_locked(cfg, /*is_drag_commit=*/true);
+                deferred_ = DeferredShiftPress{};
+                deferred_active_.store(false, std::memory_order_release);
+                committed = true;
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+
+        if (cancelled_mismatch) {
+            deferred_cancels_.fetch_add(1, std::memory_order_relaxed);
+            return DeferredDragAction::CancelledForward;
+        }
+        if (committed) {
+            deferred_drag_commits_.fetch_add(1, std::memory_order_relaxed);
+            if (out_commit) *out_commit = commit;
+            return DeferredDragAction::CommitAndForward;
+        }
+        return DeferredDragAction::Swallow;
+    }
+
+    DeferredUpAction on_csp_deferred_up(
+        void*                          brush_tool,
+        const void*                    mouse_event,
+        const ShiftLinePressureConfig& cfg,
+        ShiftLineDeferredCommit*       out_commit
+    ) noexcept {
+        if (out_commit) *out_commit = ShiftLineDeferredCommit{};
+        if (!deferred_active_.load(std::memory_order_acquire)) {
+            return DeferredUpAction::NotDeferred;
+        }
+        if (!cfg.enabled) {
+            cancel_deferred();
+            return DeferredUpAction::CancelledSwallow;
+        }
+
+        ShiftLineMouseEventFull full{};
+        const bool have_ev = detail::read_csp_mouse_event_full_seh(mouse_event, &full);
+
+        bool mismatched = false;
+        bool committed  = false;
+        ShiftLineDeferredCommit commit{};
+
+        AcquireSRWLockExclusive(&lock_);
+        if (!deferred_.active) {
+            ReleaseSRWLockExclusive(&lock_);
+            return DeferredUpAction::NotDeferred;
+        }
+        if (deferred_.tool_self != brush_tool ||
+            (have_ev && full.canvas_model && deferred_.canvas_model != full.canvas_model)) {
+            deferred_ = DeferredShiftPress{};
+            deferred_active_.store(false, std::memory_order_release);
+            mismatched = true;
+        } else {
+            if (have_ev && full.patch.is_preview == 0) {
+                const double raw_up = std::isfinite(full.patch.pressure)
+                                          ? std::clamp(full.patch.pressure, 0.0, 1.0)
+                                          : 0.0;
+                if (raw_up > deferred_.peak_pressure) {
+                    deferred_.peak_pressure = raw_up;
+                    deferred_.peak_tilt_a   = full.patch.tilt_a;
+                    deferred_.peak_tilt_b   = full.patch.tilt_b;
+                    deferred_.peak_rotation = full.patch.rotation;
+                }
+            }
+            commit = build_deferred_commit_locked(cfg, /*is_drag_commit=*/false);
+            deferred_ = DeferredShiftPress{};
+            deferred_active_.store(false, std::memory_order_release);
+            committed = true;
+        }
+        ReleaseSRWLockExclusive(&lock_);
+
+        if (mismatched) {
+            deferred_cancels_.fetch_add(1, std::memory_order_relaxed);
+            return DeferredUpAction::NotDeferred;
+        }
+        if (committed) {
+            deferred_commits_.fetch_add(1, std::memory_order_relaxed);
+            if (out_commit) *out_commit = commit;
+            return DeferredUpAction::CommitAndFinish;
+        }
+        return DeferredUpAction::NotDeferred;
+    }
+
+    // TID-scoped Shift modifier replay gate for ToolCtx::IsModifierActive (0x2B0CCF0)
+    void arm_replay_shift_gate(void* tool_ctx) noexcept {
+        replay_shift_tool_ctx_.store(tool_ctx, std::memory_order_relaxed);
+        replay_shift_tid_.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        replay_shift_armed_.store(true, std::memory_order_release);
+    }
+
+    void disarm_replay_shift_gate() noexcept {
+        replay_shift_armed_.store(false, std::memory_order_release);
+        replay_shift_tid_.store(0u, std::memory_order_relaxed);
+        replay_shift_tool_ctx_.store(nullptr, std::memory_order_relaxed);
+    }
+
+    int32_t detour_csp_is_modifier_active(
+        IsModifierActiveFn orig,
+        void*              tool_ctx,
+        int32_t            mod_id
+    ) noexcept {
+        if (mod_id == ShiftLineCspOffsets::kModIdStraightLine &&
+            replay_shift_armed_.load(std::memory_order_acquire) &&
+            replay_shift_tid_.load(std::memory_order_relaxed) == GetCurrentThreadId()) {
+            const void* expected = replay_shift_tool_ctx_.load(std::memory_order_relaxed);
+            if (!expected || expected == tool_ctx) {
+                return 1;
+            }
+        }
+        return orig ? orig(tool_ctx, mod_id) : 0;
     }
 
     // ------------------------------------------------------------------------
@@ -674,9 +1148,12 @@ public:
         s.lift_tail_filtered   = lift_tail_filtered_.load(std::memory_order_relaxed);
         s.bypass_disabled      = bypass_disabled_.load(std::memory_order_relaxed);
         s.finish_rejected      = finish_rejected_.load(std::memory_order_relaxed);
-        s.bounds_clamped       = bounds_clamped_.load(std::memory_order_relaxed);
-        s.last_p_start         = static_cast<double>(last_p_start_milli_.load(std::memory_order_relaxed)) * 0.001;
-        s.last_p_end           = static_cast<double>(last_p_end_milli_.load(std::memory_order_relaxed)) * 0.001;
+        s.bounds_clamped        = bounds_clamped_.load(std::memory_order_relaxed);
+        s.deferred_commits      = deferred_commits_.load(std::memory_order_relaxed);
+        s.deferred_drag_commits = deferred_drag_commits_.load(std::memory_order_relaxed);
+        s.deferred_cancels      = deferred_cancels_.load(std::memory_order_relaxed);
+        s.last_p_start          = static_cast<double>(last_p_start_milli_.load(std::memory_order_relaxed)) * 0.001;
+        s.last_p_end            = static_cast<double>(last_p_end_milli_.load(std::memory_order_relaxed)) * 0.001;
         return s;
     }
 
@@ -695,8 +1172,11 @@ public:
 
     void reset_all() noexcept {
         disarm_straight_line();
+        disarm_replay_shift_gate();
         AcquireSRWLockExclusive(&lock_);
         active_stroke_ = ActiveStroke{};
+        deferred_      = DeferredShiftPress{};
+        deferred_active_.store(false, std::memory_order_release);
         for (auto& slot : canvas_slots_) slot = CanvasSlot{};
         lru_tick_ = 0u;
         ReleaseSRWLockExclusive(&lock_);
@@ -708,6 +1188,9 @@ public:
         bypass_disabled_.store(0u, std::memory_order_relaxed);
         finish_rejected_.store(0u, std::memory_order_relaxed);
         bounds_clamped_.store(0u, std::memory_order_relaxed);
+        deferred_commits_.store(0u, std::memory_order_relaxed);
+        deferred_drag_commits_.store(0u, std::memory_order_relaxed);
+        deferred_cancels_.store(0u, std::memory_order_relaxed);
         last_p_start_milli_.store(1000u, std::memory_order_relaxed);
         last_p_end_milli_.store(1000u, std::memory_order_relaxed);
     }
@@ -738,12 +1221,61 @@ private:
         SamplePoint ring[kMaxRingSamples]{};
     };
 
+    struct DeferredShiftPress {
+        bool                     active          = false;
+        void*                    tool_self       = nullptr;
+        void*                    tool_ctx        = nullptr;
+        const void*              canvas_model    = nullptr;
+        ShiftLineMouseEventPatch anchor_patch{};
+        double                   peak_pressure   = 0.0;
+        int32_t                  peak_tilt_a     = 0;
+        int32_t                  peak_tilt_b     = 0;
+        int32_t                  peak_rotation   = 0;
+        double                   anchor_screen_x = 0.0;
+        double                   anchor_screen_y = 0.0;
+    };
+
     struct CanvasSlot {
         const void* canvas_model   = nullptr;
         double      prev_pressure  = 1.0;
         bool        prev_is_stylus = false;
         uint64_t    last_used_tick = 0;
     };
+
+    ShiftLineDeferredCommit build_deferred_commit_locked(
+        const ShiftLinePressureConfig& cfg,
+        bool                           is_drag_commit
+    ) const noexcept {
+        double lo = kMinStylusPressure;
+        double hi = kMaxStylusPressure;
+        normalize_pressure_bounds(pct_to_pressure(cfg.min_pressure_pct),
+                                  pct_to_pressure(cfg.max_pressure_pct), lo, hi);
+
+        double raw_b = sanitize_stylus_pressure(deferred_.peak_pressure);
+        if (raw_b <= 0.0) {
+            if (const CanvasSlot* slot = find_canvas_slot_locked(deferred_.canvas_model)) {
+                raw_b = std::clamp(slot->prev_pressure, kMinStylusPressure, kMaxStylusPressure);
+            } else {
+                raw_b = 1.0;
+            }
+        }
+        const double clamped_b = std::clamp(raw_b, lo, hi);
+
+        ShiftLineDeferredCommit out{};
+        out.should_commit           = true;
+        out.is_drag_commit          = is_drag_commit;
+        out.tool_ctx                = deferred_.tool_ctx;
+        out.canvas_model            = deferred_.canvas_model;
+        out.raw_peak_pressure       = raw_b;
+        out.clamped_b_pressure      = clamped_b;
+        out.anchor_patch            = deferred_.anchor_patch;
+        out.anchor_patch.pressure   = clamped_b;
+        out.anchor_patch.tilt_a     = deferred_.peak_tilt_a;
+        out.anchor_patch.tilt_b     = deferred_.peak_tilt_b;
+        out.anchor_patch.rotation   = deferred_.peak_rotation;
+        out.anchor_patch.is_preview = 0;
+        return out;
+    }
 
     void push_sample_locked(double pressure, int64_t timestamp_ms) noexcept {
         if (timestamp_ms <= 0 && active_stroke_.ring_count > 0u) {
@@ -919,10 +1451,17 @@ private:
         canvas_slots_[victim].last_used_tick = lru_tick_;
     }
 
-    SRWLOCK      lock_ = SRWLOCK_INIT;
-    ActiveStroke active_stroke_{};
-    CanvasSlot   canvas_slots_[kCanvasSlots]{};
-    uint64_t     lru_tick_ = 0;
+    SRWLOCK            lock_ = SRWLOCK_INIT;
+    ActiveStroke       active_stroke_{};
+    DeferredShiftPress deferred_{};
+    CanvasSlot         canvas_slots_[kCanvasSlots]{};
+    uint64_t           lru_tick_ = 0;
+
+    // Atomic fast-path state for deferred Shift+Stylus capture & modifier replay
+    std::atomic<bool>     deferred_active_{false};
+    std::atomic<bool>     replay_shift_armed_{false};
+    std::atomic<uint32_t> replay_shift_tid_{0u};
+    std::atomic<void*>    replay_shift_tool_ctx_{nullptr};
 
     // Atomic TID-scoped arming gate (zero static PE TLS)
     std::atomic<bool>     armed_{false};
@@ -938,6 +1477,9 @@ private:
     std::atomic<uint64_t> bypass_disabled_{0u};
     std::atomic<uint64_t> finish_rejected_{0u};
     std::atomic<uint64_t> bounds_clamped_{0u};
+    std::atomic<uint64_t> deferred_commits_{0u};
+    std::atomic<uint64_t> deferred_drag_commits_{0u};
+    std::atomic<uint64_t> deferred_cancels_{0u};
     std::atomic<uint32_t> last_p_start_milli_{1000u};
     std::atomic<uint32_t> last_p_end_milli_{1000u};
 };
