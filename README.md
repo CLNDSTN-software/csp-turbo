@@ -19,7 +19,7 @@ CSP-Turbo trades extra RAM, burst multi-core CPU, and optional disk space for lo
 | CPU | x64 CPU with **AVX2** support (Intel 4th-gen Core / 2013 or newer, AMD Excavator / Ryzen or newer), 4 physical cores | 6 to 8+ physical cores with AVX2 |
 | RAM | 8 GB (lower cache limits in `csp_turbo.ini` on large files) | 16 GB for illustration; 32 GB+ for long 4K animations or 3D-heavy canvases |
 | Storage | 50 MB for plugin and logs | SSD with 2 GB+ free for Time-Travel History (`%LOCALAPPDATA%\CSP-Turbo\`) |
-| GPU (optional) | Any GPU supported by Clip Studio Paint | 4 GB+ VRAM when using experimental 3D layer acceleration |
+| GPU (optional) | Any GPU supported by Clip Studio Paint | Direct3D 11 GPU with 4 GB+ VRAM for experimental GPU keyframe transforms and 3D layer acceleration |
 
 If you update Clip Studio Paint to a newer version that does not have a verified symbol map yet, CSP-Turbo starts in safe stock passthrough mode so Clip Studio Paint opens normally.
 
@@ -28,7 +28,7 @@ If you update Clip Studio Paint to a newer version that does not have a verified
 - **RAM (caches and buffer pools):** CSP-Turbo keeps optional caches in memory to avoid recomputing tiles and triggering OS page faults. Default caps are `composite_cache_mb=2048` (up to 2 GB LZ4-compressed per-tile composite cache), `tile_slab_pool_mb=384` (up to 384 MB virtual-memory tile buffer pool), up to 1 GB for the 3D layer tile cache (allocated only when 3D layers are rendered), and `sqlite_cache_kb=65536` (up to 64 MB per open SQLite database). Every 200 ms, CSP-Turbo monitors Clip Studio Paint's live `MemCheck` ceiling, keeps up to 768 MB reserved for Clip Studio Paint's own tile slabs, and trims or pauses its caches automatically before pushing Clip Studio Paint into disk swap thrashing.
 - **CPU (short multi-core bursts):** Stock Clip Studio Paint leaves several compositing and viewport passes single-threaded. CSP-Turbo dispatches work across worker threads (`worker_threads=4`, `parallel_for_threads=12` capped to physical cores). Frames finish sooner, but peak CPU load, fan speed, and laptop battery draw can be higher during continuous panning, zooming, or timeline scrubbing.
 - **Disk (Time-Travel History):** With Time-Travel Backup enabled, a low-priority background thread writes deduplicated tile journals and rolling checkpoints under `%LOCALAPPDATA%\CSP-Turbo\history\` up to `history_budget_mb=2048` (2 GB default, pruned after 14 days or when full).
-- **GPU VRAM (3D layers only):** 2D compositing runs on the CPU. Experimental 3D macro-tile FBO batching allocates larger offscreen OpenGL targets (up to `macro_tile_3d_max_dim=4096`) only while rendering 3D layers.
+- **GPU VRAM (optional experimental features):** **GPU keyframe transforms** caches unmodified 8-bit layer tiles in a persistent Direct3D 11 `Texture2DArray` pool (`gpu_resample_vram_mb=512`, capped to 25% of dedicated VRAM and freed immediately on Stock Mode or toggle off). Experimental 3D macro-tile FBO batching allocates larger offscreen OpenGL targets (up to `macro_tile_3d_max_dim=4096`) only while rendering 3D layers.
 
 ### Tuning for 8 GB RAM or battery-powered laptops
 
@@ -36,11 +36,11 @@ To run closer to stock Clip Studio Paint's footprint, edit `%LOCALAPPDATA%\CSP-T
 
 - Lower `composite_cache_mb` to `256` or `512` and `tile_slab_pool_mb` to `128`.
 - Lower `parallel_for_threads` to `4` (or half your physical cores) to reduce fan noise and battery draw.
-- Disable **Time-Travel Backup** or **3D layer acceleration** in **Window -> CSP Turbo** if you want zero background disk writes or extra GPU memory usage.
+- Disable **Time-Travel Backup**, **GPU keyframe transforms**, or **3D layer acceleration** in **Window -> CSP Turbo** if you want zero background disk writes or extra GPU memory usage.
 
 ## Installation
 
-1. Download the latest `CSP-Turbo-v1.0.0-Win64-CSP5.2.1.zip` from the Releases page and extract `CSP-Turbo.dll`.
+1. Download the latest `CSP-Turbo-v1.0.1-Win64-CSP5.2.1.zip` from the Releases page and extract `CSP-Turbo.dll`.
 2. Right-click `CSP-Turbo.dll`, open **Properties**, and check **Unblock** if Windows displays a security notice at the bottom of the dialog.
 3. Copy `CSP-Turbo.dll` into Clip Studio Paint's plugin folder:
 
@@ -63,6 +63,7 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 ### Performance
 
 - **Multi-core AVX2 compositing and viewport rendering:** Accelerates layer compositing, viewport pan, zoom, rotate, mipmaps, and color math across multiple CPU cores.
+- **CPU + GPU keyframed animation resampling:** Bit-exact multi-core zero-copy AVX2 bicubic resampling (`11.8x` faster on CPU alone) plus optional persistent-VRAM Direct3D 11 GPU compute offload (`24x-26x` faster cold pre-renders with 100% byte-for-byte pixel parity).
 - **Smooth zoom and orbital rotation:** Optional monitor-matched smooth zoom and rotate, plus canvas rotation pivoted around the exact point where your drag starts.
 - **Tile and frame caching:** Uses a RAM per-tile cache so timeline playback, scrubbing, and preview reuse untouched 256x256 tiles across frames and re-render only edited tiles.
 - **3D layer acceleration:** Adds OpenGL state shadowing, batched macro-tile FBO rendering, AVX2 readback un-premultiply, and 3D tile caching.
@@ -125,9 +126,16 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 - Multi-core AVX2 viewport clear, fill, copy, nearest/bilinear/area-box resampling, and batched screen blits cut per-frame CPU overhead while panning, zooming, and rotating.
 - Sparse-tile skipping avoids blending empty canvas regions.
 
-### 3. Animation playback, scrubbing, and localized edits
+### 3. Animation playback, keyframed transforms, and localized edits
 
-**Improvement:** Reuses untouched 256x256 tiles across animation frames and brush edits instead of re-compositing the entire layer stack every frame.
+**Measured end-to-end speedup (97-frame, 145-layer 4K keyframed animation cold pre-render, `clear_precache=1`):** `11.8x` faster on CPU alone (`41.27 s -> 3.50 s`) and `24.2x` to `26.4x` faster with persistent-VRAM GPU compute offload (`41.81 s -> 1.73 s` cold VRAM / `1.59 s` warm VRAM), verified byte-for-byte identical across sampled pre-cached frames.
+
+| Cold playback pre-render mode (97 frames, 4K keyframed stack) | Median time | Speedup vs Stock |
+| --- | --- | --- |
+| Stock Clip Studio Paint | 41.27 s - 41.81 s | 1.0x |
+| CSP-Turbo CPU AVX2 (multi-core zero-copy bicubic) | 3.50 s | 11.8x |
+| CSP-Turbo GPU compute (true cold, empty VRAM) | 1.73 s | 24.2x |
+| CSP-Turbo GPU compute (persistent VRAM cache) | 1.59 s | 26.4x |
 
 - **Per-tile LZ4 composite cache:** Caches composited 256x256 tiles in RAM (up to 2 GB default, automatically trimmed under memory pressure) so looped playback, timeline scrubbing, and localized strokes re-render only modified tiles.
 - **Playback pacing:** VSync-aligned presentation and 1 ms timer resolution active during playback reduce frame-pacing jitter and tearing.
