@@ -1779,6 +1779,358 @@ __forceinline void area_box_ds_accum_box_avx2(
     out_B = sB; out_G = sG; out_R = sR; out_A = sA;
 }
 
+// Out-of-line unrotated all-opaque box_size <= 512 helper:
+// Zero prefix-sum arrays (mid_e - mid_s <= 2 for all box_size in [256, 512]!) ->
+// stack frame stays < 3.4 KB (< 1 Windows guard page), emitting ZERO __chkstk() probes!
+__declspec(noinline) inline void area_box_downscale_unrotated_opaque_avx2(
+    uint32_t* __restrict       dst_rgb,
+    uint8_t*  __restrict       dst_a,
+    const uint32_t* __restrict tile_rgb,
+    int64_t                    u_adj,
+    int64_t                    du_x,
+    int32_t                    count,
+    int32_t                    box_size,
+    uint64_t                   area_denom,
+    int32_t                    base_gx,
+    uint32_t                   col_x0,
+    uint32_t                   strip_w,
+    int32_t                    sy0_l,
+    uint32_t                   wy_t,
+    int32_t                    by_ms,
+    int32_t                    by_me,
+    uint32_t                   wy_b
+) noexcept {
+    alignas(32) uint32_t colB[264], colG[264], colR[264];
+    const __m256i v_0xff = _mm256_set1_epi32(0xFF);
+    const __m256i v_wyt  = _mm256_set1_epi32(static_cast<int32_t>(wy_t));
+    const __m256i v_wyb  = _mm256_set1_epi32(static_cast<int32_t>(wy_b));
+
+    uint32_t k = 0;
+    for (; k + 8u <= strip_w; k += 8u) {
+        const uint32_t gx = col_x0 + k;
+        __m256i accB = _mm256_setzero_si256();
+        __m256i accG = _mm256_setzero_si256();
+        __m256i accR = _mm256_setzero_si256();
+        if (by_ms < by_me) {
+            for (int32_t y = by_ms; y < by_me; ++y) {
+                const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                    tile_rgb + (static_cast<size_t>(y) << 8) + gx));
+                accB = _mm256_add_epi32(accB, _mm256_and_si256(px, v_0xff));
+                accG = _mm256_add_epi32(accG, _mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff));
+                accR = _mm256_add_epi32(accR, _mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff));
+            }
+            accB = _mm256_slli_epi32(accB, 8);
+            accG = _mm256_slli_epi32(accG, 8);
+            accR = _mm256_slli_epi32(accR, 8);
+        }
+        if (wy_t) {
+            const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                tile_rgb + (static_cast<size_t>(sy0_l) << 8) + gx));
+            accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), v_wyt));
+            accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), v_wyt));
+            accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), v_wyt));
+        }
+        if (wy_b) {
+            const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                tile_rgb + (static_cast<size_t>(by_me) << 8) + gx));
+            accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), v_wyb));
+            accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), v_wyb));
+            accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), v_wyb));
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(colB + k), accB);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(colG + k), accG);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(colR + k), accR);
+    }
+    for (; k < strip_w; ++k) {
+        const uint32_t gx = col_x0 + k;
+        uint32_t cB = 0, cG = 0, cR = 0;
+        if (by_ms < by_me) {
+            for (int32_t y = by_ms; y < by_me; ++y) {
+                const uint32_t p = tile_rgb[(static_cast<size_t>(y) << 8) + gx];
+                cB += (p & 0xFFu); cG += ((p >> 8) & 0xFFu); cR += ((p >> 16) & 0xFFu);
+            }
+            cB <<= 8; cG <<= 8; cR <<= 8;
+        }
+        if (wy_t) {
+            const uint32_t p = tile_rgb[(static_cast<size_t>(sy0_l) << 8) + gx];
+            cB += (p & 0xFFu) * wy_t; cG += ((p >> 8) & 0xFFu) * wy_t; cR += ((p >> 16) & 0xFFu) * wy_t;
+        }
+        if (wy_b) {
+            const uint32_t p = tile_rgb[(static_cast<size_t>(by_me) << 8) + gx];
+            cB += (p & 0xFFu) * wy_b; cG += ((p >> 8) & 0xFFu) * wy_b; cR += ((p >> 16) & 0xFFu) * wy_b;
+        }
+        colB[k] = cB; colG[k] = cG; colR[k] = cR;
+    }
+    // Sentinel zeros at [strip_w] and [strip_w + 1] (strip_w <= 256 -> max idx 257 < 264)
+    colB[strip_w] = 0u; colB[strip_w + 1u] = 0u;
+    colG[strip_w] = 0u; colG[strip_w + 1u] = 0u;
+    colR[strip_w] = 0u; colR[strip_w + 1u] = 0u;
+
+    std::memset(dst_a, 0xFF, static_cast<size_t>(count));
+    const uint64_t D = area_denom << 1;
+    const uint32_t magic = static_cast<uint32_t>(((1ULL << 48) + D - 1ULL) / D);
+    const __m256i v_magic      = _mm256_set1_epi64x(static_cast<int64_t>(magic));
+    const __m256i v_area       = _mm256_set1_epi64x(static_cast<int64_t>(area_denom));
+    const __m128i v_mask_hi128 = _mm_set1_epi32(static_cast<int32_t>(0xFF000000u));
+
+    int32_t i = 0;
+    int64_t u = u_adj;
+    for (; i + 4 <= count; i += 4) {
+        alignas(16) uint32_t sB[4], sG[4], sR[4];
+        for (int lane = 0; lane < 4; ++lane) {
+            const int32_t  xf      = csp_fp16_to_fp8(u);
+            u += du_x;
+            const uint32_t sx0_l   = static_cast<uint32_t>((xf >> 8) - base_gx);
+            const uint32_t fx0     = static_cast<uint32_t>(xf & 0xFF);
+            const uint32_t wx_l    = fx0 ? (256u - fx0) : 0u;
+            const uint32_t mid_s   = sx0_l + (fx0 ? 1u : 0u);
+            const int32_t  x1      = xf + box_size;
+            const uint32_t mid_e   = static_cast<uint32_t>((x1 >> 8) - base_gx);
+            const uint32_t wx_r    = static_cast<uint32_t>(x1 & 0xFF);
+            // For box_size in [256, 512], mid_cnt = mid_e - mid_s is strictly in {0, 1, 2}!
+            const uint32_t mid_cnt = mid_e - mid_s;
+            const uint32_t m1      = (mid_cnt >= 1u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t m2      = (mid_cnt >= 2u) ? 0xFFFFFFFFu : 0u;
+            const uint32_t midB    = (colB[mid_s] & m1) + (colB[mid_s + 1u] & m2);
+            const uint32_t midG    = (colG[mid_s] & m1) + (colG[mid_s + 1u] & m2);
+            const uint32_t midR    = (colR[mid_s] & m1) + (colR[mid_s + 1u] & m2);
+            sB[lane] = wx_l * colB[sx0_l] + (midB << 8) + wx_r * colB[mid_e];
+            sG[lane] = wx_l * colG[sx0_l] + (midG << 8) + wx_r * colG[mid_e];
+            sR[lane] = wx_l * colR[sx0_l] + (midR << 8) + wx_r * colR[mid_e];
+        }
+        const __m256i qB = _mm256_srli_epi64(_mm256_mul_epu32(
+            _mm256_add_epi64(_mm256_slli_epi64(_mm256_cvtepu32_epi64(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(sB))), 1), v_area), v_magic), 48);
+        const __m256i qG = _mm256_srli_epi64(_mm256_mul_epu32(
+            _mm256_add_epi64(_mm256_slli_epi64(_mm256_cvtepu32_epi64(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(sG))), 1), v_area), v_magic), 48);
+        const __m256i qR = _mm256_srli_epi64(_mm256_mul_epu32(
+            _mm256_add_epi64(_mm256_slli_epi64(_mm256_cvtepu32_epi64(
+                _mm_load_si128(reinterpret_cast<const __m128i*>(sR))), 1), v_area), v_magic), 48);
+        const __m256i rgb64 = _mm256_or_si256(_mm256_or_si256(qB, _mm256_slli_epi64(qG, 8)),
+                                              _mm256_slli_epi64(qR, 16));
+        const __m128i lo    = _mm256_castsi256_si128(rgb64);
+        const __m128i hi    = _mm256_extracti128_si256(rgb64, 1);
+        const __m128i rgb4  = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(lo), _mm_castsi128_ps(hi), 0x88));
+        const __m128i old4  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst_rgb + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_rgb + i),
+                         _mm_or_si128(_mm_and_si128(old4, v_mask_hi128), rgb4));
+    }
+    for (; i < count; ++i) {
+        const int32_t  xf      = csp_fp16_to_fp8(u);
+        u += du_x;
+        const uint32_t sx0_l   = static_cast<uint32_t>((xf >> 8) - base_gx);
+        const uint32_t fx0     = static_cast<uint32_t>(xf & 0xFF);
+        const uint32_t wx_l    = fx0 ? (256u - fx0) : 0u;
+        const uint32_t mid_s   = sx0_l + (fx0 ? 1u : 0u);
+        const int32_t  x1      = xf + box_size;
+        const uint32_t mid_e   = static_cast<uint32_t>((x1 >> 8) - base_gx);
+        const uint32_t wx_r    = static_cast<uint32_t>(x1 & 0xFF);
+        const uint32_t mid_cnt = mid_e - mid_s;
+        const uint32_t m1      = (mid_cnt >= 1u) ? 0xFFFFFFFFu : 0u;
+        const uint32_t m2      = (mid_cnt >= 2u) ? 0xFFFFFFFFu : 0u;
+        const uint64_t sB = static_cast<uint64_t>(wx_l * colB[sx0_l] + (((colB[mid_s] & m1) + (colB[mid_s + 1u] & m2)) << 8) + wx_r * colB[mid_e]);
+        const uint64_t sG = static_cast<uint64_t>(wx_l * colG[sx0_l] + (((colG[mid_s] & m1) + (colG[mid_s + 1u] & m2)) << 8) + wx_r * colG[mid_e]);
+        const uint64_t sR = static_cast<uint64_t>(wx_l * colR[sx0_l] + (((colR[mid_s] & m1) + (colR[mid_s + 1u] & m2)) << 8) + wx_r * colR[mid_e]);
+        const uint32_t b8 = static_cast<uint32_t>((((sB << 1) + area_denom) * magic) >> 48);
+        const uint32_t g8 = static_cast<uint32_t>((((sG << 1) + area_denom) * magic) >> 48);
+        const uint32_t r8 = static_cast<uint32_t>((((sR << 1) + area_denom) * magic) >> 48);
+        dst_rgb[i] = (dst_rgb[i] & 0xFF000000u) | (r8 << 16) | (g8 << 8) | b8;
+    }
+}
+
+// Cold out-of-line general unrotated strip helper (mixed-alpha or box_size > 512):
+// Isolating the 12 KB col/pref arrays here keeps area_box_downscale_tile_run_avx2 completely
+// free of __chkstk() stack-probe overhead on rotated (dv_x != 0), 1:1, and all-opaque paths!
+__declspec(noinline) inline void area_box_downscale_unrotated_general_avx2(
+    uint32_t* __restrict       dst_rgb,
+    uint8_t*  __restrict       dst_a,
+    const uint32_t* __restrict tile_rgb,
+    const uint8_t*  __restrict tile_a,
+    int64_t                    u_adj,
+    int64_t                    du_x,
+    int32_t                    count,
+    int32_t                    box_size,
+    uint64_t                   area_denom,
+    uint64_t                   full_a,
+    double                     inv_area,
+    double                     inv_full_a,
+    int32_t                    base_gx,
+    uint32_t                   col_x0,
+    uint32_t                   strip_w,
+    int32_t                    sy0_l,
+    uint32_t                   wy_t,
+    int32_t                    by_ms,
+    int32_t                    by_me,
+    uint32_t                   wy_b
+) noexcept {
+    alignas(32) uint32_t colB[264];
+    alignas(32) uint32_t colG[264];
+    alignas(32) uint32_t colR[264];
+    alignas(32) uint32_t colA[264];
+
+    const __m256i v_0xff = _mm256_set1_epi32(0xFF);
+    const __m256i v_wyt  = _mm256_set1_epi32(static_cast<int32_t>(wy_t));
+    const __m256i v_wyb  = _mm256_set1_epi32(static_cast<int32_t>(wy_b));
+
+    uint32_t k = 0;
+    for (; k + 8u <= strip_w; k += 8u) {
+        const uint32_t gx = col_x0 + k;
+        __m256i accB = _mm256_setzero_si256();
+        __m256i accG = _mm256_setzero_si256();
+        __m256i accR = _mm256_setzero_si256();
+        __m256i accA = _mm256_setzero_si256();
+
+        if (by_ms < by_me) {
+            for (int32_t y = by_ms; y < by_me; ++y) {
+                const uint32_t off = (static_cast<uint32_t>(y) << 8) + gx;
+                uint64_t a64;
+                std::memcpy(&a64, tile_a + off, 8);
+                if (a64 == 0ULL) continue;
+                const __m256i va = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<int64_t>(a64)));
+                const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_rgb + off));
+                accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), va));
+                accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), va));
+                accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), va));
+                accA = _mm256_add_epi32(accA, va);
+            }
+            accB = _mm256_slli_epi32(accB, 8);
+            accG = _mm256_slli_epi32(accG, 8);
+            accR = _mm256_slli_epi32(accR, 8);
+            accA = _mm256_slli_epi32(accA, 8);
+        }
+        if (wy_t) {
+            const uint32_t off = (static_cast<uint32_t>(sy0_l) << 8) + gx;
+            uint64_t a64;
+            std::memcpy(&a64, tile_a + off, 8);
+            if (a64 != 0ULL) {
+                const __m256i va = _mm256_mullo_epi32(
+                    _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<int64_t>(a64))), v_wyt);
+                const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_rgb + off));
+                accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), va));
+                accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), va));
+                accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), va));
+                accA = _mm256_add_epi32(accA, va);
+            }
+        }
+        if (wy_b) {
+            const uint32_t off = (static_cast<uint32_t>(by_me) << 8) + gx;
+            uint64_t a64;
+            std::memcpy(&a64, tile_a + off, 8);
+            if (a64 != 0ULL) {
+                const __m256i va = _mm256_mullo_epi32(
+                    _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<int64_t>(a64))), v_wyb);
+                const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_rgb + off));
+                accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), va));
+                accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), va));
+                accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), va));
+                accA = _mm256_add_epi32(accA, va);
+            }
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(colB + k), accB);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(colG + k), accG);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(colR + k), accR);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(colA + k), accA);
+    }
+    for (; k < strip_w; ++k) {
+        const uint32_t gx = col_x0 + k;
+        uint32_t cB = 0, cG = 0, cR = 0, cA = 0;
+        if (by_ms < by_me) {
+            for (int32_t y = by_ms; y < by_me; ++y) {
+                const uint32_t off = (static_cast<uint32_t>(y) << 8) + gx;
+                const uint32_t a = tile_a[off];
+                if (!a) continue;
+                const uint32_t p = tile_rgb[off];
+                cB += (p & 0xFFu) * a;
+                cG += ((p >> 8) & 0xFFu) * a;
+                cR += ((p >> 16) & 0xFFu) * a;
+                cA += a;
+            }
+            cB <<= 8; cG <<= 8; cR <<= 8; cA <<= 8;
+        }
+        if (wy_t) {
+            const uint32_t off = (static_cast<uint32_t>(sy0_l) << 8) + gx;
+            const uint32_t a = tile_a[off];
+            if (a) {
+                const uint32_t aw = a * wy_t;
+                const uint32_t p = tile_rgb[off];
+                cB += (p & 0xFFu) * aw;
+                cG += ((p >> 8) & 0xFFu) * aw;
+                cR += ((p >> 16) & 0xFFu) * aw;
+                cA += aw;
+            }
+        }
+        if (wy_b) {
+            const uint32_t off = (static_cast<uint32_t>(by_me) << 8) + gx;
+            const uint32_t a = tile_a[off];
+            if (a) {
+                const uint32_t aw = a * wy_b;
+                const uint32_t p = tile_rgb[off];
+                cB += (p & 0xFFu) * aw;
+                cG += ((p >> 8) & 0xFFu) * aw;
+                cR += ((p >> 16) & 0xFFu) * aw;
+                cA += aw;
+            }
+        }
+        colB[k] = cB; colG[k] = cG; colR[k] = cR; colA[k] = cA;
+    }
+    colB[strip_w] = 0u; colG[strip_w] = 0u; colR[strip_w] = 0u; colA[strip_w] = 0u;
+
+    uint64_t prefB[257], prefG[257], prefR[257], prefA[257];
+    uint64_t pB = 0, pG = 0, pR = 0, pA = 0;
+    prefB[0] = 0; prefG[0] = 0; prefR[0] = 0; prefA[0] = 0;
+    for (uint32_t j = 0; j < strip_w; ++j) {
+        pB += colB[j]; prefB[j + 1] = pB;
+        pG += colG[j]; prefG[j + 1] = pG;
+        pR += colR[j]; prefR[j + 1] = pR;
+        pA += colA[j]; prefA[j + 1] = pA;
+    }
+
+    if (pA == 0ULL) {
+        std::memset(dst_a, 0, static_cast<size_t>(count));
+        return;
+    }
+
+    int32_t i = 0;
+    int64_t u = u_adj;
+    for (; i + 4 <= count; i += 4) {
+        uint64_t sB[4], sG[4], sR[4], sA[4];
+        for (int lane = 0; lane < 4; ++lane) {
+            const int32_t  xf    = csp_fp16_to_fp8(u);
+            u += du_x;
+            const uint32_t sx0_l = static_cast<uint32_t>((xf >> 8) - base_gx);
+            const uint32_t fx0   = static_cast<uint32_t>(xf & 0xFF);
+            const uint64_t wx_l  = fx0 ? static_cast<uint64_t>(256u - fx0) : 0ULL;
+            const uint32_t mid_s = sx0_l + (fx0 ? 1u : 0u);
+            const int32_t  x1    = xf + box_size;
+            const uint32_t mid_e = static_cast<uint32_t>((x1 >> 8) - base_gx);
+            const uint64_t wx_r  = static_cast<uint64_t>(x1 & 0xFF);
+            sB[lane] = wx_l * colB[sx0_l] + ((prefB[mid_e] - prefB[mid_s]) << 8) + wx_r * colB[mid_e];
+            sG[lane] = wx_l * colG[sx0_l] + ((prefG[mid_e] - prefG[mid_s]) << 8) + wx_r * colG[mid_e];
+            sR[lane] = wx_l * colR[sx0_l] + ((prefR[mid_e] - prefR[mid_s]) << 8) + wx_r * colR[mid_e];
+            sA[lane] = wx_l * colA[sx0_l] + ((prefA[mid_e] - prefA[mid_s]) << 8) + wx_r * colA[mid_e];
+        }
+        area_box_ds_finalize_4px(dst_rgb + i, dst_a + i, sB, sG, sR, sA,
+                                 area_denom, full_a, inv_area, inv_full_a);
+    }
+    for (; i < count; ++i) {
+        const int32_t  xf    = csp_fp16_to_fp8(u);
+        u += du_x;
+        const uint32_t sx0_l = static_cast<uint32_t>((xf >> 8) - base_gx);
+        const uint32_t fx0   = static_cast<uint32_t>(xf & 0xFF);
+        const uint64_t wx_l  = fx0 ? static_cast<uint64_t>(256u - fx0) : 0ULL;
+        const uint32_t mid_s = sx0_l + (fx0 ? 1u : 0u);
+        const int32_t  x1    = xf + box_size;
+        const uint32_t mid_e = static_cast<uint32_t>((x1 >> 8) - base_gx);
+        const uint64_t wx_r  = static_cast<uint64_t>(x1 & 0xFF);
+        const uint64_t sB = wx_l * colB[sx0_l] + ((prefB[mid_e] - prefB[mid_s]) << 8) + wx_r * colB[mid_e];
+        const uint64_t sG = wx_l * colG[sx0_l] + ((prefG[mid_e] - prefG[mid_s]) << 8) + wx_r * colG[mid_e];
+        const uint64_t sR = wx_l * colR[sx0_l] + ((prefR[mid_e] - prefR[mid_s]) << 8) + wx_r * colR[mid_e];
+        const uint64_t sA = wx_l * colA[sx0_l] + ((prefA[mid_e] - prefA[mid_s]) << 8) + wx_r * colA[mid_e];
+        area_box_ds_finalize_1px(dst_rgb + i, dst_a + i, sB, sG, sR, sA, area_denom, inv_area);
+    }
+}
+
 // Pure standalone in-tile AVX2 Area-Box Downscale run kernel (100.000% bit-exact vs
 // ref_viewport_areabox_downscale_tile_run / stock 0x1434B6660!).
 // Precondition: box_size in [256, 32768], and for every i in [0, count), the entire
@@ -1850,7 +2202,7 @@ inline void area_box_downscale_tile_run_avx2(
             return;
         }
 
-        // General unrotated separable 1D-strip AVX2 vertical collapse + 1D prefix sum!
+        // General unrotated separable 1D-strip AVX2 vertical collapse
         const int32_t  xf_last = csp_fp16_to_fp8(u_adj + static_cast<int64_t>(count - 1) * du_x);
         const int32_t  xf_min  = (xf0 <= xf_last) ? xf0 : xf_last;
         const int32_t  xf_max  = (xf0 >= xf_last) ? xf0 : xf_last;
@@ -1869,10 +2221,7 @@ inline void area_box_downscale_tile_run_avx2(
         const int32_t  by_me   = (y1_fp8 >> 8) - ty0; // in [by_ms, 256]
         const uint32_t wy_b    = static_cast<uint32_t>(y1_fp8 & 0xFF);
 
-        // Fast Path 1A (95%+ of all real CSP viewport downscale frames: box_size <= 512 & all-opaque!):
-        // Quick 32-byte AVX2 opacity scan over the 1..3 rows (~10 cycles total!) -> if all alpha == 255,
-        // factor out 255 completely, stay in 32-bit AVX2 for vertical + prefix + horizontal, and normalize
-        // 4 pixels at once with ONE exact 48-bit Barrett _mm256_mul_epu32 (proven 0 errors for ALL bs in [256, 512])!
+        // Fast Path 1A (95%+ of all real CSP viewport downscale frames: box_size <= 512 & all-opaque!)
         if (box_size <= 512) {
             auto row_all_opaque = [&](int32_t y) noexcept -> bool {
                 const uint8_t* p = tile_a + (static_cast<size_t>(y) << 8) + col_x0;
@@ -1902,314 +2251,17 @@ inline void area_box_downscale_tile_run_avx2(
             if (all_opaque && wy_b && !row_all_opaque(by_me)) all_opaque = false;
 
             if (all_opaque) {
-                alignas(32) uint32_t colB[264], colG[264], colR[264];
-                const __m256i v_0xff = _mm256_set1_epi32(0xFF);
-                const __m256i v_wyt  = _mm256_set1_epi32(static_cast<int32_t>(wy_t));
-                const __m256i v_wyb  = _mm256_set1_epi32(static_cast<int32_t>(wy_b));
-
-                uint32_t k = 0;
-                for (; k + 8u <= strip_w; k += 8u) {
-                    const uint32_t gx = col_x0 + k;
-                    __m256i accB = _mm256_setzero_si256();
-                    __m256i accG = _mm256_setzero_si256();
-                    __m256i accR = _mm256_setzero_si256();
-                    if (by_ms < by_me) {
-                        for (int32_t y = by_ms; y < by_me; ++y) {
-                            const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
-                                tile_rgb + (static_cast<size_t>(y) << 8) + gx));
-                            accB = _mm256_add_epi32(accB, _mm256_and_si256(px, v_0xff));
-                            accG = _mm256_add_epi32(accG, _mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff));
-                            accR = _mm256_add_epi32(accR, _mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff));
-                        }
-                        accB = _mm256_slli_epi32(accB, 8);
-                        accG = _mm256_slli_epi32(accG, 8);
-                        accR = _mm256_slli_epi32(accR, 8);
-                    }
-                    if (wy_t) {
-                        const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
-                            tile_rgb + (static_cast<size_t>(sy0_l) << 8) + gx));
-                        accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), v_wyt));
-                        accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), v_wyt));
-                        accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), v_wyt));
-                    }
-                    if (wy_b) {
-                        const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
-                            tile_rgb + (static_cast<size_t>(by_me) << 8) + gx));
-                        accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), v_wyb));
-                        accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), v_wyb));
-                        accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), v_wyb));
-                    }
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(colB + k), accB);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(colG + k), accG);
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(colR + k), accR);
-                }
-                for (; k < strip_w; ++k) {
-                    const uint32_t gx = col_x0 + k;
-                    uint32_t cB = 0, cG = 0, cR = 0;
-                    if (by_ms < by_me) {
-                        for (int32_t y = by_ms; y < by_me; ++y) {
-                            const uint32_t p = tile_rgb[(static_cast<size_t>(y) << 8) + gx];
-                            cB += (p & 0xFFu); cG += ((p >> 8) & 0xFFu); cR += ((p >> 16) & 0xFFu);
-                        }
-                        cB <<= 8; cG <<= 8; cR <<= 8;
-                    }
-                    if (wy_t) {
-                        const uint32_t p = tile_rgb[(static_cast<size_t>(sy0_l) << 8) + gx];
-                        cB += (p & 0xFFu) * wy_t; cG += ((p >> 8) & 0xFFu) * wy_t; cR += ((p >> 16) & 0xFFu) * wy_t;
-                    }
-                    if (wy_b) {
-                        const uint32_t p = tile_rgb[(static_cast<size_t>(by_me) << 8) + gx];
-                        cB += (p & 0xFFu) * wy_b; cG += ((p >> 8) & 0xFFu) * wy_b; cR += ((p >> 16) & 0xFFu) * wy_b;
-                    }
-                    colB[k] = cB; colG[k] = cG; colR[k] = cR;
-                }
-                colB[strip_w] = 0u; colG[strip_w] = 0u; colR[strip_w] = 0u;
-
-                uint32_t prefB[257], prefG[257], prefR[257];
-                uint32_t pB = 0u, pG = 0u, pR = 0u;
-                prefB[0] = 0u; prefG[0] = 0u; prefR[0] = 0u;
-                for (uint32_t j = 0; j < strip_w; ++j) {
-                    pB += colB[j]; prefB[j + 1] = pB;
-                    pG += colG[j]; prefG[j + 1] = pG;
-                    pR += colR[j]; prefR[j + 1] = pR;
-                }
-
-                std::memset(dst_a, 0xFF, static_cast<size_t>(count));
-                const uint64_t D = area_denom << 1;
-                const uint32_t magic = static_cast<uint32_t>(((1ULL << 48) + D - 1ULL) / D);
-                const __m256i v_magic      = _mm256_set1_epi64x(static_cast<int64_t>(magic));
-                const __m256i v_area       = _mm256_set1_epi64x(static_cast<int64_t>(area_denom));
-                const __m128i v_mask_hi128 = _mm_set1_epi32(static_cast<int32_t>(0xFF000000u));
-
-                int32_t i = 0;
-                int64_t u = u_adj;
-                for (; i + 4 <= count; i += 4) {
-                    alignas(16) uint32_t sB[4], sG[4], sR[4];
-                    for (int lane = 0; lane < 4; ++lane) {
-                        const int32_t  xf    = csp_fp16_to_fp8(u);
-                        u += du_x;
-                        const uint32_t sx0_l = static_cast<uint32_t>((xf >> 8) - base_gx);
-                        const uint32_t fx0   = static_cast<uint32_t>(xf & 0xFF);
-                        const uint32_t wx_l  = fx0 ? (256u - fx0) : 0u;
-                        const uint32_t mid_s = sx0_l + (fx0 ? 1u : 0u);
-                        const int32_t  x1    = xf + box_size;
-                        const uint32_t mid_e = static_cast<uint32_t>((x1 >> 8) - base_gx);
-                        const uint32_t wx_r  = static_cast<uint32_t>(x1 & 0xFF);
-                        sB[lane] = wx_l * colB[sx0_l] + ((prefB[mid_e] - prefB[mid_s]) << 8) + wx_r * colB[mid_e];
-                        sG[lane] = wx_l * colG[sx0_l] + ((prefG[mid_e] - prefG[mid_s]) << 8) + wx_r * colG[mid_e];
-                        sR[lane] = wx_l * colR[sx0_l] + ((prefR[mid_e] - prefR[mid_s]) << 8) + wx_r * colR[mid_e];
-                    }
-                    const __m256i qB = _mm256_srli_epi64(_mm256_mul_epu32(
-                        _mm256_add_epi64(_mm256_slli_epi64(_mm256_cvtepu32_epi64(
-                            _mm_load_si128(reinterpret_cast<const __m128i*>(sB))), 1), v_area), v_magic), 48);
-                    const __m256i qG = _mm256_srli_epi64(_mm256_mul_epu32(
-                        _mm256_add_epi64(_mm256_slli_epi64(_mm256_cvtepu32_epi64(
-                            _mm_load_si128(reinterpret_cast<const __m128i*>(sG))), 1), v_area), v_magic), 48);
-                    const __m256i qR = _mm256_srli_epi64(_mm256_mul_epu32(
-                        _mm256_add_epi64(_mm256_slli_epi64(_mm256_cvtepu32_epi64(
-                            _mm_load_si128(reinterpret_cast<const __m128i*>(sR))), 1), v_area), v_magic), 48);
-                    const __m256i rgb64 = _mm256_or_si256(_mm256_or_si256(qB, _mm256_slli_epi64(qG, 8)),
-                                                          _mm256_slli_epi64(qR, 16));
-                    const __m128i lo    = _mm256_castsi256_si128(rgb64);
-                    const __m128i hi    = _mm256_extracti128_si256(rgb64, 1);
-                    const __m128i rgb4  = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(lo), _mm_castsi128_ps(hi), 0x88));
-                    const __m128i old4  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst_rgb + i));
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_rgb + i),
-                                     _mm_or_si128(_mm_and_si128(old4, v_mask_hi128), rgb4));
-                }
-                for (; i < count; ++i) {
-                    const int32_t  xf    = csp_fp16_to_fp8(u);
-                    u += du_x;
-                    const uint32_t sx0_l = static_cast<uint32_t>((xf >> 8) - base_gx);
-                    const uint32_t fx0   = static_cast<uint32_t>(xf & 0xFF);
-                    const uint32_t wx_l  = fx0 ? (256u - fx0) : 0u;
-                    const uint32_t mid_s = sx0_l + (fx0 ? 1u : 0u);
-                    const int32_t  x1    = xf + box_size;
-                    const uint32_t mid_e = static_cast<uint32_t>((x1 >> 8) - base_gx);
-                    const uint32_t wx_r  = static_cast<uint32_t>(x1 & 0xFF);
-                    const uint64_t sB = static_cast<uint64_t>(wx_l * colB[sx0_l] + ((prefB[mid_e] - prefB[mid_s]) << 8) + wx_r * colB[mid_e]);
-                    const uint64_t sG = static_cast<uint64_t>(wx_l * colG[sx0_l] + ((prefG[mid_e] - prefG[mid_s]) << 8) + wx_r * colG[mid_e]);
-                    const uint64_t sR = static_cast<uint64_t>(wx_l * colR[sx0_l] + ((prefR[mid_e] - prefR[mid_s]) << 8) + wx_r * colR[mid_e]);
-                    const uint32_t b8 = static_cast<uint32_t>((((sB << 1) + area_denom) * magic) >> 48);
-                    const uint32_t g8 = static_cast<uint32_t>((((sG << 1) + area_denom) * magic) >> 48);
-                    const uint32_t r8 = static_cast<uint32_t>((((sR << 1) + area_denom) * magic) >> 48);
-                    dst_rgb[i] = (dst_rgb[i] & 0xFF000000u) | (r8 << 16) | (g8 << 8) | b8;
-                }
+                area_box_downscale_unrotated_opaque_avx2(
+                    dst_rgb, dst_a, tile_rgb, u_adj, du_x, count, box_size, area_denom,
+                    base_gx, col_x0, strip_w, sy0_l, wy_t, by_ms, by_me, wy_b);
                 return;
             }
         }
 
-        // L1-resident column sums (max 255*255*32768 = 2.13B < UINT32_MAX!) + zero pad at [strip_w]
-        alignas(32) uint32_t colB[264];
-        alignas(32) uint32_t colG[264];
-        alignas(32) uint32_t colR[264];
-        alignas(32) uint32_t colA[264];
-
-        const __m256i v_0xff = _mm256_set1_epi32(0xFF);
-        const __m256i v_wyt  = _mm256_set1_epi32(static_cast<int32_t>(wy_t));
-        const __m256i v_wyb  = _mm256_set1_epi32(static_cast<int32_t>(wy_b));
-
-        // Stage 1: Register-blocked 8-column-wide AVX2 vertical collapse (0 intermediate stores!)
-        uint32_t k = 0;
-        for (; k + 8u <= strip_w; k += 8u) {
-            const uint32_t gx = col_x0 + k;
-            __m256i accB = _mm256_setzero_si256();
-            __m256i accG = _mm256_setzero_si256();
-            __m256i accR = _mm256_setzero_si256();
-            __m256i accA = _mm256_setzero_si256();
-
-            if (by_ms < by_me) {
-                for (int32_t y = by_ms; y < by_me; ++y) {
-                    const uint32_t off = (static_cast<uint32_t>(y) << 8) + gx;
-                    uint64_t a64;
-                    std::memcpy(&a64, tile_a + off, 8);
-                    if (a64 == 0ULL) continue;
-                    const __m256i va = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<int64_t>(a64)));
-                    const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_rgb + off));
-                    accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), va));
-                    accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), va));
-                    accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), va));
-                    accA = _mm256_add_epi32(accA, va);
-                }
-                accB = _mm256_slli_epi32(accB, 8);
-                accG = _mm256_slli_epi32(accG, 8);
-                accR = _mm256_slli_epi32(accR, 8);
-                accA = _mm256_slli_epi32(accA, 8);
-            }
-            if (wy_t) {
-                const uint32_t off = (static_cast<uint32_t>(sy0_l) << 8) + gx;
-                uint64_t a64;
-                std::memcpy(&a64, tile_a + off, 8);
-                if (a64 != 0ULL) {
-                    const __m256i va = _mm256_mullo_epi32(
-                        _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<int64_t>(a64))), v_wyt);
-                    const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_rgb + off));
-                    accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), va));
-                    accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), va));
-                    accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), va));
-                    accA = _mm256_add_epi32(accA, va);
-                }
-            }
-            if (wy_b) {
-                const uint32_t off = (static_cast<uint32_t>(by_me) << 8) + gx;
-                uint64_t a64;
-                std::memcpy(&a64, tile_a + off, 8);
-                if (a64 != 0ULL) {
-                    const __m256i va = _mm256_mullo_epi32(
-                        _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<int64_t>(a64))), v_wyb);
-                    const __m256i px = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile_rgb + off));
-                    accB = _mm256_add_epi32(accB, _mm256_mullo_epi32(_mm256_and_si256(px, v_0xff), va));
-                    accG = _mm256_add_epi32(accG, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 8), v_0xff), va));
-                    accR = _mm256_add_epi32(accR, _mm256_mullo_epi32(_mm256_and_si256(_mm256_srli_epi32(px, 16), v_0xff), va));
-                    accA = _mm256_add_epi32(accA, va);
-                }
-            }
-            _mm256_store_si256(reinterpret_cast<__m256i*>(colB + k), accB);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(colG + k), accG);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(colR + k), accR);
-            _mm256_store_si256(reinterpret_cast<__m256i*>(colA + k), accA);
-        }
-        for (; k < strip_w; ++k) {
-            const uint32_t gx = col_x0 + k;
-            uint32_t cB = 0, cG = 0, cR = 0, cA = 0;
-            if (by_ms < by_me) {
-                for (int32_t y = by_ms; y < by_me; ++y) {
-                    const uint32_t off = (static_cast<uint32_t>(y) << 8) + gx;
-                    const uint32_t a = tile_a[off];
-                    if (!a) continue;
-                    const uint32_t p = tile_rgb[off];
-                    cB += (p & 0xFFu) * a;
-                    cG += ((p >> 8) & 0xFFu) * a;
-                    cR += ((p >> 16) & 0xFFu) * a;
-                    cA += a;
-                }
-                cB <<= 8; cG <<= 8; cR <<= 8; cA <<= 8;
-            }
-            if (wy_t) {
-                const uint32_t off = (static_cast<uint32_t>(sy0_l) << 8) + gx;
-                const uint32_t a = tile_a[off];
-                if (a) {
-                    const uint32_t aw = a * wy_t;
-                    const uint32_t p = tile_rgb[off];
-                    cB += (p & 0xFFu) * aw;
-                    cG += ((p >> 8) & 0xFFu) * aw;
-                    cR += ((p >> 16) & 0xFFu) * aw;
-                    cA += aw;
-                }
-            }
-            if (wy_b) {
-                const uint32_t off = (static_cast<uint32_t>(by_me) << 8) + gx;
-                const uint32_t a = tile_a[off];
-                if (a) {
-                    const uint32_t aw = a * wy_b;
-                    const uint32_t p = tile_rgb[off];
-                    cB += (p & 0xFFu) * aw;
-                    cG += ((p >> 8) & 0xFFu) * aw;
-                    cR += ((p >> 16) & 0xFFu) * aw;
-                    cA += aw;
-                }
-            }
-            colB[k] = cB; colG[k] = cG; colR[k] = cR; colA[k] = cA;
-        }
-        // Sentinel zero-pad at [strip_w] so branchless wx_r * col[mid_e] is always in-bounds!
-        colB[strip_w] = 0u; colG[strip_w] = 0u; colR[strip_w] = 0u; colA[strip_w] = 0u;
-
-        // Stage 2: 1D prefix sums over the tiny L1 strip (<= 256 cols -> ~200 cycles total!)
-        uint64_t prefB[257], prefG[257], prefR[257], prefA[257];
-        uint64_t pB = 0, pG = 0, pR = 0, pA = 0;
-        prefB[0] = 0; prefG[0] = 0; prefR[0] = 0; prefA[0] = 0;
-        for (uint32_t j = 0; j < strip_w; ++j) {
-            pB += colB[j]; prefB[j + 1] = pB;
-            pG += colG[j]; prefG[j + 1] = pG;
-            pR += colR[j]; prefR[j + 1] = pR;
-            pA += colA[j]; prefA[j + 1] = pA;
-        }
-
-        // Fast skip if the entire vertical band is completely transparent!
-        if (pA == 0ULL) {
-            std::memset(dst_a, 0, static_cast<size_t>(count));
-            return;
-        }
-
-        // Stage 3: Branchless O(1) horizontal lookup + 4-pixel-parallel AVX2 exact division!
-        int32_t i = 0;
-        int64_t u = u_adj;
-        for (; i + 4 <= count; i += 4) {
-            uint64_t sB[4], sG[4], sR[4], sA[4];
-            for (int lane = 0; lane < 4; ++lane) {
-                const int32_t  xf    = csp_fp16_to_fp8(u);
-                u += du_x;
-                const uint32_t sx0_l = static_cast<uint32_t>((xf >> 8) - base_gx);
-                const uint32_t fx0   = static_cast<uint32_t>(xf & 0xFF);
-                const uint64_t wx_l  = fx0 ? static_cast<uint64_t>(256u - fx0) : 0ULL;
-                const uint32_t mid_s = sx0_l + (fx0 ? 1u : 0u);
-                const int32_t  x1    = xf + box_size;
-                const uint32_t mid_e = static_cast<uint32_t>((x1 >> 8) - base_gx);
-                const uint64_t wx_r  = static_cast<uint64_t>(x1 & 0xFF);
-                sB[lane] = wx_l * colB[sx0_l] + ((prefB[mid_e] - prefB[mid_s]) << 8) + wx_r * colB[mid_e];
-                sG[lane] = wx_l * colG[sx0_l] + ((prefG[mid_e] - prefG[mid_s]) << 8) + wx_r * colG[mid_e];
-                sR[lane] = wx_l * colR[sx0_l] + ((prefR[mid_e] - prefR[mid_s]) << 8) + wx_r * colR[mid_e];
-                sA[lane] = wx_l * colA[sx0_l] + ((prefA[mid_e] - prefA[mid_s]) << 8) + wx_r * colA[mid_e];
-            }
-            area_box_ds_finalize_4px(dst_rgb + i, dst_a + i, sB, sG, sR, sA,
-                                     area_denom, full_a, inv_area, inv_full_a);
-        }
-        for (; i < count; ++i) {
-            const int32_t  xf    = csp_fp16_to_fp8(u);
-            u += du_x;
-            const uint32_t sx0_l = static_cast<uint32_t>((xf >> 8) - base_gx);
-            const uint32_t fx0   = static_cast<uint32_t>(xf & 0xFF);
-            const uint64_t wx_l  = fx0 ? static_cast<uint64_t>(256u - fx0) : 0ULL;
-            const uint32_t mid_s = sx0_l + (fx0 ? 1u : 0u);
-            const int32_t  x1    = xf + box_size;
-            const uint32_t mid_e = static_cast<uint32_t>((x1 >> 8) - base_gx);
-            const uint64_t wx_r  = static_cast<uint64_t>(x1 & 0xFF);
-            const uint64_t sB = wx_l * colB[sx0_l] + ((prefB[mid_e] - prefB[mid_s]) << 8) + wx_r * colB[mid_e];
-            const uint64_t sG = wx_l * colG[sx0_l] + ((prefG[mid_e] - prefG[mid_s]) << 8) + wx_r * colG[mid_e];
-            const uint64_t sR = wx_l * colR[sx0_l] + ((prefR[mid_e] - prefR[mid_s]) << 8) + wx_r * colR[mid_e];
-            const uint64_t sA = wx_l * colA[sx0_l] + ((prefA[mid_e] - prefA[mid_s]) << 8) + wx_r * colA[mid_e];
-            area_box_ds_finalize_1px(dst_rgb + i, dst_a + i, sB, sG, sR, sA, area_denom, inv_area);
-        }
+        area_box_downscale_unrotated_general_avx2(
+            dst_rgb, dst_a, tile_rgb, tile_a, u_adj, du_x, count, box_size,
+            area_denom, full_a, inv_area, inv_full_a,
+            base_gx, col_x0, strip_w, sy0_l, wy_t, by_ms, by_me, wy_b);
         return;
     }
 
