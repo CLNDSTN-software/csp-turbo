@@ -2013,6 +2013,1918 @@ private:
 };
 
 // ============================================================================
+// ENGINE 81 (v1.0.1, Experimental): Bit-Exact AVX2 8-bit Bicubic Resampler
+// Target: PWOffscreen::BicubicResample @ 0x143472C60 (same ABI as 0x143473E50!)
+//
+// Live 250 Hz profile of heavy keyframed animations proved 98% of cold render
+// time (~38s on a 97-frame keyframed animation!) was spent in stock scalar
+// 0x143472C60 executing 16x 64-bit stack RMWs + 3x 64-bit hardware `idiv`
+// per pixel! Engine 81 builds a contiguous (src_w+3)x(src_h+3) padded halo
+// tile once per call and evaluates Keys a=-1.0 bicubic convolution in AVX2:
+//   - Precomputed 256x4 cubic weight LUT + per-tile X coordinate table
+//   - Fast paths: exact-grid (fx==0 && fy==0), 1D-only (fy==0 or fx==0),
+//     all-transparent 4x4, uniform-alpha 4x4 (6 vpmulld + 3 vpaddd, 0 idiv),
+//     and 53-bit exact AVX2 double mixed-alpha (1 vdivpd, 0 idiv)
+//   - Mathematically 100.000% bit-exact to stock 0x143472C60!
+// ============================================================================
+using BicubicResampleFn = BilinearResampleFn;
+
+struct alignas(16) BicubicWeightsRow {
+    int32_t w[4];
+};
+
+inline const BicubicWeightsRow* bicubic_weights_lut() noexcept {
+    static alignas(64) BicubicWeightsRow s_lut[256];
+    static const bool s_init = []() noexcept {
+        for (int32_t t = 0; t < 256; ++t) {
+            const int32_t u = 256 - t;
+            // Exact match to 0x143473603..0x143473754 (neg eax; cdqe; sar rax, 8)
+            const int64_t w0 = (-static_cast<int64_t>(u * u * t)) >> 8;
+            const int32_t w1 = (((t - 512) * t * t) >> 8) + 65536;
+            const int64_t w2 = (static_cast<int64_t>(u * t + 65536) * static_cast<int64_t>(t)) >> 8;
+            const int64_t w3 = (static_cast<int64_t>((t - 256) * t * t)) >> 8;
+            s_lut[t].w[0] = static_cast<int32_t>(w0);
+            s_lut[t].w[1] = w1;
+            s_lut[t].w[2] = static_cast<int32_t>(w2);
+            s_lut[t].w[3] = static_cast<int32_t>(w3);
+        }
+        return true;
+    }();
+    (void)s_init;
+    return s_lut;
+}
+
+// ============================================================================
+// Engine 81 v2 Shared Bit-Exact AVX2 + FMA3 4x4 Core Helpers
+//   - 8-instruction 2D weight matrix: p_r = srli_epi64(mul_epi32(vwy_r, vwx64), 16)
+//     (exact arithmetic shift in low 32 bits of each 64-bit lane: [w0, -, w1, -, w2, -, w3, -])
+//   - Uniform-alpha: transposed 2-pixel [B,G,R,X] AVX2 integer MAC (0 vphaddd, 0 channel split!)
+//   - Mixed-alpha:   transposed [B,G,R,X] FMA3 double MAC (100% YMM register pipeline, 0 GPR<->XMM,
+//                    0 horizontal reductions, zero-row skip, 100.000% bit-exact to 64-bit idiv!)
+// ============================================================================
+struct BicubicRowWeightsV2 {
+    __m256i p0, p1, p2, p3; // each lane [0,2,4,6] = exact (wy[r]*wx[0..3])>>16
+    int32_t sum_w;
+};
+
+__forceinline void bicubic_compute_wxy_v2(
+    const __m256i vwy0, const __m256i vwy1, const __m256i vwy2, const __m256i vwy3,
+    const int32_t* wx,
+    BicubicRowWeightsV2& out
+) noexcept {
+    const __m256i vwx64 = _mm256_setr_epi64x(wx[0], wx[1], wx[2], wx[3]);
+    out.p0 = _mm256_srli_epi64(_mm256_mul_epi32(vwy0, vwx64), 16);
+    out.p1 = _mm256_srli_epi64(_mm256_mul_epi32(vwy1, vwx64), 16);
+    out.p2 = _mm256_srli_epi64(_mm256_mul_epi32(vwy2, vwx64), 16);
+    out.p3 = _mm256_srli_epi64(_mm256_mul_epi32(vwy3, vwx64), 16);
+    const __m256i sw = _mm256_add_epi32(_mm256_add_epi32(out.p0, out.p1), _mm256_add_epi32(out.p2, out.p3));
+    const __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(sw), _mm256_extracti128_si256(sw, 1));
+    out.sum_w = _mm_cvtsi128_si32(s1) + _mm_extract_epi32(s1, 2);
+}
+
+// Each r0..r3 holds 4 packed BGRX pixels ordered [px0, px2, px1, px3] (matching p_r's [w0,w2] / [w1,w3] lanes!).
+__forceinline uint32_t bicubic_uniform_rgb_0213_v2(
+    const __m128i r0_0213, const __m128i r1_0213, const __m128i r2_0213, const __m128i r3_0213,
+    const BicubicRowWeightsV2& w
+) noexcept {
+    auto mac_row = [](__m128i row_0213, __m256i pr) noexcept -> __m256i {
+        const __m256i w02 = _mm256_shuffle_epi32(pr, _MM_SHUFFLE(0, 0, 0, 0)); // [w0 x4, w2 x4]
+        const __m256i w13 = _mm256_shuffle_epi32(pr, _MM_SHUFFLE(2, 2, 2, 2)); // [w1 x4, w3 x4]
+        const __m256i c02 = _mm256_cvtepu8_epi32(row_0213);
+        const __m256i c13 = _mm256_cvtepu8_epi32(_mm_srli_si128(row_0213, 8));
+        return _mm256_add_epi32(_mm256_mullo_epi32(c02, w02), _mm256_mullo_epi32(c13, w13));
+    };
+    const __m256i acc = _mm256_add_epi32(
+        _mm256_add_epi32(mac_row(r0_0213, w.p0), mac_row(r1_0213, w.p1)),
+        _mm256_add_epi32(mac_row(r2_0213, w.p2), mac_row(r3_0213, w.p3))
+    );
+    const __m128i tot = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    __m128i out32;
+    if (w.sum_w == 65536) {
+        out32 = _mm_srai_epi32(_mm_add_epi32(tot, _mm_set1_epi32(32768)), 16);
+    } else {
+        const __m128i num = _mm_add_epi32(tot, _mm_set1_epi32(w.sum_w >> 1));
+        out32 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_cvtepi32_pd(num), _mm256_set1_pd(static_cast<double>(w.sum_w))));
+    }
+    out32 = _mm_min_epi32(_mm_max_epi32(out32, _mm_setzero_si128()), _mm_set1_epi32(255));
+    const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(out32, _mm_setzero_si128()), _mm_setzero_si128());
+    return static_cast<uint32_t>(_mm_cvtsi128_si32(p8));
+}
+
+// Each r0..r3 holds 4 packed BGRX pixels in natural order [px0, px1, px2, px3].
+// Evaluates exact 2D mixed-alpha bicubic via 64-bit integer AVX2 (vpshufb + vpmovzxbq + vpmuldq + vpaddq):
+// 4x fewer ops than per-pixel FP FMA, skips X channel when kNumCh == 3, 100.000% bit-exact to 64-bit idiv!
+template <int32_t kNumCh = 0>
+__forceinline uint32_t bicubic_mixed_rgb_0123_v2(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    const __m128i r0, const __m128i r1, const __m128i r2, const __m128i r3,
+    const __m256i vaw0, const __m256i vaw1, const __m256i vaw2, const __m256i vaw3,
+    int64_t a_sum
+) noexcept {
+    const __m128i kDeint = _mm_setr_epi8(0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15);
+    __m256i sumB = _mm256_setzero_si256();
+    __m256i sumG = _mm256_setzero_si256();
+    __m256i sumR = _mm256_setzero_si256();
+    __m256i sumX = _mm256_setzero_si256();
+
+    auto acc_row = [&](uint32_t a_row, __m128i px_row, __m256i vaw_r) noexcept {
+        if (a_row == 0u) return;
+        const __m128i d = _mm_shuffle_epi8(px_row, kDeint);
+        sumB = _mm256_add_epi64(sumB, _mm256_mul_epi32(_mm256_cvtepu8_epi64(d), vaw_r));
+        sumG = _mm256_add_epi64(sumG, _mm256_mul_epi32(_mm256_cvtepu8_epi64(_mm_srli_si128(d, 4)), vaw_r));
+        sumR = _mm256_add_epi64(sumR, _mm256_mul_epi32(_mm256_cvtepu8_epi64(_mm_srli_si128(d, 8)), vaw_r));
+        if constexpr (kNumCh != 3) {
+            sumX = _mm256_add_epi64(sumX, _mm256_mul_epi32(_mm256_cvtepu8_epi64(_mm_srli_si128(d, 12)), vaw_r));
+        }
+    };
+    acc_row(a0, r0, vaw0);
+    acc_row(a1, r1, vaw1);
+    acc_row(a2, r2, vaw2);
+    acc_row(a3, r3, vaw3);
+
+    const __m128i sB = _mm_add_epi64(_mm256_castsi256_si128(sumB), _mm256_extracti128_si256(sumB, 1));
+    const __m128i sG = _mm_add_epi64(_mm256_castsi256_si128(sumG), _mm256_extracti128_si256(sumG, 1));
+    const __m128i sR = _mm_add_epi64(_mm256_castsi256_si128(sumR), _mm256_extracti128_si256(sumR, 1));
+    const __m128i sX = (kNumCh == 3) ? _mm_setzero_si128()
+        : _mm_add_epi64(_mm256_castsi256_si128(sumX), _mm256_extracti128_si256(sumX, 1));
+
+    const __m128i vhalf = _mm_set1_epi64x(a_sum >> 1);
+    const __m128i tBG = _mm_add_epi64(_mm_add_epi64(_mm_unpacklo_epi64(sB, sG), _mm_unpackhi_epi64(sB, sG)), vhalf);
+    const __m128i tRX = _mm_add_epi64(_mm_add_epi64(_mm_unpacklo_epi64(sR, sX), _mm_unpackhi_epi64(sR, sX)), vhalf);
+
+    const double dB = static_cast<double>(_mm_cvtsi128_si64(tBG));
+    const double dG = static_cast<double>(_mm_extract_epi64(tBG, 1));
+    const double dR = static_cast<double>(_mm_cvtsi128_si64(tRX));
+    const double dX = (kNumCh == 3) ? 0.0 : static_cast<double>(_mm_extract_epi64(tRX, 1));
+
+    __m256d vq = _mm256_div_pd(_mm256_setr_pd(dB, dG, dR, dX), _mm256_set1_pd(static_cast<double>(a_sum)));
+    vq = _mm256_min_pd(_mm256_max_pd(vq, _mm256_setzero_pd()), _mm256_set1_pd(255.0));
+    const __m128i out32 = _mm256_cvttpd_epi32(vq);
+    const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(out32, _mm_setzero_si128()), _mm_setzero_si128());
+    return static_cast<uint32_t>(_mm_cvtsi128_si32(p8));
+}
+
+// Compute exact mixed-alpha a_sum + per-row vaw0..vaw3 in lane layout [0,2,4,6] matching p0..p3.
+__forceinline int64_t bicubic_mixed_alpha_v2(
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    const BicubicRowWeightsV2& w,
+    __m256i& vaw0, __m256i& vaw1, __m256i& vaw2, __m256i& vaw3
+) noexcept {
+    // Expand 4 alpha bytes [b0,b1,b2,b3] directly into 64-bit-spaced 32-bit lanes [b0,0,b1,0,b2,0,b3,0]
+    const __m256i va0 = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(static_cast<int>(a0)));
+    const __m256i va1 = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(static_cast<int>(a1)));
+    const __m256i va2 = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(static_cast<int>(a2)));
+    const __m256i va3 = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(static_cast<int>(a3)));
+    vaw0 = _mm256_mullo_epi32(va0, w.p0);
+    vaw1 = _mm256_mullo_epi32(va1, w.p1);
+    vaw2 = _mm256_mullo_epi32(va2, w.p2);
+    vaw3 = _mm256_mullo_epi32(va3, w.p3);
+    const __m256i as = _mm256_add_epi32(_mm256_add_epi32(vaw0, vaw1), _mm256_add_epi32(vaw2, vaw3));
+    const __m128i a128 = _mm_add_epi32(_mm256_castsi256_si128(as), _mm256_extracti128_si256(as, 1));
+    return static_cast<int64_t>(_mm_cvtsi128_si32(a128)) + static_cast<int64_t>(_mm_extract_epi32(a128, 2));
+}
+
+// Safely load 4 pixels (12 bytes for rbpp==3, 16 bytes for rbpp==4) as packed BGRX [px0, px1, px2, px3].
+__forceinline __m128i bicubic_load4_natural(const uint8_t* row_ptr, int32_t rbpp) noexcept {
+    if (rbpp == 4) {
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_ptr));
+    }
+    if (rbpp == 3) {
+        // Reads EXACTLY 12 bytes (never touches byte 12..15 -> safe even at last pixel of a tile!)
+        const __m128i lo8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row_ptr));
+        int32_t hi4_val = 0;
+        std::memcpy(&hi4_val, row_ptr + 8, 4);
+        const __m128i raw12 = _mm_unpacklo_epi64(lo8, _mm_cvtsi32_si128(hi4_val));
+        const __m128i kBgrToBgr0 = _mm_setr_epi8(0,1,2,-1, 3,4,5,-1, 6,7,8,-1, 9,10,11,-1);
+        return _mm_shuffle_epi8(raw12, kBgrToBgr0);
+    }
+    if (rbpp == 1) {
+        uint32_t v = 0;
+        std::memcpy(&v, row_ptr, 4);
+        return _mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(v)));
+    }
+    // rbpp == 2
+    uint16_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    std::memcpy(&p0, row_ptr + 0, 2);
+    std::memcpy(&p1, row_ptr + 2, 2);
+    std::memcpy(&p2, row_ptr + 4, 2);
+    std::memcpy(&p3, row_ptr + 6, 2);
+    return _mm_setr_epi32(p0, p1, p2, p3);
+}
+
+// Safely load 4 pixels as packed BGRX pre-permuted to [px0, px2, px1, px3] for bicubic_uniform_rgb_0213_v2.
+__forceinline __m128i bicubic_load4_0213(const uint8_t* row_ptr, int32_t rbpp) noexcept {
+    if (rbpp == 4) {
+        return _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row_ptr)), _MM_SHUFFLE(3, 1, 2, 0));
+    }
+    if (rbpp == 3) {
+        const __m128i lo8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row_ptr));
+        int32_t hi4_val = 0;
+        std::memcpy(&hi4_val, row_ptr + 8, 4);
+        const __m128i raw12 = _mm_unpacklo_epi64(lo8, _mm_cvtsi32_si128(hi4_val));
+        const __m128i kBgrTo0213 = _mm_setr_epi8(0,1,2,-1, 6,7,8,-1, 3,4,5,-1, 9,10,11,-1);
+        return _mm_shuffle_epi8(raw12, kBgrTo0213);
+    }
+    return _mm_shuffle_epi32(bicubic_load4_natural(row_ptr, rbpp), _MM_SHUFFLE(3, 1, 2, 0));
+}
+
+__forceinline uint32_t bicubic_pack_single_px(const uint8_t* p, int32_t rbpp) noexcept {
+    if (!p || rbpp <= 0) return 0xFFFFFFFFu;
+    if (rbpp == 4) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+    if (rbpp == 3) return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
+    if (rbpp == 2) return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+    return static_cast<uint32_t>(p[0]);
+}
+
+__forceinline void bicubic_write_px_u32(uint8_t* dp, uint32_t packed, int32_t num_ch) noexcept {
+    if (num_ch == 3) {
+        dp[0] = static_cast<uint8_t>(packed);
+        dp[1] = static_cast<uint8_t>(packed >> 8);
+        dp[2] = static_cast<uint8_t>(packed >> 16);
+    } else if (num_ch == 4) {
+        std::memcpy(dp, &packed, 4);
+    } else if (num_ch == 1) {
+        dp[0] = static_cast<uint8_t>(packed);
+    } else if (num_ch == 2) {
+        dp[0] = static_cast<uint8_t>(packed);
+        dp[1] = static_cast<uint8_t>(packed >> 8);
+    }
+}
+
+__forceinline void bicubic_write_px_ff(uint8_t* dp, int32_t num_ch) noexcept {
+    if (num_ch == 3) { dp[0] = 0xFF; dp[1] = 0xFF; dp[2] = 0xFF; }
+    else if (num_ch == 4) { const uint32_t ff = 0xFFFFFFFFu; std::memcpy(dp, &ff, 4); }
+    else { for (int32_t c = 0; c < num_ch; ++c) dp[c] = 0xFF; }
+}
+
+template <int32_t kSrcRbpp, bool kSafe16B>
+__forceinline __m128i bicubic_load4_natural_t(const uint8_t* row_ptr, int32_t runtime_rbpp) noexcept {
+    if constexpr (kSrcRbpp == 4) {
+        (void)runtime_rbpp;
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_ptr));
+    } else if constexpr (kSrcRbpp == 3 && kSafe16B) {
+        (void)runtime_rbpp;
+        const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_ptr));
+        const __m128i kBgrToBgr0 = _mm_setr_epi8(0,1,2,-1, 3,4,5,-1, 6,7,8,-1, 9,10,11,-1);
+        return _mm_shuffle_epi8(raw16, kBgrToBgr0);
+    } else if constexpr (kSrcRbpp == 3 && !kSafe16B) {
+        (void)runtime_rbpp;
+        return bicubic_load4_natural(row_ptr, 3);
+    } else {
+        return bicubic_load4_natural(row_ptr, runtime_rbpp);
+    }
+}
+
+template <int32_t kSrcRbpp, bool kSafe16B>
+__forceinline __m128i bicubic_load4_0213_t(const uint8_t* row_ptr, int32_t runtime_rbpp) noexcept {
+    if constexpr (kSrcRbpp == 4) {
+        (void)runtime_rbpp;
+        return _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row_ptr)), _MM_SHUFFLE(3, 1, 2, 0));
+    } else if constexpr (kSrcRbpp == 3 && kSafe16B) {
+        (void)runtime_rbpp;
+        const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_ptr));
+        const __m128i kBgrTo0213 = _mm_setr_epi8(0,1,2,-1, 6,7,8,-1, 3,4,5,-1, 9,10,11,-1);
+        return _mm_shuffle_epi8(raw16, kBgrTo0213);
+    } else if constexpr (kSrcRbpp == 3 && !kSafe16B) {
+        (void)runtime_rbpp;
+        return bicubic_load4_0213(row_ptr, 3);
+    } else {
+        return bicubic_load4_0213(row_ptr, runtime_rbpp);
+    }
+}
+
+template <int32_t kNumCh>
+__forceinline void bicubic_write_px_u32_t(uint8_t* dp, uint32_t packed, int32_t runtime_num_ch) noexcept {
+    if constexpr (kNumCh == 3) {
+        (void)runtime_num_ch;
+        dp[0] = static_cast<uint8_t>(packed);
+        dp[1] = static_cast<uint8_t>(packed >> 8);
+        dp[2] = static_cast<uint8_t>(packed >> 16);
+    } else if constexpr (kNumCh == 4) {
+        (void)runtime_num_ch;
+        std::memcpy(dp, &packed, 4);
+    } else {
+        bicubic_write_px_u32(dp, packed, runtime_num_ch);
+    }
+}
+
+template <int32_t kNumCh>
+__forceinline void bicubic_write_px_ff_t(uint8_t* dp, int32_t runtime_num_ch) noexcept {
+    if constexpr (kNumCh == 3) {
+        (void)runtime_num_ch;
+        dp[0] = 0xFF; dp[1] = 0xFF; dp[2] = 0xFF;
+    } else if constexpr (kNumCh == 4) {
+        (void)runtime_num_ch;
+        const uint32_t ff = 0xFFFFFFFFu;
+        std::memcpy(dp, &ff, 4);
+    } else {
+        bicubic_write_px_ff(dp, runtime_num_ch);
+    }
+}
+
+inline void bicubic_resample_tile_u8(
+    const uint8_t*  pad_a,        // (src_h + 3) * pad_stride, origin (-1,-1) -> pad(0,0)
+    const uint32_t* pad_rgb,      // (src_h + 3) * pad_stride packed BGRX/ch0..3 (or nullptr if num_ch==0)
+    int32_t         pad_stride,
+    int32_t         src_x0,
+    int32_t         src_y0,
+    int32_t         src_w,
+    int32_t         src_h,
+    uint8_t*        dst_rgb,
+    uint8_t*        dst_alpha,
+    int32_t         dst_rstr,
+    int32_t         dst_astr,
+    int32_t         dst_x0,
+    int32_t         dst_y0,
+    int32_t         dst_w,
+    int32_t         dst_h,
+    int32_t         dst_rbpp,
+    int32_t         num_ch,
+    bool            clip_en,
+    int32_t         cx_min,
+    int32_t         cx_max,
+    int32_t         cy_min,
+    int32_t         cy_max,
+    double          scale_x,
+    double          scale_y,
+    double          off_x,
+    double          off_y,
+    uint64_t*       out_opaque_px = nullptr,
+    uint64_t*       out_trans_px  = nullptr,
+    uint64_t*       out_mixed_px  = nullptr
+) noexcept {
+    if (!pad_a || !dst_alpha || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
+    const BicubicWeightsRow* const lut = bicubic_weights_lut();
+    constexpr double kScale32 = 4294967296.0;
+    const int64_t step_x = static_cast<int64_t>(scale_x * kScale32);
+    const int64_t step_y = static_cast<int64_t>(scale_y * kScale32);
+    const int64_t x0_fp  = static_cast<int64_t>((static_cast<double>(dst_x0) * scale_x + off_x) * kScale32);
+    int64_t       y_fp   = static_cast<int64_t>((static_cast<double>(dst_y0) * scale_y + off_y) * kScale32);
+
+    const bool do_rgb = (dst_rgb != nullptr && pad_rgb != nullptr && num_ch > 0 && dst_rbpp >= num_ch);
+
+    // Precompute per-column (ix, fx) once for the whole tile!
+    int32_t s_col_ix[264];
+    uint8_t s_col_fx[264];
+    static thread_local std::vector<int32_t> tl_col_ix;
+    static thread_local std::vector<uint8_t> tl_col_fx;
+    int32_t* col_ix = s_col_ix;
+    uint8_t* col_fx = s_col_fx;
+    if (dst_w > 264) {
+        if (static_cast<int32_t>(tl_col_ix.size()) < dst_w) {
+            tl_col_ix.resize(static_cast<size_t>(dst_w));
+            tl_col_fx.resize(static_cast<size_t>(dst_w));
+        }
+        col_ix = tl_col_ix.data();
+        col_fx = tl_col_fx.data();
+    }
+
+    int32_t x_beg = dst_w;
+    int32_t x_end = 0;
+    {
+        int64_t cx_fp = x0_fp;
+        for (int32_t dx = 0; dx < dst_w; ++dx, cx_fp += step_x) {
+            int32_t ix = static_cast<int32_t>(cx_fp >> 32) - src_x0;
+            uint8_t fx = static_cast<uint8_t>(cx_fp >> 24);
+            if (clip_en) {
+                if (ix < cx_min) { ix = cx_min; fx = 0; }
+                if (ix >= cx_max) { ix = cx_max; fx = 0; }
+            }
+            if (ix < 0 || ix >= src_w) {
+                col_ix[dx] = -1;
+                col_fx[dx] = 0;
+            } else {
+                col_ix[dx] = ix;
+                col_fx[dx] = fx;
+                if (dx < x_beg) x_beg = dx;
+                if (dx + 1 > x_end) x_end = dx + 1;
+            }
+        }
+    }
+    if (x_beg >= x_end) return;
+
+    const __m256i v_bias64 = _mm256_set1_epi64x(1LL << 40);
+    const __m256i v_unb64  = _mm256_set1_epi64x(1LL << 24);
+    const __m256i v_ff32   = _mm256_set1_epi32(0xFF);
+    const __m128i v_zero128 = _mm_setzero_si128();
+    const __m128i v_255_128 = _mm_set1_epi32(255);
+    const __m128i v_half65k = _mm_set1_epi32(32768);
+
+    uint64_t cnt_opaque = 0, cnt_trans = 0, cnt_mixed = 0;
+
+    auto write_rgb_u32 = [&](uint8_t* dp, uint32_t packed) noexcept {
+        if (num_ch == 3) {
+            dp[0] = static_cast<uint8_t>(packed);
+            dp[1] = static_cast<uint8_t>(packed >> 8);
+            dp[2] = static_cast<uint8_t>(packed >> 16);
+        } else if (num_ch == 4) {
+            std::memcpy(dp, &packed, 4);
+        } else if (num_ch == 1) {
+            dp[0] = static_cast<uint8_t>(packed);
+        } else if (num_ch == 2) {
+            dp[0] = static_cast<uint8_t>(packed);
+            dp[1] = static_cast<uint8_t>(packed >> 8);
+        }
+    };
+    auto write_rgb_ff = [&](uint8_t* dp) noexcept {
+        if (num_ch == 3) {
+            dp[0] = 0xFF; dp[1] = 0xFF; dp[2] = 0xFF;
+        } else if (num_ch == 4) {
+            const uint32_t ff = 0xFFFFFFFFu;
+            std::memcpy(dp, &ff, 4);
+        } else {
+            for (int32_t c = 0; c < num_ch; ++c) dp[c] = 0xFF;
+        }
+    };
+    auto load_u32_unaligned = [](const uint8_t* p) noexcept -> uint32_t {
+        uint32_t v;
+        std::memcpy(&v, p, 4);
+        return v;
+    };
+
+    uint8_t* da_row = dst_alpha;
+    uint8_t* dr_row = do_rgb ? dst_rgb : nullptr;
+
+    for (int32_t dy = 0; dy < dst_h; ++dy, y_fp += step_y, da_row += dst_astr, dr_row = dr_row ? (dr_row + dst_rstr) : nullptr) {
+        int32_t iy = static_cast<int32_t>(y_fp >> 32) - src_y0;
+        uint8_t fy = static_cast<uint8_t>(y_fp >> 24);
+        if (clip_en) {
+            if (iy < cy_min) { iy = cy_min; fy = 0; }
+            if (iy >= cy_max) { iy = cy_max; fy = 0; }
+        }
+        if (iy < 0 || iy >= src_h) continue;
+
+        const uint8_t*  pa0 = pad_a + static_cast<size_t>(iy + 0) * static_cast<size_t>(pad_stride);
+        const uint8_t*  pa1 = pa0 + pad_stride;
+        const uint8_t*  pa2 = pa1 + pad_stride;
+        const uint8_t*  pa3 = pa2 + pad_stride;
+
+        const uint32_t* pr0 = do_rgb ? (pad_rgb + static_cast<size_t>(iy + 0) * static_cast<size_t>(pad_stride)) : nullptr;
+        const uint32_t* pr1 = do_rgb ? (pr0 + pad_stride) : nullptr;
+        const uint32_t* pr2 = do_rgb ? (pr1 + pad_stride) : nullptr;
+        const uint32_t* pr3 = do_rgb ? (pr2 + pad_stride) : nullptr;
+
+        if (fy == 0) {
+            // 1D Horizontal-only bicubic (wy = {0, 65536, 0, 0} -> ONLY row pa1/pr1 contributes!)
+            for (int32_t dx = x_beg; dx < x_end; ++dx) {
+                const int32_t ix = col_ix[dx];
+                if (ix < 0) continue;
+                const uint8_t fx = col_fx[dx];
+                uint8_t* dp = dr_row ? (dr_row + static_cast<size_t>(dx) * static_cast<size_t>(dst_rbpp)) : nullptr;
+
+                if (fx == 0) {
+                    const uint8_t a = pa1[ix + 1];
+                    if (a == 0) {
+                        da_row[dx] = 0;
+                        if (dp) write_rgb_ff(dp);
+                        ++cnt_trans;
+                    } else {
+                        da_row[dx] = a;
+                        if (dp) write_rgb_u32(dp, pr1[ix + 1]);
+                        ++cnt_opaque;
+                    }
+                    continue;
+                }
+
+                const uint32_t a4 = load_u32_unaligned(pa1 + ix);
+                if (a4 == 0u) {
+                    da_row[dx] = 0;
+                    if (dp) write_rgb_ff(dp);
+                    ++cnt_trans;
+                    continue;
+                }
+
+                const int32_t* wx = lut[fx].w;
+                const uint32_t a_c = a4 & 0xFFu;
+                if (a4 == a_c * 0x01010101u) {
+                    // Uniform 4-tap horizontal!
+                    const int32_t sum_w = wx[0] + wx[1] + wx[2] + wx[3];
+                    const int64_t a_sum = static_cast<int64_t>(a_c) * static_cast<int64_t>(sum_w);
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (dp) write_rgb_ff(dp);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if (dp) {
+                            const __m128i px4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr1 + ix));
+                            const __m128i vw  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wx));
+                            const __m128i mff = _mm_set1_epi32(0xFF);
+                            const __m128i sb  = _mm_mullo_epi32(_mm_and_si128(px4, mff), vw);
+                            const __m128i sg  = _mm_mullo_epi32(_mm_and_si128(_mm_srli_epi32(px4, 8), mff), vw);
+                            const __m128i sr  = _mm_mullo_epi32(_mm_and_si128(_mm_srli_epi32(px4, 16), mff), vw);
+                            const __m128i s3  = (num_ch == 4) ? _mm_mullo_epi32(_mm_srli_epi32(px4, 24), vw) : v_zero128;
+                            const __m128i h01 = _mm_hadd_epi32(sb, sg);
+                            const __m128i h23 = _mm_hadd_epi32(sr, s3);
+                            const __m128i tot = _mm_hadd_epi32(h01, h23);
+                            __m128i out32;
+                            if (sum_w == 65536) {
+                                out32 = _mm_srai_epi32(_mm_add_epi32(tot, v_half65k), 16);
+                            } else {
+                                const __m128i num = _mm_add_epi32(tot, _mm_set1_epi32(sum_w >> 1));
+                                out32 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_cvtepi32_pd(num), _mm256_set1_pd(static_cast<double>(sum_w))));
+                            }
+                            out32 = _mm_min_epi32(_mm_max_epi32(out32, v_zero128), v_255_128);
+                            const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(out32, v_zero128), v_zero128);
+                            write_rgb_u32(dp, static_cast<uint32_t>(_mm_cvtsi128_si32(p8)));
+                        }
+                    }
+                    ++cnt_opaque;
+                } else {
+                    // Mixed-alpha 4-tap horizontal
+                    const int64_t aw0 = static_cast<int64_t>(pa1[ix + 0]) * wx[0];
+                    const int64_t aw1 = static_cast<int64_t>(pa1[ix + 1]) * wx[1];
+                    const int64_t aw2 = static_cast<int64_t>(pa1[ix + 2]) * wx[2];
+                    const int64_t aw3 = static_cast<int64_t>(pa1[ix + 3]) * wx[3];
+                    const int64_t a_sum = aw0 + aw1 + aw2 + aw3;
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (dp) write_rgb_ff(dp);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if (dp) {
+                            const int64_t half = a_sum >> 1;
+                            const uint32_t p0 = pr1[ix + 0], p1 = pr1[ix + 1], p2 = pr1[ix + 2], p3 = pr1[ix + 3];
+                            const double inv_a = 1.0; (void)inv_a;
+                            const __m256d vd_aw = _mm256_setr_pd(static_cast<double>(aw0), static_cast<double>(aw1),
+                                                                 static_cast<double>(aw2), static_cast<double>(aw3));
+                            auto eval_ch = [&](int shift) noexcept -> uint8_t {
+                                const __m256d vc = _mm256_setr_pd(
+                                    static_cast<double>((p0 >> shift) & 0xFFu), static_cast<double>((p1 >> shift) & 0xFFu),
+                                    static_cast<double>((p2 >> shift) & 0xFFu), static_cast<double>((p3 >> shift) & 0xFFu));
+                                const __m256d prod = _mm256_mul_pd(vc, vd_aw);
+                                const __m128d lo   = _mm256_castpd256_pd128(prod);
+                                const __m128d hi   = _mm256_extractf128_pd(prod, 1);
+                                const __m128d s2   = _mm_add_pd(lo, hi);
+                                const double  cs   = _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+                                const double  num  = cs + static_cast<double>(half);
+                                if (num <= 0.0) return 0u;
+                                const int32_t v = static_cast<int32_t>(num / static_cast<double>(a_sum));
+                                return (v >= 255) ? 255u : static_cast<uint8_t>(v);
+                            };
+                            for (int32_t c = 0; c < num_ch; ++c) dp[c] = eval_ch(c * 8);
+                        }
+                    }
+                    ++cnt_mixed;
+                }
+            }
+            continue;
+        }
+
+        // General 2D bicubic row (fy != 0) — v2 fast AVX2 + FMA3 core
+        const int32_t* wy = lut[fy].w;
+        const __m256i vwy0 = _mm256_set1_epi64x(wy[0]);
+        const __m256i vwy1 = _mm256_set1_epi64x(wy[1]);
+        const __m256i vwy2 = _mm256_set1_epi64x(wy[2]);
+        const __m256i vwy3 = _mm256_set1_epi64x(wy[3]);
+
+        // Cache last fx weights across row (gives 0 weight recompute when scale_x == 1.0!)
+        int32_t last_fx = -1;
+        BicubicRowWeightsV2 rw{};
+
+        for (int32_t dx = x_beg; dx < x_end; ++dx) {
+            const int32_t ix = col_ix[dx];
+            if (ix < 0) continue;
+            const uint8_t fx = col_fx[dx];
+            uint8_t* dp = dr_row ? (dr_row + static_cast<size_t>(dx) * static_cast<size_t>(dst_rbpp)) : nullptr;
+
+            if (fx == 0) {
+                // 1D Vertical-only bicubic (wx = {0, 65536, 0, 0} -> ONLY column ix+1 contributes!)
+                const uint8_t a0 = pa0[ix + 1], a1 = pa1[ix + 1], a2 = pa2[ix + 1], a3 = pa3[ix + 1];
+                if ((a0 | a1 | a2 | a3) == 0u) {
+                    da_row[dx] = 0;
+                    if (dp) write_rgb_ff(dp);
+                    ++cnt_trans;
+                    continue;
+                }
+                const int64_t aw0 = static_cast<int64_t>(a0) * wy[0];
+                const int64_t aw1 = static_cast<int64_t>(a1) * wy[1];
+                const int64_t aw2 = static_cast<int64_t>(a2) * wy[2];
+                const int64_t aw3 = static_cast<int64_t>(a3) * wy[3];
+                const int64_t a_sum = aw0 + aw1 + aw2 + aw3;
+                if (a_sum <= 0) {
+                    da_row[dx] = 0;
+                    if (dp) write_rgb_ff(dp);
+                } else {
+                    da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                    if (dp) {
+                        __m256d vsum = _mm256_mul_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(pr0[ix + 1])))), _mm256_set1_pd(static_cast<double>(aw0)));
+                        vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(pr1[ix + 1])))), _mm256_set1_pd(static_cast<double>(aw1)), vsum);
+                        vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(pr2[ix + 1])))), _mm256_set1_pd(static_cast<double>(aw2)), vsum);
+                        vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(pr3[ix + 1])))), _mm256_set1_pd(static_cast<double>(aw3)), vsum);
+                        __m256d vq = _mm256_div_pd(_mm256_add_pd(vsum, _mm256_set1_pd(static_cast<double>(a_sum >> 1))), _mm256_set1_pd(static_cast<double>(a_sum)));
+                        vq = _mm256_min_pd(_mm256_max_pd(vq, _mm256_setzero_pd()), _mm256_set1_pd(255.0));
+                        const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(_mm256_cvttpd_epi32(vq), v_zero128), v_zero128);
+                        write_rgb_u32(dp, static_cast<uint32_t>(_mm_cvtsi128_si32(p8)));
+                    }
+                }
+                ++cnt_mixed;
+                continue;
+            }
+
+            const uint32_t a0 = load_u32_unaligned(pa0 + ix);
+            const uint32_t a1 = load_u32_unaligned(pa1 + ix);
+            const uint32_t a2 = load_u32_unaligned(pa2 + ix);
+            const uint32_t a3 = load_u32_unaligned(pa3 + ix);
+
+            if ((a0 | a1 | a2 | a3) == 0u) {
+                da_row[dx] = 0;
+                if (dp) write_rgb_ff(dp);
+                ++cnt_trans;
+                continue;
+            }
+
+            if (static_cast<int32_t>(fx) != last_fx) {
+                last_fx = static_cast<int32_t>(fx);
+                bicubic_compute_wxy_v2(vwy0, vwy1, vwy2, vwy3, lut[fx].w, rw);
+            }
+
+            const uint32_t a_c = a0 & 0xFFu;
+            const uint32_t rep = a_c * 0x01010101u;
+            if (((a0 ^ rep) | (a1 ^ rep) | (a2 ^ rep) | (a3 ^ rep)) == 0u) {
+                const int64_t a_sum = static_cast<int64_t>(a_c) * static_cast<int64_t>(rw.sum_w);
+                if (a_sum <= 0) {
+                    da_row[dx] = 0;
+                    if (dp) write_rgb_ff(dp);
+                } else {
+                    da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                    if (dp) {
+                        const __m128i r0 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pr0 + ix)), _MM_SHUFFLE(3, 1, 2, 0));
+                        const __m128i r1 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pr1 + ix)), _MM_SHUFFLE(3, 1, 2, 0));
+                        const __m128i r2 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pr2 + ix)), _MM_SHUFFLE(3, 1, 2, 0));
+                        const __m128i r3 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pr3 + ix)), _MM_SHUFFLE(3, 1, 2, 0));
+                        write_rgb_u32(dp, bicubic_uniform_rgb_0213_v2(r0, r1, r2, r3, rw));
+                    }
+                }
+                ++cnt_opaque;
+            } else {
+                __m256i vaw0, vaw1, vaw2, vaw3;
+                const int64_t a_sum = bicubic_mixed_alpha_v2(a0, a1, a2, a3, rw, vaw0, vaw1, vaw2, vaw3);
+                if (a_sum <= 0) {
+                    da_row[dx] = 0;
+                    if (dp) write_rgb_ff(dp);
+                } else {
+                    da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                    if (dp) {
+                        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr0 + ix));
+                        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr1 + ix));
+                        const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr2 + ix));
+                        const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr3 + ix));
+                        write_rgb_u32(dp, bicubic_mixed_rgb_0123_v2(a0, a1, a2, a3, r0, r1, r2, r3, vaw0, vaw1, vaw2, vaw3, a_sum));
+                    }
+                }
+                ++cnt_mixed;
+            }
+        }
+    }
+
+    if (out_opaque_px) *out_opaque_px += cnt_opaque;
+    if (out_trans_px)  *out_trans_px  += cnt_trans;
+    if (out_mixed_px)  *out_mixed_px  += cnt_mixed;
+}
+
+class BicubicResampleTurbo {
+public:
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> pixels{0};
+    std::atomic<uint64_t> fallbacks{0};
+    std::atomic<uint32_t> fb_mask{0};
+    std::atomic<uint64_t> opaque_px{0};
+    std::atomic<uint64_t> trans_px{0};
+    std::atomic<uint64_t> mixed_px{0};
+    std::atomic<uint32_t> last_src_wh{0};
+    std::atomic<uint32_t> last_dst_wh{0};
+
+    void init(uint8_t* /*exe_base*/) noexcept {
+        fn_lock_seek_    = g_sym_table.helper_fn<SeekFn>("TileAcc::Seek");
+        fn_alpha_ptr_    = +[](void* a) -> void* { return *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(a) + 0x58); };
+        fn_rgb_ptr_      = +[](void* a) -> void* { return *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(a) + 0x60); };
+        fn_alpha_stride_ = +[](void* a) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0xA0); };
+        fn_rgb_stride_   = +[](void* a) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0x98); };
+        fn_alpha_bpp_    = +[](void* a) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0x9C); };
+        fn_rgb_bpp_      = +[](void* a) -> int32_t { return *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(a) + 0x94); };
+        fn_iter_ctor_    = g_sym_table.helper_fn<IterCtorFn>("TileIter::CtorRect");
+        fn_iter_next_    = g_sym_table.helper_fn<IterNextFn>("TileIter::Next");
+        fn_read_col_     = g_sym_table.helper_fn<ReadRightColFn>("Resample::ReadRightCol");
+        fn_read_row_     = g_sym_table.helper_fn<ReadBotRowFn>("Resample::ReadBotRow");
+    }
+
+    void resample(
+        BicubicResampleFn orig,
+        void*             self,
+        const int32_t*    src_rect,
+        const int32_t*    dst_rect,
+        double            scale_x,
+        double            scale_y,
+        double            off_x,
+        double            off_y,
+        bool              track
+    ) noexcept {
+        if (!self || !src_rect || !dst_rect || !fn_lock_seek_ || !fn_iter_ctor_ ||
+            !fn_iter_next_ || !fn_read_col_ || !fn_read_row_) {
+            orig(self, src_rect, dst_rect, scale_x, scale_y, off_x, off_y);
+            return;
+        }
+        const auto* sb       = reinterpret_cast<const uint8_t*>(self);
+        const int32_t ch_b   = *reinterpret_cast<const int32_t*>(sb + 0x290);
+        const int32_t num_ch = *reinterpret_cast<const int32_t*>(sb + 0x294);
+        const int32_t sx0    = src_rect[0], sy0 = src_rect[1], sx1 = src_rect[2], sy1 = src_rect[3];
+        const int32_t src_w  = sx1 - sx0;
+        const int32_t src_h  = sy1 - sy0;
+
+        auto note_fb = [&](uint32_t bit) noexcept {
+            if (track) {
+                fallbacks.fetch_add(1, std::memory_order_relaxed);
+                fb_mask.fetch_or(bit, std::memory_order_relaxed);
+            }
+        };
+
+        if (ch_b != 1 || num_ch < 0 || num_ch > 4 || src_w <= 0 || src_w > 4096 || src_h <= 0 || src_h > 4096) {
+            note_fb((ch_b != 1 ? 1u : 0u) | ((num_ch < 0 || num_ch > 4) ? 2u : 0u) |
+                    ((src_w <= 0 || src_w > 4096 || src_h <= 0 || src_h > 4096) ? 4u : 0u));
+            orig(self, src_rect, dst_rect, scale_x, scale_y, off_x, off_y);
+            return;
+        }
+
+        auto* src_lock = reinterpret_cast<uint8_t*>(self) + 0x08;
+        auto* dst_lock = reinterpret_cast<uint8_t*>(self) + 0x140;
+        const int32_t abpp = fn_alpha_bpp_(dst_lock);
+        const int32_t rbpp = fn_rgb_bpp_(dst_lock);
+        if (abpp != 1 || (num_ch > 0 && (rbpp < num_ch || rbpp > 4)) || (num_ch == 0 && (rbpp < 0 || rbpp > 4))) {
+            note_fb((abpp != 1 ? 8u : 0u) | 16u);
+            orig(self, src_rect, dst_rect, scale_x, scale_y, off_x, off_y);
+            return;
+        }
+
+        const int32_t src_astr = fn_alpha_stride_(src_lock);
+        const int32_t src_rstr = fn_rgb_stride_(src_lock);
+        const int32_t dst_astr = fn_alpha_stride_(dst_lock);
+        const int32_t dst_rstr = fn_rgb_stride_(dst_lock);
+        const int32_t eff_num_ch = (rbpp > 0) ? num_ch : 0;
+        const int32_t eff_rbpp   = (eff_num_ch > 0) ? rbpp : 0;
+
+        // Allocate/reuse thread-local contiguous (src_w + 3) x (src_h + 3) padded halo tile!
+        // pad_stride is padded to a multiple of 8 + extra 4-pixel tail slack so AVX2 16B loads never OOB.
+        const int32_t pad_w      = src_w + 3;
+        const int32_t pad_h      = src_h + 3;
+        const int32_t pad_stride = (pad_w + 7) & ~7;
+        const size_t  pad_elems  = static_cast<size_t>(pad_h) * static_cast<size_t>(pad_stride) + 16u;
+
+        static thread_local std::vector<uint8_t>  tl_pad_a;
+        static thread_local std::vector<uint32_t> tl_pad_rgb;
+        static thread_local std::vector<uint8_t>  tl_strip_a;
+        static thread_local std::vector<uint8_t>  tl_strip_c;
+
+        if (tl_pad_a.size() < pad_elems) tl_pad_a.resize(pad_elems);
+        if (eff_num_ch > 0 && tl_pad_rgb.size() < pad_elems) tl_pad_rgb.resize(pad_elems);
+        const size_t max_strip = static_cast<size_t>(std::max(src_w, src_h)) + 8u;
+        if (tl_strip_a.size() < max_strip) tl_strip_a.resize(max_strip);
+        if (eff_rbpp > 0 && tl_strip_c.size() < max_strip * 4u) tl_strip_c.resize(max_strip * 4u);
+
+        uint8_t*  pad_a   = tl_pad_a.data();
+        uint32_t* pad_rgb = (eff_num_ch > 0) ? tl_pad_rgb.data() : nullptr;
+
+        auto pack_px = [&](const uint8_t* cptr, int32_t idx) noexcept -> uint32_t {
+            if (!cptr || eff_rbpp <= 0) return 0xFFFFFFFFu;
+            const uint8_t* p = cptr + static_cast<size_t>(idx) * static_cast<size_t>(eff_rbpp);
+            if (eff_rbpp == 4) {
+                uint32_t v; std::memcpy(&v, p, 4); return v;
+            }
+            if (eff_rbpp == 3) {
+                return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16);
+            }
+            if (eff_rbpp == 2) {
+                return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+            }
+            return static_cast<uint32_t>(p[0]);
+        };
+
+        auto read_halo_row = [&](int32_t pad_y, int32_t world_y) noexcept {
+            uint8_t*  da = pad_a + static_cast<size_t>(pad_y) * static_cast<size_t>(pad_stride);
+            uint32_t* dr = pad_rgb ? (pad_rgb + static_cast<size_t>(pad_y) * static_cast<size_t>(pad_stride)) : nullptr;
+            uint8_t c_a = 0; uint8_t c_rgb[4]{ 0xFF, 0xFF, 0xFF, 0xFF };
+            // x = sx0 - 1
+            fn_read_row_(self, &c_a, c_rgb, sx0 - 1, world_y, 1, 1, eff_rbpp);
+            da[0] = c_a;
+            if (dr) dr[0] = pack_px(c_rgb, 0);
+            // x = sx0 .. sx1 - 1
+            fn_read_row_(self, da + 1, tl_strip_c.data(), sx0, world_y, src_w, 1, eff_rbpp);
+            if (dr) {
+                if (eff_rbpp == 4) {
+                    std::memcpy(dr + 1, tl_strip_c.data(), static_cast<size_t>(src_w) * 4u);
+                } else {
+                    for (int32_t i = 0; i < src_w; ++i) dr[1 + i] = pack_px(tl_strip_c.data(), i);
+                }
+            }
+            // x = sx1
+            fn_read_row_(self, &c_a, c_rgb, sx1, world_y, 1, 1, eff_rbpp);
+            da[src_w + 1] = c_a;
+            if (dr) dr[src_w + 1] = pack_px(c_rgb, 0);
+            // x = sx1 + 1
+            fn_read_row_(self, &c_a, c_rgb, sx1 + 1, world_y, 1, 1, eff_rbpp);
+            da[src_w + 2] = c_a;
+            if (dr) dr[src_w + 2] = pack_px(c_rgb, 0);
+        };
+
+        auto read_halo_col = [&](int32_t pad_x, int32_t world_x) noexcept {
+            fn_read_col_(self, tl_strip_a.data(), tl_strip_c.data(), world_x, sy0, src_h, src_astr, src_rstr, 1, eff_rbpp);
+            for (int32_t ry = 0; ry < src_h; ++ry) {
+                const size_t idx = static_cast<size_t>(ry + 1) * static_cast<size_t>(pad_stride) + static_cast<size_t>(pad_x);
+                pad_a[idx] = tl_strip_a[static_cast<size_t>(ry)];
+                if (pad_rgb) pad_rgb[idx] = pack_px(tl_strip_c.data(), ry);
+            }
+        };
+
+        // Populate exact 1-px top/left and 2-px right/bottom halo matching 0x143472DA6..0x143473192
+        read_halo_row(0,         sy0 - 1);
+        read_halo_row(src_h + 1, sy1);
+        read_halo_row(src_h + 2, sy1 + 1);
+        read_halo_col(0,         sx0 - 1);
+        read_halo_col(src_w + 1, sx1);
+        read_halo_col(src_w + 2, sx1 + 1);
+
+        // Populate interior [1..src_h][1..src_w] from src_lock
+        fn_lock_seek_(src_lock, sx0, sy0);
+        const auto* src_alpha = reinterpret_cast<const uint8_t*>(fn_alpha_ptr_(src_lock));
+        const auto* src_rgb   = reinterpret_cast<const uint8_t*>(fn_rgb_ptr_(src_lock));
+        const uint8_t def_a   = static_cast<uint8_t>(*reinterpret_cast<const int32_t*>(sb + 0x298) & 0xFF);
+        if (!src_alpha) {
+            for (int32_t ry = 0; ry < src_h; ++ry) {
+                const size_t row_off = static_cast<size_t>(ry + 1) * static_cast<size_t>(pad_stride) + 1u;
+                std::memset(pad_a + row_off, def_a, static_cast<size_t>(src_w));
+                if (pad_rgb) std::memset(pad_rgb + row_off, 0xFF, static_cast<size_t>(src_w) * 4u);
+            }
+        } else {
+            for (int32_t ry = 0; ry < src_h; ++ry) {
+                const size_t row_off = static_cast<size_t>(ry + 1) * static_cast<size_t>(pad_stride) + 1u;
+                std::memcpy(pad_a + row_off, src_alpha + static_cast<size_t>(ry) * static_cast<size_t>(src_astr), static_cast<size_t>(src_w));
+                if (pad_rgb) {
+                    if (!src_rgb) {
+                        std::memset(pad_rgb + row_off, 0xFF, static_cast<size_t>(src_w) * 4u);
+                    } else if (eff_rbpp == 4) {
+                        std::memcpy(pad_rgb + row_off, src_rgb + static_cast<size_t>(ry) * static_cast<size_t>(src_rstr), static_cast<size_t>(src_w) * 4u);
+                    } else {
+                        const uint8_t* sr = src_rgb + static_cast<size_t>(ry) * static_cast<size_t>(src_rstr);
+                        uint32_t* dr = pad_rgb + row_off;
+                        for (int32_t rx = 0; rx < src_w; ++rx) dr[rx] = pack_px(sr, rx);
+                    }
+                }
+            }
+        }
+
+        const bool clip_en = (*reinterpret_cast<const int32_t*>(sb + 0x29C) != 0) &&
+                             (*reinterpret_cast<const int32_t*>(sb + 0x28C) == 0);
+        const int32_t cx_min = clip_en ? (*reinterpret_cast<const int32_t*>(sb + 0x278) - sx0) : 0;
+        const int32_t cx_max = clip_en ? (*reinterpret_cast<const int32_t*>(sb + 0x280) - sx0 - 1) : 0;
+        const int32_t cy_min = clip_en ? (*reinterpret_cast<const int32_t*>(sb + 0x27C) - sy0) : 0;
+        const int32_t cy_max = clip_en ? (*reinterpret_cast<const int32_t*>(sb + 0x284) - sy0 - 1) : 0;
+
+        alignas(16) uint8_t iter_buf[128]{};
+        fn_iter_ctor_(iter_buf, dst_lock, dst_rect, 1);
+
+        int32_t  tr[4]{};
+        uint64_t total_px = 0, op_px = 0, tr_px = 0, mx_px = 0;
+        while (fn_iter_next_(iter_buf, tr) != 0) {
+            fn_lock_seek_(dst_lock, tr[0], tr[1]);
+            auto* dst_alpha = reinterpret_cast<uint8_t*>(fn_alpha_ptr_(dst_lock));
+            auto* dst_rgb   = eff_num_ch > 0 ? reinterpret_cast<uint8_t*>(fn_rgb_ptr_(dst_lock)) : nullptr;
+            if (!dst_alpha) continue;
+            const int32_t tw = tr[2] - tr[0];
+            const int32_t th = tr[3] - tr[1];
+            if (tw <= 0 || th <= 0) continue;
+
+            bicubic_resample_tile_u8(
+                pad_a, pad_rgb, pad_stride,
+                sx0, sy0, src_w, src_h,
+                dst_rgb, dst_alpha, dst_rstr, dst_astr,
+                tr[0], tr[1], tw, th,
+                eff_rbpp, eff_num_ch,
+                clip_en, cx_min, cx_max, cy_min, cy_max,
+                scale_x, scale_y, off_x, off_y,
+                &op_px, &tr_px, &mx_px
+            );
+            total_px += static_cast<uint64_t>(tw) * static_cast<uint64_t>(th);
+        }
+
+        if (track) {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            pixels.fetch_add(total_px, std::memory_order_relaxed);
+            opaque_px.fetch_add(op_px, std::memory_order_relaxed);
+            trans_px.fetch_add(tr_px, std::memory_order_relaxed);
+            mixed_px.fetch_add(mx_px, std::memory_order_relaxed);
+            last_src_wh.store((static_cast<uint32_t>(src_w & 0xFFFF) << 16) | static_cast<uint32_t>(src_h & 0xFFFF), std::memory_order_relaxed);
+            const int32_t dw = dst_rect[2] - dst_rect[0];
+            const int32_t dh = dst_rect[3] - dst_rect[1];
+            last_dst_wh.store((static_cast<uint32_t>(dw & 0xFFFF) << 16) | static_cast<uint32_t>(dh & 0xFFFF), std::memory_order_relaxed);
+        }
+    }
+
+private:
+    using Ptr1Fn         = void*(__fastcall*)(void*);
+    using Int1Fn         = int32_t(__fastcall*)(void*);
+    using SeekFn         = int32_t(__fastcall*)(void*, int32_t, int32_t);
+    using IterCtorFn     = void(__fastcall*)(void*, void*, const int32_t*, int32_t);
+    using IterNextFn     = int32_t(__fastcall*)(void*, int32_t*);
+    using ReadRightColFn = void(__fastcall*)(void*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+    using ReadBotRowFn   = void(__fastcall*)(void*, uint8_t*, uint8_t*, int32_t, int32_t, int32_t, int32_t, int32_t);
+
+    SeekFn         fn_lock_seek_    = nullptr;
+    Ptr1Fn         fn_alpha_ptr_    = nullptr;
+    Ptr1Fn         fn_rgb_ptr_      = nullptr;
+    Int1Fn         fn_alpha_stride_ = nullptr;
+    Int1Fn         fn_rgb_stride_   = nullptr;
+    Int1Fn         fn_alpha_bpp_    = nullptr;
+    Int1Fn         fn_rgb_bpp_      = nullptr;
+    IterCtorFn     fn_iter_ctor_    = nullptr;
+    IterNextFn     fn_iter_next_    = nullptr;
+    ReadRightColFn fn_read_col_     = nullptr;
+    ReadBotRowFn   fn_read_row_     = nullptr;
+};
+
+// ============================================================================
+// ENGINE 81b (v1.0.1, Experimental): Zero-Copy Multi-Core PWOffscreen::ResampleRect
+// Target: PWOffscreen::ResampleRect @ 0x143474E60 (mode == 5 Bicubic, wrap == 0)
+//
+// Live 250 Hz profile of Engine 81 Pass 1 proved:
+//   - 74.5% of total wall time was serialized onto ONE core because CSP's
+//     CompositeSingleLayer (0x1425AE920) holds a coarse folder CriticalSection
+//     across the entire ResampleRect call while all 6 other FastCanvasPool
+//     threads sleep waiting on that lock!
+//   - Stock ResampleRect also looped over every 256x256 source tile (109,666
+//     calls across 97 frames!), invoking ReadRow/ReadCol 1.65M times and copying
+//     36 GB of padded halo buffers.
+//
+// Engine 81b pins only the overlapping 256x256 source TileEntries via CSP's
+// lock-free atomic TileEntry::LockRead (0x1434D1E00), then dispatches disjoint
+// horizontal row strips of each destination tile across ALL cores of a dedicated
+// leaf-compute FastCanvasPool (0 CSP calls, 0 locks, 0 buffer copies, direct
+// AVX2+FMA3 slab reads, 100.000% bit-exact to stock 0x143474E60!).
+// ============================================================================
+using ResampleRectFn = int32_t(__fastcall*)(
+    void*          self,
+    const double*  dst_bounds_d,
+    int32_t*       dst_clip_rect,
+    int32_t        mode,
+    int32_t        flip_x,
+    int32_t        flip_y
+);
+
+struct BicubicTileGrid {
+    const uint8_t* const* raw_tiles = nullptr; // gw * gh array of raw TileBlock* (nullptr = sparse def_a/0xFF)
+    int32_t tx0 = 0, ty0 = 0, gw = 0, gh = 0;  // 256x256 tile grid origin and dims
+    int32_t lock_x0 = 0, lock_y0 = 0, lock_x1 = 0, lock_y1 = 0; // exact [src_lock+0x28..0x34] domain
+    int32_t src_astr = 0, src_rstr = 0, src_rgb_off = 0, src_rbpp = 0;
+    uint8_t def_a = 0;
+
+    __forceinline const uint8_t* tile_raw(int32_t tx, int32_t ty) const noexcept {
+        const int32_t lx = tx - tx0;
+        const int32_t ly = ty - ty0;
+        if (static_cast<uint32_t>(lx) >= static_cast<uint32_t>(gw) ||
+            static_cast<uint32_t>(ly) >= static_cast<uint32_t>(gh)) {
+            return nullptr;
+        }
+        return raw_tiles[static_cast<size_t>(ly) * static_cast<size_t>(gw) + static_cast<size_t>(lx)];
+    }
+
+    __forceinline void sample_point(int32_t wx, int32_t wy, bool do_rgb, uint8_t& out_a, uint32_t& out_px) const noexcept {
+        if (wx < lock_x0 || wx >= lock_x1 || wy < lock_y0 || wy >= lock_y1) {
+            out_a = def_a;
+            out_px = 0xFFFFFFFFu;
+            return;
+        }
+        const uint8_t* raw = tile_raw(wx >> 8, wy >> 8);
+        if (!raw) {
+            out_a = def_a;
+            out_px = 0xFFFFFFFFu;
+            return;
+        }
+        const int32_t lx = wx & 255;
+        const int32_t ly = wy & 255;
+        out_a = raw[static_cast<size_t>(ly) * static_cast<size_t>(src_astr) + static_cast<size_t>(lx)];
+        if (do_rgb) {
+            out_px = bicubic_pack_single_px(
+                raw + src_rgb_off + static_cast<size_t>(ly) * static_cast<size_t>(src_rstr) +
+                static_cast<size_t>(lx) * static_cast<size_t>(src_rbpp),
+                src_rbpp
+            );
+        }
+    }
+};
+
+// Pure leaf worker (template-specialized for zero per-pixel format branches & row-cached tile pointers):
+// Evaluates rows [row_beg .. row_end) of one destination tile directly from BicubicTileGrid.
+template <int32_t kSrcRbpp, int32_t kDstRbpp, int32_t kNumCh>
+inline void bicubic_resample_grid_strip_t(
+    const BicubicTileGrid& grid,
+    const int32_t*         col_ix,       // world ix per dx in [0..dst_w), or INT32_MIN if out of vs_x
+    const uint8_t*         col_fx,       // fractional [0..255] per dx
+    const uint8_t*         col_interior, // 1 iff (ix-1 >= lock_x0 && ix+2 < lock_x1 && (ix&255) in [1..253])
+    int32_t                x_beg,
+    int32_t                x_end,
+    uint8_t*               dst_rgb,
+    uint8_t*               dst_alpha,
+    int32_t                dst_rstr,
+    int32_t                dst_astr,
+    int32_t                dst_y0,
+    int32_t                row_beg,
+    int32_t                row_end,
+    int32_t                dst_rbpp,
+    int32_t                num_ch,
+    bool                   clip_en,
+    int32_t                sx0,
+    int32_t                sy0,
+    int32_t                sx1_m1,
+    int32_t                sy1_m1,
+    int32_t                vs_y0,
+    int32_t                vs_y1,
+    double                 scale_y,
+    double                 off_y,
+    uint64_t*              out_opaque_px = nullptr,
+    uint64_t*              out_trans_px  = nullptr,
+    uint64_t*              out_mixed_px  = nullptr
+) noexcept {
+    if (x_beg >= x_end || row_beg >= row_end || !dst_alpha) return;
+    constexpr bool    kKnownFmt    = (kSrcRbpp > 0 && kDstRbpp > 0 && kNumCh > 0);
+    // When kSrcRbpp == 3 and src_rstr >= 768, limiting interior rows to ly <= 252 ensures row ly+2 <= 254,
+    // leaving an entire >=768-byte row 255 after it so a 2-instruction 16-byte AVX load is strictly in-bounds!
+    constexpr int32_t kLyMax       = (kSrcRbpp == 3) ? 252 : 253;
+    const int32_t     eff_src_rbpp = kKnownFmt ? kSrcRbpp : grid.src_rbpp;
+    const int32_t     eff_dst_rbpp = kKnownFmt ? kDstRbpp : dst_rbpp;
+    const int32_t     eff_num_ch   = kKnownFmt ? kNumCh   : num_ch;
+    const bool        do_rgb       = kKnownFmt ? true : (dst_rgb != nullptr && num_ch > 0 && dst_rbpp >= num_ch && grid.src_rbpp >= num_ch);
+
+    const BicubicWeightsRow* const lut = bicubic_weights_lut();
+    constexpr double kScale32 = 4294967296.0;
+    const int64_t step_y = static_cast<int64_t>(scale_y * kScale32);
+    const int64_t y0_fp  = static_cast<int64_t>((static_cast<double>(dst_y0) * scale_y + off_y) * kScale32);
+    int64_t       y_fp   = y0_fp + static_cast<int64_t>(row_beg) * step_y;
+
+    const __m128i v_zero128 = _mm_setzero_si128();
+    const __m128i v_255_128 = _mm_set1_epi32(255);
+    const __m128i v_half65k = _mm_set1_epi32(32768);
+    const int32_t src_astr  = grid.src_astr;
+    const int32_t src_rstr  = grid.src_rstr;
+    const int32_t src_rgbo  = grid.src_rgb_off;
+    const int32_t grid_tx0  = grid.tx0;
+    const uint32_t grid_gw  = static_cast<uint32_t>(grid.gw);
+    const uint8_t def_a     = grid.def_a;
+    (void)sx0; (void)sx1_m1;
+
+    uint64_t cnt_opaque = 0, cnt_trans = 0, cnt_mixed = 0;
+
+    auto load_u32_unaligned = [](const uint8_t* p) noexcept -> uint32_t {
+        uint32_t v; std::memcpy(&v, p, 4); return v;
+    };
+
+    uint8_t* da_row = dst_alpha + static_cast<size_t>(row_beg) * static_cast<size_t>(dst_astr);
+    uint8_t* dr_row = do_rgb ? (dst_rgb + static_cast<size_t>(row_beg) * static_cast<size_t>(dst_rstr)) : nullptr;
+
+    for (int32_t dy = row_beg; dy < row_end; ++dy, y_fp += step_y, da_row += dst_astr, dr_row = dr_row ? (dr_row + dst_rstr) : nullptr) {
+        int32_t iy = static_cast<int32_t>(y_fp >> 32);
+        uint8_t fy = static_cast<uint8_t>(y_fp >> 24);
+        if (clip_en) {
+            if (iy < sy0)    { iy = sy0;    fy = 0; }
+            if (iy >= sy1_m1){ iy = sy1_m1; fy = 0; }
+        }
+        if (iy < vs_y0 || iy >= vs_y1) continue;
+
+        const int32_t ty = iy >> 8;
+        const int32_t ly = iy & 255;
+        const bool row_interior = (iy - 1 >= grid.lock_y0) && (iy + 2 < grid.lock_y1) && (ly >= 1) && (ly <= kLyMax);
+        const int32_t ly_tile = ty - grid.ty0;
+        const uint8_t* const* const tile_row =
+            (static_cast<uint32_t>(ly_tile) < static_cast<uint32_t>(grid.gh))
+                ? (grid.raw_tiles + static_cast<size_t>(ly_tile) * static_cast<size_t>(grid.gw))
+                : nullptr;
+        int32_t last_tx = INT32_MIN;
+        const uint8_t* cur_raw = nullptr;
+
+        if (fy == 0) {
+            // 1D Horizontal-only bicubic (only row iy contributes!)
+            const bool row_in_lock = (iy >= grid.lock_y0 && iy < grid.lock_y1);
+            const size_t a_row_off = static_cast<size_t>(ly) * static_cast<size_t>(src_astr);
+            const size_t r_row_off = static_cast<size_t>(src_rgbo) + static_cast<size_t>(ly) * static_cast<size_t>(src_rstr);
+
+            for (int32_t dx = x_beg; dx < x_end; ++dx) {
+                const int32_t ix = col_ix[dx];
+                if (ix == INT32_MIN) continue;
+                const uint8_t fx = col_fx[dx];
+                uint8_t* dp = kKnownFmt
+                    ? (dr_row + static_cast<size_t>(dx) * static_cast<size_t>(kDstRbpp))
+                    : (dr_row ? (dr_row + static_cast<size_t>(dx) * static_cast<size_t>(eff_dst_rbpp)) : nullptr);
+
+                if (fx == 0) {
+                    uint8_t a = 0; uint32_t px = 0xFFFFFFFFu;
+                    grid.sample_point(ix, iy, dp != nullptr, a, px);
+                    if (a == 0) { da_row[dx] = 0; if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch); ++cnt_trans; }
+                    else        { da_row[dx] = a; if (kKnownFmt || dp) bicubic_write_px_u32_t<kNumCh>(dp, px, eff_num_ch); ++cnt_opaque; }
+                    continue;
+                }
+
+                uint32_t a4 = 0;
+                __m128i  px4 = _mm_setzero_si128();
+                bool     have_px4 = false;
+                if (row_in_lock && col_interior[dx]) {
+                    const int32_t tx = ix >> 8;
+                    if (tx != last_tx) {
+                        last_tx = tx;
+                        const uint32_t lx_t = static_cast<uint32_t>(tx - grid_tx0);
+                        cur_raw = (tile_row && lx_t < grid_gw) ? tile_row[lx_t] : nullptr;
+                    }
+                    const uint8_t* raw = cur_raw;
+                    if (!raw) {
+                        a4 = static_cast<uint32_t>(def_a) * 0x01010101u;
+                        px4 = _mm_set1_epi32(-1);
+                        have_px4 = true;
+                    } else {
+                        const int32_t lx = ix & 255;
+                        a4 = load_u32_unaligned(raw + a_row_off + static_cast<size_t>(lx - 1));
+                        if (a4 != 0u && (kKnownFmt || dp)) {
+                            px4 = bicubic_load4_natural_t<kSrcRbpp, false>(
+                                raw + r_row_off + static_cast<size_t>(lx - 1) * static_cast<size_t>(eff_src_rbpp), eff_src_rbpp);
+                            have_px4 = true;
+                        }
+                    }
+                } else {
+                    uint8_t ta[4]; uint32_t tp[4];
+                    for (int c = 0; c < 4; ++c) grid.sample_point(ix - 1 + c, iy, dp != nullptr, ta[c], tp[c]);
+                    a4 = static_cast<uint32_t>(ta[0]) | (static_cast<uint32_t>(ta[1]) << 8) |
+                         (static_cast<uint32_t>(ta[2]) << 16) | (static_cast<uint32_t>(ta[3]) << 24);
+                    if (a4 != 0u && (kKnownFmt || dp)) {
+                        px4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tp));
+                        have_px4 = true;
+                    }
+                }
+
+                if (a4 == 0u) {
+                    da_row[dx] = 0;
+                    if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    ++cnt_trans;
+                    continue;
+                }
+
+                const int32_t* wx = lut[fx].w;
+                const uint32_t a_c = a4 & 0xFFu;
+                if (a4 == a_c * 0x01010101u) {
+                    const int32_t sum_w = wx[0] + wx[1] + wx[2] + wx[3];
+                    const int64_t a_sum = static_cast<int64_t>(a_c) * static_cast<int64_t>(sum_w);
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if ((kKnownFmt || dp) && have_px4) {
+                            const __m128i sh0213 = _mm_shuffle_epi32(px4, _MM_SHUFFLE(3, 1, 2, 0));
+                            const __m256i c02 = _mm256_cvtepu8_epi32(sh0213);
+                            const __m256i c13 = _mm256_cvtepu8_epi32(_mm_srli_si128(sh0213, 8));
+                            const __m256i w02 = _mm256_set_m128i(_mm_set1_epi32(wx[2]), _mm_set1_epi32(wx[0]));
+                            const __m256i w13 = _mm256_set_m128i(_mm_set1_epi32(wx[3]), _mm_set1_epi32(wx[1]));
+                            const __m256i acc = _mm256_add_epi32(_mm256_mullo_epi32(c02, w02), _mm256_mullo_epi32(c13, w13));
+                            const __m128i tot = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+                            __m128i out32;
+                            if (sum_w == 65536) {
+                                out32 = _mm_srai_epi32(_mm_add_epi32(tot, v_half65k), 16);
+                            } else {
+                                const __m128i num = _mm_add_epi32(tot, _mm_set1_epi32(sum_w >> 1));
+                                out32 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_cvtepi32_pd(num), _mm256_set1_pd(static_cast<double>(sum_w))));
+                            }
+                            out32 = _mm_min_epi32(_mm_max_epi32(out32, v_zero128), v_255_128);
+                            const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(out32, v_zero128), v_zero128);
+                            bicubic_write_px_u32_t<kNumCh>(dp, static_cast<uint32_t>(_mm_cvtsi128_si32(p8)), eff_num_ch);
+                        }
+                    }
+                    ++cnt_opaque;
+                } else {
+                    const int64_t aw0 = static_cast<int64_t>(a4 & 0xFFu) * wx[0];
+                    const int64_t aw1 = static_cast<int64_t>((a4 >> 8) & 0xFFu) * wx[1];
+                    const int64_t aw2 = static_cast<int64_t>((a4 >> 16) & 0xFFu) * wx[2];
+                    const int64_t aw3 = static_cast<int64_t>(a4 >> 24) * wx[3];
+                    const int64_t a_sum = aw0 + aw1 + aw2 + aw3;
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if ((kKnownFmt || dp) && have_px4) {
+                            __m256d vsum = _mm256_mul_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(px4)), _mm256_set1_pd(static_cast<double>(aw0)));
+                            vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_srli_si128(px4, 4))), _mm256_set1_pd(static_cast<double>(aw1)), vsum);
+                            vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_srli_si128(px4, 8))), _mm256_set1_pd(static_cast<double>(aw2)), vsum);
+                            vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_srli_si128(px4, 12))), _mm256_set1_pd(static_cast<double>(aw3)), vsum);
+                            __m256d vq = _mm256_div_pd(_mm256_add_pd(vsum, _mm256_set1_pd(static_cast<double>(a_sum >> 1))), _mm256_set1_pd(static_cast<double>(a_sum)));
+                            vq = _mm256_min_pd(_mm256_max_pd(vq, _mm256_setzero_pd()), _mm256_set1_pd(255.0));
+                            const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(_mm256_cvttpd_epi32(vq), v_zero128), v_zero128);
+                            bicubic_write_px_u32_t<kNumCh>(dp, static_cast<uint32_t>(_mm_cvtsi128_si32(p8)), eff_num_ch);
+                        }
+                    }
+                    ++cnt_mixed;
+                }
+            }
+            continue;
+        }
+
+        // General 2D bicubic row (fy != 0)
+        const int32_t* wy = lut[fy].w;
+        const __m256i vwy0 = _mm256_set1_epi64x(wy[0]);
+        const __m256i vwy1 = _mm256_set1_epi64x(wy[1]);
+        const __m256i vwy2 = _mm256_set1_epi64x(wy[2]);
+        const __m256i vwy3 = _mm256_set1_epi64x(wy[3]);
+
+        const size_t a_y0_off = row_interior ? (static_cast<size_t>(ly - 1) * static_cast<size_t>(src_astr)) : 0u;
+        const size_t r_y0_off = row_interior ? (static_cast<size_t>(src_rgbo) + static_cast<size_t>(ly - 1) * static_cast<size_t>(src_rstr)) : 0u;
+
+        int32_t last_fx = -1;
+        BicubicRowWeightsV2 rw{};
+
+        for (int32_t dx = x_beg; dx < x_end; ++dx) {
+            const int32_t ix = col_ix[dx];
+            if (ix == INT32_MIN) continue;
+            const uint8_t fx = col_fx[dx];
+            uint8_t* dp = kKnownFmt
+                ? (dr_row + static_cast<size_t>(dx) * static_cast<size_t>(kDstRbpp))
+                : (dr_row ? (dr_row + static_cast<size_t>(dx) * static_cast<size_t>(eff_dst_rbpp)) : nullptr);
+
+            if (fx == 0) {
+                // 1D Vertical-only bicubic (only column ix contributes!)
+                uint8_t a0, a1, a2, a3;
+                uint32_t p0 = 0xFFFFFFFFu, p1 = 0xFFFFFFFFu, p2 = 0xFFFFFFFFu, p3 = 0xFFFFFFFFu;
+                grid.sample_point(ix, iy - 1, dp != nullptr, a0, p0);
+                grid.sample_point(ix, iy + 0, dp != nullptr, a1, p1);
+                grid.sample_point(ix, iy + 1, dp != nullptr, a2, p2);
+                grid.sample_point(ix, iy + 2, dp != nullptr, a3, p3);
+                if ((a0 | a1 | a2 | a3) == 0u) {
+                    da_row[dx] = 0;
+                    if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    ++cnt_trans;
+                    continue;
+                }
+                const int64_t aw0 = static_cast<int64_t>(a0) * wy[0];
+                const int64_t aw1 = static_cast<int64_t>(a1) * wy[1];
+                const int64_t aw2 = static_cast<int64_t>(a2) * wy[2];
+                const int64_t aw3 = static_cast<int64_t>(a3) * wy[3];
+                const int64_t a_sum = aw0 + aw1 + aw2 + aw3;
+                if (a_sum <= 0) {
+                    da_row[dx] = 0;
+                    if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                } else {
+                    da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                    if (kKnownFmt || dp) {
+                        __m256d vsum = _mm256_mul_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(p0)))), _mm256_set1_pd(static_cast<double>(aw0)));
+                        vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(p1)))), _mm256_set1_pd(static_cast<double>(aw1)), vsum);
+                        vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(p2)))), _mm256_set1_pd(static_cast<double>(aw2)), vsum);
+                        vsum = _mm256_fmadd_pd(_mm256_cvtepi32_pd(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(p3)))), _mm256_set1_pd(static_cast<double>(aw3)), vsum);
+                        __m256d vq = _mm256_div_pd(_mm256_add_pd(vsum, _mm256_set1_pd(static_cast<double>(a_sum >> 1))), _mm256_set1_pd(static_cast<double>(a_sum)));
+                        vq = _mm256_min_pd(_mm256_max_pd(vq, _mm256_setzero_pd()), _mm256_set1_pd(255.0));
+                        const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(_mm256_cvttpd_epi32(vq), v_zero128), v_zero128);
+                        bicubic_write_px_u32_t<kNumCh>(dp, static_cast<uint32_t>(_mm_cvtsi128_si32(p8)), eff_num_ch);
+                    }
+                }
+                ++cnt_mixed;
+                continue;
+            }
+
+            if (row_interior && col_interior[dx]) {
+                // FAST ZERO-COPY INTERIOR PATH (~96% of all pixels: direct read from pinned slab tile!)
+                const int32_t tx = ix >> 8;
+                if (tx != last_tx) {
+                    last_tx = tx;
+                    const uint32_t lx_t = static_cast<uint32_t>(tx - grid_tx0);
+                    cur_raw = (tile_row && lx_t < grid_gw) ? tile_row[lx_t] : nullptr;
+                }
+                const uint8_t* raw = cur_raw;
+                if (!raw) {
+                    if (def_a == 0u) {
+                        da_row[dx] = 0;
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                        ++cnt_trans;
+                    } else {
+                        if (static_cast<int32_t>(fx) != last_fx) {
+                            last_fx = static_cast<int32_t>(fx);
+                            bicubic_compute_wxy_v2(vwy0, vwy1, vwy2, vwy3, lut[fx].w, rw);
+                        }
+                        const int64_t a_sum = static_cast<int64_t>(def_a) * static_cast<int64_t>(rw.sum_w);
+                        da_row[dx] = (a_sum <= 0) ? 0u : ((a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16));
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                        ++cnt_opaque;
+                    }
+                    continue;
+                }
+
+                const int32_t lx = ix & 255;
+                const uint8_t* ap = raw + a_y0_off + static_cast<size_t>(lx - 1);
+                const uint32_t a0 = load_u32_unaligned(ap);
+                const uint32_t a1 = load_u32_unaligned(ap + src_astr);
+                const uint32_t a2 = load_u32_unaligned(ap + src_astr * 2);
+                const uint32_t a3 = load_u32_unaligned(ap + src_astr * 3);
+
+                if ((a0 | a1 | a2 | a3) == 0u) {
+                    da_row[dx] = 0;
+                    if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    ++cnt_trans;
+                    continue;
+                }
+
+                if (static_cast<int32_t>(fx) != last_fx) {
+                    last_fx = static_cast<int32_t>(fx);
+                    bicubic_compute_wxy_v2(vwy0, vwy1, vwy2, vwy3, lut[fx].w, rw);
+                }
+
+                const uint32_t a_c = a0 & 0xFFu;
+                const uint32_t rep = a_c * 0x01010101u;
+                if (((a0 ^ rep) | (a1 ^ rep) | (a2 ^ rep) | (a3 ^ rep)) == 0u) {
+                    const int64_t a_sum = static_cast<int64_t>(a_c) * static_cast<int64_t>(rw.sum_w);
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if (kKnownFmt || dp) {
+                            const uint8_t* rp = raw + r_y0_off + static_cast<size_t>(lx - 1) * static_cast<size_t>(eff_src_rbpp);
+                            const __m128i r0 = bicubic_load4_0213_t<kSrcRbpp, true>(rp,                eff_src_rbpp);
+                            const __m128i r1 = bicubic_load4_0213_t<kSrcRbpp, true>(rp + src_rstr,     eff_src_rbpp);
+                            const __m128i r2 = bicubic_load4_0213_t<kSrcRbpp, true>(rp + src_rstr * 2, eff_src_rbpp);
+                            const __m128i r3 = bicubic_load4_0213_t<kSrcRbpp, true>(rp + src_rstr * 3, eff_src_rbpp);
+                            bicubic_write_px_u32_t<kNumCh>(dp, bicubic_uniform_rgb_0213_v2(r0, r1, r2, r3, rw), eff_num_ch);
+                        }
+                    }
+                    ++cnt_opaque;
+                } else {
+                    __m256i vaw0, vaw1, vaw2, vaw3;
+                    const int64_t a_sum = bicubic_mixed_alpha_v2(a0, a1, a2, a3, rw, vaw0, vaw1, vaw2, vaw3);
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if (kKnownFmt || dp) {
+                            const uint8_t* rp = raw + r_y0_off + static_cast<size_t>(lx - 1) * static_cast<size_t>(eff_src_rbpp);
+                            const __m128i r0 = bicubic_load4_natural_t<kSrcRbpp, true>(rp,                eff_src_rbpp);
+                            const __m128i r1 = bicubic_load4_natural_t<kSrcRbpp, true>(rp + src_rstr,     eff_src_rbpp);
+                            const __m128i r2 = bicubic_load4_natural_t<kSrcRbpp, true>(rp + src_rstr * 2, eff_src_rbpp);
+                            const __m128i r3 = bicubic_load4_natural_t<kSrcRbpp, true>(rp + src_rstr * 3, eff_src_rbpp);
+                            bicubic_write_px_u32_t<kNumCh>(dp, bicubic_mixed_rgb_0123_v2<kNumCh>(a0, a1, a2, a3, r0, r1, r2, r3, vaw0, vaw1, vaw2, vaw3, a_sum), eff_num_ch);
+                        }
+                    }
+                    ++cnt_mixed;
+                }
+            } else {
+                // BORDER PATH (~4% of pixels: 4x4 straddles a 256-px tile edge or lock boundary)
+                uint32_t a_rows[4]{};
+                alignas(16) uint32_t px_rows[4][4]{};
+                for (int r = 0; r < 4; ++r) {
+                    const int32_t wy_s = iy - 1 + r;
+                    uint8_t ta[4];
+                    for (int c = 0; c < 4; ++c) {
+                        grid.sample_point(ix - 1 + c, wy_s, dp != nullptr, ta[c], px_rows[r][c]);
+                    }
+                    a_rows[r] = static_cast<uint32_t>(ta[0]) | (static_cast<uint32_t>(ta[1]) << 8) |
+                                (static_cast<uint32_t>(ta[2]) << 16) | (static_cast<uint32_t>(ta[3]) << 24);
+                }
+                const uint32_t a0 = a_rows[0], a1 = a_rows[1], a2 = a_rows[2], a3 = a_rows[3];
+                if ((a0 | a1 | a2 | a3) == 0u) {
+                    da_row[dx] = 0;
+                    if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    ++cnt_trans;
+                    continue;
+                }
+
+                if (static_cast<int32_t>(fx) != last_fx) {
+                    last_fx = static_cast<int32_t>(fx);
+                    bicubic_compute_wxy_v2(vwy0, vwy1, vwy2, vwy3, lut[fx].w, rw);
+                }
+
+                const uint32_t a_c = a0 & 0xFFu;
+                const uint32_t rep = a_c * 0x01010101u;
+                if (((a0 ^ rep) | (a1 ^ rep) | (a2 ^ rep) | (a3 ^ rep)) == 0u) {
+                    const int64_t a_sum = static_cast<int64_t>(a_c) * static_cast<int64_t>(rw.sum_w);
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if (kKnownFmt || dp) {
+                            const __m128i r0 = _mm_shuffle_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[0])), _MM_SHUFFLE(3, 1, 2, 0));
+                            const __m128i r1 = _mm_shuffle_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[1])), _MM_SHUFFLE(3, 1, 2, 0));
+                            const __m128i r2 = _mm_shuffle_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[2])), _MM_SHUFFLE(3, 1, 2, 0));
+                            const __m128i r3 = _mm_shuffle_epi32(_mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[3])), _MM_SHUFFLE(3, 1, 2, 0));
+                            bicubic_write_px_u32_t<kNumCh>(dp, bicubic_uniform_rgb_0213_v2(r0, r1, r2, r3, rw), eff_num_ch);
+                        }
+                    }
+                    ++cnt_opaque;
+                } else {
+                    __m256i vaw0, vaw1, vaw2, vaw3;
+                    const int64_t a_sum = bicubic_mixed_alpha_v2(a0, a1, a2, a3, rw, vaw0, vaw1, vaw2, vaw3);
+                    if (a_sum <= 0) {
+                        da_row[dx] = 0;
+                        if (kKnownFmt || dp) bicubic_write_px_ff_t<kNumCh>(dp, eff_num_ch);
+                    } else {
+                        da_row[dx] = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                        if (kKnownFmt || dp) {
+                            const __m128i r0 = _mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[0]));
+                            const __m128i r1 = _mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[1]));
+                            const __m128i r2 = _mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[2]));
+                            const __m128i r3 = _mm_load_si128(reinterpret_cast<const __m128i*>(px_rows[3]));
+                            bicubic_write_px_u32_t<kNumCh>(dp, bicubic_mixed_rgb_0123_v2<kNumCh>(a0, a1, a2, a3, r0, r1, r2, r3, vaw0, vaw1, vaw2, vaw3, a_sum), eff_num_ch);
+                        }
+                    }
+                    ++cnt_mixed;
+                }
+            }
+        }
+    }
+
+    if (out_opaque_px) *out_opaque_px += cnt_opaque;
+    if (out_trans_px)  *out_trans_px  += cnt_trans;
+    if (out_mixed_px)  *out_mixed_px  += cnt_mixed;
+}
+
+// Public dispatcher to format-specialized bicubic_resample_grid_strip_t<> instantiations.
+inline void bicubic_resample_grid_strip_u8(
+    const BicubicTileGrid& grid,
+    const int32_t*         col_ix,
+    const uint8_t*         col_fx,
+    const uint8_t*         col_interior,
+    int32_t                x_beg,
+    int32_t                x_end,
+    uint8_t*               dst_rgb,
+    uint8_t*               dst_alpha,
+    int32_t                dst_rstr,
+    int32_t                dst_astr,
+    int32_t                dst_y0,
+    int32_t                row_beg,
+    int32_t                row_end,
+    int32_t                dst_rbpp,
+    int32_t                num_ch,
+    bool                   clip_en,
+    int32_t                sx0,
+    int32_t                sy0,
+    int32_t                sx1_m1,
+    int32_t                sy1_m1,
+    int32_t                vs_y0,
+    int32_t                vs_y1,
+    double                 scale_y,
+    double                 off_y,
+    uint64_t*              out_opaque_px = nullptr,
+    uint64_t*              out_trans_px  = nullptr,
+    uint64_t*              out_mixed_px  = nullptr
+) noexcept {
+    if (dst_rgb) {
+        if (grid.src_rbpp == 3 && dst_rbpp == 3 && num_ch == 3 && grid.src_rstr >= 768) {
+            bicubic_resample_grid_strip_t<3, 3, 3>(
+                grid, col_ix, col_fx, col_interior, x_beg, x_end,
+                dst_rgb, dst_alpha, dst_rstr, dst_astr, dst_y0, row_beg, row_end,
+                3, 3, clip_en, sx0, sy0, sx1_m1, sy1_m1, vs_y0, vs_y1, scale_y, off_y,
+                out_opaque_px, out_trans_px, out_mixed_px);
+            return;
+        }
+        if (grid.src_rbpp == 4 && dst_rbpp == 4 && num_ch == 4) {
+            bicubic_resample_grid_strip_t<4, 4, 4>(
+                grid, col_ix, col_fx, col_interior, x_beg, x_end,
+                dst_rgb, dst_alpha, dst_rstr, dst_astr, dst_y0, row_beg, row_end,
+                4, 4, clip_en, sx0, sy0, sx1_m1, sy1_m1, vs_y0, vs_y1, scale_y, off_y,
+                out_opaque_px, out_trans_px, out_mixed_px);
+            return;
+        }
+        if (grid.src_rbpp == 4 && dst_rbpp == 4 && num_ch == 3) {
+            bicubic_resample_grid_strip_t<4, 4, 3>(
+                grid, col_ix, col_fx, col_interior, x_beg, x_end,
+                dst_rgb, dst_alpha, dst_rstr, dst_astr, dst_y0, row_beg, row_end,
+                4, 3, clip_en, sx0, sy0, sx1_m1, sy1_m1, vs_y0, vs_y1, scale_y, off_y,
+                out_opaque_px, out_trans_px, out_mixed_px);
+            return;
+        }
+    }
+    bicubic_resample_grid_strip_t<0, 0, 0>(
+        grid, col_ix, col_fx, col_interior, x_beg, x_end,
+        dst_rgb, dst_alpha, dst_rstr, dst_astr, dst_y0, row_beg, row_end,
+        dst_rbpp, num_ch, clip_en, sx0, sy0, sx1_m1, sy1_m1, vs_y0, vs_y1, scale_y, off_y,
+        out_opaque_px, out_trans_px, out_mixed_px);
+}
+
+class ResampleRectTurbo {
+public:
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> mt_dispatches{0};
+    std::atomic<uint64_t> pixels{0};
+    std::atomic<uint64_t> fallbacks{0};
+    std::atomic<uint32_t> fb_mask{0};
+    std::atomic<uint64_t> opaque_px{0};
+    std::atomic<uint64_t> trans_px{0};
+    std::atomic<uint64_t> mixed_px{0};
+    std::atomic<uint32_t> last_dst_wh{0};
+
+    void init(uint8_t* /*exe_base*/) noexcept {
+        fn_lock_rect_      = g_sym_table.helper_fn<LockRectFn>("TileAcc::LockRect");
+        fn_lock_seek_      = g_sym_table.helper_fn<SeekFn>("TileAcc::Seek");
+        fn_iter_ctor_      = g_sym_table.helper_fn<IterCtorFn>("TileIter::CtorRect");
+        fn_iter_next_      = g_sym_table.helper_fn<IterNextFn>("TileIter::Next");
+        fn_te_lock_read_   = g_sym_table.helper_fn<TeLockReadFn>("TileEntry::LockRead");
+        fn_te_unlock_read_ = g_sym_table.helper_fn<TeUnlockReadFn>("TileEntry::UnlockRead");
+    }
+
+    int32_t resample_rect(
+        ResampleRectFn   orig,
+        FastCanvasPool*  pool,
+        void*            self,
+        const double*    dst_bounds_d,
+        int32_t*         dst_clip_rect,
+        int32_t          mode,
+        int32_t          flip_x,
+        int32_t          flip_y,
+        bool             track
+    ) noexcept {
+        auto note_fb = [&](uint32_t bit) noexcept {
+            if (track) {
+                fallbacks.fetch_add(1, std::memory_order_relaxed);
+                fb_mask.fetch_or(bit, std::memory_order_relaxed);
+            }
+        };
+
+        if (!self || !dst_bounds_d || !dst_clip_rect || !fn_lock_rect_ || !fn_lock_seek_ ||
+            !fn_iter_ctor_ || !fn_iter_next_ || !fn_te_lock_read_ || !fn_te_unlock_read_) {
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        // Fast pre-lock eligibility filter (anything non-Bicubic goes cleanly to orig; flip_x/flip_y handled natively!)
+        if (mode != 5) {
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        auto* const sb = reinterpret_cast<uint8_t*>(self);
+        const int32_t wrap_mode = *reinterpret_cast<const int32_t*>(sb + 0x28C);
+        const int32_t ch_b      = *reinterpret_cast<const int32_t*>(sb + 0x290);
+        const int32_t num_ch    = *reinterpret_cast<const int32_t*>(sb + 0x294);
+        if (wrap_mode != 0 || ch_b != 1 || num_ch < 0 || num_ch > 4) {
+            note_fb((wrap_mode != 0 ? 1u : 0u) | (ch_b != 1 ? 2u : 0u));
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        auto* const src_lock = sb + 0x08;
+        auto* const dst_lock = sb + 0x140;
+        const int32_t src_depth = *reinterpret_cast<const int32_t*>(src_lock + 0x84);
+        const int32_t dst_depth = *reinterpret_cast<const int32_t*>(dst_lock + 0x84);
+        const int32_t src_fmt   = *reinterpret_cast<const int32_t*>(src_lock + 0x80);
+        const int32_t dst_fmt   = *reinterpret_cast<const int32_t*>(dst_lock + 0x80);
+        if (src_depth != dst_depth || src_fmt != dst_fmt || (src_fmt & 0x100) != 0) {
+            note_fb(4u);
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        auto* const src_off = *reinterpret_cast<uint8_t* const*>(src_lock + 0x08);
+        auto* const dst_off = *reinterpret_cast<uint8_t* const*>(dst_lock + 0x08);
+        if (!src_off || !dst_off || src_off == dst_off) {
+            note_fb(8u);
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+        if (*reinterpret_cast<const int32_t*>(src_off + 0xD8) != 0 ||
+            *reinterpret_cast<const int32_t*>(src_off + 0xC0) != 256 ||
+            *reinterpret_cast<const int32_t*>(src_off + 0xC4) != 256) {
+            note_fb(16u);
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        const int32_t* const src_clip = reinterpret_cast<const int32_t*>(sb + 0x278);
+        const int32_t sx0 = src_clip[0], sy0 = src_clip[1], sx1 = src_clip[2], sy1 = src_clip[3];
+        const int32_t src_w_tot = sx1 - sx0;
+        const int32_t src_h_tot = sy1 - sy0;
+        const double dst_w_d = dst_bounds_d[2] - dst_bounds_d[0];
+        const double dst_h_d = dst_bounds_d[3] - dst_bounds_d[1];
+        if (src_w_tot <= 0 || src_h_tot <= 0 || !(dst_w_d > 1e-8) || !(dst_h_d > 1e-8)) {
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        // Exact dst_clip_rect intersection & integer-aligned CopyRectSimple test (0x143475053..0x143475234)
+        auto floor_eps = [](double v) noexcept -> int32_t {
+            return (v < 0.0) ? static_cast<int32_t>(v - 0.99999999) : static_cast<int32_t>(v + 1e-8);
+        };
+        auto ceil_eps = [](double v) noexcept -> int32_t {
+            return static_cast<int32_t>(std::ceil(v - 1e-8));
+        };
+        const int32_t x0_fl = floor_eps(dst_bounds_d[0]);
+        const int32_t y0_fl = floor_eps(dst_bounds_d[1]);
+        const int32_t ix_c0 = std::max(dst_clip_rect[0], x0_fl);
+        const int32_t iy_c0 = std::max(dst_clip_rect[1], y0_fl);
+        const int32_t ix_c1 = std::min(dst_clip_rect[2], ceil_eps(dst_bounds_d[2]));
+        const int32_t iy_c1 = std::min(dst_clip_rect[3], ceil_eps(dst_bounds_d[3]));
+        if (ix_c0 >= ix_c1 || iy_c0 >= iy_c1) {
+            dst_clip_rect[0] = ix_c0; dst_clip_rect[1] = iy_c0;
+            dst_clip_rect[2] = ix_c1; dst_clip_rect[3] = iy_c1;
+            return 1;
+        }
+
+        // Defer ONLY exact 1:1 integer-aligned non-flipped copies to stock CopyRectSimple (0x1434750C5..0x1434751E5).
+        // Sub-pixel translations with scale==1.0 MUST stay in multi-core Engine 81b instead of falling back to 1-core!
+        if (flip_x == 0 && flip_y == 0) {
+            const int32_t rw_i = static_cast<int32_t>(dst_w_d + 0.50000001);
+            const int32_t rh_i = static_cast<int32_t>(dst_h_d + 0.50000001);
+            if (rw_i == src_w_tot && rh_i == src_h_tot &&
+                std::abs(dst_w_d - static_cast<double>(rw_i)) <= 1e-8 &&
+                std::abs(dst_h_d - static_cast<double>(rh_i)) <= 1e-8 &&
+                std::abs(dst_bounds_d[0] - static_cast<double>(x0_fl)) <= 1e-8 &&
+                std::abs(dst_bounds_d[1] - static_cast<double>(y0_fl)) <= 1e-8) {
+                return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+            }
+        }
+
+        const int32_t src_off_w = *reinterpret_cast<const int32_t*>(src_off + 0x60);
+        const int32_t src_off_h = *reinterpret_cast<const int32_t*>(src_off + 0x64);
+        const int32_t tiles_x   = *reinterpret_cast<const int32_t*>(src_off + 0x90);
+        const int32_t tiles_y   = *reinterpret_cast<const int32_t*>(src_off + 0x94);
+        auto* const   te_beg    = *reinterpret_cast<uint8_t* const*>(src_off + 0x100);
+        auto* const   te_end    = *reinterpret_cast<uint8_t* const*>(src_off + 0x108);
+        const int32_t num_tiles = (te_beg && te_end > te_beg)
+            ? static_cast<int32_t>((te_end - te_beg) / 0x48u) : 0;
+        if (src_off_w <= 0 || src_off_h <= 0 || tiles_x <= 0 || tiles_y <= 0 ||
+            num_tiles < tiles_x * tiles_y) {
+            note_fb(32u);
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        // Exact scale_x/y and off_x/y matching 0x143474FB4..0x143475361 (including flip_x/flip_y!)
+        double scale_x = static_cast<double>(src_w_tot) / dst_w_d;
+        if (flip_x != 0) scale_x = -scale_x;
+        double scale_y = static_cast<double>(src_h_tot) / dst_h_d;
+        if (flip_y != 0) scale_y = -scale_y;
+        const double off_x = (static_cast<double>(flip_x ? sx1 : sx0) - 0.5) - ((dst_bounds_d[0] - 0.5) * scale_x);
+        const double off_y = (static_cast<double>(flip_y ? sy1 : sy0) - 0.5) - ((dst_bounds_d[1] - 0.5) * scale_y);
+
+        // Valid source rect matching 0x1434753F4..0x143475437
+        const bool clip_en = (*reinterpret_cast<const int32_t*>(sb + 0x29C) != 0);
+        int32_t vs_x0 = std::max(sx0, 0), vs_y0 = std::max(sy0, 0);
+        int32_t vs_x1 = std::min(sx1, src_off_w), vs_y1 = std::min(sy1, src_off_h);
+        if (vs_x0 >= vs_x1 || vs_y0 >= vs_y1) {
+            dst_clip_rect[0] = ix_c0; dst_clip_rect[1] = iy_c0;
+            dst_clip_rect[2] = ix_c1; dst_clip_rect[3] = iy_c1;
+            return 1;
+        }
+        if (!clip_en) { vs_x0 -= 2; vs_y0 -= 2; vs_x1 += 1; vs_y1 += 1; }
+
+        // Lock src (READ) and dst (WRITE) identically to 0x143475382 and 0x14347539F
+        dst_clip_rect[0] = ix_c0; dst_clip_rect[1] = iy_c0;
+        dst_clip_rect[2] = ix_c1; dst_clip_rect[3] = iy_c1;
+        if (!fn_lock_rect_(src_lock, 0, src_clip)) return 0;
+        if (!fn_lock_rect_(dst_lock, 1, dst_clip_rect)) return 0;
+
+        // Verify post-lock 8-bit direct tile invariants ([src_lock+0xBC] == 0 -> no 16-bit unpack!)
+        const int32_t src_unpack = *reinterpret_cast<const int32_t*>(src_lock + 0xBC);
+        const int32_t src_abpp   = *reinterpret_cast<const int32_t*>(src_lock + 0x9C);
+        const int32_t dst_abpp   = *reinterpret_cast<const int32_t*>(dst_lock + 0x9C);
+        const int32_t src_rbpp   = *reinterpret_cast<const int32_t*>(src_lock + 0x94);
+        const int32_t dst_rbpp   = *reinterpret_cast<const int32_t*>(dst_lock + 0x94);
+        const int32_t src_astr   = *reinterpret_cast<const int32_t*>(src_lock + 0xA0);
+        const int32_t src_rstr   = *reinterpret_cast<const int32_t*>(src_lock + 0x98);
+        const int32_t src_rgboff = *reinterpret_cast<const int32_t*>(src_lock + 0x90);
+        const int32_t dst_astr   = *reinterpret_cast<const int32_t*>(dst_lock + 0xA0);
+        const int32_t dst_rstr   = *reinterpret_cast<const int32_t*>(dst_lock + 0x98);
+        if (src_unpack != 0 || src_abpp != 1 || dst_abpp != 1 || src_astr <= 0 ||
+            (num_ch > 0 && (src_rbpp < num_ch || src_rbpp > 4 || dst_rbpp < num_ch || dst_rbpp > 4))) {
+            note_fb(64u);
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        const int32_t eff_num_ch = (dst_rbpp > 0 && src_rbpp > 0) ? num_ch : 0;
+        const int32_t lock_x0    = *reinterpret_cast<const int32_t*>(src_lock + 0x28);
+        const int32_t lock_y0    = *reinterpret_cast<const int32_t*>(src_lock + 0x2C);
+        const int32_t lock_x1    = *reinterpret_cast<const int32_t*>(src_lock + 0x30);
+        const int32_t lock_y1    = *reinterpret_cast<const int32_t*>(src_lock + 0x34);
+        const uint8_t def_a      = static_cast<uint8_t>(*reinterpret_cast<const int32_t*>(sb + 0x298) & 0xFF);
+        const int32_t sx1_m1     = sx1 - 1;
+        const int32_t sy1_m1     = sy1 - 1;
+
+        // Compute tight source tile grid covering the entire dst_clip_rect
+        constexpr double kScale32 = 4294967296.0;
+        const int64_t step_x = static_cast<int64_t>(scale_x * kScale32);
+        const int64_t step_y = static_cast<int64_t>(scale_y * kScale32);
+        auto clamp_src_x = [&](int32_t v) noexcept -> int32_t {
+            if (clip_en) { if (v < sx0) v = sx0; if (v >= sx1_m1) v = sx1_m1; }
+            return v;
+        };
+        auto clamp_src_y = [&](int32_t v) noexcept -> int32_t {
+            if (clip_en) { if (v < sy0) v = sy0; if (v >= sy1_m1) v = sy1_m1; }
+            return v;
+        };
+        const int64_t x_fp_first = static_cast<int64_t>((static_cast<double>(ix_c0) * scale_x + off_x) * kScale32);
+        const int64_t x_fp_last  = x_fp_first + static_cast<int64_t>(ix_c1 - ix_c0 - 1) * step_x;
+        const int64_t y_fp_first = static_cast<int64_t>((static_cast<double>(iy_c0) * scale_y + off_y) * kScale32);
+        const int64_t y_fp_last  = y_fp_first + static_cast<int64_t>(iy_c1 - iy_c0 - 1) * step_y;
+
+        const int32_t ix_f0 = static_cast<int32_t>(x_fp_first >> 32);
+        const int32_t ix_f1 = static_cast<int32_t>(x_fp_last  >> 32);
+        const int32_t iy_f0 = static_cast<int32_t>(y_fp_first >> 32);
+        const int32_t iy_f1 = static_cast<int32_t>(y_fp_last  >> 32);
+        const int32_t req_x0 = std::max(lock_x0, clamp_src_x(std::min(ix_f0, ix_f1)) - 2);
+        const int32_t req_x1 = std::min(lock_x1 - 1, clamp_src_x(std::max(ix_f0, ix_f1)) + 3);
+        const int32_t req_y0 = std::max(lock_y0, clamp_src_y(std::min(iy_f0, iy_f1)) - 2);
+        const int32_t req_y1 = std::min(lock_y1 - 1, clamp_src_y(std::max(iy_f0, iy_f1)) + 3);
+
+        int32_t tx0 = 0, tx1 = -1, ty0 = 0, ty1 = -1;
+        if (req_x0 <= req_x1 && req_y0 <= req_y1) {
+            tx0 = std::max(0, req_x0 >> 8);
+            tx1 = std::min(tiles_x - 1, req_x1 >> 8);
+            ty0 = std::max(0, req_y0 >> 8);
+            ty1 = std::min(tiles_y - 1, req_y1 >> 8);
+        }
+        const int32_t gw = (tx1 >= tx0) ? (tx1 - tx0 + 1) : 0;
+        const int32_t gh = (ty1 >= ty0) ? (ty1 - ty0 + 1) : 0;
+        constexpr int32_t kMaxGridTiles = 512;
+        if (gw * gh > kMaxGridTiles) {
+            note_fb(128u);
+            return orig(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
+        }
+
+        // Pin all overlapping source TileEntries in ascending tile_idx order (lock-free atomic +1!)
+        const uint8_t* raw_tiles[kMaxGridTiles]{};
+        uint8_t*       pinned_tes[kMaxGridTiles]{};
+        int32_t        n_pinned = 0;
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                uint8_t* te = te_beg + static_cast<size_t>(ty * tiles_x + tx) * 0x48u;
+                const uint8_t* raw = fn_te_lock_read_(te);
+                raw_tiles[static_cast<size_t>(ty - ty0) * static_cast<size_t>(gw) + static_cast<size_t>(tx - tx0)] = raw;
+                if (raw) pinned_tes[n_pinned++] = te;
+            }
+        }
+
+        BicubicTileGrid grid{};
+        grid.raw_tiles   = raw_tiles;
+        grid.tx0         = tx0;
+        grid.ty0         = ty0;
+        grid.gw          = gw;
+        grid.gh          = gh;
+        grid.lock_x0     = lock_x0;
+        grid.lock_y0     = lock_y0;
+        grid.lock_x1     = lock_x1;
+        grid.lock_y1     = lock_y1;
+        grid.src_astr    = src_astr;
+        grid.src_rstr    = src_rstr;
+        grid.src_rgb_off = src_rgboff;
+        grid.src_rbpp    = src_rbpp;
+        grid.def_a       = def_a;
+
+        alignas(16) uint8_t iter_buf[128]{};
+        fn_iter_ctor_(iter_buf, dst_lock, dst_clip_rect, 1);
+
+        int32_t tr[4]{};
+        uint64_t total_px = 0, op_px = 0, tr_px = 0, mx_px = 0;
+        uint64_t local_mt = 0;
+
+        int32_t col_ix_buf[264];
+        uint8_t col_fx_buf[264];
+        uint8_t col_int_buf[264];
+
+        while (fn_iter_next_(iter_buf, tr) != 0) {
+            fn_lock_seek_(dst_lock, tr[0], tr[1]);
+            auto* dst_alpha = *reinterpret_cast<uint8_t* const*>(dst_lock + 0x58);
+            auto* dst_rgb   = eff_num_ch > 0 ? *reinterpret_cast<uint8_t* const*>(dst_lock + 0x60) : nullptr;
+            if (!dst_alpha) continue;
+            const int32_t tw = tr[2] - tr[0];
+            const int32_t th = tr[3] - tr[1];
+            if (tw <= 0 || th <= 0 || tw > 264) continue;
+
+            // Precompute per-column world ix, fx, and interior flag once for this dst tile
+            int64_t cx_fp = static_cast<int64_t>((static_cast<double>(tr[0]) * scale_x + off_x) * kScale32);
+            int32_t x_beg = tw, x_end = 0;
+            for (int32_t dx = 0; dx < tw; ++dx, cx_fp += step_x) {
+                int32_t ix = static_cast<int32_t>(cx_fp >> 32);
+                uint8_t fx = static_cast<uint8_t>(cx_fp >> 24);
+                if (clip_en) {
+                    if (ix < sx0)    { ix = sx0;    fx = 0; }
+                    if (ix >= sx1_m1){ ix = sx1_m1; fx = 0; }
+                }
+                if (ix < vs_x0 || ix >= vs_x1) {
+                    col_ix_buf[dx]  = INT32_MIN;
+                    col_fx_buf[dx]  = 0;
+                    col_int_buf[dx] = 0;
+                } else {
+                    col_ix_buf[dx]  = ix;
+                    col_fx_buf[dx]  = fx;
+                    const int32_t lx = ix & 255;
+                    col_int_buf[dx] = ((ix - 1 >= lock_x0) && (ix + 2 < lock_x1) && (lx >= 1) && (lx <= 253)) ? 1u : 0u;
+                    if (dx < x_beg) x_beg = dx;
+                    if (dx + 1 > x_end) x_end = dx + 1;
+                }
+            }
+            if (x_beg >= x_end) continue;
+
+            const int32_t active_w = x_end - x_beg;
+            const int32_t area     = active_w * th;
+            const uint32_t max_t   = (pool && pool->worker_count() > 0) ? (pool->worker_count() + 1u) : 1u;
+
+            if (pool && max_t >= 2u && area >= 4096 && th >= 8) {
+                const uint32_t want_t = std::clamp<uint32_t>(
+                    static_cast<uint32_t>((area + 4095) / 4096), 2u, max_t);
+                const int32_t max_strips = std::min<int32_t>(32, std::max<int32_t>(2, th / 4));
+                const int32_t strips = std::clamp<int32_t>(static_cast<int32_t>(want_t), 2, max_strips);
+
+                struct StripCtx {
+                    const BicubicTileGrid* grid;
+                    const int32_t*         col_ix;
+                    const uint8_t*         col_fx;
+                    const uint8_t*         col_int;
+                    int32_t                x_beg, x_end;
+                    uint8_t*               dst_rgb;
+                    uint8_t*               dst_alpha;
+                    int32_t                dst_rstr, dst_astr, dst_y0, th, strips;
+                    int32_t                dst_rbpp, num_ch;
+                    bool                   clip_en;
+                    int32_t                sx0, sy0, sx1_m1, sy1_m1, vs_y0, vs_y1;
+                    double                 scale_y, off_y;
+                    uint64_t               op[32]{};
+                    uint64_t               tr[32]{};
+                    uint64_t               mx[32]{};
+                } ctx{};
+                ctx.grid      = &grid;
+                ctx.col_ix    = col_ix_buf;
+                ctx.col_fx    = col_fx_buf;
+                ctx.col_int   = col_int_buf;
+                ctx.x_beg     = x_beg;
+                ctx.x_end     = x_end;
+                ctx.dst_rgb   = dst_rgb;
+                ctx.dst_alpha = dst_alpha;
+                ctx.dst_rstr  = dst_rstr;
+                ctx.dst_astr  = dst_astr;
+                ctx.dst_y0    = tr[1];
+                ctx.th        = th;
+                ctx.strips    = strips;
+                ctx.dst_rbpp  = dst_rbpp;
+                ctx.num_ch    = eff_num_ch;
+                ctx.clip_en   = clip_en;
+                ctx.sx0       = sx0;
+                ctx.sy0       = sy0;
+                ctx.sx1_m1    = sx1_m1;
+                ctx.sy1_m1    = sy1_m1;
+                ctx.vs_y0     = vs_y0;
+                ctx.vs_y1     = vs_y1;
+                ctx.scale_y   = scale_y;
+                ctx.off_y     = off_y;
+
+                auto strip_fn = [](void* p, int32_t idx) noexcept {
+                    auto* c = reinterpret_cast<StripCtx*>(p);
+                    const int32_t rb = (idx * c->th) / c->strips;
+                    const int32_t re = ((idx + 1) * c->th) / c->strips;
+                    bicubic_resample_grid_strip_u8(
+                        *c->grid, c->col_ix, c->col_fx, c->col_int, c->x_beg, c->x_end,
+                        c->dst_rgb, c->dst_alpha, c->dst_rstr, c->dst_astr, c->dst_y0, rb, re,
+                        c->dst_rbpp, c->num_ch, c->clip_en, c->sx0, c->sy0, c->sx1_m1, c->sy1_m1,
+                        c->vs_y0, c->vs_y1, c->scale_y, c->off_y,
+                        &c->op[idx], &c->tr[idx], &c->mx[idx]
+                    );
+                };
+
+                if (pool->dispatch_leaf(strips, strip_fn, &ctx, want_t)) {
+                    ++local_mt;
+                }
+                for (int32_t i = 0; i < strips; ++i) {
+                    op_px += ctx.op[i];
+                    tr_px += ctx.tr[i];
+                    mx_px += ctx.mx[i];
+                }
+            } else {
+                bicubic_resample_grid_strip_u8(
+                    grid, col_ix_buf, col_fx_buf, col_int_buf, x_beg, x_end,
+                    dst_rgb, dst_alpha, dst_rstr, dst_astr, tr[1], 0, th,
+                    dst_rbpp, eff_num_ch, clip_en, sx0, sy0, sx1_m1, sy1_m1,
+                    vs_y0, vs_y1, scale_y, off_y,
+                    &op_px, &tr_px, &mx_px
+                );
+            }
+            total_px += static_cast<uint64_t>(tw) * static_cast<uint64_t>(th);
+        }
+
+        // Unpin every pinned TileEntry in reverse order
+        for (int32_t i = n_pinned - 1; i >= 0; --i) {
+            fn_te_unlock_read_(pinned_tes[i]);
+        }
+
+        if (track) {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            if (local_mt) mt_dispatches.fetch_add(local_mt, std::memory_order_relaxed);
+            pixels.fetch_add(total_px, std::memory_order_relaxed);
+            opaque_px.fetch_add(op_px, std::memory_order_relaxed);
+            trans_px.fetch_add(tr_px, std::memory_order_relaxed);
+            mixed_px.fetch_add(mx_px, std::memory_order_relaxed);
+            const int32_t dw = ix_c1 - ix_c0;
+            const int32_t dh = iy_c1 - iy_c0;
+            last_dst_wh.store((static_cast<uint32_t>(dw & 0xFFFF) << 16) | static_cast<uint32_t>(dh & 0xFFFF), std::memory_order_relaxed);
+        }
+        return 1;
+    }
+
+private:
+    using LockRectFn     = int32_t(__fastcall*)(void*, int32_t, const int32_t*);
+    using SeekFn         = int32_t(__fastcall*)(void*, int32_t, int32_t);
+    using IterCtorFn     = void(__fastcall*)(void*, void*, const int32_t*, int32_t);
+    using IterNextFn     = int32_t(__fastcall*)(void*, int32_t*);
+    using TeLockReadFn   = const uint8_t*(__fastcall*)(void*);
+    using TeUnlockReadFn = void(__fastcall*)(void*);
+
+    LockRectFn     fn_lock_rect_      = nullptr;
+    SeekFn         fn_lock_seek_      = nullptr;
+    IterCtorFn     fn_iter_ctor_      = nullptr;
+    IterNextFn     fn_iter_next_      = nullptr;
+    TeLockReadFn   fn_te_lock_read_   = nullptr;
+    TeUnlockReadFn fn_te_unlock_read_ = nullptr;
+};
+
+// ============================================================================
 // ENGINE 37: O(1) SQLite Schema (Table, Column) Pair Lookup (0x143418360)
 //
 // Live File Open profile (csp_hotspot_profile_222045.log) proved that 149

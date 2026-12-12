@@ -299,9 +299,9 @@ public:
             std::sort(threads.begin(), threads.end(), [](const ThreadState& a, const ThreadState& b) {
                 return a.is_ui && !b.is_ui;
             });
-            if (threads.size() > 32) {
-                for (size_t i = 32; i < threads.size(); ++i) CloseHandle(threads[i].h);
-                threads.resize(32);
+            if (threads.size() > 128) {
+                for (size_t i = 128; i < threads.size(); ++i) CloseHandle(threads[i].h);
+                threads.resize(128);
             }
         };
 
@@ -641,9 +641,9 @@ public:
         });
 
         // Cap worker threads sampled per tick to keep total suspend overhead tiny
-        if (threads.size() > 32) {
-            for (size_t i = 32; i < threads.size(); ++i) CloseHandle(threads[i].h);
-            threads.resize(32);
+        if (threads.size() > 128) {
+            for (size_t i = 128; i < threads.size(); ++i) CloseHandle(threads[i].h);
+            threads.resize(128);
         }
 
         // 3. Sampling loop (~250 Hz = 4ms interval; uses 1ms timer period briefly during capture)
