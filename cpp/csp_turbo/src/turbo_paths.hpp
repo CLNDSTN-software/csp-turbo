@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cwchar>
 #include <string>
 
@@ -336,6 +337,40 @@ inline void ensure_log_dir() noexcept {
 inline void ensure_actions_dir() noexcept {
     CreateDirectoryW(data_dir(), nullptr);
     CreateDirectoryW(actions_dir(), nullptr);
+}
+
+// Atomic single-backup size-capped log rotation (default 512 KB -> <path>.prev, max ~1 MB on disk).
+// Safe to call off-thread before appending; returns true iff the file was rotated.
+inline bool rotate_log_if_oversized(const wchar_t* path, uint64_t max_bytes = 512ULL * 1024ULL) noexcept {
+    if (!path || !*path || max_bytes == 0ULL) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) return false;
+    if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+    const uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                        static_cast<uint64_t>(fad.nFileSizeLow);
+    if (sz < max_bytes) return false;
+    wchar_t prev[520]{};
+    const int n = _snwprintf_s(prev, _countof(prev), _TRUNCATE, L"%s.prev", path);
+    if (n <= 0) return false;
+    return MoveFileExW(path, prev, MOVEFILE_REPLACE_EXISTING) != FALSE;
+}
+
+// Rotates all append-only diagnostic/action logs if >= max_bytes, throttled to once per 60s
+// unless force=true so callers on background flush loops incur negligible metadata I/O.
+inline void rotate_all_append_logs_if_oversized(bool force = false, uint64_t max_bytes = 512ULL * 1024ULL) noexcept {
+    static std::atomic<uint64_t> s_last_check_ms{0};
+    const uint64_t now = GetTickCount64();
+    if (!force) {
+        const uint64_t prev = s_last_check_ms.load(std::memory_order_relaxed);
+        if (prev != 0ULL && now >= prev && (now - prev) < 60000ULL) return;
+    }
+    s_last_check_ms.store(now, std::memory_order_relaxed);
+    rotate_log_if_oversized(actions_log_path(), max_bytes);
+    rotate_log_if_oversized(init_log_path(), max_bytes);
+    rotate_log_if_oversized(diag_log_path(), max_bytes);
+    rotate_log_if_oversized(version_trace_path(), max_bytes);
+    const std::wstring sf = log_file(L"csp_smart_fill_bench.log");
+    rotate_log_if_oversized(sf.c_str(), max_bytes);
 }
 
 } // namespace paths

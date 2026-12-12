@@ -12068,6 +12068,7 @@ static void flush_smart_fill_bench_log() noexcept;
 
 static DWORD WINAPI wave_b_async_flush_proc(LPVOID) {
     if (!g_wave_b_deactivated.load(std::memory_order_acquire)) {
+        paths::rotate_all_append_logs_if_oversized(false);
         write_wave_b_stats_file();
         flush_smart_fill_bench_log();
     }
