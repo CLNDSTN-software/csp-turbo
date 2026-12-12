@@ -6554,7 +6554,7 @@ static void get_shift_line_cursor_screen_pt(double& out_x, double& out_y, double
                 }
             }
         }
-        *out_thresh_px = std::clamp(ShiftLinePressureEngine::kDeferredDragCommitScreenPx * scale, 8.0, 24.0);
+        *out_thresh_px = std::clamp(ShiftLinePressureEngine::kDeferredDragCommitScreenPx * scale, 24.0, 48.0);
     }
 }
 
@@ -11549,7 +11549,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu) range=%u..%u%% last=%.3f->%.3f\n",
+            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -11560,6 +11560,10 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(slp.deferred_commits),
                 static_cast<unsigned long long>(slp.deferred_drag_commits),
                 static_cast<unsigned long long>(slp.deferred_cancels),
+                static_cast<unsigned long long>(slp.deferred_peak_samples),
+                slp.non_deferred_rej_mask,
+                slp.last_rej_tool_mode,
+                slp.last_rej_tool_flag,
                 g_cfg_ext.shift_line_min_pressure_pct,
                 g_cfg_ext.shift_line_max_pressure_pct,
                 slp.last_p_start,
