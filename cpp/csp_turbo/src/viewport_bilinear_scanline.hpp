@@ -2267,15 +2267,24 @@ inline void area_box_downscale_tile_run_avx2(
 
     // Fast Path 2: Rotated / arbitrary affine scanline (dv_x != 0)
     // Fast Path 2A (100% of live rotated CSP frames: box_size in [256, 512]!):
-    // Zero-loop, zero-lambda branchless 2x2 / 3x3 SIMD kernel with zero-div 48-bit Barrett
-    // normalization on all-opaque pixels (95%+) and 4-wide AVX2 vdivpd on mixed-alpha pixels!
+    // 4-pixel-batched AVX2 vpmaddwd + branchless 2x2 / 3x3 opaque kernel with 4-wide
+    // transposed 48-bit Barrett normalization and 16-byte stores (zero __chkstk, zero
+    // scalar lane extracts, zero per-pixel wy2 branch mispredicts), plus 4-wide AVX2
+    // vdivpd on mixed-alpha pixels!
     if (box_size <= 512) {
         const uint64_t D = area_denom << 1;
         const uint32_t magic = static_cast<uint32_t>(((1ULL << 48) + D - 1ULL) / D);
-        const __m256i v_magic = _mm256_set1_epi64x(static_cast<int64_t>(magic));
-        const __m256i v_area  = _mm256_set1_epi64x(static_cast<int64_t>(area_denom));
-        const __m128i v_zero128 = _mm_setzero_si128();
-        const __m128i v_or1_128 = _mm_setr_epi32(0, 0, 0, 1);
+        const __m256i v_magic      = _mm256_set1_epi64x(static_cast<int64_t>(magic));
+        const __m256i v_area       = _mm256_set1_epi64x(static_cast<int64_t>(area_denom));
+        const __m128i v_or1_128    = _mm_setr_epi32(0, 0, 0, 1);
+        const __m128i v_mask_hi128 = _mm_set1_epi32(static_cast<int32_t>(0xFF000000u));
+        // Shuffle [B0,G0,R0,X0, B1,G1,R1,X1, B2,G2,R2,X2, ...] ->
+        //   shuf_01: int16x8 [B0, B1, G0, G1, R0, R1, 0, 0]
+        //   shuf_2 : int16x8 [B2,  0, G2,  0, R2,  0, 0, 0]
+        const __m128i v_shuf128_01 = _mm_setr_epi8(0, -1, 4, -1,  1, -1, 5, -1,  2, -1, 6, -1,  -1, -1, -1, -1);
+        const __m128i v_shuf128_2  = _mm_setr_epi8(8, -1, -1, -1, 9, -1, -1, -1, 10, -1, -1, -1, -1, -1, -1, -1);
+        const __m256i v_shuf256_01 = _mm256_broadcastsi128_si256(v_shuf128_01);
+        const __m256i v_shuf256_2  = _mm256_broadcastsi128_si256(v_shuf128_2);
 
         auto load_px_bgra = [&](uint32_t px) noexcept -> __m128i {
             // Unpack [B, G, R, X] -> 4x int32 [B, G, R, 0]
@@ -2291,6 +2300,78 @@ inline void area_box_downscale_tile_run_avx2(
             const uint32_t r8 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(q64, 1)));
             *out_rgb = (*out_rgb & 0xFF000000u) | (r8 << 16) | (g8 << 8) | b8;
             *out_a   = 0xFFu;
+        };
+
+        auto barrett4 = [&](__m128i v32) noexcept -> __m128i {
+            const __m256i v64 = _mm256_add_epi64(_mm256_slli_epi64(_mm256_cvtepu32_epi64(v32), 1), v_area);
+            const __m256i q64 = _mm256_srli_epi64(_mm256_mul_epu32(v64, v_magic), 48);
+            const __m128i lo  = _mm256_castsi256_si128(q64);
+            const __m128i hi  = _mm256_extracti128_si256(q64, 1);
+            return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(lo), _mm_castsi128_ps(hi), _MM_SHUFFLE(2, 0, 2, 0)));
+        };
+
+        auto finish_opaque_rgb_4px = [&](__m128i t0, __m128i t1, __m128i t2, __m128i t3,
+                                         uint32_t* out_rgb, uint8_t* out_a) noexcept {
+            const __m128i a0 = _mm_unpacklo_epi32(t0, t1);
+            const __m128i a1 = _mm_unpackhi_epi32(t0, t1);
+            const __m128i a2 = _mm_unpacklo_epi32(t2, t3);
+            const __m128i a3 = _mm_unpackhi_epi32(t2, t3);
+            const __m128i vB = _mm_unpacklo_epi64(a0, a2);
+            const __m128i vG = _mm_unpackhi_epi64(a0, a2);
+            const __m128i vR = _mm_unpacklo_epi64(a1, a3);
+            const __m128i qB = barrett4(vB);
+            const __m128i qG = barrett4(vG);
+            const __m128i qR = barrett4(vR);
+            const __m128i rgb4 = _mm_or_si128(_mm_or_si128(qB, _mm_slli_epi32(qG, 8)), _mm_slli_epi32(qR, 16));
+            const __m128i dst4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(out_rgb));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_rgb),
+                             _mm_or_si128(_mm_and_si128(dst4, v_mask_hi128), rgb4));
+            static constexpr uint32_t kAllFF = 0xFFFFFFFFu;
+            std::memcpy(out_a, &kAllFF, 4);
+        };
+
+        // Branchless 2x2 opaque pixel kernel (sx0 <= 254, sy0 <= 254 -> 8B loads 100% in-bounds!)
+        auto eval_rot2x2_opaque = [&](int32_t xf, int32_t yf, uint32_t idx0) noexcept -> __m128i {
+            const int32_t wx1 = xf & 0xFF, wx0 = 256 - wx1;
+            const int32_t wy1 = yf & 0xFF, wy0 = 256 - wy1;
+            const __m128i r0v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(tile_rgb + idx0));
+            const __m128i r1v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(tile_rgb + idx0 + 256u));
+            const __m256i r01 = _mm256_inserti128_si256(_mm256_castsi128_si256(r0v), r1v, 1);
+            const __m256i vwx01 = _mm256_set1_epi32(wx0 | (wx1 << 16));
+            const __m256i s01 = _mm256_madd_epi16(_mm256_shuffle_epi8(r01, v_shuf256_01), vwx01);
+            const __m256i vwy01 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_set1_epi32(wy0)), _mm_set1_epi32(wy1), 1);
+            const __m256i prod01 = _mm256_mullo_epi32(s01, vwy01);
+            return _mm_add_epi32(_mm256_castsi256_si128(prod01), _mm256_extracti128_si256(prod01, 1));
+        };
+
+        // Branchless 3x3 opaque pixel kernel (sx0 <= 252, sy0 <= 253 -> 16B loads 100% in-bounds!)
+        auto eval_rot3x3_opaque = [&](int32_t xf, int32_t yf, uint32_t idx0) noexcept -> __m128i {
+            const int32_t wx0 = 256 - (xf & 0xFF);
+            const int32_t rx  = box_size - wx0;
+            const int32_t wx1 = (rx > 256) ? 256 : rx;
+            const int32_t wx2 = rx - wx1;
+            const int32_t wy0 = 256 - (yf & 0xFF);
+            const int32_t ry  = box_size - wy0;
+            const int32_t wy1 = (ry > 256) ? 256 : ry;
+            const int32_t wy2 = ry - wy1;
+            const __m128i r0v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile_rgb + idx0));
+            const __m128i r1v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile_rgb + idx0 + 256u));
+            const __m128i r2v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile_rgb + idx0 + 512u));
+            const __m256i r01 = _mm256_inserti128_si256(_mm256_castsi128_si256(r0v), r1v, 1);
+            const __m256i vwx01 = _mm256_set1_epi32(wx0 | (wx1 << 16));
+            const __m256i vwx20 = _mm256_set1_epi32(wx2);
+            const __m256i s01 = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_shuffle_epi8(r01, v_shuf256_01), vwx01),
+                _mm256_madd_epi16(_mm256_shuffle_epi8(r01, v_shuf256_2),  vwx20));
+            const __m256i vwy01 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_set1_epi32(wy0)), _mm_set1_epi32(wy1), 1);
+            const __m256i prod01 = _mm256_mullo_epi32(s01, vwy01);
+            __m128i tot = _mm_add_epi32(_mm256_castsi256_si128(prod01), _mm256_extracti128_si256(prod01, 1));
+            const __m128i s2 = _mm_add_epi32(
+                _mm_madd_epi16(_mm_shuffle_epi8(r2v, v_shuf128_01), _mm256_castsi256_si128(vwx01)),
+                _mm_madd_epi16(_mm_shuffle_epi8(r2v, v_shuf128_2),  _mm256_castsi256_si128(vwx20)));
+            return _mm_add_epi32(tot, _mm_mullo_epi32(s2, _mm_set1_epi32(wy2)));
         };
 
         // Accumulate 4 mixed-alpha pixels into a tiny batch for 4-wide AVX2 vdivpd!
@@ -2319,77 +2400,112 @@ inline void area_box_downscale_tile_run_avx2(
 
         int64_t u = u_adj;
         int64_t v = v_adj;
+        int32_t i = 0;
         if (box_size == 256) {
-            // Exact 2x2 rotated kernel (sx0 <= 254, sy0 <= 254)
-            for (int32_t i = 0; i < count; ++i) {
-                const int32_t  xf  = csp_fp16_to_fp8(u);
-                const int32_t  yf  = csp_fp16_to_fp8(v);
-                u += du_x; v += dv_x;
+            auto run_2x2_1px = [&](int32_t pi, int64_t uu, int64_t vv) noexcept {
+                const int32_t  xf  = csp_fp16_to_fp8(uu);
+                const int32_t  yf  = csp_fp16_to_fp8(vv);
                 const uint32_t sx0 = static_cast<uint32_t>(xf >> 8) & 0xFFu;
                 const uint32_t sy0 = static_cast<uint32_t>(yf >> 8) & 0xFFu;
                 if (sx0 > 254u || sy0 > 254u) {
                     area_box_ds_accum_box_avx2(tile_rgb, tile_a, xf, yf, box_size, mB[mCnt], mG[mCnt], mR[mCnt], mA[mCnt]);
-                    mIdx[mCnt++] = i;
+                    mIdx[mCnt++] = pi;
                     if (mCnt == 4) flush_mixed();
-                    continue;
+                    return;
                 }
                 const uint32_t idx0 = (sy0 << 8) | sx0;
-                const uint32_t idx1 = idx0 + 256u;
                 uint16_t a0_16, a1_16;
                 std::memcpy(&a0_16, tile_a + idx0, 2);
-                std::memcpy(&a1_16, tile_a + idx1, 2);
-                const uint32_t a_or = static_cast<uint32_t>(a0_16) | static_cast<uint32_t>(a1_16);
-                if (a_or == 0u) {
-                    dst_a[i] = 0u;
-                    continue;
+                std::memcpy(&a1_16, tile_a + idx0 + 256u, 2);
+                if ((static_cast<uint32_t>(a0_16) | static_cast<uint32_t>(a1_16)) == 0u) {
+                    dst_a[pi] = 0u;
+                    return;
+                }
+                if ((static_cast<uint32_t>(a0_16) & static_cast<uint32_t>(a1_16)) == 0xFFFFu) {
+                    finish_opaque_rgb(eval_rot2x2_opaque(xf, yf, idx0), dst_rgb + pi, dst_a + pi);
+                    return;
                 }
                 const int32_t wx1 = xf & 0xFF, wx0 = 256 - wx1;
                 const int32_t wy1 = yf & 0xFF, wy0 = 256 - wy1;
                 const uint32_t* r0 = tile_rgb + idx0;
-                const uint32_t* r1 = tile_rgb + idx1;
-                if ((static_cast<uint32_t>(a0_16) & static_cast<uint32_t>(a1_16)) == 0xFFFFu) {
-                    const __m128i s0 = _mm_add_epi32(
-                        _mm_mullo_epi32(load_px_bgra(r0[0]), _mm_set1_epi32(wx0)),
-                        _mm_mullo_epi32(load_px_bgra(r0[1]), _mm_set1_epi32(wx1)));
-                    const __m128i s1 = _mm_add_epi32(
-                        _mm_mullo_epi32(load_px_bgra(r1[0]), _mm_set1_epi32(wx0)),
-                        _mm_mullo_epi32(load_px_bgra(r1[1]), _mm_set1_epi32(wx1)));
-                    const __m128i tot = _mm_add_epi32(
-                        _mm_mullo_epi32(s0, _mm_set1_epi32(wy0)),
-                        _mm_mullo_epi32(s1, _mm_set1_epi32(wy1)));
-                    finish_opaque_rgb(tot, dst_rgb + i, dst_a + i);
-                } else {
-                    const uint32_t a00 = a0_16 & 0xFFu, a01 = a0_16 >> 8;
-                    const uint32_t a10 = a1_16 & 0xFFu, a11 = a1_16 >> 8;
-                    __m256i acc = _mm256_setzero_si256();
-                    auto add_p = [&](uint32_t px, uint32_t a, int32_t w) noexcept {
-                        if (!a || !w) return;
-                        const __m128i c = _mm_or_si128(load_px_bgra(px), v_or1_128);
-                        acc = _mm256_add_epi64(acc, _mm256_mul_epu32(
-                            _mm256_cvtepu32_epi64(c), _mm256_set1_epi64x(static_cast<int64_t>(a * static_cast<uint32_t>(w)))));
-                    };
-                    add_p(r0[0], a00, wx0 * wy0); add_p(r0[1], a01, wx1 * wy0);
-                    add_p(r1[0], a10, wx0 * wy1); add_p(r1[1], a11, wx1 * wy1);
-                    alignas(32) uint64_t tmp[4];
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), acc);
-                    mB[mCnt] = tmp[0]; mG[mCnt] = tmp[1]; mR[mCnt] = tmp[2]; mA[mCnt] = tmp[3];
-                    mIdx[mCnt++] = i;
-                    if (mCnt == 4) flush_mixed();
+                const uint32_t* r1 = tile_rgb + idx0 + 256u;
+                const uint32_t a00 = a0_16 & 0xFFu, a01 = a0_16 >> 8;
+                const uint32_t a10 = a1_16 & 0xFFu, a11 = a1_16 >> 8;
+                __m256i acc = _mm256_setzero_si256();
+                auto add_p = [&](uint32_t px, uint32_t a, int32_t w) noexcept {
+                    if (!a || !w) return;
+                    const __m128i c = _mm_or_si128(load_px_bgra(px), v_or1_128);
+                    acc = _mm256_add_epi64(acc, _mm256_mul_epu32(
+                        _mm256_cvtepu32_epi64(c), _mm256_set1_epi64x(static_cast<int64_t>(a * static_cast<uint32_t>(w)))));
+                };
+                add_p(r0[0], a00, wx0 * wy0); add_p(r0[1], a01, wx1 * wy0);
+                add_p(r1[0], a10, wx0 * wy1); add_p(r1[1], a11, wx1 * wy1);
+                alignas(32) uint64_t tmp[4];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), acc);
+                mB[mCnt] = tmp[0]; mG[mCnt] = tmp[1]; mR[mCnt] = tmp[2]; mA[mCnt] = tmp[3];
+                mIdx[mCnt++] = pi;
+                if (mCnt == 4) flush_mixed();
+            };
+
+            // 4-pixel-batched AVX2 fast loop for rotated 2x2
+            for (; i + 4 <= count; i += 4) {
+                const int32_t xf0 = csp_fp16_to_fp8(u),              yf0 = csp_fp16_to_fp8(v);
+                const int32_t xf1 = csp_fp16_to_fp8(u + du_x),       yf1 = csp_fp16_to_fp8(v + dv_x);
+                const int32_t xf2 = csp_fp16_to_fp8(u + 2 * du_x),   yf2 = csp_fp16_to_fp8(v + 2 * dv_x);
+                const int32_t xf3 = csp_fp16_to_fp8(u + 3 * du_x),   yf3 = csp_fp16_to_fp8(v + 3 * dv_x);
+                const uint32_t sx0 = static_cast<uint32_t>(xf0 >> 8) & 0xFFu, sy0 = static_cast<uint32_t>(yf0 >> 8) & 0xFFu;
+                const uint32_t sx1 = static_cast<uint32_t>(xf1 >> 8) & 0xFFu, sy1 = static_cast<uint32_t>(yf1 >> 8) & 0xFFu;
+                const uint32_t sx2 = static_cast<uint32_t>(xf2 >> 8) & 0xFFu, sy2 = static_cast<uint32_t>(yf2 >> 8) & 0xFFu;
+                const uint32_t sx3 = static_cast<uint32_t>(xf3 >> 8) & 0xFFu, sy3 = static_cast<uint32_t>(yf3 >> 8) & 0xFFu;
+                if (sx0 <= 254u && sy0 <= 254u && sx1 <= 254u && sy1 <= 254u &&
+                    sx2 <= 254u && sy2 <= 254u && sx3 <= 254u && sy3 <= 254u) {
+                    const uint32_t id0 = (sy0 << 8) | sx0;
+                    const uint32_t id1 = (sy1 << 8) | sx1;
+                    const uint32_t id2 = (sy2 << 8) | sx2;
+                    const uint32_t id3 = (sy3 << 8) | sx3;
+                    uint16_t b00, b01, b10, b11, b20, b21, b30, b31;
+                    std::memcpy(&b00, tile_a + id0, 2); std::memcpy(&b01, tile_a + id0 + 256u, 2);
+                    std::memcpy(&b10, tile_a + id1, 2); std::memcpy(&b11, tile_a + id1 + 256u, 2);
+                    std::memcpy(&b20, tile_a + id2, 2); std::memcpy(&b21, tile_a + id2 + 256u, 2);
+                    std::memcpy(&b30, tile_a + id3, 2); std::memcpy(&b31, tile_a + id3 + 256u, 2);
+                    const uint32_t a_and = static_cast<uint32_t>(b00 & b01 & b10 & b11 & b20 & b21 & b30 & b31);
+                    if (a_and == 0xFFFFu) {
+                        const __m128i t0 = eval_rot2x2_opaque(xf0, yf0, id0);
+                        const __m128i t1 = eval_rot2x2_opaque(xf1, yf1, id1);
+                        const __m128i t2 = eval_rot2x2_opaque(xf2, yf2, id2);
+                        const __m128i t3 = eval_rot2x2_opaque(xf3, yf3, id3);
+                        finish_opaque_rgb_4px(t0, t1, t2, t3, dst_rgb + i, dst_a + i);
+                        u += 4 * du_x; v += 4 * dv_x;
+                        continue;
+                    }
+                    const uint32_t a_or = static_cast<uint32_t>(b00 | b01 | b10 | b11 | b20 | b21 | b30 | b31);
+                    if (a_or == 0u) {
+                        static constexpr uint32_t kZero4 = 0u;
+                        std::memcpy(dst_a + i, &kZero4, 4);
+                        u += 4 * du_x; v += 4 * dv_x;
+                        continue;
+                    }
+                }
+                for (int32_t k = 0; k < 4; ++k) {
+                    run_2x2_1px(i + k, u, v);
+                    u += du_x; v += dv_x;
                 }
             }
-        } else {
-            // Exact 3x3 rotated kernel (257 <= box_size <= 512, sx0 <= 253, sy0 <= 253)
-            for (int32_t i = 0; i < count; ++i) {
-                const int32_t  xf  = csp_fp16_to_fp8(u);
-                const int32_t  yf  = csp_fp16_to_fp8(v);
+            for (; i < count; ++i) {
+                run_2x2_1px(i, u, v);
                 u += du_x; v += dv_x;
+            }
+        } else {
+            auto run_3x3_1px = [&](int32_t pi, int64_t uu, int64_t vv) noexcept {
+                const int32_t  xf  = csp_fp16_to_fp8(uu);
+                const int32_t  yf  = csp_fp16_to_fp8(vv);
                 const uint32_t sx0 = static_cast<uint32_t>(xf >> 8) & 0xFFu;
                 const uint32_t sy0 = static_cast<uint32_t>(yf >> 8) & 0xFFu;
                 if (sx0 > 253u || sy0 > 253u) {
                     area_box_ds_accum_box_avx2(tile_rgb, tile_a, xf, yf, box_size, mB[mCnt], mG[mCnt], mR[mCnt], mA[mCnt]);
-                    mIdx[mCnt++] = i;
+                    mIdx[mCnt++] = pi;
                     if (mCnt == 4) flush_mixed();
-                    continue;
+                    return;
                 }
                 const uint32_t idx0 = (sy0 << 8) | sx0;
                 const uint32_t idx1 = idx0 + 256u;
@@ -2397,28 +2513,36 @@ inline void area_box_downscale_tile_run_avx2(
                 const uint8_t* a0p = tile_a + idx0;
                 const uint8_t* a1p = tile_a + idx1;
                 const uint8_t* a2p = tile_a + idx2;
-                const uint32_t a0_3 = static_cast<uint32_t>(a0p[0]) | (static_cast<uint32_t>(a0p[1]) << 8) | (static_cast<uint32_t>(a0p[2]) << 16);
-                const uint32_t a1_3 = static_cast<uint32_t>(a1p[0]) | (static_cast<uint32_t>(a1p[1]) << 8) | (static_cast<uint32_t>(a1p[2]) << 16);
-                const uint32_t a2_3 = static_cast<uint32_t>(a2p[0]) | (static_cast<uint32_t>(a2p[1]) << 8) | (static_cast<uint32_t>(a2p[2]) << 16);
-                if ((a0_3 | a1_3 | a2_3) == 0u) {
-                    dst_a[i] = 0u;
-                    continue;
+                uint32_t a0_3, a1_3, a2_3;
+                if (sx0 <= 252u) {
+                    std::memcpy(&a0_3, a0p, 4); a0_3 &= 0x00FFFFFFu;
+                    std::memcpy(&a1_3, a1p, 4); a1_3 &= 0x00FFFFFFu;
+                    std::memcpy(&a2_3, a2p, 4); a2_3 &= 0x00FFFFFFu;
+                } else {
+                    a0_3 = static_cast<uint32_t>(a0p[0]) | (static_cast<uint32_t>(a0p[1]) << 8) | (static_cast<uint32_t>(a0p[2]) << 16);
+                    a1_3 = static_cast<uint32_t>(a1p[0]) | (static_cast<uint32_t>(a1p[1]) << 8) | (static_cast<uint32_t>(a1p[2]) << 16);
+                    a2_3 = static_cast<uint32_t>(a2p[0]) | (static_cast<uint32_t>(a2p[1]) << 8) | (static_cast<uint32_t>(a2p[2]) << 16);
                 }
-                const int32_t wx0 = 256 - (xf & 0xFF);
-                const int32_t rx  = box_size - wx0;
-                const int32_t wx1 = (rx > 256) ? 256 : rx;
-                const int32_t wx2 = rx - wx1;
-
-                const int32_t wy0 = 256 - (yf & 0xFF);
-                const int32_t ry  = box_size - wy0;
-                const int32_t wy1 = (ry > 256) ? 256 : ry;
-                const int32_t wy2 = ry - wy1;
-
-                const uint32_t* r0 = tile_rgb + idx0;
-                const uint32_t* r1 = tile_rgb + idx1;
-                const uint32_t* r2 = tile_rgb + idx2;
-
+                if ((a0_3 | a1_3 | a2_3) == 0u) {
+                    dst_a[pi] = 0u;
+                    return;
+                }
                 if ((a0_3 & a1_3 & a2_3) == 0x00FFFFFFu) {
+                    if (sx0 <= 252u) {
+                        finish_opaque_rgb(eval_rot3x3_opaque(xf, yf, idx0), dst_rgb + pi, dst_a + pi);
+                        return;
+                    }
+                    const int32_t wx0 = 256 - (xf & 0xFF);
+                    const int32_t rx  = box_size - wx0;
+                    const int32_t wx1 = (rx > 256) ? 256 : rx;
+                    const int32_t wx2 = rx - wx1;
+                    const int32_t wy0 = 256 - (yf & 0xFF);
+                    const int32_t ry  = box_size - wy0;
+                    const int32_t wy1 = (ry > 256) ? 256 : ry;
+                    const int32_t wy2 = ry - wy1;
+                    const uint32_t* r0 = tile_rgb + idx0;
+                    const uint32_t* r1 = tile_rgb + idx1;
+                    const uint32_t* r2 = tile_rgb + idx2;
                     const __m128i vwx0 = _mm_set1_epi32(wx0);
                     const __m128i vwx1 = _mm_set1_epi32(wx1);
                     const __m128i vwx2 = _mm_set1_epi32(wx2);
@@ -2440,40 +2564,99 @@ inline void area_box_downscale_tile_run_avx2(
                             _mm_mullo_epi32(load_px_bgra(r2[2]), vwx2));
                         tot = _mm_add_epi32(tot, _mm_mullo_epi32(s2, _mm_set1_epi32(wy2)));
                     }
-                    finish_opaque_rgb(tot, dst_rgb + i, dst_a + i);
-                } else {
-                    __m256i acc = _mm256_setzero_si256();
-                    auto accum_row3 = [&](const uint32_t* rp, const uint8_t* ap, int32_t wy) noexcept {
-                        if (!wy) return;
-                        if (ap[0] && wx0) {
-                            const __m128i c = _mm_or_si128(load_px_bgra(rp[0]), v_or1_128);
-                            acc = _mm256_add_epi64(acc, _mm256_mul_epu32(_mm256_cvtepu32_epi64(c),
-                                _mm256_set1_epi64x(static_cast<int64_t>(static_cast<uint32_t>(ap[0]) * static_cast<uint32_t>(wx0 * wy)))));
-                        }
-                        if (ap[1] && wx1) {
-                            const __m128i c = _mm_or_si128(load_px_bgra(rp[1]), v_or1_128);
-                            acc = _mm256_add_epi64(acc, _mm256_mul_epu32(_mm256_cvtepu32_epi64(c),
-                                _mm256_set1_epi64x(static_cast<int64_t>(static_cast<uint32_t>(ap[1]) * static_cast<uint32_t>(wx1 * wy)))));
-                        }
-                        if (ap[2] && wx2) {
-                            const __m128i c = _mm_or_si128(load_px_bgra(rp[2]), v_or1_128);
-                            acc = _mm256_add_epi64(acc, _mm256_mul_epu32(_mm256_cvtepu32_epi64(c),
-                                _mm256_set1_epi64x(static_cast<int64_t>(static_cast<uint32_t>(ap[2]) * static_cast<uint32_t>(wx2 * wy)))));
-                        }
-                    };
-                    accum_row3(r0, a0p, wy0);
-                    accum_row3(r1, a1p, wy1);
-                    accum_row3(r2, a2p, wy2);
-                    alignas(32) uint64_t tmp[4];
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), acc);
-                    mB[mCnt] = tmp[0]; mG[mCnt] = tmp[1]; mR[mCnt] = tmp[2]; mA[mCnt] = tmp[3];
-                    mIdx[mCnt++] = i;
-                    if (mCnt == 4) flush_mixed();
+                    finish_opaque_rgb(tot, dst_rgb + pi, dst_a + pi);
+                    return;
                 }
+                const int32_t wx0 = 256 - (xf & 0xFF);
+                const int32_t rx  = box_size - wx0;
+                const int32_t wx1 = (rx > 256) ? 256 : rx;
+                const int32_t wx2 = rx - wx1;
+                const int32_t wy0 = 256 - (yf & 0xFF);
+                const int32_t ry  = box_size - wy0;
+                const int32_t wy1 = (ry > 256) ? 256 : ry;
+                const int32_t wy2 = ry - wy1;
+                const uint32_t* r0 = tile_rgb + idx0;
+                const uint32_t* r1 = tile_rgb + idx1;
+                const uint32_t* r2 = tile_rgb + idx2;
+                __m256i acc = _mm256_setzero_si256();
+                auto accum_row3 = [&](const uint32_t* rp, const uint8_t* ap, int32_t wy) noexcept {
+                    if (!wy) return;
+                    if (ap[0] && wx0) {
+                        const __m128i c = _mm_or_si128(load_px_bgra(rp[0]), v_or1_128);
+                        acc = _mm256_add_epi64(acc, _mm256_mul_epu32(_mm256_cvtepu32_epi64(c),
+                            _mm256_set1_epi64x(static_cast<int64_t>(static_cast<uint32_t>(ap[0]) * static_cast<uint32_t>(wx0 * wy)))));
+                    }
+                    if (ap[1] && wx1) {
+                        const __m128i c = _mm_or_si128(load_px_bgra(rp[1]), v_or1_128);
+                        acc = _mm256_add_epi64(acc, _mm256_mul_epu32(_mm256_cvtepu32_epi64(c),
+                            _mm256_set1_epi64x(static_cast<int64_t>(static_cast<uint32_t>(ap[1]) * static_cast<uint32_t>(wx1 * wy)))));
+                    }
+                    if (ap[2] && wx2) {
+                        const __m128i c = _mm_or_si128(load_px_bgra(rp[2]), v_or1_128);
+                        acc = _mm256_add_epi64(acc, _mm256_mul_epu32(_mm256_cvtepu32_epi64(c),
+                            _mm256_set1_epi64x(static_cast<int64_t>(static_cast<uint32_t>(ap[2]) * static_cast<uint32_t>(wx2 * wy)))));
+                    }
+                };
+                accum_row3(r0, a0p, wy0);
+                accum_row3(r1, a1p, wy1);
+                accum_row3(r2, a2p, wy2);
+                alignas(32) uint64_t tmp[4];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), acc);
+                mB[mCnt] = tmp[0]; mG[mCnt] = tmp[1]; mR[mCnt] = tmp[2]; mA[mCnt] = tmp[3];
+                mIdx[mCnt++] = pi;
+                if (mCnt == 4) flush_mixed();
+            };
+
+            // 4-pixel-batched AVX2 branchless fast loop for rotated 3x3 (257 <= box_size <= 512)
+            for (; i + 4 <= count; i += 4) {
+                const int32_t xf0 = csp_fp16_to_fp8(u),              yf0 = csp_fp16_to_fp8(v);
+                const int32_t xf1 = csp_fp16_to_fp8(u + du_x),       yf1 = csp_fp16_to_fp8(v + dv_x);
+                const int32_t xf2 = csp_fp16_to_fp8(u + 2 * du_x),   yf2 = csp_fp16_to_fp8(v + 2 * dv_x);
+                const int32_t xf3 = csp_fp16_to_fp8(u + 3 * du_x),   yf3 = csp_fp16_to_fp8(v + 3 * dv_x);
+                const uint32_t sx0 = static_cast<uint32_t>(xf0 >> 8) & 0xFFu, sy0 = static_cast<uint32_t>(yf0 >> 8) & 0xFFu;
+                const uint32_t sx1 = static_cast<uint32_t>(xf1 >> 8) & 0xFFu, sy1 = static_cast<uint32_t>(yf1 >> 8) & 0xFFu;
+                const uint32_t sx2 = static_cast<uint32_t>(xf2 >> 8) & 0xFFu, sy2 = static_cast<uint32_t>(yf2 >> 8) & 0xFFu;
+                const uint32_t sx3 = static_cast<uint32_t>(xf3 >> 8) & 0xFFu, sy3 = static_cast<uint32_t>(yf3 >> 8) & 0xFFu;
+                if (sx0 <= 252u && sy0 <= 253u && sx1 <= 252u && sy1 <= 253u &&
+                    sx2 <= 252u && sy2 <= 253u && sx3 <= 252u && sy3 <= 253u) {
+                    const uint32_t id0 = (sy0 << 8) | sx0;
+                    const uint32_t id1 = (sy1 << 8) | sx1;
+                    const uint32_t id2 = (sy2 << 8) | sx2;
+                    const uint32_t id3 = (sy3 << 8) | sx3;
+                    uint32_t a00, a01, a02, a10, a11, a12, a20, a21, a22, a30, a31, a32;
+                    std::memcpy(&a00, tile_a + id0, 4); std::memcpy(&a01, tile_a + id0 + 256u, 4); std::memcpy(&a02, tile_a + id0 + 512u, 4);
+                    std::memcpy(&a10, tile_a + id1, 4); std::memcpy(&a11, tile_a + id1 + 256u, 4); std::memcpy(&a12, tile_a + id1 + 512u, 4);
+                    std::memcpy(&a20, tile_a + id2, 4); std::memcpy(&a21, tile_a + id2 + 256u, 4); std::memcpy(&a22, tile_a + id2 + 512u, 4);
+                    std::memcpy(&a30, tile_a + id3, 4); std::memcpy(&a31, tile_a + id3 + 256u, 4); std::memcpy(&a32, tile_a + id3 + 512u, 4);
+                    const uint32_t a_and = (a00 & a01 & a02 & a10 & a11 & a12 & a20 & a21 & a22 & a30 & a31 & a32) & 0x00FFFFFFu;
+                    if (a_and == 0x00FFFFFFu) {
+                        const __m128i t0 = eval_rot3x3_opaque(xf0, yf0, id0);
+                        const __m128i t1 = eval_rot3x3_opaque(xf1, yf1, id1);
+                        const __m128i t2 = eval_rot3x3_opaque(xf2, yf2, id2);
+                        const __m128i t3 = eval_rot3x3_opaque(xf3, yf3, id3);
+                        finish_opaque_rgb_4px(t0, t1, t2, t3, dst_rgb + i, dst_a + i);
+                        u += 4 * du_x; v += 4 * dv_x;
+                        continue;
+                    }
+                    const uint32_t a_or = (a00 | a01 | a02 | a10 | a11 | a12 | a20 | a21 | a22 | a30 | a31 | a32) & 0x00FFFFFFu;
+                    if (a_or == 0u) {
+                        static constexpr uint32_t kZero4 = 0u;
+                        std::memcpy(dst_a + i, &kZero4, 4);
+                        u += 4 * du_x; v += 4 * dv_x;
+                        continue;
+                    }
+                }
+                for (int32_t k = 0; k < 4; ++k) {
+                    run_3x3_1px(i + k, u, v);
+                    u += du_x; v += dv_x;
+                }
+            }
+            for (; i < count; ++i) {
+                run_3x3_1px(i, u, v);
+                u += du_x; v += dv_x;
             }
         }
         if (mCnt > 0) flush_mixed();
-        (void)v_zero128;
         return;
     }
 
