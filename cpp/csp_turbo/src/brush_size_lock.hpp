@@ -539,18 +539,19 @@ inline std::wstring format_lock_tooltip(
 
 enum class BrushLockPlacement : uint8_t {
     Hidden                  = 0,
-    LeftGutter              = 1, // Primary: CSP's reserved left expander gutter beside Brush Size row (0 overlap)
-    RightOfSlider           = 2, // Fallback 1: right of PWSliderSet when left gutter is occupied & right space is open
+    LeftGutter              = 1, // Fallback 1: left expander gutter when RightOfSlider cannot fit & no [+] expander exists
+    RightOfSlider           = 2, // Primary: consistent right-of-PWSliderSet slot across ALL Brush Size rows (0 overlap)
     RightOfLabel            = 3, // Fallback 2: clean gap between label & slider
     RightEdge               = 4, // Fallback 3: spare space right of Dynamics button inside viewport
     AboveSliderRightOfLabel = 5, // Safety fallback: stacked Slider mode right of label if DoLayout slot unavailable
 };
 
 struct ExpandableSliderSlotInput {
-    bool    has_left_gutter_child = false;
-    bool    has_slider_set        = false;
-    bool    has_dynamics_btn      = false;
-    int32_t dpi                   = 96;
+    bool    has_left_gutter_child     = false;
+    bool    has_slider_set            = false;
+    bool    has_dynamics_btn          = false;
+    bool    has_reserved_dynamics_col = false; // flags244 & 0x40000: CSP reserved right Dynamics column
+    int32_t dpi                       = 96;
     RECT    row_local_rc{};      // {0, 0, row_w, row_h} in PWToolOptionControl child coords
     RECT    slider_local_rc{};   // PWSliderSet rect in PWToolOptionControl child coords
     RECT    dynamics_local_rc{}; // Dynamics PWPushButton rect in PWToolOptionControl child coords
@@ -563,12 +564,14 @@ struct ExpandableSliderSlotPlan {
 
 inline bool rect_non_empty(const RECT& r) noexcept;
 
-// Pure, strictly idempotent native layout plan for expandable Brush Size rows (flags244 & 0x100).
-// Reserves a clean right-of-slider padlock slot between PWSliderSet and Dynamics without overlapping
-// the [+] expander, label, slider thumb, numeric readout, spin arrows, or Dynamics button.
+// Pure, strictly idempotent native layout plan for ALL Tool Property Brush Size rows
+// (both expandable flags244 & 0x100 and non-expandable rows).
+// Reserves a consistent right-of-slider padlock slot immediately left of Dynamics (or the
+// reserved Dynamics column) without overlapping [+], label, slider thumb, numeric readout,
+// spin arrows, or Dynamics button.
 inline ExpandableSliderSlotPlan compute_expandable_slider_slot(const ExpandableSliderSlotInput& in) noexcept {
     ExpandableSliderSlotPlan plan{};
-    if (!in.has_left_gutter_child || !in.has_slider_set ||
+    if (!in.has_slider_set ||
         !rect_non_empty(in.row_local_rc) || !rect_non_empty(in.slider_local_rc)) {
         return plan;
     }
@@ -584,12 +587,17 @@ inline ExpandableSliderSlotPlan compute_expandable_slider_slot(const ExpandableS
     const int32_t gap_px       = sc(1.0f);
     const int32_t min_slider_w = std::max<int32_t>(56, sc(68.0f));
 
-    const int32_t right_edge = (in.has_dynamics_btn && rect_non_empty(in.dynamics_local_rc))
-        ? in.dynamics_local_rc.left
-        : in.row_local_rc.right;
+    int32_t right_edge = in.row_local_rc.right;
+    if (in.has_dynamics_btn && rect_non_empty(in.dynamics_local_rc)) {
+        right_edge = in.dynamics_local_rc.left;
+    } else if (in.has_reserved_dynamics_col &&
+               (in.row_local_rc.right - in.slider_local_rc.right) >= sc(12.0f)) {
+        // Align non-Dynamics rows that reserve CSP's Dynamics column to the exact same X column.
+        right_edge = in.row_local_rc.right - pref_btn_w;
+    }
 
     // Fast exit if the row already has enough free space between PWSliderSet and right_edge
-    // (e.g. already adjusted on a prior pass, or expandable row with reserved right column and no Dynamics button).
+    // (e.g. already adjusted on a prior pass).
     const int32_t existing_gap = (right_edge - gap_px) - (in.slider_local_rc.right + gap_px);
     if (existing_gap >= min_btn_w) {
         return plan;
@@ -613,23 +621,24 @@ inline ExpandableSliderSlotPlan compute_expandable_slider_slot(const ExpandableS
 }
 
 struct BrushLockLayoutInput {
-    bool    palette_resolved      = false;
-    bool    tree_visible          = false;
-    bool    pw_window_shown       = false;
-    bool    hwnd_visible          = false;
-    bool    row_found             = false;
-    bool    row_visible           = false;
-    bool    has_left_gutter_child = false; // flags244 & 0x100 or visible child inside left gutter
-    bool    has_label             = false;
-    bool    has_slider_set        = false;
-    bool    has_dynamics_btn      = false;
-    int32_t dpi                   = 96;
-    RECT    viewport_clip_rc{};            // Ancestor-clipped scroll viewport rect (host client coords)
-    RECT    row_rc{};                      // PWToolOptionControl window-client rect
-    RECT    row_clip_rc{};                 // Ancestor-clipped PWToolOptionControl rect
-    RECT    label_rc{};                    // PWStaticText ("Brush Size") window-client rect
-    RECT    slider_set_rc{};               // PWSliderSet window-client rect
-    RECT    dynamics_rc{};                 // PWPushButton (Dynamics) window-client rect
+    bool    palette_resolved          = false;
+    bool    tree_visible              = false;
+    bool    pw_window_shown           = false;
+    bool    hwnd_visible              = false;
+    bool    row_found                 = false;
+    bool    row_visible               = false;
+    bool    has_left_gutter_child     = false; // flags244 & 0x100 or visible child inside left gutter
+    bool    has_label                 = false;
+    bool    has_slider_set            = false;
+    bool    has_dynamics_btn          = false;
+    bool    has_reserved_dynamics_col = false; // flags244 & 0x40000: CSP reserved right Dynamics column
+    int32_t dpi                       = 96;
+    RECT    viewport_clip_rc{};                // Ancestor-clipped scroll viewport rect (host client coords)
+    RECT    row_rc{};                          // PWToolOptionControl window-client rect
+    RECT    row_clip_rc{};                     // Ancestor-clipped PWToolOptionControl rect
+    RECT    label_rc{};                        // PWStaticText ("Brush Size") window-client rect
+    RECT    slider_set_rc{};                   // PWSliderSet window-client rect
+    RECT    dynamics_rc{};                     // PWPushButton (Dynamics) window-client rect
 };
 
 struct BrushLockLayoutResult {
@@ -702,10 +711,29 @@ inline BrushLockLayoutResult compute_brush_lock_geometry(const BrushLockLayoutIn
     RECT cand{};
     BrushLockPlacement chosen = BrushLockPlacement::Hidden;
 
-    // 1. Primary placement: CSP's reserved left expander gutter beside the Brush Size row.
-    //    Verified in CSP 5.2.1.0 PWToolOptionControl::DoLayout: always 13px scaled + 3px margin
-    //    (viewport.left+1 .. min(label.left, slider_set.left)-1), 100% empty when flags244 & 0x100 == 0!
-    if (!in.has_left_gutter_child) {
+    // 1. Primary placement: right of PWSliderSet (unified consistent column across ALL
+    //    Tool Property Brush Size rows, expandable and non-expandable alike, with 0 overlap).
+    if (in.has_slider_set && rect_non_empty(in.slider_set_rc)) {
+        int32_t right_lim = std::min<int32_t>(in.row_rc.right, in.viewport_clip_rc.right - 1);
+        if (in.has_dynamics_btn && rect_non_empty(in.dynamics_rc)) {
+            right_lim = in.dynamics_rc.left - 1;
+        } else if (in.has_reserved_dynamics_col &&
+                   (in.row_rc.right - in.slider_set_rc.right) >= (pref_btn_w + min_btn_w)) {
+            right_lim = std::min<int32_t>(in.row_rc.right - pref_btn_w, in.viewport_clip_rc.right) - 1;
+        }
+        const int32_t avail_l = in.slider_set_rc.right + 1;
+        const int32_t avail_w = right_lim - avail_l;
+        if (avail_w >= min_btn_w) {
+            const int32_t btn_w = std::clamp<int32_t>(avail_w, min_btn_w, pref_btn_w);
+            const int32_t bx0   = avail_l + (avail_w - btn_w) / 2;
+            cand   = RECT{ bx0, btn_y0, bx0 + btn_w, btn_y0 + btn_h };
+            chosen = BrushLockPlacement::RightOfSlider;
+        }
+    }
+
+    // 2. Fallback 1: CSP's reserved left expander gutter (only on ultra-narrow docks or unhooked
+    //    builds where PWSliderSet could not reserve a RightOfSlider slot and no [+] expander exists).
+    if (chosen == BrushLockPlacement::Hidden && !in.has_left_gutter_child) {
         const int32_t gutter_l = std::max<int32_t>(
             in.viewport_clip_rc.left + 1,
             in.row_rc.left - sc(2.0f)
@@ -727,21 +755,6 @@ inline BrushLockLayoutResult compute_brush_lock_geometry(const BrushLockLayoutIn
             const int32_t bx0   = gutter_l + (gutter_w - btn_w) / 2;
             cand   = RECT{ bx0, btn_y0, bx0 + btn_w, btn_y0 + btn_h };
             chosen = BrushLockPlacement::LeftGutter;
-        }
-    }
-
-    // 2. Fallback 1: right of PWSliderSet (when left gutter has a [+] expander and right space is open)
-    if (chosen == BrushLockPlacement::Hidden && in.has_slider_set && rect_non_empty(in.slider_set_rc)) {
-        const int32_t right_lim = in.has_dynamics_btn && rect_non_empty(in.dynamics_rc)
-            ? (in.dynamics_rc.left - 1)
-            : std::min<int32_t>(in.row_rc.right, in.viewport_clip_rc.right - 1);
-        const int32_t avail_l = in.slider_set_rc.right + 1;
-        const int32_t avail_w = right_lim - avail_l;
-        if (avail_w >= min_btn_w) {
-            const int32_t btn_w = std::clamp<int32_t>(avail_w, min_btn_w, pref_btn_w);
-            const int32_t bx0   = avail_l + (avail_w - btn_w) / 2;
-            cand   = RECT{ bx0, btn_y0, bx0 + btn_w, btn_y0 + btn_h };
-            chosen = BrushLockPlacement::RightOfSlider;
         }
     }
 
@@ -1423,6 +1436,83 @@ inline void* find_active_brush_size_row_in_vault_seh(
     return nullptr;
 }
 
+// Collects all Brush Size PWToolOptionControl rows across URToolOptionInnerView's double-buffered PWVault
+// so Stock Mode / teardown cleanly restores every cached row (even inactive buffers) back to stock width.
+inline size_t collect_all_brush_size_rows_in_vault_seh(
+    const void* inner_view,
+    uint64_t    vtbl_prop_view_map_holder,
+    void**      out_rows,
+    size_t      max_rows
+) noexcept {
+    size_t out_n = 0u;
+    if (!inner_view || !vtbl_prop_view_map_holder || !out_rows || max_rows == 0u ||
+        reinterpret_cast<uintptr_t>(inner_view) < 0x10000ULL) {
+        return 0u;
+    }
+
+    static constexpr int32_t kIds[3] = {
+        kPropIdBrushSize, kPropIdVectorBrushSize, kPropIdLiquifyBrushSize
+    };
+
+    __try {
+        const auto* iv    = reinterpret_cast<const uint8_t*>(inner_view);
+        const auto* vault = *reinterpret_cast<const uint8_t* const*>(iv + 0x1B0);
+        if (!vault || reinterpret_cast<uintptr_t>(vault) < 0x10000ULL) return 0u;
+        const auto*    head  = *reinterpret_cast<const uint8_t* const*>(vault + 0x10);
+        const uint64_t count = *reinterpret_cast<const uint64_t*>(vault + 0x18);
+        if (!head || count == 0ULL || count > 1024ULL || reinterpret_cast<uintptr_t>(head) < 0x10000ULL) {
+            return 0u;
+        }
+        const auto* root = *reinterpret_cast<const uint8_t* const*>(head + 0x08);
+        if (!root || root == head || reinterpret_cast<uintptr_t>(root) < 0x10000ULL) return 0u;
+
+        const uint8_t* stack[64]{};
+        int sp = 0;
+        stack[sp++] = root;
+        int visited = 0;
+
+        while (sp > 0 && visited < 512 && out_n < max_rows) {
+            const uint8_t* node = stack[--sp];
+            if (!node || node == head || reinterpret_cast<uintptr_t>(node) < 0x10000ULL) continue;
+            if (*(node + 0x19) != 0) continue;
+            ++visited;
+
+            const auto* left  = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+            const auto* right = *reinterpret_cast<const uint8_t* const*>(node + 0x10);
+            if (right && right != head && sp < 64) stack[sp++] = right;
+            if (left  && left  != head && sp < 64) stack[sp++] = left;
+
+            const auto* holder = *reinterpret_cast<const uint8_t* const*>(node + 0x28);
+            if (!holder || reinterpret_cast<uintptr_t>(holder) < 0x10000ULL) continue;
+            if (*reinterpret_cast<const uint64_t*>(holder) != vtbl_prop_view_map_holder) continue;
+
+            const auto* map_ptr  = *reinterpret_cast<const uint8_t* const*>(holder + 0x08);
+            const auto* map_ctrl = *reinterpret_cast<const uint8_t* const*>(holder + 0x10);
+            if (!map_ptr || reinterpret_cast<uintptr_t>(map_ptr) < 0x10000ULL) continue;
+            if (map_ctrl && reinterpret_cast<uintptr_t>(map_ctrl) >= 0x10000ULL &&
+                *reinterpret_cast<const int32_t*>(map_ctrl + 0x08) <= 0) {
+                continue;
+            }
+
+            for (int32_t pid : kIds) {
+                void* ctrl = find_view_in_int_view_map_seh(map_ptr, pid);
+                if (!ctrl) continue;
+                const auto* cb = reinterpret_cast<const uint8_t*>(ctrl);
+                if ((*reinterpret_cast<const uint32_t*>(cb + 0x244) & 0x400u) != 0u) continue;
+                bool dup = false;
+                for (size_t j = 0u; j < out_n; ++j) {
+                    if (out_rows[j] == ctrl) { dup = true; break; }
+                }
+                if (!dup && out_n < max_rows) {
+                    out_rows[out_n++] = ctrl;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return out_n;
+}
+
 } // namespace brush_lock_util
 
 // ============================================================================
@@ -1812,6 +1902,8 @@ public:
         refresh_active_tool_state();
         if (enabled && !shutting_down_.load(std::memory_order_acquire)) {
             sync_expandable_row_slot_ui_thread(true);
+        } else if (adjusted_expandable_row_.load(std::memory_order_acquire)) {
+            restore_expandable_row_slot_ui_thread();
         }
         last_geom_scan_ms_ = 0ULL;
         invalidate_row_or_icon_rect();
@@ -2770,10 +2862,15 @@ private:
         if (!row_ctrl || reinterpret_cast<uintptr_t>(row_ctrl) < 0x10000ULL) return;
         __try {
             const auto* rb = reinterpret_cast<const uint8_t*>(row_ctrl);
-            // Verified in PWToolOptionControl::DoLayout (0x2E60CA0): bit 0x100 indicates left expander widget.
+            // Verified in PWToolOptionControl::DoLayout (0x2E60CA0):
+            //   bit 0x100   = left expander widget ([+] PWDisclosure)
+            //   bit 0x40000 = reserved right Dynamics column
             const uint32_t flags244 = *reinterpret_cast<const uint32_t*>(rb + 0x244);
             if ((flags244 & 0x100u) != 0u) {
                 io_in.has_left_gutter_child = true;
+            }
+            if ((flags244 & 0x40000u) != 0u) {
+                io_in.has_reserved_dynamics_col = true;
             }
 
             const auto* head = *reinterpret_cast<const uint8_t* const*>(rb + 0x38);
@@ -2859,8 +2956,9 @@ private:
         __try {
             const auto* rb = reinterpret_cast<const uint8_t*>(row_ctrl);
             const uint32_t flags244 = *reinterpret_cast<const uint32_t*>(rb + 0x244);
-            // Strictly require expandable left-gutter flag (0x100) and exclude Sub Tool Detail (0x400)!
-            if ((flags244 & 0x400u) != 0u || (flags244 & 0x100u) == 0u) return false;
+            // Strictly exclude Sub Tool Detail (0x400); match ALL Tool Property Brush Size rows
+            // (both expandable flags244 & 0x100 and non-expandable) for one consistent icon column!
+            if ((flags244 & 0x400u) != 0u) return false;
             if (*reinterpret_cast<const int32_t*>(rb + 0xCC) == 0) return false;
             if (*reinterpret_cast<const int32_t*>(rb + 0x4C) != 0) return false;
 
@@ -2893,9 +2991,10 @@ private:
             if (row_w <= 40 || row_h <= 8) return false;
 
             brush_lock_util::ExpandableSliderSlotInput in{};
-            in.dpi                   = dpi;
-            in.has_left_gutter_child = ((flags244 & 0x100u) != 0u);
-            in.row_local_rc          = RECT{ 0, 0, row_w, row_h };
+            in.dpi                       = dpi;
+            in.has_left_gutter_child     = ((flags244 & 0x100u) != 0u);
+            in.has_reserved_dynamics_col = ((flags244 & 0x40000u) != 0u);
+            in.row_local_rc              = RECT{ 0, 0, row_w, row_h };
 
             const auto* head = *reinterpret_cast<const uint8_t* const*>(rb + 0x38);
             if (!head || reinterpret_cast<uintptr_t>(head) < 0x10000ULL) return false;
@@ -3016,31 +3115,54 @@ private:
     bool restore_expandable_row_slot_ui_thread() noexcept {
         if (!adjusted_expandable_row_.exchange(false, std::memory_order_acq_rel)) return false;
         if (t_in_layout_adjust_) return false;
-        HWND host = nullptr;
-        void* row_ctrl = resolve_live_brush_size_row_ui_thread(host);
-        if (!row_ctrl) return false;
-        __try {
-            if (fn_orig_do_layout_) {
-                t_in_layout_adjust_ = true;
-                fn_orig_do_layout_(row_ctrl);
-                t_in_layout_adjust_ = false;
-                return true;
+
+        void* rows[8]{};
+        size_t n_rows = 0u;
+        void* ur_app   = get_ur_app_seh();
+        void* opt_view = ur_app ? find_tool_option_palette_view_seh(ur_app) : nullptr;
+        if (opt_view) {
+            int budget = 160;
+            void* viewport_view = nullptr;
+            void* inner_view    = find_inner_view_seh(opt_view, 0, budget, viewport_view);
+            if (inner_view) {
+                n_rows = brush_lock_util::collect_all_brush_size_rows_in_vault_seh(
+                    inner_view, vtbl_prop_map_holder_, rows, 8u);
             }
-            // Fallback if DoLayout hook wasn't installed: re-apply current row rect via PWView::SetRect (vtbl[8]).
-            void** rvtbl = *reinterpret_cast<void***>(row_ctrl);
-            if (rvtbl && reinterpret_cast<uintptr_t>(rvtbl) >= 0x10000ULL && rvtbl[8]) {
-                const auto* rb = reinterpret_cast<const uint8_t*>(row_ctrl);
-                const auto* b0 = reinterpret_cast<const int32_t*>(rb + 0xB0);
-                const int32_t cur_rc[4] = { b0[0], b0[1], b0[2], b0[3] };
-                t_in_layout_adjust_ = true;
-                reinterpret_cast<PWViewSetRectFn>(rvtbl[8])(row_ctrl, cur_rc);
-                t_in_layout_adjust_ = false;
-                return true;
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            t_in_layout_adjust_ = false;
         }
-        return false;
+        if (n_rows == 0u) return false;
+
+        bool any_restored = false;
+        for (size_t i = 0u; i < n_rows; ++i) {
+            void* row_ctrl = rows[i];
+            if (!row_ctrl || reinterpret_cast<uintptr_t>(row_ctrl) < 0x10000ULL) continue;
+            __try {
+                if (vtbl_tool_opt_ctrl_ != 0ULL &&
+                    *reinterpret_cast<const uint64_t*>(row_ctrl) != vtbl_tool_opt_ctrl_) {
+                    continue;
+                }
+                if (fn_orig_do_layout_) {
+                    t_in_layout_adjust_ = true;
+                    fn_orig_do_layout_(row_ctrl);
+                    t_in_layout_adjust_ = false;
+                    any_restored = true;
+                    continue;
+                }
+                // Fallback if DoLayout hook wasn't installed: re-apply current row rect via PWView::SetRect (vtbl[8]).
+                void** rvtbl = *reinterpret_cast<void***>(row_ctrl);
+                if (rvtbl && reinterpret_cast<uintptr_t>(rvtbl) >= 0x10000ULL && rvtbl[8]) {
+                    const auto* rb = reinterpret_cast<const uint8_t*>(row_ctrl);
+                    const auto* b0 = reinterpret_cast<const int32_t*>(rb + 0xB0);
+                    const int32_t cur_rc[4] = { b0[0], b0[1], b0[2], b0[3] };
+                    t_in_layout_adjust_ = true;
+                    reinterpret_cast<PWViewSetRectFn>(rvtbl[8])(row_ctrl, cur_rc);
+                    t_in_layout_adjust_ = false;
+                    any_restored = true;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                t_in_layout_adjust_ = false;
+            }
+        }
+        return any_restored;
     }
 
     void invalidate_row_or_icon_rect() noexcept {
