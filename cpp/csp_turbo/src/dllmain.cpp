@@ -13231,6 +13231,24 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                          reinterpret_cast<void*>(&detour_composite_stack),
                          kRvaCompositeStack, kPrologueCompositeStack, sizeof(kPrologueCompositeStack))) {
         g_orig_composite_stack = reinterpret_cast<CompositeStackFn>(g_composite_stack_hook.trampoline());
+        {
+            RunningFileHistoryEngine::HistoryPreviewHostCallbacks pcbs{};
+            pcbs.orig_composite_stack = g_orig_composite_stack;
+            pcbs.enter_isolated_render_scope = +[]() noexcept {
+                ++t_in_pure_ui_overlay_op;
+                ++t_in_composite_or_3d;
+            };
+            pcbs.leave_isolated_render_scope = +[]() noexcept {
+                --t_in_composite_or_3d;
+                --t_in_pure_ui_overlay_op;
+            };
+            pcbs.is_composite_unsafe_now = +[]() noexcept -> bool {
+                return (t_in_composite_or_3d > 0) ||
+                       (g_in_playback_prerender.load(std::memory_order_relaxed) > 0) ||
+                       timeline_3d_state().is_active_brush_stroke(400ULL);
+            };
+            g_file_history.bind_preview_host_callbacks(pcbs);
+        }
         active += 2; // Engine 15 v3 (Tile Cache) + Engine 25 (Lock-Free Direct AVX2 Renderer)
         if (install_sym_hook(g_brush_mouse_down_hook, base, "PWBrushTool::MouseDown",
                              reinterpret_cast<void*>(&detour_brush_mouse_down),
@@ -15044,6 +15062,7 @@ static void on_dll_process_detach(bool process_terminating) {
             g_vertical_panel_dock.shutdown();
             g_layer_select_popup.shutdown(false);
             g_redo_recovery.shutdown_release_all();
+            g_file_history.release_generation_preview_resources();
             g_ui_cache.release_all();
             g_comp_cache.clear();
             g_render3d_cache.clear();
