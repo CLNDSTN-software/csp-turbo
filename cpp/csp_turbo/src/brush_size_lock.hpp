@@ -538,12 +538,79 @@ inline std::wstring format_lock_tooltip(
 // ----------------------------------------------------------------------------
 
 enum class BrushLockPlacement : uint8_t {
-    Hidden        = 0,
-    LeftGutter    = 1, // Primary: CSP's reserved left expander gutter beside Brush Size row (0 overlap)
-    RightOfSlider = 2, // Fallback 1: right of PWSliderSet when left gutter is occupied & no Dynamics button
-    RightOfLabel  = 3, // Fallback 2: clean gap between label & slider
-    RightEdge     = 4, // Fallback 3: spare space right of Dynamics button inside viewport
+    Hidden                  = 0,
+    LeftGutter              = 1, // Primary: CSP's reserved left expander gutter beside Brush Size row (0 overlap)
+    RightOfSlider           = 2, // Fallback 1: right of PWSliderSet when left gutter is occupied & right space is open
+    RightOfLabel            = 3, // Fallback 2: clean gap between label & slider
+    RightEdge               = 4, // Fallback 3: spare space right of Dynamics button inside viewport
+    AboveSliderRightOfLabel = 5, // Safety fallback: stacked Slider mode right of label if DoLayout slot unavailable
 };
+
+struct ExpandableSliderSlotInput {
+    bool    has_left_gutter_child = false;
+    bool    has_slider_set        = false;
+    bool    has_dynamics_btn      = false;
+    int32_t dpi                   = 96;
+    RECT    row_local_rc{};      // {0, 0, row_w, row_h} in PWToolOptionControl child coords
+    RECT    slider_local_rc{};   // PWSliderSet rect in PWToolOptionControl child coords
+    RECT    dynamics_local_rc{}; // Dynamics PWPushButton rect in PWToolOptionControl child coords
+};
+
+struct ExpandableSliderSlotPlan {
+    bool should_adjust = false;
+    RECT new_slider_local_rc{};
+};
+
+inline bool rect_non_empty(const RECT& r) noexcept;
+
+// Pure, strictly idempotent native layout plan for expandable Brush Size rows (flags244 & 0x100).
+// Reserves a clean right-of-slider padlock slot between PWSliderSet and Dynamics without overlapping
+// the [+] expander, label, slider thumb, numeric readout, spin arrows, or Dynamics button.
+inline ExpandableSliderSlotPlan compute_expandable_slider_slot(const ExpandableSliderSlotInput& in) noexcept {
+    ExpandableSliderSlotPlan plan{};
+    if (!in.has_left_gutter_child || !in.has_slider_set ||
+        !rect_non_empty(in.row_local_rc) || !rect_non_empty(in.slider_local_rc)) {
+        return plan;
+    }
+
+    const int32_t eff_dpi = std::clamp<int32_t>(in.dpi > 0 ? in.dpi : 96, 72, 384);
+    const float   scale   = static_cast<float>(eff_dpi) / 96.0f;
+    auto sc = [&](float px) noexcept -> int32_t {
+        return std::max<int32_t>(1, static_cast<int32_t>(std::lround(px * scale)));
+    };
+
+    const int32_t min_btn_w    = std::max<int32_t>(12, sc(13.0f));
+    const int32_t pref_btn_w   = std::max<int32_t>(14, sc(15.0f));
+    const int32_t gap_px       = sc(1.0f);
+    const int32_t min_slider_w = std::max<int32_t>(56, sc(68.0f));
+
+    const int32_t right_edge = (in.has_dynamics_btn && rect_non_empty(in.dynamics_local_rc))
+        ? in.dynamics_local_rc.left
+        : in.row_local_rc.right;
+
+    // Fast exit if the row already has enough free space between PWSliderSet and right_edge
+    // (e.g. already adjusted on a prior pass, or expandable row with reserved right column and no Dynamics button).
+    const int32_t existing_gap = (right_edge - gap_px) - (in.slider_local_rc.right + gap_px);
+    if (existing_gap >= min_btn_w) {
+        return plan;
+    }
+
+    int32_t target_right = right_edge - pref_btn_w - (2 * gap_px);
+    if ((target_right - in.slider_local_rc.left) < min_slider_w) {
+        target_right = right_edge - min_btn_w - (2 * gap_px);
+        if ((target_right - in.slider_local_rc.left) < min_slider_w) {
+            return plan;
+        }
+    }
+    if (in.slider_local_rc.right <= target_right) {
+        return plan;
+    }
+
+    plan.should_adjust             = true;
+    plan.new_slider_local_rc       = in.slider_local_rc;
+    plan.new_slider_local_rc.right = target_right;
+    return plan;
+}
 
 struct BrushLockLayoutInput {
     bool    palette_resolved      = false;
@@ -672,7 +739,8 @@ inline BrushLockLayoutResult compute_brush_lock_geometry(const BrushLockLayoutIn
         const int32_t avail_w = right_lim - avail_l;
         if (avail_w >= min_btn_w) {
             const int32_t btn_w = std::clamp<int32_t>(avail_w, min_btn_w, pref_btn_w);
-            cand   = RECT{ avail_l, btn_y0, avail_l + btn_w, btn_y0 + btn_h };
+            const int32_t bx0   = avail_l + (avail_w - btn_w) / 2;
+            cand   = RECT{ bx0, btn_y0, bx0 + btn_w, btn_y0 + btn_h };
             chosen = BrushLockPlacement::RightOfSlider;
         }
     }
@@ -700,6 +768,28 @@ inline BrushLockLayoutResult compute_brush_lock_geometry(const BrushLockLayoutIn
             const int32_t btn_w = std::clamp<int32_t>(gap_w, min_btn_w, pref_btn_w);
             cand   = RECT{ gap_l, btn_y0, gap_l + btn_w, btn_y0 + btn_h };
             chosen = BrushLockPlacement::RightEdge;
+        }
+    }
+
+    // 5. Fallback 4 (Safety): stacked Slider mode right of "Brush Size" label if dock is too narrow
+    //    to shrink PWSliderSet or on an unhooked CSP build where DoLayout wasn't intercepted.
+    if (chosen == BrushLockPlacement::Hidden &&
+        in.has_label && rect_non_empty(in.label_rc) &&
+        in.has_slider_set && rect_non_empty(in.slider_set_rc)) {
+        const int32_t lbl_h = in.label_rc.bottom - in.label_rc.top;
+        if (lbl_h > 0 && lbl_h <= (row_h * 2) / 3) {
+            const int32_t gap_l = in.label_rc.right + sc(3.0f);
+            const int32_t gap_r = in.slider_set_rc.right - sc(54.0f); // stay strictly clear of readout + spin
+            const int32_t gap_w = gap_r - gap_l;
+            if (gap_w >= min_btn_w) {
+                const int32_t btn_w = std::clamp<int32_t>(gap_w, min_btn_w, pref_btn_w);
+                const int32_t sh    = std::clamp<int32_t>(lbl_h, min_btn_w, pref_btn_h);
+                int32_t sy0         = in.label_rc.top + (lbl_h - sh) / 2;
+                if (sy0 < in.row_rc.top) sy0 = in.row_rc.top;
+                if (sy0 + sh > in.row_rc.bottom) sy0 = std::max<int32_t>(in.row_rc.top, in.row_rc.bottom - sh);
+                cand   = RECT{ gap_l, sy0, gap_l + btn_w, sy0 + sh };
+                chosen = BrushLockPlacement::AboveSliderRightOfLabel;
+            }
         }
     }
 
@@ -744,7 +834,8 @@ inline bool hit_test_icon(const BrushLockLayoutResult& lay, POINT client_pt) noe
     RECT hit = lay.visible_rc;
     hit.left  = std::max<LONG>(lay.clip_rc.left,  hit.left - 1);
     hit.right = std::min<LONG>(lay.clip_rc.right, hit.right + 1);
-    if (rect_non_empty(lay.slider_block_rc)) {
+    if (lay.placement != BrushLockPlacement::AboveSliderRightOfLabel &&
+        rect_non_empty(lay.slider_block_rc)) {
         if (hit.left < lay.slider_block_rc.left && hit.right > lay.slider_block_rc.left) {
             hit.right = lay.slider_block_rc.left;
         }
@@ -1342,6 +1433,7 @@ using SetParamSLengthFn       = void(__fastcall*)(void* tm, int32_t prop_id, int
 using SetParamSLengthOnVDataFn= void(__fastcall*)(void* tm, int32_t prop_id, BoostSharedPtr* vd_byval, const void* slength_ptr);
 using BrushSizeChangeDragFn   = void(__fastcall*)(void* self, void* ctx, int32_t* out_done);
 using NotifyVariantPropFn     = void(__fastcall*)(void* tm, int32_t prop_id, BoostSharedPtr* vd_byval);
+using ToolOptCtrlDoLayoutFn   = void(__fastcall*)(void* self);
 
 class BrushSizeLockEngine {
 public:
@@ -1356,6 +1448,7 @@ public:
     using PWViewGetRootFn   = BoostSharedPtr*(__fastcall*)(void* view, BoostSharedPtr* out_root);
     using PWViewLocRectFn   = void(__fastcall*)(void* view, int32_t out_rc[4]);
     using PWViewConvWinFn   = void(__fastcall*)(void* view, int32_t out_rc[4], const int32_t in_rc[4]);
+    using PWViewSetRectFn   = void(__fastcall*)(void* view, const int32_t in_rc[4]);
     using GdiAlphaBlendFn   = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
     using RawSetClassLongFn = ULONG_PTR(WINAPI*)(HWND, int, LONG_PTR);
     using GetDpiForWinFn    = UINT(WINAPI*)(HWND);
@@ -1377,10 +1470,13 @@ public:
         if (!exe_base_) {
             // Headless / test isolation: never read or write live data_dir() unless explicitly overridden.
             state_ini_override_.clear();
-            fn_get_main_tm_   = nullptr;
-            fn_get_active_vd_ = nullptr;
-            fn_notify_prop_   = nullptr;
-            fn_sp_dtor_       = nullptr;
+            fn_get_main_tm_    = nullptr;
+            fn_get_active_vd_  = nullptr;
+            fn_notify_prop_    = nullptr;
+            fn_sp_dtor_        = nullptr;
+            fn_orig_do_layout_ = nullptr;
+            adjusted_expandable_row_.store(false, std::memory_order_relaxed);
+            last_row_rc_       = RECT{};
         }
         cur_hand_ = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649) /* IDC_HAND */);
         if (HMODULE gdi = GetModuleHandleW(L"gdi32.dll")) {
@@ -1418,6 +1514,7 @@ public:
                 { "PWSliderSet",           ".?AVPWSliderSet@Planeswalker@@" },
                 { "PWStaticText",          ".?AVPWStaticText@Planeswalker@@" },
                 { "PWPushButton",          ".?AVPWPushButton@Planeswalker@@" },
+                { "PWDisclosure",          ".?AVPWDisclosure@Planeswalker@@" },
                 { "PWPropViewMapHolder",   ".?AV?$holder@V?$shared_ptr@V?$map@HV?$shared_ptr@VPWView@Planeswalker@@@boost@@U?$less@H@std@@V?$allocator@U?$pair@$$CBHV?$shared_ptr@VPWView@Planeswalker@@@boost@@@std@@@4@@std@@@boost@@@any@boost@@" },
             });
         }
@@ -1428,7 +1525,32 @@ public:
         vtbl_slider_set_     = reinterpret_cast<uint64_t>(g_sym_table.vtable_ptr("PWSliderSet"));
         vtbl_static_text_    = reinterpret_cast<uint64_t>(g_sym_table.vtable_ptr("PWStaticText"));
         vtbl_push_button_    = reinterpret_cast<uint64_t>(g_sym_table.vtable_ptr("PWPushButton"));
+        vtbl_disclosure_     = reinterpret_cast<uint64_t>(g_sym_table.vtable_ptr("PWDisclosure"));
         vtbl_prop_map_holder_= reinterpret_cast<uint64_t>(g_sym_table.vtable_ptr("PWPropViewMapHolder"));
+    }
+
+    void bind_do_layout_trampoline(ToolOptCtrlDoLayoutFn fn) noexcept {
+        fn_orig_do_layout_ = fn;
+    }
+
+    // Test-only vtable bindings so unit tests can directly exercise on_tool_opt_ctrl_do_layout,
+    // PWSliderSet::SetRect (vtbl[8]), Sub Tool Detail exclusion, and Stock Mode restore.
+    void bind_layout_vtables_for_test(
+        uint64_t vtbl_tool_opt_inner,
+        uint64_t vtbl_slider_set,
+        uint64_t vtbl_push_button,
+        uint64_t vtbl_disclosure,
+        uint64_t vtbl_prop_map_holder
+    ) noexcept {
+        vtbl_tool_opt_inner_  = vtbl_tool_opt_inner;
+        vtbl_slider_set_      = vtbl_slider_set;
+        vtbl_push_button_     = vtbl_push_button;
+        vtbl_disclosure_      = vtbl_disclosure;
+        vtbl_prop_map_holder_ = vtbl_prop_map_holder;
+    }
+
+    bool was_expandable_row_adjusted_for_test() const noexcept {
+        return adjusted_expandable_row_.load(std::memory_order_acquire);
     }
 
     void bind_raw_set_class_long_ptr(RawSetClassLongFn fn) noexcept {
@@ -1653,22 +1775,60 @@ public:
     }
 
     // ------------------------------------------------------------------------
-    // Tool Switch & Tool Property Rebuild Notifications
+    // Hook 4: PWToolOptionControl::DoLayout (0x2E60CA0)
+    // Reserves a clean right-of-slider padlock slot on expandable Tool Property
+    // Brush Size rows (flags244 & 0x100, excluding Sub Tool Detail flags244 & 0x400).
     // ------------------------------------------------------------------------
-    void on_subtool_selected() noexcept {
-        hide_tooltip();
-        refresh_active_tool_state();
-        last_geom_scan_ms_ = 0ULL;
-        invalidate_icon_rect();
+    void on_tool_opt_ctrl_do_layout(
+        ToolOptCtrlDoLayoutFn orig_fn,
+        void*                 self,
+        bool                  enabled
+    ) noexcept {
+        if (!orig_fn) return;
+        orig_fn(self);
+        if (!enabled || shutting_down_.load(std::memory_order_acquire) ||
+            t_in_layout_adjust_ || !self || reinterpret_cast<uintptr_t>(self) < 0x10000ULL) {
+            return;
+        }
+        if (is_expandable_tool_prop_brush_size_row_seh(self)) {
+            int32_t dpi = 96;
+            HWND host = host_hwnd_.load(std::memory_order_acquire);
+            if (host && IsWindow(host) && fn_get_dpi_for_win_) {
+                const UINT d = fn_get_dpi_for_win_(host);
+                if (d >= 72u && d <= 384u) dpi = static_cast<int32_t>(d);
+            }
+            if (apply_expandable_slider_slot_seh(self, dpi)) {
+                adjusted_expandable_row_.store(true, std::memory_order_release);
+                last_geom_scan_ms_ = 0ULL;
+            }
+        }
     }
 
-    void on_tool_prop_rebuilt() noexcept {
+    // ------------------------------------------------------------------------
+    // Tool Switch & Tool Property Rebuild Notifications
+    // ------------------------------------------------------------------------
+    void on_subtool_selected(bool enabled = true) noexcept {
+        hide_tooltip();
+        refresh_active_tool_state();
+        if (enabled && !shutting_down_.load(std::memory_order_acquire)) {
+            sync_expandable_row_slot_ui_thread(true);
+        }
+        last_geom_scan_ms_ = 0ULL;
+        invalidate_row_or_icon_rect();
+    }
+
+    void on_tool_prop_rebuilt(bool enabled = true) noexcept {
         hide_tooltip();
         last_geom_scan_ms_ = 0ULL;
         palette_rect_valid_.store(false, std::memory_order_release);
         screen_palette_valid_.store(false, std::memory_order_release);
-        refresh_live_geometry(true);
-        invalidate_icon_rect();
+        if (enabled && !shutting_down_.load(std::memory_order_acquire)) {
+            sync_expandable_row_slot_ui_thread(true);
+            refresh_live_geometry(true);
+            invalidate_row_or_icon_rect();
+        } else if (adjusted_expandable_row_.load(std::memory_order_acquire)) {
+            restore_expandable_row_slot_ui_thread();
+        }
     }
 
     void invalidate_screen_rect() noexcept {
@@ -1685,14 +1845,16 @@ public:
             pulse_start_ms_.store(0ULL, std::memory_order_relaxed);
 
             const HWND host = host_hwnd_.load(std::memory_order_acquire);
-            RECT irc = layout_.icon_rc;
+            RECT inv_rc = brush_lock_util::rect_non_empty(last_row_rc_) ? last_row_rc_ : layout_.icon_rc;
             const bool had_icon = layout_valid_.exchange(false, std::memory_order_acq_rel);
+            const bool restored = restore_expandable_row_slot_ui_thread();
             palette_rect_valid_.store(false, std::memory_order_release);
             screen_palette_valid_.store(false, std::memory_order_release);
+            last_row_rc_ = RECT{};
 
-            if (had_icon && host && IsWindow(host) && brush_lock_util::rect_non_empty(irc)) {
-                InflateRect(&irc, 6, 6);
-                RedrawWindow(host, &irc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            if ((had_icon || restored) && host && IsWindow(host) && brush_lock_util::rect_non_empty(inv_rc)) {
+                InflateRect(&inv_rc, 6, 6);
+                RedrawWindow(host, &inv_rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
             }
             return;
         }
@@ -1700,13 +1862,14 @@ public:
         palette_rect_valid_.store(false, std::memory_order_release);
         screen_palette_valid_.store(false, std::memory_order_release);
         last_geom_scan_ms_ = 0ULL;
+        sync_expandable_row_slot_ui_thread(true);
         refresh_live_geometry(true);
         const HWND host = host_hwnd_.load(std::memory_order_acquire);
+        RECT inv_rc = brush_lock_util::rect_non_empty(last_row_rc_) ? last_row_rc_ : layout_.icon_rc;
         if (layout_valid_.load(std::memory_order_acquire) && host && IsWindow(host) &&
-            brush_lock_util::rect_non_empty(layout_.icon_rc)) {
-            RECT irc = layout_.icon_rc;
-            InflateRect(&irc, 4, 4);
-            RedrawWindow(host, &irc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            brush_lock_util::rect_non_empty(inv_rc)) {
+            InflateRect(&inv_rc, 4, 4);
+            RedrawWindow(host, &inv_rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         }
     }
 
@@ -2068,13 +2231,15 @@ public:
         clear_hover_and_tooltip();
         icon_click_consumed_ = false;
         click_dedup_ = {};
+        restore_expandable_row_slot_ui_thread();
         destroy_tooltip_window();
         release_icon_cache();
-        invalidate_icon_rect();
+        invalidate_row_or_icon_rect();
         layout_valid_.store(false, std::memory_order_release);
         palette_rect_valid_.store(false, std::memory_order_release);
         screen_palette_valid_.store(false, std::memory_order_release);
         host_hwnd_.store(nullptr, std::memory_order_release);
+        last_row_rc_ = RECT{};
     }
 
     // Public read-only access to the underlying lock store (useful for diagnostics & unit tests).
@@ -2086,8 +2251,9 @@ private:
     static constexpr uint64_t kGeomScanMinMs     = 50ULL;
     static constexpr UINT     kMsgDestroyTip     = WM_APP + 0x62u;
 
-    static inline thread_local int  t_bypass_depth_   = 0;
-    static inline thread_local bool t_in_lock_notify_ = false;
+    static inline thread_local int  t_bypass_depth_     = 0;
+    static inline thread_local bool t_in_lock_notify_   = false;
+    static inline thread_local bool t_in_layout_adjust_ = false;
 
     std::wstring state_ini_path() const {
         if (!state_ini_override_.empty()) {
@@ -2616,6 +2782,15 @@ private:
             const int32_t row_w = row_rc.right - row_rc.left;
             int guard = 0;
 
+            const int32_t eff_dpi = std::clamp<int32_t>(io_in.dpi > 0 ? io_in.dpi : 96, 72, 384);
+            const float   scale   = static_cast<float>(eff_dpi) / 96.0f;
+            auto sc = [&](float px) noexcept -> int32_t {
+                return std::max<int32_t>(1, static_cast<int32_t>(std::lround(px * scale)));
+            };
+            const int32_t left_btn_max_r  = sc(22.0f);
+            const int32_t left_gen_max_l  = sc(14.0f);
+            const int32_t left_gen_max_r  = sc(24.0f);
+
             while (cur && cur != head && guard < 32 && reinterpret_cast<uintptr_t>(cur) >= 0x10000ULL) {
                 ++guard;
                 void* child = *reinterpret_cast<void* const*>(cur + 0x10);
@@ -2645,7 +2820,9 @@ private:
                 const uint64_t cvt = *reinterpret_cast<const uint64_t*>(child);
                 const int32_t  cw  = crc.right - crc.left;
 
-                if (vtbl_slider_set_ && cvt == vtbl_slider_set_) {
+                if (vtbl_disclosure_ && cvt == vtbl_disclosure_) {
+                    io_in.has_left_gutter_child = true;
+                } else if (vtbl_slider_set_ && cvt == vtbl_slider_set_) {
                     io_in.has_slider_set = true;
                     io_in.slider_set_rc  = crc;
                 } else if (vtbl_static_text_ && cvt == vtbl_static_text_) {
@@ -2657,12 +2834,12 @@ private:
                     if (crc.left >= row_rc.left + (row_w * 2) / 3) {
                         io_in.has_dynamics_btn = true;
                         io_in.dynamics_rc      = crc;
-                    } else if (crc.right <= row_rc.left + 22) {
+                    } else if (crc.right <= row_rc.left + left_btn_max_r) {
                         io_in.has_left_gutter_child = true;
                     }
                 } else {
                     // Generic child guard: protects any subclassed [+] expander or slider set
-                    if (crc.left < row_rc.left + 14 && crc.right <= row_rc.left + 24) {
+                    if (crc.left < row_rc.left + left_gen_max_l && crc.right <= row_rc.left + left_gen_max_r) {
                         io_in.has_left_gutter_child = true;
                     } else if (!io_in.has_slider_set && row_w > 40 && cw >= (row_w * 4) / 10) {
                         io_in.has_slider_set = true;
@@ -2671,6 +2848,208 @@ private:
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    bool is_expandable_tool_prop_brush_size_row_seh(void* row_ctrl) const noexcept {
+        if (!row_ctrl || !vtbl_tool_opt_inner_ || !vtbl_prop_map_holder_ ||
+            reinterpret_cast<uintptr_t>(row_ctrl) < 0x10000ULL) {
+            return false;
+        }
+        __try {
+            const auto* rb = reinterpret_cast<const uint8_t*>(row_ctrl);
+            const uint32_t flags244 = *reinterpret_cast<const uint32_t*>(rb + 0x244);
+            // Strictly require expandable left-gutter flag (0x100) and exclude Sub Tool Detail (0x400)!
+            if ((flags244 & 0x400u) != 0u || (flags244 & 0x100u) == 0u) return false;
+            if (*reinterpret_cast<const int32_t*>(rb + 0xCC) == 0) return false;
+            if (*reinterpret_cast<const int32_t*>(rb + 0x4C) != 0) return false;
+
+            const auto* ppx   = *reinterpret_cast<const uint8_t* const*>(rb + 0x28);
+            const auto* pctrl = *reinterpret_cast<const uint8_t* const*>(rb + 0x30);
+            if (!ppx || reinterpret_cast<uintptr_t>(ppx) < 0x10000ULL) return false;
+            if (pctrl && reinterpret_cast<uintptr_t>(pctrl) >= 0x10000ULL &&
+                *reinterpret_cast<const int32_t*>(pctrl + 0x08) <= 0) {
+                return false;
+            }
+            if (*reinterpret_cast<const uint64_t*>(ppx) != vtbl_tool_opt_inner_) return false;
+
+            int32_t pid = 0;
+            return brush_lock_util::find_active_brush_size_row_in_vault_seh(ppx, vtbl_prop_map_holder_, pid) == row_ctrl;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool apply_expandable_slider_slot_seh(void* row_ctrl, int32_t dpi) noexcept {
+        if (!row_ctrl || reinterpret_cast<uintptr_t>(row_ctrl) < 0x10000ULL) return false;
+        __try {
+            const auto* rb = reinterpret_cast<const uint8_t*>(row_ctrl);
+            const uint32_t flags244 = *reinterpret_cast<const uint32_t*>(rb + 0x244);
+            if ((flags244 & 0x400u) != 0u) return false;
+
+            const auto* row_b0 = reinterpret_cast<const int32_t*>(rb + 0xB0);
+            const int32_t row_w = row_b0[2] - row_b0[0];
+            const int32_t row_h = row_b0[3] - row_b0[1];
+            if (row_w <= 40 || row_h <= 8) return false;
+
+            brush_lock_util::ExpandableSliderSlotInput in{};
+            in.dpi                   = dpi;
+            in.has_left_gutter_child = ((flags244 & 0x100u) != 0u);
+            in.row_local_rc          = RECT{ 0, 0, row_w, row_h };
+
+            const auto* head = *reinterpret_cast<const uint8_t* const*>(rb + 0x38);
+            if (!head || reinterpret_cast<uintptr_t>(head) < 0x10000ULL) return false;
+            const auto* cur = *reinterpret_cast<const uint8_t* const*>(head);
+            void* slider_child = nullptr;
+            int guard = 0;
+
+            const int32_t eff_dpi = std::clamp<int32_t>(dpi > 0 ? dpi : 96, 72, 384);
+            const float   scale   = static_cast<float>(eff_dpi) / 96.0f;
+            auto sc = [&](float px) noexcept -> int32_t {
+                return std::max<int32_t>(1, static_cast<int32_t>(std::lround(px * scale)));
+            };
+            const int32_t left_btn_max_r = sc(22.0f);
+            const int32_t left_gen_max_l = sc(14.0f);
+            const int32_t left_gen_max_r = sc(24.0f);
+
+            while (cur && cur != head && guard < 32 && reinterpret_cast<uintptr_t>(cur) >= 0x10000ULL) {
+                ++guard;
+                void* child = *reinterpret_cast<void* const*>(cur + 0x10);
+                cur = *reinterpret_cast<const uint8_t* const*>(cur);
+                if (!child || reinterpret_cast<uintptr_t>(child) < 0x10000ULL) continue;
+
+                const auto* cb = reinterpret_cast<const uint8_t*>(child);
+                if (*reinterpret_cast<const int32_t*>(cb + 0xCC) == 0) continue;
+                if (*reinterpret_cast<const int32_t*>(cb + 0x4C) != 0) continue;
+
+                const auto* lb = reinterpret_cast<const int32_t*>(cb + 0xB0);
+                const RECT crc{ lb[0], lb[1], lb[2], lb[3] };
+                if (!brush_lock_util::rect_non_empty(crc)) continue;
+
+                const uint64_t cvt = *reinterpret_cast<const uint64_t*>(child);
+                const int32_t  cw  = crc.right - crc.left;
+
+                if (vtbl_disclosure_ && cvt == vtbl_disclosure_) {
+                    in.has_left_gutter_child = true;
+                } else if (vtbl_slider_set_ && cvt == vtbl_slider_set_) {
+                    in.has_slider_set  = true;
+                    in.slider_local_rc = crc;
+                    slider_child       = child;
+                } else if (vtbl_push_button_ && cvt == vtbl_push_button_) {
+                    if (crc.left >= (row_w * 2) / 3) {
+                        in.has_dynamics_btn  = true;
+                        in.dynamics_local_rc = crc;
+                    } else if (crc.right <= left_btn_max_r) {
+                        in.has_left_gutter_child = true;
+                    }
+                } else if (crc.left < left_gen_max_l && crc.right <= left_gen_max_r) {
+                    in.has_left_gutter_child = true;
+                } else if (!in.has_slider_set && cw >= (row_w * 4) / 10) {
+                    in.has_slider_set  = true;
+                    in.slider_local_rc = crc;
+                    slider_child       = child;
+                }
+            }
+
+            if (!slider_child) return false;
+            const brush_lock_util::ExpandableSliderSlotPlan plan =
+                brush_lock_util::compute_expandable_slider_slot(in);
+            if (!plan.should_adjust) return false;
+
+            void** svtbl = *reinterpret_cast<void***>(slider_child);
+            if (!svtbl || reinterpret_cast<uintptr_t>(svtbl) < 0x10000ULL) return false;
+            auto fn_set_rect = reinterpret_cast<PWViewSetRectFn>(svtbl[8]);
+            if (!fn_set_rect || reinterpret_cast<uintptr_t>(fn_set_rect) < 0x10000ULL) return false;
+
+            const int32_t new_rc[4] = {
+                plan.new_slider_local_rc.left,
+                plan.new_slider_local_rc.top,
+                plan.new_slider_local_rc.right,
+                plan.new_slider_local_rc.bottom
+            };
+            t_in_layout_adjust_ = true;
+            fn_set_rect(slider_child, new_rc);
+            t_in_layout_adjust_ = false;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            t_in_layout_adjust_ = false;
+            return false;
+        }
+    }
+
+    void* resolve_live_brush_size_row_ui_thread(HWND& out_host) const noexcept {
+        out_host = nullptr;
+        void* ur_app   = get_ur_app_seh();
+        void* opt_view = ur_app ? find_tool_option_palette_view_seh(ur_app) : nullptr;
+        if (!opt_view) return nullptr;
+        RECT opt_win{}, opt_clip{};
+        bool opt_tvis = false, opt_wvis = false;
+        if (!query_view_clipped_state_seh(opt_view, out_host, opt_win, opt_clip, opt_tvis, opt_wvis)) {
+            return nullptr;
+        }
+        int budget = 160;
+        void* viewport_view = nullptr;
+        void* inner_view    = find_inner_view_seh(opt_view, 0, budget, viewport_view);
+        if (!inner_view) return nullptr;
+        int32_t row_prop_id = 0;
+        return brush_lock_util::find_active_brush_size_row_in_vault_seh(
+            inner_view, vtbl_prop_map_holder_, row_prop_id);
+    }
+
+    bool sync_expandable_row_slot_ui_thread(bool enabled) noexcept {
+        if (!enabled || shutting_down_.load(std::memory_order_acquire) || t_in_layout_adjust_) return false;
+        HWND host = nullptr;
+        void* row_ctrl = resolve_live_brush_size_row_ui_thread(host);
+        if (!row_ctrl) return false;
+        int32_t dpi = 96;
+        if (host && IsWindow(host) && fn_get_dpi_for_win_) {
+            const UINT d = fn_get_dpi_for_win_(host);
+            if (d >= 72u && d <= 384u) dpi = static_cast<int32_t>(d);
+        }
+        if (apply_expandable_slider_slot_seh(row_ctrl, dpi)) {
+            adjusted_expandable_row_.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
+    bool restore_expandable_row_slot_ui_thread() noexcept {
+        if (!adjusted_expandable_row_.exchange(false, std::memory_order_acq_rel)) return false;
+        if (t_in_layout_adjust_) return false;
+        HWND host = nullptr;
+        void* row_ctrl = resolve_live_brush_size_row_ui_thread(host);
+        if (!row_ctrl) return false;
+        __try {
+            if (fn_orig_do_layout_) {
+                t_in_layout_adjust_ = true;
+                fn_orig_do_layout_(row_ctrl);
+                t_in_layout_adjust_ = false;
+                return true;
+            }
+            // Fallback if DoLayout hook wasn't installed: re-apply current row rect via PWView::SetRect (vtbl[8]).
+            void** rvtbl = *reinterpret_cast<void***>(row_ctrl);
+            if (rvtbl && reinterpret_cast<uintptr_t>(rvtbl) >= 0x10000ULL && rvtbl[8]) {
+                const auto* rb = reinterpret_cast<const uint8_t*>(row_ctrl);
+                const auto* b0 = reinterpret_cast<const int32_t*>(rb + 0xB0);
+                const int32_t cur_rc[4] = { b0[0], b0[1], b0[2], b0[3] };
+                t_in_layout_adjust_ = true;
+                reinterpret_cast<PWViewSetRectFn>(rvtbl[8])(row_ctrl, cur_rc);
+                t_in_layout_adjust_ = false;
+                return true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            t_in_layout_adjust_ = false;
+        }
+        return false;
+    }
+
+    void invalidate_row_or_icon_rect() noexcept {
+        const HWND host = host_hwnd_.load(std::memory_order_acquire);
+        if (!host || !IsWindow(host)) return;
+        RECT irc = brush_lock_util::rect_non_empty(last_row_rc_) ? last_row_rc_ : layout_.icon_rc;
+        if (brush_lock_util::rect_non_empty(irc)) {
+            InflateRect(&irc, 4, 4);
+            InvalidateRect(host, &irc, FALSE);
         }
     }
 
@@ -2743,6 +3122,10 @@ private:
                                 in.row_rc      = r_win;
                                 in.row_clip_rc = r_clip;
                                 if (r_hwnd && IsWindow(r_hwnd)) host = r_hwnd;
+                                if (host && IsWindow(host) && fn_get_dpi_for_win_) {
+                                    const UINT d = fn_get_dpi_for_win_(host);
+                                    if (d >= 72u && d <= 384u) in.dpi = static_cast<int32_t>(d);
+                                }
                                 if (in.row_visible) {
                                     inspect_row_children_seh(row_ctrl, r_win, in);
                                 }
@@ -2753,14 +3136,15 @@ private:
             }
         }
 
-        if (host && IsWindow(host) && fn_get_dpi_for_win_) {
+        if (in.dpi == 96 && host && IsWindow(host) && fn_get_dpi_for_win_) {
             const UINT d = fn_get_dpi_for_win_(host);
             if (d >= 72u && d <= 384u) in.dpi = static_cast<int32_t>(d);
         }
 
         const brush_lock_util::BrushLockLayoutResult res = brush_lock_util::compute_brush_lock_geometry(in);
         host_hwnd_.store(host, std::memory_order_release);
-        layout_ = res;
+        layout_      = res;
+        last_row_rc_ = in.row_found ? in.row_rc : RECT{};
         layout_valid_.store(res.visible && host != nullptr, std::memory_order_release);
     }
 
@@ -3152,9 +3536,10 @@ private:
     PWViewGetRootFn      fn_view_get_root_     = nullptr;
     PWViewLocRectFn      fn_view_loc_rect_     = nullptr;
     PWViewConvWinFn      fn_view_conv_win_     = nullptr;
-    GdiAlphaBlendFn      fn_alpha_blend_       = nullptr;
-    RawSetClassLongFn    fn_raw_set_class_long_= nullptr;
-    GetDpiForWinFn       fn_get_dpi_for_win_   = nullptr;
+    GdiAlphaBlendFn       fn_alpha_blend_       = nullptr;
+    RawSetClassLongFn     fn_raw_set_class_long_= nullptr;
+    GetDpiForWinFn        fn_get_dpi_for_win_   = nullptr;
+    ToolOptCtrlDoLayoutFn fn_orig_do_layout_    = nullptr;
 
     uint64_t             vtbl_tool_opt_view_   = 0ULL;
     uint64_t             vtbl_tool_opt_inner_  = 0ULL;
@@ -3162,6 +3547,7 @@ private:
     uint64_t             vtbl_slider_set_      = 0ULL;
     uint64_t             vtbl_static_text_     = 0ULL;
     uint64_t             vtbl_push_button_     = 0ULL;
+    uint64_t             vtbl_disclosure_      = 0ULL;
     uint64_t             vtbl_prop_map_holder_ = 0ULL;
 
     brush_lock_util::BrushSizeLockStore store_{};
@@ -3178,6 +3564,8 @@ private:
     std::atomic<bool>     screen_palette_valid_{false};
     RECT                  palette_client_rc_{};
     RECT                  screen_palette_rc_{};
+    RECT                  last_row_rc_{};
+    std::atomic<bool>     adjusted_expandable_row_{false};
     brush_lock_util::BrushLockLayoutResult layout_{};
     uint64_t              last_geom_scan_ms_    = 0ULL;
     uint64_t              last_host_reprobe_ms_ = 0ULL;
