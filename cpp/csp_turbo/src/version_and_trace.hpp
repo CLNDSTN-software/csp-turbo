@@ -349,6 +349,18 @@ public:
         std::fclose(f);
     }
 
+    static bool is_csp_host_exe_path(const wchar_t* exe_path) noexcept {
+        if (!exe_path || !exe_path[0]) return false;
+        const wchar_t* base = exe_path;
+        if (const wchar_t* b1 = std::wcsrchr(exe_path, L'\\'); b1 && (b1 + 1) > base) base = b1 + 1;
+        if (const wchar_t* b2 = std::wcsrchr(exe_path, L'/');  b2 && (b2 + 1) > base) base = b2 + 1;
+        return _wcsicmp(base, L"CLIPStudioPaint.exe") == 0;
+    }
+
+    static bool crash_handlers_installed() noexcept {
+        return s_veh_handle != nullptr || s_prev_uef != nullptr;
+    }
+
     // Call once during initialize_once() (or hot_attach_impl()).
     // Returns true if CSP-Turbo should proceed with installing hooks; false = safe stock passthrough!
     static bool begin_session(
@@ -359,6 +371,16 @@ public:
         bool           is_hot_reload,
         void           (*log_init_fn)(const char*)
     ) noexcept {
+        // Fast host-process gate: only attach when hosted by CLIPStudioPaint.exe!
+        // Non-CSP processes (companion launchers, plugin scanners, LoadLibrary smoke tests) must bail
+        // out silently BEFORE touching boot_guard, installing VEH/UEF crash handlers, overwriting
+        // pending_csp_update.json, or writing spurious unknown-version entries to init/trace logs.
+        wchar_t host_exe[MAX_PATH]{};
+        const DWORD host_len = GetModuleFileNameW(nullptr, host_exe, MAX_PATH);
+        if (host_len == 0 || host_len >= MAX_PATH || !is_csp_host_exe_path(host_exe)) {
+            return false;
+        }
+
         if (turbo_ver) {
             strncpy_s(s_turbo_ver, sizeof(s_turbo_ver), turbo_ver, _TRUNCATE);
         }
@@ -420,19 +442,10 @@ public:
             return false;
         }
 
-        if (s_mcfg.enable_crash_tracer) {
-            install_crash_handlers();
-        }
-
         const bool host_supported = sym_map_ok || (s_matched_profile != nullptr);
         if (verify_host_sha256 && !host_supported) {
             write_pending_update_json(s_host);
-            // Auto-spawn one-shot background symbol/offset mapper ONLY for CLIPStudioPaint.exe
-            // (never for python.exe during LoadLibrary smoke tests!)
-            const wchar_t* base_name = std::wcsrchr(s_host.exe_path, L'\\');
-            base_name = base_name ? (base_name + 1) : s_host.exe_path;
-            const bool is_csp_exe = (_wcsicmp(base_name, L"CLIPStudioPaint.exe") == 0);
-            if (!is_hot_reload && is_csp_exe && s_mcfg.auto_resolve_new_version && s_host.sha_ok) {
+            if (!is_hot_reload && s_mcfg.auto_resolve_new_version && s_host.sha_ok) {
                 CspSymbolTable::maybe_launch_auto_resolver(s_host.exe_path, s_host.sha256_lower, log_init_fn);
             }
             char msg[512]{};
@@ -442,7 +455,7 @@ public:
                 "Hooks safely skipped! Wrote tmp/pending_csp_update.json -- map resolver %s.",
                 s_turbo_ver, s_host.file_version, s_host.product_version,
                 s_host.sha_ok ? s_host.sha256_lower : "unknown",
-                (is_csp_exe && s_mcfg.auto_resolve_new_version) ? "auto-launched in background" : "ready (scripts/build_csp_symbol_map.py)"
+                s_mcfg.auto_resolve_new_version ? "auto-launched in background" : "ready (scripts/build_csp_symbol_map.py)"
             );
             append_trace_line(version_trace_path(), msg);
             if (log_init_fn) log_init_fn(msg);
@@ -455,6 +468,11 @@ public:
         } else {
             // Known or dynamically-mapped supported version: remove stale pending_csp_update.json if any
             DeleteFileW(pending_update_path());
+        }
+
+        // Install crash handlers only after confirming this CLIPStudioPaint.exe session will actually attach.
+        if (s_mcfg.enable_crash_tracer) {
+            install_crash_handlers();
         }
         return true;
     }
