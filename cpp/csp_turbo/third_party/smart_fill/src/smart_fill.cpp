@@ -201,6 +201,12 @@ void applyOverrideToTile(UnmixedTile& ut, std::span<const std::uint8_t> ov,
       ut.aInkF[i] = 0.0;
       ut.h8[i] = 255;
       if (hasBg) ut.bgO[i] = 0;
+    } else if (mode >= 3) {
+      // Subpixel virtual dam centerline strip: acts as a solid Stage-2 barrier (h8=255)
+      // while preserving original wF/aInkF so Stage-3/4 can paint exact near-side coverage
+      // right along the center of the dam line without painting over real ink walls.
+      ut.h8[i] = 255;
+      if (hasBg) ut.bgO[i] = 0;
     } else if (mode == 2) {
       // Virtual Opening (Let Through): clear passage unless clipped by selection bound
       if (bound != nullptr && i < bound->size() && (*bound)[i] == 0) continue;
@@ -654,7 +660,7 @@ Result<void> assembleBox(TileLruCache<UnmixedTile>& tileCache, const UnmixEnv& e
           const std::uint8_t* oPtr = ov->data();
           const std::size_t on = std::min(tn, ov->size());
           for (std::size_t i = 0; i < on; ++i) {
-            if (oPtr[i] == 1) {
+            if (oPtr[i] == 1 || oPtr[i] >= 3) {
               tmpH8[i] = 255;
             } else if (oPtr[i] == 2) {
               if (bound == nullptr || i >= bound->size() || (*bound)[i] != 0) {
@@ -920,7 +926,7 @@ RectI initialRawSeedBbox(CachedTileReader& reader, std::int32_t width, std::int3
       const std::uint8_t* oPtr = ov->data();
       const std::size_t on = std::min(n, ov->size());
       for (std::size_t i = 0; i < on; ++i) {
-        if (oPtr[i] == 1) {
+        if (oPtr[i] == 1 || oPtr[i] >= 3) {
           vis[i] = 0;
         } else if (oPtr[i] == 2) {
           if (bound == nullptr || i >= bound->size() || (*bound)[i] != 0) {
@@ -945,7 +951,7 @@ RectI initialRawSeedBbox(CachedTileReader& reader, std::int32_t width, std::int3
         const std::uint8_t* oPtr = ov->data();
         const std::size_t on = std::min(n, ov->size());
         for (std::size_t i = 0; i < on; ++i) {
-          if (oPtr[i] == 1) {
+          if (oPtr[i] == 1 || oPtr[i] >= 3) {
             blk->h8[i] = 255;
           } else if (oPtr[i] == 2) {
             if (bound == nullptr || i >= bound->size() || (*bound)[i] != 0) {
@@ -1811,6 +1817,109 @@ std::vector<double> computeActiveTileCoverage(const ActiveBoxData& box, std::int
   return tileCov;
 }
 
+inline bool overrideTileHasSubpixelEdge(const std::vector<std::uint8_t>* ov) noexcept {
+  if (ov == nullptr) {
+    return false;
+  }
+  for (std::uint8_t v : *ov) {
+    if (v >= 3) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void applyDamEdgeCoverageToTile(std::vector<double>& tileCov, const ActiveBoxData& box,
+                                const std::vector<std::uint8_t>* ov,
+                                const std::vector<std::uint8_t>* bound, const ImageRgba8* inTile,
+                                const UnmixedTile* ut, bool pathADirect, std::int32_t tx,
+                                std::int32_t ty, std::int32_t tw, std::int32_t th) noexcept {
+  const std::size_t tn = static_cast<std::size_t>(tw) * static_cast<std::size_t>(th);
+  if (ov == nullptr || ov->size() < tn || tileCov.size() < tn) {
+    return;
+  }
+  const std::int32_t bw = box.ax1 - box.ax0;
+  const std::int32_t bh = box.ay1 - box.ay0;
+  if (bw <= 0 || bh <= 0 ||
+      box.labFlood.size() < static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh)) {
+    return;
+  }
+  const std::int8_t* lfPtr = box.labFlood.data();
+  const std::uint8_t* ovPtr = ov->data();
+  const std::uint8_t* bPtr = (bound != nullptr && bound->size() >= tn) ? bound->data() : nullptr;
+
+  auto isFilledGlobal = [&](std::int32_t gx, std::int32_t gy) noexcept -> bool {
+    const std::int32_t bx = gx - box.ax0;
+    const std::int32_t by = gy - box.ay0;
+    if (bx < 0 || bx >= bw || by < 0 || by >= bh) {
+      return false;
+    }
+    return lfPtr[idx2d(bx, by, bw)] == 1;
+  };
+  auto isEdgeLocal = [&](std::int32_t lx, std::int32_t ly) noexcept -> bool {
+    if (lx < 0 || lx >= tw || ly < 0 || ly >= th) {
+      return false;
+    }
+    return ovPtr[idx2d(lx, ly, tw)] >= 3;
+  };
+
+  for (std::int32_t y = 0; y < th; ++y) {
+    const std::int32_t gy = ty + y;
+    const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(tw);
+    for (std::int32_t x = 0; x < tw; ++x) {
+      const std::size_t i = rowOff + static_cast<std::size_t>(x);
+      const std::uint8_t mode = ovPtr[i];
+      if (mode < 3) {
+        continue;
+      }
+      if (bPtr != nullptr && bPtr[i] == 0) {
+        continue;
+      }
+      bool isOpenOrig = true;
+      if (pathADirect) {
+        if (inTile != nullptr && i < inTile->pixels.size()) {
+          const std::uint8_t origA = inTile->pixels[i].a;
+          if (origA == 255) {
+            continue;
+          }
+          isOpenOrig = (origA == 0);
+        }
+      } else if (ut != nullptr && i < ut->wF.size()) {
+        if (ut->wF[i] <= 0.0) {
+          continue;
+        }
+        isOpenOrig = (i >= ut->aInkF.size() || ut->aInkF[i] <= 0.01);
+      }
+
+      const std::int32_t gx = tx + x;
+      bool touchesFilled = isFilledGlobal(gx - 1, gy) || isFilledGlobal(gx + 1, gy) ||
+                           isFilledGlobal(gx, gy - 1) || isFilledGlobal(gx, gy + 1);
+      if (!touchesFilled && isOpenOrig) {
+        constexpr std::int32_t kDx[4] = {-1, 1, -1, 1};
+        constexpr std::int32_t kDy[4] = {-1, -1, 1, 1};
+        for (int d = 0; d < 4; ++d) {
+          if (isFilledGlobal(gx + kDx[d], gy + kDy[d])) {
+            const bool c1 = isEdgeLocal(x + kDx[d], y) || (x + kDx[d] < 0 || x + kDx[d] >= tw);
+            const bool c2 = isEdgeLocal(x, y + kDy[d]) || (y + kDy[d] < 0 || y + kDy[d] >= th);
+            if (c1 || c2) {
+              touchesFilled = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!touchesFilled) {
+        continue;
+      }
+
+      const double frac = std::clamp(static_cast<double>(mode - 2) / 253.0, 0.0, 1.0);
+      if (frac > tileCov[i]) {
+        tileCov[i] = frac;
+      }
+    }
+  }
+}
+
 Result<void> compositeAndWriteActiveTile(
     SmartTileSource& source, SmartTileSink& sink, TileLruCache<UnmixedTile>& tileCache,
     const UnmixEnv& env, const ActiveBoxData& box, std::int32_t tx, std::int32_t ty,
@@ -1825,7 +1934,7 @@ Result<void> compositeAndWriteActiveTile(
   if (cp.erase && cp.mode == SmartFillMode::Below && !tgtOpt.has_value()) {
     return {};
   }
-  const std::vector<double> tileCov =
+  std::vector<double> tileCov =
       computeActiveTileCoverage(box, tx, ty, x1, y1, env.width, env.height, scratch, env.counts);
   Result<const UnmixedTile*> utRes = ensureUnmixTile(tileCache, env, ty, tx);
   if (!utRes.ok()) {
@@ -1834,6 +1943,18 @@ Result<void> compositeAndWriteActiveTile(
   Result<const ImageRgba8*> inTile = env.reader->tileAt(tx, ty);
   if (!inTile.ok()) {
     return inTile.error();
+  }
+  Result<const std::vector<std::uint8_t>*> ovRes = env.reader->overrideAt(tx, ty);
+  if (!ovRes.ok()) {
+    return ovRes.error();
+  }
+  if (overrideTileHasSubpixelEdge(ovRes.value())) {
+    Result<const std::vector<std::uint8_t>*> boundRes = env.reader->boundAt(tx, ty);
+    if (!boundRes.ok()) {
+      return boundRes.error();
+    }
+    applyDamEdgeCoverageToTile(tileCov, box, ovRes.value(), boundRes.value(), inTile.value(),
+                               utRes.value(), isPathADirectEnv(env), tx, ty, tw, th);
   }
   const ImageView tgtView = tgtOpt.has_value() ? viewOf(*tgtOpt) : ImageView{};
   const UnmixedTile& ut = *utRes.value();
@@ -1966,26 +2087,29 @@ Result<void> compositeActiveTileGrid(SmartTileSource& source, SmartTileSink& sin
     bool useSharedAllOne = false;
     bool useSharedUniformWf = false;
     bool needParallelUnmix = false;
+    bool hasDamEdge = false;
     std::optional<ImageRgba8> tgtOpt;
     const UnmixedTile* ut = nullptr;
     UnmixedTile localUt;
     HaloWindow pendingHw;
     const std::vector<std::uint8_t>* pendingBound = nullptr;
     const std::vector<std::uint8_t>* pendingOv = nullptr;
+    const std::vector<std::uint8_t>* damEdgeOv = nullptr;
+    const std::vector<std::uint8_t>* damEdgeBound = nullptr;
     const ImageRgba8* inTile = nullptr;
     std::vector<double> tileCov;
     ImageRgba8 comp;
   };
-  const std::size_t batchCap =
-      maskOnlyBelow
-          ? std::size_t{256}
-          : (std::min(kMaxCachedInputTiles, kMaxCachedUnmixTiles) > 4
-                 ? (std::min(kMaxCachedInputTiles, kMaxCachedUnmixTiles) - 4)
-                 : std::size_t{1});
+  const std::size_t safeCacheCap =
+      (std::min(kMaxCachedInputTiles, kMaxCachedUnmixTiles) > 4
+           ? (std::min(kMaxCachedInputTiles, kMaxCachedUnmixTiles) - 4)
+           : std::size_t{1});
+  const std::size_t batchCap = maskOnlyBelow ? std::size_t{256} : safeCacheCap;
   std::vector<TileWork> work;
   work.reserve(batchCap);
   std::size_t parallelWorkCount = 0;
   std::size_t stage3Count = 0;
+  std::size_t damEdgeCount = 0;
 
   const std::size_t hwThreads = std::max<std::size_t>(1, std::thread::hardware_concurrency());
   const std::size_t maxWorkers = std::min<std::size_t>(hwThreads, 12);
@@ -1995,14 +2119,29 @@ Result<void> compositeActiveTileGrid(SmartTileSource& source, SmartTileSink& sin
     if (work.empty()) {
       return {};
     }
-    if (wantComp) {
-      for (TileWork& tw : work) {
+    const bool pathADirect = isPathADirectEnv(env);
+    for (TileWork& tw : work) {
+      if (wantComp || (tw.hasDamEdge && pathADirect)) {
         Result<const ImageRgba8*> inTile = env.reader->tileAt(tw.tx, tw.ty);
         if (!inTile.ok()) {
           sink.discard();
           return inTile.error();
         }
         tw.inTile = inTile.value();
+      }
+      if (tw.hasDamEdge) {
+        Result<const std::vector<std::uint8_t>*> ovRes = env.reader->overrideAt(tw.tx, tw.ty);
+        if (!ovRes.ok()) {
+          sink.discard();
+          return ovRes.error();
+        }
+        Result<const std::vector<std::uint8_t>*> boundRes = env.reader->boundAt(tw.tx, tw.ty);
+        if (!boundRes.ok()) {
+          sink.discard();
+          return boundRes.error();
+        }
+        tw.damEdgeOv = ovRes.value();
+        tw.damEdgeBound = boundRes.value();
       }
     }
     if (env.counts != nullptr) {
@@ -2046,6 +2185,11 @@ Result<void> compositeActiveTileGrid(SmartTileSource& source, SmartTileSink& sin
       } else {
         tw.tileCov = computeActiveTileCoverage(box, tw.tx, tw.ty, tw.x1, tw.y1, env.width,
                                                env.height, scratch, nullptr);
+        if (tw.hasDamEdge) {
+          const UnmixedTile* effUt = tw.needParallelUnmix ? &tw.localUt : tw.ut;
+          applyDamEdgeCoverageToTile(tw.tileCov, box, tw.damEdgeOv, tw.damEdgeBound, tw.inTile,
+                                     effUt, pathADirect, tw.tx, tw.ty, wTile, hTile);
+        }
       }
       if (wantComp) {
         const ImageView tgtView = tw.tgtOpt.has_value() ? viewOf(*tw.tgtOpt) : ImageView{};
@@ -2112,6 +2256,7 @@ Result<void> compositeActiveTileGrid(SmartTileSource& source, SmartTileSink& sin
     work.clear();
     stage3Count = 0;
     parallelWorkCount = 0;
+    damEdgeCount = 0;
     return {};
   };
 
@@ -2122,7 +2267,7 @@ Result<void> compositeActiveTileGrid(SmartTileSource& source, SmartTileSink& sin
       if (!boxTileMayHaveCoverage(box, tx, ty, x1, y1)) {
         continue;
       }
-      if (work.size() >= batchCap) {
+      if (work.size() >= batchCap || damEdgeCount >= safeCacheCap) {
         const Result<void> fl = flushBatch();
         if (!fl.ok()) {
           return fl.error();
@@ -2137,6 +2282,17 @@ Result<void> compositeActiveTileGrid(SmartTileSource& source, SmartTileSink& sin
       twItem.x1 = x1;
       twItem.y1 = y1;
       twItem.allOne = boxCoreAllLabel(box, tx, ty, x1, y1, 1);
+      if (!twItem.allOne) {
+        Result<const std::vector<std::uint8_t>*> ovCheck = env.reader->overrideAt(tx, ty);
+        if (!ovCheck.ok()) {
+          sink.discard();
+          return ovCheck.error();
+        }
+        if (overrideTileHasSubpixelEdge(ovCheck.value())) {
+          twItem.hasDamEdge = true;
+          ++damEdgeCount;
+        }
+      }
       if (!maskOnlyBelow) {
         Result<std::optional<ImageRgba8>> tgtTile = source.readTargetTile(tx, ty, tw, th);
         if (!tgtTile.ok()) {
@@ -2196,6 +2352,32 @@ Result<void> compositeActiveTileGrid(SmartTileSource& source, SmartTileSink& sin
               twItem.pendingOv = ovRes.value();
             }
           }
+        }
+      } else if (twItem.hasDamEdge && !isPathADirectEnv(env)) {
+        const TileCoordKey key{ty, tx};
+        if (const UnmixedTile* hit = tileCache.find(key); hit != nullptr) {
+          twItem.ut = hit;
+        } else {
+          Result<const std::vector<std::uint8_t>*> boundRes = env.reader->boundAt(tx, ty);
+          if (!boundRes.ok()) {
+            sink.discard();
+            return boundRes.error();
+          }
+          Result<const std::vector<std::uint8_t>*> ovRes = env.reader->overrideAt(tx, ty);
+          if (!ovRes.ok()) {
+            sink.discard();
+            return ovRes.error();
+          }
+          Result<HaloWindow> hw =
+              readHaloWindow(*env.reader, tx, ty, x1, y1, env.width, env.height, env.h1);
+          if (!hw.ok()) {
+            sink.discard();
+            return hw.error();
+          }
+          twItem.needParallelUnmix = true;
+          twItem.pendingHw = std::move(hw).value();
+          twItem.pendingBound = boundRes.value();
+          twItem.pendingOv = ovRes.value();
         }
       }
       if (!twItem.allOne) {

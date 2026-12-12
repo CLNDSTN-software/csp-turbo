@@ -69,7 +69,8 @@ class SmartTileSource {
     return std::optional<std::vector<std::uint8_t>>{std::nullopt};
   }
   // Optional interactive barrier/opening override tile for retro-active unfill (Close Off / Let Through):
-  // 0 = untouched, 1 = virtual dam (h8=255, wF=0, aInkF=0), 2 = virtual opening (h8=0, wF=1, aInkF=0).
+  // 0 = untouched, 1 = solid virtual dam (h8=255, wF=0, aInkF=0), 2 = virtual opening (h8=0, wF=1, aInkF=0),
+  // 3..254 = subpixel centerline dam edge (solid Stage-2 barrier h8=255; Stage-3 near-side coverage = (v-2)/253.0).
   [[nodiscard]] virtual Result<std::optional<std::vector<std::uint8_t>>> readOverrideTile(
       std::int32_t /*tx*/, std::int32_t /*ty*/, std::int32_t /*tileW*/, std::int32_t /*tileH*/) {
     return std::optional<std::vector<std::uint8_t>>{std::nullopt};
