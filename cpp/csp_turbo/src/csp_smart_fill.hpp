@@ -2,6 +2,7 @@
 
 #include "config_and_stats.hpp"
 #include "csp_symbol_table.hpp"
+#include "csp_theme.hpp"
 #include "smart_fill.hpp"
 #include "smart_fill_interactive.hpp"
 #include "turbo_sounds.hpp"
@@ -90,6 +91,80 @@ inline bool smart_fill_should_use_behind(uint32_t cfg_mode, uint8_t seed_alpha) 
     return (seed_alpha == 0u) && (cfg_mode != 3u);
 }
 
+// CSP DrawingColorManager::active_slot ([mgr + 0x08], verified 5.2.1.0 @ 0x141D1DAE0 / 0x141D1D4C0):
+//   -1 = Transparent (triggers CSP native Erase blend mode 27 in PWFillTool::CommitFill)
+//    0 = Main drawing color
+//    1 = Secondary (Sub) drawing color
+static constexpr int32_t kSmartFillColorSlotNone        = -2;
+static constexpr int32_t kSmartFillColorSlotTransparent = -1;
+static constexpr int32_t kSmartFillColorSlotMain        =  0;
+static constexpr int32_t kSmartFillColorSlotSecondary   =  1;
+
+inline int32_t smart_fill_quick_unfill_target_slot(
+    bool     live_enabled,
+    bool     cfg_enabled,
+    bool     exp_quick_unfill,
+    uint32_t unfill_mode,
+    bool     ctrl_down,
+    bool     shift_down,
+    bool     alt_down,
+    bool     space_down
+) noexcept {
+    if (!live_enabled || !cfg_enabled || !exp_quick_unfill) return kSmartFillColorSlotNone;
+    if (!ctrl_down || !shift_down || alt_down || space_down) return kSmartFillColorSlotNone;
+    return (unfill_mode == 1u) ? kSmartFillColorSlotSecondary : kSmartFillColorSlotTransparent;
+}
+
+class ScopedCspColorSlotOverride {
+public:
+    ScopedCspColorSlotOverride(int32_t* slot_ptr, int32_t target_slot) noexcept {
+        if (!slot_ptr ||
+            (target_slot != kSmartFillColorSlotTransparent && target_slot != kSmartFillColorSlotSecondary)) {
+            return;
+        }
+        apply_seh(slot_ptr, target_slot);
+    }
+
+    ~ScopedCspColorSlotOverride() noexcept {
+        restore_seh();
+    }
+
+    ScopedCspColorSlotOverride(const ScopedCspColorSlotOverride&) = delete;
+    ScopedCspColorSlotOverride& operator=(const ScopedCspColorSlotOverride&) = delete;
+
+    bool    active() const noexcept { return applied_; }
+    int32_t prev_slot() const noexcept { return prev_slot_; }
+
+private:
+    void apply_seh(int32_t* slot_ptr, int32_t target_slot) noexcept {
+        __try {
+            const int32_t cur = *slot_ptr;
+            if (cur >= kSmartFillColorSlotTransparent && cur <= kSmartFillColorSlotSecondary) {
+                slot_ptr_  = slot_ptr;
+                prev_slot_ = cur;
+                *slot_ptr  = target_slot;
+                applied_   = true;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            slot_ptr_ = nullptr;
+            applied_  = false;
+        }
+    }
+
+    void restore_seh() noexcept {
+        if (!applied_ || !slot_ptr_) return;
+        __try {
+            *slot_ptr_ = prev_slot_;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        applied_  = false;
+        slot_ptr_ = nullptr;
+    }
+
+    int32_t* slot_ptr_  = nullptr;
+    int32_t  prev_slot_ = kSmartFillColorSlotMain;
+    bool     applied_   = false;
+};
+
 inline void choose_smart_fill_modes(
     uint32_t cfg_mode,
     bool     is_multi,
@@ -143,7 +218,13 @@ struct SmartFillHostCallbacks {
 
 class CspSmartFillBridge {
 public:
-    void init(uint8_t* /*exe_base*/) noexcept {
+    void init(uint8_t* exe_base) noexcept {
+        exe_base_               = exe_base;
+        drawing_color_mgr_rva_  = exe_base ? g_sym_table.global_rva("DrawingColorManager") : 0ULL;
+        test_color_slot_ptr_    = nullptr;
+        test_use_mock_keys_     = false;
+        stroke_quick_unfill_latched_ = false;
+        stroke_quick_unfill_slot_    = kSmartFillColorSlotNone;
         fn_render_ref_rect_  = g_sym_table.helper_fn<RenderRefRectFn>("PWFloodFill::RenderRefRect");
         fn_off_tile_idx_     = g_sym_table.helper_fn<OffTileIdxFn>("PWOffscreen::GetTileIdx");
         fn_off_tile_rect_    = g_sym_table.helper_fn<OffTileRectFn>("PWOffscreen::GetTileRect");
@@ -243,12 +324,28 @@ public:
         return ok;
     }
 
+    // Headless test hooks (cleared automatically by init(nullptr))
+    void set_test_quick_unfill_bindings(int32_t* slot_ptr, bool use_mock_keys,
+                                        bool ctrl, bool shift, bool alt, bool space) noexcept {
+        test_color_slot_ptr_ = slot_ptr;
+        test_use_mock_keys_  = use_mock_keys;
+        test_ctrl_           = ctrl;
+        test_shift_          = shift;
+        test_alt_            = alt;
+        test_space_          = space;
+    }
+
+    uint64_t quick_unfill_commits() const noexcept {
+        return quick_unfill_commits_.load(std::memory_order_relaxed);
+    }
+
     // Called from PWFillTool::CommitFill detour (UI thread) right around orig_commit_fill!
     void on_commit_fill_detour(
         void*                 fill_tool,
         CspFillCommitParams*  params,
         const TurboConfig&    cfg,
-        const TurboConfigExt& ext
+        const TurboConfigExt& ext,
+        bool                  live_enabled = true
     ) {
         if (!host_cbs_.orig_commit_fill) return;
         if (in_retro_recommit_) {
@@ -260,17 +357,45 @@ public:
             commit_and_clear_session(false);
         }
 
-        const bool use_behind = cfg.enabled && cfg.feature_smart_fill &&
-                                last_exec_use_behind_ && !stroke_mixed_behind_;
-        commit_use_behind_tid_.store(use_behind ? GetCurrentThreadId() : 0u, std::memory_order_release);
-        host_cbs_.orig_commit_fill(fill_tool, params);
-        commit_use_behind_tid_.store(0u, std::memory_order_release);
-        if (phase == 3) {
-            last_exec_use_behind_ = false;
-            stroke_mixed_behind_  = false;
+        // Latch Ctrl+Shift Quick Unfill on stroke start (phase 1 or single-shot phase 0) so
+        // releasing keys a split second before MouseUp stays consistent across phases 1/2/3.
+        if (phase == 1 || phase == 0 || !stroke_quick_unfill_latched_) {
+            const bool ctrl  = test_use_mock_keys_ ? test_ctrl_  : ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
+            const bool shift = test_use_mock_keys_ ? test_shift_ : ((GetKeyState(VK_SHIFT)   & 0x8000) != 0);
+            const bool alt   = test_use_mock_keys_ ? test_alt_   : ((GetKeyState(VK_MENU)    & 0x8000) != 0);
+            const bool space = test_use_mock_keys_ ? test_space_ : ((GetKeyState(VK_SPACE)   & 0x8000) != 0);
+            stroke_quick_unfill_slot_ = smart_fill_quick_unfill_target_slot(
+                live_enabled, cfg.enabled, ext.exp_smart_fill_quick_unfill,
+                ext.smart_fill_unfill_mode, ctrl, shift, alt, space
+            );
+            stroke_quick_unfill_latched_ = (phase == 1 || phase == 2);
         }
 
-        if (!cfg.enabled || !cfg.feature_smart_fill || !ext.exp_smart_fill_retro_unfill || !retro_ready()) {
+        const bool force_no_behind = (stroke_quick_unfill_slot_ == kSmartFillColorSlotTransparent);
+        const bool use_behind = live_enabled && cfg.enabled && cfg.feature_smart_fill &&
+                                last_exec_use_behind_ && !stroke_mixed_behind_ && !force_no_behind;
+        commit_use_behind_tid_.store(use_behind ? GetCurrentThreadId() : 0u, std::memory_order_release);
+        {
+            ScopedCspColorSlotOverride color_guard(
+                (stroke_quick_unfill_slot_ != kSmartFillColorSlotNone) ? resolve_drawing_color_slot_ptr_seh() : nullptr,
+                stroke_quick_unfill_slot_
+            );
+            if (color_guard.active() && (phase == 1 || phase == 0)) {
+                quick_unfill_commits_.fetch_add(1, std::memory_order_relaxed);
+            }
+            host_cbs_.orig_commit_fill(fill_tool, params);
+        }
+        commit_use_behind_tid_.store(0u, std::memory_order_release);
+
+        const int32_t committed_unfill_slot = stroke_quick_unfill_slot_;
+        if (phase == 3 || phase == 0) {
+            last_exec_use_behind_        = false;
+            stroke_mixed_behind_         = false;
+            stroke_quick_unfill_latched_ = false;
+            stroke_quick_unfill_slot_    = kSmartFillColorSlotNone;
+        }
+
+        if (!live_enabled || !cfg.enabled || !cfg.feature_smart_fill || !ext.exp_smart_fill_retro_unfill || !retro_ready()) {
             if (pending_) {
                 release_session_handles(*pending_);
                 pending_.reset();
@@ -278,6 +403,10 @@ public:
             return;
         }
         if (phase == 3 && fill_tool && params && pending_ && pending_->execute_count == 1u) {
+            pending_->quick_unfill_slot = committed_unfill_slot;
+            if (committed_unfill_slot == kSmartFillColorSlotTransparent) {
+                pending_->use_behind = false;
+            }
             activate_pending_session(fill_tool, params, cfg);
         } else if (phase == 3 && pending_) {
             release_session_handles(*pending_);
@@ -288,6 +417,7 @@ public:
     void commit_and_clear_session(bool invalidate = true) noexcept {
         cancel_async_analysis();
         drag_active_ = false;
+        pin_drag_.reset();
         hovered_     = SmartFillPinHit{};
         if (pending_) {
             release_session_handles(*pending_);
@@ -313,7 +443,18 @@ public:
     void draw_overlay(HDC hdc, HWND /*hwnd*/) noexcept {
         poll_async_analysis();
         if (!has_active_session() || !active_ || !viewport_xf_.valid) return;
-        const bool show_pinches = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool show_pinches = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                                  ((GetKeyState(VK_SHIFT)   & 0x8000) == 0);
+        const uint64_t now_ms = GetTickCount64();
+        if (now_ms - last_theme_query_ms_ >= 500ULL || last_theme_query_ms_ == 0ULL) {
+            last_theme_query_ms_ = now_ms;
+            const CspThemePalette pal = query_csp_theme(exe_base_);
+            overlay_theme_.tooltip_bg     = pal.header_bg;
+            overlay_theme_.tooltip_border = pal.ctrl_border;
+            overlay_theme_.tooltip_text   = pal.text;
+            overlay_theme_.accent         = pal.accent;
+            overlay_theme_.is_dark        = pal.is_dark;
+        }
         draw_smart_fill_overlay_gdi(
             hdc,
             viewport_xf_,
@@ -326,8 +467,10 @@ public:
             drag_ax_, drag_ay_,
             drag_bx_, drag_by_,
             active_->anim_start_ms,
-            GetTickCount64(),
-            show_pinches
+            now_ms,
+            show_pinches,
+            pin_drag_.active ? &pin_drag_ : nullptr,
+            &overlay_theme_
         );
     }
 
@@ -351,9 +494,10 @@ public:
             return false;
         }
 
+        const uint64_t now_ms = GetTickCount64();
+
         // Gentle 0.4s localized pulse repaint tick (zero extra OS timers; driven by existing WM_TIMER/moves)
         if (!active_->leak_pins.empty() && viewport_xf_.valid && canvas_hwnd && IsWindow(canvas_hwnd)) {
-            const uint64_t now_ms = GetTickCount64();
             if (now_ms >= active_->anim_start_ms && (now_ms - active_->anim_start_ms) <= 460ULL &&
                 (now_ms - last_anim_inv_ms_) >= 20ULL) {
                 last_anim_inv_ms_ = now_ms;
@@ -363,14 +507,27 @@ public:
 
         const UINT m = msg->message;
 
-        if ((m == WM_CANCELMODE || m == WM_CAPTURECHANGED || m == WM_RBUTTONDOWN) && drag_active_) {
-            drag_active_ = false;
-            invalidate_canvas();
-            return (m == WM_RBUTTONDOWN);
+        if (m == WM_SETCURSOR && (pin_drag_.active || hovered_.kind != SmartFillPinHitKind::None)) {
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+            return true;
         }
 
-        // Keyboard: Ctrl+Z steps back last virtual dam/open first; Esc/Enter commits & clears pins;
-        // Ctrl press/release toggles Let-Through pinch rings.
+        if (m == WM_CANCELMODE || m == WM_CAPTURECHANGED || m == 0x024Cu /*WM_POINTERCAPTURECHANGED*/ || m == WM_RBUTTONDOWN) {
+            if (pin_drag_.active) {
+                pin_drag_.reset();
+                hovered_ = SmartFillPinHit{};
+                invalidate_canvas();
+                return (m == WM_RBUTTONDOWN);
+            }
+            if (drag_active_) {
+                drag_active_ = false;
+                invalidate_canvas();
+                return (m == WM_RBUTTONDOWN);
+            }
+        }
+
+        // Keyboard: Esc cancels active pin-drag first (else commits & clears session);
+        // Ctrl+Z steps back last virtual dam/open first; Ctrl press/release toggles Let-Through pinch rings.
         if (m == WM_KEYUP || m == WM_SYSKEYUP) {
             if (msg->wParam == VK_CONTROL && !active_->pinch_pins.empty()) {
                 if (hovered_.kind == SmartFillPinHitKind::PinchPin) hovered_ = SmartFillPinHit{};
@@ -384,14 +541,34 @@ public:
                 invalidate_canvas();
                 return false;
             }
-            if (msg->wParam == VK_ESCAPE || msg->wParam == VK_RETURN) {
+            if (msg->wParam == VK_ESCAPE) {
+                if (pin_drag_.active) {
+                    pin_drag_.reset();
+                    hovered_ = SmartFillPinHit{};
+                    invalidate_canvas();
+                    return true;
+                }
+                if (drag_active_) {
+                    drag_active_ = false;
+                    invalidate_canvas();
+                    return true;
+                }
                 commit_and_clear_session(true);
-                return (msg->wParam == VK_ESCAPE);
+                return true;
+            }
+            if (msg->wParam == VK_RETURN) {
+                if (pin_drag_.active) {
+                    commit_pin_drag_select(cfg, ext);
+                    return true;
+                }
+                commit_and_clear_session(true);
+                return false;
             }
             const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;
             const bool alt   = (GetKeyState(VK_MENU)    & 0x8000) != 0;
             if (!is_rep && ctrl && !shift && !alt && msg->wParam == 'Z') {
+                pin_drag_.reset();
                 if (!active_->hist.empty()) {
                     const SmartFillHistSnap snap = std::move(active_->hist.back());
                     active_->hist.pop_back();
@@ -413,41 +590,102 @@ public:
 
         if (!viewport_xf_.valid || !canvas_hwnd || !IsWindow(canvas_hwnd)) return false;
 
-        // Convert screen msg->pt to main-window client coords
+        const bool is_ptr_down = (m == 0x0246u /*WM_POINTERDOWN*/);
+        const bool is_ptr_move = (m == 0x0245u /*WM_POINTERUPDATE*/);
+        const bool is_ptr_up   = (m == 0x0247u /*WM_POINTERUP*/);
+        const bool is_wintab   = (m == 0x7FF0u /*WT_PACKET*/);
+        const bool is_down_msg = (m == WM_LBUTTONDOWN || is_ptr_down);
+        const bool is_up_msg   = (m == WM_LBUTTONUP || m == WM_NCLBUTTONUP || is_ptr_up);
+        const bool is_move_msg = (m == WM_MOUSEMOVE || is_ptr_move);
+        if (!is_down_msg && !is_up_msg && !is_move_msg && !is_wintab) return false;
+
+        // Deduplicate Windows-synthesized mouse messages triggered right after WM_POINTERDOWN/UP
+        constexpr uintptr_t kPenSigMask = 0xFFFFFF00u;
+        constexpr uintptr_t kPenSigVal  = 0xFF515700u;
+        const bool is_pen_synth_mouse =
+            (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP || m == WM_MOUSEMOVE) &&
+            ((static_cast<uintptr_t>(GetMessageExtraInfo()) & kPenSigMask) == kPenSigVal);
+        if (m == WM_LBUTTONDOWN && (is_pen_synth_mouse || (last_pointer_down_ms_ != 0ULL && now_ms - last_pointer_down_ms_ < 120ULL))) {
+            if (pin_drag_.active || drag_active_ || (last_pointer_down_ms_ != 0ULL && now_ms - last_pointer_down_ms_ < 120ULL)) {
+                return true;
+            }
+        }
+        if ((m == WM_LBUTTONUP || m == WM_NCLBUTTONUP) &&
+            (last_pointer_up_ms_ != 0ULL && now_ms - last_pointer_up_ms_ < 120ULL)) {
+            return true;
+        }
+
+        // Convert screen pointer coordinates to main-window client coords
         POINT cl = msg->pt;
-        if (m == 0x7FF0u /*WT_PACKET*/) {
+        if (is_wintab) {
             GetCursorPos(&cl);
+        } else if (is_ptr_down || is_ptr_move || is_ptr_up) {
+            cl.x = static_cast<LONG>(static_cast<int16_t>(LOWORD(msg->lParam)));
+            cl.y = static_cast<LONG>(static_cast<int16_t>(HIWORD(msg->lParam)));
         }
         ScreenToClient(canvas_hwnd, &cl);
+        const double cl_x = static_cast<double>(cl.x);
+        const double cl_y = static_cast<double>(cl.y);
         const bool in_canvas = viewport_xf_.point_in_canvas_clip(cl.x, cl.y);
+        const bool show_pinches = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                                  ((GetKeyState(VK_SHIFT)   & 0x8000) == 0);
 
-        // Wintab stylus guard: prevent WT_PACKET from firing a duplicate CSP FillTool click
-        // when tapping a leak/pinch ring or Shift/Ctrl-dragging a virtual dam/opening with a pen!
-        if (m == 0x7FF0u /*WT_PACKET*/) {
+        auto sweep_pin_drag = [&](double wx, double wy) {
+            const size_t added = smart_fill_sweep_pins_along_segment(
+                pin_drag_, viewport_xf_,
+                active_->leak_pins, active_->pinch_pins, active_->ops,
+                show_pinches, wx, wy, 17.0
+            );
+            (void)added;
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+            invalidate_canvas();
+        };
+
+        // Wintab stylus handler (0x7FF0 WT_PACKET): supports drag-selecting across gap buttons
+        // and prevents Wintab packets from firing raw CSP FillTool clicks beneath gap buttons!
+        if (is_wintab) {
             const bool space = (GetKeyState(VK_SPACE)   & 0x8000) != 0;
             const bool alt   = (GetKeyState(VK_MENU)    & 0x8000) != 0;
             if (!space && !alt && in_canvas) {
+                if (pin_drag_.active) {
+                    const bool lbtn_dn = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                    if (pin_drag_.started_by_wt && !lbtn_dn) {
+                        commit_pin_drag_select(cfg, ext);
+                    } else {
+                        sweep_pin_drag(cl_x, cl_y);
+                    }
+                    return true;
+                }
                 if (drag_active_) {
                     double cx = 0.0, cy = 0.0;
-                    if (viewport_xf_.client_to_canvas(static_cast<double>(cl.x), static_cast<double>(cl.y), cx, cy)) {
+                    if (viewport_xf_.client_to_canvas(cl_x, cl_y, cx, cy)) {
                         drag_bx_ = cx;
                         drag_by_ = cy;
                         invalidate_canvas();
                     }
                     return true;
                 }
-                if (GetTickCount64() < suppress_pen_until_ms_) {
+                if (now_ms < suppress_pen_until_ms_) {
                     return true;
                 }
                 const bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;
                 const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ext.exp_smart_fill_quick_unfill && ctrl && shift) {
+                    return false; // Let Ctrl+Shift Quick Unfill stylus taps pass through to PWFillTool
+                }
                 if (shift || ctrl) {
                     return true;
                 }
-                const SmartFillPinHit ph = hit_test_pins(static_cast<double>(cl.x), static_cast<double>(cl.y), 16.0);
+                const SmartFillPinHit ph = hit_test_pins(cl_x, cl_y, 16.0);
                 if (ph.kind != SmartFillPinHitKind::None) {
-                    if (ph.kind != hovered_.kind || ph.index != hovered_.index) {
+                    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+                        pin_drag_.begin(ph, cl_x, cl_y, viewport_xf_, true);
                         hovered_ = ph;
+                        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+                        invalidate_canvas();
+                    } else if (ph.kind != hovered_.kind || ph.index != hovered_.index) {
+                        hovered_ = ph;
+                        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
                         invalidate_canvas();
                     }
                     return true;
@@ -456,10 +694,22 @@ public:
             return false;
         }
 
-        if (m == WM_MOUSEMOVE) {
+        // Move handler (WM_MOUSEMOVE + Windows Ink 0x0245 WM_POINTERUPDATE)
+        if (is_move_msg) {
+            if (pin_drag_.active) {
+                const bool still_down = is_ptr_move
+                    ? ((msg->wParam & 0x00040000u) != 0u /*POINTER_MESSAGE_FLAG_INCONTACT*/)
+                    : (((msg->wParam & MK_LBUTTON) != 0) || ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0));
+                if (!still_down) {
+                    commit_pin_drag_select(cfg, ext);
+                    return true;
+                }
+                sweep_pin_drag(cl_x, cl_y);
+                return true;
+            }
             if (drag_active_) {
                 double cx = 0.0, cy = 0.0;
-                if (viewport_xf_.client_to_canvas(static_cast<double>(cl.x), static_cast<double>(cl.y), cx, cy)) {
+                if (viewport_xf_.client_to_canvas(cl_x, cl_y, cx, cy)) {
                     drag_bx_ = cx;
                     drag_by_ = cy;
                     invalidate_canvas();
@@ -473,15 +723,34 @@ public:
                 }
                 return false;
             }
-            const SmartFillPinHit nh = hit_test_pins(static_cast<double>(cl.x), static_cast<double>(cl.y), 16.0);
+            const SmartFillPinHit nh = hit_test_pins(cl_x, cl_y, 16.0);
+            // Dragging into a gap button while LMB / pen is already held (e.g. swept in from outside)
+            const bool space = (GetKeyState(VK_SPACE) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool alt   = (GetKeyState(VK_MENU)  & 0x8000) != 0;
+            const bool held_down = is_ptr_move
+                ? ((msg->wParam & 0x00040000u) != 0u)
+                : ((msg->wParam & MK_LBUTTON) != 0);
+            if (!space && !shift && !alt && held_down && nh.kind != SmartFillPinHitKind::None &&
+                (!show_pinches || nh.kind == SmartFillPinHitKind::PinchPin)) {
+                pin_drag_.begin(nh, cl_x, cl_y, viewport_xf_, false);
+                hovered_ = nh;
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+                invalidate_canvas();
+                return true;
+            }
             if (nh.kind != hovered_.kind || nh.index != hovered_.index) {
                 hovered_ = nh;
                 invalidate_canvas();
             }
+            if (nh.kind != SmartFillPinHitKind::None) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+            }
             return false;
         }
 
-        if (m == WM_LBUTTONDOWN) {
+        // Press-down handler (WM_LBUTTONDOWN + Windows Ink 0x0246 WM_POINTERDOWN)
+        if (is_down_msg) {
             if (!in_canvas) return false;
             const bool space = (GetKeyState(VK_SPACE)   & 0x8000) != 0;
             if (space) return false; // Never hijack Space+Drag canvas pan!
@@ -489,24 +758,34 @@ public:
             const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool alt   = (GetKeyState(VK_MENU)    & 0x8000) != 0;
             if (alt) return false; // Let CSP Eyedropper / Alt work normally
+            if (ext.exp_smart_fill_quick_unfill && ctrl && shift) {
+                // Ctrl+Shift+Click starts a fresh Quick Unfill immediately instead of a virtual Dam/Open
+                commit_and_clear_session(true);
+                return false;
+            }
 
-            // 1. Direct click on any visible quiet ring / dam / pinch pin -> immediate retro-active toggle!
-            const SmartFillPinHit hit = hit_test_pins(static_cast<double>(cl.x), static_cast<double>(cl.y), 16.0);
+            // 1. Direct press on any visible gap / dam / pinch button -> start click-or-drag multi-gap selection!
+            const SmartFillPinHit hit = hit_test_pins(cl_x, cl_y, 16.0);
             if (hit.kind != SmartFillPinHitKind::None &&
                 ((!shift && !ctrl) || (ctrl && !shift && hit.kind == SmartFillPinHitKind::PinchPin))) {
-                suppress_pen_until_ms_ = GetTickCount64() + 260ULL;
-                handle_pin_click(hit, cfg, ext);
+                if (is_ptr_down) last_pointer_down_ms_ = now_ms;
+                suppress_pen_until_ms_ = now_ms + 260ULL;
+                pin_drag_.begin(hit, cl_x, cl_y, viewport_xf_, false);
+                hovered_ = hit;
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32649)));
+                invalidate_canvas();
                 return true;
             }
 
             // 2. Shift+drag (virtual dam / Close Off) or Ctrl+drag (virtual opening / Let Through)
             if (shift || ctrl) {
                 double cx = 0.0, cy = 0.0;
-                if (viewport_xf_.client_to_canvas(static_cast<double>(cl.x), static_cast<double>(cl.y), cx, cy)) {
+                if (viewport_xf_.client_to_canvas(cl_x, cl_y, cx, cy)) {
+                    if (is_ptr_down) last_pointer_down_ms_ = now_ms;
                     drag_active_     = true;
                     drag_kind_       = shift ? SmartFillOpKind::Dam : SmartFillOpKind::Open;
-                    drag_start_wx_   = static_cast<double>(cl.x);
-                    drag_start_wy_   = static_cast<double>(cl.y);
+                    drag_start_wx_   = cl_x;
+                    drag_start_wy_   = cl_y;
                     drag_ax_ = drag_bx_ = cx;
                     drag_ay_ = drag_by_ = cy;
                     invalidate_canvas();
@@ -519,19 +798,25 @@ public:
             return false;
         }
 
-        if (m == WM_LBUTTONUP) {
+        // Release handler (WM_LBUTTONUP + WM_NCLBUTTONUP + Windows Ink 0x0247 WM_POINTERUP)
+        if (is_up_msg) {
+            if (is_ptr_up) last_pointer_up_ms_ = now_ms;
             suppress_pen_until_ms_ = 0ULL;
+            if (pin_drag_.active) {
+                sweep_pin_drag(cl_x, cl_y);
+                commit_pin_drag_select(cfg, ext);
+                return true;
+            }
             if (!drag_active_) return false;
             drag_active_ = false;
             double cx = drag_bx_, cy = drag_by_;
-            viewport_xf_.client_to_canvas(static_cast<double>(cl.x), static_cast<double>(cl.y), cx, cy);
+            viewport_xf_.client_to_canvas(cl_x, cl_y, cx, cy);
             drag_bx_ = cx;
             drag_by_ = cy;
-            const double screen_dist = std::hypot(static_cast<double>(cl.x) - drag_start_wx_,
-                                                  static_cast<double>(cl.y) - drag_start_wy_);
+            const double screen_dist = std::hypot(cl_x - drag_start_wx_, cl_y - drag_start_wy_);
             if (screen_dist < 4.5) {
                 // Short Shift+click: either hit a pin or attempt Far-Side Flip across an existing dam!
-                const SmartFillPinHit hit = hit_test_pins(static_cast<double>(cl.x), static_cast<double>(cl.y), 16.0);
+                const SmartFillPinHit hit = hit_test_pins(cl_x, cl_y, 16.0);
                 if (hit.kind != SmartFillPinHitKind::None) {
                     handle_pin_click(hit, cfg, ext);
                 } else if (drag_kind_ == SmartFillOpKind::Dam) {
@@ -576,6 +861,7 @@ private:
         bool                               use_behind = false;
         bool                               binarize_aa = false;
         int32_t                            max_gap_px = 120;
+        int32_t                            quick_unfill_slot = kSmartFillColorSlotNone;
         uint64_t                           session_gen = 0ULL;
 
         // Cached snapshot tiles for <5ms offline re-runs
@@ -685,7 +971,7 @@ private:
                     active_->leak_pins[0].width_px);
             } else {
                 std::swprintf(msg, 160,
-                    L"Smart Fill: %zu gaps detected \u2014 click a ring or Shift+drag to close off & unfill",
+                    L"Smart Fill: %zu gaps detected \u2014 click or drag across rings to close off & unfill",
                     active_->leak_pins.size());
             }
             show_hud(msg, 2800ULL);
@@ -906,11 +1192,11 @@ private:
                 b_->fn_lock_dtor_(lock_buf);
             }
 
-            // Record tile into snapshot cache (empty tiles stored in 1-bit set, non-empty capped <= 192 tiles)
+            // Record tile into snapshot cache (empty tiles stored in 1-bit set, non-empty capped <= 512 tiles)
             if (recorder_ && (tx & 255) == 0 && (ty & 255) == 0 && !recorder_->has_input_tile(tx, ty)) {
                 if (!any_nonzero) {
                     recorder_->put_empty_input_tile(tx, ty);
-                } else if (recorder_->cached_tile_count() < 192u) {
+                } else if (recorder_->cached_tile_count() < 512u) {
                     recorder_->put_input_tile(tx, ty, img);
                 } else {
                     recorder_->mark_truncated();
@@ -1327,35 +1613,12 @@ private:
     }
 
     SmartFillPinHit hit_test_pins(double wx, double wy, double radius_px) const noexcept {
-        SmartFillPinHit best{};
-        if (!active_ || !viewport_xf_.valid) return best;
-        double best_d2 = radius_px * radius_px;
-        auto check = [&](SmartFillPinHitKind k, size_t idx, double cx, double cy) {
-            double px = 0.0, py = 0.0;
-            if (!viewport_xf_.canvas_to_client(cx, cy, px, py)) return;
-            const double d2 = (px - wx) * (px - wx) + (py - wy) * (py - wy);
-            if (d2 < best_d2) {
-                best_d2 = d2;
-                best = SmartFillPinHit{ k, idx, px, py };
-            }
-        };
-        for (size_t i = 0; i < active_->leak_pins.size(); ++i) {
-            check(SmartFillPinHitKind::LeakPin, i,
-                  active_->leak_pins[i].center_x(),
-                  active_->leak_pins[i].center_y());
-        }
-        for (size_t i = 0; i < active_->ops.size(); ++i) {
-            const auto& op = active_->ops[i];
-            check(op.kind == SmartFillOpKind::Dam ? SmartFillPinHitKind::ClosedDam : SmartFillPinHitKind::OpenedPinch,
-                  i, op.pin_x, op.pin_y);
-        }
-        if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-            for (size_t i = 0; i < active_->pinch_pins.size(); ++i) {
-                check(SmartFillPinHitKind::PinchPin, i,
-                      active_->pinch_pins[i].x + 0.5, active_->pinch_pins[i].y + 0.5);
-            }
-        }
-        return best;
+        if (!active_ || !viewport_xf_.valid) return SmartFillPinHit{};
+        const bool show_pinches = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        return smart_fill_hit_test_pins_pure(
+            viewport_xf_, active_->leak_pins, active_->pinch_pins, active_->ops,
+            show_pinches, wx, wy, radius_px
+        );
     }
 
     void activate_pending_session(void* fill_tool, const CspFillCommitParams* params, const TurboConfig& cfg) {
@@ -1452,6 +1715,131 @@ private:
             }
         }
         (void)cfg;
+    }
+
+    void commit_pin_drag_select(const TurboConfig& cfg, const TurboConfigExt& ext) {
+        if (!pin_drag_.active) return;
+        const SmartFillPinHitKind mode = pin_drag_.mode;
+        std::vector<size_t> selected = std::move(pin_drag_.selected);
+        pin_drag_.reset();
+        hovered_ = SmartFillPinHit{};
+        if (!active_ || selected.empty()) {
+            invalidate_canvas();
+            return;
+        }
+        if (selected.size() == 1u) {
+            SmartFillPinHit single{};
+            single.kind  = mode;
+            single.index = selected[0];
+            handle_pin_click(single, cfg, ext);
+            return;
+        }
+
+        active_->hist.push_back(SmartFillHistSnap{ active_->ops, active_->seed_x, active_->seed_y });
+        if (active_->hist.size() > 32u) active_->hist.erase(active_->hist.begin());
+
+        if (mode == SmartFillPinHitKind::LeakPin) {
+            struct PlacedDam {
+                SmartFillLeakPin pin;
+                size_t           op_idx = 0u;
+            };
+            std::vector<PlacedDam> placed;
+            placed.reserve(selected.size());
+            for (size_t idx : selected) {
+                if (idx >= active_->leak_pins.size()) continue;
+                const SmartFillLeakPin pin = active_->leak_pins[idx];
+                SmartFillVirtualOp op{};
+                op.kind  = SmartFillOpKind::Dam;
+                op.ax    = pin.ax; op.ay = pin.ay;
+                op.bx    = pin.bx; op.by = pin.by;
+                op.pin_x = pin.center_x();
+                op.pin_y = pin.center_y();
+                op.dir_x = pin.dir_x; op.dir_y = pin.dir_y;
+                op.cells = pin.dam_cells;
+                const size_t op_idx = active_->ops.size();
+                active_->ops.push_back(std::move(op));
+                placed.push_back(PlacedDam{ pin, op_idx });
+            }
+            if (!placed.empty() && apply_session_refill(cfg)) {
+                bool upgraded_any = false;
+                for (const auto& pd : placed) {
+                    if (pd.op_idx >= active_->ops.size() || pd.pin.disc_cells.empty()) continue;
+                    const double near_tol = std::max(6.0, 0.5 * static_cast<double>(pd.pin.width_px) + 3.0);
+                    for (const auto& q : active_->leak_pins) {
+                        if (std::hypot(q.center_x() - pd.pin.center_x(), q.center_y() - pd.pin.center_y()) <= near_tol) {
+                            active_->ops[pd.op_idx].cells = pd.pin.disc_cells;
+                            upgraded_any = true;
+                            break;
+                        }
+                    }
+                }
+                if (upgraded_any) {
+                    apply_session_refill(cfg);
+                }
+                wchar_t msg[144]{};
+                if (active_->leak_pins.empty()) {
+                    std::swprintf(msg, 144, L"Closed off %zu gaps \u2014 leaked paint pulled back cleanly", placed.size());
+                } else {
+                    std::swprintf(msg, 144, L"Closed off %zu gaps \u2014 %zu gap%ls still open",
+                                  placed.size(), active_->leak_pins.size(), active_->leak_pins.size() == 1u ? L"" : L"s");
+                }
+                show_hud(msg, 1900ULL);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Activate);
+            } else {
+                invalidate_canvas();
+            }
+        } else if (mode == SmartFillPinHitKind::ClosedDam || mode == SmartFillPinHitKind::OpenedPinch) {
+            std::sort(selected.begin(), selected.end(), std::greater<size_t>());
+            size_t removed = 0u;
+            for (size_t idx : selected) {
+                if (idx < active_->ops.size()) {
+                    active_->ops.erase(active_->ops.begin() + static_cast<ptrdiff_t>(idx));
+                    ++removed;
+                }
+            }
+            if (removed > 0u && apply_session_refill(cfg)) {
+                wchar_t msg[128]{};
+                if (mode == SmartFillPinHitKind::ClosedDam) {
+                    std::swprintf(msg, 128, L"Removed %zu dams \u2014 gaps reopened", removed);
+                } else {
+                    std::swprintf(msg, 128, L"Blocked %zu openings again", removed);
+                }
+                show_hud(msg, 1500ULL);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
+            } else {
+                invalidate_canvas();
+            }
+        } else if (mode == SmartFillPinHitKind::PinchPin) {
+            size_t opened = 0u;
+            for (size_t idx : selected) {
+                if (idx >= active_->pinch_pins.size()) continue;
+                const SmartFillPinchPin p = active_->pinch_pins[idx];
+                const double ax = static_cast<double>(p.ax) + 0.5 - p.dir_x;
+                const double ay = static_cast<double>(p.ay) + 0.5 - p.dir_y;
+                const double bx = static_cast<double>(p.bx) + 0.5 + p.dir_x;
+                const double by = static_cast<double>(p.by) + 0.5 + p.dir_y;
+                SmartFillVirtualOp op{};
+                op.kind  = SmartFillOpKind::Open;
+                op.ax    = ax; op.ay = ay; op.bx = bx; op.by = by;
+                op.pin_x = p.x + 0.5; op.pin_y = p.y + 0.5;
+                op.dir_x = p.dir_x; op.dir_y = p.dir_y;
+                op.cells = smart_fill_line_cells(ax, ay, bx, by, 1.35,
+                                                 active_->bounds.left, active_->bounds.top,
+                                                 active_->bounds.right, active_->bounds.bottom);
+                active_->ops.push_back(std::move(op));
+                ++opened;
+            }
+            if (opened > 0u && apply_session_refill(cfg)) {
+                wchar_t msg[128]{};
+                std::swprintf(msg, 128, L"Let through %zu pinches \u2014 paint flowed past", opened);
+                show_hud(msg, 1600ULL);
+                if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOn);
+            } else {
+                invalidate_canvas();
+            }
+        } else {
+            invalidate_canvas();
+        }
     }
 
     void handle_pin_click(const SmartFillPinHit& hit, const TurboConfig& cfg, const TurboConfigExt& ext) {
@@ -1718,6 +2106,10 @@ private:
             return false;
         }
         bool ok = false;
+        int32_t* color_slot_ptr = (active_->quick_unfill_slot != kSmartFillColorSlotNone)
+            ? resolve_drawing_color_slot_ptr_seh() : nullptr;
+        bool     color_overridden = false;
+        int32_t  prev_color_slot  = kSmartFillColorSlotMain;
         if (host_cbs_.suppress_redo_capture_fn) host_cbs_.suppress_redo_capture_fn(true);
         in_retro_recommit_ = true;
         __try {
@@ -1751,8 +2143,24 @@ private:
             sp_addref(params.undo_cmd_sp);
 
             // CommitFill paints new_mask onto the active layer AND pushes 1 clean Undo step!
-            commit_use_behind_tid_.store(active_->use_behind ? GetCurrentThreadId() : 0u, std::memory_order_release);
+            const bool use_behind_replay = active_->use_behind &&
+                                           (active_->quick_unfill_slot != kSmartFillColorSlotTransparent);
+            commit_use_behind_tid_.store(use_behind_replay ? GetCurrentThreadId() : 0u, std::memory_order_release);
+            if (color_slot_ptr &&
+                (active_->quick_unfill_slot == kSmartFillColorSlotTransparent ||
+                 active_->quick_unfill_slot == kSmartFillColorSlotSecondary)) {
+                const int32_t cur = *color_slot_ptr;
+                if (cur >= kSmartFillColorSlotTransparent && cur <= kSmartFillColorSlotSecondary) {
+                    prev_color_slot  = cur;
+                    *color_slot_ptr  = active_->quick_unfill_slot;
+                    color_overridden = true;
+                }
+            }
             host_cbs_.orig_commit_fill(local_ft, &params);
+            if (color_overridden && color_slot_ptr) {
+                *color_slot_ptr  = prev_color_slot;
+                color_overridden = false;
+            }
             commit_use_behind_tid_.store(0u, std::memory_order_release);
 
             sp_release(params.tool_variant);
@@ -1764,6 +2172,9 @@ private:
             ok = true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             ok = false;
+        }
+        if (color_overridden && color_slot_ptr) {
+            restore_color_slot_seh(color_slot_ptr, prev_color_slot);
         }
         commit_use_behind_tid_.store(0u, std::memory_order_release);
         in_retro_recommit_ = false;
@@ -2056,6 +2467,41 @@ private:
     bool                       stroke_mixed_behind_ = false;
     std::atomic<DWORD>         commit_use_behind_tid_{ 0u };
     SmartFillPinHit            hovered_{};
+    SmartFillPinDragSelect     pin_drag_{};
+    static void restore_color_slot_seh(int32_t* slot_ptr, int32_t prev_slot) noexcept {
+        if (!slot_ptr) return;
+        __try {
+            *slot_ptr = prev_slot;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    int32_t* resolve_drawing_color_slot_ptr_seh() const noexcept {
+        if (test_color_slot_ptr_) return test_color_slot_ptr_;
+        if (!exe_base_ || drawing_color_mgr_rva_ == 0ULL) return nullptr;
+        __try {
+            void* mgr = *reinterpret_cast<void* const*>(exe_base_ + drawing_color_mgr_rva_);
+            if (!mgr) return nullptr;
+            return reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(mgr) + 0x08);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
+        }
+    }
+
+    SmartFillOverlayTheme      overlay_theme_{};
+    uint8_t*                   exe_base_ = nullptr;
+    uint64_t                   drawing_color_mgr_rva_ = 0ULL;
+    int32_t*                   test_color_slot_ptr_   = nullptr;
+    bool                       test_use_mock_keys_    = false;
+    bool                       test_ctrl_             = false;
+    bool                       test_shift_            = false;
+    bool                       test_alt_              = false;
+    bool                       test_space_            = false;
+    bool                       stroke_quick_unfill_latched_ = false;
+    int32_t                    stroke_quick_unfill_slot_    = kSmartFillColorSlotNone;
+    std::atomic<uint64_t>      quick_unfill_commits_{ 0ULL };
+    uint64_t                   last_theme_query_ms_   = 0ULL;
+    uint64_t                   last_pointer_down_ms_  = 0ULL;
+    uint64_t                   last_pointer_up_ms_    = 0ULL;
     bool                       drag_active_   = false;
     SmartFillOpKind            drag_kind_     = SmartFillOpKind::Dam;
     double                     drag_start_wx_ = 0.0;

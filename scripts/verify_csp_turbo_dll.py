@@ -250,6 +250,9 @@ def main() -> None:
         ("C3DReadbackMgr::Begin", 0x26C41F0, "kPrologueReadbackMgrBegin"),
         ("PWFloodFill::Execute", 0x278D080, "kPrologueFloodFillExecute"),
         ("PWFillTool::CommitFill", 0x319A820, "kPrologueFillToolCommit"),
+        ("PWModifierKeyTable::LookupActions", 0x2C0A470, "kPrologueModifierLookupActions"),
+        ("PWModifierKeyTable::LookupShiftAction", 0x2C0A610, "kPrologueModifierLookupShiftAction"),
+        ("PWModifierKeyTable::ResolveToolShift", 0x2C0AB70, "kPrologueModifierResolveToolShift"),
         ("PWCanvasModel::~PWCanvasModel", 0x2A604E0, "kPrologueCanvasModelDtor"),
         ("PWCanvasModel::SetCurrentLayer", 0x2AB7E30, "kPrologueCanvasModelSetCur"),
         ("CanvasView::GetScale", 0x2ADE4E0, "kPrologueCanvasGetScale"),
@@ -415,12 +418,33 @@ def main() -> None:
         assert mrva in dll_pro_lens and mlen == dll_pro_lens[mrva], (
             f"Map hook {k} @ 0x{mrva:07X} len={mlen} != dllmain len={dll_pro_lens.get(mrva)}"
         )
-    # Cross-check every symbol referenced in dllmain.cpp require_engine(...) exists in csp_<sha8>.map!
-    map_syms = set(re.findall(r"^([^=\[\]#\s]+)=", map_path.read_text(encoding="utf-8"), re.M))
+    # Cross-check every symbol referenced in dllmain.cpp require_engine(...) exists in its EXACT section of csp_<sha8>.map!
+    map_by_sec = {"hooks": set(), "helpers": set(), "globals": set(), "structs": set(), "vtables": set()}
+    _cur_sec = ""
+    for _raw in map_path.read_text(encoding="utf-8").splitlines():
+        _ln = _raw.strip()
+        if not _ln or _ln.startswith("#"):
+            continue
+        if _ln.startswith("[") and _ln.endswith("]"):
+            _cur_sec = _ln[1:-1]
+            continue
+        _k, _eq, _ = _ln.partition("=")
+        if _eq and _cur_sec in map_by_sec:
+            map_by_sec[_cur_sec].add(_k.strip())
+    _slot_secs = ("hooks", "helpers", "globals", "structs", "vtables")
     for m_req in re.finditer(r"require_engine\((.*?)\)\s*(?:&&|\))", dll_src, re.S):
-        qnames = re.findall(r'"([^"]+)"', m_req.group(1))
-        bad_syms = [s for s in qnames[1:] if s not in map_syms]
-        assert not bad_syms, f"Unknown require_engine symbols in {qnames[0]}: {bad_syms}"
+        body = m_req.group(1)
+        m_eng = re.search(r'"([^"]+)"', body)
+        eng_name = m_eng.group(1) if m_eng else "?"
+        brace_groups = re.findall(r"\{([^{}]*)\}", body)
+        assert len(brace_groups) <= len(_slot_secs), f"Unexpected require_engine brace count in {eng_name}"
+        for idx, grp in enumerate(brace_groups):
+            sec_name = _slot_secs[idx]
+            syms = re.findall(r'"([^"]+)"', grp)
+            bad_syms = [s for s in syms if s not in map_by_sec[sec_name]]
+            assert not bad_syms, (
+                f"require_engine slot mismatch in {eng_name}: expected [{sec_name}] symbols, invalid/misplaced: {bad_syms}"
+            )
     print(f"[PASS] Symbol map {map_path.name} verified byte-for-byte (hooks={map_hooks}, helpers={map_helpers}, structs={map_structs}) + all require_engine gates validated")
 
     dll_file = Path(args.dll) if args.dll else (repo_root / "bin" / "CSP-Turbo-Core.dll")
