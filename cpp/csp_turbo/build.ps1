@@ -300,7 +300,7 @@ if ($ReleaseSingleDll) {
 
 if ($needDllmainDev) {
     $jobs += Start-ClJob 'dllmain' @(
-        '/nologo','/utf-8','/std:c++20','/O2','/arch:AVX2','/cgthreads8','/EHsc','/W3','/DNOMINMAX',
+        '/nologo','/utf-8','/std:c++20','/O2','/arch:AVX2','/bigobj','/cgthreads8','/EHsc','/W3','/DNOMINMAX',
         '/DCSP_TURBO_HAS_EMBEDDED_MAP',
         "`"/I$root\include`"","`"/I$root\src`"","`"/I$build`"","`"/I$sfInc`"","`"/I$sfSrc`"",
         '/Yu"pch.hpp"','/FI"pch.hpp"',"`"/Fp$pchO2`"",
@@ -310,7 +310,7 @@ if ($needDllmainDev) {
 
 if ($ReleaseSingleDll -and ($rebuiltPchRel -or (Test-NeedBuild "$build\dllmain_release.obj" ($verDepsRel + @($verHdrRel)) $allHdrTime))) {
     $jobs += Start-ClJob 'dllmain_release' @(
-        '/nologo','/utf-8','/std:c++20','/O2','/arch:AVX2','/cgthreads8','/EHsc','/W3','/DNOMINMAX',
+        '/nologo','/utf-8','/std:c++20','/O2','/arch:AVX2','/bigobj','/cgthreads8','/EHsc','/W3','/DNOMINMAX',
         '/DCSP_TURBO_SINGLE_DLL','/DCSP_TURBO_HAS_EMBEDDED_MAP',
         "`"/I$root\include`"","`"/I$root\src`"","`"/I$build`"","`"/I$sfInc`"","`"/I$sfSrc`"",
         '/Yu"pch.hpp"','/FI"pch.hpp"',"`"/Fp$pchRel`"",
