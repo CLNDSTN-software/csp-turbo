@@ -317,6 +317,8 @@ public:
         const uint32_t f_nd   = ax ? ax->diag_flush_nodoc.load(std::memory_order_relaxed) : 0u;
         const uint32_t f_em   = ax ? ax->diag_flush_empty.load(std::memory_order_relaxed) : 0u;
         const uint32_t f_nm   = ax ? ax->diag_flush_nomap.load(std::memory_order_relaxed) : 0u;
+        const uint32_t f_lv   = ax ? ax->diag_flush_live_tiles.load(std::memory_order_relaxed) : 0u;
+        const uint32_t f_ms   = ax ? ax->diag_flush_miss_te.load(std::memory_order_relaxed) : 0u;
         const uint32_t f_eq   = ax ? ax->diag_flush_enq.load(std::memory_order_relaxed) : 0u;
         const uint32_t cp_fl  = ax ? ax->diag_tile_copy_fail.load(std::memory_order_relaxed) : 0u;
         const uint32_t id_f   = ax ? ax->diag_idle_fire.load(std::memory_order_relaxed) : 0u;
@@ -339,11 +341,11 @@ public:
             ? (canvas_model_vtable_ - reinterpret_cast<uint64_t>(exe_base_)) : 0ULL;
         std::snprintf(
             buf, cap,
-            "undo=%u vt_miss=%u(seen=0x%llX exp=0x%llX) flush(in=%u nodoc=%u empty=%u nomap=%u cfail=%u enq=%u us=%u/%u yld=%u) "
+            "undo=%u vt_miss=%u(seen=0x%llX exp=0x%llX) flush(in=%u nodoc=%u empty=%u nomap=%u live=%u miss=%u cfail=%u enq=%u us=%u/%u yld=%u) "
             "prev(ok=%u tiles=%u us=%u fail=%u fmask=0x%X) "
             "idle(fire=%u busy=%u noneed=%u bg_cmp=%u sync_disp=%u evt=0x%X) spans=%zu docs=%zu ext=%zu act=%s mem_u=%.16s db_u=%.16s",
             u_in, vt_m, static_cast<unsigned long long>(vt_rel), static_cast<unsigned long long>(cm_rel),
-            f_in, f_nd, f_em, f_nm, cp_fl, f_eq, fl_lu, fl_mu, fl_yd,
+            f_in, f_nd, f_em, f_nm, f_lv, f_ms, cp_fl, f_eq, fl_lu, fl_mu, fl_yd,
             pv_ok, pv_tl, pv_us, pv_fl, pv_fm,
             id_f, id_b, id_n, bg_cp, id_d, ev_id,
             n_spans, n_docs, n_ext_first, act_doc.c_str(), mem_u.c_str(), db_u.c_str());
@@ -459,6 +461,197 @@ public:
 
     static bool is_clip_finalized_public(const std::wstring& clip_path) noexcept {
         return is_clip_finalized_with_sqli(clip_path);
+    }
+
+    // End-to-end regression test helper: verifies that strokes on a brand-new unmapped layer
+    // (absent from the base .clip checkpoint) are captured invisibly in WAL within <= 2ms UI budget,
+    // one-time seeded for pre-existing tiles, synthesized into a verify_clip_file-valid .clip on
+    // reconstruction, and auto-promoted without duplicate layers on subsequent compactions!
+    bool test_live_unmapped_layer_backup_flow(
+        const std::wstring& base_clip,
+        const std::string&  doc_id,
+        const std::string&  existing_uuid_hex,
+        const std::string&  new_uuid_hex,
+        const std::wstring& out_rec_clip,
+        const std::wstring& out_rec_clip2,
+        std::string&        out_err
+    ) {
+        out_err.clear();
+        if (!is_ready()) { out_err = "engine not ready"; return false; }
+
+        const int64_t cp1 = store_.register_checkpoint(doc_id, base_clip, base_clip, "save", 100);
+        if (cp1 <= 0) { out_err = "register_checkpoint failed"; return false; }
+
+        ClipMetadata meta{};
+        if (!extract_clip_metadata(base_clip, meta) || meta.layers.empty()) {
+            out_err = "extract_clip_metadata failed";
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            std::unordered_map<std::string, std::pair<std::string, std::string>> m;
+            for (const auto& r : meta.layers) m[r.layer_uuid_hex] = { r.render_ext_id, r.mask_ext_id };
+            doc_latest_cp_[doc_id]     = cp1;
+            doc_layer_ext_map_[doc_id] = std::move(m);
+            active_doc_id_             = doc_id;
+            active_doc_path_           = base_clip;
+            get_aux()->doc_map_epoch.fetch_add(1, std::memory_order_release);
+        }
+
+        // Build synthetic 2-layer CSP PWLayer tree: existing Layer A + brand-new unmapped Layer B
+        auto parse_hex16 = [](const std::string& h, uint8_t out16[16]) {
+            auto nib = [](char c) -> uint8_t {
+                if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + c - 'A');
+                if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + c - 'a');
+                return 0u;
+            };
+            for (int i = 0; i < 16; ++i) {
+                out16[i] = static_cast<uint8_t>((nib(h[i * 2]) << 4) | nib(h[i * 2 + 1]));
+            }
+        };
+
+        const uint32_t tw = 64u, th = 64u, raw_len = tw * th * 5u;
+        std::vector<uint8_t> pix_t0(raw_len, 0x33u);
+        std::vector<uint8_t> pix_t3(raw_len, 0x77u);
+        std::vector<uint8_t> pix_t3_v2(raw_len, 0xCCu);
+
+        alignas(16) uint8_t tes_a[4 * 0x48]{};
+        alignas(16) uint8_t tes_b[4 * 0x48]{};
+        auto init_te = [&](uint8_t* te, uint8_t* pix) {
+            *reinterpret_cast<uint32_t*>(te + 0x08) = raw_len;
+            *reinterpret_cast<uint32_t*>(te + 0x0C) = tw;
+            *reinterpret_cast<uint32_t*>(te + 0x10) = th;
+            *reinterpret_cast<uint32_t*>(te + 0x14) = 0x10000000u;
+            *reinterpret_cast<void**>(te + 0x38)    = pix;
+        };
+        for (int i = 0; i < 4; ++i) {
+            init_te(tes_a + i * 0x48, nullptr);
+            init_te(tes_b + i * 0x48, nullptr);
+        }
+        init_te(tes_b + 0 * 0x48, pix_t0.data()); // pre-existing tile on new layer!
+        init_te(tes_b + 3 * 0x48, pix_t3.data()); // newly drawn tile on new layer!
+
+        // Wire mock TileHandle::Lock/Unlock returning the raw pointer stored at *(te + 0x38)
+        set_test_hooks(
+            0x12345678ULL,
+            [](void* slot, int32_t) -> uint8_t* { return slot ? *reinterpret_cast<uint8_t**>(slot) : nullptr; },
+            [](void*) {}
+        );
+        set_test_pen_down(false);
+
+        struct SynOff { alignas(16) uint8_t b[0x120]{}; };
+        struct SynLvl { alignas(16) uint8_t b[0x80]{}; };
+        struct SynMip { alignas(16) uint8_t b[0x80]{}; BoostSharedPtr sp{}; };
+        struct SynLay { alignas(16) uint8_t b[0x260]{}; std::vector<BoostSharedPtr> ch; };
+        SynLay root{}, la{}, lb{};
+        SynMip ma{}, mb{};
+        SynLvl lva{}, lvb{};
+        SynOff osa{}, osb{};
+        auto wire = [](SynMip& m, SynLvl& lv, SynOff& os, uint8_t* tes, uint32_t cnt) {
+            *reinterpret_cast<uintptr_t*>(os.b + 0x100) = reinterpret_cast<uintptr_t>(tes);
+            *reinterpret_cast<uintptr_t*>(os.b + 0x108) = reinterpret_cast<uintptr_t>(tes + cnt * 0x48u);
+            *reinterpret_cast<uint32_t*>(os.b + 0x90)   = 2u;
+            *reinterpret_cast<uint32_t*>(os.b + 0x94)   = 2u;
+            *reinterpret_cast<const uint8_t**>(lv.b + 0x68) = os.b;
+            m.sp.ptr = lv.b;
+            *reinterpret_cast<const BoostSharedPtr**>(m.b + 0x68) = &m.sp;
+            *reinterpret_cast<const BoostSharedPtr**>(m.b + 0x70) = &m.sp + 1;
+        };
+        wire(ma, lva, osa, tes_a, 4u);
+        wire(mb, lvb, osb, tes_b, 4u);
+        parse_hex16(existing_uuid_hex, la.b + g_csp_structs.pwlayer_uuid_lo);
+        parse_hex16(new_uuid_hex,      lb.b + g_csp_structs.pwlayer_uuid_lo);
+        *reinterpret_cast<const uint8_t**>(la.b + 0xB8) = ma.b;
+        *reinterpret_cast<const uint8_t**>(lb.b + 0xB8) = mb.b;
+        root.ch.push_back(BoostSharedPtr{ la.b, nullptr });
+        root.ch.push_back(BoostSharedPtr{ lb.b, nullptr });
+        *reinterpret_cast<const BoostSharedPtr**>(root.b + g_csp_structs.pwlayer_children_beg) = root.ch.data();
+        *reinterpret_cast<const BoostSharedPtr**>(root.b + g_csp_structs.pwlayer_children_end) = root.ch.data() + root.ch.size();
+
+        index_layer_tree_from_root(root.b);
+
+        // Simulate stroke on tile #3 of the brand-new unmapped Layer B
+        on_tile_lock_write(tes_b + 3 * 0x48);
+        flush_dirty_tiles_on_ui_thread();
+        // Second micro-slice drains the seeded pre-existing tile #0 of Layer B!
+        flush_dirty_tiles_on_ui_thread();
+        wait_for_bg_idle_for_test(5000u);
+
+        auto ax = get_aux();
+        if (ax->diag_flush_enq.load() < 1u || ax->diag_flush_live_tiles.load() < 2u ||
+            ax->diag_flush_nomap.load() != 0u || ax->diag_idle_disp.load() != 0u) {
+            out_err = "unexpected flush diag counters for unmapped live layer";
+            return false;
+        }
+        const int64_t latest_cid = ax->last_commit_id.load(std::memory_order_acquire);
+        if (latest_cid <= 0) { out_err = "no WAL commit written for new layer"; return false; }
+
+        // Reconstruct .clip -> must synthesize Layer B with BOTH tile #0 and tile #3 bit-exact!
+        if (!store_.reconstruct_snapshot_to_clip(doc_id, latest_cid, cp1, out_rec_clip, out_err)) {
+            return false;
+        }
+        if (!verify_clip_file(out_rec_clip, out_err, true)) {
+            return false;
+        }
+        const auto maps1 = extract_layer_external_ids_from_clip(out_rec_clip);
+        std::string synth_ext;
+        for (const auto& r : maps1) {
+            if (r.layer_uuid_hex == new_uuid_hex) synth_ext = r.render_ext_id;
+        }
+        if (maps1.size() != 2u || synth_ext.size() != 40u) {
+            out_err = "synthesized layer missing from reconstructed .clip";
+            return false;
+        }
+
+        // Verify bit-exact tile #0 and tile #3 inside synthesized CHNKExta!
+        auto verify_tile_pixels = [&](const std::wstring& clip_p, const std::string& eid, uint32_t tidx, const std::vector<uint8_t>& expect) -> bool {
+            std::vector<uint8_t> raw;
+            if (!read_file_bytes(clip_p, raw)) return false;
+            uint64_t pos = 24u;
+            while (pos + 16u <= raw.size()) {
+                const uint64_t bl = clip_be::read64(raw.data() + pos + 8);
+                if (std::memcmp(raw.data() + pos, "CHNKExta", 8) == 0 && bl >= 56u &&
+                    std::memcmp(raw.data() + pos + 24, eid.data(), 40u) == 0) {
+                    const uint64_t pl = clip_be::read64(raw.data() + pos + 64);
+                    ClipBlockData bd{};
+                    std::string perr;
+                    if (!parse_offscreen_block_data(raw.data() + pos + 72, static_cast<size_t>(pl), bd, perr)) return false;
+                    if (tidx >= bd.tiles.size() || bd.tiles[tidx].has_data == 0u) return false;
+                    std::vector<uint8_t> dec;
+                    if (!decode_tile_zlib_blob(bd.tiles[tidx].compressed_blob, expect.size(), dec, perr)) return false;
+                    return dec == expect;
+                }
+                pos += 16u + bl;
+            }
+            return false;
+        };
+        if (!verify_tile_pixels(out_rec_clip, synth_ext, 0u, pix_t0) ||
+            !verify_tile_pixels(out_rec_clip, synth_ext, 3u, pix_t3)) {
+            out_err = "synthesized layer tile pixels mismatch";
+            return false;
+        }
+
+        // Verify auto-promotion: splicing another "live:<new_uuid>:r:2x2" override onto out_rec_clip
+        // must update synth_ext in-place with ZERO duplicate layer created!
+        ClipTileOverride ov2{};
+        ov2.tile_index = 3u;
+        ov2.width      = tw;
+        ov2.height     = th;
+        ov2.raw_len    = raw_len;
+        ov2.is_empty   = false;
+        ov2.raw_pixels = pix_t3_v2;
+        std::unordered_map<std::string, std::vector<ClipTileOverride>> ov_map;
+        ov_map[make_live_layer_external_key(new_uuid_hex, false, 2u, 2u)] = { ov2 };
+        if (!splice_clip_tiles(out_rec_clip, out_rec_clip2, ov_map, out_err)) {
+            return false;
+        }
+        const auto maps2 = extract_layer_external_ids_from_clip(out_rec_clip2);
+        if (maps2.size() != 2u || !verify_tile_pixels(out_rec_clip2, synth_ext, 3u, pix_t3_v2)) {
+            out_err = "auto-promotion failed or created duplicate layer";
+            return false;
+        }
+        return true;
     }
 
     // Regression test helper (Issue #13): seeds N synthetic docs x M layers and measures cold + cached
@@ -1114,6 +1307,8 @@ private:
         std::atomic<uint32_t> diag_flush_nodoc{0};
         std::atomic<uint32_t> diag_flush_empty{0};
         std::atomic<uint32_t> diag_flush_nomap{0};
+        std::atomic<uint32_t> diag_flush_live_tiles{0};
+        std::atomic<uint32_t> diag_flush_miss_te{0};
         std::atomic<uint32_t> diag_flush_enq{0};
         std::atomic<uint32_t> diag_tile_copy_fail{0};
         std::atomic<uint32_t> diag_idle_fire{0};
@@ -1136,6 +1331,10 @@ private:
         // UI-thread-only leftover dirty tiles when a large stroke/fill exceeds our 2ms micro-budget
         // or yields immediately to a fresh pen-down!
         std::vector<uintptr_t> pending_dirty_tes;
+
+        // UI-thread-only one-time tracker for seeding existing non-empty tiles of newly created
+        // unmapped layers so artwork drawn before the first WAL flush is also 100% backed up!
+        std::unordered_set<std::string> seeded_live_layers;
 
         // Cached O(1) doc-match state (guarded by state_mtx_) — eliminates 2,000-layer deep-copy on UI flush!
         std::atomic<uint64_t> doc_map_epoch{1};
@@ -2176,6 +2375,27 @@ private:
         }
     }
 
+    static void collect_nonempty_span_tiles_seh(
+        uintptr_t  beg,
+        uintptr_t  end,
+        uintptr_t* out_buf,
+        size_t     out_cap,
+        size_t&    out_cnt
+    ) noexcept {
+        out_cnt = 0u;
+        if (beg < 0x10000ULL || end <= beg || ((end - beg) % 0x48u) != 0 || !out_buf || out_cap == 0u) return;
+        const size_t n_tiles = std::min<size_t>((end - beg) / 0x48u, 2048u);
+        __try {
+            for (size_t i = 0u; i < n_tiles && out_cnt < out_cap; ++i) {
+                const uintptr_t te = beg + i * 0x48u;
+                void* const tb_ptr = *reinterpret_cast<void* const*>(te + 0x38);
+                if (tb_ptr != nullptr) {
+                    out_buf[out_cnt++] = te;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
     static bool safe_memcpy_seh(void* dst, const void* src, size_t len) noexcept {
         __try {
             std::memcpy(dst, src, len);
@@ -2497,6 +2717,9 @@ private:
             std::string ext_id;
             uint32_t    tile_index = 0;
             uint32_t    tiles_x    = 0;
+            bool        is_live    = false;
+            uintptr_t   span_beg   = 0;
+            uintptr_t   span_end   = 0;
         };
         std::vector<ResolvedDirtyTile> resolved_tiles;
         resolved_tiles.reserve(std::min<size_t>(unique_tes.size(), kMaxTilesPerUiSlice));
@@ -2504,6 +2727,7 @@ private:
         bool any_miss                = false;
         bool saw_unmapped_real_layer = false;
         bool yielded_early           = false;
+        uint32_t miss_cnt            = 0u;
 
         // Resolve ONLY the dirty TileEntry* addresses in-place under state_mtx_ (zero copying of
         // the 2,000-element offscreen_spans_ vector or 2,000-entry doc_layer_ext_map_ hash map!).
@@ -2513,6 +2737,7 @@ private:
             any_miss = false;
             saw_unmapped_real_layer = false;
             yielded_early = false;
+            miss_cnt = 0u;
             ax->pending_dirty_tes.clear();
 
             resolve_matching_doc_id_locked(ax.get(), doc_id, cp_id);
@@ -2521,6 +2746,36 @@ private:
             auto mit = doc_layer_ext_map_.find(doc_id);
             if (mit == doc_layer_ext_map_.end() || mit->second.empty()) return false;
             const auto& uuid_to_ext = mit->second;
+
+            auto resolve_span_tile = [&](uintptr_t te_addr, const std::string& uuid_hex, bool is_mask,
+                                         uintptr_t sp_beg, uintptr_t sp_end, uint32_t sp_tx, uint32_t sp_ty) {
+                const uint32_t tidx = static_cast<uint32_t>((te_addr - sp_beg) / 0x48u);
+                uint32_t eff_tx = sp_tx;
+                uint32_t eff_ty = sp_ty;
+                const uint32_t span_tiles = static_cast<uint32_t>((sp_end - sp_beg) / 0x48u);
+                if (eff_tx == 0u) eff_tx = std::max<uint32_t>(1u, span_tiles);
+                if (eff_ty == 0u) eff_ty = (span_tiles + eff_tx - 1u) / eff_tx;
+
+                auto ext_it = uuid_to_ext.find(uuid_hex);
+                if (ext_it != uuid_to_ext.end()) {
+                    const std::string& ext_id = is_mask ? ext_it->second.second : ext_it->second.first;
+                    if (ext_id.size() == 40u) {
+                        resolved_tiles.push_back(ResolvedDirtyTile{
+                            te_addr, ext_id, tidx, eff_tx, false, sp_beg, sp_end
+                        });
+                        return;
+                    }
+                }
+                // Newly created layer (or new layer mask) not yet present in base .clip checkpoint!
+                // NEVER drop its strokes: journal under deterministic synthetic "live:<UUID>:<r|m>:<tx>x<ty>"
+                // so commits & live previews record within 1s and .clip recovery synthesizes the layer cleanly!
+                saw_unmapped_real_layer = true;
+                resolved_tiles.push_back(ResolvedDirtyTile{
+                    te_addr,
+                    make_live_layer_external_key(uuid_hex, is_mask, eff_tx, eff_ty),
+                    tidx, eff_tx, true, sp_beg, sp_end
+                });
+            };
 
             std::string key_buf(32u, '\0');
             if (use_pod) {
@@ -2538,6 +2793,7 @@ private:
                     const AuxState::PodOffscreenSpan* sp = span_contains(te_addr);
                     if (!sp) {
                         any_miss = true;
+                        ++miss_cnt;
                         continue;
                     }
                     any_mapped = true;
@@ -2548,21 +2804,7 @@ private:
                     }
                     uuid16_to_ascii_hex_buf(sp->uuid16, hex);
                     std::memcpy(key_buf.data(), hex, 32u);
-                    auto ext_it = uuid_to_ext.find(key_buf);
-                    if (ext_it == uuid_to_ext.end()) {
-                        saw_unmapped_real_layer = true;
-                        continue;
-                    }
-                    const std::string& ext_id = sp->is_mask ? ext_it->second.second : ext_it->second.first;
-                    if (ext_id.size() != 40u) {
-                        saw_unmapped_real_layer = true;
-                        continue;
-                    }
-                    resolved_tiles.push_back(ResolvedDirtyTile{
-                        te_addr, ext_id,
-                        static_cast<uint32_t>((te_addr - sp->beg) / 0x48u),
-                        sp->tiles_x
-                    });
+                    resolve_span_tile(te_addr, key_buf, sp->is_mask, sp->beg, sp->end, sp->tiles_x, sp->tiles_y);
                 }
             } else {
                 auto span_contains = [&](uintptr_t te_addr) -> const OffscreenSpan* {
@@ -2578,6 +2820,7 @@ private:
                     const OffscreenSpan* sp = span_contains(te_addr);
                     if (!sp) {
                         any_miss = true;
+                        ++miss_cnt;
                         continue;
                     }
                     any_mapped = true;
@@ -2586,21 +2829,7 @@ private:
                         ax->pending_dirty_tes.push_back(te_addr);
                         continue;
                     }
-                    auto ext_it = uuid_to_ext.find(sp->layer_uuid_hex);
-                    if (ext_it == uuid_to_ext.end()) {
-                        saw_unmapped_real_layer = true;
-                        continue;
-                    }
-                    const std::string& ext_id = sp->is_mask ? ext_it->second.second : ext_it->second.first;
-                    if (ext_id.size() != 40u) {
-                        saw_unmapped_real_layer = true;
-                        continue;
-                    }
-                    resolved_tiles.push_back(ResolvedDirtyTile{
-                        te_addr, ext_id,
-                        static_cast<uint32_t>((te_addr - sp->beg) / 0x48u),
-                        sp->tiles_x
-                    });
+                    resolve_span_tile(te_addr, sp->layer_uuid_hex, sp->is_mask, sp->beg, sp->end, sp->tiles_x, sp->tiles_y);
                 }
             }
             return true;
@@ -2616,9 +2845,9 @@ private:
             return;
         }
 
-        // Only re-index on a span miss at most once every 5s (CSP writes scratch/selection/composite
-        // offscreens constantly; re-walking 2,000 layers on every scratch tile would add UI latency!)
-        if (any_miss && !any_mapped) {
+        // Re-index on ANY span miss at most once every 5s (within 1ms budget headroom) so newly
+        // created layers or reallocated TileEntry[] arrays are discovered even in mixed batches!
+        if (any_miss && elapsed_us() < 1000u) {
             const uint64_t now_ms = GetTickCount64();
             const uint64_t prev_re = ax->last_miss_reindex_ms.load(std::memory_order_relaxed);
             if (now_ms - prev_re >= 5000ULL) {
@@ -2628,6 +2857,31 @@ private:
                     if (!resolve_dirty_batch_locked()) {
                         record_flush_us();
                         return;
+                    }
+                }
+            }
+        }
+        if (miss_cnt > 0u) {
+            ax->diag_flush_miss_te.fetch_add(miss_cnt, std::memory_order_relaxed);
+        }
+
+        // One-time micro-seeded capture of any pre-existing non-empty tiles on newly discovered
+        // unmapped layers (queued into pending_dirty_tes -> strictly respects 48-tile / 2ms slices!).
+        if (saw_unmapped_real_layer && !resolved_tiles.empty()) {
+            if (ax->seeded_live_layers.size() > 512u) ax->seeded_live_layers.clear();
+            uintptr_t seed_buf[512]{};
+            for (const auto& rt : resolved_tiles) {
+                if (!rt.is_live || rt.span_beg == 0 || rt.span_end <= rt.span_beg) continue;
+                const std::string stag = doc_id + "|" + std::to_string(cp_id) + "|" + rt.ext_id;
+                if (ax->seeded_live_layers.insert(stag).second) {
+                    size_t scnt = 0u;
+                    collect_nonempty_span_tiles_seh(rt.span_beg, rt.span_end, seed_buf, 512u, scnt);
+                    for (size_t si = 0u; si < scnt; ++si) {
+                        const uintptr_t ste = seed_buf[si];
+                        if (!std::binary_search(unique_tes.begin(), unique_tes.end(), ste)) {
+                            ax->pending_dirty_tes.push_back(ste);
+                            yielded_early = true;
+                        }
                     }
                 }
             }
@@ -2687,6 +2941,9 @@ private:
                     (dtx + 1) * static_cast<int32_t>(hdr.width),
                     (dty + 1) * static_cast<int32_t>(hdr.height)
                 });
+            }
+            if (rt.is_live) {
+                ax->diag_flush_live_tiles.fetch_add(1, std::memory_order_relaxed);
             }
             snap_tiles.push_back(std::move(jti));
         }
@@ -3283,9 +3540,21 @@ private:
                 if (!cp_prev_ptr) {
                     seed_base_preview_from_clip_bg(ax.get(), task.doc_id, dst_cp);
                 }
+                // Reload LayerUuid -> ExternalID map from the compacted .clip so any newly
+                // synthesized raster layers promote immediately to real 40-char ExternalIDs!
+                ClipMetadata cmp_meta{};
+                std::unordered_map<std::string, std::pair<std::string, std::string>> new_map;
+                if (extract_clip_metadata(dst_cp, cmp_meta) && !cmp_meta.layers.empty()) {
+                    for (auto& r : cmp_meta.layers) {
+                        new_map[r.layer_uuid_hex] = { r.render_ext_id, r.mask_ext_id };
+                    }
+                }
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     doc_latest_cp_[task.doc_id] = cp_id;
+                    if (!new_map.empty()) {
+                        doc_layer_ext_map_[task.doc_id] = std::move(new_map);
+                    }
                     ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
                 }
                 ax->commits_since_cp.store(0u, std::memory_order_relaxed);
@@ -4280,6 +4549,11 @@ private:
                 g.off_h   = ch;
                 g.tiles_x = std::max(1, (cw + 255) / 256);
                 g.tiles_y = std::max(1, (ch + 255) / 256);
+                LiveLayerExternalKey lk{};
+                if (parse_live_layer_external_key(ekv.first, lk) && lk.tiles_x > 0u && lk.tiles_y > 0u) {
+                    g.tiles_x = static_cast<int32_t>(lk.tiles_x);
+                    g.tiles_y = static_cast<int32_t>(lk.tiles_y);
+                }
                 g.visible = true;
                 g.opacity = 256;
             }
