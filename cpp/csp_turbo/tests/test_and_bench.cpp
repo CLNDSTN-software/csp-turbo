@@ -7525,6 +7525,11 @@ static int run_wave_b_audit_tests() {
             verify_ds("rot_371_zero", tile_rgb_mix.data(),  tile_a_zero.data(), (6LL  << 16) + 0xC200, (9LL  << 16) + 0xE700, 79000LL,  41000LL, 37, 371);
             verify_ds("rot_512_mix",  tile_rgb_mix.data(),  tile_a_mix.data(),  (6LL  << 16) + 0xC200, (9LL  << 16) + 0xE700, 98304LL,  49152LL, 31, 512);
             verify_ds("rot_512_op",   tile_rgb_op.data(),   tile_a_op.data(),   (6LL  << 16) + 0xFF00, (9LL  << 16) + 0xFF00, 98304LL,  49152LL, 31, 512);
+            // Rotated tile-edge boundaries: sx0 crossing 252->253->254 & sy0 crossing 253->254 (16B load guard!)
+            verify_ds("rot_334_edge", tile_rgb_op.data(),   tile_a_op.data(),   (248LL << 16) + 0x7000, (249LL << 16) + 0x5000, 32768LL, 28000LL, 11, 334);
+            verify_ds("rot_512_edge", tile_rgb_op.data(),   tile_a_op.data(),   (250LL << 16) + 0x0000, (250LL << 16) + 0x0000, 32768LL, 32768LL,  8, 512);
+            verify_ds("rot_256_edge", tile_rgb_op.data(),   tile_a_op.data(),   (251LL << 16) + 0x8000, (251LL << 16) + 0x8000, 32768LL, 32768LL,  7, 256);
+            verify_ds("rot_334_long", tile_rgb_op.data(),   tile_a_op.data(),   (2LL  << 16) + 0x3300, (4LL  << 16) + 0x9900, 75000LL,  37000LL, 193, 334);
             verify_ds("rot_2048",     tile_rgb_op.data(),   tile_a_op.data(),   (10LL << 16) + 0x4400, (14LL << 16) + 0x8800, 262144LL, 131072LL, 15, 2048);
             verify_ds("rot_4096",     tile_rgb_mix.data(),  tile_a_mix.data(),  (4LL  << 16) + 0x1100, (6LL  << 16) + 0x2200, 393216LL, 196608LL,  9, 4096);
             // 4) Sparse null tile
