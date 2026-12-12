@@ -363,6 +363,11 @@ static constexpr uint8_t  kPrologueBrushSizeChangeDrag[17] = {
     0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20,
     0x55, 0x57, 0x41, 0x56, 0x48, 0x8B, 0xEC
 };
+static constexpr uint64_t kRvaToolOptCtrlDoLayout = 0x2E60CA0ULL;
+static constexpr uint8_t  kPrologueToolOptCtrlDoLayout[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+    0x48, 0x89, 0x7C, 0x24, 0x20
+};
 // v3.8.5 Experimental (General): Side-by-Side Panel Docking (CSP 5.2.1.0)
 static constexpr uint64_t kRvaBoothOnDropView    = 0x1CAC4D0ULL;
 static constexpr uint8_t  kPrologueBoothOnDropView[16] = {
@@ -1123,6 +1128,7 @@ static InlineHookX64       g_tb_save_default_hook;
 static InlineHookX64       g_set_param_slength_hook;
 static InlineHookX64       g_set_param_slength_vd_hook;
 static InlineHookX64       g_brush_size_drag_hook;
+static InlineHookX64       g_tool_opt_do_layout_hook;
 static InlineHookX64       g_booth_ondrop_hook;
 static InlineHookX64       g_booth_execdrop_hook;
 static InlineHookX64       g_dock_childrem_hook;
@@ -1468,6 +1474,7 @@ static ToolBarModelSaveDefaultFn   g_orig_tb_save_default      = nullptr;
 static SetParamSLengthFn           g_orig_set_param_slength    = nullptr;
 static SetParamSLengthOnVDataFn    g_orig_set_param_slength_vd = nullptr;
 static BrushSizeChangeDragFn       g_orig_brush_size_drag      = nullptr;
+static ToolOptCtrlDoLayoutFn       g_orig_tool_opt_do_layout   = nullptr;
 static VerticalPanelDockEngine::FnBoothOnDropView    g_orig_booth_ondrop   = nullptr;
 static VerticalPanelDockEngine::FnBoothExecuteDrop   g_orig_booth_execdrop = nullptr;
 static VerticalPanelDockEngine::FnDockOnChildRemoved g_orig_dock_childrem  = nullptr;
@@ -6552,6 +6559,12 @@ static void __fastcall detour_brush_size_change_drag(
         g_orig_brush_size_drag, self, ctx, out_done, on);
 }
 
+static void __fastcall detour_tool_opt_ctrl_do_layout(void* self) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_tool_opt_ctrl_do_layout(g_orig_tool_opt_do_layout, self, on);
+}
+
 static int32_t __fastcall detour_booth_on_drop_view(void* booth_this, void* drop_evt) {
     const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
                     g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock;
@@ -8030,7 +8043,9 @@ static int32_t __fastcall detour_select_subtool(void* tool_mgr, BoostSharedPtr* 
         g_tool_switch_trace.record_select_subtool(tool_mgr, prev_name, tname, rc);
         g_expanded_actions.on_manual_subtool_event(tuuid, tname);
     }
-    g_brush_size_lock.on_subtool_selected();
+    const bool live_bsl = g_live_enabled.load(std::memory_order_relaxed) &&
+                          g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_subtool_selected(live_bsl);
     return rc;
 }
 
@@ -8203,6 +8218,9 @@ static void gen_cb_on_flush_toolopt() {
     g_toolopt_coalescer.flush_on_ui_thread(
         g_orig_update_toolprop, g_orig_rebuild_toolopt, g_stats, g_cfg.enable_stats
     );
+    const bool live_bsl = g_live_enabled.load(std::memory_order_relaxed) &&
+                          g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_tool_prop_rebuilt(live_bsl);
 }
 
 static void gen_cb_on_clear_caches() {
@@ -8395,7 +8413,9 @@ static void __fastcall detour_update_tool_prop_view(BoostSharedPtr* view_sp) {
         g_stats,
         g_cfg.enable_stats
     );
-    g_brush_size_lock.on_tool_prop_rebuilt();
+    const bool live_bsl = g_live_enabled.load(std::memory_order_relaxed) &&
+                          g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_tool_prop_rebuilt(live_bsl);
 }
 
 static void __fastcall detour_rebuild_tool_opt_ctrls(
@@ -8410,7 +8430,9 @@ static void __fastcall detour_rebuild_tool_opt_ctrls(
         g_stats,
         g_cfg.enable_stats
     );
-    g_brush_size_lock.on_tool_prop_rebuilt();
+    const bool live_bsl = g_live_enabled.load(std::memory_order_relaxed) &&
+                          g_cfg.enabled && g_cfg_ext.exp_brush_size_lock;
+    g_brush_size_lock.on_tool_prop_rebuilt(live_bsl);
 }
 
 // ============================================================================
@@ -13796,9 +13818,16 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         g_orig_set_param_slength    = reinterpret_cast<SetParamSLengthFn>(g_set_param_slength_hook.trampoline());
         g_orig_set_param_slength_vd = reinterpret_cast<SetParamSLengthOnVDataFn>(g_set_param_slength_vd_hook.trampoline());
         g_orig_brush_size_drag      = reinterpret_cast<BrushSizeChangeDragFn>(g_brush_size_drag_hook.trampoline());
+        // Optional companion hook: reserves a clean right-of-slider padlock slot on expandable Brush Size rows.
+        if (install_sym_hook(g_tool_opt_do_layout_hook, base, "PWToolOptionControl::DoLayout",
+                reinterpret_cast<void*>(&detour_tool_opt_ctrl_do_layout),
+                kRvaToolOptCtrlDoLayout, kPrologueToolOptCtrlDoLayout, sizeof(kPrologueToolOptCtrlDoLayout))) {
+            g_orig_tool_opt_do_layout = reinterpret_cast<ToolOptCtrlDoLayoutFn>(g_tool_opt_do_layout_hook.trampoline());
+            g_brush_size_lock.bind_do_layout_trampoline(g_orig_tool_opt_do_layout);
+        }
         ++active;
         if (!is_hot_reload) {
-            log_init("[CSP-Turbo v3.8.5] Brush Size Lock ACTIVE: SetParamSLength + SetParamSLengthOnVData + PWBrushSizeChange::MouseDrag.");
+            log_init("[CSP-Turbo v3.8.5] Brush Size Lock ACTIVE: SetParamSLength + SetParamSLengthOnVData + PWBrushSizeChange::MouseDrag + PWToolOptionControl::DoLayout.");
         }
     }
     // Feature 17 (v3.8.5, Experimental): Side-by-Side Panel Docking (Vertical Divider Splits)
@@ -14529,6 +14558,9 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     if (!g_applied_ui_live_state) {
         // If CSP was already toggled to Stock Mode before hot-reload, ensure all Gen N overlays & Command Bar are reverted!
         sync_all_ui_features_for_state_on_ui_thread(false, false);
+    } else if (g_cfg.enabled && g_cfg_ext.exp_brush_size_lock) {
+        // Immediately reserve right-of-slider slot & paint padlock on an already-selected expandable brush.
+        g_brush_size_lock.on_settings_changed(true);
     }
     if (const uint32_t healed = g_vertical_panel_dock.recover_orphaned_palettes_ui_thread(); healed > 0) {
         char hmsg[160]{};

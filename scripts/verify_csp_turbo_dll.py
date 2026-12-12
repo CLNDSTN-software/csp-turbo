@@ -310,6 +310,7 @@ def main() -> None:
         ("PWToolManager::SetParamSLength", 0x04A8190, "kPrologueSetParamSLength"),
         ("PWToolManager::SetParamSLengthOnVData", 0x04A83B0, "kPrologueSetParamSLengthOnVData"),
         ("PWBrushSizeChange::MouseDrag", 0x30F3CE0, "kPrologueBrushSizeChangeDrag"),
+        ("PWToolOptionControl::DoLayout", 0x2E60CA0, "kPrologueToolOptCtrlDoLayout"),
     ]
     for name, rva, sym in hooks:
         m = re.search(rf"{sym}\[\d+\]\s*=\s*\{{([^}}]+)\}}", dll_src)
