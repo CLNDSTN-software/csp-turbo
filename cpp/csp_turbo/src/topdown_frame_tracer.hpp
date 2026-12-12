@@ -540,6 +540,18 @@ private:
 // recorder is 100% unperturbed!), samples UI thread ONLY while inside WM_PAINT
 // (up to 450 samples, ~1.5s total), writes tmp/csp_wmpaint_hotspots.log, and exits!
 // ============================================================================
+#ifdef CSP_TURBO_SINGLE_DLL
+// Standalone single-DLL releases omit the dev-only WM_PAINT thread sampler so
+// CreateToolhelp32Snapshot / OpenThread / SuspendThread / GetThreadContext / ResumeThread
+// are never imported into the public release binary.
+class WmPaintResidualSampler {
+public:
+    void set_in_wmpaint(bool) noexcept {}
+    void maybe_launch_once(DWORD, uint64_t, uint32_t) noexcept {}
+    void launch_custom(DWORD, uint64_t, const char*, uint32_t = 600u, uint32_t = 6000u, bool = false) noexcept {}
+    void stop_and_wait() noexcept {}
+};
+#else
 class WmPaintResidualSampler {
 public:
     void set_in_wmpaint(bool active) noexcept {
@@ -734,6 +746,7 @@ private:
     std::string           out_path_;
     HANDLE                thread_         = nullptr;
 };
+#endif
 
 // ============================================================================
 // ZERO-OVERHEAD SLOW-PIN FORENSIC EVENT RECORDER (v3.7.44)

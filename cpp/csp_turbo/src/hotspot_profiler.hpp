@@ -164,6 +164,24 @@ static inline uint32_t capture_stack_seh(
     return depth;
 }
 
+#ifdef CSP_TURBO_SINGLE_DLL
+// Standalone single-DLL releases strip the dev-only thread-sampling profiler so
+// CreateToolhelp32Snapshot / OpenThread / SuspendThread / GetThreadContext / ResumeThread
+// are never imported into the public release binary.
+class HotspotProfiler {
+public:
+    bool is_running() const noexcept { return false; }
+    bool is_flight_recorder_active() const noexcept { return false; }
+    void set_recorder_enabled(bool) noexcept {}
+    void set_recorder_interval_ms(uint32_t) noexcept {}
+    void set_auto_write_enabled(bool) noexcept {}
+    void set_auto_write_config(const wchar_t*, uint64_t, uint32_t, std::atomic<uint64_t>*) noexcept {}
+    static inline bool is_self_process_foreground(DWORD) noexcept { return false; }
+    void run_flight_recorder_loop(const std::atomic<DWORD>&, const std::atomic<bool>&, DWORD, const std::atomic<bool>* = nullptr) noexcept {}
+    uint64_t dump_last_seconds(const wchar_t*, uint32_t, DWORD, uint64_t) noexcept { return 0ULL; }
+    uint64_t run_capture(const wchar_t*, uint32_t, DWORD, DWORD, const std::atomic<bool>&, const std::atomic<bool>&, uint64_t) noexcept { return 0ULL; }
+};
+#else
 class HotspotProfiler {
 public:
     static constexpr size_t kRingCapacity = 16384; // ~2.1 MB fixed ring (~30s+ of UI + active worker samples @ 100Hz)
@@ -1036,5 +1054,6 @@ private:
         std::fclose(f);
     }
 };
+#endif
 
 } // namespace csp_turbo
