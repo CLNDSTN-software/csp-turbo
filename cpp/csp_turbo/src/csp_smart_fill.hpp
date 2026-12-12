@@ -672,7 +672,8 @@ public:
         active_->ops.push_back(std::move(op));
         if (!test_refill_active_offline(ext, out_merged_nonzero_px)) return false;
         if (should_upgrade_dam_to_disc_cells(op_idx, pin, pidx, prev_pk_filled)) {
-            active_->ops[op_idx].cells = pin.disc_cells;
+            active_->ops[op_idx].cells         = pin.disc_cells;
+            active_->ops[op_idx].upgraded_seal = true;
             return test_refill_active_offline(ext, out_merged_nonzero_px);
         }
         return true;
@@ -2574,7 +2575,8 @@ private:
                     const size_t pidx = (pd.pin.pocket_idx < active_->pockets.size()) ? pd.pin.pocket_idx : 0u;
                     const uint64_t prev_f = (pidx < prev_pk_filled.size()) ? prev_pk_filled[pidx] : 0ULL;
                     if (should_upgrade_dam_to_disc_cells(pd.op_idx, pd.pin, pidx, prev_f)) {
-                        active_->ops[pd.op_idx].cells = pd.pin.disc_cells;
+                        active_->ops[pd.op_idx].cells         = pd.pin.disc_cells;
+                        active_->ops[pd.op_idx].upgraded_seal = true;
                         upgraded_any = true;
                     }
                 }
@@ -2694,7 +2696,8 @@ private:
             if (apply_session_refill(cfg, ext)) {
                 const size_t op_idx = active_->ops.size() - 1u;
                 if (should_upgrade_dam_to_disc_cells(op_idx, pin, pidx, prev_pk_filled)) {
-                    active_->ops[op_idx].cells = pin.disc_cells;
+                    active_->ops[op_idx].cells         = pin.disc_cells;
+                    active_->ops[op_idx].upgraded_seal = true;
                     apply_session_refill(cfg, ext);
                 }
                 // Guard against throat-side seed inversion: flip ONLY the owning pocket's seed into room_seed!
@@ -2761,6 +2764,102 @@ private:
         hovered_ = SmartFillPinHit{};
     }
 
+    void resolve_manual_dam_outward_normal(
+        double ax, double ay, double bx, double by,
+        double& out_nx, double& out_ny
+    ) const noexcept {
+        const double dx  = bx - ax;
+        const double dy  = by - ay;
+        const double len = std::hypot(dx, dy);
+        if (len < 1e-6) {
+            out_nx = 0.0;
+            out_ny = 1.0;
+            return;
+        }
+        double nx = -dy / len;
+        double ny =  dx / len;
+        if (!active_) {
+            out_nx = nx;
+            out_ny = ny;
+            return;
+        }
+        constexpr uint32_t kUn = sf::fill::smart::SmartFillTrace::kUnreached;
+        auto sample_trace_min_dist = [&](double sx, double sy) noexcept -> uint32_t {
+            uint32_t best = kUn;
+            const int32_t px = static_cast<int32_t>(std::floor(sx));
+            const int32_t py = static_cast<int32_t>(std::floor(sy));
+            for (const auto& pk : active_->pockets) {
+                const auto& tr = pk.trace;
+                if (tr.width <= 0 || tr.height <= 0 || tr.bfsDist.empty()) continue;
+                const int32_t lx = px - (active_->bounds.left + tr.originX);
+                const int32_t ly = py - (active_->bounds.top  + tr.originY);
+                if (lx < 0 || ly < 0 || lx >= tr.width || ly >= tr.height) continue;
+                const uint32_t d = tr.bfsDist[static_cast<size_t>(ly) * static_cast<size_t>(tr.width) + static_cast<size_t>(lx)];
+                if (d < best) best = d;
+            }
+            return best;
+        };
+
+        uint32_t min_pos = kUn;
+        uint32_t min_neg = kUn;
+        static constexpr double kTs[3] = { 0.35, 0.50, 0.65 };
+        static constexpr double kSs[3] = { 2.0, 4.0, 6.0 };
+        for (double t : kTs) {
+            const double mx = ax + dx * t;
+            const double my = ay + dy * t;
+            for (double s : kSs) {
+                const uint32_t dp = sample_trace_min_dist(mx + nx * s, my + ny * s);
+                const uint32_t dn = sample_trace_min_dist(mx - nx * s, my - ny * s);
+                if (dp < min_pos) min_pos = dp;
+                if (dn < min_neg) min_neg = dn;
+            }
+        }
+        if (min_pos != min_neg) {
+            // Smaller BFS distance = upstream/near (filled) side; point normal away from it into far side!
+            if (min_pos < min_neg) {
+                nx = -nx;
+                ny = -ny;
+            }
+        } else {
+            // Tie / trace-free fallback: point normal away from nearest pocket seed
+            const double mid_x = 0.5 * (ax + bx);
+            const double mid_y = 0.5 * (ay + by);
+            int32_t ref_sx = active_->seed_x;
+            int32_t ref_sy = active_->seed_y;
+            double best_d2 = 1e30;
+            for (const auto& pk : active_->pockets) {
+                const double sdx = static_cast<double>(pk.seed_x) - mid_x;
+                const double sdy = static_cast<double>(pk.seed_y) - mid_y;
+                if (sdx * sdx + sdy * sdy < best_d2) {
+                    best_d2 = sdx * sdx + sdy * sdy;
+                    ref_sx  = pk.seed_x;
+                    ref_sy  = pk.seed_y;
+                }
+            }
+            if ((static_cast<double>(ref_sx) + 0.5 - mid_x) * nx +
+                (static_cast<double>(ref_sy) + 0.5 - mid_y) * ny > 0.0) {
+                nx = -nx;
+                ny = -ny;
+            }
+        }
+        out_nx = nx;
+        out_ny = ny;
+    }
+
+    static void reorient_dam_op_for_normal(
+        SmartFillVirtualOp& op, double nx, double ny, const PWRect& bounds
+    ) {
+        if (op.kind != SmartFillOpKind::Dam) return;
+        op.dir_x = nx;
+        op.dir_y = ny;
+        const double depth   = op.upgraded_seal ? 4.5 : 2.6;
+        const double end_ext = op.upgraded_seal ? 3.5 : 1.0;
+        op.cells = smart_fill_centerline_dam_cells(
+            op.ax, op.ay, op.bx, op.by, nx, ny,
+            depth, end_ext, bounds.left, bounds.top, bounds.right, bounds.bottom
+        );
+    }
+
     void apply_manual_swipe(
         SmartFillOpKind kind, double ax, double ay, double bx, double by,
         const TurboConfig& cfg, const TurboConfigExt& ext
@@ -2773,12 +2872,24 @@ private:
         op.ax    = ax; op.ay = ay; op.bx = bx; op.by = by;
         op.pin_x = 0.5 * (ax + bx);
         op.pin_y = 0.5 * (ay + by);
-        const double len = std::hypot(bx - ax, by - ay);
-        op.dir_x = (len > 1e-6) ? ((bx - ax) / len) : 1.0;
-        op.dir_y = (len > 1e-6) ? ((by - ay) / len) : 0.0;
-        op.cells = smart_fill_line_cells(ax, ay, bx, by, kind == SmartFillOpKind::Dam ? 1.2 : 1.7,
-                                         active_->bounds.left, active_->bounds.top,
-                                         active_->bounds.right, active_->bounds.bottom);
+        if (kind == SmartFillOpKind::Dam) {
+            double nx = 0.0, ny = 1.0;
+            resolve_manual_dam_outward_normal(ax, ay, bx, by, nx, ny);
+            op.dir_x = nx;
+            op.dir_y = ny;
+            op.cells = smart_fill_centerline_dam_cells(
+                ax, ay, bx, by, nx, ny, 2.6, 0.5,
+                active_->bounds.left, active_->bounds.top,
+                active_->bounds.right, active_->bounds.bottom
+            );
+        } else {
+            const double len = std::hypot(bx - ax, by - ay);
+            op.dir_x = (len > 1e-6) ? ((bx - ax) / len) : 1.0;
+            op.dir_y = (len > 1e-6) ? ((by - ay) / len) : 0.0;
+            op.cells = smart_fill_line_cells(ax, ay, bx, by, 1.7,
+                                             active_->bounds.left, active_->bounds.top,
+                                             active_->bounds.right, active_->bounds.bottom);
+        }
         if (op.cells.empty()) {
             invalidate_canvas();
             return;
@@ -2882,7 +2993,47 @@ private:
             active_->seed_x = click_x;
             active_->seed_y = click_y;
         }
+        // Flip one-sided dam normal(s) facing the newly clicked side so Far-Side Flip
+        // ALSO stops paint along the exact center of the dam line!
+        for (auto& op : active_->ops) {
+            if (op.kind != SmartFillOpKind::Dam) continue;
+            const double side = (static_cast<double>(click_x) + 0.5 - op.pin_x) * op.dir_x +
+                                (static_cast<double>(click_y) + 0.5 - op.pin_y) * op.dir_y;
+            if (side > 0.0) {
+                reorient_dam_op_for_normal(op, -op.dir_x, -op.dir_y, active_->bounds);
+            }
+        }
         if (apply_session_refill(cfg, ext)) {
+            // Post-check for U-shape / curved chambers where geometric dot product disagreed with BFS flow:
+            // if the +dir (blocked) side actually got filled while -dir is empty, flip that dam and re-apply once!
+            bool reoriented_any = false;
+            if (flip_idx < active_->pockets.size()) {
+                const auto& tr = active_->pockets[flip_idx].trace;
+                for (auto& op : active_->ops) {
+                    if (op.kind != SmartFillOpKind::Dam) continue;
+                    bool pos_reached = false;
+                    bool neg_reached = false;
+                    for (double s : { 3.5, 5.5 }) {
+                        if (is_point_reached_in_trace(tr, active_->bounds.left, active_->bounds.top,
+                                static_cast<int32_t>(std::floor(op.pin_x + op.dir_x * s)),
+                                static_cast<int32_t>(std::floor(op.pin_y + op.dir_y * s)))) {
+                            pos_reached = true;
+                        }
+                        if (is_point_reached_in_trace(tr, active_->bounds.left, active_->bounds.top,
+                                static_cast<int32_t>(std::floor(op.pin_x - op.dir_x * s)),
+                                static_cast<int32_t>(std::floor(op.pin_y - op.dir_y * s)))) {
+                            neg_reached = true;
+                        }
+                    }
+                    if (pos_reached && !neg_reached) {
+                        reorient_dam_op_for_normal(op, -op.dir_x, -op.dir_y, active_->bounds);
+                        reoriented_any = true;
+                    }
+                }
+            }
+            if (reoriented_any) {
+                apply_session_refill(cfg, ext);
+            }
             show_hud(L"Moved fill to this side \u2014 dam stays in place", 1600ULL);
             if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Refresh);
         }

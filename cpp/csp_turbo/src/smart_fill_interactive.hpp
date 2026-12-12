@@ -83,8 +83,9 @@ struct CanvasViewportTransform {
 };
 
 struct SmartFillPixelCoord {
-    int32_t x = 0;
-    int32_t y = 0;
+    int32_t x    = 0;
+    int32_t y    = 0;
+    uint8_t mode = 0u; // 0 = op default (1=Dam, 2=Open), 1 = solid dam, 3..254 = subpixel centerline dam edge
 };
 
 struct SmartFillLeakPin {
@@ -133,6 +134,7 @@ struct SmartFillVirtualOp {
     double bx = 0.0, by = 0.0;
     double pin_x = 0.0, pin_y = 0.0;
     double dir_x = 1.0, dir_y = 0.0;
+    bool   upgraded_seal = false;
     std::vector<SmartFillPixelCoord> cells;
 };
 
@@ -174,7 +176,115 @@ inline std::vector<SmartFillPixelCoord> smart_fill_line_cells(
     return out;
 }
 
-// Sparse tile-backed virtual barrier/opening map (0=untouched, 1=dam, 2=open)
+// Exact analytical area fraction of unit pixel [x, x+1) x [y, y+1) lying on the
+// near side (signed_dist <= 0) of a line with outward unit normal (nx, ny), where `d`
+// is the signed distance from the line to the pixel center (x + 0.5, y + 0.5) along (nx, ny).
+inline double smart_fill_pixel_halfplane_area(double d, double nx, double ny) noexcept {
+    double a = std::fabs(nx);
+    double b = std::fabs(ny);
+    if (b > a) std::swap(a, b);
+    const double half_ext = 0.5 * (a + b);
+    if (d <= -half_ext) return 1.0;
+    if (d >=  half_ext) return 0.0;
+    if (b < 1e-6) {
+        return std::clamp(0.5 - d, 0.0, 1.0);
+    }
+    const double s = half_ext - d;
+    if (s <= b) {
+        return std::clamp((s * s) / (2.0 * a * b), 0.0, 1.0);
+    }
+    if (s <= a) {
+        return std::clamp((s - 0.5 * b) / a, 0.0, 1.0);
+    }
+    const double r = (a + b) - s;
+    return std::clamp(1.0 - (r * r) / (2.0 * a * b), 0.0, 1.0);
+}
+
+// Rasterize a watertight one-sided virtual dam along segment (x0, y0)-(x1, y1) whose filled
+// boundary stops along the EXACT center of the line (d = 0):
+//   - Near side (d <= -half_ext): untouched (ov = 0) -> 100% filled.
+//   - Centerline straddling strip (-half_ext < d < +half_ext): mode = 3..254 encoding exact
+//     near-side pixel area fraction (solid h8=255 barrier in Stage 2; exact AA coverage in Stage 3).
+//   - Far side (+half_ext <= d <= eff_depth): mode = 1 solid watertight barrier strictly behind
+//     the centerline (outward unit normal (nx, ny) points from near/filled side into far/blocked side).
+inline std::vector<SmartFillPixelCoord> smart_fill_centerline_dam_cells(
+    double x0, double y0, double x1, double y1,
+    double nx, double ny,
+    double far_depth, double end_extra,
+    int32_t min_x, int32_t min_y, int32_t max_x, int32_t max_y
+) {
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    const double seg_len = std::hypot(dx, dy);
+    if (seg_len < 1e-4) {
+        return smart_fill_line_cells(x0, y0, x1, y1, std::max(1.35, 0.5 * far_depth),
+                                     min_x, min_y, max_x, max_y);
+    }
+    const double ux = dx / seg_len;
+    const double uy = dy / seg_len;
+    double onx = -uy;
+    double ony =  ux;
+    if (onx * nx + ony * ny < 0.0) {
+        onx = -onx;
+        ony = -ony;
+    }
+    const double half_ext  = 0.5 * (std::fabs(onx) + std::fabs(ony));
+    const double eff_depth = std::max(far_depth, half_ext + 2.0);
+    const double eff_end   = std::max(0.5, end_extra);
+
+    // Tight bounding box covering the 4 corners of the one-sided slab
+    const double t_lo = -eff_end - 1.0;
+    const double t_hi = seg_len + eff_end + 1.0;
+    const double d_lo = -half_ext - 1.0;
+    const double d_hi = eff_depth + 1.0;
+    const double cx0 = x0 + ux * t_lo + onx * d_lo;
+    const double cy0 = y0 + uy * t_lo + ony * d_lo;
+    const double cx1 = x0 + ux * t_hi + onx * d_lo;
+    const double cy1 = y0 + uy * t_hi + ony * d_lo;
+    const double cx2 = x0 + ux * t_lo + onx * d_hi;
+    const double cy2 = y0 + uy * t_lo + ony * d_hi;
+    const double cx3 = x0 + ux * t_hi + onx * d_hi;
+    const double cy3 = y0 + uy * t_hi + ony * d_hi;
+
+    const int32_t bx0 = std::max(min_x, static_cast<int32_t>(std::floor(std::min({ cx0, cx1, cx2, cx3 }))));
+    const int32_t bx1 = std::min(max_x - 1, static_cast<int32_t>(std::ceil(std::max({ cx0, cx1, cx2, cx3 }))));
+    const int32_t by0 = std::max(min_y, static_cast<int32_t>(std::floor(std::min({ cy0, cy1, cy2, cy3 }))));
+    const int32_t by1 = std::min(max_y - 1, static_cast<int32_t>(std::ceil(std::max({ cy0, cy1, cy2, cy3 }))));
+    std::vector<SmartFillPixelCoord> out;
+    if (bx0 > bx1 || by0 > by1) return out;
+    out.reserve(static_cast<size_t>(std::ceil((seg_len + 2.0 * eff_end + 2.0) * (eff_depth + 2.0))));
+
+    for (int32_t y = by0; y <= by1; ++y) {
+        const double py = static_cast<double>(y) + 0.5 - y0;
+        for (int32_t x = bx0; x <= bx1; ++x) {
+            const double px = static_cast<double>(x) + 0.5 - x0;
+            const double t_along = px * ux + py * uy;
+            if (t_along < -eff_end || t_along > seg_len + eff_end) continue;
+            const double d = px * onx + py * ony;
+            if (d <= -half_ext || d > eff_depth) continue;
+
+            if (d >= half_ext) {
+                out.push_back(SmartFillPixelCoord{ x, y, 1u });
+            } else if (t_along >= -0.5 && t_along <= seg_len + 0.5) {
+                const double area = smart_fill_pixel_halfplane_area(d, onx, ony);
+                if (area <= (0.5 / 253.0)) {
+                    out.push_back(SmartFillPixelCoord{ x, y, 1u });
+                } else if (area < (252.5 / 253.0)) {
+                    const uint8_t m = static_cast<uint8_t>(
+                        std::clamp<long>(std::lround(area * 253.0) + 2L, 3L, 254L)
+                    );
+                    out.push_back(SmartFillPixelCoord{ x, y, m });
+                }
+            } else if (d >= 0.0) {
+                // Anchor tails beyond segment ends strictly on the far side (d >= 0)
+                out.push_back(SmartFillPixelCoord{ x, y, 1u });
+            }
+        }
+    }
+    return out;
+}
+
+// Sparse tile-backed virtual barrier/opening map (0=untouched, 1=solid dam, 2=open, 3..254=subpixel dam edge)
 class SmartFillOverrideGrid {
 public:
     static constexpr int32_t kTileShift = 8;
@@ -190,14 +300,35 @@ public:
     void rebuild_from_ops(const std::vector<SmartFillVirtualOp>& ops, int32_t bounds_x, int32_t bounds_y) {
         clear();
         for (const auto& op : ops) {
-            const uint8_t v = (op.kind == SmartFillOpKind::Dam) ? 1u : 2u;
+            const uint8_t def_v = (op.kind == SmartFillOpKind::Dam) ? 1u : 2u;
             for (const auto& c : op.cells) {
                 const int32_t lx = c.x - bounds_x;
                 const int32_t ly = c.y - bounds_y;
                 if (lx < 0 || ly < 0) continue;
-                set_local(lx, ly, v);
+                const uint8_t v = (c.mode != 0u) ? c.mode : def_v;
+                if (op.kind == SmartFillOpKind::Dam) {
+                    set_local_dam(lx, ly, v);
+                } else {
+                    set_local(lx, ly, v);
+                }
             }
         }
+    }
+
+    void set_local_dam(int32_t lx, int32_t ly, uint8_t v) {
+        const int32_t tx = (lx >> kTileShift) << kTileShift;
+        const int32_t ty = (ly >> kTileShift) << kTileShift;
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ty)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(tx));
+        auto& vec = tiles_[key];
+        if (vec.empty()) vec.assign(kTileSize * kTileSize, 0u);
+        uint8_t& slot = vec[static_cast<size_t>(ly - ty) * kTileSize + static_cast<size_t>(lx - tx)];
+        if (slot == 0u || slot == 2u || v == 1u) {
+            slot = v;
+        } else if (slot >= 3u && v >= 3u) {
+            slot = std::min(slot, v);
+        }
+        has_any_ = true;
     }
 
     void set_local(int32_t lx, int32_t ly, uint8_t v) {
@@ -1792,21 +1923,16 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 pin.ay            = ay_c;
                 pin.bx            = bx_c;
                 pin.by            = by_c;
-                pin.dam_cells     = smart_fill_line_cells(ax_c, ay_c, bx_c, by_c, 1.35, ox, oy, ox + w, oy + h);
-                if (cut.len <= 14.0) {
-                    pin.disc_cells = smart_fill_line_cells(
-                        cx_c, cy_c, cx_c, cy_c, 0.5 * cut.len + 2.0, ox, oy, ox + w, oy + h
-                    );
-                } else {
-                    // For wide gaps, fallback seal uses a thicker deeper-anchored straight dam segment (no giant round blob!)
-                    pin.disc_cells = smart_fill_line_cells(
-                        static_cast<double>(ox) + mid_x - cut.ux * (cut.e0 + 4.0),
-                        static_cast<double>(oy) + mid_y - cut.uy * (cut.e0 + 4.0),
-                        static_cast<double>(ox) + mid_x + cut.ux * (cut.e1 + 4.0),
-                        static_cast<double>(oy) + mid_y + cut.uy * (cut.e1 + 4.0),
-                        3.0, ox, oy, ox + w, oy + h
-                    );
-                }
+                pin.dam_cells     = smart_fill_centerline_dam_cells(
+                    ax_c, ay_c, bx_c, by_c, dx, dy,
+                    2.6, 1.0, ox, oy, ox + w, oy + h
+                );
+                // Upgraded fallback seal: deeper wall anchoring + thicker far-side barrier,
+                // still stopping paint along the exact centerline with zero near-side bite.
+                pin.disc_cells    = smart_fill_centerline_dam_cells(
+                    ax_c, ay_c, bx_c, by_c, dx, dy,
+                    4.5, 3.5, ox, oy, ox + w, oy + h
+                );
                 out.leak_pins.push_back(std::move(pin));
                 out_emitted_pin = true;
             };
@@ -2994,13 +3120,13 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                         pin.ay         = ay_c;
                         pin.bx         = bx_c;
                         pin.by         = by_c;
-                        pin.dam_cells  = smart_fill_line_cells(ax_c, ay_c, bx_c, by_c, 1.35, ox, oy, ox + w, oy + h);
-                        pin.disc_cells = smart_fill_line_cells(
-                            static_cast<double>(ox) + mid_x - cut.ux * (cut.e0 + 4.0),
-                            static_cast<double>(oy) + mid_y - cut.uy * (cut.e0 + 4.0),
-                            static_cast<double>(ox) + mid_x + cut.ux * (cut.e1 + 4.0),
-                            static_cast<double>(oy) + mid_y + cut.uy * (cut.e1 + 4.0),
-                            3.0, ox, oy, ox + w, oy + h
+                        pin.dam_cells  = smart_fill_centerline_dam_cells(
+                            ax_c, ay_c, bx_c, by_c, dx, dy,
+                            2.6, 1.0, ox, oy, ox + w, oy + h
+                        );
+                        pin.disc_cells = smart_fill_centerline_dam_cells(
+                            ax_c, ay_c, bx_c, by_c, dx, dy,
+                            4.5, 3.5, ox, oy, ox + w, oy + h
                         );
                         cand_pins.push_back(std::move(pin));
                     }
