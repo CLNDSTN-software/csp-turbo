@@ -2050,8 +2050,13 @@ public:
         }
 
         // 2. Configured Hotkeys (Cycle Next Group & optional Open Group Menu)
-        if (!csp_modal_key_blocked && !is_csp_turbo_text_input_hwnd(GetFocus()) &&
-            (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && ((msg->lParam & (1LL << 30)) == 0)) {
+        // CRITICAL: Short-circuit non-key messages & empty hotkeys BEFORE GetFocus()/GetClassNameW()
+        // so mouse/stylus/paint/timer messages incur ZERO Win32 kernel syscalls!
+        if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && ((msg->lParam & (1LL << 30)) == 0) &&
+            !csp_modal_key_blocked &&
+            ((cfg.next_hotkey && cfg.next_hotkey[0] != L'\0') ||
+             (cfg.menu_hotkey && cfg.menu_hotkey[0] != L'\0')) &&
+            !is_csp_turbo_text_input_hwnd(GetFocus())) {
             const uint32_t vk = static_cast<uint32_t>(msg->wParam);
             const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;

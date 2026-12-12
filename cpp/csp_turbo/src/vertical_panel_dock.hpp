@@ -3043,7 +3043,8 @@ public:
 
         // 2. Track window/layout transitions so cached screen rects never go stale.
         if (m == WM_SIZE || m == WM_MOVE || m == WM_WINDOWPOSCHANGED || m == WM_EXITSIZEMOVE ||
-            m == WM_DISPLAYCHANGE || m == 0x02E0u /*WM_DPICHANGED*/) {
+            m == WM_DISPLAYCHANGE || m == 0x02E0u /*WM_DPICHANGED*/ ||
+            m == WM_LBUTTONUP || m == 0x0247u /*WM_POINTERUP*/) {
             geom_dirty_.store(true, std::memory_order_release);
             return false;
         }
@@ -3080,8 +3081,8 @@ public:
                 }
                 return false;
             }
-        } else if (geom_dirty_.load(std::memory_order_acquire) ||
-                   (now_ms - last_geom_refresh_ms_) >= 350ULL) {
+        } else if (is_down || geom_dirty_.load(std::memory_order_acquire) ||
+                   (now_ms - last_geom_refresh_ms_) >= 2500ULL) {
             refresh_live_split_geometries_ui_thread(false);
             if (!has_live_splits_.load(std::memory_order_acquire)) {
                 if (hover_active_.load(std::memory_order_relaxed)) {
