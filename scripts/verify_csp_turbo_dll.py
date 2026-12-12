@@ -402,6 +402,29 @@ def main() -> None:
     assert not bad_imports, f"Unexpected non-OS DLL imports in {dll_file.name}: {bad_imports}"
     print(f"[PASS] {dll_file.name} imports only built-in Windows OS DLLs ({len(imported_dlls)} DLLs, {dll_file.stat().st_size / (1024*1024):.2f} MB)")
 
+    # Verify PE header CheckSum (/RELEASE) and VS_VERSION_INFO resource directory
+    pe_off = struct.unpack_from("<I", dll_pe.data, 0x3C)[0]
+    pe_checksum = struct.unpack_from("<I", dll_pe.data, pe_off + 24 + 64)[0]
+    rsrc_rva, rsrc_sz = dll_pe.data_dirs[2] if len(dll_pe.data_dirs) > 2 else (0, 0)
+    assert pe_checksum != 0, f"{dll_file.name} missing PE CheckSum (/RELEASE linker flag)"
+    assert rsrc_rva != 0 and rsrc_sz > 0, f"{dll_file.name} missing .rsrc VS_VERSION_INFO resource"
+    if is_release_dll:
+        # Release single-DLL must NEVER import dev-only thread-hijacking or subprocess-spawning APIs
+        # that trigger Windows Defender / AV false positives.
+        imported_fns = {v.split("!", 1)[1] for v in dll_pe.iat_map.values() if "!" in v}
+        forbidden_release_apis = {
+            "CreateToolhelp32Snapshot", "Thread32First", "Thread32Next",
+            "OpenThread", "SuspendThread", "ResumeThread", "GetThreadContext", "SetThreadContext",
+            "CreateProcessW", "CreateProcessA", "WriteProcessMemory", "CreateRemoteThread",
+        }
+        leaked_av_apis = sorted(imported_fns & forbidden_release_apis)
+        assert not leaked_av_apis, (
+            f"Release {dll_file.name} leaked dev-only AV-trigger imports: {leaked_av_apis}"
+        )
+        print(f"[PASS] {dll_file.name} AV-hygiene verified (0 forbidden thread/process imports, CheckSum=0x{pe_checksum:08X}, VERSIONINFO={rsrc_sz} B)")
+    else:
+        print(f"[PASS] {dll_file.name} PE metadata verified (CheckSum=0x{pe_checksum:08X}, VERSIONINFO={rsrc_sz} B)")
+
     # Verify static PE TLS template size stays compact (<= 16 KB) so per-thread OS allocation
     # never inflates host PrivateUsage and triggers premature SWP_0 slab eviction.
     tls_rva, tls_dir_sz = dll_pe.data_dirs[9] if len(dll_pe.data_dirs) > 9 else (0, 0)

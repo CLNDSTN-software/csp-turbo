@@ -539,6 +539,14 @@ public:
         const char*    sha256_lower,
         LogFn          log_fn = nullptr
     ) noexcept {
+#ifdef CSP_TURBO_SINGLE_DLL
+        // Standalone single-DLL releases never spawn external dev Python scripts
+        // (eliminates CreateProcessW from the public release import table).
+        (void)exe_path;
+        (void)sha256_lower;
+        (void)log_fn;
+        return false;
+#else
         if (!exe_path || !exe_path[0] || !sha256_lower || std::strlen(sha256_lower) < 8) return false;
         // Guard: run at most once per unique CSP SHA-256 (prevents repeated spawns)
         wchar_t sha8[12]{};
@@ -592,6 +600,7 @@ public:
             return true;
         }
         return false;
+#endif
     }
 
 private:

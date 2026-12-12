@@ -74,19 +74,19 @@ public:
 
     bool init() noexcept {
         if (page_) return true;
-        // Layout inside one 16 KiB RWX page (all RIP-relative disp32 < 16 KiB):
-        //   [0x0000 .. 0x0FFF]: 256 x 16B inline stubs
-        //   [0x1000 .. 0x17FF]: 256 x 8B  atomic<void*> inline targets
-        //   [0x1800 .. 0x18FF]:  16 x 16B IAT stubs
-        //   [0x1900 .. 0x197F]:  16 x 8B  atomic<void*> IAT targets
+        // Strict W^X 4-page (16 KiB) layout (all RIP-relative disp32 < 16 KiB, zero RWX pages!):
+        //   Page 0 [0x0000 .. 0x0FFF]: 256 x 16B inline stubs       -> locked PAGE_EXECUTE_READ
+        //   Page 1 [0x1000 .. 0x1FFF]: 256 x 8B  inline targets     -> stays  PAGE_READWRITE
+        //   Page 2 [0x2000 .. 0x2FFF]:  16 x 16B IAT stubs          -> locked PAGE_EXECUTE_READ
+        //   Page 3 [0x3000 .. 0x3FFF]:  16 x 8B  IAT targets        -> stays  PAGE_READWRITE
         page_ = reinterpret_cast<uint8_t*>(
-            VirtualAlloc(nullptr, 16384, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            VirtualAlloc(nullptr, 16384, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
         );
         if (!page_) return false;
         std::memset(page_, 0xCC, 16384);
 
         inline_targets_ = reinterpret_cast<std::atomic<void*>*>(page_ + 0x1000u);
-        iat_targets_    = reinterpret_cast<std::atomic<void*>*>(page_ + 0x1900u);
+        iat_targets_    = reinterpret_cast<std::atomic<void*>*>(page_ + 0x3000u);
 
         for (size_t k = 0; k < kMaxInlineSlots; ++k) {
             inline_targets_[k].store(nullptr, std::memory_order_relaxed);
@@ -96,7 +96,17 @@ public:
             iat_targets_[j].store(nullptr, std::memory_order_relaxed);
             emit_indirect_jmp6(iat_stub(j), &iat_targets_[j]);
         }
-        FlushInstructionCache(GetCurrentProcess(), page_, 16384);
+        DWORD old0 = 0, old2 = 0;
+        if (!VirtualProtect(page_ + 0x0000u, 4096u, PAGE_EXECUTE_READ, &old0) ||
+            !VirtualProtect(page_ + 0x2000u, 4096u, PAGE_EXECUTE_READ, &old2)) {
+            VirtualFree(page_, 0, MEM_RELEASE);
+            page_           = nullptr;
+            inline_targets_ = nullptr;
+            iat_targets_    = nullptr;
+            return false;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page_ + 0x0000u, 4096u);
+        FlushInstructionCache(GetCurrentProcess(), page_ + 0x2000u, 4096u);
         return true;
     }
 
@@ -105,7 +115,9 @@ public:
     }
 
     uint8_t* iat_stub(size_t j) const noexcept {
-        return page_ + 0x1800u + j * 16u;
+        // Preserves Gen-0 hot-reload ABI compatibility with legacy pools whose iat_targets_ lives at +0x1900.
+        const size_t base_off = (reinterpret_cast<const uint8_t*>(iat_targets_) == (page_ + 0x3000u)) ? 0x2000u : 0x1800u;
+        return page_ + base_off + j * 16u;
     }
 
     // Install a new inline hook into a free slot OR queue a detour swap for an existing slot.

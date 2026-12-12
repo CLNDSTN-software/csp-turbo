@@ -54,15 +54,21 @@ bool InlineHookX64::install_indirect(
         return false; // Target bytes do not match verified prologue; abort safely!
     }
 
-    // Allocate RWX trampoline page
+    // Allocate W^X trampoline page: write while PAGE_READWRITE, then lock to PAGE_EXECUTE_READ
+    // (never leaves persistent PAGE_EXECUTE_READWRITE pages in memory).
     uint8_t* tramp = reinterpret_cast<uint8_t*>(
-        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
     );
     if (!tramp) return false;
 
     std::memcpy(orig_bytes_, cur, stolen_len);
     std::memcpy(tramp, cur, stolen_len);
     write_abs_jmp14(tramp + stolen_len, reinterpret_cast<uint8_t*>(target_addr) + stolen_len);
+    DWORD tramp_old = 0;
+    if (!VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &tramp_old)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return false;
+    }
     FlushInstructionCache(GetCurrentProcess(), tramp, 64);
 
     // Zero-race guarantee: point slot_target at trampoline BEFORE patching target_addr -> stub_addr!
@@ -158,8 +164,9 @@ bool InlineHookX64::install_reloc_rip_mov_rax_indirect(
     std::memcpy(&disp32, cur + rip_mov_offset + 3, 4);
     const uint64_t abs_mem = reinterpret_cast<uintptr_t>(target_addr) + rip_mov_offset + 7 + static_cast<int64_t>(disp32);
 
+    // Allocate W^X trampoline page: write while PAGE_READWRITE, then lock to PAGE_EXECUTE_READ.
     uint8_t* tramp = reinterpret_cast<uint8_t*>(
-        VirtualAlloc(nullptr, 96, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        VirtualAlloc(nullptr, 96, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
     );
     if (!tramp) return false;
 
@@ -187,6 +194,11 @@ bool InlineHookX64::install_reloc_rip_mov_rax_indirect(
         out += (stolen_len - tail_off);
     }
     write_abs_jmp14(tramp + out, reinterpret_cast<uint8_t*>(target_addr) + stolen_len);
+    DWORD tramp_old = 0;
+    if (!VirtualProtect(tramp, 96, PAGE_EXECUTE_READ, &tramp_old)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return false;
+    }
     FlushInstructionCache(GetCurrentProcess(), tramp, 96);
 
     if (slot_target) {
