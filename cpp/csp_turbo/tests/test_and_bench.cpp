@@ -14116,6 +14116,370 @@ static int run_backup_and_custom_ui_fix_tests() {
     return fails;
 }
 
+static int run_bicubic_resample_bit_exact_tests() {
+    std::printf("\n[Engine 81] PWOffscreen::BicubicResample (0x143472C60) Bit-Exact AVX2 Parity Tests\n");
+    int fails = 0;
+
+    // 1. Exact LUT check for all t in [0, 255]
+    const auto* lut = bicubic_weights_lut();
+    for (int32_t t = 0; t < 256; ++t) {
+        const int32_t u = 256 - t;
+        const int32_t e0 = static_cast<int32_t>((-static_cast<int64_t>(u * u * t)) >> 8);
+        const int32_t e1 = (((t - 512) * t * t) >> 8) + 65536;
+        const int32_t e2 = static_cast<int32_t>((static_cast<int64_t>(u * t + 65536) * static_cast<int64_t>(t)) >> 8);
+        const int32_t e3 = static_cast<int32_t>((static_cast<int64_t>((t - 256) * t * t)) >> 8);
+        if (lut[t].w[0] != e0 || lut[t].w[1] != e1 || lut[t].w[2] != e2 || lut[t].w[3] != e3) {
+            std::printf("  [FAIL] LUT mismatch at t=%d\n", t);
+            return 1;
+        }
+    }
+
+    // Exact instruction-for-instruction scalar reference of CSP 0x143472C60
+    auto ref_bicubic = [&](
+        const uint8_t* pad_a, const uint32_t* pad_rgb, int32_t pad_stride,
+        int32_t src_x0, int32_t src_y0, int32_t src_w, int32_t src_h,
+        uint8_t* dst_rgb, uint8_t* dst_alpha, int32_t dst_rstr, int32_t dst_astr,
+        int32_t dst_x0, int32_t dst_y0, int32_t dst_w, int32_t dst_h,
+        int32_t dst_rbpp, int32_t num_ch,
+        bool clip_en, int32_t cx_min, int32_t cx_max, int32_t cy_min, int32_t cy_max,
+        double scale_x, double scale_y, double off_x, double off_y
+    ) {
+        constexpr double kScale32 = 4294967296.0;
+        const int64_t step_x = static_cast<int64_t>(scale_x * kScale32);
+        const int64_t step_y = static_cast<int64_t>(scale_y * kScale32);
+        const int64_t x0_fp  = static_cast<int64_t>((static_cast<double>(dst_x0) * scale_x + off_x) * kScale32);
+        int64_t y_fp         = static_cast<int64_t>((static_cast<double>(dst_y0) * scale_y + off_y) * kScale32);
+        const bool do_rgb    = (dst_rgb != nullptr && pad_rgb != nullptr && num_ch > 0 && dst_rbpp >= num_ch);
+
+        for (int32_t dy = 0; dy < dst_h; ++dy, y_fp += step_y) {
+            int32_t iy = static_cast<int32_t>(y_fp >> 32) - src_y0;
+            uint8_t fy = static_cast<uint8_t>(y_fp >> 24);
+            if (clip_en) {
+                if (iy < cy_min) { iy = cy_min; fy = 0; }
+                if (iy >= cy_max) { iy = cy_max; fy = 0; }
+            }
+            if (iy < 0 || iy >= src_h) continue;
+
+            const int32_t* wy = lut[fy].w;
+            int64_t x_fp = x0_fp;
+            for (int32_t dx = 0; dx < dst_w; ++dx, x_fp += step_x) {
+                int32_t ix = static_cast<int32_t>(x_fp >> 32) - src_x0;
+                uint8_t fx = static_cast<uint8_t>(x_fp >> 24);
+                if (clip_en) {
+                    if (ix < cx_min) { ix = cx_min; fx = 0; }
+                    if (ix >= cx_max) { ix = cx_max; fx = 0; }
+                }
+                if (ix < 0 || ix >= src_w) continue;
+
+                const int32_t* wx = lut[fx].w;
+                int64_t a_sum = 0;
+                int64_t c_sum[4] = {0, 0, 0, 0};
+                for (int r = 0; r < 4; ++r) {
+                    const size_t ro = static_cast<size_t>(iy + r) * static_cast<size_t>(pad_stride);
+                    for (int c = 0; c < 4; ++c) {
+                        const int64_t w_xy = (static_cast<int64_t>(wy[r]) * static_cast<int64_t>(wx[c])) >> 16;
+                        const int64_t a    = static_cast<int64_t>(pad_a[ro + static_cast<size_t>(ix + c)]);
+                        const int64_t aw   = a * w_xy;
+                        a_sum += aw;
+                        if (do_rgb) {
+                            const uint32_t px = pad_rgb[ro + static_cast<size_t>(ix + c)];
+                            for (int ch = 0; ch < num_ch; ++ch) {
+                                c_sum[ch] += static_cast<int64_t>((px >> (ch * 8)) & 0xFFu) * aw;
+                            }
+                        }
+                    }
+                }
+
+                uint8_t* da = dst_alpha + static_cast<size_t>(dy) * static_cast<size_t>(dst_astr) + static_cast<size_t>(dx);
+                uint8_t* dp = do_rgb ? (dst_rgb + static_cast<size_t>(dy) * static_cast<size_t>(dst_rstr) +
+                                        static_cast<size_t>(dx) * static_cast<size_t>(dst_rbpp)) : nullptr;
+                if (a_sum <= 0) {
+                    *da = 0;
+                    if (dp) for (int ch = 0; ch < num_ch; ++ch) dp[ch] = 0xFF;
+                } else {
+                    *da = (a_sum >= 0xFF0000LL) ? 255u : static_cast<uint8_t>((a_sum + 0x8000LL) >> 16);
+                    if (dp) {
+                        const int64_t half = a_sum >> 1;
+                        for (int ch = 0; ch < num_ch; ++ch) {
+                            const int64_t v = (c_sum[ch] + half) / a_sum;
+                            dp[ch] = (v <= 0) ? 0u : ((v >= 255) ? 255u : static_cast<uint8_t>(v));
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Build adversarial 72x72 padded tile covering opaque blocks, transparent blocks,
+    // high-contrast sharp edges (triggers cubic overshoot/undershoot and negative a_sum!),
+    // semi-transparent gradients, and constant non-255 uniform alpha blocks.
+    const int32_t src_w = 64, src_h = 64;
+    const int32_t pad_stride = 72;
+    std::vector<uint8_t>  pad_a(static_cast<size_t>(src_h + 3) * pad_stride + 16, 0);
+    std::vector<uint32_t> pad_rgb(static_cast<size_t>(src_h + 3) * pad_stride + 16, 0xFFFFFFFFu);
+
+    uint32_t rng = 0x9E3779B9u;
+    auto next_u32 = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+
+    for (int32_t y = 0; y < src_h + 3; ++y) {
+        for (int32_t x = 0; x < src_w + 3; ++x) {
+            const size_t idx = static_cast<size_t>(y) * pad_stride + static_cast<size_t>(x);
+            uint8_t a = 255;
+            if (x < 16 && y < 16) a = 0;                                   // pure transparent
+            else if (x >= 16 && x < 32 && y < 16) a = 255;                 // pure opaque
+            else if (x >= 32 && x < 48 && y < 16) a = 137;                 // uniform non-255 alpha
+            else if (x < 16 && y >= 16 && y < 32) a = ((x ^ y) & 1) ? 255 : 0; // checkerboard (ringing!)
+            else if (x >= 16 && x < 32 && y >= 16 && y < 32) a = (x == 24 && y == 24) ? 255 : 0; // impulse (negative a_sum!)
+            else a = static_cast<uint8_t>(next_u32() & 0xFFu);             // random mixed alpha
+            pad_a[idx] = a;
+            if ((x & 3) == 0 && (y & 3) == 0) {
+                pad_rgb[idx] = ((x + y) & 4) ? 0x00000000u : 0xFFFFFFFFu;  // extreme 0/255 RGB ringing
+            } else {
+                pad_rgb[idx] = next_u32();
+            }
+        }
+    }
+
+    struct Case {
+        const char* name;
+        int32_t dst_w, dst_h, dst_rbpp, num_ch;
+        bool clip_en;
+        int32_t cx_min, cx_max, cy_min, cy_max;
+        double sx, sy, ox, oy;
+    };
+    const Case cases[] = {
+        {"2D downscale 4ch mixed",     64, 64, 4, 4, false, 0,  0,  0,  0, 1.37, 1.73, -1.4,  0.6 },
+        {"2D upscale 3ch clip_en",     80, 72, 3, 3, true,  2, 61,  3, 60, 0.37, 0.41,  1.25, -0.75},
+        {"2D pan-only scale=1 3ch",    64, 64, 3, 3, false, 0,  0,  0,  0, 1.0,  1.0,   0.33,  0.67},
+        {"1D horiz-only fy=0 4ch",     64, 64, 4, 4, false, 0,  0,  0,  0, 0.83, 1.0,   0.33,  0.0 },
+        {"1D vert-only fx=0 3ch",      64, 64, 3, 3, false, 0,  0,  0,  0, 1.0,  1.31,  0.0,   0.27},
+        {"Exact grid fx=0 fy=0 3ch",   64, 64, 3, 3, false, 0,  0,  0,  0, 1.0,  1.0,   0.0,   0.0 },
+        {"1ch grayscale clip_en",      64, 64, 1, 1, true,  0, 63,  0, 63, 0.91, 1.19,  0.15,  0.85},
+        {"0ch alpha-only",             64, 64, 0, 0, false, 0,  0,  0,  0, 0.77, 1.43,  0.41,  0.59},
+    };
+
+    for (const auto& tc : cases) {
+        const int32_t astr = tc.dst_w + 5;
+        const int32_t rstr = (tc.dst_rbpp > 0) ? (tc.dst_w * tc.dst_rbpp + 7) : 0;
+        std::vector<uint8_t> ref_a(static_cast<size_t>(tc.dst_h) * astr, 0x5Au);
+        std::vector<uint8_t> dut_a(static_cast<size_t>(tc.dst_h) * astr, 0x5Au);
+        std::vector<uint8_t> ref_r(static_cast<size_t>(tc.dst_h) * rstr, 0xA5u);
+        std::vector<uint8_t> dut_r(static_cast<size_t>(tc.dst_h) * rstr, 0xA5u);
+
+        ref_bicubic(
+            pad_a.data(), tc.num_ch > 0 ? pad_rgb.data() : nullptr, pad_stride,
+            10, 20, src_w, src_h,
+            tc.num_ch > 0 ? ref_r.data() : nullptr, ref_a.data(), rstr, astr,
+            10, 20, tc.dst_w, tc.dst_h, tc.dst_rbpp, tc.num_ch,
+            tc.clip_en, tc.cx_min, tc.cx_max, tc.cy_min, tc.cy_max,
+            tc.sx, tc.sy, tc.ox, tc.oy
+        );
+        bicubic_resample_tile_u8(
+            pad_a.data(), tc.num_ch > 0 ? pad_rgb.data() : nullptr, pad_stride,
+            10, 20, src_w, src_h,
+            tc.num_ch > 0 ? dut_r.data() : nullptr, dut_a.data(), rstr, astr,
+            10, 20, tc.dst_w, tc.dst_h, tc.dst_rbpp, tc.num_ch,
+            tc.clip_en, tc.cx_min, tc.cx_max, tc.cy_min, tc.cy_max,
+            tc.sx, tc.sy, tc.ox, tc.oy
+        );
+
+        int diffs = 0;
+        for (size_t i = 0; i < ref_a.size(); ++i) if (ref_a[i] != dut_a[i]) ++diffs;
+        for (size_t i = 0; i < ref_r.size(); ++i) if (ref_r[i] != dut_r[i]) ++diffs;
+        if (diffs != 0) {
+            std::printf("  [FAIL] %-28s diffs=%d\n", tc.name, diffs);
+            ++fails;
+        } else {
+            std::printf("  [PASS] %-28s BIT-EXACT (0 diffs)\n", tc.name);
+        }
+    }
+
+    // Quick 256x256 microbenchmark: AVX2 vs Scalar reference
+    {
+        const int32_t W = 256, H = 256, P = 264;
+        std::vector<uint8_t>  ba(static_cast<size_t>(H + 3) * P + 16, 255);
+        std::vector<uint32_t> br(static_cast<size_t>(H + 3) * P + 16, 0x008040C0u);
+        for (size_t i = 0; i < ba.size(); ++i) br[i] = next_u32();
+        std::vector<uint8_t> oa(W * H), orr(W * H * 3);
+        LARGE_INTEGER freq{}, t0{}, t1{}, t2{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 16; ++i) {
+            ref_bicubic(ba.data(), br.data(), P, 0, 0, W, H, orr.data(), oa.data(), W * 3, W,
+                        0, 0, W, H, 3, 3, false, 0, 0, 0, 0, 1.13, 0.89, 0.37, 0.61);
+        }
+        QueryPerformanceCounter(&t1);
+        for (int i = 0; i < 16; ++i) {
+            bicubic_resample_tile_u8(ba.data(), br.data(), P, 0, 0, W, H, orr.data(), oa.data(), W * 3, W,
+                                     0, 0, W, H, 3, 3, false, 0, 0, 0, 0, 1.13, 0.89, 0.37, 0.61);
+        }
+        QueryPerformanceCounter(&t2);
+        const double ref_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+        const double dut_ms = static_cast<double>(t2.QuadPart - t1.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+        std::printf("  [BENCH] 16x 256x256 opaque 2D: scalar=%.2f ms vs AVX2v2=%.2f ms (%.2fx faster, %.1f Mpx/s)\n",
+                    ref_ms, dut_ms, ref_ms / std::max(0.001, dut_ms), (16.0 * W * H / 1e6) / (dut_ms / 1000.0));
+    }
+
+    // 2. Engine 81b: Zero-Copy Multi-Tile BicubicTileGrid + Multi-Core FastCanvasPool::dispatch_leaf Bit-Exact Parity
+    {
+        FastCanvasPool rpool;
+        rpool.init(8, true);
+
+        const int32_t full_w = 512, full_h = 512;
+        const int32_t t_astr = 256;
+        struct GridCase {
+            const char* name;
+            int32_t rbpp, num_ch;
+            bool clip_en;
+            uint8_t def_a;
+            double sx, sy, ox, oy;
+            int32_t dst_x0, dst_y0, dst_w, dst_h;
+        };
+        const GridCase gcases[] = {
+            {"Grid 2x2 3ch downscale seam",  3, 3, false, 0,   2.13,  1.87,  -3.4,  -2.6,  0,   0, 256, 256},
+            {"Grid 2x2 4ch upscale clip_en", 4, 4, true,  0,   0.43,  0.51, 240.2, 238.7,  0,   0, 256, 256},
+            {"Grid 2x2 3ch sparse def_a=80", 3, 3, false, 80,  1.79,  2.05,  10.3,  12.7,  0,   0, 256, 256},
+            {"Grid 2x2 1D fy=0 3ch",         3, 3, false, 0,   1.57,  1.0,  220.4, 245.0,  0,   0, 128,  64},
+            {"Grid 2x2 1D fx=0 4ch",         4, 4, true,  0,   1.0,   1.41, 245.0, 220.3,  0,   0,  64, 128},
+            {"Grid 2x2 3ch pan scale=1.0",   3, 3, false, 0,   1.0,   1.0,   12.37,  8.63, 0,   0, 256, 256},
+            {"Grid 2x2 3ch flip_x+flip_y",   3, 3, false, 0,  -1.37, -1.19, 420.5, 390.2,  0,   0, 256, 256},
+            {"Grid 2x2 4->3ch BGRX",         4, 3, false, 0,   1.61,  1.47,  40.2,  35.8,  0,   0, 256, 256},
+            {"Grid 2x2 3ch ly=253 tile end", 3, 3, false, 0,   1.0,   1.0,  248.3, 250.7,  0,   0,  16,  16},
+        };
+
+        for (const auto& gc : gcases) {
+            const int32_t t_rstr = 256 * gc.rbpp;
+            const int32_t t_rgboff = 256 * 256;
+            const size_t tile_bytes = static_cast<size_t>(t_rgboff) + static_cast<size_t>(256 * t_rstr);
+            // 4 tiles: (0,0), (1,0)=sparse nullptr!, (0,1), (1,1)
+            std::vector<uint8_t> t00(tile_bytes, 0), t01(tile_bytes, 0), t11(tile_bytes, 0);
+            auto fill_tile = [&](std::vector<uint8_t>& buf, int pat) {
+                for (int y = 0; y < 256; ++y) {
+                    for (int x = 0; x < 256; ++x) {
+                        uint8_t a = 255;
+                        if (pat == 0 && x < 48 && y < 48) a = 0;
+                        else if (pat == 0 && x >= 240) a = ((x ^ y) & 1) ? 255 : 0; // sharp seam ringing!
+                        else if (pat == 1 && y < 16) a = 137;                       // uniform non-255 seam!
+                        else if (x >= 100 && x < 160 && y >= 100 && y < 160) a = 255; // opaque interior
+                        else a = static_cast<uint8_t>(next_u32() & 0xFFu);
+                        buf[static_cast<size_t>(y) * t_astr + static_cast<size_t>(x)] = a;
+                        const uint32_t col = ((x & 7) == 0 && (y & 7) == 0)
+                            ? (((x + y) & 8) ? 0x00000000u : 0xFFFFFFFFu) : next_u32();
+                        uint8_t* rp = buf.data() + t_rgboff + static_cast<size_t>(y) * t_rstr + static_cast<size_t>(x) * gc.rbpp;
+                        for (int c = 0; c < gc.rbpp; ++c) rp[c] = static_cast<uint8_t>((col >> (c * 8)) & 0xFFu);
+                    }
+                }
+            };
+            fill_tile(t00, 0);
+            fill_tile(t01, 1);
+            fill_tile(t11, 2);
+
+            const uint8_t* raw_tiles[4] = { t00.data(), nullptr, t01.data(), t11.data() };
+            BicubicTileGrid grid{};
+            grid.raw_tiles   = raw_tiles;
+            grid.tx0 = 0; grid.ty0 = 0; grid.gw = 2; grid.gh = 2;
+            grid.lock_x0 = 0; grid.lock_y0 = 0; grid.lock_x1 = full_w; grid.lock_y1 = full_h;
+            grid.src_astr    = t_astr;
+            grid.src_rstr    = t_rstr;
+            grid.src_rgb_off = t_rgboff;
+            grid.src_rbpp    = gc.rbpp;
+            grid.def_a       = gc.def_a;
+
+            // Build exact scalar reference using padded full image covering [-3..514]
+            const int32_t vs_x0 = gc.clip_en ? 0 : -2;
+            const int32_t vs_y0 = gc.clip_en ? 0 : -2;
+            const int32_t vs_x1 = gc.clip_en ? full_w : (full_w + 1);
+            const int32_t vs_y1 = gc.clip_en ? full_h : (full_h + 1);
+            const int32_t ps_w = vs_x1 - vs_x0;
+            const int32_t ps_h = vs_y1 - vs_y0;
+            const int32_t ps_str = ps_w + 8;
+            std::vector<uint8_t>  f_pad_a(static_cast<size_t>(ps_h + 3) * ps_str + 16, gc.def_a);
+            std::vector<uint32_t> f_pad_r(static_cast<size_t>(ps_h + 3) * ps_str + 16, 0xFFFFFFFFu);
+            for (int32_t py = 0; py < ps_h + 3; ++py) {
+                for (int32_t px = 0; px < ps_w + 3; ++px) {
+                    uint8_t a = gc.def_a; uint32_t col = 0xFFFFFFFFu;
+                    grid.sample_point(vs_x0 - 1 + px, vs_y0 - 1 + py, true, a, col);
+                    f_pad_a[static_cast<size_t>(py) * ps_str + static_cast<size_t>(px)] = a;
+                    f_pad_r[static_cast<size_t>(py) * ps_str + static_cast<size_t>(px)] = col;
+                }
+            }
+
+            const int32_t d_astr = gc.dst_w + 3;
+            const int32_t d_rstr = gc.dst_w * gc.rbpp + 5;
+            std::vector<uint8_t> ref_a(static_cast<size_t>(gc.dst_h) * d_astr, 0x5Au);
+            std::vector<uint8_t> dut_a(static_cast<size_t>(gc.dst_h) * d_astr, 0x5Au);
+            std::vector<uint8_t> ref_r(static_cast<size_t>(gc.dst_h) * d_rstr, 0xA5u);
+            std::vector<uint8_t> dut_r(static_cast<size_t>(gc.dst_h) * d_rstr, 0xA5u);
+
+            ref_bicubic(
+                f_pad_a.data(), f_pad_r.data(), ps_str,
+                vs_x0, vs_y0, ps_w, ps_h,
+                ref_r.data(), ref_a.data(), d_rstr, d_astr,
+                gc.dst_x0, gc.dst_y0, gc.dst_w, gc.dst_h, gc.rbpp, gc.num_ch,
+                gc.clip_en, 0 - vs_x0, full_w - 1 - vs_x0, 0 - vs_y0, full_h - 1 - vs_y0,
+                gc.sx, gc.sy, gc.ox, gc.oy
+            );
+
+            // Run multi-threaded bicubic_resample_grid_strip_u8 across FastCanvasPool::dispatch_leaf
+            std::vector<int32_t> c_ix(static_cast<size_t>(gc.dst_w));
+            std::vector<uint8_t> c_fx(static_cast<size_t>(gc.dst_w));
+            std::vector<uint8_t> c_in(static_cast<size_t>(gc.dst_w));
+            constexpr double kS32 = 4294967296.0;
+            const int64_t step_x = static_cast<int64_t>(gc.sx * kS32);
+            int64_t cx_fp = static_cast<int64_t>((static_cast<double>(gc.dst_x0) * gc.sx + gc.ox) * kS32);
+            int32_t x_beg = gc.dst_w, x_end = 0;
+            for (int32_t dx = 0; dx < gc.dst_w; ++dx, cx_fp += step_x) {
+                int32_t ix = static_cast<int32_t>(cx_fp >> 32);
+                uint8_t fx = static_cast<uint8_t>(cx_fp >> 24);
+                if (gc.clip_en) {
+                    if (ix < 0) ix = 0, fx = 0;
+                    if (ix >= full_w - 1) ix = full_w - 1, fx = 0;
+                }
+                if (ix < vs_x0 || ix >= vs_x1) { c_ix[dx] = INT32_MIN; c_fx[dx] = 0; c_in[dx] = 0; }
+                else {
+                    c_ix[dx] = ix; c_fx[dx] = fx;
+                    const int32_t lx = ix & 255;
+                    c_in[dx] = ((ix - 1 >= 0) && (ix + 2 < full_w) && (lx >= 1) && (lx <= 253)) ? 1u : 0u;
+                    if (dx < x_beg) x_beg = dx;
+                    if (dx + 1 > x_end) x_end = dx + 1;
+                }
+            }
+
+            struct TCtx {
+                const BicubicTileGrid* g; const int32_t* ix; const uint8_t* fx; const uint8_t* in;
+                int32_t xb, xe; uint8_t* dr; uint8_t* da; int32_t rs, as, dy0, dh, rbpp, nch;
+                bool cl; int32_t w, h, vy0, vy1; double sy, oy; int32_t strips;
+            } tctx{ &grid, c_ix.data(), c_fx.data(), c_in.data(), x_beg, x_end,
+                    dut_r.data(), dut_a.data(), d_rstr, d_astr, gc.dst_y0, gc.dst_h, gc.rbpp, gc.num_ch,
+                    gc.clip_en, full_w, full_h, vs_y0, vs_y1, gc.sy, gc.oy, 8 };
+            rpool.dispatch_leaf(8, [](void* p, int32_t idx) noexcept {
+                auto* c = reinterpret_cast<TCtx*>(p);
+                const int32_t rb = (idx * c->dh) / c->strips;
+                const int32_t re = ((idx + 1) * c->dh) / c->strips;
+                bicubic_resample_grid_strip_u8(
+                    *c->g, c->ix, c->fx, c->in, c->xb, c->xe,
+                    c->dr, c->da, c->rs, c->as, c->dy0, rb, re,
+                    c->rbpp, c->nch, c->cl, 0, 0, c->w - 1, c->h - 1,
+                    c->vy0, c->vy1, c->sy, c->oy
+                );
+            }, &tctx, 8);
+
+            int diffs = 0;
+            for (size_t i = 0; i < ref_a.size(); ++i) if (ref_a[i] != dut_a[i]) ++diffs;
+            for (size_t i = 0; i < ref_r.size(); ++i) if (ref_r[i] != dut_r[i]) ++diffs;
+            if (diffs != 0) {
+                std::printf("  [FAIL] %-30s diffs=%d\n", gc.name, diffs);
+                ++fails;
+            } else {
+                std::printf("  [PASS] %-30s MT BIT-EXACT (0 diffs)\n", gc.name);
+            }
+        }
+        rpool.shutdown(false);
+    }
+
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -14150,6 +14514,7 @@ int main(int argc, char** argv) {
     fails += run_brush_size_lock_tests();
     fails += run_vertical_panel_dock_tests();
     fails += run_backup_and_custom_ui_fix_tests();
+    fails += run_bicubic_resample_bit_exact_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
