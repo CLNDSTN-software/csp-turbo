@@ -83,6 +83,20 @@ struct DxgiCaptureStats {
     bool     mid_shot_saved      = false;
 };
 
+#ifdef CSP_TURBO_SINGLE_DLL
+// Standalone single-DLL releases omit the dev-only automated benchmark command watcher.
+class AutoBenchHarness {
+public:
+    static const wchar_t* cmd_path() noexcept     { return paths::autobench_cmd_path(); }
+    static const wchar_t* res_path() noexcept     { return paths::autobench_res_path(); }
+    static const wchar_t* res_tmp_path() noexcept { return paths::autobench_res_tmp_path(); }
+    static const wchar_t* out_dir() noexcept      { return paths::autobench_out_dir(); }
+    static std::wstring   resolve_bench_clip()    { return {}; }
+    void start(const AutoBenchCallbacks&) noexcept {}
+    void stop() noexcept {}
+    bool is_busy() const noexcept { return false; }
+};
+#else
 class AutoBenchHarness {
 public:
     static const wchar_t* cmd_path() noexcept     { return paths::autobench_cmd_path(); }
@@ -1982,5 +1996,6 @@ private:
     std::atomic<bool>  busy_{false};
     HANDLE             thread_ = nullptr;
 };
+#endif
 
 } // namespace csp_turbo

@@ -340,19 +340,68 @@ if ($jobs.Count -gt 0) {
     Write-Host "=== All .obj files up to date (0 compiles needed) ==="
 }
 
-# 5. Link binaries (only relink when inputs are newer than output!)
-if (-not $ReleaseSingleDll -and (Test-NeedBuild "$bindir\CSP-Turbo-Core.dll" @($pchO2Obj,"$build\kernels_avx2.obj","$build\kernels_phase2_avx2.obj","$build\hook_x64.obj","$build\dllmain.obj",$sfLib) ([datetime]::MinValue))) {
+# 5. Generate & compile standard Windows VS_VERSION_INFO PE resource (.res) for clean PE metadata
+$verParts = $baseVersion.Split('.')
+$vMaj = [int]$verParts[0]; $vMin = [int]$verParts[1]; $vPat = [int]$verParts[2]
+$vBld = if ($ReleaseSingleDll) { 0 } else { [int]$devNum }
+$rcVerStr = if ($ReleaseSingleDll) { $baseVersion } else { "${baseVersion}_dev_${devNum}" }
+$rcOrigName = if ($ReleaseSingleDll) { 'CSP-Turbo.dll' } else { 'CSP-Turbo-Core.dll' }
+$rcName = if ($ReleaseSingleDll) { 'csp_turbo_release' } else { 'csp_turbo_dev' }
+$rcFile = Join-Path $build "$rcName.rc"
+$resFile = Join-Path $build "$rcName.res"
+$rcContent = @"
+#include <winver.h>
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION $vMaj,$vMin,$vPat,$vBld
+ PRODUCTVERSION $vMaj,$vMin,$vPat,$vBld
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x2L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "CLNDSTN-software"
+            VALUE "FileDescription", "CSP-Turbo Performance & Workflow Plugin for Clip Studio Paint"
+            VALUE "FileVersion", "$rcVerStr"
+            VALUE "InternalName", "CSP-Turbo"
+            VALUE "LegalCopyright", "Copyright (c) CLNDSTN-software (MIT License)"
+            VALUE "OriginalFilename", "$rcOrigName"
+            VALUE "ProductName", "CSP-Turbo"
+            VALUE "ProductVersion", "$rcVerStr"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"@
+$writeRc = $Clean -or -not (Test-Path $rcFile) -or ([System.IO.File]::ReadAllText($rcFile) -ne $rcContent)
+if ($writeRc) {
+    [System.IO.File]::WriteAllText($rcFile, $rcContent, (New-Object System.Text.UTF8Encoding($false)))
+}
+if ($Clean -or $writeRc -or -not (Test-Path $resFile)) {
+    & rc.exe /nologo /fo "$resFile" "$rcFile"
+    if ($LASTEXITCODE -ne 0) { throw "rc.exe VERSIONINFO compilation failed" }
+}
+
+# 6. Link binaries (only relink when inputs are newer than output!)
+if (-not $ReleaseSingleDll -and (Test-NeedBuild "$bindir\CSP-Turbo-Core.dll" @($pchO2Obj,"$build\kernels_avx2.obj","$build\kernels_phase2_avx2.obj","$build\hook_x64.obj","$build\dllmain.obj",$sfLib,$resFile) ([datetime]::MinValue))) {
     Write-Host "=== Linking CSP-Turbo-Core.dll ==="
-    & link /nologo /DLL "/OUT:$bindir\CSP-Turbo-Core.dll" "/IMPLIB:$build\CSP-Turbo-Core.lib" "/MAP:$build\CSP-Turbo-Core.map" `
-        $pchO2Obj "$build\kernels_avx2.obj" "$build\kernels_phase2_avx2.obj" "$build\hook_x64.obj" "$build\dllmain.obj" $sfLib `
+    & link /nologo /DLL /RELEASE "/OUT:$bindir\CSP-Turbo-Core.dll" "/IMPLIB:$build\CSP-Turbo-Core.lib" "/MAP:$build\CSP-Turbo-Core.map" `
+        $pchO2Obj "$build\kernels_avx2.obj" "$build\kernels_phase2_avx2.obj" "$build\hook_x64.obj" "$build\dllmain.obj" $sfLib "$resFile" `
         bcrypt.lib winmm.lib user32.lib gdi32.lib shell32.lib Synchronization.lib
     if ($LASTEXITCODE -ne 0) { throw "CSP-Turbo-Core.dll link failed" }
 }
 
-if ($ReleaseSingleDll -and (Test-NeedBuild "$bindir\CSP-Turbo.dll" @($pchRelObj,"$build\kernels_avx2.obj","$build\kernels_phase2_avx2.obj","$build\hook_x64.obj","$build\dllmain_release.obj",$sfLib) ([datetime]::MinValue))) {
+if ($ReleaseSingleDll -and (Test-NeedBuild "$bindir\CSP-Turbo.dll" @($pchRelObj,"$build\kernels_avx2.obj","$build\kernels_phase2_avx2.obj","$build\hook_x64.obj","$build\dllmain_release.obj",$sfLib,$resFile) ([datetime]::MinValue))) {
     Write-Host "=== Linking CSP-Turbo.dll (Standalone 1-File End-User Release) ==="
-    & link /nologo /DLL "/OUT:$bindir\CSP-Turbo.dll" "/IMPLIB:$build\CSP-Turbo-Release.lib" "/MAP:$build\CSP-Turbo-Release.map" `
-        $pchRelObj "$build\kernels_avx2.obj" "$build\kernels_phase2_avx2.obj" "$build\hook_x64.obj" "$build\dllmain_release.obj" $sfLib `
+    & link /nologo /DLL /RELEASE /DEBUG:NONE "/OUT:$bindir\CSP-Turbo.dll" "/IMPLIB:$build\CSP-Turbo-Release.lib" "/MAP:$build\CSP-Turbo-Release.map" `
+        $pchRelObj "$build\kernels_avx2.obj" "$build\kernels_phase2_avx2.obj" "$build\hook_x64.obj" "$build\dllmain_release.obj" $sfLib "$resFile" `
         bcrypt.lib winmm.lib user32.lib gdi32.lib shell32.lib Synchronization.lib
     if ($LASTEXITCODE -ne 0) { throw "CSP-Turbo.dll (ReleaseSingleDll) link failed" }
 }
