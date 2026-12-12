@@ -278,7 +278,17 @@ inline constexpr uint32_t kMainShellMask         = 0x01F0u; // Shell-root flags 
 inline constexpr uint32_t kKeepAliveWhenEmpty    = 0x0800u;
 inline constexpr uint32_t kNestedHorizontalSplit =
     kResizableDividers | kAcceptsBoothDrops | kAutoHideWhenAllHidden; // 0x000B
+inline constexpr uint32_t kNestedSplit           = kNestedHorizontalSplit; // Used for both H and V nested splits
+inline constexpr uint32_t kBottomHostRequiredMask =
+    kResizableDividers | kAcceptsBoothDrops; // 0x0003: present on CenterVertShell (0x1A3), absent on OuterVertShell (0x109) & CommandBar/Floating (0x8)
 } // namespace dock_flags
+
+// Native PWBooth flag bits (+0x2A8, verified live in CSP 5.2.1.0)
+namespace booth_flags {
+inline constexpr uint32_t kDockedSideMask     = 0x0003u; // Side palette docked booth (0x03)
+inline constexpr uint32_t kDockedBottomBit    = 0x0004u; // Bottom/center docked booth (0x07, e.g. Timeline)
+inline constexpr uint32_t kFixedOrFloatingBit = 0x0040u; // Floating window (0xC0) & Command Bar (0x140)
+} // namespace booth_flags
 
 // Native SDockDropViewResult::marker_type values
 enum class DropMarkerType : int32_t {
@@ -360,27 +370,32 @@ static_assert(offsetof(SDockDropViewResult, marker_rect) == 0x34, "marker_rect o
 static_assert(offsetof(SDockDropViewResult, drop_action_kind) == 0x4C, "drop_action_kind offset");
 
 // Safety caps
-inline constexpr uint32_t kMaxDockSlotsValid     = 64u;
-inline constexpr uint32_t kMaxBoothTabsValid     = 64u;
-inline constexpr uint32_t kMaxSplitPanesPerRow   = 4u;
-inline constexpr uint32_t kDefaultMinPaneWidthPx = 120u;
-inline constexpr uint32_t kMinAllowedMinWidthPx  = 64u;
-inline constexpr uint32_t kMaxAllowedMinWidthPx  = 400u;
+inline constexpr uint32_t kMaxDockSlotsValid      = 64u;
+inline constexpr uint32_t kMaxBoothTabsValid      = 64u;
+inline constexpr uint32_t kMaxSplitPanesPerRow    = 8u;
+inline constexpr uint32_t kMaxNestingDepth        = 6u;
+inline constexpr uint32_t kDefaultMinPaneWidthPx  = 120u;
+inline constexpr uint32_t kMinAllowedMinWidthPx   = 64u;
+inline constexpr uint32_t kMaxAllowedMinWidthPx   = 400u;
+inline constexpr uint32_t kDefaultMinPaneHeightPx = 80u;
+inline constexpr uint32_t kMinAllowedMinHeightPx  = 48u;
+inline constexpr uint32_t kMaxAllowedMinHeightPx  = 360u;
 
 // ============================================================================
 // 2. Native CSP Theme Metrics & Visual Styling
 // ============================================================================
 struct VerticalDockThemeMetrics {
-    COLORREF drop_bar_fill    = RGB(0xE0, 0x3A, 0x3A); // Matches CSP native red dock bar
-    COLORREF drop_bar_border  = RGB(0xFF, 0x62, 0x62);
-    COLORREF divider_fill     = RGB(0x36, 0x36, 0x36); // Matches CSP palette dock separator
-    COLORREF divider_border   = RGB(0x64, 0x64, 0x64);
-    COLORREF divider_hover    = RGB(0x5E, 0x76, 0xA0); // CSP accent hover cue
-    COLORREF divider_active   = RGB(0x6E, 0x87, 0xB4);
-    int32_t  divider_px       = 4;                     // DPI-scaled vertical splitter thickness
-    int32_t  marker_half_px   = 8;                     // DPI-scaled red drop bar half-thickness (16px bar @ 100%)
-    bool     is_dark          = true;
-    LPCTSTR  resize_cursor_id = IDC_SIZEWE;
+    COLORREF drop_bar_fill      = RGB(0xE0, 0x3A, 0x3A); // Matches CSP native red dock bar
+    COLORREF drop_bar_border    = RGB(0xFF, 0x62, 0x62);
+    COLORREF divider_fill       = RGB(0x36, 0x36, 0x36); // Matches CSP palette dock separator
+    COLORREF divider_border     = RGB(0x64, 0x64, 0x64);
+    COLORREF divider_hover      = RGB(0x5E, 0x76, 0xA0); // CSP accent hover cue
+    COLORREF divider_active     = RGB(0x6E, 0x87, 0xB4);
+    int32_t  divider_px         = 4;                     // DPI-scaled splitter thickness
+    int32_t  marker_half_px     = 8;                     // DPI-scaled red drop bar half-thickness (16px bar @ 100%)
+    bool     is_dark            = true;
+    LPCTSTR  resize_cursor_id   = IDC_SIZEWE;
+    LPCTSTR  resize_cursor_v_id = IDC_SIZENS;
 };
 
 inline int32_t scale_px_dpi(int32_t base_px, float dpi_scale) noexcept {
@@ -391,16 +406,17 @@ inline int32_t scale_px_dpi(int32_t base_px, float dpi_scale) noexcept {
 
 inline VerticalDockThemeMetrics build_theme_metrics(const CspThemePalette& pal, float dpi_scale = 1.0f) noexcept {
     VerticalDockThemeMetrics m{};
-    m.is_dark          = pal.is_dark;
-    m.drop_bar_fill    = pal.is_dark ? RGB(0xE0, 0x3A, 0x3A) : RGB(0xD8, 0x2C, 0x2C);
-    m.drop_bar_border  = pal.is_dark ? RGB(0xFF, 0x66, 0x66) : RGB(0xB8, 0x1E, 0x1E);
-    m.divider_fill     = pal.header_bg;
-    m.divider_border   = pal.group_border;
-    m.divider_hover    = pal.accent;
-    m.divider_active   = pal.accent_hover;
-    m.divider_px       = scale_px_dpi(4, dpi_scale);
-    m.marker_half_px   = scale_px_dpi(8, dpi_scale);
-    m.resize_cursor_id = IDC_SIZEWE;
+    m.is_dark            = pal.is_dark;
+    m.drop_bar_fill      = pal.is_dark ? RGB(0xE0, 0x3A, 0x3A) : RGB(0xD8, 0x2C, 0x2C);
+    m.drop_bar_border    = pal.is_dark ? RGB(0xFF, 0x66, 0x66) : RGB(0xB8, 0x1E, 0x1E);
+    m.divider_fill       = pal.header_bg;
+    m.divider_border     = pal.group_border;
+    m.divider_hover      = pal.accent;
+    m.divider_active     = pal.accent_hover;
+    m.divider_px         = scale_px_dpi(4, dpi_scale);
+    m.marker_half_px     = scale_px_dpi(8, dpi_scale);
+    m.resize_cursor_id   = IDC_SIZEWE;
+    m.resize_cursor_v_id = IDC_SIZENS;
     return m;
 }
 
@@ -422,25 +438,53 @@ enum class SplitSide : uint8_t {
     Right = 1
 };
 
+enum class SplitEdge : uint8_t {
+    Left   = 0,
+    Right  = 1,
+    Top    = 2,
+    Bottom = 3
+};
+
+inline constexpr DockOrient split_edge_orient(SplitEdge e) noexcept {
+    return (e == SplitEdge::Top || e == SplitEdge::Bottom)
+        ? DockOrient::Vertical
+        : DockOrient::Horizontal;
+}
+
+inline constexpr bool split_edge_is_before(SplitEdge e) noexcept {
+    return (e == SplitEdge::Left || e == SplitEdge::Top);
+}
+
+inline constexpr SplitEdge split_edge_from_side(SplitSide s) noexcept {
+    return (s == SplitSide::Left) ? SplitEdge::Left : SplitEdge::Right;
+}
+
 struct DropZoneConfig {
-    float    side_edge_ratio       = 0.24f; // Inner left/right trigger fraction of panel width
-    int32_t  side_edge_min_px      = 20;    // Base @ 100% DPI
-    int32_t  side_edge_max_px      = 68;    // Base @ 100% DPI
-    float    vert_edge_ratio       = 0.14f; // Top/bottom band preserved for vertical stacking
-    int32_t  vert_edge_min_px      = 14;    // Base @ 100% DPI
-    int32_t  vert_edge_max_px      = 36;    // Base @ 100% DPI
-    int32_t  min_pane_width_px     = static_cast<int32_t>(kDefaultMinPaneWidthPx); // Base @ 100% DPI
-    int32_t  divider_px            = 4;     // Base @ 100% DPI
-    int32_t  marker_half_thick_px  = 8;     // Base @ 100% DPI (matches 0x1E7E010)
-    uint32_t max_panes_per_row     = kMaxSplitPanesPerRow;
+    float    side_edge_ratio          = 0.24f; // Inner left/right trigger fraction of panel width
+    int32_t  side_edge_min_px         = 20;    // Base @ 100% DPI
+    int32_t  side_edge_max_px         = 120;   // Base @ 100% DPI (generous for wide bottom panels like Timeline)
+    float    vert_edge_ratio          = 0.14f; // Top/bottom band for vertical stacking / sub-splitting
+    int32_t  vert_edge_min_px         = 14;    // Base @ 100% DPI
+    int32_t  vert_edge_max_px         = 44;    // Base @ 100% DPI
+    int32_t  min_pane_width_px        = static_cast<int32_t>(kDefaultMinPaneWidthPx);  // Base @ 100% DPI
+    int32_t  divider_px               = 4;     // Base @ 100% DPI
+    int32_t  marker_half_thick_px     = 8;     // Base @ 100% DPI (matches 0x1E7E010)
+    uint32_t max_panes_per_row        = kMaxSplitPanesPerRow;
+    int32_t  min_pane_height_px       = static_cast<int32_t>(kDefaultMinPaneHeightPx); // Base @ 100% DPI
+    bool     allow_vertical_sub_split = false; // Gate Top/Bottom sub-splits inside an already-split horizontal row
+    uint32_t existing_panes_in_col    = 1u;    // Existing vertical panes in enclosing vertical sub-split (if any)
+    int32_t  outer_side_rim_px        = 0;     // Outer left/right rim reserved for parent horizontal dock when nested
+    int32_t  outer_vert_rim_px        = 0;     // Outer top/bottom rim reserved for parent vertical dock when nested
 };
 
 struct DropZoneHit {
-    DropZoneKind   zone        = DropZoneKind::None;
-    DropMarkerType marker_type = DropMarkerType::None;
+    DropZoneKind   zone                  = DropZoneKind::None;
+    DropMarkerType marker_type           = DropMarkerType::None;
     RectI          marker_rect{};  // In same coordinate space as target_rect
-    bool           blocked_by_min_width = false;
-    bool           blocked_by_max_panes = false;
+    bool           blocked_by_min_width  = false;
+    bool           blocked_by_max_panes  = false;
+    bool           blocked_by_min_height = false;
+    bool           passthrough_to_parent = false; // Outer perpendicular rim reserved for enclosing dock
 };
 
 // Computes CSP's exact native vertical/horizontal drop bar rect (mirrors PWDock @ 0x1C6F1D0)
@@ -519,7 +563,7 @@ inline DropZoneHit hit_test_panel_drop_zone(
         ? override_marker_half_px
         : scale_px_dpi(cfg.marker_half_thick_px, dpi_scale);
 
-    // 2. Preserve top/bottom stacking bands so vertical column docking remains effortless.
+    // 2. Top/bottom stacking & nested vertical sub-split bands.
     const int32_t v_min = scale_px_dpi(cfg.vert_edge_min_px, dpi_scale);
     const int32_t v_max = scale_px_dpi(cfg.vert_edge_max_px, dpi_scale);
     int32_t v_band = std::clamp(
@@ -528,21 +572,56 @@ inline DropZoneHit hit_test_panel_drop_zone(
     // Never let top+bottom bands swallow more than 40% of a very short panel.
     v_band = std::min(v_band, std::max<int32_t>(0, h / 5));
 
-    const int32_t body_top = (!tab_bar_rect.empty() && tab_bar_rect.top <= target_rect.top + 4 &&
-                              tab_bar_rect.bottom > target_rect.top && tab_bar_rect.bottom < target_rect.bottom)
-        ? tab_bar_rect.bottom
-        : target_rect.top;
+    const bool has_top_tab_bar = (!tab_bar_rect.empty() && tab_bar_rect.top <= target_rect.top + 4 &&
+                                  tab_bar_rect.bottom > target_rect.top && tab_bar_rect.bottom < target_rect.bottom);
+    const int32_t body_top = has_top_tab_bar ? tab_bar_rect.bottom : target_rect.top;
+    const int32_t outer_v_rim = (cfg.outer_vert_rim_px > 0)
+        ? std::min<int32_t>(cfg.outer_vert_rim_px, std::max<int32_t>(0, v_band / 2))
+        : 0;
 
-    if (cursor_y < body_top + v_band) {
-        hit.zone        = DropZoneKind::TopEdge;
-        hit.marker_type = DropMarkerType::HorizontalBar;
-        hit.marker_rect = compute_native_marker_rect(target_rect, DropMarkerType::HorizontalBar, half_thick);
-        return hit;
+    // When nested inside a horizontal row, preserve the very bottom outer rim (and top rim
+    // if no tab bar sits above it) so the enclosing vertical column can still accept full-width drops.
+    if (outer_v_rim > 0) {
+        if ((!has_top_tab_bar && cursor_y < target_rect.top + outer_v_rim) ||
+            (cursor_y >= target_rect.bottom - outer_v_rim)) {
+            hit.zone                  = DropZoneKind::None;
+            hit.marker_type           = DropMarkerType::None;
+            hit.passthrough_to_parent = true;
+            return hit;
+        }
     }
-    if (cursor_y >= target_rect.bottom - v_band) {
-        hit.zone        = DropZoneKind::BottomEdge;
-        hit.marker_type = DropMarkerType::BottomHorizBar;
-        hit.marker_rect = compute_native_marker_rect(target_rect, DropMarkerType::BottomHorizBar, half_thick);
+
+    const int32_t top_inner_start = has_top_tab_bar ? body_top : (target_rect.top + outer_v_rim);
+    const int32_t bot_inner_end   = target_rect.bottom - outer_v_rim;
+    const bool    in_top_edge     = (cursor_y <  top_inner_start + v_band);
+    const bool    in_bot_edge     = (cursor_y >= bot_inner_end   - v_band);
+
+    if (in_top_edge || in_bot_edge) {
+        if (cfg.allow_vertical_sub_split) {
+            const uint32_t col_panes_now = std::max<uint32_t>(1u, cfg.existing_panes_in_col);
+            if (col_panes_now >= cfg.max_panes_per_row) {
+                hit.zone                 = DropZoneKind::CenterTab;
+                hit.marker_type          = DropMarkerType::CenterOutline;
+                hit.marker_rect          = target_rect;
+                hit.blocked_by_max_panes = true;
+                return hit;
+            }
+            const int32_t min_h  = scale_px_dpi(cfg.min_pane_height_px, dpi_scale);
+            const int32_t div_px = scale_px_dpi(cfg.divider_px, dpi_scale);
+            const int32_t req_h  = allow_container_expand
+                ? scale_px_dpi(static_cast<int32_t>(kMinAllowedMinHeightPx), dpi_scale)
+                : (min_h * 2 + div_px);
+            if (h < req_h) {
+                hit.zone                  = DropZoneKind::CenterTab;
+                hit.marker_type           = DropMarkerType::CenterOutline;
+                hit.marker_rect           = target_rect;
+                hit.blocked_by_min_height = true;
+                return hit;
+            }
+        }
+        hit.zone        = in_top_edge ? DropZoneKind::TopEdge : DropZoneKind::BottomEdge;
+        hit.marker_type = in_top_edge ? DropMarkerType::HorizontalBar : DropMarkerType::BottomHorizBar;
+        hit.marker_rect = compute_native_marker_rect(target_rect, hit.marker_type, half_thick);
         return hit;
     }
 
@@ -555,8 +634,19 @@ inline DropZoneHit hit_test_panel_drop_zone(
     // Keep at least 34% center strip for easy tab-merge drops.
     side_w = std::min(side_w, std::max<int32_t>(1, (w * 33) / 100));
 
-    const bool in_left  = (cursor_x <  target_rect.left  + side_w);
-    const bool in_right = (cursor_x >= target_rect.right - side_w);
+    const int32_t outer_s_rim = (cfg.outer_side_rim_px > 0)
+        ? std::min<int32_t>(cfg.outer_side_rim_px, std::max<int32_t>(0, side_w / 3))
+        : 0;
+    if (outer_s_rim > 0 &&
+        (cursor_x < target_rect.left + outer_s_rim || cursor_x >= target_rect.right - outer_s_rim)) {
+        hit.zone                  = DropZoneKind::None;
+        hit.marker_type           = DropMarkerType::None;
+        hit.passthrough_to_parent = true;
+        return hit;
+    }
+
+    const bool in_left  = (cursor_x <  target_rect.left  + outer_s_rim + side_w);
+    const bool in_right = (cursor_x >= target_rect.right - outer_s_rim - side_w);
 
     if (in_left || in_right) {
         const uint32_t panes_now = std::max<uint32_t>(1u, existing_panes_in_row);
@@ -571,10 +661,11 @@ inline DropZoneHit hit_test_panel_drop_zone(
         const int32_t min_pane = scale_px_dpi(cfg.min_pane_width_px, dpi_scale);
         const int32_t div_px   = scale_px_dpi(cfg.divider_px, dpi_scale);
         // Fixed-width container requires space for both panes + divider; expandable CSP
-        // dock column requires at least one readable pane width to avoid accidental splits
-        // on collapsed icon strips (<= 48px wide).
+        // dock column requires only the 64px hard readability floor so already-divided
+        // panes (e.g. 118px halves of a 236px column when min_pane=120px) can be divided
+        // further while still rejecting collapsed icon strips (<= 48px wide).
         const int32_t req_w = allow_container_expand
-            ? std::max<int32_t>(min_pane, scale_px_dpi(96, dpi_scale))
+            ? scale_px_dpi(static_cast<int32_t>(kMinAllowedMinWidthPx), dpi_scale)
             : (min_pane * 2 + div_px);
 
         if (w < req_w) {
@@ -641,16 +732,18 @@ inline void normalize_pane_ratios(std::vector<SplitPaneSpec>& panes) noexcept {
     }
 }
 
-// Computes exact side-by-side pane rects and vertical divider rects with strict
-// min/max clamping so no visible pane collapses to 0 px or clips unreadable controls.
-inline SplitLayoutResult compute_horizontal_split_layout(
+// Computes exact pane rects and divider rects along either Horizontal (left-to-right)
+// or Vertical (top-to-bottom) axis with strict min/max clamping so no visible pane
+// collapses to 0 px or clips unreadable controls.
+inline SplitLayoutResult compute_split_layout(
     const RectI& container_rect,
     const std::vector<SplitPaneSpec>& panes,
+    DockOrient orient,
     int32_t divider_px
 ) {
     SplitLayoutResult out{};
     out.pane_rects.resize(panes.size());
-    const int32_t div_w = std::max<int32_t>(0, divider_px);
+    const int32_t div_sz = std::max<int32_t>(0, divider_px);
 
     for (size_t i = 0; i < panes.size(); ++i) {
         if (panes[i].visible) {
@@ -664,8 +757,10 @@ inline SplitLayoutResult compute_horizontal_split_layout(
         return out;
     }
 
-    const int32_t total_div_w = static_cast<int32_t>(n > 1 ? (n - 1) : 0) * div_w;
-    const int32_t avail_w     = std::max<int32_t>(0, container_rect.width() - total_div_w);
+    const bool is_horiz = (orient == DockOrient::Horizontal);
+    const int32_t total_extent = is_horiz ? container_rect.width() : container_rect.height();
+    const int32_t total_div_sz = static_cast<int32_t>(n > 1 ? (n - 1) : 0) * div_sz;
+    const int32_t avail_sz     = std::max<int32_t>(0, total_extent - total_div_sz);
 
     std::vector<int32_t> mins(n, 0);
     std::vector<int32_t> maxs(n, 10000);
@@ -681,32 +776,32 @@ inline SplitLayoutResult compute_horizontal_split_layout(
         sum_min   += mins[k];
         sum_w     += weights[k];
     }
-    out.total_min_w = static_cast<int32_t>(std::min<int64_t>(sum_min + total_div_w, INT32_MAX));
+    out.total_min_w = static_cast<int32_t>(std::min<int64_t>(sum_min + total_div_sz, INT32_MAX));
 
-    std::vector<int32_t> widths(n, 0);
+    std::vector<int32_t> sizes(n, 0);
 
-    if (avail_w <= 0) {
-        // Degenerate container: all widths 0
-    } else if (sum_min >= avail_w) {
-        // Container narrower than combined minimums: scale minimums proportionally
+    if (avail_sz <= 0) {
+        // Degenerate container: all sizes 0
+    } else if (sum_min >= avail_sz) {
+        // Container smaller than combined minimums: scale minimums proportionally
         // while keeping every visible pane >= 1 px when possible.
         int32_t used = 0;
         for (size_t k = 0; k < n; ++k) {
             if (k + 1 == n) {
-                widths[k] = std::max<int32_t>(0, avail_w - used);
+                sizes[k] = std::max<int32_t>(0, avail_sz - used);
             } else {
                 const double frac = static_cast<double>(mins[k]) / static_cast<double>(sum_min);
-                int32_t w = static_cast<int32_t>(std::floor(frac * static_cast<double>(avail_w)));
-                if (w < 1 && avail_w - used >= static_cast<int32_t>(n - k)) w = 1;
-                widths[k] = w;
-                used += w;
+                int32_t s = static_cast<int32_t>(std::floor(frac * static_cast<double>(avail_sz)));
+                if (s < 1 && avail_sz - used >= static_cast<int32_t>(n - k)) s = 1;
+                sizes[k] = s;
+                used += s;
             }
         }
     } else {
         // Iterative water-filling clamped to [mins[k], maxs[k]]
         std::vector<bool> fixed(n, false);
-        std::vector<double> fwidths(n, 0.0);
-        int32_t remaining = avail_w;
+        std::vector<double> fsizes(n, 0.0);
+        int32_t remaining = avail_sz;
 
         for (size_t iter = 0; iter < n + 1; ++iter) {
             double rem_weight = 0.0;
@@ -727,17 +822,17 @@ inline SplitLayoutResult compute_horizontal_split_layout(
                     : (1.0 / static_cast<double>(free_count));
                 const double target = static_cast<double>(remaining) * share;
                 if (target < static_cast<double>(mins[k])) {
-                    fwidths[k] = static_cast<double>(mins[k]);
-                    fixed[k]   = true;
+                    fsizes[k] = static_cast<double>(mins[k]);
+                    fixed[k]  = true;
                     remaining -= mins[k];
                     any_clamped = true;
                 } else if (target > static_cast<double>(maxs[k])) {
-                    fwidths[k] = static_cast<double>(maxs[k]);
-                    fixed[k]   = true;
+                    fsizes[k] = static_cast<double>(maxs[k]);
+                    fixed[k]  = true;
                     remaining -= maxs[k];
                     any_clamped = true;
                 } else {
-                    fwidths[k] = target;
+                    fsizes[k] = target;
                 }
             }
             if (!any_clamped) break;
@@ -745,40 +840,109 @@ inline SplitLayoutResult compute_horizontal_split_layout(
 
         int32_t assigned = 0;
         for (size_t k = 0; k < n; ++k) {
-            widths[k] = std::clamp(static_cast<int32_t>(std::lround(fwidths[k])), mins[k], maxs[k]);
-            assigned += widths[k];
+            sizes[k] = std::clamp(static_cast<int32_t>(std::lround(fsizes[k])), mins[k], maxs[k]);
+            assigned += sizes[k];
         }
 
         // Distribute rounding residual (+/- 1..N px) to non-saturated panes
-        int32_t diff = avail_w - assigned;
+        int32_t diff = avail_sz - assigned;
         for (int32_t step = 0; diff != 0 && step < static_cast<int32_t>(n) * 4; ++step) {
             const size_t k = static_cast<size_t>(step) % n;
-            if (diff > 0 && widths[k] < maxs[k]) {
-                ++widths[k];
+            if (diff > 0 && sizes[k] < maxs[k]) {
+                ++sizes[k];
                 --diff;
-            } else if (diff < 0 && widths[k] > mins[k]) {
-                --widths[k];
+            } else if (diff < 0 && sizes[k] > mins[k]) {
+                --sizes[k];
                 ++diff;
             }
         }
     }
 
-    int32_t x = container_rect.left;
+    int32_t pos = is_horiz ? container_rect.left : container_rect.top;
     for (size_t k = 0; k < n; ++k) {
         const size_t idx = out.visible_indices[k];
-        out.pane_rects[idx] = { x, container_rect.top, x + widths[k], container_rect.bottom };
-        x += widths[k];
-        if (k + 1 < n) {
-            out.divider_rects.push_back({ x, container_rect.top, x + div_w, container_rect.bottom });
-            x += div_w;
+        if (is_horiz) {
+            out.pane_rects[idx] = { pos, container_rect.top, pos + sizes[k], container_rect.bottom };
+            pos += sizes[k];
+            if (k + 1 < n) {
+                out.divider_rects.push_back({ pos, container_rect.top, pos + div_sz, container_rect.bottom });
+                pos += div_sz;
+            }
+        } else {
+            out.pane_rects[idx] = { container_rect.left, pos, container_rect.right, pos + sizes[k] };
+            pos += sizes[k];
+            if (k + 1 < n) {
+                out.divider_rects.push_back({ container_rect.left, pos, container_rect.right, pos + div_sz });
+                pos += div_sz;
+            }
         }
     }
     return out;
 }
 
-// Applies a user horizontal divider drag by delta_x pixels between visible pane
-// divider_idx and divider_idx + 1, strictly clamping against both panes' min/max
-// widths and updating normalized ratios in-place. Returns actual applied delta_x.
+inline SplitLayoutResult compute_horizontal_split_layout(
+    const RectI& container_rect,
+    const std::vector<SplitPaneSpec>& panes,
+    int32_t divider_px
+) {
+    return compute_split_layout(container_rect, panes, DockOrient::Horizontal, divider_px);
+}
+
+// Applies a user divider drag by delta_px along orient (Horizontal X or Vertical Y)
+// between visible pane divider_idx and divider_idx + 1, clamping strictly against both
+// panes' min/max extents and updating normalized ratios in-place. Returns actual delta_px.
+inline int32_t apply_split_divider_drag(
+    std::vector<SplitPaneSpec>& panes,
+    size_t divider_idx,
+    int32_t delta_px,
+    int32_t container_extent,
+    DockOrient orient,
+    int32_t divider_px
+) {
+    const bool is_horiz = (orient == DockOrient::Horizontal);
+    const RectI box = is_horiz
+        ? RectI{ 0, 0, container_extent, 100 }
+        : RectI{ 0, 0, 100, container_extent };
+    const SplitLayoutResult cur = compute_split_layout(box, panes, orient, divider_px);
+    if (cur.visible_indices.size() < 2 || divider_idx + 1 >= cur.visible_indices.size()) {
+        return 0;
+    }
+
+    const size_t first_idx  = cur.visible_indices[divider_idx];
+    const size_t second_idx = cur.visible_indices[divider_idx + 1];
+    const int32_t first_sz  = is_horiz ? cur.pane_rects[first_idx].width()  : cur.pane_rects[first_idx].height();
+    const int32_t second_sz = is_horiz ? cur.pane_rects[second_idx].width() : cur.pane_rects[second_idx].height();
+    const int32_t pair_sum  = first_sz + second_sz;
+
+    const int32_t f_min = std::max<int32_t>(1, panes[first_idx].min_w);
+    const int32_t f_max = std::max<int32_t>(f_min, panes[first_idx].max_w);
+    const int32_t s_min = std::max<int32_t>(1, panes[second_idx].min_w);
+    const int32_t s_max = std::max<int32_t>(s_min, panes[second_idx].max_w);
+
+    const int32_t min_allowed_f = std::max<int32_t>(f_min, pair_sum - s_max);
+    const int32_t max_allowed_f = std::min<int32_t>(f_max, pair_sum - s_min);
+    if (min_allowed_f > max_allowed_f) {
+        return 0;
+    }
+
+    const int32_t new_first_sz  = std::clamp(first_sz + delta_px, min_allowed_f, max_allowed_f);
+    const int32_t new_second_sz = pair_sum - new_first_sz;
+    const int32_t actual_delta  = new_first_sz - first_sz;
+
+    const int32_t total_div_sz = static_cast<int32_t>(cur.visible_indices.size() - 1) * std::max<int32_t>(0, divider_px);
+    const int32_t avail_sz     = std::max<int32_t>(1, container_extent - total_div_sz);
+
+    for (size_t k = 0; k < cur.visible_indices.size(); ++k) {
+        const size_t idx = cur.visible_indices[k];
+        int32_t sz = is_horiz ? cur.pane_rects[idx].width() : cur.pane_rects[idx].height();
+        if (idx == first_idx)       sz = new_first_sz;
+        else if (idx == second_idx) sz = new_second_sz;
+        panes[idx].ratio = static_cast<float>(static_cast<double>(std::max<int32_t>(1, sz)) / static_cast<double>(avail_sz));
+    }
+    normalize_pane_ratios(panes);
+    return actual_delta;
+}
+
 inline int32_t apply_divider_drag(
     std::vector<SplitPaneSpec>& panes,
     size_t divider_idx,
@@ -786,46 +950,7 @@ inline int32_t apply_divider_drag(
     int32_t container_width,
     int32_t divider_px
 ) {
-    const RectI box{ 0, 0, container_width, 100 };
-    const SplitLayoutResult cur = compute_horizontal_split_layout(box, panes, divider_px);
-    if (cur.visible_indices.size() < 2 || divider_idx + 1 >= cur.visible_indices.size()) {
-        return 0;
-    }
-
-    const size_t left_idx  = cur.visible_indices[divider_idx];
-    const size_t right_idx = cur.visible_indices[divider_idx + 1];
-    const int32_t left_w   = cur.pane_rects[left_idx].width();
-    const int32_t right_w  = cur.pane_rects[right_idx].width();
-    const int32_t pair_sum = left_w + right_w;
-
-    const int32_t l_min = std::max<int32_t>(1, panes[left_idx].min_w);
-    const int32_t l_max = std::max<int32_t>(l_min, panes[left_idx].max_w);
-    const int32_t r_min = std::max<int32_t>(1, panes[right_idx].min_w);
-    const int32_t r_max = std::max<int32_t>(r_min, panes[right_idx].max_w);
-
-    // Clamp desired new_left_w against BOTH left bounds and right bounds.
-    const int32_t min_allowed_left = std::max<int32_t>(l_min, pair_sum - r_max);
-    const int32_t max_allowed_left = std::min<int32_t>(l_max, pair_sum - r_min);
-    if (min_allowed_left > max_allowed_left) {
-        return 0;
-    }
-
-    const int32_t new_left_w  = std::clamp(left_w + delta_x, min_allowed_left, max_allowed_left);
-    const int32_t new_right_w = pair_sum - new_left_w;
-    const int32_t actual_dx   = new_left_w - left_w;
-
-    const int32_t total_div_w = static_cast<int32_t>(cur.visible_indices.size() - 1) * std::max<int32_t>(0, divider_px);
-    const int32_t avail_w     = std::max<int32_t>(1, container_width - total_div_w);
-
-    for (size_t k = 0; k < cur.visible_indices.size(); ++k) {
-        const size_t idx = cur.visible_indices[k];
-        int32_t w = cur.pane_rects[idx].width();
-        if (idx == left_idx)       w = new_left_w;
-        else if (idx == right_idx) w = new_right_w;
-        panes[idx].ratio = static_cast<float>(static_cast<double>(std::max<int32_t>(1, w)) / static_cast<double>(avail_w));
-    }
-    normalize_pane_ratios(panes);
-    return actual_dx;
+    return apply_split_divider_drag(panes, divider_idx, delta_x, container_width, DockOrient::Horizontal, divider_px);
 }
 
 // ============================================================================
@@ -868,17 +993,32 @@ inline int32_t compute_effective_drag_min_width(
     return std::min<int32_t>(cfg_min, max_min_for_slack);
 }
 
+inline int32_t compute_effective_drag_min_extent(
+    int32_t pair_extent,
+    int32_t configured_min,
+    DockOrient orient
+) noexcept {
+    const int32_t hard_floor = (orient == DockOrient::Vertical)
+        ? static_cast<int32_t>(kMinAllowedMinHeightPx)
+        : static_cast<int32_t>(kMinAllowedMinWidthPx);
+    return compute_effective_drag_min_width(pair_extent, configured_min, hard_floor);
+}
+
 struct VerticalDividerHit {
-    bool     hit           = false;
-    uint64_t split_dock_id = 0;
-    size_t   divider_index = 0; // Seam between visible pane [divider_index] and [divider_index + 1]
-    int32_t  seam_x        = 0;
-    RectI    grab_rect{};       // Full hit-testable strip in the same coordinate space as dock_rect
+    bool       hit           = false;
+    uint64_t   split_dock_id = 0;
+    size_t     divider_index = 0; // Seam between visible pane [divider_index] and [divider_index + 1]
+    int32_t    seam_x        = 0; // Vertical seam X (when orient == Horizontal)
+    RectI      grab_rect{};       // Full hit-testable strip in the same coordinate space as dock_rect
+    DockOrient orient        = DockOrient::Horizontal;
+    int32_t    seam_y        = 0; // Horizontal seam Y (when orient == Vertical)
+    int32_t    perp_dist     = 0; // Perpendicular pixel distance from cursor to exact seam center
 };
 
-inline VerticalDividerHit hit_test_vertical_divider(
+inline VerticalDividerHit hit_test_split_divider(
     const RectI& dock_rect,
     const std::vector<RectI>& visible_pane_rects,
+    DockOrient orient,
     int32_t pt_x,
     int32_t pt_y,
     int32_t half_hit_px = kDefaultDividerHalfHitPx,
@@ -888,35 +1028,74 @@ inline VerticalDividerHit hit_test_vertical_divider(
     if (dock_rect.empty() || visible_pane_rects.size() < 2u) {
         return best;
     }
-    if (pt_y < dock_rect.top || pt_y >= dock_rect.bottom) {
-        return best;
+
+    const bool is_horiz = (orient == DockOrient::Horizontal);
+    if (is_horiz) {
+        if (pt_y < dock_rect.top || pt_y >= dock_rect.bottom) return best;
+    } else {
+        if (pt_x < dock_rect.left || pt_x >= dock_rect.right) return best;
     }
 
     const int32_t hh = std::clamp<int32_t>(half_hit_px, kMinDividerHalfHitPx, kMaxDividerHalfHitPx);
     int32_t best_dist = INT32_MAX;
 
     for (size_t i = 0; i + 1u < visible_pane_rects.size(); ++i) {
-        const RectI& lrc = visible_pane_rects[i];
-        const RectI& rrc = visible_pane_rects[i + 1u];
-        if (lrc.empty() || rrc.empty()) continue;
+        const RectI& a_rc = visible_pane_rects[i];
+        const RectI& b_rc = visible_pane_rects[i + 1u];
+        if (a_rc.empty() || b_rc.empty()) continue;
 
-        // Edge-to-edge CSP panes have lrc.right == rrc.left; midpoint handles any explicit gap too.
-        const int32_t seam_x = (lrc.right + rrc.left) / 2;
-        const int32_t dist   = std::abs(pt_x - seam_x);
-        if (dist <= hh && dist < best_dist) {
-            best_dist          = dist;
-            best.hit           = true;
-            best.split_dock_id = split_dock_id;
-            best.divider_index = i;
-            best.seam_x        = seam_x;
-            best.grab_rect     = RectI{ seam_x - hh, dock_rect.top, seam_x + hh + 1, dock_rect.bottom };
+        if (is_horiz) {
+            const int32_t seam_x = (a_rc.right + b_rc.left) / 2;
+            const int32_t dist   = std::abs(pt_x - seam_x);
+            if (dist <= hh && dist < best_dist) {
+                best_dist          = dist;
+                best.hit           = true;
+                best.split_dock_id = split_dock_id;
+                best.divider_index = i;
+                best.seam_x        = seam_x;
+                best.seam_y        = (dock_rect.top + dock_rect.bottom) / 2;
+                best.orient        = DockOrient::Horizontal;
+                best.perp_dist     = dist;
+                best.grab_rect     = RectI{ seam_x - hh, dock_rect.top, seam_x + hh + 1, dock_rect.bottom };
+            }
+        } else {
+            const int32_t seam_y = (a_rc.bottom + b_rc.top) / 2;
+            const int32_t dist   = std::abs(pt_y - seam_y);
+            if (dist <= hh && dist < best_dist) {
+                best_dist          = dist;
+                best.hit           = true;
+                best.split_dock_id = split_dock_id;
+                best.divider_index = i;
+                best.seam_x        = (dock_rect.left + dock_rect.right) / 2;
+                best.seam_y        = seam_y;
+                best.orient        = DockOrient::Vertical;
+                best.perp_dist     = dist;
+                best.grab_rect     = RectI{ dock_rect.left, seam_y - hh, dock_rect.right, seam_y + hh + 1 };
+            }
         }
     }
     return best;
 }
 
+inline VerticalDividerHit hit_test_vertical_divider(
+    const RectI& dock_rect,
+    const std::vector<RectI>& visible_pane_rects,
+    int32_t pt_x,
+    int32_t pt_y,
+    int32_t half_hit_px = kDefaultDividerHalfHitPx,
+    uint64_t split_dock_id = 0
+) noexcept {
+    return hit_test_split_divider(
+        dock_rect, visible_pane_rects, DockOrient::Horizontal, pt_x, pt_y, half_hit_px, split_dock_id);
+}
+
+inline LPCTSTR resolve_divider_cursor_id(bool hovered, bool dragging, DockOrient orient) noexcept {
+    if (!hovered && !dragging) return nullptr;
+    return (orient == DockOrient::Vertical) ? IDC_SIZENS : IDC_SIZEWE;
+}
+
 inline LPCTSTR resolve_divider_cursor_id(bool hovered, bool dragging) noexcept {
-    return (hovered || dragging) ? IDC_SIZEWE : nullptr;
+    return resolve_divider_cursor_id(hovered, dragging, DockOrient::Horizontal);
 }
 
 inline COLORREF resolve_divider_theme_color(
@@ -934,55 +1113,57 @@ public:
     bool begin(
         uint64_t split_dock_id,
         size_t divider_index,
-        int32_t start_x,
+        int32_t start_pos,
         const std::vector<uint64_t>& pane_ids,
-        const std::vector<int32_t>& initial_widths,
-        int32_t configured_min_w,
-        const std::vector<int32_t>& max_widths = {}
+        const std::vector<int32_t>& initial_extents,
+        int32_t configured_min_extent,
+        const std::vector<int32_t>& max_extents = {},
+        DockOrient orient = DockOrient::Horizontal
     ) {
         reset();
-        if (split_dock_id == 0 || pane_ids.size() < 2u || pane_ids.size() != initial_widths.size()) {
+        if (split_dock_id == 0 || pane_ids.size() < 2u || pane_ids.size() != initial_extents.size()) {
             return false;
         }
         if (divider_index + 1u >= pane_ids.size()) {
             return false;
         }
 
-        int64_t total_w = 0;
-        for (int32_t w : initial_widths) {
+        int64_t total_sz = 0;
+        for (int32_t w : initial_extents) {
             if (w <= 0) return false;
-            total_w += w;
+            total_sz += w;
         }
-        if (total_w <= 1 || total_w > INT32_MAX) return false;
+        if (total_sz <= 1 || total_sz > INT32_MAX) return false;
 
-        const int32_t pair_sum = initial_widths[divider_index] + initial_widths[divider_index + 1u];
+        const int32_t pair_sum = initial_extents[divider_index] + initial_extents[divider_index + 1u];
         if (pair_sum < 2) return false;
 
-        const int32_t eff_min = compute_effective_drag_min_width(pair_sum, configured_min_w);
+        const int32_t eff_min = compute_effective_drag_min_extent(pair_sum, configured_min_extent, orient);
 
         pane_ids_        = pane_ids;
-        initial_widths_  = initial_widths;
-        current_widths_  = initial_widths;
+        initial_widths_  = initial_extents;
+        current_widths_  = initial_extents;
         min_widths_.assign(pane_ids.size(), eff_min);
         max_widths_.resize(pane_ids.size(), 10000);
         for (size_t i = 0; i < pane_ids.size(); ++i) {
-            const int32_t raw_max = (i < max_widths.size() && max_widths[i] > 0) ? max_widths[i] : 10000;
+            const int32_t raw_max = (i < max_extents.size() && max_extents[i] > 0) ? max_extents[i] : 10000;
             max_widths_[i] = std::max<int32_t>(min_widths_[i], raw_max);
         }
 
         split_dock_id_   = split_dock_id;
         divider_index_   = divider_index;
-        start_x_         = start_x;
-        container_width_ = static_cast<int32_t>(total_w);
+        orient_          = orient;
+        start_x_         = start_pos;
+        container_width_ = static_cast<int32_t>(total_sz);
         effective_min_w_ = eff_min;
         moved_           = false;
         active_          = true;
         return true;
     }
 
-    // Updates current_widths_ for cursor position cur_x. Returns true iff pane widths
-    // changed relative to the previous step (eliminating redundant relayout churn).
-    bool update(int32_t cur_x, std::vector<int32_t>& out_widths, int32_t* out_actual_dx = nullptr) {
+    // Updates current_widths_ for cursor position cur_pos (X for Horizontal, Y for Vertical).
+    // Returns true iff pane sizes changed relative to the previous step.
+    bool update(int32_t cur_pos, std::vector<int32_t>& out_widths, int32_t* out_actual_dx = nullptr) {
         if (!active_ || divider_index_ + 1u >= current_widths_.size()) {
             out_widths.clear();
             if (out_actual_dx) *out_actual_dx = 0;
@@ -993,7 +1174,7 @@ public:
         const size_t  ri       = divider_index_ + 1u;
         const int32_t init_l   = initial_widths_[li];
         const int32_t pair_sum = initial_widths_[li] + initial_widths_[ri];
-        const int32_t raw_dx   = cur_x - start_x_;
+        const int32_t raw_dx   = cur_pos - start_x_;
 
         const int32_t min_allowed_l = std::max<int32_t>(min_widths_[li], pair_sum - max_widths_[ri]);
         const int32_t max_allowed_l = std::min<int32_t>(max_widths_[li], pair_sum - min_widths_[ri]);
@@ -1042,6 +1223,7 @@ public:
         moved_           = false;
         split_dock_id_   = 0;
         divider_index_   = 0;
+        orient_          = DockOrient::Horizontal;
         start_x_         = 0;
         container_width_ = 0;
         effective_min_w_ = static_cast<int32_t>(kMinAllowedMinWidthPx);
@@ -1056,7 +1238,9 @@ public:
     bool                        moved()               const noexcept { return moved_; }
     uint64_t                    split_dock_id()       const noexcept { return split_dock_id_; }
     size_t                      divider_index()       const noexcept { return divider_index_; }
+    DockOrient                  orient()              const noexcept { return orient_; }
     int32_t                     start_x()             const noexcept { return start_x_; }
+    int32_t                     start_pos()           const noexcept { return start_x_; }
     int32_t                     container_width()     const noexcept { return container_width_; }
     int32_t                     effective_min_width() const noexcept { return effective_min_w_; }
     const std::vector<uint64_t>& pane_ids()           const noexcept { return pane_ids_; }
@@ -1068,6 +1252,7 @@ private:
     bool                  moved_           = false;
     uint64_t              split_dock_id_   = 0;
     size_t                divider_index_   = 0;
+    DockOrient            orient_          = DockOrient::Horizontal;
     int32_t               start_x_         = 0;
     int32_t               container_width_ = 0;
     int32_t               effective_min_w_ = static_cast<int32_t>(kMinAllowedMinWidthPx);
@@ -1094,12 +1279,41 @@ struct RemoveResult {
     uint64_t      parent_dock_id    = 0;
 };
 
+enum class SplitHostKind : uint8_t {
+    SideColumn  = 0, // Inside a side PWDockContainer vertical column
+    BottomDock  = 1, // Inside CSP's center/bottom vertical dock (flags=0x1A3)
+    NestedSplit = 2  // Nested inside another managed SplitGroup
+};
+
 struct SplitGroup {
-    uint64_t                    split_dock_id  = 0;
-    uint64_t                    parent_dock_id = 0;
+    uint64_t                    split_dock_id   = 0;
+    uint64_t                    parent_dock_id  = 0;
     std::string                 row_key;        // Optional stable persistence key (e.g. "col0_row1")
     std::vector<SplitPaneSpec>  panes;
     bool                        strip_collapsed = false;
+    DockOrient                  orient          = DockOrient::Horizontal;
+    SplitHostKind               host_kind       = SplitHostKind::SideColumn;
+};
+
+struct NestedPaneRect {
+    uint64_t pane_id = 0;
+    RectI    rect{};
+    uint32_t depth   = 0;
+};
+
+struct NestedDividerRect {
+    uint64_t   split_dock_id = 0;
+    size_t     divider_index = 0;
+    DockOrient orient        = DockOrient::Horizontal;
+    RectI      dock_rect{};
+    RectI      divider_rect{};
+    int32_t    seam_pos      = 0;
+    uint32_t   depth         = 0;
+};
+
+struct NestedLayoutResult {
+    std::vector<NestedPaneRect>    leaf_panes;
+    std::vector<NestedDividerRect> dividers;
 };
 
 class SplitRegistry {
@@ -1110,7 +1324,9 @@ public:
         uint64_t left_pane_id,
         uint64_t right_pane_id,
         int32_t min_pane_w = static_cast<int32_t>(kDefaultMinPaneWidthPx),
-        const std::string& row_key = {}
+        const std::string& row_key = {},
+        DockOrient orient = DockOrient::Horizontal,
+        SplitHostKind host_kind = SplitHostKind::SideColumn
     ) {
         if (split_dock_id == 0 || left_pane_id == 0 || right_pane_id == 0 || left_pane_id == right_pane_id) {
             return false;
@@ -1122,6 +1338,8 @@ public:
         g.split_dock_id  = split_dock_id;
         g.parent_dock_id = parent_dock_id;
         g.row_key        = row_key;
+        g.orient         = orient;
+        g.host_kind      = host_kind;
 
         SplitPaneSpec a{};
         a.pane_id = left_pane_id;
@@ -1137,6 +1355,68 @@ public:
         g.panes.push_back(b);
         groups_.push_back(std::move(g));
         return true;
+    }
+
+    // Divides an existing pane inside parent_split_dock_id into a nested child split group
+    // (e.g. vertically sub-dividing one column of a horizontal row, or horizontally
+    // sub-dividing one cell of a nested vertical sub-column). Preserves the parent slot's
+    // exact ratio and enforces kMaxNestingDepth.
+    bool subdivide_pane(
+        uint64_t parent_split_dock_id,
+        uint64_t target_pane_id,
+        uint64_t child_split_dock_id,
+        uint64_t new_pane_id,
+        SplitEdge edge,
+        int32_t min_pane_extent = static_cast<int32_t>(kDefaultMinPaneWidthPx),
+        const std::string& child_row_key = {}
+    ) {
+        if (parent_split_dock_id == 0 || target_pane_id == 0 ||
+            child_split_dock_id == 0 || new_pane_id == 0 ||
+            target_pane_id == new_pane_id || child_split_dock_id == parent_split_dock_id) {
+            return false;
+        }
+        if (find_group_index(child_split_dock_id) != kNpos) {
+            return false;
+        }
+        const size_t pgi = find_group_index(parent_split_dock_id);
+        if (pgi == kNpos) return false;
+        if (depth_of(parent_split_dock_id) >= kMaxNestingDepth) {
+            return false;
+        }
+
+        size_t slot_idx = kNpos;
+        for (size_t i = 0; i < groups_[pgi].panes.size(); ++i) {
+            if (groups_[pgi].panes[i].pane_id == target_pane_id) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx == kNpos) return false;
+
+        const uint64_t first_id  = split_edge_is_before(edge) ? new_pane_id    : target_pane_id;
+        const uint64_t second_id = split_edge_is_before(edge) ? target_pane_id : new_pane_id;
+        const DockOrient child_orient = split_edge_orient(edge);
+
+        // Replace target_pane_id with child_split_dock_id in the parent slot, keeping its ratio intact.
+        groups_[pgi].panes[slot_idx].pane_id = child_split_dock_id;
+
+        if (!create_split(child_split_dock_id, parent_split_dock_id, first_id, second_id,
+                          min_pane_extent, child_row_key, child_orient, SplitHostKind::NestedSplit)) {
+            groups_[pgi].panes[slot_idx].pane_id = target_pane_id;
+            return false;
+        }
+        return true;
+    }
+
+    bool insert_pane_into_split_edge(
+        uint64_t split_dock_id,
+        uint64_t anchor_pane_id,
+        uint64_t new_pane_id,
+        SplitEdge edge,
+        int32_t min_pane_extent = static_cast<int32_t>(kDefaultMinPaneWidthPx)
+    ) {
+        const SplitSide side = split_edge_is_before(edge) ? SplitSide::Left : SplitSide::Right;
+        return insert_pane_into_split(split_dock_id, anchor_pane_id, new_pane_id, side, min_pane_extent);
     }
 
     bool insert_pane_into_split(
@@ -1222,6 +1502,100 @@ public:
         return res;
     }
 
+    // Removes pane_id from split_dock_id and cleanly cascades nested collapse &
+    // same-orientation flattening upward through enclosing SplitGroups.
+    RemoveResult remove_pane_cascading(uint64_t split_dock_id, uint64_t pane_id) {
+        SplitHostKind collapsed_host_kind = SplitHostKind::SideColumn;
+        if (const auto* g0 = find(split_dock_id)) {
+            collapsed_host_kind = g0->host_kind;
+        }
+        RemoveResult cur = remove_pane(split_dock_id, pane_id);
+        uint64_t child_id = split_dock_id;
+
+        for (uint32_t hop = 0; hop < kMaxNestingDepth + 2u; ++hop) {
+            if (cur.outcome == RemoveOutcome::NotFound || cur.outcome == RemoveOutcome::StillSplit) {
+                break;
+            }
+            const uint64_t parent_id = cur.parent_dock_id;
+            const size_t pgi = find_group_index(parent_id);
+
+            if (cur.outcome == RemoveOutcome::CollapsedToSingle) {
+                const uint64_t rem_id = cur.remaining_pane_id;
+                if (pgi == kNpos) {
+                    // Promoted back to top-level host column/bottom dock; if rem_id itself
+                    // is a nested split group, preserve the top-level host_kind (SideColumn or BottomDock).
+                    if (auto* rem_grp = find_mut(rem_id)) {
+                        rem_grp->parent_dock_id = parent_id;
+                        if (rem_grp->host_kind == SplitHostKind::NestedSplit) {
+                            rem_grp->host_kind = (collapsed_host_kind == SplitHostKind::BottomDock)
+                                ? SplitHostKind::BottomDock
+                                : SplitHostKind::SideColumn;
+                        }
+                    }
+                    break;
+                }
+
+                // Replace child_id inside parent SplitGroup with rem_id (or flatten if
+                // rem_id is a nested SplitGroup with the SAME orientation as parent!).
+                auto& pg = groups_[pgi];
+                size_t pos = kNpos;
+                for (size_t i = 0; i < pg.panes.size(); ++i) {
+                    if (pg.panes[i].pane_id == child_id) {
+                        pos = i;
+                        break;
+                    }
+                }
+                if (pos == kNpos) break;
+
+                const size_t rgi = find_group_index(rem_id);
+                if (rgi != kNpos && groups_[rgi].orient == pg.orient &&
+                    pg.panes.size() - 1u + groups_[rgi].panes.size() <= kMaxSplitPanesPerRow) {
+                    // Flatten same-orientation child split directly into parent!
+                    const float slot_ratio = pg.panes[pos].ratio;
+                    std::vector<SplitPaneSpec> promoted = groups_[rgi].panes;
+                    normalize_pane_ratios(promoted);
+                    for (auto& sp : promoted) {
+                        sp.ratio *= slot_ratio;
+                        if (auto* sub = find_mut(sp.pane_id)) {
+                            sub->parent_dock_id = parent_id;
+                        }
+                    }
+                    pg.panes.erase(pg.panes.begin() + static_cast<ptrdiff_t>(pos));
+                    pg.panes.insert(pg.panes.begin() + static_cast<ptrdiff_t>(pos), promoted.begin(), promoted.end());
+                    normalize_pane_ratios(pg.panes);
+                    erase_group(rem_id);
+                } else {
+                    pg.panes[pos].pane_id = rem_id;
+                    if (auto* rem_grp = find_mut(rem_id)) {
+                        rem_grp->parent_dock_id = parent_id;
+                    }
+                }
+                break;
+            }
+
+            if (cur.outcome == RemoveOutcome::Emptied) {
+                if (pgi == kNpos) break;
+                collapsed_host_kind = groups_[pgi].host_kind;
+                cur = remove_pane(parent_id, child_id);
+                child_id = parent_id;
+            }
+        }
+        return cur;
+    }
+
+    uint32_t depth_of(uint64_t split_dock_id) const noexcept {
+        uint32_t d = 0;
+        uint64_t cur = split_dock_id;
+        for (uint32_t hop = 0; hop < kMaxNestingDepth + 4u; ++hop) {
+            const auto* g = find(cur);
+            if (!g) break;
+            ++d;
+            if (g->parent_dock_id == 0 || g->parent_dock_id == cur) break;
+            cur = g->parent_dock_id;
+        }
+        return d;
+    }
+
     bool erase_group(uint64_t split_dock_id) {
         const size_t gi = find_group_index(split_dock_id);
         if (gi == kNpos) return false;
@@ -1235,6 +1609,10 @@ public:
         groups_[gi].strip_collapsed = collapsed;
         for (auto& p : groups_[gi].panes) {
             p.visible = !collapsed;
+            // Propagate strip collapse cleanly to any nested child split groups.
+            if (find_group_index(p.pane_id) != kNpos) {
+                set_strip_collapsed(p.pane_id, collapsed);
+            }
         }
         return true;
     }
@@ -1307,11 +1685,112 @@ private:
     std::vector<SplitGroup> groups_;
 };
 
-// Deterministic INI persistence for side-by-side splits across restarts
+// Recursively solves a multi-level nested SplitRegistry subtree into leaf pane rects
+// and every interior divider rect (Horizontal & Vertical).
+inline void compute_nested_split_layout_rec(
+    const SplitRegistry& reg,
+    uint64_t split_dock_id,
+    const RectI& container_rect,
+    int32_t divider_px,
+    uint32_t depth,
+    NestedLayoutResult& out
+) {
+    if (depth > kMaxNestingDepth + 1u || container_rect.empty()) return;
+    const SplitGroup* g = reg.find(split_dock_id);
+    if (!g) return;
+
+    const SplitLayoutResult lr = compute_split_layout(container_rect, g->panes, g->orient, divider_px);
+    for (size_t di = 0; di < lr.divider_rects.size(); ++di) {
+        const RectI& drc = lr.divider_rects[di];
+        NestedDividerRect nd{};
+        nd.split_dock_id = split_dock_id;
+        nd.divider_index = di;
+        nd.orient        = g->orient;
+        nd.dock_rect     = container_rect;
+        nd.divider_rect  = drc;
+        nd.seam_pos      = (g->orient == DockOrient::Horizontal)
+            ? ((drc.left + drc.right) / 2)
+            : ((drc.top + drc.bottom) / 2);
+        nd.depth         = depth;
+        out.dividers.push_back(nd);
+    }
+
+    for (size_t k = 0; k < lr.visible_indices.size(); ++k) {
+        const size_t idx = lr.visible_indices[k];
+        const uint64_t pid = g->panes[idx].pane_id;
+        const RectI& rc = lr.pane_rects[idx];
+        if (reg.is_tracked(pid)) {
+            compute_nested_split_layout_rec(reg, pid, rc, divider_px, depth + 1u, out);
+        } else {
+            out.leaf_panes.push_back({ pid, rc, depth });
+        }
+    }
+}
+
+inline NestedLayoutResult compute_nested_split_layout(
+    const SplitRegistry& reg,
+    uint64_t root_split_dock_id,
+    const RectI& container_rect,
+    int32_t divider_px = 4
+) {
+    NestedLayoutResult out{};
+    compute_nested_split_layout_rec(reg, root_split_dock_id, container_rect, divider_px, 1u, out);
+    return out;
+}
+
+// Hit-tests all dividers in a nested layout, picking the closest seam and preferring
+// the deepest nested split on exact distance ties.
+inline VerticalDividerHit hit_test_nested_dividers(
+    const NestedLayoutResult& layout,
+    int32_t pt_x,
+    int32_t pt_y,
+    int32_t half_hit_px = kDefaultDividerHalfHitPx
+) noexcept {
+    VerticalDividerHit best{};
+    int32_t  best_dist  = INT32_MAX;
+    uint32_t best_depth = 0;
+    const int32_t hh = std::clamp<int32_t>(half_hit_px, kMinDividerHalfHitPx, kMaxDividerHalfHitPx);
+
+    for (const auto& d : layout.dividers) {
+        if (d.dock_rect.empty()) continue;
+        const bool is_horiz = (d.orient == DockOrient::Horizontal);
+        if (is_horiz) {
+            if (pt_y < d.dock_rect.top || pt_y >= d.dock_rect.bottom) continue;
+        } else {
+            if (pt_x < d.dock_rect.left || pt_x >= d.dock_rect.right) continue;
+        }
+        const int32_t dist = is_horiz ? std::abs(pt_x - d.seam_pos) : std::abs(pt_y - d.seam_pos);
+        if (dist > hh) continue;
+        if (!best.hit || dist < best_dist || (dist == best_dist && d.depth > best_depth)) {
+            best_dist          = dist;
+            best_depth         = d.depth;
+            best.hit           = true;
+            best.split_dock_id = d.split_dock_id;
+            best.divider_index = d.divider_index;
+            best.orient        = d.orient;
+            best.perp_dist     = dist;
+            if (is_horiz) {
+                best.seam_x    = d.seam_pos;
+                best.seam_y    = (d.dock_rect.top + d.dock_rect.bottom) / 2;
+                best.grab_rect = RectI{ d.seam_pos - hh, d.dock_rect.top, d.seam_pos + hh + 1, d.dock_rect.bottom };
+            } else {
+                best.seam_x    = (d.dock_rect.left + d.dock_rect.right) / 2;
+                best.seam_y    = d.seam_pos;
+                best.grab_rect = RectI{ d.dock_rect.left, d.seam_pos - hh, d.dock_rect.right, d.seam_pos + hh + 1 };
+            }
+        }
+    }
+    return best;
+}
+
+// Deterministic INI persistence for flat & multi-level nested splits across restarts
 struct PersistedSplitEntry {
     std::string              row_key;
     std::vector<std::string> pane_keys;
     std::vector<float>       ratios;
+    DockOrient               orient     = DockOrient::Horizontal;
+    std::string              parent_key;
+    SplitHostKind            host_kind  = SplitHostKind::SideColumn;
 };
 
 inline std::string sanitize_ini_token(const std::string& raw) {
@@ -1328,11 +1807,26 @@ inline std::string sanitize_ini_token(const std::string& raw) {
     return out;
 }
 
+inline const char* split_host_kind_token(SplitHostKind k) noexcept {
+    switch (k) {
+        case SplitHostKind::BottomDock:  return "bottom";
+        case SplitHostKind::NestedSplit: return "nested";
+        case SplitHostKind::SideColumn:
+        default:                         return "side";
+    }
+}
+
+inline SplitHostKind parse_split_host_kind(const std::string& tok) noexcept {
+    if (tok == "bottom") return SplitHostKind::BottomDock;
+    if (tok == "nested") return SplitHostKind::NestedSplit;
+    return SplitHostKind::SideColumn;
+}
+
 inline std::string serialize_splits_ini(const std::vector<PersistedSplitEntry>& entries) {
     std::ostringstream oss;
-    oss << "; CSP-Turbo Side-by-Side Panel Splits\n";
+    oss << "; CSP-Turbo Panel Splits\n";
     oss << "[vertical_panel_splits]\n";
-    oss << "version=1\n";
+    oss << "version=2\n";
 
     size_t valid_count = 0;
     for (const auto& e : entries) {
@@ -1348,6 +1842,7 @@ inline std::string serialize_splits_ini(const std::vector<PersistedSplitEntry>& 
         if (sum <= 1e-6) continue;
 
         oss << "split_" << valid_count << "=" << rk << "|";
+        size_t emitted = 0;
         for (size_t i = 0; i < e.pane_keys.size(); ++i) {
             const std::string pk = sanitize_ini_token(e.pane_keys[i]);
             if (pk.empty()) continue;
@@ -1356,8 +1851,15 @@ inline std::string serialize_splits_ini(const std::vector<PersistedSplitEntry>& 
                 : (1.0 / static_cast<double>(e.pane_keys.size()));
             char rbuf[32]{};
             std::snprintf(rbuf, sizeof(rbuf), "%.4f", norm);
-            if (i > 0) oss << ",";
+            if (emitted > 0) oss << ",";
             oss << pk << ":" << rbuf;
+            ++emitted;
+        }
+        const std::string pkey = sanitize_ini_token(e.parent_key);
+        if (e.orient != DockOrient::Horizontal || e.host_kind != SplitHostKind::SideColumn || !pkey.empty()) {
+            oss << "|" << ((e.orient == DockOrient::Vertical) ? "V" : "H")
+                << "|" << split_host_kind_token(e.host_kind)
+                << "|" << pkey;
         }
         oss << "\n";
         ++valid_count;
@@ -1392,16 +1894,40 @@ inline std::vector<PersistedSplitEntry> deserialize_splits_ini(const std::string
         const std::string val = line.substr(eq + 1);
 
         if (key.rfind("split_", 0) != 0) continue;
-        if (out.size() >= 64) break; // Bound malformed/huge inputs
+        if (out.size() >= 128) break; // Bound malformed/huge inputs
 
-        const size_t bar = val.find('|');
-        if (bar == std::string::npos || bar == 0 || bar + 1 >= val.size()) continue;
+        // Split val on '|' into: [0]=row_key, [1]=panes, optional [2]=H|V, [3]=host_kind, [4]=parent_key
+        std::vector<std::string> fields;
+        size_t fstart = 0;
+        while (fstart <= val.size()) {
+            size_t fbar = val.find('|', fstart);
+            if (fbar == std::string::npos) {
+                fields.push_back(val.substr(fstart));
+                break;
+            }
+            fields.push_back(val.substr(fstart, fbar - fstart));
+            fstart = fbar + 1;
+            if (fields.size() >= 6) break;
+        }
+        if (fields.size() < 2 || fields[0].empty() || fields[1].empty()) continue;
 
         PersistedSplitEntry entry{};
-        entry.row_key = sanitize_ini_token(val.substr(0, bar));
+        entry.row_key = sanitize_ini_token(fields[0]);
         if (entry.row_key.empty()) continue;
 
-        const std::string body = val.substr(bar + 1);
+        if (fields.size() >= 3 && !fields[2].empty()) {
+            entry.orient = (fields[2] == "V" || fields[2] == "v")
+                ? DockOrient::Vertical
+                : DockOrient::Horizontal;
+        }
+        if (fields.size() >= 4 && !fields[3].empty()) {
+            entry.host_kind = parse_split_host_kind(sanitize_ini_token(fields[3]));
+        }
+        if (fields.size() >= 5 && !fields[4].empty()) {
+            entry.parent_key = sanitize_ini_token(fields[4]);
+        }
+
+        const std::string& body = fields[1];
         size_t start = 0;
         bool bad = false;
         while (start < body.size()) {
@@ -1441,6 +1967,112 @@ inline std::vector<PersistedSplitEntry> deserialize_splits_ini(const std::string
         out.push_back(std::move(entry));
     }
     return out;
+}
+
+// Exports an entire (possibly multi-level nested) SplitRegistry into deterministic
+// PersistedSplitEntry records linking child groups via parent_key and split_dock keys.
+inline std::vector<PersistedSplitEntry> export_registry_to_persisted(const SplitRegistry& reg) {
+    std::vector<PersistedSplitEntry> entries;
+    const auto& gs = reg.groups();
+    std::vector<std::string> keys(gs.size());
+    for (size_t i = 0; i < gs.size(); ++i) {
+        keys[i] = gs[i].row_key.empty() ? ("split_" + std::to_string(i)) : sanitize_ini_token(gs[i].row_key);
+    }
+
+    auto find_key_for_dock = [&](uint64_t id) -> std::string {
+        for (size_t i = 0; i < gs.size(); ++i) {
+            if (gs[i].split_dock_id == id) return keys[i];
+        }
+        return {};
+    };
+
+    for (size_t i = 0; i < gs.size(); ++i) {
+        const auto& g = gs[i];
+        if (g.panes.size() < 2) continue;
+        PersistedSplitEntry e{};
+        e.row_key    = keys[i];
+        e.orient     = g.orient;
+        e.host_kind  = g.host_kind;
+        e.parent_key = find_key_for_dock(g.parent_dock_id);
+        for (const auto& p : g.panes) {
+            const std::string sub_k = find_key_for_dock(p.pane_id);
+            if (!sub_k.empty()) {
+                e.pane_keys.push_back("splitref_" + sub_k);
+            } else {
+                char buf[32]{};
+                std::snprintf(buf, sizeof(buf), "pane_%llx", static_cast<unsigned long long>(p.pane_id));
+                e.pane_keys.emplace_back(buf);
+            }
+            e.ratios.push_back(p.ratio);
+        }
+        entries.push_back(std::move(e));
+    }
+    return entries;
+}
+
+// Reconstructs a SplitRegistry from PersistedSplitEntry records (mapping row_key ->
+// synthetic/stable split_dock_ids and pane_keys -> pane_ids) for round-trip restore.
+inline bool import_persisted_to_registry(
+    const std::vector<PersistedSplitEntry>& entries,
+    SplitRegistry& out_reg,
+    int32_t default_min_w = static_cast<int32_t>(kDefaultMinPaneWidthPx)
+) {
+    out_reg.clear();
+    if (entries.empty()) return true;
+
+    auto key_id = [](const std::string& s, uint64_t salt) noexcept -> uint64_t {
+        uint64_t h = 0xCBF29CE484222325ULL ^ salt;
+        for (unsigned char c : s) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 0x100000001B3ULL;
+        }
+        return (h == 0) ? (salt | 1ULL) : h;
+    };
+
+    auto parse_pane_id = [&](const std::string& pk) -> uint64_t {
+        if (pk.rfind("splitref_", 0) == 0) {
+            return key_id(pk.substr(9), 0x5171000000000000ULL);
+        }
+        if (pk.rfind("pane_", 0) == 0 && pk.size() > 5) {
+            char* endp = nullptr;
+            const unsigned long long v = std::strtoull(pk.c_str() + 5, &endp, 16);
+            if (endp != pk.c_str() + 5 && *endp == '\0' && v != 0ULL) {
+                return static_cast<uint64_t>(v);
+            }
+        }
+        return key_id(pk, 0x9A3E000000000000ULL);
+    };
+
+    bool any_ok = false;
+    for (const auto& e : entries) {
+        if (e.pane_keys.size() < 2 || e.pane_keys.size() != e.ratios.size()) continue;
+        const uint64_t sid = key_id(e.row_key, 0x5171000000000000ULL);
+        const uint64_t pid = e.parent_key.empty()
+            ? ((e.host_kind == SplitHostKind::BottomDock) ? 0xB0770001ULL : 0x51DE0001ULL)
+            : key_id(e.parent_key, 0x5171000000000000ULL);
+        const uint64_t p0 = parse_pane_id(e.pane_keys[0]);
+        const uint64_t p1 = parse_pane_id(e.pane_keys[1]);
+        if (!out_reg.create_split(sid, pid, p0, p1, default_min_w, e.row_key, e.orient, e.host_kind)) {
+            continue;
+        }
+        uint64_t prev = p1;
+        for (size_t i = 2; i < e.pane_keys.size(); ++i) {
+            const uint64_t pi = parse_pane_id(e.pane_keys[i]);
+            if (out_reg.insert_pane_into_split(sid, prev, pi, SplitSide::Right, default_min_w)) {
+                prev = pi;
+            }
+        }
+        if (auto* g = out_reg.find_mut(sid)) {
+            if (g->panes.size() == e.ratios.size()) {
+                for (size_t i = 0; i < g->panes.size(); ++i) {
+                    g->panes[i].ratio = e.ratios[i];
+                }
+                normalize_pane_ratios(g->panes);
+            }
+        }
+        any_ok = true;
+    }
+    return any_ok;
 }
 
 // ============================================================================
@@ -1516,7 +2148,7 @@ private:
 // row (nested horizontal PWDock inside a vertical column PWDock owned by a
 // PWDockContainer). Strictly rejects CSP's main-window shell horizontal PWDock
 // (flags=0x8F, parent PWDock flags=0x109, grandparent PWView) and floating
-// window PWDocks (parent PWView).
+// window PWDocks (parent PWView). Preserved verbatim for backward compatibility.
 inline constexpr bool is_nested_split_dock_structure(
     DockOrient dock_orient,
     uint32_t   dock_flags,
@@ -1530,6 +2162,142 @@ inline constexpr bool is_nested_split_dock_structure(
     if (!parent_is_pwdock || parent_orient != DockOrient::Vertical) return false;
     if ((parent_flags & dock_flags::kMainShellMask) != 0u) return false;
     return grandparent_is_dock_container;
+}
+
+// Generalized multi-level & bottom-dock chain classifiers:
+// Recognizes BOTH side palette columns (Vertical 0x0003 inside PWDockContainer)
+// AND CSP's center/bottom vertical dock (Vertical 0x01A3 inside outer shell Horizontal 0x008F),
+// plus arbitrary nested Horizontal/Vertical split PWDocks (flags 0x000B, depth <= kMaxNestingDepth),
+// while strictly excluding main-window shell docks (0x8F/0x109/0x1A3), Command Bar (0x0008/bflags=0x140),
+// floating palette windows (0x0008/bflags=0xC0), and unattached/orphan docks.
+struct DockChainNode {
+    DockOrient orient            = DockOrient::Vertical;
+    uint32_t   flags             = 0u;
+    bool       is_pwdock         = false;
+    bool       is_dock_container = false;
+};
+
+struct NestedSplitClassification {
+    bool          is_managed_split = false;
+    SplitHostKind root_host_kind   = SplitHostKind::SideColumn;
+    uint32_t      nesting_depth    = 0u;
+};
+
+inline constexpr bool is_side_column_host_node(
+    const DockChainNode& dock,
+    const DockChainNode& parent
+) noexcept {
+    return dock.is_pwdock &&
+           dock.orient == DockOrient::Vertical &&
+           (dock.flags & dock_flags::kMainShellMask) == 0u &&
+           (dock.flags & dock_flags::kAcceptsBoothDrops) != 0u &&
+           parent.is_dock_container;
+}
+
+inline constexpr bool is_bottom_dock_host_node(
+    const DockChainNode& dock,
+    const DockChainNode& parent
+) noexcept {
+    return dock.is_pwdock &&
+           dock.orient == DockOrient::Vertical &&
+           (dock.flags & dock_flags::kMainShellMask) != 0u &&
+           (dock.flags & dock_flags::kBottomHostRequiredMask) == dock_flags::kBottomHostRequiredMask &&
+           parent.is_pwdock &&
+           parent.orient == DockOrient::Horizontal &&
+           (parent.flags & dock_flags::kMainShellMask) != 0u;
+}
+
+inline constexpr bool is_managed_split_node_flags(const DockChainNode& node) noexcept {
+    return node.is_pwdock &&
+           (node.flags & dock_flags::kMainShellMask) == 0u &&
+           (node.flags & dock_flags::kBottomHostRequiredMask) == dock_flags::kBottomHostRequiredMask;
+}
+
+// chain[0] = candidate split PWDock, chain[1] = parent, chain[2] = grandparent, ...
+inline constexpr NestedSplitClassification classify_nested_split_chain(
+    const DockChainNode* chain,
+    size_t len
+) noexcept {
+    NestedSplitClassification out{};
+    if (!chain || len < 3u) return out;
+    if (!is_managed_split_node_flags(chain[0])) return out;
+
+    const size_t max_i = (len > static_cast<size_t>(kMaxNestingDepth + 2u))
+        ? static_cast<size_t>(kMaxNestingDepth + 2u)
+        : len;
+
+    for (size_t i = 1u; i + 1u < max_i; ++i) {
+        if (is_side_column_host_node(chain[i], chain[i + 1u])) {
+            out.is_managed_split = true;
+            out.root_host_kind   = (i == 1u) ? SplitHostKind::SideColumn : SplitHostKind::NestedSplit;
+            out.nesting_depth    = static_cast<uint32_t>(i);
+            return out;
+        }
+        if (is_bottom_dock_host_node(chain[i], chain[i + 1u])) {
+            out.is_managed_split = true;
+            out.root_host_kind   = (i == 1u) ? SplitHostKind::BottomDock : SplitHostKind::NestedSplit;
+            out.nesting_depth    = static_cast<uint32_t>(i);
+            return out;
+        }
+        if (!is_managed_split_node_flags(chain[i])) {
+            return {};
+        }
+    }
+    return out;
+}
+
+struct BoothSplitHostInfo {
+    bool          eligible               = false;
+    bool          parent_is_nested_split = false;
+    DockOrient    parent_orient          = DockOrient::Vertical;
+    SplitHostKind host_kind              = SplitHostKind::SideColumn;
+    uint32_t      nesting_depth          = 0u;
+};
+
+// Evaluates whether a target PWBooth (with booth_flags) whose direct parent dock chain
+// starts at parent_chain[0] can be split horizontally and/or vertically.
+inline constexpr BoothSplitHostInfo classify_booth_split_host(
+    uint32_t booth_flags,
+    const DockChainNode* parent_chain,
+    size_t len
+) noexcept {
+    BoothSplitHostInfo info{};
+    if (!parent_chain || len < 2u || !parent_chain[0].is_pwdock) return info;
+
+    const NestedSplitClassification nc = classify_nested_split_chain(parent_chain, len);
+    if (nc.is_managed_split) {
+        info.eligible               = true;
+        info.parent_is_nested_split = true;
+        info.parent_orient          = parent_chain[0].orient;
+        info.host_kind              = SplitHostKind::NestedSplit;
+        info.nesting_depth          = nc.nesting_depth;
+        return info;
+    }
+
+    // Strictly reject floating windows (0xC0) & Command Bar (0x140) on top-level hosts.
+    if ((booth_flags & booth_flags::kFixedOrFloatingBit) != 0u) {
+        return info;
+    }
+
+    if (is_side_column_host_node(parent_chain[0], parent_chain[1])) {
+        info.eligible               = true;
+        info.parent_is_nested_split = false;
+        info.parent_orient          = DockOrient::Vertical;
+        info.host_kind              = SplitHostKind::SideColumn;
+        info.nesting_depth          = 0u;
+        return info;
+    }
+
+    if (is_bottom_dock_host_node(parent_chain[0], parent_chain[1])) {
+        info.eligible               = true;
+        info.parent_is_nested_split = false;
+        info.parent_orient          = DockOrient::Vertical;
+        info.host_kind              = SplitHostKind::BottomDock;
+        info.nesting_depth          = 0u;
+        return info;
+    }
+
+    return info;
 }
 
 enum class PaletteHealthAction : uint8_t {
@@ -1571,7 +2339,8 @@ inline SplitDockHealthAction classify_split_dock_health(
     uint32_t slot_count,
     bool     dock_visible,
     const RectI& dock_rect,
-    const std::vector<RectI>& visible_child_rects
+    const std::vector<RectI>& visible_child_rects,
+    DockOrient orient = DockOrient::Horizontal
 ) noexcept {
     if (slot_count == 0u) return SplitDockHealthAction::RemoveEmpty;
     if (slot_count == 1u) return SplitDockHealthAction::CollapseSinglePane;
@@ -1580,11 +2349,13 @@ inline SplitDockHealthAction classify_split_dock_health(
     if (vis_n == 0u) return SplitDockHealthAction::Healthy;
     if (dock_rect.empty()) return SplitDockHealthAction::RepairDegenerateGeometry;
 
-    const int32_t row_w = dock_rect.width();
-    const bool expect_min_readable = (row_w >= static_cast<int32_t>(vis_n) * 24);
+    const bool is_horiz = (orient == DockOrient::Horizontal);
+    const int32_t row_ext = is_horiz ? dock_rect.width() : dock_rect.height();
+    const bool expect_min_readable = (row_ext >= static_cast<int32_t>(vis_n) * 24);
     for (const auto& rc : visible_child_rects) {
         if (rc.empty()) return SplitDockHealthAction::RepairDegenerateGeometry;
-        if (expect_min_readable && rc.width() < 16) {
+        const int32_t child_ext = is_horiz ? rc.width() : rc.height();
+        if (expect_min_readable && child_ext < 16) {
             return SplitDockHealthAction::RepairDegenerateGeometry;
         }
     }
@@ -1801,40 +2572,109 @@ inline bool read_sp_uses_seh(const void* ctrl, int32_t& out_uses) noexcept {
     }
 }
 
+inline bool read_booth_flags_seh(
+    const void* booth,
+    uintptr_t vtable_pwbooth,
+    uint32_t& out_flags
+) noexcept {
+    out_flags = 0;
+    if (!validate_pwbooth_seh(booth, vtable_pwbooth)) return false;
+    __try {
+        const auto* b = reinterpret_cast<const uint8_t*>(booth);
+        out_flags = *reinterpret_cast<const uint32_t*>(b + off::kBoothFlags);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_flags = 0;
+        return false;
+    }
+}
+
+inline size_t read_dock_ancestor_chain_seh(
+    const void* start_dock,
+    uintptr_t vtable_pwdock,
+    uintptr_t vtable_dock_container,
+    DockChainNode* out_chain,
+    size_t max_nodes
+) noexcept {
+    if (!start_dock || !out_chain || max_nodes == 0u || !vtable_pwdock || !vtable_dock_container) {
+        return 0u;
+    }
+    size_t count = 0u;
+    const void* cur = start_dock;
+
+    while (cur && count < max_nodes) {
+        DockChainNode node{};
+        DockOrient o = DockOrient::Vertical;
+        uint32_t   f = 0, s = 0;
+        if (read_pwdock_info_seh(cur, vtable_pwdock, o, f, s)) {
+            node.is_pwdock = true;
+            node.orient    = o;
+            node.flags     = f;
+        } else if (validate_pwview_seh(cur, vtable_dock_container)) {
+            node.is_dock_container = true;
+        }
+        out_chain[count++] = node;
+        if (node.is_dock_container || !node.is_pwdock) {
+            break;
+        }
+
+        BoostSp p_weak{};
+        int32_t p_uses = 0;
+        if (!read_pwview_parent_weak_seh(cur, p_weak) || !p_weak.px ||
+            !read_sp_uses_seh(p_weak.ctrl, p_uses) || p_uses <= 0) {
+            break;
+        }
+        if (p_weak.px == cur) break; // Cycle guard
+        cur = p_weak.px;
+    }
+    return count;
+}
+
+inline NestedSplitClassification classify_nested_split_dock_seh(
+    const void* dock,
+    uintptr_t vtable_pwdock,
+    uintptr_t vtable_dock_container
+) noexcept {
+    DockChainNode chain[kMaxNestingDepth + 4u]{};
+    const size_t n = read_dock_ancestor_chain_seh(
+        dock, vtable_pwdock, vtable_dock_container, chain, kMaxNestingDepth + 4u);
+    return classify_nested_split_chain(chain, n);
+}
+
 inline bool is_nested_split_dock_seh(
     const void* dock,
     uintptr_t vtable_pwdock,
     uintptr_t vtable_dock_container
 ) noexcept {
-    if (!vtable_pwdock || !vtable_dock_container) return false;
-    DockOrient orient = DockOrient::Vertical;
-    uint32_t   flags  = 0;
-    uint32_t   slots  = 0;
-    if (!read_pwdock_info_seh(dock, vtable_pwdock, orient, flags, slots)) return false;
-    if (orient != DockOrient::Horizontal || (flags & dock_flags::kMainShellMask) != 0u) return false;
+    return classify_nested_split_dock_seh(dock, vtable_pwdock, vtable_dock_container).is_managed_split;
+}
 
-    BoostSp p_weak{};
-    if (!read_pwview_parent_weak_seh(dock, p_weak) || !p_weak.px) return false;
-    int32_t p_uses = 0;
-    if (!read_sp_uses_seh(p_weak.ctrl, p_uses) || p_uses <= 0) return false;
-
-    DockOrient p_orient = DockOrient::Horizontal;
-    uint32_t   p_flags  = 0;
-    uint32_t   p_slots  = 0;
-    const bool parent_is_pwdock = read_pwdock_info_seh(p_weak.px, vtable_pwdock, p_orient, p_flags, p_slots);
-    if (!parent_is_pwdock) return false;
-
-    BoostSp gp_weak{};
-    bool gp_is_container = false;
-    if (read_pwview_parent_weak_seh(p_weak.px, gp_weak) && gp_weak.px) {
-        int32_t gp_uses = 0;
-        if (read_sp_uses_seh(gp_weak.ctrl, gp_uses) && gp_uses > 0) {
-            gp_is_container = validate_pwview_seh(gp_weak.px, vtable_dock_container);
-        }
+inline BoothSplitHostInfo classify_booth_host_seh(
+    const void* booth,
+    uintptr_t vtable_pwbooth,
+    uintptr_t vtable_pwdock,
+    uintptr_t vtable_dock_container,
+    void*& out_parent_dock
+) noexcept {
+    out_parent_dock = nullptr;
+    uint32_t bflags = 0u;
+    if (!read_booth_flags_seh(booth, vtable_pwbooth, bflags)) {
+        return {};
     }
-
-    return is_nested_split_dock_structure(
-        orient, flags, parent_is_pwdock, p_orient, p_flags, gp_is_container);
+    BoostSp p_weak{};
+    int32_t p_uses = 0;
+    if (!read_pwview_parent_weak_seh(booth, p_weak) || !p_weak.px ||
+        !read_sp_uses_seh(p_weak.ctrl, p_uses) || p_uses <= 0) {
+        return {};
+    }
+    DockChainNode chain[kMaxNestingDepth + 4u]{};
+    const size_t n = read_dock_ancestor_chain_seh(
+        p_weak.px, vtable_pwdock, vtable_dock_container, chain, kMaxNestingDepth + 4u);
+    BoothSplitHostInfo info = classify_booth_split_host(bflags, chain, n);
+    if (info.eligible) {
+        out_parent_dock = p_weak.px;
+    }
+    return info;
 }
 
 inline bool read_pwview_rect_seh(const void* view, RectI& out_rect) noexcept {
@@ -1958,6 +2798,7 @@ public:
             } else {
                 ini_path_.clear();
             }
+            loaded_persisted_.clear();
         }
         {
             std::lock_guard<std::mutex> glk(geom_mu_);
@@ -1965,17 +2806,21 @@ public:
             cached_union_screen_rc_ = {};
         }
         cur_sizewe_            = LoadCursorW(nullptr, MAKEINTRESOURCEW(32644) /* IDC_SIZEWE */);
+        cur_sizens_            = LoadCursorW(nullptr, MAKEINTRESOURCEW(32645) /* IDC_SIZENS */);
         last_geom_refresh_ms_  = 0;
         last_empty_probe_ms_   = 0;
+        enabled_latch_.store(true, std::memory_order_release);
         has_live_splits_.store(false, std::memory_order_release);
         geom_dirty_.store(csp_base != 0, std::memory_order_release);
         needs_startup_heal_.store(csp_base != 0, std::memory_order_release);
+        load_persisted_splits_best_effort();
         initialized_.store(csp_base != 0, std::memory_order_release);
     }
 
     void shutdown() noexcept {
         initialized_.store(false, std::memory_order_release);
         needs_startup_heal_.store(false, std::memory_order_release);
+        enabled_latch_.store(false, std::memory_order_release);
         // Release active drag strong ref & Win32 capture BEFORE clearing base_!
         abort_active_drag_and_hover(false);
         {
@@ -1990,6 +2835,7 @@ public:
             pending_               = {};
             last_parent_dock_id_   = 0;
             registry_.clear();
+            loaded_persisted_.clear();
             base_                  = 0;
             vtable_pwdock_         = 0;
             vtable_dock_container_ = 0;
@@ -2002,6 +2848,19 @@ public:
     void set_min_pane_width(uint32_t min_w_px) noexcept {
         const uint32_t clamped = std::clamp(min_w_px, kMinAllowedMinWidthPx, kMaxAllowedMinWidthPx);
         min_pane_width_.store(clamped, std::memory_order_relaxed);
+    }
+
+    uint32_t min_pane_width() const noexcept {
+        return min_pane_width_.load(std::memory_order_relaxed);
+    }
+
+    void set_min_pane_height(uint32_t min_h_px) noexcept {
+        const uint32_t clamped = std::clamp(min_h_px, kMinAllowedMinHeightPx, kMaxAllowedMinHeightPx);
+        min_pane_height_.store(clamped, std::memory_order_relaxed);
+    }
+
+    uint32_t min_pane_height() const noexcept {
+        return min_pane_height_.load(std::memory_order_relaxed);
     }
 
     VerticalPanelDockStats stats() const noexcept {
@@ -2029,12 +2888,33 @@ public:
     }
 
     void on_settings_changed(bool enabled) noexcept {
+        enabled_latch_.store(enabled, std::memory_order_release);
         if (!enabled) {
             clear_pending();
-            abort_active_drag_and_hover(false);
+            abort_active_drag_and_hover(true /* revert in-progress drag widths */);
+            {
+                std::lock_guard<std::mutex> glk(geom_mu_);
+                cached_splits_.clear();
+                cached_union_screen_rc_ = {};
+            }
+            has_live_splits_.store(false, std::memory_order_release);
         } else {
             geom_dirty_.store(true, std::memory_order_release);
         }
+    }
+
+    bool is_enabled() const noexcept {
+        return enabled_latch_.load(std::memory_order_acquire);
+    }
+
+    bool has_visible_overlay_state() const noexcept {
+        return divider_dragging_.load(std::memory_order_acquire) ||
+               hover_active_.load(std::memory_order_acquire);
+    }
+
+    std::vector<PersistedSplitEntry> loaded_persisted_splits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return loaded_persisted_;
     }
 
     bool has_pending_split() const noexcept {
@@ -2047,17 +2927,18 @@ public:
     }
 
     // Queried by BOTH iat_SetClassLongPtrW(GCLP_HCURSOR) and iat_SetCursor via
-    // resolve_overlay_desired_cursor() so CSP never stomps IDC_SIZEWE back to IDC_ARROW
-    // while hovering or dragging a side-by-side vertical divider.
+    // resolve_overlay_desired_cursor() so CSP never stomps IDC_SIZEWE / IDC_SIZENS
+    // back to IDC_ARROW while hovering or dragging any horizontal or vertical split divider.
     HCURSOR desired_cursor_for_hwnd(HWND hwnd, const POINT* opt_spt = nullptr) const noexcept {
-        if (!initialized_.load(std::memory_order_acquire)) return nullptr;
-        HCURSOR cur = get_sizewe_cursor();
-        if (!cur) return nullptr;
+        if (!initialized_.load(std::memory_order_acquire) || !enabled_latch_.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
 
         if (divider_dragging_.load(std::memory_order_acquire)) {
             HWND dh = drag_host_hwnd_.load(std::memory_order_acquire);
             if (dh && (!hwnd || hwnd == dh || IsChild(dh, hwnd))) {
-                return cur;
+                const DockOrient d_ori = static_cast<DockOrient>(drag_orient_.load(std::memory_order_acquire));
+                return get_cursor_for_orient(d_ori);
             }
         }
         if (!has_live_splits_.load(std::memory_order_acquire)) {
@@ -2071,7 +2952,10 @@ public:
             return nullptr;
         }
 
-        HWND hit_host = nullptr;
+        HWND       best_host  = nullptr;
+        DockOrient best_ori   = DockOrient::Horizontal;
+        int32_t    best_dist  = INT32_MAX;
+        uint32_t   best_depth = 0u;
         {
             std::lock_guard<std::mutex> glk(geom_mu_);
             if (!cached_union_screen_rc_.contains(spt.x, spt.y)) {
@@ -2082,30 +2966,38 @@ public:
                 if (hwnd && hwnd != g.host_hwnd && !IsChild(g.host_hwnd, hwnd)) continue;
                 if (!g.dock_screen_rc.contains(spt.x, spt.y)) continue;
                 const int32_t hh = std::clamp<int32_t>(g.half_hit_px, kMinDividerHalfHitPx, kMaxDividerHalfHitPx);
+                const bool is_horiz = (g.orient == DockOrient::Horizontal);
                 for (uint32_t i = 0; i + 1u < g.pane_count; ++i) {
-                    const RectI& lrc = g.pane_screen_rcs[i];
-                    const RectI& rrc = g.pane_screen_rcs[i + 1u];
-                    if (lrc.empty() || rrc.empty()) continue;
-                    const int32_t seam_x = (lrc.right + rrc.left) / 2;
-                    if (std::abs(spt.x - seam_x) <= hh) {
-                        hit_host = g.host_hwnd;
-                        break;
+                    const RectI& a_rc = g.pane_screen_rcs[i];
+                    const RectI& b_rc = g.pane_screen_rcs[i + 1u];
+                    if (a_rc.empty() || b_rc.empty()) continue;
+                    const int32_t seam = is_horiz ? ((a_rc.right + b_rc.left) / 2)
+                                                  : ((a_rc.bottom + b_rc.top) / 2);
+                    const int32_t dist = is_horiz ? std::abs(spt.x - seam)
+                                                  : std::abs(spt.y - seam);
+                    if (dist <= hh &&
+                        (!best_host || dist < best_dist || (dist == best_dist && g.depth > best_depth))) {
+                        best_dist  = dist;
+                        best_depth = g.depth;
+                        best_host  = g.host_hwnd;
+                        best_ori   = g.orient;
                     }
                 }
-                if (hit_host) break;
             }
         }
 
-        if (hit_host && is_cursor_on_host(hit_host, spt)) {
-            return cur;
+        if (best_host && is_cursor_on_host(best_host, spt)) {
+            return get_cursor_for_orient(best_ori);
         }
         return nullptr;
     }
 
     // Native mouse, Windows Ink (WM_POINTER*), and Wintab (WT_PACKET) hover & drag
-    // handler for side-by-side vertical dividers (invoked from detour_pretranslate_msg).
+    // handler for both horizontal-split (vertical seam) and vertical-split (horizontal seam)
+    // dividers (invoked from detour_pretranslate_msg).
     bool handle_pretranslate_msg(MSG* msg, bool enabled) noexcept {
-        if (!msg || !enabled || !initialized_.load(std::memory_order_acquire) || !base_) {
+        if (!msg || !enabled || !enabled_latch_.load(std::memory_order_acquire) ||
+            !initialized_.load(std::memory_order_acquire) || !base_) {
             if (divider_dragging_.load(std::memory_order_relaxed) ||
                 hover_active_.load(std::memory_order_relaxed)) {
                 abort_active_drag_and_hover(false);
@@ -2115,7 +3007,7 @@ public:
 
         const UINT m = msg->message;
 
-        // 1. Active vertical divider drag takes strict priority until release/cancel.
+        // 1. Active divider drag takes strict priority until release/cancel.
         if (drag_session_.active()) {
             if (!drag_dock_sp_.px || !drag_host_ || !IsWindow(drag_host_) || !IsWindowVisible(drag_host_)) {
                 finish_divider_drag_ui_thread(false);
@@ -2128,8 +3020,9 @@ public:
                 }
                 POINT spt{};
                 if (!GetCursorPos(&spt)) spt = msg->pt;
-                update_divider_drag_ui_thread(spt.x);
-                if (HCURSOR cur = get_sizewe_cursor()) {
+                const int32_t drag_coord = (drag_session_.orient() == DockOrient::Vertical) ? spt.y : spt.x;
+                update_divider_drag_ui_thread(drag_coord);
+                if (HCURSOR cur = get_cursor_for_orient(drag_session_.orient())) {
                     apply_hover_cursor(drag_host_, cur);
                     if (GetCursor() != cur) SetCursor(cur);
                 }
@@ -2245,7 +3138,9 @@ public:
                 !hover_active_.load(std::memory_order_relaxed) ||
                 hover_hit_.split_dock_id != hit.split_dock_id ||
                 hover_hit_.divider_index != hit.divider_index ||
+                hover_hit_.orient != hit.orient ||
                 hover_hit_.seam_x != hit.seam_x ||
+                hover_hit_.seam_y != hit.seam_y ||
                 hover_host_ != hit_geom.host_hwnd;
 
             if (entered_or_changed) {
@@ -2254,21 +3149,16 @@ public:
                 }
                 hover_hit_  = hit;
                 hover_host_ = hit_geom.host_hwnd;
-                hover_strip_client_rc_ = compute_divider_client_strip(hit_geom, hit.seam_x);
-
-                hover_host_hwnd_.store(hit_geom.host_hwnd, std::memory_order_release);
-                hover_seam_client_x_.store(
-                    (hover_strip_client_rc_.left + hover_strip_client_rc_.right) / 2,
-                    std::memory_order_relaxed);
-                hover_client_top_.store(hover_strip_client_rc_.top, std::memory_order_relaxed);
-                hover_client_bottom_.store(hover_strip_client_rc_.bottom, std::memory_order_relaxed);
+                const int32_t seam_screen = (hit.orient == DockOrient::Vertical) ? hit.seam_y : hit.seam_x;
+                hover_strip_client_rc_ = compute_divider_client_strip(hit_geom, seam_screen);
+                publish_hover_overlay_atomics(hit_geom.host_hwnd, hit.orient, hover_strip_client_rc_);
                 hover_active_.store(true, std::memory_order_release);
 
                 st_divider_hover_hits_.fetch_add(1, std::memory_order_relaxed);
                 invalidate_divider_strip(hover_host_, hover_strip_client_rc_);
             }
 
-            if (HCURSOR cur = get_sizewe_cursor()) {
+            if (HCURSOR cur = get_cursor_for_orient(hit.orient)) {
                 apply_hover_cursor(is_wintab_pkt ? hit_geom.host_hwnd : msg->hwnd, cur);
                 if (GetCursor() != cur) SetCursor(cur);
             }
@@ -2276,40 +3166,54 @@ public:
         }
 
         if (is_down) {
-            return begin_divider_drag_ui_thread(hit_geom, hit, spt.x);
+            const int32_t start_coord = (hit.orient == DockOrient::Vertical) ? spt.y : spt.x;
+            return begin_divider_drag_ui_thread(hit_geom, hit, start_coord);
         }
         return false;
     }
 
-    // Optional native-themed hover/active vertical seam highlight (0 cost at rest!).
+    // Optional native-themed hover/active seam highlight (vertical or horizontal; 0 cost at rest!).
     bool needs_overlay_in_rect(HWND blit_hwnd, const RECT* blit_rc, bool enabled) const noexcept {
-        if (!enabled || !blit_hwnd || !initialized_.load(std::memory_order_acquire)) return false;
+        if (!enabled || !blit_hwnd || !initialized_.load(std::memory_order_acquire) ||
+            !enabled_latch_.load(std::memory_order_acquire)) {
+            return false;
+        }
         const bool active = divider_dragging_.load(std::memory_order_acquire) ||
                             hover_active_.load(std::memory_order_acquire);
         if (!active) return false;
         HWND h = hover_host_hwnd_.load(std::memory_order_acquire);
         if (blit_hwnd != h) return false;
-        const int32_t sx = hover_seam_client_x_.load(std::memory_order_relaxed);
-        const int32_t t  = hover_client_top_.load(std::memory_order_relaxed);
-        const int32_t b  = hover_client_bottom_.load(std::memory_order_relaxed);
-        if (b <= t) return false;
+        const int32_t l = hover_client_left_.load(std::memory_order_relaxed);
+        const int32_t t = hover_client_top_.load(std::memory_order_relaxed);
+        const int32_t r = hover_client_right_.load(std::memory_order_relaxed);
+        const int32_t b = hover_client_bottom_.load(std::memory_order_relaxed);
+        if (r <= l || b <= t) return false;
         if (!blit_rc) return true;
-        return blit_rc->left <= (sx + 3) && blit_rc->right >= (sx - 3) &&
-               blit_rc->top < b && blit_rc->bottom > t;
+        return blit_rc->left < r && blit_rc->right > l &&
+               blit_rc->top  < b && blit_rc->bottom > t;
     }
 
     void draw_divider_overlay(HDC hdc, HWND blit_hwnd, const RECT* blit_rc, bool enabled) const noexcept {
         if (!hdc || !needs_overlay_in_rect(blit_hwnd, blit_rc, enabled)) return;
-        const bool is_drag = divider_dragging_.load(std::memory_order_acquire);
-        const int32_t sx   = hover_seam_client_x_.load(std::memory_order_relaxed);
-        const int32_t top  = hover_client_top_.load(std::memory_order_relaxed);
-        const int32_t bot  = hover_client_bottom_.load(std::memory_order_relaxed);
-        if (bot <= top) return;
+        const bool is_drag    = divider_dragging_.load(std::memory_order_acquire);
+        const DockOrient ori  = static_cast<DockOrient>(hover_orient_.load(std::memory_order_relaxed));
+        const int32_t l       = hover_client_left_.load(std::memory_order_relaxed);
+        const int32_t t       = hover_client_top_.load(std::memory_order_relaxed);
+        const int32_t r       = hover_client_right_.load(std::memory_order_relaxed);
+        const int32_t b       = hover_client_bottom_.load(std::memory_order_relaxed);
+        if (r <= l || b <= t) return;
 
         const VerticalDockThemeMetrics tm = build_theme_metrics(
             query_csp_theme(reinterpret_cast<const uint8_t*>(base_)), 1.0f);
         const COLORREF col = resolve_divider_theme_color(tm, true, is_drag);
-        RECT bar{ sx - 1, top, sx + (is_drag ? 2 : 1), bot };
+        RECT bar{};
+        if (ori == DockOrient::Vertical) {
+            const int32_t cy = (t + b) / 2;
+            bar = { l, cy - 1, r, cy + (is_drag ? 2 : 1) };
+        } else {
+            const int32_t cx = (l + r) / 2;
+            bar = { cx - 1, t, cx + (is_drag ? 2 : 1), b };
+        }
         HBRUSH br = CreateSolidBrush(col);
         if (br) {
             FillRect(hdc, &bar, br);
@@ -2339,7 +3243,8 @@ public:
         void* drop_evt,
         bool enabled
     ) noexcept {
-        if (!enabled || !initialized_.load(std::memory_order_acquire) || !booth_this || !drop_evt) {
+        if (!enabled || !enabled_latch_.load(std::memory_order_acquire) ||
+            !initialized_.load(std::memory_order_acquire) || !booth_this || !drop_evt) {
             if (!enabled) clear_pending();
             return orig_fn(booth_this, drop_evt);
         }
@@ -2351,75 +3256,92 @@ public:
 
         st_hittest_calls_.fetch_add(1, std::memory_order_relaxed);
 
-        // Target must be a valid docked PWBooth whose direct parent is a valid PWDock.
-        if (!seh::validate_pwbooth_seh(booth_this, vtable_pwbooth_)) {
+        // Classify target booth & its parent dock chain: accepts side columns
+        // (PWDockContainer -> Vertical PWDock), bottom/center vertical dock
+        // (OuterHorizShell -> CenterVertShell 0x1A3 -> docked PWBooth), AND any
+        // managed nested Horizontal or Vertical split dock (depth <= kMaxNestingDepth).
+        // Strictly excludes main-window shell docks, Command Bar (0x140), and floating windows (0xC0).
+        void* parent_dock_px = nullptr;
+        const BoothSplitHostInfo host = seh::classify_booth_host_seh(
+            booth_this, vtable_pwbooth_, vtable_pwdock_, vtable_dock_container_, parent_dock_px);
+        if (!host.eligible || !parent_dock_px) {
             return orig_fn(booth_this, drop_evt);
         }
 
-        BoostSp parent_weak{};
-        if (!seh::read_pwview_parent_weak_seh(booth_this, parent_weak) || !parent_weak.px) {
-            return orig_fn(booth_this, drop_evt);
-        }
-
-        DockOrient parent_orient = DockOrient::Vertical;
+        DockOrient parent_orient = host.parent_orient;
         uint32_t   parent_flags  = 0;
         uint32_t   parent_slots  = 0;
-        if (!seh::read_pwdock_info_seh(parent_weak.px, vtable_pwdock_, parent_orient, parent_flags, parent_slots)) {
+        if (!seh::read_pwdock_info_seh(parent_dock_px, vtable_pwdock_, parent_orient, parent_flags, parent_slots)) {
             return orig_fn(booth_this, drop_evt);
         }
 
-        // Only operate inside vertical palette dock columns (inside PWDockContainer)
-        // OR nested horizontal split rows (tracked OR structurally detected after
-        // hot-reload). Strictly excludes CSP's main-window shell docks and floating docks.
-        bool parent_is_nested_split = false;
-        if (parent_orient == DockOrient::Horizontal) {
-            parent_is_nested_split = is_tracked_or_structural_split_dock(parent_weak.px);
-            if (!parent_is_nested_split) {
-                return orig_fn(booth_this, drop_evt);
-            }
-        } else {
-            if ((parent_flags & dock_flags::kMainShellMask) != 0u) {
-                return orig_fn(booth_this, drop_evt);
-            }
-            BoostSp gp_weak{};
-            int32_t gp_uses = 0;
-            if (!seh::read_pwview_parent_weak_seh(parent_weak.px, gp_weak) ||
-                !seh::read_sp_uses_seh(gp_weak.ctrl, gp_uses) || gp_uses <= 0 ||
-                !seh::validate_pwview_seh(gp_weak.px, vtable_dock_container_)) {
-                return orig_fn(booth_this, drop_evt);
-            }
-        }
+        // Determine which axes this booth may split along:
+        //   - Top-level SideColumn or BottomDock (Vertical host): Left/Right creates a Horizontal split.
+        //   - Managed Horizontal split: Left/Right inserts into the row (up to kMaxSplitPanesPerRow);
+        //     Top/Bottom creates a nested Vertical sub-split (up to kMaxNestingDepth).
+        //   - Managed Vertical nested sub-split: Top/Bottom inserts into the sub-column;
+        //     Left/Right creates a nested Horizontal sub-split (up to kMaxNestingDepth).
+        const bool allow_lr = (host.parent_is_nested_split && parent_orient == DockOrient::Horizontal)
+            ? (parent_slots < kMaxSplitPanesPerRow)
+            : (host.nesting_depth < kMaxNestingDepth);
+        const bool allow_tb = host.parent_is_nested_split &&
+            ((parent_orient == DockOrient::Vertical)
+                ? (parent_slots < kMaxSplitPanesPerRow)
+                : (host.nesting_depth < kMaxNestingDepth));
 
-        // Unpack CSP's drop query and evaluate our Left/Right split zone inside SEH.
         HitTestEvalOut eval{};
         DropZoneConfig dz_cfg{};
-        dz_cfg.min_pane_width_px = static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+        dz_cfg.min_pane_width_px        = static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+        dz_cfg.min_pane_height_px       = static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed));
+        dz_cfg.allow_vertical_sub_split = allow_tb;
+        dz_cfg.existing_panes_in_col    = (host.parent_is_nested_split && parent_orient == DockOrient::Vertical)
+            ? std::max<uint32_t>(1u, parent_slots) : 1u;
 
-        const uint32_t existing_in_row = parent_is_nested_split ? std::max<uint32_t>(1u, parent_slots) : 1u;
+        const uint32_t existing_in_row = (host.parent_is_nested_split && parent_orient == DockOrient::Horizontal)
+            ? std::max<uint32_t>(1u, parent_slots) : 1u;
         const bool handled = eval_and_pack_drop_view_seh(
-            booth_this, drop_evt, dz_cfg, existing_in_row, eval);
+            booth_this, drop_evt, dz_cfg, existing_in_row,
+            allow_lr, allow_tb, host.parent_is_nested_split, parent_orient, eval);
 
-        if (handled && (eval.hit.zone == DropZoneKind::LeftSplit || eval.hit.zone == DropZoneKind::RightSplit)) {
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                pending_.active       = true;
-                pending_.target_booth = booth_this;
-                pending_.parent_dock  = parent_weak.px;
-                pending_.dragged_view = eval.dragged_view_px;
-                pending_.side         = (eval.hit.zone == DropZoneKind::LeftSplit) ? SplitSide::Left : SplitSide::Right;
-                pending_.marker_type  = eval.hit.marker_type;
-                pending_.tick_ms      = GetTickCount64();
+        if (handled) {
+            SplitEdge edge = SplitEdge::Left;
+            bool is_split_hit = false;
+            switch (eval.hit.zone) {
+                case DropZoneKind::LeftSplit:  edge = SplitEdge::Left;   is_split_hit = true; break;
+                case DropZoneKind::RightSplit: edge = SplitEdge::Right;  is_split_hit = true; break;
+                case DropZoneKind::TopEdge:    edge = SplitEdge::Top;    is_split_hit = allow_tb; break;
+                case DropZoneKind::BottomEdge: edge = SplitEdge::Bottom; is_split_hit = allow_tb; break;
+                default: break;
             }
-            st_hittest_lr_hits_.fetch_add(1, std::memory_order_relaxed);
-            return 1;
+            if (is_split_hit) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pending_.active       = true;
+                    pending_.target_booth = booth_this;
+                    pending_.parent_dock  = parent_dock_px;
+                    pending_.dragged_view = eval.dragged_view_px;
+                    pending_.edge         = edge;
+                    pending_.side         = split_edge_is_before(edge) ? SplitSide::Left : SplitSide::Right;
+                    pending_.host_kind    = host.host_kind;
+                    pending_.marker_type  = eval.hit.marker_type;
+                    pending_.tick_ms      = GetTickCount64();
+                }
+                st_hittest_lr_hits_.fetch_add(1, std::memory_order_relaxed);
+                return 1;
+            }
         }
 
-        // Cursor moved out of Left/Right split strip -> clear stale pending split for this booth.
+        // Cursor moved out of split strip -> clear stale pending split for this booth.
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (pending_.active && pending_.target_booth == booth_this) {
                 pending_ = {};
             }
+        }
+        // On the reserved outer perpendicular rim of a nested split pane, return 0 so the
+        // enclosing parent PWDock's edge check (0x1C70920) can still accept full-span inserts.
+        if (eval.hit.passthrough_to_parent) {
+            return 0;
         }
         return orig_fn(booth_this, drop_evt);
     }
@@ -2447,7 +3369,7 @@ public:
         //   (1) defer any split collapse until AFTER orig_fn finishes inserting
         //       the dragged view (fixes Tool Settings orphan bug when dropping
         //       onto insert_before_view == split_dock or tab-merging in-row!),
-        //   (2) collapse any pre-existing split row left with 1 pane cleanly,
+        //   (2) collapse any pre-existing split row/sub-column left with 1 pane cleanly,
         //   (3) verify & self-heal dragged_view if anything ever orphaned it.
         void* dragged_px_watch   = nullptr;
         void* source_old_parent  = nullptr;
@@ -2464,7 +3386,7 @@ public:
             }
         }
 
-        if (!enabled) {
+        if (!enabled || !enabled_latch_.load(std::memory_order_acquire)) {
             clear_pending();
             {
                 ScopedDeferredReconcile defer_guard(this);
@@ -2476,7 +3398,7 @@ public:
             return;
         }
 
-        // Read drop result fields under SEH to match our pending vertical split.
+        // Read drop result fields under SEH to match our pending split (L/R/T/B).
         void*   res_target_px = nullptr;
         int32_t res_marker    = 0;
         int32_t res_kind      = 0;
@@ -2499,10 +3421,15 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             const uint64_t now = GetTickCount64();
+            const bool is_valid_split_marker =
+                (res_marker == static_cast<int32_t>(DropMarkerType::LeftVertical) ||
+                 res_marker == static_cast<int32_t>(DropMarkerType::RightVertical) ||
+                 res_marker == static_cast<int32_t>(DropMarkerType::HorizontalBar) ||
+                 res_marker == static_cast<int32_t>(DropMarkerType::BottomHorizBar));
             if (pending_.active &&
                 res_kind == static_cast<int32_t>(DropActionKind::TabMerge) &&
-                (res_marker == static_cast<int32_t>(DropMarkerType::LeftVertical) ||
-                 res_marker == static_cast<int32_t>(DropMarkerType::RightVertical)) &&
+                is_valid_split_marker &&
+                res_marker == static_cast<int32_t>(pending_.marker_type) &&
                 pending_.target_booth == res_target_px &&
                 pending_.dragged_view == dragged_px &&
                 (now - pending_.tick_ms) <= 5000ULL) {
@@ -2516,8 +3443,7 @@ public:
         if (!matched.active) {
             // CRITICAL ROOT-CAUSE FIX:
             // Wrap stock PWBooth::ExecuteDrop in ScopedDeferredReconcile so any
-            // PWDock::OnChildRemoved fired mid-drop (e.g. during DetachTab +
-            // WrapInBooth before PWDock::InsertBefore) NEVER removes split_dock
+            // PWDock::OnChildRemoved fired mid-drop NEVER removes split_dock
             // while drop_result.insert_before_view still references it.
             {
                 ScopedDeferredReconcile defer_guard(this);
@@ -2529,20 +3455,20 @@ public:
             return;
         }
 
-        // Execute native PWDock(orient=1) split creation or append inside SEH with
-        // deferred-reconciliation guard so transient 1-slot states during same-row
-        // reorder or tab detach never collapse mid-mutation.
+        // Execute native PWDock (Horizontal OR nested Vertical) split creation or append
+        // inside SEH with deferred-reconciliation guard.
         SplitExecOutcome exec{};
-        const int32_t min_w = static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+        const DockOrient split_orient = split_edge_orient(matched.edge);
+        const int32_t min_ext = (split_orient == DockOrient::Vertical)
+            ? static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed))
+            : static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
         bool ok = false;
         {
             ScopedDeferredReconcile defer_guard(this);
-            ok = execute_vertical_split_seh(
-                source_booth, dragged_view_byval, matched.target_booth, matched.side, min_w, exec);
+            ok = execute_panel_split_seh(
+                source_booth, dragged_view_byval, matched.target_booth, matched.edge, min_ext, exec);
 
             if (!ok && !exec.consumed_dragged_sp) {
-                // We did not consume dragged_view_byval yet; fall back to stock drop
-                // STILL inside defer_guard so split_dock stays intact during orig_fn!
                 orig_fn(source_booth, dragged_view_byval, drag_rect, drop_result_raw);
             }
         }
@@ -2554,19 +3480,28 @@ public:
             return;
         }
 
-        // Update registry and remember last parent column outside SEH.
+        // Update registry (supporting both flat inserts and recursive nested subdivisions).
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (exec.parent_dock_id != 0) {
+            if (exec.parent_dock_id != 0 && matched.host_kind == SplitHostKind::SideColumn) {
                 last_parent_dock_id_ = exec.parent_dock_id;
             }
             if (exec.created_new_split) {
-                const uint64_t left_id  = (matched.side == SplitSide::Left) ? exec.dropped_booth_id : exec.target_booth_id;
-                const uint64_t right_id = (matched.side == SplitSide::Left) ? exec.target_booth_id  : exec.dropped_booth_id;
-                registry_.create_split(exec.split_dock_id, exec.parent_dock_id, left_id, right_id, min_w);
+                if (registry_.is_tracked(exec.parent_dock_id)) {
+                    registry_.subdivide_pane(
+                        exec.parent_dock_id, exec.target_booth_id,
+                        exec.split_dock_id, exec.dropped_booth_id,
+                        matched.edge, min_ext);
+                } else {
+                    const uint64_t first_id  = split_edge_is_before(matched.edge) ? exec.dropped_booth_id : exec.target_booth_id;
+                    const uint64_t second_id = split_edge_is_before(matched.edge) ? exec.target_booth_id  : exec.dropped_booth_id;
+                    registry_.create_split(
+                        exec.split_dock_id, exec.parent_dock_id,
+                        first_id, second_id, min_ext, {}, split_orient, matched.host_kind);
+                }
             } else {
-                registry_.insert_pane_into_split(
-                    exec.split_dock_id, exec.target_booth_id, exec.dropped_booth_id, matched.side, min_w);
+                registry_.insert_pane_into_split_edge(
+                    exec.split_dock_id, exec.target_booth_id, exec.dropped_booth_id, matched.edge, min_ext);
             }
         }
         if (exec.created_new_split) {
@@ -2575,7 +3510,7 @@ public:
             st_splits_appended_.fetch_add(1, std::memory_order_relaxed);
         }
 
-        // Verify source split row (if different and not already drained) and guard
+        // Verify source split (if different and not already drained) and guard
         // against any orphaned dragged palette.
         if (source_old_parent && reinterpret_cast<uint64_t>(source_old_parent) != exec.split_dock_id) {
             reconcile_split_after_removal(source_old_parent, source_booth);
@@ -2663,6 +3598,8 @@ private:
         void*          parent_dock  = nullptr;
         void*          dragged_view = nullptr;
         SplitSide      side         = SplitSide::Left;
+        SplitEdge      edge         = SplitEdge::Left;
+        SplitHostKind  host_kind    = SplitHostKind::SideColumn;
         DropMarkerType marker_type  = DropMarkerType::None;
         uint64_t       tick_ms      = 0;
     };
@@ -2673,12 +3610,13 @@ private:
     };
 
     struct SplitExecOutcome {
-        bool     consumed_dragged_sp = false;
-        bool     created_new_split   = false;
-        uint64_t split_dock_id       = 0;
-        uint64_t parent_dock_id      = 0;
-        uint64_t target_booth_id     = 0;
-        uint64_t dropped_booth_id    = 0;
+        bool          consumed_dragged_sp = false;
+        bool          created_new_split   = false;
+        DockOrient    split_orient        = DockOrient::Horizontal;
+        uint64_t      split_dock_id       = 0;
+        uint64_t      parent_dock_id      = 0;
+        uint64_t      target_booth_id     = 0;
+        uint64_t      dropped_booth_id    = 0;
     };
 
     struct SDpiInfo {
@@ -2736,27 +3674,38 @@ private:
     struct SelfHealSnapshot {
         void*    orphan_entries[16]{};
         uint32_t orphan_count     = 0;
-        void*    split_docks[32]{};
+        void*    split_docks[64]{};
         uint32_t split_dock_count = 0;
         void*    best_col_dock    = nullptr;
         int32_t  best_col_x       = 0x7FFFFFFF;
     };
 
     struct LiveSplitGeometry {
-        void*    split_dock    = nullptr;
-        uint64_t split_dock_id = 0;
-        HWND     host_hwnd     = nullptr;
-        RectI    dock_screen_rc{};
-        RectI    dock_client_rc{};
-        int32_t  half_hit_px   = kDefaultDividerHalfHitPx;
-        uint32_t pane_count    = 0;
-        uint64_t pane_ids[kMaxSplitPanesPerRow]{};
-        RectI    pane_screen_rcs[kMaxSplitPanesPerRow]{};
+        void*      split_dock    = nullptr;
+        uint64_t   split_dock_id = 0;
+        HWND       host_hwnd     = nullptr;
+        DockOrient orient        = DockOrient::Horizontal;
+        uint32_t   depth         = 1u;
+        RectI      dock_screen_rc{};
+        RectI      dock_client_rc{};
+        int32_t    half_hit_px   = kDefaultDividerHalfHitPx;
+        uint32_t   pane_count    = 0;
+        uint64_t   pane_ids[kMaxSplitPanesPerRow]{};
+        RectI      pane_screen_rcs[kMaxSplitPanesPerRow]{};
     };
 
     HCURSOR get_sizewe_cursor() const noexcept {
         HCURSOR c = cur_sizewe_;
         return c ? c : LoadCursorW(nullptr, MAKEINTRESOURCEW(32644) /* IDC_SIZEWE */);
+    }
+
+    HCURSOR get_sizens_cursor() const noexcept {
+        HCURSOR c = cur_sizens_;
+        return c ? c : LoadCursorW(nullptr, MAKEINTRESOURCEW(32645) /* IDC_SIZENS */);
+    }
+
+    HCURSOR get_cursor_for_orient(DockOrient orient) const noexcept {
+        return (orient == DockOrient::Vertical) ? get_sizens_cursor() : get_sizewe_cursor();
     }
 
     static bool is_cursor_on_host(HWND host, POINT screen_pt) noexcept {
@@ -2767,9 +3716,22 @@ private:
         return (top != nullptr) && (top == host || IsChild(host, top));
     }
 
-    static RectI compute_divider_client_strip(const LiveSplitGeometry& geom, int32_t seam_screen_x) noexcept {
-        const int32_t cx = geom.dock_client_rc.left + (seam_screen_x - geom.dock_screen_rc.left);
+    static RectI compute_divider_client_strip(const LiveSplitGeometry& geom, int32_t seam_screen_pos) noexcept {
+        if (geom.orient == DockOrient::Vertical) {
+            const int32_t cy = geom.dock_client_rc.top + (seam_screen_pos - geom.dock_screen_rc.top);
+            return RectI{ geom.dock_client_rc.left, cy - 4, geom.dock_client_rc.right, cy + 5 };
+        }
+        const int32_t cx = geom.dock_client_rc.left + (seam_screen_pos - geom.dock_screen_rc.left);
         return RectI{ cx - 4, geom.dock_client_rc.top, cx + 5, geom.dock_client_rc.bottom };
+    }
+
+    void publish_hover_overlay_atomics(HWND host, DockOrient orient, const RectI& strip) noexcept {
+        hover_host_hwnd_.store(host, std::memory_order_release);
+        hover_orient_.store(static_cast<int32_t>(orient), std::memory_order_relaxed);
+        hover_client_left_.store(strip.left, std::memory_order_relaxed);
+        hover_client_top_.store(strip.top, std::memory_order_relaxed);
+        hover_client_right_.store(strip.right, std::memory_order_relaxed);
+        hover_client_bottom_.store(strip.bottom, std::memory_order_relaxed);
     }
 
     static void invalidate_divider_strip(HWND host, const RectI& client_strip) noexcept {
@@ -2816,10 +3778,7 @@ private:
         hover_hit_             = {};
         hover_host_            = nullptr;
         hover_strip_client_rc_ = {};
-        hover_host_hwnd_.store(nullptr, std::memory_order_release);
-        hover_seam_client_x_.store(0, std::memory_order_relaxed);
-        hover_client_top_.store(0, std::memory_order_relaxed);
-        hover_client_bottom_.store(0, std::memory_order_relaxed);
+        publish_hover_overlay_atomics(nullptr, DockOrient::Horizontal, {});
         if (!drag_session_.active()) {
             restore_hover_cursor();
         }
@@ -2846,6 +3805,7 @@ private:
                 drag_geom_     = {};
                 divider_dragging_.store(false, std::memory_order_release);
                 drag_host_hwnd_.store(nullptr, std::memory_order_release);
+                drag_orient_.store(static_cast<int32_t>(DockOrient::Horizontal), std::memory_order_release);
             }
         }
         clear_divider_hover_ui_thread();
@@ -2868,9 +3828,13 @@ private:
             uint32_t   flags  = 0;
             uint32_t   slots  = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, orient, flags, slots) ||
-                orient != DockOrient::Horizontal ||
                 (flags & dock_flags::kMainShellMask) != 0u ||
                 slots < 2u) {
+                return false;
+            }
+            const NestedSplitClassification nc = seh::classify_nested_split_dock_seh(
+                split_dock, vtable_pwdock_, vtable_dock_container_);
+            if (!nc.is_managed_split) {
                 return false;
             }
             if (fn_at<FnIsTreeVis>(rva::kHelperViewIsTreeVisible)(split_dock) == 0) {
@@ -2933,6 +3897,8 @@ private:
             out.split_dock     = split_dock;
             out.split_dock_id  = reinterpret_cast<uint64_t>(split_dock);
             out.host_hwnd      = host;
+            out.orient         = orient;
+            out.depth          = nc.nesting_depth;
             out.dock_screen_rc = dock_screen;
             out.dock_client_rc = dock_win;
             out.half_hit_px    = std::clamp<int32_t>(
@@ -2966,11 +3932,17 @@ private:
         }
     }
 
-    // Relaxes child PWBooth SDockSlot::minW (+0x30, stock 168px) down to <= max_allowed_min_w
-    // on a nested horizontal split PWDock so neither CSP's native LayoutSolver nor our divider
-    // drag handler is deadlocked inside ~236-336px palette dock columns.
-    bool relax_split_dock_min_widths_seh(void* split_dock, int32_t max_allowed_min_w) const noexcept {
-        if (!base_ || !split_dock || !vtable_pwdock_ || max_allowed_min_w < 16) return false;
+    // Relaxes child SDockSlot::minW (+0x30 for Horizontal splits) or minH (+0x40 for
+    // Vertical nested splits) down to <= max_allowed_min_px so neither CSP's native
+    // LayoutSolver nor our divider drag handler deadlocks inside narrow/nested splits.
+    bool relax_split_dock_min_sizes_seh(
+        void* split_dock,
+        int32_t max_allowed_min_px,
+        uint32_t rec_depth = 0u
+    ) const noexcept {
+        if (!base_ || !split_dock || !vtable_pwdock_ || max_allowed_min_px < 16 || rec_depth > kMaxNestingDepth) {
+            return false;
+        }
         __try {
             using FnSLengthGetPx = int32_t(__fastcall*)(const void*);
             using FnSLengthSetPx = void(__fastcall*)(void*, int32_t);
@@ -2979,7 +3951,6 @@ private:
             uint32_t   flags  = 0;
             uint32_t   slots  = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, orient, flags, slots) ||
-                orient != DockOrient::Horizontal ||
                 (flags & dock_flags::kMainShellMask) != 0u ||
                 slots < 2u) {
                 return false;
@@ -2992,16 +3963,20 @@ private:
                 return false;
             }
 
+            const size_t min_off = (orient == DockOrient::Vertical) ? off::kSlotMinH : off::kSlotMinW;
             auto fn_get = fn_at<FnSLengthGetPx>(rva::kHelperSLengthGetPx);
             auto fn_set = fn_at<FnSLengthSetPx>(rva::kHelperSLengthSetPx);
 
             for (uint32_t i = 0; i < slots; ++i) {
                 const uintptr_t slot_addr = beg + static_cast<size_t>(i) * off::kSlotSize;
                 if (slot_addr + off::kSlotSize > end) break;
-                void* min_w_len = reinterpret_cast<void*>(slot_addr + off::kSlotMinW);
-                const int32_t cur_min = fn_get(min_w_len);
-                if (cur_min > max_allowed_min_w) {
-                    fn_set(min_w_len, max_allowed_min_w);
+                void* min_len = reinterpret_cast<void*>(slot_addr + min_off);
+                if (fn_get(min_len) > max_allowed_min_px) {
+                    fn_set(min_len, max_allowed_min_px);
+                }
+                void* child_px = *reinterpret_cast<void* const*>(slot_addr + off::kSlotViewPx);
+                if (child_px && seh::validate_pwdock_seh(child_px, vtable_pwdock_)) {
+                    relax_split_dock_min_sizes_seh(child_px, max_allowed_min_px, rec_depth + 1u);
                 }
             }
             return true;
@@ -3010,26 +3985,50 @@ private:
         }
     }
 
-    // Applies exact side-by-side pane widths live to a nested horizontal split PWDock:
-    //   1. Sets each visible child PWBooth rect via PWView::SetRect (vtable+0x40),
-    //   2. Relaxes SDockSlot::minW (+0x30) <= eff_min_w via SLength::SetPx (0x1A8A170),
-    //   3. Syncs SDockSlot::curW (+0x88) via PWDock::SyncSlotCurrentSizes (0x1C75BA0) so
-    //      sum(slot.curW) == dock_width and future PWDock::Layout preserves exact widths,
-    //   4. On final_commit, refreshes child hit-insets via PWDock::OnHitInsetChanged (0x1C7BB40),
-    //   5. Invalidates split_dock via PWView::Invalidate (0x19EE0C0) + host HWND InvalidateRect.
-    bool apply_split_widths_live_seh(
+    void layout_nested_child_docks_seh(void* view, uint32_t rec_depth = 0u) const noexcept {
+        if (!base_ || !view || !vtable_pwdock_ || rec_depth > kMaxNestingDepth) return;
+        __try {
+            DockOrient o = DockOrient::Vertical;
+            uint32_t   f = 0, slots = 0;
+            if (!seh::read_pwdock_info_seh(view, vtable_pwdock_, o, f, slots) ||
+                (f & dock_flags::kMainShellMask) != 0u) {
+                return;
+            }
+            using FnDockVoid = void(__fastcall*)(void*);
+            fn_at<FnDockVoid>(rva::kHelperDockLayout)(view);
+            for (uint32_t i = 0; i < slots && i < kMaxSplitPanesPerRow; ++i) {
+                BoostSp c{};
+                if (seh::read_pwdock_slot_sp_seh(view, vtable_pwdock_, i, c) && c.px) {
+                    if (seh::validate_pwdock_seh(c.px, vtable_pwdock_)) {
+                        layout_nested_child_docks_seh(c.px, rec_depth + 1u);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    // Applies exact pane widths (Horizontal split) or heights (Vertical nested split) live:
+    //   1. Sets each visible child rect via PWView::SetRect (vtable+0x40),
+    //   2. Recursively reflows any nested child PWDock inside the resized slots,
+    //   3. Relaxes SDockSlot::minW/minH <= eff_min_px via SLength::SetPx,
+    //   4. Syncs SDockSlot::curW/curH via PWDock::SyncSlotCurrentSizes,
+    //   5. On final_commit, refreshes child hit-insets via PWDock::OnHitInsetChanged,
+    //   6. Invalidates split_dock + host HWND.
+    bool apply_split_sizes_live_seh(
         void* split_dock,
         HWND host_hwnd,
+        DockOrient expected_orient,
         const uint64_t* pane_ids,
-        const int32_t* target_widths,
+        const int32_t* target_sizes,
         uint32_t pane_count,
-        int32_t eff_min_w,
+        int32_t eff_min_px,
         bool final_commit,
         RectI* out_dock_screen,
         RectI* out_dock_client,
         RectI* out_pane_screens
     ) noexcept {
-        if (!base_ || !split_dock || !pane_ids || !target_widths ||
+        if (!base_ || !split_dock || !pane_ids || !target_sizes ||
             pane_count < 2u || pane_count > kMaxSplitPanesPerRow) {
             return false;
         }
@@ -3046,7 +4045,7 @@ private:
             uint32_t   flags  = 0;
             uint32_t   slots  = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, orient, flags, slots) ||
-                orient != DockOrient::Horizontal ||
+                orient != expected_orient ||
                 (flags & dock_flags::kMainShellMask) != 0u ||
                 slots < pane_count) {
                 return false;
@@ -3077,16 +4076,17 @@ private:
                 }
             }
 
-            const int32_t dock_w = dock_local.width();
-            int32_t applied_w[kMaxSplitPanesPerRow]{};
-            int32_t used_w = 0;
+            const bool is_horiz = (orient == DockOrient::Horizontal);
+            const int32_t dock_ext = is_horiz ? dock_local.width() : dock_local.height();
+            int32_t applied[kMaxSplitPanesPerRow]{};
+            int32_t used = 0;
             for (uint32_t k = 0; k < pane_count; ++k) {
                 if (k + 1u == pane_count) {
-                    applied_w[k] = std::max<int32_t>(1, dock_w - used_w);
+                    applied[k] = std::max<int32_t>(1, dock_ext - used);
                 } else {
-                    const int32_t max_here = std::max<int32_t>(1, dock_w - used_w - static_cast<int32_t>(pane_count - 1u - k));
-                    applied_w[k] = std::clamp<int32_t>(target_widths[k], 1, max_here);
-                    used_w += applied_w[k];
+                    const int32_t max_here = std::max<int32_t>(1, dock_ext - used - static_cast<int32_t>(pane_count - 1u - k));
+                    applied[k] = std::clamp<int32_t>(target_sizes[k], 1, max_here);
+                    used += applied[k];
                 }
             }
 
@@ -3095,20 +4095,27 @@ private:
             const uintptr_t slots_end = *reinterpret_cast<const uintptr_t*>(db + off::kDockSlotsEnd);
             auto fn_get_px = fn_at<FnSLengthGetPx>(rva::kHelperSLengthGetPx);
             auto fn_set_px = fn_at<FnSLengthSetPx>(rva::kHelperSLengthSetPx);
+            const size_t min_off = is_horiz ? off::kSlotMinW : off::kSlotMinH;
 
-            int32_t x = dock_local.left;
+            int32_t pos = is_horiz ? dock_local.left : dock_local.top;
             for (uint32_t k = 0; k < pane_count; ++k) {
-                const RectI rc{ x, dock_local.top, x + applied_w[k], dock_local.bottom };
+                const RectI rc = is_horiz
+                    ? RectI{ pos, dock_local.top, pos + applied[k], dock_local.bottom }
+                    : RectI{ dock_local.left, pos, dock_local.right, pos + applied[k] };
                 void** cvt = *reinterpret_cast<void***>(vis_views[k]);
                 reinterpret_cast<FnSetRect>(cvt[off::kViewVslotSetRect / sizeof(void*)])(vis_views[k], &rc);
-                x += applied_w[k];
+                pos += applied[k];
 
-                if (eff_min_w >= 16 && seh::is_plausible_ptr(reinterpret_cast<const void*>(slots_beg))) {
+                if (seh::validate_pwdock_seh(vis_views[k], vtable_pwdock_)) {
+                    layout_nested_child_docks_seh(vis_views[k], 1u);
+                }
+
+                if (eff_min_px >= 16 && seh::is_plausible_ptr(reinterpret_cast<const void*>(slots_beg))) {
                     const uintptr_t slot_addr = slots_beg + static_cast<size_t>(vis_slot_indices[k]) * off::kSlotSize;
                     if (slot_addr + off::kSlotSize <= slots_end) {
-                        void* min_w_len = reinterpret_cast<void*>(slot_addr + off::kSlotMinW);
-                        if (fn_get_px(min_w_len) > eff_min_w) {
-                            fn_set_px(min_w_len, eff_min_w);
+                        void* min_len = reinterpret_cast<void*>(slot_addr + min_off);
+                        if (fn_get_px(min_len) > eff_min_px) {
+                            fn_set_px(min_len, eff_min_px);
                         }
                     }
                 }
@@ -3227,6 +4234,10 @@ private:
             snapshot = cached_splits_;
         }
 
+        bool     found      = false;
+        int32_t  best_dist  = INT32_MAX;
+        uint32_t best_depth = 0u;
+
         for (const auto& g : snapshot) {
             if (!g.host_hwnd || g.pane_count < 2u) continue;
             if (!is_wintab_pkt && msg_hwnd &&
@@ -3240,21 +4251,25 @@ private:
             for (uint32_t k = 0; k < g.pane_count; ++k) {
                 pane_rcs.push_back(g.pane_screen_rcs[k]);
             }
-            const VerticalDividerHit h = hit_test_vertical_divider(
-                g.dock_screen_rc, pane_rcs, screen_pt.x, screen_pt.y, g.half_hit_px, g.split_dock_id);
+            const VerticalDividerHit h = hit_test_split_divider(
+                g.dock_screen_rc, pane_rcs, g.orient, screen_pt.x, screen_pt.y, g.half_hit_px, g.split_dock_id);
             if (h.hit && is_cursor_on_host(g.host_hwnd, screen_pt)) {
-                out_geom = g;
-                out_hit  = h;
-                return true;
+                if (!found || h.perp_dist < best_dist || (h.perp_dist == best_dist && g.depth > best_depth)) {
+                    found      = true;
+                    best_dist  = h.perp_dist;
+                    best_depth = g.depth;
+                    out_geom   = g;
+                    out_hit    = h;
+                }
             }
         }
-        return false;
+        return found;
     }
 
     bool begin_divider_drag_ui_thread(
         const LiveSplitGeometry& geom,
         const VerticalDividerHit& hit,
-        int32_t start_screen_x
+        int32_t start_screen_pos
     ) noexcept {
         if (!geom.split_dock || !geom.host_hwnd || !IsWindow(geom.host_hwnd) || geom.pane_count < 2u) {
             return false;
@@ -3264,18 +4279,22 @@ private:
             return false;
         }
 
+        const bool is_horiz = (geom.orient == DockOrient::Horizontal);
         std::vector<uint64_t> pane_ids;
-        std::vector<int32_t>  init_widths;
+        std::vector<int32_t>  init_sizes;
         pane_ids.reserve(geom.pane_count);
-        init_widths.reserve(geom.pane_count);
+        init_sizes.reserve(geom.pane_count);
         for (uint32_t k = 0; k < geom.pane_count; ++k) {
             pane_ids.push_back(geom.pane_ids[k]);
-            init_widths.push_back(std::max<int32_t>(1, geom.pane_screen_rcs[k].width()));
+            const int32_t ext = is_horiz ? geom.pane_screen_rcs[k].width() : geom.pane_screen_rcs[k].height();
+            init_sizes.push_back(std::max<int32_t>(1, ext));
         }
 
-        const int32_t cfg_min_w = static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
-        if (!drag_session_.begin(geom.split_dock_id, hit.divider_index, start_screen_x,
-                                 pane_ids, init_widths, cfg_min_w)) {
+        const int32_t cfg_min = is_horiz
+            ? static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed))
+            : static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed));
+        if (!drag_session_.begin(geom.split_dock_id, hit.divider_index, start_screen_pos,
+                                 pane_ids, init_sizes, cfg_min, {}, geom.orient)) {
             release_sp_seh(pinned_sp);
             return false;
         }
@@ -3286,20 +4305,17 @@ private:
         drag_captured_ = true;
         divider_dragging_.store(true, std::memory_order_release);
         drag_host_hwnd_.store(geom.host_hwnd, std::memory_order_release);
+        drag_orient_.store(static_cast<int32_t>(geom.orient), std::memory_order_release);
 
-        hover_hit_             = hit;
-        hover_host_            = geom.host_hwnd;
-        hover_strip_client_rc_ = compute_divider_client_strip(geom, hit.seam_x);
-        hover_host_hwnd_.store(geom.host_hwnd, std::memory_order_release);
-        hover_seam_client_x_.store(
-            (hover_strip_client_rc_.left + hover_strip_client_rc_.right) / 2,
-            std::memory_order_relaxed);
-        hover_client_top_.store(hover_strip_client_rc_.top, std::memory_order_relaxed);
-        hover_client_bottom_.store(hover_strip_client_rc_.bottom, std::memory_order_relaxed);
+        hover_hit_  = hit;
+        hover_host_ = geom.host_hwnd;
+        const int32_t seam_pos = is_horiz ? hit.seam_x : hit.seam_y;
+        hover_strip_client_rc_ = compute_divider_client_strip(geom, seam_pos);
+        publish_hover_overlay_atomics(geom.host_hwnd, geom.orient, hover_strip_client_rc_);
         hover_active_.store(true, std::memory_order_release);
 
         SetCapture(geom.host_hwnd);
-        if (HCURSOR cur = get_sizewe_cursor()) {
+        if (HCURSOR cur = get_cursor_for_orient(geom.orient)) {
             apply_hover_cursor(geom.host_hwnd, cur);
             if (GetCursor() != cur) SetCursor(cur);
         }
@@ -3308,25 +4324,27 @@ private:
         return true;
     }
 
-    void update_divider_drag_ui_thread(int32_t cur_screen_x) noexcept {
+    void update_divider_drag_ui_thread(int32_t cur_screen_pos) noexcept {
         if (!drag_session_.active() || !drag_dock_sp_.px) return;
-        std::vector<int32_t> new_widths;
-        int32_t actual_dx = 0;
-        if (!drag_session_.update(cur_screen_x, new_widths, &actual_dx)) {
+        std::vector<int32_t> new_sizes;
+        int32_t actual_delta = 0;
+        if (!drag_session_.update(cur_screen_pos, new_sizes, &actual_delta)) {
             return;
         }
-        (void)actual_dx;
+        (void)actual_delta;
 
         RectI new_dock_screen{};
         RectI new_dock_client{};
         RectI new_pane_screens[kMaxSplitPanesPerRow]{};
-        const uint32_t count = static_cast<uint32_t>(std::min<size_t>(new_widths.size(), kMaxSplitPanesPerRow));
+        const uint32_t count = static_cast<uint32_t>(std::min<size_t>(new_sizes.size(), kMaxSplitPanesPerRow));
+        const DockOrient ori = drag_session_.orient();
 
-        if (!apply_split_widths_live_seh(
+        if (!apply_split_sizes_live_seh(
                 drag_dock_sp_.px,
                 drag_host_,
+                ori,
                 drag_session_.pane_ids().data(),
-                new_widths.data(),
+                new_sizes.data(),
                 count,
                 drag_session_.effective_min_width(),
                 false /* final_commit */,
@@ -3348,20 +4366,18 @@ private:
 
         const size_t di = drag_session_.divider_index();
         if (di + 1u < static_cast<size_t>(count)) {
-            const int32_t new_seam_x = (drag_geom_.pane_screen_rcs[di].right +
-                                        drag_geom_.pane_screen_rcs[di + 1u].left) / 2;
-            hover_hit_.seam_x      = new_seam_x;
-            hover_strip_client_rc_ = compute_divider_client_strip(drag_geom_, new_seam_x);
-            hover_seam_client_x_.store(
-                (hover_strip_client_rc_.left + hover_strip_client_rc_.right) / 2,
-                std::memory_order_relaxed);
-            hover_client_top_.store(hover_strip_client_rc_.top, std::memory_order_relaxed);
-            hover_client_bottom_.store(hover_strip_client_rc_.bottom, std::memory_order_relaxed);
+            const int32_t new_seam = (ori == DockOrient::Vertical)
+                ? ((drag_geom_.pane_screen_rcs[di].bottom + drag_geom_.pane_screen_rcs[di + 1u].top) / 2)
+                : ((drag_geom_.pane_screen_rcs[di].right  + drag_geom_.pane_screen_rcs[di + 1u].left) / 2);
+            if (ori == DockOrient::Vertical) hover_hit_.seam_y = new_seam;
+            else                             hover_hit_.seam_x = new_seam;
+            hover_strip_client_rc_ = compute_divider_client_strip(drag_geom_, new_seam);
+            publish_hover_overlay_atomics(drag_host_, ori, hover_strip_client_rc_);
             invalidate_divider_strip(drag_host_, prev_strip);
             invalidate_divider_strip(drag_host_, hover_strip_client_rc_);
         }
 
-        // Keep cached_splits_ live during drag so desired_cursor_for_hwnd tracks seam X smoothly.
+        // Keep cached_splits_ live during drag so desired_cursor_for_hwnd tracks seam smoothly.
         {
             std::lock_guard<std::mutex> glk(geom_mu_);
             for (auto& g : cached_splits_) {
@@ -3375,21 +4391,23 @@ private:
 
     void finish_divider_drag_ui_thread(bool cancel_revert) noexcept {
         const uint64_t              sid       = drag_session_.split_dock_id();
+        const DockOrient            ori       = drag_session_.orient();
         const bool                  moved     = drag_session_.moved();
         const int32_t               eff_min   = drag_session_.effective_min_width();
         const std::vector<uint64_t> pane_ids  = drag_session_.pane_ids();
-        const std::vector<int32_t>  final_w   = cancel_revert
+        const std::vector<int32_t>  final_sz  = cancel_revert
             ? drag_session_.initial_widths()
             : drag_session_.current_widths();
         HWND host = drag_host_;
 
-        if (drag_dock_sp_.px && base_ && pane_ids.size() >= 2u && pane_ids.size() == final_w.size()) {
+        if (drag_dock_sp_.px && base_ && pane_ids.size() >= 2u && pane_ids.size() == final_sz.size()) {
             const uint32_t count = static_cast<uint32_t>(std::min<size_t>(pane_ids.size(), kMaxSplitPanesPerRow));
-            apply_split_widths_live_seh(
+            apply_split_sizes_live_seh(
                 drag_dock_sp_.px,
                 host,
+                ori,
                 pane_ids.data(),
-                final_w.data(),
+                final_sz.data(),
                 count,
                 eff_min,
                 true /* final_commit: refresh CSP hit-insets */,
@@ -3412,6 +4430,7 @@ private:
         drag_geom_     = {};
         divider_dragging_.store(false, std::memory_order_release);
         drag_host_hwnd_.store(nullptr, std::memory_order_release);
+        drag_orient_.store(static_cast<int32_t>(DockOrient::Horizontal), std::memory_order_release);
 
         clear_divider_hover_ui_thread();
 
@@ -3419,18 +4438,20 @@ private:
             st_divider_drags_canceled_.fetch_add(1, std::memory_order_relaxed);
         } else {
             st_divider_drags_completed_.fetch_add(1, std::memory_order_relaxed);
-            if (moved && sid != 0 && pane_ids.size() >= 2u && pane_ids.size() == final_w.size()) {
+            if (moved && sid != 0 && pane_ids.size() >= 2u && pane_ids.size() == final_sz.size()) {
                 bool updated = false;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     if (!registry_.is_tracked(sid)) {
-                        const int32_t mw = static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
-                        registry_.create_split(sid, last_parent_dock_id_, pane_ids[0], pane_ids[1], mw);
+                        const int32_t mw = (ori == DockOrient::Vertical)
+                            ? static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed))
+                            : static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+                        registry_.create_split(sid, last_parent_dock_id_, pane_ids[0], pane_ids[1], mw, {}, ori);
                         for (size_t pi = 2; pi < pane_ids.size(); ++pi) {
                             registry_.insert_pane_into_split(sid, pane_ids[pi - 1], pane_ids[pi], SplitSide::Right, mw);
                         }
                     }
-                    updated = registry_.update_pane_ratios(sid, pane_ids, final_w);
+                    updated = registry_.update_pane_ratios(sid, pane_ids, final_sz);
                 }
                 if (updated) {
                     persist_splits_locked_best_effort();
@@ -3513,6 +4534,58 @@ private:
         }
     }
 
+    void relayout_ancestor_docks_seh(void* start_dock) const noexcept {
+        if (!base_ || !start_dock || !vtable_pwdock_) return;
+        BoostSp cur_sp{};
+        if (!get_shared_self_seh(start_dock, cur_sp)) return;
+
+        using FnDockVoid     = void(__fastcall*)(void*);
+        using FnDockUpdateMM = void(__fastcall*)(void*, int32_t);
+        auto fn_icons  = fn_at<FnDockVoid>(rva::kHelperDockUpdateIcons);
+        auto fn_minmax = fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax);
+        auto fn_layout = fn_at<FnDockVoid>(rva::kHelperDockLayout);
+
+        for (uint32_t hop = 0; hop < kMaxNestingDepth + 3u && cur_sp.px; ++hop) {
+            DockOrient o = DockOrient::Vertical;
+            uint32_t   f = 0, s = 0;
+            if (!seh::read_pwdock_info_seh(cur_sp.px, vtable_pwdock_, o, f, s)) {
+                break;
+            }
+            // Stop before outer shell horizontal/vertical window frames; still lay out
+            // nested split docks, side palette columns, and CenterVertShell (0x1A3).
+            if ((f & dock_flags::kMainShellMask) != 0u &&
+                (o != DockOrient::Vertical ||
+                 (f & dock_flags::kBottomHostRequiredMask) != dock_flags::kBottomHostRequiredMask)) {
+                break;
+            }
+            __try {
+                fn_icons(cur_sp.px);
+                fn_minmax(cur_sp.px, 0);
+                fn_layout(cur_sp.px);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                break;
+            }
+
+            // Once we have laid out a top-level host (SideColumn or CenterVertShell), stop walking up.
+            if ((f & dock_flags::kMainShellMask) != 0u) {
+                break;
+            }
+            BoostSp pw{};
+            BoostSp next_sp{};
+            if (!seh::read_pwview_parent_weak_seh(cur_sp.px, pw) ||
+                !seh::lock_weak_ptr_seh(pw, next_sp)) {
+                break;
+            }
+            if (next_sp.px == cur_sp.px) {
+                release_sp_seh(next_sp);
+                break;
+            }
+            release_sp_seh(cur_sp);
+            cur_sp = next_sp;
+        }
+        release_sp_seh(cur_sp);
+    }
+
     void reconcile_split_after_removal(void* dock_this, void* removed_px) noexcept {
         if (!dock_this) return;
         const uint64_t dock_id = reinterpret_cast<uint64_t>(dock_this);
@@ -3539,34 +4612,70 @@ private:
             return;
         }
 
-        // Defense-in-depth: never collapse a vertical dock or a main shell dock.
-        if (orient != DockOrient::Horizontal || (flags & dock_flags::kMainShellMask) != 0u) {
+        // Defense-in-depth: NEVER collapse any main-shell dock (0x8F/0x109/0x1A3)
+        // or floating/command-bar dock (0x0008). Both Horizontal and Vertical managed
+        // nested splits (flags 0x000B) are eligible.
+        if ((flags & dock_flags::kMainShellMask) != 0u ||
+            (flags & dock_flags::kBottomHostRequiredMask) != dock_flags::kBottomHostRequiredMask) {
             std::lock_guard<std::mutex> lk(mu_);
             registry_.erase_group(dock_id);
             return;
         }
 
         if (slots == 0) {
+            void* parent_px = nullptr;
+            BoostSp pw{};
+            if (seh::read_pwview_parent_weak_seh(dock_this, pw)) {
+                parent_px = pw.px;
+            }
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (removed_px) {
+                    registry_.remove_pane_cascading(dock_id, reinterpret_cast<uint64_t>(removed_px));
+                }
                 registry_.erase_group(dock_id);
             }
+            remove_view_from_parent_seh(dock_this);
             st_splits_emptied_.fetch_add(1, std::memory_order_relaxed);
+            if (parent_px && is_tracked_or_structural_split_dock(parent_px)) {
+                queue_deferred_reconcile(parent_px, dock_this);
+            }
             persist_splits_locked_best_effort();
             return;
         }
 
         if (slots == 1) {
-            // Unregister BEFORE promoting so the inner OnChildRemoved sees 0 slots cleanly.
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                registry_.erase_group(dock_id);
-            }
+            uint64_t promoted_child_id  = 0;
+            uint64_t flattened_child_id = 0;
+            uint64_t parent_dock_id     = 0;
             bool collapsed = false;
             {
                 ScopedDeferredReconcile   defer_guard(this);
                 ScopedCollapsingDockGuard col_guard(deferred_state(), dock_this);
-                collapsed = collapse_single_pane_split_seh(dock_this);
+                collapsed = collapse_single_pane_split_seh(
+                    dock_this, promoted_child_id, flattened_child_id, parent_dock_id);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (removed_px) {
+                    registry_.remove_pane_cascading(dock_id, reinterpret_cast<uint64_t>(removed_px));
+                } else if (collapsed && parent_dock_id != 0 && promoted_child_id != 0) {
+                    if (auto* pg = registry_.find_mut(parent_dock_id)) {
+                        for (auto& p : pg->panes) {
+                            if (p.pane_id == dock_id) {
+                                p.pane_id = promoted_child_id;
+                                break;
+                            }
+                        }
+                    }
+                    if (auto* cg = registry_.find_mut(promoted_child_id)) {
+                        cg->parent_dock_id = parent_dock_id;
+                    }
+                }
+                registry_.erase_group(dock_id);
+                if (flattened_child_id != 0) {
+                    registry_.erase_group(flattened_child_id);
+                }
             }
             if (collapsed) {
                 st_splits_collapsed_.fetch_add(1, std::memory_order_relaxed);
@@ -3660,8 +4769,12 @@ private:
     bool eval_and_pack_drop_view_seh(
         void* booth_this,
         void* drop_evt,
-        const DropZoneConfig& dz_cfg,
+        const DropZoneConfig& base_dz_cfg,
         uint32_t existing_in_row,
+        bool allow_lr,
+        bool allow_tb,
+        bool parent_is_nested_split,
+        DockOrient parent_orient,
         HitTestEvalOut& out_eval
     ) noexcept {
         SDropViewQuery query{};
@@ -3681,7 +4794,7 @@ private:
             unpacked = true;
             out_eval.dragged_view_px = query.dragged_view.px;
 
-            if (query.drag_kind_flag != 0 || !query.dragged_view.px) {
+            if (query.drag_kind_flag != 0 || query.tab_only_flag != 0 || !query.dragged_view.px) {
                 release_sp_seh(query.dragged_view);
                 return false;
             }
@@ -3711,6 +4824,16 @@ private:
             const int32_t half_w = std::clamp<int32_t>(static_cast<int32_t>(packed_half & 0xFFFFFFFFULL), 4, 48);
             const float dpi_scale = std::clamp(static_cast<float>(half_w) / 8.0f, 1.0f, 4.0f);
 
+            // When nested inside an already-divided split dock, reserve the outer half_w rim
+            // on the perpendicular axis so the enclosing dock can still accept full-span inserts,
+            // while the inner band unambiguously sub-divides ONLY the target pane.
+            DropZoneConfig dz_cfg = base_dz_cfg;
+            if (parent_is_nested_split && parent_orient == DockOrient::Horizontal && allow_tb) {
+                dz_cfg.outer_vert_rim_px = half_w;
+            } else if (parent_is_nested_split && parent_orient == DockOrient::Vertical && allow_lr) {
+                dz_cfg.outer_side_rim_px = half_w;
+            }
+
             out_eval.hit = hit_test_panel_drop_zone(
                 booth_local, tab_bar_local,
                 query.pt_x, query.pt_y,
@@ -3719,8 +4842,11 @@ private:
                 true /* allow_container_expand */,
                 half_w);
 
-            if (out_eval.hit.zone != DropZoneKind::LeftSplit &&
-                out_eval.hit.zone != DropZoneKind::RightSplit) {
+            const bool is_lr_hit = (out_eval.hit.zone == DropZoneKind::LeftSplit ||
+                                    out_eval.hit.zone == DropZoneKind::RightSplit) && allow_lr;
+            const bool is_tb_hit = (out_eval.hit.zone == DropZoneKind::TopEdge ||
+                                    out_eval.hit.zone == DropZoneKind::BottomEdge) && allow_tb;
+            if (!is_lr_hit && !is_tb_hit) {
                 release_sp_seh(query.dragged_view);
                 return false;
             }
@@ -3780,12 +4906,12 @@ private:
         }
     }
 
-    bool execute_vertical_split_seh(
+    bool execute_panel_split_seh(
         void* source_booth,
         BoostSp* dragged_view_byval,
         void* target_booth,
-        SplitSide side,
-        int32_t min_pane_w,
+        SplitEdge edge,
+        int32_t min_pane_ext,
         SplitExecOutcome& out
     ) noexcept {
         BoostSp source_sp{};
@@ -3795,6 +4921,10 @@ private:
         BoostSp dropped_booth_sp{};
         BoostSp split_dock_sp{};
         bool    detached_new_booth = false;
+
+        const DockOrient desired_orient = split_edge_orient(edge);
+        const bool       insert_before  = split_edge_is_before(edge);
+        out.split_orient = desired_orient;
 
         __try {
             using FnGetShared      = BoostSp*(__fastcall*)(void*, BoostSp*);
@@ -3846,6 +4976,9 @@ private:
                 return false;
             }
 
+            const bool parent_is_managed_split = is_tracked_or_structural_split_dock(parent_dock_sp.px);
+            const bool insert_into_existing_parent = parent_is_managed_split && (parent_orient == desired_orient);
+
             fn_at<FnGetShared>(rva::kHelperViewGetSharedSelf)(target_booth, &target_sp);
             if (!target_sp.px) {
                 release_sp_seh(parent_dock_sp);
@@ -3853,7 +4986,7 @@ private:
                 return false;
             }
 
-            // Read source DPI & target row rect BEFORE detaching any tab.
+            // Read source DPI & target rect BEFORE detaching any tab.
             SDpiInfo src_dpi{};
             init_and_read_dpi_seh(source_booth, src_dpi);
 
@@ -3903,9 +5036,9 @@ private:
                 return false;
             }
 
-            if (parent_orient != DockOrient::Horizontal) {
-                // Case B pre-allocation: create & configure native horizontal PWDock BEFORE
-                // touching source_booth or detaching any tab!
+            if (!insert_into_existing_parent) {
+                // Case B pre-allocation: create & configure native Horizontal or nested Vertical
+                // PWDock(flags=0x000B) BEFORE touching source_booth or detaching any tab!
                 fn_at<FnDockCreate>(rva::kHelperDockCreate)(&split_dock_sp);
                 if (!split_dock_sp.px) {
                     release_sp_seh(target_sp);
@@ -3920,9 +5053,9 @@ private:
                 auto fn_set_enabled = reinterpret_cast<FnSetBool>(svtbl[off::kViewVslotSetEnabled / sizeof(void*)]);
 
                 fn_at<FnDockSetOrient>(rva::kHelperDockSetOrientation)(
-                    split_dock_sp.px, static_cast<int32_t>(DockOrient::Horizontal));
+                    split_dock_sp.px, static_cast<int32_t>(desired_orient));
                 fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags)(
-                    split_dock_sp.px, dock_flags::kNestedHorizontalSplit);
+                    split_dock_sp.px, dock_flags::kNestedSplit);
                 fn_at<FnDockSet28C>(rva::kHelperDockSet28C)(split_dock_sp.px, 1);
                 fn_at<FnSetAutoResize>(rva::kHelperViewSetAutoResize)(split_dock_sp.px, 0x0F);
 
@@ -4011,13 +5144,10 @@ private:
 
             auto fn_insert  = fn_at<FnDockInsert>(rva::kHelperDockInsertBefore);
             auto fn_append  = fn_at<FnDockAppend>(rva::kHelperDockAppend);
-            auto fn_icons   = fn_at<FnDockVoid>(rva::kHelperDockUpdateIcons);
-            auto fn_minmax  = fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax);
-            auto fn_layout  = fn_at<FnDockVoid>(rva::kHelperDockLayout);
             auto fn_sync    = fn_at<FnDockVoid>(rva::kHelperDockSyncSizes);
 
-            if (parent_orient == DockOrient::Horizontal) {
-                // Case A: Insert directly into an existing side-by-side horizontal PWDock.
+            if (insert_into_existing_parent) {
+                // Case A: Insert directly into an existing same-axis managed split PWDock (H or V).
                 out.created_new_split = false;
                 out.split_dock_id     = reinterpret_cast<uint64_t>(parent_dock_sp.px);
                 BoostSp grand_weak{};
@@ -4026,14 +5156,14 @@ private:
                     seh::lock_weak_ptr_seh(grand_weak, grand_dock_sp);
                 }
 
-                // Re-read current slot count AFTER single-tab detach (same-row reorder may
+                // Re-read current slot count AFTER single-tab detach (same-split reorder may
                 // have emptied source_booth and shrunk parent_dock_sp's slot array by 1!).
-                DockOrient cur_o = DockOrient::Horizontal;
+                DockOrient cur_o = desired_orient;
                 uint32_t   cur_f = 0;
                 uint32_t   cur_slots = parent_slots;
                 seh::read_pwdock_info_seh(parent_dock_sp.px, vtable_pwdock_, cur_o, cur_f, cur_slots);
 
-                if (side == SplitSide::Left) {
+                if (insert_before) {
                     BoostSp a{}, b{}, c{};
                     seh::add_ref_strong_seh(parent_dock_sp, a);
                     seh::add_ref_strong_seh(target_sp, b);
@@ -4077,22 +5207,16 @@ private:
                 {
                     RectI cur_row_rc{};
                     seh::read_pwview_rect_seh(parent_dock_sp.px, cur_row_rc);
-                    const int32_t eff_min = compute_effective_drag_min_width(
-                        !cur_row_rc.empty() ? cur_row_rc.width() : (min_pane_w * 2),
-                        min_pane_w);
-                    relax_split_dock_min_widths_seh(parent_dock_sp.px, eff_min);
+                    const int32_t axis_ext = !cur_row_rc.empty()
+                        ? ((desired_orient == DockOrient::Vertical) ? cur_row_rc.height() : cur_row_rc.width())
+                        : (min_pane_ext * 2);
+                    const int32_t eff_min = compute_effective_drag_min_extent(axis_ext, min_pane_ext, desired_orient);
+                    relax_split_dock_min_sizes_seh(parent_dock_sp.px, eff_min);
                 }
-                fn_icons(parent_dock_sp.px);
-                fn_minmax(parent_dock_sp.px, 0);
-                fn_layout(parent_dock_sp.px);
-                if (grand_dock_sp.px && seh::validate_pwdock_seh(grand_dock_sp.px, vtable_pwdock_)) {
-                    fn_icons(grand_dock_sp.px);
-                    fn_minmax(grand_dock_sp.px, 0);
-                    fn_layout(grand_dock_sp.px);
-                }
+                relayout_ancestor_docks_seh(parent_dock_sp.px);
             } else {
-                // Case B: Insert pre-allocated horizontal split_dock into vertical parent_dock
-                // BEFORE reparenting target_booth so parent_dock NEVER drops to 0 slots.
+                // Case B: Insert pre-allocated split_dock (H or V) into parent_dock BEFORE
+                // reparenting target_booth so parent_dock NEVER drops to 0 slots.
                 {
                     BoostSp a{}, b{}, c{};
                     seh::add_ref_strong_seh(parent_dock_sp, a);
@@ -4101,15 +5225,21 @@ private:
                     fn_insert(&a, &b, &c);
                 }
 
-                // Append the two booths in Left-to-Right order into split_dock.
-                const BoostSp& first_sp  = (side == SplitSide::Left) ? dropped_booth_sp : target_sp;
-                const BoostSp& second_sp = (side == SplitSide::Left) ? target_sp        : dropped_booth_sp;
+                // Append the two booths in Left-to-Right (or Top-to-Bottom) order into split_dock.
+                const BoostSp& first_sp  = insert_before ? dropped_booth_sp : target_sp;
+                const BoostSp& second_sp = insert_before ? target_sp        : dropped_booth_sp;
 
-                // Seed equal 50/50 strictly-positive widths before sync.
-                const int32_t row_w  = row_rc.empty() ? (min_pane_w * 2 + 4) : std::max<int32_t>(68, row_rc.width());
-                const int32_t row_h  = row_rc.empty() ? 240                  : std::max<int32_t>(64, row_rc.height());
-                const int32_t half_w = std::max<int32_t>(min_pane_w, std::max<int32_t>(32, (row_w - 4) / 2));
-                const RectI   pane_rc{ 0, 0, half_w, row_h };
+                // Seed equal 50/50 strictly-positive extents before sync.
+                const int32_t row_w = row_rc.empty() ? (min_pane_ext * 2 + 4) : std::max<int32_t>(68, row_rc.width());
+                const int32_t row_h = row_rc.empty() ? 240                    : std::max<int32_t>(64, row_rc.height());
+                RectI pane_rc{};
+                if (desired_orient == DockOrient::Vertical) {
+                    const int32_t half_h = std::max<int32_t>(32, (row_h - 4) / 2);
+                    pane_rc = { 0, 0, row_w, half_h };
+                } else {
+                    const int32_t half_w = std::max<int32_t>(32, (row_w - 4) / 2);
+                    pane_rc = { 0, 0, half_w, row_h };
+                }
                 {
                     void** fvt = *reinterpret_cast<void***>(first_sp.px);
                     void** svt = *reinterpret_cast<void***>(second_sp.px);
@@ -4132,16 +5262,11 @@ private:
 
                 fn_sync(split_dock_sp.px);
                 {
-                    const int32_t eff_min = compute_effective_drag_min_width(row_w, min_pane_w);
-                    relax_split_dock_min_widths_seh(split_dock_sp.px, eff_min);
+                    const int32_t axis_ext = (desired_orient == DockOrient::Vertical) ? row_h : row_w;
+                    const int32_t eff_min = compute_effective_drag_min_extent(axis_ext, min_pane_ext, desired_orient);
+                    relax_split_dock_min_sizes_seh(split_dock_sp.px, eff_min);
                 }
-                fn_icons(split_dock_sp.px);
-                fn_minmax(split_dock_sp.px, 0);
-                fn_layout(split_dock_sp.px);
-
-                fn_icons(parent_dock_sp.px);
-                fn_minmax(parent_dock_sp.px, 0);
-                fn_layout(parent_dock_sp.px);
+                relayout_ancestor_docks_seh(split_dock_sp.px);
 
                 out.created_new_split = true;
                 out.split_dock_id     = reinterpret_cast<uint64_t>(split_dock_sp.px);
@@ -4175,19 +5300,27 @@ private:
         }
     }
 
-    bool collapse_single_pane_split_seh(void* split_dock) noexcept {
+    bool collapse_single_pane_split_seh(
+        void* split_dock,
+        uint64_t& out_promoted_child_id,
+        uint64_t& out_flattened_child_id,
+        uint64_t& out_parent_dock_id
+    ) noexcept {
+        out_promoted_child_id  = 0;
+        out_flattened_child_id = 0;
+        out_parent_dock_id     = 0;
         BoostSp  dock_self_sp{};
         BoostSp  parent_dock_sp{};
         BoostSp  rem_child_sp{};
-        uint32_t orig_flags     = 0;
-        bool     keep_alive_set = false;
+        uint32_t orig_flags         = 0;
+        bool     keep_alive_set     = false;
+        bool     collapsing_swapped = false;
+        void*    prev_collapsing    = nullptr;
 
         __try {
             using FnGetShared     = BoostSp*(__fastcall*)(void*, BoostSp*);
             using FnDockSetFlags  = void(__fastcall*)(void*, uint32_t);
             using FnDockInsert    = void(__fastcall*)(BoostSp*, BoostSp*, BoostSp*);
-            using FnDockVoid      = void(__fastcall*)(void*);
-            using FnDockUpdateMM  = void(__fastcall*)(void*, int32_t);
             using FnRemoveParent  = void(__fastcall*)(void*);
             using FnGetRectParent = void(__fastcall*)(void*, RectI*);
             using FnSetRect       = void(__fastcall*)(void*, const RectI*);
@@ -4195,8 +5328,9 @@ private:
             DockOrient so = DockOrient::Vertical;
             uint32_t   ss = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, so, orig_flags, ss) ||
-                so != DockOrient::Horizontal || ss != 1u ||
-                (orig_flags & dock_flags::kMainShellMask) != 0u) {
+                ss != 1u ||
+                (orig_flags & dock_flags::kMainShellMask) != 0u ||
+                (orig_flags & dock_flags::kBottomHostRequiredMask) != dock_flags::kBottomHostRequiredMask) {
                 return false;
             }
 
@@ -4215,8 +5349,7 @@ private:
 
             DockOrient po = DockOrient::Horizontal;
             uint32_t   pf = 0, ps = 0;
-            if (!seh::read_pwdock_info_seh(parent_dock_sp.px, vtable_pwdock_, po, pf, ps) ||
-                po != DockOrient::Vertical) {
+            if (!seh::read_pwdock_info_seh(parent_dock_sp.px, vtable_pwdock_, po, pf, ps)) {
                 release_sp_seh(parent_dock_sp);
                 release_sp_seh(rem_child_sp);
                 return false;
@@ -4244,11 +5377,11 @@ private:
 
             // CRITICAL (verified against PWDock::InsertAt @ 0x1C729C0 & OnChildRemoved @ 0x1C7A4AA):
             // Temporarily set kKeepAliveWhenEmpty (0x0800) on split_dock BEFORE calling
-            // PWDock::InsertBefore(parent_dock, split_dock, rem_child). Otherwise, reparenting
-            // rem_child drops split_dock to 0 slots mid-InsertAt -> split_dock removes itself
-            // from parent_dock -> if split_dock was parent_dock's sole slot, parent_dock hits
-            // 0 slots and self-destructs right inside InsertAt, orphaning rem_child!
+            // PWDock::InsertBefore(parent_dock, split_dock, rem_child).
             auto fn_set_flags = fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags);
+            auto fn_insert    = fn_at<FnDockInsert>(rva::kHelperDockInsertBefore);
+            auto fn_rem_par   = fn_at<FnRemoveParent>(rva::kHelperViewRemoveParent);
+
             fn_set_flags(split_dock, orig_flags | dock_flags::kKeepAliveWhenEmpty);
             keep_alive_set = true;
 
@@ -4257,24 +5390,72 @@ private:
                 seh::add_ref_strong_seh(parent_dock_sp, a);
                 seh::add_ref_strong_seh(dock_self_sp, b);
                 seh::add_ref_strong_seh(rem_child_sp, c);
-                fn_at<FnDockInsert>(rva::kHelperDockInsertBefore)(&a, &b, &c);
+                fn_insert(&a, &b, &c);
             }
 
             // Now rem_child is safely in parent_dock_sp's slot array; clear 0x0800 and
             // explicitly remove the empty split_dock wrapper from parent_dock_sp.
             fn_set_flags(split_dock, orig_flags & ~dock_flags::kKeepAliveWhenEmpty);
             keep_alive_set = false;
-            fn_at<FnRemoveParent>(rva::kHelperViewRemoveParent)(split_dock);
+            fn_rem_par(split_dock);
 
-            fn_at<FnDockVoid>(rva::kHelperDockUpdateIcons)(parent_dock_sp.px);
-            fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(parent_dock_sp.px, 0);
-            fn_at<FnDockVoid>(rva::kHelperDockLayout)(parent_dock_sp.px);
+            out_promoted_child_id = reinterpret_cast<uint64_t>(rem_child_sp.px);
+            out_parent_dock_id    = reinterpret_cast<uint64_t>(parent_dock_sp.px);
+
+            // If rem_child_sp is itself a managed nested split PWDock with the SAME orientation
+            // as a non-shell parent_dock_sp (e.g. SubCol(V) promoted back into SideCol(V)),
+            // flatten its children directly into parent_dock_sp so no redundant wrapper remains.
+            if ((pf & dock_flags::kMainShellMask) == 0u) {
+                DockOrient ro = DockOrient::Horizontal;
+                uint32_t   rf = 0, rs = 0;
+                if (seh::read_pwdock_info_seh(rem_child_sp.px, vtable_pwdock_, ro, rf, rs) &&
+                    ro == po &&
+                    (rf & dock_flags::kMainShellMask) == 0u &&
+                    (rf & dock_flags::kBottomHostRequiredMask) == dock_flags::kBottomHostRequiredMask &&
+                    rs >= 1u && rs <= kMaxSplitPanesPerRow) {
+                    BoostSp sub_children[kMaxSplitPanesPerRow]{};
+                    uint32_t sub_n = 0;
+                    for (uint32_t si = 0; si < rs && sub_n < kMaxSplitPanesPerRow; ++si) {
+                        BoostSp cb{};
+                        if (seh::read_pwdock_slot_sp_seh(rem_child_sp.px, vtable_pwdock_, si, cb) &&
+                            seh::add_ref_strong_seh(cb, sub_children[sub_n])) {
+                            ++sub_n;
+                        }
+                    }
+                    if (sub_n == rs && sub_n > 0u) {
+                        prev_collapsing = deferred_state().collapsing_dock;
+                        deferred_state().collapsing_dock = rem_child_sp.px;
+                        collapsing_swapped = true;
+                        fn_set_flags(rem_child_sp.px, rf | dock_flags::kKeepAliveWhenEmpty);
+                        for (uint32_t si = 0; si < sub_n; ++si) {
+                            BoostSp a{}, b{}, c{};
+                            seh::add_ref_strong_seh(parent_dock_sp, a);
+                            seh::add_ref_strong_seh(rem_child_sp, b);
+                            seh::add_ref_strong_seh(sub_children[si], c);
+                            fn_insert(&a, &b, &c);
+                        }
+                        fn_set_flags(rem_child_sp.px, rf & ~dock_flags::kKeepAliveWhenEmpty);
+                        fn_rem_par(rem_child_sp.px);
+                        deferred_state().collapsing_dock = prev_collapsing;
+                        collapsing_swapped = false;
+                        out_flattened_child_id = reinterpret_cast<uint64_t>(rem_child_sp.px);
+                    }
+                    for (uint32_t si = 0; si < sub_n; ++si) {
+                        release_sp_seh(sub_children[si]);
+                    }
+                }
+            }
+
+            relayout_ancestor_docks_seh(parent_dock_sp.px);
 
             release_sp_seh(dock_self_sp);
             release_sp_seh(parent_dock_sp);
             release_sp_seh(rem_child_sp);
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (collapsing_swapped) {
+                deferred_state().collapsing_dock = prev_collapsing;
+            }
             if (keep_alive_set && dock_self_sp.px) {
                 __try {
                     using FnDockSetFlags = void(__fastcall*)(void*, uint32_t);
@@ -4350,19 +5531,19 @@ private:
                                 }
                             } else if (act == PaletteHealthAction::Healthy) {
                                 // Walk up live parent chain to discover live nested split docks
+                                // (both Horizontal and Vertical, in side columns and bottom dock)
                                 // and the best visible vertical docked palette column.
                                 void* cur = p_weak.px;
-                                for (int hop = 0; hop < 12 && cur; ++hop) {
+                                for (int hop = 0; hop < 20 && cur; ++hop) {
                                     DockOrient o = DockOrient::Vertical;
                                     uint32_t   f = 0, s = 0;
                                     if (seh::read_pwdock_info_seh(cur, vtable_pwdock_, o, f, s)) {
-                                        if (o == DockOrient::Horizontal &&
-                                            seh::is_nested_split_dock_seh(cur, vtable_pwdock_, vtable_dock_container_)) {
+                                        if (seh::is_nested_split_dock_seh(cur, vtable_pwdock_, vtable_dock_container_)) {
                                             bool dup = false;
                                             for (uint32_t k = 0; k < out_snap.split_dock_count; ++k) {
                                                 if (out_snap.split_docks[k] == cur) { dup = true; break; }
                                             }
-                                            if (!dup && out_snap.split_dock_count < 32u) {
+                                            if (!dup && out_snap.split_dock_count < 64u) {
                                                 out_snap.split_docks[out_snap.split_dock_count++] = cur;
                                             }
                                         } else if (o == DockOrient::Vertical && (f & dock_flags::kMainShellMask) == 0u) {
@@ -4427,7 +5608,7 @@ private:
             DockOrient o = DockOrient::Vertical;
             uint32_t   f = 0, slots = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, o, f, slots) ||
-                o != DockOrient::Horizontal || slots < 2u) {
+                (f & dock_flags::kMainShellMask) != 0u || slots < 2u) {
                 return false;
             }
 
@@ -4468,8 +5649,14 @@ private:
                 }
                 if (vis_count > 0) {
                     const int32_t div_total = static_cast<int32_t>(vis_count - 1u) * 4;
-                    const int32_t pane_w = std::max<int32_t>(32, (row_w - div_total) / static_cast<int32_t>(vis_count));
-                    const RectI   pane_rc{ 0, 0, pane_w, std::max<int32_t>(64, row_h) };
+                    RectI pane_rc{};
+                    if (o == DockOrient::Vertical) {
+                        const int32_t pane_h = std::max<int32_t>(32, (row_h - div_total) / static_cast<int32_t>(vis_count));
+                        pane_rc = { 0, 0, std::max<int32_t>(64, row_w), pane_h };
+                    } else {
+                        const int32_t pane_w = std::max<int32_t>(32, (row_w - div_total) / static_cast<int32_t>(vis_count));
+                        pane_rc = { 0, 0, pane_w, std::max<int32_t>(64, row_h) };
+                    }
                     for (uint32_t i = 0; i < slots; ++i) {
                         BoostSp c{};
                         int32_t cv = 0;
@@ -4483,14 +5670,7 @@ private:
                 fn_at<FnDockVoid>(rva::kHelperDockSyncSizes)(split_dock);
             }
 
-            fn_at<FnDockVoid>(rva::kHelperDockUpdateIcons)(split_dock);
-            fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(split_dock, 0);
-            fn_at<FnDockVoid>(rva::kHelperDockLayout)(split_dock);
-            if (parent_dock_sp.px && seh::validate_pwdock_seh(parent_dock_sp.px, vtable_pwdock_)) {
-                fn_at<FnDockVoid>(rva::kHelperDockUpdateIcons)(parent_dock_sp.px);
-                fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(parent_dock_sp.px, 0);
-                fn_at<FnDockVoid>(rva::kHelperDockLayout)(parent_dock_sp.px);
-            }
+            relayout_ancestor_docks_seh(split_dock);
             release_sp_seh(parent_dock_sp);
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -4659,8 +5839,9 @@ private:
 
                 std::vector<RectI>    vis_child_rcs;
                 std::vector<uint64_t> vis_pane_ids;
-                std::vector<int32_t>  vis_pane_widths;
+                std::vector<int32_t>  vis_pane_extents;
                 std::vector<uint64_t> pane_ids;
+                const bool is_horiz = (o == DockOrient::Horizontal);
                 for (uint32_t si = 0; si < slots; ++si) {
                     BoostSp c{};
                     if (seh::read_pwdock_slot_sp_seh(sd_sp.px, vtable_pwdock_, si, c)) {
@@ -4671,13 +5852,13 @@ private:
                             seh::read_pwview_rect_seh(c.px, crc)) {
                             vis_child_rcs.push_back(crc);
                             vis_pane_ids.push_back(reinterpret_cast<uint64_t>(c.px));
-                            vis_pane_widths.push_back(std::max<int32_t>(1, crc.width()));
+                            vis_pane_extents.push_back(std::max<int32_t>(1, is_horiz ? crc.width() : crc.height()));
                         }
                     }
                 }
 
                 const SplitDockHealthAction act = classify_split_dock_health(
-                    slots, vis != 0, drc, vis_child_rcs);
+                    slots, vis != 0, drc, vis_child_rcs, o);
 
                 if (act == SplitDockHealthAction::CollapseSinglePane) {
                     reconcile_split_after_removal(sd_sp.px, nullptr);
@@ -4700,22 +5881,26 @@ private:
                     }
                 }
 
-                // Re-hydrate registry_ after hot-reload if this split row is still live (>= 2 panes),
-                // preserving live dragged widths/ratios instead of resetting to 50/50.
+                // Re-hydrate registry_ after hot-reload if this split dock is still live (>= 2 panes),
+                // preserving live dragged widths/heights, orientation, and host_kind.
                 if (slots >= 2u && pane_ids.size() >= 2u) {
                     const uint64_t sd_id = reinterpret_cast<uint64_t>(sd_sp.px);
+                    const NestedSplitClassification nc = seh::classify_nested_split_dock_seh(
+                        sd_sp.px, vtable_pwdock_, vtable_dock_container_);
                     std::lock_guard<std::mutex> lk(mu_);
                     if (!registry_.is_tracked(sd_id)) {
                         BoostSp pw{};
                         const uint64_t pid = seh::read_pwview_parent_weak_seh(sd_sp.px, pw)
                             ? reinterpret_cast<uint64_t>(pw.px) : 0ULL;
-                        const int32_t mw = static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
-                        registry_.create_split(sd_id, pid, pane_ids[0], pane_ids[1], mw);
+                        const int32_t me = is_horiz
+                            ? static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed))
+                            : static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed));
+                        registry_.create_split(sd_id, pid, pane_ids[0], pane_ids[1], me, {}, o, nc.root_host_kind);
                         for (size_t pi = 2; pi < pane_ids.size(); ++pi) {
-                            registry_.insert_pane_into_split(sd_id, pane_ids[pi - 1], pane_ids[pi], SplitSide::Right, mw);
+                            registry_.insert_pane_into_split(sd_id, pane_ids[pi - 1], pane_ids[pi], SplitSide::Right, me);
                         }
                         if (vis_pane_ids.size() >= 2u) {
-                            registry_.update_pane_ratios(sd_id, vis_pane_ids, vis_pane_widths);
+                            registry_.update_pane_ratios(sd_id, vis_pane_ids, vis_pane_extents);
                         }
                     }
                 }
@@ -4743,28 +5928,42 @@ private:
         return healed_total;
     }
 
+    void load_persisted_splits_best_effort() noexcept {
+        std::wstring path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (ini_path_.empty()) return;
+            path = ini_path_;
+        }
+        HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER sz{};
+        std::string text;
+        if (GetFileSizeEx(hf, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 1024LL * 1024LL) {
+            text.resize(static_cast<size_t>(sz.QuadPart));
+            DWORD rd = 0;
+            if (!ReadFile(hf, text.data(), static_cast<DWORD>(text.size()), &rd, nullptr) || rd != text.size()) {
+                text.clear();
+            }
+        }
+        CloseHandle(hf);
+        if (text.empty()) return;
+
+        std::vector<PersistedSplitEntry> parsed = deserialize_splits_ini(text);
+        std::lock_guard<std::mutex> lk(mu_);
+        loaded_persisted_.swap(parsed);
+    }
+
     void persist_splits_locked_best_effort() noexcept {
         std::wstring path;
         std::vector<PersistedSplitEntry> entries;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (ini_path_.empty()) return;
-            path = ini_path_;
-            size_t idx = 0;
-            for (const auto& g : registry_.groups()) {
-                if (g.panes.size() < 2) continue;
-                PersistedSplitEntry e{};
-                e.row_key = g.row_key.empty() ? ("row_" + std::to_string(idx)) : g.row_key;
-                for (size_t i = 0; i < g.panes.size(); ++i) {
-                    char buf[32]{};
-                    std::snprintf(buf, sizeof(buf), "pane_%llx",
-                                  static_cast<unsigned long long>(g.panes[i].pane_id));
-                    e.pane_keys.emplace_back(buf);
-                    e.ratios.push_back(g.panes[i].ratio);
-                }
-                entries.push_back(std::move(e));
-                ++idx;
-            }
+            path    = ini_path_;
+            entries = export_registry_to_persisted(registry_);
+            loaded_persisted_ = entries;
         }
 
         const std::string data = serialize_splits_ini(entries);
@@ -4787,8 +5986,10 @@ private:
     }
 
     std::atomic<bool>     initialized_{false};
+    std::atomic<bool>     enabled_latch_{true};
     std::atomic<bool>     needs_startup_heal_{false};
     std::atomic<uint32_t> min_pane_width_{kDefaultMinPaneWidthPx};
+    std::atomic<uint32_t> min_pane_height_{kDefaultMinPaneHeightPx};
 
     uintptr_t             base_                  = 0;
     uintptr_t             vtable_pwdock_         = 0;
@@ -4797,11 +5998,12 @@ private:
     uintptr_t             vtable_pwsash_         = 0;
     int32_t               drop_view_evt_id_      = 0;
 
-    mutable std::mutex    mu_;
-    PendingSplit          pending_{};
-    uint64_t              last_parent_dock_id_   = 0;
-    SplitRegistry         registry_;
-    std::wstring          ini_path_;
+    mutable std::mutex               mu_;
+    PendingSplit                     pending_{};
+    uint64_t                         last_parent_dock_id_   = 0;
+    SplitRegistry                    registry_;
+    std::wstring                     ini_path_;
+    std::vector<PersistedSplitEntry> loaded_persisted_;
 
     mutable std::mutex             geom_mu_;
     std::vector<LiveSplitGeometry> cached_splits_;
@@ -4817,17 +6019,21 @@ private:
     LiveSplitGeometry          drag_geom_{};
     std::atomic<bool>          divider_dragging_{false};
     std::atomic<HWND>          drag_host_hwnd_{nullptr};
+    std::atomic<int32_t>       drag_orient_{static_cast<int32_t>(DockOrient::Horizontal)};
 
     VerticalDividerHit         hover_hit_{};
     HWND                       hover_host_            = nullptr;
     RectI                      hover_strip_client_rc_{};
     std::atomic<bool>          hover_active_{false};
     std::atomic<HWND>          hover_host_hwnd_{nullptr};
-    std::atomic<int32_t>       hover_seam_client_x_{0};
+    std::atomic<int32_t>       hover_orient_{static_cast<int32_t>(DockOrient::Horizontal)};
+    std::atomic<int32_t>       hover_client_left_{0};
     std::atomic<int32_t>       hover_client_top_{0};
+    std::atomic<int32_t>       hover_client_right_{0};
     std::atomic<int32_t>       hover_client_bottom_{0};
 
     HCURSOR                    cur_sizewe_             = nullptr;
+    HCURSOR                    cur_sizens_             = nullptr;
     HWND                       cursor_override_hwnd_   = nullptr;
     HCURSOR                    saved_class_cursor_     = nullptr;
     HCURSOR                    active_override_cursor_ = nullptr;
