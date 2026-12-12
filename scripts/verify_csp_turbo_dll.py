@@ -129,7 +129,51 @@ def verify_source_guardrails(repo_root: Path) -> None:
     base_ver = ver_file.read_text(encoding="utf-8").strip()
     assert re.fullmatch(r"\d+\.\d+\.\d+", base_ver), f"Invalid VERSION format: {base_ver!r}"
 
+    # Guardrail 7: README.md covers every user-facing feature section from turbo_features_panel.hpp
+    # (runs automatically when README.md and CHANGELOG.md exist in the repo root).
+    readme_file = repo_root / "README.md"
+    changelog_file = repo_root / "CHANGELOG.md"
+    panel_file = src_dir / "turbo_features_panel.hpp"
+    if readme_file.exists() and changelog_file.exists() and panel_file.exists():
+        readme_text = readme_file.read_text(encoding="utf-8")
+        readme_lower = readme_text.lower()
+        panel_text = panel_file.read_text(encoding="utf-8", errors="ignore")
+        non_feature_sections = {
+            "canvas and viewport", "painting and layers", "animation playback",
+            "interface", "files and startup", "hotkeys", "panel", "developer",
+        }
+        missing_readme_features: list[str] = []
+        for sec_title in re.findall(r'begin_section\s*\(\s*kWSec\w+\s*,\s*L"([^"]+)"', panel_text):
+            if sec_title.lower() in non_feature_sections:
+                continue
+            if sec_title.lower() not in readme_lower:
+                missing_readme_features.append(sec_title)
+        assert not missing_readme_features, (
+            "README.md is missing user-facing feature sections from turbo_features_panel.hpp:\n  "
+            + "\n  ".join(missing_readme_features)
+        )
+        assert not local_path_re.search(readme_text), "Hardcoded local user/dev path forbidden in README.md"
+
     print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws, INI mirrored, 0 local dev paths)")
+
+
+def verify_release_docs(repo_root: Path) -> None:
+    """Verify README.md and CHANGELOG.md are updated for the current VERSION before tagging a release."""
+    base_ver = (repo_root / "VERSION").read_text(encoding="utf-8").strip()
+    readme_file = repo_root / "README.md"
+    changelog_file = repo_root / "CHANGELOG.md"
+    assert readme_file.exists(), f"Missing {readme_file}"
+    assert changelog_file.exists(), f"Missing {changelog_file}"
+    readme_text = readme_file.read_text(encoding="utf-8")
+    changelog_text = changelog_file.read_text(encoding="utf-8")
+    assert f"## [{base_ver}]" in changelog_text, (
+        f"CHANGELOG.md missing release heading '## [{base_ver}]' for VERSION={base_ver}"
+    )
+    expected_zip = f"CSP-Turbo-v{base_ver}-"
+    assert expected_zip in readme_text, (
+        f"README.md Installation section must reference '{expected_zip}...' for VERSION={base_ver}"
+    )
+    print(f"[PASS] Release docs verified for v{base_ver} (CHANGELOG.md + README.md download zip & feature coverage)")
 
 
 def main() -> None:
@@ -137,10 +181,13 @@ def main() -> None:
     parser.add_argument("--dll", type=str, default=None, help="Path to DLL to smoke-test (default: bin/CSP-Turbo-Core.dll)")
     parser.add_argument("--isolated", action="store_true", help="Copy DLL to an empty temp folder with no profiles/ or INI before LoadLibrary smoke test")
     parser.add_argument("-q", "--quiet", action="store_true", help="Compact summary output (omit per-hook [PASS] lines)")
+    parser.add_argument("--release-check", action="store_true", help="Also verify CHANGELOG.md and README.md are updated for VERSION before tagging a release")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     verify_source_guardrails(repo_root)
+    if args.release_check:
+        verify_release_docs(repo_root)
     exe = Path(r"C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\CLIPStudioPaint.exe")
     dll_src = (repo_root / "cpp" / "csp_turbo" / "src" / "dllmain.cpp").read_text(encoding="utf-8")
     pe = PE64Analyzer(exe)

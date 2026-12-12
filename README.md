@@ -72,9 +72,9 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 
 ### Drawing and fill
 
-- **Smart Fill:** Anti-aliased sub-pixel flood fill with soft-brush edge matching, gap closing, and interactive post-fill leak fixing directly inside Clip Studio Paint's Fill tool. Click a detected leak ring to seal and unfill, hold `Shift` and drag to draw a custom dam, hold `Shift` and click to flip the kept side, or hold `Ctrl` and drag to let color through a pinch.
-- **Shift-Line per-point pressure:** Holding `Shift` to draw straight lines reads stylus pressure at each point along the line instead of locking a flat width, with configurable minimum and maximum pressure bounds.
-- **Per-tool Brush Size lock:** Adds a native lock icon beside the Brush Size slider in **Tool Property** so individual tools cannot be resized by accident via slider, drag, or hotkey.
+- **Smart Fill:** Anti-aliased sub-pixel flood fill inside Clip Studio Paint's Fill tool with configurable gap detection (32 to 512 px), soft and textured brush pore rescue for charcoal, pastel, and dry-brush strokes, and interactive post-fill leak fixing. Click a detected leak ring to seal and unfill, hold `Shift` and drag to draw a custom dam, hold `Shift` and click to flip the kept side, or hold `Ctrl` and drag to let color through a pinch.
+- **Shift-Line Pressure:** Holding `Shift` to draw straight lines reads stylus pressure at each point along the line instead of locking a flat width, with configurable minimum and maximum pressure bounds.
+- **Per-tool Brush Size Lock:** Adds a native padlock button beside the Brush Size slider in **Tool Property** (including expandable Brush Size rows) plus an optional toggle hotkey, preventing accidental brush resizing by slider, drag, or shortcut.
 - **Undo Tree and Redo Recovery:** Archives overwritten redo branches when you undo and draw something new, so you can restore earlier branches by hotkey or browse them in **Window -> Redo Recovery**.
 - **Layer Preview popup:** Briefly displays the active layer's name, folder path, type, blend mode, opacity, and thumbnail when Clip Studio Paint's Layer palette is closed, collapsed, tabbed behind another palette, or hidden with `Tab`. Anchor position, cursor side, and fade speed are configurable.
 
@@ -91,8 +91,8 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 
 ### Automation and crash protection
 
-- **Actions+:** Visual block editor and two-way text scripting engine with live Clip Studio Paint step recording, `if` / `elif` / `else` conditions, compound boolean combiners, loops, tiered layer search, key-state lifecycle triggers (tap, hold, long hold, release, double-tap), and native **File -> Shortcut Settings...** integration. See [Actions+ script reference](docs/TURBO_ACTIONS_SCRIPT_REFERENCE.md).
-- **Invisible 1-second Time-Travel backup and crash recovery:** Captures micro-budgeted (`<= 2 ms`) tile snapshots as soon as 1 second after pen lift and compacts checkpoints on a low-priority background thread with zero wait cursors or input stalls. Includes atomic `Ctrl+S` save protection, non-destructive recovery into a separate `.clip` copy, and optional suppression of Clip Studio Paint's 15-minute auto-recovery freeze.
+- **Actions+:** Visual block editor and two-way text scripting engine with live Clip Studio Paint step recording, `if` / `elif` / `else` conditions, compound boolean combiners, loops, tiered layer search, automatic layer-based tool-switching triggers, key-state lifecycle triggers (tap, hold, long hold, release, double-tap), and native **File -> Shortcut Settings...** integration. See [Actions+ script reference](docs/TURBO_ACTIONS_SCRIPT_REFERENCE.md).
+- **Time-Travel Backup and Recovery:** Captures micro-budgeted (`<= 2 ms`) tile snapshots as soon as 1 second after pen lift and compacts checkpoints on a low-priority background thread with zero wait cursors or input stalls. Browse snapshots with live per-commit canvas preview thumbnails in **Window -> Time-Travel History**, protect manual saves with atomic `Ctrl+S` writes, recover non-destructively into a separate `.clip` copy, and optionally turn off Clip Studio Paint's 15-minute auto-recovery freeze.
 
 ## Performance metrics
 
@@ -176,7 +176,7 @@ All shortcuts are active only while Clip Studio Paint has focus and can be chang
 | `Ctrl+Shift+X` | Restore the latest archived Redo Recovery branch |
 | `Ctrl+Alt+L` | Toggle Temporary Timeline Loop Points |
 | `Ctrl+Alt+G` | Cycle to the next Command Bar group |
-| `Ctrl+Alt+End` | Save a 30-second hotspot diagnostic capture |
+| `Ctrl+Alt+End` | Save a 30-second hotspot diagnostic capture (developer builds only) |
 
 ## Native panels
 

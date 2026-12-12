@@ -67,11 +67,12 @@ The verifier checks:
 5. **Keep UI and background work off hot paths.** Wrap every `detour_tl_*_draw` detour in `ScopedPureUiOverlayOp`, keep UI-thread backup work within a 2 ms micro-budget, and never run blocking synchronous Clip Studio Paint commands during painting or dragging.
 6. **Keep tests isolated.** Headless `init(nullptr)` and mock bindings must clear all live user data paths so `csp_turbo_tests.exe` never touches real Clip Studio Paint databases or `%LOCALAPPDATA%\CSP-Turbo\`.
 
-## Versioning
+## Versioning and releases
 
 - Root `VERSION` holds the next release version (`X.Y.Z`).
 - Developer builds (`build.ps1`) automatically stamp `X.Y.Z_dev_<build>`.
 - Release builds (`build.ps1 -ReleaseSingleDll`) stamp clean `X.Y.Z`.
+- Before tagging a release, update `README.md` (new features, installation zip name, shortcuts, caveats) and `CHANGELOG.md`, then run `py -3 .\scripts\verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --isolated --release-check`.
 - After cutting a release, bump `VERSION` to the next target version.
 
 ## Migrating to a new Clip Studio Paint version
