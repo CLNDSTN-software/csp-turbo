@@ -10713,6 +10713,153 @@ static int run_smart_fill_retro_unfill_tests() {
                     ++fails;
                 }
             }
+            // 8f. Invisible faint dust speck (alpha=6) inside closed diagonal arm -> 0 false-positive rings!
+            {
+                const int32_t W = 320, H = 260;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 60, 100, 260, 152, 4); // 48px-tall closed arm
+                // Drop a 2x2 invisible faint eraser/dust speck (alpha=6) right in the center!
+                for (int32_t dy = 0; dy < 2; ++dy)
+                    for (int32_t dx = 0; dx < 2; ++dx)
+                        put_rgba(rgba, W, H, 160 + dx, 126 + dy, 6);
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 110, 126, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 110, 126, nullptr, 0, 512);
+                if (!ba.leak_pins.empty() || ba.specks_sanitized == 0u) {
+                    std::printf("  [FAIL] 8f invisible dust speck in closed arm failed (pins=%zu specks=%u)!\n",
+                                ba.leak_pins.size(), ba.specks_sanitized);
+                    ++fails;
+                }
+            }
+            // 8g. Enclosed arm with opaque 4x4 dot & 10x10 interior button -> 0 false-positive rings!
+            {
+                const int32_t W = 360, H = 260;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 40, 96, 320, 156, 4); // 56px-tall closed arm
+                for (int32_t y = 124; y < 128; ++y)
+                    for (int32_t x = 130; x < 134; ++x) put_rgba(rgba, W, H, x, y, 255); // 4x4 speck
+                for (int32_t y = 121; y < 131; ++y)
+                    for (int32_t x = 220; x < 230; ++x) put_rgba(rgba, W, H, x, y, 255); // 10x10 button
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 80, 126, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 80, 126, nullptr, 0, 512);
+                if (!ba.leak_pins.empty()) {
+                    std::printf("  [FAIL] 8g opaque dot/button in closed arm failed (pins=%zu)!\n", ba.leak_pins.size());
+                    ++fails;
+                }
+            }
+            // 8h. Phase-4 sharp exterior flare-out with max_gap_px=512 & surrounding art 180px away!
+            {
+                const int32_t W = 680, H = 520;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                // 50px tall arm with 60px wide mouth at top (x=280..339, y=260)
+                draw_rect_wall(rgba, W, H, 200, 260, 420, 316, 4);
+                erase_box(rgba, W, H, 280, 256, 339, 265);
+                // Surrounding character lineart walls ~180px left & right outside the arm (well inside 512px!)
+                for (int32_t y = 40; y <= 460; ++y) {
+                    for (int32_t t = 0; t < 4; ++t) {
+                        put_rgba(rgba, W, H, 120 + t, y, 255);
+                        put_rgba(rgba, W, H, 500 + t, y, 255);
+                    }
+                }
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1, m2;
+                run_tiled_roi(W, H, 0, 0, rgba, 240, 288, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 240, 288, nullptr, 0, 512);
+                bool ok = (m1[10u * W + 10u] >= 200u) && (ba.leak_pins.size() == 1u) &&
+                          std::fabs(ba.leak_pins[0].center_x() - 310.0) <= 14.0 &&
+                          std::fabs(ba.leak_pins[0].center_y() - 260.0) <= 14.0 &&
+                          ba.leak_pins[0].width_px >= 50 && ba.leak_pins[0].width_px <= 74;
+                if (ok) {
+                    SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = ba.leak_pins[0].dam_cells;
+                    sf::fill::smart::SmartFillTrace tr2{};
+                    run_tiled_roi(W, H, 0, 0, rgba, 240, 288, 0, { op }, tr2, m2);
+                    ok = (m2[288u * W + 240u] >= 200u) && (m2[10u * W + 10u] == 0u);
+                }
+                if (!ok) {
+                    std::printf("  [FAIL] 8h Phase-4 sharp flare-out with surrounding art @ max_gap=512 failed (pins=%zu w=%d pos=(%.1f,%.1f))!\n",
+                                ba.leak_pins.size(),
+                                ba.leak_pins.empty() ? -1 : ba.leak_pins[0].width_px,
+                                ba.leak_pins.empty() ? -1.0 : ba.leak_pins[0].center_x(),
+                                ba.leak_pins.empty() ? -1.0 : ba.leak_pins[0].center_y());
+                    ++fails;
+                }
+            }
+            // 8i. Chained Phase 3 + Phase 4: chamber with BOTH narrow enclosed gap (10px) AND wide open mouth (72px on 56px chamber)!
+            {
+                const int32_t W = 560, H = 400;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 120, 170, 360, 232, 4); // 58px-tall main chamber
+                draw_rect_wall(rgba, W, H, 120, 228, 360, 320, 4); // enclosed lower chamber
+                erase_box(rgba, W, H, 235, 224, 244, 234);         // 10px gap into enclosed lower room
+                erase_box(rgba, W, H, 204, 166, 275, 176);         // 72px wide mouth to exterior (> 58px height!)
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 160, 200, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 160, 200, nullptr, 0, 512);
+                bool has_mouth = false;
+                for (const auto& p : ba.leak_pins) {
+                    if (std::fabs(p.center_y() - 170.0) <= 16.0 && p.width_px >= 56) has_mouth = true;
+                }
+                if (!ba.border_sealed || !has_mouth) {
+                    std::printf("  [FAIL] 8i chained Phase3+Phase4 mixed narrow+wide mouth failed (pins=%zu sealed=%d mouth=%d)!\n",
+                                ba.leak_pins.size(), ba.border_sealed ? 1 : 0, has_mouth ? 1 : 0);
+                    ++fails;
+                }
+            }
+            // 8j. Soft-flank diagonal 1px AA crack (flanks h8=255 and h8=96) detected & sealed!
+            {
+                const int32_t W = 280, H = 280;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 60, 60, 200, 200, 4);
+                // Punch a 1px diagonal corner crack with soft AA flanks (h8=96) at top-right (196..203, 60..67)
+                erase_box(rgba, W, H, 196, 60, 203, 67);
+                for (int32_t k = 0; k < 8; ++k) {
+                    const int32_t px = 196 + k;
+                    const int32_t py = 60 + k;
+                    if (k != 3) {
+                        put_rgba(rgba, W, H, px, py, 255);
+                    } else {
+                        // Diagonal opening through (199,63) with soft AA flanks (h8=96) on (200,63) & (199,62)
+                        put_rgba(rgba, W, H, px + 1, py, 96);
+                        put_rgba(rgba, W, H, px, py - 1, 96);
+                    }
+                }
+                // Ensure the 2px exterior-to-interior diagonal step is connected via soft AA
+                erase_box(rgba, W, H, 199, 63, 199, 63);
+                erase_box(rgba, W, H, 200, 62, 200, 62);
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 130, 130, 0, {}, tr, m1);
+                if (m1[10u * W + 10u] >= 200u) {
+                    const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 130, 130, nullptr, 0, 512);
+                    if (ba.leak_pins.empty() || !ba.border_sealed) {
+                        std::printf("  [FAIL] 8j soft-flank diagonal 1px AA crack failed (pins=%zu sealed=%d)!\n",
+                                    ba.leak_pins.size(), ba.border_sealed ? 1 : 0);
+                        ++fails;
+                    }
+                }
+            }
+            // 8k. Cropped-at-bottom-canvas-edge chamber leaking via 24px gap into smaller enclosed side room!
+            {
+                const int32_t W = 440, H = 300;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                // Main chamber touches ONLY bottom canvas edge (y=299): left=80, top=60, right=280, open bottom
+                for (int32_t x = 80; x <= 280; ++x)
+                    for (int32_t t = 0; t < 4; ++t) put_rgba(rgba, W, H, x, 60 + t, 255);
+                for (int32_t y = 60; y < H; ++y)
+                    for (int32_t t = 0; t < 4; ++t) {
+                        put_rgba(rgba, W, H, 80 + t, y, 255);
+                        put_rgba(rgba, W, H, 276 + t, y, 255);
+                    }
+                // Smaller enclosed side room on the right (x=276..370, y=100..220) with 24px gap in shared wall
+                draw_rect_wall(rgba, W, H, 276, 100, 370, 220, 4);
+                erase_box(rgba, W, H, 274, 148, 282, 171); // 24px gap at x=278, y=160
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 180, 180, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 180, 180, nullptr, 0, 512);
+                if (ba.leak_pins.size() != 1u || std::fabs(ba.leak_pins[0].center_x() - 278.0) > 12.0) {
+                    std::printf("  [FAIL] 8k cropped-at-edge chamber + 24px side gap failed (pins=%zu)!\n", ba.leak_pins.size());
+                    ++fails;
+                }
+            }
         }
 
         // 9. Ctrl+Shift Quick Unfill (Transparent default / Secondary color / Stock Mode / RAII restore / Phase latch)
