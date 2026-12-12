@@ -3850,7 +3850,7 @@ public:
                 };
                 (void)read_te_meta;
 
-                if (gpu->try_resample_rect(greq, track)) {
+                if (gpu->try_resample_rect(greq, track, /*allow_sync_init=*/false)) {
                     if (track) {
                         calls.fetch_add(1, std::memory_order_relaxed);
                         pixels.fetch_add(cb_ctx.total_px, std::memory_order_relaxed);

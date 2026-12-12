@@ -2499,6 +2499,7 @@ struct RenderFrameAcc {
 static thread_local RenderFrameAcc tl_rf{};
 static std::atomic<bool>     g_rb_pfor_tracking{false};
 static std::atomic<uint32_t> g_rb_pfor_mask{0};
+static std::atomic<uint64_t> g_pfor_oth_last_rva{0};
 static inline void rb_mark_pfor_bit(uint32_t bit) noexcept {
     if (g_rb_pfor_tracking.load(std::memory_order_relaxed)) {
         if ((g_rb_pfor_mask.load(std::memory_order_relaxed) & bit) == 0u) {
@@ -2796,12 +2797,14 @@ struct ScopedPreRenderPoolWarm {
         if (active && g_pool_prerender_warm_depth.fetch_add(1, std::memory_order_acq_rel) == 0) {
             g_fast_canvas_pool.set_in_frame(true);
             g_resample_pool.set_in_frame(true);
+            g_gpu_bicubic.begin_prerender_session(g_cfg_ext.exp_gpu_bicubic_resample != 0);
         }
     }
     ~ScopedPreRenderPoolWarm() noexcept {
         if (active && g_pool_prerender_warm_depth.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             g_fast_canvas_pool.set_in_frame(false);
             g_resample_pool.set_in_frame(false);
+            g_gpu_bicubic.release_ring_host_ram();
         }
     }
 };
@@ -2896,6 +2899,11 @@ static void enforce_mem_pressure(bool force = false) noexcept {
             g_cfg.composite_cache_mb, g_cfg.tile_slab_pool_mb,
             b, force)) {
         return;
+    }
+
+    // 0. Release idle GPU bicubic host prefetch ring RAM under memory pressure before CSP swaps slabs!
+    if (b.under_pressure || b.priv_usage_bytes > b.mem_limit_bytes) {
+        g_gpu_bicubic.release_ring_host_ram();
     }
 
     // 1. Dynamically steer VirtualTileSlabPool (E27) — 100% Gen-0 ABI-safe!
@@ -4900,6 +4908,7 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
     struct ScopedPforRbEnd {
         bool     on;
         uint64_t t0;
+        uintptr_t invoke_va;
         ~ScopedPforRbEnd() noexcept {
             if (!on) return;
             const uint64_t t1 = rb_qpc_now();
@@ -4913,9 +4922,16 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
             else if (m & 2u)                 tl_rf.pfor_near_ticks += dt;
             else if (m & 4u)                 tl_rf.pfor_bil_ticks  += dt;
             else if (m & 8u)                 tl_rf.pfor_box_ticks  += dt;
-            else                             tl_rf.pfor_oth_ticks  += dt;
+            else {
+                tl_rf.pfor_oth_ticks  += dt;
+                if (invoke_va != 0u) {
+                    static const uintptr_t s_exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+                    const uint64_t rva = (invoke_va > s_exe) ? static_cast<uint64_t>(invoke_va - s_exe) : 0ULL;
+                    if (rva != 0ULL) g_pfor_oth_last_rva.store(rva, std::memory_order_relaxed);
+                }
+            }
         }
-    } pfor_rb_end{ track_pfor, pfor_t0 };
+    } pfor_rb_end{ track_pfor, pfor_t0, 0u };
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_parallel_for && boost_fn) {
         if (count <= 0) return;
         const uintptr_t tag = *reinterpret_cast<const uintptr_t*>(boost_fn);
@@ -4926,6 +4942,7 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
         }
         auto* const vtbl = reinterpret_cast<void* const*>(tag & ~1ULL);
         auto invoke = reinterpret_cast<ParallelForInvokeFn>(vtbl[1]);
+        pfor_rb_end.invoke_va = reinterpret_cast<uintptr_t>(invoke);
         void* payload = reinterpret_cast<uint8_t*>(boost_fn) + 8;
 
         const bool playback_now =
@@ -8650,10 +8667,21 @@ static int32_t __fastcall detour_resample_rect(
     int32_t       flip_y
 ) {
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_bicubic_resample_avx2) {
+        // Gate Engine 81c GPU offload strictly to multi-frame PlayStartCmd pre-renders where
+        // persistent VRAM uploads amortize across dozens/hundreds of frames! Interactive pan/zoom,
+        // drawing, and single-frame repaints run lock-free on 6-thread AVX2 Engine 81b (avoiding
+        // cold-VRAM uploads after zoom mipmap switches, P8 GPU latency, and ParallelFor mutex stalls).
+        GpuBicubicResampleEngine* gpu_eng = nullptr;
+        if (g_cfg_ext.exp_gpu_bicubic_resample) {
+            if (g_in_playback_prerender.load(std::memory_order_relaxed) > 0) {
+                gpu_eng = &g_gpu_bicubic;
+            } else if (g_cfg.enable_stats) {
+                g_gpu_bicubic.bypass_interactive.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         return g_resample_rect.resample_rect(
             g_orig_resample_rect, &g_resample_pool, self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y,
-            g_cfg.enable_stats,
-            g_cfg_ext.exp_gpu_bicubic_resample ? &g_gpu_bicubic : nullptr
+            g_cfg.enable_stats, gpu_eng
         );
     }
     return g_orig_resample_rect(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
@@ -11216,6 +11244,30 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_swap_io_coalesce.out_orig_ios()),
             static_cast<unsigned long long>(g_swap_io_coalesce.out_coalesced_ios()),
             static_cast<unsigned long long>(g_swap_io_coalesce.fallbacks()));
+        std::fprintf(f, "e81_resample: e81(c=%llu px=%.1fM fb=%llu) e81b(c=%llu mt=%llu px=%.1fM fb=%llu m=0x%X) e81c(c=%llu d=%llu rh=%llu vh=%llu vu=%llu ev=%llu pool=%u/%u byp=%llu/%llu/%llu/%llu fb=%llu init=%d dev=\"%s\")\n",
+            static_cast<unsigned long long>(g_bicubic_resample.calls.load(std::memory_order_relaxed)),
+            static_cast<double>(g_bicubic_resample.pixels.load(std::memory_order_relaxed)) / 1e6,
+            static_cast<unsigned long long>(g_bicubic_resample.fallbacks.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_resample_rect.calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_resample_rect.mt_dispatches.load(std::memory_order_relaxed)),
+            static_cast<double>(g_resample_rect.pixels.load(std::memory_order_relaxed)) / 1e6,
+            static_cast<unsigned long long>(g_resample_rect.fallbacks.load(std::memory_order_relaxed)),
+            g_resample_rect.fb_mask.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(g_gpu_bicubic.calls_handled.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.gpu_dispatches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.ring_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.tile_vram_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.tile_vram_uploads.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.tile_vram_evictions.load(std::memory_order_relaxed)),
+            g_gpu_bicubic.active_pool_used.load(std::memory_order_relaxed),
+            g_gpu_bicubic.active_pool_slots.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(g_gpu_bicubic.bypass_interactive.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.bypass_macro_tile.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.bypass_thrash.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.bypass_warming.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_bicubic.fallbacks.load(std::memory_order_relaxed)),
+            g_gpu_bicubic.is_initialized() ? 1 : 0,
+            g_gpu_bicubic.adapter_name()[0] ? g_gpu_bicubic.adapter_name() : "(uninit)");
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
             const uint64_t pr_hits   = g_prerender_tile_hits.load(std::memory_order_relaxed);
@@ -11601,10 +11653,11 @@ static void write_wave_b_stats_file() noexcept {
                 const double ar_c   = n ? (static_cast<double>(b.area_off_calls.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
                 const double ch_f   = n ? (static_cast<double>(b.comp_hits.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
                 const double cm_f   = n ? (static_cast<double>(b.comp_misses.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
-                std::fprintf(f, "v3736_render_ms_%s(n=%llu tot=%.2f cpu=%.2f): pfor(c=%.1f cmp=%.2f near=%.2f bil=%.2f box=%.2f mix=%.2f oth=%.2f) top(cmp=%.2f vp=%.2f) mt(clr=%.2f cmpr=%.2f fill=%.2f copy=%.2f) resamp(bil=%.1f/%.2f area=%.1f/%.2f) ov(c=%.1f %.2f) resid=%.2f | cache/f(h=%.1f m=%.1f)\n",
+                std::fprintf(f, "v3736_render_ms_%s(n=%llu tot=%.2f cpu=%.2f): pfor(c=%.1f cmp=%.2f near=%.2f bil=%.2f box=%.2f mix=%.2f oth=%.2f/0x%llX) top(cmp=%.2f vp=%.2f) mt(clr=%.2f cmpr=%.2f fill=%.2f copy=%.2f) resamp(bil=%.1f/%.2f area=%.1f/%.2f) ov(c=%.1f %.2f) resid=%.2f | cache/f(h=%.1f m=%.1f)\n",
                     bi == 0 ? "all" : "full",
                     static_cast<unsigned long long>(n), tot, rcpu,
                     pfor_c, p_cmp, p_nr, p_bil, p_box, p_mix, p_oth,
+                    static_cast<unsigned long long>(g_pfor_oth_last_rva.load(std::memory_order_relaxed)),
                     t_cmp, t_vp, clr, cmpr, fl, cp, bil_c, bil_o, ar_c, ar_o, ov_c, ov, resid, ch_f, cm_f);
                 if (bi == 1) {
                     const double gt_c = n ? (static_cast<double>(b.gdi_txt_calls.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
