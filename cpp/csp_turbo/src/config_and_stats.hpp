@@ -287,6 +287,10 @@ struct TurboConfigExt {
     uint32_t smart_fill_max_gap_px          = 120u;
     // v1.0.1 Experimental (Performance): Bit-exact AVX2 PWOffscreen::BicubicResample (Engine 81)
     bool     exp_bicubic_resample_avx2      = true;
+    // v1.0.1 Experimental (Performance): Persistent-VRAM D3D11 GPU Compute Offload for ResampleRect (Engine 81c)
+    bool     exp_gpu_bicubic_resample       = true;
+    int32_t  gpu_resample_vram_mb           = 512; // 64..2048 MB (512 MB = 2048 tiles = 15 full 4K layers)
+    int32_t  gpu_resample_adapter_idx       = -1;  // -1 = auto primary hardware GPU, >=0 = explicit DXGI adapter index
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1006,6 +1010,11 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.vertical_panel_dock_min_width  = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"vertical_panel_dock_min_width", 120, ini_path), 64, 400));
     ext.exp_bicubic_resample_avx2      = GetPrivateProfileIntW(L"csp_turbo", L"exp_bicubic_resample_avx2", 1, ini_path) != 0;
+    ext.exp_gpu_bicubic_resample       = GetPrivateProfileIntW(L"csp_turbo", L"exp_gpu_bicubic_resample", 1, ini_path) != 0;
+    ext.gpu_resample_vram_mb           = std::clamp<int32_t>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_resample_vram_mb", 512, ini_path), 64, 4096);
+    ext.gpu_resample_adapter_idx       = std::clamp<int32_t>(
+        static_cast<int32_t>(GetPrivateProfileIntW(L"csp_turbo", L"gpu_resample_adapter_idx", -1, ini_path)), -1, 15);
     return ext;
 }
 
@@ -1175,6 +1184,14 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_bool("exp_vertical_panel_dock",             ext->exp_vertical_panel_dock);
         add_u32 ("vertical_panel_dock_min_width",       ext->vertical_panel_dock_min_width);
         add_bool("exp_bicubic_resample_avx2",           ext->exp_bicubic_resample_avx2);
+        add_bool("exp_gpu_bicubic_resample",            ext->exp_gpu_bicubic_resample);
+        {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(ext->gpu_resample_vram_mb));
+            kvs.push_back({ "gpu_resample_vram_mb", buf, false });
+            std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(ext->gpu_resample_adapter_idx));
+            kvs.push_back({ "gpu_resample_adapter_idx", buf, false });
+        }
     }
 
     std::string existing;
