@@ -251,7 +251,7 @@ if (Test-NeedBuild "$build\hook_x64.obj" @("$root\src\hook_x64.cpp") $hookHdrTim
 }
 
 $verDepsDev = @("$root\src\dllmain.cpp", $pchO2, $versionFile)
-$needDllmainDev = (-not $ReleaseSingleDll) -and ($rebuiltPchO2 -or -not (Test-Path $verHdrDev) -or (Test-NeedBuild "$build\dllmain.obj" $verDepsDev $allHdrTime))
+$needDllmainDev = (-not $ReleaseSingleDll) -and ($rebuiltPchO2 -or $needSfLib -or -not (Test-Path $verHdrDev) -or (Test-NeedBuild "$build\dllmain.obj" $verDepsDev $allHdrTime))
 if (-not $ReleaseSingleDll) {
     $devNumFile = Join-Path $build '.dev_build_num'
     $devNum = 0

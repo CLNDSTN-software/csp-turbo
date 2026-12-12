@@ -85,9 +85,10 @@ void finishDeferredTrace(SmartFillTrace& trace);
                                       std::int32_t h, bool hasAa, bool hasVm, std::int32_t x,
                                       std::int32_t y, std::int32_t dx, std::int32_t dy) noexcept;
 
-// Bounded tile-invariant (radius <= 76 = kCovHalo) rescue of tiny trapped h8==0 specks inside
-// soft/textured acute tips before remaining unreached h8==0 pixels are stamped lab=2 (O).
-// Also resumes Stage 2 zero/vm region flooding from any newly rescued specks (respecting outsideZone).
+// Bounded, D4-symmetric, tile-invariant (reach <= kBoxMargin = 94 px) two-tier rescue of isolated
+// trapped h8==0 pockets inside soft/textured brush fringes and dry-grain pores before remaining
+// unreached h8==0 pixels are stamped lab=2 (O). Also resumes Stage 2 zero/vm region flooding from
+// any newly rescued specks (respecting outsideZone).
 void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std::uint8_t> h8,
                              std::span<const std::uint8_t> vm, std::span<const std::uint8_t> bgO,
                              std::span<const std::uint8_t> outsideZone, std::int32_t w,
