@@ -7446,6 +7446,91 @@ static int run_wave_b_audit_tests() {
             }
         }
 
+        // 10c2. Engine 70b area_box_downscale_tile_run_avx2 (0x1434C6590 / 0x1434B6660) 100.000% bit-exact
+        //       vs ref_viewport_areabox_downscale_tile_run across 1:1 fast copy, unrotated separable
+        //       prefix-sum downscale (box_size=256..16384, pos/neg du_x, all-opaque, mixed, sparse,
+        //       exact half-integer rounding boundaries, byte-3 & a==0 preservation), rotated affine,
+        //       and null sparse tile!
+        {
+            std::vector<uint32_t> tile_rgb_mix(65536u), tile_rgb_op(65536u), tile_rgb_half(65536u);
+            std::vector<uint8_t>  tile_a_mix(65536u),   tile_a_op(65536u, 255u), tile_a_zero(65536u, 0u);
+            uint32_t rng = 0x3850AB0Du;
+            for (size_t i = 0; i < 65536u; ++i) {
+                rng = rng * 1664525u + 1013904223u;
+                tile_rgb_mix[i]  = rng;
+                tile_a_mix[i]    = ((i % 7u) == 0u) ? 0u
+                                 : (((i % 5u) == 0u) ? 255u : static_cast<uint8_t>((rng >> 24) & 0xFFu));
+                tile_rgb_op[i]   = rng ^ 0x5A3C1E79u;
+                // Alternating 0 / 1 / 127 / 128 / 254 / 255 to hammer exact half-integer (k + 0.5) boundaries!
+                const uint8_t v = ((i & 1u) == 0u) ? static_cast<uint8_t>((i >> 1) & 0xFFu)
+                                                   : static_cast<uint8_t>(((i >> 1) + 1u) & 0xFFu);
+                tile_rgb_half[i] = (static_cast<uint32_t>(v) << 16)
+                                 | (static_cast<uint32_t>(255u - v) << 8)
+                                 | static_cast<uint32_t>(v ^ 1u);
+            }
+
+            auto verify_ds = [&](const char* tag, const uint32_t* srgb, const uint8_t* sa,
+                                 int64_t u0, int64_t v0, int64_t dux, int64_t dvx,
+                                 int32_t cnt, int32_t bs) {
+                // Pre-fill dst with sentinel byte-3 (0xA5) & sentinel BGR (0x00133742) to prove byte-3
+                // and a==0 dst_rgb preservation match stock 0x1434B6660 bit-for-bit!
+                std::vector<uint32_t> dr(static_cast<size_t>(cnt), 0xA5133742u);
+                std::vector<uint32_t> rr(static_cast<size_t>(cnt), 0xA5133742u);
+                std::vector<uint8_t>  da(static_cast<size_t>(cnt), 0x5Au);
+                std::vector<uint8_t>  ra(static_cast<size_t>(cnt), 0x5Au);
+                area_box_downscale_tile_run_avx2(dr.data(), da.data(), srgb, sa, u0, v0, dux, dvx, cnt, bs);
+                ref_viewport_areabox_downscale_tile_run(rr.data(), ra.data(), srgb, sa, u0, v0, dux, dvx, cnt, bs);
+                if (dr != rr || da != ra) {
+                    int first_bad = -1;
+                    for (int k = 0; k < cnt; ++k) {
+                        if (dr[k] != rr[k] || da[k] != ra[k]) { first_bad = k; break; }
+                    }
+                    std::printf("    [DIAG 10c2] %s mismatch bs=%d cnt=%d first=%d got=(0x%08X,0x%02X) exp=(0x%08X,0x%02X)\n",
+                                tag, bs, cnt, first_bad,
+                                first_bad >= 0 ? dr[first_bad] : 0u, first_bad >= 0 ? da[first_bad] : 0u,
+                                first_bad >= 0 ? rr[first_bad] : 0u, first_bad >= 0 ? ra[first_bad] : 0u);
+                    ok = false;
+                }
+            };
+
+            // 1) Exact 1:1 integer pan (Fast Path 0) - mixed alpha, opaque, all-zero, odd lengths
+            verify_ds("1to1_mix",  tile_rgb_mix.data(),  tile_a_mix.data(),  (12LL << 16), (18LL << 16), 65536LL, 0LL, 73, 256);
+            verify_ds("1to1_op",   tile_rgb_op.data(),   tile_a_op.data(),   (0LL  << 16), (0LL  << 16), 65536LL, 0LL, 255, 256);
+            verify_ds("1to1_zero", tile_rgb_mix.data(),  tile_a_zero.data(), (4LL  << 16), (7LL  << 16), 65536LL, 0LL, 37, 256);
+            // 2) Unrotated separable AVX2 across full box_size spectrum (256..16384), fractional, neg du_x, tile boundary!
+            const int32_t ds_boxes[] = { 256, 257, 300, 384, 512, 513, 768, 1024, 1536, 2048, 4096, 8192, 16384 };
+            for (int32_t bs : ds_boxes) {
+                const int32_t span = (bs + 0xFF) >> 8;
+                const int32_t max_pos = 255 - span;
+                const int64_t step = static_cast<int64_t>(bs) * 256LL; // exact downscale step
+                int32_t cnt = (max_pos > 16) ? ((max_pos - 4) * 256 / bs) : 3;
+                if (cnt < 1) cnt = 1;
+                if (cnt > 67) cnt = 67;
+                verify_ds("unrot_mix",  tile_rgb_mix.data(),  tile_a_mix.data(),  (2LL << 16) + 0x5700, (3LL << 16) + 0xB300, step, 0LL, cnt, bs);
+                verify_ds("unrot_op",   tile_rgb_op.data(),   tile_a_op.data(),   (1LL << 16) + 0x0000, (2LL << 16) + 0x8000, step, 0LL, cnt, bs);
+                verify_ds("unrot_half", tile_rgb_half.data(), tile_a_op.data(),   (0LL << 16) + 0x0000, (0LL << 16) + 0x0000, step, 0LL, cnt, bs);
+                verify_ds("unrot_zero", tile_rgb_mix.data(),  tile_a_zero.data(), (2LL << 16) + 0x3300, (4LL << 16) + 0x7700, step, 0LL, cnt, bs);
+                // Negative du_x (horizontal flip!)
+                const int64_t u_rev = (static_cast<int64_t>(max_pos) << 16);
+                verify_ds("unrot_negx", tile_rgb_mix.data(),  tile_a_mix.data(),  u_rev, (5LL << 16) + 0x4100, -step, 0LL, cnt, bs);
+            }
+            // Exact tile right/bottom edge (xf + bs == 256<<8, wx_r == 0, wy_b == 0 -> mid_e == 256!)
+            verify_ds("tile_edge_256", tile_rgb_mix.data(), tile_a_mix.data(), (254LL << 16), (254LL << 16), 65536LL, 0LL, 1, 512);
+            // 3) Rotated / arbitrary affine (Fast Path 2A 2x2/3x3 & Fast Path 2B >512) across opaque, mixed, half-int, zero!
+            verify_ds("rot_256_mix",  tile_rgb_mix.data(),  tile_a_mix.data(),  (8LL  << 16) + 0x3500, (12LL << 16) + 0x9100, 65536LL,  32768LL, 43, 256);
+            verify_ds("rot_256_op",   tile_rgb_op.data(),   tile_a_op.data(),   (8LL  << 16) + 0x7F00, (40LL << 16) + 0xA300, 65536LL, -32768LL, 43, 256);
+            verify_ds("rot_371_op",   tile_rgb_op.data(),   tile_a_op.data(),   (6LL  << 16) + 0xC200, (9LL  << 16) + 0xE700, 79000LL,  41000LL, 37, 371);
+            verify_ds("rot_371_half", tile_rgb_half.data(), tile_a_op.data(),   (4LL  << 16) + 0x8000, (6LL  << 16) + 0x8000, 79000LL,  41000LL, 37, 371);
+            verify_ds("rot_371_mix",  tile_rgb_mix.data(),  tile_a_mix.data(),  (6LL  << 16) + 0xC200, (9LL  << 16) + 0xE700, 79000LL,  41000LL, 37, 371);
+            verify_ds("rot_371_zero", tile_rgb_mix.data(),  tile_a_zero.data(), (6LL  << 16) + 0xC200, (9LL  << 16) + 0xE700, 79000LL,  41000LL, 37, 371);
+            verify_ds("rot_512_mix",  tile_rgb_mix.data(),  tile_a_mix.data(),  (6LL  << 16) + 0xC200, (9LL  << 16) + 0xE700, 98304LL,  49152LL, 31, 512);
+            verify_ds("rot_512_op",   tile_rgb_op.data(),   tile_a_op.data(),   (6LL  << 16) + 0xFF00, (9LL  << 16) + 0xFF00, 98304LL,  49152LL, 31, 512);
+            verify_ds("rot_2048",     tile_rgb_op.data(),   tile_a_op.data(),   (10LL << 16) + 0x4400, (14LL << 16) + 0x8800, 262144LL, 131072LL, 15, 2048);
+            verify_ds("rot_4096",     tile_rgb_mix.data(),  tile_a_mix.data(),  (4LL  << 16) + 0x1100, (6LL  << 16) + 0x2200, 393216LL, 196608LL,  9, 4096);
+            // 4) Sparse null tile
+            verify_ds("null_tile", nullptr, nullptr, (4LL << 16), (4LL << 16), 131072LL, 0LL, 29, 512);
+        }
+
         // 10d. Arbitrary-width + unaligned + 32px-zero-skip avx2_multiply_rgb_fast bit-exact vs ref_multiply_rgb_fast
         {
             const int32_t widths[] = { 1, 3, 7, 9, 15, 31, 37, 64, 73 };
