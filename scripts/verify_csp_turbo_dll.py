@@ -136,6 +136,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Verify CSP-Turbo DLL hooks, symbol map, and LoadLibrary smoke test.")
     parser.add_argument("--dll", type=str, default=None, help="Path to DLL to smoke-test (default: bin/CSP-Turbo-Core.dll)")
     parser.add_argument("--isolated", action="store_true", help="Copy DLL to an empty temp folder with no profiles/ or INI before LoadLibrary smoke test")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Compact summary output (omit per-hook [PASS] lines)")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -321,7 +322,8 @@ def main() -> None:
         assert off is not None, f"Invalid RVA {hex(rva)}"
         actual = pe.data[off : off + len(expected)]
         assert actual == expected, f"{name} mismatch! expected={expected.hex()} actual={actual.hex()}"
-        print(f"[PASS] {name:34s} @ RVA 0x{rva:07X} ({len(expected)} bytes verified byte-for-byte)")
+        if not args.quiet:
+            print(f"[PASS] {name:34s} @ RVA 0x{rva:07X} ({len(expected)} bytes verified byte-for-byte)")
 
     # Verify profiles/csp_<sha8>.map matches live PE byte-for-byte
     map_path = repo_root / "profiles" / f"csp_{sha[:8]}.map"
