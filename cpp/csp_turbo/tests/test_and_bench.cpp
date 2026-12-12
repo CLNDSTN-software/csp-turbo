@@ -14529,6 +14529,18 @@ static int run_backup_and_custom_ui_fix_tests() {
                     "zero-copy doc resolve matches exact target doc across 6x2000 layers");
                 chk(cold_us < 1500u && cached_us < 200u,
                     "zero-copy 6x2000-layer doc resolve stays far under 2ms UI budget");
+
+                // Zero-alloc single-SEH iterative POD layer walk parity & speed vs legacy recursive std::string walk
+                size_t walk_spans = 0;
+                uint32_t leg_us = 0, pod_us = 0;
+                bool walk_exact = false;
+                const bool walk_ok = zc_eng->benchmark_pod_layer_walk_for_test(2048u, walk_spans, leg_us, pod_us, walk_exact);
+                chk(walk_ok && walk_exact && walk_spans == 2560u,
+                    "zero-alloc single-SEH POD layer walk matches legacy recursive walk bit-for-bit across 2048 layers");
+                chk(pod_us < 2000u,
+                    "zero-alloc POD 2048-layer tree walk stays well under 2ms UI micro-budget");
+                std::printf("  [INFO] History 2048-layer walk: legacy=%u us vs POD=%u us (spans=%zu)\n",
+                            leg_us, pod_us, walk_spans);
                 zc_eng.reset();
             }
 
