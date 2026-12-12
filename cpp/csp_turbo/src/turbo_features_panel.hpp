@@ -1575,6 +1575,9 @@ private:
         kWChkExpBicubicAvx2,
         // v1.0.1 Experimental (Performance): Persistent-VRAM GPU Compute Offload for ResampleRect
         kWChkExpGpuBicubic,
+        // v1.0.2 Experimental (Tools / Smart Fill): Ctrl+Shift Quick Unfill (appended strictly at end — zero ABI impact)
+        kWChkExpSmartFillQuickUnfill,
+        kWDdSmartQuickUnfillMode,
     };
 
     enum EditId : int {
@@ -2152,13 +2155,22 @@ private:
                 add_help(L"Fills up to your line art and closes small gaps. Works on single clicks with the Fill tool.", ix, y, iw, 0, 6);
                 if (cfg_.feature_smart_fill) {
                     add_chk(kWChkExpSmartFillRetroUnfill, L"Mark leaks to fix after a fill", ix, y, iw); y += 20;
-                    add_help(L"Rings show where color got out. Click one to close it.", ix, y, iw, 22, 6);
+                    add_help(L"Rings show where color got out. Click or drag across rings to close them.", ix, y, iw, 22, 6);
                     if (ext.exp_smart_fill_retro_unfill) {
                         add_dd_row(L"Detect gaps up to", kWDdSmartLeakMaxGap, ix, iw);
                     }
                     add_dd_row(L"Fill onto", kWDdSmartMode, ix, iw);
                     add_num_row(L"Close gaps up to", kEdtSmartGap, 50, L"px", 20, ix, iw);
                     add_help(L"0 uses the Fill tool's setting", ix, y, iw, 0, 4);
+                } else {
+                    add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
+                }
+                add_chk(kWChkExpSmartFillQuickUnfill, L"Ctrl+Shift quick unfill", ix, y, iw, true); y += 20;
+                add_help(L"Hold Ctrl+Shift with the Fill tool to unfill instead of Select Layer.", ix, y, iw, 22, 4);
+                if (ext.exp_smart_fill_quick_unfill) {
+                    add_dd_row(L"Quick unfill uses", kWDdSmartQuickUnfillMode, ix, iw);
+                }
+                if (cfg_.feature_smart_fill) {
                     if (add_more(kWMoreSmart, L"More options", ix, iw)) {
                         add_chk(kWChkSmartCspSliders, L"Use CSP Tolerance and Area scaling", ix, y, iw); y += 24;
                         // Compact shortcuts card
@@ -2166,23 +2178,22 @@ private:
                         y += 6;
                         add_lbl(L"After a fill", ix + 8, y, iw - 16, false, false); y += 19;
                         auto add_key_row = [&](const wchar_t* ktxt, const wchar_t* atxt) {
-                            const int kw1 = std::min(104, std::max(72, (iw - 20) * 42 / 100));
+                            const int kw1 = std::min(110, std::max(72, (iw - 20) * 44 / 100));
                             add_lbl(ktxt, ix + 8, y, kw1, false, false);
                             add_lbl(atxt, ix + 8 + kw1 + 4, y, std::max(40, iw - 20 - kw1 - 4), false, true);
                             y += 17;
                         };
-                        add_key_row(L"Click a ring",  L"Close that leak");
-                        add_key_row(L"Shift + drag",  L"Draw your own dam");
-                        add_key_row(L"Shift + click", L"Keep the other side");
-                        add_key_row(L"Ctrl + drag",   L"Let color through a pinch");
-                        add_key_row(L"Ctrl + Z",      L"Step back last dam first");
-                        add_key_row(L"Esc",           L"Done");
+                        add_key_row(L"Click / drag",       L"Close one or more leaks");
+                        add_key_row(L"Ctrl + Shift",       L"Quick unfill area");
+                        add_key_row(L"Shift + drag",       L"Draw your own dam");
+                        add_key_row(L"Shift + click",      L"Keep the other side");
+                        add_key_row(L"Ctrl + drag",        L"Let color through a pinch");
+                        add_key_row(L"Ctrl + Z",           L"Step back last dam first");
+                        add_key_row(L"Esc",                L"Done");
                         y += 4;
                         add_box(ix, ky0, ix + iw, y);
                         y += 6;
                     }
-                } else {
-                    add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
                 }
                 end_section(g0);
             }
@@ -2735,6 +2746,7 @@ private:
             case kWChkTlFolderClick:   return live_ext().feature_timeline_folder_click;
             case kWChkExpTlLayerSelParity: return live_ext().exp_timeline_layer_sel_parity;
             case kWChkExpSmartFillRetroUnfill: return live_ext().exp_smart_fill_retro_unfill;
+            case kWChkExpSmartFillQuickUnfill: return live_ext().exp_smart_fill_quick_unfill;
             case kWChkExpLayerSelectPopup:     return live_ext().exp_layer_select_popup;
             case kWChkExpCmdBarGroups:         return live_ext().exp_command_bar_groups;
             case kWChkExpShiftLinePressure:    return live_ext().exp_shift_line_pressure;
@@ -2919,6 +2931,7 @@ private:
             case kWChkTlFolderClick:   if (auto* e = live_ext_mut()) e->feature_timeline_folder_click = !e->feature_timeline_folder_click; break;
             case kWChkExpTlLayerSelParity: if (auto* e = live_ext_mut()) e->exp_timeline_layer_sel_parity = !e->exp_timeline_layer_sel_parity; break;
             case kWChkExpSmartFillRetroUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_retro_unfill = !e->exp_smart_fill_retro_unfill; break;
+            case kWChkExpSmartFillQuickUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_quick_unfill = !e->exp_smart_fill_quick_unfill; break;
             case kWChkExpLayerSelectPopup:     if (auto* e = live_ext_mut()) e->exp_layer_select_popup = !e->exp_layer_select_popup; break;
             case kWChkExpCmdBarGroups:         if (auto* e = live_ext_mut()) e->exp_command_bar_groups = !e->exp_command_bar_groups; break;
             case kWChkExpShiftLinePressure:    if (auto* e = live_ext_mut()) e->exp_shift_line_pressure = !e->exp_shift_line_pressure; break;
@@ -3283,6 +3296,12 @@ private:
                 }
                 return items;
             }
+            case kWDdSmartQuickUnfillMode:
+                out_sel = static_cast<int>(std::min<uint32_t>(live_ext().smart_fill_unfill_mode, 1u));
+                return {
+                    L"Transparent (default)",
+                    L"Secondary color"
+                };
             case kWDdPlayLmbAction:
                 out_sel = static_cast<int>(std::min<uint32_t>(live_ext().playback_lmb_action, 4u));
                 return {
@@ -3486,6 +3505,12 @@ private:
                 }
                 break;
             }
+            case kWDdSmartQuickUnfillMode:
+                if (auto* e = live_ext_mut()) {
+                    e->smart_fill_unfill_mode = static_cast<uint32_t>(std::min(idx, 1));
+                    cfg_changed = true;
+                }
+                break;
             case kWDdPlayLmbAction:if (auto* e = live_ext_mut()) { e->playback_lmb_action      = static_cast<uint32_t>(std::min(idx, 4)); cfg_changed = true; } break;
             case kWDdPlayRmbAction:if (auto* e = live_ext_mut()) { e->playback_rmb_action      = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; } break;
             case kWDdPlayDeadzone: if (auto* e = live_ext_mut()) { e->playback_click_deadzone_px = (idx == 0) ? 5u : (idx == 1) ? 8u : 12u; cfg_changed = true; } break;

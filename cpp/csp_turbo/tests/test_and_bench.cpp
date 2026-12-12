@@ -10534,6 +10534,200 @@ static int run_smart_fill_retro_unfill_tests() {
                 ++fails;
             }
         }
+
+        // 8. Missed-gap recognition + click-and-drag multi-gap selection regressions
+        {
+            // 8a. Enclosed T-junction (28px) detected cleanly while constant-width corridors stay 0 FP
+            {
+                const int32_t W = 440, H = 320;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 40, 40, 400, 280, 4);
+                for (int32_t y = 158; y <= 162; ++y)
+                    for (int32_t x = 40; x <= 368; ++x) put_rgba(rgba, W, H, x, y, 255);
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 200, 100, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 200, 100, nullptr, 0, 512);
+                if (ba.leak_pins.size() != 1u || std::fabs(ba.leak_pins[0].center_x() - 382.0) > 16.0) {
+                    std::printf("  [FAIL] 8a enclosed T-junction 28px failed (pins=%zu)!\n", ba.leak_pins.size());
+                    ++fails;
+                }
+            }
+            // 8b. Mixed narrow exterior gap (16px) + wider enclosed neighbor gap (48px) -> BOTH detected!
+            {
+                const int32_t W = 600, H = 420;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 80, 80, 300, 300, 4);
+                draw_rect_wall(rgba, W, H, 296, 80, 460, 300, 4);
+                erase_box(rgba, W, H, 78, 182, 86, 197);   // 16px exterior gap
+                erase_box(rgba, W, H, 294, 166, 302, 213); // 48px gap into closed room B
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 190, 190, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 190, 190, nullptr, 0, 512);
+                if (ba.leak_pins.size() != 2u) {
+                    std::printf("  [FAIL] 8b mixed 16px ext + 48px enclosed room failed (pins=%zu)!\n", ba.leak_pins.size());
+                    ++fails;
+                }
+            }
+            // 8c. Open-ended wide 80px gap on 50px tall ribbon (off-center seed)
+            {
+                const int32_t W = 480, H = 320;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 100, 130, 340, 188, 4);
+                erase_box(rgba, W, H, 180, 128, 259, 136); // 80px gap on 50px tall ribbon
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 130, 160, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 130, 160, nullptr, 0, 512);
+                if (ba.leak_pins.size() != 1u || std::fabs(ba.leak_pins[0].center_x() - 220.0) > 12.0 ||
+                    std::fabs(ba.leak_pins[0].center_y() - 132.0) > 12.0) {
+                    std::printf("  [FAIL] 8c wide 80px gap on 50px ribbon (off-center) failed (pins=%zu)!\n", ba.leak_pins.size());
+                    ++fails;
+                }
+            }
+            // 8d. Two adjacent 4px gaps separated by 2px ink bar
+            {
+                const int32_t W = 400, H = 320;
+                std::vector<uint8_t> rgba(size_t(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 80, 60, 260, 240, 4);
+                erase_box(rgba, W, H, 255, 144, 262, 147);
+                erase_box(rgba, W, H, 255, 150, 262, 153);
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                run_tiled_roi(W, H, 0, 0, rgba, 170, 150, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, false, 0, 64, 0, 170, 150, nullptr, 0, 512);
+                if (ba.leak_pins.size() != 2u) {
+                    std::printf("  [FAIL] 8d two 4px gaps 2px bar apart failed (pins=%zu)!\n", ba.leak_pins.size());
+                    ++fails;
+                }
+            }
+            // 8e. Click-and-drag multi-gap selection: fast swept segment + per-drag dedup + mode isolation + cancel
+            {
+                CanvasViewportTransform xf{};
+                xf.valid = true; xf.origin_x = 100; xf.origin_y = 50;
+                xf.clip_x0 = 100; xf.clip_y0 = 50; xf.clip_x1 = 1200; xf.clip_y1 = 900;
+                std::vector<SmartFillLeakPin> lpins(4);
+                for (int i = 0; i < 4; ++i) {
+                    lpins[i].cx = 100.0 + i * 80.0; lpins[i].cy = 200.0; lpins[i].has_center = true;
+                    lpins[i].x = int32_t(lpins[i].cx); lpins[i].y = 200; lpins[i].width_px = 16;
+                }
+                std::vector<SmartFillVirtualOp> ops(2);
+                ops[0].kind = SmartFillOpKind::Dam; ops[0].pin_x = 140.0; ops[0].pin_y = 200.0;
+                ops[1].kind = SmartFillOpKind::Dam; ops[1].pin_x = 220.0; ops[1].pin_y = 200.0;
+                double sx0 = 0, sy0 = 0, sx3 = 0, sy3 = 0;
+                xf.canvas_to_client(100.0, 200.0, sx0, sy0);
+                xf.canvas_to_client(340.0, 200.0, sx3, sy3);
+                const auto h0 = smart_fill_hit_test_pins_pure(xf, lpins, {}, ops, false, sx0, sy0, 16.0);
+                SmartFillPinDragSelect ds{};
+                ds.begin(h0, sx0, sy0, xf, true);
+                const size_t a1 = smart_fill_sweep_pins_along_segment(ds, xf, lpins, {}, ops, false, sx3, sy3, 17.0);
+                const size_t a2 = smart_fill_sweep_pins_along_segment(ds, xf, lpins, {}, ops, false, sx0, sy0, 17.0);
+                bool ok = (h0.kind == SmartFillPinHitKind::LeakPin) && (a1 == 3u) && (a2 == 0u) &&
+                          (ds.selected.size() == 4u) && ds.started_by_wt;
+                ds.reset();
+                ok = ok && !ds.active && ds.selected.empty();
+                if (!ok) {
+                    std::printf("  [FAIL] 8e click-and-drag multi-gap selection test failed!\n");
+                    ++fails;
+                }
+            }
+        }
+
+        // 9. Ctrl+Shift Quick Unfill (Transparent default / Secondary color / Stock Mode / RAII restore / Phase latch)
+        {
+            TurboConfig    def_cfg{};
+            TurboConfigExt def_ext{};
+            bool ok = def_ext.exp_smart_fill_quick_unfill && (def_ext.smart_fill_unfill_mode == 0u);
+            // 9a. Chord & mode resolution
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, true, true, 0u, true, true, false, false) == kSmartFillColorSlotTransparent);
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, true, true, 1u, true, true, false, false) == kSmartFillColorSlotSecondary);
+            // Must NOT fire when Stock Mode / disabled / wrong modifier chord (Alt, Space, Ctrl-only, Shift-only)
+            ok = ok && (smart_fill_quick_unfill_target_slot(false, true, true, 0u, true, true, false, false) == kSmartFillColorSlotNone);
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, false, true, 0u, true, true, false, false) == kSmartFillColorSlotNone);
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, true, false, 0u, true, true, false, false) == kSmartFillColorSlotNone);
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, true, true, 0u, true, false, false, false) == kSmartFillColorSlotNone);
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, true, true, 0u, false, true, false, false) == kSmartFillColorSlotNone);
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, true, true, 0u, true, true, true, false)  == kSmartFillColorSlotNone);
+            ok = ok && (smart_fill_quick_unfill_target_slot(true, true, true, 0u, true, true, false, true)  == kSmartFillColorSlotNone);
+
+            // 9b. ScopedCspColorSlotOverride RAII restore & invalid-slot sanity guard
+            int32_t mock_slot = kSmartFillColorSlotMain;
+            {
+                ScopedCspColorSlotOverride g1(&mock_slot, kSmartFillColorSlotTransparent);
+                ok = ok && g1.active() && (mock_slot == kSmartFillColorSlotTransparent);
+            }
+            ok = ok && (mock_slot == kSmartFillColorSlotMain);
+            int32_t bogus_slot = 42;
+            {
+                ScopedCspColorSlotOverride g2(&bogus_slot, kSmartFillColorSlotTransparent);
+                ok = ok && !g2.active() && (bogus_slot == 42);
+            }
+
+            // 9c. End-to-end CspSmartFillBridge::on_commit_fill_detour phase 1->2->3 latch + Transparent vs Secondary + Stock Mode
+            static int32_t* s_qu_slot_ptr = nullptr;
+            static int32_t  s_qu_seen_slot = -99;
+            static bool     s_qu_seen_behind = false;
+            static CspSmartFillBridge* s_qu_bridge = nullptr;
+            CspSmartFillBridge br;
+            br.init(nullptr);
+            s_qu_bridge   = &br;
+            s_qu_slot_ptr = &mock_slot;
+            SmartFillHostCallbacks cbs{};
+            cbs.orig_commit_fill = [](void*, CspFillCommitParams*) {
+                s_qu_seen_slot   = s_qu_slot_ptr ? *s_qu_slot_ptr : -99;
+                s_qu_seen_behind = s_qu_bridge ? s_qu_bridge->should_use_behind_blend() : false;
+            };
+            br.set_host_callbacks(cbs);
+
+            CspFillCommitParams p1{}; p1.commit_phase = 1;
+            CspFillCommitParams p2{}; p2.commit_phase = 2;
+            CspFillCommitParams p3{}; p3.commit_phase = 3;
+
+            // Transparent mode (default 0): Main(0) -> Transparent(-1) during commit, restored to Main(0) after!
+            mock_slot = kSmartFillColorSlotMain;
+            def_ext.exp_smart_fill_quick_unfill = true;
+            def_ext.smart_fill_unfill_mode = 0u;
+            br.set_test_quick_unfill_bindings(&mock_slot, true, true, true, false, false);
+            br.on_commit_fill_detour(nullptr, &p1, def_cfg, def_ext, true);
+            ok = ok && (s_qu_seen_slot == kSmartFillColorSlotTransparent) && !s_qu_seen_behind && (mock_slot == kSmartFillColorSlotMain);
+            // Release keys mid-drag before phase 2 & 3 -> latch preserves Transparent through phase 3!
+            br.set_test_quick_unfill_bindings(&mock_slot, true, false, false, false, false);
+            br.on_commit_fill_detour(nullptr, &p2, def_cfg, def_ext, true);
+            ok = ok && (s_qu_seen_slot == kSmartFillColorSlotTransparent) && (mock_slot == kSmartFillColorSlotMain);
+            br.on_commit_fill_detour(nullptr, &p3, def_cfg, def_ext, true);
+            ok = ok && (s_qu_seen_slot == kSmartFillColorSlotTransparent) && (mock_slot == kSmartFillColorSlotMain);
+            // Next fresh click without Ctrl+Shift -> normal Main(0)!
+            br.on_commit_fill_detour(nullptr, &p1, def_cfg, def_ext, true);
+            ok = ok && (s_qu_seen_slot == kSmartFillColorSlotMain) && (mock_slot == kSmartFillColorSlotMain);
+            br.on_commit_fill_detour(nullptr, &p3, def_cfg, def_ext, true);
+
+            // Secondary color mode (1): Main(0) -> Secondary(1) during commit, restored to Main(0) after!
+            def_ext.smart_fill_unfill_mode = 1u;
+            br.set_test_quick_unfill_bindings(&mock_slot, true, true, true, false, false);
+            br.on_commit_fill_detour(nullptr, &p1, def_cfg, def_ext, true);
+            ok = ok && (s_qu_seen_slot == kSmartFillColorSlotSecondary) && (mock_slot == kSmartFillColorSlotMain);
+            br.on_commit_fill_detour(nullptr, &p3, def_cfg, def_ext, true);
+
+            // Stock Mode (live_enabled = false): NEVER overrides color slot!
+            br.on_commit_fill_detour(nullptr, &p1, def_cfg, def_ext, false);
+            ok = ok && (s_qu_seen_slot == kSmartFillColorSlotMain) && (mock_slot == kSmartFillColorSlotMain);
+            br.on_commit_fill_detour(nullptr, &p3, def_cfg, def_ext, false);
+            ok = ok && (br.quick_unfill_commits() == 2u);
+
+            // 9d. INI round-trip in %TEMP%
+            wchar_t tmp_dir[MAX_PATH]{};
+            GetTempPathW(MAX_PATH, tmp_dir);
+            std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_quick_unfill_test.ini";
+            def_ext.exp_smart_fill_quick_unfill = true;
+            def_ext.smart_fill_unfill_mode = 1u;
+            save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
+            const TurboConfigExt loaded = load_config_ext(tmp_ini.c_str());
+            DeleteFileW(tmp_ini.c_str());
+            ok = ok && loaded.exp_smart_fill_quick_unfill && (loaded.smart_fill_unfill_mode == 1u);
+
+            if (!ok) {
+                std::printf("  [FAIL] 9 Ctrl+Shift Quick Unfill test failed (commits=%llu)!\n",
+                            static_cast<unsigned long long>(br.quick_unfill_commits()));
+                ++fails;
+            }
+        }
     }
 
     if (fails == 0) {

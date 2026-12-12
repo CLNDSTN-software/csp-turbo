@@ -276,14 +276,17 @@ struct NarrowCutResult {
     bool   valid      = false;
 };
 
-// Cast 32 rays (5.625 deg steps) across open interior `is_open` from (cx, cy).
+// Cast rays across open interior `is_open` from (cx, cy).
 // Rejects cuts that only hit active-box borders on both ends (no real ink wall)
 // and prefers cuts roughly perpendicular to the local flow tangent (fx, fy).
+// When `max_ray > 64`, uses 64 angles plus fine local refinement so thin 1-2px
+// stroke tips across wide (150..512px) gaps are hit accurately.
 inline NarrowCutResult smart_fill_narrow_cut_open(
     const uint8_t* is_open, int32_t w, int32_t h,
     double cx, double cy, double max_ray,
     double fx = 0.0, double fy = 0.0, bool enforce_perp = false,
-    double q_step = 0.5
+    double q_step = 0.5, bool require_both_walls = false,
+    double max_perp_dot = 0.72
 ) noexcept {
     constexpr double kPi = 3.14159265358979323846;
     const double step = std::max(0.5, q_step);
@@ -291,46 +294,66 @@ inline NarrowCutResult smart_fill_narrow_cut_open(
     const bool use_flow = enforce_perp && (flen > 1e-4);
     const double nfx = use_flow ? (fx / flen) : 0.0;
     const double nfy = use_flow ? (fy / flen) : 0.0;
+    const int n_angles = (max_ray > 80.0) ? 64 : 32;
+
+    auto eval_angle = [&](double th, bool check_perp, NarrowCutResult& best, double& best_th) noexcept {
+        const double ux = std::cos(th);
+        const double uy = std::sin(th);
+        if (check_perp && std::fabs(ux * nfx + uy * nfy) > max_perp_dot) return;
+        auto ray = [&](double sg, bool& out_hit_wall, bool& out_hit_any) noexcept -> double {
+            out_hit_wall = false;
+            out_hit_any  = false;
+            double q = 0.5;
+            for (; q <= max_ray; q += step) {
+                const int32_t xx = static_cast<int32_t>(std::floor(cx + ux * q * sg));
+                const int32_t yy = static_cast<int32_t>(std::floor(cy + uy * q * sg));
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h) {
+                    out_hit_any = true;
+                    break;
+                }
+                if (is_open[static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(xx)] == 0u) {
+                    out_hit_wall = true;
+                    out_hit_any  = true;
+                    break;
+                }
+            }
+            return q;
+        };
+        bool hw0 = false, ha0 = false, hw1 = false, ha1 = false;
+        const double e0 = ray(-1.0, hw0, ha0);
+        const double e1 = ray( 1.0, hw1, ha1);
+        if (require_both_walls) {
+            if (!hw0 || !hw1) return;
+        } else {
+            // Must hit at least one real ink wall and terminate on both ends (no open-air floating stubs,
+            // and never match a fake 2px cut across an active-box corner where both ends are OOB!).
+            if (!ha0 || !ha1 || (!hw0 && !hw1)) return;
+        }
+        const double len = e0 + e1;
+        // Mild preference for two-wall cuts over 1-wall + canvas-edge cuts when nearly tied
+        const double score = len + ((hw0 && hw1) ? 0.0 : 0.75);
+        const double best_score = best.valid ? (best.len + ((best.hit_wall_0 && best.hit_wall_1) ? 0.0 : 0.75)) : 1e9;
+        if (score < best_score) {
+            best = NarrowCutResult{ len, ux, uy, e0, e1, hw0, hw1, true };
+            best_th = th;
+        }
+    };
 
     auto run_search = [&](bool check_perp) noexcept -> NarrowCutResult {
         NarrowCutResult best{};
         best.len = 1e9;
-        for (int a = 0; a < 32; ++a) {
-            const double th = static_cast<double>(a) * (kPi / 32.0);
-            const double ux = std::cos(th);
-            const double uy = std::sin(th);
-            if (check_perp && std::fabs(ux * nfx + uy * nfy) > 0.72) continue;
-            auto ray = [&](double sg, bool& out_hit_wall, bool& out_hit_any) noexcept -> double {
-                out_hit_wall = false;
-                out_hit_any  = false;
-                double q = 0.5;
-                for (; q <= max_ray; q += step) {
-                    const int32_t xx = static_cast<int32_t>(std::floor(cx + ux * q * sg));
-                    const int32_t yy = static_cast<int32_t>(std::floor(cy + uy * q * sg));
-                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) {
-                        out_hit_any = true;
-                        break;
-                    }
-                    if (is_open[static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(xx)] == 0u) {
-                        out_hit_wall = true;
-                        out_hit_any  = true;
-                        break;
-                    }
-                }
-                return q;
-            };
-            bool hw0 = false, ha0 = false, hw1 = false, ha1 = false;
-            const double e0 = ray(-1.0, hw0, ha0);
-            const double e1 = ray( 1.0, hw1, ha1);
-            // Must hit at least one real ink wall and terminate on both ends (no open-air floating stubs,
-            // and never match a fake 2px cut across an active-box corner where both ends are OOB!).
-            if (!ha0 || !ha1 || (!hw0 && !hw1)) continue;
-            const double len = e0 + e1;
-            // Mild preference for two-wall cuts over 1-wall + canvas-edge cuts when nearly tied
-            const double score = len + ((hw0 && hw1) ? 0.0 : 0.75);
-            const double best_score = best.valid ? (best.len + ((best.hit_wall_0 && best.hit_wall_1) ? 0.0 : 0.75)) : 1e9;
-            if (score < best_score) {
-                best = NarrowCutResult{ len, ux, uy, e0, e1, hw0, hw1, true };
+        double best_th = 0.0;
+        const double dth = kPi / static_cast<double>(n_angles);
+        for (int a = 0; a < n_angles; ++a) {
+            eval_angle(static_cast<double>(a) * dth, check_perp, best, best_th);
+        }
+        // Local fine angular refinement on wide cuts so thin 1-2px tips are hit dead-on
+        if (best.valid && max_ray > 64.0) {
+            const double center_th = best_th;
+            const double fine_step = dth * 0.2;
+            for (int k = -4; k <= 4; ++k) {
+                if (k == 0) continue;
+                eval_angle(center_th + static_cast<double>(k) * fine_step, check_perp, best, best_th);
             }
         }
         return best;
@@ -341,6 +364,81 @@ inline NarrowCutResult smart_fill_narrow_cut_open(
         if (r.valid) return r;
     }
     return run_search(false);
+}
+
+// Distinguishes genuine enclosed lineart gaps (endpoint-to-endpoint, T-junction,
+// thick-stroke break) from long constant-width corridors (e.g. a 40x60 dumbbell neck).
+// A true lineart gap flares open substantially on BOTH sides within a short distance
+// along the flow normal, whereas an intentional corridor stays near constant width.
+inline bool smart_fill_is_sharp_enclosed_gap(
+    const uint8_t* is_open, int32_t w, int32_t h,
+    double mid_x, double mid_y, const NarrowCutResult& cut
+) noexcept {
+    if (!cut.valid) return false;
+    const double W = cut.len;
+    if (W <= 10.5) return true; // Narrow gaps <= 10px are always treated as genuine gaps
+    const double nx = -cut.uy;
+    const double ny =  cut.ux;
+    const double s_max = std::clamp(0.55 * W, 10.0, 36.0);
+    const double max_probe = W * 2.2 + 24.0;
+    const double ray_step = (max_probe > 96.0) ? 1.5 : 1.0;
+
+    auto cast_span_at = [&](double px, double py) noexcept -> double {
+        const int32_t ix = static_cast<int32_t>(std::floor(px));
+        const int32_t iy = static_cast<int32_t>(std::floor(py));
+        if (ix < 0 || iy < 0 || ix >= w || iy >= h) return -1.0;
+        if (is_open[static_cast<size_t>(iy) * static_cast<size_t>(w) + static_cast<size_t>(ix)] == 0u) return -1.0;
+        auto one_side = [&](double sg) noexcept -> double {
+            double q = 0.5;
+            for (; q <= max_probe; q += ray_step) {
+                const int32_t xx = static_cast<int32_t>(std::floor(px + cut.ux * q * sg));
+                const int32_t yy = static_cast<int32_t>(std::floor(py + cut.uy * q * sg));
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+                if (is_open[static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(xx)] == 0u) break;
+            }
+            return q;
+        };
+        return one_side(-1.0) + one_side(1.0);
+    };
+
+    auto max_flare_side = [&](double dir_sg) noexcept -> double {
+        double best_span = W;
+        for (double s = 2.0; s <= s_max; s += 2.0) {
+            const double px = mid_x + nx * s * dir_sg;
+            const double py = mid_y + ny * s * dir_sg;
+            const double sp = cast_span_at(px, py);
+            if (sp < 0.0) break; // hit perpendicular far wall of a tight chamber
+            if (sp > best_span) best_span = sp;
+            if (best_span >= W * 1.6) break;
+        }
+        return best_span;
+    };
+
+    const double flare_pos = max_flare_side( 1.0);
+    const double flare_neg = max_flare_side(-1.0);
+    return (flare_pos >= W * 1.45) && (flare_neg >= W * 1.45);
+}
+
+// Check if straight segment between (x0,y0) and (x1,y1) crosses any real ink wall (is_open == 0)
+inline bool smart_fill_has_wall_between(
+    const uint8_t* is_open, int32_t w, int32_t h,
+    double x0, double y0, double x1, double y1
+) noexcept {
+    const double dx = x1 - x0;
+    const double dy = y1 - y0;
+    const double len = std::hypot(dx, dy);
+    if (len < 1.5) return false;
+    const int32_t steps = static_cast<int32_t>(std::ceil(len * 2.0));
+    for (int32_t i = 1; i < steps; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(steps);
+        const int32_t ix = static_cast<int32_t>(std::floor(x0 + dx * t));
+        const int32_t iy = static_cast<int32_t>(std::floor(y0 + dy * t));
+        if (ix < 0 || iy < 0 || ix >= w || iy >= h) return true;
+        if (is_open[static_cast<size_t>(iy) * static_cast<size_t>(w) + static_cast<size_t>(ix)] == 0u) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Legacy wrapper retained for callers passing bfsDist directly
@@ -402,8 +500,8 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
     if (w <= 0 || h <= 0) return out;
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
     if (trace.bfsDist.size() < n) return out;
-    // Safety cap on absurdly huge canvases (> 16M px active box)
-    if (n > 16777216ULL) return out;
+    // Safety cap on absurdly huge canvases (> 25M px active box)
+    if (n > 25165824ULL) return out;
 
     constexpr uint32_t kUn = sf::fill::smart::SmartFillTrace::kUnreached;
     const uint32_t* dist = trace.bfsDist.data();
@@ -626,33 +724,89 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
     if (seed_idx >= 0) {
         const uint16_t* cdPtr = clear_d.data();
 
-        // Steepest-ascent on `clear_d` from `seed_idx` to find a guaranteed interior core pixel
-        // of the clicked chamber without ever crossing a wall or a narrower bottleneck!
-        auto climb_seed_to_thresh = [&](int32_t start_p, uint16_t thresh) noexcept -> int32_t {
+        // Monotone plateau-aware steepest ascent on `clear_d` from `seed_idx`.
+        // Fast greedy uphill first; if stuck on a flat Chamfer (2,3) plateau (e.g. narrow
+        // spout, corridor, or acute triangle apex), runs a bounded non-decreasing plateau BFS
+        // (`cd >= cur_v`, then `cd >= cur_v - 1` for oblique Chamfer ripples) so it climbs into
+        // the true chamber core without ever crossing a narrower bottleneck gap!
+        std::vector<uint32_t> climb_mark;
+        uint32_t climb_gen = 0u;
+        std::vector<int32_t> climb_q;
+        auto climb_seed_to_thresh = [&](int32_t start_p, uint16_t thresh) -> int32_t {
             int32_t cur = start_p;
-            for (int step = 0; step < 1024; ++step) {
+            for (int outer = 0; outer < 128; ++outer) {
+                // Fast O(1)-per-step strict uphill climb
+                for (int step = 0; step < 1024; ++step) {
+                    if (cdPtr[cur] > thresh) return cur;
+                    const int32_t cx = cur % w;
+                    const int32_t cy = cur / w;
+                    int32_t best_p = -1;
+                    uint16_t best_v = cdPtr[cur];
+                    for (int32_t dy = -1; dy <= 1; ++dy) {
+                        const int32_t ny = cy + dy;
+                        if (ny < 0 || ny >= h) continue;
+                        const int32_t nro = ny * w;
+                        for (int32_t dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            const int32_t nx = cx + dx;
+                            if (nx < 0 || nx >= w) continue;
+                            const int32_t np = nro + nx;
+                            if (cdPtr[np] > best_v) {
+                                best_v = cdPtr[np];
+                                best_p = np;
+                            }
+                        }
+                    }
+                    if (best_p < 0) break;
+                    cur = best_p;
+                }
                 if (cdPtr[cur] > thresh) return cur;
-                const int32_t cx = cur % w;
-                const int32_t cy = cur / w;
-                int32_t best_p = -1;
-                uint16_t best_v = cdPtr[cur];
-                for (int32_t dy = -1; dy <= 1; ++dy) {
-                    const int32_t ny = cy + dy;
-                    if (ny < 0 || ny >= h) continue;
-                    const int32_t nro = ny * w;
-                    for (int32_t dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        const int32_t nx = cx + dx;
-                        if (nx < 0 || nx >= w) continue;
-                        const int32_t np = nro + nx;
-                        if (cdPtr[np] > best_v) {
-                            best_v = cdPtr[np];
-                            best_p = np;
+
+                // Plateau escape: BFS across pixels with cd >= floor_v to reach any pixel > cur_v
+                const uint16_t cur_v = cdPtr[cur];
+                if (cur_v == 0u) return -1;
+                if (climb_mark.empty()) climb_mark.assign(n, 0u);
+                int32_t higher_p = -1;
+                for (int pass = 0; pass < 2 && higher_p < 0; ++pass) {
+                    if (pass == 1 && cur_v < 4u) break;
+                    const uint16_t floor_v = (pass == 0) ? cur_v : static_cast<uint16_t>(cur_v - 1u);
+                    if (++climb_gen == 0u) {
+                        std::fill(climb_mark.begin(), climb_mark.end(), 0u);
+                        climb_gen = 1u;
+                    }
+                    climb_q.clear();
+                    climb_q.push_back(cur);
+                    climb_mark[static_cast<size_t>(cur)] = climb_gen;
+                    size_t qh = 0u;
+                    constexpr size_t kMaxPlateauVisit = 65536u;
+                    while (qh < climb_q.size() && climb_q.size() < kMaxPlateauVisit && higher_p < 0) {
+                        const int32_t p = climb_q[qh++];
+                        const int32_t px = p % w;
+                        const int32_t py = p / w;
+                        for (int32_t dy = -1; dy <= 1 && higher_p < 0; ++dy) {
+                            const int32_t ny = py + dy;
+                            if (ny < 0 || ny >= h) continue;
+                            const int32_t nro = ny * w;
+                            for (int32_t dx = -1; dx <= 1; ++dx) {
+                                if (dx == 0 && dy == 0) continue;
+                                const int32_t nx = px + dx;
+                                if (nx < 0 || nx >= w) continue;
+                                const int32_t np = nro + nx;
+                                const uint16_t nv = cdPtr[np];
+                                if (nv > cur_v) {
+                                    higher_p = np;
+                                    break;
+                                }
+                                if (nv >= floor_v && climb_mark[static_cast<size_t>(np)] != climb_gen) {
+                                    climb_mark[static_cast<size_t>(np)] = climb_gen;
+                                    climb_q.push_back(np);
+                                }
+                            }
                         }
                     }
                 }
-                if (best_p < 0) break;
-                cur = best_p;
+                if (higher_p < 0) break;
+                cur = higher_p;
             }
             return (cdPtr[cur] > thresh) ? cur : -1;
         };
@@ -662,36 +816,63 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
             int32_t  seed_core_p = -1;
             int32_t  seed_area = 0;
             bool     seed_border = false;
+            uint8_t  seed_edge_mask = 0u; // bit0=L, bit1=R, bit2=T, bit3=B
             int32_t  other_qual = 0;
             int32_t  max_other_area = 0;
+            int16_t  best_other_in_prev_id = -1;
             bool     any_other_in_prev_seed = false;
             int32_t  max_other_in_prev_seed_area = 0;
             bool     any_other_in_prev_seed_border = false;
+            bool     any_other_border_larger = false;
+            int32_t  seed_x0 = 0, seed_y0 = 0, seed_x1 = 0, seed_y1 = 0;
         };
 
         std::vector<int16_t> room(n, int16_t{-1});
         std::vector<int32_t> room_area;
         std::vector<uint8_t> room_border;
+        std::vector<uint8_t> room_edge_mask;
 
         auto flood_rooms_at = [&](uint16_t thresh, int32_t seed_p,
                                   int32_t min_seed_area,
                                   bool seed_only,
-                                  const std::vector<uint8_t>* prev_seed_mask) -> ScaleEval {
+                                  const std::vector<uint8_t>* prev_seed_mask,
+                                  int32_t scan_x0 = 0, int32_t scan_y0 = 0,
+                                  int32_t scan_x1 = -1, int32_t scan_y1 = -1,
+                                  bool restrict_to_prev = false) -> ScaleEval {
             ScaleEval ev{};
             ev.thresh = thresh;
             ev.seed_core_p = seed_p;
             if (seed_p < 0) return ev;
 
-            std::memset(room.data(), 0xFF, n * sizeof(int16_t));
+            if (scan_x1 < 0) scan_x1 = w;
+            if (scan_y1 < 0) scan_y1 = h;
+            scan_x0 = std::clamp(scan_x0, 0, w);
+            scan_y0 = std::clamp(scan_y0, 0, h);
+            scan_x1 = std::clamp(scan_x1, scan_x0, w);
+            scan_y1 = std::clamp(scan_y1, scan_y0, h);
+
+            if (restrict_to_prev && prev_seed_mask != nullptr) {
+                for (int32_t y = scan_y0; y < scan_y1; ++y) {
+                    std::memset(room.data() + static_cast<size_t>(y) * static_cast<size_t>(w) + scan_x0,
+                                0xFF, static_cast<size_t>(scan_x1 - scan_x0) * sizeof(int16_t));
+                }
+            } else {
+                std::memset(room.data(), 0xFF, n * sizeof(int16_t));
+            }
             room_area.clear();
             room_border.clear();
+            room_edge_mask.clear();
             int16_t* rmPtr = room.data();
+            const uint8_t* psmPtr = (restrict_to_prev && prev_seed_mask != nullptr) ? prev_seed_mask->data() : nullptr;
 
-            auto flood_one = [&](int32_t sx, int32_t sy) -> int16_t {
+            auto flood_one = [&](int32_t sx, int32_t sy, int32_t* out_x0, int32_t* out_y0,
+                                 int32_t* out_x1, int32_t* out_y1) -> int16_t {
                 if (room_area.size() >= 32000u) return int16_t{-1};
                 const int16_t id = static_cast<int16_t>(room_area.size());
                 int32_t area = 0;
                 uint8_t bdr = 0u;
+                uint8_t emask = 0u;
+                int32_t bx0 = w, by0 = h, bx1 = 0, by1 = 0;
                 span_stack.clear();
                 span_stack.push_back(SpanItem{sy, sx, sx, -1, 0, -1});
                 while (!span_stack.empty()) {
@@ -700,15 +881,22 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     const size_t ro = static_cast<size_t>(sp.y) * static_cast<size_t>(w);
                     const uint16_t* cRow = cdPtr + ro;
                     int16_t* rRow = rmPtr + ro;
-                    if (sp.y == 0 || sp.y == h - 1) bdr = 1u;
+                    const uint8_t* mRow = psmPtr ? (psmPtr + ro) : nullptr;
+                    if (sp.y == 0)     { bdr = 1u; emask |= 4u; }
+                    if (sp.y == h - 1) { bdr = 1u; emask |= 8u; }
                     int32_t x = sp.x0;
                     while (x <= sp.x1) {
-                        if (cRow[x] <= thresh || rRow[x] >= 0) { ++x; continue; }
+                        if (cRow[x] <= thresh || rRow[x] >= 0 || (mRow && mRow[x] == 0u)) { ++x; continue; }
                         int32_t lx = x;
-                        while (lx > 0 && cRow[lx - 1] > thresh && rRow[lx - 1] < 0) --lx;
+                        while (lx > 0 && cRow[lx - 1] > thresh && rRow[lx - 1] < 0 && (!mRow || mRow[lx - 1] != 0u)) --lx;
                         int32_t rx = x;
-                        while (rx + 1 < w && cRow[rx + 1] > thresh && rRow[rx + 1] < 0) ++rx;
-                        if (lx == 0 || rx == w - 1) bdr = 1u;
+                        while (rx + 1 < w && cRow[rx + 1] > thresh && rRow[rx + 1] < 0 && (!mRow || mRow[rx + 1] != 0u)) ++rx;
+                        if (lx == 0)     { bdr = 1u; emask |= 1u; }
+                        if (rx == w - 1) { bdr = 1u; emask |= 2u; }
+                        if (lx < bx0) bx0 = lx;
+                        if (rx + 1 > bx1) bx1 = rx + 1;
+                        if (sp.y < by0) by0 = sp.y;
+                        if (sp.y + 1 > by1) by1 = sp.y + 1;
                         for (int32_t cx = lx; cx <= rx; ++cx) rRow[cx] = id;
                         area += (rx - lx + 1);
                         auto pushR = [&](int32_t ny) {
@@ -727,42 +915,55 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 }
                 room_area.push_back(area);
                 room_border.push_back(bdr);
+                room_edge_mask.push_back(emask);
+                if (out_x0) *out_x0 = bx0;
+                if (out_y0) *out_y0 = by0;
+                if (out_x1) *out_x1 = bx1;
+                if (out_y1) *out_y1 = by1;
                 return id;
             };
 
             // Room 0 is ALWAYS the seed's room!
-            const int16_t sid = flood_one(seed_p % w, seed_p / w);
+            const int16_t sid = flood_one(seed_p % w, seed_p / w, &ev.seed_x0, &ev.seed_y0, &ev.seed_x1, &ev.seed_y1);
             if (sid != 0) return ev;
-            ev.seed_area   = room_area[0];
-            ev.seed_border = (room_border[0] != 0u);
+            ev.seed_area      = room_area[0];
+            ev.seed_border    = (room_border[0] != 0u);
+            ev.seed_edge_mask = room_edge_mask[0];
             if (ev.seed_area < min_seed_area || seed_only) return ev;
 
             // Flood remaining rooms at `thresh` (AVX2 fast-skip over <= thresh runs)
-            for (int32_t y0 = 0; y0 < h; ++y0) {
+            for (int32_t y0 = scan_y0; y0 < scan_y1; ++y0) {
                 const size_t ro = static_cast<size_t>(y0) * static_cast<size_t>(w);
                 const uint16_t* cRow = cdPtr + ro;
                 int16_t* rRow = rmPtr + ro;
-                int32_t x0 = 0;
+                const uint8_t* mRow = psmPtr ? (psmPtr + ro) : nullptr;
+                int32_t x0 = scan_x0;
 #if defined(__AVX2__)
                 // clear_d <= 524 < 32767 so signed _mm256_cmpgt_epi16 is exact!
                 const __m256i vTh = _mm256_set1_epi16(static_cast<int16_t>(thresh));
-                for (; x0 + 16 <= w; x0 += 16) {
+                for (; x0 + 16 <= scan_x1; x0 += 16) {
                     const __m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cRow + x0));
                     uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(vc, vTh)));
                     while (m != 0u) {
                         const int32_t bit = static_cast<int32_t>(std::countr_zero(m)) >> 1;
                         const int32_t cx = x0 + bit;
-                        if (rRow[cx] < 0) {
+                        if (rRow[cx] < 0 && (!mRow || mRow[cx] != 0u)) {
                             const bool in_prev = (prev_seed_mask != nullptr) &&
                                                  ((*prev_seed_mask)[ro + static_cast<size_t>(cx)] != 0u);
-                            const int16_t id = flood_one(cx, y0);
+                            const int16_t id = flood_one(cx, y0, nullptr, nullptr, nullptr, nullptr);
                             if (id > 0 && room_area[static_cast<size_t>(id)] >= room_min_px) {
                                 ++ev.other_qual;
                                 const int32_t ra = room_area[static_cast<size_t>(id)];
                                 if (ra > ev.max_other_area) ev.max_other_area = ra;
+                                if (room_border[static_cast<size_t>(id)] != 0u && ra > ev.seed_area) {
+                                    ev.any_other_border_larger = true;
+                                }
                                 if (in_prev) {
                                     ev.any_other_in_prev_seed = true;
-                                    if (ra > ev.max_other_in_prev_seed_area) ev.max_other_in_prev_seed_area = ra;
+                                    if (ra > ev.max_other_in_prev_seed_area) {
+                                        ev.max_other_in_prev_seed_area = ra;
+                                        ev.best_other_in_prev_id = id;
+                                    }
                                     if (room_border[static_cast<size_t>(id)] != 0u) ev.any_other_in_prev_seed_border = true;
                                 }
                             }
@@ -771,18 +972,24 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     }
                 }
 #endif
-                for (; x0 < w; ++x0) {
-                    if (cRow[x0] > thresh && rRow[x0] < 0) {
+                for (; x0 < scan_x1; ++x0) {
+                    if (cRow[x0] > thresh && rRow[x0] < 0 && (!mRow || mRow[x0] != 0u)) {
                         const bool in_prev = (prev_seed_mask != nullptr) &&
                                              ((*prev_seed_mask)[ro + static_cast<size_t>(x0)] != 0u);
-                        const int16_t id = flood_one(x0, y0);
+                        const int16_t id = flood_one(x0, y0, nullptr, nullptr, nullptr, nullptr);
                         if (id > 0 && room_area[static_cast<size_t>(id)] >= room_min_px) {
                             ++ev.other_qual;
                             const int32_t ra = room_area[static_cast<size_t>(id)];
                             if (ra > ev.max_other_area) ev.max_other_area = ra;
+                            if (room_border[static_cast<size_t>(id)] != 0u && ra > ev.seed_area) {
+                                ev.any_other_border_larger = true;
+                            }
                             if (in_prev) {
                                 ev.any_other_in_prev_seed = true;
-                                if (ra > ev.max_other_in_prev_seed_area) ev.max_other_in_prev_seed_area = ra;
+                                if (ra > ev.max_other_in_prev_seed_area) {
+                                    ev.max_other_in_prev_seed_area = ra;
+                                    ev.best_other_in_prev_id = id;
+                                }
                                 if (room_border[static_cast<size_t>(id)] != 0u) ev.any_other_in_prev_seed_border = true;
                             }
                         }
@@ -790,6 +997,118 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 }
             }
             return ev;
+        };
+
+        // Quick single-path sharp-gap verifier between room 0 and a target split room at threshold `T`
+        // (runs inside the tight bounding box of the parent region -> < 0.3 ms!).
+        std::vector<uint16_t> probe_cap;
+        std::vector<int32_t>  probe_par;
+        std::vector<int32_t>  probe_touched;
+        auto split_is_sharp_gap = [&](uint16_t T, int16_t target_room,
+                                      int32_t bx0, int32_t by0, int32_t bx1, int32_t by1) -> bool {
+            if (T <= 10u) return true;
+            if (probe_cap.empty()) {
+                probe_cap.assign(n, 0u);
+                probe_par.assign(n, -1);
+            }
+            for (int32_t t : probe_touched) {
+                probe_cap[static_cast<size_t>(t)] = 0u;
+                probe_par[static_cast<size_t>(t)] = -1;
+            }
+            probe_touched.clear();
+            const int32_t max_b = static_cast<int32_t>(cap16);
+            std::vector<std::vector<int32_t>> pb(static_cast<size_t>(max_b) + 1u);
+
+            const int32_t rx0 = std::max(0, bx0 - 2);
+            const int32_t ry0 = std::max(0, by0 - 2);
+            const int32_t rx1 = std::min(w, bx1 + 2);
+            const int32_t ry1 = std::min(h, by1 + 2);
+            for (int32_t y = ry0; y < ry1; ++y) {
+                const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(w);
+                for (int32_t x = rx0; x < rx1; ++x) {
+                    const size_t p = ro + static_cast<size_t>(x);
+                    if (room[p] == 0) {
+                        const int32_t pi = static_cast<int32_t>(p);
+                        probe_cap[p] = cap16;
+                        probe_touched.push_back(pi);
+                        if ((x > 0 && room[p - 1] != 0) || (x + 1 < w && room[p + 1] != 0) ||
+                            (y > 0 && room[p - w] != 0) || (y + 1 < h && room[p + w] != 0)) {
+                            pb[static_cast<size_t>(max_b)].push_back(pi);
+                        }
+                    }
+                }
+            }
+
+            int32_t found = -1;
+            int32_t lo = 0;
+            for (int32_t cap = max_b; cap >= 1 && found < 0; --cap) {
+                auto& b = pb[static_cast<size_t>(cap)];
+                size_t head = 0u;
+                while (head < b.size()) {
+                    const int32_t a = b[head++];
+                    if (probe_cap[static_cast<size_t>(a)] != static_cast<uint16_t>(cap)) continue;
+                    const int32_t x = a % w;
+                    const int32_t y = a / w;
+                    const int32_t nbs[4] = {
+                        (x > 0)     ? (a - 1) : -1,
+                        (x < w - 1) ? (a + 1) : -1,
+                        (y > 0)     ? (a - w) : -1,
+                        (y < h - 1) ? (a + w) : -1
+                    };
+                    for (int32_t j : nbs) {
+                        if (j < 0 || cdPtr[j] == 0u) continue;
+                        const uint16_t nc = std::min<uint16_t>(cdPtr[j], static_cast<uint16_t>(cap));
+                        if (nc > probe_cap[static_cast<size_t>(j)]) {
+                            if (probe_cap[static_cast<size_t>(j)] == 0u) probe_touched.push_back(j);
+                            probe_cap[static_cast<size_t>(j)] = nc;
+                            probe_par[static_cast<size_t>(j)] = a;
+                            const int16_t rj = room[static_cast<size_t>(j)];
+                            if (rj > 0 && (target_room < 0 || rj == target_room) &&
+                                room_area[static_cast<size_t>(rj)] >= room_min_px) {
+                                found = j;
+                                lo = nc;
+                                break;
+                            }
+                            pb[static_cast<size_t>(nc)].push_back(j);
+                        }
+                    }
+                    if (found >= 0) break;
+                }
+            }
+            if (found < 0 || lo <= 0 || lo > static_cast<int32_t>(T)) return false;
+
+            std::vector<int32_t> path;
+            for (int32_t j = found; j >= 0 && path.size() < 200000u; j = probe_par[static_cast<size_t>(j)]) {
+                path.push_back(j);
+                if (room[static_cast<size_t>(j)] == 0) break;
+            }
+            if (path.size() < 2u || room[static_cast<size_t>(path.back())] != 0) return false;
+
+            std::vector<size_t> tie;
+            for (size_t q = 0; q < path.size(); ++q) {
+                const int32_t p = path[q];
+                if (room[static_cast<size_t>(p)] != 0 && cdPtr[p] <= static_cast<uint16_t>(lo + 1)) {
+                    tie.push_back(q);
+                }
+            }
+            if (tie.empty()) return false;
+            const size_t bi = tie[tie.size() >> 1];
+            const int32_t bp = path[bi];
+            const size_t sk = static_cast<size_t>(std::clamp(lo / 3 + 2, 3, 24));
+            const int32_t pa = path[std::min(bi + sk, path.size() - 1u)];
+            const int32_t pb_pt = path[(bi >= sk) ? (bi - sk) : 0u];
+            const double fx = static_cast<double>((pb_pt % w) - (pa % w));
+            const double fy = static_cast<double>((pb_pt / w) - (pa / w));
+            const double mr = std::max(24.0, static_cast<double>(lo) * 1.6 + 16.0);
+            const auto nc = smart_fill_narrow_cut_open(
+                is_open.data(), w, h,
+                static_cast<double>(bp % w) + 0.5, static_cast<double>(bp / w) + 0.5,
+                mr, fx, fy, true, (mr > 64.0) ? 1.0 : 0.5
+            );
+            if (!nc.valid) return false;
+            const double mx = static_cast<double>(bp % w) + 0.5 + 0.5 * nc.ux * (nc.e1 - nc.e0);
+            const double my = static_cast<double>(bp / w) + 0.5 + 0.5 * nc.uy * (nc.e1 - nc.e0);
+            return smart_fill_is_sharp_enclosed_gap(is_open.data(), w, h, mx, my, nc);
         };
 
         // Build candidate threshold ladder (Chamfer units ~= gap width in px, up to `eff_max_gap`)
@@ -800,11 +1119,7 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
         } else {
             const int32_t t_min_start = (!has_ops && eff_gap >= 10) ? std::max<int32_t>(8, eff_gap) : 8;
             const int32_t t_max_allowed = std::min<int32_t>(
-                static_cast<int32_t>(cap16) - 2,
-                (any_open_border || open_cnt >= 250000ULL || eff_gap >= 8)
-                    ? eff_max_gap
-                    : eff_max_gap // Enclosed probe still gated by enclosed_soft_cap + 1.5x dominant-room rule below!
-            );
+                static_cast<int32_t>(cap16) - 2, eff_max_gap);
             const int32_t raw_scales[] = { 8, 12, 16, 22, 28, 36, 48, 64, 84, 110, 144, 188, 244, 316, 408, 512 };
             for (int32_t s : raw_scales) {
                 if (s >= t_min_start && s <= t_max_allowed) ladder.push_back(static_cast<uint16_t>(s));
@@ -819,23 +1134,55 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
         std::vector<uint8_t> best_seed_mask;
         bool have_best = false;
         int32_t active_min_seed = room_min_px;
-        const int32_t enclosed_soft_cap = std::min(eff_max_gap, std::max<int32_t>(10, eff_gap + 8));
 
         for (size_t li = 0; li < ladder.size(); ++li) {
             const uint16_t T = ladder[li];
             const int32_t sp = climb_seed_to_thresh(seed_idx, T);
-            if (sp < 0) break;
-            const ScaleEval ev = flood_rooms_at(T, sp, room_min_px, false, have_best ? &best_seed_mask : nullptr);
-            if (ev.seed_area < room_min_px) {
-                // Tiny pocket fallback (e.g., 14x14 eye leaking through a 2-3px gap into outer canvas)
-                if (li == 0 && r_core == 0 && any_open_border && T > 4u) {
-                    const int32_t sp4 = climb_seed_to_thresh(seed_idx, 4u);
-                    if (sp4 >= 0) {
-                        const ScaleEval ev4 = flood_rooms_at(4u, sp4, 16, false, nullptr);
-                        if (ev4.seed_area >= 16 && ev4.other_qual >= 1 && !ev4.seed_border) {
-                            best_ev = ev4;
+            if (sp < 0) {
+                // Tiny pocket fallback when even the smallest scale eroded away a tiny leaking eye!
+                if (!have_best && r_core == 0 && any_open_border && T <= 12u) {
+                    const uint16_t tiny_scales[] = { 4u, 6u };
+                    for (uint16_t t_small : tiny_scales) {
+                        if (t_small >= T) continue;
+                        const int32_t sp_s = climb_seed_to_thresh(seed_idx, t_small);
+                        if (sp_s < 0) continue;
+                        const ScaleEval ev_s = flood_rooms_at(t_small, sp_s, 10, false, nullptr);
+                        if (ev_s.seed_area >= 10 && ev_s.other_qual >= 1 && !ev_s.seed_border) {
+                            best_ev = ev_s;
                             have_best = true;
-                            active_min_seed = 16;
+                            active_min_seed = std::min(ev_s.seed_area, 16);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            const bool post_detach = have_best && !best_ev.seed_border && !best_seed_mask.empty();
+            const int32_t min_req = (!have_best && any_open_border && T <= 24u) ? 10 : room_min_px;
+            const ScaleEval ev = post_detach
+                ? flood_rooms_at(T, sp, room_min_px, false, &best_seed_mask,
+                                 best_ev.seed_x0, best_ev.seed_y0, best_ev.seed_x1, best_ev.seed_y1, true)
+                : flood_rooms_at(T, sp, min_req, false, have_best ? &best_seed_mask : nullptr);
+
+            if (ev.seed_area < room_min_px) {
+                // Tiny chamber cleanly detached from leaking exterior (e.g. 14x14 eye with 6px gap)!
+                if (!have_best && r_core == 0 && any_open_border && T <= 24u &&
+                    ev.seed_area >= 10 && ev.other_qual >= 1 && !ev.seed_border) {
+                    best_ev = ev;
+                    have_best = true;
+                    active_min_seed = std::min(ev.seed_area, 16);
+                } else if (!have_best && li == 0 && r_core == 0 && any_open_border && T > 4u) {
+                    const uint16_t tiny_scales[] = { 4u, 6u };
+                    for (uint16_t t_small : tiny_scales) {
+                        if (t_small >= T) continue;
+                        const int32_t sp_s = climb_seed_to_thresh(seed_idx, t_small);
+                        if (sp_s < 0) continue;
+                        const ScaleEval ev_s = flood_rooms_at(t_small, sp_s, 10, false, nullptr);
+                        if (ev_s.seed_area >= 10 && ev_s.other_qual >= 1 && !ev_s.seed_border) {
+                            best_ev = ev_s;
+                            have_best = true;
+                            active_min_seed = std::min(ev_s.seed_area, 16);
+                            break;
                         }
                     }
                 }
@@ -843,55 +1190,87 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
             }
             if (ev.other_qual <= 0) continue;
 
-            // For non-leaked enclosed fills without wide gap_hint, avoid falsely splitting
-            // intentional thick internal corridors (> enclosed_soft_cap) unless the split-off
-            // room is substantially larger than the clicked chamber (genuine enclosed leak!).
-            if (!any_open_border && open_cnt < 250000ULL && static_cast<int32_t>(T) > enclosed_soft_cap &&
+            // Enclosed fill (no border leak): accept narrow gaps (<= 10), dominant-room leaks (>= 1.5x),
+            // OR any wider gap whose throat flares sharply on both sides (genuine enclosed gap, not corridor!).
+            if (!any_open_border && open_cnt < 250000ULL && static_cast<int32_t>(T) > 10 &&
                 ev.max_other_area < (ev.seed_area * 3) / 2) {
-                continue;
+                const int32_t bx0 = post_detach ? best_ev.seed_x0 : 0;
+                const int32_t by0 = post_detach ? best_ev.seed_y0 : 0;
+                const int32_t bx1 = post_detach ? best_ev.seed_x1 : w;
+                const int32_t by1 = post_detach ? best_ev.seed_y1 : h;
+                if (!split_is_sharp_gap(T, post_detach ? ev.best_other_in_prev_id : -1, bx0, by0, bx1, by1)) {
+                    continue;
+                }
             }
 
             bool take = false;
             if (!have_best) {
                 take = true;
             } else if (ev.any_other_in_prev_seed) {
-                // Only escalate scale if T genuinely severed a leaked exterior / major room out of best_seed!
-                const bool severed_border = best_ev.seed_border && !ev.seed_border;
-                const bool severed_major_border = best_ev.seed_border && ev.any_other_in_prev_seed_border &&
-                                                  ev.max_other_in_prev_seed_area >= ev.seed_area;
-                const bool severed_dominant = (ev.max_other_in_prev_seed_area >= 2 * ev.seed_area) &&
-                                              (ev.seed_area * 2 <= best_ev.seed_area);
-                if (severed_border || severed_major_border || severed_dominant) {
-                    take = true;
+                if (best_ev.seed_border) {
+                    // Still attached to border: escalate when T severs border or a dominant room out of best_seed!
+                    const bool severed_border = !ev.seed_border;
+                    const bool severed_major_border = ev.any_other_in_prev_seed_border &&
+                                                      ev.max_other_in_prev_seed_area >= ev.seed_area;
+                    const bool severed_dominant = (ev.max_other_in_prev_seed_area >= 2 * ev.seed_area) &&
+                                                  (ev.seed_area * 2 <= best_ev.seed_area);
+                    if (severed_border || severed_major_border || severed_dominant) {
+                        take = true;
+                    }
+                } else {
+                    // Already detached from border: escalate ONLY if a higher T cleanly splits another
+                    // substantial enclosed chamber off `best_seed_mask` across a genuine sharp-flaring gap
+                    // (fixes mixed narrow-ext + wide-enclosed gaps & chained multi-room leaks)!
+                    if (split_is_sharp_gap(T, ev.best_other_in_prev_id,
+                                           best_ev.seed_x0, best_ev.seed_y0, best_ev.seed_x1, best_ev.seed_y1)) {
+                        take = true;
+                    }
                 }
             }
 
             if (take) {
                 best_ev = ev;
                 have_best = true;
-                // If the clicked chamber is already cleanly detached from the canvas border,
-                // we don't need to escalate further — stop here for speed and zero over-splitting!
-                if (!best_ev.seed_border) {
-                    break;
-                }
                 best_seed_mask.assign(n, 0u);
-                for (size_t i = 0; i < n; ++i) {
-                    if (room[i] == 0) best_seed_mask[i] = 1u;
+                const int32_t sy0 = std::max(0, ev.seed_y0);
+                const int32_t sy1 = std::min(h, ev.seed_y1);
+                const int32_t sx0 = std::max(0, ev.seed_x0);
+                const int32_t sx1 = std::min(w, ev.seed_x1);
+                for (int32_t y = sy0; y < sy1; ++y) {
+                    const size_t ro = static_cast<size_t>(y) * static_cast<size_t>(w);
+                    for (int32_t x = sx0; x < sx1; ++x) {
+                        if (room[ro + static_cast<size_t>(x)] == 0) best_seed_mask[ro + static_cast<size_t>(x)] = 1u;
+                    }
                 }
-            } else if (have_best && !best_ev.seed_border) {
-                break;
             }
         }
 
-        // Re-materialize `room[]` at `best_ev.thresh` if a later probe overwrote `room[]`
-        if (have_best && (room.empty() || room_area.empty() || best_ev.seed_core_p < 0 ||
-                          room[static_cast<size_t>(best_ev.seed_core_p)] != 0 ||
-                          room_area[0] != best_ev.seed_area)) {
-            (void)flood_rooms_at(best_ev.thresh, best_ev.seed_core_p, active_min_seed, false, nullptr);
+        // Guard against unseparated canvas exterior: if `room[0]` spans opposite canvas edges
+        // (Left+Right or Top+Bottom) or touches >= 3 of the 4 canvas edges, morphological opening
+        // merged the clicked chamber with the exterior background (e.g. open-ended sleeve/V-cone/C-curve
+        // or background click). NEVER peel from the exterior canvas; hand off to Open-Ended Mouth Detector!
+        if (have_best && best_ev.seed_border) {
+            const uint8_t em = best_ev.seed_edge_mask;
+            const int edge_cnt = std::popcount(static_cast<unsigned>(em));
+            const bool spans_opposite = ((em & 3u) == 3u) || ((em & 12u) == 12u);
+            if (edge_cnt >= 3 || spans_opposite) {
+                have_best = false;
+            }
+        }
+
+        // Re-materialize full-canvas `room[]` at `best_ev.thresh` so all external & adjacent rooms are labeled
+        if (have_best) {
+            const ScaleEval mat_ev = flood_rooms_at(best_ev.thresh, best_ev.seed_core_p, active_min_seed, false, nullptr);
+            if (mat_ev.seed_area < active_min_seed || mat_ev.other_qual <= 0) {
+                have_best = false;
+            } else {
+                best_ev.seed_area = mat_ev.seed_area;
+                best_ev.other_qual = mat_ev.other_qual;
+            }
         }
 
         // 3. Iterative Parallel-Gap Peeling strictly from the clicked chamber (`room == 0`)!
-        //    Finds ALL open gaps exiting the clicked chamber (1, 2, 3+ parallel gaps),
+        //    Finds ALL open gaps exiting the clicked chamber (including 8-connected diagonal 1px AA cracks),
         //    NEVER absorbs the leaked exterior into `entered` -> ZERO downstream canvas spam!
         if (have_best && best_ev.other_qual >= 1) {
             const uint16_t T = best_ev.thresh;
@@ -927,8 +1306,8 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                 }
             };
 
-            constexpr size_t kMaxLeakPins = 12u;
-            constexpr int32_t kMaxPeelIters = 20;
+            constexpr size_t kMaxLeakPins = 48u;
+            constexpr int32_t kMaxPeelIters = 96;
             for (int32_t iter = 0; iter < kMaxPeelIters && out.leak_pins.size() < kMaxLeakPins; ++iter) {
                 for (int32_t t : touched) {
                     best_cap[t] = 0u;
@@ -982,6 +1361,36 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                                     break;
                                 }
                                 buckets[static_cast<size_t>(nc)].push_back(j);
+                            }
+                        }
+                        // Support 8-connected diagonal 1px AA-skirt/valley cracks (zero cost off 1px boundary!).
+                        // Require BOTH orthogonal flanks to be soft AA skirts (0 < h8 <= 64), matching Stage 2
+                        // diagonal bridge rules so peeling NEVER jumps across solid 1px aliased 45-deg walls!
+                        if (found < 0 && has_h8 && cdPtr[a] <= 3u) {
+                            static constexpr int32_t kDiag[4][2] = { {-1,-1}, {1,-1}, {-1,1}, {1,1} };
+                            for (const auto& d : kDiag) {
+                                const int32_t nx = x + d[0];
+                                const int32_t ny = y + d[1];
+                                if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                                const int32_t j = ny * w + nx;
+                                if (cdPtr[j] == 0u || peel_blocked[j] != 0u) continue;
+                                const int32_t f1 = y * w + nx;
+                                const int32_t f2 = ny * w + x;
+                                if (cdPtr[f1] != 0u || cdPtr[f2] != 0u || peel_blocked[f1] != 0u || peel_blocked[f2] != 0u) continue;
+                                if (h8Ptr[f1] == 0u || h8Ptr[f1] > 64u || h8Ptr[f2] == 0u || h8Ptr[f2] > 64u) continue;
+                                const uint16_t nc = std::min<uint16_t>(cdPtr[j], static_cast<uint16_t>(cap));
+                                if (nc > best_cap[j]) {
+                                    if (best_cap[j] == 0u) touched.push_back(j);
+                                    best_cap[j] = nc;
+                                    par[j] = a;
+                                    const int16_t rj = room[j];
+                                    if (rj > 0 && room_area[static_cast<size_t>(rj)] >= room_min_px) {
+                                        found = j;
+                                        lo = nc;
+                                        break;
+                                    }
+                                    buckets[static_cast<size_t>(nc)].push_back(j);
+                                }
                             }
                         }
                         if (found >= 0) break;
@@ -1103,14 +1512,29 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     continue;
                 }
 
-                // Deduplicate if a curved/diagonal opening leaked around the thin peel line
+                // Enclosed-only corridor guard: if an extra passage out of an enclosed fill is a long
+                // constant-width corridor (not a sharp gap) into a non-dominant room, skip it cleanly.
+                if (!any_open_border && cut.len > 10.5) {
+                    const int16_t tr = room[static_cast<size_t>(found)];
+                    const int32_t tr_area = (tr > 0) ? room_area[static_cast<size_t>(tr)] : 0;
+                    if (tr_area < (best_ev.seed_area * 3) / 2 &&
+                        !smart_fill_is_sharp_enclosed_gap(is_open.data(), w, h, mid_x, mid_y, cut)) {
+                        continue;
+                    }
+                }
+
+                // Deduplicate ONLY if close AND NOT separated by a real ink wall (preserves adjacent gaps
+                // separated by a thin 2px stroke bar!).
                 bool dup_near = false;
                 for (const auto& prev : out.leak_pins) {
-                    const double d = std::hypot((static_cast<double>(ox) + mid_x) - prev.center_x(),
-                                                (static_cast<double>(oy) + mid_y) - prev.center_y());
+                    const double px_l = prev.center_x() - static_cast<double>(ox);
+                    const double py_l = prev.center_y() - static_cast<double>(oy);
+                    const double d = std::hypot(mid_x - px_l, mid_y - py_l);
                     if (d <= std::max(6.0, 0.45 * static_cast<double>(prev.width_px) + 3.0)) {
-                        dup_near = true;
-                        break;
+                        if (d <= 2.5 || !smart_fill_has_wall_between(is_open.data(), w, h, mid_x, mid_y, px_l, py_l)) {
+                            dup_near = true;
+                            break;
+                        }
                     }
                 }
                 if (dup_near) {
@@ -1187,6 +1611,265 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
                     std::erase_if(out.leak_pins, [eff_gap](const SmartFillLeakPin& p) {
                         return p.width_px <= eff_gap - 2;
                     });
+                }
+            }
+        }
+
+        // 4. Open-Ended Mouth Fallback (tubes, sleeves, hair strands, V-cones, L-arms, wide gaps > room height):
+        //    When a fill leaked to the canvas exterior (`any_open_border`) and morphological opening could not
+        //    create a `clear_d` saddle because `gap_width >= interior_width`, walk the shortest open path from
+        //    `seed_idx` to the canvas border and locate the exact 2-wall exit boundary (peeling up to 6 mouths),
+        //    accepting ONLY if sealing those mouths genuinely encloses `seed_idx` away from the canvas border!
+        if (out.leak_pins.empty() && any_open_border && r_core == 0) {
+            constexpr double kPi = 3.14159265358979323846;
+            const double seed_fx = static_cast<double>(seed_idx % w) + 0.5;
+            const double seed_fy = static_cast<double>(seed_idx / w) + 0.5;
+            const double enc_ray = std::max(256.0, static_cast<double>(eff_max_gap) * 1.5);
+            int hit_rays = 0;
+            for (int a = 0; a < 32; ++a) {
+                const double th = static_cast<double>(a) * (2.0 * kPi / 32.0);
+                const double ux = std::cos(th);
+                const double uy = std::sin(th);
+                for (double q = 1.0; q <= enc_ray; q += 1.5) {
+                    const int32_t xx = static_cast<int32_t>(std::floor(seed_fx + ux * q));
+                    const int32_t yy = static_cast<int32_t>(std::floor(seed_fy + uy * q));
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) break;
+                    if (is_open[static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(xx)] == 0u) {
+                        ++hit_rays;
+                        break;
+                    }
+                }
+            }
+            // Require >= 56% angular wall enclosure around seed so open-background clicks emit 0 pins
+            if (hit_rays >= 18) {
+                std::vector<uint8_t> mouth_blocked(n, 0u);
+                std::vector<int32_t> mpar(n, -1);
+                std::vector<int32_t> mvis_list;
+                std::vector<int32_t> mq;
+                std::vector<SmartFillLeakPin> cand_pins;
+                bool sealed_from_border = false;
+                uint64_t final_enclosed_area = 0ULL;
+
+                const double mouth_max_ray = static_cast<double>(eff_max_gap) + 24.0;
+                const double mouth_max_len = static_cast<double>(eff_max_gap) + 8.0;
+                const double mouth_step = (mouth_max_ray > 96.0) ? 1.0 : 0.5;
+
+                constexpr int32_t kMaxOpenMouths = 6;
+                for (int32_t miter = 0; miter <= kMaxOpenMouths; ++miter) {
+                    for (int32_t v : mvis_list) mpar[static_cast<size_t>(v)] = -1;
+                    mvis_list.clear();
+                    mq.clear();
+                    if (mouth_blocked[static_cast<size_t>(seed_idx)] != 0u) break;
+
+                    mpar[static_cast<size_t>(seed_idx)] = seed_idx;
+                    mvis_list.push_back(seed_idx);
+                    mq.push_back(seed_idx);
+
+                    int32_t border_hit = -1;
+                    size_t qh = 0u;
+                    while (qh < mq.size() && border_hit < 0) {
+                        const int32_t a = mq[qh++];
+                        const int32_t x = a % w;
+                        const int32_t y = a / w;
+                        if (x == 0 || x == w - 1 || y == 0 || y == h - 1) {
+                            border_hit = a;
+                            break;
+                        }
+                        const int32_t nbs[4] = { a - 1, a + 1, a - w, a + w };
+                        for (int32_t j : nbs) {
+                            if (is_open[static_cast<size_t>(j)] == 0u ||
+                                mouth_blocked[static_cast<size_t>(j)] != 0u ||
+                                mpar[static_cast<size_t>(j)] >= 0) continue;
+                            mpar[static_cast<size_t>(j)] = a;
+                            mvis_list.push_back(j);
+                            mq.push_back(j);
+                        }
+                    }
+
+                    if (border_hit < 0) {
+                        sealed_from_border = !cand_pins.empty();
+                        final_enclosed_area = static_cast<uint64_t>(mvis_list.size());
+                        break;
+                    }
+                    if (miter == kMaxOpenMouths) break;
+
+                    // Reconstruct shortest path P[0..K-1] from seed_idx -> border_hit
+                    std::vector<int32_t> path;
+                    for (int32_t j = border_hit; ; j = mpar[static_cast<size_t>(j)]) {
+                        path.push_back(j);
+                        if (j == seed_idx || path.size() > 200000u) break;
+                    }
+                    if (path.size() < 4u || path.back() != seed_idx) break;
+                    std::reverse(path.begin(), path.end());
+
+                    auto eval_path_cut = [&](size_t idx, bool enforce_perp_flag) noexcept -> NarrowCutResult {
+                        const size_t sk = 8u;
+                        const int32_t pa = path[(idx >= sk) ? (idx - sk) : 0u];
+                        const int32_t pb = path[std::min(idx + sk, path.size() - 1u)];
+                        const double fdx = static_cast<double>((pb % w) - (pa % w));
+                        const double fdy = static_cast<double>((pb / w) - (pa / w));
+                        const int32_t p = path[idx];
+                        return smart_fill_narrow_cut_open(
+                            is_open.data(), w, h,
+                            static_cast<double>(p % w) + 0.5, static_cast<double>(p / w) + 0.5,
+                            mouth_max_ray, fdx, fdy, enforce_perp_flag, mouth_step, true
+                        );
+                    };
+
+                    // Walk outward from seed_idx to find the first breakout from 2-wall enclosure into open sky
+                    size_t last_enclosed = 0u;
+                    bool saw_enclosed = false;
+                    bool saw_breakout = false;
+                    const size_t stride = (path.size() > 160u) ? 2u : 1u;
+                    for (size_t i = 0; i < path.size(); i += stride) {
+                        const auto c_i = eval_path_cut(i, true);
+                        const bool is_enc = c_i.valid && c_i.hit_wall_0 && c_i.hit_wall_1 && (c_i.len <= mouth_max_len);
+                        if (is_enc) {
+                            saw_enclosed = true;
+                            last_enclosed = i;
+                        } else if (saw_enclosed) {
+                            // Confirm breakout wasn't just a 1-sample corner glitch
+                            const size_t probe_i = std::min(i + 4u, path.size() - 1u);
+                            const auto c_p = eval_path_cut(probe_i, true);
+                            if (!c_p.valid || !c_p.hit_wall_0 || !c_p.hit_wall_1 || c_p.len > mouth_max_len) {
+                                saw_breakout = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!saw_enclosed || !saw_breakout) break;
+
+                    // Refine exact last enclosed pixel in [last_enclosed .. min(last_enclosed + stride + 4, K-1)]
+                    size_t exact_exit = last_enclosed;
+                    const size_t ref_hi = std::min(path.size() - 1u, last_enclosed + stride + 4u);
+                    for (size_t i = last_enclosed; i <= ref_hi; ++i) {
+                        const auto c_i = eval_path_cut(i, true);
+                        if (c_i.valid && c_i.hit_wall_0 && c_i.hit_wall_1 && c_i.len <= mouth_max_len) {
+                            exact_exit = i;
+                        }
+                    }
+                    // Pick the narrowest 2-wall cut within a small window behind the exact exit ONLY if a genuine
+                    // local pinch exists (e.g. wide gap on a ribbon > 4px narrower than the lip rounding),
+                    // scanning backwards from `exact_exit` so parallel-walled tubes/sleeves & widening V-cones
+                    // stay snapped right at the true wall endpoints!
+                    const size_t win_lo = (exact_exit > 8u) ? (exact_exit - 8u) : 0u;
+                    size_t best_idx = exact_exit;
+                    NarrowCutResult cut = eval_path_cut(exact_exit, true);
+                    for (size_t i = exact_exit; i > win_lo; ) {
+                        --i;
+                        const auto c_i = eval_path_cut(i, true);
+                        if (c_i.valid && c_i.hit_wall_0 && c_i.hit_wall_1 && c_i.len <= mouth_max_len) {
+                            if (!cut.valid || c_i.len < cut.len - 4.0) {
+                                cut = c_i;
+                                best_idx = i;
+                            }
+                        }
+                    }
+                    if (!cut.valid || !cut.hit_wall_0 || !cut.hit_wall_1 || cut.len > mouth_max_len) break;
+
+                    const int32_t bp = path[best_idx];
+                    const size_t sk = 8u;
+                    const int32_t pa = path[(best_idx >= sk) ? (best_idx - sk) : 0u];
+                    const int32_t pb = path[std::min(best_idx + sk, path.size() - 1u)];
+                    const double sym_fx = static_cast<double>((pb % w) - (pa % w));
+                    const double sym_fy = static_cast<double>((pb / w) - (pa / w));
+                    // Prefer the outward escape vector past `best_idx` so sharp interior corners right before
+                    // a wide gap (e.g. off-center click in a thin ribbon) align the dam across the true lips!
+                    const int32_t p_out = path[std::min(best_idx + 12u, path.size() - 1u)];
+                    const double out_fx = static_cast<double>((p_out % w) - (bp % w));
+                    const double out_fy = static_cast<double>((p_out / w) - (bp / w));
+                    const bool use_out_flow = (std::hypot(out_fx, out_fy) >= 4.0);
+                    const double flow_x = use_out_flow ? out_fx : sym_fx;
+                    const double flow_y = use_out_flow ? out_fy : sym_fy;
+                    if (use_out_flow) {
+                        const auto out_cut = smart_fill_narrow_cut_open(
+                            is_open.data(), w, h,
+                            static_cast<double>(bp % w) + 0.5, static_cast<double>(bp / w) + 0.5,
+                            mouth_max_ray, flow_x, flow_y, true, 0.5, true, 0.45
+                        );
+                        if (out_cut.valid && out_cut.hit_wall_0 && out_cut.hit_wall_1 && out_cut.len <= mouth_max_len) {
+                            cut = out_cut;
+                        }
+                    }
+
+                    double mid_x = static_cast<double>(bp % w) + 0.5 + 0.5 * cut.ux * (cut.e1 - cut.e0);
+                    double mid_y = static_cast<double>(bp / w) + 0.5 + 0.5 * cut.uy * (cut.e1 - cut.e0);
+                    mid_x = std::clamp(mid_x, 0.5, static_cast<double>(w) - 0.5);
+                    mid_y = std::clamp(mid_y, 0.5, static_cast<double>(h) - 0.5);
+                    const int32_t rmx_i = std::clamp(static_cast<int32_t>(std::floor(mid_x)), 0, w - 1);
+                    const int32_t rmy_i = std::clamp(static_cast<int32_t>(std::floor(mid_y)), 0, h - 1);
+                    if (is_open[static_cast<size_t>(rmy_i) * static_cast<size_t>(w) + static_cast<size_t>(rmx_i)] != 0u) {
+                        const auto refined = smart_fill_narrow_cut_open(
+                            is_open.data(), w, h, mid_x, mid_y, mouth_max_ray, flow_x, flow_y, true, 0.5, true,
+                            use_out_flow ? 0.45 : 0.72
+                        );
+                        if (refined.valid && refined.len <= cut.len + 1.0) {
+                            cut = refined;
+                            mid_x = std::clamp(mid_x + 0.5 * cut.ux * (cut.e1 - cut.e0), 0.5, static_cast<double>(w) - 0.5);
+                            mid_y = std::clamp(mid_y + 0.5 * cut.uy * (cut.e1 - cut.e0), 0.5, static_cast<double>(h) - 0.5);
+                        }
+                    }
+
+                    const double ax_l = mid_x - cut.ux * (cut.e0 + 1.5);
+                    const double ay_l = mid_y - cut.uy * (cut.e0 + 1.5);
+                    const double bx_l = mid_x + cut.ux * (cut.e1 + 1.5);
+                    const double by_l = mid_y + cut.uy * (cut.e1 + 1.5);
+
+                    // Stamp mouth dam in `mouth_blocked` so next iteration verifies enclosure or finds 2nd mouth!
+                    const auto blk_cells = smart_fill_line_cells(ax_l, ay_l, bx_l, by_l, 2.0, 0, 0, w, h);
+                    size_t newly_blocked = 0u;
+                    for (const auto& c : blk_cells) {
+                        const size_t ci = static_cast<size_t>(c.y) * static_cast<size_t>(w) + static_cast<size_t>(c.x);
+                        if (mouth_blocked[ci] == 0u) { mouth_blocked[ci] = 1u; ++newly_blocked; }
+                    }
+                    if (newly_blocked == 0u) break;
+
+                    const int32_t mid_xi = std::clamp(static_cast<int32_t>(std::floor(mid_x)), 0, w - 1);
+                    const int32_t mid_yi = std::clamp(static_cast<int32_t>(std::floor(mid_y)), 0, h - 1);
+                    const int32_t mid_idx = mid_yi * w + mid_xi;
+                    if (has_ops && (near_open[bp] != 0u || near_open[mid_idx] != 0u)) {
+                        continue;
+                    }
+
+                    double dx = -cut.uy;
+                    double dy =  cut.ux;
+                    if (dx * flow_x + dy * flow_y < 0.0) { dx = -dx; dy = -dy; }
+                    const double ax_c = static_cast<double>(ox) + ax_l;
+                    const double ay_c = static_cast<double>(oy) + ay_l;
+                    const double bx_c = static_cast<double>(ox) + bx_l;
+                    const double by_c = static_cast<double>(oy) + by_l;
+                    const double cx_c = static_cast<double>(ox) + mid_x;
+                    const double cy_c = static_cast<double>(oy) + mid_y;
+
+                    SmartFillLeakPin pin{};
+                    pin.x          = ox + mid_xi;
+                    pin.y          = oy + mid_yi;
+                    pin.cx         = cx_c;
+                    pin.cy         = cy_c;
+                    pin.has_center = true;
+                    pin.width_px   = std::max(1, static_cast<int32_t>(std::lround(cut.len - 0.5)));
+                    pin.bfs_dist   = (dist[mid_idx] != kUn) ? dist[mid_idx] : dist[bp];
+                    pin.dir_x      = dx;
+                    pin.dir_y      = dy;
+                    pin.ax         = ax_c;
+                    pin.ay         = ay_c;
+                    pin.bx         = bx_c;
+                    pin.by         = by_c;
+                    pin.dam_cells  = smart_fill_line_cells(ax_c, ay_c, bx_c, by_c, 1.35, ox, oy, ox + w, oy + h);
+                    pin.disc_cells = smart_fill_line_cells(
+                        static_cast<double>(ox) + mid_x - cut.ux * (cut.e0 + 4.0),
+                        static_cast<double>(oy) + mid_y - cut.uy * (cut.e0 + 4.0),
+                        static_cast<double>(ox) + mid_x + cut.ux * (cut.e1 + 4.0),
+                        static_cast<double>(oy) + mid_y + cut.uy * (cut.e1 + 4.0),
+                        3.0, ox, oy, ox + w, oy + h
+                    );
+                    cand_pins.push_back(std::move(pin));
+                }
+
+                // Commit open-mouth pins ONLY if sealing them genuinely disconnected seed from canvas border
+                // and pulled back > 50% of the leaked fill!
+                if (sealed_from_border && final_enclosed_area >= 16ULL && final_enclosed_area * 2ULL < open_cnt) {
+                    out.leak_pins = std::move(cand_pins);
                 }
             }
         }
@@ -1519,6 +2202,198 @@ struct SmartFillPinHit {
     double wy = 0.0;
 };
 
+struct SmartFillOverlayTheme {
+    COLORREF tooltip_bg     = RGB(42, 44, 50);
+    COLORREF tooltip_border = RGB(96, 102, 114);
+    COLORREF tooltip_text   = RGB(236, 238, 244);
+    COLORREF accent         = RGB(94, 118, 160);
+    bool     is_dark        = true;
+};
+
+// Pure, headless-testable state machine for click-and-drag multi-gap selection across gap buttons
+struct SmartFillPinDragSelect {
+    bool                active        = false;
+    SmartFillPinHitKind mode          = SmartFillPinHitKind::None;
+    bool                started_by_wt = false;
+    bool                moved         = false;
+    double              start_wx      = 0.0;
+    double              start_wy      = 0.0;
+    double              last_wx       = 0.0;
+    double              last_wy       = 0.0;
+    std::vector<size_t> selected;
+    std::vector<std::pair<double, double>> trail_canvas;
+
+    void reset() noexcept {
+        active        = false;
+        mode          = SmartFillPinHitKind::None;
+        started_by_wt = false;
+        moved         = false;
+        start_wx      = 0.0;
+        start_wy      = 0.0;
+        last_wx       = 0.0;
+        last_wy       = 0.0;
+        selected.clear();
+        trail_canvas.clear();
+    }
+
+    bool contains(size_t idx) const noexcept {
+        for (size_t v : selected) {
+            if (v == idx) return true;
+        }
+        return false;
+    }
+
+    bool add_unique(size_t idx) {
+        if (contains(idx)) return false;
+        selected.push_back(idx);
+        return true;
+    }
+
+    void begin(const SmartFillPinHit& hit, double wx, double wy,
+               const CanvasViewportTransform& xf, bool from_wintab = false) {
+        reset();
+        if (hit.kind == SmartFillPinHitKind::None) return;
+        active        = true;
+        mode          = hit.kind;
+        started_by_wt = from_wintab;
+        start_wx = last_wx = wx;
+        start_wy = last_wy = wy;
+        selected.push_back(hit.index);
+        double cx = 0.0, cy = 0.0;
+        if (xf.client_to_canvas(wx, wy, cx, cy)) {
+            trail_canvas.emplace_back(cx, cy);
+        }
+    }
+};
+
+// Exact squared distance from point (px, py) to segment (ax, ay)-(bx, by), plus parameter t in [0, 1]
+inline double smart_fill_point_to_seg_dist2(
+    double px, double py, double ax, double ay, double bx, double by, double* out_t = nullptr
+) noexcept {
+    const double dx = bx - ax;
+    const double dy = by - ay;
+    const double l2 = dx * dx + dy * dy;
+    double t = 0.0;
+    if (l2 > 1e-9) {
+        t = std::clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0, 1.0);
+    }
+    if (out_t) *out_t = t;
+    const double qx = ax + dx * t;
+    const double qy = ay + dy * t;
+    return (px - qx) * (px - qx) + (py - qy) * (py - qy);
+}
+
+// Pure point hit-test against visible gap / dam / pinch buttons in client space
+inline SmartFillPinHit smart_fill_hit_test_pins_pure(
+    const CanvasViewportTransform& xf,
+    const std::vector<SmartFillLeakPin>& leak_pins,
+    const std::vector<SmartFillPinchPin>& pinch_pins,
+    const std::vector<SmartFillVirtualOp>& ops,
+    bool show_pinches,
+    double wx, double wy, double radius_px
+) noexcept {
+    SmartFillPinHit best{};
+    if (!xf.valid) return best;
+    double best_d2 = radius_px * radius_px;
+    auto check = [&](SmartFillPinHitKind k, size_t idx, double cx, double cy) {
+        double px = 0.0, py = 0.0;
+        if (!xf.canvas_to_client(cx, cy, px, py)) return;
+        const double d2 = (px - wx) * (px - wx) + (py - wy) * (py - wy);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = SmartFillPinHit{ k, idx, px, py };
+        }
+    };
+    for (size_t i = 0; i < leak_pins.size(); ++i) {
+        check(SmartFillPinHitKind::LeakPin, i, leak_pins[i].center_x(), leak_pins[i].center_y());
+    }
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
+        check(op.kind == SmartFillOpKind::Dam ? SmartFillPinHitKind::ClosedDam : SmartFillPinHitKind::OpenedPinch,
+              i, op.pin_x, op.pin_y);
+    }
+    if (show_pinches) {
+        for (size_t i = 0; i < pinch_pins.size(); ++i) {
+            check(SmartFillPinHitKind::PinchPin, i, pinch_pins[i].x + 0.5, pinch_pins[i].y + 0.5);
+        }
+    }
+    return best;
+}
+
+// Sweeps a drag segment from (drag.last_wx, drag.last_wy) to (cur_wx, cur_wy) in client space,
+// adding EVERY gap button matching `drag.mode` whose circle intersects the swept segment
+// (ordered by sweep parameter `t`, deduplicated strictly once per drag gesture!).
+inline size_t smart_fill_sweep_pins_along_segment(
+    SmartFillPinDragSelect& drag,
+    const CanvasViewportTransform& xf,
+    const std::vector<SmartFillLeakPin>& leak_pins,
+    const std::vector<SmartFillPinchPin>& pinch_pins,
+    const std::vector<SmartFillVirtualOp>& ops,
+    bool show_pinches,
+    double cur_wx, double cur_wy,
+    double hit_radius_px = 17.0
+) {
+    if (!drag.active || !xf.valid) return 0u;
+    const double ax = drag.last_wx;
+    const double ay = drag.last_wy;
+    const double bx = cur_wx;
+    const double by = cur_wy;
+    if (std::hypot(bx - drag.start_wx, by - drag.start_wy) >= 4.0) {
+        drag.moved = true;
+    }
+
+    const double r2 = hit_radius_px * hit_radius_px;
+    std::vector<std::pair<double, size_t>> hits;
+    auto test_one = [&](size_t idx, double cx, double cy) {
+        if (drag.contains(idx)) return;
+        double px = 0.0, py = 0.0;
+        if (!xf.canvas_to_client(cx, cy, px, py)) return;
+        double t = 0.0;
+        if (smart_fill_point_to_seg_dist2(px, py, ax, ay, bx, by, &t) <= r2) {
+            hits.emplace_back(t, idx);
+        }
+    };
+
+    if (drag.mode == SmartFillPinHitKind::LeakPin) {
+        for (size_t i = 0; i < leak_pins.size(); ++i) {
+            test_one(i, leak_pins[i].center_x(), leak_pins[i].center_y());
+        }
+    } else if (drag.mode == SmartFillPinHitKind::ClosedDam || drag.mode == SmartFillPinHitKind::OpenedPinch) {
+        const SmartFillOpKind want = (drag.mode == SmartFillPinHitKind::ClosedDam)
+            ? SmartFillOpKind::Dam : SmartFillOpKind::Open;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            if (ops[i].kind == want) test_one(i, ops[i].pin_x, ops[i].pin_y);
+        }
+    } else if (drag.mode == SmartFillPinHitKind::PinchPin && show_pinches) {
+        for (size_t i = 0; i < pinch_pins.size(); ++i) {
+            test_one(i, pinch_pins[i].x + 0.5, pinch_pins[i].y + 0.5);
+        }
+    }
+
+    std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+    });
+    size_t added = 0u;
+    for (const auto& [t, idx] : hits) {
+        (void)t;
+        if (drag.add_unique(idx)) ++added;
+    }
+
+    if (std::hypot(bx - ax, by - ay) >= 2.5) {
+        double cx = 0.0, cy = 0.0;
+        if (xf.client_to_canvas(bx, by, cx, cy)) {
+            if (drag.trail_canvas.size() < 256u) {
+                drag.trail_canvas.emplace_back(cx, cy);
+            } else {
+                drag.trail_canvas.back() = { cx, cy };
+            }
+        }
+    }
+    drag.last_wx = bx;
+    drag.last_wy = by;
+    return added;
+}
+
 inline void draw_smart_fill_overlay_gdi(
     HDC hdc,
     const CanvasViewportTransform& xf,
@@ -1532,10 +2407,16 @@ inline void draw_smart_fill_overlay_gdi(
     double drag_bx, double drag_by,
     uint64_t anim_start_ms,
     uint64_t now_ms,
-    bool show_pinches = false
+    bool show_pinches = false,
+    const SmartFillPinDragSelect* pin_drag = nullptr,
+    const SmartFillOverlayTheme* theme = nullptr
 ) noexcept {
     if (!hdc || !xf.valid) return;
-    if (leak_pins.empty() && (!show_pinches || pinch_pins.empty()) && ops.empty() && !drag_active) return;
+    const bool pin_drag_on = (pin_drag != nullptr && pin_drag->active);
+    if (leak_pins.empty() && (!show_pinches || pinch_pins.empty()) && ops.empty() && !drag_active && !pin_drag_on) return;
+
+    const SmartFillOverlayTheme def_theme{};
+    const SmartFillOverlayTheme& th = theme ? *theme : def_theme;
 
     const int saved = SaveDC(hdc);
     IntersectClipRect(hdc, xf.clip_x0, xf.clip_y0, xf.clip_x1, xf.clip_y1);
@@ -1567,6 +2448,20 @@ inline void draw_smart_fill_overlay_gdi(
         if (fill_br) DeleteObject(fill_br);
     };
 
+    auto draw_check_mark = [&](double cx, double cy, COLORREF col) {
+        double wx = 0.0, wy = 0.0;
+        if (!xf.canvas_to_client(cx, cy, wx, wy)) return;
+        const int ix = static_cast<int>(std::lround(wx));
+        const int iy = static_cast<int>(std::lround(wy));
+        HPEN cp = CreatePen(PS_SOLID, 2, col);
+        HGDIOBJ old_p = SelectObject(hdc, cp);
+        MoveToEx(hdc, ix - 4, iy, nullptr);
+        LineTo(hdc, ix - 1, iy + 3);
+        LineTo(hdc, ix + 5, iy - 3);
+        SelectObject(hdc, old_p);
+        DeleteObject(cp);
+    };
+
     auto draw_seg = [&](double ax, double ay, double bx, double by, COLORREF col, int pen_style, int width_px) {
         double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
         if (!xf.canvas_to_client(ax, ay, x0, y0) || !xf.canvas_to_client(bx, by, x1, y1)) return;
@@ -1585,15 +2480,48 @@ inline void draw_smart_fill_overlay_gdi(
         DeleteObject(p);
     };
 
+    // 0. Multi-gap drag-select sweep trail (drawn beneath pins for clean readability)
+    if (pin_drag_on && pin_drag->moved && pin_drag->trail_canvas.size() >= 2u) {
+        const COLORREF trail_col =
+            (pin_drag->mode == SmartFillPinHitKind::LeakPin)    ? RGB(245, 162, 38) :
+            (pin_drag->mode == SmartFillPinHitKind::ClosedDam)  ? RGB(238, 86, 78)  :
+                                                                  RGB(36, 206, 192);
+        std::vector<POINT> pts;
+        pts.reserve(pin_drag->trail_canvas.size());
+        for (const auto& cp : pin_drag->trail_canvas) {
+            double wx = 0.0, wy = 0.0;
+            if (xf.canvas_to_client(cp.first, cp.second, wx, wy)) {
+                pts.push_back(POINT{ static_cast<LONG>(std::lround(wx)), static_cast<LONG>(std::lround(wy)) });
+            }
+        }
+        if (pts.size() >= 2u) {
+            HPEN halo = CreatePen(PS_SOLID, 4, RGB(248, 248, 250));
+            HGDIOBJ old_p = SelectObject(hdc, halo);
+            Polyline(hdc, pts.data(), static_cast<int>(pts.size()));
+            SelectObject(hdc, old_p);
+            DeleteObject(halo);
+
+            HPEN tp = CreatePen(PS_DOT, 2, trail_col);
+            SelectObject(hdc, tp);
+            Polyline(hdc, pts.data(), static_cast<int>(pts.size()));
+            SelectObject(hdc, old_p);
+            DeleteObject(tp);
+        }
+    }
+
     // 1. Placed virtual dams & openings
     for (size_t i = 0; i < ops.size(); ++i) {
         const auto& op = ops[i];
         const bool is_dam = (op.kind == SmartFillOpKind::Dam);
+        const bool is_sel = pin_drag_on &&
+                            ((is_dam && pin_drag->mode == SmartFillPinHitKind::ClosedDam) ||
+                             (!is_dam && pin_drag->mode == SmartFillPinHitKind::OpenedPinch)) &&
+                            pin_drag->contains(i);
         const bool is_hov = (is_dam && hovered.kind == SmartFillPinHitKind::ClosedDam && hovered.index == i) ||
                             (!is_dam && hovered.kind == SmartFillPinHitKind::OpenedPinch && hovered.index == i);
-        const COLORREF col = is_dam ? RGB(230, 148, 36) : RGB(36, 186, 174);
-        draw_seg(op.ax, op.ay, op.bx, op.by, col, is_dam ? PS_SOLID : PS_DOT, is_hov ? 3 : 2);
-        draw_ring(op.pin_x, op.pin_y, is_hov ? 9 : 7, col, is_dam, 2);
+        const COLORREF col = is_sel ? RGB(238, 86, 78) : (is_dam ? RGB(230, 148, 36) : RGB(36, 186, 174));
+        draw_seg(op.ax, op.ay, op.bx, op.by, col, is_sel ? PS_DASH : (is_dam ? PS_SOLID : PS_DOT), (is_hov || is_sel) ? 3 : 2);
+        draw_ring(op.pin_x, op.pin_y, (is_hov || is_sel) ? 10 : 7, col, is_dam && !is_sel, is_sel ? 3 : 2);
     }
 
     // 2. Active leaking gap quiet rings + subtle cut span (localized 0.4s pulse on detection)
@@ -1602,14 +2530,17 @@ inline void draw_smart_fill_overlay_gdi(
         const auto& p = leak_pins[i];
         const double pcx = p.center_x();
         const double pcy = p.center_y();
+        const bool is_sel = pin_drag_on && pin_drag->mode == SmartFillPinHitKind::LeakPin && pin_drag->contains(i);
         const bool is_hov = (hovered.kind == SmartFillPinHitKind::LeakPin && hovered.index == i);
-        const COLORREF col = is_hov ? RGB(255, 72, 64) : RGB(238, 86, 78);
-        if (anim_age < 420ULL) {
+        const COLORREF col = is_sel ? RGB(240, 152, 38) : (is_hov ? RGB(255, 72, 64) : RGB(238, 86, 78));
+        if (!is_sel && anim_age < 420ULL) {
             const double ph = static_cast<double>(anim_age) / 420.0;
             const int pr = 11 + static_cast<int>(ph * 14.0);
             draw_ring(pcx, pcy, pr, RGB(244, 130, 122), false, 1);
         }
-        if (is_hov) {
+        if (is_sel) {
+            draw_seg(p.ax, p.ay, p.bx, p.by, RGB(245, 162, 38), PS_SOLID, 2);
+        } else if (is_hov) {
             draw_seg(p.ax, p.ay, p.bx, p.by, RGB(255, 160, 48), PS_DASH, 2);
         } else if (p.ax != p.bx || p.ay != p.by) {
             double sx0 = 0.0, sy0 = 0.0, sx1 = 0.0, sy1 = 0.0;
@@ -1619,16 +2550,23 @@ inline void draw_smart_fill_overlay_gdi(
                 draw_seg(p.ax, p.ay, p.bx, p.by, RGB(238, 110, 102), PS_DOT, 1);
             }
         }
-        draw_ring(pcx, pcy, is_hov ? 12 : 10, col, false, is_hov ? 3 : 2);
+        draw_ring(pcx, pcy, is_sel ? 11 : (is_hov ? 12 : 10), col, is_sel, (is_hov || is_sel) ? 3 : 2);
+        if (is_sel) {
+            draw_check_mark(pcx, pcy, RGB(255, 255, 255));
+        }
     }
 
-    // 3. Blocked pinch pins (Let Through targets — shown only while Ctrl is held)
-    if (show_pinches) {
+    // 3. Blocked pinch pins (Let Through targets — shown while Ctrl is held or during pinch drag)
+    if (show_pinches || (pin_drag_on && pin_drag->mode == SmartFillPinHitKind::PinchPin)) {
         for (size_t i = 0; i < pinch_pins.size(); ++i) {
             const auto& p = pinch_pins[i];
+            const bool is_sel = pin_drag_on && pin_drag->mode == SmartFillPinHitKind::PinchPin && pin_drag->contains(i);
             const bool is_hov = (hovered.kind == SmartFillPinHitKind::PinchPin && hovered.index == i);
-            const COLORREF col = is_hov ? RGB(32, 212, 198) : RGB(44, 178, 168);
-            draw_ring(p.x + 0.5, p.y + 0.5, is_hov ? 10 : 8, col, false, 2);
+            const COLORREF col = (is_hov || is_sel) ? RGB(32, 212, 198) : RGB(44, 178, 168);
+            draw_ring(p.x + 0.5, p.y + 0.5, (is_hov || is_sel) ? 10 : 8, col, is_sel, is_sel ? 3 : 2);
+            if (is_sel) {
+                draw_check_mark(p.x + 0.5, p.y + 0.5, RGB(255, 255, 255));
+            }
         }
     }
 
@@ -1639,49 +2577,74 @@ inline void draw_smart_fill_overlay_gdi(
         draw_seg(drag_ax, drag_ay, drag_bx, drag_by, col, is_dam ? PS_SOLID : PS_DASH, 3);
     }
 
-    // 5. Compact hover tooltip near hovered pin (only while hovering a pin)
-    if (hovered.kind != SmartFillPinHitKind::None) {
-        wchar_t tip[96]{};
+    // 5. Compact CSP-themed pill tooltip (active multi-gap drag count OR hovered pin info)
+    wchar_t tip[128]{};
+    double tip_anchor_x = hovered.wx;
+    double tip_anchor_y = hovered.wy;
+    if (pin_drag_on && (pin_drag->moved || pin_drag->selected.size() > 1u)) {
+        tip_anchor_x = pin_drag->last_wx;
+        tip_anchor_y = pin_drag->last_wy;
+        const size_t cnt = pin_drag->selected.size();
+        if (pin_drag->mode == SmartFillPinHitKind::LeakPin) {
+            std::swprintf(tip, 128,
+                cnt == 1u ? L"1 gap selected  \u00B7  Drag across more or release"
+                          : L"%zu gaps selected  \u00B7  Release to close off", cnt);
+        } else if (pin_drag->mode == SmartFillPinHitKind::ClosedDam) {
+            std::swprintf(tip, 128,
+                cnt == 1u ? L"1 dam selected  \u00B7  Drag across more or release"
+                          : L"%zu dams selected  \u00B7  Release to reopen", cnt);
+        } else if (pin_drag->mode == SmartFillPinHitKind::PinchPin) {
+            std::swprintf(tip, 128, L"%zu pinch%ls selected  \u00B7  Release to let through",
+                          cnt, cnt == 1u ? L"" : L"es");
+        } else if (pin_drag->mode == SmartFillPinHitKind::OpenedPinch) {
+            std::swprintf(tip, 128, L"%zu opening%ls selected  \u00B7  Release to block",
+                          cnt, cnt == 1u ? L"" : L"s");
+        }
+    } else if (!pin_drag_on && hovered.kind != SmartFillPinHitKind::None) {
         if (hovered.kind == SmartFillPinHitKind::LeakPin && hovered.index < leak_pins.size()) {
-            std::swprintf(tip, 96, L"%d px gap  \u00B7  Click to close off & unfill", leak_pins[hovered.index].width_px);
+            std::swprintf(tip, 128,
+                leak_pins.size() > 1u
+                    ? L"%d px gap  \u00B7  Click or drag across rings to close"
+                    : L"%d px gap  \u00B7  Click to close off & unfill",
+                leak_pins[hovered.index].width_px);
         } else if (hovered.kind == SmartFillPinHitKind::ClosedDam) {
-            std::swprintf(tip, 96, L"Closed off  \u00B7  Click to reopen");
+            std::swprintf(tip, 128, L"Closed off  \u00B7  Click or drag to reopen");
         } else if (hovered.kind == SmartFillPinHitKind::PinchPin) {
-            std::swprintf(tip, 96, L"Blocked pinch  \u00B7  Click to let through");
+            std::swprintf(tip, 128, L"Blocked pinch  \u00B7  Click or drag to let through");
         } else if (hovered.kind == SmartFillPinHitKind::OpenedPinch) {
-            std::swprintf(tip, 96, L"Let through  \u00B7  Click to block again");
+            std::swprintf(tip, 128, L"Let through  \u00B7  Click or drag to block again");
         }
-        if (tip[0]) {
-            HFONT fnt = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            HGDIOBJ old_f = SelectObject(hdc, fnt);
-            SIZE sz{};
-            const int tlen = static_cast<int>(std::wcslen(tip));
-            GetTextExtentPoint32W(hdc, tip, tlen, &sz);
-            int bx = static_cast<int>(std::lround(hovered.wx)) + 16;
-            int by = static_cast<int>(std::lround(hovered.wy)) - (sz.cy + 10) / 2;
-            const int bw = sz.cx + 16;
-            const int bh = sz.cy + 8;
-            if (bx + bw + 4 > xf.clip_x1) bx = static_cast<int>(std::lround(hovered.wx)) - bw - 16;
-            if (by < xf.clip_y0 + 4) by = xf.clip_y0 + 4;
-            if (by + bh + 4 > xf.clip_y1) by = xf.clip_y1 - bh - 4;
-            HBRUSH bg = CreateSolidBrush(RGB(28, 30, 36));
-            HPEN bd = CreatePen(PS_SOLID, 1, RGB(78, 84, 98));
-            HGDIOBJ old_b = SelectObject(hdc, bg);
-            HGDIOBJ old_p = SelectObject(hdc, bd);
-            RoundRect(hdc, bx, by, bx + bw, by + bh, 8, 8);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(240, 242, 248));
-            RECT tr{ bx + 8, by + 4, bx + bw - 8, by + bh - 4 };
-            DrawTextW(hdc, tip, tlen, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
-            SelectObject(hdc, old_b);
-            SelectObject(hdc, old_p);
-            SelectObject(hdc, old_f);
-            DeleteObject(bg);
-            DeleteObject(bd);
-            DeleteObject(fnt);
-        }
+    }
+    if (tip[0]) {
+        HFONT fnt = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HGDIOBJ old_f = SelectObject(hdc, fnt);
+        SIZE sz{};
+        const int tlen = static_cast<int>(std::wcslen(tip));
+        GetTextExtentPoint32W(hdc, tip, tlen, &sz);
+        int bx = static_cast<int>(std::lround(tip_anchor_x)) + 16;
+        int by = static_cast<int>(std::lround(tip_anchor_y)) - (sz.cy + 10) / 2;
+        const int bw = sz.cx + 16;
+        const int bh = sz.cy + 8;
+        if (bx + bw + 4 > xf.clip_x1) bx = static_cast<int>(std::lround(tip_anchor_x)) - bw - 16;
+        if (by < xf.clip_y0 + 4) by = xf.clip_y0 + 4;
+        if (by + bh + 4 > xf.clip_y1) by = xf.clip_y1 - bh - 4;
+        HBRUSH bg = CreateSolidBrush(th.tooltip_bg);
+        HPEN bd = CreatePen(PS_SOLID, 1, pin_drag_on ? th.accent : th.tooltip_border);
+        HGDIOBJ old_b = SelectObject(hdc, bg);
+        HGDIOBJ old_p = SelectObject(hdc, bd);
+        RoundRect(hdc, bx, by, bx + bw, by + bh, 8, 8);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, th.tooltip_text);
+        RECT tr{ bx + 8, by + 4, bx + bw - 8, by + bh - 4 };
+        DrawTextW(hdc, tip, tlen, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        SelectObject(hdc, old_b);
+        SelectObject(hdc, old_p);
+        SelectObject(hdc, old_f);
+        DeleteObject(bg);
+        DeleteObject(bd);
+        DeleteObject(fnt);
     }
 
     RestoreDC(hdc, saved);

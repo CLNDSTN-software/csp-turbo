@@ -291,6 +291,9 @@ struct TurboConfigExt {
     bool     exp_gpu_bicubic_resample       = true;
     int32_t  gpu_resample_vram_mb           = 512; // 64..2048 MB (512 MB = 2048 tiles = 15 full 4K layers)
     int32_t  gpu_resample_adapter_idx       = -1;  // -1 = auto primary hardware GPU, >=0 = explicit DXGI adapter index
+    // v1.0.2 Experimental (Tools / Smart Fill): Ctrl+Shift Quick Unfill on Fill tool
+    bool     exp_smart_fill_quick_unfill    = true;
+    uint32_t smart_fill_unfill_mode         = 0u;  // 0=Transparent (default), 1=Secondary color
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1015,6 +1018,9 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_resample_vram_mb", 512, ini_path), 64, 4096);
     ext.gpu_resample_adapter_idx       = std::clamp<int32_t>(
         static_cast<int32_t>(GetPrivateProfileIntW(L"csp_turbo", L"gpu_resample_adapter_idx", -1, ini_path)), -1, 15);
+    ext.exp_smart_fill_quick_unfill    = GetPrivateProfileIntW(L"csp_turbo", L"exp_smart_fill_quick_unfill", 1, ini_path) != 0;
+    ext.smart_fill_unfill_mode         = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"smart_fill_unfill_mode", 0, ini_path), 0, 1));
     return ext;
 }
 
@@ -1192,6 +1198,8 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
             std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(ext->gpu_resample_adapter_idx));
             kvs.push_back({ "gpu_resample_adapter_idx", buf, false });
         }
+        add_bool("exp_smart_fill_quick_unfill",         ext->exp_smart_fill_quick_unfill);
+        add_u32 ("smart_fill_unfill_mode",              std::min<uint32_t>(ext->smart_fill_unfill_mode, 1u));
     }
 
     std::string existing;
