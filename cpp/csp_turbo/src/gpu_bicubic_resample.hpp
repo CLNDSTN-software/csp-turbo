@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -639,6 +640,10 @@ public:
     std::atomic<uint64_t> tile_vram_uploads{0};
     std::atomic<uint64_t> tile_vram_evictions{0};
     std::atomic<uint64_t> fallbacks{0};
+    std::atomic<uint64_t> bypass_interactive{0};
+    std::atomic<uint64_t> bypass_macro_tile{0};
+    std::atomic<uint64_t> bypass_thrash{0};
+    std::atomic<uint64_t> bypass_warming{0};
     std::atomic<uint64_t> pixels_served{0};
     std::atomic<uint32_t> active_pool_slots{0};
     std::atomic<uint32_t> active_pool_used{0};
@@ -657,6 +662,7 @@ public:
     }
 
     void configure(int32_t adapter_idx, int32_t vram_budget_mb) noexcept {
+        join_prewarm_thread(false);
         std::lock_guard<std::mutex> lk(mtx_);
         const int32_t clamped_mb = std::clamp(vram_budget_mb, 64, 4096);
         if (adapter_idx != cfg_adapter_idx_ || clamped_mb != cfg_vram_mb_) {
@@ -669,13 +675,74 @@ public:
         }
     }
 
-    // Frees all cached VRAM slots & host ring RAM cleanly (e.g. Stock Mode toggle or memory pressure)
+    // Called at the start of a multi-frame PlayStartCmd pre-render session:
+    // resets the per-session thrash circuit breaker and optionally kicks off
+    // non-blocking background D3D11 device + shader init so frame 1 never stalls ~500 ms.
+    void begin_prerender_session(bool start_async_prewarm = true) noexcept {
+        session_thrash_bypass_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            reset_session_counters_locked();
+        }
+        if (start_async_prewarm &&
+            !initialized_atomic_.load(std::memory_order_acquire) &&
+            !permanently_disabled_.load(std::memory_order_relaxed)) {
+            prewarm_async();
+        }
+    }
+
+    // Non-blocking background D3D11 device + HLSL shader warmup (idempotent).
+    void prewarm_async() noexcept {
+        if (initialized_atomic_.load(std::memory_order_acquire) ||
+            permanently_disabled_.load(std::memory_order_relaxed) ||
+            shutting_down_.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard<std::mutex> plk(prewarm_mtx_);
+        if (initialized_atomic_.load(std::memory_order_acquire) ||
+            permanently_disabled_.load(std::memory_order_relaxed) ||
+            shutting_down_.load(std::memory_order_acquire) ||
+            prewarm_running_.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (prewarm_thread_.joinable()) {
+            prewarm_thread_.join();
+        }
+        prewarm_running_.store(true, std::memory_order_release);
+        try {
+            prewarm_thread_ = std::thread([this]() noexcept {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                if (!shutting_down_.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (!initialized_ && !permanently_disabled_.load(std::memory_order_relaxed) &&
+                        !shutting_down_.load(std::memory_order_acquire)) {
+                        init_d3d_locked();
+                    }
+                }
+                prewarm_running_.store(false, std::memory_order_release);
+            });
+        } catch (...) {
+            prewarm_running_.store(false, std::memory_order_release);
+        }
+    }
+
+    // Frees host decoded-layer ring RAM immediately (keeps persistent VRAM tile pool warm!).
+    // Called when PlayStartCmd completes and whenever CspMemPressureMonitor detects pressure.
+    void release_ring_host_ram() noexcept {
+        std::unique_lock<std::mutex> lk(mtx_, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        release_ring_host_ram_locked();
+    }
+
+    // Frees all cached VRAM slots & host ring RAM cleanly (e.g. Stock Mode toggle or reset)
     void reset_caches() noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
         clear_caches_locked();
     }
 
     void shutdown(bool process_terminating) noexcept {
+        shutting_down_.store(true, std::memory_order_release);
+        join_prewarm_thread(process_terminating);
         std::lock_guard<std::mutex> lk(mtx_);
         clear_caches_locked();
         if (!process_terminating) {
@@ -683,19 +750,33 @@ public:
         } else {
             epoch_table.active.store(false, std::memory_order_relaxed);
             initialized_ = false;
+            initialized_atomic_.store(false, std::memory_order_release);
         }
+        shutting_down_.store(false, std::memory_order_release);
     }
 
     bool is_ready_or_uninitialized() const noexcept {
         return !permanently_disabled_.load(std::memory_order_relaxed);
     }
 
+    bool is_initialized() const noexcept {
+        return initialized_atomic_.load(std::memory_order_acquire);
+    }
+
+    bool is_session_thrash_bypassed() const noexcept {
+        return session_thrash_bypass_.load(std::memory_order_acquire);
+    }
+
     const char* adapter_name() const noexcept {
         return adapter_name_;
     }
 
-    bool try_resample_rect(const GpuBicubicResampleRequest& req, bool track) noexcept {
+    bool try_resample_rect(const GpuBicubicResampleRequest& req, bool track, bool allow_sync_init = true) noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
+        if (session_thrash_bypass_.load(std::memory_order_acquire)) {
+            if (track) bypass_thrash.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         // GPU packs B,G,R,A into 32-bit R32_UINT -> supports 0-ch (alpha), 1..3-ch color.
         // 4-ch color + separate alpha (5 B/px CMYK+A) falls back cleanly to CPU Engine 81b.
         if (req.eff_num_ch < 0 || req.eff_num_ch > 3) return false;
@@ -710,15 +791,41 @@ public:
             return false;
         }
 
+        // Whole-layer eligibility gate: zoomed-in canvases (> 1 Mpx -> 1024x512 macro-tiles)
+        // and unaligned single-tile slices thrash the prefetch ring with 8x overdraw and serialize
+        // 6 ParallelFor threads onto 1 mutex (measured 2.1x-8.9x slower than 6T AVX2 Engine 81b).
+        // Route those lock-free to CPU AVX2 BEFORE acquiring mtx_!
+        if (render_rc.x0 != req.layer_rc.x0 || render_rc.y0 != req.layer_rc.y0 ||
+            render_rc.x1 != req.layer_rc.x1 || render_rc.y1 != req.layer_rc.y1) {
+            if (track) bypass_macro_tile.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+
         // Skip GPU for tiny single-call rects that aren't part of a multi-tile layer (CPU AVX2 is < 25 us!)
         if (render_rc.area() < 16384 && render_rc.area() == req.clip_rc.area()) {
             return false;
         }
 
+        // Live non-blocking init guard: never stall render threads ~500 ms for first-ever D3D11
+        // device + HLSL compile; warm up asynchronously on a low-priority thread while AVX2 runs!
+        if (!allow_sync_init && !initialized_atomic_.load(std::memory_order_acquire)) {
+            prewarm_async();
+            if (track) bypass_warming.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+
         std::lock_guard<std::mutex> lk(mtx_);
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
+        if (session_thrash_bypass_.load(std::memory_order_relaxed)) {
+            if (track) bypass_thrash.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
 
         if (!initialized_) {
+            if (!allow_sync_init) {
+                if (track) bypass_warming.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
             if (!init_d3d_locked()) {
                 if (track) fallbacks.fetch_add(1, std::memory_order_relaxed);
                 return false;
@@ -729,11 +836,12 @@ public:
         const LayerKey lkey    = make_layer_key(req, render_rc, fmt_sig);
 
         // ====================================================================
-        // STEP 1: Check 32-slot Decoded Layer Prefetch Ring (~10 us, 0 GPU sync!)
+        // STEP 1: Check 64-slot Decoded Layer Prefetch Ring (~10 us, 0 GPU sync!)
         // ====================================================================
         if (req.fn_peek) {
             if (DecodedLayerSlot* hit = find_valid_ring_hit_locked(lkey, req)) {
                 touch_ring_locked(hit);
+                ++sess_ring_hits_;
                 req.fn_write_dst(req.cb_ctx, hit->pixels.data(), hit->rect.x0, hit->rect.y0,
                                  hit->rect.width(), hit->rect.height());
                 if (track) {
@@ -810,7 +918,7 @@ public:
         int32_t   n_pinned = 0;
         int32_t   upload_list[kMaxGridTiles];
         int32_t   n_uploads = 0;
-        uint64_t  local_hits = 0, local_uploads = 0;
+        uint64_t  local_hits = 0, local_uploads = 0, local_evictions = 0;
 
         // Collect ring validation metadata in scratch vector (never evict a ring slot unless we store into it!)
         const bool store_in_ring = (render_rc.area() > req.clip_rc.area()) && (req.fn_peek != nullptr);
@@ -837,7 +945,9 @@ public:
 
                 // Acquire or reuse persistent VRAM slot (protecting slots already selected in this call!)
                 bool need_up = false;
-                const int32_t slot = acquire_vram_slot_locked(te, raw, tb_ptr, tb_meta, ep, fmt_sig, current_dispatch_seq_, need_up);
+                bool did_evict = false;
+                const int32_t slot = acquire_vram_slot_locked(te, raw, tb_ptr, tb_meta, ep, fmt_sig, current_dispatch_seq_, need_up, did_evict);
+                if (did_evict) ++local_evictions;
                 if (slot < 0) {
                     // Should not happen since n_grid <= pool_slots_ / 2; cleanly unpin and fall back!
                     for (int32_t k = n_pinned - 1; k >= 0; --k) req.fn_unpin(req.cb_ctx, pinned[k].te);
@@ -1012,6 +1122,27 @@ public:
             ctx_->Unmap(buf_stage_, 0u);
         }
 
+        ++sess_dispatches_;
+        sess_vram_hits_      += local_hits;
+        sess_vram_uploads_   += local_uploads;
+        sess_vram_evictions_ += local_evictions;
+
+        // Self-protecting thrash circuit breaker:
+        //  1) VRAM working set exceeds pool_slots_ (e.g. >14 full-4K layers = >2048 tiles -> 10x slower than AVX2)
+        //  2) Active layer count exceeds kRingSlots (64 -> <1 ring hit per dispatch -> 7-9x slower than AVX2)
+        // Immediately trip lock-free bypass to 6T AVX2 Engine 81b and release host ring RAM!
+        const bool vram_thrash =
+            (pool_slots_ > 0) &&
+            (sess_vram_evictions_ >= static_cast<uint64_t>(pool_slots_ / 2)) &&
+            (sess_vram_hits_ * 2ULL < sess_vram_uploads_);
+        const bool ring_thrash =
+            (sess_dispatches_ >= 96ULL) &&
+            (sess_ring_hits_ < sess_dispatches_);
+        if (vram_thrash || ring_thrash) {
+            session_thrash_bypass_.store(true, std::memory_order_release);
+            release_ring_host_ram_locked();
+        }
+
         if (track) {
             calls_handled.fetch_add(1, std::memory_order_relaxed);
             gpu_dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -1026,7 +1157,7 @@ private:
     static constexpr int32_t  kMaxGridTiles     = 512;
     static constexpr int32_t  kUploadBatchTiles = 16;
     static constexpr int32_t  kMaxOutPx         = 1048576; // 1024x1024 = 4 MB staging
-    static constexpr int32_t  kRingSlots        = 32;
+    static constexpr int32_t  kRingSlots        = 64;
 
     using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
     using PFN_D3DCompileFn       = HRESULT(WINAPI*)(
@@ -1187,8 +1318,10 @@ private:
         uint64_t       epoch,
         uint64_t       fmt_sig,
         uint64_t       dispatch_seq,
-        bool&          out_need_upload
+        bool&          out_need_upload,
+        bool&          out_evicted
     ) noexcept {
+        out_evicted = false;
         auto it = te_to_slot_.find(te);
         if (it != te_to_slot_.end()) {
             const int32_t idx = it->second;
@@ -1227,6 +1360,7 @@ private:
             if (slots_[idx].occupied && slots_[idx].te) {
                 te_to_slot_.erase(slots_[idx].te);
                 tile_vram_evictions.fetch_add(1, std::memory_order_relaxed);
+                out_evicted = true;
             }
         }
 
@@ -1246,6 +1380,26 @@ private:
         return idx;
     }
 
+    void reset_session_counters_locked() noexcept {
+        sess_dispatches_     = 0;
+        sess_ring_hits_      = 0;
+        sess_vram_hits_      = 0;
+        sess_vram_uploads_   = 0;
+        sess_vram_evictions_ = 0;
+    }
+
+    void release_ring_host_ram_locked() noexcept {
+        for (int32_t i = 0; i < kRingSlots; ++i) {
+            ring_[i].valid = false;
+            ring_[i].pixels.clear();
+            ring_[i].pixels.shrink_to_fit();
+            ring_[i].used_tiles.clear();
+            ring_[i].used_tiles.shrink_to_fit();
+        }
+        tmp_used_tiles_.clear();
+        tmp_used_tiles_.shrink_to_fit();
+    }
+
     void clear_caches_locked() noexcept {
         te_to_slot_.clear();
         for (auto& s : slots_) s = VramTileSlot{};
@@ -1253,12 +1407,19 @@ private:
         free_slot_cursor_ = 0;
         active_pool_used.store(0u, std::memory_order_relaxed);
         epoch_table.active.store(false, std::memory_order_release);
-        for (int32_t i = 0; i < kRingSlots; ++i) {
-            ring_[i].valid = false;
-            ring_[i].pixels.clear();
-            ring_[i].pixels.shrink_to_fit();
-            ring_[i].used_tiles.clear();
-            ring_[i].used_tiles.shrink_to_fit();
+        session_thrash_bypass_.store(false, std::memory_order_release);
+        reset_session_counters_locked();
+        release_ring_host_ram_locked();
+    }
+
+    void join_prewarm_thread(bool process_terminating) noexcept {
+        std::lock_guard<std::mutex> plk(prewarm_mtx_);
+        if (prewarm_thread_.joinable()) {
+            if (process_terminating) {
+                prewarm_thread_.detach();
+            } else {
+                prewarm_thread_.join();
+            }
         }
     }
 
@@ -1512,6 +1673,7 @@ private:
         active_pool_slots.store(static_cast<uint32_t>(pool_slots_), std::memory_order_relaxed);
         active_pool_used.store(0u, std::memory_order_relaxed);
         initialized_ = true;
+        initialized_atomic_.store(true, std::memory_order_release);
         return true;
     }
 
@@ -1537,6 +1699,7 @@ private:
         active_pool_slots.store(0u, std::memory_order_relaxed);
         active_pool_used.store(0u, std::memory_order_relaxed);
         initialized_ = false;
+        initialized_atomic_.store(false, std::memory_order_release);
         if (unload_dlls) {
             if (h_d3dcompiler_) { FreeLibrary(h_d3dcompiler_); h_d3dcompiler_ = nullptr; }
             if (h_dxgi_)        { FreeLibrary(h_dxgi_);        h_dxgi_        = nullptr; }
@@ -1545,8 +1708,19 @@ private:
     }
 
     std::mutex                           mtx_;
+    std::mutex                           prewarm_mtx_;
+    std::thread                          prewarm_thread_;
+    std::atomic<bool>                    prewarm_running_{false};
+    std::atomic<bool>                    shutting_down_{false};
+    std::atomic<bool>                    initialized_atomic_{false};
+    std::atomic<bool>                    session_thrash_bypass_{false};
     std::atomic<bool>                    permanently_disabled_{false};
     bool                                 initialized_         = false;
+    uint64_t                             sess_dispatches_     = 0;
+    uint64_t                             sess_ring_hits_      = 0;
+    uint64_t                             sess_vram_hits_      = 0;
+    uint64_t                             sess_vram_uploads_   = 0;
+    uint64_t                             sess_vram_evictions_ = 0;
     int32_t                              cfg_adapter_idx_     = -1;
     int32_t                              cfg_vram_mb_         = 512; // 2048 slices max in 1 D3D11 Texture2DArray = 512 MB!
     int32_t                              pool_slots_          = 0;
