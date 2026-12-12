@@ -3,6 +3,7 @@
 #include "csp_symbol_table.hpp"
 
 #include "config_and_stats.hpp"
+#include "gpu_bicubic_resample.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -3521,15 +3522,16 @@ public:
     }
 
     int32_t resample_rect(
-        ResampleRectFn   orig,
-        FastCanvasPool*  pool,
-        void*            self,
-        const double*    dst_bounds_d,
-        int32_t*         dst_clip_rect,
-        int32_t          mode,
-        int32_t          flip_x,
-        int32_t          flip_y,
-        bool             track
+        ResampleRectFn           orig,
+        FastCanvasPool*          pool,
+        void*                    self,
+        const double*            dst_bounds_d,
+        int32_t*                 dst_clip_rect,
+        int32_t                  mode,
+        int32_t                  flip_x,
+        int32_t                  flip_y,
+        bool                     track,
+        GpuBicubicResampleEngine* gpu = nullptr
     ) noexcept {
         auto note_fb = [&](uint32_t bit) noexcept {
             if (track) {
@@ -3688,6 +3690,178 @@ public:
         const uint8_t def_a      = static_cast<uint8_t>(*reinterpret_cast<const int32_t*>(sb + 0x298) & 0xFF);
         const int32_t sx1_m1     = sx1 - 1;
         const int32_t sy1_m1     = sy1 - 1;
+
+        // Engine 81c (Experimental): Try persistent-VRAM D3D11 compute offload + whole-layer prefetch ring!
+        // Falls straight through to 14-thread AVX2 Engine 81b on unsupported format, small rect, or error.
+        if (gpu && gpu->is_ready_or_uninitialized() && eff_num_ch <= 3 && ix_c0 >= 0 && iy_c0 >= 0) {
+            const int32_t dst_off_w = *reinterpret_cast<const int32_t*>(dst_off + 0x60);
+            const int32_t dst_off_h = *reinterpret_cast<const int32_t*>(dst_off + 0x64);
+            if (dst_off_w > 0 && dst_off_h > 0) {
+                const int32_t lx0 = std::max<int32_t>(0, x0_fl);
+                const int32_t ly0 = std::max<int32_t>(0, y0_fl);
+                const int32_t lx1 = std::min<int32_t>(dst_off_w, ceil_eps(dst_bounds_d[2]));
+                const int32_t ly1 = std::min<int32_t>(dst_off_h, ceil_eps(dst_bounds_d[3]));
+
+                struct GpuCbCtx {
+                    ResampleRectTurbo* self_eng;
+                    uint8_t*           te_beg;
+                    int32_t            tiles_x;
+                    uint8_t*           dst_lock;
+                    int32_t*           dst_clip_rect;
+                    int32_t            dst_rbpp;
+                    int32_t            dst_rstr;
+                    int32_t            dst_astr;
+                    int32_t            eff_num_ch;
+                    bool               clip_en;
+                    int32_t            sx0, sy0, sx1_m1, sy1_m1;
+                    int32_t            vs_x0, vs_y0, vs_x1, vs_y1;
+                    double             scale_x, scale_y, off_x, off_y;
+                    uint64_t           total_px;
+                } cb_ctx{
+                    this, te_beg, tiles_x, dst_lock, dst_clip_rect,
+                    dst_rbpp, dst_rstr, dst_astr, eff_num_ch,
+                    clip_en, sx0, sy0, sx1_m1, sy1_m1,
+                    vs_x0, vs_y0, vs_x1, vs_y1,
+                    scale_x, scale_y, off_x, off_y, 0ULL
+                };
+
+                auto read_te_meta = [](const uint8_t* te, uintptr_t& tb, uintptr_t& meta) noexcept {
+                    tb = *reinterpret_cast<const uintptr_t*>(te + 0x38);
+                    const uintptr_t ctrl = *reinterpret_cast<const uintptr_t*>(te + 0x40);
+                    const uint32_t flg   = *reinterpret_cast<const uint32_t*>(te + 0x08);
+                    const uint32_t uni   = *reinterpret_cast<const uint32_t*>(te + 0x14);
+                    meta = ctrl ^ (static_cast<uintptr_t>(flg) << 32) ^ static_cast<uintptr_t>(uni);
+                };
+
+                GpuBicubicResampleRequest greq{};
+                greq.src_off      = src_off;
+                greq.src_off_w    = src_off_w;
+                greq.src_off_h    = src_off_h;
+                greq.tiles_x      = tiles_x;
+                greq.tiles_y      = tiles_y;
+                greq.te_beg       = te_beg;
+                greq.dst_off_w    = dst_off_w;
+                greq.dst_off_h    = dst_off_h;
+                std::memcpy(greq.src_clip, src_clip, sizeof(greq.src_clip));
+                std::memcpy(greq.dst_bounds_d, dst_bounds_d, sizeof(greq.dst_bounds_d));
+                greq.clip_rc      = GpuRect{ ix_c0, iy_c0, ix_c1, iy_c1 };
+                greq.layer_rc     = GpuRect{ lx0, ly0, lx1, ly1 };
+                greq.scale_x      = scale_x;
+                greq.scale_y      = scale_y;
+                greq.off_x        = off_x;
+                greq.off_y        = off_y;
+                greq.lock_x0      = lock_x0;
+                greq.lock_y0      = lock_y0;
+                greq.lock_x1      = lock_x1;
+                greq.lock_y1      = lock_y1;
+                greq.vs_x0        = vs_x0;
+                greq.vs_y0        = vs_y0;
+                greq.vs_x1        = vs_x1;
+                greq.vs_y1        = vs_y1;
+                greq.src_astr     = src_astr;
+                greq.src_rstr     = src_rstr;
+                greq.src_rgb_off  = src_rgboff;
+                greq.src_rbpp     = src_rbpp;
+                greq.dst_rbpp     = dst_rbpp;
+                greq.eff_num_ch   = eff_num_ch;
+                greq.def_a        = def_a;
+                greq.clip_en      = clip_en;
+                greq.flip_x       = flip_x;
+                greq.flip_y       = flip_y;
+                greq.cb_ctx       = &cb_ctx;
+                greq.fn_pin = [](void* p, int32_t tx, int32_t ty, const void** out_te, uintptr_t* out_tb, uintptr_t* out_meta) noexcept -> const uint8_t* {
+                    auto* c = reinterpret_cast<GpuCbCtx*>(p);
+                    uint8_t* te = c->te_beg + static_cast<size_t>(ty * c->tiles_x + tx) * 0x48u;
+                    const uint8_t* raw = c->self_eng->fn_te_lock_read_(te);
+                    *out_te = te;
+                    *out_tb = *reinterpret_cast<const uintptr_t*>(te + 0x38);
+                    const uintptr_t ctrl = *reinterpret_cast<const uintptr_t*>(te + 0x40);
+                    const uint32_t flg   = *reinterpret_cast<const uint32_t*>(te + 0x08);
+                    const uint32_t uni   = *reinterpret_cast<const uint32_t*>(te + 0x14);
+                    *out_meta = ctrl ^ (static_cast<uintptr_t>(flg) << 32) ^ static_cast<uintptr_t>(uni);
+                    return raw;
+                };
+                greq.fn_unpin = [](void* p, const void* te) noexcept {
+                    auto* c = reinterpret_cast<GpuCbCtx*>(p);
+                    c->self_eng->fn_te_unlock_read_(const_cast<void*>(te));
+                };
+                greq.fn_peek = [](void* p, int32_t tx, int32_t ty, const void** out_te, uintptr_t* out_tb, uintptr_t* out_meta) noexcept {
+                    auto* c = reinterpret_cast<GpuCbCtx*>(p);
+                    const uint8_t* te = c->te_beg + static_cast<size_t>(ty * c->tiles_x + tx) * 0x48u;
+                    *out_te = te;
+                    *out_tb = *reinterpret_cast<const uintptr_t*>(te + 0x38);
+                    const uintptr_t ctrl = *reinterpret_cast<const uintptr_t*>(te + 0x40);
+                    const uint32_t flg   = *reinterpret_cast<const uint32_t*>(te + 0x08);
+                    const uint32_t uni   = *reinterpret_cast<const uint32_t*>(te + 0x14);
+                    *out_meta = ctrl ^ (static_cast<uintptr_t>(flg) << 32) ^ static_cast<uintptr_t>(uni);
+                };
+                greq.fn_write_dst = [](void* p, const uint32_t* bgra_buf, int32_t buf_x0, int32_t buf_y0, int32_t buf_w, int32_t /*buf_h*/) noexcept {
+                    auto* c = reinterpret_cast<GpuCbCtx*>(p);
+                    constexpr double kS32 = 4294967296.0;
+                    const int64_t step_x = static_cast<int64_t>(c->scale_x * kS32);
+                    const int64_t step_y = static_cast<int64_t>(c->scale_y * kS32);
+                    alignas(16) uint8_t iter_buf[128]{};
+                    c->self_eng->fn_iter_ctor_(iter_buf, c->dst_lock, c->dst_clip_rect, 1);
+                    int32_t tr[4]{};
+                    while (c->self_eng->fn_iter_next_(iter_buf, tr) != 0) {
+                        c->self_eng->fn_lock_seek_(c->dst_lock, tr[0], tr[1]);
+                        auto* dst_alpha = *reinterpret_cast<uint8_t* const*>(c->dst_lock + 0x58);
+                        auto* dst_rgb   = c->eff_num_ch > 0 ? *reinterpret_cast<uint8_t* const*>(c->dst_lock + 0x60) : nullptr;
+                        if (!dst_alpha) continue;
+                        const int32_t tw = tr[2] - tr[0];
+                        const int32_t th = tr[3] - tr[1];
+                        if (tw <= 0 || th <= 0) continue;
+
+                        // Compute exact active [x_beg..x_end) matching CPU Engine 81b so out-of-vs pixels stay untouched!
+                        int64_t cx_fp = static_cast<int64_t>((static_cast<double>(tr[0]) * c->scale_x + c->off_x) * kS32);
+                        int32_t x_beg = tw, x_end = 0;
+                        for (int32_t dx = 0; dx < tw; ++dx, cx_fp += step_x) {
+                            int32_t ix = static_cast<int32_t>(cx_fp >> 32);
+                            if (c->clip_en) {
+                                if (ix < c->sx0)     ix = c->sx0;
+                                if (ix >= c->sx1_m1) ix = c->sx1_m1;
+                            }
+                            if (ix >= c->vs_x0 && ix < c->vs_x1) {
+                                if (dx < x_beg) x_beg = dx;
+                                if (dx + 1 > x_end) x_end = dx + 1;
+                            }
+                        }
+                        if (x_beg >= x_end) {
+                            c->total_px += static_cast<uint64_t>(tw) * static_cast<uint64_t>(th);
+                            continue;
+                        }
+                        const int32_t active_w = x_end - x_beg;
+                        const int32_t src_x_off = (tr[0] - buf_x0) + x_beg;
+                        int64_t cy_fp = static_cast<int64_t>((static_cast<double>(tr[1]) * c->scale_y + c->off_y) * kS32);
+                        for (int32_t dy = 0; dy < th; ++dy, cy_fp += step_y) {
+                            int32_t iy = static_cast<int32_t>(cy_fp >> 32);
+                            if (c->clip_en) {
+                                if (iy < c->sy0)     iy = c->sy0;
+                                if (iy >= c->sy1_m1) iy = c->sy1_m1;
+                            }
+                            if (iy < c->vs_y0 || iy >= c->vs_y1) continue;
+                            const uint32_t* src_row = bgra_buf + static_cast<size_t>((tr[1] - buf_y0) + dy) * static_cast<size_t>(buf_w) + static_cast<size_t>(src_x_off);
+                            uint8_t* da_row = dst_alpha + static_cast<size_t>(dy) * static_cast<size_t>(c->dst_astr) + static_cast<size_t>(x_beg);
+                            uint8_t* dr_row = dst_rgb ? (dst_rgb + static_cast<size_t>(dy) * static_cast<size_t>(c->dst_rstr) + static_cast<size_t>(x_beg) * static_cast<size_t>(c->dst_rbpp)) : nullptr;
+                            gpu_bicubic_unpack_bgra32_row(src_row, active_w, da_row, dr_row, c->dst_rbpp, c->eff_num_ch);
+                        }
+                        c->total_px += static_cast<uint64_t>(tw) * static_cast<uint64_t>(th);
+                    }
+                };
+                (void)read_te_meta;
+
+                if (gpu->try_resample_rect(greq, track)) {
+                    if (track) {
+                        calls.fetch_add(1, std::memory_order_relaxed);
+                        pixels.fetch_add(cb_ctx.total_px, std::memory_order_relaxed);
+                        const int32_t dw = ix_c1 - ix_c0;
+                        const int32_t dh = iy_c1 - iy_c0;
+                        last_dst_wh.store((static_cast<uint32_t>(dw & 0xFFFF) << 16) | static_cast<uint32_t>(dh & 0xFFFF), std::memory_order_relaxed);
+                    }
+                    return 1;
+                }
+            }
+        }
 
         // Compute tight source tile grid covering the entire dst_clip_rect
         constexpr double kScale32 = 4294967296.0;

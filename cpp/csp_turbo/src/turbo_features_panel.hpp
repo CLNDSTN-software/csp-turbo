@@ -1573,6 +1573,8 @@ private:
         kWDdSmartLeakMaxGap,
         // v1.0.1 Experimental (Performance): Bit-exact AVX2 Bicubic Resampler (appended strictly at end — zero ABI impact)
         kWChkExpBicubicAvx2,
+        // v1.0.1 Experimental (Performance): Persistent-VRAM GPU Compute Offload for ResampleRect
+        kWChkExpGpuBicubic,
     };
 
     enum EditId : int {
@@ -2444,10 +2446,11 @@ private:
                 const int on = (get_checkbox_value(kWChkCompCache) ? 1 : 0) +
                                (get_checkbox_value(kWChkFastBlendMerged) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpBicubicAvx2) ? 1 : 0) +
+                               (get_checkbox_value(kWChkExpGpuBicubic) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpBrushColorSuite) ? 1 : 0) +
                                (get_checkbox_value(kWChkFast3DMerged) ? 1 : 0) +
                                (get_checkbox_value(kWChkSlabPool) ? 1 : 0);
-                if (begin_section(kWSecPerfPaint, L"Painting and layers", false, kWNone, on, 6, g0)) {
+                if (begin_section(kWSecPerfPaint, L"Painting and layers", false, kWNone, on, 7, g0)) {
                     add_chk_num(kWChkCompCache, L"Frame and tile cache", kEdtCompCacheMb, 54, L"MB", 24);
                     add_help(L"Keeps finished frames in memory so playback and scrubbing skip redrawing. Lower the limit if memory is tight.", ix, y, iw, 22, 6);
 
@@ -2456,6 +2459,9 @@ private:
 
                     add_chk(kWChkExpBicubicAvx2, L"Fast keyframe transforms", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"AVX2 bit-exact bicubic resampling for animated keyframes and layer transforms. Turn off if transformed edges look wrong.", ix, y, iw, 22, 6);
+
+                    add_chk(kWChkExpGpuBicubic, L"GPU keyframe transforms", ix, y, iw, true /* experimental */); y += 20;
+                    add_help(L"Caches layer tiles in VRAM and runs bit-exact D3D11 compute resampling for keyframed animation. Turn off if GPU memory is tight.", ix, y, iw, 22, 6);
 
                     add_chk(kWChkExpBrushColorSuite, L"Fast brush strokes", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"Turn off if pen pressure, zoomed-out previews or color-managed previews look off.", ix, y, iw, 22, 6);
@@ -2687,6 +2693,7 @@ private:
             case kWChkExpViewportD3D11Flip:        return live_ext().exp_viewport_d3d11_flip;
             case kWChkExpGuideLayerCache:          return live_ext().exp_guide_layer_cache;
             case kWChkExpBicubicAvx2:              return live_ext().exp_bicubic_resample_avx2;
+            case kWChkExpGpuBicubic:               return live_ext().exp_gpu_bicubic_resample;
             case kWChkExpViewportSuite: {
                 const auto& e = live_ext();
                 return e.exp_viewport_bilinear_scanline || e.exp_viewport_120fps_pacer ||
@@ -2845,6 +2852,7 @@ private:
             case kWChkExpViewportD3D11Flip:        if (auto* e = live_ext_mut()) e->exp_viewport_d3d11_flip = !e->exp_viewport_d3d11_flip; break;
             case kWChkExpGuideLayerCache:          if (auto* e = live_ext_mut()) e->exp_guide_layer_cache = !e->exp_guide_layer_cache; break;
             case kWChkExpBicubicAvx2:              if (auto* e = live_ext_mut()) e->exp_bicubic_resample_avx2 = !e->exp_bicubic_resample_avx2; break;
+            case kWChkExpGpuBicubic:               if (auto* e = live_ext_mut()) e->exp_gpu_bicubic_resample = !e->exp_gpu_bicubic_resample; break;
             case kWChkExpViewportSuite: {
                 if (auto* e = live_ext_mut()) {
                     const bool nv = !get_checkbox_value(kWChkExpViewportSuite);

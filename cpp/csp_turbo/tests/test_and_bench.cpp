@@ -12940,7 +12940,6 @@ static int run_brush_size_lock_tests() {
         DeleteFileW(tmp_ini.c_str());
     }
 
-
     if (fails == 0) {
         std::printf("  [PASS] Per-Tool Brush Size Lock tests (store/INI/hooks/byval/drag)   (ALL PASSED)\n");
     }
@@ -14480,6 +14479,331 @@ static int run_bicubic_resample_bit_exact_tests() {
     return fails;
 }
 
+static int run_gpu_bicubic_resample_tests() {
+    std::printf("\n[Engine 81c] Persistent-VRAM D3D11 GPU Bicubic Resample Tests\n");
+    int fails = 0;
+
+    // 1. Pure geometry planner tests
+    {
+        const GpuRect r_whole = plan_gpu_bicubic_render_rect(GpuRect{0, 0, 256, 256}, GpuRect{0, 0, 960, 540});
+        if (r_whole.x0 != 0 || r_whole.y0 != 0 || r_whole.x1 != 960 || r_whole.y1 != 540) {
+            std::printf("  [FAIL] planner 960x540 whole-layer prefetch\n");
+            ++fails;
+        }
+        const GpuRect r_macro = plan_gpu_bicubic_render_rect(GpuRect{1024, 512, 1280, 768}, GpuRect{0, 0, 3840, 2160});
+        if (r_macro.x0 != 1024 || r_macro.y0 != 512 || r_macro.x1 != 2048 || r_macro.y1 != 1024) {
+            std::printf("  [FAIL] planner 4K macro-tile prefetch got [%d,%d,%d,%d]\n",
+                        r_macro.x0, r_macro.y0, r_macro.x1, r_macro.y1);
+            ++fails;
+        }
+        const GpuRect r_unaligned = plan_gpu_bicubic_render_rect(GpuRect{37, 19, 256, 256}, GpuRect{0, 0, 960, 540});
+        if (r_unaligned.x0 != 37 || r_unaligned.y0 != 19 || r_unaligned.x1 != 256 || r_unaligned.y1 != 256) {
+            std::printf("  [FAIL] planner unaligned single-tile fallback\n");
+            ++fails;
+        }
+        std::printf("  [PASS] plan_gpu_bicubic_render_rect (whole-layer / 4K macro-tile / unaligned)\n");
+    }
+
+    // Pick a secondary non-display hardware GPU when available (keeps primary display GPU untouched in unit tests)
+    int32_t test_adapter = -1;
+    if (HMODULE h_dxgi = LoadLibraryW(L"dxgi.dll")) {
+        using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+        auto fn_fac = reinterpret_cast<PFN_CreateDXGIFactory1>(GetProcAddress(h_dxgi, "CreateDXGIFactory1"));
+        IDXGIFactory1* fac = nullptr;
+        if (fn_fac && SUCCEEDED(fn_fac(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fac))) && fac) {
+            int32_t first_hw = -1, preferred_compute = -1;
+            for (UINT i = 0; ; ++i) {
+                IDXGIAdapter1* a = nullptr;
+                if (FAILED(fac->EnumAdapters1(i, &a)) || !a) break;
+                DXGI_ADAPTER_DESC1 desc{};
+                a->GetDesc1(&desc);
+                const bool is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u;
+                if (!is_sw) {
+                    if (first_hw < 0) first_hw = static_cast<int32_t>(i);
+                    // Prefer discrete secondary compute card with >= 4 GB VRAM over primary display adapter 0
+                    if (i > 0u && preferred_compute < 0 &&
+                        desc.DedicatedVideoMemory >= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+                        preferred_compute = static_cast<int32_t>(i);
+                    }
+                }
+                a->Release();
+            }
+            fac->Release();
+            test_adapter = (preferred_compute >= 0) ? preferred_compute : first_hw;
+        }
+        FreeLibrary(h_dxgi);
+    }
+
+    GpuBicubicResampleEngine gpu;
+    gpu.configure(test_adapter, 64); // 64 MB = 256 tiles (compact for fast unit tests)
+
+    auto run_gpu_vs_cpu_case = [&](
+        const char* name,
+        int32_t tiles_x, int32_t tiles_y,
+        int32_t src_rbpp, int32_t dst_rbpp, int32_t eff_num_ch,
+        double dx0, double dy0, double dx1, double dy1,
+        int32_t dst_off_w, int32_t dst_off_h,
+        bool clip_en, int32_t flip_x, int32_t flip_y, uint8_t def_a,
+        bool test_invalidation
+    ) -> int {
+        const int32_t src_w = tiles_x * 256;
+        const int32_t src_h = tiles_y * 256;
+        const int32_t src_astr = 256;
+        const int32_t src_rstr = (eff_num_ch > 0) ? (256 * src_rbpp) : 0;
+        const int32_t src_rgb_off = 256 * 256;
+        const size_t  tile_bytes = static_cast<size_t>(src_rgb_off) + static_cast<size_t>(256) * static_cast<size_t>(src_rstr);
+
+        std::vector<std::vector<uint8_t>> tiles(static_cast<size_t>(tiles_x * tiles_y));
+        std::vector<const uint8_t*> raw_ptrs(static_cast<size_t>(tiles_x * tiles_y), nullptr);
+        std::vector<uintptr_t> tb_ptrs(static_cast<size_t>(tiles_x * tiles_y), 0);
+        uint32_t rng = 0x51A7F00Du ^ static_cast<uint32_t>(src_rbpp * 97 + eff_num_ch * 13 + flip_x * 7);
+        auto xrnd = [&]() noexcept { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+
+        for (int32_t ty = 0; ty < tiles_y; ++ty) {
+            for (int32_t tx = 0; tx < tiles_x; ++tx) {
+                const size_t idx = static_cast<size_t>(ty * tiles_x + tx);
+                if (tx == 1 && ty == 0) continue; // sparse null tile!
+                tiles[idx].resize(tile_bytes);
+                for (int32_t y = 0; y < 256; ++y) {
+                    for (int32_t x = 0; x < 256; ++x) {
+                        const uint32_t r = xrnd();
+                        const uint8_t a = ((r & 7u) == 0u) ? 0u : (((r & 7u) <= 3u) ? 255u : static_cast<uint8_t>(r >> 24));
+                        tiles[idx][static_cast<size_t>(y) * 256u + static_cast<size_t>(x)] = a;
+                        if (eff_num_ch > 0) {
+                            uint8_t* p = tiles[idx].data() + src_rgb_off + static_cast<size_t>(y) * static_cast<size_t>(src_rstr) + static_cast<size_t>(x * src_rbpp);
+                            for (int32_t c = 0; c < src_rbpp; ++c) p[c] = static_cast<uint8_t>((r >> ((c & 3) * 8)) ^ (x + y));
+                        }
+                    }
+                }
+                raw_ptrs[idx] = tiles[idx].data();
+                tb_ptrs[idx]  = reinterpret_cast<uintptr_t>(tiles[idx].data());
+            }
+        }
+
+        const double dst_w_d = dx1 - dx0;
+        const double dst_h_d = dy1 - dy0;
+        double scale_x = static_cast<double>(src_w) / dst_w_d; if (flip_x) scale_x = -scale_x;
+        double scale_y = static_cast<double>(src_h) / dst_h_d; if (flip_y) scale_y = -scale_y;
+        const double off_x = (static_cast<double>(flip_x ? src_w : 0) - 0.5) - ((dx0 - 0.5) * scale_x);
+        const double off_y = (static_cast<double>(flip_y ? src_h : 0) - 0.5) - ((dy0 - 0.5) * scale_y);
+
+        auto floor_eps = [](double v) noexcept -> int32_t {
+            return (v < 0.0) ? static_cast<int32_t>(v - 0.99999999) : static_cast<int32_t>(v + 1e-8);
+        };
+        auto ceil_eps = [](double v) noexcept -> int32_t {
+            return static_cast<int32_t>(std::ceil(v - 1e-8));
+        };
+        const GpuRect layer_rc{
+            std::max<int32_t>(0, floor_eps(dx0)),
+            std::max<int32_t>(0, floor_eps(dy0)),
+            std::min<int32_t>(dst_off_w, ceil_eps(dx1)),
+            std::min<int32_t>(dst_off_h, ceil_eps(dy1))
+        };
+        int32_t vs_x0 = 0, vs_y0 = 0, vs_x1 = src_w, vs_y1 = src_h;
+        if (!clip_en) { vs_x0 -= 2; vs_y0 -= 2; vs_x1 += 1; vs_y1 += 1; }
+
+        auto eval_all_tiles = [&](std::vector<uint8_t>& out_a, std::vector<uint8_t>& out_r, bool use_gpu) -> bool {
+            const int32_t d_astr = dst_off_w;
+            const int32_t d_rstr = (eff_num_ch > 0) ? (dst_off_w * dst_rbpp) : 0;
+            out_a.assign(static_cast<size_t>(dst_off_h) * static_cast<size_t>(d_astr), 0x5Au);
+            out_r.assign(static_cast<size_t>(dst_off_h) * static_cast<size_t>(d_rstr), 0xA5u);
+
+            for (int32_t ty_d = 0; ty_d < dst_off_h; ty_d += 256) {
+                for (int32_t tx_d = 0; tx_d < dst_off_w; tx_d += 256) {
+                    const GpuRect clip_rc{
+                        std::max<int32_t>(tx_d, layer_rc.x0),
+                        std::max<int32_t>(ty_d, layer_rc.y0),
+                        std::min<int32_t>(std::min<int32_t>(tx_d + 256, dst_off_w), layer_rc.x1),
+                        std::min<int32_t>(std::min<int32_t>(ty_d + 256, dst_off_h), layer_rc.y1)
+                    };
+                    if (clip_rc.width() <= 0 || clip_rc.height() <= 0) continue;
+
+                    if (!use_gpu) {
+                        BicubicTileGrid grid{};
+                        grid.raw_tiles = raw_ptrs.data();
+                        grid.tx0 = 0; grid.ty0 = 0; grid.gw = tiles_x; grid.gh = tiles_y;
+                        grid.lock_x0 = 0; grid.lock_y0 = 0; grid.lock_x1 = src_w; grid.lock_y1 = src_h;
+                        grid.src_astr = src_astr; grid.src_rstr = src_rstr;
+                        grid.src_rgb_off = src_rgb_off; grid.src_rbpp = src_rbpp; grid.def_a = def_a;
+
+                        const int32_t tw = clip_rc.width(), th = clip_rc.height();
+                        std::vector<int32_t> c_ix(tw);
+                        std::vector<uint8_t> c_fx(tw), c_in(tw);
+                        constexpr double kS32 = 4294967296.0;
+                        const int64_t step_x = static_cast<int64_t>(scale_x * kS32);
+                        int64_t cx_fp = static_cast<int64_t>((static_cast<double>(clip_rc.x0) * scale_x + off_x) * kS32);
+                        int32_t x_beg = tw, x_end = 0;
+                        for (int32_t dx = 0; dx < tw; ++dx, cx_fp += step_x) {
+                            int32_t ix = static_cast<int32_t>(cx_fp >> 32);
+                            uint8_t fx = static_cast<uint8_t>(cx_fp >> 24);
+                            if (clip_en) {
+                                if (ix < 0) ix = 0, fx = 0;
+                                if (ix >= src_w - 1) ix = src_w - 1, fx = 0;
+                            }
+                            if (ix < vs_x0 || ix >= vs_x1) { c_ix[dx] = INT32_MIN; c_fx[dx] = 0; c_in[dx] = 0; }
+                            else {
+                                c_ix[dx] = ix; c_fx[dx] = fx;
+                                const int32_t lx = ix & 255;
+                                c_in[dx] = ((ix - 1 >= 0) && (ix + 2 < src_w) && (lx >= 1) && (lx <= 253)) ? 1u : 0u;
+                                if (dx < x_beg) x_beg = dx;
+                                if (dx + 1 > x_end) x_end = dx + 1;
+                            }
+                        }
+                        uint8_t* da = out_a.data() + static_cast<size_t>(clip_rc.y0) * d_astr + clip_rc.x0;
+                        uint8_t* dr = (eff_num_ch > 0) ? (out_r.data() + static_cast<size_t>(clip_rc.y0) * d_rstr + clip_rc.x0 * dst_rbpp) : nullptr;
+                        bicubic_resample_grid_strip_u8(
+                            grid, c_ix.data(), c_fx.data(), c_in.data(), x_beg, x_end,
+                            dr, da, d_rstr, d_astr, clip_rc.y0, 0, th,
+                            dst_rbpp, eff_num_ch, clip_en, 0, 0, src_w - 1, src_h - 1,
+                            vs_y0, vs_y1, scale_y, off_y
+                        );
+                    } else {
+                        struct MockCtx {
+                            int32_t tiles_x;
+                            const std::vector<const uint8_t*>* raws;
+                            const std::vector<uintptr_t>* tbs;
+                            GpuRect clip_rc;
+                            std::vector<uint8_t>* out_a;
+                            std::vector<uint8_t>* out_r;
+                            int32_t d_astr, d_rstr, dst_rbpp, eff_num_ch;
+                            bool clip_en;
+                            int32_t src_w, src_h, vs_x0, vs_y0, vs_x1, vs_y1;
+                            double scale_x, scale_y, off_x, off_y;
+                        } mctx{
+                            tiles_x, &raw_ptrs, &tb_ptrs, clip_rc, &out_a, &out_r,
+                            d_astr, d_rstr, dst_rbpp, eff_num_ch,
+                            clip_en, src_w, src_h, vs_x0, vs_y0, vs_x1, vs_y1,
+                            scale_x, scale_y, off_x, off_y
+                        };
+                        GpuBicubicResampleRequest greq{};
+                        greq.src_off = raw_ptrs.data();
+                        greq.src_off_w = src_w; greq.src_off_h = src_h;
+                        greq.tiles_x = tiles_x; greq.tiles_y = tiles_y;
+                        greq.dst_off_w = dst_off_w; greq.dst_off_h = dst_off_h;
+                        greq.src_clip[0] = 0; greq.src_clip[1] = 0; greq.src_clip[2] = src_w; greq.src_clip[3] = src_h;
+                        greq.dst_bounds_d[0] = dx0; greq.dst_bounds_d[1] = dy0; greq.dst_bounds_d[2] = dx1; greq.dst_bounds_d[3] = dy1;
+                        greq.clip_rc = clip_rc; greq.layer_rc = layer_rc;
+                        greq.scale_x = scale_x; greq.scale_y = scale_y; greq.off_x = off_x; greq.off_y = off_y;
+                        greq.lock_x0 = 0; greq.lock_y0 = 0; greq.lock_x1 = src_w; greq.lock_y1 = src_h;
+                        greq.vs_x0 = vs_x0; greq.vs_y0 = vs_y0; greq.vs_x1 = vs_x1; greq.vs_y1 = vs_y1;
+                        greq.src_astr = src_astr; greq.src_rstr = src_rstr; greq.src_rgb_off = src_rgb_off;
+                        greq.src_rbpp = src_rbpp; greq.dst_rbpp = dst_rbpp; greq.eff_num_ch = eff_num_ch;
+                        greq.def_a = def_a; greq.clip_en = clip_en; greq.flip_x = flip_x; greq.flip_y = flip_y;
+                        greq.cb_ctx = &mctx;
+                        greq.fn_pin = [](void* p, int32_t tx, int32_t ty, const void** out_te, uintptr_t* out_tb, uintptr_t* out_meta) noexcept -> const uint8_t* {
+                            auto* c = reinterpret_cast<MockCtx*>(p);
+                            const size_t idx = static_cast<size_t>(ty * c->tiles_x + tx);
+                            *out_te   = &(*c->tbs)[idx];
+                            *out_tb   = (*c->tbs)[idx];
+                            *out_meta = 0u;
+                            return (*c->raws)[idx];
+                        };
+                        greq.fn_unpin = [](void*, const void*) noexcept {};
+                        greq.fn_peek  = [](void* p, int32_t tx, int32_t ty, const void** out_te, uintptr_t* out_tb, uintptr_t* out_meta) noexcept {
+                            auto* c = reinterpret_cast<MockCtx*>(p);
+                            const size_t idx = static_cast<size_t>(ty * c->tiles_x + tx);
+                            *out_te   = &(*c->tbs)[idx];
+                            *out_tb   = (*c->tbs)[idx];
+                            *out_meta = 0u;
+                        };
+                        greq.fn_write_dst = [](void* p, const uint32_t* bgra, int32_t bx0, int32_t by0, int32_t bw, int32_t) noexcept {
+                            auto* c = reinterpret_cast<MockCtx*>(p);
+                            constexpr double kS32 = 4294967296.0;
+                            const int64_t step_x = static_cast<int64_t>(c->scale_x * kS32);
+                            const int64_t step_y = static_cast<int64_t>(c->scale_y * kS32);
+                            const int32_t tw = c->clip_rc.width(), th = c->clip_rc.height();
+                            int64_t cx_fp = static_cast<int64_t>((static_cast<double>(c->clip_rc.x0) * c->scale_x + c->off_x) * kS32);
+                            int32_t xb = tw, xe = 0;
+                            for (int32_t dx = 0; dx < tw; ++dx, cx_fp += step_x) {
+                                int32_t ix = static_cast<int32_t>(cx_fp >> 32);
+                                if (c->clip_en) { if (ix < 0) ix = 0; if (ix >= c->src_w - 1) ix = c->src_w - 1; }
+                                if (ix >= c->vs_x0 && ix < c->vs_x1) { if (dx < xb) xb = dx; if (dx + 1 > xe) xe = dx + 1; }
+                            }
+                            if (xb >= xe) return;
+                            int64_t cy_fp = static_cast<int64_t>((static_cast<double>(c->clip_rc.y0) * c->scale_y + c->off_y) * kS32);
+                            for (int32_t dy = 0; dy < th; ++dy, cy_fp += step_y) {
+                                int32_t iy = static_cast<int32_t>(cy_fp >> 32);
+                                if (c->clip_en) { if (iy < 0) iy = 0; if (iy >= c->src_h - 1) iy = c->src_h - 1; }
+                                if (iy < c->vs_y0 || iy >= c->vs_y1) continue;
+                                const uint32_t* srow = bgra + static_cast<size_t>((c->clip_rc.y0 - by0) + dy) * bw + ((c->clip_rc.x0 - bx0) + xb);
+                                uint8_t* da = c->out_a->data() + static_cast<size_t>(c->clip_rc.y0 + dy) * c->d_astr + (c->clip_rc.x0 + xb);
+                                uint8_t* dr = (c->eff_num_ch > 0)
+                                    ? (c->out_r->data() + static_cast<size_t>(c->clip_rc.y0 + dy) * c->d_rstr + (c->clip_rc.x0 + xb) * c->dst_rbpp)
+                                    : nullptr;
+                                gpu_bicubic_unpack_bgra32_row(srow, xe - xb, da, dr, c->dst_rbpp, c->eff_num_ch);
+                            }
+                        };
+                        if (!gpu.try_resample_rect(greq, true)) return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        const uint64_t d0 = gpu.gpu_dispatches.load();
+        const uint64_t rh0 = gpu.ring_hits.load();
+        std::vector<uint8_t> ref_a, ref_r, dut_a, dut_r;
+        eval_all_tiles(ref_a, ref_r, false);
+        if (!eval_all_tiles(dut_a, dut_r, true)) {
+            std::printf("  [FAIL] %-32s GPU returned false (fail=%u/0x%X)\n", name,
+                        gpu.init_fail_step.load(), gpu.init_fail_hr.load());
+            return 1;
+        }
+        int diffs = 0;
+        for (size_t i = 0; i < ref_a.size(); ++i) if (ref_a[i] != dut_a[i]) ++diffs;
+        for (size_t i = 0; i < ref_r.size(); ++i) if (ref_r[i] != dut_r[i]) ++diffs;
+        const uint64_t disp = gpu.gpu_dispatches.load() - d0;
+        const uint64_t rhit = gpu.ring_hits.load() - rh0;
+        if (diffs != 0 || disp != 1u || rhit == 0u) {
+            std::printf("  [FAIL] %-32s diffs=%d disp=%llu rhit=%llu\n", name, diffs,
+                        static_cast<unsigned long long>(disp), static_cast<unsigned long long>(rhit));
+            return 1;
+        }
+        std::printf("  [PASS] %-32s GPU BIT-EXACT (0 diffs, disp=%llu, ring_hits=%llu, dev=%s)\n",
+                    name, static_cast<unsigned long long>(disp), static_cast<unsigned long long>(rhit), gpu.adapter_name());
+
+        if (test_invalidation) {
+            // Mutate tile (1, 1) in place & bump linearizable epoch -> must invalidate BOTH ring & VRAM tile!
+            const size_t mut_idx = static_cast<size_t>(1 * tiles_x + 1);
+            for (size_t k = 0; k < tiles[mut_idx].size(); ++k) tiles[mut_idx][k] ^= 0x5Au;
+            gpu.on_tile_unlock_write(&tb_ptrs[mut_idx]);
+
+            const uint64_t up0 = gpu.tile_vram_uploads.load();
+            const uint64_t dp0 = gpu.gpu_dispatches.load();
+            eval_all_tiles(ref_a, ref_r, false);
+            eval_all_tiles(dut_a, dut_r, true);
+            int inv_diffs = 0;
+            for (size_t i = 0; i < ref_a.size(); ++i) if (ref_a[i] != dut_a[i]) ++inv_diffs;
+            for (size_t i = 0; i < ref_r.size(); ++i) if (ref_r[i] != dut_r[i]) ++inv_diffs;
+            const uint64_t ups = gpu.tile_vram_uploads.load() - up0;
+            const uint64_t dps = gpu.gpu_dispatches.load() - dp0;
+            if (inv_diffs != 0 || ups != 1u || dps != 1u) {
+                std::printf("  [FAIL] %-32s invalidation diffs=%d ups=%llu dps=%llu\n", name, inv_diffs,
+                            static_cast<unsigned long long>(ups), static_cast<unsigned long long>(dps));
+                return 1;
+            }
+            std::printf("  [PASS] %-32s linearizable write-invalidation (0 diffs, re-uploaded 1 tile)\n", name);
+        }
+        return 0;
+    };
+
+    fails += run_gpu_vs_cpu_case("gpu_443_960x540_12tiles_clip1", 4, 3, 4, 4, 3,  0.0, 0.0, 960.0, 540.0, 960, 540, true,  0, 0, 80, true);
+    fails += run_gpu_vs_cpu_case("gpu_443_offset_subpx_clip0",    3, 3, 4, 4, 3, 17.3, 11.7, 620.4, 415.2, 640, 440, false, 0, 0,  0, false);
+    fails += run_gpu_vs_cpu_case("gpu_333_flip_xy_clip1",         3, 2, 3, 3, 3,  0.0, 0.0, 540.0, 340.0, 540, 340, true,  1, 1, 64, false);
+    fails += run_gpu_vs_cpu_case("gpu_alpha_only_0ch_clip1",      3, 2, 0, 0, 0,  0.0, 0.0, 520.0, 320.0, 520, 320, true,  0, 0, 40, false);
+
+    // Stock Mode reset_caches() check
+    gpu.reset_caches();
+    if (gpu.active_pool_used.load() != 0u) {
+        std::printf("  [FAIL] reset_caches left active_pool_used=%u\n", gpu.active_pool_used.load());
+        ++fails;
+    } else {
+        std::printf("  [PASS] reset_caches() cleanly released VRAM slots & ring\n");
+    }
+    gpu.shutdown(false);
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -14515,6 +14839,7 @@ int main(int argc, char** argv) {
     fails += run_vertical_panel_dock_tests();
     fails += run_backup_and_custom_ui_fix_tests();
     fails += run_bicubic_resample_bit_exact_tests();
+    fails += run_gpu_bicubic_resample_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
