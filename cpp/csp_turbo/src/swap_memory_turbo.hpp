@@ -120,6 +120,25 @@ inline MemPressureBudgets compute_memory_budgets(
         if (slab_cap < kMinSlabBytes)  slab_cap = 0ULL;
     }
 
+    // Slab-aware transient recycling floor: when CSP holds rich live slabs (>= 512 MB) and still
+    // keeps >= kHardHeadroom (256 MB) free below mem_limit, retain a compact 32-64 MB slab pool
+    // strictly inside the margin above kHardHeadroom so transient WM_PAINT tile buffers recycle in
+    // userspace instead of hammering OS VirtualAlloc/VirtualFree (~6% of WM_PAINT samples).
+    // Uses (headroom + cur_slab - kHardHeadroom) so filling the 64 MB pool never self-oscillates,
+    // and drains immediately to 0 MB whenever headroom drops below kHardHeadroom or over_limit!
+    const bool over_limit_pre = (priv_usage_bytes > mem_limit_bytes);
+    if (slab_cap < kMinSlabBytes && !over_limit_pre && csp_slab_bytes >= kRichCspSlabMin &&
+        cfg_slab_bytes >= kMinSlabBytes &&
+        (out.headroom_bytes + cur_slab_bytes) >= (kHardHeadroom + kMinSlabBytes)) {
+        constexpr uint64_t kTransientSlabCap = 64ULL * 1024ULL * 1024ULL;
+        const uint64_t safe_above_hard = (out.headroom_bytes + cur_slab_bytes) - kHardHeadroom;
+        uint64_t floor_slab = (safe_above_hard < kTransientSlabCap) ? safe_above_hard : kTransientSlabCap;
+        if (floor_slab > cfg_slab_bytes) floor_slab = cfg_slab_bytes;
+        if (floor_slab >= kMinSlabBytes) {
+            slab_cap = floor_slab;
+        }
+    }
+
     // CompositeTileCache (E15) stores LZ4-compressed composite tiles (~4-10x denser than raw CSP slabs).
     // On large animations CSP's SlabMgr intentionally fills RAM up to mem_limit, so headroom is naturally
     // small even when SlabMgr holds gigabytes of active slabs. Only pause CompositeTileCache when SlabMgr
