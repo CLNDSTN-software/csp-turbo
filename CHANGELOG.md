@@ -2,6 +2,37 @@
 
 All notable changes to CSP-Turbo are documented in this file.
 
+## [1.0.2] - 2026-12-12
+
+Smart Fill drag-to-fill and centerline gap dams, Shift-Line peak endpoint pressure, nested panel docking, full-canvas recovery thumbnails, AVX2 viewport downscaling, and Windows Defender false-positive hardening for Clip Studio Paint `5.2.1.0` (Windows x64).
+
+### Smart Fill and interactive gap fixing
+- **Exact centerline virtual gap dams (#67, fixes #66):** Virtual gap dams (clicked leak rings, drag-selected pins, fallback wide seals, manual `Shift+drag` dams, and `Shift+click` Far-Side Flips) now place their watertight wall strictly on the far side and clip fill with subpixel precision along the exact center of the line across both `Below` and `SameLayer` modes instead of stopping 1.5 to 3+ pixels short on the near side.
+- **Drag-to-fill restoration, multi-pocket gap suggestions, and lossless retro-unfill (#60, #63, #65, fixes #57, #58, #62, #64):** Restores native Clip Studio Paint drag-to-fill across multiple pockets, removes hover/select cursor and button flicker, enables gap suggestions and single-Undo retro-unfill after drag-to-fill strokes, suppresses closed-pocket decoy pins during border leaks, and hardens pinhole-seal upgrades.
+- **Multi-gap drag-select and `Ctrl+Shift` Quick Unfill (#31):** Click and drag across multiple red gap pins to close them in a single action; hold `Ctrl+Shift` and click with the Fill tool to quick-unfill with Transparent or Secondary color (configurable in **Tools -> Smart Fill**).
+- **Gap Fill Suggestions toggle and multi-hop downstream suggestions (#56):** Adds a toggle in **Tools -> Smart Fill** to turn off gap suggestion buttons, and detects downstream gaps past the initial leak opening or opened pinches.
+- **Enclosed-space and gap detection accuracy (#35, #53):** Eliminates false dust-speck gap pins, improves wide and soft-wall gap recognition, and fixes enclosed-space leaks across opaque, textured, and gap-pin paths.
+
+### Drawing tools and workspace
+- **Shift-Line peak second-point pressure (#49, #51, #61, fixes #48, #50, #59):** Defers Shift-line endpoint commit until pen lift so the end of a Shift-constrained straight line captures peak stylus pressure instead of thin pen-down pressure, including right after normal brush strokes and with stabilizer active.
+- **Recursive nested side-by-side panel docking and bottom-panel splits (#29):** Supports further dividing already-split docked panels and vertically dividing bottom docked panels with draggable resize dividers.
+- **Brush Size Lock fixes (#14, #23):** Shows the padlock reliably on brushes with expandable Brush Size rows and keeps the padlock in the same consistent position to the right of the slider across all brushes.
+
+### Time-Travel Backup and Recovery
+- **Two-tier full-canvas recovery thumbnails (#55):** Fixes missing, partial, and seamed recovery thumbnails in **Window -> Time-Travel History**.
+- **Newly created layer WAL journaling (#37):** Journals newly added unmapped layers in the WAL and synthesizes them cleanly during `.clip` recovery.
+- **Zero-copy UI flush and POD layer walk (#16, #27):** Removes UI-thread layer-map deep copies, heap allocations, and per-node SEH from history flushes (`4.4x` faster layer walks).
+
+### Performance, viewport, and reliability
+- **AVX2 Viewport Area-Box Downscaler (Engine 70b, #33, #39, #41):** Adds bit-exact AVX2 viewport downscaling (`0x34C6590`), vectorizes rotated 2x2 and 3x3 opaque downscales with 4-wide `vpmaddwd`, and eliminates a 13.5 KB stack frame and `__chkstk`.
+- **Post-pan/zoom render slowdown and cache tuning (#20, #25, #47):** Fixes rendering slowdowns after panning/zooming in Engine 81c and memory-pressure management, fixes static brush sub-folder cache misses, and preserves a 32 to 64 MB slab-aware `VirtualTileSlabPool` floor under heavy slab load.
+- **UI and log hygiene (#43, #45):** Eliminates `GetClassNameW` syscall storms in `PreTranslateMessage` and caps append-only diagnostic and Actions+ logs with 512 KB atomic `.prev` rotation.
+- **Windows Defender false-positive hardening and host gate (#15, #18):** Strips dev-only profiler and subprocess APIs from release builds, locks hook trampolines to `PAGE_EXECUTE_READ` (W^X), embeds Windows `VS_VERSION_INFO` and PE checksum, and strictly gates session startup to `CLIPStudioPaint.exe`.
+
+### Verification
+- `csp_turbo_tests.exe`: `ALL TESTS PASSED BIT-EXACT!`
+- `verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --isolated --release-check`: `166/166` 5.2.1.0 hooks, release docs, static guardrails, OS-only imports, PE metadata, and isolated single-file `LoadLibrary` smoke test passed.
+
 ## [1.0.1] - 2026-12-12
 
 Performance, GPU compute offload, Smart Fill, Brush Size Lock, and Time-Travel History preview release for Clip Studio Paint `5.2.1.0` (Windows x64).
