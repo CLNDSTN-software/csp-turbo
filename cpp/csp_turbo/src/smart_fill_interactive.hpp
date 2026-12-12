@@ -342,10 +342,15 @@ inline SmartFillAnalysisResult merge_smart_fill_analysis_results(
             append_pocket_pins(i);
         }
     }
-    // Pass 2: include non-border pockets' suggestions
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (!parts[i].border_leaked) {
-            append_pocket_pins(i);
+    // Pass 2: include non-border pockets' internal suggestions ONLY when no pocket
+    // currently has an active border leak with actionable gap pins. Showing closed
+    // pockets' internal bottlenecks during a 4K canvas flood creates decoy pins
+    // right along the drag boundary that do not stop the leak when clicked.
+    if (!out.border_leaked || out.leak_pins.empty()) {
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (!parts[i].border_leaked) {
+                append_pocket_pins(i);
+            }
         }
     }
     return out;
