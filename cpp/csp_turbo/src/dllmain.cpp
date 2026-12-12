@@ -942,6 +942,25 @@ static constexpr uint8_t  kPrologueFillToolCommit[18] = {
     0x48, 0x89, 0x74, 0x24, 0x20,             // mov [rsp+20h], rsi
     0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57 // push rbp/rdi/r12/r14/r15
 };
+// v1.0.2 Experimental (Smart Fill Ctrl+Shift Quick Unfill): PWModifierKeyTable lookup hooks (5.2.1.0, 15B RIP-free each)
+static constexpr uint64_t kRvaModifierLookupActions = 0x2C0A470ULL;
+static constexpr uint8_t  kPrologueModifierLookupActions[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+8], rbx
+    0x44, 0x89, 0x44, 0x24, 0x18,             // mov [rsp+18h], r8d
+    0x48, 0x89, 0x54, 0x24, 0x10              // mov [rsp+10h], rdx
+};
+static constexpr uint64_t kRvaModifierLookupShiftAction = 0x2C0A610ULL;
+static constexpr uint8_t  kPrologueModifierLookupShiftAction[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+8], rbx
+    0x48, 0x89, 0x6C, 0x24, 0x18,             // mov [rsp+18h], rbp
+    0x48, 0x89, 0x54, 0x24, 0x10              // mov [rsp+10h], rdx
+};
+static constexpr uint64_t kRvaModifierResolveToolShift = 0x2C0AB70ULL;
+static constexpr uint8_t  kPrologueModifierResolveToolShift[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+8], rbx
+    0x48, 0x89, 0x74, 0x24, 0x10,             // mov [rsp+10h], rsi
+    0x48, 0x89, 0x7C, 0x24, 0x20              // mov [rsp+20h], rdi
+};
 static constexpr uint64_t kRvaBrushMergeAlpha15to8 = 0x326A670ULL;
 static constexpr uint8_t  kPrologueBrushMergeAlpha15to8[19] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57,
@@ -2164,8 +2183,14 @@ static void boost_csp_process_priority_if_normal() noexcept {
 using BrushMergeAlpha15to8Fn = void(__fastcall*)(void* stroke, BoostSharedPtr* dst_off_sp_byval, const int32_t* rect);
 using MipmapDownsample8bitFn = void(__fastcall*)(void* dst_acc, void* src_acc, int32_t dst_w, int32_t dst_h, int32_t shift);
 using TlInvalidatePlayheadFn = void(__fastcall*)(void* panel, int32_t update_flag);
+using ModifierLookupActionsFn     = void(__fastcall*)(void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask, void* ctx_vec, void* out_actions);
+using ModifierLookupShiftActionFn = int32_t(__fastcall*)(void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask);
+using ModifierResolveToolShiftFn  = BoostSharedPtr*(__fastcall*)(void* table, BoostSharedPtr* out_sp, BoostSharedPtr* vdata_byval, uint32_t modifier_mask, BoostSharedPtr* variant_mgr_byval, int32_t* out_mode, int32_t* out_flag);
 static InlineHookX64                     g_flood_fill_hook;
 static InlineHookX64                     g_fill_commit_hook;
+static InlineHookX64                     g_mod_lookup_actions_hook;
+static InlineHookX64                     g_mod_lookup_shift_action_hook;
+static InlineHookX64                     g_mod_resolve_tool_shift_hook;
 static InlineHookX64                     g_brush_merge_hook;
 static InlineHookX64                     g_mipmap_ds_hook;
 static InlineHookX64                     g_tl_inv_playhead_hook;
@@ -2176,6 +2201,9 @@ static InlineHookX64                     g_viewport_nearest_live_hook;
 static InlineHookX64                     g_vp_areabox_scanline_hook;
 static FloodFillExecuteFn                g_orig_flood_fill               = nullptr;
 static FillCommitFn                      g_orig_fill_commit              = nullptr;
+static ModifierLookupActionsFn           g_orig_modifier_lookup_actions  = nullptr;
+static ModifierLookupShiftActionFn       g_orig_modifier_lookup_shift_action = nullptr;
+static ModifierResolveToolShiftFn        g_orig_modifier_resolve_tool_shift  = nullptr;
 static BrushMergeAlpha15to8Fn            g_orig_brush_merge              = nullptr;
 static WindowsInkDeviceCache::GetPtrRectsFn g_orig_GetPointerDeviceRects = nullptr;
 static WindowsInkDeviceCache::GetPtrPropsFn g_orig_GetPointerDeviceProps = nullptr;
@@ -12151,6 +12179,63 @@ static BoostSharedPtr* __fastcall detour_flood_fill_execute(
     return ret;
 }
 
+static bool is_fill_tool_vdata_seh(const BoostSharedPtr* vdata_sp) noexcept {
+    if (!vdata_sp || !vdata_sp->ptr || g_exe_base == 0ULL) return false;
+    const uint64_t fill_vt_rva = g_sym_table.vtable_rva("PWFillTool");
+    if (fill_vt_rva == 0ULL) return false;
+    const uintptr_t expected_vt = static_cast<uintptr_t>(g_exe_base + fill_vt_rva);
+    __try {
+        const auto* vd = reinterpret_cast<const uint8_t*>(vdata_sp->ptr);
+        const void* tool_ptr = *reinterpret_cast<void* const*>(vd + 0x80);
+        if (!tool_ptr) return false;
+        const uintptr_t actual_vt = *reinterpret_cast<const uintptr_t*>(tool_ptr);
+        return actual_vt == expected_vt;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// CSP PWToolManager modifier_mask bits (verified 5.2.1.0 @ 0x142B15102..0x142B151B6):
+//   0x01 = Shift, 0x02 = Ctrl, 0x04 = Alt, 0x08 = Space, 0x10 = Extra.
+// Exact Ctrl+Shift (0x03) on PWFillTool is reserved for Quick Unfill instead of Select Layer.
+static bool should_suppress_fill_ctrl_shift_modifier(const BoostSharedPtr* vdata_sp, uint32_t modifier_mask) noexcept {
+    if (modifier_mask != 0x03u) return false;
+    if (!g_live_enabled.load(std::memory_order_relaxed) || !g_cfg.enabled ||
+        !g_cfg_ext.exp_smart_fill_quick_unfill) {
+        return false;
+    }
+    return is_fill_tool_vdata_seh(vdata_sp);
+}
+
+static void __fastcall detour_modifier_lookup_actions(
+    void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask, void* ctx_vec, void* out_actions
+) {
+    if (should_suppress_fill_ctrl_shift_modifier(vdata_byval, modifier_mask)) {
+        modifier_mask = 0u;
+    }
+    g_orig_modifier_lookup_actions(table, vdata_byval, modifier_mask, ctx_vec, out_actions);
+}
+
+static int32_t __fastcall detour_modifier_lookup_shift_action(
+    void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask
+) {
+    if (should_suppress_fill_ctrl_shift_modifier(vdata_byval, modifier_mask)) {
+        modifier_mask = 0u;
+    }
+    return g_orig_modifier_lookup_shift_action(table, vdata_byval, modifier_mask);
+}
+
+static BoostSharedPtr* __fastcall detour_modifier_resolve_tool_shift(
+    void* table, BoostSharedPtr* out_sp, BoostSharedPtr* vdata_byval, uint32_t modifier_mask,
+    BoostSharedPtr* variant_mgr_byval, int32_t* out_mode, int32_t* out_flag
+) {
+    if (should_suppress_fill_ctrl_shift_modifier(vdata_byval, modifier_mask)) {
+        modifier_mask = 0u;
+    }
+    return g_orig_modifier_resolve_tool_shift(
+        table, out_sp, vdata_byval, modifier_mask, variant_mgr_byval, out_mode, out_flag);
+}
+
 static void __fastcall detour_fill_commit(
     void*                 fill_tool,
     CspFillCommitParams*  params
@@ -12165,7 +12250,7 @@ static void __fastcall detour_fill_commit(
     LARGE_INTEGER t0{}, t1{}, freq{};
     QueryPerformanceCounter(&t0);
     ++t_in_raster_commit_depth;
-    g_smart_fill.on_commit_fill_detour(fill_tool, params, g_cfg, g_cfg_ext);
+    g_smart_fill.on_commit_fill_detour(fill_tool, params, g_cfg, g_cfg_ext, g_live_enabled.load(std::memory_order_relaxed));
     --t_in_raster_commit_depth;
     timeline_3d_state().note_raster_tool_commit();
     QueryPerformanceCounter(&t1);
@@ -14199,6 +14284,38 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                 log_init("[CSP-Turbo v3.7.65] Feature 14 ACTIVE (Experimental): Smart Fill Retro-Active Unfill + Leak Dam / Let Through (0x319A820).");
             } else {
                 log_init("[CSP-Turbo v3.7.65] Feature 14 SKIPPED: PWFillTool::CommitFill prologue/symbol mismatch.");
+            }
+            if (g_sym_table.require_engine("Feature 14b (Smart Fill Ctrl+Shift Quick Unfill)",
+                    {"PWModifierKeyTable::LookupActions", "PWModifierKeyTable::LookupShiftAction",
+                     "PWModifierKeyTable::ResolveToolShift"},
+                    {}, {"DrawingColorManager"}, {}, {"PWFillTool"}, is_hot_reload ? nullptr : &log_init)) {
+                const bool ok_ma = install_sym_hook(g_mod_lookup_actions_hook, base, "PWModifierKeyTable::LookupActions",
+                                                    reinterpret_cast<void*>(&detour_modifier_lookup_actions),
+                                                    kRvaModifierLookupActions, kPrologueModifierLookupActions,
+                                                    sizeof(kPrologueModifierLookupActions));
+                const bool ok_ms = install_sym_hook(g_mod_lookup_shift_action_hook, base, "PWModifierKeyTable::LookupShiftAction",
+                                                    reinterpret_cast<void*>(&detour_modifier_lookup_shift_action),
+                                                    kRvaModifierLookupShiftAction, kPrologueModifierLookupShiftAction,
+                                                    sizeof(kPrologueModifierLookupShiftAction));
+                const bool ok_mr = install_sym_hook(g_mod_resolve_tool_shift_hook, base, "PWModifierKeyTable::ResolveToolShift",
+                                                    reinterpret_cast<void*>(&detour_modifier_resolve_tool_shift),
+                                                    kRvaModifierResolveToolShift, kPrologueModifierResolveToolShift,
+                                                    sizeof(kPrologueModifierResolveToolShift));
+                if (ok_ma) {
+                    g_orig_modifier_lookup_actions = reinterpret_cast<ModifierLookupActionsFn>(g_mod_lookup_actions_hook.trampoline());
+                    ++active;
+                }
+                if (ok_ms) {
+                    g_orig_modifier_lookup_shift_action = reinterpret_cast<ModifierLookupShiftActionFn>(g_mod_lookup_shift_action_hook.trampoline());
+                    ++active;
+                }
+                if (ok_mr) {
+                    g_orig_modifier_resolve_tool_shift = reinterpret_cast<ModifierResolveToolShiftFn>(g_mod_resolve_tool_shift_hook.trampoline());
+                    ++active;
+                }
+                if (ok_ma && ok_ms && ok_mr) {
+                    log_init("[CSP-Turbo v1.0.2] Feature 14b ACTIVE (Experimental): Smart Fill Ctrl+Shift Quick Unfill modifier hooks (0x2C0A470/610/B70).");
+                }
             }
         } else {
             log_init("[CSP-Turbo v3.7.3] Feature 3 SKIPPED: prologue/symbol mismatch.");
