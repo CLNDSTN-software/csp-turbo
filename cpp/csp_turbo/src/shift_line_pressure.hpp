@@ -91,7 +91,8 @@ struct ShiftLineCspOffsets {
     static constexpr size_t kEvTimestampMs = 0xD0; // int64_t
 
     // PWBrushTool / ToolContext / PWCanvasModel (verified in 5.2.1.0 disassembly)
-    static constexpr size_t  kToolCurveActiveFlag   = 0x278; // int32_t (nonzero in figure/curve subtools)
+    static constexpr size_t  kToolCurveMode         = 0x268; // int32_t (0=normal brush, 1..5=figure/curve subtools)
+    static constexpr size_t  kToolCurveActiveFlag   = 0x278; // int32_t (1 on active brushes; checked with mode 1..5)
     static constexpr size_t  kToolCtxModVecBeg      = 0x130; // const int32_t* (ToolCtx::IsModifierActive 0x2B0CCF0)
     static constexpr size_t  kToolCtxModVecEnd      = 0x138; // const int32_t*
     static constexpr size_t  kCanvasModelPrevPtsPtr = 0x2D8; // const void* -> { beg, end } (GetPrevPts 0x2A81D60)
@@ -182,6 +183,10 @@ struct ShiftLinePressureStats {
     uint64_t deferred_commits      = 0;
     uint64_t deferred_drag_commits = 0;
     uint64_t deferred_cancels      = 0;
+    uint64_t deferred_peak_samples = 0;
+    uint32_t non_deferred_rej_mask = 0;
+    int32_t  last_rej_tool_mode    = 0;
+    int32_t  last_rej_tool_flag    = 0;
     double   last_p_start          = 1.0;
     double   last_p_end            = 1.0;
 };
@@ -251,11 +256,21 @@ inline bool patch_csp_mouse_event_seh(void* ev, const ShiftLineMouseEventPatch& 
     }
 }
 
-inline bool is_csp_brush_mode_plain_seh(const void* brush_tool) noexcept {
+inline bool is_csp_brush_mode_plain_seh(
+    const void* brush_tool,
+    int32_t*    out_mode = nullptr,
+    int32_t*    out_flag = nullptr
+) noexcept {
     if (!brush_tool) return false;
     __try {
         const auto* base = static_cast<const uint8_t*>(brush_tool);
-        return *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kToolCurveActiveFlag) == 0;
+        const int32_t mode = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kToolCurveMode);
+        const int32_t flag = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kToolCurveActiveFlag);
+        if (out_mode) *out_mode = mode;
+        if (out_flag) *out_flag = flag;
+        // Exact complement of CSP's 0x326B4E0 (mode 4..5), 0x326B620 (mode 2..5), and
+        // 0x326B640 (mode 1): normal brushes have flag==1 && mode==0 (or flag==0).
+        return (flag == 0) || (mode < 1 || mode > 5);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -361,9 +376,9 @@ public:
     static constexpr double   kMaxStylusPressure     = 1.0;
     static constexpr uint32_t kMinPressurePct        = 1u;
     static constexpr uint32_t kMaxPressurePct        = 100u;
-    static constexpr double  kTapDistThresholdPx        = 3.0;
-    static constexpr double  kDeferredDragCommitScreenPx = 8.0;
-    static constexpr double  kNearZeroPressure          = 0.015;
+    static constexpr double  kTapDistThresholdPx         = 3.0;
+    static constexpr double  kDeferredDragCommitScreenPx = 24.0;
+    static constexpr double  kNearZeroPressure           = 0.015;
     static constexpr double  kLiftDropRatio         = 0.75;
     static constexpr double  kBounceDropRatio       = 0.50;
     static constexpr double  kBounceRestoreRatio    = 0.70;
@@ -670,40 +685,48 @@ public:
         if (deferred_active_.load(std::memory_order_acquire)) {
             cancel_deferred();
         }
-        if (!enabled || !brush_tool || !mouse_event) {
+        auto note_rej = [&](uint32_t bit) noexcept -> bool {
+            last_down_defer_rej_.store(bit, std::memory_order_relaxed);
             return false;
+        };
+        if (!enabled || !brush_tool || !mouse_event) {
+            return note_rej(0x01u);
         }
 
         ShiftLineMouseEventFull full{};
         if (!detail::read_csp_mouse_event_full_seh(mouse_event, &full)) {
-            return false;
+            return note_rej(0x02u);
         }
         if (!full.tool_ctx || !full.canvas_view || !full.canvas_model) {
-            return false;
+            return note_rej(0x02u);
         }
         if (full.patch.is_preview != 0) {
-            return false;
+            return note_rej(0x04u);
         }
         if (!is_stylus_device(full.patch.device_type)) {
-            return false;
+            return note_rej(0x08u);
         }
         if (!std::isfinite(full.patch.x) || !std::isfinite(full.patch.y)) {
-            return false;
+            return note_rej(0x10u);
         }
-        if (!detail::is_csp_brush_mode_plain_seh(brush_tool)) {
-            return false;
+        int32_t tmode = 0, tflag = 0;
+        if (!detail::is_csp_brush_mode_plain_seh(brush_tool, &tmode, &tflag)) {
+            last_rej_tool_mode_.store(tmode, std::memory_order_relaxed);
+            last_rej_tool_flag_.store(tflag, std::memory_order_relaxed);
+            return note_rej(0x20u);
         }
         if (!detail::is_csp_shift_line_modifier_active_seh(full.tool_ctx)) {
-            return false;
+            return note_rej(0x40u);
         }
         if (!detail::has_csp_prev_pts_seh(full.canvas_model)) {
-            return false;
+            return note_rej(0x80u);
         }
 
         const double raw_p = std::isfinite(full.patch.pressure)
                                  ? std::clamp(full.patch.pressure, 0.0, 1.0)
                                  : 0.0;
 
+        last_down_defer_rej_.store(0u, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&lock_);
         deferred_                 = DeferredShiftPress{};
         deferred_.active          = true;
@@ -750,6 +773,7 @@ public:
 
         bool cancelled_mismatch = false;
         bool committed          = false;
+        bool sampled_pkt        = false;
         ShiftLineDeferredCommit commit{};
 
         AcquireSRWLockExclusive(&lock_);
@@ -763,6 +787,7 @@ public:
             deferred_active_.store(false, std::memory_order_release);
             cancelled_mismatch = true;
         } else {
+            sampled_pkt = true;
             const double raw_p = std::isfinite(full.patch.pressure)
                                      ? std::clamp(full.patch.pressure, 0.0, 1.0)
                                      : 0.0;
@@ -791,6 +816,10 @@ public:
             }
         }
         ReleaseSRWLockExclusive(&lock_);
+
+        if (sampled_pkt) {
+            deferred_peak_samples_.fetch_add(1, std::memory_order_relaxed);
+        }
 
         if (cancelled_mismatch) {
             deferred_cancels_.fetch_add(1, std::memory_order_relaxed);
@@ -989,6 +1018,12 @@ public:
             bounds_clamped_.fetch_add(clamped_endpoints, std::memory_order_relaxed);
         }
         if (do_arm) {
+            if (!replay_shift_armed_.load(std::memory_order_acquire)) {
+                const uint32_t rej = last_down_defer_rej_.load(std::memory_order_relaxed);
+                if (rej != 0u) {
+                    non_deferred_rej_mask_.fetch_or(rej, std::memory_order_relaxed);
+                }
+            }
             res.armed   = true;
             res.p_start = static_cast<float>(p_start);
             res.p_end   = static_cast<float>(p_end);
@@ -1152,6 +1187,10 @@ public:
         s.deferred_commits      = deferred_commits_.load(std::memory_order_relaxed);
         s.deferred_drag_commits = deferred_drag_commits_.load(std::memory_order_relaxed);
         s.deferred_cancels      = deferred_cancels_.load(std::memory_order_relaxed);
+        s.deferred_peak_samples = deferred_peak_samples_.load(std::memory_order_relaxed);
+        s.non_deferred_rej_mask = non_deferred_rej_mask_.load(std::memory_order_relaxed);
+        s.last_rej_tool_mode    = last_rej_tool_mode_.load(std::memory_order_relaxed);
+        s.last_rej_tool_flag    = last_rej_tool_flag_.load(std::memory_order_relaxed);
         s.last_p_start          = static_cast<double>(last_p_start_milli_.load(std::memory_order_relaxed)) * 0.001;
         s.last_p_end            = static_cast<double>(last_p_end_milli_.load(std::memory_order_relaxed)) * 0.001;
         return s;
@@ -1191,6 +1230,11 @@ public:
         deferred_commits_.store(0u, std::memory_order_relaxed);
         deferred_drag_commits_.store(0u, std::memory_order_relaxed);
         deferred_cancels_.store(0u, std::memory_order_relaxed);
+        deferred_peak_samples_.store(0u, std::memory_order_relaxed);
+        last_down_defer_rej_.store(0u, std::memory_order_relaxed);
+        non_deferred_rej_mask_.store(0u, std::memory_order_relaxed);
+        last_rej_tool_mode_.store(0, std::memory_order_relaxed);
+        last_rej_tool_flag_.store(0, std::memory_order_relaxed);
         last_p_start_milli_.store(1000u, std::memory_order_relaxed);
         last_p_end_milli_.store(1000u, std::memory_order_relaxed);
     }
@@ -1480,6 +1524,11 @@ private:
     std::atomic<uint64_t> deferred_commits_{0u};
     std::atomic<uint64_t> deferred_drag_commits_{0u};
     std::atomic<uint64_t> deferred_cancels_{0u};
+    std::atomic<uint64_t> deferred_peak_samples_{0u};
+    std::atomic<uint32_t> last_down_defer_rej_{0u};
+    std::atomic<uint32_t> non_deferred_rej_mask_{0u};
+    std::atomic<int32_t>  last_rej_tool_mode_{0};
+    std::atomic<int32_t>  last_rej_tool_flag_{0};
     std::atomic<uint32_t> last_p_start_milli_{1000u};
     std::atomic<uint32_t> last_p_end_milli_{1000u};
 };

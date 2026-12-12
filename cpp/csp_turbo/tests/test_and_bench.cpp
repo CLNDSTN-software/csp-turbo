@@ -13004,8 +13004,10 @@ static int run_shift_line_pressure_tests() {
         int64_t timestamp_ms = 0;
     };
     struct FakeBrushTool {
-        uint8_t pad00[0x278]{};
-        int32_t curve_active_flag = 0;
+        uint8_t pad00[0x268]{};
+        int32_t curve_mode = 0;        // +0x268: 0=normal brush, 1..5=figure/curve subtools
+        uint8_t pad26C[0x0C]{};
+        int32_t curve_active_flag = 1; // +0x278: 1 on active CSP brushes!
     };
     struct FakeToolCtx {
         uint8_t        pad00[0x130]{};
@@ -13302,7 +13304,7 @@ static int run_shift_line_pressure_tests() {
         auto sim_drag = [&](FakeMouseEvent& e, double sx, double sy, const ShiftLinePressureConfig& cfg) {
             if (deng.has_deferred()) {
                 ShiftLineDeferredCommit commit{};
-                const auto act = deng.on_csp_deferred_drag(&tool, &e, sx, sy, 8.0, cfg, &commit);
+                const auto act = deng.on_csp_deferred_drag(&tool, &e, sx, sy, 24.0, cfg, &commit);
                 if (act == ShiftLinePressureEngine::DeferredDragAction::Swallow ||
                     act == ShiftLinePressureEngine::DeferredDragAction::CancelledSwallow) {
                     return;
@@ -13478,38 +13480,50 @@ static int run_shift_line_pressure_tests() {
                 "deferred clamping records bounds_clamped stat");
         }
 
-        // 8. Shift+Click-and-Drag (>= 8px screen travel): commits anchor straight line with peak, then forwards drag
+        // 8. Shift+Click-and-Drag (>= 24px screen travel): 16px press-slip stays deferred, 28px commits + forwards drag
         sim = SimCounters{};
         {
             int32_t h = 0;
             auto ed  = make_full_ev(500.0, 100.0, 0.03, 2, 500);
-            auto eg1 = make_full_ev(502.0, 100.0, 0.55, 2, 510); // 4px screen -> still deferred
-            auto eg2 = make_full_ev(515.0, 100.0, 0.78, 2, 520); // 10px screen -> commit + forward drag!
+            auto eg1 = make_full_ev(508.0, 100.0, 0.55, 2, 510); // 16px screen -> still deferred (tolerates firm press slip!)
+            auto eg2 = make_full_ev(528.0, 100.0, 0.78, 2, 520); // 28px screen -> commit + forward drag!
             auto eu  = make_full_ev(540.0, 100.0, 0.00, 2, 540);
             sim_down(ed, 100.0, 100.0, cfg_full, h);
-            sim_drag(eg1, 104.0, 100.0, cfg_full);
+            sim_drag(eg1, 116.0, 100.0, cfg_full);
             chk(deng.has_deferred() && sim.down_calls == 0 && sim.drag_calls == 0,
-                "drag < 8px remains deferred");
-            sim_drag(eg2, 110.0, 100.0, cfg_full);
+                "drag < 24px (16px press-wobble) remains deferred");
+            sim_drag(eg2, 128.0, 100.0, cfg_full);
             chk(!deng.has_deferred() && sim.down_calls == 1 && sim.straight_calls == 1 && sim.drag_calls == 1,
-                "drag >= 8px commits deferred straight line and forwards freehand drag");
-            chk(approx(denv.obs_a, 0.70) && approx(denv.obs_b, 0.78) && approx(sim.last_down_x, 500.0) && approx(sim.last_drag_x, 515.0),
-                "drag-commit draws A->anchor at peak 0.78 then drags to 515.0");
+                "drag >= 24px commits deferred straight line and forwards freehand drag");
+            chk(approx(denv.obs_a, 0.70) && approx(denv.obs_b, 0.78) && approx(sim.last_down_x, 500.0) && approx(sim.last_drag_x, 528.0),
+                "drag-commit draws A->anchor at peak 0.78 then drags to 528.0");
             sim_up(eu, cfg_full, h);
-            chk(deng.stats().deferred_drag_commits == 1u && deng.stats().deferred_commits == 3u,
-                "deferred commit & drag-commit counters accurate");
+            chk(deng.stats().deferred_drag_commits == 1u && deng.stats().deferred_commits == 3u &&
+                deng.stats().deferred_peak_samples >= 7u && deng.stats().non_deferred_rej_mask == 0u,
+                "deferred commit, drag-commit, peak-sample & zero-rej counters accurate");
         }
 
-        // 9. Non-deferring preconditions: Mouse, Touch, no PrevPts, Figure/Curve subtool, no Shift
+        // 9. Non-deferring preconditions: Mouse, Touch, no PrevPts, Figure/Curve subtool (mode 1..5 & flag!=0), no Shift
         {
             auto e_mouse = make_full_ev(10.0, 10.0, 0.5, 1, 600);
             auto e_touch = make_full_ev(10.0, 10.0, 0.5, 4, 601);
             auto e_pen   = make_full_ev(10.0, 10.0, 0.5, 2, 602);
             chk(!deng.try_begin_deferred_shift_down(&tool, &e_mouse, 0, 0, true), "mouse does not defer");
             chk(!deng.try_begin_deferred_shift_down(&tool, &e_touch, 0, 0, true), "touch does not defer");
-            tool.curve_active_flag = 1;
-            chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "figure/curve subtool does not defer");
-            tool.curve_active_flag = 0;
+            // Normal brush (mode==0, flag==1) MUST defer!
+            tool.curve_mode = 0; tool.curve_active_flag = 1;
+            chk(deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true) && deng.cancel_deferred(),
+                "normal brush with mode=0 flag=1 defers");
+            // Figure/Curve modes 1..5 with flag==1 MUST NOT defer!
+            for (int32_t m = 1; m <= 5; ++m) {
+                tool.curve_mode = m; tool.curve_active_flag = 1;
+                chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "figure/curve mode 1..5 flag=1 does not defer");
+            }
+            // Inactive flag==0 with any mode still defers cleanly
+            tool.curve_mode = 1; tool.curve_active_flag = 0;
+            chk(deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true) && deng.cancel_deferred(),
+                "inactive curve flag=0 defers");
+            tool.curve_mode = 0; tool.curve_active_flag = 1;
             cm.prev_pts = nullptr;
             chk(!deng.try_begin_deferred_shift_down(&tool, &e_pen, 0, 0, true), "missing PrevPts does not defer");
             cm.prev_pts = &prev_vec;
