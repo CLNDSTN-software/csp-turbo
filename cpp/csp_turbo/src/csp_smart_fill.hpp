@@ -170,11 +170,17 @@ inline void choose_smart_fill_modes(
     bool     is_multi,
     uint8_t  seed_alpha,
     sf::fill::smart::SmartFillMode& out_solve_mode,
-    sf::fill::smart::SmartFillMode& out_mask_mode
+    sf::fill::smart::SmartFillMode& out_mask_mode,
+    bool     single_transparent_layer = false
 ) noexcept {
     sf::fill::smart::SmartFillMode solver_for_alpha = sf::fill::smart::SmartFillMode::SameTransparent;
     if (seed_alpha == 255) {
-        solver_for_alpha = sf::fill::smart::SmartFillMode::SameOpaque;
+        // On a single transparent layer (abpp == 1), opaque shapes/lines are bordered by
+        // transparent (0,0,0,0) pixels and semi-transparent AA edges -> use SameTransparent
+        // (Path B), NEVER alpha-blind SameOpaque!
+        solver_for_alpha = single_transparent_layer
+            ? sf::fill::smart::SmartFillMode::SameTransparent
+            : sf::fill::smart::SmartFillMode::SameOpaque;
     } else if (seed_alpha > 0) {
         solver_for_alpha = sf::fill::smart::SmartFillMode::SameTransparent;
     } else {
@@ -186,8 +192,9 @@ inline void choose_smart_fill_modes(
         out_solve_mode = (seed_alpha == 0) ? sf::fill::smart::SmartFillMode::Below : solver_for_alpha;
         out_mask_mode  = sf::fill::smart::SmartFillMode::Below;
     } else if (cfg_mode == 2) {
-        out_solve_mode = (seed_alpha == 255) ? sf::fill::smart::SmartFillMode::SameOpaque
-                                             : sf::fill::smart::SmartFillMode::SameTransparent;
+        out_solve_mode = (seed_alpha == 255 && !single_transparent_layer)
+            ? sf::fill::smart::SmartFillMode::SameOpaque
+            : sf::fill::smart::SmartFillMode::SameTransparent;
         out_mask_mode  = (seed_alpha == 0) ? sf::fill::smart::SmartFillMode::Below
                                            : sf::fill::smart::SmartFillMode::SameTransparent;
     } else if (cfg_mode == 3) {
@@ -203,10 +210,57 @@ inline void choose_smart_fill_modes(
         } else if (is_multi) {
             out_mask_mode = sf::fill::smart::SmartFillMode::Below;
         } else {
-            out_mask_mode = (seed_alpha == 255) ? sf::fill::smart::SmartFillMode::SameOpaque
-                                                : sf::fill::smart::SmartFillMode::SameTransparent;
+            out_mask_mode = (seed_alpha == 255 && !single_transparent_layer)
+                ? sf::fill::smart::SmartFillMode::SameOpaque
+                : sf::fill::smart::SmartFillMode::SameTransparent;
         }
     }
+}
+
+struct SmartFillLastExecDiag {
+    uint32_t flags            = 0u;
+    int32_t  has_single_layer = 0;
+    int32_t  ref_ox           = 0;
+    int32_t  ref_oy           = 0;
+    int32_t  ref_w            = 0;
+    int32_t  ref_h            = 0;
+    int32_t  rbpp             = -1;
+    int32_t  abpp             = -1;
+    uint32_t seed_rgba        = 0u;
+    uint32_t rendered_tiles   = 0u;
+    int32_t  used_behind      = 0;
+};
+
+// Pure helper: computes ref_off-local tile-aligned rect coordinates [rx0..rx1, ry0..ry1]
+// to render before locking ref_off (matches PWFloodFill::PrepareTile @ 0x1427934C2..0x1427935AA).
+inline bool smart_fill_clip_ref_local_rect(
+    const PWRect& bounds,
+    int32_t ref_ox, int32_t ref_oy, int32_t ref_w, int32_t ref_h,
+    int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1,
+    PWRect& out_ref_local
+) noexcept {
+    const int32_t c_x0 = std::max(bounds.left, cx0);
+    const int32_t c_y0 = std::max(bounds.top,  cy0);
+    const int32_t c_x1 = std::min(bounds.right,  cx1);
+    const int32_t c_y1 = std::min(bounds.bottom, cy1);
+    const int32_t rx0  = std::max<int32_t>(0, c_x0 - ref_ox);
+    const int32_t ry0  = std::max<int32_t>(0, c_y0 - ref_oy);
+    const int32_t rx1  = std::min<int32_t>(ref_w, c_x1 - ref_ox);
+    const int32_t ry1  = std::min<int32_t>(ref_h, c_y1 - ref_oy);
+    if (rx0 >= rx1 || ry0 >= ry1) return false;
+    out_ref_local = PWRect{ rx0, ry0, rx1, ry1 };
+    return true;
+}
+
+// Pure helper: true only for full aligned 256x256 (or right/bottom edge) tiles,
+// preventing 33x33 seed probes aligned at (16 mod 256) from poisoning snapshot tiles!
+inline bool smart_fill_is_full_snapshot_tile(
+    int32_t tx, int32_t ty, int32_t tileW, int32_t tileH,
+    int32_t fullW, int32_t fullH
+) noexcept {
+    return ((tx & 255) == 0) && ((ty & 255) == 0) &&
+           (tileW == 256 || (tx + tileW == fullW && tileW > 0)) &&
+           (tileH == 256 || (ty + tileH == fullH && tileH > 0));
 }
 
 struct SmartFillHostCallbacks {
@@ -225,8 +279,10 @@ public:
         test_use_mock_keys_     = false;
         stroke_quick_unfill_latched_ = false;
         stroke_quick_unfill_slot_    = kSmartFillColorSlotNone;
-        fn_render_ref_rect_  = g_sym_table.helper_fn<RenderRefRectFn>("PWFloodFill::RenderRefRect");
-        fn_off_tile_idx_     = g_sym_table.helper_fn<OffTileIdxFn>("PWOffscreen::GetTileIdx");
+        fn_render_ref_rect_        = g_sym_table.helper_fn<RenderRefRectFn>("PWFloodFill::RenderRefRect");
+        fn_layer_is_editing_mask_  = g_sym_table.helper_fn<LayerIsEditingMaskFn>("PWLayer::IsEditingMask");
+        fn_layer_ensure_rendered_  = g_sym_table.helper_fn<LayerEnsureRenderedFn>("PWLayer::EnsureRendered");
+        fn_off_tile_idx_           = g_sym_table.helper_fn<OffTileIdxFn>("PWOffscreen::GetTileIdx");
         fn_off_tile_rect_    = g_sym_table.helper_fn<OffTileRectFn>("PWOffscreen::GetTileRect");
         fn_off_create_sp_    = g_sym_table.helper_fn<OffCreateSpFn>("PWOffscreen::Create");
         fn_off_init_alpha_   = g_sym_table.helper_fn<OffInitAlphaFn>("PWOffscreen::Resize");
@@ -337,6 +393,10 @@ public:
 
     uint64_t quick_unfill_commits() const noexcept {
         return quick_unfill_commits_.load(std::memory_order_relaxed);
+    }
+
+    const SmartFillLastExecDiag& last_exec_diag() const noexcept {
+        return last_exec_diag_;
     }
 
     // Called from PWFillTool::CommitFill detour (UI thread) right around orig_commit_fill!
@@ -874,6 +934,7 @@ private:
         std::vector<SmartFillVirtualOp>  ops;
         std::vector<SmartFillHistSnap>   hist;
         uint64_t                         filled_pixels = 0ULL;
+        bool                             last_border_leaked = false;
         uint64_t                         anim_start_ms = 0ULL;
         uint32_t                         execute_count = 0u;
 
@@ -971,16 +1032,20 @@ private:
                     res_a.border_leaked ? 1 : 0, res_a.border_sealed ? 1 : 0,
                     static_cast<unsigned>(res_a.specks_sanitized), active_->max_gap_px);
                 for (size_t i = 0; i < res_a.leak_pins.size() && i < 8u; ++i) {
-                    std::fprintf(f, "%s%d", i ? "," : "", res_a.leak_pins[i].width_px);
+                    std::fprintf(f, "%s%d@(%d,%d)", i ? "," : "",
+                                 res_a.leak_pins[i].width_px,
+                                 res_a.leak_pins[i].x,
+                                 res_a.leak_pins[i].y);
                 }
                 std::fprintf(f, "]\n");
                 std::fclose(f);
             }
         }
-        active_->trace         = std::move(done_job->trace);
-        active_->leak_pins     = std::move(done_job->result.leak_pins);
-        active_->pinch_pins    = std::move(done_job->result.pinch_pins);
-        active_->filled_pixels = done_job->result.filled_pixels;
+        active_->trace              = std::move(done_job->trace);
+        active_->leak_pins          = std::move(done_job->result.leak_pins);
+        active_->pinch_pins         = std::move(done_job->result.pinch_pins);
+        active_->filled_pixels      = done_job->result.filled_pixels;
+        active_->last_border_leaked = done_job->result.border_leaked;
         if (!active_->leak_pins.empty()) {
             wchar_t msg[160]{};
             if (active_->leak_pins.size() == 1u) {
@@ -1042,19 +1107,24 @@ private:
     public:
         CspTileSource(
             const CspSmartFillBridge* bridge,
-            void*   flood_fill,
-            void*   ref_off,
-            int32_t ref_ox,
-            int32_t ref_oy,
-            bool    is_multi_layer,
-            void*   sel_off,
-            int32_t sel_ox,
-            int32_t sel_oy,
-            PWRect  bounds,
+            void*    flood_fill,
+            void*    ref_off,
+            int32_t  ref_ox,
+            int32_t  ref_oy,
+            bool     is_multi_layer,
+            void*    vec_off,
+            void*    single_layer,
+            uint8_t* single_layer_ctrl,
+            void*    sel_off,
+            int32_t  sel_ox,
+            int32_t  sel_oy,
+            PWRect   bounds,
             CachedSnapshotTileSource* recorder = nullptr
         ) noexcept
             : b_(bridge), ff_(flood_fill), ref_off_(ref_off), ref_ox_(ref_ox), ref_oy_(ref_oy),
-              is_multi_(is_multi_layer), sel_off_(sel_off), sel_ox_(sel_ox), sel_oy_(sel_oy),
+              is_multi_(is_multi_layer), vec_off_(vec_off),
+              single_layer_(single_layer), single_layer_ctrl_(single_layer_ctrl),
+              sel_off_(sel_off), sel_ox_(sel_ox), sel_oy_(sel_oy),
               bounds_(bounds), recorder_(recorder) {
             ref_w_ = b_->fn_off_w_(ref_off_);
             ref_h_ = b_->fn_off_h_(ref_off_);
@@ -1067,8 +1137,11 @@ private:
         std::int32_t width() const noexcept override { return bounds_.right - bounds_.left; }
         std::int32_t height() const noexcept override { return bounds_.bottom - bounds_.top; }
 
-        int32_t last_probe_rbpp() const noexcept { return last_rbpp_; }
-        int32_t last_probe_abpp() const noexcept { return last_abpp_; }
+        int32_t  ref_w() const noexcept { return ref_w_; }
+        int32_t  ref_h() const noexcept { return ref_h_; }
+        int32_t  last_probe_rbpp() const noexcept { return last_rbpp_; }
+        int32_t  last_probe_abpp() const noexcept { return last_abpp_; }
+        uint32_t rendered_tiles_count() const noexcept { return rendered_tiles_; }
 
         sf::Result<sf::fill::smart::ImageRgba8> readInputTile(
             std::int32_t tx, std::int32_t ty, std::int32_t tileW, std::int32_t tileH
@@ -1083,9 +1156,10 @@ private:
             const int32_t cx1 = cx0 + tileW;
             const int32_t cy1 = cy0 + tileH;
 
-            if (is_multi_) {
-                ensure_multi_layer_rendered(cx0, cy0, cx1, cy1);
-            }
+            // Mirror stock PWFloodFill::PrepareTile (0x1427934C2..0x1427935AA):
+            // Render multi-layer / vector refs via RenderRefRect AND lazily render single-layer
+            // Vector/Tone/Frame/Text/Mask tiles via PWLayer::EnsureRendered before locking!
+            ensure_ref_tiles_rendered(cx0, cy0, cx1, cy1);
 
             bool any_nonzero = false;
             int32_t rx0 = cx0 - ref_ox_;
@@ -1102,6 +1176,10 @@ private:
                 alignas(16) uint8_t iter_buf[0x80]{};
                 b_->fn_lock_ctor_(lock_buf, ref_off_);
                 if (b_->fn_lock_rect_(lock_buf, 0, lock_rc)) {
+                    // Query offscreen channel depths immediately after LockRect (matches 0x1427E66F0)
+                    // so empty/unallocated seed tiles still expose rbpp/abpp for alpha-only fallback!
+                    last_rbpp_ = b_->fn_rgb_bpp_(lock_buf);
+                    last_abpp_ = b_->fn_alpha_bpp_(lock_buf);
                     b_->fn_iter_ctor_(iter_buf, lock_buf, 0);
                     int32_t sub[4]{};
                     while (b_->fn_iter_next_(iter_buf, sub)) {
@@ -1210,8 +1288,10 @@ private:
                 b_->fn_lock_dtor_(lock_buf);
             }
 
-            // Record tile into snapshot cache (empty tiles stored in 1-bit set, non-empty capped <= 512 tiles)
-            if (recorder_ && (tx & 255) == 0 && (ty & 255) == 0 && !recorder_->has_input_tile(tx, ty)) {
+            // Record full 256x256 (or edge) tiles into snapshot cache; never record 33x33 seed probes!
+            if (recorder_ &&
+                smart_fill_is_full_snapshot_tile(tx, ty, tileW, tileH, width(), height()) &&
+                !recorder_->has_input_tile(tx, ty)) {
                 if (!any_nonzero) {
                     recorder_->put_empty_input_tile(tx, ty);
                 } else if (recorder_->cached_tile_count() < 512u) {
@@ -1270,56 +1350,84 @@ private:
                 }
                 b_->fn_lock_dtor_(lock_buf);
             }
-            if (recorder_ && (tx & 255) == 0 && (ty & 255) == 0) {
+            if (recorder_ &&
+                smart_fill_is_full_snapshot_tile(tx, ty, tileW, tileH, width(), height())) {
                 recorder_->put_bound_tile(tx, ty, cov);
             }
             return std::optional<std::vector<std::uint8_t>>{std::move(cov)};
         }
 
     private:
-        void ensure_multi_layer_rendered(int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1) const {
-            if (!b_->fn_render_ref_rect_ || !b_->fn_off_tile_idx_ || !b_->fn_off_tile_rect_) return;
+        void render_one_ref_tile(const PWRect& trc) const {
+            if (is_multi_ || vec_off_ != nullptr) {
+                if (b_->fn_render_ref_rect_) {
+                    b_->fn_render_ref_rect_(ff_, &trc);
+                    ++rendered_tiles_;
+                }
+            } else if (single_layer_ != nullptr &&
+                       b_->fn_layer_is_editing_mask_ != nullptr &&
+                       b_->fn_layer_ensure_rendered_ != nullptr) {
+                const int32_t is_mask = b_->fn_layer_is_editing_mask_(single_layer_);
+                BoostSharedPtr sp{ single_layer_, single_layer_ctrl_ };
+                sp_addref(sp);
+                // Verified at 0x1425A8260..0x1425A82F5: callee releases `sp` before returning!
+                b_->fn_layer_ensure_rendered_(&sp, &trc, 0, is_mask);
+                ++rendered_tiles_;
+            }
+        }
+
+        void ensure_ref_tiles_rendered(int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1) const {
+            const bool need_multi  = (is_multi_ || vec_off_ != nullptr) && (b_->fn_render_ref_rect_ != nullptr);
+            const bool need_single = !need_multi && (single_layer_ != nullptr) &&
+                                     (b_->fn_layer_is_editing_mask_ != nullptr) &&
+                                     (b_->fn_layer_ensure_rendered_ != nullptr);
+            if ((!need_multi && !need_single) || !b_->fn_off_tile_idx_ || !b_->fn_off_tile_rect_) return;
+
+            PWRect ref_rc{};
+            if (!smart_fill_clip_ref_local_rect(bounds_, ref_ox_, ref_oy_, ref_w_, ref_h_,
+                                                cx0, cy0, cx1, cy1, ref_rc)) {
+                return;
+            }
+
             auto* ff_bytes = reinterpret_cast<uint8_t*>(ff_);
             auto* fl_beg = *reinterpret_cast<uint32_t**>(ff_bytes + 0x70);
             auto* fl_end = *reinterpret_cast<uint32_t**>(ff_bytes + 0x78);
             const ptrdiff_t fl_cnt = (fl_beg && fl_end > fl_beg) ? (fl_end - fl_beg) : 0;
 
-            const int32_t c_x0 = std::max(std::max(0, bounds_.left), cx0);
-            const int32_t c_y0 = std::max(std::max(0, bounds_.top),  cy0);
-            const int32_t c_x1 = std::min(std::min(ref_w_, bounds_.right),  cx1);
-            const int32_t c_y1 = std::min(std::min(ref_h_, bounds_.bottom), cy1);
-            if (c_x0 >= c_x1 || c_y0 >= c_y1) return;
-
-            for (int32_t ty = c_y0 & ~255; ty < c_y1; ty += 256) {
-                for (int32_t tx = c_x0 & ~255; tx < c_x1; tx += 256) {
-                    const int32_t tidx = b_->fn_off_tile_idx_(ref_off_, tx - ref_ox_, ty - ref_oy_);
+            for (int32_t rty = ref_rc.top & ~255; rty < ref_rc.bottom; rty += 256) {
+                for (int32_t rtx = ref_rc.left & ~255; rtx < ref_rc.right; rtx += 256) {
+                    const int32_t tidx = b_->fn_off_tile_idx_(ref_off_, rtx, rty);
                     if (tidx >= 0 && tidx < fl_cnt) {
                         if ((fl_beg[tidx] & 1u) != 0u) continue;
                         PWRect trc{};
                         b_->fn_off_tile_rect_(ref_off_, &trc, tidx);
-                        b_->fn_render_ref_rect_(ff_, &trc);
+                        render_one_ref_tile(trc);
                         fl_beg[tidx] |= 1u;
                     } else {
-                        PWRect trc{ tx, ty, std::min(tx + 256, ref_w_), std::min(ty + 256, ref_h_) };
-                        b_->fn_render_ref_rect_(ff_, &trc);
+                        PWRect trc{ rtx, rty, std::min(rtx + 256, ref_w_), std::min(rty + 256, ref_h_) };
+                        render_one_ref_tile(trc);
                     }
                 }
             }
         }
 
         const CspSmartFillBridge* b_;
-        void*   ff_;
-        void*   ref_off_;
-        int32_t ref_ox_, ref_oy_;
-        int32_t ref_w_ = 0, ref_h_ = 0;
-        bool    is_multi_;
-        void*   sel_off_;
-        int32_t sel_ox_, sel_oy_;
-        int32_t sel_w_ = 0, sel_h_ = 0;
-        PWRect  bounds_;
+        void*    ff_;
+        void*    ref_off_;
+        int32_t  ref_ox_, ref_oy_;
+        int32_t  ref_w_ = 0, ref_h_ = 0;
+        bool     is_multi_;
+        void*    vec_off_;
+        void*    single_layer_;
+        uint8_t* single_layer_ctrl_;
+        void*    sel_off_;
+        int32_t  sel_ox_, sel_oy_;
+        int32_t  sel_w_ = 0, sel_h_ = 0;
+        PWRect   bounds_;
         CachedSnapshotTileSource* recorder_;
-        mutable int32_t last_rbpp_ = -1;
-        mutable int32_t last_abpp_ = -1;
+        mutable int32_t  last_rbpp_      = -1;
+        mutable int32_t  last_abpp_      = -1;
+        mutable uint32_t rendered_tiles_ = 0u;
     };
 
     class CspTileSink final : public sf::fill::smart::SmartTileSink {
@@ -1725,10 +1833,11 @@ private:
                     async_job_->max_gap_px);
                 async_job_->done = true;
                 async_pending_.store(false, std::memory_order_release);
-                active_->trace         = std::move(async_job_->trace);
-                active_->leak_pins     = std::move(async_job_->result.leak_pins);
-                active_->pinch_pins    = std::move(async_job_->result.pinch_pins);
-                active_->filled_pixels = async_job_->result.filled_pixels;
+                active_->trace              = std::move(async_job_->trace);
+                active_->leak_pins          = std::move(async_job_->result.leak_pins);
+                active_->pinch_pins         = std::move(async_job_->result.pinch_pins);
+                active_->filled_pixels      = async_job_->result.filled_pixels;
+                active_->last_border_leaked = async_job_->result.border_leaked;
                 async_job_.reset();
             }
         }
@@ -1757,6 +1866,8 @@ private:
         if (active_->hist.size() > 32u) active_->hist.erase(active_->hist.begin());
 
         if (mode == SmartFillPinHitKind::LeakPin) {
+            const uint64_t prev_filled     = active_->filled_pixels;
+            const bool     was_border_leak = active_->last_border_leaked;
             struct PlacedDam {
                 SmartFillLeakPin pin;
                 size_t           op_idx = 0u;
@@ -1793,6 +1904,21 @@ private:
                 }
                 if (upgraded_any) {
                     apply_session_refill(cfg);
+                }
+                // If click landed inside the gap throat so the dam sealed the room AWAY from seed_x/y
+                // (leaving the huge border-leaking exterior filled), flip seed into the detached chamber!
+                if (was_border_leak && (active_->last_border_leaked || active_->filled_pixels * 2ULL > prev_filled)) {
+                    for (const auto& pd : placed) {
+                        if (!pd.pin.has_room_seed) continue;
+                        uint64_t room_filled = 0ULL;
+                        if (preview_filled_count(active_->ops, pd.pin.room_seed_x, pd.pin.room_seed_y, room_filled) &&
+                            room_filled > 0ULL && room_filled * 2ULL < active_->filled_pixels) {
+                            active_->seed_x = pd.pin.room_seed_x;
+                            active_->seed_y = pd.pin.room_seed_y;
+                            apply_session_refill(cfg);
+                            break;
+                        }
+                    }
                 }
                 wchar_t msg[144]{};
                 if (active_->leak_pins.empty()) {
@@ -1866,6 +1992,8 @@ private:
         if (active_->hist.size() > 32u) active_->hist.erase(active_->hist.begin());
 
         if (hit.kind == SmartFillPinHitKind::LeakPin && hit.index < active_->leak_pins.size()) {
+            const uint64_t prev_filled     = active_->filled_pixels;
+            const bool     was_border_leak = active_->last_border_leaked;
             const SmartFillLeakPin pin = active_->leak_pins[hit.index];
             SmartFillVirtualOp op{};
             op.kind  = SmartFillOpKind::Dam;
@@ -1889,6 +2017,18 @@ private:
                 if (still_near && !pin.disc_cells.empty()) {
                     active_->ops.back().cells = pin.disc_cells;
                     apply_session_refill(cfg);
+                }
+                // Guard against throat-side seed inversion: if the dam separated the detached chamber
+                // from seed_x/y and left the huge border-leaking exterior filled, flip seed into room_seed!
+                if (was_border_leak && pin.has_room_seed &&
+                    (active_->last_border_leaked || active_->filled_pixels * 2ULL > prev_filled)) {
+                    uint64_t room_filled = 0ULL;
+                    if (preview_filled_count(active_->ops, pin.room_seed_x, pin.room_seed_y, room_filled) &&
+                        room_filled > 0ULL && room_filled * 2ULL < active_->filled_pixels) {
+                        active_->seed_x = pin.room_seed_x;
+                        active_->seed_y = pin.room_seed_y;
+                        apply_session_refill(cfg);
+                    }
                 }
                 wchar_t msg[128]{};
                 if (active_->leak_pins.empty()) {
@@ -2106,14 +2246,39 @@ private:
         );
 
         // 4. Atomic native Undo(1) + CommitFill(phase=3) with RedoRecovery capture suppressed!
+        const uint64_t prev_filled = active_->filled_pixels;
+        LARGE_INTEGER rt0{}, rt1{}, rfreq{};
+        QueryPerformanceCounter(&rt0);
         const bool committed = apply_atomic_csp_swap_seh(new_mask, new_dirty);
+        QueryPerformanceCounter(&rt1);
+        QueryPerformanceFrequency(&rfreq);
         sp_release(new_mask);
+        if (const char* bp = paths::smart_fill_bench_u8(); bp && bp[0]) {
+            FILE* f = nullptr;
+            if (fopen_s(&f, bp, "a") == 0 && f) {
+                const double swap_ms = (rfreq.QuadPart > 0)
+                    ? static_cast<double>(rt1.QuadPart - rt0.QuadPart) * 1000.0 / static_cast<double>(rfreq.QuadPart)
+                    : 0.0;
+                std::fprintf(f, "t=%llu [SMART-REFILL] ops=%zu filled=%llu->%llu dirty=%dx%d pins=%zu ok=%d swap_ms=%.2f\n",
+                    static_cast<unsigned long long>(GetTickCount64()),
+                    active_->ops.size(),
+                    static_cast<unsigned long long>(prev_filled),
+                    static_cast<unsigned long long>(analysis.filled_pixels),
+                    new_dirty.right - new_dirty.left,
+                    new_dirty.bottom - new_dirty.top,
+                    analysis.leak_pins.size(),
+                    committed ? 1 : 0,
+                    swap_ms);
+                std::fclose(f);
+            }
+        }
         if (!committed) return false;
 
         active_->trace                 = std::move(tr);
         active_->leak_pins             = std::move(analysis.leak_pins);
         active_->pinch_pins            = std::move(analysis.pinch_pins);
         active_->filled_pixels         = analysis.filled_pixels;
+        active_->last_border_leaked    = analysis.border_leaked;
         active_->committed_undo_cursor = read_undo_cursor_seh(active_->canvas_model.ptr);
         invalidate_canvas();
         return true;
@@ -2228,7 +2393,7 @@ private:
             return false;
         }
         if ((flags & 0x40000u) != 0u) return false;
-        if (((flags & 0x10u) != 0u && vec_off != nullptr) || (flags & 0x100000u) != 0u) return false;
+        if (vec_off != nullptr || (flags & 0x100000u) != 0u) return false;
         if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return false;
 
         void* ref_off = *reinterpret_cast<void**>(ff + 0xC0);
@@ -2236,6 +2401,8 @@ private:
         const int32_t ref_ox = *reinterpret_cast<const int32_t*>(ff + 0xD0);
         const int32_t ref_oy = *reinterpret_cast<const int32_t*>(ff + 0xD4);
         const bool is_multi  = (*reinterpret_cast<void**>(ff + 0xD8) != nullptr);
+        void*    single_layer      = *reinterpret_cast<void**>(ff + 0xF8);
+        uint8_t* single_layer_ctrl = *reinterpret_cast<uint8_t**>(ff + 0x100);
 
         const BoostSharedPtr sel_sp_raw{
             *reinterpret_cast<void**>(ff + 0x110),
@@ -2263,7 +2430,8 @@ private:
             snap->reset(bounds.right - bounds.left, bounds.bottom - bounds.top, sel_off != nullptr);
         }
 
-        CspTileSource src(this, self, ref_off, ref_ox, ref_oy, is_multi, sel_off, sel_ox, sel_oy, bounds, snap.get());
+        CspTileSource src(this, self, ref_off, ref_ox, ref_oy, is_multi, vec_off,
+                          single_layer, single_layer_ctrl, sel_off, sel_ox, sel_oy, bounds, snap.get());
         const int32_t local_sx = seed_x - bounds.left;
         const int32_t local_sy = seed_y - bounds.top;
 
@@ -2283,9 +2451,10 @@ private:
             auto probe = src.readInputTile(sw_x0, sw_y0, sw_x1 - sw_x0, sw_y1 - sw_y0);
             if (probe.ok() && !probe.value().pixels.empty()) {
                 seed_px = probe.value().at(local_sx - sw_x0, local_sy - sw_y0);
+                const bool single_transparent = (!is_multi && src.last_probe_abpp() == 1);
                 sf::fill::smart::SmartFillMode prelim_solve = sf::fill::smart::SmartFillMode::SameTransparent;
                 sf::fill::smart::SmartFillMode prelim_out   = sf::fill::smart::SmartFillMode::SameTransparent;
-                choose_smart_fill_modes(cfg.smart_fill_mode, is_multi, seed_px.a, prelim_solve, prelim_out);
+                choose_smart_fill_modes(cfg.smart_fill_mode, is_multi, seed_px.a, prelim_solve, prelim_out, single_transparent);
                 resolved_seed_px = sf::fill::smart::resolveSeedPx(
                     sf::fill::smart::viewOf(probe.value()),
                     local_sx - sw_x0, local_sy - sw_y0,
@@ -2298,9 +2467,10 @@ private:
             }
         }
 
+        const bool single_transparent = (!is_multi && src.last_probe_abpp() == 1);
         sf::fill::smart::SmartFillOptions opts;
         sf::fill::smart::SmartFillMode out_mode = sf::fill::smart::SmartFillMode::SameTransparent;
-        choose_smart_fill_modes(cfg.smart_fill_mode, is_multi, resolved_seed_px.a, opts.mode, out_mode);
+        choose_smart_fill_modes(cfg.smart_fill_mode, is_multi, resolved_seed_px.a, opts.mode, out_mode, single_transparent);
 
         opts.fillColor = sf::fill::smart::Rgb8{255, 255, 255};
         opts.erase     = false;
@@ -2374,6 +2544,20 @@ private:
         *reinterpret_cast<int32_t*>(ff + 0x1F4) = 0; // m_canceled = 0
         const bool use_behind = !binarize_aa && smart_fill_should_use_behind(cfg.smart_fill_mode, resolved_seed_px.a);
         last_exec_use_behind_ = use_behind;
+        last_exec_diag_.flags            = flags;
+        last_exec_diag_.has_single_layer = (single_layer != nullptr) ? 1 : 0;
+        last_exec_diag_.ref_ox           = ref_ox;
+        last_exec_diag_.ref_oy           = ref_oy;
+        last_exec_diag_.ref_w            = src.ref_w();
+        last_exec_diag_.ref_h            = src.ref_h();
+        last_exec_diag_.rbpp             = src.last_probe_rbpp();
+        last_exec_diag_.abpp             = src.last_probe_abpp();
+        last_exec_diag_.seed_rgba        = static_cast<uint32_t>(seed_px.r)
+                                         | (static_cast<uint32_t>(seed_px.g) << 8)
+                                         | (static_cast<uint32_t>(seed_px.b) << 16)
+                                         | (static_cast<uint32_t>(seed_px.a) << 24);
+        last_exec_diag_.rendered_tiles   = src.rendered_tiles_count();
+        last_exec_diag_.used_behind      = use_behind ? 1 : 0;
 
         if (want_retro && out_sp->ptr != nullptr && snap && !snap->truncated()) {
             if (!pending_) {
@@ -2427,26 +2611,30 @@ private:
         }
     }
 
-    using Void1Fn         = void(__fastcall*)(void*);
-    using Int1Fn          = int32_t(__fastcall*)(void*);
-    using Ptr1Fn          = uint8_t*(__fastcall*)(void*);
-    using RenderRefRectFn = void(__fastcall*)(void*, const PWRect*);
-    using OffTileIdxFn    = int32_t(__fastcall*)(void*, int32_t, int32_t);
-    using OffTileRectFn   = void(__fastcall*)(void*, PWRect*, int32_t);
-    using OffCreateSpFn   = BoostSharedPtr*(__fastcall*)(BoostSharedPtr*);
-    using OffInitAlphaFn  = void(__fastcall*)(void*, int32_t, int32_t, int32_t);
-    using OffClipSelFn    = void(__fastcall*)(void*, void*, int32_t, int32_t);
-    using LockCtorFn      = void(__fastcall*)(void*, void*);
-    using LockRectFn      = int32_t(__fastcall*)(void*, int32_t, const int32_t*);
-    using LockSeekFn      = int32_t(__fastcall*)(void*, int32_t, int32_t);
-    using IterCtorFn      = void(__fastcall*)(void*, void*, int32_t);
-    using IterNextFn      = int32_t(__fastcall*)(void*, int32_t*);
-    using UndoGetStackFn  = BoostSharedPtr*(__fastcall*)(void*, BoostSharedPtr*);
-    using UndoCountFn     = void(__fastcall*)(void*, int32_t);
-    using UndoCmdCreateFn = BoostSharedPtr*(__fastcall*)(BoostSharedPtr*, int32_t);
+    using Void1Fn               = void(__fastcall*)(void*);
+    using Int1Fn                = int32_t(__fastcall*)(void*);
+    using Ptr1Fn                = uint8_t*(__fastcall*)(void*);
+    using RenderRefRectFn       = void(__fastcall*)(void*, const PWRect*);
+    using LayerIsEditingMaskFn  = int32_t(__fastcall*)(void*);
+    using LayerEnsureRenderedFn = void(__fastcall*)(BoostSharedPtr*, const PWRect*, int32_t, int32_t);
+    using OffTileIdxFn          = int32_t(__fastcall*)(void*, int32_t, int32_t);
+    using OffTileRectFn         = void(__fastcall*)(void*, PWRect*, int32_t);
+    using OffCreateSpFn         = BoostSharedPtr*(__fastcall*)(BoostSharedPtr*);
+    using OffInitAlphaFn        = void(__fastcall*)(void*, int32_t, int32_t, int32_t);
+    using OffClipSelFn          = void(__fastcall*)(void*, void*, int32_t, int32_t);
+    using LockCtorFn            = void(__fastcall*)(void*, void*);
+    using LockRectFn            = int32_t(__fastcall*)(void*, int32_t, const int32_t*);
+    using LockSeekFn            = int32_t(__fastcall*)(void*, int32_t, int32_t);
+    using IterCtorFn            = void(__fastcall*)(void*, void*, int32_t);
+    using IterNextFn            = int32_t(__fastcall*)(void*, int32_t*);
+    using UndoGetStackFn        = BoostSharedPtr*(__fastcall*)(void*, BoostSharedPtr*);
+    using UndoCountFn           = void(__fastcall*)(void*, int32_t);
+    using UndoCmdCreateFn       = BoostSharedPtr*(__fastcall*)(BoostSharedPtr*, int32_t);
 
-    RenderRefRectFn fn_render_ref_rect_ = nullptr;
-    OffTileIdxFn    fn_off_tile_idx_    = nullptr;
+    RenderRefRectFn       fn_render_ref_rect_       = nullptr;
+    LayerIsEditingMaskFn  fn_layer_is_editing_mask_ = nullptr;
+    LayerEnsureRenderedFn fn_layer_ensure_rendered_ = nullptr;
+    OffTileIdxFn          fn_off_tile_idx_          = nullptr;
     OffTileRectFn   fn_off_tile_rect_   = nullptr;
     OffCreateSpFn   fn_off_create_sp_   = nullptr;
     OffInitAlphaFn  fn_off_init_alpha_  = nullptr;
@@ -2483,6 +2671,7 @@ private:
     bool                       in_retro_recommit_ = false;
     bool                       last_exec_use_behind_ = false;
     bool                       stroke_mixed_behind_ = false;
+    SmartFillLastExecDiag      last_exec_diag_{};
     std::atomic<DWORD>         commit_use_behind_tid_{ 0u };
     SmartFillPinHit            hovered_{};
     SmartFillPinDragSelect     pin_drag_{};

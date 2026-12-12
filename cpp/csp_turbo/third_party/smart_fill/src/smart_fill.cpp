@@ -342,11 +342,13 @@ bool tileAllMatchesSeed(const ImageRgba8& img, Rgba8 seedPx, SmartFillMode mode)
     }
     return true;
   }
-  const bool rgbOnly = (mode == SmartFillMode::SameOpaque);
-  const std::uint32_t mask = rgbOnly ? 0x00FFFFFFu : 0xFFFFFFFFu;
+  // Never ignore alpha in SameOpaque: on transparent layers or multi-layer canvases with Paper
+  // hidden, transparent (0,0,0,0) tiles MUST NOT match an opaque black (0,0,0,255) seed!
+  const Rgba8 targetPx =
+      (mode == SmartFillMode::SameOpaque) ? Rgba8{seedPx.r, seedPx.g, seedPx.b, 255} : seedPx;
+  constexpr std::uint32_t mask = 0xFFFFFFFFu;
   std::uint32_t seedPacked = 0;
-  std::memcpy(&seedPacked, &seedPx, 4);
-  seedPacked &= mask;
+  std::memcpy(&seedPacked, &targetPx, 4);
   std::size_t i = 0;
 #if defined(__AVX2__)
   const __m256i vMask = _mm256_set1_epi32(static_cast<int>(mask));
@@ -856,7 +858,7 @@ RectI initialRawSeedBbox(CachedTileReader& reader, std::int32_t width, std::int3
       return nullptr;
     }
     const std::vector<std::uint8_t>* ov = nullptr;
-    if (keepPathAH8) {
+    {
       Result<const std::vector<std::uint8_t>*> oRes = reader.overrideAt(tx, ty);
       if (!oRes.ok()) {
         readErr = oRes.error();
@@ -911,6 +913,19 @@ RectI initialRawSeedBbox(CachedTileReader& reader, std::int32_t width, std::int3
       for (std::size_t i = 0; i < n; ++i) {
         if (bPtr[i] != 0 && p32[i] == targetPacked) {
           vis[i] = 2;
+        }
+      }
+    }
+    if (ov != nullptr) {
+      const std::uint8_t* oPtr = ov->data();
+      const std::size_t on = std::min(n, ov->size());
+      for (std::size_t i = 0; i < on; ++i) {
+        if (oPtr[i] == 1) {
+          vis[i] = 0;
+        } else if (oPtr[i] == 2) {
+          if (bound == nullptr || i >= bound->size() || (*bound)[i] != 0) {
+            vis[i] = 2;
+          }
         }
       }
     }

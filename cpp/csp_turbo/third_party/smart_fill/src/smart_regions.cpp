@@ -249,8 +249,76 @@ bool valleyHeightCompatible(std::int32_t hv, std::int32_t nv) noexcept {
          (hv <= kShallowValBound && nv <= kShallowValBound);
 }
 
+struct VmZeroExitGuard {
+  std::span<const std::uint8_t> h8;
+  std::int32_t w = 0;
+  std::int32_t h = 0;
+  bool enabled = false;
+  std::vector<std::uint8_t> zeroState;  // 0=unseen, 1=approved tiny tip pocket, 2=rejected big/border
+  std::vector<std::pair<std::int32_t, std::int32_t>> q;
+
+  bool allowExitToZero(std::int32_t sx, std::int32_t sy) {
+    if (!enabled) {
+      return true;
+    }
+    const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    const std::size_t si = idx2d(sx, sy, w);
+    if (zeroState.empty()) {
+      zeroState.assign(n, 0);
+      q.reserve(264);
+    }
+    if (zeroState[si] != 0) {
+      return zeroState[si] == 1;
+    }
+    const std::uint8_t* hPtr = h8.data();
+    q.clear();
+    zeroState[si] = 3;
+    q.emplace_back(sx, sy);
+    std::int32_t minX = sx, maxX = sx, minY = sy, maxY = sy;
+    bool ok = true;
+    std::size_t qh = 0;
+    while (qh < q.size() && ok) {
+      const auto [px, py] = q[qh++];
+      if (px == 0 || px + 1 == w || py == 0 || py + 1 == h) {
+        ok = false;
+      }
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+      if (!ok || q.size() > 256 || (maxX - minX) > 34 || (maxY - minY) > 34) {
+        ok = false;
+        break;
+      }
+      for (const CardinalBackDir& de : kCardinalBackDirs) {
+        const std::int32_t nx = px + de.dx;
+        const std::int32_t ny = py + de.dy;
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const std::size_t ni = idx2d(nx, ny, w);
+        if (hPtr[ni] == 0) {
+          if (zeroState[ni] == 2) {
+            ok = false;
+            break;
+          }
+          if (zeroState[ni] == 0) {
+            zeroState[ni] = 3;
+            q.emplace_back(nx, ny);
+          }
+        }
+      }
+    }
+    const std::uint8_t mark =
+        (ok && q.size() <= 256 && (maxX - minX) <= 34 && (maxY - minY) <= 34) ? 1 : 2;
+    for (const auto& [px, py] : q) {
+      zeroState[idx2d(px, py, w)] = mark;
+    }
+    return mark == 1;
+  }
+};
+
 void expandSingleVmPixel(const FloodContext& ctx, std::int32_t x, std::int32_t y,
-                         std::span<const std::int8_t> lab, std::vector<RegionSpan>& stack) {
+                         std::span<const std::int8_t> lab, std::vector<RegionSpan>& stack,
+                         VmZeroExitGuard& zeroGuard) {
   const std::int32_t hv = ctx.h8[idx2d(x, y, ctx.w)];
   constexpr std::array<std::pair<std::int32_t, std::int32_t>, 4> kCard = {
       {{-1, 0}, {1, 0}, {0, -1}, {0, 1}}};
@@ -263,6 +331,11 @@ void expandSingleVmPixel(const FloodContext& ctx, std::int32_t x, std::int32_t y
     const std::size_t ni = idx2d(nx, ny, ctx.w);
     if ((ctx.h8[ni] == 0 || (ctx.hasVm && ctx.vm[ni] != 0)) && lab[ni] == 0 &&
         valleyHeightCompatible(hv, ctx.h8[ni])) {
+      // Never let a dry-grain / soft-stroke vm channel (hv > 0) tunnel across a solid stroke
+      // into a separate large (>256 px) or border-touching h8 == 0 exterior!
+      if (hv > 0 && ctx.h8[ni] == 0 && !zeroGuard.allowExitToZero(nx, ny)) {
+        continue;
+      }
       stack.push_back(RegionSpan{ny, nx, nx, -1, 0, -1, false});
     }
   }
@@ -355,6 +428,7 @@ std::vector<std::int8_t> floodRegionsIntoLab(std::span<const std::uint8_t> h8,
     return lab;
   }
   const FloodContext ctx{.h8 = h8, .vm = vm, .w = w, .h = h, .hasAa = hasAa, .hasVm = hasVm};
+  VmZeroExitGuard zeroGuard{.h8 = h8, .w = w, .h = h, .enabled = (h8[si] == 0)};
   std::vector<RegionSpan> stack;
   stack.reserve(4096);
   stack.push_back(RegionSpan{seedY, seedX, seedX, -1, 0, -1, false});
@@ -381,7 +455,7 @@ std::vector<std::int8_t> floodRegionsIntoLab(std::span<const std::uint8_t> h8,
       } else if (hasVm && vmPtr[rowOff + static_cast<std::size_t>(x)] != 0 &&
                  (!sp.fromZero || hRow[x] <= kShallowValBound)) {
         lRow[x] = 1;
-        expandSingleVmPixel(ctx, x, sp.y, lab, stack);
+        expandSingleVmPixel(ctx, x, sp.y, lab, stack, zeroGuard);
         ++x;
       } else {
         ++x;
@@ -771,13 +845,15 @@ struct SpeckRescueTier {
 // isolated dry-grain / soft-fringe h8==0 pockets trapped near lab==1 so they do not become bogus
 // lab0==2 watershed seeds inside translucent textured brush strokes.
 void runZeroSpeckRescuePass(std::vector<std::int8_t>& lab, std::span<const std::uint8_t> h8,
-                            std::span<const std::uint8_t> bgO,
+                            std::span<const std::uint8_t> vm, std::span<const std::uint8_t> bgO,
                             std::span<const std::uint8_t> outsideZone, std::int32_t w,
-                            std::int32_t h, const SpeckRescueTier& tier,
+                            std::int32_t h, bool hasAa, const SpeckRescueTier& tier,
                             std::vector<std::pair<std::int32_t, std::int32_t>>& rescuedOut) {
   const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
   const std::int8_t* lPtr = lab.data();
   const std::uint8_t* hPtr = h8.data();
+  const bool hasVm = !vm.empty();
+  const std::uint8_t* vmPtr = hasVm ? vm.data() : nullptr;
   const std::uint8_t* bgPtr = bgO.empty() ? nullptr : bgO.data();
   const std::uint8_t* ozPtr = outsideZone.empty() ? nullptr : outsideZone.data();
 
@@ -1107,6 +1183,38 @@ void runZeroSpeckRescuePass(std::vector<std::int8_t>& lab, std::span<const std::
             isoQ.push_back(BfsNode{nx, ny, nd});
           }
         }
+        // Also check Stage-2 region steps (8-connected AA-skirt / mouth / vm valley bridges) so
+        // Step 3 isolation matches Step 4 traversal and never approves a speck that bridges outside!
+        const std::size_t curIdx = idx2d(cur.x, cur.y, w);
+        if (isolated && (hPtr[curIdx] == 0 || (hasVm && vmPtr[curIdx] != 0))) {
+          constexpr std::array<std::pair<std::int32_t, std::int32_t>, 8> kStep8 = {
+              {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {-1, 1}, {1, -1}, {1, 1}}};
+          for (const auto& [sdy, sdx] : kStep8) {
+            const std::int32_t nx = cur.x + sdx;
+            const std::int32_t ny = cur.y + sdy;
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            const std::size_t ni = idx2d(nx, ny, w);
+            if (lPtr[ni] == 1 || isoStamp[ni] == curStamp) continue;
+            const std::uint8_t hv = hPtr[ni];
+            if (hv != 0 && (!hasVm || vmPtr[ni] == 0)) continue;
+            if (!canStepRegionPixel(h8, vm, w, h, hasAa, hasVm, cur.x, cur.y, sdx, sdy)) continue;
+            if (nx == 0 || nx + 1 == w || ny == 0 || ny + 1 == h || lPtr[ni] == 2 ||
+                (bgPtr != nullptr && bgPtr[ni] != 0) || (ozPtr != nullptr && ozPtr[ni] != 0)) {
+              isolated = false;
+              break;
+            }
+            if (hv == 0 && candTiny[ni] == 0) {
+              if (compState[ni] == 2 || !isSmallUnreachedZeroComp(nx, ny)) {
+                isolated = false;
+                break;
+              }
+            }
+            isoStamp[ni] = curStamp;
+            if (nd < tier.maxIsoDist) {
+              isoQ.push_back(BfsNode{nx, ny, nd});
+            }
+          }
+        }
       }
       if (!isolated) {
         alive[ci] = 0;
@@ -1159,7 +1267,7 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
       .maxIsoZeroArea = 64,
       .maxIsoZeroSpan = 16,
   };
-  runZeroSpeckRescuePass(lab, h8, bgO, outsideZone, w, h, kFringeTier, rescued);
+  runZeroSpeckRescuePass(lab, h8, vm, bgO, outsideZone, w, h, hasAa, kFringeTier, rescued);
 
   // Tier 2: Tiny dry-grain micro-pores inside heavy textured strokes (25..48 <= 40% of peak >= 96,
   // or 49..96 <= 40% of heavy core >= 160; strictly tiny area <= 32, span <= 10 so real enclosed
@@ -1179,15 +1287,69 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
       .maxIsoZeroArea = 32,
       .maxIsoZeroSpan = 12,
   };
-  runZeroSpeckRescuePass(lab, h8, bgO, outsideZone, w, h, kMicroPoreTier, rescued);
+  runZeroSpeckRescuePass(lab, h8, vm, bgO, outsideZone, w, h, hasAa, kMicroPoreTier, rescued);
 
-  // Step 4: Resume Stage 2 zero/vm region flooding from newly rescued interior specks so any
-  // contiguous acute valley channel past a rescued pocket (e.g. textured/charcoal tips) fills cleanly.
+  // Step 4: Resume Stage 2 valley/tip flooding from newly rescued interior specks so any
+  // contiguous acute valley channel past a rescued pocket (e.g. textured/charcoal tips) fills cleanly,
+  // while strictly refusing to breach into any border-touching or large (> 256 px) exterior zero pocket!
   if (!rescued.empty()) {
     const std::uint8_t* hPtr = h8.data();
     const std::uint8_t* bgPtr = bgO.empty() ? nullptr : bgO.data();
     const bool hasVm = !vm.empty();
     const std::uint8_t* ozPtr = outsideZone.empty() ? nullptr : outsideZone.data();
+    std::vector<std::uint8_t> step4ZeroState;  // 0=unseen, 1=approved tiny, 2=rejected big/border
+    std::vector<std::pair<std::int32_t, std::int32_t>> zq;
+    auto isBoundedTipZeroComp = [&](std::int32_t sx, std::int32_t sy) -> bool {
+      const std::size_t si = idx2d(sx, sy, w);
+      if (step4ZeroState.empty()) {
+        step4ZeroState.assign(n, 0);
+        zq.reserve(264);
+      }
+      if (step4ZeroState[si] != 0) return step4ZeroState[si] == 1;
+      zq.clear();
+      step4ZeroState[si] = 3;
+      zq.emplace_back(sx, sy);
+      std::int32_t minX = sx, maxX = sx, minY = sy, maxY = sy;
+      bool ok = true;
+      std::size_t zh = 0;
+      while (zh < zq.size() && ok) {
+        const auto [px, py] = zq[zh++];
+        const std::size_t pi = idx2d(px, py, w);
+        if (px == 0 || px + 1 == w || py == 0 || py + 1 == h) ok = false;
+        if (bgPtr != nullptr && bgPtr[pi] != 0) ok = false;
+        if (ozPtr != nullptr && ozPtr[pi] != 0) ok = false;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+        if (!ok || zq.size() > 256 || (maxX - minX) > 34 || (maxY - minY) > 34) {
+          ok = false;
+          break;
+        }
+        for (const CardinalBackDir& de : kCardinalBackDirs) {
+          const std::int32_t nx = px + de.dx;
+          const std::int32_t ny = py + de.dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const std::size_t ni = idx2d(nx, ny, w);
+          if (lab[ni] == 0 && hPtr[ni] == 0) {
+            if (step4ZeroState[ni] == 2) {
+              ok = false;
+              break;
+            }
+            if (step4ZeroState[ni] == 0) {
+              step4ZeroState[ni] = 3;
+              zq.emplace_back(nx, ny);
+            }
+          }
+        }
+      }
+      const std::uint8_t mark =
+          (ok && zq.size() <= 256 && (maxX - minX) <= 34 && (maxY - minY) <= 34) ? 1 : 2;
+      for (const auto& [px, py] : zq) {
+        step4ZeroState[idx2d(px, py, w)] = mark;
+      }
+      return mark == 1;
+    };
     constexpr std::array<std::pair<std::int32_t, std::int32_t>, 8> kNbr8 = {
         {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {-1, 1}, {1, -1}, {1, 1}}};
     std::size_t rh = 0;
@@ -1202,10 +1364,10 @@ void rescueTrappedZeroSpecks(std::vector<std::int8_t>& lab, std::span<const std:
         if (bgPtr != nullptr && bgPtr[ni] != 0) continue;
         if (ozPtr != nullptr && ozPtr[ni] != 0) continue;
         if (hPtr[ni] != 0 && (!hasVm || vm[ni] == 0)) continue;
-        if (canStepRegionPixel(h8, vm, w, h, hasAa, hasVm, cx, cy, dx, dy)) {
-          lab[ni] = 1;
-          rescued.emplace_back(nx, ny);
-        }
+        if (!canStepRegionPixel(h8, vm, w, h, hasAa, hasVm, cx, cy, dx, dy)) continue;
+        if (hPtr[ni] == 0 && !isBoundedTipZeroComp(nx, ny)) continue;
+        lab[ni] = 1;
+        rescued.emplace_back(nx, ny);
       }
     }
   }
