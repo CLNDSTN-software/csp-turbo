@@ -180,6 +180,7 @@ struct OpaqueBase {
   std::vector<std::uint8_t> active;
   bool anyActive = false;
   bool anyNonZero = false;
+  bool anyTransparent = false;
 };
 
 [[nodiscard]] constexpr std::int32_t toleranceReach(std::int32_t tolerance) noexcept {

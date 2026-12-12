@@ -124,6 +124,12 @@ OpaqueBase buildOpaqueBase(const ImageView& img, Rgba8 seedPx,
     const std::uint8_t* amRow = amPtr ? (amPtr + rowOff) : nullptr;
     for (std::int32_t x = 0; x < b.w; ++x) {
       const Rgba8 p = srcRow[x];
+      if (p.a == 0) {
+        b.anyTransparent = true;
+        diffRow[x] = Vec3i16{.x = 0, .y = 0, .z = 0};
+        d2Row[x] = 0;
+        continue;
+      }
       const auto dx = static_cast<std::int16_t>(sr - static_cast<int>(p.r));
       const auto dy = static_cast<std::int16_t>(sg - static_cast<int>(p.g));
       const auto dz = static_cast<std::int16_t>(sb - static_cast<int>(p.b));
@@ -723,13 +729,40 @@ RayPropResult rayProp3x3(std::span<const Vec3i16> diffI, std::span<const std::in
 UnmixResult unmixOpaqueTile(const ImageView& img, Rgba8 seedPx, std::span<const Rgb8> candInks,
                             std::span<const std::uint8_t> activeMask, std::int32_t tolerance) {
   const OpaqueBase b = buildOpaqueBase(img, seedPx, activeMask);
+  UnmixResult out;
+  bool usedPathC = false;
   if (!candInks.empty()) {
     const std::vector<Vec3d> kVecs = inkVectorsFromSeed(seedPx, candInks);
     if (!kVecs.empty()) {
-      return unmixPathC(img, b, kVecs, activeMask, tolerance);
+      out = unmixPathC(img, b, kVecs, activeMask, tolerance);
+      usedPathC = true;
     }
   }
-  return unmixPathD(img, seedPx, b, activeMask, tolerance);
+  if (!usedPathC) {
+    out = unmixPathD(img, seedPx, b, activeMask, tolerance);
+  }
+  if (b.anyTransparent) {
+    const bool hasBg = !out.bgO.empty();
+    const bool hasInfo = out.info.has_value();
+    for (std::int32_t y = 0; y < b.h; ++y) {
+      const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(b.w);
+      const Rgba8* srcRow = img.data + static_cast<std::size_t>(y) * static_cast<std::size_t>(img.stride);
+      for (std::int32_t x = 0; x < b.w; ++x) {
+        if (srcRow[x].a == 0) {
+          const std::size_t i = rowOff + static_cast<std::size_t>(x);
+          out.wF[i] = 0.0;
+          out.aInkF[i] = 0.0;
+          out.h8[i] = 255;
+          if (hasBg) out.bgO[i] = 0;
+          if (hasInfo) {
+            out.info->aF[i] = 1.0;
+            out.info->one[i] = 0;
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 }  // namespace sf::fill::smart

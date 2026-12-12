@@ -5882,11 +5882,14 @@ static int run_wave_b_audit_tests() {
             tbl.helper_rva("DockWindowManager::IsPaletteAttached") == 0x1CA7D60ULL &&
             tbl.helper_rva("DockWindowManager::CreateFloatingPaletteWindow") == 0x1C50AC0ULL &&
             tbl.helper_rva("PWWindow::ClampToMonitorWorkArea") == 0x1A196A0ULL &&
+            tbl.helper_rva("PWLayer::EnsureRendered") == 0x25A8260ULL &&
+            tbl.helper_rva("PWLayer::IsEditingMask") == 0x233B660ULL &&
             tbl.require_engine("Wave B Gate Check",
                 {"PWFloodFill::Execute", "PWBrushToolStroke::MergeAlpha15to8",
                  "PWOffscreenMipmap::Downsample_8bit", "TimelinePanel::InvalidatePlayhead",
                  "CIccParametricCurve::Apply"},
                 {"PWBrushDraw::GetStrokeOffscreen", "PWFloodFill::RenderRefRect",
+                 "PWLayer::EnsureRendered", "PWLayer::IsEditingMask",
                  "PWOffscreen::ClipSelection", "PWOffscreen::GetTileRect",
                  "ScopedLock::Unlock", "Cmd::GuardPopupCapture",
                  "Cmd::GuardGlobalLock", "Cmd::TargetCanPropagate"},
@@ -10962,6 +10965,345 @@ static int run_smart_fill_retro_unfill_tests() {
             if (!ok) {
                 std::printf("  [FAIL] 9 Ctrl+Shift Quick Unfill test failed (commits=%llu)!\n",
                             static_cast<unsigned long long>(br.quick_unfill_commits()));
+                ++fails;
+            }
+        }
+
+        // 10. Enclosed-space leak regressions: shifted ref_ox/oy tile clip, snapshot 33x33 guard,
+        //     virtual dam tight initBbox, and rescueTrappedZeroSpecks Step 3/4 vm-valley isolation!
+        {
+            bool ok = true;
+
+            // 10a. Shifted single-layer ref_ox/ref_oy tile-render clipping
+            PWRect clipped{};
+            const PWRect bounds3840{ 0, 0, 3840, 2160 };
+            ok = ok && smart_fill_clip_ref_local_rect(bounds3840, 120, 200, 600, 500, 512, 512, 768, 768, clipped);
+            ok = ok && (clipped.left == 392 && clipped.top == 312 && clipped.right == 600 && clipped.bottom == 500);
+            ok = ok && smart_fill_clip_ref_local_rect(bounds3840, -100, -50, 800, 800, 0, 0, 256, 256, clipped);
+            ok = ok && (clipped.left == 100 && clipped.top == 50 && clipped.right == 356 && clipped.bottom == 306);
+            ok = ok && !smart_fill_clip_ref_local_rect(bounds3840, 500, 500, 200, 200, 0, 0, 256, 256, clipped);
+
+            // 10b. Snapshot tile recorder must reject 33x33 seed probe at (256, 256) and accept full/edge tiles
+            ok = ok && !smart_fill_is_full_snapshot_tile(256, 256, 33, 33, 3840, 2160);
+            ok = ok && smart_fill_is_full_snapshot_tile(256, 256, 256, 256, 3840, 2160);
+            ok = ok && smart_fill_is_full_snapshot_tile(3584, 2048, 256, 112, 3840, 2160);
+            ok = ok && !smart_fill_is_full_snapshot_tile(16, 256, 256, 256, 3840, 2160);
+
+            // 10c. Virtual dam shrinks initialRawSeedBbox tightly (does not flood leaked 768x768 exterior!)
+            {
+                constexpr int32_t W = 768, H = 768;
+                CachedSnapshotTileSource snap;
+                snap.reset(W, H, false);
+                for (int32_t ty = 0; ty < H; ty += 256) {
+                    for (int32_t tx = 0; tx < W; tx += 256) {
+                        sf::fill::smart::ImageRgba8 img{};
+                        img.width = 256; img.height = 256;
+                        img.pixels.assign(256u * 256u, sf::fill::smart::Rgba8{0, 0, 0, 0});
+                        bool any = false;
+                        for (int32_t ly = 0; ly < 256; ++ly) {
+                            const int32_t y = ty + ly;
+                            for (int32_t lx = 0; lx < 256; ++lx) {
+                                const int32_t x = tx + lx;
+                                const bool on_top = (y >= 100 && y <= 103 && x >= 100 && x <= 220);
+                                const bool on_bot = (y >= 217 && y <= 220 && x >= 100 && x <= 220);
+                                const bool on_lft = (x >= 100 && x <= 103 && y >= 100 && y <= 220);
+                                const bool on_rgt = (x >= 217 && x <= 220 && y >= 100 && y <= 220 && (y < 156 || y > 163));
+                                if (on_top || on_bot || on_lft || on_rgt) {
+                                    img.pixels[static_cast<size_t>(ly) * 256u + static_cast<size_t>(lx)] =
+                                        sf::fill::smart::Rgba8{0, 0, 0, 255};
+                                    any = true;
+                                }
+                            }
+                        }
+                        if (any) snap.put_input_tile(tx, ty, std::move(img));
+                        else     snap.put_empty_input_tile(tx, ty);
+                    }
+                }
+                struct CountSink final : sf::fill::smart::SmartTileSink {
+                    bool wantsComposite() const noexcept override { return false; }
+                    size_t tiles = 0;
+                    sf::Result<void> writeTile(std::int32_t, std::int32_t, const sf::fill::smart::ImageRgba8&,
+                                               std::span<const double>, std::span<const double>, std::span<const double>) override {
+                        ++tiles; return {};
+                    }
+                    void discard() override { tiles = 0; }
+                };
+                sf::fill::smart::SmartFillOptions sf_opts{};
+                sf_opts.mode = sf::fill::smart::SmartFillMode::Below;
+                sf_opts.gap  = 0;
+                // Un-dammed leaks across full 768x768 canvas
+                CountSink sink_leak;
+                sf::fill::smart::SmartFillTrace tr_leak{};
+                const auto r_leak = sf::fill::smart::runSmartFillTiled(snap, sink_leak, 160, 160, sf_opts, nullptr, &tr_leak, nullptr);
+                // Dammed across the 8px gap at x=217..220, y=155..164 stays strictly inside chamber bbox!
+                SmartFillVirtualOp dam{};
+                dam.kind = SmartFillOpKind::Dam;
+                dam.cells = smart_fill_line_cells(218.5, 154.5, 218.5, 165.5, 2.0, 0, 0, W, H);
+                snap.overrides().rebuild_from_ops({ dam }, 0, 0);
+                CountSink sink_dam;
+                sf::fill::smart::SmartFillTrace tr_dam{};
+                const auto r_dam = sf::fill::smart::runSmartFillTiled(snap, sink_dam, 160, 160, sf_opts, nullptr, &tr_dam, nullptr);
+                ok = ok && r_leak.ok() && tr_leak.width == W && tr_leak.height == H;
+                ok = ok && r_dam.ok() && tr_dam.width > 0 && tr_dam.width < 450 && tr_dam.height < 450 && sink_dam.tiles <= 2u;
+                if (!ok) {
+                    std::printf("  [FAIL] 10c virtual dam initBbox failed (leak=%dx%d dam=%dx%d tiles=%zu)!\n",
+                                tr_leak.width, tr_leak.height, tr_dam.width, tr_dam.height, sink_dam.tiles);
+                }
+            }
+
+            // 10d. rescueTrappedZeroSpecks must NEVER bridge out of an enclosed textured wall via a vm valley or diagonal!
+            {
+                constexpr int32_t W = 200, H = 200;
+                std::vector<uint8_t> h8(static_cast<size_t>(W) * H, 0u);
+                auto set_px = [&](int32_t x, int32_t y, uint8_t v) {
+                    if (x >= 0 && x < W && y >= 0 && y < H) h8[static_cast<size_t>(y) * W + static_cast<size_t>(x)] = v;
+                };
+                // Solid enclosed box [40..120, 40..120] with 6px thick textured right wall (x=120..125)
+                for (int32_t x = 40; x <= 125; ++x) {
+                    for (int32_t t = 0; t < 4; ++t) {
+                        set_px(x, 40 + t, 220u);
+                        set_px(x, 117 + t, 220u);
+                    }
+                }
+                for (int32_t y = 40; y <= 120; ++y) {
+                    for (int32_t t = 0; t < 4; ++t) set_px(40 + t, y, 220u);
+                    for (int32_t x = 120; x <= 125; ++x) set_px(x, y, 200u);
+                }
+                // Carve a tiny 2x2 h8==0 dry-grain pore at (122..123, 80..81) inside the textured right wall:
+                // inner bridge (120..121, 80..81) has haze h8=40 (<= 48, peak 200 nearby -> Step 1 enters),
+                // outer bridge (124..125, 80) has a vm valley trough h8=65 flanked vertically by 200 (y=79,81 -> vm=1)!
+                for (int32_t y = 80; y <= 81; ++y) {
+                    set_px(120, y, 40u);
+                    set_px(121, y, 40u);
+                    set_px(122, y, 0u);
+                    set_px(123, y, 0u);
+                }
+                // Outer 1px-tall vm valley slot at y=80, x=124..125 (flanked by 200 at y=79 and y=81, h8=65 > Tier1 texIsoH8=56!)
+                set_px(124, 80, 65u);
+                set_px(125, 80, 65u);
+                set_px(124, 79, 200u); set_px(125, 79, 200u);
+                set_px(124, 81, 200u); set_px(125, 81, 200u);
+
+                const auto lab = sf::fill::smart::computeRegions(h8, W, H, 80, 80, {}, 0, nullptr, nullptr);
+                const bool inside_ok  = (lab[80u * W + 80u] == 1);
+                const bool outside_ok = (lab[80u * W + 160u] == 2) && (lab[100u * W + 199u] == 2);
+                // Also verify exact 0-diff D4 transpose symmetry on this textured wall + vm slot!
+                std::vector<uint8_t> h8_t(static_cast<size_t>(W) * H, 0u);
+                for (int32_t y = 0; y < H; ++y)
+                    for (int32_t x = 0; x < W; ++x)
+                        h8_t[static_cast<size_t>(x) * H + static_cast<size_t>(y)] = h8[static_cast<size_t>(y) * W + static_cast<size_t>(x)];
+                const auto lab_t = sf::fill::smart::computeRegions(h8_t, H, W, 80, 80, {}, 0, nullptr, nullptr);
+                bool d4_ok = true;
+                for (int32_t y = 0; y < H && d4_ok; ++y)
+                    for (int32_t x = 0; x < W; ++x)
+                        if (lab[static_cast<size_t>(y) * W + static_cast<size_t>(x)] !=
+                            lab_t[static_cast<size_t>(x) * H + static_cast<size_t>(y)]) {
+                            d4_ok = false; break;
+                        }
+                ok = ok && inside_ok && outside_ok && d4_ok;
+                if (!inside_ok || !outside_ok || !d4_ok) {
+                    std::printf("  [FAIL] 10d speck-rescue vm isolation failed (in=%d out=%d d4=%d)!\n",
+                                int(inside_ok), int(outside_ok), int(d4_ok));
+                }
+            }
+
+            // 10e. Alpha-aware SameOpaque + single-transparent-layer mode routing (Bug A):
+            //      opaque black (0,0,0,255) surrounded by transparent (0,0,0,0) must NEVER leak
+            //      into transparent pixels or all-transparent tiles in either SameTransparent or SameOpaque!
+            {
+                sf::fill::smart::SmartFillMode sm = sf::fill::smart::SmartFillMode::Below;
+                sf::fill::smart::SmartFillMode om = sf::fill::smart::SmartFillMode::Below;
+                choose_smart_fill_modes(0, false, 255, sm, om, true);
+                const bool mode_single_ok = (sm == sf::fill::smart::SmartFillMode::SameTransparent);
+                choose_smart_fill_modes(0, false, 255, sm, om, false);
+                const bool mode_multi_ok  = (sm == sf::fill::smart::SmartFillMode::SameOpaque);
+                choose_smart_fill_modes(3, false, 255, sm, om, true);
+                const bool mode_forced_ok = (sm == sf::fill::smart::SmartFillMode::SameOpaque);
+
+                constexpr int32_t W = 512, H = 512;
+                auto build_black_on_trans = [&]() {
+                    CachedSnapshotTileSource snap;
+                    snap.reset(W, H, false);
+                    for (int32_t ty = 0; ty < H; ty += 256) {
+                        for (int32_t tx = 0; tx < W; tx += 256) {
+                            if (tx == 0 && ty == 0) {
+                                sf::fill::smart::ImageRgba8 img{};
+                                img.width = 256; img.height = 256;
+                                img.pixels.assign(256u * 256u, sf::fill::smart::Rgba8{0, 0, 0, 0});
+                                for (int32_t y = 60; y <= 140; ++y)
+                                    for (int32_t x = 60; x <= 140; ++x)
+                                        img.pixels[static_cast<size_t>(y) * 256u + static_cast<size_t>(x)] =
+                                            sf::fill::smart::Rgba8{0, 0, 0, 255};
+                                snap.put_input_tile(tx, ty, std::move(img));
+                            } else {
+                                snap.put_empty_input_tile(tx, ty);
+                            }
+                        }
+                    }
+                    return snap;
+                };
+                auto run_mode_check = [&](sf::fill::smart::SmartFillMode mode, bool& out_in, bool& out_out) {
+                    auto snap = build_black_on_trans();
+                    sf::fill::smart::SmartFillOptions opt{};
+                    opt.mode = mode;
+                    opt.fillColor = { 255, 64, 64 };
+                    opt.gap = 0;
+                    opt.tileSize = 256;
+                    std::vector<uint8_t> mask(static_cast<size_t>(W) * H, 0u);
+                    TestMaskSink sink{}; sink.w = W; sink.h = H; sink.out = &mask;
+                    const auto res = sf::fill::smart::runSmartFillTiled(snap, sink, 100, 100, opt, nullptr, nullptr, nullptr);
+                    out_in  = res.ok() && (mask[100u * W + 100u] >= 200u);
+                    out_out = res.ok() && (mask[20u * W + 20u] == 0u) && (mask[350u * W + 350u] == 0u);
+                };
+                bool st_in = false, st_out = false, so_in = false, so_out = false;
+                run_mode_check(sf::fill::smart::SmartFillMode::SameTransparent, st_in, st_out);
+                run_mode_check(sf::fill::smart::SmartFillMode::SameOpaque,      so_in, so_out);
+
+                // Control: fully opaque white paper (a=255 everywhere) with black outline stays enclosed in SameOpaque
+                CachedSnapshotTileSource opaque_snap;
+                opaque_snap.reset(W, H, false);
+                for (int32_t ty = 0; ty < H; ty += 256) {
+                    for (int32_t tx = 0; tx < W; tx += 256) {
+                        sf::fill::smart::ImageRgba8 img{};
+                        img.width = 256; img.height = 256;
+                        img.pixels.assign(256u * 256u, sf::fill::smart::Rgba8{255, 255, 255, 255});
+                        if (tx == 0 && ty == 0) {
+                            for (int32_t y = 60; y <= 140; ++y) {
+                                for (int32_t x = 60; x <= 140; ++x) {
+                                    if (x < 64 || x > 136 || y < 64 || y > 136) {
+                                        img.pixels[static_cast<size_t>(y) * 256u + static_cast<size_t>(x)] =
+                                            sf::fill::smart::Rgba8{0, 0, 0, 255};
+                                    }
+                                }
+                            }
+                        }
+                        opaque_snap.put_input_tile(tx, ty, std::move(img));
+                    }
+                }
+                sf::fill::smart::SmartFillOptions opt_op{};
+                opt_op.mode = sf::fill::smart::SmartFillMode::SameOpaque;
+                opt_op.fillColor = { 64, 180, 255 };
+                opt_op.gap = 0;
+                opt_op.tileSize = 256;
+                std::vector<uint8_t> mask_op(static_cast<size_t>(W) * H, 0u);
+                TestMaskSink sink_op{}; sink_op.w = W; sink_op.h = H; sink_op.out = &mask_op;
+                const auto res_op = sf::fill::smart::runSmartFillTiled(opaque_snap, sink_op, 100, 100, opt_op, nullptr, nullptr, nullptr);
+                const bool paper_ok = res_op.ok() && (mask_op[100u * W + 100u] >= 200u) &&
+                                      (mask_op[20u * W + 20u] == 0u) && (mask_op[350u * W + 350u] == 0u);
+
+                const bool ok_10e = mode_single_ok && mode_multi_ok && mode_forced_ok &&
+                                    st_in && st_out && so_in && so_out && paper_ok;
+                ok = ok && ok_10e;
+                if (!ok_10e) {
+                    std::printf("  [FAIL] 10e alpha-aware SameOpaque failed (m=%d/%d/%d st=%d/%d so=%d/%d paper=%d)!\n",
+                                int(mode_single_ok), int(mode_multi_ok), int(mode_forced_ok),
+                                int(st_in), int(st_out), int(so_in), int(so_out), int(paper_ok));
+                }
+            }
+
+            // 10f. Textured dry-grain vm valley across a solid wall must NEVER exit into large exterior h8==0 (Bug C),
+            //      while preserving D4 transpose symmetry and rescuing tiny enclosed dry-grain pockets!
+            {
+                constexpr int32_t W = 200, H = 200;
+                std::vector<uint8_t> h8(static_cast<size_t>(W) * H, 0u);
+                auto set_px = [&](int32_t x, int32_t y, uint8_t v) {
+                    if (x >= 0 && x < W && y >= 0 && y < H) h8[static_cast<size_t>(y) * W + static_cast<size_t>(x)] = v;
+                };
+                // Solid enclosed box [40..127, 40..120], right wall width=8 (x=120..127)
+                for (int32_t x = 40; x <= 127; ++x) {
+                    for (int32_t t = 0; t < 4; ++t) {
+                        set_px(x, 40 + t, 220u);
+                        set_px(x, 117 + t, 220u);
+                    }
+                }
+                for (int32_t y = 40; y <= 120; ++y) {
+                    for (int32_t t = 0; t < 4; ++t) set_px(40 + t, y, 220u);
+                    for (int32_t x = 120; x <= 127; ++x) set_px(x, y, 180u);
+                }
+                // Continuous 1px dry-grain notch (h8=55, zero h8==0 pixels!) across right wall flanked by 180 bristles
+                for (int32_t x = 120; x <= 127; ++x) {
+                    set_px(x, 80, 55u);
+                    set_px(x, 79, 180u);
+                    set_px(x, 81, 180u);
+                }
+                // Also place a genuine tiny enclosed 3x3 h8==0 pore inside a thick left-side texture patch [50..62, 60..72]
+                // connected to the interior ONLY via a 1px vm slot (h8=55) at x=61..62, y=66
+                for (int32_t y = 60; y <= 72; ++y)
+                    for (int32_t x = 50; x <= 62; ++x) set_px(x, y, 180u);
+                for (int32_t y = 65; y <= 67; ++y)
+                    for (int32_t x = 55; x <= 57; ++x) set_px(x, y, 0u);
+                for (int32_t x = 58; x <= 62; ++x) set_px(x, 66, 55u);
+
+                const auto lab = sf::fill::smart::computeRegions(h8, W, H, 80, 80, {}, 0, nullptr, nullptr);
+                const bool inside_ok  = (lab[80u * W + 80u] == 1);
+                const bool outside_ok = (lab[80u * W + 160u] == 2) && (lab[100u * W + 199u] == 2);
+                const bool pore_ok    = (lab[66u * W + 56u] == 1);
+
+                std::vector<uint8_t> h8_t(static_cast<size_t>(W) * H, 0u);
+                for (int32_t y = 0; y < H; ++y)
+                    for (int32_t x = 0; x < W; ++x)
+                        h8_t[static_cast<size_t>(x) * H + static_cast<size_t>(y)] = h8[static_cast<size_t>(y) * W + static_cast<size_t>(x)];
+                const auto lab_t = sf::fill::smart::computeRegions(h8_t, H, W, 80, 80, {}, 0, nullptr, nullptr);
+                bool d4_ok = true;
+                for (int32_t y = 0; y < H && d4_ok; ++y)
+                    for (int32_t x = 0; x < W; ++x)
+                        if (lab[static_cast<size_t>(y) * W + static_cast<size_t>(x)] !=
+                            lab_t[static_cast<size_t>(x) * H + static_cast<size_t>(y)]) {
+                            d4_ok = false; break;
+                        }
+                const bool ok_10f = inside_ok && outside_ok && pore_ok && d4_ok;
+                ok = ok && ok_10f;
+                if (!ok_10f) {
+                    std::printf("  [FAIL] 10f VmZeroExitGuard failed (in=%d out=%d pore=%d d4=%d)!\n",
+                                int(inside_ok), int(outside_ok), int(pore_ok), int(d4_ok));
+                }
+            }
+
+            // 10g. Throat-side seed inversion + Phase-4 phase3_blocked[seed_idx] guard (Bug B):
+            //      clicking inside a gap throat must populate pin.room_seed inside the chamber and
+            //      must NEVER falsely claim border_sealed=true when another unsealed gap exists!
+            {
+                const int32_t W = 560, H = 440;
+                std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4u, 0u);
+                draw_rect_wall(rgba, W, H, 80, 80, 300, 300, 4);
+                erase_box(rgba, W, H, 294, 183, 302, 196); // 14px gap on right wall centered at (298, 190)
+
+                sf::fill::smart::SmartFillTrace tr{}; std::vector<uint8_t> m1;
+                // Click inside the room near the gap throat (296, 190) so Phase 3 dam covers/borders seed_idx
+                run_tiled_roi(W, H, 0, 0, rgba, 296, 190, 0, {}, tr, m1);
+                const auto ba = analyze_smart_fill_bottlenecks(tr, 0, 0, {}, true, 0, 64, 0, 296, 190, nullptr, 0, 120);
+                bool ok_10g = (m1[10u * W + 10u] >= 200u) && (ba.leak_pins.size() == 1u) &&
+                              ba.leak_pins[0].has_room_seed &&
+                              (ba.leak_pins[0].room_seed_x > 84 && ba.leak_pins[0].room_seed_x < 296) &&
+                              (ba.leak_pins[0].room_seed_y > 84 && ba.leak_pins[0].room_seed_y < 296);
+                if (ok_10g) {
+                    // Damming + refilling from pin.room_seed fills the room cleanly with zero exterior leak!
+                    SmartFillVirtualOp op{}; op.kind = SmartFillOpKind::Dam; op.cells = ba.leak_pins[0].dam_cells;
+                    sf::fill::smart::SmartFillTrace tr2{}; std::vector<uint8_t> m2;
+                    run_tiled_roi(W, H, 0, 0, rgba, ba.leak_pins[0].room_seed_x, ba.leak_pins[0].room_seed_y, 0, { op }, tr2, m2);
+                    ok_10g = (m2[190u * W + 190u] >= 200u) && (m2[10u * W + 10u] == 0u);
+                }
+
+                // Second check: add a second 70px open gap on top wall while max_gap_px=40 only pins the 14px throat
+                erase_box(rgba, W, H, 155, 76, 224, 86);
+                sf::fill::smart::SmartFillTrace tr_mix{}; std::vector<uint8_t> m_mix;
+                run_tiled_roi(W, H, 0, 0, rgba, 298, 190, 0, {}, tr_mix, m_mix);
+                const auto ba_mix = analyze_smart_fill_bottlenecks(tr_mix, 0, 0, {}, true, 0, 64, 0, 298, 190, nullptr, 0, 40);
+                const bool not_false_sealed = !ba_mix.border_sealed;
+                ok_10g = ok_10g && not_false_sealed;
+                ok = ok && ok_10g;
+                if (!ok_10g) {
+                    std::printf("  [FAIL] 10g throat-side seed / border_sealed guard failed (pins=%zu has_rs=%d rs=%d,%d false_sealed=%d)!\n",
+                                ba.leak_pins.size(),
+                                ba.leak_pins.empty() ? 0 : int(ba.leak_pins[0].has_room_seed),
+                                ba.leak_pins.empty() ? -1 : ba.leak_pins[0].room_seed_x,
+                                ba.leak_pins.empty() ? -1 : ba.leak_pins[0].room_seed_y,
+                                int(!not_false_sealed));
+                }
+            }
+
+            if (!ok) {
+                std::printf("  [FAIL] 10 Smart Fill enclosed-space leak regression test failed!\n");
                 ++fails;
             }
         }
