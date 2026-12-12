@@ -12949,43 +12949,63 @@ static int run_brush_size_lock_tests() {
             return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
         };
 
-        // 5a. Standard non-expandable Brush Size row -> no slider shrink, LeftGutter placement
+        // 5a. Standard non-expandable Brush Size row -> reserves identical RightOfSlider slot
+        //     matching expandable rows pixel-for-pixel (and falls back to LeftGutter only when unhooked)
+        RECT non_expandable_icon_rc{};
         {
             ExpandableSliderSlotInput si{};
-            si.has_left_gutter_child = false;
-            si.has_slider_set        = true;
-            si.has_dynamics_btn      = true;
-            si.dpi                   = 96;
-            si.row_local_rc          = RECT{ 0, 0, 214, 24 };
-            si.slider_local_rc       = RECT{ 28, 3, 198, 23 };
-            si.dynamics_local_rc     = RECT{ 199, 0, 214, 24 };
-            chk(!compute_expandable_slider_slot(si).should_adjust, "non-expandable row never shrinks slider");
+            si.has_left_gutter_child     = false;
+            si.has_slider_set            = true;
+            si.has_dynamics_btn          = true;
+            si.has_reserved_dynamics_col = true;
+            si.dpi                       = 96;
+            si.row_local_rc              = RECT{ 0, 0, 214, 24 };
+            si.slider_local_rc           = RECT{ 28, 3, 198, 23 };
+            si.dynamics_local_rc         = RECT{ 199, 0, 214, 24 };
+            const auto plan = compute_expandable_slider_slot(si);
+            chk(plan.should_adjust && plan.new_slider_local_rc.left == 28 && plan.new_slider_local_rc.right == 182 &&
+                plan.new_slider_local_rc.top == 3 && plan.new_slider_local_rc.bottom == 23,
+                "non-expandable row reserves identical RightOfSlider slot");
+
+            // Strictly idempotent on second pass
+            si.slider_local_rc = plan.new_slider_local_rc;
+            chk(!compute_expandable_slider_slot(si).should_adjust, "non-expandable slider slot is idempotent");
 
             BrushLockLayoutInput li{};
             li.palette_resolved = li.tree_visible = li.pw_window_shown = li.hwnd_visible = true;
             li.row_found = li.row_visible = li.has_label = li.has_slider_set = li.has_dynamics_btn = true;
-            li.has_left_gutter_child = false;
+            li.has_left_gutter_child     = false;
+            li.has_reserved_dynamics_col = true;
             li.dpi              = 96;
             li.viewport_clip_rc = RECT{ 255, 754, 475, 1044 };
             li.row_rc           = RECT{ 258, 756, 472, 780 };
             li.row_clip_rc      = li.row_rc;
             li.label_rc         = RECT{ 271, 756, 321, 770 };
-            li.slider_set_rc    = RECT{ 286, 759, 456, 779 };
+            li.slider_set_rc    = RECT{ 258 + 28, 756 + 3, 258 + 182, 756 + 23 }; // 286..440
             li.dynamics_rc      = RECT{ 457, 756, 472, 780 };
             const auto res = compute_brush_lock_geometry(li);
-            chk(res.visible && res.placement == BrushLockPlacement::LeftGutter, "non-expandable row uses LeftGutter");
+            chk(res.visible && res.placement == BrushLockPlacement::RightOfSlider,
+                "non-expandable row uses consistent RightOfSlider placement");
+            non_expandable_icon_rc = res.icon_rc;
+
+            // Unhooked / ultra-narrow non-expandable fallback -> LeftGutter still works cleanly
+            li.slider_set_rc = RECT{ 286, 759, 456, 779 };
+            const auto res_fb = compute_brush_lock_geometry(li);
+            chk(res_fb.visible && res_fb.placement == BrushLockPlacement::LeftGutter,
+                "unhooked non-expandable row falls back to LeftGutter");
         }
 
         // 5b. Expandable Slider-mode Brush Size (exact live CSP 5.2.1.0 96-DPI coords)
         {
             ExpandableSliderSlotInput si{};
-            si.has_left_gutter_child = true;
-            si.has_slider_set        = true;
-            si.has_dynamics_btn      = true;
-            si.dpi                   = 96;
-            si.row_local_rc          = RECT{ 0, 0, 214, 24 };
-            si.slider_local_rc       = RECT{ 28, 3, 198, 23 };
-            si.dynamics_local_rc     = RECT{ 199, 0, 214, 24 };
+            si.has_left_gutter_child     = true;
+            si.has_slider_set            = true;
+            si.has_dynamics_btn          = true;
+            si.has_reserved_dynamics_col = true;
+            si.dpi                       = 96;
+            si.row_local_rc              = RECT{ 0, 0, 214, 24 };
+            si.slider_local_rc           = RECT{ 28, 3, 198, 23 };
+            si.dynamics_local_rc         = RECT{ 199, 0, 214, 24 };
             const auto plan = compute_expandable_slider_slot(si);
             chk(plan.should_adjust && plan.new_slider_local_rc.left == 28 && plan.new_slider_local_rc.right == 182 &&
                 plan.new_slider_local_rc.top == 3 && plan.new_slider_local_rc.bottom == 23,
@@ -12995,11 +13015,12 @@ static int run_brush_size_lock_tests() {
             si.slider_local_rc = plan.new_slider_local_rc;
             chk(!compute_expandable_slider_slot(si).should_adjust, "expandable slider slot is idempotent");
 
-            // Adjusted geometry produces centered RightOfSlider with 0px overlap
+            // Adjusted geometry produces centered RightOfSlider with 0px overlap & exact parity with 5a
             BrushLockLayoutInput li{};
             li.palette_resolved = li.tree_visible = li.pw_window_shown = li.hwnd_visible = true;
             li.row_found = li.row_visible = li.has_label = li.has_slider_set = li.has_dynamics_btn = true;
-            li.has_left_gutter_child = true;
+            li.has_left_gutter_child     = true;
+            li.has_reserved_dynamics_col = true;
             li.dpi              = 96;
             li.viewport_clip_rc = RECT{ 255, 754, 475, 1044 };
             li.row_rc           = RECT{ 258, 756, 472, 780 };
@@ -13012,6 +13033,9 @@ static int run_brush_size_lock_tests() {
             chk(res.visible && res.placement == BrushLockPlacement::RightOfSlider, "expandable Slider-mode uses RightOfSlider");
             chk(res.icon_rc.left == 441 && res.icon_rc.right == 456 && res.icon_rc.top == 760 && res.icon_rc.bottom == 778,
                 "expandable Slider-mode icon_rc exact centered 15x18");
+            chk(res.icon_rc.left == non_expandable_icon_rc.left && res.icon_rc.right == non_expandable_icon_rc.right &&
+                res.icon_rc.top == non_expandable_icon_rc.top && res.icon_rc.bottom == non_expandable_icon_rc.bottom,
+                "expandable and non-expandable rows place padlock at identical pixel coordinates");
             chk(!rects_overlap(res.icon_rc, disc_rc) && !rects_overlap(res.icon_rc, li.label_rc) &&
                 !rects_overlap(res.icon_rc, li.slider_set_rc) && !rects_overlap(res.icon_rc, li.dynamics_rc),
                 "expandable Slider-mode icon has 0 overlap with all sibling controls");
@@ -13052,19 +13076,47 @@ static int run_brush_size_lock_tests() {
             }
         }
 
-        // 5d. Expandable without Dynamics (reserved 0x40000 column vs full-width)
+        // 5d. Tools without Dynamics (reserved 0x40000 column aligns identically to Dynamics rows vs full-width)
         {
             ExpandableSliderSlotInput si_res{};
-            si_res.has_left_gutter_child = true;
-            si_res.has_slider_set        = true;
-            si_res.has_dynamics_btn      = false;
-            si_res.dpi                   = 96;
-            si_res.row_local_rc          = RECT{ 0, 0, 214, 24 };
-            si_res.slider_local_rc       = RECT{ 28, 3, 198, 23 };
-            chk(!compute_expandable_slider_slot(si_res).should_adjust, "no-Dynamics reserved right column needs no shrink");
+            si_res.has_left_gutter_child     = false;
+            si_res.has_slider_set            = true;
+            si_res.has_dynamics_btn          = false;
+            si_res.has_reserved_dynamics_col = true;
+            si_res.dpi                       = 96;
+            si_res.row_local_rc              = RECT{ 0, 0, 214, 24 };
+            si_res.slider_local_rc           = RECT{ 28, 3, 198, 23 };
+            const auto plan_res = compute_expandable_slider_slot(si_res);
+            chk(plan_res.should_adjust && plan_res.new_slider_local_rc.right == 182,
+                "no-Dynamics reserved 0x40000 column shrinks to 182 for identical icon column");
+            si_res.slider_local_rc = plan_res.new_slider_local_rc;
+            chk(!compute_expandable_slider_slot(si_res).should_adjust,
+                "no-Dynamics reserved 0x40000 slot is idempotent");
 
-            ExpandableSliderSlotInput si_full = si_res;
-            si_full.slider_local_rc = RECT{ 28, 3, 214, 23 };
+            BrushLockLayoutInput li_res{};
+            li_res.palette_resolved = li_res.tree_visible = li_res.pw_window_shown = li_res.hwnd_visible = true;
+            li_res.row_found = li_res.row_visible = li_res.has_label = li_res.has_slider_set = true;
+            li_res.has_dynamics_btn          = false;
+            li_res.has_reserved_dynamics_col = true;
+            li_res.dpi              = 96;
+            li_res.viewport_clip_rc = RECT{ 255, 754, 475, 1044 };
+            li_res.row_rc           = RECT{ 258, 756, 472, 780 };
+            li_res.row_clip_rc      = li_res.row_rc;
+            li_res.label_rc         = RECT{ 271, 756, 321, 770 };
+            li_res.slider_set_rc    = RECT{ 258 + 28, 756 + 3, 258 + 182, 756 + 23 };
+            const auto res_nod = compute_brush_lock_geometry(li_res);
+            chk(res_nod.visible && res_nod.placement == BrushLockPlacement::RightOfSlider &&
+                res_nod.icon_rc.left == non_expandable_icon_rc.left && res_nod.icon_rc.right == non_expandable_icon_rc.right,
+                "no-Dynamics reserved-column tool places padlock at identical X column");
+
+            ExpandableSliderSlotInput si_full{};
+            si_full.has_left_gutter_child     = true;
+            si_full.has_slider_set            = true;
+            si_full.has_dynamics_btn          = false;
+            si_full.has_reserved_dynamics_col = false;
+            si_full.dpi                       = 96;
+            si_full.row_local_rc              = RECT{ 0, 0, 214, 24 };
+            si_full.slider_local_rc           = RECT{ 28, 3, 214, 23 };
             const auto plan = compute_expandable_slider_slot(si_full);
             chk(plan.should_adjust && plan.new_slider_local_rc.right == 197, "no-Dynamics full-width shrinks to 197");
         }
@@ -13274,24 +13326,32 @@ static int run_brush_size_lock_tests() {
                 reinterpret_cast<uint64_t>(s_vt_holder)
             );
 
-            // Enabled -> shrinks slider to 28..182 via vtbl[8]
+            // Enabled -> shrinks BOTH expandable (0x100) and non-expandable (0x0) rows to 28..182 via vtbl[8]
             eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, true);
             chk(s_orig_layout_calls == 1 && s_set_rect_calls == 1 &&
                 s_last_slider_rc[0] == 28 && s_last_slider_rc[2] == 182 &&
                 eng.was_expandable_row_adjusted_for_test(),
                 "DoLayout detour adjusts expandable Brush Size slider via PWSliderSet::SetRect");
 
+            // Non-expandable Tool Property Brush Size row (flags244 without 0x100) -> identical 28..182 slot!
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(&row) + 0x244) = 0x00050014u;
+            eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, true);
+            chk(s_orig_layout_calls == 2 && s_set_rect_calls == 2 &&
+                s_last_slider_rc[0] == 28 && s_last_slider_rc[2] == 182 &&
+                eng.was_expandable_row_adjusted_for_test(),
+                "DoLayout detour adjusts non-expandable Brush Size slider identically to 28..182");
+
             // Sub Tool Detail flag (0x400) -> strictly excluded
             *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(&row) + 0x244) = 0x00050514u;
             eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, true);
-            chk(s_orig_layout_calls == 2 && s_set_rect_calls == 1 &&
+            chk(s_orig_layout_calls == 3 && s_set_rect_calls == 2 &&
                 *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(&slider) + 0xB8) == 198,
                 "Sub Tool Detail row (flags244 & 0x400) strictly excluded");
 
             // Disabled (Stock Mode) -> restores full stock width (right=198), zero SetRect shrink
             *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(&row) + 0x244) = 0x00050114u;
             eng.on_tool_opt_ctrl_do_layout(mock_orig_do_layout, &row, false);
-            chk(s_orig_layout_calls == 3 && s_set_rect_calls == 1 &&
+            chk(s_orig_layout_calls == 4 && s_set_rect_calls == 2 &&
                 *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(&slider) + 0xB8) == 198,
                 "Stock Mode DoLayout leaves slider at stock width 198");
 
