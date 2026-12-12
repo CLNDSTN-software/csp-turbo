@@ -15210,6 +15210,58 @@ static int run_backup_and_custom_ui_fix_tests() {
         }
     }
 
+    // 9. Bounded append-only log rotation (512KB atomic .prev rotation)
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring lp = std::wstring(tmp_dir) + L"csp_turbo_rot_test_" +
+                                std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                std::to_wstring(GetTickCount64()) + L".log";
+        const std::wstring pp = lp + L".prev";
+        DeleteFileW(lp.c_str());
+        DeleteFileW(pp.c_str());
+
+        bool ok = true;
+        // Missing / null paths safely return false
+        if (paths::rotate_log_if_oversized(nullptr, 128u) ||
+            paths::rotate_log_if_oversized(lp.c_str(), 128u)) {
+            ok = false;
+        }
+        // Under limit (< 128 B): must NOT rotate
+        {
+            const std::vector<uint8_t> small_b(64u, 'A');
+            if (!write_file_bytes(lp, small_b.data(), small_b.size())) ok = false;
+            if (paths::rotate_log_if_oversized(lp.c_str(), 128u)) ok = false;
+            if (GetFileAttributesW(lp.c_str()) == INVALID_FILE_ATTRIBUTES) ok = false;
+            if (GetFileAttributesW(pp.c_str()) != INVALID_FILE_ATTRIBUTES) ok = false;
+        }
+        // At/over limit (>= 128 B): must rotate to .prev atomically
+        {
+            const std::vector<uint8_t> big1(200u, 'B');
+            if (!write_file_bytes(lp, big1.data(), big1.size())) ok = false;
+            if (!paths::rotate_log_if_oversized(lp.c_str(), 128u)) ok = false;
+            if (GetFileAttributesW(lp.c_str()) != INVALID_FILE_ATTRIBUTES) ok = false;
+            std::vector<uint8_t> got1;
+            if (!read_file_bytes(pp, got1) || got1 != big1) ok = false;
+        }
+        // Second rotation: cleanly replaces .prev without unbounded growth
+        {
+            const std::vector<uint8_t> big2(160u, 'C');
+            if (!write_file_bytes(lp, big2.data(), big2.size())) ok = false;
+            if (!paths::rotate_log_if_oversized(lp.c_str(), 128u)) ok = false;
+            std::vector<uint8_t> got2;
+            if (!read_file_bytes(pp, got2) || got2 != big2) ok = false;
+        }
+        DeleteFileW(lp.c_str());
+        DeleteFileW(pp.c_str());
+        if (!ok) {
+            std::printf("  [FAIL] Bounded append-only log rotation (.prev replacement)\n");
+            ++fails;
+        } else {
+            std::printf("  [PASS] Bounded append-only log rotation (.prev replacement)        (OK)\n");
+        }
+    }
+
     return fails;
 }
 
