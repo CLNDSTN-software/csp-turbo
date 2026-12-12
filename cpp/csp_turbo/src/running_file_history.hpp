@@ -119,6 +119,46 @@ public:
         }
     }
 
+    using GetMipLevelFn     = BoostSharedPtr*(__fastcall*)(void* mip_chain, BoostSharedPtr* out_sp, int32_t level);
+    using AccCtorFn         = void(__fastcall*)(void* acc, void* offscreen);
+    using AccDtorFn         = void(__fastcall*)(void* acc);
+    using AccLockRectFn     = int32_t(__fastcall*)(void* acc, int32_t mode, const int32_t* rect);
+    using AccSeekFn         = int32_t(__fastcall*)(void* acc, int32_t x, int32_t y);
+    using AccPtrFn          = uint8_t*(__fastcall*)(void* acc);
+    using AccIntFn          = int32_t(__fastcall*)(void* acc);
+    using PWOffCreateFn     = BoostSharedPtr*(__fastcall*)(BoostSharedPtr* out_sp);
+    using PWOffInitRgbaFn   = void(__fastcall*)(void* offscreen, int32_t w, int32_t h, int32_t bpc);
+    using Void1Fn           = void(__fastcall*)(void* obj);
+
+    struct HistoryPreviewHostCallbacks {
+        using CompositeStackFn = void(__fastcall*)(
+            void* renderer, BoostSharedPtr* sp_root_layer, const int32_t* tile_rect,
+            void* dst_offscreen, void* base_offscreen, void* arg6, double zoom,
+            int32_t fill_bg, const uint8_t* bg_color,
+            int32_t arg10, int32_t arg11, int32_t arg12, int32_t arg13);
+        CompositeStackFn orig_composite_stack = nullptr;
+        void (*enter_isolated_render_scope)() noexcept = nullptr;
+        void (*leave_isolated_render_scope)() noexcept = nullptr;
+        bool (*is_composite_unsafe_now)() noexcept     = nullptr;
+    };
+
+    void bind_preview_host_callbacks(const HistoryPreviewHostCallbacks& cbs) noexcept {
+        if (auto ax = get_aux()) {
+            ax->preview_host_cbs = cbs;
+        }
+    }
+
+    // Called on hot-reload child DLL unload to release this generation's out-of-line AuxState
+    // preview resources (cached Tier-2 PWOffscreen, weak refs, host callbacks) without touching Gen-0 state!
+    void release_generation_preview_resources() noexcept {
+        if (auto ax = try_get_aux()) {
+            ax->preview_host_cbs = {};
+            release_tier2_offscreen(ax.get());
+            release_all_mip_refs(ax.get());
+        }
+        erase_aux();
+    }
+
     bool is_history_palette_visible() const noexcept { return palette_host_.is_visible(); }
     void hide_history_palette() noexcept { palette_host_.hide(); }
 
@@ -164,6 +204,8 @@ public:
             DestroyWindow(mh);
         }
         if (auto ax = try_get_aux()) {
+            ax->preview_host_cbs = {};
+            release_tier2_offscreen(ax.get());
             release_all_mip_refs(ax.get());
         }
         store_.close(true);
@@ -334,6 +376,9 @@ public:
         const uint32_t pv_us  = ax ? ax->diag_prev_last_us.load(std::memory_order_relaxed) : 0u;
         const uint32_t pv_fl  = ax ? ax->diag_prev_fail.load(std::memory_order_relaxed) : 0u;
         const uint32_t pv_fm  = ax ? ax->diag_prev_fail_mask.load(std::memory_order_relaxed) : 0u;
+        const uint32_t pv_t1  = ax ? ax->diag_prev_tier1_ok.load(std::memory_order_relaxed) : 0u;
+        const uint32_t pv_t2  = ax ? ax->diag_prev_tier2_ok.load(std::memory_order_relaxed) : 0u;
+        const uint32_t pv_pr  = ax ? ax->diag_prev_partial_reject.load(std::memory_order_relaxed) : 0u;
         const uint32_t ev_id  = ax ? ax->evt_save_rec_imm : 0u;
         const uint64_t vt_rel = (ax && ax->diag_last_vt_seen.load(std::memory_order_relaxed) > reinterpret_cast<uint64_t>(exe_base_))
             ? (ax->diag_last_vt_seen.load(std::memory_order_relaxed) - reinterpret_cast<uint64_t>(exe_base_)) : 0ULL;
@@ -342,52 +387,105 @@ public:
         std::snprintf(
             buf, cap,
             "undo=%u vt_miss=%u(seen=0x%llX exp=0x%llX) flush(in=%u nodoc=%u empty=%u nomap=%u live=%u miss=%u cfail=%u enq=%u us=%u/%u yld=%u) "
-            "prev(ok=%u tiles=%u us=%u fail=%u fmask=0x%X) "
+            "prev(ok=%u t1=%u t2=%u prej=%u tiles=%u us=%u fail=%u fmask=0x%X) "
             "idle(fire=%u busy=%u noneed=%u bg_cmp=%u sync_disp=%u evt=0x%X) spans=%zu docs=%zu ext=%zu act=%s mem_u=%.16s db_u=%.16s",
             u_in, vt_m, static_cast<unsigned long long>(vt_rel), static_cast<unsigned long long>(cm_rel),
             f_in, f_nd, f_em, f_nm, f_lv, f_ms, cp_fl, f_eq, fl_lu, fl_mu, fl_yd,
-            pv_ok, pv_tl, pv_us, pv_fl, pv_fm,
+            pv_ok, pv_t1, pv_t2, pv_pr, pv_tl, pv_us, pv_fl, pv_fm,
             id_f, id_b, id_n, bg_cp, id_d, ev_id,
             n_spans, n_docs, n_ext_first, act_doc.c_str(), mem_u.c_str(), db_u.c_str());
     }
 
     // Ultra-fast (~25 ns) CanvasViewRenderer::Paint observer: records a safe weak_ptr to each
-    // document's CanvasMipChain (keyed by root PWLayer*) so flush_dirty_tiles_on_ui_thread()
-    // can snapshot ONLY changed composited tiles 1s after pen lift with ZERO draw-time cost!
+    // document's CanvasMipChain and LayerManager (keyed by root PWLayer*) so
+    // flush_dirty_tiles_on_ui_thread() can snapshot complete full-canvas thumbnails with ZERO draw-time cost!
     void on_canvas_view_painted(const void* canvas_view_renderer, const void* canvas_dc, uint64_t content_gen) noexcept {
         if (!canvas_view_renderer || !canvas_dc || !is_ready() || !enabled_.load(std::memory_order_relaxed)) return;
-        const uint8_t* root_ptr = nullptr;
-        void*          mc_px    = nullptr;
-        void*          mc_ctrl  = nullptr;
-        int32_t        mip_lvl  = 0;
-        bool           is_main  = false;
-        if (!extract_renderer_mip_info_seh(canvas_view_renderer, canvas_dc, root_ptr, mc_px, mc_ctrl, mip_lvl, is_main)) {
+        const uint8_t* root_ptr  = nullptr;
+        void*          lm_px     = nullptr;
+        void*          lm_ctrl   = nullptr;
+        void*          mc_px     = nullptr;
+        void*          mc_ctrl   = nullptr;
+        int32_t        mip_lvl   = 0;
+        int64_t        view_area = 0;
+        if (!extract_renderer_mip_info_seh(
+                canvas_view_renderer, canvas_dc, root_ptr, lm_px, lm_ctrl, mc_px, mc_ctrl, mip_lvl, view_area)) {
             return;
         }
         auto ax = try_get_aux();
         if (!ax) return;
 
-        void* old_ctrl_to_release = nullptr;
+        void* old_mc_ctrl_to_release = nullptr;
+        void* old_lm_ctrl_to_release = nullptr;
         const uint64_t now_ms = GetTickCount64();
         {
             std::lock_guard<std::mutex> lk(ax->mip_mtx);
             auto& entry = ax->mip_refs[root_ptr];
-            auto& slot  = is_main ? entry.main_mip : entry.nav_mip;
-            if (slot.px != mc_px || slot.ctrl != mc_ctrl) {
-                if (acquire_weak_ctrl_seh(mc_ctrl)) {
-                    old_ctrl_to_release = slot.ctrl;
-                    slot.px   = mc_px;
-                    slot.ctrl = mc_ctrl;
-                } else {
-                    return;
+
+            // Track LayerManager weak ref for Tier-2 single-shot direct composite
+            if (lm_px && lm_ctrl && (entry.lm_px != lm_px || entry.lm_ctrl != lm_ctrl)) {
+                if (acquire_weak_ctrl_seh(lm_ctrl)) {
+                    old_lm_ctrl_to_release = entry.lm_ctrl;
+                    entry.lm_px   = lm_px;
+                    entry.lm_ctrl = lm_ctrl;
                 }
             }
-            slot.mip_lvl       = mip_lvl;
-            slot.paint_gen     = content_gen;
-            slot.paint_tick_ms = now_ms;
+
+            // Dynamic view-area classification (RC6): largest viewport for this root_layer is main_mip,
+            // smaller viewport (Navigator / Sub View) is nav_mip — never misclassifies large 4K Navigators!
+            MipChainWeakSlot* slot = nullptr;
+            if (entry.main_mip.px == mc_px && entry.main_mip.ctrl == mc_ctrl) {
+                slot = &entry.main_mip;
+                if (view_area > 0) slot->view_area = view_area;
+            } else if (entry.nav_mip.px == mc_px && entry.nav_mip.ctrl == mc_ctrl) {
+                slot = &entry.nav_mip;
+                if (view_area > 0) slot->view_area = view_area;
+                if (entry.main_mip.px && entry.nav_mip.view_area > entry.main_mip.view_area) {
+                    std::swap(entry.main_mip, entry.nav_mip);
+                    slot = &entry.main_mip;
+                }
+            } else if (!entry.main_mip.px) {
+                slot = &entry.main_mip;
+            } else if (view_area > entry.main_mip.view_area && entry.main_mip.view_area > 0) {
+                // New larger view is the main canvas: demote previous main_mip into nav_mip!
+                if (acquire_weak_ctrl_seh(mc_ctrl)) {
+                    old_mc_ctrl_to_release = entry.nav_mip.ctrl;
+                    entry.nav_mip = entry.main_mip;
+                    entry.main_mip = {};
+                    entry.main_mip.px        = mc_px;
+                    entry.main_mip.ctrl      = mc_ctrl;
+                    entry.main_mip.view_area = view_area;
+                    slot = &entry.main_mip;
+                } else {
+                    slot = nullptr;
+                }
+            } else {
+                slot = &entry.nav_mip;
+            }
+
+            if (slot) {
+                if (slot->px != mc_px || slot->ctrl != mc_ctrl) {
+                    if (acquire_weak_ctrl_seh(mc_ctrl)) {
+                        old_mc_ctrl_to_release = slot->ctrl;
+                        slot->px   = mc_px;
+                        slot->ctrl = mc_ctrl;
+                    } else {
+                        slot = nullptr;
+                    }
+                }
+            }
+            if (slot) {
+                slot->mip_lvl       = mip_lvl;
+                slot->paint_gen     = content_gen;
+                slot->paint_tick_ms = now_ms;
+                if (view_area > 0) slot->view_area = view_area;
+            }
         }
-        if (old_ctrl_to_release) {
-            release_weak_ctrl_seh(old_ctrl_to_release);
+        if (old_mc_ctrl_to_release) {
+            release_weak_ctrl_seh(old_mc_ctrl_to_release);
+        }
+        if (old_lm_ctrl_to_release) {
+            release_weak_ctrl_seh(old_lm_ctrl_to_release);
         }
     }
 
@@ -399,17 +497,182 @@ public:
         if (!ax) return;
         void* rel1 = nullptr;
         void* rel2 = nullptr;
+        void* rel3 = nullptr;
         {
             std::lock_guard<std::mutex> lk(ax->mip_mtx);
             auto it = ax->mip_refs.find(root_ptr);
             if (it != ax->mip_refs.end()) {
                 rel1 = it->second.main_mip.ctrl;
                 rel2 = it->second.nav_mip.ctrl;
+                rel3 = it->second.lm_ctrl;
                 ax->mip_refs.erase(it);
             }
         }
         if (rel1) release_weak_ctrl_seh(rel1);
         if (rel2) release_weak_ctrl_seh(rel2);
+        if (rel3) release_weak_ctrl_seh(rel3);
+    }
+
+    // Headless unit-test helpers for Two-Tier Full-Canvas Preview Capture (RC1–RC8)
+    void test_set_last_edit_tick(uint64_t tick_ms) noexcept {
+        last_edit_tick_.store(tick_ms, std::memory_order_release);
+    }
+
+    void test_bind_preview_symbols(
+        GetMipLevelFn   fn_get_mip_lvl,
+        AccCtorFn       fn_acc_ctor,
+        AccDtorFn       fn_acc_dtor,
+        AccLockRectFn   fn_acc_lock_rect,
+        AccSeekFn       fn_acc_seek,
+        AccPtrFn        fn_acc_rgb_ptr,
+        AccPtrFn        fn_acc_alpha_ptr,
+        AccIntFn        fn_acc_rgb_str,
+        AccIntFn        fn_acc_alpha_str,
+        AccIntFn        fn_acc_rgb_bpp,
+        AccIntFn        fn_acc_alpha_bpp,
+        PWOffCreateFn   fn_off_create     = nullptr,
+        PWOffInitRgbaFn fn_off_init_rgba  = nullptr,
+        Void1Fn         fn_layer_ren_ctor = nullptr,
+        Void1Fn         fn_layer_ren_dtor = nullptr,
+        Void1Fn         fn_blk_ren_ctor   = nullptr,
+        Void1Fn         fn_blk_ren_dtor   = nullptr
+    ) noexcept {
+        auto ax = get_aux();
+        ax->fn_get_mip_lvl    = fn_get_mip_lvl;
+        ax->fn_acc_ctor       = fn_acc_ctor;
+        ax->fn_acc_dtor       = fn_acc_dtor;
+        ax->fn_acc_lock_rect  = fn_acc_lock_rect;
+        ax->fn_acc_seek       = fn_acc_seek;
+        ax->fn_acc_rgb_ptr    = fn_acc_rgb_ptr;
+        ax->fn_acc_alpha_ptr  = fn_acc_alpha_ptr;
+        ax->fn_acc_rgb_str    = fn_acc_rgb_str;
+        ax->fn_acc_alpha_str  = fn_acc_alpha_str;
+        ax->fn_acc_rgb_bpp    = fn_acc_rgb_bpp;
+        ax->fn_acc_alpha_bpp  = fn_acc_alpha_bpp;
+        ax->fn_off_create     = fn_off_create;
+        ax->fn_off_init_rgba  = fn_off_init_rgba;
+        ax->fn_layer_ren_ctor = fn_layer_ren_ctor;
+        ax->fn_layer_ren_dtor = fn_layer_ren_dtor;
+        ax->fn_blk_ren_ctor   = fn_blk_ren_ctor;
+        ax->fn_blk_ren_dtor   = fn_blk_ren_dtor;
+    }
+
+    void test_register_mock_mip_refs(
+        const uint8_t* root_layer,
+        void*          lm_px,
+        void*          lm_ctrl,
+        void*          main_mc_px,
+        void*          main_mc_ctrl,
+        uint64_t       main_paint_tick_ms,
+        int64_t        main_area,
+        void*          nav_mc_px          = nullptr,
+        void*          nav_mc_ctrl        = nullptr,
+        uint64_t       nav_paint_tick_ms  = 0,
+        int64_t        nav_area           = 0
+    ) noexcept {
+        auto ax = get_aux();
+        std::lock_guard<std::mutex> lk(ax->mip_mtx);
+        auto& entry = ax->mip_refs[root_layer];
+        if (lm_ctrl) acquire_weak_ctrl_seh(lm_ctrl);
+        entry.lm_px   = lm_px;
+        entry.lm_ctrl = lm_ctrl;
+        if (main_mc_ctrl) acquire_weak_ctrl_seh(main_mc_ctrl);
+        entry.main_mip.px            = main_mc_px;
+        entry.main_mip.ctrl          = main_mc_ctrl;
+        entry.main_mip.paint_tick_ms = main_paint_tick_ms;
+        entry.main_mip.view_area     = main_area;
+        if (nav_mc_ctrl) acquire_weak_ctrl_seh(nav_mc_ctrl);
+        entry.nav_mip.px             = nav_mc_px;
+        entry.nav_mip.ctrl           = nav_mc_ctrl;
+        entry.nav_mip.paint_tick_ms  = nav_paint_tick_ms;
+        entry.nav_mip.view_area      = nav_area;
+    }
+
+    bool test_capture_live_preview_frame(
+        const uint8_t*        root_layer,
+        const std::string&    doc_id,
+        std::vector<uint8_t>& out_bgra,
+        int32_t&              out_w,
+        int32_t&              out_h,
+        int32_t&              out_canvas_w,
+        int32_t&              out_canvas_h,
+        uint32_t              budget_us = 50000u
+    ) {
+        out_bgra.clear();
+        out_w = out_h = out_canvas_w = out_canvas_h = 0;
+        auto ax = get_aux();
+        PendingPreviewFrame pf{};
+        if (!capture_live_preview_frame_on_ui_thread(ax.get(), root_layer, doc_id, {}, pf, budget_us)) {
+            return false;
+        }
+        out_w        = pf.w;
+        out_h        = pf.h;
+        out_canvas_w = pf.canvas_w;
+        out_canvas_h = pf.canvas_h;
+        out_bgra     = std::move(pf.bgra);
+        return true;
+    }
+
+    bool test_hot_reload_base_preview_reseed(
+        const std::string&    doc_id,
+        int64_t               preloaded_cp_id,
+        const std::string&    preloaded_uuid_hex,
+        const std::string&    preloaded_ext_id,
+        std::vector<uint8_t>& out_seeded_bgra,
+        int32_t&              out_w,
+        int32_t&              out_h
+    ) {
+        out_seeded_bgra.clear();
+        out_w = out_h = 0;
+        auto ax = get_aux();
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            doc_latest_cp_[doc_id] = preloaded_cp_id;
+            doc_layer_ext_map_[doc_id][preloaded_uuid_hex] = { preloaded_ext_id, "" };
+        }
+        {
+            std::lock_guard<std::mutex> plk(ax->prev_mtx);
+            ax->doc_base_previews.erase(doc_id);
+        }
+        BgTask t{};
+        t.kind = BgTask::Kind::LoadLayerMap;
+        process_bg_task(t);
+        std::lock_guard<std::mutex> plk(ax->prev_mtx);
+        auto it = ax->doc_base_previews.find(doc_id);
+        if (it == ax->doc_base_previews.end() || it->second.bgra.empty()) return false;
+        out_w = it->second.w;
+        out_h = it->second.h;
+        out_seeded_bgra = it->second.bgra;
+        return true;
+    }
+
+    bool test_run_compact_checkpoint(
+        const std::string&  doc_id,
+        const std::wstring& original_path,
+        int64_t             base_cp_id,
+        int64_t             target_cid,
+        int64_t&            out_new_cp_id
+    ) {
+        out_new_cp_id = 0;
+        auto ax = get_aux();
+        ax->last_commit_id.store(target_cid, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(state_mtx_);
+            ax->last_commit_id_by_doc[doc_id] = target_cid;
+        }
+        BgTask t{};
+        t.kind          = BgTask::Kind::CompactCheckpoint;
+        t.doc_id        = doc_id;
+        t.original_path = original_path;
+        t.checkpoint_id = base_cp_id;
+        process_bg_task(t);
+        std::lock_guard<std::mutex> lk(state_mtx_);
+        auto it = doc_latest_cp_.find(doc_id);
+        if (it != doc_latest_cp_.end() && it->second != base_cp_id) {
+            out_new_cp_id = it->second;
+            return true;
+        }
+        return false;
     }
 
     // Headless test helpers for PNG round-trip, PWOffscreen layout check & legacy delta-tile preview synthesis
@@ -1207,13 +1470,8 @@ private:
     using EvtIdGetFn        = uint32_t(__fastcall*)(const void* obj);
     using CmdDispatchFn     = void(__fastcall*)(uint32_t evt_id);
     using CmdGuardFn        = int32_t(__fastcall*)();
-    using GetMipLevelFn     = BoostSharedPtr*(__fastcall*)(void* mip_chain, BoostSharedPtr* out_sp, int32_t level);
-    using AccCtorFn         = void(__fastcall*)(void* acc, void* offscreen);
-    using AccDtorFn         = void(__fastcall*)(void* acc);
-    using AccLockRectFn     = int32_t(__fastcall*)(void* acc, int32_t mode, const int32_t* rect);
-    using AccSeekFn         = int32_t(__fastcall*)(void* acc, int32_t x, int32_t y);
-    using AccPtrFn          = uint8_t*(__fastcall*)(void* acc);
-    using AccIntFn          = int32_t(__fastcall*)(void* acc);
+    using LayerHasPropFn    = uint8_t(__fastcall*)(const void* layer, uint32_t prop_id);
+    using LayerIsEffVisFn   = uint8_t(__fastcall*)(const void* layer);
 
     struct MipChainWeakSlot {
         void*    px            = nullptr;
@@ -1221,11 +1479,14 @@ private:
         int32_t  mip_lvl       = 0;
         uint64_t paint_gen     = 0;
         uint64_t paint_tick_ms = 0;
+        int64_t  view_area     = 0;
     };
 
     struct RootMipRefs {
         MipChainWeakSlot main_mip{};
         MipChainWeakSlot nav_mip{};
+        void*            lm_px   = nullptr;
+        void*            lm_ctrl = nullptr;
     };
 
     struct LivePreviewCanvas {
@@ -1235,15 +1496,17 @@ private:
         int32_t               canvas_h      = 0;
         bool                  seeded_base   = false;
         bool                  has_live_sync = false;
+        uint64_t              base_epoch    = 0;
         std::vector<uint8_t>  bgra;         // straight 32bpp BGRA (w * h * 4)
         std::vector<uint64_t> tile_sigs;    // per-tile (offscreen, write_gen, blk) signature
     };
 
     struct PendingPreviewFrame {
-        int32_t              w        = 0;
-        int32_t              h        = 0;
-        int32_t              canvas_w = 0;
-        int32_t              canvas_h = 0;
+        int32_t              w          = 0;
+        int32_t              h          = 0;
+        int32_t              canvas_w   = 0;
+        int32_t              canvas_h   = 0;
+        uint64_t             base_epoch = 0;
         std::vector<uint8_t> bgra;    // straight 32bpp BGRA -> PNG encoded strictly on BG thread!
     };
 
@@ -1269,6 +1532,19 @@ private:
         AccIntFn              fn_acc_alpha_str  = nullptr;
         AccIntFn              fn_acc_rgb_bpp    = nullptr;
         AccIntFn              fn_acc_alpha_bpp  = nullptr;
+        PWOffCreateFn         fn_off_create     = nullptr;
+        PWOffInitRgbaFn       fn_off_init_rgba  = nullptr;
+        Void1Fn               fn_layer_ren_ctor = nullptr;
+        Void1Fn               fn_layer_ren_dtor = nullptr;
+        Void1Fn               fn_blk_ren_ctor   = nullptr;
+        Void1Fn               fn_blk_ren_dtor   = nullptr;
+        LayerHasPropFn        fn_layer_has_prop = nullptr;
+        LayerIsEffVisFn       fn_layer_eff_vis  = nullptr;
+        HistoryPreviewHostCallbacks preview_host_cbs{};
+        BoostSharedPtr        tier2_off_sp{ nullptr, nullptr };
+        int32_t               tier2_off_w             = 0;
+        int32_t               tier2_off_h             = 0;
+        uint64_t              tier2_cooldown_until_ms = 0;
         uint32_t              evt_save_rec_imm  = 0;
         uint32_t              evt_pad_          = 0;
         uint64_t              evt_save_rec_buf[5]{};
@@ -1325,8 +1601,13 @@ private:
         std::atomic<uint32_t> diag_prev_last_us{0};
         std::atomic<uint32_t> diag_prev_fail{0};
         std::atomic<uint32_t> diag_prev_fail_mask{0};
+        std::atomic<uint32_t> diag_prev_tier1_ok{0};
+        std::atomic<uint32_t> diag_prev_tier2_ok{0};
+        std::atomic<uint32_t> diag_prev_partial_reject{0};
         std::atomic<uint64_t> last_miss_reindex_ms{0};
         std::atomic<int64_t>  last_commit_id{0};
+        std::unordered_map<std::string, int64_t> last_commit_id_by_doc; // guarded by state_mtx_
+        std::atomic<uint64_t> next_base_preview_epoch{1};
 
         // UI-thread-only leftover dirty tiles when a large stroke/fill exceeds our 2ms micro-budget
         // or yields immediately to a fresh pen-down!
@@ -1467,6 +1748,14 @@ private:
             ax->fn_acc_alpha_str  = g_sym_table.helper_fn<AccIntFn>("TileAcc::GetAlphaStride");
             ax->fn_acc_rgb_bpp    = g_sym_table.helper_fn<AccIntFn>("TileAcc::GetRgbBpp");
             ax->fn_acc_alpha_bpp  = g_sym_table.helper_fn<AccIntFn>("TileAcc::GetAlphaBpp");
+            ax->fn_off_create     = g_sym_table.helper_fn<PWOffCreateFn>("PWOffscreen::Create");
+            ax->fn_off_init_rgba  = g_sym_table.helper_fn<PWOffInitRgbaFn>("PWOffscreen::InitRgba");
+            ax->fn_layer_ren_ctor = g_sym_table.helper_fn<Void1Fn>("PWLayerRenderer::Ctor");
+            ax->fn_layer_ren_dtor = g_sym_table.helper_fn<Void1Fn>("PWLayerRenderer::Dtor");
+            ax->fn_blk_ren_ctor   = g_sym_table.helper_fn<Void1Fn>("PWBlockRender::Ctor");
+            ax->fn_blk_ren_dtor   = g_sym_table.helper_fn<Void1Fn>("PWBlockRender::Dtor");
+            ax->fn_layer_has_prop = g_sym_table.helper_fn<LayerHasPropFn>("PWLayer::HasProp");
+            ax->fn_layer_eff_vis  = g_sym_table.helper_fn<LayerIsEffVisFn>("PWLayer::IsEffectiveVisible");
             ax->evt_save_rec_imm  = register_save_recovery_imm_evt_seh(ax.get());
         }
     }
@@ -1528,6 +1817,21 @@ private:
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 
+    static void release_tier2_offscreen(AuxState* ax) noexcept {
+        if (!ax) return;
+        BoostSharedPtr sp = ax->tier2_off_sp;
+        ax->tier2_off_sp = { nullptr, nullptr };
+        ax->tier2_off_w  = 0;
+        ax->tier2_off_h  = 0;
+        if (sp.ctrl) {
+            if (ax->fn_sp_dtor) {
+                __try { ax->fn_sp_dtor(&sp); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            } else {
+                release_strong_ctrl_seh(sp.ctrl);
+            }
+        }
+    }
+
     static void release_all_mip_refs(AuxState* ax) noexcept {
         if (!ax) return;
         std::vector<void*> to_release;
@@ -1536,6 +1840,7 @@ private:
             for (auto& kv : ax->mip_refs) {
                 if (kv.second.main_mip.ctrl) to_release.push_back(kv.second.main_mip.ctrl);
                 if (kv.second.nav_mip.ctrl)  to_release.push_back(kv.second.nav_mip.ctrl);
+                if (kv.second.lm_ctrl)       to_release.push_back(kv.second.lm_ctrl);
             }
             ax->mip_refs.clear();
         }
@@ -1548,18 +1853,21 @@ private:
         const void*     canvas_view_renderer,
         const void*     canvas_dc,
         const uint8_t*& out_root,
+        void*&          out_lm_px,
+        void*&          out_lm_ctrl,
         void*&          out_mc_px,
         void*&          out_mc_ctrl,
         int32_t&        out_mip_lvl,
-        bool&           out_is_main
+        int64_t&        out_view_area
     ) noexcept {
-        out_root = nullptr; out_mc_px = nullptr; out_mc_ctrl = nullptr;
-        out_mip_lvl = 0; out_is_main = false;
+        out_root = nullptr; out_lm_px = nullptr; out_lm_ctrl = nullptr;
+        out_mc_px = nullptr; out_mc_ctrl = nullptr;
+        out_mip_lvl = 0; out_view_area = 0;
         __try {
             const auto* r  = reinterpret_cast<const uint8_t*>(canvas_view_renderer);
             const auto* dc = reinterpret_cast<const uint8_t*>(canvas_dc);
-            const auto* lm_px   = *reinterpret_cast<const uint8_t* const*>(r + 0x18);
-            const auto* lm_ctrl = *reinterpret_cast<const uint8_t* const*>(r + 0x20);
+            auto* lm_px   = *reinterpret_cast<uint8_t* const*>(r + 0x18);
+            auto* lm_ctrl = *reinterpret_cast<uint8_t* const*>(r + 0x20);
             if (!lm_px || !lm_ctrl || reinterpret_cast<uintptr_t>(lm_px) < 0x10000ULL ||
                 reinterpret_cast<uintptr_t>(lm_ctrl) < 0x10000ULL) return false;
             if (*reinterpret_cast<const int32_t*>(lm_ctrl + 0x08) <= 0) return false;
@@ -1586,11 +1894,13 @@ private:
             const int32_t* wrc = reinterpret_cast<const int32_t*>(dc + 8);
             const int32_t vw = wrc[2] - wrc[0];
             const int32_t vh = wrc[3] - wrc[1];
-            out_root    = root;
-            out_mc_px   = mc_px;
-            out_mc_ctrl = mc_ctrl;
-            out_mip_lvl = mip_lvl;
-            out_is_main = (vw >= 400 && vh >= 300);
+            out_root      = root;
+            out_lm_px     = lm_px;
+            out_lm_ctrl   = lm_ctrl;
+            out_mc_px     = mc_px;
+            out_mc_ctrl   = mc_ctrl;
+            out_mip_lvl   = mip_lvl;
+            out_view_area = (vw > 0 && vh > 0) ? (static_cast<int64_t>(vw) * static_cast<int64_t>(vh)) : 0;
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -2984,8 +3294,8 @@ private:
             dirty_boxes_flat.push_back(b.cy1);
         }
         const uint32_t used_so_far_us = elapsed_us();
-        if (used_so_far_us + 200u < kMaxUiSliceUs && !is_input_button_down(ax.get(), false)) {
-            const uint32_t pv_budget_us = std::min<uint32_t>(750u, kMaxUiSliceUs - used_so_far_us);
+        if (!yielded_early && used_so_far_us + 200u < kMaxUiSliceUs && !is_input_button_down(ax.get(), false)) {
+            const uint32_t pv_budget_us = std::min<uint32_t>(1500u, kMaxUiSliceUs - used_so_far_us);
             PendingPreviewFrame pf{};
             if (capture_live_preview_frame_on_ui_thread(ax.get(), cur_root, doc_id, dirty_boxes_flat, pf, pv_budget_us)) {
                 const uint64_t tok = ax->next_prev_token.fetch_add(1, std::memory_order_relaxed);
@@ -3000,14 +3310,20 @@ private:
             }
         }
         if (!preview_token.empty()) {
-            ax->deferred_preview.active = false;
-            ax->deferred_preview.dirty_boxes_flat.clear();
-            if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
-                KillTimer(mh, kTimerDeferredPreview);
+            // WriteTileCommit backfills earlier preview-less slices in this same (doc_id, cp_id) burst;
+            // only clear deferred_preview if it belongs to this same document & checkpoint!
+            if (ax->deferred_preview.active &&
+                ax->deferred_preview.doc_id == doc_id &&
+                ax->deferred_preview.checkpoint_id == cp_id) {
+                ax->deferred_preview.active = false;
+                ax->deferred_preview.dirty_boxes_flat.clear();
+                if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
+                    KillTimer(mh, kTimerDeferredPreview);
+                }
             }
         } else if (cur_root && !doc_id.empty()) {
-            // Slice hit budget or pen went back down: schedule a <= 750us deferred preview-only micro-slice
-            // so the enqueued commit still receives an up-to-date live thumbnail without blocking drawing!
+            // Slice hit budget, yielded mid-burst, or pen went back down: schedule a deferred
+            // preview-only micro-slice so ALL commits in this burst receive a complete full-canvas thumbnail!
             auto& dp = ax->deferred_preview;
             if (!dp.active || dp.doc_id != doc_id || dp.checkpoint_id != cp_id || dp.root_layer != cur_root) {
                 dp.dirty_boxes_flat = dirty_boxes_flat;
@@ -3020,7 +3336,7 @@ private:
             dp.checkpoint_id = cp_id;
             dp.root_layer    = cur_root;
             if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
-                SetTimer(mh, kTimerDeferredPreview, 48u, nullptr);
+                SetTimer(mh, kTimerDeferredPreview, yielded_early ? 80u : 48u, nullptr);
             }
         }
         record_flush_us();
@@ -3059,7 +3375,7 @@ private:
         }
         PendingPreviewFrame pf{};
         const bool ok = capture_live_preview_frame_on_ui_thread(
-            ax.get(), dp.root_layer, dp.doc_id, dp.dirty_boxes_flat, pf, 750u);
+            ax.get(), dp.root_layer, dp.doc_id, dp.dirty_boxes_flat, pf, 1800u);
         if (!ok) {
             if (++dp.retries <= 3u) {
                 if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
@@ -3313,17 +3629,26 @@ private:
 
             for (const auto& d : targets) {
                 if (stop_worker_.load(std::memory_order_acquire)) break;
+                bool have_map = false;
                 {
                     std::lock_guard<std::mutex> lk(state_mtx_);
                     auto mit = doc_layer_ext_map_.find(d.doc_id);
                     auto cit = doc_latest_cp_.find(d.doc_id);
-                    if (mit != doc_layer_ext_map_.end() && !mit->second.empty() &&
-                        cit != doc_latest_cp_.end() && cit->second > 0) {
-                        continue;
-                    }
+                    have_map = (mit != doc_layer_ext_map_.end() && !mit->second.empty() &&
+                                cit != doc_latest_cp_.end() && cit->second > 0);
+                }
+                bool have_base_preview = false;
+                {
+                    std::lock_guard<std::mutex> plk(ax->prev_mtx);
+                    have_base_preview = (ax->doc_base_previews.find(d.doc_id) != ax->doc_base_previews.end());
+                }
+                if (have_map && have_base_preview) {
+                    continue;
                 }
                 const auto snaps = store_.list_timeline_for_document(d.doc_id, 40);
                 const bool is_unsaved_doc = (d.file_path.size() >= 8u && is_inside_dir_ci(d.file_path, L"Unsaved\\"));
+                std::wstring best_stock_preview_cp;
+                std::wstring fallback_preview_cp;
                 for (const auto& s : snaps) {
                     if (!s.is_checkpoint || s.checkpoint_id <= 0) continue;
                     const std::wstring cp_path = store_.get_checkpoint_file_path(s.checkpoint_id);
@@ -3338,19 +3663,37 @@ private:
                         }
                     }
 
-                    std::unordered_map<std::string, std::pair<std::string, std::string>> m;
-                    for (auto& r : meta.layers) {
-                        m[r.layer_uuid_hex] = { r.render_ext_id, r.mask_ext_id };
-                    }
-                    if (!m.empty()) {
-                        {
+                    if (!have_map) {
+                        std::unordered_map<std::string, std::pair<std::string, std::string>> m;
+                        for (auto& r : meta.layers) {
+                            m[r.layer_uuid_hex] = { r.render_ext_id, r.mask_ext_id };
+                        }
+                        if (!m.empty()) {
                             std::lock_guard<std::mutex> lk(state_mtx_);
                             if (doc_latest_cp_[d.doc_id] <= 0) doc_latest_cp_[d.doc_id] = s.checkpoint_id;
                             doc_layer_ext_map_[d.doc_id] = std::move(m);
                             ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
+                            have_map = true;
                         }
-                        seed_base_preview_from_clip_bg(ax.get(), d.doc_id, cp_path);
+                    }
+                    // RC4: prefer stock CSP save (op_kind=11) or open (op_kind=10) checkpoints over
+                    // legacy bg_compact (op_kind=12) checkpoints when seeding doc_base_previews!
+                    if (!have_base_preview) {
+                        if ((s.op_kind == 11 || s.op_kind == 10) && best_stock_preview_cp.empty()) {
+                            best_stock_preview_cp = cp_path;
+                        }
+                        if (fallback_preview_cp.empty()) {
+                            fallback_preview_cp = cp_path;
+                        }
+                    }
+                    if (have_map && (have_base_preview || !best_stock_preview_cp.empty())) {
                         break;
+                    }
+                }
+                if (!have_base_preview) {
+                    const std::wstring& seed_cp = !best_stock_preview_cp.empty() ? best_stock_preview_cp : fallback_preview_cp;
+                    if (!seed_cp.empty()) {
+                        seed_base_preview_from_clip_bg(ax.get(), d.doc_id, seed_cp);
                     }
                 }
             }
@@ -3484,7 +3827,13 @@ private:
             // 100% off-thread background .clip compaction (THREAD_MODE_BACKGROUND_BEGIN):
             // Splices accumulated 1-second WAL tile commits onto the base checkpoint .clip
             // with ZERO UI-thread work, ZERO wait cursor, ZERO freeze, and ZERO input blocking!
-            const int64_t target_cid = ax->last_commit_id.load(std::memory_order_acquire);
+            int64_t target_cid = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mtx_);
+                auto it = ax->last_commit_id_by_doc.find(task.doc_id);
+                if (it != ax->last_commit_id_by_doc.end()) target_cid = it->second;
+            }
+            if (target_cid <= 0) target_cid = ax->last_commit_id.load(std::memory_order_acquire);
             if (task.doc_id.empty() || task.checkpoint_id <= 0 || target_cid <= 0) return;
 
             const std::wstring doc_dir = store_.checkpoints_dir() + L"\\" + utf8_to_wide(task.doc_id);
@@ -3496,37 +3845,27 @@ private:
             const std::wstring dst_cp = doc_dir + L"\\" + fname;
 
             std::string err;
-            PreviewBlobInput used_preview{};
-            // If commits have no stored live preview yet (legacy pre-upgrade commits), synthesize one off-thread
-            // so the compacted .clip's CanvasPreview.ImageData is never left stale!
+            // RC4: NEVER run synthesize_legacy_commit_preview_bgra to overwrite CanvasPreview.ImageData!
+            // Only replace the compacted .clip's embedded preview when target_cid itself has a verified-complete
+            // LiveSnapshot preview; otherwise preserve the base checkpoint's intact CanvasPreview untouched!
             std::vector<uint8_t> existing_png;
             HistoryPreviewSource existing_src = HistoryPreviewSource::None;
-            if (!store_.get_snapshot_preview_png(target_cid, task.checkpoint_id, existing_png, nullptr, nullptr, &existing_src) ||
-                existing_src != HistoryPreviewSource::LiveSnapshot) {
-                std::vector<uint8_t> synth_bgra;
-                int sw = 0, sh = 0, cw = 0, ch = 0;
-                if (synthesize_legacy_commit_preview_bgra(store_, task.doc_id, target_cid, task.checkpoint_id,
-                                                          256, 256, synth_bgra, sw, sh, cw, ch)) {
-                    std::vector<uint8_t> synth_png;
-                    if (encode_bgra_to_png_bytes(synth_bgra.data(), sw, sh, synth_png)) {
-                        used_preview.width     = sw;
-                        used_preview.height    = sh;
-                        used_preview.canvas_w  = cw;
-                        used_preview.canvas_h  = ch;
-                        used_preview.png_bytes = std::move(synth_png);
-                    }
-                }
-            }
-            const PreviewBlobInput* ov_ptr = used_preview.png_bytes.empty() ? nullptr : &used_preview;
+            const bool has_live_snapshot =
+                store_.get_snapshot_preview_png(target_cid, task.checkpoint_id, existing_png, nullptr, nullptr, &existing_src) &&
+                existing_src == HistoryPreviewSource::LiveSnapshot &&
+                existing_png.size() >= 16u;
+
             PreviewBlobInput rec_preview{};
-            if (!store_.reconstruct_snapshot_to_clip(task.doc_id, target_cid, task.checkpoint_id, dst_cp, err, ov_ptr, &rec_preview) ||
+            if (!store_.reconstruct_snapshot_to_clip(
+                    task.doc_id, target_cid, task.checkpoint_id, dst_cp, err,
+                    nullptr, &rec_preview, has_live_snapshot) ||
                 !is_clip_finalized_with_sqli(dst_cp)) {
                 DeleteFileW(dst_cp.c_str());
                 return;
             }
-            const PreviewBlobInput* cp_prev_ptr = !rec_preview.png_bytes.empty()
+            const PreviewBlobInput* cp_prev_ptr = (has_live_snapshot && !rec_preview.png_bytes.empty())
                 ? &rec_preview
-                : (!used_preview.png_bytes.empty() ? &used_preview : nullptr);
+                : nullptr;
 
             std::wstring eff_orig = task.original_path;
             if (eff_orig.empty()) {
@@ -3607,6 +3946,10 @@ private:
             );
             if (cid > 0) {
                 ax->last_commit_id.store(cid, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    ax->last_commit_id_by_doc[task.doc_id] = cid;
+                }
                 ax->commits_since_cp.fetch_add(1, std::memory_order_relaxed);
                 ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
                 if (stats_) {
@@ -3617,7 +3960,7 @@ private:
                 }
             }
         } else if (task.kind == BgTask::Kind::AttachCommitPreview) {
-            if (task.reason.size() > 3u && task.reason.compare(0, 3, "pv:") == 0) {
+            if (task.reason.size() > 3u && task.reason.compare(0, 3, "pv:") == 0 && !task.doc_id.empty()) {
                 const uint64_t tok = std::strtoull(task.reason.c_str() + 3, nullptr, 10);
                 PendingPreviewFrame pf{};
                 bool found_pf = false;
@@ -3630,8 +3973,13 @@ private:
                         found_pf = true;
                     }
                 }
-                const int64_t target_cid = ax->last_commit_id.load(std::memory_order_acquire);
-                if (found_pf && target_cid > 0 && pf.w > 0 && pf.h > 0 &&
+                int64_t target_cid = 0;
+                {
+                    std::lock_guard<std::mutex> lk(state_mtx_);
+                    auto dit = ax->last_commit_id_by_doc.find(task.doc_id);
+                    if (dit != ax->last_commit_id_by_doc.end()) target_cid = dit->second;
+                }
+                if (found_pf && (target_cid > 0 || task.checkpoint_id > 0) && pf.w > 0 && pf.h > 0 &&
                     pf.bgra.size() == static_cast<size_t>(pf.w) * static_cast<size_t>(pf.h) * 4u) {
                     PreviewBlobInput encoded_preview{};
                     if (encode_bgra_to_png_bytes(pf.bgra.data(), pf.w, pf.h, encoded_preview.png_bytes)) {
@@ -3640,7 +3988,9 @@ private:
                         encoded_preview.canvas_w = pf.canvas_w;
                         encoded_preview.canvas_h = pf.canvas_h;
                         uint64_t bytes_written = 0;
-                        if (store_.attach_commit_preview(target_cid, encoded_preview, &bytes_written)) {
+                        if (store_.attach_commit_preview(
+                                target_cid, encoded_preview, &bytes_written,
+                                task.doc_id, task.checkpoint_id, true /* backfill_burst */)) {
                             ax->store_mutation_seq.fetch_add(1, std::memory_order_release);
                             if (stats_ && bytes_written > 0) {
                                 stats_->history_bytes_written.fetch_add(bytes_written, std::memory_order_relaxed);
@@ -3838,16 +4188,17 @@ private:
     };
 
     struct OffscreenMetaPod {
-        int32_t          w       = 0;
-        int32_t          h       = 0;
-        int32_t          tw      = 0;
-        int32_t          th      = 0;
-        int32_t          tiles_x = 0;
-        int32_t          tiles_y = 0;
-        int32_t          bpc     = 0;
-        bool             unlocked = false;
-        const uint8_t*   te_beg  = nullptr;
-        size_t           te_cnt  = 0;
+        int32_t          w            = 0;
+        int32_t          h            = 0;
+        int32_t          tw           = 0;
+        int32_t          th           = 0;
+        int32_t          tiles_x      = 0;
+        int32_t          tiles_y      = 0;
+        int32_t          bpc          = 0;
+        int32_t          default_fill = 0;
+        bool             unlocked     = false;
+        const uint8_t*   te_beg       = nullptr;
+        size_t           te_cnt       = 0;
     };
 
     static bool read_offscreen_meta_seh(const void* off, OffscreenMetaPod& out) noexcept {
@@ -3855,18 +4206,21 @@ private:
         if (!off || reinterpret_cast<uintptr_t>(off) < 0x10000ULL) return false;
         __try {
             const auto* p = reinterpret_cast<const uint8_t*>(off);
-            out.w        = *reinterpret_cast<const int32_t*>(p + 0x60);
-            out.h        = *reinterpret_cast<const int32_t*>(p + 0x64);
+            out.w            = *reinterpret_cast<const int32_t*>(p + 0x60);
+            out.h            = *reinterpret_cast<const int32_t*>(p + 0x64);
             // Verified against PWOffscreen::GetTileW (0xE957E0: [rcx+0xC0]) / GetTileH (0x10CBAB0: [rcx+0xC4]).
             // Note: +0x68..+0x8F is cached content-bounds rect, zeroed by LockRect/ResizeOrAlloc!
-            out.tw       = *reinterpret_cast<const int32_t*>(p + 0xC0);
-            out.th       = *reinterpret_cast<const int32_t*>(p + 0xC4);
-            out.tiles_x  = *reinterpret_cast<const int32_t*>(p + 0x90);
-            out.tiles_y  = *reinterpret_cast<const int32_t*>(p + 0x94);
-            out.bpc      = *reinterpret_cast<const int32_t*>(p + 0x9C);
+            out.tw           = *reinterpret_cast<const int32_t*>(p + 0xC0);
+            out.th           = *reinterpret_cast<const int32_t*>(p + 0xC4);
+            out.tiles_x      = *reinterpret_cast<const int32_t*>(p + 0x90);
+            out.tiles_y      = *reinterpret_cast<const int32_t*>(p + 0x94);
+            out.bpc          = *reinterpret_cast<const int32_t*>(p + 0x9C);
+            // Verified @ PWOffscreen::GetTileBuffer (0x143455D3F): non-zero default_fill synthesizes
+            // solid tiles even when te+0x38 == nullptr!
+            out.default_fill = *reinterpret_cast<const int32_t*>(p + 0xD8);
             const void* lbeg = *reinterpret_cast<void* const*>(p + 0x118);
             const void* lend = *reinterpret_cast<void* const*>(p + 0x120);
-            out.unlocked = (lbeg == lend);
+            out.unlocked     = (lbeg == lend);
             const uintptr_t tb = *reinterpret_cast<const uintptr_t*>(p + 0x100);
             const uintptr_t te = *reinterpret_cast<const uintptr_t*>(p + 0x108);
             if (out.w <= 0 || out.h <= 0 || out.w > 32768 || out.h > 32768) return false;
@@ -3879,6 +4233,20 @@ private:
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             std::memset(&out, 0, sizeof(out));
             return false;
+        }
+    }
+
+    static int32_t read_mip_num_levels_seh(void* mc_px) noexcept {
+        if (!mc_px || reinterpret_cast<uintptr_t>(mc_px) < 0x10000ULL) return 0;
+        __try {
+            const auto* mc  = reinterpret_cast<const uint8_t*>(mc_px);
+            const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mc + 0x68);
+            const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mc + 0x70);
+            if (!beg || end <= beg || reinterpret_cast<uintptr_t>(beg) < 0x10000ULL) return 0;
+            const ptrdiff_t n = end - beg;
+            return (n > 0 && n <= 16) ? static_cast<int32_t>(n) : 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return 0;
         }
     }
 
@@ -3901,11 +4269,13 @@ private:
     }
 
     static bool read_tile_clean_sig_seh(
-        const uint8_t* te, const void* off, bool& out_clean, uint64_t& out_sig, uint32_t& out_wgen
+        const uint8_t* te, const void* off,
+        bool& out_clean, bool& out_is_empty, uint64_t& out_sig, uint32_t& out_wgen
     ) noexcept {
-        out_clean = false;
-        out_sig   = 0ULL;
-        out_wgen  = 0u;
+        out_clean    = false;
+        out_is_empty = false;
+        out_sig      = 0ULL;
+        out_wgen     = 0u;
         __try {
             const uint32_t tflags = *reinterpret_cast<const uint32_t*>(te + 0x14);
             const int32_t  dx0    = *reinterpret_cast<const int32_t*>(te + 0x18);
@@ -3916,18 +4286,24 @@ private:
             const void*    blk    = *reinterpret_cast<const void* const*>(te + 0x38);
             const bool     clean  = !(dx0 < dx1 && dy0 < dy1);
             const bool     valid  = ((tflags >> 28) & 1u) != 0u;
-            out_clean = (blk != nullptr && clean && valid);
+            // RC5: valid & clean tiles with blk == nullptr are cleanly composited empty/transparent tiles!
+            out_clean    = (clean && valid);
+            out_is_empty = (blk == nullptr);
             if (out_clean) {
                 out_wgen = wgen;
+                const uint64_t blk_mix = blk
+                    ? (reinterpret_cast<uintptr_t>(blk) * 0xBF58476D1CE4E5B9ULL)
+                    : 0x55AA55AA11223344ULL;
                 out_sig  = (reinterpret_cast<uintptr_t>(off) * 0x9E3779B97F4A7C15ULL) ^
                            (static_cast<uint64_t>(wgen) << 17) ^
-                           (reinterpret_cast<uintptr_t>(blk) * 0xBF58476D1CE4E5B9ULL);
+                           blk_mix;
             }
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            out_clean = false;
-            out_sig   = 0ULL;
-            out_wgen  = 0u;
+            out_clean    = false;
+            out_is_empty = false;
+            out_sig      = 0ULL;
+            out_wgen     = 0u;
             return false;
         }
     }
@@ -4073,16 +4449,241 @@ private:
         }
     }
 
+    // Guard against invoking Tier-2 composite while a visible 3D layer (prop 0x0191) has unrendered/dirty tiles.
+    static bool has_unrendered_visible_3d_layer_seh(const AuxState* ax, const uint8_t* root_layer) noexcept {
+        if (!ax || !root_layer || !ax->fn_layer_has_prop) return false;
+        __try {
+            struct Frame { const uint8_t* node; int32_t depth; };
+            Frame stk[64]{};
+            int sp = 0;
+            stk[sp++] = Frame{ root_layer, 0 };
+            int visited = 0;
+            while (sp > 0 && visited < 512) {
+                const Frame f = stk[--sp];
+                const uint8_t* n = f.node;
+                if (!n || reinterpret_cast<uintptr_t>(n) < 0x10000ULL) continue;
+                ++visited;
+                if (ax->fn_layer_eff_vis && ax->fn_layer_eff_vis(n) == 0) continue;
+                if (ax->fn_layer_has_prop(n, 0x0191u) != 0) {
+                    const uint8_t* mip = *reinterpret_cast<const uint8_t* const*>(n + 0xB8);
+                    if (!mip || reinterpret_cast<uintptr_t>(mip) < 0x10000ULL) return true;
+                    const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mip + 0x68);
+                    const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mip + 0x70);
+                    if (!beg || end <= beg || !beg[0].ptr) return true;
+                    const uint8_t* off = *reinterpret_cast<const uint8_t* const*>(
+                        reinterpret_cast<const uint8_t*>(beg[0].ptr) + 0x68);
+                    OffscreenMetaPod om{};
+                    if (!read_offscreen_meta_seh(off, om)) return true;
+                    const size_t total = static_cast<size_t>(om.tiles_x) * static_cast<size_t>(om.tiles_y);
+                    for (size_t i = 0; i < total; ++i) {
+                        bool cl = false, emp = false;
+                        uint64_t sg = 0; uint32_t wg = 0;
+                        if (!read_tile_clean_sig_seh(om.te_beg + i * 0x48u, off, cl, emp, sg, wg) || !cl) {
+                            return true;
+                        }
+                    }
+                }
+                if (f.depth < 16) {
+                    const auto* cb = *reinterpret_cast<const BoostSharedPtr* const*>(n + g_csp_structs.pwlayer_children_beg);
+                    const auto* ce = *reinterpret_cast<const BoostSharedPtr* const*>(n + g_csp_structs.pwlayer_children_end);
+                    if (cb && ce > cb && reinterpret_cast<uintptr_t>(cb) >= 0x10000ULL) {
+                        const ptrdiff_t cnt = std::min<ptrdiff_t>(ce - cb, 256);
+                        for (ptrdiff_t i = 0; i < cnt && sp < 64; ++i) {
+                            if (cb[i].ptr) stk[sp++] = Frame{ reinterpret_cast<const uint8_t*>(cb[i].ptr), f.depth + 1 };
+                        }
+                    }
+                }
+            }
+            return false;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return true;
+        }
+    }
+
+    static bool ensure_tier2_offscreen_seh(AuxState* ax, int32_t tw, int32_t th) noexcept {
+        if (!ax || tw <= 0 || th <= 0 || tw > 256 || th > 256) return false;
+        if (ax->tier2_off_sp.ptr && ax->tier2_off_w == tw && ax->tier2_off_h == th) {
+            return true;
+        }
+        if (!ax->fn_off_create || !ax->fn_off_init_rgba) return false;
+        release_tier2_offscreen(ax);
+        BoostSharedPtr sp{ nullptr, nullptr };
+        __try {
+            ax->fn_off_create(&sp);
+            if (!sp.ptr) {
+                if (sp.ctrl) release_strong_ctrl_seh(sp.ctrl);
+                return false;
+            }
+            ax->fn_off_init_rgba(sp.ptr, tw, th, 1);
+            ax->tier2_off_sp = sp;
+            ax->tier2_off_w  = tw;
+            ax->tier2_off_h  = th;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (sp.ctrl) release_strong_ctrl_seh(sp.ctrl);
+            ax->tier2_off_sp = { nullptr, nullptr };
+            ax->tier2_off_w  = 0;
+            ax->tier2_off_h  = 0;
+            return false;
+        }
+    }
+
+    static bool read_root_sp_from_lm_seh(
+        void* lm_px, const uint8_t* expected_root, BoostSharedPtr& out_root_sp
+    ) noexcept {
+        out_root_sp = { nullptr, nullptr };
+        if (!lm_px || !expected_root) return false;
+        __try {
+            const auto* lm = reinterpret_cast<const uint8_t*>(lm_px);
+            void* root_ptr  = *reinterpret_cast<void* const*>(lm + 0x08);
+            void* root_ctrl = *reinterpret_cast<void* const*>(lm + 0x10);
+            if (root_ptr != expected_root || !root_ctrl ||
+                reinterpret_cast<uintptr_t>(root_ctrl) < 0x10000ULL) {
+                return false;
+            }
+            if (!try_lock_weak_to_strong_seh(root_ctrl)) return false;
+            out_root_sp.ptr  = root_ptr;
+            out_root_sp.ctrl = reinterpret_cast<uint8_t*>(root_ctrl);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_root_sp = { nullptr, nullptr };
+            return false;
+        }
+    }
+
+    static bool run_tier2_direct_composite_seh(
+        const AuxState*       ax,
+        const BoostSharedPtr& held_root_sp,
+        void*                 dst_off,
+        int32_t               tw,
+        int32_t               th,
+        double                zoom_pct
+    ) noexcept {
+        if (!ax || !ax->preview_host_cbs.orig_composite_stack ||
+            !ax->fn_layer_ren_ctor || !ax->fn_layer_ren_dtor ||
+            !ax->fn_blk_ren_ctor || !ax->fn_blk_ren_dtor ||
+            !held_root_sp.ptr || !held_root_sp.ctrl || !dst_off) {
+            return false;
+        }
+        // Acquire callee-owned strong ref right before entering CompositeLayerStackIntoOffscreen
+        if (!try_lock_weak_to_strong_seh(held_root_sp.ctrl)) return false;
+        BoostSharedPtr sp_root_copy = held_root_sp;
+
+        alignas(16) uint8_t br_buf[0x100]{};
+        alignas(16) uint8_t ren_buf[0x200]{};
+        bool br_ok = false, ren_ok = false, comp_ok = false;
+        __try {
+            ax->fn_blk_ren_ctor(br_buf);
+            br_ok = true;
+            ax->fn_layer_ren_ctor(ren_buf);
+            ren_ok = true;
+
+            const int32_t tile_rect[4] = { 0, 0, tw, th };
+            const uint8_t bg_zero[12]{};
+            ax->preview_host_cbs.orig_composite_stack(
+                ren_buf, &sp_root_copy, tile_rect, dst_off, nullptr, br_buf,
+                zoom_pct, 0 /* fill_bg */, bg_zero, 0, 0, 0, 0
+            );
+            comp_ok = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            comp_ok = false;
+        }
+        if (ren_ok) {
+            __try { ax->fn_layer_ren_dtor(ren_buf); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        if (br_ok) {
+            __try { ax->fn_blk_ren_dtor(br_buf); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        return comp_ok;
+    }
+
+    static bool read_single_tile_offscreen_bgra_seh(
+        const AuxState* ax,
+        void*           off,
+        int32_t         tw,
+        int32_t         th,
+        uint8_t*        dst_bgra
+    ) noexcept {
+        if (!ax || !off || !dst_bgra || tw <= 0 || th <= 0 || tw > 256 || th > 256) return false;
+        OffscreenMetaPod meta{};
+        if (!read_offscreen_meta_seh(off, meta) || meta.bpc != 1 || meta.default_fill != 0) return false;
+        if (meta.w < tw || meta.h < th) return false;
+
+        // Check tile (0,0): if validly empty (blk == nullptr), leave dst_bgra all-zero transparent!
+        bool clean = false, is_empty = false;
+        uint64_t sig = 0; uint32_t wgen = 0;
+        if (!read_tile_clean_sig_seh(meta.te_beg, off, clean, is_empty, sig, wgen)) return false;
+        if (is_empty) {
+            std::memset(dst_bgra, 0, static_cast<size_t>(tw) * static_cast<size_t>(th) * 4u);
+            return true;
+        }
+        if (!ax->fn_acc_ctor || !ax->fn_acc_dtor || !ax->fn_acc_lock_rect || !ax->fn_acc_seek ||
+            !ax->fn_acc_rgb_ptr || !ax->fn_acc_rgb_str || !ax->fn_acc_rgb_bpp) {
+            return false;
+        }
+        alignas(16) uint8_t acc[0x180]{};
+        bool constructed = false;
+        bool ok = false;
+        __try {
+            ax->fn_acc_ctor(acc, off);
+            constructed = true;
+            const int32_t lock_rc[4] = { 0, 0, tw, th };
+            if (ax->fn_acc_lock_rect(acc, 0, lock_rc) != 0 && ax->fn_acc_seek(acc, 0, 0) != 0) {
+                const uint8_t* rptr = ax->fn_acc_rgb_ptr(acc);
+                const int32_t  rstr = ax->fn_acc_rgb_str(acc);
+                const int32_t  rbpp = ax->fn_acc_rgb_bpp(acc);
+                if (rptr && rbpp == 4 && rstr >= tw * 4) {
+                    const uint8_t* aptr = ax->fn_acc_alpha_ptr ? ax->fn_acc_alpha_ptr(acc) : nullptr;
+                    const int32_t  astr = ax->fn_acc_alpha_str ? ax->fn_acc_alpha_str(acc) : 0;
+                    const int32_t  abpp = ax->fn_acc_alpha_bpp ? ax->fn_acc_alpha_bpp(acc) : 0;
+                    const bool has_a = (aptr != nullptr && abpp == 1 && astr >= tw);
+                    for (int32_t y = 0; y < th; ++y) {
+                        const uint8_t* sr = rptr + static_cast<int64_t>(y) * rstr;
+                        const uint8_t* sa = has_a ? (aptr + static_cast<int64_t>(y) * astr) : nullptr;
+                        uint8_t* dr = dst_bgra + static_cast<size_t>(y) * static_cast<size_t>(tw) * 4u;
+                        for (int32_t x = 0; x < tw; ++x) {
+                            const uint8_t a = sa ? sa[x] : 255u;
+                            if (a == 0u) {
+                                dr[x * 4 + 0] = 0u;
+                                dr[x * 4 + 1] = 0u;
+                                dr[x * 4 + 2] = 0u;
+                                dr[x * 4 + 3] = 0u;
+                            } else {
+                                dr[x * 4 + 0] = sr[x * 4 + 0];
+                                dr[x * 4 + 1] = sr[x * 4 + 1];
+                                dr[x * 4 + 2] = sr[x * 4 + 2];
+                                dr[x * 4 + 3] = a;
+                            }
+                        }
+                    }
+                    ok = true;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        if (constructed) {
+            __try { ax->fn_acc_dtor(acc); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        return ok;
+    }
+
+    // Two-Tier Full-Canvas Live Preview Capture (fixes RC1, RC2, RC5, RC6):
+    //   - NEVER commits a partial/half-synced incremental viewport frame!
+    //   - Tier 1 (~50 us): Reads 100%-clean post-edit full-canvas mip level from Navigator/Main CanvasMipChain
+    //     (strict paint_tick_ms >= last_ed, default_fill == 0, clears empty blk==nullptr tiles, no 24-tile cap).
+    //   - Tier 2 (~0.2..1.5 ms): Single-shot 1-tile full-canvas composite into a cached private <=256x256
+    //     PWOffscreen via g_orig_composite_stack inside an isolated scope (zero viewport/cache mutation!).
     bool capture_live_preview_frame_on_ui_thread(
         AuxState*                   ax,
         const uint8_t*              root_layer,
         const std::string&          doc_id,
-        const std::vector<int32_t>& dirty_canvas_boxes_flat,
+        const std::vector<int32_t>& /*dirty_canvas_boxes_flat*/,
         PendingPreviewFrame&        out_frame,
         uint32_t                    budget_us
     ) {
         out_frame = {};
-        if (!ax || !root_layer || doc_id.empty() || !ax->fn_get_mip_lvl || !ax->fn_acc_ctor) return false;
+        if (!ax || !root_layer || doc_id.empty()) return false;
 
         LARGE_INTEGER qpc_freq{}, qpc_t0{};
         QueryPerformanceFrequency(&qpc_freq);
@@ -4094,8 +4695,15 @@ private:
             return static_cast<uint32_t>(((now_q.QuadPart - qpc_t0.QuadPart) * 1000000LL) / qpc_freq.QuadPart);
         };
 
-        // Snapshot weak refs for this exact root_layer (never mix tabs!) and atomically lock to strong ref
+        struct StrongGuard {
+            void* ctrl = nullptr;
+            ~StrongGuard() { if (ctrl) release_strong_ctrl_seh(ctrl); }
+        };
+
+        // Snapshot weak refs for this exact root_layer (never mix tabs!)
         MipChainWeakSlot main_s{}, nav_s{};
+        void* lm_px   = nullptr;
+        void* lm_ctrl = nullptr;
         {
             std::lock_guard<std::mutex> lk(ax->mip_mtx);
             auto it = ax->mip_refs.find(root_layer);
@@ -4104,204 +4712,267 @@ private:
                 ax->diag_prev_fail_mask.fetch_or(1u << 0, std::memory_order_relaxed);
                 return false;
             }
-            main_s = it->second.main_mip;
-            nav_s  = it->second.nav_mip;
+            main_s  = it->second.main_mip;
+            nav_s   = it->second.nav_mip;
+            lm_px   = it->second.lm_px;
+            lm_ctrl = it->second.lm_ctrl;
         }
 
         const uint64_t last_ed = last_edit_tick_.load(std::memory_order_acquire);
-        void* locked_mc_px   = nullptr;
-        void* locked_mc_ctrl = nullptr;
-        int32_t target_lvl   = 0;
+        int32_t canvas_w = 0;
+        int32_t canvas_h = 0;
 
-        // Prefer Navigator's tiny full-canvas mip level ONLY if Navigator repainted after the edit!
-        if (nav_s.px && nav_s.ctrl && nav_s.paint_tick_ms + 50ULL >= last_ed &&
-            try_lock_weak_to_strong_seh(nav_s.ctrl)) {
-            locked_mc_px   = nav_s.px;
-            locked_mc_ctrl = nav_s.ctrl;
-            target_lvl     = nav_s.mip_lvl;
-        }
-        if (!locked_mc_px && main_s.px && main_s.ctrl && try_lock_weak_to_strong_seh(main_s.ctrl)) {
-            locked_mc_px   = main_s.px;
-            locked_mc_ctrl = main_s.ctrl;
-            target_lvl     = main_s.mip_lvl;
-        }
-        if (!locked_mc_px) {
-            ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
-            ax->diag_prev_fail_mask.fetch_or(1u << 1, std::memory_order_relaxed);
-            return false;
-        }
-
-        struct StrongGuard {
-            void* ctrl = nullptr;
-            ~StrongGuard() { if (ctrl) release_strong_ctrl_seh(ctrl); }
-        } mc_guard{ locked_mc_ctrl };
-
-        BoostSharedPtr sp_lvl{ nullptr, nullptr };
-        if (!read_mip_level_sp_seh(ax->fn_get_mip_lvl, locked_mc_px, target_lvl, sp_lvl) || !sp_lvl.ptr) {
-            if (sp_lvl.ctrl) release_strong_ctrl_seh(sp_lvl.ctrl);
-            ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
-            ax->diag_prev_fail_mask.fetch_or(1u << 2, std::memory_order_relaxed);
-            return false;
-        }
-        StrongGuard lvl_guard{ sp_lvl.ctrl };
-
-        OffscreenMetaPod meta{};
-        if (!read_offscreen_meta_seh(sp_lvl.ptr, meta) || meta.bpc != 1 || !meta.unlocked) {
-            ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
-            ax->diag_prev_fail_mask.fetch_or(1u << 3, std::memory_order_relaxed);
-            return false;
-        }
-
-        // Determine full level-0 canvas dimensions (cheap header read)
-        int32_t canvas_w = meta.w << std::min<int32_t>(target_lvl, 8);
-        int32_t canvas_h = meta.h << std::min<int32_t>(target_lvl, 8);
-        if (target_lvl > 0) {
-            BoostSharedPtr sp_l0{ nullptr, nullptr };
-            if (read_mip_level_sp_seh(ax->fn_get_mip_lvl, locked_mc_px, 0, sp_l0) && sp_l0.ptr) {
+        auto probe_canvas_dims = [&](const MipChainWeakSlot& slot) noexcept {
+            if (canvas_w > 0 && canvas_h > 0) return;
+            if (!slot.px || !slot.ctrl || !ax->fn_get_mip_lvl) return;
+            if (!try_lock_weak_to_strong_seh(slot.ctrl)) return;
+            StrongGuard mcg{ slot.ctrl };
+            BoostSharedPtr sp0{ nullptr, nullptr };
+            if (read_mip_level_sp_seh(ax->fn_get_mip_lvl, slot.px, 0, sp0) && sp0.ptr) {
                 OffscreenMetaPod m0{};
-                if (read_offscreen_meta_seh(sp_l0.ptr, m0)) {
+                if (read_offscreen_meta_seh(sp0.ptr, m0)) {
                     canvas_w = m0.w;
                     canvas_h = m0.h;
                 }
             }
-            if (sp_l0.ctrl) release_strong_ctrl_seh(sp_l0.ctrl);
-        }
+            if (sp0.ctrl) release_strong_ctrl_seh(sp0.ctrl);
+        };
 
-        static constexpr int32_t kMaxPreviewDim = 256;
-        int32_t pw = canvas_w;
-        int32_t ph = canvas_h;
-        if (pw > kMaxPreviewDim || ph > kMaxPreviewDim) {
-            const double sc = std::min(
-                static_cast<double>(kMaxPreviewDim) / static_cast<double>(std::max(1, pw)),
-                static_cast<double>(kMaxPreviewDim) / static_cast<double>(std::max(1, ph))
-            );
-            pw = std::max<int32_t>(1, static_cast<int32_t>(static_cast<double>(pw) * sc + 0.5));
-            ph = std::max<int32_t>(1, static_cast<int32_t>(static_cast<double>(ph) * sc + 0.5));
-        }
+        // --------------------------------------------------------------------
+        // TIER 1: 100%-Clean Post-Edit Full-Canvas Mip Read (~50 us, zero composite)
+        // --------------------------------------------------------------------
+        if (ax->fn_get_mip_lvl && ax->fn_acc_ctor) {
+            const MipChainWeakSlot* cands[2] = { &nav_s, &main_s };
+            for (const MipChainWeakSlot* c : cands) {
+                if (!c->px || !c->ctrl) continue;
+                if (!try_lock_weak_to_strong_seh(c->ctrl)) continue;
+                StrongGuard mc_guard{ c->ctrl };
 
-        auto& lp = ax->live_previews[doc_id];
-        if (lp.w != pw || lp.h != ph || lp.bgra.size() != static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4u) {
-            lp.w        = pw;
-            lp.h        = ph;
-            lp.canvas_w = canvas_w;
-            lp.canvas_h = canvas_h;
-            lp.bgra.assign(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4u, 0u);
-            lp.seeded_base   = false;
-            lp.has_live_sync = false;
-            lp.tile_sigs.clear();
-        }
-        lp.canvas_w = canvas_w;
-        lp.canvas_h = canvas_h;
+                // Always harvest exact level-0 canvas dims even if this slot predates last_ed
+                if (canvas_w <= 0 || canvas_h <= 0) {
+                    BoostSharedPtr sp0{ nullptr, nullptr };
+                    if (read_mip_level_sp_seh(ax->fn_get_mip_lvl, c->px, 0, sp0) && sp0.ptr) {
+                        OffscreenMetaPod m0{};
+                        if (read_offscreen_meta_seh(sp0.ptr, m0)) {
+                            canvas_w = m0.w;
+                            canvas_h = m0.h;
+                        }
+                    }
+                    if (sp0.ctrl) release_strong_ctrl_seh(sp0.ctrl);
+                }
 
-        // Seed once from background-decoded base checkpoint PNG (0.01 ms memcpy, zero UI I/O!)
-        if (!lp.seeded_base) {
-            std::lock_guard<std::mutex> plk(ax->prev_mtx);
-            auto bit = ax->doc_base_previews.find(doc_id);
-            if (bit != ax->doc_base_previews.end() && bit->second.w > 0 && bit->second.h > 0 &&
-                bit->second.bgra.size() == static_cast<size_t>(bit->second.w) * static_cast<size_t>(bit->second.h) * 4u) {
-                rescale_bgra_nearest(bit->second.bgra.data(), bit->second.w, bit->second.h, lp.bgra.data(), lp.w, lp.h);
-                lp.seeded_base = true;
-            }
-        }
+                // RC6: strict post-edit timestamp requirement (removed +50ms tolerance!)
+                if (c->paint_tick_ms < last_ed) continue;
 
-        const size_t total_tiles = static_cast<size_t>(meta.tiles_x) * static_cast<size_t>(meta.tiles_y);
-        if (lp.tile_sigs.size() != total_tiles) {
-            lp.tile_sigs.assign(total_tiles, 0ULL);
-        }
+                const int32_t num_lvls = read_mip_num_levels_seh(c->px);
+                if (num_lvls <= 0) continue;
 
-        // Scan TileEntry headers (~3 us for 4K) and prioritize tiles intersecting the just-edited
-        // canvas boxes FIRST, then highest write_gen (most recently composited) so zoomed-in strokes
-        // ALWAYS land in commit #1's preview even on huge 4K/8K canvases!
-        static constexpr size_t kMaxPreviewTilesPerFlush = 24u;
-        std::vector<TileDirtyEntryPod> all_changed;
-        all_changed.reserve(std::min<size_t>(total_tiles, 128u));
+                // Inspect mip levels from coarsest -> finest, preferring smallest level with max(w,h) >= 128
+                struct LvlCand { int32_t lvl; int32_t score; };
+                std::vector<LvlCand> order;
+                order.reserve(static_cast<size_t>(num_lvls));
+                for (int32_t lv = 0; lv < num_lvls; ++lv) {
+                    const int32_t lw = (canvas_w > 0) ? std::max(1, canvas_w >> lv) : 256;
+                    const int32_t lh = (canvas_h > 0) ? std::max(1, canvas_h >> lv) : 256;
+                    const int32_t mx = std::max(lw, lh);
+                    // Priority 0: sweet spot 128..512px (prefer smallest); Priority 1: <128px (largest); Priority 2: >512px (smallest)
+                    int32_t sc = 0;
+                    if (mx >= 128 && mx <= 512) sc = mx;
+                    else if (mx < 128)          sc = 10000 + (128 - mx);
+                    else                        sc = 20000 + mx;
+                    order.push_back(LvlCand{ lv, sc });
+                }
+                std::sort(order.begin(), order.end(), [](const LvlCand& a, const LvlCand& b) {
+                    return a.score < b.score;
+                });
 
-        auto intersects_dirty_box = [&](int32_t ix0, int32_t iy0, int32_t ix1, int32_t iy1) noexcept -> bool {
-            if (dirty_canvas_boxes_flat.size() < 4u || meta.w <= 0 || meta.h <= 0 || canvas_w <= 0 || canvas_h <= 0) {
-                return false;
-            }
-            const int32_t cx0 = static_cast<int32_t>((static_cast<int64_t>(ix0) * canvas_w) / meta.w);
-            const int32_t cy0 = static_cast<int32_t>((static_cast<int64_t>(iy0) * canvas_h) / meta.h);
-            const int32_t cx1 = static_cast<int32_t>((static_cast<int64_t>(ix1) * canvas_w + meta.w - 1) / meta.w);
-            const int32_t cy1 = static_cast<int32_t>((static_cast<int64_t>(iy1) * canvas_h + meta.h - 1) / meta.h);
-            for (size_t i = 0; i + 3u < dirty_canvas_boxes_flat.size(); i += 4u) {
-                if (cx0 < dirty_canvas_boxes_flat[i + 2u] && cx1 > dirty_canvas_boxes_flat[i + 0u] &&
-                    cy0 < dirty_canvas_boxes_flat[i + 3u] && cy1 > dirty_canvas_boxes_flat[i + 1u]) {
+                for (const auto& lc : order) {
+                    BoostSharedPtr sp_lvl{ nullptr, nullptr };
+                    if (!read_mip_level_sp_seh(ax->fn_get_mip_lvl, c->px, lc.lvl, sp_lvl) || !sp_lvl.ptr) {
+                        if (sp_lvl.ctrl) release_strong_ctrl_seh(sp_lvl.ctrl);
+                        continue;
+                    }
+                    StrongGuard lvl_guard{ sp_lvl.ctrl };
+
+                    OffscreenMetaPod meta{};
+                    // RC5: reject default_fill != 0 (null blk would falsely read transparent!)
+                    if (!read_offscreen_meta_seh(sp_lvl.ptr, meta) ||
+                        meta.bpc != 1 || !meta.unlocked || meta.default_fill != 0) {
+                        continue;
+                    }
+                    const size_t total_tiles = static_cast<size_t>(meta.tiles_x) * static_cast<size_t>(meta.tiles_y);
+                    if (total_tiles == 0u || total_tiles > 64u) continue;
+
+                    // RC1/RC2: 100% of tiles across the ENTIRE canvas must be valid & clean!
+                    std::vector<TileDirtyEntryPod> non_empty_tiles;
+                    non_empty_tiles.reserve(total_tiles);
+                    bool all_clean = true;
+                    for (int32_t ty = 0; ty < meta.tiles_y && all_clean; ++ty) {
+                        for (int32_t tx = 0; tx < meta.tiles_x; ++tx) {
+                            const uint32_t idx = static_cast<uint32_t>(ty * meta.tiles_x + tx);
+                            const uint8_t* te  = meta.te_beg + static_cast<size_t>(idx) * 0x48u;
+                            bool clean = false, is_empty = false;
+                            uint64_t sig = 0ULL;
+                            uint32_t wgen = 0u;
+                            if (!read_tile_clean_sig_seh(te, sp_lvl.ptr, clean, is_empty, sig, wgen) || !clean) {
+                                all_clean = false;
+                                break;
+                            }
+                            if (!is_empty) {
+                                non_empty_tiles.push_back(TileDirtyEntryPod{ tx, ty, idx, wgen, sig, true });
+                            }
+                        }
+                    }
+                    if (!all_clean) {
+                        ax->diag_prev_partial_reject.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+
+                    const int32_t cw = (canvas_w > 0) ? canvas_w : (meta.w << std::min<int32_t>(lc.lvl, 8));
+                    const int32_t ch = (canvas_h > 0) ? canvas_h : (meta.h << std::min<int32_t>(lc.lvl, 8));
+                    static constexpr int32_t kMaxPreviewDim = 256;
+                    int32_t pw = cw;
+                    int32_t ph = ch;
+                    if (pw > kMaxPreviewDim || ph > kMaxPreviewDim) {
+                        const double sc = std::min(
+                            static_cast<double>(kMaxPreviewDim) / static_cast<double>(std::max(1, pw)),
+                            static_cast<double>(kMaxPreviewDim) / static_cast<double>(std::max(1, ph))
+                        );
+                        pw = std::max<int32_t>(1, static_cast<int32_t>(static_cast<double>(pw) * sc + 0.5));
+                        ph = std::max<int32_t>(1, static_cast<int32_t>(static_cast<double>(ph) * sc + 0.5));
+                    }
+
+                    // Fresh zero-initialized frame: valid empty tiles are guaranteed 0x00000000 (RC5)!
+                    std::vector<uint8_t> frame_bgra(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4u, 0u);
+                    bool read_all_ok = true;
+                    if (!non_empty_tiles.empty()) {
+                        const int32_t lock_rc[4] = { 0, 0, meta.w, meta.h };
+                        std::vector<uint64_t> tmp_sigs(total_tiles, 0ULL);
+                        const uint32_t synced = sync_tiles_to_preview_seh(
+                            ax, sp_lvl.ptr, meta, non_empty_tiles.data(), non_empty_tiles.size(), lock_rc,
+                            frame_bgra.data(), pw, ph, tmp_sigs.data(), tmp_sigs.size(),
+                            qpc_freq, qpc_t0, budget_us
+                        );
+                        read_all_ok = (synced == non_empty_tiles.size());
+                    }
+                    if (!read_all_ok) {
+                        ax->diag_prev_partial_reject.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+
+                    auto& lp = ax->live_previews[doc_id];
+                    lp.w             = pw;
+                    lp.h             = ph;
+                    lp.canvas_w      = cw;
+                    lp.canvas_h      = ch;
+                    lp.has_live_sync = true;
+                    lp.bgra          = frame_bgra;
+                    lp.tile_sigs.clear();
+
+                    ax->diag_prev_last_us.store(elapsed_us(), std::memory_order_relaxed);
+                    ax->diag_prev_ok.fetch_add(1, std::memory_order_relaxed);
+                    ax->diag_prev_tier1_ok.fetch_add(1, std::memory_order_relaxed);
+                    ax->diag_prev_tiles.fetch_add(static_cast<uint32_t>(total_tiles), std::memory_order_relaxed);
+                    out_frame.w        = pw;
+                    out_frame.h        = ph;
+                    out_frame.canvas_w = cw;
+                    out_frame.canvas_h = ch;
+                    out_frame.bgra     = std::move(frame_bgra);
                     return true;
                 }
             }
-            return false;
-        };
+        }
 
-        for (int32_t ty = 0; ty < meta.tiles_y; ++ty) {
-            for (int32_t tx = 0; tx < meta.tiles_x; ++tx) {
-                const uint32_t idx = static_cast<uint32_t>(ty * meta.tiles_x + tx);
-                const uint8_t* te  = meta.te_beg + static_cast<size_t>(idx) * 0x48u;
-                bool clean = false;
-                uint64_t sig = 0ULL;
-                uint32_t wgen = 0u;
-                if (!read_tile_clean_sig_seh(te, sp_lvl.ptr, clean, sig, wgen) || !clean) continue;
-                if (lp.tile_sigs[idx] == sig) continue;
-
-                const int32_t ix0 = tx * meta.tw;
-                const int32_t iy0 = ty * meta.th;
-                const int32_t ix1 = std::min<int32_t>(ix0 + meta.tw, meta.w);
-                const int32_t iy1 = std::min<int32_t>(iy0 + meta.th, meta.h);
-                const bool prio = intersects_dirty_box(ix0, iy0, ix1, iy1);
-                all_changed.push_back(TileDirtyEntryPod{ tx, ty, idx, wgen, sig, prio });
+        // --------------------------------------------------------------------
+        // TIER 2: Single-Shot Full-Canvas Direct Composite (<=256x256, 1 tile)
+        // Handles zoomed-in editing, closed Navigator, layer toggles & cel flips!
+        // --------------------------------------------------------------------
+        probe_canvas_dims(main_s);
+        probe_canvas_dims(nav_s);
+        if ((canvas_w <= 0 || canvas_h <= 0)) {
+            auto lit = ax->live_previews.find(doc_id);
+            if (lit != ax->live_previews.end() && lit->second.canvas_w > 0 && lit->second.canvas_h > 0) {
+                canvas_w = lit->second.canvas_w;
+                canvas_h = lit->second.canvas_h;
             }
         }
 
-        if (all_changed.size() > kMaxPreviewTilesPerFlush) {
-            std::partial_sort(
-                all_changed.begin(),
-                all_changed.begin() + static_cast<ptrdiff_t>(kMaxPreviewTilesPerFlush),
-                all_changed.end(),
-                [](const TileDirtyEntryPod& a, const TileDirtyEntryPod& b) {
-                    if (a.priority != b.priority) return a.priority;
-                    return a.wgen > b.wgen;
+        const uint64_t now_ms = GetTickCount64();
+        const bool can_tier2 =
+            ax->preview_host_cbs.orig_composite_stack &&
+            ax->fn_off_create && ax->fn_off_init_rgba &&
+            ax->fn_layer_ren_ctor && ax->fn_layer_ren_dtor &&
+            ax->fn_blk_ren_ctor && ax->fn_blk_ren_dtor &&
+            lm_px && lm_ctrl &&
+            canvas_w > 0 && canvas_h > 0 &&
+            now_ms >= ax->tier2_cooldown_until_ms &&
+            !is_input_button_down(ax, false) &&
+            !(ax->preview_host_cbs.is_composite_unsafe_now && ax->preview_host_cbs.is_composite_unsafe_now());
+
+        if (can_tier2 && !has_unrendered_visible_3d_layer_seh(ax, root_layer)) {
+            if (try_lock_weak_to_strong_seh(lm_ctrl)) {
+                StrongGuard lm_guard{ lm_ctrl };
+                BoostSharedPtr held_root_sp{ nullptr, nullptr };
+                if (read_root_sp_from_lm_seh(lm_px, root_layer, held_root_sp)) {
+                    StrongGuard root_guard{ held_root_sp.ctrl };
+
+                    int32_t mip_k = 0;
+                    while (mip_k < 8 && (std::max(1, canvas_w >> mip_k) > 256 || std::max(1, canvas_h >> mip_k) > 256)) {
+                        ++mip_k;
+                    }
+                    const int32_t tw = std::max(1, canvas_w >> mip_k);
+                    const int32_t th = std::max(1, canvas_h >> mip_k);
+                    const double zoom_pct = 100.0 / static_cast<double>(1 << mip_k);
+
+                    if (ensure_tier2_offscreen_seh(ax, tw, th)) {
+                        struct ScopedIso {
+                            void (*leave)() noexcept = nullptr;
+                            ~ScopedIso() { if (leave) leave(); }
+                        } iso_guard{};
+                        if (ax->preview_host_cbs.enter_isolated_render_scope) {
+                            ax->preview_host_cbs.enter_isolated_render_scope();
+                            iso_guard.leave = ax->preview_host_cbs.leave_isolated_render_scope;
+                        }
+
+                        const bool comp_ok = run_tier2_direct_composite_seh(
+                            ax, held_root_sp, ax->tier2_off_sp.ptr, tw, th, zoom_pct);
+
+                        if (comp_ok) {
+                            std::vector<uint8_t> frame_bgra(static_cast<size_t>(tw) * static_cast<size_t>(th) * 4u, 0u);
+                            if (read_single_tile_offscreen_bgra_seh(ax, ax->tier2_off_sp.ptr, tw, th, frame_bgra.data())) {
+                                const uint32_t us = elapsed_us();
+                                if (us > 4000u) {
+                                    ax->tier2_cooldown_until_ms = GetTickCount64() + 1500ULL;
+                                }
+                                auto& lp = ax->live_previews[doc_id];
+                                lp.w             = tw;
+                                lp.h             = th;
+                                lp.canvas_w      = canvas_w;
+                                lp.canvas_h      = canvas_h;
+                                lp.has_live_sync = true;
+                                lp.bgra          = frame_bgra;
+                                lp.tile_sigs.clear();
+
+                                ax->diag_prev_last_us.store(us, std::memory_order_relaxed);
+                                ax->diag_prev_ok.fetch_add(1, std::memory_order_relaxed);
+                                ax->diag_prev_tier2_ok.fetch_add(1, std::memory_order_relaxed);
+                                ax->diag_prev_tiles.fetch_add(1u, std::memory_order_relaxed);
+                                out_frame.w        = tw;
+                                out_frame.h        = th;
+                                out_frame.canvas_w = canvas_w;
+                                out_frame.canvas_h = canvas_h;
+                                out_frame.bgra     = std::move(frame_bgra);
+                                return true;
+                            }
+                        }
+                    }
                 }
-            );
-            all_changed.resize(kMaxPreviewTilesPerFlush);
-        }
-
-        int32_t bx0 = meta.w, by0 = meta.h, bx1 = 0, by1 = 0;
-        for (const auto& ct : all_changed) {
-            const int32_t ix0 = ct.tx * meta.tw;
-            const int32_t iy0 = ct.ty * meta.th;
-            const int32_t ix1 = std::min<int32_t>(ix0 + meta.tw, meta.w);
-            const int32_t iy1 = std::min<int32_t>(iy0 + meta.th, meta.h);
-            if (ix0 < bx0) bx0 = ix0;
-            if (iy0 < by0) by0 = iy0;
-            if (ix1 > bx1) bx1 = ix1;
-            if (iy1 > by1) by1 = iy1;
-        }
-
-        uint32_t synced = 0u;
-        if (!all_changed.empty() && bx0 < bx1 && by0 < by1) {
-            const int32_t lock_rc[4] = { bx0, by0, bx1, by1 };
-            synced = sync_tiles_to_preview_seh(
-                ax, sp_lvl.ptr, meta, all_changed.data(), all_changed.size(), lock_rc,
-                lp.bgra.data(), lp.w, lp.h, lp.tile_sigs.data(), lp.tile_sigs.size(),
-                qpc_freq, qpc_t0, budget_us
-            );
-            if (synced > 0u) {
-                lp.has_live_sync = true;
             }
         }
 
-        const uint32_t us = elapsed_us();
-        ax->diag_prev_last_us.store(us, std::memory_order_relaxed);
-        if (synced > 0u) {
-            ax->diag_prev_ok.fetch_add(1, std::memory_order_relaxed);
-            ax->diag_prev_tiles.fetch_add(synced, std::memory_order_relaxed);
-            out_frame.w        = lp.w;
-            out_frame.h        = lp.h;
-            out_frame.canvas_w = lp.canvas_w;
-            out_frame.canvas_h = lp.canvas_h;
-            out_frame.bgra     = lp.bgra;
-            return true;
-        }
+        ax->diag_prev_last_us.store(elapsed_us(), std::memory_order_relaxed);
+        ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
+        ax->diag_prev_fail_mask.fetch_or(1u << 4, std::memory_order_relaxed);
         return false;
     }
 
@@ -4312,10 +4983,11 @@ private:
         PendingPreviewFrame pf{};
         int w = 0, h = 0, ow = 0, oh = 0;
         if (!decode_png_to_bgra_pixels(png.data(), png.size(), 256, 256, pf.bgra, w, h, ow, oh)) return;
-        pf.w        = w;
-        pf.h        = h;
-        pf.canvas_w = ow;
-        pf.canvas_h = oh;
+        pf.w          = w;
+        pf.h          = h;
+        pf.canvas_w   = ow;
+        pf.canvas_h   = oh;
+        pf.base_epoch = ax->next_base_preview_epoch.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lk(ax->prev_mtx);
         ax->doc_base_previews[doc_id] = std::move(pf);
     }
@@ -4540,24 +5212,29 @@ private:
         }
 
         for (const auto& ekv : acc_tiles) {
+            LiveLayerExternalKey lk{};
+            const bool is_live_key = parse_live_layer_external_key(ekv.first, lk);
+            // RC8: NEVER paint mask tiles (live:*:m:* or LayerLayerMaskMipmap) as gray boxes over artwork!
+            if (is_live_key && lk.is_mask) continue;
+
             ClipPreviewLayerGrid g{};
             auto git = layout.ext_grids.find(ekv.first);
-            if (git != layout.ext_grids.end()) {
+            const bool found_in_layout = (git != layout.ext_grids.end());
+            if (found_in_layout) {
                 g = git->second;
             } else {
                 g.off_w   = cw;
                 g.off_h   = ch;
                 g.tiles_x = std::max(1, (cw + 255) / 256);
                 g.tiles_y = std::max(1, (ch + 255) / 256);
-                LiveLayerExternalKey lk{};
-                if (parse_live_layer_external_key(ekv.first, lk) && lk.tiles_x > 0u && lk.tiles_y > 0u) {
+                if (is_live_key && lk.tiles_x > 0u && lk.tiles_y > 0u) {
                     g.tiles_x = static_cast<int32_t>(lk.tiles_x);
                     g.tiles_y = static_cast<int32_t>(lk.tiles_y);
                 }
                 g.visible = true;
                 g.opacity = 256;
             }
-            if (!g.visible || g.opacity <= 0 || g.tiles_x <= 0) continue;
+            if (g.is_mask || !g.visible || g.opacity <= 0 || g.tiles_x <= 0) continue;
 
             for (const auto& tkv : ekv.second) {
                 const auto& ov = tkv.second;
@@ -4565,7 +5242,8 @@ private:
                 const size_t npix = static_cast<size_t>(ov.width) * static_cast<size_t>(ov.height);
                 const bool is_rgba = (ov.raw_pixels.size() >= npix * 5u);
                 const bool is_mono = (!is_rgba && ov.raw_pixels.size() >= npix);
-                if (!is_rgba && !is_mono) continue;
+                // Unknown non-live 1-byte mono external IDs are almost certainly unmapped layer masks: skip!
+                if (!is_rgba && (!is_mono || (!found_in_layout && !is_live_key))) continue;
 
                 const int32_t tx = static_cast<int32_t>(ov.tile_index) % g.tiles_x;
                 const int32_t ty = static_cast<int32_t>(ov.tile_index) / g.tiles_x;

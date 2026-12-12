@@ -2013,6 +2013,31 @@ struct ClipPreviewLayout {
     std::unordered_map<std::string, ClipPreviewLayerGrid> ext_grids;
 };
 
+// Exact Offscreen.Attribute binary Parameter header parser verified on live CSP 5.2.1.0 .clip files:
+//   00000009 "Parameter" ... [u32_be w @ +38] [u32_be h @ +42] [u32_be tiles_x @ +46] [u32_be tiles_y @ +50]
+inline bool parse_offscreen_attribute_dims(
+    const uint8_t* ab,
+    int            al,
+    int32_t&       out_w,
+    int32_t&       out_h,
+    int32_t&       out_tx,
+    int32_t&       out_ty
+) noexcept {
+    if (!ab || al < 54) return false;
+    const uint32_t ow = clip_be::read32(ab + 38);
+    const uint32_t oh = clip_be::read32(ab + 42);
+    const uint32_t tx = clip_be::read32(ab + 46);
+    const uint32_t ty = clip_be::read32(ab + 50);
+    if (ow == 0 || ow > 65536 || oh == 0 || oh > 65536 || tx == 0 || tx > 512 || ty == 0 || ty > 512) {
+        return false;
+    }
+    out_w  = static_cast<int32_t>(ow);
+    out_h  = static_cast<int32_t>(oh);
+    out_tx = static_cast<int32_t>(tx);
+    out_ty = static_cast<int32_t>(ty);
+    return true;
+}
+
 inline bool extract_clip_preview_layout(const std::wstring& clip_path, ClipPreviewLayout& out) {
     out = {};
     const auto& sq = WinSqlite3Api::get();
@@ -2146,20 +2171,7 @@ inline bool extract_clip_preview_layout(const std::wstring& clip_path, ClipPrevi
                     g.is_mask  = false;
                     const auto* ab = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 1));
                     const int   al = sq.column_bytes(st, 1);
-                    // Offscreen.Attribute fixed-16.16 header verified on CSP 5.2.1.0:
-                    //   u32_be[10]>>16 = off_w, u32_be[11]>>16 = off_h, u32_be[12]>>16 = tiles_x, u32_be[13]>>16 = tiles_y
-                    if (ab && al >= 56) {
-                        const uint32_t ow = clip_be::read32(ab + 40) >> 16;
-                        const uint32_t oh = clip_be::read32(ab + 44) >> 16;
-                        const uint32_t tx = clip_be::read32(ab + 48) >> 16;
-                        const uint32_t ty = clip_be::read32(ab + 52) >> 16;
-                        if (ow > 0 && ow <= 65536 && oh > 0 && oh <= 65536 && tx > 0 && tx <= 512 && ty > 0 && ty <= 512) {
-                            g.off_w   = static_cast<int32_t>(ow);
-                            g.off_h   = static_cast<int32_t>(oh);
-                            g.tiles_x = static_cast<int32_t>(tx);
-                            g.tiles_y = static_cast<int32_t>(ty);
-                        }
-                    }
+                    (void)parse_offscreen_attribute_dims(ab, al, g.off_w, g.off_h, g.tiles_x, g.tiles_y);
                     if (g.off_w <= 0 || g.tiles_x <= 0) {
                         g.off_w   = (out.canvas_w > 0) ? out.canvas_w : 256;
                         g.off_h   = (out.canvas_h > 0) ? out.canvas_h : 256;
@@ -2169,6 +2181,28 @@ inline bool extract_clip_preview_layout(const std::wstring& clip_path, ClipPrevi
                     out.ext_grids[reinterpret_cast<const char*>(extp)] = g;
                 }
                 sq.finalize(st);
+            }
+            // Also record every layer mask ExternalID with is_mask = true so legacy fallback
+            // synthesis skips masks instead of painting solid gray blocks over artwork!
+            if (has_col("Layer", "LayerLayerMaskMipmap")) {
+                std::string msql =
+                    "SELECT CAST(o.BlockData AS TEXT) "
+                    "FROM Layer l "
+                    "JOIN Mipmap m ON m." + std::string(mip_id) + " = l.LayerLayerMaskMipmap "
+                    "JOIN MipmapInfo mi ON mi." + std::string(mi_id) + " = m.BaseMipmapInfo "
+                    "JOIN Offscreen o ON o." + std::string(off_id) + " = mi.Offscreen;";
+                void* mst = nullptr;
+                if (sq.prepare_v2(db, msql.c_str(), -1, &mst, nullptr) == WinSqlite3Api::kOk && mst) {
+                    while (sq.step(mst) == WinSqlite3Api::kRow) {
+                        const auto* extp = sq.column_text(mst, 0);
+                        if (!extp || std::strlen(reinterpret_cast<const char*>(extp)) != 40u) continue;
+                        ClipPreviewLayerGrid mg{};
+                        mg.visible = false;
+                        mg.is_mask = true;
+                        out.ext_grids[reinterpret_cast<const char*>(extp)] = mg;
+                    }
+                    sq.finalize(mst);
+                }
             }
         }
         sq.close_v2(db);

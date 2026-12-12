@@ -5884,12 +5884,18 @@ static int run_wave_b_audit_tests() {
             tbl.helper_rva("PWWindow::ClampToMonitorWorkArea") == 0x1A196A0ULL &&
             tbl.helper_rva("PWLayer::EnsureRendered") == 0x25A8260ULL &&
             tbl.helper_rva("PWLayer::IsEditingMask") == 0x233B660ULL &&
+            tbl.helper_rva("PWLayerRenderer::Ctor") == 0x25A6530ULL &&
+            tbl.helper_rva("PWLayerRenderer::Dtor") == 0x25A68A0ULL &&
+            tbl.helper_rva("PWBlockRender::Ctor") == 0x3484620ULL &&
+            tbl.helper_rva("PWBlockRender::Dtor") == 0x34846D0ULL &&
             tbl.require_engine("Wave B Gate Check",
                 {"PWFloodFill::Execute", "PWBrushToolStroke::MergeAlpha15to8",
                  "PWOffscreenMipmap::Downsample_8bit", "TimelinePanel::InvalidatePlayhead",
                  "CIccParametricCurve::Apply"},
                 {"PWBrushDraw::GetStrokeOffscreen", "PWFloodFill::RenderRefRect",
                  "PWLayer::EnsureRendered", "PWLayer::IsEditingMask",
+                 "PWLayerRenderer::Ctor", "PWLayerRenderer::Dtor",
+                 "PWBlockRender::Ctor", "PWBlockRender::Dtor",
                  "PWOffscreen::ClipSelection", "PWOffscreen::GetTileRect",
                  "ScopedLock::Unlock", "Cmd::GuardPopupCapture",
                  "Cmd::GuardGlobalLock", "Cmd::TargetCanPropagate"},
@@ -15920,6 +15926,488 @@ static int run_backup_and_custom_ui_fix_tests() {
 
         if (ok) {
             std::printf("  [PASS] History preview per-commit + bg_compact + legacy synthesis   (OK)\n");
+        }
+    }
+
+    // 7g. Recovery Thumbnails Full-Canvas Regression Suite (RC1–RC8 + Tier 2 Direct Composite)
+    {
+        bool ok = true;
+        auto chk = [&](bool cond, const char* msg) {
+            if (!cond) {
+                std::printf("  [FAIL] Recovery Thumbnails RC1-RC8: %s\n", msg);
+                ok = false;
+                ++fails;
+            }
+        };
+
+        // Synthetic Boost/MSVC sp_counted_base with vtable[1]=dispose, vtable[2]=destroy (no-op for stack mocks)
+        struct MockSpCtrl {
+            static void __fastcall noop_fn(void*) noexcept {}
+            void*  vtbl[4]{ nullptr, reinterpret_cast<void*>(&noop_fn), reinterpret_cast<void*>(&noop_fn), nullptr };
+            void** vptr      = nullptr;
+            volatile LONG use_cnt  = 2;
+            volatile LONG weak_cnt = 2;
+            MockSpCtrl() { vptr = vtbl; }
+        };
+        // Wait: vptr must live at offset 0x00, use_cnt at 0x08, weak_cnt at 0x0C!
+        struct alignas(8) RealLayoutCtrl {
+            void**        vptr     = nullptr;
+            volatile LONG use_cnt  = 2;
+            volatile LONG weak_cnt = 2;
+        };
+        static void* s_ctrl_vtbl[4] = {
+            nullptr,
+            reinterpret_cast<void*>(+[](void*) noexcept {}),
+            reinterpret_cast<void*>(+[](void*) noexcept {}),
+            nullptr
+        };
+        auto init_ctrl = [](RealLayoutCtrl& c) {
+            c.vptr = s_ctrl_vtbl;
+            c.use_cnt = 2;
+            c.weak_cnt = 2;
+        };
+
+        // Synthetic PWOffscreen + TileAcc mock supporting arbitrary multi-tile RGBA canvases
+        struct MockOffscreen {
+            alignas(16) uint8_t hdr[0x140]{};
+            std::vector<uint8_t> tes;
+            int32_t w = 0, h = 0, tw = 256, th = 256, tx = 0, ty = 0;
+            std::vector<std::vector<uint8_t>> tile_rgb;
+            std::vector<std::vector<uint8_t>> tile_a;
+
+            void init(int32_t cw, int32_t ch, int32_t tile_w = 256, int32_t tile_h = 256) {
+                w = cw; h = ch; tw = tile_w; th = tile_h;
+                tx = (w + tw - 1) / tw;
+                ty = (h + th - 1) / th;
+                const size_t n = static_cast<size_t>(tx) * static_cast<size_t>(ty);
+                tes.assign(n * 0x48u, 0u);
+                tile_rgb.assign(n, {});
+                tile_a.assign(n, {});
+                std::memset(hdr, 0, sizeof(hdr));
+                *reinterpret_cast<int32_t*>(hdr + 0x60) = w;
+                *reinterpret_cast<int32_t*>(hdr + 0x64) = h;
+                *reinterpret_cast<int32_t*>(hdr + 0x90) = tx;
+                *reinterpret_cast<int32_t*>(hdr + 0x94) = ty;
+                *reinterpret_cast<int32_t*>(hdr + 0x9C) = 1; // 8-bit RGBA
+                *reinterpret_cast<int32_t*>(hdr + 0xC0) = tw;
+                *reinterpret_cast<int32_t*>(hdr + 0xC4) = th;
+                *reinterpret_cast<int32_t*>(hdr + 0xD8) = 0; // default_fill = 0
+                *reinterpret_cast<uintptr_t*>(hdr + 0x100) = reinterpret_cast<uintptr_t>(tes.data());
+                *reinterpret_cast<uintptr_t*>(hdr + 0x108) = reinterpret_cast<uintptr_t>(tes.data() + tes.size());
+                *reinterpret_cast<void**>(hdr + 0x118) = nullptr;
+                *reinterpret_cast<void**>(hdr + 0x120) = nullptr;
+            }
+            void set_tile_solid(int32_t idx, uint8_t b, uint8_t g, uint8_t r, uint8_t a, bool clean = true, bool valid = true) {
+                tile_rgb[idx].resize(static_cast<size_t>(tw) * static_cast<size_t>(th) * 4u);
+                tile_a[idx].assign(static_cast<size_t>(tw) * static_cast<size_t>(th), a);
+                for (size_t i = 0; i < static_cast<size_t>(tw) * static_cast<size_t>(th); ++i) {
+                    tile_rgb[idx][i * 4 + 0] = b;
+                    tile_rgb[idx][i * 4 + 1] = g;
+                    tile_rgb[idx][i * 4 + 2] = r;
+                    tile_rgb[idx][i * 4 + 3] = 255u;
+                }
+                uint8_t* te = tes.data() + static_cast<size_t>(idx) * 0x48u;
+                *reinterpret_cast<uint32_t*>(te + 0x14) = valid ? 0x10000000u : 0u;
+                *reinterpret_cast<int32_t*>(te + 0x18)  = 0;
+                *reinterpret_cast<int32_t*>(te + 0x1C)  = 0;
+                *reinterpret_cast<int32_t*>(te + 0x20)  = clean ? 0 : tw;
+                *reinterpret_cast<int32_t*>(te + 0x24)  = clean ? 0 : th;
+                *reinterpret_cast<uint32_t*>(te + 0x30) += 1u;
+                *reinterpret_cast<void**>(te + 0x38)    = tile_rgb[idx].data();
+            }
+            void set_tile_empty(int32_t idx, bool clean = true, bool valid = true) {
+                tile_rgb[idx].clear();
+                tile_a[idx].clear();
+                uint8_t* te = tes.data() + static_cast<size_t>(idx) * 0x48u;
+                *reinterpret_cast<uint32_t*>(te + 0x14) = valid ? 0x10000000u : 0u;
+                *reinterpret_cast<int32_t*>(te + 0x18)  = 0;
+                *reinterpret_cast<int32_t*>(te + 0x1C)  = 0;
+                *reinterpret_cast<int32_t*>(te + 0x20)  = clean ? 0 : tw;
+                *reinterpret_cast<int32_t*>(te + 0x24)  = clean ? 0 : th;
+                *reinterpret_cast<uint32_t*>(te + 0x30) += 1u;
+                *reinterpret_cast<void**>(te + 0x38)    = nullptr;
+            }
+        };
+        struct MockAcc {
+            MockOffscreen* off = nullptr;
+            int32_t        cur_idx = -1;
+        };
+        struct MockMipChain {
+            alignas(16) uint8_t bytes[0x90]{};
+            std::vector<BoostSharedPtr> lvls;
+            void bind() {
+                *reinterpret_cast<BoostSharedPtr**>(bytes + 0x68) = lvls.data();
+                *reinterpret_cast<BoostSharedPtr**>(bytes + 0x70) = lvls.data() + lvls.size();
+            }
+        };
+
+        auto mock_get_mip = +[](void* mc_px, BoostSharedPtr* out_sp, int32_t lvl) -> BoostSharedPtr* {
+            auto* mc = reinterpret_cast<MockMipChain*>(mc_px);
+            if (lvl >= 0 && static_cast<size_t>(lvl) < mc->lvls.size()) {
+                *out_sp = mc->lvls[lvl];
+                if (out_sp->ctrl) InterlockedIncrement(reinterpret_cast<volatile LONG*>(reinterpret_cast<uint8_t*>(out_sp->ctrl) + 0x08));
+            } else {
+                *out_sp = { nullptr, nullptr };
+            }
+            return out_sp;
+        };
+        auto mock_acc_ctor = +[](void* acc, void* off) {
+            auto* a = reinterpret_cast<MockAcc*>(acc);
+            a->off = reinterpret_cast<MockOffscreen*>(off);
+            a->cur_idx = -1;
+        };
+        auto mock_acc_dtor = +[](void*) {};
+        auto mock_acc_lock = +[](void*, int32_t, const int32_t*) -> int32_t { return 1; };
+        auto mock_acc_seek = +[](void* acc, int32_t x, int32_t y) -> int32_t {
+            auto* a = reinterpret_cast<MockAcc*>(acc);
+            if (!a->off || a->off->tw <= 0 || a->off->th <= 0) return 0;
+            const int32_t idx = (y / a->off->th) * a->off->tx + (x / a->off->tw);
+            if (idx < 0 || static_cast<size_t>(idx) >= a->off->tile_rgb.size() || a->off->tile_rgb[idx].empty()) return 0;
+            a->cur_idx = idx;
+            return 1;
+        };
+        auto mock_acc_rgb_ptr = +[](void* acc) -> uint8_t* {
+            auto* a = reinterpret_cast<MockAcc*>(acc);
+            return (a->off && a->cur_idx >= 0) ? a->off->tile_rgb[a->cur_idx].data() : nullptr;
+        };
+        auto mock_acc_a_ptr = +[](void* acc) -> uint8_t* {
+            auto* a = reinterpret_cast<MockAcc*>(acc);
+            return (a->off && a->cur_idx >= 0) ? a->off->tile_a[a->cur_idx].data() : nullptr;
+        };
+        auto mock_acc_rgb_str = +[](void* acc) -> int32_t {
+            auto* a = reinterpret_cast<MockAcc*>(acc);
+            return a->off ? a->off->tw * 4 : 0;
+        };
+        auto mock_acc_a_str = +[](void* acc) -> int32_t {
+            auto* a = reinterpret_cast<MockAcc*>(acc);
+            return a->off ? a->off->tw : 0;
+        };
+        auto mock_acc_rgb_bpp = +[](void*) -> int32_t { return 4; };
+        auto mock_acc_a_bpp   = +[](void*) -> int32_t { return 1; };
+
+        // Tests 1, 2, 3, 4: Partial-tile rejection (RC1/RC2), Empty-tile clearing (RC5),
+        //                   Default-fill guard (RC5), Stale Navigator timestamp rejection (RC6)
+        {
+            auto eng = std::make_unique<RunningFileHistoryEngine>();
+            eng->test_bind_preview_symbols(
+                mock_get_mip, mock_acc_ctor, mock_acc_dtor, mock_acc_lock, mock_acc_seek,
+                mock_acc_rgb_ptr, mock_acc_a_ptr, mock_acc_rgb_str, mock_acc_a_str,
+                mock_acc_rgb_bpp, mock_acc_a_bpp);
+            eng->set_test_pen_down(false);
+
+            MockOffscreen off48{};
+            off48.init(2048, 1536, 256, 256); // 8 x 6 = 48 tiles
+            for (int32_t i = 0; i < 48; ++i) {
+                if (i < 20) off48.set_tile_solid(i, 40, 200, 20, 255, true, true);
+                else        off48.set_tile_empty(i, false, false); // dirty/invalid!
+            }
+            RealLayoutCtrl mc_ctrl{}, lvl_ctrl{}, nav_ctrl{};
+            init_ctrl(mc_ctrl); init_ctrl(lvl_ctrl); init_ctrl(nav_ctrl);
+            MockMipChain main_mc{};
+            main_mc.lvls.push_back(BoostSharedPtr{ &off48, reinterpret_cast<uint8_t*>(&lvl_ctrl) });
+            main_mc.bind();
+
+            // Clean Navigator chain whose paint_tick_ms is 20 ms BEFORE last_ed (RC6!)
+            MockOffscreen off_nav{};
+            off_nav.init(256, 192, 256, 256);
+            off_nav.set_tile_solid(0, 255, 0, 0, 255, true, true);
+            MockMipChain nav_mc{};
+            nav_mc.lvls.push_back(BoostSharedPtr{ &off_nav, reinterpret_cast<uint8_t*>(&lvl_ctrl) });
+            nav_mc.bind();
+
+            alignas(16) uint8_t fake_root[64]{};
+            eng->test_set_last_edit_tick(1000ULL);
+            eng->test_register_mock_mip_refs(
+                fake_root, nullptr, nullptr,
+                &main_mc, &mc_ctrl, 1050ULL, 1920LL * 1080LL,
+                &nav_mc, &nav_ctrl, 980ULL /* 20ms BEFORE last_ed! */, 300LL * 200LL);
+
+            std::vector<uint8_t> bgra;
+            int32_t pw = 0, ph = 0, cw = 0, ch = 0;
+            // (1) + (4): Partial 20/48 main + stale Navigator (980 < 1000) MUST reject!
+            const bool cap_partial = eng->test_capture_live_preview_frame(fake_root, "doc_rc12", bgra, pw, ph, cw, ch);
+            chk(!cap_partial, "RC1/RC2/RC6: rejects 20/48 partial main mip AND pre-edit Navigator (last_ed - 20)");
+
+            // Mark all 48/48 clean (first 24 red, rest valid empty) -> MUST succeed with 0 ghost pixels!
+            for (int32_t i = 0; i < 48; ++i) {
+                if (i < 24) off48.set_tile_solid(i, 10, 20, 240, 255, true, true);
+                else        off48.set_tile_empty(i, true, true);
+            }
+            const bool cap_full1 = eng->test_capture_live_preview_frame(fake_root, "doc_rc12", bgra, pw, ph, cw, ch);
+            const size_t top_px = (4u * static_cast<size_t>(pw) + 4u) * 4u;
+            const size_t bot_px = (static_cast<size_t>(ph - 4) * static_cast<size_t>(pw) + 4u) * 4u;
+            chk(cap_full1 && pw == 256 && ph == 192 &&
+                bgra[top_px + 2] >= 230u && bgra[top_px + 3] == 255u &&
+                bgra[bot_px + 3] == 0u,
+                "RC1/RC5: 48/48 clean capture succeeds with opaque top half + transparent empty bottom half");
+
+            // (2) RC5: Erase tile (0,0) -> valid empty (blk == nullptr) -> top-left MUST clear to 0x00000000!
+            off48.set_tile_empty(0, true, true);
+            const bool cap_erased = eng->test_capture_live_preview_frame(fake_root, "doc_rc12", bgra, pw, ph, cw, ch);
+            chk(cap_erased && bgra[top_px + 0] == 0u && bgra[top_px + 1] == 0u &&
+                bgra[top_px + 2] == 0u && bgra[top_px + 3] == 0u,
+                "RC5: erased valid empty tile clears previous opaque pixels to 0x00000000 (zero ghost)");
+
+            // (3) RC5: Default-fill non-zero at [off + 0xD8] MUST reject!
+            *reinterpret_cast<int32_t*>(off48.hdr + 0xD8) = 1;
+            const bool cap_df = eng->test_capture_live_preview_frame(fake_root, "doc_rc12", bgra, pw, ph, cw, ch);
+            chk(!cap_df, "RC5: offscreen with [off+0xD8] != 0 safely rejects Tier 1");
+            eng->release_generation_preview_resources();
+        }
+
+        // Test 9: Tier 2 Single-Shot Direct Composite mock test (zoom%, tile_rect, fill_bg=0, sp_root addref, isolated scope)
+        {
+            static MockOffscreen s_t2_off{};
+            static RealLayoutCtrl s_t2_off_ctrl{};
+            static int s_iso_enter = 0, s_iso_leave = 0, s_ren_ct = 0, s_ren_dt = 0, s_br_ct = 0, s_br_dt = 0;
+            static double s_got_zoom = 0.0;
+            static int32_t s_got_rect[4]{};
+            static int32_t s_got_fill_bg = -1;
+            static void* s_got_base_off = reinterpret_cast<void*>(1);
+            static LONG s_got_root_rc_inside = 0;
+            s_iso_enter = s_iso_leave = s_ren_ct = s_ren_dt = s_br_ct = s_br_dt = 0;
+            s_got_zoom = 0.0; s_got_fill_bg = -1; s_got_base_off = reinterpret_cast<void*>(1); s_got_root_rc_inside = 0;
+            init_ctrl(s_t2_off_ctrl);
+
+            auto mock_off_create = +[](BoostSharedPtr* out_sp) -> BoostSharedPtr* {
+                out_sp->ptr  = &s_t2_off;
+                out_sp->ctrl = reinterpret_cast<uint8_t*>(&s_t2_off_ctrl);
+                InterlockedIncrement(&s_t2_off_ctrl.use_cnt);
+                return out_sp;
+            };
+            auto mock_off_init = +[](void* off, int32_t w, int32_t h, int32_t) {
+                reinterpret_cast<MockOffscreen*>(off)->init(w, h, 256, 256);
+            };
+            auto mock_ren_ct = +[](void*) { ++s_ren_ct; };
+            auto mock_ren_dt = +[](void*) { ++s_ren_dt; };
+            auto mock_br_ct  = +[](void*) { ++s_br_ct; };
+            auto mock_br_dt  = +[](void*) { ++s_br_dt; };
+            auto mock_comp   = +[](void*, BoostSharedPtr* sp_root, const int32_t* rc, void* dst_off,
+                                   void* base_off, void*, double zoom, int32_t fill_bg,
+                                   const uint8_t*, int32_t, int32_t, int32_t, int32_t) {
+                s_got_zoom    = zoom;
+                s_got_fill_bg = fill_bg;
+                s_got_base_off = base_off;
+                if (rc) std::memcpy(s_got_rect, rc, sizeof(s_got_rect));
+                if (sp_root && sp_root->ctrl) {
+                    auto* uc = reinterpret_cast<volatile LONG*>(reinterpret_cast<uint8_t*>(sp_root->ctrl) + 0x08);
+                    s_got_root_rc_inside = *uc;
+                    InterlockedDecrement(uc); // callee-owned BoostSharedPtr release!
+                }
+                if (dst_off) {
+                    reinterpret_cast<MockOffscreen*>(dst_off)->set_tile_solid(0, 220, 140, 30, 255, true, true);
+                }
+            };
+
+            auto eng = std::make_unique<RunningFileHistoryEngine>();
+            eng->test_bind_preview_symbols(
+                mock_get_mip, mock_acc_ctor, mock_acc_dtor, mock_acc_lock, mock_acc_seek,
+                mock_acc_rgb_ptr, mock_acc_a_ptr, mock_acc_rgb_str, mock_acc_a_str,
+                mock_acc_rgb_bpp, mock_acc_a_bpp,
+                mock_off_create, mock_off_init, mock_ren_ct, mock_ren_dt, mock_br_ct, mock_br_dt);
+            RunningFileHistoryEngine::HistoryPreviewHostCallbacks hcbs{};
+            hcbs.orig_composite_stack        = mock_comp;
+            hcbs.enter_isolated_render_scope = +[]() noexcept { ++s_iso_enter; };
+            hcbs.leave_isolated_render_scope = +[]() noexcept { ++s_iso_leave; };
+            hcbs.is_composite_unsafe_now     = +[]() noexcept -> bool { return false; };
+            eng->bind_preview_host_callbacks(hcbs);
+            eng->set_test_pen_down(false);
+
+            // 3840x2160 canvas whose level-0 mip is partial (forces Tier 1 reject -> Tier 2!)
+            MockOffscreen off_4k{};
+            off_4k.init(3840, 2160, 256, 256); // all tiles dirty by default!
+            RealLayoutCtrl mc_ctrl{}, lvl_ctrl{}, lm_ctrl{}, root_ctrl{};
+            init_ctrl(mc_ctrl); init_ctrl(lvl_ctrl); init_ctrl(lm_ctrl); init_ctrl(root_ctrl);
+            MockMipChain main_mc{};
+            main_mc.lvls.push_back(BoostSharedPtr{ &off_4k, reinterpret_cast<uint8_t*>(&lvl_ctrl) });
+            main_mc.bind();
+
+            alignas(16) uint8_t fake_root[64]{};
+            alignas(16) uint8_t fake_lm[32]{};
+            *reinterpret_cast<void**>(fake_lm + 0x08) = fake_root;
+            *reinterpret_cast<void**>(fake_lm + 0x10) = &root_ctrl;
+            eng->test_set_last_edit_tick(2000ULL);
+            eng->test_register_mock_mip_refs(
+                fake_root, fake_lm, &lm_ctrl,
+                &main_mc, &mc_ctrl, 2050ULL, 3840LL * 2160LL);
+
+            std::vector<uint8_t> bgra;
+            int32_t pw = 0, ph = 0, cw = 0, ch = 0;
+            const bool t2_ok = eng->test_capture_live_preview_frame(fake_root, "doc_t2", bgra, pw, ph, cw, ch);
+            // 3840>>4 = 240, 2160>>4 = 135, zoom = 100.0 / 16.0 = 6.25%
+            // root_ctrl started at use_cnt=2; root_guard -> 3; callee copy -> 4 inside mock_comp; back to 2 after return!
+            chk(t2_ok && pw == 240 && ph == 135 && cw == 3840 && ch == 2160 &&
+                std::fabs(s_got_zoom - 6.25) < 1e-6 &&
+                s_got_rect[0] == 0 && s_got_rect[1] == 0 && s_got_rect[2] == 240 && s_got_rect[3] == 135 &&
+                s_got_fill_bg == 0 && s_got_base_off == nullptr &&
+                s_got_root_rc_inside == 4 && root_ctrl.use_cnt == 2 &&
+                s_iso_enter == 1 && s_iso_leave == 1 &&
+                s_ren_ct == 1 && s_ren_dt == 1 && s_br_ct == 1 && s_br_dt == 1 &&
+                bgra.size() == 240u * 135u * 4u &&
+                bgra[0] == 220u && bgra[1] == 140u && bgra[2] == 30u && bgra[3] == 255u,
+                "Tier 2 direct composite: exact zoom=6.25%, 240x135 single-tile, callee sp_root addref, isolated scope");
+            eng->release_generation_preview_resources();
+        }
+
+        // Tests 5, 6, 7, 8: Hot-reload reseed + stock-over-bg_compact (RC3/RC4), Compaction non-poisoning (RC4),
+        //                   Multi-slice burst backfill & cross-tab guard (RC7), Offscreen.Attribute +38/+42/+46/+50 & mask skip (RC8)
+        {
+            // (8a) RC8: exact 54-byte Offscreen.Attribute big-endian u32 parsing at +38/+42/+46/+50
+            uint8_t attr54[54]{};
+            auto put_be32 = [](uint8_t* p, uint32_t v) {
+                p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+                p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                p[2] = static_cast<uint8_t>((v >>  8) & 0xFFu);
+                p[3] = static_cast<uint8_t>((v >>  0) & 0xFFu);
+            };
+            put_be32(attr54 + 38, 3840u);
+            put_be32(attr54 + 42, 2160u);
+            put_be32(attr54 + 46, 15u);
+            put_be32(attr54 + 50, 9u);
+            int32_t aw = 0, ah = 0, atx = 0, aty = 0;
+            chk(parse_offscreen_attribute_dims(attr54, 54, aw, ah, atx, aty) &&
+                aw == 3840 && ah == 2160 && atx == 15 && aty == 9,
+                "RC8: parse_offscreen_attribute_dims reads exact BE u32s at +38/+42/+46/+50 with al==54");
+            chk(!parse_offscreen_attribute_dims(attr54, 53, aw, ah, atx, aty),
+                "RC8: parse_offscreen_attribute_dims rejects truncated al==53 payload");
+
+            // Setup isolated %TEMP% history store for Tests 5, 6, 7, 8b
+            wchar_t tmp_dir[MAX_PATH]{};
+            GetTempPathW(MAX_PATH, tmp_dir);
+            const std::wstring root = std::wstring(tmp_dir) + L"csp_turbo_rc18_" +
+                                      std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                      std::to_wstring(GetTickCount64());
+            history_util::ensure_directory_recursive(root);
+            const std::wstring stock_green = root + L"\\stock_green.clip";
+            const std::wstring cmp_clip    = root + L"\\old_bg_compact.clip";
+            const std::string ext_id = "extrnlidB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF";
+            const std::string uuid_h = "0102030405060708090A0B0C0D0E0F10";
+            std::vector<uint8_t> t0(64u * 64u * 5u, 0u);
+            std::string err;
+            // Make distinct green (stock) vs red (legacy bg_compact) CanvasPreview PNGs
+            std::vector<uint8_t> bgra_green(64u * 64u * 4u), bgra_red(64u * 64u * 4u);
+            for (size_t i = 0; i < 64u * 64u; ++i) {
+                bgra_green[i * 4 + 0] = 20;  bgra_green[i * 4 + 1] = 235; bgra_green[i * 4 + 2] = 20;  bgra_green[i * 4 + 3] = 255;
+                bgra_red[i * 4 + 0]   = 20;  bgra_red[i * 4 + 1]   = 20;  bgra_red[i * 4 + 2]   = 235; bgra_red[i * 4 + 3]   = 255;
+            }
+            std::vector<uint8_t> png_green, png_red;
+            bool clip_ok =
+                RunningFileHistoryEngine::encode_bgra_to_png_for_test(bgra_green.data(), 64, 64, png_green) &&
+                RunningFileHistoryEngine::encode_bgra_to_png_for_test(bgra_red.data(),   64, 64, png_red) &&
+                build_synthetic_test_clip(stock_green, ext_id, { t0, t0, t0, t0 }, 64, 64, err, &png_green) &&
+                build_synthetic_test_clip(cmp_clip,    ext_id, { t0, t0, t0, t0 }, 64, 64, err, &png_red);
+            chk(clip_ok, "prepared synthetic stock_green.clip and old_bg_compact.clip");
+
+            if (clip_ok) {
+                TurboConfig hcfg{};
+                hcfg.enabled                             = true;
+                hcfg.feature_file_history                = true;
+                hcfg.history_budget_mb                   = 256;
+                hcfg.history_retention_days              = 30;
+                hcfg.history_replace_stock_autorecovery  = true;
+                wcsncpy_s(hcfg.history_dir, 260, root.c_str(), _TRUNCATE);
+                TurboStats hstats{};
+                auto eng = std::make_unique<RunningFileHistoryEngine>();
+                eng->init(nullptr, hcfg, &hstats);
+                chk(eng->is_ready(), "init_for_test for RC3/RC4/RC7/RC8");
+                auto& st = eng->store();
+
+                const std::string docA = "doc_rc_a";
+                const std::string docB = "doc_rc_b";
+                const int64_t cp_stock = st.register_checkpoint(docA, stock_green, stock_green, "save", 100);
+                const int64_t cp_bg    = st.register_checkpoint(docA, stock_green, cmp_clip,    "bg_compact", 101);
+                const int64_t cp_b     = st.register_checkpoint(docB, stock_green, stock_green, "save", 100);
+                chk(cp_stock > 0 && cp_bg > 0 && cp_b > 0, "registered stock + bg_compact + docB checkpoints");
+
+                // (5) RC3/RC4: Hot-reload reseed with already-populated map/cp MUST still seed doc_base_previews
+                //              AND pick green stock "save" over newer red "bg_compact"!
+                std::vector<uint8_t> seeded_bgra;
+                int32_t sw = 0, sh = 0;
+                const bool reseed_ok = eng->test_hot_reload_base_preview_reseed(
+                    docA, cp_bg, uuid_h, ext_id, seeded_bgra, sw, sh);
+                chk(reseed_ok && sw == 64 && sh == 64 &&
+                    seeded_bgra[1] >= 220u && seeded_bgra[2] <= 30u,
+                    "RC3/RC4: LoadLayerMap re-seeds post-hot-reload and prefers stock save (green) over bg_compact (red)");
+
+                // (6) RC4: CompactCheckpoint on a NULL-preview commit MUST preserve stock_green's CanvasPreview PNG!
+                JournalTileInput jti{};
+                jti.external_id = ext_id; jti.tile_index = 0; jti.width = 64; jti.height = 64;
+                jti.raw_pixels.assign(64u * 64u * 5u, 0xCCu);
+                jti.raw_len = static_cast<uint32_t>(jti.raw_pixels.size());
+                const int64_t cid_null = st.append_tile_commit(docA, cp_stock, 2, false, { jti });
+                int64_t new_cmp_cp = 0;
+                const bool cmp_ok = eng->test_run_compact_checkpoint(docA, stock_green, cp_stock, cid_null, new_cmp_cp);
+                std::vector<uint8_t> cmp_png;
+                HistoryPreviewSource cmp_src = HistoryPreviewSource::None;
+                chk(cmp_ok && new_cmp_cp > 0 &&
+                    st.get_snapshot_preview_png(0, new_cmp_cp, cmp_png, nullptr, nullptr, &cmp_src) &&
+                    cmp_png == png_green,
+                    "RC4: CompactCheckpoint on NULL-preview commit preserves base .clip CanvasPreview intact");
+
+                // (7) RC7: Multi-slice burst backfill + cross-tab guard!
+                const int64_t cidA1 = st.append_tile_commit(docA, cp_stock, 2, false, { jti });
+                const int64_t cidA2 = st.append_tile_commit(docA, cp_stock, 2, false, { jti });
+                const int64_t cidB1 = st.append_tile_commit(docB, cp_b,     2, false, { jti });
+                PreviewBlobInput pb_red{ 64, 64, 64, 64, png_red };
+                PreviewBlobInput pb_green{ 64, 64, 64, 64, png_green };
+                // Cross-doc call targeting cidB1 with expected_doc_id = docA MUST NOT touch cidB1!
+                chk(!st.attach_commit_preview(cidB1, pb_green, nullptr, docA, cp_stock, false),
+                    "RC7: attach_commit_preview blocks cross-document commit_id mismatch");
+                // Deferred attach with backfill_burst=true on cidA2 backfills BOTH cidA1 & cidA2, leaving cidB1 NULL!
+                chk(st.attach_commit_preview(cidA2, pb_red, nullptr, docA, cp_stock, true),
+                    "RC7: deferred attach_commit_preview with backfill_burst succeeds");
+                std::vector<uint8_t> pA1, pA2, pB1;
+                HistoryPreviewSource sA1 = HistoryPreviewSource::None, sA2 = HistoryPreviewSource::None, sB1 = HistoryPreviewSource::None;
+                chk(st.get_snapshot_preview_png(cidA1, cp_stock, pA1, nullptr, nullptr, &sA1) && pA1 == png_red &&
+                    st.get_snapshot_preview_png(cidA2, cp_stock, pA2, nullptr, nullptr, &sA2) && pA2 == png_red &&
+                    !st.get_snapshot_preview_png(cidB1, cp_b, pB1, nullptr, nullptr, &sB1),
+                    "RC7: burst backfill populates earlier NULL slice cidA1 + cidA2 without touching docB");
+
+                // (8b) RC8: Legacy fallback MUST skip mask tiles (live:*:m:* AND unknown mono external_ids)
+                //           instead of painting 0x20 gray over the green base!
+                const std::string docC = "doc_rc_c";
+                const int64_t cp_c = st.register_checkpoint(docC, stock_green, stock_green, "save", 100);
+                JournalTileInput mask_tile{};
+                mask_tile.external_id = "live:" + uuid_h + ":m:1x1";
+                mask_tile.tile_index = 0; mask_tile.width = 64; mask_tile.height = 64;
+                mask_tile.raw_pixels.assign(64u * 64u, 255u); // 1-byte solid mask!
+                mask_tile.raw_len = static_cast<uint32_t>(mask_tile.raw_pixels.size());
+                JournalTileInput mask_ext_tile{};
+                mask_ext_tile.external_id = "extrnlidF0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF";
+                mask_ext_tile.tile_index = 0; mask_ext_tile.width = 64; mask_ext_tile.height = 64;
+                mask_ext_tile.raw_pixels.assign(64u * 64u, 255u); // 1-byte solid mask on unmapped ExternalID!
+                mask_ext_tile.raw_len = static_cast<uint32_t>(mask_ext_tile.raw_pixels.size());
+                const int64_t cid_mask = st.append_tile_commit(docC, cp_c, 2, false, { mask_tile, mask_ext_tile });
+                std::vector<uint8_t> synth_bgra;
+                int lsw = 0, lsh = 0, lcw = 0, lch = 0;
+                chk(RunningFileHistoryEngine::synthesize_legacy_commit_preview_for_test(
+                        st, docC, cid_mask, cp_c, 64, 64, synth_bgra, lsw, lsh, lcw, lch) &&
+                    lsw == 64 && lsh == 64 && synth_bgra[1] >= 220u && synth_bgra[2] <= 30u,
+                    "RC8: synthesize_legacy_commit_preview skips live:*:m:* and unknown mono mask tiles (base green preserved)");
+
+                eng->shutdown(false);
+            }
+
+            // Recursive %TEMP% cleanup
+            auto del_tree_w = [](auto&& self, const std::wstring& dir) -> void {
+                WIN32_FIND_DATAW fd{};
+                HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+                        const std::wstring child = dir + L"\\" + fd.cFileName;
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) self(self, child);
+                        else DeleteFileW(child.c_str());
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+                RemoveDirectoryW(dir.c_str());
+            };
+            del_tree_w(del_tree_w, root);
+        }
+
+        if (ok) {
+            std::printf("  [PASS] Recovery Thumbnails Full-Canvas RC1-RC8 + Tier 2 Composite   (ALL 9 OK)\n");
         }
     }
 
