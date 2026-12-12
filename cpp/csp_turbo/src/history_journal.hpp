@@ -1117,6 +1117,31 @@ public:
             }
         }
 
+        // 1b. If this commit captured a verified-complete live preview inline, backfill any
+        //     immediately preceding preview-less slices from the same flush burst (<= 16 commits
+        //     within 10s on the same doc_id + checkpoint_id) so multi-slice flushes never strand
+        //     earlier commits at preview_hash = NULL!
+        if (ok && commit_id > 0 && has_prev && checkpoint_id > 0) {
+            void* bst = nullptr;
+            const char* bsql =
+                "UPDATE commits SET preview_hash = ?1 "
+                "WHERE commit_id IN ("
+                "  SELECT commit_id FROM commits "
+                "  WHERE doc_id = ?2 AND checkpoint_id = ?3 AND commit_id < ?4 "
+                "    AND preview_hash IS NULL AND created_epoch >= ?5 "
+                "  ORDER BY commit_id DESC LIMIT 16"
+                ");";
+            if (sq.prepare_v2(db_, bsql, -1, &bst, nullptr) == WinSqlite3Api::kOk && bst) {
+                sq.bind_blob(bst, 1, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
+                sq.bind_text(bst, 2, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                sq.bind_int64(bst, 3, checkpoint_id);
+                sq.bind_int64(bst, 4, commit_id);
+                sq.bind_int64(bst, 5, now - 10);
+                sq.step(bst);
+                sq.finalize(bst);
+            }
+        }
+
         // 2. Insert content-addressed tile blobs (OR IGNORE = instant dedup!) + commit_tiles refs
         if (ok && commit_id > 0 && !prepped.empty()) {
             void* st_blob = nullptr;
@@ -1183,12 +1208,20 @@ public:
 
     // Attach a deferred live preview PNG to an existing commit whose preview_hash is still NULL.
     // Strictly idempotent: never overwrites a commit that already holds a live preview.
+    // When `expected_doc_id` is provided, verifies document ownership (prevents cross-tab bleed)
+    // and optionally backfills up to 16 preceding NULL-preview slices from the same flush burst.
     bool attach_commit_preview(
         int64_t                 commit_id,
         const PreviewBlobInput& preview,
-        uint64_t*               out_bytes_written = nullptr
+        uint64_t*               out_bytes_written      = nullptr,
+        const std::string&      expected_doc_id        = {},
+        int64_t                 expected_checkpoint_id = 0,
+        bool                    backfill_burst         = false
     ) {
-        if (commit_id <= 0 || preview.png_bytes.size() < 16u) return false;
+        if ((commit_id <= 0 && (!backfill_burst || expected_doc_id.empty() || expected_checkpoint_id <= 0)) ||
+            preview.png_bytes.size() < 16u) {
+            return false;
+        }
         std::lock_guard<std::mutex> lk(mtx_);
         if (!db_) return false;
         const auto& sq = WinSqlite3Api::get();
@@ -1199,40 +1232,81 @@ public:
             history_util::hash128_bytes(preview.png_bytes.data(), preview.png_bytes.size());
 
         bool ok = store_preview_blob_locked(prev_hash, preview, now);
-        if (ok) {
+        int total_updated = 0;
+        if (ok && commit_id > 0) {
             void* ust = nullptr;
-            if (sq.prepare_v2(db_,
-                    "UPDATE commits SET preview_hash = ?1 WHERE commit_id = ?2 AND preview_hash IS NULL;",
-                    -1, &ust, nullptr) == WinSqlite3Api::kOk && ust) {
+            const char* usql = expected_doc_id.empty()
+                ? "UPDATE commits SET preview_hash = ?1 WHERE commit_id = ?2 AND preview_hash IS NULL;"
+                : "UPDATE commits SET preview_hash = ?1 WHERE commit_id = ?2 AND doc_id = ?3 AND preview_hash IS NULL;";
+            if (sq.prepare_v2(db_, usql, -1, &ust, nullptr) == WinSqlite3Api::kOk && ust) {
                 sq.bind_blob(ust, 1, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
                 sq.bind_int64(ust, 2, commit_id);
+                if (!expected_doc_id.empty()) {
+                    sq.bind_text(ust, 3, expected_doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                }
                 ok = (sq.step(ust) == WinSqlite3Api::kDone);
+                if (ok && sq.changes) total_updated += sq.changes(db_);
                 sq.finalize(ust);
             } else {
                 ok = false;
             }
         }
+        if (ok && backfill_burst && !expected_doc_id.empty() && expected_checkpoint_id > 0) {
+            void* bst = nullptr;
+            const char* bsql = (commit_id > 0)
+                ? "UPDATE commits SET preview_hash = ?1 "
+                  "WHERE commit_id IN ("
+                  "  SELECT commit_id FROM commits "
+                  "  WHERE doc_id = ?2 AND checkpoint_id = ?3 AND commit_id <= ?4 "
+                  "    AND preview_hash IS NULL AND created_epoch >= ?5 "
+                  "  ORDER BY commit_id DESC LIMIT 16"
+                  ");"
+                : "UPDATE commits SET preview_hash = ?1 "
+                  "WHERE commit_id IN ("
+                  "  SELECT commit_id FROM commits "
+                  "  WHERE doc_id = ?2 AND checkpoint_id = ?3 "
+                  "    AND preview_hash IS NULL AND created_epoch >= ?4 "
+                  "  ORDER BY commit_id DESC LIMIT 16"
+                  ");";
+            if (sq.prepare_v2(db_, bsql, -1, &bst, nullptr) == WinSqlite3Api::kOk && bst) {
+                sq.bind_blob(bst, 1, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
+                sq.bind_text(bst, 2, expected_doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                sq.bind_int64(bst, 3, expected_checkpoint_id);
+                if (commit_id > 0) {
+                    sq.bind_int64(bst, 4, commit_id);
+                    sq.bind_int64(bst, 5, now - 15);
+                } else {
+                    sq.bind_int64(bst, 4, now - 15);
+                }
+                if (sq.step(bst) == WinSqlite3Api::kDone && sq.changes) {
+                    total_updated += sq.changes(db_);
+                }
+                sq.finalize(bst);
+            }
+        }
         if (ok) {
             ok = (sq.exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == WinSqlite3Api::kOk);
-            if (ok && out_bytes_written) {
+            if (ok && out_bytes_written && total_updated > 0) {
                 *out_bytes_written += preview.png_bytes.size();
             }
         } else {
             sq.exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
         }
-        return ok;
+        return ok && (total_updated > 0 || expected_doc_id.empty());
     }
 
     // Reconstruct any commit (or pure checkpoint) into a 100% verified standalone .clip file!
-    // Automatically embeds the snapshot's up-to-date CanvasPreview PNG into CHNKSQLi when available.
+    // Automatically embeds the snapshot's up-to-date CanvasPreview PNG into CHNKSQLi when available
+    // and allowed (`allow_commit_preview_embed = true`).
     bool reconstruct_snapshot_to_clip(
         const std::string&      doc_id,
         int64_t                 target_commit_id,     // 0 = export pure checkpoint_id
         int64_t                 target_checkpoint_id, // if 0, inferred from target_commit_id
         const std::wstring&     out_clip_path,
         std::string&            err,
-        const PreviewBlobInput* override_preview = nullptr,
-        PreviewBlobInput*       out_used_preview = nullptr
+        const PreviewBlobInput* override_preview           = nullptr,
+        PreviewBlobInput*       out_used_preview           = nullptr,
+        bool                    allow_commit_preview_embed = true
     ) {
         std::wstring base_cp_path;
         std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> latest_tiles;
@@ -1278,7 +1352,7 @@ public:
             }
 
             if (target_commit_id > 0) {
-                if (!have_preview) {
+                if (!have_preview && allow_commit_preview_embed) {
                     // Prefer the target commit's own preview, or the newest preview <= target_commit_id on this checkpoint
                     const char* pq =
                         "SELECT p.width, p.height, p.canvas_w, p.canvas_h, p.data "
@@ -1419,6 +1493,8 @@ public:
         sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
         sq.bind_int64(st, 2, target_checkpoint_id);
         sq.bind_int64(st, 3, target_commit_id);
+        std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> norm_tiles;
+        std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> live_layer_dims;
         while (sq.step(st) == WinSqlite3Api::kRow) {
             const auto* eidp = sq.column_text(st, 0);
             if (!eidp) continue;
@@ -1444,9 +1520,26 @@ public:
                     ov.raw_pixels.assign(b, b + static_cast<size_t>(bn));
                 }
             }
-            out_latest_tiles[eid][ov.tile_index] = std::move(ov);
+            LiveLayerExternalKey lk{};
+            if (parse_live_layer_external_key(eid, lk)) {
+                std::string norm = "live:" + lk.uuid_hex + (lk.is_mask ? ":m" : ":r");
+                auto& dims = live_layer_dims[norm];
+                if (lk.tiles_x > dims.first)  dims.first  = lk.tiles_x;
+                if (lk.tiles_y > dims.second) dims.second = lk.tiles_y;
+                norm_tiles[norm][ov.tile_index] = std::move(ov);
+            } else {
+                norm_tiles[eid][ov.tile_index] = std::move(ov);
+            }
         }
         sq.finalize(st);
+        for (auto& kv : norm_tiles) {
+            std::string out_key = kv.first;
+            auto dit = live_layer_dims.find(kv.first);
+            if (dit != live_layer_dims.end() && dit->second.first > 0u && dit->second.second > 0u) {
+                out_key = kv.first + ":" + std::to_string(dit->second.first) + "x" + std::to_string(dit->second.second);
+            }
+            out_latest_tiles[std::move(out_key)] = std::move(kv.second);
+        }
         return !out_latest_tiles.empty();
     }
 
