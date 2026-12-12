@@ -15238,15 +15238,51 @@ static int run_version_and_trace_host_gate_tests() {
     return fails;
 }
 
+static int run_composite_cache_drift_policy_tests() {
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] CompositeTileCacheDrift: %s\n", msg);
+            ++fails;
+        }
+    };
+    // Root composite: allows lazy materialization (0x20) & zero drift, rejects layer/transform/mask (0x0E)
+    chk(CompositeTileCache::is_drift_storable(0, false, 0x00u), "root zero drift storable");
+    chk(CompositeTileCache::is_drift_storable(0, false, 0x20u), "root lazy tb_ptr (0x20) storable");
+    chk(!CompositeTileCache::is_drift_storable(0, false, 0x02u), "root layer_hdr drift rejected");
+    chk(!CompositeTileCache::is_drift_storable(0, false, 0x04u), "root mask drift rejected");
+    chk(!CompositeTileCache::is_drift_storable(0, false, 0x08u), "root leaf_nomip drift rejected");
+    // Static brush sub-folder (Engine 15v17): allows lazy materialization (0x20), rejects 0x0E & external write-gen (0x40)
+    chk(CompositeTileCache::is_drift_storable(3, true, 0x00u), "brush subfolder zero drift storable");
+    chk(CompositeTileCache::is_drift_storable(3, true, 0x20u), "brush subfolder lazy tb_ptr (0x20) storable (fixes stg=122)");
+    chk(!CompositeTileCache::is_drift_storable(3, true, 0x40u), "brush subfolder external write_gen (0x40) rejected");
+    chk(!CompositeTileCache::is_drift_storable(3, true, 0x60u), "brush subfolder combined 0x20|0x40 rejected");
+    chk(!CompositeTileCache::is_drift_storable(3, true, 0x02u), "brush subfolder layer_hdr (0x02) rejected");
+    // Non-brush non-root fallback: strict dm == 0
+    chk(CompositeTileCache::is_drift_storable(2, false, 0x00u), "non-root non-brush zero drift storable");
+    chk(!CompositeTileCache::is_drift_storable(2, false, 0x20u), "non-root non-brush 0x20 rejected");
+
+    if (fails == 0) {
+        std::printf("  [PASS] CompositeTileCache drift-policy tests                          (ALL PASSED)\n");
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
     pool.init(6);
 
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
-        run_4k_benchmarks(pool);
-        pool.shutdown();
-        return 0;
+    bool run_bench = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            run_4k_benchmarks(pool);
+            pool.shutdown();
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--no-bench") == 0) {
+            run_bench = false;
+        }
     }
 
     int fails = run_exhaustive_parity_tests(pool);
@@ -15275,13 +15311,16 @@ int main(int argc, char** argv) {
     fails += run_bicubic_resample_bit_exact_tests();
     fails += run_gpu_bicubic_resample_tests();
     fails += run_version_and_trace_host_gate_tests();
+    fails += run_composite_cache_drift_policy_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
         return 1;
     }
 
-    run_4k_benchmarks(pool);
+    if (run_bench) {
+        run_4k_benchmarks(pool);
+    }
     pool.shutdown();
     std::printf("\nALL TESTS PASSED BIT-EXACT!\n");
     return 0;
