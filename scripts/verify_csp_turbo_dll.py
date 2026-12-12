@@ -22,8 +22,11 @@ from map_vtables import PE64Analyzer
 def verify_source_guardrails(repo_root: Path) -> None:
     """Enforce project-wide bug-prevention guardrails on C++ sources and INI configs."""
     src_dir = repo_root / "cpp" / "csp_turbo" / "src"
+    inst_dir = repo_root / "cpp" / "csp_turbo" / "installer"
     test_dir = repo_root / "cpp" / "csp_turbo" / "tests"
     src_files = sorted(list(src_dir.glob("*.hpp")) + list(src_dir.glob("*.cpp")))
+    if inst_dir.exists():
+        src_files += sorted(list(inst_dir.glob("*.hpp")) + list(inst_dir.glob("*.cpp")))
 
     def strip_line_comment(line: str) -> str:
         # Remove // comments outside string literals
@@ -182,6 +185,7 @@ def main() -> None:
     parser.add_argument("--isolated", action="store_true", help="Copy DLL to an empty temp folder with no profiles/ or INI before LoadLibrary smoke test")
     parser.add_argument("-q", "--quiet", action="store_true", help="Compact summary output (omit per-hook [PASS] lines)")
     parser.add_argument("--release-check", action="store_true", help="Also verify CHANGELOG.md and README.md are updated for VERSION before tagging a release")
+    parser.add_argument("--installer", type=str, default=None, help="Optional path to CSP-Turbo-Setup.exe to verify PE hygiene & AV-clean imports")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -531,6 +535,37 @@ def main() -> None:
     assert res.value == 0, f"Unexpected TriglavPluginCall result: {res.value}"
     mode_tag = "isolated 1-file LoadLibrary" if args.isolated else "LoadLibrary"
     print(f"[PASS] {len(hooks)}/{len(hooks)} 5.2.1.0 hooks + {mode_tag} smoke test passed (result={res.value}, popup-free!)")
+
+    inst_exe = Path(args.installer) if args.installer else (repo_root / "bin" / "CSP-Turbo-Setup.exe")
+    if args.installer or inst_exe.exists():
+        assert inst_exe.exists(), f"Installer EXE not found: {inst_exe}"
+        inst_pe = PE64Analyzer(inst_exe)
+        inst_dlls = sorted({v.split("!")[0].lower() for v in inst_pe.iat_map.values()})
+        inst_allowed = (
+            "kernel32.dll", "user32.dll", "gdi32.dll", "gdiplus.dll", "dwmapi.dll",
+            "shell32.dll", "ole32.dll", "advapi32.dll", "bcrypt.dll", "version.dll",
+            "cabinet.dll", "uxtheme.dll", "comctl32.dll", "shlwapi.dll", "api-ms-win-",
+        )
+        bad_inst_dlls = [d for d in inst_dlls if not d.startswith(inst_allowed)]
+        assert not bad_inst_dlls, f"Unexpected non-OS DLL imports in {inst_exe.name}: {bad_inst_dlls}"
+        inst_pe_off = struct.unpack_from("<I", inst_pe.data, 0x3C)[0]
+        inst_csum = struct.unpack_from("<I", inst_pe.data, inst_pe_off + 24 + 64)[0]
+        inst_rsrc_rva, inst_rsrc_sz = inst_pe.data_dirs[2] if len(inst_pe.data_dirs) > 2 else (0, 0)
+        assert inst_csum != 0, f"{inst_exe.name} missing PE CheckSum (/RELEASE)"
+        assert inst_rsrc_rva != 0 and inst_rsrc_sz > 100_000, f"{inst_exe.name} missing embedded .rsrc payload/icon/VERSIONINFO"
+        inst_fns = {v.split("!", 1)[1] for v in inst_pe.iat_map.values() if "!" in v}
+        forbidden_inst_apis = {
+            "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW",
+            "Thread32First", "Thread32Next", "OpenProcess", "OpenThread",
+            "SuspendThread", "ResumeThread", "VirtualAllocEx", "WriteProcessMemory",
+            "CreateRemoteThread", "CreateProcessW", "CreateProcessA",
+        }
+        leaked_inst_apis = sorted(inst_fns & forbidden_inst_apis)
+        assert not leaked_inst_apis, f"{inst_exe.name} leaked AV-sensitive process/thread APIs: {leaked_inst_apis}"
+        print(
+            f"[PASS] {inst_exe.name} PE & AV hygiene verified ({len(inst_dlls)} OS-only DLLs, "
+            f"{inst_exe.stat().st_size / (1024*1024):.2f} MB, CheckSum=0x{inst_csum:08X}, 0 forbidden APIs)"
+        )
 
 
 if __name__ == "__main__":

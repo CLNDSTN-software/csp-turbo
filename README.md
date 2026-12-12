@@ -40,6 +40,14 @@ To run closer to stock Clip Studio Paint's footprint, edit `%LOCALAPPDATA%\CSP-T
 
 ## Installation
 
+### Option 1: 1-click GUI installer (recommended)
+
+1. Download `CSP-Turbo-Setup.exe` from the Releases page (or build it locally with `build.ps1 -ReleaseSingleDll -BuildInstaller`).
+2. Run `CSP-Turbo-Setup.exe`. It auto-detects your Clip Studio Paint folder, checks binary compatibility, verifies the embedded `CSP-Turbo.dll` SHA-256 hash, unblocks the DLL automatically, and registers an entry in Windows **Installed Apps** for 1-click updates or removal.
+3. Click **Install CSP-Turbo**, then click **Launch Clip Studio Paint**. Press `Ctrl+Alt+T` or open **Window -> CSP Turbo** to configure settings.
+
+### Option 2: Manual DLL installation
+
 1. Download the latest `CSP-Turbo-v1.0.2-Win64-CSP5.2.1.zip` from the Releases page and extract `CSP-Turbo.dll`.
 2. Right-click `CSP-Turbo.dll`, open **Properties**, and check **Unblock** if Windows displays a security notice at the bottom of the dialog.
 3. Copy `CSP-Turbo.dll` into Clip Studio Paint's plugin folder:
@@ -56,7 +64,7 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 
 - **Toggle off live:** Press `Ctrl+Alt+Home` or switch **Turbo on** off in **Window -> CSP Turbo**. All custom UI elements and state revert cleanly to stock Clip Studio Paint.
 - **Disable before launch:** Create an empty file named `DISABLED` in `%LOCALAPPDATA%\CSP-Turbo\` or next to `CSP-Turbo.dll`.
-- **Uninstall:** Close Clip Studio Paint and delete `CSP-Turbo.dll` from the `PlugIn\PAINT` folder.
+- **Uninstall:** Run `CSP-Turbo-Setup.exe` (or open Windows **Settings -> Installed Apps -> CSP-Turbo**) and click **Uninstall**, or close Clip Studio Paint and delete `CSP-Turbo.dll` from the `PlugIn\PAINT` folder.
 
 ## Features
 
@@ -215,12 +223,13 @@ Every CSP-Turbo window registers as a native dockable Clip Studio Paint palette 
 
 Building requires Windows x64, Visual Studio 2022 or newer with the Desktop C++ x64 build tools, PowerShell (`pwsh`), and Python 3 (`py -3`).
 
-### Standalone single-file release build
+### Standalone single-file release build and 1-click installer
 
-Produces a self-contained `bin\CSP-Turbo.dll` with the verified symbol map embedded, OS-only DLL imports, and no hot-reload shim or developer tab.
+Produces a self-contained `bin\CSP-Turbo.dll` with the verified symbol map embedded, OS-only DLL imports, and no hot-reload shim or developer tab, plus the standalone `bin\CSP-Turbo-Setup.exe` 1-click GUI installer (compresses `CSP-Turbo.dll` inside the executable with Windows native LZMS).
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\cpp\csp_turbo\build.ps1 -ReleaseSingleDll
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\cpp\csp_turbo\build.ps1 -ReleaseSingleDll -BuildInstaller
+.\bin\CSP-Turbo-Setup.exe --self-test | Out-Host
 .\cpp\csp_turbo\build\csp_turbo_tests.exe
 py -3 .\scripts\verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --isolated
 ```
