@@ -2199,6 +2199,7 @@ static std::atomic<uint64_t> g_win_capture_gen{1};
 // v3.7.6: Per-generation exact-count burst-warm physical-core canvas pool + foreground 1ms timer + live frame-pacing telemetry (0 Gen-0 ABI impact!)
 static FastCanvasPool        g_fast_canvas_pool;
 static FastCanvasPool        g_resample_pool;
+static GpuBicubicResampleEngine g_gpu_bicubic;
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
 static std::atomic<uint64_t> g_canvas_blit_count{0};
@@ -3323,6 +3324,7 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
 
     if (!live_on) {
+        g_gpu_bicubic.reset_caches();
         g_smart_fill.commit_and_clear_session(true); // invalidate=true so leak rings vanish immediately!
         g_layer_select_popup.hide_now(g_ui_tid.load(std::memory_order_relaxed));
         g_playback_scrub.on_stock_mode_enter(preserve_forced_toggle_hud);
@@ -6718,6 +6720,7 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
                 g_stats.tile_write_invalidations.fetch_add(256u, std::memory_order_relaxed);
             }
         }
+        g_gpu_bicubic.on_tile_unlock_write(te);
         g_fn_tb_unlock(te + 0x38);
         g_fn_rw_unlock(te + 0x28);
     }
@@ -6824,6 +6827,10 @@ static void commit_prefs_from_ui(
         g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
         if (!live_on || !g_cfg_ext.exp_layer_select_popup) {
             g_layer_select_popup.hide_now(g_ui_tid.load(std::memory_order_relaxed));
+        }
+        g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
+        if (!live_on || !g_cfg_ext.exp_bicubic_resample_avx2 || !g_cfg_ext.exp_gpu_bicubic_resample) {
+            g_gpu_bicubic.reset_caches();
         }
         refresh_title_tag();
     }
@@ -8214,6 +8221,7 @@ static void gen_cb_on_clear_caches() {
     g_tl_find_track_cache.clear();
     g_tl_layer_color_cache.clear();
     g_tl_scroll_cache.release_all();
+    g_gpu_bicubic.reset_caches();
 }
 
 static void gen_cb_on_deactivate() {
@@ -8221,6 +8229,7 @@ static void gen_cb_on_deactivate() {
     g_autobench.stop();
     g_wmpaint_sampler.stop_and_wait();
     g_d3d11_presenter.shutdown(false);
+    g_gpu_bicubic.shutdown(false);
     g_guide_layer_cache.clear();
     g_layer_propset_fast.clear_cache();
     g_tl_scroll_cache.release_all();
@@ -8621,7 +8630,8 @@ static int32_t __fastcall detour_resample_rect(
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_bicubic_resample_avx2) {
         return g_resample_rect.resample_rect(
             g_orig_resample_rect, &g_resample_pool, self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y,
-            g_cfg.enable_stats
+            g_cfg.enable_stats,
+            g_cfg_ext.exp_gpu_bicubic_resample ? &g_gpu_bicubic : nullptr
         );
     }
     return g_orig_resample_rect(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
@@ -12527,6 +12537,7 @@ static void initialize_once() {
     g_bilinear_resample.init(base);
     g_bicubic_resample.init(base);
     g_resample_rect.init(base);
+    g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 1024u);
     g_smart_fill.init(base);
@@ -14480,6 +14491,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_bilinear_resample.init(base);
     g_bicubic_resample.init(base);
     g_resample_rect.init(base);
+    g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 1024u);
     g_unpremul_3d.init(base);
@@ -14556,6 +14568,7 @@ static void on_dll_process_detach(bool process_terminating) {
             g_autobench.stop();
             g_wmpaint_sampler.stop_and_wait();
             g_d3d11_presenter.shutdown(false);
+            g_gpu_bicubic.shutdown(false);
             g_guide_layer_cache.clear();
             g_layer_propset_fast.clear_cache();
             g_tl_scroll_cache.release_all();
@@ -14595,6 +14608,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_autobench.stop();
         g_wmpaint_sampler.stop_and_wait();
         g_d3d11_presenter.shutdown(false);
+        g_gpu_bicubic.shutdown(false);
         g_guide_layer_cache.clear();
         g_layer_propset_fast.clear_cache();
         g_tl_scroll_cache.release_all();
