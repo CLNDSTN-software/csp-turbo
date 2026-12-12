@@ -132,6 +132,7 @@ inline MemPressureBudgets compute_memory_budgets(
     }
 
     const bool csp_slabs_healthy = (csp_slab_bytes >= kHealthyCspSlabMin);
+    const bool over_limit        = (priv_usage_bytes > mem_limit_bytes);
     const bool over_grace        = (priv_usage_bytes > mem_limit_bytes + kOverLimitGrace);
     bool slab_aware_comp_ok = false;
     if (csp_slabs_healthy && cfg_comp_bytes >= kMinCompBytes) {
@@ -142,12 +143,20 @@ inline MemPressureBudgets compute_memory_budgets(
             ? (mem_limit_bytes - non_pool_priv) : 0ULL;
         uint64_t fair_comp = 0ULL;
         if (over_grace) {
-            // Transient PrivateUsage spike while CSP slabs are still healthy (>= 384 MB):
-            // step down gently to 256 MB instead of wiping 8,000+ cached animation tiles to 0!
-            fair_comp = kModestCompCap;
+            // > 512 MB over CSP's MemCheck ceiling: shed CompositeTileCache completely so CSP stops swapping!
+            fair_comp = 0ULL;
+        } else if (over_limit) {
+            // CSP's TileSlabManager::MemCheck starts swapping to SWP_0 the moment PrivateUsage > mem_limit!
+            // Shed the exact overshoot + 128 MB breathing buffer immediately so PrivateUsage drops below
+            // mem_limit without forcing disk SwapOut/SwapIn stalls after zoom allocates new mipmap slabs.
+            constexpr uint64_t kOverLimitShedBuffer = 128ULL * 1024ULL * 1024ULL;
+            const uint64_t excess = (priv_usage_bytes - mem_limit_bytes) + kOverLimitShedBuffer;
+            const uint64_t shed_target = (cur_comp_bytes > excess) ? (cur_comp_bytes - excess) : 0ULL;
+            fair_comp = (shed_target < kModestCompCap) ? shed_target : kModestCompCap;
+            if (fair_comp < kMinCompBytes) fair_comp = 0ULL;
         } else if (csp_slab_bytes >= kRichCspSlabMin) {
-            // Plenty of live CSP slabs (e.g. 1.3-2.5 GB): give CompositeTileCache 1/3 of poolable RAM
-            // (up to 1.25 GB -> ~350-450+ unique LZ4 frames) while leaving 2/3 for SlabMgr!
+            // Plenty of live CSP slabs (e.g. 1.3-2.5 GB) and still <= mem_limit: give CompositeTileCache
+            // 1/3 of poolable RAM (up to 1.25 GB -> ~350-450+ unique LZ4 frames) while leaving 2/3 for SlabMgr!
             fair_comp = poolable / 3ULL;
             if (fair_comp < kTightCompFloor) fair_comp = kTightCompFloor;
             if (fair_comp > kRichCompCap)    fair_comp = kRichCompCap;

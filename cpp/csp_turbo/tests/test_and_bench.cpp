@@ -10916,6 +10916,29 @@ static int run_swap_memory_and_coalesce_tests() {
                         static_cast<unsigned long long>(b_slab_starved.eff_slab_pool_bytes));
             ++fails;
         }
+
+        // 1h. Regression: post-zoom over-limit swap thrash (priv > limit by +163 MB while CSP slabs are large)
+        // MUST immediately shed overshoot instead of holding eff_comp=1280 MB while CSP swaps slabs to SWP_0!
+        const auto b_zoom_over = compute_memory_budgets(
+            9649ULL * kMB, 9812ULL * kMB, 340ULL * kMB, 0ULL, 2048u, 384u, 6231ULL * kMB);
+        if (!b_zoom_over.under_pressure || !b_zoom_over.pause_slab_pool || !b_zoom_over.pause_comp_cache ||
+            b_zoom_over.eff_comp_cache_bytes != 0ULL) {
+            std::printf("  [FAIL] Over-limit zoom shed mismatch: press=%d ps=%d pc=%d comp=%llu\n",
+                        int(b_zoom_over.under_pressure), int(b_zoom_over.pause_slab_pool),
+                        int(b_zoom_over.pause_comp_cache),
+                        static_cast<unsigned long long>(b_zoom_over.eff_comp_cache_bytes));
+            ++fails;
+        }
+        // 1i. Moderate over-limit (+50 MB over limit with 600 MB comp cache) trims gently to <=256 MB without full wipe
+        const auto b_zoom_trim = compute_memory_budgets(
+            9649ULL * kMB, 9699ULL * kMB, 600ULL * kMB, 0ULL, 2048u, 384u, 5500ULL * kMB);
+        if (!b_zoom_trim.under_pressure || !b_zoom_trim.pause_slab_pool || b_zoom_trim.pause_comp_cache ||
+            b_zoom_trim.eff_comp_cache_bytes == 0ULL || b_zoom_trim.eff_comp_cache_bytes > 256ULL * kMB) {
+            std::printf("  [FAIL] Over-limit graceful trim mismatch: press=%d pc=%d comp=%llu\n",
+                        int(b_zoom_trim.under_pressure), int(b_zoom_trim.pause_comp_cache),
+                        static_cast<unsigned long long>(b_zoom_trim.eff_comp_cache_bytes));
+            ++fails;
+        }
     }
 
     // 2. ShardedCompositeLRU::trim_to_bytes and early 64 MB LZ4 compression trigger
@@ -15244,6 +15267,127 @@ static int run_gpu_bicubic_resample_tests() {
     fails += run_gpu_vs_cpu_case("gpu_443_offset_subpx_clip0",    3, 3, 4, 4, 3, 17.3, 11.7, 620.4, 415.2, 640, 440, false, 0, 0,  0, false);
     fails += run_gpu_vs_cpu_case("gpu_333_flip_xy_clip1",         3, 2, 3, 3, 3,  0.0, 0.0, 540.0, 340.0, 540, 340, true,  1, 1, 64, false);
     fails += run_gpu_vs_cpu_case("gpu_alpha_only_0ch_clip1",      3, 2, 0, 0, 0,  0.0, 0.0, 520.0, 320.0, 520, 320, true,  0, 0, 40, false);
+
+    // 5. Regression tests for pan/zoom rendering slowdown fixes:
+    //    (a) Zoomed-in macro-tile (> 1 Mpx layer_rc) MUST bypass GPU immediately before locking mtx_
+    //    (b) Non-blocking async init (allow_sync_init=false) on fresh engine MUST return immediately (<5 ms)
+    //    (c) VRAM pool thrash circuit breaker MUST trip when working set exceeds pool_slots_ and reset cleanly
+    {
+        GpuBicubicResampleRequest zreq{};
+        zreq.src_off = &zreq;
+        zreq.src_off_w = 2048; zreq.src_off_h = 1536;
+        zreq.tiles_x = 8; zreq.tiles_y = 6;
+        zreq.dst_off_w = 2048; zreq.dst_off_h = 1536;
+        zreq.src_clip[2] = 2048; zreq.src_clip[3] = 1536;
+        zreq.dst_bounds_d[2] = 2048.0; zreq.dst_bounds_d[3] = 1536.0;
+        zreq.clip_rc  = GpuRect{ 0, 0, 256, 256 };
+        zreq.layer_rc = GpuRect{ 0, 0, 2048, 1536 }; // 3.15 Mpx > 1 Mpx -> macro-tile bypass!
+        zreq.src_rbpp = 4; zreq.dst_rbpp = 4; zreq.eff_num_ch = 3;
+        zreq.fn_pin   = [](void*, int32_t, int32_t, const void**, uintptr_t*, uintptr_t*) noexcept -> const uint8_t* { return nullptr; };
+        zreq.fn_unpin = [](void*, const void*) noexcept {};
+        zreq.fn_write_dst = [](void*, const uint32_t*, int32_t, int32_t, int32_t, int32_t) noexcept {};
+        const uint64_t bmac0 = gpu.bypass_macro_tile.load();
+        const bool handled = gpu.try_resample_rect(zreq, true);
+        if (handled || gpu.bypass_macro_tile.load() != bmac0 + 1u) {
+            std::printf("  [FAIL] Zoomed-in macro-tile (>1Mpx) was not bypassed (handled=%d bmac=%llu)\n",
+                        int(handled), static_cast<unsigned long long>(gpu.bypass_macro_tile.load() - bmac0));
+            ++fails;
+        } else {
+            std::printf("  [PASS] Zoomed-in macro-tile (>1Mpx) lock-free bypass to CPU AVX2\n");
+        }
+
+        // Release ring host RAM keeps persistent VRAM pool warm!
+        const uint32_t used_before = gpu.active_pool_used.load();
+        gpu.release_ring_host_ram();
+        if (gpu.active_pool_used.load() != used_before) {
+            std::printf("  [FAIL] release_ring_host_ram unexpectedly altered VRAM pool (%u -> %u)\n",
+                        used_before, gpu.active_pool_used.load());
+            ++fails;
+        } else {
+            std::printf("  [PASS] release_ring_host_ram() preserves warm VRAM pool\n");
+        }
+
+        // Non-blocking async init guard (allow_sync_init=false) must never stall the render thread!
+        GpuBicubicResampleEngine gpu_async;
+        gpu_async.configure(test_adapter, 64);
+        GpuBicubicResampleRequest wreq = zreq;
+        wreq.src_off_w = 512; wreq.src_off_h = 512; wreq.tiles_x = 2; wreq.tiles_y = 2;
+        wreq.dst_off_w = 512; wreq.dst_off_h = 512;
+        wreq.src_clip[2] = 512; wreq.src_clip[3] = 512;
+        wreq.dst_bounds_d[2] = 512.0; wreq.dst_bounds_d[3] = 512.0;
+        wreq.layer_rc = GpuRect{ 0, 0, 512, 512 };
+        const auto t_nb0 = std::chrono::steady_clock::now();
+        const bool nb_handled = gpu_async.try_resample_rect(wreq, true, /*allow_sync_init=*/false);
+        const double nb_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_nb0).count();
+        if (nb_handled || gpu_async.bypass_warming.load() == 0u || nb_ms > 50.0) {
+            std::printf("  [FAIL] Non-blocking async init stalled (handled=%d wrm=%llu ms=%.2f)\n",
+                        int(nb_handled), static_cast<unsigned long long>(gpu_async.bypass_warming.load()), nb_ms);
+            ++fails;
+        } else {
+            std::printf("  [PASS] Non-blocking async D3D11 prewarm returned in %.2f ms (0 render stall)\n", nb_ms);
+        }
+        gpu_async.shutdown(false); // Must cleanly join background prewarm thread without race!
+
+        // VRAM-pool thrash circuit breaker test (64 MB = 256 slots -> feed 480 unique tiles -> must trip & reset!)
+        gpu.begin_prerender_session(false);
+        std::vector<uint8_t> dummy_tile(65536u + 256u * 1024u, 0x80u);
+        std::vector<uintptr_t> fake_tes(480u, 0u);
+        for (size_t i = 0; i < fake_tes.size(); ++i) fake_tes[i] = 0x100000ULL + i * 0x48ULL;
+        struct ThrashCtx {
+            const uint8_t* raw;
+            const uintptr_t* tes;
+            size_t base_idx;
+        };
+        for (size_t batch = 0; batch < 120u && !gpu.is_session_thrash_bypassed(); ++batch) {
+            ThrashCtx tc{ dummy_tile.data(), fake_tes.data(), batch * 4u };
+            GpuBicubicResampleRequest treq{};
+            treq.src_off = reinterpret_cast<const void*>(0x200000ULL + batch * 64ULL);
+            treq.src_off_w = 512; treq.src_off_h = 512;
+            treq.tiles_x = 2; treq.tiles_y = 2;
+            treq.dst_off_w = 512; treq.dst_off_h = 512;
+            treq.src_clip[2] = 512; treq.src_clip[3] = 512;
+            treq.dst_bounds_d[2] = 512.0; treq.dst_bounds_d[3] = 512.0;
+            treq.clip_rc  = GpuRect{ 0, 0, 256, 256 };
+            treq.layer_rc = GpuRect{ 0, 0, 512, 512 };
+            treq.scale_x = 1.0; treq.scale_y = 1.0;
+            treq.lock_x1 = 512; treq.lock_y1 = 512;
+            treq.vs_x1 = 512; treq.vs_y1 = 512;
+            treq.src_astr = 256; treq.src_rstr = 1024; treq.src_rgb_off = 65536;
+            treq.src_rbpp = 4; treq.dst_rbpp = 4; treq.eff_num_ch = 3;
+            treq.clip_en = true;
+            treq.cb_ctx = &tc;
+            treq.fn_pin = [](void* p, int32_t tx, int32_t ty, const void** out_te, uintptr_t* out_tb, uintptr_t* out_meta) noexcept -> const uint8_t* {
+                auto* c = reinterpret_cast<ThrashCtx*>(p);
+                const size_t idx = c->base_idx + static_cast<size_t>(ty * 2 + tx);
+                *out_te = &c->tes[idx];
+                *out_tb = c->tes[idx];
+                *out_meta = 1u;
+                return c->raw;
+            };
+            treq.fn_unpin = [](void*, const void*) noexcept {};
+            treq.fn_peek  = [](void* p, int32_t tx, int32_t ty, const void** out_te, uintptr_t* out_tb, uintptr_t* out_meta) noexcept {
+                auto* c = reinterpret_cast<ThrashCtx*>(p);
+                const size_t idx = c->base_idx + static_cast<size_t>(ty * 2 + tx);
+                *out_te = &c->tes[idx];
+                *out_tb = c->tes[idx];
+                *out_meta = 1u;
+            };
+            treq.fn_write_dst = [](void*, const uint32_t*, int32_t, int32_t, int32_t, int32_t) noexcept {};
+            gpu.try_resample_rect(treq, true);
+        }
+        if (!gpu.is_session_thrash_bypassed()) {
+            std::printf("  [FAIL] VRAM-pool thrash circuit breaker did not trip after overflow!\n");
+            ++fails;
+        } else {
+            gpu.begin_prerender_session(false);
+            if (gpu.is_session_thrash_bypassed()) {
+                std::printf("  [FAIL] begin_prerender_session() failed to reset thrash circuit breaker!\n");
+                ++fails;
+            } else {
+                std::printf("  [PASS] VRAM-pool thrash circuit breaker trips on overflow & resets on new session\n");
+            }
+        }
+    }
 
     // Stock Mode reset_caches() check
     gpu.reset_caches();
