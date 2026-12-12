@@ -11672,7 +11672,8 @@ static int run_smart_fill_retro_unfill_tests() {
             ok = ok && (smart_fill_union_alpha_u8(128u, 128u) == 192u);
             ok = ok && (smart_fill_union_alpha_u8(64u, 192u) == 208u);
 
-            // 15b. Multi-pocket analysis merge prioritizes border-leaking pocket & deduplicates near pins
+            // 15b. Multi-pocket analysis merge suppresses closed-pocket decoy pins during border leaks,
+            //      and merges both pockets cleanly once no pocket leaks to the border.
             {
                 SmartFillAnalysisResult parts[2]{};
                 parts[0].filled_pixels = 4000ULL;
@@ -11689,9 +11690,15 @@ static int run_smart_fill_retro_unfill_tests() {
 
                 const SmartFillAnalysisResult merged = merge_smart_fill_analysis_results(parts);
                 ok = ok && (merged.filled_pixels == 54000ULL) && merged.border_leaked;
-                ok = ok && (merged.leak_pins.size() == 2u);
+                ok = ok && (merged.leak_pins.size() == 1u);
                 ok = ok && (merged.leak_pins[0].pocket_idx == 1u) && (merged.leak_pins[0].x == 228);
-                ok = ok && (merged.leak_pins[1].pocket_idx == 0u) && (merged.leak_pins[1].x == 50);
+
+                // When neither pocket leaks to the border, enclosed suggestions merge across pockets
+                parts[1].border_leaked = false;
+                const SmartFillAnalysisResult merged_closed = merge_smart_fill_analysis_results(parts);
+                ok = ok && !merged_closed.border_leaked && (merged_closed.leak_pins.size() == 2u);
+                ok = ok && (merged_closed.leak_pins[0].pocket_idx == 0u) && (merged_closed.leak_pins[0].x == 50);
+                ok = ok && (merged_closed.leak_pins[1].pocket_idx == 1u) && (merged_closed.leak_pins[1].x == 228);
             }
 
             // 15c. End-to-end 2-pocket synthetic drag-to-fill: Chamber A (closed) + Chamber B (10px leak)
@@ -11792,6 +11799,33 @@ static int run_smart_fill_retro_unfill_tests() {
                     ok = ok && br.test_active_border_leaked();
                     ok = ok && (br.test_active_pocket_filled(0u) == pk0_before);
                     ok = ok && (br.test_active_pocket_filled(1u) == pk1_before);
+
+                    // 15e. Pinhole dam_cells leak (suppressed by near_dam) auto-upgrades to disc_cells!
+                    auto* pins_mut = br.test_active_leak_pins_mut();
+                    size_t pinhole_idx = SIZE_MAX;
+                    if (pins_mut) {
+                        for (size_t i = 0; i < pins_mut->size(); ++i) {
+                            if ((*pins_mut)[i].pocket_idx == 1u &&
+                                (*pins_mut)[i].x >= 220 && (*pins_mut)[i].x <= 236 &&
+                                (*pins_mut)[i].y >= 112 && (*pins_mut)[i].y <= 138) {
+                                pinhole_idx = i;
+                                // Strip cells near y<=122 to leave a 3px pinhole inside near_dam radius 7
+                                auto& dc = (*pins_mut)[i].dam_cells;
+                                dc.erase(std::remove_if(dc.begin(), dc.end(),
+                                    [](const SmartFillPixelCoord& c) { return c.y <= 122; }), dc.end());
+                                break;
+                            }
+                        }
+                    }
+                    ok = ok && (pinhole_idx != SIZE_MAX);
+                    if (pinhole_idx != SIZE_MAX) {
+                        uint64_t upgraded_px = 0ULL;
+                        ok = ok && br.test_apply_dam_on_leak_pin_offline(pinhole_idx, ext, upgraded_px);
+                        ok = ok && !br.test_active_border_leaked();
+                        ok = ok && (br.test_active_pocket_filled(0u) == pk0_before);
+                        ok = ok && (br.test_active_pocket_filled(1u) > 12000ULL &&
+                                    br.test_active_pocket_filled(1u) < 18000ULL);
+                    }
                 }
 
                 // 15d. Mid-drag stock fallback safety guard rejects incompatible partial sessions cleanly
