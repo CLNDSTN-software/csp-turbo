@@ -770,18 +770,20 @@ inline SmartFillAnalysisResult analyze_smart_fill_bottlenecks(
             const int32_t y1 = std::min(h - 1, ly + rad);
             const int32_t x0 = std::max(0, lx - rad);
             const int32_t x1 = std::min(w - 1, lx + rad);
+            if (x0 > x1 || y0 > y1) return;
             for (int32_t yy = y0; yy <= y1; ++yy) {
                 std::memset(m.data() + static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(x0),
                             1, static_cast<size_t>(x1 - x0 + 1));
             }
         };
         for (const auto& op : active_ops) {
+            const int32_t rad = (op.kind == SmartFillOpKind::Open) ? 5 : 7;
+            auto& target_mask = (op.kind == SmartFillOpKind::Open) ? near_open : near_dam;
             for (const auto& c : op.cells) {
                 const int32_t lx = c.x - ox;
                 const int32_t ly = c.y - oy;
-                if (lx < -8 || ly < -8 || lx >= w + 8 || ly >= h + 8) continue;
-                if (op.kind == SmartFillOpKind::Open) stamp_mask(near_open, lx, ly, 5);
-                else                                  stamp_mask(near_dam,  lx, ly, 7);
+                if (lx < -rad || ly < -rad || lx >= w + rad || ly >= h + rad) continue;
+                stamp_mask(target_mask, lx, ly, rad);
             }
         }
     }

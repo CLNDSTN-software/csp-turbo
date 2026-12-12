@@ -12062,6 +12062,40 @@ static int run_smart_fill_retro_unfill_tests() {
                 }
             }
 
+            // 16f. Regression (Issue #71): out-of-bounds Open (rad=5) & Dam (rad=7) swipe cells near
+            // active-box edges (lx in [-8..-5] or [w+5..w+8]) must NEVER underflow stamp_mask memset!
+            {
+                const int32_t W = 64, H = 64;
+                SmartFillTrace tr_edge{};
+                tr_edge.originX = 100;
+                tr_edge.originY = 200;
+                tr_edge.width   = W;
+                tr_edge.height  = H;
+                tr_edge.bfsDist.assign(static_cast<size_t>(W) * H, 1u);
+                tr_edge.waveLevel.assign(static_cast<size_t>(W) * H, 0u);
+                tr_edge.h8.assign(static_cast<size_t>(W) * H, 0u);
+                tr_edge.deferredLab0.assign(static_cast<size_t>(W) * H, 1);
+
+                SmartFillVirtualOp op_open_edge{};
+                op_open_edge.kind = SmartFillOpKind::Open;
+                SmartFillVirtualOp op_dam_edge{};
+                op_dam_edge.kind = SmartFillOpKind::Dam;
+                for (int32_t d = -9; d <= 9; ++d) {
+                    op_open_edge.cells.push_back({ 100 + d, 210, 1u });
+                    op_open_edge.cells.push_back({ 100 + W + d, 210, 1u });
+                    op_open_edge.cells.push_back({ 110, 200 + d, 1u });
+                    op_open_edge.cells.push_back({ 110, 200 + H + d, 1u });
+                    op_dam_edge.cells.push_back({ 100 + d, 220, 2u });
+                    op_dam_edge.cells.push_back({ 100 + W + d, 220, 2u });
+                    op_dam_edge.cells.push_back({ 120, 200 + d, 2u });
+                    op_dam_edge.cells.push_back({ 120, 200 + H + d, 2u });
+                }
+                const auto ba_edge = analyze_smart_fill_bottlenecks(
+                    tr_edge, 0, 0, { op_open_edge, op_dam_edge }, false, 0, 64, 0, 132, 232
+                );
+                ok = ok && (ba_edge.leak_pins.size() <= 64u);
+            }
+
             if (!ok) {
                 std::printf("  [FAIL] 16 Virtual dam centerline stopping & subpixel edge test failed!\n");
                 ++fails;
