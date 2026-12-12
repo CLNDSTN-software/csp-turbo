@@ -11657,6 +11657,158 @@ static int run_smart_fill_retro_unfill_tests() {
                 ++fails;
             }
         }
+
+        // 15. Multi-pocket drag-to-fill gap suggestions, alpha union, and lossless retro-unfill
+        {
+            using namespace sf::fill::smart;
+            bool ok = true;
+
+            // 15a. Porter-Duff alpha union helper
+            ok = ok && (smart_fill_union_alpha_u8(0u, 0u) == 0u);
+            ok = ok && (smart_fill_union_alpha_u8(0u, 137u) == 137u);
+            ok = ok && (smart_fill_union_alpha_u8(137u, 0u) == 137u);
+            ok = ok && (smart_fill_union_alpha_u8(255u, 42u) == 255u);
+            ok = ok && (smart_fill_union_alpha_u8(42u, 255u) == 255u);
+            ok = ok && (smart_fill_union_alpha_u8(128u, 128u) == 192u);
+            ok = ok && (smart_fill_union_alpha_u8(64u, 192u) == 208u);
+
+            // 15b. Multi-pocket analysis merge prioritizes border-leaking pocket & deduplicates near pins
+            {
+                SmartFillAnalysisResult parts[2]{};
+                parts[0].filled_pixels = 4000ULL;
+                parts[0].border_leaked = false;
+                SmartFillLeakPin p0{}; p0.x = 50; p0.y = 50; p0.width_px = 6;
+                parts[0].leak_pins.push_back(p0);
+
+                parts[1].filled_pixels = 50000ULL;
+                parts[1].border_leaked = true;
+                SmartFillLeakPin p1{}; p1.x = 228; p1.y = 125; p1.width_px = 10;
+                SmartFillLeakPin p1_dup{}; p1_dup.x = 229; p1_dup.y = 126; p1_dup.width_px = 10;
+                parts[1].leak_pins.push_back(p1);
+                parts[1].leak_pins.push_back(p1_dup);
+
+                const SmartFillAnalysisResult merged = merge_smart_fill_analysis_results(parts);
+                ok = ok && (merged.filled_pixels == 54000ULL) && merged.border_leaked;
+                ok = ok && (merged.leak_pins.size() == 2u);
+                ok = ok && (merged.leak_pins[0].pocket_idx == 1u) && (merged.leak_pins[0].x == 228);
+                ok = ok && (merged.leak_pins[1].pocket_idx == 0u) && (merged.leak_pins[1].x == 50);
+            }
+
+            // 15c. End-to-end 2-pocket synthetic drag-to-fill: Chamber A (closed) + Chamber B (10px leak)
+            {
+                constexpr int32_t W = 256, H = 256;
+                ImageRgba8 img;
+                img.width  = W;
+                img.height = H;
+                img.pixels.assign(static_cast<size_t>(W) * static_cast<size_t>(H), Rgba8{ 0, 0, 0, 0 });
+                auto draw_rect_wall = [&](int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t gap_y0, int32_t gap_y1) {
+                    const Rgba8 blk{ 0, 0, 0, 255 };
+                    for (int32_t y = y0; y <= y1; ++y) {
+                        for (int32_t x = x0; x <= x1; ++x) {
+                            const bool on_left   = (x < x0 + 3);
+                            const bool on_right  = (x > x1 - 3);
+                            const bool on_top    = (y < y0 + 3);
+                            const bool on_bottom = (y > y1 - 3);
+                            if (!on_left && !on_right && !on_top && !on_bottom) continue;
+                            if (on_right && gap_y0 < gap_y1 && y >= gap_y0 && y < gap_y1) continue;
+                            img.pixels[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)] = blk;
+                        }
+                    }
+                };
+                // Chamber A: closed box x=[20..90], y=[50..200] (interior ~65x145 = ~9425 px)
+                draw_rect_wall(20, 50, 90, 200, 0, 0);
+                // Chamber B: open box x=[130..230], y=[50..200] with 10px gap on right wall y=[120..130]
+                draw_rect_wall(130, 50, 230, 200, 120, 130);
+
+                auto snap = std::make_unique<CachedSnapshotTileSource>();
+                snap->reset(W, H, false);
+                snap->put_input_tile(0, 0, img);
+
+                SmartFillOptions opts{};
+                opts.mode      = SmartFillMode::SameTransparent;
+                opts.fillColor = Rgb8{ 255, 255, 255 };
+                opts.opacity   = 1.0;
+
+                struct NullSink final : SmartTileSink {
+                    bool wantsComposite() const noexcept override { return false; }
+                    sf::Result<void> writeTile(int32_t, int32_t, const ImageRgba8&,
+                                               std::span<const double>, std::span<const double>,
+                                               std::span<const double>) override { return {}; }
+                };
+
+                SmartFillTrace tr0{}; tr0.deferBfs = true;
+                SmartFillTrace tr1{}; tr1.deferBfs = true;
+                NullSink ns0, ns1;
+                const auto r0 = runSmartFillTiled(*snap, ns0, 55, 125, opts, nullptr, &tr0, nullptr);
+                const auto r1 = runSmartFillTiled(*snap, ns1, 180, 125, opts, nullptr, &tr1, nullptr);
+                ok = ok && r0.ok() && r1.ok() && tr0.hasDeferred && tr1.hasDeferred;
+
+                CspSmartFillBridge br;
+                br.init(nullptr);
+                TurboConfigExt ext{};
+                ext.exp_smart_fill_retro_unfill = 1;
+                ext.smart_fill_gap_suggestions  = 1;
+
+                br.test_begin_pending_session(PWRect{ 0, 0, W, H }, opts, SmartFillMode::Below, std::move(snap), 120);
+                br.test_append_pending_pocket(55, 125, std::move(tr0));
+                br.test_append_pending_pocket(180, 125, std::move(tr1));
+
+                ok = ok && br.test_activate_pending_sync(ext);
+                ok = ok && (br.test_active_pocket_count() == 2u);
+                ok = ok && br.test_active_border_leaked();
+                const uint64_t pk0_before = br.test_active_pocket_filled(0u);
+                const uint64_t pk1_before = br.test_active_pocket_filled(1u);
+                ok = ok && (pk0_before > 8000ULL && pk0_before < 12000ULL);
+                ok = ok && (pk1_before > 30000ULL);
+
+                const auto* pins = br.test_active_leak_pins();
+                size_t gap_pin_idx = SIZE_MAX;
+                if (pins) {
+                    for (size_t i = 0; i < pins->size(); ++i) {
+                        if ((*pins)[i].pocket_idx == 1u &&
+                            (*pins)[i].x >= 220 && (*pins)[i].x <= 236 &&
+                            (*pins)[i].y >= 112 && (*pins)[i].y <= 138) {
+                            gap_pin_idx = i;
+                            break;
+                        }
+                    }
+                }
+                ok = ok && (gap_pin_idx != SIZE_MAX);
+
+                if (gap_pin_idx != SIZE_MAX) {
+                    uint64_t merged_px = 0ULL;
+                    ok = ok && br.test_apply_dam_on_leak_pin_offline(gap_pin_idx, ext, merged_px);
+                    const uint64_t pk0_after = br.test_active_pocket_filled(0u);
+                    const uint64_t pk1_after = br.test_active_pocket_filled(1u);
+                    // Chamber B leak pulled back cleanly, Chamber A stays 100% filled, merged mask has BOTH!
+                    ok = ok && !br.test_active_border_leaked();
+                    ok = ok && (pk0_after == pk0_before);
+                    ok = ok && (pk1_after > 12000ULL && pk1_after < 18000ULL);
+                    ok = ok && (merged_px >= pk0_after + pk1_after);
+
+                    // Undo dam restores both pockets cleanly
+                    uint64_t undo_px = 0ULL;
+                    ok = ok && br.test_undo_op_offline(ext, undo_px);
+                    ok = ok && br.test_active_border_leaked();
+                    ok = ok && (br.test_active_pocket_filled(0u) == pk0_before);
+                    ok = ok && (br.test_active_pocket_filled(1u) == pk1_before);
+                }
+
+                // 15d. Mid-drag stock fallback safety guard rejects incompatible partial sessions cleanly
+                auto snap2 = std::make_unique<CachedSnapshotTileSource>();
+                snap2->reset(W, H, false);
+                br.test_begin_pending_session(PWRect{ 0, 0, W, H }, opts, SmartFillMode::Below, std::move(snap2), 120);
+                br.test_append_pending_pocket(55, 125, SmartFillTrace{});
+                br.test_append_pending_pocket(180, 125, SmartFillTrace{}, /*mark_incompatible=*/true);
+                ok = ok && !br.test_activate_pending_sync(ext);
+                ok = ok && !br.has_pending_session();
+            }
+
+            if (!ok) {
+                std::printf("  [FAIL] 15 Multi-pocket drag-to-fill gap suggestions & retro-unfill test failed!\n");
+                ++fails;
+            }
+        }
     }
 
     if (fails == 0) {

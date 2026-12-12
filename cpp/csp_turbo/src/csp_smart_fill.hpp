@@ -301,6 +301,15 @@ inline bool smart_fill_drag_seed_matches_latched(
     return true;
 }
 
+// Exact Porter-Duff alpha union for merging multi-pocket drag-to-fill masks:
+// identical to sequentially painting pocket 1 then pocket 2 with the same fill color.
+inline uint8_t smart_fill_union_alpha_u8(uint8_t a1, uint8_t a2) noexcept {
+    if (a1 == 0u) return a2;
+    if (a2 == 0u) return a1;
+    if (a1 == 255u || a2 == 255u) return 255u;
+    return static_cast<uint8_t>(a1 + ((static_cast<uint32_t>(255u - a1) * static_cast<uint32_t>(a2) + 127u) / 255u));
+}
+
 struct SmartFillHostCallbacks {
     void (*show_hud_fn)(const wchar_t* msg, uint64_t duration_ms) = nullptr;
     void (*invalidate_canvas_fn)() = nullptr;
@@ -453,7 +462,10 @@ public:
         if (!self || !out_sp || !out_dirty_rect || !ready()) {
             batch_mixed_behind_ = true;
             ++batch_exec_count_;
-            if (pending_) ++pending_->execute_count;
+            if (pending_) {
+                pending_->incompatible_multi = true;
+                ++pending_->execute_count;
+            }
             return false;
         }
         const bool ok = try_execute_seh(self, out_sp, seed_packed, out_dirty_rect, cfg, ext, stats, track);
@@ -462,7 +474,10 @@ public:
             last_exec_drag_skip_  = false;
             batch_mixed_behind_   = true;
             ++batch_exec_count_;
-            if (pending_) ++pending_->execute_count;
+            if (pending_) {
+                pending_->incompatible_multi = true;
+                ++pending_->execute_count;
+            }
             if (track) {
                 stats.smart_fill_fallbacks.fetch_add(1, std::memory_order_relaxed);
             }
@@ -524,7 +539,159 @@ public:
             session_active_.store(true, std::memory_order_release);
         }
         pending_ = std::make_unique<LiveSession>();
+        pending_->pockets.push_back(SmartFillDragPocket{});
         pending_->execute_count = 1u;
+    }
+
+    // Headless test helpers for multi-pocket drag-to-fill gap suggestions & retro-unfill
+    void test_begin_pending_session(
+        PWRect bounds,
+        sf::fill::smart::SmartFillOptions opts,
+        sf::fill::smart::SmartFillMode out_mode,
+        std::unique_ptr<CachedSnapshotTileSource> snap,
+        int32_t max_gap_px = 120
+    ) {
+        if (pending_) {
+            release_session_handles(*pending_);
+            pending_.reset();
+        }
+        auto s = std::make_unique<LiveSession>();
+        s->bounds     = bounds;
+        s->canvas_w   = bounds.right - bounds.left;
+        s->canvas_h   = bounds.bottom - bounds.top;
+        s->opts       = opts;
+        s->out_mode   = out_mode;
+        s->max_gap_px = max_gap_px;
+        s->snapshot   = std::move(snap);
+        pending_      = std::move(s);
+    }
+
+    void test_append_pending_pocket(
+        int32_t sx, int32_t sy, sf::fill::smart::SmartFillTrace tr, bool mark_incompatible = false
+    ) {
+        if (!pending_) return;
+        ++pending_->execute_count;
+        if (mark_incompatible) {
+            pending_->incompatible_multi = true;
+            return;
+        }
+        if (pending_->pockets.empty()) {
+            pending_->seed_x = sx;
+            pending_->seed_y = sy;
+        }
+        const uint64_t tpx = (tr.width > 0 && tr.height > 0)
+            ? static_cast<uint64_t>(tr.width) * static_cast<uint64_t>(tr.height)
+            : 0ULL;
+        pending_->total_trace_pixels += tpx;
+        pending_->pockets.push_back(SmartFillDragPocket{ sx, sy, std::move(tr), 0ULL, false });
+    }
+
+    bool test_activate_pending_sync(const TurboConfigExt& ext) {
+        if (!pending_ || pending_->incompatible_multi || pending_->pockets.empty() ||
+            pending_->execute_count != pending_->pockets.size()) {
+            if (pending_) {
+                release_session_handles(*pending_);
+                pending_.reset();
+            }
+            return false;
+        }
+        const bool allow_sugg = (ext.smart_fill_gap_suggestions != 0u);
+        gap_suggestions_enabled_.store(allow_sugg, std::memory_order_release);
+        cancel_async_analysis();
+        if (active_) {
+            release_session_handles(*active_);
+            active_.reset();
+        }
+        active_ = std::move(pending_);
+        test_skip_undo_check_ = true;
+        session_active_.store(true, std::memory_order_release);
+        SmartFillAnalysisResult merged = analyze_pockets_batch(
+            active_->pockets, active_->bounds.left, active_->bounds.top,
+            active_->ops, active_->opts.gap, active_->max_gap_px, allow_sugg
+        );
+        active_->filled_pixels      = merged.filled_pixels;
+        active_->last_border_leaked = merged.border_leaked;
+        if (allow_sugg) {
+            active_->leak_pins  = std::move(merged.leak_pins);
+            active_->pinch_pins = std::move(merged.pinch_pins);
+        } else {
+            active_->leak_pins.clear();
+            active_->pinch_pins.clear();
+        }
+        return true;
+    }
+
+    bool test_refill_active_offline(const TurboConfigExt& ext, uint64_t& out_merged_nonzero_px) {
+        out_merged_nonzero_px = 0ULL;
+        if (!active_ || !active_->snapshot || active_->pockets.empty()) return false;
+        const bool allow_sugg = (ext.smart_fill_gap_suggestions != 0u);
+        gap_suggestions_enabled_.store(allow_sugg, std::memory_order_release);
+        CspTileSink merged_sink(active_->out_mode, active_->binarize_aa);
+        std::vector<SmartFillDragPocket> next_pockets;
+        SmartFillAnalysisResult analysis{};
+        if (!run_multi_pocket_refill_on_snapshot(allow_sugg, merged_sink, next_pockets, analysis)) {
+            return false;
+        }
+        for (const auto& t : merged_sink.tiles) {
+            if (t.all_opaque) {
+                out_merged_nonzero_px += static_cast<uint64_t>(t.w) * static_cast<uint64_t>(t.h);
+            } else {
+                for (uint8_t a : t.alpha) {
+                    if (a != 0u) ++out_merged_nonzero_px;
+                }
+            }
+        }
+        active_->pockets            = std::move(next_pockets);
+        active_->filled_pixels      = analysis.filled_pixels;
+        active_->last_border_leaked = analysis.border_leaked;
+        if (allow_sugg) {
+            active_->leak_pins  = std::move(analysis.leak_pins);
+            active_->pinch_pins = std::move(analysis.pinch_pins);
+        } else {
+            active_->leak_pins.clear();
+            active_->pinch_pins.clear();
+        }
+        return true;
+    }
+
+    bool test_apply_dam_on_leak_pin_offline(size_t pin_idx, const TurboConfigExt& ext, uint64_t& out_merged_nonzero_px) {
+        if (!active_ || pin_idx >= active_->leak_pins.size()) return false;
+        push_session_history();
+        const SmartFillLeakPin pin = active_->leak_pins[pin_idx];
+        SmartFillVirtualOp op{};
+        op.kind  = SmartFillOpKind::Dam;
+        op.ax    = pin.ax; op.ay = pin.ay;
+        op.bx    = pin.bx; op.by = pin.by;
+        op.pin_x = pin.center_x();
+        op.pin_y = pin.center_y();
+        op.dir_x = pin.dir_x; op.dir_y = pin.dir_y;
+        op.cells = pin.dam_cells;
+        active_->ops.push_back(std::move(op));
+        return test_refill_active_offline(ext, out_merged_nonzero_px);
+    }
+
+    bool test_undo_op_offline(const TurboConfigExt& ext, uint64_t& out_merged_nonzero_px) {
+        if (!active_ || active_->hist.empty()) return false;
+        const SmartFillHistSnap snap = std::move(active_->hist.back());
+        active_->hist.pop_back();
+        restore_session_history(snap);
+        return test_refill_active_offline(ext, out_merged_nonzero_px);
+    }
+
+    size_t test_active_pocket_count() const noexcept {
+        return active_ ? active_->pockets.size() : 0u;
+    }
+
+    uint64_t test_active_pocket_filled(size_t idx) const noexcept {
+        return (active_ && idx < active_->pockets.size()) ? active_->pockets[idx].filled_pixels : 0ULL;
+    }
+
+    bool test_active_border_leaked() const noexcept {
+        return active_ && active_->last_border_leaked;
+    }
+
+    const std::vector<SmartFillLeakPin>* test_active_leak_pins() const noexcept {
+        return active_ ? &active_->leak_pins : nullptr;
     }
 
     // Headless test helper: verifies per-commit Behind batching across drag-to-fill phases 1->2->3
@@ -580,7 +747,7 @@ public:
             return;
         }
         const int32_t phase = params ? params->commit_phase : 0;
-        if (phase == 1 && has_active_session()) {
+        if ((phase == 1 || phase == 2) && has_active_session()) {
             // Clear only the previous active session so `pending_` just created by PWFloodFill::Execute
             // for this new stroke survives (fixes Wintab stylus follow-up fills losing gap suggestions!).
             clear_active_session_only(true);
@@ -637,7 +804,9 @@ public:
             }
             return;
         }
-        if (phase == 3 && fill_tool && params && pending_ && pending_->execute_count == 1u) {
+        if (phase == 3 && fill_tool && params && pending_ &&
+            !pending_->incompatible_multi && !pending_->pockets.empty() &&
+            pending_->execute_count == pending_->pockets.size()) {
             pending_->quick_unfill_slot = committed_unfill_slot;
             if (committed_unfill_slot == kSmartFillColorSlotTransparent) {
                 pending_->use_behind = false;
@@ -881,9 +1050,7 @@ public:
                 if (!active_->hist.empty()) {
                     const SmartFillHistSnap snap = std::move(active_->hist.back());
                     active_->hist.pop_back();
-                    active_->ops    = snap.ops;
-                    active_->seed_x = snap.seed_x;
-                    active_->seed_y = snap.seed_y;
+                    restore_session_history(snap);
                     if (apply_session_refill(cfg, ext)) {
                         show_hud(L"Smart Fill: Undid last dam / opening adjustment", 1400ULL);
                         if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::TempLoopOff);
@@ -1194,7 +1361,18 @@ private:
         std::vector<uint8_t> alpha;
     };
 
+    struct SmartFillDragPocket {
+        int32_t                         seed_x = 0;
+        int32_t                         seed_y = 0;
+        sf::fill::smart::SmartFillTrace trace{};
+        uint64_t                        filled_pixels = 0ULL;
+        bool                            border_leaked = false;
+    };
+
     struct LiveSession {
+        static constexpr size_t   kMaxDragPockets     = 64u;
+        static constexpr uint64_t kMaxDragTracePixels = 33554432ULL; // 32M px across pocket traces
+
         // Fill geometry & options
         PWRect  bounds{};
         int32_t canvas_w = 0;
@@ -1215,11 +1393,15 @@ private:
         int32_t                            quick_unfill_slot = kSmartFillColorSlotNone;
         uint64_t                           session_gen = 0ULL;
 
-        // Cached snapshot tiles for <5ms offline re-runs
+        // Cached snapshot tiles for <5ms offline re-runs (pre-stroke union across all drag pockets)
         std::unique_ptr<CachedSnapshotTileSource> snapshot;
 
-        // Current trace & detected pins
-        sf::fill::smart::SmartFillTrace trace{};
+        // Per-pocket seeds & traces (1 pocket for single-click fill, >=1 pockets for drag-to-fill)
+        std::vector<SmartFillDragPocket> pockets;
+        uint64_t                         total_trace_pixels = 0ULL;
+        bool                             incompatible_multi = false;
+
+        // Current detected pins & interactive edits
         std::vector<SmartFillLeakPin>    leak_pins;
         std::vector<SmartFillPinchPin>   pinch_pins;
         std::vector<SmartFillVirtualOp>  ops;
@@ -1240,17 +1422,96 @@ private:
     struct AsyncAnalysisJob {
         CspSmartFillBridge*              owner = nullptr;
         uint64_t                         gen = 0ULL;
-        sf::fill::smart::SmartFillTrace trace{};
+        std::vector<SmartFillDragPocket> pockets;
         int32_t                          bounds_x = 0;
         int32_t                          bounds_y = 0;
         int32_t                          gap_hint = 0;
         int32_t                          max_gap_px = 120;
-        int32_t                          seed_x = INT32_MIN;
-        int32_t                          seed_y = INT32_MIN;
         bool                             detect_gaps = true;
         SmartFillAnalysisResult          result{};
         bool                             done = false;
     };
+
+    static bool is_point_reached_in_trace(
+        const sf::fill::smart::SmartFillTrace& tr,
+        int32_t bounds_x,
+        int32_t bounds_y,
+        int32_t cx,
+        int32_t cy
+    ) noexcept {
+        const int32_t lx = cx - (bounds_x + tr.originX);
+        const int32_t ly = cy - (bounds_y + tr.originY);
+        if (lx < 0 || ly < 0 || lx >= tr.width || ly >= tr.height) return false;
+        const size_t idx = static_cast<size_t>(ly) * static_cast<size_t>(tr.width) + static_cast<size_t>(lx);
+        return idx < tr.bfsDist.size() && tr.bfsDist[idx] != sf::fill::smart::SmartFillTrace::kUnreached;
+    }
+
+    static SmartFillAnalysisResult analyze_pockets_batch(
+        std::vector<SmartFillDragPocket>& pockets,
+        int32_t bounds_x,
+        int32_t bounds_y,
+        const std::vector<SmartFillVirtualOp>& active_ops,
+        int32_t gap_hint,
+        int32_t max_gap_px,
+        bool detect_gaps
+    ) {
+        std::vector<SmartFillAnalysisResult> parts(pockets.size());
+        for (size_t i = 0; i < pockets.size(); ++i) {
+            auto& pk = pockets[i];
+            if (pk.trace.width <= 0 || pk.trace.height <= 0) {
+                pk.filled_pixels = 0ULL;
+                pk.border_leaked = false;
+                continue;
+            }
+            const std::vector<int8_t> lab0_snap = pk.trace.deferredLab0;
+            if (pk.trace.hasDeferred) {
+                sf::fill::smart::finishDeferredTrace(pk.trace);
+            }
+            if (detect_gaps) {
+                parts[i] = analyze_smart_fill_bottlenecks(
+                    pk.trace, bounds_x, bounds_y, active_ops, true, 0, 64,
+                    gap_hint, pk.seed_x, pk.seed_y,
+                    lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+                    max_gap_px
+                );
+            } else {
+                compute_trace_fill_summary(pk.trace, parts[i].filled_pixels, parts[i].border_leaked);
+            }
+            pk.filled_pixels = parts[i].filled_pixels;
+            pk.border_leaked = parts[i].border_leaked;
+        }
+        return merge_smart_fill_analysis_results(parts);
+    }
+
+    void push_session_history() {
+        if (!active_) return;
+        SmartFillHistSnap snap{};
+        snap.ops    = active_->ops;
+        snap.seed_x = active_->seed_x;
+        snap.seed_y = active_->seed_y;
+        snap.pocket_seeds.reserve(active_->pockets.size());
+        for (const auto& pk : active_->pockets) {
+            snap.pocket_seeds.push_back(SmartFillPixelCoord{ pk.seed_x, pk.seed_y });
+        }
+        active_->hist.push_back(std::move(snap));
+        if (active_->hist.size() > 32u) active_->hist.erase(active_->hist.begin());
+    }
+
+    void restore_session_history(const SmartFillHistSnap& snap) {
+        if (!active_) return;
+        active_->ops    = snap.ops;
+        active_->seed_x = snap.seed_x;
+        active_->seed_y = snap.seed_y;
+        const size_t n = std::min(snap.pocket_seeds.size(), active_->pockets.size());
+        for (size_t i = 0; i < n; ++i) {
+            active_->pockets[i].seed_x = snap.pocket_seeds[i].x;
+            active_->pockets[i].seed_y = snap.pocket_seeds[i].y;
+        }
+        if (!active_->pockets.empty()) {
+            active_->seed_x = active_->pockets[0].seed_x;
+            active_->seed_y = active_->pockets[0].seed_y;
+        }
+    }
 
     static void compute_trace_fill_summary(
         const sf::fill::smart::SmartFillTrace& tr,
@@ -1345,9 +1606,10 @@ private:
             if (const char* bp = paths::smart_fill_bench_u8(); bp && bp[0]) {
                 FILE* f = nullptr;
                 if (fopen_s(&f, bp, "a") == 0 && f) {
-                    std::fprintf(f, "t=%llu [SMART-GAP] seed=(%d,%d) pins=%zu pinch=%zu thresh=%u phase=%u border=%d sealed=%d specks=%u max_gap=%d w=[",
+                    std::fprintf(f, "t=%llu [SMART-GAP] seed=(%d,%d) pockets=%zu pins=%zu pinch=%zu thresh=%u phase=%u border=%d sealed=%d specks=%u max_gap=%d w=[",
                         static_cast<unsigned long long>(GetTickCount64()),
                         active_->seed_x, active_->seed_y,
+                        done_job->pockets.size(),
                         res_a.leak_pins.size(), res_a.pinch_pins.size(),
                         static_cast<unsigned>(res_a.chosen_thresh), static_cast<unsigned>(res_a.phase_used),
                         res_a.border_leaked ? 1 : 0, res_a.border_sealed ? 1 : 0,
@@ -1363,7 +1625,7 @@ private:
                 }
             }
         }
-        active_->trace              = std::move(done_job->trace);
+        active_->pockets            = std::move(done_job->pockets);
         active_->filled_pixels      = done_job->result.filled_pixels;
         active_->last_border_leaked = done_job->result.border_leaked;
         if (allow_sugg) {
@@ -1474,6 +1736,7 @@ private:
         int32_t  last_probe_rbpp() const noexcept { return last_rbpp_; }
         int32_t  last_probe_abpp() const noexcept { return last_abpp_; }
         uint32_t rendered_tiles_count() const noexcept { return rendered_tiles_; }
+        void     set_recorder(CachedSnapshotTileSource* recorder) noexcept { recorder_ = recorder; }
 
         sf::Result<sf::fill::smart::ImageRgba8> readInputTile(
             std::int32_t tx, std::int32_t ty, std::int32_t tileW, std::int32_t tileH
@@ -1959,6 +2222,58 @@ private:
             max_x = max_y = -0x7FFFFFFF;
         }
 
+        // Union another pocket's staged tiles into this sink (exact Porter-Duff alpha union
+        // on overlapping tiles so multi-pocket drag-to-fill commits into one seamless mask).
+        void merge_from(const CspTileSink& other) {
+            if (other.tiles.empty() || other.min_x >= other.max_x || other.min_y >= other.max_y) return;
+            if (tiles.empty()) {
+                tiles = other.tiles;
+                min_x = other.min_x; min_y = other.min_y;
+                max_x = other.max_x; max_y = other.max_y;
+                return;
+            }
+            if (other.min_x < min_x) min_x = other.min_x;
+            if (other.min_y < min_y) min_y = other.min_y;
+            if (other.max_x > max_x) max_x = other.max_x;
+            if (other.max_y > max_y) max_y = other.max_y;
+
+            std::unordered_map<uint64_t, size_t> index_by_key;
+            index_by_key.reserve(tiles.size() * 2u);
+            auto tile_key = [](int32_t tx, int32_t ty) noexcept -> uint64_t {
+                return (static_cast<uint64_t>(static_cast<uint32_t>(ty)) << 32) |
+                       static_cast<uint64_t>(static_cast<uint32_t>(tx));
+            };
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                index_by_key[tile_key(tiles[i].tx, tiles[i].ty)] = i;
+            }
+            for (const auto& src : other.tiles) {
+                auto it = index_by_key.find(tile_key(src.tx, src.ty));
+                if (it == index_by_key.end()) {
+                    index_by_key[tile_key(src.tx, src.ty)] = tiles.size();
+                    tiles.push_back(src);
+                    continue;
+                }
+                auto& dst = tiles[it->second];
+                if (dst.all_opaque) continue;
+                if (src.all_opaque) {
+                    dst.all_opaque = true;
+                    dst.alpha.clear();
+                    continue;
+                }
+                const size_t n = std::min(dst.alpha.size(), src.alpha.size());
+                bool all_ff = (n == static_cast<size_t>(dst.w) * static_cast<size_t>(dst.h)) && (n > 0u);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint8_t a = smart_fill_union_alpha_u8(dst.alpha[i], src.alpha[i]);
+                    dst.alpha[i] = a;
+                    if (a != 255u) all_ff = false;
+                }
+                if (all_ff) {
+                    dst.all_opaque = true;
+                    dst.alpha.clear();
+                }
+            }
+        }
+
     private:
         sf::fill::smart::SmartFillMode mode_;
         bool binarize_aa_ = false;
@@ -2121,17 +2436,19 @@ private:
         sp_addref(active_->canvas_model);
         session_active_.store(true, std::memory_order_release);
 
-        if (active_->trace.hasDeferred) {
+        bool any_deferred = false;
+        for (const auto& pk : active_->pockets) {
+            if (pk.trace.hasDeferred) { any_deferred = true; break; }
+        }
+        if (any_deferred) {
             auto job = std::make_unique<AsyncAnalysisJob>();
             job->owner       = this;
             job->gen         = active_->session_gen;
-            job->trace       = std::move(active_->trace);
+            job->pockets     = std::move(active_->pockets);
             job->bounds_x    = active_->bounds.left;
             job->bounds_y    = active_->bounds.top;
             job->gap_hint    = active_->opts.gap;
             job->max_gap_px  = active_->max_gap_px;
-            job->seed_x      = active_->seed_x;
-            job->seed_y      = active_->seed_y;
             job->detect_gaps = allow_sugg;
             {
                 std::lock_guard<std::mutex> lk(async_mtx_);
@@ -2148,19 +2465,12 @@ private:
                     }
                     bool ran_gap_detect = false;
                     if (j) {
-                        const std::vector<int8_t> lab0_snap = j->trace.deferredLab0;
-                        sf::fill::smart::finishDeferredTrace(j->trace);
-                        if (j->detect_gaps && b->gap_suggestions_enabled_.load(std::memory_order_acquire)) {
-                            ran_gap_detect = true;
-                            j->result = analyze_smart_fill_bottlenecks(
-                                j->trace, j->bounds_x, j->bounds_y, {}, true, 0, 64,
-                                j->gap_hint, j->seed_x, j->seed_y,
-                                lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
-                                j->max_gap_px);
-                        } else {
-                            j->result = SmartFillAnalysisResult{};
-                            compute_trace_fill_summary(j->trace, j->result.filled_pixels, j->result.border_leaked);
-                        }
+                        const bool do_gaps = j->detect_gaps && b->gap_suggestions_enabled_.load(std::memory_order_acquire);
+                        ran_gap_detect = do_gaps;
+                        j->result = analyze_pockets_batch(
+                            j->pockets, j->bounds_x, j->bounds_y, {},
+                            j->gap_hint, j->max_gap_px, do_gaps
+                        );
                         {
                             std::lock_guard<std::mutex> lk(b->async_mtx_);
                             j->done = true;
@@ -2176,21 +2486,14 @@ private:
                 SubmitThreadpoolWork(async_work_);
             } else {
                 // Synchronous fallback if threadpool work creation ever fails
-                const std::vector<int8_t> lab0_snap = async_job_->trace.deferredLab0;
-                sf::fill::smart::finishDeferredTrace(async_job_->trace);
-                if (async_job_->detect_gaps && gap_suggestions_enabled_.load(std::memory_order_acquire)) {
-                    async_job_->result = analyze_smart_fill_bottlenecks(
-                        async_job_->trace, async_job_->bounds_x, async_job_->bounds_y, {}, true, 0, 64,
-                        async_job_->gap_hint, async_job_->seed_x, async_job_->seed_y,
-                        lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
-                        async_job_->max_gap_px);
-                } else {
-                    async_job_->result = SmartFillAnalysisResult{};
-                    compute_trace_fill_summary(async_job_->trace, async_job_->result.filled_pixels, async_job_->result.border_leaked);
-                }
+                const bool do_gaps = async_job_->detect_gaps && gap_suggestions_enabled_.load(std::memory_order_acquire);
+                async_job_->result = analyze_pockets_batch(
+                    async_job_->pockets, async_job_->bounds_x, async_job_->bounds_y, {},
+                    async_job_->gap_hint, async_job_->max_gap_px, do_gaps
+                );
                 async_job_->done = true;
                 async_pending_.store(false, std::memory_order_release);
-                active_->trace              = std::move(async_job_->trace);
+                active_->pockets            = std::move(async_job_->pockets);
                 active_->leak_pins          = std::move(async_job_->result.leak_pins);
                 active_->pinch_pins         = std::move(async_job_->result.pinch_pins);
                 active_->filled_pixels      = async_job_->result.filled_pixels;
@@ -2220,12 +2523,17 @@ private:
             return;
         }
 
-        active_->hist.push_back(SmartFillHistSnap{ active_->ops, active_->seed_x, active_->seed_y });
-        if (active_->hist.size() > 32u) active_->hist.erase(active_->hist.begin());
+        push_session_history();
 
         if (mode == SmartFillPinHitKind::LeakPin) {
-            const uint64_t prev_filled     = active_->filled_pixels;
-            const bool     was_border_leak = active_->last_border_leaked;
+            std::vector<uint64_t> prev_pk_filled;
+            std::vector<bool>     prev_pk_border;
+            prev_pk_filled.reserve(active_->pockets.size());
+            prev_pk_border.reserve(active_->pockets.size());
+            for (const auto& pk : active_->pockets) {
+                prev_pk_filled.push_back(pk.filled_pixels);
+                prev_pk_border.push_back(pk.border_leaked);
+            }
             struct PlacedDam {
                 SmartFillLeakPin pin;
                 size_t           op_idx = 0u;
@@ -2263,20 +2571,30 @@ private:
                 if (upgraded_any) {
                     apply_session_refill(cfg, ext);
                 }
-                // If click landed inside the gap throat so the dam sealed the room AWAY from seed_x/y
-                // (leaving the huge border-leaking exterior filled), flip seed into the detached chamber!
-                if (was_border_leak && (active_->last_border_leaked || active_->filled_pixels * 2ULL > prev_filled)) {
-                    for (const auto& pd : placed) {
-                        if (!pd.pin.has_room_seed) continue;
-                        uint64_t room_filled = 0ULL;
-                        if (preview_filled_count(active_->ops, pd.pin.room_seed_x, pd.pin.room_seed_y, room_filled) &&
-                            room_filled > 0ULL && room_filled * 2ULL < active_->filled_pixels) {
+                // If click landed inside the gap throat so the dam sealed the room AWAY from that
+                // pocket's seed (leaving the huge border-leaking exterior filled), flip ONLY that pocket's seed!
+                bool flipped_any = false;
+                for (const auto& pd : placed) {
+                    if (!pd.pin.has_room_seed) continue;
+                    const size_t pidx = (pd.pin.pocket_idx < active_->pockets.size()) ? pd.pin.pocket_idx : 0u;
+                    if (pidx >= prev_pk_border.size() || pidx >= active_->pockets.size()) continue;
+                    if (!prev_pk_border[pidx]) continue;
+                    const auto& pk = active_->pockets[pidx];
+                    if (!(pk.border_leaked || pk.filled_pixels * 2ULL > prev_pk_filled[pidx])) continue;
+                    uint64_t room_filled = 0ULL;
+                    if (preview_filled_count(active_->ops, pd.pin.room_seed_x, pd.pin.room_seed_y, room_filled) &&
+                        room_filled > 0ULL && room_filled * 2ULL < pk.filled_pixels) {
+                        active_->pockets[pidx].seed_x = pd.pin.room_seed_x;
+                        active_->pockets[pidx].seed_y = pd.pin.room_seed_y;
+                        if (pidx == 0u) {
                             active_->seed_x = pd.pin.room_seed_x;
                             active_->seed_y = pd.pin.room_seed_y;
-                            apply_session_refill(cfg, ext);
-                            break;
                         }
+                        flipped_any = true;
                     }
+                }
+                if (flipped_any) {
+                    apply_session_refill(cfg, ext);
                 }
                 wchar_t msg[144]{};
                 if (active_->leak_pins.empty()) {
@@ -2346,13 +2664,13 @@ private:
 
     void handle_pin_click(const SmartFillPinHit& hit, const TurboConfig& cfg, const TurboConfigExt& ext) {
         if (!active_) return;
-        active_->hist.push_back(SmartFillHistSnap{ active_->ops, active_->seed_x, active_->seed_y });
-        if (active_->hist.size() > 32u) active_->hist.erase(active_->hist.begin());
+        push_session_history();
 
         if (hit.kind == SmartFillPinHitKind::LeakPin && hit.index < active_->leak_pins.size()) {
-            const uint64_t prev_filled     = active_->filled_pixels;
-            const bool     was_border_leak = active_->last_border_leaked;
             const SmartFillLeakPin pin = active_->leak_pins[hit.index];
+            const size_t pidx = (pin.pocket_idx < active_->pockets.size()) ? pin.pocket_idx : 0u;
+            const uint64_t prev_pk_filled = (pidx < active_->pockets.size()) ? active_->pockets[pidx].filled_pixels : active_->filled_pixels;
+            const bool     was_pk_border  = (pidx < active_->pockets.size()) ? active_->pockets[pidx].border_leaked : active_->last_border_leaked;
             SmartFillVirtualOp op{};
             op.kind  = SmartFillOpKind::Dam;
             op.ax    = pin.ax; op.ay = pin.ay;
@@ -2376,15 +2694,22 @@ private:
                     active_->ops.back().cells = pin.disc_cells;
                     apply_session_refill(cfg, ext);
                 }
-                // Guard against throat-side seed inversion: if the dam separated the detached chamber
-                // from seed_x/y and left the huge border-leaking exterior filled, flip seed into room_seed!
-                if (was_border_leak && pin.has_room_seed &&
-                    (active_->last_border_leaked || active_->filled_pixels * 2ULL > prev_filled)) {
+                // Guard against throat-side seed inversion: flip ONLY the owning pocket's seed into room_seed!
+                const uint64_t cur_pk_filled = (pidx < active_->pockets.size()) ? active_->pockets[pidx].filled_pixels : active_->filled_pixels;
+                const bool     cur_pk_border = (pidx < active_->pockets.size()) ? active_->pockets[pidx].border_leaked : active_->last_border_leaked;
+                if (was_pk_border && pin.has_room_seed &&
+                    (cur_pk_border || cur_pk_filled * 2ULL > prev_pk_filled)) {
                     uint64_t room_filled = 0ULL;
                     if (preview_filled_count(active_->ops, pin.room_seed_x, pin.room_seed_y, room_filled) &&
-                        room_filled > 0ULL && room_filled * 2ULL < active_->filled_pixels) {
-                        active_->seed_x = pin.room_seed_x;
-                        active_->seed_y = pin.room_seed_y;
+                        room_filled > 0ULL && room_filled * 2ULL < cur_pk_filled) {
+                        if (pidx < active_->pockets.size()) {
+                            active_->pockets[pidx].seed_x = pin.room_seed_x;
+                            active_->pockets[pidx].seed_y = pin.room_seed_y;
+                        }
+                        if (pidx == 0u) {
+                            active_->seed_x = pin.room_seed_x;
+                            active_->seed_y = pin.room_seed_y;
+                        }
                         apply_session_refill(cfg, ext);
                     }
                 }
@@ -2456,12 +2781,12 @@ private:
             return;
         }
         const size_t op_cell_cnt = op.cells.size();
-        active_->hist.push_back(SmartFillHistSnap{ active_->ops, active_->seed_x, active_->seed_y });
+        push_session_history();
         active_->ops.push_back(std::move(op));
 
         // Dry-run check first so a no-op drag NEVER touches CSP Undo!
         uint64_t new_filled = 0ULL;
-        if (!preview_filled_count(active_->ops, active_->seed_x, active_->seed_y, new_filled)) {
+        if (!preview_session_filled_count(active_->ops, new_filled)) {
             active_->ops.pop_back();
             active_->hist.pop_back();
             invalidate_canvas();
@@ -2512,20 +2837,48 @@ private:
             invalidate_canvas();
             return;
         }
-        // Only flip if the clicked pixel is currently UNFILLED (on the far side of a dam)
-        const int32_t lx = click_x - (active_->bounds.left + active_->trace.originX);
-        const int32_t ly = click_y - (active_->bounds.top  + active_->trace.originY);
-        if (lx >= 0 && ly >= 0 && lx < active_->trace.width && ly < active_->trace.height) {
-            const size_t idx = static_cast<size_t>(ly) * active_->trace.width + lx;
-            if (idx < active_->trace.bfsDist.size() &&
-                active_->trace.bfsDist[idx] != sf::fill::smart::SmartFillTrace::kUnreached) {
+        // Only flip if the clicked pixel is currently UNFILLED across all pockets (on the far side of a dam)
+        for (const auto& pk : active_->pockets) {
+            if (is_point_reached_in_trace(pk.trace, active_->bounds.left, active_->bounds.top, click_x, click_y)) {
                 invalidate_canvas();
                 return;
             }
         }
-        active_->hist.push_back(SmartFillHistSnap{ active_->ops, active_->seed_x, active_->seed_y });
-        active_->seed_x = click_x;
-        active_->seed_y = click_y;
+        // Pick the pocket closest to the nearest dam so multi-pocket drag sessions keep other pockets intact
+        size_t flip_idx = 0u;
+        if (active_->pockets.size() > 1u) {
+            double best_dam_d2 = 1e30;
+            double dam_x = static_cast<double>(click_x);
+            double dam_y = static_cast<double>(click_y);
+            for (const auto& op : active_->ops) {
+                if (op.kind != SmartFillOpKind::Dam) continue;
+                const double dx = op.pin_x - static_cast<double>(click_x);
+                const double dy = op.pin_y - static_cast<double>(click_y);
+                if (dx * dx + dy * dy < best_dam_d2) {
+                    best_dam_d2 = dx * dx + dy * dy;
+                    dam_x = op.pin_x;
+                    dam_y = op.pin_y;
+                }
+            }
+            double best_pk_d2 = 1e30;
+            for (size_t i = 0; i < active_->pockets.size(); ++i) {
+                const double dx = static_cast<double>(active_->pockets[i].seed_x) - dam_x;
+                const double dy = static_cast<double>(active_->pockets[i].seed_y) - dam_y;
+                if (dx * dx + dy * dy < best_pk_d2) {
+                    best_pk_d2 = dx * dx + dy * dy;
+                    flip_idx = i;
+                }
+            }
+        }
+        push_session_history();
+        if (flip_idx < active_->pockets.size()) {
+            active_->pockets[flip_idx].seed_x = click_x;
+            active_->pockets[flip_idx].seed_y = click_y;
+        }
+        if (flip_idx == 0u) {
+            active_->seed_x = click_x;
+            active_->seed_y = click_y;
+        }
         if (apply_session_refill(cfg, ext)) {
             show_hud(L"Moved fill to this side \u2014 dam stays in place", 1600ULL);
             if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Refresh);
@@ -2558,8 +2911,112 @@ private:
         return true;
     }
 
+    bool preview_session_filled_count(
+        const std::vector<SmartFillVirtualOp>& ops,
+        uint64_t& out_count
+    ) const {
+        if (!active_ || !active_->snapshot || active_->pockets.empty()) return false;
+        active_->snapshot->overrides().rebuild_from_ops(ops, active_->bounds.left, active_->bounds.top);
+        sf::fill::smart::SmartFillOptions opts = active_->opts;
+        opts.knownInks = std::span<const sf::fill::smart::Rgb8>(active_->known_inks_buf, active_->known_inks_cnt);
+        std::vector<sf::fill::smart::SmartFillTrace> done_traces;
+        done_traces.reserve(active_->pockets.size());
+        uint64_t total = 0ULL;
+        for (const auto& pk : active_->pockets) {
+            bool already = false;
+            for (const auto& prev_tr : done_traces) {
+                if (is_point_reached_in_trace(prev_tr, active_->bounds.left, active_->bounds.top, pk.seed_x, pk.seed_y)) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already) continue;
+            CspTileSink sink(active_->out_mode);
+            sf::fill::smart::SmartFillTrace tr{};
+            const auto res = sf::fill::smart::runSmartFillTiled(
+                *active_->snapshot, sink,
+                pk.seed_x - active_->bounds.left, pk.seed_y - active_->bounds.top,
+                opts, nullptr, &tr, nullptr
+            );
+            if (!res.ok()) return false;
+            for (uint32_t d : tr.bfsDist) {
+                if (d != sf::fill::smart::SmartFillTrace::kUnreached) ++total;
+            }
+            done_traces.push_back(std::move(tr));
+        }
+        out_count = total;
+        return true;
+    }
+
+    bool run_multi_pocket_refill_on_snapshot(
+        bool allow_sugg,
+        CspTileSink& out_merged_sink,
+        std::vector<SmartFillDragPocket>& out_pockets,
+        SmartFillAnalysisResult& out_analysis
+    ) {
+        if (!active_ || !active_->snapshot || active_->pockets.empty()) return false;
+        active_->snapshot->overrides().rebuild_from_ops(active_->ops, active_->bounds.left, active_->bounds.top);
+        sf::fill::smart::SmartFillOptions opts = active_->opts;
+        opts.knownInks = std::span<const sf::fill::smart::Rgb8>(active_->known_inks_buf, active_->known_inks_cnt);
+
+        out_pockets.clear();
+        out_pockets.reserve(active_->pockets.size());
+        std::vector<SmartFillAnalysisResult> parts(active_->pockets.size());
+
+        for (size_t i = 0; i < active_->pockets.size(); ++i) {
+            const auto& src_pk = active_->pockets[i];
+            SmartFillDragPocket npk{};
+            npk.seed_x = src_pk.seed_x;
+            npk.seed_y = src_pk.seed_y;
+
+            bool covered_by_earlier = false;
+            for (size_t j = 0; j < out_pockets.size(); ++j) {
+                if (is_point_reached_in_trace(out_pockets[j].trace, active_->bounds.left, active_->bounds.top,
+                                              src_pk.seed_x, src_pk.seed_y)) {
+                    covered_by_earlier = true;
+                    break;
+                }
+            }
+            if (covered_by_earlier) {
+                out_pockets.push_back(std::move(npk));
+                continue;
+            }
+
+            CspTileSink p_sink(active_->out_mode, active_->binarize_aa);
+            sf::fill::smart::SmartFillTrace tr{};
+            tr.deferBfs = true;
+            const auto res = sf::fill::smart::runSmartFillTiled(
+                *active_->snapshot, p_sink,
+                src_pk.seed_x - active_->bounds.left, src_pk.seed_y - active_->bounds.top,
+                opts, nullptr, &tr, nullptr
+            );
+            if (!res.ok()) return false;
+            out_merged_sink.merge_from(p_sink);
+
+            const std::vector<int8_t> lab0_snap = tr.deferredLab0;
+            if (tr.hasDeferred) sf::fill::smart::finishDeferredTrace(tr);
+            if (allow_sugg) {
+                parts[i] = analyze_smart_fill_bottlenecks(
+                    tr, active_->bounds.left, active_->bounds.top, active_->ops, true, 0, 64,
+                    active_->opts.gap, src_pk.seed_x, src_pk.seed_y,
+                    lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
+                    active_->max_gap_px
+                );
+            } else {
+                compute_trace_fill_summary(tr, parts[i].filled_pixels, parts[i].border_leaked);
+            }
+            npk.trace         = std::move(tr);
+            npk.filled_pixels = parts[i].filled_pixels;
+            npk.border_leaked = parts[i].border_leaked;
+            out_pockets.push_back(std::move(npk));
+        }
+
+        out_analysis = merge_smart_fill_analysis_results(parts);
+        return true;
+    }
+
     bool apply_session_refill(const TurboConfig& /*cfg*/, const TurboConfigExt& ext) {
-        if (!active_ || !active_->snapshot || !retro_ready()) return false;
+        if (!active_ || !active_->snapshot || active_->pockets.empty() || !retro_ready()) return false;
         if (!undo_cursor_matches_session()) {
             commit_and_clear_session(true);
             return false;
@@ -2567,27 +3024,19 @@ private:
         const bool allow_sugg = (ext.smart_fill_gap_suggestions != 0u);
         gap_suggestions_enabled_.store(allow_sugg, std::memory_order_release);
 
-        // 1. Re-run Smart Fill v6 on cached snapshot + virtual dams/openings (< 5 ms)
-        active_->snapshot->overrides().rebuild_from_ops(active_->ops, active_->bounds.left, active_->bounds.top);
-        CspTileSink sink(active_->out_mode, active_->binarize_aa);
-        sf::fill::smart::SmartFillTrace tr{};
-        tr.deferBfs = true;
-        sf::fill::smart::SmartFillOptions opts = active_->opts;
-        opts.knownInks = std::span<const sf::fill::smart::Rgb8>(active_->known_inks_buf, active_->known_inks_cnt);
-        const auto res = sf::fill::smart::runSmartFillTiled(
-            *active_->snapshot, sink,
-            active_->seed_x - active_->bounds.left, active_->seed_y - active_->bounds.top,
-            opts, nullptr, &tr, nullptr
-        );
-        if (!res.ok()) return false;
-        const std::vector<int8_t> lab0_snap = tr.deferredLab0;
-        if (tr.hasDeferred) sf::fill::smart::finishDeferredTrace(tr);
+        // 1. Re-run Smart Fill v6 across all pockets on cached snapshot + virtual dams/openings
+        CspTileSink merged_sink(active_->out_mode, active_->binarize_aa);
+        std::vector<SmartFillDragPocket> next_pockets;
+        SmartFillAnalysisResult analysis{};
+        if (!run_multi_pocket_refill_on_snapshot(allow_sugg, merged_sink, next_pockets, analysis)) {
+            return false;
+        }
 
-        // 2. Build fresh native CSP 8-bit alpha PWOffscreen
+        // 2. Build fresh native CSP 8-bit alpha PWOffscreen from merged multi-pocket sink
         BoostSharedPtr new_mask{ nullptr, nullptr };
         PWRect new_dirty{ 0, 0, 0, 0 };
         if (!build_csp_alpha_offscreen(
-                sink, active_->bounds, active_->canvas_w, active_->canvas_h,
+                merged_sink, active_->bounds, active_->canvas_w, active_->canvas_h,
                 active_->sel_off_sp.ptr, active_->sel_ox, active_->sel_oy,
                 &new_mask, &new_dirty)) {
             return false;
@@ -2597,20 +3046,7 @@ private:
             return false;
         }
 
-        // 3. Re-analyze bottlenecks & pinches for the updated region (skipped when Gap Fill Suggestions is OFF)
-        SmartFillAnalysisResult analysis{};
-        if (allow_sugg) {
-            analysis = analyze_smart_fill_bottlenecks(
-                tr, active_->bounds.left, active_->bounds.top, active_->ops, true, 0, 64,
-                active_->opts.gap, active_->seed_x, active_->seed_y,
-                lab0_snap.empty() ? nullptr : lab0_snap.data(), lab0_snap.size(),
-                active_->max_gap_px
-            );
-        } else {
-            compute_trace_fill_summary(tr, analysis.filled_pixels, analysis.border_leaked);
-        }
-
-        // 4. Atomic native Undo(1) + CommitFill(phase=3) with RedoRecovery capture suppressed!
+        // 3. Atomic native Undo(1) + CommitFill(phase=3) with RedoRecovery capture suppressed!
         const uint64_t prev_filled = active_->filled_pixels;
         LARGE_INTEGER rt0{}, rt1{}, rfreq{};
         QueryPerformanceCounter(&rt0);
@@ -2624,8 +3060,9 @@ private:
                 const double swap_ms = (rfreq.QuadPart > 0)
                     ? static_cast<double>(rt1.QuadPart - rt0.QuadPart) * 1000.0 / static_cast<double>(rfreq.QuadPart)
                     : 0.0;
-                std::fprintf(f, "t=%llu [SMART-REFILL] ops=%zu filled=%llu->%llu dirty=%dx%d pins=%zu ok=%d swap_ms=%.2f\n",
+                std::fprintf(f, "t=%llu [SMART-REFILL] pockets=%zu ops=%zu filled=%llu->%llu dirty=%dx%d pins=%zu ok=%d swap_ms=%.2f\n",
                     static_cast<unsigned long long>(GetTickCount64()),
+                    next_pockets.size(),
                     active_->ops.size(),
                     static_cast<unsigned long long>(prev_filled),
                     static_cast<unsigned long long>(analysis.filled_pixels),
@@ -2639,7 +3076,7 @@ private:
         }
         if (!committed) return false;
 
-        active_->trace                 = std::move(tr);
+        active_->pockets               = std::move(next_pockets);
         if (allow_sugg) {
             active_->leak_pins  = std::move(analysis.leak_pins);
             active_->pinch_pins = std::move(analysis.pinch_pins);
@@ -2798,15 +3235,15 @@ private:
 
         auto* seed_latched_ptr = reinterpret_cast<int32_t*>(ff + 0x180);
         const bool is_drag_cont = (*seed_latched_ptr != 0);
-        const bool want_retro = !is_drag_cont && !pending_ && ext.exp_smart_fill_retro_unfill && retro_ready();
-        std::unique_ptr<CachedSnapshotTileSource> snap;
-        if (want_retro) {
-            snap = std::make_unique<CachedSnapshotTileSource>();
-            snap->reset(bounds.right - bounds.left, bounds.bottom - bounds.top, sel_off != nullptr);
+        // If a brand-new PWFloodFill stroke begins after an aborted stroke that never reached phase=3,
+        // release the stale pending_ cleanly while preserving live drag continuations & symmetry batches.
+        if (!is_drag_cont && batch_exec_count_ == 0u && pending_) {
+            release_session_handles(*pending_);
+            pending_.reset();
         }
 
         CspTileSource src(this, self, ref_off, ref_ox, ref_oy, is_multi, vec_off,
-                          single_layer, single_layer_ctrl, sel_off, sel_ox, sel_oy, bounds, snap.get());
+                          single_layer, single_layer_ctrl, sel_off, sel_ox, sel_oy, bounds, nullptr);
         const int32_t local_sx = seed_x - bounds.left;
         const int32_t local_sy = seed_y - bounds.top;
 
@@ -2931,9 +3368,52 @@ private:
         // sub-pixel AA, super-soft brush feathering, and Behind (29) blend even if the
         // user left CSP's legacy Anti-aliasing checkbox off on their Fill subtool.
         const bool binarize_aa = cfg.smart_fill_use_csp_sliders && ((flags & 0x40u) == 0u);
+        const bool use_behind  = !binarize_aa && smart_fill_should_use_behind(cfg.smart_fill_mode, resolved_seed_px.a);
+
+        // Decide retro-unfill snapshot recording AFTER drag-skip & seed checks so skipped lineart
+        // pixels allocate zero memory, while every real drag-to-fill pocket shares the pre-stroke snapshot!
+        const bool can_retro = ext.exp_smart_fill_retro_unfill && retro_ready();
+        std::unique_ptr<CachedSnapshotTileSource> snap;
+        bool create_pending    = false;
+        bool append_to_pending = false;
+        if (can_retro) {
+            if (!pending_) {
+                snap = std::make_unique<CachedSnapshotTileSource>();
+                snap->reset(bounds.right - bounds.left, bounds.bottom - bounds.top, sel_off != nullptr);
+                src.set_recorder(snap.get());
+                create_pending = true;
+            } else {
+                const bool compat = !pending_->incompatible_multi &&
+                                    pending_->snapshot && !pending_->snapshot->truncated() &&
+                                    pending_->bounds.left   == bounds.left &&
+                                    pending_->bounds.top    == bounds.top &&
+                                    pending_->bounds.right  == bounds.right &&
+                                    pending_->bounds.bottom == bounds.bottom &&
+                                    pending_->canvas_w      == canvas_w &&
+                                    pending_->canvas_h      == canvas_h &&
+                                    pending_->is_multi      == is_multi &&
+                                    pending_->sel_off_sp.ptr == sel_off &&
+                                    pending_->sel_ox        == sel_ox &&
+                                    pending_->sel_oy        == sel_oy &&
+                                    pending_->out_mode      == out_mode &&
+                                    pending_->use_behind    == use_behind &&
+                                    pending_->binarize_aa   == binarize_aa &&
+                                    pending_->opts.mode     == opts.mode &&
+                                    pending_->opts.gap      == opts.gap &&
+                                    pending_->pockets.size() < LiveSession::kMaxDragPockets;
+                if (compat) {
+                    src.set_recorder(pending_->snapshot.get());
+                    append_to_pending = true;
+                } else {
+                    pending_->incompatible_multi = true;
+                }
+            }
+        }
+        const bool want_retro = create_pending || append_to_pending;
+
         CspTileSink sink(out_mode, binarize_aa);
         sf::fill::smart::SmartFillTrace  sf_trace{};
-        sf_trace.deferBfs = true; // 0.00 ms click-to-paint trace overhead; finished async after CommitFill!
+        sf_trace.deferBfs = true; // 0.00 ms click/drag-to-paint trace overhead; finished async after CommitFill!
         sf::fill::smart::SmartFillCounts sf_counts{};
 
         const auto res = sf::fill::smart::runSmartFillTiled(
@@ -2955,7 +3435,6 @@ private:
             sp_release(prev_out);
         }
         *reinterpret_cast<int32_t*>(ff + 0x1F4) = 0; // m_canceled = 0
-        const bool use_behind = !binarize_aa && smart_fill_should_use_behind(cfg.smart_fill_mode, resolved_seed_px.a);
         last_exec_use_behind_ = use_behind;
         if (out_sp->ptr != nullptr) {
             if (batch_exec_count_ == 0u) {
@@ -2965,9 +3444,6 @@ private:
                 batch_mixed_behind_ = true;
             }
             ++batch_exec_count_;
-            if (pending_) {
-                ++pending_->execute_count;
-            }
         }
         last_exec_diag_.flags            = flags;
         last_exec_diag_.has_single_layer = (single_layer != nullptr) ? 1 : 0;
@@ -2984,31 +3460,44 @@ private:
         last_exec_diag_.rendered_tiles   = src.rendered_tiles_count();
         last_exec_diag_.used_behind      = use_behind ? 1 : 0;
 
-        if (want_retro && out_sp->ptr != nullptr && snap && !snap->truncated()) {
-            if (!pending_) {
+        if (out_sp->ptr != nullptr) {
+            const uint64_t trace_px = (sf_trace.width > 0 && sf_trace.height > 0)
+                ? static_cast<uint64_t>(sf_trace.width) * static_cast<uint64_t>(sf_trace.height)
+                : 0ULL;
+            if (create_pending && snap && !snap->truncated() && trace_px <= LiveSession::kMaxDragTracePixels) {
                 auto s = std::make_unique<LiveSession>();
-                s->bounds         = bounds;
-                s->canvas_w       = canvas_w;
-                s->canvas_h       = canvas_h;
-                s->seed_x         = seed_x;
-                s->seed_y         = seed_y;
-                s->is_multi       = is_multi;
-                s->sel_off_sp     = sel_sp_raw;
+                s->bounds             = bounds;
+                s->canvas_w           = canvas_w;
+                s->canvas_h           = canvas_h;
+                s->seed_x             = seed_x;
+                s->seed_y             = seed_y;
+                s->is_multi           = is_multi;
+                s->sel_off_sp         = sel_sp_raw;
                 sp_addref(s->sel_off_sp);
-                s->sel_ox         = sel_ox;
-                s->sel_oy         = sel_oy;
-                s->opts           = opts;
+                s->sel_ox             = sel_ox;
+                s->sel_oy             = sel_oy;
+                s->opts               = opts;
                 std::memcpy(s->known_inks_buf, ki_buf, sizeof(ki_buf));
-                s->known_inks_cnt = ki_cnt;
-                s->out_mode       = out_mode;
-                s->use_behind     = use_behind;
-                s->binarize_aa    = binarize_aa;
-                s->max_gap_px     = static_cast<int32_t>(std::clamp<uint32_t>(
+                s->known_inks_cnt     = ki_cnt;
+                s->out_mode           = out_mode;
+                s->use_behind         = use_behind;
+                s->binarize_aa        = binarize_aa;
+                s->max_gap_px         = static_cast<int32_t>(std::clamp<uint32_t>(
                     ext.smart_fill_max_gap_px == 0u ? 120u : ext.smart_fill_max_gap_px, 16u, 512u));
-                s->snapshot       = std::move(snap);
-                s->trace          = std::move(sf_trace);
-                s->execute_count  = 1u;
-                pending_          = std::move(s);
+                s->snapshot           = std::move(snap);
+                s->total_trace_pixels = trace_px;
+                s->pockets.push_back(SmartFillDragPocket{ seed_x, seed_y, std::move(sf_trace), 0ULL, false });
+                s->execute_count      = 1u;
+                pending_              = std::move(s);
+            } else if (pending_) {
+                ++pending_->execute_count;
+                if (append_to_pending && pending_->snapshot && !pending_->snapshot->truncated() &&
+                    (pending_->total_trace_pixels + trace_px) <= LiveSession::kMaxDragTracePixels) {
+                    pending_->total_trace_pixels += trace_px;
+                    pending_->pockets.push_back(SmartFillDragPocket{ seed_x, seed_y, std::move(sf_trace), 0ULL, false });
+                } else {
+                    pending_->incompatible_multi = true;
+                }
             }
         }
 
