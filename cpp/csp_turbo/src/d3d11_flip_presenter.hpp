@@ -2249,10 +2249,17 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     if (checker_b.w > 1.5) {
         return float4(1.0, 1.0, 1.0, 1.0); // blank-white view (+0x1330)
     }
-    float2 uv = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
+    float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
+    // Issue #111 P1-3: clamp interior UV + use analytical affine gradients so early-return border
+    // quads never corrupt 2x2 ddx/ddy mip selection and linear taps never pull (0,0,0,0) padding!
+    float u_c = clamp(u, 0.5, max(0.5, geom2.x - 0.5));
+    float v_c = clamp(v, 0.5, max(0.5, geom2.y - 0.5));
+    float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
+    float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
+    float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
     float4 tex = (surround_rgb.w > 0.5)
-        ? g_canvas.SampleLevel(g_sam_pt, uv, 0.0)
-        : g_canvas.Sample(g_sam_tri, uv);
+        ? g_canvas.SampleLevel(g_sam_pt, uv_raw, 0.0)
+        : g_canvas.SampleGrad(g_sam_tri, uv_tri, ddx_uv, ddy_uv);
     if (tex.a < 0.996) {
         int csz = max(1, (int)geom2.z);
         int ix = (int)floor(pos.x) / csz;

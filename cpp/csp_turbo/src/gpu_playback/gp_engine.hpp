@@ -1345,9 +1345,7 @@ public:
                     return;
                 }
                 for (const auto& prog : plan_.programs) {
-                    if (prog.exact) {
-                        pool_.record_frame_tile_key(prog.tile, prog.root_key);
-                    }
+                    pool_.record_frame_tile_key(prog.tile, prog.exact ? prog.root_key : ContentKey{});
                 }
             }
             pool_.commit_dispatched_memos(plan_);
@@ -1605,9 +1603,7 @@ public:
                     return;
                 }
                 for (const auto& prog : plan_.programs) {
-                    if (prog.exact) {
-                        pool_.record_frame_tile_key(prog.tile, prog.root_key);
-                    }
+                    pool_.record_frame_tile_key(prog.tile, prog.exact ? prog.root_key : ContentKey{});
                 }
             }
             pool_.commit_dispatched_memos(plan_);
