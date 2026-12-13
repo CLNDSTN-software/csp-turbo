@@ -75,7 +75,7 @@
 // X-macro VM opcode table: GP_OPCODES(X) -> X(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef)
 // Single source of truth for `gp::OpCode` (C++), the `GP_OP_*` HLSL constants used by `cs_tile_vm`,
 // `op_produces_src()` and `op_quad0_is_pageref()` (I-QUAD0: only Quad0IsPageRef ops may carry a
-// PendingMemo/PageRef in quad[0]). Colorize/Adjust are reserved (not yet emitted by the compiler).
+// PendingMemo/PageRef in quad[0]). Colorize (PR 1D) keeps quad[0] == 0; Adjust is reserved (PR 2A).
 #ifndef GP_OPCODES
 #define GP_OPCODES(X) \
     X(Src,      GP_OP_SRC,       0, 1, 1) \
@@ -578,6 +578,163 @@ GP_INLINE GP_U32 gp_blend_non30_pixel(
         GP_U32 out_a = additive_a ? GP_MIN(255u, sa + da) : oa;
         return gp_pack_bgra(o0, o1, o2, out_a);
     }
+}
+
+// ============================================================================
+// PR 1D: OpCode::Colorize (Expression Color Gray/Mono + Layer Color tint), straight alpha (I-ALPHA).
+// ============================================================================
+
+// Exact integer form of CSP's double-precision luminance (0x1421267E0 / 0x1421B2F80 + `* 255.0` ->
+// cvttsd2si, kernels_phase2_ref.cpp ref_rgb_luminance):
+//   lum = trunc(clamp(((g*0.586611 + r*0.298912) + b*0.114478) / 255.0, 0, 1) * 255.0)
+// The double result equals floor(S / 1e6) with S = r*298912 + g*586611 + b*114478 (< 2^28) for every one
+// of the 256^3 inputs EXCEPT the two exact multiples S == 121000000 (66,142,157) and S == 97000000
+// (172,42,183), where the rounded double lands just below the integer. Exhaustively verified (T8).
+GP_INLINE GP_U32 gp_lum_bt601_csp(GP_U32 r, GP_U32 g, GP_U32 b) {
+    GP_U32 s = r * 298912u + g * 586611u + b * 114478u;
+    GP_U32 q = s / 1000000u;
+    if (s == 121000000u || s == 97000000u) q -= 1u;
+    return q;
+}
+
+// Colorize mode byte (TileOp::blend): [0..1] tone_mode (0 Color, 1 Gray, 2 Mono), [2] gray source plane
+// (rbpp == 1 -> 0x1433F7830 gray eval, else 0x1433F7970 RGB eval), [3] alpha_threshold_en.
+// Ink byte (TileOp::flags): [0] draw_black, [1] draw_white, [2] tone_flag_78, [3] tone_flag_88,
+//                           [4] use_main, [5] use_sub (informational; colors are already resolved).
+// `opacity` is the layer opacity (0..256) that CSP folds into the alpha eval; the following Blend then
+// runs at opacity 256 ((a * 256) >> 8 == a). x / 255 == (x * 0x80808081) >> 39 for every x < 2^32.
+// Returns the tinted straight-BGRA source; alpha 0 means "CSP skips this pixel" (Blend no-op).
+GP_INLINE GP_U32 gp_colorize_pixel(
+    GP_U32 src_px,
+    GP_U32 mode_bits,
+    GP_U32 ink_bits,
+    GP_U32 color_thr,
+    GP_U32 opacity,
+    GP_U32 alpha_thr,
+    GP_U32 main_bgra,
+    GP_U32 sub_bgra
+) {
+    GP_U32 sb = 0u, sg = 0u, sr = 0u, a = 0u;
+    gp_unpack_bgra(src_px, sb, sg, sr, a);
+    if (a == 0u) return src_px & 0x00FFFFFFu;
+
+    GP_U32 tone      = mode_bits & 3u;
+    GP_BOOL src_gray = ((mode_bits >> 2) & 1u) != 0u;
+    GP_BOOL athr_en  = ((mode_bits >> 3) & 1u) != 0u;
+    GP_U32 db  = ink_bits & 1u;
+    GP_U32 dw  = (ink_bits >> 1) & 1u;
+    GP_U32 f78 = (ink_bits >> 2) & 1u;
+    GP_U32 f88 = (ink_bits >> 3) & 1u;
+    GP_BOOL single_ink = (f78 == 0u) && (db != dw);
+
+    GP_U32 lum = 255u;
+    if (src_gray) {
+        // 0x1433F7830 (ref_layer_color_gray_eval): lum_inout = gray plane value
+        lum = sr;
+        if (tone == 2u) {
+            if (f88 != 0u) {
+                GP_U32 ta = (opacity * a) >> 8;
+                a = (alpha_thr <= ta) ? 255u : 0u;
+            } else {
+                GP_U32 ta = (alpha_thr <= a) ? 255u : 0u;
+                a = (ta * opacity) >> 8;
+            }
+            if (a == 0u) {
+                lum = 255u;
+            } else if (single_ink) {
+                if (db == 0u) lum = 255u;
+                else if (dw == 0u) lum = 0u;
+            } else {
+                GP_U32 orig = lum;
+                lum = (color_thr <= orig) ? 255u : 0u;
+                if (db == 0u) {
+                    if (color_thr > orig) { a = 0u; lum = 255u; }
+                } else if (dw == 0u) {
+                    if (color_thr <= orig) { a = 0u; lum = 255u; }
+                }
+            }
+        } else {
+            a = (opacity * a) >> 8;
+            if (a == 0u) {
+                lum = 255u;
+            } else if (single_ink) {
+                if (db == 0u) lum = 255u;
+                else if (dw == 0u) lum = 0u;
+            } else if (db == 0u) {
+                a = (a * lum) / 255u;
+                lum = 255u;
+            } else if (dw == 0u) {
+                a = (a * (255u - lum)) / 255u;
+                lum = 0u;
+            }
+        }
+    } else {
+        // 0x1433F7970 (ref_layer_color_rgb_eval): lum_out starts at 255 (caller init)
+        if (tone == 2u) {
+            if (f88 != 0u) {
+                GP_U32 ta = (opacity * a) >> 8;
+                a = (alpha_thr <= ta) ? 255u : 0u;
+            } else {
+                GP_U32 ta = (alpha_thr <= a) ? 255u : 0u;
+                a = (ta * opacity) >> 8;
+            }
+            if (a == 0u) {
+                lum = 255u;
+            } else if (single_ink) {
+                a = 255u;
+                lum = (db != 0u) ? 0u : 255u;
+            } else {
+                GP_U32 l = gp_lum_bt601_csp(sr, sg, sb);
+                lum = (color_thr <= l) ? 255u : 0u;
+                if (db == 0u) {
+                    if (color_thr > l) { a = 0u; lum = 255u; }
+                } else if (dw == 0u) {
+                    if (color_thr <= l) { a = 0u; lum = 255u; }
+                }
+            }
+        } else {
+            a = (opacity * a) >> 8;
+            if (tone == 1u) {
+                if (a == 0u) {
+                    lum = 255u;
+                } else if (single_ink) {
+                    if (db == 0u) lum = 255u;
+                    else if (dw == 0u) lum = 0u;
+                } else {
+                    GP_U32 l = gp_lum_bt601_csp(sr, sg, sb);
+                    lum = l;
+                    if (db == 0u) {
+                        a = (l * a) / 255u;
+                        lum = 255u;
+                    } else if (dw == 0u) {
+                        a = ((255u - l) * a) / 255u;
+                        lum = 0u;
+                    }
+                }
+            } else {
+                lum = gp_lum_bt601_csp(sr, sg, sb);
+            }
+        }
+    }
+    if (athr_en) {
+        a = (alpha_thr <= a) ? 255u : 0u;
+    }
+    if (a == 0u) return 0u;
+
+    // ref_tint_from_lum: lum 0 -> sub (Layer Color), lum 255 -> main (Sub Color), else exact Q15 lerp.
+    GP_U32 mb = main_bgra & 0xFFu, mg = (main_bgra >> 8) & 0xFFu, mr = (main_bgra >> 16) & 0xFFu;
+    GP_U32 ub = sub_bgra & 0xFFu,  ug = (sub_bgra >> 8) & 0xFFu,  ur = (sub_bgra >> 16) & 0xFFu;
+    GP_U32 ob = ub, og = ug, or_ = ur;
+    if (lum >= 255u) {
+        ob = mb; og = mg; or_ = mr;
+    } else if (lum != 0u) {
+        GP_U32 t   = ((lum * 0x101u) + 1u) >> 1;
+        GP_U32 inv = 0x8000u - t;
+        or_ = (t * mr + inv * ur + 0x4000u) >> 15;
+        og  = (t * mg + inv * ug + 0x4000u) >> 15;
+        ob  = (t * mb + inv * ub + 0x4000u) >> 15;
+    }
+    return gp_pack_bgra(ob, og, or_, a);
 }
 
 // Composite one straight-alpha source pixel onto destination pixel `dst_px`

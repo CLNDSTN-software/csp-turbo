@@ -502,7 +502,29 @@ struct LayerState {
     uint32_t  subtree_end = 0u;   // exclusive index in FrameScene::layers (for Folder*)
     uint32_t  affine_idx  = 0u;   // index into FrameScene::affines when kNodeHasAffine
     uint32_t  paper_bgr   = 0x00FFFFFFu; // packed B | (G<<8) | (R<<16)
+    // PR 1D: resolved expression-color tone / Layer Color tint (inactive = plain path). Lowered as
+    // OpCode::Colorize right after the layer's source op (I-COLORIZE-ALPHA); hashed into every key.
+    ColorizeSpec colorize{};
 };
+
+// PR 1D (I-COLORIZE-ALPHA / I-QUAD0): OpCode::Colorize encoding. quad[0] stays 0 (never a PageRef, never a
+// PendingMemo even when SubColor's top nibble is 0xF); SubColor lives in quad[1], MainColor in solid_bgra.
+//   blend   = ColorizeSpec::mode_bits()   flags = ColorizeSpec::ink_bits()   shift = color threshold
+//   opacity = layer opacity folded into the eval (0..256); opacity_rsv[16..23] = alpha threshold
+inline TileOp make_colorize_op(const ColorizeSpec& cz, uint16_t opacity) noexcept {
+    TileOp t = TileOp::make(OpCode::Colorize, cz.mode_bits(), cz.ink_bits(), cz.mono_thresh, opacity, 0u, 0u, cz.main_bgra);
+    t.opacity_rsv |= static_cast<uint32_t>(cz.alpha_thresh) << 16;
+    t.quad[0] = 0u;
+    t.quad[1] = cz.sub_bgra;
+    t.quad[2] = 0u;
+    t.quad[3] = 0u;
+    return t;
+}
+
+inline uint32_t apply_colorize_op(const TileOp& o, uint32_t src) noexcept {
+    return gp_colorize_pixel(src, o.blend(), o.flags(), o.shift(), o.opacity_rsv & 0xFFFFu,
+                             (o.opacity_rsv >> 16) & 0xFFu, o.solid_bgra, o.quad[1]);
+}
 
 // IneligibleBit lives in gp_lower.hpp (single policy seam).
 
@@ -542,6 +564,7 @@ struct FrameScene {
     uint32_t                    rung_mask = 0u;  // bit (1 << Rung) for every accepted layer (plan_layer)
     uint32_t                    mask_dups = 0u;  // duplicate mask slots dropped (I-MASK-UNIQ)
     uint8_t                     max_csp_mip = kMaxLod; // deepest native CSP mip level over color surfaces (P1-15 cap)
+    uint64_t                    colorize_hash = 0ULL;  // PR 1D: scene_colorize_hash() at build time (I-KEY-COMPLETE)
 
     void clear() noexcept {
         layers.clear();
@@ -555,8 +578,43 @@ struct FrameScene {
         rung_mask = 0u;
         mask_dups = 0u;
         max_csp_mip = kMaxLod;
+        colorize_hash = 0ULL;
     }
 };
+
+// PR 1D (I-KEY-COMPLETE): order-sensitive hash of every layer's ColorizeSpec (0 when no layer is colorized).
+// The renderer folds it into same-frame reuse (rmiss bit 10) and the async pre-plan match; the per-layer
+// specs are also hashed into scope_h / fh (and therefore root / frame / prefix / folder memo keys).
+inline uint64_t scene_colorize_hash(const FrameScene& s) noexcept {
+    uint64_t h = 0ULL;
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        const uint64_t k = s.layers[i].colorize.key();
+        if (k == 0ULL) continue;
+        h ^= (k + 0x9E3779B97F4A7C15ULL + (static_cast<uint64_t>(i) << 6) + (h >> 2));
+        h *= 0x100000001B3ULL;
+        h ^= s.layers[i].layer_id * 0xBF58476D1CE4E5B9ULL;
+    }
+    return h;
+}
+// I-COLORIZE-ALPHA: a colorized raster seeding a Clip-to-Layer-Below group is tinted raw (opacity 256) while
+// CSP folds the layer opacity into its eval; the two only agree at opacity 256. Conservative: any clipped
+// node directly after a colorized raster with opacity < 256 forces the frame to Stock.
+inline bool colorized_clip_base_needs_stock(const FrameScene& s) noexcept {
+    for (size_t i = 0; i + 1u < s.layers.size(); ++i) {
+        const LayerState& b = s.layers[i];
+        if (b.kind != NodeKind::Raster || !b.colorize.active() || b.opacity >= 256u) continue;
+        if ((s.layers[i + 1u].flags & kNodeClipped) != 0u) return true;
+    }
+    return false;
+}
+
+constexpr uint32_t kReuseMissColorize = 1u << 10;
+constexpr uint32_t colorize_reuse_miss(uint64_t last_rendered_h, uint64_t latest_scene_h) noexcept {
+    return (last_rendered_h != latest_scene_h) ? kReuseMissColorize : 0u;
+}
+constexpr bool colorize_preplan_ok(uint64_t preplan_h, uint64_t latest_scene_h) noexcept {
+    return preplan_h == latest_scene_h;
+}
 
 // P1-15: never composite deeper than CSP's own mip chain + 1 level. Every source tile at that LOD is
 // then a 2x box of a native CSP mip tile (<= 4 tiles per CPU downsample) instead of (1 << lod)^2
@@ -1640,6 +1698,15 @@ struct ScopeEmitter {
         }
     }
 
+    // PR 1D: append OpCode::Colorize for an active spec and fold the spec + folded opacity into `h`.
+    bool emit_colorize(const ColorizeSpec& cz, uint16_t opacity, DualHasher128& h) {
+        if (!cz.active()) return false;
+        tile_ops.push_back(make_colorize_op(cz, opacity));
+        h.add_u64(0x434F4C5A00000000ULL | opacity);
+        h.add_u64(cz.key());
+        return true;
+    }
+
     // Render base layer raw into empty clip buffer (100% Normal, comp_a=1, no base opacity/blend yet)
     bool emit_single_raw_into_acc(
         const LayerState& ls, uint32_t idx, uint32_t sub_end, uint32_t depth,
@@ -1657,6 +1724,9 @@ struct ScopeEmitter {
         if (ls.kind == NodeKind::Raster) {
             bool dummy_op = false;
             if (!emit_raster_src(ls, idx, grp_h, dummy_op, prio)) return false;
+            // I-COLORIZE-ALPHA: the clip base is tinted before it seeds the clip buffer (raw: opacity 256,
+            // the group Blend applies the base opacity).
+            emit_colorize(ls.colorize, 256u, grp_h);
             tile_ops.push_back(TileOp::make(OpCode::Blend, 0u, 1u, 0u, 256u));
             return true;
         }
@@ -1741,6 +1811,9 @@ struct ScopeEmitter {
                 return;
             }
             tile_ops.push_back(TileOp::make(OpCode::PopSrc));
+            // I-COLORIZE-ALPHA: PopSrc -> Colorize -> SaveSrc -> masks -> Blend. The spec (and the opacity it
+            // folds in) is part of fh, so a folder memo hit (Src(fmemo)) is already tinted: no double tint.
+            const uint16_t fold_blend_op = emit_colorize(ls.colorize, ls.opacity, fh) ? uint16_t{ 256u } : ls.opacity;
 
             // Isolated folder memoization (exact by construction — independent of backdrop!)
             if (opt.enable_memo && tile_exact && new_folder_keys) {
@@ -1775,7 +1848,7 @@ struct ScopeEmitter {
                 tile_ops.resize(ops_before);
                 return;
             }
-            tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, comp_a, 0u, ls.opacity));
+            tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, comp_a, 0u, fold_blend_op));
             scope_h.add_u64(fh.a);
             scope_h.add_u64(fh.b);
             scope_h.add_u32(ls.blend);
@@ -1787,12 +1860,18 @@ struct ScopeEmitter {
         const size_t ops_before = tile_ops.size();
         bool src_opaque = false;
         if (!emit_raster_src(ls, idx, scope_h, src_opaque, prio)) return;
+        // PR 1D: Src -> Colorize (layer opacity folded into CSP's eval) -> masks -> Blend(opacity 256).
+        uint16_t blend_op = ls.opacity;
+        if (emit_colorize(ls.colorize, ls.opacity, scope_h)) {
+            blend_op = 256u;
+            if (ls.colorize.alters_alpha()) src_opaque = false; // I-COLORIZE-ALPHA: never an occluder
+        }
         bool any_mk = false;
         if (!emit_masks(ls, scope_h, prio, any_mk)) {
             tile_ops.resize(ops_before);
             return;
         }
-        tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, comp_a, 0u, ls.opacity));
+        tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, comp_a, 0u, blend_op));
         scope_h.add_u32(ls.blend);
         scope_h.add_u32(ls.opacity);
         scope_h.add_u32(comp_a);
@@ -2098,7 +2177,7 @@ struct CpuPageStore {
     }
 };
 
-// Count of opcodes `ref_interpret_tile` refused to execute (reserved Colorize/Adjust or out-of-table ids).
+// Count of opcodes `ref_interpret_tile` refused to execute (reserved Adjust or out-of-table ids).
 inline std::atomic<uint64_t> g_ref_unknown_op_total{ 0u };
 
 inline void ref_interpret_tile(
@@ -2179,7 +2258,10 @@ inline void ref_interpret_tile(
                         out_bgra_256x256[py * 256u + px] = acc;
                         break;
                     }
-                    case OpCode::Colorize:
+                    case OpCode::Colorize: {
+                        src = apply_colorize_op(o, src); // straight alpha in, straight alpha out (I-ALPHA)
+                        break;
+                    }
                     case OpCode::Adjust:
                     default: {
                         // Reserved / unknown opcode: never silently skipped. Count it (TileVmCS no-ops it)

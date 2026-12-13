@@ -21,6 +21,11 @@ static inline uint32_t ref_rgb_luminance(uint32_t r, uint32_t g, uint32_t b) {
     return static_cast<uint32_t>(static_cast<int64_t>(sum * 255.0));
 }
 
+// Exported for the PR 1D exhaustive gp_lum_bt601_csp test (T8): same TU, same SSE2 double codegen.
+uint32_t ref_rgb_luminance_exported(uint32_t r, uint32_t g, uint32_t b) {
+    return ref_rgb_luminance(r, g, b);
+}
+
 // Exact match to 0x1433F7970 (RGB Layer Color helper)
 static inline void ref_layer_color_rgb_eval(
     const PWBlockRender* br,
