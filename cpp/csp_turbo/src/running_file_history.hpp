@@ -1186,55 +1186,82 @@ public:
         index_layer_tree_from_any_layer(reinterpret_cast<const uint8_t*>(pw_layer));
     }
 
+    // Verified against CSP 5.2.1.0 PWDBSQLiteChunk::Open (0x144263D90 -> 0x14426652E..0x14426653B):
+    // mode == 0 opens with flags=6 (SQLITE_OPEN_READWRITE | CREATE = write/save);
+    // mode != 0 opens with flags=1 (SQLITE_OPEN_READONLY = read-only open).
+    static constexpr bool is_csp_db_chunk_write_mode(int32_t mode) noexcept {
+        return mode == 0;
+    }
+
     // ------------------------------------------------------------------------
-    // HOOK 3: PWDBSQLiteChunk::Open (0x3B47B10) & Close (0x3B476C0)
-    // Tracks active .clip documents, performs Atomic Ctrl+S Save Guard, and
-    // snapshots baseline .clip checkpoints asynchronously!
+    // HOOK 3: PWDBSQLiteChunk::Open (0x4263D90) & Close (0x4263940)
+    // Tracks active .clip documents, performs zero-copy/hard-link Atomic Ctrl+S Save Guard,
+    // and snapshots baseline .clip checkpoints asynchronously!
+    // Returns true iff this open is a user .clip write-save (mode == 0, non-internal).
     // ------------------------------------------------------------------------
-    void on_db_chunk_open_pre(void* db_chunk, const void* pw_path, int32_t mode, bool fast_copy = false) {
-        if (!db_chunk || !pw_path || !is_ready() || !enabled_.load(std::memory_order_relaxed)) return;
+    bool on_db_chunk_open_pre(void* db_chunk, const void* pw_path, int32_t mode, bool fast_copy = false) {
+        if (!db_chunk || !pw_path || !is_ready() || !enabled_.load(std::memory_order_relaxed)) return false;
         wchar_t path_buf[512]{};
         size_t len = 0;
-        if (!read_pwstring_pod_seh(reinterpret_cast<const uint8_t*>(pw_path), path_buf, 512, len) || len < 6) return;
+        if (!read_pwstring_pod_seh(reinterpret_cast<const uint8_t*>(pw_path), path_buf, 512, len) || len < 6) return false;
         std::wstring path(path_buf, len);
-        if (!ends_with_clip_ci(path)) return;
+        if (!ends_with_clip_ci(path)) return false;
 
         const bool is_internal_backup = is_internal_csp_backup_path(path);
         const bool is_history_own     = is_inside_dir_ci(path, store_.root_dir());
-        if (is_history_own) return;
+        if (is_history_own) return false;
 
-        const bool is_write_mode = (mode != 0); // CSP mode 0 = RO, non-zero = create/write
+        const bool is_write_mode = is_csp_db_chunk_write_mode(mode);
 
-        // ATOMIC CTRL+S SAVE GUARD: before CSP overwrites an existing user .clip, keep a safe pre-save copy!
+        // ATOMIC CTRL+S SAVE GUARD: before CSP overwrites an existing user .clip, ensure the pre-save
+        // file is safely preserved without blocking the UI thread on redundant 100+ MB disk copies:
+        //   1) If an intact checkpoint for (doc_id, file_size, source_mtime) already exists -> 0 ms skip!
+        //   2) Else try same-volume NTFS hard link (<0.2 ms, 0 bytes copied — safe because CSP's
+        //      PWTempFile::Commit replaces the target atomically via MoveFileExW without mutating the inode).
+        //   3) Fall back to sequential copy only across volumes / non-NTFS filesystems.
         std::wstring guard_path;
+        const std::string did = history_util::doc_id_from_path(path);
         if (is_write_mode && !is_internal_backup && atomic_save_.load(std::memory_order_relaxed) &&
             GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            const std::string did = history_util::doc_id_from_path(path);
-            guard_path = store_.atomic_guard_dir() + L"\\" + utf8_to_wide(did) + L".pre_save.clip";
-            const bool copied = fast_copy
-                ? (ClipSaveTurboEngine::fast_sequential_copy_file(path.c_str(), guard_path.c_str()) ||
-                   CopyFileW(path.c_str(), guard_path.c_str(), FALSE) != 0)
-                : (CopyFileW(path.c_str(), guard_path.c_str(), FALSE) != 0);
-            if (copied) {
-                if (stats_) stats_->history_atomic_guards.fetch_add(1, std::memory_order_relaxed);
+            const int64_t pre_size  = static_cast<int64_t>(history_util::file_size_bytes(path));
+            const int64_t pre_mtime = history_util::file_mtime_epoch_sec(path);
+            if (store_.has_matching_checkpoint(did, pre_size, pre_mtime)) {
+                ClipSaveTurboEngine::s_guard_skipped.fetch_add(1, std::memory_order_relaxed);
             } else {
-                guard_path.clear();
+                guard_path = store_.atomic_guard_dir() + L"\\" + utf8_to_wide(did) + L".pre_save.clip";
+                DeleteFileW(guard_path.c_str());
+                bool guarded = (CreateHardLinkW(guard_path.c_str(), path.c_str(), nullptr) != 0);
+                if (guarded) {
+                    ClipSaveTurboEngine::s_guard_hardlinked.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    guarded = fast_copy
+                        ? (ClipSaveTurboEngine::fast_sequential_copy_file(path.c_str(), guard_path.c_str()) ||
+                           CopyFileW(path.c_str(), guard_path.c_str(), FALSE) != 0)
+                        : (CopyFileW(path.c_str(), guard_path.c_str(), FALSE) != 0);
+                }
+                if (guarded) {
+                    if (stats_) stats_->history_atomic_guards.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    guard_path.clear();
+                }
             }
         }
 
         std::lock_guard<std::mutex> lk(state_mtx_);
         OpenChunkInfo info{};
         info.path               = path;
-        info.doc_id             = history_util::doc_id_from_path(path);
+        info.doc_id             = did;
         info.is_write           = is_write_mode;
         info.is_internal_backup = is_internal_backup;
         info.atomic_guard_path  = guard_path;
+        info.open_tick_ms       = is_write_mode ? GetTickCount64() : 0ULL;
         open_chunks_[db_chunk]  = std::move(info);
 
         if (!is_internal_backup) {
-            active_doc_id_   = history_util::doc_id_from_path(path);
+            active_doc_id_   = did;
             active_doc_path_ = path;
         }
+        return is_write_mode && !is_internal_backup;
     }
 
     void on_db_chunk_close_post(void* db_chunk) {
@@ -1250,6 +1277,14 @@ public:
             open_chunks_.erase(it);
             cur_doc_id   = active_doc_id_;
             cur_doc_path = active_doc_path_;
+        }
+
+        if (info.is_write && !info.is_internal_backup && info.open_tick_ms > 0ULL) {
+            const uint64_t now_ms = GetTickCount64();
+            const uint64_t dt_ms  = (now_ms >= info.open_tick_ms) ? (now_ms - info.open_tick_ms) : 0ULL;
+            ClipSaveTurboEngine::s_save_open_count.fetch_add(1, std::memory_order_relaxed);
+            ClipSaveTurboEngine::s_save_last_ms.store(dt_ms, std::memory_order_relaxed);
+            ClipSaveTurboEngine::s_save_total_ms.fetch_add(dt_ms, std::memory_order_relaxed);
         }
 
         // Clean up atomic guard file now that CSP closed the .clip cleanly!
@@ -1437,6 +1472,7 @@ private:
         bool         is_write           = false;
         bool         is_internal_backup = false;
         std::wstring atomic_guard_path;
+        uint64_t     open_tick_ms       = 0ULL;
     };
 
     struct OffscreenSpan {
@@ -1567,6 +1603,7 @@ private:
         // Twin open/save checkpoint dedup (guarded by state_mtx_)
         std::string  last_cp_doc_id;
         int64_t      last_cp_file_size = 0;
+        int64_t      last_cp_src_mtime = 0;
         uint64_t     last_cp_tick_ms   = 0;
         std::string  last_cp_reason;
 
@@ -3753,19 +3790,24 @@ private:
             }
             if (eff_doc_id.empty()) return;
 
-            const int64_t src_size = static_cast<int64_t>(history_util::file_size_bytes(task.source_clip));
+            const int64_t src_size  = static_cast<int64_t>(history_util::file_size_bytes(task.source_clip));
+            const int64_t src_mtime = history_util::file_mtime_epoch_sec(eff_orig);
             const uint64_t now_tick = GetTickCount64();
+            bool have_map = false;
             {
                 std::lock_guard<std::mutex> lk(state_mtx_);
-                const bool have_map = (doc_layer_ext_map_.find(eff_doc_id) != doc_layer_ext_map_.end() &&
-                                       !doc_layer_ext_map_[eff_doc_id].empty());
+                have_map = (doc_layer_ext_map_.find(eff_doc_id) != doc_layer_ext_map_.end() &&
+                            !doc_layer_ext_map_[eff_doc_id].empty());
                 if (have_map &&
                     ax->last_cp_doc_id == eff_doc_id &&
                     ax->last_cp_file_size == src_size &&
-                    ax->last_cp_reason == task.reason &&
-                    (now_tick - ax->last_cp_tick_ms) < 3000ULL) {
-                    return; // Twin PWDBSQLiteChunk::Close of identical file within 3s -> skip redundant copy
+                    ((src_mtime > 0 && ax->last_cp_src_mtime == src_mtime) ||
+                     (now_tick - ax->last_cp_tick_ms) < 3000ULL)) {
+                    return; // Identical (doc_id, file_size, mtime) already checkpointed -> skip duplicate copy (Issue #92)
                 }
+            }
+            if (have_map && store_.has_matching_checkpoint(eff_doc_id, src_size, src_mtime)) {
+                return;
             }
 
             const std::wstring doc_dir = store_.checkpoints_dir() + L"\\" + utf8_to_wide(eff_doc_id);
@@ -3782,7 +3824,6 @@ private:
                 got_meta = extract_clip_metadata(dst_cp, meta);
             }
 
-            const int64_t src_mtime = history_util::file_mtime_epoch_sec(eff_orig);
             const int64_t cp_id = store_.register_checkpoint(eff_doc_id, eff_orig, dst_cp, task.reason, src_mtime);
             if (cp_id > 0) {
                 seed_base_preview_from_clip_bg(ax.get(), eff_doc_id, dst_cp);
@@ -3801,6 +3842,7 @@ private:
                     }
                     ax->last_cp_doc_id    = eff_doc_id;
                     ax->last_cp_file_size = src_size;
+                    ax->last_cp_src_mtime = src_mtime;
                     ax->last_cp_tick_ms   = now_tick;
                     ax->last_cp_reason    = task.reason;
                 }

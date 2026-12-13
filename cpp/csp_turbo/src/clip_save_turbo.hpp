@@ -85,6 +85,11 @@ public:
     static inline std::atomic<uint64_t> s_bytes_in{0};
     static inline std::atomic<uint64_t> s_bytes_out{0};
     static inline std::atomic<uint64_t> s_fast_guard_copies{0};
+    static inline std::atomic<uint64_t> s_guard_skipped{0};
+    static inline std::atomic<uint64_t> s_guard_hardlinked{0};
+    static inline std::atomic<uint64_t> s_save_open_count{0};
+    static inline std::atomic<uint64_t> s_save_last_ms{0};
+    static inline std::atomic<uint64_t> s_save_total_ms{0};
 
     bool init(HMODULE zlib_mod = nullptr) noexcept {
         HMODULE h = zlib_mod ? zlib_mod : GetModuleHandleW(L"zlib.dll");

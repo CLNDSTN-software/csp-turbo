@@ -364,7 +364,7 @@ def main() -> None:
         ("PWDBSQLiteChunk::Close", 0x4263940, "kPrologueDbChunkClose"),
         ("PWDBSQLiteChunk::Open", 0x4263D90, "kPrologueDbChunkOpen"),
         ("PWDBSQLiteChunk::ReadChunkSlot", 0x42672F0, "kPrologueReadChunkSlot"),
-        ("PWDBSQLiteChunk::ExecChunkSqlRw", 0x426AB70, "kPrologueExecChunkSqlRw"),
+        ("PWDBSQLiteChunk::ExecChunkSqlRw", 0x426A110, "kPrologueExecChunkSqlRw"),
         ("Resize3DFboMain", 0x45A8DD0, "kPrologue3DResizeFboMain"),
         ("Resize3DFboSimple", 0x45AAAD0, "kPrologue3DResizeFboSimple"),
         ("UXSurface::Dtor", 0x4783DE0, "kPrologueUXSurfaceDtor"),

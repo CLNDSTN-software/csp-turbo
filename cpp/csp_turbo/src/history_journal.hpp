@@ -1000,6 +1000,39 @@ public:
         return cp_id;
     }
 
+    // Issue #92: O(1) check whether an intact checkpoint already exists for this exact
+    // (doc_id, file_size, source_mtime), avoiding redundant 100+ MB copies on atomic save guards
+    // and post-save read-only reopens.
+    bool has_matching_checkpoint(
+        const std::string& doc_id,
+        int64_t            file_size,
+        int64_t            source_mtime_epoch
+    ) {
+        if (doc_id.empty() || file_size <= 0 || source_mtime_epoch <= 0) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!db_) return false;
+        const auto& sq = WinSqlite3Api::get();
+        void* st = nullptr;
+        const char* sql =
+            "SELECT file_path FROM checkpoints WHERE doc_id=?1 AND file_size=?2 AND source_mtime=?3 "
+            "ORDER BY checkpoint_id DESC LIMIT 1;";
+        bool found = false;
+        if (sq.prepare_v2(db_, sql, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+            sq.bind_int64(st, 2, file_size);
+            sq.bind_int64(st, 3, source_mtime_epoch);
+            if (sq.step(st) == WinSqlite3Api::kRow) {
+                const char* p = reinterpret_cast<const char*>(sq.column_text(st, 0));
+                if (p && p[0]) {
+                    const std::wstring wp = utf8_to_wide(std::string(p));
+                    found = (GetFileAttributesW(wp.c_str()) != INVALID_FILE_ATTRIBUTES);
+                }
+            }
+            sq.finalize(st);
+        }
+        return found;
+    }
+
     int64_t append_tile_commit(
         const std::string&                   doc_id,
         int64_t                              checkpoint_id,
