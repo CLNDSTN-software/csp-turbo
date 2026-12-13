@@ -20031,8 +20031,8 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
         chk(is_e82_color_format_supported(1, 4, 0) && is_e82_color_format_supported(0, 4, 0) &&
             is_e82_color_format_supported(1, 1, 0),
             "Issue #93: RGB8 and 8-bit Grayscale color surfaces remain accepted");
-        chk(!is_e82_color_format_supported(1, 0, 0),
-            "Issue #93: alpha-only mono (rbpp==0) rejected instead of packing invisible white lines");
+        chk(is_e82_color_format_supported(1, 0, 0),
+            "Issue #93 / PR 1E: 8-bit alpha-only mono (rbpp==0) accepted (always lowered via Colorize sub_color, never white)");
         chk(!is_e82_color_format_supported(1, 1, 1) && !is_e82_color_format_supported(1, 4, 1),
             "Issue #93: 1-bit packed monochrome ([off+0xD0]!=0) rejected");
         chk(!should_e82_child_tile_be_clean(false, 0u, false) && !should_e82_child_tile_be_clean(false, 0u, true),
@@ -22265,7 +22265,7 @@ static int run_e82_pr1d_tests() {
         t2 = t; t2.blend_mode = 2;
         chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 non-Normal blend -> Stock");
         t2 = t; t2.rbpp = 0;
-        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 alpha-only (Mono rbpp 0) source -> Stock");
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 alpha-only (Mono rbpp 0) + Mono tone -> Stock");
         t2 = t; t2.has_mask = true; t2.mask_thr_src = true;
         chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 mask threshold -> Stock");
         t2 = t; t2.has_fx_12c = true;
@@ -22595,6 +22595,329 @@ static int run_e82_pr1d_tests() {
 
     dctx->Release();
     dev->Release();
+    return fails;
+}
+
+// ============================================================================
+// Engine 82 PR 1E: 8-bit alpha-only Mono layers (abpp 1, rbpp 0, [off+0xD0] == 0) via OpCode::Colorize.
+// CSP 5.2.1.0: PWBlockRender::Render 0x143498C90 -> Normal 1:1 0x143490BD0 -> 0x143491D50 (no mask,
+// [+0x38] == 0, tone_mode != 2) == kernels_phase2_ref.cpp ref_alpha_only_to_rgb (RGB = sub_color).
+// ============================================================================
+namespace e82_pr1e {
+
+// One pixel through CSP's alpha-only Normal kernel reference.
+static uint32_t ref_ao_px(uint32_t sub_bgra, uint32_t opacity, uint32_t raw_a, uint32_t dst, int32_t comp_a,
+                          int32_t thr_en, int32_t thr) {
+    PWBlockRender br{};
+    uint8_t s_a      = static_cast<uint8_t>(raw_a);
+    uint8_t d_rgb[4] = { static_cast<uint8_t>(dst), static_cast<uint8_t>(dst >> 8), static_cast<uint8_t>(dst >> 16), 0u };
+    uint8_t d_a      = static_cast<uint8_t>(dst >> 24);
+    br.src_alpha = &s_a; br.dst_rgb = d_rgb; br.dst_alpha = &d_a;
+    br.src_alpha_stride = 1; br.dst_rgb_stride = 4; br.dst_alpha_stride = 1;
+    br.width = 1; br.height = 1; br.dst_mode = 1;
+    br.src_format_flags = 1u;
+    br.opacity = static_cast<int32_t>(opacity);
+    br.composite_alpha = comp_a;
+    br.alpha_threshold_en = thr_en;
+    br.alpha_threshold = thr;
+    br.sub_color[0] = static_cast<int32_t>((sub_bgra >> 16) & 0xFFu);
+    br.sub_color[1] = static_cast<int32_t>((sub_bgra >> 8) & 0xFFu);
+    br.sub_color[2] = static_cast<int32_t>(sub_bgra & 0xFFu);
+    ref_alpha_only_to_rgb(&br);
+    return static_cast<uint32_t>(d_rgb[0]) | (static_cast<uint32_t>(d_rgb[1]) << 8) | (static_cast<uint32_t>(d_rgb[2]) << 16) |
+           (static_cast<uint32_t>(d_a) << 24);
+}
+
+// Alpha-only tiles are packed 0x00FFFFFF | (A << 24) (gpu_playback_renderer.hpp); Colorize must ignore that RGB.
+static uint32_t packed_ao(uint32_t a) noexcept { return 0x00FFFFFFu | (a << 24); }
+
+static gp::ColorizeSpec ao_spec(uint32_t sub_bgra, bool use_sub, uint32_t thr_en, uint32_t thr) {
+    gp::ColorizeSpec c{};
+    c.mode = 1u; c.src_alpha = 1u; c.use_sub = use_sub ? 1u : 0u;
+    c.sub_bgra = 0xFF000000u | (sub_bgra & 0x00FFFFFFu);
+    c.alpha_thr_en = static_cast<uint8_t>(thr_en);
+    c.alpha_thresh = static_cast<uint8_t>(thr);
+    c.alpha_only = c.alters_alpha() ? 1u : 0u;
+    return c;
+}
+
+} // namespace e82_pr1e
+
+static int run_e82_pr1e_tests() {
+    using namespace e82_pr1e;
+    using e82_pr1d::same_px;
+    using e82_pr1d::vm_px;
+    std::printf("=== ENGINE 82 PR 1E: ALPHA-ONLY MONO LAYERS (rbpp 0) VIA OPCODE COLORIZE ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] E82-1E: %s\n", msg); ++fails; }
+    };
+
+    // ---------------- Format guard ----------------
+    chk(is_e82_color_format_supported(1, 0, 0), "1E guard: 8-bit alpha-only mono (abpp 1, rbpp 0, bit1 0) accepted");
+    chk(!is_e82_color_format_supported(1, 0, 1) && !is_e82_color_format_supported(1, 1, 1) && !is_e82_color_format_supported(1, 4, 1),
+        "1E guard: 1-bit packed mono ([off+0xD0] != 0) still rejected");
+    chk(!is_e82_color_format_supported(0, 0, 0) && !is_e82_color_format_supported(1, 2, 0) && !is_e82_color_format_supported(2, 4, 0),
+        "1E guard: other layouts still rejected");
+
+    // ---------------- Gate G3 resolver (rbpp 0) ----------------
+    {
+        gp::ColorizeInputs in{}; in.rbpp = 0u; gp::ColorizeSpec cz{};
+        chk(gp::resolve_colorize(in, cz) == gp::ColorizeVerdict::Lowered && cz.active() && cz.src_alpha == 1u && !cz.use_sub &&
+            (cz.sub_bgra & 0xFFFFFFu) == 0u && cz.alpha_thr_en == 0u && !cz.alters_alpha() && (cz.mode_bits() & 0x10u) != 0u,
+            "1E G3 plain alpha-only -> Lowered (black sub_color, no threshold, opaque-safe), never Plain");
+        gp::ColorizeInputs lc = in; lc.layer_color_on = true; lc.has_color_0a = true; lc.c0a[0] = 12; lc.c0a[1] = 34; lc.c0a[2] = 56;
+        lc.has_color_0b = true; lc.c0b[0] = 200; lc.c0b[1] = 1; lc.c0b[2] = 2;
+        chk(gp::resolve_colorize(lc, cz) == gp::ColorizeVerdict::Lowered && cz.src_alpha && cz.use_sub && (cz.sub_bgra & 0xFFFFFFu) == 0x0C2238u &&
+            !cz.use_main, "1E G3 Layer Color 0x0C + 0x0A -> sub_color = 0x0A (0x0B ignored: no color plane)");
+        gp::ColorizeInputs wi = in; wi.has_5dd = true; wi.expr = 1; wi.expr_black = 0; wi.expr_white = 1;
+        chk(gp::resolve_colorize(wi, cz) == gp::ColorizeVerdict::Lowered && cz.src_alpha && (cz.sub_bgra & 0xFFFFFFu) == 0xFFFFFFu,
+            "1E G3 0x5DD white-ink-only -> sub_color = white");
+        gp::ColorizeInputs at = in; at.tone_on = true; at.has_5dc = true; at.tone[0] = 0; at.tone[7] = 1;
+        at.tone[5] = static_cast<int32_t>(0x9A123456u);
+        chk(gp::resolve_colorize(at, cz) == gp::ColorizeVerdict::Lowered && cz.src_alpha && cz.alpha_thr_en == 1u && cz.alpha_thresh == 0x9Au &&
+            cz.alters_alpha() && cz.tone_mode == 0u, "1E G3 Expression Color alpha threshold ON -> eff binarized at max(1, raw >> 24)");
+        at.tone[5] = 0x00FFFFFF;
+        chk(gp::resolve_colorize(at, cz) == gp::ColorizeVerdict::Lowered && cz.alpha_thresh == 1u, "1E G3 alpha threshold 0 clamps to 1");
+        gp::ColorizeInputs at_off = at; at_off.tone[7] = 0;
+        chk(gp::resolve_colorize(at_off, cz) == gp::ColorizeVerdict::Lowered && cz.alpha_thr_en == 0u && !cz.alters_alpha(),
+            "1E G3 Expression Color alpha threshold OFF -> no binarization");
+        gp::ColorizeInputs at_tone_off = at; at_tone_off.tone_on = false;
+        chk(gp::resolve_colorize(at_tone_off, cz) == gp::ColorizeVerdict::Lowered && cz.alpha_thr_en == 0u,
+            "1E G3 0x5DE gate off -> 0x5DC threshold ignored");
+        gp::ColorizeInputs g1 = in; g1.tone_on = true; g1.has_5dc = true; g1.tone[0] = 1; g1.flag160_1 = true;
+        chk(gp::resolve_colorize(g1, cz) == gp::ColorizeVerdict::Lowered && cz.src_alpha && (cz.sub_bgra & 0xFFFFFFu) == 0u && cz.tone_mode == 0u,
+            "1E G3 Gray tone on alpha-only: same 0x143491D50 kernel (sub black), LOD-independent");
+        gp::ColorizeInputs m2 = in; m2.tone_on = true; m2.has_5dc = true; m2.tone[0] = 2;
+        chk(gp::resolve_colorize(m2, cz) == gp::ColorizeVerdict::Stock, "1E G3 Mono tone on alpha-only (0x1434923D0) -> Stock");
+        gp::ColorizeInputs bm = in; bm.blend_mode = 2u;
+        chk(gp::resolve_colorize(bm, cz) == gp::ColorizeVerdict::Stock, "1E G3 non-Normal blend on alpha-only -> Stock");
+        gp::ColorizeInputs mk = in; mk.has_mask = true;
+        chk(gp::resolve_colorize(mk, cz) == gp::ColorizeVerdict::Stock, "1E G3 masked alpha-only (0x143491540 / 0x1434919A0) -> Stock");
+        gp::ColorizeInputs mt = in; mt.mask_thr_src = true;
+        chk(gp::resolve_colorize(mt, cz) == gp::ColorizeVerdict::Stock, "1E G3 mask-threshold source (+0x8C) on alpha-only -> Stock");
+
+        // rbpp 0 NEVER resolves to Plain (that path composites the packed white RGB, Issue #93).
+        std::mt19937 rng(0x1E1E1E1Eu);
+        uint32_t plain = 0u, lowered = 0u;
+        for (int i = 0; i < 200000; ++i) {
+            gp::ColorizeInputs r{}; r.rbpp = 0u;
+            r.layer_color_on = (rng() & 1u) != 0u; r.has_color_0a = (rng() & 1u) != 0u; r.has_color_0b = (rng() & 1u) != 0u;
+            r.fmt_has_color = (rng() & 1u) != 0u;
+            r.has_5dd = (rng() & 1u) != 0u; r.expr = static_cast<int32_t>(rng() & 1u); r.expr_black = static_cast<int32_t>(rng() & 1u);
+            r.expr_white = static_cast<int32_t>(rng() & 1u);
+            r.tone_on = (rng() & 1u) != 0u; r.has_5dc = (rng() & 1u) != 0u; r.tone[0] = static_cast<int32_t>(rng() % 4u);
+            r.tone[7] = static_cast<int32_t>(rng() & 1u); r.tone[5] = static_cast<int32_t>(rng());
+            r.flag160_1 = (rng() & 1u) != 0u; r.is_vector = (rng() & 1u) != 0u; r.flag168_400 = (rng() & 1u) != 0u;
+            r.has_fx_12c = (rng() & 1u) != 0u;
+            r.mask_thr_src = (rng() & 7u) == 0u; r.has_mask = (rng() & 7u) == 0u;
+            r.opacity = static_cast<uint16_t>(rng() % 257u);
+            r.blend_mode = (rng() & 7u) == 0u ? static_cast<uint8_t>(rng() % 30u) : uint8_t{ 0u };
+            const gp::ColorizeVerdict v = gp::resolve_colorize(r, cz);
+            if (v == gp::ColorizeVerdict::Plain) ++plain;
+            if (v == gp::ColorizeVerdict::Lowered) { ++lowered; if (!cz.src_alpha || cz.tone_mode != 0u) ++plain; }
+        }
+        chk(plain == 0u && lowered > 10000u, "1E G3 rbpp 0 is ALWAYS Lowered (src_alpha) or Stock, never Plain (200k random inputs)");
+    }
+
+    // ---------------- Plan: kill-switch bit 12 + legacy bit ----------------
+    {
+        constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
+        const gp::FeaturePolicy k12 = gp::FeaturePolicy::pr1d_default(~(1u << 12));
+        gp::LayerFacts f{}; f.stage = gp::PlanStage::Final; f.colorize_mono = true; f.colorize_verdict = gp::ColorizeVerdict::Lowered;
+        const gp::LayerPlan p = gp::plan_layer(f, p1d);
+        chk(p.accepted() && p.feature == gp::FeatureId::ExprGrayMono && p.rung == gp::Rung::Native, "1E plan alpha-only lowers via ExprGrayMono (Native)");
+        const gp::LayerPlan pk = gp::plan_layer(f, k12);
+        chk(pk.rejected() && pk.inelig == gp::kIneligNonRgb8, "1E plan kill bit 12 (ExprGrayMono) -> Stock with legacy rej=0x80");
+        gp::LayerFacts fp = f; fp.colorize_verdict = gp::ColorizeVerdict::Plain;
+        chk(gp::plan_layer(fp, p1d).rejected(), "1E plan alpha-only + Plain verdict -> Stock (never white ink)");
+        gp::LayerFacts fs = f; fs.colorize_verdict = gp::ColorizeVerdict::Stock;
+        chk(gp::plan_layer(fs, p1d).rejected() && gp::plan_layer(fs, p1d).inelig == gp::kIneligNonRgb8, "1E plan alpha-only Stock verdict -> Stock");
+        gp::LayerFacts ft = f; ft.colorize_tint = true;
+        chk(gp::plan_layer(ft, p1d).accepted() && gp::plan_layer(ft, gp::FeaturePolicy::pr1d_default(~(1u << 13))).rejected(),
+            "1E plan alpha-only + Layer Color also honours kill bit 13");
+        chk(gp::plan_layer(f, gp::FeaturePolicy::pr1c_default()).rejected(), "1E plan pr1c policy keeps alpha-only on Stock");
+    }
+
+    // ---------------- Pixel parity: Colorize(src_alpha)+Blend == ref_alpha_only_to_rgb ----------------
+    {
+        const uint32_t subs[] = { 0x000000u, 0xFFFFFFu, 0x0C2238u, 0xE05A13u };
+        const uint32_t dsts[] = { 0xFFFFFFFFu, 0xFF000000u, 0xFFC8A064u, 0x80336699u, 0x01FF00FFu, 0x00123456u, 0xFE010203u };
+        uint64_t bad = 0u, n = 0u;
+        // (a) no threshold: every alpha x every opacity x backdrops x comp_a x sub colors (black / white / Layer Color).
+        for (uint32_t s : subs) {
+            const gp::ColorizeSpec cz = ao_spec(s, s != 0u, 0u, 128u);
+            for (uint32_t op = 0u; op <= 256u; ++op)
+                for (uint32_t a = 0u; a < 256u; ++a)
+                    for (uint32_t d : dsts)
+                        for (int32_t ca = 0; ca < 2; ++ca) {
+                            const uint32_t r = ref_ao_px(s, op, a, d, ca, 0, 128), v = vm_px(cz, op, packed_ao(a), d, ca, -1);
+                            if (!same_px(r, v)) {
+                                if (bad < 3u) std::printf("  [FAIL] E82-1E px sub=%06X op=%u a=%u dst=%08X ca=%d ref=%08X vm=%08X\n", s, op, a, d, ca, r, v);
+                                ++bad;
+                            }
+                            ++n;
+                        }
+        }
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "1E plain / Layer Color alpha-only == ref_alpha_only_to_rgb over %llu samples (0 diff)", static_cast<unsigned long long>(n));
+        chk(bad == 0u, msg);
+        // (b) alpha threshold 1..255: every threshold x every alpha x opacities x backdrops x comp_a.
+        bad = 0u; n = 0u;
+        const uint32_t ops[] = { 0u, 1u, 64u, 127u, 128u, 200u, 255u, 256u };
+        for (uint32_t thr = 1u; thr <= 255u; ++thr) {
+            const uint32_t s = subs[thr & 3u];
+            const gp::ColorizeSpec cz = ao_spec(s, s != 0u, 1u, thr);
+            for (uint32_t op : ops)
+                for (uint32_t a = 0u; a < 256u; ++a)
+                    for (uint32_t d : dsts)
+                        for (int32_t ca = 0; ca < 2; ++ca) {
+                            const uint32_t r = ref_ao_px(s, op, a, d, ca, 1, static_cast<int32_t>(thr));
+                            const uint32_t v = vm_px(cz, op, packed_ao(a), d, ca, -1);
+                            if (!same_px(r, v)) {
+                                if (bad < 3u) std::printf("  [FAIL] E82-1E thr=%u op=%u a=%u dst=%08X ca=%d ref=%08X vm=%08X\n", thr, op, a, d, ca, r, v);
+                                ++bad;
+                            }
+                            ++n;
+                        }
+        }
+        std::snprintf(msg, sizeof(msg), "1E alpha threshold 1..255 == ref_alpha_only_to_rgb over %llu samples (0 diff)", static_cast<unsigned long long>(n));
+        chk(bad == 0u, msg);
+        // (c) the packed RGB never leaks: any source RGB gives the same result.
+        bad = 0u;
+        const gp::ColorizeSpec cz = ao_spec(0u, false, 0u, 128u);
+        for (uint32_t a = 0u; a < 256u; ++a) {
+            if (vm_px(cz, 256u, packed_ao(a), 0xFFFFFFFFu, 1, -1) != vm_px(cz, 256u, (a << 24) | 0x00A1B2C3u, 0xFFFFFFFFu, 1, -1)) ++bad;
+        }
+        chk(bad == 0u && vm_px(cz, 256u, packed_ao(255u), 0xFFFFFFFFu, 1, -1) == 0xFF000000u,
+            "1E black ink on white paper is black (Issue #93 white-ink regression)");
+    }
+
+    // ---------------- GPU: TileVmCS DXBC == ref_interpret_tile == ref_alpha_only_to_rgb ----------------
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* dctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+                fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
+            }
+        }
+    }
+    chk(dev != nullptr && dctx != nullptr, "headless D3D11 device");
+    if (!dev || !dctx) return fails;
+
+    e82_pr1d::SimpleSrc src;
+    gp::SurfaceTable tbl;
+    std::mt19937 rng(0x1E0A1E0Au);
+    auto add_ao_surf = [&](uint64_t key, bool opaque) -> gp::SurfaceId {
+        gp::SurfaceDesc sd{};
+        sd.stable_key = key; sd.num_levels = 1u;
+        sd.levels[0].w = 256; sd.levels[0].h = 256; sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
+        sd.levels[0].format_sig = 0x0100u; // abpp 1, rbpp 0
+        sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+        e82_occ_set(sd, 0);
+        std::vector<uint32_t> px(65536u);
+        for (uint32_t i = 0u; i < 65536u; ++i) px[i] = packed_ao(opaque ? 255u : ((i & 0xFFu) ^ (((i >> 8) * 37u) & 0xFFu)));
+        if (!opaque) for (int i = 0; i < 64; ++i) px[static_cast<size_t>(rng() & 0xFFFFu)] = packed_ao(rng() & 0xFFu);
+        src.color[key][e82_pr1d::SimpleSrc::tkey(0u, 0, 0)] = std::move(px);
+        return tbl.upsert(sd);
+    };
+    auto add_rgb_surf = [&](uint64_t key) -> gp::SurfaceId {
+        gp::SurfaceDesc sd{};
+        sd.stable_key = key; sd.num_levels = 1u;
+        sd.levels[0].w = 256; sd.levels[0].h = 256; sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
+        sd.levels[0].format_sig = 0x0104u;
+        sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+        e82_occ_set(sd, 0);
+        std::vector<uint32_t> px(65536u);
+        for (auto& p : px) p = rng() | 0xFF000000u;
+        src.color[key][e82_pr1d::SimpleSrc::tkey(0u, 0, 0)] = std::move(px);
+        return tbl.upsert(sd);
+    };
+    const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+    auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+    auto gpu_vs_cpu = [&](gp::GpuPlaybackEngine& eng, const gp::FrameScene& sc, gp::CompileOptions opt, std::vector<uint32_t>& cpu) -> uint64_t {
+        std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+        if (!eng.readback_frame_bgra(gpu, rw, rh) || rw < 256 || rh < 256) return ~0ULL;
+        opt.frame_origin = eng.frame_window().t0;
+        gp::FramePlan ref{}; gp::MemoHistory hist{};
+        gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
+        gp::CpuPageStore store{};
+        for (const auto& op : ref.ops) {
+            if (op.op() == gp::OpCode::Colorize) continue;
+            for (int q = 0; q < 4; ++q) {
+                const gp::PageRef pr{ op.quad[q] };
+                gp::PagePool::PageKey pk{};
+                if (pr.kind() == gp::PageKind::Src && !store.color_pages.count(pr.bits)) {
+                    if (!eng.debug_pool().debug_lookup_color_key(pr, pk)) return ~0ULL - 1u;
+                    store.color_pages[pr.bits] = src.color[pk.surface_key][e82_pr1d::SimpleSrc::tkey(pk.lod, pk.tx, pk.ty)];
+                }
+            }
+        }
+        if (ref.programs.empty()) return ~0ULL - 2u;
+        gp::ref_interpret_tile(ref.programs[0], ref.ops, store, cpu);
+        uint64_t bad = 0u;
+        for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x)
+            if (gpu[static_cast<size_t>(y) * rw + x] != cpu[y * 256u + x]) ++bad;
+        return bad;
+    };
+
+    {
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, dctx, 0xE100ULL, e82_legacy_budget(256), e82_test_vram()), "engine init");
+        const gp::SurfaceId s_ao = add_ao_surf(0xE1001ULL, false);
+        const std::vector<uint32_t> lpx = src.color[0xE1001ULL][e82_pr1d::SimpleSrc::tkey(0u, 0, 0)];
+        struct Case { uint32_t sub; bool use_sub; uint32_t thr_en; uint32_t thr; uint16_t op; };
+        const Case cases[] = {
+            { 0x000000u, false, 0u, 128u, 256u }, { 0x000000u, false, 0u, 128u, 150u }, { 0xFFFFFFu, true, 0u, 128u, 256u },
+            { 0x0C2238u, true, 0u, 128u, 200u }, { 0x000000u, false, 1u, 1u, 256u }, { 0x000000u, false, 1u, 128u, 256u },
+            { 0xE05A13u, true, 1u, 200u, 180u }, { 0x000000u, false, 1u, 255u, 256u },
+        };
+        uint64_t gpu_bad = 0u, ref_bad = 0u; uint32_t ok_cases = 0u;
+        for (const Case& c : cases) {
+            const gp::ColorizeSpec cz = ao_spec(c.sub, c.use_sub, c.thr_en, c.thr);
+            gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xE100ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00C8A064u; paper.layer_id = 1ULL;
+            gp::LayerState l{}; l.kind = gp::NodeKind::Raster; l.color = s_ao; l.layer_id = 2ULL; l.opacity = c.op; l.colorize = cz;
+            sc.layers = { paper, l };
+            gp::CompileOptions opt{ false, false, false, false };
+            auto fr = eng.render(sc, tbl, win, src, 2000u, opt, false, seq_for);
+            if (!fr.ok) { ++gpu_bad; continue; }
+            std::vector<uint32_t> cpu;
+            gpu_bad += gpu_vs_cpu(eng, sc, opt, cpu);
+            if (cpu.size() != 65536u) { ++ref_bad; continue; }
+            for (uint32_t i = 0u; i < 65536u; ++i) {
+                if (cpu[i] != ref_ao_px(c.sub, c.op, lpx[i] >> 24, 0xFFC8A064u, 1, static_cast<int32_t>(c.thr_en), static_cast<int32_t>(c.thr))) ++ref_bad;
+            }
+            ++ok_cases;
+        }
+        chk(ok_cases == 8u && gpu_bad == 0u, "1E GPU TileVmCS DXBC == C++ ref_interpret_tile (0 diff) over 8 alpha-only specs");
+        chk(ref_bad == 0u, "1E ref_interpret_tile == ref_alpha_only_to_rgb (black / white / Layer Color / threshold) (0 diff)");
+
+        // Occlusion: an opaque alpha-only top layer culls the layer below; with an alpha threshold it must not.
+        const gp::SurfaceId s_bot = add_rgb_surf(0xE1002ULL), s_top = add_ao_surf(0xE1003ULL, true);
+        auto count_src = [&]() { uint32_t n = 0u; for (const auto& o : eng.debug_plan().ops) n += (o.op() == gp::OpCode::Src); return n; };
+        gp::FrameScene occ{}; occ.canvas_w = 256; occ.canvas_h = 256; occ.doc_id = 0xE101ULL;
+        gp::LayerState b{}; b.kind = gp::NodeKind::Raster; b.color = s_bot; b.layer_id = 11ULL;
+        gp::LayerState t = b; t.color = s_top; t.layer_id = 12ULL; t.colorize = ao_spec(0u, false, 0u, 128u);
+        occ.layers = { b, t };
+        gp::CompileOptions oopt{ false, true, false, false };
+        auto r0 = eng.render(occ, tbl, win, src, 2000u, oopt, false, seq_for);
+        const uint32_t n0 = count_src();
+        std::vector<uint32_t> cpu;
+        const uint64_t d0 = gpu_vs_cpu(eng, occ, oopt, cpu);
+        bool black = cpu.size() == 65536u;
+        for (uint32_t i = 0u; black && i < 65536u; ++i) black = (cpu[i] == 0xFF000000u);
+        occ.layers[1].colorize = ao_spec(0u, false, 1u, 128u);
+        auto r1 = eng.render(occ, tbl, win, src, 2000u, oopt, false, seq_for);
+        const uint32_t n1 = count_src();
+        chk(r0.ok && r1.ok && n0 == 1u && n1 == 2u && d0 == 0u && black && gpu_vs_cpu(eng, occ, oopt, cpu) == 0u,
+            "1E opaque alpha-only layer occludes (black ink); alpha-threshold alpha-only never occludes (GPU == CPU)");
+    }
+    dctx->Release();
+    dev->Release();
+    if (fails == 0) std::printf("  [PASS] Engine 82 PR 1E alpha-only Mono via Colorize: guard, G3, kill bit 12, 0-diff ref/VM/DXBC parity\n");
     return fails;
 }
 
@@ -22979,6 +23302,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr1b_tests", run_e82_pr1b_tests());
     fails += report_suite_fails("run_e82_pr1c_tests", run_e82_pr1c_tests());
     fails += report_suite_fails("run_e82_pr1d_tests", run_e82_pr1d_tests());
+    fails += report_suite_fails("run_e82_pr1e_tests", run_e82_pr1e_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     if (fails != 0) {

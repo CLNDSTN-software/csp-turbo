@@ -599,6 +599,7 @@ GP_INLINE GP_U32 gp_lum_bt601_csp(GP_U32 r, GP_U32 g, GP_U32 b) {
 
 // Colorize mode byte (TileOp::blend): [0..1] tone_mode (0 Color, 1 Gray, 2 Mono), [2] gray source plane
 // (rbpp == 1 -> 0x1433F7830 gray eval, else 0x1433F7970 RGB eval), [3] alpha_threshold_en.
+//                                [4] alpha-only source plane (rbpp == 0 -> 0x143491D50, RGB = sub_color).
 // Ink byte (TileOp::flags): [0] draw_black, [1] draw_white, [2] tone_flag_78, [3] tone_flag_88,
 //                           [4] use_main, [5] use_sub (informational; colors are already resolved).
 // `opacity` is the layer opacity (0..256) that CSP folds into the alpha eval; the following Blend then
@@ -621,6 +622,15 @@ GP_INLINE GP_U32 gp_colorize_pixel(
     GP_U32 tone      = mode_bits & 3u;
     GP_BOOL src_gray = ((mode_bits >> 2) & 1u) != 0u;
     GP_BOOL athr_en  = ((mode_bits >> 3) & 1u) != 0u;
+
+    // PR 1E: 8-bit alpha-only source plane (Mono rbpp 0) -> CSP 0x143491D50 (ref_alpha_only_to_rgb): the
+    // packed RGB is ignored, RGB = sub_color, eff = (raw * opacity) >> 8, optional alpha threshold. No tint.
+    if (((mode_bits >> 4) & 1u) != 0u) {
+        a = (a * opacity) >> 8;
+        if (athr_en) a = (alpha_thr <= a) ? 255u : 0u;
+        if (a == 0u) return 0u;
+        return (sub_bgra & 0x00FFFFFFu) | (a << 24);
+    }
     GP_U32 db  = ink_bits & 1u;
     GP_U32 dw  = (ink_bits >> 1) & 1u;
     GP_U32 f78 = (ink_bits >> 2) & 1u;

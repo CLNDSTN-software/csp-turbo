@@ -196,13 +196,16 @@ struct E82ScrubBurstDetector {
 };
 
 // 4. Issue #93 pure guards:
-//    - Reject 1-bit packed monochrome ([off+0xD0] != 0) and alpha-only mono (abpp==1, rbpp==0)
-//      color surfaces (packing rbpp==0 as white 0x00FFFFFF turns black ink lines invisible on white paper).
+//    - Reject 1-bit packed monochrome ([off+0xD0] != 0): its 1-bit unpacker is not verified.
+//    - PR 1E: accept 8-bit alpha-only mono (abpp==1, rbpp==0, [off+0xD0]==0). Its tiles are packed as
+//      0x00FFFFFF | (A << 24), so the walker's Final stage ALWAYS routes it through gp::resolve_colorize()
+//      -> OpCode::Colorize (src_alpha: RGB = sub_color, CSP 0x143491D50) or Stock; never the plain path
+//      (that composited white ink, Issue #93).
 //    - Never treat an unallocated dirty mipmap child (tb == 0 && !clean) or an unbuilt child covering
 //      an occupied Level-0 region as clean for lod >= 2 downsampling.
 inline constexpr bool is_e82_color_format_supported(int32_t abpp, int32_t rbpp, int32_t bit1_flag) noexcept {
     if (bit1_flag != 0) return false;
-    return (abpp == 1 && (rbpp == 4 || rbpp == 1)) || (abpp == 0 && rbpp == 4);
+    return (abpp == 1 && (rbpp == 4 || rbpp == 1 || rbpp == 0)) || (abpp == 0 && rbpp == 4);
 }
 
 inline constexpr bool should_e82_child_tile_be_clean(bool clean, uintptr_t tb, bool tile_occupied) noexcept {
@@ -321,7 +324,8 @@ class CspTileDataSource final : public gp::TileDataSource {
 public:
     // Box-downsample one 256x256 alpha-only (abpp=1, rbpp=0) Level-0 tile into a (256>>lk)^2 block.
     // L0 packs alpha-only tiles as 0x00FFFFFF | (A << 24), so the coarser LOD keeps white RGB and the
-    // rounded box-mean alpha: L1 == box(L0) exactly.
+    // rounded box-mean alpha: L1 == box(L0) exactly. The packed RGB is never composited: PR 1E lowers every
+    // alpha-only layer through OpCode::Colorize (src_alpha), which replaces it with sub_color.
     static void downsample_mono_alpha_block(
         const uint8_t* a_plane,
         int32_t        step,
@@ -2336,6 +2340,7 @@ private:
                         facts.colorize_tone    = ci.tone_on;
                         facts.colorize_tint    = ci.layer_color_on ||
                                                  (ci.has_5dd && ci.expr != 0 && ci.expr_black == 0 && ci.expr_white != 0);
+                        facts.colorize_mono    = (ci.rbpp == 0u);
                     }
                     plan = gp::plan_layer(facts, policy_);
                     if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform); return false; }
@@ -2517,6 +2522,7 @@ private:
                 facts.colorize_tone    = ci.tone_on;
                 facts.colorize_tint    = ci.layer_color_on ||
                                          (ci.has_5dd && ci.expr != 0 && ci.expr_black == 0 && ci.expr_white != 0);
+                facts.colorize_mono    = (ci.rbpp == 0u); // PR 1E: alpha-only source (kill bit 12)
                 if (v == gp::ColorizeVerdict::Lowered) ls.colorize = cz;
             }
             plan = gp::plan_layer(facts, policy_);
