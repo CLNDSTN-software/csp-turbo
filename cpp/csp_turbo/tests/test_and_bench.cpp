@@ -19618,6 +19618,51 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
         eng8k.release_all();
     }
 
+    // 10. Regression tests for Engine 82 UI-occlusion, PlaybackLease HWND/offscreen guard, and ScrubBurstDetector
+    {
+        // 10a. UI occlusion check: full unoccluded canvas & partial dirty rect pass; overlapping UI panel or empty clip fails
+        const int32_t wrc[4]   = { 0, 0, 2000, 1200 };
+        const int32_t d_full[4]= { 0, 0, 2000, 1200 };
+        const int32_t d_part[4]= { 300, 200, 500, 400 };
+        const int32_t c_full[4]= { 0, 0, 2000, 1200 };
+        const int32_t c_part[4]= { 300, 200, 500, 400 };
+        const int32_t c_occ[4] = { 0, 0, 1600, 1200 }; // right docked/Light Table palette overlaps [1600..2000)
+        const int32_t c_emp[4] = { 0, 0, 0, 0 };
+        chk(!is_e82_canvas_occluded_by_ui(wrc, d_full, c_full), "E82 unoccluded full canvas paint passes");
+        chk(!is_e82_canvas_occluded_by_ui(wrc, d_part, c_part), "E82 normal partial dirty rect does not false-positive");
+        chk(is_e82_canvas_occluded_by_ui(wrc, d_full, c_occ),   "E82 detects UI panel overlapping canvas via dc_clip");
+        chk(is_e82_canvas_occluded_by_ui(wrc, d_full, c_emp),   "E82 rejects empty/hidden dc_clip");
+
+        // 10b. PlaybackLease screen-blit guard: rejects secondary HWND, mismatched offscreen, OOB scope_rc, and stale paints
+        int dummy_a = 1, dummy_b = 2;
+        const D3D11FlipRect ok_scope{ 500, 100, 2500, 1300 };
+        const D3D11FlipRect oob_scope{ 500, 100, 3600, 1300 };
+        const D3D11FlipRect neg_scope{ -10, 100, 2500, 1300 };
+        chk(can_present_e82_playback_lease(true, true, true, true, true, &dummy_a, &dummy_a, ok_scope, 3357, 1919, 16ULL),
+            "E82 PlaybackLease allows tracked primary HWND with matching offscreen and valid scope");
+        chk(!can_present_e82_playback_lease(true, true, true, false, false, &dummy_a, &dummy_a, ok_scope, 3357, 1919, 16ULL),
+            "E82 PlaybackLease rejects secondary/floating palette HWND");
+        chk(!can_present_e82_playback_lease(true, true, true, true, true, &dummy_b, &dummy_a, ok_scope, 3357, 1919, 16ULL),
+            "E82 PlaybackLease rejects mismatched backing offscreen");
+        chk(!can_present_e82_playback_lease(true, true, true, true, true, &dummy_a, &dummy_a, oob_scope, 3357, 1919, 16ULL),
+            "E82 PlaybackLease rejects scope_rc exceeding HWND client bounds");
+        chk(!can_present_e82_playback_lease(true, true, true, true, true, &dummy_a, &dummy_a, neg_scope, 3357, 1919, 16ULL),
+            "E82 PlaybackLease rejects negative scope_rc origin");
+        chk(!can_present_e82_playback_lease(true, true, true, true, true, &dummy_a, &dummy_a, ok_scope, 3357, 1919, 250ULL),
+            "E82 PlaybackLease expires stale unconsumed paint (>200ms)");
+
+        // 10c. ScrubBurstDetector: isolated SetFrame (light table paste / undo) never activates scrub; rapid stepping does
+        E82ScrubBurstDetector sbd{};
+        sbd.record_set_frame(1000ULL);
+        chk(!sbd.is_burst_active(1010ULL), "E82 single isolated SetFrame (e.g. Light Table paste) does NOT trigger scrub");
+        sbd.record_set_frame(1600ULL); // > 220ms later -> still isolated
+        chk(!sbd.is_burst_active(1610ULL), "E82 slow unrelated SetFrames (>220ms apart) do NOT trigger scrub");
+        sbd.record_set_frame(1680ULL); // 80ms later -> real frame-stepping / scrub burst!
+        chk(sbd.is_burst_active(1700ULL),  "E82 rapid consecutive SetFrames (<=220ms) activate scrub burst");
+        chk(!sbd.is_burst_active(2100ULL), "E82 scrub burst expires cleanly after 350ms sustain tail");
+        std::printf("  [PASS] E82 PlaybackLease UI-occlusion, HWND/offscreen, and ScrubBurst regression tests\n");
+    }
+
     ctx->Release();
     dev->Release();
     return fails;

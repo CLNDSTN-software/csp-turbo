@@ -1474,6 +1474,7 @@ struct GpuVpRulerSlot { void* self = nullptr; uint64_t last_rebuild_ms = 0ULL; b
 static GpuVpRulerSlot           g_gpu_vp_ruler_slots[4]{};
 static thread_local bool        tl_gpu_vp_ruler_rebuilt = false;
 static thread_local GpuViewportFrameParams tl_gpu_vp{};
+static thread_local uint64_t               tl_gpu_vp_stamp_ms = 0ULL;
 static thread_local bool        tl_in_gpu_vp_cpu_frame = false;
 static thread_local bool        tl_gpu_vp_unsupported_seen = false;
 static thread_local int32_t     tl_gpu_vp_cpu_clip[4]{};
@@ -2258,7 +2259,7 @@ static GpuBicubicResampleEngine g_gpu_bicubic;
 static GpuPlaybackController    g_gpu_playback;
 static thread_local bool        tl_gp_expect_settle_blit = false;
 static std::atomic<bool>        g_cold_bench_reset_gp_vram{false};
-static std::atomic<uint64_t>    g_gpu_last_scrub_frame_ms{0ULL};
+static E82ScrubBurstDetector    g_gpu_scrub_burst{};
 static std::atomic<uint64_t>    g_gpu_last_wheel_zoom_ms{0ULL};
 static std::atomic<uint64_t>    g_gpu_last_brush_write_ms{0ULL};
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
@@ -4790,7 +4791,7 @@ static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
             g_stats.timeline_frame_sets.fetch_add(1, std::memory_order_relaxed);
         }
         if (!playing_now && frame_changed) {
-            g_gpu_last_scrub_frame_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            g_gpu_scrub_burst.record_set_frame(GetTickCount64());
             if (g_live_enabled.load(std::memory_order_relaxed) &&
                 g_gpu_playback.is_playing_or_armed() &&
                 GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
@@ -6101,29 +6102,46 @@ static void __fastcall detour_screen_blit(
     // Engine 82 (GPU Playback Renderer): Canvas-scoped DirectComposition presentation when full-window
     // Engine 72 (`exp_viewport_d3d11_flip`) is OFF! Keeps Timeline, palettes, and rulers on native GDI
     // with 0 ms brush latency overhead when idle, while streaming 8K GPU playback frames directly on GPU.
-    if (live && tl_gpu_vp.active && tl_gpu_vp.is_playback_lease && blit_hwnd &&
+    if (tl_gpu_vp.active && tl_gpu_vp.is_playback_lease &&
         GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
-        if (is_tracked_canvas_hwnd || is_large_canvas_blit) {
-            g_last_window_backing_off.store(offscreen, std::memory_order_release);
-        }
-        const D3D11FlipRect scope_rc = g_gpu_playback.last_scope_rect();
-        D3D11FlipTimings gp_tm{};
-        const bool gp_pres = g_d3d11_presenter.try_present_playback_lease(blit_hwnd, scope_rc, tl_gpu_vp, &gp_tm);
-        tl_gpu_vp.active = false;
-        tl_gpu_vp.is_playback_lease = false;
-        if (gp_pres) {
-            paint_notify.skip_gdi_overlays = true;
-            paint_notify.td.path    = 4u;
-            paint_notify.td.copy_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.copy_us, 999999ULL));
-            paint_notify.td.pres_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.present_us, 999999ULL));
-            const bool wholly_inside_scope =
-                has_blit_rc &&
-                blit_rc.left   >= scope_rc.x0 && blit_rc.top    >= scope_rc.y0 &&
-                blit_rc.right  <= scope_rc.x1 && blit_rc.bottom <= scope_rc.y1;
-            if (wholly_inside_scope) {
-                return;
+        const uint64_t now_blit_ms = GetTickCount64();
+        const uint64_t vp_age_ms = (tl_gpu_vp_stamp_ms != 0ULL && now_blit_ms >= tl_gpu_vp_stamp_ms)
+            ? (now_blit_ms - tl_gpu_vp_stamp_ms) : 9999ULL;
+        if (vp_age_ms > 200ULL) {
+            // Expire any unconsumed PlaybackLease paint so it can never fire later on an unrelated blit!
+            tl_gpu_vp.active = false;
+            tl_gpu_vp.is_playback_lease = false;
+        } else if (blit_hwnd) {
+            RECT blit_cli{};
+            const bool got_cli = GetClientRect(blit_hwnd, &blit_cli) != FALSE;
+            const D3D11FlipRect scope_rc = g_gpu_playback.last_scope_rect();
+            if (can_present_e82_playback_lease(
+                    live, tl_gpu_vp.active, tl_gpu_vp.is_playback_lease,
+                    is_primary_frame_hwnd, is_tracked_canvas_hwnd,
+                    offscreen, tl_gpu_vp.window_off, scope_rc,
+                    got_cli ? blit_cli.right : 0,
+                    got_cli ? blit_cli.bottom : 0,
+                    vp_age_ms)) {
+                g_last_window_backing_off.store(offscreen, std::memory_order_release);
+                D3D11FlipTimings gp_tm{};
+                const bool gp_pres = g_d3d11_presenter.try_present_playback_lease(blit_hwnd, scope_rc, tl_gpu_vp, &gp_tm);
+                tl_gpu_vp.active = false;
+                tl_gpu_vp.is_playback_lease = false;
+                if (gp_pres) {
+                    paint_notify.skip_gdi_overlays = true;
+                    paint_notify.td.path    = 4u;
+                    paint_notify.td.copy_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.copy_us, 999999ULL));
+                    paint_notify.td.pres_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.present_us, 999999ULL));
+                    const bool wholly_inside_scope =
+                        has_blit_rc &&
+                        blit_rc.left   >= scope_rc.x0 && blit_rc.top    >= scope_rc.y0 &&
+                        blit_rc.right  <= scope_rc.x1 && blit_rc.bottom <= scope_rc.y1;
+                    if (wholly_inside_scope) {
+                        return;
+                    }
+                    // If this invalidation also includes rulers/timeline outside scope_rc, let GDI update them cleanly behind the visual!
+                }
             }
-            // If this invalidation also includes rulers/timeline outside scope_rc, let GDI update them cleanly behind the visual!
         }
     }
 
@@ -10297,11 +10315,10 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) &&
             !timeline_3d_state().is_brush_down_active();
         const bool sf_active = g_smart_fill.has_active_session();
-        const uint64_t last_scrub_ms = g_gpu_last_scrub_frame_ms.load(std::memory_order_relaxed);
         const bool scrub_active = !sf_active && (
             g_playback_scrub.is_dragging() ||
             timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
-            (last_scrub_ms != 0ULL && now_gp_ms >= last_scrub_ms && (now_gp_ms - last_scrub_ms) <= 550ULL)
+            g_gpu_scrub_burst.is_burst_active(now_gp_ms)
         );
         const uint64_t last_wheel_ms = g_gpu_last_wheel_zoom_ms.load(std::memory_order_relaxed);
         const bool pan_zoom_active = !sf_active && (
@@ -10342,6 +10359,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
         if (verdict == GpuPlaybackController::PaintVerdict::BypassCpuPaint) {
             capture_smart_fill_viewport_transform_seh(self, canvas_dc);
             tl_gpu_vp = gp_vp;
+            tl_gpu_vp_stamp_ms = GetTickCount64();
             g_d3d11_presenter.begin_gpu_vp_overlay_capture();
             return;
         }
