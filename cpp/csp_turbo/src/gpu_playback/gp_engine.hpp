@@ -314,8 +314,33 @@ public:
         return h ? h : 1ULL;
     }
 
+    // I-LAZY-OCC: a CspLazy tile that is dirty / unrasterized (or not yet ensured this frame) is Stale at
+    // ANY LOD: the compiler marks the tile inexact and records a MaterializeReq. The last resident pixels
+    // are still used for display (never occlusion-culled) until the UI thread materializes the tile.
+    TileState lazy_tile_state(SurfaceId sid, Lod lod, TileXY tile) const noexcept {
+        if (!cur_surfaces_ || !cur_src_) return TileState::Ready;
+        const SurfaceDesc* sd = cur_surfaces_->get(sid);
+        if (!sd || !sd->is_lazy()) return TileState::Ready;
+        return cur_src_->tile_state(*sd, lod, tile);
+    }
+
     // Check if (sid, lod, tile) is resident and valid against live TileIdentity!
     TilePageFacts resolve_color(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
+        TilePageFacts out = resolve_color_resident(sid, want_lod, tile);
+        if (lazy_tile_state(sid, want_lod, tile) == TileState::Stale) {
+            out.state     = TileState::Stale;
+            out.is_opaque = false;
+        }
+        return out;
+    }
+
+    TilePageFacts resolve_mask(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
+        TilePageFacts out = resolve_mask_resident(sid, want_lod, tile);
+        if (lazy_tile_state(sid, want_lod, tile) == TileState::Stale) out.state = TileState::Stale;
+        return out;
+    }
+
+    TilePageFacts resolve_color_resident(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept {
         TilePageFacts out{};
         if (!cur_surfaces_ || !cur_src_) return out;
         const SurfaceDesc* sd = cur_surfaces_->get(sid);
@@ -344,7 +369,7 @@ public:
         return out;
     }
 
-    TilePageFacts resolve_mask(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
+    TilePageFacts resolve_mask_resident(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept {
         TilePageFacts out{};
         if (!cur_surfaces_ || !cur_src_) return out;
         const SurfaceDesc* sd = cur_surfaces_->get(sid);
@@ -953,6 +978,7 @@ struct FrameResult {
     FrameWindow               window{};
     Lod                       lod{ 0u };
     bool                      exact      = true;
+    bool                      has_stale  = false; // PR 1C: a Stale CspLazy tile was displayed (retry next frame)
     FrameRenderStats          stats{};
 };
 
@@ -1072,6 +1098,7 @@ public:
         bool                    covered_full_win  = false;
         bool                    resamples_prepped = false;
         bool                    staged_had_more   = false;
+        bool                    has_stale         = false; // I-UI-ORDER: a Stale CspLazy tile -> never preplan_match
         uint32_t                n_strips          = 1u;
         ViewWindow              full_win{};
         ViewWindow              sub_win{};
@@ -1089,6 +1116,7 @@ public:
             covered_full_win  = false;
             resamples_prepped = false;
             staged_had_more   = false;
+            has_stale         = false;
             n_strips          = 1u;
             f_before          = 0ULL;
             plan_us           = 0u;
@@ -1175,6 +1203,7 @@ public:
         const int64_t tp0 = now_qpc();
         compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, pre.opt, plan_, parallel_for_fn, &compile_scratch_);
         pre.plan_us = to_us(now_qpc() - tp0);
+        if (plan_.has_stale) pre.has_stale = true; // the UI thread must materialize() before display
 
         if (!plan_.wants.empty()) {
             const int64_t ts0 = now_qpc();
@@ -1281,6 +1310,7 @@ public:
         uint32_t tot_disp = 0u, tot_skip = 0u, tot_resamp = 0u, tot_ops = 0u;
         uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
         bool all_exact = true;
+        bool any_stale = false;
         int64_t plan_acc_qpc = 0LL;
         int64_t upload_acc_qpc = 0LL;
         int64_t disp_acc_qpc = 0LL;
@@ -1318,6 +1348,7 @@ public:
             tot_fld_hits += plan_.tiles_folder_memo_hit;
             tot_occ      += plan_.tiles_occluded_ops;
             if (!plan_.all_exact) all_exact = false;
+            if (plan_.has_stale) any_stale = true;
             out_ok = true;
         };
 
@@ -1473,7 +1504,8 @@ public:
         res.org_y                = fw_.org_px_y();
         res.window               = fw_;
         res.lod                  = win.lod;
-        res.exact                = all_exact;
+        res.exact                = all_exact && !any_stale;
+        res.has_stale            = any_stale;
         res.stats.plan_us        = to_us(plan_acc_qpc);
         res.stats.upload_us      = to_us(upload_acc_qpc);
         res.stats.dispatch_us    = to_us(disp_acc_qpc);
@@ -1541,6 +1573,7 @@ public:
         uint32_t tot_disp = 0u, tot_skip = 0u, tot_resamp = 0u, tot_ops = 0u;
         uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
         bool all_exact = true;
+        bool any_stale = false;
         int64_t plan_acc_qpc = 0LL;
         int64_t upload_acc_qpc = 0LL;
         int64_t disp_acc_qpc = 0LL;
@@ -1575,6 +1608,7 @@ public:
             tot_fld_hits += plan_.tiles_folder_memo_hit;
             tot_occ      += plan_.tiles_occluded_ops;
             if (!plan_.all_exact) all_exact = false;
+            if (plan_.has_stale) any_stale = true;
             out_ok = true;
         };
 
@@ -1682,7 +1716,8 @@ public:
         res.org_y                = fw_.org_px_y();
         res.window               = fw_;
         res.lod                  = win.lod;
-        res.exact                = all_exact;
+        res.exact                = all_exact && !any_stale;
+        res.has_stale            = any_stale;
         res.stats.plan_us        = to_us(plan_acc_qpc);
         res.stats.upload_us      = to_us(upload_acc_qpc);
         res.stats.dispatch_us    = to_us(disp_acc_qpc);

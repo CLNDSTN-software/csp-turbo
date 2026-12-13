@@ -396,6 +396,11 @@ private:
     std::vector<uint64_t> words_;
 };
 
+// SurfaceDesc::lazy_flags
+static constexpr uint8_t kLazyAlwaysEnsure = 1u; // animated cache (keyframes / animated 3D): clean bits may lag
+                                                 // the current frame -> EnsureRendered every frame (CSP decides)
+static constexpr uint8_t kLazyFullCanvas   = 2u; // dirty bounds unknown (3D): logical occupancy = full grid
+
 struct SurfaceDesc {
     uint64_t         stable_key = 0ULL; // mipmap ptr or offscreen ptr
     bool             is_mask    = false;
@@ -405,6 +410,18 @@ struct SurfaceDesc {
     // Immutable, surface-owned hierarchical occupancy (I-OCC-OWNED). Null = no occupied tiles.
     std::shared_ptr<const OccPyramid> occ;
     int32_t          bbox_x0 = 0, bbox_y0 = 0, bbox_x1 = 0, bbox_y1 = 0; // Level-0 pixel AABB
+
+    // PR 1C lazy surfaces (I-LAZY-OCC). CspLazy = CSP render cache (3D / vector / text / RenderCache
+    // keyframes / keyframed mask) materialized on the UI thread by CspSandbox; `occ` is LOGICAL occupancy
+    // (allocated tiles UNION dirty tiles, or the full grid when CSP's dirty bounds are unknown).
+    SurfaceOrigin    origin     = SurfaceOrigin::CspEager;
+    uint8_t          lazy_flags = 0u;   // kLazyAlwaysEnsure | kLazyFullCanvas
+    uintptr_t        layer_ptr  = 0u;   // PWLayer* handle for EnsureRendered/EnsureMask (never dereferenced off the UI thread)
+    uintptr_t        layer_ctrl = 0u;   // its boost::shared_ptr control block
+    int32_t          lazy_ox    = 0;    // Level-0 canvas origin of this surface (EnsureRendered/EnsureMask rect mapping)
+    int32_t          lazy_oy    = 0;
+
+    bool is_lazy() const noexcept { return origin == SurfaceOrigin::CspLazy; }
 
     bool tile_occupied_at_lod(uint8_t lod, int32_t tx, int32_t ty) const noexcept {
         if (def_fill != 0u) return true;
@@ -443,6 +460,10 @@ struct SurfaceTable {
     }
 
     const SurfaceDesc* get(SurfaceId id) const noexcept {
+        if (id.v == 0u || id.v >= descs.size()) return nullptr;
+        return &descs[id.v];
+    }
+    SurfaceDesc* get_mut(SurfaceId id) noexcept {
         if (id.v == 0u || id.v >= descs.size()) return nullptr;
         return &descs[id.v];
     }
@@ -492,8 +513,20 @@ struct Ineligible {
     bool any() const noexcept { return feature_mask != 0u || blend_mask != 0ULL; }
 };
 
+// PR 1C: one CspLazy layer of the scene (UI-thread materialize list; handles are opaque).
+struct LazyLayerRef {
+    uintptr_t layer_ptr  = 0u;  // PWLayer*
+    uintptr_t layer_ctrl = 0u;  // boost::shared_ptr control block (refcount at +8)
+    SurfaceId color{};          // [layer+0xB8] render cache (EnsureRendered)
+    SurfaceId mask{};           // [layer+0xC8] mask cache (EnsureMask), keyframed-mask path only
+    FeatureId feature    = FeatureId::None;
+    uint8_t   flags      = 0u;  // kLazyAlwaysEnsure / kLazyFullCanvas
+};
+
 struct FrameScene {
     std::vector<LayerState>     layers;
+    std::vector<LazyLayerRef>   lazy;    // PR 1C: CspLazy layers (materialized on the UI thread only)
+    bool                        census = false; // built with census_all_cels (I-CENSUS-PURE: never materialized)
     std::vector<LayerAffine2x3> affines; // composed world-space affine (canvas_0 = M * local_0)
     int32_t                     canvas_w = 0;
     int32_t                     canvas_h = 0;
@@ -505,6 +538,8 @@ struct FrameScene {
 
     void clear() noexcept {
         layers.clear();
+        lazy.clear();
+        census = false;
         affines.clear();
         canvas_w = 0;
         canvas_h = 0;
@@ -781,7 +816,19 @@ struct MaterializeResult {
     uint32_t tiles_done     = 0u;
     uint32_t tiles_deferred = 0u; // over gpu_playback_mat_budget_ms; retried next frame
     uint32_t elapsed_us     = 0u;
+    uint32_t calls          = 0u; // CSP callee invocations (EnsureRendered / EnsureMask)
     bool     ok             = true;
+    bool     faulted        = false; // SEH fault inside a CSP callee (I-SEH-LATCH tripped)
+    bool     refused        = false; // wrong thread / unknown UI TID / census scene / tripped sandbox
+    // I-MAT-INVAL: surfaces whose tiles the callee may have rewritten (caller bumps epochs per touched
+    // TileEntry, evicts them from surface_cache_ and invalidates frame keys).
+    struct Touched {
+        SurfaceId sid{};
+        uint64_t  stable_key = 0ULL;
+        Lod       lod{ 0u };
+        int32_t   tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0; // surface-local tile rect at `lod` (exclusive)
+    };
+    std::vector<Touched> touched;
 };
 
 // Interface queried by pure `compile_frame` so compiler has zero D3D dependency
@@ -814,11 +861,17 @@ struct TileProgram {
     bool       exact    = true;
 };
 
+struct FramePlan;
+inline void note_stale(FramePlan& plan, SurfaceId sid, Lod lod, TileXY tile) noexcept;
+static constexpr size_t kMaxMatReqs = 4096u; // per-frame cap on recorded MaterializeReqs (has_stale is exact)
+
 struct FramePlan {
     std::vector<TileOp>          ops;
     std::vector<TileProgram>     programs;
     std::vector<StreamWant>      wants;
     std::vector<PlannedResample> resamples;
+    std::vector<MaterializeReq>  mat_reqs;   // PR 1C: Stale CspLazy tiles seen by the compiler (I-LAZY-OCC)
+    bool                         has_stale = false;
     uint32_t                     tiles_skipped_root_hit = 0u;
     uint32_t                     tiles_prefix_memo_hit  = 0u;
     uint32_t                     tiles_folder_memo_hit  = 0u;
@@ -831,6 +884,8 @@ struct FramePlan {
         programs.clear();
         wants.clear();
         resamples.clear();
+        mat_reqs.clear();
+        has_stale              = false;
         tiles_skipped_root_hit = 0u;
         tiles_prefix_memo_hit  = 0u;
         tiles_folder_memo_hit  = 0u;
@@ -839,6 +894,11 @@ struct FramePlan {
         memo_exhausted         = false;
     }
 };
+
+inline void note_stale(FramePlan& plan, SurfaceId sid, Lod lod, TileXY tile) noexcept {
+    plan.has_stale = true;
+    if (plan.mat_reqs.size() < kMaxMatReqs) plan.mat_reqs.push_back(MaterializeReq{ sid, lod, tile });
+}
 
 // Tracks rolling prefix hashes across frames so static prefixes & static folders
 // are memoized ONLY once they appear unchanged across >= 2 frames (zero wasted memo writes
@@ -1176,6 +1236,10 @@ struct ScopeEmitter {
                     if (!sd->tile_occupied_at_lod(src_lod, sx, sy)) continue;
                     any_occ = true;
                     TilePageFacts f = resolver.resolve_color(ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) });
+                    if (f.state == TileState::Stale) {
+                        note_stale(plan, ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) });
+                        tile_exact = false;
+                    }
                     if (f.missing_want) {
                         plan.wants.push_back(StreamWant{ ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) }, prio });
                         tile_exact = false;
@@ -1274,6 +1338,10 @@ struct ScopeEmitter {
                     continue;
                 }
                 qf[qi] = resolver.resolve_color(ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
+                if (qf[qi].state == TileState::Stale) {
+                    note_stale(plan, ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
+                    tile_exact = false;
+                }
                 if (qf[qi].missing_want) {
                     plan.wants.push_back(StreamWant{ ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
                     tile_exact = false;
@@ -1373,6 +1441,10 @@ struct ScopeEmitter {
                     }
                     TilePageFacts mf = resolver.resolve_mask(ls.mask[slot], Lod{ lod },
                         TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
+                    if (mf.state == TileState::Stale) {
+                        note_stale(plan, ls.mask[slot], Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
+                        tile_exact = false;
+                    }
                     if (mf.missing_want) {
                         plan.wants.push_back(StreamWant{ ls.mask[slot], Lod{ lod },
                             TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
@@ -1884,6 +1956,13 @@ inline void compile_frame_parallel(
 
         if (!po.plan.wants.empty()) {
             out_plan.wants.insert(out_plan.wants.end(), po.plan.wants.begin(), po.plan.wants.end());
+        }
+        if (po.plan.has_stale) {
+            out_plan.has_stale = true;
+            out_plan.all_exact = false;
+            const size_t room = (out_plan.mat_reqs.size() < kMaxMatReqs) ? (kMaxMatReqs - out_plan.mat_reqs.size()) : 0u;
+            const size_t n = std::min(room, po.plan.mat_reqs.size());
+            out_plan.mat_reqs.insert(out_plan.mat_reqs.end(), po.plan.mat_reqs.begin(), po.plan.mat_reqs.begin() + static_cast<ptrdiff_t>(n));
         }
         if (out_plan.memo_exhausted) continue;
 

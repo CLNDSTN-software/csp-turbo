@@ -252,6 +252,7 @@ PWDoCommandStack::ListInsertBefore=0x19EA6B0
 PWFloodFill::RenderRefRect=0x2793BD0
 PWIcon::Create=0x1A08D50
 PWIconEntry::Ctor=0x1A45A30
+PWLayer::EnsureMask=0x25B2DB0
 PWLayer::EnsureRendered=0x25A8260
 PWLayer::GetPropCb20=0x23D1FC0
 PWLayer::GetPropPtr=0x23D21E0

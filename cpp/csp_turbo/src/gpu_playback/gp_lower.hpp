@@ -189,6 +189,11 @@ struct LayerFacts {
     bool     has_world_xform   = false; // composed world transform is not identity
     bool     has_mask_surface  = false;
 
+    // --- PR 1C (Header stage) ---
+    bool     has_enabled_mask  = false; // IsMaskEnabled && ([+0xC8] || [+0x98]) on this layer itself
+    // --- PR 1C (Final stage) --- the Header plan's lazy feature (FeatureId::None for eager layers)
+    FeatureId lazy_feature     = FeatureId::None;
+
     ColorizeSpec colorize{};
 };
 
@@ -207,6 +212,7 @@ struct LayerPlan {
     XformKind     xform      = XformKind::Identity;
     SurfaceOrigin origin     = SurfaceOrigin::CspEager;
 
+    constexpr bool lazy()     const noexcept { return origin == SurfaceOrigin::CspLazy; }
     constexpr bool accepted() const noexcept { return action == PlanAction::Accept; }
     constexpr bool rejected() const noexcept { return action == PlanAction::Reject; }
     constexpr bool skipped()  const noexcept { return action == PlanAction::Skip; }
@@ -215,6 +221,9 @@ struct LayerPlan {
 struct FeaturePolicy {
     uint32_t feature_mask = 0xFFFFFFFFu; // bit i = FeatureId i enabled
     Rung     cap[kFeatureCount]{};       // max rung the build supports for each feature
+    // I-SEH-LATCH: once CspSandbox faulted inside a CSP callee, every Rung::Lazy feature is Stock for
+    // the rest of the process (no further EnsureRendered / EnsureMask calls).
+    bool     lazy_disabled = false;
 
     // Today's capability: the four native features run natively, everything else is Stock.
     static constexpr FeaturePolicy pr1a_default(uint32_t mask = 0xFFFFFFFFu) noexcept {
@@ -238,8 +247,24 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 1C capability: CSP-materialized lazy surfaces (CspSandbox + ScopedCspMaterializeOp). Static and
+    // animated 3D, vector/text/balloon, keyframed masked layers and non-affine/mesh keyframes (RenderCache)
+    // lower at Rung::Lazy; each keeps its kill-switch bit (7..11) and `sandbox_tripped` forces all to Stock.
+    static constexpr FeaturePolicy pr1c_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        FeaturePolicy p = pr1b_default(mask);
+        p.cap[static_cast<uint32_t>(FeatureId::LazyStatic3D)]      = Rung::Lazy;
+        p.cap[static_cast<uint32_t>(FeatureId::LazyAnimated3D)]    = Rung::Lazy;
+        p.cap[static_cast<uint32_t>(FeatureId::LazyVectorText)]    = Rung::Lazy;
+        p.cap[static_cast<uint32_t>(FeatureId::KeyframedMask)]     = Rung::Lazy;
+        p.cap[static_cast<uint32_t>(FeatureId::NonAffineKeyframe)] = Rung::Lazy;
+        p.lazy_disabled = sandbox_tripped;
+        return p;
+    }
+
     // The policy the shipping renderer uses.
-    static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu) noexcept { return pr1b_default(mask); }
+    static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        return pr1c_default(mask, sandbox_tripped);
+    }
 
     constexpr bool enabled(FeatureId f) const noexcept {
         return f != FeatureId::None && static_cast<uint32_t>(f) < kFeatureCount &&
@@ -251,7 +276,9 @@ struct FeaturePolicy {
         if (!enabled(f)) return Rung::Stock;
         const Rung d = feature_default_rung(f);
         const Rung c = cap[static_cast<uint32_t>(f)];
-        return (static_cast<uint8_t>(c) > static_cast<uint8_t>(d)) ? c : d;
+        const Rung r = (static_cast<uint8_t>(c) > static_cast<uint8_t>(d)) ? c : d;
+        if (lazy_disabled && r == Rung::Lazy) return Rung::Stock; // I-SEH-LATCH
+        return r;
     }
 
     // Deterministic FNV-1a over the *effective* rung table, so two policies that lower every
@@ -303,21 +330,38 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 if (pol.effective(fx) == Rung::Stock) return plan_reject(fx, kIneligLayerFx5DE, pol);
             }
             if (f.has_prop_640) return plan_reject(FeatureId::None, kIneligCustomProp640, pol);
+            FeatureId lazy_feat = FeatureId::None;
             if (f.is_3d || f.is_vector || f.is_text) {
+                // LazyStatic3D (prop_840 == 0) and LazyAnimated3D (prop_840 != 0) are separate kill switches.
                 const FeatureId lz = f.is_3d ? (f.has_keyframes ? FeatureId::LazyAnimated3D : FeatureId::LazyStatic3D)
                                              : FeatureId::LazyVectorText;
                 if (pol.effective(lz) == Rung::Stock) return plan_reject(lz, kIneligUnmatSpecial, pol);
+                lazy_feat = lz;
             }
             if (f.is_correction && pol.effective(FeatureId::TonalCorrection) == Rung::Stock) {
                 return plan_reject(FeatureId::TonalCorrection, kIneligCorrectionLayer, pol);
             }
             if (f.is_nonvisual) return detail::plan_skip();
-            if (f.has_keyframes) {
+            if (lazy_feat != FeatureId::None) {
+                // 3D / vector / text: CSP's canvas-space render cache [layer+0xB8] read as CspLazy. Keyframes
+                // on such layers are baked into that cache by CSP (RenderCache: never re-transformed by us).
+                out.origin = SurfaceOrigin::CspLazy;
+                out.xform  = f.has_keyframes ? XformKind::RenderCache : XformKind::Identity;
+            } else if (f.has_keyframes) {
                 if (!f.kf_affine_ok) {
                     if (pol.effective(FeatureId::NonAffineKeyframe) == Rung::Stock) {
                         return plan_reject(FeatureId::NonAffineKeyframe, kIneligMeshKeyframe, pol);
                     }
-                    out.xform = XformKind::RenderCache;
+                    lazy_feat  = FeatureId::NonAffineKeyframe;
+                    out.xform  = XformKind::RenderCache;
+                    out.origin = SurfaceOrigin::CspLazy;
+                } else if (f.has_enabled_mask && !f.is_folder && !f.is_paper &&
+                           pol.effective(FeatureId::KeyframedMask) == Rung::Lazy) {
+                    // Keyframed masked raster: CSP-transformed color [+0xB8] (EnsureRendered) and mask [+0xC8]
+                    // (EnsureMask) are read untransformed -> stock-identical for linked AND unlinked masks.
+                    lazy_feat  = FeatureId::KeyframedMask;
+                    out.xform  = XformKind::RenderCache;
+                    out.origin = SurfaceOrigin::CspLazy;
                 } else {
                     out.xform = XformKind::Affine;
                 }
@@ -332,6 +376,11 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             if (detail::native_killed(kind, pol)) return plan_reject(kind, kIneligPolicyOff, pol);
             if (out.xform == XformKind::Affine && detail::native_killed(FeatureId::AffineKeyframe, pol)) {
                 return plan_reject(FeatureId::AffineKeyframe, kIneligPolicyOff, pol);
+            }
+            if (lazy_feat != FeatureId::None) {
+                out.feature = lazy_feat;
+                out.rung    = Rung::Lazy;
+                return out;
             }
             out.feature = kind;
             out.rung    = pol.effective(kind);
@@ -360,6 +409,16 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             return out;
         }
         case PlanStage::Final: {
+            // Lazy layers read CSP's canvas-space caches and never take our world transform: one with an
+            // inherited (ancestor folder) transform cannot be represented -> Stock with its legacy bit.
+            if (f.lazy_feature != FeatureId::None) {
+                if (f.has_world_xform) return plan_reject(f.lazy_feature, feature_inelig_bit(f.lazy_feature), pol);
+                out.feature = f.lazy_feature;
+                out.rung    = pol.effective(f.lazy_feature);
+                out.origin  = SurfaceOrigin::CspLazy;
+                if (out.rung == Rung::Stock) return plan_reject(f.lazy_feature, feature_inelig_bit(f.lazy_feature), pol);
+                return out;
+            }
             if (f.has_world_xform) {
                 out.xform = XformKind::Affine;
                 if (f.has_mask_surface && pol.effective(FeatureId::KeyframedMask) == Rung::Stock) {
@@ -417,6 +476,18 @@ constexpr LayerPlan plan_view(double dpi_scale, bool blank_white, bool color_pro
         }
     }
     return out;
+}
+
+// [layer+0xC8] canvas origin as EnsureMask (0x1425B2DB0) places it (verified disassembly):
+//   GetLayerOffset        (0x14233A4D0): L = [+0x180] + [+0x188]
+//   GetMaskRelativeOffset (0x142339A20): R = [+0x190] - [+0x188] + [+0x198]
+//   EnsureMask translates its rect by -L then -R  =>  origin = [+0x180] + [+0x190] + [+0x198].
+// Used by the PR 1C lazy (EnsureMask-materialized) mask path only; the eager path keeps its legacy
+// [+0x190] + [+0x198] until the Gate G1 live capture reconciles [+0x180].
+constexpr int32_t lazy_mask_origin(int32_t o180, int32_t o188, int32_t o190, int32_t o198) noexcept {
+    const int32_t layer_off = o180 + o188;
+    const int32_t rel_off   = o190 - o188 + o198;
+    return layer_off + rel_off;
 }
 
 // Layer mask enable gate (I-MASK-UNIQ): [layer+0x170] bit 1 = mask enabled, [layer+0x168] bit 17 =
