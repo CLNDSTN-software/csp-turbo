@@ -454,6 +454,7 @@ struct TlsBlitStage {
     int64_t   last_present_qpc     = 0;
     uint32_t  pan_high_streak      = 0;
     uint32_t  motion_fast_seq      = 0;
+    uint32_t  small_dib_streak     = 0;
 
     static inline void resolve_dwm_fns(DwmFlushFn& out_flush, DwmGetTimingFn& out_timing) noexcept {
         static std::atomic<int>            inited{0};
@@ -593,16 +594,32 @@ struct TlsBlitStage {
         last_present_qpc = 0;
         pan_high_streak = 0;
         motion_fast_seq = 0;
+        small_dib_streak = 0;
     }
 
     bool ensure(HDC ref_hdc, int32_t w, int32_t h) noexcept {
         if (w <= 0 || h <= 0 || w > 8192 || h > 4608) return false;
-        if (mem_dc && dib && bits && w <= cap_w && h <= cap_h) return true;
-
         const int32_t nw = ((w + 255) & ~255);
         const int32_t nh = ((h + 255) & ~255);
-        const int32_t alloc_w = (nw > cap_w) ? nw : cap_w;
-        const int32_t alloc_h = (nh > cap_h) ? nh : cap_h;
+        bool want_shrink = false;
+        if (mem_dc && dib && bits && w <= cap_w && h <= cap_h) {
+            // High-water DIB shrink: if a large canvas (e.g. 8K -> 144 MB DIB) grew this TLS stage
+            // and the user switched to a much smaller canvas (<= 25% area for 32 consecutive blits),
+            // shrink the DIB down cleanly to reclaim 100+ MB of stuck GDI memory!
+            const int64_t cap_area = static_cast<int64_t>(cap_w) * static_cast<int64_t>(cap_h);
+            const int64_t req_area = static_cast<int64_t>(nw) * static_cast<int64_t>(nh);
+            if (cap_area >= (2048LL * 2048LL) && req_area * 4LL <= cap_area) {
+                if (++small_dib_streak < 32u) return true;
+                want_shrink = true;
+            } else {
+                small_dib_streak = 0u;
+                return true;
+            }
+        }
+        small_dib_streak = 0u;
+
+        const int32_t alloc_w = want_shrink ? nw : ((nw > cap_w) ? nw : cap_w);
+        const int32_t alloc_h = want_shrink ? nh : ((nh > cap_h) ? nh : cap_h);
         if (alloc_w > 8192 || alloc_h > 4608) return false;
 
         if (!mem_dc) {

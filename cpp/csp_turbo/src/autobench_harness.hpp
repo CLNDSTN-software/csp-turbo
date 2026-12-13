@@ -115,7 +115,10 @@ public:
         stop();
         cbs_ = cbs;
         stop_.store(false, std::memory_order_release);
-        thread_ = CreateThread(nullptr, 0, &watcher_entry, this, 0, nullptr);
+        thread_ = CreateThread(
+            nullptr, 256u * 1024u, &watcher_entry, this,
+            STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr
+        );
         if (thread_) {
             SetThreadPriority(thread_, THREAD_PRIORITY_BELOW_NORMAL);
         }
@@ -1985,7 +1988,7 @@ private:
 
     void watcher_loop() noexcept {
         while (!stop_.load(std::memory_order_acquire)) {
-            Sleep(100);
+            Sleep(200);
             if (stop_.load(std::memory_order_acquire)) break;
             if (GetFileAttributesW(cmd_path()) == INVALID_FILE_ATTRIBUTES) continue;
 

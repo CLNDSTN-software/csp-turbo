@@ -747,6 +747,24 @@ public:
         clear_caches_locked();
     }
 
+    // Reclaims ~524 MB idle VRAM + separate D3D11 device + up to 256 MB ring RAM after 60s of inactivity
+    // (or 5s under system memory pressure). Re-initializes lazily on next GPU bicubic call with 0 parity impact.
+    bool maybe_reclaim_idle_vram(uint64_t now_ms, bool under_pressure, uint64_t idle_timeout_ms = 60000ULL) noexcept {
+        if (!initialized_atomic_.load(std::memory_order_acquire)) return false;
+        if (prewarm_running_.load(std::memory_order_acquire)) return false;
+        const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
+        const uint64_t eff = under_pressure ? 5000ULL : idle_timeout_ms;
+        if (last_ms > 0ULL && now_ms >= last_ms && (now_ms - last_ms) < eff) return false;
+        std::unique_lock<std::mutex> lk(mtx_, std::try_to_lock);
+        if (!lk.owns_lock() || !initialized_) return false;
+        // Re-check under lock so a concurrent dispatch can never be evicted mid-flight
+        const uint64_t last_locked = last_active_ms_.load(std::memory_order_relaxed);
+        if (last_locked > 0ULL && now_ms >= last_locked && (now_ms - last_locked) < eff) return false;
+        clear_caches_locked();
+        release_d3d_locked(false);
+        return true;
+    }
+
     void shutdown(bool process_terminating) noexcept {
         shutting_down_.store(true, std::memory_order_release);
         join_prewarm_thread(process_terminating);
@@ -841,6 +859,7 @@ public:
 
         const uint64_t fmt_sig = make_fmt_sig(req);
         const LayerKey lkey    = make_layer_key(req, render_rc, fmt_sig);
+        last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
 
         // ====================================================================
         // STEP 1: Check 64-slot Decoded Layer Prefetch Ring (~10 us, 0 GPU sync!)
@@ -1680,6 +1699,7 @@ private:
         active_pool_slots.store(static_cast<uint32_t>(pool_slots_), std::memory_order_relaxed);
         active_pool_used.store(0u, std::memory_order_relaxed);
         initialized_ = true;
+        last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
         initialized_atomic_.store(true, std::memory_order_release);
         return true;
     }
@@ -1720,6 +1740,7 @@ private:
     std::atomic<bool>                    prewarm_running_{false};
     std::atomic<bool>                    shutting_down_{false};
     std::atomic<bool>                    initialized_atomic_{false};
+    std::atomic<uint64_t>                last_active_ms_{0ULL};
     std::atomic<bool>                    session_thrash_bypass_{false};
     std::atomic<bool>                    permanently_disabled_{false};
     bool                                 initialized_         = false;

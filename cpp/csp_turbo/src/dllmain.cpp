@@ -2716,6 +2716,13 @@ static inline CommandBarGroupsConfig current_cmdbar_groups_cfg() noexcept {
     return c;
 }
 
+static std::atomic<uint64_t> g_last_interactive_ms{0ULL};
+static std::atomic<int32_t>  g_in_playback_prerender{0};
+
+static inline void note_interactive_activity() noexcept {
+    g_last_interactive_ms.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
 static void fg_timer_set(bool want_active) noexcept {
     const bool prev = g_fg_1ms_timer_active.exchange(want_active, std::memory_order_acq_rel);
     if (!prev && want_active) {
@@ -2740,7 +2747,18 @@ static void fg_timer_refresh_throttled(bool force = false) noexcept {
     HWND fg = GetForegroundWindow();
     DWORD fg_pid = 0;
     if (fg) GetWindowThreadProcessId(fg, &fg_pid);
-    fg_timer_set(fg_pid == GetCurrentProcessId());
+    if (fg_pid != GetCurrentProcessId()) {
+        fg_timer_set(false);
+        return;
+    }
+    // Activity-gated 1ms Windows kernel timer: keep 1ms tick while drawing, panning, zooming,
+    // or playing (and for 3s afterward), then drop cleanly back to OS default 15.6ms when idle
+    // so idle CSP stops draining laptop battery or waking every process at 1,000 Hz!
+    const uint64_t last_act = g_last_interactive_ms.load(std::memory_order_relaxed);
+    const bool recently_active = (last_act != 0ULL && now >= last_act && (now - last_act) < 3000ULL);
+    const bool playing = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) ||
+                         (g_in_playback_prerender.load(std::memory_order_relaxed) > 0);
+    fg_timer_set(recently_active || playing || timeline_3d_state().is_brush_down_active());
 }
 
 static uint32_t                   g_my_generation = 0;
@@ -2836,7 +2854,6 @@ static LoadPreCachedFrameFn      g_orig_load_precached_frame  = nullptr;
 static PlayMgrStartFn            g_orig_play_mgr_start        = nullptr;
 static PlayMgrStopFn             g_orig_play_mgr_stop         = nullptr;
 static PlayStartCmdFn            g_orig_play_start_cmd        = nullptr;
-static std::atomic<int32_t>      g_in_playback_prerender{0};
 static std::atomic<int32_t>      g_pool_prerender_warm_depth{0};
 struct ScopedPreRenderPoolWarm {
     bool active = false;
@@ -2958,6 +2975,13 @@ static void enforce_mem_pressure(bool force = false) noexcept {
     // 0. Release idle GPU bicubic host prefetch ring RAM under memory pressure before CSP swaps slabs!
     if (b.under_pressure || b.priv_usage_bytes > b.mem_limit_bytes) {
         g_gpu_bicubic.release_ring_host_ram();
+        const uint64_t cur_3d = g_render3d_cache.bytes_used();
+        if (cur_3d > 0ULL) {
+            const size_t target_3d = b.pause_comp_cache ? 0u : static_cast<size_t>(std::min<uint64_t>(b.eff_comp_cache_bytes / 4ULL, 128ULL * 1024ULL * 1024ULL));
+            if (cur_3d > target_3d + (16ULL * 1024ULL * 1024ULL)) {
+                g_render3d_cache.trim_to_bytes(target_3d);
+            }
+        }
     }
 
     // 1. Dynamically steer VirtualTileSlabPool (E27) — 100% Gen-0 ABI-safe!
@@ -3812,13 +3836,19 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
     bool reload_was_down  = false;
     bool auto_opened_panel = false;
 
-    uint64_t last_title_ms = 0;
-    uint64_t last_ini_ms   = 0;
-    uint64_t last_dll_ms   = 0;
-    uint64_t last_stats_ms = 0;
+    uint64_t last_title_ms       = 0;
+    uint64_t last_ini_ms         = 0;
+    uint64_t last_dll_ms         = 0;
+    uint64_t last_stats_ms       = 0;
+    uint64_t last_idle_check_ms  = 0;
+    uint64_t last_stats_sig      = 0;
+    bool     posted_idle_reclaim = false;
 
     while (!g_stop_flusher.load(std::memory_order_relaxed)) {
-        Sleep(50);
+        const bool is_fg = is_csp_foreground();
+        const bool hud_active = g_playback_scrub.is_hud_visible(nullptr, g_cfg, g_cfg_ext);
+        // Adaptive sleep: 50ms only while HUD pill expires, 100ms foreground idle, 500ms backgrounded (10x fewer wakeups!)
+        Sleep(hud_active ? 50u : (is_fg ? 100u : 500u));
         const uint64_t now = GetTickCount64();
 
         if (!auto_opened_panel && g_cfg.features_panel_open_on_start &&
@@ -3828,7 +3858,7 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
             request_features_panel_action(2); // show on UI thread
         }
 
-        if (g_cfg.enable_hotkey_toggle && is_csp_foreground()) {
+        if (g_cfg.enable_hotkey_toggle && is_fg) {
             const bool ctrl_down   = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool alt_down    = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
             const bool tog_down    = (g_cfg.toggle_vk != 0) && ctrl_down && alt_down && ((GetAsyncKeyState(static_cast<int>(g_cfg.toggle_vk)) & 0x8000) != 0);
@@ -3924,7 +3954,8 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
             false
         );
 
-        if (now - last_ini_ms >= 500ULL) {
+        const uint64_t ini_interval_ms = is_fg ? 1000ULL : 2500ULL;
+        if (now - last_ini_ms >= ini_interval_ms) {
             last_ini_ms = now;
             reload_runtime_config_if_changed(last_ini_mtime);
         }
@@ -3934,10 +3965,51 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
             refresh_title_tag();
         }
 
+        // Periodic idle resource housekeeping (every 3s): release 1ms kernel timer when idle >3s,
+        // reclaim idle Engine 81c VRAM (60s), drain idle VirtualTileSlabPool (60s), and wake active
+        // Gen UI thread once after 45s idle so Engine 82 frees its 1-2 GB VRAM even with zero mouse input!
+        if (now - last_idle_check_ms >= 3000ULL) {
+            last_idle_check_ms = now;
+            fg_timer_refresh_throttled(false);
+            const bool mp = g_mem_pressure.under_pressure();
+            g_gpu_bicubic.maybe_reclaim_idle_vram(now, mp);
+            const uint64_t last_act = g_last_interactive_ms.load(std::memory_order_relaxed);
+            const bool idle_45s = (last_act == 0ULL) || (now >= last_act && (now - last_act) >= 45000ULL);
+            const bool idle_60s = (last_act == 0ULL) || (now >= last_act && (now - last_act) >= 60000ULL);
+            if (!idle_45s) {
+                posted_idle_reclaim = false;
+            } else if (!posted_idle_reclaim) {
+                posted_idle_reclaim = true;
+                HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
+                if (mh && IsWindow(mh)) {
+                    PostMessageW(mh, SmoothViewportEngine::kMsgSmoothTick, 0, 0);
+                }
+            }
+            if (idle_60s && g_slab_pool.cached_bytes() > (32ULL * 1024ULL * 1024ULL)) {
+                if (g_mem_pressure.try_begin_drain()) {
+                    g_slab_pool.drain();
+                    g_stats.slab_pool_bytes.store(g_slab_pool.cached_bytes(), std::memory_order_relaxed);
+                    g_mem_pressure.end_drain();
+                }
+            }
+        }
+
         const uint64_t flush_ms = static_cast<uint64_t>(g_cfg.stats_flush_interval_sec > 0 ? g_cfg.stats_flush_interval_sec : 10u) * 1000ULL;
         if (g_cfg.enable_stats && (now - last_stats_ms >= flush_ms)) {
             last_stats_ms = now;
-            write_stats_snapshot(paths::stats_path(), g_stats, g_active_gen_cb.version_str ? g_active_gen_cb.version_str : kTurboVersionStr);
+            // Skip redundant SSD rewrites while idle if counters have not changed!
+            const uint64_t sig =
+                g_stats.total_calls.load(std::memory_order_relaxed) ^
+                (g_stats.comp_cache_hits.load(std::memory_order_relaxed) * 31ULL) ^
+                (g_stats.comp_cache_misses.load(std::memory_order_relaxed) * 131ULL) ^
+                (g_stats.slab_pool_hits.load(std::memory_order_relaxed) * 257ULL) ^
+                (g_stats.screen_blit_batches.load(std::memory_order_relaxed) * 521ULL) ^
+                (g_stats.toggle_count.load(std::memory_order_relaxed) * 1031ULL) ^
+                (g_stats.live_enabled.load(std::memory_order_relaxed) ? 1ULL : 0ULL);
+            if (sig != last_stats_sig) {
+                last_stats_sig = sig;
+                write_stats_snapshot(paths::stats_path(), g_stats, g_active_gen_cb.version_str ? g_active_gen_cb.version_str : kTurboVersionStr);
+            }
         }
     }
     return 0;
@@ -4087,6 +4159,10 @@ static void __fastcall detour_pw_block_render(PWBlockRender* br) {
             chosen(br);
             did_mt = false;
         } else {
+            if (g_cfg.worker_threads >= 2 &&
+                static_cast<int64_t>(br->width) * static_cast<int64_t>(br->height) >= g_cfg.mt_min_pixels) {
+                g_pool.ensure_init(g_cfg.worker_threads);
+            }
             did_mt = g_pool.dispatch_strips(br, chosen, g_cfg.mt_min_pixels);
         }
         handled = true;
@@ -8627,6 +8703,11 @@ static HWND resolve_csp_owner_hwnd() noexcept {
 
 // Per-generation callback table helpers (each generation binds its own local instances!)
 static void gen_cb_on_smooth_tick() {
+    // Also opportunistically reclaim idle Engine 82 / 81c VRAM on the UI thread (zero D3D thread races!)
+    const uint64_t now = GetTickCount64();
+    const bool mp = g_mem_pressure.under_pressure();
+    g_gpu_playback.maybe_reclaim_idle_vram(now, g_d3d11_presenter, mp);
+    g_gpu_bicubic.maybe_reclaim_idle_vram(now, mp);
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.smooth_zoom_rotate) {
         g_smooth_viewport.on_tick_ui_thread(
             g_orig_canvas_set_zoom, g_orig_canvas_set_rot, g_stats, g_cfg.enable_stats
@@ -8665,6 +8746,7 @@ static void gen_cb_on_clear_caches() {
     g_tl_find_track_cache.clear();
     g_tl_layer_color_cache.clear();
     g_tl_scroll_cache.release_all();
+    g_gpu_playback.release_all(g_d3d11_presenter, false);
     g_gpu_bicubic.reset_caches();
 }
 
@@ -8672,8 +8754,12 @@ static void gen_cb_on_deactivate() {
     g_wave_b_deactivated.store(true, std::memory_order_release);
     g_autobench.stop();
     g_wmpaint_sampler.stop_and_wait();
+    // Release Engine 82 VRAM BEFORE shutting down D3D11FlipPresenter's shared ID3D11Device!
+    g_gpu_playback.release_all(g_d3d11_presenter, false);
     g_d3d11_presenter.shutdown(false);
     g_gpu_bicubic.shutdown(false);
+    g_redo_recovery.shutdown_release_all();
+    sf::fill::smart::clearSmartFillScratchPool();
     g_guide_layer_cache.clear();
     g_layer_propset_fast.clear_cache();
     g_tl_scroll_cache.release_all();
@@ -9090,6 +9176,7 @@ static int32_t __fastcall detour_resample_rect(
                 g_gpu_bicubic.bypass_interactive.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        g_resample_pool.ensure_init(0, true, 1500u, false);
         return g_resample_rect.resample_rect(
             g_orig_resample_rect, &g_resample_pool, self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y,
             g_cfg.enable_stats, gpu_eng
@@ -10946,9 +11033,25 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 g_fast_canvas_pool.set_in_frame(true);
             }
         } else if (msg->message == WM_ACTIVATEAPP || msg->message == WM_SETFOCUS || msg->message == WM_KILLFOCUS) {
+            if (msg->message == WM_SETFOCUS || (msg->message == WM_ACTIVATEAPP && msg->wParam != 0)) {
+                note_interactive_activity();
+            }
             fg_timer_refresh_throttled(true);
-        } else if (msg->message == WM_MOUSEMOVE || msg->message == WM_LBUTTONDOWN || msg->message == WM_MOUSEWHEEL) {
+        } else if (msg->message == WM_MOUSEMOVE || msg->message == WM_LBUTTONDOWN || msg->message == WM_MOUSEWHEEL ||
+                   msg->message == WM_KEYDOWN || msg->message == 0x7FF0u || msg->message == 0x0246u) {
+            note_interactive_activity();
             fg_timer_refresh_throttled(false);
+        }
+        // Lightweight UI-thread idle VRAM reclaim check (throttled to once every 5s -> ~2ns fast-path!)
+        {
+            static uint64_t s_last_vram_reclaim_ms = 0ULL;
+            const uint64_t now_r = GetTickCount64();
+            if (now_r >= s_last_vram_reclaim_ms + 5000ULL) {
+                s_last_vram_reclaim_ms = now_r;
+                const bool mp = g_mem_pressure.under_pressure();
+                g_gpu_playback.maybe_reclaim_idle_vram(now_r, g_d3d11_presenter, mp);
+                g_gpu_bicubic.maybe_reclaim_idle_vram(now_r, mp);
+            }
         }
         // v3.7.6: Run UI-thread LMB/Pen/Capture/Display state sync BEFORE Feature 8/10 early returns so
         // consumed WM_LBUTTONUP / WM_POINTERUP events NEVER leave lmb_down_hint, lmb_scrub_hold, or
@@ -13483,12 +13586,9 @@ static void initialize_once() {
 
     init_turbo_luts();
     boost_csp_process_priority_if_normal();
-    if (g_cfg.worker_threads >= 2) {
-        g_pool.init(g_cfg.worker_threads);
-    }
-    g_pfor_pool.init(g_cfg.parallel_for_threads >= 2 ? g_cfg.parallel_for_threads : 8u);
+    // Lazy pool discipline: g_pfor_pool is superseded by g_fast_canvas_pool (0 zombie threads!),
+    // while g_pool and g_resample_pool initialize lazily on first use (saves ~23 idle threads at startup!).
     g_fast_canvas_pool.init(g_cfg.parallel_for_threads);
-    g_resample_pool.init(0, true, 1500u, false);
     fg_timer_refresh_throttled(true);
 
     HMODULE hMain = GetModuleHandleW(nullptr);
@@ -13589,7 +13689,7 @@ static void initialize_once() {
         g_d3d11_presenter
     );
     g_macro_3d.init(base);
-    g_render3d_cache.init(base, 1024u);
+    g_render3d_cache.init(base, 512u);
     g_smart_fill.init(base);
     g_smart_fill.on_settings_changed(
         g_cfg.enabled && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
@@ -13631,14 +13731,14 @@ static void initialize_once() {
     log_init(msg);
 
 #ifdef CSP_TURBO_SINGLE_DLL
-    g_flusher_thread = CreateThread(nullptr, 0, stats_flusher_proc, nullptr, 0, nullptr);
+    g_flusher_thread = CreateThread(nullptr, 256u * 1024u, stats_flusher_proc, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
 #else
     g_profiler.set_recorder_enabled(g_cfg.profile_ring_enabled);
     g_profiler.set_auto_write_enabled(g_cfg.profile_auto_write);
     g_profiler.set_auto_write_config(paths::live_profile_path(), g_exe_base, g_cfg.profile_duration_sec, &g_stats.auto_profile_flushes);
     g_profiler.set_recorder_interval_ms(g_cfg.profile_ring_interval_ms);
-    g_recorder_thread = CreateThread(nullptr, 0, flight_recorder_proc, nullptr, 0, nullptr);
-    g_flusher_thread  = CreateThread(nullptr, 0, stats_flusher_proc, nullptr, 0, nullptr);
+    g_recorder_thread = CreateThread(nullptr, 256u * 1024u, flight_recorder_proc, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    g_flusher_thread  = CreateThread(nullptr, 256u * 1024u, stats_flusher_proc, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     g_autobench.start(make_autobench_callbacks());
 #endif
 }
@@ -13688,6 +13788,18 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     if (g_hot_pool) {
         InlineHookX64::set_hot_reload_pool(g_hot_pool, g_my_generation);
     }
+    // Batch-pack all ~166 hook trampolines into ~4 contiguous 4 KiB W^X pages inside one 64 KiB VA slab!
+    InlineHookX64::begin_trampoline_batch();
+    struct TrampBatchGuard {
+        bool active = true;
+        void commit() noexcept {
+            if (active) {
+                active = false;
+                InlineHookX64::end_trampoline_batch();
+            }
+        }
+        ~TrampBatchGuard() noexcept { commit(); }
+    } tramp_batch_guard;
 
     int active = 0;
 
@@ -15446,6 +15558,8 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         flush_wave_b_stats_log(true);
     }
 
+    // Atomically lock packed trampoline pages RX & patch targets BEFORE switching detours live!
+    tramp_batch_guard.commit();
     // Atomically activate ALL hooks for this generation (and bypass any removed slots from older gens!)
     if (g_hot_pool) {
         g_hot_pool->commit_generation(g_my_generation);
@@ -15557,7 +15671,6 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     init_turbo_luts();
     boost_csp_process_priority_if_normal();
     g_fast_canvas_pool.init(g_cfg.parallel_for_threads);
-    g_resample_pool.init(0, true, 1500u, false);
     fg_timer_refresh_throttled(true);
     g_ui_cache.init(base);
     g_sqlite_turbo.init(base);
@@ -15629,7 +15742,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
         g_d3d11_presenter
     );
     g_macro_3d.init(base);
-    g_render3d_cache.init(base, 1024u);
+    g_render3d_cache.init(base, 512u);
     g_unpremul_3d.init(base);
     g_smart_fill.init(base);
     g_smart_fill.on_settings_changed(
