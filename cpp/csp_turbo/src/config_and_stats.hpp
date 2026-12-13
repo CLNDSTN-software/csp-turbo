@@ -305,6 +305,8 @@ struct TurboConfigExt {
     uint32_t gpu_playback_feature_mask      = 0xFFFFFFFFu;
     uint32_t gpu_playback_mat_budget_ms     = 2u;   // 0..16 ms UI-thread materialize budget per frame (PR 1C+)
     uint32_t gpu_playback_lut_vram_mb       = 32u;  // 8..256 MB LutBank + proof LUT VRAM reserve (PR 2A+)
+    // v1.0.3 Experimental (General / Layer palette): dim the eye icon of layers with no canvas data
+    bool     exp_dim_empty_layer_eye        = true;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1054,6 +1056,7 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_mat_budget_ms", 2, ini_path), 0, 16));
     ext.gpu_playback_lut_vram_mb       = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_lut_vram_mb", 32, ini_path), 8, 256));
+    ext.exp_dim_empty_layer_eye        = GetPrivateProfileIntW(L"csp_turbo", L"exp_dim_empty_layer_eye", 1, ini_path) != 0;
     return ext;
 }
 
@@ -1247,6 +1250,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         }
         add_u32 ("gpu_playback_mat_budget_ms",          std::min<uint32_t>(ext->gpu_playback_mat_budget_ms, 16u));
         add_u32 ("gpu_playback_lut_vram_mb",            std::clamp<uint32_t>(ext->gpu_playback_lut_vram_mb, 8u, 256u));
+        add_bool("exp_dim_empty_layer_eye",             ext->exp_dim_empty_layer_eye);
     }
 
     std::string existing;

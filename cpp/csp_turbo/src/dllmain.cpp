@@ -45,6 +45,7 @@
 #include "vertical_panel_dock.hpp"
 #include "autobench_harness.hpp"
 #include "version_and_trace.hpp"
+#include "empty_layer_eye.hpp"
 #include "hot_reload.hpp"
 
 #include <algorithm>
@@ -929,6 +930,19 @@ static constexpr uint8_t  kPrologueTlLayoutDraw[21] = {
     0x41, 0x56,                               // push r14
     0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00  // sub rsp, 90h
 };
+// Experimental (General): URLayerListView::Draw (5.2.1.0 @ 0x140AD6200) = URLayerListView vtable
+// (0x4B96630) slot 45 - draws the Layer palette eye column. 16B clean prologue (0 RIP-rel).
+static constexpr uint64_t kRvaLayerListDraw = 0xAD6200ULL;
+static constexpr uint8_t  kPrologueLayerListDraw[16] = {
+    0x48, 0x8B, 0xC4,                         // mov rax, rsp
+    0x48, 0x89, 0x58, 0x18,                   // mov [rax+18h], rbx
+    0x55,                                     // push rbp
+    0x56,                                     // push rsi
+    0x57,                                     // push rdi
+    0x41, 0x54,                               // push r12
+    0x41, 0x55,                               // push r13
+    0x41, 0x56                                // push r14
+};
 // Feature 12 (v3.7.0, Experimental): Timeline Folder Ctrl/Alt Click
 // PWTimeLineController::SetTrackOpenImpl (5.2.1.0 @ 0x142BBDDA0) - 15B clean prologue (0 RIP-rel)
 static constexpr uint64_t kRvaTlSetTrackOpenImpl = 0x2BBDDA0ULL;
@@ -1262,6 +1276,17 @@ static InlineHookX64        g_tl_ruler_draw_hook;
 static InlineHookX64        g_tl_layout_draw_hook;
 static TimelineRulerDrawFn  g_orig_tl_ruler_draw        = nullptr;
 static TimelineLayoutDrawFn g_orig_tl_layout_draw       = nullptr;
+// Experimental (General): Dim eye icon on empty layers (URLayerListView::Draw)
+using LayerListDrawFn = void(__fastcall*)(void* view, void* gc);
+static InlineHookX64        g_layer_list_draw_hook;
+static LayerListDrawFn      g_orig_layer_list_draw      = nullptr;
+static EmptyLayerEyeEngine  g_empty_eye;
+static EmptyLayerEyeView    g_empty_eye_view;
+static void*                g_empty_eye_last_view       = nullptr;
+static int32_t              g_empty_eye_draw_depth      = 0;
+static bool                 g_empty_eye_bound           = false;
+static bool                 g_empty_eye_recheck_posted  = false;
+static void empty_eye_on_settings_changed() noexcept;
 static TimelineTempLoopEngine g_temp_loop;
 static LayerSelectPopup        g_layer_select_popup;
 static CommandBarGroupsEngine  g_cmdbar_groups;
@@ -3441,6 +3466,7 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     g_temp_loop.on_settings_changed(eff_on && g_cfg_ext.feature_temp_loop);
     g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
+    empty_eye_on_settings_changed();
     g_smart_fill.on_settings_changed(
         eff_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
         g_cfg_ext.smart_fill_gap_suggestions != 0u
@@ -3742,6 +3768,7 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
 
 static constexpr UINT kMsgFeaturesPanelAction = WM_APP + 0x55;
 static constexpr UINT kMsgHotReload           = WM_APP + 0x56;
+static constexpr UINT kMsgEmptyEyeRecheck     = WM_APP + 0x7A;
 
 struct PendingHotReload {
     HMODULE             mod = nullptr;
@@ -7510,6 +7537,7 @@ static void commit_prefs_from_ui(
         g_temp_loop.on_settings_changed(live_on && g_cfg_ext.feature_temp_loop);
         g_brush_size_lock.on_settings_changed(live_on && g_cfg_ext.exp_brush_size_lock);
         g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
+        empty_eye_on_settings_changed();
         if (!live_on || !g_cfg_ext.exp_shift_line_pressure) {
             shift_line_pressure_engine().cancel_deferred();
         }
@@ -7841,6 +7869,162 @@ static bool get_active_doc_root_sp_seh(void** out_root_ptr, void** out_root_ctrl
     return ok;
 }
 
+// ============================================================================
+// Experimental (General): Dim the Layer palette eye icon on layers with no canvas data.
+// Hooks URLayerListView::Draw (0xAD6200). Before CSP paints, every full-strength eye (state 0x11)
+// whose PWLayer holds no pixels is switched to CSP's own dimmed state (0x01, the "parent hidden"
+// look) and restored right after Draw returns, so the dim is drawn by CSP itself (native tint,
+// theme-correct icon variant, DPI scaling). Off / Stock Mode = pure pass-through.
+// ============================================================================
+static inline bool empty_eye_live_on() noexcept {
+    return g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled && g_cfg_ext.exp_dim_empty_layer_eye;
+}
+
+static inline bool empty_eye_on_ui_thread() noexcept {
+    const DWORD ui = g_ui_tid.load(std::memory_order_relaxed);
+    return ui == 0 || ui == GetCurrentThreadId();
+}
+
+static void empty_eye_bind_once() noexcept {
+    if (g_empty_eye_bound) return;
+    EmptyLayerEyeEngine::Bindings b{};
+    b.te_lock_read     = g_sym_table.helper_fn<EmptyLayerEyeEngine::TeLockReadFn>("TileEntry::LockRead");
+    b.te_unlock_read   = g_sym_table.helper_fn<EmptyLayerEyeEngine::TeUnlockReadFn>("TileEntry::UnlockRead");
+    b.has_prop         = g_sym_table.helper_fn<EmptyLayerEyeEngine::HasPropFn>("PWLayer::HasProp");
+    b.get_prop_ptr     = g_sym_table.helper_fn<EmptyLayerEyeEngine::GetPropPtrFn>("PWLayer::GetPropPtr");
+    b.off_folder_flags = g_csp_structs.pwlayer_folder_flags;
+    b.off_children_beg = g_csp_structs.pwlayer_children_beg;
+    b.off_children_end = g_csp_structs.pwlayer_children_end;
+    g_empty_eye.bind(b);
+    g_empty_eye_bound = true;
+}
+
+// Changes on every undoable edit (stroke, erase, fill, clear and undo/redo bump both gens) and on
+// the first outside-composite tile write of an edit episode.
+static uint64_t empty_eye_epoch() noexcept {
+    const uint64_t a = g_canvas_content_gen.load(std::memory_order_acquire);
+    const uint64_t b = g_gpu_scene_gen.load(std::memory_order_acquire);
+    return (a * 0x9E3779B97F4A7C15ULL) ^ (b * 0xBF58476D1CE4E5B9ULL) ^ (a >> 7);
+}
+
+static bool empty_eye_is_layer_list_view_seh(void* view) noexcept {
+    void** vt = g_sym_table.vtable_ptr("URLayerListView");
+    if (!view || !vt) return false;
+    __try {
+        return *reinterpret_cast<void** const*>(view) == vt;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void empty_eye_invalidate_view(void* view) noexcept {
+    using ViewInvalidateFn = void(__fastcall*)(void* view);
+    auto fn = g_sym_table.helper_fn<ViewInvalidateFn>("PWView::Invalidate");
+    if (!fn || !view) return;
+    __try {
+        fn(view);
+        ++g_empty_eye.stats().invalidates;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ++g_empty_eye.stats().faults;
+    }
+}
+
+static bool empty_eye_prepare_key_map() noexcept {
+    void* root = nullptr;
+    void* root_ctrl = nullptr;
+    if (!get_active_doc_root_sp_seh(&root, &root_ctrl) || !root) return false;
+    return g_empty_eye_view.rebuild_key_map(static_cast<const uint8_t*>(root), g_empty_eye.bindings());
+}
+
+// Posts a deferred recheck (outside CSP's current call stack) of the last-painted Layer palette.
+static void empty_eye_post_recheck() noexcept {
+    if (g_empty_eye_recheck_posted || !g_empty_eye_last_view) return;
+    HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
+    if (mh && IsWindow(mh) && PostMessageW(mh, kMsgEmptyEyeRecheck, 0, 0)) {
+        g_empty_eye_recheck_posted = true;
+    }
+}
+
+// UI thread, from the message loop: re-evaluate the palette and repaint it only when an
+// empty <-> non-empty verdict flipped (or a budget-deferred layer still needs scanning).
+static void empty_eye_run_recheck() noexcept {
+    g_empty_eye_recheck_posted = false;
+    void* view = g_empty_eye_last_view;
+    if (!view || !empty_eye_live_on() || g_empty_eye_draw_depth > 0) return;
+    if (!empty_eye_is_layer_list_view_seh(view)) {
+        g_empty_eye_last_view = nullptr;
+        return;
+    }
+    empty_eye_bind_once();
+    if (!empty_eye_prepare_key_map()) return;
+    auto budget = EmptyLayerEyeEngine::make_budget(64u, 0.5);
+    const auto pr = g_empty_eye_view.run_pass(static_cast<const uint8_t*>(view), g_empty_eye, empty_eye_epoch(), budget, false);
+    if (pr.ok && (pr.flips > 0u || pr.deferred)) {
+        empty_eye_invalidate_view(view);
+    }
+}
+
+// Canvas content changed (undo notify): schedule a recheck on the UI message loop.
+static void empty_eye_on_content_changed() noexcept {
+    if (!g_empty_eye_last_view || !empty_eye_live_on() || !empty_eye_on_ui_thread()) return;
+    empty_eye_post_recheck();
+}
+
+// Settings / Stock Mode change: drop caches and repaint so the palette instantly returns to stock
+// (or picks the feature up again).
+static void empty_eye_on_settings_changed() noexcept {
+    g_empty_eye.clear_caches();
+    void* view = g_empty_eye_last_view;
+    if (view && empty_eye_on_ui_thread() && empty_eye_is_layer_list_view_seh(view)) {
+        empty_eye_invalidate_view(view);
+    }
+}
+
+struct EmptyEyeRestoreGuard {
+    ~EmptyEyeRestoreGuard() noexcept { g_empty_eye_view.restore(); }
+};
+
+static void __fastcall detour_layer_list_draw(void* view, void* gc) {
+    // Pure UI paint: CSP's palette offscreen writes must never look like canvas edits.
+    ScopedPureUiOverlayOp ui_op;
+    if (!view || g_empty_eye_draw_depth > 0 || !empty_eye_live_on() || !empty_eye_on_ui_thread()) {
+        g_orig_layer_list_draw(view, gc);
+        return;
+    }
+    empty_eye_bind_once();
+    g_empty_eye_last_view = view;
+    g_empty_eye_recheck_posted = false; // this paint re-evaluates everything; allow a fresh recheck post
+    ++g_empty_eye.stats().draw_calls;
+
+    LARGE_INTEGER q0{}, q1{}, qf{};
+    QueryPerformanceCounter(&q0);
+    EmptyLayerEyeView::PassResult pr{};
+    if (empty_eye_prepare_key_map()) {
+        auto budget = EmptyLayerEyeEngine::make_budget(64u, 0.5);
+        pr = g_empty_eye_view.run_pass(static_cast<const uint8_t*>(view), g_empty_eye, empty_eye_epoch(), budget, true);
+    }
+    QueryPerformanceCounter(&q1);
+    QueryPerformanceFrequency(&qf);
+    if (qf.QuadPart > 0) {
+        const uint64_t us = static_cast<uint64_t>((q1.QuadPart - q0.QuadPart) * 1000000LL / qf.QuadPart);
+        auto& st = g_empty_eye.stats();
+        st.last_pass_us = us;
+        if (us > st.max_pass_us) st.max_pass_us = us;
+    }
+
+    ++g_empty_eye_draw_depth;
+    {
+        EmptyEyeRestoreGuard restore_after_draw;
+        g_orig_layer_list_draw(view, gc);
+    }
+    --g_empty_eye_draw_depth;
+
+    // A flip may sit outside this paint's clip; a budget-deferred layer still needs scanning.
+    if (pr.ok && (pr.flips > 0u || pr.deferred)) {
+        empty_eye_post_recheck();
+    }
+}
+
 static bool get_active_layer_sp_seh(void** out_layer_ptr, void** out_layer_ctrl) noexcept {
     if (!out_layer_ptr || !out_layer_ctrl) return false;
     *out_layer_ptr  = nullptr;
@@ -8112,6 +8296,7 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+    empty_eye_on_content_changed();
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
     int32_t delay_ms = 0;
@@ -8216,6 +8401,7 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+    empty_eye_on_content_changed();
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
     // NotifyBatch is Undo (op_type=3) or Redo (op_type=4). If every action in the batch was recorded
@@ -9092,6 +9278,10 @@ static void do_hot_reload_on_ui_thread(PendingHotReload* pending) {
 static LRESULT CALLBACK ui_panel_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == kMsgHotReload) {
         do_hot_reload_on_ui_thread(reinterpret_cast<PendingHotReload*>(lp));
+        return 0;
+    }
+    if (msg == kMsgEmptyEyeRecheck) {
+        empty_eye_run_recheck();
         return 0;
     }
     if (msg == kMsgFeaturesPanelAction) {
@@ -12308,6 +12498,27 @@ static void write_wave_b_stats_file() noexcept {
                 g_cfg_ext.shift_line_max_pressure_pct,
                 slp.last_p_start,
                 slp.last_p_end);
+        }
+        {
+            const EmptyLayerEyeStats ele = g_empty_eye.stats();
+            std::fprintf(f, "empty_layer_eye: on=%d hooked=%d draws=%llu items=%llu dimmed=%llu non_empty=%llu unmapped=%llu cache_hits=%llu tile_scans=%llu tile_memo=%llu deferred=%llu flips=%llu invalidates=%llu faults=%llu pass_us=%llu max_pass_us=%llu keys=%zu\n",
+                empty_eye_live_on() ? 1 : 0,
+                g_orig_layer_list_draw ? 1 : 0,
+                static_cast<unsigned long long>(ele.draw_calls),
+                static_cast<unsigned long long>(ele.items_seen),
+                static_cast<unsigned long long>(ele.dimmed),
+                static_cast<unsigned long long>(ele.non_empty),
+                static_cast<unsigned long long>(ele.unmapped),
+                static_cast<unsigned long long>(ele.cache_hits),
+                static_cast<unsigned long long>(ele.tile_scans),
+                static_cast<unsigned long long>(ele.tile_memo_hits),
+                static_cast<unsigned long long>(ele.deferred),
+                static_cast<unsigned long long>(ele.flips),
+                static_cast<unsigned long long>(ele.invalidates),
+                static_cast<unsigned long long>(ele.faults),
+                static_cast<unsigned long long>(ele.last_pass_us),
+                static_cast<unsigned long long>(ele.max_pass_us),
+                g_empty_eye_view.key_count());
         }
         {
             const auto bsl = g_brush_size_lock.stats();
@@ -15589,6 +15800,26 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         } else if (!is_hot_reload) {
             log_init("[CSP-Turbo v3.5.34] Feature 10 SKIPPED: prologue mismatch.");
         }
+    }
+    // Experimental (General): Dim eye icon on empty layers (URLayerListView::Draw @ 0xAD6200)
+    if (g_sym_table.require_engine("Dim Eye on Empty Layers",
+            {"URLayerListView::Draw"},
+            {"TileEntry::LockRead", "TileEntry::UnlockRead", "PWLayer::HasProp", "PWLayer::GetPropPtr",
+             "PWView::Invalidate", "URApp::GetActiveCanvasModel"},
+            {"PWAppContextPtr"},
+            {"PWLayer.folder_flags", "PWLayer.children_beg", "PWLayer.children_end"},
+            {"URLayerListView"},
+            is_hot_reload ? nullptr : &log_init) &&
+        install_sym_hook(g_layer_list_draw_hook, base, "URLayerListView::Draw",
+                         reinterpret_cast<void*>(&detour_layer_list_draw),
+                         kRvaLayerListDraw, kPrologueLayerListDraw, sizeof(kPrologueLayerListDraw))) {
+        g_orig_layer_list_draw = reinterpret_cast<LayerListDrawFn>(g_layer_list_draw_hook.trampoline());
+        ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v1.0.3] Dim Eye on Empty Layers ACTIVE (Experimental): URLayerListView::Draw (0xAD6200).");
+        }
+    } else if (!is_hot_reload) {
+        log_init("[CSP-Turbo v1.0.3] Dim Eye on Empty Layers SKIPPED: prologue/symbol mismatch.");
     }
     // Feature 12 (v3.7.0, Experimental): Timeline Folder Ctrl/Alt Click
     if (g_sym_table.require_engine("Feature 12 (Timeline Folder Ctrl/Alt Click)",

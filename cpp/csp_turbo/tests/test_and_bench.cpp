@@ -45,6 +45,7 @@
 #include "running_file_history.hpp"
 #include "timeline_temp_loop.hpp"
 #include "version_and_trace.hpp"
+#include "empty_layer_eye.hpp"
 #include <cmath>
 
 #include <chrono>
@@ -11330,7 +11331,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_feature_mask) == 764u, "gpu_playback_feature_mask must be appended at the end!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_mat_budget_ms) == 768u, "gpu_playback_mat_budget_ms offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_lut_vram_mb) == 772u, "gpu_playback_lut_vram_mb offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 776u, "TurboConfigExt size unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 780u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -22341,6 +22342,332 @@ static int run_e82_pr1d_tests() {
     return fails;
 }
 
+// ============================================================================
+// Experimental (General): Dim eye icon on empty layers — EmptyLayerEyeEngine / EmptyLayerEyeView
+// Synthetic CSP 5.2.1.0 memory layout (PWLayer / PWOffscreenMipmap / level / PWOffscreen /
+// TileEntry[] / URLayerListView items) + mocked TileEntry::LockRead/UnlockRead & PWLayer::HasProp.
+// ============================================================================
+namespace empty_eye_test {
+
+struct MockTile {
+    std::vector<uint8_t> px = std::vector<uint8_t>(256u * 256u * 4u, 0u); // alpha plane first
+};
+
+static std::vector<std::pair<const uint8_t*, MockTile*>> g_tiles;
+static int g_locks = 0;
+static int g_unlocks = 0;
+static std::vector<std::pair<const uint8_t*, int32_t>> g_props;
+
+static uint8_t* __fastcall mock_lock(void* te) {
+    ++g_locks;
+    for (auto it = g_tiles.rbegin(); it != g_tiles.rend(); ++it) if (it->first == te) return it->second->px.data();
+    return nullptr;
+}
+static void __fastcall mock_unlock(void*) { ++g_unlocks; }
+static uint8_t __fastcall mock_has_prop(void* layer, int32_t prop) {
+    for (auto& p : g_props) if (p.first == layer && p.second == prop) return 1u;
+    return 0u;
+}
+static int32_t __fastcall mock_get_prop_ptr(void*, int32_t, void** out) {
+    if (out) *out = nullptr;
+    return 0;
+}
+
+struct Raster {
+    std::vector<uint8_t> layer   = std::vector<uint8_t>(0x400u, 0u);
+    std::vector<uint8_t> mipmap  = std::vector<uint8_t>(0x100u, 0u);
+    std::vector<uint8_t> level   = std::vector<uint8_t>(0x100u, 0u);
+    std::vector<uint8_t> off     = std::vector<uint8_t>(0x200u, 0u);
+    std::vector<uint8_t> tes;
+    std::vector<uint8_t> key     = std::vector<uint8_t>(0x40u, 0u); // [layer + 0xE8] sub-object
+    BoostSharedPtr       lvl_sp{};
+    std::vector<MockTile> tiles;
+    uint8_t              blocks[64]{};
+
+    template <typename T> static void put(std::vector<uint8_t>& b, size_t o, T v) { std::memcpy(b.data() + o, &v, sizeof(T)); }
+
+    void init(int32_t tx, int32_t ty, int32_t def_fill = 0, int32_t abpp = 1) {
+        const size_t n = static_cast<size_t>(tx) * static_cast<size_t>(ty);
+        tes.assign(n * 0x48u + 8u, 0u);
+        tiles.assign(n, MockTile{});
+        lvl_sp.ptr = level.data();
+        lvl_sp.ctrl = nullptr;
+        put<const void*>(mipmap, 0x68, &lvl_sp);
+        put<const void*>(mipmap, 0x70, (&lvl_sp) + 1);
+        put<const void*>(level, 0x68, off.data());
+        put<int32_t>(off, 0x90, tx);
+        put<int32_t>(off, 0x94, ty);
+        put<int32_t>(off, 0x9C, abpp);
+        put<int32_t>(off, 0xC0, 256);
+        put<int32_t>(off, 0xC4, 256);
+        put<int32_t>(off, 0xD8, def_fill);
+        put<const void*>(off, 0x100, n ? tes.data() : nullptr);
+        put<const void*>(off, 0x108, n ? tes.data() + n * 0x48u : nullptr);
+        put<const void*>(layer, 0xB8, mipmap.data());
+        put<const void*>(layer, 0xE8, key.data());
+        for (size_t i = 0; i < n; ++i) g_tiles.push_back({ tes.data() + i * 0x48u, &tiles[i] });
+    }
+    uint8_t* te(size_t i) { return tes.data() + i * 0x48u; }
+    void alloc_tile(size_t i) { put<const void*>(tes, i * 0x48u + 0x38u, &blocks[i % 64]); }
+    void bump_rev(size_t i) {
+        uint32_t r = 0; std::memcpy(&r, te(i) + 0x30, 4); ++r; std::memcpy(te(i) + 0x30, &r, 4);
+    }
+    const uint8_t* L() const { return layer.data(); }
+};
+
+struct Folder {
+    std::vector<uint8_t>        layer = std::vector<uint8_t>(0x400u, 0u);
+    std::vector<uint8_t>        key   = std::vector<uint8_t>(0x40u, 0u);
+    std::vector<BoostSharedPtr> kids;
+    void set_children(const std::vector<const uint8_t*>& ch) {
+        kids.clear();
+        for (auto* c : ch) kids.push_back(BoostSharedPtr{ const_cast<uint8_t*>(c), nullptr });
+        uint32_t ff = 1u;
+        std::memcpy(layer.data() + 0x1C4, &ff, 4);
+        const BoostSharedPtr* b = kids.empty() ? nullptr : kids.data();
+        const BoostSharedPtr* e = kids.empty() ? nullptr : kids.data() + kids.size();
+        std::memcpy(layer.data() + 0x1E8, &b, 8);
+        std::memcpy(layer.data() + 0x1F0, &e, 8);
+        const void* k = key.data();
+        std::memcpy(layer.data() + 0xE8, &k, 8);
+    }
+    const uint8_t* L() const { return layer.data(); }
+};
+
+} // namespace empty_eye_test
+
+static int run_empty_layer_eye_tests() {
+    using namespace empty_eye_test;
+    using V = EmptyLayerEyeEngine::Verdict;
+    std::printf("=== EMPTY LAYER EYE: dim eye icon on layers with no canvas data ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] EmptyEye: %s\n", msg); ++fails; }
+    };
+    g_tiles.clear(); g_props.clear(); g_locks = g_unlocks = 0;
+
+    auto eng_ptr = std::make_unique<EmptyLayerEyeEngine>();
+    EmptyLayerEyeEngine& eng = *eng_ptr;
+    EmptyLayerEyeEngine::Bindings b{};
+    b.te_lock_read = &mock_lock; b.te_unlock_read = &mock_unlock;
+    b.has_prop = &mock_has_prop; b.get_prop_ptr = &mock_get_prop_ptr;
+    eng.bind(b);
+    auto big = [] { return EmptyLayerEyeEngine::make_budget(100000u, 0.0); };
+    uint64_t ep = 1u;
+
+    // T1: raster layers with no pixels -> Empty
+    {
+        Raster r0; r0.init(0, 0);
+        auto bb = big();
+        chk(eng.evaluate(r0.L(), ep, bb) == V::Empty, "T1 raster with 0 tiles is empty");
+        Raster rn; // no mipmap, no +0x88 storage
+        chk(eng.evaluate(rn.L(), ep, bb) == V::Empty, "T1 raster with no offscreen is empty");
+        Raster ru; ru.init(4, 4, 0);
+        chk(eng.evaluate(ru.L(), ep, bb) == V::Empty, "T1 unallocated tiles with default alpha 0 are empty");
+        Raster rz; rz.init(2, 2, 0); rz.alloc_tile(3);
+        const int l0 = g_locks;
+        chk(eng.evaluate(rz.L(), ep, bb) == V::Empty, "T1 allocated all-zero-alpha tile is empty");
+        chk(g_locks == l0 + 1 && g_locks == g_unlocks, "T1 tile locked read-only exactly once and unlocked");
+    }
+    eng.clear_caches();
+    // T2: raster layers with pixels -> HasData
+    {
+        Raster rd; rd.init(4, 4, 255);
+        auto bb = big();
+        chk(eng.evaluate(rd.L(), ep, bb) == V::HasData, "T2 non-zero default fill alpha has data");
+        Raster rp; rp.init(2, 2); rp.alloc_tile(2); rp.tiles[2].px[256u * 256u - 1u] = 1u; // last alpha byte
+        chk(eng.evaluate(rp.L(), ep, bb) == V::HasData, "T2 a single non-zero alpha pixel has data");
+        Raster rc; rc.init(1, 1); rc.alloc_tile(0); rc.tiles[0].px[256u * 256u + 5u] = 0xFFu; // colour only, alpha 0
+        chk(eng.evaluate(rc.L(), ep, bb) == V::Empty, "T2 colour bytes with zero alpha stay empty");
+        Raster ro; ro.init(1, 1, 0, 0); ro.alloc_tile(0); // no alpha plane = opaque layer
+        chk(eng.evaluate(ro.L(), ep, bb) == V::HasData, "T2 alpha-less (opaque) raster with tiles has data");
+        chk(g_locks == g_unlocks, "T2 lock/unlock balanced");
+    }
+    eng.clear_caches();
+    // T3: draw -> non-empty, erase -> empty; epoch cache + per-tile (te, block, revision) memo
+    {
+        Raster r; r.init(2, 2); r.alloc_tile(1);
+        auto bb = big();
+        chk(eng.evaluate(r.L(), ep, bb) == V::Empty, "T3 starts empty");
+        const uint64_t hits0 = eng.stats().cache_hits, scans0 = eng.stats().tile_scans;
+        chk(eng.evaluate(r.L(), ep, bb) == V::Empty && eng.stats().cache_hits == hits0 + 1u &&
+            eng.stats().tile_scans == scans0, "T3 same epoch -> cached verdict, zero rescans");
+        ++ep;
+        const uint64_t memo0 = eng.stats().tile_memo_hits;
+        chk(eng.evaluate(r.L(), ep, bb) == V::Empty && eng.stats().tile_memo_hits == memo0 + 1u &&
+            eng.stats().tile_scans == scans0, "T3 new epoch, unchanged tile -> memo hit, no rescan");
+        bool was_empty = false;
+        chk(eng.last_known_empty(r.L(), was_empty) && was_empty, "T3 last known verdict empty");
+        r.tiles[1].px[1234] = 200u; r.bump_rev(1); ++ep;                       // draw
+        const uint64_t flips0 = eng.stats().flips;
+        chk(eng.evaluate(r.L(), ep, bb) == V::HasData, "T3 drawing makes the layer non-empty");
+        chk(eng.stats().flips == flips0 + 1u, "T3 empty -> non-empty flip counted");
+        r.tiles[1].px[1234] = 0u; r.bump_rev(1); ++ep;                         // erase back to 0
+        chk(eng.evaluate(r.L(), ep, bb) == V::Empty, "T3 erasing back to transparent makes it empty again");
+        chk(eng.stats().flips == flips0 + 2u, "T3 non-empty -> empty flip counted");
+        r.alloc_tile(0); r.tiles[0].px[7] = 9u; ++ep;                         // newly allocated tile
+        chk(eng.evaluate(r.L(), ep, bb) == V::HasData, "T3 new allocated tile with alpha has data");
+        chk(g_locks == g_unlocks, "T3 lock/unlock balanced");
+    }
+    eng.clear_caches();
+    // T4: folders (recursive, cycle + depth guards)
+    {
+        auto bb = big();
+        Folder f0; f0.set_children({});
+        chk(eng.evaluate(f0.L(), ep, bb) == V::Empty, "T4 folder with 0 children is empty");
+        Raster e1; e1.init(1, 1); Raster e2; e2.init(2, 2);
+        Folder f1; f1.set_children({ e1.L(), e2.L() });
+        chk(eng.evaluate(f1.L(), ep, bb) == V::Empty, "T4 folder with only empty children is empty");
+        Raster full; full.init(1, 1); full.alloc_tile(0); full.tiles[0].px[0] = 1u;
+        Folder inner; inner.set_children({ e1.L(), full.L() });
+        Folder outer; outer.set_children({ e2.L(), inner.L() });
+        chk(eng.evaluate(outer.L(), ep, bb) == V::HasData, "T4 folder with one non-empty nested child has data");
+        Folder cyc; cyc.set_children({});
+        cyc.set_children({ cyc.L() });
+        chk(eng.evaluate(cyc.L(), ep, bb) == V::HasData, "T4 self-cycle guarded (conservative, no hang)");
+        std::vector<std::unique_ptr<Folder>> chain(70);
+        for (auto& c : chain) c = std::make_unique<Folder>();
+        chain.back()->set_children({ e1.L() });
+        for (size_t i = chain.size() - 1u; i-- > 0u;) chain[i]->set_children({ chain[i + 1u]->L() });
+        chk(eng.evaluate(chain[0]->L(), ep, bb) == V::HasData, "T4 nesting deeper than 64 guarded (conservative)");
+    }
+    eng.clear_caches();
+    // T5: procedural / special layers always have data
+    {
+        auto bb = big();
+        Raster paper; paper.init(1, 1); { uint32_t f = 0x10u; std::memcpy(paper.layer.data() + 0x168, &f, 4); }
+        chk(eng.evaluate(paper.L(), ep, bb) == V::HasData, "T5 Paper/Fill/Gradient/Tone (flag 0x10) has data");
+        Raster l3d; l3d.init(1, 1); g_props.push_back({ l3d.L(), 0x0191 });
+        chk(eng.evaluate(l3d.L(), ep, bb) == V::HasData, "T5 3D layer (prop 0x191) has data");
+        Raster vec; vec.init(1, 1); g_props.push_back({ vec.L(), 0x0014 });
+        chk(eng.evaluate(vec.L(), ep, bb) == V::HasData, "T5 vector layer (prop 0x14) never false-dims");
+        Raster txt; txt.init(1, 1); g_props.push_back({ txt.L(), 0x00C8 });
+        chk(eng.evaluate(txt.L(), ep, bb) == V::HasData, "T5 text/balloon layer (prop 0xC8) never false-dims");
+        g_props.clear(); // freed layer addresses must not leak prop mocks into later cases
+    }
+    eng.clear_caches();
+    // T6: per-pass cold-scan budget defers, then converges
+    {
+        Raster r; r.init(10, 10);
+        for (size_t i = 0; i < 100u; ++i) r.alloc_tile(i);
+        ++ep;
+        auto b1 = EmptyLayerEyeEngine::make_budget(64u, 0.0);
+        chk(eng.evaluate(r.L(), ep, b1) == V::Deferred && b1.cold_used == 64u, "T6 budget caps cold tile scans at 64");
+        auto b2 = EmptyLayerEyeEngine::make_budget(64u, 0.0);
+        chk(eng.evaluate(r.L(), ep, b2) == V::Empty && b2.cold_used >= 36u && b2.cold_used < 64u, "T6 next pass finishes from the memo");
+        chk(g_locks == g_unlocks, "T6 lock/unlock balanced");
+    }
+    // T7: eye-state transform mirrors CSP's native Draw tint table
+    {
+        chk(dim_eye_state_for_empty(0x11u, 0u) == 0x01u, "T7 full eye -> CSP dimmed state");
+        chk(dim_eye_state_for_empty(0x00u, 0u) == 0x00u, "T7 hidden layer untouched");
+        chk(dim_eye_state_for_empty(0x01u, 0u) == 0x01u, "T7 parent-hidden (already dim) untouched");
+        chk(dim_eye_state_for_empty(0x1000u, 0u) == 0x1000u, "T7 special state untouched");
+        chk(dim_eye_state_for_empty(0x11u, 0x400u) == 0x11u, "T7 uniform-tint rows untouched");
+        chk(native_eye_tint(0x11u, 0u) == 0xFFu && native_eye_tint(dim_eye_state_for_empty(0x11u, 0u), 0u) == 0x80u,
+            "T7 native tint full 0xFF -> dimmed 0x80");
+        chk(native_eye_tint(0u, 0u) == 0u && native_eye_tint(0x1000u, 0u) == 0x40u, "T7 tint table parity");
+    }
+    // T8: dimmed eye stays readable on CSP Dark and Light themes, no channel/alpha corruption
+    {
+        struct ThemeCase { const char* name; uint32_t bg; uint32_t icon; };
+        const ThemeCase cases[] = {
+            { "dark",  0xFF323232u, 0xFFE0E0E0u },
+            { "light", 0xFFF0F0F0u, 0xFF303030u },
+        };
+        for (const auto& c : cases) {
+            const uint32_t full = blend_tinted_icon_px(c.icon, c.bg, 0xFFu);
+            const uint32_t dim  = blend_tinted_icon_px(c.icon, c.bg, 0x80u);
+            const int32_t cf = std::abs(bgra_luma(full) - bgra_luma(c.bg));
+            const int32_t cd = std::abs(bgra_luma(dim) - bgra_luma(c.bg));
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "T8 %s theme: full tint draws the exact icon colour", c.name);
+            chk(full == c.icon, msg);
+            std::snprintf(msg, sizeof(msg), "T8 %s theme: dimmed eye at 35..65%% of full contrast and >= 40 levels", c.name);
+            chk(cd * 100 >= cf * 35 && cd * 100 <= cf * 65 && cd >= 40, msg);
+            std::snprintf(msg, sizeof(msg), "T8 %s theme: background alpha preserved, neutral gray stays neutral", c.name);
+            chk((dim >> 24) == (c.bg >> 24) && ((dim & 0xFF) == ((dim >> 8) & 0xFF)) && ((dim & 0xFF) == ((dim >> 16) & 0xFF)), msg);
+        }
+        chk(blend_tinted_icon_px(0x00FFFFFFu, 0xFF404040u, 0xFFu) == 0xFF404040u, "T8 transparent icon pixel leaves background exact");
+    }
+    eng.clear_caches();
+    // T9: live adapter on a synthetic URLayerListView: key map, patch, byte-exact restore
+    {
+        Raster empty_l; empty_l.init(1, 1);
+        Raster full_l;  full_l.init(1, 1); full_l.alloc_tile(0); full_l.tiles[0].px[3] = 7u;
+        Raster hid_l;   hid_l.init(1, 1);
+        Raster dim_l;   dim_l.init(1, 1);
+        Folder root; root.set_children({ empty_l.L(), full_l.L(), hid_l.L(), dim_l.L() });
+        std::vector<uint8_t> items(4u * empty_eye_abi::kItemStride, 0xCDu);
+        auto set_item = [&](size_t i, uint32_t st, const uint8_t* key) {
+            uint8_t* it = items.data() + i * empty_eye_abi::kItemStride;
+            std::memcpy(it + empty_eye_abi::kItemEyeState, &st, 4);
+            uint32_t rf = 0u; std::memcpy(it + empty_eye_abi::kItemRowFlags, &rf, 4);
+            std::memcpy(it + empty_eye_abi::kItemLayerKey, &key, 8);
+        };
+        set_item(0, 0x11u, empty_l.key.data());
+        set_item(1, 0x11u, full_l.key.data());
+        set_item(2, 0x00u, hid_l.key.data());
+        set_item(3, 0x01u, dim_l.key.data());
+        std::vector<uint8_t> view(0x400u, 0u);
+        const uint8_t* ib = items.data(); const uint8_t* ie = items.data() + items.size();
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsBeg, &ib, 8);
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsEnd, &ie, 8);
+        const std::vector<uint8_t> before = items;
+
+        EmptyLayerEyeView ev;
+        chk(ev.rebuild_key_map(root.L(), eng.bindings()) && ev.key_count() == 5u, "T9 key map covers the live tree");
+        chk(ev.layer_for_key(full_l.key.data()) == full_l.L(), "T9 item key resolves to its PWLayer");
+        ++ep;
+        auto bb = big();
+        const auto dry = ev.run_pass(view.data(), eng, ep, bb, false);
+        chk(dry.ok && dry.patched == 0u && items == before, "T9 dry run (recheck) never writes item state");
+        auto bb2 = big();
+        const auto pr = ev.run_pass(view.data(), eng, ep, bb2, true);
+        uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        std::memcpy(&s0, items.data() + 0 * empty_eye_abi::kItemStride + empty_eye_abi::kItemEyeState, 4);
+        std::memcpy(&s1, items.data() + 1 * empty_eye_abi::kItemStride + empty_eye_abi::kItemEyeState, 4);
+        std::memcpy(&s2, items.data() + 2 * empty_eye_abi::kItemStride + empty_eye_abi::kItemEyeState, 4);
+        std::memcpy(&s3, items.data() + 3 * empty_eye_abi::kItemStride + empty_eye_abi::kItemEyeState, 4);
+        chk(pr.ok && pr.patched == 1u && s0 == 0x01u, "T9 empty layer's eye switched to CSP's dimmed state");
+        chk(s1 == 0x11u && s2 == 0x00u && s3 == 0x01u, "T9 non-empty / hidden / already-dim eyes untouched");
+        ev.restore();
+        chk(items == before && ev.pending_patches() == 0u, "T9 restore after Draw is byte-exact (stock state)");
+        // Unknown key (layer not in this document) stays stock
+        set_item(0, 0x11u, reinterpret_cast<const uint8_t*>(&ep));
+        const std::vector<uint8_t> before2 = items;
+        auto bb3 = big();
+        const auto pr2 = ev.run_pass(view.data(), eng, ep, bb3, true);
+        ev.restore();
+        chk(pr2.patched == 0u && items == before2, "T9 unmapped item left stock");
+    }
+    // T10: config default ON, INI round-trip, ABI tail placement
+    {
+        static_assert(offsetof(TurboConfigExt, exp_dim_empty_layer_eye) == 776u, "exp_dim_empty_layer_eye must be appended at the end!");
+        TurboConfig def_cfg{};
+        TurboConfigExt def_ext{};
+        chk(def_ext.exp_dim_empty_layer_eye, "T10 experimental setting defaults ON");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_empty_eye_test.ini";
+        def_ext.exp_dim_empty_layer_eye = false;
+        save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
+        const bool off_loaded = load_config_ext(tmp_ini.c_str()).exp_dim_empty_layer_eye;
+        def_ext.exp_dim_empty_layer_eye = true;
+        save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
+        const bool on_loaded = load_config_ext(tmp_ini.c_str()).exp_dim_empty_layer_eye;
+        DeleteFileW(tmp_ini.c_str());
+        chk(!off_loaded && on_loaded, "T10 INI round-trip exp_dim_empty_layer_eye 0/1");
+        const std::wstring missing = std::wstring(tmp_dir) + L"csp_turbo_empty_eye_missing.ini";
+        DeleteFileW(missing.c_str());
+        chk(load_config_ext(missing.c_str()).exp_dim_empty_layer_eye, "T10 missing key loads ON");
+    }
+    chk(g_locks == g_unlocks, "lock/unlock balanced overall");
+    g_tiles.clear(); g_props.clear();
+    if (fails == 0) std::printf("  [PASS] Empty-layer eye engine: raster/folder/procedural verdicts, cache+memo, budget, native dim state, themes, restore, config\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -22397,6 +22724,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr1c_tests", run_e82_pr1c_tests());
     fails += report_suite_fails("run_e82_pr1d_tests", run_e82_pr1d_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
+    fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
