@@ -18449,6 +18449,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             int32_t  w = 0, h = 0, tx = 0, ty = 0;
             bool     is_mask = false;
             uint64_t epoch   = 1ULL;
+            std::unordered_map<uint64_t, uint64_t>              tile_epochs;
             std::unordered_map<uint64_t, std::vector<uint32_t>> color_tiles;
             std::unordered_map<uint64_t, std::vector<uint8_t>>  mask_tiles;
         };
@@ -18466,10 +18467,11 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             const uint64_t tk = tkey(lod, tile);
             auto tit = it->second.color_tiles.find(tk);
             if (tit == it->second.color_tiles.end()) return false;
+            auto eit = it->second.tile_epochs.find(tk);
             out_id.te         = reinterpret_cast<const void*>(sd.stable_key ^ tk);
             out_id.tb_ptr     = reinterpret_cast<uintptr_t>(tit->second.data());
             out_id.tb_ctrl    = static_cast<uintptr_t>(tk);
-            out_id.epoch      = it->second.epoch;
+            out_id.epoch      = it->second.epoch + ((eit != it->second.tile_epochs.end()) ? eit->second : 0ULL);
             out_id.format_sig = 0x0104u;
             return true;
         }
@@ -19075,6 +19077,101 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             leaf_pool.shutdown();
             eng_sync.release_all();
             eng_async.release_all();
+        }
+
+        // 4f. Phase 3 Interactive GPU: ViewWindow::contains() subset reuse, SettlePaint re-engage,
+        //     Stock Mode instant revert, and Live-Brush 1-tile incremental dirty update (15/16 root-skipped, 0 diff!)
+        {
+            const gp::ViewWindow w_full{ gp::Lod{ 1u }, 2048, 2048, gp::TileXY{ 0, 0 }, gp::TileXY{ 8, 8 } };
+            const gp::ViewWindow w_sub { gp::Lod{ 1u }, 2048, 2048, gp::TileXY{ 1, 2 }, gp::TileXY{ 6, 7 } };
+            const gp::ViewWindow w_oob { gp::Lod{ 1u }, 2048, 2048, gp::TileXY{ 1, 2 }, gp::TileXY{ 9, 7 } };
+            const gp::ViewWindow w_lod0{ gp::Lod{ 0u }, 4096, 4096, gp::TileXY{ 1, 2 }, gp::TileXY{ 6, 7 } };
+            const gp::ViewWindow w_surr{ gp::Lod{ 1u }, 2048, 2048, gp::TileXY{ 0, 0 }, gp::TileXY{ 0, 0 } };
+            chk(w_full.contains(w_full) && w_full.contains(w_sub) && w_full.contains(w_surr) &&
+                !w_full.contains(w_oob) && !w_full.contains(w_lod0),
+                "E82 Phase 3 ViewWindow::contains subset reuse bounds");
+
+            // Interactive SessionState transitions: SettlePaint -> PlayStartEligible re-engages without detaching,
+            // and DisableOrStockMode reverts immediately to Idle with lease + VRAM released.
+            gp::SessionState ss{};
+            gp::SessionEffects eff{};
+            ss = gp::reduce_session(ss, gp::SessionEvent::PlayStartEligible, eff);
+            ss = gp::reduce_session(ss, gp::SessionEvent::FirstFrameReady, eff);
+            chk(ss.phase == gp::SessionPhase::Playing && ss.lease_held && eff.acquire_lease,
+                "E82 Phase 3 interactive acquire lease");
+            ss = gp::reduce_session(ss, gp::SessionEvent::PlayStop, eff);
+            chk(ss.phase == gp::SessionPhase::SettlePaint && ss.lease_held,
+                "E82 Phase 3 enter SettlePaint");
+            ss = gp::reduce_session(ss, gp::SessionEvent::PlayStartEligible, eff);
+            chk(ss.phase == gp::SessionPhase::Playing && ss.lease_held && !eff.release_lease,
+                "E82 Phase 3 re-engage from SettlePaint without detach");
+            ss = gp::reduce_session(ss, gp::SessionEvent::DisableOrStockMode, eff);
+            chk(ss.phase == gp::SessionPhase::Idle && !ss.lease_held && eff.release_lease && eff.release_vram,
+                "E82 Phase 3 Stock Mode instant revert");
+
+            // Live-Brush 1-tile incremental dirty update on 1024x1024 (4x4 = 16 tiles)
+            gp::SurfaceTable btbl;
+            MockTileDataSource bsrc;
+            auto add_grid_layer = [&](uint64_t key, uint32_t seed_c) -> gp::SurfaceId {
+                gp::SurfaceDesc sd{};
+                sd.stable_key = key; sd.num_levels = 1u;
+                sd.levels[0].w = 1024; sd.levels[0].h = 1024;
+                sd.levels[0].tiles_x = 4; sd.levels[0].tiles_y = 4;
+                sd.levels[0].valid = true;
+                sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 1024; sd.bbox_y1 = 1024;
+                for (int ty = 0; ty < 4; ++ty) {
+                    for (int tx = 0; tx < 4; ++tx) {
+                        sd.occ_lvl0.set(ty * 4 + tx);
+                        std::vector<uint32_t> tp(65536u);
+                        const uint32_t c = ((seed_c + static_cast<uint32_t>(tx * 37 + ty * 71)) & 0x00FFFFFFu) | 0xA0000000u;
+                        for (uint32_t i = 0; i < 65536u; ++i) tp[i] = c ^ ((i & 0xFFu) << 8);
+                        bsrc.map[key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = std::move(tp);
+                    }
+                }
+                return btbl.upsert(sd);
+            };
+            const gp::SurfaceId b_bg  = add_grid_layer(7001ULL, 0x00224466u);
+            const gp::SurfaceId b_ink = add_grid_layer(7002ULL, 0x00884422u);
+            gp::FrameScene bsc{};
+            bsc.canvas_w = 1024; bsc.canvas_h = 1024; bsc.doc_id = 777ULL;
+            gp::LayerState bl0{}; bl0.kind = gp::NodeKind::Paper; bl0.opacity = 256u; bl0.paper_bgr = 0x00FFFFFFu; bl0.layer_id = 1ULL;
+            gp::LayerState bl1{}; bl1.kind = gp::NodeKind::Raster; bl1.blend = 0u; bl1.opacity = 256u; bl1.color = b_bg;  bl1.layer_id = 2ULL;
+            gp::LayerState bl2{}; bl2.kind = gp::NodeKind::Raster; bl2.blend = 2u; bl2.opacity = 200u; bl2.color = b_ink; bl2.layer_id = 3ULL;
+            bsc.layers.push_back(bl0); bsc.layers.push_back(bl1); bsc.layers.push_back(bl2);
+
+            gp::GpuPlaybackEngine eng_br, eng_ref;
+            chk(eng_br.init(dev, ctx, 1ULL, 128ULL << 20) && eng_ref.init(dev, ctx, 1ULL, 128ULL << 20),
+                "E82 Phase 3 brush engine init");
+            const gp::ViewWindow bwin{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
+            const gp::CompileOptions bopt{ true, true, true, false };
+            auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            auto br0 = eng_br.render(bsc, btbl, bwin, bsrc, 1000u, bopt, false, seq_for);
+            chk(br0.ok && br0.stats.tiles_dispatched == 16u, "E82 Phase 3 brush initial 16-tile render");
+
+            // Paint a brush dab onto ONLY tile (2, 1) of layer b_ink and bump ONLY that tile's epoch!
+            const uint64_t dirty_tk = MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 2, 1 });
+            auto& dirty_tile = bsrc.map[7002ULL].color_tiles[dirty_tk];
+            for (int y = 40; y < 140; ++y) {
+                for (int x = 60; x < 180; ++x) dirty_tile[y * 256 + x] = 0xFF12A0F5u;
+            }
+            bsrc.map[7002ULL].tile_epochs[dirty_tk] += 1ULL;
+
+            auto br1  = eng_br.render(bsc, btbl, bwin, bsrc, 1000u, bopt, false, seq_for);
+            auto bref = eng_ref.render(bsc, btbl, bwin, bsrc, 1000u, gp::CompileOptions{ false, false, false, false }, false, seq_for);
+            std::vector<uint32_t> px_br, px_ref;
+            int32_t bw1 = 0, bh1 = 0, bw2 = 0, bh2 = 0;
+            const bool br_exact = br1.ok && bref.ok &&
+                eng_br.readback_frame_bgra(px_br, bw1, bh1) &&
+                eng_ref.readback_frame_bgra(px_ref, bw2, bh2) &&
+                px_br == px_ref;
+            chk(br_exact && br1.stats.tiles_dispatched == 1u && br1.stats.tiles_skipped == 15u,
+                "E82 Phase 3 Live-Brush 1-tile dirty update (15/16 root-skipped, 0 diff)");
+            if (br_exact && br1.stats.tiles_dispatched == 1u && br1.stats.tiles_skipped == 15u) {
+                std::printf("  [PASS] E82 Phase 3 Interactive (subset reuse, settle re-engage, stock revert, 1/16 live brush tile: 0 diff!)\n");
+            }
+            eng_br.release_all();
+            eng_ref.release_all();
         }
 
         // 5. 2D Affine Keyframe GPU Resample + Epoch Invalidation + Strict 64 MB VRAM LRU Budget

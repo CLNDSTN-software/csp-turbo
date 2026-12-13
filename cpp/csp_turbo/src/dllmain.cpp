@@ -2258,6 +2258,9 @@ static GpuBicubicResampleEngine g_gpu_bicubic;
 static GpuPlaybackController    g_gpu_playback;
 static thread_local bool        tl_gp_expect_settle_blit = false;
 static std::atomic<bool>        g_cold_bench_reset_gp_vram{false};
+static std::atomic<uint64_t>    g_gpu_last_scrub_frame_ms{0ULL};
+static std::atomic<uint64_t>    g_gpu_last_wheel_zoom_ms{0ULL};
+static std::atomic<uint64_t>    g_gpu_last_brush_write_ms{0ULL};
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
 static std::atomic<uint64_t> g_canvas_blit_count{0};
@@ -4774,7 +4777,8 @@ static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
         const double prev_frame = *reinterpret_cast<const double*>(reinterpret_cast<uint8_t*>(tl) + 0x20);
         *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(tl) + 0x20) = frame;
         g_canvas_content_gen.fetch_add(1, std::memory_order_release);
-        if (prev_frame != frame) {
+        const bool frame_changed = (prev_frame != frame);
+        if (frame_changed) {
             g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
         }
         g_guide_layer_cache.bump_epoch();
@@ -4782,6 +4786,20 @@ static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
         const bool playing_now = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
         if (timeline_3d_state().on_frame_set(tl, frame, playing_now) && g_cfg.enable_stats) {
             g_stats.timeline_frame_sets.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!playing_now && frame_changed) {
+            g_gpu_last_scrub_frame_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            if (g_live_enabled.load(std::memory_order_relaxed) &&
+                g_gpu_playback.is_playing_or_armed() &&
+                GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+                g_gpu_playback.kick_async_preplan(
+                    g_gpu_scene_gen.load(std::memory_order_acquire),
+                    g_gpu_tile_write_seq.load(std::memory_order_acquire),
+                    g_d3d11_presenter,
+                    g_resample_pool,
+                    g_cfg.parallel_for_threads >= 2 ? g_cfg.parallel_for_threads : 8u
+                );
+            }
         }
         if (!playing_now && g_expanded_actions.is_recording_fast()) {
             g_expanded_actions.on_timeline_frame_changed_event(frame);
@@ -7242,8 +7260,12 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
             const bool in_vp_op =
                 (t_in_canvas_viewport_op > 0) ||
                 (g_in_parallel_for && g_in_canvas_viewport_op_active.load(std::memory_order_relaxed) > 0);
-            if (!in_vp_op && g_gpu_playback.might_be_doc_tile(te)) {
+            const bool brush_down_now = timeline_3d_state().is_brush_down_active();
+            if (!in_vp_op && (g_gpu_playback.might_be_doc_tile(te) || brush_down_now)) {
                 g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
+                if (brush_down_now) {
+                    g_gpu_last_brush_write_ms.store(GetTickCount64(), std::memory_order_relaxed);
+                }
             }
             if (!g_gpu_canvas_write_dirty.load(std::memory_order_relaxed)) {
                 g_gpu_canvas_write_dirty.store(true, std::memory_order_release);
@@ -10260,22 +10282,51 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const bool is_ui = (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
 
-    // Engine 82 (Experimental): Full GPU Playback Renderer
-    // Tracks the active main CanvasViewRenderer on idle paints, renders eligible animation playback
-    // frames directly on the GPU (zero CPU compositing), and skips Navigator sub-view paints during playback.
+    // Engine 82 (Experimental): Full GPU Playback & Interactive Compositor (Playback, Scrub, Pan/Zoom/Rotate, Live Brush)
+    // Tracks the active main CanvasViewRenderer on idle paints, renders eligible frames directly on the GPU
+    // (zero CPU compositing), and skips Navigator sub-view paints while active.
+    const bool active_pan_zoom_rot = is_ui && ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn);
     if (is_ui && self && canvas_dc && dirty_cli_rect && !tl_gpu_vp.active) {
+        const uint64_t now_gp_ms = GetTickCount64();
         const bool pb_active =
             (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) &&
             !g_playback_scrub.is_dragging() &&
             !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) &&
             !timeline_3d_state().is_brush_down_active();
+        const bool sf_active = g_smart_fill.has_active_session();
+        const uint64_t last_scrub_ms = g_gpu_last_scrub_frame_ms.load(std::memory_order_relaxed);
+        const bool scrub_active = !sf_active && (
+            g_playback_scrub.is_dragging() ||
+            timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
+            (last_scrub_ms != 0ULL && now_gp_ms >= last_scrub_ms && (now_gp_ms - last_scrub_ms) <= 550ULL)
+        );
+        const uint64_t last_wheel_ms = g_gpu_last_wheel_zoom_ms.load(std::memory_order_relaxed);
+        const bool pan_zoom_active = !sf_active && (
+            active_pan_zoom_rot ||
+            g_smooth_viewport.is_animating() ||
+            (last_wheel_ms != 0ULL && now_gp_ms >= last_wheel_ms && (now_gp_ms - last_wheel_ms) <= 350ULL)
+        );
+        const uint64_t last_brush_w_ms = g_gpu_last_brush_write_ms.load(std::memory_order_relaxed);
+        const bool brush_active = !sf_active && !active_pan_zoom_rot && (
+            timeline_3d_state().is_brush_down_active() ||
+            (last_brush_w_ms != 0ULL && now_gp_ms >= last_brush_w_ms && (now_gp_ms - last_brush_w_ms) <= 250ULL)
+        );
         const bool full_flip = live_on && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt;
+        const bool e72_handles_pan = full_flip && g_cfg_ext.exp_viewport_120fps_pacer &&
+                                     g_d3d11_presenter.has_gpu_vp_ready() && !g_gpu_playback.is_playing_or_armed();
+        GpuPlaybackController::InteractiveMode req_mode = GpuPlaybackController::InteractiveMode::None;
+        if (live_on) {
+            if (pb_active)                                req_mode = GpuPlaybackController::InteractiveMode::Playback;
+            else if (scrub_active)                        req_mode = GpuPlaybackController::InteractiveMode::Scrub;
+            else if (pan_zoom_active && !e72_handles_pan) req_mode = GpuPlaybackController::InteractiveMode::PanZoom;
+            else if (brush_active)                        req_mode = GpuPlaybackController::InteractiveMode::LiveBrush;
+        }
         void* const win_off = g_last_window_backing_off.load(std::memory_order_acquire);
         GpuViewportFrameParams gp_vp{};
         bool expect_settle = false;
         const auto verdict = g_gpu_playback.on_canvas_paint(
             self, canvas_dc, dirty_cli_rect, win_off,
-            live_on && pb_active, full_flip,
+            req_mode, full_flip,
             g_d3d11_presenter, g_fast_canvas_pool,
             g_cfg.parallel_for_threads >= 2 ? g_cfg.parallel_for_threads : 8u,
             gp_vp, expect_settle,
@@ -10295,7 +10346,6 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             return;
         }
     }
-    const bool active_pan_zoom_rot = is_ui && ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn);
     const bool gpu_ready = g_d3d11_presenter.has_gpu_vp_ready();
     const bool no_pb_or_brush =
         (g_stats.playback_active_timers.load(std::memory_order_relaxed) == 0) &&
@@ -11082,9 +11132,36 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             }
             fg_timer_refresh_throttled(true);
         } else if (msg->message == WM_MOUSEMOVE || msg->message == WM_LBUTTONDOWN || msg->message == WM_MOUSEWHEEL ||
-                   msg->message == WM_KEYDOWN || msg->message == 0x7FF0u || msg->message == 0x0246u) {
+                   msg->message == WM_MOUSEHWHEEL || msg->message == WM_KEYDOWN || msg->message == 0x7FF0u || msg->message == 0x0246u) {
+            if (msg->message == WM_MOUSEWHEEL || msg->message == WM_MOUSEHWHEEL) {
+                const D3D11FlipRect sc = g_gpu_playback.last_scope_rect();
+                HWND main_h = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
+                bool in_canvas = sc.empty();
+                if (!in_canvas && main_h && IsWindow(main_h)) {
+                    POINT pt = msg->pt;
+                    if (ScreenToClient(main_h, &pt)) {
+                        in_canvas = (pt.x >= sc.x0 && pt.x < sc.x1 && pt.y >= sc.y0 && pt.y < sc.y1);
+                    }
+                }
+                if (in_canvas) {
+                    g_gpu_last_wheel_zoom_ms.store(GetTickCount64(), std::memory_order_relaxed);
+                }
+            }
             note_interactive_activity();
             fg_timer_refresh_throttled(false);
+        }
+        // Lightweight UI-thread interactive Engine 82 settle check (~1 ns relaxed atomic when idle!)
+        if (g_gpu_playback.has_interactive_lease()) {
+            const uint64_t now_i = GetTickCount64();
+            const bool held_now =
+                g_playback_scrub.is_dragging() ||
+                timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
+                ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || g_smooth_viewport.is_animating()) ||
+                timeline_3d_state().is_brush_down_active();
+            g_gpu_playback.on_interactive_idle_tick(
+                now_i, held_now, g_d3d11_presenter,
+                reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed))
+            );
         }
         // Lightweight UI-thread idle VRAM reclaim check (throttled to once every 5s -> ~2ns fast-path!)
         {
@@ -11888,13 +11965,18 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_gpu_bicubic.fallbacks.load(std::memory_order_relaxed)),
             g_gpu_bicubic.is_initialized() ? 1 : 0,
             g_gpu_bicubic.adapter_name()[0] ? g_gpu_bicubic.adapter_name() : "(uninit)");
-        std::fprintf(f, "e82_gpu_playback: starts=%llu/%llu(byp=%llu) frames=%llu fb=%llu nav_skip=%llu tiles(disp=%llu skip=%llu up=%llu def=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X ph=%u fail=%u\n",
+        std::fprintf(f, "e82_gpu_playback: starts=%llu/%llu(byp=%llu) frames=%llu(scrub=%llu pan=%llu brush=%llu) fb=%llu nav_skip=%llu reuse=%llu(sub=%llu) tiles(disp=%llu skip=%llu up=%llu def=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X ph=%u fail=%u\n",
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_armed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_seen.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_prerender_bypassed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.frames_rendered.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.interactive_scrub_frames.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.interactive_pan_frames.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.interactive_brush_frames.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.frames_fallback.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.navigator_skips.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.same_frame_reuses.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.subset_reuses.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.tiles_dispatched.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.tiles_skipped.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.tiles_uploaded.load(std::memory_order_relaxed)),
