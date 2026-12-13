@@ -93,9 +93,17 @@ struct ShiftLineCspOffsets {
     static constexpr size_t kEvTimestampMs = 0xD0; // int64_t
 
     // PWBrushTool / ToolContext / PWCanvasModel / PWInputStabilizer (verified in 5.2.1.0 disassembly)
-    static constexpr size_t  kToolCurveMode         = 0x268; // int32_t (Hold-to-Shape state: 0=idle, 1=post-stroke armed, 2..3=pending cleanup, 4..5=handle edit early-return)
-    static constexpr size_t  kToolCurveActiveFlag   = 0x278; // int32_t (1 on active brushes; checked with mode 4..5 at 0x326B4E0)
-    static constexpr size_t  kToolCtxModVecBeg      = 0x130; // const int32_t* (ToolCtx::IsModifierActive 0x2B0CCF0)
+    static constexpr size_t  kToolRubberBandPtr              = 0x60;  // PWRubberBandDraw* (straight-line preview)
+    static constexpr size_t  kToolShowingStraightLinePreview = 0x150; // int32_t (1 while guide shown)
+    static constexpr size_t  kToolInStrokeFinish             = 0x158; // int32_t (1 during MouseUp finish)
+    static constexpr size_t  kToolCurveMode                  = 0x268; // int32_t (Hold-to-Shape state: 0=idle, 1=post-stroke armed, 2..3=pending cleanup, 4..5=handle edit early-return)
+    static constexpr size_t  kToolCurveActiveFlag            = 0x278; // int32_t (1 on active brushes; checked with mode 4..5 at 0x326B4E0)
+    static constexpr size_t  kMgrToolSlot70                  = 0x70;  // void* (PWToolManager current/base tool)
+    static constexpr size_t  kMgrToolSlot80                  = 0x80;  // void* (PWToolManager secondary tool)
+    static constexpr size_t  kMgrUseSlot80                   = 0x1C0; // int32_t
+    static constexpr size_t  kMgrToolSlot348                 = 0x348; // void* (PWToolManager override tool)
+    static constexpr size_t  kMgrUseSlot348                  = 0x358; // int32_t
+    static constexpr size_t  kToolCtxModVecBeg               = 0x130; // const int32_t* (ToolCtx::IsModifierActive 0x2B0CCF0)
     static constexpr size_t  kToolCtxModVecEnd      = 0x138; // const int32_t*
     static constexpr size_t  kCanvasModelPrevPtsPtr = 0x2D8; // const void* -> { beg, end } (GetPrevPts 0x2A81D60)
     static constexpr size_t  kPrevPtStride          = 0x20;  // sizeof(SBrushStraightLineOrigin)
@@ -211,6 +219,8 @@ struct ShiftLinePressureStats {
     uint64_t deferred_cancels      = 0;
     uint64_t deferred_peak_samples = 0;
     uint64_t angle_snaps           = 0;
+    uint64_t preview_snaps         = 0;
+    uint64_t preview_key_refreshes = 0;
     uint64_t undo_restores         = 0;
     uint64_t coord_fallbacks       = 0;
     uint32_t non_deferred_rej_mask = 0;
@@ -279,6 +289,72 @@ inline bool patch_csp_mouse_event_seh(void* ev, const ShiftLineMouseEventPatch& 
         if (patch_timestamp) {
             *reinterpret_cast<int64_t*>(base + ShiftLineCspOffsets::kEvTimestampMs) = patch.timestamp_ms;
         }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool read_csp_mouse_event_xy_seh(const void* ev, double* out_x, double* out_y) noexcept {
+    if (!ev || !out_x || !out_y) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(ev);
+        *out_x = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvCanvasX);
+        *out_y = *reinterpret_cast<const double*>(base + ShiftLineCspOffsets::kEvCanvasY);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool write_csp_mouse_event_xy_seh(void* ev, double x, double y) noexcept {
+    if (!ev) return false;
+    __try {
+        auto* base = static_cast<uint8_t*>(ev);
+        *reinterpret_cast<double*>(base + ShiftLineCspOffsets::kEvCanvasX) = x;
+        *reinterpret_cast<double*>(base + ShiftLineCspOffsets::kEvCanvasY) = y;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool is_csp_brush_preview_visible_seh(const void* brush_tool) noexcept {
+    if (!brush_tool) return false;
+    __try {
+        const auto* base = static_cast<const uint8_t*>(brush_tool);
+        const void*   rb   = *reinterpret_cast<void* const*>(base + ShiftLineCspOffsets::kToolRubberBandPtr);
+        const int32_t show = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kToolShowingStraightLinePreview);
+        const int32_t busy = *reinterpret_cast<const int32_t*>(base + ShiftLineCspOffsets::kToolInStrokeFinish);
+        return rb != nullptr && show != 0 && busy == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline bool resolve_csp_active_tool_from_mgr_seh(
+    const void* tool_mgr,
+    void**      out_tool,
+    uintptr_t*  out_vtable
+) noexcept {
+    if (out_tool) *out_tool = nullptr;
+    if (out_vtable) *out_vtable = 0u;
+    if (!tool_mgr || !out_tool || !out_vtable) return false;
+    __try {
+        const auto* m = static_cast<const uint8_t*>(tool_mgr);
+        void* tool = nullptr;
+        if (*reinterpret_cast<const int32_t*>(m + ShiftLineCspOffsets::kMgrUseSlot348) != 0) {
+            tool = *reinterpret_cast<void* const*>(m + ShiftLineCspOffsets::kMgrToolSlot348);
+        } else if (*reinterpret_cast<const int32_t*>(m + ShiftLineCspOffsets::kMgrUseSlot80) != 0) {
+            tool = *reinterpret_cast<void* const*>(m + ShiftLineCspOffsets::kMgrToolSlot80);
+        } else {
+            tool = *reinterpret_cast<void* const*>(m + ShiftLineCspOffsets::kMgrToolSlot70);
+        }
+        if (reinterpret_cast<uintptr_t>(tool) < 0x10000u) return false;
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(tool);
+        if (vt == 0u) return false;
+        *out_tool   = tool;
+        *out_vtable = vt;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -507,10 +583,11 @@ public:
     static constexpr size_t  kOriginHistoryCap      = 256;
     static constexpr double  kOriginCoordEps        = 1e-4;
 
-    using DrawStraightLineFn = void*   (__fastcall*)(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect);
-    using FinishPointsFn     = void    (__fastcall*)(void* stroke, void* out_bbox);
-    using IsModifierActiveFn = int32_t (__fastcall*)(void* tool_ctx, int32_t mod_id);
-    using KeyDownQueryFn     = bool (*)(int vk) noexcept;
+    using DrawStraightLineFn        = void*   (__fastcall*)(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect);
+    using FinishPointsFn            = void    (__fastcall*)(void* stroke, void* out_bbox);
+    using IsModifierActiveFn        = int32_t (__fastcall*)(void* tool_ctx, int32_t mod_id);
+    using UpdateStraightLinePreviewFn = void  (__fastcall*)(void* brush_tool, void* mouse_event);
+    using KeyDownQueryFn            = bool (*)(int vk) noexcept;
 
     static constexpr uint32_t kSnapModCtrl     = 0u;
     static constexpr uint32_t kSnapModAlt      = 1u;
@@ -569,6 +646,41 @@ public:
         }
         ScopedMouseEventPatch(const ScopedMouseEventPatch&) = delete;
         ScopedMouseEventPatch& operator=(const ScopedMouseEventPatch&) = delete;
+    };
+
+    struct ScopedMouseEventXYPatch {
+        void*  ev      = nullptr;
+        double saved_x = 0.0;
+        double saved_y = 0.0;
+        bool   active  = false;
+
+        ScopedMouseEventXYPatch(void* mouse_event, double x, double y) noexcept : ev(mouse_event) {
+            if (ev && detail::read_csp_mouse_event_xy_seh(ev, &saved_x, &saved_y)) {
+                active = detail::write_csp_mouse_event_xy_seh(ev, x, y);
+            }
+        }
+        ~ScopedMouseEventXYPatch() noexcept {
+            if (active && ev) {
+                (void)detail::write_csp_mouse_event_xy_seh(ev, saved_x, saved_y);
+            }
+        }
+        ScopedMouseEventXYPatch(const ScopedMouseEventXYPatch&) = delete;
+        ScopedMouseEventXYPatch& operator=(const ScopedMouseEventXYPatch&) = delete;
+    };
+
+    struct ScopedPreviewRefreshGuard {
+        ShiftLinePressureEngine* eng = nullptr;
+        explicit ScopedPreviewRefreshGuard(ShiftLinePressureEngine* e) noexcept : eng(e) {
+            if (eng) {
+                eng->preview_refresh_tid_.store(GetCurrentThreadId(), std::memory_order_release);
+                eng->preview_key_refreshes_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        ~ScopedPreviewRefreshGuard() noexcept {
+            if (eng) eng->preview_refresh_tid_.store(0u, std::memory_order_release);
+        }
+        ScopedPreviewRefreshGuard(const ScopedPreviewRefreshGuard&) = delete;
+        ScopedPreviewRefreshGuard& operator=(const ScopedPreviewRefreshGuard&) = delete;
     };
 
     ShiftLinePressureEngine() noexcept = default;
@@ -759,6 +871,110 @@ public:
         return true;
     }
 
+    bool try_get_deferred_anchor_for(const void* brush_tool, const void* canvas_model,
+                                     double* out_x, double* out_y) noexcept {
+        if (!deferred_active_.load(std::memory_order_acquire)) return false;
+        bool found = false;
+        AcquireSRWLockShared(&lock_);
+        if (deferred_.active &&
+            (!brush_tool || deferred_.tool_self == brush_tool) &&
+            (!canvas_model || deferred_.canvas_model == canvas_model)) {
+            if (out_x) *out_x = deferred_.anchor_patch.x;
+            if (out_y) *out_y = deferred_.anchor_patch.y;
+            found = true;
+        }
+        ReleaseSRWLockShared(&lock_);
+        return found;
+    }
+
+    // Issue #107: PWBrushTool::UpdateStraightLinePreview (0x2FF8820) detour.
+    // Snaps [ev+0x80/+0x88] about PrevPts[0] in unoffset canvas space (matching commit math
+    // byte-for-byte) and restores [ev+0x80/+0x88] unconditionally on exit so CSP's cached raw
+    // cursor never drifts. Off / Stock Mode = pure passthrough.
+    void detour_csp_update_straight_line_preview(
+        UpdateStraightLinePreviewFn    orig,
+        void*                          brush_tool,
+        void*                          mouse_event,
+        const ShiftLinePressureConfig& cfg
+    ) noexcept {
+        if (!orig) return;
+        if (!cfg.enabled || !cfg.angle_snap) {
+            last_preview_snapped_.store(false, std::memory_order_release);
+            orig(brush_tool, mouse_event);
+            return;
+        }
+
+        ShiftLineMouseSample s{};
+        if (!detail::read_csp_mouse_event_seh(mouse_event, &s) ||
+            s.is_preview != 0 || !s.canvas_model ||
+            !std::isfinite(s.x) || !std::isfinite(s.y)) {
+            last_preview_snapped_.store(false, std::memory_order_release);
+            orig(brush_tool, mouse_event);
+            return;
+        }
+
+        double base_x = s.x;
+        double base_y = s.y;
+        const bool using_deferred = try_get_deferred_anchor_for(brush_tool, s.canvas_model, &base_x, &base_y);
+        const uint32_t deg = clamp_snap_deg_x10(cfg.snap_deg_x10);
+        if (is_snap_key_down(cfg)) {
+            double ax = 0.0, ay = 0.0;
+            if (detail::read_csp_prev_pt0_seh(s.canvas_model, &ax, &ay)) {
+                double sx = base_x, sy = base_y;
+                if (snap_point_to_angle(ax, ay, base_x, base_y, deg, sx, sy)) {
+                    ScopedMouseEventXYPatch xy_guard(mouse_event, sx, sy);
+                    last_preview_snapped_.store(true, std::memory_order_release);
+                    last_preview_deg_x10_.store(deg, std::memory_order_release);
+                    preview_snaps_.fetch_add(1u, std::memory_order_relaxed);
+                    orig(brush_tool, mouse_event);
+                    return;
+                }
+            }
+        }
+
+        last_preview_snapped_.store(false, std::memory_order_release);
+        if (using_deferred) {
+            ScopedMouseEventXYPatch xy_guard(mouse_event, base_x, base_y);
+            orig(brush_tool, mouse_event);
+            return;
+        }
+        orig(brush_tool, mouse_event);
+    }
+
+    // Issue #107: Stationary-cursor snap-key edge check invoked post-call from
+    // PWToolManager::UpdateCursor (0x2B1C510). Fast-path is a single relaxed atomic compare.
+    bool should_refresh_preview_on_cursor_update(
+        void*                          tool_mgr,
+        const void*                    mouse_event,
+        void*                          active_tool,
+        const ShiftLinePressureConfig& cfg
+    ) noexcept {
+        const bool     want_snap   = cfg.enabled && cfg.angle_snap && is_snap_key_down(cfg);
+        const uint32_t want_deg    = clamp_snap_deg_x10(cfg.snap_deg_x10);
+        const bool     was_snapped = last_preview_snapped_.load(std::memory_order_acquire);
+        const uint32_t was_deg     = last_preview_deg_x10_.load(std::memory_order_relaxed);
+        if (want_snap == was_snapped && (!want_snap || want_deg == was_deg)) {
+            return false;
+        }
+        if (preview_refresh_tid_.load(std::memory_order_acquire) == GetCurrentThreadId()) {
+            return false;
+        }
+        if (!tool_mgr || !mouse_event || !active_tool) return false;
+        if (!detail::is_csp_brush_preview_visible_seh(active_tool)) return false;
+
+        ShiftLineMouseEventFull full{};
+        if (!detail::read_csp_mouse_event_full_seh(mouse_event, &full)) return false;
+        if (full.tool_ctx != tool_mgr || !full.canvas_view || !full.canvas_model ||
+            full.patch.is_preview != 0 || !std::isfinite(full.patch.x) || !std::isfinite(full.patch.y)) {
+            return false;
+        }
+        if (!detail::is_csp_shift_line_modifier_active_seh(tool_mgr) &&
+            !try_get_deferred_anchor_for(active_tool, full.canvas_model, nullptr, nullptr)) {
+            return false;
+        }
+        return true;
+    }
+
     // ------------------------------------------------------------------------
     // Raw-value event tracking API (used by both CSP wrappers and unit tests)
     // ------------------------------------------------------------------------
@@ -770,6 +986,7 @@ public:
     ) noexcept {
         if (sample.is_preview != 0) return;
 
+        last_preview_snapped_.store(false, std::memory_order_release);
         bool coord_fb = false;
         AcquireSRWLockExclusive(&lock_);
         pending_commit_ = PendingCommit{};
@@ -1805,6 +2022,8 @@ public:
         s.deferred_cancels      = deferred_cancels_.load(std::memory_order_relaxed);
         s.deferred_peak_samples = deferred_peak_samples_.load(std::memory_order_relaxed);
         s.angle_snaps           = angle_snaps_.load(std::memory_order_relaxed);
+        s.preview_snaps         = preview_snaps_.load(std::memory_order_relaxed);
+        s.preview_key_refreshes = preview_key_refreshes_.load(std::memory_order_relaxed);
         s.undo_restores         = undo_restores_.load(std::memory_order_relaxed);
         s.coord_fallbacks       = coord_fallbacks_.load(std::memory_order_relaxed);
         s.non_deferred_rej_mask = non_deferred_rej_mask_.load(std::memory_order_relaxed);
@@ -1852,6 +2071,11 @@ public:
         deferred_cancels_.store(0u, std::memory_order_relaxed);
         deferred_peak_samples_.store(0u, std::memory_order_relaxed);
         angle_snaps_.store(0u, std::memory_order_relaxed);
+        preview_snaps_.store(0u, std::memory_order_relaxed);
+        preview_key_refreshes_.store(0u, std::memory_order_relaxed);
+        last_preview_snapped_.store(false, std::memory_order_release);
+        last_preview_deg_x10_.store(150u, std::memory_order_relaxed);
+        preview_refresh_tid_.store(0u, std::memory_order_release);
         undo_restores_.store(0u, std::memory_order_relaxed);
         coord_fallbacks_.store(0u, std::memory_order_relaxed);
         last_down_defer_rej_.store(0u, std::memory_order_relaxed);
@@ -2349,6 +2573,11 @@ private:
     std::atomic<uint64_t> deferred_cancels_{0u};
     std::atomic<uint64_t> deferred_peak_samples_{0u};
     std::atomic<uint64_t> angle_snaps_{0u};
+    std::atomic<uint64_t> preview_snaps_{0u};
+    std::atomic<uint64_t> preview_key_refreshes_{0u};
+    std::atomic<bool>     last_preview_snapped_{false};
+    std::atomic<uint32_t> last_preview_deg_x10_{150u};
+    std::atomic<uint32_t> preview_refresh_tid_{0u};
     std::atomic<uint64_t> undo_restores_{0u};
     std::atomic<uint64_t> coord_fallbacks_{0u};
     std::atomic<KeyDownQueryFn> key_query_{&ShiftLinePressureEngine::default_key_down};

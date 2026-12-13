@@ -93,6 +93,8 @@ SEED_HOOKS = {
     "PasteLayerSubtreeRecursive":      (0x2DF67C0, 15),
     "PWTimeLineLayoutView::Draw":      (0x2E05500, 21),
     "URLayerListView::Draw":           (0x0AD6200, 16),
+    "PWToolManager::UpdateCursor":     (0x2B1C510, 15),
+    "PWBrushTool::UpdateStraightLinePreview": (0x2FF8820, 16),
     "PWTimeControllBarView::Draw":     (0x302B820, 16),
     "PWTimeLinePlayer::dtor":          (0x30EEA90, 15),
     "PWTimeLinePlayer::Start":         (0x30EF3B0, 15),

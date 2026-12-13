@@ -291,6 +291,8 @@ def main() -> None:
         ("URToolBarView::PlaceButtons", 0x1142690, "kPrologueToolBarPlaceButtons"),
         ("PWVectorStroke::FinishPoints", 0x2412A90, "kPrologueStrokeFinishPoints"),
         ("PWBrushTool::MouseDrag", 0x3006730, "kPrologueBrushMouseDrag"),
+        ("PWBrushTool::UpdateStraightLinePreview", 0x2FF8820, "kPrologueBrushUpdateStraightLinePreview"),
+        ("PWToolManager::UpdateCursor", 0x2B1C510, "kPrologueToolMgrUpdateCursor"),
         ("PWBrushToolStroke::DrawStraightLine", 0x326A270, "kPrologueBrushDrawStraightLine"),
         ("ToolCtx::IsModifierActive", 0x2B0CCF0, "kPrologueToolCtxIsModActive"),
         ("CanvasViewRenderer::ClearPreCache", 0x2508500, "kPrologueClearPreCache"),
