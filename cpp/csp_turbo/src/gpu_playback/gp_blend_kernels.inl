@@ -314,20 +314,73 @@ GP_INLINE GP_U32 gp_blend_channel(GP_U32 mode, GP_U32 s, GP_U32 d) {
     return s;
 }
 
-// Composite one straight-alpha source pixel onto destination pixel `dst_px`
-// using exact CSP 5.2.1.0 opacity, primary+secondary masks, and blend mode.
-GP_INLINE GP_U32 gp_blend_pixel(
+// Mode 30 (Copy / Through — exact match to ref_copy_mode30_blend @ kernels_phase2_ref.cpp:346)
+GP_INLINE GP_U32 gp_blend_mode30_pixel(
     GP_U32 dst_px,
     GP_U32 src_px,
+    GP_U32 sb,
+    GP_U32 sg,
+    GP_U32 sr,
+    GP_U32 raw_sa,
+    GP_U32 opacity,
+    GP_U32 mk1,
+    GP_U32 mk2,
+    GP_U32 comp_a
+) {
+    GP_U32 res = dst_px;
+    if (mk1 != 0u && mk2 != 0u) {
+        GP_U32 t = (opacity << 7); // (opacity << 15) >> 8, range 0..32768
+        if (mk1 < 255u) t = (t * mk1) / 255u;
+        if (mk2 < 255u) t = (t * mk2) / 255u;
+        if (t >= 32768u) {
+            if (comp_a != 0u) {
+                res = src_px;
+            } else {
+                GP_U32 db0 = 0u, dg0 = 0u, dr0 = 0u, da0 = 0u;
+                gp_unpack_bgra(dst_px, db0, dg0, dr0, da0);
+                if (da0 != 0u) res = gp_pack_bgra(sb, sg, sr, da0);
+            }
+        } else if (t > 0u) {
+            GP_U32 db0 = 0u, dg0 = 0u, dr0 = 0u, da0 = 0u;
+            gp_unpack_bgra(dst_px, db0, dg0, dr0, da0);
+            if (da0 == 0u) {
+                if (comp_a != 0u) {
+                    GP_U32 oa0 = (raw_sa * t + 16384u) >> 15;
+                    res = gp_pack_bgra(sb, sg, sr, oa0);
+                }
+            } else {
+                GP_U32 oa = da0;
+                GP_U32 rgb_t = t;
+                if (da0 < 255u) {
+                    GP_U32 st = raw_sa * t;
+                    GP_U32 oa_calc = (st + (32768u - t) * da0 + 16384u) >> 15;
+                    rgb_t = (oa_calc != 0u) ? (st / oa_calc) : 0u;
+                    if (rgb_t > 32768u) rgb_t = 32768u;
+                    if (comp_a != 0u) oa = oa_calc;
+                }
+                GP_U32 inv = 32768u - rgb_t;
+                GP_U32 ob = (sb * rgb_t + db0 * inv + 16384u) >> 15;
+                GP_U32 og = (sg * rgb_t + dg0 * inv + 16384u) >> 15;
+                GP_U32 or_ = (sr * rgb_t + dr0 * inv + 16384u) >> 15;
+                res = gp_pack_bgra(ob, og, or_, oa);
+            }
+        }
+    }
+    return res;
+}
+
+GP_INLINE GP_U32 gp_blend_non30_pixel(
+    GP_U32 dst_px,
+    GP_U32 sb,
+    GP_U32 sg,
+    GP_U32 sr,
+    GP_U32 raw_sa,
     GP_U32 blend_mode,
     GP_U32 opacity,
     GP_U32 mk1,
     GP_U32 mk2,
     GP_U32 comp_a
 ) {
-    GP_U32 sb = 0u, sg = 0u, sr = 0u, raw_sa = 0u;
-    gp_unpack_bgra(src_px, sb, sg, sr, raw_sa);
-
     if (raw_sa == 0u || mk1 == 0u || mk2 == 0u) {
         return dst_px;
     }
@@ -338,18 +391,6 @@ GP_INLINE GP_U32 gp_blend_pixel(
     if (mk1 < 255u) sa = (sa * mk1) / 255u;
     if (mk2 < 255u) sa = (sa * mk2) / 255u;
     if (sa == 0u) return dst_px;
-
-    // Mode 30 (Copy / Through)
-    if (blend_mode == 30u) {
-        if (sa >= 255u) {
-            if (comp_a != 0u) return gp_pack_bgra(sb, sg, sr, 255u);
-            GP_U32 db0 = 0u, dg0 = 0u, dr0 = 0u, da0 = 0u;
-            gp_unpack_bgra(dst_px, db0, dg0, dr0, da0);
-            if (da0 == 0u) return dst_px;
-            return gp_pack_bgra(sb, sg, sr, da0);
-        }
-        blend_mode = 0u;
-    }
 
     GP_U32 db = 0u, dg = 0u, dr = 0u, da = 0u;
     gp_unpack_bgra(dst_px, db, dg, dr, da);
@@ -512,4 +553,26 @@ GP_INLINE GP_U32 gp_blend_pixel(
         GP_U32 out_a = additive_a ? GP_MIN(255u, sa + da) : oa;
         return gp_pack_bgra(o0, o1, o2, out_a);
     }
+}
+
+// Composite one straight-alpha source pixel onto destination pixel `dst_px`
+// using exact CSP 5.2.1.0 opacity, primary+secondary masks, and blend mode.
+GP_INLINE GP_U32 gp_blend_pixel(
+    GP_U32 dst_px,
+    GP_U32 src_px,
+    GP_U32 blend_mode,
+    GP_U32 opacity,
+    GP_U32 mk1,
+    GP_U32 mk2,
+    GP_U32 comp_a
+) {
+    GP_U32 sb = 0u, sg = 0u, sr = 0u, raw_sa = 0u;
+    gp_unpack_bgra(src_px, sb, sg, sr, raw_sa);
+    GP_U32 out_px = dst_px;
+    if (blend_mode == 30u) {
+        out_px = gp_blend_mode30_pixel(dst_px, src_px, sb, sg, sr, raw_sa, opacity, mk1, mk2, comp_a);
+    } else {
+        out_px = gp_blend_non30_pixel(dst_px, sb, sg, sr, raw_sa, blend_mode, opacity, mk1, mk2, comp_a);
+    }
+    return out_px;
 }

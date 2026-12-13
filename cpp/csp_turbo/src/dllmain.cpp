@@ -13169,7 +13169,15 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
     cb.set_toggle = [](const char* key, int val, char* resp, size_t resp_cap) noexcept {
         const bool b = (val != 0);
         bool ok = true;
-        if (std::strcmp(key, "live_enabled") == 0)                g_live_enabled.store(b, std::memory_order_release);
+        if (std::strcmp(key, "live_enabled") == 0) {
+            apply_live_toggle(b, false);
+            g_gpu_playback.configure(
+                b && g_cfg_ext.exp_gpu_playback,
+                g_cfg_ext.gpu_playback_vram_mb,
+                g_cfg_ext.gpu_playback_first_frame_ms,
+                g_d3d11_presenter
+            );
+        }
         else if (std::strcmp(key, "exp_viewport_d3d11_flip") == 0) g_cfg_ext.exp_viewport_d3d11_flip = b;
         else if (std::strcmp(key, "exp_viewport_120fps_pacer") == 0) g_cfg_ext.exp_viewport_120fps_pacer = b;
         else if (std::strcmp(key, "exp_viewport_fast_blit") == 0) g_cfg_ext.exp_viewport_fast_blit = b;
@@ -13179,6 +13187,10 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
         else if (std::strcmp(key, "exp_timeline_ui_turbo") == 0)  g_cfg_ext.exp_timeline_ui_turbo = b;
         else if (std::strcmp(key, "exp_timeline_cel_cache") == 0) g_cfg_ext.exp_timeline_cel_cache = b;
         else if (std::strcmp(key, "exp_bicubic_resample_avx2") == 0) g_cfg_ext.exp_bicubic_resample_avx2 = b;
+        else if (std::strcmp(key, "exp_gpu_bicubic_resample") == 0) {
+            g_cfg_ext.exp_gpu_bicubic_resample = b;
+            if (!b) g_gpu_bicubic.reset_caches();
+        }
         else if (std::strcmp(key, "exp_gpu_playback") == 0) {
             g_cfg_ext.exp_gpu_playback = b;
             g_gpu_playback.configure(
@@ -13341,7 +13353,7 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
 
         bool completed = false;
         const uint64_t t_wait0 = GetTickCount64();
-        while (GetTickCount64() - t_wait0 < 120000ULL) {
+        while (GetTickCount64() - t_wait0 < 7200000ULL) {
             if (g_play_start_stats.starts.load(std::memory_order_acquire) > s0_starts) {
                 completed = true;
                 break;
@@ -13415,11 +13427,54 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
         const double gp_sustain_fps = (sustain_ms > 0ULL) ? (static_cast<double>(sustain_frames) * 1000.0 / static_cast<double>(sustain_ms)) : 0.0;
         const double tl_emit_fps    = (sustain_ms > 0ULL) ? (static_cast<double>(sustain_emits) * 1000.0 / static_cast<double>(sustain_ms)) : 0.0;
 
+        char gp_sess_buf[384]{};
+        {
+            const uint32_t raw_n = g_gpu_playback.stats.session_frame_count.load(std::memory_order_relaxed);
+            const uint32_t n = std::min<uint32_t>(raw_n, GpuPlaybackTelemetry::kMaxSessionFrames);
+            if (n > 0u) {
+                std::vector<double> vt(n), vsc(n), vpl(n), vup(n), vdp(n);
+                double sum_ms = 0.0;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    vt[i]  = static_cast<double>(g_gpu_playback.stats.session_total_us[i]) / 1000.0;
+                    vsc[i] = static_cast<double>(g_gpu_playback.stats.session_scene_us[i]) / 1000.0;
+                    vpl[i] = static_cast<double>(g_gpu_playback.stats.session_plan_us[i]) / 1000.0;
+                    vup[i] = static_cast<double>(g_gpu_playback.stats.session_upload_us[i]) / 1000.0;
+                    vdp[i] = static_cast<double>(g_gpu_playback.stats.session_dispatch_us[i]) / 1000.0;
+                    sum_ms += vt[i];
+                }
+                const double f0_ms = vt[0];
+                auto pct = [](std::vector<double>& v, double p) -> double {
+                    std::sort(v.begin(), v.end());
+                    const size_t idx = static_cast<size_t>(p * static_cast<double>(v.size() - 1u));
+                    return v[std::min(idx, v.size() - 1u)];
+                };
+                std::sort(vt.begin(), vt.end());
+                auto pct_sorted = [](const std::vector<double>& s, double p) -> double {
+                    const size_t idx = static_cast<size_t>(p * static_cast<double>(s.size() - 1u));
+                    return s[std::min(idx, s.size() - 1u)];
+                };
+                const double p50 = pct_sorted(vt, 0.50);
+                const double p90 = pct_sorted(vt, 0.90);
+                const double p95 = pct_sorted(vt, 0.95);
+                const double p99 = pct_sorted(vt, 0.99);
+                const double mx  = vt.back();
+                const double sc50 = pct(vsc, 0.50);
+                const double pl50 = pct(vpl, 0.50);
+                const double up50 = pct(vup, 0.50);
+                const double dp50 = pct(vdp, 0.50);
+                const double ufps = (sum_ms > 0.01) ? (static_cast<double>(n) * 1000.0 / sum_ms) : 0.0;
+                std::snprintf(gp_sess_buf, sizeof(gp_sess_buf),
+                    "e82_session: n=%u sum=%.2fms f0=%.2fms p50=%.2fms p90=%.2fms p95=%.2fms p99=%.2fms max=%.2fms stage_p50(sc=%.2f pl=%.2f up=%.2f dp=%.2f) uncapped_fps=%.1f\n",
+                    n, sum_ms, f0_ms, p50, p90, p95, p99, mx, sc50, pl50, up50, dp50, ufps);
+            }
+        }
+
         std::snprintf(resp, resp_cap,
             "OK cold_play_bench name=%s live=%d ver=%s gen=%u\n"
             "timing: tot=%.2fms pre=%.2fms loop=%.2fms post=%.2fms ctrl=%.2fms frames=%llu clr=%d zc=%llu hit=%llu miss=%llu\n"
             "%s\n"
             "e82_gpu_play: frames=%llu fb=%llu sustain=%.2fs gp_fps=%.2f emit_fps=%.2f(emits=%llu) ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) tiles(disp=%llu skip=%llu up=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X fail=%u parity=%d(%dx%d fnv=%016llX)\n"
+            "%s"
             "cache: hit=%llu miss=%llu ev=%llu ram_mb=%.1f | direct: tiles=%llu fb=%llu rej=0x%X\n"
             "pfor: calls=%llu items=%llu nest=%llu workers=%u | comp: tot=%llu byp=%llu\n"
             "modes_thread_ms:%s\n"
@@ -13465,6 +13520,7 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
             g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
             g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed),
             gp_has_parity ? 1 : 0, gp_pw, gp_ph, static_cast<unsigned long long>(gp_pfnv),
+            gp_sess_buf,
             static_cast<unsigned long long>(g_stats.comp_cache_hits.load(std::memory_order_relaxed) - s0_c_hits),
             static_cast<unsigned long long>(g_stats.comp_cache_misses.load(std::memory_order_relaxed) - s0_c_miss),
             static_cast<unsigned long long>(g_stats.comp_cache_evictions.load(std::memory_order_relaxed) - s0_c_ev),
