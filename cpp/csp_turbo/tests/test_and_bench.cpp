@@ -16438,6 +16438,27 @@ static int run_backup_and_custom_ui_fix_tests() {
             chk(!tl.is_loop_active(cfg, ext), "TempLoop Stock OFF disables playback loop override");
             chk(!tl.needs_overlay_in_rect(reinterpret_cast<HWND>(1), nullptr, cfg, ext), "TempLoop Stock OFF disables blit overlay");
 
+            // Retired "pill over header" Loop Range toggle placement: old INI value 1 must load as 0,
+            // the key is no longer written, and the panel no longer exposes the location dropdown.
+            {
+                wchar_t tdir[MAX_PATH]{};
+                GetTempPathW(MAX_PATH, tdir);
+                const std::wstring tini = std::wstring(tdir) + L"csp_turbo_temp_loop_btn_loc_test.ini";
+                DeleteFileW(tini.c_str());
+                WritePrivateProfileStringW(L"csp_turbo", L"temp_loop_btn_loc", L"1", tini.c_str());
+                const TurboConfigExt old_ext = load_config_ext(tini.c_str());
+                chk(old_ext.temp_loop_btn_loc == 0u, "TempLoop old INI temp_loop_btn_loc=1 loads as 0");
+                DeleteFileW(tini.c_str());
+                TurboConfig scfg{};
+                TurboConfigExt sext{}; sext.temp_loop_btn_loc = 1u;
+                save_config_to_ini(scfg, tini.c_str(), &sext);
+                chk(GetPrivateProfileIntW(L"csp_turbo", L"temp_loop_btn_loc", -1, tini.c_str()) == -1,
+                    "TempLoop temp_loop_btn_loc no longer written to INI");
+                DeleteFileW(tini.c_str());
+                auto panel = std::make_unique<TurboFeaturesPanel>();
+                chk(!panel->test_exposes_temp_loop_btn_loc_dropdown(), "TempLoop toggle-button location dropdown removed from panel");
+            }
+
             BrushSizeLockEngine bsl;
             bsl.init(nullptr);
             const auto k = brush_lock_util::SubToolUuidKey{ 0x1111ULL, 0x2222ULL };

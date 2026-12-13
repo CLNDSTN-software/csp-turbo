@@ -448,6 +448,11 @@ public:
         return kDefaultExt;
     }
     uint32_t reg_diag_flags() const noexcept { return reg_diag_flags_; }
+    // Test hook (non-virtual, 0 bytes of layout): true if the retired Loop Range "Toggle button" location dropdown still has items.
+    bool test_exposes_temp_loop_btn_loc_dropdown() const {
+        int sel = 0;
+        return !get_dropdown_items(kWDdTempLoopBtnLocRetired_, sel).empty();
+    }
     int32_t  window_menu_insert_idx() const noexcept { return win_menu_insert_idx_; }
     int32_t  window_menu_total_count() const noexcept { return win_menu_total_count_; }
 
@@ -1462,7 +1467,7 @@ private:
         kWBtnRedoPickerNow,
         // Feature 10: Temporary Timeline Loop Points (Experimental)
         kWChkTempLoopEnable,
-        kWDdTempLoopBtnLoc,
+        kWDdTempLoopBtnLocRetired_,  // retired (Toggle button location dropdown removed); kept so later widget ids do not shift
         kWDdTempLoopInitMode,
         kWDdTempLoopSnap,
         kWDdTempLoopScrub,
@@ -2267,7 +2272,6 @@ private:
                             add_dd_row(L"New loop width",  kWDdTempLoopRadius,   kx, kw);
                             add_dd_row(L"New loop starts", kWDdTempLoopInitMode, kx, kw);
                             add_dd_row(L"Scrub in a loop", kWDdTempLoopScrub,    kx, kw);
-                            add_dd_row(L"Toggle button",   kWDdTempLoopBtnLoc,   kx, kw);
                             add_chk(kWChkTempLoopDragBand, L"Drag the bar to slide the loop", kx, y, kw); y += 22;
                             wchar_t lbuf[160] = L"Loop: off";
                             if (s_on_temp_loop_status_) s_on_temp_loop_status_(lbuf, 160);
@@ -3349,12 +3353,6 @@ private:
                     L"12 px"
                 };
             }
-            case kWDdTempLoopBtnLoc:
-                out_sel = static_cast<int>(std::min<uint32_t>(live_ext().temp_loop_btn_loc, 1u));
-                return {
-                    L"In the Timeline header",
-                    L"Small pill over the header"
-                };
             case kWDdTempLoopInitMode:
                 out_sel = static_cast<int>(std::min<uint32_t>(live_ext().temp_loop_init_mode, 1u));
                 return {
@@ -3535,7 +3533,6 @@ private:
             case kWDdPlayLmbAction:if (auto* e = live_ext_mut()) { e->playback_lmb_action      = static_cast<uint32_t>(std::min(idx, 4)); cfg_changed = true; } break;
             case kWDdPlayRmbAction:if (auto* e = live_ext_mut()) { e->playback_rmb_action      = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; } break;
             case kWDdPlayDeadzone: if (auto* e = live_ext_mut()) { e->playback_click_deadzone_px = (idx == 0) ? 5u : (idx == 1) ? 8u : 12u; cfg_changed = true; } break;
-            case kWDdTempLoopBtnLoc:   if (auto* e = live_ext_mut()) { e->temp_loop_btn_loc        = static_cast<uint32_t>(std::min(idx, 1)); cfg_changed = true; } break;
             case kWDdTempLoopInitMode: if (auto* e = live_ext_mut()) { e->temp_loop_init_mode      = static_cast<uint32_t>(std::min(idx, 1)); cfg_changed = true; } break;
             case kWDdTempLoopSnap:     if (auto* e = live_ext_mut()) { e->temp_loop_snap_mode      = static_cast<uint32_t>(std::min(idx, 2)); cfg_changed = true; } break;
             case kWDdTempLoopScrub:    if (auto* e = live_ext_mut()) { e->temp_loop_scrub_mode     = static_cast<uint32_t>(std::min(idx, 2)); cfg_changed = true; } break;

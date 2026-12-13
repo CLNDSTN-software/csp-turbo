@@ -1695,8 +1695,7 @@ private:
         const uint64_t now_ms = GetTickCount64();
         const bool geom_changed =
             !EqualRect(&prev_lay, &layout_rect_) ||
-            !EqualRect(&prev_ruler, &ruler_rect_) ||
-            (last_btn_loc_mode_ != ext.temp_loop_btn_loc);
+            !EqualRect(&prev_ruler, &ruler_rect_);
         const bool need_scan =
             force_child_scan || geom_changed ||
             !btn_valid_.load(std::memory_order_acquire) ||
@@ -1704,7 +1703,6 @@ private:
 
         if (!need_scan) return;
         last_child_scan_ms_ = now_ms;
-        last_btn_loc_mode_  = ext.temp_loop_btn_loc;
 
         // 1. Locate command bar + last native button + frame data display area (PWTimeCodeView / SettingView)
         HWND  bhost = nullptr;
@@ -1726,7 +1724,7 @@ private:
             HWND bar_host = nullptr;
             if (lv && find_cmdbar_and_last_btn_seh(lv, bar_host, last_btn, bar_rc) && bar_host) {
                 has_bar = true;
-                if (ext.temp_loop_btn_loc == 0) {
+                {
                     bhost = bar_host;
                     const int32_t bw = std::clamp<int32_t>(last_btn.right - last_btn.left, 24, 30);
                     const int32_t bh = std::clamp<int32_t>(last_btn.bottom - last_btn.top, 20, 28);
@@ -1760,7 +1758,7 @@ private:
             }
 
             // Fallback button placement on Timeline header bar if toolbar scan hasn't finished yet
-            if (!bhost && ext.temp_loop_btn_loc == 0) {
+            if (!bhost) {
                 bhost = lhost;
                 const int32_t tb_h = has_bar ? (bar_rc.bottom - bar_rc.top) : 24;
                 const int32_t bw = 26;
@@ -1785,7 +1783,7 @@ private:
 
         if (bhost && IsWindow(bhost) && (new_btn.right - new_btn.left) >= 16 && (new_btn.bottom - new_btn.top) >= 14) {
             // Keep button strictly left of CSP's frame data display widgets!
-            if (found_tc && new_btn.right > tc_union.left - 4 && ext.temp_loop_btn_loc == 0) {
+            if (found_tc && new_btn.right > tc_union.left - 4) {
                 const int32_t bw = new_btn.right - new_btn.left;
                 new_btn.right = tc_union.left - 4;
                 new_btn.left  = new_btn.right - bw;
@@ -2052,7 +2050,7 @@ private:
     RECT                 btn_clip_rc_{};
     RECT                 frame_data_rc_{};
     uint64_t             last_child_scan_ms_ = 0;
-    uint32_t             last_btn_loc_mode_  = 0xFFFFFFFFu;
+    uint32_t             last_btn_loc_mode_  = 0xFFFFFFFFu;  // unused since the pill placement was removed; kept for layout stability
     std::atomic<double>  frame_width_{12.0};
     std::atomic<int32_t> scroll_x_{0};
 
