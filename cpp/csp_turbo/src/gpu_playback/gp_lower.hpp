@@ -135,18 +135,163 @@ enum class TileState : uint8_t {
     Stale  = 2u, // dirty or unrasterized: needs materialize() on the UI thread
 };
 
-// PR 1D payload for OpCode::Colorize (expression color / layer color). Inactive in PR 1A.
+// PR 1D payload for OpCode::Colorize: the resolved PWBlockRender layer-color / tone fields CSP feeds its
+// layer-color kernels (0x1433F7970 RGB eval, 0x1433F7830 gray eval, ref_tint_from_lum). Built by
+// resolve_colorize() from the Gate G3 property table (see gpu_playback_renderer.hpp). Pure POD; every
+// field is hashed into the scope / folder / frame / pre-plan keys via key() (I-KEY-COMPLETE).
 struct ColorizeSpec {
-    uint8_t  mode        = 0u; // 0 = none
-    uint8_t  use_main    = 0u;
-    uint8_t  use_sub     = 0u;
-    uint8_t  alpha_only  = 0u;
-    uint8_t  mono_thresh = 0u;
-    uint8_t  rsv[3]{};
-    uint32_t main_bgra   = 0u;
-    uint32_t sub_bgra    = 0u;
+    uint8_t  mode        = 0u; // 0 = none (plain path, no Colorize op); 1 = active (PWBlockRender +0x50 use_layer_color)
+    uint8_t  use_main    = 0u; // SetMainColor (0x14349A9F0) was called (Layer Sub Color, PropID 0x0B)
+    uint8_t  use_sub     = 0u; // SetSubColor (0x14349A710) was called (Layer Color 0x0A / white-ink 0x5DD)
+    uint8_t  alpha_only  = 0u; // 1 = tone eval may change alpha vs. (opacity * a) >> 8  (I-COLORIZE-ALPHA)
+    uint8_t  mono_thresh = 128u; // +0x7C color_threshold (Mono)
+    uint8_t  tone_mode   = 0u;   // +0x6C: 0 Color, 1 Gray, 2 Mono
+    uint8_t  ink_flags   = 0x0Fu; // [0] +0x70 draw_black, [1] +0x74 draw_white, [2] +0x78, [3] +0x88 (Init defaults 1)
+    uint8_t  alpha_thresh = 128u; // +0x80 alpha_threshold
+    uint8_t  src_gray    = 0u;   // 1 = gray source plane (rbpp == 1) -> gray eval
+    uint8_t  alpha_thr_en = 0u;  // +0x84 (always 0 when lowered: alpha-threshold layers stay Stock)
+    uint8_t  rsv[2]{};
+    uint32_t main_bgra   = 0xFFFFFFFFu; // +0x60..+0x68 (lum == 255), B | G<<8 | R<<16 (A ignored)
+    uint32_t sub_bgra    = 0xFF000000u; // +0x54..+0x5C (lum == 0)
+
     constexpr bool active() const noexcept { return mode != 0u; }
+
+    // VM encoding (OpCode::Colorize, see gp_colorize_pixel): blend byte / flags byte.
+    constexpr uint8_t mode_bits() const noexcept {
+        return static_cast<uint8_t>((tone_mode & 3u) | ((src_gray & 1u) << 2) | ((alpha_thr_en & 1u) << 3));
+    }
+    constexpr uint8_t ink_bits() const noexcept {
+        return static_cast<uint8_t>((ink_flags & 0x0Fu) | ((use_main & 1u) << 4) | ((use_sub & 1u) << 5));
+    }
+
+    // True when the eval can make a pixel more transparent than (opacity * a) >> 8, or binarize alpha:
+    // such a layer can never be an occluder (I-COLORIZE-ALPHA).
+    constexpr bool alters_alpha() const noexcept {
+        return active() && (tone_mode != 0u || alpha_thr_en != 0u);
+    }
+
+    // Deterministic 64-bit content key over every field that changes Colorize output (I-KEY-COMPLETE).
+    constexpr uint64_t key() const noexcept {
+        if (!active()) return 0ULL;
+        uint64_t h = 0x434F4C4F52495A45ULL; // "COLORIZE"
+        const uint64_t w0 = static_cast<uint64_t>(mode_bits()) | (static_cast<uint64_t>(ink_bits()) << 8) |
+                            (static_cast<uint64_t>(mono_thresh) << 16) | (static_cast<uint64_t>(alpha_thresh) << 24) |
+                            (static_cast<uint64_t>(alpha_only) << 32);
+        const uint64_t w1 = static_cast<uint64_t>(main_bgra & 0x00FFFFFFu) | (static_cast<uint64_t>(sub_bgra & 0x00FFFFFFu) << 32);
+        h ^= w0; h *= 0x100000001B3ULL; h ^= h >> 29;
+        h ^= w1; h *= 0x100000001B3ULL; h ^= h >> 31;
+        return h | 1ULL; // never 0 for an active spec
+    }
+    friend constexpr bool operator==(const ColorizeSpec& a, const ColorizeSpec& b) noexcept {
+        return a.mode == b.mode && a.use_main == b.use_main && a.use_sub == b.use_sub && a.alpha_only == b.alpha_only &&
+               a.mono_thresh == b.mono_thresh && a.tone_mode == b.tone_mode && a.ink_flags == b.ink_flags &&
+               a.alpha_thresh == b.alpha_thresh && a.src_gray == b.src_gray && a.alpha_thr_en == b.alpha_thr_en &&
+               (a.main_bgra & 0x00FFFFFFu) == (b.main_bgra & 0x00FFFFFFu) && (a.sub_bgra & 0x00FFFFFFu) == (b.sub_bgra & 0x00FFFFFFu);
+    }
 };
+
+// Raw CSP 5.2.1.0 layer-color / tone inputs, read by the walker (Gate G3 property table, I-PROP-TABLE).
+// PWColor channels are 32-bit fixed point; the 8-bit value is the top byte (raw >> 24, 0x142198080).
+struct ColorizeInputs {
+    bool     layer_color_on = false; // PropID 0x000C (PropBag::GetInt32) != 0
+    bool     has_color_0a   = false; // PropID 0x000A (PropBag::GetColor) present  -> sub_color
+    bool     has_color_0b   = false; // PropID 0x000B (PropBag::GetColor) present  -> main_color
+    uint8_t  c0a[3]{};               // R, G, B (raw >> 24)
+    uint8_t  c0b[3]{};
+    bool     fmt_has_color  = false; // ([layer+0x88]->+0x98 & 0x70) != 0  (RGB / Gray offscreen; Mono = no)
+    bool     has_5dd        = false; // PropID 0x05DD {expr, draw_black, draw_white} (default {0,1,1})
+    int32_t  expr = 0, expr_black = 1, expr_white = 1;
+    bool     tone_on        = false; // PropID 0x05DE (PropBag::GetInt32) != 0  -> 0x5DC tone spec gate
+    bool     has_5dc        = false; // PropID 0x05DC 32-byte tone spec (0x1423DB080)
+    int32_t  tone[8]{ 0, 1, 1, 1, static_cast<int32_t>(0x80000000u), static_cast<int32_t>(0x80000000u), 1, 0 };
+    bool     flag160_1      = false; // ([layer+0x160] & 1) (0x14233C070)
+    bool     is_vector      = false; // has PropID 0x14 (0x142409580)
+    bool     flag168_400    = false; // ([layer+0x168] & 0x400) (0x14233C060): tone also applies at mip LOD > 0
+    bool     has_fx_12c     = false; // PropID 0x12C layer effect (0x1424CF970 may suppress the tone)
+    bool     mask_thr_src   = false; // PropID 0x5E0 != 0 or 0x5E1 == 1 (mask threshold source, 0x1423D9BF0)
+    uint32_t rbpp           = 4u;    // color surface Level-0 rbpp (4 RGB, 1 Gray, 0 alpha-only)
+    bool     has_mask       = false; // an enabled layer mask is applied
+    uint16_t opacity        = 256u;
+    uint8_t  blend_mode     = 0u;
+};
+
+enum class ColorizeVerdict : uint8_t {
+    Plain   = 0u, // use_layer_color == 0: CSP's plain kernels (no Colorize op)
+    Lowered = 1u, // fully represented by OpCode::Colorize
+    Stock   = 2u, // representable only by CSP (unverified CSP path): whole frame -> Stock
+};
+
+namespace detail {
+constexpr uint32_t bgra_of(uint8_t r, uint8_t g, uint8_t b) noexcept {
+    return 0xFF000000u | static_cast<uint32_t>(b) | (static_cast<uint32_t>(g) << 8) | (static_cast<uint32_t>(r) << 16);
+}
+} // namespace detail
+
+// Pure replica of CSP 5.2.1.0's per-layer PWBlockRender layer-color setup (verified disassembly):
+//   PWLayerRenderer::GetLayerColor (vtable 0x144D29610 slot +0x18 = 0x1425A97D0): 0x0C on -> sub = 0x0A,
+//     main = 0x0B only if the [+0x88] offscreen format has a color plane (& 0x70); 0x0C off -> if 0x5DD
+//     {expr != 0, !draw_black, draw_white} then sub = white.
+//   Tone reader 0x1425A7180: 0x5DE gates the 0x5DC spec; it applies iff ([+0x160]&1 || vector) && mode in
+//     {1,2} && (mip LOD == 0 || [+0x168]&0x400) && no 0x12C effect veto, or alpha_threshold_en.
+//   SetToneParams 0x14349A7B0: thresholds = max(1, raw >> 24); modes 1/2 force use_layer_color with
+//     black/white defaults when no layer color was set. PWBlockRender::Init 0x14348DAA0 resets every field.
+// Anything whose CSP behavior was not fully pinned down returns Stock (never a silent approximation):
+// folders/passthrough (caller), non-Normal blends, alpha-only (Mono rbpp 0) sources, alpha threshold,
+// LOD-dependent tone (no [+0x168]&0x400), 0x12C effects, mask thresholds, and the Mono opacity override.
+constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpec& out) noexcept {
+    out = ColorizeSpec{};
+    // --- GetLayerColor ---
+    bool use_sub = false, use_main = false;
+    uint8_t sub[3]{ 0u, 0u, 0u }, mainc[3]{ 255u, 255u, 255u };
+    if (in.layer_color_on) {
+        if (in.has_color_0a) { use_sub = true; sub[0] = in.c0a[0]; sub[1] = in.c0a[1]; sub[2] = in.c0a[2]; }
+        if (in.fmt_has_color && in.has_color_0b) { use_main = true; mainc[0] = in.c0b[0]; mainc[1] = in.c0b[1]; mainc[2] = in.c0b[2]; }
+    } else if (in.has_5dd && in.expr != 0 && in.expr_black == 0 && in.expr_white != 0) {
+        use_sub = true; sub[0] = sub[1] = sub[2] = 255u;
+    }
+    // --- Tone reader (0x1425A7180) ---
+    const bool    spec   = in.tone_on && in.has_5dc;
+    const int32_t mode   = in.tone[0];
+    const uint32_t ink_black = static_cast<uint32_t>(in.tone[1]), ink_white = static_cast<uint32_t>(in.tone[2]);
+    const uint32_t f78 = static_cast<uint32_t>(in.tone[3]), f88 = static_cast<uint32_t>(in.tone[6]);
+    if (spec && (mode < 0 || mode > 2)) return ColorizeVerdict::Stock;
+    if (spec && in.tone[7] != 0) return ColorizeVerdict::Stock;          // alpha threshold (re-thresholded after masks)
+    // 0x1425A72A4..0x1425A7372: Mono + tone_flag_88 may force the layer opacity to 0x100 (conditions depend on
+    // PropID 0x64 / 0x1423C93D0 / mip LOD) -> only representable when the opacity already is 0x100.
+    if (spec && mode == 2 && f88 != 0u && in.opacity < 256u) return ColorizeVerdict::Stock;
+    const bool a_base = spec && (mode == 1 || mode == 2) && (in.flag160_1 || in.is_vector);
+    if (a_base && in.has_fx_12c) return ColorizeVerdict::Stock;          // 0x1424CF970 veto not modelled
+    if (a_base && !in.flag168_400) return ColorizeVerdict::Stock;        // tone on at LOD 0 only: LOD-dependent
+    const bool tone_active = a_base;
+    // NOTE: 0x1425B0F08..0x1425B1085 (gray / threshold conversion of the layer colors) is dead on this path:
+    // the tone reader zeroes its 6th out-param (0x1425A7273) before anything can set it, so the colors are
+    // passed to SetSubColor / SetMainColor unconverted.
+
+    if (!use_sub && !use_main && !tone_active) return ColorizeVerdict::Plain;
+
+    // --- Everything below uses CSP's layer-color kernels ---
+    if (in.blend_mode != 0u) return ColorizeVerdict::Stock;              // only Normal kernels verified
+    if (in.rbpp != 4u && in.rbpp != 1u) return ColorizeVerdict::Stock;   // alpha-only source plane
+    if (in.has_mask && in.mask_thr_src) return ColorizeVerdict::Stock;   // mask threshold re-binarizes
+    if (tone_active && (ink_black > 1u || ink_white > 1u || f78 > 1u || f88 > 1u)) return ColorizeVerdict::Stock;
+    out.mode      = 1u;
+    out.use_sub   = use_sub ? 1u : 0u;
+    out.use_main  = use_main ? 1u : 0u;
+    out.src_gray  = (in.rbpp == 1u) ? 1u : 0u;
+    out.sub_bgra  = detail::bgra_of(sub[0], sub[1], sub[2]);
+    out.main_bgra = detail::bgra_of(mainc[0], mainc[1], mainc[2]);
+    if (tone_active) {
+        out.tone_mode = static_cast<uint8_t>(mode);
+        out.ink_flags = static_cast<uint8_t>((ink_black & 1u) | ((ink_white & 1u) << 1) | ((f78 & 1u) << 2) | ((f88 & 1u) << 3));
+        if (mode == 2) {
+            const uint32_t ct = static_cast<uint32_t>(in.tone[4]) >> 24, at = static_cast<uint32_t>(in.tone[5]) >> 24;
+            out.mono_thresh  = static_cast<uint8_t>(ct < 1u ? 1u : ct);
+            out.alpha_thresh = static_cast<uint8_t>(at < 1u ? 1u : at);
+        }
+    }
+    out.alpha_only = out.alters_alpha() ? 1u : 0u;
+    return ColorizeVerdict::Lowered;
+}
 
 // The walker evaluates a layer in stages because later facts (mask / color surface registration)
 // are only gathered once the header checks pass, and the legacy rejection order must be preserved.
@@ -193,6 +338,14 @@ struct LayerFacts {
     bool     has_enabled_mask  = false; // IsMaskEnabled && ([+0xC8] || [+0x98]) on this layer itself
     // --- PR 1C (Final stage) --- the Header plan's lazy feature (FeatureId::None for eager layers)
     FeatureId lazy_feature     = FeatureId::None;
+
+    // --- PR 1D (Header stage) --- Layer Color (PropID 0x0C) on a folder / passthrough folder: CSP's folder
+    // layer-color path is not verified (Gate G3) -> Stock via LayerColorTint.
+    bool     folder_layer_color = false;
+    // --- PR 1D (Final stage) --- resolve_colorize() verdict for a leaf raster (Plain when never resolved).
+    ColorizeVerdict colorize_verdict = ColorizeVerdict::Plain;
+    bool     colorize_tone     = false; // PropID 0x5DE tone gate set (ExprGrayMono, kill bit 12)
+    bool     colorize_tint     = false; // Layer Color / white-ink sub color in use (LayerColorTint, kill bit 13)
 
     ColorizeSpec colorize{};
 };
@@ -261,9 +414,19 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 1D capability: OpCode::Colorize (straight alpha, zero VRAM). Expression-color tone (PropID 0x5DE /
+    // 0x5DC, Gray/Mono inks) lowers via ExprGrayMono (kill bit 12); Layer Color (0x0C / 0x0A / 0x0B and the
+    // 0x5DD white-ink sub color) via LayerColorTint (kill bit 13). Non-layer-color effects stay Stock.
+    static constexpr FeaturePolicy pr1d_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        FeaturePolicy p = pr1c_default(mask, sandbox_tripped);
+        p.cap[static_cast<uint32_t>(FeatureId::ExprGrayMono)]   = Rung::Native;
+        p.cap[static_cast<uint32_t>(FeatureId::LayerColorTint)] = Rung::Native;
+        return p;
+    }
+
     // The policy the shipping renderer uses.
     static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
-        return pr1c_default(mask, sandbox_tripped);
+        return pr1d_default(mask, sandbox_tripped);
     }
 
     constexpr bool enabled(FeatureId f) const noexcept {
@@ -326,9 +489,15 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
     switch (f.stage) {
         case PlanStage::Header: {
             if (f.has_layer_fx_5de) {
+                // PR 1D (Gate G3): PropID 0x5DE is the expression-color tone gate (0x1423DB6A0 -> 0x5DC spec,
+                // tone reader 0x1425A7180). An eager leaf raster defers to the Final-stage colorize verdict when
+                // ExprGrayMono is live; folders, paper and lazy layers keep the legacy Stock path.
+                const bool defer = !f.is_folder && !f.is_paper && !f.is_3d && !f.is_vector && !f.is_text &&
+                                   pol.effective(FeatureId::ExprGrayMono) != Rung::Stock;
                 const FeatureId fx = f.is_folder ? FeatureId::FolderLayerFx : FeatureId::LeafLayerFx;
-                if (pol.effective(fx) == Rung::Stock) return plan_reject(fx, kIneligLayerFx5DE, pol);
+                if (!defer && pol.effective(fx) == Rung::Stock) return plan_reject(fx, kIneligLayerFx5DE, pol);
             }
+            if (f.folder_layer_color) return plan_reject(FeatureId::LayerColorTint, kIneligLayerFx5DE, pol);
             if (f.has_prop_640) return plan_reject(FeatureId::None, kIneligCustomProp640, pol);
             FeatureId lazy_feat = FeatureId::None;
             if (f.is_3d || f.is_vector || f.is_text) {
@@ -387,9 +556,8 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             return out;
         }
         case PlanStage::Masks: {
-            if (f.mask_format_bad && pol.effective(FeatureId::ExprGrayMono) == Rung::Stock) {
-                return plan_reject(FeatureId::ExprGrayMono, kIneligNonRgb8, pol);
-            }
+            // Unsupported mask bit depth (abpp != 1): no rung represents it (PR 1D lifts tone/tint only).
+            if (f.mask_format_bad) return plan_reject(FeatureId::ExprGrayMono, kIneligNonRgb8, pol);
             const FeatureId kind = f.is_paper ? FeatureId::Paper : (f.is_folder ? FeatureId::Folder : FeatureId::RasterRgb);
             out.feature = kind;
             out.rung    = pol.effective(kind);
@@ -400,9 +568,8 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 return plan_reject(FeatureId::LeafLayerFx, kIneligUnmatSpecial, pol);
             }
             if (!f.has_color_mipmap) return detail::plan_skip();
-            if (f.color_format_bad && pol.effective(FeatureId::ExprGrayMono) == Rung::Stock) {
-                return plan_reject(FeatureId::ExprGrayMono, kIneligNonRgb8, pol);
-            }
+            // Unsupported color plane layout: no rung represents it (PR 1D lifts tone/tint only).
+            if (f.color_format_bad) return plan_reject(FeatureId::ExprGrayMono, kIneligNonRgb8, pol);
             if (!f.color_registered) return detail::plan_skip();
             out.feature = FeatureId::RasterRgb;
             out.rung    = pol.effective(FeatureId::RasterRgb);
@@ -425,6 +592,26 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 // any masked non-RenderCache child inheriting a parent folder transform stays Stock.
                 if (f.has_mask_surface && pol.effective(FeatureId::KeyframedMask) != Rung::Native) {
                     return plan_reject(FeatureId::KeyframedMask, kIneligUnmatSpecial, pol);
+                }
+            }
+            // PR 1D: tone (0x5DE) and Layer Color tint. Unverified CSP paths and killed features -> Stock with
+            // the legacy kIneligLayerFx5DE bit (what the pre-PR-1D walker reported for PropID 0x5DE).
+            if (f.has_layer_fx_5de && !f.colorize_tone && pol.effective(FeatureId::ExprGrayMono) != Rung::Stock) {
+                return plan_reject(FeatureId::LeafLayerFx, kIneligLayerFx5DE, pol); // deferred but never resolved
+            }
+            if (f.colorize_tone || f.colorize_tint || f.colorize_verdict != ColorizeVerdict::Plain) {
+                const FeatureId cf = f.colorize_tone ? FeatureId::ExprGrayMono : FeatureId::LayerColorTint;
+                if (f.colorize_verdict == ColorizeVerdict::Stock) return plan_reject(cf, kIneligLayerFx5DE, pol);
+                if (f.colorize_tone && pol.effective(FeatureId::ExprGrayMono) == Rung::Stock) {
+                    return plan_reject(FeatureId::ExprGrayMono, kIneligLayerFx5DE, pol);
+                }
+                if (f.colorize_tint && pol.effective(FeatureId::LayerColorTint) == Rung::Stock) {
+                    return plan_reject(FeatureId::LayerColorTint, kIneligLayerFx5DE, pol);
+                }
+                if (f.colorize_verdict == ColorizeVerdict::Lowered) {
+                    out.feature = cf;
+                    out.rung    = pol.effective(cf);
+                    return out;
                 }
             }
             out.feature = FeatureId::RasterRgb;

@@ -209,6 +209,10 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             if (((o.quad0 >> 28) & 0xFu) == GP_PAGE_MEMO) {
                 g_memo[gp_page_coord(o.quad0, p)] = src;
             }
+        } else if (op == GP_OP_COLORIZE) {
+            // PR 1D: straight-alpha Expression Color / Layer Color tint (quad0 == 0, SubColor in quad1).
+            src = gp_colorize_pixel(src, blend, flags, shift, o.opacity_rsv & 0xFFFFu,
+                                    (o.opacity_rsv >> 16) & 0xFFu, o.solid_bgra, o.quad1);
         } else if (op == GP_OP_STORE) {
             if (dst_x < frame_w && dst_y < frame_h) {
                 float b = float(acc & 0xFFu) * (1.0f / 255.0f);
