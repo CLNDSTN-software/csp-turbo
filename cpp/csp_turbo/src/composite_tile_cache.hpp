@@ -3,6 +3,7 @@
 #include "config_and_stats.hpp"
 #include "csp_symbol_table.hpp"
 #include "gpu_playback/gp_blend_kernels.inl"
+#include "gpu_playback/gp_lower.hpp"
 #include "pw_block_render.hpp"
 #include "swap_lz4.hpp"
 #include "ui_turbo_engines.hpp"
@@ -2824,12 +2825,15 @@ private:
         const LayerAffine2x3 node_xf_before_ox = (kf_blocks_sparse && kf_has_affine)
             ? LayerAffine2x3::mul(parent_xf, kf_local_affine)
             : parent_xf;
-        auto hash_one_mask = [&](const uint8_t* mo, int32_t mox, int32_t moy) noexcept -> bool {
+        // I-MASK-UNIQ: [layer+0xC8] IS the LayerLayerMaskMipmap (verified @ 0x142340F2B), so it is hashed as a
+        // mipmap directly; [layer+0x98] (-> +0xB8 mipmap) is the legacy path, hashed only when +0xC8 is null or
+        // resolves to a different mipmap (never the same mask twice).
+        auto hash_one_mask = [&](const uint8_t* mo, bool mo_is_mipmap, int32_t mox, int32_t moy) noexcept -> bool {
             if (!mo) return true;
             const uint64_t mvtbl = *reinterpret_cast<const uint64_t*>(mo);
             h.add_u64(mvtbl);
             mix_sub(sub.mask, mvtbl);
-            const uint8_t* mask_mip = *reinterpret_cast<const uint8_t* const*>(mo + 0xB8);
+            const uint8_t* mask_mip = mo_is_mipmap ? mo : *reinterpret_cast<const uint8_t* const*>(mo + 0xB8);
             bool mask_ok = false;
             if (mask_mip) {
                 mask_ok = hash_mipmap_level0_live(h, mask_mip, zoom, tile_rect, mox, moy, node_xf_before_ox, layer_nonlinear, sub);
@@ -2863,8 +2867,13 @@ private:
             }
             return true;
         };
-        if (!hash_one_mask(mask_obj, mask_ox, mask_oy)) return false;
-        if (!hash_one_mask(mask_c8,  mask_ox, mask_oy)) return false;
+        if (!hash_one_mask(mask_c8, true, mask_ox, mask_oy)) return false;
+        if (mask_obj) {
+            const uint8_t* mip98 = *reinterpret_cast<const uint8_t* const*>(mask_obj + 0xB8);
+            if (gp::mask98_is_distinct(reinterpret_cast<uintptr_t>(mask_c8), reinterpret_cast<uintptr_t>(mip98))) {
+                if (!hash_one_mask(mask_obj, false, mask_ox, mask_oy)) return false;
+            }
+        }
 
         // Safety gate: when paused/scrubbing (allow_flag10_cache == false), distinguish:
         //   1) Folders (children are checked recursively below; if a folder contains a Correction layer,

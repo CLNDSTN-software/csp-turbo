@@ -3433,7 +3433,8 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
         eff_on && g_cfg_ext.exp_gpu_playback,
         g_cfg_ext.gpu_playback_vram_mb,
         g_cfg_ext.gpu_playback_first_frame_ms,
-        g_d3d11_presenter
+        g_d3d11_presenter,
+        g_cfg_ext.gpu_playback_feature_mask
     );
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
@@ -7423,7 +7424,8 @@ static void commit_prefs_from_ui(
             live_on && g_cfg_ext.exp_gpu_playback,
             g_cfg_ext.gpu_playback_vram_mb,
             g_cfg_ext.gpu_playback_first_frame_ms,
-            g_d3d11_presenter
+            g_d3d11_presenter,
+            g_cfg_ext.gpu_playback_feature_mask
         );
         refresh_title_tag();
     }
@@ -12021,6 +12023,11 @@ static void write_wave_b_stats_file() noexcept {
             g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_phase.load(std::memory_order_relaxed),
             g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed));
+        std::fprintf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu\n",
+            g_gpu_playback.stats.gp_rung_mask.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(g_gpu_playback.stats.gp_mask_dup_total.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(g_cfg_ext.gpu_playback_feature_mask),
+            static_cast<unsigned long long>(gp::g_ref_unknown_op_total.load(std::memory_order_relaxed)));
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
             const uint64_t pr_hits   = g_prerender_tile_hits.load(std::memory_order_relaxed);
@@ -13323,7 +13330,8 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
                 b && g_cfg_ext.exp_gpu_playback,
                 g_cfg_ext.gpu_playback_vram_mb,
                 g_cfg_ext.gpu_playback_first_frame_ms,
-                g_d3d11_presenter
+                g_d3d11_presenter,
+                g_cfg_ext.gpu_playback_feature_mask
             );
         }
         else if (std::strcmp(key, "exp_viewport_d3d11_flip") == 0) g_cfg_ext.exp_viewport_d3d11_flip = b;
@@ -13345,7 +13353,8 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
                 g_live_enabled.load(std::memory_order_relaxed) && b,
                 g_cfg_ext.gpu_playback_vram_mb,
                 g_cfg_ext.gpu_playback_first_frame_ms,
-                g_d3d11_presenter
+                g_d3d11_presenter,
+                g_cfg_ext.gpu_playback_feature_mask
             );
         }
         else ok = false;
@@ -13899,7 +13908,8 @@ static void initialize_once() {
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
         g_cfg_ext.gpu_playback_vram_mb,
         g_cfg_ext.gpu_playback_first_frame_ms,
-        g_d3d11_presenter
+        g_d3d11_presenter,
+        g_cfg_ext.gpu_playback_feature_mask
     );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
@@ -15952,7 +15962,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
         g_cfg_ext.gpu_playback_vram_mb,
         g_cfg_ext.gpu_playback_first_frame_ms,
-        g_d3d11_presenter
+        g_d3d11_presenter,
+        g_cfg_ext.gpu_playback_feature_mask
     );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);

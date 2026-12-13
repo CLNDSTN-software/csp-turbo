@@ -52,6 +52,22 @@ struct TileDataSource {
         MaskReadMeta& out_meta
     ) noexcept = 0;
 
+    // Residency state of one color tile (I-LAZY-OCC). Eager CSP surfaces are Ready whenever they
+    // have pixels; lazy surfaces (PR 1C) report Stale for dirty/unrasterized tiles at ANY LOD.
+    virtual TileState tile_state(const SurfaceDesc& sd, Lod lod, TileXY tile) const noexcept {
+        TileIdentity id{};
+        return peek_color_identity(sd, lod, tile, id) ? TileState::Ready : TileState::Absent;
+    }
+
+    // UI-thread-only materialization of Stale tiles (I-UI-TOKEN / I-UI-ORDER). PR 1A: no-op seam;
+    // eager sources never produce Stale tiles, so nothing is ever requested.
+    virtual MaterializeResult materialize(const UiThreadToken& ui, std::span<const MaterializeReq> reqs) noexcept {
+        (void)ui;
+        MaterializeResult r{};
+        r.tiles_deferred = static_cast<uint32_t>(reqs.size());
+        return r;
+    }
+
     virtual ~TileDataSource() = default;
 };
 
