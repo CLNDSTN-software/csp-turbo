@@ -29,6 +29,35 @@
 
 namespace csp_turbo {
 
+// Pure unit-testable auto VRAM budget helper for Engine 82:
+// Because WDDM backs every D3D11_USAGE_DEFAULT texture in GetProcessMemoryInfo().PrivateUsage,
+// auto mode (`cfg_mb <= 0`) caps Engine 82's VRAM budget against CSP's live SwapManager MemCheck
+// headroom so GPU playback does not push CSP into SWP_0 disk swap thrashing on tighter memory settings.
+inline uint64_t compute_e82_auto_vram_budget(
+    int32_t  cfg_mb,
+    uint64_t dedicated_vram_bytes,
+    uint64_t csp_mem_limit_bytes,
+    uint64_t non_e82_priv_bytes
+) noexcept {
+    if (cfg_mb > 0) {
+        return static_cast<uint64_t>(std::clamp<int32_t>(cfg_mb, 256, 8192)) << 20;
+    }
+    uint64_t base = (dedicated_vram_bytes > 0ULL)
+        ? std::clamp<uint64_t>(dedicated_vram_bytes / 2ULL, 1024ULL << 20, 2048ULL << 20)
+        : (1024ULL << 20);
+    if (csp_mem_limit_bytes >= (512ULL << 20)) {
+        constexpr uint64_t kReserve  = 768ULL << 20;
+        constexpr uint64_t kMinAuto  = 512ULL << 20;
+        const uint64_t avail = (csp_mem_limit_bytes > non_e82_priv_bytes + kReserve)
+            ? (csp_mem_limit_bytes - non_e82_priv_bytes - kReserve) : 0ULL;
+        // Account for ~25% WDDM commit + driver overhead above raw texture bytes
+        const uint64_t safe_vram = (avail * 3ULL) / 4ULL;
+        const uint64_t capped = std::max<uint64_t>(kMinAuto, safe_vram);
+        if (capped < base) base = capped;
+    }
+    return base;
+}
+
 // ============================================================================
 // Live Telemetry Snapshot for Engine 82
 // ============================================================================
@@ -1804,6 +1833,11 @@ public:
         if (canvas_model) last_main_model_.store(canvas_model, std::memory_order_release);
     }
 
+    void set_csp_mem_state(uint64_t mem_limit_bytes, uint64_t priv_usage_bytes) noexcept {
+        csp_mem_limit_bytes_.store(mem_limit_bytes, std::memory_order_relaxed);
+        csp_priv_usage_bytes_.store(priv_usage_bytes, std::memory_order_relaxed);
+    }
+
     void on_canvas_model_destroyed(void* canvas_model, D3D11FlipPresenter& presenter) noexcept {
         if (!canvas_model) return;
         wait_and_cancel_preplan();
@@ -1814,12 +1848,16 @@ public:
         if (last_main_model_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
             last_main_renderer_.store(nullptr, std::memory_order_release);
         }
-        if (session_.doc_id == reinterpret_cast<uint64_t>(canvas_model)) {
+        const uint64_t dead_id = reinterpret_cast<uint64_t>(canvas_model);
+        if (session_.doc_id == dead_id || last_rendered_doc_id_ == dead_id) {
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
             presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
-            engine_.invalidate_frame_cache();
+            engine_.release_all();
+            presenter.release_idle_canvas_slots();
+            stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
+            last_rendered_doc_id_ = 0ULL;
         }
     }
 
@@ -1862,6 +1900,11 @@ public:
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartRefused, eff);
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            // Immediately release + flush + trim any stale Engine 82 VRAM from a previous document
+            // BEFORE CSP's CPU pre-render loop runs so WDDM PrivateUsage does not push CSP into SWP_0!
+            if (engine_.pool_stats().vram_bytes_allocated > 0ULL) {
+                release_all(presenter, false);
+            }
             return guard;
         }
 
@@ -2121,6 +2164,8 @@ public:
                     tile_write_seq, nullptr
                 );
                 if (!probe_elig) {
+                    light_brush_doc_id_    = doc_id;
+                    light_brush_scene_gen_ = content_gen;
                     return PaintVerdict::FallbackStock;
                 }
                 if (probe_vis < 16u && scene_scratch_.affines.empty()) {
@@ -2480,9 +2525,9 @@ public:
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
     }
 
-    // Lock-free background check: true when playback has been idle long enough to reclaim 1-2 GB VRAM on UI thread.
-    bool needs_idle_reclaim(uint64_t now_ms, bool under_pressure, uint64_t idle_timeout_ms = 45000ULL) const noexcept {
-        if (stats.vram_bytes.load(std::memory_order_relaxed) == 0ULL) return false;
+    // Lock-free background check: true when playback has been idle long enough to reclaim VRAM or idle D3D11 device.
+    bool needs_idle_reclaim(uint64_t now_ms, bool under_pressure, uint64_t idle_timeout_ms = 45000ULL, bool has_idle_device = false) const noexcept {
+        if (stats.vram_bytes.load(std::memory_order_relaxed) == 0ULL && !has_idle_device) return false;
         if (stats.last_phase.load(std::memory_order_relaxed) != static_cast<uint32_t>(gp::SessionPhase::Idle)) return false;
         const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
         if (last_ms == 0ULL || now_ms < last_ms) return false;
@@ -2491,15 +2536,19 @@ public:
     }
 
     // Must be called on the UI thread! Frees idle Engine 82 VRAM (~1-2 GB) + 10 MB scratch RAM after
-    // playback stays idle >= 45s (or >= 5s under memory pressure), with instant ~115 ms cold re-arm next Play.
+    // playback stays idle >= 45s (or >= 5s under memory pressure), flushes+trims WDDM PrivateUsage, and
+    // shuts down the idle D3D11 device (reclaiming ~54 driver threads) when full-window flip is OFF!
     bool maybe_reclaim_idle_vram(
         uint64_t            now_ms,
         D3D11FlipPresenter& presenter,
         bool                under_pressure,
-        uint64_t            idle_timeout_ms = 45000ULL
+        uint64_t            idle_timeout_ms = 45000ULL,
+        bool                keep_device = false
     ) noexcept {
         if (session_.phase != gp::SessionPhase::Idle) return false;
-        if (!needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms)) return false;
+        const bool idle_dev = !keep_device && presenter.has_live_device() &&
+                              (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None);
+        if (!needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms, idle_dev)) return false;
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
         clear_doc_te_bloom();
@@ -2510,7 +2559,7 @@ public:
         pre_surfaces_  = gp::SurfaceTable{};
         scene_scratch_ = gp::FrameScene{};
         surf_scratch_  = gp::SurfaceTable{};
-        presenter.release_idle_canvas_slots();
+        presenter.shutdown_if_idle(keep_device);
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
         return true;
     }
@@ -2647,14 +2696,13 @@ private:
         if (engine_.is_ready() && engine_.device_gen() == dref.device_gen) {
             return true;
         }
-        uint64_t budget_bytes = 0ULL;
-        if (vram_mb_cfg_ > 0) {
-            budget_bytes = static_cast<uint64_t>(std::clamp<int32_t>(vram_mb_cfg_, 256, 8192)) << 20;
-        } else if (dref.dedicated_vram_bytes > 0ULL) {
-            budget_bytes = std::clamp<uint64_t>(dref.dedicated_vram_bytes / 2ULL, 1024ULL << 20, 2048ULL << 20);
-        } else {
-            budget_bytes = 1024ULL << 20;
-        }
+        const uint64_t cur_vram = engine_.pool_stats().vram_bytes_allocated;
+        const uint64_t priv_tot = csp_priv_usage_bytes_.load(std::memory_order_relaxed);
+        const uint64_t non_e82  = (priv_tot > cur_vram) ? (priv_tot - cur_vram) : 0ULL;
+        const uint64_t budget_bytes = compute_e82_auto_vram_budget(
+            vram_mb_cfg_, dref.dedicated_vram_bytes,
+            csp_mem_limit_bytes_.load(std::memory_order_relaxed), non_e82
+        );
         if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, budget_bytes)) {
             stats.init_fail_step.store(3u, std::memory_order_relaxed);
             return false;
@@ -2811,6 +2859,8 @@ private:
     std::atomic<bool>     enabled_{false};
     int32_t               vram_mb_cfg_        = 0;
     uint32_t              first_frame_ms_cfg_ = 80u;
+    std::atomic<uint64_t> csp_mem_limit_bytes_{0ULL};
+    std::atomic<uint64_t> csp_priv_usage_bytes_{0ULL};
 
     std::atomic<void*>    last_main_renderer_{nullptr};
     std::atomic<void*>    last_main_model_{nullptr};

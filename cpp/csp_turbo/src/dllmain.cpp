@@ -2979,12 +2979,14 @@ static void enforce_mem_pressure(bool force = false) noexcept {
         return;
     }
 
+    g_gpu_playback.set_csp_mem_state(b.mem_limit_bytes, b.priv_usage_bytes);
+
     // 0. Release idle GPU bicubic host prefetch ring RAM under memory pressure before CSP swaps slabs!
     if (b.under_pressure || b.priv_usage_bytes > b.mem_limit_bytes) {
         g_gpu_bicubic.release_ring_host_ram();
         const uint64_t cur_3d = g_render3d_cache.bytes_used();
         if (cur_3d > 0ULL) {
-            const size_t target_3d = b.pause_comp_cache ? 0u : static_cast<size_t>(std::min<uint64_t>(b.eff_comp_cache_bytes / 4ULL, 128ULL * 1024ULL * 1024ULL));
+            const size_t target_3d = compute_render3d_cache_target_bytes(b);
             if (cur_3d > target_3d + (16ULL * 1024ULL * 1024ULL)) {
                 g_render3d_cache.trim_to_bytes(target_3d);
             }
@@ -8769,7 +8771,8 @@ static void gen_cb_on_smooth_tick() {
     // Also opportunistically reclaim idle Engine 82 / 81c VRAM on the UI thread (zero D3D thread races!)
     const uint64_t now = GetTickCount64();
     const bool mp = g_mem_pressure.under_pressure();
-    g_gpu_playback.maybe_reclaim_idle_vram(now, g_d3d11_presenter, mp);
+    const bool keep_d3d_dev = (g_cfg_ext.exp_viewport_d3d11_flip != 0);
+    g_gpu_playback.maybe_reclaim_idle_vram(now, g_d3d11_presenter, mp, 45000ULL, keep_d3d_dev);
     g_gpu_bicubic.maybe_reclaim_idle_vram(now, mp);
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.smooth_zoom_rotate) {
         g_smooth_viewport.on_tick_ui_thread(
@@ -11170,7 +11173,8 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (now_r >= s_last_vram_reclaim_ms + 5000ULL) {
                 s_last_vram_reclaim_ms = now_r;
                 const bool mp = g_mem_pressure.under_pressure();
-                g_gpu_playback.maybe_reclaim_idle_vram(now_r, g_d3d11_presenter, mp);
+                const bool keep_d3d_dev = (g_cfg_ext.exp_viewport_d3d11_flip != 0);
+                g_gpu_playback.maybe_reclaim_idle_vram(now_r, g_d3d11_presenter, mp, 45000ULL, keep_d3d_dev);
                 g_gpu_bicubic.maybe_reclaim_idle_vram(now_r, mp);
             }
         }

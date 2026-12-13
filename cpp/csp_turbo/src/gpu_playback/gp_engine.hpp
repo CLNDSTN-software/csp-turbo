@@ -7,6 +7,7 @@
 #include <chrono>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_3.h>
 #include <immintrin.h>
 #include <mutex>
 #include <unordered_map>
@@ -1644,6 +1645,20 @@ public:
         pt_cpu_.clear();             pt_cpu_.shrink_to_fit();
         pack_color_scratch_.clear(); pack_color_scratch_.shrink_to_fit();
         pack_mask_scratch_.clear();  pack_mask_scratch_.shrink_to_fit();
+        // Flush deferred D3D11 destructions and trim WDDM backing commit immediately so
+        // GetProcessMemoryInfo().PrivateUsage drops right away (preventing CSP's MemCheck
+        // from crushing SlabMgr_A to 64 MB and thrashing SWP_0 after GPU playback!).
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+        }
+        if (dev_) {
+            IDXGIDevice3* dxgi3 = nullptr;
+            if (SUCCEEDED(dev_->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
+                dxgi3->Trim();
+                dxgi3->Release();
+            }
+        }
         dev_     = nullptr;
         ctx_     = nullptr;
         dev_gen_ = 0ULL;
