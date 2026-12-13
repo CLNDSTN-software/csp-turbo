@@ -204,7 +204,7 @@ struct TurboConfigExt {
     bool     playback_click_hud           = true;  // Show brief canvas HUD pill on playback click
     // v3.5.34 Feature 10 (Experimental): Temporary Timeline Loop Points
     bool     feature_temp_loop            = true;
-    uint32_t temp_loop_btn_loc            = 0;     // 0=Timeline Panel Header Bar, 1=Compact Overlay Pill on Header
+    uint32_t temp_loop_btn_loc            = 0;     // Deprecated/removed: always 0 (Timeline Panel Header Bar); kept for Gen-0 ABI
     uint32_t temp_loop_init_mode          = 0;     // 0=RememberLast, 1=AlwaysCenterOnPlayhead
     uint32_t temp_loop_snap_mode          = 0;     // 0=Frames+ShiftCels, 1=Cels+ShiftFrames, 2=FramesOnly
     uint32_t temp_loop_scrub_mode         = 0;     // 0=WrapInsideLoop, 1=ClampInsideLoop, 2=PlaybackOnly
@@ -930,8 +930,8 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
 
     // v3.5.34 Feature 10: Temporary Timeline Loop Points
     ext.feature_temp_loop          = GetPrivateProfileIntW(L"csp_turbo", L"feature_temp_loop", 1, ini_path) != 0;
-    ext.temp_loop_btn_loc          = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"temp_loop_btn_loc", 0, ini_path));
-    if (ext.temp_loop_btn_loc > 1) ext.temp_loop_btn_loc = 0;
+    // temp_loop_btn_loc retired (the "pill over header" placement was removed): old INI values are ignored.
+    ext.temp_loop_btn_loc          = 0;
     ext.temp_loop_init_mode        = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"temp_loop_init_mode", 0, ini_path));
     if (ext.temp_loop_init_mode > 1) ext.temp_loop_init_mode = 0;
     ext.temp_loop_snap_mode        = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"temp_loop_snap_mode", 0, ini_path));
@@ -1173,7 +1173,6 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("playback_rmb_action",                 ext->playback_rmb_action);
         add_bool("playback_click_hud",                  ext->playback_click_hud);
         add_bool("feature_temp_loop",                   ext->feature_temp_loop);
-        add_u32 ("temp_loop_btn_loc",                   ext->temp_loop_btn_loc);
         add_u32 ("temp_loop_init_mode",                 ext->temp_loop_init_mode);
         add_u32 ("temp_loop_snap_mode",                 ext->temp_loop_snap_mode);
         add_u32 ("temp_loop_scrub_mode",                ext->temp_loop_scrub_mode);
