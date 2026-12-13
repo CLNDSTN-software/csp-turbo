@@ -1281,13 +1281,19 @@ static TimelineLayoutDrawFn g_orig_tl_layout_draw       = nullptr;
 using LayerListDrawFn = void(__fastcall*)(void* view, void* gc);
 static InlineHookX64        g_layer_list_draw_hook;
 static LayerListDrawFn      g_orig_layer_list_draw      = nullptr;
-static EmptyLayerEyeEngine  g_empty_eye;
-static EmptyLayerEyeView    g_empty_eye_view;
-static void*                g_empty_eye_last_view       = nullptr;
-static int32_t              g_empty_eye_draw_depth      = 0;
-static bool                 g_empty_eye_bound           = false;
-static bool                 g_empty_eye_recheck_posted  = false;
+static EmptyLayerEyeEngine    g_empty_eye;
+static EmptyLayerEyeView      g_empty_eye_view;
+static EmptyEyeMsgHost        g_empty_eye_msg;
+static std::atomic<void*>     g_empty_eye_last_view{nullptr};
+static std::atomic<bool>      g_empty_eye_force_repaint{false};
+static std::atomic<bool>      g_empty_eye_stroke_notified{false};
+static std::atomic<uint64_t>  g_empty_eye_content_seq{1u};
+static std::atomic<uint64_t>  g_empty_eye_last_drag_post_ms{0u};
+static int32_t                g_empty_eye_draw_depth = 0;
+static bool                   g_empty_eye_bound      = false;
 static void empty_eye_on_settings_changed() noexcept;
+static void empty_eye_on_content_changed() noexcept;
+static void empty_eye_on_tile_write(const void* te, bool brush_down_now) noexcept;
 static TimelineTempLoopEngine g_temp_loop;
 static LayerSelectPopup        g_layer_select_popup;
 static CommandBarGroupsEngine  g_cmdbar_groups;
@@ -7053,6 +7059,7 @@ static int32_t replay_deferred_shift_mouse_down(
     double pre_px = 0.0, pre_py = 0.0;
     const auto pre_pq = csp_turbo::detail::query_csp_prev_pt0_seh(commit.canvas_model, &pre_px, &pre_py);
     shift_line_pressure_engine().on_mouse_down(down_sample, pre_pq, pre_px, pre_py);
+    g_empty_eye_stroke_notified.store(false, std::memory_order_release);
     timeline_3d_state().on_brush_mouse_down();
     g_fast_canvas_pool.set_brush_warm(true);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
@@ -7090,6 +7097,7 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
     if (slp_on) {
         shift_line_pressure_engine().on_csp_mouse_down(ctx);
     }
+    g_empty_eye_stroke_notified.store(false, std::memory_order_release);
     timeline_3d_state().on_brush_mouse_down();
     if (live_on) g_fast_canvas_pool.set_brush_warm(true);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
@@ -7184,6 +7192,8 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
             g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
             g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
             g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+            g_empty_eye_stroke_notified.store(false, std::memory_order_release);
+            empty_eye_on_content_changed();
             return ret;
         }
     }
@@ -7204,6 +7214,8 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+    g_empty_eye_stroke_notified.store(false, std::memory_order_release);
+    empty_eye_on_content_changed();
     return ret;
 }
 
@@ -7452,6 +7464,7 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
             }
             timeline_3d_state().on_outside_tile_write(te, in_vp_op);
             g_file_history.on_tile_lock_write(te);
+            empty_eye_on_tile_write(te, brush_down_now);
         }
         if (g_cfg.enable_stats) {
             thread_local uint32_t tl_tile_writes = 0;
@@ -7927,12 +7940,13 @@ static void empty_eye_bind_once() noexcept {
     g_empty_eye_bound = true;
 }
 
-// Changes on every undoable edit (stroke, erase, fill, clear and undo/redo bump both gens) and on
-// the first outside-composite tile write of an edit episode.
+// Changes on every tile write, stroke, erase, clear, fill, layer switch, and undo/redo,
+// independent of g_gpu_canvas_write_dirty (Issue #102).
 static uint64_t empty_eye_epoch() noexcept {
     const uint64_t a = g_canvas_content_gen.load(std::memory_order_acquire);
     const uint64_t b = g_gpu_scene_gen.load(std::memory_order_acquire);
-    return (a * 0x9E3779B97F4A7C15ULL) ^ (b * 0xBF58476D1CE4E5B9ULL) ^ (a >> 7);
+    const uint64_t c = g_empty_eye_content_seq.load(std::memory_order_acquire);
+    return (a * 0x9E3779B97F4A7C15ULL) ^ (b * 0xBF58476D1CE4E5B9ULL) ^ (c * 0x94D049BB133111EBULL) ^ (c >> 11);
 }
 
 static bool empty_eye_is_layer_list_view_seh(void* view) noexcept {
@@ -7945,14 +7959,67 @@ static bool empty_eye_is_layer_list_view_seh(void* view) noexcept {
     }
 }
 
-static void empty_eye_invalidate_view(void* view) noexcept {
-    using ViewInvalidateFn = void(__fastcall*)(void* view);
-    auto fn = g_sym_table.helper_fn<ViewInvalidateFn>("PWView::Invalidate");
-    if (!fn || !view) return;
+// Issue #102: 0x19EE0C0 was PWView::Update() (no-op without a dirty rect). Real PWView::Invalidate
+// is 0x19F5F40 (calls root_view->vtable[+0x2A8] -> PWWindow::InvalidateWindowRect -> InvalidateRect).
+// Fall back to GetRootView/GetLocalRect/ConvertToWindow/vtable[+0x2A8] if an older map has 0x19EE0C0.
+static bool empty_eye_invalidate_via_root_seh(void* view) noexcept {
+    using GetRootFn  = BoostSharedPtr*(__fastcall*)(void* v, BoostSharedPtr* out_sp);
+    using LocRectFn  = int32_t*(__fastcall*)(void* v, int32_t* out_rc);
+    using ConvWinFn  = int32_t*(__fastcall*)(void* v, int32_t* out_win, const int32_t* in_loc);
+    using RootInvFn  = void(__fastcall*)(void* root_view, const int32_t* win_rc);
+    using SpDtorFn   = void(__fastcall*)(BoostSharedPtr* sp);
+    auto fn_root = g_sym_table.helper_fn<GetRootFn>("PWView::GetRootView");
+    auto fn_loc  = g_sym_table.helper_fn<LocRectFn>("PWView::GetLocalRect");
+    auto fn_conv = g_sym_table.helper_fn<ConvWinFn>("PWView::ConvertToWindow");
+    auto fn_dtor = g_sym_table.helper_fn<SpDtorFn>("SharedPtr::Dtor");
+    if (!fn_root || !fn_loc || !fn_conv || !fn_dtor || !view) return false;
+    BoostSharedPtr root_sp{ nullptr, nullptr };
+    bool ok = false;
     __try {
-        fn(view);
-        ++g_empty_eye.stats().invalidates;
+        int32_t loc_rc[4]{};
+        fn_loc(view, loc_rc);
+        if (loc_rc[2] > loc_rc[0] && loc_rc[3] > loc_rc[1]) {
+            fn_root(view, &root_sp);
+            if (root_sp.ptr) {
+                int32_t win_rc[4]{};
+                fn_conv(view, win_rc, loc_rc);
+                auto** vtbl = *reinterpret_cast<void***>(root_sp.ptr);
+                if (vtbl && vtbl[0x2A8u / 8u]) {
+                    auto fn_inv = reinterpret_cast<RootInvFn>(vtbl[0x2A8u / 8u]);
+                    fn_inv(root_sp.ptr, win_rc);
+                    ok = true;
+                }
+            }
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    if (root_sp.ctrl) {
+        __try { fn_dtor(&root_sp); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return ok;
+}
+
+static void empty_eye_invalidate_view(void* view) noexcept {
+    if (!view) return;
+    using ViewInvalidateFn = void(__fastcall*)(void* view);
+    const uint64_t inv_rva = g_sym_table.helper_rva("PWView::Invalidate");
+    auto fn = (inv_rva != 0ULL && inv_rva != 0x19EE0C0ULL)
+        ? g_sym_table.helper_fn<ViewInvalidateFn>("PWView::Invalidate")
+        : nullptr;
+    if (fn) {
+        __try {
+            fn(view);
+            ++g_empty_eye.stats().invalidates;
+            return;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ++g_empty_eye.stats().faults;
+            return;
+        }
+    }
+    if (empty_eye_invalidate_via_root_seh(view)) {
+        ++g_empty_eye.stats().invalidates;
+    } else {
         ++g_empty_eye.stats().faults;
     }
 }
@@ -7964,45 +8031,75 @@ static bool empty_eye_prepare_key_map() noexcept {
     return g_empty_eye_view.rebuild_key_map(static_cast<const uint8_t*>(root), g_empty_eye.bindings());
 }
 
-// Posts a deferred recheck (outside CSP's current call stack) of the last-painted Layer palette.
+// Thread-safe: posts a coalesced deferred recheck to this generation's own HWND_MESSAGE.
 static void empty_eye_post_recheck() noexcept {
-    if (g_empty_eye_recheck_posted || !g_empty_eye_last_view) return;
-    HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
-    if (mh && IsWindow(mh) && PostMessageW(mh, kMsgEmptyEyeRecheck, 0, 0)) {
-        g_empty_eye_recheck_posted = true;
-    }
+    if (!g_empty_eye_last_view.load(std::memory_order_acquire)) return;
+    (void)g_empty_eye_msg.post();
 }
 
-// UI thread, from the message loop: re-evaluate the palette and repaint it only when an
-// empty <-> non-empty verdict flipped (or a budget-deferred layer still needs scanning).
+// UI thread, from our per-generation message window: re-evaluate the palette and repaint it when
+// an empty <-> non-empty verdict flipped, a clipped thumbnail paint consumed a flip, or work deferred.
 static void empty_eye_run_recheck() noexcept {
-    g_empty_eye_recheck_posted = false;
-    void* view = g_empty_eye_last_view;
+    const bool force_inv = g_empty_eye_force_repaint.exchange(false, std::memory_order_acq_rel);
+    void* view = g_empty_eye_last_view.load(std::memory_order_acquire);
     if (!view || !empty_eye_live_on() || g_empty_eye_draw_depth > 0) return;
     if (!empty_eye_is_layer_list_view_seh(view)) {
-        g_empty_eye_last_view = nullptr;
+        g_empty_eye_last_view.store(nullptr, std::memory_order_release);
         return;
     }
     empty_eye_bind_once();
-    if (!empty_eye_prepare_key_map()) return;
+    if (!empty_eye_prepare_key_map()) {
+        if (force_inv) empty_eye_invalidate_view(view);
+        return;
+    }
     auto budget = EmptyLayerEyeEngine::make_budget(64u, 0.5);
     const auto pr = g_empty_eye_view.run_pass(static_cast<const uint8_t*>(view), g_empty_eye, empty_eye_epoch(), budget, false);
-    if (pr.ok && (pr.flips > 0u || pr.deferred)) {
+    if (empty_eye_should_invalidate(force_inv, pr)) {
         empty_eye_invalidate_view(view);
     }
 }
 
-// Canvas content changed (undo notify): schedule a recheck on the UI message loop.
+// Canvas content or active layer changed: advance epoch and schedule a coalesced UI recheck.
 static void empty_eye_on_content_changed() noexcept {
-    if (!g_empty_eye_last_view || !empty_eye_live_on() || !empty_eye_on_ui_thread()) return;
+    g_empty_eye_content_seq.fetch_add(1u, std::memory_order_release);
+    if (!g_empty_eye_last_view.load(std::memory_order_acquire) || !empty_eye_live_on()) return;
     empty_eye_post_recheck();
+}
+
+// Called from TileEntry::UnlockWrite (UI or worker thread) BEFORE releasing [te+0x28].
+static void empty_eye_on_tile_write(const void* te, bool brush_down_now) noexcept {
+    g_empty_eye.on_tile_unlock_write(te);
+    g_empty_eye_content_seq.fetch_add(1u, std::memory_order_release);
+    if (!g_empty_eye_last_view.load(std::memory_order_acquire) || !empty_eye_live_on()) return;
+    if (!brush_down_now) {
+        empty_eye_post_recheck();
+        return;
+    }
+    // First dab of a stroke notifies immediately (brightens an empty layer on first contact).
+    if (!g_empty_eye_stroke_notified.exchange(true, std::memory_order_acq_rel)) {
+        g_empty_eye_last_drag_post_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        empty_eye_post_recheck();
+        return;
+    }
+    // Live drag (e.g. erasing a layer empty): pace rechecks at ~30 Hz (<= 0.04 ms each).
+    const uint64_t now  = GetTickCount64();
+    uint64_t       prev = g_empty_eye_last_drag_post_ms.load(std::memory_order_relaxed);
+    if (now >= prev && (now - prev) >= 33u &&
+        g_empty_eye_last_drag_post_ms.compare_exchange_strong(prev, now, std::memory_order_acq_rel)) {
+        empty_eye_post_recheck();
+    }
 }
 
 // Settings / Stock Mode change: drop caches and repaint so the palette instantly returns to stock
 // (or picks the feature up again).
 static void empty_eye_on_settings_changed() noexcept {
     g_empty_eye.clear_caches();
-    void* view = g_empty_eye_last_view;
+    g_empty_eye_force_repaint.store(false, std::memory_order_release);
+    g_empty_eye_content_seq.fetch_add(1u, std::memory_order_release);
+    if (empty_eye_on_ui_thread()) {
+        g_empty_eye_msg.ensure_created_on_ui_thread(&empty_eye_run_recheck);
+    }
+    void* view = g_empty_eye_last_view.load(std::memory_order_acquire);
     if (view && empty_eye_on_ui_thread() && empty_eye_is_layer_list_view_seh(view)) {
         empty_eye_invalidate_view(view);
     }
@@ -8015,13 +8112,15 @@ struct EmptyEyeRestoreGuard {
 static void __fastcall detour_layer_list_draw(void* view, void* gc) {
     // Pure UI paint: CSP's palette offscreen writes must never look like canvas edits.
     ScopedPureUiOverlayOp ui_op;
+    if (view && empty_eye_on_ui_thread()) {
+        g_empty_eye_last_view.store(view, std::memory_order_release);
+        g_empty_eye_msg.ensure_created_on_ui_thread(&empty_eye_run_recheck);
+    }
     if (!view || g_empty_eye_draw_depth > 0 || !empty_eye_live_on() || !empty_eye_on_ui_thread()) {
         g_orig_layer_list_draw(view, gc);
         return;
     }
     empty_eye_bind_once();
-    g_empty_eye_last_view = view;
-    g_empty_eye_recheck_posted = false; // this paint re-evaluates everything; allow a fresh recheck post
     ++g_empty_eye.stats().draw_calls;
 
     LARGE_INTEGER q0{}, q1{}, qf{};
@@ -8047,8 +8146,12 @@ static void __fastcall detour_layer_list_draw(void* view, void* gc) {
     }
     --g_empty_eye_draw_depth;
 
-    // A flip may sit outside this paint's clip; a budget-deferred layer still needs scanning.
+    // Issue #102: a flip observed during a clipped thumbnail paint updated layer_cache_ without
+    // repainting the eye column; latch force_repaint so empty_eye_run_recheck() invalidates once.
     if (pr.ok && (pr.flips > 0u || pr.deferred)) {
+        if (pr.flips > 0u) {
+            g_empty_eye_force_repaint.store(true, std::memory_order_release);
+        }
         empty_eye_post_recheck();
     }
 }
@@ -8201,6 +8304,7 @@ static void __fastcall detour_canvas_set_cur_layer(
         g_file_history.on_layer_tree_hint(sel_layer_ptr, utid);
     }
     g_orig_canvas_setcur_layer(canvas_model, layer_byval, clear_others, skip_flag);
+    empty_eye_on_content_changed();
     if (sel_layer_ptr) {
         g_layer_select_popup.note_owner_hwnd(resolve_csp_owner_hwnd());
         g_layer_select_popup.on_layer_selected(
@@ -8245,6 +8349,7 @@ static void __fastcall detour_layer_mgr_set_cur(
         g_file_history.on_layer_tree_hint(sel_layer_ptr, utid);
     }
     g_orig_layer_mgr_cur(lm, layer_byval, clear_others, out_changed);
+    empty_eye_on_content_changed();
     if (sel_layer_ptr) {
         g_layer_select_popup.note_owner_hwnd(resolve_csp_owner_hwnd());
         g_layer_select_popup.on_layer_selected(
@@ -9209,6 +9314,9 @@ static void gen_cb_on_clear_caches() {
 
 static void gen_cb_on_deactivate() {
     g_wave_b_deactivated.store(true, std::memory_order_release);
+    g_empty_eye_msg.destroy();
+    g_empty_eye_last_view.store(nullptr, std::memory_order_release);
+    g_empty_eye_force_repaint.store(false, std::memory_order_release);
     g_tool_vdata_resolver.clear_cache();
     g_modkey_tool_mgr.store(nullptr, std::memory_order_release);
     g_autobench.stop();
@@ -9338,10 +9446,6 @@ static void do_hot_reload_on_ui_thread(PendingHotReload* pending) {
 static LRESULT CALLBACK ui_panel_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == kMsgHotReload) {
         do_hot_reload_on_ui_thread(reinterpret_cast<PendingHotReload*>(lp));
-        return 0;
-    }
-    if (msg == kMsgEmptyEyeRecheck) {
-        empty_eye_run_recheck();
         return 0;
     }
     if (msg == kMsgFeaturesPanelAction) {

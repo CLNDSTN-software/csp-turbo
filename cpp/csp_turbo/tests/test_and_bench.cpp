@@ -23606,9 +23606,138 @@ static int run_empty_layer_eye_tests() {
         DeleteFileW(missing.c_str());
         chk(load_config_ext(missing.c_str()).exp_dim_empty_layer_eye, "T10 missing key loads ON");
     }
+    // T11 (Issue #102): clipped thumbnail paint consumes flip into layer_cache_; recheck on SAME epoch
+    // must still trigger exactly ONE eye-column invalidate, and the following recheck triggers zero (no loop).
+    {
+        Raster r; r.init(1, 1); r.alloc_tile(0); // empty allocated tile
+        Folder root; root.set_children({ r.L() });
+        std::vector<uint8_t> items(empty_eye_abi::kItemStride, 0u);
+        uint32_t st11 = 0x11u, rf0 = 0u;
+        const uint8_t* rk = r.key.data();
+        std::memcpy(items.data() + empty_eye_abi::kItemEyeState, &st11, 4);
+        std::memcpy(items.data() + empty_eye_abi::kItemRowFlags, &rf0, 4);
+        std::memcpy(items.data() + empty_eye_abi::kItemLayerKey, &rk, 8);
+        std::vector<uint8_t> view(0x400u, 0u);
+        const uint8_t* ib = items.data(); const uint8_t* ie = items.data() + items.size();
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsBeg, &ib, 8);
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsEnd, &ie, 8);
+
+        EmptyLayerEyeView ev;
+        chk(ev.rebuild_key_map(root.L(), eng.bindings()), "T11 key map built");
+        ++ep;
+        auto b1 = big();
+        const auto p_init = ev.run_pass(view.data(), eng, ep, b1, true);
+        ev.restore();
+        chk(p_init.ok && p_init.patched == 1u && p_init.flips == 0u, "T11 initial empty layer dimmed");
+
+        // User draws on r; CSP triggers thumbnail-only clipped paint at ep+1
+        r.tiles[0].px[17] = 255u;
+        eng.on_tile_unlock_write(r.te(0));
+        ++ep;
+        auto b2 = big();
+        const auto p_clip = ev.run_pass(view.data(), eng, ep, b2, true);
+        ev.restore();
+        chk(p_clip.ok && p_clip.flips == 1u && p_clip.patched == 0u, "T11 clipped draw detects flip");
+        bool force_repaint = (p_clip.flips > 0u);
+
+        // Recheck runs on the SAME epoch (ep): pr.flips == 0 because layer_cache_ was updated by p_clip!
+        const bool consume_force = force_repaint;
+        force_repaint = false;
+        auto b3 = big();
+        const auto p_recheck1 = ev.run_pass(view.data(), eng, ep, b3, false);
+        chk(p_recheck1.ok && p_recheck1.flips == 0u, "T11 recheck hits updated cache (flips=0)");
+        chk(empty_eye_should_invalidate(consume_force, p_recheck1), "T11 force_repaint triggers one unclipped repaint");
+
+        // Second recheck after the resulting unclipped repaint -> zero flips, force_repaint=false -> terminates!
+        auto b4 = big();
+        const auto p_recheck2 = ev.run_pass(view.data(), eng, ep, b4, false);
+        chk(!empty_eye_should_invalidate(force_repaint, p_recheck2), "T11 no repaint loop after eye-column repaint");
+    }
+    // T12 (Issue #102): TileEntry::UnlockWrite in-place erase/draw with UNCHANGED [te+0x30] rev,
+    // block_ctrl ABA protection, and write-lock [te+0x28]!=0 non-poisoning guard.
+    {
+        Raster r; r.init(1, 1); r.alloc_tile(0);
+        r.tiles[0].px[42] = 200u;
+        uint8_t* te = r.te(0);
+        ++ep;
+        auto b1 = big();
+        chk(eng.evaluate(r.L(), ep, b1) == EmptyLayerEyeEngine::Verdict::HasData, "T12 initial non-empty");
+
+        // In-place erase to all zero WITHOUT changing [te+0x30] rev or TileBlock*
+        std::memset(r.tiles[0].px.data(), 0, r.tiles[0].px.size());
+        eng.on_tile_unlock_write(te);
+        ++ep;
+        auto b2 = big();
+        chk(eng.evaluate(r.L(), ep, b2) == EmptyLayerEyeEngine::Verdict::Empty,
+            "T12 in-place erase detected immediately via on_tile_unlock_write without rev bump");
+
+        // In-place draw back to non-empty WITHOUT changing [te+0x30] rev
+        r.tiles[0].px[99] = 128u;
+        eng.on_tile_unlock_write(te);
+        ++ep;
+        auto b3 = big();
+        chk(eng.evaluate(r.L(), ep, b3) == EmptyLayerEyeEngine::Verdict::HasData,
+            "T12 in-place draw detected immediately via on_tile_unlock_write");
+
+        // block_ctrl (+0x40) change invalidates tile_memo_ even if (te, block, rev, unlock_gen) match
+        std::memset(r.tiles[0].px.data(), 0, r.tiles[0].px.size());
+        uintptr_t new_ctrl = 0x55551234ULL;
+        std::memcpy(te + 0x40, &new_ctrl, 8);
+        ++ep;
+        auto b4 = big();
+        chk(eng.evaluate(r.L(), ep, b4) == EmptyLayerEyeEngine::Verdict::Empty,
+            "T12 block_ctrl ABA guard invalidates stale tile_memo_");
+
+        // Write-locked tile ([te+0x28] != 0) must NOT poison tile_memo_ with pre-write empty verdict
+        uint32_t wl = 1u;
+        std::memcpy(te + 0x28, &wl, 4);
+        eng.on_tile_unlock_write(te);
+        ++ep;
+        auto b5 = big();
+        chk(eng.evaluate(r.L(), ep, b5) == EmptyLayerEyeEngine::Verdict::Empty, "T12 write-locked scan reads current empty");
+        // Now write finishes & unlocks without bumping rev; since write-locked scan wasn't memoized, next eval rescans!
+        r.tiles[0].px[7] = 255u;
+        wl = 0u;
+        std::memcpy(te + 0x28, &wl, 4);
+        ++ep;
+        auto b6 = big();
+        chk(eng.evaluate(r.L(), ep, b6) == EmptyLayerEyeEngine::Verdict::HasData,
+            "T12 write-locked scan did not poison tile_memo_");
+    }
+    // T13 (Issue #102): per-generation EmptyEyeMsgHost HWND_MESSAGE delivery, coalescing & UnregisterClassW cleanup
+    {
+        static std::atomic<int> s_t13_hits{0};
+        s_t13_hits.store(0, std::memory_order_relaxed);
+        EmptyEyeMsgHost host;
+        chk(host.ensure_created_on_ui_thread([]() noexcept { s_t13_hits.fetch_add(1, std::memory_order_relaxed); }),
+            "T13 per-gen HWND_MESSAGE created");
+        chk(host.hwnd() != nullptr && IsWindow(host.hwnd()), "T13 hwnd valid");
+        const std::wstring cls_copy = host.class_name();
+        chk(cls_copy.find(L"CSPTurboEmptyEyeMsg_") == 0u, "T13 unique per-gen class name");
+        // Coalescing: first post succeeds, immediate duplicate post coalesces
+        chk(host.post(), "T13 first post queued");
+        chk(!host.post(), "T13 duplicate post coalesced");
+        MSG msg{};
+        while (PeekMessageW(&msg, host.hwnd(), 0, 0, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+        }
+        chk(s_t13_hits.load(std::memory_order_relaxed) == 1, "T13 coalesced message delivered once");
+        // Posting again after delivery works cleanly
+        chk(host.post(), "T13 second post after dispatch queued");
+        while (PeekMessageW(&msg, host.hwnd(), 0, 0, PM_REMOVE)) {
+            DispatchMessageW(&msg);
+        }
+        chk(s_t13_hits.load(std::memory_order_relaxed) == 2, "T13 second message delivered");
+        host.destroy();
+        chk(host.hwnd() == nullptr, "T13 destroy cleared hwnd");
+        WNDCLASSEXW probe{};
+        probe.cbSize = sizeof(probe);
+        chk(!GetClassInfoExW(GetModuleHandleW(nullptr), cls_copy.c_str(), &probe),
+            "T13 UnregisterClassW cleaned up per-gen class");
+    }
     chk(g_locks == g_unlocks, "lock/unlock balanced overall");
     g_tiles.clear(); g_props.clear();
-    if (fails == 0) std::printf("  [PASS] Empty-layer eye engine: raster/folder/procedural verdicts, cache+memo, budget, native dim state, themes, restore, config\n");
+    if (fails == 0) std::printf("  [PASS] Empty-layer eye engine: raster/folder/procedural verdicts, cache+memo, budget, native dim state, themes, restore, config, immediate-update\n");
     return fails;
 }
 

@@ -147,7 +147,7 @@ SEED_HELPERS = {
     "PWOffscreen::GetTileH":           0x10CBAB0,
     "PWDoCommandStack::ListInsertBefore": 0x19EA6B0,
     "PWView::GetLocalRect":            0x19EBAC0,
-    "PWView::Invalidate":              0x19EE0C0,
+    "PWView::Invalidate":              0x19F5F40,
     "PWView::GetRootView":             0x19F1330,
     "PWView::IsTreeVisible":           0x19F3EE0,
     "PWView::ConvertToWindow":         0x19F5010,

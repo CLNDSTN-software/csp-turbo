@@ -9,7 +9,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -194,7 +196,11 @@ public:
         return b;
     }
 
-    EmptyLayerEyeEngine() : layer_cache_(kLayerCacheSize), tile_memo_(kTileMemoSize) {}
+    EmptyLayerEyeEngine() : layer_cache_(kLayerCacheSize), tile_memo_(kTileMemoSize) {
+        for (size_t i = 0u; i < kTileMemoSize; ++i) {
+            unlock_gen_[i].store(0u, std::memory_order_relaxed);
+        }
+    }
 
     void bind(const Bindings& b) noexcept { bind_ = b; }
     const Bindings& bindings() const noexcept { return bind_; }
@@ -202,6 +208,19 @@ public:
     void clear_caches() noexcept {
         std::fill(layer_cache_.begin(), layer_cache_.end(), LayerSlot{});
         std::fill(tile_memo_.begin(), tile_memo_.end(), TileSlot{});
+    }
+
+    // Lock-free per-tile UnlockWrite generation (Issue #102): called from TileEntry::UnlockWrite
+    // BEFORE releasing [te+0x28], so in-place erases/clears and TileEntry::MoveFrom ABA never hit
+    // a stale tile_memo_ entry even when [te+0x30] did not advance.
+    void on_tile_unlock_write(const void* te) noexcept {
+        if (!te) return;
+        unlock_gen_[tile_slot(static_cast<const uint8_t*>(te))].fetch_add(1u, std::memory_order_release);
+    }
+
+    uint32_t tile_unlock_gen(const void* te) const noexcept {
+        if (!te) return 0u;
+        return unlock_gen_[tile_slot(static_cast<const uint8_t*>(te))].load(std::memory_order_acquire);
     }
 
     // Classify one PWLayer. `epoch` must change whenever canvas content may have changed
@@ -235,11 +254,13 @@ private:
         bool           empty = false;
     };
     struct TileSlot {
-        const uint8_t* te       = nullptr;
-        uintptr_t      block    = 0u;
-        uint32_t       revision = 0u;
-        bool           valid    = false;
-        bool           nonempty = false;
+        const uint8_t* te         = nullptr;
+        uintptr_t      block      = 0u;
+        uintptr_t      block_ctrl = 0u;
+        uint32_t       revision   = 0u;
+        uint32_t       unlock_gen = 0u;
+        bool           valid      = false;
+        bool           nonempty   = false;
     };
 
     struct OffscreenGrid {
@@ -256,6 +277,9 @@ private:
     }
     static size_t layer_slot(const uint8_t* layer) noexcept {
         return mix_hash(reinterpret_cast<uintptr_t>(layer)) & (kLayerCacheSize - 1u);
+    }
+    static size_t tile_slot(const uint8_t* te) noexcept {
+        return mix_hash(reinterpret_cast<uintptr_t>(te)) & (kTileMemoSize - 1u);
     }
 
     void store_layer(const uint8_t* layer, uint64_t epoch, bool empty) noexcept {
@@ -349,11 +373,19 @@ private:
         }
     }
 
-    static bool read_tile_header_seh(const uint8_t* te, uintptr_t& block, uint32_t& rev) noexcept {
-        block = 0u; rev = 0u;
+    static bool read_tile_header_seh(
+        const uint8_t* te,
+        uintptr_t&     block,
+        uintptr_t&     block_ctrl,
+        uint32_t&      rev,
+        uint32_t&      write_locks
+    ) noexcept {
+        block = 0u; block_ctrl = 0u; rev = 0u; write_locks = 0u;
         __try {
-            block = *reinterpret_cast<const uintptr_t*>(te + 0x38);
-            rev   = *reinterpret_cast<const uint32_t*>(te + 0x30);
+            write_locks = *reinterpret_cast<const uint32_t*>(te + 0x28);
+            rev         = *reinterpret_cast<const uint32_t*>(te + 0x30);
+            block       = *reinterpret_cast<const uintptr_t*>(te + 0x38);
+            block_ctrl  = *reinterpret_cast<const uintptr_t*>(te + 0x40);
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -442,11 +474,14 @@ private:
         bool deferred = false;
         for (size_t i = 0u; i < g.n_tiles; ++i) {
             const uint8_t* te = g.te_beg + i * empty_eye_abi::kTileEntryStride;
-            uintptr_t block = 0u; uint32_t rev = 0u;
-            if (!read_tile_header_seh(te, block, rev)) { ++stats_.faults; return Verdict::HasData; }
+            const uint32_t ugen_before = tile_unlock_gen(te);
+            uintptr_t block = 0u, block_ctrl = 0u;
+            uint32_t rev = 0u, write_locks = 0u;
+            if (!read_tile_header_seh(te, block, block_ctrl, rev, write_locks)) { ++stats_.faults; return Verdict::HasData; }
             if (block == 0u) continue; // unallocated -> default fill (0 here) -> transparent
-            TileSlot& m = tile_memo_[mix_hash(reinterpret_cast<uintptr_t>(te)) & (kTileMemoSize - 1u)];
-            if (m.valid && m.te == te && m.block == block && m.revision == rev) {
+            TileSlot& m = tile_memo_[tile_slot(te)];
+            if (write_locks == 0u && m.valid && m.te == te && m.block == block &&
+                m.block_ctrl == block_ctrl && m.revision == rev && m.unlock_gen == ugen_before) {
                 ++stats_.tile_memo_hits;
                 if (m.nonempty) return Verdict::HasData;
                 continue;
@@ -455,7 +490,21 @@ private:
             bool nonempty = true;
             if (!scan_tile_locked(te, nonempty)) { ++stats_.faults; return Verdict::HasData; }
             ++stats_.tile_scans;
-            m.te = te; m.block = block; m.revision = rev; m.valid = true; m.nonempty = nonempty;
+            // Issue #102: never poison tile_memo_ if the tile was write-locked or unlocked mid-scan.
+            uintptr_t block_after = 0u, ctrl_after = 0u;
+            uint32_t rev_after = 0u, wl_after = 0u;
+            const uint32_t ugen_after = tile_unlock_gen(te);
+            if (write_locks == 0u && ugen_after == ugen_before &&
+                read_tile_header_seh(te, block_after, ctrl_after, rev_after, wl_after) &&
+                wl_after == 0u && block_after == block && ctrl_after == block_ctrl && rev_after == rev) {
+                m.te         = te;
+                m.block      = block;
+                m.block_ctrl = block_ctrl;
+                m.revision   = rev;
+                m.unlock_gen = ugen_after;
+                m.valid      = true;
+                m.nonempty   = nonempty;
+            }
             if (nonempty) return Verdict::HasData;
         }
         return deferred ? Verdict::Deferred : Verdict::Empty;
@@ -526,6 +575,7 @@ private:
     Bindings               bind_{};
     std::vector<LayerSlot> layer_cache_;
     std::vector<TileSlot>  tile_memo_;
+    std::atomic<uint32_t>  unlock_gen_[kTileMemoSize]{};
     EmptyLayerEyeStats     stats_{};
 };
 
@@ -713,6 +763,127 @@ private:
     std::vector<KeyEntry>       keys_;
     std::vector<const uint8_t*> stack_;
     std::vector<Patch>          patches_;
+};
+
+// Pure recheck invalidation predicate (Issue #102): also triggers when a prior clipped thumbnail
+// Draw consumed a flip into layer_cache_ without repainting the eye column.
+inline bool empty_eye_should_invalidate(bool force_repaint, const EmptyLayerEyeView::PassResult& pr) noexcept {
+    return force_repaint || (pr.ok && (pr.flips > 0u || pr.deferred));
+}
+
+// Per-generation HWND_MESSAGE host for coalesced, thread-safe UI recheck delivery (Issue #102).
+// Avoids posting to Generation 0's message window (which drops unknown messages across hot-reloads)
+// and registers a per-generation unique window class cleaned up with UnregisterClassW on teardown.
+class EmptyEyeMsgHost {
+public:
+    using RecheckFn = void(*)() noexcept;
+    static constexpr UINT     kMsgRecheck       = WM_APP + 0x7A;
+    static constexpr uint64_t kStuckPostResetMs = 250u;
+
+    EmptyEyeMsgHost() noexcept = default;
+    ~EmptyEyeMsgHost() noexcept { destroy(); }
+    EmptyEyeMsgHost(const EmptyEyeMsgHost&) = delete;
+    EmptyEyeMsgHost& operator=(const EmptyEyeMsgHost&) = delete;
+
+    bool ensure_created_on_ui_thread(RecheckFn cb) noexcept {
+        cb_.store(cb, std::memory_order_release);
+        HWND cur = hwnd_.load(std::memory_order_acquire);
+        if (cur && IsWindow(cur)) return true;
+
+        HINSTANCE hinst = GetModuleHandleW(nullptr);
+        wchar_t cls[64]{};
+        std::swprintf(cls, 64, L"CSPTurboEmptyEyeMsg_%p_%p",
+                      reinterpret_cast<const void*>(&EmptyEyeMsgHost::wnd_proc),
+                      reinterpret_cast<const void*>(this));
+
+        WNDCLASSEXW wc{};
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = &EmptyEyeMsgHost::wnd_proc;
+        wc.hInstance     = hinst;
+        wc.lpszClassName = cls;
+        const ATOM atom = RegisterClassExW(&wc);
+        if (atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            return false;
+        }
+        HWND w = CreateWindowExW(0, cls, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hinst, this);
+        if (!w) {
+            UnregisterClassW(cls, hinst);
+            return false;
+        }
+        wcsncpy_s(class_name_, 64, cls, _TRUNCATE);
+        hinst_ = hinst;
+        posted_.store(false, std::memory_order_release);
+        hwnd_.store(w, std::memory_order_release);
+        return true;
+    }
+
+    bool post() noexcept {
+        HWND w = hwnd_.load(std::memory_order_acquire);
+        if (!w || !IsWindow(w)) return false;
+        const uint64_t now = GetTickCount64();
+        if (posted_.exchange(true, std::memory_order_acq_rel)) {
+            const uint64_t prev = last_post_ms_.load(std::memory_order_relaxed);
+            if (now >= prev && (now - prev) < kStuckPostResetMs) {
+                return false; // already queued cleanly
+            }
+        }
+        last_post_ms_.store(now, std::memory_order_relaxed);
+        if (!PostMessageW(w, kMsgRecheck, 0, 0)) {
+            posted_.store(false, std::memory_order_release);
+            return false;
+        }
+        return true;
+    }
+
+    void clear_posted() noexcept {
+        posted_.store(false, std::memory_order_release);
+    }
+
+    void destroy() noexcept {
+        cb_.store(nullptr, std::memory_order_release);
+        posted_.store(false, std::memory_order_release);
+        HWND w = hwnd_.exchange(nullptr, std::memory_order_acq_rel);
+        if (w && IsWindow(w)) {
+            DestroyWindow(w);
+        }
+        if (class_name_[0] != L'\0') {
+            UnregisterClassW(class_name_, hinst_);
+            class_name_[0] = L'\0';
+        }
+        hinst_ = nullptr;
+    }
+
+    HWND hwnd() const noexcept { return hwnd_.load(std::memory_order_acquire); }
+    const wchar_t* class_name() const noexcept { return class_name_; }
+
+private:
+    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            if (cs && cs->lpCreateParams) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        if (msg == kMsgRecheck) {
+            auto* self = reinterpret_cast<EmptyEyeMsgHost*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (self) {
+                self->posted_.store(false, std::memory_order_release);
+                if (const RecheckFn fn = self->cb_.load(std::memory_order_acquire)) {
+                    fn();
+                }
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    std::atomic<HWND>      hwnd_{nullptr};
+    std::atomic<RecheckFn> cb_{nullptr};
+    std::atomic<bool>      posted_{false};
+    std::atomic<uint64_t>  last_post_ms_{0u};
+    HINSTANCE              hinst_ = nullptr;
+    wchar_t                class_name_[64]{};
 };
 
 } // namespace csp_turbo
