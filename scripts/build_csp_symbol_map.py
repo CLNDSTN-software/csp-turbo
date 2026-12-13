@@ -92,6 +92,7 @@ SEED_HOOKS = {
     "PWTimeLineController::SetTrackOpenImpl": (0x2BBDDA0, 15),
     "PasteLayerSubtreeRecursive":      (0x2DF67C0, 15),
     "PWTimeLineLayoutView::Draw":      (0x2E05500, 21),
+    "URLayerListView::Draw":           (0x0AD6200, 16),
     "PWTimeControllBarView::Draw":     (0x302B820, 16),
     "PWTimeLinePlayer::dtor":          (0x30EEA90, 15),
     "PWTimeLinePlayer::Start":         (0x30EF3B0, 15),
@@ -146,6 +147,7 @@ SEED_HELPERS = {
     "PWOffscreen::GetTileH":           0x10CBAB0,
     "PWDoCommandStack::ListInsertBefore": 0x19EA6B0,
     "PWView::GetLocalRect":            0x19EBAC0,
+    "PWView::Invalidate":              0x19EE0C0,
     "PWView::GetRootView":             0x19F1330,
     "PWView::IsTreeVisible":           0x19F3EE0,
     "PWView::ConvertToWindow":         0x19F5010,
@@ -238,6 +240,7 @@ RTTI_CLASSES = {
     "PWZLibSwapCompressor":  b".?AVPWZLibSwapCompressor@Planeswalker@@",
     "PWTimeControllBarView": b".?AVPWTimeControllBarView@Planeswalker@@",
     "PWTimeLineLayoutView":  b".?AVPWTimeLineLayoutView@Planeswalker@@",
+    "URLayerListView":       b".?AVURLayerListView@Urza@Planeswalker@@",
     "PWTimeLineCommandBarView": b".?AVPWTimeLineCommandBarView@Planeswalker@@",
     "PWActionController":    b".?AVPWActionController@Planeswalker@@",
     "URActionController":    b".?AVURActionController@UnityRoom@@",
@@ -250,6 +253,7 @@ RTTI_HOOK_SLOTS = {
     "PWZLibSwapCompressor::Decompress": ("PWZLibSwapCompressor", 2, 15),
     "PWTimeControllBarView::Draw":      ("PWTimeControllBarView", 45, 16),
     "PWTimeLineLayoutView::Draw":       ("PWTimeLineLayoutView", 45, 21),
+    "URLayerListView::Draw":            ("URLayerListView", 45, 16),
 }
 
 

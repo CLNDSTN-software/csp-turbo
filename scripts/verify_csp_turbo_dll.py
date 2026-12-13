@@ -302,6 +302,7 @@ def main() -> None:
         ("PWTimeLineController::SetTrackOpenImpl", 0x2BBDDA0, "kPrologueTlSetTrackOpenImpl"),
         ("AutoActionMgr::GetAutoActionMenu", 0x2BE2E50, "kPrologueGetAutoActionMenu"),
         ("PWTimeLineLayoutView::Draw", 0x2E05500, "kPrologueTlLayoutDraw"),
+        ("URLayerListView::Draw", 0xAD6200, "kPrologueLayerListDraw"),
         ("PWBrushTool::MouseDown", 0x3003650, "kPrologueBrushMouseDown"),
         ("PWBrushTool::MouseUp", 0x3007DC0, "kPrologueBrushMouseUp"),
         ("PWTimeControllBarView::Draw", 0x302B820, "kPrologueTlRulerDraw"),
