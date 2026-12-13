@@ -1587,6 +1587,9 @@ private:
         kWChkSmartFillGapSuggestions,
         // v1.0.3 Experimental (Performance / Animation playback): Full GPU Playback Renderer (appended strictly at end — zero ABI impact)
         kWChkExpGpuPlayback,
+        // v1.0.3 Experimental (General / Layer palette): dim eye icon on empty layers (appended strictly at end — zero ABI impact)
+        kWSecLayerEye,
+        kWChkExpDimEmptyLayerEye,
     };
 
     enum EditId : int {
@@ -1632,7 +1635,8 @@ private:
                id == kWSecCmdBarGroups ||
                id == kWSecShiftLinePressure ||
                id == kWSecBrushSizeLock ||
-               id == kWSecVerticalPanelDock;
+               id == kWSecVerticalPanelDock ||
+               id == kWSecLayerEye;
     }
 
     static constexpr uint32_t section_mask_bit(WidgetId sec_id) noexcept {
@@ -1641,6 +1645,7 @@ private:
         if (sec_id == kWSecShiftLinePressure) return 1u << 15u;
         if (sec_id == kWSecBrushSizeLock)     return 1u << 16u;
         if (sec_id == kWSecVerticalPanelDock) return 1u << 17u;
+        if (sec_id == kWSecLayerEye)          return 1u << 18u;
         return 1u << static_cast<uint32_t>(sec_id - kWSecSmartFill);
     }
 
@@ -2594,6 +2599,12 @@ private:
                 end_section(g0);
             }
 
+            // 4. Layer palette: dim eye icon on empty layers (experimental)
+            if (begin_section(kWSecLayerEye, L"Dim Eye on Empty Layers", true, kWChkExpDimEmptyLayerEye, 0, 0, g0)) {
+                add_help(L"Dims the eye icon in the Layer palette for layers with no pixels. Folders dim when everything inside is empty.", ix, y, iw, 0, 4);
+                end_section(g0);
+            }
+
 #ifndef CSP_TURBO_SINGLE_DLL
             // 3. Developer (folded shut by default; hidden in single-DLL end-user builds)
             if (begin_section(kWSecGenDev, L"Developer", false, kWNone, 0, 0, g0)) {
@@ -2775,6 +2786,7 @@ private:
             case kWChkExpShiftLinePressure:    return live_ext().exp_shift_line_pressure;
             case kWChkExpBrushSizeLock:        return live_ext().exp_brush_size_lock;
             case kWChkExpVerticalPanelDock:    return live_ext().exp_vertical_panel_dock;
+            case kWChkExpDimEmptyLayerEye:     return live_ext().exp_dim_empty_layer_eye;
             case kWChkFastViewMerged: {
                 const auto& e = live_ext();
                 return cfg_.accel_screen_blit_mt || cfg_.accel_viewport_nearest ||
@@ -2962,6 +2974,7 @@ private:
             case kWChkExpShiftLinePressure:    if (auto* e = live_ext_mut()) e->exp_shift_line_pressure = !e->exp_shift_line_pressure; break;
             case kWChkExpBrushSizeLock:        if (auto* e = live_ext_mut()) e->exp_brush_size_lock = !e->exp_brush_size_lock; break;
             case kWChkExpVerticalPanelDock:    if (auto* e = live_ext_mut()) e->exp_vertical_panel_dock = !e->exp_vertical_panel_dock; break;
+            case kWChkExpDimEmptyLayerEye:     if (auto* e = live_ext_mut()) e->exp_dim_empty_layer_eye = !e->exp_dim_empty_layer_eye; break;
             case kWChkFastViewMerged: {
                 const bool nv = !get_checkbox_value(kWChkFastViewMerged);
                 cfg_.accel_screen_blit_mt     = nv;
@@ -4024,7 +4037,7 @@ private:
                                    wg.id == kWSecActionsPlus || wg.id == kWSecBackup ||
                                    wg.id == kWSecLayerPopup || wg.id == kWSecCmdBarGroups ||
                                    wg.id == kWSecShiftLinePressure || wg.id == kWSecBrushSizeLock ||
-                                   wg.id == kWSecVerticalPanelDock) {
+                                   wg.id == kWSecVerticalPanelDock || wg.id == kWSecLayerEye) {
                             right_limit = r.right - 26;
                         }
 
