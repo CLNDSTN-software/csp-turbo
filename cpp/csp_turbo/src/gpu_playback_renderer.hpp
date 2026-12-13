@@ -58,6 +58,13 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint32_t> last_frame_ops{0};
     std::atomic<uint32_t> last_phase{0};
     std::atomic<uint32_t> init_fail_step{0};
+    static constexpr uint32_t kMaxSessionFrames = 512u;
+    std::atomic<uint32_t> session_frame_count{0};
+    uint32_t session_total_us[kMaxSessionFrames]{};
+    uint32_t session_scene_us[kMaxSessionFrames]{};
+    uint32_t session_plan_us[kMaxSessionFrames]{};
+    uint32_t session_upload_us[kMaxSessionFrames]{};
+    uint32_t session_dispatch_us[kMaxSessionFrames]{};
 };
 
 // ============================================================================
@@ -1009,6 +1016,7 @@ private:
         uint8_t  paper_r = 255u, paper_g = 255u, paper_b = 255u;
         bool     has_kf_xf      = false;
         bool     kf_is_affine   = false;
+        bool     kf_from_0834   = false;
         double   kf_core[8]{};
         double   kf_angle       = 0.0;
         double   kf_submat[6]{};
@@ -1152,7 +1160,8 @@ private:
             if (p.prop_840 != 0 && !p.is_3d) {
                 BoostSharedPtr sp_xf{ nullptr, nullptr };
                 int32_t ok_xf = fn_get_prop_sp_(ml, 0x0834, &sp_xf);
-                if (ok_xf == 0 || !sp_xf.ptr) {
+                const bool from_0834 = (ok_xf != 0 && sp_xf.ptr != nullptr);
+                if (!from_0834) {
                     if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
                     ok_xf = fn_get_prop_sp_(ml, 0x0064, &sp_xf);
                 }
@@ -1166,7 +1175,8 @@ private:
                     std::memcpy(p.kf_core,   xf + 0x40,  sizeof(p.kf_core));
                     std::memcpy(&p.kf_angle, xf + 0x258, sizeof(p.kf_angle));
                     std::memcpy(p.kf_submat, xf + 0x2B0, sizeof(p.kf_submat));
-                    p.has_kf_xf = true;
+                    p.has_kf_xf    = true;
+                    p.kf_from_0834 = from_0834;
                     if ((mode == 0 || mode == 1) && p.kf_core[3] == 0.0) {
                         p.kf_is_affine = true;
                     }
@@ -1323,7 +1333,7 @@ private:
         if (!copy_children_seh(rp.ch_beg, nch, children)) return false;
 
         const LayerAffine2x3 id_xf = LayerAffine2x3::identity();
-        return walk_sibling_list(children, id_xf, 1, ws);
+        return walk_sibling_list(children, id_xf, 1, 0, ws);
     }
 
     static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<const uint8_t*>& out) noexcept {
@@ -1342,9 +1352,11 @@ private:
         const std::vector<const uint8_t*>& siblings,
         const LayerAffine2x3&              parent_xf,
         int                                depth,
+        int                                scope_depth,
         WalkState&                         ws
     ) const noexcept {
-        if (depth > 8) {
+        if (depth > static_cast<int>(gp::kMaxTreeDepth) ||
+            scope_depth >= static_cast<int>(gp::kMaxStack) - 1) {
             ws.scene->ineligible.feature_mask |= gp::kIneligDeepNesting;
             return false;
         }
@@ -1413,7 +1425,11 @@ private:
                     return false;
                 }
                 const LayerAffine2x3 la = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
-                if (!la.is_identity()) {
+                if (lp.kf_from_0834) {
+                    // CSP PropID 0x0834 already holds the cumulative world-space keyframe matrix
+                    // (ancestor keyframed folders composed with this layer's local transform).
+                    node_xf = la;
+                } else if (!la.is_identity()) {
                     node_xf = LayerAffine2x3::mul(parent_xf, la);
                 }
             }
@@ -1429,7 +1445,7 @@ private:
                 if (is_folder && nch > 0) {
                     std::vector<const uint8_t*> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, ws)) return false;
+                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, scope_depth, ws)) return false;
                 }
                 continue;
             }
@@ -1474,11 +1490,14 @@ private:
             }
 
             if (is_folder) {
-                const bool isolated = !lp.is_passthrough;
+                const bool isolated     = !lp.is_passthrough;
+                const bool pass_scoped  = lp.is_passthrough && (eff_op < 256u || m0_sid.valid() || m1_sid.valid() || cflag != 0u);
+                const bool pushes_scope = isolated || pass_scoped;
                 const size_t fidx = ws.scene->layers.size();
                 gp::LayerState ls{};
                 ls.layer_id = reinterpret_cast<uint64_t>(layer);
-                ls.kind     = isolated ? gp::NodeKind::FolderIsolated : gp::NodeKind::FolderInline;
+                ls.kind     = isolated ? gp::NodeKind::FolderIsolated
+                            : (pass_scoped ? gp::NodeKind::FolderPassthrough : gp::NodeKind::FolderInline);
                 ls.blend    = static_cast<uint8_t>(lp.blend_mode);
                 ls.opacity  = eff_op;
                 ls.flags    = cflag;
@@ -1491,7 +1510,8 @@ private:
                 if (nch > 0) {
                     std::vector<const uint8_t*> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, ws)) return false;
+                    const int next_scope = pushes_scope ? (scope_depth + 1) : scope_depth;
+                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, next_scope, ws)) return false;
                 }
                 ws.scene->layers[fidx].subtree_end = static_cast<uint32_t>(ws.scene->layers.size());
                 continue;
@@ -1722,6 +1742,7 @@ public:
         LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
         play_start_qpc_.store(static_cast<uint64_t>(q0.QuadPart), std::memory_order_release);
         last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
+        stats.session_frame_count.store(0u, std::memory_order_relaxed);
         first_frame_recorded_ = false;
         session_fallback_doc_ = 0ULL;
         gp::SessionEffects eff{};
@@ -2028,11 +2049,21 @@ public:
         stats.folder_memo_hits.fetch_add(fres.stats.folder_memo_hits, std::memory_order_relaxed);
         stats.occluded_ops.fetch_add(fres.stats.occluded_ops, std::memory_order_relaxed);
         stats.resample_jobs.fetch_add(fres.stats.resample_jobs, std::memory_order_relaxed);
-        stats.last_scene_us.store(to_us(t_scene - t0), std::memory_order_relaxed);
+        const uint64_t sc_us  = to_us(t_scene - t0);
+        const uint64_t tot_us = to_us(t_end - t0);
+        stats.last_scene_us.store(sc_us, std::memory_order_relaxed);
         stats.last_plan_us.store(fres.stats.plan_us, std::memory_order_relaxed);
         stats.last_upload_us.store(fres.stats.upload_us, std::memory_order_relaxed);
         stats.last_dispatch_us.store(fres.stats.dispatch_us, std::memory_order_relaxed);
-        stats.last_total_us.store(to_us(t_end - t0), std::memory_order_relaxed);
+        stats.last_total_us.store(tot_us, std::memory_order_relaxed);
+        const uint32_t sidx = stats.session_frame_count.fetch_add(1u, std::memory_order_relaxed);
+        if (sidx < GpuPlaybackTelemetry::kMaxSessionFrames) {
+            stats.session_total_us[sidx]    = static_cast<uint32_t>(std::min<uint64_t>(tot_us, 0xFFFFFFFFULL));
+            stats.session_scene_us[sidx]    = static_cast<uint32_t>(std::min<uint64_t>(sc_us, 0xFFFFFFFFULL));
+            stats.session_plan_us[sidx]     = static_cast<uint32_t>(std::min<uint64_t>(fres.stats.plan_us, 0xFFFFFFFFULL));
+            stats.session_upload_us[sidx]   = static_cast<uint32_t>(std::min<uint64_t>(fres.stats.upload_us, 0xFFFFFFFFULL));
+            stats.session_dispatch_us[sidx] = static_cast<uint32_t>(std::min<uint64_t>(fres.stats.dispatch_us, 0xFFFFFFFFULL));
+        }
         stats.vram_bytes.store(pstats.vram_bytes_allocated, std::memory_order_relaxed);
         stats.last_lod.store(static_cast<uint32_t>(lod_k), std::memory_order_relaxed);
         stats.last_frame_ops.store(fres.stats.total_ops, std::memory_order_relaxed);

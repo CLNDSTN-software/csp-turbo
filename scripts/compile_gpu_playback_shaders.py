@@ -168,8 +168,8 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     uint mk1 = 255u;
     uint mk2 = 255u;
     uint sp  = 0u;
-    uint stack[8];
-    [unroll] for (uint s = 0u; s < 8u; ++s) stack[s] = 0x00FFFFFFu;
+    uint stack[32];
+    [unroll] for (uint s = 0u; s < 32u; ++s) stack[s] = 0x00FFFFFFu;
 
     [loop]
     for (uint i = 0u; i < h.op_count; ++i) {
@@ -192,10 +192,12 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             uint comp_a  = flags & 1u;
             acc = gp_blend_pixel(acc, src, blend, opacity, mk1, mk2, comp_a);
         } else if (op == GP_OP_PUSH) {
-            if (sp < 8u) {
+            if (sp < 32u) {
                 stack[sp] = acc;
                 sp += 1u;
-                acc = 0x00FFFFFFu;
+                if ((flags & 1u) == 0u) {
+                    acc = 0x00FFFFFFu;
+                }
             }
         } else if (op == GP_OP_POP_SRC) {
             if (sp > 0u) {
