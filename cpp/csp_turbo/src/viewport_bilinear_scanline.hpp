@@ -2501,7 +2501,7 @@ inline void area_box_downscale_tile_run_avx2(
                 const int32_t  yf  = csp_fp16_to_fp8(vv);
                 const uint32_t sx0 = static_cast<uint32_t>(xf >> 8) & 0xFFu;
                 const uint32_t sy0 = static_cast<uint32_t>(yf >> 8) & 0xFFu;
-                if (sx0 > 253u || sy0 > 253u) {
+                if (sx0 > 252u || sy0 > 252u) {
                     area_box_ds_accum_box_avx2(tile_rgb, tile_a, xf, yf, box_size, mB[mCnt], mG[mCnt], mR[mCnt], mA[mCnt]);
                     mIdx[mCnt++] = pi;
                     if (mCnt == 4) flush_mixed();

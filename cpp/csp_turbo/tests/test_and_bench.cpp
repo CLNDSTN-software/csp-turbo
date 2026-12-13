@@ -24708,8 +24708,8 @@ static int run_e82_1bit_mono_and_blend_tests() {
         "8-bit & 1-bit masks accepted; invalid mask formats rejected");
     const uint8_t dummy_te = 0u;
     chk(is_e82_empty_eager_color_offscreen(false, false, 0, 0, 0, 0, 256, 256, nullptr, 0u) &&
-        is_e82_empty_eager_color_offscreen(false, false, 1024, 1024, 4, 4, 256, 256, nullptr, 0u),
-        "empty 0-tile eager color offscreen (def_fill=0) skips cleanly");
+        !is_e82_empty_eager_color_offscreen(false, false, 1024, 1024, 4, 4, 256, 256, nullptr, 0u),
+        "empty 0-sized eager color offscreen skips cleanly; non-zero grid with null te_beg falls back to Stock");
     chk(!is_e82_empty_eager_color_offscreen(true, false, 0, 0, 0, 0, 256, 256, nullptr, 0u) &&
         !is_e82_empty_eager_color_offscreen(false, true, 0, 0, 0, 0, 256, 256, nullptr, 0u) &&
         !is_e82_empty_eager_color_offscreen(false, false, 0, 0, 0, 0, 256, 256, nullptr, 255u) &&
@@ -24942,7 +24942,38 @@ static int run_e82_1bit_mono_and_blend_tests() {
         chk(gp::resolve_colorize(s5, cz) == gp::ColorizeVerdict::Stock, "rbpp=4 tone_active + non-Normal -> Stock");
     }
 
-    if (fails == 0) std::printf("  [PASS] E82 Issue #109: 1-bit MSB-first unpack & downsample, mixed 1-bit/8-bit mips, non-Normal & PR 1F masked Colorize\n");
+    // 6. Issue #111: E82 settle full-scope coverage, blit matching, and deferred flush/detach guards
+    {
+        const D3D11FlipRect scope{ 100, 80, 1900, 1080 };
+        const int32_t full_eff[4]    = { 100, 80, 1900, 1080 };
+        const int32_t tol_eff[4]     = { 102, 82, 1898, 1078 };
+        const int32_t partial_eff[4] = { 100, 80, 400, 300 };   // brush ring / ruler strip
+        const int32_t disj_eff[4]    = { 0, 0, 80, 80 };        // outside canvas
+        const int32_t empty_eff[4]   = { 500, 500, 500, 500 };
+        chk(is_e82_full_settle_paint(full_eff, scope) && is_e82_full_settle_paint(tol_eff, scope),
+            "Issue #111: full-scope settle paint accepted (with 2px tolerance)");
+        chk(!is_e82_full_settle_paint(partial_eff, scope) && !is_e82_full_settle_paint(disj_eff, scope) &&
+            !is_e82_full_settle_paint(empty_eff, scope) && !is_e82_full_settle_paint(full_eff, D3D11FlipRect{}),
+            "Issue #111: partial / disjoint / empty settle paints rejected so stale pre-gesture pixels stay covered");
+
+        const HWND h_main  = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001u));
+        const HWND h_other = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2002u));
+        const void* off_a  = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xA000u));
+        const void* off_b  = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xB000u));
+        const RECT rc_full{ 100, 80, 1900, 1080 };
+        const RECT rc_wide{ 0, 0, 2000, 1100 };
+        const RECT rc_part{ 100, 80, 300, 200 };
+        chk(is_e82_covering_settle_blit(h_main, h_main, off_a, off_a, true, rc_full, scope) &&
+            is_e82_covering_settle_blit(h_main, h_main, off_a, off_a, true, rc_wide, scope),
+            "Issue #111: matching HWND + offscreen + covering blit rect triggers deferred settle detach");
+        chk(!is_e82_covering_settle_blit(h_other, h_main, off_a, off_a, true, rc_full, scope) &&
+            !is_e82_covering_settle_blit(h_main, h_main, off_b, off_a, true, rc_full, scope) &&
+            !is_e82_covering_settle_blit(h_main, h_main, off_a, off_a, false, rc_full, scope) &&
+            !is_e82_covering_settle_blit(h_main, h_main, off_a, off_a, true, rc_part, scope),
+            "Issue #111: wrong HWND / wrong offscreen / partial blit never prematurely detaches PlaybackLease");
+    }
+
+    if (fails == 0) std::printf("  [PASS] E82 Issue #109/111: 1-bit MSB-first unpack & downsample, mixed 1-bit/8-bit mips, non-Normal & PR 1F masked Colorize, settle coverage guards\n");
     return fails;
 }
 
