@@ -99,6 +99,16 @@ struct ShiftLineCspOffsets {
     static constexpr size_t  kPrevPtStride          = 0x20;  // sizeof(SBrushStraightLineOrigin)
     static constexpr int32_t kModIdStraightLine     = 0x64;  // Shift straight-line logical modifier ID
     static constexpr size_t  kStabOutIsFlush        = 0x24;  // int32_t (out_smoothed+0x24 set by 0x1A9F780: 0=live, 1=PenUp flush)
+    // SBrushStraightLineOrigin {x, y, ...} doubles. PWBrushTool::MouseDown adds the SAME int offsets
+    // tool+0x120/+0x124 to both PrevPts[i] (0x3005685) and ev+0x80/+0x88 (0x2FF2DC5) before calling
+    // DrawStraightLine, so PrevPts[0].xy is Point A in MouseEvent canvas space (offsets cancel).
+    static constexpr size_t  kPrevPtX               = 0x00;  // double
+    static constexpr size_t  kPrevPtY               = 0x08;  // double
+
+    // PWModifierKeyTable modifier_mask bits (verified 0x142B15102..0x142B151B6).
+    static constexpr uint32_t kModMaskShift          = 0x01u;
+    static constexpr uint32_t kModMaskCtrl           = 0x02u;
+    static constexpr uint32_t kModMaskAlt            = 0x04u;
 
     // StrokeParams (rdx in PWBrushToolStroke::DrawStraightLine, RVA 0x326A270)
     static constexpr size_t kParamsPointBX        = 0x50; // double
@@ -160,6 +170,9 @@ struct ShiftLineMouseEventFull {
 struct ShiftLineDeferredCommit {
     bool                     should_commit      = false;
     bool                     is_drag_commit     = false;
+    bool                     angle_snapped      = false; // anchor_patch.x/y moved to the snapped Point B
+    double                   unsnapped_x        = 0.0;   // raw pen-down Point B (before angle snap)
+    double                   unsnapped_y        = 0.0;
     void*                    tool_ctx           = nullptr;
     const void*              canvas_model       = nullptr;
     double                   raw_peak_pressure  = 1.0;
@@ -171,6 +184,10 @@ struct ShiftLinePressureConfig {
     bool     enabled          = true;
     uint32_t min_pressure_pct = 1u;   // 1..100 -> 0.01..1.00
     uint32_t max_pressure_pct = 100u; // 1..100 -> 0.01..1.00
+    // Angle snap while holding the snap modifier (engine default OFF; TurboConfigExt default ON).
+    bool     angle_snap       = false;
+    uint32_t snap_mod         = 0u;   // 0 = Ctrl, 1 = Alt
+    uint32_t snap_deg_x10     = 150u; // tenths of a degree, clamped 10..900 (1.0..90.0 deg)
 };
 
 struct ShiftLinePressureStats {
@@ -185,6 +202,7 @@ struct ShiftLinePressureStats {
     uint64_t deferred_drag_commits = 0;
     uint64_t deferred_cancels      = 0;
     uint64_t deferred_peak_samples = 0;
+    uint64_t angle_snaps           = 0;
     uint32_t non_deferred_rej_mask = 0;
     int32_t  last_rej_tool_mode    = 0;
     int32_t  last_rej_tool_flag    = 0;
@@ -337,6 +355,28 @@ inline bool has_csp_prev_pts_seh(const void* canvas_model) noexcept {
     }
 }
 
+// Reads PrevPts[0].{x,y} (Point A, MouseEvent canvas space). Returns false if absent/non-finite.
+inline bool read_csp_prev_pt0_seh(const void* canvas_model, double* out_x, double* out_y) noexcept {
+    if (!canvas_model || !out_x || !out_y) return false;
+    __try {
+        const auto* cm_base = static_cast<const uint8_t*>(canvas_model);
+        const auto* vec = *reinterpret_cast<const uint8_t* const*>(cm_base + ShiftLineCspOffsets::kCanvasModelPrevPtsPtr);
+        if (!vec) return false;
+        const auto beg = *reinterpret_cast<const uintptr_t*>(vec + 0x00);
+        const auto end = *reinterpret_cast<const uintptr_t*>(vec + 0x08);
+        if (beg == 0u || end <= beg || (end - beg) < ShiftLineCspOffsets::kPrevPtStride) return false;
+        const auto* pt = reinterpret_cast<const uint8_t*>(beg);
+        const double x = *reinterpret_cast<const double*>(pt + ShiftLineCspOffsets::kPrevPtX);
+        const double y = *reinterpret_cast<const double*>(pt + ShiftLineCspOffsets::kPrevPtY);
+        if (!std::isfinite(x) || !std::isfinite(y)) return false;
+        *out_x = x;
+        *out_y = y;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 inline void write_out_handled_seh(void* out_handled_ptr, int32_t value) noexcept {
     if (!out_handled_ptr) return;
     __try {
@@ -418,6 +458,13 @@ public:
     using DrawStraightLineFn = void*   (__fastcall*)(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect);
     using FinishPointsFn     = void    (__fastcall*)(void* stroke, void* out_bbox);
     using IsModifierActiveFn = int32_t (__fastcall*)(void* tool_ctx, int32_t mod_id);
+    using KeyDownQueryFn     = bool (*)(int vk) noexcept;
+
+    static constexpr uint32_t kSnapModCtrl     = 0u;
+    static constexpr uint32_t kSnapModAlt      = 1u;
+    static constexpr uint32_t kMinSnapDegX10   = 10u;  // 1.0 deg
+    static constexpr uint32_t kMaxSnapDegX10   = 900u; // 90.0 deg
+    static constexpr double   kSnapMinRadius   = 1e-6;
 
     enum class DeferredDragAction : uint8_t {
         NotDeferred = 0,
@@ -531,6 +578,88 @@ public:
         normalize_pressure_bounds(min_pressure, max_pressure, lo, hi);
         if (!std::isfinite(pressure) || pressure <= 0.0) return lo;
         return std::clamp(pressure, lo, hi);
+    }
+
+    // ------------------------------------------------------------------------
+    // Angle snap (hold Ctrl/Alt while placing a Shift-Line Point B)
+    // ------------------------------------------------------------------------
+    static constexpr uint32_t clamp_snap_deg_x10(uint32_t deg_x10) noexcept {
+        return deg_x10 < kMinSnapDegX10 ? kMinSnapDegX10 : (deg_x10 > kMaxSnapDegX10 ? kMaxSnapDegX10 : deg_x10);
+    }
+
+    static constexpr uint32_t snap_mod_mask_bit(uint32_t snap_mod) noexcept {
+        return snap_mod == kSnapModAlt ? ShiftLineCspOffsets::kModMaskAlt : ShiftLineCspOffsets::kModMaskCtrl;
+    }
+
+    static constexpr int snap_mod_vk(uint32_t snap_mod) noexcept {
+        return snap_mod == kSnapModAlt ? VK_MENU : VK_CONTROL;
+    }
+
+    // Rotates (bx, by) about (ax, ay) onto the nearest multiple of deg_x10/10 degrees, preserving
+    // the exact A->B distance. Cardinal directions use exact unit vectors (no 6e-17 cos residue).
+    // Zero-length (r < 1e-6) collapses to (ax, ay). Returns false (out = b) on non-finite input.
+    static bool snap_point_to_angle(double ax, double ay, double bx, double by, uint32_t deg_x10,
+                                    double& out_x, double& out_y) noexcept {
+        out_x = bx;
+        out_y = by;
+        if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(bx) || !std::isfinite(by)) {
+            return false;
+        }
+        const double dx = bx - ax;
+        const double dy = by - ay;
+        const double r  = std::hypot(dx, dy);
+        if (!(r >= kSnapMinRadius)) {
+            out_x = ax;
+            out_y = ay;
+            return true;
+        }
+        constexpr double kPi = 3.14159265358979323846;
+        const int64_t inc       = static_cast<int64_t>(clamp_snap_deg_x10(deg_x10));
+        const double  theta_x10 = std::atan2(dy, dx) * (1800.0 / kPi); // tenths of a degree, [-1800, 1800]
+        const int64_t k         = static_cast<int64_t>(std::llround(theta_x10 / static_cast<double>(inc)));
+        const int64_t snapped   = ((k * inc) % 3600 + 3600) % 3600;    // [0, 3600)
+        double ux = 1.0, uy = 0.0;
+        switch (snapped) {
+            case 0:    ux =  1.0; uy =  0.0; break;
+            case 900:  ux =  0.0; uy =  1.0; break;
+            case 1800: ux = -1.0; uy =  0.0; break;
+            case 2700: ux =  0.0; uy = -1.0; break;
+            default: {
+                const double rad = static_cast<double>(snapped) * (kPi / 1800.0);
+                ux = std::cos(rad);
+                uy = std::sin(rad);
+                break;
+            }
+        }
+        out_x = ax + r * ux;
+        out_y = ay + r * uy;
+        return true;
+    }
+
+    // CSP resolves temporary tools (Ctrl = Object, Ctrl+Shift = Select Layer, Alt = Eyedropper)
+    // in PWModifierKeyTable from modifier_mask, NOT via ToolCtx::IsModifierActive (the brush tool
+    // only ever queries logical ids 0x64 and 0x1 there). While Shift-Line angle snap is enabled,
+    // the exact Shift+<snap key> combo on a PWBrushTool is rewritten to plain Shift so CSP keeps
+    // the brush in straight-line mode; the engine reads the physical snap key itself.
+    static uint32_t rewrite_snap_modifier_mask(uint32_t modifier_mask, bool is_brush_tool,
+                                               const ShiftLinePressureConfig& cfg) noexcept {
+        if (!cfg.enabled || !cfg.angle_snap || !is_brush_tool) return modifier_mask;
+        const uint32_t combo = ShiftLineCspOffsets::kModMaskShift | snap_mod_mask_bit(cfg.snap_mod);
+        return (modifier_mask == combo) ? ShiftLineCspOffsets::kModMaskShift : modifier_mask;
+    }
+
+    static bool default_key_down(int vk) noexcept {
+        return (static_cast<uint16_t>(GetAsyncKeyState(vk)) & 0x8000u) != 0u;
+    }
+
+    // Test hook: nullptr restores the live GetAsyncKeyState query.
+    void set_key_query_for_test(KeyDownQueryFn fn) noexcept {
+        key_query_.store(fn ? fn : &ShiftLinePressureEngine::default_key_down, std::memory_order_release);
+    }
+
+    bool is_snap_key_down(const ShiftLinePressureConfig& cfg) const noexcept {
+        const KeyDownQueryFn fn = key_query_.load(std::memory_order_acquire);
+        return fn ? fn(snap_mod_vk(cfg.snap_mod)) : false;
     }
 
     // ------------------------------------------------------------------------
@@ -786,6 +915,8 @@ public:
         const double raw_p = std::isfinite(full.patch.pressure)
                                  ? std::clamp(full.patch.pressure, 0.0, 1.0)
                                  : 0.0;
+        double ax = 0.0, ay = 0.0;
+        const bool has_a = detail::read_csp_prev_pt0_seh(full.canvas_model, &ax, &ay);
 
         last_down_defer_rej_.store(0u, std::memory_order_relaxed);
         AcquireSRWLockExclusive(&lock_);
@@ -801,6 +932,9 @@ public:
         deferred_.peak_rotation   = full.patch.rotation;
         deferred_.anchor_screen_x = screen_x;
         deferred_.anchor_screen_y = screen_y;
+        deferred_.has_point_a     = has_a;
+        deferred_.point_a_x       = ax;
+        deferred_.point_a_y       = ay;
         deferred_active_.store(true, std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
         return true;
@@ -888,6 +1022,7 @@ public:
         }
         if (committed) {
             deferred_drag_commits_.fetch_add(1, std::memory_order_relaxed);
+            if (commit.angle_snapped) angle_snaps_.fetch_add(1, std::memory_order_relaxed);
             if (out_commit) *out_commit = commit;
             return DeferredDragAction::CommitAndForward;
         }
@@ -951,6 +1086,7 @@ public:
         }
         if (committed) {
             deferred_commits_.fetch_add(1, std::memory_order_relaxed);
+            if (commit.angle_snapped) angle_snaps_.fetch_add(1, std::memory_order_relaxed);
             if (out_commit) *out_commit = commit;
             return DeferredUpAction::CommitAndFinish;
         }
@@ -1249,6 +1385,7 @@ public:
         s.deferred_drag_commits = deferred_drag_commits_.load(std::memory_order_relaxed);
         s.deferred_cancels      = deferred_cancels_.load(std::memory_order_relaxed);
         s.deferred_peak_samples = deferred_peak_samples_.load(std::memory_order_relaxed);
+        s.angle_snaps           = angle_snaps_.load(std::memory_order_relaxed);
         s.non_deferred_rej_mask = non_deferred_rej_mask_.load(std::memory_order_relaxed);
         s.last_rej_tool_mode    = last_rej_tool_mode_.load(std::memory_order_relaxed);
         s.last_rej_tool_flag    = last_rej_tool_flag_.load(std::memory_order_relaxed);
@@ -1292,6 +1429,7 @@ public:
         deferred_drag_commits_.store(0u, std::memory_order_relaxed);
         deferred_cancels_.store(0u, std::memory_order_relaxed);
         deferred_peak_samples_.store(0u, std::memory_order_relaxed);
+        angle_snaps_.store(0u, std::memory_order_relaxed);
         last_down_defer_rej_.store(0u, std::memory_order_relaxed);
         non_deferred_rej_mask_.store(0u, std::memory_order_relaxed);
         last_rej_tool_mode_.store(0, std::memory_order_relaxed);
@@ -1338,6 +1476,9 @@ private:
         int32_t                  peak_rotation   = 0;
         double                   anchor_screen_x = 0.0;
         double                   anchor_screen_y = 0.0;
+        bool                     has_point_a     = false; // PrevPts[0] captured at pen-down
+        double                   point_a_x       = 0.0;
+        double                   point_a_y       = 0.0;
     };
 
     struct CanvasSlot {
@@ -1379,6 +1520,19 @@ private:
         out.anchor_patch.tilt_b     = deferred_.peak_tilt_b;
         out.anchor_patch.rotation   = deferred_.peak_rotation;
         out.anchor_patch.is_preview = 0;
+        out.unsnapped_x             = deferred_.anchor_patch.x;
+        out.unsnapped_y             = deferred_.anchor_patch.y;
+        // Snap key is sampled at commit time: releasing it before pen-up commits the raw Point B.
+        if (cfg.enabled && cfg.angle_snap && deferred_.has_point_a && is_snap_key_down(cfg)) {
+            double sx = out.anchor_patch.x, sy = out.anchor_patch.y;
+            if (snap_point_to_angle(deferred_.point_a_x, deferred_.point_a_y,
+                                    deferred_.anchor_patch.x, deferred_.anchor_patch.y,
+                                    cfg.snap_deg_x10, sx, sy)) {
+                out.anchor_patch.x = sx;
+                out.anchor_patch.y = sy;
+                out.angle_snapped  = true;
+            }
+        }
         return out;
     }
 
@@ -1586,6 +1740,8 @@ private:
     std::atomic<uint64_t> deferred_drag_commits_{0u};
     std::atomic<uint64_t> deferred_cancels_{0u};
     std::atomic<uint64_t> deferred_peak_samples_{0u};
+    std::atomic<uint64_t> angle_snaps_{0u};
+    std::atomic<KeyDownQueryFn> key_query_{&ShiftLinePressureEngine::default_key_down};
     std::atomic<uint32_t> last_down_defer_rej_{0u};
     std::atomic<uint32_t> non_deferred_rej_mask_{0u};
     std::atomic<int32_t>  last_rej_tool_mode_{0};
