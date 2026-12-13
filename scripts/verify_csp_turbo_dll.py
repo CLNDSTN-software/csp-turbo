@@ -118,6 +118,28 @@ def verify_source_guardrails(repo_root: Path) -> None:
         + "\n  ".join(missing_ui_scope)
     )
 
+    # Guardrail 4b (Engine 82 I-VRAM-ORDER): every GPU allocation under gpu_playback/ goes through the
+    # VramLedger RAII wrappers in gp_vram.hpp; raw CreateTexture2D / CreateTexture3D / CreateBuffer
+    # anywhere else in that directory would escape the ledger, the fence-tracked frees and the budget floor.
+    gp_src_dir = src_dir / "gpu_playback"
+    raw_alloc_re = re.compile(r"(?:->|\.)\s*Create(?:Texture2D|Texture3D|Buffer)\s*\(")
+    raw_alloc_hits: list[str] = []
+    vram_hdr = gp_src_dir / "gp_vram.hpp"
+    if gp_src_dir.exists():
+        assert vram_hdr.exists(), "gpu_playback/gp_vram.hpp (VramLedger) is missing"
+        for gf in sorted(list(gp_src_dir.glob("*.hpp")) + list(gp_src_dir.glob("*.inl")) + list(gp_src_dir.glob("*.cpp"))):
+            if gf.name == "gp_vram.hpp":
+                continue
+            for i, raw_ln in enumerate(gf.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                code_ln = strip_line_comment(raw_ln)
+                if raw_alloc_re.search(code_ln):
+                    raw_alloc_hits.append(f"{gf.name}:{i}: {code_ln.strip()}")
+    assert not raw_alloc_hits, (
+        "Raw D3D11 CreateTexture2D/CreateTexture3D/CreateBuffer forbidden under gpu_playback/ "
+        "(allocate through GpuTex/GpuTex3D/GpuBuf in gp_vram.hpp so the VramLedger charges it):\n  "
+        + "\n  ".join(raw_alloc_hits)
+    )
+
     # Guardrail 5: Root csp_turbo.ini and bin/csp_turbo.ini must stay mirrored when both exist.
     ini_root = repo_root / "csp_turbo.ini"
     ini_bin = repo_root / "bin" / "csp_turbo.ini"
@@ -157,7 +179,7 @@ def verify_source_guardrails(repo_root: Path) -> None:
         )
         assert not local_path_re.search(readme_text), "Hardcoded local user/dev path forbidden in README.md"
 
-    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws, INI mirrored, 0 local dev paths)")
+    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger)")
 
 
 def verify_release_docs(repo_root: Path) -> None:

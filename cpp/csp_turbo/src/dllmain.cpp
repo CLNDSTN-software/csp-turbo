@@ -3434,7 +3434,8 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
         g_cfg_ext.gpu_playback_vram_mb,
         g_cfg_ext.gpu_playback_first_frame_ms,
         g_d3d11_presenter,
-        g_cfg_ext.gpu_playback_feature_mask
+        g_cfg_ext.gpu_playback_feature_mask,
+        g_cfg_ext.gpu_playback_lut_vram_mb
     );
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
@@ -7425,7 +7426,8 @@ static void commit_prefs_from_ui(
             g_cfg_ext.gpu_playback_vram_mb,
             g_cfg_ext.gpu_playback_first_frame_ms,
             g_d3d11_presenter,
-            g_cfg_ext.gpu_playback_feature_mask
+            g_cfg_ext.gpu_playback_feature_mask,
+            g_cfg_ext.gpu_playback_lut_vram_mb
         );
         refresh_title_tag();
     }
@@ -12033,6 +12035,26 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned>(g_cfg_ext.gpu_playback_feature_mask),
             static_cast<unsigned long long>(gp::g_ref_unknown_op_total.load(std::memory_order_relaxed)));
         {
+            const auto& gs = g_gpu_playback.stats;
+            auto mb = [](uint64_t b) noexcept { return static_cast<double>(b) / (1024.0 * 1024.0); };
+            std::fprintf(f, "e82_vram: gp_vram_ledger_bytes=%llu (%.1fMB) gp_vram_frame_bytes=%llu (%.1fMB) gp_vram_lut_bytes=%llu (%.1fMB) gp_vram_residue=%llu presenter=%llu (%.1fMB) arena_headroom=%.1fMB budget_refusals=%llu\n",
+                static_cast<unsigned long long>(gs.gp_vram_ledger_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_ledger_bytes.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_vram_frame_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_frame_bytes.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_vram_lut_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_lut_bytes.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_vram_residue.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_vram_presenter_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_presenter_bytes.load(std::memory_order_relaxed)),
+                mb(gs.gp_vram_arena_headroom.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_budget_refusals.load(std::memory_order_relaxed)));
+            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu\n",
+                static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
+                gs.gp_lod_capped.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_blank_white_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_hidpi_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_large_canvas_frames.load(std::memory_order_relaxed)));
+        }
+        {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
             const uint64_t pr_hits   = g_prerender_tile_hits.load(std::memory_order_relaxed);
             const uint64_t pr_misses = g_prerender_tile_misses.load(std::memory_order_relaxed);
@@ -13335,7 +13357,8 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
                 g_cfg_ext.gpu_playback_vram_mb,
                 g_cfg_ext.gpu_playback_first_frame_ms,
                 g_d3d11_presenter,
-                g_cfg_ext.gpu_playback_feature_mask
+                g_cfg_ext.gpu_playback_feature_mask,
+                g_cfg_ext.gpu_playback_lut_vram_mb
             );
         }
         else if (std::strcmp(key, "exp_viewport_d3d11_flip") == 0) g_cfg_ext.exp_viewport_d3d11_flip = b;
@@ -13358,7 +13381,8 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
                 g_cfg_ext.gpu_playback_vram_mb,
                 g_cfg_ext.gpu_playback_first_frame_ms,
                 g_d3d11_presenter,
-                g_cfg_ext.gpu_playback_feature_mask
+                g_cfg_ext.gpu_playback_feature_mask,
+                g_cfg_ext.gpu_playback_lut_vram_mb
             );
         }
         else ok = false;
@@ -13913,7 +13937,8 @@ static void initialize_once() {
         g_cfg_ext.gpu_playback_vram_mb,
         g_cfg_ext.gpu_playback_first_frame_ms,
         g_d3d11_presenter,
-        g_cfg_ext.gpu_playback_feature_mask
+        g_cfg_ext.gpu_playback_feature_mask,
+        g_cfg_ext.gpu_playback_lut_vram_mb
     );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
@@ -15967,7 +15992,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
         g_cfg_ext.gpu_playback_vram_mb,
         g_cfg_ext.gpu_playback_first_frame_ms,
         g_d3d11_presenter,
-        g_cfg_ext.gpu_playback_feature_mask
+        g_cfg_ext.gpu_playback_feature_mask,
+        g_cfg_ext.gpu_playback_lut_vram_mb
     );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
@@ -16035,6 +16061,8 @@ static void on_triglav_shutdown() {
 }
 
 static void on_dll_process_detach(bool process_terminating) {
+    // I-TEARDOWN: static destructors that run after this point must not call into D3D11 under the loader lock.
+    gp::g_vram_process_detaching.store(true, std::memory_order_release);
     VersionAndTraceManager::uninstall_crash_handlers();
     if (!process_terminating && g_ux_ms_dispose_slot && g_orig_ux_ms_dispose) {
         patch_ux_ms_dispose_slot(g_ux_ms_dispose_slot, reinterpret_cast<void*>(g_orig_ux_ms_dispose));

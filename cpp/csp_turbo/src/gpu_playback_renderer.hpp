@@ -180,6 +180,21 @@ struct GpuPlaybackTelemetry {
     // and duplicate mask slots dropped by I-MASK-UNIQ.
     std::atomic<uint32_t> gp_rung_mask{0};
     std::atomic<uint64_t> gp_mask_dup_total{0};
+    // Engine 82 PR 1B: VramLedger (I-VRAM-ORDER) + FrameWindow (I-WINDOW) + view features.
+    std::atomic<uint64_t> gp_vram_ledger_bytes{0};    // live + fence-pending + presenter bytes charged
+    std::atomic<uint64_t> gp_vram_frame_bytes{0};     // live FrameWindow allocation
+    std::atomic<uint64_t> gp_vram_lut_bytes{0};       // LutBank + ProofLut reservation
+    std::atomic<uint64_t> gp_vram_residue{0};         // engine bytes not yet fence-retired (0 after release)
+    std::atomic<uint64_t> gp_vram_presenter_bytes{0}; // presenter mirror/swapchain bytes (reported at arm)
+    std::atomic<uint64_t> gp_vram_arena_headroom{0};
+    std::atomic<uint64_t> gp_budget_refusals{0};      // BudgetTooSmall -> Stock
+    std::atomic<uint64_t> gp_window_shifts{0};        // FrameWindow origin moved on the same allocation
+    std::atomic<uint64_t> gp_window_reallocs{0};      // allocation grew (zoom-in to a finer LOD)
+    std::atomic<uint64_t> gp_window_refusals{0};      // visible area + apron above the reserved capacity
+    std::atomic<uint64_t> gp_blank_white_frames{0};
+    std::atomic<uint64_t> gp_hidpi_frames{0};
+    std::atomic<uint64_t> gp_large_canvas_frames{0};
+    std::atomic<uint32_t> gp_lod_capped{0};           // last frame: composite LOD reduced by the P1-15 cap
     static constexpr uint32_t kMaxSessionFrames = 512u;
     std::atomic<uint32_t> session_frame_count{0};
     uint32_t session_total_us[kMaxSessionFrames]{};
@@ -318,7 +333,8 @@ public:
     ) noexcept override {
         out_meta = gp::TileReadMeta{};
         if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
-        if (!peek_identity_impl(sd, lod, tile, out_meta.id)) {
+        uint8_t ds_src = 0u;
+        if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) {
             fill_bgra_256(dst_bgra, dst_stride_px, 0u);
             out_meta.all_empty = true;
             out_meta.uniform = true;
@@ -362,7 +378,7 @@ public:
         // Fast Path 2: lod > 0 and CSP's mip tile is dirty/unbuilt -> synthesize via premultiplied-alpha
         // box downsample directly from Level-0 tiles (skipping unallocated empty tiles in O(1)!)
         if (lk > 0u && lk <= gp::kMaxLod && sd.levels[0].valid && sd.levels[0].offscreen != nullptr) {
-            if (!downsample_color_from_lvl0(sd, lk, tile, dst_bgra, dst_stride_px)) {
+            if (!downsample_color_from_lvl0(sd, lk, tile, dst_bgra, dst_stride_px, ds_src)) {
                 return false;
             }
             gp::analyze_bgra_tile_facts(
@@ -381,7 +397,8 @@ public:
     ) noexcept override {
         out_meta = gp::MaskReadMeta{};
         if (!dst_a8 || dst_stride < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
-        if (!peek_identity_impl(sd, lod, tile, out_meta.id)) {
+        uint8_t ds_src = 0u;
+        if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) {
             const uint8_t da = sd.def_fill;
             for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_a8 + static_cast<size_t>(y) * dst_stride, da, 256u);
             out_meta.uniform   = true;
@@ -417,7 +434,7 @@ public:
         }
 
         if (lk > 0u && lk <= gp::kMaxLod && sd.levels[0].valid && sd.levels[0].offscreen != nullptr) {
-            if (!downsample_mask_from_lvl0(sd, lk, tile, dst_a8, dst_stride)) {
+            if (!downsample_mask_from_lvl0(sd, lk, tile, dst_a8, dst_stride, ds_src)) {
                 return false;
             }
             gp::analyze_mask_tile_facts(dst_a8, dst_stride, out_meta.uniform, out_meta.uniform_a);
@@ -448,8 +465,38 @@ private:
         }
     }
 
-    bool peek_identity_impl(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept {
+    // P1-15: all 2x2 child tiles of `tile` at native level `lvl` are clean (or unallocated) -> that level
+    // can feed a 2x box downsample of 4 tiles instead of (1 << lk)^2 Level-0 tiles.
+    static bool children_clean_seh(const void* lvl_off, int32_t cx0, int32_t cy0) noexcept {
+        int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+        const uint8_t* te_beg = nullptr;
+        size_t n_tiles = 0u;
+        if (!read_offscreen_grid_seh(lvl_off, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) return false;
+        for (int32_t y = cy0; y < cy0 + 2; ++y) {
+            for (int32_t x = cx0; x < cx0 + 2; ++x) {
+                if (x < 0 || y < 0 || x >= tx_n || y >= ty_n) continue;
+                const uint8_t* te = te_beg + static_cast<size_t>(y * tx_n + x) * 0x48u;
+                uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                if (!read_te_header_seh(te, tb, ctrl, sig, clean)) return false;
+                if (tb != 0u && !clean) return false;
+            }
+        }
+        return true;
+    }
+
+    uint8_t downsample_src_level(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept {
+        bool below_clean = false;
+        if (lk >= 2u && static_cast<uint32_t>(lk - 1u) < sd.num_levels &&
+            sd.levels[lk - 1u].valid && sd.levels[lk - 1u].offscreen != nullptr) {
+            below_clean = children_clean_seh(sd.levels[lk - 1u].offscreen, tile.x * 2, tile.y * 2);
+        }
+        return gp::pick_downsample_source(lk, sd.num_levels, below_clean);
+    }
+
+    bool peek_identity_impl(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id,
+                            uint8_t* out_ds_src = nullptr) const noexcept {
         out_id = gp::TileIdentity{};
+        if (out_ds_src) *out_ds_src = 0u;
         if (tile.x < 0 || tile.y < 0) return false;
         const uint8_t lk = lod.k;
 
@@ -476,32 +523,35 @@ private:
             }
         }
 
-        // 2. Fallback for lod > 0 when CSP mip tile is unbuilt/dirty: combine Level-0 children!
+        // 2. Fallback for lod > 0 when CSP mip tile is unbuilt/dirty: combine the children of the native
+        //    level just below when it is clean (4 tiles, P1-15), else Level-0 children.
         if (lk > 0u && lk <= gp::kMaxLod && sd.levels[0].valid && sd.levels[0].offscreen != nullptr) {
             if (!sd.tile_occupied_at_lod(lk, tile.x, tile.y)) {
                 return false;
             }
+            const uint8_t src_k = downsample_src_level(sd, lk, tile);
+            if (out_ds_src) *out_ds_src = src_k;
             int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
             const uint8_t* te_beg = nullptr;
             size_t n_tiles = 0u;
-            if (!read_offscreen_grid_seh(sd.levels[0].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+            if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
                 return false;
             }
-            const int32_t s = 1 << lk;
+            const int32_t s = 1 << (lk - src_k);
             const int32_t bx0 = tile.x * s;
             const int32_t by0 = tile.y * s;
             const int32_t bx1 = std::min<int32_t>(tx0_n, bx0 + s);
             const int32_t by1 = std::min<int32_t>(ty0_n, by0 + s);
             if (bx0 >= bx1 || by0 >= by1) return false;
 
-            uint64_t h_tb   = 0x517CC1B727220A95ULL ^ (static_cast<uint64_t>(lk) << 56);
+            uint64_t h_tb   = 0x517CC1B727220A95ULL ^ (static_cast<uint64_t>(lk) << 56) ^ (static_cast<uint64_t>(src_k) << 48);
             uint64_t h_ctrl = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(static_cast<uint16_t>(tile.y)) << 16) ^ static_cast<uint16_t>(tile.x);
             uint64_t h_ep   = 0ULL;
-            uint32_t h_sig  = sd.levels[0].format_sig ^ (static_cast<uint32_t>(lk) << 24);
+            uint32_t h_sig  = sd.levels[src_k].format_sig ^ (static_cast<uint32_t>(lk) << 24) ^ (static_cast<uint32_t>(src_k) << 20);
             bool any_occ = (sd.def_fill != 0u);
             for (int32_t ly = by0; ly < by1; ++ly) {
                 for (int32_t lx = bx0; lx < bx1; ++lx) {
-                    if (sd.def_fill == 0u && !sd.occ_lvl0.test(ly * tx0_n + lx)) continue;
+                    if (!sd.tile_occupied_at_lod(src_k, lx, ly)) continue;
                     const uint8_t* te = te_beg + static_cast<size_t>(ly * tx0_n + lx) * 0x48u;
                     uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                     if (!read_te_header_seh(te, tb, ctrl, sig, clean)) return false;
@@ -516,7 +566,7 @@ private:
                 }
             }
             if (!any_occ) return false;
-            out_id.te         = sd.levels[0].offscreen;
+            out_id.te         = sd.levels[src_k].offscreen;
             out_id.tb_ptr     = static_cast<uintptr_t>(h_tb);
             out_id.tb_ctrl    = static_cast<uintptr_t>(h_ctrl);
             out_id.epoch      = h_ep;
@@ -597,24 +647,27 @@ private:
         }
     }
 
+    // Box-downsample a LOD `lk` tile from native level `src_k` (0, or lk - 1 when its children are clean).
     bool downsample_color_from_lvl0(
         const gp::SurfaceDesc& sd,
         uint8_t                lk,
         gp::TileXY             tile,
         uint32_t*              dst_bgra,
-        uint32_t               dst_stride_px
+        uint32_t               dst_stride_px,
+        uint8_t                src_k = 0u
     ) const noexcept {
+        if (src_k >= lk || src_k >= sd.num_levels || !sd.levels[src_k].offscreen) src_k = 0u;
         int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
-        if (!read_offscreen_grid_seh(sd.levels[0].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+        if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
             return false;
         }
         const uint32_t def_fill_px = (sd.def_fill != 0u) ? ((static_cast<uint32_t>(sd.def_fill) << 24) | 0x00FFFFFFu) : 0u;
         fill_bgra_256(dst_bgra, dst_stride_px, def_fill_px);
 
-        const int32_t step = 1 << lk;
-        const int32_t sub  = 256 >> lk;
+        const int32_t step = 1 << (lk - src_k);
+        const int32_t sub  = 256 >> (lk - src_k);
         if (sub <= 0) return false;
 
         const int32_t bx0 = tile.x * step;
@@ -627,7 +680,7 @@ private:
         for (int32_t ly = by0; ly < by1; ++ly) {
             const int32_t dy_base = (ly - by0) * sub;
             for (int32_t lx = bx0; lx < bx1; ++lx) {
-                if (sd.def_fill == 0u && !sd.occ_lvl0.test(ly * tx0_n + lx)) continue;
+                if (!sd.tile_occupied_at_lod(src_k, lx, ly)) continue;
                 const uint8_t* te = te_beg + static_cast<size_t>(ly * tx0_n + lx) * 0x48u;
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
@@ -757,19 +810,21 @@ private:
         uint8_t                lk,
         gp::TileXY             tile,
         uint8_t*               dst_a8,
-        uint32_t               dst_stride
+        uint32_t               dst_stride,
+        uint8_t                src_k = 0u
     ) const noexcept {
+        if (src_k >= lk || src_k >= sd.num_levels || !sd.levels[src_k].offscreen) src_k = 0u;
         int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
-        if (!read_offscreen_grid_seh(sd.levels[0].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+        if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
             return false;
         }
         const uint8_t da = sd.def_fill;
         for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_a8 + static_cast<size_t>(y) * dst_stride, da, 256u);
 
-        const int32_t step = 1 << lk;
-        const int32_t sub  = 256 >> lk;
+        const int32_t step = 1 << (lk - src_k);
+        const int32_t sub  = 256 >> (lk - src_k);
         if (sub <= 0) return false;
         const int32_t bx0 = tile.x * step;
         const int32_t by0 = tile.y * step;
@@ -781,7 +836,7 @@ private:
         for (int32_t ly = by0; ly < by1; ++ly) {
             const int32_t dy_base = (ly - by0) * sub;
             for (int32_t lx = bx0; lx < bx1; ++lx) {
-                if (sd.def_fill == 0u && !sd.occ_lvl0.test(ly * tx0_n + lx)) continue;
+                if (!sd.tile_occupied_at_lod(src_k, lx, ly)) continue;
                 const uint8_t* te = te_beg + static_cast<size_t>(ly * tx0_n + lx) * 0x48u;
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
@@ -890,6 +945,9 @@ public:
         int32_t  cur_mip      = 0;
         int32_t  hide_draft   = 0;
         bool     is_main_view = false;
+        bool     blank_white  = false;   // +0x1330 blank-white view (BlankWhiteView)
+        double   dpi_scale    = 1.0;     // dst_dc GetDpiScale() (HiDpiView)
+        uint32_t view_inelig  = 0u;      // IneligibleBit when the view itself forces Stock
         GpuViewportFrameParams vp{};
     };
 
@@ -951,7 +1009,14 @@ public:
                                (win_off != nullptr && dc_tgt_off == win_off);
             if (!out.is_main_view) return true;
 
-            if (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0) { out_fail_step = 105u; return false; }
+            // Blank-white view (+0x1330) is lifted by BlankWhiteView unless color proofing (+0x132C) is on.
+            const bool blank_white = (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0);
+            const bool proof_on    = (*reinterpret_cast<const int32_t*>(r + 0x132C) != 0);
+            if (blank_white) {
+                const gp::LayerPlan vb = gp::plan_view(1.0, true, proof_on, policy_);
+                if (vb.rejected()) { out.view_inelig = vb.inelig; out_fail_step = 105u; return false; }
+            }
+            out.blank_white = blank_white;
             if (*reinterpret_cast<const uint8_t*>(r + 0x13D0) != 0 &&
                 *reinterpret_cast<const int32_t*>(r + 0x13CC) != 0) {
                 out_fail_step = 106u;
@@ -985,7 +1050,14 @@ public:
             out.canvas_h = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sp_l0.ptr) + 0x64);
             const int32_t bpc = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sp_l0.ptr) + 0x9C);
             if (sp_l0.ptr || sp_l0.ctrl) fn_sp_dtor_(&sp_l0);
-            if (bpc != 1 || out.canvas_w <= 0 || out.canvas_h <= 0 || out.canvas_w > 8192 || out.canvas_h > 8192) {
+            if (bpc != 1 || out.canvas_w <= 0 || out.canvas_h <= 0 ||
+                out.canvas_w > gp::kMaxCanvasDim || out.canvas_h > gp::kMaxCanvasDim) {
+                out_fail_step = 113u;
+                return false;
+            }
+            // LargeCanvas (> 8192) runs through the fixed-capacity FrameWindow unless its bit is killed.
+            if (const gp::LayerPlan cp = gp::plan_canvas(out.canvas_w, out.canvas_h, policy_); cp.rejected()) {
+                out.view_inelig = cp.inelig;
                 out_fail_step = 113u;
                 return false;
             }
@@ -996,7 +1068,13 @@ public:
             reinterpret_cast<GetDcOriginFn>(vtbl[0x10 / 8])(dst_dc, dc_org);
             reinterpret_cast<GetDcClipFn>(vtbl[0x20 / 8])(dst_dc, dc_clip);
             const double dpi = reinterpret_cast<GetDpiScaleFn>(vtbl[0x28 / 8])(dst_dc);
-            if (std::fabs(dpi - 1.0) > 1e-4) { out_fail_step = 114u; return false; }
+            if (const gp::LayerPlan vp_plan = gp::plan_view(dpi, false, false, policy_); vp_plan.rejected()) {
+                out.view_inelig = vp_plan.inelig;
+                out_fail_step = 114u;
+                return false;
+            }
+            const bool hidpi = std::fabs(dpi - 1.0) > 1e-4;
+            out.dpi_scale = hidpi ? dpi : 1.0;
             if (is_e82_canvas_occluded_by_ui(wrc, dirty_cli_rect, dc_clip)) {
                 out_fail_step = 117u;
                 return false;
@@ -1024,14 +1102,33 @@ public:
             } else {
                 int32_t dst_cli_rc[4]{};
                 fn_v2c_rc_(self, dst_cli_rc, canvas_dc, view_rc);
-                if ((dst_cli_rc[2] - dst_cli_rc[0]) != (view_rc[2] - view_rc[0]) ||
-                    (dst_cli_rc[3] - dst_cli_rc[1]) != (view_rc[3] - view_rc[1])) {
-                    out_fail_step = 116u;
-                    return false;
+                if (!hidpi) {
+                    if ((dst_cli_rc[2] - dst_cli_rc[0]) != (view_rc[2] - view_rc[0]) ||
+                        (dst_cli_rc[3] - dst_cli_rc[1]) != (view_rc[3] - view_rc[1])) {
+                        out_fail_step = 116u;
+                        return false;
+                    }
+                    out.vp.origin_x = (dst_cli_rc[0] - view_rc[0]) + dc_org[0];
+                    out.vp.origin_y = (dst_cli_rc[1] - view_rc[1]) + dc_org[1];
+                } else {
+                    // HiDPI (view px = client px * dpi), same convention as Smart Fill's verified
+                    // CanvasViewportTransform: origin = client corner, bias = view corner.
+                    const double cli_w = static_cast<double>(dst_cli_rc[2] - dst_cli_rc[0]);
+                    const double cli_h = static_cast<double>(dst_cli_rc[3] - dst_cli_rc[1]);
+                    const double vw    = static_cast<double>(view_rc[2] - view_rc[0]);
+                    const double vh    = static_cast<double>(view_rc[3] - view_rc[1]);
+                    if (cli_w <= 0.0 || cli_h <= 0.0 || std::fabs(cli_w * dpi - vw) > 4.0 || std::fabs(cli_h * dpi - vh) > 4.0) {
+                        out_fail_step = 116u;
+                        return false;
+                    }
+                    out.vp.origin_x    = dst_cli_rc[0] + dc_org[0];
+                    out.vp.origin_y    = dst_cli_rc[1] + dc_org[1];
+                    out.vp.view_bias_x = static_cast<double>(view_rc[0]);
+                    out.vp.view_bias_y = static_cast<double>(view_rc[1]);
                 }
-                out.vp.origin_x = (dst_cli_rc[0] - view_rc[0]) + dc_org[0];
-                out.vp.origin_y = (dst_cli_rc[1] - view_rc[1]) + dc_org[1];
             }
+            out.vp.dpi_scale   = out.dpi_scale;
+            out.vp.blank_white = blank_white;
             std::memcpy(out.vp.matrix6, r + 0xC8, sizeof(out.vp.matrix6));
             out.vp.zoom_scale       = *reinterpret_cast<const double*>(r + 0x100);
             out.vp.checker_sz       = *reinterpret_cast<const int32_t*>(r + 0x108);
@@ -1061,7 +1158,10 @@ public:
         if (!ready() || !renderer) return false;
         __try {
             const auto* r = reinterpret_cast<const uint8_t*>(renderer);
-            if (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0) return false;
+            if (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0 &&
+                gp::plan_view(1.0, true, *reinterpret_cast<const int32_t*>(r + 0x132C) != 0, policy_).rejected()) {
+                return false;
+            }
             void* m_ptr  = nullptr;
             void* m_ctrl = *reinterpret_cast<void* const*>(r + 0x20);
             if (m_ctrl) {
@@ -1156,6 +1256,16 @@ public:
         if (!ok && !out_scene.ineligible.any()) {
             out_scene.ineligible.feature_mask |= gp::kIneligSehFault;
         }
+        // P1-15: deepest native CSP mip level over the color surfaces (composite LOD cap = this + 1).
+        uint8_t max_mip = 0u;
+        bool any_color = false;
+        for (size_t i = 1u; i < out_surfaces.descs.size(); ++i) {
+            const gp::SurfaceDesc& d = out_surfaces.descs[i];
+            if (d.is_mask || d.num_levels == 0u) continue;
+            any_color = true;
+            max_mip = std::max<uint8_t>(max_mip, static_cast<uint8_t>(d.num_levels - 1u));
+        }
+        out_scene.max_csp_mip = any_color ? max_mip : gp::kMaxLod;
         return !out_scene.ineligible.any();
     }
 
@@ -1434,34 +1544,22 @@ private:
         }
     }
 
-    bool register_surface_seh(
-        const uint8_t*    mipmap_or_off,
-        bool              is_mipmap,
-        bool              is_mask,
-        gp::SurfaceTable& table,
-        gp::SurfaceId&    out_sid,
-        bool&             out_format_bad,
-        bool              allow_cache = false,
-        uint64_t*         cache_hits = nullptr
+    enum class OccScan : uint8_t { None = 0u, Bits = 1u, All = 2u };
+
+    // SEH-only half of surface registration: fills the POD level table + Level-0 occupancy bits into a
+    // caller-provided buffer. Holds no C++ object with a destructor (MSVC forbids __try there), so the
+    // immutable OccPyramid (shared_ptr) is built afterwards by register_surface_seh().
+    bool read_surface_levels_seh(
+        const uint8_t*   mipmap_or_off,
+        bool             is_mipmap,
+        bool             is_mask,
+        gp::SurfaceDesc& sd,
+        uint64_t*        occ_bits,
+        size_t           occ_cap_bits,
+        OccScan&         out_occ,
+        bool&            out_format_bad
     ) const noexcept {
-        out_sid = gp::SurfaceId{ 0u };
-        out_format_bad = false;
-        if (!mipmap_or_off) return false;
-
-        const SurfaceCacheKey ckey{ reinterpret_cast<uintptr_t>(mipmap_or_off), is_mipmap ? 1u : 0u, is_mask ? 1u : 0u };
-        if (allow_cache) {
-            auto it = surface_cache_.find(ckey);
-            if (it != surface_cache_.end() && validate_cached_surface_seh(mipmap_or_off, is_mipmap, it->second)) {
-                out_sid = table.upsert(it->second);
-                if (cache_hits) ++(*cache_hits);
-                return true;
-            }
-        }
-
-        gp::SurfaceDesc sd{};
-        sd.stable_key = reinterpret_cast<uint64_t>(mipmap_or_off);
-        sd.is_mask    = is_mask;
-
+        out_occ = OccScan::None;
         __try {
             if (is_mipmap) {
                 const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap_or_off + 0x68);
@@ -1525,7 +1623,7 @@ private:
             }
             if (sd.num_levels == 0u || !sd.levels[0].valid) return false;
 
-            // Populate Level-0 occupancy bitset & pixel AABB (max 1024 tiles covers up to 8K 30x17=510!)
+            // Level-0 occupancy bits & pixel AABB (any canvas size: the pyramid is built by the caller)
             const auto& l0 = sd.levels[0];
             const auto* te_end = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(l0.offscreen) + 0x108);
             const size_t total_t = static_cast<size_t>(l0.tiles_x) * static_cast<size_t>(l0.tiles_y);
@@ -1533,13 +1631,14 @@ private:
             int32_t min_tx = l0.tiles_x, min_ty = l0.tiles_y, max_tx = -1, max_ty = -1;
             if (sd.def_fill != 0u) {
                 sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = l0.w; sd.bbox_y1 = l0.h;
-                for (size_t i = 0u; i < total_t && i < 1024u; ++i) sd.occ_lvl0.set(static_cast<int32_t>(i));
-            } else if (avail_t >= total_t && total_t <= 1024u) {
+                out_occ = OccScan::All;
+            } else if (avail_t >= total_t && occ_bits && total_t <= occ_cap_bits) {
+                out_occ = OccScan::Bits;
                 for (int32_t ty = 0; ty < l0.tiles_y; ++ty) {
                     for (int32_t tx = 0; tx < l0.tiles_x; ++tx) {
                         const int32_t idx = ty * l0.tiles_x + tx;
                         if (*reinterpret_cast<const void* const*>(l0.te_beg + static_cast<size_t>(idx) * 0x48u + 0x38u) != nullptr) {
-                            sd.occ_lvl0.set(idx);
+                            occ_bits[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63u));
                             if (tx < min_tx) min_tx = tx;
                             if (ty < min_ty) min_ty = ty;
                             if (tx > max_tx) max_tx = tx;
@@ -1554,10 +1653,59 @@ private:
                     sd.bbox_y1 = std::min<int32_t>(l0.h, (max_ty + 1) * 256);
                 }
             } else {
+                // TileEntry table shorter than the grid: conservatively treat every tile as occupied
+                // (never cull pixels that may exist).
                 sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = l0.w; sd.bbox_y1 = l0.h;
+                out_occ = OccScan::All;
             }
+            return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
+        }
+    }
+
+    bool register_surface_seh(
+        const uint8_t*    mipmap_or_off,
+        bool              is_mipmap,
+        bool              is_mask,
+        gp::SurfaceTable& table,
+        gp::SurfaceId&    out_sid,
+        bool&             out_format_bad,
+        bool              allow_cache = false,
+        uint64_t*         cache_hits = nullptr
+    ) const noexcept {
+        out_sid = gp::SurfaceId{ 0u };
+        out_format_bad = false;
+        if (!mipmap_or_off) return false;
+
+        const SurfaceCacheKey ckey{ reinterpret_cast<uintptr_t>(mipmap_or_off), is_mipmap ? 1u : 0u, is_mask ? 1u : 0u };
+        if (allow_cache) {
+            auto it = surface_cache_.find(ckey);
+            if (it != surface_cache_.end() && validate_cached_surface_seh(mipmap_or_off, is_mipmap, it->second)) {
+                out_sid = table.upsert(it->second); // shares the immutable OccPyramid (I-OCC-OWNED)
+                if (cache_hits) ++(*cache_hits);
+                return true;
+            }
+        }
+
+        gp::SurfaceDesc sd{};
+        sd.stable_key = reinterpret_cast<uint64_t>(mipmap_or_off);
+        sd.is_mask    = is_mask;
+
+        // Size the bit scratch from the offscreen grid lazily: 64K tiles covers a 65535 px square canvas.
+        static constexpr size_t kOccCapBits = 65536u;
+        if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
+        std::fill(occ_scratch_.begin(), occ_scratch_.end(), 0ULL);
+        OccScan occ = OccScan::None;
+        if (!read_surface_levels_seh(mipmap_or_off, is_mipmap, is_mask, sd, occ_scratch_.data(), kOccCapBits, occ, out_format_bad)) {
+            return false;
+        }
+        const int32_t tx0 = sd.levels[0].tiles_x;
+        const int32_t ty0 = sd.levels[0].tiles_y;
+        if (occ == OccScan::All) {
+            sd.occ = gp::OccPyramid::all(tx0, ty0);
+        } else if (occ == OccScan::Bits) {
+            sd.occ = gp::OccPyramid::from_l0_bits(tx0, ty0, occ_scratch_.data());
         }
 
         if (allow_cache && surface_cache_.size() <= 4096u) {
@@ -1842,7 +1990,7 @@ private:
         }
     }
 
-    gp::FeaturePolicy policy_ = gp::FeaturePolicy::pr1a_default();
+    gp::FeaturePolicy policy_ = gp::FeaturePolicy::current_default();
     Void1Fn        fn_sp_dtor_        = nullptr;
     Int1Fn         fn_is_passthrough_ = nullptr;
     Int2Fn         fn_has_flag_       = nullptr;
@@ -1860,6 +2008,7 @@ private:
     const void*    layer_fx_cb50_     = nullptr;
     mutable std::unordered_map<SurfaceCacheKey, gp::SurfaceDesc, SurfaceCacheKeyHash> surface_cache_;
     mutable uint64_t surface_cache_seq_ = 0ULL;
+    mutable std::vector<uint64_t> occ_scratch_; // Level-0 occupancy bits (UI thread only: build_scene)
 };
 
 // ============================================================================
@@ -1925,11 +2074,13 @@ public:
         int32_t             vram_mb,
         uint32_t            first_frame_ms,
         D3D11FlipPresenter& presenter,
-        uint32_t            feature_mask = 0xFFFFFFFFu
+        uint32_t            feature_mask = 0xFFFFFFFFu,
+        uint32_t            lut_vram_mb  = gp::kDefaultLutMb
     ) noexcept {
         vram_mb_cfg_        = vram_mb;
         first_frame_ms_cfg_ = std::clamp<uint32_t>(first_frame_ms, 40u, 1000u);
-        const gp::FeaturePolicy pol = gp::FeaturePolicy::pr1a_default(feature_mask);
+        lut_vram_mb_cfg_    = std::clamp<uint32_t>(lut_vram_mb, 8u, 256u);
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default(feature_mask);
         if (pol.policy_hash() != scene_reader_.policy().policy_hash()) {
             // A kill-switch change re-lowers every layer: no reuse of frames/pre-plans built under the old policy.
             wait_and_cancel_preplan();
@@ -2067,7 +2218,7 @@ public:
             return guard;
         }
 
-        if (!ensure_engine_ready(presenter)) {
+        if (!ensure_engine_ready(presenter) || !rearm_vram_budget(presenter)) {
             return guard;
         }
 
@@ -2183,6 +2334,7 @@ public:
         copt.enable_occlusion = true;
         copt.enable_root_skip = true;
         copt.premul_output    = true;
+        copt.policy_hash      = scene_reader_.policy().policy_hash();
 
         if (!engine_.prepare_async_preplan(pre_scene_, pre_surfaces_, last_rendered_win_, tile_src_, copt, pre_job_)) {
             release_model_sp(model, model_ctrl);
@@ -2243,6 +2395,7 @@ public:
         const bool snap_ok = scene_reader_.capture_view_snapshot_seh(self, canvas_dc, dirty_cli_rect, win_off, snap, snap_fail);
         if (!snap_ok && snap_fail != 0u && (want_gpu || session_.phase != gp::SessionPhase::Idle)) {
             stats.init_fail_step.store(snap_fail, std::memory_order_relaxed);
+            if (snap.view_inelig != 0u) stats.last_reject_mask.store(snap.view_inelig, std::memory_order_relaxed);
         }
         struct SnapGuard {
             const CspSceneReader* r;
@@ -2308,9 +2461,11 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
+        bool just_armed = false;
         if ((session_.phase == gp::SessionPhase::Idle ||
              session_.phase == gp::SessionPhase::SettlePaint ||
              session_.phase == gp::SessionPhase::SettleBlit) && want_gpu) {
+            just_armed = (session_.phase == gp::SessionPhase::Idle);
             // For LiveBrush starting from Idle, pre-check whether the document is heavy enough
             // (>=16 visible layers or animated keyframe affines) BEFORE arming/attaching DComp!
             if (req_mode == InteractiveMode::LiveBrush && session_.phase == gp::SessionPhase::Idle) {
@@ -2347,9 +2502,39 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
-        if (!ensure_engine_ready(presenter)) {
+        if (!ensure_engine_ready(presenter) || (just_armed && !rearm_vram_budget(presenter))) {
             fallback_to_stock(doc_id, presenter);
             return PaintVerdict::FallbackStock;
+        }
+
+        // Blank-white view (+0x1330, BlankWhiteView): CSP shows a plain white canvas, so the presenter
+        // fills the canvas area white through the same ViewMap; no scene, no composite.
+        if (snap.blank_white) {
+            const int32_t bw_lod = std::clamp<int32_t>(snap.cur_mip, 0, static_cast<int32_t>(gp::kMaxLod));
+            gp::SessionEffects beff{};
+            session_ = gp::reduce_session(session_, session_.phase == gp::SessionPhase::Armed
+                                                    ? gp::SessionEvent::FirstFrameReady : gp::SessionEvent::FrameRendered, beff);
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            first_frame_recorded_ = true;
+            invalidate_same_frame_reuse();
+            stats.frames_rendered.fetch_add(1, std::memory_order_relaxed);
+            stats.gp_blank_white_frames.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t bnow = GetTickCount64();
+            last_active_ms_.store(bnow, std::memory_order_relaxed);
+            interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
+            if (req_mode >= InteractiveMode::Scrub) interactive_last_ms_.store(bnow, std::memory_order_relaxed);
+            out_vp_params                     = snap.vp;
+            out_vp_params.mip_scale           = 1.0;
+            out_vp_params.lvl0_w              = std::max<int32_t>(1, (snap.canvas_w + (1 << bw_lod) - 1) >> bw_lod);
+            out_vp_params.lvl0_h              = std::max<int32_t>(1, (snap.canvas_h + (1 << bw_lod) - 1) >> bw_lod);
+            out_vp_params.external_canvas_srv = nullptr;
+            out_vp_params.ext_w               = 0;
+            out_vp_params.ext_h               = 0;
+            out_vp_params.blank_white         = true;
+            out_vp_params.is_playback_lease   = !full_window_flip_on;
+            out_vp_params.active              = true;
+            last_scope_rc_ = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
+            return PaintVerdict::BypassCpuPaint;
         }
 
         static const int64_t s_freq = []() noexcept {
@@ -2363,38 +2548,14 @@ public:
             return (d > 0) ? static_cast<uint64_t>((d * 1000000LL) / s_freq) : 0ULL;
         };
 
-        const uint8_t lod_k = static_cast<uint8_t>(std::clamp<int32_t>(snap.cur_mip, 0, static_cast<int32_t>(gp::kMaxLod)));
-        const gp::Lod target_lod{ lod_k };
-        const int32_t lod_w = std::max<int32_t>(1, (snap.canvas_w + (1 << lod_k) - 1) >> lod_k);
-        const int32_t lod_h = std::max<int32_t>(1, (snap.canvas_h + (1 << lod_k) - 1) >> lod_k);
-
+        // P1-15: composite at CSP's view mip, capped to the scene's deepest native mip + 1 (cached per doc
+        // from the last scene build; refreshed below once this frame's scene is built).
+        const uint8_t view_mip = static_cast<uint8_t>(std::clamp<int32_t>(snap.cur_mip, 0, static_cast<int32_t>(gp::kMaxLod)));
+        uint8_t lod_k = (doc_max_mip_doc_ == doc_id) ? gp::cap_composite_lod(view_mip, doc_max_mip_) : view_mip;
+        int32_t lod_w = 0, lod_h = 0;
+        double  lod_mip_scale = 1.0;
         gp::ViewWindow win{};
-        win.lod          = target_lod;
-        win.canvas_w_lod = lod_w;
-        win.canvas_h_lod = lod_h;
-        if (snap.vp.all_surround) {
-            win.t0 = gp::TileXY{ 0, 0 };
-            win.t1 = gp::TileXY{ 0, 0 };
-        } else {
-            GpuViewportFrameParams tmp_vp = snap.vp;
-            tmp_vp.mip_scale = 1.0;
-            tmp_vp.lvl0_w    = lod_w;
-            tmp_vp.lvl0_h    = lod_h;
-            const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(tmp_vp);
-            if (vis_rc.empty()) {
-                win.t0 = gp::TileXY{ 0, 0 };
-                win.t1 = gp::TileXY{ 0, 0 };
-            } else {
-                const int32_t max_tx = (lod_w + 255) >> 8;
-                const int32_t max_ty = (lod_h + 255) >> 8;
-                const int32_t x0 = std::clamp<int32_t>(vis_rc.x0 >> 8, 0, max_tx);
-                const int32_t y0 = std::clamp<int32_t>(vis_rc.y0 >> 8, 0, max_ty);
-                const int32_t x1 = std::clamp<int32_t>(((vis_rc.x1 - 1) >> 8) + 1, x0, max_tx);
-                const int32_t y1 = std::clamp<int32_t>(((vis_rc.y1 - 1) >> 8) + 1, y0, max_ty);
-                win.t0 = gp::TileXY{ static_cast<int16_t>(x0), static_cast<int16_t>(y0) };
-                win.t1 = gp::TileXY{ static_cast<int16_t>(x1), static_cast<int16_t>(y1) };
-            }
-        }
+        compute_view_window(snap, view_mip, lod_k, lod_w, lod_h, lod_mip_scale, win);
 
         // Phase 2A / 3: Exact & Subset Same-Frame Zero-Work Reuse (<10 us on duplicate WM_PAINTs & Pan/Zoom/Rotate!)
         if (session_.phase == gp::SessionPhase::Playing && last_rendered_srv_ != nullptr) {
@@ -2423,12 +2584,15 @@ public:
                 interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
                 if (req_mode >= InteractiveMode::Scrub) interactive_last_ms_.store(now_ms, std::memory_order_relaxed);
                 out_vp_params                     = snap.vp;
-                out_vp_params.mip_scale           = 1.0;
-                out_vp_params.lvl0_w              = last_rendered_w_ > 0 ? last_rendered_w_ : lod_w;
-                out_vp_params.lvl0_h              = last_rendered_h_ > 0 ? last_rendered_h_ : lod_h;
+                out_vp_params.mip_scale           = lod_mip_scale;
+                out_vp_params.lvl0_w              = lod_w;  // canvas extent at the composite LOD
+                out_vp_params.lvl0_h              = lod_h;
                 out_vp_params.external_canvas_srv = last_rendered_srv_;
                 out_vp_params.ext_w               = last_rendered_w_;
                 out_vp_params.ext_h               = last_rendered_h_;
+                // Subset Reuse samples the texture rendered with last_rendered_win_'s FrameWindow origin.
+                out_vp_params.ext_org_x           = last_rendered_org_x_;
+                out_vp_params.ext_org_y           = last_rendered_org_y_;
                 out_vp_params.is_playback_lease   = !full_window_flip_on;
                 out_vp_params.active              = true;
                 last_scope_rc_ = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
@@ -2448,6 +2612,7 @@ public:
         copt.enable_occlusion = true;
         copt.enable_root_skip = true;
         copt.premul_output    = true;
+        copt.policy_hash      = scene_reader_.policy().policy_hash();
 
         const uint32_t phys = detect_physical_core_count();
         const uint32_t n_threads = std::max<uint32_t>(1u, std::min<uint32_t>(max_threads, phys));
@@ -2521,6 +2686,12 @@ public:
                 return PaintVerdict::FallbackStock;
             }
             update_doc_te_bloom(doc_id, surf_scratch_);
+            doc_max_mip_doc_ = doc_id;
+            doc_max_mip_     = scene_scratch_.max_csp_mip;
+            if (const uint8_t capped = gp::cap_composite_lod(view_mip, doc_max_mip_); capped != lod_k) {
+                lod_k = capped;
+                compute_view_window(snap, view_mip, lod_k, lod_w, lod_h, lod_mip_scale, win);
+            }
 
             if (!win.empty()) {
                 fres = engine_.render(
@@ -2610,6 +2781,10 @@ public:
         }
         stats.vram_bytes.store(pstats.vram_bytes_allocated, std::memory_order_relaxed);
         stats.last_lod.store(static_cast<uint32_t>(lod_k), std::memory_order_relaxed);
+        stats.gp_lod_capped.store(static_cast<uint32_t>(view_mip - lod_k), std::memory_order_relaxed);
+        if (snap.dpi_scale != 1.0) stats.gp_hidpi_frames.fetch_add(1, std::memory_order_relaxed);
+        if (snap.canvas_w > 8192 || snap.canvas_h > 8192) stats.gp_large_canvas_frames.fetch_add(1, std::memory_order_relaxed);
+        note_vram_telemetry();
         stats.last_frame_ops.store(fres.stats.total_ops, std::memory_order_relaxed);
         const uint64_t now_act_ms = GetTickCount64();
         last_active_ms_.store(now_act_ms, std::memory_order_relaxed);
@@ -2619,12 +2794,14 @@ public:
         }
 
         out_vp_params                     = snap.vp;
-        out_vp_params.mip_scale           = 1.0;
-        out_vp_params.lvl0_w              = fres.w > 0 ? fres.w : lod_w;
-        out_vp_params.lvl0_h              = fres.h > 0 ? fres.h : lod_h;
+        out_vp_params.mip_scale           = lod_mip_scale;
+        out_vp_params.lvl0_w              = lod_w;  // canvas extent (ViewMap bound), never the texture size
+        out_vp_params.lvl0_h              = lod_h;
         out_vp_params.external_canvas_srv = fres.canvas_srv;
-        out_vp_params.ext_w               = fres.w;
+        out_vp_params.ext_w               = fres.w; // FrameWindow allocation (UV normalization)
         out_vp_params.ext_h               = fres.h;
+        out_vp_params.ext_org_x           = fres.org_x;
+        out_vp_params.ext_org_y           = fres.org_y;
         out_vp_params.is_playback_lease   = !full_window_flip_on;
         out_vp_params.active              = true;
 
@@ -2640,6 +2817,8 @@ public:
         last_rendered_srv_         = fres.canvas_srv;
         last_rendered_w_           = fres.w;
         last_rendered_h_           = fres.h;
+        last_rendered_org_x_       = fres.org_x;
+        last_rendered_org_y_       = fres.org_y;
         last_rendered_exact_       = fres.exact && (fres.canvas_srv != nullptr);
 
         last_scope_rc_ = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
@@ -2677,6 +2856,7 @@ public:
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint_hwnd);
         engine_.release_all();
+        note_vram_telemetry();
         pre_job_.release_buffers();
         pre_scene_     = gp::FrameScene{};
         pre_surfaces_  = gp::SurfaceTable{};
@@ -2714,6 +2894,7 @@ public:
         clear_doc_te_bloom();
         scene_reader_.clear_surface_cache();
         engine_.release_all();
+        note_vram_telemetry();
         pre_job_.release_buffers();
         pre_scene_     = gp::FrameScene{};
         pre_surfaces_  = gp::SurfaceTable{};
@@ -2856,19 +3037,122 @@ private:
         if (engine_.is_ready() && engine_.device_gen() == dref.device_gen) {
             return true;
         }
-        const uint64_t cur_vram = engine_.pool_stats().vram_bytes_allocated;
+        const uint64_t pres_bytes = presenter.vram_bytes_estimate();
+        gp::EngineVramConfig vcfg{};
+        vcfg.caps     = current_frame_caps();
+        vcfg.lut_mb   = lut_vram_mb_cfg_;
+        vcfg.external = pres_bytes;
+        if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, current_vram_budget(presenter), vcfg)) {
+            if (engine_.last_plan_status() == gp::VramPlanStatus::BudgetTooSmall) {
+                stats.gp_budget_refusals.fetch_add(1, std::memory_order_relaxed);
+                stats.last_reject_mask.store(gp::kIneligBudgetTooSmall, std::memory_order_relaxed);
+                stats.init_fail_step.store(4u, std::memory_order_relaxed);
+            } else {
+                stats.init_fail_step.store(3u, std::memory_order_relaxed);
+            }
+            return false;
+        }
+        note_vram_telemetry();
+        stats.init_fail_step.store(0u, std::memory_order_relaxed);
+        return true;
+    }
+
+    // WDDM backs Engine 82 VRAM in PrivateUsage: everything else the process holds (minus what the
+    // engine and presenter already charge to the ledger) is CSP's own commit.
+    uint64_t current_vram_budget(const D3D11FlipPresenter& presenter) const noexcept {
+        const auto dref = presenter.device_ref();
+        const uint64_t ours     = engine_.ledger().residue() + presenter.vram_bytes_estimate();
         const uint64_t priv_tot = csp_priv_usage_bytes_.load(std::memory_order_relaxed);
-        const uint64_t non_e82  = (priv_tot > cur_vram) ? (priv_tot - cur_vram) : 0ULL;
-        const uint64_t budget_bytes = compute_e82_auto_vram_budget(
+        const uint64_t non_e82  = (priv_tot > ours) ? (priv_tot - ours) : 0ULL;
+        return compute_e82_auto_vram_budget(
             vram_mb_cfg_, dref.dedicated_vram_bytes,
             csp_mem_limit_bytes_.load(std::memory_order_relaxed), non_e82
         );
-        if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, budget_bytes)) {
-            stats.init_fail_step.store(3u, std::memory_order_relaxed);
+    }
+
+    // FrameWindow reservation from the largest monitor (device pixels).
+    static gp::FrameWindowCaps current_frame_caps() noexcept {
+        int32_t mw = 0, mh = 0;
+        largest_monitor_px(mw, mh);
+        return gp::frame_window_caps_for_view(mw, mh);
+    }
+
+    static void largest_monitor_px(int32_t& out_w, int32_t& out_h) noexcept {
+        struct Acc { int32_t w = 0; int32_t h = 0; } acc{};
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(hm, &mi)) {
+                auto* a = reinterpret_cast<Acc*>(lp);
+                a->w = std::max<int32_t>(a->w, static_cast<int32_t>(mi.rcMonitor.right - mi.rcMonitor.left));
+                a->h = std::max<int32_t>(a->h, static_cast<int32_t>(mi.rcMonitor.bottom - mi.rcMonitor.top));
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&acc));
+        out_w = (acc.w > 0) ? acc.w : GetSystemMetrics(SM_CXSCREEN);
+        out_h = (acc.h > 0) ? acc.h : GetSystemMetrics(SM_CYSCREEN);
+    }
+
+    // Session arm (Idle -> Armed, I-VRAM-ORDER): re-sample non-E82 private usage + presenter bytes and
+    // re-plan the fixed reservations; a monitor change re-reserves the FrameWindow (we are Idle here).
+    bool rearm_vram_budget(D3D11FlipPresenter& presenter) noexcept {
+        if (!engine_.is_ready()) return false;
+        const gp::FrameWindowCaps caps = current_frame_caps();
+        const gp::FrameWindowCaps cur  = engine_.frame_caps();
+        if (caps.cap_w != cur.cap_w || caps.cap_h != cur.cap_h) {
+            wait_and_cancel_preplan();
+            invalidate_same_frame_reuse();
+            engine_.release_all();
+            if (!ensure_engine_ready(presenter)) return false;
+        }
+        const uint64_t pres_bytes = presenter.vram_bytes_estimate();
+        stats.gp_vram_presenter_bytes.store(pres_bytes, std::memory_order_relaxed);
+        if (!engine_.rebudget(current_vram_budget(presenter), pres_bytes)) {
+            stats.gp_budget_refusals.fetch_add(1, std::memory_order_relaxed);
+            stats.last_reject_mask.store(gp::kIneligBudgetTooSmall, std::memory_order_relaxed);
+            stats.init_fail_step.store(4u, std::memory_order_relaxed);
             return false;
         }
-        stats.init_fail_step.store(0u, std::memory_order_relaxed);
+        note_vram_telemetry();
         return true;
+    }
+
+    void note_vram_telemetry() noexcept {
+        const gp::VramLedger& led = engine_.ledger();
+        stats.gp_vram_ledger_bytes.store(led.total(), std::memory_order_relaxed);
+        stats.gp_vram_frame_bytes.store(led.live(gp::VramCat::Frame), std::memory_order_relaxed);
+        stats.gp_vram_lut_bytes.store(led.plan().lut_reserve, std::memory_order_relaxed);
+        stats.gp_vram_residue.store(led.residue(), std::memory_order_relaxed);
+        stats.gp_vram_presenter_bytes.store(led.live(gp::VramCat::Presenter), std::memory_order_relaxed);
+        stats.gp_vram_arena_headroom.store(led.plan().arena_headroom, std::memory_order_relaxed);
+        stats.gp_window_shifts.store(engine_.window_shifts(), std::memory_order_relaxed);
+        stats.gp_window_reallocs.store(engine_.window_reallocs(), std::memory_order_relaxed);
+        stats.gp_window_refusals.store(engine_.window_refusals(), std::memory_order_relaxed);
+    }
+
+    // Visible tile window at composite LOD `lod_k` through the unified ViewMap (+ edge apron, P2-4).
+    // matrix6 maps view -> CSP's view mip level; a capped (finer) composite LOD scales it by 2^(mip - lod).
+    static void compute_view_window(
+        const CspSceneReader::ViewSnapshot& snap, uint8_t view_mip, uint8_t lod_k,
+        int32_t& out_lod_w, int32_t& out_lod_h, double& out_mip_scale, gp::ViewWindow& out_win
+    ) noexcept {
+        out_lod_w     = std::max<int32_t>(1, (snap.canvas_w + (1 << lod_k) - 1) >> lod_k);
+        out_lod_h     = std::max<int32_t>(1, (snap.canvas_h + (1 << lod_k) - 1) >> lod_k);
+        out_mip_scale = static_cast<double>(1 << (view_mip - lod_k));
+        out_win = gp::ViewWindow{};
+        out_win.lod          = gp::Lod{ lod_k };
+        out_win.canvas_w_lod = out_lod_w;
+        out_win.canvas_h_lod = out_lod_h;
+        if (snap.vp.all_surround) return;
+        GpuViewportFrameParams tmp_vp = snap.vp;
+        tmp_vp.mip_scale = out_mip_scale;
+        tmp_vp.lvl0_w    = out_lod_w;
+        tmp_vp.lvl0_h    = out_lod_h;
+        const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(tmp_vp);
+        if (vis_rc.empty()) return;
+        const uint32_t mips_used = gp::mips_used_for_scale(ViewMap::from(tmp_vp).texels_per_px());
+        out_win = gp::tiles_for_visible_rect(vis_rc.x0, vis_rc.y0, vis_rc.x1, vis_rc.y1, gp::Lod{ lod_k },
+                                             out_lod_w, out_lod_h, gp::window_apron_px(mips_used));
     }
 
     void fallback_to_stock(uint64_t doc_id, D3D11FlipPresenter& presenter) noexcept {
@@ -3024,6 +3308,7 @@ private:
     std::atomic<bool>     enabled_{false};
     int32_t               vram_mb_cfg_        = 0;
     uint32_t              first_frame_ms_cfg_ = 80u;
+    uint32_t              lut_vram_mb_cfg_    = gp::kDefaultLutMb;
     std::atomic<uint64_t> csp_mem_limit_bytes_{0ULL};
     std::atomic<uint64_t> csp_priv_usage_bytes_{0ULL};
 
@@ -3059,7 +3344,12 @@ private:
     ID3D11ShaderResourceView* last_rendered_srv_         = nullptr;
     int32_t                   last_rendered_w_           = 0;
     int32_t                   last_rendered_h_           = 0;
+    int32_t                   last_rendered_org_x_       = 0; // FrameWindow origin of last_rendered_srv_
+    int32_t                   last_rendered_org_y_       = 0;
     bool                      last_rendered_exact_       = false;
+    // P1-15 per-document composite LOD cap (deepest native CSP mip over color surfaces).
+    uint64_t                  doc_max_mip_doc_           = 0ULL;
+    uint8_t                   doc_max_mip_               = gp::kMaxLod;
 
     // Phase 2C: Dedicated Background Async Pre-Planner
     using LeafDispatchFn = void (*)(void*, int32_t, void (*)(void*, int32_t), void*, uint32_t) noexcept;

@@ -150,8 +150,8 @@ struct GpuViewportFrameParams {
     int32_t  clip_y0        = 0;
     int32_t  clip_x1        = 0;
     int32_t  clip_y1        = 0;
-    int32_t  origin_x       = 0;     // dst_cli_rc[0] - view_rc[0]
-    int32_t  origin_y       = 0;     // dst_cli_rc[1] - view_rc[1]
+    int32_t  origin_x       = 0;     // dst_cli_rc[0] - view_rc[0] (+dc_org); HiDPI: dst_cli_rc[0] + dc_org[0]
+    int32_t  origin_y       = 0;     // dst_cli_rc[1] - view_rc[1] (+dc_org); HiDPI: dst_cli_rc[1] + dc_org[1]
     double   matrix6[6]{};           // [r15+0xC8]: view -> mip_level coords
     double   mip_scale      = 1.0;   // double(1 << mip_level)
     double   zoom_scale     = 1.0;
@@ -182,6 +182,13 @@ struct GpuViewportFrameParams {
     int32_t                   ext_w               = 0;
     int32_t                   ext_h               = 0;
     bool                      is_playback_lease   = false;
+    // Engine 82 PR 1B unified ViewMap inputs (defaults reproduce the 1.0-DPI full-canvas mapping exactly):
+    double                    dpi_scale           = 1.0;  // dst_dc GetDpiScale(); view px = client px * dpi
+    double                    view_bias_x         = 0.0;  // view_rc[0] when dpi_scale != 1.0
+    double                    view_bias_y         = 0.0;
+    int32_t                   ext_org_x           = 0;    // composite-LOD pixel of external texel (0, 0)
+    int32_t                   ext_org_y           = 0;    // (= FrameWindow origin of the rendered frame)
+    bool                      blank_white         = false; // renderer +0x1330: canvas area is plain white
 
     int32_t find_overlay_slot(const void* off) const noexcept {
         if (!off) return -1;
@@ -244,6 +251,82 @@ inline int compute_d3d11_perimeter_strips(
     return n;
 }
 
+// ============================================================================
+// Engine 82 PR 1B: unified ViewMap (I-LEASE-SAFE, I-WINDOW)
+//
+// The ONE client -> canvas -> texture transform shared by compute_gpu_vp_canvas_aabb (visible tile
+// window), render_gpu_viewport_to_mirror (vp_ps_ constant buffer) and the Engine 82 renderer:
+//   view   = (client - origin) * dpi + view_bias + hc        (HiDPI convention verified by Smart Fill)
+//   canvas = (matrix6 * view + post) * mip_scale             (composite-LOD pixels)
+//   uv     = (canvas - ext_org) / ext_size                   (FrameWindow texel space)
+// With dpi 1.0, zero bias and a full-canvas texture every value is bit-identical to the legacy math.
+// ============================================================================
+struct ViewMap {
+    double  m[6]      { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+    double  ms        = 1.0;
+    double  hc        = 0.5;
+    double  post      = 0.0;
+    double  dpi       = 1.0;
+    double  bias_x    = 0.0;
+    double  bias_y    = 0.0;
+    int32_t origin_x  = 0;
+    int32_t origin_y  = 0;
+    int32_t canvas_w  = 0;  // composite-LOD canvas extent (bounds test)
+    int32_t canvas_h  = 0;
+    int32_t tex_org_x = 0;  // composite-LOD pixel of texel (0, 0)
+    int32_t tex_org_y = 0;
+    int32_t tex_w     = 0;  // texture extent used for UV normalization
+    int32_t tex_h     = 0;
+
+    static ViewMap from(const GpuViewportFrameParams& p) noexcept {
+        ViewMap vm{};
+        for (int i = 0; i < 6; ++i) vm.m[i] = p.matrix6[i];
+        vm.ms        = p.mip_scale;
+        vm.hc        = (p.half_px_center != 0) ? 0.5 : 0.0;
+        vm.post      = (p.half_px_center != 0) ? 0.0 : 0.5;
+        vm.dpi       = (p.dpi_scale > 0.0 && std::isfinite(p.dpi_scale)) ? p.dpi_scale : 1.0;
+        vm.bias_x    = p.view_bias_x;
+        vm.bias_y    = p.view_bias_y;
+        vm.origin_x  = p.origin_x;
+        vm.origin_y  = p.origin_y;
+        vm.canvas_w  = p.lvl0_w;
+        vm.canvas_h  = p.lvl0_h;
+        const bool ext = (p.external_canvas_srv != nullptr || p.ext_w > 0) && p.ext_w > 0 && p.ext_h > 0;
+        vm.tex_org_x = ext ? p.ext_org_x : 0;
+        vm.tex_org_y = ext ? p.ext_org_y : 0;
+        vm.tex_w     = ext ? p.ext_w : p.lvl0_w;
+        vm.tex_h     = ext ? p.ext_h : p.lvl0_h;
+        return vm;
+    }
+
+    // Client pixel coordinate (integer = pixel's top-left corner) -> composite-LOD canvas pixel.
+    void client_to_canvas(double wx, double wy, double& u, double& v) const noexcept {
+        const double vx = (wx - static_cast<double>(origin_x)) * dpi + bias_x + hc;
+        const double vy = (wy - static_cast<double>(origin_y)) * dpi + bias_y + hc;
+        u = (m[0] * vx + m[1] * vy + m[2] + post) * ms;
+        v = (m[3] * vx + m[4] * vy + m[5] + post) * ms;
+    }
+    // d(canvas)/d(client) per axis (constant: the map is affine).
+    double du_dx() const noexcept { return m[0] * ms * dpi; }
+    double du_dy() const noexcept { return m[1] * ms * dpi; }
+    double dv_dx() const noexcept { return m[3] * ms * dpi; }
+    double dv_dy() const noexcept { return m[4] * ms * dpi; }
+    // Largest composite-LOD texel step per client pixel (drives the trilinear mip count / apron).
+    double texels_per_px() const noexcept {
+        const double sx = std::hypot(du_dx(), dv_dx());
+        const double sy = std::hypot(du_dy(), dv_dy());
+        return (sx > sy) ? sx : sy;
+    }
+    bool in_canvas(double u, double v) const noexcept {
+        return u >= 0.0 && v >= 0.0 && u < static_cast<double>(canvas_w) && v < static_cast<double>(canvas_h);
+    }
+    // Canvas pixel -> normalized texture coordinate inside the (FrameWindow) texture.
+    void canvas_to_uv(double u, double v, double& s, double& t) const noexcept {
+        s = (tex_w > 0) ? (u - static_cast<double>(tex_org_x)) / static_cast<double>(tex_w) : 0.0;
+        t = (tex_h > 0) ? (v - static_cast<double>(tex_org_y)) / static_cast<double>(tex_h) : 0.0;
+    }
+};
+
 // Compute the exact `src_off`-space pixel AABB covered by the viewport clip rect
 // using the exact same affine mapping as `render_gpu_viewport_to_mirror` (plus a 2px
 // filter-tap safety margin so bilinear/trilinear/rotated edges never sample unverified tiles).
@@ -252,19 +335,15 @@ inline D3D11FlipRect compute_gpu_vp_canvas_aabb(const GpuViewportFrameParams& p)
         p.clip_x1 <= p.clip_x0 || p.clip_y1 <= p.clip_y0) {
         return D3D11FlipRect{};
     }
-    const double hc   = (p.half_px_center != 0) ? 0.5 : 0.0;
-    const double post = (p.half_px_center != 0) ? 0.0 : 0.5;
-    const double ms   = p.mip_scale;
+    const ViewMap vm = ViewMap::from(p);
     const double xs[2] = { static_cast<double>(p.clip_x0), static_cast<double>(p.clip_x1) };
     const double ys[2] = { static_cast<double>(p.clip_y0), static_cast<double>(p.clip_y1) };
     double min_u =  1e30, min_v =  1e30;
     double max_u = -1e30, max_v = -1e30;
     for (int iy = 0; iy < 2; ++iy) {
-        const double vy = ys[iy] - static_cast<double>(p.origin_y) + hc;
         for (int ix = 0; ix < 2; ++ix) {
-            const double vx = xs[ix] - static_cast<double>(p.origin_x) + hc;
-            const double u = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + post) * ms;
-            const double v = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + post) * ms;
+            double u = 0.0, v = 0.0;
+            vm.client_to_canvas(xs[ix], ys[iy], u, v);
             if (u < min_u) min_u = u;
             if (u > max_u) max_u = u;
             if (v < min_v) min_v = v;
@@ -1059,7 +1138,7 @@ public:
     ) noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
         if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || scope_rc.empty()) return false;
-        if (!p.active || (!p.all_surround && !p.external_canvas_srv)) return false;
+        if (!p.active || (!p.all_surround && !p.blank_white && !p.external_canvas_srv)) return false;
         RECT cli_rc{};
         if (!GetClientRect(hwnd, &cli_rc) || cli_rc.right <= 0 || cli_rc.bottom <= 0 ||
             scope_rc.x0 < 0 || scope_rc.y0 < 0 ||
@@ -1983,6 +2062,53 @@ public:
                             near_bgr(p_red, 255, 0, 0) &&
                             near_bgr(p_grn, 0, 255, 0) &&
                             near_bgr(p_blu, 0, 0, 255);
+
+                    // Engine 82 PR 1B: the unified ViewMap on the GPU (vp_ps_) -- FrameWindow origin,
+                    // blank-white view and HiDPI must land the same canvas pixels on the same texels.
+                    auto render_probe = [&](const GpuViewportFrameParams& q, const int (*pts)[2], uint32_t* out, int n) -> bool {
+                        tmp.render_gpu_viewport_to_mirror(q, q.external_canvas_srv, inner);
+                        ctx->CopyResource(rb_tex, rt_tex);
+                        D3D11_MAPPED_SUBRESOURCE qm{};
+                        if (FAILED(ctx->Map(rb_tex, 0, D3D11_MAP_READ, 0, &qm)) || !qm.pData) return false;
+                        for (int i = 0; i < n; ++i) {
+                            out[i] = *reinterpret_cast<const uint32_t*>(
+                                reinterpret_cast<const uint8_t*>(qm.pData) + static_cast<size_t>(pts[i][1]) * qm.RowPitch + pts[i][0] * 4);
+                        }
+                        ctx->Unmap(rb_tex, 0);
+                        return true;
+                    };
+                    if (px_ok) {
+                        // (a) 16x16 FrameWindow at canvas origin (16,16) of a 32x32 canvas, view origin 0.
+                        GpuViewportFrameParams qa = p;
+                        qa.origin_x = 0; qa.origin_y = 0;
+                        qa.lvl0_w = 32; qa.lvl0_h = 32;
+                        qa.external_canvas_srv = src_srv;
+                        qa.ext_w = 16; qa.ext_h = 16; qa.ext_org_x = 16; qa.ext_org_y = 16;
+                        const int pa[3][2] = { { 18, 26 }, { 26, 26 }, { 40, 40 } };
+                        uint32_t va[3]{};
+                        px_ok = render_probe(qa, pa, va, 3) &&
+                                near_bgr(va[0], 255, 0, 0) && near_bgr(va[1], 0, 255, 0) && near_bgr(va[2], 40, 50, 60);
+                    }
+                    if (px_ok) {
+                        // (b) blank-white (+0x1330): canvas area white, surround untouched, no texture needed.
+                        GpuViewportFrameParams qb = p;
+                        qb.blank_white = true;
+                        qb.external_canvas_srv = nullptr;
+                        const int pb_[3][2] = { { 18, 26 }, { 26, 18 }, { 4, 4 } };
+                        uint32_t vb[3]{};
+                        px_ok = render_probe(qb, pb_, vb, 3) &&
+                                near_bgr(vb[0], 255, 255, 255) && near_bgr(vb[1], 255, 255, 255) && near_bgr(vb[2], 40, 50, 60);
+                    }
+                    if (px_ok) {
+                        // (c) HiDPI 2.0: view = (client - origin) * 2 + hc, so the 16 px canvas covers client [16, 24).
+                        GpuViewportFrameParams qc = p;
+                        qc.dpi_scale = 2.0;
+                        qc.external_canvas_srv = src_srv;
+                        const int pc[3][2] = { { 17, 21 }, { 21, 21 }, { 26, 26 } };
+                        uint32_t vc[3]{};
+                        px_ok = render_probe(qc, pc, vc, 3) &&
+                                near_bgr(vc[0], 255, 0, 0) && near_bgr(vc[1], 0, 255, 0) && near_bgr(vc[2], 40, 50, 60);
+                    }
                 }
                 tmp.tex_mirror_rtv_ = nullptr;
             }
@@ -2120,7 +2246,10 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     if (u < 0.0 || u >= geom2.x || v < 0.0 || v >= geom2.y) {
         return float4(surround_rgb.rgb, 1.0);
     }
-    float2 uv = float2(u * geom.z, v * geom.w);
+    if (checker_b.w > 1.5) {
+        return float4(1.0, 1.0, 1.0, 1.0); // blank-white view (+0x1330)
+    }
+    float2 uv = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
     float4 tex = (surround_rgb.w > 0.5)
         ? g_canvas.SampleLevel(g_sam_pt, uv, 0.0)
         : g_canvas.Sample(g_sam_tri, uv);
@@ -2376,6 +2505,80 @@ float4 PSMain(PSIn i) : SV_Target {
         return true;
     }
 
+public:
+    // vp_ps_ constant buffer from the unified ViewMap. `vp_c*_win` = scissor center in window (client)
+    // pixels, `vp_c*` = the same center in render-target pixels. Pure: unit-tested for DPI / window
+    // origin parity against ViewMap::client_to_canvas.
+    static CanvasVpCBData build_vp_cb(
+        const GpuViewportFrameParams& p, double vp_cx_win, double vp_cy_win, double vp_cx, double vp_cy
+    ) noexcept {
+        const ViewMap vm = ViewMap::from(p);
+        double u_c = 0.0, v_c = 0.0;
+        vm.client_to_canvas(vp_cx_win, vp_cy_win, u_c, v_c);
+        CanvasVpCBData cb{};
+        cb.m_row0[0]       = static_cast<float>(vm.du_dx());
+        cb.m_row0[1]       = static_cast<float>(vm.du_dy());
+        cb.m_row0[2]       = static_cast<float>(u_c);
+        cb.m_row0[3]       = static_cast<float>(vm.tex_org_x);
+        cb.m_row1[0]       = static_cast<float>(vm.dv_dx());
+        cb.m_row1[1]       = static_cast<float>(vm.dv_dy());
+        cb.m_row1[2]       = static_cast<float>(v_c);
+        cb.m_row1[3]       = static_cast<float>(vm.tex_org_y);
+        cb.geom[0]         = static_cast<float>(vp_cx);
+        cb.geom[1]         = static_cast<float>(vp_cy);
+        cb.geom[2]         = (vm.tex_w > 0) ? (1.0f / static_cast<float>(vm.tex_w)) : 0.0f;
+        cb.geom[3]         = (vm.tex_h > 0) ? (1.0f / static_cast<float>(vm.tex_h)) : 0.0f;
+        cb.geom2[0]        = static_cast<float>(vm.canvas_w);
+        cb.geom2[1]        = static_cast<float>(vm.canvas_h);
+        cb.geom2[2]        = static_cast<float>(p.checker_sz > 0 ? p.checker_sz : 8);
+        cb.geom2[3]        = p.all_surround ? 1.0f : 0.0f;
+        cb.surround_rgb[0] = static_cast<float>(p.surround_rgb[0]) * (1.0f / 255.0f);
+        cb.surround_rgb[1] = static_cast<float>(p.surround_rgb[1]) * (1.0f / 255.0f);
+        cb.surround_rgb[2] = static_cast<float>(p.surround_rgb[2]) * (1.0f / 255.0f);
+        // Nearest-neighbor pixel-crisp sampling when >= 2 client px per canvas px, smooth trilinear otherwise
+        cb.surround_rgb[3] = ((p.zoom_scale / vm.dpi) >= 2.0) ? 1.0f : 0.0f;
+        cb.checker_a[0]    = static_cast<float>(p.checker_a_rgb[0]) * (1.0f / 255.0f);
+        cb.checker_a[1]    = static_cast<float>(p.checker_a_rgb[1]) * (1.0f / 255.0f);
+        cb.checker_a[2]    = static_cast<float>(p.checker_a_rgb[2]) * (1.0f / 255.0f);
+        cb.checker_a[3]    = 1.0f;
+        cb.checker_b[0]    = static_cast<float>(p.checker_b_rgb[0]) * (1.0f / 255.0f);
+        cb.checker_b[1]    = static_cast<float>(p.checker_b_rgb[1]) * (1.0f / 255.0f);
+        cb.checker_b[2]    = static_cast<float>(p.checker_b_rgb[2]) * (1.0f / 255.0f);
+        cb.checker_b[3]    = p.blank_white ? 2.0f : 1.0f;
+        return cb;
+    }
+
+    // Live bytes of the presenter's D3D11 surfaces (mirror, flip swapchain, GDI staging, strips, GPU
+    // viewport cache slots), reported into Engine 82's VramLedger on every session arm (I-VRAM-ORDER).
+    static constexpr uint64_t estimate_vram_bytes(
+        int32_t swap_w, int32_t swap_h, uint32_t swap_buffers, bool has_mirror,
+        uint32_t staging_count, bool has_strips, int32_t strip_band, uint64_t canvas_slot_bytes
+    ) noexcept {
+        if (swap_w <= 0 || swap_h <= 0) return canvas_slot_bytes;
+        const uint64_t frame = static_cast<uint64_t>(swap_w) * static_cast<uint64_t>(swap_h) * 4ULL;
+        uint64_t total = frame * swap_buffers + (has_mirror ? frame : 0ULL) + frame * staging_count;
+        if (has_strips) {
+            const uint64_t band_h = static_cast<uint64_t>(std::min<int32_t>(swap_h, strip_band));
+            const uint64_t band_w = static_cast<uint64_t>(std::min<int32_t>(swap_w, strip_band));
+            total += static_cast<uint64_t>(swap_w) * band_h * 4ULL + band_w * static_cast<uint64_t>(swap_h) * 4ULL;
+        }
+        return total + canvas_slot_bytes;
+    }
+
+    uint64_t vram_bytes_estimate() const noexcept {
+        uint64_t slots = 0ULL;
+        for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+            if (canvas_slots_[i].tex && canvas_slots_[i].w > 0 && canvas_slots_[i].h > 0) {
+                slots += static_cast<uint64_t>(canvas_slots_[i].w) * static_cast<uint64_t>(canvas_slots_[i].h) * 4ULL;
+            }
+        }
+        uint32_t staging = 0u;
+        for (uint32_t i = 0; i < kStagingCount; ++i) staging += upload_tex_[i] ? 1u : 0u;
+        return estimate_vram_bytes(swap_w_, swap_h_, swap_chain_ ? 3u : 0u, tex_mirror_ != nullptr,
+                                   staging, strip_h_tex_ != nullptr || strip_v_tex_ != nullptr, kStripBandMax, slots);
+    }
+
+private:
     uint32_t render_gpu_viewport_to_mirror(
         const GpuViewportFrameParams& p,
         ID3D11ShaderResourceView*     canvas_srv,
@@ -2398,42 +2601,7 @@ float4 PSMain(PSIn i) : SV_Target {
         const double vp_cy_win = 0.5 * static_cast<double>(scissor_rc.y0 + scissor_rc.y1);
         const double vp_cx     = vp_cx_win - static_cast<double>(off_x);
         const double vp_cy     = vp_cy_win - static_cast<double>(off_y);
-        const double hc    = (p.half_px_center != 0) ? 0.5 : 0.0;
-        const double vx_c  = vp_cx_win - static_cast<double>(p.origin_x) + hc;
-        const double vy_c  = vp_cy_win - static_cast<double>(p.origin_y) + hc;
-        const double post  = (p.half_px_center != 0) ? 0.0 : 0.5;
-        const double ms    = p.mip_scale;
-        const double u_c   = (p.matrix6[0] * vx_c + p.matrix6[1] * vy_c + p.matrix6[2] + post) * ms;
-        const double v_c   = (p.matrix6[3] * vx_c + p.matrix6[4] * vy_c + p.matrix6[5] + post) * ms;
-
-        CanvasVpCBData cb{};
-        cb.m_row0[0]       = static_cast<float>(p.matrix6[0] * ms);
-        cb.m_row0[1]       = static_cast<float>(p.matrix6[1] * ms);
-        cb.m_row0[2]       = static_cast<float>(u_c);
-        cb.m_row1[0]       = static_cast<float>(p.matrix6[3] * ms);
-        cb.m_row1[1]       = static_cast<float>(p.matrix6[4] * ms);
-        cb.m_row1[2]       = static_cast<float>(v_c);
-        cb.geom[0]         = static_cast<float>(vp_cx);
-        cb.geom[1]         = static_cast<float>(vp_cy);
-        cb.geom[2]         = (p.lvl0_w > 0) ? (1.0f / static_cast<float>(p.lvl0_w)) : 0.0f;
-        cb.geom[3]         = (p.lvl0_h > 0) ? (1.0f / static_cast<float>(p.lvl0_h)) : 0.0f;
-        cb.geom2[0]        = static_cast<float>(p.lvl0_w);
-        cb.geom2[1]        = static_cast<float>(p.lvl0_h);
-        cb.geom2[2]        = static_cast<float>(p.checker_sz > 0 ? p.checker_sz : 8);
-        cb.geom2[3]        = p.all_surround ? 1.0f : 0.0f;
-        cb.surround_rgb[0] = static_cast<float>(p.surround_rgb[0]) * (1.0f / 255.0f);
-        cb.surround_rgb[1] = static_cast<float>(p.surround_rgb[1]) * (1.0f / 255.0f);
-        cb.surround_rgb[2] = static_cast<float>(p.surround_rgb[2]) * (1.0f / 255.0f);
-        // Nearest-neighbor pixel-crisp sampling when zoomed >= 200%, smooth hardware trilinear otherwise
-        cb.surround_rgb[3] = (p.zoom_scale >= 2.0) ? 1.0f : 0.0f;
-        cb.checker_a[0]    = static_cast<float>(p.checker_a_rgb[0]) * (1.0f / 255.0f);
-        cb.checker_a[1]    = static_cast<float>(p.checker_a_rgb[1]) * (1.0f / 255.0f);
-        cb.checker_a[2]    = static_cast<float>(p.checker_a_rgb[2]) * (1.0f / 255.0f);
-        cb.checker_a[3]    = 1.0f;
-        cb.checker_b[0]    = static_cast<float>(p.checker_b_rgb[0]) * (1.0f / 255.0f);
-        cb.checker_b[1]    = static_cast<float>(p.checker_b_rgb[1]) * (1.0f / 255.0f);
-        cb.checker_b[2]    = static_cast<float>(p.checker_b_rgb[2]) * (1.0f / 255.0f);
-        cb.checker_b[3]    = 1.0f;
+        const CanvasVpCBData cb = build_vp_cb(p, vp_cx_win, vp_cy_win, vp_cx, vp_cy);
 
         D3D11_MAPPED_SUBRESOURCE mb{};
         if (SUCCEEDED(ctx_->Map(vp_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mb)) && mb.pData) {

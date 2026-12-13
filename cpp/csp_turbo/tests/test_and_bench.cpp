@@ -18340,6 +18340,29 @@ static int run_composite_cache_drift_policy_tests() {
     return fails;
 }
 
+// Engine 82 PR 1B test helpers.
+// Adds Level-0 tile `idx` (row-major) to a surface's immutable OccPyramid (rebuilds it; tests only).
+static void e82_occ_set(gp::SurfaceDesc& sd, int32_t idx) {
+    const int32_t tx = sd.levels[0].tiles_x, ty = sd.levels[0].tiles_y;
+    if (tx <= 0 || ty <= 0 || idx < 0 || idx >= tx * ty) return;
+    const std::shared_ptr<const gp::OccPyramid> prev = sd.occ;
+    sd.occ = gp::OccPyramid::from_fn(tx, ty, [&](int32_t x, int32_t y) {
+        return (y * tx + x) == idx || (prev && prev->test(0u, x, y));
+    });
+}
+// FrameWindow capacity for headless engines (no LUT reserve) so the arenas keep their PR 1A sizes.
+static gp::EngineVramConfig e82_test_vram(int32_t cap = 2048) {
+    gp::EngineVramConfig c{};
+    c.caps   = gp::FrameWindowCaps{ cap, cap };
+    c.lut_mb = 0u;
+    return c;
+}
+// Budget whose arena headroom equals the legacy PR 1A budget (floored at 104 MB, which yields the same
+// slice counts the legacy 64 MB budget produced: 4 src / 2 memo / 2 mask).
+static uint64_t e82_legacy_budget(uint64_t legacy_mb, int32_t cap = 2048) {
+    return (std::max<uint64_t>(legacy_mb, 104u) << 20) + gp::frame_window_bytes(gp::FrameWindowCaps{ cap, cap });
+}
+
 static int run_gpu_playback_renderer_tests(bool run_bench) {
     std::printf("=== ENGINE 82: FULL GPU PLAYBACK RENDERER PARITY & 8K 500-LAYER TESTS ===\n");
     int fails = 0;
@@ -18570,7 +18593,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
     // 3. Headless D3D11 GPU DXBC Readback vs C++ ref_interpret_tile across ALL 30 supported blend modes + dual masks + offsets!
     {
         gp::GpuPlaybackEngine eng;
-        chk(eng.init(dev, ctx, 1ULL, 256ULL << 20), "GpuPlaybackEngine::init");
+        chk(eng.init(dev, ctx, 1ULL, e82_legacy_budget(256), e82_test_vram()), "GpuPlaybackEngine::init");
 
         MockTileDataSource msrc;
         std::mt19937 rng(0x5A17CAFEu);
@@ -18604,7 +18627,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             sd.levels[0].tiles_x = tx_n; sd.levels[0].tiles_y = ty_n;
             sd.levels[0].valid   = true;
             sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = sd.levels[0].w; sd.bbox_y1 = sd.levels[0].h;
-            for (int32_t i = 0; i < tx_n * ty_n; ++i) sd.occ_lvl0.set(i);
+            for (int32_t i = 0; i < tx_n * ty_n; ++i) e82_occ_set(sd, i);
 
             msrc.map[key].w = sd.levels[0].w; msrc.map[key].h = sd.levels[0].h;
             msrc.map[key].tx = tx_n; msrc.map[key].ty = ty_n;
@@ -18742,8 +18765,8 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             sc.layers.push_back(mv);
 
             gp::GpuPlaybackEngine eng_opt, eng_ref;
-            chk(eng_opt.init(dev, ctx, 2ULL, 128ULL << 20), "eng_opt init");
-            chk(eng_ref.init(dev, ctx, 3ULL, 128ULL << 20), "eng_ref init");
+            chk(eng_opt.init(dev, ctx, 2ULL, e82_legacy_budget(128), e82_test_vram()), "eng_opt init");
+            chk(eng_ref.init(dev, ctx, 3ULL, e82_legacy_budget(128), e82_test_vram()), "eng_ref init");
             gp::ViewWindow win{ gp::Lod{ 0u }, 512, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 1 } };
             gp::CompileOptions o_on{ true, true, true, false };
             gp::CompileOptions o_off{ false, false, false, false };
@@ -18824,7 +18847,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             }
 
             gp::GpuPlaybackEngine eng_deep;
-            chk(eng_deep.init(dev, ctx, 42ULL, 64ULL << 20), "eng_deep init");
+            chk(eng_deep.init(dev, ctx, 42ULL, e82_legacy_budget(64), e82_test_vram()), "eng_deep init");
             gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
             gp::CompileOptions o_off{ false, false, false, false };
             auto r_gpu = eng_deep.render(sc, surf_tbl, win, msrc, 500u, o_off, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
@@ -18895,7 +18918,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             sc.layers.push_back(ch);
 
             gp::GpuPlaybackEngine eng_pf;
-            chk(eng_pf.init(dev, ctx, 43ULL, 64ULL << 20), "eng_pf init");
+            chk(eng_pf.init(dev, ctx, 43ULL, e82_legacy_budget(64), e82_test_vram()), "eng_pf init");
             gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
             gp::CompileOptions o_off{ false, false, false, false };
             auto r_pf = eng_pf.render(sc, surf_tbl, win, msrc, 500u, o_off, false,
@@ -18982,7 +19005,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
 
             // 1-thread baseline engine
             gp::GpuPlaybackEngine eng_1t;
-            chk(eng_1t.init(dev, ctx, 44ULL, 64ULL << 20), "eng_1t init");
+            chk(eng_1t.init(dev, ctx, 44ULL, e82_legacy_budget(64), e82_test_vram()), "eng_1t init");
             auto r1 = eng_1t.render(sc, surf_tbl, win, msrc, 500u, opt, false,
                                     [](size_t n, auto&& fn){ for (size_t i = 0u; i < n; ++i) fn(i); });
             std::vector<uint32_t> px_1t; int32_t w1 = 0, h1 = 0;
@@ -18992,7 +19015,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             FastCanvasPool mt_pool;
             mt_pool.init(8u);
             gp::GpuPlaybackEngine eng_mt;
-            chk(eng_mt.init(dev, ctx, 45ULL, 64ULL << 20), "eng_mt init");
+            chk(eng_mt.init(dev, ctx, 45ULL, e82_legacy_budget(64), e82_test_vram()), "eng_mt init");
             auto r_mt = eng_mt.render(sc, surf_tbl, win, msrc, 500u, opt, false,
                                       [&](size_t n, auto&& fn){
                                           struct Box { decltype(&fn) p; } box{ &fn };
@@ -19034,7 +19057,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                 for (uint32_t i = 0; i < 65536u; ++i) px[i] = col ^ ((i & 63u) << 2);
                 for (int ty = sd.bbox_y0 / 256; ty < 4; ++ty) {
                     for (int tx = sd.bbox_x0 / 256; tx < 4; ++tx) {
-                        sd.occ_lvl0.set(ty * 4 + tx);
+                        e82_occ_set(sd, ty * 4 + tx);
                         psrc.map[sd.stable_key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = px;
                     }
                 }
@@ -19046,8 +19069,8 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             }
 
             gp::GpuPlaybackEngine eng_sync, eng_async;
-            chk(eng_sync.init(dev, ctx, 61ULL, 256ULL << 20), "eng_sync init");
-            chk(eng_async.init(dev, ctx, 62ULL, 256ULL << 20), "eng_async init");
+            chk(eng_sync.init(dev, ctx, 61ULL, e82_legacy_budget(256), e82_test_vram()), "eng_sync init");
+            chk(eng_async.init(dev, ctx, 62ULL, e82_legacy_budget(256), e82_test_vram()), "eng_async init");
             gp::ViewWindow pwin{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
             gp::CompileOptions popt{ true, true, true, false };
 
@@ -19149,7 +19172,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                 sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 1024; sd.bbox_y1 = 1024;
                 for (int ty = 0; ty < 4; ++ty) {
                     for (int tx = 0; tx < 4; ++tx) {
-                        sd.occ_lvl0.set(ty * 4 + tx);
+                        e82_occ_set(sd, ty * 4 + tx);
                         std::vector<uint32_t> tp(65536u);
                         const uint32_t c = ((seed_c + static_cast<uint32_t>(tx * 37 + ty * 71)) & 0x00FFFFFFu) | 0xA0000000u;
                         for (uint32_t i = 0; i < 65536u; ++i) tp[i] = c ^ ((i & 0xFFu) << 8);
@@ -19168,7 +19191,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             bsc.layers.push_back(bl0); bsc.layers.push_back(bl1); bsc.layers.push_back(bl2);
 
             gp::GpuPlaybackEngine eng_br, eng_ref;
-            chk(eng_br.init(dev, ctx, 1ULL, 128ULL << 20) && eng_ref.init(dev, ctx, 1ULL, 128ULL << 20),
+            chk(eng_br.init(dev, ctx, 1ULL, e82_legacy_budget(128), e82_test_vram()) && eng_ref.init(dev, ctx, 1ULL, e82_legacy_budget(128), e82_test_vram()),
                 "E82 Phase 3 brush engine init");
             const gp::ViewWindow bwin{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
             const gp::CompileOptions bopt{ true, true, true, false };
@@ -19382,7 +19405,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                 osd.levels[0].w = 2048; osd.levels[0].h = 2048; osd.levels[0].tiles_x = 8; osd.levels[0].tiles_y = 8; osd.levels[0].valid = true;
                 osd.levels[1].w = 1024; osd.levels[1].h = 1024; osd.levels[1].tiles_x = 4; osd.levels[1].tiles_y = 4; osd.levels[1].valid = true;
                 // Place a bright opaque ring centered at Level-0 (1280, 1280) -> LOD=1 (640, 640) in tile (2, 2)
-                for (int ly = 4; ly <= 5; ++ly) for (int lx = 4; lx <= 5; ++lx) osd.occ_lvl0.set(ly * 8 + lx);
+                for (int ly = 4; ly <= 5; ++ly) for (int lx = 4; lx <= 5; ++lx) e82_occ_set(osd, ly * 8 + lx);
                 osd.bbox_x0 = 1024; osd.bbox_y0 = 1024; osd.bbox_x1 = 1536; osd.bbox_y1 = 1536;
                 std::vector<uint32_t> orb_tile(65536u, 0u);
                 for (int y = 0; y < 256; ++y) {
@@ -19439,7 +19462,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                     for (uint32_t i = 0; i < 65536u; ++i) px[i] = col ^ ((i & 31u) << 1);
                     for (int ty = 0; ty < 4; ++ty) {
                         for (int tx = 0; tx < 4; ++tx) {
-                            sd.occ_lvl0.set(ty * 4 + tx);
+                            e82_occ_set(sd, ty * 4 + tx);
                             ma_src.map[sd.stable_key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = px;
                         }
                     }
@@ -19450,8 +19473,8 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                     masc.layers.push_back(nl);
                 }
                 gp::GpuPlaybackEngine eng_small, eng_big;
-                chk(eng_small.init(dev, ctx, 41ULL, 64ULL << 20), "eng_small 64MB init");
-                chk(eng_big.init(dev, ctx, 42ULL, 512ULL << 20), "eng_big 512MB init");
+                chk(eng_small.init(dev, ctx, 41ULL, e82_legacy_budget(64), e82_test_vram()), "eng_small 64MB init");
+                chk(eng_big.init(dev, ctx, 42ULL, e82_legacy_budget(512), e82_test_vram()), "eng_big 512MB init");
                 gp::ViewWindow mwin{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
                 gp::CompileOptions mopt{ true, true, true, false };
                 auto rs = eng_small.render(masc, ma_tbl, mwin, ma_src, 2000u, mopt, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
@@ -19466,7 +19489,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
 
             // Tight 64 MB VRAM budget LRU eviction stress
             gp::GpuPlaybackEngine eng_tight;
-            chk(eng_tight.init(dev, ctx, 4ULL, 64ULL << 20), "eng_tight 64MB init");
+            chk(eng_tight.init(dev, ctx, 4ULL, e82_legacy_budget(64), e82_test_vram()), "eng_tight 64MB init");
             gp::SurfaceTable big_tbl;
             MockTileDataSource big_src;
             std::vector<uint32_t> non_uni(65536u);
@@ -19476,7 +19499,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                 sd.stable_key = 5000ULL + static_cast<uint64_t>(l);
                 sd.num_levels = 1u;
                 sd.levels[0].w = 256; sd.levels[0].h = 256; sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
-                sd.bbox_x1 = 256; sd.bbox_y1 = 256; sd.occ_lvl0.set(0);
+                sd.bbox_x1 = 256; sd.bbox_y1 = 256; e82_occ_set(sd, 0);
                 non_uni[0] = 0xFF000000u | static_cast<uint32_t>(l);
                 big_src.map[sd.stable_key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })] = non_uni;
                 gp::SurfaceId sid = big_tbl.upsert(sd);
@@ -19502,7 +19525,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
     if (using_hw && run_bench) {
         std::printf("  [BENCH] Headless 8K (7680x4320), 500-layer, 240-frame (10s @ 24fps) GPU Playback:\n");
         gp::GpuPlaybackEngine eng8k;
-        chk(eng8k.init(dev, ctx, 9ULL, 1024ULL << 20), "eng8k init (1024 MB cap)");
+        chk(eng8k.init(dev, ctx, 9ULL, e82_legacy_budget(1024, 8192), e82_test_vram(8192)), "eng8k init (1024 MB cap)");
 
         gp::SurfaceTable tbl;
         MockTileDataSource src8k;
@@ -19546,7 +19569,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             auto pat = make_tile_pattern(static_cast<uint32_t>(sd.stable_key), amode);
             if (full_dense) {
                 sd.bbox_x1 = 7680; sd.bbox_y1 = 4320;
-                for (int i = 0; i < 30 * 17; ++i) sd.occ_lvl0.set(i);
+                for (int i = 0; i < 30 * 17; ++i) e82_occ_set(sd, i);
                 for (int32_t ty = 0; ty < ty_n; ++ty) {
                     for (int32_t tx = 0; tx < tx_n; ++tx) {
                         entry.color_tiles[MockTileDataSource::tkey(gp::Lod{ lod }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = pat;
@@ -19564,7 +19587,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                         entry.color_tiles[MockTileDataSource::tkey(gp::Lod{ lod }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = pat;
                         for (int oy = ty * s; oy < std::min(17, (ty + 1) * s); ++oy) {
                             for (int ox = tx * s; ox < std::min(30, (tx + 1) * s); ++ox) {
-                                sd.occ_lvl0.set(oy * 30 + ox);
+                                e82_occ_set(sd, oy * 30 + ox);
                             }
                         }
                     }
@@ -19888,7 +19911,7 @@ static int run_resource_optimization_tests() {
                     sd.levels[0].tiles_x = 8; sd.levels[0].tiles_y = 8;
                     sd.levels[0].format_sig = 0x101u;
                     sd.levels[0].valid = true;
-                    for (int i = 0; i < 64; ++i) sd.occ_lvl0.set(i);
+                    for (int i = 0; i < 64; ++i) e82_occ_set(sd, i);
                     sd.bbox_x1 = 2048; sd.bbox_y1 = 2048;
                     gp::SurfaceId sid = st.upsert(sd);
                     gp::LayerState ls{};
@@ -20436,6 +20459,704 @@ static int run_light_table_cache_and_undo_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 PR 1B: VramLedger + fixed-capacity FrameWindow + OccPyramid + unified ViewMap
+// Owner tests: T1 (PR 1B policy), T3, T4, T5, T-A11, T-A13, T-A14.
+// ============================================================================
+static int run_e82_pr1b_tests() {
+    std::printf("=== ENGINE 82 PR 1B: VRAM LEDGER + FRAMEWINDOW + OCCPYRAMID + VIEWMAP ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] E82-1B: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // T1 (PR 1B policy): LargeCanvas / HiDpiView / BlankWhiteView native by default; each kill-switch
+    // bit forces Stock with its legacy IneligibleBit; plan_layer is unchanged vs pr1a.
+    // ------------------------------------------------------------------------
+    {
+        constexpr gp::FeaturePolicy p1b = gp::FeaturePolicy::pr1b_default();
+        constexpr gp::FeaturePolicy p1a = gp::FeaturePolicy::pr1a_default();
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto fid = static_cast<gp::FeatureId>(i);
+            const bool native = fid == gp::FeatureId::RasterRgb || fid == gp::FeatureId::Paper ||
+                                fid == gp::FeatureId::Folder || fid == gp::FeatureId::AffineKeyframe ||
+                                fid == gp::FeatureId::LargeCanvas || fid == gp::FeatureId::HiDpiView ||
+                                fid == gp::FeatureId::BlankWhiteView;
+            chk(p1b.effective(fid) == (native ? gp::Rung::Native : gp::Rung::Stock), "T1 pr1b_default rung table");
+        }
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p1b.policy_hash(), "T1 current_default == pr1b_default");
+        chk(p1b.policy_hash() != p1a.policy_hash(), "T1 pr1b policy hash differs from pr1a (keys re-lower)");
+        // Large canvas
+        chk(gp::plan_canvas(16384, 16384, p1b).accepted() &&
+            gp::plan_canvas(16384, 16384, p1b).feature == gp::FeatureId::LargeCanvas, "T1 LargeCanvas 16384^2 accepted (pr1b)");
+        chk(gp::plan_canvas(16384, 100, p1a).inelig == gp::kIneligTooLarge, "T1 LargeCanvas still Stock under pr1a");
+        chk(gp::plan_canvas(70000, 100, p1b).inelig == gp::kIneligTooLarge, "T1 > 65535 px always refused");
+        chk(gp::plan_canvas(8192, 8192, p1b).accepted() && gp::plan_canvas(8192, 8192, p1b).feature == gp::FeatureId::None,
+            "T1 <= 8192 needs no LargeCanvas feature");
+        // HiDPI
+        chk(gp::plan_view(1.25, false, false, p1b).accepted() && gp::plan_view(2.0, false, false, p1b).accepted(), "T1 HiDpiView accepted");
+        chk(gp::plan_view(1.25, false, false, p1a).inelig == gp::kIneligDpiNotOne, "T1 HiDpiView Stock under pr1a");
+        chk(gp::plan_view(5.0, false, false, p1b).inelig == gp::kIneligDpiNotOne, "T1 dpi 5.0 refused");
+        chk(gp::plan_view(std::nan(""), false, false, p1b).inelig == gp::kIneligDpiNotOne, "T1 NaN dpi refused");
+        chk(gp::plan_view(1.00001, false, false, p1a).accepted(), "T1 dpi within 1e-4 counts as 1.0");
+        // Blank-white
+        chk(gp::plan_view(1.0, true, false, p1b).accepted() && gp::plan_view(1.0, true, false, p1b).feature == gp::FeatureId::BlankWhiteView,
+            "T1 BlankWhiteView accepted");
+        chk(gp::plan_view(1.0, true, true, p1b).inelig == gp::kIneligColorProof, "T1 blank-white + color proof stays Stock");
+        chk(gp::plan_view(1.0, true, false, p1a).inelig == gp::kIneligColorProof, "T1 BlankWhiteView Stock under pr1a");
+        // Kill switches (cleared bit -> Stock, legacy IneligibleBit)
+        const uint32_t k_large = ~(1u << static_cast<uint32_t>(gp::FeatureId::LargeCanvas));
+        const uint32_t k_dpi   = ~(1u << static_cast<uint32_t>(gp::FeatureId::HiDpiView));
+        const uint32_t k_blank = ~(1u << static_cast<uint32_t>(gp::FeatureId::BlankWhiteView));
+        chk(gp::plan_canvas(9000, 9000, gp::FeaturePolicy::pr1b_default(k_large)).inelig == gp::kIneligTooLarge, "T1 LargeCanvas kill-switch");
+        chk(gp::plan_view(1.5, false, false, gp::FeaturePolicy::pr1b_default(k_dpi)).inelig == gp::kIneligDpiNotOne, "T1 HiDpiView kill-switch");
+        chk(gp::plan_view(1.0, true, false, gp::FeaturePolicy::pr1b_default(k_blank)).inelig == gp::kIneligColorProof, "T1 BlankWhiteView kill-switch");
+        chk(gp::FeaturePolicy::pr1b_default(k_large).policy_hash() != p1b.policy_hash(), "T1 kill-switch changes policy hash");
+        // plan_layer unchanged by PR 1B (canvas/view features are not per-layer)
+        std::mt19937 rng(0xB1B1u);
+        uint32_t diffs = 0u;
+        for (int it = 0; it < 200000; ++it) {
+            gp::LayerFacts f{};
+            const uint32_t r = rng();
+            f.stage = static_cast<gp::PlanStage>(r & 3u);
+            f.is_folder = (r >> 2) & 1u; f.is_paper = (r >> 3) & 1u; f.has_layer_fx_5de = ((r >> 4) & 7u) == 0u;
+            f.has_prop_640 = ((r >> 7) & 7u) == 0u; f.is_3d = ((r >> 10) & 15u) == 0u; f.is_vector = ((r >> 14) & 15u) == 0u;
+            f.is_correction = ((r >> 18) & 7u) == 0u; f.is_nonvisual = ((r >> 21) & 15u) == 0u; f.has_keyframes = (r >> 25) & 1u;
+            f.kf_affine_ok = (r >> 26) & 1u; f.blend_supported = ((r >> 27) & 7u) != 0u; f.blend_mode = static_cast<uint8_t>(rng() & 63u);
+            f.mask_format_bad = (rng() & 7u) == 0u; f.leaf_fx_unsupported = (rng() & 7u) == 0u; f.has_color_mipmap = (rng() & 3u) != 0u;
+            f.color_format_bad = (rng() & 7u) == 0u; f.color_registered = (rng() & 3u) != 0u; f.has_world_xform = rng() & 1u;
+            f.has_mask_surface = rng() & 1u;
+            const gp::LayerPlan a = gp::plan_layer(f, p1a);
+            const gp::LayerPlan b = gp::plan_layer(f, p1b);
+            if (a.action != b.action || a.inelig != b.inelig || a.blend_mask != b.blend_mask) ++diffs;
+        }
+        chk(diffs == 0u, "T1 plan_layer(pr1b) == plan_layer(pr1a) over 200k random facts");
+    }
+
+    // ------------------------------------------------------------------------
+    // T-A11: immutable surface-owned OccPyramid (LOD 0..7) across SurfaceTable copies / cache hits.
+    // ------------------------------------------------------------------------
+    {
+        static_assert(gp::kMaxLod == 7u, "PR 1B kMaxLod");
+        std::mt19937 rng(0x0CC0u);
+        const int32_t TX = 64, TY = 41;
+        std::vector<uint8_t> bits(static_cast<size_t>(TX * TY));
+        for (auto& b : bits) b = (rng() % 7u) == 0u ? 1u : 0u;
+        auto occ = gp::OccPyramid::from_fn(TX, TY, [&](int32_t x, int32_t y) { return bits[static_cast<size_t>(y * TX + x)] != 0u; });
+        uint32_t bad = 0u;
+        for (uint8_t lod = 0u; lod <= gp::kMaxLod; ++lod) {
+            const int32_t span = 1 << lod;
+            const int32_t lw = (TX + span - 1) >> lod, lh = (TY + span - 1) >> lod;
+            if (occ->tiles_x(lod) != lw || occ->tiles_y(lod) != lh) ++bad;
+            for (int32_t ty = -1; ty <= lh; ++ty) {
+                for (int32_t tx = -1; tx <= lw; ++tx) {
+                    bool ref = false; // legacy tile_occupied_at_lod loop over Level 0
+                    for (int32_t y = std::max<int32_t>(0, ty << lod); y < std::min<int32_t>(TY, (ty << lod) + span) && ty >= 0; ++y)
+                        for (int32_t x = std::max<int32_t>(0, tx << lod); x < std::min<int32_t>(TX, (tx << lod) + span) && tx >= 0; ++x)
+                            ref = ref || bits[static_cast<size_t>(y * TX + x)] != 0u;
+                    if (occ->test(lod, tx, ty) != ref) ++bad;
+                }
+            }
+        }
+        chk(bad == 0u, "T-A11 OccPyramid == legacy L0 block scan at every LOD 0..7 (incl. out-of-range)");
+        chk(occ->any() && occ->count(0u) == static_cast<uint32_t>(std::count(bits.begin(), bits.end(), uint8_t{ 1 })), "T-A11 OccPyramid count/any");
+        chk(!gp::OccPyramid::from_fn(4, 4, [](int32_t, int32_t) { return false; })->any(), "T-A11 empty pyramid");
+
+        // Surface-owned across copies: the source SurfaceDesc dies, every copy keeps the same pyramid.
+        gp::SurfaceTable tbl_a, tbl_b;
+        std::unordered_map<uint64_t, gp::SurfaceDesc> cache;
+        const gp::OccPyramid* raw = nullptr;
+        {
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xABCDULL;
+            sd.num_levels = 1u;
+            sd.levels[0].tiles_x = TX; sd.levels[0].tiles_y = TY; sd.levels[0].valid = true;
+            sd.occ = occ;
+            raw = sd.occ.get();
+            cache[sd.stable_key] = sd;     // surface_cache_
+            tbl_a.upsert(sd);               // surf_scratch_
+            tbl_b.upsert(cache[sd.stable_key]); // pre_surfaces_ from a cache hit
+        }
+        occ.reset();
+        const gp::SurfaceDesc* da = tbl_a.get(tbl_a.find(0xABCDULL));
+        const gp::SurfaceDesc* db = tbl_b.get(tbl_b.find(0xABCDULL));
+        bool same = da && db && da->occ.get() == raw && db->occ.get() == raw && cache[0xABCDULL].occ.get() == raw;
+        uint32_t qbad = 0u;
+        for (uint8_t lod = 0u; lod <= gp::kMaxLod && same; ++lod)
+            for (int32_t ty = 0; ty < (TY + (1 << lod) - 1) >> lod; ++ty)
+                for (int32_t tx = 0; tx < (TX + (1 << lod) - 1) >> lod; ++tx)
+                    if (da->tile_occupied_at_lod(lod, tx, ty) != db->tile_occupied_at_lod(lod, tx, ty)) ++qbad;
+        chk(same && qbad == 0u && da->occ.use_count() == 3, "T-A11 copies share one immutable pyramid (no dangling, use_count 3)");
+        tbl_a.clear();
+        chk(db->occ.use_count() == 2 && db->tile_occupied_at_lod(gp::kMaxLod, 0, 0), "T-A11 clearing one table leaves the others valid");
+        // def_fill surfaces need no pyramid; a surface with no pyramid is empty.
+        gp::SurfaceDesc sfill{}; sfill.def_fill = 255u;
+        gp::SurfaceDesc snone{}; snone.levels[0].tiles_x = 4; snone.levels[0].tiles_y = 4;
+        chk(sfill.tile_occupied_at_lod(5u, 3, 3) && !snone.tile_occupied_at_lod(0u, 0, 0), "T-A11 def_fill / null pyramid semantics");
+        // > 8K canvas: 64x64 L0 tiles (old TileBitset stopped at 1024 tiles)
+        auto big = gp::OccPyramid::from_fn(64, 64, [](int32_t x, int32_t y) { return x == 63 && y == 63; });
+        chk(big->test(0u, 63, 63) && big->test(6u, 0, 0) && !big->test(6u, 1, 0) && big->test(7u, 0, 0), "T-A11 16K canvas corner tile visible at all LODs");
+    }
+
+    // ------------------------------------------------------------------------
+    // P1-15 composite LOD cap + downsample source level (pure)
+    // ------------------------------------------------------------------------
+    {
+        chk(gp::cap_composite_lod(7u, 4u) == 5u && gp::cap_composite_lod(3u, 4u) == 3u &&
+            gp::cap_composite_lod(7u, 7u) == 7u && gp::cap_composite_lod(6u, 0u) == 1u, "T4 composite LOD capped to CSP mip + 1");
+        chk(gp::pick_downsample_source(5u, 5u, true) == 4u && gp::downsample_tile_count(5u, 4u) == 4u, "T4 capped LOD downsamples 4 native tiles");
+        chk(gp::pick_downsample_source(5u, 5u, false) == 0u && gp::downsample_tile_count(5u, 0u) == 1024u, "T4 dirty mip falls back to Level 0");
+        chk(gp::pick_downsample_source(1u, 8u, true) == 0u && gp::downsample_tile_count(1u, 0u) == 4u, "T4 LOD 1 always from Level 0 (4 tiles)");
+        chk(gp::pick_downsample_source(6u, 3u, true) == 0u, "T4 no native level below -> Level 0");
+        uint32_t worst = 0u;
+        for (uint8_t mip = 0u; mip < gp::kMaxLod; ++mip) {
+            const uint8_t lk = gp::cap_composite_lod(gp::kMaxLod, mip);
+            const uint8_t src = gp::pick_downsample_source(lk, static_cast<uint8_t>(mip + 1u), true);
+            worst = std::max<uint32_t>(worst, gp::downsample_tile_count(lk, src));
+        }
+        chk(worst <= 4u, "T4 with clean CSP mips every capped CPU downsample reads <= 4 tiles (no 16,384-tile cliff)");
+    }
+
+    // ------------------------------------------------------------------------
+    // FrameWindow placement / apron (pure, I-WINDOW)
+    // ------------------------------------------------------------------------
+    {
+        gp::ViewWindow need{ gp::Lod{ 0u }, 16384, 16384, gp::TileXY{ 21, 30 }, gp::TileXY{ 25, 34 } };
+        gp::FrameWindow fw0{}, fw1{}, fw2{};
+        bool moved = false;
+        chk(gp::place_frame_window(need, 8, 8, fw0, fw1, moved) && moved && fw1.t0 == gp::TileXY{ 20, 28 }, "T-A13 origin snaps down to 4 tiles");
+        need.t0 = gp::TileXY{ 22, 31 }; need.t1 = gp::TileXY{ 27, 35 };
+        chk(gp::place_frame_window(need, 8, 8, fw1, fw2, moved) && !moved && fw2 == fw1, "T-A13 pan inside the window keeps the origin");
+        need.t0 = gp::TileXY{ 26, 30 }; need.t1 = gp::TileXY{ 30, 34 };
+        chk(gp::place_frame_window(need, 8, 8, fw1, fw2, moved) && moved && fw2.t0 == gp::TileXY{ 24, 28 }, "T-A13 crossing a snap boundary moves the origin");
+        need.t0 = gp::TileXY{ 23, 30 }; need.t1 = gp::TileXY{ 30, 31 }; // 7 wide: snapped origin 20 misses 30 -> exact fallback
+        chk(gp::place_frame_window(need, 8, 8, gp::FrameWindow{}, fw2, moved) && fw2.covers(need), "T-A13 unsnapped fallback when snap slack is short");
+        need.t0 = gp::TileXY{ 0, 0 }; need.t1 = gp::TileXY{ 9, 1 };
+        chk(!gp::place_frame_window(need, 8, 8, gp::FrameWindow{}, fw2, moved), "T-A13 need wider than the allocation is refused");
+        gp::ViewWindow other_lod{ gp::Lod{ 1u }, 8192, 8192, gp::TileXY{ 21, 30 }, gp::TileXY{ 22, 31 } };
+        chk(gp::place_frame_window(other_lod, 8, 8, fw1, fw2, moved) && moved, "T-A13 LOD change re-places the window");
+        // apron + mips
+        chk(gp::window_apron_px(1u) == 4 && gp::window_apron_px(2u) == 4 && gp::window_apron_px(3u) == 8 && gp::window_apron_px(5u) == 32,
+            "T-A13 apron = max(4, 1 << mips_used)");
+        chk(gp::mips_used_for_scale(0.5) == 1u && gp::mips_used_for_scale(1.0) == 1u && gp::mips_used_for_scale(2.0) == 2u &&
+            gp::mips_used_for_scale(3.0) == 3u && gp::mips_used_for_scale(1e9) == 8u, "T-A13 mips used by trilinear");
+        const gp::ViewWindow aw = gp::tiles_for_visible_rect(1040, 520, 1500, 700, gp::Lod{ 0u }, 4096, 4096, 8);
+        chk(aw.t0 == gp::TileXY{ 4, 2 } && aw.t1 == gp::TileXY{ 6, 3 }, "T-A13 apron inside the tile adds nothing");
+        const gp::ViewWindow aw2 = gp::tiles_for_visible_rect(1026, 514, 1500, 700, gp::Lod{ 0u }, 4096, 4096, 8);
+        chk(aw2.t0 == gp::TileXY{ 3, 1 }, "T-A13 apron crossing a tile edge pulls in the neighbour tile");
+        const gp::ViewWindow aw3 = gp::tiles_for_visible_rect(0, 0, 4000, 4100, gp::Lod{ 0u }, 3000, 3000, 32);
+        chk(aw3.t0 == gp::TileXY{ 0, 0 } && aw3.t1 == gp::TileXY{ 12, 12 }, "T-A13 apron clamped to canvas bounds");
+        // capacity from the monitor
+        const gp::FrameWindowCaps c1080 = gp::frame_window_caps_for_view(1920, 1080);
+        const gp::FrameWindowCaps c4k   = gp::frame_window_caps_for_view(3840, 2160);
+        const gp::FrameWindowCaps c8k   = gp::frame_window_caps_for_view(7680, 4320);
+        chk(c1080.cap_w == 6144 && c1080.cap_h == 4096 && c4k.cap_w == 8192 && c4k.cap_h == 6144 &&
+            c8k.cap_w == gp::kMaxWindowDim && c8k.cap_h == gp::kMaxWindowDim, "T-A13 capacity = snap(2*view + apron) + slack, clamped 8192");
+        chk(gp::frame_window_bytes(gp::FrameWindowCaps{ 1024, 1024 }) == gp::tex2d_bytes(1024u, 1024u, 0u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM),
+            "T-A13 frame reservation = RGBA8 full mip chain");
+    }
+
+    // ------------------------------------------------------------------------
+    // T5 / T-A14 (pure): fixed reservation order, budget floor, fence-tracked pending frees
+    // ------------------------------------------------------------------------
+    {
+        const uint64_t fr = 100ULL << 20, lut = 32ULL << 20;
+        const gp::VramPlan ok = gp::plan_vram_reservations(fr + lut + gp::kMinArenaBytes, 0ULL, fr, lut);
+        chk(ok.ok() && ok.arena_headroom == gp::kMinArenaBytes, "T5 budget exactly at the floor arms with minimum arenas");
+        const gp::VramPlan no = gp::plan_vram_reservations(fr + lut + gp::kMinArenaBytes - 1ULL, 0ULL, fr, lut);
+        chk(!no.ok() && no.status == gp::VramPlanStatus::BudgetTooSmall && no.arena_headroom == 0ULL, "T5 one byte under the floor -> BudgetTooSmall");
+        const gp::VramPlan ext = gp::plan_vram_reservations(1024ULL << 20, 50ULL << 20, fr, lut);
+        chk(ext.ok() && ext.arena_headroom == (1024ULL << 20) - (50ULL << 20) - fr - lut, "T5 order: external -> frame -> lut -> arenas");
+
+        gp::VramLedger led;
+        led.charge(gp::VramCat::Arena, 1000u);
+        led.charge(gp::VramCat::Frame, 300u);
+        led.release_deferred(gp::VramCat::Arena, 600u);
+        chk(led.live(gp::VramCat::Arena) == 400u && led.pending_bytes() == 600u && led.residue() == 1300u, "T-A14 released bytes stay charged (pending)");
+        const uint64_t s1 = led.fence_pending();
+        led.release_deferred(gp::VramCat::Frame, 300u);
+        const uint64_t s2 = led.fence_pending();
+        chk(s2 == s1 + 1u && led.retire_through(s1 - 1u) == 0u && led.pending_bytes() == 900u, "T-A14 nothing retires before its fence");
+        chk(led.retire_through(s1) == 600u && led.pending_bytes() == 300u, "T-A14 fences retire in issue order");
+        chk(led.retire_through(s2) == 300u && led.residue() == 400u, "T-A14 residue tracks live + pending");
+        led.release_deferred(gp::VramCat::Arena, 400u);
+        led.drain(0u);
+        chk(led.residue() == 0u && led.pending_bytes() == 0u, "T-A14 drain returns residue to 0");
+        led.set_external(gp::VramCat::Presenter, 1234u);
+        chk(led.total() == 1234u && led.residue() == 0u, "T-A14 presenter bytes counted in total, never in residue");
+
+        const uint64_t pb = D3D11FlipPresenter::estimate_vram_bytes(1920, 1080, 3u, true, 3u, true, 256, 4096u);
+        const uint64_t fb = 1920ULL * 1080ULL * 4ULL;
+        chk(pb == fb * 3u + fb + fb * 3u + (1920ULL * 256ULL * 4ULL + 256ULL * 1080ULL * 4ULL) + 4096u, "T5 presenter mirror+swapchain+staging+strips accounting");
+        chk(D3D11FlipPresenter::estimate_vram_bytes(0, 0, 3u, true, 3u, true, 256, 77u) == 77u, "T5 presenter without swapchain reports only cache slots");
+    }
+
+    // ------------------------------------------------------------------------
+    // T3: unified ViewMap parity (DPI 1.0/1.25/1.5/2.0, rotation/flip, window origin, blank-white)
+    // ------------------------------------------------------------------------
+    {
+        // Legacy (pre-PR-1B) math, copied verbatim, for the 1.0-DPI bit-exactness check.
+        auto legacy_map = [](const GpuViewportFrameParams& p, double wx, double wy, double& u, double& v) {
+            const double hc   = (p.half_px_center != 0) ? 0.5 : 0.0;
+            const double post = (p.half_px_center != 0) ? 0.0 : 0.5;
+            const double vx = wx - static_cast<double>(p.origin_x) + hc;
+            const double vy = wy - static_cast<double>(p.origin_y) + hc;
+            u = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + post) * p.mip_scale;
+            v = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + post) * p.mip_scale;
+        };
+        const double dpis[4] = { 1.0, 1.25, 1.5, 2.0 };
+        const double angs[4] = { 0.0, 0.5235987755982988, 1.5707963267948966, 2.5 };
+        uint32_t legacy_diff = 0u, cb_diff = 0u, uv_diff = 0u, aabb_bad = 0u, cases = 0u;
+        for (int flip = 0; flip < 2; ++flip) {
+            for (double ang : angs) {
+                for (double dpi : dpis) {
+                    for (int hpc = 0; hpc < 2; ++hpc) {
+                        GpuViewportFrameParams p{};
+                        p.active = true;
+                        p.clip_x0 = 130; p.clip_y0 = 77; p.clip_x1 = 1730; p.clip_y1 = 1001;
+                        p.origin_x = 412; p.origin_y = -37;
+                        const double z = 0.37 + 0.11 * flip, c = std::cos(ang) * z, s = std::sin(ang) * z;
+                        const double fx = flip ? -1.0 : 1.0;
+                        p.matrix6[0] = c * fx; p.matrix6[1] = -s; p.matrix6[2] = 1500.25;
+                        p.matrix6[3] = s * fx; p.matrix6[4] = c;  p.matrix6[5] = 900.75;
+                        p.mip_scale = 2.0; p.zoom_scale = 1.0 / z; p.half_px_center = hpc;
+                        p.lvl0_w = 4000; p.lvl0_h = 3000;
+                        p.dpi_scale = dpi;
+                        if (dpi != 1.0) { p.view_bias_x = 33.0; p.view_bias_y = -12.0; }
+                        p.ext_w = 6144; p.ext_h = 4096; p.ext_org_x = 1024; p.ext_org_y = 768;
+                        const ViewMap vm = ViewMap::from(p);
+                        ++cases;
+                        // client -> canvas against the closed form; bit-exact legacy at 1.0 DPI
+                        for (int k = 0; k < 16; ++k) {
+                            const double wx = p.clip_x0 + 97.0 * k, wy = p.clip_y0 + 53.0 * k;
+                            double u = 0, v = 0; vm.client_to_canvas(wx, wy, u, v);
+                            const double vx = (wx - p.origin_x) * dpi + p.view_bias_x + (hpc ? 0.5 : 0.0);
+                            const double vy = (wy - p.origin_y) * dpi + p.view_bias_y + (hpc ? 0.5 : 0.0);
+                            const double eu = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + (hpc ? 0.0 : 0.5)) * p.mip_scale;
+                            const double ev = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + (hpc ? 0.0 : 0.5)) * p.mip_scale;
+                            if (std::fabs(u - eu) > 1e-9 || std::fabs(v - ev) > 1e-9) ++legacy_diff;
+                            if (dpi == 1.0) {
+                                double lu = 0, lv = 0; legacy_map(p, wx, wy, lu, lv);
+                                if (lu != u || lv != v) ++legacy_diff;
+                            }
+                        }
+                        // vp_ps_ constant buffer: shader math (float) == ViewMap, UV uses the window origin
+                        const double cxw = 0.5 * (p.clip_x0 + p.clip_x1), cyw = 0.5 * (p.clip_y0 + p.clip_y1);
+                        const auto cb = D3D11FlipPresenter::build_vp_cb(p, cxw, cyw, cxw - 100.0, cyw - 50.0);
+                        for (int k = 0; k < 9; ++k) {
+                            const int px = p.clip_x0 + 171 * k, py = p.clip_y0 + 99 * k;
+                            const float dx = static_cast<float>(px - 100) - cb.geom[0];
+                            const float dy = static_cast<float>(py - 50) - cb.geom[1];
+                            const float su = cb.m_row0[0] * dx + cb.m_row0[1] * dy + cb.m_row0[2];
+                            const float sv = cb.m_row1[0] * dx + cb.m_row1[1] * dy + cb.m_row1[2];
+                            double u = 0, v = 0; vm.client_to_canvas(static_cast<double>(px), static_cast<double>(py), u, v);
+                            if (std::fabs(su - u) > 0.02 || std::fabs(sv - v) > 0.02) ++cb_diff;
+                            double es = 0, et = 0; vm.canvas_to_uv(u, v, es, et);
+                            const float ss = (su - cb.m_row0[3]) * cb.geom[2];
+                            const float st = (sv - cb.m_row1[3]) * cb.geom[3];
+                            if (std::fabs(ss - es) > 1e-5 || std::fabs(st - et) > 1e-5) ++uv_diff;
+                        }
+                        if (cb.geom2[0] != 4000.0f || cb.geom2[1] != 3000.0f || cb.checker_b[3] != 1.0f) ++cb_diff;
+                        // canvas AABB contains every mapped clip corner
+                        const D3D11FlipRect bb = compute_gpu_vp_canvas_aabb(p);
+                        for (int iy = 0; iy < 2; ++iy) for (int ix = 0; ix < 2; ++ix) {
+                            double u = 0, v = 0;
+                            vm.client_to_canvas(ix ? p.clip_x1 : p.clip_x0, iy ? p.clip_y1 : p.clip_y0, u, v);
+                            const double cu = std::clamp(u, 0.0, 4000.0), cv = std::clamp(v, 0.0, 3000.0);
+                            if (!bb.empty() && (cu < bb.x0 || cu > bb.x1 || cv < bb.y0 || cv > bb.y1)) ++aabb_bad;
+                        }
+                    }
+                }
+            }
+        }
+        chk(legacy_diff == 0u, "T3 ViewMap == closed form at DPI 1.0/1.25/1.5/2.0 x rotation x flip; bit-exact legacy at 1.0");
+        chk(cb_diff == 0u, "T3 vp_ps_ constant buffer reproduces ViewMap (float shader math)");
+        chk(uv_diff == 0u, "T3 texture UV honours the FrameWindow origin (ext_org) and size");
+        chk(aabb_bad == 0u && cases == 64u, "T3 compute_gpu_vp_canvas_aabb covers all mapped clip corners");
+
+        // Legacy full-canvas CB at 1.0 DPI: zero origin, texture == canvas -> identical UV normalization.
+        GpuViewportFrameParams q{};
+        q.active = true; q.clip_x0 = 0; q.clip_y0 = 0; q.clip_x1 = 800; q.clip_y1 = 600;
+        q.matrix6[0] = 1.0; q.matrix6[4] = 1.0; q.mip_scale = 1.0; q.lvl0_w = 2000; q.lvl0_h = 1000;
+        const auto qcb = D3D11FlipPresenter::build_vp_cb(q, 400.0, 300.0, 400.0, 300.0);
+        chk(qcb.m_row0[3] == 0.0f && qcb.m_row1[3] == 0.0f && qcb.geom[2] == 1.0f / 2000.0f && qcb.geom[3] == 1.0f / 1000.0f,
+            "T3 no external texture -> legacy UV (origin 0, size = canvas)");
+        // Blank-white flag
+        q.blank_white = true;
+        chk(D3D11FlipPresenter::build_vp_cb(q, 400.0, 300.0, 400.0, 300.0).checker_b[3] == 2.0f, "T3 blank-white flag reaches vp_ps_");
+        // HiDPI point-sampling threshold uses client pixels per canvas pixel
+        q.blank_white = false; q.zoom_scale = 3.0; q.dpi_scale = 2.0;
+        chk(D3D11FlipPresenter::build_vp_cb(q, 400.0, 300.0, 400.0, 300.0).surround_rgb[3] == 0.0f, "T3 zoom 3 at DPI 2 (1.5 client px/texel) stays trilinear");
+        q.zoom_scale = 4.0;
+        chk(D3D11FlipPresenter::build_vp_cb(q, 400.0, 300.0, 400.0, 300.0).surround_rgb[3] == 1.0f, "T3 zoom 4 at DPI 2 point-samples");
+        // texels per pixel drives the apron
+        GpuViewportFrameParams r{}; r.matrix6[0] = 4.0; r.matrix6[4] = 4.0; r.mip_scale = 1.0; r.dpi_scale = 1.5;
+        chk(std::fabs(ViewMap::from(r).texels_per_px() - 6.0) < 1e-9, "T3 texels_per_px = |m| * mip_scale * dpi");
+
+        // I-LEASE-SAFE guards unchanged (regression)
+        const int32_t wrc[4] = { 0, 0, 1600, 900 };
+        const int32_t d_full[4] = { 0, 0, 1600, 900 };
+        const int32_t c_full[4] = { 0, 0, 1600, 900 };
+        const int32_t c_occ[4]  = { 0, 0, 1200, 900 };
+        chk(!is_e82_canvas_occluded_by_ui(wrc, d_full, c_full) && is_e82_canvas_occluded_by_ui(wrc, d_full, c_occ),
+            "T3 I-LEASE-SAFE dc_clip UI-occlusion guard");
+        int da = 0, db = 0;
+        const D3D11FlipRect sc{ 10, 10, 1000, 800 };
+        chk(can_present_e82_playback_lease(true, true, true, true, true, &da, &da, sc, 1600, 900, 16ULL) &&
+            !can_present_e82_playback_lease(true, true, true, true, false, &da, &da, sc, 1600, 900, 16ULL) &&
+            !can_present_e82_playback_lease(true, true, true, true, true, &db, &da, sc, 1600, 900, 16ULL) &&
+            !can_present_e82_playback_lease(true, true, true, true, true, &da, &da, D3D11FlipRect{ 10, 10, 1700, 800 }, 1600, 900, 16ULL) &&
+            !can_present_e82_playback_lease(true, true, true, true, true, &da, &da, sc, 1600, 900, 201ULL),
+            "T3 I-LEASE-SAFE primary/tracked HWND, window_off, client bounds, 200 ms expiry");
+        E82ScrubBurstDetector det;
+        det.record_set_frame(1000ULL);
+        const bool single = det.is_burst_active(1001ULL);
+        det.record_set_frame(1100ULL);
+        chk(!single && det.is_burst_active(1200ULL), "T3 I-LEASE-SAFE E82ScrubBurstDetector");
+    }
+
+    // ------------------------------------------------------------------------
+    // GPU: T4 / T-A13 / T5 / T-A14 on a headless D3D11 device
+    // ------------------------------------------------------------------------
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx)) || !dev) {
+                fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx);
+            }
+        }
+    }
+    chk(dev != nullptr && ctx != nullptr, "headless D3D11 device");
+    if (!dev || !ctx) return fails;
+
+    // Procedural tile source: pixels are a pure function of (surface, lod, tile, x, y), so a 16384^2
+    // canvas needs no backing memory and the CPU reference regenerates any page the GPU used.
+    struct ProcSource final : gp::TileDataSource {
+        uint64_t epoch = 1ULL;
+        static uint32_t pixel(uint64_t key, uint8_t lod, int32_t tx, int32_t ty, uint32_t x, uint32_t y) noexcept {
+            uint64_t h = key * 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(lod) << 56) ^
+                         (static_cast<uint64_t>(static_cast<uint16_t>(tx)) << 40) ^ (static_cast<uint64_t>(static_cast<uint16_t>(ty)) << 24);
+            h ^= (static_cast<uint64_t>(y >> 3) << 8) ^ (x >> 3);
+            h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 29;
+            const uint32_t a = ((x ^ y) & 32u) ? 255u : static_cast<uint32_t>((h >> 40) & 0xFFu);
+            return static_cast<uint32_t>(h & 0x00FFFFFFu) | (a << 24);
+        }
+        static bool in_grid(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t) noexcept {
+            const int32_t span = 1 << lod.k;
+            const int32_t tx_n = (sd.levels[0].tiles_x + span - 1) >> lod.k;
+            const int32_t ty_n = (sd.levels[0].tiles_y + span - 1) >> lod.k;
+            return t.x >= 0 && t.y >= 0 && t.x < tx_n && t.y < ty_n && sd.tile_occupied_at_lod(lod.k, t.x, t.y);
+        }
+        bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, gp::TileIdentity& id) const noexcept override {
+            if (!in_grid(sd, lod, t)) return false;
+            id.te = reinterpret_cast<const void*>(sd.stable_key ^ (static_cast<uint64_t>(lod.k) << 48));
+            id.tb_ptr = (static_cast<uintptr_t>(static_cast<uint16_t>(t.y)) << 16) | static_cast<uint16_t>(t.x);
+            id.tb_ctrl = sd.stable_key;
+            id.epoch = epoch;
+            id.format_sig = 0x0104u;
+            return true;
+        }
+        bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+        bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+            meta = gp::TileReadMeta{};
+            if (!peek_color_identity(sd, lod, t, meta.id)) {
+                for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + static_cast<size_t>(y) * stride, 0, 1024u);
+                meta.all_empty = true; meta.uniform = true;
+                return true;
+            }
+            for (uint32_t y = 0u; y < 256u; ++y)
+                for (uint32_t x = 0u; x < 256u; ++x) dst[static_cast<size_t>(y) * stride + x] = pixel(sd.stable_key, lod.k, t.x, t.y, x, y);
+            gp::analyze_bgra_tile_facts(dst, stride, meta.all_empty, meta.uniform, meta.uniform_bgra, meta.all_opaque);
+            return true;
+        }
+        bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+    };
+    ProcSource src;
+    auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+    auto make_surface = [](uint64_t key, int32_t w, int32_t h, bool sparse) {
+        gp::SurfaceDesc sd{};
+        sd.stable_key = key;
+        sd.num_levels = 3u;
+        for (uint8_t k = 0u; k < 3u; ++k) {
+            sd.levels[k].w = std::max<int32_t>(1, (w + (1 << k) - 1) >> k);
+            sd.levels[k].h = std::max<int32_t>(1, (h + (1 << k) - 1) >> k);
+            sd.levels[k].tiles_x = (sd.levels[k].w + 255) >> 8;
+            sd.levels[k].tiles_y = (sd.levels[k].h + 255) >> 8;
+            sd.levels[k].valid = true;
+        }
+        sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = w; sd.bbox_y1 = h;
+        sd.occ = sparse ? gp::OccPyramid::from_fn(sd.levels[0].tiles_x, sd.levels[0].tiles_y,
+                                                  [](int32_t x, int32_t y) { return ((x * 7 + y * 3) % 5) != 0; })
+                        : gp::OccPyramid::all(sd.levels[0].tiles_x, sd.levels[0].tiles_y);
+        return sd;
+    };
+    auto make_scene = [](int32_t w, int32_t h, gp::SurfaceId s0, gp::SurfaceId s1) {
+        gp::FrameScene sc{};
+        sc.canvas_w = w; sc.canvas_h = h; sc.doc_id = 0x1B1BULL;
+        gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00F0E8E0u; paper.layer_id = 1ULL;
+        gp::LayerState l0{}; l0.kind = gp::NodeKind::Raster; l0.color = s0; l0.layer_id = 2ULL;
+        gp::LayerState l1{}; l1.kind = gp::NodeKind::Raster; l1.color = s1; l1.blend = 2u; l1.opacity = 180u;
+        l1.ox = 37; l1.oy = -21; l1.layer_id = 3ULL;
+        sc.layers = { paper, l0, l1 };
+        return sc;
+    };
+
+    // GPU readback (window-relative) vs ref_interpret_tile over every tile of `win` (0 diff required).
+    auto parity_mismatches = [&](gp::GpuPlaybackEngine& eng, const gp::FrameScene& sc, const gp::SurfaceTable& tbl,
+                                 const gp::ViewWindow& win, gp::CompileOptions opt) -> uint64_t {
+        std::vector<uint32_t> gpu;
+        int32_t rw = 0, rh = 0;
+        if (!eng.readback_frame_bgra(gpu, rw, rh)) return ~0ULL;
+        const int32_t ox = eng.readback_origin_x(), oy = eng.readback_origin_y();
+        opt.frame_origin = eng.frame_window().t0;
+        gp::FramePlan ref{};
+        gp::MemoHistory hist{};
+        gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
+        gp::CpuPageStore store{};
+        for (const auto& op : ref.ops) {
+            for (int q = 0; q < 4; ++q) {
+                const gp::PageRef pr{ op.quad[q] };
+                if (pr.kind() != gp::PageKind::Src || store.color_pages.count(pr.bits)) continue;
+                gp::PagePool::PageKey pk{};
+                if (!eng.debug_pool().debug_lookup_color_key(pr, pk)) return ~0ULL - 1u;
+                std::vector<uint32_t> page(65536u);
+                for (uint32_t y = 0u; y < 256u; ++y)
+                    for (uint32_t x = 0u; x < 256u; ++x) page[y * 256u + x] = ProcSource::pixel(pk.surface_key, pk.lod, pk.tx, pk.ty, x, y);
+                store.color_pages[pr.bits] = std::move(page);
+            }
+        }
+        uint64_t bad = 0u;
+        std::vector<uint32_t> cpu;
+        for (const auto& prog : ref.programs) {
+            gp::ref_interpret_tile(prog, ref.ops, store, cpu);
+            for (uint32_t y = 0u; y < 256u; ++y) {
+                for (uint32_t x = 0u; x < 256u; ++x) {
+                    const int32_t cx = prog.tile.x * 256 + static_cast<int32_t>(x);
+                    const int32_t cy = prog.tile.y * 256 + static_cast<int32_t>(y);
+                    if (cx >= win.canvas_w_lod || cy >= win.canvas_h_lod) continue;
+                    const int32_t gx = cx - ox, gy = cy - oy;
+                    if (gx < 0 || gy < 0 || gx >= rw || gy >= rh) { ++bad; continue; }
+                    if (gpu[static_cast<size_t>(gy) * rw + gx] != cpu[y * 256u + x]) ++bad;
+                }
+            }
+        }
+        if (ref.programs.empty()) bad = ~0ULL - 2u;
+        return bad;
+    };
+
+    // T4 / T-A13: 16384 x 16384 canvas through the fixed-capacity FrameWindow
+    {
+        gp::SurfaceTable tbl;
+        const gp::SurfaceId s0 = tbl.upsert(make_surface(0x5100ULL, 16384, 16384, false));
+        const gp::SurfaceId s1 = tbl.upsert(make_surface(0x5101ULL, 16384, 16384, true));
+        const gp::FrameScene sc = make_scene(16384, 16384, s0, s1);
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, ctx, 0x1B01ULL, e82_legacy_budget(256), e82_test_vram(2048)), "T4 engine init (2048 px FrameWindow)");
+        gp::CompileOptions par{ false, true, false, false };
+        par.policy_hash = gp::FeaturePolicy::current_default().policy_hash();
+
+        const gp::ViewWindow wa{ gp::Lod{ 0u }, 16384, 16384, gp::TileXY{ 20, 30 }, gp::TileXY{ 24, 34 } };
+        auto ra = eng.render(sc, tbl, wa, src, 5000u, par, true, seq_for);
+        ID3D11Texture2D* tex0 = eng.debug_frame_tex();
+        chk(ra.ok && ra.exact && ra.w == 2048 && ra.h == 2048 && eng.frame_window().t0 == gp::TileXY{ 20, 28 } &&
+            ra.org_x == 20 * 256 && ra.org_y == 28 * 256, "T4 16K canvas renders into a 2048 px window at origin (20,28)");
+        chk(parity_mismatches(eng, sc, tbl, wa, par) == 0u, "T4 GPU == CPU 0 diff at canvas tiles (20..24, 30..34) of 16384^2");
+
+        const gp::ViewWindow wb{ gp::Lod{ 0u }, 16384, 16384, gp::TileXY{ 21, 30 }, gp::TileXY{ 25, 34 } };
+        auto rb = eng.render(sc, tbl, wb, src, 5000u, par, true, seq_for);
+        chk(rb.ok && eng.window_shifts() == 0u && eng.frame_window().t0 == gp::TileXY{ 20, 28 }, "T-A13 pan inside the window keeps the origin");
+
+        const gp::ViewWindow wc{ gp::Lod{ 0u }, 16384, 16384, gp::TileXY{ 26, 30 }, gp::TileXY{ 30, 34 } };
+        auto rc = eng.render(sc, tbl, wc, src, 5000u, par, true, seq_for);
+        chk(rc.ok && eng.window_shifts() == 1u && eng.window_reallocs() == 0u && eng.debug_frame_tex() == tex0 &&
+            eng.frame_window().t0 == gp::TileXY{ 24, 28 }, "T-A13 crossing a 1024 px snap boundary reuses the SAME allocation");
+        chk(parity_mismatches(eng, sc, tbl, wc, par) == 0u, "T-A13 GPU == CPU 0 diff after the origin shift");
+
+        // Subset reuse must sample with the FrameWindow origin the frame was rendered with.
+        {
+            std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+            eng.readback_frame_bgra(gpu, rw, rh);
+            GpuViewportFrameParams vpp{};
+            vpp.matrix6[0] = 1.0; vpp.matrix6[4] = 1.0; vpp.mip_scale = 1.0; vpp.half_px_center = 1;
+            vpp.lvl0_w = 16384; vpp.lvl0_h = 16384;
+            vpp.ext_w = rc.w; vpp.ext_h = rc.h; vpp.ext_org_x = rc.org_x; vpp.ext_org_y = rc.org_y;
+            const int32_t cu = 27 * 256 + 77, cv = 31 * 256 + 133;
+            auto texel_at = [&](const GpuViewportFrameParams& q) -> int64_t {
+                const ViewMap vm = ViewMap::from(q);
+                double s = 0, t = 0; vm.canvas_to_uv(cu + 0.5, cv + 0.5, s, t);
+                const int32_t tx = static_cast<int32_t>(std::floor(s * vm.tex_w));
+                const int32_t ty = static_cast<int32_t>(std::floor(t * vm.tex_h));
+                return (tx >= 0 && ty >= 0 && tx < rw && ty < rh) ? static_cast<int64_t>(ty) * rw + tx : -1;
+            };
+            const int64_t good = texel_at(vpp);
+            GpuViewportFrameParams stale = vpp;
+            stale.ext_org_x = ra.org_x; stale.ext_org_y = ra.org_y; // origin of an older frame
+            const int64_t wrong = texel_at(stale);
+            chk(good == static_cast<int64_t>(cv - rc.org_y) * rw + (cu - rc.org_x), "T-A13 ViewMap UV = canvas - rendered window origin");
+            chk(good != wrong, "T-A13 a stale window origin would sample a different texel (Subset Reuse must pass last_rendered origin)");
+        }
+
+        // Root skip + frame keys: identical re-render skips every tile; an origin shift invalidates them.
+        gp::CompileOptions rs = par;
+        rs.enable_root_skip = true;
+        auto r1 = eng.render(sc, tbl, wc, src, 5000u, rs, true, seq_for);
+        auto r2 = eng.render(sc, tbl, wc, src, 5000u, rs, true, seq_for);
+        chk(r1.ok && r2.ok && r2.stats.tiles_skipped == 16u && r2.stats.tiles_dispatched == 0u, "T-A13 unchanged window -> all 16 tiles root-skip");
+        const gp::ViewWindow wd{ gp::Lod{ 0u }, 16384, 16384, gp::TileXY{ 40, 40 }, gp::TileXY{ 44, 44 } };
+        auto r3 = eng.render(sc, tbl, wd, src, 5000u, rs, true, seq_for);
+        auto r4 = eng.render(sc, tbl, wc, src, 5000u, rs, true, seq_for);
+        chk(r3.ok && r4.ok && eng.window_shifts() == 3u && r4.stats.tiles_skipped == 0u && r4.stats.tiles_dispatched == 16u,
+            "T-A13 win.t0 shift invalidates frame_keys_ (no stale root skip after shifting back)");
+        chk(parity_mismatches(eng, sc, tbl, wc, par) == 0u && eng.debug_frame_tex() == tex0 && eng.window_reallocs() == 0u,
+            "T-A13 shifting back stays 0 diff on the same allocation");
+
+        // Canvas edge: window limit + Store bound at the last (partial) tiles.
+        const gp::ViewWindow we{ gp::Lod{ 0u }, 16384, 16384, gp::TileXY{ 60, 60 }, gp::TileXY{ 64, 64 } };
+        auto re = eng.render(sc, tbl, we, src, 5000u, par, true, seq_for);
+        std::vector<uint32_t> eb; int32_t ew = 0, eh = 0;
+        chk(re.ok && eng.readback_frame_bgra(eb, ew, eh) && ew == 1024 && eh == 1024 && parity_mismatches(eng, sc, tbl, we, par) == 0u,
+            "T4 canvas-edge window crops to the canvas and stays 0 diff");
+
+        // LOD 1 of the 16K canvas (8192 px at LOD) = composite LOD capped within CSP's 3-level chain.
+        chk(gp::cap_composite_lod(1u, static_cast<uint8_t>(tbl.get(s0)->num_levels - 1u)) == 1u, "T4 LOD 1 within the CSP mip chain");
+        const gp::ViewWindow wl{ gp::Lod{ 1u }, 8192, 8192, gp::TileXY{ 9, 13 }, gp::TileXY{ 14, 16 } };
+        auto rl = eng.render(sc, tbl, wl, src, 5000u, par, true, seq_for);
+        chk(rl.ok && parity_mismatches(eng, sc, tbl, wl, par) == 0u, "T4 LOD 1 window of the 16K canvas: GPU == CPU 0 diff");
+
+        // Too wide for the allocation -> refused (Stock for that frame), never an out-of-bounds write.
+        const gp::ViewWindow wx{ gp::Lod{ 0u }, 16384, 16384, gp::TileXY{ 0, 0 }, gp::TileXY{ 9, 1 } };
+        const uint64_t ref0 = eng.window_refusals();
+        auto rx = eng.render(sc, tbl, wx, src, 5000u, par, true, seq_for);
+        chk(!rx.ok && eng.window_refusals() == ref0 + 1u, "T4 visible area above the reserved capacity is refused cleanly");
+
+        // Non-multiple-of-256 large canvas: Store bound at the partial edge tile.
+        gp::SurfaceTable tbl2;
+        const gp::SurfaceId e0 = tbl2.upsert(make_surface(0x5200ULL, 16300, 9000, false));
+        const gp::SurfaceId e1 = tbl2.upsert(make_surface(0x5201ULL, 16300, 9000, true));
+        const gp::FrameScene sc2 = make_scene(16300, 9000, e0, e1);
+        const gp::ViewWindow wp{ gp::Lod{ 0u }, 16300, 9000, gp::TileXY{ 60, 32 }, gp::TileXY{ 64, 36 } };
+        auto rp = eng.render(sc2, tbl2, wp, src, 5000u, par, true, seq_for);
+        std::vector<uint32_t> pb2; int32_t pw = 0, ph = 0;
+        chk(rp.ok && eng.readback_frame_bgra(pb2, pw, ph) && pw == 16300 - 60 * 256 && ph == 9000 - 32 * 256 &&
+            parity_mismatches(eng, sc2, tbl2, wp, par) == 0u, "T4 16300x9000 partial edge tiles: Store bound + 0 diff");
+
+        // Ledger: the frame allocation is charged and stays within the fixed reservation.
+        const gp::VramLedger& led = eng.ledger();
+        chk(led.live(gp::VramCat::Frame) == gp::tex2d_bytes(2048u, 2048u, 0u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM) &&
+            led.live(gp::VramCat::Frame) <= led.plan().frame_reserve, "T-A14 frame allocation charged, <= its reservation");
+        chk(led.live(gp::VramCat::Arena) == eng.pool_stats().vram_bytes_allocated && led.live(gp::VramCat::Arena) <= led.plan().arena_headroom,
+            "T-A14 arenas charged and within the arena headroom");
+        eng.release_all();
+        chk(eng.ledger().residue() == 0u && eng.ledger().pending_bytes() == 0u, "T-A14 release_all + fence retire returns gp_vram_residue to 0");
+    }
+
+    // T5 / T-A14: budget floor refusal, reservation order, rebudget, presenter bytes, fenced frees
+    {
+        gp::GpuPlaybackEngine eng;
+        gp::EngineVramConfig cfg{};
+        cfg.caps = gp::FrameWindowCaps{ 2048, 2048 };
+        cfg.lut_mb = 32u;
+        const uint64_t floor = gp::frame_window_bytes(cfg.caps) + (32ULL << 20) + gp::kMinArenaBytes;
+        chk(!eng.init(dev, ctx, 0x1B02ULL, floor - 1ULL, cfg) && !eng.is_ready() &&
+            eng.last_plan_status() == gp::VramPlanStatus::BudgetTooSmall && eng.budget_refusals() == 1u &&
+            eng.ledger().residue() == 0u, "T5 budget one byte under frame + LUT + min arenas refuses to arm (no allocation)");
+        chk(eng.init(dev, ctx, 0x1B02ULL, floor, cfg) && eng.is_ready(), "T5 budget at the floor arms");
+        const gp::VramPlan& pl = eng.ledger().plan();
+        chk(pl.frame_reserve == gp::frame_window_bytes(cfg.caps) && pl.lut_reserve == (32ULL << 20) && pl.arena_headroom == gp::kMinArenaBytes,
+            "T5 fixed order: FrameWindow, LutBank, then arenas from the remainder");
+        auto arena_cap_bytes = [&](const gp::PagePool& pool) {
+            return static_cast<uint64_t>(pool.src_slice_cap() + pool.memo_slice_cap()) * gp::PagePool::kColorSliceBytes +
+                   static_cast<uint64_t>(pool.mask_slice_cap()) * gp::PagePool::kMaskSliceBytes;
+        };
+        chk(arena_cap_bytes(eng.debug_pool()) <= pl.arena_headroom, "T5 arena caps fit the minimum headroom");
+        chk(!eng.rebudget(floor - (1ULL << 20), 0ULL) && eng.last_plan_status() == gp::VramPlanStatus::BudgetTooSmall,
+            "T5 re-arm under the floor refuses (Stock)");
+        chk(eng.rebudget(1024ULL << 20, 40ULL << 20) && eng.ledger().plan().external == (40ULL << 20) &&
+            eng.ledger().live(gp::VramCat::Presenter) == (40ULL << 20) &&
+            eng.ledger().plan().arena_headroom == (1024ULL << 20) - (40ULL << 20) - pl.frame_reserve - (32ULL << 20),
+            "T5 presenter bytes reported into the ledger and reserved before the arenas");
+        chk(arena_cap_bytes(eng.debug_pool()) <= eng.ledger().plan().arena_headroom, "T5 arena caps fit the re-armed headroom");
+
+        // Allocate arenas, then rebudget lower: allocated arenas never shrink mid-session.
+        gp::SurfaceTable tbl;
+        const gp::SurfaceId s0 = tbl.upsert(make_surface(0x5300ULL, 2048, 2048, false));
+        const gp::SurfaceId s1 = tbl.upsert(make_surface(0x5301ULL, 2048, 2048, true));
+        const gp::FrameScene sc = make_scene(2048, 2048, s0, s1);
+        gp::CompileOptions par{ false, true, false, false };
+        auto r = eng.render(sc, tbl, gp::ViewWindow{ gp::Lod{ 0u }, 2048, 2048, gp::TileXY{ 0, 0 }, gp::TileXY{ 8, 8 } }, src, 5000u, par, true, seq_for);
+        const uint32_t src_before = eng.debug_pool().src_slice_cap();
+        chk(r.ok && eng.rebudget(floor, 0ULL) && eng.debug_pool().src_slice_cap() >= std::min<uint32_t>(src_before, 2u) &&
+            eng.ledger().live(gp::VramCat::Arena) == eng.pool_stats().vram_bytes_allocated, "T5 lower re-arm keeps allocated arenas");
+        chk(eng.ledger().total() == eng.ledger().residue(), "T5 presenter line cleared when re-armed with 0 presenter bytes");
+        eng.release_all();
+        chk(eng.ledger().residue() == 0u, "T-A14 residue 0 after release_all");
+
+        // Zoom-in to a finer LOD grows the allocation once (never on pan); old bytes retire via the fence.
+        gp::GpuPlaybackEngine ez;
+        chk(ez.init(dev, ctx, 0x1B03ULL, e82_legacy_budget(256, 4096), e82_test_vram(4096)), "T-A14 engine init (4096 px window)");
+        gp::SurfaceTable tz;
+        const gp::SurfaceId z0 = tz.upsert(make_surface(0x5400ULL, 4096, 4096, false));
+        const gp::SurfaceId z1 = tz.upsert(make_surface(0x5401ULL, 4096, 4096, true));
+        const gp::FrameScene scz = make_scene(4096, 4096, z0, z1);
+        auto zl1 = ez.render(scz, tz, gp::ViewWindow{ gp::Lod{ 1u }, 2048, 2048, gp::TileXY{ 0, 0 }, gp::TileXY{ 8, 8 } }, src, 5000u, par, true, seq_for);
+        auto zl0 = ez.render(scz, tz, gp::ViewWindow{ gp::Lod{ 0u }, 4096, 4096, gp::TileXY{ 2, 2 }, gp::TileXY{ 9, 9 } }, src, 5000u, par, true, seq_for);
+        uint32_t pans_ok = 0u;
+        for (int k = 0; k < 6; ++k) {
+            const int16_t o = static_cast<int16_t>(k);
+            auto rp = ez.render(scz, tz, gp::ViewWindow{ gp::Lod{ 0u }, 4096, 4096, gp::TileXY{ o, o }, gp::TileXY{ static_cast<int16_t>(o + 7), static_cast<int16_t>(o + 7) } },
+                                src, 5000u, par, true, seq_for);
+            pans_ok += rp.ok ? 1u : 0u;
+        }
+        chk(zl1.ok && zl0.ok && pans_ok == 6u && ez.window_reallocs() == 1u && zl0.w == 4096 && zl0.h == 4096,
+            "T-A14 allocation grows once on zoom-in (LOD 1 -> 0) and never on pan");
+        chk(ez.ledger().live(gp::VramCat::Frame) == gp::tex2d_bytes(4096u, 4096u, 0u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM),
+            "T-A14 frame bytes = current allocation only (old texture retired)");
+        chk(parity_mismatches(ez, scz, tz, gp::ViewWindow{ gp::Lod{ 0u }, 4096, 4096, gp::TileXY{ 5, 5 }, gp::TileXY{ 12, 12 } }, par) == 0u,
+            "T-A14 GPU == CPU 0 diff after growth + pans");
+        ez.release_all();
+        chk(ez.ledger().residue() == 0u, "T-A14 residue 0 after release_all (grown engine)");
+
+        // Fence-tracked GpuTex free on a real D3D11 context.
+        gp::VramLedger led;
+        led.bind(dev, ctx);
+        {
+            gp::GpuTex t;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 512; td.Height = 512; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            chk(t.create(dev, td, nullptr, led, gp::VramCat::Staging) && led.live(gp::VramCat::Staging) == 512u * 512u * 4u, "T-A14 GpuTex charges on create");
+        } // destructor releases -> pending
+        chk(led.live(gp::VramCat::Staging) == 0u && led.pending_bytes() == 512u * 512u * 4u, "T-A14 GpuTex release stays charged until fenced");
+        led.fence_pending();
+        const uint64_t t0 = GetTickCount64();
+        while (led.pending_bytes() != 0u && GetTickCount64() - t0 < 3000u) { ctx->Flush(); led.poll(); SwitchToThread(); }
+        chk(led.pending_bytes() == 0u && led.residue() == 0u, "T-A14 D3D11_QUERY_EVENT fence retires the pending free");
+        led.forget_device();
+    }
+
+    ctx->ClearState();
+    ctx->Flush();
+    ctx->Release();
+    dev->Release();
+    if (fails == 0) std::printf("  [PASS] E82 PR 1B: VramLedger order/floor/fences, FrameWindow 16K pan+shift 0-diff, OccPyramid LOD0..7, ViewMap DPI/rotation/blank, I-LEASE-SAFE\n");
+    return fails;
+}
+
+// Names every suite that reported failures, so an ABORTED run always says where they came from.
+static int report_suite_fails(const char* suite, int n) {
+    if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
+    return n;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -20453,37 +21174,38 @@ int main(int argc, char** argv) {
         }
     }
 
-    int fails = run_exhaustive_parity_tests(pool);
-    fails += run_phase2_parity_tests(pool);
-    fails += run_swap_lz4_tests_and_bench();
-    fails += run_hotspot_profiler_smoke_test();
-    fails += run_v22_kernel_parity_tests();
-    fails += run_engine57_clip_save_tests();
-    fails += run_expanded_auto_actions_tests();
-    fails += run_symbol_table_tests();
-    fails += run_timeline_folder_click_tests();
-    fails += run_script_validator_and_preview_tests();
-    fails += run_generic_if_and_boolean_logic_tests();
-    fails += run_wave_a_audit_tests();
-    fails += run_wave_b_audit_tests();
-    fails += run_smart_fill_retro_unfill_tests();
-    fails += run_redo_recovery_undo_tree_tests();
-    fails += run_swap_memory_and_coalesce_tests();
-    fails += run_layer_select_popup_tests();
-    fails += run_play_stop_and_raster_undo_tests();
-    fails += run_command_bar_groups_tests();
-    fails += run_shift_line_pressure_tests();
-    fails += run_brush_size_lock_tests();
-    fails += run_vertical_panel_dock_tests();
-    fails += run_backup_and_custom_ui_fix_tests();
-    fails += run_bicubic_resample_bit_exact_tests();
-    fails += run_gpu_bicubic_resample_tests();
-    fails += run_version_and_trace_host_gate_tests();
-    fails += run_composite_cache_drift_policy_tests();
-    fails += run_light_table_cache_and_undo_tests();
-    fails += run_gpu_playback_renderer_tests(run_bench);
-    fails += run_e82_lower_seam_tests();
-    fails += run_resource_optimization_tests();
+    int fails = report_suite_fails("run_exhaustive_parity_tests", run_exhaustive_parity_tests(pool));
+    fails += report_suite_fails("run_phase2_parity_tests", run_phase2_parity_tests(pool));
+    fails += report_suite_fails("run_swap_lz4_tests_and_bench", run_swap_lz4_tests_and_bench());
+    fails += report_suite_fails("run_hotspot_profiler_smoke_test", run_hotspot_profiler_smoke_test());
+    fails += report_suite_fails("run_v22_kernel_parity_tests", run_v22_kernel_parity_tests());
+    fails += report_suite_fails("run_engine57_clip_save_tests", run_engine57_clip_save_tests());
+    fails += report_suite_fails("run_expanded_auto_actions_tests", run_expanded_auto_actions_tests());
+    fails += report_suite_fails("run_symbol_table_tests", run_symbol_table_tests());
+    fails += report_suite_fails("run_timeline_folder_click_tests", run_timeline_folder_click_tests());
+    fails += report_suite_fails("run_script_validator_and_preview_tests", run_script_validator_and_preview_tests());
+    fails += report_suite_fails("run_generic_if_and_boolean_logic_tests", run_generic_if_and_boolean_logic_tests());
+    fails += report_suite_fails("run_wave_a_audit_tests", run_wave_a_audit_tests());
+    fails += report_suite_fails("run_wave_b_audit_tests", run_wave_b_audit_tests());
+    fails += report_suite_fails("run_smart_fill_retro_unfill_tests", run_smart_fill_retro_unfill_tests());
+    fails += report_suite_fails("run_redo_recovery_undo_tree_tests", run_redo_recovery_undo_tree_tests());
+    fails += report_suite_fails("run_swap_memory_and_coalesce_tests", run_swap_memory_and_coalesce_tests());
+    fails += report_suite_fails("run_layer_select_popup_tests", run_layer_select_popup_tests());
+    fails += report_suite_fails("run_play_stop_and_raster_undo_tests", run_play_stop_and_raster_undo_tests());
+    fails += report_suite_fails("run_command_bar_groups_tests", run_command_bar_groups_tests());
+    fails += report_suite_fails("run_shift_line_pressure_tests", run_shift_line_pressure_tests());
+    fails += report_suite_fails("run_brush_size_lock_tests", run_brush_size_lock_tests());
+    fails += report_suite_fails("run_vertical_panel_dock_tests", run_vertical_panel_dock_tests());
+    fails += report_suite_fails("run_backup_and_custom_ui_fix_tests", run_backup_and_custom_ui_fix_tests());
+    fails += report_suite_fails("run_bicubic_resample_bit_exact_tests", run_bicubic_resample_bit_exact_tests());
+    fails += report_suite_fails("run_gpu_bicubic_resample_tests", run_gpu_bicubic_resample_tests());
+    fails += report_suite_fails("run_version_and_trace_host_gate_tests", run_version_and_trace_host_gate_tests());
+    fails += report_suite_fails("run_composite_cache_drift_policy_tests", run_composite_cache_drift_policy_tests());
+    fails += report_suite_fails("run_light_table_cache_and_undo_tests", run_light_table_cache_and_undo_tests());
+    fails += report_suite_fails("run_gpu_playback_renderer_tests", run_gpu_playback_renderer_tests(run_bench));
+    fails += report_suite_fails("run_e82_lower_seam_tests", run_e82_lower_seam_tests());
+    fails += report_suite_fails("run_e82_pr1b_tests", run_e82_pr1b_tests());
+    fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
