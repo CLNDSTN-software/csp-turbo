@@ -20049,7 +20049,7 @@ static int run_e82_pr1c_tests() {
             chk(p1c.effective(fid) == (lz ? gp::Rung::Lazy : p1b.effective(fid)), "T1 pr1c_default rung table (bits 7..11 Lazy)");
             chk(!lz || (gp::feature_ini_bit(fid) == i && i >= 7u && i <= 11u), "T1 lazy features own kill bits 7..11");
         }
-        chk(gp::FeaturePolicy::current_default().policy_hash() == p1c.policy_hash(), "T1 current_default == pr1c_default");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr1d_default().policy_hash(), "T1 current_default == pr1d_default (PR 1D supersedes 1C)");
         chk(p1c.policy_hash() != p1b.policy_hash(), "T1 pr1c policy hash differs from pr1b");
 
         auto header = [](auto&& setup) { gp::LayerFacts f{}; f.stage = gp::PlanStage::Header; setup(f); return f; };
@@ -20898,11 +20898,12 @@ static int run_e82_lower_seam_tests() {
         chk(gp::op_quad0_is_pageref(gp::OpCode::SaveAcc) && gp::op_quad0_is_pageref(gp::OpCode::SaveSrc) &&
             gp::op_quad0_is_pageref(gp::OpCode::LoadAcc) && gp::op_quad0_is_pageref(gp::OpCode::Src), "T-A15 memo-bearing ops flagged");
 
-        // ref_interpret_tile: reserved (Colorize) and out-of-table (id 200) ops are trapped (counted), never executed.
+        // ref_interpret_tile: reserved (Adjust, PR 2A) and out-of-table (id 200) ops are trapped (counted), never
+        // executed. (Colorize executes since PR 1D.)
         std::vector<gp::TileOp> ops;
         ops.push_back(gp::TileOp::make(gp::OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, 0xFF112233u));
         ops.back().quad[0] = ops.back().quad[1] = ops.back().quad[2] = ops.back().quad[3] = gp::PageRef::solid().bits;
-        ops.push_back(gp::TileOp::make(gp::OpCode::Colorize));
+        ops.push_back(gp::TileOp::make(gp::OpCode::Adjust));
         gp::TileOp bogus{}; bogus.op_blend_flags_shift = 200u;
         ops.push_back(bogus);
         ops.push_back(gp::TileOp::make(gp::OpCode::Blend, 0u, /*comp_a=*/1u, 0u, 256u));
@@ -21149,8 +21150,9 @@ static int run_e82_pr1b_tests() {
             chk(p1b.effective(fid) == (native ? gp::Rung::Native : gp::Rung::Stock), "T1 pr1b_default rung table");
         }
         chk(gp::FeaturePolicy::pr1c_default().effective(gp::FeatureId::LargeCanvas) == gp::Rung::Native &&
-            gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr1c_default().policy_hash(),
-            "T1 current_default (pr1c) keeps every pr1b capability");
+            gp::FeaturePolicy::current_default().effective(gp::FeatureId::LargeCanvas) == gp::Rung::Native &&
+            gp::FeaturePolicy::current_default().effective(gp::FeatureId::HiDpiView) == gp::Rung::Native,
+            "T1 current_default (pr1d) keeps every pr1b capability");
         chk(p1b.policy_hash() != p1a.policy_hash(), "T1 pr1b policy hash differs from pr1a (keys re-lower)");
         // Large canvas
         chk(gp::plan_canvas(16384, 16384, p1b).accepted() &&
@@ -21814,6 +21816,531 @@ static int run_e82_pr1b_tests() {
 }
 
 // Names every suite that reported failures, so an ABORTED run always says where they came from.
+// ============================================================================
+// Engine 82 PR 1D: OpCode::Colorize (Expression Color Gray/Mono + Layer Color tint, straight alpha, zero VRAM).
+// Owner tests: T1-PR1D, T8, T12, T-A4, T-A8, T-A12.
+// ============================================================================
+namespace e82_pr1d {
+
+struct SimpleSrc final : public gp::TileDataSource {
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::vector<uint32_t>>> color; // key -> tkey -> px
+    static uint64_t tkey(uint8_t lod, int16_t tx, int16_t ty) noexcept {
+        return (static_cast<uint64_t>(lod) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(ty)) << 16) | static_cast<uint16_t>(tx);
+    }
+    bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, gp::TileIdentity& id) const noexcept override {
+        auto it = color.find(sd.stable_key);
+        if (it == color.end()) return false;
+        auto tit = it->second.find(tkey(lod.k, t.x, t.y));
+        if (tit == it->second.end()) return false;
+        id.te = reinterpret_cast<const void*>(sd.stable_key ^ tit->first);
+        id.tb_ptr = reinterpret_cast<uintptr_t>(tit->second.data());
+        id.tb_ctrl = static_cast<uintptr_t>(tit->first);
+        id.epoch = 1ULL;
+        id.format_sig = 0x0104u;
+        return true;
+    }
+    bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+    bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, uint32_t* dst, uint32_t stride, gp::TileReadMeta& m) noexcept override {
+        m = gp::TileReadMeta{};
+        if (!peek_color_identity(sd, lod, t, m.id)) {
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + y * stride, 0, 1024u);
+            m.all_empty = true; m.uniform = true;
+            return true;
+        }
+        const auto& v = color[sd.stable_key][tkey(lod.k, t.x, t.y)];
+        for (uint32_t y = 0u; y < 256u; ++y) std::memcpy(dst + y * stride, v.data() + y * 256u, 1024u);
+        gp::analyze_bgra_tile_facts(dst, stride, m.all_empty, m.uniform, m.uniform_bgra, m.all_opaque);
+        return true;
+    }
+    bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t* dst, uint32_t stride, gp::MaskReadMeta& m) noexcept override {
+        m = gp::MaskReadMeta{};
+        for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + y * stride, 0, 256u);
+        m.uniform = true; m.uniform_a = 0u;
+        return true;
+    }
+};
+
+// CSP reference composite of ONE pixel through kernels_phase2_ref.cpp (Normal layer-color kernels).
+static uint32_t ref_px(const gp::ColorizeSpec& cz, uint32_t opacity, uint32_t src, uint32_t dst, int32_t comp_a, int32_t mk) {
+    PWBlockRender br{};
+    uint8_t s_rgb[4] = { static_cast<uint8_t>(src), static_cast<uint8_t>(src >> 8), static_cast<uint8_t>(src >> 16), 0u };
+    uint8_t s_gray   = static_cast<uint8_t>(src >> 16);
+    uint8_t s_a      = static_cast<uint8_t>(src >> 24);
+    uint8_t d_rgb[4] = { static_cast<uint8_t>(dst), static_cast<uint8_t>(dst >> 8), static_cast<uint8_t>(dst >> 16), 0u };
+    uint8_t d_a      = static_cast<uint8_t>(dst >> 24);
+    uint8_t m8       = static_cast<uint8_t>(mk < 0 ? 255 : mk);
+    br.src_rgb = cz.src_gray ? &s_gray : s_rgb;
+    br.src_alpha = &s_a; br.dst_rgb = d_rgb; br.dst_alpha = &d_a;
+    br.mask = (mk < 0) ? nullptr : &m8;
+    br.width = 1; br.height = 1; br.dst_mode = 1;
+    br.opacity = static_cast<int32_t>(opacity);
+    br.composite_alpha = comp_a;
+    br.use_layer_color = 1;
+    br.sub_color[0]  = static_cast<int32_t>((cz.sub_bgra >> 16) & 0xFFu);
+    br.sub_color[1]  = static_cast<int32_t>((cz.sub_bgra >> 8) & 0xFFu);
+    br.sub_color[2]  = static_cast<int32_t>(cz.sub_bgra & 0xFFu);
+    br.main_color[0] = static_cast<int32_t>((cz.main_bgra >> 16) & 0xFFu);
+    br.main_color[1] = static_cast<int32_t>((cz.main_bgra >> 8) & 0xFFu);
+    br.main_color[2] = static_cast<int32_t>(cz.main_bgra & 0xFFu);
+    br.tone_mode = cz.tone_mode;
+    br.draw_black = cz.ink_flags & 1u; br.draw_white = (cz.ink_flags >> 1) & 1u;
+    br.tone_flag_78 = (cz.ink_flags >> 2) & 1u; br.tone_flag_88 = (cz.ink_flags >> 3) & 1u;
+    br.color_threshold = cz.mono_thresh; br.alpha_threshold = cz.alpha_thresh;
+    br.alpha_threshold_en = cz.alpha_thr_en;
+    br.mask_threshold_en = 0;
+    if (cz.src_gray) ref_normal_gray_layer_color(&br); else ref_normal_rgb_layer_color(&br);
+    return static_cast<uint32_t>(d_rgb[0]) | (static_cast<uint32_t>(d_rgb[1]) << 8) | (static_cast<uint32_t>(d_rgb[2]) << 16) | (static_cast<uint32_t>(d_a) << 24);
+}
+
+// Pixel equality where every alpha-0 pixel is one value: CSP's ref_normal_blend_px writes RGB under a fully
+// transparent destination when comp_a == 0 && sa == 255 (composite_alpha off); the VM leaves it untouched.
+// Both are alpha 0 -> invisible, never sampled (Blend skips sa == 0, Store premultiplies to 0).
+static bool same_px(uint32_t a, uint32_t b) noexcept {
+    return a == b || ((a >> 24) == 0u && (b >> 24) == 0u);
+}
+
+// Same pixel through the VM opcodes: Colorize (opacity folded) -> Blend(Normal, 256, mask).
+static uint32_t vm_px(const gp::ColorizeSpec& cz, uint32_t opacity, uint32_t src, uint32_t dst, int32_t comp_a, int32_t mk) {
+    const gp::TileOp op = gp::make_colorize_op(cz, static_cast<uint16_t>(opacity));
+    const uint32_t s2 = gp::apply_colorize_op(op, src);
+    return gp_blend_pixel(dst, s2, 0u, 256u, mk < 0 ? 255u : static_cast<uint32_t>(mk), 255u, static_cast<uint32_t>(comp_a));
+}
+
+static gp::ColorizeSpec rand_spec(std::mt19937& rng, bool allow_athr) {
+    gp::ColorizeSpec c{};
+    c.mode = 1u;
+    c.tone_mode = static_cast<uint8_t>(rng() % 3u);
+    c.src_gray = static_cast<uint8_t>(rng() & 1u);
+    c.ink_flags = static_cast<uint8_t>(rng() & 0x0Fu);
+    if ((rng() & 3u) == 0u) c.ink_flags |= 0x03u; // both inks often
+    c.mono_thresh = static_cast<uint8_t>(1u + rng() % 255u);
+    c.alpha_thresh = static_cast<uint8_t>(1u + rng() % 255u);
+    c.alpha_thr_en = allow_athr ? static_cast<uint8_t>((rng() & 3u) == 0u) : 0u;
+    c.use_sub = 1u; c.use_main = static_cast<uint8_t>(rng() & 1u);
+    c.sub_bgra = 0xFF000000u | (rng() & 0x00FFFFFFu);
+    c.main_bgra = c.use_main ? (0xFF000000u | (rng() & 0x00FFFFFFu)) : 0xFFFFFFFFu;
+    c.alpha_only = c.alters_alpha() ? 1u : 0u;
+    return c;
+}
+
+} // namespace e82_pr1d
+
+static int run_e82_pr1d_tests() {
+    using namespace e82_pr1d;
+    std::printf("=== ENGINE 82 PR 1D: OPCODE COLORIZE (EXPRESSION COLOR + LAYER COLOR) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] E82-1D: %s\n", msg); ++fails; }
+    };
+
+    // ---------------- T1-PR1D: policy + Gate G3 resolver ----------------
+    {
+        constexpr gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
+        constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p1d.policy_hash(), "T1-PR1D current_default == pr1d_default");
+        chk(p1d.effective(gp::FeatureId::ExprGrayMono) == gp::Rung::Native && p1d.effective(gp::FeatureId::LayerColorTint) == gp::Rung::Native,
+            "T1-PR1D lifts bits 12 & 13 to Native");
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto fid = static_cast<gp::FeatureId>(i);
+            if (fid == gp::FeatureId::ExprGrayMono || fid == gp::FeatureId::LayerColorTint) continue;
+            chk(p1d.effective(fid) == p1c.effective(fid), "T1-PR1D other rungs unchanged vs pr1c");
+        }
+        chk(p1d.effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Stock && p1d.effective(gp::FeatureId::FolderLayerFx) == gp::Rung::Stock,
+            "T1-PR1D non-Layer-Color effects (Border/Tone/Extract Line) stay Stock");
+        chk(gp::feature_ini_bit(gp::FeatureId::ExprGrayMono) == 12u && gp::feature_ini_bit(gp::FeatureId::LayerColorTint) == 13u, "T1-PR1D kill bits 12/13");
+
+        gp::LayerFacts hdr{}; hdr.has_layer_fx_5de = true;
+        chk(gp::plan_layer(hdr, p1d).accepted(), "T1-PR1D 0x5DE leaf deferred at Header under pr1d");
+        chk(gp::plan_layer(hdr, p1c).rejected() && gp::plan_layer(hdr, p1c).inelig == gp::kIneligLayerFx5DE, "T1-PR1D pr1c keeps 0x5DE Stock");
+        const uint32_t k12 = ~(1u << 12), k13 = ~(1u << 13);
+        chk(gp::plan_layer(hdr, gp::FeaturePolicy::pr1d_default(k12)).inelig == gp::kIneligLayerFx5DE, "T1-PR1D kill bit 12 -> 0x5DE Stock (legacy bit)");
+        gp::LayerFacts fld = hdr; fld.is_folder = true;
+        chk(gp::plan_layer(fld, p1d).rejected() && gp::plan_layer(fld, p1d).inelig == gp::kIneligLayerFx5DE, "T1-PR1D folder 0x5DE (FolderLayerFx) stays Stock");
+        gp::LayerFacts lc_fold{}; lc_fold.is_folder = true; lc_fold.folder_layer_color = true;
+        chk(gp::plan_layer(lc_fold, p1d).rejected() && gp::plan_layer(lc_fold, p1d).inelig == gp::kIneligLayerFx5DE,
+            "T1-PR1D folder / passthrough-folder Layer Color stays Stock");
+        gp::LayerFacts vec5 = hdr; vec5.is_vector = true;
+        chk(gp::plan_layer(vec5, p1d).rejected(), "T1-PR1D lazy (vector) 0x5DE stays Stock");
+
+        gp::LayerFacts fin{}; fin.stage = gp::PlanStage::Final; fin.has_layer_fx_5de = true;
+        fin.colorize_tone = true; fin.colorize_verdict = gp::ColorizeVerdict::Lowered;
+        const gp::LayerPlan pf = gp::plan_layer(fin, p1d);
+        chk(pf.accepted() && pf.feature == gp::FeatureId::ExprGrayMono && pf.rung == gp::Rung::Native, "T1-PR1D tone layer lowers via ExprGrayMono");
+        chk(gp::plan_layer(fin, gp::FeaturePolicy::pr1d_default(k12)).inelig == gp::kIneligLayerFx5DE, "T1-PR1D kill bit 12 at Final -> Stock");
+        gp::LayerFacts tint{}; tint.stage = gp::PlanStage::Final; tint.colorize_tint = true; tint.colorize_verdict = gp::ColorizeVerdict::Lowered;
+        chk(gp::plan_layer(tint, p1d).accepted() && gp::plan_layer(tint, p1d).feature == gp::FeatureId::LayerColorTint, "T1-PR1D Layer Color lowers via LayerColorTint");
+        chk(gp::plan_layer(tint, gp::FeaturePolicy::pr1d_default(k13)).inelig == gp::kIneligLayerFx5DE, "T1-PR1D kill bit 13 -> Stock (legacy bit)");
+        chk(gp::plan_layer(tint, p1c).rejected(), "T1-PR1D pr1c: Layer Color is Stock (never rendered untinted)");
+        gp::LayerFacts stk = tint; stk.colorize_verdict = gp::ColorizeVerdict::Stock;
+        chk(gp::plan_layer(stk, p1d).rejected() && gp::plan_layer(stk, p1d).inelig == gp::kIneligLayerFx5DE, "T1-PR1D unverified colorize path -> Stock");
+        gp::LayerFacts unres = fin; unres.colorize_tone = false; unres.colorize_verdict = gp::ColorizeVerdict::Plain;
+        chk(gp::plan_layer(unres, p1d).rejected(), "T1-PR1D deferred 0x5DE never resolved -> Stock");
+        chk(p1d.policy_hash() != p1c.policy_hash() && gp::FeaturePolicy::pr1d_default(k12).policy_hash() != p1d.policy_hash() &&
+            gp::FeaturePolicy::pr1d_default(k13).policy_hash() != p1d.policy_hash(), "T1-PR1D kill bits change policy hash");
+        gp::LayerFacts mfb{}; mfb.stage = gp::PlanStage::Masks; mfb.mask_format_bad = true;
+        gp::LayerFacts cfb{}; cfb.stage = gp::PlanStage::Leaf; cfb.has_color_mipmap = true; cfb.color_format_bad = true;
+        chk(gp::plan_layer(mfb, p1d).inelig == gp::kIneligNonRgb8 && gp::plan_layer(cfb, p1d).inelig == gp::kIneligNonRgb8,
+            "T1-PR1D unsupported mask/color formats stay Stock under pr1d");
+
+        gp::ColorizeInputs in{}; gp::ColorizeSpec cz{};
+        chk(gp::resolve_colorize(in, cz) == gp::ColorizeVerdict::Plain && !cz.active(), "G3 plain layer -> Plain");
+        in.layer_color_on = true; in.has_color_0a = true; in.c0a[0] = 10; in.c0a[1] = 20; in.c0a[2] = 30;
+        in.has_color_0b = true; in.c0b[0] = 200; in.c0b[1] = 210; in.c0b[2] = 220;
+        chk(gp::resolve_colorize(in, cz) == gp::ColorizeVerdict::Lowered && cz.use_sub && !cz.use_main &&
+            cz.sub_bgra == 0xFF0A141Eu && cz.main_bgra == 0xFFFFFFFFu, "G3 0x0C+0x0A: sub = Layer Color; no main without a color plane (+0x88 fmt & 0x70)");
+        in.fmt_has_color = true;
+        chk(gp::resolve_colorize(in, cz) == gp::ColorizeVerdict::Lowered && cz.use_main && cz.main_bgra == 0xFFC8D2DCu, "G3 0x0B -> main color");
+        gp::ColorizeInputs w{}; w.has_5dd = true; w.expr = 1; w.expr_black = 0; w.expr_white = 1;
+        chk(gp::resolve_colorize(w, cz) == gp::ColorizeVerdict::Lowered && cz.use_sub && (cz.sub_bgra & 0xFFFFFFu) == 0xFFFFFFu,
+            "G3 0x5DD white-ink-only -> sub = white");
+        gp::ColorizeInputs t{}; t.tone_on = true; t.has_5dc = true; t.tone[0] = 1; t.flag160_1 = true; t.flag168_400 = true;
+        chk(gp::resolve_colorize(t, cz) == gp::ColorizeVerdict::Lowered && cz.tone_mode == 1 && cz.sub_bgra == 0xFF000000u &&
+            cz.main_bgra == 0xFFFFFFFFu && cz.alters_alpha(), "G3 Gray tone: black/white defaults, alters alpha");
+        t.tone[0] = 2; t.tone[4] = static_cast<int32_t>(0x00123456u); t.tone[5] = static_cast<int32_t>(0x7F000000u);
+        chk(gp::resolve_colorize(t, cz) == gp::ColorizeVerdict::Lowered && cz.mono_thresh == 1u && cz.alpha_thresh == 0x7Fu,
+            "G3 Mono thresholds = max(1, raw >> 24)");
+        gp::ColorizeInputs t2 = t; t2.flag168_400 = false;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 tone without [+0x168]&0x400 (LOD-dependent) -> Stock");
+        t2 = t; t2.opacity = 200;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 Mono + tone_flag_88 + opacity < 256 -> Stock");
+        t2 = t; t2.tone[7] = 1;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 alpha threshold -> Stock");
+        t2 = t; t2.blend_mode = 2;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 non-Normal blend -> Stock");
+        t2 = t; t2.rbpp = 0;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 alpha-only (Mono rbpp 0) source -> Stock");
+        t2 = t; t2.has_mask = true; t2.mask_thr_src = true;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 mask threshold -> Stock");
+        t2 = t; t2.has_fx_12c = true;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "G3 0x12C effect veto -> Stock");
+        t2 = t; t2.flag160_1 = false;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Plain, "G3 0x5DE without [+0x160]&1 / vector -> plain kernels");
+    }
+
+    // ---------------- T8: exhaustive luminance ----------------
+    {
+        uint64_t bad = 0u;
+        for (uint32_t r = 0u; r < 256u; ++r)
+            for (uint32_t g = 0u; g < 256u; ++g)
+                for (uint32_t b = 0u; b < 256u; ++b)
+                    if (gp_lum_bt601_csp(r, g, b) != ref_rgb_luminance_exported(r, g, b)) ++bad;
+        chk(bad == 0u, "T8 gp_lum_bt601_csp == CSP double luminance over all 256^3 = 16,777,216 RGB triples");
+        uint32_t magic_bad = 0u;
+        for (uint32_t x = 0u; x <= 65025u; ++x) {
+            if (x / 255u != static_cast<uint32_t>((static_cast<uint64_t>(x) * 0x80808081ULL) >> 39)) ++magic_bad;
+        }
+        chk(magic_bad == 0u, "T8 x/255 == (x*0x80808081)>>39 over the kernel range");
+        chk(gp_lum_bt601_csp(66, 142, 157) == 120u && gp_lum_bt601_csp(172, 42, 183) == 96u, "T8 the two exact-multiple exceptions");
+    }
+
+    // ---------------- T8: VM Colorize+Blend == kernels_phase2_ref.cpp ----------------
+    {
+        std::mt19937 rng(0xC010F12Eu);
+        uint64_t bad = 0u, n = 0u;
+        for (int it = 0; it < 4000000; ++it) {
+            const bool masked = (it & 3) == 0;
+            const gp::ColorizeSpec cz = rand_spec(rng, !masked);
+            const uint32_t op = (rng() & 1u) ? 256u : (rng() % 257u);
+            uint32_t src = rng();
+            if (cz.src_gray) { const uint32_t gg = (src >> 16) & 0xFFu; src = (src & 0xFF000000u) | gg | (gg << 8) | (gg << 16); }
+            const uint32_t dsel = rng() & 3u;
+            uint32_t dst = rng();
+            if (dsel == 0u) dst &= 0x00FFFFFFu; else if (dsel == 1u) dst |= 0xFF000000u;
+            const int32_t comp_a = static_cast<int32_t>(rng() & 1u);
+            const int32_t mk = masked ? static_cast<int32_t>(rng() & 0xFFu) : -1;
+            const uint32_t a = ref_px(cz, op, src, dst, comp_a, mk), b = vm_px(cz, op, src, dst, comp_a, mk);
+            if (!same_px(a, b)) {
+                if (bad < 3u) std::printf("  [FAIL] E82-1D T8 px mode=%u gray=%u ink=%X op=%u src=%08X dst=%08X ca=%d mk=%d ref=%08X vm=%08X\n",
+                    cz.tone_mode, cz.src_gray, cz.ink_flags, op, src, dst, comp_a, mk, a, b);
+                ++bad;
+            }
+            ++n;
+        }
+        for (uint32_t tm = 0u; tm < 3u; ++tm) {
+            for (uint32_t ink = 0u; ink < 16u; ++ink) {
+                gp::ColorizeSpec cz{}; cz.mode = 1u; cz.tone_mode = static_cast<uint8_t>(tm); cz.src_gray = 1u; cz.ink_flags = static_cast<uint8_t>(ink);
+                cz.mono_thresh = 128u; cz.alpha_thresh = 100u; cz.sub_bgra = 0xFF203040u; cz.main_bgra = 0xFFE0D0C0u; cz.use_sub = cz.use_main = 1u;
+                for (uint32_t a = 0u; a < 256u; ++a) for (uint32_t g = 0u; g < 256u; ++g) {
+                    const uint32_t src = (a << 24) | g | (g << 8) | (g << 16);
+                    const uint32_t op = (ink & 1u) ? 256u : 177u;
+                    if (!same_px(ref_px(cz, op, src, 0xFF6699CCu, 1, -1), vm_px(cz, op, src, 0xFF6699CCu, 1, -1))) ++bad;
+                    if (!same_px(ref_px(cz, op, src, 0x40112233u, 1, -1), vm_px(cz, op, src, 0x40112233u, 1, -1))) ++bad;
+                    if (!same_px(ref_px(cz, op, src, 0x00112233u, 0, -1), vm_px(cz, op, src, 0x00112233u, 0, -1))) ++bad;
+                    if (!same_px(ref_px(cz, op, src, 0x9A112233u, 0, -1), vm_px(cz, op, src, 0x9A112233u, 0, -1))) ++bad;
+                    n += 4u;
+                }
+            }
+        }
+        char msg[192];
+        std::snprintf(msg, sizeof(msg), "T8 Colorize+Blend == ref_normal_{rgb,gray}_layer_color over %llu samples (Gray/Mono inks, thresholds, Layer Color, masks)",
+                      static_cast<unsigned long long>(n));
+        chk(bad == 0u, msg);
+    }
+
+    // ---------------- T-A4: I-QUAD0 encoding ----------------
+    {
+        gp::ColorizeSpec cz{}; cz.mode = 1u; cz.use_sub = 1u; cz.sub_bgra = 0xFF112233u;
+        const gp::TileOp op = gp::make_colorize_op(cz, 256u);
+        chk(op.quad[0] == 0u && op.quad[1] == 0xFF112233u && op.op() == gp::OpCode::Colorize && !gp::op_quad0_is_pageref(op.op()) &&
+            !gp::op_produces_src(op.op()), "T-A4 Colorize quad[0] == 0, SubColor (top nibble 0xF) in quad[1]");
+    }
+
+    // ---------------- GPU: T8 DXBC parity, T-A4 merge pass, T-A8, T12 ----------------
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* dctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+                fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
+            }
+        }
+    }
+    chk(dev != nullptr && dctx != nullptr, "headless D3D11 device");
+    if (!dev || !dctx) return fails;
+
+    SimpleSrc src;
+    gp::SurfaceTable tbl;
+    std::mt19937 rng(0x1D1D1D1Du);
+    auto add_surf = [&](uint64_t key, bool gray, bool opaque) -> gp::SurfaceId {
+        gp::SurfaceDesc sd{};
+        sd.stable_key = key; sd.num_levels = 1u;
+        sd.levels[0].w = 256; sd.levels[0].h = 256; sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
+        sd.levels[0].format_sig = gray ? 0x0101u : 0x0104u;
+        sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+        e82_occ_set(sd, 0);
+        std::vector<uint32_t> px(65536u);
+        for (auto& p : px) {
+            uint32_t v = rng();
+            if (gray) { const uint32_t g = v & 0xFFu; v = (v & 0xFF000000u) | g | (g << 8) | (g << 16); }
+            p = v;
+        }
+        for (int i = 0; i < 300; ++i) px[static_cast<size_t>(rng() & 0xFFFFu)] &= 0x00FFFFFFu; // some transparent
+        if (opaque) for (auto& p : px) p |= 0xFF000000u;
+        src.color[key][SimpleSrc::tkey(0u, 0, 0)] = std::move(px);
+        return tbl.upsert(sd);
+    };
+    const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+    auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+    auto px_of = [&](uint64_t key) -> const std::vector<uint32_t>& { return src.color[key][SimpleSrc::tkey(0u, 0, 0)]; };
+
+    // GPU readback vs ref_interpret_tile (same pool) -> 0 diff; also returns the CPU pixels.
+    auto gpu_vs_cpu = [&](gp::GpuPlaybackEngine& eng, const gp::FrameScene& sc, gp::CompileOptions opt, std::vector<uint32_t>& cpu) -> uint64_t {
+        std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+        if (!eng.readback_frame_bgra(gpu, rw, rh) || rw < 256 || rh < 256) return ~0ULL;
+        opt.frame_origin = eng.frame_window().t0;
+        gp::FramePlan ref{}; gp::MemoHistory hist{};
+        gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
+        gp::CpuPageStore store{};
+        for (const auto& op : ref.ops) {
+            if (op.op() == gp::OpCode::Colorize) continue; // payload, never page refs (I-QUAD0)
+            for (int q = 0; q < 4; ++q) {
+                const gp::PageRef pr{ op.quad[q] };
+                gp::PagePool::PageKey pk{};
+                if (pr.kind() == gp::PageKind::Src && !store.color_pages.count(pr.bits)) {
+                    if (!eng.debug_pool().debug_lookup_color_key(pr, pk)) return ~0ULL - 1u;
+                    store.color_pages[pr.bits] = src.color[pk.surface_key][SimpleSrc::tkey(pk.lod, pk.tx, pk.ty)];
+                }
+            }
+        }
+        if (ref.programs.empty()) return ~0ULL - 2u;
+        gp::ref_interpret_tile(ref.programs[0], ref.ops, store, cpu);
+        uint64_t bad = 0u;
+        for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x)
+            if (gpu[static_cast<size_t>(y) * rw + x] != cpu[y * 256u + x]) ++bad;
+        return bad;
+    };
+    const uint64_t unknown0 = gp::g_ref_unknown_op_total.load();
+
+    // T8 GPU: paper + colorized layer over 48 specs: GPU == ref_interpret_tile == kernels_phase2_ref.
+    {
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, dctx, 0xD100ULL, e82_legacy_budget(256), e82_test_vram()), "engine init");
+        const gp::SurfaceId s_rgb = add_surf(0xD1001ULL, false, false), s_gray = add_surf(0xD1002ULL, true, false);
+        uint64_t gpu_bad = 0u, ref_bad = 0u; uint32_t cases = 0u;
+        for (uint32_t c = 0u; c < 48u; ++c) {
+            gp::ColorizeSpec cz = rand_spec(rng, true);
+            cz.tone_mode = static_cast<uint8_t>(c % 3u); cz.src_gray = static_cast<uint8_t>((c / 3u) & 1u);
+            cz.ink_flags = static_cast<uint8_t>(((c / 6u) & 0x03u) | ((c & 8u) ? 0x0Cu : 0u));
+            cz.alpha_only = cz.alters_alpha() ? 1u : 0u;
+            const uint16_t lop = (c & 1u) ? uint16_t{ 256u } : static_cast<uint16_t>(64u + c * 3u);
+            gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xD100ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00C8A064u; paper.layer_id = 1ULL;
+            gp::LayerState l{}; l.kind = gp::NodeKind::Raster; l.color = cz.src_gray ? s_gray : s_rgb; l.layer_id = 2ULL; l.opacity = lop; l.colorize = cz;
+            sc.layers = { paper, l };
+            gp::CompileOptions opt{ false, false, false, false };
+            auto fr = eng.render(sc, tbl, win, src, 2000u, opt, false, seq_for);
+            if (!fr.ok) { ++gpu_bad; continue; }
+            std::vector<uint32_t> cpu;
+            gpu_bad += gpu_vs_cpu(eng, sc, opt, cpu);
+            const auto& lpx = px_of(cz.src_gray ? 0xD1002ULL : 0xD1001ULL);
+            if (cpu.size() != 65536u) { ++ref_bad; continue; }
+            for (uint32_t i = 0u; i < 65536u; ++i) {
+                if (cpu[i] != ref_px(cz, lop, lpx[i], 0xFFC8A064u, 1, -1)) ++ref_bad;
+            }
+            ++cases;
+        }
+        chk(cases == 48u && gpu_bad == 0u, "T8 GPU TileVmCS DXBC == C++ ref_interpret_tile (0 diff) over 48 Colorize specs (RGB/Gray/Mono x inks x thresholds)");
+        chk(ref_bad == 0u, "T8 ref_interpret_tile == kernels_phase2_ref.cpp layer-color composite (0 diff)");
+    }
+
+    // T-A4 merge pass + T-A8 occlusion / clip base / isolated folder memo + T12 keys.
+    {
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, dctx, 0xD200ULL, e82_legacy_budget(256), e82_test_vram()), "engine init 2");
+        const gp::SurfaceId s_bot = add_surf(0xD2001ULL, false, true), s_top = add_surf(0xD2002ULL, false, true);
+        const gp::SurfaceId s_c1 = add_surf(0xD2003ULL, false, false), s_c2 = add_surf(0xD2004ULL, false, false);
+        gp::ColorizeSpec white_ink{}; white_ink.mode = 1u; white_ink.tone_mode = 1u; white_ink.ink_flags = 0x6u; // Gray, draw_white only, flag78 -> a = a*lum/255
+        white_ink.sub_bgra = 0xFF000000u; white_ink.main_bgra = 0xFFFFFFFFu; white_ink.use_sub = white_ink.use_main = 1u;
+        white_ink.alpha_only = 1u;
+        chk(white_ink.alters_alpha(), "T-A8 single-ink Gray alters alpha");
+
+        // (a) occlusion: an opaque top layer culls the bottom; an alpha-altering colorized top must not.
+        auto count_src = [&]() { uint32_t n = 0u; for (const auto& o : eng.debug_plan().ops) n += (o.op() == gp::OpCode::Src); return n; };
+        gp::FrameScene occ{}; occ.canvas_w = 256; occ.canvas_h = 256; occ.doc_id = 0xD200ULL;
+        gp::LayerState b{}; b.kind = gp::NodeKind::Raster; b.color = s_bot; b.layer_id = 11ULL;
+        gp::LayerState t = b; t.color = s_top; t.layer_id = 12ULL;
+        occ.layers = { b, t };
+        gp::CompileOptions oopt{ false, true, false, false };
+        auto r0 = eng.render(occ, tbl, win, src, 2000u, oopt, false, seq_for);
+        const uint32_t plain_src = count_src();
+        occ.layers[1].colorize = white_ink;
+        auto r1 = eng.render(occ, tbl, win, src, 2000u, oopt, false, seq_for);
+        std::vector<uint32_t> cpu;
+        const uint32_t col_src = count_src();
+        chk(r0.ok && r1.ok && plain_src == 1u && col_src == 2u && gpu_vs_cpu(eng, occ, oopt, cpu) == 0u,
+            "T-A8 alpha-altering Colorize disables occlusion culling (layer below stays, GPU == CPU)");
+        {
+            const auto& bp = px_of(0xD2001ULL);
+            const auto& tp = px_of(0xD2002ULL);
+            uint64_t bad = 0u;
+            for (uint32_t i = 0u; i < 65536u; ++i) {
+                const uint32_t base = gp_blend_pixel(0x00FFFFFFu, bp[i], 0u, 256u, 255u, 255u, 1u);
+                const uint32_t exp  = ref_px(white_ink, 256u, tp[i], base, 1, -1);
+                if (cpu.size() != 65536u || cpu[i] != exp) ++bad;
+            }
+            chk(bad == 0u, "T-A8 occlusion scene == CSP reference (background visible behind transparentized pixels)");
+        }
+
+        // (b) clip base: tinted base seeds the clip buffer (Push -> Src -> Colorize -> Blend), clipped layer on top.
+        gp::FrameScene clip{}; clip.canvas_w = 256; clip.canvas_h = 256; clip.doc_id = 0xD200ULL;
+        gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00808080u; paper.layer_id = 20ULL;
+        gp::ColorizeSpec tint{}; tint.mode = 1u; tint.use_sub = 1u; tint.use_main = 1u; tint.sub_bgra = 0xFF1040C0u; tint.main_bgra = 0xFFF0E0A0u;
+        gp::LayerState cb{}; cb.kind = gp::NodeKind::Raster; cb.color = s_c1; cb.layer_id = 21ULL; cb.colorize = tint;
+        gp::LayerState cl{}; cl.kind = gp::NodeKind::Raster; cl.color = s_c2; cl.layer_id = 22ULL; cl.flags = gp::kNodeClipped; cl.opacity = 200u;
+        clip.layers = { paper, cb, cl };
+        gp::CompileOptions copt{ false, false, false, false };
+        auto rc = eng.render(clip, tbl, win, src, 2000u, copt, false, seq_for);
+        bool order_ok = false;
+        {
+            const auto& ops = eng.debug_plan().ops;
+            for (size_t i = 0; i + 3 < ops.size(); ++i) {
+                if (ops[i].op() == gp::OpCode::Push && ops[i + 1].op() == gp::OpCode::Src && ops[i + 2].op() == gp::OpCode::Colorize &&
+                    ops[i + 3].op() == gp::OpCode::Blend) order_ok = true;
+            }
+        }
+        chk(rc.ok && order_ok && gpu_vs_cpu(eng, clip, copt, cpu) == 0u, "T-A8 clip base: Push -> Src -> Colorize -> Blend (emit_single_raw_into_acc), GPU == CPU");
+        {
+            const auto& p1 = px_of(0xD2003ULL);
+            const auto& p2 = px_of(0xD2004ULL);
+            uint64_t bad = 0u;
+            for (uint32_t i = 0u; i < 65536u; ++i) {
+                uint32_t buf = ref_px(tint, 256u, p1[i], 0x00FFFFFFu, 1, -1);
+                buf = gp_blend_pixel(buf, p2[i], 0u, 200u, 255u, 255u, 0u);
+                const uint32_t exp = gp_blend_pixel(0xFF808080u, buf, 0u, 256u, 255u, 255u, 1u);
+                if (cpu.size() != 65536u || cpu[i] != exp) ++bad;
+            }
+            chk(bad == 0u, "T-A8 clip group with colorized base == expected tinted composite");
+        }
+        gp::FrameScene clip_lo = clip; clip_lo.layers[1].opacity = 180u;
+        chk(gp::colorized_clip_base_needs_stock(clip_lo) && !gp::colorized_clip_base_needs_stock(clip),
+            "T-A8 colorized clip base with opacity < 256 -> Stock");
+
+        // (c) isolated folder with Colorize: cold render == memo hit, no double tint; T-A4 merge pass resolves SaveSrc.
+        gp::FrameScene fs{}; fs.canvas_w = 256; fs.canvas_h = 256; fs.doc_id = 0xD200ULL;
+        gp::LayerState fpaper = paper; fpaper.layer_id = 30ULL;
+        gp::LayerState fold{}; fold.kind = gp::NodeKind::FolderIsolated; fold.layer_id = 31ULL; fold.opacity = 230u;
+        gp::ColorizeSpec ftint = tint; ftint.sub_bgra = 0xFF112233u; // top nibble 0xF in quad[1]
+        fold.colorize = ftint;
+        gp::LayerState k1{}; k1.kind = gp::NodeKind::Raster; k1.color = s_c1; k1.layer_id = 32ULL;
+        gp::LayerState k2{}; k2.kind = gp::NodeKind::Raster; k2.color = s_c2; k2.layer_id = 33ULL; k2.blend = 2u;
+        gp::LayerState k3 = k1; k3.layer_id = 34ULL; k3.opacity = 120u; k3.blend = 8u;
+        fs.layers = { fpaper, fold, k1, k2, k3 };
+        fs.layers[1].subtree_end = 5u;
+        gp::CompileOptions mopt{ true, false, false, false };
+        std::vector<uint32_t> cold;
+        auto f0 = eng.render(fs, tbl, win, src, 2000u, mopt, false, seq_for);
+        bool order_fold = false;
+        {
+            const auto& ops = eng.debug_plan().ops;
+            for (size_t i = 0; i + 1 < ops.size(); ++i)
+                if (ops[i].op() == gp::OpCode::PopSrc && ops[i + 1].op() == gp::OpCode::Colorize) order_fold = true;
+        }
+        chk(f0.ok && order_fold && gpu_vs_cpu(eng, fs, mopt, cold) == 0u, "T-A8 isolated folder: PopSrc -> Colorize (cold), GPU == CPU");
+        uint32_t hits = 0u; bool saved = false, quad_ok = true;
+        for (int f = 0; f < 4; ++f) {
+            auto fr = eng.render(fs, tbl, win, src, 2000u, mopt, false, seq_for);
+            if (!fr.ok) quad_ok = false;
+            const auto& pl = eng.debug_plan();
+            hits += pl.tiles_folder_memo_hit;
+            for (size_t i = 0; i < pl.ops.size(); ++i) {
+                if (pl.ops[i].op() == gp::OpCode::SaveSrc && i > 0 && pl.ops[i - 1].op() == gp::OpCode::Colorize) saved = true;
+                if (pl.ops[i].op() == gp::OpCode::Colorize && (pl.ops[i].quad[0] != 0u || pl.ops[i].quad[1] != 0xFF112233u)) quad_ok = false;
+            }
+        }
+        std::vector<uint32_t> gpu_hit; int32_t hw = 0, hh = 0;
+        eng.readback_frame_bgra(gpu_hit, hw, hh);
+        chk(saved && quad_ok, "T-A4 merge pass: SaveSrc right after Colorize resolved; Colorize keeps quad[0]==0 / quad[1]==0xFF112233 (no PendingMemo OOB)");
+        uint64_t hit_bad = 0u;
+        if (hw >= 256 && hh >= 256 && cold.size() == 65536u) {
+            for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x)
+                if (gpu_hit[static_cast<size_t>(y) * hw + x] != cold[y * 256u + x]) ++hit_bad;
+        } else {
+            hit_bad = ~0ULL;
+        }
+        chk(hits > 0u && hit_bad == 0u, "T-A8 folder memo hit == cold render (0 diff, no double tint)");
+
+        // ---------------- T12 / T-A12: I-KEY-COMPLETE ----------------
+        auto keys_of = [&](const gp::FrameScene& s, gp::ContentKey& root, gp::ContentKey& folder) {
+            gp::FramePlan pl{}; gp::MemoHistory hist{};
+            gp::CompileOptions o{ true, false, false, false };
+            gp::compile_frame(s, tbl, win, eng.debug_pool(), hist, o, pl);
+            root = pl.programs.empty() ? gp::ContentKey{} : pl.programs[0].root_key;
+            folder = gp::ContentKey{};
+            for (const auto& kv : hist.by_tile) if (!kv.second.folder_keys.empty()) folder = kv.second.folder_keys[0];
+        };
+        gp::ContentKey r_base{}, f_base{};
+        keys_of(fs, r_base, f_base);
+        chk(!f_base.empty(), "T12 folder key recorded");
+        const uint64_t h_base = gp::scene_colorize_hash(fs);
+        auto mutate = [&](const char* what, auto&& fn) {
+            gp::FrameScene m = fs; fn(m.layers[1].colorize);
+            gp::ContentKey r{}, f{};
+            keys_of(m, r, f);
+            const uint64_t h = gp::scene_colorize_hash(m);
+            char msg[192];
+            std::snprintf(msg, sizeof(msg), "T12/T-A12 %s invalidates scope_h (root key), fh (folder key), rmiss bit 10 and preplan_match", what);
+            chk(r != r_base && f != f_base && !f.empty() && h != h_base &&
+                gp::colorize_reuse_miss(h_base, h) == gp::kReuseMissColorize && !gp::colorize_preplan_ok(h_base, h) &&
+                gp::colorize_reuse_miss(h, h) == 0u && gp::colorize_preplan_ok(h, h), msg);
+        };
+        mutate("MainColor", [](gp::ColorizeSpec& c) { c.main_bgra ^= 0x000100u; });
+        mutate("SubColor", [](gp::ColorizeSpec& c) { c.sub_bgra ^= 0x010000u; });
+        mutate("mono_thresh", [](gp::ColorizeSpec& c) { c.mono_thresh = 77u; });
+        mutate("use_main", [](gp::ColorizeSpec& c) { c.use_main = 0u; });
+        mutate("use_sub", [](gp::ColorizeSpec& c) { c.use_sub = 0u; });
+        gp::FrameScene lm = clip; lm.layers[1].colorize.main_bgra ^= 1u;
+        gp::ContentKey ra{}, rb{}, fa{}, fb{};
+        keys_of(clip, ra, fa); keys_of(lm, rb, fb);
+        chk(ra != rb && gp::scene_colorize_hash(lm) != gp::scene_colorize_hash(clip), "T12 leaf Colorize spec change invalidates scope_h / root key");
+    }
+    chk(gp::g_ref_unknown_op_total.load() == unknown0, "ref_interpret_tile executed every Colorize op (no unknown-op trap)");
+
+    dctx->Release();
+    dev->Release();
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -21868,6 +22395,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_lower_seam_tests", run_e82_lower_seam_tests());
     fails += report_suite_fails("run_e82_pr1b_tests", run_e82_pr1b_tests());
     fails += report_suite_fails("run_e82_pr1c_tests", run_e82_pr1c_tests());
+    fails += report_suite_fails("run_e82_pr1d_tests", run_e82_pr1d_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);

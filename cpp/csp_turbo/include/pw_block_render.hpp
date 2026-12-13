@@ -81,6 +81,7 @@ void ref_template_blend_rgb(PWBlockRender* br, int32_t blend_mode);
 
 // Phase 2 reference scalar kernels (Light Table / Layer Color, Grayscale, Copy Mode 30, Zoom-out, Alpha-only)
 void ref_normal_rgb_layer_color(PWBlockRender* br);
+uint32_t ref_rgb_luminance_exported(uint32_t r, uint32_t g, uint32_t b); // 0x1421267E0 (PR 1D T8)
 void ref_normal_gray_plain(PWBlockRender* br);
 void ref_normal_gray_layer_color(PWBlockRender* br);
 void ref_copy_mode30_full(PWBlockRender* br);

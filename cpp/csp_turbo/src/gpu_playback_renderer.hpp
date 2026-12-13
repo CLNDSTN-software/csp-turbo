@@ -1521,6 +1521,12 @@ public:
             max_mip = std::max<uint8_t>(max_mip, static_cast<uint8_t>(d.num_levels - 1u));
         }
         out_scene.max_csp_mip = any_color ? max_mip : gp::kMaxLod;
+        // PR 1D (I-COLORIZE-ALPHA): a colorized clip-group base is tinted raw (opacity 256) and the group Blend
+        // applies its opacity; CSP folds opacity into the eval. Only identical when the base opacity is 256.
+        if (gp::colorized_clip_base_needs_stock(out_scene)) {
+            out_scene.ineligible.feature_mask |= gp::kIneligLayerFx5DE;
+        }
+        out_scene.colorize_hash = gp::scene_colorize_hash(out_scene);
         return !out_scene.ineligible.any();
     }
 
@@ -1597,6 +1603,8 @@ private:
         const uint8_t* cache_mipmap = nullptr; // [layer+0xB8]
         int32_t  cache_ox = 0, cache_oy = 0;   // [+0x180]+[+0x188], [+0x184]+[+0x18C]
         int32_t  off[8]{};                     // [+0x180, +0x184, +0x188, +0x18C, +0x190, +0x194, +0x198, +0x19C]
+        // PR 1D Gate G3 property table (raw inputs of gp::resolve_colorize).
+        gp::ColorizeInputs cz{};
     };
 
     static void read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
@@ -1687,6 +1695,94 @@ private:
         }
     }
 
+    // PR 1D Gate G3 (I-PROP-TABLE): raw layer-color / tone inputs, verified against CSP 5.2.1.0 disassembly.
+    //   PropID 0x000C int   Layer Color on            PWLayerRenderer::GetLayerColor 0x1425A97D0 via 0x1423D9B00
+    //   PropID 0x000A color Layer Color  -> +0x54 sub_color   (0x1423DA960 -> SetSubColor 0x14349A710)
+    //   PropID 0x000B color Sub Color    -> +0x60 main_color  (0x1423DB5A0 -> SetMainColor 0x14349A9F0), only
+    //                       when ([layer+0x88]->+0x98 & 0x70) (offscreen has a color/gray plane; 0x141A46BD0)
+    //   PropID 0x05DD {int expr, draw_black, draw_white} (0x1423DA530): Layer Color off && expr && !black &&
+    //                       white -> sub_color = white
+    //   PropID 0x05DE int   tone gate (0x1423DB6A0); PropID 0x05DC 32-byte tone spec (0x1423DB080 ->
+    //                       SetToneParams 0x14349A7B0): {+0 tone_mode -> +0x6C, +4 draw_black -> +0x70,
+    //                       +8 draw_white -> +0x74, +0xC -> +0x78, +0x10 color thr (PWColor) -> +0x7C,
+    //                       +0x14 alpha thr -> +0x80, +0x18 -> +0x88, +0x1C alpha_threshold_en -> +0x84}
+    //   PropID 0x05DF/0x05E0/0x05E1 mask-threshold source (0x1423D9BF0) -> +0x8C/+0x90
+    //   [layer+0x160]&1 or PropID 0x14 (vector) enables the tone; [layer+0x168]&0x400 keeps it at mip LOD > 0.
+    // Not part of PR 1D (stay Stock): PropID 0x0640 Show Mask Area ([+0x17C]&2) and passthrough / folder
+    // Layer Color; Border / Tone / Extract Line effects live behind PropID 0x12C / cb50 (leaf_fx_unsupported).
+    void read_colorize_inputs(const uint8_t* layer, LayerPod& p) const noexcept {
+        gp::ColorizeInputs& c = p.cz;
+        c = gp::ColorizeInputs{};
+        auto* ml = const_cast<uint8_t*>(layer);
+        int32_t iv = 0;
+        if (fn_get_prop_int_(ml, 0x0C, &iv) != 0 && iv != 0) c.layer_color_on = true;
+        if (c.layer_color_on && fn_get_prop_color_) {
+            uint32_t raw[3]{};
+            if (fn_get_prop_color_(ml, 0x0A, raw) != 0) {
+                c.has_color_0a = true;
+                for (int k = 0; k < 3; ++k) c.c0a[k] = static_cast<uint8_t>(raw[k] >> 24);
+            }
+            uint32_t raw_b[3]{};
+            if (fn_get_prop_color_(ml, 0x0B, raw_b) != 0) {
+                c.has_color_0b = true;
+                for (int k = 0; k < 3; ++k) c.c0b[k] = static_cast<uint8_t>(raw_b[k] >> 24);
+            }
+        }
+        const uint8_t* pl = nullptr;
+        if (!c.layer_color_on && find_prop_payload_seh(layer, 0x5DD, pl) && pl) {
+            int32_t t3[3]{};
+            if (copy_bytes_seh(pl, t3, sizeof(t3))) {
+                c.has_5dd = true; c.expr = t3[0]; c.expr_black = t3[1]; c.expr_white = t3[2];
+            }
+        }
+        iv = 0;
+        if (fn_get_prop_int_(ml, 0x5DE, &iv) != 0 && iv != 0) c.tone_on = true;
+        if (c.tone_on && find_prop_payload_seh(layer, 0x5DC, pl) && pl) {
+            int32_t t8[8]{};
+            if (copy_bytes_seh(pl, t8, sizeof(t8))) {
+                c.has_5dc = true;
+                for (int k = 0; k < 8; ++k) c.tone[k] = t8[k];
+            }
+        }
+        if (c.layer_color_on || c.tone_on || (c.has_5dd && c.expr != 0)) {
+            iv = 0;
+            const bool m5e0 = (fn_get_prop_int_(ml, 0x5E0, &iv) != 0 && iv != 0);
+            iv = 0;
+            const bool m5e1 = (fn_get_prop_int_(ml, 0x5E1, &iv) != 0 && iv == 1);
+            c.mask_thr_src = m5e0 || m5e1;
+        }
+        uint32_t f160 = 0u, f168 = 0u, fmt88 = 0u;
+        if (read_u32_seh(layer + 0x160, f160)) c.flag160_1 = (f160 & 1u) != 0u;
+        if (read_u32_seh(layer + 0x168, f168)) c.flag168_400 = (f168 & 0x400u) != 0u;
+        const uint8_t* off88 = nullptr;
+        if (read_ptr_at_seh(layer + 0x88, off88) && off88 && read_u32_seh(off88 + 0x98, fmt88)) {
+            c.fmt_has_color = (fmt88 & 0x70u) != 0u;
+        }
+        c.is_vector  = p.is_vector;
+        c.has_fx_12c = p.is_fx_prop;
+        c.opacity    = static_cast<uint16_t>(std::min<uint32_t>(p.opacity, 256u));
+        c.blend_mode = static_cast<uint8_t>(std::min<uint32_t>(p.blend_mode, 255u));
+    }
+
+    static bool copy_bytes_seh(const uint8_t* src, void* dst, size_t n) noexcept {
+        __try {
+            std::memcpy(dst, src, n);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_u32_seh(const uint8_t* addr, uint32_t& out) noexcept {
+        out = 0u;
+        __try {
+            out = *reinterpret_cast<const uint32_t*>(addr);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     bool read_layer_pod_seh(const uint8_t* layer, LayerPod& p) const noexcept {
         p = LayerPod{};
         if (!layer) return false;
@@ -1745,6 +1841,7 @@ private:
                 p.is_fx_prop = (ok_fx != 0 && sp_fx.ptr != nullptr);
                 if (sp_fx.ptr || sp_fx.ctrl) fn_sp_dtor_(&sp_fx);
             }
+            read_colorize_inputs(layer, p);
 
             if (p.prop_840 != 0 && !p.is_3d) {
                 BoostSharedPtr sp_xf{ nullptr, nullptr };
@@ -2088,7 +2185,8 @@ private:
             facts.is_folder        = is_folder;
             facts.is_paper         = is_paper;
             facts.inactive_cel     = inactive_cel;
-            facts.has_layer_fx_5de = (lp.prop_5de != 0) || (lp.prop_0c != 0);
+            facts.has_layer_fx_5de   = (lp.prop_5de != 0);
+            facts.folder_layer_color = is_folder && lp.cz.layer_color_on; // PR 1D: folder Layer Color -> Stock
             facts.has_prop_640     = (lp.prop_640 != 0);
             facts.is_3d            = lp.is_3d;
             facts.is_vector        = lp.is_vector;
@@ -2221,6 +2319,24 @@ private:
                     facts.has_world_xform  = !node_xf.is_identity();
                     facts.has_mask_surface = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
                     facts.lazy_feature     = lazy_feat;
+                    {
+                        gp::ColorizeInputs ci = lp.cz;
+                        ci.rbpp     = ci.fmt_has_color ? 4u : 0u;
+                        ci.has_mask = facts.has_mask_surface;
+                        gp::ColorizeSpec cz{};
+                        const gp::ColorizeVerdict v = gp::resolve_colorize(ci, cz);
+                        if (is_lazy && v != gp::ColorizeVerdict::Plain) {
+                            gp::LayerPlan r{};
+                            r.action = gp::PlanAction::Reject;
+                            r.inelig = gp::kIneligLayerFx5DE;
+                            apply_plan(r, 7u, is_lazy, lazy_mask, facts.has_world_xform);
+                            return false;
+                        }
+                        facts.colorize_verdict = v;
+                        facts.colorize_tone    = ci.tone_on;
+                        facts.colorize_tint    = ci.layer_color_on ||
+                                                 (ci.has_5dd && ci.expr != 0 && ci.expr_black == 0 && ci.expr_white != 0);
+                    }
                     plan = gp::plan_layer(facts, policy_);
                     if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform); return false; }
                 }
@@ -2381,6 +2497,28 @@ private:
             facts.has_world_xform  = !node_xf.is_identity();
             facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
             facts.lazy_feature     = lazy_feat;
+            {
+                // PR 1D: resolve CSP's PWBlockRender layer-color / tone setup for this leaf (Gate G3).
+                gp::ColorizeInputs ci = lp.cz;
+                const gp::SurfaceDesc* csd = ws.surfaces->get(c_sid);
+                ci.rbpp     = csd ? (csd->levels[0].format_sig & 0xFFu) : 4u;
+                ci.has_mask = facts.has_mask_surface;
+                gp::ColorizeSpec cz{};
+                gp::ColorizeVerdict v = gp::resolve_colorize(ci, cz);
+                if (is_lazy && v != gp::ColorizeVerdict::Plain) {
+                    // CSP-rendered lazy caches are not colorized by us (unverified) -> Stock.
+                    gp::LayerPlan r{};
+                    r.action = gp::PlanAction::Reject;
+                    r.inelig = gp::kIneligLayerFx5DE;
+                    apply_plan(r, 7u, is_lazy, lazy_mask, facts.has_world_xform);
+                    return false;
+                }
+                facts.colorize_verdict = v;
+                facts.colorize_tone    = ci.tone_on;
+                facts.colorize_tint    = ci.layer_color_on ||
+                                         (ci.has_5dd && ci.expr != 0 && ci.expr_black == 0 && ci.expr_white != 0);
+                if (v == gp::ColorizeVerdict::Lowered) ls.colorize = cz;
+            }
             plan = gp::plan_layer(facts, policy_);
             if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform); return false; }
             ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
@@ -2811,6 +2949,7 @@ public:
             return;
         }
         update_doc_te_bloom(doc_id, pre_surfaces_);
+        latest_colorize_h_ = pre_scene_.colorize_hash; // PR 1D (I-KEY-COMPLETE)
 
         gp::CompileOptions copt{};
         copt.enable_memo      = true;
@@ -2833,6 +2972,7 @@ public:
         pre_doc_id_      = doc_id;
         pre_content_gen_ = content_gen;
         pre_tile_seq_    = tile_write_seq;
+        pre_colorize_h_  = pre_scene_.colorize_hash;
         pre_layers_tot_  = l_tot;
         pre_layers_vis_  = l_vis;
         pre_pool_ctx_    = &leaf_pool;
@@ -3060,6 +3200,7 @@ public:
             if (!engine_.is_ready() || engine_.device_gen() != last_rendered_dev_gen_) rmiss |= (1u << 7);
             if (pre_job_.prepared)                                                rmiss |= (1u << 8);
             if (want_parity_dump_.load(std::memory_order_relaxed))                rmiss |= (1u << 9);
+            rmiss |= gp::colorize_reuse_miss(last_rendered_colorize_h_, latest_colorize_h_); // bit 10 (PR 1D)
             if (rmiss == 0u) {
                 stats.same_frame_reuses.fetch_add(1, std::memory_order_relaxed);
                 if (win != last_rendered_win_) {
@@ -3128,6 +3269,7 @@ public:
             snap.hide_draft == last_rendered_hide_draft_ &&
             pre_job_.full_win == win &&
             !pre_job_.has_stale &&            // I-UI-ORDER: Stale lazy tile -> materialize() first
+            gp::colorize_preplan_ok(pre_colorize_h_, latest_colorize_h_) && // I-KEY-COMPLETE (PR 1D)
             !win.empty() &&
             !want_parity_dump_.load(std::memory_order_relaxed);
 
@@ -3178,6 +3320,7 @@ public:
                 return PaintVerdict::FallbackStock;
             }
             update_doc_te_bloom(doc_id, surf_scratch_);
+            latest_colorize_h_ = scene_scratch_.colorize_hash; // PR 1D (I-KEY-COMPLETE)
             doc_max_mip_doc_ = doc_id;
             doc_max_mip_     = scene_scratch_.max_csp_mip;
             if (const uint8_t capped = gp::cap_composite_lod(view_mip, doc_max_mip_); capped != lod_k) {
@@ -3307,6 +3450,7 @@ public:
         // Snapshot rendered frame identity for Same-Frame Zero-Work Reuse + next Async Pre-Plan
         last_rendered_doc_id_      = doc_id;
         last_rendered_content_gen_ = content_gen;
+        last_rendered_colorize_h_  = active_scene->colorize_hash;
         last_rendered_tile_seq_    = tile_write_seq;
         last_rendered_dev_gen_     = engine_.device_gen();
         last_rendered_cw_          = snap.canvas_w;
@@ -3886,6 +4030,7 @@ private:
         pre_doc_id_      = 0ULL;
         pre_content_gen_ = 0ULL;
         pre_tile_seq_    = 0ULL;
+        pre_colorize_h_  = ~0ULL;
     }
 
     void stop_preplan_worker() noexcept {
@@ -4020,6 +4165,10 @@ private:
     // Phase 2A: Same-Frame Zero-Work Reuse snapshot
     uint64_t                  last_rendered_doc_id_      = 0ULL;
     uint64_t                  last_rendered_content_gen_ = 0ULL;
+    // PR 1D (I-KEY-COMPLETE): scene_colorize_hash of the last rendered scene and of the newest scene built
+    // (render path or async pre-plan); a difference forces rmiss bit 10 and fails preplan_match.
+    uint64_t                  last_rendered_colorize_h_  = 0ULL;
+    uint64_t                  latest_colorize_h_         = 0ULL;
     uint64_t                  last_rendered_tile_seq_    = 0ULL;
     uint64_t                  last_rendered_dev_gen_     = 0ULL;
     int32_t                   last_rendered_cw_          = 0;
@@ -4052,6 +4201,7 @@ private:
     void*                              pre_model_ctrl_  = nullptr;
     uint64_t                           pre_doc_id_      = 0ULL;
     uint64_t                           pre_content_gen_ = 0ULL;
+    uint64_t                           pre_colorize_h_  = ~0ULL;
     uint64_t                           pre_tile_seq_    = 0ULL;
     uint32_t                           pre_layers_tot_  = 0u;
     uint32_t                           pre_layers_vis_  = 0u;
