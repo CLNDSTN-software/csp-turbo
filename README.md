@@ -19,7 +19,7 @@ CSP-Turbo trades extra RAM, burst multi-core CPU, and optional disk space for lo
 | CPU | x64 CPU with **AVX2** support (Intel 4th-gen Core / 2013 or newer, AMD Excavator / Ryzen or newer), 4 physical cores | 6 to 8+ physical cores with AVX2 |
 | RAM | 8 GB (lower cache limits in `csp_turbo.ini` on large files) | 16 GB for illustration; 32 GB+ for long 4K animations or 3D-heavy canvases |
 | Storage | 50 MB for plugin and logs | SSD with 2 GB+ free for Time-Travel History (`%LOCALAPPDATA%\CSP-Turbo\`) |
-| GPU (optional) | Any GPU supported by Clip Studio Paint | Direct3D 11 GPU with 4 GB+ VRAM for experimental GPU keyframe transforms and 3D layer acceleration |
+| GPU (optional) | Any GPU supported by Clip Studio Paint | Direct3D 11 GPU with 4 GB+ VRAM for experimental full GPU animation playback, GPU keyframe transforms, and 3D layer acceleration |
 
 If you update Clip Studio Paint to a newer version that does not have a verified symbol map yet, CSP-Turbo starts in safe stock passthrough mode so Clip Studio Paint opens normally.
 
@@ -28,7 +28,7 @@ If you update Clip Studio Paint to a newer version that does not have a verified
 - **RAM (caches and buffer pools):** CSP-Turbo keeps optional caches in memory to avoid recomputing tiles and triggering OS page faults. Default caps are `composite_cache_mb=2048` (up to 2 GB LZ4-compressed per-tile composite cache), `tile_slab_pool_mb=384` (up to 384 MB virtual-memory tile buffer pool), up to 1 GB for the 3D layer tile cache (allocated only when 3D layers are rendered), and `sqlite_cache_kb=65536` (up to 64 MB per open SQLite database). Every 200 ms, CSP-Turbo monitors Clip Studio Paint's live `MemCheck` ceiling, keeps up to 768 MB reserved for Clip Studio Paint's own tile slabs, and trims or pauses its caches automatically before pushing Clip Studio Paint into disk swap thrashing.
 - **CPU (short multi-core bursts):** Stock Clip Studio Paint leaves several compositing and viewport passes single-threaded. CSP-Turbo dispatches work across worker threads (`worker_threads=4`, `parallel_for_threads=12` capped to physical cores). Frames finish sooner, but peak CPU load, fan speed, and laptop battery draw can be higher during continuous panning, zooming, or timeline scrubbing.
 - **Disk (Time-Travel History):** With Time-Travel Backup enabled, a low-priority background thread writes deduplicated tile journals and rolling checkpoints under `%LOCALAPPDATA%\CSP-Turbo\history\` up to `history_budget_mb=2048` (2 GB default, pruned after 14 days or when full).
-- **GPU VRAM (optional experimental features):** **GPU keyframe transforms** caches unmodified 8-bit layer tiles in a persistent Direct3D 11 `Texture2DArray` pool (`gpu_resample_vram_mb=512`, capped to 25% of dedicated VRAM and freed immediately on Stock Mode or toggle off). Experimental 3D macro-tile FBO batching allocates larger offscreen OpenGL targets (up to `macro_tile_3d_max_dim=4096`) only while rendering 3D layers.
+- **GPU VRAM (optional experimental features):** **Full GPU Animation Playback** streams only visible 256x256 layer tiles into a sparse Direct3D 11 `Texture2DArray` page pool (`gpu_playback_vram_mb=0` auto-caps to half of dedicated VRAM, clamped to 1–2 GB; freed immediately on Stock Mode or toggle off). **GPU keyframe transforms** caches unmodified 8-bit layer tiles in a persistent Direct3D 11 `Texture2DArray` pool (`gpu_resample_vram_mb=512`, capped to 25% of dedicated VRAM and freed immediately on Stock Mode or toggle off). Experimental 3D macro-tile FBO batching allocates larger offscreen OpenGL targets (up to `macro_tile_3d_max_dim=4096`) only while rendering 3D layers.
 
 ### Tuning for 8 GB RAM or battery-powered laptops
 
@@ -71,6 +71,7 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 ### Performance
 
 - **Multi-core AVX2 compositing and viewport rendering:** Accelerates layer compositing, viewport pan, zoom, rotate, mipmaps, area-box downscaling (including rotated 2x2 and 3x3 AVX2 downsampling), and color math across multiple CPU cores.
+- **Full GPU Animation Playback (experimental):** Bypasses Clip Studio Paint's blocking CPU playback pre-render and composites eligible animations directly on the GPU via a single-dispatch per-tile Direct3D 11 compute shader (all 30 integer blend modes, masks, clip-to-below groups, isolated folders, and 2D affine keyframe resampling) presented through a canvas-scoped DirectComposition surface, with automatic fallback to stock rendering for unsupported layer types.
 - **CPU + GPU keyframed animation resampling:** Bit-exact multi-core zero-copy AVX2 bicubic resampling (`11.8x` faster on CPU alone) plus optional persistent-VRAM Direct3D 11 GPU compute offload (`24x-26x` faster cold pre-renders with 100% byte-for-byte pixel parity).
 - **Smooth zoom and orbital rotation:** Optional monitor-matched smooth zoom and rotate, plus canvas rotation pivoted around the exact point where your drag starts.
 - **Tile and frame caching:** Uses a RAM per-tile cache so timeline playback, scrubbing, and preview reuse untouched 256x256 tiles across frames and re-render only edited tiles.
@@ -136,7 +137,10 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 
 ### 3. Animation playback, keyframed transforms, and localized edits
 
-**Measured end-to-end speedup (97-frame, 145-layer 4K keyframed animation cold pre-render, `clear_precache=1`):** `11.8x` faster on CPU alone (`41.27 s -> 3.50 s`) and `24.2x` to `26.4x` faster with persistent-VRAM GPU compute offload (`41.81 s -> 1.73 s` cold VRAM / `1.59 s` warm VRAM), verified byte-for-byte identical across sampled pre-cached frames.
+**Measured end-to-end speedup:**
+
+- **Full GPU Animation Playback (8K `7680x4320`, 500 layers, 240 frames / 10s @ 24 fps, cold 0 MB VRAM):** Starts playback in `~3-5 ms` (`~113-123 ms` cold time-to-first-frame vs `~29.6 s` CPU pre-render freeze) and sustains `55-58 fps` live (`268-290 fps` headless GPU benchmark), including live 100% zoom (`lod=0`) and 2D-keyframed affine layers.
+- **CPU + GPU keyframed pre-render (97-frame, 145-layer 4K keyframed animation cold pre-render, `clear_precache=1`):** `11.8x` faster on CPU alone (`41.27 s -> 3.50 s`) and `24.2x` to `26.4x` faster with persistent-VRAM GPU compute offload (`41.81 s -> 1.73 s` cold VRAM / `1.59 s` warm VRAM), verified byte-for-byte identical across sampled pre-cached frames.
 
 | Cold playback pre-render mode (97 frames, 4K keyframed stack) | Median time | Speedup vs Stock |
 | --- | --- | --- |
