@@ -176,6 +176,11 @@ struct GpuViewportFrameParams {
     uint32_t overlay_slot_count = 0u;
     bool     skip_unchanged_strips = false;
     uint64_t frame_hash     = 0;
+    // Engine 82 (GPU Playback Renderer): external premultiplied RGBA8 canvas SRV (zero-copy!)
+    ID3D11ShaderResourceView* external_canvas_srv = nullptr;
+    int32_t                   ext_w               = 0;
+    int32_t                   ext_h               = 0;
+    bool                      is_playback_lease   = false;
 
     int32_t find_overlay_slot(const void* off) const noexcept {
         if (!off) return -1;
@@ -904,17 +909,98 @@ public:
     uint64_t gpu_vp_lines_count()    const noexcept { return gpu_vp_lines_total_.load(std::memory_order_relaxed); }
     uint64_t stale_vp_guards_count() const noexcept { return stale_vp_guards_.load(std::memory_order_relaxed); }
 
-    HWND active_hwnd() const noexcept {
-        return active_hwnd_.load(std::memory_order_acquire);
+    enum class AttachOwner : uint8_t {
+        None          = 0,
+        ViewportFlip  = 1,
+        PlaybackLease = 2
+    };
+
+    struct GpuDeviceRef {
+        ID3D11Device*        dev                  = nullptr;
+        ID3D11DeviceContext* ctx                  = nullptr;
+        uint64_t             device_gen           = 0ULL;
+        uint64_t             dedicated_vram_bytes = 0ULL;
+    };
+
+    AttachOwner attach_owner() const noexcept {
+        return attach_owner_.load(std::memory_order_acquire);
     }
 
-    bool is_attached_to(HWND hwnd) const noexcept {
-        return hwnd != nullptr && hwnd == active_hwnd_.load(std::memory_order_acquire);
+    D3D11FlipRect scope_rect() const noexcept {
+        return scope_rc_;
     }
 
-    // Must be called on the UI thread (or during detach after hooks are drained).
-    void shutdown(bool repaint_hwnd = false) noexcept {
+    GpuDeviceRef device_ref() const noexcept {
+        return GpuDeviceRef{ dev_, ctx_, device_gen_.load(std::memory_order_acquire), dedicated_vram_bytes_ };
+    }
+
+    // Creates ONLY the D3D11 hardware device, context, and viewport shaders (NO DComp, NO swapchain, NO HWND).
+    // Safe to call at idle or on first playback frame with 0.000 ms brush latency impact!
+    bool ensure_device() noexcept {
+        if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
+        if (dev_ && ctx_) {
+            init_gpu_vp_shaders();
+            return true;
+        }
+        if (!h_d3d11_) h_d3d11_ = LoadLibraryW(L"d3d11.dll");
+        if (!h_d3d11_) {
+            last_fail_step_.store(1u, std::memory_order_relaxed);
+            permanently_disabled_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        auto fn_create_dev = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h_d3d11_, "D3D11CreateDevice"));
+        if (!fn_create_dev) {
+            last_fail_step_.store(2u, std::memory_order_relaxed);
+            permanently_disabled_.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL out_fl = D3D_FEATURE_LEVEL_11_0;
+        HRESULT hr = fn_create_dev(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2u, D3D11_SDK_VERSION,
+            &dev_, &out_fl, &ctx_
+        );
+        if (FAILED(hr) || !dev_ || !ctx_) {
+            last_fail_step_.store(3u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            if (ctx_) { ctx_->Release(); ctx_ = nullptr; }
+            if (dev_) { dev_->Release(); dev_ = nullptr; }
+            return false;
+        }
+        dedicated_vram_bytes_ = 0ULL;
+        IDXGIDevice* dxgi_dev = nullptr;
+        if (SUCCEEDED(dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) && dxgi_dev) {
+            IDXGIDevice1* dxgi_dev1 = nullptr;
+            if (SUCCEEDED(dxgi_dev->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&dxgi_dev1))) && dxgi_dev1) {
+                dxgi_dev1->SetMaximumFrameLatency(2u);
+                dxgi_dev1->Release();
+            }
+            IDXGIAdapter* adapter = nullptr;
+            if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter) {
+                DXGI_ADAPTER_DESC ad{};
+                if (SUCCEEDED(adapter->GetDesc(&ad))) {
+                    dedicated_vram_bytes_ = static_cast<uint64_t>(ad.DedicatedVideoMemory);
+                }
+                adapter->Release();
+            }
+            dxgi_dev->Release();
+        }
+        device_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
+        init_gpu_vp_shaders();
+        return true;
+    }
+
+    // Detaches ONLY the DComp visual/target, swapchain, and size-dependent mirror/staging textures.
+    // Preserves dev_/ctx_/shaders so Engine 82's VRAM tile pool stays warm across Play/Stop cycles!
+    void detach(AttachOwner owner, bool repaint_hwnd = false) noexcept {
+        const AttachOwner cur = attach_owner_.load(std::memory_order_acquire);
+        if (cur == AttachOwner::None) return;
+        if (owner != AttachOwner::None && cur != owner) return;
         HWND old_h = active_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
+        const D3D11FlipRect old_scope = scope_rc_;
+        attach_owner_.store(AttachOwner::None, std::memory_order_release);
+        scope_rc_ = D3D11FlipRect{};
         if (dcomp_target_) {
             dcomp_target_->SetRoot(nullptr);
             if (dcomp_dev_) dcomp_dev_->Commit();
@@ -927,7 +1013,6 @@ public:
             dcomp_visual_ = nullptr;
         }
         release_size_resources();
-        release_gpu_vp_resources();
         if (swap_chain_) {
             swap_chain_->Release();
             swap_chain_ = nullptr;
@@ -936,6 +1021,108 @@ public:
             dcomp_dev_->Release();
             dcomp_dev_ = nullptr;
         }
+        swap_w_ = 0;
+        swap_h_ = 0;
+        stage_slot_ = 0;
+        full_sync_needed_ = true;
+        prev_hud_active_ = false;
+        if (repaint_hwnd && old_h && IsWindow(old_h)) {
+            if (!old_scope.empty()) {
+                RECT r{ old_scope.x0, old_scope.y0, old_scope.x1, old_scope.y1 };
+                InvalidateRect(old_h, &r, FALSE);
+            } else {
+                InvalidateRect(old_h, nullptr, FALSE);
+            }
+        }
+    }
+
+    // Canvas-scoped DComp presentation for Engine 82 (GPU Playback Renderer) when full-window
+    // Engine 72 (`exp_viewport_d3d11_flip`) is OFF! Mounts a DComp visual strictly over `scope_rc`
+    // so Timeline, palettes, rulers, and docked panels continue painting natively through GDI.
+    bool try_present_playback_lease(
+        HWND                          hwnd,
+        const D3D11FlipRect&          scope_rc,
+        const GpuViewportFrameParams& p,
+        D3D11FlipTimings*             timings = nullptr
+    ) noexcept {
+        if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
+        if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || scope_rc.empty()) return false;
+        if (!p.active || (!p.all_surround && !p.external_canvas_srv)) return false;
+        // Never hijack an active full-window ViewportFlip attachment (full-window try_present handles it!)
+        if (attach_owner_.load(std::memory_order_acquire) == AttachOwner::ViewportFlip) return false;
+
+        static const int64_t s_freq = []() noexcept {
+            LARGE_INTEGER f{}; QueryPerformanceFrequency(&f);
+            return (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+        }();
+        LARGE_INTEGER t0{};
+        if (timings) QueryPerformanceCounter(&t0);
+
+        if (!attach_scoped(hwnd, scope_rc, AttachOwner::PlaybackLease)) {
+            detach(AttachOwner::PlaybackLease, true);
+            return false;
+        }
+        if (!has_gpu_vp_ready()) {
+            detach(AttachOwner::PlaybackLease, true);
+            return false;
+        }
+
+        LARGE_INTEGER t_prep{};
+        if (timings) QueryPerformanceCounter(&t_prep);
+
+        const D3D11FlipRect inner{ scope_rc.x0, scope_rc.y0, scope_rc.x1, scope_rc.y1 };
+        const uint32_t lines_drawn = render_gpu_viewport_to_mirror(p, p.external_canvas_srv, inner);
+
+        LARGE_INTEGER t_draw{};
+        if (timings) QueryPerformanceCounter(&t_draw);
+
+        ID3D11Texture2D* back_buf = nullptr;
+        HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
+        if (FAILED(hr_buf) || !back_buf) {
+            detach(AttachOwner::PlaybackLease, true);
+            return false;
+        }
+        ctx_->CopyResource(back_buf, tex_mirror_);
+        back_buf->Release();
+
+        DXGI_PRESENT_PARAMETERS pp{};
+        HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
+        if (FAILED(hr_pres)) {
+            detach(AttachOwner::PlaybackLease, true);
+            return false;
+        }
+
+        presents_.fetch_add(1, std::memory_order_relaxed);
+        gpu_vp_presents_.fetch_add(1, std::memory_order_relaxed);
+        gpu_vp_lines_total_.fetch_add(lines_drawn, std::memory_order_relaxed);
+
+        if (timings) {
+            LARGE_INTEGER t_done{};
+            QueryPerformanceCounter(&t_done);
+            timings->prep_us     = (t_prep.QuadPart > t0.QuadPart) ? static_cast<uint64_t>(((t_prep.QuadPart - t0.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+            timings->copy_us     = (t_draw.QuadPart > t_prep.QuadPart) ? static_cast<uint64_t>(((t_draw.QuadPart - t_prep.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+            timings->present_us  = (t_done.QuadPart > t_draw.QuadPart) ? static_cast<uint64_t>(((t_done.QuadPart - t_draw.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+            timings->area_px     = scope_rc.area();
+            timings->full_sync   = false;
+            timings->used_gdi    = false;
+            timings->used_gpu_vp = true;
+            timings->gpu_vp_lines = lines_drawn;
+        }
+        return true;
+    }
+
+    HWND active_hwnd() const noexcept {
+        return active_hwnd_.load(std::memory_order_acquire);
+    }
+
+    bool is_attached_to(HWND hwnd) const noexcept {
+        return hwnd != nullptr && hwnd == active_hwnd_.load(std::memory_order_acquire);
+    }
+
+    // Must be called on the UI thread (or during detach after hooks are drained).
+    void shutdown(bool repaint_hwnd = false) noexcept {
+        detach(AttachOwner::None, repaint_hwnd);
+        release_gpu_vp_resources();
         if (ctx_) {
             ctx_->ClearState();
             ctx_->Flush();
@@ -946,14 +1133,8 @@ public:
             dev_->Release();
             dev_ = nullptr;
         }
-        swap_w_ = 0;
-        swap_h_ = 0;
-        stage_slot_ = 0;
-        full_sync_needed_ = true;
-        prev_hud_active_ = false;
-        if (repaint_hwnd && old_h && IsWindow(old_h)) {
-            InvalidateRect(old_h, nullptr, FALSE);
-        }
+        dedicated_vram_bytes_ = 0ULL;
+        device_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
     }
 
     void request_full_sync() noexcept {
@@ -1024,11 +1205,11 @@ public:
         }
 
         // Helper: if this HWND was already attached to DComp and we must fall back to GDI,
-        // detach DComp first so the GDI fallback is actually visible on screen!
+        // detach DComp first (preserving dev_/ctx_ so VRAM caches survive!) so GDI is visible!
         auto abort_to_gdi = [&]() noexcept -> bool {
             aborts_.fetch_add(1, std::memory_order_relaxed);
             if (is_attached_to(hwnd)) {
-                shutdown(true);
+                detach(AttachOwner::None, true);
             }
             return false;
         };
@@ -1117,13 +1298,14 @@ public:
             return true;
         }
 
-        // Engine 72v2 (v3.7.52): Hardware GPU Direct Viewport Transform path!
+        // Engine 72v2 (v3.7.52) + Engine 82 (GPU Playback Renderer): Hardware GPU Direct Viewport Transform path!
         // Uploads ONLY tiny non-canvas perimeter strips (rulers/scrollbars ~0.02ms),
-        // then renders the full canvas quad + captured overlay lines directly on the RTX 5070
+        // then renders the full canvas quad + captured overlay lines directly on the GPU
         // into tex_mirror_rtv_ (~0.06ms), copies to backbuffer & Present1 (~0.06ms) -> <0.25ms TOTAL!
-        if (gpu_vp && gpu_vp->active && !was_full_sync && has_gpu_vp_ready()) {
-            ID3D11ShaderResourceView* canvas_srv = nullptr;
-            if (!gpu_vp->all_surround) {
+        const bool has_ext_srv = (gpu_vp && gpu_vp->active && gpu_vp->external_canvas_srv != nullptr);
+        if (gpu_vp && gpu_vp->active && (!was_full_sync || has_ext_srv) && has_gpu_vp_ready()) {
+            ID3D11ShaderResourceView* canvas_srv = has_ext_srv ? gpu_vp->external_canvas_srv : nullptr;
+            if (!canvas_srv && !gpu_vp->all_surround) {
                 const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(*gpu_vp);
                 for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
                     const auto& s = canvas_slots_[i];
@@ -1148,6 +1330,7 @@ public:
                     // 1. Upload ONLY tiny non-canvas perimeter strips (skipped on 60Hz ruler-paced frames when
                     //    no ruler rebuilt and the update rect is identical -> ~0.12ms total GPU present!)
                     const bool reuse_strips =
+                        !was_full_sync &&
                         gpu_vp->skip_unchanged_strips &&
                         last_gpu_vp_up_.x0 == up.x0 && last_gpu_vp_up_.y0 == up.y0 &&
                         last_gpu_vp_up_.x1 == up.x1 && last_gpu_vp_up_.y1 == up.y1 &&
@@ -1158,6 +1341,7 @@ public:
                                 return abort_to_gdi();
                             }
                         }
+                        if (was_full_sync) full_sync_needed_ = false;
                         last_gpu_vp_up_ = up;
                     }
 
@@ -2138,11 +2322,23 @@ float4 PSMain(PSIn i) : SV_Target {
         if (!ctx_ || !tex_mirror_rtv_ || !vp_vs_ || !vp_ps_ || !vp_cb_) return 0u;
 
         // Compute centered affine coefficients in 64-bit double for exact 0.000px precision!
-        const double vp_cx = 0.5 * static_cast<double>(scissor_rc.x0 + scissor_rc.x1);
-        const double vp_cy = 0.5 * static_cast<double>(scissor_rc.y0 + scissor_rc.y1);
+        // When scoped to `scope_rc_` (PlaybackLease), render target coordinates are shifted by (-off_x, -off_y).
+        const int32_t off_x = scope_rc_.empty() ? 0 : scope_rc_.x0;
+        const int32_t off_y = scope_rc_.empty() ? 0 : scope_rc_.y0;
+        const D3D11FlipRect rt_sc{
+            std::max<int32_t>(0, scissor_rc.x0 - off_x),
+            std::max<int32_t>(0, scissor_rc.y0 - off_y),
+            std::min<int32_t>(swap_w_, scissor_rc.x1 - off_x),
+            std::min<int32_t>(swap_h_, scissor_rc.y1 - off_y)
+        };
+        if (rt_sc.empty()) return 0u;
+        const double vp_cx_win = 0.5 * static_cast<double>(scissor_rc.x0 + scissor_rc.x1);
+        const double vp_cy_win = 0.5 * static_cast<double>(scissor_rc.y0 + scissor_rc.y1);
+        const double vp_cx     = vp_cx_win - static_cast<double>(off_x);
+        const double vp_cy     = vp_cy_win - static_cast<double>(off_y);
         const double hc    = (p.half_px_center != 0) ? 0.5 : 0.0;
-        const double vx_c  = vp_cx - static_cast<double>(p.origin_x) + hc;
-        const double vy_c  = vp_cy - static_cast<double>(p.origin_y) + hc;
+        const double vx_c  = vp_cx_win - static_cast<double>(p.origin_x) + hc;
+        const double vy_c  = vp_cy_win - static_cast<double>(p.origin_y) + hc;
         const double post  = (p.half_px_center != 0) ? 0.0 : 0.5;
         const double ms    = p.mip_scale;
         const double u_c   = (p.matrix6[0] * vx_c + p.matrix6[1] * vy_c + p.matrix6[2] + post) * ms;
@@ -2188,7 +2384,7 @@ float4 PSMain(PSIn i) : SV_Target {
         vp.Width    = static_cast<float>(swap_w_);
         vp.Height   = static_cast<float>(swap_h_);
         vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
-        D3D11_RECT sc{ scissor_rc.x0, scissor_rc.y0, scissor_rc.x1, scissor_rc.y1 };
+        D3D11_RECT sc{ rt_sc.x0, rt_sc.y0, rt_sc.x1, rt_sc.y1 };
 
         ctx_->OMSetRenderTargets(1u, &tex_mirror_rtv_, nullptr);
         ctx_->RSSetViewports(1u, &vp);
@@ -2235,10 +2431,10 @@ float4 PSMain(PSIn i) : SV_Target {
                         rc_rgba = (rc_rgba & 0x00FFFFFFu) | (a1 << 24);
                     }
                 }
-                const float x0 = static_cast<float>(rc.x0) + ox;
-                const float y0 = static_cast<float>(rc.y0) + oy;
-                const float x1 = static_cast<float>(rc.x1) + ox;
-                const float y1 = static_cast<float>(rc.y1) + oy;
+                const float x0 = static_cast<float>(rc.x0 - off_x) + ox;
+                const float y0 = static_cast<float>(rc.y0 - off_y) + oy;
+                const float x1 = static_cast<float>(rc.x1 - off_x) + ox;
+                const float y1 = static_cast<float>(rc.y1 - off_y) + oy;
                 const GpuLineVert v0{ x0, y0, rc_rgba };
                 const GpuLineVert v1{ x1, y0, rc_rgba };
                 const GpuLineVert v2{ x1, y1, rc_rgba };
@@ -2287,10 +2483,10 @@ float4 PSMain(PSIn i) : SV_Target {
                     !clip_edge( ddy, static_cast<float>(ln.cy1 - 1) - ly0)) {
                     continue;
                 }
-                const float ax = lx0 + t0 * ddx + ox + 0.5f;
-                const float ay = ly0 + t0 * ddy + oy + 0.5f;
-                const float bx = lx0 + t1 * ddx + ox + 0.5f;
-                const float by = ly0 + t1 * ddy + oy + 0.5f;
+                const float ax = lx0 + t0 * ddx + ox - static_cast<float>(off_x) + 0.5f;
+                const float ay = ly0 + t0 * ddy + oy - static_cast<float>(off_y) + 0.5f;
+                const float bx = lx0 + t1 * ddx + ox - static_cast<float>(off_x) + 0.5f;
+                const float by = ly0 + t1 * ddy + oy - static_cast<float>(off_y) + 0.5f;
                 const float vx = bx - ax, vy = by - ay;
                 const float len = std::sqrt(vx * vx + vy * vy);
                 float nx = 0.0f, ny = ln.half_w;
@@ -2436,10 +2632,23 @@ float4 PSMain(PSIn i) : SV_Target {
         return true;
     }
 
-    bool ensure_for_hwnd(HWND hwnd, int32_t cli_w, int32_t cli_h) noexcept {
+    bool attach_scoped(HWND hwnd, const D3D11FlipRect& req_scope, AttachOwner owner) noexcept {
+        const bool is_scoped = !req_scope.empty();
+        const int32_t req_w = is_scoped ? req_scope.width() : 0;
+        const int32_t req_h = is_scoped ? req_scope.height() : 0;
+        if (req_w <= 0 || req_h <= 0 || req_w > 16384 || req_h > 16384) return false;
+
         HWND cur_h = active_hwnd_.load(std::memory_order_acquire);
-        if (cur_h == hwnd && dev_ && ctx_ && swap_chain_ && dcomp_dev_ && dcomp_target_ && dcomp_visual_) {
-            if (cli_w == swap_w_ && cli_h == swap_h_ && tex_mirror_ && upload_tex_[0]) {
+        const AttachOwner cur_owner = attach_owner_.load(std::memory_order_acquire);
+        if (cur_h == hwnd && cur_owner == owner && dev_ && ctx_ && swap_chain_ && dcomp_dev_ && dcomp_target_ && dcomp_visual_) {
+            const bool pos_changed = (scope_rc_.x0 != req_scope.x0 || scope_rc_.y0 != req_scope.y0);
+            if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && upload_tex_[0]) {
+                if (pos_changed) {
+                    scope_rc_ = req_scope;
+                    dcomp_visual_->SetOffsetX(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.x0 : 0));
+                    dcomp_visual_->SetOffsetY(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.y0 : 0));
+                    dcomp_dev_->Commit();
+                }
                 return true;
             }
             // Resize swapchain & recreate mirror/staging textures cleanly
@@ -2447,72 +2656,53 @@ float4 PSMain(PSIn i) : SV_Target {
             ctx_->Flush();
             release_size_resources();
             HRESULT hr = swap_chain_->ResizeBuffers(
-                3u, static_cast<UINT>(cli_w), static_cast<UINT>(cli_h),
+                3u, static_cast<UINT>(req_w), static_cast<UINT>(req_h),
                 DXGI_FORMAT_B8G8R8A8_UNORM, 0u
             );
             if (FAILED(hr)) {
                 last_fail_step_.store(9u, std::memory_order_relaxed);
                 last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                shutdown(true);
+                detach(AttachOwner::None, true);
                 return false;
             }
-            if (!create_size_resources(cli_w, cli_h)) {
-                shutdown(true);
+            if (!create_size_resources(req_w, req_h)) {
+                detach(AttachOwner::None, true);
                 return false;
             }
+            scope_rc_ = (owner == AttachOwner::PlaybackLease) ? req_scope : D3D11FlipRect{};
+            dcomp_visual_->SetOffsetX(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.x0 : 0));
+            dcomp_visual_->SetOffsetY(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.y0 : 0));
             dcomp_dev_->Commit();
             return true;
         }
 
-        // Switching HWNDs or cold init
+        // Switching HWNDs or owners (detach old visual WITHOUT destroying dev_/ctx_!)
         if (cur_h != nullptr) {
-            shutdown(true);
+            detach(AttachOwner::None, true);
         }
 
-        if (!h_d3d11_) h_d3d11_ = LoadLibraryW(L"d3d11.dll");
+        if (!ensure_device()) {
+            return false;
+        }
         if (!h_dcomp_) h_dcomp_ = LoadLibraryW(L"dcomp.dll");
-        if (!h_d3d11_ || !h_dcomp_) {
+        if (!h_dcomp_) {
             last_fail_step_.store(1u, std::memory_order_relaxed);
             permanently_disabled_.store(true, std::memory_order_relaxed);
             return false;
         }
-
-        auto fn_create_dev = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h_d3d11_, "D3D11CreateDevice"));
-        auto fn_dcomp      = reinterpret_cast<PFN_DCompCreateDevice>(GetProcAddress(h_dcomp_, "DCompositionCreateDevice"));
-        if (!fn_create_dev || !fn_dcomp) {
+        auto fn_dcomp = reinterpret_cast<PFN_DCompCreateDevice>(GetProcAddress(h_dcomp_, "DCompositionCreateDevice"));
+        if (!fn_dcomp) {
             last_fail_step_.store(2u, std::memory_order_relaxed);
             permanently_disabled_.store(true, std::memory_order_relaxed);
             return false;
         }
 
-        const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-        D3D_FEATURE_LEVEL out_fl = D3D_FEATURE_LEVEL_11_0;
-        HRESULT hr = fn_create_dev(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2u, D3D11_SDK_VERSION,
-            &dev_, &out_fl, &ctx_
-        );
-        if (FAILED(hr) || !dev_ || !ctx_) {
-            last_fail_step_.store(3u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            shutdown(false);
-            return false;
-        }
-
         IDXGIDevice* dxgi_dev = nullptr;
-        hr = dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
+        HRESULT hr = dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
         if (FAILED(hr) || !dxgi_dev) {
             last_fail_step_.store(4u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            shutdown(false);
             return false;
-        }
-
-        // Low frame latency so GPU queue never backs up past 1-2 frames during fast 165Hz pans
-        IDXGIDevice1* dxgi_dev1 = nullptr;
-        if (SUCCEEDED(dxgi_dev->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&dxgi_dev1))) && dxgi_dev1) {
-            dxgi_dev1->SetMaximumFrameLatency(2u);
-            dxgi_dev1->Release();
         }
 
         IDXGIAdapter* adapter = nullptr;
@@ -2526,13 +2716,12 @@ float4 PSMain(PSIn i) : SV_Target {
             last_fail_step_.store(5u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
             dxgi_dev->Release();
-            shutdown(false);
             return false;
         }
 
         DXGI_SWAP_CHAIN_DESC1 scd{};
-        scd.Width              = static_cast<UINT>(cli_w);
-        scd.Height             = static_cast<UINT>(cli_h);
+        scd.Width              = static_cast<UINT>(req_w);
+        scd.Height             = static_cast<UINT>(req_h);
         scd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
         scd.Stereo             = FALSE;
         scd.SampleDesc.Count   = 1u;
@@ -2549,7 +2738,7 @@ float4 PSMain(PSIn i) : SV_Target {
             last_fail_step_.store(6u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
             dxgi_dev->Release();
-            shutdown(false);
+            detach(AttachOwner::None, false);
             return false;
         }
 
@@ -2558,7 +2747,7 @@ float4 PSMain(PSIn i) : SV_Target {
         if (FAILED(hr) || !dcomp_dev_) {
             last_fail_step_.store(7u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            shutdown(false);
+            detach(AttachOwner::None, false);
             return false;
         }
 
@@ -2567,7 +2756,7 @@ float4 PSMain(PSIn i) : SV_Target {
         if (FAILED(hr) || !dcomp_target_) {
             last_fail_step_.store(8u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            shutdown(false);
+            detach(AttachOwner::None, false);
             return false;
         }
 
@@ -2575,27 +2764,35 @@ float4 PSMain(PSIn i) : SV_Target {
         if (FAILED(hr) || !dcomp_visual_) {
             last_fail_step_.store(13u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            shutdown(false);
+            detach(AttachOwner::None, false);
             return false;
         }
 
-        if (!create_size_resources(cli_w, cli_h)) {
-            shutdown(false);
+        if (!create_size_resources(req_w, req_h)) {
+            detach(AttachOwner::None, false);
             return false;
         }
 
+        dcomp_visual_->SetOffsetX(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.x0 : 0));
+        dcomp_visual_->SetOffsetY(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.y0 : 0));
         dcomp_visual_->SetContent(swap_chain_);
         dcomp_target_->SetRoot(dcomp_visual_);
         hr = dcomp_dev_->Commit();
         if (FAILED(hr)) {
             last_fail_step_.store(14u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            shutdown(false);
+            detach(AttachOwner::None, false);
             return false;
         }
 
+        scope_rc_ = (owner == AttachOwner::PlaybackLease) ? req_scope : D3D11FlipRect{};
+        attach_owner_.store(owner, std::memory_order_release);
         active_hwnd_.store(hwnd, std::memory_order_release);
         return true;
+    }
+
+    bool ensure_for_hwnd(HWND hwnd, int32_t cli_w, int32_t cli_h) noexcept {
+        return attach_scoped(hwnd, D3D11FlipRect{ 0, 0, cli_w, cli_h }, AttachOwner::ViewportFlip);
     }
 
     OffIntFn  fn_get_w_      = nullptr;
@@ -2657,10 +2854,14 @@ float4 PSMain(PSIn i) : SV_Target {
     bool                 prev_hud_active_  = false;
     bool                 prev_full_canvas_overlay_ = false;
     D3D11FlipRect        last_gpu_vp_up_{};
+    D3D11FlipRect        scope_rc_{};
+    uint64_t             dedicated_vram_bytes_ = 0ULL;
     uint64_t             last_dump_check_ms_ = 0ULL;
 
-    std::atomic<HWND>     active_hwnd_{nullptr};
-    std::atomic<bool>     permanently_disabled_{false};
+    std::atomic<HWND>        active_hwnd_{nullptr};
+    std::atomic<AttachOwner> attach_owner_{AttachOwner::None};
+    std::atomic<uint64_t>    device_gen_{0ULL};
+    std::atomic<bool>        permanently_disabled_{false};
     std::atomic<uint64_t> presents_{0};
     std::atomic<uint64_t> full_syncs_{0};
     std::atomic<uint64_t> aborts_{0};

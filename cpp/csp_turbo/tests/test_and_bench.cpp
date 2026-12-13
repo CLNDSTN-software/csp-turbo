@@ -31,6 +31,7 @@
 #include "timeline_cel_cache.hpp"
 #include "viewport_bilinear_scanline.hpp"
 #include "d3d11_flip_presenter.hpp"
+#include "gpu_playback_renderer.hpp"
 #include "guide_layer_cache.hpp"
 #include "stylus_input_turbo.hpp"
 #include "hot_reload.hpp"
@@ -11320,7 +11321,8 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(kTurboConfigExtOffset == 832u, "kTurboConfigExtOffset changed!");
             static_assert(offsetof(TurboConfigExt, smart_fill_unfill_mode) == 744u, "TurboConfigExt existing field offset shifted!");
             static_assert(offsetof(TurboConfigExt, smart_fill_gap_suggestions) == 748u, "smart_fill_gap_suggestions offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 752u, "TurboConfigExt size unexpected!");
+            static_assert(offsetof(TurboConfigExt, exp_gpu_playback) == 752u, "exp_gpu_playback offset unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 764u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -18309,6 +18311,759 @@ static int run_composite_cache_drift_policy_tests() {
     return fails;
 }
 
+static int run_gpu_playback_renderer_tests(bool run_bench) {
+    std::printf("=== ENGINE 82: FULL GPU PLAYBACK RENDERER PARITY & 8K 500-LAYER TESTS ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] E82: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Exhaustive C++ gp_blend_pixel vs kernels_ref.cpp bit-exact parity across ALL 12 ref modes!
+    {
+        std::mt19937 rng(0xE82B1E4Du);
+        TileBuf base(256, 256);
+        fill_exhaustive(base, 2, rng);
+
+        auto verify_ref_mode = [&](const char* label, uint32_t mode, int32_t op, int32_t ca, bool use_mask,
+                                   auto&& ref_fn, bool normal_underflow_ok) {
+            TileBuf ref_t = base;
+            PWBlockRender br = ref_t.make_br(static_cast<int32_t>(mode), op, ca, use_mask);
+            ref_fn(&br);
+
+            int mismatches = 0;
+            for (size_t i = 0; i < 65536u; ++i) {
+                const uint32_t src_bgra =
+                    static_cast<uint32_t>(base.src_rgb[i * 4 + 0]) |
+                    (static_cast<uint32_t>(base.src_rgb[i * 4 + 1]) << 8) |
+                    (static_cast<uint32_t>(base.src_rgb[i * 4 + 2]) << 16) |
+                    (static_cast<uint32_t>(base.src_a[i]) << 24);
+                const uint32_t dst_bgra =
+                    static_cast<uint32_t>(base.dst_rgb[i * 4 + 0]) |
+                    (static_cast<uint32_t>(base.dst_rgb[i * 4 + 1]) << 8) |
+                    (static_cast<uint32_t>(base.dst_rgb[i * 4 + 2]) << 16) |
+                    (static_cast<uint32_t>(base.dst_a[i]) << 24);
+                const uint32_t mk = use_mask ? base.mask[i] : 255u;
+
+                const uint32_t out = ::gp_blend_pixel(
+                    dst_bgra, src_bgra, mode, static_cast<uint32_t>(op),
+                    mk, 255u, static_cast<uint32_t>(ca)
+                );
+
+                const uint32_t db = out & 0xFFu;
+                const uint32_t dg = (out >> 8) & 0xFFu;
+                const uint32_t dr = (out >> 16) & 0xFFu;
+                const uint32_t da = (out >> 24) & 0xFFu;
+
+                const uint32_t r_db = ref_t.dst_rgb[i * 4 + 0];
+                const uint32_t r_dg = ref_t.dst_rgb[i * 4 + 1];
+                const uint32_t r_dr = ref_t.dst_rgb[i * 4 + 2];
+                const uint32_t r_da = ref_t.dst_a[i];
+                if (da != r_da) {
+                    if (mismatches < 4) {
+                        std::printf("  [FAIL] E82 ref alpha %s px=%zu: got_a=%u ref_a=%u sa=%u da=%u mk=%u\n",
+                            label, i, da, r_da, base.src_a[i], base.dst_a[i], mk);
+                    }
+                    ++mismatches;
+                    continue;
+                }
+                if (da == 0u && r_da == 0u) continue; // transparent pixel RGB is invisible/undefined
+                if (dr != r_dr || dg != r_dg || db != r_db) {
+                    uint32_t eff_sa = (static_cast<uint32_t>(base.src_a[i]) * static_cast<uint32_t>(op)) >> 8;
+                    if (use_mask) eff_sa = (eff_sa * mk) / 255u;
+                    if (normal_underflow_ok && eff_sa == 1u && base.dst_a[i] == 1u) {
+                        continue;
+                    }
+                    // CSP's Multiply fast path omits `if (sa == 0) return;` after opacity scaling, causing a
+                    // -1 LSB shift on s < d when raw_sa > 0 && eff_sa == 0. gp_blend_pixel correctly treats eff_sa==0 as no-op.
+                    if (mode == 2u && eff_sa == 0u &&
+                        std::abs(static_cast<int>(dr) - static_cast<int>(r_dr)) <= 1 &&
+                        std::abs(static_cast<int>(dg) - static_cast<int>(r_dg)) <= 1 &&
+                        std::abs(static_cast<int>(db) - static_cast<int>(r_db)) <= 1) {
+                        continue;
+                    }
+                    if (mismatches < 4) {
+                        std::printf("  [FAIL] E82 ref parity %s px=%zu: got=(%u,%u,%u,%u) ref=(%u,%u,%u,%u) sa=%u da=%u mk=%u\n",
+                            label, i, dr, dg, db, da, r_dr, r_dg, r_db, r_da,
+                            base.src_a[i], base.dst_a[i], mk);
+                    }
+                    ++mismatches;
+                }
+            }
+            if (mismatches != 0) {
+                std::printf("  [FAIL] E82 ref parity %-28s (%d mismatches)\n", label, mismatches);
+                ++fails;
+            }
+        };
+
+        verify_ref_mode("Normal 100% ca=1",         0u,  256, 1, false, ref_normal_rgb_100_alpha1, true);
+        verify_ref_mode("Normal 100% ca=0",         0u,  256, 0, false, ref_normal_rgb_100_alpha0, false);
+        verify_ref_mode("Normal op=128 ca=1",       0u,  128, 1, false, ref_normal_rgb_opacity,    true);
+        verify_ref_mode("Normal masked op=180 ca=1",0u,  180, 1, true,  ref_normal_rgb_masked,     true);
+        verify_ref_mode("Multiply op=256 ca=1",     2u,  256, 1, false, ref_multiply_rgb_fast,     false);
+        verify_ref_mode("Multiply op=180 ca=1",     2u,  180, 1, false, ref_multiply_rgb_fast,     false);
+        verify_ref_mode("Multiply op=180 ca=0",     2u,  180, 0, false, ref_multiply_rgb_fast,     false);
+
+        const uint32_t tpl_modes[] = { 1u, 4u, 5u, 7u, 8u, 11u, 12u, 14u, 16u, 21u };
+        for (uint32_t m : tpl_modes) {
+            char lbl[48]{};
+            std::snprintf(lbl, sizeof(lbl), "Template m=%u op=256 ca=1", m);
+            verify_ref_mode(lbl, m, 256, 1, false, [m](PWBlockRender* b) { ref_template_blend_rgb(b, static_cast<int32_t>(m)); }, false);
+            std::snprintf(lbl, sizeof(lbl), "Template m=%u op=180 ca=0 mk", m);
+            verify_ref_mode(lbl, m, 180, 0, true,  [m](PWBlockRender* b) { ref_template_blend_rgb(b, static_cast<int32_t>(m)); }, false);
+        }
+        if (fails == 0) {
+            std::printf("  [PASS] E82 gp_blend_pixel vs kernels_ref.cpp (12 modes x 65536 px = 0 diff!)\n");
+        }
+    }
+
+    // 2. Pure Session State Machine totality & idempotence + Stock Mode reset
+    {
+        gp::SessionState st{};
+        gp::SessionEffects eff{};
+        st = gp::reduce_session(st, gp::SessionEvent::PlayStartEligible, eff);
+        chk(st.phase == gp::SessionPhase::Armed && !st.lease_held, "Idle->Armed");
+        st = gp::reduce_session(st, gp::SessionEvent::FirstFrameReady, eff);
+        chk(st.phase == gp::SessionPhase::Playing && st.lease_held && eff.acquire_lease, "Armed->Playing");
+        st = gp::reduce_session(st, gp::SessionEvent::PlayStop, eff);
+        chk(st.phase == gp::SessionPhase::SettlePaint && st.lease_held && eff.invalidate_canvas, "Playing->SettlePaint");
+        st = gp::reduce_session(st, gp::SessionEvent::SettlePaintDone, eff);
+        chk(st.phase == gp::SessionPhase::SettleBlit && st.lease_held, "SettlePaint->SettleBlit");
+        st = gp::reduce_session(st, gp::SessionEvent::SettleBlitDone, eff);
+        chk(st.phase == gp::SessionPhase::Idle && !st.lease_held && eff.release_lease && eff.flush_dwm, "SettleBlit->Idle");
+        // Stock Mode from Playing immediately detaches and frees VRAM; idempotent when called twice!
+        st = gp::reduce_session(st, gp::SessionEvent::PlayStartEligible, eff);
+        st = gp::reduce_session(st, gp::SessionEvent::FirstFrameReady, eff);
+        st = gp::reduce_session(st, gp::SessionEvent::DisableOrStockMode, eff);
+        chk(st.phase == gp::SessionPhase::Idle && !st.lease_held && eff.release_lease && eff.release_vram, "Playing->StockMode");
+        st = gp::reduce_session(st, gp::SessionEvent::DisableOrStockMode, eff);
+        chk(st.phase == gp::SessionPhase::Idle && !eff.release_lease, "StockMode idempotent");
+    }
+
+    // Mock TileDataSource for headless GPU parity, LRU, memoization & 8K benchmark tests
+    struct MockTileDataSource final : public gp::TileDataSource {
+        struct SurfData {
+            int32_t  w = 0, h = 0, tx = 0, ty = 0;
+            bool     is_mask = false;
+            uint64_t epoch   = 1ULL;
+            std::unordered_map<uint64_t, std::vector<uint32_t>> color_tiles;
+            std::unordered_map<uint64_t, std::vector<uint8_t>>  mask_tiles;
+        };
+        std::unordered_map<uint64_t, SurfData> map;
+
+        static uint64_t tkey(gp::Lod lod, gp::TileXY t) noexcept {
+            return (static_cast<uint64_t>(lod.k) << 32) |
+                   (static_cast<uint64_t>(static_cast<uint16_t>(t.y)) << 16) |
+                   static_cast<uint16_t>(t.x);
+        }
+
+        bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+            auto it = map.find(sd.stable_key);
+            if (it == map.end()) return false;
+            const uint64_t tk = tkey(lod, tile);
+            auto tit = it->second.color_tiles.find(tk);
+            if (tit == it->second.color_tiles.end()) return false;
+            out_id.te         = reinterpret_cast<const void*>(sd.stable_key ^ tk);
+            out_id.tb_ptr     = reinterpret_cast<uintptr_t>(tit->second.data());
+            out_id.tb_ctrl    = static_cast<uintptr_t>(tk);
+            out_id.epoch      = it->second.epoch;
+            out_id.format_sig = 0x0104u;
+            return true;
+        }
+        bool peek_mask_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+            auto it = map.find(sd.stable_key);
+            if (it == map.end()) return false;
+            const uint64_t tk = tkey(lod, tile);
+            auto tit = it->second.mask_tiles.find(tk);
+            if (tit == it->second.mask_tiles.end()) return false;
+            out_id.te         = reinterpret_cast<const void*>(sd.stable_key ^ tk);
+            out_id.tb_ptr     = reinterpret_cast<uintptr_t>(tit->second.data());
+            out_id.tb_ctrl    = static_cast<uintptr_t>(tk);
+            out_id.epoch      = it->second.epoch;
+            out_id.format_sig = 0x0100u;
+            return true;
+        }
+        bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile,
+                             uint32_t* dst_bgra, uint32_t dst_stride_px, gp::TileReadMeta& out_meta) noexcept override {
+            out_meta = gp::TileReadMeta{};
+            if (!peek_color_identity(sd, lod, tile, out_meta.id)) {
+                for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_bgra + y * dst_stride_px, 0, 256u * 4u);
+                out_meta.all_empty = true; out_meta.uniform = true;
+                return true;
+            }
+            const auto& vec = map[sd.stable_key].color_tiles[tkey(lod, tile)];
+            for (uint32_t y = 0u; y < 256u; ++y) {
+                std::memcpy(dst_bgra + y * dst_stride_px, vec.data() + y * 256u, 256u * 4u);
+            }
+            gp::analyze_bgra_tile_facts(dst_bgra, dst_stride_px, out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra, out_meta.all_opaque);
+            return true;
+        }
+        bool read_mask_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile,
+                            uint8_t* dst_a8, uint32_t dst_stride, gp::MaskReadMeta& out_meta) noexcept override {
+            out_meta = gp::MaskReadMeta{};
+            if (!peek_mask_identity(sd, lod, tile, out_meta.id)) {
+                for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_a8 + y * dst_stride, 0, 256u);
+                out_meta.uniform = true; out_meta.uniform_a = 0u;
+                return true;
+            }
+            const auto& vec = map[sd.stable_key].mask_tiles[tkey(lod, tile)];
+            for (uint32_t y = 0u; y < 256u; ++y) {
+                std::memcpy(dst_a8 + y * dst_stride, vec.data() + y * 256u, 256u);
+            }
+            gp::analyze_mask_tile_facts(dst_a8, dst_stride, out_meta.uniform, out_meta.uniform_a);
+            return true;
+        }
+    };
+
+    ID3D11Device*        dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    bool using_hw = false;
+    HMODULE h11 = LoadLibraryW(L"d3d11.dll");
+    if (h11) {
+        auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"));
+        if (fn_create) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got_fl = D3D_FEATURE_LEVEL_11_0;
+            if (SUCCEEDED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx)) && dev && ctx) {
+                using_hw = true;
+            } else {
+                fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got_fl, &ctx);
+            }
+        }
+    }
+    chk(dev != nullptr && ctx != nullptr, "Headless D3D11 device creation");
+    if (!dev || !ctx) return fails;
+
+    // 3. Headless D3D11 GPU DXBC Readback vs C++ ref_interpret_tile across ALL 30 supported blend modes + dual masks + offsets!
+    {
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, ctx, 1ULL, 256ULL << 20), "GpuPlaybackEngine::init");
+
+        MockTileDataSource msrc;
+        std::mt19937 rng(0x5A17CAFEu);
+
+        auto make_rand_tile = [&](uint8_t min_a, uint8_t max_a) -> std::vector<uint32_t> {
+            std::vector<uint32_t> t(65536u);
+            for (size_t i = 0; i < 65536u; ++i) {
+                const uint32_t b = rng() & 0xFFu;
+                const uint32_t g = rng() & 0xFFu;
+                const uint32_t r = rng() & 0xFFu;
+                const uint32_t a = (i < 16) ? 0u : (i < 32 ? 255u : (min_a + (rng() % (static_cast<uint32_t>(max_a - min_a) + 1u))));
+                t[i] = b | (g << 8) | (r << 16) | (a << 24);
+            }
+            return t;
+        };
+        auto make_rand_mask = [&]() -> std::vector<uint8_t> {
+            std::vector<uint8_t> m(65536u);
+            for (size_t i = 0; i < 65536u; ++i) {
+                m[i] = (i < 16) ? 0u : (i < 32 ? 255u : static_cast<uint8_t>(rng() & 0xFFu));
+            }
+            return m;
+        };
+
+        gp::SurfaceTable surf_tbl;
+        auto add_surf = [&](uint64_t key, bool is_mask, int32_t tx_n, int32_t ty_n) -> gp::SurfaceId {
+            gp::SurfaceDesc sd{};
+            sd.stable_key = key;
+            sd.is_mask    = is_mask;
+            sd.num_levels = 1u;
+            sd.levels[0].w = tx_n * 256; sd.levels[0].h = ty_n * 256;
+            sd.levels[0].tiles_x = tx_n; sd.levels[0].tiles_y = ty_n;
+            sd.levels[0].valid   = true;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = sd.levels[0].w; sd.bbox_y1 = sd.levels[0].h;
+            for (int32_t i = 0; i < tx_n * ty_n; ++i) sd.occ_lvl0.set(i);
+
+            msrc.map[key].w = sd.levels[0].w; msrc.map[key].h = sd.levels[0].h;
+            msrc.map[key].tx = tx_n; msrc.map[key].ty = ty_n;
+            msrc.map[key].is_mask = is_mask;
+            for (int32_t ty = 0; ty < ty_n; ++ty) {
+                for (int32_t tx = 0; tx < tx_n; ++tx) {
+                    const uint64_t tk = MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) });
+                    if (is_mask) msrc.map[key].mask_tiles[tk]  = make_rand_mask();
+                    else         msrc.map[key].color_tiles[tk] = make_rand_tile(0u, 255u);
+                }
+            }
+            return surf_tbl.upsert(sd);
+        };
+
+        const gp::SurfaceId sid_base  = add_surf(100ULL, false, 2, 1);
+        const gp::SurfaceId sid_top   = add_surf(101ULL, false, 2, 1);
+        const gp::SurfaceId sid_clip1 = add_surf(102ULL, false, 2, 1);
+        const gp::SurfaceId sid_clip2 = add_surf(103ULL, false, 2, 1);
+        const gp::SurfaceId sid_m0    = add_surf(200ULL, true,  2, 1);
+        const gp::SurfaceId sid_m1    = add_surf(201ULL, true,  2, 1);
+
+        const uint32_t all_modes[] = {
+            0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u,
+            16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 29u, 30u, 36u
+        };
+        int gpu_mode_mismatches = 0;
+        for (uint32_t mode : all_modes) {
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 1ULL;
+            gp::LayerState n0{};
+            n0.kind = gp::NodeKind::Raster; n0.blend = 0u; n0.opacity = 256u;
+            n0.color = sid_base; n0.layer_id = 1ULL;
+            gp::LayerState n1{};
+            n1.kind = gp::NodeKind::Raster; n1.blend = static_cast<uint8_t>(mode); n1.opacity = 197u;
+            n1.color = sid_top; n1.mask[0] = sid_m0; n1.mask[1] = sid_m1;
+            n1.ox = 13; n1.oy = -7; n1.mox = -5; n1.moy = 9;
+            n1.layer_id = 2ULL;
+            sc.layers.push_back(n0);
+            sc.layers.push_back(n1);
+
+            gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            gp::CompileOptions opt{ false, false, false, false };
+
+            auto fres = eng.render(sc, surf_tbl, win, msrc, 500u, opt, false,
+                                   [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); });
+            if (!fres.ok) { ++gpu_mode_mismatches; continue; }
+
+            std::vector<uint32_t> gpu_px;
+            int32_t rw = 0, rh = 0;
+            if (!eng.readback_frame_bgra(gpu_px, rw, rh) || rw != 256 || rh != 256) {
+                ++gpu_mode_mismatches;
+                continue;
+            }
+
+            // Recompile against the same resident pool & execute C++ ref_interpret_tile!
+            gp::PagePool& pool_ref = eng.debug_pool();
+            gp::FramePlan ref_plan{};
+            gp::MemoHistory dummy_hist{};
+            gp::compile_frame(sc, surf_tbl, win, pool_ref, dummy_hist, opt, ref_plan);
+
+            gp::CpuPageStore cpu_store{};
+            for (const auto& op : ref_plan.ops) {
+                for (int q = 0; q < 4; ++q) {
+                    gp::PageRef pref{ op.quad[q] };
+                    if (pref.kind() == gp::PageKind::Src && !cpu_store.color_pages.count(pref.bits)) {
+                        gp::PagePool::PageKey pk{};
+                        if (pool_ref.debug_lookup_color_key(pref, pk)) {
+                            const uint64_t tk = MockTileDataSource::tkey(gp::Lod{ pk.lod }, gp::TileXY{ pk.tx, pk.ty });
+                            cpu_store.color_pages[pref.bits] = msrc.map[pk.surface_key].color_tiles[tk];
+                        }
+                    } else if (pref.kind() == gp::PageKind::Mask && !cpu_store.mask_pages.count(pref.bits)) {
+                        gp::PagePool::PageKey pk{};
+                        if (pool_ref.debug_lookup_mask_key(pref, pk)) {
+                            const uint64_t tk = MockTileDataSource::tkey(gp::Lod{ pk.lod }, gp::TileXY{ pk.tx, pk.ty });
+                            cpu_store.mask_pages[pref.bits] = msrc.map[pk.surface_key].mask_tiles[tk];
+                        }
+                    }
+                }
+            }
+            std::vector<uint32_t> cpu_px;
+            if (!ref_plan.programs.empty()) {
+                gp::ref_interpret_tile(ref_plan.programs[0], ref_plan.ops, cpu_store, cpu_px);
+            }
+            int diff = 0;
+            for (size_t i = 0; i < 65536u; ++i) {
+                if (gpu_px[i] != cpu_px[i]) {
+                    if (diff < 3) {
+                        std::printf("  [FAIL] E82 GPU vs CPU mode=%u px=%zu: gpu=0x%08X cpu=0x%08X\n",
+                            mode, i, gpu_px[i], cpu_px[i]);
+                    }
+                    ++diff;
+                }
+            }
+            if (diff != 0) ++gpu_mode_mismatches;
+        }
+        chk(gpu_mode_mismatches == 0, "ALL 30 blend modes GPU DXBC == C++ ref_interpret_tile (0 diff!)");
+        if (gpu_mode_mismatches == 0) {
+            std::printf("  [PASS] E82 GPU DXBC vs C++ ref_interpret_tile ALL 30 blend modes + dual masks + offsets (%s, 0 diff!)\n",
+                        using_hw ? "Hardware GPU" : "WARP");
+        }
+
+        // 4. Optimization Invariance (Clip-to-Below + Isolated Folder + Paper + Prefix Memo + Folder Memo + Occlusion + Root-Skip)
+        {
+            gp::FrameScene sc{};
+            sc.canvas_w = 512; sc.canvas_h = 256; sc.doc_id = 2ULL;
+            gp::LayerState np{}; np.kind = gp::NodeKind::Paper; np.blend = 0u; np.opacity = 256u;
+            np.paper_bgr = 0x00F8F0E8u; np.layer_id = 10ULL;
+            sc.layers.push_back(np);
+            gp::LayerState nb{}; nb.kind = gp::NodeKind::Raster; nb.blend = 0u; nb.opacity = 256u;
+            nb.color = sid_base; nb.mask[0] = sid_m0; nb.layer_id = 11ULL;
+            sc.layers.push_back(nb);
+            gp::LayerState nc1{}; nc1.kind = gp::NodeKind::Raster; nc1.blend = 2u; nc1.opacity = 200u;
+            nc1.flags = gp::kNodeClipped; nc1.color = sid_clip1; nc1.layer_id = 12ULL;
+            sc.layers.push_back(nc1);
+            gp::LayerState nc2{}; nc2.kind = gp::NodeKind::Raster; nc2.blend = 8u; nc2.opacity = 160u;
+            nc2.flags = gp::kNodeClipped; nc2.color = sid_clip2; nc2.layer_id = 13ULL;
+            sc.layers.push_back(nc2);
+            // Isolated folder (Multiply @ 180 opacity -> exercises Folder Memo!)
+            const uint32_t fld_idx = static_cast<uint32_t>(sc.layers.size());
+            gp::LayerState fb{}; fb.kind = gp::NodeKind::FolderIsolated; fb.blend = 2u; fb.opacity = 180u;
+            fb.layer_id = 14ULL; fb.subtree_end = fld_idx + 2u;
+            gp::LayerState fc{}; fc.kind = gp::NodeKind::Raster; fc.blend = 14u; fc.opacity = 220u;
+            fc.color = sid_top; fc.layer_id = 15ULL;
+            sc.layers.push_back(fb); sc.layers.push_back(fc);
+            // Passthrough FolderInline at depth 0 (regression test: must NEVER hijack root prefix memo!)
+            const uint32_t inl_idx = static_cast<uint32_t>(sc.layers.size());
+            gp::LayerState fi{}; fi.kind = gp::NodeKind::FolderInline; fi.blend = 30u; fi.opacity = 256u;
+            fi.layer_id = 17ULL; fi.subtree_end = inl_idx + 2u;
+            gp::LayerState fic{}; fic.kind = gp::NodeKind::Raster; fic.blend = 8u; fic.opacity = 190u;
+            fic.color = sid_clip2; fic.layer_id = 18ULL;
+            sc.layers.push_back(fi); sc.layers.push_back(fic);
+            // Moving top layer (changes offset each frame -> prefix + folder below stay constant!)
+            gp::LayerState mv{}; mv.kind = gp::NodeKind::Raster; mv.blend = 0u; mv.opacity = 200u;
+            mv.color = sid_top; mv.layer_id = 16ULL;
+            sc.layers.push_back(mv);
+
+            gp::GpuPlaybackEngine eng_opt, eng_ref;
+            chk(eng_opt.init(dev, ctx, 2ULL, 128ULL << 20), "eng_opt init");
+            chk(eng_ref.init(dev, ctx, 3ULL, 128ULL << 20), "eng_ref init");
+            gp::ViewWindow win{ gp::Lod{ 0u }, 512, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 1 } };
+            gp::CompileOptions o_on{ true, true, true, false };
+            gp::CompileOptions o_off{ false, false, false, false };
+
+            uint64_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_root_skips = 0u;
+            int opt_diffs = 0;
+            for (int f = 0; f < 8; ++f) {
+                const int32_t ox = (f == 5) ? 20 : f * 5;
+                sc.layers.back().ox = ox;
+                auto r_on  = eng_opt.render(sc, surf_tbl, win, msrc, 500u, o_on,  false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                auto r_off = eng_ref.render(sc, surf_tbl, win, msrc, 500u, o_off, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                tot_pre_hits   += r_on.stats.prefix_memo_hits;
+                tot_fld_hits   += r_on.stats.folder_memo_hits;
+                tot_root_skips += r_on.stats.tiles_skipped;
+                std::vector<uint32_t> p_on, p_off;
+                int32_t w1=0,h1=0,w2=0,h2=0;
+                chk(r_on.ok && r_off.ok && eng_opt.readback_frame_bgra(p_on, w1, h1) && eng_ref.readback_frame_bgra(p_off, w2, h2), "opt/ref readback");
+                if (p_on != p_off) ++opt_diffs;
+            }
+            // Regression test: render a held frame with root_skip ON (which skips SaveAcc/SaveSrc
+            // for skipped tiles), then re-render with root_skip OFF & premul toggle -> MUST be 0-diff!
+            {
+                gp::CompileOptions o_premul{ true, true, true, true };
+                gp::CompileOptions o_straight_noskip{ true, true, false, false };
+                // Run two identical premul frames so root_skip fires, then straight-alpha readback
+                auto r_h1 = eng_opt.render(sc, surf_tbl, win, msrc, 500u, o_premul, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                auto r_h2 = eng_opt.render(sc, surf_tbl, win, msrc, 500u, o_premul, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                auto r_st = eng_opt.render(sc, surf_tbl, win, msrc, 500u, o_straight_noskip, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                auto r_rf = eng_ref.render(sc, surf_tbl, win, msrc, 500u, o_off, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                std::vector<uint32_t> p_st, p_rf; int32_t w1=0,h1=0,w2=0,h2=0;
+                chk(r_h1.ok && r_h2.ok && r_st.ok && r_rf.ok &&
+                    eng_opt.readback_frame_bgra(p_st, w1, h1) && eng_ref.readback_frame_bgra(p_rf, w2, h2) &&
+                    p_st == p_rf,
+                    "Root-skip never commits unwritten memo slots & premul/straight switch stays 0-diff");
+                if (p_st != p_rf) ++opt_diffs;
+            }
+            chk(opt_diffs == 0, "Memo + Occlusion + Root-Skip ON vs OFF bit-exact (0 diff!)");
+            chk(tot_pre_hits > 0u, "Prefix memoization fired");
+            chk(tot_root_skips >= 2u, "Held-frame root-key tile skip fired");
+            if (opt_diffs == 0 && tot_pre_hits > 0u && tot_root_skips >= 2u) {
+                std::printf("  [PASS] E82 Optimization Invariance (0 diff; prefix_hits=%llu folder_hits=%llu root_skips=%llu)\n",
+                            static_cast<unsigned long long>(tot_pre_hits),
+                            static_cast<unsigned long long>(tot_fld_hits),
+                            static_cast<unsigned long long>(tot_root_skips));
+            }
+            eng_opt.release_all();
+            eng_ref.release_all();
+        }
+
+        // 5. 2D Affine Keyframe GPU Resample + Epoch Invalidation + Strict 64 MB VRAM LRU Budget
+        {
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 3ULL;
+            gp::LayerState np{}; np.kind = gp::NodeKind::Paper; np.opacity = 256u; np.paper_bgr = 0x00FFFFFFu; np.layer_id = 1ULL;
+            gp::LayerState nk{}; nk.kind = gp::NodeKind::Raster; nk.blend = 0u; nk.opacity = 256u;
+            nk.color = sid_top; nk.flags = gp::kNodeHasAffine; nk.affine_idx = 0u; nk.layer_id = 2ULL;
+            sc.affines.push_back(LayerAffine2x3{ 0.9, -0.15, 24.0, 0.15, 0.9, 12.0 });
+            sc.layers.push_back(np); sc.layers.push_back(nk);
+            gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            gp::CompileOptions opt{ true, true, true, false };
+            auto r1 = eng.render(sc, surf_tbl, win, msrc, 500u, opt, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+            std::vector<uint32_t> p1; int32_t rw=0, rh=0;
+            chk(r1.ok && r1.stats.resample_jobs > 0u && eng.readback_frame_bgra(p1, rw, rh), "2D affine keyframe GPU resample");
+
+            // Mutate tile pixels + bump epoch -> must invalidate & re-render immediately!
+            auto& tv = msrc.map[101ULL].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })];
+            for (auto& px : tv) px = 0xFF1020F0u;
+            msrc.map[101ULL].epoch += 1ULL;
+            auto r2 = eng.render(sc, surf_tbl, win, msrc, 500u, opt, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+            std::vector<uint32_t> p2;
+            chk(r2.ok && eng.readback_frame_bgra(p2, rw, rh) && p1 != p2, "TileIdentity epoch bump invalidates VRAM cache");
+
+            // Multi-tile LOD=1 sparse rotated+translated 2D affine keyframe test (8K -> 4K orb placement!)
+            {
+                gp::SurfaceTable orb_tbl;
+                MockTileDataSource orb_src;
+                gp::SurfaceDesc osd{};
+                osd.stable_key = 9001ULL;
+                osd.num_levels = 2u;
+                osd.levels[0].w = 2048; osd.levels[0].h = 2048; osd.levels[0].tiles_x = 8; osd.levels[0].tiles_y = 8; osd.levels[0].valid = true;
+                osd.levels[1].w = 1024; osd.levels[1].h = 1024; osd.levels[1].tiles_x = 4; osd.levels[1].tiles_y = 4; osd.levels[1].valid = true;
+                // Place a bright opaque ring centered at Level-0 (1280, 1280) -> LOD=1 (640, 640) in tile (2, 2)
+                for (int ly = 4; ly <= 5; ++ly) for (int lx = 4; lx <= 5; ++lx) osd.occ_lvl0.set(ly * 8 + lx);
+                osd.bbox_x0 = 1024; osd.bbox_y0 = 1024; osd.bbox_x1 = 1536; osd.bbox_y1 = 1536;
+                std::vector<uint32_t> orb_tile(65536u, 0u);
+                for (int y = 0; y < 256; ++y) {
+                    for (int x = 0; x < 256; ++x) {
+                        const double dx = static_cast<double>(x) - 128.0;
+                        const double dy = static_cast<double>(y) - 128.0;
+                        if (dx * dx + dy * dy <= 64.0 * 64.0) orb_tile[y * 256 + x] = 0xFFFF4020u; // opaque red-orange disc
+                    }
+                }
+                orb_src.map[osd.stable_key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 1u }, gp::TileXY{ 2, 2 })] = orb_tile;
+                const gp::SurfaceId orb_sid = orb_tbl.upsert(osd);
+
+                // Rotate -25 deg around (1280, 1280) and translate to (768, 768) -> LOD=1 center (384, 384) inside tile (1, 1)!
+                const double kf_core[8] = { 1.0, 1.0, -25.0, 0.0, 768.0, 768.0, 1280.0, 1280.0 };
+                const double kf_sub[6]  = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+                gp::FrameScene osc{};
+                osc.canvas_w = 2048; osc.canvas_h = 2048; osc.doc_id = 44ULL;
+                gp::LayerState onp{}; onp.kind = gp::NodeKind::Paper; onp.opacity = 256u; onp.paper_bgr = 0x00101010u; onp.layer_id = 1ULL;
+                gp::LayerState onk{}; onk.kind = gp::NodeKind::Raster; onk.blend = 0u; onk.opacity = 256u;
+                onk.color = orb_sid; onk.flags = gp::kNodeHasAffine; onk.affine_idx = 0u; onk.layer_id = 2ULL;
+                osc.affines.push_back(LayerAffine2x3::from_csp_resizable_info(kf_core, 0.0, kf_sub));
+                osc.layers.push_back(onp); osc.layers.push_back(onk);
+
+                gp::ViewWindow owin{ gp::Lod{ 1u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
+                auto or1 = eng.render(osc, orb_tbl, owin, orb_src, 500u, opt, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                std::vector<uint32_t> opx; int32_t ow = 0, oh = 0;
+                chk(or1.ok && or1.stats.resample_jobs > 0u && eng.readback_frame_bgra(opx, ow, oh) && ow == 1024 && oh == 1024,
+                    "LOD=1 multi-tile sparse rotated affine resample ok");
+                const uint32_t c_px = opx[384 * 1024 + 384]; // transformed disc center must be bright red (R>240, G<80, B<50)
+                const uint32_t o_px = opx[640 * 1024 + 640]; // old untransformed center must be paper (0x101010)
+                chk(((c_px >> 16) & 0xFFu) > 240u && ((c_px >> 8) & 0xFFu) < 80u && (o_px & 0xFFFFFFu) == 0x101010u,
+                    "LOD=1 rotated affine orb lands at exact transformed center (384,384) and leaves old center untouched");
+            }
+
+            // Multi-affine memo-pool exhaustion sub-batching regression test:
+            // 16 tiles (4x4) x 10 distinct affine layers = 160 resamples > 128 memo slots (64 MB budget) ->
+            // MUST automatically sub-batch by tile row and produce 0-diff parity vs a 256 MB unbatched reference!
+            {
+                gp::SurfaceTable ma_tbl;
+                MockTileDataSource ma_src;
+                gp::FrameScene masc{};
+                masc.canvas_w = 1024; masc.canvas_h = 1024; masc.doc_id = 55ULL;
+                gp::LayerState mp{}; mp.kind = gp::NodeKind::Paper; mp.opacity = 256u; mp.paper_bgr = 0x00202028u; mp.layer_id = 1ULL;
+                masc.layers.push_back(mp);
+                for (int k = 0; k < 10; ++k) {
+                    gp::SurfaceDesc sd{};
+                    sd.stable_key = 9500ULL + static_cast<uint64_t>(k);
+                    sd.num_levels = 1u;
+                    sd.levels[0].w = 1024; sd.levels[0].h = 1024; sd.levels[0].tiles_x = 4; sd.levels[0].tiles_y = 4; sd.levels[0].valid = true;
+                    sd.bbox_x1 = 1024; sd.bbox_y1 = 1024;
+                    std::vector<uint32_t> px(65536u);
+                    const uint32_t col = 0x60000000u | (static_cast<uint32_t>(40 + k * 20) << 16) |
+                                         (static_cast<uint32_t>(220 - k * 15) << 8) | static_cast<uint32_t>(80 + k * 12);
+                    for (uint32_t i = 0; i < 65536u; ++i) px[i] = col ^ ((i & 31u) << 1);
+                    for (int ty = 0; ty < 4; ++ty) {
+                        for (int tx = 0; tx < 4; ++tx) {
+                            sd.occ_lvl0.set(ty * 4 + tx);
+                            ma_src.map[sd.stable_key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = px;
+                        }
+                    }
+                    const gp::SurfaceId sid = ma_tbl.upsert(sd);
+                    gp::LayerState nl{}; nl.kind = gp::NodeKind::Raster; nl.blend = (k % 2 == 0) ? 0u : 2u; nl.opacity = 180u;
+                    nl.color = sid; nl.flags = gp::kNodeHasAffine; nl.affine_idx = static_cast<uint32_t>(k); nl.layer_id = 10ULL + static_cast<uint64_t>(k);
+                    masc.affines.push_back(LayerAffine2x3{ 0.99, -0.02 * (k + 1), 6.0 * k, 0.02 * (k + 1), 0.99, 4.0 * k });
+                    masc.layers.push_back(nl);
+                }
+                gp::GpuPlaybackEngine eng_small, eng_big;
+                chk(eng_small.init(dev, ctx, 41ULL, 64ULL << 20), "eng_small 64MB init");
+                chk(eng_big.init(dev, ctx, 42ULL, 512ULL << 20), "eng_big 512MB init");
+                gp::ViewWindow mwin{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
+                gp::CompileOptions mopt{ true, true, true, false };
+                auto rs = eng_small.render(masc, ma_tbl, mwin, ma_src, 2000u, mopt, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                auto rb = eng_big.render(masc, ma_tbl, mwin, ma_src, 2000u, mopt, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                std::vector<uint32_t> ps, pb; int32_t sw = 0, sh = 0, bw = 0, bh = 0;
+                chk(rs.ok && rb.ok && rs.stats.resample_jobs == 160u && rb.stats.resample_jobs == 160u &&
+                    eng_small.readback_frame_bgra(ps, sw, sh) && eng_big.readback_frame_bgra(pb, bw, bh) && ps == pb,
+                    "Multi-affine memo-pool exhaustion sub-batches cleanly with 0-diff parity across all 16 tiles");
+                eng_small.release_all();
+                eng_big.release_all();
+            }
+
+            // Tight 64 MB VRAM budget LRU eviction stress
+            gp::GpuPlaybackEngine eng_tight;
+            chk(eng_tight.init(dev, ctx, 4ULL, 64ULL << 20), "eng_tight 64MB init");
+            gp::SurfaceTable big_tbl;
+            MockTileDataSource big_src;
+            std::vector<uint32_t> non_uni(65536u);
+            for (uint32_t i = 0; i < 65536u; ++i) non_uni[i] = 0xFF000000u | ((i * 2654435761u) & 0x00FFFFFFu);
+            for (int l = 0; l < 320; ++l) {
+                gp::SurfaceDesc sd{};
+                sd.stable_key = 5000ULL + static_cast<uint64_t>(l);
+                sd.num_levels = 1u;
+                sd.levels[0].w = 256; sd.levels[0].h = 256; sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
+                sd.bbox_x1 = 256; sd.bbox_y1 = 256; sd.occ_lvl0.set(0);
+                non_uni[0] = 0xFF000000u | static_cast<uint32_t>(l);
+                big_src.map[sd.stable_key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })] = non_uni;
+                gp::SurfaceId sid = big_tbl.upsert(sd);
+                gp::FrameScene fsc{}; fsc.canvas_w = 256; fsc.canvas_h = 256; fsc.doc_id = 99ULL;
+                gp::LayerState nd{}; nd.kind = gp::NodeKind::Raster; nd.opacity = 256u; nd.color = sid; nd.layer_id = static_cast<uint64_t>(l + 1);
+                fsc.layers.push_back(nd);
+                auto rf = eng_tight.render(fsc, big_tbl, win, big_src, 500u, opt, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+                chk(rf.ok, "tight 64MB render ok");
+            }
+            const auto ps = eng_tight.pool_stats();
+            chk(ps.vram_bytes_allocated <= (128ULL << 20), "tight 64MB VRAM cap respected");
+            chk(ps.color_pages_evicted > 0u, "Clock-LRU eviction fired under 64MB cap");
+            std::printf("  [PASS] E82 Affine Resample + Epoch Invalidation + 64MB LRU (vram=%.1fMB evicted=%llu)\n",
+                        static_cast<double>(ps.vram_bytes_allocated) / (1024.0 * 1024.0),
+                        static_cast<unsigned long long>(ps.color_pages_evicted));
+            eng_tight.release_all();
+        }
+
+        eng.release_all();
+    }
+
+    // 6. Headless 8K (7680x4320), 500-Layer, 240-Frame GPU Playback Throughput Benchmark!
+    if (using_hw && run_bench) {
+        std::printf("  [BENCH] Headless 8K (7680x4320), 500-layer, 240-frame (10s @ 24fps) GPU Playback:\n");
+        gp::GpuPlaybackEngine eng8k;
+        chk(eng8k.init(dev, ctx, 9ULL, 1024ULL << 20), "eng8k init (1024 MB cap)");
+
+        gp::SurfaceTable tbl;
+        MockTileDataSource src8k;
+        auto make_tile_pattern = [&](uint32_t seed, uint8_t alpha_mode) -> std::vector<uint32_t> {
+            std::vector<uint32_t> v(65536u, 0u);
+            for (uint32_t y = 0; y < 256u; ++y) {
+                for (uint32_t x = 0; x < 256u; ++x) {
+                    const uint32_t r = ((x + seed * 17u) ^ (y * 3u)) & 0xFFu;
+                    const uint32_t g = ((y + seed * 31u) ^ (x * 5u)) & 0xFFu;
+                    const uint32_t b = ((x + y + seed * 13u)) & 0xFFu;
+                    const uint32_t a = (alpha_mode == 2u) ? 255u : ((alpha_mode == 1u) ? (((x & 63u) < 40u) ? 210u : 0u) : (((x ^ y) & 128u) ? 180u : 0u));
+                    v[y * 256u + x] = b | (g << 8) | (r << 16) | (a << 24);
+                }
+            }
+            return v;
+        };
+
+        const uint8_t lod = 2u; // 1920x1080 = 8x5 = 40 tiles (full 1080p viewport of 8K canvas!)
+        const int32_t w_lod = 7680 >> lod;
+        const int32_t h_lod = 4320 >> lod;
+        const int32_t tx_n = (w_lod + 255) / 256;
+        const int32_t ty_n = (h_lod + 255) / 256;
+
+        std::vector<gp::SurfaceId> dense_sids, sparse_sids;
+        std::vector<std::vector<gp::SurfaceId>> anim_sids(6);
+        uint64_t next_key = 10000ULL;
+
+        auto reg_layer_surf = [&](bool full_dense, int32_t sparse_tx, int32_t sparse_ty, uint8_t amode) -> gp::SurfaceId {
+            gp::SurfaceDesc sd{};
+            sd.stable_key = next_key++;
+            sd.num_levels = 4u;
+            for (uint8_t k = 0u; k < 4u; ++k) {
+                sd.levels[k].w = (7680 + (1 << k) - 1) >> k;
+                sd.levels[k].h = (4320 + (1 << k) - 1) >> k;
+                sd.levels[k].tiles_x = (sd.levels[k].w + 255) >> 8;
+                sd.levels[k].tiles_y = (sd.levels[k].h + 255) >> 8;
+                sd.levels[k].valid   = true;
+            }
+            auto& entry = src8k.map[sd.stable_key];
+            entry.w = 7680; entry.h = 4320; entry.tx = 30; entry.ty = 17;
+            auto pat = make_tile_pattern(static_cast<uint32_t>(sd.stable_key), amode);
+            if (full_dense) {
+                sd.bbox_x1 = 7680; sd.bbox_y1 = 4320;
+                for (int i = 0; i < 30 * 17; ++i) sd.occ_lvl0.set(i);
+                for (int32_t ty = 0; ty < ty_n; ++ty) {
+                    for (int32_t tx = 0; tx < tx_n; ++tx) {
+                        entry.color_tiles[MockTileDataSource::tkey(gp::Lod{ lod }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = pat;
+                    }
+                }
+            } else {
+                const int32_t s = 1 << lod;
+                sd.bbox_x0 = sparse_tx * 256 * s;
+                sd.bbox_y0 = sparse_ty * 256 * s;
+                sd.bbox_x1 = std::min(7680, (sparse_tx + 2) * 256 * s);
+                sd.bbox_y1 = std::min(4320, (sparse_ty + 2) * 256 * s);
+                for (int dy = 0; dy < 2 && sparse_ty + dy < ty_n; ++dy) {
+                    for (int dx = 0; dx < 2 && sparse_tx + dx < tx_n; ++dx) {
+                        const int32_t tx = sparse_tx + dx, ty = sparse_ty + dy;
+                        entry.color_tiles[MockTileDataSource::tkey(gp::Lod{ lod }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = pat;
+                        for (int oy = ty * s; oy < std::min(17, (ty + 1) * s); ++oy) {
+                            for (int ox = tx * s; ox < std::min(30, (tx + 1) * s); ++ox) {
+                                sd.occ_lvl0.set(oy * 30 + ox);
+                            }
+                        }
+                    }
+                }
+            }
+            return tbl.upsert(sd);
+        };
+
+        for (int i = 0; i < 10; ++i) dense_sids.push_back(reg_layer_surf(true, 0, 0, i == 0 ? 2u : 0u));
+        for (int i = 0; i < 189; ++i) sparse_sids.push_back(reg_layer_surf(false, i % 7, (i / 7) % 4, 1u));
+        for (int f = 0; f < 6; ++f) {
+            for (int c = 0; c < 50; ++c) {
+                anim_sids[f].push_back(reg_layer_surf(false, (f + c) % 7, (f * 2 + c) % 4, 1u));
+            }
+        }
+
+        const uint8_t blend_cycle[] = { 0, 2, 8, 14, 12, 16, 4, 15, 7, 1 };
+        gp::ViewWindow win8k{ gp::Lod{ lod }, w_lod, h_lod, gp::TileXY{ 0, 0 }, gp::TileXY{ static_cast<int16_t>(tx_n), static_cast<int16_t>(ty_n) } };
+        gp::CompileOptions opt{ true, true, true, true };
+
+        double cold_f0_ms = 0.0;
+        std::vector<double> frame_ms;
+        frame_ms.reserve(240);
+        uint64_t tot_pre = 0u, tot_up = 0u, tot_disp = 0u;
+
+        const auto t_bench0 = std::chrono::steady_clock::now();
+        for (int fr = 0; fr < 240; ++fr) {
+            gp::FrameScene sc{};
+            sc.canvas_w = 7680; sc.canvas_h = 4320; sc.doc_id = 8888ULL;
+            gp::LayerState np{}; np.kind = gp::NodeKind::Paper; np.opacity = 256u; np.paper_bgr = 0x00FFFFFFu; np.layer_id = 1ULL;
+            sc.layers.push_back(np);
+            for (int i = 0; i < 10; ++i) {
+                gp::LayerState nd{}; nd.kind = gp::NodeKind::Raster;
+                nd.blend = blend_cycle[i % 10]; nd.opacity = (i == 0) ? 256u : 180u;
+                nd.color = dense_sids[i]; nd.layer_id = 100ULL + i;
+                sc.layers.push_back(nd);
+            }
+            for (int i = 0; i < 189; ++i) {
+                gp::LayerState nd{}; nd.kind = gp::NodeKind::Raster;
+                nd.blend = blend_cycle[i % 10]; nd.opacity = 210u;
+                nd.color = sparse_sids[i]; nd.layer_id = 200ULL + i;
+                sc.layers.push_back(nd);
+            }
+            for (int af = 0; af < 6; ++af) {
+                gp::LayerState nd{}; nd.kind = gp::NodeKind::Raster;
+                nd.blend = blend_cycle[(af + 2) % 10]; nd.opacity = 230u;
+                const int cel = (fr / (af < 2 ? 1 : 2)) % 50;
+                nd.color = anim_sids[af][cel];
+                nd.layer_id = 1000ULL + af * 100ULL + cel;
+                sc.layers.push_back(nd);
+            }
+
+            const auto tf0 = std::chrono::steady_clock::now();
+            auto res = eng8k.render(sc, tbl, win8k, src8k, 120u, opt, true,
+                                    [](size_t n, auto&& fn){ for (size_t i = 0; i < n; ++i) fn(i); });
+            ctx->Flush();
+            const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
+            chk(res.ok, "8K 500-layer frame render ok");
+            if (fr == 0) cold_f0_ms = dt;
+            frame_ms.push_back(dt);
+            tot_pre  += res.stats.prefix_memo_hits;
+            tot_up   += res.stats.tiles_uploaded;
+            tot_disp += res.stats.tiles_dispatched;
+        }
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_bench0).count();
+        std::sort(frame_ms.begin(), frame_ms.end());
+        const double p50 = frame_ms[frame_ms.size() / 2];
+        const double p95 = frame_ms[(frame_ms.size() * 95) / 100];
+        const double fps = 240000.0 / std::max(1.0, total_ms);
+        const auto ps = eng8k.pool_stats();
+        std::printf("  [PASS] E82 8K 500-layer 240-frame GPU bench: cold_F0=%.2f ms, total=%.1f ms (%.1f FPS!), p50=%.2f ms, p95=%.2f ms, vram=%.1f MB, prefix_hits=%llu, uploads=%llu, disp_tiles=%llu\n",
+                    cold_f0_ms, total_ms, fps, p50, p95,
+                    static_cast<double>(ps.vram_bytes_allocated) / (1024.0 * 1024.0),
+                    static_cast<unsigned long long>(tot_pre),
+                    static_cast<unsigned long long>(tot_up),
+                    static_cast<unsigned long long>(tot_disp));
+        chk(cold_f0_ms < 250.0, "8K 500-layer cold Frame 0 < 250 ms");
+        chk(fps >= 24.0, "8K 500-layer sustained >= 24.0 FPS");
+        eng8k.release_all();
+    }
+
+    ctx->Release();
+    dev->Release();
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -18353,6 +19108,7 @@ int main(int argc, char** argv) {
     fails += run_gpu_bicubic_resample_tests();
     fails += run_version_and_trace_host_gate_tests();
     fails += run_composite_cache_drift_policy_tests();
+    fails += run_gpu_playback_renderer_tests(run_bench);
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

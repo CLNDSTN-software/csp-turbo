@@ -1,0 +1,2220 @@
+#pragma once
+
+// ============================================================================
+// ENGINE 82 (Experimental): Full GPU Playback Renderer — CSP Boundary & Facade
+//
+// Bridges Clip Studio Paint's live CanvasViewRenderer / PWCanvasModel / PWLayer
+// scene graph + sparse PWOffscreenMipmap tile storage to the pure GPU playback
+// engine (`gpu_playback/gp_engine.hpp`) and canvas-scoped DirectComposition
+// presenter lease (`d3d11_flip_presenter.hpp`).
+// ============================================================================
+
+#include "composite_tile_cache.hpp"
+#include "csp_symbol_table.hpp"
+#include "d3d11_flip_presenter.hpp"
+#include "gpu_bicubic_resample.hpp"
+#include "gpu_playback/gp_engine.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace csp_turbo {
+
+// ============================================================================
+// Live Telemetry Snapshot for Engine 82
+// ============================================================================
+
+struct GpuPlaybackTelemetry {
+    std::atomic<uint64_t> play_starts_seen{0};
+    std::atomic<uint64_t> play_starts_armed{0};
+    std::atomic<uint64_t> play_starts_prerender_bypassed{0};
+    std::atomic<uint64_t> frames_rendered{0};
+    std::atomic<uint64_t> frames_fallback{0};
+    std::atomic<uint64_t> navigator_skips{0};
+    std::atomic<uint64_t> tiles_dispatched{0};
+    std::atomic<uint64_t> tiles_skipped{0};
+    std::atomic<uint64_t> tiles_uploaded{0};
+    std::atomic<uint64_t> tiles_deferred{0};
+    std::atomic<uint64_t> prefix_memo_hits{0};
+    std::atomic<uint64_t> folder_memo_hits{0};
+    std::atomic<uint64_t> occluded_ops{0};
+    std::atomic<uint64_t> resample_jobs{0};
+    std::atomic<uint64_t> last_ttff_us{0};
+    std::atomic<uint64_t> last_scene_us{0};
+    std::atomic<uint64_t> last_plan_us{0};
+    std::atomic<uint64_t> last_upload_us{0};
+    std::atomic<uint64_t> last_dispatch_us{0};
+    std::atomic<uint64_t> last_total_us{0};
+    std::atomic<uint64_t> vram_bytes{0};
+    std::atomic<uint32_t> last_reject_mask{0};
+    std::atomic<uint32_t> last_lod{0};
+    std::atomic<uint32_t> last_layers_total{0};
+    std::atomic<uint32_t> last_layers_visible{0};
+    std::atomic<uint32_t> last_frame_ops{0};
+    std::atomic<uint32_t> last_phase{0};
+    std::atomic<uint32_t> init_fail_step{0};
+};
+
+// ============================================================================
+// CSP Tile Data Source (Lock-Free Identity + Worker AVX2 Pack & Box Downsample)
+// ============================================================================
+
+class CspTileDataSource final : public gp::TileDataSource {
+public:
+    using TeLockReadFn   = const uint8_t*(__fastcall*)(void*);
+    using TeUnlockReadFn = void(__fastcall*)(void*);
+
+    void bind(TeLockReadFn fn_lock, TeUnlockReadFn fn_unlock, const GpuTileEpochTable* epoch_tbl) noexcept {
+        fn_te_lock_read_   = fn_lock;
+        fn_te_unlock_read_ = fn_unlock;
+        epoch_tbl_         = epoch_tbl;
+    }
+
+    static bool read_offscreen_grid_seh(
+        const void*     off_ptr,
+        int32_t&        out_w,
+        int32_t&        out_h,
+        int32_t&        out_tx,
+        int32_t&        out_ty,
+        int32_t&        out_abpp,
+        int32_t&        out_rbpp,
+        int32_t&        out_def_fill,
+        const uint8_t*& out_te_beg,
+        size_t&         out_n_tiles
+    ) noexcept {
+        out_w = out_h = out_tx = out_ty = out_abpp = out_rbpp = out_def_fill = 0;
+        out_te_beg = nullptr;
+        out_n_tiles = 0u;
+        if (!off_ptr) return false;
+        __try {
+            const auto* off = reinterpret_cast<const uint8_t*>(off_ptr);
+            const int32_t w   = *reinterpret_cast<const int32_t*>(off + 0x60);
+            const int32_t h   = *reinterpret_cast<const int32_t*>(off + 0x64);
+            const int32_t tx  = *reinterpret_cast<const int32_t*>(off + 0x90);
+            const int32_t ty  = *reinterpret_cast<const int32_t*>(off + 0x94);
+            const int32_t ab  = *reinterpret_cast<const int32_t*>(off + 0x9C);
+            const int32_t rb  = *reinterpret_cast<const int32_t*>(off + 0xA0);
+            const int32_t tw  = *reinterpret_cast<const int32_t*>(off + 0xC0);
+            const int32_t th  = *reinterpret_cast<const int32_t*>(off + 0xC4);
+            const int32_t wsh = *reinterpret_cast<const int32_t*>(off + 0xC8);
+            const int32_t hsh = *reinterpret_cast<const int32_t*>(off + 0xCC);
+            const int32_t df  = *reinterpret_cast<const int32_t*>(off + 0xD8);
+            const auto*   tb  = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+            const auto*   te  = *reinterpret_cast<const uint8_t* const*>(off + 0x108);
+            if (w <= 0 || h <= 0 || tx <= 0 || ty <= 0 || tw != 256 || th != 256 || wsh != 8 || hsh != 8) {
+                return false;
+            }
+            if (!tb || te < tb) return false;
+            const size_t bytes = static_cast<size_t>(te - tb);
+            if ((bytes % 0x48u) != 0u) return false;
+            const size_t nt = bytes / 0x48u;
+            if (nt < static_cast<size_t>(tx) * static_cast<size_t>(ty)) return false;
+            out_w = w; out_h = h; out_tx = tx; out_ty = ty;
+            out_abpp = ab; out_rbpp = rb; out_def_fill = df;
+            out_te_beg = tb; out_n_tiles = nt;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_te_header_seh(
+        const uint8_t* te,
+        uintptr_t&     out_tb,
+        uintptr_t&     out_ctrl,
+        uint32_t&      out_sig,
+        bool&          out_clean
+    ) noexcept {
+        out_tb = 0u; out_ctrl = 0u; out_sig = 0u; out_clean = false;
+        if (!te) return false;
+        __try {
+            out_tb   = *reinterpret_cast<const uintptr_t*>(te + 0x38);
+            out_ctrl = *reinterpret_cast<const uintptr_t*>(te + 0x40);
+            const uint32_t flg = *reinterpret_cast<const uint32_t*>(te + 0x08);
+            const uint32_t uni = *reinterpret_cast<const uint32_t*>(te + 0x14);
+            const uint32_t rev = *reinterpret_cast<const uint32_t*>(te + 0x30);
+            out_sig   = flg ^ (uni * 2654435761u) ^ rev;
+            out_clean = csp_tile_entry_is_clean(te);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+        return peek_identity_impl(sd, lod, tile, out_id);
+    }
+
+    bool peek_mask_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+        return peek_identity_impl(sd, lod, tile, out_id);
+    }
+
+    bool read_color_tile(
+        const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile,
+        uint32_t* dst_bgra, uint32_t dst_stride_px,
+        gp::TileReadMeta& out_meta
+    ) noexcept override {
+        out_meta = gp::TileReadMeta{};
+        if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+        if (!peek_identity_impl(sd, lod, tile, out_meta.id)) {
+            fill_bgra_256(dst_bgra, dst_stride_px, 0u);
+            out_meta.all_empty = true;
+            out_meta.uniform = true;
+            out_meta.uniform_bgra = 0u;
+            return true;
+        }
+
+        const uint8_t lk = lod.k;
+        // Fast Path 1: Exact LOD offscreen exists and tile is clean (or lod == 0)
+        if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
+            int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+            const uint8_t* te_beg = nullptr;
+            size_t n_tiles = 0u;
+            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) {
+                if (tile.x >= 0 && tile.y >= 0 && tile.x < tx_n && tile.y < ty_n) {
+                    const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
+                    uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                    if (read_te_header_seh(te, tb, ctrl, sig, clean) && (lk == 0u || (clean && tb != 0u))) {
+                        if (tb == 0u) {
+                            const uint32_t fill = (sd.def_fill != 0u) ? ((static_cast<uint32_t>(sd.def_fill) << 24) | 0x00FFFFFFu) : 0u;
+                            fill_bgra_256(dst_bgra, dst_stride_px, fill);
+                            out_meta.uniform      = true;
+                            out_meta.uniform_bgra = fill;
+                            out_meta.all_empty    = (sd.def_fill == 0u);
+                            out_meta.all_opaque   = (sd.def_fill == 255u);
+                            return true;
+                        }
+                        if (pack_single_color_tile_seh(te, abpp, rbpp, dst_bgra, dst_stride_px)) {
+                            gp::analyze_bgra_tile_facts(
+                                dst_bgra, dst_stride_px,
+                                out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra, out_meta.all_opaque
+                            );
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Fast Path 2: lod > 0 and CSP's mip tile is dirty/unbuilt -> synthesize via premultiplied-alpha
+        // box downsample directly from Level-0 tiles (skipping unallocated empty tiles in O(1)!)
+        if (lk > 0u && lk <= gp::kMaxLod && sd.levels[0].valid && sd.levels[0].offscreen != nullptr) {
+            if (!downsample_color_from_lvl0(sd, lk, tile, dst_bgra, dst_stride_px)) {
+                return false;
+            }
+            gp::analyze_bgra_tile_facts(
+                dst_bgra, dst_stride_px,
+                out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra, out_meta.all_opaque
+            );
+            return true;
+        }
+        return false;
+    }
+
+    bool read_mask_tile(
+        const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile,
+        uint8_t* dst_a8, uint32_t dst_stride,
+        gp::MaskReadMeta& out_meta
+    ) noexcept override {
+        out_meta = gp::MaskReadMeta{};
+        if (!dst_a8 || dst_stride < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+        if (!peek_identity_impl(sd, lod, tile, out_meta.id)) {
+            const uint8_t da = sd.def_fill;
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_a8 + static_cast<size_t>(y) * dst_stride, da, 256u);
+            out_meta.uniform   = true;
+            out_meta.uniform_a = da;
+            return true;
+        }
+
+        const uint8_t lk = lod.k;
+        if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
+            int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+            const uint8_t* te_beg = nullptr;
+            size_t n_tiles = 0u;
+            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) {
+                if (tile.x >= 0 && tile.y >= 0 && tile.x < tx_n && tile.y < ty_n) {
+                    const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
+                    uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                    if (read_te_header_seh(te, tb, ctrl, sig, clean) && (lk == 0u || (clean && tb != 0u))) {
+                        if (tb == 0u) {
+                            const uint8_t da = sd.def_fill;
+                            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_a8 + static_cast<size_t>(y) * dst_stride, da, 256u);
+                            out_meta.uniform   = true;
+                            out_meta.uniform_a = da;
+                            return true;
+                        }
+                        if (pack_single_mask_tile_seh(te, abpp, dst_a8, dst_stride)) {
+                            gp::analyze_mask_tile_facts(dst_a8, dst_stride, out_meta.uniform, out_meta.uniform_a);
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (lk > 0u && lk <= gp::kMaxLod && sd.levels[0].valid && sd.levels[0].offscreen != nullptr) {
+            if (!downsample_mask_from_lvl0(sd, lk, tile, dst_a8, dst_stride)) {
+                return false;
+            }
+            gp::analyze_mask_tile_facts(dst_a8, dst_stride, out_meta.uniform, out_meta.uniform_a);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static inline uint64_t smix64(uint64_t z) noexcept {
+        z += 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+
+    static void fill_bgra_256(uint32_t* dst, uint32_t stride_px, uint32_t v) noexcept {
+        if (v == 0u) {
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + static_cast<size_t>(y) * stride_px, 0, 256u * 4u);
+            return;
+        }
+        const __m256i vv = _mm256_set1_epi32(static_cast<int>(v));
+        for (uint32_t y = 0u; y < 256u; ++y) {
+            uint32_t* row = dst + static_cast<size_t>(y) * stride_px;
+            for (uint32_t x = 0u; x < 256u; x += 8u) {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(row + x), vv);
+            }
+        }
+    }
+
+    bool peek_identity_impl(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept {
+        out_id = gp::TileIdentity{};
+        if (tile.x < 0 || tile.y < 0) return false;
+        const uint8_t lk = lod.k;
+
+        // 1. Check native LOD offscreen if present and clean
+        if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
+            int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+            const uint8_t* te_beg = nullptr;
+            size_t n_tiles = 0u;
+            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) {
+                if (tile.x >= tx_n || tile.y >= ty_n) return false;
+                const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
+                uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                if (read_te_header_seh(te, tb, ctrl, sig, clean)) {
+                    if (lk == 0u || (clean && tb != 0u)) {
+                        if (tb == 0u && sd.def_fill == 0u) return false;
+                        out_id.te         = te;
+                        out_id.tb_ptr     = tb;
+                        out_id.tb_ctrl    = ctrl;
+                        out_id.epoch      = epoch_tbl_ ? epoch_tbl_->read(te) : 0ULL;
+                        out_id.format_sig = sig ^ sd.levels[lk].format_sig;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback for lod > 0 when CSP mip tile is unbuilt/dirty: combine Level-0 children!
+        if (lk > 0u && lk <= gp::kMaxLod && sd.levels[0].valid && sd.levels[0].offscreen != nullptr) {
+            if (!sd.tile_occupied_at_lod(lk, tile.x, tile.y)) {
+                return false;
+            }
+            int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
+            const uint8_t* te_beg = nullptr;
+            size_t n_tiles = 0u;
+            if (!read_offscreen_grid_seh(sd.levels[0].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+                return false;
+            }
+            const int32_t s = 1 << lk;
+            const int32_t bx0 = tile.x * s;
+            const int32_t by0 = tile.y * s;
+            const int32_t bx1 = std::min<int32_t>(tx0_n, bx0 + s);
+            const int32_t by1 = std::min<int32_t>(ty0_n, by0 + s);
+            if (bx0 >= bx1 || by0 >= by1) return false;
+
+            uint64_t h_tb   = 0x517CC1B727220A95ULL ^ (static_cast<uint64_t>(lk) << 56);
+            uint64_t h_ctrl = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(static_cast<uint16_t>(tile.y)) << 16) ^ static_cast<uint16_t>(tile.x);
+            uint64_t h_ep   = 0ULL;
+            uint32_t h_sig  = sd.levels[0].format_sig ^ (static_cast<uint32_t>(lk) << 24);
+            bool any_occ = (sd.def_fill != 0u);
+            for (int32_t ly = by0; ly < by1; ++ly) {
+                for (int32_t lx = bx0; lx < bx1; ++lx) {
+                    if (sd.def_fill == 0u && !sd.occ_lvl0.test(ly * tx0_n + lx)) continue;
+                    const uint8_t* te = te_beg + static_cast<size_t>(ly * tx0_n + lx) * 0x48u;
+                    uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                    if (!read_te_header_seh(te, tb, ctrl, sig, clean)) return false;
+                    if (tb == 0u) continue;
+                    any_occ = true;
+                    const uint64_t ep = epoch_tbl_ ? epoch_tbl_->read(te) : 0ULL;
+                    const uint64_t pos_tag = (static_cast<uint64_t>(ly - by0) << 8) | static_cast<uint64_t>(lx - bx0);
+                    h_tb   = smix64(h_tb ^ static_cast<uint64_t>(tb) ^ (pos_tag << 48));
+                    h_ctrl = smix64(h_ctrl ^ static_cast<uint64_t>(ctrl) ^ pos_tag);
+                    h_ep  += ep + (pos_tag + 1u);
+                    h_sig ^= (sig * 2654435761u) ^ static_cast<uint32_t>(pos_tag);
+                }
+            }
+            if (!any_occ) return false;
+            out_id.te         = sd.levels[0].offscreen;
+            out_id.tb_ptr     = static_cast<uintptr_t>(h_tb);
+            out_id.tb_ctrl    = static_cast<uintptr_t>(h_ctrl);
+            out_id.epoch      = h_ep;
+            out_id.format_sig = h_sig;
+            return true;
+        }
+        return false;
+    }
+
+    bool pack_single_color_tile_seh(
+        const uint8_t* te,
+        int32_t        abpp,
+        int32_t        rbpp,
+        uint32_t*      dst_bgra,
+        uint32_t       dst_stride_px
+    ) const noexcept {
+        __try {
+            const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
+            if (!raw) return false;
+            if (abpp == 1 && rbpp == 4) {
+                gpu_bicubic_pack_csp_tile_bgra32(
+                    raw, 256, 1024, 65536, 4, 3,
+                    reinterpret_cast<uint8_t*>(dst_bgra), dst_stride_px * 4u
+                );
+            } else if (abpp == 0 && rbpp == 4) {
+                const __m256i v_a = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+                for (int32_t y = 0; y < 256; ++y) {
+                    const uint8_t* sr = raw + static_cast<size_t>(y) * 1024u;
+                    uint32_t* dr = dst_bgra + static_cast<size_t>(y) * dst_stride_px;
+                    for (int32_t x = 0; x < 256; x += 8) {
+                        const __m256i bgrx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sr + x * 4));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + x), _mm256_or_si256(bgrx, v_a));
+                    }
+                }
+            } else if (abpp == 1 && rbpp == 1) {
+                for (int32_t y = 0; y < 256; ++y) {
+                    const uint8_t* sa = raw + static_cast<size_t>(y) * 256u;
+                    const uint8_t* sg = raw + 65536u + static_cast<size_t>(y) * 256u;
+                    uint32_t* dr = dst_bgra + static_cast<size_t>(y) * dst_stride_px;
+                    for (int32_t x = 0; x < 256; ++x) {
+                        const uint32_t g = sg[x];
+                        dr[x] = g | (g << 8) | (g << 16) | (static_cast<uint32_t>(sa[x]) << 24);
+                    }
+                }
+            } else if (abpp == 1 && rbpp == 0) {
+                gpu_bicubic_pack_csp_tile_bgra32(
+                    raw, 256, 0, 0, 0, 0,
+                    reinterpret_cast<uint8_t*>(dst_bgra), dst_stride_px * 4u
+                );
+            } else {
+                fn_te_unlock_read_(const_cast<uint8_t*>(te));
+                return false;
+            }
+            fn_te_unlock_read_(const_cast<uint8_t*>(te));
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool pack_single_mask_tile_seh(
+        const uint8_t* te,
+        int32_t        abpp,
+        uint8_t*       dst_a8,
+        uint32_t       dst_stride
+    ) const noexcept {
+        if (abpp != 1) return false;
+        __try {
+            const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
+            if (!raw) return false;
+            for (int32_t y = 0; y < 256; ++y) {
+                std::memcpy(dst_a8 + static_cast<size_t>(y) * dst_stride, raw + static_cast<size_t>(y) * 256u, 256u);
+            }
+            fn_te_unlock_read_(const_cast<uint8_t*>(te));
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool downsample_color_from_lvl0(
+        const gp::SurfaceDesc& sd,
+        uint8_t                lk,
+        gp::TileXY             tile,
+        uint32_t*              dst_bgra,
+        uint32_t               dst_stride_px
+    ) const noexcept {
+        int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
+        const uint8_t* te_beg = nullptr;
+        size_t n_tiles = 0u;
+        if (!read_offscreen_grid_seh(sd.levels[0].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+            return false;
+        }
+        const uint32_t def_fill_px = (sd.def_fill != 0u) ? ((static_cast<uint32_t>(sd.def_fill) << 24) | 0x00FFFFFFu) : 0u;
+        fill_bgra_256(dst_bgra, dst_stride_px, def_fill_px);
+
+        const int32_t step = 1 << lk;
+        const int32_t sub  = 256 >> lk;
+        if (sub <= 0) return false;
+
+        const int32_t bx0 = tile.x * step;
+        const int32_t by0 = tile.y * step;
+        const int32_t bx1 = std::min<int32_t>(tx0_n, bx0 + step);
+        const int32_t by1 = std::min<int32_t>(ty0_n, by0 + step);
+        const uint32_t area = static_cast<uint32_t>(step * step);
+        const uint32_t half_area = area >> 1;
+
+        for (int32_t ly = by0; ly < by1; ++ly) {
+            const int32_t dy_base = (ly - by0) * sub;
+            for (int32_t lx = bx0; lx < bx1; ++lx) {
+                if (sd.def_fill == 0u && !sd.occ_lvl0.test(ly * tx0_n + lx)) continue;
+                const uint8_t* te = te_beg + static_cast<size_t>(ly * tx0_n + lx) * 0x48u;
+                uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
+                const int32_t dx_base = (lx - bx0) * sub;
+                downsample_one_l0_color_tile_seh(
+                    te, abpp, rbpp, step, sub, area, half_area,
+                    dst_bgra + static_cast<size_t>(dy_base) * dst_stride_px + dx_base,
+                    dst_stride_px
+                );
+            }
+        }
+        return true;
+    }
+
+    bool downsample_one_l0_color_tile_seh(
+        const uint8_t* te,
+        int32_t        abpp,
+        int32_t        rbpp,
+        int32_t        step,
+        int32_t        sub,
+        uint32_t       area,
+        uint32_t       half_area,
+        uint32_t*      dst_sub,
+        uint32_t       dst_stride_px
+    ) const noexcept {
+        __try {
+            const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
+            if (!raw) return false;
+            if (abpp == 1 && rbpp == 4) {
+                const uint8_t* a_plane   = raw;
+                const uint8_t* rgb_plane = raw + 65536u;
+                for (int32_t oy = 0; oy < sub; ++oy) {
+                    const int32_t sy0 = oy * step;
+                    uint32_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride_px;
+                    for (int32_t ox = 0; ox < sub; ++ox) {
+                        const int32_t sx0 = ox * step;
+                        uint32_t sa = 0u, sb = 0u, sg = 0u, sr = 0u;
+                        for (int32_t ky = 0; ky < step; ++ky) {
+                            const uint8_t* ar = a_plane + static_cast<size_t>(sy0 + ky) * 256u + sx0;
+                            const uint8_t* rr = rgb_plane + static_cast<size_t>(sy0 + ky) * 1024u + static_cast<size_t>(sx0) * 4u;
+                            for (int32_t kx = 0; kx < step; ++kx) {
+                                const uint32_t a = ar[kx];
+                                if (a == 0u) continue;
+                                sa += a;
+                                sb += static_cast<uint32_t>(rr[kx * 4 + 0]) * a;
+                                sg += static_cast<uint32_t>(rr[kx * 4 + 1]) * a;
+                                sr += static_cast<uint32_t>(rr[kx * 4 + 2]) * a;
+                            }
+                        }
+                        if (sa == 0u) {
+                            drow[ox] = 0u;
+                        } else {
+                            const uint32_t oa = (sa + half_area) / area;
+                            if (oa == 0u) {
+                                drow[ox] = 0u;
+                            } else {
+                                const uint32_t ha = sa >> 1;
+                                const uint32_t ob = std::min<uint32_t>(255u, (sb + ha) / sa);
+                                const uint32_t og = std::min<uint32_t>(255u, (sg + ha) / sa);
+                                const uint32_t or_ = std::min<uint32_t>(255u, (sr + ha) / sa);
+                                drow[ox] = ob | (og << 8) | (or_ << 16) | (oa << 24);
+                            }
+                        }
+                    }
+                }
+            } else if (abpp == 0 && rbpp == 4) {
+                for (int32_t oy = 0; oy < sub; ++oy) {
+                    const int32_t sy0 = oy * step;
+                    uint32_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride_px;
+                    for (int32_t ox = 0; ox < sub; ++ox) {
+                        const int32_t sx0 = ox * step;
+                        uint32_t sb = 0u, sg = 0u, sr = 0u;
+                        for (int32_t ky = 0; ky < step; ++ky) {
+                            const uint8_t* rr = raw + static_cast<size_t>(sy0 + ky) * 1024u + static_cast<size_t>(sx0) * 4u;
+                            for (int32_t kx = 0; kx < step; ++kx) {
+                                sb += rr[kx * 4 + 0];
+                                sg += rr[kx * 4 + 1];
+                                sr += rr[kx * 4 + 2];
+                            }
+                        }
+                        const uint32_t ob  = (sb + half_area) / area;
+                        const uint32_t og  = (sg + half_area) / area;
+                        const uint32_t or_ = (sr + half_area) / area;
+                        drow[ox] = ob | (og << 8) | (or_ << 16) | 0xFF000000u;
+                    }
+                }
+            } else if (abpp == 1 && rbpp == 1) {
+                const uint8_t* a_plane = raw;
+                const uint8_t* g_plane = raw + 65536u;
+                for (int32_t oy = 0; oy < sub; ++oy) {
+                    const int32_t sy0 = oy * step;
+                    uint32_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride_px;
+                    for (int32_t ox = 0; ox < sub; ++ox) {
+                        const int32_t sx0 = ox * step;
+                        uint32_t sa = 0u, sg = 0u;
+                        for (int32_t ky = 0; ky < step; ++ky) {
+                            const uint8_t* ar = a_plane + static_cast<size_t>(sy0 + ky) * 256u + sx0;
+                            const uint8_t* gr = g_plane + static_cast<size_t>(sy0 + ky) * 256u + sx0;
+                            for (int32_t kx = 0; kx < step; ++kx) {
+                                const uint32_t a = ar[kx];
+                                sa += a;
+                                sg += static_cast<uint32_t>(gr[kx]) * a;
+                            }
+                        }
+                        if (sa == 0u) {
+                            drow[ox] = 0u;
+                        } else {
+                            const uint32_t oa = (sa + half_area) / area;
+                            const uint32_t og = std::min<uint32_t>(255u, (sg + (sa >> 1)) / sa);
+                            drow[ox] = og | (og << 8) | (og << 16) | (oa << 24);
+                        }
+                    }
+                }
+            }
+            fn_te_unlock_read_(const_cast<uint8_t*>(te));
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool downsample_mask_from_lvl0(
+        const gp::SurfaceDesc& sd,
+        uint8_t                lk,
+        gp::TileXY             tile,
+        uint8_t*               dst_a8,
+        uint32_t               dst_stride
+    ) const noexcept {
+        int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
+        const uint8_t* te_beg = nullptr;
+        size_t n_tiles = 0u;
+        if (!read_offscreen_grid_seh(sd.levels[0].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+            return false;
+        }
+        const uint8_t da = sd.def_fill;
+        for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_a8 + static_cast<size_t>(y) * dst_stride, da, 256u);
+
+        const int32_t step = 1 << lk;
+        const int32_t sub  = 256 >> lk;
+        if (sub <= 0) return false;
+        const int32_t bx0 = tile.x * step;
+        const int32_t by0 = tile.y * step;
+        const int32_t bx1 = std::min<int32_t>(tx0_n, bx0 + step);
+        const int32_t by1 = std::min<int32_t>(ty0_n, by0 + step);
+        const uint32_t area = static_cast<uint32_t>(step * step);
+        const uint32_t half_area = area >> 1;
+
+        for (int32_t ly = by0; ly < by1; ++ly) {
+            const int32_t dy_base = (ly - by0) * sub;
+            for (int32_t lx = bx0; lx < bx1; ++lx) {
+                if (sd.def_fill == 0u && !sd.occ_lvl0.test(ly * tx0_n + lx)) continue;
+                const uint8_t* te = te_beg + static_cast<size_t>(ly * tx0_n + lx) * 0x48u;
+                uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
+                downsample_one_l0_mask_tile_seh(
+                    te, step, sub, area, half_area,
+                    dst_a8 + static_cast<size_t>(dy_base) * dst_stride + (lx - bx0) * sub,
+                    dst_stride
+                );
+            }
+        }
+        return true;
+    }
+
+    bool downsample_one_l0_mask_tile_seh(
+        const uint8_t* te,
+        int32_t        step,
+        int32_t        sub,
+        uint32_t       area,
+        uint32_t       half_area,
+        uint8_t*       dst_sub,
+        uint32_t       dst_stride
+    ) const noexcept {
+        __try {
+            const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
+            if (!raw) return false;
+            for (int32_t oy = 0; oy < sub; ++oy) {
+                const int32_t sy0 = oy * step;
+                uint8_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride;
+                for (int32_t ox = 0; ox < sub; ++ox) {
+                    const int32_t sx0 = ox * step;
+                    uint32_t sa = 0u;
+                    for (int32_t ky = 0; ky < step; ++ky) {
+                        const uint8_t* ar = raw + static_cast<size_t>(sy0 + ky) * 256u + sx0;
+                        for (int32_t kx = 0; kx < step; ++kx) sa += ar[kx];
+                    }
+                    drow[ox] = static_cast<uint8_t>((sa + half_area) / area);
+                }
+            }
+            fn_te_unlock_read_(const_cast<uint8_t*>(te));
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    TeLockReadFn             fn_te_lock_read_   = nullptr;
+    TeUnlockReadFn           fn_te_unlock_read_ = nullptr;
+    const GpuTileEpochTable* epoch_tbl_         = nullptr;
+};
+
+// ============================================================================
+// CSP Scene Reader (Zero-Alloc SEH Walk of Live PWCanvasModel -> gp::FrameScene)
+// ============================================================================
+
+class CspSceneReader {
+public:
+    using Void1Fn        = void(__fastcall*)(void*);
+    using Int1Fn         = int32_t(__fastcall*)(void*);
+    using Int2Fn         = int32_t(__fastcall*)(void*, int32_t);
+    using GetPropIntFn   = int32_t(__fastcall*)(void*, int32_t, int32_t*);
+    using GetPropPtrFn   = int32_t(__fastcall*)(void*, int32_t, void**);
+    using GetPropSpFn    = int32_t(__fastcall*)(void*, int32_t, BoostSharedPtr*);
+    using HasPropFn      = int32_t(__fastcall*)(void*, int32_t);
+    using GetPropColorFn = int32_t(__fastcall*)(void*, int32_t, uint32_t*);
+    using GetMipLevelFn  = BoostSharedPtr*(__fastcall*)(void*, BoostSharedPtr*, int32_t);
+    using ComputeViewFn  = void*(__fastcall*)(void*, int32_t*, void*, const int32_t*);
+    using ViewToCliFn    = void*(__fastcall*)(void*, int32_t*, void*, const int32_t*);
+
+    void init() noexcept {
+        fn_sp_dtor_        = g_sym_table.helper_fn<Void1Fn>("SharedPtr::Dtor");
+        fn_is_passthrough_ = g_sym_table.helper_fn<Int1Fn>("PWLayer::IsPassthrough");
+        fn_has_flag_       = g_sym_table.helper_fn<Int2Fn>("PWLayer::HasFlag");
+        fn_get_prop_int_   = g_sym_table.helper_fn<GetPropIntFn>("PropBag::GetInt32");
+        fn_get_prop_ptr_   = g_sym_table.helper_fn<GetPropPtrFn>("PWLayer::GetPropPtr");
+        fn_get_prop_cb20_  = g_sym_table.helper_fn<GetPropPtrFn>("PWLayer::GetPropCb20");
+        fn_get_prop_sp_    = g_sym_table.helper_fn<GetPropSpFn>("PWLayer::GetPropSp");
+        fn_has_prop_       = g_sym_table.helper_fn<HasPropFn>("PWLayer::HasProp");
+        fn_get_prop_color_ = g_sym_table.helper_fn<GetPropColorFn>("PropBag::GetColor");
+        fn_get_def_alpha_  = g_sym_table.helper_fn<Int1Fn>("PWOffscreen::GetDefaultAlpha");
+        fn_get_mip_lvl_    = g_sym_table.helper_fn<GetMipLevelFn>("CanvasMipChain::GetLevel");
+        fn_comp_vr_        = g_sym_table.helper_fn<ComputeViewFn>("CanvasViewRenderer::ComputeViewRect");
+        fn_v2c_rc_         = g_sym_table.helper_fn<ViewToCliFn>("CanvasViewRenderer::ViewToClientRect");
+        paper_cb20_        = g_sym_table.helper_fn<const void*>("Paper::Cb20");
+        layer_fx_cb50_     = g_sym_table.helper_fn<const void*>("LayerEffect::Cb50");
+    }
+
+    bool ready() const noexcept {
+        return fn_sp_dtor_ && fn_is_passthrough_ && fn_has_flag_ &&
+               fn_get_prop_int_ && fn_get_prop_ptr_ && fn_get_prop_cb20_ &&
+               fn_get_prop_sp_ && fn_has_prop_ && fn_get_prop_color_ &&
+               fn_get_mip_lvl_ && fn_comp_vr_ && fn_v2c_rc_;
+    }
+
+    struct ViewSnapshot {
+        void*    canvas_model = nullptr;
+        void*    model_ctrl   = nullptr;
+        void*    root_layer   = nullptr;
+        void*    layer_ren    = nullptr;
+        int32_t  canvas_w     = 0;
+        int32_t  canvas_h     = 0;
+        int32_t  cur_mip      = 0;
+        int32_t  hide_draft   = 0;
+        bool     is_main_view = false;
+        GpuViewportFrameParams vp{};
+    };
+
+    void release_snapshot(ViewSnapshot& snap) const noexcept {
+        if (snap.model_ctrl && fn_sp_dtor_) {
+            BoostSharedPtr tmp{ static_cast<uint8_t*>(snap.canvas_model), static_cast<uint8_t*>(snap.model_ctrl) };
+            fn_sp_dtor_(&tmp);
+        }
+        snap.canvas_model = nullptr;
+        snap.model_ctrl   = nullptr;
+    }
+
+    bool capture_view_snapshot_seh(
+        void*          self,
+        void*          canvas_dc,
+        const int32_t* dirty_cli_rect,
+        void*          win_off,
+        ViewSnapshot&  out,
+        uint32_t&      out_fail_step
+    ) const noexcept {
+        out = ViewSnapshot{};
+        out_fail_step = 0u;
+        if (!ready() || !self || !canvas_dc || !dirty_cli_rect) { out_fail_step = 101u; return false; }
+        using GetDcOriginFn = void*(__fastcall*)(void*, int32_t*);
+        using GetDcClipFn   = void*(__fastcall*)(void*, int32_t*);
+        using GetDpiScaleFn = double(__fastcall*)(void*);
+
+        __try {
+            const auto* r  = reinterpret_cast<const uint8_t*>(self);
+            const auto* dc = reinterpret_cast<const uint8_t*>(canvas_dc);
+            void* dst_dc   = *reinterpret_cast<void* const*>(dc);
+            if (!dst_dc) { out_fail_step = 102u; return false; }
+
+            // Lock weak_ptr<PWCanvasModel> at [self + 0x18 / +0x20]
+            void* m_ptr  = nullptr;
+            void* m_ctrl = *reinterpret_cast<void* const*>(r + 0x20);
+            if (m_ctrl) {
+                auto* uses = reinterpret_cast<volatile long*>(reinterpret_cast<uint8_t*>(m_ctrl) + 0x08);
+                long c = *uses;
+                while (c > 0) {
+                    const long prev = _InterlockedCompareExchange(uses, c + 1, c);
+                    if (prev == c) { m_ptr = *reinterpret_cast<void* const*>(r + 0x18); break; }
+                    c = prev;
+                }
+                if (!m_ptr) m_ctrl = nullptr;
+            }
+            if (!m_ptr) { out_fail_step = 103u; return false; }
+            out.canvas_model = m_ptr;
+            out.model_ctrl   = m_ctrl;
+            out.root_layer   = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(m_ptr) + 0x08);
+            out.layer_ren    = *reinterpret_cast<void* const*>(r + 0x08);
+
+            const int32_t* wrc = reinterpret_cast<const int32_t*>(dc + 8);
+            const int32_t widget_w = wrc[2] - wrc[0];
+            const int32_t widget_h = wrc[3] - wrc[1];
+            void* dc_tgt_off = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(dst_dc) + 0x128);
+            out.is_main_view = (widget_w >= 400 && widget_h >= 300) &&
+                               (dc_tgt_off != nullptr) &&
+                               (!win_off || dc_tgt_off == win_off);
+            if (!out.is_main_view) return true;
+
+            if (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0) { out_fail_step = 105u; return false; }
+            out.hide_draft = *reinterpret_cast<const int32_t*>(r + 0x1324);
+
+            if (out.layer_ren) {
+                const auto* lr = reinterpret_cast<const uint8_t*>(out.layer_ren);
+                if (*reinterpret_cast<const uint32_t*>(lr + 0xB8) != 0u ||
+                    *reinterpret_cast<const uint32_t*>(lr + 0xBC) != 0u) { out_fail_step = 107u; return false; }
+                if (*reinterpret_cast<const void* const*>(lr + 0xD0) != *reinterpret_cast<const void* const*>(lr + 0xD8) &&
+                    *reinterpret_cast<const void* const*>(lr + 0xC0) != nullptr) { out_fail_step = 108u; return false; }
+                if (*reinterpret_cast<const void* const*>(lr + 0x60) != *reinterpret_cast<const void* const*>(lr + 0x68) ||
+                    *reinterpret_cast<const void* const*>(lr + 0x98) != *reinterpret_cast<const void* const*>(lr + 0xA0)) { out_fail_step = 109u; return false; }
+            }
+
+            const int32_t use_alt_mip = *reinterpret_cast<const int32_t*>(r + 0x132C);
+            void* mip_chain = *reinterpret_cast<void* const*>(r + (use_alt_mip ? 0x38 : 0x28));
+            if (!mip_chain) mip_chain = *reinterpret_cast<void* const*>(r + 0x28);
+            if (!mip_chain) { out_fail_step = 110u; return false; }
+            const int32_t cur_mip = *reinterpret_cast<const int32_t*>(r + 0x90);
+            if (cur_mip < 0 || cur_mip > static_cast<int32_t>(gp::kMaxLod)) { out_fail_step = 111u; return false; }
+            out.cur_mip = cur_mip;
+
+            BoostSharedPtr sp_l0{ nullptr, nullptr };
+            fn_get_mip_lvl_(mip_chain, &sp_l0, 0);
+            if (!sp_l0.ptr) { out_fail_step = 112u; return false; }
+            out.canvas_w = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sp_l0.ptr) + 0x60);
+            out.canvas_h = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sp_l0.ptr) + 0x64);
+            const int32_t bpc = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sp_l0.ptr) + 0x9C);
+            if (sp_l0.ptr || sp_l0.ctrl) fn_sp_dtor_(&sp_l0);
+            if (bpc != 1 || out.canvas_w <= 0 || out.canvas_h <= 0 || out.canvas_w > 8192 || out.canvas_h > 8192) {
+                out_fail_step = 113u;
+                return false;
+            }
+
+            void** vtbl = *reinterpret_cast<void***>(dst_dc);
+            int32_t dc_org[2]{ 0, 0 };
+            reinterpret_cast<GetDcOriginFn>(vtbl[0x10 / 8])(dst_dc, dc_org);
+            const double dpi = reinterpret_cast<GetDpiScaleFn>(vtbl[0x28 / 8])(dst_dc);
+            if (std::fabs(dpi - 1.0) > 1e-4) { out_fail_step = 114u; return false; }
+
+            // Use the full canvas widget rect wrc (already verified >= 400x300 above), NOT dc_clip,
+            // so partial dirty-rect invalidations (tooltips, timeline clicks) never shrink the
+            // DComp viewport scope or spuriously abort GPU playback!
+            out.vp = GpuViewportFrameParams{};
+            out.vp.clip_x0    = wrc[0] + dc_org[0];
+            out.vp.clip_y0    = wrc[1] + dc_org[1];
+            out.vp.clip_x1    = wrc[2] + dc_org[0];
+            out.vp.clip_y1    = wrc[3] + dc_org[1];
+            out.vp.window_off = dc_tgt_off;
+
+            int32_t view_rc[4]{};
+            fn_comp_vr_(self, view_rc, canvas_dc, wrc);
+            if (view_rc[0] >= view_rc[2] || view_rc[1] >= view_rc[3]) {
+                out.vp.all_surround = true;
+            } else {
+                int32_t dst_cli_rc[4]{};
+                fn_v2c_rc_(self, dst_cli_rc, canvas_dc, view_rc);
+                if ((dst_cli_rc[2] - dst_cli_rc[0]) != (view_rc[2] - view_rc[0]) ||
+                    (dst_cli_rc[3] - dst_cli_rc[1]) != (view_rc[3] - view_rc[1])) {
+                    out_fail_step = 116u;
+                    return false;
+                }
+                out.vp.origin_x = (dst_cli_rc[0] - view_rc[0]) + dc_org[0];
+                out.vp.origin_y = (dst_cli_rc[1] - view_rc[1]) + dc_org[1];
+            }
+            std::memcpy(out.vp.matrix6, r + 0xC8, sizeof(out.vp.matrix6));
+            out.vp.zoom_scale       = *reinterpret_cast<const double*>(r + 0x100);
+            out.vp.checker_sz       = *reinterpret_cast<const int32_t*>(r + 0x108);
+            out.vp.half_px_center   = *reinterpret_cast<const int32_t*>(r + 0x1374);
+            out.vp.checker_a_rgb[0] = r[0x10C + 3]; out.vp.checker_a_rgb[1] = r[0x10C + 7]; out.vp.checker_a_rgb[2] = r[0x10C + 11];
+            out.vp.checker_b_rgb[0] = r[0x118 + 3]; out.vp.checker_b_rgb[1] = r[0x118 + 7]; out.vp.checker_b_rgb[2] = r[0x118 + 11];
+            out.vp.surround_rgb[0]  = r[0x124 + 3]; out.vp.surround_rgb[1]  = r[0x124 + 7]; out.vp.surround_rgb[2]  = r[0x124 + 11];
+            out.vp.active = true;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_fail_step = 119u;
+            return false;
+        }
+    }
+
+    bool lock_root_from_renderer_seh(
+        void*    renderer,
+        void*&   out_model,
+        void*&   out_model_ctrl,
+        void*&   out_root_layer,
+        void*&   out_layer_ren,
+        int32_t& out_w,
+        int32_t& out_h
+    ) const noexcept {
+        out_model = out_model_ctrl = out_root_layer = out_layer_ren = nullptr;
+        out_w = out_h = 0;
+        if (!ready() || !renderer) return false;
+        __try {
+            const auto* r = reinterpret_cast<const uint8_t*>(renderer);
+            if (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0) return false;
+            void* m_ptr  = nullptr;
+            void* m_ctrl = *reinterpret_cast<void* const*>(r + 0x20);
+            if (m_ctrl) {
+                auto* uses = reinterpret_cast<volatile long*>(reinterpret_cast<uint8_t*>(m_ctrl) + 0x08);
+                long c = *uses;
+                while (c > 0) {
+                    const long prev = _InterlockedCompareExchange(uses, c + 1, c);
+                    if (prev == c) { m_ptr = *reinterpret_cast<void* const*>(r + 0x18); break; }
+                    c = prev;
+                }
+                if (!m_ptr) m_ctrl = nullptr;
+            }
+            if (!m_ptr) return false;
+            out_model      = m_ptr;
+            out_model_ctrl = m_ctrl;
+            out_root_layer = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(m_ptr) + 0x08);
+            out_layer_ren  = *reinterpret_cast<void* const*>(r + 0x08);
+            const int32_t use_alt_mip = *reinterpret_cast<const int32_t*>(r + 0x132C);
+            void* mip_chain = *reinterpret_cast<void* const*>(r + (use_alt_mip ? 0x38 : 0x28));
+            if (!mip_chain) mip_chain = *reinterpret_cast<void* const*>(r + 0x28);
+            if (mip_chain) {
+                BoostSharedPtr sp_l0{ nullptr, nullptr };
+                fn_get_mip_lvl_(mip_chain, &sp_l0, 0);
+                if (sp_l0.ptr) {
+                    out_w = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sp_l0.ptr) + 0x60);
+                    out_h = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(sp_l0.ptr) + 0x64);
+                }
+                if (sp_l0.ptr || sp_l0.ctrl) fn_sp_dtor_(&sp_l0);
+            }
+            return (out_root_layer != nullptr && out_w > 0 && out_h > 0);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool build_scene(
+        void*             canvas_model,
+        void*             root_layer,
+        void*             layer_ren,
+        int32_t           canvas_w,
+        int32_t           canvas_h,
+        int32_t           hide_draft,
+        bool              census_all_cels,
+        gp::FrameScene&   out_scene,
+        gp::SurfaceTable& out_surfaces,
+        uint32_t&         out_layers_total,
+        uint32_t&         out_layers_visible
+    ) const noexcept {
+        out_scene.clear();
+        out_surfaces.clear();
+        out_scene.canvas_w = canvas_w;
+        out_scene.canvas_h = canvas_h;
+        out_scene.doc_id   = reinterpret_cast<uint64_t>(canvas_model);
+        out_layers_total   = 0u;
+        out_layers_visible = 0u;
+
+        if (!ready() || !root_layer || canvas_w <= 0 || canvas_h <= 0) {
+            out_scene.ineligible.feature_mask |= gp::kIneligNoRoot;
+            return false;
+        }
+        if (canvas_w > 8192 || canvas_h > 8192) {
+            out_scene.ineligible.feature_mask |= gp::kIneligTooLarge;
+            return false;
+        }
+
+        int32_t excl_keys[16]{ 2, 3 };
+        int     excl_count = 2;
+        if (layer_ren) {
+            read_excl_keys_seh(layer_ren, excl_keys, 16, excl_count);
+        }
+
+        int node_budget = 8192;
+        WalkState ws{
+            &out_scene, &out_surfaces, excl_keys, excl_count, hide_draft,
+            census_all_cels, &node_budget, &out_layers_total, &out_layers_visible
+        };
+        const bool ok = walk_root(root_layer, ws);
+        if (!ok && !out_scene.ineligible.any()) {
+            out_scene.ineligible.feature_mask |= gp::kIneligSehFault;
+        }
+        return !out_scene.ineligible.any();
+    }
+
+private:
+    struct WalkState {
+        gp::FrameScene*   scene;
+        gp::SurfaceTable* surfaces;
+        const int32_t*    excl_keys;
+        int               excl_count;
+        int32_t           hide_draft;
+        bool              census_all_cels;
+        int*              budget;
+        uint32_t*         layers_total;
+        uint32_t*         layers_visible;
+    };
+
+    struct LayerPod {
+        uint32_t vis         = 0u;
+        uint32_t flags       = 0u;
+        uint32_t clip_flg    = 0u;
+        uint32_t opacity     = 0u;
+        uint32_t blend_mode  = 0u;
+        uint32_t is_fld      = 0u;
+        int32_t  layer_ox    = 0;
+        int32_t  layer_oy    = 0;
+        int32_t  mask_ox     = 0;
+        int32_t  mask_oy     = 0;
+        const BoostSharedPtr* ch_beg = nullptr;
+        const BoostSharedPtr* ch_end = nullptr;
+        const uint8_t* mipmap   = nullptr;
+        const void*    off88    = nullptr;
+        const uint8_t* mask_98  = nullptr;
+        const uint8_t* mask_c8  = nullptr;
+        int32_t  prop_2e     = 0;
+        int32_t  prop_5de    = 0;
+        int32_t  prop_640    = 0;
+        int32_t  prop_7da    = 0;
+        int32_t  prop_840    = 0;
+        bool     is_passthrough = false;
+        bool     has_flag10     = false;
+        void*    cb20           = nullptr;
+        void*    cb50           = nullptr;
+        bool     is_3d          = false;
+        bool     is_vector      = false;
+        bool     is_text        = false;
+        bool     is_fx_prop     = false;
+        uint8_t  paper_r = 255u, paper_g = 255u, paper_b = 255u;
+        bool     has_kf_xf      = false;
+        bool     kf_is_affine   = false;
+        double   kf_core[8]{};
+        double   kf_angle       = 0.0;
+        double   kf_submat[6]{};
+    };
+
+    static void read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
+        __try {
+            const auto* ren = reinterpret_cast<const uint8_t*>(layer_ren);
+            const uint64_t cnt = *reinterpret_cast<const uint64_t*>(ren + 0x108);
+            if (cnt == 0 || cnt > static_cast<uint64_t>(max_keys)) return;
+            const auto* head = *reinterpret_cast<const uint8_t* const*>(ren + 0x100);
+            if (!head) return;
+            out_cnt = 0;
+            const uint8_t* cur = *reinterpret_cast<const uint8_t* const*>(head);
+            uint64_t seen = 0;
+            while (cur && cur != head && seen < cnt) {
+                keys[out_cnt++] = *reinterpret_cast<const int32_t*>(cur + 0x1C);
+                ++seen;
+                const auto* right = *reinterpret_cast<const uint8_t* const*>(cur + 0x10);
+                if (right && right[0x19] == 0) {
+                    cur = right;
+                    const auto* left = *reinterpret_cast<const uint8_t* const*>(cur);
+                    while (left && left[0x19] == 0) { cur = left; left = *reinterpret_cast<const uint8_t* const*>(cur); }
+                } else {
+                    const auto* par = *reinterpret_cast<const uint8_t* const*>(cur + 0x08);
+                    while (par && par[0x19] == 0 && cur == *reinterpret_cast<const uint8_t* const*>(par + 0x10)) {
+                        cur = par; par = *reinterpret_cast<const uint8_t* const*>(par + 0x08);
+                    }
+                    cur = par;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    static bool find_prop_payload_seh(const uint8_t* layer, int32_t prop_id, const uint8_t*& out_payload) noexcept {
+        out_payload = nullptr;
+        if (!layer) return false;
+        __try {
+            // Verified byte-for-byte from PWLayer::GetProp<T> @ 0x1423BF630 / 0x1423BF410:
+            // [layer + 0x68] = std::map<int32_t, boost::any> sentinel head node
+            const auto* head = *reinterpret_cast<const uint8_t* const*>(layer + 0x68);
+            if (!head) return false;
+            const auto* node = *reinterpret_cast<const uint8_t* const*>(head + 0x08);
+            const auto* cand = head;
+            for (int guard = 0; guard < 128 && node && *(node + 0x19) == 0u; ++guard) {
+                const int32_t k = *reinterpret_cast<const int32_t*>(node + 0x20);
+                if (k < prop_id) {
+                    node = *reinterpret_cast<const uint8_t* const*>(node + 0x10);
+                } else {
+                    cand = node;
+                    node = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+                }
+            }
+            if (!cand || cand == head || *(cand + 0x19) != 0u) return false;
+            if (*reinterpret_cast<const int32_t*>(cand + 0x20) != prop_id) return false;
+            const auto* holder = *reinterpret_cast<const uint8_t* const*>(cand + 0x28);
+            if (!holder) return false;
+            out_payload = holder + 0x08;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_prop_mipmap_seh(const uint8_t* layer, int32_t prop_id, const uint8_t*& out_mip) noexcept {
+        out_mip = nullptr;
+        const uint8_t* payload = nullptr;
+        if (!find_prop_payload_seh(layer, prop_id, payload) || !payload) return false;
+        __try {
+            const auto* mip = *reinterpret_cast<const uint8_t* const*>(payload);
+            if (!mip) return false;
+            const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mip + 0x68);
+            const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mip + 0x70);
+            if (!beg || end <= beg || (end - beg) > 32) return false;
+            out_mip = mip;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_prop_point2i_seh(const uint8_t* layer, int32_t prop_id, int32_t& out_x, int32_t& out_y) noexcept {
+        const uint8_t* payload = nullptr;
+        if (!find_prop_payload_seh(layer, prop_id, payload) || !payload) return false;
+        __try {
+            out_x = *reinterpret_cast<const int32_t*>(payload + 0);
+            out_y = *reinterpret_cast<const int32_t*>(payload + 4);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool read_layer_pod_seh(const uint8_t* layer, LayerPod& p) const noexcept {
+        p = LayerPod{};
+        if (!layer) return false;
+        __try {
+            p.vis        = *reinterpret_cast<const uint32_t*>(layer + 0x170);
+            p.flags      = *reinterpret_cast<const uint32_t*>(layer + 0x168) & ~0x1000u;
+            p.clip_flg   = *reinterpret_cast<const uint32_t*>(layer + 0x178);
+            p.opacity    = *reinterpret_cast<const uint32_t*>(layer + 0x1A0);
+            p.blend_mode = (*reinterpret_cast<const int32_t*>(layer + 0x1AC) != 0)
+                         ? *reinterpret_cast<const uint32_t*>(layer + 0x1A8)
+                         : *reinterpret_cast<const uint32_t*>(layer + 0x1A4);
+            p.is_fld     = *reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags);
+            p.layer_ox   = *reinterpret_cast<const int32_t*>(layer + 0x180) + *reinterpret_cast<const int32_t*>(layer + 0x188);
+            p.layer_oy   = *reinterpret_cast<const int32_t*>(layer + 0x184) + *reinterpret_cast<const int32_t*>(layer + 0x18C);
+            p.mask_ox    = *reinterpret_cast<const int32_t*>(layer + 0x190) + *reinterpret_cast<const int32_t*>(layer + 0x198);
+            p.mask_oy    = *reinterpret_cast<const int32_t*>(layer + 0x194) + *reinterpret_cast<const int32_t*>(layer + 0x19C);
+            p.ch_beg     = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
+            p.ch_end     = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
+            p.mipmap     = *reinterpret_cast<const uint8_t* const*>(layer + 0xB8);
+            p.off88      = *reinterpret_cast<const void* const*>(layer + 0x88);
+            p.mask_98    = *reinterpret_cast<const uint8_t* const*>(layer + 0x98);
+            p.mask_c8    = *reinterpret_cast<const uint8_t* const*>(layer + 0xC8);
+
+            auto* ml = const_cast<uint8_t*>(layer);
+            fn_get_prop_int_(ml, 0x2E,  &p.prop_2e);
+            fn_get_prop_int_(ml, 0x5DE, &p.prop_5de);
+            fn_get_prop_int_(ml, 0x640, &p.prop_640);
+            fn_get_prop_int_(ml, 0x7DA, &p.prop_7da);
+            fn_get_prop_int_(ml, 0x840, &p.prop_840);
+            p.is_passthrough = (fn_is_passthrough_(ml) != 0);
+            p.has_flag10     = (fn_has_flag_(ml, 0x10) != 0);
+            if (p.has_flag10) {
+                fn_get_prop_cb20_(ml, 0x20, &p.cb20);
+                if (paper_cb20_ && p.cb20 == paper_cb20_) {
+                    uint32_t raw_col[3]{ 0xFF000000u, 0xFF000000u, 0xFF000000u };
+                    fn_get_prop_color_(ml, 0x0A, raw_col);
+                    p.paper_r = static_cast<uint8_t>(raw_col[0] >> 24);
+                    p.paper_g = static_cast<uint8_t>(raw_col[1] >> 24);
+                    p.paper_b = static_cast<uint8_t>(raw_col[2] >> 24);
+                }
+            }
+            fn_get_prop_ptr_(ml, 0x50, &p.cb50);
+            p.is_3d      = (fn_has_prop_(ml, 0x0191) != 0);
+            p.is_vector  = (fn_has_prop_(ml, 0x0014) != 0);
+            p.is_text    = (fn_has_prop_(ml, 0x00C8) != 0);
+            p.is_fx_prop = (fn_has_prop_(ml, 0x012C) != 0);
+
+            if (p.prop_840 != 0 && !p.is_3d) {
+                BoostSharedPtr sp_xf{ nullptr, nullptr };
+                int32_t ok_xf = fn_get_prop_sp_(ml, 0x0834, &sp_xf);
+                if (ok_xf == 0 || !sp_xf.ptr) {
+                    if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
+                    ok_xf = fn_get_prop_sp_(ml, 0x0064, &sp_xf);
+                }
+                if (ok_xf == 0 || !sp_xf.ptr) {
+                    if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
+                    ok_xf = fn_get_prop_sp_(ml, 0x0A8C, &sp_xf);
+                }
+                if (ok_xf != 0 && sp_xf.ptr) {
+                    const auto* xf = reinterpret_cast<const uint8_t*>(sp_xf.ptr);
+                    const int32_t mode = *reinterpret_cast<const int32_t*>(xf + 0x10);
+                    std::memcpy(p.kf_core,   xf + 0x40,  sizeof(p.kf_core));
+                    std::memcpy(&p.kf_angle, xf + 0x258, sizeof(p.kf_angle));
+                    std::memcpy(p.kf_submat, xf + 0x2B0, sizeof(p.kf_submat));
+                    p.has_kf_xf = true;
+                    if ((mode == 0 || mode == 1) && p.kf_core[3] == 0.0) {
+                        p.kf_is_affine = true;
+                    }
+                }
+                if (sp_xf.ptr || sp_xf.ctrl) fn_sp_dtor_(&sp_xf);
+
+                // Verified @ 0x1423C1EA4 & 0x14244F9D7: on 2D-keyframed layers (prop_840 != 0),
+                // [layer + 0xB8] is CSP's disposable transformed render cache, whereas PropID 0x0848
+                // (or 0x006E for Image Material) holds the immutable untransformed source PWOffscreenMipmap,
+                // and PropID 0x0854 holds its untransformed Point2i offset!
+                const uint8_t* orig_mip = nullptr;
+                if (read_prop_mipmap_seh(layer, 0x0848, orig_mip) ||
+                    read_prop_mipmap_seh(layer, 0x006E, orig_mip)) {
+                    p.mipmap = orig_mip;
+                    int32_t orig_ox = 0, orig_oy = 0;
+                    if (read_prop_point2i_seh(layer, 0x0854, orig_ox, orig_oy)) {
+                        p.layer_ox = orig_ox;
+                        p.layer_oy = orig_oy;
+                    }
+                }
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool register_surface_seh(
+        const uint8_t*    mipmap_or_off,
+        bool              is_mipmap,
+        bool              is_mask,
+        gp::SurfaceTable& table,
+        gp::SurfaceId&    out_sid,
+        bool&             out_format_bad
+    ) const noexcept {
+        out_sid = gp::SurfaceId{ 0u };
+        out_format_bad = false;
+        if (!mipmap_or_off) return false;
+
+        gp::SurfaceDesc sd{};
+        sd.stable_key = reinterpret_cast<uint64_t>(mipmap_or_off);
+        sd.is_mask    = is_mask;
+
+        __try {
+            if (is_mipmap) {
+                const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap_or_off + 0x68);
+                const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap_or_off + 0x70);
+                if (!beg || end <= beg) return false;
+                const ptrdiff_t n = std::min<ptrdiff_t>(end - beg, static_cast<ptrdiff_t>(gp::kMaxLod + 1u));
+                for (ptrdiff_t i = 0; i < n; ++i) {
+                    if (!beg[i].ptr) break;
+                    const auto* lvl = reinterpret_cast<const uint8_t*>(beg[i].ptr);
+                    const auto* off = *reinterpret_cast<const uint8_t* const*>(lvl + 0x68);
+                    if (!off) break;
+                    auto& li = sd.levels[sd.num_levels];
+                    li.offscreen = off;
+                    li.w         = *reinterpret_cast<const int32_t*>(off + 0x60);
+                    li.h         = *reinterpret_cast<const int32_t*>(off + 0x64);
+                    li.tiles_x   = *reinterpret_cast<const int32_t*>(off + 0x90);
+                    li.tiles_y   = *reinterpret_cast<const int32_t*>(off + 0x94);
+                    li.te_beg    = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+                    const int32_t abpp = *reinterpret_cast<const int32_t*>(off + 0x9C);
+                    const int32_t rbpp = *reinterpret_cast<const int32_t*>(off + 0xA0);
+                    const int32_t tw   = *reinterpret_cast<const int32_t*>(off + 0xC0);
+                    const int32_t th   = *reinterpret_cast<const int32_t*>(off + 0xC4);
+                    const int32_t df   = *reinterpret_cast<const int32_t*>(off + 0xD8);
+                    const uint8_t da   = (df != 0 && fn_get_def_alpha_) ? static_cast<uint8_t>(fn_get_def_alpha_(const_cast<uint8_t*>(off)) & 0xFF) : 0u;
+                    li.def_fill   = da;
+                    li.format_sig = (static_cast<uint32_t>(abpp & 0xFF) << 8) | static_cast<uint32_t>(rbpp & 0xFF);
+                    li.valid      = (li.w > 0 && li.h > 0 && li.tiles_x > 0 && li.tiles_y > 0 && tw == 256 && th == 256 && li.te_beg != nullptr);
+                    if (i == 0) {
+                        if (!li.valid) { out_format_bad = true; return false; }
+                        if (is_mask) {
+                            if (abpp != 1) { out_format_bad = true; return false; }
+                        } else {
+                            const bool ok_f = (abpp == 1 && (rbpp == 4 || rbpp == 1 || rbpp == 0)) || (abpp == 0 && rbpp == 4);
+                            if (!ok_f) { out_format_bad = true; return false; }
+                        }
+                        sd.def_fill = da;
+                    }
+                    ++sd.num_levels;
+                }
+            } else {
+                const auto* off = mipmap_or_off;
+                auto& li = sd.levels[0];
+                li.offscreen = off;
+                li.w         = *reinterpret_cast<const int32_t*>(off + 0x60);
+                li.h         = *reinterpret_cast<const int32_t*>(off + 0x64);
+                li.tiles_x   = *reinterpret_cast<const int32_t*>(off + 0x90);
+                li.tiles_y   = *reinterpret_cast<const int32_t*>(off + 0x94);
+                li.te_beg    = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+                const int32_t abpp = *reinterpret_cast<const int32_t*>(off + 0x9C);
+                const int32_t rbpp = *reinterpret_cast<const int32_t*>(off + 0xA0);
+                const int32_t tw   = *reinterpret_cast<const int32_t*>(off + 0xC0);
+                const int32_t th   = *reinterpret_cast<const int32_t*>(off + 0xC4);
+                const int32_t df   = *reinterpret_cast<const int32_t*>(off + 0xD8);
+                const uint8_t da   = (df != 0 && fn_get_def_alpha_) ? static_cast<uint8_t>(fn_get_def_alpha_(const_cast<uint8_t*>(off)) & 0xFF) : 0u;
+                li.def_fill   = da;
+                li.format_sig = (static_cast<uint32_t>(abpp & 0xFF) << 8) | static_cast<uint32_t>(rbpp & 0xFF);
+                li.valid      = (li.w > 0 && li.h > 0 && li.tiles_x > 0 && li.tiles_y > 0 && tw == 256 && th == 256 && li.te_beg != nullptr);
+                if (!li.valid || (is_mask && abpp != 1)) { out_format_bad = true; return false; }
+                sd.def_fill   = da;
+                sd.num_levels = 1u;
+            }
+            if (sd.num_levels == 0u || !sd.levels[0].valid) return false;
+
+            // Populate Level-0 occupancy bitset & pixel AABB (max 1024 tiles covers up to 8K 30x17=510!)
+            const auto& l0 = sd.levels[0];
+            const auto* te_end = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(l0.offscreen) + 0x108);
+            const size_t total_t = static_cast<size_t>(l0.tiles_x) * static_cast<size_t>(l0.tiles_y);
+            const size_t avail_t = (te_end && te_end >= l0.te_beg) ? (static_cast<size_t>(te_end - l0.te_beg) / 0x48u) : 0u;
+            int32_t min_tx = l0.tiles_x, min_ty = l0.tiles_y, max_tx = -1, max_ty = -1;
+            if (sd.def_fill != 0u) {
+                sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = l0.w; sd.bbox_y1 = l0.h;
+                for (size_t i = 0u; i < total_t && i < 1024u; ++i) sd.occ_lvl0.set(static_cast<int32_t>(i));
+            } else if (avail_t >= total_t && total_t <= 1024u) {
+                for (int32_t ty = 0; ty < l0.tiles_y; ++ty) {
+                    for (int32_t tx = 0; tx < l0.tiles_x; ++tx) {
+                        const int32_t idx = ty * l0.tiles_x + tx;
+                        if (*reinterpret_cast<const void* const*>(l0.te_beg + static_cast<size_t>(idx) * 0x48u + 0x38u) != nullptr) {
+                            sd.occ_lvl0.set(idx);
+                            if (tx < min_tx) min_tx = tx;
+                            if (ty < min_ty) min_ty = ty;
+                            if (tx > max_tx) max_tx = tx;
+                            if (ty > max_ty) max_ty = ty;
+                        }
+                    }
+                }
+                if (max_tx >= min_tx && max_ty >= min_ty) {
+                    sd.bbox_x0 = min_tx * 256;
+                    sd.bbox_y0 = min_ty * 256;
+                    sd.bbox_x1 = std::min<int32_t>(l0.w, (max_tx + 1) * 256);
+                    sd.bbox_y1 = std::min<int32_t>(l0.h, (max_ty + 1) * 256);
+                }
+            } else {
+                sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = l0.w; sd.bbox_y1 = l0.h;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+
+        out_sid = table.upsert(sd);
+        return true;
+    }
+
+    bool walk_root(void* root_layer, WalkState& ws) const noexcept {
+        LayerPod rp{};
+        if (!read_layer_pod_seh(reinterpret_cast<const uint8_t*>(root_layer), rp)) return false;
+        if (!rp.ch_beg || rp.ch_end <= rp.ch_beg) return true;
+        const ptrdiff_t nch = rp.ch_end - rp.ch_beg;
+        if (nch < 0 || nch > 4096) { ws.scene->ineligible.feature_mask |= gp::kIneligSehFault; return false; }
+
+        std::vector<const uint8_t*> children;
+        if (!copy_children_seh(rp.ch_beg, nch, children)) return false;
+
+        const LayerAffine2x3 id_xf = LayerAffine2x3::identity();
+        return walk_sibling_list(children, id_xf, 1, ws);
+    }
+
+    static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<const uint8_t*>& out) noexcept {
+        out.resize(static_cast<size_t>(n), nullptr);
+        __try {
+            for (ptrdiff_t i = 0; i < n; ++i) {
+                out[static_cast<size_t>(i)] = reinterpret_cast<const uint8_t*>(beg[i].ptr);
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool walk_sibling_list(
+        const std::vector<const uint8_t*>& siblings,
+        const LayerAffine2x3&              parent_xf,
+        int                                depth,
+        WalkState&                         ws
+    ) const noexcept {
+        if (depth > 8) {
+            ws.scene->ineligible.feature_mask |= gp::kIneligDeepNesting;
+            return false;
+        }
+
+        const size_t n = siblings.size();
+        for (size_t i = 0u; i < n; ++i) {
+            const uint8_t* layer = siblings[i];
+            if (!layer) continue;
+            if (--(*ws.budget) < 0) { ws.scene->ineligible.feature_mask |= gp::kIneligDeepNesting; return false; }
+            ++(*ws.layers_total);
+
+            LayerPod lp{};
+            if (!read_layer_pod_seh(layer, lp)) {
+                ws.scene->ineligible.feature_mask |= gp::kIneligSehFault;
+                return false;
+            }
+
+            if ((lp.vis & 1u) == 0u) continue;
+            bool excluded = false;
+            for (int k = 0; k < ws.excl_count; ++k) {
+                if (lp.prop_2e == ws.excl_keys[k]) { excluded = true; break; }
+            }
+            if (excluded) continue;
+            if (lp.prop_7da != 0 && ws.hide_draft != 0) continue;
+
+            const bool inactive_cel = (lp.flags & 0x310000u) != 0u;
+            if (inactive_cel && !ws.census_all_cels) continue;
+
+            if (lp.prop_5de != 0) {
+                ws.scene->ineligible.feature_mask |= gp::kIneligLayerFx5DE;
+                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                return false;
+            }
+            if (lp.prop_640 != 0) {
+                ws.scene->ineligible.feature_mask |= gp::kIneligCustomProp640;
+                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                return false;
+            }
+            if (lp.is_3d || lp.is_vector || lp.is_text) {
+                ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
+                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                return false;
+            }
+
+            const ptrdiff_t nch = (lp.ch_beg && lp.ch_end > lp.ch_beg) ? (lp.ch_end - lp.ch_beg) : 0;
+            const bool is_folder = (nch > 0) || ((lp.is_fld & 1u) != 0u);
+            const bool is_paper  = lp.has_flag10 && paper_cb20_ && (lp.cb20 == paper_cb20_);
+
+            if (lp.has_flag10 && !is_folder && !is_paper && lp.cb20 != nullptr) {
+                ws.scene->ineligible.feature_mask |= gp::kIneligCorrectionLayer;
+                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                return false;
+            }
+
+            // Skip non-visual Audio/Guide tracks BEFORE checking keyframes/blend!
+            if (!is_folder && !is_paper && !lp.mipmap && !lp.off88 && !lp.mask_98 && !lp.mask_c8 &&
+                !lp.has_flag10 && lp.cb50 == nullptr && !lp.is_fx_prop) {
+                continue;
+            }
+
+            LayerAffine2x3 node_xf = parent_xf;
+            if (lp.prop_840 != 0) {
+                if (!lp.has_kf_xf || !lp.kf_is_affine) {
+                    ws.scene->ineligible.feature_mask |= gp::kIneligMeshKeyframe;
+                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                    return false;
+                }
+                const LayerAffine2x3 la = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
+                if (!la.is_identity()) {
+                    node_xf = LayerAffine2x3::mul(parent_xf, la);
+                }
+            }
+
+            if (!gp::is_blend_mode_supported(lp.blend_mode)) {
+                ws.scene->ineligible.feature_mask |= gp::kIneligUnsupportedMode;
+                if (lp.blend_mode < 64u) ws.scene->ineligible.blend_mask |= (1ULL << lp.blend_mode);
+                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                return false;
+            }
+
+            if (inactive_cel) {
+                if (is_folder && nch > 0) {
+                    std::vector<const uint8_t*> sub_ch;
+                    if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
+                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, ws)) return false;
+                }
+                continue;
+            }
+
+            ++(*ws.layers_visible);
+
+            gp::SurfaceId m0_sid{ 0u }, m1_sid{ 0u };
+            auto reg_mask = [&](const uint8_t* mo, gp::SurfaceId& out_msid) noexcept -> bool {
+                if (!mo) return true;
+                const uint8_t* m_mip = nullptr;
+                if (!read_ptr_at_seh(mo + 0xB8, m_mip)) return false;
+                bool fmt_bad = false;
+                const bool ok = register_surface_seh(m_mip ? m_mip : mo, m_mip != nullptr, true, *ws.surfaces, out_msid, fmt_bad);
+                if (!ok && fmt_bad) {
+                    ws.scene->ineligible.feature_mask |= gp::kIneligNonRgb8;
+                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                    return false;
+                }
+                return true;
+            };
+            if (!reg_mask(lp.mask_98, m0_sid) || !reg_mask(lp.mask_c8, m1_sid)) return false;
+
+            const uint16_t eff_op = static_cast<uint16_t>(std::min<uint32_t>(lp.opacity, 256u));
+            const uint8_t  cflag  = ((lp.clip_flg & 1u) != 0u) ? gp::kNodeClipped : 0u;
+
+            if (is_paper) {
+                gp::LayerState ls{};
+                ls.layer_id  = reinterpret_cast<uint64_t>(layer);
+                ls.kind      = gp::NodeKind::Paper;
+                ls.blend     = static_cast<uint8_t>(lp.blend_mode);
+                ls.opacity   = eff_op;
+                ls.flags     = cflag;
+                ls.mask[0]   = m0_sid;
+                ls.mask[1]   = m1_sid;
+                ls.mox       = lp.mask_ox;
+                ls.moy       = lp.mask_oy;
+                ls.paper_bgr = static_cast<uint32_t>(lp.paper_b) |
+                               (static_cast<uint32_t>(lp.paper_g) << 8) |
+                               (static_cast<uint32_t>(lp.paper_r) << 16);
+                ws.scene->layers.push_back(ls);
+                continue;
+            }
+
+            if (is_folder) {
+                const bool isolated = !lp.is_passthrough;
+                const size_t fidx = ws.scene->layers.size();
+                gp::LayerState ls{};
+                ls.layer_id = reinterpret_cast<uint64_t>(layer);
+                ls.kind     = isolated ? gp::NodeKind::FolderIsolated : gp::NodeKind::FolderInline;
+                ls.blend    = static_cast<uint8_t>(lp.blend_mode);
+                ls.opacity  = eff_op;
+                ls.flags    = cflag;
+                ls.mask[0]  = m0_sid;
+                ls.mask[1]  = m1_sid;
+                ls.mox      = lp.mask_ox;
+                ls.moy      = lp.mask_oy;
+                ws.scene->layers.push_back(ls);
+
+                if (nch > 0) {
+                    std::vector<const uint8_t*> sub_ch;
+                    if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
+                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, ws)) return false;
+                }
+                ws.scene->layers[fidx].subtree_end = static_cast<uint32_t>(ws.scene->layers.size());
+                continue;
+            }
+
+            // Leaf raster layer
+            if (lp.cb50 != nullptr) {
+                const bool is_noop_fx = (layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop);
+                if (!is_noop_fx) {
+                    ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
+                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                    return false;
+                }
+            } else if (lp.is_fx_prop) {
+                ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
+                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                return false;
+            }
+
+            if (!lp.mipmap) continue;
+
+            gp::SurfaceId c_sid{ 0u };
+            bool fmt_bad = false;
+            if (!register_surface_seh(lp.mipmap, true, false, *ws.surfaces, c_sid, fmt_bad)) {
+                if (fmt_bad) {
+                    ws.scene->ineligible.feature_mask |= gp::kIneligNonRgb8;
+                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                    return false;
+                }
+                continue;
+            }
+
+            gp::LayerState ls{};
+            ls.layer_id = reinterpret_cast<uint64_t>(layer);
+            ls.kind     = gp::NodeKind::Raster;
+            ls.blend    = static_cast<uint8_t>(lp.blend_mode);
+            ls.opacity  = eff_op;
+            ls.flags    = cflag;
+            ls.color    = c_sid;
+            ls.mask[0]  = m0_sid;
+            ls.mask[1]  = m1_sid;
+            ls.ox       = lp.layer_ox;
+            ls.oy       = lp.layer_oy;
+            ls.mox      = lp.mask_ox;
+            ls.moy      = lp.mask_oy;
+            if (!node_xf.is_identity()) {
+                if (m0_sid.valid() || m1_sid.valid()) {
+                    ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
+                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                    return false;
+                }
+                ls.flags     |= gp::kNodeHasAffine;
+                ls.affine_idx = static_cast<uint32_t>(ws.scene->affines.size());
+                ws.scene->affines.push_back(node_xf);
+            }
+            ws.scene->layers.push_back(ls);
+        }
+        return true;
+    }
+
+    static bool read_ptr_at_seh(const uint8_t* addr, const uint8_t*& out_ptr) noexcept {
+        out_ptr = nullptr;
+        __try {
+            out_ptr = *reinterpret_cast<const uint8_t* const*>(addr);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    Void1Fn        fn_sp_dtor_        = nullptr;
+    Int1Fn         fn_is_passthrough_ = nullptr;
+    Int2Fn         fn_has_flag_       = nullptr;
+    GetPropIntFn   fn_get_prop_int_   = nullptr;
+    GetPropPtrFn   fn_get_prop_ptr_   = nullptr;
+    GetPropPtrFn   fn_get_prop_cb20_  = nullptr;
+    GetPropSpFn    fn_get_prop_sp_    = nullptr;
+    HasPropFn      fn_has_prop_       = nullptr;
+    GetPropColorFn fn_get_prop_color_ = nullptr;
+    Int1Fn         fn_get_def_alpha_  = nullptr;
+    GetMipLevelFn  fn_get_mip_lvl_    = nullptr;
+    ComputeViewFn  fn_comp_vr_        = nullptr;
+    ViewToCliFn    fn_v2c_rc_         = nullptr;
+    const void*    paper_cb20_        = nullptr;
+    const void*    layer_fx_cb50_     = nullptr;
+};
+
+// ============================================================================
+// Engine 82 Public Facade for dllmain.cpp
+// ============================================================================
+
+class GpuPlaybackController {
+public:
+    enum class PaintVerdict : uint8_t {
+        FallbackStock  = 0,
+        BypassCpuPaint = 1,
+        SkipSecondary  = 2
+    };
+
+    struct PlayStartGuard {
+        int32_t* field_ptr   = nullptr;
+        int32_t  saved_value = 0;
+        bool     suppressed  = false;
+
+        ~PlayStartGuard() noexcept { restore(); }
+        PlayStartGuard() noexcept = default;
+        PlayStartGuard(const PlayStartGuard&) = delete;
+        PlayStartGuard& operator=(const PlayStartGuard&) = delete;
+        PlayStartGuard(PlayStartGuard&& o) noexcept
+            : field_ptr(o.field_ptr), saved_value(o.saved_value), suppressed(o.suppressed) {
+            o.field_ptr = nullptr; o.suppressed = false;
+        }
+        void restore() noexcept {
+            if (suppressed && field_ptr) {
+                write_i32_seh(field_ptr, saved_value);
+                suppressed = false;
+                field_ptr  = nullptr;
+            }
+        }
+    private:
+        static void write_i32_seh(int32_t* p, int32_t v) noexcept {
+            __try { *p = v; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+    };
+
+    GpuPlaybackTelemetry stats{};
+
+    void init(GpuTileEpochTable* epoch_tbl) noexcept {
+        epoch_tbl_ = epoch_tbl;
+        scene_reader_.init();
+        tile_src_.bind(
+            g_sym_table.helper_fn<CspTileDataSource::TeLockReadFn>("TileEntry::LockRead"),
+            g_sym_table.helper_fn<CspTileDataSource::TeUnlockReadFn>("TileEntry::UnlockRead"),
+            epoch_tbl_
+        );
+    }
+
+    void configure(
+        bool                enabled,
+        int32_t             vram_mb,
+        uint32_t            first_frame_ms,
+        D3D11FlipPresenter& presenter
+    ) noexcept {
+        vram_mb_cfg_        = vram_mb;
+        first_frame_ms_cfg_ = std::clamp<uint32_t>(first_frame_ms, 40u, 1000u);
+        const bool was = enabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (enabled && !was) {
+            if (epoch_tbl_) epoch_tbl_->add_extra_user();
+        } else if (!enabled && was) {
+            if (epoch_tbl_) epoch_tbl_->remove_extra_user();
+            release_all(presenter, true);
+        }
+    }
+
+    bool is_enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
+
+    bool is_playing_or_armed() const noexcept {
+        return session_.phase == gp::SessionPhase::Armed || session_.phase == gp::SessionPhase::Playing;
+    }
+
+    gp::SessionPhase phase() const noexcept { return session_.phase; }
+
+    void note_main_canvas_renderer(void* renderer, void* canvas_model) noexcept {
+        if (!renderer) return;
+        last_main_renderer_.store(renderer, std::memory_order_release);
+        if (canvas_model) last_main_model_.store(canvas_model, std::memory_order_release);
+    }
+
+    void on_canvas_model_destroyed(void* canvas_model, D3D11FlipPresenter& presenter) noexcept {
+        if (!canvas_model) return;
+        void* expected = canvas_model;
+        if (last_main_model_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+            last_main_renderer_.store(nullptr, std::memory_order_release);
+        }
+        if (session_.doc_id == reinterpret_cast<uint64_t>(canvas_model)) {
+            gp::SessionEffects eff{};
+            session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+            engine_.invalidate_frame_cache();
+        }
+    }
+
+    PlayStartGuard on_play_start(void* play_settings, D3D11FlipPresenter& presenter, void* fallback_ren = nullptr) noexcept {
+        PlayStartGuard guard{};
+        stats.play_starts_seen.fetch_add(1, std::memory_order_relaxed);
+        if (!is_enabled() || !scene_reader_.ready()) { stats.init_fail_step.store(201u, std::memory_order_relaxed); return guard; }
+
+        void* ren = last_main_renderer_.load(std::memory_order_acquire);
+        if (!ren) ren = fallback_ren;
+        if (!ren) { stats.init_fail_step.store(202u, std::memory_order_relaxed); return guard; }
+
+        void* model = nullptr; void* model_ctrl = nullptr;
+        void* root  = nullptr; void* layer_ren  = nullptr;
+        int32_t cw = 0, ch = 0;
+        if (!scene_reader_.lock_root_from_renderer_seh(ren, model, model_ctrl, root, layer_ren, cw, ch)) {
+            stats.init_fail_step.store(203u, std::memory_order_relaxed);
+            return guard;
+        }
+
+        uint32_t l_tot = 0u, l_vis = 0u;
+        const bool eligible = scene_reader_.build_scene(
+            model, root, layer_ren, cw, ch, 0, /*census_all_cels=*/true,
+            scene_scratch_, surf_scratch_, l_tot, l_vis
+        );
+        if (model_ctrl) {
+            if (auto fn_dtor = g_sym_table.helper_fn<CspSceneReader::Void1Fn>("SharedPtr::Dtor")) {
+                BoostSharedPtr tmp{ static_cast<uint8_t*>(model), static_cast<uint8_t*>(model_ctrl) };
+                fn_dtor(&tmp);
+            }
+        }
+
+        stats.last_layers_total.store(l_tot, std::memory_order_relaxed);
+        stats.last_layers_visible.store(l_vis, std::memory_order_relaxed);
+        stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+
+        if (!eligible) {
+            gp::SessionEffects eff{};
+            session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartRefused, eff);
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            return guard;
+        }
+
+        if (!ensure_engine_ready(presenter)) {
+            return guard;
+        }
+
+        LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
+        play_start_qpc_.store(static_cast<uint64_t>(q0.QuadPart), std::memory_order_release);
+        first_frame_recorded_ = false;
+        session_fallback_doc_ = 0ULL;
+        gp::SessionEffects eff{};
+        session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartEligible, eff);
+        session_.doc_id = reinterpret_cast<uint64_t>(model);
+        stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+        stats.play_starts_armed.fetch_add(1, std::memory_order_relaxed);
+
+        if (play_settings) {
+            int32_t saved = 0;
+            if (mask_render_before_playing_seh(play_settings, saved)) {
+                guard.field_ptr   = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(play_settings) + 0x24);
+                guard.saved_value = saved;
+                guard.suppressed  = true;
+                if (saved != 0) {
+                    stats.play_starts_prerender_bypassed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        return guard;
+    }
+
+    void on_play_stop(D3D11FlipPresenter& presenter, HWND main_hwnd) noexcept {
+        session_fallback_doc_ = 0ULL;
+        if (session_.phase == gp::SessionPhase::Idle) return;
+        gp::SessionEffects eff{};
+        session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
+        stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+        stop_stamp_ms_ = GetTickCount64();
+        if (eff.invalidate_canvas && main_hwnd && IsWindow(main_hwnd)) {
+            const D3D11FlipRect sc = presenter.scope_rect();
+            if (!sc.empty()) {
+                RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
+                InvalidateRect(main_hwnd, &r, FALSE);
+            } else {
+                InvalidateRect(main_hwnd, nullptr, FALSE);
+            }
+        } else if (eff.release_lease) {
+            presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+        }
+    }
+
+    template <typename PoolT>
+    PaintVerdict on_canvas_paint(
+        void*                   self,
+        void*                   canvas_dc,
+        const int32_t*          dirty_cli_rect,
+        void*                   win_off,
+        bool                    playback_active,
+        bool                    full_window_flip_on,
+        D3D11FlipPresenter&     presenter,
+        PoolT&                  pool,
+        uint32_t                max_threads,
+        GpuViewportFrameParams& out_vp_params,
+        bool&                   out_expect_settle_blit
+    ) noexcept {
+        out_expect_settle_blit = false;
+        if (!self || !canvas_dc || !dirty_cli_rect || !scene_reader_.ready()) {
+            return PaintVerdict::FallbackStock;
+        }
+
+        CspSceneReader::ViewSnapshot snap{};
+        uint32_t snap_fail = 0u;
+        const bool snap_ok = scene_reader_.capture_view_snapshot_seh(self, canvas_dc, dirty_cli_rect, win_off, snap, snap_fail);
+        if (!snap_ok && snap_fail != 0u && (playback_active || session_.phase != gp::SessionPhase::Idle)) {
+            stats.init_fail_step.store(snap_fail, std::memory_order_relaxed);
+        }
+        struct SnapGuard {
+            const CspSceneReader* r;
+            CspSceneReader::ViewSnapshot* s;
+            ~SnapGuard() noexcept { r->release_snapshot(*s); }
+        } sguard{ &scene_reader_, &snap };
+
+        if (snap_ok && snap.is_main_view) {
+            note_main_canvas_renderer(self, snap.canvas_model);
+        }
+
+        if (!is_enabled()) {
+            if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+                presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+            }
+            return PaintVerdict::FallbackStock;
+        }
+
+        // Handle SettlePaint right after Stop
+        if (session_.phase == gp::SessionPhase::SettlePaint) {
+            if (snap_ok && snap.is_main_view) {
+                gp::SessionEffects eff{};
+                session_ = gp::reduce_session(session_, gp::SessionEvent::SettlePaintDone, eff);
+                stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+                out_expect_settle_blit = (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease);
+            }
+            return PaintVerdict::FallbackStock;
+        }
+
+        if (!playback_active && session_.phase == gp::SessionPhase::Playing) {
+            on_play_stop(presenter, presenter.active_hwnd());
+            return PaintVerdict::FallbackStock;
+        }
+
+        if (!playback_active && session_.phase != gp::SessionPhase::Armed) {
+            return PaintVerdict::FallbackStock;
+        }
+
+        const uint64_t doc_id = reinterpret_cast<uint64_t>(snap.canvas_model);
+        if (snap_ok && !snap.is_main_view) {
+            if (is_playing_or_armed() && doc_id != 0ULL && doc_id == session_.doc_id) {
+                stats.navigator_skips.fetch_add(1, std::memory_order_relaxed);
+                return PaintVerdict::SkipSecondary;
+            }
+            return PaintVerdict::FallbackStock;
+        }
+
+        if (!snap_ok || !snap.root_layer) {
+            fallback_to_stock(doc_id, presenter);
+            return PaintVerdict::FallbackStock;
+        }
+
+        if (session_fallback_doc_ != 0ULL && session_fallback_doc_ == doc_id) {
+            return PaintVerdict::FallbackStock;
+        }
+
+        if (session_.phase == gp::SessionPhase::Idle && playback_active) {
+            LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
+            play_start_qpc_.store(static_cast<uint64_t>(q0.QuadPart), std::memory_order_release);
+            first_frame_recorded_ = false;
+            gp::SessionEffects eff{};
+            session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartEligible, eff);
+            session_.doc_id = doc_id;
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+        } else if (session_.doc_id != 0ULL && session_.doc_id != doc_id) {
+            fallback_to_stock(doc_id, presenter);
+            return PaintVerdict::FallbackStock;
+        }
+
+        if (!ensure_engine_ready(presenter)) {
+            fallback_to_stock(doc_id, presenter);
+            return PaintVerdict::FallbackStock;
+        }
+
+        static const int64_t s_freq = []() noexcept {
+            LARGE_INTEGER f{}; QueryPerformanceFrequency(&f);
+            return (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+        }();
+        auto qpc_now = []() noexcept -> int64_t {
+            LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return q.QuadPart;
+        };
+        auto to_us = [&](int64_t d) noexcept -> uint64_t {
+            return (d > 0) ? static_cast<uint64_t>((d * 1000000LL) / s_freq) : 0ULL;
+        };
+
+        const int64_t t0 = qpc_now();
+        uint32_t l_tot = 0u, l_vis = 0u;
+        const bool eligible = scene_reader_.build_scene(
+            snap.canvas_model, snap.root_layer, snap.layer_ren,
+            snap.canvas_w, snap.canvas_h, snap.hide_draft,
+            /*census_all_cels=*/false,
+            scene_scratch_, surf_scratch_, l_tot, l_vis
+        );
+        const int64_t t_scene = qpc_now();
+
+        stats.last_layers_total.store(l_tot, std::memory_order_relaxed);
+        stats.last_layers_visible.store(l_vis, std::memory_order_relaxed);
+        stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+
+        if (!eligible) {
+            fallback_to_stock(doc_id, presenter);
+            return PaintVerdict::FallbackStock;
+        }
+
+        const uint8_t lod_k = static_cast<uint8_t>(std::clamp<int32_t>(snap.cur_mip, 0, static_cast<int32_t>(gp::kMaxLod)));
+        const gp::Lod target_lod{ lod_k };
+        const int32_t lod_w = std::max<int32_t>(1, (snap.canvas_w + (1 << lod_k) - 1) >> lod_k);
+        const int32_t lod_h = std::max<int32_t>(1, (snap.canvas_h + (1 << lod_k) - 1) >> lod_k);
+
+        gp::ViewWindow win{};
+        win.lod          = target_lod;
+        win.canvas_w_lod = lod_w;
+        win.canvas_h_lod = lod_h;
+        if (snap.vp.all_surround) {
+            win.t0 = gp::TileXY{ 0, 0 };
+            win.t1 = gp::TileXY{ 0, 0 };
+        } else {
+            GpuViewportFrameParams tmp_vp = snap.vp;
+            tmp_vp.mip_scale = 1.0;
+            tmp_vp.lvl0_w    = lod_w;
+            tmp_vp.lvl0_h    = lod_h;
+            const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(tmp_vp);
+            if (vis_rc.empty()) {
+                win.t0 = gp::TileXY{ 0, 0 };
+                win.t1 = gp::TileXY{ 0, 0 };
+            } else {
+                const int32_t max_tx = (lod_w + 255) >> 8;
+                const int32_t max_ty = (lod_h + 255) >> 8;
+                const int32_t x0 = std::clamp<int32_t>(vis_rc.x0 >> 8, 0, max_tx);
+                const int32_t y0 = std::clamp<int32_t>(vis_rc.y0 >> 8, 0, max_ty);
+                const int32_t x1 = std::clamp<int32_t>(((vis_rc.x1 - 1) >> 8) + 1, x0, max_tx);
+                const int32_t y1 = std::clamp<int32_t>(((vis_rc.y1 - 1) >> 8) + 1, y0, max_ty);
+                win.t0 = gp::TileXY{ static_cast<int16_t>(x0), static_cast<int16_t>(y0) };
+                win.t1 = gp::TileXY{ static_cast<int16_t>(x1), static_cast<int16_t>(y1) };
+            }
+        }
+
+        const uint32_t deadline_ms = !first_frame_recorded_ ? first_frame_ms_cfg_ : 35u;
+        gp::CompileOptions copt{};
+        copt.enable_memo      = true;
+        copt.enable_occlusion = true;
+        copt.enable_root_skip = true;
+        copt.premul_output    = true;
+
+        gp::FrameResult fres{};
+        if (!win.empty()) {
+            const uint32_t phys = detect_physical_core_count();
+            const uint32_t n_threads = std::max<uint32_t>(1u, std::min<uint32_t>(max_threads, phys));
+            fres = engine_.render(
+                scene_scratch_, surf_scratch_, win, tile_src_,
+                deadline_ms, copt, /*generate_mips=*/true,
+                [&](size_t count, auto&& fn) {
+                    if (count <= 1u || n_threads <= 1u) {
+                        for (size_t i = 0u; i < count; ++i) fn(i);
+                        return;
+                    }
+                    struct DispatchBox { decltype(&fn) fn_ptr; } box{ &fn };
+                    pool.dispatch(
+                        static_cast<int32_t>(count),
+                        [](void* p, int32_t idx) { (*reinterpret_cast<DispatchBox*>(p)->fn_ptr)(static_cast<size_t>(idx)); },
+                        &box, n_threads
+                    );
+                }
+            );
+            if (!fres.ok) {
+                fallback_to_stock(doc_id, presenter);
+                return PaintVerdict::FallbackStock;
+            }
+        } else {
+            fres.ok = true;
+        }
+
+        const int64_t t_end = qpc_now();
+
+        // Optional on-demand straight-alpha parity BMP dump (finish streaming ALL visible tiles via MT pool first!)
+        if (want_parity_dump_.exchange(false, std::memory_order_acq_rel) && !win.empty()) {
+            const uint32_t phys = detect_physical_core_count();
+            const uint32_t n_threads = std::max<uint32_t>(1u, std::min<uint32_t>(max_threads, phys));
+            auto mt_for = [&](size_t count, auto&& fn) {
+                if (count <= 1u || n_threads <= 1u) {
+                    for (size_t i = 0u; i < count; ++i) fn(i);
+                    return;
+                }
+                struct DispatchBox { decltype(&fn) fn_ptr; } box{ &fn };
+                pool.dispatch(
+                    static_cast<int32_t>(count),
+                    [](void* p, int32_t idx) { (*reinterpret_cast<DispatchBox*>(p)->fn_ptr)(static_cast<size_t>(idx)); },
+                    &box, n_threads
+                );
+            };
+            gp::CompileOptions straight_opt = copt;
+            straight_opt.premul_output    = false;
+            straight_opt.enable_root_skip = false;
+            gp::FrameResult sres{};
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                sres = engine_.render(
+                    scene_scratch_, surf_scratch_, win, tile_src_,
+                    5000u, straight_opt, /*generate_mips=*/false, mt_for
+                );
+                if (!sres.ok || sres.exact) break;
+            }
+            if (sres.ok) {
+                std::vector<uint32_t> bgra;
+                int32_t rw = 0, rh = 0;
+                if (engine_.readback_frame_bgra(bgra, rw, rh)) {
+                    save_parity_bmp_and_hash(bgra, rw, rh);
+                }
+                fres = engine_.render(
+                    scene_scratch_, surf_scratch_, win, tile_src_,
+                    100u, copt, /*generate_mips=*/true, mt_for
+                );
+            }
+        }
+
+        gp::SessionEffects eff{};
+        if (session_.phase == gp::SessionPhase::Armed) {
+            session_ = gp::reduce_session(session_, gp::SessionEvent::FirstFrameReady, eff);
+        } else {
+            session_ = gp::reduce_session(session_, gp::SessionEvent::FrameRendered, eff);
+        }
+        stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+
+        if (!first_frame_recorded_) {
+            first_frame_recorded_ = true;
+            const uint64_t ps_q = play_start_qpc_.load(std::memory_order_acquire);
+            if (ps_q > 0ULL && static_cast<uint64_t>(t_end) > ps_q) {
+                stats.last_ttff_us.store(to_us(t_end - static_cast<int64_t>(ps_q)), std::memory_order_relaxed);
+            }
+        }
+
+        const auto pstats = engine_.pool_stats();
+        stats.frames_rendered.fetch_add(1, std::memory_order_relaxed);
+        stats.tiles_dispatched.fetch_add(fres.stats.tiles_dispatched, std::memory_order_relaxed);
+        stats.tiles_skipped.fetch_add(fres.stats.tiles_skipped, std::memory_order_relaxed);
+        stats.tiles_uploaded.fetch_add(fres.stats.tiles_uploaded, std::memory_order_relaxed);
+        stats.tiles_deferred.fetch_add(fres.stats.tiles_deferred, std::memory_order_relaxed);
+        stats.prefix_memo_hits.fetch_add(fres.stats.prefix_memo_hits, std::memory_order_relaxed);
+        stats.folder_memo_hits.fetch_add(fres.stats.folder_memo_hits, std::memory_order_relaxed);
+        stats.occluded_ops.fetch_add(fres.stats.occluded_ops, std::memory_order_relaxed);
+        stats.resample_jobs.fetch_add(fres.stats.resample_jobs, std::memory_order_relaxed);
+        stats.last_scene_us.store(to_us(t_scene - t0), std::memory_order_relaxed);
+        stats.last_plan_us.store(fres.stats.plan_us, std::memory_order_relaxed);
+        stats.last_upload_us.store(fres.stats.upload_us, std::memory_order_relaxed);
+        stats.last_dispatch_us.store(fres.stats.dispatch_us, std::memory_order_relaxed);
+        stats.last_total_us.store(to_us(t_end - t0), std::memory_order_relaxed);
+        stats.vram_bytes.store(pstats.vram_bytes_allocated, std::memory_order_relaxed);
+        stats.last_lod.store(static_cast<uint32_t>(lod_k), std::memory_order_relaxed);
+        stats.last_frame_ops.store(fres.stats.total_ops, std::memory_order_relaxed);
+
+        out_vp_params                     = snap.vp;
+        out_vp_params.mip_scale           = 1.0;
+        out_vp_params.lvl0_w              = fres.w > 0 ? fres.w : lod_w;
+        out_vp_params.lvl0_h              = fres.h > 0 ? fres.h : lod_h;
+        out_vp_params.external_canvas_srv = fres.canvas_srv;
+        out_vp_params.ext_w               = fres.w;
+        out_vp_params.ext_h               = fres.h;
+        out_vp_params.is_playback_lease   = !full_window_flip_on;
+        out_vp_params.active              = true;
+
+        last_scope_rc_ = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
+        return PaintVerdict::BypassCpuPaint;
+    }
+
+    void on_screen_blit_done(bool was_settle_blit, D3D11FlipPresenter& presenter) noexcept {
+        if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) return;
+        if (was_settle_blit) {
+            gp::SessionEffects eff{};
+            session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, false);
+            return;
+        }
+        if ((session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit) &&
+            stop_stamp_ms_ > 0ULL && (GetTickCount64() - stop_stamp_ms_) > 250ULL) {
+            gp::SessionEffects eff{};
+            session_ = gp::reduce_session(session_, gp::SessionEvent::SettleTimeout, eff);
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+        }
+    }
+
+    void release_all(D3D11FlipPresenter& presenter, bool repaint_hwnd) noexcept {
+        gp::SessionEffects eff{};
+        session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
+        session_fallback_doc_ = 0ULL;
+        stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+        presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint_hwnd);
+        engine_.release_all();
+        stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
+    }
+
+    void request_parity_dump(const char* bmp_path) noexcept {
+        if (bmp_path && bmp_path[0]) {
+            std::snprintf(parity_bmp_path_, sizeof(parity_bmp_path_), "%s", bmp_path);
+        } else {
+            parity_bmp_path_[0] = '\0';
+        }
+        parity_dump_ready_.store(false, std::memory_order_release);
+        want_parity_dump_.store(true, std::memory_order_release);
+    }
+
+    bool get_parity_dump_result(int32_t& out_w, int32_t& out_h, uint64_t& out_fnv) const noexcept {
+        if (!parity_dump_ready_.load(std::memory_order_acquire)) return false;
+        out_w   = parity_w_;
+        out_h   = parity_h_;
+        out_fnv = parity_fnv_;
+        return true;
+    }
+
+    const D3D11FlipRect& last_scope_rect() const noexcept { return last_scope_rc_; }
+
+private:
+    static bool mask_render_before_playing_seh(void* play_settings, int32_t& out_saved) noexcept {
+        out_saved = 0;
+        if (!play_settings) return false;
+        __try {
+            auto* field = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(play_settings) + 0x24);
+            out_saved = *field;
+            *field = 0;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool ensure_engine_ready(D3D11FlipPresenter& presenter) noexcept {
+        if (!presenter.ensure_device()) {
+            stats.init_fail_step.store(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const auto dref = presenter.device_ref();
+        if (!dref.dev || !dref.ctx) {
+            stats.init_fail_step.store(2u, std::memory_order_relaxed);
+            return false;
+        }
+        if (engine_.is_ready() && engine_.device_gen() == dref.device_gen) {
+            return true;
+        }
+        uint64_t budget_bytes = 0ULL;
+        if (vram_mb_cfg_ > 0) {
+            budget_bytes = static_cast<uint64_t>(std::clamp<int32_t>(vram_mb_cfg_, 256, 8192)) << 20;
+        } else if (dref.dedicated_vram_bytes > 0ULL) {
+            budget_bytes = std::clamp<uint64_t>(dref.dedicated_vram_bytes / 2ULL, 1024ULL << 20, 2048ULL << 20);
+        } else {
+            budget_bytes = 1024ULL << 20;
+        }
+        if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, budget_bytes)) {
+            stats.init_fail_step.store(3u, std::memory_order_relaxed);
+            return false;
+        }
+        stats.init_fail_step.store(0u, std::memory_order_relaxed);
+        return true;
+    }
+
+    void fallback_to_stock(uint64_t doc_id, D3D11FlipPresenter& presenter) noexcept {
+        stats.frames_fallback.fetch_add(1, std::memory_order_relaxed);
+        session_fallback_doc_ = doc_id;
+        gp::SessionEffects eff{};
+        session_ = gp::reduce_session(session_, gp::SessionEvent::FrameFailed, eff);
+        stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+        presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+    }
+
+    void save_parity_bmp_and_hash(const std::vector<uint32_t>& bgra, int32_t w, int32_t h) noexcept {
+        uint64_t fnv = 14695981039346656037ULL;
+        for (uint32_t px : bgra) {
+            fnv ^= (px & 0xFFu);        fnv *= 1099511628211ULL;
+            fnv ^= ((px >> 8) & 0xFFu); fnv *= 1099511628211ULL;
+            fnv ^= ((px >> 16) & 0xFFu);fnv *= 1099511628211ULL;
+            fnv ^= ((px >> 24) & 0xFFu);fnv *= 1099511628211ULL;
+        }
+        parity_w_   = w;
+        parity_h_   = h;
+        parity_fnv_ = fnv;
+        if (parity_bmp_path_[0] && w > 0 && h > 0) {
+            FILE* f = nullptr;
+            if (fopen_s(&f, parity_bmp_path_, "wb") == 0 && f) {
+                const uint32_t row_bytes = static_cast<uint32_t>(w) * 4u;
+                const uint32_t img_bytes = row_bytes * static_cast<uint32_t>(h);
+                uint8_t hdr[54]{};
+                hdr[0] = 'B'; hdr[1] = 'M';
+                const uint32_t fsz = 54u + img_bytes;
+                std::memcpy(hdr + 2,  &fsz, 4);
+                const uint32_t off = 54u;
+                std::memcpy(hdr + 10, &off, 4);
+                const uint32_t bisz = 40u;
+                std::memcpy(hdr + 14, &bisz, 4);
+                std::memcpy(hdr + 18, &w, 4);
+                const int32_t neg_h = -h;
+                std::memcpy(hdr + 22, &neg_h, 4);
+                const uint16_t planes = 1u, bpp = 32u;
+                std::memcpy(hdr + 26, &planes, 2);
+                std::memcpy(hdr + 28, &bpp, 2);
+                std::memcpy(hdr + 34, &img_bytes, 4);
+                std::fwrite(hdr, 1, 54, f);
+                std::fwrite(bgra.data(), 4, bgra.size(), f);
+                std::fclose(f);
+            }
+        }
+        parity_dump_ready_.store(true, std::memory_order_release);
+    }
+
+    GpuTileEpochTable*    epoch_tbl_          = nullptr;
+    CspSceneReader        scene_reader_{};
+    CspTileDataSource     tile_src_{};
+    gp::GpuPlaybackEngine engine_{};
+    gp::SessionState      session_{};
+    gp::FrameScene        scene_scratch_{};
+    gp::SurfaceTable      surf_scratch_{};
+
+    std::atomic<bool>     enabled_{false};
+    int32_t               vram_mb_cfg_        = 0;
+    uint32_t              first_frame_ms_cfg_ = 80u;
+
+    std::atomic<void*>    last_main_renderer_{nullptr};
+    std::atomic<void*>    last_main_model_{nullptr};
+    std::atomic<uint64_t> play_start_qpc_{0ULL};
+    bool                  first_frame_recorded_ = false;
+    uint64_t              stop_stamp_ms_        = 0ULL;
+    uint64_t              session_fallback_doc_ = 0ULL;
+    D3D11FlipRect         last_scope_rc_{};
+
+    std::atomic<bool>     want_parity_dump_{false};
+    std::atomic<bool>     parity_dump_ready_{false};
+    char                  parity_bmp_path_[512]{};
+    int32_t               parity_w_   = 0;
+    int32_t               parity_h_   = 0;
+    uint64_t              parity_fnv_ = 0ULL;
+};
+
+} // namespace csp_turbo

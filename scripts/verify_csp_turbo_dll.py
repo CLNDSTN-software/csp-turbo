@@ -462,6 +462,28 @@ def main() -> None:
     dev_prefix = f"{base_ver}_dev_".encode("ascii")
     rel_exact = f"{base_ver}\x00".encode("ascii")
     is_release_dll = (dll_file.name.lower() == "csp-turbo.dll")
+    # Verify precompiled Engine 82 GPU playback DXBC header matches shader sources byte-for-byte
+    gp_dir = repo_root / "cpp" / "csp_turbo" / "src" / "gpu_playback"
+    dxbc_hdr = gp_dir / "gp_shaders_dxbc.hpp"
+    blend_inl = gp_dir / "gp_blend_kernels.inl"
+    shader_gen = repo_root / "scripts" / "compile_gpu_playback_shaders.py"
+    if dxbc_hdr.exists():
+        assert blend_inl.exists() and shader_gen.exists(), "Missing GPU playback shader sources!"
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location("_gp_shader_gen", str(shader_gen))
+        _mod = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _ksrc = blend_inl.read_text(encoding="utf-8")
+        expected_sh = hashlib.sha256(
+            (_ksrc + _mod.HLSL_PAGE_HELPERS + _mod.HLSL_TILE_VM_CS_BODY + _mod.HLSL_RESAMPLE_AFFINE_CS_BODY).encode("utf-8")
+        ).hexdigest()
+        m_sh = re.search(r'kSourceSha256(?:\[\])?\s*=\s*"([0-9a-fA-F]{64})"', dxbc_hdr.read_text(encoding="utf-8"))
+        assert m_sh and m_sh.group(1).lower() == expected_sh, (
+            f"gp_shaders_dxbc.hpp is STALE! Re-run: py -3 scripts/compile_gpu_playback_shaders.py "
+            f"(expected {expected_sh[:12]}, got {m_sh.group(1)[:12] if m_sh else 'missing'})"
+        )
+        print(f"[PASS] gp_shaders_dxbc.hpp precompiled SM 5.0 DXBC matches sources (sha={expected_sh[:12]})")
+
     if is_release_dll:
         assert rel_exact in dll_bytes, f"Release {dll_file.name} missing clean version '{base_ver}'"
         assert dev_prefix not in dll_bytes, f"Release {dll_file.name} must not contain dev suffix '{base_ver}_dev_'"

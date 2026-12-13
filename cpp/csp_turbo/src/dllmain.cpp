@@ -35,6 +35,7 @@
 #include "viewport_bilinear_scanline.hpp"
 #include "expanded_auto_actions.hpp"
 #include "d3d11_flip_presenter.hpp"
+#include "gpu_playback_renderer.hpp"
 #include "guide_layer_cache.hpp"
 #include "stylus_input_turbo.hpp"
 #include "layer_select_popup.hpp"
@@ -2250,6 +2251,9 @@ static std::atomic<uint64_t> g_win_capture_gen{1};
 static FastCanvasPool        g_fast_canvas_pool;
 static FastCanvasPool        g_resample_pool;
 static GpuBicubicResampleEngine g_gpu_bicubic;
+static GpuPlaybackController    g_gpu_playback;
+static thread_local bool        tl_gp_expect_settle_blit = false;
+static std::atomic<bool>        g_cold_bench_reset_gp_vram{false};
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
 static std::atomic<uint64_t> g_canvas_blit_count{0};
@@ -2851,6 +2855,13 @@ struct ScopedPreRenderPoolWarm {
         }
     }
 };
+static std::atomic<void*>        g_last_precache_renderer{nullptr};
+static std::atomic<int32_t>      g_cold_bench_ui_req{0};
+static std::atomic<bool>         g_cold_bench_force_cold{false};
+static std::atomic<bool>         g_cold_bench_dump_frames{false};
+static std::atomic<bool>         g_cold_bench_prof_cancel{false};
+static char                      g_cold_bench_dump_prefix[128]{};
+static char                      g_cold_bench_dump_summary[1024]{};
 static std::atomic<uint64_t>     g_prerender_frames{0};
 static std::atomic<uint64_t>     g_prerender_tile_hits{0};
 static std::atomic<uint64_t>     g_prerender_tile_misses{0};
@@ -3384,6 +3395,12 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
         eff_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
         g_cfg_ext.smart_fill_gap_suggestions != 0u
     );
+    g_gpu_playback.configure(
+        eff_on && g_cfg_ext.exp_gpu_playback,
+        g_cfg_ext.gpu_playback_vram_mb,
+        g_cfg_ext.gpu_playback_first_frame_ms,
+        g_d3d11_presenter
+    );
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
         shift_line_pressure_engine().cancel_deferred();
@@ -3442,6 +3459,9 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
     const bool on_ui_thread = (ui_tid != 0 && cur_tid == ui_tid) ||
                               (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed));
     if (!new_state) {
+        if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+            g_gpu_playback.release_all(g_d3d11_presenter, true);
+        }
         if (HWND dh = g_d3d11_presenter.active_hwnd()) {
             if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
                 g_d3d11_presenter.shutdown(true);
@@ -4280,6 +4300,10 @@ static int32_t __fastcall detour_play_mgr_start(void* mgr, void* a2, void* a3, v
 }
 
 static int32_t __fastcall detour_play_mgr_stop(void* mgr) {
+    g_gpu_playback.on_play_stop(
+        g_d3d11_presenter,
+        reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed))
+    );
     g_playback_scrub.on_play_mgr_stop(mgr);
     // Safety net: if StopMgr was invoked while [mgr + 0x78] == nullptr yet PWTimeLinePlayer is still
     // playing, stop the player cleanly so clicking Stop NEVER silently no-ops!
@@ -4287,8 +4311,91 @@ static int32_t __fastcall detour_play_mgr_stop(void* mgr) {
     return g_orig_play_mgr_stop(mgr);
 }
 
+static void dump_precache_frames_summary_seh(void* renderer, const char* prefix, bool save_bmps, char* out_buf, size_t out_cap) noexcept {
+    if (!out_buf || out_cap == 0) return;
+    out_buf[0] = '\0';
+    if (!renderer) {
+        std::snprintf(out_buf, out_cap, "precache_dump: no_renderer");
+        return;
+    }
+    int32_t cur_mip = -1;
+    int32_t cached_mip = -1;
+    int32_t entry_count = 0;
+    struct FrameEntry { int32_t frame; void* off; };
+    FrameEntry picks[6] = { {0, nullptr}, {1, nullptr}, {24, nullptr}, {48, nullptr}, {72, nullptr}, {95, nullptr} };
+    void* first_off = nullptr;
+    int32_t first_frame = -1;
+    __try {
+        const auto* r = reinterpret_cast<const uint8_t*>(renderer);
+        cur_mip    = *reinterpret_cast<const int32_t*>(r + 0x90);
+        cached_mip = *reinterpret_cast<const int32_t*>(r + 0x13F4);
+        const auto* head = *reinterpret_cast<const uint8_t* const*>(r + 0x13E0);
+        if (head) {
+            const uint8_t* root = *reinterpret_cast<const uint8_t* const*>(head + 0x08);
+            const uint8_t* stack[64]{};
+            int sp = 0;
+            const uint8_t* cur = root;
+            int guard = 0;
+            while ((sp > 0 || (cur && *(cur + 0x19) == 0u)) && guard < 2048) {
+                ++guard;
+                while (cur && *(cur + 0x19) == 0u && sp < 64) {
+                    stack[sp++] = cur;
+                    cur = *reinterpret_cast<const uint8_t* const*>(cur + 0x00);
+                }
+                if (sp <= 0) break;
+                cur = stack[--sp];
+                const int32_t fi = *reinterpret_cast<const int32_t*>(cur + 0x20);
+                void* off = *reinterpret_cast<void* const*>(cur + 0x28);
+                ++entry_count;
+                if (!first_off && off) { first_off = off; first_frame = fi; }
+                for (auto& pk : picks) {
+                    if (pk.frame == fi && off) pk.off = off;
+                }
+                cur = *reinterpret_cast<const uint8_t* const*>(cur + 0x10);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        std::snprintf(out_buf, out_cap, "precache_dump: seh_err");
+        return;
+    }
+
+    int32_t fw = 0, fh = 0;
+    if (first_off) {
+        __try {
+            fw = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(first_off) + 0x60);
+            fh = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(first_off) + 0x64);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
+    size_t pos = static_cast<size_t>(std::snprintf(
+        out_buf, out_cap, "precache_tree: cur_mip=%d cached_mip=%d entries=%d f%d_dims=%dx%d",
+        cur_mip, cached_mip, entry_count, first_frame, fw, fh));
+    if (save_bmps) {
+        for (const auto& pk : picks) {
+            if (!pk.off) continue;
+            char bmp[512]{};
+            std::snprintf(bmp, sizeof(bmp), "%s\\%s_f%d.bmp", paths::autobench_out_dir_u8(), prefix ? prefix : "cold", pk.frame);
+            int32_t w = 0, h = 0;
+            uint64_t fnv = 0ULL;
+            if (g_comp_cache.read_offscreen_hash_and_bmp_seh(pk.off, w, h, fnv, bmp)) {
+                if (pos + 40 < out_cap) {
+                    pos += static_cast<size_t>(std::snprintf(
+                        out_buf + pos, out_cap - pos, " f%d=%016llX",
+                        pk.frame, static_cast<unsigned long long>(fnv)));
+                }
+            }
+        }
+    }
+}
+
 static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, int32_t clear_precache) {
     g_playback_scrub.on_play_mgr_start(mgr);
+    const bool forced_cold = g_cold_bench_force_cold.exchange(false, std::memory_order_acq_rel);
+    if (forced_cold) {
+        clear_precache = 1;
+        g_comp_cache.clear();
+        g_stats.direct_reject_mask.store(0, std::memory_order_relaxed);
+    }
     const PlayStartTraceCtx prev = tl_play_start;
     tl_play_start = PlayStartTraceCtx{};
     tl_play_start.active     = true;
@@ -4298,8 +4405,24 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
 
     int32_t ret = 0;
     {
+        if (g_cold_bench_reset_gp_vram.exchange(false, std::memory_order_acq_rel)) {
+            g_gpu_playback.release_all(g_d3d11_presenter, false);
+        }
+        auto gp_play_guard = g_live_enabled.load(std::memory_order_relaxed)
+            ? g_gpu_playback.on_play_start(play_settings, g_d3d11_presenter, g_last_precache_renderer.load(std::memory_order_acquire))
+            : GpuPlaybackController::PlayStartGuard{};
         ScopedPreRenderPoolWarm pool_warm(g_live_enabled.load(std::memory_order_relaxed));
         ret = g_orig_play_start_cmd(mgr, play_settings, clear_precache);
+    }
+
+    g_cold_bench_prof_cancel.store(true, std::memory_order_release);
+    if (forced_cold) {
+        const bool want_dump = g_cold_bench_dump_frames.exchange(false, std::memory_order_acq_rel);
+        dump_precache_frames_summary_seh(
+            g_last_precache_renderer.load(std::memory_order_acquire),
+            g_cold_bench_dump_prefix, want_dump,
+            g_cold_bench_dump_summary, sizeof(g_cold_bench_dump_summary)
+        );
     }
 
     LARGE_INTEGER q1{}; QueryPerformanceCounter(&q1);
@@ -5150,6 +5273,9 @@ static void __fastcall detour_clear_precache(void* renderer) {
 }
 
 static void __fastcall detour_load_precached_frame(void* renderer, int32_t* out_loaded, int32_t frame_int) {
+    if (renderer) {
+        g_last_precache_renderer.store(renderer, std::memory_order_release);
+    }
     // Zero-copy pre-cache hit skip during PlayStartCmd's pre-render loop:
     // Renderer::RenderPreCacheFrame (0x14250ACF0) returns immediately when *out_loaded != 0 without
     // reading dst_off, so copying all 48 CoW tiles into dst_off on every cached frame is wasted work!
@@ -5835,14 +5961,56 @@ static void __fastcall detour_screen_blit(
             }
         }
     } paint_notify{ is_canvas_blit, is_large_canvas_blit, is_tracked_canvas_hwnd, g_live_enabled.load(std::memory_order_relaxed), false, false, blit_t0.QuadPart, blit_area_px, blit_hdc, blit_hwnd, has_blit_rc, blit_rc, td_snap, false };
+    struct ScopedGpBlitDone {
+        ~ScopedGpBlitDone() noexcept {
+            const bool was_settle = tl_gp_expect_settle_blit;
+            tl_gp_expect_settle_blit = false;
+            g_gpu_playback.on_screen_blit_done(was_settle, g_d3d11_presenter);
+        }
+    } gp_blit_done;
     g_inv_coalescer.bump_paint_epoch_for(blit_hwnd);
     const bool live = g_live_enabled.load(std::memory_order_relaxed);
+
+    // Engine 82 (GPU Playback Renderer): Canvas-scoped DirectComposition presentation when full-window
+    // Engine 72 (`exp_viewport_d3d11_flip`) is OFF! Keeps Timeline, palettes, and rulers on native GDI
+    // with 0 ms brush latency overhead when idle, while streaming 8K GPU playback frames directly on GPU.
+    if (live && tl_gpu_vp.active && tl_gpu_vp.is_playback_lease && blit_hwnd &&
+        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        if (is_tracked_canvas_hwnd || is_large_canvas_blit) {
+            g_last_window_backing_off.store(offscreen, std::memory_order_release);
+        }
+        const D3D11FlipRect scope_rc = g_gpu_playback.last_scope_rect();
+        D3D11FlipTimings gp_tm{};
+        const bool gp_pres = g_d3d11_presenter.try_present_playback_lease(blit_hwnd, scope_rc, tl_gpu_vp, &gp_tm);
+        tl_gpu_vp.active = false;
+        tl_gpu_vp.is_playback_lease = false;
+        if (gp_pres) {
+            paint_notify.skip_gdi_overlays = true;
+            paint_notify.td.path    = 4u;
+            paint_notify.td.copy_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.copy_us, 999999ULL));
+            paint_notify.td.pres_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.present_us, 999999ULL));
+            const bool wholly_inside_scope =
+                has_blit_rc &&
+                blit_rc.left   >= scope_rc.x0 && blit_rc.top    >= scope_rc.y0 &&
+                blit_rc.right  <= scope_rc.x1 && blit_rc.bottom <= scope_rc.y1;
+            if (wholly_inside_scope) {
+                return;
+            }
+            // If this invalidation also includes rulers/timeline outside scope_rc, let GDI update them cleanly behind the visual!
+        }
+    }
+
     // Engine 72 (v3.7.41, Experimental): DirectComposition + D3D11 Hardware Flip-Model Viewport Presenter
-    // Detach cleanly if Turbo or Engine 72 was disabled, otherwise present ALL blits for the primary frame HWND
-    // via hardware DXGI FLIP_DISCARD (eliminates 1.30ms NtGdiBitBlt + Windows 11 GDI-redirection 165Hz judder!).
-    if (g_d3d11_presenter.is_attached_to(blit_hwnd) &&
-        (!live || !g_cfg_ext.exp_viewport_d3d11_flip || !g_cfg.accel_screen_blit_mt)) {
-        g_d3d11_presenter.shutdown(true);
+    // Detach cleanly if Turbo or the active attachment owner was disabled; never tear down an active Engine 82 PlaybackLease!
+    if (g_d3d11_presenter.is_attached_to(blit_hwnd)) {
+        const auto cur_owner = g_d3d11_presenter.attach_owner();
+        if (cur_owner == D3D11FlipPresenter::AttachOwner::ViewportFlip &&
+            (!live || !g_cfg_ext.exp_viewport_d3d11_flip || !g_cfg.accel_screen_blit_mt)) {
+            g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::ViewportFlip, true);
+        } else if (cur_owner == D3D11FlipPresenter::AttachOwner::PlaybackLease &&
+            (!live || !g_cfg_ext.exp_gpu_playback)) {
+            g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+        }
     }
     if (live && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt &&
         dc_wrapper && dst_pt && offscreen && src_pt && size_wh && blit_hwnd &&
@@ -7096,6 +7264,12 @@ static void commit_prefs_from_ui(
         if (!live_on || !g_cfg_ext.exp_bicubic_resample_avx2 || !g_cfg_ext.exp_gpu_bicubic_resample) {
             g_gpu_bicubic.reset_caches();
         }
+        g_gpu_playback.configure(
+            live_on && g_cfg_ext.exp_gpu_playback,
+            g_cfg_ext.gpu_playback_vram_mb,
+            g_cfg_ext.gpu_playback_first_frame_ms,
+            g_d3d11_presenter
+        );
         refresh_title_tag();
     }
 
@@ -7813,6 +7987,7 @@ static void __fastcall detour_canvas_model_dtor(void* canvas_model) {
     void* expected = canvas_model;
     g_last_canvas_model.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     g_redo_recovery.on_canvas_dtor(canvas_model);
+    g_gpu_playback.on_canvas_model_destroyed(canvas_model, g_d3d11_presenter);
     if (g_p_file_history) g_p_file_history->on_canvas_model_destroyed(canvas_model);
     g_orig_canvas_model_dtor(canvas_model);
 }
@@ -9955,6 +10130,40 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
     g_gpu_vp_calls.fetch_add(1, std::memory_order_relaxed);
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const bool is_ui = (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
+
+    // Engine 82 (Experimental): Full GPU Playback Renderer
+    // Tracks the active main CanvasViewRenderer on idle paints, renders eligible animation playback
+    // frames directly on the GPU (zero CPU compositing), and skips Navigator sub-view paints during playback.
+    if (is_ui && self && canvas_dc && dirty_cli_rect && !tl_gpu_vp.active) {
+        const bool pb_active =
+            (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) &&
+            !g_playback_scrub.is_dragging() &&
+            !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) &&
+            !timeline_3d_state().is_brush_down_active();
+        const bool full_flip = live_on && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt;
+        void* const win_off = g_last_window_backing_off.load(std::memory_order_acquire);
+        GpuViewportFrameParams gp_vp{};
+        bool expect_settle = false;
+        const auto verdict = g_gpu_playback.on_canvas_paint(
+            self, canvas_dc, dirty_cli_rect, win_off,
+            live_on && pb_active, full_flip,
+            g_d3d11_presenter, g_fast_canvas_pool,
+            g_cfg.parallel_for_threads >= 2 ? g_cfg.parallel_for_threads : 8u,
+            gp_vp, expect_settle
+        );
+        if (expect_settle) {
+            tl_gp_expect_settle_blit = true;
+        }
+        if (verdict == GpuPlaybackController::PaintVerdict::BypassCpuPaint) {
+            capture_smart_fill_viewport_transform_seh(self, canvas_dc);
+            tl_gpu_vp = gp_vp;
+            g_d3d11_presenter.begin_gpu_vp_overlay_capture();
+            return;
+        }
+        if (verdict == GpuPlaybackController::PaintVerdict::SkipSecondary) {
+            return;
+        }
+    }
     const bool active_pan_zoom_rot = is_ui && ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn);
     const bool gpu_ready = g_d3d11_presenter.has_gpu_vp_ready();
     const bool no_pb_or_brush =
@@ -10281,6 +10490,19 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             const DWORD cur_tid = GetCurrentThreadId();
             if (cur_tid == g_ui_tid.load(std::memory_order_relaxed) ||
                 cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+                const int cb_req = g_cold_bench_ui_req.exchange(0, std::memory_order_acq_rel);
+                if (cb_req == 1) {
+                    if (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) {
+                        g_expanded_actions.trigger_native_play_stop_command();
+                    }
+                    g_cold_bench_force_cold.store(true, std::memory_order_release);
+                    g_expanded_actions.trigger_native_play_stop_command();
+                } else if (cb_req == 2) {
+                    if (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 ||
+                        !g_live_enabled.load(std::memory_order_relaxed)) {
+                        g_expanded_actions.trigger_native_play_stop_command();
+                    }
+                }
                 if (mm == 0x7FF0u /*WT_PACKET*/ || mm == 0x7FF5u /*WT_PROXIMITY*/) {
                     g_wt_prox_guard.note_wintab_msg(mm, msg->lParam, msg->pt, rb_now_us());
                 } else if (mm == WM_LBUTTONDOWN || mm == WM_MOUSEMOVE) {
@@ -10297,10 +10519,19 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         // Also captures non-canvas WM_PAINT (Navigator/Timeline/Layer panels!) AND filters strictly to Turbo-ON!
         if (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
             const HWND d3d_h = g_d3d11_presenter.active_hwnd();
-            if (d3d_h &&
-                (!IsWindow(d3d_h) || !g_live_enabled.load(std::memory_order_relaxed) ||
-                 !g_cfg_ext.exp_viewport_d3d11_flip || !g_cfg.accel_screen_blit_mt)) {
-                g_d3d11_presenter.shutdown(IsWindow(d3d_h) != FALSE);
+            if (d3d_h) {
+                const auto cur_owner = g_d3d11_presenter.attach_owner();
+                const bool invalid_win = !IsWindow(d3d_h);
+                const bool live_now = g_live_enabled.load(std::memory_order_relaxed);
+                if (invalid_win || !live_now) {
+                    g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::None, !invalid_win);
+                } else if (cur_owner == D3D11FlipPresenter::AttachOwner::ViewportFlip &&
+                           (!g_cfg_ext.exp_viewport_d3d11_flip || !g_cfg.accel_screen_blit_mt)) {
+                    g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::ViewportFlip, true);
+                } else if (cur_owner == D3D11FlipPresenter::AttachOwner::PlaybackLease &&
+                           !g_cfg_ext.exp_gpu_playback) {
+                    g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+                }
             }
             const HWND canvas_h_cur = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
             const bool canvas_h_valid = (canvas_h_cur != nullptr && IsWindow(canvas_h_cur) != FALSE);
@@ -11396,6 +11627,7 @@ static BOOL WINAPI iat_DestroyWindow(HWND hWnd) {
     g_win_capture_gen.fetch_add(1, std::memory_order_relaxed);
     if (hWnd) {
         if (hWnd == g_d3d11_presenter.active_hwnd()) {
+            g_gpu_playback.release_all(g_d3d11_presenter, false);
             g_d3d11_presenter.shutdown(false);
         }
         if (reinterpret_cast<uintptr_t>(hWnd) == g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)) {
@@ -11509,6 +11741,35 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_gpu_bicubic.fallbacks.load(std::memory_order_relaxed)),
             g_gpu_bicubic.is_initialized() ? 1 : 0,
             g_gpu_bicubic.adapter_name()[0] ? g_gpu_bicubic.adapter_name() : "(uninit)");
+        std::fprintf(f, "e82_gpu_playback: starts=%llu/%llu(byp=%llu) frames=%llu fb=%llu nav_skip=%llu tiles(disp=%llu skip=%llu up=%llu def=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X ph=%u fail=%u\n",
+            static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_armed.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_seen.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_prerender_bypassed.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.frames_rendered.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.frames_fallback.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.navigator_skips.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.tiles_dispatched.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.tiles_skipped.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.tiles_uploaded.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.tiles_deferred.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.prefix_memo_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.folder_memo_hits.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.occluded_ops.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_gpu_playback.stats.resample_jobs.load(std::memory_order_relaxed)),
+            static_cast<double>(g_gpu_playback.stats.last_ttff_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_total_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_scene_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_plan_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_upload_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_dispatch_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.vram_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+            g_gpu_playback.stats.last_lod.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_frame_ops.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_layers_visible.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_layers_total.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_phase.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed));
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
             const uint64_t pr_hits   = g_prerender_tile_hits.load(std::memory_order_relaxed);
@@ -12815,9 +13076,21 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
         else if (std::strcmp(key, "exp_timeline_ui_turbo") == 0)  g_cfg_ext.exp_timeline_ui_turbo = b;
         else if (std::strcmp(key, "exp_timeline_cel_cache") == 0) g_cfg_ext.exp_timeline_cel_cache = b;
         else if (std::strcmp(key, "exp_bicubic_resample_avx2") == 0) g_cfg_ext.exp_bicubic_resample_avx2 = b;
+        else if (std::strcmp(key, "exp_gpu_playback") == 0) {
+            g_cfg_ext.exp_gpu_playback = b;
+            g_gpu_playback.configure(
+                g_live_enabled.load(std::memory_order_relaxed) && b,
+                g_cfg_ext.gpu_playback_vram_mb,
+                g_cfg_ext.gpu_playback_first_frame_ms,
+                g_d3d11_presenter
+            );
+        }
         else ok = false;
         if (ok) {
             HWND ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
+            if (!ch || !IsWindow(ch)) {
+                ch = reinterpret_cast<HWND>(g_stats.main_hwnd_seen.load(std::memory_order_relaxed));
+            }
             if (ch && IsWindow(ch)) {
                 PostMessageW(ch, WM_NULL, 0, 0);
                 InvalidateRect(ch, nullptr, FALSE);
@@ -12844,6 +13117,328 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
     };
     cb.stop_hotspot_burst = []() noexcept {
         g_wmpaint_sampler.stop_and_wait();
+    };
+    cb.run_cold_play_bench = [](const char* name, int do_profile, int dump_frames, char* resp, size_t resp_cap) noexcept {
+        HWND mh = reinterpret_cast<HWND>(g_stats.main_hwnd_seen.load(std::memory_order_relaxed));
+        if (!mh || !IsWindow(mh)) {
+            std::snprintf(resp, resp_cap, "ERR cold_play_bench: no main_hwnd\n");
+            return;
+        }
+        // Snapshot before counters
+        const uint64_t s0_starts     = g_play_start_stats.starts.load(std::memory_order_relaxed);
+        const uint64_t s0_c_hits     = g_stats.comp_cache_hits.load(std::memory_order_relaxed);
+        const uint64_t s0_c_miss     = g_stats.comp_cache_misses.load(std::memory_order_relaxed);
+        const uint64_t s0_c_ev       = g_stats.comp_cache_evictions.load(std::memory_order_relaxed);
+        const uint64_t s0_dir_tiles  = g_stats.direct_render_tiles.load(std::memory_order_relaxed);
+        const uint64_t s0_dir_fb     = g_stats.direct_render_fallbacks.load(std::memory_order_relaxed);
+        const uint64_t s0_pfor_calls = g_stats.parallel_for_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_pfor_items = g_stats.parallel_for_items.load(std::memory_order_relaxed);
+        const uint64_t s0_pfor_nest  = g_stats.parallel_for_nested_inline.load(std::memory_order_relaxed);
+        const uint64_t s0_comp_tot   = g_stats.total_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_comp_byp   = g_stats.bypass_stock_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_ttas_sp    = g_stats.spinlock_fast_spins.load(std::memory_order_relaxed);
+        const uint64_t s0_ttas_yld   = g_stats.spinlock_yield_fallbacks.load(std::memory_order_relaxed);
+        const uint64_t s0_slab_h     = g_stats.slab_pool_hits.load(std::memory_order_relaxed);
+        const uint64_t s0_slab_m     = g_stats.slab_pool_misses.load(std::memory_order_relaxed);
+        const uint64_t s0_mip_c      = g_mipmap_turbo.calls.load(std::memory_order_relaxed);
+        const uint64_t s0_mip_px     = g_mipmap_turbo.out_pixels.load(std::memory_order_relaxed);
+        const uint64_t s0_swap_c     = g_swap_fast_zlib_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_swap_b     = g_swap_fast_zlib_raw_bytes.load(std::memory_order_relaxed);
+        const uint64_t s0_vpn_c      = g_stats.viewport_nearest_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_vpn_px     = g_stats.viewport_nearest_pixels.load(std::memory_order_relaxed);
+        const uint64_t s0_vpb_c      = g_vp_bilinear_scanline.calls();
+        const uint64_t s0_vpb_px     = g_vp_bilinear_scanline.pixels();
+        const uint64_t s0_bil_c      = g_stats.bilinear_resample_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_bil_px     = g_stats.bilinear_resample_pixels.load(std::memory_order_relaxed);
+        const uint64_t s0_bic_c      = g_bicubic_resample.calls.load(std::memory_order_relaxed);
+        const uint64_t s0_bic_px     = g_bicubic_resample.pixels.load(std::memory_order_relaxed);
+        const uint64_t s0_bic_fb     = g_bicubic_resample.fallbacks.load(std::memory_order_relaxed);
+        const uint64_t s0_bic_op     = g_bicubic_resample.opaque_px.load(std::memory_order_relaxed);
+        const uint64_t s0_bic_tr     = g_bicubic_resample.trans_px.load(std::memory_order_relaxed);
+        const uint64_t s0_bic_mx     = g_bicubic_resample.mixed_px.load(std::memory_order_relaxed);
+        const uint64_t s0_rr_c       = g_resample_rect.calls.load(std::memory_order_relaxed);
+        const uint64_t s0_rr_mt      = g_resample_rect.mt_dispatches.load(std::memory_order_relaxed);
+        const uint64_t s0_rr_px      = g_resample_rect.pixels.load(std::memory_order_relaxed);
+        const uint64_t s0_rr_op      = g_resample_rect.opaque_px.load(std::memory_order_relaxed);
+        const uint64_t s0_rr_tr      = g_resample_rect.trans_px.load(std::memory_order_relaxed);
+        const uint64_t s0_rr_mx      = g_resample_rect.mixed_px.load(std::memory_order_relaxed);
+        const uint64_t s0_rr_fb      = g_resample_rect.fallbacks.load(std::memory_order_relaxed);
+        if (name && std::strncmp(name, "coldvram", 8) == 0) {
+            g_gpu_bicubic.reset_caches();
+            g_cold_bench_reset_gp_vram.store(true, std::memory_order_release);
+        }
+        const uint64_t s0_gp_frames  = g_gpu_playback.stats.frames_rendered.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_fb      = g_gpu_playback.stats.frames_fallback.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_disp    = g_gpu_playback.stats.tiles_dispatched.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_skip    = g_gpu_playback.stats.tiles_skipped.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_up      = g_gpu_playback.stats.tiles_uploaded.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_pre     = g_gpu_playback.stats.prefix_memo_hits.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_fld     = g_gpu_playback.stats.folder_memo_hits.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_occ     = g_gpu_playback.stats.occluded_ops.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_resamp  = g_gpu_playback.stats.resample_jobs.load(std::memory_order_relaxed);
+        const uint64_t s0_tl_emits   = g_stats.timeline_emit_frames.load(std::memory_order_relaxed);
+        char gp_parity_bmp[512]{};
+        if (dump_frames != 0) {
+            std::snprintf(gp_parity_bmp, sizeof(gp_parity_bmp), "%s\\%s_gp_f0.bmp", paths::autobench_out_dir_u8(), name ? name : "cold");
+            g_gpu_playback.request_parity_dump(gp_parity_bmp);
+        }
+        const uint64_t s0_rp_warm    = g_resample_pool.warm_wakes();
+        const uint64_t s0_rp_cold    = g_resample_pool.cold_wakes();
+        const uint64_t s0_gpu_c      = g_gpu_bicubic.calls_handled.load(std::memory_order_relaxed);
+        const uint64_t s0_gpu_disp   = g_gpu_bicubic.gpu_dispatches.load(std::memory_order_relaxed);
+        const uint64_t s0_gpu_rhit   = g_gpu_bicubic.ring_hits.load(std::memory_order_relaxed);
+        const uint64_t s0_gpu_vhit   = g_gpu_bicubic.tile_vram_hits.load(std::memory_order_relaxed);
+        const uint64_t s0_gpu_vup    = g_gpu_bicubic.tile_vram_uploads.load(std::memory_order_relaxed);
+        const uint64_t s0_gpu_vev    = g_gpu_bicubic.tile_vram_evictions.load(std::memory_order_relaxed);
+        const uint64_t s0_gpu_fb     = g_gpu_bicubic.fallbacks.load(std::memory_order_relaxed);
+        const uint64_t s0_gpu_px     = g_gpu_bicubic.pixels_served.load(std::memory_order_relaxed);
+        const uint64_t s0_fill_c     = g_stats.tile_fill_avx2_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_comp_mt_c  = g_stats.composite_rect_mt_calls.load(std::memory_order_relaxed);
+        const uint64_t s0_copy_mt_c  = g_stats.copy_rect_mt_calls.load(std::memory_order_relaxed);
+        uint64_t s0_mode_qpc[32]{}, s0_mode_px[32]{};
+        for (int m = 0; m < 32; ++m) {
+            s0_mode_qpc[m] = g_stats.mode_qpc_ticks[m].load(std::memory_order_relaxed);
+            s0_mode_px[m]  = g_stats.mode_pixels[m].load(std::memory_order_relaxed);
+        }
+
+        // Optional 250Hz full-process (UI + active workers) hotspot profiler thread
+        struct ProfThreadCtx {
+            wchar_t path[512]{};
+            DWORD   ui_tid = 0;
+            uint64_t samples = 0;
+        } pctx{};
+        char prof_u8[512]{};
+        HANDLE h_prof = nullptr;
+        g_cold_bench_prof_cancel.store(false, std::memory_order_release);
+        if (do_profile != 0 && !g_profiler.is_running()) {
+            std::snprintf(prof_u8, sizeof(prof_u8), "%s\\%s_profile.log", paths::autobench_out_dir_u8(), name ? name : "cold");
+            MultiByteToWideChar(CP_UTF8, 0, prof_u8, -1, pctx.path, 512);
+            pctx.ui_tid = g_ui_tid.load(std::memory_order_relaxed);
+            if (pctx.ui_tid == 0) pctx.ui_tid = g_canvas_blit_tid.load(std::memory_order_relaxed);
+            h_prof = CreateThread(nullptr, 0, [](LPVOID arg) -> DWORD {
+                auto* pc = reinterpret_cast<ProfThreadCtx*>(arg);
+                pc->samples = g_profiler.run_capture(
+                    pc->path, 60u, pc->ui_tid, GetCurrentThreadId(),
+                    g_stop_flusher, g_cold_bench_prof_cancel, g_exe_base
+                );
+                return 0;
+            }, &pctx, 0, nullptr);
+            Sleep(20);
+        }
+
+        if (GetForegroundWindow() != mh) {
+            SetForegroundWindow(mh);
+            Sleep(30);
+        }
+        std::snprintf(g_cold_bench_dump_prefix, sizeof(g_cold_bench_dump_prefix), "%s", name ? name : "cold");
+        g_cold_bench_dump_summary[0] = '\0';
+        g_cold_bench_dump_frames.store(dump_frames != 0, std::memory_order_release);
+        g_cold_bench_ui_req.store(1, std::memory_order_release);
+        PostMessageW(mh, WM_NULL, 0, 0);
+
+        bool completed = false;
+        const uint64_t t_wait0 = GetTickCount64();
+        while (GetTickCount64() - t_wait0 < 120000ULL) {
+            if (g_play_start_stats.starts.load(std::memory_order_acquire) > s0_starts) {
+                completed = true;
+                break;
+            }
+            Sleep(25);
+        }
+
+        g_cold_bench_prof_cancel.store(true, std::memory_order_release);
+        if (h_prof) {
+            WaitForSingleObject(h_prof, 10000);
+            CloseHandle(h_prof);
+        }
+
+        // Stop playback cleanly so CSP returns to idle (only if PlayStartCmd actually completed!)
+        // When `name` contains "play10s" or "play5s" or "play3s" (or "gpuplay"), measure sustained real-time playback FPS first!
+        uint64_t sustain_ms = 0ULL;
+        uint64_t sustain_frames = 0ULL;
+        uint64_t sustain_emits = 0ULL;
+        if (completed) {
+            uint64_t hold_ms = 120ULL;
+            if (name && std::strstr(name, "play10s") != nullptr)      hold_ms = 10200ULL;
+            else if (name && std::strstr(name, "play5s") != nullptr)  hold_ms = 5200ULL;
+            else if (name && std::strstr(name, "play3s") != nullptr)  hold_ms = 3200ULL;
+            else if (name && std::strstr(name, "gpuplay") != nullptr) hold_ms = 3200ULL;
+            const uint64_t ts0 = GetTickCount64();
+            const uint64_t sf0 = g_gpu_playback.stats.frames_rendered.load(std::memory_order_relaxed);
+            const uint64_t se0 = g_stats.timeline_emit_frames.load(std::memory_order_relaxed);
+            Sleep(static_cast<DWORD>(hold_ms));
+            sustain_ms     = GetTickCount64() - ts0;
+            sustain_frames = g_gpu_playback.stats.frames_rendered.load(std::memory_order_relaxed) - sf0;
+            sustain_emits  = g_stats.timeline_emit_frames.load(std::memory_order_relaxed) - se0;
+            g_cold_bench_ui_req.store(2, std::memory_order_release);
+            PostMessageW(mh, WM_NULL, 0, 0);
+            Sleep(180);
+        }
+
+        if (!completed) {
+            std::snprintf(resp, resp_cap, "ERR cold_play_bench timeout waiting for PlayStartCmd\n");
+            return;
+        }
+
+        const double tot_ms  = static_cast<double>(g_play_start_stats.last_total_us.load(std::memory_order_relaxed)) / 1000.0;
+        const double pre_ms  = static_cast<double>(g_play_start_stats.last_preloop_us.load(std::memory_order_relaxed)) / 1000.0;
+        const double loop_ms = static_cast<double>(g_play_start_stats.last_loop_us.load(std::memory_order_relaxed)) / 1000.0;
+        const double post_ms = static_cast<double>(g_play_start_stats.last_postloop_us.load(std::memory_order_relaxed)) / 1000.0;
+        const double ctrl_ms = static_cast<double>(g_play_start_stats.last_ctrl_start_us.load(std::memory_order_relaxed)) / 1000.0;
+        const uint64_t f     = g_play_start_stats.last_frames.load(std::memory_order_relaxed);
+        const int32_t  clr   = g_play_start_stats.last_clear_flag.load(std::memory_order_relaxed);
+        const uint64_t zc    = g_play_start_stats.last_zc_skips.load(std::memory_order_relaxed);
+        const uint64_t hit   = g_play_start_stats.last_load_hits.load(std::memory_order_relaxed);
+        const uint64_t miss  = g_play_start_stats.last_load_misses.load(std::memory_order_relaxed);
+
+        LARGE_INTEGER qf{}; QueryPerformanceFrequency(&qf);
+        const double qpc_to_ms = (qf.QuadPart > 0) ? (1000.0 / static_cast<double>(qf.QuadPart)) : 0.0001;
+        char modes_buf[512]{};
+        size_t mpos = 0;
+        const int interesting_modes[] = { 0, 1, 2, 8, 12, 14, 16, 29, 30 };
+        for (int m : interesting_modes) {
+            const uint64_t dqpc = g_stats.mode_qpc_ticks[m].load(std::memory_order_relaxed) - s0_mode_qpc[m];
+            const uint64_t dpx  = g_stats.mode_pixels[m].load(std::memory_order_relaxed) - s0_mode_px[m];
+            if (dqpc > 0 || dpx > 0) {
+                mpos += static_cast<size_t>(std::snprintf(
+                    modes_buf + mpos, sizeof(modes_buf) - mpos, " m%d=%.1fms(%.1fMpx)",
+                    m, static_cast<double>(dqpc) * qpc_to_ms, static_cast<double>(dpx) / 1e6));
+            }
+        }
+
+        int32_t gp_pw = 0, gp_ph = 0;
+        uint64_t gp_pfnv = 0ULL;
+        const bool gp_has_parity = g_gpu_playback.get_parity_dump_result(gp_pw, gp_ph, gp_pfnv);
+        const double gp_sustain_fps = (sustain_ms > 0ULL) ? (static_cast<double>(sustain_frames) * 1000.0 / static_cast<double>(sustain_ms)) : 0.0;
+        const double tl_emit_fps    = (sustain_ms > 0ULL) ? (static_cast<double>(sustain_emits) * 1000.0 / static_cast<double>(sustain_ms)) : 0.0;
+
+        std::snprintf(resp, resp_cap,
+            "OK cold_play_bench name=%s live=%d ver=%s gen=%u\n"
+            "timing: tot=%.2fms pre=%.2fms loop=%.2fms post=%.2fms ctrl=%.2fms frames=%llu clr=%d zc=%llu hit=%llu miss=%llu\n"
+            "%s\n"
+            "e82_gpu_play: frames=%llu fb=%llu sustain=%.2fs gp_fps=%.2f emit_fps=%.2f(emits=%llu) ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) tiles(disp=%llu skip=%llu up=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X fail=%u parity=%d(%dx%d fnv=%016llX)\n"
+            "cache: hit=%llu miss=%llu ev=%llu ram_mb=%.1f | direct: tiles=%llu fb=%llu rej=0x%X\n"
+            "pfor: calls=%llu items=%llu nest=%llu workers=%u | comp: tot=%llu byp=%llu\n"
+            "modes_thread_ms:%s\n"
+            "engines: mip=%llu(%.1fMpx) swap_z=%llu(%.1fMB) slab=%llu/%llu ttas=%llu/%llu vpn=%llu(%.1fMpx) vpb=%llu(%.1fMpx) bil=%llu(%.1fMpx) fill=%llu cmt=%llu cpy=%llu\n"
+            "e81_bicubic: calls=%llu px=%.1fMpx(op=%.1fM tr=%.1fM mx=%.1fM) fb=%llu(mask=0x%X) last_src=%ux%u last_dst=%ux%u\n"
+            "e81b_rect: calls=%llu mt=%llu(w=%u warm=%llu cold=%llu) px=%.1fMpx(op=%.1fM tr=%.1fM mx=%.1fM) fb=%llu(mask=0x%X) last_dst=%ux%u\n"
+            "e81c_gpu: calls=%llu disp=%llu ring_hit=%llu vram_hit=%llu vram_up=%llu ev=%llu pool=%u/%u px=%.1fMpx fb=%llu fail=%u/0x%X dev=%s\n"
+            "mem: priv_mb=%.1f limit_mb=%.1f csp_slab_mb=%.1f pressure=%d pause_slab=%d pause_comp=%d\n"
+            "profile: samples=%llu path=%s\n",
+            name ? name : "cold",
+            g_live_enabled.load(std::memory_order_relaxed) ? 1 : 0,
+            kTurboVersionStr, static_cast<unsigned>(g_my_generation),
+            tot_ms, pre_ms, loop_ms, post_ms, ctrl_ms,
+            static_cast<unsigned long long>(f), clr,
+            static_cast<unsigned long long>(zc),
+            static_cast<unsigned long long>(hit),
+            static_cast<unsigned long long>(miss),
+            g_cold_bench_dump_summary,
+            static_cast<unsigned long long>(g_gpu_playback.stats.frames_rendered.load(std::memory_order_relaxed) - s0_gp_frames),
+            static_cast<unsigned long long>(g_gpu_playback.stats.frames_fallback.load(std::memory_order_relaxed) - s0_gp_fb),
+            static_cast<double>(sustain_ms) / 1000.0,
+            gp_sustain_fps,
+            tl_emit_fps,
+            static_cast<unsigned long long>(g_stats.timeline_emit_frames.load(std::memory_order_relaxed) - s0_tl_emits),
+            static_cast<double>(g_gpu_playback.stats.last_ttff_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_total_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_scene_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_plan_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_upload_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.last_dispatch_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<unsigned long long>(g_gpu_playback.stats.tiles_dispatched.load(std::memory_order_relaxed) - s0_gp_disp),
+            static_cast<unsigned long long>(g_gpu_playback.stats.tiles_skipped.load(std::memory_order_relaxed) - s0_gp_skip),
+            static_cast<unsigned long long>(g_gpu_playback.stats.tiles_uploaded.load(std::memory_order_relaxed) - s0_gp_up),
+            static_cast<unsigned long long>(g_gpu_playback.stats.prefix_memo_hits.load(std::memory_order_relaxed) - s0_gp_pre),
+            static_cast<unsigned long long>(g_gpu_playback.stats.folder_memo_hits.load(std::memory_order_relaxed) - s0_gp_fld),
+            static_cast<unsigned long long>(g_gpu_playback.stats.occluded_ops.load(std::memory_order_relaxed) - s0_gp_occ),
+            static_cast<unsigned long long>(g_gpu_playback.stats.resample_jobs.load(std::memory_order_relaxed) - s0_gp_resamp),
+            static_cast<double>(g_gpu_playback.stats.vram_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+            g_gpu_playback.stats.last_lod.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_frame_ops.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_layers_visible.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_layers_total.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed),
+            gp_has_parity ? 1 : 0, gp_pw, gp_ph, static_cast<unsigned long long>(gp_pfnv),
+            static_cast<unsigned long long>(g_stats.comp_cache_hits.load(std::memory_order_relaxed) - s0_c_hits),
+            static_cast<unsigned long long>(g_stats.comp_cache_misses.load(std::memory_order_relaxed) - s0_c_miss),
+            static_cast<unsigned long long>(g_stats.comp_cache_evictions.load(std::memory_order_relaxed) - s0_c_ev),
+            static_cast<double>(g_comp_cache.bytes_used()) / (1024.0 * 1024.0),
+            static_cast<unsigned long long>(g_stats.direct_render_tiles.load(std::memory_order_relaxed) - s0_dir_tiles),
+            static_cast<unsigned long long>(g_stats.direct_render_fallbacks.load(std::memory_order_relaxed) - s0_dir_fb),
+            static_cast<unsigned>(g_stats.direct_reject_mask.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_stats.parallel_for_calls.load(std::memory_order_relaxed) - s0_pfor_calls),
+            static_cast<unsigned long long>(g_stats.parallel_for_items.load(std::memory_order_relaxed) - s0_pfor_items),
+            static_cast<unsigned long long>(g_stats.parallel_for_nested_inline.load(std::memory_order_relaxed) - s0_pfor_nest),
+            static_cast<unsigned>(g_fast_canvas_pool.worker_count()),
+            static_cast<unsigned long long>(g_stats.total_calls.load(std::memory_order_relaxed) - s0_comp_tot),
+            static_cast<unsigned long long>(g_stats.bypass_stock_calls.load(std::memory_order_relaxed) - s0_comp_byp),
+            modes_buf,
+            static_cast<unsigned long long>(g_mipmap_turbo.calls.load(std::memory_order_relaxed) - s0_mip_c),
+            static_cast<double>(g_mipmap_turbo.out_pixels.load(std::memory_order_relaxed) - s0_mip_px) / 1e6,
+            static_cast<unsigned long long>(g_swap_fast_zlib_calls.load(std::memory_order_relaxed) - s0_swap_c),
+            static_cast<double>(g_swap_fast_zlib_raw_bytes.load(std::memory_order_relaxed) - s0_swap_b) / (1024.0 * 1024.0),
+            static_cast<unsigned long long>(g_stats.slab_pool_hits.load(std::memory_order_relaxed) - s0_slab_h),
+            static_cast<unsigned long long>(g_stats.slab_pool_misses.load(std::memory_order_relaxed) - s0_slab_m),
+            static_cast<unsigned long long>(g_stats.spinlock_fast_spins.load(std::memory_order_relaxed) - s0_ttas_sp),
+            static_cast<unsigned long long>(g_stats.spinlock_yield_fallbacks.load(std::memory_order_relaxed) - s0_ttas_yld),
+            static_cast<unsigned long long>(g_stats.viewport_nearest_calls.load(std::memory_order_relaxed) - s0_vpn_c),
+            static_cast<double>(g_stats.viewport_nearest_pixels.load(std::memory_order_relaxed) - s0_vpn_px) / 1e6,
+            static_cast<unsigned long long>(g_vp_bilinear_scanline.calls() - s0_vpb_c),
+            static_cast<double>(g_vp_bilinear_scanline.pixels() - s0_vpb_px) / 1e6,
+            static_cast<unsigned long long>(g_stats.bilinear_resample_calls.load(std::memory_order_relaxed) - s0_bil_c),
+            static_cast<double>(g_stats.bilinear_resample_pixels.load(std::memory_order_relaxed) - s0_bil_px) / 1e6,
+            static_cast<unsigned long long>(g_stats.tile_fill_avx2_calls.load(std::memory_order_relaxed) - s0_fill_c),
+            static_cast<unsigned long long>(g_stats.composite_rect_mt_calls.load(std::memory_order_relaxed) - s0_comp_mt_c),
+            static_cast<unsigned long long>(g_stats.copy_rect_mt_calls.load(std::memory_order_relaxed) - s0_copy_mt_c),
+            static_cast<unsigned long long>(g_bicubic_resample.calls.load(std::memory_order_relaxed) - s0_bic_c),
+            static_cast<double>(g_bicubic_resample.pixels.load(std::memory_order_relaxed) - s0_bic_px) / 1e6,
+            static_cast<double>(g_bicubic_resample.opaque_px.load(std::memory_order_relaxed) - s0_bic_op) / 1e6,
+            static_cast<double>(g_bicubic_resample.trans_px.load(std::memory_order_relaxed) - s0_bic_tr) / 1e6,
+            static_cast<double>(g_bicubic_resample.mixed_px.load(std::memory_order_relaxed) - s0_bic_mx) / 1e6,
+            static_cast<unsigned long long>(g_bicubic_resample.fallbacks.load(std::memory_order_relaxed) - s0_bic_fb),
+            static_cast<unsigned>(g_bicubic_resample.fb_mask.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(g_bicubic_resample.last_src_wh.load(std::memory_order_relaxed) >> 16),
+            static_cast<unsigned>(g_bicubic_resample.last_src_wh.load(std::memory_order_relaxed) & 0xFFFFu),
+            static_cast<unsigned>(g_bicubic_resample.last_dst_wh.load(std::memory_order_relaxed) >> 16),
+            static_cast<unsigned>(g_bicubic_resample.last_dst_wh.load(std::memory_order_relaxed) & 0xFFFFu),
+            static_cast<unsigned long long>(g_resample_rect.calls.load(std::memory_order_relaxed) - s0_rr_c),
+            static_cast<unsigned long long>(g_resample_rect.mt_dispatches.load(std::memory_order_relaxed) - s0_rr_mt),
+            static_cast<unsigned>(g_resample_pool.worker_count()),
+            static_cast<unsigned long long>(g_resample_pool.warm_wakes() - s0_rp_warm),
+            static_cast<unsigned long long>(g_resample_pool.cold_wakes() - s0_rp_cold),
+            static_cast<double>(g_resample_rect.pixels.load(std::memory_order_relaxed) - s0_rr_px) / 1e6,
+            static_cast<double>(g_resample_rect.opaque_px.load(std::memory_order_relaxed) - s0_rr_op) / 1e6,
+            static_cast<double>(g_resample_rect.trans_px.load(std::memory_order_relaxed) - s0_rr_tr) / 1e6,
+            static_cast<double>(g_resample_rect.mixed_px.load(std::memory_order_relaxed) - s0_rr_mx) / 1e6,
+            static_cast<unsigned long long>(g_resample_rect.fallbacks.load(std::memory_order_relaxed) - s0_rr_fb),
+            static_cast<unsigned>(g_resample_rect.fb_mask.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(g_resample_rect.last_dst_wh.load(std::memory_order_relaxed) >> 16),
+            static_cast<unsigned>(g_resample_rect.last_dst_wh.load(std::memory_order_relaxed) & 0xFFFFu),
+            static_cast<unsigned long long>(g_gpu_bicubic.calls_handled.load(std::memory_order_relaxed) - s0_gpu_c),
+            static_cast<unsigned long long>(g_gpu_bicubic.gpu_dispatches.load(std::memory_order_relaxed) - s0_gpu_disp),
+            static_cast<unsigned long long>(g_gpu_bicubic.ring_hits.load(std::memory_order_relaxed) - s0_gpu_rhit),
+            static_cast<unsigned long long>(g_gpu_bicubic.tile_vram_hits.load(std::memory_order_relaxed) - s0_gpu_vhit),
+            static_cast<unsigned long long>(g_gpu_bicubic.tile_vram_uploads.load(std::memory_order_relaxed) - s0_gpu_vup),
+            static_cast<unsigned long long>(g_gpu_bicubic.tile_vram_evictions.load(std::memory_order_relaxed) - s0_gpu_vev),
+            static_cast<unsigned>(g_gpu_bicubic.active_pool_used.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(g_gpu_bicubic.active_pool_slots.load(std::memory_order_relaxed)),
+            static_cast<double>(g_gpu_bicubic.pixels_served.load(std::memory_order_relaxed) - s0_gpu_px) / 1e6,
+            static_cast<unsigned long long>(g_gpu_bicubic.fallbacks.load(std::memory_order_relaxed) - s0_gpu_fb),
+            static_cast<unsigned>(g_gpu_bicubic.init_fail_step.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(g_gpu_bicubic.init_fail_hr.load(std::memory_order_relaxed)),
+            g_gpu_bicubic.adapter_name()[0] ? g_gpu_bicubic.adapter_name() : "(uninit)",
+            static_cast<double>(g_mem_pressure.last_priv_usage()) / (1024.0 * 1024.0),
+            static_cast<double>(g_mem_pressure.last_mem_limit()) / (1024.0 * 1024.0),
+            static_cast<double>(g_mem_pressure.last_csp_slab_bytes()) / (1024.0 * 1024.0),
+            g_mem_pressure.under_pressure() ? 1 : 0,
+            g_mem_pressure.pause_slab_pool() ? 1 : 0,
+            g_mem_pressure.pause_comp_cache() ? 1 : 0,
+            static_cast<unsigned long long>(pctx.samples),
+            prof_u8[0] ? prof_u8 : "(none)"
+        );
     };
     return cb;
 }
@@ -12986,6 +13581,13 @@ static void initialize_once() {
     g_bicubic_resample.init(base);
     g_resample_rect.init(base);
     g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
+    g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
+    g_gpu_playback.configure(
+        g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
+        g_cfg_ext.gpu_playback_vram_mb,
+        g_cfg_ext.gpu_playback_first_frame_ms,
+        g_d3d11_presenter
+    );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 1024u);
     g_smart_fill.init(base);
@@ -15019,6 +15621,13 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_bicubic_resample.init(base);
     g_resample_rect.init(base);
     g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
+    g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
+    g_gpu_playback.configure(
+        g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
+        g_cfg_ext.gpu_playback_vram_mb,
+        g_cfg_ext.gpu_playback_first_frame_ms,
+        g_d3d11_presenter
+    );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 1024u);
     g_unpremul_3d.init(base);
@@ -15094,7 +15703,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_wave_b_deactivated.store(true, std::memory_order_release);
         fg_timer_set(false);
         g_fast_canvas_pool.shutdown(process_terminating);
-        g_resample_pool.shutdown(process_terminating);
+    g_resample_pool.shutdown(process_terminating);
         g_drag_coalescer.shutdown(process_terminating);
         g_toolopt_coalescer.shutdown(process_terminating);
         g_smooth_viewport.shutdown(process_terminating);
@@ -15102,6 +15711,7 @@ static void on_dll_process_detach(bool process_terminating) {
             stop_turbo_sounds_on_unload();
             g_autobench.stop();
             g_wmpaint_sampler.stop_and_wait();
+            g_gpu_playback.release_all(g_d3d11_presenter, false);
             g_d3d11_presenter.shutdown(false);
             g_gpu_bicubic.shutdown(false);
             g_guide_layer_cache.clear();
@@ -15143,6 +15753,7 @@ static void on_dll_process_detach(bool process_terminating) {
         stop_turbo_sounds_on_unload();
         g_autobench.stop();
         g_wmpaint_sampler.stop_and_wait();
+        g_gpu_playback.release_all(g_d3d11_presenter, false);
         g_d3d11_presenter.shutdown(false);
         g_gpu_bicubic.shutdown(false);
         g_guide_layer_cache.clear();
