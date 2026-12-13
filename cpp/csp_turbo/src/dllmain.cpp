@@ -13353,7 +13353,7 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
 
         bool completed = false;
         const uint64_t t_wait0 = GetTickCount64();
-        while (GetTickCount64() - t_wait0 < 7200000ULL) {
+        while (!g_stop_flusher.load(std::memory_order_relaxed) && (GetTickCount64() - t_wait0 < 7200000ULL)) {
             if (g_play_start_stats.starts.load(std::memory_order_acquire) > s0_starts) {
                 completed = true;
                 break;
