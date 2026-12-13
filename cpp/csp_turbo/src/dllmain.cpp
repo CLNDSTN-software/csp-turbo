@@ -637,6 +637,17 @@ static constexpr uint8_t  kPrologueApplyWorkspace[19] = {
     0x41, 0x57,                               // push r15
     0x48, 0x81, 0xEC, 0x10, 0x03, 0x00, 0x00  // sub rsp, 310h (CSP 5.2.1.0 verified @ 0x33D440)
 };
+// Issue #115: URApp::SaveDockPlacementBlob(ur_app, out_pwdata) — only 2 callers (Placement\dock & .spws)
+static constexpr uint64_t kRvaSaveDockPlacementBlob = 0x3DFC30ULL;
+static constexpr uint8_t  kPrologueSaveDockPlacementBlob[20] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18,             // mov [rsp+18h], rbx
+    0x56,                                     // push rsi
+    0x57,                                     // push rdi
+    0x41, 0x54,                               // push r12
+    0x41, 0x56,                               // push r14
+    0x41, 0x57,                               // push r15
+    0x48, 0x81, 0xEC, 0xB0, 0x03, 0x00, 0x00  // sub rsp, 3B0h (CSP 5.2.1.0 verified @ 0x3DFC30)
+};
 // v3.4.3 / v3.7.2 Engine 38 + 51: 3D Macro-Tile GPU FBO Batching + 3D Tile Cache (CSP 5.2.1.0 @ 0x2425F00 / 0x2425640 / 0x347E410)
 static constexpr uint64_t kRvaRender3DToOffscreen = 0x2425F00ULL;
 static constexpr uint8_t  kPrologueRender3DToOffscreen[15] = {
@@ -1235,6 +1246,7 @@ static InlineHookX64       g_timeline_get_frame_hook;
 static InlineHookX64       g_update_toolprop_hook;
 static InlineHookX64       g_rebuild_toolopt_hook;
 static InlineHookX64       g_apply_workspace_hook;
+static InlineHookX64       g_save_dock_placement_hook;
 static InlineHookX64       g_render3d_offscreen_hook;
 static InlineHookX64       g_render3d_preview_hook;
 static InlineHookX64       g_tile_iter_init_hook;
@@ -1321,6 +1333,7 @@ using SqliteCloseImplFn      = int(__fastcall*)(void* db, int force_zombie);
 using TimelineEmitFrameFn    = void(__fastcall*)(void* player, double frame, int32_t stop_first);
 using TimelineSetFrameFn     = void(__fastcall*)(void* tl, double frame);
 using ApplyWorkspaceFn       = uint64_t(__fastcall*)(void* ur_app, void* a2, int32_t a3, void* a4);
+using SaveDockPlacementFn    = uint64_t(__fastcall*)(void* ur_app, void* out_pwdata);
 using Render3DToOffscreenFn  = uint64_t(__fastcall*)(
     void* layer_sp, void* scene_sp, void** dst_off_sp, const int32_t* dirty_rect,
     const double* offset_xy, void* a6, double scale, int32_t render_id, int32_t mode_flag, void* progress_sp
@@ -1424,6 +1437,7 @@ static TimelineEmitFrameFn   g_orig_timeline_emit_frame = nullptr;
 static UpdateToolPropViewFn  g_orig_update_toolprop     = nullptr;
 static RebuildToolOptCtrlsFn g_orig_rebuild_toolopt     = nullptr;
 static ApplyWorkspaceFn      g_orig_apply_workspace     = nullptr;
+static SaveDockPlacementFn   g_orig_save_dock_placement = nullptr;
 static Render3DToOffscreenFn g_orig_render3d_offscreen  = nullptr;
 static Render3DPreviewFn     g_orig_render3d_preview    = nullptr;
 static TileIteratorInitFn    g_orig_tile_iter_init      = nullptr;
@@ -12801,7 +12815,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto vd = g_vertical_panel_dock.stats();
-            std::fprintf(f, "vertical_panel_dock: ht=%llu lr=%llu created=%llu appended=%llu collapsed=%llu emptied=%llu active=%llu seh=%llu saves=%llu def=%llu rec=%llu heal=%llu hov=%llu drag=%llu/%llu/%llu\n",
+            std::fprintf(f, "vertical_panel_dock: ht=%llu lr=%llu created=%llu appended=%llu collapsed=%llu emptied=%llu active=%llu seh=%llu saves=%llu def=%llu rec=%llu heal=%llu hov=%llu drag=%llu/%llu/%llu ws_san=%llu/%llu ws_res=%llu ws_flat=%llu\n",
                 static_cast<unsigned long long>(vd.hittest_calls),
                 static_cast<unsigned long long>(vd.hittest_lr_hits),
                 static_cast<unsigned long long>(vd.splits_created),
@@ -12817,7 +12831,11 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(vd.divider_hover_hits),
                 static_cast<unsigned long long>(vd.divider_drags_started),
                 static_cast<unsigned long long>(vd.divider_drags_completed),
-                static_cast<unsigned long long>(vd.divider_drags_canceled));
+                static_cast<unsigned long long>(vd.divider_drags_canceled),
+                static_cast<unsigned long long>(vd.blobs_sanitized_load),
+                static_cast<unsigned long long>(vd.blobs_sanitized_save),
+                static_cast<unsigned long long>(vd.splits_restored),
+                static_cast<unsigned long long>(vd.splits_flattened_off));
         }
         const uint64_t b_cnt = g_canvas_blit_count.load(std::memory_order_relaxed);
         const uint64_t b_us  = g_canvas_blit_total_us.load(std::memory_order_relaxed);
@@ -13966,9 +13984,11 @@ static void __fastcall detour_vp_areabox_downscale(
 
 static uint64_t __fastcall detour_apply_workspace(void* ur_app, void* a2, int32_t a3, void* a4) {
     static bool s_first_apply = true;
-    const bool is_first = s_first_apply;
-    if (is_first) {
+    const bool is_first_gen0 = s_first_apply && (g_my_generation == 0);
+    if (s_first_apply) {
         s_first_apply = false;
+    }
+    if (is_first_gen0) {
         const bool ok = g_features_panel.register_native_palette_before_workspace(ur_app, g_cfg);
         if (ok) {
             char buf[256]{};
@@ -13990,8 +14010,30 @@ static uint64_t __fastcall detour_apply_workspace(void* ur_app, void* a2, int32_
             log_init(buf2);
         }
     }
-    const uint64_t ret = g_orig_apply_workspace(ur_app, a2, a3, a4);
-    if (is_first) {
+
+    // Issue #115: Always sanitize any legacy nested-PWDock dockplacement blob BEFORE
+    // stock URApp::ApplyWorkspace runs, so CSP 5.2.1.0 DeserializeDock (0x1C51A63)
+    // never triggers a factory-default workspace reset — even in Stock Mode!
+    uint64_t ret = 0;
+    std::vector<uint8_t> sanitized_blob;
+    uint32_t extracted_splits = 0;
+    bool called_sanitized = false;
+    if (a2 && g_vertical_panel_dock.prepare_workspace_load_blob(a2, sanitized_blob, extracted_splits)) {
+        called_sanitized = g_vertical_panel_dock.call_apply_workspace_with_sanitized_bytes(
+            g_orig_apply_workspace, ur_app, sanitized_blob, a3, a4, ret);
+        if (called_sanitized) {
+            char dbuf[192]{};
+            std::snprintf(dbuf, sizeof(dbuf),
+                "[VPANEL] Sanitized legacy nested-PWDock workspace blob on load (%zu B, extracted %u split(s)).",
+                sanitized_blob.size(), static_cast<unsigned>(extracted_splits));
+            log_init(dbuf);
+        }
+    }
+    if (!called_sanitized) {
+        ret = g_orig_apply_workspace(ur_app, a2, a3, a4);
+    }
+
+    if (is_first_gen0) {
         g_features_panel.on_after_first_workspace_applied(g_cfg);
         g_expanded_actions.on_after_first_workspace_applied();
         g_file_history.on_after_first_workspace_applied();
@@ -14000,6 +14042,14 @@ static uint64_t __fastcall detour_apply_workspace(void* ur_app, void* a2, int32_
     g_cmdbar_groups.on_workspace_applied(current_cmdbar_groups_cfg());
     g_brush_size_lock.invalidate_screen_rect();
     g_vertical_panel_dock.on_workspace_applied();
+    return ret;
+}
+
+static uint64_t __fastcall detour_save_dock_placement_blob(void* ur_app, void* out_pwdata) {
+    const uint64_t ret = g_orig_save_dock_placement(ur_app, out_pwdata);
+    if (ret != 0 && out_pwdata) {
+        g_vertical_panel_dock.on_after_save_dock_placement_blob(out_pwdata);
+    }
     return ret;
 }
 
@@ -15623,27 +15673,31 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         }
     }
 
-    // Feature 5 (v3.4.1 / v3.7.0): Native CSP Dockable Palette ("CSP Turbo" in Window menu + native PWDock + Custom Collapsed Icon!)
-    // Registered once on startup by Gen 0 (native dock palette survives all hot-reloads!).
-    if (!is_hot_reload) {
-        if (g_sym_table.require_engine("Feature 5 (CSP Turbo Panel)",
-                {"URApp::ApplyWorkspace"},
-                {"DockWindowManager::RegisterPalette", "PWView::Create", "PWView::GetRootView",
-                 "PWView::GetLocalRect", "PWView::ConvertToWindow", "PWView::IsTreeVisible",
-                 "PWString::CtorAscii", "PWString::Dtor", "SharedPtr::Dtor", "EvtId::Register", "EvtId::Get"},
-                {},
-                {"URApp.dock_mgr", "URApp.menu_mgr_ptr", "URApp.menu_mgr_ctrl", "PWSash.win_px", "PWSash.win_ctrl"},
-                {"PWView"},
-                &log_init) &&
-            install_sym_hook(g_apply_workspace_hook, base, "URApp::ApplyWorkspace", reinterpret_cast<void*>(&detour_apply_workspace), kRvaApplyWorkspace, kPrologueApplyWorkspace, sizeof(kPrologueApplyWorkspace))) {
-            g_orig_apply_workspace = reinterpret_cast<ApplyWorkspaceFn>(g_apply_workspace_hook.trampoline());
-            ++active;
-            log_init("[CSP-Turbo v3.5.0] Feature 5 ACTIVE: Native CSP Dockable Palette + Custom Collapsed Dock Icon (0x140317920).");
-        } else {
-            log_init("[CSP-Turbo v3.5.0] Feature 5 SKIPPED: prologue mismatch.");
+    // Feature 5 (v3.4.1 / v3.7.0 / Issue #115): Native CSP Dockable Palette + Stock-Safe Workspace Load/Save
+    // Installed on BOTH Gen 0 and hot-reload (palettes register on Gen 0 only; workspace sanitization runs on all gens).
+    if (g_sym_table.require_engine("Feature 5 (CSP Turbo Panel)",
+            {"URApp::ApplyWorkspace", "URApp::SaveDockPlacementBlob"},
+            {"DockWindowManager::RegisterPalette", "PWView::Create", "PWView::GetRootView",
+             "PWView::GetLocalRect", "PWView::ConvertToWindow", "PWView::IsTreeVisible",
+             "PWString::CtorAscii", "PWString::Dtor", "SharedPtr::Dtor", "EvtId::Register", "EvtId::Get",
+             "PWData::CtorDefault", "PWData::Dtor", "PWData::Clear", "PWData::Append"},
+            {},
+            {"URApp.dock_mgr", "URApp.menu_mgr_ptr", "URApp.menu_mgr_ctrl", "PWSash.win_px", "PWSash.win_ctrl"},
+            {"PWView"},
+            is_hot_reload ? nullptr : &log_init) &&
+        install_sym_hook(g_apply_workspace_hook, base, "URApp::ApplyWorkspace", reinterpret_cast<void*>(&detour_apply_workspace), kRvaApplyWorkspace, kPrologueApplyWorkspace, sizeof(kPrologueApplyWorkspace))) {
+        g_orig_apply_workspace = reinterpret_cast<ApplyWorkspaceFn>(g_apply_workspace_hook.trampoline());
+        if (install_sym_hook(g_save_dock_placement_hook, base, "URApp::SaveDockPlacementBlob",
+                reinterpret_cast<void*>(&detour_save_dock_placement_blob),
+                kRvaSaveDockPlacementBlob, kPrologueSaveDockPlacementBlob, sizeof(kPrologueSaveDockPlacementBlob))) {
+            g_orig_save_dock_placement = reinterpret_cast<SaveDockPlacementFn>(g_save_dock_placement_hook.trampoline());
         }
-    } else {
         ++active;
+        if (!is_hot_reload) {
+            log_init("[CSP-Turbo v3.5.0] Feature 5 ACTIVE: Native CSP Dockable Palette + Stock-Safe Workspace Load/Save (0x33D440 / 0x3DFC30).");
+        }
+    } else if (!is_hot_reload) {
+        log_init("[CSP-Turbo v3.5.0] Feature 5 SKIPPED: prologue mismatch.");
     }
 
     // Feature 6: Smooth Viewport Zoom & Rotate (165Hz Monitor-Matched, CSP 5.2.1.0 atomic helper gate)

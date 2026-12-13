@@ -61,7 +61,11 @@
 #endif
 #include <windows.h>
 
+#include <unordered_map>
+#include <unordered_set>
+
 #include "csp_theme.hpp"
+#include "vpanel_workspace_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -149,6 +153,12 @@ inline constexpr uint64_t kHelperBoothGetTabBarRc   = 0x1CA3E00ULL;
 
 inline constexpr uint64_t kHelperDockIsPalAttached  = 0x1CA7D60ULL;
 inline constexpr uint64_t kHelperDockCreateFloating = 0x1C50AC0ULL;
+
+// Verified PWData helpers (CSP 5.2.1.0, used for stock-safe workspace load/save)
+inline constexpr uint64_t kHelperPwDataCtor         = 0x218C7A0ULL; // void(PWData*)
+inline constexpr uint64_t kHelperPwDataDtor         = 0x218C7D0ULL; // void(PWData*)
+inline constexpr uint64_t kHelperPwDataClear        = 0x218CB40ULL; // void(PWData*)
+inline constexpr uint64_t kHelperPwDataAppend       = 0x218C920ULL; // void(PWData*, const void*, int32_t)
 } // namespace rva
 
 // Exact verified prologues for CSP 5.2.1.0
@@ -226,6 +236,14 @@ inline constexpr size_t kDockMgrBuckets          = 0x30;  // void**
 inline constexpr size_t kDockMgrNodeNext         = 0x00;  // void*
 inline constexpr size_t kDockMgrNodeKey          = 0x08;  // PWString (0x30 bytes)
 inline constexpr size_t kDockMgrNodeEntry        = 0x38;  // SPaletteEntry (starts with BoostSp view)
+
+// PWData / PWString SSO layout (verified CSP 5.2.1.0 @ 0x218C7A0 / 0x21823D0)
+inline constexpr size_t kPwDataHeapBuf           = 0x08;  // uint8_t* (nullptr => inline_buf @ +0x20)
+inline constexpr size_t kPwDataSize              = 0x18;  // int32_t byte length
+inline constexpr size_t kPwDataInlineBuf         = 0x20;  // uint8_t[8]
+inline constexpr size_t kPwStrHeapBuf            = 0x08;  // wchar_t* (nullptr => inline_buf @ +0x20)
+inline constexpr size_t kPwStrLen                = 0x18;  // int32_t char count
+inline constexpr size_t kPwStrInlineBuf          = 0x20;  // wchar_t[8]
 
 // SDockSlot (element of PWDock slots vector, sizeof == 0xB8)
 inline constexpr size_t kSlotSize                = 0xB8;
@@ -1799,11 +1817,11 @@ inline std::string sanitize_ini_token(const std::string& raw) {
     for (char c : raw) {
         const unsigned char u = static_cast<unsigned char>(c);
         if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
-            (u >= '0' && u <= '9') || u == '_' || u == '-' || u == '.') {
+            (u >= '0' && u <= '9') || u == '_' || u == '-' || u == '.' || u == '+') {
             out.push_back(c);
         }
     }
-    if (out.size() > 64) out.resize(64);
+    if (out.size() > 256) out.resize(256);
     return out;
 }
 
@@ -1826,7 +1844,7 @@ inline std::string serialize_splits_ini(const std::vector<PersistedSplitEntry>& 
     std::ostringstream oss;
     oss << "; CSP-Turbo Panel Splits\n";
     oss << "[vertical_panel_splits]\n";
-    oss << "version=2\n";
+    oss << "version=3\n";
 
     size_t valid_count = 0;
     for (const auto& e : entries) {
@@ -2758,6 +2776,10 @@ struct VerticalPanelDockStats {
     uint64_t divider_drags_started   = 0;
     uint64_t divider_drags_completed = 0;
     uint64_t divider_drags_canceled  = 0;
+    uint64_t blobs_sanitized_load    = 0;
+    uint64_t blobs_sanitized_save    = 0;
+    uint64_t splits_restored         = 0;
+    uint64_t splits_flattened_off    = 0;
 };
 
 // ============================================================================
@@ -2880,6 +2902,10 @@ public:
         s.divider_drags_started   = st_divider_drags_started_.load(std::memory_order_relaxed);
         s.divider_drags_completed = st_divider_drags_completed_.load(std::memory_order_relaxed);
         s.divider_drags_canceled  = st_divider_drags_canceled_.load(std::memory_order_relaxed);
+        s.blobs_sanitized_load    = st_blobs_sanitized_load_.load(std::memory_order_relaxed);
+        s.blobs_sanitized_save    = st_blobs_sanitized_save_.load(std::memory_order_relaxed);
+        s.splits_restored         = st_splits_restored_.load(std::memory_order_relaxed);
+        s.splits_flattened_off    = st_splits_flattened_off_.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mu_);
             s.active_split_rows = static_cast<uint64_t>(registry_.size());
@@ -2888,10 +2914,24 @@ public:
     }
 
     void on_settings_changed(bool enabled) noexcept {
-        enabled_latch_.store(enabled, std::memory_order_release);
+        const bool prev_enabled = enabled_latch_.exchange(enabled, std::memory_order_acq_rel);
         if (!enabled) {
             clear_pending();
             abort_active_drag_and_hover(true /* revert in-progress drag widths */);
+            if (prev_enabled && initialized_.load(std::memory_order_acquire) && base_) {
+                // Issue #115: Snapshot live splits by stable palettekind* keys and cleanly
+                // flatten live nested PWDocks back into stock parent columns so Stock Mode
+                // and subsequent saves/exits are 100% stock-CSP-valid.
+                std::vector<PersistedSplitEntry> snap = snapshot_live_splits_stable();
+                if (!snap.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        saved_splits_before_disable_ = snap;
+                    }
+                    persist_splits_locked_best_effort();
+                }
+                flatten_all_live_splits_seh();
+            }
             {
                 std::lock_guard<std::mutex> glk(geom_mu_);
                 cached_splits_.clear();
@@ -2899,6 +2939,16 @@ public:
             }
             has_live_splits_.store(false, std::memory_order_release);
         } else {
+            if (!prev_enabled && initialized_.load(std::memory_order_acquire) && base_) {
+                std::vector<PersistedSplitEntry> to_restore;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    to_restore = saved_splits_before_disable_;
+                }
+                if (!to_restore.empty()) {
+                    reconstruct_persisted_splits_seh(to_restore);
+                }
+            }
             geom_dirty_.store(true, std::memory_order_release);
         }
     }
@@ -3549,6 +3599,9 @@ public:
         if (!initialized_.load(std::memory_order_acquire) || !dock_this) {
             return;
         }
+        if (reconstructing_splits_.load(std::memory_order_acquire)) {
+            return;
+        }
 
         auto& st = deferred_state();
         if (dock_this == st.collapsing_dock) {
@@ -3569,15 +3622,143 @@ public:
         reconcile_split_after_removal(dock_this, removed_px);
     }
 
+    // Issue #115: Load-side workspace sanitizer (called inside detour_apply_workspace
+    // BEFORE g_orig_apply_workspace). If the incoming PWData dockplacement blob contains
+    // legacy nested PWDocks, flattens it to 100% stock-CSP-valid PWBooth+dockplaces
+    // lists so stock CSP never resets the workspace, and stashes the extracted split
+    // topology (keyed by stable palettekind* tenants) for restoration right after
+    // ApplyWorkspace completes.
+    bool prepare_workspace_load_blob(
+        const void* pwdata_ptr,
+        std::vector<uint8_t>& out_clean_bytes,
+        uint32_t& out_extracted_splits
+    ) noexcept {
+        out_clean_bytes.clear();
+        out_extracted_splits = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_legacy_restore_splits_.clear();
+        }
+        if (!pwdata_ptr) return false;
+
+        std::vector<uint8_t> raw;
+        if (!read_pwdata_bytes(pwdata_ptr, raw) || raw.empty()) {
+            return false;
+        }
+
+        std::vector<vpanel_codec::ExtractedSplitSpec> extracted;
+        std::string embedded_ini;
+        bool modified = false;
+        if (!vpanel_codec::sanitize_and_extract_dockplacement_blob(
+                raw.data(), raw.size(), out_clean_bytes, extracted, modified, &embedded_ini)) {
+            out_clean_bytes.clear();
+            return false;
+        }
+
+        // Prefer exact per-workspace embedded INI v3 metadata if present; otherwise use
+        // extracted legacy nested-PWDock split specs (converting old .spws files cleanly).
+        std::vector<PersistedSplitEntry> to_restore;
+        if (!embedded_ini.empty()) {
+            to_restore = deserialize_splits_ini(embedded_ini);
+        } else if (!extracted.empty()) {
+            to_restore.reserve(extracted.size());
+            for (const auto& s : extracted) {
+                PersistedSplitEntry pe{};
+                pe.row_key    = s.row_key;
+                pe.pane_keys  = s.pane_keys;
+                pe.ratios     = s.ratios;
+                pe.orient     = (s.orient == vpanel_codec::ExtractedOrient::Vertical)
+                    ? DockOrient::Vertical : DockOrient::Horizontal;
+                pe.parent_key = s.parent_key;
+                pe.host_kind  = (s.host_kind == vpanel_codec::ExtractedHostKind::BottomDock)
+                    ? SplitHostKind::BottomDock
+                    : ((s.host_kind == vpanel_codec::ExtractedHostKind::NestedSplit)
+                        ? SplitHostKind::NestedSplit
+                        : SplitHostKind::SideColumn);
+                to_restore.push_back(std::move(pe));
+            }
+        }
+
+        out_extracted_splits = static_cast<uint32_t>(to_restore.size());
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_legacy_restore_splits_ = std::move(to_restore);
+        }
+        if (!modified || out_clean_bytes.empty()) {
+            out_clean_bytes.clear();
+            return false;
+        }
+        st_blobs_sanitized_load_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Invokes g_orig_apply_workspace with a temporary CSP-allocated PWData containing
+    // `clean_bytes` (zero CRT heap mismatch; uses CSP's own PWData::Ctor/Append/Dtor).
+    using FnApplyWorkspaceRaw = uint64_t(__fastcall*)(void* ur_app, void* pwdata, int32_t a3, void* a4);
+    bool call_apply_workspace_with_sanitized_bytes(
+        FnApplyWorkspaceRaw orig_fn,
+        void* ur_app,
+        const std::vector<uint8_t>& clean_bytes,
+        int32_t a3,
+        void* a4,
+        uint64_t& out_ret
+    ) noexcept {
+        if (!orig_fn || !base_ || clean_bytes.empty() || clean_bytes.size() > 32u * 1024u * 1024u) {
+            return false;
+        }
+        return call_apply_workspace_with_temp_pwdata_seh(
+            orig_fn, ur_app, clean_bytes.data(), static_cast<int32_t>(clean_bytes.size()), a3, a4, out_ret);
+    }
+
+    // Issue #115: Save-side workspace sanitizer (called inside detour_save_dock_placement_blob
+    // right AFTER g_orig_save_dock_placement_blob). Persists live splits with stable
+    // palettekind* keys to csp_turbo_panel_splits.ini (version=3) AND flattens any nested
+    // PWDocks out of the serialized PWData blob so Placement\dock and .spws files on disk
+    // are always 100% stock-CSP-valid.
+    bool on_after_save_dock_placement_blob(void* out_pwdata) noexcept {
+        if (!initialized_.load(std::memory_order_acquire) || !base_ || !out_pwdata) {
+            return false;
+        }
+        std::string embedded_ini;
+        if (enabled_latch_.load(std::memory_order_acquire)) {
+            const auto stable_entries = snapshot_live_splits_stable();
+            if (!stable_entries.empty()) {
+                embedded_ini = serialize_splits_ini(stable_entries);
+            }
+            persist_splits_locked_best_effort();
+        }
+
+        std::vector<uint8_t> raw;
+        if (!read_pwdata_bytes(out_pwdata, raw) || raw.empty()) {
+            return false;
+        }
+
+        std::vector<uint8_t> clean_bytes;
+        bool modified = false;
+        if (!vpanel_codec::sanitize_and_stamp_dockplacement_blob(
+                raw.data(), raw.size(), embedded_ini, clean_bytes, modified) ||
+            !modified || clean_bytes.empty() || clean_bytes.size() > 32u * 1024u * 1024u) {
+            return false;
+        }
+
+        if (replace_pwdata_bytes_seh(out_pwdata, clean_bytes.data(), static_cast<int32_t>(clean_bytes.size()))) {
+            st_blobs_sanitized_save_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
     // Called on UI thread after URApp::ApplyWorkspace to drop stale pointers
-    // from destroyed layouts and automatically heal any orphaned palettes.
+    // from destroyed layouts, restore persisted/legacy splits, and heal orphans.
     void on_workspace_applied() noexcept {
         abort_active_drag_and_hover(false);
+        std::vector<PersistedSplitEntry> ws_splits;
         {
             std::lock_guard<std::mutex> lk(mu_);
             pending_ = {};
             last_parent_dock_id_ = 0;
             registry_.clear();
+            ws_splits.swap(pending_legacy_restore_splits_);
         }
         {
             std::lock_guard<std::mutex> glk(geom_mu_);
@@ -3588,6 +3769,12 @@ public:
         geom_dirty_.store(true, std::memory_order_release);
         if (initialized_.load(std::memory_order_acquire) && base_) {
             needs_startup_heal_.store(false, std::memory_order_release);
+            if (enabled_latch_.load(std::memory_order_acquire) && !ws_splits.empty()) {
+                const uint32_t restored = reconstruct_persisted_splits_seh(ws_splits);
+                if (restored > 0u) {
+                    persist_splits_locked_best_effort();
+                }
+            }
             run_self_heal_pass(nullptr);
         }
     }
@@ -5956,14 +6143,734 @@ private:
         loaded_persisted_.swap(parsed);
     }
 
+    // ========================================================================
+    // Issue #115: PWData SEH Helpers, Stable PaletteKind Mapping, Bottom-Up
+    // Split Reconstructor & Stock-Mode Live Split Flattener
+    // ========================================================================
+    struct LivePaletteBoothItem {
+        void* booth = nullptr;
+        char  kind[96]{};
+    };
+
+    struct LivePaletteBoothMapSnap {
+        LivePaletteBoothItem items[256]{};
+        uint32_t             count = 0;
+    };
+
+    static bool read_pwdata_span_seh(const void* pwdata, const uint8_t*& out_ptr, uint32_t& out_size) noexcept {
+        out_ptr  = nullptr;
+        out_size = 0u;
+        if (!seh::is_plausible_ptr(pwdata)) return false;
+        __try {
+            const auto* b = reinterpret_cast<const uint8_t*>(pwdata);
+            const int32_t sz = *reinterpret_cast<const int32_t*>(b + off::kPwDataSize);
+            if (sz <= 0 || sz > 32 * 1024 * 1024) return false;
+            const uint8_t* heap = *reinterpret_cast<const uint8_t* const*>(b + off::kPwDataHeapBuf);
+            const uint8_t* src  = heap ? heap : (b + off::kPwDataInlineBuf);
+            if (heap && !seh::is_plausible_ptr(heap)) return false;
+            out_ptr  = src;
+            out_size = static_cast<uint32_t>(sz);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_ptr  = nullptr;
+            out_size = 0u;
+            return false;
+        }
+    }
+
+    static bool copy_bytes_seh(uint8_t* dst, const uint8_t* src, size_t len) noexcept {
+        if (!dst || !src || len == 0u) return false;
+        __try {
+            std::memcpy(dst, src, len);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_pwdata_bytes(const void* pwdata, std::vector<uint8_t>& out) noexcept {
+        out.clear();
+        const uint8_t* ptr = nullptr;
+        uint32_t       sz  = 0u;
+        if (!read_pwdata_span_seh(pwdata, ptr, sz) || !ptr || sz == 0u) {
+            return false;
+        }
+        out.resize(sz);
+        if (!copy_bytes_seh(out.data(), ptr, sz)) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+
+    bool call_apply_workspace_with_temp_pwdata_seh(
+        FnApplyWorkspaceRaw orig_fn,
+        void* ur_app,
+        const uint8_t* data,
+        int32_t len,
+        int32_t a3,
+        void* a4,
+        uint64_t& out_ret
+    ) noexcept {
+        using FnPwDataCtor   = void(__fastcall*)(void*);
+        using FnPwDataDtor   = void(__fastcall*)(void*);
+        using FnPwDataAppend = void(__fastcall*)(void*, const void*, int32_t);
+
+        alignas(16) uint8_t tmp_pwdata[0x40]{};
+        bool constructed = false;
+        __try {
+            fn_at<FnPwDataCtor>(rva::kHelperPwDataCtor)(tmp_pwdata);
+            constructed = true;
+            fn_at<FnPwDataAppend>(rva::kHelperPwDataAppend)(tmp_pwdata, data, len);
+            out_ret = orig_fn(ur_app, tmp_pwdata, a3, a4);
+            fn_at<FnPwDataDtor>(rva::kHelperPwDataDtor)(tmp_pwdata);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (constructed) {
+                __try {
+                    fn_at<FnPwDataDtor>(rva::kHelperPwDataDtor)(tmp_pwdata);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            }
+            st_seh_guards_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    bool replace_pwdata_bytes_seh(void* pwdata, const uint8_t* data, int32_t len) noexcept {
+        if (!pwdata || !data || len <= 0 || !base_) return false;
+        using FnPwDataClear  = void(__fastcall*)(void*);
+        using FnPwDataAppend = void(__fastcall*)(void*, const void*, int32_t);
+        __try {
+            fn_at<FnPwDataClear>(rva::kHelperPwDataClear)(pwdata);
+            fn_at<FnPwDataAppend>(rva::kHelperPwDataAppend)(pwdata, data, len);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            st_seh_guards_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    static bool read_pwstr_ascii_lower_seh(const uint8_t* pwstr, char* dst, size_t cap) noexcept {
+        if (!dst || cap < 2u || !seh::is_plausible_ptr(pwstr)) return false;
+        dst[0] = '\0';
+        __try {
+            const int32_t len = *reinterpret_cast<const int32_t*>(pwstr + off::kPwStrLen);
+            if (len <= 0 || len > 128) return false;
+            const wchar_t* heap = *reinterpret_cast<const wchar_t* const*>(pwstr + off::kPwStrHeapBuf);
+            const wchar_t* src  = heap ? heap : reinterpret_cast<const wchar_t*>(pwstr + off::kPwStrInlineBuf);
+            if (heap && !seh::is_plausible_ptr(heap)) return false;
+            size_t out_n = 0u;
+            const size_t lim = std::min<size_t>(static_cast<size_t>(len), cap - 1u);
+            for (size_t i = 0; i < lim; ++i) {
+                const wchar_t wc = src[i];
+                if (wc >= L'A' && wc <= L'Z') {
+                    dst[out_n++] = static_cast<char>(wc - L'A' + 'a');
+                } else if ((wc >= L'a' && wc <= L'z') || (wc >= L'0' && wc <= L'9') ||
+                           wc == L'_' || wc == L'-' || wc == L'.') {
+                    dst[out_n++] = static_cast<char>(wc);
+                }
+            }
+            dst[out_n] = '\0';
+            return out_n > 0u;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            dst[0] = '\0';
+            return false;
+        }
+    }
+
+    bool collect_live_palette_booths_seh(LivePaletteBoothMapSnap& out_snap) const noexcept {
+        out_snap = {};
+        if (!base_ || !vtable_pwbooth_) return false;
+        __try {
+            const void* app_ctx = *reinterpret_cast<void* const*>(base_ + rva::kGlobalAppContextPtr);
+            if (!seh::is_plausible_ptr(app_ctx)) return false;
+            const void* ur_app = *reinterpret_cast<void* const*>(app_ctx);
+            if (!seh::is_plausible_ptr(ur_app)) return false;
+
+            const auto* dock_mgr = reinterpret_cast<const uint8_t*>(ur_app) + off::kUrAppDockMgr;
+            const uint64_t count = *reinterpret_cast<const uint64_t*>(dock_mgr + off::kDockMgrCount);
+            const uint64_t bidx  = *reinterpret_cast<const uint64_t*>(dock_mgr + off::kDockMgrPrimeIdx);
+            const void* const* buckets = *reinterpret_cast<void* const* const*>(dock_mgr + off::kDockMgrBuckets);
+            if (count == 0 || count > 512 || bidx >= 29 || !seh::is_plausible_ptr(buckets)) {
+                return false;
+            }
+            const uint32_t bcount = *reinterpret_cast<const uint32_t*>(
+                base_ + rva::kTableDockMgrPrimes + bidx * 8u);
+            if (bcount == 0 || bcount > 4096) return false;
+
+            uint32_t visited = 0;
+            for (uint32_t bi = 0; bi < bcount && visited < 512 && out_snap.count < 256u; ++bi) {
+                const void* node = buckets[bi];
+                uint32_t chain = 0;
+                while (node && chain < 64 && visited < 512 && out_snap.count < 256u) {
+                    if (!seh::is_plausible_ptr(node)) break;
+                    ++chain;
+                    ++visited;
+                    const auto* nb = reinterpret_cast<const uint8_t*>(node);
+                    const void* next_node = *reinterpret_cast<void* const*>(nb + off::kDockMgrNodeNext);
+                    const BoostSp view_sp = *reinterpret_cast<const BoostSp*>(nb + off::kDockMgrNodeEntry);
+
+                    int32_t view_uses = 0;
+                    if (view_sp.px && seh::is_plausible_ptr(view_sp.px) &&
+                        seh::read_sp_uses_seh(view_sp.ctrl, view_uses) && view_uses > 0) {
+                        char kbuf[96]{};
+                        if (read_pwstr_ascii_lower_seh(nb + off::kDockMgrNodeKey, kbuf, sizeof(kbuf))) {
+                            // Walk up parent chain to find the enclosing PWBooth (usually 1-3 hops).
+                            void* cur = view_sp.px;
+                            void* found_booth = nullptr;
+                            for (int hop = 0; hop < 8 && cur; ++hop) {
+                                if (seh::validate_pwbooth_seh(cur, vtable_pwbooth_)) {
+                                    found_booth = cur;
+                                    break;
+                                }
+                                BoostSp up{};
+                                int32_t up_uses = 0;
+                                if (!seh::read_pwview_parent_weak_seh(cur, up) || !up.px ||
+                                    !seh::read_sp_uses_seh(up.ctrl, up_uses) || up_uses <= 0 || up.px == cur) {
+                                    break;
+                                }
+                                cur = up.px;
+                            }
+                            if (found_booth) {
+                                auto& dst = out_snap.items[out_snap.count++];
+                                dst.booth = found_booth;
+                                std::memcpy(dst.kind, kbuf, sizeof(kbuf));
+                            }
+                        }
+                    }
+                    node = next_node;
+                }
+            }
+            return out_snap.count > 0u;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    std::vector<PersistedSplitEntry> snapshot_live_splits_stable() const noexcept {
+        std::vector<SplitGroup> groups;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            groups = registry_.groups();
+        }
+        if (groups.empty()) return {};
+
+        std::unordered_map<uint64_t, std::vector<std::string>> booth_kinds;
+        if (base_) {
+            LivePaletteBoothMapSnap snap{};
+            if (collect_live_palette_booths_seh(snap)) {
+                for (uint32_t i = 0; i < snap.count; ++i) {
+                    booth_kinds[reinterpret_cast<uint64_t>(snap.items[i].booth)].emplace_back(snap.items[i].kind);
+                }
+            }
+        }
+
+        std::vector<std::string> row_keys(groups.size());
+        for (size_t i = 0; i < groups.size(); ++i) {
+            row_keys[i] = groups[i].row_key.empty()
+                ? ("split_" + std::to_string(i))
+                : sanitize_ini_token(groups[i].row_key);
+        }
+        auto find_row_key = [&](uint64_t dock_id) -> std::string {
+            for (size_t i = 0; i < groups.size(); ++i) {
+                if (groups[i].split_dock_id == dock_id) return row_keys[i];
+            }
+            return {};
+        };
+
+        std::vector<PersistedSplitEntry> out;
+        out.reserve(groups.size());
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto& g = groups[i];
+            if (g.panes.size() < 2u) continue;
+            PersistedSplitEntry e{};
+            e.row_key    = row_keys[i];
+            e.orient     = g.orient;
+            e.host_kind  = g.host_kind;
+            e.parent_key = find_row_key(g.parent_dock_id);
+            bool all_stable = true;
+            for (const auto& p : g.panes) {
+                const std::string sub_k = find_row_key(p.pane_id);
+                if (!sub_k.empty()) {
+                    e.pane_keys.push_back("splitref_" + sub_k);
+                } else {
+                    auto it = booth_kinds.find(p.pane_id);
+                    std::string stable = (it != booth_kinds.end())
+                        ? vpanel_codec::make_stable_booth_key(it->second)
+                        : std::string{};
+                    if (stable.empty()) {
+                        all_stable = false;
+                        break;
+                    }
+                    e.pane_keys.push_back(std::move(stable));
+                }
+                e.ratios.push_back(p.ratio);
+            }
+            if (all_stable && e.pane_keys.size() >= 2u) {
+                out.push_back(std::move(e));
+            }
+        }
+        return out;
+    }
+
+    bool unwrap_split_dock_into_parent_seh(void* split_dock) noexcept {
+        BoostSp  dock_self_sp{};
+        BoostSp  parent_dock_sp{};
+        BoostSp  children[kMaxSplitPanesPerRow]{};
+        uint32_t child_n            = 0;
+        uint32_t orig_flags         = 0;
+        bool     keep_alive_set     = false;
+        bool     collapsing_swapped = false;
+        void*    prev_collapsing    = nullptr;
+
+        __try {
+            using FnGetShared    = BoostSp*(__fastcall*)(void*, BoostSp*);
+            using FnDockSetFlags = void(__fastcall*)(void*, uint32_t);
+            using FnDockInsert   = void(__fastcall*)(BoostSp*, BoostSp*, BoostSp*);
+            using FnRemoveParent = void(__fastcall*)(void*);
+
+            DockOrient so = DockOrient::Vertical;
+            uint32_t   ss = 0;
+            if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, so, orig_flags, ss) ||
+                (orig_flags & dock_flags::kMainShellMask) != 0u ||
+                !seh::is_nested_split_dock_seh(split_dock, vtable_pwdock_, vtable_dock_container_)) {
+                return false;
+            }
+            if (ss == 0u || ss > kMaxSplitPanesPerRow) return false;
+
+            BoostSp parent_weak{};
+            if (!seh::read_pwview_parent_weak_seh(split_dock, parent_weak) ||
+                !seh::lock_weak_ptr_seh(parent_weak, parent_dock_sp)) {
+                return false;
+            }
+            if (!seh::validate_pwdock_seh(parent_dock_sp.px, vtable_pwdock_)) {
+                release_sp_seh(parent_dock_sp);
+                return false;
+            }
+
+            fn_at<FnGetShared>(rva::kHelperViewGetSharedSelf)(split_dock, &dock_self_sp);
+            if (!dock_self_sp.px) {
+                release_sp_seh(parent_dock_sp);
+                return false;
+            }
+
+            for (uint32_t i = 0; i < ss && child_n < kMaxSplitPanesPerRow; ++i) {
+                BoostSp cb{};
+                if (seh::read_pwdock_slot_sp_seh(split_dock, vtable_pwdock_, i, cb) &&
+                    seh::add_ref_strong_seh(cb, children[child_n])) {
+                    ++child_n;
+                }
+            }
+            if (child_n != ss || child_n == 0u) {
+                for (uint32_t i = 0; i < child_n; ++i) release_sp_seh(children[i]);
+                release_sp_seh(dock_self_sp);
+                release_sp_seh(parent_dock_sp);
+                return false;
+            }
+
+            auto fn_set_flags = fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags);
+            auto fn_insert    = fn_at<FnDockInsert>(rva::kHelperDockInsertBefore);
+            auto fn_rem_par   = fn_at<FnRemoveParent>(rva::kHelperViewRemoveParent);
+
+            prev_collapsing = deferred_state().collapsing_dock;
+            deferred_state().collapsing_dock = split_dock;
+            collapsing_swapped = true;
+
+            fn_set_flags(split_dock, orig_flags | dock_flags::kKeepAliveWhenEmpty);
+            keep_alive_set = true;
+
+            for (uint32_t i = 0; i < child_n; ++i) {
+                BoostSp a{}, b{}, c{};
+                if (seh::add_ref_strong_seh(parent_dock_sp, a) &&
+                    seh::add_ref_strong_seh(dock_self_sp, b) &&
+                    seh::add_ref_strong_seh(children[i], c)) {
+                    fn_insert(&a, &b, &c);
+                } else {
+                    release_sp_seh(a);
+                    release_sp_seh(b);
+                    release_sp_seh(c);
+                }
+            }
+
+            fn_set_flags(split_dock, orig_flags & ~dock_flags::kKeepAliveWhenEmpty);
+            keep_alive_set = false;
+            fn_rem_par(split_dock);
+
+            deferred_state().collapsing_dock = prev_collapsing;
+            collapsing_swapped = false;
+
+            relayout_ancestor_docks_seh(parent_dock_sp.px);
+
+            for (uint32_t i = 0; i < child_n; ++i) release_sp_seh(children[i]);
+            release_sp_seh(dock_self_sp);
+            release_sp_seh(parent_dock_sp);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (collapsing_swapped) {
+                deferred_state().collapsing_dock = prev_collapsing;
+            }
+            if (keep_alive_set && dock_self_sp.px) {
+                __try {
+                    using FnDockSetFlags = void(__fastcall*)(void*, uint32_t);
+                    fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags)(dock_self_sp.px, orig_flags);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                }
+            }
+            for (uint32_t i = 0; i < child_n; ++i) release_sp_seh(children[i]);
+            release_sp_seh(dock_self_sp);
+            release_sp_seh(parent_dock_sp);
+            st_seh_guards_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    uint32_t flatten_all_live_splits_seh() noexcept {
+        if (!initialized_.load(std::memory_order_acquire) || !base_) return 0u;
+        reconstructing_splits_.store(true, std::memory_order_release);
+        ScopedDeferredReconcile defer_guard(this);
+
+        uint32_t total_unwrapped = 0u;
+        for (uint32_t pass = 0; pass < 32u; ++pass) {
+            SelfHealSnapshot snap{};
+            if (!collect_palette_health_seh(nullptr, 0ULL, snap) || snap.split_dock_count == 0u) {
+                break;
+            }
+            // Pick a deepest split (highest nesting_depth) so children unwrap cleanly before parents.
+            void*    best_sd    = nullptr;
+            uint32_t best_depth = 0u;
+            for (uint32_t i = 0; i < snap.split_dock_count; ++i) {
+                const auto nc = seh::classify_nested_split_dock_seh(
+                    snap.split_docks[i], vtable_pwdock_, vtable_dock_container_);
+                if (nc.is_managed_split && nc.nesting_depth >= best_depth) {
+                    best_depth = nc.nesting_depth;
+                    best_sd    = snap.split_docks[i];
+                }
+            }
+            if (!best_sd || !unwrap_split_dock_into_parent_seh(best_sd)) {
+                break;
+            }
+            ++total_unwrapped;
+            st_splits_flattened_off_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            registry_.clear();
+        }
+        reconstructing_splits_.store(false, std::memory_order_release);
+        return total_unwrapped;
+    }
+
+    bool create_split_from_live_children_seh(
+        void* parent_dock_px,
+        const BoostSp* children,
+        const float* ratios,
+        uint32_t child_count,
+        DockOrient orient,
+        int32_t min_pane_ext,
+        BoostSp& out_split_sp
+    ) noexcept {
+        out_split_sp = {};
+        if (!parent_dock_px || !children || !ratios || child_count < 2u || child_count > kMaxSplitPanesPerRow) {
+            return false;
+        }
+        BoostSp parent_sp{};
+        BoostSp split_sp{};
+        __try {
+            using FnGetShared     = BoostSp*(__fastcall*)(void*, BoostSp*);
+            using FnDockCreate    = BoostSp*(__fastcall*)(BoostSp*);
+            using FnDockSetOrient = void(__fastcall*)(void*, int32_t);
+            using FnDockSetFlags  = void(__fastcall*)(void*, uint32_t);
+            using FnDockSet28C    = void(__fastcall*)(void*, int32_t);
+            using FnSetAutoResize = void(__fastcall*)(void*, int32_t);
+            using FnSetDpi        = void(__fastcall*)(void*, const void*);
+            using FnDockInsert    = void(__fastcall*)(BoostSp*, BoostSp*, BoostSp*);
+            using FnDockAppend    = void(__fastcall*)(BoostSp*, BoostSp*);
+            using FnDockVoid      = void(__fastcall*)(void*);
+            using FnSetRect       = void(__fastcall*)(void*, const RectI*);
+            using FnSetBool       = void(__fastcall*)(void*, int32_t);
+
+            if (!seh::validate_pwdock_seh(parent_dock_px, vtable_pwdock_)) return false;
+            fn_at<FnGetShared>(rva::kHelperViewGetSharedSelf)(parent_dock_px, &parent_sp);
+            if (!parent_sp.px) return false;
+
+            fn_at<FnDockCreate>(rva::kHelperDockCreate)(&split_sp);
+            if (!split_sp.px) {
+                release_sp_seh(parent_sp);
+                return false;
+            }
+
+            void** svtbl = *reinterpret_cast<void***>(split_sp.px);
+            auto fn_set_rect    = reinterpret_cast<FnSetRect>(svtbl[off::kViewVslotSetRect / sizeof(void*)]);
+            auto fn_set_visible = reinterpret_cast<FnSetBool>(svtbl[off::kViewVslotSetVisible / sizeof(void*)]);
+            auto fn_set_enabled = reinterpret_cast<FnSetBool>(svtbl[off::kViewVslotSetEnabled / sizeof(void*)]);
+
+            fn_at<FnDockSetOrient>(rva::kHelperDockSetOrientation)(split_sp.px, static_cast<int32_t>(orient));
+            fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags)(split_sp.px, dock_flags::kNestedSplit);
+            fn_at<FnDockSet28C>(rva::kHelperDockSet28C)(split_sp.px, 1);
+            fn_at<FnSetAutoResize>(rva::kHelperViewSetAutoResize)(split_sp.px, 0x0F);
+
+            SDpiInfo parent_dpi{};
+            init_and_read_dpi_seh(parent_sp.px, parent_dpi);
+            fn_at<FnSetDpi>(rva::kHelperViewSetDpiInfo)(split_sp.px, &parent_dpi);
+
+            RectI par_rc{};
+            seh::read_pwview_rect_seh(parent_sp.px, par_rc);
+            RectI first_rc{};
+            seh::read_pwview_rect_seh(children[0].px, first_rc);
+
+            const int32_t row_w = !par_rc.empty() ? std::max<int32_t>(128, par_rc.width())
+                : (!first_rc.empty() ? std::max<int32_t>(128, first_rc.width()) : 240);
+            const int32_t row_h = !first_rc.empty() ? std::max<int32_t>(64, first_rc.height())
+                : (!par_rc.empty() ? std::max<int32_t>(120, par_rc.height() / 2) : 240);
+            const RectI split_rc{ 0, 0, row_w, row_h };
+
+            fn_set_enabled(split_sp.px, 1);
+            fn_set_visible(split_sp.px, 1);
+            fn_set_rect(split_sp.px, &split_rc);
+
+            // Insert split_sp before children[0] in parent_sp BEFORE moving children out,
+            // so parent_sp NEVER drops to 0 slots.
+            {
+                BoostSp a{}, b{}, c{};
+                seh::add_ref_strong_seh(parent_sp, a);
+                seh::add_ref_strong_seh(children[0], b);
+                seh::add_ref_strong_seh(split_sp, c);
+                fn_at<FnDockInsert>(rva::kHelperDockInsertBefore)(&a, &b, &c);
+            }
+
+            const int32_t div_total = static_cast<int32_t>(child_count - 1u) * 4;
+            const int32_t avail_axis = std::max<int32_t>(
+                static_cast<int32_t>(child_count) * 32,
+                ((orient == DockOrient::Vertical) ? row_h : row_w) - div_total);
+
+            for (uint32_t i = 0; i < child_count; ++i) {
+                const float r = (ratios[i] > 0.0f && std::isfinite(ratios[i]))
+                    ? ratios[i]
+                    : (1.0f / static_cast<float>(child_count));
+                const int32_t ext = std::max<int32_t>(32, static_cast<int32_t>(std::lround(r * static_cast<float>(avail_axis))));
+                const RectI crc = (orient == DockOrient::Vertical)
+                    ? RectI{ 0, 0, row_w, ext }
+                    : RectI{ 0, 0, ext, row_h };
+                void** cvt = *reinterpret_cast<void***>(children[i].px);
+                reinterpret_cast<FnSetBool>(cvt[off::kViewVslotSetEnabled / sizeof(void*)])(children[i].px, 1);
+                reinterpret_cast<FnSetBool>(cvt[off::kViewVslotSetVisible / sizeof(void*)])(children[i].px, 1);
+                reinterpret_cast<FnSetRect>(cvt[off::kViewVslotSetRect / sizeof(void*)])(children[i].px, &crc);
+
+                BoostSp a{}, b{};
+                seh::add_ref_strong_seh(split_sp, a);
+                seh::add_ref_strong_seh(children[i], b);
+                fn_at<FnDockAppend>(rva::kHelperDockAppend)(&a, &b);
+            }
+
+            fn_at<FnDockVoid>(rva::kHelperDockSyncSizes)(split_sp.px);
+            const int32_t axis_ext = (orient == DockOrient::Vertical) ? row_h : row_w;
+            const int32_t eff_min = compute_effective_drag_min_extent(axis_ext, min_pane_ext, orient);
+            relax_split_dock_min_sizes_seh(split_sp.px, eff_min);
+            relayout_ancestor_docks_seh(split_sp.px);
+
+            out_split_sp = split_sp;
+            split_sp = {};
+            release_sp_seh(parent_sp);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            release_sp_seh(split_sp);
+            release_sp_seh(parent_sp);
+            st_seh_guards_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+    uint32_t reconstruct_persisted_splits_seh(const std::vector<PersistedSplitEntry>& entries) noexcept {
+        if (!initialized_.load(std::memory_order_acquire) || !base_ || entries.empty()) {
+            return 0u;
+        }
+
+        // Filter strictly to stable entries (pk_* and splitref_*); ignore stale v2 pointer IDs.
+        std::vector<const PersistedSplitEntry*> stable;
+        stable.reserve(entries.size());
+        for (const auto& e : entries) {
+            if (e.row_key.empty() || e.pane_keys.size() < 2u || e.pane_keys.size() != e.ratios.size()) continue;
+            bool ok = true;
+            for (const auto& pk : e.pane_keys) {
+                if (!vpanel_codec::is_stable_pane_key(pk)) { ok = false; break; }
+            }
+            if (ok) stable.push_back(&e);
+        }
+        if (stable.empty()) return 0u;
+
+        // Build live palettekind -> PWBooth* map from CSP's DockWindowManager.
+        LivePaletteBoothMapSnap snap{};
+        if (!collect_live_palette_booths_seh(snap)) return 0u;
+        std::unordered_map<std::string, void*> kind_to_booth;
+        for (uint32_t i = 0; i < snap.count; ++i) {
+            kind_to_booth[snap.items[i].kind] = snap.items[i].booth;
+        }
+
+        // Topological bottom-up order: create child splitrefs before their parent split.
+        std::unordered_map<std::string, size_t> by_key;
+        for (size_t i = 0; i < stable.size(); ++i) {
+            by_key[stable[i]->row_key] = i;
+        }
+        std::vector<size_t> order;
+        std::vector<uint8_t> state(stable.size(), 0u); // 0=unvisited, 1=visiting, 2=done
+        auto dfs = [&](auto&& self, size_t idx, uint32_t depth) -> void {
+            if (idx >= stable.size() || state[idx] != 0u || depth > kMaxNestingDepth + 2u) return;
+            state[idx] = 1u;
+            for (const auto& pk : stable[idx]->pane_keys) {
+                if (pk.rfind("splitref_", 0) == 0) {
+                    auto it = by_key.find(pk.substr(9));
+                    if (it != by_key.end()) self(self, it->second, depth + 1u);
+                }
+            }
+            state[idx] = 2u;
+            order.push_back(idx);
+        };
+        for (size_t i = 0; i < stable.size(); ++i) {
+            if (state[i] == 0u) dfs(dfs, i, 0u);
+        }
+
+        reconstructing_splits_.store(true, std::memory_order_release);
+        ScopedDeferredReconcile defer_guard(this);
+
+        std::unordered_map<std::string, BoostSp> built_nodes;
+        uint32_t restored_count = 0u;
+
+        for (size_t oi : order) {
+            const PersistedSplitEntry& e = *stable[oi];
+            BoostSp  child_sps[kMaxSplitPanesPerRow]{};
+            float    child_ratios[kMaxSplitPanesPerRow]{};
+            uint32_t child_n = 0u;
+            void*    common_parent = nullptr;
+            bool     parent_ok = true;
+
+            for (size_t pi = 0; pi < e.pane_keys.size() && child_n < kMaxSplitPanesPerRow; ++pi) {
+                const std::string& pk = e.pane_keys[pi];
+                BoostSp cand{};
+                if (pk.rfind("splitref_", 0) == 0) {
+                    auto it = built_nodes.find(pk.substr(9));
+                    if (it == built_nodes.end() || !it->second.px) continue;
+                    if (!seh::add_ref_strong_seh(it->second, cand)) continue;
+                } else {
+                    const auto kinds = vpanel_codec::split_stable_booth_key_kinds(pk);
+                    void* found_booth = nullptr;
+                    for (const auto& k : kinds) {
+                        auto it = kind_to_booth.find(k);
+                        if (it != kind_to_booth.end() && it->second) {
+                            found_booth = it->second;
+                            break;
+                        }
+                    }
+                    if (!found_booth) continue;
+                    // Reject floating / command-bar booths; accept docked side & bottom booths.
+                    uint32_t bflags = 0u;
+                    if (!seh::read_booth_flags_seh(found_booth, vtable_pwbooth_, bflags)) continue;
+                    if ((bflags & 0x00C0u) != 0u || (bflags & 0x0140u) == 0x0140u) continue;
+                    if (!get_shared_self_seh(found_booth, cand)) continue;
+                }
+
+                // Deduplicate identical live pointers (e.g. if two tabs merged into one booth).
+                bool dup = false;
+                for (uint32_t k = 0; k < child_n; ++k) {
+                    if (child_sps[k].px == cand.px) { dup = true; break; }
+                }
+                if (dup) {
+                    release_sp_seh(cand);
+                    continue;
+                }
+
+                // Every child in a split must share the same live parent PWDock.
+                BoostSp p_weak{};
+                int32_t p_uses = 0;
+                if (!seh::read_pwview_parent_weak_seh(cand.px, p_weak) || !p_weak.px ||
+                    !seh::read_sp_uses_seh(p_weak.ctrl, p_uses) || p_uses <= 0 ||
+                    !seh::validate_pwdock_seh(p_weak.px, vtable_pwdock_)) {
+                    release_sp_seh(cand);
+                    continue;
+                }
+                if (!common_parent) {
+                    common_parent = p_weak.px;
+                } else if (common_parent != p_weak.px) {
+                    release_sp_seh(cand);
+                    parent_ok = false;
+                    break;
+                }
+
+                child_sps[child_n]    = cand;
+                child_ratios[child_n] = e.ratios[pi];
+                ++child_n;
+            }
+
+            if (parent_ok && common_parent && child_n >= 2u) {
+                const int32_t min_ext = (e.orient == DockOrient::Vertical)
+                    ? static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed))
+                    : static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+                BoostSp created_sp{};
+                if (create_split_from_live_children_seh(
+                        common_parent, child_sps, child_ratios, child_n, e.orient, min_ext, created_sp) &&
+                    created_sp.px) {
+                    const uint64_t sid = reinterpret_cast<uint64_t>(created_sp.px);
+                    const uint64_t pid = reinterpret_cast<uint64_t>(common_parent);
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        if (registry_.create_split(
+                                sid, pid,
+                                reinterpret_cast<uint64_t>(child_sps[0].px),
+                                reinterpret_cast<uint64_t>(child_sps[1].px),
+                                min_ext, e.row_key, e.orient, e.host_kind)) {
+                            for (uint32_t ci = 2u; ci < child_n; ++ci) {
+                                registry_.insert_pane_into_split(
+                                    sid,
+                                    reinterpret_cast<uint64_t>(child_sps[ci - 1u].px),
+                                    reinterpret_cast<uint64_t>(child_sps[ci].px),
+                                    SplitSide::Right, min_ext);
+                            }
+                            if (auto* g = registry_.find_mut(sid)) {
+                                if (g->panes.size() == child_n) {
+                                    for (uint32_t ci = 0; ci < child_n; ++ci) {
+                                        g->panes[ci].ratio = child_ratios[ci];
+                                    }
+                                    normalize_pane_ratios(g->panes);
+                                }
+                            }
+                        }
+                    }
+                    built_nodes[e.row_key] = created_sp;
+                    ++restored_count;
+                    st_splits_restored_.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+
+            for (uint32_t k = 0; k < child_n; ++k) {
+                release_sp_seh(child_sps[k]);
+            }
+        }
+
+        for (auto& kv : built_nodes) {
+            release_sp_seh(kv.second);
+        }
+        reconstructing_splits_.store(false, std::memory_order_release);
+        if (restored_count > 0u) {
+            geom_dirty_.store(true, std::memory_order_release);
+            refresh_live_split_geometries_ui_thread(true);
+        }
+        return restored_count;
+    }
+
     void persist_splits_locked_best_effort() noexcept {
         std::wstring path;
         std::vector<PersistedSplitEntry> entries;
+        if (base_) {
+            entries = snapshot_live_splits_stable();
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (ini_path_.empty()) return;
-            path    = ini_path_;
-            entries = export_registry_to_persisted(registry_);
+            path = ini_path_;
+            if (!base_) {
+                entries = export_registry_to_persisted(registry_);
+            }
             loaded_persisted_ = entries;
         }
 
@@ -6005,6 +6912,9 @@ private:
     SplitRegistry                    registry_;
     std::wstring                     ini_path_;
     std::vector<PersistedSplitEntry> loaded_persisted_;
+    std::vector<PersistedSplitEntry> pending_legacy_restore_splits_;
+    std::vector<PersistedSplitEntry> saved_splits_before_disable_;
+    std::atomic<bool>                reconstructing_splits_{false};
 
     mutable std::mutex             geom_mu_;
     std::vector<LiveSplitGeometry> cached_splits_;
@@ -6057,6 +6967,10 @@ private:
     std::atomic<uint64_t> st_divider_drags_started_{0};
     std::atomic<uint64_t> st_divider_drags_completed_{0};
     std::atomic<uint64_t> st_divider_drags_canceled_{0};
+    std::atomic<uint64_t> st_blobs_sanitized_load_{0};
+    std::atomic<uint64_t> st_blobs_sanitized_save_{0};
+    std::atomic<uint64_t> st_splits_restored_{0};
+    std::atomic<uint64_t> st_splits_flattened_off_{0};
 };
 
 } // namespace vpanel

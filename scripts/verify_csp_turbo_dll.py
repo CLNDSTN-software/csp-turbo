@@ -225,6 +225,7 @@ def main() -> None:
 
     hooks = [
         ("URApp::ApplyWorkspace", 0x033D440, "kPrologueApplyWorkspace"),
+        ("URApp::SaveDockPlacementBlob", 0x03DFC30, "kPrologueSaveDockPlacementBlob"),
         ("PWDoCommandStack::~PWDoCommandStack", 0x0596F80, "kPrologueStackDtor"),
         ("URAutoRecoverySaver::OnTimer", 0x0620F40, "kPrologueAutoRecOnTimer"),
         ("PropBag::GetInt32", 0x0623700, "kProloguePropBagGetInt32"),
