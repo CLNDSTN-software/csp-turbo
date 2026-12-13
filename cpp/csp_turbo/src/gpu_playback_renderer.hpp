@@ -58,6 +58,82 @@ inline uint64_t compute_e82_auto_vram_budget(
     return base;
 }
 
+// Pure testable UI-occlusion & PlaybackLease safety guards (Engine 82):
+// 1. Detects when CSP itself clipped a CanvasViewRenderer::Paint call strictly narrower
+//    than intersect(wrc, dirty_cli_rect) (e.g. a docked/split panel, Light Table overlay,
+//    or internal popup overlapping the canvas in main_hwnd's GDI surface), or when dc_clip
+//    is completely empty (hidden/occluded canvas tab).
+inline bool is_e82_canvas_occluded_by_ui(
+    const int32_t wrc[4],
+    const int32_t dirty_cli_rect[4],
+    const int32_t dc_clip[4]
+) noexcept {
+    if (!wrc || !dirty_cli_rect || !dc_clip) return true;
+    if (wrc[2] <= wrc[0] || wrc[3] <= wrc[1]) return true;
+    if (dc_clip[2] <= dc_clip[0] || dc_clip[3] <= dc_clip[1]) return true;
+    const int32_t ex0 = (dirty_cli_rect[0] > wrc[0]) ? dirty_cli_rect[0] : wrc[0];
+    const int32_t ey0 = (dirty_cli_rect[1] > wrc[1]) ? dirty_cli_rect[1] : wrc[1];
+    const int32_t ex1 = (dirty_cli_rect[2] < wrc[2]) ? dirty_cli_rect[2] : wrc[2];
+    const int32_t ey1 = (dirty_cli_rect[3] < wrc[3]) ? dirty_cli_rect[3] : wrc[3];
+    if (ex1 <= ex0 || ey1 <= ey0) return false;
+    return (dc_clip[0] > ex0) || (dc_clip[1] > ey0) || (dc_clip[2] < ex1) || (dc_clip[3] < ey1);
+}
+
+// 2. Validates whether ScreenBlitOffscreenToHDC may mount/present Engine 82's canvas-scoped
+//    DirectComposition PlaybackLease visual onto `blit_hwnd`. Prevents mounting a DComp
+//    visual onto a secondary/floating palette HWND (such as Animation Cels / Light Table),
+//    onto a mismatched backing offscreen, outside client bounds, or from a stale paint!
+inline bool can_present_e82_playback_lease(
+    bool                 live,
+    bool                 vp_active,
+    bool                 is_lease,
+    bool                 is_primary_hwnd,
+    bool                 is_tracked_hwnd,
+    const void*          blit_offscreen,
+    const void*          vp_window_off,
+    const D3D11FlipRect& scope_rc,
+    int32_t              cli_w,
+    int32_t              cli_h,
+    uint64_t             vp_age_ms
+) noexcept {
+    if (!live || !vp_active || !is_lease) return false;
+    if (!is_primary_hwnd || !is_tracked_hwnd) return false;
+    if (!blit_offscreen || !vp_window_off || blit_offscreen != vp_window_off) return false;
+    if (scope_rc.empty() || cli_w <= 0 || cli_h <= 0) return false;
+    if (scope_rc.x0 < 0 || scope_rc.y0 < 0 || scope_rc.x1 > cli_w || scope_rc.y1 > cli_h) return false;
+    if (vp_age_ms > 200ULL) return false;
+    return true;
+}
+
+// 3. Distinguishes real timeline scrubbing / rapid frame-stepping (>= 2 SetFrame changes
+//    within kStepWindowMs) from isolated single SetFrame events (pasting a Light Table layer,
+//    inserting/deleting a cel, undo/redo, or clicking a single frame) so stray edits never
+//    arm a DirectComposition PlaybackLease!
+struct E82ScrubBurstDetector {
+    static constexpr uint64_t kStepWindowMs  = 220ULL;
+    static constexpr uint64_t kSustainTailMs = 350ULL;
+
+    std::atomic<uint64_t> last_set_ms{0ULL};
+    std::atomic<uint64_t> burst_until_ms{0ULL};
+
+    void record_set_frame(uint64_t now_ms) noexcept {
+        const uint64_t prev = last_set_ms.exchange(now_ms, std::memory_order_acq_rel);
+        if (prev != 0ULL && now_ms >= prev && (now_ms - prev) <= kStepWindowMs) {
+            burst_until_ms.store(now_ms + kSustainTailMs, std::memory_order_release);
+        }
+    }
+
+    bool is_burst_active(uint64_t now_ms) const noexcept {
+        const uint64_t until = burst_until_ms.load(std::memory_order_acquire);
+        return (until != 0ULL) && (now_ms <= until);
+    }
+
+    void reset() noexcept {
+        last_set_ms.store(0ULL, std::memory_order_release);
+        burst_until_ms.store(0ULL, std::memory_order_release);
+    }
+};
+
 // ============================================================================
 // Live Telemetry Snapshot for Engine 82
 // ============================================================================
@@ -832,10 +908,15 @@ public:
             void* dc_tgt_off = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(dst_dc) + 0x128);
             out.is_main_view = (widget_w >= 400 && widget_h >= 300) &&
                                (dc_tgt_off != nullptr) &&
-                               (!win_off || dc_tgt_off == win_off);
+                               (win_off != nullptr && dc_tgt_off == win_off);
             if (!out.is_main_view) return true;
 
             if (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0) { out_fail_step = 105u; return false; }
+            if (*reinterpret_cast<const uint8_t*>(r + 0x13D0) != 0 &&
+                *reinterpret_cast<const int32_t*>(r + 0x13CC) != 0) {
+                out_fail_step = 106u;
+                return false;
+            }
             out.hide_draft = *reinterpret_cast<const int32_t*>(r + 0x1324);
 
             if (out.layer_ren) {
@@ -870,18 +951,29 @@ public:
 
             void** vtbl = *reinterpret_cast<void***>(dst_dc);
             int32_t dc_org[2]{ 0, 0 };
+            int32_t dc_clip[4]{ 0, 0, 0, 0 };
             reinterpret_cast<GetDcOriginFn>(vtbl[0x10 / 8])(dst_dc, dc_org);
+            reinterpret_cast<GetDcClipFn>(vtbl[0x20 / 8])(dst_dc, dc_clip);
             const double dpi = reinterpret_cast<GetDpiScaleFn>(vtbl[0x28 / 8])(dst_dc);
             if (std::fabs(dpi - 1.0) > 1e-4) { out_fail_step = 114u; return false; }
+            if (is_e82_canvas_occluded_by_ui(wrc, dirty_cli_rect, dc_clip)) {
+                out_fail_step = 117u;
+                return false;
+            }
 
-            // Use the full canvas widget rect wrc (already verified >= 400x300 above), NOT dc_clip,
+            // Use the full canvas widget rect wrc (already verified >= 400x300 and unoccluded by dc_clip),
             // so partial dirty-rect invalidations (tooltips, timeline clicks) never shrink the
-            // DComp viewport scope or spuriously abort GPU playback!
+            // DComp viewport scope, while overlapping CSP UI panels/popups always fall back cleanly!
             out.vp = GpuViewportFrameParams{};
             out.vp.clip_x0    = wrc[0] + dc_org[0];
             out.vp.clip_y0    = wrc[1] + dc_org[1];
             out.vp.clip_x1    = wrc[2] + dc_org[0];
             out.vp.clip_y1    = wrc[3] + dc_org[1];
+            if (out.vp.clip_x0 < 0 || out.vp.clip_y0 < 0 ||
+                out.vp.clip_x1 <= out.vp.clip_x0 || out.vp.clip_y1 <= out.vp.clip_y0) {
+                out_fail_step = 118u;
+                return false;
+            }
             out.vp.window_off = dc_tgt_off;
 
             int32_t view_rc[4]{};

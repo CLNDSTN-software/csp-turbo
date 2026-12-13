@@ -1060,6 +1060,13 @@ public:
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
         if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || scope_rc.empty()) return false;
         if (!p.active || (!p.all_surround && !p.external_canvas_srv)) return false;
+        RECT cli_rc{};
+        if (!GetClientRect(hwnd, &cli_rc) || cli_rc.right <= 0 || cli_rc.bottom <= 0 ||
+            scope_rc.x0 < 0 || scope_rc.y0 < 0 ||
+            scope_rc.x1 > cli_rc.right || scope_rc.y1 > cli_rc.bottom) {
+            detach(AttachOwner::PlaybackLease, true);
+            return false;
+        }
         // Never hijack an active full-window ViewportFlip attachment (full-window try_present handles it!)
         if (attach_owner_.load(std::memory_order_acquire) == AttachOwner::ViewportFlip) return false;
 
