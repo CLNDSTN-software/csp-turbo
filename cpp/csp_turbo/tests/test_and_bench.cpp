@@ -15059,9 +15059,146 @@ static int run_shift_line_pressure_tests() {
         }
         DeleteFileW(tmp_ini.c_str());
     }
+
+    // Issue #99: Shift-Line initial point thickness preserved across Undo / Redo / Merge / Redo Recovery
+    {
+        ShiftLinePressureEngine ueng;
+        int cm_a = 1, cm_b = 2;
+        int act1 = 1, act2 = 2, act3 = 3, act4 = 4, act_nonbrush = 5, act_merged = 6, act_drag = 7, act_same = 8;
+        bool   has_pt = false;
+        double cur_x = 0.0, cur_y = 0.0;
+        const auto cur_q = [&]() { return has_pt ? ShiftLinePrevPtQuery::Present : ShiftLinePrevPtQuery::Absent; };
+
+        auto commit_freehand = [&](const void* cm, double x, double y, double p, const void* act, int32_t merged = 1) {
+            ueng.on_mouse_down(ShiftLineMouseSample{ cm, x - 15.0, y, p, 2, 0, 100 }, cur_q(), cur_x, cur_y);
+            ueng.on_mouse_drag(ShiftLineMouseSample{ cm, x, y, p, 2, 0, 120 });
+            ueng.on_mouse_up(ShiftLineMouseSample{ cm, x, y, 0.0, 2, 0, 130 });
+            if (act) ueng.on_undo_notify_single(cm, 2, merged, act);
+            has_pt = true; cur_x = x; cur_y = y;
+            ueng.on_mouse_up_post(cm, cur_q(), cur_x, cur_y);
+        };
+        auto commit_shift = [&](const void* cm, double x, double y, double p_b, const void* act,
+                                float& out_pa, float& out_pb, int32_t merged = 1,
+                                double lo = 0.01, double hi = 1.0) {
+            ueng.on_mouse_down(ShiftLineMouseSample{ cm, x, y, p_b, 2, 0, 200 }, cur_q(), cur_x, cur_y);
+            const auto arm = ueng.arm_for_straight_line(true, p_b, lo, hi);
+            out_pa = arm.p_start;
+            out_pb = arm.p_end;
+            ueng.disarm_straight_line();
+            ueng.on_mouse_down_end();
+            ueng.on_mouse_up(ShiftLineMouseSample{ cm, x, y, 0.0, 2, 0, 210 });
+            if (act) ueng.on_undo_notify_single(cm, 2, merged, act);
+            has_pt = true; cur_x = x; cur_y = y;
+            ueng.on_mouse_up_post(cm, cur_q(), cur_x, cur_y);
+        };
+
+        // 1. Freehand ending at A(10,10, p=0.90) -> Shift A->B(50,10, p=0.20) -> Undo -> Shift A->D(50,80, p=0.35)
+        commit_freehand(&cm_a, 10.0, 10.0, 0.90, &act1);
+        float pa = 0.0f, pb = 0.0f;
+        commit_shift(&cm_a, 50.0, 10.0, 0.20, &act2, pa, pb);
+        chk(std::fabs(pa - 0.90f) < 1e-4f && std::fabs(pb - 0.20f) < 1e-4f, "Issue #99: A->B uses 0.90->0.20");
+        // Undo act2: CSP restores PrevPts[0] to A(10,10)
+        has_pt = true; cur_x = 10.0; cur_y = 10.0;
+        const void* undo2[1] = { &act2 };
+        ueng.on_undo_notify_batch(&cm_a, 3, undo2, 1, cur_q(), cur_x, cur_y);
+        double qp = 0.0; bool qst = false;
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.90) < 1e-4 && qst,
+            "Issue #99: undo restores Point A pressure 0.90");
+        commit_shift(&cm_a, 50.0, 80.0, 0.35, &act3, pa, pb);
+        chk(std::fabs(pa - 0.90f) < 1e-4f && std::fabs(pb - 0.35f) < 1e-4f, "Issue #99: A->D after undo starts at 0.90");
+
+        // 2. Repeated undo-and-retry at A stays 0.90
+        has_pt = true; cur_x = 10.0; cur_y = 10.0;
+        const void* undo3[1] = { &act3 };
+        ueng.on_undo_notify_batch(&cm_a, 3, undo3, 1, cur_q(), cur_x, cur_y);
+        commit_shift(&cm_a, 90.0, 40.0, 0.60, &act3, pa, pb);
+        chk(std::fabs(pa - 0.90f) < 1e-4f && std::fabs(pb - 0.60f) < 1e-4f, "Issue #99: repeated undo-retry keeps 0.90");
+
+        // 3. Multi-step chain A->B->C, multi-undo C then B, plus Redo B and Redo C
+        commit_shift(&cm_a, 120.0, 40.0, 0.15, &act4, pa, pb);
+        chk(std::fabs(pa - 0.60f) < 1e-4f && std::fabs(pb - 0.15f) < 1e-4f, "Issue #99: chain B->C uses 0.60->0.15");
+        // Batch undo [act4, act3] (vec_actions[N-1] == act3 executed last -> back to A)
+        has_pt = true; cur_x = 10.0; cur_y = 10.0;
+        const void* undo_multi[2] = { &act4, &act3 };
+        ueng.on_undo_notify_batch(&cm_a, 3, undo_multi, 2, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.90) < 1e-4,
+            "Issue #99: multi-undo batch restores A (0.90)");
+        // Redo act3 -> back to B(90,40, 0.60)
+        has_pt = true; cur_x = 90.0; cur_y = 40.0;
+        ueng.on_undo_notify_batch(&cm_a, 4, undo3, 1, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.60) < 1e-4,
+            "Issue #99: redo restores B (0.60)");
+        // Redo act4 -> back to C(120,40, 0.15)
+        has_pt = true; cur_x = 120.0; cur_y = 40.0;
+        const void* redo4[1] = { &act4 };
+        ueng.on_undo_notify_batch(&cm_a, 4, redo4, 1, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.15) < 1e-4,
+            "Issue #99: redo restores C (0.15)");
+
+        // 4. UndoDelayInterval merged strokes (merged=0 preserves earliest `before` = 0.15)
+        commit_shift(&cm_a, 140.0, 40.0, 0.45, &act_merged, pa, pb, /*merged=*/1);
+        commit_shift(&cm_a, 160.0, 40.0, 0.85, &act_merged, pa, pb, /*merged=*/0);
+        has_pt = true; cur_x = 120.0; cur_y = 40.0;
+        const void* undo_m[1] = { &act_merged };
+        ueng.on_undo_notify_batch(&cm_a, 3, undo_m, 1, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.15) < 1e-4,
+            "Issue #99: undo of merged UndoDelayInterval command restores pre-first-stroke 0.15");
+
+        // 5. Non-brush undo interleaving & PWDoCommand* heap address reuse
+        ueng.on_undo_notify_single(&cm_a, 1, 1, &act_nonbrush);
+        const void* undo_nb[1] = { &act_nonbrush };
+        ueng.on_undo_notify_batch(&cm_a, 3, undo_nb, 1, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.15) < 1e-4,
+            "Issue #99: non-brush undo leaves origin 0.15 untouched");
+        // Reuse &act4 for a new non-brush command -> evicted from action_ring, undo does not corrupt current origin
+        ueng.on_undo_notify_single(&cm_a, 1, 1, &act4);
+        ueng.on_undo_notify_batch(&cm_a, 3, redo4, 1, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.15) < 1e-4,
+            "Issue #99: reused non-brush action ptr does not clobber origin");
+
+        // 6. Same-coordinate zero-length tap undo restores exact pre-tap pressure
+        commit_shift(&cm_a, 120.0, 40.0, 0.77, &act_same, pa, pb);
+        chk(std::fabs(pa - 0.15f) < 1e-4f && std::fabs(pb - 0.77f) < 1e-4f, "Issue #99: same-coord tap 0.15->0.77");
+        const void* undo_same[1] = { &act_same };
+        ueng.on_undo_notify_batch(&cm_a, 3, undo_same, 1, cur_q(), 120.0, 40.0);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.15) < 1e-4,
+            "Issue #99: same-coord tap undo restores 0.15 via action_ring");
+
+        // 7. Locked-layer no-op stroke (no NotifySingle, PrevPts unchanged) preserves origin
+        ueng.on_mouse_down(ShiftLineMouseSample{ &cm_a, 200.0, 200.0, 0.99, 2, 0, 300 }, cur_q(), cur_x, cur_y);
+        ueng.on_mouse_up(ShiftLineMouseSample{ &cm_a, 200.0, 200.0, 0.0, 2, 0, 310 });
+        ueng.on_mouse_up_post(&cm_a, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.15) < 1e-4,
+            "Issue #99: locked-layer no-op reverts provisional write back to 0.15");
+
+        // 8. Redo Recovery / untracked batch fallback via coordinate history (jump back to A(10,10))
+        int unknown_act = 99;
+        const void* unk[1] = { &unknown_act };
+        has_pt = true; cur_x = 10.0; cur_y = 10.0;
+        ueng.on_undo_notify_batch(&cm_a, 3, unk, 1, cur_q(), cur_x, cur_y);
+        chk(ueng.query_canvas_prev_pressure(&cm_a, qp, qst) && std::fabs(qp - 0.90) < 1e-4,
+            "Issue #99: untracked batch restores A(10,10)->0.90 via coord_ring fallback");
+
+        // 9. Undo past stroke 0 (PrevPts becomes Absent) clears prev cleanly -> next Shift-line matches P_B
+        has_pt = false;
+        const void* undo1[1] = { &act1 };
+        ueng.on_undo_notify_batch(&cm_a, 3, undo1, 1, ShiftLinePrevPtQuery::Absent, 0.0, 0.0);
+        chk(!ueng.query_canvas_prev_pressure(&cm_a, qp, qst), "Issue #99: undo to empty PrevPts clears slot");
+        commit_shift(&cm_a, 30.0, 30.0, 0.42, &act_drag, pa, pb);
+        chk(std::fabs(pa - 0.42f) < 1e-4f && std::fabs(pb - 0.42f) < 1e-4f, "Issue #99: fresh origin matches P_B");
+
+        // 10. Multi-canvas isolation + canvas destruction cleanup
+        commit_freehand(&cm_b, 5.0, 5.0, 0.66, &act1);
+        ueng.on_canvas_model_destroyed(&cm_a);
+        chk(!ueng.query_canvas_prev_pressure(&cm_a, qp, qst), "Issue #99: destroyed canvas cleared");
+        chk(ueng.query_canvas_prev_pressure(&cm_b, qp, qst) && std::fabs(qp - 0.66) < 1e-4,
+            "Issue #99: surviving canvas preserved");
+        const auto ust = ueng.stats();
+        chk(ust.undo_restores >= 6u && ust.coord_fallbacks >= 1u, "Issue #99: telemetry counts undo restores & coord fallbacks");
+    }
     s_env = nullptr;
     if (fails == 0) {
-        std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain/deferred/angle-snap)  (ALL PASSED)\n");
+        std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain/deferred/angle-snap/undo) (ALL PASSED)\n");
     }
     return fails;
 }

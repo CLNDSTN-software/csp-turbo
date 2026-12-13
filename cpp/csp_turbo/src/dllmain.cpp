@@ -7042,7 +7042,9 @@ static int32_t replay_deferred_shift_mouse_down(
     down_sample.is_preview   = 0;
     down_sample.timestamp_ms = commit.anchor_patch.timestamp_ms;
 
-    shift_line_pressure_engine().on_mouse_down(down_sample);
+    double pre_px = 0.0, pre_py = 0.0;
+    const auto pre_pq = csp_turbo::detail::query_csp_prev_pt0_seh(commit.canvas_model, &pre_px, &pre_py);
+    shift_line_pressure_engine().on_mouse_down(down_sample, pre_pq, pre_px, pre_py);
     timeline_3d_state().on_brush_mouse_down();
     g_fast_canvas_pool.set_brush_warm(true);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
@@ -7161,6 +7163,7 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
             ++t_in_raster_commit_depth;
             const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
             --t_in_raster_commit_depth;
+            shift_line_pressure_engine().on_csp_mouse_up_post(commit.canvas_model);
             g_fast_canvas_pool.set_brush_warm(false);
             timeline_3d_state().on_brush_mouse_up();
             g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
@@ -7170,13 +7173,17 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
         }
     }
 
+    const void* up_canvas_model = nullptr;
     if (slp_cfg.enabled) {
-        shift_line_pressure_engine().on_csp_mouse_up(ctx);
+        shift_line_pressure_engine().on_csp_mouse_up(ctx, &up_canvas_model);
     }
     ensure_active_layer_ancestors_cached();
     ++t_in_raster_commit_depth;
     const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
     --t_in_raster_commit_depth;
+    if (slp_cfg.enabled) {
+        shift_line_pressure_engine().on_csp_mouse_up_post(up_canvas_model);
+    }
     g_fast_canvas_pool.set_brush_warm(false);
     timeline_3d_state().on_brush_mouse_up();
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
@@ -8327,6 +8334,7 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
             act_px = nullptr;
         }
     }
+    shift_line_pressure_engine().on_undo_notify_single(self, op_type, merged, act_px);
     const bool in_c   = (t_in_raster_commit_depth > 0);
     const bool rtool  = timeline_3d_state().is_recent_raster_tool_edit(raster_win_ms);
     const bool rbrush = timeline_3d_state().is_active_brush_stroke(raster_win_ms);
@@ -8399,8 +8407,34 @@ static bool is_undo_batch_all_pure_raster_seh(void* vec_actions, size_t& out_cou
     }
 }
 
+static size_t extract_undo_batch_actions_seh(void* vec_actions, const void** out_ptrs, size_t cap) noexcept {
+    if (!vec_actions || !out_ptrs || cap == 0u) return 0u;
+    __try {
+        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(vec_actions);
+        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(reinterpret_cast<const uint8_t*>(vec_actions) + 8);
+        if (!beg || end <= beg) return 0u;
+        const ptrdiff_t n = end - beg;
+        if (n <= 0) return 0u;
+        const size_t total = static_cast<size_t>(n);
+        // Keep the trailing `cap` actions because vec_actions[N-1] is the final command executed.
+        const size_t start = (total > cap) ? (total - cap) : 0u;
+        const size_t count = total - start;
+        for (size_t i = 0; i < count; ++i) {
+            out_ptrs[i] = beg[start + i].ptr;
+        }
+        return count;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
 static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, void* vec_actions) {
     g_orig_undo_notifyb(self, op_type, vec_actions);
+    if (op_type == 3 || op_type == 4) {
+        const void* slp_batch_ptrs[256]{};
+        const size_t slp_batch_n = extract_undo_batch_actions_seh(vec_actions, slp_batch_ptrs, 256u);
+        shift_line_pressure_engine().on_csp_undo_notify_batch(self, op_type, slp_batch_ptrs, slp_batch_n);
+    }
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
@@ -8463,6 +8497,7 @@ static void __fastcall detour_canvas_model_dtor(void* canvas_model) {
     void* expected = canvas_model;
     g_last_canvas_model.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     g_redo_recovery.on_canvas_dtor(canvas_model);
+    shift_line_pressure_engine().on_canvas_model_destroyed(canvas_model);
     g_gpu_playback.on_canvas_model_destroyed(canvas_model, g_d3d11_presenter);
     if (g_p_file_history) g_p_file_history->on_canvas_model_destroyed(canvas_model);
     g_orig_canvas_model_dtor(canvas_model);
@@ -12482,7 +12517,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu)\n",
+            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu) undo_rest=%llu(coord=%llu)\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -12505,7 +12540,9 @@ static void write_wave_b_stats_file() noexcept {
                 std::min<uint32_t>(g_cfg_ext.shift_line_snap_mod, 1u),
                 ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) / 10u,
                 ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) % 10u,
-                static_cast<unsigned long long>(slp.angle_snaps));
+                static_cast<unsigned long long>(slp.angle_snaps),
+                static_cast<unsigned long long>(slp.undo_restores),
+                static_cast<unsigned long long>(slp.coord_fallbacks));
         }
         {
             const EmptyLayerEyeStats ele = g_empty_eye.stats();
