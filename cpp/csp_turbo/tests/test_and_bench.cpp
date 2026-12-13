@@ -20550,8 +20550,9 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             "Issue #93: RGB8 and 8-bit Grayscale color surfaces remain accepted");
         chk(is_e82_color_format_supported(1, 0, 0),
             "Issue #93 / PR 1E: 8-bit alpha-only mono (rbpp==0) accepted (always lowered via Colorize sub_color, never white)");
-        chk(!is_e82_color_format_supported(1, 1, 1) && !is_e82_color_format_supported(1, 4, 1),
-            "Issue #93: 1-bit packed monochrome ([off+0xD0]!=0) rejected");
+        chk(is_e82_color_format_supported(1, 0, 1) && is_e82_color_format_supported(1, 1, 1) &&
+            !is_e82_color_format_supported(1, 4, 1) && !is_e82_color_format_supported(1, 0, 2),
+            "Issue #109: 1-bit packed monochrome (abpp 1, rbpp 0/1, bit1 1) accepted; invalid bit1 layouts rejected");
         chk(!should_e82_child_tile_be_clean(false, 0u, false) && !should_e82_child_tile_be_clean(false, 0u, true),
             "Issue #93: unallocated dirty mipmap child (tb==0 && !clean) must never read as clean");
         chk(!should_e82_child_tile_be_clean(true, 0u, true),
@@ -23173,8 +23174,8 @@ static int run_e82_pr1e_tests() {
 
     // ---------------- Format guard ----------------
     chk(is_e82_color_format_supported(1, 0, 0), "1E guard: 8-bit alpha-only mono (abpp 1, rbpp 0, bit1 0) accepted");
-    chk(!is_e82_color_format_supported(1, 0, 1) && !is_e82_color_format_supported(1, 1, 1) && !is_e82_color_format_supported(1, 4, 1),
-        "1E guard: 1-bit packed mono ([off+0xD0] != 0) still rejected");
+    chk(is_e82_color_format_supported(1, 0, 1) && is_e82_color_format_supported(1, 1, 1) && !is_e82_color_format_supported(1, 4, 1),
+        "Issue #109 guard: 1-bit packed mono (abpp 1, rbpp 0/1, bit1 1) accepted; 1-bit RGB rejected");
     chk(!is_e82_color_format_supported(0, 0, 0) && !is_e82_color_format_supported(1, 2, 0) && !is_e82_color_format_supported(2, 4, 0),
         "1E guard: other layouts still rejected");
 
@@ -23209,9 +23210,17 @@ static int run_e82_pr1e_tests() {
         gp::ColorizeInputs m2 = in; m2.tone_on = true; m2.has_5dc = true; m2.tone[0] = 2;
         chk(gp::resolve_colorize(m2, cz) == gp::ColorizeVerdict::Stock, "1E G3 Mono tone on alpha-only (0x1434923D0) -> Stock");
         gp::ColorizeInputs bm = in; bm.blend_mode = 2u;
-        chk(gp::resolve_colorize(bm, cz) == gp::ColorizeVerdict::Stock, "1E G3 non-Normal blend on alpha-only -> Stock");
+        chk(gp::resolve_colorize(bm, cz) == gp::ColorizeVerdict::Lowered && cz.src_alpha,
+            "Issue #109 G3 Multiply on alpha-only -> Lowered (src_alpha)");
+        gp::ColorizeInputs bm30 = in; bm30.blend_mode = 30u;
+        chk(gp::resolve_colorize(bm30, cz) == gp::ColorizeVerdict::Stock,
+            "Issue #109 G3 Copy (mode 30) on alpha-only -> Stock");
         gp::ColorizeInputs mk = in; mk.has_mask = true;
-        chk(gp::resolve_colorize(mk, cz) == gp::ColorizeVerdict::Stock, "1E G3 masked alpha-only (0x143491540 / 0x1434919A0) -> Stock");
+        chk(gp::resolve_colorize(mk, cz) == gp::ColorizeVerdict::Lowered && cz.src_alpha,
+            "PR 1F / Issue #109 G3 single-masked alpha-only (0x143491540) -> Lowered");
+        gp::ColorizeInputs mk2 = in; mk2.has_mask = true; mk2.multi_mask = true;
+        chk(gp::resolve_colorize(mk2, cz) == gp::ColorizeVerdict::Stock,
+            "PR 1F / Issue #109 G3 multi-masked alpha-only -> Stock");
         gp::ColorizeInputs mt = in; mt.mask_thr_src = true;
         chk(gp::resolve_colorize(mt, cz) == gp::ColorizeVerdict::Stock, "1E G3 mask-threshold source (+0x8C) on alpha-only -> Stock");
 
@@ -24681,6 +24690,262 @@ static int run_e82_pr2a_tests() {
     return fails;
 }
 
+static int run_e82_1bit_mono_and_blend_tests() {
+    std::printf("=== ENGINE 82 ISSUE #109: 1-BIT MONO, MIXED MIPS, NON-NORMAL & MASKED COLORIZE ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] E82-109: %s\n", msg); ++fails; }
+    };
+
+    // 1. Format & empty-eager guards
+    chk(is_e82_color_format_supported(1, 0, 1) && is_e82_color_format_supported(1, 1, 1),
+        "1-bit mono single-ink (0x01) and B+W (0x11) accepted");
+    chk(!is_e82_color_format_supported(1, 4, 1) && !is_e82_color_format_supported(0, 1, 1) &&
+        !is_e82_color_format_supported(1, 0, 2) && !is_e82_color_format_supported(1, 0, -1),
+        "invalid 1-bit color layouts rejected");
+    chk(is_e82_mask_format_supported(1, 0) && is_e82_mask_format_supported(1, 1) &&
+        !is_e82_mask_format_supported(0, 0) && !is_e82_mask_format_supported(2, 0) && !is_e82_mask_format_supported(1, 2),
+        "8-bit & 1-bit masks accepted; invalid mask formats rejected");
+    const uint8_t dummy_te = 0u;
+    chk(is_e82_empty_eager_color_offscreen(false, false, 0, 0, 0, 0, 256, 256, nullptr, 0u) &&
+        is_e82_empty_eager_color_offscreen(false, false, 1024, 1024, 4, 4, 256, 256, nullptr, 0u),
+        "empty 0-tile eager color offscreen (def_fill=0) skips cleanly");
+    chk(!is_e82_empty_eager_color_offscreen(true, false, 0, 0, 0, 0, 256, 256, nullptr, 0u) &&
+        !is_e82_empty_eager_color_offscreen(false, true, 0, 0, 0, 0, 256, 256, nullptr, 0u) &&
+        !is_e82_empty_eager_color_offscreen(false, false, 0, 0, 0, 0, 256, 256, nullptr, 255u) &&
+        !is_e82_empty_eager_color_offscreen(false, false, 0, 0, 0, 0, 128, 128, nullptr, 0u) &&
+        !is_e82_empty_eager_color_offscreen(false, false, 256, 256, 1, 1, 256, 256, &dummy_te, 0u),
+        "mask / lazy / def_fill!=0 / non-256 / non-empty offscreens never treated as empty eager skip");
+
+    // 2. MSB-first 1-bit unpacking golden (CSP Unpack1bit 0x1434D21B0) over all 256 byte patterns
+    {
+        uint8_t row32[32]{};
+        uint8_t out256[256]{};
+        int bad = 0;
+        for (int blk = 0; blk < 8; ++blk) {
+            for (int bx = 0; bx < 32; ++bx) row32[bx] = static_cast<uint8_t>(blk * 32 + bx);
+            CspTileDataSource::unpack_1bit_plane_row(row32, out256);
+            for (int x = 0; x < 256; ++x) {
+                const uint8_t b = row32[x >> 3];
+                const uint8_t want = ((b >> (7 - (x & 7))) & 1u) ? 0xFFu : 0x00u;
+                if (out256[x] != want) ++bad;
+            }
+        }
+        // Explicit MSB vs LSB smoke check: 0x80 lights x=0, 0x01 lights x=7
+        std::memset(row32, 0, sizeof(row32));
+        row32[0] = 0x80u; row32[1] = 0x01u;
+        CspTileDataSource::unpack_1bit_plane_row(row32, out256);
+        chk(bad == 0 && out256[0] == 0xFFu && out256[7] == 0x00u && out256[8] == 0x00u && out256[15] == 0xFFu,
+            "unpack_1bit_plane_row matches CSP 0x1434D21B0 MSB-first over all 256 byte patterns");
+    }
+
+    // 3. Full 256x256 1-bit color unpack + L0->LOD1..5 downsample parity vs 8-bit reference
+    {
+        std::mt19937 rng(0x10910910u);
+        std::vector<uint8_t> raw_ag(16384u);
+        for (size_t i = 0; i < raw_ag.size(); ++i) raw_ag[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        // Unpacked 8-bit ground truth
+        std::vector<uint8_t> a8(65536u), g8(65536u);
+        for (int y = 0; y < 256; ++y) {
+            CspTileDataSource::unpack_1bit_plane_row(raw_ag.data() + static_cast<size_t>(y) * 32u, a8.data() + static_cast<size_t>(y) * 256u);
+            CspTileDataSource::unpack_1bit_plane_row(raw_ag.data() + 8192u + static_cast<size_t>(y) * 32u, g8.data() + static_cast<size_t>(y) * 256u);
+        }
+
+        std::vector<uint32_t> tile_a(65536u), tile_ag(65536u);
+        CspTileDataSource::pack_1bit_alpha_tile(raw_ag.data(), tile_a.data(), 256u);
+        CspTileDataSource::pack_1bit_gray_alpha_tile(raw_ag.data(), tile_ag.data(), 256u);
+        int bad_a = 0, bad_ag = 0;
+        for (size_t i = 0; i < 65536u; ++i) {
+            const uint32_t want_a  = 0x00FFFFFFu | (static_cast<uint32_t>(a8[i]) << 24);
+            const uint32_t g       = g8[i];
+            const uint32_t want_ag = g | (g << 8) | (g << 16) | (static_cast<uint32_t>(a8[i]) << 24);
+            if (tile_a[i] != want_a) ++bad_a;
+            if (tile_ag[i] != want_ag) ++bad_ag;
+        }
+        chk(bad_a == 0 && bad_ag == 0, "pack_1bit_alpha_tile (0x01) & pack_1bit_gray_alpha_tile (0x11) exact vs 8-bit");
+
+        int bad_ds_a = 0, bad_ds_ag = 0, bad_ds_m = 0;
+        for (int lk = 1; lk <= 5; ++lk) {
+            const int32_t step = 1 << lk;
+            const int32_t sub  = 256 >> lk;
+            const uint32_t area = static_cast<uint32_t>(step * step);
+            const uint32_t half = area >> 1;
+            std::vector<uint32_t> got_a(static_cast<size_t>(sub * sub)), ref_a(static_cast<size_t>(sub * sub));
+            std::vector<uint32_t> got_ag(static_cast<size_t>(sub * sub));
+            std::vector<uint8_t>  got_m(static_cast<size_t>(sub * sub));
+            CspTileDataSource::downsample_1bit_mono_alpha_block(raw_ag.data(), step, sub, area, half, got_a.data(), static_cast<uint32_t>(sub));
+            CspTileDataSource::downsample_mono_alpha_block(a8.data(), step, sub, area, half, ref_a.data(), static_cast<uint32_t>(sub));
+            CspTileDataSource::downsample_1bit_gray_alpha_block(raw_ag.data(), step, sub, area, half, got_ag.data(), static_cast<uint32_t>(sub));
+            CspTileDataSource::downsample_1bit_mask_block(raw_ag.data(), step, sub, area, half, got_m.data(), static_cast<uint32_t>(sub));
+            for (int oy = 0; oy < sub; ++oy) {
+                for (int ox = 0; ox < sub; ++ox) {
+                    const size_t idx = static_cast<size_t>(oy * sub + ox);
+                    if (got_a[idx] != ref_a[idx]) ++bad_ds_a;
+                    uint32_t sa = 0u, sg = 0u;
+                    for (int ky = 0; ky < step; ++ky) {
+                        for (int kx = 0; kx < step; ++kx) {
+                            const size_t pi = static_cast<size_t>((oy * step + ky) * 256 + (ox * step + kx));
+                            sa += a8[pi];
+                            sg += static_cast<uint32_t>(g8[pi]) * static_cast<uint32_t>(a8[pi]);
+                        }
+                    }
+                    const uint32_t ref_ag = (sa == 0u) ? 0u : ([&]() {
+                        const uint32_t oa = (sa + half) / area;
+                        const uint32_t og = std::min<uint32_t>(255u, (sg + (sa >> 1)) / sa);
+                        return og | (og << 8) | (og << 16) | (oa << 24);
+                    }());
+                    const uint8_t ref_m = static_cast<uint8_t>((sa + half) / area);
+                    if (got_ag[idx] != ref_ag) ++bad_ds_ag;
+                    if (got_m[idx] != ref_m) ++bad_ds_m;
+                }
+            }
+        }
+        chk(bad_ds_a == 0 && bad_ds_ag == 0 && bad_ds_m == 0,
+            "1-bit L0 -> LOD 1..5 box downsample exact vs 8-bit for mono alpha, B+W gray, and 1-bit masks");
+    }
+
+    // 4. End-to-end CspTileDataSource with mixed 1-bit L0 + 8-bit L1 synthetic PWOffscreens
+    {
+        struct MockOff {
+            alignas(16) uint8_t off[0x120]{};
+            alignas(16) uint8_t te[0x48]{};
+            void init(int32_t w, int32_t h, int32_t abpp, int32_t rbpp, int32_t bit1, const uint8_t* raw_buf, bool clean) {
+                std::memset(off, 0, sizeof(off));
+                std::memset(te, 0, sizeof(te));
+                *reinterpret_cast<int32_t*>(off + 0x60) = w;
+                *reinterpret_cast<int32_t*>(off + 0x64) = h;
+                *reinterpret_cast<int32_t*>(off + 0x90) = 1;
+                *reinterpret_cast<int32_t*>(off + 0x94) = 1;
+                *reinterpret_cast<int32_t*>(off + 0x9C) = abpp;
+                *reinterpret_cast<int32_t*>(off + 0xA0) = rbpp;
+                *reinterpret_cast<int32_t*>(off + 0xC0) = 256;
+                *reinterpret_cast<int32_t*>(off + 0xC4) = 256;
+                *reinterpret_cast<int32_t*>(off + 0xC8) = 8;
+                *reinterpret_cast<int32_t*>(off + 0xCC) = 8;
+                *reinterpret_cast<int32_t*>(off + 0xD0) = bit1;
+                *reinterpret_cast<const uint8_t**>(off + 0x100) = te;
+                *reinterpret_cast<const uint8_t**>(off + 0x108) = te + 0x48;
+                *reinterpret_cast<const uint8_t**>(te + 0x38) = raw_buf;
+                // Clean tile in CSP: [te+0x14] bit 28 set and dirty rect (+0x18..+0x24) empty (0,0,0,0)
+                *reinterpret_cast<uint32_t*>(te + 0x14) = clean ? (1u << 28) : 0u;
+            }
+        };
+        auto lock_fn = [](void* te_p) -> const uint8_t* {
+            return *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(te_p) + 0x38);
+        };
+        auto unlock_fn = [](void*) {};
+
+        std::vector<uint8_t> raw_l0(8192u, 0u);
+        for (int y = 0; y < 128; ++y) std::memset(raw_l0.data() + static_cast<size_t>(y) * 32u, 0xAAu, 32u); // alternating pixels
+        std::vector<uint8_t> raw_l1(65536u, 0x42u); // distinct 8-bit L1 sentinel
+
+        MockOff off_l0{}, off_l1{};
+        off_l0.init(256, 256, 1, 0, 1, raw_l0.data(), true);
+        off_l1.init(128, 128, 1, 0, 0, raw_l1.data(), true);
+
+        gp::SurfaceDesc sd{};
+        sd.stable_key = 0x109ULL;
+        sd.num_levels = 2u;
+        sd.levels[0] = { off_l0.off, off_l0.te, 256, 256, 1, 1, 0x10100u, 0u, true };
+        sd.levels[1] = { off_l1.off, off_l1.te, 128, 128, 1, 1, 0x00100u, 0u, true };
+        sd.occ = gp::OccPyramid::all(1, 1);
+
+        CspTileDataSource ds{};
+        ds.bind(lock_fn, unlock_fn, nullptr);
+        std::vector<uint32_t> dst(65536u);
+        gp::TileReadMeta meta{};
+        chk(ds.read_color_tile(sd, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, dst.data(), 256u, meta) &&
+            dst[0] == 0xFFFFFFFFu && dst[1] == 0x00FFFFFFu && dst[128 * 256] == 0x00FFFFFFu,
+            "mixed mipmap LOD 0 reads 1-bit MSB-first");
+        chk(ds.read_color_tile(sd, gp::Lod{ 1u }, gp::TileXY{ 0, 0 }, dst.data(), 256u, meta) &&
+            dst[0] == 0x42FFFFFFu,
+            "mixed mipmap clean LOD 1 reads 8-bit native level");
+        // Mark L1 dirty -> must box-downsample from 1-bit L0 (0xAA alternating = 50% alpha -> 128)
+        *reinterpret_cast<uint32_t*>(off_l1.te + 0x14) = 0u;
+        chk(ds.read_color_tile(sd, gp::Lod{ 1u }, gp::TileXY{ 0, 0 }, dst.data(), 256u, meta) &&
+            dst[0] == 0x80FFFFFFu && dst[64 * 256] == 0x00FFFFFFu,
+            "mixed mipmap dirty LOD 1 downsamples from 1-bit L0 bit-exact");
+
+        // 1-bit binary mask L0 + dirty L1
+        gp::SurfaceDesc msd = sd;
+        msd.is_mask = true;
+        msd.num_levels = 1u;
+        std::vector<uint8_t> mdst(65536u);
+        gp::MaskReadMeta mmeta{};
+        chk(ds.read_mask_tile(msd, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, mdst.data(), 256u, mmeta) &&
+            mdst[0] == 0xFFu && mdst[1] == 0x00u && mdst[128 * 256] == 0x00u,
+            "1-bit mask LOD 0 reads MSB-first");
+        chk(ds.read_mask_tile(msd, gp::Lod{ 1u }, gp::TileXY{ 0, 0 }, mdst.data(), 256u, mmeta) &&
+            mdst[0] == 0x80u && mdst[64 * 256] == 0x00u,
+            "1-bit mask LOD 1 downsamples from 1-bit L0 bit-exact");
+    }
+
+    // 5. Lifted non-Normal blends & PR 1F single-masked Colorize resolver + VM 0-LSB parity
+    {
+        gp::ColorizeSpec cz{};
+        const uint8_t modes[] = { 0u, 1u, 2u, 4u, 5u, 7u, 8u, 11u, 12u, 14u, 16u, 21u, 29u, 36u };
+        int bad_res = 0, bad_px = 0;
+        for (uint8_t m : modes) {
+            // Alpha-only rbpp=0 with Layer Color + single mask + non-Normal blend
+            gp::ColorizeInputs in{};
+            in.rbpp = 0u; in.blend_mode = m; in.has_mask = true; in.opacity = 180u;
+            in.layer_color_on = true; in.has_color_0a = true;
+            in.c0a[0] = 35u; in.c0a[1] = 110u; in.c0a[2] = 215u;
+            if (gp::resolve_colorize(in, cz) != gp::ColorizeVerdict::Lowered || !cz.src_alpha) ++bad_res;
+            // Verify VM pipeline Src -> Colorize(op) -> Mask -> Blend(m, 256) == direct CSP blend 0 LSB
+            const uint32_t dst_samples[] = { 0x00FFFFFFu, 0xFF205090u, 0x80C04020u, 0xFFFFFFFFu, 0xFF000000u };
+            const uint8_t  a_samples[]   = { 0u, 1u, 64u, 128u, 200u, 255u };
+            const uint8_t  mk_samples[]  = { 0u, 1u, 127u, 255u };
+            for (uint32_t dst : dst_samples) {
+                for (uint8_t ra : a_samples) {
+                    for (uint8_t mk : mk_samples) {
+                        for (uint32_t comp_a = 0u; comp_a <= 1u; ++comp_a) {
+                            const uint32_t src_packed = 0x00FFFFFFu | (static_cast<uint32_t>(ra) << 24);
+                            const uint32_t c_px = gp::apply_colorize_op(gp::make_colorize_op(cz, in.opacity), src_packed);
+                            const uint32_t vm_out = gp_blend_pixel(dst, c_px, m, 256u, mk, 255u, comp_a);
+                            const uint32_t ref_out = gp_blend_non30_pixel(dst, 215u, 110u, 35u, ra, m, in.opacity, mk, 255u, comp_a);
+                            if (vm_out != ref_out) ++bad_px;
+                        }
+                    }
+                }
+            }
+            // RGB / Gray Layer Color (!tone_active) + non-Normal blend
+            gp::ColorizeInputs lc{};
+            lc.rbpp = 4u; lc.fmt_has_color = true; lc.blend_mode = m; lc.has_mask = true; lc.opacity = 210u;
+            lc.layer_color_on = true; lc.has_color_0a = true; lc.c0a[0] = 10u; lc.c0a[1] = 20u; lc.c0a[2] = 200u;
+            lc.has_color_0b = true; lc.c0b[0] = 240u; lc.c0b[1] = 220u; lc.c0b[2] = 180u;
+            if (gp::resolve_colorize(lc, cz) != gp::ColorizeVerdict::Lowered || cz.src_alpha) ++bad_res;
+            // Verify VM 0-LSB parity against tint + direct CSP blend
+            const uint32_t src_rgb = 0xC83070B0u;
+            const uint32_t tinted_full = gp::apply_colorize_op(gp::make_colorize_op(cz, 256u), src_rgb);
+            const uint32_t c_op        = gp::apply_colorize_op(gp::make_colorize_op(cz, lc.opacity), src_rgb);
+            const uint32_t vm_lc  = gp_blend_pixel(0xFF806040u, c_op, m, 256u, 190u, 255u, 1u);
+            const uint32_t ref_lc = gp_blend_non30_pixel(0xFF806040u, tinted_full & 0xFFu, (tinted_full >> 8) & 0xFFu,
+                                                         (tinted_full >> 16) & 0xFFu, 0xC8u, m, lc.opacity, 190u, 255u, 1u);
+            if (vm_lc != ref_lc) ++bad_px;
+        }
+        chk(bad_res == 0 && bad_px == 0,
+            "all lifted non-Normal blends + PR 1F single-masked mono/LayerColor match CSP 0 LSB");
+
+        // Remaining conservative Stock fallbacks must hold
+        gp::ColorizeInputs s1{}; s1.rbpp = 0u; s1.has_mask = true; s1.tone_on = true; s1.has_5dc = true; s1.tone[7] = 1;
+        chk(gp::resolve_colorize(s1, cz) == gp::ColorizeVerdict::Stock, "rbpp=0 masked + alpha_thr_en -> Stock");
+        gp::ColorizeInputs s2{}; s2.rbpp = 0u; s2.tone_on = true; s2.has_5dc = true; s2.tone[0] = 1; s2.blend_mode = 2u;
+        chk(gp::resolve_colorize(s2, cz) == gp::ColorizeVerdict::Stock, "rbpp=0 tone_mode=1 + non-Normal -> Stock");
+        gp::ColorizeInputs s3{}; s3.rbpp = 0u; s3.tone_on = true; s3.has_5dc = true; s3.tone[0] = 1; s3.has_mask = true; s3.tone[1] = 1; s3.tone[2] = 0;
+        chk(gp::resolve_colorize(s3, cz) == gp::ColorizeVerdict::Stock, "rbpp=0 tone_mode=1 + mask + single ink -> Stock");
+        s3.tone[2] = 1;
+        chk(gp::resolve_colorize(s3, cz) == gp::ColorizeVerdict::Lowered, "rbpp=0 tone_mode=1 + mask + both inks -> Lowered");
+        gp::ColorizeInputs s4{}; s4.rbpp = 4u; s4.layer_color_on = true; s4.has_color_0a = true; s4.blend_mode = 30u;
+        chk(gp::resolve_colorize(s4, cz) == gp::ColorizeVerdict::Stock, "rbpp=4 Layer Color + Copy mode 30 -> Stock");
+        gp::ColorizeInputs s5{}; s5.rbpp = 4u; s5.tone_on = true; s5.has_5dc = true; s5.tone[0] = 1; s5.flag160_1 = true; s5.flag168_400 = true; s5.blend_mode = 2u;
+        chk(gp::resolve_colorize(s5, cz) == gp::ColorizeVerdict::Stock, "rbpp=4 tone_active + non-Normal -> Stock");
+    }
+
+    if (fails == 0) std::printf("  [PASS] E82 Issue #109: 1-bit MSB-first unpack & downsample, mixed 1-bit/8-bit mips, non-Normal & PR 1F masked Colorize\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -24738,6 +25003,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr1d_tests", run_e82_pr1d_tests());
     fails += report_suite_fails("run_e82_pr1e_tests", run_e82_pr1e_tests());
     fails += report_suite_fails("run_e82_pr2a_tests", run_e82_pr2a_tests());
+    fails += report_suite_fails("run_e82_1bit_mono_and_blend_tests", run_e82_1bit_mono_and_blend_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     if (fails != 0) {

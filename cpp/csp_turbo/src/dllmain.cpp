@@ -3157,7 +3157,15 @@ static void e82_mat_ctx_leave() noexcept {
     --t_e82_mat_bypass_composite_cache;
     --t_in_composite_or_3d;
 }
-static void e82_sandbox_log(const char* msg) noexcept { log_init(msg); }
+static void e82_sandbox_log(const char* msg) noexcept {
+    log_init(msg);
+    FILE* df = nullptr;
+    paths::ensure_log_dir();
+    if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+        std::fprintf(df, "%s\n", msg);
+        std::fclose(df);
+    }
+}
 
 static void playback_register_timer(void* timer_ptr) {
     std::lock_guard<std::mutex> lk(g_playback_mtx);
@@ -12547,7 +12555,7 @@ static void write_wave_b_stats_file() noexcept {
             g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_phase.load(std::memory_order_relaxed),
             g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed));
-        std::fprintf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu play_rej=0x%X(br=%u feat=%u flg=0x%X cb50=0x%X d=%u)\n",
+        std::fprintf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu play_rej=0x%X(br=%u feat=%u flg=0x%X cb50=0x%X d=%u fmt=0x%X cz=0x%X)\n",
             g_gpu_playback.stats.gp_rung_mask.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(g_gpu_playback.stats.gp_mask_dup_total.load(std::memory_order_relaxed)),
             static_cast<unsigned>(g_cfg_ext.gpu_playback_feature_mask),
@@ -12557,7 +12565,9 @@ static void write_wave_b_stats_file() noexcept {
             g_gpu_playback.stats.last_play_reject_feature.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_play_reject_flags.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_play_reject_cb50_rva.load(std::memory_order_relaxed),
-            g_gpu_playback.stats.last_play_reject_depth.load(std::memory_order_relaxed));
+            g_gpu_playback.stats.last_play_reject_depth.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_play_reject_fmt.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_play_reject_cz.load(std::memory_order_relaxed));
         {
             const auto& gs = g_gpu_playback.stats;
             auto mb = [](uint64_t b) noexcept { return static_cast<double>(b) / (1024.0 * 1024.0); };

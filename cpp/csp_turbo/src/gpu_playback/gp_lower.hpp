@@ -214,6 +214,7 @@ struct ColorizeInputs {
     bool     mask_thr_src   = false; // PropID 0x5E0 != 0 or 0x5E1 == 1 (mask threshold source, 0x1423D9BF0)
     uint32_t rbpp           = 4u;    // color surface Level-0 rbpp (4 RGB, 1 Gray, 0 alpha-only)
     bool     has_mask       = false; // an enabled layer mask is applied
+    bool     multi_mask     = false; // two distinct enabled masks (m0 && m1)
     uint16_t opacity        = 256u;
     uint8_t  blend_mode     = 0u;
 };
@@ -256,22 +257,30 @@ constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpe
     const bool    spec   = in.tone_on && in.has_5dc;
     const int32_t mode   = in.tone[0];
 
-    // --- PR 1E: 8-bit alpha-only source plane (Mono, abpp 1 / rbpp 0 / [off+0xD0] == 0) ---
-    // PWBlockRender::Render 0x143498C90 -> Normal 1:1 dispatcher 0x143490BD0: src_fmt without 0x20/0x10, no
-    // mask, [+0x38] == 0 (8-bit) -> 0x143491D50 when tone_mode != 2 (0x1434923D0 when == 2). 0x143491D50
-    // ignores +0x50 / +0x60 and the tone inks: RGB = sub_color (+0x54..+0x5C), eff = (raw * opacity) >> 8,
-    // then if +0x84: eff = (+0x80 <= eff) ? 255 : 0, then Normal (== ref_alpha_only_to_rgb). The plain path
-    // (no Colorize op) would composite the packed 0x00FFFFFF RGB (white ink, Issue #93), so an alpha-only
-    // source ALWAYS lowers to Colorize (src_alpha) or falls back to Stock, never Plain.
-    // Tone reader: the full 0x5DC spec (mode included) is applied whenever +0x1C alpha_threshold_en != 0
-    // (no [+0x160] / LOD / 0x12C condition), else only on the mode-1/2 base path. SetToneParams 0x14349A7B0:
-    // mode 1 sets sub = black only when no layer color was set (== Init 0x14348DAA0 default); alpha threshold
-    // +0x80 = max(1, raw >> 24) for mode != 2 too. Mode 2 picks another kernel and may force opacity 0x100.
+    // --- PR 1E / 1F / Issue #109: alpha-only source plane (Mono abpp 1 / rbpp 0, 8-bit or 1-bit L0) ---
+    // PWBlockRender::Render 0x143498C90:
+    //   - Unmasked Normal: 0x143491D50 (tone_mode != 2) computes RGB = sub_color, eff = (raw * opacity) >> 8,
+    //     optional alpha threshold (+0x84), then Normal blend (== ref_alpha_only_to_rgb).
+    //   - Single-masked Normal (PR 1F): 0x143491540 / 0x1434919A0 without alpha threshold or mask threshold
+    //     compute eff = ((raw * opacity) >> 8) * mk1 / 255 -> Normal blend, matching TileVmCS
+    //     Src -> Colorize(opacity) -> Mask -> Blend(op=256) bit-for-bit. (With alpha threshold, CSP thresholds
+    //     AFTER masking whereas Colorize runs before Mask, so has_mask && alpha_thr_en stays Stock.)
+    //   - Non-Normal supported blend modes (excluding Copy mode 30, which weights by opacity separately from
+    //     source alpha): every non-30 blend kernel in gp_blend_non30_pixel computes sa = (raw_a * op) >> 8 then
+    //     modulates by mask, so Colorize(opacity) -> Mask -> Blend(mode, op=256) matches 0 LSB.
+    // The plain path (no Colorize op) would composite the packed 0x00FFFFFF RGB (white ink, Issue #93), so an
+    // alpha-only source ALWAYS lowers to Colorize (src_alpha) or falls back to Stock, never Plain.
     if (in.rbpp == 0u) {
-        if (in.blend_mode != 0u) return ColorizeVerdict::Stock;            // only the Normal kernel verified
-        if (in.has_mask || in.mask_thr_src) return ColorizeVerdict::Stock; // masked kernels 0x143491540 / 0x1434919A0
+        if (in.blend_mode == 30u) return ColorizeVerdict::Stock;           // Copy mode 30 separates opacity from src_a
+        if (in.mask_thr_src) return ColorizeVerdict::Stock;                // mask-threshold source (+0x8C)
+        if (in.multi_mask) return ColorizeVerdict::Stock;                  // 2 distinct masks on alpha-only unverified
         if (spec && (mode < 0 || mode > 2)) return ColorizeVerdict::Stock;
         if (spec && mode == 2) return ColorizeVerdict::Stock;              // Mono tone: 0x1434923D0 not modelled
+        if (in.has_mask && spec && in.tone[7] != 0) return ColorizeVerdict::Stock; // alpha threshold runs after mask
+        if (spec && mode == 1) {
+            if (in.blend_mode != 0u) return ColorizeVerdict::Stock;        // Gray tone + non-Normal unverified
+            if (in.has_mask && !(in.tone[1] == 1 && in.tone[2] == 1)) return ColorizeVerdict::Stock;
+        }
         out.mode      = 1u;
         out.src_alpha = 1u;
         out.use_sub   = use_sub ? 1u : 0u;
@@ -303,7 +312,11 @@ constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpe
     if (!use_sub && !use_main && !tone_active) return ColorizeVerdict::Plain;
 
     // --- Everything below uses CSP's layer-color kernels ---
-    if (in.blend_mode != 0u) return ColorizeVerdict::Stock;              // only Normal kernels verified
+    // Issue #109: for Layer Color / white-ink tint without tone_active, Colorize tints RGB and computes
+    // (a * opacity) >> 8, matching all non-30 blend modes in gp_blend_non30_pixel bit-for-bit.
+    // Copy mode 30 and tone_active non-Normal blends stay Stock.
+    if (in.blend_mode == 30u) return ColorizeVerdict::Stock;
+    if (tone_active && in.blend_mode != 0u) return ColorizeVerdict::Stock;
     if (in.rbpp != 4u && in.rbpp != 1u) return ColorizeVerdict::Stock;   // unknown source plane
     if (in.has_mask && in.mask_thr_src) return ColorizeVerdict::Stock;   // mask threshold re-binarizes
     if (tone_active && (ink_black > 1u || ink_white > 1u || f78 > 1u || f88 > 1u)) return ColorizeVerdict::Stock;
