@@ -46,6 +46,7 @@
 #include "autobench_harness.hpp"
 #include "version_and_trace.hpp"
 #include "empty_layer_eye.hpp"
+#include "csp_tool_vdata_resolver.hpp"
 #include "hot_reload.hpp"
 
 #include <algorithm>
@@ -2250,6 +2251,11 @@ static FillCommitFn                      g_orig_fill_commit              = nullp
 static ModifierLookupActionsFn           g_orig_modifier_lookup_actions  = nullptr;
 static ModifierLookupShiftActionFn       g_orig_modifier_lookup_shift_action = nullptr;
 static ModifierResolveToolShiftFn        g_orig_modifier_resolve_tool_shift  = nullptr;
+static CspToolVdataResolver              g_tool_vdata_resolver;
+static std::atomic<void*>                g_modkey_tool_mgr{nullptr};
+static std::atomic<uint64_t>             g_modkey_brush_snap_rewrites{0u};
+static std::atomic<uint64_t>             g_modkey_fill_qu_rewrites{0u};
+static std::atomic<uint64_t>             g_modkey_fill_sess_rewrites{0u};
 static BrushMergeAlpha15to8Fn            g_orig_brush_merge              = nullptr;
 static WindowsInkDeviceCache::GetPtrRectsFn g_orig_GetPointerDeviceRects = nullptr;
 static WindowsInkDeviceCache::GetPtrPropsFn g_orig_GetPointerDeviceProps = nullptr;
@@ -3486,6 +3492,8 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     }
 
     if (!live_on) {
+        g_tool_vdata_resolver.clear_cache();
+        g_modkey_tool_mgr.store(nullptr, std::memory_order_release);
         g_gpu_bicubic.reset_caches();
         g_smart_fill.commit_and_clear_session(true); // invalidate=true so leak rings vanish immediately!
         g_layer_select_popup.hide_now(g_ui_tid.load(std::memory_order_relaxed));
@@ -7072,6 +7080,13 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
         return 0;
     }
 
+    const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
+    ShiftLineMouseEventPatch immediate_snap_patch{};
+    const bool use_immediate_snap = slp_on &&
+        shift_line_pressure_engine().try_prepare_immediate_angle_snap(self, ctx, slp_cfg, &immediate_snap_patch);
+    ShiftLinePressureEngine::ScopedMouseEventPatch immediate_snap_guard(
+        use_immediate_snap ? ctx : nullptr, immediate_snap_patch, /*patch_timestamp=*/false);
+
     if (slp_on) {
         shift_line_pressure_engine().on_csp_mouse_down(ctx);
     }
@@ -7193,6 +7208,9 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
 }
 
 static int32_t __fastcall detour_tool_ctx_is_modifier_active(void* tool_ctx, int32_t mod_id) {
+    if (tool_ctx && !g_modkey_tool_mgr.load(std::memory_order_relaxed)) {
+        g_modkey_tool_mgr.store(tool_ctx, std::memory_order_release);
+    }
     return shift_line_pressure_engine().detour_csp_is_modifier_active(
         g_orig_tool_ctx_is_mod_active, tool_ctx, mod_id);
 }
@@ -9167,6 +9185,8 @@ static void gen_cb_on_flush_toolopt() {
 }
 
 static void gen_cb_on_clear_caches() {
+    g_tool_vdata_resolver.clear_cache();
+    g_modkey_tool_mgr.store(nullptr, std::memory_order_release);
     g_comp_cache.clear();
     g_render3d_cache.clear();
     g_ui_cache.release_all();
@@ -9189,6 +9209,8 @@ static void gen_cb_on_clear_caches() {
 
 static void gen_cb_on_deactivate() {
     g_wave_b_deactivated.store(true, std::memory_order_release);
+    g_tool_vdata_resolver.clear_cache();
+    g_modkey_tool_mgr.store(nullptr, std::memory_order_release);
     g_autobench.stop();
     g_wmpaint_sampler.stop_and_wait();
     // Release Engine 82 VRAM BEFORE shutting down D3D11FlipPresenter's shared ID3D11Device!
@@ -12517,7 +12539,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu) undo_rest=%llu(coord=%llu)\n",
+            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu mask_rw=%llu cls_miss=%llu last_kind=%d qu_rw=%llu/%llu) undo_rest=%llu(coord=%llu)\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -12541,6 +12563,11 @@ static void write_wave_b_stats_file() noexcept {
                 ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) / 10u,
                 ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) % 10u,
                 static_cast<unsigned long long>(slp.angle_snaps),
+                static_cast<unsigned long long>(g_modkey_brush_snap_rewrites.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_tool_vdata_resolver.cls_misses()),
+                g_tool_vdata_resolver.last_kind(),
+                static_cast<unsigned long long>(g_modkey_fill_qu_rewrites.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_modkey_fill_sess_rewrites.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(slp.undo_restores),
                 static_cast<unsigned long long>(slp.coord_fallbacks));
         }
@@ -13392,74 +13419,112 @@ static BoostSharedPtr* __fastcall detour_flood_fill_execute(
     return ret;
 }
 
-static bool is_tool_vdata_vtable_seh(const BoostSharedPtr* vdata_sp, const char* vtable_name) noexcept {
-    if (!vdata_sp || !vdata_sp->ptr || g_exe_base == 0ULL) return false;
-    const uint64_t vt_rva = g_sym_table.vtable_rva(vtable_name);
-    if (vt_rva == 0ULL) return false;
-    const uintptr_t expected_vt = static_cast<uintptr_t>(g_exe_base + vt_rva);
-    __try {
-        const auto* vd = reinterpret_cast<const uint8_t*>(vdata_sp->ptr);
-        const void* tool_ptr = *reinterpret_cast<void* const*>(vd + 0x80);
-        if (!tool_ptr) return false;
-        const uintptr_t actual_vt = *reinterpret_cast<const uintptr_t*>(tool_ptr);
-        return actual_vt == expected_vt;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+static void* resolve_main_tool_mgr_for_modkey_seh() noexcept {
+    if (void* cached = g_modkey_tool_mgr.load(std::memory_order_acquire)) {
+        return cached;
     }
+    using GetMainToolMgrFn = BoostSharedPtr*(__fastcall*)(BoostSharedPtr* out_sp);
+    using SpDtorFn         = void(__fastcall*)(BoostSharedPtr* sp);
+    auto fn_get  = g_sym_table.helper_fn<GetMainToolMgrFn>("PWToolManager::GetMainToolMgr");
+    auto fn_dtor = g_sym_table.helper_fn<SpDtorFn>("SharedPtr::Dtor");
+    if (!fn_get || !fn_dtor) return nullptr;
+    void* mgr = nullptr;
+    BoostSharedPtr sp{ nullptr, nullptr };
+    __try {
+        fn_get(&sp);
+        mgr = sp.ptr;
+        if (sp.ctrl) fn_dtor(&sp);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        mgr = nullptr;
+    }
+    if (mgr) {
+        g_modkey_tool_mgr.store(mgr, std::memory_order_release);
+    }
+    return mgr;
 }
 
-static bool is_fill_tool_vdata_seh(const BoostSharedPtr* vdata_sp) noexcept {
-    return is_tool_vdata_vtable_seh(vdata_sp, "PWFillTool");
-}
-
-// PWBrushTool RTTI vtable 0x144D624D8 is the ONLY vtable holding PWBrushTool::MouseDown (0x143003650),
-// so every brush-family sub tool (Pen, Pencil, Brush, Airbrush, Eraser, Decoration) is a PWBrushTool.
-static bool is_brush_tool_vdata_seh(const BoostSharedPtr* vdata_sp) noexcept {
-    return is_tool_vdata_vtable_seh(vdata_sp, "PWBrushTool");
+static ToolVtableSet current_modkey_tool_vtables() noexcept {
+    ToolVtableSet vts{};
+    if (g_exe_base == 0ULL) return vts;
+    auto vt = [&](const char* name) noexcept -> uintptr_t {
+        const uint64_t rva = g_sym_table.vtable_rva(name);
+        return rva ? static_cast<uintptr_t>(g_exe_base + rva) : 0u;
+    };
+    vts.brush_vt       = vt("PWBrushTool");
+    vts.copy_stamp_vt  = vt("PWCopyStampTool");
+    vts.brush_track_vt = vt("PWBrushTrackingTool");
+    vts.fill_vt        = vt("PWFillTool");
+    return vts;
 }
 
 // CSP PWToolManager modifier_mask bits (verified 5.2.1.0 @ 0x142B15102..0x142B151B6):
 //   0x01 = Shift, 0x02 = Ctrl, 0x04 = Alt, 0x08 = Space, 0x10 = Extra.
-// Exact Ctrl+Shift (0x03) on PWFillTool is reserved for Quick Unfill instead of Select Layer.
-static bool should_suppress_fill_ctrl_shift_modifier(const BoostSharedPtr* vdata_sp, uint32_t modifier_mask) noexcept {
-    if (modifier_mask != 0x03u) return false;
-    if (!g_live_enabled.load(std::memory_order_relaxed) || !g_cfg.enabled ||
-        !g_cfg_ext.exp_smart_fill_quick_unfill) {
-        return false;
-    }
-    return is_fill_tool_vdata_seh(vdata_sp);
-}
-
-// Shift-Line angle snap: exact Shift+<snap key> on a PWBrushTool resolves as plain Shift (straight line)
-// instead of CSP's temporary tool (Ctrl+Shift = Select Layer, etc.). Off / Stock Mode = untouched mask.
-static uint32_t rewrite_shift_line_snap_modifier_mask(const BoostSharedPtr* vdata_sp, uint32_t modifier_mask) noexcept {
-    if ((modifier_mask & ShiftLineCspOffsets::kModMaskShift) == 0u) return modifier_mask;
-    const auto cfg = current_shift_line_pressure_cfg(g_live_enabled.load(std::memory_order_relaxed));
-    if (!cfg.enabled || !cfg.angle_snap) return modifier_mask;
-    if (modifier_mask != (ShiftLineCspOffsets::kModMaskShift | ShiftLinePressureEngine::snap_mod_mask_bit(cfg.snap_mod))) {
+// Issue #101: PWToolVariant is 0x68 bytes and holds a weak_ptr<PWToolVariantNode> at +0x30/+0x38
+// whose tool_id ([node+0xC0]) maps via PWToolManager's [mgr+0x30] RB-tree to the live PWToolBase*.
+static uint32_t apply_tool_modifier_mask_rewrites(
+    void* table, const BoostSharedPtr* vdata_sp, uint32_t modifier_mask
+) noexcept {
+    // Fast-path: only masks {0x01, 0x02, 0x03, 0x05} can ever be rewritten.
+    if (modifier_mask != 0x01u && modifier_mask != 0x02u && modifier_mask != 0x03u && modifier_mask != 0x05u) {
         return modifier_mask;
     }
-    return ShiftLinePressureEngine::rewrite_snap_modifier_mask(modifier_mask, is_brush_tool_vdata_seh(vdata_sp), cfg);
-}
+    const bool live_and_turbo = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+    if (!live_and_turbo) return modifier_mask;
 
-static uint32_t apply_tool_modifier_mask_rewrites(const BoostSharedPtr* vdata_sp, uint32_t modifier_mask) noexcept {
-    if (should_suppress_fill_ctrl_shift_modifier(vdata_sp, modifier_mask)) {
-        return 0u;
+    const auto slp_cfg = current_shift_line_pressure_cfg(true);
+    ToolModifierRewritePolicy pol{};
+    pol.live_and_turbo_on         = true;
+    pol.smart_fill_quick_unfill   = g_cfg_ext.exp_smart_fill_quick_unfill;
+    pol.smart_fill_active_session = g_cfg.feature_smart_fill &&
+                                    g_cfg_ext.exp_smart_fill_retro_unfill &&
+                                    g_smart_fill.has_active_session();
+    pol.shift_line_enabled        = slp_cfg.enabled;
+    pol.shift_line_angle_snap     = slp_cfg.angle_snap;
+    pol.shift_line_snap_mod       = slp_cfg.snap_mod;
+
+    // Skip tool classification completely if no rewrite rule could match this mask.
+    const bool could_fill =
+        (pol.smart_fill_quick_unfill && modifier_mask == 0x03u) ||
+        (pol.smart_fill_active_session && (modifier_mask == 0x01u || modifier_mask == 0x02u));
+    const uint32_t snap_combo = 0x01u | ((pol.shift_line_snap_mod == 1u) ? 0x04u : 0x02u);
+    const bool could_brush = pol.shift_line_enabled && pol.shift_line_angle_snap && (modifier_mask == snap_combo);
+    if (!could_fill && !could_brush) return modifier_mask;
+
+    if (!vdata_sp || !vdata_sp->ptr) return modifier_mask;
+    void* mgr = resolve_main_tool_mgr_for_modkey_seh();
+    if (!mgr) return modifier_mask;
+
+    const uint8_t kind_flags = g_tool_vdata_resolver.classify(
+        mgr, table, vdata_sp->ptr, current_modkey_tool_vtables());
+    ToolModifierRewriteKind rw_kind = ToolModifierRewriteKind::None;
+    const uint32_t out_mask = compute_tool_modifier_mask_rewrite(kind_flags, modifier_mask, pol, &rw_kind);
+    switch (rw_kind) {
+        case ToolModifierRewriteKind::BrushAngleSnap:
+            g_modkey_brush_snap_rewrites.fetch_add(1u, std::memory_order_relaxed);
+            break;
+        case ToolModifierRewriteKind::FillQuickUnfill:
+            g_modkey_fill_qu_rewrites.fetch_add(1u, std::memory_order_relaxed);
+            break;
+        case ToolModifierRewriteKind::FillActiveSession:
+            g_modkey_fill_sess_rewrites.fetch_add(1u, std::memory_order_relaxed);
+            break;
+        default:
+            break;
     }
-    return rewrite_shift_line_snap_modifier_mask(vdata_sp, modifier_mask);
+    return out_mask;
 }
 
 static void __fastcall detour_modifier_lookup_actions(
     void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask, void* ctx_vec, void* out_actions
 ) {
-    modifier_mask = apply_tool_modifier_mask_rewrites(vdata_byval, modifier_mask);
+    modifier_mask = apply_tool_modifier_mask_rewrites(table, vdata_byval, modifier_mask);
     g_orig_modifier_lookup_actions(table, vdata_byval, modifier_mask, ctx_vec, out_actions);
 }
 
 static int32_t __fastcall detour_modifier_lookup_shift_action(
     void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask
 ) {
-    modifier_mask = apply_tool_modifier_mask_rewrites(vdata_byval, modifier_mask);
+    modifier_mask = apply_tool_modifier_mask_rewrites(table, vdata_byval, modifier_mask);
     return g_orig_modifier_lookup_shift_action(table, vdata_byval, modifier_mask);
 }
 
@@ -13467,7 +13532,7 @@ static BoostSharedPtr* __fastcall detour_modifier_resolve_tool_shift(
     void* table, BoostSharedPtr* out_sp, BoostSharedPtr* vdata_byval, uint32_t modifier_mask,
     BoostSharedPtr* variant_mgr_byval, int32_t* out_mode, int32_t* out_flag
 ) {
-    modifier_mask = apply_tool_modifier_mask_rewrites(vdata_byval, modifier_mask);
+    modifier_mask = apply_tool_modifier_mask_rewrites(table, vdata_byval, modifier_mask);
     return g_orig_modifier_resolve_tool_shift(
         table, out_sp, vdata_byval, modifier_mask, variant_mgr_byval, out_mode, out_flag);
 }
@@ -16024,43 +16089,53 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
             } else {
                 log_init("[CSP-Turbo v3.7.65] Feature 14 SKIPPED: PWFillTool::CommitFill prologue/symbol mismatch.");
             }
-            if (g_sym_table.require_engine("Feature 14b (Smart Fill Ctrl+Shift Quick Unfill)",
-                    {"PWModifierKeyTable::LookupActions", "PWModifierKeyTable::LookupShiftAction",
-                     "PWModifierKeyTable::ResolveToolShift"},
-                    {}, {"DrawingColorManager"}, {}, {"PWFillTool"}, is_hot_reload ? nullptr : &log_init)) {
-                const bool ok_ma = install_sym_hook(g_mod_lookup_actions_hook, base, "PWModifierKeyTable::LookupActions",
-                                                    reinterpret_cast<void*>(&detour_modifier_lookup_actions),
-                                                    kRvaModifierLookupActions, kPrologueModifierLookupActions,
-                                                    sizeof(kPrologueModifierLookupActions));
-                const bool ok_ms = install_sym_hook(g_mod_lookup_shift_action_hook, base, "PWModifierKeyTable::LookupShiftAction",
-                                                    reinterpret_cast<void*>(&detour_modifier_lookup_shift_action),
-                                                    kRvaModifierLookupShiftAction, kPrologueModifierLookupShiftAction,
-                                                    sizeof(kPrologueModifierLookupShiftAction));
-                const bool ok_mr = install_sym_hook(g_mod_resolve_tool_shift_hook, base, "PWModifierKeyTable::ResolveToolShift",
-                                                    reinterpret_cast<void*>(&detour_modifier_resolve_tool_shift),
-                                                    kRvaModifierResolveToolShift, kPrologueModifierResolveToolShift,
-                                                    sizeof(kPrologueModifierResolveToolShift));
-                if (ok_ma) {
-                    g_orig_modifier_lookup_actions = reinterpret_cast<ModifierLookupActionsFn>(g_mod_lookup_actions_hook.trampoline());
-                    ++active;
-                }
-                if (ok_ms) {
-                    g_orig_modifier_lookup_shift_action = reinterpret_cast<ModifierLookupShiftActionFn>(g_mod_lookup_shift_action_hook.trampoline());
-                    ++active;
-                }
-                if (ok_mr) {
-                    g_orig_modifier_resolve_tool_shift = reinterpret_cast<ModifierResolveToolShiftFn>(g_mod_resolve_tool_shift_hook.trampoline());
-                    ++active;
-                }
-                if (ok_ma && ok_ms && ok_mr) {
-                    log_init("[CSP-Turbo v1.0.2] Feature 14b ACTIVE (Experimental): Smart Fill Ctrl+Shift Quick Unfill modifier hooks (0x2C0A470/610/B70).");
-                    log_init(g_sym_table.vtable_rva("PWBrushTool") != 0ULL
-                        ? "[CSP-Turbo v1.0.4] Shift-Line Angle Snap ACTIVE (Experimental): Shift+<snap key> on PWBrushTool resolves as Shift (vtable 0x4D624D8)."
-                        : "[CSP-Turbo v1.0.4] Shift-Line Angle Snap SKIPPED: PWBrushTool vtable missing from symbol map.");
-                }
-            }
         } else {
             log_init("[CSP-Turbo v3.7.3] Feature 3 SKIPPED: prologue/symbol mismatch.");
+        }
+
+        // Feature 14b (v1.0.2 / Issue #101): Independent PWModifierKeyTable overrides for both
+        // Smart Fill (Quick Unfill + active session Ctrl/Shift) and Shift-Line Angle Snap (Brush family).
+        g_sym_table.resolve_runtime_rtti_vtables({
+            { "PWBrushTool",         ".?AVPWBrushTool@Planeswalker@@" },
+            { "PWCopyStampTool",     ".?AVPWCopyStampTool@Planeswalker@@" },
+            { "PWBrushTrackingTool", ".?AVPWBrushTrackingTool@Planeswalker@@" },
+            { "PWFillTool",          ".?AVPWFillTool@Planeswalker@@" },
+        });
+        if (g_sym_table.require_engine("Feature 14b (Tool Modifier Overrides)",
+                {"PWModifierKeyTable::LookupActions", "PWModifierKeyTable::LookupShiftAction",
+                 "PWModifierKeyTable::ResolveToolShift"},
+                {"PWToolManager::GetMainToolMgr", "SharedPtr::Dtor"},
+                {}, {}, {}, is_hot_reload ? nullptr : &log_init)) {
+            const bool ok_ma = install_sym_hook(g_mod_lookup_actions_hook, base, "PWModifierKeyTable::LookupActions",
+                                                reinterpret_cast<void*>(&detour_modifier_lookup_actions),
+                                                kRvaModifierLookupActions, kPrologueModifierLookupActions,
+                                                sizeof(kPrologueModifierLookupActions));
+            const bool ok_ms = install_sym_hook(g_mod_lookup_shift_action_hook, base, "PWModifierKeyTable::LookupShiftAction",
+                                                reinterpret_cast<void*>(&detour_modifier_lookup_shift_action),
+                                                kRvaModifierLookupShiftAction, kPrologueModifierLookupShiftAction,
+                                                sizeof(kPrologueModifierLookupShiftAction));
+            const bool ok_mr = install_sym_hook(g_mod_resolve_tool_shift_hook, base, "PWModifierKeyTable::ResolveToolShift",
+                                                reinterpret_cast<void*>(&detour_modifier_resolve_tool_shift),
+                                                kRvaModifierResolveToolShift, kPrologueModifierResolveToolShift,
+                                                sizeof(kPrologueModifierResolveToolShift));
+            if (ok_ma) {
+                g_orig_modifier_lookup_actions = reinterpret_cast<ModifierLookupActionsFn>(g_mod_lookup_actions_hook.trampoline());
+                ++active;
+            }
+            if (ok_ms) {
+                g_orig_modifier_lookup_shift_action = reinterpret_cast<ModifierLookupShiftActionFn>(g_mod_lookup_shift_action_hook.trampoline());
+                ++active;
+            }
+            if (ok_mr) {
+                g_orig_modifier_resolve_tool_shift = reinterpret_cast<ModifierResolveToolShiftFn>(g_mod_resolve_tool_shift_hook.trampoline());
+                ++active;
+            }
+            if (ok_ma && ok_ms && ok_mr) {
+                log_init("[CSP-Turbo v1.0.2] Feature 14b ACTIVE (Experimental): Tool modifier overrides via PWToolVariant -> PWToolManager RB-tree (0x2C0A470/610/B70).");
+                log_init(g_sym_table.vtable_rva("PWBrushTool") != 0ULL
+                    ? "[CSP-Turbo v1.0.4] Shift-Line Angle Snap ACTIVE (Experimental): Shift+<snap key> on Brush tools resolves as Shift."
+                    : "[CSP-Turbo v1.0.4] Shift-Line Angle Snap SKIPPED: PWBrushTool vtable missing.");
+            }
         }
 
         // Engine 63a (v3.7.3, Experimental): AVX2 PWBrushToolStroke::MergeAlpha15to8 (0x326A670)
