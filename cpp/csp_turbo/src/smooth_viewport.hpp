@@ -752,7 +752,10 @@ private:
         if (pacer_thread_ || shutting_down_.load(std::memory_order_acquire)) return;
         wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!wake_event_) return;
-        pacer_thread_ = CreateThread(nullptr, 0, &pacer_thread_proc, this, 0, nullptr);
+        pacer_thread_ = CreateThread(
+            nullptr, 256u * 1024u, &pacer_thread_proc, this,
+            STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr
+        );
         if (pacer_thread_) {
             SetThreadPriority(pacer_thread_, THREAD_PRIORITY_BELOW_NORMAL);
         }
@@ -790,7 +793,8 @@ private:
 
         while (!self->shutting_down_.load(std::memory_order_acquire)) {
             if (!self->anim_running_.load(std::memory_order_acquire)) {
-                WaitForSingleObject(self->wake_event_, 500);
+                // Zero-wakeup idle sleep: both wake_pacer() and shutdown() signal wake_event_!
+                WaitForSingleObject(self->wake_event_, INFINITE);
                 continue;
             }
 

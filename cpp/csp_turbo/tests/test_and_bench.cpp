@@ -1,4 +1,5 @@
 #include "pw_block_render.hpp"
+#include "hook_x64.hpp"
 #include "worker_pool.hpp"
 #include "swap_lz4.hpp"
 #include "swap_fast_zlib.hpp"
@@ -19064,6 +19065,154 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
     return fails;
 }
 
+static int run_resource_optimization_tests() {
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] ResourceOpt: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Packed W^X Trampoline Slab (16 batched hooks -> <=1 4KiB PAGE_EXECUTE_READ page, 0 RWX pages!)
+    {
+        uint8_t* fake_code = reinterpret_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        );
+        chk(fake_code != nullptr, "VirtualAlloc fake target buffer");
+        if (fake_code) {
+            // 16 synthetic 32-byte functions: 16x NOP + mov eax, 0x12345678 + ret
+            static constexpr uint8_t kStubPrologue[16] = {
+                0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+                0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+            };
+            for (int i = 0; i < 16; ++i) {
+                uint8_t* fn = fake_code + i * 32;
+                std::memcpy(fn, kStubPrologue, 16);
+                fn[16] = 0xB8; fn[17] = 0x78; fn[18] = 0x56; fn[19] = 0x34; fn[20] = 0x12; // mov eax, 0x12345678
+                fn[21] = 0xC3; // ret
+            }
+            FlushInstructionCache(GetCurrentProcess(), fake_code, 4096);
+
+            const auto before = InlineHookX64::trampoline_slab_stats();
+            InlineHookX64 hooks[16]{};
+            InlineHookX64::begin_trampoline_batch();
+            int installed = 0;
+            for (int i = 0; i < 16; ++i) {
+                if (hooks[i].install_indirect(fake_code + i * 32, fake_code + 2048, nullptr, kStubPrologue, 16)) {
+                    ++installed;
+                }
+            }
+            InlineHookX64::end_trampoline_batch();
+            const auto after = InlineHookX64::trampoline_slab_stats();
+
+            chk(installed == 16, "16 batched hooks installed");
+            chk((after.pages_committed - before.pages_committed) <= 1u,
+                "16 batched trampolines pack into <=1 single 4 KiB page instead of 16x 64 KiB VirtualAllocs");
+            chk(after.slabs_reserved <= before.slabs_reserved + 1u, "At most 1 64 KiB VA slab reserved");
+
+            bool all_rx = true;
+            bool all_call_ok = true;
+            using TestFn = int(__fastcall*)();
+            for (int i = 0; i < 16; ++i) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(hooks[i].trampoline(), &mbi, sizeof(mbi)) || mbi.Protect != PAGE_EXECUTE_READ) {
+                    all_rx = false;
+                }
+                const int rv = reinterpret_cast<TestFn>(hooks[i].trampoline())();
+                if (rv != 0x12345678) all_call_ok = false;
+                hooks[i].uninstall();
+            }
+            chk(all_rx, "All packed trampoline pages strictly locked PAGE_EXECUTE_READ (W^X)");
+            chk(all_call_ok, "All 16 packed trampolines execute cleanly and return expected value");
+            VirtualFree(fake_code, 0, MEM_RELEASE);
+        }
+    }
+
+    // 2. Lazy Worker Pool Initialization (0 threads until first use, accurate parallel dispatch after)
+    {
+        FastCanvasPool lazy_fcp;
+        chk(lazy_fcp.worker_count() == 0u, "FastCanvasPool spawns 0 threads before ensure_init()");
+        lazy_fcp.ensure_init(4u, true, 500u, false);
+        chk(lazy_fcp.worker_count() >= 1u, "FastCanvasPool spawns workers lazily on ensure_init()");
+        std::atomic<int32_t> sum{0};
+        lazy_fcp.dispatch(32, [](void* p, int32_t idx) {
+            reinterpret_cast<std::atomic<int32_t>*>(p)->fetch_add(idx + 1, std::memory_order_relaxed);
+        }, &sum, 4u);
+        chk(sum.load() == (32 * 33) / 2, "Lazy FastCanvasPool executes parallel work accurately");
+        lazy_fcp.shutdown(false);
+
+        TurboWorkerPool lazy_twp;
+        chk(lazy_twp.total_threads() == 1u, "TurboWorkerPool spawns 0 worker threads before ensure_init()");
+        lazy_twp.ensure_init(4u);
+        chk(lazy_twp.total_threads() == 4u, "TurboWorkerPool spawns requested threads on ensure_init()");
+        lazy_twp.shutdown();
+    }
+
+    // 3. Adaptive SQLite Pragma Sizing (small app DBs right-sized; large & .clip DBs keep full ceiling)
+    {
+        uint32_t c_kb = 0u, m_mb = 0u;
+        SQLiteTurbo::compute_adaptive_pragmas(200ULL * 1024ULL, false, 65536u, 512u, c_kb, m_mb);
+        chk(c_kb == 2048u && m_mb == 8u, "200 KB config DB right-sized to 2 MB cache / 8 MB mmap");
+
+        SQLiteTurbo::compute_adaptive_pragmas(4ULL * 1024ULL * 1024ULL, false, 65536u, 512u, c_kb, m_mb);
+        chk(c_kb == 8192u && m_mb == 16u, "4 MB app DB right-sized to 8 MB cache / 16 MB mmap");
+
+        SQLiteTurbo::compute_adaptive_pragmas(512ULL * 1024ULL, true, 65536u, 512u, c_kb, m_mb);
+        chk(c_kb == 65536u && m_mb == 512u, ".clip / working DB keeps full 64 MB cache & 512 MB mmap");
+
+        SQLiteTurbo::compute_adaptive_pragmas(32ULL * 1024ULL * 1024ULL, false, 65536u, 512u, c_kb, m_mb);
+        chk(c_kb == 65536u && m_mb == 512u, "Large >=16 MB DB keeps full 64 MB cache & 512 MB mmap");
+    }
+
+    // 4. High-Water TlsBlitStage DIB Shrink (reclaims 8K/4K stuck GDI DIB RAM on smaller canvases)
+    {
+        HDC scr = GetDC(nullptr);
+        chk(scr != nullptr, "GetDC(nullptr) for TlsBlitStage test");
+        if (scr) {
+            TlsBlitStage st{};
+            chk(st.ensure(scr, 4096, 2304) && st.cap_w == 4096 && st.cap_h == 2304, "TlsBlitStage grows to 4K DIB");
+            for (int i = 0; i < 31; ++i) {
+                chk(st.ensure(scr, 1024, 576), "TlsBlitStage stays warm during brief small blits");
+            }
+            chk(st.cap_w == 4096 && st.cap_h == 2304, "No premature shrink before 32 consecutive small blits");
+            chk(st.ensure(scr, 1024, 576) && st.cap_w == 1024 && st.cap_h == 768,
+                "TlsBlitStage shrinks high-water 4K/8K DIB on sustained small canvas (reclaims ~91% DIB RAM)");
+            st.destroy();
+            ReleaseDC(nullptr, scr);
+        }
+    }
+
+    // 5. Idle VRAM Reclaim on GpuBicubicResampleEngine (stays warm while recent, frees after timeout)
+    {
+        GpuBicubicResampleEngine eng;
+        eng.configure(-1, 64);
+        eng.prewarm_async();
+        // Wait briefly for prewarm (up to 3s)
+        for (int w = 0; w < 60 && eng.active_pool_slots.load(std::memory_order_relaxed) == 0u &&
+                        eng.init_fail_step.load(std::memory_order_relaxed) == 0u; ++w) {
+            Sleep(50);
+        }
+        if (eng.active_pool_slots.load(std::memory_order_relaxed) > 0u) {
+            const uint64_t now = GetTickCount64();
+            chk(!eng.maybe_reclaim_idle_vram(now + 1000ULL, false, 60000ULL),
+                "GpuBicubic keeps VRAM warm while within idle timeout");
+            chk(eng.active_pool_slots.load(std::memory_order_relaxed) > 0u,
+                "GpuBicubic VRAM still resident while warm");
+            chk(eng.maybe_reclaim_idle_vram(now + 70000ULL, false, 60000ULL),
+                "GpuBicubic reclaims idle VRAM cleanly after 60s inactivity");
+            chk(eng.active_pool_slots.load(std::memory_order_relaxed) == 0u,
+                "GpuBicubic active_pool_slots drops to 0 after idle reclaim");
+        }
+        eng.shutdown(false);
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Resource Footprint Optimizations (W^X slab/lazy pools/SQLite sizing/DIB shrink/idle VRAM) (ALL PASSED)\n");
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -19109,6 +19258,7 @@ int main(int argc, char** argv) {
     fails += run_version_and_trace_host_gate_tests();
     fails += run_composite_cache_drift_policy_tests();
     fails += run_gpu_playback_renderer_tests(run_bench);
+    fails += run_resource_optimization_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

@@ -1026,6 +1026,10 @@ public:
         stage_slot_ = 0;
         full_sync_needed_ = true;
         prev_hud_active_ = false;
+        // Return grow-only host staging RAM (up to 64-256 MB on 4K-8K canvases) back to OS on detach!
+        canvas_stage_buf_.clear(); canvas_stage_buf_.shrink_to_fit();
+        tile_stage_buf_.clear();   tile_stage_buf_.shrink_to_fit();
+        strip_stage_buf_.clear();  strip_stage_buf_.shrink_to_fit();
         if (repaint_hwnd && old_h && IsWindow(old_h)) {
             if (!old_scope.empty()) {
                 RECT r{ old_scope.x0, old_scope.y0, old_scope.x1, old_scope.y1 };
@@ -1135,6 +1139,18 @@ public:
         }
         dedicated_vram_bytes_ = 0ULL;
         device_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
+    }
+
+    void release_idle_canvas_slots() noexcept {
+        if (attach_owner_.load(std::memory_order_acquire) != AttachOwner::None) return;
+        for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
+            if (canvas_slots_[i].srv) { canvas_slots_[i].srv->Release(); canvas_slots_[i].srv = nullptr; }
+            if (canvas_slots_[i].tex) { canvas_slots_[i].tex->Release(); canvas_slots_[i].tex = nullptr; }
+            canvas_slots_[i] = GpuCanvasTexSlot{};
+        }
+        canvas_stage_buf_.clear(); canvas_stage_buf_.shrink_to_fit();
+        tile_stage_buf_.clear();   tile_stage_buf_.shrink_to_fit();
+        strip_stage_buf_.clear();  strip_stage_buf_.shrink_to_fit();
     }
 
     void request_full_sync() noexcept {
@@ -2560,7 +2576,7 @@ float4 PSMain(PSIn i) : SV_Target {
         }
     }
 
-    bool create_size_resources(int32_t w, int32_t h) noexcept {
+    bool create_size_resources(int32_t w, int32_t h, bool need_gdi_staging = true) noexcept {
         release_size_resources();
         D3D11_TEXTURE2D_DESC md{};
         md.Width              = static_cast<UINT>(w);
@@ -2571,7 +2587,7 @@ float4 PSMain(PSIn i) : SV_Target {
         md.SampleDesc.Count   = 1u;
         md.Usage              = D3D11_USAGE_DEFAULT;
         md.BindFlags          = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        md.MiscFlags          = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+        md.MiscFlags          = need_gdi_staging ? D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0u;
         HRESULT hr = dev_->CreateTexture2D(&md, nullptr, &tex_mirror_);
         if (FAILED(hr) || !tex_mirror_) {
             last_fail_step_.store(10u, std::memory_order_relaxed);
@@ -2579,50 +2595,56 @@ float4 PSMain(PSIn i) : SV_Target {
             release_size_resources();
             return false;
         }
-        hr = tex_mirror_->QueryInterface(__uuidof(IDXGISurface1), reinterpret_cast<void**>(&tex_mirror_surf_));
-        if (FAILED(hr) || !tex_mirror_surf_) {
-            last_fail_step_.store(11u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            release_size_resources();
-            return false;
+        if (need_gdi_staging) {
+            hr = tex_mirror_->QueryInterface(__uuidof(IDXGISurface1), reinterpret_cast<void**>(&tex_mirror_surf_));
+            if (FAILED(hr) || !tex_mirror_surf_) {
+                last_fail_step_.store(11u, std::memory_order_relaxed);
+                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                release_size_resources();
+                return false;
+            }
         }
         dev_->CreateRenderTargetView(tex_mirror_, nullptr, &tex_mirror_rtv_);
         init_gpu_vp_shaders();
 
-        // Create small USAGE_DYNAMIC strip textures for zero-stall MAP_WRITE_DISCARD perimeter uploads
-        {
-            D3D11_TEXTURE2D_DESC dd{};
-            dd.Width            = static_cast<UINT>(w);
-            dd.Height           = static_cast<UINT>(std::min<int32_t>(h, kStripBandMax));
-            dd.MipLevels        = 1u;
-            dd.ArraySize        = 1u;
-            dd.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
-            dd.SampleDesc.Count = 1u;
-            dd.Usage            = D3D11_USAGE_DYNAMIC;
-            dd.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
-            dd.CPUAccessFlags   = D3D11_CPU_ACCESS_WRITE;
-            dev_->CreateTexture2D(&dd, nullptr, &strip_h_tex_);
-            dd.Width            = static_cast<UINT>(std::min<int32_t>(w, kStripBandMax));
-            dd.Height           = static_cast<UINT>(h);
-            dev_->CreateTexture2D(&dd, nullptr, &strip_v_tex_);
-        }
+        // PlaybackLease renders directly from GPU external_canvas_srv -> tex_mirror_ -> swap_chain_,
+        // so skip allocating ~50-100 MB of unused GDI staging & strip textures!
+        if (need_gdi_staging) {
+            // Create small USAGE_DYNAMIC strip textures for zero-stall MAP_WRITE_DISCARD perimeter uploads
+            {
+                D3D11_TEXTURE2D_DESC dd{};
+                dd.Width            = static_cast<UINT>(w);
+                dd.Height           = static_cast<UINT>(std::min<int32_t>(h, kStripBandMax));
+                dd.MipLevels        = 1u;
+                dd.ArraySize        = 1u;
+                dd.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+                dd.SampleDesc.Count = 1u;
+                dd.Usage            = D3D11_USAGE_DYNAMIC;
+                dd.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+                dd.CPUAccessFlags   = D3D11_CPU_ACCESS_WRITE;
+                dev_->CreateTexture2D(&dd, nullptr, &strip_h_tex_);
+                dd.Width            = static_cast<UINT>(std::min<int32_t>(w, kStripBandMax));
+                dd.Height           = static_cast<UINT>(h);
+                dev_->CreateTexture2D(&dd, nullptr, &strip_v_tex_);
+            }
 
-        D3D11_TEXTURE2D_DESC sd{};
-        sd.Width              = static_cast<UINT>(w);
-        sd.Height             = static_cast<UINT>(h);
-        sd.MipLevels          = 1u;
-        sd.ArraySize          = 1u;
-        sd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
-        sd.SampleDesc.Count   = 1u;
-        sd.Usage              = D3D11_USAGE_STAGING;
-        sd.CPUAccessFlags     = D3D11_CPU_ACCESS_WRITE;
-        for (uint32_t i = 0; i < kStagingCount; ++i) {
-            hr = dev_->CreateTexture2D(&sd, nullptr, &upload_tex_[i]);
-            if (FAILED(hr) || !upload_tex_[i]) {
-                last_fail_step_.store(12u, std::memory_order_relaxed);
-                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                release_size_resources();
-                return false;
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width              = static_cast<UINT>(w);
+            sd.Height             = static_cast<UINT>(h);
+            sd.MipLevels          = 1u;
+            sd.ArraySize          = 1u;
+            sd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count   = 1u;
+            sd.Usage              = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags     = D3D11_CPU_ACCESS_WRITE;
+            for (uint32_t i = 0; i < kStagingCount; ++i) {
+                hr = dev_->CreateTexture2D(&sd, nullptr, &upload_tex_[i]);
+                if (FAILED(hr) || !upload_tex_[i]) {
+                    last_fail_step_.store(12u, std::memory_order_relaxed);
+                    last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                    release_size_resources();
+                    return false;
+                }
             }
         }
         swap_w_ = w;
@@ -2640,9 +2662,10 @@ float4 PSMain(PSIn i) : SV_Target {
 
         HWND cur_h = active_hwnd_.load(std::memory_order_acquire);
         const AttachOwner cur_owner = attach_owner_.load(std::memory_order_acquire);
+        const bool need_gdi_staging = (owner != AttachOwner::PlaybackLease);
         if (cur_h == hwnd && cur_owner == owner && dev_ && ctx_ && swap_chain_ && dcomp_dev_ && dcomp_target_ && dcomp_visual_) {
             const bool pos_changed = (scope_rc_.x0 != req_scope.x0 || scope_rc_.y0 != req_scope.y0);
-            if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && upload_tex_[0]) {
+            if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && (!need_gdi_staging || upload_tex_[0])) {
                 if (pos_changed) {
                     scope_rc_ = req_scope;
                     dcomp_visual_->SetOffsetX(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.x0 : 0));
@@ -2665,7 +2688,7 @@ float4 PSMain(PSIn i) : SV_Target {
                 detach(AttachOwner::None, true);
                 return false;
             }
-            if (!create_size_resources(req_w, req_h)) {
+            if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
                 detach(AttachOwner::None, true);
                 return false;
             }
@@ -2768,7 +2791,7 @@ float4 PSMain(PSIn i) : SV_Target {
             return false;
         }
 
-        if (!create_size_resources(req_w, req_h)) {
+        if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
             detach(AttachOwner::None, false);
             return false;
         }

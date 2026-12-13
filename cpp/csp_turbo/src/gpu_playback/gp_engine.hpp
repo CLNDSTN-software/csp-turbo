@@ -1115,6 +1115,12 @@ public:
         release_dyn_buf(rjobs_buf_, rjobs_srv_, rjobs_cap_);
         release_dyn_buf(pt_buf_, pt_srv_, pt_cap_);
         release_frame_texture();
+        plan_ = FramePlan{};
+        hdrs_cpu_.clear();           hdrs_cpu_.shrink_to_fit();
+        rjobs_cpu_.clear();          rjobs_cpu_.shrink_to_fit();
+        pt_cpu_.clear();             pt_cpu_.shrink_to_fit();
+        pack_color_scratch_.clear(); pack_color_scratch_.shrink_to_fit();
+        pack_mask_scratch_.clear();  pack_mask_scratch_.shrink_to_fit();
         dev_     = nullptr;
         ctx_     = nullptr;
         dev_gen_ = 0ULL;

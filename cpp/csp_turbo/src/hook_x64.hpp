@@ -21,6 +21,18 @@ public:
     static void set_hot_reload_pool(IndirectHookPool* pool, uint32_t generation) noexcept;
     static void set_trace_callbacks(PreInstallFilterFn pre_filter, InstallTraceFn post_trace) noexcept;
 
+    struct TrampolineSlabStats {
+        uint32_t slabs_reserved   = 0u;
+        uint32_t pages_committed  = 0u;
+        uint32_t slots_allocated  = 0u;
+        uint32_t bytes_used       = 0u;
+    };
+    // Batch-pack trampolines into contiguous 4 KiB W^X pages inside a single 64 KiB VA slab
+    // (locks pages PAGE_EXECUTE_READ BEFORE patching any target function -> 0 NX race, ~97% less trampoline VA/RAM!)
+    static void begin_trampoline_batch() noexcept;
+    static void end_trampoline_batch() noexcept;
+    static TrampolineSlabStats trampoline_slab_stats() noexcept;
+
     bool install(
         void* target_addr,
         void* detour_addr,

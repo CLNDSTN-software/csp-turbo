@@ -1738,6 +1738,14 @@ public:
         lru_.set_budget_mb(mb);
     }
 
+    size_t bytes_used() const noexcept {
+        return lru_.total_bytes();
+    }
+
+    uint64_t trim_to_bytes(size_t target_bytes) noexcept {
+        return lru_.trim_to_bytes(target_bytes);
+    }
+
     void clear() {
         lru_.clear();
     }
