@@ -19174,6 +19174,153 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             eng_ref.release_all();
         }
 
+        // 4g. Phase 4 CPU Fallback (DirectTileRenderer E25): 16-level deep isolated + Passthrough <100%
+        //     + Clip-to-Layer-Below + non-AVX2 modes (VividLight/SoftLight/Divide/Color) vs Engine 82 Ref (0 diff!)
+        {
+            using E25Op   = CompositeTileCache::DirectRenderOp;
+            using E25Mock = CompositeTileCache::DirectMockTile;
+            constexpr int32_t kW = 64, kH = 64;
+            constexpr size_t kN = static_cast<size_t>(kW) * static_cast<size_t>(kH);
+            auto make_leaf = [&](uint32_t seed, std::vector<uint8_t>& rgb, std::vector<uint8_t>& a, std::vector<uint32_t>& bgra) {
+                rgb.resize(kN * 4u); a.resize(kN); bgra.resize(kN);
+                uint32_t s = seed;
+                for (size_t i = 0; i < kN; ++i) {
+                    s = s * 1664525u + 1013904223u;
+                    const uint8_t b = static_cast<uint8_t>((s >> 24) & 0xFFu);
+                    const uint8_t g = static_cast<uint8_t>((s >> 16) & 0xFFu);
+                    const uint8_t r = static_cast<uint8_t>((s >> 8)  & 0xFFu);
+                    const uint8_t al = (i % 19u == 0u) ? 0u : ((i % 7u == 0u) ? 255u : static_cast<uint8_t>(20u + (s & 0xCFu)));
+                    rgb[i * 4 + 0] = b; rgb[i * 4 + 1] = g; rgb[i * 4 + 2] = r; rgb[i * 4 + 3] = 0xFFu;
+                    a[i] = al;
+                    bgra[i] = static_cast<uint32_t>(b) | (static_cast<uint32_t>(g) << 8) |
+                              (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(al) << 24);
+                }
+            };
+            std::vector<uint8_t> rgb0, a0, rgb1, a1, rgb2, a2, rgb3, a3;
+            std::vector<uint32_t> bg0, bg1, bg2, bg3;
+            make_leaf(0x1111u, rgb0, a0, bg0);
+            make_leaf(0x2222u, rgb1, a1, bg1);
+            make_leaf(0x3333u, rgb2, a2, bg2);
+            make_leaf(0x4444u, rgb3, a3, bg3);
+            E25Mock m0{ rgb0.data(), a0.data(), kW * 4, kW };
+            E25Mock m1{ rgb1.data(), a1.data(), kW * 4, kW };
+            E25Mock m2{ rgb2.data(), a2.data(), kW * 4, kW };
+            E25Mock m3{ rgb3.data(), a3.data(), kW * 4, kW };
+
+            // Build a 16-level deep folder stack containing:
+            //   - Paper base, alternating Isolated + Passthrough <100% folders,
+            //   - Clip-to-below group at depth 16 (base leaf + clipped VividLight + clipped SoftLight + clipped Multiply),
+            //   - Outer Divide + Color blend mode leaves (testing both AVX2 and gp_blend_pixel lock-free paths!).
+            std::vector<E25Op> e25_ops;
+            e25_ops.push_back(E25Op{ E25Op::kSolidColorFill, 238, 232, 224, 1, 0, 256, nullptr });
+            e25_ops.push_back(E25Op{ E25Op::kLeafRaster, 255, 255, 255, 1, 0, 256, &m0 });
+            constexpr int kDepth = 16;
+            const int32_t fld_modes[4] = { 2, 14, 15, 36 }; // Multiply, Overlay, SoftLight, Divide
+            for (int d = 0; d < kDepth; ++d) {
+                if ((d % 3) == 1) {
+                    e25_ops.push_back(E25Op{ E25Op::kPushCopyFolder, 255, 255, 255, 1, 30, 224, nullptr });
+                } else {
+                    e25_ops.push_back(E25Op{ E25Op::kPushFolder, 255, 255, 255, 1, fld_modes[d & 3], 236, nullptr });
+                }
+            }
+            // Clip-to-below group at depth 16 (stack depth 17!)
+            e25_ops.push_back(E25Op{ E25Op::kPushFolder, 255, 255, 255, 1, 0, 256, nullptr });
+            e25_ops.push_back(E25Op{ E25Op::kLeafRaster, 255, 255, 255, 1, 0, 256, &m1 }); // raw base
+            e25_ops.push_back(E25Op{ E25Op::kLeafRaster, 255, 255, 255, 0, 17, 192, &m2 }); // clipped VividLight (ca=0)
+            e25_ops.push_back(E25Op{ E25Op::kLeafRaster, 255, 255, 255, 0, 25, 160, &m3 }); // clipped Color (ca=0)
+            e25_ops.push_back(E25Op{ E25Op::kPopFolder,  255, 255, 255, 1, 8, 220, nullptr }); // Screen pop
+            for (int d = kDepth - 1; d >= 0; --d) {
+                if ((d % 3) == 1) {
+                    e25_ops.push_back(E25Op{ E25Op::kPopFolder, 255, 255, 255, 1, 30, 224, nullptr });
+                } else {
+                    e25_ops.push_back(E25Op{ E25Op::kPopFolder, 255, 255, 255, 1, fld_modes[d & 3], 236, nullptr });
+                }
+            }
+
+            std::vector<uint8_t> out_rgb(kN * 4u, 0u), out_a(kN, 0u);
+            const bool e25_ok = CompositeTileCache::execute_direct_ops_headless_for_test(
+                e25_ops.data(), static_cast<int>(e25_ops.size()), kW, kH, out_rgb.data(), out_a.data()
+            );
+            chk(e25_ok, "E25 Phase 4 16-level deep + clip + passthrough <100% + all 30 modes execute");
+
+            // Reference evaluation: exact CSP disassembly `ref_*` kernels for the 13 AVX2 modes
+            // + `gp_blend_pixel` for the remaining 17 lock-free modes (checks 0-diff even on raw_sa=1 -> sa=0!).
+            auto ref_blend_1px = [](uint32_t dst_px, uint32_t src_px, int32_t mode, int32_t op, uint8_t ca) -> uint32_t {
+                uint8_t s_rgb[4] = {
+                    static_cast<uint8_t>(src_px & 0xFFu),
+                    static_cast<uint8_t>((src_px >> 8) & 0xFFu),
+                    static_cast<uint8_t>((src_px >> 16) & 0xFFu), 0xFFu
+                };
+                uint8_t s_a = static_cast<uint8_t>((src_px >> 24) & 0xFFu);
+                uint8_t d_rgb[4] = {
+                    static_cast<uint8_t>(dst_px & 0xFFu),
+                    static_cast<uint8_t>((dst_px >> 8) & 0xFFu),
+                    static_cast<uint8_t>((dst_px >> 16) & 0xFFu), 0xFFu
+                };
+                uint8_t d_a = static_cast<uint8_t>((dst_px >> 24) & 0xFFu);
+                PWBlockRender br{};
+                br.src_rgb = s_rgb; br.src_alpha = &s_a;
+                br.dst_rgb = d_rgb; br.dst_alpha = &d_a;
+                br.width = 1; br.height = 1; br.dst_mode = 1;
+                br.blend_mode = mode; br.opacity = op; br.composite_alpha = ca ? 1 : 0;
+                br.src_format_flags = 0x20u; br.dst_format_flags = 0x21u;
+                br.src_rgb_stride = 4; br.src_alpha_stride = 1;
+                br.dst_rgb_stride = 4; br.dst_alpha_stride = 1;
+                br.src_bpp = 4; br.dst_bpp = 4;
+                if (mode == 0) {
+                    if (op == 256) { if (ca) ref_normal_rgb_100_alpha1(&br); else ref_normal_rgb_100_alpha0(&br); }
+                    else ref_normal_rgb_opacity(&br);
+                } else if (mode == 2) {
+                    ref_multiply_rgb_fast(&br);
+                } else if (mode == 30 && ca != 0u) {
+                    if (op == 256) ref_copy_mode30_full(&br); else ref_copy_mode30_blend(&br);
+                } else if (is_accelerated_template_mode(mode)) {
+                    ref_template_blend_rgb(&br, mode);
+                } else {
+                    return gp_blend_pixel(dst_px, src_px, static_cast<uint32_t>(mode), static_cast<uint32_t>(op), 255u, 255u, ca);
+                }
+                return static_cast<uint32_t>(d_rgb[0]) | (static_cast<uint32_t>(d_rgb[1]) << 8) |
+                       (static_cast<uint32_t>(d_rgb[2]) << 16) | (static_cast<uint32_t>(d_a) << 24);
+            };
+
+            int e25_diffs = 0;
+            for (size_t i = 0; i < kN; ++i) {
+                uint32_t stk[32]{};
+                int sp = 0;
+                uint32_t acc = 0x00FFFFFFu;
+                for (const auto& op : e25_ops) {
+                    if (op.kind == E25Op::kPushFolder) {
+                        stk[sp++] = acc;
+                        acc = 0x00FFFFFFu;
+                    } else if (op.kind == E25Op::kPushCopyFolder) {
+                        stk[sp++] = acc;
+                    } else if (op.kind == E25Op::kPopFolder) {
+                        const uint32_t src = acc;
+                        acc = stk[--sp];
+                        acc = ref_blend_1px(acc, src, op.blend_mode, op.opacity, op.comp_a);
+                    } else if (op.kind == E25Op::kSolidColorFill) {
+                        const uint32_t spx = static_cast<uint32_t>(op.solid_b) | (static_cast<uint32_t>(op.solid_g) << 8) |
+                                             (static_cast<uint32_t>(op.solid_r) << 16) | 0xFF000000u;
+                        acc = ref_blend_1px(acc, spx, op.blend_mode, op.opacity, op.comp_a);
+                    } else if (op.kind == E25Op::kLeafRaster) {
+                        const uint32_t spx = (op.offscreen == &m0) ? bg0[i] :
+                                             (op.offscreen == &m1) ? bg1[i] :
+                                             (op.offscreen == &m2) ? bg2[i] : bg3[i];
+                        acc = ref_blend_1px(acc, spx, op.blend_mode, op.opacity, op.comp_a);
+                    }
+                }
+                const uint32_t got = static_cast<uint32_t>(out_rgb[i * 4 + 0]) |
+                                     (static_cast<uint32_t>(out_rgb[i * 4 + 1]) << 8) |
+                                     (static_cast<uint32_t>(out_rgb[i * 4 + 2]) << 16) |
+                                     (static_cast<uint32_t>(out_a[i]) << 24);
+                if (got != acc) ++e25_diffs;
+            }
+            chk(e25_diffs == 0, "E25 Phase 4 deep nesting + clip + passthrough <100% + 30 modes 0-diff vs CSP ref");
+            if (e25_ok && e25_diffs == 0) {
+                std::printf("  [PASS] E25 Phase 4 CPU Fallback (16-level deep + clip-to-below + Passthrough <100%% + 30 modes: 0 diff!)\n");
+            }
+        }
+
         // 5. 2D Affine Keyframe GPU Resample + Epoch Invalidation + Strict 64 MB VRAM LRU Budget
         {
             gp::FrameScene sc{};

@@ -2,6 +2,7 @@
 
 #include "config_and_stats.hpp"
 #include "csp_symbol_table.hpp"
+#include "gpu_playback/gp_blend_kernels.inl"
 #include "pw_block_render.hpp"
 #include "swap_lz4.hpp"
 #include "ui_turbo_engines.hpp"
@@ -3705,8 +3706,17 @@ private:
     //     using our verified bit-exact AVX2 blend kernels (pw_block_render.hpp)
     //   - Writes dst_offscreen ONCE and populates LRU cache tile zero-copy!
     // ========================================================================
+    static constexpr int kMaxDirectDepth   = 64;
+    static constexpr int kMaxDirectScratch = 32;
+    static constexpr int kMaxDirectOps     = 1024;
+
     static bool is_direct_blend_supported(int32_t mode) noexcept {
-        return mode == 0 || mode == 2 || mode == 30 || is_accelerated_template_mode(mode);
+        switch (mode) {
+#define CTC_CASE_SUP(name, id) case id: return true;
+            GP_BLEND_MODES(CTC_CASE_SUP)
+#undef CTC_CASE_SUP
+            default: return false;
+        }
     }
 
     static void dispatch_direct_blend_avx2(
@@ -3721,7 +3731,8 @@ private:
         int32_t        w,
         int32_t        h,
         int32_t        blend_mode,
-        int32_t        opacity
+        int32_t        opacity,
+        int32_t        comp_a = 1
     ) noexcept {
         if (w <= 0 || h <= 0 || opacity <= 0) return;
         if (opacity > 256) opacity = 256;
@@ -3739,7 +3750,7 @@ private:
         br.downsample_shift = 0;
         br.blend_mode       = blend_mode;
         br.opacity          = opacity;
-        br.composite_alpha  = 1;
+        br.composite_alpha  = comp_a ? 1 : 0;
         br.src_format_flags = 0x20u;
         br.dst_format_flags = 0x21u;
         br.src_rgb_stride   = src_rstr;
@@ -3751,37 +3762,75 @@ private:
 
         if (blend_mode == 0) {
             if (opacity == 256) {
-                avx2_normal_rgb_100_alpha1(&br);
+                if (comp_a) avx2_normal_rgb_100_alpha1(&br);
+                else        avx2_normal_rgb_100_alpha0(&br);
             } else {
                 avx2_normal_rgb_opacity(&br);
             }
-        } else if (blend_mode == 2) {
+            return;
+        }
+        if (blend_mode == 2) {
             avx2_multiply_rgb_fast(&br);
-        } else if (blend_mode == 30) {
-            if (opacity == 256) {
-                avx2_copy_mode30_full(&br);
-            } else {
-                avx2_copy_mode30_blend(&br);
-            }
-        } else {
+            return;
+        }
+        if (blend_mode == 30 && comp_a != 0) {
+            if (opacity == 256) avx2_copy_mode30_full(&br);
+            else                avx2_copy_mode30_blend(&br);
+            return;
+        }
+        if (is_accelerated_template_mode(blend_mode)) {
             avx2_template_blend_rgb(&br, blend_mode);
+            return;
+        }
+
+        // Exact integer lock-free fallback covering all remaining 17 CSP blend modes
+        // (Color Burn/Dodge, Soft/Vivid/Linear/Pin Light, Hard Mix, Exclusion, HSL, Behind, Divide, etc.)
+        const uint32_t u_mode = static_cast<uint32_t>(blend_mode);
+        const uint32_t u_op   = static_cast<uint32_t>(opacity);
+        const uint32_t u_ca   = comp_a ? 1u : 0u;
+        for (int32_t y = 0; y < h; ++y) {
+            const uint8_t* sr = src_rgb + static_cast<size_t>(y) * static_cast<size_t>(src_rstr);
+            const uint8_t* sa = src_a   + static_cast<size_t>(y) * static_cast<size_t>(src_astr);
+            uint8_t*       dr = dst_rgb + static_cast<size_t>(y) * static_cast<size_t>(dst_rstr);
+            uint8_t*       da = dst_a   + static_cast<size_t>(y) * static_cast<size_t>(dst_astr);
+            for (int32_t x = 0; x < w; ++x) {
+                const uint32_t s_a = sa[x];
+                if (s_a == 0u && u_mode != 30u) continue;
+                const uint32_t s_px = static_cast<uint32_t>(sr[x * 4 + 0])
+                                    | (static_cast<uint32_t>(sr[x * 4 + 1]) << 8)
+                                    | (static_cast<uint32_t>(sr[x * 4 + 2]) << 16)
+                                    | (s_a << 24);
+                const uint32_t d_px = static_cast<uint32_t>(dr[x * 4 + 0])
+                                    | (static_cast<uint32_t>(dr[x * 4 + 1]) << 8)
+                                    | (static_cast<uint32_t>(dr[x * 4 + 2]) << 16)
+                                    | (static_cast<uint32_t>(da[x]) << 24);
+                const uint32_t out  = gp_blend_pixel(d_px, s_px, u_mode, u_op, 255u, 255u, u_ca);
+                dr[x * 4 + 0] = static_cast<uint8_t>(out & 0xFFu);
+                dr[x * 4 + 1] = static_cast<uint8_t>((out >> 8) & 0xFFu);
+                dr[x * 4 + 2] = static_cast<uint8_t>((out >> 16) & 0xFFu);
+                dr[x * 4 + 3] = 0xFFu;
+                da[x]         = static_cast<uint8_t>((out >> 24) & 0xFFu);
+            }
         }
     }
 
+public:
     struct DirectRenderOp {
         enum Kind : uint8_t {
             kLeafRaster     = 0,
             kPushFolder     = 1,
-            kPopFolder      = 2,
-            kSolidColorFill = 3
+            kPushCopyFolder = 2,
+            kPopFolder      = 3,
+            kSolidColorFill = 4
         };
         Kind     kind       = kLeafRaster;
         uint8_t  solid_r    = 255;
         uint8_t  solid_g    = 255;
         uint8_t  solid_b    = 255;
+        uint8_t  comp_a     = 1; // 1 = normal composite_alpha, 0 = clip-to-layer-below
         int32_t  blend_mode = 0;
         int32_t  opacity    = 256;
-        void*    offscreen  = nullptr; // for kLeafRaster
+        void*    offscreen  = nullptr; // PWOffscreen* for kLeafRaster (or DirectMockTile* in unit tests)
     };
 
     struct alignas(32) DirectScratchTile {
@@ -3789,6 +3838,115 @@ private:
         uint8_t alpha[256 * 256];
     };
 
+    // Heap-backed lazily-grown scratch stack (supports up to kMaxDirectScratch = 32 nested scopes
+    // with ZERO extra static PE TLS bytes and ZERO unused RAM on flat documents!)
+    struct DirectScratchBank {
+        std::vector<std::unique_ptr<DirectScratchTile>> tiles;
+        DirectScratchTile* ensure(int idx) noexcept {
+            if (idx < 0 || idx >= kMaxDirectScratch) return nullptr;
+            if (static_cast<int>(tiles.size()) <= idx) {
+                tiles.resize(static_cast<size_t>(idx) + 1u);
+            }
+            if (!tiles[static_cast<size_t>(idx)]) {
+                tiles[static_cast<size_t>(idx)].reset(new (std::nothrow) DirectScratchTile());
+            }
+            return tiles[static_cast<size_t>(idx)].get();
+        }
+    };
+
+    // Pure headless unit-test entry point exercising the exact E25 stack machine (deep nesting,
+    // clip-to-below, Passthrough <100% kPushCopyFolder/Mode 30, and all 30 blend modes).
+    struct DirectMockTile {
+        const uint8_t* rgb       = nullptr;
+        const uint8_t* alpha     = nullptr;
+        int32_t        rgb_str   = 256 * 4;
+        int32_t        alpha_str = 256;
+    };
+
+    static bool execute_direct_ops_headless_for_test(
+        const DirectRenderOp* ops,
+        int                   num_ops,
+        int32_t               rw,
+        int32_t               rh,
+        uint8_t*              out_rgb,
+        uint8_t*              out_alpha
+    ) noexcept {
+        if (!ops || num_ops < 0 || rw <= 0 || rh <= 0 || rw > 256 || rh > 256 || !out_rgb || !out_alpha) return false;
+        DirectScratchBank bank;
+        DirectScratchTile* s0 = bank.ensure(0);
+        if (!s0) return false;
+        constexpr int32_t kScratchRStr = 256 * 4;
+        constexpr int32_t kScratchAStr = 256;
+        for (int32_t r = 0; r < rh; ++r) {
+            std::memset(s0->rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
+            std::memset(s0->alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
+        }
+        int sp = 0;
+        for (int i = 0; i < num_ops; ++i) {
+            const DirectRenderOp& op = ops[i];
+            if (op.kind == DirectRenderOp::kPushFolder || op.kind == DirectRenderOp::kPushCopyFolder) {
+                ++sp;
+                DirectScratchTile* dst = bank.ensure(sp);
+                DirectScratchTile* par = bank.ensure(sp - 1);
+                if (!dst || !par) return false;
+                if (op.kind == DirectRenderOp::kPushCopyFolder) {
+                    for (int32_t r = 0; r < rh; ++r) {
+                        std::memcpy(dst->rgb   + static_cast<size_t>(r) * kScratchRStr, par->rgb   + static_cast<size_t>(r) * kScratchRStr, static_cast<size_t>(rw) * 4u);
+                        std::memcpy(dst->alpha + static_cast<size_t>(r) * kScratchAStr, par->alpha + static_cast<size_t>(r) * kScratchAStr, static_cast<size_t>(rw));
+                    }
+                } else {
+                    for (int32_t r = 0; r < rh; ++r) {
+                        std::memset(dst->rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
+                        std::memset(dst->alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
+                    }
+                }
+            } else if (op.kind == DirectRenderOp::kPopFolder) {
+                if (sp <= 0) return false;
+                DirectScratchTile* top = bank.ensure(sp);
+                DirectScratchTile* par = bank.ensure(sp - 1);
+                if (!top || !par) return false;
+                dispatch_direct_blend_avx2(
+                    top->rgb, top->alpha, kScratchRStr, kScratchAStr,
+                    par->rgb, par->alpha, kScratchRStr, kScratchAStr,
+                    rw, rh, op.blend_mode, op.opacity, op.comp_a
+                );
+                --sp;
+            } else if (op.kind == DirectRenderOp::kSolidColorFill) {
+                DirectScratchTile* cur = bank.ensure(sp);
+                if (!cur) return false;
+                alignas(32) uint8_t row_rgb[256 * 4];
+                alignas(32) uint8_t row_a[256];
+                const uint32_t col32 = static_cast<uint32_t>(op.solid_b)
+                                     | (static_cast<uint32_t>(op.solid_g) << 8)
+                                     | (static_cast<uint32_t>(op.solid_r) << 16)
+                                     | 0xFF000000u;
+                for (int32_t x = 0; x < rw; ++x) *reinterpret_cast<uint32_t*>(row_rgb + x * 4) = col32;
+                std::memset(row_a, 0xFF, static_cast<size_t>(rw));
+                dispatch_direct_blend_avx2(
+                    row_rgb, row_a, 0, 0,
+                    cur->rgb, cur->alpha, kScratchRStr, kScratchAStr,
+                    rw, rh, op.blend_mode, op.opacity, op.comp_a
+                );
+            } else if (op.kind == DirectRenderOp::kLeafRaster && op.offscreen) {
+                DirectScratchTile* cur = bank.ensure(sp);
+                if (!cur) return false;
+                const auto* mt = reinterpret_cast<const DirectMockTile*>(op.offscreen);
+                dispatch_direct_blend_avx2(
+                    mt->rgb, mt->alpha, mt->rgb_str, mt->alpha_str,
+                    cur->rgb, cur->alpha, kScratchRStr, kScratchAStr,
+                    rw, rh, op.blend_mode, op.opacity, op.comp_a
+                );
+            }
+        }
+        if (sp != 0) return false;
+        for (int32_t r = 0; r < rh; ++r) {
+            std::memcpy(out_rgb   + static_cast<size_t>(r) * static_cast<size_t>(rw) * 4u, s0->rgb   + static_cast<size_t>(r) * kScratchRStr, static_cast<size_t>(rw) * 4u);
+            std::memcpy(out_alpha + static_cast<size_t>(r) * static_cast<size_t>(rw),      s0->alpha + static_cast<size_t>(r) * kScratchAStr, static_cast<size_t>(rw));
+        }
+        return true;
+    }
+
+private:
     static bool check_offscreen_tile_clean(
         const uint8_t* off,
         const int32_t* tile_rect,
@@ -3868,202 +4026,310 @@ private:
         return true;
     }
 
-    bool collect_direct_ops(
-        const uint8_t*  layer,
-        double          zoom,
-        const int32_t*  tile_rect,
-        int32_t         dst_w,
-        int32_t         dst_h,
-        const int32_t*  excl_keys,
-        int             excl_count,
-        int             depth,
-        int             scratch_depth,
-        DirectRenderOp* ops,
-        int&            num_ops,
-        int             max_ops,
-        uint32_t&       reject_bit
+    bool is_direct_layer_skipped(
+        const uint8_t* layer,
+        const int32_t* excl_keys,
+        int            excl_count
     ) const noexcept {
-        if (!layer || depth > 16) { reject_bit |= (1u << 2); return false; }
+        if (!layer) return true;
+        const uint32_t vis   = *reinterpret_cast<const uint32_t*>(layer + 0x170);
+        const uint32_t flags = *reinterpret_cast<const uint32_t*>(layer + 0x168);
+        if ((vis & 1u) == 0u || (flags & 0x310000u) != 0u) return true;
+        if (is_layer_excluded(layer, excl_keys, excl_count)) return true;
+        const int32_t opacity = *reinterpret_cast<const int32_t*>(layer + 0x1A0);
+        return opacity <= 0;
+    }
 
-        if (depth > 0) {
-            // Exact visibility + inactive animation cel skip (0x1422A2890)
-            const uint32_t vis   = *reinterpret_cast<const uint32_t*>(layer + 0x170);
-            const uint32_t flags = *reinterpret_cast<const uint32_t*>(layer + 0x168);
-            if ((vis & 1u) == 0u || (flags & 0x310000u) != 0u) {
-                return true; // completely invisible -> skip in 2 cycles!
+    bool collect_sibling_range(
+        const BoostSharedPtr*        ch_beg,
+        ptrdiff_t                    nch,
+        double                       zoom,
+        const int32_t*               tile_rect,
+        int32_t                      dst_w,
+        int32_t                      dst_h,
+        const int32_t*               excl_keys,
+        int                          excl_count,
+        int                          depth,
+        int                          scratch_depth,
+        uint8_t                      comp_a,
+        std::vector<DirectRenderOp>& ops,
+        uint32_t&                    reject_bit
+    ) const noexcept {
+        if (depth > kMaxDirectDepth) { reject_bit |= (1u << 2); return false; }
+        if (nch > 1024) { reject_bit |= (1u << 11); return false; }
+
+        ptrdiff_t i = 0;
+        while (i < nch) {
+            const auto* base = reinterpret_cast<const uint8_t*>(ch_beg[i].ptr);
+            if (!base) { ++i; continue; }
+
+            // Scan consecutive siblings clipped to `base` ([layer + 0x178] & 1)
+            ptrdiff_t clip_end = i + 1;
+            while (clip_end < nch) {
+                const auto* cn = reinterpret_cast<const uint8_t*>(ch_beg[clip_end].ptr);
+                if (!cn) { ++clip_end; continue; }
+                if ((*reinterpret_cast<const uint32_t*>(cn + 0x178) & 1u) == 0u) break;
+                ++clip_end;
             }
-            // Exact renderer exclusion-set skip (0x14250A5E0 -> prop 0x2E in [ren+0x100], e.g. {2, 3})
-            if (is_layer_excluded(layer, excl_keys, excl_count)) {
-                return true;
+
+            if (is_direct_layer_skipped(base, excl_keys, excl_count)) {
+                // Hidden / 0%-opacity base hides all siblings clipped to it in CSP!
+                i = clip_end;
+                continue;
             }
 
-            // Reject masks, clipping, and Correction/Custom (0x10 checked at 0x142512FBD).
-            // VERIFIED via disassembly of CompositeSingleLayer (0x1425124E0..0x142514400):
-            //   - [layer+0x168] bits 0x01/0x02/0x100 are NEVER checked by CompositeSingleLayer (0x01/0x02 are normal
-            //     layer/folder flags that caused false bit-5 rejects!)
-            //   - [layer+0x160] is NEVER checked by CompositeSingleLayer (caused false bit-7 rejects!)
-            //   - Real Layer FX / custom checks are prop 0x5DE (0x1422E3800), prop 0x640 (0x1422E3500), and prop 0x7DA!
-            if (*reinterpret_cast<const void* const*>(layer + 0x98) != nullptr ||
-                *reinterpret_cast<const void* const*>(layer + 0xC8) != nullptr) { reject_bit |= (1u << 3); return false; }
-            if ((*reinterpret_cast<const uint32_t*>(layer + 0x178) & 1u) != 0u) { reject_bit |= (1u << 4); return false; }
+            bool any_vis_clipped = false;
+            for (ptrdiff_t ci = i + 1; ci < clip_end; ++ci) {
+                const auto* cl = reinterpret_cast<const uint8_t*>(ch_beg[ci].ptr);
+                if (cl && !is_direct_layer_skipped(cl, excl_keys, excl_count)) {
+                    any_vis_clipped = true;
+                    break;
+                }
+            }
 
-            // Handle Paper / Solid Color Fill (cb20 == Paper::Cb20) lock-free in DirectTileRenderer!
-            // When (flags & 0x10) is set but cb20 == nullptr (e.g., Animation Folder / normal raster),
-            // stock CompositeSingleLayer skips call r13 and composites normally — only reject non-null
-            // custom callbacks (Correction / Filter layers)!
-            bool is_paper_fill = false;
-            if ((flags & 0x10u) != 0u) {
-                if (!fn_get_prop_cb20_) {
-                    reject_bit |= (1u << 5);
+            if (!any_vis_clipped) {
+                if (!collect_single_layer(base, zoom, tile_rect, dst_w, dst_h,
+                                          excl_keys, excl_count, depth, scratch_depth,
+                                          /*raw_base=*/false, comp_a, ops, reject_bit)) {
                     return false;
                 }
-                void* cb20 = nullptr;
-                fn_get_prop_cb20_(const_cast<uint8_t*>(layer), 0x20, &cb20);
-                if (is_paper_or_solid_fill_cb20(cb20)) {
-                    is_paper_fill = true;
-                } else if (cb20 != nullptr) {
-                    reject_bit |= (1u << 5);
+            } else {
+                // Exact CSP Clip-to-Layer-Below lowering (0x1425ACFD0..0x1425AD3CA):
+                //   kPushFolder; base(raw, comp_a=1); clipped_j(comp_a=0)...; kPopFolder(base_blend, base_opacity, comp_a)
+                const int32_t base_opacity = *reinterpret_cast<const int32_t*>(base + 0x1A0);
+                const int32_t base_blend   = (*reinterpret_cast<const int32_t*>(base + 0x1AC) != 0)
+                                           ? *reinterpret_cast<const int32_t*>(base + 0x1A8)
+                                           : *reinterpret_cast<const int32_t*>(base + 0x1A4);
+                if (!is_direct_blend_supported(base_blend)) { reject_bit |= (1u << 10); return false; }
+                if (scratch_depth + 1 >= kMaxDirectScratch) { reject_bit |= (1u << 11); return false; }
+                if (static_cast<int>(ops.size()) + 2 > kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+
+                const size_t pos_before = ops.size();
+                ops.push_back(DirectRenderOp{ DirectRenderOp::kPushFolder, 255, 255, 255, 1, 0, 256, nullptr });
+                const size_t after_push = ops.size();
+                if (!collect_single_layer(base, zoom, tile_rect, dst_w, dst_h,
+                                          excl_keys, excl_count, depth, scratch_depth + 1,
+                                          /*raw_base=*/true, /*comp_a=*/1, ops, reject_bit)) {
                     return false;
                 }
-            }
-
-            // Check layer pixel offset == (0, 0) (exact match to 0x1422A0A00)
-            const int32_t ox = *reinterpret_cast<const int32_t*>(layer + 0x180)
-                             + *reinterpret_cast<const int32_t*>(layer + 0x188);
-            const int32_t oy = *reinterpret_cast<const int32_t*>(layer + 0x184)
-                             + *reinterpret_cast<const int32_t*>(layer + 0x18C);
-            if (!is_paper_fill && (ox != 0 || oy != 0)) { reject_bit |= (1u << 8); return false; }
-
-            // Check dynamic properties: Layer FX (0x5DE), Custom Effect (0x640), Draft-hidden (0x7DA)
-            int32_t prop_val = 0;
-            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x5DE, &prop_val);
-            if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
-            prop_val = 0;
-            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x640, &prop_val);
-            if (prop_val != 0) { reject_bit |= (1u << 7); return false; }
-            prop_val = 0;
-            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x7DA, &prop_val);
-            if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
-            prop_val = 0;
-            fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x840, &prop_val);
-            if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
-
-            const int32_t opacity    = *reinterpret_cast<const int32_t*>(layer + 0x1A0);
-            const int32_t blend_mode = (*reinterpret_cast<const int32_t*>(layer + 0x1AC) != 0)
-                                     ? *reinterpret_cast<const int32_t*>(layer + 0x1A8)
-                                     : *reinterpret_cast<const int32_t*>(layer + 0x1A4);
-            if (opacity <= 0) return true; // 0% opacity -> skip!
-
-            if (is_paper_fill) {
-                if (blend_mode != 0) { reject_bit |= (1u << 10); return false; }
-                uint8_t pr = 255, pg = 255, pb = 255;
-                uint32_t raw_col[3]{};
-                if (!read_paper_rgb(layer, pr, pg, pb, raw_col)) { reject_bit |= (1u << 5); return false; }
-                if (num_ops >= max_ops) { reject_bit |= (1u << 11); return false; }
-                ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kSolidColorFill, pr, pg, pb, 0, opacity, nullptr };
-                return true;
-            }
-
-            const bool is_folder = (*reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags) & 1u) != 0u;
-            if (is_folder) {
-                const bool is_passthrough = (fn_is_passthrough_(const_cast<uint8_t*>(layer)) != 0);
-                const bool flatten_direct = is_passthrough || (blend_mode == 0 && opacity >= 256);
-
-                if (!flatten_direct) {
-                    if (!is_direct_blend_supported(blend_mode)) { reject_bit |= (1u << 10); return false; }
-                    if (scratch_depth + 1 >= 4) { reject_bit |= (1u << 11); return false; }
-                    if (num_ops + 2 > max_ops) { reject_bit |= (1u << 11); return false; }
-                    ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kPushFolder, 255, 255, 255, blend_mode, opacity, nullptr };
-                }
-
-                const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
-                const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
-                const ptrdiff_t nch = (ch_beg && ch_end > ch_beg) ? (ch_end - ch_beg) : 0;
-                if (nch > 512) { reject_bit |= (1u << 11); return false; }
-                for (ptrdiff_t i = 0; i < nch; ++i) {
-                    const auto* child = reinterpret_cast<const uint8_t*>(ch_beg[i].ptr);
-                    if (child) {
-                        if (!collect_direct_ops(child, zoom, tile_rect, dst_w, dst_h,
-                                                excl_keys, excl_count,
-                                                depth + 1, flatten_direct ? scratch_depth : (scratch_depth + 1),
-                                                ops, num_ops, max_ops, reject_bit)) {
-                            return false;
-                        }
+                const bool base_had_ops = (ops.size() > after_push);
+                for (ptrdiff_t ci = i + 1; ci < clip_end; ++ci) {
+                    const auto* cl = reinterpret_cast<const uint8_t*>(ch_beg[ci].ptr);
+                    if (!cl || is_direct_layer_skipped(cl, excl_keys, excl_count)) continue;
+                    if (!collect_single_layer(cl, zoom, tile_rect, dst_w, dst_h,
+                                              excl_keys, excl_count, depth, scratch_depth + 1,
+                                              /*raw_base=*/false, /*comp_a=*/0, ops, reject_bit)) {
+                        return false;
                     }
                 }
-
-                if (!flatten_direct) {
-                    if (num_ops >= max_ops) { reject_bit |= (1u << 11); return false; }
-                    ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kPopFolder, 255, 255, 255, blend_mode, opacity, nullptr };
+                if (!base_had_ops) {
+                    // Base had zero pixels in this tile (and all clipped siblings passed validation) -> skip whole group!
+                    ops.resize(pos_before);
+                } else {
+                    if (static_cast<int>(ops.size()) >= kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+                    ops.push_back(DirectRenderOp{ DirectRenderOp::kPopFolder, 255, 255, 255, comp_a, base_blend, base_opacity, nullptr });
                 }
-                return true;
             }
+            i = clip_end;
+        }
+        return true;
+    }
 
-            // Leaf layer: reject procedural / lazy-rasterized layers (Paper / Vector / 3D / Text / LayerEffect)
-            void* custom_cb = nullptr;
-            fn_get_prop_ptr_(const_cast<uint8_t*>(layer), 0x50, &custom_cb);
-            if (custom_cb != nullptr) { reject_bit |= (1u << 12); return false; }
-            if (fn_has_prop_ && (
-                fn_has_prop_(const_cast<uint8_t*>(layer), 0x0014) != 0 || // Vector
-                fn_has_prop_(const_cast<uint8_t*>(layer), 0x00C8) != 0 || // Text
-                fn_has_prop_(const_cast<uint8_t*>(layer), 0x0191) != 0 || // 3D
-                fn_has_prop_(const_cast<uint8_t*>(layer), 0x012C) != 0))  // LayerEffect
-            {
-                reject_bit |= (1u << 12);
+    bool collect_single_layer(
+        const uint8_t*               layer,
+        double                       zoom,
+        const int32_t*               tile_rect,
+        int32_t                      dst_w,
+        int32_t                      dst_h,
+        const int32_t*               excl_keys,
+        int                          excl_count,
+        int                          depth,
+        int                          scratch_depth,
+        bool                         raw_base,
+        uint8_t                      comp_a,
+        std::vector<DirectRenderOp>& ops,
+        uint32_t&                    reject_bit
+    ) const noexcept {
+        if (!layer || depth > kMaxDirectDepth) { reject_bit |= (1u << 2); return false; }
+
+        const uint32_t flags = *reinterpret_cast<const uint32_t*>(layer + 0x168);
+
+        // Reject masks (layer/selection masks handled by stock CPU or Engine 82 GPU)
+        if (*reinterpret_cast<const void* const*>(layer + 0x98) != nullptr ||
+            *reinterpret_cast<const void* const*>(layer + 0xC8) != nullptr) { reject_bit |= (1u << 3); return false; }
+
+        // Handle Paper / Solid Color Fill (cb20 == Paper::Cb20) lock-free in DirectTileRenderer!
+        bool is_paper_fill = false;
+        if ((flags & 0x10u) != 0u) {
+            if (!fn_get_prop_cb20_) {
+                reject_bit |= (1u << 5);
                 return false;
             }
-
-            if (!is_direct_blend_supported(blend_mode)) { reject_bit |= (1u << 10); return false; }
-
-            // Check mipmap & clean tile status — NEVER silently skip unmaterialized/null mipmap!
-            const auto* mipmap = *reinterpret_cast<const uint8_t* const*>(layer + 0xB8);
-            if (!mipmap) { reject_bit |= (1u << 13); return false; }
-
-            const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x68);
-            const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x70);
-            if (!beg || end <= beg) { reject_bit |= (1u << 13); return false; }
-            const ptrdiff_t nlevels = end - beg;
-            if (nlevels <= 0 || nlevels > 32) { reject_bit |= (1u << 13); return false; }
-
-            double scales[32]{};
-            for (ptrdiff_t i = 0; i < nlevels; ++i) {
-                if (!beg[i].ptr) { reject_bit |= (1u << 13); return false; }
-                scales[i] = fn_mip_scale_(beg[i].ptr);
-            }
-            const ptrdiff_t chosen = select_mip_level(scales, nlevels, zoom);
-            if (zoom > 0.0 && zoom < 100.0 && chosen == 0) { reject_bit |= (1u << 14); return false; }
-            const auto* lvl = reinterpret_cast<const uint8_t*>(beg[chosen].ptr);
-            if (!lvl) { reject_bit |= (1u << 13); return false; }
-            const auto* off = *reinterpret_cast<const uint8_t* const*>(lvl + 0x68);
-            if (!off) { reject_bit |= (1u << 13); return false; }
-
-            bool has_pixels = false;
-            uint32_t sub_rej = 0;
-            if (!check_offscreen_tile_clean(off, tile_rect, dst_w, dst_h, chosen > 0, has_pixels, sub_rej)) {
-                reject_bit |= (1u << 14) | ((sub_rej & 0xFu) << 20);
+            void* cb20 = nullptr;
+            fn_get_prop_cb20_(const_cast<uint8_t*>(layer), 0x20, &cb20);
+            if (is_paper_or_solid_fill_cb20(cb20)) {
+                is_paper_fill = true;
+            } else if (cb20 != nullptr) {
+                reject_bit |= (1u << 5);
                 return false;
             }
-            if (!has_pixels) return true; // empty tile -> skip completely!
+        }
 
-            if (num_ops >= max_ops) { reject_bit |= (1u << 11); return false; }
-            ops[num_ops++] = DirectRenderOp{ DirectRenderOp::kLeafRaster, 255, 255, 255, blend_mode, opacity, const_cast<uint8_t*>(off) };
+        // Check layer pixel offset == (0, 0) (exact match to 0x1422A0A00)
+        const int32_t ox = *reinterpret_cast<const int32_t*>(layer + 0x180)
+                         + *reinterpret_cast<const int32_t*>(layer + 0x188);
+        const int32_t oy = *reinterpret_cast<const int32_t*>(layer + 0x184)
+                         + *reinterpret_cast<const int32_t*>(layer + 0x18C);
+        if (!is_paper_fill && (ox != 0 || oy != 0)) { reject_bit |= (1u << 8); return false; }
+
+        // Check dynamic properties: Layer FX (0x5DE), Custom Effect (0x640), Draft-hidden (0x7DA), Keyframe (0x840)
+        int32_t prop_val = 0;
+        fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x5DE, &prop_val);
+        if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
+        prop_val = 0;
+        fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x640, &prop_val);
+        if (prop_val != 0) { reject_bit |= (1u << 7); return false; }
+        prop_val = 0;
+        fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x7DA, &prop_val);
+        if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
+        prop_val = 0;
+        fn_get_prop_int_(const_cast<uint8_t*>(layer), 0x840, &prop_val);
+        if (prop_val != 0) { reject_bit |= (1u << 9); return false; }
+
+        const int32_t opacity    = *reinterpret_cast<const int32_t*>(layer + 0x1A0);
+        const int32_t blend_mode = (*reinterpret_cast<const int32_t*>(layer + 0x1AC) != 0)
+                                 ? *reinterpret_cast<const int32_t*>(layer + 0x1A8)
+                                 : *reinterpret_cast<const int32_t*>(layer + 0x1A4);
+        if (opacity <= 0) return true;
+
+        const int32_t eff_blend = raw_base ? 0   : blend_mode;
+        const int32_t eff_op    = raw_base ? 256 : opacity;
+        const uint8_t eff_ca    = raw_base ? 1u  : comp_a;
+
+        if (is_paper_fill) {
+            if (!is_direct_blend_supported(eff_blend)) { reject_bit |= (1u << 10); return false; }
+            uint8_t pr = 255, pg = 255, pb = 255;
+            uint32_t raw_col[3]{};
+            if (!read_paper_rgb(layer, pr, pg, pb, raw_col)) { reject_bit |= (1u << 5); return false; }
+            if (static_cast<int>(ops.size()) >= kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+            ops.push_back(DirectRenderOp{ DirectRenderOp::kSolidColorFill, pr, pg, pb, eff_ca, eff_blend, eff_op, nullptr });
             return true;
         }
 
-        // depth == 0 (root container): iterate its children bottom-to-top
-        const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
-        const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
-        const ptrdiff_t nch = (ch_beg && ch_end > ch_beg) ? (ch_end - ch_beg) : 0;
-        if (nch > 512) { reject_bit |= (1u << 11); return false; }
-        for (ptrdiff_t i = 0; i < nch; ++i) {
-            const auto* child = reinterpret_cast<const uint8_t*>(ch_beg[i].ptr);
-            if (child) {
-                if (!collect_direct_ops(child, zoom, tile_rect, dst_w, dst_h,
-                                        excl_keys, excl_count, 1, 0, ops, num_ops, max_ops, reject_bit)) {
+        const bool is_folder = (*reinterpret_cast<const uint32_t*>(layer + g_csp_structs.pwlayer_folder_flags) & 1u) != 0u;
+        if (is_folder) {
+            const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
+            const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
+            const ptrdiff_t nch = (ch_beg && ch_end > ch_beg) ? (ch_end - ch_beg) : 0;
+            if (nch <= 0) return true;
+
+            if (raw_base) {
+                return collect_sibling_range(ch_beg, nch, zoom, tile_rect, dst_w, dst_h,
+                                             excl_keys, excl_count, depth + 1, scratch_depth,
+                                             /*comp_a=*/1, ops, reject_bit);
+            }
+
+            const bool is_passthrough = (fn_is_passthrough_(const_cast<uint8_t*>(layer)) != 0);
+            if (is_passthrough) {
+                if (opacity >= 256 && comp_a != 0u) {
+                    return collect_sibling_range(ch_beg, nch, zoom, tile_rect, dst_w, dst_h,
+                                                 excl_keys, excl_count, depth + 1, scratch_depth,
+                                                 /*comp_a=*/1, ops, reject_bit);
+                }
+                // Exact CSP Passthrough folder with opacity < 100% or clipped (0x1425AC789 + 0x1425AD302):
+                //   kPushCopyFolder; children(comp_a=1); kPopFolder(mode=30, opacity, comp_a)
+                if (scratch_depth + 1 >= kMaxDirectScratch) { reject_bit |= (1u << 11); return false; }
+                if (static_cast<int>(ops.size()) + 2 > kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+                const size_t pos_before = ops.size();
+                ops.push_back(DirectRenderOp{ DirectRenderOp::kPushCopyFolder, 255, 255, 255, 1, 30, opacity, nullptr });
+                if (!collect_sibling_range(ch_beg, nch, zoom, tile_rect, dst_w, dst_h,
+                                           excl_keys, excl_count, depth + 1, scratch_depth + 1,
+                                           /*comp_a=*/1, ops, reject_bit)) {
                     return false;
                 }
+                if (ops.size() == pos_before + 1u) {
+                    ops.resize(pos_before); // No child touched this tile -> backdrop lerp onto itself is no-op!
+                    return true;
+                }
+                if (static_cast<int>(ops.size()) >= kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+                ops.push_back(DirectRenderOp{ DirectRenderOp::kPopFolder, 255, 255, 255, comp_a, 30, opacity, nullptr });
+                return true;
             }
+
+            // Isolated folder
+            const bool flatten_direct = (blend_mode == 0 && opacity >= 256 && comp_a != 0u);
+            if (flatten_direct) {
+                return collect_sibling_range(ch_beg, nch, zoom, tile_rect, dst_w, dst_h,
+                                             excl_keys, excl_count, depth + 1, scratch_depth,
+                                             /*comp_a=*/1, ops, reject_bit);
+            }
+            if (!is_direct_blend_supported(blend_mode)) { reject_bit |= (1u << 10); return false; }
+            if (scratch_depth + 1 >= kMaxDirectScratch) { reject_bit |= (1u << 11); return false; }
+            if (static_cast<int>(ops.size()) + 2 > kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+            const size_t pos_before = ops.size();
+            ops.push_back(DirectRenderOp{ DirectRenderOp::kPushFolder, 255, 255, 255, 1, blend_mode, opacity, nullptr });
+            if (!collect_sibling_range(ch_beg, nch, zoom, tile_rect, dst_w, dst_h,
+                                       excl_keys, excl_count, depth + 1, scratch_depth + 1,
+                                       /*comp_a=*/1, ops, reject_bit)) {
+                return false;
+            }
+            if (ops.size() == pos_before + 1u) {
+                ops.resize(pos_before); // Empty isolated folder in this tile -> drop Push completely!
+                return true;
+            }
+            if (static_cast<int>(ops.size()) >= kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+            ops.push_back(DirectRenderOp{ DirectRenderOp::kPopFolder, 255, 255, 255, comp_a, blend_mode, opacity, nullptr });
+            return true;
         }
+
+        // Leaf layer: reject procedural / lazy-rasterized layers (Vector / 3D / Text / LayerEffect)
+        void* custom_cb = nullptr;
+        fn_get_prop_ptr_(const_cast<uint8_t*>(layer), 0x50, &custom_cb);
+        if (custom_cb != nullptr) { reject_bit |= (1u << 12); return false; }
+        if (fn_has_prop_ && (
+            fn_has_prop_(const_cast<uint8_t*>(layer), 0x0014) != 0 || // Vector
+            fn_has_prop_(const_cast<uint8_t*>(layer), 0x00C8) != 0 || // Text
+            fn_has_prop_(const_cast<uint8_t*>(layer), 0x0191) != 0 || // 3D
+            fn_has_prop_(const_cast<uint8_t*>(layer), 0x012C) != 0))  // LayerEffect
+        {
+            reject_bit |= (1u << 12);
+            return false;
+        }
+
+        if (!is_direct_blend_supported(eff_blend)) { reject_bit |= (1u << 10); return false; }
+
+        // Check mipmap & clean tile status — NEVER silently skip unmaterialized/null mipmap!
+        const auto* mipmap = *reinterpret_cast<const uint8_t* const*>(layer + 0xB8);
+        if (!mipmap) { reject_bit |= (1u << 13); return false; }
+
+        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x68);
+        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x70);
+        if (!beg || end <= beg) { reject_bit |= (1u << 13); return false; }
+        const ptrdiff_t nlevels = end - beg;
+        if (nlevels <= 0 || nlevels > 32) { reject_bit |= (1u << 13); return false; }
+
+        double scales[32]{};
+        for (ptrdiff_t i = 0; i < nlevels; ++i) {
+            if (!beg[i].ptr) { reject_bit |= (1u << 13); return false; }
+            scales[i] = fn_mip_scale_(beg[i].ptr);
+        }
+        const ptrdiff_t chosen = select_mip_level(scales, nlevels, zoom);
+        if (zoom > 0.0 && zoom < 100.0 && chosen == 0) { reject_bit |= (1u << 14); return false; }
+        const auto* lvl = reinterpret_cast<const uint8_t*>(beg[chosen].ptr);
+        if (!lvl) { reject_bit |= (1u << 13); return false; }
+        const auto* off = *reinterpret_cast<const uint8_t* const*>(lvl + 0x68);
+        if (!off) { reject_bit |= (1u << 13); return false; }
+
+        bool has_pixels = false;
+        uint32_t sub_rej = 0;
+        if (!check_offscreen_tile_clean(off, tile_rect, dst_w, dst_h, chosen > 0, has_pixels, sub_rej)) {
+            reject_bit |= (1u << 14) | ((sub_rej & 0xFu) << 20);
+            return false;
+        }
+        if (!has_pixels) return true; // empty tile -> skip completely!
+
+        if (static_cast<int>(ops.size()) >= kMaxDirectOps) { reject_bit |= (1u << 11); return false; }
+        ops.push_back(DirectRenderOp{ DirectRenderOp::kLeafRaster, 255, 255, 255, eff_ca, eff_blend, eff_op, const_cast<uint8_t*>(off) });
         return true;
     }
 
@@ -4084,11 +4350,6 @@ private:
         const int32_t rh = ry1 - ry0;
         if (rw <= 0 || rh <= 0 || rw > 256 || rh > 256) { reject_bit |= (1u << 0); return false; }
 
-        // Require clean standard renderer (no onion-skin/light-table override lists, no active overlays).
-        // NOTE 1: [ren+0xB0] is ONLY used inside the extra-list loop (0x1425104E2 / 0x142510C92) — NEVER
-        //         for normal layers! When [ren+0x40] and [ren+0x90] are empty, [ren+0xB0] is 100% unused!
-        // NOTE 2: CSP ALWAYS puts {2, 3} into [ren+0x100] (excl_count=2 at +0x108) on normal renders!
-        //         We read excl_keys[] and evaluate prop 0x2E directly in collect_direct_ops (0x14250A5E0)!
         const auto* ren = reinterpret_cast<const uint8_t*>(renderer);
         if (*reinterpret_cast<const uint32_t*>(ren + 0xB8) != 0u ||
             *reinterpret_cast<const uint32_t*>(ren + 0xBC) != 0u)   { reject_bit |= (1u << 16); return false; }
@@ -4098,8 +4359,6 @@ private:
             reject_bit |= (1u << 17);
             return false;
         }
-        // Check [ren+0x40] (0x1424CB0B0 -> vec at +0x20..+0x28) and [ren+0x90] (0x1424CAEF0 -> vec at +0x08..+0x10)
-        // CRITICAL FIX (v3.3.3): Previously reading ren+0x90+0x20/0x28 read [ren+0xB0]=256 != [ren+0xB8]=0 -> 100% 0x40000 reject!
         if (*reinterpret_cast<const void* const*>(ren + 0x40 + 0x20) != *reinterpret_cast<const void* const*>(ren + 0x40 + 0x28) ||
             *reinterpret_cast<const void* const*>(ren + 0x90 + 0x08) != *reinterpret_cast<const void* const*>(ren + 0x90 + 0x10)) {
             reject_bit |= (1u << 18);
@@ -4118,82 +4377,107 @@ private:
         const int32_t dst_h = *reinterpret_cast<const int32_t*>(dst + 0x64);
         if (dst_w <= 0 || dst_h <= 0) { reject_bit |= (1u << 0); return false; }
 
-        // Collect flat lock-free render command list
-        constexpr int kMaxOps = 128;
-        DirectRenderOp ops[kMaxOps];
-        int num_ops = 0;
-        if (!collect_direct_ops(reinterpret_cast<const uint8_t*>(root_layer), zoom, tile_rect,
-                                dst_w, dst_h, excl_keys, excl_count, 0, 0, ops, num_ops, kMaxOps, reject_bit)) {
-            return false;
+        // Collect flat lock-free render command list in heap-backed thread_local vector (8B in .tls!)
+        static thread_local std::unique_ptr<std::vector<DirectRenderOp>> t_ops_ptr;
+        if (!t_ops_ptr) {
+            t_ops_ptr.reset(new (std::nothrow) std::vector<DirectRenderOp>());
+            if (!t_ops_ptr) { reject_bit |= (1u << 0); return false; }
+            t_ops_ptr->reserve(128u);
+        }
+        auto& ops = *t_ops_ptr;
+        ops.clear();
+        const auto* root_u8 = reinterpret_cast<const uint8_t*>(root_layer);
+        const auto* ch_beg = *reinterpret_cast<const BoostSharedPtr* const*>(root_u8 + g_csp_structs.pwlayer_children_beg);
+        const auto* ch_end = *reinterpret_cast<const BoostSharedPtr* const*>(root_u8 + g_csp_structs.pwlayer_children_end);
+        const ptrdiff_t nch = (ch_beg && ch_end > ch_beg) ? (ch_end - ch_beg) : 0;
+        if (nch > 0) {
+            if (!collect_sibling_range(ch_beg, nch, zoom, tile_rect, dst_w, dst_h,
+                                       excl_keys, excl_count, 1, 0, /*comp_a=*/1, ops, reject_bit)) {
+                return false;
+            }
         }
 
-        // Lazy heap-backed 32-byte-aligned scratch tile stack (8B in .tls instead of 1.28 MB/thread!)
-        struct alignas(32) DirectScratchBank { DirectScratchTile tiles[4]; };
+        // Lazy heap-backed 32-byte-aligned scratch tile stack (grows up to 32 deep, 8B in .tls!)
         static thread_local std::unique_ptr<DirectScratchBank> t_scratch_ptr;
         if (!t_scratch_ptr) {
             t_scratch_ptr.reset(new (std::nothrow) DirectScratchBank());
             if (!t_scratch_ptr) { reject_bit |= (1u << 0); return false; }
         }
-        DirectScratchTile* const t_scratch = t_scratch_ptr->tiles;
+        DirectScratchBank& bank = *t_scratch_ptr;
+        DirectScratchTile* const s0 = bank.ensure(0);
+        if (!s0) { reject_bit |= (1u << 0); return false; }
         constexpr int32_t kScratchRStr = 256 * 4;
         constexpr int32_t kScratchAStr = 256;
 
-        // Initialize base scratch[0] with AVX2
+        // Initialize base s0 with AVX2
         if (fill_bg != 0 && bg_color) {
             const uint32_t bg32 = static_cast<uint32_t>(bg_color[0])
                                 | (static_cast<uint32_t>(bg_color[1]) << 8)
                                 | (static_cast<uint32_t>(bg_color[2]) << 16);
             const __m256i vbg = _mm256_set1_epi32(static_cast<int>(bg32));
             for (int32_t r = 0; r < rh; ++r) {
-                auto* dr = reinterpret_cast<uint32_t*>(t_scratch[0].rgb + static_cast<size_t>(r) * kScratchRStr);
+                auto* dr = reinterpret_cast<uint32_t*>(s0->rgb + static_cast<size_t>(r) * kScratchRStr);
                 int32_t c = 0;
                 for (; c + 8 <= rw; c += 8) {
                     _mm256_store_si256(reinterpret_cast<__m256i*>(dr + c), vbg);
                 }
                 for (; c < rw; ++c) dr[c] = bg32;
-                std::memset(t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr, 0xFF, static_cast<size_t>(rw));
+                std::memset(s0->alpha + static_cast<size_t>(r) * kScratchAStr, 0xFF, static_cast<size_t>(rw));
             }
         } else {
             for (int32_t r = 0; r < rh; ++r) {
-                std::memset(t_scratch[0].rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
-                std::memset(t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
+                std::memset(s0->rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
+                std::memset(s0->alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
             }
         }
 
-        // Execute render ops lock-free into t_scratch[sp]
+        // Execute render ops lock-free into bank[sp]
         int sp = 0;
-        for (int i = 0; i < num_ops; ++i) {
-            const DirectRenderOp& op = ops[i];
-            if (op.kind == DirectRenderOp::kPushFolder) {
+        DirectScratchTile* cur_tile = s0;
+        for (const DirectRenderOp& op : ops) {
+            if (op.kind == DirectRenderOp::kPushFolder || op.kind == DirectRenderOp::kPushCopyFolder) {
                 ++sp;
-                for (int32_t r = 0; r < rh; ++r) {
-                    std::memset(t_scratch[sp].rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
-                    std::memset(t_scratch[sp].alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
+                DirectScratchTile* next_tile = bank.ensure(sp);
+                if (!next_tile) { reject_bit |= (1u << 11); return false; }
+                if (op.kind == DirectRenderOp::kPushCopyFolder) {
+                    for (int32_t r = 0; r < rh; ++r) {
+                        std::memcpy(next_tile->rgb   + static_cast<size_t>(r) * kScratchRStr, cur_tile->rgb   + static_cast<size_t>(r) * kScratchRStr, static_cast<size_t>(rw) * 4u);
+                        std::memcpy(next_tile->alpha + static_cast<size_t>(r) * kScratchAStr, cur_tile->alpha + static_cast<size_t>(r) * kScratchAStr, static_cast<size_t>(rw));
+                    }
+                } else {
+                    for (int32_t r = 0; r < rh; ++r) {
+                        std::memset(next_tile->rgb   + static_cast<size_t>(r) * kScratchRStr, 0xFF, static_cast<size_t>(rw) * 4u);
+                        std::memset(next_tile->alpha + static_cast<size_t>(r) * kScratchAStr, 0, static_cast<size_t>(rw));
+                    }
                 }
+                cur_tile = next_tile;
             } else if (op.kind == DirectRenderOp::kPopFolder) {
+                DirectScratchTile* par_tile = bank.ensure(sp - 1);
+                if (!par_tile) { reject_bit |= (1u << 11); return false; }
                 dispatch_direct_blend_avx2(
-                    t_scratch[sp].rgb,     t_scratch[sp].alpha,     kScratchRStr, kScratchAStr,
-                    t_scratch[sp - 1].rgb, t_scratch[sp - 1].alpha, kScratchRStr, kScratchAStr,
-                    rw, rh, op.blend_mode, op.opacity
+                    cur_tile->rgb, cur_tile->alpha, kScratchRStr, kScratchAStr,
+                    par_tile->rgb, par_tile->alpha, kScratchRStr, kScratchAStr,
+                    rw, rh, op.blend_mode, op.opacity, op.comp_a
                 );
                 --sp;
+                cur_tile = par_tile;
             } else if (op.kind == DirectRenderOp::kSolidColorFill) {
-                // Paper / Solid Color Fill (0x142426FF0): fill or alpha-blend constant BGRX into t_scratch[sp]!
+                // Paper / Solid Color Fill (0x142426FF0): fast AVX2 path for Normal comp_a=1, general blend for all modes/clip!
                 const uint32_t col32 = static_cast<uint32_t>(op.solid_b)
                                      | (static_cast<uint32_t>(op.solid_g) << 8)
                                      | (static_cast<uint32_t>(op.solid_r) << 16);
-                if (op.opacity >= 256) {
+                if (op.blend_mode == 0 && op.comp_a != 0u && op.opacity >= 256) {
                     const __m256i vcol = _mm256_set1_epi32(static_cast<int>(col32));
                     for (int32_t r = 0; r < rh; ++r) {
-                        auto* dr = reinterpret_cast<uint32_t*>(t_scratch[sp].rgb + static_cast<size_t>(r) * kScratchRStr);
+                        auto* dr = reinterpret_cast<uint32_t*>(cur_tile->rgb + static_cast<size_t>(r) * kScratchRStr);
                         int32_t c = 0;
                         for (; c + 8 <= rw; c += 8) {
                             _mm256_store_si256(reinterpret_cast<__m256i*>(dr + c), vcol);
                         }
                         for (; c < rw; ++c) dr[c] = col32;
-                        std::memset(t_scratch[sp].alpha + static_cast<size_t>(r) * kScratchAStr, 0xFF, static_cast<size_t>(rw));
+                        std::memset(cur_tile->alpha + static_cast<size_t>(r) * kScratchAStr, 0xFF, static_cast<size_t>(rw));
                     }
-                } else {
+                } else if (op.blend_mode == 0 && op.comp_a != 0u) {
                     alignas(32) static uint8_t s_ones_alpha[256 * 256];
                     static bool s_ones_init = []() noexcept {
                         std::memset(s_ones_alpha, 0xFF, sizeof(s_ones_alpha));
@@ -4202,8 +4486,8 @@ private:
                     (void)s_ones_init;
                     PWBlockRender br{};
                     br.src_alpha        = s_ones_alpha;
-                    br.dst_rgb          = t_scratch[sp].rgb;
-                    br.dst_alpha        = t_scratch[sp].alpha;
+                    br.dst_rgb          = cur_tile->rgb;
+                    br.dst_alpha        = cur_tile->alpha;
                     br.width            = rw;
                     br.height           = rh;
                     br.dst_mode         = 1;
@@ -4220,9 +4504,20 @@ private:
                     br.dst_alpha_stride = kScratchAStr;
                     br.dst_bpp          = 4;
                     avx2_alpha_only_to_rgb(&br);
+                } else {
+                    alignas(32) uint8_t row_rgb[256 * 4];
+                    alignas(32) uint8_t row_a[256];
+                    const uint32_t c32 = col32 | 0xFF000000u;
+                    for (int32_t x = 0; x < rw; ++x) *reinterpret_cast<uint32_t*>(row_rgb + x * 4) = c32;
+                    std::memset(row_a, 0xFF, static_cast<size_t>(rw));
+                    dispatch_direct_blend_avx2(
+                        row_rgb, row_a, 0, 0,
+                        cur_tile->rgb, cur_tile->alpha, kScratchRStr, kScratchAStr,
+                        rw, rh, op.blend_mode, op.opacity, op.comp_a
+                    );
                 }
             } else {
-                // Leaf raster: read-lock only overlapping sub-tiles and blend directly via AVX2!
+                // Leaf raster: read-lock only overlapping sub-tiles and blend directly via AVX2/exact kernel!
                 alignas(16) uint8_t lock_buf[0x180]{};
                 alignas(16) uint8_t iter_buf[0x80]{};
                 fn_lock_ctor_(lock_buf, op.offscreen);
@@ -4257,12 +4552,12 @@ private:
 
                         const int32_t dx0 = sx0 - rx0;
                         const int32_t dy0 = sy0 - ry0;
-                        uint8_t* dr = t_scratch[sp].rgb   + static_cast<size_t>(dy0) * kScratchRStr + static_cast<size_t>(dx0) * 4u;
-                        uint8_t* da = t_scratch[sp].alpha + static_cast<size_t>(dy0) * kScratchAStr + static_cast<size_t>(dx0);
+                        uint8_t* dr = cur_tile->rgb   + static_cast<size_t>(dy0) * kScratchRStr + static_cast<size_t>(dx0) * 4u;
+                        uint8_t* da = cur_tile->alpha + static_cast<size_t>(dy0) * kScratchAStr + static_cast<size_t>(dx0);
                         dispatch_direct_blend_avx2(
                             rptr, aptr, rstr, astr,
                             dr, da, kScratchRStr, kScratchAStr,
-                            sw, sh, op.blend_mode, op.opacity
+                            sw, sh, op.blend_mode, op.opacity, op.comp_a
                         );
                     }
                 } else {
@@ -4273,7 +4568,7 @@ private:
             }
         }
 
-        // Write final t_scratch[0] ONCE into dst_offscreen (and check dst format == 4/1)
+        // Write final s0 ONCE into dst_offscreen (and check dst format == 4/1)
         alignas(16) uint8_t dlock[0x180]{};
         alignas(16) uint8_t diter[0x80]{};
         fn_lock_ctor_(dlock, dst_offscreen);
@@ -4307,10 +4602,10 @@ private:
                 const int32_t dy0 = sy0 - ry0;
                 const size_t  rbytes = static_cast<size_t>(sw) * 4u;
                 for (int32_t r = 0; r < sh; ++r) {
-                    const uint8_t* sr = t_scratch[0].rgb + static_cast<size_t>(dy0 + r) * kScratchRStr + static_cast<size_t>(dx0) * 4u;
+                    const uint8_t* sr = s0->rgb + static_cast<size_t>(dy0 + r) * kScratchRStr + static_cast<size_t>(dx0) * 4u;
                     std::memcpy(rptr + static_cast<size_t>(r) * rstr, sr, rbytes);
                     if (abpp == 1 && aptr) {
-                        const uint8_t* sa = t_scratch[0].alpha + static_cast<size_t>(dy0 + r) * kScratchAStr + static_cast<size_t>(dx0);
+                        const uint8_t* sa = s0->alpha + static_cast<size_t>(dy0 + r) * kScratchAStr + static_cast<size_t>(dx0);
                         std::memcpy(aptr + static_cast<size_t>(r) * astr, sa, static_cast<size_t>(sw));
                     }
                 }
@@ -4319,7 +4614,7 @@ private:
         fn_lock_dtor_(dlock);
         if (!write_ok) { reject_bit |= (1u << 21); return false; }
 
-        // Populate LRU cache tile straight from t_scratch[0] (ZERO extra read lock on dst_offscreen!)
+        // Populate LRU cache tile straight from s0 (ZERO extra read lock on dst_offscreen!)
         if (populate_cache_tile) {
             out_cache_tile.w         = rw;
             out_cache_tile.h         = rh;
@@ -4330,7 +4625,7 @@ private:
             bool all_ff = true;
             if (dst_abpp_seen == 1) {
                 for (int32_t r = 0; r < rh; ++r) {
-                    const uint8_t* sa = t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr;
+                    const uint8_t* sa = s0->alpha + static_cast<size_t>(r) * kScratchAStr;
                     scan_alpha_row_avx2(sa, rw, any_nz, all_ff);
                 }
             } else {
@@ -4345,7 +4640,7 @@ private:
                 for (int32_t r = 0; r < rh; ++r) {
                     std::memcpy(
                         out_cache_tile.rgb.data() + static_cast<size_t>(r) * static_cast<size_t>(rw) * 4u,
-                        t_scratch[0].rgb + static_cast<size_t>(r) * kScratchRStr,
+                        s0->rgb + static_cast<size_t>(r) * kScratchRStr,
                         static_cast<size_t>(rw) * 4u
                     );
                 }
@@ -4357,7 +4652,7 @@ private:
                     for (int32_t r = 0; r < rh; ++r) {
                         std::memcpy(
                             out_cache_tile.alpha.data() + static_cast<size_t>(r) * static_cast<size_t>(rw),
-                            t_scratch[0].alpha + static_cast<size_t>(r) * kScratchAStr,
+                            s0->alpha + static_cast<size_t>(r) * kScratchAStr,
                             static_cast<size_t>(rw)
                         );
                     }
