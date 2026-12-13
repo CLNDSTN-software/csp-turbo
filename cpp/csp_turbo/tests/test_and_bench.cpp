@@ -18983,6 +18983,100 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             eng_mt.release_all();
         }
 
+        // 4e. Async Pre-Planner (Phase 2): background OS-thread CPU preplan + tile staging + pre-built
+        //     resamples MUST produce 0-diff parity vs synchronous render on BOTH cold and warm frames!
+        {
+            gp::SurfaceTable ptbl;
+            MockTileDataSource psrc;
+            gp::FrameScene psc{};
+            psc.canvas_w = 1024; psc.canvas_h = 1024; psc.doc_id = 7777ULL;
+            gp::LayerState pp{}; pp.kind = gp::NodeKind::Paper; pp.opacity = 256u; pp.paper_bgr = 0x001E1612u; pp.layer_id = 1ULL;
+            psc.layers.push_back(pp);
+            for (int k = 0; k < 6; ++k) {
+                gp::SurfaceDesc sd{};
+                sd.stable_key = 8800ULL + static_cast<uint64_t>(k);
+                sd.num_levels = 1u;
+                sd.levels[0].w = 1024; sd.levels[0].h = 1024; sd.levels[0].tiles_x = 4; sd.levels[0].tiles_y = 4; sd.levels[0].valid = true;
+                sd.bbox_x0 = (k % 2) * 256; sd.bbox_y0 = (k / 3) * 256; sd.bbox_x1 = 1024; sd.bbox_y1 = 1024;
+                std::vector<uint32_t> px(65536u);
+                const uint32_t col = 0x90000000u | (static_cast<uint32_t>(50 + k * 30) << 16) |
+                                     (static_cast<uint32_t>(200 - k * 20) << 8) | static_cast<uint32_t>(70 + k * 25);
+                for (uint32_t i = 0; i < 65536u; ++i) px[i] = col ^ ((i & 63u) << 2);
+                for (int ty = sd.bbox_y0 / 256; ty < 4; ++ty) {
+                    for (int tx = sd.bbox_x0 / 256; tx < 4; ++tx) {
+                        sd.occ_lvl0.set(ty * 4 + tx);
+                        psrc.map[sd.stable_key].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = px;
+                    }
+                }
+                const gp::SurfaceId sid = ptbl.upsert(sd);
+                gp::LayerState nl{}; nl.kind = gp::NodeKind::Raster; nl.blend = (k % 2 == 0) ? 0u : 8u; nl.opacity = 190u;
+                nl.color = sid; nl.flags = gp::kNodeHasAffine; nl.affine_idx = static_cast<uint32_t>(k); nl.layer_id = 10ULL + static_cast<uint64_t>(k);
+                psc.affines.push_back(LayerAffine2x3{ 0.96, -0.05 * (k + 1), 14.0 * k, 0.05 * (k + 1), 0.96, 8.0 * k });
+                psc.layers.push_back(nl);
+            }
+
+            gp::GpuPlaybackEngine eng_sync, eng_async;
+            chk(eng_sync.init(dev, ctx, 61ULL, 256ULL << 20), "eng_sync init");
+            chk(eng_async.init(dev, ctx, 62ULL, 256ULL << 20), "eng_async init");
+            gp::ViewWindow pwin{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
+            gp::CompileOptions popt{ true, true, true, false };
+
+            FastCanvasPool leaf_pool;
+            leaf_pool.init(4u);
+            auto leaf_for = [&](size_t count, auto&& fn) {
+                struct Box { decltype(&fn) p; } box{ &fn };
+                leaf_pool.dispatch_leaf(static_cast<int32_t>(count),
+                    [](void* b, int32_t i) { (*reinterpret_cast<Box*>(b)->p)(static_cast<size_t>(i)); },
+                    &box, 4u);
+            };
+
+            // Pass 1 (Cold VRAM with async tile staging on background OS thread)
+            gp::GpuPlaybackEngine::PreplannedFrame pre{};
+            chk(eng_async.prepare_async_preplan(psc, ptbl, pwin, psrc, popt, pre), "prepare_async_preplan cold");
+            std::thread wt1([&]() { eng_async.run_async_preplan_cpu(pre, psc, ptbl, psrc, leaf_for); });
+            wt1.join();
+            const size_t staged_cold = pre.staged.size();
+            auto ra1 = eng_async.finish_preplanned_render(pre, psc, ptbl, psrc, 2000u, false, leaf_for);
+            auto rs1 = eng_sync.render(psc, ptbl, pwin, psrc, 2000u, popt, false, leaf_for);
+            std::vector<uint32_t> pa1, ps1; int32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+            chk(ra1.ok && rs1.ok && staged_cold > 0u &&
+                eng_async.readback_frame_bgra(pa1, w1, h1) && eng_sync.readback_frame_bgra(ps1, w2, h2) && pa1 == ps1,
+                "E82 Async Preplan cold-staging 0-diff vs sync");
+
+            // Pass 2 (Warm VRAM: advance affine transforms -> zero staging, pre-built resamples on worker!)
+            for (auto& xf : psc.affines) { xf.tx += 9.5; xf.ty -= 6.25; }
+            chk(eng_async.prepare_async_preplan(psc, ptbl, pwin, psrc, popt, pre), "prepare_async_preplan warm");
+            std::thread wt2([&]() { eng_async.run_async_preplan_cpu(pre, psc, ptbl, psrc, leaf_for); });
+            wt2.join();
+            const bool prepped_warm = pre.resamples_prepped && pre.staged.empty();
+            auto ra2 = eng_async.finish_preplanned_render(pre, psc, ptbl, psrc, 2000u, false, leaf_for);
+            auto rs2 = eng_sync.render(psc, ptbl, pwin, psrc, 2000u, popt, false, leaf_for);
+            std::vector<uint32_t> pa2, ps2;
+            chk(ra2.ok && rs2.ok && prepped_warm &&
+                eng_async.readback_frame_bgra(pa2, w1, h1) && eng_sync.readback_frame_bgra(ps2, w2, h2) && pa2 == ps2,
+                "E82 Async Preplan warm-resamples 0-diff vs sync");
+
+            // Pass 3 (Cancel path: prepare + run + cancel -> no leaked memos, subsequent sync render 0-diff)
+            for (auto& xf : psc.affines) { xf.tx += 4.0; }
+            chk(eng_async.prepare_async_preplan(psc, ptbl, pwin, psrc, popt, pre), "prepare_async_preplan cancel");
+            eng_async.run_async_preplan_cpu(pre, psc, ptbl, psrc, leaf_for);
+            eng_async.cancel_preplan(pre);
+            auto ra3 = eng_async.render(psc, ptbl, pwin, psrc, 2000u, popt, false, leaf_for);
+            auto rs3 = eng_sync.render(psc, ptbl, pwin, psrc, 2000u, popt, false, leaf_for);
+            std::vector<uint32_t> pa3, ps3;
+            chk(ra3.ok && rs3.ok &&
+                eng_async.readback_frame_bgra(pa3, w1, h1) && eng_sync.readback_frame_bgra(ps3, w2, h2) && pa3 == ps3,
+                "E82 Async Preplan cancel + fallback 0-diff vs sync");
+
+            if (pa1 == ps1 && pa2 == ps2 && pa3 == ps3 && staged_cold > 0u && prepped_warm) {
+                std::printf("  [PASS] E82 Async Pre-Planner (cold staged=%zu, warm pre-resamp=%u, cancel=OK: 0 diff!)\n",
+                            staged_cold, ra2.stats.resample_jobs);
+            }
+            leaf_pool.shutdown();
+            eng_sync.release_all();
+            eng_async.release_all();
+        }
+
         // 5. 2D Affine Keyframe GPU Resample + Epoch Invalidation + Strict 64 MB VRAM LRU Budget
         {
             gp::FrameScene sc{};
