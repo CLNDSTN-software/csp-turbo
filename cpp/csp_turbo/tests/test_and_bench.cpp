@@ -18763,6 +18763,155 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             eng_ref.release_all();
         }
 
+        // 4b. Deep Nesting (16 nested isolated folders + clip-to-below @ stack depth 17) GPU vs CPU Ref Parity
+        {
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 42ULL;
+            gp::LayerState np{}; np.kind = gp::NodeKind::Paper; np.blend = 0u; np.opacity = 256u;
+            np.paper_bgr = 0x00202838u; np.layer_id = 1ULL;
+            sc.layers.push_back(np);
+
+            constexpr uint32_t kNestLevels = 16u;
+            const uint8_t nest_blends[4] = { 0u, 2u, 8u, 14u }; // Normal, Multiply, Screen, Overlay
+            for (uint32_t lv = 0u; lv < kNestLevels; ++lv) {
+                gp::LayerState f{};
+                f.kind = gp::NodeKind::FolderIsolated;
+                f.blend = nest_blends[lv % 4u];
+                f.opacity = static_cast<uint16_t>(200u + (lv % 4u) * 14u);
+                f.layer_id = 100ULL + lv;
+                sc.layers.push_back(f);
+            }
+            // Deepest leaf base + clipped layer inside 16th isolated folder (17 VM stack pushes!)
+            gp::LayerState b_leaf{}; b_leaf.kind = gp::NodeKind::Raster; b_leaf.blend = 0u; b_leaf.opacity = 240u;
+            b_leaf.color = sid_base; b_leaf.layer_id = 200ULL;
+            gp::LayerState c_leaf{}; c_leaf.kind = gp::NodeKind::Raster; c_leaf.blend = 12u; c_leaf.opacity = 210u;
+            c_leaf.flags = gp::kNodeClipped; c_leaf.color = sid_clip1; c_leaf.layer_id = 201ULL;
+            sc.layers.push_back(b_leaf);
+            sc.layers.push_back(c_leaf);
+            const uint32_t total_end = static_cast<uint32_t>(sc.layers.size());
+            for (uint32_t lv = 0u; lv < kNestLevels; ++lv) {
+                sc.layers[1u + lv].subtree_end = total_end;
+            }
+
+            gp::GpuPlaybackEngine eng_deep;
+            chk(eng_deep.init(dev, ctx, 42ULL, 64ULL << 20), "eng_deep init");
+            gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            gp::CompileOptions o_off{ false, false, false, false };
+            auto r_gpu = eng_deep.render(sc, surf_tbl, win, msrc, 500u, o_off, false, [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+            std::vector<uint32_t> gpu_px; int32_t gw = 0, gh = 0;
+            chk(r_gpu.ok && eng_deep.readback_frame_bgra(gpu_px, gw, gh) && gw == 256 && gh == 256, "16-level deep GPU render");
+
+            // Compile same plan and execute via CPU reference interpreter (`ref_interpret_tile`)
+            struct DeepRefResolver final : gp::PageResolver {
+                gp::SurfaceId b_sid, c_sid;
+                gp::TilePageFacts resolve_color(gp::SurfaceId sid, gp::Lod, gp::TileXY) const noexcept override {
+                    gp::TilePageFacts f{};
+                    f.ref = (sid == b_sid) ? gp::PageRef::make_src(0u, 0u, 0u, 0u) : gp::PageRef::make_src(0u, 0u, 1u, 0u);
+                    f.pixel_hash = sid.v;
+                    return f;
+                }
+                gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override { return {}; }
+                gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+                gp::PageRef reserve_memo(gp::ContentKey) noexcept override { return gp::PageRef::transparent(); }
+                bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+            } d_res;
+            d_res.b_sid = sid_base; d_res.c_sid = sid_clip1;
+            gp::MemoHistory d_hist{};
+            gp::FramePlan d_plan{};
+            gp::compile_frame(sc, surf_tbl, win, d_res, d_hist, o_off, d_plan);
+
+            gp::CpuPageStore d_store{};
+            d_store.color_pages[gp::PageRef::make_src(0u, 0u, 0u, 0u).bits] =
+                msrc.map[100ULL].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })];
+            d_store.color_pages[gp::PageRef::make_src(0u, 0u, 1u, 0u).bits] =
+                msrc.map[102ULL].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })];
+            std::vector<uint32_t> cpu_px;
+            chk(d_plan.programs.size() == 1u, "16-level deep plan generated 1 tile program");
+            if (d_plan.programs.size() == 1u) {
+                gp::ref_interpret_tile(d_plan.programs[0], d_plan.ops, d_store, cpu_px);
+            }
+            const bool exact = (gpu_px.size() == cpu_px.size() && gpu_px == cpu_px);
+            bool non_bg = false;
+            for (uint32_t px : gpu_px) {
+                if ((px & 0x00FFFFFFu) != 0x00202838u) { non_bg = true; break; }
+            }
+            chk(exact && non_bg, "16-level deep isolated folder + clip-to-below GPU == CPU ref bit-exact (0 diff)");
+            if (exact && non_bg) {
+                std::printf("  [PASS] E82 Deep Nesting (16 isolated folders + clip @ depth 17: GPU == CPU 0 diff, ops=%u)\n",
+                            d_plan.programs.empty() ? 0u : d_plan.programs[0].op_count);
+            }
+            eng_deep.release_all();
+        }
+
+        // 4c. Nested Passthrough Folders with Opacity < 100% (PushCopy + Mode 30 exact lerp vs Isolated & Inline)
+        {
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 300ULL;
+            gp::LayerState paper{};
+            paper.kind = gp::NodeKind::Paper; paper.opacity = 256u; paper.paper_bgr = 0x00406080u; paper.layer_id = 1ULL;
+            sc.layers.push_back(paper);
+            // Outer Passthrough @ 220/256 (~86%) containing Inner Passthrough @ 220/256 containing Multiply child
+            gp::LayerState pf1{};
+            pf1.kind = gp::NodeKind::FolderPassthrough; pf1.blend = 30u; pf1.opacity = 220u; pf1.layer_id = 2ULL;
+            pf1.subtree_end = 4u;
+            sc.layers.push_back(pf1);
+            gp::LayerState pf2{};
+            pf2.kind = gp::NodeKind::FolderPassthrough; pf2.blend = 30u; pf2.opacity = 220u; pf2.layer_id = 3ULL;
+            pf2.subtree_end = 4u;
+            sc.layers.push_back(pf2);
+            gp::LayerState ch{};
+            ch.kind = gp::NodeKind::Raster; ch.blend = 2u; /*Multiply — MUST interact with paper backdrop!*/
+            ch.opacity = 256u; ch.color = sid_base; ch.layer_id = 4ULL;
+            sc.layers.push_back(ch);
+
+            gp::GpuPlaybackEngine eng_pf;
+            chk(eng_pf.init(dev, ctx, 43ULL, 64ULL << 20), "eng_pf init");
+            gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            gp::CompileOptions o_off{ false, false, false, false };
+            auto r_pf = eng_pf.render(sc, surf_tbl, win, msrc, 500u, o_off, false,
+                                      [](size_t n, auto&& fn){ for (size_t i=0;i<n;++i) fn(i); });
+            std::vector<uint32_t> gpu_px; int32_t gw = 0, gh = 0;
+            chk(r_pf.ok && eng_pf.readback_frame_bgra(gpu_px, gw, gh) && gw == 256 && gh == 256, "Nested Passthrough <100% GPU render");
+
+            struct PfRes final : gp::PageResolver {
+                gp::SurfaceId b_sid;
+                gp::TilePageFacts resolve_color(gp::SurfaceId s, gp::Lod, gp::TileXY) const noexcept override {
+                    gp::TilePageFacts f{};
+                    if (s == b_sid) {
+                        f.ref = gp::PageRef::make_src(0u, 0u, 0u, 0u);
+                        f.pixel_hash = s.v;
+                    }
+                    return f;
+                }
+                gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override { return {}; }
+                gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+                gp::PageRef reserve_memo(gp::ContentKey) noexcept override { return gp::PageRef::transparent(); }
+                bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+            } pf_res;
+            pf_res.b_sid = sid_base;
+            gp::MemoHistory pf_hist{};
+            gp::FramePlan pf_plan{};
+            gp::compile_frame(sc, surf_tbl, win, pf_res, pf_hist, o_off, pf_plan);
+            gp::CpuPageStore pf_store{};
+            pf_store.color_pages[gp::PageRef::make_src(0u, 0u, 0u, 0u).bits] =
+                msrc.map[100ULL].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })];
+            std::vector<uint32_t> cpu_px;
+            if (pf_plan.programs.size() == 1u) {
+                gp::ref_interpret_tile(pf_plan.programs[0], pf_plan.ops, pf_store, cpu_px);
+            }
+            const bool exact = (gpu_px.size() == cpu_px.size() && gpu_px == cpu_px);
+            // Verify Multiply interacted with paper AND attenuated by 220/256 twice (neither equal to paper nor 100% Multiply)
+            const uint32_t sample_px = gpu_px.empty() ? 0u : gpu_px[64 * 256 + 64];
+            const uint32_t full_mul = gp_blend_pixel(0xFF406080u, msrc.map[100ULL].color_tiles[MockTileDataSource::tkey(gp::Lod{0u}, gp::TileXY{0,0})][64 * 256 + 64], 2u, 256u, 255u, 255u, 1u);
+            chk(exact && sample_px != 0xFF406080u && sample_px != full_mul,
+                "Nested Passthrough <100% (PushCopy + Mode 30) GPU == CPU ref bit-exact and attenuates backdrop blend");
+            if (exact) {
+                std::printf("  [PASS] E82 Nested Passthrough <100%% (PushCopy + Mode 30: GPU == CPU 0 diff, px=0x%08X vs full=0x%08X)\n",
+                            sample_px, full_mul);
+            }
+            eng_pf.release_all();
+        }
+
         // 5. 2D Affine Keyframe GPU Resample + Epoch Invalidation + Strict 64 MB VRAM LRU Budget
         {
             gp::FrameScene sc{};

@@ -18,8 +18,9 @@ namespace csp_turbo::gp {
 // Core Domain Types (Pure C++, zero D3D11, zero CSP struct offsets)
 // ============================================================================
 
-static constexpr uint8_t  kMaxLod   = 5u;   // LOD 0..5 (up to 32x downsample; 8K -> 240x135)
-static constexpr uint32_t kMaxStack = 8u;   // VM register stack depth
+static constexpr uint8_t  kMaxLod       = 5u;   // LOD 0..5 (up to 32x downsample; 8K -> 240x135)
+static constexpr uint32_t kMaxStack     = 32u;  // VM register stack depth (up to 31 simultaneous isolated/clip scopes)
+static constexpr uint32_t kMaxTreeDepth = 64u;  // Max folder tree depth (passthrough + isolated combined)
 static constexpr int32_t  kTileSize = 256;
 
 struct Lod {
@@ -327,11 +328,18 @@ struct SurfaceTable {
 };
 
 enum class NodeKind : uint8_t {
-    Raster         = 0u,
-    Paper          = 1u,
-    FolderInline   = 2u, // Passthrough (or Normal 100% unmasked) — children flattened
-    FolderIsolated = 3u, // Non-passthrough folder (blend != 0, opacity < 256, or masked)
+    Raster            = 0u,
+    Paper             = 1u,
+    FolderInline      = 2u, // Passthrough 100% unmasked unclipped — children flattened directly
+    FolderIsolated    = 3u, // Non-passthrough folder (clears scope buffer to transparent)
+    FolderPassthrough = 4u, // Passthrough folder with opacity < 256, masks, or clip (copies backdrop, blends via Mode 30)
 };
+
+inline bool is_folder_kind(NodeKind k) noexcept {
+    return k == NodeKind::FolderInline ||
+           k == NodeKind::FolderIsolated ||
+           k == NodeKind::FolderPassthrough;
+}
 
 static constexpr uint8_t kNodeClipped   = 1u << 0;
 static constexpr uint8_t kNodeHasAffine = 1u << 1;
@@ -364,7 +372,7 @@ enum IneligibleBit : uint32_t {
     kIneligUnmatSpecial    = 1u << 5, // unmaterialized 3D/Vector/Text/CustomCB
     kIneligColorProof      = 1u << 6, // +0x132C / +0x138 / +0x1330
     kIneligNonRgb8         = 1u << 7,
-    kIneligDeepNesting     = 1u << 8, // stack depth > 8
+    kIneligDeepNesting     = 1u << 8, // tree depth > 64 or isolated/clip stack depth >= 32
     kIneligTooLarge        = 1u << 9, // > 8192x8192
     kIneligDpiNotOne       = 1u << 10,
     kIneligNoRoot          = 1u << 11,
@@ -895,14 +903,14 @@ struct ScopeEmitter {
 
         while (i < end) {
             const LayerState& base = scene.layers[i];
-            const uint32_t base_end = (base.kind == NodeKind::FolderInline || base.kind == NodeKind::FolderIsolated)
+            const uint32_t base_end = is_folder_kind(base.kind)
                                     ? base.subtree_end : (i + 1u);
 
             // Detect Clip-to-Layer-Below group: consecutive siblings immediately following `base` with kNodeClipped!
             uint32_t clip_end = base_end;
             while (clip_end < end && (scene.layers[clip_end].flags & kNodeClipped) != 0u) {
                 const LayerState& cs = scene.layers[clip_end];
-                clip_end = (cs.kind == NodeKind::FolderInline || cs.kind == NodeKind::FolderIsolated)
+                clip_end = is_folder_kind(cs.kind)
                          ? cs.subtree_end : (clip_end + 1u);
             }
             const bool has_clip_group = (clip_end > base_end);
@@ -932,7 +940,7 @@ struct ScopeEmitter {
                             uint32_t ci = base_end;
                             while (ci < clip_end) {
                                 const LayerState& cl = scene.layers[ci];
-                                const uint32_t c_end = (cl.kind == NodeKind::FolderInline || cl.kind == NodeKind::FolderIsolated)
+                                const uint32_t c_end = is_folder_kind(cl.kind)
                                                      ? cl.subtree_end : (ci + 1u);
                                 bool dummy_cov = false;
                                 emit_one_node(cl, ci, c_end, depth + 1u, grp_h, /*comp_a=*/0u, prio, dummy_cov);
@@ -946,7 +954,7 @@ struct ScopeEmitter {
                         uint32_t ci = base_end;
                         while (ci < clip_end) {
                             const LayerState& cl = scene.layers[ci];
-                            const uint32_t c_end = (cl.kind == NodeKind::FolderInline || cl.kind == NodeKind::FolderIsolated)
+                            const uint32_t c_end = is_folder_kind(cl.kind)
                                                  ? cl.subtree_end : (ci + 1u);
                             emit_one_node(cl, ci, c_end, depth + 1u, grp_h, /*comp_a=*/0u, prio, item_opaque_cover);
                             ci = c_end;
@@ -1102,6 +1110,30 @@ struct ScopeEmitter {
 
         if (ls.kind == NodeKind::FolderInline) {
             emit_range(idx + 1u, sub_end, depth, scope_h, /*is_root_scope=*/false);
+            return;
+        }
+
+        if (ls.kind == NodeKind::FolderPassthrough) {
+            // Exact CSP Passthrough folder with opacity < 256, masks, or clip (0x1425AC789 + 0x1425AD302):
+            //   Push(copy_backdrop=1); composite children onto backdrop copy; PopSrc; Masks; Blend(Mode 30, opacity)
+            if (depth + 1u >= kMaxStack) return;
+            const size_t ops_before = tile_ops.size();
+            tile_ops.push_back(TileOp::make(OpCode::Push, 0u, /*copy_backdrop=*/1u));
+            emit_range(idx + 1u, sub_end, depth + 1u, scope_h, /*is_root_scope=*/false);
+            if (tile_ops.size() == ops_before + 1u) {
+                // No child touched this tile -> Mode 30 lerp of backdrop onto itself is a no-op!
+                tile_ops.resize(ops_before);
+                return;
+            }
+            tile_ops.push_back(TileOp::make(OpCode::PopSrc));
+            bool any_mk = false;
+            if (!emit_masks(ls, scope_h, prio, any_mk)) {
+                tile_ops.resize(ops_before);
+                return;
+            }
+            tile_ops.push_back(TileOp::make(OpCode::Blend, 30u, comp_a, 0u, ls.opacity));
+            scope_h.add_u32(0x50415353u);
+            scope_h.add_u32(ls.opacity);
             return;
         }
 
@@ -1334,8 +1366,8 @@ inline void ref_interpret_tile(
             uint32_t mk1 = 255u;
             uint32_t mk2 = 255u;
             uint32_t sp  = 0u;
-            uint32_t stack[8]{ 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu,
-                               0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu };
+            uint32_t stack[kMaxStack];
+            for (uint32_t s = 0u; s < kMaxStack; ++s) stack[s] = 0x00FFFFFFu;
 
             for (uint32_t i = 0u; i < prog.op_count; ++i) {
                 const TileOp& o = all_ops[prog.op_begin + i];
@@ -1365,9 +1397,11 @@ inline void ref_interpret_tile(
                         break;
                     }
                     case OpCode::Push: {
-                        if (sp < 8u) {
+                        if (sp < kMaxStack) {
                             stack[sp++] = acc;
-                            acc = 0x00FFFFFFu;
+                            if ((o.flags() & 1u) == 0u) {
+                                acc = 0x00FFFFFFu;
+                            }
                         }
                         break;
                     }
