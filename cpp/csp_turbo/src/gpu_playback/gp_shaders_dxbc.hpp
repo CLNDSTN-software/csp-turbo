@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace csp_turbo::gp::dxbc {
-static constexpr const char* kSourceSha256 = "272e0f32b15fe3cdc67615bd1df1e5f7e20a75f617f21d42dd25f293c7897d2d";
+static constexpr const char* kSourceSha256 = "184e68208597f84aac057129069836e4bb08d747bdf76751ce4c0d3e0d45031a";
 
 static constexpr uint8_t kTileVmCS[54784] = {
     0x44, 0x58, 0x42, 0x43, 0xDC, 0x8D, 0x28, 0xAA, 0x11, 0xAF, 0xAA, 0x1C, 0x48, 0xA6, 0xC3, 0xD9,

@@ -1,13 +1,16 @@
 #pragma once
 
 #include "gp_blend_kernels.inl"
+#include "gp_lower.hpp"
 #include "../composite_tile_cache.hpp" // LayerAffine2x3, DualHasher128
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -19,6 +22,7 @@ namespace csp_turbo::gp {
 // ============================================================================
 
 static constexpr uint8_t  kMaxLod       = 5u;   // LOD 0..5 (up to 32x downsample; 8K -> 240x135)
+static_assert(kMaxLod <= 7u, "kMaxLod > 7 overflows uint16_t TileOp::org_x/org_y and OccPyramid level tables");
 static constexpr uint32_t kMaxStack     = 32u;  // VM register stack depth (up to 31 simultaneous isolated/clip scopes)
 static constexpr uint32_t kMaxTreeDepth = 64u;  // Max folder tree depth (passthrough + isolated combined)
 static constexpr int32_t  kTileSize = 256;
@@ -155,17 +159,50 @@ inline bool is_blend_mode_supported(uint32_t csp_mode) noexcept {
 // GPU Bytecode Structs (Bit-exact mirrors of HLSL StructuredBuffers)
 // ============================================================================
 
+// Derived from the single GP_OPCODES(X) table in gp_blend_kernels.inl (shared with HLSL `GP_OP_*`).
 enum class OpCode : uint8_t {
-    Src     = 0u,
-    Mask    = 1u,
-    Blend   = 2u,
-    Push    = 3u,
-    PopSrc  = 4u,
-    LoadAcc = 5u,
-    SaveAcc = 6u,
-    SaveSrc = 7u,
-    Store   = 8u,
+#define GP_OP_ENUM(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef) CppName = static_cast<uint8_t>(Id),
+    GP_OPCODES(GP_OP_ENUM)
+#undef GP_OP_ENUM
 };
+
+#define GP_OP_COUNT_ONE(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef) +1u
+static constexpr uint32_t kOpCodeCount = 0u GP_OPCODES(GP_OP_COUNT_ONE);
+#undef GP_OP_COUNT_ONE
+
+// Ids must be dense 0..kOpCodeCount-1 so every switch over OpCode is total.
+#define GP_OP_DENSE(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef)     static_assert(static_cast<uint32_t>(Id) < kOpCodeCount, "GP_OPCODES ids must be dense");
+GP_OPCODES(GP_OP_DENSE)
+#undef GP_OP_DENSE
+
+// Every source-producing op (Src, PopSrc, Adjust) resets mk1 = mk2 = 255 (I-SRC-RESET).
+constexpr bool op_produces_src(OpCode op) noexcept {
+    switch (op) {
+#define GP_OP_CASE(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef) case OpCode::CppName: return (ProducesSrc) != 0;
+        GP_OPCODES(GP_OP_CASE)
+#undef GP_OP_CASE
+    }
+    return false;
+}
+
+// I-QUAD0: only ops whose quad[0] carries a PageRef may resolve PageKind::PendingMemo in the merge pass.
+constexpr bool op_quad0_is_pageref(OpCode op) noexcept {
+    switch (op) {
+#define GP_OP_CASE(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef) case OpCode::CppName: return (Quad0IsPageRef) != 0;
+        GP_OPCODES(GP_OP_CASE)
+#undef GP_OP_CASE
+    }
+    return false;
+}
+
+static_assert(op_produces_src(OpCode::Src) && op_produces_src(OpCode::PopSrc) && op_produces_src(OpCode::Adjust),
+              "I-SRC-RESET: Src/PopSrc/Adjust produce src");
+static_assert(!op_quad0_is_pageref(OpCode::Colorize) && !op_quad0_is_pageref(OpCode::Adjust) &&
+              !op_quad0_is_pageref(OpCode::Blend) && !op_quad0_is_pageref(OpCode::Store),
+              "I-QUAD0: non-page ops never carry PageRef in quad[0]");
+static_assert(op_quad0_is_pageref(OpCode::Src) && op_quad0_is_pageref(OpCode::LoadAcc) &&
+              op_quad0_is_pageref(OpCode::SaveAcc) && op_quad0_is_pageref(OpCode::SaveSrc),
+              "I-QUAD0: memo-bearing ops carry PageRef in quad[0]");
 
 struct TileHdr {
     uint32_t op_begin = 0u;
@@ -339,6 +376,7 @@ enum class NodeKind : uint8_t {
     FolderIsolated    = 3u, // Non-passthrough folder (clears scope buffer to transparent)
     FolderPassthrough = 4u, // Passthrough folder with opacity < 256, masks, or clip (copies backdrop, blends via Mode 30)
 };
+static constexpr uint32_t kNodeKindCount = static_cast<uint32_t>(NodeKind::FolderPassthrough) + 1u;
 
 inline bool is_folder_kind(NodeKind k) noexcept {
     return k == NodeKind::FolderInline ||
@@ -366,23 +404,7 @@ struct LayerState {
     uint32_t  paper_bgr   = 0x00FFFFFFu; // packed B | (G<<8) | (R<<16)
 };
 
-// Eligibility failure reasons (bitmask)
-enum IneligibleBit : uint32_t {
-    kIneligNone            = 0u,
-    kIneligUnsupportedMode = 1u << 0,
-    kIneligCorrectionLayer = 1u << 1,
-    kIneligLayerFx5DE      = 1u << 2,
-    kIneligCustomProp640   = 1u << 3,
-    kIneligMeshKeyframe    = 1u << 4,
-    kIneligUnmatSpecial    = 1u << 5, // unmaterialized 3D/Vector/Text/CustomCB
-    kIneligColorProof      = 1u << 6, // +0x132C / +0x138 / +0x1330
-    kIneligNonRgb8         = 1u << 7,
-    kIneligDeepNesting     = 1u << 8, // tree depth > 64 or isolated/clip stack depth >= 32
-    kIneligTooLarge        = 1u << 9, // > 8192x8192
-    kIneligDpiNotOne       = 1u << 10,
-    kIneligNoRoot          = 1u << 11,
-    kIneligSehFault        = 1u << 12,
-};
+// IneligibleBit lives in gp_lower.hpp (single policy seam).
 
 struct Ineligible {
     uint32_t feature_mask = 0u;
@@ -398,6 +420,8 @@ struct FrameScene {
     int32_t                     canvas_h = 0;
     uint64_t                    doc_id   = 0ULL; // PWCanvasModel*
     Ineligible                  ineligible{};
+    uint32_t                    rung_mask = 0u;  // bit (1 << Rung) for every accepted layer (plan_layer)
+    uint32_t                    mask_dups = 0u;  // duplicate mask slots dropped (I-MASK-UNIQ)
 
     void clear() noexcept {
         layers.clear();
@@ -406,6 +430,8 @@ struct FrameScene {
         canvas_h = 0;
         doc_id   = 0ULL;
         ineligible = Ineligible{};
+        rung_mask = 0u;
+        mask_dups = 0u;
     }
 };
 
@@ -455,6 +481,51 @@ struct TilePageFacts {
     bool     is_uniform   = false;
     bool     missing_want = false; // requested LOD was not resident (caller should stream)
     uint64_t pixel_hash   = 0ULL;  // stable hash of the resident tile's TileIdentity (for ContentKey)
+    TileState state       = TileState::Ready; // Stale => tile_exact = false + MaterializeReq (PR 1C)
+};
+
+// ============================================================================
+// UI-thread capability token + materialize seam (I-UI-TOKEN; no-op until PR 1C)
+// ============================================================================
+
+// Proof that the caller runs on CSP's UI thread. Minted ONLY by `try_ui_token()` after a runtime
+// GetCurrentThreadId() check against the UI thread id latched at hook install. Non-copyable and
+// non-movable, so it cannot be stashed and replayed from a worker thread; pass by const&.
+class UiThreadToken {
+    struct Key { explicit Key() = default; };
+public:
+    UiThreadToken(Key, uint32_t tid) noexcept : tid_(tid) {}
+    UiThreadToken(const UiThreadToken&)            = delete;
+    UiThreadToken(UiThreadToken&&)                 = delete;
+    UiThreadToken& operator=(const UiThreadToken&) = delete;
+    UiThreadToken& operator=(UiThreadToken&&)      = delete;
+    uint32_t tid() const noexcept { return tid_; }
+private:
+    uint32_t tid_ = 0u;
+    friend std::optional<UiThreadToken> try_ui_token_for(uint32_t, uint32_t) noexcept;
+};
+
+// Pure core (testable): refuses an unknown (0) UI thread id or any other thread.
+inline std::optional<UiThreadToken> try_ui_token_for(uint32_t expected_ui_tid, uint32_t current_tid) noexcept {
+    if (expected_ui_tid == 0u || current_tid != expected_ui_tid) return std::nullopt;
+    return std::optional<UiThreadToken>(std::in_place, UiThreadToken::Key{}, current_tid);
+}
+
+inline std::optional<UiThreadToken> try_ui_token(uint32_t expected_ui_tid) noexcept {
+    return try_ui_token_for(expected_ui_tid, static_cast<uint32_t>(::GetCurrentThreadId()));
+}
+
+struct MaterializeReq {
+    SurfaceId sid{};
+    Lod       lod{ 0u };
+    TileXY    tile{ 0, 0 };
+};
+
+struct MaterializeResult {
+    uint32_t tiles_done     = 0u;
+    uint32_t tiles_deferred = 0u; // over gpu_playback_mat_budget_ms; retried next frame
+    uint32_t elapsed_us     = 0u;
+    bool     ok             = true;
 };
 
 // Interface queried by pure `compile_frame` so compiler has zero D3D dependency
@@ -596,6 +667,9 @@ inline void build_layer_precomp(
     const ViewWindow&            win,
     std::vector<LayerPrecomp>&   out
 ) {
+    // I-PRECOMP-TOTAL: every NodeKind needs a rule below (Paper = full window, Raster = bbox/affine,
+    // folders = no own pixels). Adding a NodeKind must update kNodeKindCount AND this function.
+    static_assert(kNodeKindCount == 5u, "build_layer_precomp: add a precomp rule for the new NodeKind");
     const size_t n = scene.layers.size();
     out.assign(n, LayerPrecomp{});
     if (n == 0u || win.empty()) return;
@@ -1565,7 +1639,7 @@ inline void compile_frame_parallel(
         } else {
             for (TileOp op : po.ops) {
                 const PageRef q0{ op.quad[0] };
-                if (q0.kind() == PageKind::PendingMemo) {
+                if (op_quad0_is_pageref(op.op()) && q0.kind() == PageKind::PendingMemo) { // I-QUAD0
                     const uint32_t pidx = q0.pending_idx();
                     const auto& req = po.deferred_memos[pidx];
                     const PageRef real_ref = resolver.reserve_memo(req.key);
@@ -1675,6 +1749,9 @@ struct CpuPageStore {
     }
 };
 
+// Count of opcodes `ref_interpret_tile` refused to execute (reserved Colorize/Adjust or out-of-table ids).
+inline std::atomic<uint64_t> g_ref_unknown_op_total{ 0u };
+
 inline void ref_interpret_tile(
     const TileProgram&          prog,
     std::span<const TileOp>     all_ops,
@@ -1751,6 +1828,14 @@ inline void ref_interpret_tile(
                     }
                     case OpCode::Store: {
                         out_bgra_256x256[py * 256u + px] = acc;
+                        break;
+                    }
+                    case OpCode::Colorize:
+                    case OpCode::Adjust:
+                    default: {
+                        // Reserved / unknown opcode: never silently skipped. Count it (TileVmCS no-ops it)
+                        // so tests and telemetry catch a compiler emitting an op the VM cannot execute.
+                        g_ref_unknown_op_total.fetch_add(1u, std::memory_order_relaxed);
                         break;
                     }
                 }

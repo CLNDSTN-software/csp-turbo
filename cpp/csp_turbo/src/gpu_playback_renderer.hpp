@@ -176,6 +176,10 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint32_t> last_frame_ops{0};
     std::atomic<uint32_t> last_phase{0};
     std::atomic<uint32_t> init_fail_step{0};
+    // Engine 82 lowering seam (gp_lower.hpp): bit (1 << Rung) per accepted layer of the last scene,
+    // and duplicate mask slots dropped by I-MASK-UNIQ.
+    std::atomic<uint32_t> gp_rung_mask{0};
+    std::atomic<uint64_t> gp_mask_dup_total{0};
     static constexpr uint32_t kMaxSessionFrames = 512u;
     std::atomic<uint32_t> session_frame_count{0};
     uint32_t session_total_us[kMaxSessionFrames]{};
@@ -191,6 +195,34 @@ struct GpuPlaybackTelemetry {
 
 class CspTileDataSource final : public gp::TileDataSource {
 public:
+    // Box-downsample one 256x256 alpha-only (abpp=1, rbpp=0) Level-0 tile into a (256>>lk)^2 block.
+    // L0 packs alpha-only tiles as 0x00FFFFFF | (A << 24), so the coarser LOD keeps white RGB and the
+    // rounded box-mean alpha: L1 == box(L0) exactly.
+    static void downsample_mono_alpha_block(
+        const uint8_t* a_plane,
+        int32_t        step,
+        int32_t        sub,
+        uint32_t       area,
+        uint32_t       half_area,
+        uint32_t*      dst_sub,
+        uint32_t       dst_stride_px
+    ) noexcept {
+        for (int32_t oy = 0; oy < sub; ++oy) {
+            const int32_t sy0 = oy * step;
+            uint32_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride_px;
+            for (int32_t ox = 0; ox < sub; ++ox) {
+                const int32_t sx0 = ox * step;
+                uint32_t sa = 0u;
+                for (int32_t ky = 0; ky < step; ++ky) {
+                    const uint8_t* ar = a_plane + static_cast<size_t>(sy0 + ky) * 256u + sx0;
+                    for (int32_t kx = 0; kx < step; ++kx) sa += ar[kx];
+                }
+                const uint32_t oa = (sa + half_area) / area;
+                drow[ox] = 0x00FFFFFFu | (std::min<uint32_t>(oa, 255u) << 24);
+            }
+        }
+    }
+
     using TeLockReadFn   = const uint8_t*(__fastcall*)(void*);
     using TeUnlockReadFn = void(__fastcall*)(void*);
 
@@ -709,6 +741,9 @@ private:
                         }
                     }
                 }
+            } else if (abpp == 1 && rbpp == 0) {
+                // Alpha-only / monochrome tile: matches pack_single_color_tile_seh (0x00FFFFFF | A << 24).
+                downsample_mono_alpha_block(raw, step, sub, area, half_area, dst_sub, dst_stride_px);
             }
             fn_te_unlock_read_(const_cast<uint8_t*>(te));
             return true;
@@ -832,6 +867,11 @@ public:
         paper_cb20_        = g_sym_table.helper_fn<const void*>("Paper::Cb20");
         layer_fx_cb50_     = g_sym_table.helper_fn<const void*>("LayerEffect::Cb50");
     }
+
+    // Engine 82 lowering policy (gp_lower.hpp). Set from the UI thread via GpuPlaybackRenderer::configure()
+    // while no pre-plan is in flight; build_scene() reads it on the same thread.
+    void set_policy(const gp::FeaturePolicy& pol) noexcept { policy_ = pol; }
+    const gp::FeaturePolicy& policy() const noexcept { return policy_; }
 
     bool ready() const noexcept {
         return fn_sp_dtor_ && fn_is_passthrough_ && fn_has_flag_ &&
@@ -1089,8 +1129,8 @@ public:
             out_scene.ineligible.feature_mask |= gp::kIneligNoRoot;
             return false;
         }
-        if (canvas_w > 8192 || canvas_h > 8192) {
-            out_scene.ineligible.feature_mask |= gp::kIneligTooLarge;
+        if (const gp::LayerPlan cp = gp::plan_canvas(canvas_w, canvas_h, policy_); cp.rejected()) {
+            out_scene.ineligible.feature_mask |= cp.inelig;
             return false;
         }
 
@@ -1589,45 +1629,46 @@ private:
             const bool inactive_cel = (lp.flags & 0x310000u) != 0u;
             if (inactive_cel && !ws.census_all_cels) continue;
 
-            if (lp.prop_5de != 0) {
-                ws.scene->ineligible.feature_mask |= gp::kIneligLayerFx5DE;
-                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                return false;
-            }
-            if (lp.prop_640 != 0) {
-                ws.scene->ineligible.feature_mask |= gp::kIneligCustomProp640;
-                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                return false;
-            }
-            if (lp.is_3d || lp.is_vector || lp.is_text) {
-                ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
-                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                return false;
-            }
-
             const ptrdiff_t nch = (lp.ch_beg && lp.ch_end > lp.ch_beg) ? (lp.ch_end - lp.ch_beg) : 0;
             const bool is_folder = (nch > 0) || ((lp.is_fld & 1u) != 0u);
             const bool is_paper  = lp.has_flag10 && paper_cb20_ && (lp.cb20 == paper_cb20_);
 
-            if (lp.has_flag10 && !is_folder && !is_paper && lp.cb20 != nullptr) {
-                ws.scene->ineligible.feature_mask |= gp::kIneligCorrectionLayer;
+            // ---- Single rejection site: gp::plan_layer (gp_lower.hpp) ----
+            gp::LayerFacts facts{};
+            facts.stage            = gp::PlanStage::Header;
+            facts.is_folder        = is_folder;
+            facts.is_paper         = is_paper;
+            facts.inactive_cel     = inactive_cel;
+            facts.has_layer_fx_5de = (lp.prop_5de != 0);
+            facts.has_prop_640     = (lp.prop_640 != 0);
+            facts.is_3d            = lp.is_3d;
+            facts.is_vector        = lp.is_vector;
+            facts.is_text          = lp.is_text;
+            facts.is_correction    = lp.has_flag10 && !is_folder && !is_paper && lp.cb20 != nullptr;
+            // Skip non-visual Audio/Guide tracks BEFORE checking keyframes/blend!
+            facts.is_nonvisual     = !is_folder && !is_paper && !lp.mipmap && !lp.off88 && !lp.mask_98 && !lp.mask_c8 &&
+                                     !lp.has_flag10 && lp.cb50 == nullptr && !lp.is_fx_prop;
+            facts.has_keyframes    = (lp.prop_840 != 0);
+            facts.kf_affine_ok     = lp.has_kf_xf && lp.kf_is_affine;
+            facts.blend_supported  = gp::is_blend_mode_supported(lp.blend_mode);
+            facts.blend_mode       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
+            auto apply_plan = [&](const gp::LayerPlan& pl) noexcept -> void {
+                ws.scene->ineligible.feature_mask |= pl.inelig;
+                ws.scene->ineligible.blend_mask   |= pl.blend_mask;
+                ws.scene->ineligible.first_layer   = reinterpret_cast<uint64_t>(layer);
+            };
+            gp::LayerPlan plan = gp::plan_layer(facts, policy_);
+            if (plan.rejected()) { apply_plan(plan); return false; }
+            if (plan.skipped()) continue;
+            if (plan.xform == gp::XformKind::RenderCache || plan.xform == gp::XformKind::Homography) {
+                // Not implemented until PR 1C / PR 4: a policy that admits it must still fall back.
+                ws.scene->ineligible.feature_mask |= gp::kIneligMeshKeyframe;
                 ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
                 return false;
             }
 
-            // Skip non-visual Audio/Guide tracks BEFORE checking keyframes/blend!
-            if (!is_folder && !is_paper && !lp.mipmap && !lp.off88 && !lp.mask_98 && !lp.mask_c8 &&
-                !lp.has_flag10 && lp.cb50 == nullptr && !lp.is_fx_prop) {
-                continue;
-            }
-
             LayerAffine2x3 node_xf = parent_xf;
-            if (lp.prop_840 != 0) {
-                if (!lp.has_kf_xf || !lp.kf_is_affine) {
-                    ws.scene->ineligible.feature_mask |= gp::kIneligMeshKeyframe;
-                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                    return false;
-                }
+            if (plan.xform == gp::XformKind::Affine) {
                 const LayerAffine2x3 la = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
                 if (lp.kf_from_0834) {
                     // CSP PropID 0x0834 already holds the cumulative world-space keyframe matrix
@@ -1636,13 +1677,6 @@ private:
                 } else if (!la.is_identity()) {
                     node_xf = LayerAffine2x3::mul(parent_xf, la);
                 }
-            }
-
-            if (!gp::is_blend_mode_supported(lp.blend_mode)) {
-                ws.scene->ineligible.feature_mask |= gp::kIneligUnsupportedMode;
-                if (lp.blend_mode < 64u) ws.scene->ineligible.blend_mask |= (1ULL << lp.blend_mode);
-                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                return false;
             }
 
             if (inactive_cel) {
@@ -1656,21 +1690,52 @@ private:
 
             ++(*ws.layers_visible);
 
+            // I-MASK-UNIQ: masks only when enabled ([+0x170]&2 && !([+0x168]>>17 & 1)); [layer+0xC8] is the
+            // LayerLayerMaskMipmap itself (verified @ 0x142340F2B); [layer+0x98] (-> +0xB8 mipmap) is the
+            // legacy fallback and only kept as a secondary slot when it resolves to a DIFFERENT surface.
             gp::SurfaceId m0_sid{ 0u }, m1_sid{ 0u };
-            auto reg_mask = [&](const uint8_t* mo, gp::SurfaceId& out_msid) noexcept -> bool {
-                if (!mo) return true;
-                const uint8_t* m_mip = nullptr;
-                if (!read_ptr_at_seh(mo + 0xB8, m_mip)) return false;
-                bool fmt_bad = false;
-                const bool ok = register_surface_seh(m_mip ? m_mip : mo, m_mip != nullptr, true, *ws.surfaces, out_msid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits);
-                if (!ok && fmt_bad) {
-                    ws.scene->ineligible.feature_mask |= gp::kIneligNonRgb8;
-                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                    return false;
+            bool mask_fmt_bad = false;
+            if (gp::is_mask_enabled(lp.vis, lp.flags)) {
+                if (lp.mask_c8) {
+                    bool fb = false;
+                    if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, ws.allow_surf_cache, ws.surf_cache_hits) && fb) {
+                        mask_fmt_bad = true;
+                    }
                 }
-                return true;
-            };
-            if (!reg_mask(lp.mask_98, m0_sid) || !reg_mask(lp.mask_c8, m1_sid)) return false;
+                if (lp.mask_98 && !mask_fmt_bad) {
+                    const auto* sd0 = m0_sid.valid() ? ws.surfaces->get(m0_sid) : nullptr;
+                    if (sd0 && sd0->num_levels > 0u && sd0->levels[0].offscreen == lp.mask_98) {
+                        ++ws.scene->mask_dups; // +0x98 IS level-0 PWOffscreen of +0xC8 mipmap
+                    } else {
+                        const uint8_t* m_mip = nullptr;
+                        if (!read_ptr_at_seh(lp.mask_98 + 0xB8, m_mip)) return false;
+                        if (gp::mask98_is_distinct(reinterpret_cast<uintptr_t>(lp.mask_c8), reinterpret_cast<uintptr_t>(m_mip))) {
+                            bool fb = false;
+                            if (!register_surface_seh(m_mip ? m_mip : lp.mask_98, m_mip != nullptr, true, *ws.surfaces, m1_sid, fb, ws.allow_surf_cache, ws.surf_cache_hits) && fb) {
+                                mask_fmt_bad = true;
+                            }
+                        } else {
+                            ++ws.scene->mask_dups; // +0x98 -> +0xB8 is the same mipmap as +0xC8
+                        }
+                    }
+                }
+                if (gp::dedup_mask_ids(m0_sid.v, m1_sid.v)) {
+                    ++ws.scene->mask_dups;
+                } else if (m0_sid.valid() && m1_sid.valid()) {
+                    const auto* sd0 = ws.surfaces->get(m0_sid);
+                    const auto* sd1 = ws.surfaces->get(m1_sid);
+                    if (sd0 && sd1 && sd0->num_levels > 0u && sd1->num_levels > 0u &&
+                        sd0->levels[0].offscreen && sd0->levels[0].offscreen == sd1->levels[0].offscreen) {
+                        m1_sid = gp::SurfaceId{ 0u };
+                        ++ws.scene->mask_dups;
+                    }
+                }
+            }
+            facts.stage           = gp::PlanStage::Masks;
+            facts.mask_format_bad = mask_fmt_bad;
+            plan = gp::plan_layer(facts, policy_);
+            if (plan.rejected()) { apply_plan(plan); return false; }
+            if (is_paper || is_folder) ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
 
             const uint16_t eff_op = static_cast<uint16_t>(std::min<uint32_t>(lp.opacity, 256u));
             const uint8_t  cflag  = ((lp.clip_flg & 1u) != 0u) ? gp::kNodeClipped : 0u;
@@ -1722,31 +1787,20 @@ private:
             }
 
             // Leaf raster layer
-            if (lp.cb50 != nullptr) {
-                const bool is_noop_fx = (layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop);
-                if (!is_noop_fx) {
-                    ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
-                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                    return false;
-                }
-            } else if (lp.is_fx_prop) {
-                ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
-                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                return false;
-            }
-
-            if (!lp.mipmap) continue;
-
+            facts.stage               = gp::PlanStage::Leaf;
+            facts.leaf_fx_unsupported = (lp.cb50 != nullptr)
+                ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
+                : lp.is_fx_prop;
+            facts.has_color_mipmap    = (lp.mipmap != nullptr);
             gp::SurfaceId c_sid{ 0u };
-            bool fmt_bad = false;
-            if (!register_surface_seh(lp.mipmap, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits)) {
-                if (fmt_bad) {
-                    ws.scene->ineligible.feature_mask |= gp::kIneligNonRgb8;
-                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                    return false;
-                }
-                continue;
+            if (!facts.leaf_fx_unsupported && facts.has_color_mipmap) {
+                bool fmt_bad = false;
+                facts.color_registered = register_surface_seh(lp.mipmap, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits);
+                facts.color_format_bad = !facts.color_registered && fmt_bad;
             }
+            plan = gp::plan_layer(facts, policy_);
+            if (plan.rejected()) { apply_plan(plan); return false; }
+            if (plan.skipped()) continue;
 
             gp::LayerState ls{};
             ls.layer_id = reinterpret_cast<uint64_t>(layer);
@@ -1761,12 +1815,13 @@ private:
             ls.oy       = lp.layer_oy;
             ls.mox      = lp.mask_ox;
             ls.moy      = lp.mask_oy;
-            if (!node_xf.is_identity()) {
-                if (m0_sid.valid() || m1_sid.valid()) {
-                    ws.scene->ineligible.feature_mask |= gp::kIneligUnmatSpecial;
-                    ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
-                    return false;
-                }
+            facts.stage            = gp::PlanStage::Final;
+            facts.has_world_xform  = !node_xf.is_identity();
+            facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
+            plan = gp::plan_layer(facts, policy_);
+            if (plan.rejected()) { apply_plan(plan); return false; }
+            ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
+            if (facts.has_world_xform) {
                 ls.flags     |= gp::kNodeHasAffine;
                 ls.affine_idx = static_cast<uint32_t>(ws.scene->affines.size());
                 ws.scene->affines.push_back(node_xf);
@@ -1786,6 +1841,7 @@ private:
         }
     }
 
+    gp::FeaturePolicy policy_ = gp::FeaturePolicy::pr1a_default();
     Void1Fn        fn_sp_dtor_        = nullptr;
     Int1Fn         fn_is_passthrough_ = nullptr;
     Int2Fn         fn_has_flag_       = nullptr;
@@ -1867,10 +1923,19 @@ public:
         bool                enabled,
         int32_t             vram_mb,
         uint32_t            first_frame_ms,
-        D3D11FlipPresenter& presenter
+        D3D11FlipPresenter& presenter,
+        uint32_t            feature_mask = 0xFFFFFFFFu
     ) noexcept {
         vram_mb_cfg_        = vram_mb;
         first_frame_ms_cfg_ = std::clamp<uint32_t>(first_frame_ms, 40u, 1000u);
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::pr1a_default(feature_mask);
+        if (pol.policy_hash() != scene_reader_.policy().policy_hash()) {
+            // A kill-switch change re-lowers every layer: no reuse of frames/pre-plans built under the old policy.
+            wait_and_cancel_preplan();
+            scene_reader_.set_policy(pol);
+            invalidate_same_frame_reuse();
+            engine_.invalidate_frame_cache();
+        }
         const bool was = enabled_.exchange(enabled, std::memory_order_acq_rel);
         if (enabled && !was) {
             if (epoch_tbl_) epoch_tbl_->add_extra_user();
@@ -1987,6 +2052,7 @@ public:
         stats.last_layers_total.store(l_tot, std::memory_order_relaxed);
         stats.last_layers_visible.store(l_vis, std::memory_order_relaxed);
         stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+        note_lowering_telemetry(scene_scratch_);
 
         if (!eligible) {
             gp::SessionEffects eff{};
@@ -2447,6 +2513,7 @@ public:
             stats.last_layers_total.store(l_tot, std::memory_order_relaxed);
             stats.last_layers_visible.store(l_vis, std::memory_order_relaxed);
             stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+            note_lowering_telemetry(scene_scratch_);
 
             if (!eligible) {
                 fallback_to_stock(doc_id, presenter);
@@ -2812,6 +2879,11 @@ private:
         session_ = gp::reduce_session(session_, gp::SessionEvent::FrameFailed, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+    }
+
+    void note_lowering_telemetry(const gp::FrameScene& sc) noexcept {
+        stats.gp_rung_mask.store(sc.rung_mask, std::memory_order_relaxed);
+        if (sc.mask_dups != 0u) stats.gp_mask_dup_total.fetch_add(sc.mask_dups, std::memory_order_relaxed);
     }
 
     void invalidate_same_frame_reuse() noexcept {
