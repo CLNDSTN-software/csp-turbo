@@ -41,15 +41,7 @@ int3 gp_page_coord(uint ref, uint2 lp) {
 """
 
 HLSL_TILE_VM_CS_BODY = r"""
-static const uint GP_OP_SRC      = 0u;
-static const uint GP_OP_MASK     = 1u;
-static const uint GP_OP_BLEND    = 2u;
-static const uint GP_OP_PUSH     = 3u;
-static const uint GP_OP_POP_SRC  = 4u;
-static const uint GP_OP_LOAD_ACC = 5u;
-static const uint GP_OP_SAVE_ACC = 6u;
-static const uint GP_OP_SAVE_SRC = 7u;
-static const uint GP_OP_STORE    = 8u;
+// GP_OP_* opcode constants come from GP_OPCODES(X) in gp_blend_kernels.inl (single source of truth).
 
 struct TileHdr {
     uint op_begin;

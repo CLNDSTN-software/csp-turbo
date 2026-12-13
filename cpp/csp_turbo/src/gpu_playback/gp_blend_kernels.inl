@@ -72,6 +72,31 @@
     X(Divide,       36)
 #endif
 
+// X-macro VM opcode table: GP_OPCODES(X) -> X(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef)
+// Single source of truth for `gp::OpCode` (C++), the `GP_OP_*` HLSL constants used by `cs_tile_vm`,
+// `op_produces_src()` and `op_quad0_is_pageref()` (I-QUAD0: only Quad0IsPageRef ops may carry a
+// PendingMemo/PageRef in quad[0]). Colorize/Adjust are reserved (not yet emitted by the compiler).
+#ifndef GP_OPCODES
+#define GP_OPCODES(X) \
+    X(Src,      GP_OP_SRC,       0, 1, 1) \
+    X(Mask,     GP_OP_MASK,      1, 0, 1) \
+    X(Blend,    GP_OP_BLEND,     2, 0, 0) \
+    X(Push,     GP_OP_PUSH,      3, 0, 0) \
+    X(PopSrc,   GP_OP_POP_SRC,   4, 1, 0) \
+    X(LoadAcc,  GP_OP_LOAD_ACC,  5, 0, 1) \
+    X(SaveAcc,  GP_OP_SAVE_ACC,  6, 0, 1) \
+    X(SaveSrc,  GP_OP_SAVE_SRC,  7, 0, 1) \
+    X(Store,    GP_OP_STORE,     8, 0, 0) \
+    X(Colorize, GP_OP_COLORIZE,  9, 0, 0) \
+    X(Adjust,   GP_OP_ADJUST,   10, 1, 0)
+#endif
+
+#ifdef GP_HLSL
+#define GP_OP_HLSL_DECL(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef) static const uint HlslName = (Id);
+GP_OPCODES(GP_OP_HLSL_DECL)
+#undef GP_OP_HLSL_DECL
+#endif
+
 GP_INLINE GP_U32 gp_pack_bgra(GP_U32 b, GP_U32 g, GP_U32 r, GP_U32 a) {
     return (b & 0xFFu) | ((g & 0xFFu) << 8) | ((r & 0xFFu) << 16) | ((a & 0xFFu) << 24);
 }

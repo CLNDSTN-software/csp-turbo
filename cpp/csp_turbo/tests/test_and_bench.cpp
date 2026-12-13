@@ -52,6 +52,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <span>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace csp_turbo;
@@ -11323,7 +11326,11 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, smart_fill_unfill_mode) == 744u, "TurboConfigExt existing field offset shifted!");
             static_assert(offsetof(TurboConfigExt, smart_fill_gap_suggestions) == 748u, "smart_fill_gap_suggestions offset unexpected!");
             static_assert(offsetof(TurboConfigExt, exp_gpu_playback) == 752u, "exp_gpu_playback offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 764u, "TurboConfigExt size unexpected!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_first_frame_ms) == 760u, "gpu_playback_first_frame_ms offset unexpected!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_feature_mask) == 764u, "gpu_playback_feature_mask must be appended at the end!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_mat_budget_ms) == 768u, "gpu_playback_mat_budget_ms offset unexpected!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_lut_vram_mb) == 772u, "gpu_playback_lut_vram_mb offset unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 776u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -19929,6 +19936,355 @@ static int run_resource_optimization_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 PR 1A: pure lowering seam (gp_lower.hpp) + verified bugfixes
+//   T1    plan_layer truth table == legacy walker rejection mask; kill-switch bits force Stock
+//   T2    IsMaskEnabled bit combos; mono (abpp=1, rbpp=0) L0 -> L1..L5 downsample parity
+//   T-A9  mask dedup (+0xC8 direct mipmap vs +0x98 fallback, m1 != m0)
+//   T-A15 ref_interpret_tile unknown-op trap; I-QUAD0 gate; UiThreadToken runtime TID check
+// ============================================================================
+static int run_e82_lower_seam_tests() {
+    std::printf("=== ENGINE 82 PR 1A: LOWERING SEAM (plan_layer) + MASK/MONO/OPCODE FIXES ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] E82-1A: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    struct Outcome {
+        gp::PlanAction action = gp::PlanAction::Accept;
+        uint32_t       inelig = 0u;
+        uint64_t       blend  = 0ULL;
+        bool operator==(const Outcome& o) const noexcept { return action == o.action && inelig == o.inelig && blend == o.blend; }
+    };
+
+    // Verbatim decision order of the pre-PR-1A CspSceneReader::walk_sibling_list for one layer.
+    auto legacy_outcome = [](const gp::LayerFacts& f) noexcept -> Outcome {
+        Outcome o{};
+        auto rej = [&](uint32_t b) { o.action = gp::PlanAction::Reject; o.inelig = b; return o; };
+        if (f.has_layer_fx_5de) return rej(gp::kIneligLayerFx5DE);
+        if (f.has_prop_640) return rej(gp::kIneligCustomProp640);
+        if (f.is_3d || f.is_vector || f.is_text) return rej(gp::kIneligUnmatSpecial);
+        if (f.is_correction) return rej(gp::kIneligCorrectionLayer);
+        if (f.is_nonvisual) { o.action = gp::PlanAction::Skip; return o; }
+        if (f.has_keyframes && !f.kf_affine_ok) return rej(gp::kIneligMeshKeyframe);
+        if (!f.blend_supported) {
+            rej(gp::kIneligUnsupportedMode);
+            if (f.blend_mode < 64u) o.blend = (1ULL << f.blend_mode);
+            return o;
+        }
+        if (f.inactive_cel) return o;
+        if (f.mask_format_bad) return rej(gp::kIneligNonRgb8);
+        if (f.is_paper || f.is_folder) return o;
+        if (f.leaf_fx_unsupported) return rej(gp::kIneligUnmatSpecial);
+        if (!f.has_color_mipmap) { o.action = gp::PlanAction::Skip; return o; }
+        if (f.color_format_bad) return rej(gp::kIneligNonRgb8);
+        if (!f.color_registered) { o.action = gp::PlanAction::Skip; return o; }
+        if (f.has_world_xform && f.has_mask_surface) return rej(gp::kIneligUnmatSpecial);
+        return o;
+    };
+
+    // Same staging as the new walker: Header -> (inactive: done) -> Masks -> (paper/folder: done) -> Leaf -> Final.
+    auto staged_outcome = [](gp::LayerFacts f, const gp::FeaturePolicy& pol, uint32_t* rung_mask) noexcept -> Outcome {
+        Outcome o{};
+        auto take = [&](const gp::LayerPlan& p) { o.action = p.action; o.inelig = p.inelig; o.blend = p.blend_mask; };
+        f.stage = gp::PlanStage::Header;
+        gp::LayerPlan p = gp::plan_layer(f, pol);
+        if (!p.accepted()) { take(p); return o; }
+        if (f.inactive_cel) return o;
+        f.stage = gp::PlanStage::Masks;
+        p = gp::plan_layer(f, pol);
+        if (!p.accepted()) { take(p); return o; }
+        if (f.is_paper || f.is_folder) { if (rung_mask) *rung_mask |= 1u << static_cast<uint32_t>(p.rung); return o; }
+        f.stage = gp::PlanStage::Leaf;
+        p = gp::plan_layer(f, pol);
+        if (!p.accepted()) { take(p); return o; }
+        f.stage = gp::PlanStage::Final;
+        p = gp::plan_layer(f, pol);
+        if (!p.accepted()) { take(p); return o; }
+        if (rung_mask) *rung_mask |= 1u << static_cast<uint32_t>(p.rung);
+        return o;
+    };
+
+    auto facts_from_bits = [](uint32_t m) noexcept {
+        gp::LayerFacts f{};
+        f.is_folder           = (m >> 0) & 1u;
+        f.is_paper            = (m >> 1) & 1u;
+        f.inactive_cel        = (m >> 2) & 1u;
+        f.has_layer_fx_5de    = (m >> 3) & 1u;
+        f.has_prop_640        = (m >> 4) & 1u;
+        f.is_3d               = (m >> 5) & 1u;
+        f.is_vector           = (m >> 6) & 1u;
+        f.is_text             = (m >> 7) & 1u;
+        f.is_correction       = (m >> 8) & 1u;
+        f.is_nonvisual        = (m >> 9) & 1u;
+        f.has_keyframes       = (m >> 10) & 1u;
+        f.kf_affine_ok        = (m >> 11) & 1u;
+        f.blend_supported     = ((m >> 12) & 1u) == 0u;
+        f.mask_format_bad     = (m >> 13) & 1u;
+        f.leaf_fx_unsupported = (m >> 14) & 1u;
+        f.has_color_mipmap    = (m >> 15) & 1u;
+        f.color_format_bad    = (m >> 16) & 1u;
+        f.color_registered    = (m >> 17) & 1u;
+        f.has_world_xform     = (m >> 18) & 1u;
+        f.has_mask_surface    = (m >> 19) & 1u;
+        f.blend_mode          = static_cast<uint8_t>(27u + (m & 7u)); // 27/28 unsupported ids, varied
+        return f;
+    };
+
+    // T1: exhaustive truth table (2^20 fact combinations) under pr1a_default == legacy, bit for bit.
+    {
+        constexpr gp::FeaturePolicy pol = gp::FeaturePolicy::pr1a_default();
+        uint32_t mismatches = 0u, rejects = 0u, accepts = 0u, skips = 0u;
+        for (uint32_t m = 0u; m < (1u << 20); ++m) {
+            const gp::LayerFacts f = facts_from_bits(m);
+            const Outcome a = legacy_outcome(f);
+            const Outcome b = staged_outcome(f, pol, nullptr);
+            if (!(a == b)) {
+                if (mismatches < 4u) std::printf("  [FAIL] E82-1A T1 combo 0x%05X: legacy(%u,0x%X) vs plan(%u,0x%X)\n", m,
+                    static_cast<unsigned>(a.action), a.inelig, static_cast<unsigned>(b.action), b.inelig);
+                ++mismatches;
+            }
+            rejects += (a.action == gp::PlanAction::Reject);
+            accepts += (a.action == gp::PlanAction::Accept);
+            skips   += (a.action == gp::PlanAction::Skip);
+        }
+        chk(mismatches == 0u, "T1 plan_layer(pr1a_default) == legacy rejection mask over all 2^20 combos");
+        chk(rejects > 0u && accepts > 0u && skips > 0u, "T1 truth table covers Accept/Skip/Reject");
+
+        // Every newly planned feature is capped to Stock; the four native features run Native.
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto fid = static_cast<gp::FeatureId>(i);
+            const bool native = fid == gp::FeatureId::RasterRgb || fid == gp::FeatureId::Paper ||
+                                fid == gp::FeatureId::Folder || fid == gp::FeatureId::AffineKeyframe;
+            chk(pol.effective(fid) == (native ? gp::Rung::Native : gp::Rung::Stock), "T1 pr1a_default rung table");
+            chk(gp::feature_ini_bit(fid) == i, "T1 IniBit column == enum order");
+        }
+        chk(gp::feature_inelig_bit(gp::FeatureId::LargeCanvas) == gp::kIneligTooLarge &&
+            gp::feature_default_rung(gp::FeatureId::TonalCorrection) == gp::Rung::Lut &&
+            gp::feature_default_rung(gp::FeatureId::LeafLayerFx) == gp::Rung::Proxy, "T1 X-macro columns");
+
+        // Canvas gate.
+        chk(gp::plan_canvas(8192, 8192, pol).accepted(), "T1 plan_canvas 8192 accepted");
+        chk(gp::plan_canvas(8193, 100, pol).inelig == gp::kIneligTooLarge &&
+            gp::plan_canvas(100, 8193, pol).rejected(), "T1 plan_canvas >8192 rejects TooLarge");
+
+        // Rung telemetry: native accept of a plain raster sets bit Native only.
+        gp::LayerFacts plain{};
+        plain.has_color_mipmap = true; plain.color_registered = true;
+        uint32_t rm = 0u;
+        (void)staged_outcome(plain, pol, &rm);
+        chk(rm == (1u << static_cast<uint32_t>(gp::Rung::Native)), "T1 rung_mask Native for plain raster");
+
+        // Policy hash: deterministic, insensitive to kill bits of already-Stock features, sensitive to native ones.
+        const uint64_t h0 = pol.policy_hash();
+        chk(h0 == gp::FeaturePolicy::pr1a_default().policy_hash(), "T1 policy_hash deterministic");
+        chk(gp::FeaturePolicy::pr1a_default(~(1u << static_cast<uint32_t>(gp::FeatureId::TonalCorrection))).policy_hash() == h0,
+            "T1 policy_hash ignores kill bit of a Stock-capped feature");
+        chk(gp::FeaturePolicy::pr1a_default(~(1u << static_cast<uint32_t>(gp::FeatureId::RasterRgb))).policy_hash() != h0,
+            "T1 policy_hash changes when a Native feature is killed");
+    }
+
+    // T1b: kill-switch bits cleanly force Stock (whole-frame fallback with kIneligPolicyOff).
+    {
+        struct KillCase { gp::FeatureId fid; bool folder; bool paper; bool kf; };
+        const KillCase cases[] = {
+            { gp::FeatureId::RasterRgb,      false, false, false },
+            { gp::FeatureId::Paper,          false, true,  false },
+            { gp::FeatureId::Folder,         true,  false, false },
+            { gp::FeatureId::AffineKeyframe, false, false, true  },
+        };
+        for (const KillCase& kc : cases) {
+            const gp::FeaturePolicy killed = gp::FeaturePolicy::pr1a_default(~(1u << static_cast<uint32_t>(kc.fid)));
+            gp::LayerFacts f{};
+            f.is_folder = kc.folder; f.is_paper = kc.paper;
+            f.has_keyframes = kc.kf; f.kf_affine_ok = kc.kf;
+            f.has_color_mipmap = true; f.color_registered = true;
+            const Outcome on  = staged_outcome(f, gp::FeaturePolicy::pr1a_default(), nullptr);
+            const Outcome off = staged_outcome(f, killed, nullptr);
+            chk(on.action == gp::PlanAction::Accept, "T1b feature accepted when its kill bit is set");
+            chk(off.action == gp::PlanAction::Reject && off.inelig == gp::kIneligPolicyOff, "T1b cleared kill bit forces Stock");
+            chk(killed.effective(kc.fid) == gp::Rung::Stock, "T1b effective rung Stock when killed");
+        }
+        // mask == 0 kills everything natively supported; legacy-only rejections keep their legacy bit first.
+        const gp::FeaturePolicy none = gp::FeaturePolicy::pr1a_default(0u);
+        gp::LayerFacts f3d{}; f3d.is_3d = true;
+        f3d.stage = gp::PlanStage::Header;
+        chk(gp::plan_layer(f3d, none).inelig == gp::kIneligUnmatSpecial, "T1b legacy bit precedes policy bit");
+        chk(gp::plan_canvas(9000, 9000, none).inelig == gp::kIneligTooLarge, "T1b LargeCanvas kill keeps TooLarge");
+    }
+
+    // T2: IsMaskEnabled = ([+0x170] & 2) && !(([+0x168] >> 17) & 1).
+    {
+        chk(gp::is_mask_enabled(0x3u, 0x0u), "T2 enabled: +0x170 bit1 set, +0x168 bit17 clear");
+        chk(!gp::is_mask_enabled(0x1u, 0x0u), "T2 disabled: +0x170 bit1 clear");
+        chk(!gp::is_mask_enabled(0x3u, 1u << 17), "T2 disabled: +0x168 bit17 set");
+        chk(!gp::is_mask_enabled(0x1u, 1u << 17), "T2 disabled: both");
+        chk(gp::is_mask_enabled(0xFFFFFFFFu & ~0u, ~(1u << 17)), "T2 unrelated bits ignored");
+        chk(gp::is_mask_enabled(0x2u, 0x10000u | 0x40000u), "T2 neighbours of bit17 ignored");
+    }
+
+    // T2b: mono (abpp=1, rbpp=0) L0 -> Lk downsample == box filter of the L0 pack (0x00FFFFFF | A<<24).
+    {
+        std::mt19937 rng(0x1A0D0A11u);
+        std::vector<uint8_t> a_plane(65536u);
+        for (auto& v : a_plane) v = static_cast<uint8_t>(rng() & 0xFFu);
+        for (int i = 0; i < 4096; ++i) a_plane[static_cast<size_t>(rng() & 0xFFFFu)] = (i & 1) ? 0u : 255u;
+        std::vector<uint32_t> l0(65536u);
+        gpu_bicubic_pack_csp_tile_bgra32(a_plane.data(), 256, 0, 0, 0, 0, reinterpret_cast<uint8_t*>(l0.data()), 256u * 4u);
+        bool pack_ok = true;
+        for (size_t i = 0; i < 65536u; ++i) pack_ok &= (l0[i] == (0x00FFFFFFu | (static_cast<uint32_t>(a_plane[i]) << 24)));
+        chk(pack_ok, "T2b L0 mono pack is 0x00FFFFFF | A<<24");
+        uint32_t bad = 0u;
+        for (uint8_t lk = 1u; lk <= gp::kMaxLod; ++lk) {
+            const int32_t step = 1 << lk;
+            const int32_t sub  = 256 >> lk;
+            const uint32_t area = static_cast<uint32_t>(step * step);
+            std::vector<uint32_t> dst(static_cast<size_t>(sub) * sub, 0xDEADBEEFu);
+            CspTileDataSource::downsample_mono_alpha_block(a_plane.data(), step, sub, area, area >> 1, dst.data(), static_cast<uint32_t>(sub));
+            for (int32_t oy = 0; oy < sub; ++oy) {
+                for (int32_t ox = 0; ox < sub; ++ox) {
+                    uint32_t sa = 0u;
+                    for (int32_t ky = 0; ky < step; ++ky)
+                        for (int32_t kx = 0; kx < step; ++kx)
+                            sa += l0[static_cast<size_t>(oy * step + ky) * 256u + static_cast<size_t>(ox * step + kx)] >> 24;
+                    const uint32_t want = 0x00FFFFFFu | (((sa + (area >> 1)) / area) << 24);
+                    bad += (dst[static_cast<size_t>(oy) * sub + ox] != want);
+                }
+            }
+        }
+        chk(bad == 0u, "T2b mono L1..L5 box downsample parity with L0 pack (0 diff)");
+    }
+
+    // T-A9: mask dedup (I-MASK-UNIQ).
+    {
+        uint32_t m0 = 5u, m1 = 5u;
+        chk(gp::dedup_mask_ids(m0, m1) && m0 == 5u && m1 == 0u, "T-A9 duplicate slot dropped (m1 == m0)");
+        m0 = 0u; m1 = 7u;
+        chk(!gp::dedup_mask_ids(m0, m1) && m0 == 7u && m1 == 0u, "T-A9 lone +0x98 fallback promoted to slot 0");
+        m0 = 3u; m1 = 4u;
+        chk(!gp::dedup_mask_ids(m0, m1) && m0 == 3u && m1 == 4u, "T-A9 distinct secondary mask kept");
+        m0 = 0u; m1 = 0u;
+        chk(!gp::dedup_mask_ids(m0, m1) && m0 == 0u && m1 == 0u, "T-A9 no masks");
+        chk(gp::mask98_is_distinct(0u, 0x1000u), "T-A9 +0x98 used when +0xC8 null");
+        chk(!gp::mask98_is_distinct(0x2000u, 0x2000u), "T-A9 +0x98 -> +0xB8 == +0xC8 is the same mask (skipped)");
+        chk(gp::mask98_is_distinct(0x2000u, 0x3000u), "T-A9 +0x98 resolving elsewhere kept as secondary");
+        chk(gp::mask98_is_distinct(0x2000u, 0u), "T-A9 +0x98 with null +0xB8 (offscreen) is distinct");
+    }
+
+    // T-A15: opcode table, unknown-op trap, I-QUAD0 gate, UiThreadToken.
+    {
+        static_assert(gp::kOpCodeCount == 11u, "GP_OPCODES has 11 entries");
+        static_assert(static_cast<uint8_t>(gp::OpCode::Store) == 8u && static_cast<uint8_t>(gp::OpCode::Adjust) == 10u, "opcode ids");
+        static_assert(sizeof(gp::TileOp) == 32u && sizeof(gp::TileHdr) == 16u, "TileOp/TileHdr sizes");
+        static_assert(!std::is_copy_constructible_v<gp::UiThreadToken> && !std::is_move_constructible_v<gp::UiThreadToken> &&
+                      !std::is_copy_assignable_v<gp::UiThreadToken> && !std::is_move_assignable_v<gp::UiThreadToken>,
+                      "UiThreadToken must be non-copyable and non-movable");
+        chk(gp::op_produces_src(gp::OpCode::Src) && gp::op_produces_src(gp::OpCode::PopSrc) && gp::op_produces_src(gp::OpCode::Adjust) &&
+            !gp::op_produces_src(gp::OpCode::Blend) && !gp::op_produces_src(gp::OpCode::Colorize), "T-A15 op_produces_src");
+
+        // A Blend / Colorize / Adjust op whose quad[0] looks like PendingMemo (0xF.......) must NOT be resolved.
+        gp::TileOp blend = gp::TileOp::make(gp::OpCode::Blend, 0u, 0u, 0u, 256u);
+        blend.quad[0] = 0xF0000001u;
+        chk(gp::PageRef{ blend.quad[0] }.kind() == gp::PageKind::PendingMemo, "T-A15 forged quad0 decodes as PendingMemo");
+        chk(!gp::op_quad0_is_pageref(blend.op()) && !gp::op_quad0_is_pageref(gp::OpCode::Colorize) &&
+            !gp::op_quad0_is_pageref(gp::OpCode::Adjust), "T-A15 I-QUAD0: non-page ops never resolve PendingMemo");
+        chk(gp::op_quad0_is_pageref(gp::OpCode::SaveAcc) && gp::op_quad0_is_pageref(gp::OpCode::SaveSrc) &&
+            gp::op_quad0_is_pageref(gp::OpCode::LoadAcc) && gp::op_quad0_is_pageref(gp::OpCode::Src), "T-A15 memo-bearing ops flagged");
+
+        // ref_interpret_tile: reserved (Colorize) and out-of-table (id 200) ops are trapped (counted), never executed.
+        std::vector<gp::TileOp> ops;
+        ops.push_back(gp::TileOp::make(gp::OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, 0xFF112233u));
+        ops.back().quad[0] = ops.back().quad[1] = ops.back().quad[2] = ops.back().quad[3] = gp::PageRef::solid().bits;
+        ops.push_back(gp::TileOp::make(gp::OpCode::Colorize));
+        gp::TileOp bogus{}; bogus.op_blend_flags_shift = 200u;
+        ops.push_back(bogus);
+        ops.push_back(gp::TileOp::make(gp::OpCode::Blend, 0u, /*comp_a=*/1u, 0u, 256u));
+        ops.push_back(gp::TileOp::make(gp::OpCode::Store));
+        gp::TileProgram prog{};
+        prog.op_begin = 0u;
+        prog.op_count = static_cast<uint32_t>(ops.size());
+        gp::CpuPageStore store{};
+        std::vector<uint32_t> px;
+        const uint64_t before = gp::g_ref_unknown_op_total.load();
+        gp::ref_interpret_tile(prog, ops, store, px);
+        const uint64_t trapped = gp::g_ref_unknown_op_total.load() - before;
+        chk(trapped == 2ULL * 65536ULL, "T-A15 ref_interpret_tile traps reserved + unknown opcodes (2 per pixel)");
+        // Same program without the trapped ops must give the identical tile (trapped ops are exact no-ops, like TileVmCS).
+        std::vector<gp::TileOp> clean_ops{ ops[0], ops[3], ops[4] };
+        gp::TileProgram clean_prog{};
+        clean_prog.op_count = static_cast<uint32_t>(clean_ops.size());
+        std::vector<uint32_t> clean_px;
+        gp::ref_interpret_tile(clean_prog, clean_ops, store, clean_px);
+        chk(px.size() == 65536u && px == clean_px, "T-A15 trapped ops are exact no-ops (tile == program without them)");
+        // Without the Src/Blend pair the tile stays transparent white, so the comparison above is not vacuous.
+        std::vector<gp::TileOp> store_only{ ops[4] };
+        gp::TileProgram so_prog{};
+        so_prog.op_count = 1u;
+        std::vector<uint32_t> so_px;
+        gp::ref_interpret_tile(so_prog, store_only, store, so_px);
+        chk(so_px.size() == 65536u && so_px[0] == 0x00FFFFFFu && px[0] == 0xFF112233u, "T-A15 Src+Blend around trapped ops still composites");
+
+        // UiThreadToken: runtime TID check, never a compile-time claim.
+        const uint32_t me = static_cast<uint32_t>(GetCurrentThreadId());
+        chk(!gp::try_ui_token(0u).has_value(), "T-A15 try_ui_token rejects unknown (0) UI TID");
+        chk(!gp::try_ui_token(me + 1u).has_value(), "T-A15 try_ui_token rejects wrong TID");
+        chk(!gp::try_ui_token_for(me, me + 1u).has_value(), "T-A15 try_ui_token_for rejects other current thread");
+        const auto tok = gp::try_ui_token(me);
+        chk(tok.has_value() && tok->tid() == me, "T-A15 try_ui_token mints token on the UI thread");
+        uint32_t worker_got = 1u;
+        std::thread th([&] { worker_got = gp::try_ui_token(me).has_value() ? 1u : 0u; });
+        th.join();
+        chk(worker_got == 0u, "T-A15 try_ui_token refuses a worker thread");
+
+        // TileDataSource default seam: tile_state via peek, materialize() is a no-op.
+        struct NullSrc final : gp::TileDataSource {
+            bool peek_color_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY t, gp::TileIdentity&) const noexcept override { return t.x == 1; }
+            bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+            bool read_color_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint32_t*, uint32_t, gp::TileReadMeta&) noexcept override { return false; }
+            bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+        } nsrc;
+        gp::SurfaceDesc sd{};
+        chk(nsrc.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 1, 0 }) == gp::TileState::Ready &&
+            nsrc.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }) == gp::TileState::Absent, "T-A15 default tile_state");
+        const gp::MaterializeReq reqs[2]{};
+        const gp::MaterializeResult mr = nsrc.materialize(*tok, std::span<const gp::MaterializeReq>(reqs, 2));
+        chk(mr.ok && mr.tiles_done == 0u && mr.tiles_deferred == 2u, "T-A15 default materialize() is a no-op");
+    }
+
+    // Config: new TurboConfigExt fields default ON/sane, INI round-trip (hex mask), first_frame_ms default reconciled.
+    {
+        TurboConfig cfg{};
+        TurboConfigExt ext{};
+        chk(ext.gpu_playback_feature_mask == 0xFFFFFFFFu && ext.gpu_playback_mat_budget_ms == 2u &&
+            ext.gpu_playback_lut_vram_mb == 32u && ext.gpu_playback_first_frame_ms == 80u, "CFG struct defaults");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring missing = std::wstring(tmp_dir) + L"csp_turbo_e82_1a_missing.ini";
+        DeleteFileW(missing.c_str());
+        const TurboConfigExt d = load_config_ext(missing.c_str());
+        chk(d.gpu_playback_first_frame_ms == 80u, "CFG INI reader default first_frame_ms == struct default 80");
+        chk(d.gpu_playback_feature_mask == 0xFFFFFFFFu && d.gpu_playback_mat_budget_ms == 2u && d.gpu_playback_lut_vram_mb == 32u,
+            "CFG INI reader defaults for new keys");
+        const std::wstring ini = std::wstring(tmp_dir) + L"csp_turbo_e82_1a_test.ini";
+        ext.gpu_playback_feature_mask  = 0xFFFFBFFEu;
+        ext.gpu_playback_mat_budget_ms = 5u;
+        ext.gpu_playback_lut_vram_mb   = 64u;
+        save_config_to_ini(cfg, ini.c_str(), &ext);
+        const TurboConfigExt r = load_config_ext(ini.c_str());
+        DeleteFileW(ini.c_str());
+        chk(r.gpu_playback_feature_mask == 0xFFFFBFFEu && r.gpu_playback_mat_budget_ms == 5u && r.gpu_playback_lut_vram_mb == 64u,
+            "CFG INI round-trip of feature mask (hex) / mat budget / LUT VRAM");
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] E82 PR 1A: plan_layer == legacy over 2^20 combos, kill switches, IsMaskEnabled, mono LOD parity, mask dedup, opcode trap, I-QUAD0, UiThreadToken\n");
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -19974,6 +20330,7 @@ int main(int argc, char** argv) {
     fails += run_version_and_trace_host_gate_tests();
     fails += run_composite_cache_drift_policy_tests();
     fails += run_gpu_playback_renderer_tests(run_bench);
+    fails += run_e82_lower_seam_tests();
     fails += run_resource_optimization_tests();
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);

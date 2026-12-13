@@ -300,6 +300,11 @@ struct TurboConfigExt {
     bool     exp_gpu_playback               = true;
     int32_t  gpu_playback_vram_mb           = 0;    // 0 = auto (clamp(dedicated/2, 1024..2048)), else 256..8192
     uint32_t gpu_playback_first_frame_ms    = 80u;  // 40..1000 ms cold Frame-0 upload deadline
+    // v1.0.3 Experimental (Performance / Engine 82 Universal Renderer): per-feature kill switches.
+    // Bit i = GP_LAYER_FEATURES IniBit i (gpu_playback/gp_lower.hpp); cleared bit forces that feature to Stock.
+    uint32_t gpu_playback_feature_mask      = 0xFFFFFFFFu;
+    uint32_t gpu_playback_mat_budget_ms     = 2u;   // 0..16 ms UI-thread materialize budget per frame (PR 1C+)
+    uint32_t gpu_playback_lut_vram_mb       = 32u;  // 8..256 MB LutBank + proof LUT VRAM reserve (PR 2A+)
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1036,7 +1041,19 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         ext.gpu_playback_vram_mb = (vram <= 0) ? 0 : std::clamp<int32_t>(vram, 256, 8192);
     }
     ext.gpu_playback_first_frame_ms    = static_cast<uint32_t>(std::clamp<int>(
-        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_first_frame_ms", 120, ini_path), 40, 1000));
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_first_frame_ms", 80, ini_path), 40, 1000));
+    {
+        // Accepts decimal or 0x-prefixed hex (GetPrivateProfileIntW cannot parse 0xFFFFFFFF).
+        wchar_t buf[32]{};
+        GetPrivateProfileStringW(L"csp_turbo", L"gpu_playback_feature_mask", L"0xFFFFFFFF", buf, 32, ini_path);
+        wchar_t* end = nullptr;
+        const unsigned long v = std::wcstoul(buf, &end, 0);
+        ext.gpu_playback_feature_mask = (end && end != buf) ? static_cast<uint32_t>(v) : 0xFFFFFFFFu;
+    }
+    ext.gpu_playback_mat_budget_ms     = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_mat_budget_ms", 2, ini_path), 0, 16));
+    ext.gpu_playback_lut_vram_mb       = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_lut_vram_mb", 32, ini_path), 8, 256));
     return ext;
 }
 
@@ -1224,6 +1241,13 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
             kvs.push_back({ "gpu_playback_vram_mb", buf, false });
         }
         add_u32 ("gpu_playback_first_frame_ms",         std::clamp<uint32_t>(ext->gpu_playback_first_frame_ms, 40u, 1000u));
+        {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(ext->gpu_playback_feature_mask));
+            kvs.push_back({ "gpu_playback_feature_mask", buf, false });
+        }
+        add_u32 ("gpu_playback_mat_budget_ms",          std::min<uint32_t>(ext->gpu_playback_mat_budget_ms, 16u));
+        add_u32 ("gpu_playback_lut_vram_mb",            std::clamp<uint32_t>(ext->gpu_playback_lut_vram_mb, 8u, 256u));
     }
 
     std::string existing;
