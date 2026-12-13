@@ -188,7 +188,7 @@ public:
 
     HotspotProfiler() {
         InitializeSRWLock(&ring_lock_);
-        ring_.resize(kRingCapacity);
+        // Allocate the 2.1 MB ring lazily only when flight recording is actually enabled!
     }
 
     bool is_running() const {
@@ -248,8 +248,7 @@ public:
         const DWORD self_pid = GetCurrentProcessId();
 
         std::vector<ModSnapshot> mods;
-        snapshot_modules(mods);
-        uint64_t last_refresh_ms = GetTickCount64();
+        uint64_t last_refresh_ms = 0ULL;
 
         uint64_t active_burst_ticks  = 0;
         uint64_t last_active_ms      = 0;
@@ -324,12 +323,35 @@ public:
         };
 
         DWORD last_ui_tid = ui_tid_ref.load(std::memory_order_relaxed);
-        refresh_threads(last_ui_tid);
+        bool  handles_open = false;
 
         while (!stop_flag.load(std::memory_order_relaxed)) {
             if (!recorder_enabled_.load(std::memory_order_acquire)) {
-                Sleep(100);
+                if (handles_open) {
+                    for (auto& ts : threads) CloseHandle(ts.h);
+                    threads.clear();
+                    threads.shrink_to_fit();
+                    mods.clear();
+                    mods.shrink_to_fit();
+                    AcquireSRWLockExclusive(&ring_lock_);
+                    ring_.clear();
+                    ring_.shrink_to_fit();
+                    ring_head_ = 0u;
+                    ReleaseSRWLockExclusive(&ring_lock_);
+                    handles_open = false;
+                }
+                Sleep(500);
                 continue;
+            }
+            if (!handles_open) {
+                AcquireSRWLockExclusive(&ring_lock_);
+                if (ring_.size() < kRingCapacity) ring_.resize(kRingCapacity);
+                ReleaseSRWLockExclusive(&ring_lock_);
+                last_ui_tid = ui_tid_ref.load(std::memory_order_relaxed);
+                snapshot_modules(mods);
+                refresh_threads(last_ui_tid);
+                last_refresh_ms = GetTickCount64();
+                handles_open = true;
             }
 
             const uint64_t now_ms = GetTickCount64();
@@ -411,9 +433,11 @@ public:
             const bool idle_paused = auto_en && !tick_busy && last_active_ms != 0 && (now_ms - last_active_ms) > 1500ULL;
             if (batch_cnt > 0 && !idle_paused) {
                 AcquireSRWLockExclusive(&ring_lock_);
-                for (size_t i = 0; i < batch_cnt; ++i) {
-                    ring_[ring_head_ & (kRingCapacity - 1u)] = batch[i];
-                    ++ring_head_;
+                if (ring_.size() == kRingCapacity) {
+                    for (size_t i = 0; i < batch_cnt; ++i) {
+                        ring_[ring_head_ & (kRingCapacity - 1u)] = batch[i];
+                        ++ring_head_;
+                    }
                 }
                 ReleaseSRWLockExclusive(&ring_lock_);
             }
@@ -464,7 +488,9 @@ public:
         std::vector<RingSample> snap;
         AcquireSRWLockShared(&ring_lock_);
         const uint64_t total_written = ring_head_;
-        const size_t avail = (total_written < kRingCapacity) ? static_cast<size_t>(total_written) : kRingCapacity;
+        const size_t avail = (ring_.size() == kRingCapacity)
+            ? ((total_written < kRingCapacity) ? static_cast<size_t>(total_written) : kRingCapacity)
+            : 0u;
         snap.reserve(avail);
         const uint64_t start_seq = total_written - avail;
         for (size_t i = 0; i < avail; ++i) {

@@ -1721,6 +1721,7 @@ public:
 
         LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
         play_start_qpc_.store(static_cast<uint64_t>(q0.QuadPart), std::memory_order_release);
+        last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
         first_frame_recorded_ = false;
         session_fallback_doc_ = 0ULL;
         gp::SessionEffects eff{};
@@ -2035,6 +2036,7 @@ public:
         stats.vram_bytes.store(pstats.vram_bytes_allocated, std::memory_order_relaxed);
         stats.last_lod.store(static_cast<uint32_t>(lod_k), std::memory_order_relaxed);
         stats.last_frame_ops.store(fres.stats.total_ops, std::memory_order_relaxed);
+        last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
 
         out_vp_params                     = snap.vp;
         out_vp_params.mip_scale           = 1.0;
@@ -2075,7 +2077,37 @@ public:
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint_hwnd);
         engine_.release_all();
+        scene_scratch_ = gp::FrameScene{};
+        surf_scratch_  = gp::SurfaceTable{};
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
+    }
+
+    // Lock-free background check: true when playback has been idle long enough to reclaim 1-2 GB VRAM on UI thread.
+    bool needs_idle_reclaim(uint64_t now_ms, bool under_pressure, uint64_t idle_timeout_ms = 45000ULL) const noexcept {
+        if (stats.vram_bytes.load(std::memory_order_relaxed) == 0ULL) return false;
+        if (stats.last_phase.load(std::memory_order_relaxed) != static_cast<uint32_t>(gp::SessionPhase::Idle)) return false;
+        const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
+        if (last_ms == 0ULL || now_ms < last_ms) return false;
+        const uint64_t eff = under_pressure ? 5000ULL : idle_timeout_ms;
+        return (now_ms - last_ms) >= eff;
+    }
+
+    // Must be called on the UI thread! Frees idle Engine 82 VRAM (~1-2 GB) + 10 MB scratch RAM after
+    // playback stays idle >= 45s (or >= 5s under memory pressure), with instant ~115 ms cold re-arm next Play.
+    bool maybe_reclaim_idle_vram(
+        uint64_t            now_ms,
+        D3D11FlipPresenter& presenter,
+        bool                under_pressure,
+        uint64_t            idle_timeout_ms = 45000ULL
+    ) noexcept {
+        if (session_.phase != gp::SessionPhase::Idle) return false;
+        if (!needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms)) return false;
+        engine_.release_all();
+        scene_scratch_ = gp::FrameScene{};
+        surf_scratch_  = gp::SurfaceTable{};
+        presenter.release_idle_canvas_slots();
+        stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
+        return true;
     }
 
     void request_parity_dump(const char* bmp_path) noexcept {
@@ -2204,6 +2236,7 @@ private:
     std::atomic<void*>    last_main_renderer_{nullptr};
     std::atomic<void*>    last_main_model_{nullptr};
     std::atomic<uint64_t> play_start_qpc_{0ULL};
+    std::atomic<uint64_t> last_active_ms_{0ULL};
     bool                  first_frame_recorded_ = false;
     uint64_t              stop_stamp_ms_        = 0ULL;
     uint64_t              session_fallback_doc_ = 0ULL;

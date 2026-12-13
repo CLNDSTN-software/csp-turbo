@@ -212,13 +212,26 @@ public:
         // Safe for ALL databases (including .clip): zero durability change!
         exec_pragma(db, "PRAGMA temp_store=MEMORY;");
 
+        const bool is_clip_or_work = filename && (
+            is_private_clip_chunk_db(filename, is_clip_chunk_db, zVfs) ||
+            is_user_artwork_file(filename)
+        );
+        const uint64_t db_file_bytes = query_db_file_bytes(filename);
+        uint32_t eff_cache_kb = 0u;
+        uint32_t eff_mmap_mb  = 0u;
+        compute_adaptive_pragmas(
+            db_file_bytes, is_clip_or_work,
+            cfg.sqlite_cache_kb, cfg.sqlite_mmap_mb,
+            eff_cache_kb, eff_mmap_mb
+        );
+
         char buf[96];
-        if (cfg.sqlite_cache_kb >= 2048) {
-            std::snprintf(buf, sizeof(buf), "PRAGMA cache_size=-%u;", cfg.sqlite_cache_kb);
+        if (eff_cache_kb >= 2048u) {
+            std::snprintf(buf, sizeof(buf), "PRAGMA cache_size=-%u;", eff_cache_kb);
             exec_pragma(db, buf);
         }
-        if (cfg.sqlite_mmap_mb > 0) {
-            const uint64_t mmap_bytes = static_cast<uint64_t>(cfg.sqlite_mmap_mb) * 1024ULL * 1024ULL;
+        if (eff_mmap_mb > 0u) {
+            const uint64_t mmap_bytes = static_cast<uint64_t>(eff_mmap_mb) * 1024ULL * 1024ULL;
             std::snprintf(buf, sizeof(buf), "PRAGMA mmap_size=%llu;", static_cast<unsigned long long>(mmap_bytes));
             exec_pragma(db, buf);
         }
@@ -298,6 +311,47 @@ public:
     }
 
     // Public static classifiers (unit-testable standalone!)
+    // Size SQLite cache_size & mmap_size proportionally to small app/config DBs (<16 MB) so
+    // tiny 100 KB preference DBs don't reserve 64 MB RAM + 512 MB mmap VA each, while large
+    // DBs and all .clip/working artwork DBs keep the full configured cache & mmap ceiling!
+    static void compute_adaptive_pragmas(
+        uint64_t  file_size_bytes,
+        bool      is_clip_or_working_db,
+        uint32_t  cfg_cache_kb,
+        uint32_t  cfg_mmap_mb,
+        uint32_t& out_cache_kb,
+        uint32_t& out_mmap_mb
+    ) noexcept {
+        if (is_clip_or_working_db || file_size_bytes == 0ULL || file_size_bytes >= (16ULL * 1024ULL * 1024ULL)) {
+            out_cache_kb = cfg_cache_kb;
+            out_mmap_mb  = cfg_mmap_mb;
+            return;
+        }
+        if (cfg_cache_kb >= 2048u) {
+            const uint64_t want_kb = std::max<uint64_t>(2048ULL, (file_size_bytes * 2ULL + 1023ULL) / 1024ULL);
+            out_cache_kb = static_cast<uint32_t>(std::min<uint64_t>(want_kb, static_cast<uint64_t>(cfg_cache_kb)));
+        } else {
+            out_cache_kb = cfg_cache_kb;
+        }
+        if (cfg_mmap_mb > 0u) {
+            const uint64_t want_mb = std::max<uint64_t>(8ULL, (file_size_bytes * 4ULL + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL));
+            out_mmap_mb = static_cast<uint32_t>(std::min<uint64_t>(want_mb, static_cast<uint64_t>(cfg_mmap_mb)));
+        } else {
+            out_mmap_mb = 0u;
+        }
+    }
+
+    static uint64_t query_db_file_bytes(const char* utf8_path) noexcept {
+        if (!utf8_path || !utf8_path[0] || utf8_path[0] == ':') return 0ULL;
+        if (std::strncmp(utf8_path, "file:", 5) == 0) return 0ULL;
+        wchar_t wpath[520]{};
+        const int n = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wpath, 520);
+        if (n <= 1) return 0ULL;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) return 0ULL;
+        return (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+    }
+
     static bool is_ro_artwork_or_vfs_db(const char* filename, int flags, const char* zVfs) noexcept {
         if (!filename || !filename[0]) return false;
         const bool readonly = (flags & 1) != 0; // SQLITE_OPEN_READONLY

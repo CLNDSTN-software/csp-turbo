@@ -313,9 +313,24 @@ public:
         for (uint32_t i = 0; i < worker_count_; ++i) {
             args_[i].pool = this;
             args_[i].worker_idx = i;
-            threads_[i] = CreateThread(nullptr, 0, &worker_entry, &args_[i], 0, nullptr);
+            // Pure AVX2 leaf kernels use <16 KB stack; 256 KB reservation cuts idle stack VA by 75%!
+            threads_[i] = CreateThread(
+                nullptr, 256u * 1024u, &worker_entry, &args_[i],
+                STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr
+            );
         }
         initialized_.store(true, std::memory_order_release);
+    }
+
+    // Thread-safe lazy initialization (preserves exact Gen-0 sizeof(TurboWorkerPool)!)
+    void ensure_init(uint32_t total_threads) noexcept {
+        if (initialized_.load(std::memory_order_acquire) || total_threads < 2u) return;
+        static SRWLOCK s_lazy_init_lock = SRWLOCK_INIT;
+        AcquireSRWLockExclusive(&s_lazy_init_lock);
+        if (!initialized_.load(std::memory_order_acquire)) {
+            init(total_threads);
+        }
+        ReleaseSRWLockExclusive(&s_lazy_init_lock);
     }
 
     void shutdown() {
@@ -533,7 +548,11 @@ public:
             workers_[i].sleeping.store(false, std::memory_order_relaxed);
             args_[i].pool = this;
             args_[i].worker_idx = i;
-            threads_[i] = CreateThread(nullptr, 0, &worker_entry, &args_[i], 0, nullptr);
+            // Pure-SIMD SMT resample workers use <32 KB stack (256 KB reservation saves 75% stack VA);
+            // general canvas ParallelFor workers keep default 1 MB stack for arbitrary CSP callbacks.
+            const SIZE_T stack_sz = allow_smt ? (256u * 1024u) : 0u;
+            const DWORD  flags    = allow_smt ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0u;
+            threads_[i] = CreateThread(nullptr, stack_sz, &worker_entry, &args_[i], flags, nullptr);
             if (threads_[i] && above_normal_prio) {
                 // Match CSP's high-priority render worker level so background AV/indexers/compilers
                 // never preempt a render worker while the UI thread waits in WaitOnAddress!
@@ -541,6 +560,16 @@ public:
             }
         }
         initialized_.store(true, std::memory_order_release);
+    }
+
+    // Thread-safe lazy initialization for infrequently used secondary pools (e.g. CPU ResampleRect)
+    void ensure_init(uint32_t requested_total_threads = 0, bool allow_smt = false, uint32_t burst_warm_us = 1200u, bool above_normal_prio = true) noexcept {
+        if (initialized_.load(std::memory_order_acquire)) return;
+        AcquireSRWLockExclusive(&init_lock_);
+        if (!initialized_.load(std::memory_order_acquire)) {
+            init(requested_total_threads, allow_smt, burst_warm_us, above_normal_prio);
+        }
+        ReleaseSRWLockExclusive(&init_lock_);
     }
 
     void shutdown(bool process_terminating = false) noexcept {
@@ -879,6 +908,7 @@ private:
     }
 
     std::atomic<bool>      initialized_{false};
+    SRWLOCK                init_lock_ = SRWLOCK_INIT;
     std::atomic<bool>      stop_{false};
     std::atomic<bool>      busy_{false};
     std::atomic<bool>      in_frame_{false};
