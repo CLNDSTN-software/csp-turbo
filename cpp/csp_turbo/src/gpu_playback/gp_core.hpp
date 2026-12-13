@@ -507,9 +507,16 @@ struct LayerState {
 // IneligibleBit lives in gp_lower.hpp (single policy seam).
 
 struct Ineligible {
-    uint32_t feature_mask = 0u;
-    uint64_t blend_mask   = 0ULL;
-    uint64_t first_layer  = 0ULL;
+    uint32_t feature_mask       = 0u;
+    uint64_t blend_mask         = 0ULL;
+    uint64_t first_layer        = 0ULL;
+    uint8_t  reject_branch      = 0u; // 1=Header,2=LazyPre,3=LazyMaskPre,4=LazyMaskReg,5=Masks,6=Leaf,7=Final,8=Homog,9=Canvas
+    uint8_t  reject_feature     = 0xFFu;
+    uint16_t reject_depth       = 0u;
+    uint32_t reject_layer_flags = 0u;
+    uint32_t reject_cb50_rva    = 0u;
+    uint32_t reject_is_fld      = 0u;
+    uint32_t reject_blend       = 0u;
     bool any() const noexcept { return feature_mask != 0u || blend_mask != 0ULL; }
 };
 

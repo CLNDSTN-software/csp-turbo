@@ -7014,6 +7014,7 @@ static int32_t replay_deferred_shift_mouse_down(
     timeline_3d_state().on_brush_mouse_down();
     g_fast_canvas_pool.set_brush_warm(true);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+    g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     ensure_active_layer_ancestors_cached();
     (void)g_orig_brush_mouse_down(self, ctx, &down_handled, &down_end_cap);
@@ -7043,6 +7044,7 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
     timeline_3d_state().on_brush_mouse_down();
     if (live_on) g_fast_canvas_pool.set_brush_warm(true);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+    g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     ensure_active_layer_ancestors_cached();
     const uint64_t ret = g_orig_brush_mouse_down(self, ctx, ev, a4);
@@ -7129,6 +7131,8 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
             --t_in_raster_commit_depth;
             g_fast_canvas_pool.set_brush_warm(false);
             timeline_3d_state().on_brush_mouse_up();
+            g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+            g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
             g_canvas_content_gen.fetch_add(1, std::memory_order_release);
             return ret;
         }
@@ -7144,6 +7148,7 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     g_fast_canvas_pool.set_brush_warm(false);
     timeline_3d_state().on_brush_mouse_up();
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+    g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     return ret;
 }
@@ -7370,7 +7375,12 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
                 (t_in_canvas_viewport_op > 0) ||
                 (g_in_parallel_for && g_in_canvas_viewport_op_active.load(std::memory_order_relaxed) > 0);
             const bool brush_down_now = timeline_3d_state().is_brush_down_active();
-            if (!in_vp_op && (g_gpu_playback.might_be_doc_tile(te) || brush_down_now)) {
+            // Issue #93: doc_te_ranges_ contains strictly Level-0 document layer TileEntry[] arrays
+            // (never UI/Timeline/window_off/LOD1+ mipmaps), so a confirmed range hit is ALWAYS a real
+            // layer pixel write even when CSP writes via CompositeRect/CopyRectSimple/ClearRect/FillRect
+            // (which enter ScopedCanvasViewportOp).
+            if (g_gpu_playback.is_doc_tile_confirmed(te) ||
+                (!in_vp_op && (g_gpu_playback.might_be_doc_tile(te) || brush_down_now))) {
                 g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
                 if (brush_down_now) {
                     g_gpu_last_brush_write_ms.store(GetTickCount64(), std::memory_order_relaxed);
@@ -8080,6 +8090,7 @@ static bool read_undo_delay_state_seh(void* undo_model, int32_t& out_delay_ms, i
 static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, int32_t merged, void* sp_action) {
     g_orig_undo_notify1(self, op_type, merged, sp_action);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+    g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
@@ -8183,6 +8194,7 @@ static bool is_undo_batch_all_pure_raster_seh(void* vec_actions, size_t& out_cou
 static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, void* vec_actions) {
     g_orig_undo_notifyb(self, op_type, vec_actions);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+    g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
@@ -11121,7 +11133,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (mm == WM_COMMAND || mm == WM_ACTIVATE || mm == WM_SETFOCUS ||
                 mm == WM_RBUTTONDOWN || mm == WM_RBUTTONUP ||
                 mm == WM_SIZE || mm == WM_DISPLAYCHANGE || mm == 0x02E0u) {
-                if (mm == WM_COMMAND) { g_gpu_scene_gen.fetch_add(1, std::memory_order_release); g_canvas_content_gen.fetch_add(1, std::memory_order_release); }
+                if (mm == WM_COMMAND) { g_gpu_scene_gen.fetch_add(1, std::memory_order_release); g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release); g_canvas_content_gen.fetch_add(1, std::memory_order_release); }
                 g_guide_layer_cache.bump_epoch();
                 g_tl_track_color_cache.bump_epoch();
                 g_tl_find_track_cache.bump_epoch();
@@ -12117,11 +12129,17 @@ static void write_wave_b_stats_file() noexcept {
             g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_phase.load(std::memory_order_relaxed),
             g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed));
-        std::fprintf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu\n",
+        std::fprintf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu play_rej=0x%X(br=%u feat=%u flg=0x%X cb50=0x%X d=%u)\n",
             g_gpu_playback.stats.gp_rung_mask.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(g_gpu_playback.stats.gp_mask_dup_total.load(std::memory_order_relaxed)),
             static_cast<unsigned>(g_cfg_ext.gpu_playback_feature_mask),
-            static_cast<unsigned long long>(gp::g_ref_unknown_op_total.load(std::memory_order_relaxed)));
+            static_cast<unsigned long long>(gp::g_ref_unknown_op_total.load(std::memory_order_relaxed)),
+            g_gpu_playback.stats.last_play_reject_mask.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_play_reject_branch.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_play_reject_feature.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_play_reject_flags.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_play_reject_cb50_rva.load(std::memory_order_relaxed),
+            g_gpu_playback.stats.last_play_reject_depth.load(std::memory_order_relaxed));
         {
             const auto& gs = g_gpu_playback.stats;
             auto mb = [](uint64_t b) noexcept { return static_cast<double>(b) / (1024.0 * 1024.0); };
