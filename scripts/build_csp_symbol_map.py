@@ -246,6 +246,7 @@ RTTI_CLASSES = {
     "URActionController":    b".?AVURActionController@UnityRoom@@",
     "PWTimeLine":            b".?AVPWTimeLine@Planeswalker@@",
     "PWTimeLineFrame":       b".?AVPWTimeLineFrame@Planeswalker@@",
+    "PWBrushTool":           b".?AVPWBrushTool@Planeswalker@@",
 }
 
 RTTI_HOOK_SLOTS = {

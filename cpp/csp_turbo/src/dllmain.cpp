@@ -6993,7 +6993,10 @@ static ShiftLinePressureConfig current_shift_line_pressure_cfg(bool live_on) noe
     return ShiftLinePressureConfig{
         live_on && g_cfg_ext.exp_shift_line_pressure,
         g_cfg_ext.shift_line_min_pressure_pct,
-        g_cfg_ext.shift_line_max_pressure_pct
+        g_cfg_ext.shift_line_max_pressure_pct,
+        g_cfg_ext.shift_line_angle_snap,
+        std::min<uint32_t>(g_cfg_ext.shift_line_snap_mod, 1u),
+        ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10)
     };
 }
 
@@ -12479,7 +12482,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f\n",
+            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu)\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -12497,7 +12500,12 @@ static void write_wave_b_stats_file() noexcept {
                 g_cfg_ext.shift_line_min_pressure_pct,
                 g_cfg_ext.shift_line_max_pressure_pct,
                 slp.last_p_start,
-                slp.last_p_end);
+                slp.last_p_end,
+                g_cfg_ext.shift_line_angle_snap ? 1 : 0,
+                std::min<uint32_t>(g_cfg_ext.shift_line_snap_mod, 1u),
+                ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) / 10u,
+                ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) % 10u,
+                static_cast<unsigned long long>(slp.angle_snaps));
         }
         {
             const EmptyLayerEyeStats ele = g_empty_eye.stats();
@@ -13347,11 +13355,11 @@ static BoostSharedPtr* __fastcall detour_flood_fill_execute(
     return ret;
 }
 
-static bool is_fill_tool_vdata_seh(const BoostSharedPtr* vdata_sp) noexcept {
+static bool is_tool_vdata_vtable_seh(const BoostSharedPtr* vdata_sp, const char* vtable_name) noexcept {
     if (!vdata_sp || !vdata_sp->ptr || g_exe_base == 0ULL) return false;
-    const uint64_t fill_vt_rva = g_sym_table.vtable_rva("PWFillTool");
-    if (fill_vt_rva == 0ULL) return false;
-    const uintptr_t expected_vt = static_cast<uintptr_t>(g_exe_base + fill_vt_rva);
+    const uint64_t vt_rva = g_sym_table.vtable_rva(vtable_name);
+    if (vt_rva == 0ULL) return false;
+    const uintptr_t expected_vt = static_cast<uintptr_t>(g_exe_base + vt_rva);
     __try {
         const auto* vd = reinterpret_cast<const uint8_t*>(vdata_sp->ptr);
         const void* tool_ptr = *reinterpret_cast<void* const*>(vd + 0x80);
@@ -13361,6 +13369,16 @@ static bool is_fill_tool_vdata_seh(const BoostSharedPtr* vdata_sp) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+static bool is_fill_tool_vdata_seh(const BoostSharedPtr* vdata_sp) noexcept {
+    return is_tool_vdata_vtable_seh(vdata_sp, "PWFillTool");
+}
+
+// PWBrushTool RTTI vtable 0x144D624D8 is the ONLY vtable holding PWBrushTool::MouseDown (0x143003650),
+// so every brush-family sub tool (Pen, Pencil, Brush, Airbrush, Eraser, Decoration) is a PWBrushTool.
+static bool is_brush_tool_vdata_seh(const BoostSharedPtr* vdata_sp) noexcept {
+    return is_tool_vdata_vtable_seh(vdata_sp, "PWBrushTool");
 }
 
 // CSP PWToolManager modifier_mask bits (verified 5.2.1.0 @ 0x142B15102..0x142B151B6):
@@ -13375,21 +13393,36 @@ static bool should_suppress_fill_ctrl_shift_modifier(const BoostSharedPtr* vdata
     return is_fill_tool_vdata_seh(vdata_sp);
 }
 
+// Shift-Line angle snap: exact Shift+<snap key> on a PWBrushTool resolves as plain Shift (straight line)
+// instead of CSP's temporary tool (Ctrl+Shift = Select Layer, etc.). Off / Stock Mode = untouched mask.
+static uint32_t rewrite_shift_line_snap_modifier_mask(const BoostSharedPtr* vdata_sp, uint32_t modifier_mask) noexcept {
+    if ((modifier_mask & ShiftLineCspOffsets::kModMaskShift) == 0u) return modifier_mask;
+    const auto cfg = current_shift_line_pressure_cfg(g_live_enabled.load(std::memory_order_relaxed));
+    if (!cfg.enabled || !cfg.angle_snap) return modifier_mask;
+    if (modifier_mask != (ShiftLineCspOffsets::kModMaskShift | ShiftLinePressureEngine::snap_mod_mask_bit(cfg.snap_mod))) {
+        return modifier_mask;
+    }
+    return ShiftLinePressureEngine::rewrite_snap_modifier_mask(modifier_mask, is_brush_tool_vdata_seh(vdata_sp), cfg);
+}
+
+static uint32_t apply_tool_modifier_mask_rewrites(const BoostSharedPtr* vdata_sp, uint32_t modifier_mask) noexcept {
+    if (should_suppress_fill_ctrl_shift_modifier(vdata_sp, modifier_mask)) {
+        return 0u;
+    }
+    return rewrite_shift_line_snap_modifier_mask(vdata_sp, modifier_mask);
+}
+
 static void __fastcall detour_modifier_lookup_actions(
     void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask, void* ctx_vec, void* out_actions
 ) {
-    if (should_suppress_fill_ctrl_shift_modifier(vdata_byval, modifier_mask)) {
-        modifier_mask = 0u;
-    }
+    modifier_mask = apply_tool_modifier_mask_rewrites(vdata_byval, modifier_mask);
     g_orig_modifier_lookup_actions(table, vdata_byval, modifier_mask, ctx_vec, out_actions);
 }
 
 static int32_t __fastcall detour_modifier_lookup_shift_action(
     void* table, BoostSharedPtr* vdata_byval, uint32_t modifier_mask
 ) {
-    if (should_suppress_fill_ctrl_shift_modifier(vdata_byval, modifier_mask)) {
-        modifier_mask = 0u;
-    }
+    modifier_mask = apply_tool_modifier_mask_rewrites(vdata_byval, modifier_mask);
     return g_orig_modifier_lookup_shift_action(table, vdata_byval, modifier_mask);
 }
 
@@ -13397,9 +13430,7 @@ static BoostSharedPtr* __fastcall detour_modifier_resolve_tool_shift(
     void* table, BoostSharedPtr* out_sp, BoostSharedPtr* vdata_byval, uint32_t modifier_mask,
     BoostSharedPtr* variant_mgr_byval, int32_t* out_mode, int32_t* out_flag
 ) {
-    if (should_suppress_fill_ctrl_shift_modifier(vdata_byval, modifier_mask)) {
-        modifier_mask = 0u;
-    }
+    modifier_mask = apply_tool_modifier_mask_rewrites(vdata_byval, modifier_mask);
     return g_orig_modifier_resolve_tool_shift(
         table, out_sp, vdata_byval, modifier_mask, variant_mgr_byval, out_mode, out_flag);
 }
@@ -15986,6 +16017,9 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                 }
                 if (ok_ma && ok_ms && ok_mr) {
                     log_init("[CSP-Turbo v1.0.2] Feature 14b ACTIVE (Experimental): Smart Fill Ctrl+Shift Quick Unfill modifier hooks (0x2C0A470/610/B70).");
+                    log_init(g_sym_table.vtable_rva("PWBrushTool") != 0ULL
+                        ? "[CSP-Turbo v1.0.4] Shift-Line Angle Snap ACTIVE (Experimental): Shift+<snap key> on PWBrushTool resolves as Shift (vtable 0x4D624D8)."
+                        : "[CSP-Turbo v1.0.4] Shift-Line Angle Snap SKIPPED: PWBrushTool vtable missing from symbol map.");
                 }
             }
         } else {
