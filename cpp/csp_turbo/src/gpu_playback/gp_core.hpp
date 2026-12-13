@@ -88,6 +88,7 @@ enum class PageKind : uint8_t {
     Memo        = 3u,
     Mask        = 4u,
     SolidMask   = 5u,
+    PendingMemo = 15u, // Internal planner sentinel resolved to PageKind::Memo in sequential merge pass
 };
 
 struct PageRef {
@@ -125,12 +126,16 @@ struct PageRef {
             (tx & 7u)
         };
     }
+    static constexpr PageRef make_pending_memo(uint32_t idx) noexcept {
+        return PageRef{ (static_cast<uint32_t>(PageKind::PendingMemo) << 28) | (idx & 0x0FFFFFFFu) };
+    }
 
     constexpr PageKind kind()  const noexcept { return static_cast<PageKind>((bits >> 28) & 0xFu); }
     constexpr uint32_t arena() const noexcept { return (bits >> 24) & 3u; }
     constexpr uint32_t slice() const noexcept { return (bits >> 6) & 0xFFFu; }
     constexpr uint32_t slot_x()const noexcept { return bits & 7u; }
     constexpr uint32_t slot_y()const noexcept { return (bits >> 3) & 7u; }
+    constexpr uint32_t pending_idx() const noexcept { return bits & 0x0FFFFFFFu; }
     constexpr uint8_t  solid_alpha() const noexcept { return static_cast<uint8_t>(bits & 0xFFu); }
     constexpr bool     is_transparent() const noexcept { return kind() == PageKind::Transparent; }
     constexpr bool     operator==(const PageRef& o) const noexcept { return bits == o.bits; }
@@ -415,6 +420,11 @@ struct ViewWindow {
     int32_t tiles_w() const noexcept { return std::max<int32_t>(0, t1.x - t0.x); }
     int32_t tiles_h() const noexcept { return std::max<int32_t>(0, t1.y - t0.y); }
     bool    empty()   const noexcept { return t0.x >= t1.x || t0.y >= t1.y; }
+    bool    operator==(const ViewWindow& o) const noexcept {
+        return lod.k == o.lod.k && canvas_w_lod == o.canvas_w_lod && canvas_h_lod == o.canvas_h_lod &&
+               t0.x == o.t0.x && t0.y == o.t0.y && t1.x == o.t1.x && t1.y == o.t1.y;
+    }
+    bool    operator!=(const ViewWindow& o) const noexcept { return !(*this == o); }
 };
 
 // ============================================================================
@@ -720,6 +730,11 @@ inline void build_layer_precomp(
     }
 }
 
+struct DeferredMemoReq {
+    ContentKey key{};
+    uint32_t   resample_idx = UINT32_MAX; // UINT32_MAX = optional SaveAcc/SaveSrc; else index in PerTileOut::plan.resamples
+};
+
 struct ScopeEmitter {
     const FrameScene&                scene;
     const SurfaceTable&              surfaces;
@@ -730,6 +745,7 @@ struct ScopeEmitter {
     FramePlan&                       plan;
     TileXY                           tile;
     std::vector<TileOp>&             tile_ops;
+    std::vector<DeferredMemoReq>&    deferred_memos;
     bool                             tile_exact = true;
     std::vector<ContentKey>*         new_prefix_keys = nullptr;
     const std::vector<ContentKey>*   prev_prefix_keys = nullptr;
@@ -833,13 +849,10 @@ struct ScopeEmitter {
             const ContentKey rkey = finish_key(rkey_h);
             PageRef memo_ref = opt.enable_memo ? resolver.find_memo(rkey) : PageRef::transparent();
             if (memo_ref.is_transparent()) {
-                memo_ref = resolver.reserve_memo(rkey);
-                if (memo_ref.is_transparent()) {
-                    // Memo pool full -> signal engine to sub-batch tiles so zero layers are ever dropped!
-                    plan.memo_exhausted = true;
-                    tile_exact = false;
-                    return false;
-                }
+                const uint32_t r_idx = static_cast<uint32_t>(plan.resamples.size());
+                const uint32_t p_idx = static_cast<uint32_t>(deferred_memos.size());
+                memo_ref = PageRef::make_pending_memo(p_idx);
+                deferred_memos.push_back(DeferredMemoReq{ rkey, r_idx });
                 PlannedResample pr{};
                 pr.key         = rkey;
                 pr.dst_memo    = memo_ref;
@@ -1195,13 +1208,12 @@ struct ScopeEmitter {
                 }
             }
             if (!best_save_key.empty() && save_pos >= 6u && save_pos <= tile_ops.size()) {
-                // Stable prefix not yet saved -> reserve memo page and inject ONE SaveAcc right after it!
-                PageRef save_ref = resolver.reserve_memo(best_save_key);
-                if (!save_ref.is_transparent()) {
-                    TileOp save_op = TileOp::make(OpCode::SaveAcc);
-                    save_op.quad[0] = save_ref.bits;
-                    tile_ops.insert(tile_ops.begin() + static_cast<ptrdiff_t>(save_pos), save_op);
-                }
+                // Stable prefix not yet saved -> defer memo reservation to sequential merge pass (lock-free!)
+                const uint32_t p_idx = static_cast<uint32_t>(deferred_memos.size());
+                deferred_memos.push_back(DeferredMemoReq{ best_save_key, UINT32_MAX });
+                TileOp save_op = TileOp::make(OpCode::SaveAcc);
+                save_op.quad[0] = PageRef::make_pending_memo(p_idx).bits;
+                tile_ops.insert(tile_ops.begin() + static_cast<ptrdiff_t>(save_pos), save_op);
             }
         }
     }
@@ -1327,12 +1339,11 @@ struct ScopeEmitter {
                         if (pk == fk) { seen_prev = true; break; }
                     }
                     if (seen_prev) {
-                        PageRef fsave = resolver.reserve_memo(fk);
-                        if (!fsave.is_transparent()) {
-                            TileOp save_op = TileOp::make(OpCode::SaveSrc);
-                            save_op.quad[0] = fsave.bits;
-                            tile_ops.push_back(save_op);
-                        }
+                        const uint32_t p_idx = static_cast<uint32_t>(deferred_memos.size());
+                        deferred_memos.push_back(DeferredMemoReq{ fk, UINT32_MAX });
+                        TileOp save_op = TileOp::make(OpCode::SaveSrc);
+                        save_op.quad[0] = PageRef::make_pending_memo(p_idx).bits;
+                        tile_ops.push_back(save_op);
                     }
                 }
             }
@@ -1371,6 +1382,42 @@ struct ScopeEmitter {
 
 } // namespace detail
 
+struct CompileScratch {
+    struct PerTileOut {
+        FramePlan                            plan;
+        std::vector<TileOp>                  ops;
+        std::vector<detail::DeferredMemoReq> deferred_memos;
+        std::vector<ContentKey>              next_prefix;
+        std::vector<ContentKey>              next_folder;
+        TileXY                               tile{};
+        ContentKey                           root_key{};
+        bool                                 tile_exact       = true;
+        bool                                 skipped_root_hit = false;
+
+        void reset_keep_cap() noexcept {
+            plan.clear();
+            ops.clear();
+            deferred_memos.clear();
+            next_prefix.clear();
+            next_folder.clear();
+            tile             = TileXY{};
+            root_key         = ContentKey{};
+            tile_exact       = true;
+            skipped_root_hit = false;
+        }
+    };
+
+    std::vector<detail::LayerPrecomp>   precomp;
+    std::vector<MemoHistory::TileHist*> tile_hists;
+    std::vector<PerTileOut>             per_tile;
+
+    void release() noexcept {
+        precomp.clear();    precomp.shrink_to_fit();
+        tile_hists.clear(); tile_hists.shrink_to_fit();
+        per_tile.clear();   per_tile.shrink_to_fit();
+    }
+};
+
 template <typename ParallelForFn>
 inline void compile_frame_parallel(
     const FrameScene&     scene,
@@ -1380,7 +1427,8 @@ inline void compile_frame_parallel(
     MemoHistory&          history,
     const CompileOptions& opt,
     FramePlan&            out_plan,
-    ParallelForFn&&       parallel_for_fn
+    ParallelForFn&&       parallel_for_fn,
+    CompileScratch*       ext_scratch = nullptr
 ) {
     out_plan.clear();
     if (win.empty() || scene.ineligible.any()) return;
@@ -1394,31 +1442,25 @@ inline void compile_frame_parallel(
     const size_t num_tiles = static_cast<size_t>(nx) * static_cast<size_t>(ny);
     if (num_tiles == 0u) return;
 
+    CompileScratch local_scratch;
+    CompileScratch& sc = ext_scratch ? *ext_scratch : local_scratch;
+
     // 1. Precompute per-layer affine inverses + tight conservative viewport-tile bboxes ONCE per frame!
-    std::vector<detail::LayerPrecomp> precomp;
-    detail::build_layer_precomp(scene, surfaces, win, precomp);
+    detail::build_layer_precomp(scene, surfaces, win, sc.precomp);
 
     // 2. Pre-fetch TileHistory pointers on calling thread (zero concurrent map mutation in workers!)
-    std::vector<MemoHistory::TileHist*> tile_hists(num_tiles, nullptr);
+    sc.tile_hists.resize(num_tiles);
     for (int32_t ty = win.t0.y; ty < win.t1.y; ++ty) {
         for (int32_t tx = win.t0.x; tx < win.t1.x; ++tx) {
             const size_t ti = static_cast<size_t>(ty - win.t0.y) * static_cast<size_t>(nx) + static_cast<size_t>(tx - win.t0.x);
             TileXY txy{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
-            tile_hists[ti] = &history.by_tile[MemoHistory::pack_xy(txy)];
+            sc.tile_hists[ti] = &history.by_tile[MemoHistory::pack_xy(txy)];
         }
     }
 
-    struct PerTileOut {
-        FramePlan               plan;
-        std::vector<TileOp>     ops;
-        std::vector<ContentKey> next_prefix;
-        std::vector<ContentKey> next_folder;
-        TileXY                  tile{};
-        ContentKey              root_key{};
-        bool                    tile_exact       = true;
-        bool                    skipped_root_hit = false;
-    };
-    std::vector<PerTileOut> per_tile(num_tiles);
+    if (sc.per_tile.size() < num_tiles) {
+        sc.per_tile.resize(num_tiles);
+    }
 
     auto compile_one = [&](size_t ti) {
         const int32_t dy = static_cast<int32_t>(ti / static_cast<size_t>(nx));
@@ -1426,13 +1468,14 @@ inline void compile_frame_parallel(
         const int32_t tx = win.t0.x + dx;
         const int32_t ty = win.t0.y + dy;
         TileXY txy{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
-        const auto& th = *tile_hists[ti];
+        const auto& th = *sc.tile_hists[ti];
 
-        PerTileOut& po = per_tile[ti];
+        auto& po = sc.per_tile[ti];
+        po.reset_keep_cap();
         po.tile = txy;
-        po.ops.reserve(128u);
-        po.next_prefix.reserve(th.prefix_keys.size());
-        po.next_folder.reserve(th.folder_keys.size());
+        if (po.ops.capacity() < 128u) po.ops.reserve(128u);
+        if (po.next_prefix.capacity() < th.prefix_keys.size()) po.next_prefix.reserve(th.prefix_keys.size());
+        if (po.next_folder.capacity() < th.folder_keys.size()) po.next_folder.reserve(th.folder_keys.size());
 
         DualHasher128 root_h;
         root_h.add_u64(0x524F4F5454494C45ULL);
@@ -1441,7 +1484,7 @@ inline void compile_frame_parallel(
         root_h.add_u32(win.lod.k);
 
         detail::ScopeEmitter em{
-            scene, surfaces, win, precomp, resolver, opt, po.plan, txy, po.ops, true,
+            scene, surfaces, win, sc.precomp, resolver, opt, po.plan, txy, po.ops, po.deferred_memos, true,
             &po.next_prefix, &th.prefix_keys, &po.next_folder, &th.folder_keys
         };
         em.emit_range(0u, static_cast<uint32_t>(scene.layers.size()), 0u, root_h, /*is_root_scope=*/true);
@@ -1454,6 +1497,7 @@ inline void compile_frame_parallel(
             resolver.frame_tile_matches(txy, win.lod, po.root_key)) {
             po.plan.resamples.clear();
             po.ops.clear();
+            po.deferred_memos.clear();
             po.skipped_root_hit = true;
             return;
         }
@@ -1466,10 +1510,12 @@ inline void compile_frame_parallel(
         for (size_t ti = 0u; ti < num_tiles; ++ti) compile_one(ti);
     }
 
-    // 3. Deterministic row-major (ty, tx) merge into out_plan + history
+    // 3. Deterministic row-major (ty, tx) merge + lock-free sequential memo reservation!
+    //    Only ops that survived occlusion/root_skip/empty-folder pruning reserve memo slots or
+    //    emit PlannedResample GPU jobs — zero mutexes in workers and zero wasted memo slots!
     size_t tot_ops = 0u, tot_res = 0u, tot_wants = 0u, tot_progs = 0u;
     for (size_t ti = 0u; ti < num_tiles; ++ti) {
-        const PerTileOut& po = per_tile[ti];
+        const auto& po = sc.per_tile[ti];
         tot_wants += po.plan.wants.size();
         if (!po.skipped_root_hit) {
             tot_ops += po.ops.size();
@@ -1483,7 +1529,7 @@ inline void compile_frame_parallel(
     out_plan.programs.reserve(tot_progs);
 
     for (size_t ti = 0u; ti < num_tiles; ++ti) {
-        PerTileOut& po = per_tile[ti];
+        auto& po = sc.per_tile[ti];
         if (!po.tile_exact) out_plan.all_exact = false;
         if (po.plan.memo_exhausted) out_plan.memo_exhausted = true;
         out_plan.tiles_prefix_memo_hit += po.plan.tiles_prefix_memo_hit;
@@ -1493,24 +1539,61 @@ inline void compile_frame_parallel(
         if (!po.plan.wants.empty()) {
             out_plan.wants.insert(out_plan.wants.end(), po.plan.wants.begin(), po.plan.wants.end());
         }
-        if (po.tile_exact) {
-            tile_hists[ti]->prefix_keys = std::move(po.next_prefix);
-            tile_hists[ti]->folder_keys = std::move(po.next_folder);
-        }
+        if (out_plan.memo_exhausted) continue;
+
         if (po.skipped_root_hit) {
+            if (po.tile_exact) {
+                sc.tile_hists[ti]->prefix_keys.swap(po.next_prefix);
+                sc.tile_hists[ti]->folder_keys.swap(po.next_folder);
+            }
             ++out_plan.tiles_skipped_root_hit;
             continue;
         }
-        if (!po.plan.resamples.empty()) {
-            out_plan.resamples.insert(out_plan.resamples.end(), po.plan.resamples.begin(), po.plan.resamples.end());
+
+        const size_t ops_beg = out_plan.ops.size();
+        if (po.deferred_memos.empty()) {
+            out_plan.ops.insert(out_plan.ops.end(), po.ops.begin(), po.ops.end());
+        } else {
+            for (TileOp op : po.ops) {
+                const PageRef q0{ op.quad[0] };
+                if (q0.kind() == PageKind::PendingMemo) {
+                    const uint32_t pidx = q0.pending_idx();
+                    const auto& req = po.deferred_memos[pidx];
+                    const PageRef real_ref = resolver.reserve_memo(req.key);
+                    if (real_ref.is_transparent()) {
+                        if (req.resample_idx != UINT32_MAX) {
+                            out_plan.memo_exhausted = true;
+                            out_plan.all_exact      = false;
+                            break;
+                        }
+                        // Optional SaveAcc / SaveSrc when memo pool is full -> simply omit save op
+                        continue;
+                    }
+                    op.quad[0] = real_ref.bits;
+                    if (req.resample_idx != UINT32_MAX) {
+                        PlannedResample pr = po.plan.resamples[req.resample_idx];
+                        pr.dst_memo = real_ref;
+                        out_plan.resamples.push_back(pr);
+                    }
+                }
+                out_plan.ops.push_back(op);
+            }
+            if (out_plan.memo_exhausted) {
+                out_plan.ops.resize(ops_beg);
+                continue;
+            }
+        }
+
+        if (po.tile_exact) {
+            sc.tile_hists[ti]->prefix_keys.swap(po.next_prefix);
+            sc.tile_hists[ti]->folder_keys.swap(po.next_folder);
         }
         TileProgram prog{};
         prog.tile     = po.tile;
         prog.root_key = po.root_key;
-        prog.op_begin = static_cast<uint32_t>(out_plan.ops.size());
-        prog.op_count = static_cast<uint32_t>(po.ops.size());
+        prog.op_begin = static_cast<uint32_t>(ops_beg);
+        prog.op_count = static_cast<uint32_t>(out_plan.ops.size() - ops_beg);
         prog.exact    = po.tile_exact;
-        out_plan.ops.insert(out_plan.ops.end(), po.ops.begin(), po.ops.end());
         out_plan.programs.push_back(prog);
     }
 

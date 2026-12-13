@@ -307,14 +307,16 @@ public:
             return out;
         }
         const PageKey pk{ sd->stable_key, want_lod.k, 1u, tile.x, tile.y };
-        auto it = mask_map_.find(pk);
-        if (it != mask_map_.end()) {
-            MaskSlot& ms = mask_slots_[it->second];
-            if (ms.occupied && ms.id == live_id) {
-                ms.last_frame.touch(cur_frame_);
-                out.ref        = ms.is_uniform ? PageRef::solid_mask(ms.uniform_a) : ms.ref;
-                out.pixel_hash = ms.id_hash;
-                return out;
+        if (!mask_map_.empty()) {
+            auto it = mask_map_.find(pk);
+            if (it != mask_map_.end()) {
+                MaskSlot& ms = mask_slots_[it->second];
+                if (ms.occupied && ms.id == live_id) {
+                    ms.last_frame.touch(cur_frame_);
+                    out.ref        = ms.is_uniform ? PageRef::solid_mask(ms.uniform_a) : ms.ref;
+                    out.pixel_hash = ms.id_hash;
+                    return out;
+                }
             }
         }
         out.missing_want = true;
@@ -323,9 +325,9 @@ public:
         return out;
     }
 
+    // Lock-free read-only lookup during parallel compile_one (reserve_memo only runs in sequential merge pass #3!)
     PageRef find_memo(ContentKey key) const noexcept override {
-        if (key.empty()) return PageRef::transparent();
-        std::lock_guard<std::mutex> lk(memo_mtx_);
+        if (key.empty() || memo_map_.empty()) return PageRef::transparent();
         auto it = memo_map_.find(key);
         if (it == memo_map_.end()) return PageRef::transparent();
         MemoSlot& ms = memo_slots_[it->second];
@@ -334,9 +336,9 @@ public:
         return ms.ref;
     }
 
+    // Called sequentially in merge pass #3 after all parallel compile_one workers finish!
     PageRef reserve_memo(ContentKey key) noexcept override {
         if (key.empty()) return PageRef::transparent();
-        std::lock_guard<std::mutex> lk(memo_mtx_);
         if (!memo_tex_ || !memo_uav_) {
             if (!ensure_memo_arena()) return PageRef::transparent();
         }
@@ -644,26 +646,30 @@ private:
             return true;
         }
         const PageKey pk{ sd.stable_key, lod.k, 0u, tile.x, tile.y };
-        // Check zero-VRAM uniform cache first
-        auto itu = uniform_map_.find(pk);
-        if (itu != uniform_map_.end() && itu->second.id == live_id) {
-            const auto& ue = itu->second;
-            out.ref        = ue.all_empty ? PageRef::transparent() : PageRef::solid();
-            out.solid_bgra = ue.uniform_bgra;
-            out.is_uniform = true;
-            out.is_opaque  = ue.all_opaque;
-            out.pixel_hash = ue.id_hash;
-            return true;
+        // Check VRAM color atlas first (99%+ of occupied non-uniform tiles hit on first lookup!)
+        if (!color_map_.empty()) {
+            auto it = color_map_.find(pk);
+            if (it != color_map_.end()) {
+                ColorSlot& cs = color_slots_[it->second];
+                if (cs.occupied && cs.id == live_id) {
+                    cs.last_frame.touch(cur_frame_);
+                    out.ref        = cs.ref;
+                    out.is_opaque  = cs.all_opaque;
+                    out.pixel_hash = cs.id_hash;
+                    return true;
+                }
+            }
         }
-        // Check VRAM color atlas
-        auto it = color_map_.find(pk);
-        if (it != color_map_.end()) {
-            ColorSlot& cs = color_slots_[it->second];
-            if (cs.occupied && cs.id == live_id) {
-                cs.last_frame.touch(cur_frame_);
-                out.ref        = cs.ref;
-                out.is_opaque  = cs.all_opaque;
-                out.pixel_hash = cs.id_hash;
+        // Check zero-VRAM uniform cache only when populated
+        if (!uniform_map_.empty()) {
+            auto itu = uniform_map_.find(pk);
+            if (itu != uniform_map_.end() && itu->second.id == live_id) {
+                const auto& ue = itu->second;
+                out.ref        = ue.all_empty ? PageRef::transparent() : PageRef::solid();
+                out.solid_bgra = ue.uniform_bgra;
+                out.is_uniform = true;
+                out.is_opaque  = ue.all_opaque;
+                out.pixel_hash = ue.id_hash;
                 return true;
             }
         }
@@ -851,7 +857,6 @@ private:
 
     ID3D11Texture2D*           memo_tex_ = nullptr;
     ID3D11UnorderedAccessView* memo_uav_ = nullptr;
-    mutable std::mutex                                   memo_mtx_;
     mutable std::vector<MemoSlot>                        memo_slots_;
     std::unordered_map<ContentKey, uint32_t, ContentKeyHash> memo_map_;
     std::vector<uint32_t>                                pending_memo_slots_;
@@ -937,6 +942,434 @@ public:
 
     void invalidate_frame_cache() noexcept {
         pool_.invalidate_frame_keys();
+    }
+
+    struct PreplannedFrame {
+        struct StagedTile {
+            StreamWant   want{};
+            bool         is_mask = false;
+            TileReadMeta cmeta{};
+            MaskReadMeta mmeta{};
+            uint32_t     buf_idx = 0u;
+        };
+        bool                    prepared          = false;
+        bool                    cpu_done          = false;
+        bool                    covered_full_win  = false;
+        bool                    resamples_prepped = false;
+        bool                    staged_had_more   = false;
+        uint32_t                n_strips          = 1u;
+        ViewWindow              full_win{};
+        ViewWindow              sub_win{};
+        CompileOptions          opt{};
+        uint64_t                f_before          = 0ULL;
+        uint32_t                plan_us           = 0u;
+        uint32_t                stage_us          = 0u;
+        std::vector<StagedTile> staged;
+        std::vector<uint32_t>   color_buf;
+        std::vector<uint8_t>    mask_buf;
+
+        void reset_job() noexcept {
+            prepared          = false;
+            cpu_done          = false;
+            covered_full_win  = false;
+            resamples_prepped = false;
+            staged_had_more   = false;
+            n_strips          = 1u;
+            f_before          = 0ULL;
+            plan_us           = 0u;
+            stage_us          = 0u;
+            staged.clear();
+        }
+        void release_buffers() noexcept {
+            reset_job();
+            staged.shrink_to_fit();
+            color_buf.clear(); color_buf.shrink_to_fit();
+            mask_buf.clear();  mask_buf.shrink_to_fit();
+        }
+    };
+
+    // UI thread ONLY: prepares D3D11 state & pool frame metadata so a background worker
+    // can safely run `run_async_preplan_cpu()` with zero D3D11 calls!
+    bool prepare_async_preplan(
+        const FrameScene&     scene,
+        const SurfaceTable&   surfaces,
+        const ViewWindow&     win,
+        TileDataSource&       src,
+        const CompileOptions& opt,
+        PreplannedFrame&      out
+    ) noexcept {
+        out.reset_job();
+        if (!ready_ || !dev_ || !ctx_ || win.empty() || scene.ineligible.any()) return false;
+        if (!ensure_frame_texture(win.canvas_w_lod, win.canvas_h_lod)) return false;
+
+        ++frame_no_;
+        const int32_t ftx = (win.canvas_w_lod + kTileSize - 1) / kTileSize;
+        const int32_t fty = (win.canvas_h_lod + kTileSize - 1) / kTileSize;
+        pool_.set_frame_grid(ftx, fty, win.lod);
+        pool_.begin_frame(&surfaces, &src, frame_no_);
+
+        const bool need_memo = opt.enable_memo || !scene.affines.empty();
+        pool_.prepare_parallel_compile(need_memo);
+
+        const int32_t win_rows = std::max<int32_t>(1, win.t1.y - win.t0.y);
+        if (hint_doc_id_ != scene.doc_id || hint_lod_ != win.lod || hint_win_rows_ != win_rows) {
+            hint_doc_id_    = scene.doc_id;
+            hint_lod_       = win.lod;
+            hint_win_rows_  = win_rows;
+            hint_y_strips_  = 1u;
+            hint_probe_cnt_ = 0u;
+        } else if (hint_y_strips_ > 1u && ++hint_probe_cnt_ >= 60u) {
+            hint_probe_cnt_ = 0u;
+            hint_y_strips_  = std::max<uint32_t>(1u, hint_y_strips_ / 2u);
+        }
+
+        const uint32_t n_strips = std::clamp<uint32_t>(hint_y_strips_, 1u, static_cast<uint32_t>(win_rows));
+        out.full_win         = win;
+        out.opt              = opt;
+        out.n_strips         = n_strips;
+        out.covered_full_win = (n_strips == 1u);
+        out.f_before         = frame_no_;
+        if (n_strips == 1u) {
+            out.sub_win = win;
+        } else {
+            const int32_t y1 = win.t0.y + static_cast<int32_t>(static_cast<uint64_t>(win_rows) / n_strips);
+            out.sub_win      = win;
+            out.sub_win.t1.y = static_cast<int16_t>(std::max<int32_t>(win.t0.y + 1, y1));
+        }
+        out.prepared = true;
+        return true;
+    }
+
+    // Worker thread callable (ZERO D3D11 calls!): compiles tile programs, pre-stages any
+    // missing CSP tiles into CPU buffers, and pre-builds resample GPU job/page-table buffers.
+    template <typename ParallelForFn>
+    void run_async_preplan_cpu(
+        PreplannedFrame&    pre,
+        const FrameScene&   scene,
+        const SurfaceTable& surfaces,
+        TileDataSource&     src,
+        ParallelForFn&&     parallel_for_fn
+    ) noexcept {
+        if (!pre.prepared) return;
+        LARGE_INTEGER freq{}; QueryPerformanceFrequency(&freq);
+        auto now_qpc = []() noexcept -> int64_t {
+            LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return q.QuadPart;
+        };
+        auto to_us = [&](int64_t d) noexcept -> uint32_t {
+            return (d > 0 && freq.QuadPart > 0) ? static_cast<uint32_t>((d * 1000000LL) / freq.QuadPart) : 0u;
+        };
+
+        const int64_t tp0 = now_qpc();
+        compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, pre.opt, plan_, parallel_for_fn, &compile_scratch_);
+        pre.plan_us = to_us(now_qpc() - tp0);
+
+        if (!plan_.wants.empty()) {
+            const int64_t ts0 = now_qpc();
+            static constexpr size_t kMaxPreStage = 64u;
+            const size_t n = std::min<size_t>(kMaxPreStage, plan_.wants.size());
+            pre.staged_had_more = (plan_.wants.size() > n);
+            pre.staged.clear();
+            pre.staged.resize(n);
+
+            uint32_t c_cnt = 0u, m_cnt = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                const StreamWant& w = plan_.wants[i];
+                const SurfaceDesc* sd = surfaces.get(w.sid);
+                pre.staged[i].want = w;
+                if (sd && sd->is_mask) {
+                    pre.staged[i].is_mask = true;
+                    pre.staged[i].buf_idx = m_cnt++;
+                } else {
+                    pre.staged[i].is_mask = false;
+                    pre.staged[i].buf_idx = c_cnt++;
+                }
+            }
+            if (pre.color_buf.size() < static_cast<size_t>(c_cnt) * 65536u) {
+                pre.color_buf.resize(static_cast<size_t>(c_cnt) * 65536u);
+            }
+            if (pre.mask_buf.size() < static_cast<size_t>(m_cnt) * 65536u) {
+                pre.mask_buf.resize(static_cast<size_t>(m_cnt) * 65536u);
+            }
+
+            std::vector<uint8_t> ok_flags(n, 0u);
+            parallel_for_fn(n, [&](size_t i) {
+                auto& st = pre.staged[i];
+                const SurfaceDesc* sd = surfaces.get(st.want.sid);
+                if (!sd) return;
+                if (st.is_mask) {
+                    uint8_t* dst = pre.mask_buf.data() + static_cast<size_t>(st.buf_idx) * 65536u;
+                    ok_flags[i] = src.read_mask_tile(*sd, st.want.lod, st.want.tile, dst, 256u, st.mmeta) ? 1u : 0u;
+                } else {
+                    uint32_t* dst = pre.color_buf.data() + static_cast<size_t>(st.buf_idx) * 65536u;
+                    ok_flags[i] = src.read_color_tile(*sd, st.want.lod, st.want.tile, dst, 256u, st.cmeta) ? 1u : 0u;
+                }
+            });
+            // Compact only succeeded staged tiles
+            size_t out_n = 0u;
+            for (size_t i = 0u; i < n; ++i) {
+                if (ok_flags[i]) {
+                    if (out_n != i) pre.staged[out_n] = pre.staged[i];
+                    ++out_n;
+                }
+            }
+            pre.staged.resize(out_n);
+            pre.stage_us = to_us(now_qpc() - ts0);
+            pre.resamples_prepped = false;
+        } else if (!plan_.memo_exhausted && !plan_.resamples.empty()) {
+            const int64_t tr0 = now_qpc();
+            build_resamples_cpu(plan_.resamples, surfaces, parallel_for_fn);
+            pre.plan_us += to_us(now_qpc() - tr0);
+            pre.resamples_prepped = true;
+        }
+        pre.cpu_done = true;
+    }
+
+    // UI thread ONLY: rolls back any unconsumed preplan memos safely.
+    void cancel_preplan(PreplannedFrame& pre) noexcept {
+        if (pre.prepared) {
+            pool_.rollback_pending_memos();
+            pre.reset_job();
+        }
+    }
+
+    // UI thread ONLY: finishes a background-preplanned frame on the GPU with minimal UI-thread work!
+    template <typename ParallelForFn>
+    FrameResult finish_preplanned_render(
+        PreplannedFrame&      pre,
+        const FrameScene&     scene,
+        const SurfaceTable&   surfaces,
+        TileDataSource&       src,
+        uint32_t              upload_deadline_ms,
+        bool                  generate_mips,
+        ParallelForFn&&       parallel_for_fn
+    ) noexcept {
+        FrameResult res{};
+        if (!ready_ || !dev_ || !ctx_ || !pre.prepared || !pre.cpu_done || pre.full_win.empty() || scene.ineligible.any()) {
+            cancel_preplan(pre);
+            return res;
+        }
+
+        LARGE_INTEGER freq{}; QueryPerformanceFrequency(&freq);
+        auto now_qpc = []() noexcept -> int64_t {
+            LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return q.QuadPart;
+        };
+        auto to_us = [&](int64_t d) noexcept -> uint32_t {
+            return (d > 0 && freq.QuadPart > 0) ? static_cast<uint32_t>((d * 1000000LL) / freq.QuadPart) : 0u;
+        };
+
+        const ViewWindow win     = pre.full_win;
+        const CompileOptions opt = pre.opt;
+        const uint32_t n_strips  = pre.n_strips;
+        const int32_t win_rows   = std::max<int32_t>(1, win.t1.y - win.t0.y);
+
+        uint32_t uploaded_cnt = 0u;
+        uint32_t deferred_cnt = 0u;
+        uint32_t tot_disp = 0u, tot_skip = 0u, tot_resamp = 0u, tot_ops = 0u;
+        uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
+        bool all_exact = true;
+        int64_t plan_acc_qpc = 0LL;
+        int64_t upload_acc_qpc = 0LL;
+        int64_t disp_acc_qpc = 0LL;
+
+        auto execute_current_plan = [&](const ViewWindow& sub_win, bool resamples_already_built, bool& out_ok) noexcept {
+            out_ok = false;
+            const int64_t td0 = now_qpc();
+            if (!plan_.resamples.empty()) {
+                const bool rok = resamples_already_built
+                    ? submit_resamples_gpu()
+                    : dispatch_resamples(plan_.resamples, surfaces, parallel_for_fn);
+                if (!rok) {
+                    pool_.rollback_pending_memos();
+                    return;
+                }
+            }
+            if (!plan_.programs.empty()) {
+                if (!dispatch_tile_vm(plan_, sub_win, opt.premul_output)) {
+                    pool_.rollback_pending_memos();
+                    return;
+                }
+                for (const auto& prog : plan_.programs) {
+                    if (prog.exact) {
+                        pool_.record_frame_tile_key(prog.tile, prog.root_key);
+                    }
+                }
+            }
+            pool_.commit_dispatched_memos(plan_);
+            disp_acc_qpc += (now_qpc() - td0);
+            tot_disp     += static_cast<uint32_t>(plan_.programs.size());
+            tot_skip     += plan_.tiles_skipped_root_hit;
+            tot_resamp   += static_cast<uint32_t>(plan_.resamples.size());
+            tot_ops      += static_cast<uint32_t>(plan_.ops.size());
+            tot_pre_hits += plan_.tiles_prefix_memo_hit;
+            tot_fld_hits += plan_.tiles_folder_memo_hit;
+            tot_occ      += plan_.tiles_occluded_ops;
+            if (!plan_.all_exact) all_exact = false;
+            out_ok = true;
+        };
+
+        auto run_sub_window = [&](auto&& self_fn, const ViewWindow& sw, bool do_stream, uint32_t budget_ms) -> bool {
+            const int64_t tp0 = now_qpc();
+            compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
+            plan_acc_qpc += (now_qpc() - tp0);
+
+            if (do_stream && !plan_.wants.empty()) {
+                const int64_t tu0 = now_qpc();
+                uint32_t up_now = 0u, def_now = 0u;
+                stream_wants_parallel(
+                    plan_.wants, surfaces, src, budget_ms,
+                    parallel_for_fn, up_now, def_now
+                );
+                uploaded_cnt += up_now;
+                deferred_cnt += def_now;
+                upload_acc_qpc += (now_qpc() - tu0);
+                if (up_now > 0u) {
+                    pool_.rollback_pending_memos();
+                    const int64_t tp1 = now_qpc();
+                    compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
+                    plan_acc_qpc += (now_qpc() - tp1);
+                }
+            }
+
+            if (!plan_.memo_exhausted) {
+                bool ok = false;
+                execute_current_plan(sw, false, ok);
+                return ok;
+            }
+
+            pool_.rollback_pending_memos();
+            const int32_t rows = sw.t1.y - sw.t0.y;
+            if (rows > 1) {
+                const int32_t mid = sw.t0.y + (rows / 2);
+                ViewWindow top_w = sw; top_w.t1.y = static_cast<int16_t>(mid);
+                ViewWindow bot_w = sw; bot_w.t0.y = static_cast<int16_t>(mid);
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                if (!self_fn(self_fn, top_w, false, 0u)) return false;
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                return self_fn(self_fn, bot_w, false, 0u);
+            }
+            const int32_t cols = sw.t1.x - sw.t0.x;
+            if (cols > 1) {
+                const int32_t mid = sw.t0.x + (cols / 2);
+                ViewWindow lft_w = sw; lft_w.t1.x = static_cast<int16_t>(mid);
+                ViewWindow rgt_w = sw; rgt_w.t0.x = static_cast<int16_t>(mid);
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                if (!self_fn(self_fn, lft_w, false, 0u)) return false;
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                return self_fn(self_fn, rgt_w, false, 0u);
+            }
+            return false;
+        };
+
+        // 1. Finish preplanned strip 0 (or full viewport when n_strips == 1)
+        const uint32_t per_strip_ms = (n_strips <= 1u) ? upload_deadline_ms : std::max<uint32_t>(4u, upload_deadline_ms / n_strips);
+        bool use_prepped_resamples = pre.resamples_prepped;
+        if (!pre.staged.empty() || pre.staged_had_more) {
+            const int64_t tu0 = now_qpc();
+            uint32_t up_now = 0u;
+            for (const auto& st : pre.staged) {
+                const SurfaceDesc* sd = surfaces.get(st.want.sid);
+                if (!sd) continue;
+                bool ok = false;
+                if (st.is_mask) {
+                    ok = pool_.commit_mask_tile(*sd, st.want.lod, st.want.tile, st.mmeta, pre.mask_buf.data() + static_cast<size_t>(st.buf_idx) * 65536u);
+                } else {
+                    ok = pool_.commit_color_tile(*sd, st.want.lod, st.want.tile, st.cmeta, pre.color_buf.data() + static_cast<size_t>(st.buf_idx) * 65536u);
+                }
+                if (ok) ++up_now;
+            }
+            if (pre.staged_had_more && plan_.wants.size() > pre.staged.size()) {
+                std::vector<StreamWant> rem_wants(plan_.wants.begin() + static_cast<ptrdiff_t>(pre.staged.size()), plan_.wants.end());
+                uint32_t rem_up = 0u, rem_def = 0u;
+                stream_wants_parallel(rem_wants, surfaces, src, per_strip_ms, parallel_for_fn, rem_up, rem_def);
+                up_now += rem_up;
+                deferred_cnt += rem_def;
+            }
+            uploaded_cnt += up_now;
+            upload_acc_qpc += (now_qpc() - tu0);
+            if (up_now > 0u) {
+                pool_.rollback_pending_memos();
+                const int64_t tp1 = now_qpc();
+                compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
+                plan_acc_qpc += (now_qpc() - tp1);
+                use_prepped_resamples = false;
+            }
+        }
+
+        bool strip0_ok = false;
+        if (!plan_.memo_exhausted) {
+            execute_current_plan(pre.sub_win, use_prepped_resamples, strip0_ok);
+        } else {
+            pool_.rollback_pending_memos();
+            const int32_t rows = pre.sub_win.t1.y - pre.sub_win.t0.y;
+            if (rows > 1) {
+                const int32_t mid = pre.sub_win.t0.y + (rows / 2);
+                ViewWindow top_w = pre.sub_win; top_w.t1.y = static_cast<int16_t>(mid);
+                ViewWindow bot_w = pre.sub_win; bot_w.t0.y = static_cast<int16_t>(mid);
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                strip0_ok = run_sub_window(run_sub_window, top_w, false, 0u);
+                if (strip0_ok) {
+                    ++frame_no_;
+                    pool_.begin_frame(&surfaces, &src, frame_no_);
+                    strip0_ok = run_sub_window(run_sub_window, bot_w, false, 0u);
+                }
+            }
+        }
+        const bool strip0_split = (frame_no_ > pre.f_before);
+        pre.reset_job();
+        if (!strip0_ok) return res;
+
+        // 2. Finish any remaining strips (when hint_y_strips_ > 1 on 8K heavy frames)
+        bool split_further = strip0_split;
+        if (n_strips > 1u) {
+            for (uint32_t s = 1u; s < n_strips; ++s) {
+                const int32_t y0 = win.t0.y + static_cast<int32_t>((static_cast<uint64_t>(win_rows) * s) / n_strips);
+                const int32_t y1 = win.t0.y + static_cast<int32_t>((static_cast<uint64_t>(win_rows) * (s + 1u)) / n_strips);
+                if (y0 >= y1) continue;
+                ViewWindow sw = win;
+                sw.t0.y = static_cast<int16_t>(y0);
+                sw.t1.y = static_cast<int16_t>(y1);
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                const uint64_t fb = frame_no_;
+                if (!run_sub_window(run_sub_window, sw, true, per_strip_ms)) return res;
+                if (frame_no_ > fb) split_further = true;
+            }
+        }
+        if (split_further && hint_y_strips_ < static_cast<uint32_t>(win_rows)) {
+            hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), std::max<uint32_t>(2u, hint_y_strips_ * 2u));
+        }
+
+        if (tot_disp > 0u && generate_mips && frame_srv_) {
+            const int64_t tm0 = now_qpc();
+            ctx_->GenerateMips(frame_srv_);
+            disp_acc_qpc += (now_qpc() - tm0);
+        }
+
+        res.ok                   = true;
+        res.canvas_srv           = frame_srv_;
+        res.w                    = frame_w_;
+        res.h                    = frame_h_;
+        res.lod                  = win.lod;
+        res.exact                = all_exact;
+        res.stats.plan_us        = to_us(plan_acc_qpc);
+        res.stats.upload_us      = to_us(upload_acc_qpc);
+        res.stats.dispatch_us    = to_us(disp_acc_qpc);
+        res.stats.tiles_dispatched = tot_disp;
+        res.stats.tiles_skipped    = tot_skip;
+        res.stats.tiles_uploaded   = uploaded_cnt;
+        res.stats.tiles_deferred   = deferred_cnt;
+        res.stats.resample_jobs    = tot_resamp;
+        res.stats.total_ops        = tot_ops;
+        res.stats.prefix_memo_hits = tot_pre_hits;
+        res.stats.folder_memo_hits = tot_fld_hits;
+        res.stats.occluded_ops     = tot_occ;
+        res.stats.exact            = all_exact;
+        return res;
     }
 
     template <typename ParallelForFn>
@@ -1032,7 +1465,7 @@ public:
         // and only bisects Y (half-viewport -> quarter -> row -> tile) if memo pool saturates!
         auto run_sub_window = [&](auto&& self_fn, const ViewWindow& sw, bool do_stream, uint32_t budget_ms) -> bool {
             const int64_t tp0 = now_qpc();
-            compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn);
+            compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
             plan_acc_qpc += (now_qpc() - tp0);
 
             if (do_stream && !plan_.wants.empty()) {
@@ -1048,7 +1481,7 @@ public:
                 if (up_now > 0u) {
                     pool_.rollback_pending_memos();
                     const int64_t tp1 = now_qpc();
-                    compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn);
+                    compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                     plan_acc_qpc += (now_qpc() - tp1);
                 }
             }
@@ -1200,6 +1633,7 @@ public:
         release_dyn_buf(pt_buf_, pt_srv_, pt_cap_);
         release_frame_texture();
         plan_ = FramePlan{};
+        compile_scratch_.release();
         hint_doc_id_    = 0ULL;
         hint_win_rows_  = 0;
         hint_y_strips_  = 1u;
@@ -1381,15 +1815,12 @@ private:
     }
 
     template <typename ParallelForFn>
-    bool dispatch_resamples(
+    void build_resamples_cpu(
         const std::vector<PlannedResample>& jobs,
         const SurfaceTable&                 surfaces,
         ParallelForFn&&                     parallel_for_fn
     ) noexcept {
-        if (jobs.empty()) return true;
-        ID3D11UnorderedAccessView* memo_uav = pool_.memo_uav();
-        if (!memo_uav) return false;
-
+        if (jobs.empty()) return;
         const size_t n = jobs.size();
         rjobs_cpu_.resize(n);
         pt_bases_cpu_.resize(n);
@@ -1445,7 +1876,12 @@ private:
         } else {
             for (size_t i = 0u; i < n; ++i) build_one(i);
         }
+    }
 
+    bool submit_resamples_gpu() noexcept {
+        if (rjobs_cpu_.empty()) return true;
+        ID3D11UnorderedAccessView* memo_uav = pool_.memo_uav();
+        if (!memo_uav) return false;
         if (!ensure_dyn_sbuf(rjobs_buf_, rjobs_srv_, rjobs_cap_, sizeof(ResampleJobGpu), static_cast<uint32_t>(rjobs_cpu_.size()), rjobs_cpu_.data())) return false;
         if (!ensure_dyn_sbuf(pt_buf_, pt_srv_, pt_cap_, sizeof(uint32_t), static_cast<uint32_t>(pt_cpu_.size()), pt_cpu_.data())) return false;
 
@@ -1458,12 +1894,22 @@ private:
         ctx_->CSSetUnorderedAccessViews(0u, 1u, &memo_uav, nullptr);
         ctx_->Dispatch(16u, 16u, static_cast<UINT>(rjobs_cpu_.size()));
 
-        // Unbind cleanly before Tile VM pass
         ID3D11ShaderResourceView* null_srvs[6]{};
         ID3D11UnorderedAccessView* null_uav = nullptr;
         ctx_->CSSetShaderResources(0u, 6u, null_srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
         return true;
+    }
+
+    template <typename ParallelForFn>
+    bool dispatch_resamples(
+        const std::vector<PlannedResample>& jobs,
+        const SurfaceTable&                 surfaces,
+        ParallelForFn&&                     parallel_for_fn
+    ) noexcept {
+        if (jobs.empty()) return true;
+        build_resamples_cpu(jobs, surfaces, parallel_for_fn);
+        return submit_resamples_gpu();
     }
 
     bool dispatch_tile_vm(const FramePlan& plan, const ViewWindow& win, bool premul_output) noexcept {
@@ -1548,9 +1994,10 @@ private:
     int32_t                    frame_w_   = 0;
     int32_t                    frame_h_   = 0;
 
-    PagePool    pool_;
-    MemoHistory history_;
-    FramePlan   plan_;
+    PagePool       pool_;
+    MemoHistory    history_;
+    FramePlan      plan_;
+    CompileScratch compile_scratch_;
 
     uint64_t                    hint_doc_id_    = 0ULL;
     Lod                         hint_lod_{ 0u };
