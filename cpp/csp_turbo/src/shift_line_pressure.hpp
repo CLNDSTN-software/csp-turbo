@@ -70,6 +70,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
 #include <utility>
 
 namespace csp_turbo {
@@ -190,6 +192,12 @@ struct ShiftLinePressureConfig {
     uint32_t snap_deg_x10     = 150u; // tenths of a degree, clamped 10..900 (1.0..90.0 deg)
 };
 
+enum class ShiftLinePrevPtQuery : uint8_t {
+    Unchecked = 0, // Caller did not probe CSP PrevPts (e.g. headless synthetic unit tests)
+    Absent    = 1, // Live CSP confirmed PrevPts[0] is empty/absent
+    Present   = 2, // Live CSP returned finite PrevPts[0].{x, y}
+};
+
 struct ShiftLinePressureStats {
     uint64_t shift_lines_enhanced  = 0;
     uint64_t points_modulated      = 0;
@@ -203,6 +211,8 @@ struct ShiftLinePressureStats {
     uint64_t deferred_cancels      = 0;
     uint64_t deferred_peak_samples = 0;
     uint64_t angle_snaps           = 0;
+    uint64_t undo_restores         = 0;
+    uint64_t coord_fallbacks       = 0;
     uint32_t non_deferred_rej_mask = 0;
     int32_t  last_rej_tool_mode    = 0;
     int32_t  last_rej_tool_flag    = 0;
@@ -361,10 +371,16 @@ inline bool read_csp_prev_pt0_seh(const void* canvas_model, double* out_x, doubl
     __try {
         const auto* cm_base = static_cast<const uint8_t*>(canvas_model);
         const auto* vec = *reinterpret_cast<const uint8_t* const*>(cm_base + ShiftLineCspOffsets::kCanvasModelPrevPtsPtr);
-        if (!vec) return false;
+        if (!vec || reinterpret_cast<uintptr_t>(vec) < 0x10000u) return false;
         const auto beg = *reinterpret_cast<const uintptr_t*>(vec + 0x00);
         const auto end = *reinterpret_cast<const uintptr_t*>(vec + 0x08);
-        if (beg == 0u || end <= beg || (end - beg) < ShiftLineCspOffsets::kPrevPtStride) return false;
+        if (beg < 0x10000u || end <= beg) return false;
+        const size_t bytes = end - beg;
+        if (bytes < ShiftLineCspOffsets::kPrevPtStride ||
+            bytes > (1024u * ShiftLineCspOffsets::kPrevPtStride) ||
+            (bytes % ShiftLineCspOffsets::kPrevPtStride) != 0u) {
+            return false;
+        }
         const auto* pt = reinterpret_cast<const uint8_t*>(beg);
         const double x = *reinterpret_cast<const double*>(pt + ShiftLineCspOffsets::kPrevPtX);
         const double y = *reinterpret_cast<const double*>(pt + ShiftLineCspOffsets::kPrevPtY);
@@ -374,6 +390,40 @@ inline bool read_csp_prev_pt0_seh(const void* canvas_model, double* out_x, doubl
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+// Distinguishes Present (valid PrevPts[0]), genuinely Absent (valid empty PrevPts vector), and
+// Unchecked (null/fault/synthetic dummy canvas_model pointer in headless unit tests).
+inline ShiftLinePrevPtQuery query_csp_prev_pt0_seh(const void* canvas_model, double* out_x, double* out_y) noexcept {
+    if (out_x) *out_x = 0.0;
+    if (out_y) *out_y = 0.0;
+    if (!canvas_model) return ShiftLinePrevPtQuery::Unchecked;
+    __try {
+        const auto* cm_base = static_cast<const uint8_t*>(canvas_model);
+        const auto* vec = *reinterpret_cast<const uint8_t* const*>(cm_base + ShiftLineCspOffsets::kCanvasModelPrevPtsPtr);
+        if (!vec || reinterpret_cast<uintptr_t>(vec) < 0x10000u) return ShiftLinePrevPtQuery::Unchecked;
+        const auto beg = *reinterpret_cast<const uintptr_t*>(vec + 0x00);
+        const auto end = *reinterpret_cast<const uintptr_t*>(vec + 0x08);
+        if (beg == end && (beg == 0u || beg >= 0x10000u)) {
+            return ShiftLinePrevPtQuery::Absent;
+        }
+        if (beg < 0x10000u || end <= beg) return ShiftLinePrevPtQuery::Unchecked;
+        const size_t bytes = end - beg;
+        if (bytes < ShiftLineCspOffsets::kPrevPtStride ||
+            bytes > (1024u * ShiftLineCspOffsets::kPrevPtStride) ||
+            (bytes % ShiftLineCspOffsets::kPrevPtStride) != 0u) {
+            return ShiftLinePrevPtQuery::Unchecked;
+        }
+        const auto* pt = reinterpret_cast<const uint8_t*>(beg);
+        const double x = *reinterpret_cast<const double*>(pt + ShiftLineCspOffsets::kPrevPtX);
+        const double y = *reinterpret_cast<const double*>(pt + ShiftLineCspOffsets::kPrevPtY);
+        if (!std::isfinite(x) || !std::isfinite(y)) return ShiftLinePrevPtQuery::Unchecked;
+        if (out_x) *out_x = x;
+        if (out_y) *out_y = y;
+        return ShiftLinePrevPtQuery::Present;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return ShiftLinePrevPtQuery::Unchecked;
     }
 }
 
@@ -454,6 +504,8 @@ public:
     static constexpr size_t  kMaxRecentSamples      = 12;
     static constexpr size_t  kFallbackWindowSamples = 8;
     static constexpr size_t  kCanvasSlots           = 16;
+    static constexpr size_t  kOriginHistoryCap      = 256;
+    static constexpr double  kOriginCoordEps        = 1e-4;
 
     using DrawStraightLineFn = void*   (__fastcall*)(void* stroke_tool, void* params, void* prev_pt, void* dirty_rect);
     using FinishPointsFn     = void    (__fastcall*)(void* stroke, void* out_bbox);
@@ -665,10 +717,52 @@ public:
     // ------------------------------------------------------------------------
     // Raw-value event tracking API (used by both CSP wrappers and unit tests)
     // ------------------------------------------------------------------------
-    void on_mouse_down(const ShiftLineMouseSample& sample) noexcept {
+    void on_mouse_down(
+        const ShiftLineMouseSample& sample,
+        ShiftLinePrevPtQuery        prev_pt_query = ShiftLinePrevPtQuery::Unchecked,
+        double                      prev_pt_x     = 0.0,
+        double                      prev_pt_y     = 0.0
+    ) noexcept {
         if (sample.is_preview != 0) return;
 
+        bool coord_fb = false;
         AcquireSRWLockExclusive(&lock_);
+        pending_commit_ = PendingCommit{};
+
+        OriginState pre_origin{};
+        if (sample.canvas_model) {
+            if (CanvasSlot* slot = find_canvas_slot_mut_locked(sample.canvas_model)) {
+                if (prev_pt_query == ShiftLinePrevPtQuery::Absent) {
+                    slot->has_prev    = false;
+                    slot->has_prev_xy = false;
+                } else if (prev_pt_query == ShiftLinePrevPtQuery::Present &&
+                           std::isfinite(prev_pt_x) && std::isfinite(prev_pt_y)) {
+                    if (slot->has_prev && (!slot->has_prev_xy || coords_match(prev_pt_x, prev_pt_y, slot->prev_x, slot->prev_y))) {
+                        slot->has_prev_xy = true;
+                        slot->prev_x      = prev_pt_x;
+                        slot->prev_y      = prev_pt_y;
+                        pre_origin        = snapshot_slot_origin_locked(*slot);
+                    } else if (const CoordOriginEntry* ce = find_coord_origin_locked(*slot, prev_pt_x, prev_pt_y)) {
+                        OriginState synced{};
+                        synced.valid     = true;
+                        synced.has_xy    = true;
+                        synced.is_stylus = ce->is_stylus;
+                        synced.x         = prev_pt_x;
+                        synced.y         = prev_pt_y;
+                        synced.pressure  = ce->pressure;
+                        apply_origin_to_slot_locked(*slot, synced);
+                        pre_origin = synced;
+                        coord_fb   = true;
+                    } else {
+                        slot->has_prev    = false;
+                        slot->has_prev_xy = false;
+                    }
+                } else {
+                    pre_origin = snapshot_slot_origin_locked(*slot);
+                }
+            }
+        }
+
         active_stroke_                       = ActiveStroke{};
         active_stroke_.active                = true;
         active_stroke_.canvas_model          = sample.canvas_model;
@@ -682,9 +776,18 @@ public:
         active_stroke_.last_x                = sample.x;
         active_stroke_.last_y                = sample.y;
         active_stroke_.has_last_xy           = std::isfinite(sample.x) && std::isfinite(sample.y);
+        active_stroke_.pre_origin            = pre_origin;
+        active_stroke_.has_live_pre_xy       = (prev_pt_query == ShiftLinePrevPtQuery::Present &&
+                                                std::isfinite(prev_pt_x) && std::isfinite(prev_pt_y));
+        active_stroke_.live_pre_x            = prev_pt_x;
+        active_stroke_.live_pre_y            = prev_pt_y;
         push_sample_locked(active_stroke_.is_stylus ? std::clamp(active_stroke_.down_pressure_raw, 0.0, 1.0) : 1.0,
                            sample.timestamp_ms);
         ReleaseSRWLockExclusive(&lock_);
+
+        if (coord_fb) {
+            coord_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void on_mouse_down_end() noexcept {
@@ -753,6 +856,8 @@ public:
                 active_stroke_.last_y = sample.y;
             }
 
+            double settled = 1.0;
+            bool   settled_stylus = false;
             if (active_stroke_.is_stylus) {
                 const double raw_up = std::isfinite(sample.pressure) ? std::clamp(sample.pressure, 0.0, 1.0) : 0.0;
                 if (raw_up > active_stroke_.peak_pressure) {
@@ -760,7 +865,6 @@ public:
                 }
                 push_sample_locked(raw_up, sample.timestamp_ms);
 
-                double settled = 1.0;
                 if (active_stroke_.shift_line_triggered && active_stroke_.total_dist_px < kTapDistThresholdPx) {
                     // Stationary Shift+Click: carry exact painted Point B pressure for C0 vertex continuity.
                     settled = active_stroke_.shift_end_pressure;
@@ -776,15 +880,28 @@ public:
                     // Freehand stroke (or Shift+Click followed by freehand drag): apply pen-lift tail filter.
                     settled = compute_settled_end_pressure_locked(filtered_tail);
                 }
+                settled_stylus = true;
                 if (canvas) {
                     store_canvas_prev_locked(canvas, settled, true);
                 }
             } else {
                 // Mouse / Touch stroke: record 1.0 stock weight.
+                settled        = 1.0;
+                settled_stylus = false;
                 if (canvas) {
                     store_canvas_prev_locked(canvas, 1.0, false);
                 }
             }
+
+            pending_commit_                 = PendingCommit{};
+            pending_commit_.active          = (canvas != nullptr);
+            pending_commit_.canvas_model    = canvas;
+            pending_commit_.pre_origin      = active_stroke_.pre_origin;
+            pending_commit_.settled_p       = settled;
+            pending_commit_.settled_stylus  = settled_stylus;
+            pending_commit_.has_live_pre_xy = active_stroke_.has_live_pre_xy;
+            pending_commit_.live_pre_x      = active_stroke_.live_pre_x;
+            pending_commit_.live_pre_y      = active_stroke_.live_pre_y;
             active_stroke_.active = false;
         }
         ReleaseSRWLockExclusive(&lock_);
@@ -794,9 +911,242 @@ public:
         }
     }
 
+    // Called from detour_undo_notify_single (inside PWBrushTool::MouseUp -> FinishStroke,
+    // BEFORE SetPrevPts updates PrevPts[0]). CSP 5.2.1.0 verified merged polarity:
+    //   merged == 0 -> merged into existing top PWDoCommand (UndoDelayInterval)
+    //   merged != 0 -> pushed as a new PWDoCommand on the undo stack
+    void on_undo_notify_single(
+        const void* canvas_model,
+        int32_t     op_type,
+        int32_t     merged,
+        const void* action_ptr
+    ) noexcept {
+        AcquireSRWLockExclusive(&lock_);
+        if (op_type == 0) {
+            if (canvas_model) {
+                if (CanvasSlot* slot = find_canvas_slot_mut_locked(canvas_model)) {
+                    if (slot->history) {
+                        for (auto& e : slot->history->action_ring) e = ActionOriginEntry{};
+                        slot->history->action_head = 0u;
+                    }
+                }
+            }
+            pending_commit_.action_ptr    = nullptr;
+            pending_commit_.action_is_new = false;
+        } else if (op_type == 1 || op_type == 2) {
+            if (pending_commit_.active &&
+                (!canvas_model || !pending_commit_.canvas_model || pending_commit_.canvas_model == canvas_model)) {
+                pending_commit_.action_ptr    = action_ptr;
+                pending_commit_.action_is_new = (merged != 0);
+            } else if (action_ptr != nullptr && merged != 0 && canvas_model != nullptr) {
+                // Brand-new non-brush command pushed: evict any stale entry reusing this PWDoCommand*.
+                if (CanvasSlot* slot = find_canvas_slot_mut_locked(canvas_model)) {
+                    if (slot->history) {
+                        for (auto& e : slot->history->action_ring) {
+                            if (e.action_ptr == action_ptr) e = ActionOriginEntry{};
+                        }
+                    }
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    // Called immediately AFTER g_orig_brush_mouse_up returns (when both NotifySingle and
+    // PWCanvasModel::SetPrevPts have completed). Links the committed PWDoCommand* and
+    // finalized PrevPts[0] coordinate with the pre/post origin pressures, or reverts if
+    // the stroke was a locked/hidden-layer no-op.
+    void on_mouse_up_post(
+        const void*          canvas_model,
+        ShiftLinePrevPtQuery post_pt_query = ShiftLinePrevPtQuery::Unchecked,
+        double               post_pt_x     = 0.0,
+        double               post_pt_y     = 0.0
+    ) noexcept {
+        AcquireSRWLockExclusive(&lock_);
+        if (!pending_commit_.active) {
+            ReleaseSRWLockExclusive(&lock_);
+            return;
+        }
+        const PendingCommit pc = pending_commit_;
+        pending_commit_ = PendingCommit{};
+
+        const void* cm = pc.canvas_model ? pc.canvas_model : canvas_model;
+        if (cm) {
+            const bool post_has_xy = (post_pt_query == ShiftLinePrevPtQuery::Present &&
+                                      std::isfinite(post_pt_x) && std::isfinite(post_pt_y));
+            const bool post_unchanged =
+                (post_pt_query == ShiftLinePrevPtQuery::Absent) ||
+                (post_has_xy && pc.has_live_pre_xy &&
+                 coords_match(post_pt_x, post_pt_y, pc.live_pre_x, pc.live_pre_y));
+
+            if (pc.action_ptr == nullptr && post_pt_query != ShiftLinePrevPtQuery::Unchecked && post_unchanged) {
+                // Locked / hidden / cancelled layer no-op: restore pre-stroke origin cleanly.
+                if (CanvasSlot* slot = find_canvas_slot_mut_locked(cm)) {
+                    apply_origin_to_slot_locked(*slot, pc.pre_origin);
+                }
+                ReleaseSRWLockExclusive(&lock_);
+                return;
+            }
+
+            CanvasSlot* slot = get_or_alloc_canvas_slot_locked(cm);
+            if (slot) {
+                OriginState post_origin{};
+                post_origin.valid     = true;
+                post_origin.has_xy    = post_has_xy;
+                post_origin.is_stylus = pc.settled_stylus;
+                post_origin.x         = post_has_xy ? post_pt_x : 0.0;
+                post_origin.y         = post_has_xy ? post_pt_y : 0.0;
+                post_origin.pressure  = std::isfinite(pc.settled_p)
+                                            ? std::clamp(pc.settled_p, kMinStylusPressure, kMaxStylusPressure)
+                                            : 1.0;
+
+                apply_origin_to_slot_locked(*slot, post_origin);
+                if (CanvasOriginHistory* h = ensure_history_locked(*slot)) {
+                    if (post_origin.has_xy) {
+                        record_coord_origin_locked(*slot, *h, post_origin.x, post_origin.y,
+                                                   post_origin.pressure, post_origin.is_stylus);
+                    }
+                    if (pc.action_ptr != nullptr) {
+                        record_action_origin_locked(*slot, *h, pc.action_ptr, pc.action_is_new,
+                                                    pc.pre_origin, post_origin);
+                    }
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    // Called from detour_undo_notify_batch AFTER CSP's PWBrushOriginDoCommand::Undo/Redo
+    // has already restored [PWCanvasModel + 0x2D8] (PrevPts[0]).
+    //   op_type == 3 -> Undo (Ctrl+Z)
+    //   op_type == 4 -> Redo (Ctrl+Y)
+    void on_undo_notify_batch(
+        const void*          canvas_model,
+        int32_t              op_type,
+        const void* const*   action_ptrs,
+        size_t               action_count,
+        ShiftLinePrevPtQuery live_pt_query = ShiftLinePrevPtQuery::Unchecked,
+        double               live_pt_x     = 0.0,
+        double               live_pt_y     = 0.0
+    ) noexcept {
+        if (!canvas_model || (op_type != 3 && op_type != 4)) return;
+
+        bool did_restore = false;
+        bool did_coord   = false;
+        AcquireSRWLockExclusive(&lock_);
+        CanvasSlot* slot = find_canvas_slot_mut_locked(canvas_model);
+        if (slot) {
+            const bool live_has_xy = (live_pt_query == ShiftLinePrevPtQuery::Present &&
+                                      std::isfinite(live_pt_x) && std::isfinite(live_pt_y));
+
+            // Scan backwards: vec_actions[N-1] is the final command executed in the batch.
+            const ActionOriginEntry* matched = nullptr;
+            if (action_ptrs && action_count > 0u && slot->history) {
+                for (size_t i = action_count; i > 0u; --i) {
+                    const void* ptr = action_ptrs[i - 1u];
+                    if (!ptr) continue;
+                    if (const ActionOriginEntry* e = find_action_origin_locked(*slot, ptr)) {
+                        matched = e;
+                        break;
+                    }
+                }
+            }
+
+            if (matched != nullptr) {
+                const OriginState target = (op_type == 3) ? matched->before : matched->after;
+                if (live_pt_query == ShiftLinePrevPtQuery::Absent) {
+                    slot->has_prev    = false;
+                    slot->has_prev_xy = false;
+                    did_restore       = true;
+                } else if (live_has_xy) {
+                    if (target.valid && (!target.has_xy || coords_match(live_pt_x, live_pt_y, target.x, target.y))) {
+                        OriginState applied = target;
+                        applied.has_xy = true;
+                        applied.x      = live_pt_x;
+                        applied.y      = live_pt_y;
+                        apply_origin_to_slot_locked(*slot, applied);
+                        did_restore = true;
+                    } else if (const CoordOriginEntry* ce = find_coord_origin_locked(*slot, live_pt_x, live_pt_y)) {
+                        OriginState applied{};
+                        applied.valid     = true;
+                        applied.has_xy    = true;
+                        applied.is_stylus = ce->is_stylus;
+                        applied.x         = live_pt_x;
+                        applied.y         = live_pt_y;
+                        applied.pressure  = ce->pressure;
+                        apply_origin_to_slot_locked(*slot, applied);
+                        did_restore = true;
+                        did_coord   = true;
+                    } else {
+                        slot->has_prev    = false;
+                        slot->has_prev_xy = false;
+                        did_restore       = true;
+                    }
+                } else {
+                    // Unchecked (synthetic headless test without live PrevPts)
+                    apply_origin_to_slot_locked(*slot, target);
+                    did_restore = true;
+                }
+            } else {
+                // No action match (non-brush undo, Redo Recovery splice, or >256 evicted history).
+                if (live_pt_query == ShiftLinePrevPtQuery::Absent) {
+                    slot->has_prev    = false;
+                    slot->has_prev_xy = false;
+                    did_restore       = true;
+                } else if (live_has_xy) {
+                    // If PrevPts[0] didn't move (e.g. non-brush undo like layer visibility), keep slot intact!
+                    if (!(slot->has_prev && slot->has_prev_xy &&
+                          coords_match(live_pt_x, live_pt_y, slot->prev_x, slot->prev_y))) {
+                        if (const CoordOriginEntry* ce = find_coord_origin_locked(*slot, live_pt_x, live_pt_y)) {
+                            OriginState applied{};
+                            applied.valid     = true;
+                            applied.has_xy    = true;
+                            applied.is_stylus = ce->is_stylus;
+                            applied.x         = live_pt_x;
+                            applied.y         = live_pt_y;
+                            applied.pressure  = ce->pressure;
+                            apply_origin_to_slot_locked(*slot, applied);
+                            did_restore = true;
+                            did_coord   = true;
+                        } else {
+                            slot->has_prev    = false;
+                            slot->has_prev_xy = false;
+                        }
+                    }
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+
+        if (did_restore) undo_restores_.fetch_add(1, std::memory_order_relaxed);
+        if (did_coord)   coord_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_canvas_model_destroyed(const void* canvas_model) noexcept {
+        if (!canvas_model) return;
+        AcquireSRWLockExclusive(&lock_);
+        if (active_stroke_.active && active_stroke_.canvas_model == canvas_model) {
+            active_stroke_.active = false;
+        }
+        if (pending_commit_.active && pending_commit_.canvas_model == canvas_model) {
+            pending_commit_ = PendingCommit{};
+        }
+        if (deferred_.active && deferred_.canvas_model == canvas_model) {
+            deferred_ = DeferredShiftPress{};
+            deferred_active_.store(false, std::memory_order_release);
+        }
+        for (auto& slot : canvas_slots_) {
+            if (slot.canvas_model == canvas_model) {
+                slot = CanvasSlot{};
+            }
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
     void abort_active_stroke() noexcept {
         AcquireSRWLockExclusive(&lock_);
         active_stroke_.active = false;
+        pending_commit_       = PendingCommit{};
         ReleaseSRWLockExclusive(&lock_);
     }
 
@@ -1170,8 +1520,10 @@ public:
             bool   has_prev = false;
             if (active_stroke_.canvas_model) {
                 if (const CanvasSlot* slot = find_canvas_slot_locked(active_stroke_.canvas_model)) {
-                    prev_p   = slot->prev_pressure;
-                    has_prev = true;
+                    if (slot->has_prev) {
+                        prev_p   = slot->prev_pressure;
+                        has_prev = true;
+                    }
                 }
             }
 
@@ -1287,7 +1639,9 @@ public:
     void on_csp_mouse_down(const void* mouse_event) noexcept {
         ShiftLineMouseSample s{};
         if (detail::read_csp_mouse_event_seh(mouse_event, &s)) {
-            on_mouse_down(s);
+            double px = 0.0, py = 0.0;
+            const ShiftLinePrevPtQuery pq = detail::query_csp_prev_pt0_seh(s.canvas_model, &px, &py);
+            on_mouse_down(s, pq, px, py);
         }
     }
 
@@ -1302,11 +1656,31 @@ public:
         }
     }
 
-    void on_csp_mouse_up(const void* mouse_event) noexcept {
+    void on_csp_mouse_up(const void* mouse_event, const void** out_canvas_model = nullptr) noexcept {
+        if (out_canvas_model) *out_canvas_model = nullptr;
         ShiftLineMouseSample s{};
         if (detail::read_csp_mouse_event_seh(mouse_event, &s)) {
+            if (out_canvas_model) *out_canvas_model = s.canvas_model;
             on_mouse_up(s);
         }
+    }
+
+    void on_csp_mouse_up_post(const void* canvas_model) noexcept {
+        double px = 0.0, py = 0.0;
+        const ShiftLinePrevPtQuery pq = detail::query_csp_prev_pt0_seh(canvas_model, &px, &py);
+        on_mouse_up_post(canvas_model, pq, px, py);
+    }
+
+    void on_csp_undo_notify_batch(
+        const void*        canvas_model,
+        int32_t            op_type,
+        const void* const* action_ptrs,
+        size_t             action_count
+    ) noexcept {
+        if (!canvas_model || (op_type != 3 && op_type != 4)) return;
+        double px = 0.0, py = 0.0;
+        const ShiftLinePrevPtQuery pq = detail::query_csp_prev_pt0_seh(canvas_model, &px, &py);
+        on_undo_notify_batch(canvas_model, op_type, action_ptrs, action_count, pq, px, py);
     }
 
     void* detour_csp_draw_straight_line(
@@ -1386,6 +1760,8 @@ public:
         s.deferred_cancels      = deferred_cancels_.load(std::memory_order_relaxed);
         s.deferred_peak_samples = deferred_peak_samples_.load(std::memory_order_relaxed);
         s.angle_snaps           = angle_snaps_.load(std::memory_order_relaxed);
+        s.undo_restores         = undo_restores_.load(std::memory_order_relaxed);
+        s.coord_fallbacks       = coord_fallbacks_.load(std::memory_order_relaxed);
         s.non_deferred_rej_mask = non_deferred_rej_mask_.load(std::memory_order_relaxed);
         s.last_rej_tool_mode    = last_rej_tool_mode_.load(std::memory_order_relaxed);
         s.last_rej_tool_flag    = last_rej_tool_flag_.load(std::memory_order_relaxed);
@@ -1398,7 +1774,7 @@ public:
         if (!canvas_model) return false;
         AcquireSRWLockShared(&lock_);
         const CanvasSlot* slot = find_canvas_slot_locked(canvas_model);
-        const bool found = (slot != nullptr);
+        const bool found = (slot != nullptr && slot->has_prev);
         if (found) {
             out_pressure  = slot->prev_pressure;
             out_is_stylus = slot->prev_is_stylus;
@@ -1411,8 +1787,9 @@ public:
         disarm_straight_line();
         disarm_replay_shift_gate();
         AcquireSRWLockExclusive(&lock_);
-        active_stroke_ = ActiveStroke{};
-        deferred_      = DeferredShiftPress{};
+        active_stroke_  = ActiveStroke{};
+        pending_commit_ = PendingCommit{};
+        deferred_       = DeferredShiftPress{};
         deferred_active_.store(false, std::memory_order_release);
         for (auto& slot : canvas_slots_) slot = CanvasSlot{};
         lru_tick_ = 0u;
@@ -1430,6 +1807,8 @@ public:
         deferred_cancels_.store(0u, std::memory_order_relaxed);
         deferred_peak_samples_.store(0u, std::memory_order_relaxed);
         angle_snaps_.store(0u, std::memory_order_relaxed);
+        undo_restores_.store(0u, std::memory_order_relaxed);
+        coord_fallbacks_.store(0u, std::memory_order_relaxed);
         last_down_defer_rej_.store(0u, std::memory_order_relaxed);
         non_deferred_rej_mask_.store(0u, std::memory_order_relaxed);
         last_rej_tool_mode_.store(0, std::memory_order_relaxed);
@@ -1444,6 +1823,50 @@ private:
         int64_t timestamp_ms = 0;
     };
 
+    struct OriginState {
+        bool   valid     = false;
+        bool   has_xy    = false;
+        bool   is_stylus = false;
+        double x         = 0.0;
+        double y         = 0.0;
+        double pressure  = 1.0;
+    };
+
+    struct ActionOriginEntry {
+        const void* action_ptr = nullptr;
+        OriginState before{};
+        OriginState after{};
+        uint64_t    seq        = 0;
+    };
+
+    struct CoordOriginEntry {
+        double   x         = 0.0;
+        double   y         = 0.0;
+        double   pressure  = 1.0;
+        bool     is_stylus = false;
+        uint64_t seq       = 0;
+    };
+
+    struct CanvasOriginHistory {
+        size_t            action_head = 0;
+        ActionOriginEntry action_ring[kOriginHistoryCap]{};
+        size_t            coord_head  = 0;
+        CoordOriginEntry  coord_ring[kOriginHistoryCap]{};
+    };
+
+    struct PendingCommit {
+        bool        active          = false;
+        const void* canvas_model    = nullptr;
+        OriginState pre_origin{};
+        double      settled_p       = 1.0;
+        bool        settled_stylus  = false;
+        bool        has_live_pre_xy = false;
+        double      live_pre_x      = 0.0;
+        double      live_pre_y      = 0.0;
+        const void* action_ptr      = nullptr;
+        bool        action_is_new   = false;
+    };
+
     struct ActiveStroke {
         bool        active                = false;
         const void* canvas_model          = nullptr;
@@ -1452,13 +1875,17 @@ private:
         bool        has_last_xy           = false;
         bool        shift_line_triggered  = false;
         bool        shift_end_is_stylus   = false;
+        bool        has_live_pre_xy       = false;
         double      down_pressure_raw     = 0.0;
         double      down_pressure_clamped = 1.0;
         double      peak_pressure         = 0.0;
         double      shift_end_pressure    = 1.0;
         double      last_x                = 0.0;
         double      last_y                = 0.0;
+        double      live_pre_x            = 0.0;
+        double      live_pre_y            = 0.0;
         double      total_dist_px         = 0.0;
+        OriginState pre_origin{};
         size_t      ring_head             = 0;
         size_t      ring_count            = 0;
         SamplePoint ring[kMaxRingSamples]{};
@@ -1482,11 +1909,132 @@ private:
     };
 
     struct CanvasSlot {
-        const void* canvas_model   = nullptr;
-        double      prev_pressure  = 1.0;
-        bool        prev_is_stylus = false;
-        uint64_t    last_used_tick = 0;
+        const void*                          canvas_model   = nullptr;
+        double                               prev_pressure  = 1.0;
+        bool                                 prev_is_stylus = false;
+        bool                                 has_prev       = false;
+        bool                                 has_prev_xy    = false;
+        double                               prev_x         = 0.0;
+        double                               prev_y         = 0.0;
+        uint64_t                             last_used_tick = 0;
+        uint64_t                             history_seq    = 0;
+        std::unique_ptr<CanvasOriginHistory> history;
     };
+
+    static bool coords_match(double ax, double ay, double bx, double by) noexcept {
+        return std::fabs(ax - bx) <= kOriginCoordEps && std::fabs(ay - by) <= kOriginCoordEps;
+    }
+
+    static OriginState snapshot_slot_origin_locked(const CanvasSlot& slot) noexcept {
+        OriginState s{};
+        s.valid     = slot.has_prev;
+        s.has_xy    = slot.has_prev_xy;
+        s.is_stylus = slot.prev_is_stylus;
+        s.x         = slot.prev_x;
+        s.y         = slot.prev_y;
+        s.pressure  = slot.prev_pressure;
+        return s;
+    }
+
+    static void apply_origin_to_slot_locked(CanvasSlot& slot, const OriginState& st) noexcept {
+        if (!st.valid) {
+            slot.has_prev    = false;
+            slot.has_prev_xy = false;
+            return;
+        }
+        slot.has_prev       = true;
+        slot.prev_pressure  = std::isfinite(st.pressure)
+                                  ? std::clamp(st.pressure, kMinStylusPressure, kMaxStylusPressure)
+                                  : 1.0;
+        slot.prev_is_stylus = st.is_stylus;
+        slot.has_prev_xy    = st.has_xy && std::isfinite(st.x) && std::isfinite(st.y);
+        slot.prev_x         = slot.has_prev_xy ? st.x : 0.0;
+        slot.prev_y         = slot.has_prev_xy ? st.y : 0.0;
+    }
+
+    static CanvasOriginHistory* ensure_history_locked(CanvasSlot& slot) noexcept {
+        if (!slot.history) {
+            slot.history.reset(new (std::nothrow) CanvasOriginHistory{});
+        }
+        return slot.history.get();
+    }
+
+    static const ActionOriginEntry* find_action_origin_locked(const CanvasSlot& slot, const void* action_ptr) noexcept {
+        if (!action_ptr || !slot.history) return nullptr;
+        const ActionOriginEntry* best = nullptr;
+        for (const auto& e : slot.history->action_ring) {
+            if (e.action_ptr == action_ptr && (!best || e.seq > best->seq)) {
+                best = &e;
+            }
+        }
+        return best;
+    }
+
+    static const CoordOriginEntry* find_coord_origin_locked(const CanvasSlot& slot, double x, double y) noexcept {
+        if (!slot.history || !std::isfinite(x) || !std::isfinite(y)) return nullptr;
+        const CoordOriginEntry* best = nullptr;
+        for (const auto& e : slot.history->coord_ring) {
+            if (e.seq != 0u && coords_match(e.x, e.y, x, y) && (!best || e.seq > best->seq)) {
+                best = &e;
+            }
+        }
+        return best;
+    }
+
+    static void record_coord_origin_locked(
+        CanvasSlot&          slot,
+        CanvasOriginHistory& h,
+        double               x,
+        double               y,
+        double               pressure,
+        bool                 is_stylus
+    ) noexcept {
+        if (!std::isfinite(x) || !std::isfinite(y)) return;
+        const uint64_t seq = ++slot.history_seq;
+        // Overwrite exact matching coordinate entry in place to avoid filling ring on repeated taps.
+        for (auto& e : h.coord_ring) {
+            if (e.seq != 0u && coords_match(e.x, e.y, x, y)) {
+                e.x         = x;
+                e.y         = y;
+                e.pressure  = pressure;
+                e.is_stylus = is_stylus;
+                e.seq       = seq;
+                return;
+            }
+        }
+        h.coord_ring[h.coord_head] = CoordOriginEntry{ x, y, pressure, is_stylus, seq };
+        h.coord_head = (h.coord_head + 1u) % kOriginHistoryCap;
+    }
+
+    static void record_action_origin_locked(
+        CanvasSlot&          slot,
+        CanvasOriginHistory& h,
+        const void*          action_ptr,
+        bool                 is_new_action,
+        const OriginState&   pre_origin,
+        const OriginState&   post_origin
+    ) noexcept {
+        if (!action_ptr) return;
+        const uint64_t seq = ++slot.history_seq;
+        ActionOriginEntry* existing = nullptr;
+        for (auto& e : h.action_ring) {
+            if (e.action_ptr == action_ptr && (!existing || e.seq > existing->seq)) {
+                existing = &e;
+            }
+        }
+        if (existing != nullptr) {
+            if (is_new_action) {
+                // Heap address reused for a brand-new undo command: replace before & after.
+                existing->before = pre_origin;
+            }
+            // Merged under UndoDelayInterval (!is_new_action): keep original before, advance after!
+            existing->after = post_origin;
+            existing->seq   = seq;
+            return;
+        }
+        h.action_ring[h.action_head] = ActionOriginEntry{ action_ptr, pre_origin, post_origin, seq };
+        h.action_head = (h.action_head + 1u) % kOriginHistoryCap;
+    }
 
     ShiftLineDeferredCommit build_deferred_commit_locked(
         const ShiftLinePressureConfig& cfg,
@@ -1500,7 +2048,7 @@ private:
         double raw_b = sanitize_stylus_pressure(deferred_.peak_pressure);
         if (raw_b <= 0.0) {
             if (const CanvasSlot* slot = find_canvas_slot_locked(deferred_.canvas_model)) {
-                raw_b = std::clamp(slot->prev_pressure, kMinStylusPressure, kMaxStylusPressure);
+                raw_b = slot->has_prev ? std::clamp(slot->prev_pressure, kMinStylusPressure, kMaxStylusPressure) : 1.0;
             } else {
                 raw_b = 1.0;
             }
@@ -1681,20 +2229,22 @@ private:
         return nullptr;
     }
 
-    void store_canvas_prev_locked(const void* canvas_model, double pressure, bool is_stylus) noexcept {
-        if (!canvas_model) return;
-        const double clamped = std::isfinite(pressure)
-                                   ? std::clamp(pressure, kMinStylusPressure, kMaxStylusPressure)
-                                   : 1.0;
+    CanvasSlot* find_canvas_slot_mut_locked(const void* canvas_model) noexcept {
+        for (auto& slot : canvas_slots_) {
+            if (slot.canvas_model == canvas_model) return &slot;
+        }
+        return nullptr;
+    }
+
+    CanvasSlot* get_or_alloc_canvas_slot_locked(const void* canvas_model) noexcept {
+        if (!canvas_model) return nullptr;
         ++lru_tick_;
         size_t victim = 0u;
         uint64_t oldest = UINT64_MAX;
         for (size_t i = 0; i < kCanvasSlots; ++i) {
             if (canvas_slots_[i].canvas_model == canvas_model) {
-                canvas_slots_[i].prev_pressure  = clamped;
-                canvas_slots_[i].prev_is_stylus = is_stylus;
                 canvas_slots_[i].last_used_tick = lru_tick_;
-                return;
+                return &canvas_slots_[i];
             }
             if (canvas_slots_[i].canvas_model == nullptr) {
                 victim = i;
@@ -1704,14 +2254,27 @@ private:
                 victim = i;
             }
         }
+        canvas_slots_[victim]                = CanvasSlot{};
         canvas_slots_[victim].canvas_model   = canvas_model;
-        canvas_slots_[victim].prev_pressure  = clamped;
-        canvas_slots_[victim].prev_is_stylus = is_stylus;
         canvas_slots_[victim].last_used_tick = lru_tick_;
+        return &canvas_slots_[victim];
+    }
+
+    void store_canvas_prev_locked(const void* canvas_model, double pressure, bool is_stylus) noexcept {
+        CanvasSlot* slot = get_or_alloc_canvas_slot_locked(canvas_model);
+        if (!slot) return;
+        const double clamped = std::isfinite(pressure)
+                                   ? std::clamp(pressure, kMinStylusPressure, kMaxStylusPressure)
+                                   : 1.0;
+        slot->prev_pressure  = clamped;
+        slot->prev_is_stylus = is_stylus;
+        slot->has_prev       = true;
+        slot->has_prev_xy    = false;
     }
 
     SRWLOCK            lock_ = SRWLOCK_INIT;
     ActiveStroke       active_stroke_{};
+    PendingCommit      pending_commit_{};
     DeferredShiftPress deferred_{};
     CanvasSlot         canvas_slots_[kCanvasSlots]{};
     uint64_t           lru_tick_ = 0;
@@ -1741,6 +2304,8 @@ private:
     std::atomic<uint64_t> deferred_cancels_{0u};
     std::atomic<uint64_t> deferred_peak_samples_{0u};
     std::atomic<uint64_t> angle_snaps_{0u};
+    std::atomic<uint64_t> undo_restores_{0u};
+    std::atomic<uint64_t> coord_fallbacks_{0u};
     std::atomic<KeyDownQueryFn> key_query_{&ShiftLinePressureEngine::default_key_down};
     std::atomic<uint32_t> last_down_defer_rej_{0u};
     std::atomic<uint32_t> non_deferred_rej_mask_{0u};
