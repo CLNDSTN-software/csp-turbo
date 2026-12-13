@@ -300,6 +300,17 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint32_t> gp_lazy_layers_last{0};
     std::atomic<uint32_t> gp_sandbox_tripped{0};      // 1 = I-SEH-LATCH tripped (Lazy features forced to Stock)
     std::atomic<uint32_t> gp_mask_renderer_ok{0};     // 1 = EnsureMask renderer latched and == [CanvasViewRenderer+8]
+    // Engine 82 PR 2A: certified 1D / Luma tonal-correction LUTs (OpCode::Adjust).
+    std::atomic<uint64_t> gp_lut_bakes_total{0};       // full classify + certify probe runs
+    std::atomic<uint64_t> gp_lut_rebakes_total{0};     // bakes triggered by a failed exact ramp recheck (I-LUT-EXACT-INVAL)
+    std::atomic<uint64_t> gp_lut_rechecks_total{0};    // exact 256-step ramp + sentinel rechecks
+    std::atomic<uint64_t> gp_lut_uncertified_total{0}; // correction layers left on Stock (3D / spatial / alpha / probe / slot)
+    std::atomic<uint64_t> gp_lut_frames{0};            // frames with >= 1 lowered correction layer
+    std::atomic<uint64_t> gp_lut_probe_us_last{0};     // last UI-thread resolve pass (all correction layers)
+    std::atomic<uint32_t> gp_lut_layers_last{0};
+    std::atomic<uint32_t> gp_lut_slots_live{0};
+    std::atomic<uint32_t> gp_lut_last_reject{0};       // gp::AdjustVerdict of the last rejected layer
+    std::atomic<uint64_t> gp_lut_uploads{0};           // LutBank rows uploaded to the GPU atlas
     // Separate Play-start rejection latch so subsequent pan/zoom frames never overwrite why Play fell back.
     std::atomic<uint32_t> last_play_reject_mask{0};
     std::atomic<uint32_t> last_play_reject_branch{0};
@@ -1159,6 +1170,8 @@ public:
         fn_v2c_rc_         = g_sym_table.helper_fn<ViewToCliFn>("CanvasViewRenderer::ViewToClientRect");
         paper_cb20_        = g_sym_table.helper_fn<const void*>("Paper::Cb20");
         layer_fx_cb50_     = g_sym_table.helper_fn<const void*>("LayerEffect::Cb50");
+        correction_cb20_   = g_sym_table.helper_fn<const void*>("Correction::Cb20");
+        fn_get_layer_prop_int_ = g_sym_table.helper_fn<GetPropIntFn>("PWLayer::GetPropInt");
         exe_base_          = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     }
 
@@ -1591,6 +1604,7 @@ private:
         bool     is_passthrough = false;
         bool     has_flag10     = false;
         void*    cb20           = nullptr;
+        int32_t  cb20_kind      = 0;       // PR 2A: PropID 0x21 (0x0D = tonal correction, Gate G4)
         void*    cb50           = nullptr;
         bool     is_3d          = false;
         bool     is_vector      = false;
@@ -1825,6 +1839,7 @@ private:
             p.has_flag10     = (fn_has_flag_(ml, 0x10) != 0);
             if (p.has_flag10) {
                 fn_get_prop_cb20_(ml, 0x20, &p.cb20);
+                if (p.cb20 && fn_get_layer_prop_int_) fn_get_layer_prop_int_(ml, 0x21, &p.cb20_kind);
                 if (paper_cb20_ && p.cb20 == paper_cb20_) {
                     uint32_t raw_col[3]{ 0xFF000000u, 0xFF000000u, 0xFF000000u };
                     fn_get_prop_color_(ml, 0x0A, raw_col);
@@ -2196,6 +2211,9 @@ private:
             facts.is_vector        = lp.is_vector;
             facts.is_text          = lp.is_text;
             facts.is_correction    = lp.has_flag10 && !is_folder && !is_paper && lp.cb20 != nullptr;
+            // PR 2A (Gate G4): only kind 0x0D with Correction::Cb20 is a tonal correction (OpCode::Adjust).
+            facts.correction_tonal = facts.is_correction && lp.cb20_kind == gp::kCb20KindTonal &&
+                                     correction_cb20_ != nullptr && lp.cb20 == correction_cb20_;
             // Skip non-visual Audio/Guide tracks BEFORE checking keyframes/blend!
             facts.is_nonvisual     = !is_folder && !is_paper && !lp.mipmap && !lp.off88 && !lp.mask_98 && !lp.mask_c8 &&
                                      !lp.has_flag10 && lp.cb50 == nullptr && !lp.is_fx_prop;
@@ -2457,6 +2475,40 @@ private:
                 continue;
             }
 
+            if (facts.is_correction) {
+                // PR 2A: tonal correction -> NodeKind::AdjustLut. Its LUT is baked / rechecked on the UI thread
+                // after the walk (resolve_adjust_luts); the layer's own [+0xB8] target is never read.
+                facts.stage               = gp::PlanStage::Final;
+                facts.leaf_fx_unsupported = (lp.cb50 != nullptr)
+                    ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
+                    : lp.is_fx_prop;
+                facts.has_world_xform  = !node_xf.is_identity();
+                facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
+                {
+                    gp::ColorizeInputs ci = lp.cz;
+                    ci.rbpp     = 4u;
+                    ci.has_mask = facts.has_mask_surface;
+                    gp::ColorizeSpec cz{};
+                    facts.colorize_verdict = gp::resolve_colorize(ci, cz);
+                }
+                plan = gp::plan_layer(facts, policy_);
+                if (plan.rejected()) { apply_plan(plan, 7u, false, false, facts.has_world_xform); return false; }
+                gp::LayerState ls{};
+                ls.layer_id   = reinterpret_cast<uint64_t>(layer);
+                ls.layer_ctrl = layer_ctrl;
+                ls.kind       = gp::NodeKind::AdjustLut;
+                ls.blend      = static_cast<uint8_t>(lp.blend_mode);
+                ls.opacity    = eff_op;
+                ls.flags      = cflag;
+                ls.mask[0]    = m0_sid;
+                ls.mask[1]    = m1_sid;
+                ls.mox        = lp.mask_ox;
+                ls.moy        = lp.mask_oy;
+                ws.scene->layers.push_back(ls);
+                ++ws.scene->adjust_count;
+                continue;
+            }
+
             // Leaf raster layer
             // PR 1C: Vector/Text/3D layers carry their own non-null PropID 0x50 renderer callback
             // (not LayerEffect::Cb50), which EnsureRendered already runs into [layer+0xB8]; only
@@ -2576,6 +2628,8 @@ private:
     ViewToCliFn    fn_v2c_rc_         = nullptr;
     const void*    paper_cb20_        = nullptr;
     const void*    layer_fx_cb50_     = nullptr;
+    const void*    correction_cb20_   = nullptr; // PR 2A: Correction::Cb20 (0x1424B6580, PropID 0x21 kind 0x0D)
+    GetPropIntFn   fn_get_layer_prop_int_ = nullptr; // PR 2A: PWLayer::GetPropInt (0x1423BF300)
     uintptr_t      exe_base_          = 0u;
     mutable std::unordered_map<SurfaceCacheKey, gp::SurfaceDesc, SurfaceCacheKeyHash> surface_cache_;
     mutable uint64_t surface_cache_seq_         = 0ULL;
@@ -2644,6 +2698,18 @@ public:
             g_sym_table.helper_fn<gp::EnsureMaskFn>("PWLayer::EnsureMask"),
             mat_hooks_, sandbox_log_
         );
+        // PR 2A (Gate G4): CSP correction-kernel probe bindings (missing symbol -> can_probe() false -> Stock).
+        gp::CorrectionProbeFns pf{};
+        pf.get_corr_sp   = g_sym_table.helper_fn<gp::CorrectionProbeFns::GetCorrSpFn>("PWLayer::GetPropCorrection");
+        pf.corr_render   = g_sym_table.helper_fn<gp::CorrectionProbeFns::CorrRenderFn>("Correction::RenderTarget");
+        pf.off_create    = g_sym_table.helper_fn<gp::CorrectionProbeFns::OffCreateFn>("PWOffscreen::Create");
+        pf.off_init_rgba = g_sym_table.helper_fn<gp::CorrectionProbeFns::OffInitRgbaFn>("PWOffscreen::InitRgba");
+        pf.acc_ctor      = g_sym_table.helper_fn<gp::CorrectionProbeFns::AccCtorFn>("TileAcc::Ctor");
+        pf.acc_lock      = g_sym_table.helper_fn<gp::CorrectionProbeFns::AccLockFn>("TileAcc::LockRect");
+        pf.acc_seek      = g_sym_table.helper_fn<gp::CorrectionProbeFns::AccSeekFn>("TileAcc::Seek");
+        pf.acc_dtor      = g_sym_table.helper_fn<gp::CorrectionProbeFns::Void1Fn>("TileAcc::Dtor");
+        pf.sp_dtor       = g_sym_table.helper_fn<gp::CorrectionProbeFns::Void1Fn>("SharedPtr::Dtor");
+        sandbox_.bind_probe(pf);
     }
 
     // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)
@@ -2879,6 +2945,7 @@ public:
         session_fallback_doc_ = 0ULL;
         interactive_mode_.store(0u, std::memory_order_relaxed);
         clear_lazy_session_state();
+        release_adjust_session_state(); // PR 2A I-TEARDOWN: probe scratch dies on the UI thread
         if (session_.phase == gp::SessionPhase::Idle) return;
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
@@ -2954,8 +3021,14 @@ public:
             release_model_sp(model, model_ctrl);
             return;
         }
+        // PR 2A (I-UI-ORDER): bake / recheck LUTs here, after wait_and_cancel_preplan() and before the worker.
+        if (!resolve_adjust_for(pre_scene_)) {
+            release_model_sp(model, model_ctrl);
+            return;
+        }
         update_doc_te_bloom(doc_id, pre_surfaces_);
         latest_colorize_h_ = pre_scene_.colorize_hash; // PR 1D (I-KEY-COMPLETE)
+        latest_adjust_h_   = pre_scene_.adjust_hash;   // PR 2A (I-KEY-COMPLETE)
 
         gp::CompileOptions copt{};
         copt.enable_memo      = true;
@@ -2979,6 +3052,7 @@ public:
         pre_content_gen_ = content_gen;
         pre_tile_seq_    = tile_write_seq;
         pre_colorize_h_  = pre_scene_.colorize_hash;
+        pre_adjust_h_    = pre_scene_.adjust_hash;
         pre_layers_tot_  = l_tot;
         pre_layers_vis_  = l_vis;
         pre_pool_ctx_    = &leaf_pool;
@@ -3207,6 +3281,12 @@ public:
             if (pre_job_.prepared)                                                rmiss |= (1u << 8);
             if (want_parity_dump_.load(std::memory_order_relaxed))                rmiss |= (1u << 9);
             rmiss |= gp::colorize_reuse_miss(last_rendered_colorize_h_, latest_colorize_h_); // bit 10 (PR 1D)
+            rmiss |= gp::adjust_reuse_miss(last_rendered_adjust_h_, latest_adjust_h_);       // bit 11 (PR 2A)
+            // PR 2A I-LUT-EXACT-INVAL: a reused frame is never rebuilt, so re-probe every correction layer's
+            // full ramp (no pre-plan is in flight here: bit 8 would be set).
+            if (rmiss == 0u && last_adjust_scene_.adjust_count > 0u && !recheck_adjust_for(last_adjust_scene_)) {
+                rmiss |= gp::kReuseMissAdjust;
+            }
             if (rmiss == 0u) {
                 stats.same_frame_reuses.fetch_add(1, std::memory_order_relaxed);
                 if (win != last_rendered_win_) {
@@ -3266,8 +3346,11 @@ public:
             );
         };
 
+        // PR 2A I-LUT-EXACT-INVAL: the pre-planned scene's LUTs must still match CSP's kernels right now.
+        const bool pre_adjust_ok = !(pre_job_.prepared && pre_job_.cpu_done && pre_scene_.adjust_count > 0u) ||
+                                   recheck_adjust_for(pre_scene_);
         const bool preplan_match =
-            pre_job_.prepared && pre_job_.cpu_done &&
+            pre_job_.prepared && pre_job_.cpu_done && pre_adjust_ok &&
             content_gen != 0ULL &&
             pre_content_gen_ == content_gen &&
             pre_tile_seq_ == tile_write_seq &&
@@ -3276,6 +3359,7 @@ public:
             pre_job_.full_win == win &&
             !pre_job_.has_stale &&            // I-UI-ORDER: Stale lazy tile -> materialize() first
             gp::colorize_preplan_ok(pre_colorize_h_, latest_colorize_h_) && // I-KEY-COMPLETE (PR 1D)
+            gp::adjust_preplan_ok(pre_adjust_h_, latest_adjust_h_) &&       // I-KEY-COMPLETE (PR 2A)
             !win.empty() &&
             !want_parity_dump_.load(std::memory_order_relaxed);
 
@@ -3341,6 +3425,13 @@ public:
                     return PaintVerdict::FallbackStock;
                 }
             }
+            // PR 2A (I-UI-ORDER): bake / recheck correction LUTs after the final scene rebuild, before render.
+            if (!resolve_adjust_for(scene_scratch_)) {
+                stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+                fallback_to_stock(doc_id, presenter);
+                return PaintVerdict::FallbackStock;
+            }
+            latest_adjust_h_ = scene_scratch_.adjust_hash;
             if (!win.empty()) {
                 fres = engine_.render(
                     scene_scratch_, surf_scratch_, win, tile_src_,
@@ -3457,6 +3548,10 @@ public:
         last_rendered_doc_id_      = doc_id;
         last_rendered_content_gen_ = content_gen;
         last_rendered_colorize_h_  = active_scene->colorize_hash;
+        last_rendered_adjust_h_    = active_scene->adjust_hash;
+        snapshot_adjust_layers(*active_scene);
+        if (active_scene->adjust_count > 0u) stats.gp_lut_frames.fetch_add(1, std::memory_order_relaxed);
+        stats.gp_lut_uploads.store(engine_.lut_uploads(), std::memory_order_relaxed);
         last_rendered_tile_seq_    = tile_write_seq;
         last_rendered_dev_gen_     = engine_.device_gen();
         last_rendered_cw_          = snap.canvas_w;
@@ -3513,6 +3608,7 @@ public:
         scene_scratch_ = gp::FrameScene{};
         surf_scratch_  = gp::SurfaceTable{};
         clear_lazy_session_state(); // I-TEARDOWN: DisableOrStockMode (UI thread)
+        release_adjust_session_state();
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
     }
 
@@ -3897,6 +3993,86 @@ private:
         mat_reqs_.shrink_to_fit();
     }
 
+    // PR 2A: UI-thread LUT resolve of every AdjustLut layer of `sc` (probe -> recheck / bake -> LutBank slot).
+    // False -> `sc` is ineligible (kIneligCorrectionLayer) and the frame goes Stock.
+    bool resolve_adjust_for(gp::FrameScene& sc) noexcept {
+        if (sc.adjust_count == 0u) { sc.adjust_hash = 0ULL; return true; }
+        stats.gp_lut_layers_last.store(sc.adjust_count, std::memory_order_relaxed);
+        const auto tok = gp::try_ui_token(ui_tid_);
+        if (!tok || sc.census || !engine_.is_ready()) {
+            sc.ineligible.feature_mask |= gp::kIneligCorrectionLayer;
+            sc.ineligible.reject_branch = 10u;
+            stats.gp_lut_uncertified_total.fetch_add(sc.adjust_count, std::memory_order_relaxed);
+            return false;
+        }
+        LARGE_INTEGER q0{}, q1{}, qf{};
+        QueryPerformanceCounter(&q0);
+        engine_.lut_bank().begin_frame(++lut_frame_no_);
+        auto probe = [&](uintptr_t layer, uintptr_t ctrl, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept -> bool {
+            return sandbox_.probe_cb20(*tok, layer, ctrl, in, out, n, fill) == gp::CspSandbox::Status::Ok;
+        };
+        gp::AdjustResolveStats rs{};
+        bool ok = false;
+        try {
+            ok = gp::resolve_adjust_luts(sc, engine_.lut_bank(), scene_reader_.policy(), adjust_cache_, probe, rs);
+        } catch (...) {
+            ok = false;
+            sc.ineligible.feature_mask |= gp::kIneligCorrectionLayer;
+        }
+        QueryPerformanceCounter(&q1);
+        QueryPerformanceFrequency(&qf);
+        if (qf.QuadPart > 0) {
+            stats.gp_lut_probe_us_last.store(static_cast<uint64_t>(((q1.QuadPart - q0.QuadPart) * 1000000LL) / qf.QuadPart),
+                                             std::memory_order_relaxed);
+        }
+        stats.gp_lut_bakes_total.fetch_add(rs.bakes, std::memory_order_relaxed);
+        stats.gp_lut_rebakes_total.fetch_add(rs.rebakes, std::memory_order_relaxed);
+        stats.gp_lut_rechecks_total.fetch_add(rs.rechecks, std::memory_order_relaxed);
+        stats.gp_lut_uncertified_total.fetch_add(rs.uncertified, std::memory_order_relaxed);
+        stats.gp_lut_slots_live.store(engine_.lut_bank().live_slots(), std::memory_order_relaxed);
+        if (rs.uncertified > 0u) stats.gp_lut_last_reject.store(static_cast<uint32_t>(rs.first_reject), std::memory_order_relaxed);
+        if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; } // I-SEH-LATCH
+        return ok;
+    }
+
+    // PR 2A I-LUT-EXACT-INVAL for frames that are not rebuilt (Same-Frame Reuse / pre-plan): one exact ramp +
+    // sentinel probe per correction layer; keeps the referenced LutBank slots alive. False = re-render.
+    bool recheck_adjust_for(const gp::FrameScene& sc) noexcept {
+        if (sc.adjust_count == 0u) return true;
+        const auto tok = gp::try_ui_token(ui_tid_);
+        if (!tok || gp::CspSandbox::tripped()) return false;
+        auto probe = [&](uintptr_t layer, uintptr_t ctrl, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept -> bool {
+            return sandbox_.probe_cb20(*tok, layer, ctrl, in, out, n, fill) == gp::CspSandbox::Status::Ok;
+        };
+        uint32_t n = 0u;
+        const bool ok = gp::recheck_adjust_luts(sc, adjust_cache_, probe, n);
+        stats.gp_lut_rechecks_total.fetch_add(n, std::memory_order_relaxed);
+        if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
+        if (ok) {
+            for (const gp::LayerState& l : sc.layers) {
+                if (l.kind == gp::NodeKind::AdjustLut && engine_.lut_bank().touch(l.adjust.content_hash) != l.adjust.slot) return false;
+            }
+        }
+        return ok;
+    }
+
+    void snapshot_adjust_layers(const gp::FrameScene& sc) {
+        last_adjust_scene_.layers.clear();
+        last_adjust_scene_.adjust_count = 0u;
+        if (sc.adjust_count == 0u) return;
+        for (const gp::LayerState& l : sc.layers) {
+            if (l.kind == gp::NodeKind::AdjustLut) last_adjust_scene_.layers.push_back(l);
+        }
+        last_adjust_scene_.adjust_count = static_cast<uint32_t>(last_adjust_scene_.layers.size());
+    }
+
+    void release_adjust_session_state() noexcept {
+        if (const auto tok = gp::try_ui_token(ui_tid_)) sandbox_.release_scratch(*tok);
+        adjust_cache_.clear();
+        last_adjust_scene_ = gp::FrameScene{};
+        last_rendered_adjust_h_ = 0ULL;
+    }
+
     void on_sandbox_tripped() noexcept {
         stats.gp_sandbox_tripped.store(1u, std::memory_order_relaxed);
         const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default(feature_mask_cfg_, true);
@@ -4175,6 +4351,13 @@ private:
     // (render path or async pre-plan); a difference forces rmiss bit 10 and fails preplan_match.
     uint64_t                  last_rendered_colorize_h_  = 0ULL;
     uint64_t                  latest_colorize_h_         = 0ULL;
+    // PR 2A (I-KEY-COMPLETE / I-LUT-EXACT-INVAL): scene_adjust_hash of the last rendered / newest scene, the
+    // AdjustLut layers of the last rendered scene (reuse recheck) and the per-layer certified tables.
+    uint64_t                  last_rendered_adjust_h_    = 0ULL;
+    uint64_t                  latest_adjust_h_           = 0ULL;
+    gp::FrameScene            last_adjust_scene_{};
+    std::unordered_map<uint64_t, gp::AdjustCacheEntry> adjust_cache_;
+    uint64_t                  lut_frame_no_              = 1ULL;
     uint64_t                  last_rendered_tile_seq_    = 0ULL;
     uint64_t                  last_rendered_dev_gen_     = 0ULL;
     int32_t                   last_rendered_cw_          = 0;
@@ -4208,6 +4391,7 @@ private:
     uint64_t                           pre_doc_id_      = 0ULL;
     uint64_t                           pre_content_gen_ = 0ULL;
     uint64_t                           pre_colorize_h_  = ~0ULL;
+    uint64_t                           pre_adjust_h_    = ~0ULL;
     uint64_t                           pre_tile_seq_    = 0ULL;
     uint32_t                           pre_layers_tot_  = 0u;
     uint32_t                           pre_layers_vis_  = 0u;

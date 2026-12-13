@@ -26,6 +26,21 @@ uint32_t ref_rgb_luminance_exported(uint32_t r, uint32_t g, uint32_t b) {
     return ref_rgb_luminance(r, g, b);
 }
 
+// PR 2A (T9): exact replica of the CSP luminance span kernel 0x142533780: 0x1421B2F80 (same double
+// luminance, clamped to [0, 1]) * 255.0 (0x144B56278), then +/- 0.50000001 (0x144B54E38) and cvttsd2si.
+uint32_t ref_rgb_luminance_round_exported(uint32_t r, uint32_t g, uint32_t b) {
+    double g_term = static_cast<double>(g) * 0.586611;
+    double r_term = static_cast<double>(r) * 0.298912;
+    double sum    = g_term + r_term;
+    double b_term = static_cast<double>(b) * 0.114478;
+    sum = (sum + b_term) / 255.0;
+    if (sum > 1.0) sum = 1.0;
+    else if (sum < 0.0) sum = 0.0;
+    double v = sum * 255.0;
+    if (0.0 > v) v -= 0.50000001; else v += 0.50000001;
+    return static_cast<uint32_t>(static_cast<int32_t>(v));
+}
+
 // Exact match to 0x1433F7970 (RGB Layer Color helper)
 static inline void ref_layer_color_rgb_eval(
     const PWBlockRender* br,

@@ -75,7 +75,7 @@
 // X-macro VM opcode table: GP_OPCODES(X) -> X(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef)
 // Single source of truth for `gp::OpCode` (C++), the `GP_OP_*` HLSL constants used by `cs_tile_vm`,
 // `op_produces_src()` and `op_quad0_is_pageref()` (I-QUAD0: only Quad0IsPageRef ops may carry a
-// PendingMemo/PageRef in quad[0]). Colorize (PR 1D) keeps quad[0] == 0; Adjust is reserved (PR 2A).
+// PendingMemo/PageRef in quad[0]). Colorize (PR 1D) and Adjust (PR 2A) keep quad[0] == 0.
 #ifndef GP_OPCODES
 #define GP_OPCODES(X) \
     X(Src,      GP_OP_SRC,       0, 1, 1) \
@@ -745,6 +745,55 @@ GP_INLINE GP_U32 gp_colorize_pixel(
         ob  = (t * mb + inv * ub + 0x4000u) >> 15;
     }
     return gp_pack_bgra(ob, og, or_, a);
+}
+
+// ============================================================================
+// PR 2A: OpCode::Adjust (1D per-channel RGB / Luma tonal-correction LUTs), straight alpha (I-ALPHA).
+// ============================================================================
+//
+// Gate G4 (CLIPStudioPaint.exe 5.2.1.0): a tonal correction layer is PropID 0x21 kind 0x0D with
+// cb20 0x1424B6580. It renders correction(acc) into the layer's own render target (0x1424B6370 ->
+// boost::function span kernels: they write RGB only where src_a > 0 and never write alpha, so the
+// target keeps its opaque default fill), then CompositeSingleLayer_region (0x1425AF852) forces the
+// "preserve alpha" flag to 1 for kind 0x0D, i.e. PWBlockRender::Init (0x14348DAA0) composite_alpha
+// = 0: the corrected image is blended like a raster layer (opacity, blend mode, masks) with
+// comp_a = 0 (I-ADJ-COMPA). The VM reproduces that as src = (LUT(acc.rgb), 255) -> masks -> Blend.
+
+// LUT kinds carried in TileOp::blend for OpCode::Adjust (gp::LutKind mirrors these values).
+#ifdef GP_HLSL
+static const uint GP_LUT_KIND_RGB1D = 1u;
+static const uint GP_LUT_KIND_LUMA  = 2u;
+#else
+static constexpr GP_U32 GP_LUT_KIND_RGB1D = 1u;
+static constexpr GP_U32 GP_LUT_KIND_LUMA  = 2u;
+#endif
+
+// Exact integer form of the CSP luminance span (e.g. 0x142533780): 0x1421B2F80 * 255.0, then
+// `+ 0.50000001` and cvttsd2si, i.e. round-half-up of S / 1e6 with S = r*298912 + g*586611 + b*114478.
+// Exhaustively verified against the SSE2 double codegen over all 256^3 inputs (T9).
+GP_INLINE GP_U32 gp_lum_bt601_round_csp(GP_U32 r, GP_U32 g, GP_U32 b) {
+    GP_U32 s = r * 298912u + g * 586611u + b * 114478u;
+    return (s + 500000u) / 1000000u;
+}
+
+// Luma LUT index of a straight BGRA pixel. luma_fn: 0 = truncating (gp_lum_bt601_csp), 1 = rounding.
+GP_INLINE GP_U32 gp_adjust_luma_index(GP_U32 px, GP_U32 luma_fn) {
+    GP_U32 b = px & 0xFFu;
+    GP_U32 g = (px >> 8) & 0xFFu;
+    GP_U32 r = (px >> 16) & 0xFFu;
+    GP_U32 l = (luma_fn == 1u) ? gp_lum_bt601_round_csp(r, g, b) : gp_lum_bt601_csp(r, g, b);
+    return GP_MIN(l, 255u);
+}
+
+// Corrected source pixel from the fetched LUT entries (each entry packed B | G<<8 | R<<16).
+//   RGB 1D: ent_b = LUT[b], ent_g = LUT[g], ent_r = LUT[r] -> (LUT[b].B, LUT[g].G, LUT[r].R)
+//   Luma  : ent_l = LUT[luma(acc)]                         -> LUT[l].BGR
+// Alpha is always 255 (CSP's correction target is opaque; Blend with comp_a = 0 keeps da).
+GP_INLINE GP_U32 gp_adjust_apply(GP_U32 kind, GP_U32 ent_b, GP_U32 ent_g, GP_U32 ent_r, GP_U32 ent_l) {
+    if (kind == GP_LUT_KIND_LUMA) {
+        return (ent_l & 0x00FFFFFFu) | 0xFF000000u;
+    }
+    return gp_pack_bgra(ent_b & 0xFFu, (ent_g >> 8) & 0xFFu, (ent_r >> 16) & 0xFFu, 255u);
 }
 
 // Composite one straight-alpha source pixel onto destination pixel `dst_px`

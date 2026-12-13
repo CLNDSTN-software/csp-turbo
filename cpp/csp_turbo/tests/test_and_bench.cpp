@@ -20671,7 +20671,7 @@ static int run_e82_pr1c_tests() {
             chk(p1c.effective(fid) == (lz ? gp::Rung::Lazy : p1b.effective(fid)), "T1 pr1c_default rung table (bits 7..11 Lazy)");
             chk(!lz || (gp::feature_ini_bit(fid) == i && i >= 7u && i <= 11u), "T1 lazy features own kill bits 7..11");
         }
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr1d_default().policy_hash(), "T1 current_default == pr1d_default (PR 1D supersedes 1C)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2a_default().policy_hash(), "T1 current_default == pr2a_default (PR 2A supersedes 1D / 1C)");
         chk(p1c.policy_hash() != p1b.policy_hash(), "T1 pr1c policy hash differs from pr1b");
 
         auto header = [](auto&& setup) { gp::LayerFacts f{}; f.stage = gp::PlanStage::Header; setup(f); return f; };
@@ -21520,12 +21520,13 @@ static int run_e82_lower_seam_tests() {
         chk(gp::op_quad0_is_pageref(gp::OpCode::SaveAcc) && gp::op_quad0_is_pageref(gp::OpCode::SaveSrc) &&
             gp::op_quad0_is_pageref(gp::OpCode::LoadAcc) && gp::op_quad0_is_pageref(gp::OpCode::Src), "T-A15 memo-bearing ops flagged");
 
-        // ref_interpret_tile: reserved (Adjust, PR 2A) and out-of-table (id 200) ops are trapped (counted), never
-        // executed. (Colorize executes since PR 1D.)
+        // ref_interpret_tile: out-of-table ops (ids 200, 201) are trapped (counted), never executed.
+        // (Colorize executes since PR 1D, Adjust since PR 2A.)
         std::vector<gp::TileOp> ops;
         ops.push_back(gp::TileOp::make(gp::OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, 0xFF112233u));
         ops.back().quad[0] = ops.back().quad[1] = ops.back().quad[2] = ops.back().quad[3] = gp::PageRef::solid().bits;
-        ops.push_back(gp::TileOp::make(gp::OpCode::Adjust));
+        gp::TileOp bogus2{}; bogus2.op_blend_flags_shift = 201u;
+        ops.push_back(bogus2);
         gp::TileOp bogus{}; bogus.op_blend_flags_shift = 200u;
         ops.push_back(bogus);
         ops.push_back(gp::TileOp::make(gp::OpCode::Blend, 0u, /*comp_a=*/1u, 0u, 256u));
@@ -21538,7 +21539,7 @@ static int run_e82_lower_seam_tests() {
         const uint64_t before = gp::g_ref_unknown_op_total.load();
         gp::ref_interpret_tile(prog, ops, store, px);
         const uint64_t trapped = gp::g_ref_unknown_op_total.load() - before;
-        chk(trapped == 2ULL * 65536ULL, "T-A15 ref_interpret_tile traps reserved + unknown opcodes (2 per pixel)");
+        chk(trapped == 2ULL * 65536ULL, "T-A15 ref_interpret_tile traps out-of-table opcodes (2 per pixel)");
         // Same program without the trapped ops must give the identical tile (trapped ops are exact no-ops, like TileVmCS).
         std::vector<gp::TileOp> clean_ops{ ops[0], ops[3], ops[4] };
         gp::TileProgram clean_prog{};
@@ -22559,7 +22560,7 @@ static int run_e82_pr1d_tests() {
     {
         constexpr gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == p1d.policy_hash(), "T1-PR1D current_default == pr1d_default");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2a_default().policy_hash(), "T1-PR1D current_default == pr2a_default (builds on pr1d)");
         chk(p1d.effective(gp::FeatureId::ExprGrayMono) == gp::Rung::Native && p1d.effective(gp::FeatureId::LayerColorTint) == gp::Rung::Native,
             "T1-PR1D lifts bits 12 & 13 to Native");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -23741,6 +23742,793 @@ static int run_empty_layer_eye_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 PR 2A: OpCode::Adjust -- certified 1D / Luma tonal-correction LUTs
+// Mock CSP 5.2.1.0 correction environment (PWOffscreen / TileAcc / Correction::RenderTarget / PropID 0x2BC)
+// drives the REAL CspSandbox::probe_cb20 + LutBaker + LutBank + compiler + TileVmCS headless.
+// ============================================================================
+namespace e82_pr2a {
+
+enum class Corr : int { BrightContrast, ToneCurve, Invert, Binarize, Posterize, GradientMap, HueShift, Spatial, AlphaScale, NoWrite, Fault };
+struct CorrParams { Corr kind = Corr::Invert; int32_t a = 0; int32_t b = 0; };
+
+static uint8_t clamp8(int32_t v) { return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+
+// Independent "direct reference" corrections (CSP-like span math), never via gp_lut / gp_blend_kernels.
+static uint32_t ref_correct(const CorrParams& p, uint32_t px, uint32_t x, uint32_t y) {
+    const int32_t b = static_cast<int32_t>(px & 0xFFu), g = static_cast<int32_t>((px >> 8) & 0xFFu);
+    const int32_t r = static_cast<int32_t>((px >> 16) & 0xFFu), a = static_cast<int32_t>(px >> 24);
+    int32_t ob = b, og = g, orr = r;
+    switch (p.kind) {
+        case Corr::BrightContrast: {
+            auto f = [&](int32_t c) { return static_cast<int32_t>(clamp8(((c - 128) * p.a) / 100 + 128 + p.b)); };
+            ob = f(b); og = f(g); orr = f(r);
+            break;
+        }
+        case Corr::ToneCurve: {
+            auto f = [&](int32_t c, int32_t k) {
+                return static_cast<int32_t>(clamp8(c + (k * c * (255 - c)) / (255 * 48) - ((c > 200) ? (c - 200) / 3 : 0)));
+            };
+            ob = f(b, p.a + 3); og = f(g, p.a - 5); orr = f(r, p.a + 11);
+            break;
+        }
+        case Corr::Invert: ob = 255 - b; og = 255 - g; orr = 255 - r; break;
+        case Corr::Binarize: {
+            const int32_t l = static_cast<int32_t>(ref_rgb_luminance_round_exported(static_cast<uint32_t>(r), static_cast<uint32_t>(g), static_cast<uint32_t>(b)));
+            ob = og = orr = (l >= p.a) ? 255 : 0;
+            break;
+        }
+        case Corr::Posterize: {
+            const int32_t n = p.a;
+            auto f = [&](int32_t c) { return ((c * n / 256) * 255) / (n - 1); };
+            ob = f(b); og = f(g); orr = f(r);
+            break;
+        }
+        case Corr::GradientMap: {
+            const int32_t l = static_cast<int32_t>(ref_rgb_luminance_exported(static_cast<uint32_t>(r), static_cast<uint32_t>(g), static_cast<uint32_t>(b)));
+            const int32_t c0[3] = { 200, 40, 10 }, c1[3] = { 30, 200, 250 }; // B, G, R endpoints
+            ob  = (c0[0] * (255 - l) + c1[0] * l + 127) / 255;
+            og  = (c0[1] * (255 - l) + c1[1] * l + 127) / 255;
+            orr = (c0[2] * (255 - l) + c1[2] * l + 127) / 255;
+            break;
+        }
+        case Corr::HueShift:
+            if (p.a != 0) { ob = r; og = b; orr = g; } // color-coupled (gray stays gray)
+            break;
+        case Corr::Spatial: ob = clamp8(b + static_cast<int32_t>(x & 7u)); og = g; orr = clamp8(r + static_cast<int32_t>(y & 3u)); break;
+        case Corr::AlphaScale: ob = b * a / 255; og = g * a / 255; orr = r * a / 255; break;
+        default: break;
+    }
+    return static_cast<uint32_t>(ob) | (static_cast<uint32_t>(og) << 8) | (static_cast<uint32_t>(orr) << 16);
+}
+
+struct MockCtrl { void* vt; volatile long uc; volatile long wc; };
+static int       g_vt_dummy = 1;
+static MockCtrl  g_spec_ctrl{ &g_vt_dummy, 1, 1 };
+static MockCtrl  g_off_ctrl{ &g_vt_dummy, 1, 1 };
+static MockCtrl  g_layer_ctrl{ &g_vt_dummy, 1, 1 };
+static uint64_t  g_layer_obj[16] = { 0x1111ULL };
+static int       g_spec_obj = 0x2BC;
+static CorrParams g_corr{};
+static int g_off_live = 0, g_spec_refs = 0, g_acc_live = 0, g_renders = 0;
+
+struct MockOff {
+    uint8_t hdr[0x100]{};
+    std::vector<uint8_t> rgb = std::vector<uint8_t>(256u * 32u * 4u, 0u);
+    std::vector<uint8_t> a   = std::vector<uint8_t>(256u * 32u, 0u);
+};
+
+static gp::CspSpRaw* __fastcall m_off_create(gp::CspSpRaw* out) {
+    auto* o = new MockOff();
+    out->ptr = o; out->ctrl = &g_off_ctrl; ++g_off_live;
+    return out;
+}
+static void __fastcall m_off_init(void* off, int32_t w, int32_t h, int32_t) {
+    auto* o = static_cast<MockOff*>(off);
+    std::memcpy(o->hdr + 0xC0, &w, 4); std::memcpy(o->hdr + 0xC4, &h, 4);
+}
+static void* __fastcall m_acc_ctor(void* acc, void* off) {
+    std::memset(acc, 0, 0x100); std::memcpy(acc, &off, 8); ++g_acc_live; return acc;
+}
+static int32_t __fastcall m_acc_lock(void* acc, int32_t mode, const int32_t r[4]) {
+    std::memcpy(static_cast<uint8_t*>(acc) + 0x18, r, 16); std::memcpy(static_cast<uint8_t*>(acc) + 0x28, &mode, 4); return 1;
+}
+static int32_t __fastcall m_acc_seek(void* acc, int32_t, int32_t) {
+    auto* A = static_cast<uint8_t*>(acc);
+    MockOff* o = nullptr; std::memcpy(&o, A, 8);
+    uint8_t* rgb = o->rgb.data(); uint8_t* al = o->a.data();
+    const int32_t rs = 1024, as = 256;
+    std::memcpy(A + 0x60, &rgb, 8); std::memcpy(A + 0x58, &al, 8);
+    std::memcpy(A + 0x98, &rs, 4); std::memcpy(A + 0xA0, &as, 4);
+    return 1;
+}
+static void __fastcall m_acc_dtor(void*) { --g_acc_live; }
+static void __fastcall m_sp_dtor(void* sp_) {
+    auto* sp = static_cast<gp::CspSpRaw*>(sp_);
+    if (sp->ctrl == &g_spec_ctrl) --g_spec_refs;
+    else if (sp->ctrl == &g_off_ctrl && sp->ptr) { delete static_cast<MockOff*>(sp->ptr); --g_off_live; }
+    sp->ptr = nullptr; sp->ctrl = nullptr;
+}
+static int32_t __fastcall m_get_corr(void* layer, int32_t prop, gp::CspSpRaw* out) {
+    if (prop != gp::kPropCorrection || layer != g_layer_obj) return 0;
+    out->ptr = &g_spec_obj; out->ctrl = &g_spec_ctrl; ++g_spec_refs;
+    return 1;
+}
+static void __fastcall m_render(gp::CspSpRaw* spec, void* target, const int32_t* r, void* src_acc) {
+    if (g_corr.kind == Corr::Fault) { volatile int* bad = nullptr; *bad = 1; } // AV inside the CSP callee
+    ++g_renders;
+    MockOff* src = nullptr; std::memcpy(&src, src_acc, 8);
+    auto* dst = static_cast<MockOff*>(target);
+    if (g_corr.kind != Corr::NoWrite) {
+        for (int32_t y = r[1]; y < r[3]; ++y) {
+            for (int32_t x = r[0]; x < r[2]; ++x) {
+                const size_t i = static_cast<size_t>(y) * 256u + static_cast<size_t>(x);
+                const uint32_t a = src->a[i];
+                if (a == 0u) continue; // CSP span kernels skip src_a == 0 (target keeps its old RGB)
+                const uint32_t px = src->rgb[i * 4u] | (static_cast<uint32_t>(src->rgb[i * 4u + 1u]) << 8) |
+                                    (static_cast<uint32_t>(src->rgb[i * 4u + 2u]) << 16) | (a << 24);
+                const uint32_t c = ref_correct(g_corr, px, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                dst->rgb[i * 4u] = static_cast<uint8_t>(c); dst->rgb[i * 4u + 1u] = static_cast<uint8_t>(c >> 8);
+                dst->rgb[i * 4u + 2u] = static_cast<uint8_t>(c >> 16);
+            }
+        }
+    }
+    m_sp_dtor(spec); // consumed (0x1424B6370 releases its by-value spec on every path)
+}
+
+static gp::CorrectionProbeFns mock_fns() {
+    gp::CorrectionProbeFns f{};
+    f.get_corr_sp = &m_get_corr; f.corr_render = &m_render; f.off_create = &m_off_create; f.off_init_rgba = &m_off_init;
+    f.acc_ctor = &m_acc_ctor; f.acc_lock = &m_acc_lock; f.acc_seek = &m_acc_seek; f.acc_dtor = &m_acc_dtor; f.sp_dtor = &m_sp_dtor;
+    return f;
+}
+
+struct ProbeCtx { gp::CspSandbox* sb; const gp::UiThreadToken* ui; };
+static bool probe_thunk(void* c, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept {
+    auto* x = static_cast<ProbeCtx*>(c);
+    return x->sb->probe_cb20(*x->ui, reinterpret_cast<uintptr_t>(g_layer_obj), reinterpret_cast<uintptr_t>(&g_layer_ctrl),
+                             in, out, n, fill) == gp::CspSandbox::Status::Ok;
+}
+
+// Color + mask tile source (Level 0 only).
+struct MaskSrc final : public gp::TileDataSource {
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::vector<uint32_t>>> color;
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::vector<uint8_t>>>  mask;
+    static uint64_t tkey(uint8_t lod, int16_t tx, int16_t ty) noexcept {
+        return (static_cast<uint64_t>(lod) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(ty)) << 16) | static_cast<uint16_t>(tx);
+    }
+    template <typename M>
+    static bool peek(const M& m, const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, gp::TileIdentity& id, uint32_t sig) noexcept {
+        auto it = m.find(sd.stable_key);
+        if (it == m.end()) return false;
+        auto tit = it->second.find(tkey(lod.k, t.x, t.y));
+        if (tit == it->second.end()) return false;
+        id.te = reinterpret_cast<const void*>(sd.stable_key ^ tit->first);
+        id.tb_ptr = reinterpret_cast<uintptr_t>(tit->second.data());
+        id.tb_ctrl = static_cast<uintptr_t>(tit->first);
+        id.epoch = 1ULL; id.format_sig = sig;
+        return true;
+    }
+    bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, gp::TileIdentity& id) const noexcept override {
+        return peek(color, sd, lod, t, id, 0x0104u);
+    }
+    bool peek_mask_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, gp::TileIdentity& id) const noexcept override {
+        return peek(mask, sd, lod, t, id, 0x0100u);
+    }
+    bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, uint32_t* dst, uint32_t stride, gp::TileReadMeta& m) noexcept override {
+        m = gp::TileReadMeta{};
+        if (!peek_color_identity(sd, lod, t, m.id)) {
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + y * stride, 0, 1024u);
+            m.all_empty = true; m.uniform = true;
+            return true;
+        }
+        const auto& v = color[sd.stable_key][tkey(lod.k, t.x, t.y)];
+        for (uint32_t y = 0u; y < 256u; ++y) std::memcpy(dst + y * stride, v.data() + y * 256u, 1024u);
+        gp::analyze_bgra_tile_facts(dst, stride, m.all_empty, m.uniform, m.uniform_bgra, m.all_opaque);
+        return true;
+    }
+    bool read_mask_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, uint8_t* dst, uint32_t stride, gp::MaskReadMeta& m) noexcept override {
+        m = gp::MaskReadMeta{};
+        if (!peek_mask_identity(sd, lod, t, m.id)) {
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + y * stride, 0, 256u);
+            m.uniform = true; m.uniform_a = 0u;
+            return true;
+        }
+        const auto& v = mask[sd.stable_key][tkey(lod.k, t.x, t.y)];
+        for (uint32_t y = 0u; y < 256u; ++y) std::memcpy(dst + y * stride, v.data() + y * 256u, 256u);
+        gp::analyze_mask_tile_facts(dst, stride, m.uniform, m.uniform_a);
+        return true;
+    }
+};
+
+} // namespace e82_pr2a
+
+static int run_e82_pr2a_tests() {
+    using namespace e82_pr2a;
+    std::printf("=== ENGINE 82 PR 2A: OPCODE ADJUST (1D / LUMA TONAL CORRECTION LUTS) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] E82-2A: %s\n", msg); ++fails; }
+    };
+    static_assert(gp::kNodeKindCount == 6u, "I-PRECOMP-TOTAL: AdjustLut is a NodeKind");
+    static_assert(gp::op_produces_src(gp::OpCode::Adjust) && !gp::op_quad0_is_pageref(gp::OpCode::Adjust), "I-SRC-RESET / I-QUAD0");
+
+    // ---------------- Policy: pr2a_default, kill bit 14, plan_layer / plan_adjust ----------------
+    {
+        constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
+        constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p2a.policy_hash(), "policy current_default == pr2a_default");
+        chk(p2a.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Lut && p1d.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock,
+            "policy pr2a lifts TonalCorrection (bit 14) to Rung::Lut");
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto f = static_cast<gp::FeatureId>(i);
+            if (f == gp::FeatureId::TonalCorrection) continue;
+            chk(p2a.effective(f) == p1d.effective(f), "policy pr2a leaves every other rung unchanged");
+        }
+        chk(p2a.effective(gp::FeatureId::SpatialCb20Fill) == gp::Rung::Stock && p2a.effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock,
+            "policy spatial cb20 fills / color proof stay Stock (PR 3A / 2B)");
+        const uint32_t k14 = ~(1u << 14);
+        chk(gp::feature_ini_bit(gp::FeatureId::TonalCorrection) == 14u, "kill bit 14 = TonalCorrection");
+        chk(gp::FeaturePolicy::pr2a_default(k14).effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock &&
+            gp::FeaturePolicy::pr2a_default(k14).policy_hash() != p2a.policy_hash(), "kill bit 14 -> Stock + new policy hash");
+        chk(gp::FeaturePolicy::pr2a_default(0xFFFFFFFFu, true).effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock,
+            "I-SEH-LATCH: tripped sandbox forces TonalCorrection to Stock");
+
+        gp::LayerFacts hdr{}; hdr.is_correction = true; hdr.correction_tonal = true;
+        const gp::LayerPlan ph = gp::plan_layer(hdr, p2a);
+        chk(ph.accepted() && ph.feature == gp::FeatureId::TonalCorrection && ph.rung == gp::Rung::Lut, "Header: tonal correction accepted at Rung::Lut");
+        chk(gp::plan_layer(hdr, p1d).rejected() && gp::plan_layer(hdr, p1d).inelig == gp::kIneligCorrectionLayer, "Header: pr1d keeps corrections Stock");
+        chk(gp::plan_layer(hdr, gp::FeaturePolicy::pr2a_default(k14)).inelig == gp::kIneligCorrectionLayer, "Header: kill bit 14 -> kIneligCorrectionLayer");
+        gp::LayerFacts sp = hdr; sp.correction_tonal = false;
+        chk(gp::plan_layer(sp, p2a).rejected() && gp::plan_layer(sp, p2a).feature == gp::FeatureId::SpatialCb20Fill, "Header: spatial cb20 kinds stay Stock");
+        gp::LayerFacts kf = hdr; kf.has_keyframes = true;
+        chk(gp::plan_layer(kf, p2a).rejected(), "Header: keyframed correction stays Stock");
+        gp::LayerFacts bm = hdr; bm.blend_supported = false; bm.blend_mode = 33u;
+        chk(gp::plan_layer(bm, p2a).inelig == gp::kIneligUnsupportedMode, "Header: unsupported blend mode reported");
+        gp::LayerFacts fin = hdr; fin.stage = gp::PlanStage::Final;
+        chk(gp::plan_layer(fin, p2a).accepted(), "Final: plain correction accepted");
+        gp::LayerFacts fx = fin; fx.leaf_fx_unsupported = true;
+        gp::LayerFacts lc = fin; lc.colorize_verdict = gp::ColorizeVerdict::Lowered;
+        gp::LayerFacts xm = fin; xm.has_world_xform = true; xm.has_mask_surface = true;
+        chk(gp::plan_layer(fx, p2a).rejected() && gp::plan_layer(lc, p2a).rejected() && gp::plan_layer(xm, p2a).rejected(),
+            "Final: effects / Layer Color / masks under inherited transform stay Stock");
+        chk(gp::plan_adjust(gp::AdjustVerdict::Lowered, p2a).accepted() && gp::plan_adjust(gp::AdjustVerdict::Lowered, p2a).rung == gp::Rung::Lut,
+            "plan_adjust: Lowered -> Lut");
+        const gp::AdjustVerdict bad_v[] = { gp::AdjustVerdict::Pending, gp::AdjustVerdict::Coupled3D, gp::AdjustVerdict::Spatial,
+                                            gp::AdjustVerdict::AlphaCoupled, gp::AdjustVerdict::ProbeFailed, gp::AdjustVerdict::SlotExhausted };
+        bool all_rej = true;
+        for (auto v : bad_v) all_rej = all_rej && gp::plan_adjust(v, p2a).rejected() && gp::plan_adjust(v, p2a).inelig == gp::kIneligCorrectionLayer;
+        chk(all_rej && gp::plan_adjust(gp::AdjustVerdict::Lowered, gp::FeaturePolicy::pr2a_default(k14)).rejected(),
+            "plan_adjust: 3D / spatial / alpha / probe / slot verdicts and kill bit 14 -> Stock");
+    }
+
+    // ---------------- T9: exhaustive luma kernels ----------------
+    {
+        uint64_t bad = 0u;
+        for (uint32_t r = 0u; r < 256u; ++r)
+            for (uint32_t g = 0u; g < 256u; ++g)
+                for (uint32_t b = 0u; b < 256u; ++b)
+                    if (gp_lum_bt601_round_csp(r, g, b) != ref_rgb_luminance_round_exported(r, g, b)) ++bad;
+        chk(bad == 0u, "T9 gp_lum_bt601_round_csp == CSP span 0x142533780 double luminance (+0.50000001) over all 256^3 inputs");
+    }
+
+    // ---------------- Mock CSP + real CspSandbox::probe_cb20 ----------------
+    gp::CspSandbox::debug_reset_trip_for_tests();
+    gp::CspSandbox sb;
+    sb.bind(nullptr, nullptr, gp::MatCtxHooks{}, nullptr);
+    sb.bind_probe(mock_fns());
+    const auto tok = gp::try_ui_token(static_cast<uint32_t>(GetCurrentThreadId()));
+    chk(tok.has_value() && sb.can_probe(), "probe bindings + UI token");
+    if (!tok) return fails;
+    ProbeCtx pctx{ &sb, &*tok };
+    g_off_live = g_spec_refs = g_acc_live = g_renders = 0;
+
+    struct Case { const char* name; CorrParams p; gp::LutClass cls; gp::LutKind kind; gp::LumaFn luma; };
+    const Case cases[] = {
+        { "Brightness/Contrast", { Corr::BrightContrast, 135, -17 }, gp::LutClass::Lut1D, gp::LutKind::Lut1D_RGB, gp::LumaFn::Trunc },
+        { "Tone Curve (per-channel)", { Corr::ToneCurve, 9, 0 }, gp::LutClass::Lut1D, gp::LutKind::Lut1D_RGB, gp::LumaFn::Trunc },
+        { "Invert", { Corr::Invert, 0, 0 }, gp::LutClass::Lut1D, gp::LutKind::Lut1D_RGB, gp::LumaFn::Trunc },
+        { "Binarization", { Corr::Binarize, 128, 0 }, gp::LutClass::Luma, gp::LutKind::Lut1D_Luma, gp::LumaFn::Round },
+        { "Posterization", { Corr::Posterize, 5, 0 }, gp::LutClass::Lut1D, gp::LutKind::Lut1D_RGB, gp::LumaFn::Trunc },
+        { "Gradient Map", { Corr::GradientMap, 0, 0 }, gp::LutClass::Luma, gp::LutKind::Lut1D_Luma, gp::LumaFn::Trunc },
+    };
+    std::vector<gp::LutBaker::Result> baked;
+    for (const Case& c : cases) {
+        g_corr = c.p;
+        const gp::LutBaker::Result r = gp::LutBaker::bake(&probe_thunk, &pctx);
+        baked.push_back(r);
+        char msg[200];
+        std::snprintf(msg, sizeof(msg), "T9 %s classified %s, certified at 0 LSB", c.name, c.cls == gp::LutClass::Luma ? "Luma" : "1D RGB");
+        chk(r.cls == c.cls && r.cert.certified && r.cert.max_err_lsb == 0u && r.cert.kind == c.kind && r.cert.luma == c.luma &&
+            r.cert.content_hash == gp::lut_content_hash(r.table, c.kind, c.luma), msg);
+        uint64_t bad = 0u;
+        for (uint32_t px = 0u; px < (1u << 24); ++px) {
+            const uint32_t in = 0xFF000000u | px;
+            if ((gp::lut_eval(r.table, r.cert.kind, r.cert.luma, in) & 0x00FFFFFFu) != ref_correct(c.p, in, 0u, 0u)) ++bad;
+        }
+        std::snprintf(msg, sizeof(msg), "T9 %s: certified LUT == direct reference over all 256^3 colors (0 diff)", c.name);
+        chk(bad == 0u, msg);
+    }
+    chk(g_spec_refs == 0 && g_acc_live == 0, "probe_cb20 consumes every PropID 0x2BC spec ref and destroys every TileAcc");
+    chk(sb.has_scratch() && g_off_live == 2, "per-session probe scratch = one src + one target PWOffscreen");
+    {
+        auto expect_cls = [&](CorrParams p, gp::LutClass want, const char* msg) {
+            g_corr = p;
+            const gp::LutBaker::Result r = gp::LutBaker::bake(&probe_thunk, &pctx);
+            chk(r.cls == want && !r.cert.certified && gp::plan_adjust(gp::adjust_verdict_of(r.cls), gp::FeaturePolicy::pr2a_default()).rejected(), msg);
+        };
+        expect_cls({ Corr::HueShift, 1, 0 }, gp::LutClass::Coupled3D, "T9 color-coupled (Hue/Saturation-like) correction -> Coupled3D -> Stock (PR 2B)");
+        expect_cls({ Corr::Spatial, 0, 0 }, gp::LutClass::Spatial, "T9 position-dependent cb20 -> Spatial -> Stock (PR 3A)");
+        expect_cls({ Corr::AlphaScale, 0, 0 }, gp::LutClass::AlphaCoupled, "T9 alpha-coupled kernel -> AlphaCoupled -> Stock");
+        expect_cls({ Corr::NoWrite, 0, 0 }, gp::LutClass::ProbeFailed, "T9 kernel that writes nothing -> ProbeFailed (never an identity LUT)");
+    }
+
+    // ---------------- I-LUT-IMMUTABLE: LutBank ----------------
+    {
+        gp::LutBank bank;
+        bank.begin_frame(10u);
+        const uint32_t s0 = bank.acquire(baked[0].table, baked[0].cert.content_hash);
+        const std::vector<uint32_t> row0(bank.row(s0), bank.row(s0) + 256);
+        const uint32_t s1 = bank.acquire(baked[1].table, baked[1].cert.content_hash);
+        chk(s0 != gp::LutBank::kNoSlot && s1 != s0 && std::equal(row0.begin(), row0.end(), bank.row(s0)) &&
+            bank.acquire(baked[0].table, baked[0].cert.content_hash) == s0, "I-LUT-IMMUTABLE new table -> fresh slot; existing slot bytes untouched; same hash -> same slot");
+        gp::LutTable t{};
+        uint32_t filled = 2u;
+        for (uint32_t i = 0u; filled < gp::LutBank::kSlots; ++i, ++filled) { t.e[0] = i + 1u; bank.acquire(t, gp::lut_content_hash(t, gp::LutKind::Lut1D_RGB, gp::LumaFn::Trunc)); }
+        t.e[0] = 0xABCDEFu;
+        const uint64_t hx = gp::lut_content_hash(t, gp::LutKind::Lut1D_RGB, gp::LumaFn::Trunc);
+        chk(bank.live_slots() == gp::LutBank::kSlots && bank.acquire(t, hx) == gp::LutBank::kNoSlot && std::equal(row0.begin(), row0.end(), bank.row(s0)),
+            "I-LUT-IMMUTABLE all slots referenced this frame -> kNoSlot (SlotExhausted -> Stock), never overwrite");
+        bank.begin_frame(11u);
+        bank.touch(baked[0].cert.content_hash);
+        bank.begin_frame(10u + gp::LutBank::kRetireFrames);
+        const uint32_t sx = bank.acquire(t, hx);
+        chk(sx != gp::LutBank::kNoSlot && sx != s0 && std::equal(row0.begin(), row0.end(), bank.row(s0)),
+            "I-LUT-IMMUTABLE retirement only after kRetireFrames unreferenced frames (recently touched slot kept)");
+        std::vector<uint32_t> dirty;
+        bank.take_dirty(dirty);
+        chk(!dirty.empty() && std::is_sorted(dirty.begin(), dirty.end()), "LutBank dirty rows for upload");
+        chk(gp::LutBank::gpu_bytes() == 256u * 256u * 4u, "LutBank atlas 256 KB (inside the 32 MB lut_reserve, I-VRAM-ORDER)");
+    }
+
+    // ---------------- T-A6: I-LUT-EXACT-INVAL ----------------
+    {
+        g_corr = { Corr::Binarize, 128, 0 };
+        const gp::LutBaker::Result r128 = gp::LutBaker::bake(&probe_thunk, &pctx);
+        chk(gp::LutBaker::recheck(&probe_thunk, &pctx, r128.table, r128.cert), "T-A6 unchanged correction passes the exact ramp recheck");
+        g_corr = { Corr::Binarize, 129, 0 }; // threshold moves by ONE level (between sparse sentinels)
+        bool sparse_same = true;
+        for (uint32_t i = 0u; i < 256u; i += 17u) {
+            if ((gp::lut_eval(r128.table, r128.cert.kind, r128.cert.luma, 0xFF000000u | (i * 0x010101u)) & 0xFFFFFFu) !=
+                ref_correct(g_corr, 0xFF000000u | (i * 0x010101u), 0u, 0u)) sparse_same = false;
+        }
+        const bool still = gp::LutBaker::recheck(&probe_thunk, &pctx, r128.table, r128.cert);
+        const gp::LutBaker::Result r129 = gp::LutBaker::bake(&probe_thunk, &pctx);
+        chk(sparse_same && !still && r129.cert.certified && r129.cert.content_hash != r128.cert.content_hash,
+            "T-A6 single-level Binarization threshold edit: 16 sparse sentinels miss it, the full 256-step ramp recheck catches it -> re-bake");
+        g_corr = { Corr::HueShift, 0, 0 };
+        const gp::LutBaker::Result rid = gp::LutBaker::bake(&probe_thunk, &pctx);
+        g_corr = { Corr::HueShift, 1, 0 };
+        chk(rid.cls == gp::LutClass::Lut1D && !gp::LutBaker::recheck(&probe_thunk, &pctx, rid.table, rid.cert),
+            "T-A6 class change (identity Hue/Sat -> hue shift, gray ramp unchanged) caught by colored sentinels");
+    }
+
+    // ---------------- resolve_adjust_luts (UI-thread pass) ----------------
+    {
+        gp::LutBank bank;
+        std::unordered_map<uint64_t, gp::AdjustCacheEntry> cache;
+        auto probe = [&](uintptr_t layer, uintptr_t ctrl, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept -> bool {
+            return sb.probe_cb20(*tok, layer, ctrl, in, out, n, fill) == gp::CspSandbox::Status::Ok;
+        };
+        auto mk_scene = [&](bool clipped_after) {
+            gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x2A00ULL;
+            gp::LayerState ras{}; ras.kind = gp::NodeKind::Raster; ras.layer_id = 1ULL;
+            gp::LayerState adj{}; adj.kind = gp::NodeKind::AdjustLut; adj.layer_id = reinterpret_cast<uint64_t>(g_layer_obj);
+            adj.layer_ctrl = reinterpret_cast<uintptr_t>(&g_layer_ctrl);
+            sc.layers = { ras, adj };
+            if (clipped_after) { gp::LayerState c = ras; c.layer_id = 3ULL; c.flags = gp::kNodeClipped; sc.layers.push_back(c); }
+            sc.adjust_count = 1u;
+            return sc;
+        };
+        g_corr = { Corr::Invert, 0, 0 };
+        gp::AdjustResolveStats rs{};
+        gp::FrameScene sc = mk_scene(false);
+        bank.begin_frame(1u);
+        const bool ok = gp::resolve_adjust_luts(sc, bank, gp::FeaturePolicy::pr2a_default(), cache, probe, rs);
+        chk(ok && sc.layers[1].adjust.active() && sc.layers[1].adjust.kind == gp::LutKind::Lut1D_RGB && rs.bakes == 1u &&
+            (sc.rung_mask & (1u << static_cast<uint32_t>(gp::Rung::Lut))) != 0u && sc.adjust_hash == gp::scene_adjust_hash(sc) && sc.adjust_hash != 0ULL,
+            "resolve: correction layer baked, slotted, Rung::Lut recorded, adjust_hash set");
+        gp::FrameScene sc2 = mk_scene(false);
+        bank.begin_frame(2u);
+        const bool ok2 = gp::resolve_adjust_luts(sc2, bank, gp::FeaturePolicy::pr2a_default(), cache, probe, rs);
+        chk(ok2 && rs.bakes == 0u && rs.rechecks == 1u && sc2.layers[1].adjust.slot == sc.layers[1].adjust.slot && sc2.adjust_hash == sc.adjust_hash,
+            "resolve: next frame = 1 exact recheck, 0 bakes, same slot / hash");
+        uint32_t nre = 0u;
+        chk(gp::recheck_adjust_luts(sc2, cache, probe, nre) && nre == 1u, "recheck_adjust_luts: unchanged -> true");
+        g_corr = { Corr::Posterize, 4, 0 };
+        chk(!gp::recheck_adjust_luts(sc2, cache, probe, nre), "recheck_adjust_luts: edited correction -> false (reuse / pre-plan miss)");
+        gp::FrameScene sc3 = mk_scene(false);
+        bank.begin_frame(3u);
+        const bool ok3 = gp::resolve_adjust_luts(sc3, bank, gp::FeaturePolicy::pr2a_default(), cache, probe, rs);
+        chk(ok3 && rs.rebakes == 1u && sc3.adjust_hash != sc2.adjust_hash && sc3.layers[1].adjust.slot != sc2.layers[1].adjust.slot,
+            "resolve: edited correction -> rebake into a fresh slot, new adjust_hash (I-LUT-IMMUTABLE / I-KEY-COMPLETE)");
+        gp::FrameScene clip = mk_scene(true);
+        chk(!gp::resolve_adjust_luts(clip, bank, gp::FeaturePolicy::pr2a_default(), cache, probe, rs) &&
+            (clip.ineligible.feature_mask & gp::kIneligCorrectionLayer) != 0u, "resolve: correction layer as clip base -> Stock");
+        gp::FrameScene cen = mk_scene(false); cen.census = true;
+        const uint64_t pr0 = sb.probes();
+        chk(!gp::resolve_adjust_luts(cen, bank, gp::FeaturePolicy::pr2a_default(), cache, probe, rs) && sb.probes() == pr0,
+            "I-CENSUS-PURE: census scene never probes");
+        gp::FrameScene ks = mk_scene(false);
+        chk(!gp::resolve_adjust_luts(ks, bank, gp::FeaturePolicy::pr2a_default(~(1u << 14)), cache, probe, rs) &&
+            (ks.ineligible.feature_mask & gp::kIneligCorrectionLayer) != 0u && !ks.layers[1].adjust.active(), "resolve: kill bit 14 -> Stock");
+        g_corr = { Corr::HueShift, 1, 0 };
+        cache.clear();
+        gp::FrameScene c3 = mk_scene(false);
+        chk(!gp::resolve_adjust_luts(c3, bank, gp::FeaturePolicy::pr2a_default(), cache, probe, rs) && rs.uncertified == 1u &&
+            rs.first_reject == gp::AdjustVerdict::Coupled3D, "resolve: 3D-coupled correction -> Stock with verdict Coupled3D");
+        gp::FrameScene pend = mk_scene(false);
+        chk(gp::adjust_needs_stock(pend) && gp::scene_adjust_hash(pend) != 0ULL, "unresolved (Pending) AdjustLut never renders and hashes distinctly");
+    }
+
+    // ---------------- GPU: T9 DXBC parity, T-A1..T-A5, T12 ----------------
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* dctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+                fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
+            }
+        }
+    }
+    chk(dev != nullptr && dctx != nullptr, "headless D3D11 device");
+    if (dev && dctx) {
+        MaskSrc src;
+        gp::SurfaceTable tbl;
+        std::mt19937 rng(0x2A2A2A2Au);
+        auto add_color = [&](uint64_t key, int32_t ntx, int32_t ox_tiles, bool with_transparent) -> gp::SurfaceId {
+            gp::SurfaceDesc sd{};
+            sd.stable_key = key; sd.num_levels = 1u;
+            sd.levels[0].w = 256 * ntx; sd.levels[0].h = 256; sd.levels[0].tiles_x = ntx; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
+            sd.levels[0].format_sig = 0x0104u;
+            sd.bbox_x1 = 256 * ntx; sd.bbox_y1 = 256;
+            for (int32_t i = 0; i < ntx; ++i) {
+                e82_occ_set(sd, i);
+                std::vector<uint32_t> px(65536u);
+                for (auto& p : px) {
+                    uint32_t v = rng();
+                    const uint32_t sel = rng() & 7u;
+                    if (sel == 0u) v &= 0x00FFFFFFu;            // transparent
+                    else if (sel < 4u) v |= 0xFF000000u;        // opaque
+                    if (!with_transparent) v |= 0xFF000000u;
+                    p = v;
+                }
+                src.color[key][MaskSrc::tkey(0u, static_cast<int16_t>(i), 0)] = std::move(px);
+            }
+            (void)ox_tiles;
+            return tbl.upsert(sd);
+        };
+        auto add_mask = [&](uint64_t key) -> gp::SurfaceId {
+            gp::SurfaceDesc sd{};
+            sd.stable_key = key; sd.num_levels = 1u; sd.is_mask = true;
+            sd.levels[0].w = 256; sd.levels[0].h = 256; sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
+            sd.levels[0].format_sig = 0x0100u;
+            sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+            e82_occ_set(sd, 0);
+            std::vector<uint8_t> m(65536u);
+            for (size_t i = 0; i < m.size(); ++i) m[i] = (i < 64u) ? 0u : ((i < 128u) ? 255u : static_cast<uint8_t>(rng()));
+            src.mask[key][MaskSrc::tkey(0u, 0, 0)] = std::move(m);
+            return tbl.upsert(sd);
+        };
+        const gp::SurfaceId s_ras = add_color(0x2A01ULL, 1, 0, true);
+        const gp::SurfaceId s_opq = add_color(0x2A02ULL, 1, 0, false);
+        const gp::SurfaceId s_m   = add_mask(0x2A03ULL);
+        const gp::SurfaceId s_two = add_color(0x2A04ULL, 1, 0, true);
+        auto cpx = [&](uint64_t key) -> const std::vector<uint32_t>& { return src.color[key][MaskSrc::tkey(0u, 0, 0)]; };
+        auto mpx = [&](uint64_t key) -> const std::vector<uint8_t>& { return src.mask[key][MaskSrc::tkey(0u, 0, 0)]; };
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+        auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+        // Streams every wanted tile (color, then the masks discovered once the color is resident) before comparing.
+        auto render_exact = [&](gp::GpuPlaybackEngine& e, const gp::FrameScene& sc, const gp::CompileOptions& o) {
+            gp::FrameResult fr{};
+            for (int k = 0; k < 4; ++k) { fr = e.render(sc, tbl, win, src, 2000u, o, false, seq_for); if (!fr.ok || fr.exact) break; }
+            return fr;
+        };
+
+        // GPU readback vs ref_interpret_tile on the same plan / pool / LutBank rows (0 diff); returns CPU pixels.
+        auto gpu_vs_cpu = [&](gp::GpuPlaybackEngine& eng, const gp::FrameScene& sc, gp::CompileOptions opt, std::vector<uint32_t>& cpu) -> uint64_t {
+            std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+            if (!eng.readback_frame_bgra(gpu, rw, rh) || rw < 256 || rh < 256) return ~0ULL;
+            opt.frame_origin = eng.frame_window().t0;
+            gp::FramePlan ref{}; gp::MemoHistory hist{};
+            gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
+            gp::CpuPageStore store{};
+            store.lut_rows  = eng.lut_bank().rows();
+            store.lut_slots = gp::LutBank::kSlots;
+            for (const auto& op : ref.ops) {
+                if (op.op() == gp::OpCode::Adjust || op.op() == gp::OpCode::Colorize) continue; // payload, never page refs (I-QUAD0)
+                for (int q = 0; q < 4; ++q) {
+                    const gp::PageRef pr{ op.quad[q] };
+                    gp::PagePool::PageKey pk{};
+                    if (pr.kind() == gp::PageKind::Src && !store.color_pages.count(pr.bits)) {
+                        if (!eng.debug_pool().debug_lookup_color_key(pr, pk)) return ~0ULL - 1u;
+                        store.color_pages[pr.bits] = src.color[pk.surface_key][MaskSrc::tkey(pk.lod, pk.tx, pk.ty)];
+                    } else if (pr.kind() == gp::PageKind::Mask && !store.mask_pages.count(pr.bits)) {
+                        if (!eng.debug_pool().debug_lookup_mask_key(pr, pk)) return ~0ULL - 3u;
+                        store.mask_pages[pr.bits] = src.mask[pk.surface_key][MaskSrc::tkey(pk.lod, pk.tx, pk.ty)];
+                    }
+                }
+            }
+            if (ref.programs.empty()) return ~0ULL - 2u;
+            gp::ref_interpret_tile(ref.programs[0], ref.ops, store, cpu);
+            uint64_t bad = 0u;
+            for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x)
+                if (gpu[static_cast<size_t>(y) * rw + x] != cpu[y * 256u + x]) ++bad;
+            return bad;
+        };
+        const uint64_t unknown0 = gp::g_ref_unknown_op_total.load();
+
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, dctx, 0x2A00ULL, e82_legacy_budget(256), e82_test_vram()), "engine init (LutBank atlas in the Lut reserve)");
+        chk(eng.ledger().live(gp::VramCat::Lut) == gp::LutBank::gpu_bytes(), "I-VRAM-ORDER LUT atlas charged to VramCat::Lut via VramLedger");
+        uint64_t lut_frame = 1u;
+        auto slot_spec = [&](const gp::LutBaker::Result& r) {
+            eng.lut_bank().begin_frame(++lut_frame);
+            gp::AdjustSpec a{};
+            a.kind = r.cert.kind; a.luma = r.cert.luma; a.content_hash = r.cert.content_hash;
+            a.slot = static_cast<uint16_t>(eng.lut_bank().acquire(r.table, r.cert.content_hash));
+            return a;
+        };
+        auto adj_layer = [&](const gp::AdjustSpec& a, uint8_t blend, uint16_t op, uint64_t id) {
+            gp::LayerState l{}; l.kind = gp::NodeKind::AdjustLut; l.adjust = a; l.blend = blend; l.opacity = op; l.layer_id = id;
+            return l;
+        };
+        gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00A0C0E0u; paper.layer_id = 1ULL;
+        gp::LayerState ras{}; ras.kind = gp::NodeKind::Raster; ras.color = s_ras; ras.layer_id = 2ULL;
+
+        // T9 GPU: paper + raster + Adjust(each certified correction) x blend / opacity -> GPU == CPU == direct reference.
+        {
+            struct BO { uint8_t blend; uint16_t op; };
+            const BO bos[] = { { 0u, 256u }, { 0u, 150u }, { 2u, 256u }, { 8u, 201u }, { 14u, 256u }, { 21u, 177u }, { 30u, 256u }, { 29u, 256u }, { 36u, 99u } };
+            uint64_t gpu_bad = 0u, ref_bad = 0u; uint32_t n = 0u;
+            for (size_t ci = 0; ci < baked.size(); ++ci) {
+                const gp::AdjustSpec a = slot_spec(baked[ci]);
+                for (const BO& bo : bos) {
+                    gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x2A00ULL;
+                    sc.layers = { paper, ras, adj_layer(a, bo.blend, bo.op, 3ULL) };
+                    sc.adjust_count = 1u;
+                    gp::CompileOptions opt{ false, false, false, false };
+                    auto fr = render_exact(eng, sc, opt);
+                    if (!fr.ok) { ++gpu_bad; continue; }
+                    std::vector<uint32_t> cpu;
+                    gpu_bad += gpu_vs_cpu(eng, sc, opt, cpu);
+                    if (cpu.size() != 65536u) { ++ref_bad; continue; }
+                    const auto& rp = cpx(0x2A01ULL);
+                    for (uint32_t i = 0u; i < 65536u; ++i) {
+                        uint32_t acc = gp_blend_pixel(0x00FFFFFFu, 0xFF000000u | paper.paper_bgr, 0u, 256u, 255u, 255u, 1u);
+                        acc = gp_blend_pixel(acc, rp[i], 0u, 256u, 255u, 255u, 1u);
+                        const uint32_t corr = 0xFF000000u | ref_correct(cases[ci].p, acc, i & 255u, i >> 8);
+                        if (cpu[i] != gp_blend_pixel(acc, corr, bo.blend, bo.op, 255u, 255u, 0u)) ++ref_bad;
+                    }
+                    ++n;
+                }
+            }
+            chk(n == baked.size() * (sizeof(bos) / sizeof(bos[0])) && gpu_bad == 0u,
+                "T9 GPU TileVmCS DXBC == C++ ref_interpret_tile (0 diff): 6 corrections x 9 blend/opacity combos");
+            chk(ref_bad == 0u, "T9 ref_interpret_tile == direct reference: Blend(acc, (correction(acc), 255), mode, opacity, comp_a = 0) (0 diff)");
+        }
+
+        // T-A1 (I-ALPHA / I-ADJ-COMPA): transparent backdrop stays transparent, unclipped AND clipped.
+        {
+            const gp::AdjustSpec a = slot_spec(baked[2]); // Invert
+            gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x2A00ULL;
+            sc.layers = { ras, adj_layer(a, 0u, 256u, 3ULL) };
+            sc.adjust_count = 1u;
+            gp::CompileOptions opt{ false, false, false, false };
+            auto fr = render_exact(eng, sc, opt);
+            std::vector<uint32_t> cpu;
+            const uint64_t gb = fr.ok ? gpu_vs_cpu(eng, sc, opt, cpu) : ~0ULL;
+            bool comp_a0 = false;
+            for (const auto& o : eng.debug_plan().ops) if (o.op() == gp::OpCode::Blend && (o.flags() & 1u) == 0u) comp_a0 = true;
+            uint64_t bad = 0u, transparent = 0u;
+            const auto& rp = cpx(0x2A01ULL);
+            for (uint32_t i = 0u; i < 65536u && cpu.size() == 65536u; ++i) {
+                const uint32_t base = gp_blend_pixel(0x00FFFFFFu, rp[i], 0u, 256u, 255u, 255u, 1u);
+                if ((base >> 24) == 0u) { ++transparent; if (cpu[i] != base) ++bad; }
+                else if ((cpu[i] >> 24) != (base >> 24)) ++bad;
+            }
+            chk(gb == 0u && comp_a0 && transparent > 1000u && bad == 0u, "T-A1 unclipped: da == 0 pixels unchanged (still transparent), alpha preserved elsewhere, Blend comp_a = 0");
+
+            gp::LayerState cadj = adj_layer(a, 0u, 200u, 4ULL); cadj.flags = gp::kNodeClipped;
+            gp::FrameScene cs{}; cs.canvas_w = 256; cs.canvas_h = 256; cs.doc_id = 0x2A00ULL;
+            gp::LayerState base_l = ras; base_l.opacity = 230u;
+            cs.layers = { paper, base_l, cadj };
+            cs.adjust_count = 1u;
+            auto fc = render_exact(eng, cs, opt);
+            std::vector<uint32_t> ccpu;
+            const uint64_t cgb = fc.ok ? gpu_vs_cpu(eng, cs, opt, ccpu) : ~0ULL;
+            uint64_t cbad = 0u;
+            const uint32_t pap = gp_blend_pixel(0x00FFFFFFu, 0xFF000000u | paper.paper_bgr, 0u, 256u, 255u, 255u, 1u);
+            for (uint32_t i = 0u; i < 65536u && ccpu.size() == 65536u; ++i) {
+                uint32_t buf = gp_blend_pixel(0x00FFFFFFu, rp[i], 0u, 256u, 255u, 255u, 1u);         // clip base, raw
+                const uint32_t corr = 0xFF000000u | ref_correct(cases[2].p, buf, 0u, 0u);
+                buf = gp_blend_pixel(buf, corr, 0u, 200u, 255u, 255u, 0u);                           // clipped Adjust, comp_a 0
+                if ((buf >> 24) != (gp_blend_pixel(0x00FFFFFFu, rp[i], 0u, 256u, 255u, 255u, 1u) >> 24)) ++cbad; // base alpha kept
+                if (ccpu[i] != gp_blend_pixel(pap, buf, 0u, 230u, 255u, 255u, 1u)) ++cbad;
+            }
+            chk(cgb == 0u && cbad == 0u, "T-A1 clipped: correction confined to the clip base's alpha, GPU == CPU == reference");
+        }
+
+        // T-A2 (I-SRC-RESET): a masked raster below never leaks its mask into the correction; a masked Adjust uses its own.
+        {
+            const gp::AdjustSpec a = slot_spec(baked[0]);
+            gp::LayerState mr = ras; mr.color = s_two; mr.mask[0] = s_m; mr.layer_id = 5ULL;
+            gp::LayerState ad = adj_layer(a, 0u, 256u, 6ULL);
+            gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x2A00ULL;
+            sc.layers = { paper, mr, ad };
+            sc.adjust_count = 1u;
+            gp::CompileOptions opt{ false, false, false, false };
+            auto fr = render_exact(eng, sc, opt);
+            std::vector<uint32_t> cpu;
+            const uint64_t gb = fr.ok ? gpu_vs_cpu(eng, sc, opt, cpu) : ~0ULL;
+            gp::FrameScene sm = sc; sm.layers[2].mask[0] = s_m;
+            auto fm = render_exact(eng, sm, opt);
+            std::vector<uint32_t> mcpu;
+            const uint64_t mgb = fm.ok ? gpu_vs_cpu(eng, sm, opt, mcpu) : ~0ULL;
+            uint64_t bad = 0u, mbad = 0u;
+            const auto& tp = cpx(0x2A04ULL);
+            const auto& mk = mpx(0x2A03ULL);
+            const uint32_t pap = gp_blend_pixel(0x00FFFFFFu, 0xFF000000u | paper.paper_bgr, 0u, 256u, 255u, 255u, 1u);
+            for (uint32_t i = 0u; i < 65536u && cpu.size() == 65536u && mcpu.size() == 65536u; ++i) {
+                const uint32_t acc  = gp_blend_pixel(pap, tp[i], 0u, 256u, mk[i], 255u, 1u);
+                const uint32_t corr = 0xFF000000u | ref_correct(cases[0].p, acc, 0u, 0u);
+                if (cpu[i]  != gp_blend_pixel(acc, corr, 0u, 256u, 255u, 255u, 0u)) ++bad;
+                if (mcpu[i] != gp_blend_pixel(acc, corr, 0u, 256u, mk[i], 255u, 0u)) ++mbad;
+            }
+            if (gb != 0u || bad != 0u) {
+                std::printf("  [DBG] T-A2 gb=%llu bad=%llu\n", static_cast<unsigned long long>(gb), static_cast<unsigned long long>(bad));
+                for (uint32_t i = 0u, shown = 0u; i < 65536u && cpu.size() == 65536u && shown < 4u; ++i) {
+                    const uint32_t acc  = gp_blend_pixel(pap, tp[i], 0u, 256u, mk[i], 255u, 1u);
+                    const uint32_t corr = 0xFF000000u | ref_correct(cases[0].p, acc, 0u, 0u);
+                    const uint32_t e = gp_blend_pixel(acc, corr, 0u, 256u, 255u, 255u, 0u);
+                    if (cpu[i] != e) { ++shown; std::printf("  [DBG] i=%u tp=%08X mk=%u acc=%08X corr=%08X exp=%08X cpu=%08X\n", i, tp[i], mk[i], acc, corr, e, cpu[i]); }
+                }
+            }
+            chk(gb == 0u && bad == 0u, "T-A2 I-SRC-RESET: mask of the raster below does not leak into an unmasked correction (mk1 = mk2 = 255)");
+            chk(mgb == 0u && mbad == 0u, "T-A2 masked correction applies exactly its own mask (Adjust -> Mask -> Blend)");
+        }
+
+        // T-A3 (I-PRECOMP-TOTAL): AdjustLut covers every window tile (even with nothing below), intersected with mask bbox.
+        {
+            gp::FrameScene sc{}; sc.canvas_w = 768; sc.canvas_h = 256; sc.doc_id = 0x2A00ULL;
+            gp::AdjustSpec a{}; a.kind = gp::LutKind::Lut1D_RGB; a.content_hash = 0x1234ULL;
+            gp::LayerState r0 = ras; // only tile 0
+            gp::LayerState ad = adj_layer(a, 0u, 256u, 7ULL);
+            gp::LayerState adm = adj_layer(a, 0u, 256u, 8ULL); adm.mask[0] = s_m; adm.mox = 300; // mask bbox -> tiles 1..2
+            gp::LayerState adp = adj_layer(gp::AdjustSpec{}, 0u, 256u, 9ULL);                     // pending: never emitted
+            sc.layers = { r0, ad, adm, adp };
+            const gp::ViewWindow w3{ gp::Lod{ 0u }, 768, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 3, 1 } };
+            std::vector<gp::detail::LayerPrecomp> pc;
+            gp::detail::build_layer_precomp(sc, tbl, w3, pc);
+            chk(pc.size() == 4u && pc[1].valid && pc[1].dst_tx0 == 0 && pc[1].dst_tx1 == 2 && pc[0].dst_tx1 <= 1,
+                "T-A3 AdjustLut precomp = full window (tiles with no layer pixels below are corrected too)");
+            chk(pc[2].valid && pc[2].dst_tx0 == 1 && pc[2].dst_tx1 == 2 && !pc[3].valid,
+                "T-A3 masked AdjustLut precomp intersected with its mask bbox; Pending AdjustLut never emitted");
+        }
+
+        // T-A4 (I-QUAD0) + T12: isolated folder with a correction: memo hits == cold render (no double apply);
+        // merge pass never treats Adjust's content-hash payload (top nibble 0xF) as a PendingMemo.
+        {
+            gp::LutBaker::Result hr = baked[1];
+            gp::AdjustSpec a = slot_spec(hr);
+            gp::TileOp op = gp::make_adjust_op(a);
+            chk(op.quad[0] == 0u && op.quad[1] == static_cast<uint32_t>(a.content_hash) && op.org_x() == a.slot &&
+                op.blend() == static_cast<uint8_t>(a.kind), "T-A4 Adjust encoding: quad[0] == 0, slot in org_xy, hash in quad[1..2]");
+            gp::AdjustSpec af = a; af.content_hash = (a.content_hash & 0xFFFFFFFF00000000ULL) | 0xF0000003ULL; // PendingMemo-looking lo word
+            const uint32_t fslot = eng.lut_bank().acquire(hr.table, af.content_hash);
+            af.slot = static_cast<uint16_t>(fslot);
+            gp::FrameScene fs{}; fs.canvas_w = 256; fs.canvas_h = 256; fs.doc_id = 0x2A00ULL;
+            gp::LayerState fold{}; fold.kind = gp::NodeKind::FolderIsolated; fold.layer_id = 31ULL; fold.opacity = 220u;
+            gp::LayerState k1 = ras; k1.layer_id = 32ULL;
+            gp::LayerState k2 = ras; k2.color = s_two; k2.layer_id = 33ULL; k2.blend = 2u;
+            gp::LayerState k3 = adj_layer(af, 0u, 210u, 34ULL);
+            gp::LayerState k4 = ras; k4.color = s_opq; k4.layer_id = 35ULL; k4.opacity = 60u; k4.blend = 8u;
+            fs.layers = { paper, fold, k1, k2, k3, k4 };
+            fs.layers[1].subtree_end = 6u;
+            fs.adjust_count = 1u;
+            gp::CompileOptions copt{ false, false, false, false };
+            auto f0 = render_exact(eng, fs, copt);
+            std::vector<uint32_t> cold;
+            chk(f0.ok && gpu_vs_cpu(eng, fs, copt, cold) == 0u, "T-A4 isolated folder with Adjust: cold GPU == CPU");
+            gp::CompileOptions mopt{ true, false, false, false };
+            uint32_t hits = 0u; bool payload_ok = true, saved = false;
+            for (int f = 0; f < 4; ++f) {
+                auto fr = render_exact(eng, fs, mopt);
+                if (!fr.ok) payload_ok = false;
+                const auto& pl = eng.debug_plan();
+                hits += pl.tiles_folder_memo_hit;
+                for (const auto& o : pl.ops) {
+                    if (o.op() == gp::OpCode::Adjust && (o.quad[0] != 0u || o.quad[1] != 0xF0000003u)) payload_ok = false;
+                    if (o.op() == gp::OpCode::SaveSrc) saved = true;
+                }
+            }
+            std::vector<uint32_t> hit; int32_t hw = 0, hh = 0;
+            eng.readback_frame_bgra(hit, hw, hh);
+            uint64_t hb = 0u;
+            if (hw >= 256 && hh >= 256 && cold.size() == 65536u) {
+                for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x)
+                    if (hit[static_cast<size_t>(y) * hw + x] != cold[y * 256u + x]) ++hb;
+            } else hb = ~0ULL;
+            chk(payload_ok && saved, "T-A4 merge pass resolves SaveSrc; Adjust keeps quad[0]==0 / quad[1]==0xF0000003 (no PendingMemo OOB)");
+            chk(hits > 0u && hb == 0u, "T12 folder memo hit == cold render with a correction inside (0 diff, no double apply)");
+
+            // T-A5 / T12 (I-KEY-COMPLETE): LUT content edit invalidates scope_h, fh, rmiss bit 11, preplan_match.
+            auto keys_of = [&](const gp::FrameScene& s, gp::ContentKey& root, gp::ContentKey& folder) {
+                gp::FramePlan pl{}; gp::MemoHistory hist{};
+                gp::CompileOptions o{ true, false, false, false };
+                gp::compile_frame(s, tbl, win, eng.debug_pool(), hist, o, pl);
+                root = pl.programs.empty() ? gp::ContentKey{} : pl.programs[0].root_key;
+                folder = gp::ContentKey{};
+                for (const auto& kv : hist.by_tile) if (!kv.second.folder_keys.empty()) folder = kv.second.folder_keys[0];
+            };
+            gp::ContentKey r0{}, fk0{};
+            keys_of(fs, r0, fk0);
+            const uint64_t h0 = gp::scene_adjust_hash(fs);
+            gp::FrameScene m = fs;
+            m.layers[4].adjust = slot_spec(baked[3]); // a different certified table
+            gp::ContentKey r1{}, fk1{};
+            keys_of(m, r1, fk1);
+            const uint64_t h1 = gp::scene_adjust_hash(m);
+            chk(!fk0.empty() && r1 != r0 && fk1 != fk0 && h1 != h0 && gp::adjust_reuse_miss(h0, h1) == gp::kReuseMissAdjust &&
+                !gp::adjust_preplan_ok(h0, h1) && gp::adjust_reuse_miss(h1, h1) == 0u && gp::adjust_preplan_ok(h1, h1),
+                "T-A5 LUT edit invalidates scope_h (root key), fh (folder key), rmiss bit 11 and preplan_match");
+            gp::FrameScene leaf{}; leaf.canvas_w = 256; leaf.canvas_h = 256; leaf.doc_id = 0x2A00ULL;
+            leaf.layers = { paper, ras, adj_layer(a, 0u, 256u, 40ULL) };
+            gp::FrameScene leaf2 = leaf; leaf2.layers[2].adjust = slot_spec(baked[4]);
+            gp::ContentKey la{}, lb{}, fa{}, fb{};
+            keys_of(leaf, la, fa); keys_of(leaf2, lb, fb);
+            chk(la != lb, "T-A5 leaf correction LUT edit invalidates the root / frame key (root-skip)");
+        }
+        chk(eng.lut_uploads() > 0u, "LutBank rows uploaded to the GPU atlas before dispatch");
+        chk(gp::g_ref_unknown_op_total.load() == unknown0, "ref_interpret_tile executed every Adjust op (no unknown-op trap)");
+        eng.release_all();
+        chk(eng.ledger().residue() == 0u, "I-TEARDOWN engine release drains the LUT atlas from the VramLedger");
+        dctx->Release();
+        dev->Release();
+    }
+
+    // ---------------- I-TEARDOWN scratch release + I-SEH-LATCH ----------------
+    {
+        sb.release_scratch(*tok);
+        chk(!sb.has_scratch() && g_off_live == 0 && g_spec_refs == 0 && g_acc_live == 0,
+            "I-TEARDOWN release_scratch frees both probe PWOffscreens on the UI thread; spec / TileAcc refs balanced");
+        g_corr = { Corr::Fault, 0, 0 };
+        uint32_t in[256]{}, out[256]{};
+        for (uint32_t i = 0u; i < 256u; ++i) in[i] = 0xFF000000u | (i * 0x010101u);
+        const gp::CspSandbox::Status st = sb.probe_cb20(*tok, reinterpret_cast<uintptr_t>(g_layer_obj), reinterpret_cast<uintptr_t>(&g_layer_ctrl), in, out, 256u, 0u);
+        const bool tripped = gp::CspSandbox::tripped();
+        g_corr = { Corr::Invert, 0, 0 };
+        const gp::CspSandbox::Status st2 = sb.probe_cb20(*tok, reinterpret_cast<uintptr_t>(g_layer_obj), reinterpret_cast<uintptr_t>(&g_layer_ctrl), in, out, 256u, 0u);
+        chk(st == gp::CspSandbox::Status::Faulted && tripped && st2 == gp::CspSandbox::Status::Refused && !sb.can_probe() &&
+            gp::FeaturePolicy::current_default(0xFFFFFFFFu, tripped).effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock,
+            "I-SEH-LATCH fault inside the correction kernel latches the sandbox off -> no further probes, TonalCorrection Stock");
+        sb.release_scratch(*tok); // tripped: handles dropped, never released into CSP
+        chk(!sb.has_scratch(), "I-SEH-LATCH tripped scratch handles are dropped, not released");
+        gp::CspSandbox::debug_reset_trip_for_tests();
+        uint32_t big[256 * 33]{};
+        chk(sb.probe_cb20(*tok, reinterpret_cast<uintptr_t>(g_layer_obj), reinterpret_cast<uintptr_t>(&g_layer_ctrl), big, big, 256u * 33u, 0u) ==
+            gp::CspSandbox::Status::Refused, "probe refuses strips larger than the scratch (n > 256 x 32)");
+        MockCtrl dead{ &g_vt_dummy, 0, 1 };
+        chk(sb.probe_cb20(*tok, reinterpret_cast<uintptr_t>(g_layer_obj), reinterpret_cast<uintptr_t>(&dead), in, out, 256u, 0u) ==
+            gp::CspSandbox::Status::Refused, "probe refuses a layer whose use_count is 0 (stale handle)");
+        sb.release_scratch(*tok);
+        g_off_live = 0;
+    }
+    if (fails == 0) std::printf("  [PASS] PR 2A: G4 contract, LutBaker (1D/Luma/3D/spatial/alpha), LutBank, Adjust GPU==CPU==ref, T-A1..A6, T9, T12, I-SEH-LATCH\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -23797,6 +24585,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr1c_tests", run_e82_pr1c_tests());
     fails += report_suite_fails("run_e82_pr1d_tests", run_e82_pr1d_tests());
     fails += report_suite_fails("run_e82_pr1e_tests", run_e82_pr1e_tests());
+    fails += report_suite_fails("run_e82_pr2a_tests", run_e82_pr2a_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     if (fails != 0) {

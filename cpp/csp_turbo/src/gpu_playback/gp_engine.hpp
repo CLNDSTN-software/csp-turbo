@@ -1035,10 +1035,22 @@ public:
             release_all();
             return false;
         }
+        // I-VRAM-ORDER step 2: the LutBank atlas lives inside the fixed `lut_reserve` (charged VramCat::Lut).
+        if (!create_lut_texture()) {
+            release_all();
+            return false;
+        }
         pool_.bind_device(dev_, ctx_, &ledger_, plan.arena_headroom);
         ready_ = true;
         return true;
     }
+
+    // PR 2A: generation-immutable LUT store (I-LUT-IMMUTABLE). Mutated only on the D3D11 owner / UI thread
+    // between wait_preplan_done() and the next kick_async_preplan() (I-UI-ORDER); dirty rows are uploaded
+    // right before the next TileVmCS dispatch.
+    LutBank&       lut_bank() noexcept { return lut_bank_; }
+    const LutBank& lut_bank() const noexcept { return lut_bank_; }
+    uint64_t       lut_uploads() const noexcept { return lut_uploads_; }
 
     // Session arm (Idle -> Armed): re-plan the budget against a freshly sampled non-E82 private usage
     // and the presenter's live bytes. Never frees or shrinks arenas that already exist; returns false
@@ -1793,6 +1805,10 @@ public:
         if (cs_tile_vm_)  { cs_tile_vm_->Release();  cs_tile_vm_  = nullptr; }
         if (cs_resample_) { cs_resample_->Release(); cs_resample_ = nullptr; }
         frame_cb_.reset();
+        if (lut_srv_) { lut_srv_->Release(); lut_srv_ = nullptr; }
+        lut_tex_.reset();
+        lut_bank_.reset();
+        lut_dirty_scratch_.clear(); lut_dirty_scratch_.shrink_to_fit();
         release_dyn_buf(hdr_buf_, hdr_srv_, hdr_cap_);
         release_dyn_buf(ops_buf_, ops_srv_, ops_cap_);
         release_dyn_buf(rjobs_buf_, rjobs_srv_, rjobs_cap_);
@@ -1836,6 +1852,40 @@ public:
     }
 
 private:
+    bool create_lut_texture() noexcept {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width            = 256u;
+        td.Height           = LutBank::kSlots;
+        td.MipLevels        = 1u;
+        td.ArraySize        = 1u;
+        td.Format           = DXGI_FORMAT_R32_UINT;
+        td.SampleDesc.Count = 1u;
+        td.Usage            = D3D11_USAGE_DEFAULT;
+        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+        if (!lut_tex_.create(dev_, td, nullptr, ledger_, VramCat::Lut)) return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format              = DXGI_FORMAT_R32_UINT;
+        sd.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1u;
+        if (FAILED(dev_->CreateShaderResourceView(lut_tex_.get(), &sd, &lut_srv_)) || !lut_srv_) return false;
+        lut_bank_.reset();
+        return true;
+    }
+
+    // Upload every LutBank row written since the last dispatch (rows of in-flight slots never change).
+    void sync_lut_gpu() noexcept {
+        if (!lut_tex_ || !ctx_) return;
+        lut_bank_.take_dirty(lut_dirty_scratch_);
+        for (uint32_t slot : lut_dirty_scratch_) {
+            const uint32_t* row = lut_bank_.row(slot);
+            if (!row) continue;
+            D3D11_BOX box{ 0u, slot, 0u, 256u, slot + 1u, 1u };
+            ctx_->UpdateSubresource(lut_tex_.get(), 0u, &box, row, 256u * sizeof(uint32_t), 0u);
+            ++lut_uploads_;
+        }
+        lut_dirty_scratch_.clear();
+    }
+
     static void release_dyn_buf(GpuBuf& buf, ID3D11ShaderResourceView*& srv, uint32_t& cap) noexcept {
         if (srv) { srv->Release(); srv = nullptr; }
         buf.reset();
@@ -2162,24 +2212,25 @@ private:
             ctx_->Unmap(frame_cb_.get(), 0u);
         }
 
-        ID3D11ShaderResourceView* srvs[7] = {
+        sync_lut_gpu(); // PR 2A: rows of newly baked LutBank slots (t7)
+        ID3D11ShaderResourceView* srvs[8] = {
             hdr_srv_, ops_srv_,
             pool_.src_srv(0u), pool_.src_srv(1u), pool_.src_srv(2u), pool_.src_srv(3u),
-            pool_.mask_srv()
+            pool_.mask_srv(), lut_srv_
         };
         ID3D11UnorderedAccessView* uavs[2] = { memo_uav, frame_uav_ };
 
         ID3D11Buffer* cb = frame_cb_.get();
         ctx_->CSSetShader(cs_tile_vm_, nullptr, 0u);
         ctx_->CSSetConstantBuffers(0u, 1u, &cb);
-        ctx_->CSSetShaderResources(0u, 7u, srvs);
+        ctx_->CSSetShaderResources(0u, 8u, srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, uavs, nullptr);
         ctx_->Dispatch(16u, 16u, static_cast<UINT>(hdrs_cpu_.size()));
 
         // CRITICAL: Unbind ALL SRVs & UAVs immediately so D3D11FlipPresenter never hits SRV/UAV hazard!
-        ID3D11ShaderResourceView* null_srvs[7]{};
+        ID3D11ShaderResourceView* null_srvs[8]{};
         ID3D11UnorderedAccessView* null_uavs[2]{};
-        ctx_->CSSetShaderResources(0u, 7u, null_srvs);
+        ctx_->CSSetShaderResources(0u, 8u, null_srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
         ctx_->CSSetShader(nullptr, nullptr, 0u);
         return true;
@@ -2201,6 +2252,13 @@ private:
     ID3D11ComputeShader* cs_tile_vm_  = nullptr;
     ID3D11ComputeShader* cs_resample_ = nullptr;
     GpuBuf               frame_cb_{};
+
+    // PR 2A: LutBank atlas (256 x LutBank::kSlots R32_UINT, VramCat::Lut) + its CPU-side slot store.
+    GpuTex                    lut_tex_{};
+    ID3D11ShaderResourceView* lut_srv_     = nullptr;
+    LutBank                   lut_bank_{};
+    std::vector<uint32_t>     lut_dirty_scratch_;
+    uint64_t                  lut_uploads_ = 0ULL;
 
     GpuBuf                    hdr_buf_{};
     ID3D11ShaderResourceView* hdr_srv_   = nullptr;

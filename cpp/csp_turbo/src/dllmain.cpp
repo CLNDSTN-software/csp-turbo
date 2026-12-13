@@ -12538,6 +12538,17 @@ static void write_wave_b_stats_file() noexcept {
                 gs.gp_sandbox_tripped.load(std::memory_order_relaxed),
                 gs.gp_mask_renderer_ok.load(std::memory_order_relaxed),
                 static_cast<unsigned>(g_cfg_ext.gpu_playback_mat_budget_ms));
+            std::fprintf(f, "e82_lut: frames=%llu layers_last=%u bakes=%llu rebakes=%llu rechecks=%llu uncertified=%llu last_reject=%u slots_live=%u uploads=%llu probe_us_last=%llu\n",
+                static_cast<unsigned long long>(gs.gp_lut_frames.load(std::memory_order_relaxed)),
+                gs.gp_lut_layers_last.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_lut_bakes_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_lut_rebakes_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_lut_rechecks_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_lut_uncertified_total.load(std::memory_order_relaxed)),
+                gs.gp_lut_last_reject.load(std::memory_order_relaxed),
+                gs.gp_lut_slots_live.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_lut_uploads.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_lut_probe_us_last.load(std::memory_order_relaxed)));
             std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
