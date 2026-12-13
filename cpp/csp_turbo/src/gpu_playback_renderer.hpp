@@ -966,6 +966,7 @@ public:
                 if (*reinterpret_cast<const void* const*>(lr + 0xD0) != *reinterpret_cast<const void* const*>(lr + 0xD8) &&
                     *reinterpret_cast<const void* const*>(lr + 0xC0) != nullptr) { out_fail_step = 108u; return false; }
                 if (*reinterpret_cast<const void* const*>(lr + 0x60) != *reinterpret_cast<const void* const*>(lr + 0x68) ||
+                    *reinterpret_cast<const void* const*>(lr + 0x78) != *reinterpret_cast<const void* const*>(lr + 0x80) ||
                     *reinterpret_cast<const void* const*>(lr + 0x98) != *reinterpret_cast<const void* const*>(lr + 0xA0)) { out_fail_step = 109u; return false; }
             }
 
