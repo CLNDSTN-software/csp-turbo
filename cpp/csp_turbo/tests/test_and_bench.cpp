@@ -19711,7 +19711,34 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
         sbd.record_set_frame(1680ULL); // 80ms later -> real frame-stepping / scrub burst!
         chk(sbd.is_burst_active(1700ULL),  "E82 rapid consecutive SetFrames (<=220ms) activate scrub burst");
         chk(!sbd.is_burst_active(2100ULL), "E82 scrub burst expires cleanly after 350ms sustain tail");
-        std::printf("  [PASS] E82 PlaybackLease UI-occlusion, HWND/offscreen, and ScrubBurst regression tests\n");
+
+        // Issue #90 regressions: main-view recognition, SkipSecondary anti-freeze guard, and monitor-area sizing.
+        void* off_main = reinterpret_cast<void*>(0xAAAA0000ULL);
+        void* off_nav  = reinterpret_cast<void*>(0xBBBB0000ULL);
+        void* ren_main = reinterpret_cast<void*>(0xCCCC0000ULL);
+        void* ren_nav  = reinterpret_cast<void*>(0xDDDD0000ULL);
+        chk(!is_e82_main_view(1920, 1080, off_main, nullptr), "Issue #90: null win_off never recognized as main view");
+        chk(is_e82_main_view(1920, 1080, off_main, off_main), "Issue #90: matching win_off recognized as main view");
+        chk(!is_e82_main_view(250, 200, off_main, off_main),  "Issue #90: small Navigator widget rejected as main view");
+        chk(!is_e82_main_view(1920, 1080, off_nav, off_main), "Issue #90: floating Sub View offscreen rejected");
+        chk(!should_e82_skip_secondary(true, false, true, 42ULL, 42ULL, nullptr, ren_main, ren_main),
+            "Issue #90: null win_off must NEVER return SkipSecondary (would freeze main canvas)");
+        chk(!should_e82_skip_secondary(true, false, true, 42ULL, 42ULL, off_main, ren_main, ren_main),
+            "Issue #90: latched main renderer during resize offscreen swap must NEVER return SkipSecondary");
+        chk(should_e82_skip_secondary(true, false, true, 42ULL, 42ULL, off_main, ren_nav, ren_main),
+            "Issue #90: genuine Navigator sub-view of active doc skips cleanly");
+        chk(!should_e82_skip_secondary(true, false, true, 99ULL, 42ULL, off_main, ren_nav, ren_main),
+            "Issue #90: sub-view of different doc never skips");
+        // Mixed 4K landscape (3840x2160) + 4K portrait (2160x3840): must pick 3840x2160 (256 MB cap), NOT 3840x3840 (341 MB)!
+        const int32_t mws[2]{ 3840, 2160 };
+        const int32_t mhs[2]{ 2160, 3840 };
+        int32_t bw = 0, bh = 0;
+        pick_largest_monitor_area_px(mws, mhs, 2u, bw, bh);
+        const gp::FrameWindowCaps mcaps = gp::frame_window_caps_for_view(bw, bh);
+        const uint64_t frame_res = gp::tex2d_bytes(static_cast<uint32_t>(mcaps.cap_w), static_cast<uint32_t>(mcaps.cap_h), 0u, 1u, DXGI_FORMAT_B8G8R8A8_UNORM);
+        chk(bw == 3840 && bh == 2160 && frame_res <= (256ULL << 20),
+            "Issue #90: mixed landscape+portrait monitors pick single largest-area monitor (<= 256 MB frame reserve)");
+        std::printf("  [PASS] E82 PlaybackLease UI-occlusion, HWND/offscreen, ScrubBurst & Issue #90 arming tests\n");
     }
 
     ctx->Release();
