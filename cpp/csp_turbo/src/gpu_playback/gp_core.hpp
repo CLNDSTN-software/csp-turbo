@@ -1577,6 +1577,10 @@ struct ScopeEmitter {
 
             TileOp mop = TileOp::make(OpCode::Mask, 0u, static_cast<uint8_t>(slot ? 2u : 0u), 0u, 256u,
                                       static_cast<uint16_t>(org_x0), static_cast<uint16_t>(org_y0), 0u);
+            scope_h.add_u64(md->stable_key);
+            scope_h.add_u32((static_cast<uint32_t>(slot) << 24) |
+                            ((static_cast<uint32_t>(org_y0) & 0xFFu) << 8) |
+                            (static_cast<uint32_t>(org_x0) & 0xFFu));
             bool all_zero = true;
             bool all_255  = true;
             for (int32_t dy = 0; dy < ny; ++dy) {
@@ -1587,6 +1591,7 @@ struct ScopeEmitter {
                     if (qtx < 0 || qty < 0 || qtx >= mtx || qty >= mty) {
                         const uint8_t def_a = md->def_fill;
                         mop.quad[qi] = PageRef::solid_mask(def_a).bits;
+                        scope_h.add_u64(0x4D44454600000000ULL | static_cast<uint64_t>(def_a));
                         if (def_a != 0u)   all_zero = false;
                         if (def_a != 255u) all_255  = false;
                         continue;

@@ -6246,12 +6246,14 @@ static void __fastcall detour_screen_blit(
         }
     } paint_notify{ is_canvas_blit, is_large_canvas_blit, is_tracked_canvas_hwnd, g_live_enabled.load(std::memory_order_relaxed), false, false, blit_t0.QuadPart, blit_area_px, blit_hdc, blit_hwnd, has_blit_rc, blit_rc, td_snap, false };
     struct ScopedGpBlitDone {
+        HWND        hwnd;
+        const void* off;
+        bool        has_rc;
+        RECT        rc;
         ~ScopedGpBlitDone() noexcept {
-            const bool was_settle = tl_gp_expect_settle_blit;
-            tl_gp_expect_settle_blit = false;
-            g_gpu_playback.on_screen_blit_done(was_settle, g_d3d11_presenter);
+            g_gpu_playback.on_screen_blit_done(tl_gp_expect_settle_blit, hwnd, off, has_rc, rc, g_d3d11_presenter);
         }
-    } gp_blit_done;
+    } gp_blit_done{ blit_hwnd, offscreen, has_blit_rc, blit_rc };
     g_inv_coalescer.bump_paint_epoch_for(blit_hwnd);
     const bool live = g_live_enabled.load(std::memory_order_relaxed);
 
@@ -6284,7 +6286,7 @@ static void __fastcall detour_screen_blit(
                 tl_gpu_vp.active = false;
                 tl_gpu_vp.is_playback_lease = false;
                 if (gp_pres) {
-                    paint_notify.skip_gdi_overlays = true;
+                    g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
                     paint_notify.td.path    = 4u;
                     paint_notify.td.copy_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.copy_us, 999999ULL));
                     paint_notify.td.pres_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.present_us, 999999ULL));
@@ -6293,10 +6295,15 @@ static void __fastcall detour_screen_blit(
                         blit_rc.left   >= scope_rc.x0 && blit_rc.top    >= scope_rc.y0 &&
                         blit_rc.right  <= scope_rc.x1 && blit_rc.bottom <= scope_rc.y1;
                     if (wholly_inside_scope) {
+                        paint_notify.skip_gdi_overlays = true;
                         return;
                     }
                     // If this invalidation also includes rulers/timeline outside scope_rc, let GDI update them cleanly behind the visual!
                 }
+            } else if (is_primary_frame_hwnd && offscreen && offscreen == tl_gpu_vp.window_off) {
+                // Issue #111 P1-2: clear unconsumed PlaybackLease flag on matching primary blit even if gate refused.
+                tl_gpu_vp.active = false;
+                tl_gpu_vp.is_playback_lease = false;
             }
         }
     }
@@ -6311,6 +6318,7 @@ static void __fastcall detour_screen_blit(
         } else if (cur_owner == D3D11FlipPresenter::AttachOwner::PlaybackLease &&
             (!live || !g_cfg_ext.exp_gpu_playback)) {
             g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+            g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
         }
     }
     if (live && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt &&
@@ -11602,12 +11610,23 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             }
         }
         g_cur_dispatch_msg.store(mm, std::memory_order_relaxed);
-        if (mm != WM_PAINT && tl_rf.active) {
-            tl_rf.active = false;
+        if (mm != WM_PAINT) {
+            // Issue #111 P1-2: always clear per-paint TLS latches outside WM_PAINT (even after
+            // synchronous UpdateWindow/RedrawWindow where tl_rf.active was false).
             tl_gpu_vp.active = false;
-            tl_in_gpu_vp_cpu_frame = false;
-            g_wmpaint_sampler.set_in_wmpaint(false);
-            g_fast_canvas_pool.set_in_frame(false);
+            tl_gpu_vp.is_playback_lease = false;
+            tl_gp_expect_settle_blit = false;
+            if (g_gpu_playback.has_pending_settle_detach()) {
+                if (g_gpu_playback.flush_pending_settle_detach(g_d3d11_presenter)) {
+                    g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
+                }
+            }
+            if (tl_rf.active) {
+                tl_rf.active = false;
+                tl_in_gpu_vp_cpu_frame = false;
+                g_wmpaint_sampler.set_in_wmpaint(false);
+                g_fast_canvas_pool.set_in_frame(false);
+            }
         }
         if (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed) &&
             (mm == WM_MOUSEMOVE || mm == 0x7FF0u || mm == 0x8002u)) {
@@ -11713,10 +11732,11 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
                 ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || g_smooth_viewport.is_animating()) ||
                 timeline_3d_state().is_brush_down_active();
-            g_gpu_playback.on_interactive_idle_tick(
-                now_i, held_now, g_d3d11_presenter,
-                reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed))
-            );
+            if (g_gpu_playback.on_interactive_idle_tick(
+                    now_i, held_now, g_d3d11_presenter,
+                    reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)))) {
+                g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
+            }
         }
         // Lightweight UI-thread idle VRAM reclaim check (throttled to once every 5s -> ~2ns fast-path!)
         {
@@ -12603,14 +12623,18 @@ static void write_wave_b_stats_file() noexcept {
                 gs.gp_lut_slots_live.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_lut_uploads.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_lut_probe_us_last.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu\n",
+            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu)\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
                 gs.gp_lod_capped.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_blank_white_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_hidpi_frames.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(gs.gp_large_canvas_frames.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(gs.gp_large_canvas_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_detaches_clean.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_detaches_timeout.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_detaches_fallback.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_partial_skips.load(std::memory_order_relaxed)));
         }
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);

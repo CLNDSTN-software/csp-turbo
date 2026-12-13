@@ -166,6 +166,39 @@ inline bool can_present_e82_playback_lease(
     return true;
 }
 
+// 2b. Settle coverage guards (Issue #111): never advance SettlePaint -> SettleBlit or detach
+//     DirectComposition PlaybackLease on a partial dirty_cli_rect or non-canvas/partial ScreenBlit.
+inline bool is_e82_full_settle_paint(
+    const int32_t        eff_cli_rc[4],
+    const D3D11FlipRect& scope_rc
+) noexcept {
+    if (!eff_cli_rc || scope_rc.empty()) return false;
+    if (eff_cli_rc[2] <= eff_cli_rc[0] || eff_cli_rc[3] <= eff_cli_rc[1]) return false;
+    return (eff_cli_rc[0] <= scope_rc.x0 + 2) &&
+           (eff_cli_rc[1] <= scope_rc.y0 + 2) &&
+           (eff_cli_rc[2] >= scope_rc.x1 - 2) &&
+           (eff_cli_rc[3] >= scope_rc.y1 - 2);
+}
+
+inline bool is_e82_covering_settle_blit(
+    HWND                 blit_hwnd,
+    HWND                 active_hwnd,
+    const void*          offscreen,
+    const void*          expected_off,
+    bool                 has_blit_rc,
+    const RECT&          blit_rc,
+    const D3D11FlipRect& scope_rc
+) noexcept {
+    if (!blit_hwnd || !active_hwnd || blit_hwnd != active_hwnd) return false;
+    if (expected_off && offscreen && offscreen != expected_off) return false;
+    if (scope_rc.empty()) return true;
+    if (!has_blit_rc) return false;
+    return (blit_rc.left   <= scope_rc.x0 + 2) &&
+           (blit_rc.top    <= scope_rc.y0 + 2) &&
+           (blit_rc.right  >= scope_rc.x1 - 2) &&
+           (blit_rc.bottom >= scope_rc.y1 - 2);
+}
+
 // 3. Distinguishes real timeline scrubbing / rapid frame-stepping (>= 2 SetFrame changes
 //    within kStepWindowMs) from isolated single SetFrame events (pasting a Light Table layer,
 //    inserting/deleting a cel, undo/redo, or clicking a single frame) so stray edits never
@@ -219,8 +252,10 @@ inline constexpr bool is_e82_empty_eager_color_offscreen(
     bool is_mask, bool lazy, int32_t w, int32_t h, int32_t tx, int32_t ty,
     int32_t tw, int32_t th, const void* te_beg, uint8_t def_fill
 ) noexcept {
+    (void)te_beg;
     if (is_mask || lazy || tw != 256 || th != 256 || def_fill != 0u) return false;
-    return (w == 0 || h == 0 || tx == 0 || ty == 0 || te_beg == nullptr);
+    // Issue #111 P2: only skip genuinely 0-sized grids; non-zero grid with null te_beg falls back to Stock.
+    return (w == 0 || h == 0 || tx == 0 || ty == 0);
 }
 
 inline constexpr bool should_e82_child_tile_be_clean(bool clean, uintptr_t tb, bool tile_occupied) noexcept {
@@ -335,6 +370,10 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint32_t> last_play_reject_depth{0};
     std::atomic<uint32_t> last_play_reject_fmt{0};
     std::atomic<uint32_t> last_play_reject_cz{0};
+    std::atomic<uint64_t> settle_detaches_clean{0};
+    std::atomic<uint64_t> settle_detaches_timeout{0};
+    std::atomic<uint64_t> settle_detaches_fallback{0};
+    std::atomic<uint64_t> settle_partial_skips{0};
     static constexpr uint32_t kMaxSessionFrames = 512u;
     std::atomic<uint32_t> session_frame_count{0};
     uint32_t session_total_us[kMaxSessionFrames]{};
@@ -1424,6 +1463,7 @@ public:
         bool     blank_white  = false;   // +0x1330 blank-white view (BlankWhiteView)
         double   dpi_scale    = 1.0;     // dst_dc GetDpiScale() (HiDpiView)
         uint32_t view_inelig  = 0u;      // IneligibleBit when the view itself forces Stock
+        int32_t  eff_cli_rc[4]{ 0, 0, 0, 0 }; // Issue #111: effective painted client rect = intersect(wrc, dirty, dc_clip) + dc_org
         GpuViewportFrameParams vp{};
     };
 
@@ -1552,6 +1592,16 @@ public:
             }
             const bool hidpi = std::fabs(dpi - 1.0) > 1e-4;
             out.dpi_scale = hidpi ? dpi : 1.0;
+            {
+                const int32_t ix0 = std::max(wrc[0], std::max(dirty_cli_rect[0], dc_clip[0]));
+                const int32_t iy0 = std::max(wrc[1], std::max(dirty_cli_rect[1], dc_clip[1]));
+                const int32_t ix1 = std::min(wrc[2], std::min(dirty_cli_rect[2], dc_clip[2]));
+                const int32_t iy1 = std::min(wrc[3], std::min(dirty_cli_rect[3], dc_clip[3]));
+                out.eff_cli_rc[0] = ix0 + dc_org[0];
+                out.eff_cli_rc[1] = iy0 + dc_org[1];
+                out.eff_cli_rc[2] = ix1 + dc_org[0];
+                out.eff_cli_rc[3] = iy1 + dc_org[1];
+            }
             if (is_e82_canvas_occluded_by_ui(wrc, dirty_cli_rect, dc_clip)) {
                 out_fail_step = 117u;
                 return false;
@@ -3149,27 +3199,117 @@ public:
         return session_.phase == gp::SessionPhase::Armed || session_.phase == gp::SessionPhase::Playing;
     }
 
-    bool has_interactive_lease() const noexcept {
-        const uint32_t m = interactive_mode_.load(std::memory_order_relaxed);
-        return m >= static_cast<uint32_t>(InteractiveMode::Scrub) &&
-               stats.last_phase.load(std::memory_order_relaxed) == static_cast<uint32_t>(gp::SessionPhase::Playing);
+    bool has_pending_settle_detach() const noexcept {
+        return pending_settle_detach_.load(std::memory_order_acquire);
     }
 
-    void on_interactive_idle_tick(
+    bool has_interactive_lease() const noexcept {
+        if (pending_settle_detach_.load(std::memory_order_acquire)) return true;
+        const uint32_t ph = stats.last_phase.load(std::memory_order_relaxed);
+        if (ph == static_cast<uint32_t>(gp::SessionPhase::SettlePaint) ||
+            ph == static_cast<uint32_t>(gp::SessionPhase::SettleBlit)) {
+            return true;
+        }
+        const uint32_t m = interactive_mode_.load(std::memory_order_relaxed);
+        return m >= static_cast<uint32_t>(InteractiveMode::Scrub) &&
+               ph == static_cast<uint32_t>(gp::SessionPhase::Playing);
+    }
+
+    // UI thread ONLY, strictly outside WM_PAINT (after EndPaint): flushes GDI + DWM before
+    // detaching PlaybackLease so DWM never composes a frame with the overlay gone over stale GDI pixels.
+    // Returns true if PlaybackLease was detached (caller should bump g_blit_screen_epoch).
+    bool flush_pending_settle_detach(D3D11FlipPresenter& presenter) noexcept {
+        if (!pending_settle_detach_.load(std::memory_order_acquire)) return false;
+        if (!pending_settle_detach_.exchange(false, std::memory_order_acq_rel)) return false;
+        const bool from_fb = pending_settle_from_fallback_;
+        const bool repaint = pending_settle_repaint_;
+        pending_settle_from_fallback_ = false;
+        pending_settle_repaint_       = false;
+        expected_settle_off_          = nullptr;
+
+        gp::SessionEffects eff{};
+        session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
+        stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+        session_fallback_doc_ = 0ULL;
+        clear_lazy_session_state(); // I-TEARDOWN (UI thread)
+
+        if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+            return false;
+        }
+        ::GdiFlush();
+        if (eff.flush_dwm) {
+            dwm_flush_safe();
+        }
+        presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint);
+        if (from_fb) stats.settle_detaches_fallback.fetch_add(1, std::memory_order_relaxed);
+        else         stats.settle_detaches_clean.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // Returns true if PlaybackLease was detached (caller should bump g_blit_screen_epoch).
+    bool on_interactive_idle_tick(
         uint64_t            now_ms,
         bool                any_interactive_held,
         D3D11FlipPresenter& presenter,
         HWND                main_hwnd
     ) noexcept {
+        if (flush_pending_settle_detach(presenter)) return true;
+
+        if (session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit) {
+            if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+                gp::SessionEffects eff{};
+                session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
+                stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+                session_fallback_doc_         = 0ULL;
+                expected_settle_off_          = nullptr;
+                pending_settle_from_fallback_ = false;
+                clear_lazy_session_state();
+                return false;
+            }
+            if (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_ && (now_ms - stop_stamp_ms_) > 250ULL) {
+                gp::SessionEffects eff{};
+                session_ = gp::reduce_session(session_, gp::SessionEvent::SettleTimeout, eff);
+                stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+                session_fallback_doc_         = 0ULL;
+                interactive_mode_.store(0u, std::memory_order_relaxed);
+                expected_settle_off_          = nullptr;
+                pending_settle_from_fallback_ = false;
+                clear_lazy_session_state();
+
+                // Paint a fresh full-scope stock CPU frame BEHIND the still-mounted DComp overlay,
+                // flush GDI + DWM, then detach cleanly with zero stale-canvas flash!
+                HWND h = presenter.active_hwnd();
+                if (!h || !IsWindow(h)) h = main_hwnd;
+                const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+                bool repainted_behind = false;
+                if (h && IsWindow(h)) {
+                    in_timeout_redraw_ = true;
+                    if (!sc.empty()) {
+                        RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
+                        repainted_behind = (::RedrawWindow(h, &r, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE) != FALSE);
+                    } else {
+                        repainted_behind = (::RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE) != FALSE);
+                    }
+                    in_timeout_redraw_ = false;
+                }
+                ::GdiFlush();
+                dwm_flush_safe();
+                presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, !repainted_behind);
+                stats.settle_detaches_timeout.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        }
+
         const uint32_t m = interactive_mode_.load(std::memory_order_relaxed);
-        if (m < static_cast<uint32_t>(InteractiveMode::Scrub)) return;
+        if (m < static_cast<uint32_t>(InteractiveMode::Scrub)) return false;
         if (session_.phase != gp::SessionPhase::Playing) {
             interactive_mode_.store(0u, std::memory_order_relaxed);
-            return;
+            return false;
         }
         if (any_interactive_held) {
             interactive_last_ms_.store(now_ms, std::memory_order_relaxed);
-            return;
+            return false;
         }
         const uint64_t last_ms = interactive_last_ms_.load(std::memory_order_relaxed);
         const uint64_t grace_ms = (m == static_cast<uint32_t>(InteractiveMode::Scrub))   ? 550ULL :
@@ -3178,6 +3318,7 @@ public:
             interactive_mode_.store(0u, std::memory_order_relaxed);
             on_play_stop(presenter, main_hwnd);
         }
+        return false;
     }
 
     gp::SessionPhase phase() const noexcept { return session_.phase; }
@@ -3467,12 +3608,20 @@ public:
         uint64_t                tile_write_seq = 0ULL
     ) noexcept {
         out_expect_settle_blit = false;
+        if (in_timeout_redraw_) {
+            return PaintVerdict::FallbackStock;
+        }
         if (!self || !canvas_dc || !dirty_cli_rect || !scene_reader_.ready()) {
             return PaintVerdict::FallbackStock;
         }
         // I-UI-TOKEN: CanvasViewRenderer::Paint only runs on CSP's UI thread; latch it once.
         if (ui_tid_ == 0u) ui_tid_ = static_cast<uint32_t>(GetCurrentThreadId());
         const bool want_gpu = (req_mode != InteractiveMode::None);
+        if (want_gpu) {
+            // Re-engaging GPU before a pending settle detach fires: keep DComp visual seamlessly.
+            pending_settle_detach_.store(false, std::memory_order_release);
+            pending_settle_from_fallback_ = false;
+        }
 
         CspSceneReader::ViewSnapshot snap{};
         uint32_t snap_fail = 0u;
@@ -3500,19 +3649,76 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
+        // Issue #111: resolve the mounted DComp scope so settle only accepts a FULL-SCOPE CPU paint.
+        auto resolve_settle_scope = [&]() noexcept -> D3D11FlipRect {
+            D3D11FlipRect sc = presenter.scope_rect();
+            if (sc.empty()) sc = last_scope_rc_;
+            if (sc.empty() && snap.vp.clip_x1 > snap.vp.clip_x0 && snap.vp.clip_y1 > snap.vp.clip_y0) {
+                sc = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
+            }
+            return sc;
+        };
+
         // If a new GPU gesture (Playback/Scrub/PanZoom/LiveBrush) starts during SettlePaint/SettleBlit,
         // immediately re-engage GPU instead of stalling on a multi-second CPU settle!
-        if (!want_gpu && session_.phase == gp::SessionPhase::SettlePaint) {
-            if (snap_ok && snap.is_main_view) {
+        if (!want_gpu && (session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit)) {
+            if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) {
                 gp::SessionEffects eff{};
-                session_ = gp::reduce_session(session_, gp::SessionEvent::SettlePaintDone, eff);
+                session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-                out_expect_settle_blit = (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease);
+                session_fallback_doc_         = 0ULL;
+                pending_settle_detach_.store(false, std::memory_order_release);
+                pending_settle_from_fallback_ = false;
+                expected_settle_off_          = nullptr;
+                return PaintVerdict::FallbackStock;
+            }
+            const D3D11FlipRect sc = resolve_settle_scope();
+            if (snap_ok && snap.is_main_view && is_e82_full_settle_paint(snap.eff_cli_rc, sc)) {
+                if (session_.phase == gp::SessionPhase::SettlePaint) {
+                    gp::SessionEffects eff{};
+                    session_ = gp::reduce_session(session_, gp::SessionEvent::SettlePaintDone, eff);
+                    stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+                }
+                expected_settle_off_   = snap.vp.window_off;
+                out_expect_settle_blit = true;
+            } else if (snap.is_main_view) {
+                // Partial dirty_cli_rect (cursor ring / ruler strip / hover): keep DComp mounted and
+                // ensure the full scope is invalidated so stale pre-gesture pixels are never exposed!
+                stats.settle_partial_skips.fetch_add(1, std::memory_order_relaxed);
+                HWND h = presenter.active_hwnd();
+                if (h && IsWindow(h) && !sc.empty()) {
+                    RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
+                    ::InvalidateRect(h, &r, FALSE);
+                }
             }
             return PaintVerdict::FallbackStock;
         }
 
         if (!want_gpu && session_.phase == gp::SessionPhase::Playing) {
+            const D3D11FlipRect sc = resolve_settle_scope();
+            if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease &&
+                snap_ok && snap.is_main_view && is_e82_full_settle_paint(snap.eff_cli_rc, sc)) {
+                // Direct single-pass settle: THIS paint already covers the full scope, so complete
+                // Playing -> SettlePaint -> SettleBlit on this paint instead of re-invalidating!
+                wait_and_cancel_preplan();
+                invalidate_same_frame_reuse();
+                scene_reader_.clear_surface_cache();
+                clear_doc_te_bloom();
+                session_fallback_doc_ = 0ULL;
+                interactive_mode_.store(0u, std::memory_order_relaxed);
+                clear_lazy_session_state();
+                release_adjust_session_state();
+                last_logged_rej_key_ = 0ULL;
+                rej_log_count_       = 0u;
+                gp::SessionEffects eff{};
+                session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
+                session_ = gp::reduce_session(session_, gp::SessionEvent::SettlePaintDone, eff);
+                stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+                stop_stamp_ms_         = GetTickCount64();
+                expected_settle_off_   = snap.vp.window_off;
+                out_expect_settle_blit = true;
+                return PaintVerdict::FallbackStock;
+            }
             on_play_stop(presenter, presenter.active_hwnd());
             return PaintVerdict::FallbackStock;
         }
@@ -3533,8 +3739,12 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
+        const D3D11FlipRect fb_scope = resolve_settle_scope();
+        const bool this_paint_covers_scope = snap_ok && snap.is_main_view && is_e82_full_settle_paint(snap.eff_cli_rc, fb_scope);
+        const bool is_playback_req = (req_mode == InteractiveMode::Playback);
+
         if (!snap_ok || !snap.root_layer) {
-            fallback_to_stock(doc_id, presenter);
+            fallback_to_stock(doc_id, presenter, is_playback_req, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
             return PaintVerdict::FallbackStock;
         }
 
@@ -3786,7 +3996,7 @@ public:
 
             if (!eligible) {
                 log_rejection_once("paint", scene_scratch_.ineligible, l_vis, l_tot);
-                fallback_to_stock(doc_id, presenter);
+                fallback_to_stock(doc_id, presenter, is_playback_req, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
                 return PaintVerdict::FallbackStock;
             }
             update_doc_te_bloom(doc_id, surf_scratch_);
@@ -3808,7 +4018,7 @@ public:
             // PR 2A (I-UI-ORDER): bake / recheck correction LUTs after the final scene rebuild, before render.
             if (!resolve_adjust_for(scene_scratch_)) {
                 stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
-                fallback_to_stock(doc_id, presenter);
+                fallback_to_stock(doc_id, presenter, is_playback_req, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
                 return PaintVerdict::FallbackStock;
             }
             latest_adjust_h_ = scene_scratch_.adjust_hash;
@@ -3949,22 +4159,32 @@ public:
         return PaintVerdict::BypassCpuPaint;
     }
 
-    void on_screen_blit_done(bool was_settle_blit, D3D11FlipPresenter& presenter) noexcept {
-        if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) return;
-        if (was_settle_blit) {
-            gp::SessionEffects eff{};
-            session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
-            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-            presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, false);
-            clear_lazy_session_state(); // I-TEARDOWN (UI thread)
+    void on_screen_blit_done(
+        bool&               io_expect_settle_blit,
+        HWND                blit_hwnd,
+        const void*         offscreen,
+        bool                has_blit_rc,
+        const RECT&         blit_rc,
+        D3D11FlipPresenter& presenter
+    ) noexcept {
+        if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+            io_expect_settle_blit = false;
+            return;
+        }
+        const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+        if (io_expect_settle_blit) {
+            if (is_e82_covering_settle_blit(blit_hwnd, presenter.active_hwnd(), offscreen, expected_settle_off_, has_blit_rc, blit_rc, sc)) {
+                io_expect_settle_blit = false;
+                // Issue #111 P0: defer detach until AFTER EndPaint + GdiFlush() + DwmFlush()!
+                pending_settle_repaint_ = false;
+                pending_settle_detach_.store(true, std::memory_order_release);
+            }
             return;
         }
         if ((session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit) &&
             stop_stamp_ms_ > 0ULL && (GetTickCount64() - stop_stamp_ms_) > 250ULL) {
-            gp::SessionEffects eff{};
-            session_ = gp::reduce_session(session_, gp::SessionEvent::SettleTimeout, eff);
-            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-            presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+            pending_settle_repaint_ = true;
+            pending_settle_detach_.store(true, std::memory_order_release);
         }
     }
 
@@ -3975,8 +4195,12 @@ public:
         scene_reader_.clear_surface_cache();
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
-        session_fallback_doc_ = 0ULL;
-        light_brush_doc_id_   = 0ULL;
+        session_fallback_doc_         = 0ULL;
+        light_brush_doc_id_           = 0ULL;
+        pending_settle_detach_.store(false, std::memory_order_release);
+        pending_settle_from_fallback_ = false;
+        pending_settle_repaint_       = false;
+        expected_settle_off_          = nullptr;
         interactive_mode_.store(0u, std::memory_order_relaxed);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint_hwnd);
@@ -4536,15 +4760,85 @@ private:
         return true;
     }
 
-    void fallback_to_stock(uint64_t doc_id, D3D11FlipPresenter& presenter) noexcept {
+    static void dwm_flush_safe() noexcept {
+        using DwmFlushFn = HRESULT(WINAPI*)();
+        static std::atomic<DwmFlushFn> s_fn{ nullptr };
+        static std::atomic<bool>       s_inited{ false };
+        if (!s_inited.load(std::memory_order_acquire)) {
+            HMODULE hm = GetModuleHandleW(L"dwmapi.dll");
+            if (!hm) hm = LoadLibraryW(L"dwmapi.dll");
+            DwmFlushFn fn = hm ? reinterpret_cast<DwmFlushFn>(GetProcAddress(hm, "DwmFlush")) : nullptr;
+            s_fn.store(fn, std::memory_order_release);
+            s_inited.store(true, std::memory_order_release);
+        }
+        if (DwmFlushFn fn = s_fn.load(std::memory_order_acquire)) {
+            fn();
+        }
+    }
+
+    void fallback_to_stock(
+        uint64_t            doc_id,
+        D3D11FlipPresenter& presenter,
+        bool                latch_for_doc = true,
+        bool                can_settle_this_paint = false,
+        const void*         settle_off = nullptr,
+        bool*               out_expect_settle = nullptr
+    ) noexcept {
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
         stats.frames_fallback.fetch_add(1, std::memory_order_relaxed);
-        session_fallback_doc_ = doc_id;
+        if (latch_for_doc) session_fallback_doc_ = doc_id;
+        interactive_mode_.store(0u, std::memory_order_relaxed);
+
+        if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+            // Issue #111 P0/P1: keep the overlay UP until CSP paints a fresh covering CPU frame
+            // (and EndPaint + GdiFlush + DwmFlush complete), instead of detaching early over stale pixels!
+            gp::SessionEffects eff{};
+            session_ = gp::reduce_session(session_, gp::SessionEvent::FrameFailed, eff);
+            stop_stamp_ms_                = GetTickCount64();
+            pending_settle_from_fallback_ = true;
+            if (session_.phase == gp::SessionPhase::SettlePaint) {
+                if (can_settle_this_paint && out_expect_settle) {
+                    session_ = gp::reduce_session(session_, gp::SessionEvent::SettlePaintDone, eff);
+                    expected_settle_off_ = settle_off;
+                    *out_expect_settle   = true;
+                } else {
+                    HWND h = presenter.active_hwnd();
+                    const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+                    if (h && IsWindow(h)) {
+                        if (!sc.empty()) {
+                            RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
+                            ::InvalidateRect(h, &r, FALSE);
+                        } else {
+                            ::InvalidateRect(h, nullptr, FALSE);
+                        }
+                    }
+                }
+            } else {
+                // Not in SettlePaint (e.g., Armed): safe to detach cleanly with repaint.
+                pending_settle_from_fallback_ = false;
+                presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+                stats.settle_detaches_fallback.fetch_add(1, std::memory_order_relaxed);
+            }
+            stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            return;
+        }
+
+        // No overlay mounted -> transition directly to Idle so lease_held never wedges!
         gp::SessionEffects eff{};
-        session_ = gp::reduce_session(session_, gp::SessionEvent::FrameFailed, eff);
+        session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-        presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+    }
+
+    void fallback_to_stock(
+        uint64_t            doc_id,
+        D3D11FlipPresenter& presenter,
+        bool                latch_for_doc,
+        bool                can_settle_this_paint,
+        const void*         settle_off,
+        bool&               out_expect_settle
+    ) noexcept {
+        fallback_to_stock(doc_id, presenter, latch_for_doc, can_settle_this_paint, settle_off, &out_expect_settle);
     }
 
     void note_lowering_telemetry(const gp::FrameScene& sc) noexcept {
@@ -4719,6 +5013,11 @@ private:
     std::atomic<uint32_t> interactive_mode_{0u};
     std::atomic<uint64_t> interactive_last_ms_{0ULL};
     D3D11FlipRect         last_scope_rc_{};
+    std::atomic<bool>     pending_settle_detach_{false};
+    bool                  pending_settle_repaint_       = false;
+    bool                  pending_settle_from_fallback_ = false;
+    bool                  in_timeout_redraw_            = false;
+    const void*           expected_settle_off_          = nullptr;
 
     std::atomic<bool>     want_parity_dump_{false};
     std::atomic<bool>     parity_dump_ready_{false};
