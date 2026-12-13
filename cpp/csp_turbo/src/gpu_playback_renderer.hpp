@@ -41,6 +41,10 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> frames_fallback{0};
     std::atomic<uint64_t> navigator_skips{0};
     std::atomic<uint64_t> same_frame_reuses{0};
+    std::atomic<uint64_t> subset_reuses{0};
+    std::atomic<uint64_t> interactive_scrub_frames{0};
+    std::atomic<uint64_t> interactive_pan_frames{0};
+    std::atomic<uint64_t> interactive_brush_frames{0};
     std::atomic<uint64_t> async_preplan_kicks{0};
     std::atomic<uint64_t> async_preplan_hits{0};
     std::atomic<uint64_t> surface_cache_hits{0};
@@ -1692,6 +1696,14 @@ public:
         SkipSecondary  = 2
     };
 
+    enum class InteractiveMode : uint8_t {
+        None      = 0,
+        Playback  = 1,
+        Scrub     = 2,
+        PanZoom   = 3,
+        LiveBrush = 4,
+    };
+
     struct PlayStartGuard {
         int32_t* field_ptr   = nullptr;
         int32_t  saved_value = 0;
@@ -1751,6 +1763,37 @@ public:
 
     bool is_playing_or_armed() const noexcept {
         return session_.phase == gp::SessionPhase::Armed || session_.phase == gp::SessionPhase::Playing;
+    }
+
+    bool has_interactive_lease() const noexcept {
+        const uint32_t m = interactive_mode_.load(std::memory_order_relaxed);
+        return m >= static_cast<uint32_t>(InteractiveMode::Scrub) &&
+               stats.last_phase.load(std::memory_order_relaxed) == static_cast<uint32_t>(gp::SessionPhase::Playing);
+    }
+
+    void on_interactive_idle_tick(
+        uint64_t            now_ms,
+        bool                any_interactive_held,
+        D3D11FlipPresenter& presenter,
+        HWND                main_hwnd
+    ) noexcept {
+        const uint32_t m = interactive_mode_.load(std::memory_order_relaxed);
+        if (m < static_cast<uint32_t>(InteractiveMode::Scrub)) return;
+        if (session_.phase != gp::SessionPhase::Playing) {
+            interactive_mode_.store(0u, std::memory_order_relaxed);
+            return;
+        }
+        if (any_interactive_held) {
+            interactive_last_ms_.store(now_ms, std::memory_order_relaxed);
+            return;
+        }
+        const uint64_t last_ms = interactive_last_ms_.load(std::memory_order_relaxed);
+        const uint64_t grace_ms = (m == static_cast<uint32_t>(InteractiveMode::Scrub))   ? 550ULL :
+                                  (m == static_cast<uint32_t>(InteractiveMode::PanZoom)) ? 350ULL : 300ULL;
+        if (last_ms == 0ULL || (now_ms >= last_ms && (now_ms - last_ms) >= grace_ms)) {
+            interactive_mode_.store(0u, std::memory_order_relaxed);
+            on_play_stop(presenter, main_hwnd);
+        }
     }
 
     gp::SessionPhase phase() const noexcept { return session_.phase; }
@@ -1857,6 +1900,7 @@ public:
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
         session_fallback_doc_ = 0ULL;
+        interactive_mode_.store(0u, std::memory_order_relaxed);
         if (session_.phase == gp::SessionPhase::Idle) return;
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
@@ -1976,7 +2020,7 @@ public:
         void*                   canvas_dc,
         const int32_t*          dirty_cli_rect,
         void*                   win_off,
-        bool                    playback_active,
+        InteractiveMode         req_mode,
         bool                    full_window_flip_on,
         D3D11FlipPresenter&     presenter,
         PoolT&                  pool,
@@ -1990,11 +2034,12 @@ public:
         if (!self || !canvas_dc || !dirty_cli_rect || !scene_reader_.ready()) {
             return PaintVerdict::FallbackStock;
         }
+        const bool want_gpu = (req_mode != InteractiveMode::None);
 
         CspSceneReader::ViewSnapshot snap{};
         uint32_t snap_fail = 0u;
         const bool snap_ok = scene_reader_.capture_view_snapshot_seh(self, canvas_dc, dirty_cli_rect, win_off, snap, snap_fail);
-        if (!snap_ok && snap_fail != 0u && (playback_active || session_.phase != gp::SessionPhase::Idle)) {
+        if (!snap_ok && snap_fail != 0u && (want_gpu || session_.phase != gp::SessionPhase::Idle)) {
             stats.init_fail_step.store(snap_fail, std::memory_order_relaxed);
         }
         struct SnapGuard {
@@ -2014,8 +2059,9 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
-        // Handle SettlePaint right after Stop
-        if (session_.phase == gp::SessionPhase::SettlePaint) {
+        // If a new GPU gesture (Playback/Scrub/PanZoom/LiveBrush) starts during SettlePaint/SettleBlit,
+        // immediately re-engage GPU instead of stalling on a multi-second CPU settle!
+        if (!want_gpu && session_.phase == gp::SessionPhase::SettlePaint) {
             if (snap_ok && snap.is_main_view) {
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettlePaintDone, eff);
@@ -2025,12 +2071,12 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
-        if (!playback_active && session_.phase == gp::SessionPhase::Playing) {
+        if (!want_gpu && session_.phase == gp::SessionPhase::Playing) {
             on_play_stop(presenter, presenter.active_hwnd());
             return PaintVerdict::FallbackStock;
         }
 
-        if (!playback_active && session_.phase != gp::SessionPhase::Armed) {
+        if (!want_gpu && session_.phase != gp::SessionPhase::Armed) {
             return PaintVerdict::FallbackStock;
         }
 
@@ -2052,10 +2098,42 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
-        if (session_.phase == gp::SessionPhase::Idle && playback_active) {
-            LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
-            play_start_qpc_.store(static_cast<uint64_t>(q0.QuadPart), std::memory_order_release);
-            first_frame_recorded_ = false;
+        // Fast skip for lightweight documents during LiveBrush so simple canvases stay 100% native GDI
+        if (req_mode == InteractiveMode::LiveBrush &&
+            session_.phase == gp::SessionPhase::Idle &&
+            light_brush_doc_id_ == doc_id &&
+            light_brush_scene_gen_ == content_gen) {
+            return PaintVerdict::FallbackStock;
+        }
+
+        if ((session_.phase == gp::SessionPhase::Idle ||
+             session_.phase == gp::SessionPhase::SettlePaint ||
+             session_.phase == gp::SessionPhase::SettleBlit) && want_gpu) {
+            // For LiveBrush starting from Idle, pre-check whether the document is heavy enough
+            // (>=16 visible layers or animated keyframe affines) BEFORE arming/attaching DComp!
+            if (req_mode == InteractiveMode::LiveBrush && session_.phase == gp::SessionPhase::Idle) {
+                uint32_t probe_tot = 0u, probe_vis = 0u;
+                const bool probe_elig = scene_reader_.build_scene(
+                    snap.canvas_model, snap.root_layer, snap.layer_ren,
+                    snap.canvas_w, snap.canvas_h, snap.hide_draft,
+                    /*census_all_cels=*/false,
+                    scene_scratch_, surf_scratch_, probe_tot, probe_vis,
+                    tile_write_seq, nullptr
+                );
+                if (!probe_elig) {
+                    return PaintVerdict::FallbackStock;
+                }
+                if (probe_vis < 16u && scene_scratch_.affines.empty()) {
+                    light_brush_doc_id_    = doc_id;
+                    light_brush_scene_gen_ = content_gen;
+                    return PaintVerdict::FallbackStock;
+                }
+            }
+            if (session_.phase == gp::SessionPhase::Idle) {
+                LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
+                play_start_qpc_.store(static_cast<uint64_t>(q0.QuadPart), std::memory_order_release);
+                first_frame_recorded_ = false;
+            }
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartEligible, eff);
             session_.doc_id = doc_id;
@@ -2114,7 +2192,7 @@ public:
             }
         }
 
-        // Phase 2A: Exact Same-Frame Zero-Work Reuse (<10 us on duplicate WM_PAINTs!)
+        // Phase 2A / 3: Exact & Subset Same-Frame Zero-Work Reuse (<10 us on duplicate WM_PAINTs & Pan/Zoom/Rotate!)
         if (session_.phase == gp::SessionPhase::Playing && last_rendered_srv_ != nullptr) {
             uint32_t rmiss = 0u;
             if (content_gen == 0ULL || content_gen != last_rendered_content_gen_) rmiss |= (1u << 0);
@@ -2122,15 +2200,24 @@ public:
             if (doc_id != last_rendered_doc_id_)                                  rmiss |= (1u << 2);
             if (snap.canvas_w != last_rendered_cw_ || snap.canvas_h != last_rendered_ch_) rmiss |= (1u << 3);
             if (snap.hide_draft != last_rendered_hide_draft_)                     rmiss |= (1u << 4);
-            if (win != last_rendered_win_)                                        rmiss |= (1u << 5);
+            if (!last_rendered_win_.contains(win))                                rmiss |= (1u << 5);
             if (!last_rendered_exact_)                                            rmiss |= (1u << 6);
             if (!engine_.is_ready() || engine_.device_gen() != last_rendered_dev_gen_) rmiss |= (1u << 7);
             if (pre_job_.prepared)                                                rmiss |= (1u << 8);
             if (want_parity_dump_.load(std::memory_order_relaxed))                rmiss |= (1u << 9);
             if (rmiss == 0u) {
                 stats.same_frame_reuses.fetch_add(1, std::memory_order_relaxed);
+                if (win != last_rendered_win_) {
+                    stats.subset_reuses.fetch_add(1, std::memory_order_relaxed);
+                }
                 stats.frames_rendered.fetch_add(1, std::memory_order_relaxed);
-                last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
+                if (req_mode == InteractiveMode::Scrub)          stats.interactive_scrub_frames.fetch_add(1, std::memory_order_relaxed);
+                else if (req_mode == InteractiveMode::PanZoom)   stats.interactive_pan_frames.fetch_add(1, std::memory_order_relaxed);
+                else if (req_mode == InteractiveMode::LiveBrush) stats.interactive_brush_frames.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t now_ms = GetTickCount64();
+                last_active_ms_.store(now_ms, std::memory_order_relaxed);
+                interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
+                if (req_mode >= InteractiveMode::Scrub) interactive_last_ms_.store(now_ms, std::memory_order_relaxed);
                 out_vp_params                     = snap.vp;
                 out_vp_params.mip_scale           = 1.0;
                 out_vp_params.lvl0_w              = last_rendered_w_ > 0 ? last_rendered_w_ : lod_w;
@@ -2290,6 +2377,9 @@ public:
 
         const auto pstats = engine_.pool_stats();
         stats.frames_rendered.fetch_add(1, std::memory_order_relaxed);
+        if (req_mode == InteractiveMode::Scrub)          stats.interactive_scrub_frames.fetch_add(1, std::memory_order_relaxed);
+        else if (req_mode == InteractiveMode::PanZoom)   stats.interactive_pan_frames.fetch_add(1, std::memory_order_relaxed);
+        else if (req_mode == InteractiveMode::LiveBrush) stats.interactive_brush_frames.fetch_add(1, std::memory_order_relaxed);
         stats.tiles_dispatched.fetch_add(fres.stats.tiles_dispatched, std::memory_order_relaxed);
         stats.tiles_skipped.fetch_add(fres.stats.tiles_skipped, std::memory_order_relaxed);
         stats.tiles_uploaded.fetch_add(fres.stats.tiles_uploaded, std::memory_order_relaxed);
@@ -2316,7 +2406,12 @@ public:
         stats.vram_bytes.store(pstats.vram_bytes_allocated, std::memory_order_relaxed);
         stats.last_lod.store(static_cast<uint32_t>(lod_k), std::memory_order_relaxed);
         stats.last_frame_ops.store(fres.stats.total_ops, std::memory_order_relaxed);
-        last_active_ms_.store(GetTickCount64(), std::memory_order_relaxed);
+        const uint64_t now_act_ms = GetTickCount64();
+        last_active_ms_.store(now_act_ms, std::memory_order_relaxed);
+        interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
+        if (req_mode >= InteractiveMode::Scrub) {
+            interactive_last_ms_.store(now_act_ms, std::memory_order_relaxed);
+        }
 
         out_vp_params                     = snap.vp;
         out_vp_params.mip_scale           = 1.0;
@@ -2372,6 +2467,8 @@ public:
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::DisableOrStockMode, eff);
         session_fallback_doc_ = 0ULL;
+        light_brush_doc_id_   = 0ULL;
+        interactive_mode_.store(0u, std::memory_order_relaxed);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint_hwnd);
         engine_.release_all();
@@ -2722,6 +2819,10 @@ private:
     bool                  first_frame_recorded_ = false;
     uint64_t              stop_stamp_ms_        = 0ULL;
     uint64_t              session_fallback_doc_ = 0ULL;
+    uint64_t              light_brush_doc_id_   = 0ULL;
+    uint64_t              light_brush_scene_gen_= 0ULL;
+    std::atomic<uint32_t> interactive_mode_{0u};
+    std::atomic<uint64_t> interactive_last_ms_{0ULL};
     D3D11FlipRect         last_scope_rc_{};
 
     std::atomic<bool>     want_parity_dump_{false};

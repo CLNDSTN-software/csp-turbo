@@ -425,6 +425,15 @@ struct ViewWindow {
                t0.x == o.t0.x && t0.y == o.t0.y && t1.x == o.t1.x && t1.y == o.t1.y;
     }
     bool    operator!=(const ViewWindow& o) const noexcept { return !(*this == o); }
+    bool    contains(const ViewWindow& inner) const noexcept {
+        if (lod.k != inner.lod.k || canvas_w_lod != inner.canvas_w_lod || canvas_h_lod != inner.canvas_h_lod) {
+            return false;
+        }
+        if (inner.empty()) return true;
+        return !empty() &&
+               t0.x <= inner.t0.x && t0.y <= inner.t0.y &&
+               t1.x >= inner.t1.x && t1.y >= inner.t1.y;
+    }
 };
 
 // ============================================================================
