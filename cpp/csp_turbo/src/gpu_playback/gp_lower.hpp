@@ -149,8 +149,9 @@ struct ColorizeSpec {
     uint8_t  ink_flags   = 0x0Fu; // [0] +0x70 draw_black, [1] +0x74 draw_white, [2] +0x78, [3] +0x88 (Init defaults 1)
     uint8_t  alpha_thresh = 128u; // +0x80 alpha_threshold
     uint8_t  src_gray    = 0u;   // 1 = gray source plane (rbpp == 1) -> gray eval
-    uint8_t  alpha_thr_en = 0u;  // +0x84 (always 0 when lowered: alpha-threshold layers stay Stock)
-    uint8_t  rsv[2]{};
+    uint8_t  alpha_thr_en = 0u;  // +0x84 (lowered only for alpha-only sources, src_alpha == 1)
+    uint8_t  src_alpha   = 0u;   // PR 1E: 1 = alpha-only source plane (Mono rbpp == 0) -> 0x143491D50: RGB = sub_color
+    uint8_t  rsv[1]{};
     uint32_t main_bgra   = 0xFFFFFFFFu; // +0x60..+0x68 (lum == 255), B | G<<8 | R<<16 (A ignored)
     uint32_t sub_bgra    = 0xFF000000u; // +0x54..+0x5C (lum == 0)
 
@@ -158,7 +159,8 @@ struct ColorizeSpec {
 
     // VM encoding (OpCode::Colorize, see gp_colorize_pixel): blend byte / flags byte.
     constexpr uint8_t mode_bits() const noexcept {
-        return static_cast<uint8_t>((tone_mode & 3u) | ((src_gray & 1u) << 2) | ((alpha_thr_en & 1u) << 3));
+        return static_cast<uint8_t>((tone_mode & 3u) | ((src_gray & 1u) << 2) | ((alpha_thr_en & 1u) << 3) |
+                                    ((src_alpha & 1u) << 4));
     }
     constexpr uint8_t ink_bits() const noexcept {
         return static_cast<uint8_t>((ink_flags & 0x0Fu) | ((use_main & 1u) << 4) | ((use_sub & 1u) << 5));
@@ -186,6 +188,7 @@ struct ColorizeSpec {
         return a.mode == b.mode && a.use_main == b.use_main && a.use_sub == b.use_sub && a.alpha_only == b.alpha_only &&
                a.mono_thresh == b.mono_thresh && a.tone_mode == b.tone_mode && a.ink_flags == b.ink_flags &&
                a.alpha_thresh == b.alpha_thresh && a.src_gray == b.src_gray && a.alpha_thr_en == b.alpha_thr_en &&
+               a.src_alpha == b.src_alpha &&
                (a.main_bgra & 0x00FFFFFFu) == (b.main_bgra & 0x00FFFFFFu) && (a.sub_bgra & 0x00FFFFFFu) == (b.sub_bgra & 0x00FFFFFFu);
     }
 };
@@ -236,7 +239,7 @@ constexpr uint32_t bgra_of(uint8_t r, uint8_t g, uint8_t b) noexcept {
 //   SetToneParams 0x14349A7B0: thresholds = max(1, raw >> 24); modes 1/2 force use_layer_color with
 //     black/white defaults when no layer color was set. PWBlockRender::Init 0x14348DAA0 resets every field.
 // Anything whose CSP behavior was not fully pinned down returns Stock (never a silent approximation):
-// folders/passthrough (caller), non-Normal blends, alpha-only (Mono rbpp 0) sources, alpha threshold,
+// folders/passthrough (caller), non-Normal blends, masked / Mono-tone alpha-only sources, RGB/Gray alpha threshold,
 // LOD-dependent tone (no [+0x168]&0x400), 0x12C effects, mask thresholds, and the Mono opacity override.
 constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpec& out) noexcept {
     out = ColorizeSpec{};
@@ -252,6 +255,36 @@ constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpe
     // --- Tone reader (0x1425A7180) ---
     const bool    spec   = in.tone_on && in.has_5dc;
     const int32_t mode   = in.tone[0];
+
+    // --- PR 1E: 8-bit alpha-only source plane (Mono, abpp 1 / rbpp 0 / [off+0xD0] == 0) ---
+    // PWBlockRender::Render 0x143498C90 -> Normal 1:1 dispatcher 0x143490BD0: src_fmt without 0x20/0x10, no
+    // mask, [+0x38] == 0 (8-bit) -> 0x143491D50 when tone_mode != 2 (0x1434923D0 when == 2). 0x143491D50
+    // ignores +0x50 / +0x60 and the tone inks: RGB = sub_color (+0x54..+0x5C), eff = (raw * opacity) >> 8,
+    // then if +0x84: eff = (+0x80 <= eff) ? 255 : 0, then Normal (== ref_alpha_only_to_rgb). The plain path
+    // (no Colorize op) would composite the packed 0x00FFFFFF RGB (white ink, Issue #93), so an alpha-only
+    // source ALWAYS lowers to Colorize (src_alpha) or falls back to Stock, never Plain.
+    // Tone reader: the full 0x5DC spec (mode included) is applied whenever +0x1C alpha_threshold_en != 0
+    // (no [+0x160] / LOD / 0x12C condition), else only on the mode-1/2 base path. SetToneParams 0x14349A7B0:
+    // mode 1 sets sub = black only when no layer color was set (== Init 0x14348DAA0 default); alpha threshold
+    // +0x80 = max(1, raw >> 24) for mode != 2 too. Mode 2 picks another kernel and may force opacity 0x100.
+    if (in.rbpp == 0u) {
+        if (in.blend_mode != 0u) return ColorizeVerdict::Stock;            // only the Normal kernel verified
+        if (in.has_mask || in.mask_thr_src) return ColorizeVerdict::Stock; // masked kernels 0x143491540 / 0x1434919A0
+        if (spec && (mode < 0 || mode > 2)) return ColorizeVerdict::Stock;
+        if (spec && mode == 2) return ColorizeVerdict::Stock;              // Mono tone: 0x1434923D0 not modelled
+        out.mode      = 1u;
+        out.src_alpha = 1u;
+        out.use_sub   = use_sub ? 1u : 0u;
+        out.sub_bgra  = detail::bgra_of(sub[0], sub[1], sub[2]);
+        if (spec && in.tone[7] != 0) {
+            const uint32_t at = static_cast<uint32_t>(in.tone[5]) >> 24;
+            out.alpha_thr_en = 1u;
+            out.alpha_thresh = static_cast<uint8_t>(at < 1u ? 1u : at);
+        }
+        out.alpha_only = out.alters_alpha() ? 1u : 0u;
+        return ColorizeVerdict::Lowered;
+    }
+
     const uint32_t ink_black = static_cast<uint32_t>(in.tone[1]), ink_white = static_cast<uint32_t>(in.tone[2]);
     const uint32_t f78 = static_cast<uint32_t>(in.tone[3]), f88 = static_cast<uint32_t>(in.tone[6]);
     if (spec && (mode < 0 || mode > 2)) return ColorizeVerdict::Stock;
@@ -271,7 +304,7 @@ constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpe
 
     // --- Everything below uses CSP's layer-color kernels ---
     if (in.blend_mode != 0u) return ColorizeVerdict::Stock;              // only Normal kernels verified
-    if (in.rbpp != 4u && in.rbpp != 1u) return ColorizeVerdict::Stock;   // alpha-only source plane
+    if (in.rbpp != 4u && in.rbpp != 1u) return ColorizeVerdict::Stock;   // unknown source plane
     if (in.has_mask && in.mask_thr_src) return ColorizeVerdict::Stock;   // mask threshold re-binarizes
     if (tone_active && (ink_black > 1u || ink_white > 1u || f78 > 1u || f88 > 1u)) return ColorizeVerdict::Stock;
     out.mode      = 1u;
@@ -346,6 +379,7 @@ struct LayerFacts {
     ColorizeVerdict colorize_verdict = ColorizeVerdict::Plain;
     bool     colorize_tone     = false; // PropID 0x5DE tone gate set (ExprGrayMono, kill bit 12)
     bool     colorize_tint     = false; // Layer Color / white-ink sub color in use (LayerColorTint, kill bit 13)
+    bool     colorize_mono     = false; // PR 1E: alpha-only (Mono rbpp 0) source plane (ExprGrayMono, kill bit 12)
 
     ColorizeSpec colorize{};
 };
@@ -599,11 +633,15 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             if (f.has_layer_fx_5de && !f.colorize_tone && pol.effective(FeatureId::ExprGrayMono) != Rung::Stock) {
                 return plan_reject(FeatureId::LeafLayerFx, kIneligLayerFx5DE, pol); // deferred but never resolved
             }
-            if (f.colorize_tone || f.colorize_tint || f.colorize_verdict != ColorizeVerdict::Plain) {
-                const FeatureId cf = f.colorize_tone ? FeatureId::ExprGrayMono : FeatureId::LayerColorTint;
-                if (f.colorize_verdict == ColorizeVerdict::Stock) return plan_reject(cf, kIneligLayerFx5DE, pol);
-                if (f.colorize_tone && pol.effective(FeatureId::ExprGrayMono) == Rung::Stock) {
-                    return plan_reject(FeatureId::ExprGrayMono, kIneligLayerFx5DE, pol);
+            if (f.colorize_tone || f.colorize_tint || f.colorize_mono || f.colorize_verdict != ColorizeVerdict::Plain) {
+                const bool gm = f.colorize_tone || f.colorize_mono;
+                const FeatureId cf = gm ? FeatureId::ExprGrayMono : FeatureId::LayerColorTint;
+                // PR 1E: an alpha-only source keeps the legacy kIneligNonRgb8 bit (what Issue #93 reported).
+                const uint32_t cbit = (f.colorize_mono && !f.colorize_tone) ? kIneligNonRgb8 : kIneligLayerFx5DE;
+                if (f.colorize_verdict == ColorizeVerdict::Stock) return plan_reject(cf, cbit, pol);
+                if (f.colorize_mono && f.colorize_verdict == ColorizeVerdict::Plain) return plan_reject(cf, cbit, pol); // never white ink
+                if (gm && pol.effective(FeatureId::ExprGrayMono) == Rung::Stock) {
+                    return plan_reject(FeatureId::ExprGrayMono, cbit, pol);
                 }
                 if (f.colorize_tint && pol.effective(FeatureId::LayerColorTint) == Rung::Stock) {
                     return plan_reject(FeatureId::LayerColorTint, kIneligLayerFx5DE, pol);
