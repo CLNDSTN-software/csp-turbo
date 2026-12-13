@@ -1580,6 +1580,8 @@ private:
         kWDdSmartQuickUnfillMode,
         // v1.0.2 (Tools / Smart Fill): Gap Fill Suggestions toggle (appended strictly at end — zero ABI impact)
         kWChkSmartFillGapSuggestions,
+        // v1.0.3 Experimental (Performance / Animation playback): Full GPU Playback Renderer (appended strictly at end — zero ABI impact)
+        kWChkExpGpuPlayback,
     };
 
     enum EditId : int {
@@ -2501,10 +2503,14 @@ private:
 
             // 3. Animation playback
             {
-                const int on = (get_checkbox_value(kWChkPlayTimer) ? 1 : 0) +
+                const int on = (get_checkbox_value(kWChkExpGpuPlayback) ? 1 : 0) +
+                               (get_checkbox_value(kWChkPlayTimer) ? 1 : 0) +
                                (get_checkbox_value(kWChkPlayVsync) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpTimelineUiSuite) ? 1 : 0);
-                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, 3, g0)) {
+                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, 4, g0)) {
+                    add_chk(kWChkExpGpuPlayback, L"GPU playback renderer", ix, y, iw, true /* experimental */); y += 20;
+                    add_help(L"Composites animation frames on your GPU for instant playback without CPU pre-rendering. Turn off if a layer blends wrong or GPU memory is tight.", ix, y, iw, 22, 6);
+
                     add_chk_num(kWChkPlayTimer, L"Precise playback timer", kEdtPlayTimerMs, 46, L"ms", 22);
                     add_help(L"Steadier frame pacing. 1 ms works best.", ix, y, iw, 22, 6);
 
@@ -2716,6 +2722,7 @@ private:
             case kWChkExpGuideLayerCache:          return live_ext().exp_guide_layer_cache;
             case kWChkExpBicubicAvx2:              return live_ext().exp_bicubic_resample_avx2;
             case kWChkExpGpuBicubic:               return live_ext().exp_gpu_bicubic_resample;
+            case kWChkExpGpuPlayback:              return live_ext().exp_gpu_playback;
             case kWChkExpViewportSuite: {
                 const auto& e = live_ext();
                 return e.exp_viewport_bilinear_scanline || e.exp_viewport_120fps_pacer ||
@@ -2877,6 +2884,7 @@ private:
             case kWChkExpGuideLayerCache:          if (auto* e = live_ext_mut()) e->exp_guide_layer_cache = !e->exp_guide_layer_cache; break;
             case kWChkExpBicubicAvx2:              if (auto* e = live_ext_mut()) e->exp_bicubic_resample_avx2 = !e->exp_bicubic_resample_avx2; break;
             case kWChkExpGpuBicubic:               if (auto* e = live_ext_mut()) e->exp_gpu_bicubic_resample = !e->exp_gpu_bicubic_resample; break;
+            case kWChkExpGpuPlayback:              if (auto* e = live_ext_mut()) e->exp_gpu_playback = !e->exp_gpu_playback; break;
             case kWChkExpViewportSuite: {
                 if (auto* e = live_ext_mut()) {
                     const bool nv = !get_checkbox_value(kWChkExpViewportSuite);

@@ -296,6 +296,10 @@ struct TurboConfigExt {
     uint32_t smart_fill_unfill_mode         = 0u;  // 0=Transparent (default), 1=Secondary color
     // v1.0.2 (Tools / Smart Fill): Interactive gap-fill suggestion buttons/pins (1=ON default, 0=OFF)
     uint32_t smart_fill_gap_suggestions     = 1u;
+    // v1.0.3 Experimental (Performance / Animation playback): Full GPU Playback Renderer (Engine 82)
+    bool     exp_gpu_playback               = true;
+    int32_t  gpu_playback_vram_mb           = 0;    // 0 = auto (clamp(dedicated/2, 1024..2048)), else 256..8192
+    uint32_t gpu_playback_first_frame_ms    = 80u;  // 40..1000 ms cold Frame-0 upload deadline
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1025,6 +1029,14 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"smart_fill_unfill_mode", 0, ini_path), 0, 1));
     ext.smart_fill_gap_suggestions     =
         (GetPrivateProfileIntW(L"csp_turbo", L"smart_fill_gap_suggestions", 1, ini_path) != 0) ? 1u : 0u;
+    ext.exp_gpu_playback               =
+        GetPrivateProfileIntW(L"csp_turbo", L"exp_gpu_playback", 1, ini_path) != 0;
+    {
+        const int vram = static_cast<int>(GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_vram_mb", 0, ini_path));
+        ext.gpu_playback_vram_mb = (vram <= 0) ? 0 : std::clamp<int32_t>(vram, 256, 8192);
+    }
+    ext.gpu_playback_first_frame_ms    = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_first_frame_ms", 120, ini_path), 40, 1000));
     return ext;
 }
 
@@ -1205,6 +1217,13 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_bool("exp_smart_fill_quick_unfill",         ext->exp_smart_fill_quick_unfill);
         add_u32 ("smart_fill_unfill_mode",              std::min<uint32_t>(ext->smart_fill_unfill_mode, 1u));
         add_u32 ("smart_fill_gap_suggestions",          ext->smart_fill_gap_suggestions != 0u ? 1u : 0u);
+        add_bool("exp_gpu_playback",                    ext->exp_gpu_playback);
+        {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(ext->gpu_playback_vram_mb));
+            kvs.push_back({ "gpu_playback_vram_mb", buf, false });
+        }
+        add_u32 ("gpu_playback_first_frame_ms",         std::clamp<uint32_t>(ext->gpu_playback_first_frame_ms, 40u, 1000u));
     }
 
     std::string existing;

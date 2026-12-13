@@ -1,0 +1,515 @@
+// Dual-compiled C++20 + HLSL SM 5.0 exact integer CSP 5.2.1.0 blend kernels.
+// Single source of truth for BOTH GPU compute (`cs_tile_vm`) and CPU reference (`ref_interpret`).
+// Every formula verified instruction-for-instruction against CLIPStudioPaint.exe & kernels_ref.cpp.
+//
+// Packed pixel format (uint32): B | (G << 8) | (R << 16) | (A << 24)  (straight alpha).
+//
+// X-macro capability table: GP_BLEND_MODES(X) -> X(Name, CspId)
+// Covers all 29 CSP 5.2.1.0 blend modes (0..26, 29, 30, 36).
+
+#ifndef GP_HLSL
+#  pragma once
+#  include <cmath>
+#  include <cstdint>
+#  define GP_U32            uint32_t
+#  define GP_I32            int32_t
+#  define GP_FLT            float
+#  define GP_BOOL           bool
+#  define GP_INLINE         static inline
+#  define GP_MIN(a, b)      ((a) < (b) ? (a) : (b))
+#  define GP_MAX(a, b)      ((a) > (b) ? (a) : (b))
+#  define GP_CLAMP_I(v,l,h) ((v) < (l) ? (l) : ((v) > (h) ? (h) : (v)))
+#  define GP_SQRT(x)        std::sqrt(x)
+#  define GP_FLOOR(x)       std::floor(x)
+#  define GP_INOUT(T)       T&
+#  define GP_OUT(T)         T&
+#else
+#  define GP_U32            uint
+#  define GP_I32            int
+#  define GP_FLT            float
+#  define GP_BOOL           bool
+#  define GP_INLINE
+#  define GP_MIN(a, b)      min((a), (b))
+#  define GP_MAX(a, b)      max((a), (b))
+#  define GP_CLAMP_I(v,l,h) clamp((v), (l), (h))
+#  define GP_SQRT(x)        sqrt(x)
+#  define GP_FLOOR(x)       floor(x)
+#  define GP_INOUT(T)       inout T
+#  define GP_OUT(T)         out T
+#endif
+
+#ifndef GP_BLEND_MODES
+#define GP_BLEND_MODES(X) \
+    X(Normal,       0)  \
+    X(Darken,       1)  \
+    X(Multiply,     2)  \
+    X(ColorBurn,    3)  \
+    X(LinearBurn,   4)  \
+    X(Subtract,     5)  \
+    X(DarkerColor,  6)  \
+    X(Lighten,      7)  \
+    X(Screen,       8)  \
+    X(ColorDodge,   9)  \
+    X(GlowDodge,    10) \
+    X(Add,          11) \
+    X(AddGlow,      12) \
+    X(LighterColor, 13) \
+    X(Overlay,      14) \
+    X(SoftLight,    15) \
+    X(HardLight,    16) \
+    X(VividLight,   17) \
+    X(LinearLight,  18) \
+    X(PinLight,     19) \
+    X(HardMix,      20) \
+    X(Difference,   21) \
+    X(Exclusion,    22) \
+    X(Hue,          23) \
+    X(Saturation,   24) \
+    X(Color,        25) \
+    X(Brightness,   26) \
+    X(Behind,       29) \
+    X(Copy,         30) \
+    X(Divide,       36)
+#endif
+
+GP_INLINE GP_U32 gp_pack_bgra(GP_U32 b, GP_U32 g, GP_U32 r, GP_U32 a) {
+    return (b & 0xFFu) | ((g & 0xFFu) << 8) | ((r & 0xFFu) << 16) | ((a & 0xFFu) << 24);
+}
+
+GP_INLINE void gp_unpack_bgra(GP_U32 px, GP_OUT(GP_U32) b, GP_OUT(GP_U32) g, GP_OUT(GP_U32) r, GP_OUT(GP_U32) a) {
+    b = px & 0xFFu;
+    g = (px >> 8) & 0xFFu;
+    r = (px >> 16) & 0xFFu;
+    a = (px >> 24) & 0xFFu;
+}
+
+// Exact 32x32 -> 64-bit unsigned multiply using 16-bit limbs (identical in C++ & HLSL SM5)
+GP_INLINE void gp_umul64(GP_U32 a, GP_U32 b, GP_OUT(GP_U32) hi, GP_OUT(GP_U32) lo) {
+    GP_U32 a0 = a & 0xFFFFu;
+    GP_U32 a1 = a >> 16;
+    GP_U32 b0 = b & 0xFFFFu;
+    GP_U32 b1 = b >> 16;
+    GP_U32 p00 = a0 * b0;
+    GP_U32 p01 = a0 * b1;
+    GP_U32 p10 = a1 * b0;
+    GP_U32 p11 = a1 * b1;
+    GP_U32 mid1 = (p00 >> 16) + (p01 & 0xFFFFu) + (p10 & 0xFFFFu);
+    lo = (p00 & 0xFFFFu) | ((mid1 & 0xFFFFu) << 16);
+    hi = p11 + (p01 >> 16) + (p10 >> 16) + (mid1 >> 16);
+}
+
+GP_INLINE GP_BOOL gp_u64_ge(GP_U32 a_hi, GP_U32 a_lo, GP_U32 b_hi, GP_U32 b_lo) {
+    return (a_hi > b_hi) || (a_hi == b_hi && a_lo >= b_lo);
+}
+
+GP_INLINE void gp_u64_add32(GP_INOUT(GP_U32) hi, GP_INOUT(GP_U32) lo, GP_U32 v) {
+    GP_U32 nlo = lo + v;
+    if (nlo < lo) hi += 1u;
+    lo = nlo;
+}
+
+GP_INLINE void gp_u64_sub32(GP_INOUT(GP_U32) hi, GP_INOUT(GP_U32) lo, GP_U32 v) {
+    if (lo < v) hi -= 1u;
+    lo -= v;
+}
+
+// Exact bit-for-bit Multiply signed quotient matching kernels_ref.cpp lines 355..364:
+//   num   = int64(term) * eff_da + (denom >> 1)    (term in [-16581375, +16581375], eff_da in [1,255])
+//   denom = out_a * 65025                          (denom in [65025, 16581375])
+//   q     = num / denom                            (truncating toward zero; |q| <= 255)
+GP_INLINE GP_U32 gp_multiply_channel_exact(GP_U32 s, GP_U32 d, GP_U32 sa, GP_U32 eff_da, GP_U32 denom) {
+    GP_I32 term = GP_I32(s) * 65025 - ((GP_I32(s) - 255) * GP_I32(sa) + 65025) * GP_I32(d);
+    GP_U32 half_d = denom >> 1;
+
+    GP_U32 abs_hi = 0u;
+    GP_U32 abs_lo = 0u;
+    GP_BOOL neg = false;
+    if (term >= 0) {
+        gp_umul64(GP_U32(term), eff_da, abs_hi, abs_lo);
+        gp_u64_add32(abs_hi, abs_lo, half_d);
+    } else {
+        GP_U32 mag_hi = 0u, mag_lo = 0u;
+        gp_umul64(GP_U32(-term), eff_da, mag_hi, mag_lo);
+        if (mag_hi > 0u || mag_lo > half_d) {
+            neg = true;
+            abs_hi = mag_hi;
+            abs_lo = mag_lo;
+            gp_u64_sub32(abs_hi, abs_lo, half_d);
+        } else {
+            neg = false;
+            abs_hi = 0u;
+            abs_lo = half_d - mag_lo;
+        }
+    }
+
+    // Exact unsigned 64/32 division for quotient in [0..511]:
+    // Initial estimate from float is within +/-1; refine with exact 64-bit comparison.
+    GP_FLT f_num = GP_FLT(abs_hi) * 4294967296.0f + GP_FLT(abs_lo);
+    GP_U32 q = GP_U32(GP_FLOOR(f_num / GP_FLT(denom)));
+    GP_U32 p_hi = 0u, p_lo = 0u;
+    gp_umul64(q, denom, p_hi, p_lo);
+    if (!gp_u64_ge(abs_hi, abs_lo, p_hi, p_lo)) {
+        q -= 1u;
+        gp_umul64(q, denom, p_hi, p_lo);
+    }
+    if (!gp_u64_ge(abs_hi, abs_lo, p_hi, p_lo)) {
+        q -= 1u;
+    } else {
+        GP_U32 p2_hi = 0u, p2_lo = 0u;
+        gp_umul64(q + 1u, denom, p2_hi, p2_lo);
+        if (gp_u64_ge(abs_hi, abs_lo, p2_hi, p2_lo)) {
+            q += 1u;
+            gp_umul64(q + 1u, denom, p2_hi, p2_lo);
+            if (gp_u64_ge(abs_hi, abs_lo, p2_hi, p2_lo)) {
+                q += 1u;
+            }
+        }
+    }
+
+    GP_I32 sq = neg ? -GP_I32(q) : GP_I32(q);
+    GP_I32 res = GP_I32(s) - sq;
+    return GP_U32(GP_CLAMP_I(res, 0, 255));
+}
+
+// Exact CSP Q16 luminance (0x1434D26A0): (r*0x4CCD + g*0x970A + b*0x1C29 + 0x8000) >> 16
+GP_INLINE GP_I32 gp_lum_q16(GP_I32 r, GP_I32 g, GP_I32 b) {
+    return (r * 0x4CCD + g * 0x970A + b * 0x1C29 + 0x8000) >> 16;
+}
+
+GP_INLINE GP_I32 gp_sdiv_round_u(GP_I32 num, GP_U32 denom) {
+    GP_U32 half_d = denom >> 1;
+    if (num >= 0) {
+        return GP_I32((GP_U32(num) + half_d) / denom);
+    }
+    return -GP_I32((GP_U32(-num) + half_d) / denom);
+}
+
+// Exact CSP SetLum + ClipColor (0x1434D2800)
+GP_INLINE void gp_set_lum(GP_INOUT(GP_I32) r, GP_INOUT(GP_I32) g, GP_INOUT(GP_I32) b, GP_I32 target_l) {
+    GP_I32 cur_l = gp_lum_q16(r, g, b);
+    GP_I32 delta = target_l - cur_l;
+    r += delta; g += delta; b += delta;
+    GP_I32 mn = GP_MIN(r, GP_MIN(g, b));
+    if (mn < 0) {
+        GP_I32 denom = target_l - mn;
+        if (denom > 0) {
+            GP_U32 ud = GP_U32(denom);
+            r = target_l + gp_sdiv_round_u((r - target_l) * target_l, ud);
+            g = target_l + gp_sdiv_round_u((g - target_l) * target_l, ud);
+            b = target_l + gp_sdiv_round_u((b - target_l) * target_l, ud);
+        }
+    }
+    GP_I32 mx = GP_MAX(r, GP_MAX(g, b));
+    if (mx > 255) {
+        GP_I32 denom = mx - target_l;
+        if (denom > 0) {
+            GP_U32 ud = GP_U32(denom);
+            GP_I32 num_s = 255 - target_l;
+            r = target_l + gp_sdiv_round_u((r - target_l) * num_s, ud);
+            g = target_l + gp_sdiv_round_u((g - target_l) * num_s, ud);
+            b = target_l + gp_sdiv_round_u((b - target_l) * num_s, ud);
+        }
+    }
+    r = GP_CLAMP_I(r, 0, 255);
+    g = GP_CLAMP_I(g, 0, 255);
+    b = GP_CLAMP_I(b, 0, 255);
+}
+
+GP_INLINE void gp_set_sat(GP_INOUT(GP_I32) r, GP_INOUT(GP_I32) g, GP_INOUT(GP_I32) b, GP_I32 sat) {
+    GP_I32 mn = GP_MIN(r, GP_MIN(g, b));
+    GP_I32 mx = GP_MAX(r, GP_MAX(g, b));
+    if (mx <= mn) {
+        r = 0; g = 0; b = 0;
+        return;
+    }
+    GP_U32 span = GP_U32(mx - mn);
+    GP_U32 half_s = span >> 1;
+    r = GP_I32((GP_U32(r - mn) * GP_U32(sat) + half_s) / span);
+    g = GP_I32((GP_U32(g - mn) * GP_U32(sat) + half_s) / span);
+    b = GP_I32((GP_U32(b - mn) * GP_U32(sat) + half_s) / span);
+}
+
+// Per-channel CSP blend math (all unsigned divides for SM5 speed & exactness)
+GP_INLINE GP_U32 gp_blend_channel(GP_U32 mode, GP_U32 s, GP_U32 d) {
+    if (mode == 1u) { // Darken
+        return GP_MIN(s, d);
+    } else if (mode == 3u) { // Color Burn (0x143487C3B)
+        if (d + s < 255u) return 0u;
+        if (s == 0u || d >= 255u) return 255u;
+        return 255u - (65025u - d * 255u) / s;
+    } else if (mode == 4u) { // Linear Burn
+        return (s + d > 255u) ? (s + d - 255u) : 0u;
+    } else if (mode == 5u) { // Subtract
+        return (d > s) ? (d - s) : 0u;
+    } else if (mode == 7u) { // Lighten
+        return GP_MAX(s, d);
+    } else if (mode == 8u) { // Screen
+        return s + d - ((s * d + 127u) / 255u);
+    } else if (mode == 9u) { // Color Dodge (0x14348B4C7)
+        if (d + s > 255u) return 255u;
+        if (s >= 255u) return 0u;
+        return (d * 255u) / (255u - s);
+    } else if (mode == 11u) { // Add
+        return GP_MIN(255u, s + d);
+    } else if (mode == 12u) { // Add (Glow) - clamped after blend step
+        return s + d;
+    } else if (mode == 14u) { // Overlay
+        if (d < 128u) return (2u * s * d + 127u) / 255u;
+        return 2u * (s + d - ((s * d + 127u) / 255u)) - 255u;
+    } else if (mode == 15u) { // Soft Light (0x14349B5BA)
+        if (s < 128u) {
+            GP_U32 sub_term = ((255u - 2u * s) * (255u - d) * d + 32512u) / 65025u;
+            return (d > sub_term) ? (d - sub_term) : 0u;
+        } else {
+            GP_U32 k = 2u * s - 255u;
+            GP_FLT df = GP_FLT(d) / 255.0f;
+            if (d < 64u) {
+                GP_FLT g_d = ((16.0f * df - 12.0f) * df + 3.0f) * df;
+                GP_I32 add_t = GP_I32(GP_FLOOR(g_d * GP_FLT(k) + 0.5f));
+                return GP_U32(GP_CLAMP_I(GP_I32(d) + add_t, 0, 255));
+            } else {
+                GP_FLT diff = GP_SQRT(df) - df;
+                GP_I32 add_t = GP_I32(GP_FLOOR(diff * GP_FLT(k) + 0.5f));
+                return GP_U32(GP_CLAMP_I(GP_I32(d) + add_t, 0, 255));
+            }
+        }
+    } else if (mode == 16u) { // Hard Light
+        if (s < 128u) return (2u * s * d + 127u) / 255u;
+        return 2u * (s + d - ((s * d + 127u) / 255u)) - 255u;
+    } else if (mode == 17u) { // Vivid Light (0x1434D2DC0)
+        if (s == 0u || s == 255u) return s;
+        GP_U32 s2 = s * 2u;
+        if (s2 < 255u) {
+            if (d == 255u) return 255u;
+            GP_I32 num = (GP_I32(d) - 255 + GP_I32(s2)) * 255;
+            if (num <= 0) return 0u;
+            return GP_MIN(255u, (GP_U32(num) + (s2 >> 1)) / s2);
+        } else {
+            if (d == 0u) return 0u;
+            if (s2 >= 510u) return 255u;
+            GP_U32 denom = 510u - s2;
+            return GP_MIN(255u, (d * 255u + (denom >> 1)) / denom);
+        }
+    } else if (mode == 18u) { // Linear Light (0x1434D2BF0)
+        return GP_U32(GP_CLAMP_I(GP_I32(d) + GP_I32(s) * 2 - 255, 0, 255));
+    } else if (mode == 19u) { // Pin Light (0x1434D2CF0)
+        GP_I32 s2 = GP_I32(s) * 2;
+        if (s2 < 255) return GP_U32(GP_MIN(GP_I32(d), s2));
+        return GP_U32(GP_MAX(GP_I32(d), s2 - 255));
+    } else if (mode == 20u) { // Hard Mix (0x1434D2A50)
+        GP_I32 sm = GP_I32(d) + GP_I32(s);
+        if (GP_I32(d) * 2 < 255) sm -= 1;
+        return (sm >= 255) ? 255u : 0u;
+    } else if (mode == 21u) { // Difference
+        return (d > s) ? (d - s) : (s - d);
+    } else if (mode == 22u) { // Exclusion (0x1434D27A0)
+        GP_I32 num = (255 - 2 * GP_I32(s)) * GP_I32(d) + 255 * GP_I32(s) + 127;
+        if (num <= 0) return 0u;
+        return GP_MIN(255u, GP_U32(num) / 255u);
+    } else if (mode == 36u) { // Divide (0x1434D2760)
+        if (d == 0u) return 0u;
+        if (s == 0u) return 255u;
+        return GP_MIN(255u, (d * 255u + (s >> 1)) / s);
+    }
+    return s;
+}
+
+// Composite one straight-alpha source pixel onto destination pixel `dst_px`
+// using exact CSP 5.2.1.0 opacity, primary+secondary masks, and blend mode.
+GP_INLINE GP_U32 gp_blend_pixel(
+    GP_U32 dst_px,
+    GP_U32 src_px,
+    GP_U32 blend_mode,
+    GP_U32 opacity,
+    GP_U32 mk1,
+    GP_U32 mk2,
+    GP_U32 comp_a
+) {
+    GP_U32 sb = 0u, sg = 0u, sr = 0u, raw_sa = 0u;
+    gp_unpack_bgra(src_px, sb, sg, sr, raw_sa);
+
+    if (raw_sa == 0u || mk1 == 0u || mk2 == 0u) {
+        return dst_px;
+    }
+
+    // Exact CSP opacity & mask alpha modulation (kernels_ref.cpp:171, 237-238):
+    //   sa = (raw_sa * opacity) >> 8;  then (sa * mk) / 255u
+    GP_U32 sa = (raw_sa * opacity) >> 8;
+    if (mk1 < 255u) sa = (sa * mk1) / 255u;
+    if (mk2 < 255u) sa = (sa * mk2) / 255u;
+    if (sa == 0u) return dst_px;
+
+    // Mode 30 (Copy / Through)
+    if (blend_mode == 30u) {
+        if (sa >= 255u) {
+            if (comp_a != 0u) return gp_pack_bgra(sb, sg, sr, 255u);
+            GP_U32 db0 = 0u, dg0 = 0u, dr0 = 0u, da0 = 0u;
+            gp_unpack_bgra(dst_px, db0, dg0, dr0, da0);
+            if (da0 == 0u) return dst_px;
+            return gp_pack_bgra(sb, sg, sr, da0);
+        }
+        blend_mode = 0u;
+    }
+
+    GP_U32 db = 0u, dg = 0u, dr = 0u, da = 0u;
+    gp_unpack_bgra(dst_px, db, dg, dr, da);
+
+    // Mode 29 (Behind / Destination-Over)
+    if (blend_mode == 29u) {
+        if (da >= 255u) return dst_px;
+        if (da == 0u) {
+            return (comp_a != 0u) ? gp_pack_bgra(sb, sg, sr, sa) : dst_px;
+        }
+        GP_U32 t_d = (da * 257u + 1u) >> 1;
+        GP_U32 oa = sa + ((255u - sa) * da + 127u) / 255u;
+        if (oa == 0u) return dst_px;
+        GP_U32 w_d = (t_d * 255u) / oa;
+        GP_U32 w_s = 32768u - w_d;
+        GP_U32 ob  = (db * w_d + sb * w_s + 16384u) >> 15;
+        GP_U32 og  = (dg * w_d + sg * w_s + 16384u) >> 15;
+        GP_U32 or_ = (dr * w_d + sr * w_s + 16384u) >> 15;
+        return gp_pack_bgra(ob, og, or_, (comp_a != 0u) ? oa : da);
+    }
+
+    // Destination transparent fast path
+    if (da == 0u) {
+        return (comp_a != 0u) ? gp_pack_bgra(sb, sg, sr, sa) : dst_px;
+    }
+
+    // Mode 0 (Normal): exact match to kernels_ref.cpp lines 55..65 & 191..201
+    if (blend_mode == 0u) {
+        if (sa >= 255u) {
+            return gp_pack_bgra(sb, sg, sr, (comp_a != 0u) ? 255u : da);
+        }
+        GP_U32 t = (sa * 257u + 1u) >> 1;
+        GP_U32 out_a = da;
+        if (comp_a != 0u && da < 255u) {
+            GP_U32 t255 = t * 255u;
+            out_a = ((32768u - t) * da + t255) >> 15;
+            if (out_a == 0u) return dst_px;
+            t = t255 / out_a;
+        }
+        GP_U32 inv_t = 32768u - t;
+        GP_U32 ob  = (sb * t + db * inv_t + 16384u) >> 15;
+        GP_U32 og  = (sg * t + dg * inv_t + 16384u) >> 15;
+        GP_U32 or_ = (sr * t + dr * inv_t + 16384u) >> 15;
+        return gp_pack_bgra(ob, og, or_, out_a);
+    }
+
+    // Mode 2 (Multiply): 100% bit-exact match to kernels_ref.cpp lines 343..366
+    if (blend_mode == 2u) {
+        GP_U32 eff_da = (comp_a != 0u) ? da : 255u;
+        if (sa >= 255u) {
+            GP_U32 ob  = (GP_U32(((GP_I32(db) - 255) * GP_I32(eff_da) + 65025) * GP_I32(sb)) + 32512u) / 65025u;
+            GP_U32 og  = (GP_U32(((GP_I32(dg) - 255) * GP_I32(eff_da) + 65025) * GP_I32(sg)) + 32512u) / 65025u;
+            GP_U32 or_ = (GP_U32(((GP_I32(dr) - 255) * GP_I32(eff_da) + 65025) * GP_I32(sr)) + 32512u) / 65025u;
+            return gp_pack_bgra(ob, og, or_, (comp_a != 0u) ? 255u : da);
+        } else {
+            GP_U32 out_a = eff_da + ((255u - eff_da) * sa + 127u) / 255u;
+            GP_U32 denom = out_a * 65025u;
+            GP_U32 ob  = gp_multiply_channel_exact(sb, db, sa, eff_da, denom);
+            GP_U32 og  = gp_multiply_channel_exact(sg, dg, sa, eff_da, denom);
+            GP_U32 or_ = gp_multiply_channel_exact(sr, dr, sa, eff_da, denom);
+            return gp_pack_bgra(ob, og, or_, (comp_a != 0u) ? out_a : da);
+        }
+    }
+
+    // Mode 10 (Glow Dodge): exact 0x14348C040 — pre-scale src RGB by sa BEFORE dodge
+    if (blend_mode == 10u) {
+        GP_U32 msb = sb, msg = sg, msr = sr;
+        if (sa < 255u) {
+            GP_U32 t = (sa * 257u + 1u) >> 1;
+            msb = (sb * t + 16384u) >> 15;
+            msg = (sg * t + 16384u) >> 15;
+            msr = (sr * t + 16384u) >> 15;
+        }
+        GP_U32 b0 = (db + msb > 255u) ? 255u : ((msb >= 255u) ? 0u : (db * 255u) / (255u - msb));
+        GP_U32 b1 = (dg + msg > 255u) ? 255u : ((msg >= 255u) ? 0u : (dg * 255u) / (255u - msg));
+        GP_U32 b2 = (dr + msr > 255u) ? 255u : ((msr >= 255u) ? 0u : (dr * 255u) / (255u - msr));
+        if (da >= 255u || comp_a == 0u) {
+            return gp_pack_bgra(b0, b1, b2, da);
+        }
+        GP_U32 oa = (sa * 255u + (255u - sa) * da + 127u) / 255u;
+        if (oa == 0u) return dst_px;
+        GP_U32 w2 = (da << 15) / oa;
+        GP_U32 iw2 = 32768u - w2;
+        GP_U32 ob  = (b0 * w2 + sb * iw2 + 16384u) >> 15;
+        GP_U32 og  = (b1 * w2 + sg * iw2 + 16384u) >> 15;
+        GP_U32 or_ = (b2 * w2 + sr * iw2 + 16384u) >> 15;
+        return gp_pack_bgra(ob, og, or_, oa);
+    }
+
+    // Blended RGB triplet (b0=B, b1=G, b2=R)
+    GP_U32 b0 = sb, b1 = sg, b2 = sr;
+    if (blend_mode == 6u) { // Darker Color
+        GP_BOOL pick_d = gp_lum_q16(GP_I32(dr), GP_I32(dg), GP_I32(db)) <
+                         gp_lum_q16(GP_I32(sr), GP_I32(sg), GP_I32(sb));
+        b0 = pick_d ? db : sb; b1 = pick_d ? dg : sg; b2 = pick_d ? dr : sr;
+    } else if (blend_mode == 13u) { // Lighter Color
+        GP_BOOL pick_d = gp_lum_q16(GP_I32(dr), GP_I32(dg), GP_I32(db)) >
+                         gp_lum_q16(GP_I32(sr), GP_I32(sg), GP_I32(sb));
+        b0 = pick_d ? db : sb; b1 = pick_d ? dg : sg; b2 = pick_d ? dr : sr;
+    } else if (blend_mode >= 23u && blend_mode <= 26u) { // Hue / Sat / Color / Brightness
+        GP_I32 r = GP_I32(dr), g = GP_I32(dg), b = GP_I32(db);
+        GP_I32 sr_i = GP_I32(sr), sg_i = GP_I32(sg), sb_i = GP_I32(sb);
+        GP_I32 d_lum = gp_lum_q16(r, g, b);
+        GP_I32 s_lum = gp_lum_q16(sr_i, sg_i, sb_i);
+        GP_I32 d_sat = GP_MAX(r, GP_MAX(g, b)) - GP_MIN(r, GP_MIN(g, b));
+        GP_I32 s_sat = GP_MAX(sr_i, GP_MAX(sg_i, sb_i)) - GP_MIN(sr_i, GP_MIN(sg_i, sb_i));
+        if (blend_mode == 23u) {
+            r = sr_i; g = sg_i; b = sb_i;
+            gp_set_sat(r, g, b, d_sat);
+            gp_set_lum(r, g, b, d_lum);
+        } else if (blend_mode == 24u) {
+            gp_set_sat(r, g, b, s_sat);
+            gp_set_lum(r, g, b, d_lum);
+        } else if (blend_mode == 25u) {
+            r = sr_i; g = sg_i; b = sb_i;
+            gp_set_lum(r, g, b, d_lum);
+        } else {
+            gp_set_lum(r, g, b, s_lum);
+        }
+        b0 = GP_U32(b); b1 = GP_U32(g); b2 = GP_U32(r);
+    } else {
+        b0 = gp_blend_channel(blend_mode, sb, db);
+        b1 = gp_blend_channel(blend_mode, sg, dg);
+        b2 = gp_blend_channel(blend_mode, sr, dr);
+    }
+
+    GP_BOOL additive_a  = (blend_mode == 8u || blend_mode == 16u);
+    GP_BOOL clamp_after = (blend_mode == 12u);
+
+    // Exact template alpha compositing (kernels_ref.cpp:455..498)
+    if (da >= 255u || comp_a == 0u) {
+        if (sa >= 255u) {
+            return gp_pack_bgra(GP_MIN(255u, b0), GP_MIN(255u, b1), GP_MIN(255u, b2), da);
+        }
+        GP_U32 t = (sa * 257u + 1u) >> 1;
+        GP_U32 inv_t = 32768u - t;
+        GP_U32 o0 = (b0 * t + db * inv_t + 16384u) >> 15;
+        GP_U32 o1 = (b1 * t + dg * inv_t + 16384u) >> 15;
+        GP_U32 o2 = (b2 * t + dr * inv_t + 16384u) >> 15;
+        if (clamp_after) {
+            o0 = GP_MIN(255u, o0); o1 = GP_MIN(255u, o1); o2 = GP_MIN(255u, o2);
+        }
+        return gp_pack_bgra(o0, o1, o2, da);
+    } else {
+        GP_U32 oa = (sa * 255u + (255u - sa) * da + 127u) / 255u;
+        if (oa == 0u) return dst_px;
+        GP_U32 w1 = (sa << 15) / oa;
+        GP_U32 iw1 = 32768u - w1;
+        GP_U32 m0 = (b0 * w1 + db * iw1 + 16384u) >> 15;
+        GP_U32 m1 = (b1 * w1 + dg * iw1 + 16384u) >> 15;
+        GP_U32 m2 = (b2 * w1 + dr * iw1 + 16384u) >> 15;
+        if (clamp_after) {
+            m0 = GP_MIN(255u, m0); m1 = GP_MIN(255u, m1); m2 = GP_MIN(255u, m2);
+        }
+        GP_U32 w2 = (da << 15) / oa;
+        GP_U32 iw2 = 32768u - w2;
+        GP_U32 o0 = (m0 * w2 + sb * iw2 + 16384u) >> 15;
+        GP_U32 o1 = (m1 * w2 + sg * iw2 + 16384u) >> 15;
+        GP_U32 o2 = (m2 * w2 + sr * iw2 + 16384u) >> 15;
+        GP_U32 out_a = additive_a ? GP_MIN(255u, sa + da) : oa;
+        return gp_pack_bgra(o0, o1, o2, out_a);
+    }
+}

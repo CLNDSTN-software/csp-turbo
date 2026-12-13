@@ -1902,7 +1902,122 @@ public:
         if (track) stats.comp_cache_misses.fetch_add(1, std::memory_order_relaxed);
     }
 
+    bool read_offscreen_hash_and_bmp_seh(
+        void*       offscreen,
+        int32_t&    out_w,
+        int32_t&    out_h,
+        uint64_t&   out_fnv,
+        const char* bmp_path = nullptr
+    ) const noexcept {
+        out_w = 0; out_h = 0; out_fnv = 0ULL;
+        if (!offscreen || !fn_lock_ctor_ || !fn_lock_rect_ || !fn_iter_ctor_ ||
+            !fn_iter_next_ || !fn_lock_seek_ || !fn_rgb_ptr_ || !fn_rgb_stride_ ||
+            !fn_rgb_bpp_ || !fn_lock_dtor_) {
+            return false;
+        }
+        int32_t w = 0, h = 0;
+        if (!read_offscreen_dims_seh(offscreen, w, h)) return false;
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+        const size_t row_stride = (static_cast<size_t>(w) * 3u + 3u) & ~3u;
+        std::vector<uint8_t> bgr(row_stride * static_cast<size_t>(h), 0xFFu);
+        if (!read_offscreen_bgr_seh(offscreen, w, h, bgr.data(), row_stride)) return false;
+
+        uint64_t fnv = 14695981039346656037ULL;
+        for (int32_t y = 0; y < h; ++y) {
+            const uint8_t* row = bgr.data() + static_cast<size_t>(y) * row_stride;
+            const size_t nbytes = static_cast<size_t>(w) * 3u;
+            for (size_t i = 0; i < nbytes; ++i) {
+                fnv ^= static_cast<uint64_t>(row[i]);
+                fnv *= 1099511628211ULL;
+            }
+        }
+        out_w = w;
+        out_h = h;
+        out_fnv = fnv;
+
+        if (bmp_path && bmp_path[0]) {
+            FILE* f = nullptr;
+            if (fopen_s(&f, bmp_path, "wb") == 0 && f) {
+                const uint32_t img_sz = static_cast<uint32_t>(row_stride * static_cast<size_t>(h));
+                BITMAPFILEHEADER bfh{};
+                bfh.bfType    = 0x4D42;
+                bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+                bfh.bfSize    = bfh.bfOffBits + img_sz;
+                BITMAPINFOHEADER bih{};
+                bih.biSize        = sizeof(BITMAPINFOHEADER);
+                bih.biWidth       = w;
+                bih.biHeight      = -h; // top-down
+                bih.biPlanes      = 1;
+                bih.biBitCount    = 24;
+                bih.biCompression = BI_RGB;
+                bih.biSizeImage   = img_sz;
+                std::fwrite(&bfh, 1, sizeof(bfh), f);
+                std::fwrite(&bih, 1, sizeof(bih), f);
+                std::fwrite(bgr.data(), 1, bgr.size(), f);
+                std::fclose(f);
+            }
+        }
+        return true;
+    }
+
 private:
+    static bool read_offscreen_dims_seh(void* offscreen, int32_t& out_w, int32_t& out_h) noexcept {
+        __try {
+            const auto* off = reinterpret_cast<const uint8_t*>(offscreen);
+            out_w = *reinterpret_cast<const int32_t*>(off + 0x60);
+            out_h = *reinterpret_cast<const int32_t*>(off + 0x64);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool read_offscreen_bgr_seh(void* offscreen, int32_t w, int32_t h, uint8_t* dst_bgr, size_t dst_stride) const noexcept {
+        __try {
+            return read_offscreen_bgr_impl(offscreen, w, h, dst_bgr, dst_stride);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+    bool read_offscreen_bgr_impl(void* offscreen, int32_t w, int32_t h, uint8_t* dst_bgr, size_t dst_stride) const {
+        const int32_t full_rc[4] = { 0, 0, w, h };
+        alignas(16) uint8_t lock_buf[0x180]{};
+        alignas(16) uint8_t iter_buf[0x80]{};
+        fn_lock_ctor_(lock_buf, offscreen);
+        bool ok = false;
+        if (fn_lock_rect_(lock_buf, 0, full_rc)) {
+            fn_iter_ctor_(iter_buf, lock_buf, 0);
+            int32_t sub_rc[4]{};
+            ok = true;
+            while (fn_iter_next_(iter_buf, sub_rc)) {
+                int32_t sx0 = std::max<int32_t>(0, sub_rc[0]);
+                int32_t sy0 = std::max<int32_t>(0, sub_rc[1]);
+                int32_t sx1 = std::min<int32_t>(w, sub_rc[2]);
+                int32_t sy1 = std::min<int32_t>(h, sub_rc[3]);
+                if (sx1 <= sx0 || sy1 <= sy0) continue;
+                if (!fn_lock_seek_(lock_buf, sx0, sy0)) continue;
+                const uint8_t* rptr = fn_rgb_ptr_(lock_buf);
+                const int32_t  rstr = fn_rgb_stride_(lock_buf);
+                const int32_t  rbpp = fn_rgb_bpp_(lock_buf);
+                if (!rptr || (rbpp != 4 && rbpp != 3)) continue;
+                for (int32_t y = sy0; y < sy1; ++y) {
+                    const uint8_t* sp = rptr + static_cast<size_t>(y - sy0) * static_cast<size_t>(rstr);
+                    uint8_t* dp = dst_bgr + static_cast<size_t>(y) * dst_stride + static_cast<size_t>(sx0) * 3u;
+                    const int32_t n = sx1 - sx0;
+                    if (rbpp == 4) {
+                        for (int32_t x = 0; x < n; ++x) {
+                            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                            dp += 3; sp += 4;
+                        }
+                    } else {
+                        std::memcpy(dp, sp, static_cast<size_t>(n) * 3u);
+                    }
+                }
+            }
+        }
+        fn_lock_dtor_(lock_buf);
+        return ok;
+    }
     using Void1Fn    = void(__fastcall*)(void*);
     using Int1Fn     = int32_t(__fastcall*)(void*);
     using Int2Fn     = int32_t(__fastcall*)(void*, int32_t);

@@ -552,6 +552,13 @@ struct GpuTileEpochTable {
 
     std::atomic<uint64_t> buckets[kBuckets]{};
     std::atomic<bool>     active{false};
+    std::atomic<int32_t>  extra_users{0};
+
+    void add_extra_user() noexcept    { extra_users.fetch_add(1, std::memory_order_release); }
+    void remove_extra_user() noexcept {
+        int32_t cur = extra_users.load(std::memory_order_relaxed);
+        while (cur > 0 && !extra_users.compare_exchange_weak(cur, cur - 1, std::memory_order_release)) {}
+    }
 
     static size_t hash_ptr(const void* p) noexcept {
         uintptr_t x = reinterpret_cast<uintptr_t>(p);
@@ -562,7 +569,7 @@ struct GpuTileEpochTable {
     }
 
     __forceinline void bump(const void* te) noexcept {
-        if (!active.load(std::memory_order_relaxed) || !te) return;
+        if ((!active.load(std::memory_order_relaxed) && extra_users.load(std::memory_order_relaxed) <= 0) || !te) return;
         buckets[hash_ptr(te)].fetch_add(1u, std::memory_order_release);
     }
 

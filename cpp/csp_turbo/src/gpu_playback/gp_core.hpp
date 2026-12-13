@@ -1,0 +1,1539 @@
+#pragma once
+
+#include "gp_blend_kernels.inl"
+#include "../composite_tile_cache.hpp" // LayerAffine2x3, DualHasher128
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace csp_turbo::gp {
+
+// ============================================================================
+// Core Domain Types (Pure C++, zero D3D11, zero CSP struct offsets)
+// ============================================================================
+
+static constexpr uint8_t  kMaxLod   = 5u;   // LOD 0..5 (up to 32x downsample; 8K -> 240x135)
+static constexpr uint32_t kMaxStack = 8u;   // VM register stack depth
+static constexpr int32_t  kTileSize = 256;
+
+struct Lod {
+    uint8_t k = 0u;
+    bool operator==(const Lod& o) const noexcept { return k == o.k; }
+    bool operator!=(const Lod& o) const noexcept { return k != o.k; }
+};
+
+struct TileXY {
+    int16_t x = 0;
+    int16_t y = 0;
+    bool operator==(const TileXY& o) const noexcept { return x == o.x && y == o.y; }
+    bool operator!=(const TileXY& o) const noexcept { return !(*this == o); }
+};
+
+struct ContentKey {
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+    bool empty() const noexcept { return lo == 0ULL && hi == 0ULL; }
+    bool operator==(const ContentKey& o) const noexcept { return lo == o.lo && hi == o.hi; }
+    bool operator!=(const ContentKey& o) const noexcept { return !(*this == o); }
+};
+
+struct ContentKeyHash {
+    size_t operator()(const ContentKey& k) const noexcept {
+        uint64_t h = k.lo ^ (k.hi * 0x9E3779B97F4A7C15ULL);
+        h ^= (h >> 33);
+        h *= 0xFF51AFD7ED558CCDULL;
+        h ^= (h >> 33);
+        return static_cast<size_t>(h);
+    }
+};
+
+struct SurfaceId {
+    uint32_t v = 0u; // 0 = none; 1-based index into SurfaceTable
+    bool valid() const noexcept { return v != 0u; }
+    bool operator==(const SurfaceId& o) const noexcept { return v == o.v; }
+    bool operator!=(const SurfaceId& o) const noexcept { return v != o.v; }
+};
+
+// Identity of one CSP tile's pixels (same fields Engine 81c validates)
+struct TileIdentity {
+    const void* te         = nullptr;
+    uintptr_t   tb_ptr     = 0u;
+    uintptr_t   tb_ctrl    = 0u;
+    uint64_t    epoch      = 0ULL;
+    uint32_t    format_sig = 0u;
+    bool operator==(const TileIdentity& o) const noexcept {
+        return te == o.te && tb_ptr == o.tb_ptr && tb_ctrl == o.tb_ctrl &&
+               epoch == o.epoch && format_sig == o.format_sig;
+    }
+    bool operator!=(const TileIdentity& o) const noexcept { return !(*this == o); }
+};
+
+// Unified 32-bit GPU PageRef matching gp_shaders_dxbc.hpp bit-for-bit:
+//   bits 28..31: PageKind
+//   bits 24..25: arena index (0..3 for Src)
+//   bits  6..17: slice index inside 2048x2048 Texture2DArray (0..4095)
+//   bits  3.. 5: tile row inside slice (0..7)
+//   bits  0.. 2: tile col inside slice (0..7)
+enum class PageKind : uint8_t {
+    Transparent = 0u,
+    Solid       = 1u,
+    Src         = 2u,
+    Memo        = 3u,
+    Mask        = 4u,
+    SolidMask   = 5u,
+};
+
+struct PageRef {
+    uint32_t bits = 0u;
+
+    static constexpr PageRef transparent() noexcept { return PageRef{ 0u }; }
+    static constexpr PageRef solid() noexcept {
+        return PageRef{ static_cast<uint32_t>(PageKind::Solid) << 28 };
+    }
+    static constexpr PageRef solid_mask(uint8_t a) noexcept {
+        return PageRef{ (static_cast<uint32_t>(PageKind::SolidMask) << 28) | static_cast<uint32_t>(a) };
+    }
+    static constexpr PageRef make_src(uint32_t arena, uint32_t slice, uint32_t tx, uint32_t ty) noexcept {
+        return PageRef{
+            (static_cast<uint32_t>(PageKind::Src) << 28) |
+            ((arena & 3u) << 24) |
+            ((slice & 0xFFFu) << 6) |
+            ((ty & 7u) << 3) |
+            (tx & 7u)
+        };
+    }
+    static constexpr PageRef make_memo(uint32_t slice, uint32_t tx, uint32_t ty) noexcept {
+        return PageRef{
+            (static_cast<uint32_t>(PageKind::Memo) << 28) |
+            ((slice & 0xFFFu) << 6) |
+            ((ty & 7u) << 3) |
+            (tx & 7u)
+        };
+    }
+    static constexpr PageRef make_mask(uint32_t slice, uint32_t tx, uint32_t ty) noexcept {
+        return PageRef{
+            (static_cast<uint32_t>(PageKind::Mask) << 28) |
+            ((slice & 0xFFFu) << 6) |
+            ((ty & 7u) << 3) |
+            (tx & 7u)
+        };
+    }
+
+    constexpr PageKind kind()  const noexcept { return static_cast<PageKind>((bits >> 28) & 0xFu); }
+    constexpr uint32_t arena() const noexcept { return (bits >> 24) & 3u; }
+    constexpr uint32_t slice() const noexcept { return (bits >> 6) & 0xFFFu; }
+    constexpr uint32_t slot_x()const noexcept { return bits & 7u; }
+    constexpr uint32_t slot_y()const noexcept { return (bits >> 3) & 7u; }
+    constexpr uint8_t  solid_alpha() const noexcept { return static_cast<uint8_t>(bits & 0xFFu); }
+    constexpr bool     is_transparent() const noexcept { return kind() == PageKind::Transparent; }
+    constexpr bool     operator==(const PageRef& o) const noexcept { return bits == o.bits; }
+    constexpr bool     operator!=(const PageRef& o) const noexcept { return bits != o.bits; }
+};
+
+inline bool is_blend_mode_supported(uint32_t csp_mode) noexcept {
+    switch (csp_mode) {
+#define GP_CASE_SUP(name, id) case id: return true;
+        GP_BLEND_MODES(GP_CASE_SUP)
+#undef GP_CASE_SUP
+        default: return false;
+    }
+}
+
+// ============================================================================
+// GPU Bytecode Structs (Bit-exact mirrors of HLSL StructuredBuffers)
+// ============================================================================
+
+enum class OpCode : uint8_t {
+    Src     = 0u,
+    Mask    = 1u,
+    Blend   = 2u,
+    Push    = 3u,
+    PopSrc  = 4u,
+    LoadAcc = 5u,
+    SaveAcc = 6u,
+    SaveSrc = 7u,
+    Store   = 8u,
+};
+
+struct TileHdr {
+    uint32_t op_begin = 0u;
+    uint32_t op_count = 0u;
+    uint32_t dst_xy   = 0u; // low 16 = dst_x_px, high 16 = dst_y_px
+    uint32_t flags    = 0u; // bit 0 = premultiply output
+};
+static_assert(sizeof(TileHdr) == 16u, "TileHdr must be 16 bytes");
+
+struct TileOp {
+    uint32_t op_blend_flags_shift = 0u;
+    uint32_t opacity_rsv          = 0u;
+    uint32_t org_xy               = 0u;
+    uint32_t solid_bgra           = 0u;
+    uint32_t quad[4]{};
+
+    static TileOp make(OpCode op, uint8_t blend = 0u, uint8_t flags = 0u, uint8_t shift = 0u,
+                       uint16_t opacity = 256u, uint16_t org_x = 0u, uint16_t org_y = 0u,
+                       uint32_t solid = 0u) noexcept {
+        TileOp t{};
+        t.op_blend_flags_shift = static_cast<uint32_t>(op)
+                               | (static_cast<uint32_t>(blend) << 8)
+                               | (static_cast<uint32_t>(flags) << 16)
+                               | (static_cast<uint32_t>(shift) << 24);
+        t.opacity_rsv = static_cast<uint32_t>(opacity);
+        t.org_xy      = static_cast<uint32_t>(org_x) | (static_cast<uint32_t>(org_y) << 16);
+        t.solid_bgra  = solid;
+        return t;
+    }
+
+    OpCode   op()      const noexcept { return static_cast<OpCode>(op_blend_flags_shift & 0xFFu); }
+    uint8_t  blend()   const noexcept { return static_cast<uint8_t>((op_blend_flags_shift >> 8) & 0xFFu); }
+    uint8_t  flags()   const noexcept { return static_cast<uint8_t>((op_blend_flags_shift >> 16) & 0xFFu); }
+    uint8_t  shift()   const noexcept { return static_cast<uint8_t>((op_blend_flags_shift >> 24) & 0xFFu); }
+    uint16_t opacity() const noexcept { return static_cast<uint16_t>(opacity_rsv & 0xFFFFu); }
+    uint16_t org_x()   const noexcept { return static_cast<uint16_t>(org_xy & 0xFFFFu); }
+    uint16_t org_y()   const noexcept { return static_cast<uint16_t>((org_xy >> 16) & 0xFFFFu); }
+};
+static_assert(sizeof(TileOp) == 32u, "TileOp must be 32 bytes");
+
+struct ResampleJobGpu {
+    uint32_t dst_page_ref    = 0u;
+    uint32_t page_table_base = 0u;
+    int32_t  src_w           = 0;
+    int32_t  src_h           = 0;
+    int32_t  src_tiles_x     = 0;
+    int32_t  src_tiles_y     = 0;
+    uint32_t src_solid_bgra  = 0u;
+    uint32_t flags           = 0u; // bit 0 = nearest
+    float    inv_m0          = 1.0f;
+    float    inv_m1          = 0.0f;
+    float    inv_m2          = 0.0f;
+    float    inv_m3          = 0.0f;
+    float    inv_m4          = 1.0f;
+    float    inv_m5          = 0.0f;
+    float    pad0            = 0.0f;
+    float    pad1            = 0.0f;
+};
+static_assert(sizeof(ResampleJobGpu) == 64u, "ResampleJobGpu must be 64 bytes");
+
+// ============================================================================
+// Scene Graph & Surface Metadata
+// ============================================================================
+
+struct TileBitset {
+    static constexpr size_t kWords = 16u; // 1024 tiles >= 30x17 = 510 (8K)
+    uint64_t w[kWords]{};
+
+    void clear() noexcept { std::memset(w, 0, sizeof(w)); }
+    bool test(int32_t idx) const noexcept {
+        if (idx < 0 || idx >= static_cast<int32_t>(kWords * 64u)) return false;
+        return ((w[idx >> 6] >> (idx & 63)) & 1ULL) != 0ULL;
+    }
+    void set(int32_t idx) noexcept {
+        if (idx >= 0 && idx < static_cast<int32_t>(kWords * 64u)) {
+            w[idx >> 6] |= (1ULL << (idx & 63));
+        }
+    }
+    void reset(int32_t idx) noexcept {
+        if (idx >= 0 && idx < static_cast<int32_t>(kWords * 64u)) {
+            w[idx >> 6] &= ~(1ULL << (idx & 63));
+        }
+    }
+    bool any() const noexcept {
+        uint64_t acc = 0ULL;
+        for (size_t i = 0; i < kWords; ++i) acc |= w[i];
+        return acc != 0ULL;
+    }
+};
+
+struct SurfaceLevelInfo {
+    const void*    offscreen  = nullptr; // PWOffscreen* (opaque in headless tests)
+    const uint8_t* te_beg     = nullptr; // TileEntry* array (stride 0x48)
+    int32_t        w          = 0;
+    int32_t        h          = 0;
+    int32_t        tiles_x    = 0;
+    int32_t        tiles_y    = 0;
+    uint32_t       format_sig = 0u;
+    uint8_t        def_fill   = 0u;
+    bool           valid      = false;
+};
+
+struct SurfaceDesc {
+    uint64_t         stable_key = 0ULL; // mipmap ptr or offscreen ptr
+    bool             is_mask    = false;
+    uint8_t          num_levels = 0u;
+    uint8_t          def_fill   = 0u;
+    SurfaceLevelInfo levels[kMaxLod + 1u]{};
+    // Level-0 occupancy (exact non-empty tile bitset for O(1) sparse skipping)
+    TileBitset       occ_lvl0{};
+    int32_t          bbox_x0 = 0, bbox_y0 = 0, bbox_x1 = 0, bbox_y1 = 0; // Level-0 pixel AABB
+
+    bool tile_occupied_at_lod(uint8_t lod, int32_t tx, int32_t ty) const noexcept {
+        if (def_fill != 0u) return true;
+        const int32_t l0_tx0 = tx << lod;
+        const int32_t l0_ty0 = ty << lod;
+        const int32_t span   = 1 << lod;
+        const int32_t t0x = levels[0].tiles_x;
+        const int32_t t0y = levels[0].tiles_y;
+        if (t0x <= 0 || t0y <= 0) return false;
+        const int32_t ex = std::min<int32_t>(t0x, l0_tx0 + span);
+        const int32_t ey = std::min<int32_t>(t0y, l0_ty0 + span);
+        for (int32_t y = std::max<int32_t>(0, l0_ty0); y < ey; ++y) {
+            for (int32_t x = std::max<int32_t>(0, l0_tx0); x < ex; ++x) {
+                if (occ_lvl0.test(y * t0x + x)) return true;
+            }
+        }
+        return false;
+    }
+};
+
+struct SurfaceTable {
+    std::vector<SurfaceDesc>                 descs; // 0-th unused (SurfaceId 1-based)
+    std::unordered_map<uint64_t, SurfaceId>  by_key;
+
+    void clear() noexcept {
+        descs.clear();
+        descs.emplace_back(); // dummy slot 0
+        by_key.clear();
+    }
+
+    SurfaceTable() { clear(); }
+
+    SurfaceId find(uint64_t stable_key) const noexcept {
+        auto it = by_key.find(stable_key);
+        return (it != by_key.end()) ? it->second : SurfaceId{ 0u };
+    }
+
+    SurfaceId upsert(const SurfaceDesc& d) {
+        auto it = by_key.find(d.stable_key);
+        if (it != by_key.end()) {
+            descs[it->second.v] = d;
+            return it->second;
+        }
+        SurfaceId id{ static_cast<uint32_t>(descs.size()) };
+        descs.push_back(d);
+        by_key[d.stable_key] = id;
+        return id;
+    }
+
+    const SurfaceDesc* get(SurfaceId id) const noexcept {
+        if (id.v == 0u || id.v >= descs.size()) return nullptr;
+        return &descs[id.v];
+    }
+};
+
+enum class NodeKind : uint8_t {
+    Raster         = 0u,
+    Paper          = 1u,
+    FolderInline   = 2u, // Passthrough (or Normal 100% unmasked) — children flattened
+    FolderIsolated = 3u, // Non-passthrough folder (blend != 0, opacity < 256, or masked)
+};
+
+static constexpr uint8_t kNodeClipped   = 1u << 0;
+static constexpr uint8_t kNodeHasAffine = 1u << 1;
+
+struct LayerState {
+    uint64_t  layer_id    = 0ULL;
+    SurfaceId color{};
+    SurfaceId mask[2]{};
+    int32_t   ox          = 0;   // Level-0 layer offset
+    int32_t   oy          = 0;
+    int32_t   mox         = 0;   // Level-0 mask offset
+    int32_t   moy         = 0;
+    uint16_t  opacity     = 256u; // 0..256
+    uint8_t   blend       = 0u;   // CSP blend mode id
+    NodeKind  kind        = NodeKind::Raster;
+    uint8_t   flags       = 0u;   // kNodeClipped | kNodeHasAffine
+    uint32_t  subtree_end = 0u;   // exclusive index in FrameScene::layers (for Folder*)
+    uint32_t  affine_idx  = 0u;   // index into FrameScene::affines when kNodeHasAffine
+    uint32_t  paper_bgr   = 0x00FFFFFFu; // packed B | (G<<8) | (R<<16)
+};
+
+// Eligibility failure reasons (bitmask)
+enum IneligibleBit : uint32_t {
+    kIneligNone            = 0u,
+    kIneligUnsupportedMode = 1u << 0,
+    kIneligCorrectionLayer = 1u << 1,
+    kIneligLayerFx5DE      = 1u << 2,
+    kIneligCustomProp640   = 1u << 3,
+    kIneligMeshKeyframe    = 1u << 4,
+    kIneligUnmatSpecial    = 1u << 5, // unmaterialized 3D/Vector/Text/CustomCB
+    kIneligColorProof      = 1u << 6, // +0x132C / +0x138 / +0x1330
+    kIneligNonRgb8         = 1u << 7,
+    kIneligDeepNesting     = 1u << 8, // stack depth > 8
+    kIneligTooLarge        = 1u << 9, // > 8192x8192
+    kIneligDpiNotOne       = 1u << 10,
+    kIneligNoRoot          = 1u << 11,
+    kIneligSehFault        = 1u << 12,
+};
+
+struct Ineligible {
+    uint32_t feature_mask = 0u;
+    uint64_t blend_mask   = 0ULL;
+    uint64_t first_layer  = 0ULL;
+    bool any() const noexcept { return feature_mask != 0u || blend_mask != 0ULL; }
+};
+
+struct FrameScene {
+    std::vector<LayerState>     layers;
+    std::vector<LayerAffine2x3> affines; // composed world-space affine (canvas_0 = M * local_0)
+    int32_t                     canvas_w = 0;
+    int32_t                     canvas_h = 0;
+    uint64_t                    doc_id   = 0ULL; // PWCanvasModel*
+    Ineligible                  ineligible{};
+
+    void clear() noexcept {
+        layers.clear();
+        affines.clear();
+        canvas_w = 0;
+        canvas_h = 0;
+        doc_id   = 0ULL;
+        ineligible = Ineligible{};
+    }
+};
+
+// Visible tile window at composite LOD `lod`
+struct ViewWindow {
+    Lod     lod{ 0u };
+    int32_t canvas_w_lod = 0;
+    int32_t canvas_h_lod = 0;
+    TileXY  t0{ 0, 0 }; // inclusive
+    TileXY  t1{ 0, 0 }; // exclusive
+
+    int32_t tiles_w() const noexcept { return std::max<int32_t>(0, t1.x - t0.x); }
+    int32_t tiles_h() const noexcept { return std::max<int32_t>(0, t1.y - t0.y); }
+    bool    empty()   const noexcept { return t0.x >= t1.x || t0.y >= t1.y; }
+};
+
+// ============================================================================
+// Pure Page Lookup & Stream Want Types (Abstracts PagePool for Pure Compiler)
+// ============================================================================
+
+struct StreamWant {
+    SurfaceId sid{};
+    Lod       lod{ 0u };
+    TileXY    tile{ 0, 0 };
+    uint16_t  priority = 0u; // lower = higher priority (top layer / center first)
+};
+
+struct TilePageFacts {
+    PageRef  ref          = PageRef::transparent();
+    uint32_t solid_bgra   = 0u;
+    uint8_t  shift        = 0u;    // 0 = exact LOD; >0 = coarser resident ancestor
+    bool     is_opaque    = false; // every pixel has alpha == 255
+    bool     is_uniform   = false;
+    bool     missing_want = false; // requested LOD was not resident (caller should stream)
+    uint64_t pixel_hash   = 0ULL;  // stable hash of the resident tile's TileIdentity (for ContentKey)
+};
+
+// Interface queried by pure `compile_frame` so compiler has zero D3D dependency
+struct PageResolver {
+    virtual TilePageFacts resolve_color(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept = 0;
+    virtual TilePageFacts resolve_mask(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept = 0;
+    virtual PageRef       find_memo(ContentKey key) const noexcept = 0;
+    virtual PageRef       reserve_memo(ContentKey key) noexcept = 0;
+    virtual bool          frame_tile_matches(TileXY tile, Lod lod, ContentKey root_key) const noexcept = 0;
+    virtual ~PageResolver() = default;
+};
+
+struct PlannedResample {
+    ContentKey     key{};
+    PageRef        dst_memo{};
+    SurfaceId      src_sid{};
+    Lod            src_lod{ 0u };
+    int32_t        src_tx0 = 0, src_ty0 = 0, src_tx1 = 0, src_ty1 = 0;
+    int32_t        src_w   = 0, src_h   = 0;
+    int32_t        src_tiles_x = 0, src_tiles_y = 0;
+    LayerAffine2x3 inv_local{}; // dst tile local pixel (px+0.5, py+0.5) -> src_lod offscreen pixel
+    bool           use_nearest = false;
+};
+
+struct TileProgram {
+    TileXY     tile{ 0, 0 };
+    ContentKey root_key{};
+    uint32_t   op_begin = 0u;
+    uint32_t   op_count = 0u;
+    bool       exact    = true;
+};
+
+struct FramePlan {
+    std::vector<TileOp>          ops;
+    std::vector<TileProgram>     programs;
+    std::vector<StreamWant>      wants;
+    std::vector<PlannedResample> resamples;
+    uint32_t                     tiles_skipped_root_hit = 0u;
+    uint32_t                     tiles_prefix_memo_hit  = 0u;
+    uint32_t                     tiles_folder_memo_hit  = 0u;
+    uint32_t                     tiles_occluded_ops     = 0u;
+    bool                         all_exact              = true;
+    bool                         memo_exhausted         = false;
+
+    void clear() noexcept {
+        ops.clear();
+        programs.clear();
+        wants.clear();
+        resamples.clear();
+        tiles_skipped_root_hit = 0u;
+        tiles_prefix_memo_hit  = 0u;
+        tiles_folder_memo_hit  = 0u;
+        tiles_occluded_ops     = 0u;
+        all_exact              = true;
+        memo_exhausted         = false;
+    }
+};
+
+// Tracks rolling prefix hashes across frames so static prefixes & static folders
+// are memoized ONLY once they appear unchanged across >= 2 frames (zero wasted memo writes
+// on single-frame transient states, instant hit on frame 1..239!).
+struct MemoHistory {
+    // Per tile (packed (ty<<16)|tx), last frame's depth-0 prefix ContentKey after each top-level item
+    struct TileHist {
+        std::vector<ContentKey> prefix_keys;
+        std::vector<ContentKey> folder_keys;
+    };
+    Lod                                       lod{ 0u };
+    uint64_t                                  doc_id = 0ULL;
+    std::unordered_map<uint32_t, TileHist>    by_tile;
+
+    void reset(uint64_t doc, Lod l) noexcept {
+        doc_id = doc;
+        lod    = l;
+        by_tile.clear();
+    }
+
+    static uint32_t pack_xy(TileXY t) noexcept {
+        return (static_cast<uint32_t>(static_cast<uint16_t>(t.y)) << 16) |
+               static_cast<uint32_t>(static_cast<uint16_t>(t.x));
+    }
+};
+
+// ============================================================================
+// Pure Helpers: Integer Floor Div & Hashing
+// ============================================================================
+
+inline int32_t floor_div_pow2(int32_t v, int32_t shift) noexcept {
+    return v >> shift; // arithmetic shift right in C++20 is exact floor division by 2^shift!
+}
+
+inline ContentKey finish_key(const DualHasher128& h) noexcept {
+    return ContentKey{ h.a, h.b };
+}
+
+inline void hash_double(DualHasher128& h, double v) noexcept {
+    if (v == 0.0) v = 0.0; // normalize -0.0
+    uint64_t bits = 0ULL;
+    std::memcpy(&bits, &v, 8u);
+    h.add_u64(bits);
+}
+
+// ============================================================================
+// Pure Frame Compiler: FrameScene -> Per-Tile Culled Bytecode + Merkle Memos
+// ============================================================================
+
+struct CompileOptions {
+    bool enable_memo          = true;
+    bool enable_occlusion     = true;
+    bool enable_root_skip     = true;
+    bool premul_output        = true;
+};
+
+namespace detail {
+
+struct ScopeEmitter {
+    const FrameScene&         scene;
+    const SurfaceTable&       surfaces;
+    const ViewWindow&         win;
+    PageResolver&             resolver;
+    const CompileOptions&     opt;
+    FramePlan&                plan;
+    TileXY                    tile;
+    std::vector<TileOp>&      tile_ops;
+    bool                      tile_exact = true;
+    std::vector<ContentKey>*  new_prefix_keys = nullptr;
+    const std::vector<ContentKey>* prev_prefix_keys = nullptr;
+    std::vector<ContentKey>*  new_folder_keys = nullptr;
+    const std::vector<ContentKey>* prev_folder_keys = nullptr;
+
+    // Emit a Src op for a raster layer (either direct/shifted quad or affine-resampled memo page)
+    bool emit_raster_src(
+        const LayerState& ls,
+        DualHasher128&    scope_h,
+        bool&             out_opaque_full,
+        uint16_t          prio
+    ) {
+        out_opaque_full = false;
+        const SurfaceDesc* sd = surfaces.get(ls.color);
+        if (!sd || sd->num_levels == 0u) return false;
+
+        const uint8_t lod = win.lod.k;
+        const int32_t tile_px0_lod = static_cast<int32_t>(tile.x) * kTileSize;
+        const int32_t tile_py0_lod = static_cast<int32_t>(tile.y) * kTileSize;
+
+        // Path A: 2D Affine Keyframe Transform -> Derived Memo Page via cs_resample_affine
+        if ((ls.flags & kNodeHasAffine) != 0u && ls.affine_idx < scene.affines.size()) {
+            const LayerAffine2x3& fwd0 = scene.affines[ls.affine_idx]; // canvas_0 = fwd0 * local_0
+            const double det = fwd0.a * fwd0.d - fwd0.b * fwd0.c;
+            if (!std::isfinite(det) || std::abs(det) < 1e-8) return false;
+            const double inv_det = 1.0 / det;
+            const LayerAffine2x3 inv0{
+                 fwd0.d * inv_det, -fwd0.b * inv_det, (fwd0.b * fwd0.ty - fwd0.d * fwd0.tx) * inv_det,
+                -fwd0.c * inv_det,  fwd0.a * inv_det, (fwd0.c * fwd0.tx - fwd0.a * fwd0.ty) * inv_det
+            };
+
+            const double out_scale = static_cast<double>(1 << lod);
+            // Jacobian step in Level-0 source pixels per output pixel
+            const double step_x = std::hypot(inv0.a * out_scale, inv0.c * out_scale);
+            const double step_y = std::hypot(inv0.b * out_scale, inv0.d * out_scale);
+            const double step   = std::max(step_x, step_y);
+            uint8_t src_lod = 0u;
+            if (step >= 1.95) {
+                int32_t sl = static_cast<int32_t>(std::floor(std::log2(step)));
+                if (sl < 0) sl = 0;
+                const int32_t max_sl = static_cast<int32_t>(std::min<uint8_t>(kMaxLod, sd->num_levels - 1u));
+                if (sl > max_sl) sl = max_sl;
+                src_lod = static_cast<uint8_t>(sl);
+            }
+            const double inv_src_s = 1.0 / static_cast<double>(1 << src_lod);
+
+            // Map output tile pixel (px + 0.5, py + 0.5) -> Level-0 canvas -> Layer local_0 -> src_lod offscreen
+            // cx0 = (tile_px0_lod + px + 0.5) * out_scale
+            // lx_src = (inv0.a * cx0 + inv0.b * cy0 + inv0.tx - ls.ox) * inv_src_s
+            LayerAffine2x3 tile_inv{};
+            tile_inv.a  = inv0.a * out_scale * inv_src_s;
+            tile_inv.b  = inv0.b * out_scale * inv_src_s;
+            tile_inv.c  = inv0.c * out_scale * inv_src_s;
+            tile_inv.d  = inv0.d * out_scale * inv_src_s;
+            tile_inv.tx = (inv0.a * (tile_px0_lod * out_scale) + inv0.b * (tile_py0_lod * out_scale) + inv0.tx - static_cast<double>(ls.ox)) * inv_src_s;
+            tile_inv.ty = (inv0.c * (tile_px0_lod * out_scale) + inv0.d * (tile_py0_lod * out_scale) + inv0.ty - static_cast<double>(ls.oy)) * inv_src_s;
+
+            // Compute source footprint AABB in src_lod pixels (+2 px Keys bicubic margin!)
+            double min_x = 1e30, min_y = 1e30, max_x = -1e30, max_y = -1e30;
+            const double cs[2] = { 0.5, 255.5 };
+            for (int iy = 0; iy < 2; ++iy) {
+                for (int ix = 0; ix < 2; ++ix) {
+                    const double lx = tile_inv.a * cs[ix] + tile_inv.b * cs[iy] + tile_inv.tx;
+                    const double ly = tile_inv.c * cs[ix] + tile_inv.d * cs[iy] + tile_inv.ty;
+                    if (lx < min_x) min_x = lx;
+                    if (lx > max_x) max_x = lx;
+                    if (ly < min_y) min_y = ly;
+                    if (ly > max_y) max_y = ly;
+                }
+            }
+            const auto& slvl = sd->levels[src_lod];
+            const int32_t sw = (slvl.valid && slvl.w > 0) ? slvl.w : std::max<int32_t>(1, (sd->levels[0].w + (1 << src_lod) - 1) >> src_lod);
+            const int32_t sh = (slvl.valid && slvl.h > 0) ? slvl.h : std::max<int32_t>(1, (sd->levels[0].h + (1 << src_lod) - 1) >> src_lod);
+            const int32_t stx_tot = (sw + kTileSize - 1) / kTileSize;
+            const int32_t sty_tot = (sh + kTileSize - 1) / kTileSize;
+
+            const int32_t ix0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_x)) - 2);
+            const int32_t iy0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_y)) - 2);
+            const int32_t ix1 = std::min<int32_t>(sw, static_cast<int32_t>(std::ceil(max_x)) + 2);
+            const int32_t iy1 = std::min<int32_t>(sh, static_cast<int32_t>(std::ceil(max_y)) + 2);
+            if (ix0 >= ix1 || iy0 >= iy1) return false;
+
+            const int32_t stx0 = ix0 >> 8;
+            const int32_t sty0 = iy0 >> 8;
+            const int32_t stx1 = (ix1 - 1) >> 8;
+            const int32_t sty1 = (iy1 - 1) >> 8;
+
+            bool any_occ = false;
+            bool any_missing_src = false;
+            DualHasher128 rkey_h;
+            rkey_h.add_u64(0x524553414D504C45ULL);
+            rkey_h.add_u64(sd->stable_key);
+            rkey_h.add_u32(src_lod);
+            rkey_h.add_u32(static_cast<uint32_t>(tile.x));
+            rkey_h.add_u32(static_cast<uint32_t>(tile.y));
+            rkey_h.add_u32(win.lod.k);
+            hash_double(rkey_h, tile_inv.a); hash_double(rkey_h, tile_inv.b); hash_double(rkey_h, tile_inv.tx);
+            hash_double(rkey_h, tile_inv.c); hash_double(rkey_h, tile_inv.d); hash_double(rkey_h, tile_inv.ty);
+
+            for (int32_t sy = sty0; sy <= sty1; ++sy) {
+                for (int32_t sx = stx0; sx <= stx1; ++sx) {
+                    if (!sd->tile_occupied_at_lod(src_lod, sx, sy)) continue;
+                    any_occ = true;
+                    TilePageFacts f = resolver.resolve_color(ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) });
+                    if (f.missing_want) {
+                        plan.wants.push_back(StreamWant{ ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) }, prio });
+                        tile_exact = false;
+                        any_missing_src = true;
+                    }
+                    rkey_h.add_u32(static_cast<uint32_t>(sx));
+                    rkey_h.add_u32(static_cast<uint32_t>(sy));
+                    rkey_h.add_u64(f.pixel_hash);
+                    rkey_h.add_u32(f.ref.bits);
+                }
+            }
+            if (!any_occ || any_missing_src) return false;
+
+            const ContentKey rkey = finish_key(rkey_h);
+            PageRef memo_ref = opt.enable_memo ? resolver.find_memo(rkey) : PageRef::transparent();
+            if (memo_ref.is_transparent()) {
+                memo_ref = resolver.reserve_memo(rkey);
+                if (memo_ref.is_transparent()) {
+                    // Memo pool full -> signal engine to sub-batch tiles so zero layers are ever dropped!
+                    plan.memo_exhausted = true;
+                    tile_exact = false;
+                    return false;
+                }
+                PlannedResample pr{};
+                pr.key         = rkey;
+                pr.dst_memo    = memo_ref;
+                pr.src_sid     = ls.color;
+                pr.src_lod     = Lod{ src_lod };
+                pr.src_tx0     = stx0;
+                pr.src_ty0     = sty0;
+                pr.src_tx1     = stx1;
+                pr.src_ty1     = sty1;
+                pr.src_w       = sw;
+                pr.src_h       = sh;
+                pr.src_tiles_x = stx_tot;
+                pr.src_tiles_y = sty_tot;
+                pr.inv_local   = tile_inv;
+                pr.use_nearest = false;
+                plan.resamples.push_back(pr);
+            }
+
+            TileOp sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, 0u);
+            sop.quad[0] = memo_ref.bits;
+            tile_ops.push_back(sop);
+            scope_h.add_u64(rkey.lo);
+            scope_h.add_u64(rkey.hi);
+            return true;
+        }
+
+        // Path B: Direct Integer Translation (99% of layers — zero resample pass!)
+        const int32_t ox_lod = floor_div_pow2(ls.ox, lod);
+        const int32_t oy_lod = floor_div_pow2(ls.oy, lod);
+        const int32_t lx0 = tile_px0_lod - ox_lod;
+        const int32_t ly0 = tile_py0_lod - oy_lod;
+        const int32_t stx = floor_div_pow2(lx0, 8);
+        const int32_t sty = floor_div_pow2(ly0, 8);
+        const int32_t org_x0 = lx0 - (stx << 8); // 0..255
+        const int32_t org_y0 = ly0 - (sty << 8); // 0..255
+        const int32_t nx = (org_x0 == 0) ? 1 : 2;
+        const int32_t ny = (org_y0 == 0) ? 1 : 2;
+
+        const auto& lvl = sd->levels[lod];
+        const int32_t lw = (lvl.valid && lvl.w > 0) ? lvl.w : std::max<int32_t>(1, (sd->levels[0].w + (1 << lod) - 1) >> lod);
+        const int32_t lh = (lvl.valid && lvl.h > 0) ? lvl.h : std::max<int32_t>(1, (sd->levels[0].h + (1 << lod) - 1) >> lod);
+        const int32_t ltx = (lw + kTileSize - 1) / kTileSize;
+        const int32_t lty = (lh + kTileSize - 1) / kTileSize;
+
+        // Check quick occupancy before resolving pages
+        bool any_in_bounds = false;
+        for (int32_t dy = 0; dy < ny; ++dy) {
+            for (int32_t dx = 0; dx < nx; ++dx) {
+                const int32_t qtx = stx + dx;
+                const int32_t qty = sty + dy;
+                if (qtx >= 0 && qty >= 0 && qtx < ltx && qty < lty &&
+                    sd->tile_occupied_at_lod(lod, qtx, qty)) {
+                    any_in_bounds = true;
+                }
+            }
+        }
+        if (!any_in_bounds) return false;
+
+        // Resolve the 1..4 touching tiles; use uniform shift (max shift across touching quad)
+        TilePageFacts qf[4]{};
+        uint8_t max_shift = 0u;
+        bool any_non_trans = false;
+        bool all_quad_opaque = (nx == 1 && ny == 1) && (tile_px0_lod + kTileSize <= lw + ox_lod) &&
+                               (tile_py0_lod + kTileSize <= lh + oy_lod) && (lx0 >= 0) && (ly0 >= 0);
+        uint32_t solid_color = 0u;
+
+        for (int32_t dy = 0; dy < ny; ++dy) {
+            for (int32_t dx = 0; dx < nx; ++dx) {
+                const int32_t qtx = stx + dx;
+                const int32_t qty = sty + dy;
+                const int32_t qi  = dy * 2 + dx;
+                if (qtx < 0 || qty < 0 || qtx >= ltx || qty >= lty ||
+                    !sd->tile_occupied_at_lod(lod, qtx, qty)) {
+                    qf[qi].ref = PageRef::transparent();
+                    all_quad_opaque = false;
+                    continue;
+                }
+                qf[qi] = resolver.resolve_color(ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
+                if (qf[qi].missing_want) {
+                    plan.wants.push_back(StreamWant{ ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
+                    tile_exact = false;
+                }
+                if (qf[qi].shift > max_shift) max_shift = qf[qi].shift;
+                if (!qf[qi].ref.is_transparent()) {
+                    any_non_trans = true;
+                    if (qf[qi].ref.kind() == PageKind::Solid) solid_color = qf[qi].solid_bgra;
+                }
+                if (!qf[qi].is_opaque) all_quad_opaque = false;
+            }
+        }
+        if (!any_non_trans) return false;
+
+        // If any quad slot fell back to a coarser LOD (max_shift > 0), align quad to the coarser grid!
+        TileOp sop{};
+        if (max_shift == 0u) {
+            sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u,
+                               static_cast<uint16_t>(org_x0), static_cast<uint16_t>(org_y0), solid_color);
+            for (int i = 0; i < 4; ++i) sop.quad[i] = qf[i].ref.bits;
+        } else {
+            const uint8_t eff_lod = static_cast<uint8_t>(std::min<int32_t>(kMaxLod, static_cast<int32_t>(lod) + max_shift));
+            const uint8_t s = static_cast<uint8_t>(eff_lod - lod);
+            const int32_t atx = floor_div_pow2(lx0, 8 + s);
+            const int32_t aty = floor_div_pow2(ly0, 8 + s);
+            const uint16_t aox = static_cast<uint16_t>(lx0 - (atx << (8 + s)));
+            const uint16_t aoy = static_cast<uint16_t>(ly0 - (aty << (8 + s)));
+            sop = TileOp::make(OpCode::Src, 0u, 0u, s, 256u, aox, aoy, solid_color);
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    TilePageFacts af = resolver.resolve_color(ls.color, Lod{ eff_lod },
+                        TileXY{ static_cast<int16_t>(atx + dx), static_cast<int16_t>(aty + dy) });
+                    sop.quad[dy * 2 + dx] = af.ref.bits;
+                    if (af.ref.kind() == PageKind::Solid) sop.solid_bgra = af.solid_bgra;
+                }
+            }
+            all_quad_opaque = false; // never aggressively occlusion-cull on fallback LOD
+        }
+
+        tile_ops.push_back(sop);
+        out_opaque_full = all_quad_opaque;
+
+        scope_h.add_u64(sd->stable_key);
+        scope_h.add_u32(static_cast<uint32_t>(lx0));
+        scope_h.add_u32(static_cast<uint32_t>(ly0));
+        scope_h.add_u32(max_shift);
+        for (int i = 0; i < 4; ++i) {
+            scope_h.add_u64(qf[i].pixel_hash);
+            scope_h.add_u32(qf[i].ref.bits);
+        }
+        return true;
+    }
+
+    // Emit Mask ops for mask[0] / mask[1]. Returns false if mask is guaranteed 0 across this tile!
+    bool emit_masks(const LayerState& ls, DualHasher128& scope_h, uint16_t prio, bool& any_mask_active) {
+        any_mask_active = false;
+        const uint8_t lod = win.lod.k;
+        const int32_t tile_px0_lod = static_cast<int32_t>(tile.x) * kTileSize;
+        const int32_t tile_py0_lod = static_cast<int32_t>(tile.y) * kTileSize;
+        const int32_t mox_lod = floor_div_pow2(ls.mox, lod);
+        const int32_t moy_lod = floor_div_pow2(ls.moy, lod);
+
+        for (int slot = 0; slot < 2; ++slot) {
+            if (!ls.mask[slot].valid()) continue;
+            const SurfaceDesc* md = surfaces.get(ls.mask[slot]);
+            if (!md || md->num_levels == 0u) continue;
+
+            const int32_t lx0 = tile_px0_lod - mox_lod;
+            const int32_t ly0 = tile_py0_lod - moy_lod;
+            const int32_t stx = floor_div_pow2(lx0, 8);
+            const int32_t sty = floor_div_pow2(ly0, 8);
+            const int32_t org_x0 = lx0 - (stx << 8);
+            const int32_t org_y0 = ly0 - (sty << 8);
+            const int32_t nx = (org_x0 == 0) ? 1 : 2;
+            const int32_t ny = (org_y0 == 0) ? 1 : 2;
+            const auto& mlvl = md->levels[lod];
+            const int32_t mw = (mlvl.valid && mlvl.w > 0) ? mlvl.w : std::max<int32_t>(1, (md->levels[0].w + (1 << lod) - 1) >> lod);
+            const int32_t mh = (mlvl.valid && mlvl.h > 0) ? mlvl.h : std::max<int32_t>(1, (md->levels[0].h + (1 << lod) - 1) >> lod);
+            const int32_t mtx = (mw + kTileSize - 1) / kTileSize;
+            const int32_t mty = (mh + kTileSize - 1) / kTileSize;
+
+            TileOp mop = TileOp::make(OpCode::Mask, 0u, static_cast<uint8_t>(slot ? 2u : 0u), 0u, 256u,
+                                      static_cast<uint16_t>(org_x0), static_cast<uint16_t>(org_y0), 0u);
+            bool all_zero = true;
+            bool all_255  = true;
+            for (int32_t dy = 0; dy < ny; ++dy) {
+                for (int32_t dx = 0; dx < nx; ++dx) {
+                    const int32_t qtx = stx + dx;
+                    const int32_t qty = sty + dy;
+                    const int32_t qi  = dy * 2 + dx;
+                    if (qtx < 0 || qty < 0 || qtx >= mtx || qty >= mty) {
+                        const uint8_t def_a = md->def_fill;
+                        mop.quad[qi] = PageRef::solid_mask(def_a).bits;
+                        if (def_a != 0u)   all_zero = false;
+                        if (def_a != 255u) all_255  = false;
+                        continue;
+                    }
+                    TilePageFacts mf = resolver.resolve_mask(ls.mask[slot], Lod{ lod },
+                        TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
+                    if (mf.missing_want) {
+                        plan.wants.push_back(StreamWant{ ls.mask[slot], Lod{ lod },
+                            TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
+                        tile_exact = false;
+                    }
+                    mop.quad[qi] = mf.ref.bits;
+                    if (mf.ref.kind() == PageKind::SolidMask) {
+                        if (mf.ref.solid_alpha() != 0u)   all_zero = false;
+                        if (mf.ref.solid_alpha() != 255u) all_255  = false;
+                    } else if (!mf.ref.is_transparent()) {
+                        all_zero = false;
+                        all_255  = false;
+                    }
+                    scope_h.add_u64(mf.pixel_hash);
+                    scope_h.add_u32(mf.ref.bits);
+                }
+            }
+            if (all_zero) return false; // mask completely hides this layer in this tile!
+            if (!all_255) {
+                any_mask_active = true;
+                tile_ops.push_back(mop);
+            }
+        }
+        return true;
+    }
+
+    // Emit a contiguous range of sibling nodes [beg, end) inside the current scope
+    void emit_range(uint32_t beg, uint32_t end, uint32_t depth, DualHasher128& scope_h, bool is_root_scope) {
+        size_t     best_hit_op_pos  = 0u;
+        PageRef    best_hit_memo    = PageRef::transparent();
+        size_t     best_save_op_pos = 0u;
+        ContentKey best_save_key{};
+
+        uint32_t i = beg;
+        uint32_t top_item_idx = 0u;
+
+        while (i < end) {
+            const LayerState& base = scene.layers[i];
+            const uint32_t base_end = (base.kind == NodeKind::FolderInline || base.kind == NodeKind::FolderIsolated)
+                                    ? base.subtree_end : (i + 1u);
+
+            // Detect Clip-to-Layer-Below group: consecutive siblings immediately following `base` with kNodeClipped!
+            uint32_t clip_end = base_end;
+            while (clip_end < end && (scene.layers[clip_end].flags & kNodeClipped) != 0u) {
+                const LayerState& cs = scene.layers[clip_end];
+                clip_end = (cs.kind == NodeKind::FolderInline || cs.kind == NodeKind::FolderIsolated)
+                         ? cs.subtree_end : (clip_end + 1u);
+            }
+            const bool has_clip_group = (clip_end > base_end);
+
+            // Priority: higher layers get slightly smaller priority number (streamed first!)
+            const uint16_t prio = static_cast<uint16_t>(std::max<int32_t>(1, 1000 - static_cast<int32_t>(i)));
+            const size_t ops_before = tile_ops.size();
+            const DualHasher128 h_before = scope_h;
+
+            bool item_opaque_cover = false;
+
+            if (has_clip_group) {
+                // Exact CSP Clip-to-Layer-Below lowering (verified @ 0x1425ACFD0..0x1425AD3CA):
+                //   Push; draw Base (raw, comp_a=1); draw Clipped_i (comp_a=0)...; PopSrc; BaseMasks; Blend(BaseMode, BaseOpacity)
+                if (depth + 1u < kMaxStack) {
+                    tile_ops.push_back(TileOp::make(OpCode::Push));
+                    const size_t after_push = tile_ops.size();
+                    DualHasher128 grp_h;
+                    grp_h.add_u64(0x434C495047525000ULL);
+                    // Render base into empty clip buffer at 100% Normal (comp_a=1)
+                    const size_t wants_before_base = plan.wants.size();
+                    bool base_had_px = emit_single_raw_into_acc(base, i, base_end, depth + 1u, grp_h, prio);
+                    if (!base_had_px) {
+                        // If base only missed because its tiles aren't resident yet, still discover
+                        // clipped siblings' StreamWants on Pass 1 so the entire clip group uploads together!
+                        if (plan.wants.size() > wants_before_base) {
+                            uint32_t ci = base_end;
+                            while (ci < clip_end) {
+                                const LayerState& cl = scene.layers[ci];
+                                const uint32_t c_end = (cl.kind == NodeKind::FolderInline || cl.kind == NodeKind::FolderIsolated)
+                                                     ? cl.subtree_end : (ci + 1u);
+                                bool dummy_cov = false;
+                                emit_one_node(cl, ci, c_end, depth + 1u, grp_h, /*comp_a=*/0u, prio, dummy_cov);
+                                ci = c_end;
+                            }
+                        }
+                        // Base has zero resident pixels in this tile -> entire clip group produces zero pixels!
+                        tile_ops.resize(ops_before);
+                    } else {
+                        // Composite each clipped sibling onto clip buffer with comp_a = 0!
+                        uint32_t ci = base_end;
+                        while (ci < clip_end) {
+                            const LayerState& cl = scene.layers[ci];
+                            const uint32_t c_end = (cl.kind == NodeKind::FolderInline || cl.kind == NodeKind::FolderIsolated)
+                                                 ? cl.subtree_end : (ci + 1u);
+                            emit_one_node(cl, ci, c_end, depth + 1u, grp_h, /*comp_a=*/0u, prio, item_opaque_cover);
+                            ci = c_end;
+                        }
+                        item_opaque_cover = false;
+                        tile_ops.push_back(TileOp::make(OpCode::PopSrc));
+                        bool any_mk = false;
+                        if (!emit_masks(base, grp_h, prio, any_mk)) {
+                            tile_ops.resize(ops_before);
+                        } else {
+                            tile_ops.push_back(TileOp::make(OpCode::Blend, base.blend, /*comp_a=*/1u, 0u, base.opacity));
+                            scope_h.add_u64(grp_h.a);
+                            scope_h.add_u64(grp_h.b);
+                            scope_h.add_u32(base.blend);
+                            scope_h.add_u32(base.opacity);
+                        }
+                    }
+                    (void)after_push;
+                }
+            } else {
+                // Single unclipped node (or orphaned clipped node at bottom of folder -> unclipped in CSP)
+                emit_one_node(base, i, base_end, depth, scope_h, /*comp_a=*/1u, prio, item_opaque_cover);
+            }
+
+            // Opaque occlusion culling (within current scope, at depth 0):
+            // If this item completely covered the 256x256 tile with Normal 100% unmasked opaque pixels,
+            // every earlier op in this scope is dead!
+            if (opt.enable_occlusion && is_root_scope && item_opaque_cover && ops_before > 0u) {
+                plan.tiles_occluded_ops += static_cast<uint32_t>(ops_before);
+                tile_ops.erase(tile_ops.begin(), tile_ops.begin() + static_cast<ptrdiff_t>(ops_before));
+                best_hit_memo    = PageRef::transparent();
+                best_hit_op_pos  = 0u;
+                best_save_key    = ContentKey{};
+                best_save_op_pos = 0u;
+                // Rebuild scope_h from just this opaque item + tile identity (independent of anything below it,
+                // while never colliding with another (tx, ty) tile in memo_map_!)
+                DualHasher128 fresh;
+                fresh.add_u64(0x4F50415155450000ULL);
+                fresh.add_u32(static_cast<uint32_t>(tile.x));
+                fresh.add_u32(static_cast<uint32_t>(tile.y));
+                fresh.add_u32(win.lod.k);
+                fresh.add_u64(scope_h.a ^ h_before.a);
+                fresh.add_u64(scope_h.b ^ h_before.b);
+                scope_h = fresh;
+            }
+
+            // Root-scope prefix memoization (exact by construction!):
+            if (opt.enable_memo && is_root_scope && tile_exact && new_prefix_keys) {
+                const ContentKey pk = finish_key(scope_h);
+                new_prefix_keys->push_back(pk);
+                if (prev_prefix_keys && top_item_idx < prev_prefix_keys->size() &&
+                    (*prev_prefix_keys)[top_item_idx] == pk) {
+                    // This prefix has been identical across >= 2 frames!
+                    PageRef existing = resolver.find_memo(pk);
+                    if (!existing.is_transparent()) {
+                        best_hit_memo   = existing;
+                        best_hit_op_pos = tile_ops.size();
+                    } else if (tile_ops.size() >= 6u) {
+                        // Worth caching: track longest unsaved stable prefix separately from hit!
+                        best_save_key    = pk;
+                        best_save_op_pos = tile_ops.size();
+                    }
+                }
+            }
+
+            ++top_item_idx;
+            i = clip_end;
+        }
+
+        // Apply best prefix memoization at root scope (hit and save tracked separately so a
+        // longer unsaved prefix can never overwrite best_hit_op_pos and drop intermediate ops!):
+        if (opt.enable_memo && is_root_scope && tile_exact && new_prefix_keys) {
+            size_t save_pos = best_save_op_pos;
+            const bool have_hit = (!best_hit_memo.is_transparent() && best_hit_op_pos >= 2u && best_hit_op_pos <= tile_ops.size());
+            if (have_hit) {
+                // HIT! Replace all ops [0 .. best_hit_op_pos) with ONE single LoadAcc op!
+                TileOp load_op = TileOp::make(OpCode::LoadAcc);
+                load_op.quad[0] = best_hit_memo.bits;
+                tile_ops.erase(tile_ops.begin(), tile_ops.begin() + static_cast<ptrdiff_t>(best_hit_op_pos));
+                tile_ops.insert(tile_ops.begin(), load_op);
+                ++plan.tiles_prefix_memo_hit;
+                if (save_pos >= best_hit_op_pos + 6u) {
+                    save_pos = (save_pos - best_hit_op_pos) + 1u;
+                } else {
+                    save_pos = 0u;
+                }
+            }
+            if (!best_save_key.empty() && save_pos >= 6u && save_pos <= tile_ops.size()) {
+                // Stable prefix not yet saved -> reserve memo page and inject ONE SaveAcc right after it!
+                PageRef save_ref = resolver.reserve_memo(best_save_key);
+                if (!save_ref.is_transparent()) {
+                    TileOp save_op = TileOp::make(OpCode::SaveAcc);
+                    save_op.quad[0] = save_ref.bits;
+                    tile_ops.insert(tile_ops.begin() + static_cast<ptrdiff_t>(save_pos), save_op);
+                }
+            }
+        }
+    }
+
+    // Render base layer raw into empty clip buffer (100% Normal, comp_a=1, no base opacity/blend yet)
+    bool emit_single_raw_into_acc(
+        const LayerState& ls, uint32_t idx, uint32_t sub_end, uint32_t depth,
+        DualHasher128& grp_h, uint16_t prio
+    ) {
+        if (ls.kind == NodeKind::Paper) {
+            const uint32_t bgra = (ls.paper_bgr & 0x00FFFFFFu) | 0xFF000000u;
+            TileOp sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, bgra);
+            sop.quad[0] = PageRef::solid().bits;
+            tile_ops.push_back(sop);
+            tile_ops.push_back(TileOp::make(OpCode::Blend, 0u, 1u, 0u, 256u));
+            grp_h.add_u32(bgra);
+            return true;
+        }
+        if (ls.kind == NodeKind::Raster) {
+            bool dummy_op = false;
+            if (!emit_raster_src(ls, grp_h, dummy_op, prio)) return false;
+            tile_ops.push_back(TileOp::make(OpCode::Blend, 0u, 1u, 0u, 256u));
+            return true;
+        }
+        // Folder as clip base: emit its children into the clip buffer
+        const size_t before = tile_ops.size();
+        emit_range(idx + 1u, sub_end, depth, grp_h, /*is_root_scope=*/false);
+        return tile_ops.size() > before;
+    }
+
+    void emit_one_node(
+        const LayerState& ls, uint32_t idx, uint32_t sub_end, uint32_t depth,
+        DualHasher128& scope_h, uint8_t comp_a, uint16_t prio, bool& out_opaque_cover
+    ) {
+        out_opaque_cover = false;
+        if (ls.opacity == 0u) return;
+
+        if (ls.kind == NodeKind::Paper) {
+            const uint32_t bgra = (ls.paper_bgr & 0x00FFFFFFu) | 0xFF000000u;
+            TileOp sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, bgra);
+            sop.quad[0] = PageRef::solid().bits;
+            tile_ops.push_back(sop);
+            bool any_mk = false;
+            if (!emit_masks(ls, scope_h, prio, any_mk)) {
+                tile_ops.pop_back();
+                return;
+            }
+            tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, comp_a, 0u, ls.opacity));
+            scope_h.add_u32(0x50415052u);
+            scope_h.add_u32(bgra);
+            scope_h.add_u32(ls.blend);
+            scope_h.add_u32(ls.opacity);
+            if (comp_a != 0u && ls.blend == 0u && ls.opacity >= 256u && !any_mk) {
+                out_opaque_cover = true;
+            }
+            return;
+        }
+
+        if (ls.kind == NodeKind::FolderInline) {
+            emit_range(idx + 1u, sub_end, depth, scope_h, /*is_root_scope=*/false);
+            return;
+        }
+
+        if (ls.kind == NodeKind::FolderIsolated) {
+            if (depth + 1u >= kMaxStack) return;
+            const size_t ops_before = tile_ops.size();
+            tile_ops.push_back(TileOp::make(OpCode::Push));
+            DualHasher128 fh;
+            fh.add_u64(0x464F4C4445520000ULL);
+            fh.add_u64(ls.layer_id);
+            fh.add_u32(static_cast<uint32_t>(tile.x));
+            fh.add_u32(static_cast<uint32_t>(tile.y));
+            fh.add_u32(win.lod.k);
+            emit_range(idx + 1u, sub_end, depth + 1u, fh, /*is_root_scope=*/false);
+            if (tile_ops.size() == ops_before + 1u) {
+                // Empty folder in this tile -> drop Push completely!
+                tile_ops.resize(ops_before);
+                return;
+            }
+            tile_ops.push_back(TileOp::make(OpCode::PopSrc));
+
+            // Isolated folder memoization (exact by construction — independent of backdrop!)
+            if (opt.enable_memo && tile_exact && new_folder_keys) {
+                const ContentKey fk = finish_key(fh);
+                new_folder_keys->push_back(fk);
+                PageRef fmemo = resolver.find_memo(fk);
+                if (!fmemo.is_transparent()) {
+                    // HIT! Collapse entire folder Push..PopSrc into ONE single Src(fmemo)!
+                    tile_ops.resize(ops_before);
+                    TileOp fsrc = TileOp::make(OpCode::Src);
+                    fsrc.quad[0] = fmemo.bits;
+                    tile_ops.push_back(fsrc);
+                    ++plan.tiles_folder_memo_hit;
+                } else if (prev_folder_keys && (tile_ops.size() - ops_before) >= 6u) {
+                    // Was this exact folder key seen on the previous frame?
+                    bool seen_prev = false;
+                    for (const auto& pk : *prev_folder_keys) {
+                        if (pk == fk) { seen_prev = true; break; }
+                    }
+                    if (seen_prev) {
+                        PageRef fsave = resolver.reserve_memo(fk);
+                        if (!fsave.is_transparent()) {
+                            TileOp save_op = TileOp::make(OpCode::SaveSrc);
+                            save_op.quad[0] = fsave.bits;
+                            tile_ops.push_back(save_op);
+                        }
+                    }
+                }
+            }
+
+            bool any_mk = false;
+            if (!emit_masks(ls, fh, prio, any_mk)) {
+                tile_ops.resize(ops_before);
+                return;
+            }
+            tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, comp_a, 0u, ls.opacity));
+            scope_h.add_u64(fh.a);
+            scope_h.add_u64(fh.b);
+            scope_h.add_u32(ls.blend);
+            scope_h.add_u32(ls.opacity);
+            return;
+        }
+
+        // Leaf Raster
+        const size_t ops_before = tile_ops.size();
+        bool src_opaque = false;
+        if (!emit_raster_src(ls, scope_h, src_opaque, prio)) return;
+        bool any_mk = false;
+        if (!emit_masks(ls, scope_h, prio, any_mk)) {
+            tile_ops.resize(ops_before);
+            return;
+        }
+        tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, comp_a, 0u, ls.opacity));
+        scope_h.add_u32(ls.blend);
+        scope_h.add_u32(ls.opacity);
+        scope_h.add_u32(comp_a);
+        if (comp_a != 0u && src_opaque && ls.blend == 0u && ls.opacity >= 256u && !any_mk) {
+            out_opaque_cover = true;
+        }
+    }
+};
+
+} // namespace detail
+
+inline void compile_frame(
+    const FrameScene&     scene,
+    const SurfaceTable&   surfaces,
+    const ViewWindow&     win,
+    PageResolver&         resolver,
+    MemoHistory&          history,
+    const CompileOptions& opt,
+    FramePlan&            out_plan
+) {
+    out_plan.clear();
+    if (win.empty() || scene.ineligible.any()) return;
+
+    if (history.doc_id != scene.doc_id || history.lod != win.lod) {
+        history.reset(scene.doc_id, win.lod);
+    }
+
+    std::vector<TileOp> tile_ops;
+    tile_ops.reserve(256u);
+
+    for (int32_t ty = win.t0.y; ty < win.t1.y; ++ty) {
+        for (int32_t tx = win.t0.x; tx < win.t1.x; ++tx) {
+            tile_ops.clear();
+            TileXY txy{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+            const uint32_t tpack = MemoHistory::pack_xy(txy);
+            auto& th = history.by_tile[tpack];
+
+            std::vector<ContentKey> next_prefix;
+            std::vector<ContentKey> next_folder;
+            next_prefix.reserve(th.prefix_keys.size());
+            next_folder.reserve(th.folder_keys.size());
+
+            DualHasher128 root_h;
+            root_h.add_u64(0x524F4F5454494C45ULL);
+            root_h.add_u32(static_cast<uint32_t>(tx));
+            root_h.add_u32(static_cast<uint32_t>(ty));
+            root_h.add_u32(win.lod.k);
+
+            const size_t resamp_before_tile = out_plan.resamples.size();
+            detail::ScopeEmitter em{
+                scene, surfaces, win, resolver, opt, out_plan, txy, tile_ops, true,
+                &next_prefix, &th.prefix_keys, &next_folder, &th.folder_keys
+            };
+            em.emit_range(0u, static_cast<uint32_t>(scene.layers.size()), 0u, root_h, /*is_root_scope=*/true);
+
+            // Include output premul mode in root_key ONLY (after prefix keys are finalized)
+            // so switching between premul display and straight-alpha parity dump never root-skips stale alpha!
+            root_h.add_u32(opt.premul_output ? 0x5052454Du : 0x53545241u);
+            const ContentKey root_key = finish_key(root_h);
+            if (!em.tile_exact) out_plan.all_exact = false;
+
+            if (em.tile_exact) {
+                th.prefix_keys = std::move(next_prefix);
+                th.folder_keys = std::move(next_folder);
+            }
+
+            // Root-key hit: frame canvas ALREADY holds exact pixels for this 256x256 tile!
+            // Drop any newly queued resamples for this skipped tile (commit_dispatched_memos rolls back unused memo slots).
+            if (opt.enable_root_skip && em.tile_exact &&
+                resolver.frame_tile_matches(txy, win.lod, root_key)) {
+                out_plan.resamples.resize(resamp_before_tile);
+                ++out_plan.tiles_skipped_root_hit;
+                continue;
+            }
+
+            tile_ops.push_back(TileOp::make(OpCode::Store));
+
+            TileProgram prog{};
+            prog.tile     = txy;
+            prog.root_key = root_key;
+            prog.op_begin = static_cast<uint32_t>(out_plan.ops.size());
+            prog.op_count = static_cast<uint32_t>(tile_ops.size());
+            prog.exact    = em.tile_exact;
+
+            out_plan.ops.insert(out_plan.ops.end(), tile_ops.begin(), tile_ops.end());
+            out_plan.programs.push_back(prog);
+        }
+    }
+
+    // Deduplicate & sort StreamWants by priority so top/visible tiles stream first!
+    if (!out_plan.wants.empty()) {
+        std::sort(out_plan.wants.begin(), out_plan.wants.end(), [](const StreamWant& a, const StreamWant& b) {
+            if (a.priority != b.priority) return a.priority < b.priority;
+            if (a.sid.v != b.sid.v)       return a.sid.v < b.sid.v;
+            if (a.lod.k != b.lod.k)       return a.lod.k < b.lod.k;
+            if (a.tile.y != b.tile.y)     return a.tile.y < b.tile.y;
+            return a.tile.x < b.tile.x;
+        });
+        out_plan.wants.erase(std::unique(out_plan.wants.begin(), out_plan.wants.end(),
+            [](const StreamWant& a, const StreamWant& b) {
+                return a.sid == b.sid && a.lod == b.lod && a.tile == b.tile;
+            }), out_plan.wants.end());
+    }
+}
+
+// ============================================================================
+// Pure CPU Reference Interpreter (Executes IDENTICAL TileOp Bytecode & gp_blend_pixel!)
+// Used for exhaustive bit-exact GPU-vs-CPU parity testing without needing CSP!
+// ============================================================================
+
+struct CpuPageStore {
+    std::unordered_map<uint32_t, std::vector<uint32_t>> color_pages; // PageRef.bits -> 65536 BGRA32
+    std::unordered_map<uint32_t, std::vector<uint8_t>>  mask_pages;  // PageRef.bits -> 65536 A8
+
+    uint32_t load_color(PageRef ref, uint32_t lx, uint32_t ly, uint32_t solid_bgra) const noexcept {
+        const PageKind k = ref.kind();
+        if (k == PageKind::Transparent) return 0u;
+        if (k == PageKind::Solid)       return solid_bgra;
+        auto it = color_pages.find(ref.bits);
+        if (it == color_pages.end() || it->second.size() < 65536u) return 0u;
+        return it->second[(ly & 255u) * 256u + (lx & 255u)];
+    }
+
+    uint32_t load_mask(PageRef ref, uint32_t lx, uint32_t ly) const noexcept {
+        const PageKind k = ref.kind();
+        if (k == PageKind::Transparent) return 0u;
+        if (k == PageKind::SolidMask)   return ref.solid_alpha();
+        if (k == PageKind::Mask) {
+            auto it = mask_pages.find(ref.bits);
+            if (it == mask_pages.end() || it->second.size() < 65536u) return 0u;
+            return it->second[(ly & 255u) * 256u + (lx & 255u)];
+        }
+        auto it = color_pages.find(ref.bits);
+        if (it == color_pages.end() || it->second.size() < 65536u) return 0u;
+        return (it->second[(ly & 255u) * 256u + (lx & 255u)] >> 24) & 0xFFu;
+    }
+
+    void store_memo(PageRef ref, uint32_t lx, uint32_t ly, uint32_t px) {
+        if (ref.kind() != PageKind::Memo) return;
+        auto& vec = color_pages[ref.bits];
+        if (vec.size() < 65536u) vec.assign(65536u, 0x00FFFFFFu);
+        vec[(ly & 255u) * 256u + (lx & 255u)] = px;
+    }
+};
+
+inline void ref_interpret_tile(
+    const TileProgram&          prog,
+    std::span<const TileOp>     all_ops,
+    CpuPageStore&               store,
+    std::vector<uint32_t>&      out_bgra_256x256
+) {
+    out_bgra_256x256.assign(65536u, 0x00FFFFFFu);
+    for (uint32_t py = 0u; py < 256u; ++py) {
+        for (uint32_t px = 0u; px < 256u; ++px) {
+            uint32_t acc = 0x00FFFFFFu;
+            uint32_t src = 0u;
+            uint32_t mk1 = 255u;
+            uint32_t mk2 = 255u;
+            uint32_t sp  = 0u;
+            uint32_t stack[8]{ 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu,
+                               0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu, 0x00FFFFFFu };
+
+            for (uint32_t i = 0u; i < prog.op_count; ++i) {
+                const TileOp& o = all_ops[prog.op_begin + i];
+                const OpCode  op    = o.op();
+                const uint8_t shift = o.shift();
+                switch (op) {
+                    case OpCode::Src: {
+                        const uint32_t sx = (static_cast<uint32_t>(o.org_x()) + px) >> shift;
+                        const uint32_t sy = (static_cast<uint32_t>(o.org_y()) + py) >> shift;
+                        const uint32_t qi = (((sy >> 8) & 1u) << 1) | ((sx >> 8) & 1u);
+                        src = store.load_color(PageRef{ o.quad[qi] }, sx & 255u, sy & 255u, o.solid_bgra);
+                        mk1 = 255u;
+                        mk2 = 255u;
+                        break;
+                    }
+                    case OpCode::Mask: {
+                        const uint32_t sx = (static_cast<uint32_t>(o.org_x()) + px) >> shift;
+                        const uint32_t sy = (static_cast<uint32_t>(o.org_y()) + py) >> shift;
+                        const uint32_t qi = (((sy >> 8) & 1u) << 1) | ((sx >> 8) & 1u);
+                        const uint32_t mv = store.load_mask(PageRef{ o.quad[qi] }, sx & 255u, sy & 255u);
+                        if ((o.flags() & 2u) == 0u) mk1 = mv;
+                        else                        mk2 = mv;
+                        break;
+                    }
+                    case OpCode::Blend: {
+                        acc = gp_blend_pixel(acc, src, o.blend(), o.opacity(), mk1, mk2, o.flags() & 1u);
+                        break;
+                    }
+                    case OpCode::Push: {
+                        if (sp < 8u) {
+                            stack[sp++] = acc;
+                            acc = 0x00FFFFFFu;
+                        }
+                        break;
+                    }
+                    case OpCode::PopSrc: {
+                        if (sp > 0u) {
+                            src = acc;
+                            acc = stack[--sp];
+                            mk1 = 255u;
+                            mk2 = 255u;
+                        }
+                        break;
+                    }
+                    case OpCode::LoadAcc: {
+                        acc = store.load_color(PageRef{ o.quad[0] }, px, py, o.solid_bgra);
+                        break;
+                    }
+                    case OpCode::SaveAcc: {
+                        store.store_memo(PageRef{ o.quad[0] }, px, py, acc);
+                        break;
+                    }
+                    case OpCode::SaveSrc: {
+                        store.store_memo(PageRef{ o.quad[0] }, px, py, src);
+                        break;
+                    }
+                    case OpCode::Store: {
+                        out_bgra_256x256[py * 256u + px] = acc;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pure Total & Idempotent Session Lifecycle State Machine
+// ============================================================================
+
+enum class SessionPhase : uint8_t {
+    Idle        = 0u,
+    Armed       = 1u, // Pre-render suppressed; waiting for first GPU frame; NO DComp attached yet
+    Playing     = 2u, // Canvas-scoped DComp lease active; GPU renders frames directly
+    SettlePaint = 3u, // Stop requested; visual still holds last GPU frame while CSP paints 1 GDI settle frame
+    SettleBlit  = 4u, // CPU settle paint done; waiting for ScreenBlit to land in GDI before detaching DComp
+};
+
+enum class SessionEvent : uint8_t {
+    PlayStartEligible,
+    PlayStartRefused,
+    PlayStartFailed,
+    FirstFrameReady,
+    FrameRendered,
+    FrameFailed,
+    PlayStop,
+    SettlePaintDone,
+    SettleBlitDone,
+    SettleTimeout,
+    DisableOrStockMode,
+    DeviceLost,
+    Shutdown,
+};
+
+struct SessionEffects {
+    bool acquire_lease     = false;
+    bool release_lease     = false;
+    bool flush_dwm         = false;
+    bool invalidate_canvas = false;
+    bool release_vram      = false;
+};
+
+struct SessionState {
+    SessionPhase phase      = SessionPhase::Idle;
+    uint64_t     doc_id     = 0ULL;
+    bool         lease_held = false;
+    uint64_t     frames     = 0ULL;
+};
+
+inline SessionState reduce_session(SessionState s, SessionEvent ev, SessionEffects& eff) noexcept {
+    eff = SessionEffects{};
+    switch (ev) {
+        case SessionEvent::DisableOrStockMode:
+        case SessionEvent::DeviceLost:
+        case SessionEvent::Shutdown:
+            if (s.lease_held) {
+                eff.release_lease     = true;
+                eff.invalidate_canvas = true;
+            }
+            eff.release_vram = true;
+            s.phase      = SessionPhase::Idle;
+            s.lease_held = false;
+            s.doc_id     = 0ULL;
+            return s;
+
+        case SessionEvent::PlayStartEligible:
+            if (s.phase == SessionPhase::Idle || s.phase == SessionPhase::SettlePaint || s.phase == SessionPhase::SettleBlit) {
+                s.phase = s.lease_held ? SessionPhase::Playing : SessionPhase::Armed;
+            }
+            return s;
+
+        case SessionEvent::PlayStartRefused:
+            return s;
+
+        case SessionEvent::PlayStartFailed:
+            if (s.phase == SessionPhase::Armed) {
+                s.phase = SessionPhase::Idle;
+            }
+            return s;
+
+        case SessionEvent::FirstFrameReady:
+            if (s.phase == SessionPhase::Armed) {
+                s.phase = SessionPhase::Playing;
+                if (!s.lease_held) {
+                    s.lease_held      = true;
+                    eff.acquire_lease = true;
+                }
+                ++s.frames;
+            } else if (s.phase == SessionPhase::Playing) {
+                ++s.frames;
+            }
+            return s;
+
+        case SessionEvent::FrameRendered:
+            if (s.phase == SessionPhase::Playing) {
+                ++s.frames;
+            }
+            return s;
+
+        case SessionEvent::FrameFailed:
+        case SessionEvent::PlayStop:
+            if (s.phase == SessionPhase::Playing && s.lease_held) {
+                s.phase               = SessionPhase::SettlePaint;
+                eff.invalidate_canvas = true;
+            } else if (s.phase == SessionPhase::Armed) {
+                s.phase = SessionPhase::Idle;
+            }
+            return s;
+
+        case SessionEvent::SettlePaintDone:
+            if (s.phase == SessionPhase::SettlePaint) {
+                s.phase = SessionPhase::SettleBlit;
+            }
+            return s;
+
+        case SessionEvent::SettleBlitDone:
+            if (s.phase == SessionPhase::SettleBlit || s.phase == SessionPhase::SettlePaint) {
+                s.phase = SessionPhase::Idle;
+                if (s.lease_held) {
+                    s.lease_held      = false;
+                    eff.flush_dwm     = true;
+                    eff.release_lease = true;
+                }
+            }
+            return s;
+
+        case SessionEvent::SettleTimeout:
+            if (s.phase == SessionPhase::SettlePaint || s.phase == SessionPhase::SettleBlit) {
+                s.phase = SessionPhase::Idle;
+                if (s.lease_held) {
+                    s.lease_held          = false;
+                    eff.release_lease     = true;
+                    eff.invalidate_canvas = true;
+                }
+            }
+            return s;
+    }
+    return s;
+}
+
+} // namespace csp_turbo::gp

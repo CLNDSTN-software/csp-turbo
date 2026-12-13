@@ -45,6 +45,7 @@ struct AutoBenchCallbacks {
     void (*flush_telemetry)() noexcept;
     void (*start_hotspot_burst)(const char* out_path, uint32_t max_samples, uint32_t timeout_ms, bool any_msg) noexcept;
     void (*stop_hotspot_burst)() noexcept;
+    void (*run_cold_play_bench)(const char* name, int do_profile, int dump_frames, char* resp, size_t resp_cap) noexcept;
 };
 
 struct DxgiFrameRec {
@@ -1953,6 +1954,22 @@ private:
                     st.pct_le_8_5ms, st.pct_le_12ms, st.pct_gt_16_7ms,
                     csv_buf, mid_buf
                 );
+            }
+            write_result_atomic(resp);
+            return;
+        }
+
+        if (std::strcmp(tok[0], "cold_play_bench") == 0) {
+            const char* name       = (nt >= 2) ? tok[1] : "cold";
+            const int   do_profile = (nt >= 3) ? std::atoi(tok[2]) : 0;
+            const int   dump_f     = (nt >= 4) ? std::atoi(tok[3]) : 0;
+            char resp[4096]{};
+            if (cbs_.run_cold_play_bench) {
+                paths::ensure_log_dir();
+                CreateDirectoryW(out_dir(), nullptr);
+                cbs_.run_cold_play_bench(name, do_profile, dump_f, resp, sizeof(resp));
+            } else {
+                std::snprintf(resp, sizeof(resp), "ERR no run_cold_play_bench callback\n");
             }
             write_result_atomic(resp);
             return;
