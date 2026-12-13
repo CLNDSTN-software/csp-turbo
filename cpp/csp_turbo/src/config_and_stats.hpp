@@ -307,6 +307,10 @@ struct TurboConfigExt {
     uint32_t gpu_playback_lut_vram_mb       = 32u;  // 8..256 MB LutBank + proof LUT VRAM reserve (PR 2A+)
     // v1.0.3 Experimental (General / Layer palette): dim the eye icon of layers with no canvas data
     bool     exp_dim_empty_layer_eye        = true;
+    // v1.0.4 Experimental (Tools / Shift-Line Pressure): hold a modifier to snap Point B to an angle step
+    bool     shift_line_angle_snap          = true;
+    uint32_t shift_line_snap_mod            = 0u;   // 0 = Ctrl, 1 = Alt
+    uint32_t shift_line_snap_deg_x10        = 150u; // tenths of a degree, 10..900 (default 15.0 deg)
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1057,6 +1061,11 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.gpu_playback_lut_vram_mb       = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_lut_vram_mb", 32, ini_path), 8, 256));
     ext.exp_dim_empty_layer_eye        = GetPrivateProfileIntW(L"csp_turbo", L"exp_dim_empty_layer_eye", 1, ini_path) != 0;
+    ext.shift_line_angle_snap          = GetPrivateProfileIntW(L"csp_turbo", L"shift_line_angle_snap", 1, ini_path) != 0;
+    ext.shift_line_snap_mod            = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"shift_line_snap_mod", 0, ini_path), 0, 1));
+    ext.shift_line_snap_deg_x10        = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"shift_line_snap_deg_x10", 150, ini_path), 10, 900));
     return ext;
 }
 
@@ -1251,6 +1260,9 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("gpu_playback_mat_budget_ms",          std::min<uint32_t>(ext->gpu_playback_mat_budget_ms, 16u));
         add_u32 ("gpu_playback_lut_vram_mb",            std::clamp<uint32_t>(ext->gpu_playback_lut_vram_mb, 8u, 256u));
         add_bool("exp_dim_empty_layer_eye",             ext->exp_dim_empty_layer_eye);
+        add_bool("shift_line_angle_snap",               ext->shift_line_angle_snap);
+        add_u32 ("shift_line_snap_mod",                 std::min<uint32_t>(ext->shift_line_snap_mod, 1u));
+        add_u32 ("shift_line_snap_deg_x10",             std::clamp<uint32_t>(ext->shift_line_snap_deg_x10, 10u, 900u));
     }
 
     std::string existing;

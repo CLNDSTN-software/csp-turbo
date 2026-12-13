@@ -11331,7 +11331,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_feature_mask) == 764u, "gpu_playback_feature_mask must be appended at the end!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_mat_budget_ms) == 768u, "gpu_playback_mat_budget_ms offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_lut_vram_mb) == 772u, "gpu_playback_lut_vram_mb offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 780u, "TurboConfigExt size unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 788u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -14801,11 +14801,267 @@ static int run_shift_line_pressure_tests() {
                 "stab bypass false on null inout_ev_type");
             chk(deng.cancel_deferred(), "cleanup deferred after stab bypass test");
         }
+
+        // ------------------------------------------------------------------
+        // v1.0.4 Angle snap while holding the snap modifier (Ctrl / Alt)
+        // ------------------------------------------------------------------
+        {
+            static int s_snap_down_vk = 0;
+            deng.set_key_query_for_test(+[](int vk) noexcept -> bool { return s_snap_down_vk != 0 && vk == s_snap_down_vk; });
+            const double kAx = 100.0, kAy = 100.0;
+            std::memcpy(prev_pt_buf + 0x00, &kAx, sizeof(double));
+            std::memcpy(prev_pt_buf + 0x08, &kAy, sizeof(double));
+            const double kBx = 200.0, kBy = 130.0;               // 16.70 deg, r = 104.403
+            const double kR  = std::hypot(kBx - kAx, kBy - kAy);
+            const double kPi = 3.14159265358979323846;
+            const double kSx = kAx + kR * std::cos(15.0 * kPi / 180.0);
+            const double kSy = kAy + kR * std::sin(15.0 * kPi / 180.0);
+            const ShiftLinePressureConfig cfg_snap{ true, 1u, 100u, true, 0u, 150u };
+
+            auto shift_tap = [&](const ShiftLinePressureConfig& cfg, int vk_at_down, int vk_at_up, int64_t ts0) {
+                sim = SimCounters{};
+                set_shift_held(true);
+                s_snap_down_vk = vk_at_down;
+                int32_t h = 0;
+                auto d  = make_full_ev(kBx, kBy, 0.05, 2, ts0);
+                auto m1 = make_full_ev(kBx + 0.5, kBy, 0.30, 2, ts0 + 8);
+                auto m2 = make_full_ev(kBx + 1.0, kBy, 0.80, 2, ts0 + 16);
+                auto m3 = make_full_ev(kBx + 1.0, kBy, 0.45, 2, ts0 + 24);
+                auto u  = make_full_ev(kBx + 1.0, kBy, 0.00, 2, ts0 + 32);
+                sim_down(d, 500.0, 500.0, cfg, h);
+                sim_drag(m1, 500.5, 500.0, cfg);
+                sim_drag(m2, 501.0, 500.0, cfg);
+                sim_drag(m3, 501.0, 500.0, cfg);
+                s_snap_down_vk = vk_at_up;
+                sim_up(u, cfg, h);
+            };
+
+            // Shift+Ctrl tap: commits at snapped Point B with peak pressure intact, distance preserved.
+            const uint64_t snaps0 = deng.stats().angle_snaps;
+            shift_tap(cfg_snap, VK_CONTROL, VK_CONTROL, 5000);
+            chk(sim.down_calls == 1 && sim.straight_calls == 1, "snap tap: one replayed down + one straight line");
+            chk(approx(sim.last_down_x, kSx, 1e-9) && approx(sim.last_down_y, kSy, 1e-9), "snap tap: Point B snapped to 15 deg");
+            chk(approx(std::hypot(sim.last_down_x - kAx, sim.last_down_y - kAy), kR, 1e-9), "snap tap: A->B distance preserved");
+            chk(approx(sim.last_down_p, 0.80, 1e-9) && approx(denv.obs_b, 0.80f, 1e-6), "snap tap: peak pressure kept at Point B");
+            chk(approx(sim.last_up_x, kSx, 1e-9), "snap tap: MouseUp pinned at snapped Point B");
+            chk(deng.stats().angle_snaps == snaps0 + 1u, "snap tap: angle_snaps counter +1");
+
+            // Releasing Ctrl before pen-up commits the raw (unsnapped) Point B.
+            shift_tap(cfg_snap, VK_CONTROL, 0, 6000);
+            chk(approx(sim.last_down_x, kBx, 1e-12) && approx(sim.last_down_y, kBy, 1e-12), "snap released before up: raw Point B");
+            chk(approx(sim.last_down_p, 0.80, 1e-9), "snap released before up: peak pressure kept");
+            chk(deng.stats().angle_snaps == snaps0 + 1u, "snap released before up: no snap counted");
+
+            // Pressing Ctrl after pen-down (before up) still snaps.
+            shift_tap(cfg_snap, 0, VK_CONTROL, 7000);
+            chk(approx(sim.last_down_x, kSx, 1e-9) && approx(sim.last_down_y, kSy, 1e-9), "snap pressed mid-press: snapped Point B");
+
+            // Fast Shift+Ctrl tap (down + up, no drag packets).
+            {
+                sim = SimCounters{};
+                set_shift_held(true);
+                s_snap_down_vk = VK_CONTROL;
+                int32_t h = 0;
+                auto d = make_full_ev(kBx, kBy, 0.55, 2, 8000);
+                auto u = make_full_ev(kBx, kBy, 0.00, 2, 8010);
+                sim_down(d, 600.0, 600.0, cfg_snap, h);
+                sim_up(u, cfg_snap, h);
+                chk(sim.straight_calls == 1 && approx(sim.last_down_x, kSx, 1e-9) && approx(sim.last_down_y, kSy, 1e-9),
+                    "fast Shift+Ctrl tap: snapped Point B");
+                chk(approx(sim.last_down_p, 0.55, 1e-9), "fast Shift+Ctrl tap: down pressure kept");
+            }
+
+            // Shift+Ctrl drag past threshold: drag-commit replays at the snapped Point B.
+            {
+                sim = SimCounters{};
+                set_shift_held(true);
+                s_snap_down_vk = VK_CONTROL;
+                int32_t h = 0;
+                auto d  = make_full_ev(kBx, kBy, 0.20, 2, 9000);
+                auto m1 = make_full_ev(kBx, kBy, 0.70, 2, 9008);
+                auto m2 = make_full_ev(kBx + 40.0, kBy, 0.60, 2, 9016);
+                auto u  = make_full_ev(kBx + 40.0, kBy, 0.00, 2, 9024);
+                sim_down(d, 700.0, 700.0, cfg_snap, h);
+                sim_drag(m1, 700.0, 700.0, cfg_snap);
+                sim_drag(m2, 740.0, 700.0, cfg_snap);
+                chk(sim.down_calls == 1 && approx(sim.last_down_x, kSx, 1e-9) && approx(sim.last_down_y, kSy, 1e-9),
+                    "drag-commit: snapped Point B");
+                chk(approx(sim.last_down_p, 0.70, 1e-9), "drag-commit: peak pressure kept");
+                chk(approx(sim.last_drag_x, kBx + 40.0, 1e-12), "drag-commit: freehand drag forwarded unpatched");
+                sim_up(u, cfg_snap, h);
+            }
+
+            // Alt as the snap modifier: Alt snaps, Ctrl does not.
+            const ShiftLinePressureConfig cfg_alt{ true, 1u, 100u, true, ShiftLinePressureEngine::kSnapModAlt, 450u };
+            shift_tap(cfg_alt, VK_MENU, VK_MENU, 10000);
+            chk(approx(sim.last_down_x, kBx, 1e-12) == false &&
+                approx(std::atan2(sim.last_down_y - kAy, sim.last_down_x - kAx), 0.0, 1e-12),
+                "Alt snap at 45 deg step: 16.7 deg -> 0 deg");
+            shift_tap(cfg_alt, VK_CONTROL, VK_CONTROL, 11000);
+            chk(approx(sim.last_down_x, kBx, 1e-12) && approx(sim.last_down_y, kBy, 1e-12), "Alt mode ignores Ctrl");
+
+            // Disabled angle snap / Stock Mode (cfg.enabled=false): exact stock behavior.
+            const ShiftLinePressureConfig cfg_nosnap{ true, 1u, 100u, false, 0u, 150u };
+            shift_tap(cfg_nosnap, VK_CONTROL, VK_CONTROL, 12000);
+            chk(approx(sim.last_down_x, kBx, 1e-12) && approx(sim.last_down_y, kBy, 1e-12), "angle snap OFF: raw Point B");
+            {
+                sim = SimCounters{};
+                set_shift_held(true);
+                s_snap_down_vk = VK_CONTROL;
+                const ShiftLinePressureConfig cfg_stock{ false, 1u, 100u, true, 0u, 150u };
+                int32_t h = 0;
+                auto d = make_full_ev(kBx, kBy, 0.55, 2, 13000);
+                chk(!deng.try_begin_deferred_shift_down(&tool, &d, 0, 0, cfg_stock.enabled), "Stock Mode: no deferral");
+                chk(!deng.has_deferred(), "Stock Mode: nothing deferred");
+                (void)h;
+            }
+
+            // Mouse input never defers, so it is never snapped (stock passthrough).
+            {
+                set_shift_held(true);
+                s_snap_down_vk = VK_CONTROL;
+                auto d = make_full_ev(kBx, kBy, 1.0, 1, 14000);
+                chk(!deng.try_begin_deferred_shift_down(&tool, &d, 0, 0, true), "mouse: no deferral, no snap");
+            }
+
+            // Missing PrevPts Point A: no snap (cannot know direction), stock commit.
+            {
+                FakePrevPtsVec saved = prev_vec;
+                uint8_t tiny[0x10]{};
+                // Too-short vector (< one 0x20 origin) => has_csp_prev_pts fails => no deferral at all.
+                prev_vec = FakePrevPtsVec{ tiny, tiny + sizeof(tiny) };
+                set_shift_held(true);
+                auto d = make_full_ev(kBx, kBy, 0.5, 2, 15000);
+                chk(!deng.try_begin_deferred_shift_down(&tool, &d, 0, 0, true), "no Point A: no deferral");
+                prev_vec = saved;
+            }
+
+            // CSP modifier-key-table rewrite (Shift+Ctrl / Shift+Alt -> Shift on PWBrushTool only).
+            using SLE = ShiftLinePressureEngine;
+            chk(SLE::rewrite_snap_modifier_mask(0x03u, true,  cfg_snap) == 0x01u, "mask: Shift+Ctrl on brush -> Shift");
+            chk(SLE::rewrite_snap_modifier_mask(0x03u, false, cfg_snap) == 0x03u, "mask: Shift+Ctrl on non-brush untouched");
+            chk(SLE::rewrite_snap_modifier_mask(0x02u, true,  cfg_snap) == 0x02u, "mask: plain Ctrl untouched (Object tool still works)");
+            chk(SLE::rewrite_snap_modifier_mask(0x04u, true,  cfg_snap) == 0x04u, "mask: plain Alt untouched (Eyedropper still works)");
+            chk(SLE::rewrite_snap_modifier_mask(0x07u, true,  cfg_snap) == 0x07u, "mask: Shift+Ctrl+Alt untouched");
+            chk(SLE::rewrite_snap_modifier_mask(0x05u, true,  cfg_snap) == 0x05u, "mask: Shift+Alt untouched in Ctrl mode");
+            chk(SLE::rewrite_snap_modifier_mask(0x05u, true,  cfg_alt)  == 0x01u, "mask: Shift+Alt on brush -> Shift in Alt mode");
+            chk(SLE::rewrite_snap_modifier_mask(0x03u, true,  cfg_alt)  == 0x03u, "mask: Shift+Ctrl untouched in Alt mode");
+            chk(SLE::rewrite_snap_modifier_mask(0x03u, true,  cfg_nosnap) == 0x03u, "mask: angle snap OFF untouched");
+            {
+                const ShiftLinePressureConfig cfg_stock{ false, 1u, 100u, true, 0u, 150u };
+                chk(SLE::rewrite_snap_modifier_mask(0x03u, true, cfg_stock) == 0x03u, "mask: Stock Mode untouched");
+            }
+            // IsModifierActive never sees Ctrl/Alt: non-0x64 ids pass straight through to CSP.
+            {
+                int32_t ids[1] = { 0x1 };
+                FakeToolCtx tc2{};
+                tc2.mod_beg = ids; tc2.mod_end = ids + 1;
+                chk(deng.detour_csp_is_modifier_active(orig_is_mod, &tc2, 0x1) == 1 &&
+                    deng.detour_csp_is_modifier_active(orig_is_mod, &tc2, 0x64) == 0,
+                    "IsModifierActive passthrough unchanged outside replay");
+            }
+
+            s_snap_down_vk = 0;
+            deng.set_key_query_for_test(nullptr);
+            std::memset(prev_pt_buf, 0, sizeof(prev_pt_buf));
+            (void)deng.cancel_deferred();
+        }
     }
 
+
+    // v1.0.4 Shift-Line angle snap: pure math, config defaults & INI round-trip
+    {
+        using SLE = ShiftLinePressureEngine;
+        const double kPi = 3.14159265358979323846;
+        auto snap_ok = [&](double ax, double ay, double bx, double by, uint32_t step_x10, double expect_deg, const char* msg) {
+            double ox = 0.0, oy = 0.0;
+            const bool ok = SLE::snap_point_to_angle(ax, ay, bx, by, step_x10, ox, oy);
+            const double r0 = std::hypot(bx - ax, by - ay);
+            const double r1 = std::hypot(ox - ax, oy - ay);
+            const double er = expect_deg * kPi / 180.0;
+            const double ex = ax + r0 * std::cos(er);
+            const double ey = ay + r0 * std::sin(er);
+            chk(ok && std::fabs(r1 - r0) <= 1e-9 * std::max(1.0, r0) &&
+                std::fabs(ox - ex) <= 1e-9 * std::max(1.0, r0) && std::fabs(oy - ey) <= 1e-9 * std::max(1.0, r0), msg);
+        };
+        auto polar = [&](double deg, double r, double& x, double& y) {
+            x = 10.0 + r * std::cos(deg * kPi / 180.0);
+            y = -20.0 + r * std::sin(deg * kPi / 180.0);
+        };
+        double bx = 0.0, by = 0.0;
+        // Four quadrants @ 15 deg
+        polar(  37.0, 50.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u,   30.0, "snap Q1 37 -> 30 @15");
+        polar( 128.0, 50.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u,  135.0, "snap Q2 128 -> 135 @15");
+        polar(-112.0, 50.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u, -105.0, "snap Q3 -112 -> -105 @15");
+        polar( -52.0, 50.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u,  -45.0, "snap Q4 -52 -> -45 @15");
+        polar(  -7.0, 50.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u,  -0.0,  "snap negative small -7 -> 0 @15");
+        // Wrap-around near +-180
+        polar( 179.0, 80.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u,  180.0, "snap wrap 179 -> 180");
+        polar(-179.0, 80.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u,  180.0, "snap wrap -179 -> 180");
+        polar(-172.0, 80.0, bx, by); snap_ok(10.0, -20.0, bx, by, 150u, -165.0, "snap -172 -> -165");
+        // Increments
+        polar(  33.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by,  50u,   35.0, "snap 33 -> 35 @5");
+        polar(  33.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by, 100u,   30.0, "snap 33 -> 30 @10");
+        polar(  33.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by, 225u,   22.5, "snap 33 -> 22.5 @22.5");
+        polar(  35.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by, 225u,   45.0, "snap 35 -> 45 @22.5");
+        polar(  44.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by, 300u,   30.0, "snap 44 -> 30 @30");
+        polar(  23.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by, 450u,   45.0, "snap 23 -> 45 @45");
+        polar( 136.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by, 900u,  180.0, "snap 136 -> 180 @90");
+        polar(  47.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by,  10u,   47.0, "snap 47 -> 47 @1");
+        // Exact cardinals (no cos residue)
+        {
+            double ox = 0.0, oy = 0.0;
+            SLE::snap_point_to_angle(0.0, 0.0, 3.0, 97.0, 450u, ox, oy);
+            chk(ox == 0.0 && std::fabs(oy - std::hypot(3.0, 97.0)) <= 1e-12, "snap cardinal 90 deg exact x");
+            SLE::snap_point_to_angle(5.0, 5.0, -95.0, 4.0, 900u, ox, oy);
+            chk(oy == 5.0, "snap cardinal 180 deg exact y");
+        }
+        // Zero-length & non-finite
+        {
+            double ox = -1.0, oy = -1.0;
+            chk(SLE::snap_point_to_angle(7.0, 8.0, 7.0, 8.0, 150u, ox, oy) && ox == 7.0 && oy == 8.0, "snap zero-length keeps A");
+            chk(SLE::snap_point_to_angle(7.0, 8.0, 7.0 + 1e-9, 8.0, 150u, ox, oy) && ox == 7.0 && oy == 8.0, "snap r<1e-6 keeps A");
+            chk(!SLE::snap_point_to_angle(std::nan(""), 0.0, 1.0, 1.0, 150u, ox, oy) && ox == 1.0 && oy == 1.0, "snap non-finite keeps B");
+        }
+        // Step clamping 10..900
+        chk(SLE::clamp_snap_deg_x10(0u) == 10u && SLE::clamp_snap_deg_x10(5000u) == 900u && SLE::clamp_snap_deg_x10(225u) == 225u,
+            "snap step clamps to 1..90 deg");
+        polar(  33.0, 20.0, bx, by); snap_ok(10.0, -20.0, bx, by, 99999u, 0.0, "snap out-of-range step clamps to 90");
+
+        // Config defaults + INI round-trip
+        TurboConfigExt def_ext{};
+        chk(def_ext.shift_line_angle_snap && def_ext.shift_line_snap_mod == 0u && def_ext.shift_line_snap_deg_x10 == 150u,
+            "config defaults: angle snap ON, Ctrl, 15 deg");
+        paths::ensure_log_dir();
+        const std::wstring tmp_ini = paths::log_file(L"test_shift_line_angle_snap.ini");
+        DeleteFileW(tmp_ini.c_str());
+        {
+            const TurboConfigExt miss = load_config_ext(tmp_ini.c_str());
+            chk(miss.shift_line_angle_snap && miss.shift_line_snap_mod == 0u && miss.shift_line_snap_deg_x10 == 150u,
+                "INI missing keys -> defaults");
+        }
+        TurboConfig rt_cfg{};
+        TurboConfigExt rt{};
+        rt.shift_line_angle_snap   = false;
+        rt.shift_line_snap_mod     = 1u;
+        rt.shift_line_snap_deg_x10 = 225u;
+        save_config_to_ini(rt_cfg, tmp_ini.c_str(), &rt);
+        {
+            const TurboConfigExt back = load_config_ext(tmp_ini.c_str());
+            chk(!back.shift_line_angle_snap && back.shift_line_snap_mod == 1u && back.shift_line_snap_deg_x10 == 225u,
+                "INI round-trip OFF / Alt / 22.5 deg");
+        }
+        WritePrivateProfileStringW(L"csp_turbo", L"shift_line_snap_deg_x10", L"5000", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"shift_line_snap_mod", L"9", tmp_ini.c_str());
+        {
+            const TurboConfigExt back = load_config_ext(tmp_ini.c_str());
+            chk(back.shift_line_snap_deg_x10 == 900u && back.shift_line_snap_mod == 1u, "INI out-of-range values clamp");
+        }
+        DeleteFileW(tmp_ini.c_str());
+    }
     s_env = nullptr;
     if (fails == 0) {
-        std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain/deferred)  (ALL PASSED)\n");
+        std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain/deferred/angle-snap)  (ALL PASSED)\n");
     }
     return fails;
 }

@@ -1590,6 +1590,10 @@ private:
         // v1.0.3 Experimental (General / Layer palette): dim eye icon on empty layers (appended strictly at end — zero ABI impact)
         kWSecLayerEye,
         kWChkExpDimEmptyLayerEye,
+        // v1.0.4 Experimental (Tools / Shift-Line Pressure): Angle snap while holding a modifier (appended strictly at end — zero ABI impact)
+        kWChkExpShiftLineAngleSnap,
+        kWDdShiftLineSnapMod,
+        kWDdShiftLineSnapAngle,
     };
 
     enum EditId : int {
@@ -1617,6 +1621,12 @@ private:
         bool         muted       = false;
         bool         accent      = false;
         bool         caveat      = false;
+    };
+
+    // Shift-Line angle snap steps in tenths of a degree (static constexpr: zero member-layout impact).
+    static constexpr int      kShiftLineSnapPresetCount = 10;
+    static constexpr uint32_t kShiftLineSnapPresets[kShiftLineSnapPresetCount] = {
+        10u, 50u, 75u, 100u, 150u, 225u, 300u, 450u, 600u, 900u
     };
 
     static constexpr bool is_main_tab(WidgetId id) noexcept {
@@ -2425,6 +2435,15 @@ private:
                 if (ext.exp_shift_line_pressure) {
                     add_dd_row(L"Min pressure", kWDdShiftLineMinPressure, ix, iw);
                     add_dd_row(L"Max pressure", kWDdShiftLineMaxPressure, ix, iw);
+                    add_chk(kWChkExpShiftLineAngleSnap, L"Angle snap while holding modifier", ix, y, iw, true); y += 20;
+                    add_help(ext.shift_line_snap_mod == 1u
+                                 ? L"Hold Shift+Alt as you place the line's end to snap it to the angle step. Shift+Alt stays a straight line instead of switching tools."
+                                 : L"Hold Shift+Ctrl as you place the line's end to snap it to the angle step. Shift+Ctrl stays a straight line instead of Select Layer.",
+                             ix, y, iw, 22, 4);
+                    if (ext.shift_line_angle_snap) {
+                        add_dd_row(L"Snap modifier", kWDdShiftLineSnapMod, ix, iw);
+                        add_dd_row(L"Snap angle", kWDdShiftLineSnapAngle, ix, iw);
+                    }
                 } else {
                     add_help(L"Off. Tick the box above to see its options.", ix, y, iw, 0, 4);
                 }
@@ -2784,6 +2803,7 @@ private:
             case kWChkExpLayerSelectPopup:     return live_ext().exp_layer_select_popup;
             case kWChkExpCmdBarGroups:         return live_ext().exp_command_bar_groups;
             case kWChkExpShiftLinePressure:    return live_ext().exp_shift_line_pressure;
+            case kWChkExpShiftLineAngleSnap:   return live_ext().shift_line_angle_snap;
             case kWChkExpBrushSizeLock:        return live_ext().exp_brush_size_lock;
             case kWChkExpVerticalPanelDock:    return live_ext().exp_vertical_panel_dock;
             case kWChkExpDimEmptyLayerEye:     return live_ext().exp_dim_empty_layer_eye;
@@ -2972,6 +2992,7 @@ private:
             case kWChkExpLayerSelectPopup:     if (auto* e = live_ext_mut()) e->exp_layer_select_popup = !e->exp_layer_select_popup; break;
             case kWChkExpCmdBarGroups:         if (auto* e = live_ext_mut()) e->exp_command_bar_groups = !e->exp_command_bar_groups; break;
             case kWChkExpShiftLinePressure:    if (auto* e = live_ext_mut()) e->exp_shift_line_pressure = !e->exp_shift_line_pressure; break;
+            case kWChkExpShiftLineAngleSnap:   if (auto* e = live_ext_mut()) e->shift_line_angle_snap = !e->shift_line_angle_snap; break;
             case kWChkExpBrushSizeLock:        if (auto* e = live_ext_mut()) e->exp_brush_size_lock = !e->exp_brush_size_lock; break;
             case kWChkExpVerticalPanelDock:    if (auto* e = live_ext_mut()) e->exp_vertical_panel_dock = !e->exp_vertical_panel_dock; break;
             case kWChkExpDimEmptyLayerEye:     if (auto* e = live_ext_mut()) e->exp_dim_empty_layer_eye = !e->exp_dim_empty_layer_eye; break;
@@ -3290,6 +3311,32 @@ private:
                 }
                 return items;
             }
+            case kWDdShiftLineSnapMod:
+                out_sel = static_cast<int>(std::min<uint32_t>(live_ext().shift_line_snap_mod, 1u));
+                return { L"Ctrl (default)", L"Alt" };
+            case kWDdShiftLineSnapAngle: {
+                const uint32_t v = std::clamp<uint32_t>(live_ext().shift_line_snap_deg_x10, 10u, 900u);
+                std::vector<std::wstring> items;
+                out_sel = -1;
+                for (int i = 0; i < kShiftLineSnapPresetCount; ++i) {
+                    const uint32_t d = kShiftLineSnapPresets[i];
+                    wchar_t cbuf[40]{};
+                    if (d % 10u == 0u) {
+                        std::swprintf(cbuf, 40, d == 150u ? L"%u\x00B0 (default)" : L"%u\x00B0", d / 10u);
+                    } else {
+                        std::swprintf(cbuf, 40, L"%u.%u\x00B0", d / 10u, d % 10u);
+                    }
+                    items.push_back(cbuf);
+                    if (d == v) out_sel = i;
+                }
+                if (out_sel < 0) {
+                    wchar_t cbuf[40]{};
+                    std::swprintf(cbuf, 40, L"%u.%u\x00B0", v / 10u, v % 10u);
+                    items.push_back(cbuf);
+                    out_sel = kShiftLineSnapPresetCount;
+                }
+                return items;
+            }
             case kWDdShiftLineMaxPressure: {
                 static constexpr uint32_t kPresets[10] = { 25u, 40u, 50u, 60u, 70u, 80u, 85u, 90u, 95u, 100u };
                 const uint32_t v = std::clamp<uint32_t>(live_ext().shift_line_max_pressure_pct, 1u, 100u);
@@ -3514,6 +3561,20 @@ private:
                 }
                 break;
             }
+            case kWDdShiftLineSnapMod:
+                if (auto* e = live_ext_mut()) {
+                    e->shift_line_snap_mod = static_cast<uint32_t>(std::clamp(idx, 0, 1));
+                    cfg_changed = true;
+                }
+                break;
+            case kWDdShiftLineSnapAngle:
+                if (idx >= 0 && idx < kShiftLineSnapPresetCount) {
+                    if (auto* e = live_ext_mut()) {
+                        e->shift_line_snap_deg_x10 = kShiftLineSnapPresets[idx];
+                        cfg_changed = true;
+                    }
+                }
+                break;
             case kWDdShiftLineMaxPressure: {
                 static constexpr uint32_t kPresets[10] = { 25u, 40u, 50u, 60u, 70u, 80u, 85u, 90u, 95u, 100u };
                 if (idx >= 0 && idx < 10) {
