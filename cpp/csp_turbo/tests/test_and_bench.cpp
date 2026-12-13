@@ -19719,6 +19719,552 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 PR 1C: CspSandbox + ScopedCspMaterializeOp + CspLazy (3D/Vector/Text) + RenderCache
+// non-affine/mesh keyframes + keyframed masks. Owner tests: T1 (PR 1C policy), T6, T7, T-A10.
+// ============================================================================
+namespace e82_pr1c {
+
+// Fake CSP layer: [+0] vtable, [+0xB8] color render cache, [+0xC8] mask mipmap (non-null = present).
+struct FakeLayer {
+    void*   vtbl = reinterpret_cast<void*>(0x1111ULL);
+    uint8_t pad[0x200]{};
+};
+// boost::detail::sp_counted_base: [+0] vtable, [+8] use_count, [+0xC] weak_count.
+struct FakeCtrl {
+    void* vtbl = reinterpret_cast<void*>(0x2222ULL);
+    long  use  = 1;
+    long  weak = 1;
+};
+static_assert(offsetof(FakeCtrl, use) == 8 && offsetof(FakeCtrl, weak) == 12, "sp_counted_base layout");
+
+struct LazyMock;
+static LazyMock*               g_mock       = nullptr;
+static const gp::SurfaceTable* g_tbl        = nullptr;
+static uint64_t                g_color_key  = 0ULL;
+static uint64_t                g_mask_key   = 0ULL;
+static void*                   g_renderer   = nullptr;
+static bool                    g_linked     = false;
+static uint32_t                g_er_calls   = 0u;
+static uint32_t                g_em_calls   = 0u;
+static long                    g_use_at_entry = 0;
+static int32_t                 g_ctx_depth  = 0;
+static uint32_t                g_ctx_enters = 0u;
+
+static uint32_t color_px(uint64_t key, uint8_t lod, int32_t tx, int32_t ty, uint32_t x, uint32_t y) noexcept {
+    uint64_t h = key * 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(lod) << 56) ^
+                 (static_cast<uint64_t>(static_cast<uint16_t>(tx)) << 40) ^ (static_cast<uint64_t>(static_cast<uint16_t>(ty)) << 24);
+    h ^= (static_cast<uint64_t>(y >> 2) << 8) ^ (x >> 2);
+    h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 29;
+    const uint32_t a = ((x ^ y) & 16u) ? 255u : static_cast<uint32_t>((h >> 40) & 0xFFu);
+    return static_cast<uint32_t>(h & 0x00FFFFFFu) | (a << 24);
+}
+static uint8_t mask_px(uint64_t key, uint8_t lod, int32_t tx, int32_t ty, uint32_t x, uint32_t y, bool linked) noexcept {
+    const uint32_t v = static_cast<uint32_t>((x * 3u + y * 5u + static_cast<uint32_t>(tx * 17 + ty * 29) + lod + static_cast<uint32_t>(key)) & 0xFFu);
+    return static_cast<uint8_t>(linked ? (v ^ 0x5Au) : v);
+}
+
+struct LazyMock final : gp::TileDataSource {
+    struct Surf {
+        std::unordered_map<uint64_t, std::vector<uint32_t>> color;
+        std::unordered_map<uint64_t, std::vector<uint8_t>>  mask;
+        std::unordered_map<uint64_t, uint64_t>              epoch;
+    };
+    std::unordered_map<uint64_t, Surf> s;
+    gp::CspSandbox*       sandbox = nullptr;
+    const gp::FrameScene* scene   = nullptr;
+
+    static uint64_t tkey(uint8_t lod, int32_t tx, int32_t ty) noexcept {
+        return (static_cast<uint64_t>(lod) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(ty)) << 16) | static_cast<uint16_t>(tx);
+    }
+    bool ident(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, gp::TileIdentity& id, bool mask) const noexcept {
+        auto it = s.find(sd.stable_key);
+        if (it == s.end()) return false;
+        const uint64_t tk = tkey(lod.k, t.x, t.y);
+        const bool have = mask ? it->second.mask.count(tk) != 0u : it->second.color.count(tk) != 0u;
+        if (!have) return false;
+        auto e = it->second.epoch.find(tk);
+        id.te = reinterpret_cast<const void*>(sd.stable_key ^ tk);
+        id.tb_ptr = static_cast<uintptr_t>(tk + 1u);
+        id.tb_ctrl = static_cast<uintptr_t>(sd.stable_key);
+        id.epoch = (e != it->second.epoch.end()) ? e->second : 0ULL;
+        id.format_sig = mask ? 0x0100u : 0x0104u;
+        return true;
+    }
+    bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, gp::TileIdentity& id) const noexcept override { return ident(sd, l, t, id, false); }
+    bool peek_mask_identity(const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, gp::TileIdentity& id) const noexcept override { return ident(sd, l, t, id, true); }
+    bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, uint32_t* dst, uint32_t stride, gp::TileReadMeta& m) noexcept override {
+        m = gp::TileReadMeta{};
+        if (!ident(sd, l, t, m.id, false)) {
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + static_cast<size_t>(y) * stride, 0, 1024u);
+            m.all_empty = true; m.uniform = true;
+            return true;
+        }
+        const auto& v = s[sd.stable_key].color[tkey(l.k, t.x, t.y)];
+        for (uint32_t y = 0u; y < 256u; ++y) std::memcpy(dst + static_cast<size_t>(y) * stride, v.data() + y * 256u, 1024u);
+        gp::analyze_bgra_tile_facts(dst, stride, m.all_empty, m.uniform, m.uniform_bgra, m.all_opaque);
+        return true;
+    }
+    bool read_mask_tile(const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, uint8_t* dst, uint32_t stride, gp::MaskReadMeta& m) noexcept override {
+        m = gp::MaskReadMeta{};
+        if (!ident(sd, l, t, m.id, true)) {
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + static_cast<size_t>(y) * stride, sd.def_fill, 256u);
+            m.uniform = true; m.uniform_a = sd.def_fill;
+            return true;
+        }
+        const auto& v = s[sd.stable_key].mask[tkey(l.k, t.x, t.y)];
+        for (uint32_t y = 0u; y < 256u; ++y) std::memcpy(dst + static_cast<size_t>(y) * stride, v.data() + y * 256u, 256u);
+        gp::analyze_mask_tile_facts(dst, stride, m.uniform, m.uniform_a);
+        return true;
+    }
+    // CspLazy: Ready only once CSP rendered the tile at this LOD; otherwise Stale (any LOD).
+    gp::TileState tile_state(const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t) const noexcept override {
+        if (!sd.is_lazy()) return gp::TileDataSource::tile_state(sd, l, t);
+        if (!sd.tile_occupied_at_lod(l.k, t.x, t.y)) return gp::TileState::Absent;
+        gp::TileIdentity id{};
+        return ident(sd, l, t, id, sd.is_mask) ? gp::TileState::Ready : gp::TileState::Stale;
+    }
+    gp::MaterializeResult materialize(const gp::UiThreadToken& ui, std::span<const gp::MaterializeReq> reqs) noexcept override {
+        auto now_us = []() noexcept -> uint64_t { return 0ULL; }; // deterministic: never over budget
+        return gp::run_lazy_materialize(ui, *scene, *g_tbl, reqs, *sandbox, g_renderer, 2000u, now_us);
+    }
+    // What CSP's callee does: render every tile of `sd` under the canvas rect at `lod`, epoch + 1.
+    void render_rect(const gp::SurfaceDesc& sd, const int32_t* r, int32_t lod) {
+        const uint8_t k = static_cast<uint8_t>(lod);
+        const int32_t ox = gp::floor_div_pow2(sd.lazy_ox, k), oy = gp::floor_div_pow2(sd.lazy_oy, k);
+        const int32_t ltx = (sd.levels[0].tiles_x + (1 << k) - 1) >> k, lty = (sd.levels[0].tiles_y + (1 << k) - 1) >> k;
+        const int32_t tx0 = std::max(0, gp::floor_div_pow2(r[0] - ox, 8)), ty0 = std::max(0, gp::floor_div_pow2(r[1] - oy, 8));
+        const int32_t tx1 = std::min(ltx, gp::floor_div_pow2(r[2] - ox + 255, 8)), ty1 = std::min(lty, gp::floor_div_pow2(r[3] - oy + 255, 8));
+        Surf& sf = s[sd.stable_key];
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            for (int32_t tx = tx0; tx < tx1; ++tx) {
+                const uint64_t tk = tkey(k, tx, ty);
+                if (sd.is_mask) {
+                    auto& v = sf.mask[tk]; v.resize(65536u);
+                    for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x) v[y * 256u + x] = mask_px(sd.stable_key, k, tx, ty, x, y, g_linked);
+                } else {
+                    auto& v = sf.color[tk]; v.resize(65536u);
+                    for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x) v[y * 256u + x] = color_px(sd.stable_key, k, tx, ty, x, y);
+                }
+                ++sf.epoch[tk]; // I-MAT-INVAL: CSP's tile-write hooks bump the epoch of every rewritten entry
+            }
+        }
+    }
+};
+
+static const gp::SurfaceDesc* find_desc(uint64_t key) {
+    auto it = g_tbl->by_key.find(key);
+    return (it == g_tbl->by_key.end()) ? nullptr : g_tbl->get(it->second);
+}
+
+// Fakes with the verified CSP signatures; both CONSUME the shared_ptr argument like the real callees.
+static void __fastcall fake_ensure_rendered(gp::CspSpRaw* sp, const int32_t* rect, int32_t lod, int32_t flags) {
+    ++g_er_calls;
+    auto* c = static_cast<FakeCtrl*>(sp->ctrl);
+    g_use_at_entry = c->use;
+    if (flags == 0 && g_ctx_depth > 0 && g_tbl && g_mock) {
+        if (const gp::SurfaceDesc* sd = find_desc(g_color_key)) g_mock->render_rect(*sd, rect, lod);
+    }
+    _InterlockedDecrement(&c->use); // consume the caller's reference
+}
+static void __fastcall fake_ensure_mask(void* renderer, gp::CspSpRaw* sp, const int32_t* rect, int32_t lod) {
+    ++g_em_calls;
+    auto* c = static_cast<FakeCtrl*>(sp->ctrl);
+    g_use_at_entry = c->use;
+    if (renderer == g_renderer && g_ctx_depth > 0 && g_tbl && g_mock) {
+        if (const gp::SurfaceDesc* sd = find_desc(g_mask_key)) g_mock->render_rect(*sd, rect, lod);
+    }
+    _InterlockedDecrement(&c->use);
+}
+static void __fastcall fake_ensure_rendered_faulting(gp::CspSpRaw*, const int32_t*, int32_t, int32_t) {
+    volatile int* p = nullptr;
+    *p = 1; // access violation inside the "CSP callee"
+}
+static void ctx_enter() noexcept { ++g_ctx_depth; ++g_ctx_enters; }
+static void ctx_leave() noexcept { --g_ctx_depth; }
+
+static gp::SurfaceDesc make_lazy_surface(uint64_t key, bool is_mask, int32_t w, int32_t h, uintptr_t layer, uintptr_t ctrl, int32_t ox, int32_t oy) {
+    gp::SurfaceDesc sd{};
+    sd.stable_key = key;
+    sd.is_mask    = is_mask;
+    sd.num_levels = 2u;
+    for (uint8_t k = 0u; k < 2u; ++k) {
+        sd.levels[k].w = (w + (1 << k) - 1) >> k;
+        sd.levels[k].h = (h + (1 << k) - 1) >> k;
+        sd.levels[k].tiles_x = (sd.levels[k].w + 255) >> 8;
+        sd.levels[k].tiles_y = (sd.levels[k].h + 255) >> 8;
+        sd.levels[k].valid = true;
+    }
+    sd.bbox_x1 = w; sd.bbox_y1 = h;
+    // I-LAZY-OCC: nothing is allocated yet, but every tile is dirty -> logical occupancy = full grid.
+    sd.occ        = gp::OccPyramid::all(sd.levels[0].tiles_x, sd.levels[0].tiles_y);
+    sd.origin     = gp::SurfaceOrigin::CspLazy;
+    sd.layer_ptr  = layer;
+    sd.layer_ctrl = ctrl;
+    sd.lazy_ox    = ox;
+    sd.lazy_oy    = oy;
+    return sd;
+}
+
+} // namespace e82_pr1c
+
+static int run_e82_pr1c_tests() {
+    using namespace e82_pr1c;
+    std::printf("=== ENGINE 82 PR 1C: CSPSANDBOX + CSPLAZY + RENDERCACHE + KEYFRAMED MASKS ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] E82-1C: %s\n", msg);
+            ++fails;
+        }
+    };
+    const uint32_t me = static_cast<uint32_t>(GetCurrentThreadId());
+    gp::CspSandbox::debug_reset_trip_for_tests();
+
+    // ------------------------------------------------------------------------
+    // T1 (PR 1C policy)
+    // ------------------------------------------------------------------------
+    {
+        constexpr gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
+        constexpr gp::FeaturePolicy p1b = gp::FeaturePolicy::pr1b_default();
+        const gp::FeatureId lazy_ids[5] = { gp::FeatureId::LazyStatic3D, gp::FeatureId::LazyAnimated3D, gp::FeatureId::LazyVectorText,
+                                            gp::FeatureId::KeyframedMask, gp::FeatureId::NonAffineKeyframe };
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto fid = static_cast<gp::FeatureId>(i);
+            const bool lz = std::find(std::begin(lazy_ids), std::end(lazy_ids), fid) != std::end(lazy_ids);
+            chk(p1c.effective(fid) == (lz ? gp::Rung::Lazy : p1b.effective(fid)), "T1 pr1c_default rung table (bits 7..11 Lazy)");
+            chk(!lz || (gp::feature_ini_bit(fid) == i && i >= 7u && i <= 11u), "T1 lazy features own kill bits 7..11");
+        }
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p1c.policy_hash(), "T1 current_default == pr1c_default");
+        chk(p1c.policy_hash() != p1b.policy_hash(), "T1 pr1c policy hash differs from pr1b");
+
+        auto header = [](auto&& setup) { gp::LayerFacts f{}; f.stage = gp::PlanStage::Header; setup(f); return f; };
+        const gp::LayerFacts f3d   = header([](gp::LayerFacts& f) { f.is_3d = true; });
+        const gp::LayerFacts f3da  = header([](gp::LayerFacts& f) { f.is_3d = true; f.has_keyframes = true; });
+        const gp::LayerFacts fvec  = header([](gp::LayerFacts& f) { f.is_vector = true; });
+        const gp::LayerFacts ftxt  = header([](gp::LayerFacts& f) { f.is_text = true; });
+        const gp::LayerFacts fmesh = header([](gp::LayerFacts& f) { f.has_keyframes = true; f.kf_affine_ok = false; });
+        const gp::LayerFacts fkfm  = header([](gp::LayerFacts& f) { f.has_keyframes = true; f.kf_affine_ok = true; f.has_enabled_mask = true; });
+
+        struct Want { const gp::LayerFacts* f; gp::FeatureId fid; gp::XformKind xf; uint32_t bit; };
+        const Want wants[] = {
+            { &f3d,   gp::FeatureId::LazyStatic3D,      gp::XformKind::Identity,    gp::kIneligUnmatSpecial },
+            { &f3da,  gp::FeatureId::LazyAnimated3D,    gp::XformKind::RenderCache, gp::kIneligUnmatSpecial },
+            { &fvec,  gp::FeatureId::LazyVectorText,    gp::XformKind::Identity,    gp::kIneligUnmatSpecial },
+            { &ftxt,  gp::FeatureId::LazyVectorText,    gp::XformKind::Identity,    gp::kIneligUnmatSpecial },
+            { &fmesh, gp::FeatureId::NonAffineKeyframe, gp::XformKind::RenderCache, gp::kIneligMeshKeyframe },
+            { &fkfm,  gp::FeatureId::KeyframedMask,     gp::XformKind::RenderCache, gp::kIneligUnmatSpecial },
+        };
+        for (const Want& w : wants) {
+            const gp::LayerPlan on = gp::plan_layer(*w.f, p1c);
+            chk(on.accepted() && on.rung == gp::Rung::Lazy && on.lazy() && on.feature == w.fid && on.xform == w.xf,
+                "T1 lazy feature lowers at Rung::Lazy / CspLazy with its XformKind");
+            // Kill switch: cleared bit -> Stock with the legacy IneligibleBit (KeyframedMask rejects at Final).
+            const gp::FeaturePolicy killed = gp::FeaturePolicy::pr1c_default(~(1u << static_cast<uint32_t>(w.fid)));
+            const gp::LayerPlan off = gp::plan_layer(*w.f, killed);
+            if (w.fid == gp::FeatureId::KeyframedMask) {
+                gp::LayerFacts fin{}; fin.stage = gp::PlanStage::Final; fin.has_world_xform = true; fin.has_mask_surface = true;
+                chk(off.accepted() && off.xform == gp::XformKind::Affine && !off.lazy(), "T1 KeyframedMask killed -> legacy affine header");
+                chk(gp::plan_layer(fin, killed).inelig == gp::kIneligUnmatSpecial, "T1 KeyframedMask kill-switch -> legacy kIneligUnmatSpecial");
+            } else {
+                chk(off.rejected() && off.inelig == w.bit && off.feature == w.fid, "T1 lazy kill-switch -> Stock with legacy bit");
+            }
+            // I-SEH-LATCH: a tripped sandbox forces every Rung::Lazy feature to Stock.
+            const gp::LayerPlan trip = gp::plan_layer(*w.f, gp::FeaturePolicy::pr1c_default(0xFFFFFFFFu, true));
+            if (w.fid == gp::FeatureId::KeyframedMask) {
+                chk(trip.accepted() && !trip.lazy(), "T1 tripped sandbox: keyframed mask back on the legacy path");
+            } else {
+                chk(trip.rejected() && trip.inelig == w.bit, "T1 tripped sandbox forces Lazy features to Stock");
+            }
+        }
+        const gp::FeaturePolicy tripped = gp::FeaturePolicy::pr1c_default(0xFFFFFFFFu, true);
+        for (const gp::FeatureId fid : lazy_ids) chk(tripped.effective(fid) == gp::Rung::Stock, "T1 tripped: effective(Lazy) == Stock");
+        chk(tripped.effective(gp::FeatureId::RasterRgb) == gp::Rung::Native && tripped.policy_hash() != p1c.policy_hash(),
+            "T1 tripped keeps Native features and changes the policy hash");
+        chk(gp::plan_layer(f3d, gp::FeaturePolicy::pr1b_default()).inelig == gp::kIneligUnmatSpecial, "T1 pr1b still Stock for 3D");
+        // Final stage: lazy layer with an inherited world transform cannot be represented.
+        gp::LayerFacts fl{}; fl.stage = gp::PlanStage::Final; fl.lazy_feature = gp::FeatureId::LazyVectorText;
+        chk(gp::plan_layer(fl, p1c).accepted() && gp::plan_layer(fl, p1c).lazy(), "T1 Final: lazy layer accepted (no world xform)");
+        fl.has_world_xform = true;
+        chk(gp::plan_layer(fl, p1c).inelig == gp::kIneligUnmatSpecial, "T1 Final: lazy + inherited world xform -> Stock");
+        // Gate G1 / EnsureMask disassembly: [+0xC8] origin = [+0x180] + [+0x190] + [+0x198] ([+0x188] cancels).
+        chk(gp::lazy_mask_origin(10, 3, 5, 7) == 22 && gp::lazy_mask_origin(10, -40, 5, 7) == 22 &&
+            gp::lazy_mask_origin(0, 0, 0, 0) == 0 && gp::lazy_mask_origin(-8, 100, 2, -1) == -7,
+            "T1 lazy_mask_origin == [+0x180]+[+0x190]+[+0x198] (moved layer: [+0x180] included, [+0x188] cancels)");
+    }
+
+    // ------------------------------------------------------------------------
+    // CspSandbox unit checks: ConsumedSp refcount, I-UI-TOKEN, I-MAT-CTX, census purity.
+    // ------------------------------------------------------------------------
+    FakeLayer layer{};
+    *reinterpret_cast<void**>(layer.pad + (gp::kLayerColorCacheOff - sizeof(void*))) = reinterpret_cast<void*>(0x3333ULL);
+    *reinterpret_cast<void**>(layer.pad + (gp::kLayerMaskCacheOff - sizeof(void*))) = reinterpret_cast<void*>(0x4444ULL);
+    FakeCtrl ctrl{};
+    ctrl.use = 3; ctrl.weak = 1;
+    const uintptr_t lp = reinterpret_cast<uintptr_t>(&layer);
+    const uintptr_t cp = reinterpret_cast<uintptr_t>(&ctrl);
+    const auto tok = gp::try_ui_token(me);
+    chk(tok.has_value(), "UI token minted on the test (UI) thread");
+    if (!tok) return fails;
+    {
+        gp::CspSandbox sb;
+        sb.bind(&fake_ensure_rendered, &fake_ensure_mask, gp::MatCtxHooks{ &ctx_enter, &ctx_leave });
+        const int32_t rect[4] = { 0, 0, 256, 256 };
+        g_er_calls = 0u; g_ctx_enters = 0u;
+        chk(sb.ensure_rendered(*tok, lp, cp, rect, 0) == gp::CspSandbox::Status::Ok, "ensure_rendered Ok");
+        chk(g_use_at_entry == 4 && ctrl.use == 3, "ConsumedSp: callee sees use_count + 1 and consumes it (net 0)");
+        chk(g_ctx_enters == 1u && g_ctx_depth == 0, "I-MAT-CTX: ScopedCspMaterializeOp entered once and left");
+        g_renderer = reinterpret_cast<void*>(0xBEEFULL);
+        chk(sb.ensure_mask(*tok, g_renderer, lp, cp, rect, 0) == gp::CspSandbox::Status::Ok && ctrl.use == 3, "EnsureMask also consumes (net 0)");
+        chk(sb.ensure_mask(*tok, nullptr, lp, cp, rect, 0) == gp::CspSandbox::Status::Refused, "EnsureMask without renderer refused");
+        FakeCtrl dying{}; dying.use = 0;
+        chk(sb.ensure_rendered(*tok, lp, reinterpret_cast<uintptr_t>(&dying), rect, 0) == gp::CspSandbox::Status::Refused && dying.use == 0,
+            "ConsumedSp never revives a dying layer (use_count 0 refused, untouched)");
+        chk(sb.ensure_rendered(*tok, lp, 0u, rect, 0) == gp::CspSandbox::Status::Refused, "null ctrl refused before the callee");
+        const int32_t empty_rect[4] = { 10, 10, 10, 20 };
+        chk(sb.ensure_rendered(*tok, lp, cp, empty_rect, 0) == gp::CspSandbox::Status::Refused, "empty rect refused");
+        FakeLayer no_cache{};
+        chk(sb.ensure_rendered(*tok, reinterpret_cast<uintptr_t>(&no_cache), cp, rect, 0) == gp::CspSandbox::Status::Refused && ctrl.use == 3,
+            "SEH pre-validation: layer without [+0xB8] cache refused, refcount untouched");
+        // I-UI-TOKEN: a worker thread can neither mint a token nor use the UI thread's token.
+        uint32_t worker_tok = 9u, worker_status = 9u, worker_calls_before = g_er_calls, worker_calls_after = 0u;
+        std::thread th([&] {
+            worker_tok = gp::try_ui_token(me).has_value() ? 1u : 0u;
+            worker_status = static_cast<uint32_t>(sb.ensure_rendered(*tok, lp, cp, rect, 0));
+            worker_calls_after = g_er_calls;
+        });
+        th.join();
+        chk(worker_tok == 0u, "I-UI-TOKEN: worker cannot mint a UI token");
+        chk(worker_status == static_cast<uint32_t>(gp::CspSandbox::Status::Refused) && worker_calls_after == worker_calls_before && ctrl.use == 3,
+            "I-UI-TOKEN: UI token replayed on a worker thread is refused with zero CSP calls");
+    }
+
+    // ------------------------------------------------------------------------
+    // GPU: T6 / T-A10 / T7 on a headless D3D11 device
+    // ------------------------------------------------------------------------
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* dctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx)) || !dev) {
+                fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
+            }
+        }
+    }
+    chk(dev != nullptr && dctx != nullptr, "headless D3D11 device");
+    if (!dev || !dctx) return fails;
+
+    auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+    constexpr int32_t kW = 700, kH = 520;
+    auto full_win = [&](uint8_t lod) {
+        const int32_t w = (kW + (1 << lod) - 1) >> lod, h = (kH + (1 << lod) - 1) >> lod;
+        return gp::ViewWindow{ gp::Lod{ lod }, w, h, gp::TileXY{ 0, 0 },
+                               gp::TileXY{ static_cast<int16_t>((w + 255) >> 8), static_cast<int16_t>((h + 255) >> 8) } };
+    };
+    // GPU readback vs ref_interpret_tile over every tile of `win` (0 diff required).
+    auto parity = [&](gp::GpuPlaybackEngine& eng, const gp::FrameScene& sc, const gp::SurfaceTable& tbl,
+                      const gp::ViewWindow& win, gp::CompileOptions opt, LazyMock& m) -> uint64_t {
+        std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+        if (!eng.readback_frame_bgra(gpu, rw, rh)) return ~0ULL;
+        const int32_t ox = eng.readback_origin_x(), oy = eng.readback_origin_y();
+        opt.frame_origin = eng.frame_window().t0;
+        gp::FramePlan ref{}; gp::MemoHistory hist{};
+        gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
+        if (ref.has_stale) return ~0ULL - 3u;
+        gp::CpuPageStore store{};
+        for (const auto& op : ref.ops) {
+            for (int q = 0; q < 4; ++q) {
+                const gp::PageRef pr{ op.quad[q] };
+                gp::PagePool::PageKey pk{};
+                if (pr.kind() == gp::PageKind::Src && !store.color_pages.count(pr.bits)) {
+                    if (!eng.debug_pool().debug_lookup_color_key(pr, pk)) return ~0ULL - 1u;
+                    store.color_pages[pr.bits] = m.s[pk.surface_key].color[LazyMock::tkey(pk.lod, pk.tx, pk.ty)];
+                } else if (pr.kind() == gp::PageKind::Mask && !store.mask_pages.count(pr.bits)) {
+                    if (!eng.debug_pool().debug_lookup_mask_key(pr, pk)) return ~0ULL - 1u;
+                    store.mask_pages[pr.bits] = m.s[pk.surface_key].mask[LazyMock::tkey(pk.lod, pk.tx, pk.ty)];
+                }
+            }
+        }
+        uint64_t bad = 0u;
+        std::vector<uint32_t> cpu;
+        for (const auto& prog : ref.programs) {
+            gp::ref_interpret_tile(prog, ref.ops, store, cpu);
+            for (uint32_t y = 0u; y < 256u; ++y) {
+                for (uint32_t x = 0u; x < 256u; ++x) {
+                    const int32_t cx = prog.tile.x * 256 + static_cast<int32_t>(x), cy = prog.tile.y * 256 + static_cast<int32_t>(y);
+                    if (cx >= win.canvas_w_lod || cy >= win.canvas_h_lod) continue;
+                    const int32_t gx = cx - ox, gy = cy - oy;
+                    if (gx < 0 || gy < 0 || gx >= rw || gy >= rh) { ++bad; continue; }
+                    if (gpu[static_cast<size_t>(gy) * rw + gx] != cpu[y * 256u + x]) ++bad;
+                }
+            }
+        }
+        if (ref.programs.empty()) bad = ~0ULL - 2u;
+        return bad;
+    };
+
+    // One full scenario: lazy color (+ optional lazy mask) through stale -> materialize -> exact.
+    // `tag` selects T6 (3D/vector cache, no mask) or T7 (RenderCache keyframed masked layer).
+    auto run_case = [&](uint64_t key_base, bool with_mask, bool linked, const char* tag) {
+        LazyMock mock;
+        gp::SurfaceTable tbl;
+        g_mock = &mock; g_tbl = &tbl; g_linked = linked;
+        g_color_key = key_base + 1u; g_mask_key = with_mask ? key_base + 2u : 0ULL;
+        g_renderer  = reinterpret_cast<void*>(0xBEEFULL);
+        const int32_t lox = 40, loy = 24;
+        const int32_t mox = gp::lazy_mask_origin(10, 30, 5, -3), moy = gp::lazy_mask_origin(-6, 0, 9, 1);
+        const gp::SurfaceId sc_id = tbl.upsert(make_lazy_surface(g_color_key, false, 600, 480, lp, cp, lox, loy));
+        gp::SurfaceId sm_id{ 0u };
+        if (with_mask) sm_id = tbl.upsert(make_lazy_surface(g_mask_key, true, 680, 500, lp, cp, mox, moy));
+        gp::FrameScene sc{};
+        sc.canvas_w = kW; sc.canvas_h = kH; sc.doc_id = key_base;
+        gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00E8F0F8u; paper.layer_id = 1ULL;
+        gp::LayerState ll{}; ll.kind = gp::NodeKind::Raster; ll.color = sc_id; ll.layer_id = 2ULL; ll.blend = 0u; ll.opacity = 230u;
+        ll.ox = lox; ll.oy = loy;
+        if (with_mask) { ll.mask[0] = sm_id; ll.mox = mox; ll.moy = moy; }
+        sc.layers = { paper, ll };
+        gp::LazyLayerRef lz{}; lz.layer_ptr = lp; lz.layer_ctrl = cp; lz.color = sc_id; lz.mask = sm_id;
+        lz.feature = with_mask ? gp::FeatureId::KeyframedMask : gp::FeatureId::LazyStatic3D;
+        sc.lazy.push_back(lz);
+
+        gp::CspSandbox sb;
+        sb.bind(&fake_ensure_rendered, &fake_ensure_mask, gp::MatCtxHooks{ &ctx_enter, &ctx_leave });
+        mock.sandbox = &sb; mock.scene = &sc;
+
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, dctx, key_base, e82_legacy_budget(256), e82_test_vram(2048)), "engine init");
+        gp::CompileOptions par{ false, true, false, false };
+        par.policy_hash = gp::FeaturePolicy::current_default().policy_hash();
+        char msg[192];
+
+        for (uint8_t lod = 0u; lod <= 1u; ++lod) {
+            const gp::ViewWindow win = full_win(lod);
+            // T-A10 I-LAZY-OCC: nothing rendered yet, logical occupancy keeps every tile -> all Stale.
+            std::vector<gp::MaterializeReq> reqs;
+            gp::collect_lazy_reqs(sc, tbl, win, mock, reqs);
+            const size_t ntiles = static_cast<size_t>((win.t1.x + 1) * (win.t1.y + 1));
+            std::snprintf(msg, sizeof(msg), "%s LOD%u: unrasterized tiles are Stale (not culled) before materialize", tag, lod);
+            chk(!reqs.empty() && reqs.size() <= ntiles * (with_mask ? 2u : 1u), msg);
+            auto r0 = eng.render(sc, tbl, win, mock, 5000u, par, true, seq_for);
+            std::snprintf(msg, sizeof(msg), "%s LOD%u: render with Stale tiles is inexact (has_stale, retried)", tag, lod);
+            chk(r0.ok && r0.has_stale && !r0.exact && eng.debug_plan().has_stale && !eng.debug_plan().mat_reqs.empty(), msg);
+            // I-UI-ORDER: an async pre-plan that sees a Stale tile can never match.
+            gp::GpuPlaybackEngine::PreplannedFrame pre{};
+            if (eng.prepare_async_preplan(sc, tbl, win, mock, par, pre)) {
+                eng.run_async_preplan_cpu(pre, sc, tbl, mock, seq_for);
+                std::snprintf(msg, sizeof(msg), "%s LOD%u: pre_job.has_stale fails preplan_match", tag, lod);
+                chk(pre.cpu_done && pre.has_stale, msg);
+                eng.cancel_preplan(pre);
+            } else {
+                chk(false, "prepare_async_preplan");
+            }
+            // I-CENSUS-PURE: a census scene is never materialized.
+            {
+                gp::FrameScene census = sc; census.census = true;
+                std::vector<gp::MaterializeReq> creq;
+                gp::collect_lazy_reqs(census, tbl, win, mock, creq);
+                const uint32_t before = g_er_calls + g_em_calls;
+                auto now0 = []() noexcept -> uint64_t { return 0ULL; };
+                const auto cr = gp::run_lazy_materialize(*tok, census, tbl, std::span<const gp::MaterializeReq>(reqs), sb, g_renderer, 2000u, now0);
+                chk(creq.empty() && cr.refused && cr.calls == 0u && g_er_calls + g_em_calls == before, "I-CENSUS-PURE: census scene -> zero materialize calls");
+            }
+            // materialize() on the UI thread: one coalesced call per surface, refcount net 0.
+            const uint32_t calls0 = g_er_calls + g_em_calls;
+            const long use0 = ctrl.use;
+            const gp::MaterializeResult mr = mock.materialize(*tok, std::span<const gp::MaterializeReq>(reqs));
+            std::snprintf(msg, sizeof(msg), "%s LOD%u: materialize populates every Stale tile with 1 coalesced call per surface", tag, lod);
+            chk(mr.ok && !mr.faulted && mr.tiles_done == reqs.size() && mr.tiles_deferred == 0u &&
+                mr.calls == (with_mask ? 2u : 1u) && g_er_calls + g_em_calls == calls0 + mr.calls &&
+                mr.touched.size() == mr.calls && ctrl.use == use0, msg);
+            std::vector<gp::MaterializeReq> after;
+            gp::collect_lazy_reqs(sc, tbl, win, mock, after);
+            chk(after.empty(), "T-A10 no Stale tile left after materialize");
+            // I-MAT-INVAL: frame keys invalidated; the epochs bumped by CSP re-identify every tile.
+            eng.invalidate_frame_cache();
+            auto r1 = eng.render(sc, tbl, win, mock, 5000u, par, true, seq_for);
+            // Mask pages are requested once their color quads resolve (engine's existing 2-round
+            // streaming), so a masked layer may need the retry the inexact frame schedules.
+            if (r1.ok && !r1.exact && !r1.has_stale) r1 = eng.render(sc, tbl, win, mock, 5000u, par, true, seq_for);
+            std::snprintf(msg, sizeof(msg), "%s LOD%u: exact frame after materialize (<= 1 retry), GPU == CPU 0 diff", tag, lod);
+            chk(r1.ok && r1.exact && !r1.has_stale && parity(eng, sc, tbl, win, par, mock) == 0u, msg);
+            // Clean fast path: Ready tiles take zero CSP callbacks.
+            const uint32_t calls1 = g_er_calls + g_em_calls;
+            std::vector<gp::MaterializeReq> again;
+            gp::collect_lazy_reqs(sc, tbl, win, mock, again);
+            auto r2 = eng.render(sc, tbl, win, mock, 5000u, par, true, seq_for);
+            chk(again.empty() && r2.ok && r2.exact && g_er_calls + g_em_calls == calls1, "T-A10 clean tiles: 0-callback fast path");
+            // Frame keys recorded for the exact frame are dropped by invalidate_frame_cache().
+            const auto& progs = eng.debug_plan().programs;
+            if (!progs.empty() && progs[0].exact) {
+                const bool had = eng.debug_pool().frame_tile_matches(progs[0].tile, win.lod, progs[0].root_key);
+                eng.invalidate_frame_cache();
+                chk(had && !eng.debug_pool().frame_tile_matches(progs[0].tile, win.lod, progs[0].root_key), "I-MAT-INVAL: frame_keys_ invalidated");
+            }
+            // A CSP re-render of one tile (epoch bump) re-uploads it: identity changes, pixels still exact.
+            auto& ep = mock.s[g_color_key].epoch;
+            auto eit = std::find_if(ep.begin(), ep.end(), [&](const auto& kv) { return (kv.first >> 32) == lod; });
+            if (eit != ep.end()) {
+                ++eit->second;
+                auto r3 = eng.render(sc, tbl, win, mock, 5000u, par, true, seq_for);
+                chk(r3.ok && r3.exact && r3.stats.tiles_uploaded >= 1u && parity(eng, sc, tbl, win, par, mock) == 0u,
+                    "I-MAT-INVAL: epoch bump re-uploads the touched tile (0 diff)");
+            }
+        }
+        g_mock = nullptr; g_tbl = nullptr;
+    };
+
+    g_er_calls = g_em_calls = 0u;
+    run_case(0xC1000ULL, false, false, "T6");          // static 3D / vector / text cache
+    run_case(0xC2000ULL, true,  false, "T7-unlinked"); // keyframed masked layer, mask NOT linked
+    run_case(0xC3000ULL, true,  true,  "T7-linked");   // keyframed masked layer, mask linked (+0x16C & 0x100)
+
+    // T7 lowering: non-affine / mesh keyframe and keyframed mask through plan_layer, kill bits 10 and 11.
+    {
+        const gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
+        gp::LayerFacts mesh{}; mesh.has_keyframes = true;
+        gp::LayerFacts kfm{};  kfm.has_keyframes = true; kfm.kf_affine_ok = true; kfm.has_enabled_mask = true;
+        const gp::LayerPlan pm = gp::plan_layer(mesh, p1c), pk = gp::plan_layer(kfm, p1c);
+        chk(pm.accepted() && pm.xform == gp::XformKind::RenderCache && pm.lazy() && pm.feature == gp::FeatureId::NonAffineKeyframe,
+            "T7 non-affine/mesh keyframe -> RenderCache (CspLazy [+0xB8])");
+        chk(pk.accepted() && pk.xform == gp::XformKind::RenderCache && pk.lazy() && pk.feature == gp::FeatureId::KeyframedMask,
+            "T7 keyframed masked layer -> RenderCache (linked and unlinked masks identical: CSP's EnsureMask handles +0x16C&0x100)");
+        chk(gp::plan_layer(mesh, gp::FeaturePolicy::pr1c_default(~(1u << 11))).inelig == gp::kIneligMeshKeyframe, "T7 kill bit 11 -> Stock");
+        gp::LayerFacts fin{}; fin.stage = gp::PlanStage::Final; fin.has_world_xform = true; fin.has_mask_surface = true;
+        chk(gp::plan_layer(kfm, gp::FeaturePolicy::pr1c_default(~(1u << 10))).xform == gp::XformKind::Affine &&
+            gp::plan_layer(fin, gp::FeaturePolicy::pr1c_default(~(1u << 10))).inelig == gp::kIneligUnmatSpecial, "T7 kill bit 10 -> Stock");
+        gp::LayerFacts kf_nomask = kfm; kf_nomask.has_enabled_mask = false;
+        chk(gp::plan_layer(kf_nomask, p1c).xform == gp::XformKind::Affine && !gp::plan_layer(kf_nomask, p1c).lazy(),
+            "T7 unmasked affine keyframe stays on the native affine path");
+    }
+
+    // I-SEH-LATCH: a fault inside the CSP callee latches the sandbox off for the process.
+    {
+        gp::CspSandbox sb;
+        sb.bind(&fake_ensure_rendered_faulting, &fake_ensure_mask, gp::MatCtxHooks{ &ctx_enter, &ctx_leave });
+        const int32_t rect[4] = { 0, 0, 256, 256 };
+        g_ctx_depth = 0;
+        const auto st = sb.ensure_rendered(*tok, lp, cp, rect, 0);
+        chk(st == gp::CspSandbox::Status::Faulted && gp::CspSandbox::tripped() && sb.last_fault_code() == 0xC0000005u,
+            "I-SEH-LATCH: access violation inside the callee latches the sandbox");
+        chk(g_ctx_depth == 0, "I-MAT-CTX context left even when the callee faulted");
+        gp::CspSandbox sb2;
+        sb2.bind(&fake_ensure_rendered, &fake_ensure_mask, gp::MatCtxHooks{});
+        const uint32_t before = g_er_calls;
+        chk(sb2.ensure_rendered(*tok, lp, cp, rect, 0) == gp::CspSandbox::Status::Refused && g_er_calls == before,
+            "I-SEH-LATCH: every later call (any sandbox) is refused with zero CSP calls");
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default(0xFFFFFFFFu, gp::CspSandbox::tripped());
+        gp::LayerFacts f3d{}; f3d.is_3d = true;
+        chk(gp::plan_layer(f3d, pol).rejected() && pol.effective(gp::FeatureId::LazyVectorText) == gp::Rung::Stock,
+            "I-SEH-LATCH: Lazy features permanently Stock after the trip");
+        gp::CspSandbox::debug_reset_trip_for_tests();
+    }
+
+    if (fails == 0) std::printf("  [PASS] E82 PR 1C: CspSandbox, CspLazy occupancy/materialize/invalidation, RenderCache + keyframed masks (ALL PASSED)\n");
+    return fails;
+}
+
 static int run_resource_optimization_tests() {
     int fails = 0;
     auto chk = [&](bool cond, const char* msg) {
@@ -20488,7 +21034,9 @@ static int run_e82_pr1b_tests() {
                                 fid == gp::FeatureId::BlankWhiteView;
             chk(p1b.effective(fid) == (native ? gp::Rung::Native : gp::Rung::Stock), "T1 pr1b_default rung table");
         }
-        chk(gp::FeaturePolicy::current_default().policy_hash() == p1b.policy_hash(), "T1 current_default == pr1b_default");
+        chk(gp::FeaturePolicy::pr1c_default().effective(gp::FeatureId::LargeCanvas) == gp::Rung::Native &&
+            gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr1c_default().policy_hash(),
+            "T1 current_default (pr1c) keeps every pr1b capability");
         chk(p1b.policy_hash() != p1a.policy_hash(), "T1 pr1b policy hash differs from pr1a (keys re-lower)");
         // Large canvas
         chk(gp::plan_canvas(16384, 16384, p1b).accepted() &&
@@ -21205,6 +21753,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_gpu_playback_renderer_tests", run_gpu_playback_renderer_tests(run_bench));
     fails += report_suite_fails("run_e82_lower_seam_tests", run_e82_lower_seam_tests());
     fails += report_suite_fails("run_e82_pr1b_tests", run_e82_pr1b_tests());
+    fails += report_suite_fails("run_e82_pr1c_tests", run_e82_pr1c_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);

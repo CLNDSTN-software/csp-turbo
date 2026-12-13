@@ -13,6 +13,7 @@
 #include "csp_symbol_table.hpp"
 #include "d3d11_flip_presenter.hpp"
 #include "gpu_bicubic_resample.hpp"
+#include "gpu_playback/gp_csp_sandbox.hpp"
 #include "gpu_playback/gp_engine.hpp"
 
 #include <algorithm>
@@ -195,6 +196,18 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_hidpi_frames{0};
     std::atomic<uint64_t> gp_large_canvas_frames{0};
     std::atomic<uint32_t> gp_lod_capped{0};           // last frame: composite LOD reduced by the P1-15 cap
+    // Engine 82 PR 1C: CspSandbox lazy materialization (I-LAZY-OCC / I-MAT-INVAL / I-SEH-LATCH).
+    std::atomic<uint64_t> gp_mat_tiles_total{0};      // Stale tiles materialized via EnsureRendered/EnsureMask
+    std::atomic<uint64_t> gp_mat_deferred_total{0};   // Stale tiles deferred (budget / refusal) to the next frame
+    std::atomic<uint64_t> gp_mat_us_last{0};          // last materialize pass (UI thread)
+    std::atomic<uint64_t> gp_mat_calls_total{0};      // CSP callee invocations
+    std::atomic<uint64_t> gp_mat_refusals_total{0};   // passes refused (UI TID / epoch table / renderer)
+    std::atomic<uint64_t> gp_mat_epoch_bumps{0};      // TileEntry epochs bumped after materialize
+    std::atomic<uint64_t> gp_lazy_frames{0};          // frames with >= 1 CspLazy layer
+    std::atomic<uint64_t> gp_lazy_clean_frames{0};    // ... whose lazy tiles were all clean (0 CSP calls)
+    std::atomic<uint32_t> gp_lazy_layers_last{0};
+    std::atomic<uint32_t> gp_sandbox_tripped{0};      // 1 = I-SEH-LATCH tripped (Lazy features forced to Stock)
+    std::atomic<uint32_t> gp_mask_renderer_ok{0};     // 1 = EnsureMask renderer latched and == [CanvasViewRenderer+8]
     static constexpr uint32_t kMaxSessionFrames = 512u;
     std::atomic<uint32_t> session_frame_count{0};
     uint32_t session_total_us[kMaxSessionFrames]{};
@@ -324,6 +337,89 @@ public:
 
     bool peek_mask_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
         return peek_identity_impl(sd, lod, tile, out_id);
+    }
+
+    // ---- PR 1C: CspLazy residency (I-LAZY-OCC) ----
+    // Ready ONLY when every TileEntry backing the tile is clean (PWOffscreen::IsTileValid: empty dirty rect
+    // AND [te+0x14] bit 28) at ANY LOD -> lock-free, zero CSP calls for clean static 3D/vector/text tiles.
+    // kLazyAlwaysEnsure caches (keyframed / animated 3D) are additionally Stale until EnsureRendered ran
+    // for the current content generation (their clean bits may describe the previous frame).
+    gp::TileState tile_state(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile) const noexcept override {
+        if (!sd.is_lazy()) return gp::TileDataSource::tile_state(sd, lod, tile);
+        if (tile.x < 0 || tile.y < 0 || !sd.tile_occupied_at_lod(lod.k, tile.x, tile.y)) return gp::TileState::Absent;
+        if ((sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u && !is_ensured(sd.stable_key)) return gp::TileState::Stale;
+        return lazy_tile_clean(sd, lod.k, tile) ? gp::TileState::Ready : gp::TileState::Stale;
+    }
+
+    // UI thread only (between wait_preplan_done() and the next kick_async_preplan()).
+    void begin_mat_frame(uint64_t content_gen) noexcept {
+        if (content_gen == 0ULL || content_gen != ensured_gen_) {
+            ensured_keys_.clear();
+            ensured_gen_ = content_gen;
+        }
+    }
+    void mark_ensured(uint64_t stable_key) noexcept {
+        if (!is_ensured(stable_key)) ensured_keys_.push_back(stable_key);
+    }
+    bool is_ensured(uint64_t stable_key) const noexcept {
+        return ensured_gen_ != 0ULL &&
+               std::find(ensured_keys_.begin(), ensured_keys_.end(), stable_key) != ensured_keys_.end();
+    }
+    void clear_mat_state() noexcept {
+        ensured_keys_.clear();
+        ensured_keys_.shrink_to_fit();
+        ensured_gen_ = 0ULL;
+        mat_ctx_     = MatContext{};
+    }
+
+    struct MatContext {
+        gp::CspSandbox*         sandbox       = nullptr;
+        const gp::FrameScene*   scene         = nullptr;
+        const gp::SurfaceTable* surfaces      = nullptr;
+        void*                   mask_renderer = nullptr;
+        uint32_t                budget_us     = 2000u;
+    };
+    void set_mat_context(const MatContext& ctx) noexcept { mat_ctx_ = ctx; }
+
+    // I-UI-TOKEN / I-UI-ORDER: coalesced, budgeted EnsureRendered / EnsureMask through CspSandbox.
+    gp::MaterializeResult materialize(const gp::UiThreadToken& ui, std::span<const gp::MaterializeReq> reqs) noexcept override {
+        if (!mat_ctx_.sandbox || !mat_ctx_.scene || !mat_ctx_.surfaces) {
+            gp::MaterializeResult r{};
+            r.ok = false; r.refused = true;
+            r.tiles_deferred = static_cast<uint32_t>(reqs.size());
+            return r;
+        }
+        static const int64_t s_freq = []() noexcept { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return (f.QuadPart > 0) ? f.QuadPart : 10000000LL; }();
+        auto now_us = []() noexcept -> uint64_t {
+            LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+            return static_cast<uint64_t>((q.QuadPart * 1000000LL) / s_freq);
+        };
+        return gp::run_lazy_materialize(ui, *mat_ctx_.scene, *mat_ctx_.surfaces, reqs, *mat_ctx_.sandbox,
+                                        mat_ctx_.mask_renderer, mat_ctx_.budget_us, now_us);
+    }
+
+    // I-MAT-INVAL: bump the epoch of every TileEntry (all native levels) under a touched tile rect.
+    static uint32_t bump_touched_epochs(const gp::SurfaceDesc& sd, const gp::MaterializeResult::Touched& t, GpuTileEpochTable* tbl) noexcept {
+        if (!tbl || sd.num_levels == 0u) return 0u;
+        uint32_t n = 0u;
+        for (uint8_t k = 0u; k < sd.num_levels; ++k) {
+            const gp::SurfaceLevelInfo& li = sd.levels[k];
+            if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
+            // touched rect at t.lod -> level k tiles (conservative cover)
+            const int32_t s = static_cast<int32_t>(t.lod.k) - static_cast<int32_t>(k);
+            int32_t x0, y0, x1, y1;
+            if (s >= 0) { x0 = t.tx0 << s; y0 = t.ty0 << s; x1 = t.tx1 << s; y1 = t.ty1 << s; }
+            else        { x0 = t.tx0 >> -s; y0 = t.ty0 >> -s; x1 = ((t.tx1 - 1) >> -s) + 1; y1 = ((t.ty1 - 1) >> -s) + 1; }
+            x0 = std::clamp<int32_t>(x0, 0, li.tiles_x); x1 = std::clamp<int32_t>(x1, x0, li.tiles_x);
+            y0 = std::clamp<int32_t>(y0, 0, li.tiles_y); y1 = std::clamp<int32_t>(y1, y0, li.tiles_y);
+            for (int32_t y = y0; y < y1; ++y) {
+                for (int32_t x = x0; x < x1; ++x) {
+                    tbl->bump(li.te_beg + static_cast<size_t>(y * li.tiles_x + x) * 0x48u);
+                    ++n;
+                }
+            }
+        }
+        return n;
     }
 
     bool read_color_tile(
@@ -882,9 +978,48 @@ private:
         }
     }
 
+    static bool te_clean_at_seh(const void* lvl_off, int32_t tx, int32_t ty, bool& out_clean) noexcept {
+        out_clean = false;
+        int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+        const uint8_t* te_beg = nullptr;
+        size_t n_tiles = 0u;
+        if (!read_offscreen_grid_seh(lvl_off, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) return false;
+        if (tx < 0 || ty < 0 || tx >= tx_n || ty >= ty_n) { out_clean = true; return true; } // outside grid: nothing to render
+        __try {
+            out_clean = csp_tile_entry_is_clean(te_beg + static_cast<size_t>(ty * tx_n + tx) * 0x48u);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    // Native tile clean, or (LOD > 0) every Level-0 child inside logical occupancy clean so the
+    // box-downsample fallback reads only rendered pixels.
+    bool lazy_tile_clean(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept {
+        if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen) {
+            bool clean = false;
+            if (!te_clean_at_seh(sd.levels[lk].offscreen, tile.x, tile.y, clean)) return false;
+            if (clean || lk == 0u) return clean;
+        }
+        if (lk == 0u || !sd.levels[0].valid || !sd.levels[0].offscreen) return false;
+        const int32_t s = 1 << lk;
+        for (int32_t y = tile.y * s; y < tile.y * s + s; ++y) {
+            for (int32_t x = tile.x * s; x < tile.x * s + s; ++x) {
+                if (!sd.tile_occupied_at_lod(0u, x, y)) continue;
+                bool clean = false;
+                if (!te_clean_at_seh(sd.levels[0].offscreen, x, y, clean) || !clean) return false;
+            }
+        }
+        return true;
+    }
+
     TeLockReadFn             fn_te_lock_read_   = nullptr;
     TeUnlockReadFn           fn_te_unlock_read_ = nullptr;
     const GpuTileEpochTable* epoch_tbl_         = nullptr;
+    // PR 1C (UI thread writes only while no pre-plan worker runs; workers read):
+    std::vector<uint64_t>    ensured_keys_;
+    uint64_t                 ensured_gen_       = 0ULL;
+    MatContext               mat_ctx_{};
 };
 
 // ============================================================================
@@ -927,6 +1062,16 @@ public:
     // while no pre-plan is in flight; build_scene() reads it on the same thread.
     void set_policy(const gp::FeaturePolicy& pol) noexcept { policy_ = pol; }
     const gp::FeaturePolicy& policy() const noexcept { return policy_; }
+    // PR 1C: EnsureMask's renderer was latched from CompositeLayerStackIntoOffscreen AND matches this
+    // view's [CanvasViewRenderer+0x08]; without it RenderCache layers with masks stay Stock.
+    void set_mask_materializer_ok(bool ok) noexcept { mask_materializer_ok_ = ok; }
+    // I-MAT-INVAL: drop every cached SurfaceDesc of a surface CSP may have rewritten.
+    void evict_surface_cache_key(uint64_t stable_key) const noexcept {
+        for (auto it = surface_cache_.begin(); it != surface_cache_.end();) {
+            if (it->second.stable_key == stable_key || static_cast<uint64_t>(it->first.ptr) == stable_key) it = surface_cache_.erase(it);
+            else ++it;
+        }
+    }
 
     bool ready() const noexcept {
         return fn_sp_dtor_ && fn_is_passthrough_ && fn_has_flag_ &&
@@ -1222,6 +1367,7 @@ public:
         out_scene.canvas_w = canvas_w;
         out_scene.canvas_h = canvas_h;
         out_scene.doc_id   = reinterpret_cast<uint64_t>(canvas_model);
+        out_scene.census   = census_all_cels; // I-CENSUS-PURE: never materialized
         out_layers_total   = 0u;
         out_layers_visible = 0u;
         if (out_surf_cache_hits) *out_surf_cache_hits = 0ULL;
@@ -1337,6 +1483,10 @@ private:
         double   kf_core[8]{};
         double   kf_angle       = 0.0;
         double   kf_submat[6]{};
+        // PR 1C: CSP's own (transformed) caches + raw offsets, before the 0x0848 untransformed override.
+        const uint8_t* cache_mipmap = nullptr; // [layer+0xB8]
+        int32_t  cache_ox = 0, cache_oy = 0;   // [+0x180]+[+0x188], [+0x184]+[+0x18C]
+        int32_t  off[8]{};                     // [+0x180, +0x184, +0x188, +0x18C, +0x190, +0x194, +0x198, +0x19C]
     };
 
     static void read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
@@ -1449,6 +1599,10 @@ private:
             p.off88      = *reinterpret_cast<const void* const*>(layer + 0x88);
             p.mask_98    = *reinterpret_cast<const uint8_t* const*>(layer + 0x98);
             p.mask_c8    = *reinterpret_cast<const uint8_t* const*>(layer + 0xC8);
+            p.cache_mipmap = p.mipmap;
+            p.cache_ox     = p.layer_ox;
+            p.cache_oy     = p.layer_oy;
+            for (int k = 0; k < 8; ++k) p.off[k] = *reinterpret_cast<const int32_t*>(layer + 0x180 + 4 * k);
 
             auto* ml = const_cast<uint8_t*>(layer);
             fn_get_prop_int_(ml, 0x2E,  &p.prop_2e);
@@ -1546,6 +1700,13 @@ private:
 
     enum class OccScan : uint8_t { None = 0u, Bits = 1u, All = 2u };
 
+    struct LazyReg {
+        uintptr_t layer_ptr  = 0u;
+        uintptr_t layer_ctrl = 0u;
+        int32_t   ox = 0, oy = 0;
+        uint8_t   flags = 0u;
+    };
+
     // SEH-only half of surface registration: fills the POD level table + Level-0 occupancy bits into a
     // caller-provided buffer. Holds no C++ object with a destructor (MSVC forbids __try there), so the
     // immutable OccPyramid (shared_ptr) is built afterwards by register_surface_seh().
@@ -1557,7 +1718,8 @@ private:
         uint64_t*        occ_bits,
         size_t           occ_cap_bits,
         OccScan&         out_occ,
-        bool&            out_format_bad
+        bool&            out_format_bad,
+        bool             lazy = false
     ) const noexcept {
         out_occ = OccScan::None;
         __try {
@@ -1637,7 +1799,11 @@ private:
                 for (int32_t ty = 0; ty < l0.tiles_y; ++ty) {
                     for (int32_t tx = 0; tx < l0.tiles_x; ++tx) {
                         const int32_t idx = ty * l0.tiles_x + tx;
-                        if (*reinterpret_cast<const void* const*>(l0.te_beg + static_cast<size_t>(idx) * 0x48u + 0x38u) != nullptr) {
+                        const uint8_t* te_i = l0.te_beg + static_cast<size_t>(idx) * 0x48u;
+                        // I-LAZY-OCC: lazy surfaces are LOGICALLY occupied where a tile is allocated OR not
+                        // yet valid/clean (dirty / unrasterized) -> never culled before tile_state().
+                        if (*reinterpret_cast<const void* const*>(te_i + 0x38u) != nullptr ||
+                            (lazy && !csp_tile_entry_is_clean(te_i))) {
                             occ_bits[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63u));
                             if (tx < min_tx) min_tx = tx;
                             if (ty < min_ty) min_ty = ty;
@@ -1672,11 +1838,15 @@ private:
         gp::SurfaceId&    out_sid,
         bool&             out_format_bad,
         bool              allow_cache = false,
-        uint64_t*         cache_hits = nullptr
+        uint64_t*         cache_hits = nullptr,
+        const LazyReg*    lazy = nullptr
     ) const noexcept {
         out_sid = gp::SurfaceId{ 0u };
         out_format_bad = false;
         if (!mipmap_or_off) return false;
+        // Lazy surfaces are never served from / stored in surface_cache_: their logical occupancy (dirty
+        // bits) changes without any Level-0 TileEntry-array change.
+        if (lazy) allow_cache = false;
 
         const SurfaceCacheKey ckey{ reinterpret_cast<uintptr_t>(mipmap_or_off), is_mipmap ? 1u : 0u, is_mask ? 1u : 0u };
         if (allow_cache) {
@@ -1697,8 +1867,16 @@ private:
         if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
         std::fill(occ_scratch_.begin(), occ_scratch_.end(), 0ULL);
         OccScan occ = OccScan::None;
-        if (!read_surface_levels_seh(mipmap_or_off, is_mipmap, is_mask, sd, occ_scratch_.data(), kOccCapBits, occ, out_format_bad)) {
+        if (!read_surface_levels_seh(mipmap_or_off, is_mipmap, is_mask, sd, occ_scratch_.data(), kOccCapBits, occ, out_format_bad, lazy != nullptr)) {
             return false;
+        }
+        if (lazy) {
+            sd.origin     = gp::SurfaceOrigin::CspLazy;
+            sd.lazy_flags = static_cast<uint8_t>(lazy->flags | (occ == OccScan::All ? gp::kLazyFullCanvas : 0u));
+            sd.layer_ptr  = lazy->layer_ptr;
+            sd.layer_ctrl = lazy->layer_ctrl;
+            sd.lazy_ox    = lazy->ox;
+            sd.lazy_oy    = lazy->oy;
         }
         const int32_t tx0 = sd.levels[0].tiles_x;
         const int32_t ty0 = sd.levels[0].tiles_y;
@@ -1722,18 +1900,18 @@ private:
         const ptrdiff_t nch = rp.ch_end - rp.ch_beg;
         if (nch < 0 || nch > 4096) { ws.scene->ineligible.feature_mask |= gp::kIneligSehFault; return false; }
 
-        std::vector<const uint8_t*> children;
+        std::vector<BoostSharedPtr> children;
         if (!copy_children_seh(rp.ch_beg, nch, children)) return false;
 
         const LayerAffine2x3 id_xf = LayerAffine2x3::identity();
         return walk_sibling_list(children, id_xf, 1, 0, ws);
     }
 
-    static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<const uint8_t*>& out) noexcept {
-        out.resize(static_cast<size_t>(n), nullptr);
+    static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<BoostSharedPtr>& out) noexcept {
+        out.resize(static_cast<size_t>(n), BoostSharedPtr{ nullptr, nullptr });
         __try {
             for (ptrdiff_t i = 0; i < n; ++i) {
-                out[static_cast<size_t>(i)] = reinterpret_cast<const uint8_t*>(beg[i].ptr);
+                out[static_cast<size_t>(i)] = beg[i]; // ptr + control block (PR 1C ConsumedSp needs the ctrl)
             }
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1742,7 +1920,7 @@ private:
     }
 
     bool walk_sibling_list(
-        const std::vector<const uint8_t*>& siblings,
+        const std::vector<BoostSharedPtr>& siblings,
         const LayerAffine2x3&              parent_xf,
         int                                depth,
         int                                scope_depth,
@@ -1756,7 +1934,8 @@ private:
 
         const size_t n = siblings.size();
         for (size_t i = 0u; i < n; ++i) {
-            const uint8_t* layer = siblings[i];
+            const uint8_t* layer = reinterpret_cast<const uint8_t*>(siblings[i].ptr);
+            const uintptr_t layer_ctrl = reinterpret_cast<uintptr_t>(siblings[i].ctrl);
             if (!layer) continue;
             if (--(*ws.budget) < 0) { ws.scene->ineligible.feature_mask |= gp::kIneligDeepNesting; return false; }
             ++(*ws.layers_total);
@@ -1801,6 +1980,8 @@ private:
             facts.kf_affine_ok     = lp.has_kf_xf && lp.kf_is_affine;
             facts.blend_supported  = gp::is_blend_mode_supported(lp.blend_mode);
             facts.blend_mode       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
+            const bool mask_on     = gp::is_mask_enabled(lp.vis, lp.flags);
+            facts.has_enabled_mask = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
             auto apply_plan = [&](const gp::LayerPlan& pl) noexcept -> void {
                 ws.scene->ineligible.feature_mask |= pl.inelig;
                 ws.scene->ineligible.blend_mask   |= pl.blend_mask;
@@ -1809,15 +1990,32 @@ private:
             gp::LayerPlan plan = gp::plan_layer(facts, policy_);
             if (plan.rejected()) { apply_plan(plan); return false; }
             if (plan.skipped()) continue;
-            if (plan.xform == gp::XformKind::RenderCache || plan.xform == gp::XformKind::Homography) {
-                // Not implemented until PR 1C / PR 4: a policy that admits it must still fall back.
+            const bool      is_lazy   = plan.lazy();
+            const gp::FeatureId lazy_feat = is_lazy ? plan.feature : gp::FeatureId::None;
+            auto reject_lazy = [&]() noexcept -> bool {
+                gp::LayerPlan r{};
+                r.action = gp::PlanAction::Reject;
+                r.inelig = gp::feature_inelig_bit(lazy_feat);
+                apply_plan(r);
+                return false;
+            };
+            if (plan.xform == gp::XformKind::Homography || (plan.xform == gp::XformKind::RenderCache && !is_lazy)) {
+                // Homography: PR 4. RenderCache is only representable through a CspLazy surface.
                 ws.scene->ineligible.feature_mask |= gp::kIneligMeshKeyframe;
                 ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
                 return false;
             }
+            // Lazy layers are leaf rasters over CSP's [layer+0xB8] cache; a folder/paper or a lazy layer
+            // CSP cannot materialize for us (no +0xB8 cache, no shared_ptr ctrl) stays Stock.
+            if (is_lazy && (is_folder || is_paper || !lp.cache_mipmap || layer_ctrl == 0u)) return reject_lazy();
+            // A RenderCache layer's mask is CSP-transformed too: only [+0xC8] via EnsureMask (needs the
+            // runtime-verified compositor renderer) represents it; otherwise Stock.
+            const bool lazy_mask = is_lazy && plan.xform == gp::XformKind::RenderCache && mask_on &&
+                                   (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
+            if (lazy_mask && (!lp.mask_c8 || !mask_materializer_ok_)) return reject_lazy();
 
             LayerAffine2x3 node_xf = parent_xf;
-            if (plan.xform == gp::XformKind::Affine) {
+            if (plan.xform == gp::XformKind::Affine && !is_lazy) {
                 const LayerAffine2x3 la = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
                 if (lp.kf_from_0834) {
                     // CSP PropID 0x0834 already holds the cumulative world-space keyframe matrix
@@ -1830,7 +2028,7 @@ private:
 
             if (inactive_cel) {
                 if (is_folder && nch > 0) {
-                    std::vector<const uint8_t*> sub_ch;
+                    std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
                     if (!walk_sibling_list(sub_ch, node_xf, depth + 1, scope_depth, ws)) return false;
                 }
@@ -1844,7 +2042,18 @@ private:
             // legacy fallback and only kept as a secondary slot when it resolves to a DIFFERENT surface.
             gp::SurfaceId m0_sid{ 0u }, m1_sid{ 0u };
             bool mask_fmt_bad = false;
-            if (gp::is_mask_enabled(lp.vis, lp.flags)) {
+            int32_t lazy_mox = lp.mask_ox, lazy_moy = lp.mask_oy;
+            const uint8_t lazy_flags = (lp.prop_840 != 0) ? gp::kLazyAlwaysEnsure : 0u;
+            if (lazy_mask) {
+                // [layer+0xC8] placed exactly where EnsureMask puts it ([+0x180] + [+0x190] + [+0x198]).
+                lazy_mox = gp::lazy_mask_origin(lp.off[0], lp.off[2], lp.off[4], lp.off[6]);
+                lazy_moy = gp::lazy_mask_origin(lp.off[1], lp.off[3], lp.off[5], lp.off[7]);
+                LazyReg lr{ reinterpret_cast<uintptr_t>(layer), layer_ctrl, lazy_mox, lazy_moy, gp::kLazyAlwaysEnsure };
+                bool fb = false;
+                if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, false, nullptr, &lr)) {
+                    if (fb) mask_fmt_bad = true; else return reject_lazy();
+                }
+            } else if (mask_on) {
                 if (lp.mask_c8) {
                     bool fb = false;
                     if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, ws.allow_surf_cache, ws.surf_cache_hits) && fb) {
@@ -1926,7 +2135,7 @@ private:
                 ws.scene->layers.push_back(ls);
 
                 if (nch > 0) {
-                    std::vector<const uint8_t*> sub_ch;
+                    std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
                     const int next_scope = pushes_scope ? (scope_depth + 1) : scope_depth;
                     if (!walk_sibling_list(sub_ch, node_xf, depth + 1, next_scope, ws)) return false;
@@ -1940,11 +2149,17 @@ private:
             facts.leaf_fx_unsupported = (lp.cb50 != nullptr)
                 ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
                 : lp.is_fx_prop;
-            facts.has_color_mipmap    = (lp.mipmap != nullptr);
+            const uint8_t* color_mip = is_lazy ? lp.cache_mipmap : lp.mipmap;
+            facts.has_color_mipmap    = (color_mip != nullptr);
             gp::SurfaceId c_sid{ 0u };
             if (!facts.leaf_fx_unsupported && facts.has_color_mipmap) {
                 bool fmt_bad = false;
-                facts.color_registered = register_surface_seh(lp.mipmap, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits);
+                if (is_lazy) {
+                    LazyReg lr{ reinterpret_cast<uintptr_t>(layer), layer_ctrl, lp.cache_ox, lp.cache_oy, lazy_flags };
+                    facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, false, nullptr, &lr);
+                } else {
+                    facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits);
+                }
                 facts.color_format_bad = !facts.color_registered && fmt_bad;
             }
             plan = gp::plan_layer(facts, policy_);
@@ -1960,16 +2175,28 @@ private:
             ls.color    = c_sid;
             ls.mask[0]  = m0_sid;
             ls.mask[1]  = m1_sid;
-            ls.ox       = lp.layer_ox;
-            ls.oy       = lp.layer_oy;
-            ls.mox      = lp.mask_ox;
-            ls.moy      = lp.mask_oy;
+            ls.ox       = is_lazy ? lp.cache_ox : lp.layer_ox;
+            ls.oy       = is_lazy ? lp.cache_oy : lp.layer_oy;
+            ls.mox      = lazy_mask ? lazy_mox : lp.mask_ox;
+            ls.moy      = lazy_mask ? lazy_moy : lp.mask_oy;
             facts.stage            = gp::PlanStage::Final;
             facts.has_world_xform  = !node_xf.is_identity();
             facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
+            facts.lazy_feature     = lazy_feat;
             plan = gp::plan_layer(facts, policy_);
             if (plan.rejected()) { apply_plan(plan); return false; }
             ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
+            if (is_lazy) {
+                gp::LazyLayerRef lz{};
+                lz.layer_ptr  = reinterpret_cast<uintptr_t>(layer);
+                lz.layer_ctrl = layer_ctrl;
+                lz.color      = c_sid;
+                lz.mask       = lazy_mask ? m0_sid : gp::SurfaceId{ 0u };
+                lz.feature    = lazy_feat;
+                const gp::SurfaceDesc* csd = ws.surfaces->get(c_sid);
+                lz.flags      = csd ? csd->lazy_flags : lazy_flags;
+                ws.scene->lazy.push_back(lz);
+            }
             if (facts.has_world_xform) {
                 ls.flags     |= gp::kNodeHasAffine;
                 ls.affine_idx = static_cast<uint32_t>(ws.scene->affines.size());
@@ -1991,6 +2218,7 @@ private:
     }
 
     gp::FeaturePolicy policy_ = gp::FeaturePolicy::current_default();
+    bool           mask_materializer_ok_ = false;
     Void1Fn        fn_sp_dtor_        = nullptr;
     Int1Fn         fn_is_passthrough_ = nullptr;
     Int2Fn         fn_has_flag_       = nullptr;
@@ -2067,6 +2295,24 @@ public:
             g_sym_table.helper_fn<CspTileDataSource::TeUnlockReadFn>("TileEntry::UnlockRead"),
             epoch_tbl_
         );
+        sandbox_.bind(
+            g_sym_table.helper_fn<gp::EnsureRenderedFn>("PWLayer::EnsureRendered"),
+            g_sym_table.helper_fn<gp::EnsureMaskFn>("PWLayer::EnsureMask"),
+            mat_hooks_, sandbox_log_
+        );
+    }
+
+    // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)
+    // and the log sink for I-SEH-LATCH trips.
+    void set_materialize_ctx_hooks(gp::MatCtxHooks hooks, gp::CspSandbox::LogFn log) noexcept {
+        mat_hooks_   = hooks;
+        sandbox_log_ = log;
+    }
+
+    // UI thread, root CompositeLayerStackIntoOffscreen entry: its `renderer` arg is EnsureMask's first
+    // argument (verified 0x1425AC597 -> 0x1425ACB9A -> 0x1425AF99A -> 0x1425B17FC).
+    void note_composite_renderer(void* renderer) noexcept {
+        if (renderer) composite_renderer_.store(renderer, std::memory_order_release);
     }
 
     void configure(
@@ -2075,12 +2321,15 @@ public:
         uint32_t            first_frame_ms,
         D3D11FlipPresenter& presenter,
         uint32_t            feature_mask = 0xFFFFFFFFu,
-        uint32_t            lut_vram_mb  = gp::kDefaultLutMb
+        uint32_t            lut_vram_mb  = gp::kDefaultLutMb,
+        uint32_t            mat_budget_ms = 2u
     ) noexcept {
         vram_mb_cfg_        = vram_mb;
         first_frame_ms_cfg_ = std::clamp<uint32_t>(first_frame_ms, 40u, 1000u);
         lut_vram_mb_cfg_    = std::clamp<uint32_t>(lut_vram_mb, 8u, 256u);
-        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default(feature_mask);
+        mat_budget_ms_cfg_  = std::min<uint32_t>(mat_budget_ms, 16u);
+        feature_mask_cfg_   = feature_mask;
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default(feature_mask, gp::CspSandbox::tripped());
         if (pol.policy_hash() != scene_reader_.policy().policy_hash()) {
             // A kill-switch change re-lowers every layer: no reuse of frames/pre-plans built under the old policy.
             wait_and_cancel_preplan();
@@ -2157,6 +2406,8 @@ public:
         if (last_main_model_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
             last_main_renderer_.store(nullptr, std::memory_order_release);
         }
+        clear_lazy_session_state();
+        composite_renderer_.store(nullptr, std::memory_order_release);
         const uint64_t dead_id = reinterpret_cast<uint64_t>(canvas_model);
         if (session_.doc_id == dead_id || last_rendered_doc_id_ == dead_id) {
             gp::SessionEffects eff{};
@@ -2254,6 +2505,7 @@ public:
         invalidate_same_frame_reuse();
         session_fallback_doc_ = 0ULL;
         interactive_mode_.store(0u, std::memory_order_relaxed);
+        clear_lazy_session_state();
         if (session_.phase == gp::SessionPhase::Idle) return;
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
@@ -2323,7 +2575,9 @@ public:
             tile_write_seq, &surf_hits
         );
         if (surf_hits > 0ULL) stats.surface_cache_hits.fetch_add(surf_hits, std::memory_order_relaxed);
-        if (!eligible) {
+        if (!eligible || needs_ui_materialize(pre_scene_)) {
+            // I-UI-ORDER: animated lazy caches must be EnsureRendered on the UI thread first; a pre-plan
+            // could only ever fail preplan_match, so do not spend the worker on it.
             release_model_sp(model, model_ctrl);
             return;
         }
@@ -2388,6 +2642,8 @@ public:
         if (!self || !canvas_dc || !dirty_cli_rect || !scene_reader_.ready()) {
             return PaintVerdict::FallbackStock;
         }
+        // I-UI-TOKEN: CanvasViewRenderer::Paint only runs on CSP's UI thread; latch it once.
+        if (ui_tid_ == 0u) ui_tid_ = static_cast<uint32_t>(GetCurrentThreadId());
         const bool want_gpu = (req_mode != InteractiveMode::None);
 
         CspSceneReader::ViewSnapshot snap{};
@@ -2637,6 +2893,7 @@ public:
             pre_doc_id_ == doc_id &&
             snap.hide_draft == last_rendered_hide_draft_ &&
             pre_job_.full_win == win &&
+            !pre_job_.has_stale &&            // I-UI-ORDER: Stale lazy tile -> materialize() first
             !win.empty() &&
             !want_parity_dump_.load(std::memory_order_relaxed);
 
@@ -2664,6 +2921,7 @@ public:
             if (pre_job_.prepared) {
                 engine_.cancel_preplan(pre_job_);
             }
+            update_mask_materializer(snap.layer_ren);
             uint32_t l_tot = 0u, l_vis = 0u;
             uint64_t surf_hits = 0ULL;
             const bool eligible = scene_reader_.build_scene(
@@ -2693,6 +2951,13 @@ public:
                 compute_view_window(snap, view_mip, lod_k, lod_w, lod_h, lod_mip_scale, win);
             }
 
+            if (!win.empty() && !scene_scratch_.lazy.empty()) {
+                // PR 1C (I-UI-ORDER): between wait_preplan_done() above and the next kick_async_preplan().
+                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq)) {
+                    fallback_to_stock(doc_id, presenter);
+                    return PaintVerdict::FallbackStock;
+                }
+            }
             if (!win.empty()) {
                 fres = engine_.render(
                     scene_scratch_, surf_scratch_, win, tile_src_,
@@ -2832,6 +3097,7 @@ public:
             session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
             presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, false);
+            clear_lazy_session_state(); // I-TEARDOWN (UI thread)
             return;
         }
         if ((session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit) &&
@@ -2862,6 +3128,8 @@ public:
         pre_surfaces_  = gp::SurfaceTable{};
         scene_scratch_ = gp::FrameScene{};
         surf_scratch_  = gp::SurfaceTable{};
+        clear_lazy_session_state(); // I-TEARDOWN: DisableOrStockMode (UI thread)
+        composite_renderer_.store(nullptr, std::memory_order_release);
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
     }
 
@@ -2900,6 +3168,7 @@ public:
         pre_surfaces_  = gp::SurfaceTable{};
         scene_scratch_ = gp::FrameScene{};
         surf_scratch_  = gp::SurfaceTable{};
+        clear_lazy_session_state(); // I-TEARDOWN: Idle (UI thread)
         presenter.shutdown_if_idle(keep_device);
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
         return true;
@@ -3155,6 +3424,109 @@ private:
                                              out_lod_w, out_lod_h, gp::window_apron_px(mips_used));
     }
 
+    // ------------------------------------------------------------------------
+    // PR 1C: UI-thread lazy materialization (I-UI-ORDER / I-UI-TOKEN / I-MAT-INVAL / I-SEH-LATCH)
+    // ------------------------------------------------------------------------
+    static bool needs_ui_materialize(const gp::FrameScene& sc) noexcept {
+        for (const gp::LazyLayerRef& lz : sc.lazy) {
+            if ((lz.flags & gp::kLazyAlwaysEnsure) != 0u) return true;
+        }
+        return false;
+    }
+
+    void update_mask_materializer(void* view_layer_ren) noexcept {
+        void* r = composite_renderer_.load(std::memory_order_acquire);
+        const bool ok = sandbox_.can_mask() && r != nullptr && r == view_layer_ren;
+        scene_reader_.set_mask_materializer_ok(ok);
+        stats.gp_mask_renderer_ok.store(ok ? 1u : 0u, std::memory_order_relaxed);
+    }
+
+    void clear_lazy_session_state() noexcept {
+        tile_src_.clear_mat_state();
+        mat_reqs_.clear();
+        mat_reqs_.shrink_to_fit();
+    }
+
+    void on_sandbox_tripped() noexcept {
+        stats.gp_sandbox_tripped.store(1u, std::memory_order_relaxed);
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default(feature_mask_cfg_, true);
+        wait_and_cancel_preplan();
+        scene_reader_.set_policy(pol); // every Rung::Lazy feature -> Stock for the rest of the process
+        scene_reader_.clear_surface_cache();
+        invalidate_same_frame_reuse();
+        engine_.invalidate_frame_cache();
+        clear_lazy_session_state();
+    }
+
+    // Runs right after this paint's build_scene (no CSP code ran in between, so every layer handle in
+    // scene_scratch_ is alive): collects Stale visible lazy tiles, materializes them through CspSandbox
+    // within gpu_playback_mat_budget_ms (>= 1 coalesced call), then invalidates everything the callee may
+    // have rewritten and rebuilds the scene from fresh TileEntry tables. Returns false -> Stock frame.
+    bool materialize_lazy_for_paint(const CspSceneReader::ViewSnapshot& snap, const gp::ViewWindow& win,
+                                    uint64_t content_gen, uint64_t tile_write_seq) noexcept {
+        stats.gp_lazy_frames.fetch_add(1, std::memory_order_relaxed);
+        stats.gp_lazy_layers_last.store(static_cast<uint32_t>(scene_scratch_.lazy.size()), std::memory_order_relaxed);
+        if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
+        const auto tok = gp::try_ui_token(ui_tid_);
+        // I-MAT-INVAL: epoch bumps only take effect while the epoch table is armed (extra_users > 0).
+        const bool epochs_armed = epoch_tbl_ && epoch_tbl_->extra_users.load(std::memory_order_relaxed) > 0;
+        if (!tok || !epochs_armed || scene_scratch_.census) {
+            stats.gp_mat_refusals_total.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        tile_src_.begin_mat_frame(content_gen);
+        gp::collect_lazy_reqs(scene_scratch_, surf_scratch_, win, tile_src_, mat_reqs_);
+        if (mat_reqs_.empty()) {
+            stats.gp_lazy_clean_frames.fetch_add(1, std::memory_order_relaxed); // clean fast path: 0 CSP calls
+            return true;
+        }
+        CspTileDataSource::MatContext mc{};
+        mc.sandbox       = &sandbox_;
+        mc.scene         = &scene_scratch_;
+        mc.surfaces      = &surf_scratch_;
+        mc.mask_renderer = composite_renderer_.load(std::memory_order_acquire);
+        mc.budget_us     = std::max<uint32_t>(1u, mat_budget_ms_cfg_) * 1000u;
+        tile_src_.set_mat_context(mc);
+        const gp::MaterializeResult res = tile_src_.materialize(*tok, std::span<const gp::MaterializeReq>(mat_reqs_));
+        tile_src_.set_mat_context(CspTileDataSource::MatContext{});
+        stats.gp_mat_tiles_total.fetch_add(res.tiles_done, std::memory_order_relaxed);
+        stats.gp_mat_deferred_total.fetch_add(res.tiles_deferred, std::memory_order_relaxed);
+        stats.gp_mat_us_last.store(res.elapsed_us, std::memory_order_relaxed);
+        stats.gp_mat_calls_total.fetch_add(res.calls, std::memory_order_relaxed);
+        if (res.faulted) { on_sandbox_tripped(); return false; }
+        if (res.refused) {
+            stats.gp_mat_refusals_total.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (res.touched.empty()) return true; // everything deferred: Stale tiles show last pixels, frame inexact
+
+        // I-MAT-INVAL: evict touched surfaces from surface_cache_, then rebuild the scene so every level /
+        // TileEntry table is re-read after CSP (re)rendered, and bump the epoch of every touched entry.
+        for (const auto& t : res.touched) {
+            scene_reader_.evict_surface_cache_key(t.stable_key);
+            tile_src_.mark_ensured(t.stable_key);
+        }
+        uint32_t l_tot = 0u, l_vis = 0u;
+        if (!scene_reader_.build_scene(snap.canvas_model, snap.root_layer, snap.layer_ren,
+                                       snap.canvas_w, snap.canvas_h, snap.hide_draft, /*census_all_cels=*/false,
+                                       scene_scratch_, surf_scratch_, l_tot, l_vis, tile_write_seq, nullptr)) {
+            stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+            return false;
+        }
+        uint64_t bumps = 0u;
+        for (const auto& t : res.touched) {
+            auto it = surf_scratch_.by_key.find(t.stable_key);
+            if (it == surf_scratch_.by_key.end()) continue;
+            if (const gp::SurfaceDesc* sd = surf_scratch_.get(it->second)) {
+                bumps += CspTileDataSource::bump_touched_epochs(*sd, t, epoch_tbl_);
+            }
+        }
+        stats.gp_mat_epoch_bumps.fetch_add(bumps, std::memory_order_relaxed);
+        engine_.invalidate_frame_cache();  // affected frame_keys_
+        invalidate_same_frame_reuse();
+        return true;
+    }
+
     void fallback_to_stock(uint64_t doc_id, D3D11FlipPresenter& presenter) noexcept {
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
@@ -3309,6 +3681,15 @@ private:
     int32_t               vram_mb_cfg_        = 0;
     uint32_t              first_frame_ms_cfg_ = 80u;
     uint32_t              lut_vram_mb_cfg_    = gp::kDefaultLutMb;
+    uint32_t              mat_budget_ms_cfg_  = 2u;
+    uint32_t              feature_mask_cfg_   = 0xFFFFFFFFu;
+    // PR 1C CspSandbox state (UI thread; holds no CSP objects -> nothing to tear down in DllMain).
+    gp::CspSandbox        sandbox_{};
+    gp::MatCtxHooks       mat_hooks_{};
+    gp::CspSandbox::LogFn sandbox_log_        = nullptr;
+    uint32_t              ui_tid_             = 0u;
+    std::atomic<void*>    composite_renderer_{nullptr};
+    std::vector<gp::MaterializeReq> mat_reqs_;
     std::atomic<uint64_t> csp_mem_limit_bytes_{0ULL};
     std::atomic<uint64_t> csp_priv_usage_bytes_{0ULL};
 
