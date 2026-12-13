@@ -1440,6 +1440,10 @@ static CanvasViewPaintFn        g_orig_canvas_view_paint = nullptr;
 static InlineHookX64            g_canvas_ruler_rebuild_hook;
 static CanvasRulerRebuildFn     g_orig_canvas_ruler_rebuild = nullptr;
 static std::atomic<uint64_t>    g_canvas_content_gen{1};
+static std::atomic<uint64_t>    g_gpu_scene_gen{1};
+static std::atomic<uint64_t>    g_gpu_tile_write_seq{1};
+static std::atomic<int64_t>     g_gpu_last_emit_frame_bits{0};
+static std::atomic<void*>       g_gpu_last_emit_player{nullptr};
 static std::atomic<bool>        g_gpu_canvas_write_dirty{false};
 static std::atomic<int32_t>     g_in_gpu_vp_cpu_paint_depth{0};
 static std::atomic<bool>        g_gpu_vp_cpu_paint_composited{false};
@@ -4736,16 +4740,43 @@ static void __fastcall detour_timeline_emit_frame(void* player, double frame, in
     }
     timeline_3d_state().set_playback_frame(frame);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+    int64_t fbits = 0;
+    std::memcpy(&fbits, &frame, sizeof(fbits));
+    const int64_t prev_fbits = g_gpu_last_emit_frame_bits.exchange(fbits, std::memory_order_acq_rel);
+    void* const prev_player  = g_gpu_last_emit_player.exchange(player, std::memory_order_acq_rel);
+    const bool frame_changed = (stop_first != 0) || (player != prev_player) || (fbits != prev_fbits);
+    if (frame_changed) {
+        g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+    }
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
     if (g_cfg.enable_stats) g_stats.timeline_emit_frames.fetch_add(1, std::memory_order_relaxed);
     g_orig_timeline_emit_frame(player, frame, stop_first);
+    // Phase 2C: Kick off background CPU tile-plan + tile-staging + resample prep immediately after
+    // EmitFrame updates keyframe transforms, overlapping with CSP's Timeline UI / message pump!
+    if (frame_changed &&
+        stop_first == 0 &&
+        g_live_enabled.load(std::memory_order_relaxed) &&
+        g_gpu_playback.is_playing_or_armed() &&
+        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        g_gpu_playback.kick_async_preplan(
+            g_gpu_scene_gen.load(std::memory_order_acquire),
+            g_gpu_tile_write_seq.load(std::memory_order_acquire),
+            g_d3d11_presenter,
+            g_resample_pool,
+            g_cfg.parallel_for_threads >= 2 ? g_cfg.parallel_for_threads : 8u
+        );
+    }
 }
 
 static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
     if (tl) {
+        const double prev_frame = *reinterpret_cast<const double*>(reinterpret_cast<uint8_t*>(tl) + 0x20);
         *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(tl) + 0x20) = frame;
         g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+        if (prev_frame != frame) {
+            g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+        }
         g_guide_layer_cache.bump_epoch();
         g_tl_scroll_cache.bump_epoch();
         const bool playing_now = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
@@ -6855,6 +6886,7 @@ static int32_t replay_deferred_shift_mouse_down(
     shift_line_pressure_engine().on_mouse_down(down_sample);
     timeline_3d_state().on_brush_mouse_down();
     g_fast_canvas_pool.set_brush_warm(true);
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     ensure_active_layer_ancestors_cached();
     (void)g_orig_brush_mouse_down(self, ctx, &down_handled, &down_end_cap);
@@ -6883,6 +6915,7 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
     }
     timeline_3d_state().on_brush_mouse_down();
     if (live_on) g_fast_canvas_pool.set_brush_warm(true);
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     ensure_active_layer_ancestors_cached();
     const uint64_t ret = g_orig_brush_mouse_down(self, ctx, ev, a4);
@@ -6983,6 +7016,7 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     --t_in_raster_commit_depth;
     g_fast_canvas_pool.set_brush_warm(false);
     timeline_3d_state().on_brush_mouse_up();
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     return ret;
 }
@@ -7205,6 +7239,12 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
             (g_in_parallel_for && g_in_pure_ui_overlay_op_active.load(std::memory_order_relaxed) > 0) ||
             tl_rf.active;
         if (t_in_composite_or_3d == 0 && !in_pure_ui_op) {
+            const bool in_vp_op =
+                (t_in_canvas_viewport_op > 0) ||
+                (g_in_parallel_for && g_in_canvas_viewport_op_active.load(std::memory_order_relaxed) > 0);
+            if (!in_vp_op && g_gpu_playback.might_be_doc_tile(te)) {
+                g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
+            }
             if (!g_gpu_canvas_write_dirty.load(std::memory_order_relaxed)) {
                 g_gpu_canvas_write_dirty.store(true, std::memory_order_release);
                 g_canvas_content_gen.fetch_add(1, std::memory_order_release);
@@ -7212,9 +7252,6 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
             if (g_comp_cache.needs_tile_write_gen()) {
                 bump_tile_write_gen(te);
             }
-            const bool in_vp_op =
-                (t_in_canvas_viewport_op > 0) ||
-                (g_in_parallel_for && g_in_canvas_viewport_op_active.load(std::memory_order_relaxed) > 0);
             timeline_3d_state().on_outside_tile_write(te, in_vp_op);
             g_file_history.on_tile_lock_write(te);
         }
@@ -7792,6 +7829,7 @@ static void __fastcall detour_canvas_set_cur_layer(
 ) {
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     if (canvas_model) g_last_canvas_model.store(canvas_model, std::memory_order_release);
     void* const sel_layer_ptr = (layer_byval && layer_byval->ptr) ? layer_byval->ptr : nullptr;
@@ -7835,6 +7873,7 @@ static void __fastcall detour_layer_mgr_set_cur(
     }
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     if (lm) g_last_layer_mgr.store(lm, std::memory_order_release);
     void* const sel_layer_ptr = (layer_byval && layer_byval->ptr) ? layer_byval->ptr : nullptr;
@@ -7906,6 +7945,7 @@ static bool read_undo_delay_state_seh(void* undo_model, int32_t& out_delay_ms, i
 
 static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, int32_t merged, void* sp_action) {
     g_orig_undo_notify1(self, op_type, merged, sp_action);
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
@@ -8004,6 +8044,7 @@ static bool is_undo_batch_all_pure_raster_seh(void* vec_actions, size_t& out_cou
 
 static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, void* vec_actions) {
     g_orig_undo_notifyb(self, op_type, vec_actions);
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_guide_layer_cache.bump_epoch();
     g_tl_scroll_cache.bump_epoch();
@@ -8739,6 +8780,7 @@ static void gen_cb_on_clear_caches() {
     g_cel_label_cache.clear();
     g_guide_layer_cache.clear();
     g_layer_propset_fast.clear_cache();
+    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     g_gpu_canvas_write_dirty.store(true, std::memory_order_release);
     g_d3d11_presenter.invalidate_canvas_cache();
@@ -10236,7 +10278,9 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             live_on && pb_active, full_flip,
             g_d3d11_presenter, g_fast_canvas_pool,
             g_cfg.parallel_for_threads >= 2 ? g_cfg.parallel_for_threads : 8u,
-            gp_vp, expect_settle
+            gp_vp, expect_settle,
+            g_gpu_scene_gen.load(std::memory_order_acquire),
+            g_gpu_tile_write_seq.load(std::memory_order_acquire)
         );
         if (expect_settle) {
             tl_gp_expect_settle_blit = true;
@@ -10910,7 +10954,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (mm == WM_COMMAND || mm == WM_ACTIVATE || mm == WM_SETFOCUS ||
                 mm == WM_RBUTTONDOWN || mm == WM_RBUTTONUP ||
                 mm == WM_SIZE || mm == WM_DISPLAYCHANGE || mm == 0x02E0u) {
-                if (mm == WM_COMMAND) g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+                if (mm == WM_COMMAND) { g_gpu_scene_gen.fetch_add(1, std::memory_order_release); g_canvas_content_gen.fetch_add(1, std::memory_order_release); }
                 g_guide_layer_cache.bump_epoch();
                 g_tl_track_color_cache.bump_epoch();
                 g_tl_find_track_cache.bump_epoch();
@@ -13291,6 +13335,10 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
         const uint64_t s0_gp_fld     = g_gpu_playback.stats.folder_memo_hits.load(std::memory_order_relaxed);
         const uint64_t s0_gp_occ     = g_gpu_playback.stats.occluded_ops.load(std::memory_order_relaxed);
         const uint64_t s0_gp_resamp  = g_gpu_playback.stats.resample_jobs.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_reuse   = g_gpu_playback.stats.same_frame_reuses.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_pkick   = g_gpu_playback.stats.async_preplan_kicks.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_phit    = g_gpu_playback.stats.async_preplan_hits.load(std::memory_order_relaxed);
+        const uint64_t s0_gp_scache  = g_gpu_playback.stats.surface_cache_hits.load(std::memory_order_relaxed);
         const uint64_t s0_tl_emits   = g_stats.timeline_emit_frames.load(std::memory_order_relaxed);
         char gp_parity_bmp[512]{};
         if (dump_frames != 0) {
@@ -13473,7 +13521,7 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
             "OK cold_play_bench name=%s live=%d ver=%s gen=%u\n"
             "timing: tot=%.2fms pre=%.2fms loop=%.2fms post=%.2fms ctrl=%.2fms frames=%llu clr=%d zc=%llu hit=%llu miss=%llu\n"
             "%s\n"
-            "e82_gpu_play: frames=%llu fb=%llu sustain=%.2fs gp_fps=%.2f emit_fps=%.2f(emits=%llu) ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) tiles(disp=%llu skip=%llu up=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X fail=%u parity=%d(%dx%d fnv=%016llX)\n"
+            "e82_gpu_play: frames=%llu fb=%llu sustain=%.2fs gp_fps=%.2f emit_fps=%.2f(emits=%llu) ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) tiles(disp=%llu skip=%llu up=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu reuse=%llu(m=0x%X) preplan=%llu/%llu surf=%llu vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X fail=%u parity=%d(%dx%d fnv=%016llX)\n"
             "%s"
             "cache: hit=%llu miss=%llu ev=%llu ram_mb=%.1f | direct: tiles=%llu fb=%llu rej=0x%X\n"
             "pfor: calls=%llu items=%llu nest=%llu workers=%u | comp: tot=%llu byp=%llu\n"
@@ -13512,6 +13560,11 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
             static_cast<unsigned long long>(g_gpu_playback.stats.folder_memo_hits.load(std::memory_order_relaxed) - s0_gp_fld),
             static_cast<unsigned long long>(g_gpu_playback.stats.occluded_ops.load(std::memory_order_relaxed) - s0_gp_occ),
             static_cast<unsigned long long>(g_gpu_playback.stats.resample_jobs.load(std::memory_order_relaxed) - s0_gp_resamp),
+            static_cast<unsigned long long>(g_gpu_playback.stats.same_frame_reuses.load(std::memory_order_relaxed) - s0_gp_reuse),
+            g_gpu_playback.stats.reuse_miss_mask.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(g_gpu_playback.stats.async_preplan_hits.load(std::memory_order_relaxed) - s0_gp_phit),
+            static_cast<unsigned long long>(g_gpu_playback.stats.async_preplan_kicks.load(std::memory_order_relaxed) - s0_gp_pkick),
+            static_cast<unsigned long long>(g_gpu_playback.stats.surface_cache_hits.load(std::memory_order_relaxed) - s0_gp_scache),
             static_cast<double>(g_gpu_playback.stats.vram_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
             g_gpu_playback.stats.last_lod.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_frame_ops.load(std::memory_order_relaxed),
