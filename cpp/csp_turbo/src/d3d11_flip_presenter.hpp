@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <dcomp.h>
 #include <immintrin.h>
 
@@ -995,7 +996,10 @@ public:
     // Preserves dev_/ctx_/shaders so Engine 82's VRAM tile pool stays warm across Play/Stop cycles!
     void detach(AttachOwner owner, bool repaint_hwnd = false) noexcept {
         const AttachOwner cur = attach_owner_.load(std::memory_order_acquire);
-        if (cur == AttachOwner::None) return;
+        const bool has_partial = (dcomp_target_ != nullptr || dcomp_visual_ != nullptr ||
+                                  swap_chain_ != nullptr || dcomp_dev_ != nullptr ||
+                                  tex_mirror_ != nullptr);
+        if (cur == AttachOwner::None && !(owner == AttachOwner::None && has_partial)) return;
         if (owner != AttachOwner::None && cur != owner) return;
         HWND old_h = active_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
         const D3D11FlipRect old_scope = scope_rc_;
@@ -1020,6 +1024,10 @@ public:
         if (dcomp_dev_) {
             dcomp_dev_->Release();
             dcomp_dev_ = nullptr;
+        }
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
         }
         swap_w_ = 0;
         swap_h_ = 0;
@@ -1123,13 +1131,32 @@ public:
         return hwnd != nullptr && hwnd == active_hwnd_.load(std::memory_order_acquire);
     }
 
+    // Flushes D3D11 deferred destructions and trims WDDM driver backing commit so released
+    // VRAM resources immediately drop out of GetProcessMemoryInfo().PrivateUsage!
+    void trim_device_memory() noexcept {
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+        }
+        if (dev_) {
+            IDXGIDevice3* dxgi3 = nullptr;
+            if (SUCCEEDED(dev_->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
+                dxgi3->Trim();
+                dxgi3->Release();
+            }
+        }
+    }
+
+    bool has_live_device() const noexcept {
+        return dev_ != nullptr;
+    }
+
     // Must be called on the UI thread (or during detach after hooks are drained).
     void shutdown(bool repaint_hwnd = false) noexcept {
         detach(AttachOwner::None, repaint_hwnd);
         release_gpu_vp_resources();
+        trim_device_memory();
         if (ctx_) {
-            ctx_->ClearState();
-            ctx_->Flush();
             ctx_->Release();
             ctx_ = nullptr;
         }
@@ -1151,6 +1178,18 @@ public:
         canvas_stage_buf_.clear(); canvas_stage_buf_.shrink_to_fit();
         tile_stage_buf_.clear();   tile_stage_buf_.shrink_to_fit();
         strip_stage_buf_.clear();  strip_stage_buf_.shrink_to_fit();
+    }
+
+    // Reclaims idle GPU canvas slots, flushes/trims WDDM PrivateUsage, and when full-window
+    // flip is disabled (`!keep_device`) tears down the idle D3D11 device + driver worker threads.
+    void shutdown_if_idle(bool keep_device) noexcept {
+        if (attach_owner_.load(std::memory_order_acquire) != AttachOwner::None) return;
+        release_idle_canvas_slots();
+        if (!keep_device) {
+            shutdown(false);
+        } else {
+            trim_device_memory();
+        }
     }
 
     void request_full_sync() noexcept {

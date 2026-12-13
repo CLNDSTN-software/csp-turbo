@@ -19765,6 +19765,119 @@ static int run_resource_optimization_tests() {
         eng.shutdown(false);
     }
 
+    // 7. Regression test (E82 WDDM PrivateUsage flush+trim on release_all):
+    //    After Engine 82 renders frames and allocates >= 320 MB of D3D11_USAGE_DEFAULT arenas,
+    //    calling engine.release_all() MUST flush + IDXGIDevice3::Trim() immediately so Windows
+    //    PrivateUsage drops back down (preventing CSP's TileSlabManager::MemCheck from crushing
+    //    SlabMgr_A to 64 MB and thrashing SWP_0 after playback / on ineligible doc fallback!).
+    {
+        auto read_priv_mb = []() -> uint64_t {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc));
+            return pmc.PrivateUsage / (1024ULL * 1024ULL);
+        };
+        struct LeakTestSrc final : public gp::TileDataSource {
+            bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod, gp::TileXY t, gp::TileIdentity& out) const noexcept override {
+                out.te = reinterpret_cast<const void*>(sd.stable_key + 1);
+                out.tb_ptr = (static_cast<uint64_t>(t.y) << 16) | static_cast<uint64_t>(t.x) | 1u;
+                out.epoch = 1;
+                out.format_sig = 0x101u;
+                return true;
+            }
+            bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+            bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                peek_color_identity(sd, lod, t, meta.id);
+                for (uint32_t y = 0; y < 256; ++y)
+                    for (uint32_t x = 0; x < 256; ++x)
+                        dst[y * stride + x] = 0xFF000000u | ((x ^ y) & 0xFFu) | (((t.x * 37) & 0xFFu) << 8) | (((t.y * 53) & 0xFFu) << 16);
+                meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                return true;
+            }
+            bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+        };
+
+        D3D11FlipPresenter pres;
+        if (pres.ensure_device()) {
+            auto dref = pres.device_ref();
+            gp::GpuPlaybackEngine eng;
+            if (dref.dev && dref.ctx && eng.init(dref.dev, dref.ctx, dref.device_gen, 1536ULL << 20)) {
+                LeakTestSrc msrc;
+                gp::SurfaceTable st;
+                gp::FrameScene sc;
+                sc.doc_id = 777; sc.canvas_w = 2048; sc.canvas_h = 2048;
+                for (int s = 0; s < 8; ++s) {
+                    gp::SurfaceDesc sd{};
+                    sd.stable_key = 0x9000ULL + static_cast<uint64_t>(s) * 0x100ULL;
+                    sd.num_levels = 1;
+                    sd.levels[0].offscreen = reinterpret_cast<const void*>(sd.stable_key);
+                    sd.levels[0].w = 2048; sd.levels[0].h = 2048;
+                    sd.levels[0].tiles_x = 8; sd.levels[0].tiles_y = 8;
+                    sd.levels[0].format_sig = 0x101u;
+                    sd.levels[0].valid = true;
+                    for (int i = 0; i < 64; ++i) sd.occ_lvl0.set(i);
+                    sd.bbox_x1 = 2048; sd.bbox_y1 = 2048;
+                    gp::SurfaceId sid = st.upsert(sd);
+                    gp::LayerState ls{};
+                    ls.layer_id = static_cast<uint64_t>(s + 1);
+                    ls.kind = gp::NodeKind::Raster;
+                    ls.blend = (s % 2 == 0) ? 0 : 2;
+                    ls.opacity = (s == 0) ? 256 : 180;
+                    ls.color = sid;
+                    sc.layers.push_back(ls);
+                }
+                gp::ViewWindow win{};
+                win.lod = gp::Lod{ 0u }; win.t0 = { 0, 0 }; win.t1 = { 8, 8 };
+                win.canvas_w_lod = 2048; win.canvas_h_lod = 2048;
+                gp::CompileOptions copt{};
+                copt.enable_memo = true;
+                auto serial_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+                const uint64_t priv_before = read_priv_mb();
+                auto fres = eng.render(sc, st, win, msrc, 2000u, copt, true, serial_for);
+                const uint64_t vram_mb = eng.pool_stats().vram_bytes_allocated / (1024ULL * 1024ULL);
+                const uint64_t priv_peak = read_priv_mb();
+                chk(fres.ok && vram_mb >= 320ULL, "E82 regression test allocated >= 320 MB VRAM");
+
+                eng.release_all();
+                Sleep(80);
+                const uint64_t priv_after = read_priv_mb();
+                const uint64_t reclaimed = (priv_peak > priv_after) ? (priv_peak - priv_after) : 0ULL;
+                std::printf("    [E82 PrivReclaim] before=%lluMB peak=%lluMB after_release_all=%lluMB reclaimed=%lluMB (vram=%lluMB)\n",
+                            priv_before, priv_peak, priv_after, reclaimed, vram_mb);
+                // Only enforce PrivateUsage drop on WDDM hardware where allocating VRAM raised PrivateUsage
+                if (priv_peak > priv_before + 200ULL) {
+                    chk(reclaimed >= 200ULL,
+                        "E82 release_all() must immediately flush+trim WDDM PrivateUsage (>= 200 MB reclaimed)");
+                }
+            }
+            // Verify shutdown_if_idle(true) preserves device while shutdown_if_idle(false) releases it cleanly
+            pres.shutdown_if_idle(true);
+            chk(pres.has_live_device(), "shutdown_if_idle(true) keeps D3D11 device alive when full-window flip is ON");
+            pres.shutdown_if_idle(false);
+            chk(!pres.has_live_device(), "shutdown_if_idle(false) tears down idle D3D11 device + driver threads");
+        }
+        // Pure unit tests for E82 auto VRAM headroom cap & Render3D 32 MB floor
+        chk(compute_e82_auto_vram_budget(0, 12ULL << 30, 9600ULL << 20, 4000ULL << 20) == (2048ULL << 20),
+            "E82 auto VRAM gets full 2048 MB when CSP headroom is ample");
+        chk(compute_e82_auto_vram_budget(0, 12ULL << 30, 9600ULL << 20, 7800ULL << 20) == (774ULL << 20),
+            "E82 auto VRAM caps safely against tight CSP MemCheck headroom");
+        chk(compute_e82_auto_vram_budget(0, 12ULL << 30, 9600ULL << 20, 9500ULL << 20) == (512ULL << 20),
+            "E82 auto VRAM retains 512 MB floor under tight headroom");
+        chk(compute_e82_auto_vram_budget(1536, 12ULL << 30, 9600ULL << 20, 9500ULL << 20) == (1536ULL << 20),
+            "E82 explicit user VRAM config overrides auto cap");
+        MemPressureBudgets mp_paused{};
+        mp_paused.pause_comp_cache = true;
+        mp_paused.eff_comp_cache_bytes = 0ULL;
+        chk(compute_render3d_cache_target_bytes(mp_paused) == (32ULL << 20),
+            "Render3D tile cache preserves 32 MB floor even when pause_comp_cache is true");
+        MemPressureBudgets mp_rich{};
+        mp_rich.pause_comp_cache = false;
+        mp_rich.eff_comp_cache_bytes = 1024ULL << 20;
+        chk(compute_render3d_cache_target_bytes(mp_rich) == (128ULL << 20),
+            "Render3D tile cache caps cleanly at 128 MB under ample budget");
+    }
+
     if (fails == 0) {
         std::printf("  [PASS] Resource Footprint Optimizations (W^X slab/lazy pools/SQLite sizing/DIB shrink/idle VRAM) (ALL PASSED)\n");
     }
