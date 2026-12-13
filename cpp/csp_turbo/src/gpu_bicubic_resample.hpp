@@ -43,6 +43,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <d3dcompiler.h>
 #include <immintrin.h>
 
@@ -1718,6 +1719,17 @@ private:
         safe_rel(srv_pool_);
         safe_rel(tex_pool_);
         safe_rel(cs_);
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+        }
+        if (dev_) {
+            IDXGIDevice3* dxgi3 = nullptr;
+            if (SUCCEEDED(dev_->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
+                dxgi3->Trim();
+                dxgi3->Release();
+            }
+        }
         safe_rel(ctx_);
         safe_rel(dev_);
         slots_.clear();

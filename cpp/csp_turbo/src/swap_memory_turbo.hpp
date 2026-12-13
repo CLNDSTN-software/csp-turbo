@@ -198,6 +198,19 @@ inline MemPressureBudgets compute_memory_budgets(
     return out;
 }
 
+// Compute safe target byte cap for Render3DTileCache (E51v2).
+// Always preserves a compact 32 MB floor even under memory pressure so static 3D layers
+// (~10-32 MB cache) are never wiped to 0 MB every 200 ms and forced into 100+ ms OpenGL re-renders!
+inline size_t compute_render3d_cache_target_bytes(const MemPressureBudgets& b) noexcept {
+    constexpr uint64_t kFloor3D =  32ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kCap3D   = 128ULL * 1024ULL * 1024ULL;
+    if (b.pause_comp_cache) return static_cast<size_t>(kFloor3D);
+    uint64_t q = b.eff_comp_cache_bytes / 4ULL;
+    if (q < kFloor3D) q = kFloor3D;
+    if (q > kCap3D)   q = kCap3D;
+    return static_cast<size_t>(q);
+}
+
 class CspMemPressureMonitor {
 public:
     // Verified CSP 5.2.1.0 RVAs:
