@@ -40,6 +40,8 @@
 #include <cstdio>
 #include <intrin.h>
 #include <span>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace csp_turbo::gp {
@@ -110,6 +112,209 @@ inline bool seh_call_ensure_mask(EnsureMaskFn fn, void* renderer, CspSpRaw* sp, 
         fn(renderer, sp, rect4, lod);
         return true;
     } __except (out_code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+} // namespace sandbox_detail
+
+// ============================================================================
+// PR 2A: tonal-correction probe bindings (Gate G4, CLIPStudioPaint.exe 5.2.1.0)
+// ============================================================================
+//
+//   Correction::Cb20          0x1424B6580  PropID 0x21 kind 0x0D cb20: picks the layer's render level from
+//                                          arg10 (mip chain at the zoom), reads PropID 0x2BC and calls
+//   Correction::RenderTarget  0x1424B6370  void (CspSpRaw* spec_consumed, PWOffscreen* target, const int32_t
+//                                          rect4[4], TileAcc* src_acc): for every tile of rect it locks target
+//                                          (write) + GetOffscreen(src_acc) (read) and runs the 0x2BC boost::function
+//                                          span kernel (0x142610730), then MarkTilesValid. CONSUMES spec (every path
+//                                          ends in SharedPtr::Dtor / an explicit release). Requires src_acc's locked
+//                                          rect (0x142E09240: [acc+0x18]) to lie inside rect4. Touches nothing but
+//                                          `target` and `src_acc`'s offscreen: no layer / document side effects.
+//   PWLayer::GetPropCorrection 0x1424B2AC0 int (PWLayer*, int32_t prop, CspSpRaw* out): typed PropID 0x2BC
+//                                          getter (boost::any typeid 0x145C0A048); out gets +1 (caller releases).
+//   PWLayer::GetPropInt       0x1423BF300  PropID 0x21 kind reader used by 0x1423DB520.
+//
+// The probe runs CSP's own correction kernel on a per-session 256 x kCorrProbeMaxRows scratch pair
+// (src / target PWOffscreen, PWOffscreen::Create + InitRgba exactly like the verified palette-icon path),
+// so the LUT is baked from CSP's math, never re-implemented. Scratch objects are created lazily on the UI
+// thread and released only by release_scratch() on the UI thread (Idle / DisableOrStockMode): DllMain never
+// calls into CSP (I-TEARDOWN).
+struct CorrectionProbeFns {
+    using GetCorrSpFn   = int32_t(__fastcall*)(void* layer, int32_t prop_id, CspSpRaw* out_sp);
+    using CorrRenderFn  = void(__fastcall*)(CspSpRaw* spec_consumed, void* target_off, const int32_t* rect4, void* src_acc);
+    using OffCreateFn   = CspSpRaw*(__fastcall*)(CspSpRaw* out_sp);
+    using OffInitRgbaFn = void(__fastcall*)(void* off, int32_t w, int32_t h, int32_t bpc_bytes);
+    using AccCtorFn     = void*(__fastcall*)(void* acc, void* off);
+    using AccLockFn     = int32_t(__fastcall*)(void* acc, int32_t write_mode, const int32_t rect4[4]);
+    using AccSeekFn     = int32_t(__fastcall*)(void* acc, int32_t x, int32_t y);
+    using Void1Fn       = void(__fastcall*)(void*);
+
+    GetCorrSpFn   get_corr_sp   = nullptr;
+    CorrRenderFn  corr_render   = nullptr;
+    OffCreateFn   off_create    = nullptr;
+    OffInitRgbaFn off_init_rgba = nullptr;
+    AccCtorFn     acc_ctor      = nullptr;
+    AccLockFn     acc_lock      = nullptr;
+    AccSeekFn     acc_seek      = nullptr;
+    Void1Fn       acc_dtor      = nullptr;
+    Void1Fn       sp_dtor       = nullptr;
+
+    bool ok() const noexcept {
+        return get_corr_sp && corr_render && off_create && off_init_rgba && acc_ctor && acc_lock && acc_seek &&
+               acc_dtor && sp_dtor;
+    }
+};
+
+static constexpr int32_t  kPropCorrection   = 0x2BC;
+static constexpr int32_t  kCb20KindTonal    = 0x0D;
+static constexpr uint32_t kCorrProbeMaxRows = 32u;   // >= LutBaker::kFullRows
+// TileAcc after LockRect + Seek(0, 0) (verified: csp_native_palette_host.hpp build_icon_offscreen_seh).
+static constexpr uint32_t kAccAlphaPtrOff    = 0x58u;
+static constexpr uint32_t kAccRgbPtrOff      = 0x60u;
+static constexpr uint32_t kAccRgbStrideOff   = 0x98u;
+static constexpr uint32_t kAccAlphaStrideOff = 0xA0u;
+static constexpr size_t   kAccBytes          = 0x200u; // >= 0x140 (stack stride of two accs at 0x1424B6370)
+// PWOffscreen tile size (InitRgba): [+0xC0] tile width, [+0xC4] tile height.
+static constexpr uint32_t kOffTileWOff = 0xC0u;
+static constexpr uint32_t kOffTileHOff = 0xC4u;
+
+namespace sandbox_detail {
+
+enum : int { kProbeOk = 0, kProbeRefused = 1, kProbeFaulted = 2 };
+
+inline int seh_create_scratch(const CorrectionProbeFns& f, CspSpRaw& sp, int32_t w, int32_t h, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        f.off_create(&sp);
+        if (!sp.ptr) return kProbeRefused;
+        f.off_init_rgba(sp.ptr, w, h, 1);
+        const int32_t tw = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(sp.ptr) + kOffTileWOff);
+        const int32_t th = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(sp.ptr) + kOffTileHOff);
+        return (tw >= w && th >= h) ? kProbeOk : kProbeRefused; // whole probe strip inside tile (0, 0)
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+
+inline int seh_release_sp(const CorrectionProbeFns& f, CspSpRaw& sp, uint32_t& code) noexcept {
+    code = 0u;
+    if (!sp.ptr && !sp.ctrl) return kProbeOk;
+    __try {
+        f.sp_dtor(&sp);
+        sp = CspSpRaw{};
+        return kProbeOk;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        sp = CspSpRaw{};
+        return kProbeFaulted;
+    }
+}
+
+// One probe run (all CSP calls under one SEH frame; POD locals only).
+inline int seh_probe_run(const CorrectionProbeFns& f, void* layer, void* src_off, void* dst_off,
+                         const uint32_t* in, uint32_t* out, uint32_t rows, uint32_t fill, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        const int32_t rect[4] = { 0, 0, static_cast<int32_t>(kProbeRowPx), static_cast<int32_t>(rows) };
+        alignas(16) uint8_t acc[kAccBytes];
+        // 1. Source strip: straight BGRA probe pixels (BGRx plane + separate alpha plane).
+        std::memset(acc, 0, sizeof(acc));
+        f.acc_ctor(acc, src_off);
+        bool wrote = false;
+        if (f.acc_lock(acc, 1, rect) != 0 && f.acc_seek(acc, 0, 0) != 0) {
+            uint8_t* rgb = *reinterpret_cast<uint8_t* const*>(acc + kAccRgbPtrOff);
+            uint8_t* alp = *reinterpret_cast<uint8_t* const*>(acc + kAccAlphaPtrOff);
+            const int32_t rs = *reinterpret_cast<const int32_t*>(acc + kAccRgbStrideOff);
+            const int32_t as = *reinterpret_cast<const int32_t*>(acc + kAccAlphaStrideOff);
+            if (rgb && alp && rs >= static_cast<int32_t>(kProbeRowPx * 4u) && as >= static_cast<int32_t>(kProbeRowPx)) {
+                for (uint32_t y = 0u; y < rows; ++y) {
+                    uint8_t* rr = rgb + static_cast<size_t>(y) * static_cast<size_t>(rs);
+                    uint8_t* ar = alp + static_cast<size_t>(y) * static_cast<size_t>(as);
+                    for (uint32_t x = 0u; x < kProbeRowPx; ++x) {
+                        const uint32_t p = in[y * kProbeRowPx + x];
+                        rr[x * 4u + 0u] = static_cast<uint8_t>(p);
+                        rr[x * 4u + 1u] = static_cast<uint8_t>(p >> 8);
+                        rr[x * 4u + 2u] = static_cast<uint8_t>(p >> 16);
+                        rr[x * 4u + 3u] = 0xFFu;
+                        ar[x] = static_cast<uint8_t>(p >> 24);
+                    }
+                }
+                wrote = true;
+            }
+        }
+        f.acc_dtor(acc);
+        if (!wrote) return kProbeRefused;
+        // 2. Target strip: known fill (a kernel that writes nothing is detected by LutBaker::bake).
+        std::memset(acc, 0, sizeof(acc));
+        f.acc_ctor(acc, dst_off);
+        wrote = false;
+        if (f.acc_lock(acc, 1, rect) != 0 && f.acc_seek(acc, 0, 0) != 0) {
+            uint8_t* rgb = *reinterpret_cast<uint8_t* const*>(acc + kAccRgbPtrOff);
+            const int32_t rs = *reinterpret_cast<const int32_t*>(acc + kAccRgbStrideOff);
+            if (rgb && rs >= static_cast<int32_t>(kProbeRowPx * 4u)) {
+                for (uint32_t y = 0u; y < rows; ++y) {
+                    uint8_t* rr = rgb + static_cast<size_t>(y) * static_cast<size_t>(rs);
+                    for (uint32_t x = 0u; x < kProbeRowPx; ++x) {
+                        rr[x * 4u + 0u] = static_cast<uint8_t>(fill);
+                        rr[x * 4u + 1u] = static_cast<uint8_t>(fill >> 8);
+                        rr[x * 4u + 2u] = static_cast<uint8_t>(fill >> 16);
+                        rr[x * 4u + 3u] = 0xFFu;
+                    }
+                }
+                wrote = true;
+            }
+        }
+        f.acc_dtor(acc);
+        if (!wrote) return kProbeRefused;
+        // 3. CSP's correction kernel: target = correction(src) over rect.
+        CspSpRaw spec{};
+        if (f.get_corr_sp(layer, kPropCorrection, &spec) == 0 || spec.ptr == nullptr) {
+            if (spec.ctrl) f.sp_dtor(&spec);
+            return kProbeRefused;
+        }
+        std::memset(acc, 0, sizeof(acc));
+        f.acc_ctor(acc, src_off);
+        if (f.acc_lock(acc, 0, rect) == 0) {
+            f.acc_dtor(acc);
+            f.sp_dtor(&spec);
+            return kProbeRefused;
+        }
+        f.corr_render(&spec, dst_off, rect, acc); // consumes spec
+        f.acc_dtor(acc);
+        // 4. Read back the corrected RGB.
+        std::memset(acc, 0, sizeof(acc));
+        f.acc_ctor(acc, dst_off);
+        bool read = false;
+        if (f.acc_lock(acc, 0, rect) != 0 && f.acc_seek(acc, 0, 0) != 0) {
+            const uint8_t* rgb = *reinterpret_cast<const uint8_t* const*>(acc + kAccRgbPtrOff);
+            const int32_t rs = *reinterpret_cast<const int32_t*>(acc + kAccRgbStrideOff);
+            if (rgb && rs >= static_cast<int32_t>(kProbeRowPx * 4u)) {
+                for (uint32_t y = 0u; y < rows; ++y) {
+                    const uint8_t* rr = rgb + static_cast<size_t>(y) * static_cast<size_t>(rs);
+                    for (uint32_t x = 0u; x < kProbeRowPx; ++x) {
+                        out[y * kProbeRowPx + x] = 0xFF000000u | static_cast<uint32_t>(rr[x * 4u + 0u]) |
+                                                   (static_cast<uint32_t>(rr[x * 4u + 1u]) << 8) |
+                                                   (static_cast<uint32_t>(rr[x * 4u + 2u]) << 16);
+                    }
+                }
+                read = true;
+            }
+        }
+        f.acc_dtor(acc);
+        return read ? kProbeOk : kProbeRefused;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+
+inline bool seh_layer_alive(uintptr_t layer, uintptr_t ctrl) noexcept {
+    if (layer == 0u || ctrl == 0u) return false;
+    __try {
+        if (*reinterpret_cast<void* const*>(layer) == nullptr) return false;
+        if (*reinterpret_cast<void* const*>(ctrl) == nullptr) return false;
+        const long uc = *reinterpret_cast<const volatile long*>(ctrl + 8u);
+        return uc > 0 && uc <= (1L << 24);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
@@ -204,6 +409,53 @@ public:
     uint64_t refusals() const noexcept { return refusals_; }
     uint32_t last_fault_code() const noexcept { return last_fault_code_; }
 
+    // ---------------- PR 2A: correction-kernel probe ----------------
+    void bind_probe(const CorrectionProbeFns& f) noexcept { probe_ = f; }
+    bool can_probe() const noexcept { return probe_.ok() && !tripped(); }
+    bool has_scratch() const noexcept { return scratch_src_.ptr != nullptr || scratch_dst_.ptr != nullptr; }
+    uint64_t probes() const noexcept { return probes_; }
+
+    // Runs `layer`'s PropID 0x2BC correction kernel on `n` probe pixels (rows of kProbeRowPx). UI thread only
+    // (UiThreadToken), between wait_preplan_done() and the next kick_async_preplan() (I-UI-ORDER), inside
+    // ScopedCspMaterializeOp (I-MAT-CTX). Any SEH fault latches the sandbox off (I-SEH-LATCH).
+    Status probe_cb20(const UiThreadToken& ui, uintptr_t layer, uintptr_t ctrl,
+                      const uint32_t* in, uint32_t* out, uint32_t n, uint32_t target_fill) noexcept {
+        if (!probe_.ok() || tripped() || !in || !out) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        if (n == 0u || (n % kProbeRowPx) != 0u || n / kProbeRowPx > kCorrProbeMaxRows) return refuse();
+        if (!sandbox_detail::seh_layer_alive(layer, ctrl)) return refuse();
+        uint32_t code = 0u;
+        if (!has_scratch()) {
+            const int32_t w = static_cast<int32_t>(kProbeRowPx), h = static_cast<int32_t>(kCorrProbeMaxRows);
+            int st = sandbox_detail::seh_create_scratch(probe_, scratch_src_, w, h, code);
+            if (st == sandbox_detail::kProbeOk) st = sandbox_detail::seh_create_scratch(probe_, scratch_dst_, w, h, code);
+            if (st == sandbox_detail::kProbeFaulted) return trip("PWOffscreen::Create/InitRgba (probe scratch)", code);
+            if (st != sandbox_detail::kProbeOk) { release_scratch(ui); return refuse(); }
+        }
+        int st = sandbox_detail::kProbeRefused;
+        {
+            ScopedCspMaterializeOp ctx(hooks_); // I-MAT-CTX
+            st = sandbox_detail::seh_probe_run(probe_, reinterpret_cast<void*>(layer), scratch_src_.ptr, scratch_dst_.ptr,
+                                               in, out, n / kProbeRowPx, target_fill, code);
+        }
+        ++probes_;
+        if (st == sandbox_detail::kProbeFaulted) return trip("Correction::RenderTarget (probe_cb20)", code);
+        if (st != sandbox_detail::kProbeOk) return refuse();
+        return Status::Ok;
+    }
+
+    // I-TEARDOWN: per-session scratch dies on the UI thread (Idle / SettleBlitDone / DisableOrStockMode).
+    // Never called from DllMain; after an I-SEH-LATCH trip the handles are dropped, never released.
+    void release_scratch(const UiThreadToken& ui) noexcept {
+        if (!has_scratch()) return;
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return;
+        if (tripped() || !probe_.sp_dtor) { scratch_src_ = CspSpRaw{}; scratch_dst_ = CspSpRaw{}; return; }
+        uint32_t code = 0u;
+        const int a = sandbox_detail::seh_release_sp(probe_, scratch_src_, code);
+        const int b = sandbox_detail::seh_release_sp(probe_, scratch_dst_, code);
+        if (a == sandbox_detail::kProbeFaulted || b == sandbox_detail::kProbeFaulted) trip("SharedPtr::Dtor (probe scratch)", code);
+    }
+
 private:
     template <typename Fn>
     static bool pre_call_ok(const UiThreadToken& ui, Fn fn, const int32_t rect4[4], int32_t lod) noexcept {
@@ -234,7 +486,152 @@ private:
     uint64_t         calls_    = 0u;
     uint64_t         refusals_ = 0u;
     uint32_t         last_fault_code_ = 0u;
+    CorrectionProbeFns probe_{};
+    CspSpRaw         scratch_src_{};   // PR 2A per-session probe scratch (UI thread only)
+    CspSpRaw         scratch_dst_{};
+    uint64_t         probes_ = 0u;
 };
+
+// ============================================================================
+// PR 2A: UI-thread LUT resolve of every NodeKind::AdjustLut layer (pure over a probe callback)
+// ============================================================================
+
+// Cached certified table of one correction layer (keyed by layer pointer; content-addressed in LutBank).
+struct AdjustCacheEntry {
+    LutTable table{};
+    LutCert  cert{};
+    LutClass cls = LutClass::ProbeFailed;
+    uint64_t last_frame = 0ULL;
+};
+
+struct AdjustResolveStats {
+    uint32_t layers      = 0u;
+    uint32_t lowered     = 0u;
+    uint32_t bakes       = 0u;   // full classify + certify runs
+    uint32_t rebakes     = 0u;   // full bakes triggered by a failed ramp recheck (I-LUT-EXACT-INVAL)
+    uint32_t rechecks    = 0u;   // exact 256-step ramp + sentinel checks
+    uint32_t uncertified = 0u;   // 3D / spatial / alpha-coupled / probe failure / no slot
+    AdjustVerdict first_reject = AdjustVerdict::Pending;
+};
+
+inline AdjustVerdict adjust_verdict_of(LutClass c) noexcept {
+    switch (c) {
+        case LutClass::Lut1D:
+        case LutClass::Luma:         return AdjustVerdict::Lowered;
+        case LutClass::Coupled3D:    return AdjustVerdict::Coupled3D;
+        case LutClass::Spatial:      return AdjustVerdict::Spatial;
+        case LutClass::AlphaCoupled: return AdjustVerdict::AlphaCoupled;
+        default:                     return AdjustVerdict::ProbeFailed;
+    }
+}
+
+// Resolve every AdjustLut layer of `scene`: recheck the cached table (full 256-step ramp + sentinels) or
+// bake it, then place it in a LutBank slot. `probe(layer_ptr, layer_ctrl, in, out, n, fill)` -> bool.
+// Returns false (and sets scene.ineligible) if any layer cannot be lowered: the frame goes Stock.
+// Census scenes are never probed (I-CENSUS-PURE).
+template <typename ProbeFn>
+bool resolve_adjust_luts(FrameScene& scene, LutBank& bank, const FeaturePolicy& pol,
+                         std::unordered_map<uint64_t, AdjustCacheEntry>& cache, ProbeFn&& probe,
+                         AdjustResolveStats& st) {
+    st = AdjustResolveStats{};
+    if (scene.adjust_count == 0u) { scene.adjust_hash = 0ULL; return true; }
+    if (scene.census) return false;
+    struct Ctx { std::remove_reference_t<ProbeFn>* fn; uint64_t layer; uintptr_t ctrl; };
+    const ProbeCb20Fn thunk = [](void* c, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept -> bool {
+        auto* x = static_cast<Ctx*>(c);
+        return (*x->fn)(static_cast<uintptr_t>(x->layer), x->ctrl, in, out, n, fill);
+    };
+    bool all_ok = true;
+    for (LayerState& ls : scene.layers) {
+        if (ls.kind != NodeKind::AdjustLut) continue;
+        ++st.layers;
+        ls.adjust = AdjustSpec{};
+        AdjustVerdict v = AdjustVerdict::ProbeFailed;
+        if (pol.effective(FeatureId::TonalCorrection) != Rung::Stock) {
+            Ctx ctx{ &probe, ls.layer_id, ls.layer_ctrl };
+            AdjustCacheEntry& ce = cache[ls.layer_id];
+            bool ok = false;
+            if (ce.cert.certified) {
+                ++st.rechecks;
+                ok = LutBaker::recheck(thunk, &ctx, ce.table, ce.cert);
+                if (!ok) ++st.rebakes;
+            }
+            if (!ok) {
+                ++st.bakes;
+                const LutBaker::Result r = LutBaker::bake(thunk, &ctx);
+                ce.table = r.table;
+                ce.cert  = r.cert;
+                ce.cls   = r.cls;
+                ok = r.cert.certified;
+            }
+            ce.last_frame = bank.frame();
+            v = adjust_verdict_of(ce.cls);
+            if (!ok && v == AdjustVerdict::Lowered) v = AdjustVerdict::ProbeFailed;
+            if (v == AdjustVerdict::Lowered) {
+                const uint32_t slot = bank.acquire(ce.table, ce.cert.content_hash);
+                if (slot == LutBank::kNoSlot) {
+                    v = AdjustVerdict::SlotExhausted;
+                } else {
+                    ls.adjust.kind         = ce.cert.kind;
+                    ls.adjust.luma         = ce.cert.luma;
+                    ls.adjust.slot         = static_cast<uint16_t>(slot);
+                    ls.adjust.content_hash = ce.cert.content_hash;
+                }
+            }
+        }
+        const LayerPlan pl = plan_adjust(v, pol); // sole decision point for the layer's rung
+        if (pl.rejected()) {
+            ++st.uncertified;
+            if (st.first_reject == AdjustVerdict::Pending) st.first_reject = v;
+            if (all_ok) {
+                scene.ineligible.feature_mask   |= pl.inelig;
+                scene.ineligible.first_layer     = ls.layer_id;
+                scene.ineligible.reject_branch   = 10u; // UI-thread LUT resolve
+                scene.ineligible.reject_feature  = static_cast<uint8_t>(pl.feature);
+            }
+            all_ok = false;
+            continue;
+        }
+        ++st.lowered;
+        scene.rung_mask |= (1u << static_cast<uint32_t>(pl.rung));
+    }
+    // Drop cache entries of layers not seen for a while (bounded memory; tables are cheap to re-bake).
+    if (cache.size() > 256u) {
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (it->second.last_frame + 600u < bank.frame()) it = cache.erase(it); else ++it;
+        }
+    }
+    if (all_ok && adjust_needs_stock(scene)) {
+        scene.ineligible.feature_mask |= kIneligCorrectionLayer;
+        scene.ineligible.reject_branch = 10u;
+        all_ok = false;
+    }
+    scene.adjust_hash = scene_adjust_hash(scene);
+    return all_ok;
+}
+
+// I-LUT-EXACT-INVAL for frames that are NOT rebuilt (Same-Frame Reuse / async pre-plan): re-probe every
+// resolved AdjustLut layer's full ramp + sentinels against its cached table. False = something changed.
+template <typename ProbeFn>
+bool recheck_adjust_luts(const FrameScene& scene, const std::unordered_map<uint64_t, AdjustCacheEntry>& cache,
+                         ProbeFn&& probe, uint32_t& rechecks) {
+    rechecks = 0u;
+    if (scene.adjust_count == 0u) return true;
+    struct Ctx { std::remove_reference_t<ProbeFn>* fn; uint64_t layer; uintptr_t ctrl; };
+    const ProbeCb20Fn thunk = [](void* c, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept -> bool {
+        auto* x = static_cast<Ctx*>(c);
+        return (*x->fn)(static_cast<uintptr_t>(x->layer), x->ctrl, in, out, n, fill);
+    };
+    for (const LayerState& ls : scene.layers) {
+        if (ls.kind != NodeKind::AdjustLut) continue;
+        auto it = cache.find(ls.layer_id);
+        if (!ls.adjust.active() || it == cache.end() || it->second.cert.content_hash != ls.adjust.content_hash) return false;
+        Ctx ctx{ &probe, ls.layer_id, ls.layer_ctrl };
+        ++rechecks;
+        if (!LutBaker::recheck(thunk, &ctx, it->second.table, it->second.cert)) return false;
+    }
+    return true;
+}
 
 // ============================================================================
 // Pure planning helpers (UI thread, zero CSP calls)
