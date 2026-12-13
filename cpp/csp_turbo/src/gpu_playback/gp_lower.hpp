@@ -421,7 +421,9 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             }
             if (f.has_world_xform) {
                 out.xform = XformKind::Affine;
-                if (f.has_mask_surface && pol.effective(FeatureId::KeyframedMask) == Rung::Stock) {
+                // Eager raster path only affine-transforms color, never masks: until KeyframedMask is Native,
+                // any masked non-RenderCache child inheriting a parent folder transform stays Stock.
+                if (f.has_mask_surface && pol.effective(FeatureId::KeyframedMask) != Rung::Native) {
                     return plan_reject(FeatureId::KeyframedMask, kIneligUnmatSpecial, pol);
                 }
             }

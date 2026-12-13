@@ -19738,7 +19738,63 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
         const uint64_t frame_res = gp::tex2d_bytes(static_cast<uint32_t>(mcaps.cap_w), static_cast<uint32_t>(mcaps.cap_h), 0u, 1u, DXGI_FORMAT_B8G8R8A8_UNORM);
         chk(bw == 3840 && bh == 2160 && frame_res <= (256ULL << 20),
             "Issue #90: mixed landscape+portrait monitors pick single largest-area monitor (<= 256 MB frame reserve)");
-        std::printf("  [PASS] E82 PlaybackLease UI-occlusion, HWND/offscreen, ScrubBurst & Issue #90 arming tests\n");
+
+        // Issue #93 regressions: disappearing lines during rotate/pan/zoom + Play rej=0x20 fixes.
+        chk(is_e82_color_format_supported(1, 4, 0) && is_e82_color_format_supported(0, 4, 0) &&
+            is_e82_color_format_supported(1, 1, 0),
+            "Issue #93: RGB8 and 8-bit Grayscale color surfaces remain accepted");
+        chk(!is_e82_color_format_supported(1, 0, 0),
+            "Issue #93: alpha-only mono (rbpp==0) rejected instead of packing invisible white lines");
+        chk(!is_e82_color_format_supported(1, 1, 1) && !is_e82_color_format_supported(1, 4, 1),
+            "Issue #93: 1-bit packed monochrome ([off+0xD0]!=0) rejected");
+        chk(!should_e82_child_tile_be_clean(false, 0u, false) && !should_e82_child_tile_be_clean(false, 0u, true),
+            "Issue #93: unallocated dirty mipmap child (tb==0 && !clean) must never read as clean");
+        chk(!should_e82_child_tile_be_clean(true, 0u, true),
+            "Issue #93: unbuilt child covering occupied Level-0 region must fall back to Level-0");
+        chk(should_e82_child_tile_be_clean(true, 0u, false) && should_e82_child_tile_be_clean(true, 0x1000u, true),
+            "Issue #93: genuinely clean empty or allocated mipmap child passes");
+        chk(should_e82_clear_surface_cache(5ULL, 5ULL, 2ULL, 1ULL, 4u),
+            "Issue #93: content_gen bump clears surface_cache_ even when tile_write_seq did not change");
+        chk(!should_e82_clear_surface_cache(5ULL, 5ULL, 2ULL, 2ULL, 4u),
+            "Issue #93: unchanged seq + content_gen keeps surface_cache_ hot within gesture");
+        {
+            GpuPlaybackController ctrl;
+            uint8_t fake_te_a[4 * 0x48]{};
+            uint8_t fake_te_b[4 * 0x48]{};
+            uint8_t other_te[0x48]{};
+            chk(!ctrl.is_doc_tile_confirmed(fake_te_a) && ctrl.might_be_doc_tile(fake_te_a),
+                "Issue #93: inactive bloom has is_doc_tile_confirmed=false, might_be_doc_tile=true");
+            gp::SurfaceTable st1;
+            gp::SurfaceDesc sd1{}; sd1.stable_key = 1u; sd1.num_levels = 1u;
+            sd1.levels[0].valid = true; sd1.levels[0].tiles_x = 2; sd1.levels[0].tiles_y = 2; sd1.levels[0].te_beg = fake_te_a;
+            st1.upsert(sd1);
+            ctrl.test_update_doc_te_bloom(77ULL, st1);
+            chk(ctrl.is_doc_tile_confirmed(fake_te_a + 0x48) && !ctrl.is_doc_tile_confirmed(other_te),
+                "Issue #93: active bloom confirms doc Level-0 TileEntry and excludes non-doc tiles");
+            // Same doc_id & same surface count (1), swapped TileEntry array (e.g. animation cel switch): MUST rebuild!
+            gp::SurfaceTable st2;
+            gp::SurfaceDesc sd2{}; sd2.stable_key = 2u; sd2.num_levels = 1u;
+            sd2.levels[0].valid = true; sd2.levels[0].tiles_x = 2; sd2.levels[0].tiles_y = 2; sd2.levels[0].te_beg = fake_te_b;
+            st2.upsert(sd2);
+            ctrl.test_update_doc_te_bloom(77ULL, st2);
+            chk(ctrl.is_doc_tile_confirmed(fake_te_b + 0x48) && !ctrl.is_doc_tile_confirmed(fake_te_a),
+                "Issue #93: cel switch with same surface count rebuilds doc_te_bloom via te_beg signature");
+            // Multi-renderer composite_renderer_ retention (Navigator/SubView must not clobber main renderer).
+            ctrl.note_composite_renderer(ren_main);
+            ctrl.note_composite_renderer(ren_nav);
+            chk(ctrl.has_composite_renderer(ren_main) && ctrl.has_composite_renderer(ren_nav),
+                "Issue #93: composite renderer set retains main renderer when secondary view composites");
+        }
+        {
+            // Eager masked child under a keyframed folder must stay Stock while KeyframedMask is Lazy (not Native).
+            gp::LayerFacts fin{};
+            fin.stage = gp::PlanStage::Final;
+            fin.has_world_xform = true;
+            fin.has_mask_surface = true;
+            chk(gp::plan_layer(fin, gp::FeaturePolicy::pr1c_default()).inelig == gp::kIneligUnmatSpecial,
+                "Issue #93: eager masked raster child under keyframed folder stays Stock");
+        }
+        std::printf("  [PASS] E82 PlaybackLease UI-occlusion, HWND/offscreen, ScrubBurst, Issue #90 & Issue #93 tests\n");
     }
 
     ctx->Release();

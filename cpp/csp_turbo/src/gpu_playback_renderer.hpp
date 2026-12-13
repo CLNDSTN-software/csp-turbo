@@ -195,6 +195,35 @@ struct E82ScrubBurstDetector {
     }
 };
 
+// 4. Issue #93 pure guards:
+//    - Reject 1-bit packed monochrome ([off+0xD0] != 0) and alpha-only mono (abpp==1, rbpp==0)
+//      color surfaces (packing rbpp==0 as white 0x00FFFFFF turns black ink lines invisible on white paper).
+//    - Never treat an unallocated dirty mipmap child (tb == 0 && !clean) or an unbuilt child covering
+//      an occupied Level-0 region as clean for lod >= 2 downsampling.
+inline constexpr bool is_e82_color_format_supported(int32_t abpp, int32_t rbpp, int32_t bit1_flag) noexcept {
+    if (bit1_flag != 0) return false;
+    return (abpp == 1 && (rbpp == 4 || rbpp == 1)) || (abpp == 0 && rbpp == 4);
+}
+
+inline constexpr bool should_e82_child_tile_be_clean(bool clean, uintptr_t tb, bool tile_occupied) noexcept {
+    if (!clean) return false;
+    if (tb == 0u && tile_occupied) return false;
+    return true;
+}
+
+inline constexpr bool should_e82_clear_surface_cache(
+    uint64_t tile_write_seq,
+    uint64_t cached_seq,
+    uint64_t content_gen,
+    uint64_t cached_gen,
+    size_t   cache_size
+) noexcept {
+    if (tile_write_seq == 0ULL || tile_write_seq != cached_seq) return true;
+    if (content_gen != 0ULL && content_gen != cached_gen) return true;
+    if (cache_size > 4096u) return true;
+    return false;
+}
+
 // ============================================================================
 // Live Telemetry Snapshot for Engine 82
 // ============================================================================
@@ -268,6 +297,13 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint32_t> gp_lazy_layers_last{0};
     std::atomic<uint32_t> gp_sandbox_tripped{0};      // 1 = I-SEH-LATCH tripped (Lazy features forced to Stock)
     std::atomic<uint32_t> gp_mask_renderer_ok{0};     // 1 = EnsureMask renderer latched and == [CanvasViewRenderer+8]
+    // Separate Play-start rejection latch so subsequent pan/zoom frames never overwrite why Play fell back.
+    std::atomic<uint32_t> last_play_reject_mask{0};
+    std::atomic<uint32_t> last_play_reject_branch{0};
+    std::atomic<uint32_t> last_play_reject_feature{0xFFu};
+    std::atomic<uint32_t> last_play_reject_flags{0};
+    std::atomic<uint32_t> last_play_reject_cb50_rva{0};
+    std::atomic<uint32_t> last_play_reject_depth{0};
     static constexpr uint32_t kMaxSessionFrames = 512u;
     std::atomic<uint32_t> session_frame_count{0};
     uint32_t session_total_us[kMaxSessionFrames]{};
@@ -621,9 +657,10 @@ private:
         }
     }
 
-    // P1-15: all 2x2 child tiles of `tile` at native level `lvl` are clean (or unallocated) -> that level
-    // can feed a 2x box downsample of 4 tiles instead of (1 << lk)^2 Level-0 tiles.
-    static bool children_clean_seh(const void* lvl_off, int32_t cx0, int32_t cy0) noexcept {
+    // P1-15 / Issue #93: all 2x2 child tiles of `tile` at native level `src_k` must be clean AND
+    // (if Level-0 has occupied pixels in that child) actually allocated (`tb != 0`) before that level
+    // can feed a 2x box downsample instead of Level-0.
+    static bool children_clean_seh(const gp::SurfaceDesc& sd, uint8_t src_k, const void* lvl_off, int32_t cx0, int32_t cy0) noexcept {
         int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
@@ -634,7 +671,8 @@ private:
                 const uint8_t* te = te_beg + static_cast<size_t>(y * tx_n + x) * 0x48u;
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean)) return false;
-                if (tb != 0u && !clean) return false;
+                const bool occ = sd.tile_occupied_at_lod(src_k, x, y);
+                if (!should_e82_child_tile_be_clean(clean, tb, occ)) return false;
             }
         }
         return true;
@@ -644,7 +682,8 @@ private:
         bool below_clean = false;
         if (lk >= 2u && static_cast<uint32_t>(lk - 1u) < sd.num_levels &&
             sd.levels[lk - 1u].valid && sd.levels[lk - 1u].offscreen != nullptr) {
-            below_clean = children_clean_seh(sd.levels[lk - 1u].offscreen, tile.x * 2, tile.y * 2);
+            below_clean = children_clean_seh(sd, static_cast<uint8_t>(lk - 1u),
+                                             sd.levels[lk - 1u].offscreen, tile.x * 2, tile.y * 2);
         }
         return gp::pick_downsample_source(lk, sd.num_levels, below_clean);
     }
@@ -1116,6 +1155,7 @@ public:
         fn_v2c_rc_         = g_sym_table.helper_fn<ViewToCliFn>("CanvasViewRenderer::ViewToClientRect");
         paper_cb20_        = g_sym_table.helper_fn<const void*>("Paper::Cb20");
         layer_fx_cb50_     = g_sym_table.helper_fn<const void*>("LayerEffect::Cb50");
+        exe_base_          = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     }
 
     // Engine 82 lowering policy (gp_lower.hpp). Set from the UI thread via GpuPlaybackRenderer::configure()
@@ -1405,7 +1445,8 @@ public:
 
     void clear_surface_cache() const noexcept {
         surface_cache_.clear();
-        surface_cache_seq_ = 0ULL;
+        surface_cache_seq_         = 0ULL;
+        surface_cache_content_gen_ = 0ULL;
     }
 
     bool build_scene(
@@ -1421,7 +1462,8 @@ public:
         uint32_t&         out_layers_total,
         uint32_t&         out_layers_visible,
         uint64_t          tile_write_seq = 0ULL,
-        uint64_t*         out_surf_cache_hits = nullptr
+        uint64_t*         out_surf_cache_hits = nullptr,
+        uint64_t          content_gen = 0ULL
     ) const noexcept {
         out_scene.clear();
         out_surfaces.clear();
@@ -1435,16 +1477,22 @@ public:
 
         if (!ready() || !root_layer || canvas_w <= 0 || canvas_h <= 0) {
             out_scene.ineligible.feature_mask |= gp::kIneligNoRoot;
+            out_scene.ineligible.reject_branch = 9u;
             return false;
         }
         if (const gp::LayerPlan cp = gp::plan_canvas(canvas_w, canvas_h, policy_); cp.rejected()) {
             out_scene.ineligible.feature_mask |= cp.inelig;
+            out_scene.ineligible.reject_branch = 9u;
+            out_scene.ineligible.reject_feature = static_cast<uint8_t>(cp.feature);
             return false;
         }
 
-        if (tile_write_seq == 0ULL || tile_write_seq != surface_cache_seq_ || surface_cache_.size() > 4096u) {
+        if (should_e82_clear_surface_cache(tile_write_seq, surface_cache_seq_,
+                                           content_gen, surface_cache_content_gen_,
+                                           surface_cache_.size())) {
             surface_cache_.clear();
-            surface_cache_seq_ = tile_write_seq;
+            surface_cache_seq_         = tile_write_seq;
+            surface_cache_content_gen_ = content_gen;
         }
 
         int32_t excl_keys[16]{ 2, 3 };
@@ -1524,6 +1572,7 @@ private:
         const void*    off88    = nullptr;
         const uint8_t* mask_98  = nullptr;
         const uint8_t* mask_c8  = nullptr;
+        int32_t  prop_0c     = 0;
         int32_t  prop_2e     = 0;
         int32_t  prop_5de    = 0;
         int32_t  prop_640    = 0;
@@ -1666,6 +1715,7 @@ private:
             for (int k = 0; k < 8; ++k) p.off[k] = *reinterpret_cast<const int32_t*>(layer + 0x180 + 4 * k);
 
             auto* ml = const_cast<uint8_t*>(layer);
+            fn_get_prop_int_(ml, 0x0C,  &p.prop_0c);
             fn_get_prop_int_(ml, 0x2E,  &p.prop_2e);
             fn_get_prop_int_(ml, 0x5DE, &p.prop_5de);
             fn_get_prop_int_(ml, 0x640, &p.prop_640);
@@ -1687,7 +1737,14 @@ private:
             p.is_3d      = (fn_has_prop_(ml, 0x0191) != 0);
             p.is_vector  = (fn_has_prop_(ml, 0x0014) != 0);
             p.is_text    = (fn_has_prop_(ml, 0x00C8) != 0);
-            p.is_fx_prop = (fn_has_prop_(ml, 0x012C) != 0);
+            // Only treat PropID 0x012C as an active layer effect when its shared_ptr payload is non-null
+            // (cleared/toggled-off effects can leave a null 0x012C entry, verified in composite_tile_cache.hpp:2046).
+            if (fn_has_prop_(ml, 0x012C) != 0) {
+                BoostSharedPtr sp_fx{ nullptr, nullptr };
+                const int32_t ok_fx = fn_get_prop_sp_(ml, 0x012C, &sp_fx);
+                p.is_fx_prop = (ok_fx != 0 && sp_fx.ptr != nullptr);
+                if (sp_fx.ptr || sp_fx.ctrl) fn_sp_dtor_(&sp_fx);
+            }
 
             if (p.prop_840 != 0 && !p.is_3d) {
                 BoostSharedPtr sp_xf{ nullptr, nullptr };
@@ -1805,6 +1862,7 @@ private:
                     const int32_t rbpp = *reinterpret_cast<const int32_t*>(off + 0xA0);
                     const int32_t tw   = *reinterpret_cast<const int32_t*>(off + 0xC0);
                     const int32_t th   = *reinterpret_cast<const int32_t*>(off + 0xC4);
+                    const int32_t bit1 = *reinterpret_cast<const int32_t*>(off + 0xD0);
                     const int32_t df   = *reinterpret_cast<const int32_t*>(off + 0xD8);
                     const uint8_t da   = (df != 0 && fn_get_def_alpha_) ? static_cast<uint8_t>(fn_get_def_alpha_(const_cast<uint8_t*>(off)) & 0xFF) : 0u;
                     li.def_fill   = da;
@@ -1813,10 +1871,9 @@ private:
                     if (i == 0) {
                         if (!li.valid) { out_format_bad = true; return false; }
                         if (is_mask) {
-                            if (abpp != 1) { out_format_bad = true; return false; }
+                            if (abpp != 1 || bit1 != 0) { out_format_bad = true; return false; }
                         } else {
-                            const bool ok_f = (abpp == 1 && (rbpp == 4 || rbpp == 1 || rbpp == 0)) || (abpp == 0 && rbpp == 4);
-                            if (!ok_f) { out_format_bad = true; return false; }
+                            if (!is_e82_color_format_supported(abpp, rbpp, bit1)) { out_format_bad = true; return false; }
                         }
                         sd.def_fill = da;
                     }
@@ -1985,11 +2042,14 @@ private:
         const LayerAffine2x3&              parent_xf,
         int                                depth,
         int                                scope_depth,
-        WalkState&                         ws
+        WalkState&                         ws,
+        bool                               in_inactive_cel = false
     ) const noexcept {
         if (depth > static_cast<int>(gp::kMaxTreeDepth) ||
             scope_depth >= static_cast<int>(gp::kMaxStack) - 1) {
             ws.scene->ineligible.feature_mask |= gp::kIneligDeepNesting;
+            ws.scene->ineligible.reject_branch = 1u;
+            ws.scene->ineligible.reject_depth  = static_cast<uint16_t>(depth);
             return false;
         }
 
@@ -2015,7 +2075,7 @@ private:
             if (excluded) continue;
             if (lp.prop_7da != 0 && ws.hide_draft != 0) continue;
 
-            const bool inactive_cel = (lp.flags & 0x310000u) != 0u;
+            const bool inactive_cel = in_inactive_cel || ((lp.flags & 0x310000u) != 0u);
             if (inactive_cel && !ws.census_all_cels) continue;
 
             const ptrdiff_t nch = (lp.ch_beg && lp.ch_end > lp.ch_beg) ? (lp.ch_end - lp.ch_beg) : 0;
@@ -2028,7 +2088,7 @@ private:
             facts.is_folder        = is_folder;
             facts.is_paper         = is_paper;
             facts.inactive_cel     = inactive_cel;
-            facts.has_layer_fx_5de = (lp.prop_5de != 0);
+            facts.has_layer_fx_5de = (lp.prop_5de != 0) || (lp.prop_0c != 0);
             facts.has_prop_640     = (lp.prop_640 != 0);
             facts.is_3d            = lp.is_3d;
             facts.is_vector        = lp.is_vector;
@@ -2043,37 +2103,82 @@ private:
             facts.blend_mode       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
             const bool mask_on     = gp::is_mask_enabled(lp.vis, lp.flags);
             facts.has_enabled_mask = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
-            auto apply_plan = [&](const gp::LayerPlan& pl) noexcept -> void {
-                ws.scene->ineligible.feature_mask |= pl.inelig;
-                ws.scene->ineligible.blend_mask   |= pl.blend_mask;
-                ws.scene->ineligible.first_layer   = reinterpret_cast<uint64_t>(layer);
+            auto pack_rej_flags = [&](bool is_lz, bool lz_mask, bool wxf) noexcept -> uint32_t {
+                uint32_t fl = 0u;
+                if (ws.census_all_cels)      fl |= (1u << 0);
+                if (inactive_cel)            fl |= (1u << 1);
+                if (in_inactive_cel)         fl |= (1u << 2);
+                if (is_folder)               fl |= (1u << 3);
+                if (is_paper)                fl |= (1u << 4);
+                if (lp.is_3d)                fl |= (1u << 5);
+                if (lp.is_vector)            fl |= (1u << 6);
+                if (lp.is_text)              fl |= (1u << 7);
+                if (lp.cb50 != nullptr)      fl |= (1u << 8);
+                if (lp.cb50 && layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_) fl |= (1u << 9);
+                if (lp.is_fx_prop)           fl |= (1u << 10);
+                if (lp.prop_5de != 0)        fl |= (1u << 11);
+                if (lp.prop_0c != 0)         fl |= (1u << 12);
+                if (lp.prop_840 != 0)        fl |= (1u << 13);
+                if (lp.kf_from_0834)         fl |= (1u << 14);
+                if (lp.cache_mipmap != nullptr) fl |= (1u << 15);
+                if (layer_ctrl != 0u)        fl |= (1u << 16);
+                if (mask_on)                 fl |= (1u << 17);
+                if (lp.mask_c8 != nullptr)   fl |= (1u << 18);
+                if (lp.mask_98 != nullptr)   fl |= (1u << 19);
+                if (lz_mask)                 fl |= (1u << 20);
+                if (mask_materializer_ok_)   fl |= (1u << 21);
+                if (wxf)                     fl |= (1u << 22);
+                if (!parent_xf.is_identity()) fl |= (1u << 23);
+                if (is_lz)                   fl |= (1u << 24);
+                return fl;
+            };
+            auto apply_plan = [&](const gp::LayerPlan& pl, uint8_t branch, bool is_lz = false, bool lz_mask = false, bool wxf = false) noexcept -> void {
+                ws.scene->ineligible.feature_mask       |= pl.inelig;
+                ws.scene->ineligible.blend_mask         |= pl.blend_mask;
+                ws.scene->ineligible.first_layer         = reinterpret_cast<uint64_t>(layer);
+                ws.scene->ineligible.reject_branch       = branch;
+                ws.scene->ineligible.reject_feature      = static_cast<uint8_t>(pl.feature);
+                ws.scene->ineligible.reject_depth        = static_cast<uint16_t>(depth);
+                ws.scene->ineligible.reject_layer_flags  = pack_rej_flags(is_lz, lz_mask, wxf);
+                ws.scene->ineligible.reject_is_fld       = lp.is_fld;
+                ws.scene->ineligible.reject_blend        = lp.blend_mode;
+                const uintptr_t cb50_u = reinterpret_cast<uintptr_t>(lp.cb50);
+                ws.scene->ineligible.reject_cb50_rva     = (cb50_u >= exe_base_ && (cb50_u - exe_base_) < 0x20000000u)
+                    ? static_cast<uint32_t>(cb50_u - exe_base_) : 0u;
             };
             gp::LayerPlan plan = gp::plan_layer(facts, policy_);
-            if (plan.rejected()) { apply_plan(plan); return false; }
+            if (plan.rejected()) { apply_plan(plan, 1u); return false; }
             if (plan.skipped()) continue;
             const bool      is_lazy   = plan.lazy();
             const gp::FeatureId lazy_feat = is_lazy ? plan.feature : gp::FeatureId::None;
-            auto reject_lazy = [&]() noexcept -> bool {
+            auto reject_lazy = [&](uint8_t branch, bool lz_mask = false) noexcept -> bool {
                 gp::LayerPlan r{};
-                r.action = gp::PlanAction::Reject;
-                r.inelig = gp::feature_inelig_bit(lazy_feat);
-                apply_plan(r);
+                r.action  = gp::PlanAction::Reject;
+                r.feature = lazy_feat;
+                r.inelig  = gp::feature_inelig_bit(lazy_feat);
+                apply_plan(r, branch, is_lazy, lz_mask, false);
                 return false;
             };
             if (plan.xform == gp::XformKind::Homography || (plan.xform == gp::XformKind::RenderCache && !is_lazy)) {
                 // Homography: PR 4. RenderCache is only representable through a CspLazy surface.
-                ws.scene->ineligible.feature_mask |= gp::kIneligMeshKeyframe;
-                ws.scene->ineligible.first_layer = reinterpret_cast<uint64_t>(layer);
+                gp::LayerPlan r{};
+                r.action  = gp::PlanAction::Reject;
+                r.feature = gp::FeatureId::NonAffineKeyframe;
+                r.inelig  = gp::kIneligMeshKeyframe;
+                apply_plan(r, 8u, is_lazy, false, false);
                 return false;
             }
-            // Lazy layers are leaf rasters over CSP's [layer+0xB8] cache; a folder/paper or a lazy layer
-            // CSP cannot materialize for us (no +0xB8 cache, no shared_ptr ctrl) stays Stock.
-            if (is_lazy && (is_folder || is_paper || !lp.cache_mipmap || layer_ctrl == 0u)) return reject_lazy();
-            // A RenderCache layer's mask is CSP-transformed too: only [+0xC8] via EnsureMask (needs the
-            // runtime-verified compositor renderer) represents it; otherwise Stock.
             const bool lazy_mask = is_lazy && plan.xform == gp::XformKind::RenderCache && mask_on &&
                                    (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
-            if (lazy_mask && (!lp.mask_c8 || !mask_materializer_ok_)) return reject_lazy();
+            // Lazy layers are leaf rasters over CSP's [layer+0xB8] cache. During census of inactive cels,
+            // CSP may not have allocated [layer+0xB8] yet — defer cache_mipmap/mask_materializer checks
+            // until that cel becomes active (EnsureRendered/EnsureMask run on the UI thread at paint time).
+            if (is_lazy && (is_folder || is_paper || layer_ctrl == 0u || (!inactive_cel && !lp.cache_mipmap))) {
+                return reject_lazy(2u, lazy_mask);
+            }
+            if (!inactive_cel && lazy_mask && (!lp.mask_c8 || !mask_materializer_ok_)) {
+                return reject_lazy(3u, lazy_mask);
+            }
 
             LayerAffine2x3 node_xf = parent_xf;
             if (plan.xform == gp::XformKind::Affine && !is_lazy) {
@@ -2085,13 +2190,39 @@ private:
                 } else if (!la.is_identity()) {
                     node_xf = LayerAffine2x3::mul(parent_xf, la);
                 }
+            } else if (is_lazy && plan.xform == gp::XformKind::RenderCache && lp.kf_from_0834) {
+                // PropID 0x0834 is cumulative world-space, so CSP's [+0xB8]/[+0xC8] RenderCache already
+                // incorporates ancestor folder transforms — no residual world transform to apply.
+                node_xf = LayerAffine2x3::identity();
             }
 
             if (inactive_cel) {
                 if (is_folder && nch > 0) {
                     std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, scope_depth, ws)) return false;
+                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, scope_depth, ws, /*in_inactive_cel=*/true)) return false;
+                } else if (!is_folder && !is_paper) {
+                    // Static leaf eligibility check for inactive cels / children of inactive cel folders
+                    // without registering surfaces or inflating layers_visible (I-CENSUS-PURE).
+                    const bool is_special_lazy = is_lazy && (lp.is_vector || lp.is_text || lp.is_3d);
+                    facts.stage = gp::PlanStage::Leaf;
+                    facts.leaf_fx_unsupported = is_special_lazy
+                        ? lp.is_fx_prop
+                        : ((lp.cb50 != nullptr)
+                            ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
+                            : lp.is_fx_prop);
+                    facts.has_color_mipmap = true;
+                    facts.color_registered = true;
+                    facts.color_format_bad = false;
+                    plan = gp::plan_layer(facts, policy_);
+                    if (plan.rejected()) { apply_plan(plan, 6u, is_lazy, lazy_mask, !node_xf.is_identity()); return false; }
+
+                    facts.stage            = gp::PlanStage::Final;
+                    facts.has_world_xform  = !node_xf.is_identity();
+                    facts.has_mask_surface = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
+                    facts.lazy_feature     = lazy_feat;
+                    plan = gp::plan_layer(facts, policy_);
+                    if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform); return false; }
                 }
                 continue;
             }
@@ -2112,7 +2243,7 @@ private:
                 LazyReg lr{ reinterpret_cast<uintptr_t>(layer), layer_ctrl, lazy_mox, lazy_moy, gp::kLazyAlwaysEnsure };
                 bool fb = false;
                 if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, false, nullptr, &lr)) {
-                    if (fb) mask_fmt_bad = true; else return reject_lazy();
+                    if (fb) mask_fmt_bad = true; else return reject_lazy(4u, lazy_mask);
                 }
             } else if (mask_on) {
                 if (lp.mask_c8) {
@@ -2153,7 +2284,7 @@ private:
             facts.stage           = gp::PlanStage::Masks;
             facts.mask_format_bad = mask_fmt_bad;
             plan = gp::plan_layer(facts, policy_);
-            if (plan.rejected()) { apply_plan(plan); return false; }
+            if (plan.rejected()) { apply_plan(plan, 5u, is_lazy, lazy_mask, false); return false; }
             if (is_paper || is_folder) ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
 
             const uint16_t eff_op = static_cast<uint16_t>(std::min<uint32_t>(lp.opacity, 256u));
@@ -2199,17 +2330,23 @@ private:
                     std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
                     const int next_scope = pushes_scope ? (scope_depth + 1) : scope_depth;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, next_scope, ws)) return false;
+                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, next_scope, ws, /*in_inactive_cel=*/false)) return false;
                 }
                 ws.scene->layers[fidx].subtree_end = static_cast<uint32_t>(ws.scene->layers.size());
                 continue;
             }
 
             // Leaf raster layer
+            // PR 1C: Vector/Text/3D layers carry their own non-null PropID 0x50 renderer callback
+            // (not LayerEffect::Cb50), which EnsureRendered already runs into [layer+0xB8]; only
+            // reject them on an active PropID 0x012C layer effect.
+            const bool is_special_lazy = is_lazy && (lp.is_vector || lp.is_text || lp.is_3d);
             facts.stage               = gp::PlanStage::Leaf;
-            facts.leaf_fx_unsupported = (lp.cb50 != nullptr)
-                ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
-                : lp.is_fx_prop;
+            facts.leaf_fx_unsupported = is_special_lazy
+                ? lp.is_fx_prop
+                : ((lp.cb50 != nullptr)
+                    ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
+                    : lp.is_fx_prop);
             const uint8_t* color_mip = is_lazy ? lp.cache_mipmap : lp.mipmap;
             facts.has_color_mipmap    = (color_mip != nullptr);
             gp::SurfaceId c_sid{ 0u };
@@ -2224,7 +2361,7 @@ private:
                 facts.color_format_bad = !facts.color_registered && fmt_bad;
             }
             plan = gp::plan_layer(facts, policy_);
-            if (plan.rejected()) { apply_plan(plan); return false; }
+            if (plan.rejected()) { apply_plan(plan, 6u, is_lazy, lazy_mask, false); return false; }
             if (plan.skipped()) continue;
 
             gp::LayerState ls{};
@@ -2245,7 +2382,7 @@ private:
             facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
             facts.lazy_feature     = lazy_feat;
             plan = gp::plan_layer(facts, policy_);
-            if (plan.rejected()) { apply_plan(plan); return false; }
+            if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform); return false; }
             ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
             if (is_lazy) {
                 gp::LazyLayerRef lz{};
@@ -2295,8 +2432,10 @@ private:
     ViewToCliFn    fn_v2c_rc_         = nullptr;
     const void*    paper_cb20_        = nullptr;
     const void*    layer_fx_cb50_     = nullptr;
+    uintptr_t      exe_base_          = 0u;
     mutable std::unordered_map<SurfaceCacheKey, gp::SurfaceDesc, SurfaceCacheKeyHash> surface_cache_;
-    mutable uint64_t surface_cache_seq_ = 0ULL;
+    mutable uint64_t surface_cache_seq_         = 0ULL;
+    mutable uint64_t surface_cache_content_gen_ = 0ULL;
     mutable std::vector<uint64_t> occ_scratch_; // Level-0 occupancy bits (UI thread only: build_scene)
 };
 
@@ -2371,9 +2510,23 @@ public:
     }
 
     // UI thread, root CompositeLayerStackIntoOffscreen entry: its `renderer` arg is EnsureMask's first
-    // argument (verified 0x1425AC597 -> 0x1425ACB9A -> 0x1425AF99A -> 0x1425B17FC).
+    // argument (verified 0x1425AC597 -> 0x1425ACB9A -> 0x1425AF99A -> 0x1425B17FC). Keep a small ring
+    // set of observed renderer pointers so Navigator / Sub View / other tabs never clobber the main view.
     void note_composite_renderer(void* renderer) noexcept {
-        if (renderer) composite_renderer_.store(renderer, std::memory_order_release);
+        if (!renderer) return;
+        for (uint32_t i = 0u; i < kMaxCompositeRenderers; ++i) {
+            if (composite_renderers_[i].load(std::memory_order_acquire) == renderer) return;
+        }
+        const uint32_t slot = composite_renderer_next_.fetch_add(1u, std::memory_order_relaxed) % kMaxCompositeRenderers;
+        composite_renderers_[slot].store(renderer, std::memory_order_release);
+    }
+
+    bool has_composite_renderer(void* renderer) const noexcept {
+        if (!renderer) return false;
+        for (uint32_t i = 0u; i < kMaxCompositeRenderers; ++i) {
+            if (composite_renderers_[i].load(std::memory_order_acquire) == renderer) return true;
+        }
+        return false;
     }
 
     void configure(
@@ -2468,7 +2621,6 @@ public:
             last_main_renderer_.store(nullptr, std::memory_order_release);
         }
         clear_lazy_session_state();
-        composite_renderer_.store(nullptr, std::memory_order_release);
         const uint64_t dead_id = reinterpret_cast<uint64_t>(canvas_model);
         if (session_.doc_id == dead_id || last_rendered_doc_id_ == dead_id) {
             gp::SessionEffects eff{};
@@ -2518,9 +2670,19 @@ public:
         stats.last_layers_total.store(l_tot, std::memory_order_relaxed);
         stats.last_layers_visible.store(l_vis, std::memory_order_relaxed);
         stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+        stats.last_play_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
+        stats.last_play_reject_branch.store(scene_scratch_.ineligible.reject_branch, std::memory_order_relaxed);
+        stats.last_play_reject_feature.store(scene_scratch_.ineligible.reject_feature, std::memory_order_relaxed);
+        stats.last_play_reject_flags.store(scene_scratch_.ineligible.reject_layer_flags, std::memory_order_relaxed);
+        stats.last_play_reject_cb50_rva.store(scene_scratch_.ineligible.reject_cb50_rva, std::memory_order_relaxed);
+        stats.last_play_reject_depth.store(scene_scratch_.ineligible.reject_depth, std::memory_order_relaxed);
         note_lowering_telemetry(scene_scratch_);
 
         if (!eligible) {
+            log_rejection_once("play", scene_scratch_.ineligible, l_vis, l_tot);
+            // Latch fallback doc so on_canvas_paint(Playback) does not immediately re-arm & thrash VRAM
+            // during the same rejected playback session (cleared in on_play_stop).
+            session_fallback_doc_ = reinterpret_cast<uint64_t>(model);
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartRefused, eff);
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
@@ -2566,6 +2728,10 @@ public:
     void on_play_stop(D3D11FlipPresenter& presenter, HWND main_hwnd) noexcept {
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
+        // Issue #93: clear surface_cache_ and doc_te_bloom_ between gestures/sessions so new layers,
+        // cel switches, undo/redo, or strokes committed while idle always rescan fresh Level-0 occupancy.
+        scene_reader_.clear_surface_cache();
+        clear_doc_te_bloom();
         session_fallback_doc_ = 0ULL;
         interactive_mode_.store(0u, std::memory_order_relaxed);
         clear_lazy_session_state();
@@ -2635,7 +2801,7 @@ public:
             model, root, layer_ren, cw, ch, last_rendered_hide_draft_,
             /*census_all_cels=*/false,
             pre_scene_, pre_surfaces_, l_tot, l_vis,
-            tile_write_seq, &surf_hits
+            tile_write_seq, &surf_hits, content_gen
         );
         if (surf_hits > 0ULL) stats.surface_cache_hits.fetch_add(surf_hits, std::memory_order_relaxed);
         if (!eligible || needs_ui_materialize(pre_scene_)) {
@@ -2997,7 +3163,7 @@ public:
                 snap.canvas_w, snap.canvas_h, snap.hide_draft,
                 /*census_all_cels=*/false,
                 scene_scratch_, surf_scratch_, l_tot, l_vis,
-                tile_write_seq, &surf_hits
+                tile_write_seq, &surf_hits, content_gen
             );
             if (surf_hits > 0ULL) stats.surface_cache_hits.fetch_add(surf_hits, std::memory_order_relaxed);
             t_scene = qpc_now();
@@ -3197,7 +3363,6 @@ public:
         scene_scratch_ = gp::FrameScene{};
         surf_scratch_  = gp::SurfaceTable{};
         clear_lazy_session_state(); // I-TEARDOWN: DisableOrStockMode (UI thread)
-        composite_renderer_.store(nullptr, std::memory_order_release);
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
     }
 
@@ -3264,6 +3429,32 @@ public:
 
     // Lock-free O(log N) exact document TileEntry range table (0% false positives AND 0% false negatives!).
     // Rejects all UI/Timeline/window_off TileEntry writes so Same-Frame Reuse & SurfaceDesc cache stay 100% hot!
+    // `is_doc_tile_confirmed(te)` returns true ONLY when the table is active AND `te` matches a document Level-0
+    // range (safe to trust even inside ScopedCanvasViewportOp).
+    bool is_doc_tile_confirmed(const void* te) const noexcept {
+        if (!doc_te_active_.load(std::memory_order_acquire) || !te) return false;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(te);
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint32_t seq0 = doc_te_seq_.load(std::memory_order_acquire);
+            if (seq0 & 1u) continue;
+            const uint32_t n = doc_te_count_;
+            if (n == 0u) return false;
+            if (p < doc_te_ranges_[0].lo || p >= doc_te_ranges_[n - 1u].hi) {
+                if (doc_te_seq_.load(std::memory_order_acquire) == seq0) return false;
+                continue;
+            }
+            uint32_t lo = 0u, hi = n;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                if (doc_te_ranges_[mid].hi <= p) lo = mid + 1u;
+                else hi = mid;
+            }
+            const bool hit = (lo < n && p >= doc_te_ranges_[lo].lo && p < doc_te_ranges_[lo].hi);
+            if (doc_te_seq_.load(std::memory_order_acquire) == seq0) return hit;
+        }
+        return false;
+    }
+
     bool might_be_doc_tile(const void* te) const noexcept {
         if (!doc_te_active_.load(std::memory_order_acquire) || !te) return true;
         const uintptr_t p = reinterpret_cast<uintptr_t>(te);
@@ -3288,6 +3479,11 @@ public:
         return true; // conservative fallback under rare concurrent rebuild
     }
 
+    // Exposed for unit tests (Issue #93).
+    void test_update_doc_te_bloom(uint64_t doc_id, const gp::SurfaceTable& surfaces) noexcept {
+        update_doc_te_bloom(doc_id, surfaces);
+    }
+
 private:
     struct TeRange {
         uintptr_t lo = 0u;
@@ -3299,16 +3495,28 @@ private:
         doc_te_seq_.fetch_add(1u, std::memory_order_acq_rel);
         doc_te_count_ = 0u;
         doc_te_seq_.fetch_add(1u, std::memory_order_release);
-        doc_te_doc_id_     = 0ULL;
-        doc_te_surf_count_ = 0u;
+        doc_te_doc_id_ = 0ULL;
+        doc_te_sig_    = 0ULL;
     }
 
     void update_doc_te_bloom(uint64_t doc_id, const gp::SurfaceTable& surfaces) noexcept {
         if (doc_id == 0ULL || surfaces.descs.size() <= 1u) return;
-        const size_t n_surfs = surfaces.descs.size() - 1u;
+        // Hash every surface's Level-0 TileEntry range so cel switches and layer swaps with identical
+        // surface count always rebuild doc_te_ranges_ cleanly.
+        uint64_t sig = 0xCBF29CE484222325ULL;
+        for (size_t i = 1u; i < surfaces.descs.size(); ++i) {
+            const auto& sd = surfaces.descs[i];
+            if (sd.num_levels == 0u) continue;
+            const auto& li = sd.levels[0];
+            if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
+            sig ^= reinterpret_cast<uint64_t>(li.te_beg); sig *= 0x100000001B3ULL;
+            sig ^= (static_cast<uint64_t>(static_cast<uint32_t>(li.tiles_x)) << 32) |
+                    static_cast<uint64_t>(static_cast<uint32_t>(li.tiles_y));
+            sig *= 0x100000001B3ULL;
+        }
         if (doc_te_active_.load(std::memory_order_relaxed) &&
             doc_te_doc_id_ == doc_id &&
-            doc_te_surf_count_ == n_surfs) {
+            doc_te_sig_ == sig) {
             return;
         }
         TeRange tmp[kMaxTeRanges];
@@ -3344,8 +3552,8 @@ private:
         std::memcpy(doc_te_ranges_, tmp, static_cast<size_t>(merged) * sizeof(TeRange));
         doc_te_count_ = merged;
         doc_te_seq_.fetch_add(1u, std::memory_order_release);
-        doc_te_doc_id_     = doc_id;
-        doc_te_surf_count_ = n_surfs;
+        doc_te_doc_id_ = doc_id;
+        doc_te_sig_    = sig;
         doc_te_active_.store(true, std::memory_order_release);
     }
     static bool mask_render_before_playing_seh(void* play_settings, int32_t& out_saved) noexcept {
@@ -3512,10 +3720,25 @@ private:
     }
 
     void update_mask_materializer(void* view_layer_ren) noexcept {
-        void* r = composite_renderer_.load(std::memory_order_acquire);
-        const bool ok = sandbox_.can_mask() && r != nullptr && r == view_layer_ren;
+        const bool ok = sandbox_.can_mask() && view_layer_ren != nullptr && has_composite_renderer(view_layer_ren);
         scene_reader_.set_mask_materializer_ok(ok);
         stats.gp_mask_renderer_ok.store(ok ? 1u : 0u, std::memory_order_relaxed);
+    }
+
+    void log_rejection_once(const char* src, const gp::Ineligible& in, uint32_t l_vis, uint32_t l_tot) noexcept {
+        if (!sandbox_log_ || !in.any()) return;
+        const uint64_t key = (in.first_layer ^ (static_cast<uint64_t>(in.feature_mask) << 3) ^
+                              (static_cast<uint64_t>(in.reject_branch) << 48));
+        if (key == last_logged_rej_key_ || rej_log_count_ >= 16u) return;
+        last_logged_rej_key_ = key;
+        ++rej_log_count_;
+        char buf[320]{};
+        std::snprintf(buf, sizeof(buf),
+            "[E82-REJ] src=%s rej=0x%X br=%u feat=%u d=%u layers=%u/%u flg=0x%07X cb50=0x%X is_fld=0x%X blend=%u layer=%p",
+            src, in.feature_mask, static_cast<unsigned>(in.reject_branch), static_cast<unsigned>(in.reject_feature),
+            static_cast<unsigned>(in.reject_depth), l_vis, l_tot, in.reject_layer_flags,
+            in.reject_cb50_rva, in.reject_is_fld, in.reject_blend, reinterpret_cast<void*>(in.first_layer));
+        sandbox_log_(buf);
     }
 
     void clear_lazy_session_state() noexcept {
@@ -3561,7 +3784,7 @@ private:
         mc.sandbox       = &sandbox_;
         mc.scene         = &scene_scratch_;
         mc.surfaces      = &surf_scratch_;
-        mc.mask_renderer = composite_renderer_.load(std::memory_order_acquire);
+        mc.mask_renderer = has_composite_renderer(snap.layer_ren) ? snap.layer_ren : nullptr;
         mc.budget_us     = std::max<uint32_t>(1u, mat_budget_ms_cfg_) * 1000u;
         tile_src_.set_mat_context(mc);
         const gp::MaterializeResult res = tile_src_.materialize(*tok, std::span<const gp::MaterializeReq>(mat_reqs_));
@@ -3586,7 +3809,7 @@ private:
         uint32_t l_tot = 0u, l_vis = 0u;
         if (!scene_reader_.build_scene(snap.canvas_model, snap.root_layer, snap.layer_ren,
                                        snap.canvas_w, snap.canvas_h, snap.hide_draft, /*census_all_cels=*/false,
-                                       scene_scratch_, surf_scratch_, l_tot, l_vis, tile_write_seq, nullptr)) {
+                                       scene_scratch_, surf_scratch_, l_tot, l_vis, tile_write_seq, nullptr, content_gen)) {
             stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
             return false;
         }
@@ -3765,7 +3988,11 @@ private:
     gp::MatCtxHooks       mat_hooks_{};
     gp::CspSandbox::LogFn sandbox_log_        = nullptr;
     uint32_t              ui_tid_             = 0u;
-    std::atomic<void*>    composite_renderer_{nullptr};
+    static constexpr uint32_t kMaxCompositeRenderers = 32u;
+    std::atomic<void*>    composite_renderers_[kMaxCompositeRenderers]{};
+    std::atomic<uint32_t> composite_renderer_next_{0u};
+    uint64_t              last_logged_rej_key_ = 0ULL;
+    uint32_t              rej_log_count_       = 0u;
     std::vector<gp::MaterializeReq> mat_reqs_;
     std::atomic<uint64_t> csp_mem_limit_bytes_{0ULL};
     std::atomic<uint64_t> csp_priv_usage_bytes_{0ULL};
@@ -3838,7 +4065,7 @@ private:
     std::atomic<uint32_t>              doc_te_seq_{0u};
     std::atomic<bool>                  doc_te_active_{false};
     uint64_t                           doc_te_doc_id_     = 0ULL;
-    size_t                             doc_te_surf_count_ = 0u;
+    uint64_t                           doc_te_sig_        = 0ULL;
 };
 
 } // namespace csp_turbo
