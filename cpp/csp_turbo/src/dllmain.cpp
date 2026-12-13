@@ -325,6 +325,16 @@ static constexpr uint64_t kRvaBrushMouseDrag = 0x3006730ULL;
 static constexpr uint8_t  kPrologueBrushMouseDrag[14] = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55
 };
+// Issue #107: PWBrushTool::UpdateStraightLinePreview (0x2FF8820, 16B RIP-free) &
+// PWToolManager::UpdateCursor (0x2B1C510, 15B RIP-free) for live snapped straight-line preview.
+static constexpr uint64_t kRvaBrushUpdateStraightLinePreview = 0x2FF8820ULL;
+static constexpr uint8_t  kPrologueBrushUpdateStraightLinePreview[16] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x78, 0x20, 0x55, 0x48, 0x8D, 0x68, 0xA1
+};
+static constexpr uint64_t kRvaToolMgrUpdateCursor = 0x2B1C510ULL;
+static constexpr uint8_t  kPrologueToolMgrUpdateCursor[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20
+};
 static constexpr uint64_t kRvaBrushDrawStraightLine = 0x326A270ULL;
 static constexpr uint8_t  kPrologueBrushDrawStraightLine[17] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x48, 0xFF, 0xFF, 0xFF
@@ -1166,6 +1176,8 @@ static InlineHookX64       g_spinlock_retry_hook;
 static InlineHookX64       g_brush_mouse_down_hook;
 static InlineHookX64       g_brush_mouse_up_hook;
 static InlineHookX64       g_brush_mouse_drag_hook;
+static InlineHookX64       g_brush_update_sl_preview_hook;
+static InlineHookX64       g_tool_mgr_update_cursor_hook;
 static InlineHookX64       g_brush_draw_straight_line_hook;
 static InlineHookX64       g_stroke_finish_points_hook;
 static InlineHookX64       g_tool_ctx_is_mod_active_hook;
@@ -1533,6 +1545,10 @@ static SpinLockRetryNFn      g_orig_spinlock_retry       = nullptr;
 static BrushToolMouseFn      g_orig_brush_mouse_down     = nullptr;
 static BrushToolMouseFn      g_orig_brush_mouse_up       = nullptr;
 static BrushToolMouseFn      g_orig_brush_mouse_drag     = nullptr;
+using BrushUpdateSlPreviewFn  = ShiftLinePressureEngine::UpdateStraightLinePreviewFn;
+using ToolMgrUpdateCursorFn   = void(__fastcall*)(void* tool_mgr, void* mouse_event);
+static BrushUpdateSlPreviewFn g_orig_brush_update_sl_preview = nullptr;
+static ToolMgrUpdateCursorFn  g_orig_tool_mgr_update_cursor  = nullptr;
 using BrushDrawStraightLineFn = ShiftLinePressureEngine::DrawStraightLineFn;
 using StrokeFinishPointsFn    = ShiftLinePressureEngine::FinishPointsFn;
 using ToolCtxIsModActiveFn    = ShiftLinePressureEngine::IsModifierActiveFn;
@@ -7237,6 +7253,34 @@ static void __fastcall detour_stroke_finish_points(void* stroke, void* out_bbox)
     shift_line_pressure_engine().detour_csp_finish_points(g_orig_stroke_finish_points, stroke, out_bbox);
 }
 
+static ToolVtableSet current_modkey_tool_vtables() noexcept;
+
+static void __fastcall detour_brush_update_straight_line_preview(void* brush_tool, void* mouse_event) {
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+    const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
+    shift_line_pressure_engine().detour_csp_update_straight_line_preview(
+        g_orig_brush_update_sl_preview, brush_tool, mouse_event, slp_cfg);
+}
+
+static void __fastcall detour_tool_mgr_update_cursor(void* tool_mgr, void* mouse_event) {
+    g_orig_tool_mgr_update_cursor(tool_mgr, mouse_event);
+    if (!g_orig_brush_update_sl_preview || !tool_mgr || !mouse_event) return;
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+    const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
+    void* active_tool = nullptr;
+    uintptr_t active_vt = 0u;
+    if (!csp_turbo::detail::resolve_csp_active_tool_from_mgr_seh(tool_mgr, &active_tool, &active_vt)) {
+        return;
+    }
+    const uint8_t kind_flags = CspToolVdataResolver::classify_vtable(active_vt, current_modkey_tool_vtables());
+    if ((kind_flags & kToolKindBrush) == 0u) return;
+    if (shift_line_pressure_engine().should_refresh_preview_on_cursor_update(
+            tool_mgr, mouse_event, active_tool, slp_cfg)) {
+        ShiftLinePressureEngine::ScopedPreviewRefreshGuard guard(&shift_line_pressure_engine());
+        detour_brush_update_straight_line_preview(active_tool, mouse_event);
+    }
+}
+
 static int32_t* __fastcall detour_tb_place_buttons(
     void* view, int32_t* out_size, const int32_t* layout_rc,
     int32_t btn_w, int32_t btn_h, int32_t apply, int32_t arg6
@@ -12654,7 +12698,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu mask_rw=%llu cls_miss=%llu last_kind=%d qu_rw=%llu/%llu) undo_rest=%llu(coord=%llu)\n",
+            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu prev=%llu/%llu mask_rw=%llu cls_miss=%llu last_kind=%d qu_rw=%llu/%llu) undo_rest=%llu(coord=%llu)\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -12678,6 +12722,8 @@ static void write_wave_b_stats_file() noexcept {
                 ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) / 10u,
                 ShiftLinePressureEngine::clamp_snap_deg_x10(g_cfg_ext.shift_line_snap_deg_x10) % 10u,
                 static_cast<unsigned long long>(slp.angle_snaps),
+                static_cast<unsigned long long>(slp.preview_snaps),
+                static_cast<unsigned long long>(slp.preview_key_refreshes),
                 static_cast<unsigned long long>(g_modkey_brush_snap_rewrites.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_tool_vdata_resolver.cls_misses()),
                 g_tool_vdata_resolver.last_kind(),
@@ -14897,6 +14943,18 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
                              reinterpret_cast<void*>(&detour_brush_mouse_drag),
                              kRvaBrushMouseDrag, kPrologueBrushMouseDrag, sizeof(kPrologueBrushMouseDrag))) {
             g_orig_brush_mouse_drag = reinterpret_cast<BrushToolMouseFn>(g_brush_mouse_drag_hook.trampoline());
+        }
+        if (install_sym_hook(g_brush_update_sl_preview_hook, base, "PWBrushTool::UpdateStraightLinePreview",
+                             reinterpret_cast<void*>(&detour_brush_update_straight_line_preview),
+                             kRvaBrushUpdateStraightLinePreview, kPrologueBrushUpdateStraightLinePreview,
+                             sizeof(kPrologueBrushUpdateStraightLinePreview))) {
+            g_orig_brush_update_sl_preview = reinterpret_cast<BrushUpdateSlPreviewFn>(g_brush_update_sl_preview_hook.trampoline());
+            if (install_sym_hook(g_tool_mgr_update_cursor_hook, base, "PWToolManager::UpdateCursor",
+                                 reinterpret_cast<void*>(&detour_tool_mgr_update_cursor),
+                                 kRvaToolMgrUpdateCursor, kPrologueToolMgrUpdateCursor,
+                                 sizeof(kPrologueToolMgrUpdateCursor))) {
+                g_orig_tool_mgr_update_cursor = reinterpret_cast<ToolMgrUpdateCursorFn>(g_tool_mgr_update_cursor_hook.trampoline());
+            }
         }
         if (install_sym_hook(g_brush_draw_straight_line_hook, base, "PWBrushToolStroke::DrawStraightLine",
                              reinterpret_cast<void*>(&detour_brush_draw_straight_line),
