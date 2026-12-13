@@ -34,6 +34,66 @@ namespace csp_turbo {
 // Because WDDM backs every D3D11_USAGE_DEFAULT texture in GetProcessMemoryInfo().PrivateUsage,
 // auto mode (`cfg_mb <= 0`) caps Engine 82's VRAM budget against CSP's live SwapManager MemCheck
 // headroom so GPU playback does not push CSP into SWP_0 disk swap thrashing on tighter memory settings.
+// Pure main-view recognition helper (PR #91): isolates floating Sub Views / Navigator from the main
+// canvas backing offscreen. When win_off is null, returns false (caller logs fail=104 rather than
+// misclassifying the main canvas as a secondary sub-view).
+inline bool is_e82_main_view(
+    int32_t     widget_w,
+    int32_t     widget_h,
+    const void* dc_tgt_off,
+    const void* win_off
+) noexcept {
+    return (widget_w >= 400 && widget_h >= 300) &&
+           (dc_tgt_off != nullptr) &&
+           (win_off != nullptr && dc_tgt_off == win_off);
+}
+
+// Pure SkipSecondary guard: only skip genuine Navigator/secondary sub-view paints of the active
+// document. NEVER skip when win_off is missing or when `self` is the latched main canvas renderer
+// (e.g., during a window resize backing-offscreen swap), which would freeze the main canvas.
+inline bool should_e82_skip_secondary(
+    bool        snap_ok,
+    bool        is_main_view,
+    bool        is_playing_or_armed,
+    uint64_t    doc_id,
+    uint64_t    session_doc_id,
+    const void* win_off,
+    const void* self,
+    const void* last_main_renderer
+) noexcept {
+    if (!snap_ok || is_main_view) return false;
+    if (!is_playing_or_armed || doc_id == 0ULL || doc_id != session_doc_id) return false;
+    if (win_off == nullptr) return false;
+    if (self != nullptr && self == last_main_renderer) return false;
+    return true;
+}
+
+// Pick the single monitor with the largest pixel area instead of combining independent max(w) and
+// max(h) across landscape + portrait monitors (which would inflate FrameWindow to 8192x8192 = 341 MB).
+inline void pick_largest_monitor_area_px(
+    const int32_t* ws,
+    const int32_t* hs,
+    size_t         count,
+    int32_t&       out_w,
+    int32_t&       out_h
+) noexcept {
+    int64_t best_area = 0;
+    int32_t bw = 0, bh = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t w = ws[i];
+        const int32_t h = hs[i];
+        if (w <= 0 || h <= 0) continue;
+        const int64_t area = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+        if (area > best_area) {
+            best_area = area;
+            bw = w;
+            bh = h;
+        }
+    }
+    out_w = bw;
+    out_h = bh;
+}
+
 inline uint64_t compute_e82_auto_vram_budget(
     int32_t  cfg_mb,
     uint64_t dedicated_vram_bytes,
@@ -1149,9 +1209,12 @@ public:
             const int32_t widget_w = wrc[2] - wrc[0];
             const int32_t widget_h = wrc[3] - wrc[1];
             void* dc_tgt_off = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(dst_dc) + 0x128);
-            out.is_main_view = (widget_w >= 400 && widget_h >= 300) &&
-                               (dc_tgt_off != nullptr) &&
-                               (win_off != nullptr && dc_tgt_off == win_off);
+            if (widget_w >= 400 && widget_h >= 300 && dc_tgt_off != nullptr && win_off == nullptr) {
+                out.is_main_view = false;
+                out_fail_step = 104u;
+                return false;
+            }
+            out.is_main_view = is_e82_main_view(widget_w, widget_h, dc_tgt_off, win_off);
             if (!out.is_main_view) return true;
 
             // Blank-white view (+0x1330) is lifted by BlankWhiteView unless color proofing (+0x132C) is on.
@@ -1162,11 +1225,9 @@ public:
                 if (vb.rejected()) { out.view_inelig = vb.inelig; out_fail_step = 105u; return false; }
             }
             out.blank_white = blank_white;
-            if (*reinterpret_cast<const uint8_t*>(r + 0x13D0) != 0 &&
-                *reinterpret_cast<const int32_t*>(r + 0x13CC) != 0) {
-                out_fail_step = 106u;
-                return false;
-            }
+            // NOTE: Do NOT reject [r+0x13D0] && [r+0x13CC] here! Disassembly of 0x14250D930 /
+            // 0x14250D860 / 0x142508D53..DEA proves that pair is CSP's normal playback precache
+            // load/save gate (always set during live playback), NOT a visual post-pass overlay.
             out.hide_draft = *reinterpret_cast<const int32_t*>(r + 0x1324);
 
             if (out.layer_ren) {
@@ -2440,6 +2501,8 @@ public:
             return guard;
         }
 
+        update_mask_materializer(layer_ren);
+
         uint32_t l_tot = 0u, l_vis = 0u;
         const bool eligible = scene_reader_.build_scene(
             model, root, layer_ren, cw, ch, 0, /*census_all_cels=*/true,
@@ -2659,7 +2722,9 @@ public:
             ~SnapGuard() noexcept { r->release_snapshot(*s); }
         } sguard{ &scene_reader_, &snap };
 
-        if (snap_ok && snap.is_main_view) {
+        // Always latch the main canvas renderer once identified, even if a transient view check
+        // (Light Table fail=109, UI occlusion fail=117, etc.) rejects this specific paint!
+        if (snap.is_main_view && snap.canvas_model != nullptr) {
             note_main_canvas_renderer(self, snap.canvas_model);
         }
 
@@ -2693,7 +2758,10 @@ public:
 
         const uint64_t doc_id = reinterpret_cast<uint64_t>(snap.canvas_model);
         if (snap_ok && !snap.is_main_view) {
-            if (is_playing_or_armed() && doc_id != 0ULL && doc_id == session_.doc_id) {
+            if (should_e82_skip_secondary(
+                    snap_ok, snap.is_main_view, is_playing_or_armed(),
+                    doc_id, session_.doc_id, win_off, self,
+                    last_main_renderer_.load(std::memory_order_acquire))) {
                 stats.navigator_skips.fetch_add(1, std::memory_order_relaxed);
                 return PaintVerdict::SkipSecondary;
             }
@@ -3347,19 +3415,28 @@ private:
     }
 
     static void largest_monitor_px(int32_t& out_w, int32_t& out_h) noexcept {
-        struct Acc { int32_t w = 0; int32_t h = 0; } acc{};
+        struct Acc {
+            int32_t ws[16]{};
+            int32_t hs[16]{};
+            size_t  n = 0;
+        } acc{};
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(hm, &mi)) {
                 auto* a = reinterpret_cast<Acc*>(lp);
-                a->w = std::max<int32_t>(a->w, static_cast<int32_t>(mi.rcMonitor.right - mi.rcMonitor.left));
-                a->h = std::max<int32_t>(a->h, static_cast<int32_t>(mi.rcMonitor.bottom - mi.rcMonitor.top));
+                if (a->n < 16u) {
+                    a->ws[a->n] = static_cast<int32_t>(mi.rcMonitor.right - mi.rcMonitor.left);
+                    a->hs[a->n] = static_cast<int32_t>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+                    ++a->n;
+                }
             }
             return TRUE;
         }, reinterpret_cast<LPARAM>(&acc));
-        out_w = (acc.w > 0) ? acc.w : GetSystemMetrics(SM_CXSCREEN);
-        out_h = (acc.h > 0) ? acc.h : GetSystemMetrics(SM_CYSCREEN);
+        int32_t bw = 0, bh = 0;
+        pick_largest_monitor_area_px(acc.ws, acc.hs, acc.n, bw, bh);
+        out_w = (bw > 0) ? bw : GetSystemMetrics(SM_CXSCREEN);
+        out_h = (bh > 0) ? bh : GetSystemMetrics(SM_CYSCREEN);
     }
 
     // Session arm (Idle -> Armed, I-VRAM-ORDER): re-sample non-E82 private usage + presenter bytes and

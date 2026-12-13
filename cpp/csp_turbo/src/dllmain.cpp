@@ -4491,6 +4491,52 @@ static void dump_precache_frames_summary_seh(void* renderer, const char* prefix,
     }
 }
 
+// Verified @ 0x142EE4DB2..0x142EE4E29 and 0x142AE5DB0..0x142AE5DC8 (CSP 5.2.1.0):
+// Resolves PWCanvasViewRenderer* directly from PlayMgr* (lock weak_ptr at [mgr+0x68/+0x70] ->
+// PlayMgr::OwnerToCanvasView 0x2ADBD90 -> CanvasView::GetRenderer 0x2ADCEE0; both consume their
+// input BoostSharedPtr refcount and return a +1 strong ref in out).
+static bool resolve_renderer_from_play_mgr_seh(void* mgr, BoostSharedPtr& out_ren_sp) noexcept {
+    out_ren_sp = BoostSharedPtr{ nullptr, nullptr };
+    if (!mgr) return false;
+    using SpTransformFn = BoostSharedPtr*(__fastcall*)(BoostSharedPtr* out_sp, BoostSharedPtr* in_consumed);
+    using SpDtorFn      = void(__fastcall*)(BoostSharedPtr* sp);
+    const auto fn_to_view = g_sym_table.helper_fn<SpTransformFn>("PlayMgr::OwnerToCanvasView");
+    const auto fn_to_ren  = g_sym_table.helper_fn<SpTransformFn>("CanvasView::GetRenderer");
+    const auto fn_dtor    = g_sym_table.helper_fn<SpDtorFn>("SharedPtr::Dtor");
+    if (!fn_to_view || !fn_to_ren || !fn_dtor) return false;
+    __try {
+        const auto* m = reinterpret_cast<const uint8_t*>(mgr);
+        uint8_t* ctrl = *reinterpret_cast<uint8_t* const*>(m + 0x70);
+        if (!ctrl || reinterpret_cast<uintptr_t>(ctrl) < 0x10000ULL) return false;
+        auto* uses = reinterpret_cast<volatile long*>(ctrl + 0x08);
+        long c = *uses;
+        bool locked = false;
+        while (c > 0 && c < (1L << 24)) {
+            const long prev = _InterlockedCompareExchange(uses, c + 1, c);
+            if (prev == c) { locked = true; break; }
+            c = prev;
+        }
+        if (!locked) return false;
+        uint8_t* owner_px = *reinterpret_cast<uint8_t* const*>(m + 0x68);
+        BoostSharedPtr sp_owner{ owner_px, ctrl };
+        if (!owner_px || reinterpret_cast<uintptr_t>(owner_px) < 0x10000ULL) {
+            fn_dtor(&sp_owner);
+            return false;
+        }
+        BoostSharedPtr sp_view{ nullptr, nullptr };
+        fn_to_view(&sp_view, &sp_owner); // consumes sp_owner
+        if (!sp_view.ptr) {
+            if (sp_view.ctrl) fn_dtor(&sp_view);
+            return false;
+        }
+        fn_to_ren(&out_ren_sp, &sp_view); // consumes sp_view
+        return out_ren_sp.ptr != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_ren_sp = BoostSharedPtr{ nullptr, nullptr };
+        return false;
+    }
+}
+
 static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, int32_t clear_precache) {
     g_playback_scrub.on_play_mgr_start(mgr);
     const bool forced_cold = g_cold_bench_force_cold.exchange(false, std::memory_order_acq_rel);
@@ -4511,9 +4557,21 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
         if (g_cold_bench_reset_gp_vram.exchange(false, std::memory_order_acq_rel)) {
             g_gpu_playback.release_all(g_d3d11_presenter, false);
         }
+        BoostSharedPtr mgr_ren_sp{ nullptr, nullptr };
+        void* fallback_ren = g_last_precache_renderer.load(std::memory_order_acquire);
+        if (g_live_enabled.load(std::memory_order_relaxed) &&
+            resolve_renderer_from_play_mgr_seh(mgr, mgr_ren_sp) && mgr_ren_sp.ptr) {
+            fallback_ren = mgr_ren_sp.ptr;
+        }
         auto gp_play_guard = g_live_enabled.load(std::memory_order_relaxed)
-            ? g_gpu_playback.on_play_start(play_settings, g_d3d11_presenter, g_last_precache_renderer.load(std::memory_order_acquire))
+            ? g_gpu_playback.on_play_start(play_settings, g_d3d11_presenter, fallback_ren)
             : GpuPlaybackController::PlayStartGuard{};
+        if (mgr_ren_sp.ptr || mgr_ren_sp.ctrl) {
+            using SpDtorFn = void(__fastcall*)(BoostSharedPtr*);
+            if (auto fn_dtor = g_sym_table.helper_fn<SpDtorFn>("SharedPtr::Dtor")) {
+                fn_dtor(&mgr_ren_sp);
+            }
+        }
         ScopedPreRenderPoolWarm pool_warm(g_live_enabled.load(std::memory_order_relaxed));
         ret = g_orig_play_start_cmd(mgr, play_settings, clear_precache);
     }
@@ -5398,6 +5456,9 @@ static bool try_zero_copy_precache_hit_seh(void* renderer, int32_t frame_int) no
 }
 
 static void __fastcall detour_clear_precache(void* renderer) {
+    if (renderer) {
+        g_last_precache_renderer.store(renderer, std::memory_order_release);
+    }
     g_play_start_stats.total_clear_calls.fetch_add(1, std::memory_order_relaxed);
     void* frames[3]{};
     const USHORT n = RtlCaptureStackBackTrace(1, 3, frames, nullptr);
@@ -5768,6 +5829,13 @@ static void __fastcall detour_screen_blit(
         is_primary_frame_hwnd &&
         (blit_hwnd != nullptr &&
          blit_hwnd == reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)));
+    // Always track the primary canvas window's backing offscreen regardless of exp_viewport_d3d11_flip
+    // (even on small first blits after hot-reload) so Engine 82 & Smart Fill recognize the main view when E72 is OFF.
+    if (offscreen && is_primary_frame_hwnd &&
+        (is_large_canvas_blit || is_tracked_canvas_hwnd ||
+         g_last_window_backing_off.load(std::memory_order_relaxed) == nullptr)) {
+        g_last_window_backing_off.store(offscreen, std::memory_order_release);
+    }
     LARGE_INTEGER blit_t0{};
     if (is_large_canvas_blit || is_tracked_canvas_hwnd) {
         QueryPerformanceCounter(&blit_t0);
@@ -10338,7 +10406,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
     if (is_ui && self && canvas_dc && dirty_cli_rect && !tl_gpu_vp.active) {
         const uint64_t now_gp_ms = GetTickCount64();
         const bool pb_active =
-            (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) &&
+            (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 || tl_play_start.active) &&
             !g_playback_scrub.is_dragging() &&
             !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) &&
             !timeline_3d_state().is_brush_down_active();
@@ -15934,6 +16002,13 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_p_auto_tool       = reinterpret_cast<AutoToolSwitcher*>(ctx->shared_auto_tool);
     g_ui_panel_msg_hwnd.store(ctx->ui_msg_hwnd, std::memory_order_release);
     g_ui_tid.store(ctx->ui_tid, std::memory_order_relaxed);
+    if (ctx->ui_tid != 0u) {
+        g_canvas_blit_tid.store(ctx->ui_tid, std::memory_order_relaxed);
+    }
+    if (const uintptr_t mh = static_cast<uintptr_t>(g_stats.main_hwnd_seen.load(std::memory_order_relaxed));
+        mh != 0u && IsWindow(reinterpret_cast<HWND>(mh))) {
+        g_canvas_last_blit_hwnd.store(mh, std::memory_order_relaxed);
+    }
 
     HMODULE hMain = GetModuleHandleW(nullptr);
     uint8_t* base = ctx->exe_base;
