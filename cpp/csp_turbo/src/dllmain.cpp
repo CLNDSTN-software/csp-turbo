@@ -8010,31 +8010,35 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
             g_comp_cache.set_active_layer_ancestors(cur_layer_px);
         }
     }
+    void* act_px = nullptr;
+    if (sp_action) {
+        __try {
+            act_px = *reinterpret_cast<void* const*>(sp_action);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            act_px = nullptr;
+        }
+    }
     const bool in_c   = (t_in_raster_commit_depth > 0);
     const bool rtool  = timeline_3d_state().is_recent_raster_tool_edit(raster_win_ms);
     const bool rbrush = timeline_3d_state().is_active_brush_stroke(raster_win_ms);
     const bool is_pure_layer = is_do_commit && g_comp_cache.is_active_layer_pure_tile_backed_seh();
-    const bool pure_raster_edit = is_do_commit && (in_c || rtool || rbrush) && is_pure_layer;
+    const bool is_lt_cmd = is_do_commit && CompositeTileCache::is_light_table_undo_action_seh(act_px);
+    const bool pure_raster_edit = CompositeTileCache::classify_single_undo_pure_raster(
+        is_do_commit, in_c, rtool, is_pure_layer, is_lt_cmd);
     static std::atomic<int> s_undo_cls_logs{0};
     if (s_undo_cls_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
         FILE* df = nullptr;
         if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-            std::fprintf(df, "[UNDO-CLASS] single op=%d merged=%d in_c=%d rtool=%d rbrush=%d pure_l=%d -> %s act=%p delay=%d\n",
-                op_type, merged, in_c ? 1 : 0, rtool ? 1 : 0, rbrush ? 1 : 0, is_pure_layer ? 1 : 0,
+            std::fprintf(df, "[UNDO-CLASS] single op=%d merged=%d in_c=%d rtool=%d rbrush=%d pure_l=%d lt=%d -> %s act=%p delay=%d\n",
+                op_type, merged, in_c ? 1 : 0, rtool ? 1 : 0, rbrush ? 1 : 0, is_pure_layer ? 1 : 0, is_lt_cmd ? 1 : 0,
                 pure_raster_edit ? "RASTER" : "FULL", g_comp_cache.active_layer_ptr(), delay_ms);
             std::fclose(df);
         }
     }
     if (op_type == 0) {
         g_pure_raster_undo_set.clear();
-    } else if (pure_raster_edit && sp_action) {
-        void* act_px = nullptr;
-        __try {
-            act_px = *reinterpret_cast<void* const*>(sp_action);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            act_px = nullptr;
-        }
-        if (act_px) g_pure_raster_undo_set.record(act_px);
+    } else if (pure_raster_edit && act_px) {
+        g_pure_raster_undo_set.record(act_px);
     }
     if (pure_raster_edit) {
         timeline_3d_state().bump_raster_edit_epoch();
