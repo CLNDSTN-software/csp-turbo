@@ -18912,6 +18912,77 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             eng_pf.release_all();
         }
 
+        // 4d. Multi-Threaded compile_frame_parallel + bbox culling + parallel dispatch_resamples bit-exact invariance
+        {
+            gp::FrameScene sc{};
+            sc.canvas_w = 1024; sc.canvas_h = 1024; sc.doc_id = 301ULL;
+            gp::LayerState paper{};
+            paper.kind = gp::NodeKind::Paper; paper.opacity = 256u; paper.paper_bgr = 0x00182230u; paper.layer_id = 1ULL;
+            sc.layers.push_back(paper);
+
+            // Mix 24 rotated affine layers + nested isolated & passthrough folders across 4x4 tiles (16 tiles)
+            gp::LayerState fld_iso{};
+            fld_iso.kind = gp::NodeKind::FolderIsolated; fld_iso.blend = 8u; fld_iso.opacity = 225u; fld_iso.layer_id = 2ULL;
+            sc.layers.push_back(fld_iso);
+            gp::LayerState fld_pass{};
+            fld_pass.kind = gp::NodeKind::FolderPassthrough; fld_pass.blend = 30u; fld_pass.opacity = 210u; fld_pass.layer_id = 3ULL;
+            sc.layers.push_back(fld_pass);
+            for (int k = 0; k < 24; ++k) {
+                const double ang = (k * 17.0) * 3.141592653589793 / 180.0;
+                const double ca = std::cos(ang) * 0.92, sa = std::sin(ang) * 0.92;
+                const double tx = 64.0 + (k % 4) * 210.0;
+                const double ty = 64.0 + (k / 4) * 140.0;
+                sc.affines.push_back(LayerAffine2x3{ ca, -sa, tx, sa, ca, ty });
+                gp::LayerState rl{};
+                rl.kind = gp::NodeKind::Raster;
+                rl.blend = static_cast<uint8_t>((k % 3 == 0) ? 0u : ((k % 3 == 1) ? 8u : 12u));
+                rl.opacity = static_cast<uint16_t>(160 + (k % 5) * 20);
+                rl.color = (k % 2 == 0) ? sid_base : sid_top;
+                rl.flags = gp::kNodeHasAffine;
+                rl.affine_idx = static_cast<uint32_t>(k);
+                rl.layer_id = 100ULL + static_cast<uint64_t>(k);
+                sc.layers.push_back(rl);
+            }
+            const uint32_t end_idx = static_cast<uint32_t>(sc.layers.size());
+            sc.layers[1].subtree_end = end_idx;
+            sc.layers[2].subtree_end = end_idx;
+
+            gp::ViewWindow win{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
+            gp::CompileOptions opt{ true, true, true, false };
+
+            // 1-thread baseline engine
+            gp::GpuPlaybackEngine eng_1t;
+            chk(eng_1t.init(dev, ctx, 44ULL, 64ULL << 20), "eng_1t init");
+            auto r1 = eng_1t.render(sc, surf_tbl, win, msrc, 500u, opt, false,
+                                    [](size_t n, auto&& fn){ for (size_t i = 0u; i < n; ++i) fn(i); });
+            std::vector<uint32_t> px_1t; int32_t w1 = 0, h1 = 0;
+            chk(r1.ok && eng_1t.readback_frame_bgra(px_1t, w1, h1) && w1 == 1024 && h1 == 1024, "MT invariance 1T render");
+
+            // Multi-threaded (real FastCanvasPool OS threads) engine
+            FastCanvasPool mt_pool;
+            mt_pool.init(8u);
+            gp::GpuPlaybackEngine eng_mt;
+            chk(eng_mt.init(dev, ctx, 45ULL, 64ULL << 20), "eng_mt init");
+            auto r_mt = eng_mt.render(sc, surf_tbl, win, msrc, 500u, opt, false,
+                                      [&](size_t n, auto&& fn){
+                                          struct Box { decltype(&fn) p; } box{ &fn };
+                                          mt_pool.dispatch(static_cast<int32_t>(n),
+                                              [](void* bp, int32_t i){ (*reinterpret_cast<Box*>(bp)->p)(static_cast<size_t>(i)); },
+                                              &box, 8u);
+                                      });
+            std::vector<uint32_t> px_mt; int32_t wm = 0, hm = 0;
+            chk(r_mt.ok && eng_mt.readback_frame_bgra(px_mt, wm, hm) && wm == 1024 && hm == 1024, "MT invariance 8T render");
+            const bool bit_exact = (px_1t.size() == px_mt.size() && px_1t == px_mt);
+            chk(bit_exact && r1.stats.resample_jobs == r_mt.stats.resample_jobs && r1.stats.total_ops == r_mt.stats.total_ops,
+                "E82 MT compile_frame_parallel + parallel dispatch_resamples == 1T bit-exact (0 diff)");
+            if (bit_exact) {
+                std::printf("  [PASS] E82 MT Planner + Resample Prep (8T == 1T 0 diff across 1024x1024 16 tiles, ops=%u, resamp=%u)\n",
+                            r_mt.stats.total_ops, r_mt.stats.resample_jobs);
+            }
+            eng_1t.release_all();
+            eng_mt.release_all();
+        }
+
         // 5. 2D Affine Keyframe GPU Resample + Epoch Invalidation + Strict 64 MB VRAM LRU Budget
         {
             gp::FrameScene sc{};
