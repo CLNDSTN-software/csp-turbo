@@ -174,14 +174,28 @@ inline MemPressureBudgets compute_memory_budgets(
             fair_comp = (shed_target < kModestCompCap) ? shed_target : kModestCompCap;
             if (fair_comp < kMinCompBytes) fair_comp = 0ULL;
         } else if (csp_slab_bytes >= kRichCspSlabMin) {
-            // Plenty of live CSP slabs (e.g. 1.3-2.5 GB) and still <= mem_limit: give CompositeTileCache
-            // 1/3 of poolable RAM (up to 1.25 GB -> ~350-450+ unique LZ4 frames) while leaving 2/3 for SlabMgr!
+            // Plenty of live CSP slabs (e.g. 1.3-7.5 GB) and still <= mem_limit: give CompositeTileCache
+            // up to 1/3 of poolable RAM (capped at 1.25 GB), STRICTLY bounded so CompositeTileCache
+            // leaves a 128 MB anti-swap cushion below mem_limit (never driving PrivateUsage across
+            // CSP's MemCheck ceiling and flapping pause=0/1 during saves or playback — Issue #92).
+            constexpr uint64_t kNearLimitCushion = 128ULL * 1024ULL * 1024ULL;
+            const uint64_t total_comp_room = cur_comp_bytes + out.headroom_bytes;
+            const uint64_t safe_ceiling = (total_comp_room > kNearLimitCushion)
+                ? (total_comp_room - kNearLimitCushion) : 0ULL;
             fair_comp = poolable / 3ULL;
             if (fair_comp < kTightCompFloor) fair_comp = kTightCompFloor;
             if (fair_comp > kRichCompCap)    fair_comp = kRichCompCap;
+            if (fair_comp > safe_ceiling)    fair_comp = safe_ceiling;
+            if (fair_comp < kMinCompBytes)   fair_comp = 0ULL;
         } else {
+            constexpr uint64_t kNearLimitCushion = 128ULL * 1024ULL * 1024ULL;
+            const uint64_t total_comp_room = cur_comp_bytes + out.headroom_bytes;
+            const uint64_t safe_ceiling = (total_comp_room > kNearLimitCushion)
+                ? (total_comp_room - kNearLimitCushion) : 0ULL;
             fair_comp = poolable / 6ULL;
             if (fair_comp > kModestCompCap)  fair_comp = kModestCompCap;
+            if (fair_comp > safe_ceiling)    fair_comp = safe_ceiling;
+            if (fair_comp < kMinCompBytes)   fair_comp = 0ULL;
         }
         if (fair_comp > cfg_comp_bytes) fair_comp = cfg_comp_bytes;
         if (fair_comp >= kMinCompBytes) {

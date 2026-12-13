@@ -532,11 +532,13 @@ static constexpr uint8_t  kPrologueReadChunkSlot[19] = {
     0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
     0x48, 0x81, 0xEC, 0xE0, 0x03, 0x00, 0x00  // push rbx..r15; sub rsp, 3E0h
 };
-static constexpr uint64_t kRvaExecChunkSqlRw = 0x426AB70ULL;
-static constexpr uint8_t  kPrologueExecChunkSqlRw[15] = {
+// Verified 5.2.1.0 PWDBSQLiteChunk::ExecChunkSqlRw(sqlite3*, PWString*) @ 0x14426A110 (19 callers, clean 18B prologue).
+static constexpr uint64_t kRvaExecChunkSqlRw = 0x426A110ULL;
+static constexpr uint8_t  kPrologueExecChunkSqlRw[18] = {
     0x48, 0x89, 0x5C, 0x24, 0x18,             // mov [rsp+18h], rbx
     0x48, 0x89, 0x74, 0x24, 0x20,             // mov [rsp+20h], rsi
-    0x57, 0x48, 0x83, 0xEC, 0x70              // push rdi; sub rsp, 70h
+    0x57,                                     // push rdi
+    0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00  // sub rsp, 80h
 };
 static constexpr uint64_t kRvaSqliteCloseImpl = 0x3542E20ULL;
 static constexpr uint8_t  kPrologueSqliteCloseImpl[14] = {
@@ -8057,8 +8059,26 @@ static void __fastcall detour_layer_mgr_set_cur(
 // FEATURE 4 DETOURS: Crash-Proof Running File History
 // ============================================================================
 static int32_t __fastcall detour_db_chunk_open(void* self, const void* pw_path, int32_t mode) {
+    bool is_user_write_save = false;
     if (g_live_enabled.load(std::memory_order_relaxed)) {
-        g_file_history.on_db_chunk_open_pre(self, pw_path, mode, g_cfg_ext.exp_fast_clip_save);
+        is_user_write_save = g_file_history.on_db_chunk_open_pre(self, pw_path, mode, g_cfg_ext.exp_fast_clip_save);
+        // Issue #92: on real .clip write-saves (mode == 0) when CSP is near its MemCheck limit,
+        // proactively shed Turbo's slab pool and composite cache headroom so CSP reads/writes tiles
+        // without thrashing SWP_0 during Ctrl+S!
+        if (is_user_write_save && g_mem_pressure.under_pressure()) {
+            if (g_slab_pool.cached_bytes() > 0ULL && g_mem_pressure.try_begin_drain()) {
+                g_slab_pool.drain();
+                g_mem_pressure.note_slab_drain();
+                g_stats.slab_pool_bytes.store(g_slab_pool.cached_bytes(), std::memory_order_relaxed);
+                g_mem_pressure.end_drain();
+            }
+            constexpr uint64_t kSaveTrimTarget = 64ULL * 1024ULL * 1024ULL;
+            if (g_comp_cache.bytes_used() > kSaveTrimTarget) {
+                if (g_comp_cache.trim_to_bytes(kSaveTrimTarget) > 0ULL) {
+                    g_mem_pressure.note_comp_trim();
+                }
+            }
+        }
     }
     ++g_in_db_chunk_open;
     const int32_t rc = g_orig_db_chunk_open(self, pw_path, mode);
@@ -12253,6 +12273,19 @@ static void write_wave_b_stats_file() noexcept {
             char hist_diag[512]{};
             g_file_history.format_diag_line(hist_diag, sizeof(hist_diag));
             std::fprintf(f, "running_file_history_diag: %s\n", hist_diag);
+            std::fprintf(f, "clip_save_turbo: saves=%llu last_ms=%llu tot_ms=%llu guard(skip=%llu link=%llu copy=%llu) deflate(uni=%llu/%llu dir=%llu fb=%llu in_mb=%.1f out_mb=%.1f)\n",
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_save_open_count.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_save_last_ms.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_save_total_ms.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_guard_skipped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_guard_hardlinked.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_fast_guard_copies.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_uniform_hits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_uniform_misses.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_direct_deflates.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ClipSaveTurboEngine::s_fallbacks.load(std::memory_order_relaxed)),
+                static_cast<double>(ClipSaveTurboEngine::s_bytes_in.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                static_cast<double>(ClipSaveTurboEngine::s_bytes_out.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
