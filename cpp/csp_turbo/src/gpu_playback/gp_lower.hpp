@@ -34,6 +34,7 @@ enum IneligibleBit : uint32_t {
     kIneligNoRoot          = 1u << 11,
     kIneligSehFault        = 1u << 12,
     kIneligPolicyOff       = 1u << 13, // a Native feature was switched off via gpu_playback_feature_mask
+    kIneligBudgetTooSmall  = 1u << 14, // VRAM budget < FrameWindow + LUT + minimum arenas (I-VRAM-ORDER)
 };
 
 // Lowering ladder, cheapest first. A feature's effective rung is the max of its default rung and
@@ -227,6 +228,19 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 1B capability: fixed-capacity FrameWindow (LargeCanvas), unified ViewMap (HiDpiView) and the
+    // blank-white view (BlankWhiteView) run natively; each keeps its kill-switch bit.
+    static constexpr FeaturePolicy pr1b_default(uint32_t mask = 0xFFFFFFFFu) noexcept {
+        FeaturePolicy p = pr1a_default(mask);
+        p.cap[static_cast<uint32_t>(FeatureId::LargeCanvas)]    = Rung::Native;
+        p.cap[static_cast<uint32_t>(FeatureId::HiDpiView)]      = Rung::Native;
+        p.cap[static_cast<uint32_t>(FeatureId::BlankWhiteView)] = Rung::Native;
+        return p;
+    }
+
+    // The policy the shipping renderer uses.
+    static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu) noexcept { return pr1b_default(mask); }
+
     constexpr bool enabled(FeatureId f) const noexcept {
         return f != FeatureId::None && static_cast<uint32_t>(f) < kFeatureCount &&
                ((feature_mask >> static_cast<uint32_t>(f)) & 1u) != 0u;
@@ -360,11 +374,47 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
     return plan_reject(FeatureId::None, kIneligSehFault, pol); // unreachable: stage out of range
 }
 
-// Canvas-level gate (LargeCanvas feature). Legacy limit: 8192 x 8192.
+// Canvas-level gate (LargeCanvas feature). Legacy limit: 8192 x 8192 (full-canvas frame texture).
+// PR 1B lifts it through the fixed-capacity FrameWindow; 65535 px stays a hard limit (int16 tile coords).
 constexpr LayerPlan plan_canvas(int32_t canvas_w, int32_t canvas_h, const FeaturePolicy& pol) noexcept {
     LayerPlan out{};
+    if (canvas_w > 65535 || canvas_h > 65535) {
+        return detail::plan_reject(FeatureId::LargeCanvas, kIneligTooLarge, pol);
+    }
     if ((canvas_w > 8192 || canvas_h > 8192) && pol.effective(FeatureId::LargeCanvas) == Rung::Stock) {
         return detail::plan_reject(FeatureId::LargeCanvas, kIneligTooLarge, pol);
+    }
+    if (canvas_w > 8192 || canvas_h > 8192) {
+        out.feature = FeatureId::LargeCanvas;
+        out.rung    = pol.effective(FeatureId::LargeCanvas);
+    }
+    return out;
+}
+
+// View-level gate (HiDpiView / BlankWhiteView / ColorProofView). `color_proof` = renderer +0x132C or
+// +0x138 set; `blank_white` = renderer +0x1330 set. Color proofing stays Stock until PR 2B.
+constexpr LayerPlan plan_view(double dpi_scale, bool blank_white, bool color_proof, const FeaturePolicy& pol) noexcept {
+    LayerPlan out{};
+    if (color_proof && pol.effective(FeatureId::ColorProofView) == Rung::Stock) {
+        return detail::plan_reject(FeatureId::ColorProofView, kIneligColorProof, pol);
+    }
+    if (blank_white) {
+        if (pol.effective(FeatureId::BlankWhiteView) == Rung::Stock) {
+            return detail::plan_reject(FeatureId::BlankWhiteView, kIneligColorProof, pol);
+        }
+        out.feature = FeatureId::BlankWhiteView;
+        out.rung    = pol.effective(FeatureId::BlankWhiteView);
+    }
+    const double d = dpi_scale - 1.0;
+    const bool hidpi = !(dpi_scale == dpi_scale) || d > 1e-4 || d < -1e-4; // NaN counts as not-1.0
+    if (hidpi) {
+        if (pol.effective(FeatureId::HiDpiView) == Rung::Stock || !(dpi_scale >= 0.5 && dpi_scale <= 4.5)) {
+            return detail::plan_reject(FeatureId::HiDpiView, kIneligDpiNotOne, pol);
+        }
+        if (out.feature == FeatureId::None) {
+            out.feature = FeatureId::HiDpiView;
+            out.rung    = pol.effective(FeatureId::HiDpiView);
+        }
     }
     return out;
 }

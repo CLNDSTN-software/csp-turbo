@@ -2,6 +2,7 @@
 
 #include "gp_core.hpp"
 #include "gp_shaders_dxbc.hpp"
+#include "gp_vram.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -218,20 +219,42 @@ public:
         bool              committed  = false;
     };
 
-    void bind_device(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint64_t vram_budget_bytes) noexcept {
+    // Arena step of the fixed reservation order (I-VRAM-ORDER): the pool only ever sizes itself from the
+    // headroom left after the FrameWindow and LUT reservations.
+    void bind_device(ID3D11Device* dev, ID3D11DeviceContext* ctx, VramLedger* ledger, uint64_t arena_headroom) noexcept {
         dev_ = dev;
         ctx_ = ctx;
-        budget_bytes_ = std::clamp<uint64_t>(vram_budget_bytes, 64ULL << 20, 8192ULL << 20);
-        // Reserve ~25% of budget for memo arena (capped 32..512 MB = up to 2048 slots) and ~5% for masks
-        const uint64_t memo_cap = std::clamp<uint64_t>(budget_bytes_ / 4ULL, 32ULL << 20, 512ULL << 20);
-        memo_max_slices_ = static_cast<uint32_t>(std::max<uint64_t>(2ULL, memo_cap / kColorSliceBytes));
-        const uint64_t mask_cap = std::clamp<uint64_t>(budget_bytes_ / 16ULL, 8ULL << 20, 64ULL << 20);
-        mask_max_slices_ = static_cast<uint32_t>(std::max<uint64_t>(2ULL, mask_cap / kMaskSliceBytes));
-        // Remaining budget goes to source color arenas (4 arenas: 4, 16, 32, rest slices)
-        const uint64_t src_cap = (budget_bytes_ > memo_cap + mask_cap + (32ULL << 20))
-            ? (budget_bytes_ - memo_cap - mask_cap) : (64ULL << 20);
-        src_max_slices_total_ = static_cast<uint32_t>(std::max<uint64_t>(4ULL, src_cap / kColorSliceBytes));
+        led_ = ledger ? ledger : &null_ledger_;
+        set_arena_headroom(arena_headroom);
     }
+
+    // Recompute arena growth caps from a new headroom. Never shrinks an arena that is already allocated
+    // (no mid-session shrinking); a lower cap only stops future growth.
+    void set_arena_headroom(uint64_t arena_headroom) noexcept {
+        arena_headroom_ = arena_headroom;
+        // ~25% of headroom for the memo arena (32..512 MB = up to 2048 slots) and ~6% for masks
+        const uint64_t memo_cap = std::clamp<uint64_t>(arena_headroom / 4ULL, 32ULL << 20, 512ULL << 20);
+        const uint64_t mask_cap = std::clamp<uint64_t>(arena_headroom / 16ULL, 8ULL << 20, 64ULL << 20);
+        // Remaining headroom goes to the source color arenas (4 arenas: 4, 16, 32, rest slices)
+        const uint64_t src_cap  = std::max<uint64_t>(32ULL << 20,
+            (arena_headroom > memo_cap + mask_cap) ? (arena_headroom - memo_cap - mask_cap) : 0ULL);
+        uint32_t memo_s = static_cast<uint32_t>(std::max<uint64_t>(2ULL, memo_cap / kColorSliceBytes));
+        uint32_t mask_s = static_cast<uint32_t>(std::max<uint64_t>(2ULL, mask_cap / kMaskSliceBytes));
+        uint32_t src_s  = static_cast<uint32_t>(std::max<uint64_t>(2ULL, src_cap / kColorSliceBytes));
+        if (memo_tex_) memo_s = std::max<uint32_t>(memo_s, memo_max_slices_);
+        if (mask_tex_) mask_s = std::max<uint32_t>(mask_s, mask_max_slices_);
+        uint32_t src_alloc = 0u;
+        for (uint32_t a = 0u; a < kMaxSrcArenas; ++a) src_alloc += src_arena_slices_[a];
+        src_s = std::max<uint32_t>(src_s, src_alloc);
+        memo_max_slices_      = memo_s;
+        mask_max_slices_      = mask_s;
+        src_max_slices_total_ = src_s;
+    }
+
+    uint64_t arena_headroom() const noexcept { return arena_headroom_; }
+    uint32_t src_slice_cap()  const noexcept { return src_max_slices_total_; }
+    uint32_t memo_slice_cap() const noexcept { return memo_max_slices_; }
+    uint32_t mask_slice_cap() const noexcept { return mask_max_slices_; }
 
     void begin_frame(const SurfaceTable* surfaces, const TileDataSource* src, uint64_t frame_no) noexcept {
         cur_surfaces_ = surfaces;
@@ -247,29 +270,41 @@ public:
         }
     }
 
-    void set_frame_grid(int32_t tiles_x, int32_t tiles_y, Lod lod) {
-        if (frame_tx_ != tiles_x || frame_ty_ != tiles_y || frame_lod_ != lod) {
-            frame_tx_  = tiles_x;
-            frame_ty_  = tiles_y;
-            frame_lod_ = lod;
-            frame_keys_.assign(static_cast<size_t>(std::max<int32_t>(0, tiles_x * tiles_y)), ContentKey{});
+    // Frame keys are window-relative (I-WINDOW): one key per FrameWindow tile slot. A new grid (LOD,
+    // canvas size or allocation) re-creates them; an origin shift invalidates them all, since every
+    // slot now maps to a different canvas tile.
+    void set_frame_window(const FrameWindow& fw) {
+        const bool new_grid = fw.lod != frame_win_.lod || fw.canvas_w_lod != frame_win_.canvas_w_lod ||
+                              fw.canvas_h_lod != frame_win_.canvas_h_lod ||
+                              fw.tiles_x != frame_win_.tiles_x || fw.tiles_y != frame_win_.tiles_y;
+        if (new_grid) {
+            frame_keys_.assign(static_cast<size_t>(std::max<int32_t>(0, fw.tiles_x * fw.tiles_y)), ContentKey{});
+        } else if (fw.t0 != frame_win_.t0) {
+            invalidate_frame_keys();
         }
+        frame_win_ = fw;
     }
+
+    const FrameWindow& frame_window() const noexcept { return frame_win_; }
 
     void invalidate_frame_keys() noexcept {
         std::fill(frame_keys_.begin(), frame_keys_.end(), ContentKey{});
     }
 
     void record_frame_tile_key(TileXY tile, ContentKey key) noexcept {
-        if (tile.x >= 0 && tile.y >= 0 && tile.x < frame_tx_ && tile.y < frame_ty_) {
-            frame_keys_[static_cast<size_t>(tile.y) * static_cast<size_t>(frame_tx_) + static_cast<size_t>(tile.x)] = key;
+        const int32_t rx = static_cast<int32_t>(tile.x) - frame_win_.t0.x;
+        const int32_t ry = static_cast<int32_t>(tile.y) - frame_win_.t0.y;
+        if (rx >= 0 && ry >= 0 && rx < frame_win_.tiles_x && ry < frame_win_.tiles_y) {
+            frame_keys_[static_cast<size_t>(ry) * static_cast<size_t>(frame_win_.tiles_x) + static_cast<size_t>(rx)] = key;
         }
     }
 
     bool frame_tile_matches(TileXY tile, Lod lod, ContentKey root_key) const noexcept override {
-        if (lod != frame_lod_ || root_key.empty()) return false;
-        if (tile.x < 0 || tile.y < 0 || tile.x >= frame_tx_ || tile.y >= frame_ty_) return false;
-        return frame_keys_[static_cast<size_t>(tile.y) * static_cast<size_t>(frame_tx_) + static_cast<size_t>(tile.x)] == root_key;
+        if (lod != frame_win_.lod || root_key.empty()) return false;
+        const int32_t rx = static_cast<int32_t>(tile.x) - frame_win_.t0.x;
+        const int32_t ry = static_cast<int32_t>(tile.y) - frame_win_.t0.y;
+        if (rx < 0 || ry < 0 || rx >= frame_win_.tiles_x || ry >= frame_win_.tiles_y) return false;
+        return frame_keys_[static_cast<size_t>(ry) * static_cast<size_t>(frame_win_.tiles_x) + static_cast<size_t>(rx)] == root_key;
     }
 
     static uint64_t hash_identity(const TileIdentity& id) noexcept {
@@ -507,7 +542,7 @@ public:
         box.bottom = box.top + 256u;
         box.back   = 1u;
         const UINT subres = D3D11CalcSubresource(0u, slice, 1u);
-        ctx_->UpdateSubresource(src_tex_[arena], subres, &box, bgra_256x256, 256u * 4u, 0u);
+        ctx_->UpdateSubresource(src_tex_[arena].get(), subres, &box, bgra_256x256, 256u * 4u, 0u);
 
         if (!cs.occupied) {
             ++stats_.color_pages_resident;
@@ -563,7 +598,7 @@ public:
             box.bottom = box.top + 256u;
             box.back   = 1u;
             const UINT subres = D3D11CalcSubresource(0u, ms.ref.slice(), 1u);
-            ctx_->UpdateSubresource(mask_tex_, subres, &box, a8_256x256, 256u, 0u);
+            ctx_->UpdateSubresource(mask_tex_.get(), subres, &box, a8_256x256, 256u, 0u);
         }
         if (ms.occupied && ms.key != pk) mask_map_.erase(ms.key);
         if (!ms.occupied) ++stats_.mask_pages_resident;
@@ -612,13 +647,13 @@ public:
     void release_all() noexcept {
         for (uint32_t i = 0u; i < kMaxSrcArenas; ++i) {
             if (src_srv_[i]) { src_srv_[i]->Release(); src_srv_[i] = nullptr; }
-            if (src_tex_[i]) { src_tex_[i]->Release(); src_tex_[i] = nullptr; }
+            src_tex_[i].reset(); // bytes stay charged until the ledger's next fence retires
             src_arena_slices_[i] = 0u;
         }
         if (mask_srv_) { mask_srv_->Release(); mask_srv_ = nullptr; }
-        if (mask_tex_) { mask_tex_->Release(); mask_tex_ = nullptr; }
+        mask_tex_.reset();
         if (memo_uav_) { memo_uav_->Release(); memo_uav_ = nullptr; }
-        if (memo_tex_) { memo_tex_->Release(); memo_tex_ = nullptr; }
+        memo_tex_.reset();
         color_slots_.clear();
         color_map_.clear();
         uniform_map_.clear();
@@ -634,7 +669,7 @@ public:
         memo_free_next_  = 0u;
         memo_clock_      = 0u;
         frame_keys_.clear();
-        frame_tx_ = 0; frame_ty_ = 0;
+        frame_win_ = FrameWindow{};
         stats_ = PoolStats{};
     }
 
@@ -719,19 +754,18 @@ private:
         td.Usage          = D3D11_USAGE_DEFAULT;
         td.BindFlags      = D3D11_BIND_SHADER_RESOURCE;
 
-        ID3D11Texture2D* tex = nullptr;
-        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &tex)) || !tex) return false;
+        GpuTex tex;
+        if (!tex.create(dev_, td, nullptr, *led_, VramCat::Arena)) return false;
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = DXGI_FORMAT_R32_UINT;
         sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
         sd.Texture2DArray.MipLevels = 1u;
         sd.Texture2DArray.ArraySize = want_slices;
         ID3D11ShaderResourceView* srv = nullptr;
-        if (FAILED(dev_->CreateShaderResourceView(tex, &sd, &srv)) || !srv) {
-            tex->Release();
-            return false;
+        if (FAILED(dev_->CreateShaderResourceView(tex.get(), &sd, &srv)) || !srv) {
+            return false; // `tex` releases itself into the ledger's pending list
         }
-        src_tex_[next_arena]          = tex;
+        src_tex_[next_arena]          = std::move(tex);
         src_srv_[next_arena]          = srv;
         src_arena_slices_[next_arena] = want_slices;
         stats_.vram_bytes_allocated  += static_cast<uint64_t>(want_slices) * kColorSliceBytes;
@@ -784,14 +818,14 @@ private:
         td.SampleDesc.Count = 1u;
         td.Usage          = D3D11_USAGE_DEFAULT;
         td.BindFlags      = D3D11_BIND_SHADER_RESOURCE;
-        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &mask_tex_)) || !mask_tex_) return false;
+        if (!mask_tex_.create(dev_, td, nullptr, *led_, VramCat::Arena)) return false;
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = DXGI_FORMAT_R8_UINT;
         sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
         sd.Texture2DArray.MipLevels = 1u;
         sd.Texture2DArray.ArraySize = mask_max_slices_;
-        if (FAILED(dev_->CreateShaderResourceView(mask_tex_, &sd, &mask_srv_)) || !mask_srv_) {
-            mask_tex_->Release(); mask_tex_ = nullptr;
+        if (FAILED(dev_->CreateShaderResourceView(mask_tex_.get(), &sd, &mask_srv_)) || !mask_srv_) {
+            mask_tex_.reset();
             return false;
         }
         stats_.vram_bytes_allocated += static_cast<uint64_t>(mask_max_slices_) * kMaskSliceBytes;
@@ -821,13 +855,13 @@ private:
         td.SampleDesc.Count = 1u;
         td.Usage          = D3D11_USAGE_DEFAULT;
         td.BindFlags      = D3D11_BIND_UNORDERED_ACCESS;
-        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &memo_tex_)) || !memo_tex_) return false;
+        if (!memo_tex_.create(dev_, td, nullptr, *led_, VramCat::Arena)) return false;
         D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
         ud.Format = DXGI_FORMAT_R32_UINT;
         ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
         ud.Texture2DArray.ArraySize = memo_max_slices_;
-        if (FAILED(dev_->CreateUnorderedAccessView(memo_tex_, &ud, &memo_uav_)) || !memo_uav_) {
-            memo_tex_->Release(); memo_tex_ = nullptr;
+        if (FAILED(dev_->CreateUnorderedAccessView(memo_tex_.get(), &ud, &memo_uav_)) || !memo_uav_) {
+            memo_tex_.reset();
             return false;
         }
         stats_.vram_bytes_allocated += static_cast<uint64_t>(memo_max_slices_) * kColorSliceBytes;
@@ -847,7 +881,9 @@ private:
 
     ID3D11Device*        dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
-    uint64_t             budget_bytes_         = 1024ULL << 20;
+    VramLedger           null_ledger_{};
+    VramLedger*          led_ = &null_ledger_;
+    uint64_t             arena_headroom_       = 0ULL;
     uint32_t             src_max_slices_total_ = 48u;
     uint32_t             memo_max_slices_      = 12u;
     uint32_t             mask_max_slices_      = 4u;
@@ -856,7 +892,7 @@ private:
     const TileDataSource* cur_src_      = nullptr;
     uint64_t              cur_frame_    = 1ULL;
 
-    ID3D11Texture2D*          src_tex_[kMaxSrcArenas]{};
+    GpuTex                    src_tex_[kMaxSrcArenas]{};
     ID3D11ShaderResourceView* src_srv_[kMaxSrcArenas]{};
     uint32_t                  src_arena_slices_[kMaxSrcArenas]{};
     mutable std::vector<ColorSlot>                 color_slots_;
@@ -865,14 +901,14 @@ private:
     uint32_t                  color_free_next_ = 0u;
     uint32_t                  color_clock_     = 0u;
 
-    ID3D11Texture2D*          mask_tex_ = nullptr;
+    GpuTex                    mask_tex_{};
     ID3D11ShaderResourceView* mask_srv_ = nullptr;
     mutable std::vector<MaskSlot>                  mask_slots_;
     std::unordered_map<PageKey, uint32_t, PageKeyHash> mask_map_;
     uint32_t                  mask_free_next_ = 0u;
     uint32_t                  mask_clock_     = 0u;
 
-    ID3D11Texture2D*           memo_tex_ = nullptr;
+    GpuTex                     memo_tex_{};
     ID3D11UnorderedAccessView* memo_uav_ = nullptr;
     mutable std::vector<MemoSlot>                        memo_slots_;
     std::unordered_map<ContentKey, uint32_t, ContentKeyHash> memo_map_;
@@ -881,9 +917,7 @@ private:
     uint32_t                   memo_free_next_ = 0u;
     uint32_t                   memo_clock_     = 0u;
 
-    int32_t                 frame_tx_  = 0;
-    int32_t                 frame_ty_  = 0;
-    Lod                     frame_lod_{ 0u };
+    FrameWindow             frame_win_{};
     std::vector<ContentKey> frame_keys_;
 
     PoolStats               stats_{};
@@ -912,22 +946,51 @@ struct FrameRenderStats {
 struct FrameResult {
     bool                      ok         = false;
     ID3D11ShaderResourceView* canvas_srv = nullptr;
-    int32_t                   w          = 0;
+    int32_t                   w          = 0; // FrameWindow allocation width (texture), not the canvas
     int32_t                   h          = 0;
+    int32_t                   org_x      = 0; // composite-LOD pixel of texel (0, 0) (= FrameWindow origin)
+    int32_t                   org_y      = 0;
+    FrameWindow               window{};
     Lod                       lod{ 0u };
     bool                      exact      = true;
     FrameRenderStats          stats{};
 };
 
+// Engine VRAM configuration (I-VRAM-ORDER). `caps` is the fixed FrameWindow reservation (derived from
+// the largest monitor in the live renderer); `external` = presenter bytes charged to the same budget.
+struct EngineVramConfig {
+    FrameWindowCaps caps{};
+    uint32_t        lut_mb   = kDefaultLutMb;
+    uint64_t        external = 0ULL;
+};
+
 class GpuPlaybackEngine {
 public:
-    bool init(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint64_t dev_gen, uint64_t vram_budget_bytes) noexcept {
+    bool init(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint64_t dev_gen, uint64_t vram_budget_bytes,
+              const EngineVramConfig& vcfg = EngineVramConfig{}) noexcept {
         if (!dev || !ctx) return false;
         if (ready_ && dev_ == dev && dev_gen_ == dev_gen) return true;
         release_all();
+        // Fixed reservation order (I-VRAM-ORDER): FrameWindow -> LutBank/ProofLut -> PagePool arenas.
+        FrameWindowCaps caps = vcfg.caps;
+        caps.cap_w = std::clamp<int32_t>(snap_up_i32(caps.cap_w, kWindowSnapPx), kWindowSnapPx, kMaxWindowDim);
+        caps.cap_h = std::clamp<int32_t>(snap_up_i32(caps.cap_h, kWindowSnapPx), kWindowSnapPx, kMaxWindowDim);
+        const VramPlan plan = plan_vram_reservations(
+            vram_budget_bytes, vcfg.external, frame_window_bytes(caps), static_cast<uint64_t>(vcfg.lut_mb) << 20);
+        last_plan_status_ = plan.status;
+        if (!plan.ok()) {
+            ++budget_refusals_;
+            return false; // BudgetTooSmall: caller stays on Stock; nothing was allocated
+        }
+        caps_    = caps;
+        vcfg_    = vcfg;
+        vcfg_.caps = caps;
         dev_     = dev;
         ctx_     = ctx;
         dev_gen_ = dev_gen;
+        ledger_.bind(dev_, ctx_);
+        ledger_.set_plan(plan);
+        ledger_.set_external(VramCat::Presenter, vcfg.external);
 
         if (FAILED(dev_->CreateComputeShader(dxbc::kTileVmCS, sizeof(dxbc::kTileVmCS), nullptr, &cs_tile_vm_)) || !cs_tile_vm_) {
             release_all();
@@ -942,14 +1005,49 @@ public:
         cbd.Usage          = D3D11_USAGE_DYNAMIC;
         cbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
         cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(dev_->CreateBuffer(&cbd, nullptr, &frame_cb_)) || !frame_cb_) {
+        if (!frame_cb_.create(dev_, cbd, nullptr, ledger_, VramCat::Buffer)) {
             release_all();
             return false;
         }
-        pool_.bind_device(dev_, ctx_, vram_budget_bytes);
+        pool_.bind_device(dev_, ctx_, &ledger_, plan.arena_headroom);
         ready_ = true;
         return true;
     }
+
+    // Session arm (Idle -> Armed): re-plan the budget against a freshly sampled non-E82 private usage
+    // and the presenter's live bytes. Never frees or shrinks arenas that already exist; returns false
+    // (BudgetTooSmall -> Stock) when the floor is not met.
+    bool rebudget(uint64_t vram_budget_bytes, uint64_t external_bytes) noexcept {
+        if (!ready_) return false;
+        const VramPlan plan = plan_vram_reservations(
+            vram_budget_bytes, external_bytes, frame_window_bytes(caps_), static_cast<uint64_t>(vcfg_.lut_mb) << 20);
+        last_plan_status_ = plan.status;
+        ledger_.set_external(VramCat::Presenter, external_bytes);
+        if (!plan.ok()) {
+            ++budget_refusals_;
+            return false;
+        }
+        vcfg_.external = external_bytes;
+        ledger_.set_plan(plan);
+        pool_.set_arena_headroom(plan.arena_headroom);
+        return true;
+    }
+
+    // Retire fence-pending frees (cheap; call once per frame on the D3D11 owner thread).
+    void poll_vram() noexcept {
+        ledger_.fence_pending();
+        ledger_.poll();
+    }
+
+    const VramLedger&     ledger()           const noexcept { return ledger_; }
+    VramPlanStatus        last_plan_status() const noexcept { return last_plan_status_; }
+    uint64_t              budget_refusals()  const noexcept { return budget_refusals_; }
+    const FrameWindowCaps& frame_caps()      const noexcept { return caps_; }
+    const FrameWindow&    frame_window()     const noexcept { return fw_; }
+    uint64_t              window_shifts()    const noexcept { return window_shifts_; }
+    uint64_t              window_reallocs()  const noexcept { return window_reallocs_; }
+    uint64_t              window_refusals()  const noexcept { return window_refusals_; }
+    ID3D11Texture2D*      debug_frame_tex()  const noexcept { return frame_tex_.get(); }
 
     bool     is_ready()   const noexcept { return ready_; }
     uint64_t device_gen() const noexcept { return dev_gen_; }
@@ -1017,12 +1115,9 @@ public:
     ) noexcept {
         out.reset_job();
         if (!ready_ || !dev_ || !ctx_ || win.empty() || scene.ineligible.any()) return false;
-        if (!ensure_frame_texture(win.canvas_w_lod, win.canvas_h_lod)) return false;
+        if (!ensure_frame_window(win)) return false;
 
         ++frame_no_;
-        const int32_t ftx = (win.canvas_w_lod + kTileSize - 1) / kTileSize;
-        const int32_t fty = (win.canvas_h_lod + kTileSize - 1) / kTileSize;
-        pool_.set_frame_grid(ftx, fty, win.lod);
         pool_.begin_frame(&surfaces, &src, frame_no_);
 
         const bool need_memo = opt.enable_memo || !scene.affines.empty();
@@ -1043,6 +1138,7 @@ public:
         const uint32_t n_strips = std::clamp<uint32_t>(hint_y_strips_, 1u, static_cast<uint32_t>(win_rows));
         out.full_win         = win;
         out.opt              = opt;
+        out.opt.frame_origin = fw_.t0;
         out.n_strips         = n_strips;
         out.covered_full_win = (n_strips == 1u);
         out.f_before         = frame_no_;
@@ -1161,7 +1257,8 @@ public:
         ParallelForFn&&       parallel_for_fn
     ) noexcept {
         FrameResult res{};
-        if (!ready_ || !dev_ || !ctx_ || !pre.prepared || !pre.cpu_done || pre.full_win.empty() || scene.ineligible.any()) {
+        if (!ready_ || !dev_ || !ctx_ || !pre.prepared || !pre.cpu_done || pre.full_win.empty() || scene.ineligible.any() ||
+            pre.opt.frame_origin != fw_.t0 || !fw_.covers(pre.full_win)) {
             cancel_preplan(pre);
             return res;
         }
@@ -1367,10 +1464,14 @@ public:
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
+        poll_vram();
         res.ok                   = true;
         res.canvas_srv           = frame_srv_;
         res.w                    = frame_w_;
         res.h                    = frame_h_;
+        res.org_x                = fw_.org_px_x();
+        res.org_y                = fw_.org_px_y();
+        res.window               = fw_;
         res.lod                  = win.lod;
         res.exact                = all_exact;
         res.stats.plan_us        = to_us(plan_acc_qpc);
@@ -1396,7 +1497,7 @@ public:
         const ViewWindow&     win,
         TileDataSource&       src,
         uint32_t              upload_deadline_ms,
-        const CompileOptions& opt,
+        const CompileOptions& opt_in,
         bool                  generate_mips,
         ParallelForFn&&       parallel_for_fn
     ) noexcept {
@@ -1412,12 +1513,11 @@ public:
         };
 
         const int64_t t0 = now_qpc();
-        if (!ensure_frame_texture(win.canvas_w_lod, win.canvas_h_lod)) return res;
+        if (!ensure_frame_window(win)) return res;
+        CompileOptions opt = opt_in;
+        opt.frame_origin = fw_.t0; // I-KEY-COMPLETE: window origin in every root key
 
         ++frame_no_;
-        const int32_t ftx = (win.canvas_w_lod + kTileSize - 1) / kTileSize;
-        const int32_t fty = (win.canvas_h_lod + kTileSize - 1) / kTileSize;
-        pool_.set_frame_grid(ftx, fty, win.lod);
         pool_.begin_frame(&surfaces, &src, frame_no_);
 
         const bool need_memo = opt.enable_memo || !scene.affines.empty();
@@ -1573,10 +1673,14 @@ public:
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
+        poll_vram();
         res.ok                   = true;
         res.canvas_srv           = frame_srv_;
         res.w                    = frame_w_;
         res.h                    = frame_h_;
+        res.org_x                = fw_.org_px_x();
+        res.org_y                = fw_.org_px_y();
+        res.window               = fw_;
         res.lod                  = win.lod;
         res.exact                = all_exact;
         res.stats.plan_us        = to_us(plan_acc_qpc);
@@ -1597,33 +1701,40 @@ public:
 
     // Exact readback of the GPU-composited frame into packed BGRA32 (B|G<<8|R<<16|A<<24)
     // for headless parity unit tests AND live settle parity audit!
+    // Returns the FrameWindow region that lies on the canvas: texel (0, 0) is composite-LOD pixel
+    // (readback_origin_x(), readback_origin_y()). For a window at origin 0 covering the canvas this is
+    // exactly the canvas_w_lod x canvas_h_lod frame.
     bool readback_frame_bgra(std::vector<uint32_t>& out_bgra, int32_t& out_w, int32_t& out_h) noexcept {
-        if (!dev_ || !ctx_ || !frame_tex_ || frame_w_ <= 0 || frame_h_ <= 0) return false;
+        if (!dev_ || !ctx_ || !frame_tex_ || frame_w_ <= 0 || frame_h_ <= 0 || !fw_.valid()) return false;
+        const int32_t rw = std::min<int32_t>(frame_w_, fw_.limit_w());
+        const int32_t rh = std::min<int32_t>(frame_h_, fw_.limit_h());
+        if (rw <= 0 || rh <= 0) return false;
         D3D11_TEXTURE2D_DESC sd{};
-        sd.Width          = static_cast<UINT>(frame_w_);
-        sd.Height         = static_cast<UINT>(frame_h_);
+        sd.Width          = static_cast<UINT>(rw);
+        sd.Height         = static_cast<UINT>(rh);
         sd.MipLevels      = 1u;
         sd.ArraySize      = 1u;
         sd.Format         = DXGI_FORMAT_R8G8B8A8_UNORM;
         sd.SampleDesc.Count = 1u;
         sd.Usage          = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        ID3D11Texture2D* stage = nullptr;
-        if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &stage)) || !stage) return false;
+        GpuTex stage_tex;
+        if (!stage_tex.create(dev_, sd, nullptr, ledger_, VramCat::Staging)) return false;
+        ID3D11Texture2D* stage = stage_tex.get();
 
-        D3D11_BOX box{ 0u, 0u, 0u, static_cast<UINT>(frame_w_), static_cast<UINT>(frame_h_), 1u };
-        ctx_->CopySubresourceRegion(stage, 0u, 0u, 0u, 0u, frame_tex_, 0u, &box);
+        D3D11_BOX box{ 0u, 0u, 0u, static_cast<UINT>(rw), static_cast<UINT>(rh), 1u };
+        ctx_->CopySubresourceRegion(stage, 0u, 0u, 0u, 0u, frame_tex_.get(), 0u, &box);
 
         D3D11_MAPPED_SUBRESOURCE m{};
         bool ok = false;
         if (SUCCEEDED(ctx_->Map(stage, 0u, D3D11_MAP_READ, 0u, &m)) && m.pData) {
-            out_w = frame_w_;
-            out_h = frame_h_;
-            out_bgra.resize(static_cast<size_t>(frame_w_) * static_cast<size_t>(frame_h_));
-            for (int32_t y = 0; y < frame_h_; ++y) {
+            out_w = rw;
+            out_h = rh;
+            out_bgra.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+            for (int32_t y = 0; y < rh; ++y) {
                 const auto* srow = reinterpret_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
-                uint32_t*   drow = out_bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(frame_w_);
-                for (int32_t x = 0; x < frame_w_; ++x) {
+                uint32_t*   drow = out_bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(rw);
+                for (int32_t x = 0; x < rw; ++x) {
                     const uint32_t r = srow[x * 4 + 0];
                     const uint32_t g = srow[x * 4 + 1];
                     const uint32_t b = srow[x * 4 + 2];
@@ -1634,16 +1745,19 @@ public:
             ctx_->Unmap(stage, 0u);
             ok = true;
         }
-        stage->Release();
+        stage_tex.reset();
         return ok;
     }
+
+    int32_t readback_origin_x() const noexcept { return fw_.org_px_x(); }
+    int32_t readback_origin_y() const noexcept { return fw_.org_px_y(); }
 
     void release_all() noexcept {
         pool_.release_all();
         history_ = MemoHistory{};
         if (cs_tile_vm_)  { cs_tile_vm_->Release();  cs_tile_vm_  = nullptr; }
         if (cs_resample_) { cs_resample_->Release(); cs_resample_ = nullptr; }
-        if (frame_cb_)    { frame_cb_->Release();    frame_cb_    = nullptr; }
+        frame_cb_.reset();
         release_dyn_buf(hdr_buf_, hdr_srv_, hdr_cap_);
         release_dyn_buf(ops_buf_, ops_srv_, ops_cap_);
         release_dyn_buf(rjobs_buf_, rjobs_srv_, rjobs_cap_);
@@ -1668,6 +1782,9 @@ public:
             ctx_->ClearState();
             ctx_->Flush();
         }
+        // I-VRAM-ORDER / I-TEARDOWN: released allocations stay charged until their fence retires; the
+        // UI-thread wait is bounded to the 2 ms micro-budget, then the (flushed) remainder is retired.
+        ledger_.drain(2u);
         if (dev_) {
             IDXGIDevice3* dxgi3 = nullptr;
             if (SUCCEEDED(dev_->QueryInterface(__uuidof(IDXGIDevice3), reinterpret_cast<void**>(&dxgi3))) && dxgi3) {
@@ -1675,6 +1792,8 @@ public:
                 dxgi3->Release();
             }
         }
+        ledger_.forget_device();
+        ledger_.set_external(VramCat::Presenter, 0ULL);
         dev_     = nullptr;
         ctx_     = nullptr;
         dev_gen_ = 0ULL;
@@ -1682,14 +1801,14 @@ public:
     }
 
 private:
-    static void release_dyn_buf(ID3D11Buffer*& buf, ID3D11ShaderResourceView*& srv, uint32_t& cap) noexcept {
+    static void release_dyn_buf(GpuBuf& buf, ID3D11ShaderResourceView*& srv, uint32_t& cap) noexcept {
         if (srv) { srv->Release(); srv = nullptr; }
-        if (buf) { buf->Release(); buf = nullptr; }
+        buf.reset();
         cap = 0u;
     }
 
     bool ensure_dyn_sbuf(
-        ID3D11Buffer*& buf, ID3D11ShaderResourceView*& srv, uint32_t& cap,
+        GpuBuf& buf, ID3D11ShaderResourceView*& srv, uint32_t& cap,
         uint32_t elem_size, uint32_t need_count, const void* data
     ) noexcept {
         if (need_count == 0u) return true;
@@ -1706,35 +1825,43 @@ private:
             bd.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
             bd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
             bd.StructureByteStride = elem_size;
-            if (FAILED(dev_->CreateBuffer(&bd, nullptr, &buf)) || !buf) return false;
+            if (!buf.create(dev_, bd, nullptr, ledger_, VramCat::Buffer)) return false;
             D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format               = DXGI_FORMAT_UNKNOWN;
             sd.ViewDimension        = D3D11_SRV_DIMENSION_BUFFER;
             sd.Buffer.FirstElement  = 0u;
             sd.Buffer.NumElements   = new_cap;
-            if (FAILED(dev_->CreateShaderResourceView(buf, &sd, &srv)) || !srv) {
-                buf->Release(); buf = nullptr;
+            if (FAILED(dev_->CreateShaderResourceView(buf.get(), &sd, &srv)) || !srv) {
+                buf.reset();
                 return false;
             }
             cap = new_cap;
         }
         D3D11_MAPPED_SUBRESOURCE m{};
-        if (FAILED(ctx_->Map(buf, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m)) || !m.pData) return false;
+        if (FAILED(ctx_->Map(buf.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m)) || !m.pData) return false;
         std::memcpy(m.pData, data, static_cast<size_t>(need_count) * elem_size);
-        ctx_->Unmap(buf, 0u);
+        ctx_->Unmap(buf.get(), 0u);
         return true;
     }
 
     void release_frame_texture() noexcept {
         if (frame_uav_) { frame_uav_->Release(); frame_uav_ = nullptr; }
         if (frame_srv_) { frame_srv_->Release(); frame_srv_ = nullptr; }
-        if (frame_tex_) { frame_tex_->Release(); frame_tex_ = nullptr; }
+        frame_tex_.reset();
         frame_w_ = 0; frame_h_ = 0;
+        fw_ = FrameWindow{};
+        pool_.set_frame_window(fw_);
     }
 
-    bool ensure_frame_texture(int32_t w, int32_t h) noexcept {
-        if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
-        if (frame_tex_ && frame_srv_ && frame_uav_ && frame_w_ == w && frame_h_ == h) return true;
+    // Allocation for `win`'s grid: min(reserved capacity, canvas at this LOD) snapped to 1024 px. It only
+    // grows (a deeper zoom-in may need more), never shrinks, and never changes on pan (I-WINDOW).
+    bool ensure_frame_alloc(const ViewWindow& win) noexcept {
+        const int32_t want_w = std::min<int32_t>(caps_.cap_w, std::max<int32_t>(kWindowSnapPx, snap_up_i32(win.canvas_w_lod, kWindowSnapPx)));
+        const int32_t want_h = std::min<int32_t>(caps_.cap_h, std::max<int32_t>(kWindowSnapPx, snap_up_i32(win.canvas_h_lod, kWindowSnapPx)));
+        if (frame_tex_ && frame_srv_ && frame_uav_ && frame_w_ >= want_w && frame_h_ >= want_h) return true;
+        const int32_t w = std::max<int32_t>(want_w, frame_w_);
+        const int32_t h = std::max<int32_t>(want_h, frame_h_);
+        const bool had = static_cast<bool>(frame_tex_);
         release_frame_texture();
 
         D3D11_TEXTURE2D_DESC td{};
@@ -1747,14 +1874,14 @@ private:
         td.Usage          = D3D11_USAGE_DEFAULT;
         td.BindFlags      = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET;
         td.MiscFlags      = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &frame_tex_)) || !frame_tex_) return false;
+        if (!frame_tex_.create(dev_, td, nullptr, ledger_, VramCat::Frame)) return false;
 
         D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
         sd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
         sd.Texture2D.MostDetailedMip = 0u;
         sd.Texture2D.MipLevels       = static_cast<UINT>(-1);
-        if (FAILED(dev_->CreateShaderResourceView(frame_tex_, &sd, &frame_srv_)) || !frame_srv_) {
+        if (FAILED(dev_->CreateShaderResourceView(frame_tex_.get(), &sd, &frame_srv_)) || !frame_srv_) {
             release_frame_texture();
             return false;
         }
@@ -1762,13 +1889,36 @@ private:
         ud.Format             = DXGI_FORMAT_R8G8B8A8_UNORM;
         ud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
         ud.Texture2D.MipSlice = 0u;
-        if (FAILED(dev_->CreateUnorderedAccessView(frame_tex_, &ud, &frame_uav_)) || !frame_uav_) {
+        if (FAILED(dev_->CreateUnorderedAccessView(frame_tex_.get(), &ud, &frame_uav_)) || !frame_uav_) {
             release_frame_texture();
             return false;
         }
         frame_w_ = w;
         frame_h_ = h;
+        if (had) ++window_reallocs_;
         pool_.invalidate_frame_keys();
+        return true;
+    }
+
+    // Places the FrameWindow for `win` on the existing allocation. Crossing a snap boundary moves the
+    // origin on the SAME texture (no reallocation, no overlapping self-copy): the slots are cleared,
+    // the window-relative frame keys invalidated, and TileVmCS recomposites the visible tiles.
+    bool ensure_frame_window(const ViewWindow& win) noexcept {
+        if (win.empty() || win.canvas_w_lod <= 0 || win.canvas_h_lod <= 0) return false;
+        if (!ensure_frame_alloc(win)) return false;
+        FrameWindow nfw{};
+        bool origin_changed = false;
+        if (!place_frame_window(win, frame_w_ / kTileSize, frame_h_ / kTileSize, fw_, nfw, origin_changed)) {
+            ++window_refusals_; // visible area + apron exceeds the reserved capacity: Stock for this frame
+            return false;
+        }
+        if (origin_changed) {
+            if (fw_.valid()) ++window_shifts_;
+            const float zero[4] = { 0.f, 0.f, 0.f, 0.f };
+            ctx_->ClearUnorderedAccessViewFloat(frame_uav_, zero);
+        }
+        fw_ = nfw;
+        pool_.set_frame_window(fw_);
         return true;
     }
 
@@ -1954,8 +2104,12 @@ private:
             TileHdr h{};
             h.op_begin = p.op_begin;
             h.op_count = p.op_count;
-            h.dst_xy   = (static_cast<uint32_t>(p.tile.x * kTileSize) & 0xFFFFu)
-                       | ((static_cast<uint32_t>(p.tile.y * kTileSize) & 0xFFFFu) << 16);
+            // I-WINDOW: window-relative destination (tx - win.t0.x, ty - win.t0.y) in pixels.
+            const int32_t rx = (static_cast<int32_t>(p.tile.x) - fw_.t0.x) * kTileSize;
+            const int32_t ry = (static_cast<int32_t>(p.tile.y) - fw_.t0.y) * kTileSize;
+            if (rx < 0 || ry < 0 || rx >= frame_w_ || ry >= frame_h_) return false;
+            h.dst_xy   = (static_cast<uint32_t>(rx) & 0xFFFFu)
+                       | ((static_cast<uint32_t>(ry) & 0xFFFFu) << 16);
             h.flags    = premul_output ? 1u : 0u;
             hdrs_cpu_.push_back(h);
         }
@@ -1965,10 +2119,12 @@ private:
 
         // Update FrameCB
         D3D11_MAPPED_SUBRESOURCE cb_m{};
-        if (SUCCEEDED(ctx_->Map(frame_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &cb_m)) && cb_m.pData) {
-            uint32_t cbd[4] = { static_cast<uint32_t>(win.canvas_w_lod), static_cast<uint32_t>(win.canvas_h_lod), 0u, 0u };
+        if (SUCCEEDED(ctx_->Map(frame_cb_.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &cb_m)) && cb_m.pData) {
+            // Store bound = window-relative part of the canvas (never writes past the canvas edge).
+            (void)win;
+            uint32_t cbd[4] = { static_cast<uint32_t>(fw_.limit_w()), static_cast<uint32_t>(fw_.limit_h()), 0u, 0u };
             std::memcpy(cb_m.pData, cbd, sizeof(cbd));
-            ctx_->Unmap(frame_cb_, 0u);
+            ctx_->Unmap(frame_cb_.get(), 0u);
         }
 
         ID3D11ShaderResourceView* srvs[7] = {
@@ -1978,8 +2134,9 @@ private:
         };
         ID3D11UnorderedAccessView* uavs[2] = { memo_uav, frame_uav_ };
 
+        ID3D11Buffer* cb = frame_cb_.get();
         ctx_->CSSetShader(cs_tile_vm_, nullptr, 0u);
-        ctx_->CSSetConstantBuffers(0u, 1u, &frame_cb_);
+        ctx_->CSSetConstantBuffers(0u, 1u, &cb);
         ctx_->CSSetShaderResources(0u, 7u, srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, uavs, nullptr);
         ctx_->Dispatch(16u, 16u, static_cast<UINT>(hdrs_cpu_.size()));
@@ -1999,31 +2156,43 @@ private:
     bool                 ready_   = false;
     uint64_t             frame_no_ = 0ULL;
 
+    // Declared first so it outlives every GpuTex / GpuBuf member that releases into it.
+    VramLedger           ledger_{};
+    EngineVramConfig     vcfg_{};
+    FrameWindowCaps      caps_{};
+    VramPlanStatus       last_plan_status_ = VramPlanStatus::Ok;
+    uint64_t             budget_refusals_  = 0ULL;
+
     ID3D11ComputeShader* cs_tile_vm_  = nullptr;
     ID3D11ComputeShader* cs_resample_ = nullptr;
-    ID3D11Buffer*        frame_cb_    = nullptr;
+    GpuBuf               frame_cb_{};
 
-    ID3D11Buffer*             hdr_buf_   = nullptr;
+    GpuBuf                    hdr_buf_{};
     ID3D11ShaderResourceView* hdr_srv_   = nullptr;
     uint32_t                  hdr_cap_   = 0u;
 
-    ID3D11Buffer*             ops_buf_   = nullptr;
+    GpuBuf                    ops_buf_{};
     ID3D11ShaderResourceView* ops_srv_   = nullptr;
     uint32_t                  ops_cap_   = 0u;
 
-    ID3D11Buffer*             rjobs_buf_ = nullptr;
+    GpuBuf                    rjobs_buf_{};
     ID3D11ShaderResourceView* rjobs_srv_ = nullptr;
     uint32_t                  rjobs_cap_ = 0u;
 
-    ID3D11Buffer*             pt_buf_    = nullptr;
+    GpuBuf                    pt_buf_{};
     ID3D11ShaderResourceView* pt_srv_    = nullptr;
     uint32_t                  pt_cap_    = 0u;
 
-    ID3D11Texture2D*           frame_tex_ = nullptr;
+    // Fixed-capacity FrameWindow (I-WINDOW): allocation <= caps_, origin fw_.t0 at the composite LOD.
+    GpuTex                     frame_tex_{};
     ID3D11ShaderResourceView*  frame_srv_ = nullptr;
     ID3D11UnorderedAccessView* frame_uav_ = nullptr;
     int32_t                    frame_w_   = 0;
     int32_t                    frame_h_   = 0;
+    FrameWindow                fw_{};
+    uint64_t                   window_shifts_   = 0ULL;
+    uint64_t                   window_reallocs_ = 0ULL;
+    uint64_t                   window_refusals_ = 0ULL;
 
     PagePool       pool_;
     MemoHistory    history_;

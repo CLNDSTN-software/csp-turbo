@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -21,11 +22,19 @@ namespace csp_turbo::gp {
 // Core Domain Types (Pure C++, zero D3D11, zero CSP struct offsets)
 // ============================================================================
 
-static constexpr uint8_t  kMaxLod       = 5u;   // LOD 0..5 (up to 32x downsample; 8K -> 240x135)
+static constexpr uint8_t  kMaxLod       = 7u;   // LOD 0..7 (up to 128x downsample; composite LOD is capped to CSP mip + 1)
 static_assert(kMaxLod <= 7u, "kMaxLod > 7 overflows uint16_t TileOp::org_x/org_y and OccPyramid level tables");
 static constexpr uint32_t kMaxStack     = 32u;  // VM register stack depth (up to 31 simultaneous isolated/clip scopes)
 static constexpr uint32_t kMaxTreeDepth = 64u;  // Max folder tree depth (passthrough + isolated combined)
 static constexpr int32_t  kTileSize = 256;
+
+// Fixed-capacity FrameWindow (I-WINDOW): the composite target covers a snapped sub-window of the
+// canvas at the composite LOD instead of the whole canvas, so canvases above 8192 px render too.
+static constexpr int32_t  kWindowSnapTiles = 4;                            // origin snaps to 1024 px
+static constexpr int32_t  kWindowSnapPx    = kWindowSnapTiles * kTileSize; // 1024
+static constexpr int32_t  kMaxWindowDim    = 8192;                         // P2-17: clamp, never refuse to arm
+static constexpr int32_t  kMaxCanvasDim    = 65535;                        // hard sanity limit (int16 tile coords)
+static_assert(kMaxWindowDim % kWindowSnapPx == 0, "window capacity must be a whole number of snap steps");
 
 struct Lod {
     uint8_t k = 0u;
@@ -305,33 +314,103 @@ struct SurfaceLevelInfo {
     bool           valid      = false;
 };
 
+// Immutable hierarchical tile occupancy (I-OCC-OWNED). Level k bit (x, y) is set iff any Level-0 tile
+// in the 2^k x 2^k block [x << k, (x + 1) << k) x [y << k, (y + 1) << k) is occupied, so every
+// `tile_occupied_at_lod` query is O(1) at any LOD and any canvas size (no 1024-tile / 8K ceiling).
+// Owned by SurfaceDesc through shared_ptr<const>, so surface_cache_ -> surf_scratch_ / pre_surfaces_
+// copies share one immutable pyramid with zero dangling offsets.
+class OccPyramid {
+public:
+    // Build from a row-major Level-0 predicate occ(tx, ty).
+    template <typename Pred>
+    static std::shared_ptr<const OccPyramid> from_fn(int32_t tiles_x, int32_t tiles_y, Pred&& occ) {
+        auto p = std::make_shared<OccPyramid>(Key{}, tiles_x, tiles_y);
+        for (int32_t ty = 0; ty < p->h_[0]; ++ty) {
+            for (int32_t tx = 0; tx < p->w_[0]; ++tx) {
+                if (occ(tx, ty)) p->set_bit(0u, tx, ty);
+            }
+        }
+        p->reduce();
+        return p;
+    }
+    // Build from a packed row-major Level-0 bitset (bit i = tile (i % tiles_x, i / tiles_x)).
+    static std::shared_ptr<const OccPyramid> from_l0_bits(int32_t tiles_x, int32_t tiles_y, const uint64_t* bits) {
+        return from_fn(tiles_x, tiles_y, [&](int32_t tx, int32_t ty) {
+            const size_t i = static_cast<size_t>(ty) * static_cast<size_t>(tiles_x) + static_cast<size_t>(tx);
+            return bits && ((bits[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL;
+        });
+    }
+    static std::shared_ptr<const OccPyramid> all(int32_t tiles_x, int32_t tiles_y) {
+        return from_fn(tiles_x, tiles_y, [](int32_t, int32_t) { return true; });
+    }
+
+    struct Key { explicit Key() = default; };
+    OccPyramid(Key, int32_t tiles_x, int32_t tiles_y) {
+        size_t off = 0u;
+        int32_t w = std::max<int32_t>(0, tiles_x);
+        int32_t h = std::max<int32_t>(0, tiles_y);
+        for (uint32_t k = 0u; k <= kMaxLod; ++k) {
+            w_[k]   = w;
+            h_[k]   = h;
+            off_[k] = off;
+            off += static_cast<size_t>(w) * static_cast<size_t>(h);
+            w = (w + 1) >> 1;
+            h = (h + 1) >> 1;
+        }
+        words_.assign((off + 63u) >> 6, 0ULL);
+    }
+
+    bool test(uint8_t lod, int32_t tx, int32_t ty) const noexcept {
+        if (lod > kMaxLod || tx < 0 || ty < 0 || tx >= w_[lod] || ty >= h_[lod]) return false;
+        const size_t i = off_[lod] + static_cast<size_t>(ty) * static_cast<size_t>(w_[lod]) + static_cast<size_t>(tx);
+        return ((words_[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL;
+    }
+    int32_t tiles_x(uint8_t lod = 0u) const noexcept { return (lod <= kMaxLod) ? w_[lod] : 0; }
+    int32_t tiles_y(uint8_t lod = 0u) const noexcept { return (lod <= kMaxLod) ? h_[lod] : 0; }
+    bool    any() const noexcept { return count(kMaxLod) != 0u; }
+    uint32_t count(uint8_t lod = 0u) const noexcept {
+        uint32_t n = 0u;
+        for (int32_t y = 0; y < tiles_y(lod); ++y)
+            for (int32_t x = 0; x < tiles_x(lod); ++x) n += test(lod, x, y) ? 1u : 0u;
+        return n;
+    }
+
+private:
+    void set_bit(uint32_t lod, int32_t tx, int32_t ty) noexcept {
+        const size_t i = off_[lod] + static_cast<size_t>(ty) * static_cast<size_t>(w_[lod]) + static_cast<size_t>(tx);
+        words_[i >> 6] |= (1ULL << (i & 63u));
+    }
+    void reduce() noexcept {
+        for (uint32_t k = 1u; k <= kMaxLod; ++k) {
+            for (int32_t y = 0; y < h_[k - 1u]; ++y) {
+                for (int32_t x = 0; x < w_[k - 1u]; ++x) {
+                    if (test(static_cast<uint8_t>(k - 1u), x, y)) set_bit(k, x >> 1, y >> 1);
+                }
+            }
+        }
+    }
+
+    int32_t               w_[kMaxLod + 1u]{};
+    int32_t               h_[kMaxLod + 1u]{};
+    size_t                off_[kMaxLod + 1u]{};
+    std::vector<uint64_t> words_;
+};
+
 struct SurfaceDesc {
     uint64_t         stable_key = 0ULL; // mipmap ptr or offscreen ptr
     bool             is_mask    = false;
     uint8_t          num_levels = 0u;
     uint8_t          def_fill   = 0u;
     SurfaceLevelInfo levels[kMaxLod + 1u]{};
-    // Level-0 occupancy (exact non-empty tile bitset for O(1) sparse skipping)
-    TileBitset       occ_lvl0{};
+    // Immutable, surface-owned hierarchical occupancy (I-OCC-OWNED). Null = no occupied tiles.
+    std::shared_ptr<const OccPyramid> occ;
     int32_t          bbox_x0 = 0, bbox_y0 = 0, bbox_x1 = 0, bbox_y1 = 0; // Level-0 pixel AABB
 
     bool tile_occupied_at_lod(uint8_t lod, int32_t tx, int32_t ty) const noexcept {
         if (def_fill != 0u) return true;
-        const int32_t l0_tx0 = tx << lod;
-        const int32_t l0_ty0 = ty << lod;
-        const int32_t span   = 1 << lod;
-        const int32_t t0x = levels[0].tiles_x;
-        const int32_t t0y = levels[0].tiles_y;
-        if (t0x <= 0 || t0y <= 0) return false;
-        const int32_t ex = std::min<int32_t>(t0x, l0_tx0 + span);
-        const int32_t ey = std::min<int32_t>(t0y, l0_ty0 + span);
-        for (int32_t y = std::max<int32_t>(0, l0_ty0); y < ey; ++y) {
-            for (int32_t x = std::max<int32_t>(0, l0_tx0); x < ex; ++x) {
-                if (occ_lvl0.test(y * t0x + x)) return true;
-            }
-        }
-        return false;
+        return occ && occ->test(lod, tx, ty);
     }
+    bool occ_l0(int32_t tx, int32_t ty) const noexcept { return tile_occupied_at_lod(0u, tx, ty); }
 };
 
 struct SurfaceTable {
@@ -422,6 +501,7 @@ struct FrameScene {
     Ineligible                  ineligible{};
     uint32_t                    rung_mask = 0u;  // bit (1 << Rung) for every accepted layer (plan_layer)
     uint32_t                    mask_dups = 0u;  // duplicate mask slots dropped (I-MASK-UNIQ)
+    uint8_t                     max_csp_mip = kMaxLod; // deepest native CSP mip level over color surfaces (P1-15 cap)
 
     void clear() noexcept {
         layers.clear();
@@ -432,8 +512,33 @@ struct FrameScene {
         ineligible = Ineligible{};
         rung_mask = 0u;
         mask_dups = 0u;
+        max_csp_mip = kMaxLod;
     }
 };
+
+// P1-15: never composite deeper than CSP's own mip chain + 1 level. Every source tile at that LOD is
+// then a 2x box of a native CSP mip tile (<= 4 tiles per CPU downsample) instead of (1 << lod)^2
+// Level-0 tiles; vp_ps_ hardware trilinear covers anything more zoomed out.
+constexpr uint8_t cap_composite_lod(uint8_t target_lod, uint8_t max_csp_mip) noexcept {
+    const uint32_t cap = static_cast<uint32_t>(max_csp_mip) + 1u;
+    uint32_t l = target_lod;
+    if (l > cap) l = cap;
+    if (l > kMaxLod) l = kMaxLod;
+    return static_cast<uint8_t>(l);
+}
+
+// P1-15: source level for a synthesized LOD `lk` tile. Uses the native level just below when it is
+// present and every child tile there is clean (4 source tiles); otherwise Level 0.
+constexpr uint8_t pick_downsample_source(uint8_t lk, uint8_t num_levels, bool level_below_clean) noexcept {
+    if (lk >= 2u && static_cast<uint32_t>(lk - 1u) < num_levels && level_below_clean) {
+        return static_cast<uint8_t>(lk - 1u);
+    }
+    return 0u;
+}
+
+constexpr uint32_t downsample_tile_count(uint8_t lk, uint8_t src_level) noexcept {
+    return (lk >= src_level) ? (1u << (2u * static_cast<uint32_t>(lk - src_level))) : 0u;
+}
 
 // Visible tile window at composite LOD `lod`
 struct ViewWindow {
@@ -461,6 +566,157 @@ struct ViewWindow {
                t1.x >= inner.t1.x && t1.y >= inner.t1.y;
     }
 };
+
+// ============================================================================
+// Fixed-Capacity FrameWindow (I-WINDOW)
+// ============================================================================
+
+constexpr int32_t snap_up_i32(int32_t v, int32_t q) noexcept {
+    return (v <= 0) ? 0 : ((v + q - 1) / q) * q;
+}
+
+// Allocation capacity of the composite target in pixels (multiples of kWindowSnapPx, <= kMaxWindowDim).
+struct FrameWindowCaps {
+    int32_t cap_w = 2048;
+    int32_t cap_h = 2048;
+    constexpr int32_t tiles_x() const noexcept { return cap_w / kTileSize; }
+    constexpr int32_t tiles_y() const noexcept { return cap_h / kTileSize; }
+};
+
+// Capacity for the largest monitor: CSP keeps a mip level down to ~50% zoom, so up to 2x the view in
+// composite-LOD pixels is visible, plus an apron on both sides and one snap step of pan slack.
+constexpr int32_t frame_window_cap_for_dim(int32_t v) noexcept {
+    if (v <= 0) v = 1024;
+    const int32_t need = snap_up_i32(2 * v + 2 * kTileSize, kWindowSnapPx) + kWindowSnapPx;
+    return (need > kMaxWindowDim) ? kMaxWindowDim : need;
+}
+constexpr FrameWindowCaps frame_window_caps_for_view(int32_t max_view_w, int32_t max_view_h) noexcept {
+    return FrameWindowCaps{ frame_window_cap_for_dim(max_view_w), frame_window_cap_for_dim(max_view_h) };
+}
+
+// RGBA8 + full mip chain (I-VRAM-ORDER frame reservation).
+constexpr uint64_t frame_window_bytes(const FrameWindowCaps& c) noexcept {
+    uint64_t total = 0ULL;
+    int32_t w = c.cap_w, h = c.cap_h;
+    for (;;) {
+        total += static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+        if (w <= 1 && h <= 1) break;
+        w = (w > 1) ? (w >> 1) : 1;
+        h = (h > 1) ? (h >> 1) : 1;
+    }
+    return total;
+}
+
+struct FrameWindow {
+    Lod     lod{ 0u };
+    int32_t canvas_w_lod = 0;
+    int32_t canvas_h_lod = 0;
+    TileXY  t0{ 0, 0 };   // origin tile at the composite LOD (multiple of kWindowSnapTiles)
+    int32_t tiles_x = 0;  // extent of the allocation in tiles
+    int32_t tiles_y = 0;
+
+    bool    valid()    const noexcept { return tiles_x > 0 && tiles_y > 0; }
+    int32_t org_px_x() const noexcept { return static_cast<int32_t>(t0.x) * kTileSize; }
+    int32_t org_px_y() const noexcept { return static_cast<int32_t>(t0.y) * kTileSize; }
+    // Window-relative extent that still lies on the canvas (TileVmCS Store bound + readback crop).
+    int32_t limit_w() const noexcept { return std::clamp<int32_t>(canvas_w_lod - org_px_x(), 0, tiles_x * kTileSize); }
+    int32_t limit_h() const noexcept { return std::clamp<int32_t>(canvas_h_lod - org_px_y(), 0, tiles_y * kTileSize); }
+    bool same_grid(const ViewWindow& w) const noexcept {
+        return lod == w.lod && canvas_w_lod == w.canvas_w_lod && canvas_h_lod == w.canvas_h_lod;
+    }
+    bool covers(const ViewWindow& w) const noexcept {
+        if (!valid() || !same_grid(w)) return false;
+        if (w.empty()) return true;
+        return w.t0.x >= t0.x && w.t0.y >= t0.y &&
+               static_cast<int32_t>(w.t1.x) <= static_cast<int32_t>(t0.x) + tiles_x &&
+               static_cast<int32_t>(w.t1.y) <= static_cast<int32_t>(t0.y) + tiles_y;
+    }
+    bool operator==(const FrameWindow& o) const noexcept {
+        return lod == o.lod && canvas_w_lod == o.canvas_w_lod && canvas_h_lod == o.canvas_h_lod &&
+               t0 == o.t0 && tiles_x == o.tiles_x && tiles_y == o.tiles_y;
+    }
+    bool operator!=(const FrameWindow& o) const noexcept { return !(*this == o); }
+};
+
+// Pure placement: keep `prev` (same allocation, same origin) while it still covers `need`; otherwise
+// snap the origin down to kWindowSnapTiles. Returns false when `need` cannot fit the allocation.
+inline bool place_frame_window(
+    const ViewWindow& need, int32_t alloc_tiles_x, int32_t alloc_tiles_y,
+    const FrameWindow& prev, FrameWindow& out, bool& out_origin_changed
+) noexcept {
+    out_origin_changed = false;
+    if (alloc_tiles_x <= 0 || alloc_tiles_y <= 0) return false;
+    FrameWindow cand = prev;
+    cand.tiles_x = alloc_tiles_x;
+    cand.tiles_y = alloc_tiles_y;
+    if (prev.valid() && prev.tiles_x == alloc_tiles_x && prev.tiles_y == alloc_tiles_y && cand.covers(need)) {
+        out = cand;
+        return true;
+    }
+    FrameWindow fw{};
+    fw.lod          = need.lod;
+    fw.canvas_w_lod = need.canvas_w_lod;
+    fw.canvas_h_lod = need.canvas_h_lod;
+    fw.tiles_x      = alloc_tiles_x;
+    fw.tiles_y      = alloc_tiles_y;
+    if (!need.empty()) {
+        // Snapped origin; when the snap slack would cut off `need.t1`, fall back to the tightest origin
+        // that still covers it (only possible while the need fits the allocation at all).
+        auto axis = [](int32_t t0, int32_t t1, int32_t alloc) noexcept -> int32_t {
+            int32_t o = (std::max<int32_t>(0, t0) / kWindowSnapTiles) * kWindowSnapTiles;
+            if (o + alloc < t1) o = std::max<int32_t>(0, t1 - alloc);
+            return o;
+        };
+        fw.t0 = TileXY{ static_cast<int16_t>(axis(need.t0.x, need.t1.x, alloc_tiles_x)),
+                        static_cast<int16_t>(axis(need.t0.y, need.t1.y, alloc_tiles_y)) };
+    }
+    if (!fw.covers(need)) return false;
+    out_origin_changed = !prev.valid() || prev.t0 != fw.t0 || !prev.same_grid(need);
+    out = fw;
+    return true;
+}
+
+// Edge apron (P2-4): vp_ps_ trilinear reads frame mips up to `mips_used`; a 2^m texel block never
+// reaches further than 2^m px from the visible rect, so render max(4, 1 << mips_used) px beyond it.
+constexpr int32_t window_apron_px(uint32_t mips_used) noexcept {
+    const uint32_t m = (mips_used > 8u) ? 8u : mips_used;
+    const int32_t a = 1 << m;
+    return (a < 4) ? 4 : a;
+}
+
+// Mip levels the viewport sampler can touch for `texels_per_px` composite-LOD texels per client pixel.
+inline uint32_t mips_used_for_scale(double texels_per_px) noexcept {
+    if (!(texels_per_px > 1.0) || !std::isfinite(texels_per_px)) return 1u;
+    const double lam = std::log2(texels_per_px);
+    const uint32_t m = static_cast<uint32_t>(std::ceil(lam)) + 1u;
+    return (m > 8u) ? 8u : m;
+}
+
+// Visible composite-LOD pixel rect [x0, x1) x [y0, y1) + apron -> tile window clamped to the canvas.
+inline ViewWindow tiles_for_visible_rect(
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+    Lod lod, int32_t lod_w, int32_t lod_h, int32_t apron_px
+) noexcept {
+    ViewWindow win{};
+    win.lod          = lod;
+    win.canvas_w_lod = lod_w;
+    win.canvas_h_lod = lod_h;
+    if (x1 <= x0 || y1 <= y0 || lod_w <= 0 || lod_h <= 0) return win;
+    const int32_t max_tx = (lod_w + kTileSize - 1) / kTileSize;
+    const int32_t max_ty = (lod_h + kTileSize - 1) / kTileSize;
+    const int32_t ax0 = std::max<int32_t>(0, x0 - apron_px);
+    const int32_t ay0 = std::max<int32_t>(0, y0 - apron_px);
+    const int32_t ax1 = std::min<int32_t>(lod_w, x1 + apron_px);
+    const int32_t ay1 = std::min<int32_t>(lod_h, y1 + apron_px);
+    if (ax1 <= ax0 || ay1 <= ay0) return win;
+    const int32_t tx0 = std::clamp<int32_t>(ax0 / kTileSize, 0, max_tx);
+    const int32_t ty0 = std::clamp<int32_t>(ay0 / kTileSize, 0, max_ty);
+    const int32_t tx1 = std::clamp<int32_t>((ax1 - 1) / kTileSize + 1, tx0, max_tx);
+    const int32_t ty1 = std::clamp<int32_t>((ay1 - 1) / kTileSize + 1, ty0, max_ty);
+    win.t0 = TileXY{ static_cast<int16_t>(tx0), static_cast<int16_t>(ty0) };
+    win.t1 = TileXY{ static_cast<int16_t>(tx1), static_cast<int16_t>(ty1) };
+    return win;
+}
 
 // ============================================================================
 // Pure Page Lookup & Stream Want Types (Abstracts PagePool for Pure Compiler)
@@ -633,10 +889,14 @@ inline void hash_double(DualHasher128& h, double v) noexcept {
 // ============================================================================
 
 struct CompileOptions {
-    bool enable_memo          = true;
-    bool enable_occlusion     = true;
-    bool enable_root_skip     = true;
-    bool premul_output        = true;
+    bool     enable_memo          = true;
+    bool     enable_occlusion     = true;
+    bool     enable_root_skip     = true;
+    bool     premul_output        = true;
+    // I-KEY-COMPLETE: folded into every tile root key (frame keys / root skip). The engine stamps the
+    // FrameWindow origin; the renderer stamps FeaturePolicy::policy_hash().
+    TileXY   frame_origin{ 0, 0 };
+    uint64_t policy_hash          = 0ULL;
 };
 
 namespace detail {
@@ -1565,6 +1825,9 @@ inline void compile_frame_parallel(
         root_h.add_u32(static_cast<uint32_t>(tx));
         root_h.add_u32(static_cast<uint32_t>(ty));
         root_h.add_u32(win.lod.k);
+        root_h.add_u32((static_cast<uint32_t>(static_cast<uint16_t>(opt.frame_origin.y)) << 16) |
+                       static_cast<uint32_t>(static_cast<uint16_t>(opt.frame_origin.x)));
+        root_h.add_u64(opt.policy_hash);
 
         detail::ScopeEmitter em{
             scene, surfaces, win, sc.precomp, resolver, opt, po.plan, txy, po.ops, po.deferred_memos, true,
