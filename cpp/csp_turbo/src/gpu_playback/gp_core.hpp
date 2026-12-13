@@ -564,6 +564,8 @@ struct Ineligible {
     uint32_t reject_cb50_rva    = 0u;
     uint32_t reject_is_fld      = 0u;
     uint32_t reject_blend       = 0u;
+    uint32_t reject_fmt_pack    = 0u; // packed bad offscreen format (bit1<<16 | abpp<<8 | rbpp | diag flags<<24)
+    uint32_t reject_cz_pack     = 0u; // packed resolve_colorize inputs/verdict on Final rejection
     bool any() const noexcept { return feature_mask != 0u || blend_mask != 0ULL; }
 };
 

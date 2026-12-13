@@ -195,17 +195,32 @@ struct E82ScrubBurstDetector {
     }
 };
 
-// 4. Issue #93 pure guards:
-//    - Reject 1-bit packed monochrome ([off+0xD0] != 0): its 1-bit unpacker is not verified.
-//    - PR 1E: accept 8-bit alpha-only mono (abpp==1, rbpp==0, [off+0xD0]==0). Its tiles are packed as
-//      0x00FFFFFF | (A << 24), so the walker's Final stage ALWAYS routes it through gp::resolve_colorize()
-//      -> OpCode::Colorize (src_alpha: RGB = sub_color, CSP 0x143491D50) or Stock; never the plain path
-//      (that composited white ink, Issue #93).
+// 4. Issue #93 / PR 1E / Issue #109 format & mip guards:
+//    - Accept both 8-bit ([off+0xD0] == 0) and 1-bit packed monochrome ([off+0xD0] == 1, MSB-first
+//      32 B/row, CSP 0x143450A00 / 0x1434D21B0) raster planes:
+//        * 1-bit: abpp==1 && (rbpp==0 single-ink mono || rbpp==1 B+W mono)
+//        * 8-bit: abpp==1 && (rbpp==4 RGB || rbpp==1 Gray || rbpp==0 alpha-only) || (abpp==0 && rbpp==4)
+//    - Masks accept abpp==1 with bit1 in {0, 1} (8-bit masks & 1-bit binary masks 0x1434509B0).
+//    - Alpha-only (rbpp==0) tiles pack as 0x00FFFFFF | (A << 24) and ALWAYS route through
+//      gp::resolve_colorize() -> OpCode::Colorize (src_alpha: RGB = sub_color) or Stock; never Plain.
 //    - Never treat an unallocated dirty mipmap child (tb == 0 && !clean) or an unbuilt child covering
 //      an occupied Level-0 region as clean for lod >= 2 downsampling.
 inline constexpr bool is_e82_color_format_supported(int32_t abpp, int32_t rbpp, int32_t bit1_flag) noexcept {
+    if (bit1_flag == 1) return (abpp == 1 && (rbpp == 0 || rbpp == 1));
     if (bit1_flag != 0) return false;
     return (abpp == 1 && (rbpp == 4 || rbpp == 1 || rbpp == 0)) || (abpp == 0 && rbpp == 4);
+}
+
+inline constexpr bool is_e82_mask_format_supported(int32_t abpp, int32_t bit1_flag) noexcept {
+    return (abpp == 1) && (bit1_flag == 0 || bit1_flag == 1);
+}
+
+inline constexpr bool is_e82_empty_eager_color_offscreen(
+    bool is_mask, bool lazy, int32_t w, int32_t h, int32_t tx, int32_t ty,
+    int32_t tw, int32_t th, const void* te_beg, uint8_t def_fill
+) noexcept {
+    if (is_mask || lazy || tw != 256 || th != 256 || def_fill != 0u) return false;
+    return (w == 0 || h == 0 || tx == 0 || ty == 0 || te_beg == nullptr);
 }
 
 inline constexpr bool should_e82_child_tile_be_clean(bool clean, uintptr_t tb, bool tile_occupied) noexcept {
@@ -318,6 +333,8 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint32_t> last_play_reject_flags{0};
     std::atomic<uint32_t> last_play_reject_cb50_rva{0};
     std::atomic<uint32_t> last_play_reject_depth{0};
+    std::atomic<uint32_t> last_play_reject_fmt{0};
+    std::atomic<uint32_t> last_play_reject_cz{0};
     static constexpr uint32_t kMaxSessionFrames = 512u;
     std::atomic<uint32_t> session_frame_count{0};
     uint32_t session_total_us[kMaxSessionFrames]{};
@@ -362,6 +379,179 @@ public:
         }
     }
 
+    // Unpack one 256-pixel MSB-first 1-bit row (32 bytes -> 256 bytes, CSP Unpack1bit 0x1434D21B0:
+    // pixel x is bit (7 - (x & 7)) of row32[x >> 3], 0 -> 0x00, 1 -> 0xFF).
+    static inline void unpack_1bit_plane_row(const uint8_t* row32, uint8_t* dst256) noexcept {
+        for (int32_t bx = 0; bx < 32; ++bx) {
+            const uint8_t b = row32[bx];
+            uint8_t* d = dst256 + bx * 8;
+            if (b == 0u) {
+                std::memset(d, 0, 8u);
+            } else if (b == 0xFFu) {
+                std::memset(d, 0xFF, 8u);
+            } else {
+                d[0] = (b & 0x80u) ? 0xFFu : 0x00u;
+                d[1] = (b & 0x40u) ? 0xFFu : 0x00u;
+                d[2] = (b & 0x20u) ? 0xFFu : 0x00u;
+                d[3] = (b & 0x10u) ? 0xFFu : 0x00u;
+                d[4] = (b & 0x08u) ? 0xFFu : 0x00u;
+                d[5] = (b & 0x04u) ? 0xFFu : 0x00u;
+                d[6] = (b & 0x02u) ? 0xFFu : 0x00u;
+                d[7] = (b & 0x01u) ? 0xFFu : 0x00u;
+            }
+        }
+    }
+
+    // Unpack one 256x256 1-bit alpha-only (fmt=0x01, abpp=1, rbpp=0, bit1=1) tile into straight BGRA:
+    // 0x00FFFFFF | (A << 24), matching 8-bit alpha-only (PR 1E) so Colorize (src_alpha) replaces RGB.
+    static void pack_1bit_alpha_tile(const uint8_t* raw_a, uint32_t* dst_bgra, uint32_t dst_stride_px) noexcept {
+        for (int32_t y = 0; y < 256; ++y) {
+            const uint8_t* sr = raw_a + static_cast<size_t>(y) * 32u;
+            uint32_t* dr = dst_bgra + static_cast<size_t>(y) * dst_stride_px;
+            for (int32_t bx = 0; bx < 32; ++bx) {
+                const uint8_t b = sr[bx];
+                uint32_t* d = dr + bx * 8;
+                if (b == 0u) {
+                    for (int32_t k = 0; k < 8; ++k) d[k] = 0x00FFFFFFu;
+                } else if (b == 0xFFu) {
+                    for (int32_t k = 0; k < 8; ++k) d[k] = 0xFFFFFFFFu;
+                } else {
+                    d[0] = (b & 0x80u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                    d[1] = (b & 0x40u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                    d[2] = (b & 0x20u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                    d[3] = (b & 0x10u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                    d[4] = (b & 0x08u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                    d[5] = (b & 0x04u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                    d[6] = (b & 0x02u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                    d[7] = (b & 0x01u) ? 0xFFFFFFFFu : 0x00FFFFFFu;
+                }
+            }
+        }
+    }
+
+    // Unpack one 256x256 1-bit gray+alpha (fmt=0x11, abpp=1, rbpp=1, bit1=1) tile into straight BGRA:
+    // alpha plane at raw+0 (8192 B), gray plane at raw+8192 (8192 B, CSP PWOffscreenFormat::Init 0x1434D23A0).
+    static void pack_1bit_gray_alpha_tile(const uint8_t* raw_ag, uint32_t* dst_bgra, uint32_t dst_stride_px) noexcept {
+        const uint8_t* raw_g = raw_ag + 8192u;
+        for (int32_t y = 0; y < 256; ++y) {
+            const uint8_t* sa = raw_ag + static_cast<size_t>(y) * 32u;
+            const uint8_t* sg = raw_g  + static_cast<size_t>(y) * 32u;
+            uint32_t* dr = dst_bgra + static_cast<size_t>(y) * dst_stride_px;
+            for (int32_t bx = 0; bx < 32; ++bx) {
+                const uint8_t ba = sa[bx];
+                const uint8_t bg = sg[bx];
+                uint32_t* d = dr + bx * 8;
+                for (int32_t k = 0; k < 8; ++k) {
+                    const uint8_t m = static_cast<uint8_t>(0x80u >> k);
+                    const uint32_t a = (ba & m) ? 0xFF000000u : 0u;
+                    const uint32_t g = (bg & m) ? 0x00FFFFFFu : 0u;
+                    d[k] = a | g;
+                }
+            }
+        }
+    }
+
+    // Box-downsample one 256x256 1-bit alpha-only (abpp=1, rbpp=0, bit1=1) Level-0 tile into (256>>lk)^2.
+    // Bit-identical to unpacking 1-bit -> 8-bit and calling downsample_mono_alpha_block().
+    static void downsample_1bit_mono_alpha_block(
+        const uint8_t* raw_a,
+        int32_t        step,
+        int32_t        sub,
+        uint32_t       area,
+        uint32_t       half_area,
+        uint32_t*      dst_sub,
+        uint32_t       dst_stride_px
+    ) noexcept {
+        for (int32_t oy = 0; oy < sub; ++oy) {
+            const int32_t sy0 = oy * step;
+            uint32_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride_px;
+            for (int32_t ox = 0; ox < sub; ++ox) {
+                const int32_t sx0 = ox * step;
+                uint32_t cnt_a = 0u;
+                for (int32_t ky = 0; ky < step; ++ky) {
+                    const uint8_t* ar = raw_a + static_cast<size_t>(sy0 + ky) * 32u;
+                    for (int32_t kx = 0; kx < step; ++kx) {
+                        const int32_t sx = sx0 + kx;
+                        cnt_a += (ar[sx >> 3] >> (7 - (sx & 7))) & 1u;
+                    }
+                }
+                const uint32_t oa = (cnt_a * 255u + half_area) / area;
+                drow[ox] = 0x00FFFFFFu | (std::min<uint32_t>(oa, 255u) << 24);
+            }
+        }
+    }
+
+    // Box-downsample one 256x256 1-bit gray+alpha (abpp=1, rbpp=1, bit1=1) Level-0 tile into (256>>lk)^2.
+    // Bit-identical to unpacking 1-bit -> 8-bit and running the premultiplied gray box filter.
+    static void downsample_1bit_gray_alpha_block(
+        const uint8_t* raw_ag,
+        int32_t        step,
+        int32_t        sub,
+        uint32_t       area,
+        uint32_t       half_area,
+        uint32_t*      dst_sub,
+        uint32_t       dst_stride_px
+    ) noexcept {
+        const uint8_t* raw_g = raw_ag + 8192u;
+        for (int32_t oy = 0; oy < sub; ++oy) {
+            const int32_t sy0 = oy * step;
+            uint32_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride_px;
+            for (int32_t ox = 0; ox < sub; ++ox) {
+                const int32_t sx0 = ox * step;
+                uint32_t cnt_a = 0u, cnt_ag = 0u;
+                for (int32_t ky = 0; ky < step; ++ky) {
+                    const uint8_t* ar = raw_ag + static_cast<size_t>(sy0 + ky) * 32u;
+                    const uint8_t* gr = raw_g  + static_cast<size_t>(sy0 + ky) * 32u;
+                    for (int32_t kx = 0; kx < step; ++kx) {
+                        const int32_t sx = sx0 + kx;
+                        const int32_t bi = sx >> 3;
+                        const int32_t sh = 7 - (sx & 7);
+                        const uint32_t a = (ar[bi] >> sh) & 1u;
+                        cnt_a  += a;
+                        cnt_ag += a & ((gr[bi] >> sh) & 1u);
+                    }
+                }
+                if (cnt_a == 0u) {
+                    drow[ox] = 0u;
+                } else {
+                    const uint32_t sa = cnt_a * 255u;
+                    const uint32_t sg = cnt_ag * 65025u;
+                    const uint32_t oa = (sa + half_area) / area;
+                    const uint32_t og = std::min<uint32_t>(255u, (sg + (sa >> 1)) / sa);
+                    drow[ox] = og | (og << 8) | (og << 16) | (oa << 24);
+                }
+            }
+        }
+    }
+
+    // Box-downsample one 256x256 1-bit binary mask (abpp=1, bit1=1) Level-0 tile into (256>>lk)^2.
+    static void downsample_1bit_mask_block(
+        const uint8_t* raw_a,
+        int32_t        step,
+        int32_t        sub,
+        uint32_t       area,
+        uint32_t       half_area,
+        uint8_t*       dst_sub,
+        uint32_t       dst_stride
+    ) noexcept {
+        for (int32_t oy = 0; oy < sub; ++oy) {
+            const int32_t sy0 = oy * step;
+            uint8_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride;
+            for (int32_t ox = 0; ox < sub; ++ox) {
+                const int32_t sx0 = ox * step;
+                uint32_t cnt_a = 0u;
+                for (int32_t ky = 0; ky < step; ++ky) {
+                    const uint8_t* ar = raw_a + static_cast<size_t>(sy0 + ky) * 32u;
+                    for (int32_t kx = 0; kx < step; ++kx) {
+                        const int32_t sx = sx0 + kx;
+                        cnt_a += (ar[sx >> 3] >> (7 - (sx & 7))) & 1u;
+                    }
+                }
+                drow[ox] = static_cast<uint8_t>((cnt_a * 255u + half_area) / area);
+            }
+        }
+    }
+
     using TeLockReadFn   = const uint8_t*(__fastcall*)(void*);
     using TeUnlockReadFn = void(__fastcall*)(void*);
 
@@ -379,29 +569,31 @@ public:
         int32_t&        out_ty,
         int32_t&        out_abpp,
         int32_t&        out_rbpp,
+        int32_t&        out_bit1,
         int32_t&        out_def_fill,
         const uint8_t*& out_te_beg,
         size_t&         out_n_tiles
     ) noexcept {
-        out_w = out_h = out_tx = out_ty = out_abpp = out_rbpp = out_def_fill = 0;
+        out_w = out_h = out_tx = out_ty = out_abpp = out_rbpp = out_bit1 = out_def_fill = 0;
         out_te_beg = nullptr;
         out_n_tiles = 0u;
         if (!off_ptr) return false;
         __try {
             const auto* off = reinterpret_cast<const uint8_t*>(off_ptr);
-            const int32_t w   = *reinterpret_cast<const int32_t*>(off + 0x60);
-            const int32_t h   = *reinterpret_cast<const int32_t*>(off + 0x64);
-            const int32_t tx  = *reinterpret_cast<const int32_t*>(off + 0x90);
-            const int32_t ty  = *reinterpret_cast<const int32_t*>(off + 0x94);
-            const int32_t ab  = *reinterpret_cast<const int32_t*>(off + 0x9C);
-            const int32_t rb  = *reinterpret_cast<const int32_t*>(off + 0xA0);
-            const int32_t tw  = *reinterpret_cast<const int32_t*>(off + 0xC0);
-            const int32_t th  = *reinterpret_cast<const int32_t*>(off + 0xC4);
-            const int32_t wsh = *reinterpret_cast<const int32_t*>(off + 0xC8);
-            const int32_t hsh = *reinterpret_cast<const int32_t*>(off + 0xCC);
-            const int32_t df  = *reinterpret_cast<const int32_t*>(off + 0xD8);
-            const auto*   tb  = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
-            const auto*   te  = *reinterpret_cast<const uint8_t* const*>(off + 0x108);
+            const int32_t w    = *reinterpret_cast<const int32_t*>(off + 0x60);
+            const int32_t h    = *reinterpret_cast<const int32_t*>(off + 0x64);
+            const int32_t tx   = *reinterpret_cast<const int32_t*>(off + 0x90);
+            const int32_t ty   = *reinterpret_cast<const int32_t*>(off + 0x94);
+            const int32_t ab   = *reinterpret_cast<const int32_t*>(off + 0x9C);
+            const int32_t rb   = *reinterpret_cast<const int32_t*>(off + 0xA0);
+            const int32_t tw   = *reinterpret_cast<const int32_t*>(off + 0xC0);
+            const int32_t th   = *reinterpret_cast<const int32_t*>(off + 0xC4);
+            const int32_t wsh  = *reinterpret_cast<const int32_t*>(off + 0xC8);
+            const int32_t hsh  = *reinterpret_cast<const int32_t*>(off + 0xCC);
+            const int32_t bit1 = *reinterpret_cast<const int32_t*>(off + 0xD0);
+            const int32_t df   = *reinterpret_cast<const int32_t*>(off + 0xD8);
+            const auto*   tb   = *reinterpret_cast<const uint8_t* const*>(off + 0x100);
+            const auto*   te   = *reinterpret_cast<const uint8_t* const*>(off + 0x108);
             if (w <= 0 || h <= 0 || tx <= 0 || ty <= 0 || tw != 256 || th != 256 || wsh != 8 || hsh != 8) {
                 return false;
             }
@@ -411,7 +603,7 @@ public:
             const size_t nt = bytes / 0x48u;
             if (nt < static_cast<size_t>(tx) * static_cast<size_t>(ty)) return false;
             out_w = w; out_h = h; out_tx = tx; out_ty = ty;
-            out_abpp = ab; out_rbpp = rb; out_def_fill = df;
+            out_abpp = ab; out_rbpp = rb; out_bit1 = bit1; out_def_fill = df;
             out_te_beg = tb; out_n_tiles = nt;
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -552,10 +744,10 @@ public:
         const uint8_t lk = lod.k;
         // Fast Path 1: Exact LOD offscreen exists and tile is clean (or lod == 0)
         if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
-            int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+            int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
             const uint8_t* te_beg = nullptr;
             size_t n_tiles = 0u;
-            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) {
+            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
                 if (tile.x >= 0 && tile.y >= 0 && tile.x < tx_n && tile.y < ty_n) {
                     const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
                     uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
@@ -569,7 +761,7 @@ public:
                             out_meta.all_opaque   = (sd.def_fill == 255u);
                             return true;
                         }
-                        if (pack_single_color_tile_seh(te, abpp, rbpp, dst_bgra, dst_stride_px)) {
+                        if (pack_single_color_tile_seh(te, abpp, rbpp, bit1, dst_bgra, dst_stride_px)) {
                             gp::analyze_bgra_tile_facts(
                                 dst_bgra, dst_stride_px,
                                 out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra, out_meta.all_opaque
@@ -615,10 +807,10 @@ public:
 
         const uint8_t lk = lod.k;
         if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
-            int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+            int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
             const uint8_t* te_beg = nullptr;
             size_t n_tiles = 0u;
-            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) {
+            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
                 if (tile.x >= 0 && tile.y >= 0 && tile.x < tx_n && tile.y < ty_n) {
                     const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
                     uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
@@ -630,7 +822,7 @@ public:
                             out_meta.uniform_a = da;
                             return true;
                         }
-                        if (pack_single_mask_tile_seh(te, abpp, dst_a8, dst_stride)) {
+                        if (pack_single_mask_tile_seh(te, abpp, bit1, dst_a8, dst_stride)) {
                             gp::analyze_mask_tile_facts(dst_a8, dst_stride, out_meta.uniform, out_meta.uniform_a);
                             return true;
                         }
@@ -676,10 +868,10 @@ private:
     // (if Level-0 has occupied pixels in that child) actually allocated (`tb != 0`) before that level
     // can feed a 2x box downsample instead of Level-0.
     static bool children_clean_seh(const gp::SurfaceDesc& sd, uint8_t src_k, const void* lvl_off, int32_t cx0, int32_t cy0) noexcept {
-        int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+        int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
-        if (!read_offscreen_grid_seh(lvl_off, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) return false;
+        if (!read_offscreen_grid_seh(lvl_off, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) return false;
         for (int32_t y = cy0; y < cy0 + 2; ++y) {
             for (int32_t x = cx0; x < cx0 + 2; ++x) {
                 if (x < 0 || y < 0 || x >= tx_n || y >= ty_n) continue;
@@ -712,10 +904,10 @@ private:
 
         // 1. Check native LOD offscreen if present and clean
         if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
-            int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+            int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
             const uint8_t* te_beg = nullptr;
             size_t n_tiles = 0u;
-            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) {
+            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
                 if (tile.x >= tx_n || tile.y >= ty_n) return false;
                 const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
@@ -741,10 +933,10 @@ private:
             }
             const uint8_t src_k = downsample_src_level(sd, lk, tile);
             if (out_ds_src) *out_ds_src = src_k;
-            int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
+            int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, bit1, df;
             const uint8_t* te_beg = nullptr;
             size_t n_tiles = 0u;
-            if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+            if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
                 return false;
             }
             const int32_t s = 1 << (lk - src_k);
@@ -790,18 +982,23 @@ private:
         const uint8_t* te,
         int32_t        abpp,
         int32_t        rbpp,
+        int32_t        bit1,
         uint32_t*      dst_bgra,
         uint32_t       dst_stride_px
     ) const noexcept {
         __try {
             const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
             if (!raw) return false;
-            if (abpp == 1 && rbpp == 4) {
+            if (bit1 == 1 && abpp == 1 && rbpp == 0) {
+                pack_1bit_alpha_tile(raw, dst_bgra, dst_stride_px);
+            } else if (bit1 == 1 && abpp == 1 && rbpp == 1) {
+                pack_1bit_gray_alpha_tile(raw, dst_bgra, dst_stride_px);
+            } else if (bit1 == 0 && abpp == 1 && rbpp == 4) {
                 gpu_bicubic_pack_csp_tile_bgra32(
                     raw, 256, 1024, 65536, 4, 3,
                     reinterpret_cast<uint8_t*>(dst_bgra), dst_stride_px * 4u
                 );
-            } else if (abpp == 0 && rbpp == 4) {
+            } else if (bit1 == 0 && abpp == 0 && rbpp == 4) {
                 const __m256i v_a = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
                 for (int32_t y = 0; y < 256; ++y) {
                     const uint8_t* sr = raw + static_cast<size_t>(y) * 1024u;
@@ -811,7 +1008,7 @@ private:
                         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dr + x), _mm256_or_si256(bgrx, v_a));
                     }
                 }
-            } else if (abpp == 1 && rbpp == 1) {
+            } else if (bit1 == 0 && abpp == 1 && rbpp == 1) {
                 for (int32_t y = 0; y < 256; ++y) {
                     const uint8_t* sa = raw + static_cast<size_t>(y) * 256u;
                     const uint8_t* sg = raw + 65536u + static_cast<size_t>(y) * 256u;
@@ -821,7 +1018,7 @@ private:
                         dr[x] = g | (g << 8) | (g << 16) | (static_cast<uint32_t>(sa[x]) << 24);
                     }
                 }
-            } else if (abpp == 1 && rbpp == 0) {
+            } else if (bit1 == 0 && abpp == 1 && rbpp == 0) {
                 gpu_bicubic_pack_csp_tile_bgra32(
                     raw, 256, 0, 0, 0, 0,
                     reinterpret_cast<uint8_t*>(dst_bgra), dst_stride_px * 4u
@@ -840,15 +1037,22 @@ private:
     bool pack_single_mask_tile_seh(
         const uint8_t* te,
         int32_t        abpp,
+        int32_t        bit1,
         uint8_t*       dst_a8,
         uint32_t       dst_stride
     ) const noexcept {
-        if (abpp != 1) return false;
+        if (!is_e82_mask_format_supported(abpp, bit1)) return false;
         __try {
             const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
             if (!raw) return false;
-            for (int32_t y = 0; y < 256; ++y) {
-                std::memcpy(dst_a8 + static_cast<size_t>(y) * dst_stride, raw + static_cast<size_t>(y) * 256u, 256u);
+            if (bit1 == 1) {
+                for (int32_t y = 0; y < 256; ++y) {
+                    unpack_1bit_plane_row(raw + static_cast<size_t>(y) * 32u, dst_a8 + static_cast<size_t>(y) * dst_stride);
+                }
+            } else {
+                for (int32_t y = 0; y < 256; ++y) {
+                    std::memcpy(dst_a8 + static_cast<size_t>(y) * dst_stride, raw + static_cast<size_t>(y) * 256u, 256u);
+                }
             }
             fn_te_unlock_read_(const_cast<uint8_t*>(te));
             return true;
@@ -867,10 +1071,10 @@ private:
         uint8_t                src_k = 0u
     ) const noexcept {
         if (src_k >= lk || src_k >= sd.num_levels || !sd.levels[src_k].offscreen) src_k = 0u;
-        int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
+        int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, bit1, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
-        if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+        if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
             return false;
         }
         const uint32_t def_fill_px = (sd.def_fill != 0u) ? ((static_cast<uint32_t>(sd.def_fill) << 24) | 0x00FFFFFFu) : 0u;
@@ -896,7 +1100,7 @@ private:
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
                 const int32_t dx_base = (lx - bx0) * sub;
                 downsample_one_l0_color_tile_seh(
-                    te, abpp, rbpp, step, sub, area, half_area,
+                    te, abpp, rbpp, bit1, step, sub, area, half_area,
                     dst_bgra + static_cast<size_t>(dy_base) * dst_stride_px + dx_base,
                     dst_stride_px
                 );
@@ -909,6 +1113,7 @@ private:
         const uint8_t* te,
         int32_t        abpp,
         int32_t        rbpp,
+        int32_t        bit1,
         int32_t        step,
         int32_t        sub,
         uint32_t       area,
@@ -919,7 +1124,11 @@ private:
         __try {
             const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
             if (!raw) return false;
-            if (abpp == 1 && rbpp == 4) {
+            if (bit1 == 1 && abpp == 1 && rbpp == 0) {
+                downsample_1bit_mono_alpha_block(raw, step, sub, area, half_area, dst_sub, dst_stride_px);
+            } else if (bit1 == 1 && abpp == 1 && rbpp == 1) {
+                downsample_1bit_gray_alpha_block(raw, step, sub, area, half_area, dst_sub, dst_stride_px);
+            } else if (bit1 == 0 && abpp == 1 && rbpp == 4) {
                 const uint8_t* a_plane   = raw;
                 const uint8_t* rgb_plane = raw + 65536u;
                 for (int32_t oy = 0; oy < sub; ++oy) {
@@ -956,7 +1165,7 @@ private:
                         }
                     }
                 }
-            } else if (abpp == 0 && rbpp == 4) {
+            } else if (bit1 == 0 && abpp == 0 && rbpp == 4) {
                 for (int32_t oy = 0; oy < sub; ++oy) {
                     const int32_t sy0 = oy * step;
                     uint32_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride_px;
@@ -977,7 +1186,7 @@ private:
                         drow[ox] = ob | (og << 8) | (or_ << 16) | 0xFF000000u;
                     }
                 }
-            } else if (abpp == 1 && rbpp == 1) {
+            } else if (bit1 == 0 && abpp == 1 && rbpp == 1) {
                 const uint8_t* a_plane = raw;
                 const uint8_t* g_plane = raw + 65536u;
                 for (int32_t oy = 0; oy < sub; ++oy) {
@@ -1004,7 +1213,7 @@ private:
                         }
                     }
                 }
-            } else if (abpp == 1 && rbpp == 0) {
+            } else if (bit1 == 0 && abpp == 1 && rbpp == 0) {
                 // Alpha-only / monochrome tile: matches pack_single_color_tile_seh (0x00FFFFFF | A << 24).
                 downsample_mono_alpha_block(raw, step, sub, area, half_area, dst_sub, dst_stride_px);
             }
@@ -1024,10 +1233,10 @@ private:
         uint8_t                src_k = 0u
     ) const noexcept {
         if (src_k >= lk || src_k >= sd.num_levels || !sd.levels[src_k].offscreen) src_k = 0u;
-        int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, df;
+        int32_t w0, h0, tx0_n, ty0_n, abpp, rbpp, bit1, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
-        if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, df, te_beg, n_tiles)) {
+        if (!read_offscreen_grid_seh(sd.levels[src_k].offscreen, w0, h0, tx0_n, ty0_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
             return false;
         }
         const uint8_t da = sd.def_fill;
@@ -1051,7 +1260,7 @@ private:
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
                 downsample_one_l0_mask_tile_seh(
-                    te, step, sub, area, half_area,
+                    te, bit1, step, sub, area, half_area,
                     dst_a8 + static_cast<size_t>(dy_base) * dst_stride + (lx - bx0) * sub,
                     dst_stride
                 );
@@ -1062,6 +1271,7 @@ private:
 
     bool downsample_one_l0_mask_tile_seh(
         const uint8_t* te,
+        int32_t        bit1,
         int32_t        step,
         int32_t        sub,
         uint32_t       area,
@@ -1072,17 +1282,21 @@ private:
         __try {
             const uint8_t* raw = fn_te_lock_read_(const_cast<uint8_t*>(te));
             if (!raw) return false;
-            for (int32_t oy = 0; oy < sub; ++oy) {
-                const int32_t sy0 = oy * step;
-                uint8_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride;
-                for (int32_t ox = 0; ox < sub; ++ox) {
-                    const int32_t sx0 = ox * step;
-                    uint32_t sa = 0u;
-                    for (int32_t ky = 0; ky < step; ++ky) {
-                        const uint8_t* ar = raw + static_cast<size_t>(sy0 + ky) * 256u + sx0;
-                        for (int32_t kx = 0; kx < step; ++kx) sa += ar[kx];
+            if (bit1 == 1) {
+                downsample_1bit_mask_block(raw, step, sub, area, half_area, dst_sub, dst_stride);
+            } else {
+                for (int32_t oy = 0; oy < sub; ++oy) {
+                    const int32_t sy0 = oy * step;
+                    uint8_t* drow = dst_sub + static_cast<size_t>(oy) * dst_stride;
+                    for (int32_t ox = 0; ox < sub; ++ox) {
+                        const int32_t sx0 = ox * step;
+                        uint32_t sa = 0u;
+                        for (int32_t ky = 0; ky < step; ++ky) {
+                            const uint8_t* ar = raw + static_cast<size_t>(sy0 + ky) * 256u + sx0;
+                            for (int32_t kx = 0; kx < step; ++kx) sa += ar[kx];
+                        }
+                        drow[ox] = static_cast<uint8_t>((sa + half_area) / area);
                     }
-                    drow[ox] = static_cast<uint8_t>((sa + half_area) / area);
                 }
             }
             fn_te_unlock_read_(const_cast<uint8_t*>(te));
@@ -1094,10 +1308,10 @@ private:
 
     static bool te_clean_at_seh(const void* lvl_off, int32_t tx, int32_t ty, bool& out_clean) noexcept {
         out_clean = false;
-        int32_t w, h, tx_n, ty_n, abpp, rbpp, df;
+        int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
-        if (!read_offscreen_grid_seh(lvl_off, w, h, tx_n, ty_n, abpp, rbpp, df, te_beg, n_tiles)) return false;
+        if (!read_offscreen_grid_seh(lvl_off, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) return false;
         if (tx < 0 || ty < 0 || tx >= tx_n || ty >= ty_n) { out_clean = true; return true; } // outside grid: nothing to render
         __try {
             out_clean = csp_tile_entry_is_clean(te_beg + static_cast<size_t>(ty * tx_n + tx) * 0x48u);
@@ -1623,6 +1837,8 @@ private:
         int32_t  off[8]{};                     // [+0x180, +0x184, +0x188, +0x18C, +0x190, +0x194, +0x198, +0x19C]
         // PR 1D Gate G3 property table (raw inputs of gp::resolve_colorize).
         gp::ColorizeInputs cz{};
+        // Issue #109: exact rbpp from [layer+0x88]->+0xA0 or mipmap Level-0 ->+0xA0 (default 4, never falsely 0).
+        uint32_t inferred_rbpp = 4u;
     };
 
     static void read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
@@ -1769,17 +1985,111 @@ private:
             const bool m5e1 = (fn_get_prop_int_(ml, 0x5E1, &iv) != 0 && iv == 1);
             c.mask_thr_src = m5e0 || m5e1;
         }
-        uint32_t f160 = 0u, f168 = 0u, fmt88 = 0u;
+        uint32_t f160 = 0u, f168 = 0u, fmt88 = 0u, rbpp88 = 0u;
         if (read_u32_seh(layer + 0x160, f160)) c.flag160_1 = (f160 & 1u) != 0u;
         if (read_u32_seh(layer + 0x168, f168)) c.flag168_400 = (f168 & 0x400u) != 0u;
         const uint8_t* off88 = nullptr;
+        p.inferred_rbpp = 4u;
         if (read_ptr_at_seh(layer + 0x88, off88) && off88 && read_u32_seh(off88 + 0x98, fmt88)) {
             c.fmt_has_color = (fmt88 & 0x70u) != 0u;
+            if (read_u32_seh(off88 + 0xA0, rbpp88)) {
+                p.inferred_rbpp = rbpp88;
+            } else {
+                const uint32_t cf = fmt88 & 0x70u;
+                p.inferred_rbpp = (cf == 0x10u) ? 1u : ((cf == 0x20u || cf == 0x40u) ? 4u : 0u);
+            }
+        } else if (p.mipmap) {
+            uint32_t l0_rbpp = 4u, l0_fmt = 0u;
+            if (read_mipmap_l0_fmt_seh(p.mipmap, l0_fmt, l0_rbpp)) {
+                p.inferred_rbpp = l0_rbpp;
+                c.fmt_has_color = (l0_fmt & 0x70u) != 0u;
+            }
         }
         c.is_vector  = p.is_vector;
         c.has_fx_12c = p.is_fx_prop;
         c.opacity    = static_cast<uint16_t>(std::min<uint32_t>(p.opacity, 256u));
         c.blend_mode = static_cast<uint8_t>(std::min<uint32_t>(p.blend_mode, 255u));
+    }
+
+    static bool read_mipmap_l0_fmt_seh(const uint8_t* mipmap, uint32_t& out_fmt, uint32_t& out_rbpp) noexcept {
+        out_fmt = 0u; out_rbpp = 4u;
+        if (!mipmap) return false;
+        __try {
+            const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x68);
+            const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap + 0x70);
+            if (!beg || end <= beg || !beg[0].ptr) return false;
+            const auto* lvl0 = reinterpret_cast<const uint8_t*>(beg[0].ptr);
+            const auto* off0 = *reinterpret_cast<const uint8_t* const*>(lvl0 + 0x68);
+            if (!off0) return false;
+            out_fmt  = *reinterpret_cast<const uint32_t*>(off0 + 0x98);
+            out_rbpp = *reinterpret_cast<const uint32_t*>(off0 + 0xA0);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool has_distinct_two_masks_seh(const uint8_t* mask_c8, const uint8_t* mask_98) noexcept {
+        if (!mask_c8 || !mask_98) return false;
+        __try {
+            const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mask_c8 + 0x68);
+            const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(mask_c8 + 0x70);
+            if (beg && end > beg && beg[0].ptr) {
+                const auto* lvl0 = reinterpret_cast<const uint8_t*>(beg[0].ptr);
+                const auto* off0 = *reinterpret_cast<const uint8_t* const*>(lvl0 + 0x68);
+                if (off0 == mask_98) return false; // +0x98 is Level-0 offscreen of +0xC8
+            }
+            const auto* m_mip = *reinterpret_cast<const uint8_t* const*>(mask_98 + 0xB8);
+            if (!gp::mask98_is_distinct(reinterpret_cast<uintptr_t>(mask_c8), reinterpret_cast<uintptr_t>(m_mip))) {
+                return false;
+            }
+            if (m_mip && beg && end > beg && beg[0].ptr) {
+                const auto* mbeg = *reinterpret_cast<const BoostSharedPtr* const*>(m_mip + 0x68);
+                const auto* mend = *reinterpret_cast<const BoostSharedPtr* const*>(m_mip + 0x70);
+                if (mbeg && mend > mbeg && mbeg[0].ptr) {
+                    const auto* off0_a = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(beg[0].ptr) + 0x68);
+                    const auto* off0_b = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(mbeg[0].ptr) + 0x68);
+                    if (off0_a && off0_a == off0_b) return false;
+                }
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static uint32_t pack_bad_fmt_diag(
+        int32_t abpp, int32_t rbpp, int32_t bit1, int32_t tw, int32_t th,
+        int32_t w, int32_t h, int32_t tx, int32_t ty, const void* te_beg, bool is_mask
+    ) noexcept {
+        uint32_t p = ((bit1 != 0 ? 1u : 0u) << 16) |
+                     (static_cast<uint32_t>(abpp & 0xFF) << 8) |
+                     static_cast<uint32_t>(rbpp & 0xFF);
+        if (tw != 256 || th != 256)          p |= (1u << 24);
+        if (w <= 0 || h <= 0 || tx <= 0 || ty <= 0) p |= (1u << 25);
+        if (te_beg == nullptr)               p |= (1u << 26);
+        if (is_mask)                         p |= (1u << 27);
+        if (bit1 < 0 || bit1 > 1)            p |= (1u << 28);
+        return p;
+    }
+
+    static uint32_t pack_cz_diag(const gp::ColorizeInputs& ci, gp::ColorizeVerdict v, bool is_lazy) noexcept {
+        uint32_t p = static_cast<uint32_t>(v) & 3u;
+        p |= (ci.rbpp & 0xFu) << 2;
+        if (ci.layer_color_on)               p |= (1u << 6);
+        if (ci.tone_on)                      p |= (1u << 7);
+        p |= (static_cast<uint32_t>(ci.tone[0]) & 7u) << 8;
+        if (ci.tone[7] != 0)                 p |= (1u << 11);
+        if (ci.has_mask)                     p |= (1u << 12);
+        if (ci.multi_mask)                   p |= (1u << 13);
+        if (ci.mask_thr_src)                 p |= (1u << 14);
+        if (ci.flag160_1)                    p |= (1u << 15);
+        if (ci.flag168_400)                  p |= (1u << 16);
+        if (ci.has_fx_12c)                   p |= (1u << 17);
+        if (ci.has_5dd)                      p |= (1u << 18);
+        if (is_lazy)                         p |= (1u << 19);
+        p |= (static_cast<uint32_t>(ci.blend_mode) & 0xFFu) << 20;
+        return p;
     }
 
     static bool copy_bytes_seh(const uint8_t* src, void* dst, size_t n) noexcept {
@@ -1860,7 +2170,6 @@ private:
                 p.is_fx_prop = (ok_fx != 0 && sp_fx.ptr != nullptr);
                 if (sp_fx.ptr || sp_fx.ctrl) fn_sp_dtor_(&sp_fx);
             }
-            read_colorize_inputs(layer, p);
 
             if (p.prop_840 != 0 && !p.is_3d) {
                 BoostSharedPtr sp_xf{ nullptr, nullptr };
@@ -1903,6 +2212,7 @@ private:
                     }
                 }
             }
+            read_colorize_inputs(layer, p);
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -1923,10 +2233,17 @@ private:
                 off0 = mipmap_or_off;
             }
             if (off0 != reinterpret_cast<const uint8_t*>(sd.levels[0].offscreen)) return false;
-            const int32_t w   = *reinterpret_cast<const int32_t*>(off0 + 0x60);
-            const int32_t h   = *reinterpret_cast<const int32_t*>(off0 + 0x64);
-            const auto* te_b  = *reinterpret_cast<const uint8_t* const*>(off0 + 0x100);
-            return (w == sd.levels[0].w && h == sd.levels[0].h && te_b == sd.levels[0].te_beg);
+            const int32_t w    = *reinterpret_cast<const int32_t*>(off0 + 0x60);
+            const int32_t h    = *reinterpret_cast<const int32_t*>(off0 + 0x64);
+            const int32_t abpp = *reinterpret_cast<const int32_t*>(off0 + 0x9C);
+            const int32_t rbpp = *reinterpret_cast<const int32_t*>(off0 + 0xA0);
+            const int32_t bit1 = *reinterpret_cast<const int32_t*>(off0 + 0xD0);
+            const auto* te_b   = *reinterpret_cast<const uint8_t* const*>(off0 + 0x100);
+            const uint32_t fsig = ((bit1 != 0 ? 1u : 0u) << 16) |
+                                  (static_cast<uint32_t>(abpp & 0xFF) << 8) |
+                                  static_cast<uint32_t>(rbpp & 0xFF);
+            return (w == sd.levels[0].w && h == sd.levels[0].h &&
+                    te_b == sd.levels[0].te_beg && fsig == sd.levels[0].format_sig);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
@@ -1953,9 +2270,11 @@ private:
         size_t           occ_cap_bits,
         OccScan&         out_occ,
         bool&            out_format_bad,
-        bool             lazy = false
+        bool             lazy = false,
+        uint32_t*        out_bad_fmt_pack = nullptr
     ) const noexcept {
         out_occ = OccScan::None;
+        if (out_bad_fmt_pack) *out_bad_fmt_pack = 0u;
         __try {
             if (is_mipmap) {
                 const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(mipmap_or_off + 0x68);
@@ -1982,16 +2301,35 @@ private:
                     const int32_t df   = *reinterpret_cast<const int32_t*>(off + 0xD8);
                     const uint8_t da   = (df != 0 && fn_get_def_alpha_) ? static_cast<uint8_t>(fn_get_def_alpha_(const_cast<uint8_t*>(off)) & 0xFF) : 0u;
                     li.def_fill   = da;
-                    li.format_sig = (static_cast<uint32_t>(abpp & 0xFF) << 8) | static_cast<uint32_t>(rbpp & 0xFF);
+                    li.format_sig = ((bit1 != 0 ? 1u : 0u) << 16) |
+                                    (static_cast<uint32_t>(abpp & 0xFF) << 8) |
+                                    static_cast<uint32_t>(rbpp & 0xFF);
                     li.valid      = (li.w > 0 && li.h > 0 && li.tiles_x > 0 && li.tiles_y > 0 && tw == 256 && th == 256 && li.te_beg != nullptr);
+                    const bool fmt_ok = is_mask ? is_e82_mask_format_supported(abpp, bit1)
+                                                : is_e82_color_format_supported(abpp, rbpp, bit1);
                     if (i == 0) {
-                        if (!li.valid) { out_format_bad = true; return false; }
-                        if (is_mask) {
-                            if (abpp != 1 || bit1 != 0) { out_format_bad = true; return false; }
-                        } else {
-                            if (!is_e82_color_format_supported(abpp, rbpp, bit1)) { out_format_bad = true; return false; }
+                        if (!li.valid) {
+                            if (is_e82_empty_eager_color_offscreen(is_mask, lazy, li.w, li.h, li.tiles_x, li.tiles_y, tw, th, li.te_beg, da)) {
+                                out_format_bad = false; // empty 0-tile eager color offscreen -> skip cleanly
+                                return false;
+                            }
+                            if (out_bad_fmt_pack) {
+                                *out_bad_fmt_pack = pack_bad_fmt_diag(abpp, rbpp, bit1, tw, th, li.w, li.h, li.tiles_x, li.tiles_y, li.te_beg, is_mask);
+                            }
+                            out_format_bad = true;
+                            return false;
+                        }
+                        if (!fmt_ok) {
+                            if (out_bad_fmt_pack) {
+                                *out_bad_fmt_pack = pack_bad_fmt_diag(abpp, rbpp, bit1, tw, th, li.w, li.h, li.tiles_x, li.tiles_y, li.te_beg, is_mask);
+                            }
+                            out_format_bad = true;
+                            return false;
                         }
                         sd.def_fill = da;
+                    } else if (!fmt_ok) {
+                        // Unsupported native mip level -> mark invalid so CspTileDataSource box-downsamples from L0.
+                        li.valid = false;
                     }
                     ++sd.num_levels;
                 }
@@ -2008,12 +2346,34 @@ private:
                 const int32_t rbpp = *reinterpret_cast<const int32_t*>(off + 0xA0);
                 const int32_t tw   = *reinterpret_cast<const int32_t*>(off + 0xC0);
                 const int32_t th   = *reinterpret_cast<const int32_t*>(off + 0xC4);
+                const int32_t bit1 = *reinterpret_cast<const int32_t*>(off + 0xD0);
                 const int32_t df   = *reinterpret_cast<const int32_t*>(off + 0xD8);
                 const uint8_t da   = (df != 0 && fn_get_def_alpha_) ? static_cast<uint8_t>(fn_get_def_alpha_(const_cast<uint8_t*>(off)) & 0xFF) : 0u;
                 li.def_fill   = da;
-                li.format_sig = (static_cast<uint32_t>(abpp & 0xFF) << 8) | static_cast<uint32_t>(rbpp & 0xFF);
+                li.format_sig = ((bit1 != 0 ? 1u : 0u) << 16) |
+                                (static_cast<uint32_t>(abpp & 0xFF) << 8) |
+                                static_cast<uint32_t>(rbpp & 0xFF);
                 li.valid      = (li.w > 0 && li.h > 0 && li.tiles_x > 0 && li.tiles_y > 0 && tw == 256 && th == 256 && li.te_beg != nullptr);
-                if (!li.valid || (is_mask && abpp != 1)) { out_format_bad = true; return false; }
+                const bool fmt_ok = is_mask ? is_e82_mask_format_supported(abpp, bit1)
+                                            : is_e82_color_format_supported(abpp, rbpp, bit1);
+                if (!li.valid) {
+                    if (is_e82_empty_eager_color_offscreen(is_mask, lazy, li.w, li.h, li.tiles_x, li.tiles_y, tw, th, li.te_beg, da)) {
+                        out_format_bad = false;
+                        return false;
+                    }
+                    if (out_bad_fmt_pack) {
+                        *out_bad_fmt_pack = pack_bad_fmt_diag(abpp, rbpp, bit1, tw, th, li.w, li.h, li.tiles_x, li.tiles_y, li.te_beg, is_mask);
+                    }
+                    out_format_bad = true;
+                    return false;
+                }
+                if (!fmt_ok) {
+                    if (out_bad_fmt_pack) {
+                        *out_bad_fmt_pack = pack_bad_fmt_diag(abpp, rbpp, bit1, tw, th, li.w, li.h, li.tiles_x, li.tiles_y, li.te_beg, is_mask);
+                    }
+                    out_format_bad = true;
+                    return false;
+                }
                 sd.def_fill   = da;
                 sd.num_levels = 1u;
             }
@@ -2073,10 +2433,12 @@ private:
         bool&             out_format_bad,
         bool              allow_cache = false,
         uint64_t*         cache_hits = nullptr,
-        const LazyReg*    lazy = nullptr
+        const LazyReg*    lazy = nullptr,
+        uint32_t*         out_bad_fmt_pack = nullptr
     ) const noexcept {
         out_sid = gp::SurfaceId{ 0u };
         out_format_bad = false;
+        if (out_bad_fmt_pack) *out_bad_fmt_pack = 0u;
         if (!mipmap_or_off) return false;
         // Lazy surfaces are never served from / stored in surface_cache_: their logical occupancy (dirty
         // bits) changes without any Level-0 TileEntry-array change.
@@ -2101,7 +2463,7 @@ private:
         if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
         std::fill(occ_scratch_.begin(), occ_scratch_.end(), 0ULL);
         OccScan occ = OccScan::None;
-        if (!read_surface_levels_seh(mipmap_or_off, is_mipmap, is_mask, sd, occ_scratch_.data(), kOccCapBits, occ, out_format_bad, lazy != nullptr)) {
+        if (!read_surface_levels_seh(mipmap_or_off, is_mipmap, is_mask, sd, occ_scratch_.data(), kOccCapBits, occ, out_format_bad, lazy != nullptr, out_bad_fmt_pack)) {
             return false;
         }
         if (lazy) {
@@ -2252,7 +2614,8 @@ private:
                 if (is_lz)                   fl |= (1u << 24);
                 return fl;
             };
-            auto apply_plan = [&](const gp::LayerPlan& pl, uint8_t branch, bool is_lz = false, bool lz_mask = false, bool wxf = false) noexcept -> void {
+            auto apply_plan = [&](const gp::LayerPlan& pl, uint8_t branch, bool is_lz = false, bool lz_mask = false, bool wxf = false,
+                                  uint32_t fmt_pack = 0u, uint32_t cz_pack = 0u) noexcept -> void {
                 ws.scene->ineligible.feature_mask       |= pl.inelig;
                 ws.scene->ineligible.blend_mask         |= pl.blend_mask;
                 ws.scene->ineligible.first_layer         = reinterpret_cast<uint64_t>(layer);
@@ -2262,6 +2625,8 @@ private:
                 ws.scene->ineligible.reject_layer_flags  = pack_rej_flags(is_lz, lz_mask, wxf);
                 ws.scene->ineligible.reject_is_fld       = lp.is_fld;
                 ws.scene->ineligible.reject_blend        = lp.blend_mode;
+                ws.scene->ineligible.reject_fmt_pack     = fmt_pack;
+                ws.scene->ineligible.reject_cz_pack      = cz_pack;
                 const uintptr_t cb50_u = reinterpret_cast<uintptr_t>(lp.cb50);
                 ws.scene->ineligible.reject_cb50_rva     = (cb50_u >= exe_base_ && (cb50_u - exe_base_) < 0x20000000u)
                     ? static_cast<uint32_t>(cb50_u - exe_base_) : 0u;
@@ -2341,17 +2706,20 @@ private:
                     facts.has_world_xform  = !node_xf.is_identity();
                     facts.has_mask_surface = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
                     facts.lazy_feature     = lazy_feat;
+                    uint32_t cz_pack = 0u;
                     {
                         gp::ColorizeInputs ci = lp.cz;
-                        ci.rbpp     = ci.fmt_has_color ? 4u : 0u;
-                        ci.has_mask = facts.has_mask_surface;
+                        ci.rbpp       = lp.inferred_rbpp;
+                        ci.has_mask   = facts.has_mask_surface;
+                        ci.multi_mask = mask_on && has_distinct_two_masks_seh(lp.mask_c8, lp.mask_98);
                         gp::ColorizeSpec cz{};
                         const gp::ColorizeVerdict v = gp::resolve_colorize(ci, cz);
+                        cz_pack = pack_cz_diag(ci, v, is_lazy);
                         if (is_lazy && v != gp::ColorizeVerdict::Plain) {
                             gp::LayerPlan r{};
                             r.action = gp::PlanAction::Reject;
                             r.inelig = gp::kIneligLayerFx5DE;
-                            apply_plan(r, 7u, is_lazy, lazy_mask, facts.has_world_xform);
+                            apply_plan(r, 7u, is_lazy, lazy_mask, facts.has_world_xform, 0u, cz_pack);
                             return false;
                         }
                         facts.colorize_verdict = v;
@@ -2361,7 +2729,7 @@ private:
                         facts.colorize_mono    = (ci.rbpp == 0u);
                     }
                     plan = gp::plan_layer(facts, policy_);
-                    if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform); return false; }
+                    if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform, 0u, cz_pack); return false; }
                 }
                 continue;
             }
@@ -2373,6 +2741,7 @@ private:
             // legacy fallback and only kept as a secondary slot when it resolves to a DIFFERENT surface.
             gp::SurfaceId m0_sid{ 0u }, m1_sid{ 0u };
             bool mask_fmt_bad = false;
+            uint32_t mask_bad_fmt = 0u;
             int32_t lazy_mox = lp.mask_ox, lazy_moy = lp.mask_oy;
             const uint8_t lazy_flags = (lp.prop_840 != 0) ? gp::kLazyAlwaysEnsure : 0u;
             if (lazy_mask) {
@@ -2381,13 +2750,13 @@ private:
                 lazy_moy = gp::lazy_mask_origin(lp.off[1], lp.off[3], lp.off[5], lp.off[7]);
                 LazyReg lr{ reinterpret_cast<uintptr_t>(layer), layer_ctrl, lazy_mox, lazy_moy, gp::kLazyAlwaysEnsure };
                 bool fb = false;
-                if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, false, nullptr, &lr)) {
+                if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, false, nullptr, &lr, &mask_bad_fmt)) {
                     if (fb) mask_fmt_bad = true; else return reject_lazy(4u, lazy_mask);
                 }
             } else if (mask_on) {
                 if (lp.mask_c8) {
                     bool fb = false;
-                    if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, ws.allow_surf_cache, ws.surf_cache_hits) && fb) {
+                    if (!register_surface_seh(lp.mask_c8, true, true, *ws.surfaces, m0_sid, fb, ws.allow_surf_cache, ws.surf_cache_hits, nullptr, &mask_bad_fmt) && fb) {
                         mask_fmt_bad = true;
                     }
                 }
@@ -2400,7 +2769,7 @@ private:
                         if (!read_ptr_at_seh(lp.mask_98 + 0xB8, m_mip)) return false;
                         if (gp::mask98_is_distinct(reinterpret_cast<uintptr_t>(lp.mask_c8), reinterpret_cast<uintptr_t>(m_mip))) {
                             bool fb = false;
-                            if (!register_surface_seh(m_mip ? m_mip : lp.mask_98, m_mip != nullptr, true, *ws.surfaces, m1_sid, fb, ws.allow_surf_cache, ws.surf_cache_hits) && fb) {
+                            if (!register_surface_seh(m_mip ? m_mip : lp.mask_98, m_mip != nullptr, true, *ws.surfaces, m1_sid, fb, ws.allow_surf_cache, ws.surf_cache_hits, nullptr, &mask_bad_fmt) && fb) {
                                 mask_fmt_bad = true;
                             }
                         } else {
@@ -2423,7 +2792,7 @@ private:
             facts.stage           = gp::PlanStage::Masks;
             facts.mask_format_bad = mask_fmt_bad;
             plan = gp::plan_layer(facts, policy_);
-            if (plan.rejected()) { apply_plan(plan, 5u, is_lazy, lazy_mask, false); return false; }
+            if (plan.rejected()) { apply_plan(plan, 5u, is_lazy, lazy_mask, false, mask_bad_fmt, 0u); return false; }
             if (is_paper || is_folder) ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
 
             const uint16_t eff_op = static_cast<uint16_t>(std::min<uint32_t>(lp.opacity, 256u));
@@ -2523,18 +2892,19 @@ private:
             const uint8_t* color_mip = is_lazy ? lp.cache_mipmap : lp.mipmap;
             facts.has_color_mipmap    = (color_mip != nullptr);
             gp::SurfaceId c_sid{ 0u };
+            uint32_t color_bad_fmt = 0u;
             if (!facts.leaf_fx_unsupported && facts.has_color_mipmap) {
                 bool fmt_bad = false;
                 if (is_lazy) {
                     LazyReg lr{ reinterpret_cast<uintptr_t>(layer), layer_ctrl, lp.cache_ox, lp.cache_oy, lazy_flags };
-                    facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, false, nullptr, &lr);
+                    facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, false, nullptr, &lr, &color_bad_fmt);
                 } else {
-                    facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits);
+                    facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits, nullptr, &color_bad_fmt);
                 }
                 facts.color_format_bad = !facts.color_registered && fmt_bad;
             }
             plan = gp::plan_layer(facts, policy_);
-            if (plan.rejected()) { apply_plan(plan, 6u, is_lazy, lazy_mask, false); return false; }
+            if (plan.rejected()) { apply_plan(plan, 6u, is_lazy, lazy_mask, false, color_bad_fmt, 0u); return false; }
             if (plan.skipped()) continue;
 
             gp::LayerState ls{};
@@ -2554,20 +2924,23 @@ private:
             facts.has_world_xform  = !node_xf.is_identity();
             facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
             facts.lazy_feature     = lazy_feat;
+            uint32_t cz_pack = 0u;
             {
-                // PR 1D: resolve CSP's PWBlockRender layer-color / tone setup for this leaf (Gate G3).
+                // PR 1D / 1E / 1F / Issue #109: resolve CSP's PWBlockRender layer-color / tone setup (Gate G3).
                 gp::ColorizeInputs ci = lp.cz;
                 const gp::SurfaceDesc* csd = ws.surfaces->get(c_sid);
-                ci.rbpp     = csd ? (csd->levels[0].format_sig & 0xFFu) : 4u;
-                ci.has_mask = facts.has_mask_surface;
+                ci.rbpp       = csd ? (csd->levels[0].format_sig & 0xFFu) : 4u;
+                ci.has_mask   = facts.has_mask_surface;
+                ci.multi_mask = m0_sid.valid() && m1_sid.valid();
                 gp::ColorizeSpec cz{};
                 gp::ColorizeVerdict v = gp::resolve_colorize(ci, cz);
+                cz_pack = pack_cz_diag(ci, v, is_lazy);
                 if (is_lazy && v != gp::ColorizeVerdict::Plain) {
                     // CSP-rendered lazy caches are not colorized by us (unverified) -> Stock.
                     gp::LayerPlan r{};
                     r.action = gp::PlanAction::Reject;
                     r.inelig = gp::kIneligLayerFx5DE;
-                    apply_plan(r, 7u, is_lazy, lazy_mask, facts.has_world_xform);
+                    apply_plan(r, 7u, is_lazy, lazy_mask, facts.has_world_xform, 0u, cz_pack);
                     return false;
                 }
                 facts.colorize_verdict = v;
@@ -2578,7 +2951,7 @@ private:
                 if (v == gp::ColorizeVerdict::Lowered) ls.colorize = cz;
             }
             plan = gp::plan_layer(facts, policy_);
-            if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform); return false; }
+            if (plan.rejected()) { apply_plan(plan, 7u, is_lazy, lazy_mask, facts.has_world_xform, 0u, cz_pack); return false; }
             ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
             if (is_lazy) {
                 gp::LazyLayerRef lz{};
@@ -2831,6 +3204,8 @@ public:
             last_main_renderer_.store(nullptr, std::memory_order_release);
         }
         clear_lazy_session_state();
+        last_logged_rej_key_ = 0ULL;
+        rej_log_count_       = 0u;
         const uint64_t dead_id = reinterpret_cast<uint64_t>(canvas_model);
         if (session_.doc_id == dead_id || last_rendered_doc_id_ == dead_id) {
             gp::SessionEffects eff{};
@@ -2886,6 +3261,8 @@ public:
         stats.last_play_reject_flags.store(scene_scratch_.ineligible.reject_layer_flags, std::memory_order_relaxed);
         stats.last_play_reject_cb50_rva.store(scene_scratch_.ineligible.reject_cb50_rva, std::memory_order_relaxed);
         stats.last_play_reject_depth.store(scene_scratch_.ineligible.reject_depth, std::memory_order_relaxed);
+        stats.last_play_reject_fmt.store(scene_scratch_.ineligible.reject_fmt_pack, std::memory_order_relaxed);
+        stats.last_play_reject_cz.store(scene_scratch_.ineligible.reject_cz_pack, std::memory_order_relaxed);
         note_lowering_telemetry(scene_scratch_);
 
         if (!eligible) {
@@ -2946,6 +3323,8 @@ public:
         interactive_mode_.store(0u, std::memory_order_relaxed);
         clear_lazy_session_state();
         release_adjust_session_state(); // PR 2A I-TEARDOWN: probe scratch dies on the UI thread
+        last_logged_rej_key_ = 0ULL;
+        rej_log_count_       = 0u;
         if (session_.phase == gp::SessionPhase::Idle) return;
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
@@ -3406,6 +3785,7 @@ public:
             note_lowering_telemetry(scene_scratch_);
 
             if (!eligible) {
+                log_rejection_once("paint", scene_scratch_.ineligible, l_vis, l_tot);
                 fallback_to_stock(doc_id, presenter);
                 return PaintVerdict::FallbackStock;
             }
@@ -3974,16 +4354,19 @@ private:
     void log_rejection_once(const char* src, const gp::Ineligible& in, uint32_t l_vis, uint32_t l_tot) noexcept {
         if (!sandbox_log_ || !in.any()) return;
         const uint64_t key = (in.first_layer ^ (static_cast<uint64_t>(in.feature_mask) << 3) ^
-                              (static_cast<uint64_t>(in.reject_branch) << 48));
+                              (static_cast<uint64_t>(in.reject_branch) << 48) ^
+                              (static_cast<uint64_t>(in.reject_fmt_pack) << 17) ^
+                              (static_cast<uint64_t>(in.reject_cz_pack) << 29));
         if (key == last_logged_rej_key_ || rej_log_count_ >= 16u) return;
         last_logged_rej_key_ = key;
         ++rej_log_count_;
-        char buf[320]{};
+        char buf[384]{};
         std::snprintf(buf, sizeof(buf),
-            "[E82-REJ] src=%s rej=0x%X br=%u feat=%u d=%u layers=%u/%u flg=0x%07X cb50=0x%X is_fld=0x%X blend=%u layer=%p",
+            "[E82-REJ] src=%s rej=0x%X br=%u feat=%u d=%u layers=%u/%u flg=0x%07X cb50=0x%X is_fld=0x%X blend=%u fmt=0x%X cz=0x%X layer=%p",
             src, in.feature_mask, static_cast<unsigned>(in.reject_branch), static_cast<unsigned>(in.reject_feature),
             static_cast<unsigned>(in.reject_depth), l_vis, l_tot, in.reject_layer_flags,
-            in.reject_cb50_rva, in.reject_is_fld, in.reject_blend, reinterpret_cast<void*>(in.first_layer));
+            in.reject_cb50_rva, in.reject_is_fld, in.reject_blend, in.reject_fmt_pack, in.reject_cz_pack,
+            reinterpret_cast<void*>(in.first_layer));
         sandbox_log_(buf);
     }
 
