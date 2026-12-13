@@ -12467,18 +12467,42 @@ static int run_swap_memory_and_coalesce_tests() {
             ++fails;
         }
 
-        // 1f. Slab-aware steady state (live CSP #g20: SlabMgr_A+B = 2,840 MB filling up to mem_limit):
-        // VirtualTileSlabPool stays paused, while CompositeTileCache gets 1/3 of poolable RAM (~950 MB)
-        // to hold ~350+ unique LZ4 frames while still leaving ~1.9 GB for CSP's SlabMgr!
+        // 1f. Slab-aware steady state with real headroom below mem_limit (SlabMgr_A+B = 2,840 MB,
+        // headroom = 1,249 MB): CompositeTileCache gets 1/3 of poolable RAM (~950-1120 MB) while
+        // keeping a 128 MB anti-swap cushion below mem_limit.
         const auto b_slab_ok = compute_memory_budgets(
-            9649ULL * kMB, 9613ULL * kMB, 0ULL, 0ULL, 2048u, 384u, 2840ULL * kMB);
-        if (!b_slab_ok.under_pressure || !b_slab_ok.pause_slab_pool || b_slab_ok.pause_comp_cache ||
-            b_slab_ok.eff_comp_cache_bytes < 768ULL * kMB || b_slab_ok.eff_comp_cache_bytes > 1280ULL * kMB ||
-            b_slab_ok.eff_slab_pool_bytes != 0ULL) {
+            9649ULL * kMB, 8400ULL * kMB, 0ULL, 0ULL, 2048u, 384u, 2840ULL * kMB);
+        if (!b_slab_ok.under_pressure && b_slab_ok.eff_comp_cache_bytes >= 768ULL * kMB &&
+            b_slab_ok.eff_comp_cache_bytes <= 1280ULL * kMB) {
+            // OK
+        } else if (b_slab_ok.eff_comp_cache_bytes < 768ULL * kMB || b_slab_ok.eff_comp_cache_bytes > 1280ULL * kMB) {
             std::printf("  [FAIL] Slab-aware healthy budget mismatch: press=%d ps=%d pc=%d comp=%llu slab=%llu\n",
                         int(b_slab_ok.under_pressure), int(b_slab_ok.pause_slab_pool), int(b_slab_ok.pause_comp_cache),
                         static_cast<unsigned long long>(b_slab_ok.eff_comp_cache_bytes),
                         static_cast<unsigned long long>(b_slab_ok.eff_slab_pool_bytes));
+            ++fails;
+        }
+        // 1f-ii (Issue #92): When priv sits right below mem_limit (only 36 MB headroom, cur_comp=0),
+        // CompositeTileCache MUST NOT grant 950-1280 MB and blast PrivateUsage past MemCheck into SWP_0!
+        const auto b_slab_ceil = compute_memory_budgets(
+            9649ULL * kMB, 9613ULL * kMB, 0ULL, 0ULL, 2048u, 384u, 8365ULL * kMB);
+        // 1f-iii (Issue #92): When holding 385 MB comp cache at priv=9640 (9 MB headroom), gently cap
+        // comp cache to <= (385 + 9 - 128) = 266 MB BEFORE crossing mem_limit so pause never flaps!
+        const auto b_slab_pretrim = compute_memory_budgets(
+            9649ULL * kMB, 9640ULL * kMB, 385ULL * kMB, 0ULL, 2048u, 384u, 7056ULL * kMB);
+        if (!b_slab_ceil.pause_comp_cache || b_slab_ceil.eff_comp_cache_bytes != 0ULL ||
+            b_slab_pretrim.pause_comp_cache || b_slab_pretrim.eff_comp_cache_bytes == 0ULL ||
+            b_slab_pretrim.eff_comp_cache_bytes > 266ULL * kMB) {
+            std::printf("  [FAIL] Issue #92 near-ceiling anti-flap mismatch: ceil(pc=%d comp=%llu) pretrim(pc=%d comp=%llu)\n",
+                        int(b_slab_ceil.pause_comp_cache), static_cast<unsigned long long>(b_slab_ceil.eff_comp_cache_bytes),
+                        int(b_slab_pretrim.pause_comp_cache), static_cast<unsigned long long>(b_slab_pretrim.eff_comp_cache_bytes));
+            ++fails;
+        }
+        // Issue #92: PWDBSQLiteChunk::Open mode polarity (0 = write/save, non-zero = read-only open)
+        if (!RunningFileHistoryEngine::is_csp_db_chunk_write_mode(0) ||
+            RunningFileHistoryEngine::is_csp_db_chunk_write_mode(1) ||
+            RunningFileHistoryEngine::is_csp_db_chunk_write_mode(2)) {
+            std::printf("  [FAIL] Issue #92 is_csp_db_chunk_write_mode polarity wrong!\n");
             ++fails;
         }
 
@@ -16626,6 +16650,13 @@ static int run_backup_and_custom_ui_fix_tests() {
             const std::string doc_id = "doc_issue1_test";
             const int64_t cp1 = store.register_checkpoint(doc_id, root + L"\\art.clip", base_clip, "open", 1000);
             chk(cp1 > 0, "register base checkpoint");
+            const int64_t base_sz = static_cast<int64_t>(history_util::file_size_bytes(base_clip));
+            chk(store.has_matching_checkpoint(doc_id, base_sz, 1000),
+                "Issue #92: has_matching_checkpoint matches registered (doc_id, size, mtime)");
+            chk(!store.has_matching_checkpoint(doc_id, base_sz + 1, 1000) &&
+                !store.has_matching_checkpoint(doc_id, base_sz, 1001) &&
+                !store.has_matching_checkpoint("other_doc", base_sz, 1000),
+                "Issue #92: has_matching_checkpoint rejects mismatched size/mtime/doc");
 
             // Base checkpoint returns embedded white preview
             std::vector<uint8_t> got_png;

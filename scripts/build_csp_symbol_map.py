@@ -130,7 +130,7 @@ SEED_HOOKS = {
     "PWDBSQLiteChunk::Close":          (0x4263940, 14),
     "PWDBSQLiteChunk::Open":           (0x4263D90, 15),
     "PWDBSQLiteChunk::ReadChunkSlot":  (0x42672F0, 19),
-    "PWDBSQLiteChunk::ExecChunkSqlRw": (0x426AB70, 15),
+    "PWDBSQLiteChunk::ExecChunkSqlRw": (0x426A110, 18),
 }
 
 # Canonical Internal Helper Registry
