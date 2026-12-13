@@ -148,36 +148,57 @@ public:
         }
     };
 
+    struct RelaxedFrameStamp {
+        std::atomic<uint64_t> val{ 0ULL };
+        RelaxedFrameStamp() noexcept = default;
+        explicit RelaxedFrameStamp(uint64_t v) noexcept : val(v) {}
+        RelaxedFrameStamp(const RelaxedFrameStamp& o) noexcept : val(o.val.load(std::memory_order_relaxed)) {}
+        RelaxedFrameStamp& operator=(const RelaxedFrameStamp& o) noexcept {
+            val.store(o.val.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
+        }
+        RelaxedFrameStamp& operator=(uint64_t v) noexcept {
+            val.store(v, std::memory_order_relaxed);
+            return *this;
+        }
+        uint64_t load() const noexcept { return val.load(std::memory_order_relaxed); }
+        void touch(uint64_t f) noexcept {
+            if (val.load(std::memory_order_relaxed) != f) {
+                val.store(f, std::memory_order_relaxed);
+            }
+        }
+    };
+
     struct ColorSlot {
-        PageRef      ref = PageRef::transparent();
-        PageKey      key{};
-        TileIdentity id{};
-        uint64_t     id_hash     = 0ULL;
-        uint64_t     last_frame  = 0ULL;
-        uint32_t     solid_bgra  = 0u;
-        bool         occupied    = false;
-        bool         all_opaque  = false;
-        bool         is_uniform  = false;
-        bool         is_empty    = false;
+        PageRef           ref = PageRef::transparent();
+        PageKey           key{};
+        TileIdentity      id{};
+        uint64_t          id_hash     = 0ULL;
+        RelaxedFrameStamp last_frame{};
+        uint32_t          solid_bgra  = 0u;
+        bool              occupied    = false;
+        bool              all_opaque  = false;
+        bool              is_uniform  = false;
+        bool              is_empty    = false;
     };
 
     struct MaskSlot {
-        PageRef      ref = PageRef::transparent();
-        PageKey      key{};
-        TileIdentity id{};
-        uint64_t     id_hash    = 0ULL;
-        uint64_t     last_frame = 0ULL;
-        uint8_t      uniform_a  = 0u;
-        bool         occupied   = false;
-        bool         is_uniform = false;
+        PageRef           ref = PageRef::transparent();
+        PageKey           key{};
+        TileIdentity      id{};
+        uint64_t          id_hash    = 0ULL;
+        RelaxedFrameStamp last_frame{};
+        uint8_t           uniform_a  = 0u;
+        bool              occupied   = false;
+        bool              is_uniform = false;
     };
 
     struct MemoSlot {
-        PageRef    ref = PageRef::transparent();
-        ContentKey key{};
-        uint64_t   last_frame = 0ULL;
-        bool       occupied   = false;
-        bool       committed  = false;
+        PageRef           ref = PageRef::transparent();
+        ContentKey        key{};
+        RelaxedFrameStamp last_frame{};
+        bool              occupied   = false;
+        bool              committed  = false;
     };
 
     void bind_device(ID3D11Device* dev, ID3D11DeviceContext* ctx, uint64_t vram_budget_bytes) noexcept {
@@ -199,6 +220,14 @@ public:
         cur_surfaces_ = surfaces;
         cur_src_      = src;
         cur_frame_    = frame_no;
+    }
+
+    // Must be called on the D3D11 owner thread BEFORE spawning parallel compile_frame workers
+    // so workers never lazily create D3D11 memo textures off-thread!
+    void prepare_parallel_compile(bool need_memo) noexcept {
+        if (need_memo) {
+            ensure_memo_arena();
+        }
     }
 
     void set_frame_grid(int32_t tiles_x, int32_t tiles_y, Lod lod) {
@@ -282,7 +311,7 @@ public:
         if (it != mask_map_.end()) {
             MaskSlot& ms = mask_slots_[it->second];
             if (ms.occupied && ms.id == live_id) {
-                ms.last_frame  = cur_frame_;
+                ms.last_frame.touch(cur_frame_);
                 out.ref        = ms.is_uniform ? PageRef::solid_mask(ms.uniform_a) : ms.ref;
                 out.pixel_hash = ms.id_hash;
                 return out;
@@ -296,21 +325,25 @@ public:
 
     PageRef find_memo(ContentKey key) const noexcept override {
         if (key.empty()) return PageRef::transparent();
+        std::lock_guard<std::mutex> lk(memo_mtx_);
         auto it = memo_map_.find(key);
         if (it == memo_map_.end()) return PageRef::transparent();
         MemoSlot& ms = memo_slots_[it->second];
         if (!ms.occupied || !ms.committed || ms.key != key) return PageRef::transparent();
-        ms.last_frame = cur_frame_;
+        ms.last_frame.touch(cur_frame_);
         return ms.ref;
     }
 
     PageRef reserve_memo(ContentKey key) noexcept override {
         if (key.empty()) return PageRef::transparent();
-        if (!ensure_memo_arena()) return PageRef::transparent();
+        std::lock_guard<std::mutex> lk(memo_mtx_);
+        if (!memo_tex_ || !memo_uav_) {
+            if (!ensure_memo_arena()) return PageRef::transparent();
+        }
         auto it = memo_map_.find(key);
         if (it != memo_map_.end()) {
             MemoSlot& ms = memo_slots_[it->second];
-            ms.last_frame = cur_frame_;
+            ms.last_frame.touch(cur_frame_);
             return ms.ref;
         }
         // Find free or LRU slot (never evict a page used in THIS frame!)
@@ -321,7 +354,7 @@ public:
             const uint32_t n = static_cast<uint32_t>(memo_slots_.size());
             for (uint32_t tries = 0u; tries < n; ++tries) {
                 const uint32_t idx = (memo_clock_ + tries) % n;
-                if (!memo_slots_[idx].occupied || memo_slots_[idx].last_frame < cur_frame_) {
+                if (!memo_slots_[idx].occupied || memo_slots_[idx].last_frame.load() < cur_frame_) {
                     chosen = idx;
                     memo_clock_ = (idx + 1u) % n;
                     break;
@@ -493,7 +526,7 @@ public:
             const uint32_t n = static_cast<uint32_t>(mask_slots_.size());
             for (uint32_t tries = 0u; tries < n; ++tries) {
                 const uint32_t idx = (mask_clock_ + tries) % n;
-                if (!mask_slots_[idx].occupied || mask_slots_[idx].last_frame < cur_frame_) {
+                if (!mask_slots_[idx].occupied || mask_slots_[idx].last_frame.load() < cur_frame_) {
                     slot_idx = idx;
                     mask_clock_ = (idx + 1u) % n;
                     break;
@@ -627,7 +660,7 @@ private:
         if (it != color_map_.end()) {
             ColorSlot& cs = color_slots_[it->second];
             if (cs.occupied && cs.id == live_id) {
-                cs.last_frame  = cur_frame_;
+                cs.last_frame.touch(cur_frame_);
                 out.ref        = cs.ref;
                 out.is_opaque  = cs.all_opaque;
                 out.pixel_hash = cs.id_hash;
@@ -705,7 +738,7 @@ private:
         if (n == 0u) return UINT32_MAX;
         for (uint32_t tries = 0u; tries < n; ++tries) {
             const uint32_t idx = (color_clock_ + tries) % n;
-            if (!color_slots_[idx].occupied || color_slots_[idx].last_frame < cur_frame_) {
+            if (!color_slots_[idx].occupied || color_slots_[idx].last_frame.load() < cur_frame_) {
                 color_clock_ = (idx + 1u) % n;
                 if (color_slots_[idx].occupied) {
                     ++stats_.color_pages_evicted;
@@ -818,6 +851,7 @@ private:
 
     ID3D11Texture2D*           memo_tex_ = nullptr;
     ID3D11UnorderedAccessView* memo_uav_ = nullptr;
+    mutable std::mutex                                   memo_mtx_;
     mutable std::vector<MemoSlot>                        memo_slots_;
     std::unordered_map<ContentKey, uint32_t, ContentKeyHash> memo_map_;
     std::vector<uint32_t>                                pending_memo_slots_;
@@ -936,46 +970,42 @@ public:
         pool_.set_frame_grid(ftx, fty, win.lod);
         pool_.begin_frame(&surfaces, &src, frame_no_);
 
-        // 1. Initial pure compile -> discovers missing visible tiles (wants)
-        compile_frame(scene, surfaces, win, pool_, history_, opt, plan_);
-        const int64_t t_after_plan1 = now_qpc();
+        const bool need_memo = opt.enable_memo || !scene.affines.empty();
+        pool_.prepare_parallel_compile(need_memo);
 
-        // 2. Parallel fork-join streaming of missing visible tiles up to upload_deadline_ms!
+        // Reset adaptive strip hint whenever document/LOD/window rows change, or probe down every 60 frames
+        const int32_t win_rows = std::max<int32_t>(1, win.t1.y - win.t0.y);
+        if (hint_doc_id_ != scene.doc_id || hint_lod_ != win.lod || hint_win_rows_ != win_rows) {
+            hint_doc_id_   = scene.doc_id;
+            hint_lod_      = win.lod;
+            hint_win_rows_ = win_rows;
+            hint_y_strips_ = 1u;
+            hint_probe_cnt_ = 0u;
+        } else if (hint_y_strips_ > 1u && ++hint_probe_cnt_ >= 60u) {
+            hint_probe_cnt_ = 0u;
+            hint_y_strips_  = std::max<uint32_t>(1u, hint_y_strips_ / 2u);
+        }
+
         uint32_t uploaded_cnt = 0u;
         uint32_t deferred_cnt = 0u;
-        if (!plan_.wants.empty()) {
-            stream_wants_parallel(
-                plan_.wants, surfaces, src, upload_deadline_ms,
-                parallel_for_fn, uploaded_cnt, deferred_cnt
-            );
-            // Re-compile with freshly uploaded tiles (and newly learned opaque/uniform bits!)
-            // Roll back any uncommitted Pass-1 memo reservations first so Pass 2 never sees ghost pages!
-            if (uploaded_cnt > 0u) {
-                pool_.rollback_pending_memos();
-                compile_frame(scene, surfaces, win, pool_, history_, opt, plan_);
-            }
-        }
-        const int64_t t_after_upload = now_qpc();
-
-        // 3 & 4. Dispatch Pass A (affine resamples) + Pass B (per-tile VM).
-        // Fast path: whole viewport fits in memo pool -> ONE single Pass A + ONE single Pass B!
-        // Fallback path: extreme multi-keyframe frame (>memo_slots_ resamples, e.g. 16..500 full-screen
-        // affine layers) -> automatically sub-batch by tile row (or single tile) so memo slots recycle
-        // between finished strips and ZERO layers are ever dropped!
         uint32_t tot_disp = 0u, tot_skip = 0u, tot_resamp = 0u, tot_ops = 0u;
         uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
         bool all_exact = true;
+        int64_t plan_acc_qpc = 0LL;
+        int64_t upload_acc_qpc = 0LL;
+        int64_t disp_acc_qpc = 0LL;
 
-        auto execute_current_plan = [&](bool& out_ok) noexcept {
+        auto execute_current_plan = [&](const ViewWindow& sub_win, bool& out_ok) noexcept {
             out_ok = false;
+            const int64_t td0 = now_qpc();
             if (!plan_.resamples.empty()) {
-                if (!dispatch_resamples(plan_.resamples, surfaces)) {
+                if (!dispatch_resamples(plan_.resamples, surfaces, parallel_for_fn)) {
                     pool_.rollback_pending_memos();
                     return;
                 }
             }
             if (!plan_.programs.empty()) {
-                if (!dispatch_tile_vm(plan_, win, opt.premul_output)) {
+                if (!dispatch_tile_vm(plan_, sub_win, opt.premul_output)) {
                     pool_.rollback_pending_memos();
                     return;
                 }
@@ -986,6 +1016,7 @@ public:
                 }
             }
             pool_.commit_dispatched_memos(plan_);
+            disp_acc_qpc += (now_qpc() - td0);
             tot_disp     += static_cast<uint32_t>(plan_.programs.size());
             tot_skip     += plan_.tiles_skipped_root_hit;
             tot_resamp   += static_cast<uint32_t>(plan_.resamples.size());
@@ -997,47 +1028,100 @@ public:
             out_ok = true;
         };
 
-        if (!plan_.memo_exhausted) {
-            bool ok = false;
-            execute_current_plan(ok);
-            if (!ok) return res;
-        } else {
+        // Recursive parallel strip execution: compiles sub_win in parallel, streams missing tiles,
+        // and only bisects Y (half-viewport -> quarter -> row -> tile) if memo pool saturates!
+        auto run_sub_window = [&](auto&& self_fn, const ViewWindow& sw, bool do_stream, uint32_t budget_ms) -> bool {
+            const int64_t tp0 = now_qpc();
+            compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn);
+            plan_acc_qpc += (now_qpc() - tp0);
+
+            if (do_stream && !plan_.wants.empty()) {
+                const int64_t tu0 = now_qpc();
+                uint32_t up_now = 0u, def_now = 0u;
+                stream_wants_parallel(
+                    plan_.wants, surfaces, src, budget_ms,
+                    parallel_for_fn, up_now, def_now
+                );
+                uploaded_cnt += up_now;
+                deferred_cnt += def_now;
+                upload_acc_qpc += (now_qpc() - tu0);
+                if (up_now > 0u) {
+                    pool_.rollback_pending_memos();
+                    const int64_t tp1 = now_qpc();
+                    compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn);
+                    plan_acc_qpc += (now_qpc() - tp1);
+                }
+            }
+
+            if (!plan_.memo_exhausted) {
+                bool ok = false;
+                execute_current_plan(sw, ok);
+                return ok;
+            }
+
+            // Memo exhausted -> bisect along Y (2 parallel halves instead of dropping straight to 9 single rows!)
             pool_.rollback_pending_memos();
-            for (int32_t ty = win.t0.y; ty < win.t1.y; ++ty) {
-                ViewWindow row_win = win;
-                row_win.t0.y = static_cast<int16_t>(ty);
-                row_win.t1.y = static_cast<int16_t>(ty + 1);
+            const int32_t rows = sw.t1.y - sw.t0.y;
+            if (rows > 1) {
+                const int32_t mid = sw.t0.y + (rows / 2);
+                ViewWindow top_w = sw; top_w.t1.y = static_cast<int16_t>(mid);
+                ViewWindow bot_w = sw; bot_w.t0.y = static_cast<int16_t>(mid);
                 ++frame_no_;
                 pool_.begin_frame(&surfaces, &src, frame_no_);
-                compile_frame(scene, surfaces, row_win, pool_, history_, opt, plan_);
-                if (!plan_.memo_exhausted) {
-                    bool ok = false;
-                    execute_current_plan(ok);
-                    if (!ok) return res;
-                } else {
-                    pool_.rollback_pending_memos();
-                    for (int32_t tx = win.t0.x; tx < win.t1.x; ++tx) {
-                        ViewWindow tile_win = row_win;
-                        tile_win.t0.x = static_cast<int16_t>(tx);
-                        tile_win.t1.x = static_cast<int16_t>(tx + 1);
-                        ++frame_no_;
-                        pool_.begin_frame(&surfaces, &src, frame_no_);
-                        compile_frame(scene, surfaces, tile_win, pool_, history_, opt, plan_);
-                        if (plan_.memo_exhausted) {
-                            pool_.rollback_pending_memos();
-                            return res;
-                        }
-                        bool ok = false;
-                        execute_current_plan(ok);
-                        if (!ok) return res;
-                    }
+                if (!self_fn(self_fn, top_w, false, 0u)) return false;
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                return self_fn(self_fn, bot_w, false, 0u);
+            }
+            const int32_t cols = sw.t1.x - sw.t0.x;
+            if (cols > 1) {
+                const int32_t mid = sw.t0.x + (cols / 2);
+                ViewWindow lft_w = sw; lft_w.t1.x = static_cast<int16_t>(mid);
+                ViewWindow rgt_w = sw; rgt_w.t0.x = static_cast<int16_t>(mid);
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                if (!self_fn(self_fn, lft_w, false, 0u)) return false;
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                return self_fn(self_fn, rgt_w, false, 0u);
+            }
+            return false;
+        };
+
+        const uint32_t n_strips = std::clamp<uint32_t>(hint_y_strips_, 1u, static_cast<uint32_t>(win_rows));
+        if (n_strips == 1u) {
+            const uint64_t f_before = frame_no_;
+            if (!run_sub_window(run_sub_window, win, true, upload_deadline_ms)) return res;
+            if (frame_no_ > f_before && hint_y_strips_ < static_cast<uint32_t>(win_rows)) {
+                hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), std::max<uint32_t>(2u, hint_y_strips_ * 2u));
+            }
+        } else {
+            const uint32_t per_strip_ms = std::max<uint32_t>(4u, upload_deadline_ms / n_strips);
+            bool split_further = false;
+            for (uint32_t s = 0u; s < n_strips; ++s) {
+                const int32_t y0 = win.t0.y + static_cast<int32_t>((static_cast<uint64_t>(win_rows) * s) / n_strips);
+                const int32_t y1 = win.t0.y + static_cast<int32_t>((static_cast<uint64_t>(win_rows) * (s + 1u)) / n_strips);
+                if (y0 >= y1) continue;
+                ViewWindow sw = win;
+                sw.t0.y = static_cast<int16_t>(y0);
+                sw.t1.y = static_cast<int16_t>(y1);
+                if (s > 0u) {
+                    ++frame_no_;
+                    pool_.begin_frame(&surfaces, &src, frame_no_);
                 }
+                const uint64_t f_before = frame_no_;
+                if (!run_sub_window(run_sub_window, sw, true, per_strip_ms)) return res;
+                if (frame_no_ > f_before) split_further = true;
+            }
+            if (split_further && hint_y_strips_ < static_cast<uint32_t>(win_rows)) {
+                hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), hint_y_strips_ * 2u);
             }
         }
         if (tot_disp > 0u && generate_mips && frame_srv_) {
+            const int64_t tm0 = now_qpc();
             ctx_->GenerateMips(frame_srv_);
+            disp_acc_qpc += (now_qpc() - tm0);
         }
-        const int64_t t_after_disp = now_qpc();
 
         res.ok                   = true;
         res.canvas_srv           = frame_srv_;
@@ -1045,9 +1129,9 @@ public:
         res.h                    = frame_h_;
         res.lod                  = win.lod;
         res.exact                = all_exact;
-        res.stats.plan_us        = to_us(t_after_plan1 - t0);
-        res.stats.upload_us      = to_us(t_after_upload - t_after_plan1);
-        res.stats.dispatch_us    = to_us(t_after_disp - t_after_upload);
+        res.stats.plan_us        = to_us(plan_acc_qpc);
+        res.stats.upload_us      = to_us(upload_acc_qpc);
+        res.stats.dispatch_us    = to_us(disp_acc_qpc);
         res.stats.tiles_dispatched = tot_disp;
         res.stats.tiles_skipped    = tot_skip;
         res.stats.tiles_uploaded   = uploaded_cnt;
@@ -1116,8 +1200,13 @@ public:
         release_dyn_buf(pt_buf_, pt_srv_, pt_cap_);
         release_frame_texture();
         plan_ = FramePlan{};
+        hint_doc_id_    = 0ULL;
+        hint_win_rows_  = 0;
+        hint_y_strips_  = 1u;
+        hint_probe_cnt_ = 0u;
         hdrs_cpu_.clear();           hdrs_cpu_.shrink_to_fit();
         rjobs_cpu_.clear();          rjobs_cpu_.shrink_to_fit();
+        pt_bases_cpu_.clear();       pt_bases_cpu_.shrink_to_fit();
         pt_cpu_.clear();             pt_cpu_.shrink_to_fit();
         pack_color_scratch_.clear(); pack_color_scratch_.shrink_to_fit();
         pack_mask_scratch_.clear();  pack_mask_scratch_.shrink_to_fit();
@@ -1291,35 +1380,49 @@ private:
         }
     }
 
-    bool dispatch_resamples(const std::vector<PlannedResample>& jobs, const SurfaceTable& surfaces) noexcept {
+    template <typename ParallelForFn>
+    bool dispatch_resamples(
+        const std::vector<PlannedResample>& jobs,
+        const SurfaceTable&                 surfaces,
+        ParallelForFn&&                     parallel_for_fn
+    ) noexcept {
         if (jobs.empty()) return true;
         ID3D11UnorderedAccessView* memo_uav = pool_.memo_uav();
         if (!memo_uav) return false;
 
-        rjobs_cpu_.clear();
-        pt_cpu_.clear();
-        rjobs_cpu_.reserve(jobs.size());
+        const size_t n = jobs.size();
+        rjobs_cpu_.resize(n);
+        pt_bases_cpu_.resize(n);
+        size_t total_pt = 0u;
+        for (size_t i = 0u; i < n; ++i) {
+            pt_bases_cpu_[i] = static_cast<uint32_t>(total_pt);
+            const SurfaceDesc* sd = surfaces.get(jobs[i].src_sid);
+            if (sd && jobs[i].src_tiles_x > 0 && jobs[i].src_tiles_y > 0) {
+                total_pt += static_cast<size_t>(jobs[i].src_tiles_x) * static_cast<size_t>(jobs[i].src_tiles_y);
+            }
+        }
+        pt_cpu_.assign(std::max<size_t>(1u, total_pt), 0u);
 
-        for (const auto& pr : jobs) {
+        auto build_one = [&](size_t i) {
+            const auto& pr = jobs[i];
+            ResampleJobGpu jg{};
             const SurfaceDesc* sd = surfaces.get(pr.src_sid);
-            if (!sd) continue;
-            const uint32_t pt_base = static_cast<uint32_t>(pt_cpu_.size());
-            const int32_t  total_t = pr.src_tiles_x * pr.src_tiles_y;
-            pt_cpu_.resize(pt_cpu_.size() + static_cast<size_t>(total_t), 0u);
+            if (!sd) {
+                rjobs_cpu_[i] = jg;
+                return;
+            }
+            const uint32_t pt_base = pt_bases_cpu_[i];
             uint32_t solid_bgra = 0u;
             for (int32_t ty = pr.src_ty0; ty <= pr.src_ty1; ++ty) {
                 for (int32_t tx = pr.src_tx0; tx <= pr.src_tx1; ++tx) {
                     if (tx < 0 || ty < 0 || tx >= pr.src_tiles_x || ty >= pr.src_tiles_y) continue;
                     TilePageFacts f = pool_.resolve_color(pr.src_sid, pr.src_lod, TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) });
-                    // Only exact-LOD resident pages go into the bicubic page table (shift==0)
                     if (f.shift == 0u) {
                         pt_cpu_[pt_base + static_cast<size_t>(ty * pr.src_tiles_x + tx)] = f.ref.bits;
                         if (f.ref.kind() == PageKind::Solid) solid_bgra = f.solid_bgra;
                     }
                 }
             }
-
-            ResampleJobGpu jg{};
             jg.dst_page_ref    = pr.dst_memo.bits;
             jg.page_table_base = pt_base;
             jg.src_w           = pr.src_w;
@@ -1334,10 +1437,14 @@ private:
             jg.inv_m3          = static_cast<float>(pr.inv_local.c);
             jg.inv_m4          = static_cast<float>(pr.inv_local.d);
             jg.inv_m5          = static_cast<float>(pr.inv_local.ty);
-            rjobs_cpu_.push_back(jg);
+            rjobs_cpu_[i]      = jg;
+        };
+
+        if (n >= 16u) {
+            parallel_for_fn(n, build_one);
+        } else {
+            for (size_t i = 0u; i < n; ++i) build_one(i);
         }
-        if (rjobs_cpu_.empty()) return true;
-        if (pt_cpu_.empty()) pt_cpu_.push_back(0u);
 
         if (!ensure_dyn_sbuf(rjobs_buf_, rjobs_srv_, rjobs_cap_, sizeof(ResampleJobGpu), static_cast<uint32_t>(rjobs_cpu_.size()), rjobs_cpu_.data())) return false;
         if (!ensure_dyn_sbuf(pt_buf_, pt_srv_, pt_cap_, sizeof(uint32_t), static_cast<uint32_t>(pt_cpu_.size()), pt_cpu_.data())) return false;
@@ -1445,8 +1552,15 @@ private:
     MemoHistory history_;
     FramePlan   plan_;
 
+    uint64_t                    hint_doc_id_    = 0ULL;
+    Lod                         hint_lod_{ 0u };
+    int32_t                     hint_win_rows_  = 0;
+    uint32_t                    hint_y_strips_  = 1u;
+    uint32_t                    hint_probe_cnt_ = 0u;
+
     std::vector<TileHdr>        hdrs_cpu_;
     std::vector<ResampleJobGpu> rjobs_cpu_;
+    std::vector<uint32_t>       pt_bases_cpu_;
     std::vector<uint32_t>       pt_cpu_;
     std::vector<uint32_t>       pack_color_scratch_;
     std::vector<uint8_t>        pack_mask_scratch_;

@@ -551,51 +551,79 @@ struct CompileOptions {
 
 namespace detail {
 
-struct ScopeEmitter {
-    const FrameScene&         scene;
-    const SurfaceTable&       surfaces;
-    const ViewWindow&         win;
-    PageResolver&             resolver;
-    const CompileOptions&     opt;
-    FramePlan&                plan;
-    TileXY                    tile;
-    std::vector<TileOp>&      tile_ops;
-    bool                      tile_exact = true;
-    std::vector<ContentKey>*  new_prefix_keys = nullptr;
-    const std::vector<ContentKey>* prev_prefix_keys = nullptr;
-    std::vector<ContentKey>*  new_folder_keys = nullptr;
-    const std::vector<ContentKey>* prev_folder_keys = nullptr;
+struct LayerPrecomp {
+    bool           valid     = false;
+    bool           is_affine = false;
+    uint8_t        src_lod   = 0u;
+    int32_t        sw        = 0;
+    int32_t        sh        = 0;
+    int32_t        stx_tot   = 0;
+    int32_t        sty_tot   = 0;
+    double         inv_src_s = 1.0;
+    LayerAffine2x3 inv0{};
+    int32_t        dst_tx0   =  1;
+    int32_t        dst_ty0   =  1;
+    int32_t        dst_tx1   = -1;
+    int32_t        dst_ty1   = -1;
 
-    // Emit a Src op for a raster layer (either direct/shifted quad or affine-resampled memo page)
-    bool emit_raster_src(
-        const LayerState& ls,
-        DualHasher128&    scope_h,
-        bool&             out_opaque_full,
-        uint16_t          prio
-    ) {
-        out_opaque_full = false;
+    bool overlaps_tile(TileXY t) const noexcept {
+        return valid && t.x >= dst_tx0 && t.x <= dst_tx1 && t.y >= dst_ty0 && t.y <= dst_ty1;
+    }
+};
+
+inline void build_layer_precomp(
+    const FrameScene&            scene,
+    const SurfaceTable&          surfaces,
+    const ViewWindow&            win,
+    std::vector<LayerPrecomp>&   out
+) {
+    const size_t n = scene.layers.size();
+    out.assign(n, LayerPrecomp{});
+    if (n == 0u || win.empty()) return;
+
+    const uint8_t lod = win.lod.k;
+    const double out_scale = static_cast<double>(1 << lod);
+    const double inv_out_scale = 1.0 / out_scale;
+
+    for (size_t i = 0u; i < n; ++i) {
+        const LayerState& ls = scene.layers[i];
+        LayerPrecomp& lp = out[i];
+        if (ls.opacity == 0u) continue;
+
+        if (ls.kind == NodeKind::Paper) {
+            lp.valid   = true;
+            lp.dst_tx0 = win.t0.x;
+            lp.dst_ty0 = win.t0.y;
+            lp.dst_tx1 = win.t1.x - 1;
+            lp.dst_ty1 = win.t1.y - 1;
+            continue;
+        }
+        if (ls.kind != NodeKind::Raster) continue;
+
         const SurfaceDesc* sd = surfaces.get(ls.color);
-        if (!sd || sd->num_levels == 0u) return false;
+        if (!sd || sd->num_levels == 0u) continue;
 
-        const uint8_t lod = win.lod.k;
-        const int32_t tile_px0_lod = static_cast<int32_t>(tile.x) * kTileSize;
-        const int32_t tile_py0_lod = static_cast<int32_t>(tile.y) * kTileSize;
+        const int32_t l0_w = sd->levels[0].w;
+        const int32_t l0_h = sd->levels[0].h;
+        if (l0_w <= 0 || l0_h <= 0) continue;
 
-        // Path A: 2D Affine Keyframe Transform -> Derived Memo Page via cs_resample_affine
+        const int32_t bx0 = (sd->def_fill != 0u) ? 0    : sd->bbox_x0;
+        const int32_t by0 = (sd->def_fill != 0u) ? 0    : sd->bbox_y0;
+        const int32_t bx1 = (sd->def_fill != 0u) ? l0_w : sd->bbox_x1;
+        const int32_t by1 = (sd->def_fill != 0u) ? l0_h : sd->bbox_y1;
+        if (bx1 <= bx0 || by1 <= by0) continue;
+
         if ((ls.flags & kNodeHasAffine) != 0u && ls.affine_idx < scene.affines.size()) {
-            const LayerAffine2x3& fwd0 = scene.affines[ls.affine_idx]; // canvas_0 = fwd0 * local_0
+            const LayerAffine2x3& fwd0 = scene.affines[ls.affine_idx];
             const double det = fwd0.a * fwd0.d - fwd0.b * fwd0.c;
-            if (!std::isfinite(det) || std::abs(det) < 1e-8) return false;
+            if (!std::isfinite(det) || std::abs(det) < 1e-8) continue;
             const double inv_det = 1.0 / det;
-            const LayerAffine2x3 inv0{
+            lp.inv0 = LayerAffine2x3{
                  fwd0.d * inv_det, -fwd0.b * inv_det, (fwd0.b * fwd0.ty - fwd0.d * fwd0.tx) * inv_det,
                 -fwd0.c * inv_det,  fwd0.a * inv_det, (fwd0.c * fwd0.tx - fwd0.a * fwd0.ty) * inv_det
             };
-
-            const double out_scale = static_cast<double>(1 << lod);
-            // Jacobian step in Level-0 source pixels per output pixel
-            const double step_x = std::hypot(inv0.a * out_scale, inv0.c * out_scale);
-            const double step_y = std::hypot(inv0.b * out_scale, inv0.d * out_scale);
+            const double step_x = std::hypot(lp.inv0.a * out_scale, lp.inv0.c * out_scale);
+            const double step_y = std::hypot(lp.inv0.b * out_scale, lp.inv0.d * out_scale);
             const double step   = std::max(step_x, step_y);
             uint8_t src_lod = 0u;
             if (step >= 1.95) {
@@ -605,11 +633,136 @@ struct ScopeEmitter {
                 if (sl > max_sl) sl = max_sl;
                 src_lod = static_cast<uint8_t>(sl);
             }
-            const double inv_src_s = 1.0 / static_cast<double>(1 << src_lod);
+            lp.src_lod   = src_lod;
+            lp.inv_src_s = 1.0 / static_cast<double>(1 << src_lod);
+            const auto& slvl = sd->levels[src_lod];
+            lp.sw      = (slvl.valid && slvl.w > 0) ? slvl.w : std::max<int32_t>(1, (l0_w + (1 << src_lod) - 1) >> src_lod);
+            lp.sh      = (slvl.valid && slvl.h > 0) ? slvl.h : std::max<int32_t>(1, (l0_h + (1 << src_lod) - 1) >> src_lod);
+            lp.stx_tot = (lp.sw + kTileSize - 1) / kTileSize;
+            lp.sty_tot = (lp.sh + kTileSize - 1) / kTileSize;
+            lp.is_affine = true;
+
+            // Forward-project conservative Level-0 occupied bbox (+4 src_lod px Keys bicubic margin)
+            const double pad = static_cast<double>(4 << src_lod);
+            const double xs[2] = { static_cast<double>(bx0 + ls.ox) - pad, static_cast<double>(bx1 + ls.ox) + pad };
+            const double ys[2] = { static_cast<double>(by0 + ls.oy) - pad, static_cast<double>(by1 + ls.oy) + pad };
+            double min_cx = 1e30, min_cy = 1e30, max_cx = -1e30, max_cy = -1e30;
+            for (int iy = 0; iy < 2; ++iy) {
+                for (int ix = 0; ix < 2; ++ix) {
+                    const double cx = (fwd0.a * xs[ix] + fwd0.b * ys[iy] + fwd0.tx) * inv_out_scale;
+                    const double cy = (fwd0.c * xs[ix] + fwd0.d * ys[iy] + fwd0.ty) * inv_out_scale;
+                    if (cx < min_cx) min_cx = cx;
+                    if (cx > max_cx) max_cx = cx;
+                    if (cy < min_cy) min_cy = cy;
+                    if (cy > max_cy) max_cy = cy;
+                }
+            }
+            if (!std::isfinite(min_cx) || !std::isfinite(max_cx) || !std::isfinite(min_cy) || !std::isfinite(max_cy)) {
+                lp.dst_tx0 = win.t0.x; lp.dst_ty0 = win.t0.y;
+                lp.dst_tx1 = win.t1.x - 1; lp.dst_ty1 = win.t1.y - 1;
+                lp.valid = true;
+            } else {
+                const int32_t tx0 = floor_div_pow2(static_cast<int32_t>(std::floor(min_cx)) - 2, 8);
+                const int32_t ty0 = floor_div_pow2(static_cast<int32_t>(std::floor(min_cy)) - 2, 8);
+                const int32_t tx1 = floor_div_pow2(static_cast<int32_t>(std::ceil(max_cx)) + 2, 8);
+                const int32_t ty1 = floor_div_pow2(static_cast<int32_t>(std::ceil(max_cy)) + 2, 8);
+                lp.dst_tx0 = std::max<int32_t>(win.t0.x, tx0);
+                lp.dst_ty0 = std::max<int32_t>(win.t0.y, ty0);
+                lp.dst_tx1 = std::min<int32_t>(win.t1.x - 1, tx1);
+                lp.dst_ty1 = std::min<int32_t>(win.t1.y - 1, ty1);
+                lp.valid   = (lp.dst_tx0 <= lp.dst_tx1 && lp.dst_ty0 <= lp.dst_ty1);
+            }
+        } else {
+            const int32_t ox_lod = floor_div_pow2(ls.ox, lod);
+            const int32_t oy_lod = floor_div_pow2(ls.oy, lod);
+            const int32_t px0 = floor_div_pow2(bx0, lod) + ox_lod - 1;
+            const int32_t py0 = floor_div_pow2(by0, lod) + oy_lod - 1;
+            const int32_t px1 = ((bx1 + (1 << lod) - 1) >> lod) + ox_lod + 1;
+            const int32_t py1 = ((by1 + (1 << lod) - 1) >> lod) + oy_lod + 1;
+            lp.dst_tx0 = std::max<int32_t>(win.t0.x, floor_div_pow2(px0, 8));
+            lp.dst_ty0 = std::max<int32_t>(win.t0.y, floor_div_pow2(py0, 8));
+            lp.dst_tx1 = std::min<int32_t>(win.t1.x - 1, floor_div_pow2(px1, 8));
+            lp.dst_ty1 = std::min<int32_t>(win.t1.y - 1, floor_div_pow2(py1, 8));
+            lp.valid   = (lp.dst_tx0 <= lp.dst_tx1 && lp.dst_ty0 <= lp.dst_ty1);
+        }
+    }
+
+    // Bottom-up conservative union bbox for every folder subtree so empty subtrees cull in O(1)!
+    for (size_t ri = n; ri > 0u; --ri) {
+        const size_t i = ri - 1u;
+        const LayerState& ls = scene.layers[i];
+        if (!is_folder_kind(ls.kind) || ls.opacity == 0u) continue;
+        const uint32_t sub_end = std::min<uint32_t>(ls.subtree_end, static_cast<uint32_t>(n));
+        int32_t ux0 = win.t1.x, uy0 = win.t1.y, ux1 = win.t0.x - 1, uy1 = win.t0.y - 1;
+        bool any = false;
+        uint32_t ci = static_cast<uint32_t>(i + 1u);
+        while (ci < sub_end) {
+            const LayerPrecomp& cp = out[ci];
+            if (cp.valid) {
+                if (!any) {
+                    ux0 = cp.dst_tx0; uy0 = cp.dst_ty0; ux1 = cp.dst_tx1; uy1 = cp.dst_ty1;
+                    any = true;
+                } else {
+                    if (cp.dst_tx0 < ux0) ux0 = cp.dst_tx0;
+                    if (cp.dst_ty0 < uy0) uy0 = cp.dst_ty0;
+                    if (cp.dst_tx1 > ux1) ux1 = cp.dst_tx1;
+                    if (cp.dst_ty1 > uy1) uy1 = cp.dst_ty1;
+                }
+            }
+            const LayerState& cls = scene.layers[ci];
+            ci = is_folder_kind(cls.kind) ? cls.subtree_end : (ci + 1u);
+        }
+        if (any) {
+            out[i].valid   = true;
+            out[i].dst_tx0 = ux0; out[i].dst_ty0 = uy0;
+            out[i].dst_tx1 = ux1; out[i].dst_ty1 = uy1;
+        }
+    }
+}
+
+struct ScopeEmitter {
+    const FrameScene&                scene;
+    const SurfaceTable&              surfaces;
+    const ViewWindow&                win;
+    const std::vector<LayerPrecomp>& precomp;
+    PageResolver&                    resolver;
+    const CompileOptions&            opt;
+    FramePlan&                       plan;
+    TileXY                           tile;
+    std::vector<TileOp>&             tile_ops;
+    bool                             tile_exact = true;
+    std::vector<ContentKey>*         new_prefix_keys = nullptr;
+    const std::vector<ContentKey>*   prev_prefix_keys = nullptr;
+    std::vector<ContentKey>*         new_folder_keys = nullptr;
+    const std::vector<ContentKey>*   prev_folder_keys = nullptr;
+
+    // Emit a Src op for a raster layer (either direct/shifted quad or affine-resampled memo page)
+    bool emit_raster_src(
+        const LayerState& ls,
+        uint32_t          layer_idx,
+        DualHasher128&    scope_h,
+        bool&             out_opaque_full,
+        uint16_t          prio
+    ) {
+        out_opaque_full = false;
+        const LayerPrecomp& lp = precomp[layer_idx];
+        if (!lp.overlaps_tile(tile)) return false;
+
+        const SurfaceDesc* sd = surfaces.get(ls.color);
+        if (!sd || sd->num_levels == 0u) return false;
+
+        const uint8_t lod = win.lod.k;
+        const int32_t tile_px0_lod = static_cast<int32_t>(tile.x) * kTileSize;
+        const int32_t tile_py0_lod = static_cast<int32_t>(tile.y) * kTileSize;
+
+        // Path A: 2D Affine Keyframe Transform -> Derived Memo Page via cs_resample_affine
+        if (lp.is_affine) {
+            const LayerAffine2x3& inv0 = lp.inv0;
+            const double out_scale = static_cast<double>(1 << lod);
+            const uint8_t src_lod  = lp.src_lod;
+            const double inv_src_s = lp.inv_src_s;
 
             // Map output tile pixel (px + 0.5, py + 0.5) -> Level-0 canvas -> Layer local_0 -> src_lod offscreen
-            // cx0 = (tile_px0_lod + px + 0.5) * out_scale
-            // lx_src = (inv0.a * cx0 + inv0.b * cy0 + inv0.tx - ls.ox) * inv_src_s
             LayerAffine2x3 tile_inv{};
             tile_inv.a  = inv0.a * out_scale * inv_src_s;
             tile_inv.b  = inv0.b * out_scale * inv_src_s;
@@ -631,11 +784,10 @@ struct ScopeEmitter {
                     if (ly > max_y) max_y = ly;
                 }
             }
-            const auto& slvl = sd->levels[src_lod];
-            const int32_t sw = (slvl.valid && slvl.w > 0) ? slvl.w : std::max<int32_t>(1, (sd->levels[0].w + (1 << src_lod) - 1) >> src_lod);
-            const int32_t sh = (slvl.valid && slvl.h > 0) ? slvl.h : std::max<int32_t>(1, (sd->levels[0].h + (1 << src_lod) - 1) >> src_lod);
-            const int32_t stx_tot = (sw + kTileSize - 1) / kTileSize;
-            const int32_t sty_tot = (sh + kTileSize - 1) / kTileSize;
+            const int32_t sw      = lp.sw;
+            const int32_t sh      = lp.sh;
+            const int32_t stx_tot = lp.stx_tot;
+            const int32_t sty_tot = lp.sty_tot;
 
             const int32_t ix0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_x)) - 2);
             const int32_t iy0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_y)) - 2);
@@ -1070,10 +1222,11 @@ struct ScopeEmitter {
         }
         if (ls.kind == NodeKind::Raster) {
             bool dummy_op = false;
-            if (!emit_raster_src(ls, grp_h, dummy_op, prio)) return false;
+            if (!emit_raster_src(ls, idx, grp_h, dummy_op, prio)) return false;
             tile_ops.push_back(TileOp::make(OpCode::Blend, 0u, 1u, 0u, 256u));
             return true;
         }
+        if (!precomp[idx].overlaps_tile(tile)) return false;
         // Folder as clip base: emit its children into the clip buffer
         const size_t before = tile_ops.size();
         emit_range(idx + 1u, sub_end, depth, grp_h, /*is_root_scope=*/false);
@@ -1085,7 +1238,7 @@ struct ScopeEmitter {
         DualHasher128& scope_h, uint8_t comp_a, uint16_t prio, bool& out_opaque_cover
     ) {
         out_opaque_cover = false;
-        if (ls.opacity == 0u) return;
+        if (ls.opacity == 0u || !precomp[idx].overlaps_tile(tile)) return;
 
         if (ls.kind == NodeKind::Paper) {
             const uint32_t bgra = (ls.paper_bgr & 0x00FFFFFFu) | 0xFF000000u;
@@ -1200,7 +1353,7 @@ struct ScopeEmitter {
         // Leaf Raster
         const size_t ops_before = tile_ops.size();
         bool src_opaque = false;
-        if (!emit_raster_src(ls, scope_h, src_opaque, prio)) return;
+        if (!emit_raster_src(ls, idx, scope_h, src_opaque, prio)) return;
         bool any_mk = false;
         if (!emit_masks(ls, scope_h, prio, any_mk)) {
             tile_ops.resize(ops_before);
@@ -1218,14 +1371,16 @@ struct ScopeEmitter {
 
 } // namespace detail
 
-inline void compile_frame(
+template <typename ParallelForFn>
+inline void compile_frame_parallel(
     const FrameScene&     scene,
     const SurfaceTable&   surfaces,
     const ViewWindow&     win,
     PageResolver&         resolver,
     MemoHistory&          history,
     const CompileOptions& opt,
-    FramePlan&            out_plan
+    FramePlan&            out_plan,
+    ParallelForFn&&       parallel_for_fn
 ) {
     out_plan.clear();
     if (win.empty() || scene.ineligible.any()) return;
@@ -1234,66 +1389,129 @@ inline void compile_frame(
         history.reset(scene.doc_id, win.lod);
     }
 
-    std::vector<TileOp> tile_ops;
-    tile_ops.reserve(256u);
+    const int32_t nx = win.t1.x - win.t0.x;
+    const int32_t ny = win.t1.y - win.t0.y;
+    const size_t num_tiles = static_cast<size_t>(nx) * static_cast<size_t>(ny);
+    if (num_tiles == 0u) return;
 
+    // 1. Precompute per-layer affine inverses + tight conservative viewport-tile bboxes ONCE per frame!
+    std::vector<detail::LayerPrecomp> precomp;
+    detail::build_layer_precomp(scene, surfaces, win, precomp);
+
+    // 2. Pre-fetch TileHistory pointers on calling thread (zero concurrent map mutation in workers!)
+    std::vector<MemoHistory::TileHist*> tile_hists(num_tiles, nullptr);
     for (int32_t ty = win.t0.y; ty < win.t1.y; ++ty) {
         for (int32_t tx = win.t0.x; tx < win.t1.x; ++tx) {
-            tile_ops.clear();
+            const size_t ti = static_cast<size_t>(ty - win.t0.y) * static_cast<size_t>(nx) + static_cast<size_t>(tx - win.t0.x);
             TileXY txy{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
-            const uint32_t tpack = MemoHistory::pack_xy(txy);
-            auto& th = history.by_tile[tpack];
-
-            std::vector<ContentKey> next_prefix;
-            std::vector<ContentKey> next_folder;
-            next_prefix.reserve(th.prefix_keys.size());
-            next_folder.reserve(th.folder_keys.size());
-
-            DualHasher128 root_h;
-            root_h.add_u64(0x524F4F5454494C45ULL);
-            root_h.add_u32(static_cast<uint32_t>(tx));
-            root_h.add_u32(static_cast<uint32_t>(ty));
-            root_h.add_u32(win.lod.k);
-
-            const size_t resamp_before_tile = out_plan.resamples.size();
-            detail::ScopeEmitter em{
-                scene, surfaces, win, resolver, opt, out_plan, txy, tile_ops, true,
-                &next_prefix, &th.prefix_keys, &next_folder, &th.folder_keys
-            };
-            em.emit_range(0u, static_cast<uint32_t>(scene.layers.size()), 0u, root_h, /*is_root_scope=*/true);
-
-            // Include output premul mode in root_key ONLY (after prefix keys are finalized)
-            // so switching between premul display and straight-alpha parity dump never root-skips stale alpha!
-            root_h.add_u32(opt.premul_output ? 0x5052454Du : 0x53545241u);
-            const ContentKey root_key = finish_key(root_h);
-            if (!em.tile_exact) out_plan.all_exact = false;
-
-            if (em.tile_exact) {
-                th.prefix_keys = std::move(next_prefix);
-                th.folder_keys = std::move(next_folder);
-            }
-
-            // Root-key hit: frame canvas ALREADY holds exact pixels for this 256x256 tile!
-            // Drop any newly queued resamples for this skipped tile (commit_dispatched_memos rolls back unused memo slots).
-            if (opt.enable_root_skip && em.tile_exact &&
-                resolver.frame_tile_matches(txy, win.lod, root_key)) {
-                out_plan.resamples.resize(resamp_before_tile);
-                ++out_plan.tiles_skipped_root_hit;
-                continue;
-            }
-
-            tile_ops.push_back(TileOp::make(OpCode::Store));
-
-            TileProgram prog{};
-            prog.tile     = txy;
-            prog.root_key = root_key;
-            prog.op_begin = static_cast<uint32_t>(out_plan.ops.size());
-            prog.op_count = static_cast<uint32_t>(tile_ops.size());
-            prog.exact    = em.tile_exact;
-
-            out_plan.ops.insert(out_plan.ops.end(), tile_ops.begin(), tile_ops.end());
-            out_plan.programs.push_back(prog);
+            tile_hists[ti] = &history.by_tile[MemoHistory::pack_xy(txy)];
         }
+    }
+
+    struct PerTileOut {
+        FramePlan               plan;
+        std::vector<TileOp>     ops;
+        std::vector<ContentKey> next_prefix;
+        std::vector<ContentKey> next_folder;
+        TileXY                  tile{};
+        ContentKey              root_key{};
+        bool                    tile_exact       = true;
+        bool                    skipped_root_hit = false;
+    };
+    std::vector<PerTileOut> per_tile(num_tiles);
+
+    auto compile_one = [&](size_t ti) {
+        const int32_t dy = static_cast<int32_t>(ti / static_cast<size_t>(nx));
+        const int32_t dx = static_cast<int32_t>(ti % static_cast<size_t>(nx));
+        const int32_t tx = win.t0.x + dx;
+        const int32_t ty = win.t0.y + dy;
+        TileXY txy{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+        const auto& th = *tile_hists[ti];
+
+        PerTileOut& po = per_tile[ti];
+        po.tile = txy;
+        po.ops.reserve(128u);
+        po.next_prefix.reserve(th.prefix_keys.size());
+        po.next_folder.reserve(th.folder_keys.size());
+
+        DualHasher128 root_h;
+        root_h.add_u64(0x524F4F5454494C45ULL);
+        root_h.add_u32(static_cast<uint32_t>(tx));
+        root_h.add_u32(static_cast<uint32_t>(ty));
+        root_h.add_u32(win.lod.k);
+
+        detail::ScopeEmitter em{
+            scene, surfaces, win, precomp, resolver, opt, po.plan, txy, po.ops, true,
+            &po.next_prefix, &th.prefix_keys, &po.next_folder, &th.folder_keys
+        };
+        em.emit_range(0u, static_cast<uint32_t>(scene.layers.size()), 0u, root_h, /*is_root_scope=*/true);
+
+        root_h.add_u32(opt.premul_output ? 0x5052454Du : 0x53545241u);
+        po.root_key   = finish_key(root_h);
+        po.tile_exact = em.tile_exact;
+
+        if (opt.enable_root_skip && po.tile_exact &&
+            resolver.frame_tile_matches(txy, win.lod, po.root_key)) {
+            po.plan.resamples.clear();
+            po.ops.clear();
+            po.skipped_root_hit = true;
+            return;
+        }
+        po.ops.push_back(TileOp::make(OpCode::Store));
+    };
+
+    if (num_tiles >= 4u) {
+        parallel_for_fn(num_tiles, compile_one);
+    } else {
+        for (size_t ti = 0u; ti < num_tiles; ++ti) compile_one(ti);
+    }
+
+    // 3. Deterministic row-major (ty, tx) merge into out_plan + history
+    size_t tot_ops = 0u, tot_res = 0u, tot_wants = 0u, tot_progs = 0u;
+    for (size_t ti = 0u; ti < num_tiles; ++ti) {
+        const PerTileOut& po = per_tile[ti];
+        tot_wants += po.plan.wants.size();
+        if (!po.skipped_root_hit) {
+            tot_ops += po.ops.size();
+            tot_res += po.plan.resamples.size();
+            ++tot_progs;
+        }
+    }
+    out_plan.ops.reserve(tot_ops);
+    out_plan.resamples.reserve(tot_res);
+    out_plan.wants.reserve(tot_wants);
+    out_plan.programs.reserve(tot_progs);
+
+    for (size_t ti = 0u; ti < num_tiles; ++ti) {
+        PerTileOut& po = per_tile[ti];
+        if (!po.tile_exact) out_plan.all_exact = false;
+        if (po.plan.memo_exhausted) out_plan.memo_exhausted = true;
+        out_plan.tiles_prefix_memo_hit += po.plan.tiles_prefix_memo_hit;
+        out_plan.tiles_folder_memo_hit += po.plan.tiles_folder_memo_hit;
+        out_plan.tiles_occluded_ops    += po.plan.tiles_occluded_ops;
+
+        if (!po.plan.wants.empty()) {
+            out_plan.wants.insert(out_plan.wants.end(), po.plan.wants.begin(), po.plan.wants.end());
+        }
+        if (po.tile_exact) {
+            tile_hists[ti]->prefix_keys = std::move(po.next_prefix);
+            tile_hists[ti]->folder_keys = std::move(po.next_folder);
+        }
+        if (po.skipped_root_hit) {
+            ++out_plan.tiles_skipped_root_hit;
+            continue;
+        }
+        if (!po.plan.resamples.empty()) {
+            out_plan.resamples.insert(out_plan.resamples.end(), po.plan.resamples.begin(), po.plan.resamples.end());
+        }
+        TileProgram prog{};
+        prog.tile     = po.tile;
+        prog.root_key = po.root_key;
+        prog.op_begin = static_cast<uint32_t>(out_plan.ops.size());
+        prog.op_count = static_cast<uint32_t>(po.ops.size());
+        prog.exact    = po.tile_exact;
+        out_plan.ops.insert(out_plan.ops.end(), po.ops.begin(), po.ops.end());
+        out_plan.programs.push_back(prog);
     }
 
     // Deduplicate & sort StreamWants by priority so top/visible tiles stream first!
@@ -1310,6 +1528,19 @@ inline void compile_frame(
                 return a.sid == b.sid && a.lod == b.lod && a.tile == b.tile;
             }), out_plan.wants.end());
     }
+}
+
+inline void compile_frame(
+    const FrameScene&     scene,
+    const SurfaceTable&   surfaces,
+    const ViewWindow&     win,
+    PageResolver&         resolver,
+    MemoHistory&          history,
+    const CompileOptions& opt,
+    FramePlan&            out_plan
+) {
+    compile_frame_parallel(scene, surfaces, win, resolver, history, opt, out_plan,
+        [](size_t n, auto&& fn) { for (size_t i = 0u; i < n; ++i) fn(i); });
 }
 
 // ============================================================================
