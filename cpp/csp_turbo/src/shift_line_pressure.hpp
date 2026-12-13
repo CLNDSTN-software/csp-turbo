@@ -714,6 +714,51 @@ public:
         return fn ? fn(snap_mod_vk(cfg.snap_mod)) : false;
     }
 
+    // Immediate (non-deferred) Shift-Line angle snap for Mouse clicks (device_type == 1) and any
+    // non-deferred brush MouseDown where Shift straight-line and PrevPts[0] are active.
+    bool try_prepare_immediate_angle_snap(
+        void*                          brush_tool,
+        const void*                    mouse_event,
+        const ShiftLinePressureConfig& cfg,
+        ShiftLineMouseEventPatch*      out_patch
+    ) noexcept {
+        if (!out_patch || !cfg.enabled || !cfg.angle_snap || !brush_tool || !mouse_event) {
+            return false;
+        }
+        if (!is_snap_key_down(cfg)) {
+            return false;
+        }
+        ShiftLineMouseEventFull full{};
+        if (!detail::read_csp_mouse_event_full_seh(mouse_event, &full)) {
+            return false;
+        }
+        if (full.patch.is_preview != 0 || !full.tool_ctx || !full.canvas_model) {
+            return false;
+        }
+        if (!std::isfinite(full.patch.x) || !std::isfinite(full.patch.y)) {
+            return false;
+        }
+        if (!detail::is_csp_brush_mode_plain_seh(brush_tool)) {
+            return false;
+        }
+        if (!detail::is_csp_shift_line_modifier_active_seh(full.tool_ctx)) {
+            return false;
+        }
+        double ax = 0.0, ay = 0.0;
+        if (!detail::read_csp_prev_pt0_seh(full.canvas_model, &ax, &ay)) {
+            return false;
+        }
+        double sx = full.patch.x, sy = full.patch.y;
+        if (!snap_point_to_angle(ax, ay, full.patch.x, full.patch.y, cfg.snap_deg_x10, sx, sy)) {
+            return false;
+        }
+        *out_patch   = full.patch;
+        out_patch->x = sx;
+        out_patch->y = sy;
+        angle_snaps_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
     // ------------------------------------------------------------------------
     // Raw-value event tracking API (used by both CSP wrappers and unit tests)
     // ------------------------------------------------------------------------
