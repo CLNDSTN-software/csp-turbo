@@ -40,6 +40,7 @@
 #include "layer_select_popup.hpp"
 #include "command_bar_groups.hpp"
 #include "shift_line_pressure.hpp"
+#include "csp_tool_vdata_resolver.hpp"
 #include "brush_size_lock.hpp"
 #include "vertical_panel_dock.hpp"
 #include "running_file_history.hpp"
@@ -15195,6 +15196,233 @@ static int run_shift_line_pressure_tests() {
             "Issue #99: surviving canvas preserved");
         const auto ust = ueng.stats();
         chk(ust.undo_restores >= 6u && ust.coord_fallbacks >= 1u, "Issue #99: telemetry counts undo restores & coord fallbacks");
+    }
+
+    // Issue #101: PWToolVariant (0x68B) -> PWToolManager RB-tree classification, modifier overrides & Mouse angle snap
+    {
+        // 1. Allocate an exact 0x68-byte PWToolVariant flush against a PAGE_NOACCESS guard page:
+        //    proves zero OOB reads past +0x68 (unlike the old broken vd+0x80 read!).
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        const size_t page_sz = si.dwPageSize ? si.dwPageSize : 4096u;
+        auto* pages = static_cast<uint8_t*>(VirtualAlloc(nullptr, page_sz * 2u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        chk(pages != nullptr, "Issue #101: VirtualAlloc guard-page buffer");
+        if (pages) {
+            DWORD old_prot = 0;
+            chk(VirtualProtect(pages + page_sz, page_sz, PAGE_NOACCESS, &old_prot) != 0,
+                "Issue #101: PAGE_NOACCESS guard page armed");
+            uint8_t* flush_vd = pages + page_sz - CspToolVariantAbi::kVariantSize;
+
+            // Build fake sp_counted_base (+0x08 use_count) and PWToolVariantNode (+0xC0 tool_id)
+            uint8_t ctrl_live[0x18]{};
+            int32_t uc1 = 1;
+            std::memcpy(ctrl_live + CspToolVariantAbi::kCtrlUseCount, &uc1, 4);
+            uint8_t ctrl_dead[0x18]{};
+            int32_t uc0 = 0;
+            std::memcpy(ctrl_dead + CspToolVariantAbi::kCtrlUseCount, &uc0, 4);
+
+            uint8_t node_buf[0x100]{};
+            auto set_vd = [&](int32_t tool_id, const uint8_t* ctrl_ptr) {
+                std::memset(flush_vd, 0, CspToolVariantAbi::kVariantSize);
+                std::memcpy(node_buf + CspToolVariantAbi::kNodeToolId, &tool_id, 4);
+                const void* np = node_buf;
+                std::memcpy(flush_vd + CspToolVariantAbi::kVariantNodePtr, &np, 8);
+                std::memcpy(flush_vd + CspToolVariantAbi::kVariantWeakCtrl, &ctrl_ptr, 8);
+            };
+
+            // Build fake PWToolBase objects with distinct vtables
+            struct FakeToolObj { uintptr_t vtbl = 0u; };
+            const uintptr_t kVtBrush      = 0x144D624D8ULL;
+            const uintptr_t kVtCopyStamp  = 0x144D6C9F8ULL;
+            const uintptr_t kVtBrushTrack = 0x144D5B510ULL;
+            const uintptr_t kVtFill       = 0x144D6F268ULL;
+            const uintptr_t kVtObject     = 0x144D11111ULL;
+            FakeToolObj obj_obj{ kVtObject }, obj_brush{ kVtBrush }, obj_copy{ kVtCopyStamp },
+                        obj_track{ kVtBrushTrack }, obj_fill{ kVtFill };
+
+            // Build an MSVC-compatible std::map<int32_t, shared_ptr<PWToolBase>> RB-tree:
+            //   keys: 0x01 (Object), 0x0A (Brush), 0x0D (CopyStamp), 0x2F (BrushTracking), 0x32 (Fill)
+            struct FakeTreeNode {
+                FakeTreeNode* left   = nullptr;
+                FakeTreeNode* parent = nullptr;
+                FakeTreeNode* right  = nullptr;
+                uint8_t       color  = 0;
+                uint8_t       is_nil = 0;
+                uint8_t       pad[6]{};
+                int32_t       key    = 0;
+                uint32_t      pad2   = 0;
+                void*         tool   = nullptr;
+                void*         ctrl   = nullptr;
+            };
+            static_assert(offsetof(FakeTreeNode, left)   == CspToolVariantAbi::kTreeLeft, "tree left");
+            static_assert(offsetof(FakeTreeNode, parent) == CspToolVariantAbi::kTreeParentOrRoot, "tree parent");
+            static_assert(offsetof(FakeTreeNode, right)  == CspToolVariantAbi::kTreeRight, "tree right");
+            static_assert(offsetof(FakeTreeNode, is_nil) == CspToolVariantAbi::kTreeIsNil, "tree is_nil");
+            static_assert(offsetof(FakeTreeNode, key)    == CspToolVariantAbi::kTreeKey, "tree key");
+            static_assert(offsetof(FakeTreeNode, tool)   == CspToolVariantAbi::kTreeToolPtr, "tree tool");
+
+            FakeTreeNode head{}; head.is_nil = 1; head.left = &head; head.right = &head;
+            FakeTreeNode n_obj{}, n_brush{}, n_copy{}, n_track{}, n_fill{};
+            n_copy  = FakeTreeNode{ &n_brush, &head,    &n_track, 0, 0, {}, 0x0D, 0, &obj_copy,  nullptr };
+            n_brush = FakeTreeNode{ &n_obj,   &n_copy,  &head,    0, 0, {}, 0x0A, 0, &obj_brush, nullptr };
+            n_obj   = FakeTreeNode{ &head,    &n_brush, &head,    0, 0, {}, 0x01, 0, &obj_obj,   nullptr };
+            n_track = FakeTreeNode{ &head,    &n_copy,  &n_fill,  0, 0, {}, 0x2F, 0, &obj_track, nullptr };
+            n_fill  = FakeTreeNode{ &head,    &n_track, &head,    0, 0, {}, 0x32, 0, &obj_fill,  nullptr };
+            head.parent = &n_copy;
+
+            int fake_table = 1, foreign_table = 2;
+            uint8_t mgr_buf[0x100]{};
+            const void* head_p = &head;
+            const void* tbl_p  = &fake_table;
+            std::memcpy(mgr_buf + CspToolVariantAbi::kMgrToolMapHead, &head_p, 8);
+            std::memcpy(mgr_buf + CspToolVariantAbi::kMgrModKeyTable, &tbl_p,  8);
+
+            ToolVtableSet vts{ kVtBrush, kVtCopyStamp, kVtBrushTrack, kVtFill };
+            CspToolVdataResolver res;
+
+            // Verify guard-page classification across all tool kinds
+            set_vd(0x0A, ctrl_live);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindBrush, "Issue #101: guard-page PWBrushTool -> Brush");
+            set_vd(0x0D, ctrl_live);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindBrush, "Issue #101: PWCopyStampTool -> Brush");
+            set_vd(0x2F, ctrl_live);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindBrush, "Issue #101: PWBrushTrackingTool -> Brush");
+            set_vd(0x32, ctrl_live);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindFill,  "Issue #101: guard-page PWFillTool -> Fill");
+            set_vd(0x01, ctrl_live);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindNone,  "Issue #101: Object tool -> None");
+            set_vd(0x99, ctrl_live);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindNone,  "Issue #101: unknown kind -> None");
+
+            // Rejection cases: expired weak_ptr, foreign table, null mgr/vdata
+            set_vd(0x0A, ctrl_dead);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindNone, "Issue #101: expired weak_ptr rejected");
+            set_vd(0x0A, ctrl_live);
+            chk(res.classify(mgr_buf, &foreign_table, flush_vd, vts) == kToolKindNone, "Issue #101: foreign table rejected");
+            chk(res.classify(nullptr, &fake_table, flush_vd, vts) == kToolKindNone,    "Issue #101: null mgr rejected");
+            chk(res.classify(mgr_buf, &fake_table, nullptr, vts) == kToolKindNone,     "Issue #101: null vdata rejected");
+
+            // Cache hit & clear_cache invalidation
+            n_brush.tool = &obj_obj; // mutate backing tool; cached kind 0x0A still hits until clear_cache
+            set_vd(0x0A, ctrl_live);
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindBrush, "Issue #101: per-kind cache hit");
+            res.clear_cache();
+            chk(res.classify(mgr_buf, &fake_table, flush_vd, vts) == kToolKindNone,  "Issue #101: clear_cache forces fresh lookup");
+            n_brush.tool = &obj_brush;
+            res.clear_cache();
+
+            // Complete modifier rewrite matrix
+            ToolModifierRewritePolicy pol{};
+            pol.live_and_turbo_on         = true;
+            pol.smart_fill_quick_unfill   = true;
+            pol.smart_fill_active_session = false;
+            pol.shift_line_enabled        = true;
+            pol.shift_line_angle_snap     = true;
+            pol.shift_line_snap_mod       = 0u; // Ctrl
+            ToolModifierRewriteKind rk = ToolModifierRewriteKind::None;
+
+            chk(compute_tool_modifier_mask_rewrite(kToolKindBrush, 0x03u, pol, &rk) == 0x01u && rk == ToolModifierRewriteKind::BrushAngleSnap,
+                "Issue #101: Brush Shift+Ctrl -> Shift");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindBrush, 0x02u, pol, &rk) == 0x02u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Brush plain Ctrl untouched");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindBrush, 0x04u, pol, &rk) == 0x04u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Brush plain Alt untouched");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindBrush, 0x07u, pol, &rk) == 0x07u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Brush Shift+Ctrl+Alt untouched");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindFill,  0x03u, pol, &rk) == 0x00u && rk == ToolModifierRewriteKind::FillQuickUnfill,
+                "Issue #101: Fill Ctrl+Shift -> 0 (Quick Unfill)");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindFill,  0x02u, pol, &rk) == 0x02u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Fill idle plain Ctrl untouched");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindFill,  0x01u, pol, &rk) == 0x01u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Fill idle plain Shift untouched");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindNone,  0x03u, pol, &rk) == 0x03u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Object tool Ctrl+Shift untouched");
+
+            // Active Smart Fill session protects Ctrl & Shift while keeping Alt Eyedropper intact
+            pol.smart_fill_active_session = true;
+            chk(compute_tool_modifier_mask_rewrite(kToolKindFill, 0x02u, pol, &rk) == 0x00u && rk == ToolModifierRewriteKind::FillActiveSession,
+                "Issue #101: Active Smart Fill Ctrl -> 0");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindFill, 0x01u, pol, &rk) == 0x00u && rk == ToolModifierRewriteKind::FillActiveSession,
+                "Issue #101: Active Smart Fill Shift -> 0");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindFill, 0x04u, pol, &rk) == 0x04u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Active Smart Fill Alt Eyedropper untouched");
+
+            // Alt snap mode + Stock Mode disablement
+            pol.shift_line_snap_mod = 1u;
+            chk(compute_tool_modifier_mask_rewrite(kToolKindBrush, 0x05u, pol, &rk) == 0x01u && rk == ToolModifierRewriteKind::BrushAngleSnap,
+                "Issue #101: Brush Shift+Alt -> Shift in Alt mode");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindBrush, 0x03u, pol, &rk) == 0x03u && rk == ToolModifierRewriteKind::None,
+                "Issue #101: Brush Shift+Ctrl untouched in Alt mode");
+            pol.live_and_turbo_on = false;
+            chk(compute_tool_modifier_mask_rewrite(kToolKindBrush, 0x05u, pol, &rk) == 0x05u, "Issue #101: Stock Mode leaves Brush untouched");
+            chk(compute_tool_modifier_mask_rewrite(kToolKindFill,  0x03u, pol, &rk) == 0x03u, "Issue #101: Stock Mode leaves Fill untouched");
+
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+
+        // 2. Non-deferred Mouse (device_type == 1) immediate Shift-Line Angle Snap
+        {
+            static int s_mouse_snap_vk = 0;
+            ShiftLinePressureEngine meng;
+            meng.set_key_query_for_test([](int vk) noexcept -> bool { return vk == s_mouse_snap_vk; });
+
+            uint8_t fake_tool[0x300]{};
+            int32_t tmode = 1, tflag = 1;
+            std::memcpy(fake_tool + ShiftLineCspOffsets::kToolCurveMode, &tmode, 4);
+            std::memcpy(fake_tool + ShiftLineCspOffsets::kToolCurveActiveFlag, &tflag, 4);
+
+            int32_t mods[1] = { ShiftLineCspOffsets::kModIdStraightLine };
+            uint8_t fake_tctx[0x200]{};
+            const int32_t* mb = mods;
+            const int32_t* me = mods + 1;
+            std::memcpy(fake_tctx + ShiftLineCspOffsets::kToolCtxModVecBeg, &mb, 8);
+            std::memcpy(fake_tctx + ShiftLineCspOffsets::kToolCtxModVecEnd, &me, 8);
+
+            uint8_t prev_pt[ShiftLineCspOffsets::kPrevPtStride]{};
+            const double ax = 100.0, ay = 200.0;
+            std::memcpy(prev_pt + ShiftLineCspOffsets::kPrevPtX, &ax, 8);
+            std::memcpy(prev_pt + ShiftLineCspOffsets::kPrevPtY, &ay, 8);
+            struct { const uint8_t* b; const uint8_t* e; } pvec{ prev_pt, prev_pt + sizeof(prev_pt) };
+            uint8_t fake_cm[0x300]{};
+            const void* pv_ptr = &pvec;
+            std::memcpy(fake_cm + ShiftLineCspOffsets::kCanvasModelPrevPtsPtr, &pv_ptr, 8);
+
+            uint8_t fake_ev[0x100]{};
+            const void* p_tc = fake_tctx;
+            const void* p_cm = fake_cm;
+            const double bx = 100.0 + 100.0 * std::cos(37.0 * 3.14159265358979323846 / 180.0);
+            const double by = 200.0 + 100.0 * std::sin(37.0 * 3.14159265358979323846 / 180.0);
+            const double bp = 1.0;
+            const int32_t dev_mouse = 1, not_prev = 0;
+            std::memcpy(fake_ev + ShiftLineCspOffsets::kEvToolCtx,     &p_tc, 8);
+            std::memcpy(fake_ev + ShiftLineCspOffsets::kEvCanvasModel, &p_cm, 8);
+            std::memcpy(fake_ev + ShiftLineCspOffsets::kEvCanvasX,     &bx, 8);
+            std::memcpy(fake_ev + ShiftLineCspOffsets::kEvCanvasY,     &by, 8);
+            std::memcpy(fake_ev + ShiftLineCspOffsets::kEvPressure,    &bp, 8);
+            std::memcpy(fake_ev + ShiftLineCspOffsets::kEvDeviceType,  &dev_mouse, 4);
+            std::memcpy(fake_ev + ShiftLineCspOffsets::kEvIsPreview,   &not_prev, 4);
+
+            const ShiftLinePressureConfig cfg_snap{ true, 1u, 100u, true, 0u, 150u }; // 15 deg Ctrl
+            ShiftLineMouseEventPatch patch{};
+            s_mouse_snap_vk = 0;
+            chk(!meng.try_prepare_immediate_angle_snap(fake_tool, fake_ev, cfg_snap, &patch),
+                "Issue #101: mouse Shift-Line without snap key does not snap");
+            s_mouse_snap_vk = VK_CONTROL;
+            chk(meng.try_prepare_immediate_angle_snap(fake_tool, fake_ev, cfg_snap, &patch),
+                "Issue #101: mouse Shift-Line with Ctrl snaps");
+            const double ex = 100.0 + 100.0 * std::cos(30.0 * 3.14159265358979323846 / 180.0);
+            const double ey = 200.0 + 100.0 * std::sin(30.0 * 3.14159265358979323846 / 180.0);
+            chk(std::fabs(patch.x - ex) < 1e-6 && std::fabs(patch.y - ey) < 1e-6 && meng.stats().angle_snaps == 1u,
+                "Issue #101: mouse angle snap 37 deg -> 30 deg @15 deg");
+            const ShiftLinePressureConfig cfg_off{ true, 1u, 100u, false, 0u, 150u };
+            chk(!meng.try_prepare_immediate_angle_snap(fake_tool, fake_ev, cfg_off, &patch),
+                "Issue #101: mouse snap disabled when angle_snap=false");
+            const ShiftLinePressureConfig cfg_stock{ false, 1u, 100u, true, 0u, 150u };
+            chk(!meng.try_prepare_immediate_angle_snap(fake_tool, fake_ev, cfg_stock, &patch),
+                "Issue #101: mouse snap disabled in Stock Mode");
+            s_mouse_snap_vk = 0;
+            meng.set_key_query_for_test(nullptr);
+        }
     }
     s_env = nullptr;
     if (fails == 0) {
