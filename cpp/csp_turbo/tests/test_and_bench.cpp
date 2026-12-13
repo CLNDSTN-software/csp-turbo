@@ -15424,6 +15424,158 @@ static int run_shift_line_pressure_tests() {
             meng.set_key_query_for_test(nullptr);
         }
     }
+
+    // Issue #107: Shift-Line preview snaps to exact commit angle, restores raw ev, handles stationary key toggle & deferred press
+    {
+        static int    s_prev_snap_vk = 0;
+        static double s_seen_x = 0.0, s_seen_y = 0.0;
+        static int    s_orig_calls = 0;
+        auto fake_orig_preview = [](void*, void* ev) noexcept {
+            ++s_orig_calls;
+            (void)csp_turbo::detail::read_csp_mouse_event_xy_seh(ev, &s_seen_x, &s_seen_y);
+        };
+
+        ShiftLinePressureEngine peng;
+        peng.set_key_query_for_test([](int vk) noexcept -> bool { return vk == s_prev_snap_vk; });
+
+        int fake_rb = 1;
+        uint8_t fake_tool[0x300]{};
+        const uintptr_t kFakeBrushVt = 0x144D624D8ULL;
+        std::memcpy(fake_tool, &kFakeBrushVt, 8);
+        const void* rb_ptr = &fake_rb;
+        int32_t show1 = 1, busy0 = 0, tmode1 = 1, tflag1 = 1;
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolRubberBandPtr, &rb_ptr, 8);
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolShowingStraightLinePreview, &show1, 4);
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolInStrokeFinish, &busy0, 4);
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolCurveMode, &tmode1, 4);
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolCurveActiveFlag, &tflag1, 4);
+
+        int32_t mods[1] = { ShiftLineCspOffsets::kModIdStraightLine };
+        uint8_t fake_mgr[0x400]{};
+        const void* tool_p = fake_tool;
+        const int32_t* mb = mods;
+        const int32_t* me = mods + 1;
+        std::memcpy(fake_mgr + ShiftLineCspOffsets::kMgrToolSlot70, &tool_p, 8);
+        std::memcpy(fake_mgr + ShiftLineCspOffsets::kToolCtxModVecBeg, &mb, 8);
+        std::memcpy(fake_mgr + ShiftLineCspOffsets::kToolCtxModVecEnd, &me, 8);
+
+        uint8_t prev_pt[ShiftLineCspOffsets::kPrevPtStride]{};
+        const double ax = 120.0, ay = 240.0;
+        std::memcpy(prev_pt + ShiftLineCspOffsets::kPrevPtX, &ax, 8);
+        std::memcpy(prev_pt + ShiftLineCspOffsets::kPrevPtY, &ay, 8);
+        struct { const uint8_t* b; const uint8_t* e; } pvec{ prev_pt, prev_pt + sizeof(prev_pt) };
+        uint8_t fake_cm[0x300]{};
+        const void* pv_ptr = &pvec;
+        std::memcpy(fake_cm + ShiftLineCspOffsets::kCanvasModelPrevPtsPtr, &pv_ptr, 8);
+
+        int fake_view = 1;
+        uint8_t fake_ev[0x100]{};
+        const void* p_tc = fake_mgr;
+        const void* p_vw = &fake_view;
+        const void* p_cm = fake_cm;
+        const double raw_bx = ax + 100.0 * std::cos(37.0 * 3.14159265358979323846 / 180.0);
+        const double raw_by = ay + 100.0 * std::sin(37.0 * 3.14159265358979323846 / 180.0);
+        const double bp = 0.65;
+        const int32_t dev_pen = 2, not_prev = 0;
+        const int64_t ts_orig = 777777;
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvToolCtx,     &p_tc, 8);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvCanvasView,  &p_vw, 8);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvCanvasModel, &p_cm, 8);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvCanvasX,     &raw_bx, 8);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvCanvasY,     &raw_by, 8);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvPressure,    &bp, 8);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvDeviceType,  &dev_pen, 4);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvIsPreview,   &not_prev, 4);
+        std::memcpy(fake_ev + ShiftLineCspOffsets::kEvTimestampMs, &ts_orig, 8);
+
+        const ShiftLinePressureConfig cfg_alt15{ true, 1u, 100u, true, 1u, 150u }; // Alt, 15 deg
+        const ShiftLinePressureConfig cfg_ctrl10{ true, 1u, 100u, true, 0u, 100u }; // Ctrl, 10 deg
+        const ShiftLinePressureConfig cfg_off{ true, 1u, 100u, false, 1u, 150u };
+        const ShiftLinePressureConfig cfg_stock{ false, 1u, 100u, true, 1u, 150u };
+
+        // 1. Hover without snap key -> raw coords untouched
+        s_orig_calls = 0; s_prev_snap_vk = 0;
+        peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_alt15);
+        chk(s_orig_calls == 1 && s_seen_x == raw_bx && s_seen_y == raw_by && peng.stats().preview_snaps == 0u,
+            "Issue #107: preview unsnapped when snap key up");
+
+        // 2. Stationary cursor: Alt pressed -> UpdateCursor sees state flip and triggers snapped preview matching commit!
+        void* resolved_t = nullptr; uintptr_t resolved_vt = 0u;
+        chk(csp_turbo::detail::resolve_csp_active_tool_from_mgr_seh(fake_mgr, &resolved_t, &resolved_vt) &&
+            resolved_t == fake_tool && resolved_vt == kFakeBrushVt,
+            "Issue #107: active brush tool resolved from PWToolManager");
+        s_prev_snap_vk = VK_MENU;
+        chk(peng.should_refresh_preview_on_cursor_update(fake_mgr, fake_ev, resolved_t, cfg_alt15),
+            "Issue #107: stationary Alt press requests preview refresh");
+        {
+            ShiftLinePressureEngine::ScopedPreviewRefreshGuard rg(&peng);
+            chk(!peng.should_refresh_preview_on_cursor_update(fake_mgr, fake_ev, resolved_t, cfg_alt15),
+                "Issue #107: re-entrancy guard blocks nested refresh");
+            peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_alt15);
+        }
+        double exp_x = 0.0, exp_y = 0.0;
+        ShiftLinePressureEngine::snap_point_to_angle(ax, ay, raw_bx, raw_by, 150u, exp_x, exp_y);
+        double after_x = 0.0, after_y = 0.0; int64_t after_ts = 0;
+        csp_turbo::detail::read_csp_mouse_event_xy_seh(fake_ev, &after_x, &after_y);
+        std::memcpy(&after_ts, fake_ev + ShiftLineCspOffsets::kEvTimestampMs, 8);
+        chk(std::fabs(s_seen_x - exp_x) < 1e-9 && std::fabs(s_seen_y - exp_y) < 1e-9,
+            "Issue #107: Alt 15 deg preview matches commit snap exactly");
+        chk(after_x == raw_bx && after_y == raw_by && after_ts == ts_orig,
+            "Issue #107: MouseEvent xy and timestamp restored byte-exact");
+        chk(!peng.should_refresh_preview_on_cursor_update(fake_mgr, fake_ev, resolved_t, cfg_alt15),
+            "Issue #107: steady Alt hold does not redundantly refresh");
+
+        // 3. Stationary cursor: Alt released -> refreshes back to raw unsnapped coords
+        s_prev_snap_vk = 0;
+        chk(peng.should_refresh_preview_on_cursor_update(fake_mgr, fake_ev, resolved_t, cfg_alt15),
+            "Issue #107: stationary Alt release requests unsnap refresh");
+        peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_alt15);
+        chk(s_seen_x == raw_bx && s_seen_y == raw_by, "Issue #107: preview reverts to raw coords on Alt release");
+
+        // 4. Ctrl 10 deg matches commit snap (37 -> 40 deg)
+        s_prev_snap_vk = VK_CONTROL;
+        peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_ctrl10);
+        double exp10_x = 0.0, exp10_y = 0.0;
+        ShiftLinePressureEngine::snap_point_to_angle(ax, ay, raw_bx, raw_by, 100u, exp10_x, exp10_y);
+        chk(std::fabs(s_seen_x - exp10_x) < 1e-9 && std::fabs(s_seen_y - exp10_y) < 1e-9,
+            "Issue #107: Ctrl 10 deg preview matches commit snap (37 -> 40 deg)");
+
+        // 5. Stock Mode / Angle Snap OFF passthrough
+        peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_off);
+        chk(s_seen_x == raw_bx && s_seen_y == raw_by, "Issue #107: angle_snap OFF leaves preview untouched");
+        peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_stock);
+        chk(s_seen_x == raw_bx && s_seen_y == raw_by, "Issue #107: Stock Mode leaves preview untouched");
+
+        // 6. Hidden preview (+0x150 == 0) or busy (+0x158 != 0) blocks refresh
+        int32_t show0 = 0;
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolShowingStraightLinePreview, &show0, 4);
+        chk(!peng.should_refresh_preview_on_cursor_update(fake_mgr, fake_ev, resolved_t, cfg_ctrl10),
+            "Issue #107: hidden preview never refreshes");
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolShowingStraightLinePreview, &show1, 4);
+        int32_t busy1 = 1;
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolInStrokeFinish, &busy1, 4);
+        chk(!peng.should_refresh_preview_on_cursor_update(fake_mgr, fake_ev, resolved_t, cfg_ctrl10),
+            "Issue #107: busy tool never refreshes");
+        std::memcpy(fake_tool + ShiftLineCspOffsets::kToolInStrokeFinish, &busy0, 4);
+
+        // 7. Deferred stylus press: preview stays pinned to deferred anchor_patch.xy (even if ev jitters)
+        chk(peng.try_begin_deferred_shift_down(fake_tool, fake_ev, 50.0, 50.0, true),
+            "Issue #107: deferred stylus press starts");
+        const double jitter_x = raw_bx + 9.0, jitter_y = raw_by - 7.0;
+        csp_turbo::detail::write_csp_mouse_event_xy_seh(fake_ev, jitter_x, jitter_y);
+        s_prev_snap_vk = VK_MENU;
+        peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_alt15);
+        chk(std::fabs(s_seen_x - exp_x) < 1e-9 && std::fabs(s_seen_y - exp_y) < 1e-9,
+            "Issue #107: deferred preview snaps deferred anchor (ignores nib jitter)");
+        s_prev_snap_vk = 0;
+        peng.detour_csp_update_straight_line_preview(fake_orig_preview, fake_tool, fake_ev, cfg_alt15);
+        chk(std::fabs(s_seen_x - raw_bx) < 1e-9 && std::fabs(s_seen_y - raw_by) < 1e-9,
+            "Issue #107: deferred preview reverts to exact anchor when snap key released");
+        (void)peng.cancel_deferred();
+        chk(peng.stats().preview_snaps == 3u && peng.stats().preview_key_refreshes == 1u,
+            "Issue #107: preview snap and key-refresh telemetry incremented");
+        peng.set_key_query_for_test(nullptr);
+    }
     s_env = nullptr;
     if (fails == 0) {
         std::printf("  [PASS] Shift-Line Per-Point Pressure tests (ramps/lift/mouse/chain/deferred/angle-snap/undo) (ALL PASSED)\n");
