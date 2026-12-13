@@ -277,6 +277,147 @@ inline constexpr bool should_e82_clear_surface_cache(
     return false;
 }
 
+// 5. Issue #113: pure CSP 5.2.1.0 ancestor-keyframe propagation & leaf lowering resolver.
+//    Verified against CSP 5.2.1.0 disassembly (0x1425FD800 -> 0x1423C8160, 0x1423C9910, 0x1424F71D0):
+//    - CSP has NO folder-level transform step in its compositor; instead every descendant of an
+//      active keyframed folder / Animation Folder / enabled 2D Camera receives PropID 0x083F = 1
+//      (while PropID 0x0840 remains 0 on forced children) and bakes the effective 0x0834 matrix
+//      directly into its own [+0xB8] / [+0xC8] render cache during EnsureRendered / EnsureMask.
+//    - Inside an Animation Folder (PropID 0x07D0 != 0), 0x1423C9910 ALWAYS resolves to the
+//      enclosing Animation Folder's 0x0834; outside, every active node owns its cumulative 0x0834.
+//    - Disabled 2D Camera folders (HasProp(0x0A8C) && PropInt(0x0AA0) == 0) leave 0x083F = 0.
+struct E82AncKfContext {
+    LayerAffine2x3 parent_xf      = LayerAffine2x3::identity();
+    bool           anc_kf_active  = false;
+    bool           in_anim_folder = false;
+    bool           anc_kf_non_aff = false;
+};
+
+struct E82NodeKfInputs {
+    bool           is_folder             = false;
+    bool           is_paper              = false;
+    bool           is_special_lazy       = false; // is_3d || is_vector || is_text
+    bool           is_anim_folder        = false; // PropID 0x07D0 != 0
+    bool           is_disabled_2d_camera = false; // HasProp(0x0A8C) && PropInt(0x0AA0) == 0
+    bool           inactive_cel          = false;
+    bool           mask_on               = false;
+    bool           prop_840              = false;
+    bool           prop_83f              = false;
+    bool           has_kf_xf             = false;
+    bool           kf_from_0834          = false;
+    bool           kf_is_affine          = false;
+    bool           has_0848              = false; // untransformed raster source swapped into mipmap
+    LayerAffine2x3 local_xf              = LayerAffine2x3::identity();
+};
+
+struct E82NodeKfResult {
+    bool            facts_has_keyframes  = false;
+    bool            facts_kf_affine_ok   = false;
+    bool            facts_folder_kf_mask = false;
+    bool            clear_lazy_node_xf   = false;
+    bool            lazy_always_ensure   = false;
+    LayerAffine2x3  node_xf              = LayerAffine2x3::identity();
+    E82AncKfContext child_ctx{};
+};
+
+inline E82NodeKfResult resolve_e82_node_kf_state(
+    const E82NodeKfInputs& in,
+    const E82AncKfContext& anc
+) noexcept {
+    E82NodeKfResult res{};
+    res.node_xf   = anc.parent_xf;
+    res.child_ctx = anc;
+    const bool kf_active = in.prop_83f || (in.prop_840 && !in.is_disabled_2d_camera);
+
+    if (in.is_folder) {
+        res.facts_folder_kf_mask = kf_active && in.mask_on;
+        res.facts_has_keyframes  = kf_active && in.has_kf_xf;
+        res.facts_kf_affine_ok   = in.has_kf_xf && in.kf_is_affine;
+        LayerAffine2x3 folder_xf = anc.parent_xf;
+        if (kf_active && in.has_kf_xf && in.kf_is_affine) {
+            folder_xf = in.kf_from_0834 ? in.local_xf : LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+        }
+        res.child_ctx.in_anim_folder = anc.in_anim_folder || in.is_anim_folder;
+        res.child_ctx.anc_kf_active  = anc.anc_kf_active || (kf_active && !in.is_disabled_2d_camera);
+        if (in.is_anim_folder) {
+            // 0x1423C9910: Animation Folder's 0x0834 governs all descendants regardless of child 0x0834.
+            res.child_ctx.parent_xf      = folder_xf;
+            res.child_ctx.anc_kf_non_aff = (kf_active && in.has_kf_xf && !in.kf_is_affine);
+        } else if (!anc.in_anim_folder) {
+            res.child_ctx.parent_xf      = folder_xf;
+            res.child_ctx.anc_kf_non_aff = anc.anc_kf_non_aff || (kf_active && in.has_kf_xf && !in.kf_is_affine);
+        }
+        res.node_xf = res.child_ctx.parent_xf;
+        return res;
+    }
+
+    if (in.is_paper) {
+        res.node_xf = LayerAffine2x3::identity();
+        return res;
+    }
+
+    if (in.is_special_lazy) {
+        // 3D / Vector / Text: EnsureRendered bakes 0x1423C9910 directly into [+0xB8] whenever 0x083F == 1
+        // (or on an inactive cel under an Animation Folder, whose 0x0834 0x1423C9910 reads directly).
+        const bool anim_baked = in.prop_83f || (in.inactive_cel && anc.in_anim_folder && anc.anc_kf_active);
+        res.facts_has_keyframes = kf_active || anc.anc_kf_active || !anc.parent_xf.is_identity();
+        res.clear_lazy_node_xf  = in.kf_from_0834 || anim_baked;
+        res.lazy_always_ensure  = res.facts_has_keyframes;
+        res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+        return res;
+    }
+
+    // Leaf raster layer
+    if (kf_active) {
+        res.lazy_always_ensure = true;
+        if (in.mask_on) {
+            // Masked keyframed raster (own or inherited 0x083F): route via KeyframedMask / NonAffineKeyframe RenderCache.
+            const bool non_aff = (in.has_kf_xf && !in.kf_is_affine) || (anc.in_anim_folder && anc.anc_kf_non_aff);
+            res.facts_has_keyframes = true;
+            res.facts_kf_affine_ok  = !non_aff;
+            res.clear_lazy_node_xf  = in.kf_from_0834 || in.prop_83f;
+            res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+            return res;
+        }
+        if (!in.has_0848) {
+            // Safety invariant: [+0xB8] is already transformed by CSP (no untransformed 0x0848 source).
+            // Route via NonAffineKeyframe RenderCache so we NEVER double-transform [+0xB8]!
+            res.facts_has_keyframes = true;
+            res.facts_kf_affine_ok  = false;
+            res.clear_lazy_node_xf  = in.kf_from_0834 || in.prop_83f;
+            res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+            return res;
+        }
+        // Unmasked raster with untransformed 0x0848/0x0854 source -> 1x GPU AffineResample (or RenderCache if non-affine).
+        if (anc.in_anim_folder) {
+            if (anc.anc_kf_non_aff) {
+                res.facts_has_keyframes = true;
+                res.facts_kf_affine_ok  = false;
+                res.clear_lazy_node_xf  = in.prop_83f;
+                res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+            } else {
+                res.facts_has_keyframes = false;
+                res.node_xf             = anc.parent_xf;
+            }
+            return res;
+        }
+        res.facts_has_keyframes = in.has_kf_xf;
+        res.facts_kf_affine_ok  = in.has_kf_xf && in.kf_is_affine;
+        if (in.has_kf_xf && in.kf_is_affine) {
+            res.node_xf = in.kf_from_0834 ? in.local_xf : LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+        } else if (in.has_kf_xf && !in.kf_is_affine) {
+            res.clear_lazy_node_xf = in.kf_from_0834 || in.prop_83f;
+            res.node_xf            = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+        } else {
+            res.node_xf = anc.parent_xf;
+        }
+        return res;
+    }
+
+    res.node_xf = anc.parent_xf;
+    return res;
+}
+
 // ============================================================================
 // Live Telemetry Snapshot for Engine 82
 // ============================================================================
@@ -1863,8 +2004,12 @@ private:
         int32_t  prop_2e     = 0;
         int32_t  prop_5de    = 0;
         int32_t  prop_640    = 0;
+        int32_t  prop_7d0    = 0; // Issue #113: Animation Folder flag (0x1424F3D50)
         int32_t  prop_7da    = 0;
+        int32_t  prop_83f    = 0; // Issue #113: CSP active keyframe rendering flag (own OR inherited ancestor)
         int32_t  prop_840    = 0;
+        bool     is_disabled_2d_camera = false; // 0x1424F71D0: HasProp(0x0A8C) && PropInt(0x0AA0) == 0
+        bool     has_0848    = false;           // untransformed raster source swapped from PropID 0x0848 / 0x006E
         bool     is_passthrough = false;
         bool     has_flag10     = false;
         void*    cb20           = nullptr;
@@ -2193,8 +2338,14 @@ private:
             fn_get_prop_int_(ml, 0x2E,  &p.prop_2e);
             fn_get_prop_int_(ml, 0x5DE, &p.prop_5de);
             fn_get_prop_int_(ml, 0x640, &p.prop_640);
+            fn_get_prop_int_(ml, 0x7D0, &p.prop_7d0);
             fn_get_prop_int_(ml, 0x7DA, &p.prop_7da);
+            fn_get_prop_int_(ml, 0x83F, &p.prop_83f);
             fn_get_prop_int_(ml, 0x840, &p.prop_840);
+            if (fn_has_prop_(ml, 0x0A8C) != 0) {
+                int32_t v_aa0 = 0;
+                p.is_disabled_2d_camera = (fn_get_prop_int_(ml, 0x0AA0, &v_aa0) == 0 || v_aa0 == 0);
+            }
             p.is_passthrough = (fn_is_passthrough_(ml) != 0);
             p.has_flag10     = (fn_has_flag_(ml, 0x10) != 0);
             if (p.has_flag10) {
@@ -2221,15 +2372,24 @@ private:
                 if (sp_fx.ptr || sp_fx.ctrl) fn_sp_dtor_(&sp_fx);
             }
 
-            if (p.prop_840 != 0 && !p.is_3d) {
+            // Issue #113 (verified @ 0x1425FD800 -> 0x1423C8160, 0x1423C9910, 0x1424F71D0):
+            // CSP sets PropID 0x083F = 1 on every active keyframed node AND on every descendant of an
+            // active keyframed folder / Animation Folder / enabled 2D Camera (leaving 0x0840 == 0 on forced
+            // children, and leaving 0x083F == 0 on disabled 2D Cameras). Read 0x0834 on 3D layers too,
+            // and swap raster source to untransformed 0x0848/0x0854 whenever 0x083F != 0 so children of
+            // keyframed folders are never double-transformed!
+            const bool read_kf_props = (p.prop_83f != 0) || (p.prop_840 != 0 && !p.is_disabled_2d_camera);
+            if (read_kf_props) {
                 BoostSharedPtr sp_xf{ nullptr, nullptr };
                 int32_t ok_xf = fn_get_prop_sp_(ml, 0x0834, &sp_xf);
                 const bool from_0834 = (ok_xf != 0 && sp_xf.ptr != nullptr);
-                if (!from_0834) {
+                bool from_0064 = false;
+                if (!from_0834 && !p.is_3d) {
                     if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
                     ok_xf = fn_get_prop_sp_(ml, 0x0064, &sp_xf);
+                    from_0064 = (ok_xf != 0 && sp_xf.ptr != nullptr);
                 }
-                if (ok_xf == 0 || !sp_xf.ptr) {
+                if (!from_0834 && !from_0064 && !p.is_3d && !p.is_disabled_2d_camera) {
                     if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
                     ok_xf = fn_get_prop_sp_(ml, 0x0A8C, &sp_xf);
                 }
@@ -2247,18 +2407,21 @@ private:
                 }
                 if (sp_xf.ptr || sp_xf.ctrl) fn_sp_dtor_(&sp_xf);
 
-                // Verified @ 0x1423C1EA4 & 0x14244F9D7: on 2D-keyframed layers (prop_840 != 0),
-                // [layer + 0xB8] is CSP's disposable transformed render cache, whereas PropID 0x0848
-                // (or 0x006E for Image Material) holds the immutable untransformed source PWOffscreenMipmap,
-                // and PropID 0x0854 holds its untransformed Point2i offset!
-                const uint8_t* orig_mip = nullptr;
-                if (read_prop_mipmap_seh(layer, 0x0848, orig_mip) ||
-                    read_prop_mipmap_seh(layer, 0x006E, orig_mip)) {
-                    p.mipmap = orig_mip;
-                    int32_t orig_ox = 0, orig_oy = 0;
-                    if (read_prop_point2i_seh(layer, 0x0854, orig_ox, orig_oy)) {
-                        p.layer_ox = orig_ox;
-                        p.layer_oy = orig_oy;
+                // Verified @ 0x1423C3DC0 / 0x1423C3270 -> 0x1423C0E30 & KF_RenderL0/Mip (0x1423C78D0/0x1423C69B0):
+                // when PropID 0x083F != 0, [layer + 0xB8] is CSP's disposable transformed render cache,
+                // whereas PropID 0x0848 (or 0x006E when transforming via 0x0064) holds the untransformed
+                // source PWOffscreenMipmap, and PropID 0x0854 holds its untransformed Point2i offset!
+                if (!p.is_3d) {
+                    const uint8_t* orig_mip = nullptr;
+                    if (read_prop_mipmap_seh(layer, 0x0848, orig_mip) ||
+                        (from_0064 && read_prop_mipmap_seh(layer, 0x006E, orig_mip))) {
+                        p.mipmap   = orig_mip;
+                        p.has_0848 = true;
+                        int32_t orig_ox = 0, orig_oy = 0;
+                        if (read_prop_point2i_seh(layer, 0x0854, orig_ox, orig_oy)) {
+                            p.layer_ox = orig_ox;
+                            p.layer_oy = orig_oy;
+                        }
                     }
                 }
             }
@@ -2549,8 +2712,8 @@ private:
         std::vector<BoostSharedPtr> children;
         if (!copy_children_seh(rp.ch_beg, nch, children)) return false;
 
-        const LayerAffine2x3 id_xf = LayerAffine2x3::identity();
-        return walk_sibling_list(children, id_xf, 1, 0, ws);
+        E82AncKfContext root_anc{};
+        return walk_sibling_list(children, root_anc, 1, 0, ws);
     }
 
     static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<BoostSharedPtr>& out) noexcept {
@@ -2567,7 +2730,7 @@ private:
 
     bool walk_sibling_list(
         const std::vector<BoostSharedPtr>& siblings,
-        const LayerAffine2x3&              parent_xf,
+        const E82AncKfContext&             anc_kf,
         int                                depth,
         int                                scope_depth,
         WalkState&                         ws,
@@ -2610,6 +2773,27 @@ private:
             const bool is_folder = (nch > 0) || ((lp.is_fld & 1u) != 0u);
             const bool is_paper  = lp.has_flag10 && paper_cb20_ && (lp.cb20 == paper_cb20_);
 
+            const bool mask_on     = gp::is_mask_enabled(lp.vis, lp.flags);
+            const bool is_anim_fld = is_folder && (lp.prop_7d0 != 0);
+            E82NodeKfInputs kf_in{};
+            kf_in.is_folder             = is_folder;
+            kf_in.is_paper              = is_paper;
+            kf_in.is_special_lazy       = (lp.is_3d || lp.is_vector || lp.is_text);
+            kf_in.is_anim_folder        = is_anim_fld;
+            kf_in.is_disabled_2d_camera = lp.is_disabled_2d_camera;
+            kf_in.inactive_cel          = inactive_cel;
+            kf_in.mask_on               = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
+            kf_in.prop_840              = (lp.prop_840 != 0);
+            kf_in.prop_83f              = (lp.prop_83f != 0);
+            kf_in.has_kf_xf             = lp.has_kf_xf;
+            kf_in.kf_from_0834          = lp.kf_from_0834;
+            kf_in.kf_is_affine          = lp.kf_is_affine;
+            kf_in.has_0848              = lp.has_0848;
+            if (lp.has_kf_xf && lp.kf_is_affine) {
+                kf_in.local_xf = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
+            }
+            const E82NodeKfResult kf_res = resolve_e82_node_kf_state(kf_in, anc_kf);
+
             // ---- Single rejection site: gp::plan_layer (gp_lower.hpp) ----
             gp::LayerFacts facts{};
             facts.stage            = gp::PlanStage::Header;
@@ -2618,6 +2802,7 @@ private:
             facts.inactive_cel     = inactive_cel;
             facts.has_layer_fx_5de   = (lp.prop_5de != 0);
             facts.folder_layer_color = is_folder && lp.cz.layer_color_on; // PR 1D: folder Layer Color -> Stock
+            facts.folder_kf_mask     = kf_res.facts_folder_kf_mask;       // Issue #113: keyframed folder mask -> Stock
             facts.has_prop_640     = (lp.prop_640 != 0);
             facts.is_3d            = lp.is_3d;
             facts.is_vector        = lp.is_vector;
@@ -2629,12 +2814,11 @@ private:
             // Skip non-visual Audio/Guide tracks BEFORE checking keyframes/blend!
             facts.is_nonvisual     = !is_folder && !is_paper && !lp.mipmap && !lp.off88 && !lp.mask_98 && !lp.mask_c8 &&
                                      !lp.has_flag10 && lp.cb50 == nullptr && !lp.is_fx_prop;
-            facts.has_keyframes    = (lp.prop_840 != 0);
-            facts.kf_affine_ok     = lp.has_kf_xf && lp.kf_is_affine;
+            facts.has_keyframes    = kf_res.facts_has_keyframes;
+            facts.kf_affine_ok     = kf_res.facts_kf_affine_ok;
             facts.blend_supported  = gp::is_blend_mode_supported(lp.blend_mode);
             facts.blend_mode       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
-            const bool mask_on     = gp::is_mask_enabled(lp.vis, lp.flags);
-            facts.has_enabled_mask = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
+            facts.has_enabled_mask = kf_in.mask_on;
             auto pack_rej_flags = [&](bool is_lz, bool lz_mask, bool wxf) noexcept -> uint32_t {
                 uint32_t fl = 0u;
                 if (ws.census_all_cels)      fl |= (1u << 0);
@@ -2660,8 +2844,13 @@ private:
                 if (lz_mask)                 fl |= (1u << 20);
                 if (mask_materializer_ok_)   fl |= (1u << 21);
                 if (wxf)                     fl |= (1u << 22);
-                if (!parent_xf.is_identity()) fl |= (1u << 23);
+                if (!anc_kf.parent_xf.is_identity()) fl |= (1u << 23);
                 if (is_lz)                   fl |= (1u << 24);
+                if (lp.prop_83f != 0)        fl |= (1u << 25);
+                if (lp.has_0848)             fl |= (1u << 26);
+                if (anc_kf.in_anim_folder || is_anim_fld) fl |= (1u << 27);
+                if (lp.is_disabled_2d_camera) fl |= (1u << 28);
+                if (anc_kf.anc_kf_active)    fl |= (1u << 29);
                 return fl;
             };
             auto apply_plan = [&](const gp::LayerPlan& pl, uint8_t branch, bool is_lz = false, bool lz_mask = false, bool wxf = false,
@@ -2715,19 +2904,10 @@ private:
                 return reject_lazy(3u, lazy_mask);
             }
 
-            LayerAffine2x3 node_xf = parent_xf;
-            if (plan.xform == gp::XformKind::Affine && !is_lazy) {
-                const LayerAffine2x3 la = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
-                if (lp.kf_from_0834) {
-                    // CSP PropID 0x0834 already holds the cumulative world-space keyframe matrix
-                    // (ancestor keyframed folders composed with this layer's local transform).
-                    node_xf = la;
-                } else if (!la.is_identity()) {
-                    node_xf = LayerAffine2x3::mul(parent_xf, la);
-                }
-            } else if (is_lazy && plan.xform == gp::XformKind::RenderCache && lp.kf_from_0834) {
-                // PropID 0x0834 is cumulative world-space, so CSP's [+0xB8]/[+0xC8] RenderCache already
-                // incorporates ancestor folder transforms — no residual world transform to apply.
+            LayerAffine2x3 node_xf = kf_res.node_xf;
+            if (is_lazy && plan.xform == gp::XformKind::RenderCache && kf_res.clear_lazy_node_xf) {
+                // CSP's 0x1423C9910 bakes either this layer's cumulative 0x0834 or the enclosing Animation
+                // Folder's 0x0834 directly into [+0xB8]/[+0xC8] during EnsureRendered/EnsureMask.
                 node_xf = LayerAffine2x3::identity();
             }
 
@@ -2735,7 +2915,7 @@ private:
                 if (is_folder && nch > 0) {
                     std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, scope_depth, ws, /*in_inactive_cel=*/true)) return false;
+                    if (!walk_sibling_list(sub_ch, kf_res.child_ctx, depth + 1, scope_depth, ws, /*in_inactive_cel=*/true)) return false;
                 } else if (!is_folder && !is_paper) {
                     // Static leaf eligibility check for inactive cels / children of inactive cel folders
                     // without registering surfaces or inflating layers_visible (I-CENSUS-PURE).
@@ -2793,7 +2973,7 @@ private:
             bool mask_fmt_bad = false;
             uint32_t mask_bad_fmt = 0u;
             int32_t lazy_mox = lp.mask_ox, lazy_moy = lp.mask_oy;
-            const uint8_t lazy_flags = (lp.prop_840 != 0) ? gp::kLazyAlwaysEnsure : 0u;
+            const uint8_t lazy_flags = kf_res.lazy_always_ensure ? gp::kLazyAlwaysEnsure : 0u;
             if (lazy_mask) {
                 // [layer+0xC8] placed exactly where EnsureMask puts it ([+0x180] + [+0x190] + [+0x198]).
                 lazy_mox = gp::lazy_mask_origin(lp.off[0], lp.off[2], lp.off[4], lp.off[6]);
@@ -2888,7 +3068,7 @@ private:
                     std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
                     const int next_scope = pushes_scope ? (scope_depth + 1) : scope_depth;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, next_scope, ws, /*in_inactive_cel=*/false)) return false;
+                    if (!walk_sibling_list(sub_ch, kf_res.child_ctx, depth + 1, next_scope, ws, /*in_inactive_cel=*/false)) return false;
                 }
                 ws.scene->layers[fidx].subtree_end = static_cast<uint32_t>(ws.scene->layers.size());
                 continue;

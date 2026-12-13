@@ -24973,7 +24973,82 @@ static int run_e82_1bit_mono_and_blend_tests() {
             "Issue #111: wrong HWND / wrong offscreen / partial blit never prematurely detaches PlaybackLease");
     }
 
-    if (fails == 0) std::printf("  [PASS] E82 Issue #109/111: 1-bit MSB-first unpack & downsample, mixed 1-bit/8-bit mips, non-Normal & PR 1F masked Colorize, settle coverage guards\n");
+    // 7. Issue #113: CSP 5.2.1.0 PropID 0x083F ancestor-keyframe lowering for 3D/Vector/Text/Raster/Masks/Folders
+    {
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default();
+        LayerAffine2x3 xf_a = LayerAffine2x3::identity(); xf_a.tx = 120.0; xf_a.ty = -45.0;
+        LayerAffine2x3 xf_b = LayerAffine2x3::identity(); xf_b.tx = 30.0;  xf_b.ty = 80.0;
+
+        // 7a. Keyframed Animation Folder (0x07D0 + 0x083F + 0x0834) -> 3D child (prop_840=0, prop_83f=1, no own 0x0834)
+        E82NodeKfInputs af_in{};
+        af_in.is_folder = true; af_in.is_anim_folder = true; af_in.prop_840 = true; af_in.prop_83f = true;
+        af_in.has_kf_xf = true; af_in.kf_from_0834 = true; af_in.kf_is_affine = true; af_in.local_xf = xf_a;
+        const E82NodeKfResult af_res = resolve_e82_node_kf_state(af_in, E82AncKfContext{});
+        chk(af_res.child_ctx.in_anim_folder && af_res.child_ctx.anc_kf_active && !af_res.child_ctx.parent_xf.is_identity(),
+            "Issue #113: Animation Folder propagates in_anim_folder + anc_kf_active + parent_xf");
+
+        E82NodeKfInputs d3_in{};
+        d3_in.is_special_lazy = true; d3_in.prop_840 = false; d3_in.prop_83f = true;
+        const E82NodeKfResult d3_res = resolve_e82_node_kf_state(d3_in, af_res.child_ctx);
+        gp::LayerFacts f3d{};
+        f3d.stage = gp::PlanStage::Header; f3d.is_3d = true; f3d.has_keyframes = d3_res.facts_has_keyframes;
+        const gp::LayerPlan p3d_h = gp::plan_layer(f3d, pol);
+        f3d.stage = gp::PlanStage::Final; f3d.lazy_feature = p3d_h.feature; f3d.has_world_xform = !d3_res.node_xf.is_identity();
+        const gp::LayerPlan p3d_f = gp::plan_layer(f3d, pol);
+        chk(p3d_h.accepted() && p3d_h.xform == gp::XformKind::RenderCache && p3d_h.feature == gp::FeatureId::LazyAnimated3D &&
+            d3_res.clear_lazy_node_xf && d3_res.node_xf.is_identity() && d3_res.lazy_always_ensure && p3d_f.accepted(),
+            "Issue #113: 3D layer with prop_83f=1 under keyframed Animation Folder lowers as RenderCache identity + kLazyAlwaysEnsure");
+
+        // 7b. Unsynced active 3D child (prop_83f=0 under keyframed ancestor) -> keeps non-identity node_xf -> safe Stock reject
+        E82NodeKfInputs d3_unsync = d3_in; d3_unsync.prop_83f = false;
+        const E82NodeKfResult d3_ur = resolve_e82_node_kf_state(d3_unsync, af_res.child_ctx);
+        f3d.has_world_xform = !d3_ur.node_xf.is_identity();
+        chk(!d3_ur.clear_lazy_node_xf && !d3_ur.node_xf.is_identity() && gp::plan_layer(f3d, pol).rejected(),
+            "Issue #113: active 3D child with unsynced prop_83f=0 under keyframed folder safely rejects to Stock");
+
+        // 7c. Raster under Animation Folder with prop_840=0, prop_83f=1, has_0848=1 -> 1x Animation Folder xf (never double!)
+        E82NodeKfInputs r_af{};
+        r_af.prop_83f = true; r_af.has_0848 = true; r_af.has_kf_xf = true; r_af.kf_from_0834 = true; r_af.kf_is_affine = true; r_af.local_xf = xf_b;
+        const E82NodeKfResult r_af_res = resolve_e82_node_kf_state(r_af, af_res.child_ctx);
+        chk(!r_af_res.facts_has_keyframes && r_af_res.node_xf.tx == xf_a.tx && r_af_res.node_xf.ty == xf_a.ty,
+            "Issue #113: raster inside Animation Folder uses Animation Folder 0x0834 once (per CSP 0x1423C9910)");
+
+        // 7d. Raster with prop_83f=1 and NO 0x0848 (mipmap == already-transformed [+0xB8]) -> RenderCache CspLazy, NO double-transform!
+        E82NodeKfInputs r_no848{}; r_no848.prop_83f = true; r_no848.has_0848 = false;
+        const E82NodeKfResult r_no_res = resolve_e82_node_kf_state(r_no848, af_res.child_ctx);
+        gp::LayerFacts fr{};
+        fr.stage = gp::PlanStage::Header; fr.has_keyframes = r_no_res.facts_has_keyframes; fr.kf_affine_ok = r_no_res.facts_kf_affine_ok;
+        const gp::LayerPlan pr_h = gp::plan_layer(fr, pol);
+        chk(pr_h.accepted() && pr_h.lazy() && pr_h.xform == gp::XformKind::RenderCache && r_no_res.node_xf.is_identity(),
+            "Issue #113: prop_83f=1 raster without 0x0848 routes via RenderCache identity (zero double-transform)");
+
+        // 7e. Masked raster with prop_840=0, prop_83f=1 under keyframed folder -> KeyframedMask RenderCache identity
+        E82NodeKfInputs r_mk{}; r_mk.prop_83f = true; r_mk.mask_on = true; r_mk.has_0848 = true;
+        const E82NodeKfResult r_mk_res = resolve_e82_node_kf_state(r_mk, af_res.child_ctx);
+        gp::LayerFacts fmk{};
+        fmk.stage = gp::PlanStage::Header; fmk.has_keyframes = r_mk_res.facts_has_keyframes; fmk.kf_affine_ok = r_mk_res.facts_kf_affine_ok; fmk.has_enabled_mask = true;
+        const gp::LayerPlan pmk_h = gp::plan_layer(fmk, pol);
+        chk(pmk_h.accepted() && pmk_h.feature == gp::FeatureId::KeyframedMask && pmk_h.xform == gp::XformKind::RenderCache && r_mk_res.node_xf.is_identity(),
+            "Issue #113: masked raster with inherited prop_83f=1 lowers as KeyframedMask RenderCache identity");
+
+        // 7f. Disabled 2D Camera folder (0x0A8C, 0x0AA0==0, prop_83f=0) -> identity, anc_kf_active=false
+        E82NodeKfInputs cam_off{};
+        cam_off.is_folder = true; cam_off.is_disabled_2d_camera = true; cam_off.prop_840 = true; cam_off.prop_83f = false;
+        cam_off.has_kf_xf = true; cam_off.kf_is_affine = true; cam_off.local_xf = xf_a;
+        const E82NodeKfResult cam_res = resolve_e82_node_kf_state(cam_off, E82AncKfContext{});
+        chk(!cam_res.facts_has_keyframes && !cam_res.child_ctx.anc_kf_active && cam_res.child_ctx.parent_xf.is_identity(),
+            "Issue #113: disabled 2D Camera folder applies no transform to children (matches 0x1424F71D0)");
+
+        // 7g. Keyframed folder with enabled mask -> safe Stock reject via folder_kf_mask
+        E82NodeKfInputs fld_mk = af_in; fld_mk.mask_on = true;
+        const E82NodeKfResult fld_mk_res = resolve_e82_node_kf_state(fld_mk, E82AncKfContext{});
+        gp::LayerFacts ffm{}; ffm.stage = gp::PlanStage::Header; ffm.is_folder = true; ffm.folder_kf_mask = fld_mk_res.facts_folder_kf_mask;
+        chk(fld_mk_res.facts_folder_kf_mask && gp::plan_layer(ffm, pol).rejected() &&
+            gp::plan_layer(ffm, pol).inelig == gp::kIneligUnmatSpecial,
+            "Issue #113: keyframed folder with enabled mask safely falls back to Stock");
+    }
+
+    if (fails == 0) std::printf("  [PASS] E82 Issue #109/111/113: 1-bit mono, mixed mips, Colorize, settle coverage, 0x083F ancestor KF\n");
     return fails;
 }
 
