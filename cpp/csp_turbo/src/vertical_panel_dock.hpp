@@ -1806,9 +1806,10 @@ struct PersistedSplitEntry {
     std::string              row_key;
     std::vector<std::string> pane_keys;
     std::vector<float>       ratios;
-    DockOrient               orient     = DockOrient::Horizontal;
+    DockOrient               orient          = DockOrient::Horizontal;
     std::string              parent_key;
-    SplitHostKind            host_kind  = SplitHostKind::SideColumn;
+    SplitHostKind            host_kind       = SplitHostKind::SideColumn;
+    int32_t                  outer_extent_px = 0; // Optional saved outer row height (px) in V host
 };
 
 inline std::string sanitize_ini_token(const std::string& raw) {
@@ -1874,10 +1875,14 @@ inline std::string serialize_splits_ini(const std::vector<PersistedSplitEntry>& 
             ++emitted;
         }
         const std::string pkey = sanitize_ini_token(e.parent_key);
-        if (e.orient != DockOrient::Horizontal || e.host_kind != SplitHostKind::SideColumn || !pkey.empty()) {
+        if (e.orient != DockOrient::Horizontal || e.host_kind != SplitHostKind::SideColumn ||
+            !pkey.empty() || e.outer_extent_px > 0) {
             oss << "|" << ((e.orient == DockOrient::Vertical) ? "V" : "H")
                 << "|" << split_host_kind_token(e.host_kind)
                 << "|" << pkey;
+            if (e.outer_extent_px > 0) {
+                oss << "|" << e.outer_extent_px;
+            }
         }
         oss << "\n";
         ++valid_count;
@@ -1943,6 +1948,13 @@ inline std::vector<PersistedSplitEntry> deserialize_splits_ini(const std::string
         }
         if (fields.size() >= 5 && !fields[4].empty()) {
             entry.parent_key = sanitize_ini_token(fields[4]);
+        }
+        if (fields.size() >= 6 && !fields[5].empty()) {
+            char* ep = nullptr;
+            const long v = std::strtol(fields[5].c_str(), &ep, 10);
+            if (ep != fields[5].c_str() && v > 0 && v <= 16384) {
+                entry.outer_extent_px = static_cast<int32_t>(v);
+            }
         }
 
         const std::string& body = fields[1];
@@ -2780,6 +2792,7 @@ struct VerticalPanelDockStats {
     uint64_t blobs_sanitized_save    = 0;
     uint64_t splits_restored         = 0;
     uint64_t splits_flattened_off    = 0;
+    uint64_t splits_dropped_save     = 0;
 };
 
 // ============================================================================
@@ -2906,6 +2919,7 @@ public:
         s.blobs_sanitized_save    = st_blobs_sanitized_save_.load(std::memory_order_relaxed);
         s.splits_restored         = st_splits_restored_.load(std::memory_order_relaxed);
         s.splits_flattened_off    = st_splits_flattened_off_.load(std::memory_order_relaxed);
+        s.splits_dropped_save     = st_splits_dropped_save_.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mu_);
             s.active_split_rows = static_cast<uint64_t>(registry_.size());
@@ -3675,6 +3689,7 @@ public:
                     : ((s.host_kind == vpanel_codec::ExtractedHostKind::NestedSplit)
                         ? SplitHostKind::NestedSplit
                         : SplitHostKind::SideColumn);
+                pe.outer_extent_px = s.outer_extent_px;
                 to_restore.push_back(std::move(pe));
             }
         }
@@ -6348,16 +6363,230 @@ private:
         }
     }
 
-    std::vector<PersistedSplitEntry> snapshot_live_splits_stable() const noexcept {
-        std::vector<SplitGroup> groups;
+    struct LiveSplitNodeSnap {
+        void*       dock_px         = nullptr;
+        void*       parent_px       = nullptr;
+        DockOrient  orient          = DockOrient::Horizontal;
+        SplitHostKind host_kind     = SplitHostKind::SideColumn;
+        int32_t     outer_extent_px = 0;
+        uint32_t    child_count     = 0;
+        void*       children[kMaxSplitPanesPerRow]{};
+        int32_t     child_extents[kMaxSplitPanesPerRow]{};
+    };
+
+    bool read_slot_cur_dim_seh(const void* dock_px, uint32_t slot_idx, bool want_height, int32_t& out_px) const noexcept {
+        out_px = 0;
+        if (!base_ || !dock_px || !vtable_pwdock_) return false;
+        __try {
+            DockOrient o = DockOrient::Vertical;
+            uint32_t f = 0, slots = 0;
+            if (!seh::read_pwdock_info_seh(dock_px, vtable_pwdock_, o, f, slots) || slot_idx >= slots) {
+                return false;
+            }
+            const auto* db = reinterpret_cast<const uint8_t*>(dock_px);
+            const uintptr_t sb = *reinterpret_cast<const uintptr_t*>(db + off::kDockSlotsBegin);
+            const uintptr_t se = *reinterpret_cast<const uintptr_t*>(db + off::kDockSlotsEnd);
+            const uintptr_t addr = sb + static_cast<size_t>(slot_idx) * off::kSlotSize;
+            if (!seh::is_plausible_ptr(reinterpret_cast<const void*>(sb)) || addr + off::kSlotSize > se) {
+                return false;
+            }
+            using FnSLengthGetPx = int32_t(__fastcall*)(const void*);
+            const size_t dim_off = want_height ? off::kSlotCurH : off::kSlotCurW;
+            out_px = fn_at<FnSLengthGetPx>(rva::kHelperSLengthGetPx)(reinterpret_cast<const void*>(addr + dim_off));
+            return out_px > 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_px = 0;
+            return false;
+        }
+    }
+
+    bool write_slot_cur_dim_seh(void* dock_px, uint32_t slot_idx, bool write_height, int32_t px) const noexcept {
+        if (!base_ || !dock_px || !vtable_pwdock_ || px <= 0) return false;
+        __try {
+            DockOrient o = DockOrient::Vertical;
+            uint32_t f = 0, slots = 0;
+            if (!seh::read_pwdock_info_seh(dock_px, vtable_pwdock_, o, f, slots) || slot_idx >= slots) {
+                return false;
+            }
+            const auto* db = reinterpret_cast<const uint8_t*>(dock_px);
+            const uintptr_t sb = *reinterpret_cast<const uintptr_t*>(db + off::kDockSlotsBegin);
+            const uintptr_t se = *reinterpret_cast<const uintptr_t*>(db + off::kDockSlotsEnd);
+            const uintptr_t addr = sb + static_cast<size_t>(slot_idx) * off::kSlotSize;
+            if (!seh::is_plausible_ptr(reinterpret_cast<const void*>(sb)) || addr + off::kSlotSize > se) {
+                return false;
+            }
+            using FnSLengthSetPx = void(__fastcall*)(void*, int32_t);
+            const size_t dim_off = write_height ? off::kSlotCurH : off::kSlotCurW;
+            fn_at<FnSLengthSetPx>(rva::kHelperSLengthSetPx)(reinterpret_cast<void*>(addr + dim_off), px);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool read_child_slot_cur_dim_seh(const void* parent_dock, const void* child_px, bool want_height, int32_t& out_px) const noexcept {
+        out_px = 0;
+        if (!parent_dock || !child_px) return false;
+        DockOrient o = DockOrient::Vertical;
+        uint32_t f = 0, slots = 0;
+        if (!seh::read_pwdock_info_seh(parent_dock, vtable_pwdock_, o, f, slots)) return false;
+        for (uint32_t i = 0; i < slots && i < kMaxDockSlotsValid; ++i) {
+            BoostSp c{};
+            if (seh::read_pwdock_slot_sp_seh(parent_dock, vtable_pwdock_, i, c) && c.px == child_px) {
+                return read_slot_cur_dim_seh(parent_dock, i, want_height, out_px);
+            }
+        }
+        return false;
+    }
+
+    bool write_child_slot_cur_dim_seh(void* parent_dock, const void* child_px, bool write_height, int32_t px) const noexcept {
+        if (!parent_dock || !child_px || px <= 0) return false;
+        DockOrient o = DockOrient::Vertical;
+        uint32_t f = 0, slots = 0;
+        if (!seh::read_pwdock_info_seh(parent_dock, vtable_pwdock_, o, f, slots)) return false;
+        for (uint32_t i = 0; i < slots && i < kMaxDockSlotsValid; ++i) {
+            BoostSp c{};
+            if (seh::read_pwdock_slot_sp_seh(parent_dock, vtable_pwdock_, i, c) && c.px == child_px) {
+                return write_slot_cur_dim_seh(parent_dock, i, write_height, px);
+            }
+        }
+        return false;
+    }
+
+    bool inspect_live_split_node_seh(void* split_dock, LiveSplitNodeSnap& out) const noexcept {
+        out = {};
+        if (!base_ || !split_dock || !vtable_pwdock_) return false;
+        __try {
+            using FnGetRectParent = void(__fastcall*)(void*, RectI*);
+            DockOrient o = DockOrient::Horizontal;
+            uint32_t f = 0, slots = 0;
+            if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, o, f, slots) ||
+                slots < 2u || slots > kMaxSplitPanesPerRow) {
+                return false;
+            }
+            const auto nc = seh::classify_nested_split_dock_seh(split_dock, vtable_pwdock_, vtable_dock_container_);
+            if (!nc.is_managed_split) return false;
+
+            BoostSp p_weak{};
+            int32_t p_uses = 0;
+            void* parent_px = nullptr;
+            if (seh::read_pwview_parent_weak_seh(split_dock, p_weak) && p_weak.px &&
+                seh::read_sp_uses_seh(p_weak.ctrl, p_uses) && p_uses > 0) {
+                parent_px = p_weak.px;
+            }
+
+            out.dock_px   = split_dock;
+            out.parent_px = parent_px;
+            out.orient    = o;
+            out.host_kind = nc.root_host_kind;
+
+            // Read live outer height (for top-level splits inside a Vertical host dock).
+            if (nc.root_host_kind != SplitHostKind::NestedSplit && parent_px) {
+                int32_t vis = 0;
+                RectI sd_rc{};
+                if (seh::read_pwview_visible_seh(split_dock, vis) && vis == 1) {
+                    fn_at<FnGetRectParent>(rva::kHelperViewGetRectParent)(split_dock, &sd_rc);
+                    if (sd_rc.height() > 0) out.outer_extent_px = sd_rc.height();
+                }
+                if (out.outer_extent_px <= 0) {
+                    int32_t cur_h = 0;
+                    if (read_child_slot_cur_dim_seh(parent_px, split_dock, true /* height */, cur_h)) {
+                        out.outer_extent_px = cur_h;
+                    }
+                }
+            }
+
+            const bool want_h = (o == DockOrient::Vertical);
+            for (uint32_t si = 0; si < slots && out.child_count < kMaxSplitPanesPerRow; ++si) {
+                BoostSp c{};
+                if (!seh::read_pwdock_slot_sp_seh(split_dock, vtable_pwdock_, si, c) || !c.px) continue;
+                int32_t ext = 0;
+                int32_t cv  = 0;
+                if (seh::read_pwview_visible_seh(c.px, cv) && cv == 1) {
+                    RectI crc{};
+                    fn_at<FnGetRectParent>(rva::kHelperViewGetRectParent)(c.px, &crc);
+                    ext = want_h ? crc.height() : crc.width();
+                }
+                if (ext <= 0) {
+                    read_slot_cur_dim_seh(split_dock, si, want_h, ext);
+                }
+                if (ext <= 0) {
+                    RectI crc{};
+                    if (seh::read_pwview_rect_seh(c.px, crc)) {
+                        ext = want_h ? crc.height() : crc.width();
+                    }
+                }
+                out.children[out.child_count]      = c.px;
+                out.child_extents[out.child_count] = std::max<int32_t>(1, ext);
+                ++out.child_count;
+            }
+            return out.child_count >= 2u;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out = {};
+            return false;
+        }
+    }
+
+    // Issue #115: Always read live split topology, slot order, live widths/heights,
+    // and live outer row heights directly from CSP's live PWDock hierarchy (never
+    // relying on stale creation-time registry_ ratios or missing post-reload splits).
+    std::vector<PersistedSplitEntry> snapshot_live_splits_stable() noexcept {
+        std::vector<LiveSplitNodeSnap> live_nodes;
+        if (base_) {
+            SelfHealSnapshot hsnap{};
+            if (collect_palette_health_seh(nullptr, 0ULL, hsnap)) {
+                live_nodes.reserve(hsnap.split_dock_count);
+                for (uint32_t i = 0; i < hsnap.split_dock_count; ++i) {
+                    LiveSplitNodeSnap ns{};
+                    if (inspect_live_split_node_seh(hsnap.split_docks[i], ns)) {
+                        live_nodes.push_back(ns);
+                    }
+                }
+            }
+        }
+
+        // Fallback to registry_ only when running headless (unit tests).
+        if (!base_) {
+            std::lock_guard<std::mutex> lk(mu_);
+            return export_registry_to_persisted(registry_);
+        }
+        if (live_nodes.empty()) return {};
+
+        // Sync fresh live topology & ratios back into registry_ so registry_ stays accurate.
         {
             std::lock_guard<std::mutex> lk(mu_);
-            groups = registry_.groups();
+            for (const auto& ns : live_nodes) {
+                const uint64_t sid = reinterpret_cast<uint64_t>(ns.dock_px);
+                const uint64_t pid = reinterpret_cast<uint64_t>(ns.parent_px);
+                std::vector<uint64_t> pids;
+                std::vector<int32_t>  exts;
+                pids.reserve(ns.child_count);
+                exts.reserve(ns.child_count);
+                for (uint32_t ci = 0; ci < ns.child_count; ++ci) {
+                    pids.push_back(reinterpret_cast<uint64_t>(ns.children[ci]));
+                    exts.push_back(ns.child_extents[ci]);
+                }
+                if (!registry_.is_tracked(sid)) {
+                    const int32_t me = (ns.orient == DockOrient::Vertical)
+                        ? static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed))
+                        : static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+                    if (registry_.create_split(sid, pid, pids[0], pids[1], me, {}, ns.orient, ns.host_kind)) {
+                        for (size_t ci = 2u; ci < pids.size(); ++ci) {
+                            registry_.insert_pane_into_split(sid, pids[ci - 1u], pids[ci], SplitSide::Right, me);
+                        }
+                    }
+                }
+                if (auto* g = registry_.find_mut(sid)) {
+                    g->parent_dock_id = pid;
+                    g->orient         = ns.orient;
+                    g->host_kind      = ns.host_kind;
+                }
+                registry_.update_pane_ratios(sid, pids, exts);
+            }
         }
-        if (groups.empty()) return {};
 
         std::unordered_map<uint64_t, std::vector<std::string>> booth_kinds;
-        if (base_) {
+        {
             LivePaletteBoothMapSnap snap{};
             if (collect_live_palette_booths_seh(snap)) {
                 for (uint32_t i = 0; i < snap.count; ++i) {
@@ -6366,36 +6595,60 @@ private:
             }
         }
 
-        std::vector<std::string> row_keys(groups.size());
-        for (size_t i = 0; i < groups.size(); ++i) {
-            row_keys[i] = groups[i].row_key.empty()
-                ? ("split_" + std::to_string(i))
-                : sanitize_ini_token(groups[i].row_key);
+        // Assign collision-free row keys (preserving existing registry row_key when unique).
+        std::vector<std::string> row_keys(live_nodes.size());
+        std::unordered_set<std::string> used_keys;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < live_nodes.size(); ++i) {
+                const uint64_t sid = reinterpret_cast<uint64_t>(live_nodes[i].dock_px);
+                std::string candidate;
+                if (const auto* g = registry_.find(sid); g && !g->row_key.empty()) {
+                    candidate = sanitize_ini_token(g->row_key);
+                }
+                if (candidate.empty() || !used_keys.insert(candidate).second) {
+                    for (uint32_t k = 0; k < 1024u; ++k) {
+                        candidate = "split_" + std::to_string(k);
+                        if (used_keys.insert(candidate).second) break;
+                    }
+                }
+                row_keys[i] = candidate;
+            }
         }
-        auto find_row_key = [&](uint64_t dock_id) -> std::string {
-            for (size_t i = 0; i < groups.size(); ++i) {
-                if (groups[i].split_dock_id == dock_id) return row_keys[i];
+
+        auto find_row_key = [&](const void* dock_px) -> std::string {
+            if (!dock_px) return {};
+            for (size_t i = 0; i < live_nodes.size(); ++i) {
+                if (live_nodes[i].dock_px == dock_px) return row_keys[i];
             }
             return {};
         };
 
         std::vector<PersistedSplitEntry> out;
-        out.reserve(groups.size());
-        for (size_t i = 0; i < groups.size(); ++i) {
-            const auto& g = groups[i];
-            if (g.panes.size() < 2u) continue;
+        out.reserve(live_nodes.size());
+        for (size_t i = 0; i < live_nodes.size(); ++i) {
+            const auto& ns = live_nodes[i];
             PersistedSplitEntry e{};
-            e.row_key    = row_keys[i];
-            e.orient     = g.orient;
-            e.host_kind  = g.host_kind;
-            e.parent_key = find_row_key(g.parent_dock_id);
+            e.row_key         = row_keys[i];
+            e.orient          = ns.orient;
+            e.host_kind       = ns.host_kind;
+            e.parent_key      = find_row_key(ns.parent_px);
+            e.outer_extent_px = ns.outer_extent_px;
+
+            double sum = 0.0;
+            for (uint32_t ci = 0; ci < ns.child_count; ++ci) {
+                sum += static_cast<double>(std::max<int32_t>(1, ns.child_extents[ci]));
+            }
+            if (sum <= 1e-6) sum = static_cast<double>(ns.child_count);
+
             bool all_stable = true;
-            for (const auto& p : g.panes) {
-                const std::string sub_k = find_row_key(p.pane_id);
+            for (uint32_t ci = 0; ci < ns.child_count; ++ci) {
+                const std::string sub_k = find_row_key(ns.children[ci]);
                 if (!sub_k.empty()) {
                     e.pane_keys.push_back("splitref_" + sub_k);
                 } else {
-                    auto it = booth_kinds.find(p.pane_id);
+                    const uint64_t bid = reinterpret_cast<uint64_t>(ns.children[ci]);
+                    auto it = booth_kinds.find(bid);
                     std::string stable = (it != booth_kinds.end())
                         ? vpanel_codec::make_stable_booth_key(it->second)
                         : std::string{};
@@ -6405,10 +6658,12 @@ private:
                     }
                     e.pane_keys.push_back(std::move(stable));
                 }
-                e.ratios.push_back(p.ratio);
+                e.ratios.push_back(static_cast<float>(static_cast<double>(std::max<int32_t>(1, ns.child_extents[ci])) / sum));
             }
             if (all_stable && e.pane_keys.size() >= 2u) {
                 out.push_back(std::move(e));
+            } else {
+                st_splits_dropped_save_.fetch_add(1, std::memory_order_relaxed);
             }
         }
         return out;
@@ -6562,6 +6817,81 @@ private:
         return total_unwrapped;
     }
 
+    bool sync_split_children_to_ratios_seh(
+        void* split_dock,
+        DockOrient orient,
+        const float* ratios,
+        uint32_t ratio_count,
+        int32_t min_pane_ext
+    ) noexcept {
+        if (!base_ || !split_dock || !ratios || ratio_count < 2u || ratio_count > kMaxSplitPanesPerRow) {
+            return false;
+        }
+        __try {
+            using FnGetRect      = void(__fastcall*)(void*, RectI*);
+            using FnSetRect      = void(__fastcall*)(void*, const RectI*);
+            using FnDockVoid     = void(__fastcall*)(void*);
+            using FnDockUpdateMM = void(__fastcall*)(void*, int32_t);
+
+            DockOrient o = DockOrient::Horizontal;
+            uint32_t f = 0, slots = 0;
+            if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, o, f, slots) ||
+                slots < 2u || slots > kMaxSplitPanesPerRow) {
+                return false;
+            }
+            RectI drc{};
+            fn_at<FnGetRect>(rva::kHelperViewGetLocalRect)(split_dock, &drc);
+            if (drc.empty()) {
+                seh::read_pwview_rect_seh(split_dock, drc);
+            }
+            const int32_t rw = std::max<int32_t>(64, drc.width());
+            const int32_t rh = std::max<int32_t>(64, drc.height());
+            const bool is_vert = (orient == DockOrient::Vertical);
+            const int32_t axis_ext = is_vert ? rh : rw;
+            const int32_t eff_min  = compute_effective_drag_min_extent(axis_ext, min_pane_ext, orient);
+            relax_split_dock_min_sizes_seh(split_dock, eff_min);
+
+            const uint32_t n = std::min<uint32_t>(slots, ratio_count);
+            const int32_t div_total = static_cast<int32_t>(n - 1u) * 4;
+            const int32_t avail = std::max<int32_t>(static_cast<int32_t>(n) * 16, axis_ext - div_total);
+            double rsum = 0.0;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (ratios[i] > 0.0f && std::isfinite(ratios[i])) rsum += static_cast<double>(ratios[i]);
+            }
+            if (rsum <= 1e-6) rsum = static_cast<double>(n);
+
+            int32_t pos = 0;
+            int32_t used = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                BoostSp c{};
+                if (!seh::read_pwdock_slot_sp_seh(split_dock, vtable_pwdock_, i, c) || !c.px) continue;
+                const double nr = (ratios[i] > 0.0f && std::isfinite(ratios[i]))
+                    ? (static_cast<double>(ratios[i]) / rsum)
+                    : (1.0 / static_cast<double>(n));
+                int32_t ext = (i + 1u == n)
+                    ? std::max<int32_t>(16, avail - used)
+                    : std::max<int32_t>(16, static_cast<int32_t>(std::lround(nr * static_cast<double>(avail))));
+                used += ext;
+                const RectI crc = is_vert
+                    ? RectI{ 0, pos, rw, pos + ext }
+                    : RectI{ pos, 0, pos + ext, rh };
+                pos += ext + 4;
+
+                void** cvt = *reinterpret_cast<void***>(c.px);
+                reinterpret_cast<FnSetRect>(cvt[off::kViewVslotSetRect / sizeof(void*)])(c.px, &crc);
+                write_slot_cur_dim_seh(split_dock, i, is_vert, ext);
+                write_slot_cur_dim_seh(split_dock, i, !is_vert, is_vert ? rw : rh);
+            }
+
+            fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(split_dock, 0);
+            fn_at<FnDockVoid>(rva::kHelperDockLayout)(split_dock);
+            fn_at<FnDockVoid>(rva::kHelperDockSyncSizes)(split_dock);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     bool create_split_from_live_children_seh(
         void* parent_dock_px,
         const BoostSp* children,
@@ -6569,6 +6899,7 @@ private:
         uint32_t child_count,
         DockOrient orient,
         int32_t min_pane_ext,
+        int32_t saved_outer_extent_px,
         BoostSp& out_split_sp
     ) noexcept {
         out_split_sp = {};
@@ -6588,12 +6919,42 @@ private:
             using FnDockInsert    = void(__fastcall*)(BoostSp*, BoostSp*, BoostSp*);
             using FnDockAppend    = void(__fastcall*)(BoostSp*, BoostSp*);
             using FnDockVoid      = void(__fastcall*)(void*);
+            using FnDockUpdateMM  = void(__fastcall*)(void*, int32_t);
+            using FnGetRectParent = void(__fastcall*)(void*, RectI*);
             using FnSetRect       = void(__fastcall*)(void*, const RectI*);
             using FnSetBool       = void(__fastcall*)(void*, int32_t);
 
             if (!seh::validate_pwdock_seh(parent_dock_px, vtable_pwdock_)) return false;
             fn_at<FnGetShared>(rva::kHelperViewGetSharedSelf)(parent_dock_px, &parent_sp);
             if (!parent_sp.px) return false;
+
+            // Preserve pre-reparent visibility of every child (Issue #115 #3d: never un-hide
+            // hidden/collapsed palettes; PWDock::InsertAt forces visible=1 so we restore below).
+            int32_t child_vis[kMaxSplitPanesPerRow]{};
+            bool any_child_visible = false;
+            int32_t sum_child_h = 0;
+            int32_t max_child_w = 0;
+            for (uint32_t i = 0; i < child_count; ++i) {
+                int32_t cv = 1;
+                if (seh::read_pwview_visible_seh(children[i].px, cv)) {
+                    child_vis[i] = (cv != 0) ? 1 : 0;
+                } else {
+                    child_vis[i] = 1;
+                }
+                if (child_vis[i] != 0) any_child_visible = true;
+
+                int32_t ch = 0, cw = 0;
+                RectI crc{};
+                fn_at<FnGetRectParent>(rva::kHelperViewGetRectParent)(children[i].px, &crc);
+                if (!crc.empty()) {
+                    ch = crc.height();
+                    cw = crc.width();
+                }
+                if (ch <= 0) read_child_slot_cur_dim_seh(parent_sp.px, children[i].px, true, ch);
+                if (cw <= 0) read_child_slot_cur_dim_seh(parent_sp.px, children[i].px, false, cw);
+                if (ch > 0) sum_child_h += ch;
+                if (cw > max_child_w) max_child_w = cw;
+            }
 
             fn_at<FnDockCreate>(rva::kHelperDockCreate)(&split_sp);
             if (!split_sp.px) {
@@ -6617,17 +6978,24 @@ private:
 
             RectI par_rc{};
             seh::read_pwview_rect_seh(parent_sp.px, par_rc);
-            RectI first_rc{};
-            seh::read_pwview_rect_seh(children[0].px, first_rc);
 
             const int32_t row_w = !par_rc.empty() ? std::max<int32_t>(128, par_rc.width())
-                : (!first_rc.empty() ? std::max<int32_t>(128, first_rc.width()) : 240);
-            const int32_t row_h = !first_rc.empty() ? std::max<int32_t>(64, first_rc.height())
-                : (!par_rc.empty() ? std::max<int32_t>(120, par_rc.height() / 2) : 240);
+                : (max_child_w > 0 ? std::max<int32_t>(128, max_child_w) : 240);
+            // Issue #115 #3a: Use saved outer row height if available; otherwise SUM all children's
+            // heights (never first_rc.height() alone, which halved vertical nested splits!).
+            int32_t row_h = 0;
+            if (saved_outer_extent_px > 0) {
+                row_h = std::max<int32_t>(64, saved_outer_extent_px);
+            } else if (sum_child_h > 0) {
+                const int32_t vdiv = (orient == DockOrient::Vertical) ? static_cast<int32_t>(child_count - 1u) * 4 : 0;
+                row_h = std::max<int32_t>(64, sum_child_h + vdiv);
+            } else {
+                row_h = !par_rc.empty() ? std::max<int32_t>(120, par_rc.height() / 2) : 240;
+            }
             const RectI split_rc{ 0, 0, row_w, row_h };
 
             fn_set_enabled(split_sp.px, 1);
-            fn_set_visible(split_sp.px, 1);
+            fn_set_visible(split_sp.px, any_child_visible ? 1 : 0);
             fn_set_rect(split_sp.px, &split_rc);
 
             // Insert split_sp before children[0] in parent_sp BEFORE moving children out,
@@ -6639,35 +7007,47 @@ private:
                 seh::add_ref_strong_seh(split_sp, c);
                 fn_at<FnDockInsert>(rva::kHelperDockInsertBefore)(&a, &b, &c);
             }
+            // Restore split_sp's own visibility after InsertBefore (InsertAt forces 1) and
+            // stamp its exact outer slot size in parent_sp.
+            fn_set_visible(split_sp.px, any_child_visible ? 1 : 0);
+            write_child_slot_cur_dim_seh(parent_sp.px, split_sp.px, true /* height */, row_h);
+            write_child_slot_cur_dim_seh(parent_sp.px, split_sp.px, false /* width */, row_w);
 
             const int32_t div_total = static_cast<int32_t>(child_count - 1u) * 4;
             const int32_t avail_axis = std::max<int32_t>(
-                static_cast<int32_t>(child_count) * 32,
+                static_cast<int32_t>(child_count) * 16,
                 ((orient == DockOrient::Vertical) ? row_h : row_w) - div_total);
 
             for (uint32_t i = 0; i < child_count; ++i) {
                 const float r = (ratios[i] > 0.0f && std::isfinite(ratios[i]))
                     ? ratios[i]
                     : (1.0f / static_cast<float>(child_count));
-                const int32_t ext = std::max<int32_t>(32, static_cast<int32_t>(std::lround(r * static_cast<float>(avail_axis))));
+                const int32_t ext = std::max<int32_t>(16, static_cast<int32_t>(std::lround(r * static_cast<float>(avail_axis))));
                 const RectI crc = (orient == DockOrient::Vertical)
                     ? RectI{ 0, 0, row_w, ext }
                     : RectI{ 0, 0, ext, row_h };
                 void** cvt = *reinterpret_cast<void***>(children[i].px);
-                reinterpret_cast<FnSetBool>(cvt[off::kViewVslotSetEnabled / sizeof(void*)])(children[i].px, 1);
-                reinterpret_cast<FnSetBool>(cvt[off::kViewVslotSetVisible / sizeof(void*)])(children[i].px, 1);
                 reinterpret_cast<FnSetRect>(cvt[off::kViewVslotSetRect / sizeof(void*)])(children[i].px, &crc);
 
                 BoostSp a{}, b{};
                 seh::add_ref_strong_seh(split_sp, a);
                 seh::add_ref_strong_seh(children[i], b);
                 fn_at<FnDockAppend>(rva::kHelperDockAppend)(&a, &b);
+
+                // Restore child's pre-reparent visibility (counteracting InsertAt @ 0x1C73108).
+                reinterpret_cast<FnSetBool>(cvt[off::kViewVslotSetVisible / sizeof(void*)])(children[i].px, child_vis[i]);
             }
 
-            fn_at<FnDockVoid>(rva::kHelperDockSyncSizes)(split_sp.px);
+            // Issue #115 #3b: Relax minW/minH FIRST, then apply exact ratio rects + slot curW/curH,
+            // then run UpdateMinMax + Layout + SyncSlotCurrentSizes!
             const int32_t axis_ext = (orient == DockOrient::Vertical) ? row_h : row_w;
             const int32_t eff_min = compute_effective_drag_min_extent(axis_ext, min_pane_ext, orient);
             relax_split_dock_min_sizes_seh(split_sp.px, eff_min);
+            sync_split_children_to_ratios_seh(split_sp.px, orient, ratios, child_count, min_pane_ext);
+
+            // Re-stamp split_sp's exact outer row height in parent_sp before ancestor relayout.
+            write_child_slot_cur_dim_seh(parent_sp.px, split_sp.px, true /* height */, row_h);
+            fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(parent_sp.px, 0);
             relayout_ancestor_docks_seh(split_sp.px);
 
             out_split_sp = split_sp;
@@ -6808,7 +7188,7 @@ private:
                     : static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
                 BoostSp created_sp{};
                 if (create_split_from_live_children_seh(
-                        common_parent, child_sps, child_ratios, child_n, e.orient, min_ext, created_sp) &&
+                        common_parent, child_sps, child_ratios, child_n, e.orient, min_ext, e.outer_extent_px, created_sp) &&
                     created_sp.px) {
                     const uint64_t sid = reinterpret_cast<uint64_t>(created_sp.px);
                     const uint64_t pid = reinterpret_cast<uint64_t>(common_parent);
@@ -6834,6 +7214,15 @@ private:
                                     normalize_pane_ratios(g->panes);
                                 }
                             }
+                            // Update any adopted nested child SplitGroup so its parent_dock_id
+                            // and host_kind accurately link back to this newly created parent split.
+                            for (uint32_t ci = 0; ci < child_n; ++ci) {
+                                const uint64_t cid = reinterpret_cast<uint64_t>(child_sps[ci].px);
+                                if (auto* cg = registry_.find_mut(cid)) {
+                                    cg->parent_dock_id = sid;
+                                    cg->host_kind      = SplitHostKind::NestedSplit;
+                                }
+                            }
                         }
                     }
                     built_nodes[e.row_key] = created_sp;
@@ -6845,6 +7234,42 @@ private:
             for (uint32_t k = 0; k < child_n; ++k) {
                 release_sp_seh(child_sps[k]);
             }
+        }
+
+        // Issue #115 #3c: Top-down ratio + layout sync pass (roots -> nested children)
+        // so adopted child splits (e.g. Vertical split_0 inside Horizontal split_2) are
+        // laid out and slot-synced at their final bounds instead of keeping stale pre-adoption rects!
+        for (auto it = order.rbegin(); it != order.rend(); ++it) {
+            const PersistedSplitEntry& e = *stable[*it];
+            auto bit = built_nodes.find(e.row_key);
+            if (bit == built_nodes.end() || !bit->second.px) continue;
+
+            // Unwrap any orphaned NestedSplit whose parent failed to restore and whose
+            // orientation matches its live parent dock (preventing V-inside-V leftovers).
+            if (e.host_kind == SplitHostKind::NestedSplit) {
+                BoostSp pw{};
+                int32_t pu = 0;
+                DockOrient po = DockOrient::Horizontal;
+                uint32_t pf = 0, ps = 0;
+                if (seh::read_pwview_parent_weak_seh(bit->second.px, pw) && pw.px &&
+                    seh::read_sp_uses_seh(pw.ctrl, pu) && pu > 0 &&
+                    seh::read_pwdock_info_seh(pw.px, vtable_pwdock_, po, pf, ps) &&
+                    !seh::is_nested_split_dock_seh(pw.px, vtable_pwdock_, vtable_dock_container_) &&
+                    po == e.orient) {
+                    unwrap_split_dock_into_parent_seh(bit->second.px);
+                    std::lock_guard<std::mutex> lk(mu_);
+                    registry_.erase_group(reinterpret_cast<uint64_t>(bit->second.px));
+                    continue;
+                }
+            }
+
+            const int32_t min_ext = (e.orient == DockOrient::Vertical)
+                ? static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed))
+                : static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+            sync_split_children_to_ratios_seh(
+                bit->second.px, e.orient, e.ratios.data(),
+                static_cast<uint32_t>(std::min<size_t>(e.ratios.size(), kMaxSplitPanesPerRow)),
+                min_ext);
         }
 
         for (auto& kv : built_nodes) {
@@ -6971,6 +7396,7 @@ private:
     std::atomic<uint64_t> st_blobs_sanitized_save_{0};
     std::atomic<uint64_t> st_splits_restored_{0};
     std::atomic<uint64_t> st_splits_flattened_off_{0};
+    std::atomic<uint64_t> st_splits_dropped_save_{0};
 };
 
 } // namespace vpanel

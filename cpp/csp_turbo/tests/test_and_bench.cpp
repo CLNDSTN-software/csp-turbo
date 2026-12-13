@@ -16730,11 +16730,12 @@ static int run_vertical_panel_dock_tests() {
         };
         auto make_booth = [&](const std::vector<std::string>& kinds) {
             auto b = make_typed_dict("PWBooth");
-            std::vector<PwValue> tenants;
+            std::vector<PwValue> children;
             for (const auto& k : kinds) {
-                tenants.push_back(wrap_dict(make_typed_dict(k)));
+                children.push_back(wrap_dict(make_typed_dict(k)));
             }
-            b->entries.emplace_back("tenants", wrap_list(std::move(tenants)));
+            // Match CSP 5.2.1.0 CollectPaletteKindsFromDock (0x1C52CE2 -> "subviews")
+            b->entries.emplace_back("subviews", wrap_list(std::move(children)));
             return wrap_dict(std::move(b));
         };
         auto make_dock = [&](std::vector<PwValue> subviews, std::vector<PwValue> places) {
@@ -16976,6 +16977,124 @@ static int run_vertical_panel_dock_tests() {
         chk(SQLiteTurbo::is_ro_artwork_or_vfs_db("C:\\Art\\scene.clip", 1, nullptr) &&
             SQLiteTurbo::is_tool_or_app_db("C:\\Data\\Tool\\EditImageTool.todb"),
             ".clip RO exclusive and .todb WAL behavior preserved");
+
+        // 10h. Stock CSP Command Bar PWDock in center_dock MUST be preserved untouched,
+        //      and previously unwrapped bare Command Bar PWBooth MUST be auto-repaired!
+        auto make_varint_val = [](int64_t val) {
+            PwValue v;
+            vpanel_codec::detail::write_pw_int_value(v, val);
+            return v;
+        };
+        auto make_wh_place = [&](int32_t w, int32_t h) {
+            auto dp = make_typed_dict("PWDockPlace");
+            auto sz = make_typed_dict("PWSize");
+            sz->entries.emplace_back("width", make_varint_val(w));
+            sz->entries.emplace_back("height", make_varint_val(h));
+            dp->entries.emplace_back("dockplacebasesize", wrap_dict(std::move(sz)));
+            return wrap_dict(std::move(dp));
+        };
+        auto make_cmd_bar_booth = [&]() {
+            auto b = make_typed_dict("PWBooth");
+            std::vector<PwValue> sv;
+            sv.push_back(wrap_dict(make_typed_dict(""))); // Anonymous Command Bar subview
+            b->entries.emplace_back("subviews", wrap_list(std::move(sv)));
+            std::vector<PwValue> tn;
+            auto td = make_typed_dict("");
+            td->entries.emplace_back("toolbarreordertype", make_varint_val(2));
+            tn.push_back(wrap_dict(std::move(td)));
+            b->entries.emplace_back("tenants", wrap_list(std::move(tn)));
+            return wrap_dict(std::move(b));
+        };
+
+        {
+            // Stock workspace WITH stock Command Bar PWDock at center.subviews[0]: must be 0-mod no-op!
+            std::vector<PwValue> sv, dp, cmd_sv, cmd_dp, cv, cp;
+            sv.push_back(make_booth({ "palettekindtool" })); dp.push_back(make_wh_place(240, 400));
+            cmd_sv.push_back(make_cmd_bar_booth()); cmd_dp.push_back(make_wh_place(1920, 36));
+            cv.push_back(make_dock(std::move(cmd_sv), std::move(cmd_dp))); cp.push_back(make_wh_place(1920, 36));
+            cv.push_back(wrap_dict(make_typed_dict("PWCanvasPlaceholder"))); cp.push_back(make_wh_place(1920, 1201));
+            cv.push_back(make_booth({ "palettekindtimeline" })); cp.push_back(make_wh_place(1920, 563));
+            const auto stock_cmd_blob = build_root(make_dock(std::move(sv), std::move(dp)), make_dock(std::move(cv), std::move(cp)));
+
+            std::vector<uint8_t> clean;
+            std::vector<ExtractedSplitSpec> sp;
+            bool mod = true;
+            chk(sanitize_and_extract_dockplacement_blob(stock_cmd_blob.data(), stock_cmd_blob.size(), clean, sp, mod) &&
+                !mod && clean.empty() && sp.empty(),
+                "10h: stock Command Bar PWDock in center dock preserved untouched (mod=false)");
+        }
+
+        {
+            // Corrupted bare Command Bar PWBooth + 3-pane bottom split (H_row=563, stale inner heights 128/128/42)
+            std::vector<PwValue> sv, dp, bsv, bdp, cv, cp;
+            sv.push_back(make_booth({ "palettekindtool" })); dp.push_back(make_wh_place(240, 400));
+            bsv.push_back(make_booth({ "palettekindlighttable" })); bdp.push_back(make_wh_place(303, 128));
+            bsv.push_back(make_booth({ "palettekindtimeline" })); bdp.push_back(make_wh_place(2371, 128));
+            bsv.push_back(make_booth({ "palettekindmemoryinformation" })); bdp.push_back(make_wh_place(196, 42));
+            cv.push_back(make_cmd_bar_booth()); cp.push_back(make_wh_place(2870, 36)); // Unwrapped!
+            cv.push_back(wrap_dict(make_typed_dict("PWCanvasPlaceholder"))); cp.push_back(make_wh_place(2870, 1201));
+            cv.push_back(make_dock(std::move(bsv), std::move(bdp))); cp.push_back(make_wh_place(2870, 563));
+            const auto corrupt_blob = build_root(make_dock(std::move(sv), std::move(dp)), make_dock(std::move(cv), std::move(cp)));
+
+            std::vector<uint8_t> clean;
+            std::vector<ExtractedSplitSpec> sp;
+            bool mod = false;
+            chk(sanitize_and_extract_dockplacement_blob(corrupt_blob.data(), corrupt_blob.size(), clean, sp, mod) &&
+                mod && !clean.empty() && sp.size() == 1u,
+                "10i: unwrapped Command Bar auto-repaired & bottom split extracted");
+            chk(sp[0].outer_extent_px == 563 &&
+                std::fabs(sp[0].ratios[0] - (303.0f / 2870.0f)) < 1e-3f &&
+                std::fabs(sp[0].ratios[1] - (2371.0f / 2870.0f)) < 1e-3f &&
+                std::fabs(sp[0].ratios[2] - (196.0f / 2870.0f)) < 1e-3f,
+                "10j: var-len 0x13 width ratios & outer_extent_px=563 extracted accurately");
+
+            // Re-parse sanitized blob: Command Bar re-wrapped in PWDock, and flattened bottom booth heights sum to 563!
+            PwDict rep;
+            chk(parse_pw_dict_blob(clean.data(), clean.size(), rep), "re-parse repaired center blob");
+            const PwDict* cen = rep.find_entry("dockplacementpalette")->dict
+                ->find_entry("mainframe")->dict->find_entry("dock")->dict
+                ->find_entry("subviews")->list->items[1].dict.get();
+            const auto& cen_sv = cen->find_entry("subviews")->list->items;
+            const auto& cen_dp = cen->find_entry("dockplaces")->list->items;
+            chk(cen_sv.size() == 5u && cen_dp.size() == 5u &&
+                cen_sv[0].dict->type_name() == "PWDock" &&
+                vpanel_codec::detail::is_stock_command_bar_pwdock(*cen_sv[0].dict),
+                "10i: bare Command Bar PWBooth re-wrapped into stock PWDock");
+            const int32_t h_sum = vpanel_codec::detail::read_dockplace_dim(&cen_dp[2], true) +
+                                  vpanel_codec::detail::read_dockplace_dim(&cen_dp[3], true) +
+                                  vpanel_codec::detail::read_dockplace_dim(&cen_dp[4], true);
+            chk(h_sum == 563, "10k: flattened bottom dockplaces sum to exact outer row height 563 (zero stale 128/42 leak)");
+
+            // Idempotent second pass!
+            std::vector<uint8_t> clean2;
+            std::vector<ExtractedSplitSpec> sp2;
+            bool mod2 = true;
+            chk(sanitize_and_extract_dockplacement_blob(clean.data(), clean.size(), clean2, sp2, mod2) && !mod2,
+                "10i: repaired blob is idempotent on second pass");
+        }
+
+        // 10l. outer_extent_px INI v3 6-field round-trip + var-len 0x13/0x14 int codec boundary check
+        {
+            const int64_t vals[] = { 0, 1, 128, 255, 256, 1908, 65535, 65536, -1, -128, -1908 };
+            for (int64_t tv : vals) {
+                PwValue pv;
+                vpanel_codec::detail::write_pw_int_value(pv, tv);
+                int64_t got = 999999;
+                chk(vpanel_codec::detail::read_pw_int_value(pv, got) && got == tv, "10j: var-len 0x13/0x14 int codec round-trip");
+            }
+
+            PersistedSplitEntry pe{};
+            pe.row_key = "split_bottom";
+            pe.pane_keys = { "pk_palettekindlighttable", "pk_palettekindtimeline", "pk_palettekindmemoryinformation" };
+            pe.ratios = { 0.1056f, 0.8261f, 0.0683f };
+            pe.orient = DockOrient::Horizontal;
+            pe.host_kind = SplitHostKind::BottomDock;
+            pe.outer_extent_px = 563;
+            const auto reparsed = deserialize_splits_ini(serialize_splits_ini({ pe }));
+            chk(reparsed.size() == 1u && reparsed[0].outer_extent_px == 563 &&
+                reparsed[0].host_kind == SplitHostKind::BottomDock,
+                "10l: outer_extent_px=563 survives INI v3 round-trip");
+        }
     }
 
     if (fails == 0) {
@@ -24076,6 +24195,7 @@ static int run_empty_layer_eye_tests() {
     // T11 (Issue #102): clipped thumbnail paint consumes flip into layer_cache_; recheck on SAME epoch
     // must still trigger exactly ONE eye-column invalidate, and the following recheck triggers zero (no loop).
     {
+        eng.clear_caches(); // Isolate from prior stack-frame Raster address reuse in T1..T10
         Raster r; r.init(1, 1); r.alloc_tile(0); // empty allocated tile
         Folder root; root.set_children({ r.L() });
         std::vector<uint8_t> items(empty_eye_abi::kItemStride, 0u);

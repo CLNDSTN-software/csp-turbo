@@ -12815,7 +12815,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto vd = g_vertical_panel_dock.stats();
-            std::fprintf(f, "vertical_panel_dock: ht=%llu lr=%llu created=%llu appended=%llu collapsed=%llu emptied=%llu active=%llu seh=%llu saves=%llu def=%llu rec=%llu heal=%llu hov=%llu drag=%llu/%llu/%llu ws_san=%llu/%llu ws_res=%llu ws_flat=%llu\n",
+            std::fprintf(f, "vertical_panel_dock: ht=%llu lr=%llu created=%llu appended=%llu collapsed=%llu emptied=%llu active=%llu seh=%llu saves=%llu def=%llu rec=%llu heal=%llu hov=%llu drag=%llu/%llu/%llu ws_san=%llu/%llu ws_res=%llu ws_flat=%llu ws_drop=%llu\n",
                 static_cast<unsigned long long>(vd.hittest_calls),
                 static_cast<unsigned long long>(vd.hittest_lr_hits),
                 static_cast<unsigned long long>(vd.splits_created),
@@ -12835,7 +12835,8 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(vd.blobs_sanitized_load),
                 static_cast<unsigned long long>(vd.blobs_sanitized_save),
                 static_cast<unsigned long long>(vd.splits_restored),
-                static_cast<unsigned long long>(vd.splits_flattened_off));
+                static_cast<unsigned long long>(vd.splits_flattened_off),
+                static_cast<unsigned long long>(vd.splits_dropped_save));
         }
         const uint64_t b_cnt = g_canvas_blit_count.load(std::memory_order_relaxed);
         const uint64_t b_us  = g_canvas_blit_total_us.load(std::memory_order_relaxed);

@@ -68,9 +68,10 @@ struct ExtractedSplitSpec {
     std::string              row_key;
     std::vector<std::string> pane_keys; // "pk_<tenant1>[+<tenant2>...]" or "splitref_<child_row_key>"
     std::vector<float>       ratios;
-    ExtractedOrient          orient     = ExtractedOrient::Horizontal;
+    ExtractedOrient          orient          = ExtractedOrient::Horizontal;
     std::string              parent_key;
-    ExtractedHostKind        host_kind  = ExtractedHostKind::SideColumn;
+    ExtractedHostKind        host_kind       = ExtractedHostKind::SideColumn;
+    int32_t                  outer_extent_px = 0; // Outer split height (in V parent) or width (in H parent)
 };
 
 struct PwDict;
@@ -531,9 +532,14 @@ inline bool is_stable_pane_key(const std::string& pk) noexcept {
 
 inline std::vector<std::string> extract_booth_palette_kinds(const PwDict& booth) {
     std::vector<std::string> kinds;
-    const PwValue* tenants = booth.find_entry("tenants");
-    if (!tenants || tenants->tag != kTagList || !tenants->list) return kinds;
-    for (const auto& item : tenants->list->items) {
+    // Verified in CSP 5.2.1.0 CollectPaletteKindsFromDock (0x1C52CE2 -> 0x5B7CB18 = "subviews"):
+    // PWBooth serializes its docked palette children under "subviews" (falling back to "tenants").
+    const PwValue* list_val = booth.find_entry("subviews");
+    if (!list_val || list_val->tag != kTagList || !list_val->list) {
+        list_val = booth.find_entry("tenants");
+    }
+    if (!list_val || list_val->tag != kTagList || !list_val->list) return kinds;
+    for (const auto& item : list_val->list->items) {
         if (item.tag == kTagDict && item.dict) {
             std::string tn = item.dict->type_name();
             if (!tn.empty()) {
@@ -550,8 +556,34 @@ inline std::vector<std::string> extract_booth_palette_kinds(const PwDict& booth)
 
 namespace detail {
 
-inline float extract_positive_numeric_hint(const PwValue& v, uint32_t depth = 0u) noexcept {
-    if (depth > 4u) return 0.0f;
+// Matches CSP 5.2.1.0 BinaryWriter::WriteValue (0x1E54B40) / ReadValue (0x1E55B60):
+//   0x13 = non-negative var-len BE integer (0..8 bytes; 0 -> 0 bytes, 1..255 -> 1 byte, ...)
+//   0x14 = negative var-len BE integer (magnitude in 0..8 BE bytes)
+//   0x12 = 2-byte BE int16
+//   0x15 = 4-byte BE float / 8-byte BE double
+inline bool read_pw_int_value(const PwValue& v, int64_t& out) noexcept {
+    out = 0;
+    if (v.tag == kTagInt32) {
+        if (v.raw.size() > 8u) return false;
+        uint64_t mag = 0;
+        for (uint8_t b : v.raw) mag = (mag << 8) | static_cast<uint64_t>(b);
+        if (mag > static_cast<uint64_t>(INT64_MAX)) return false;
+        out = static_cast<int64_t>(mag);
+        return true;
+    }
+    if (v.tag == kTagInt64) {
+        if (v.raw.size() > 8u) return false;
+        uint64_t mag = 0;
+        for (uint8_t b : v.raw) mag = (mag << 8) | static_cast<uint64_t>(b);
+        if (mag == 0x8000000000000000ULL) { out = INT64_MIN; return true; }
+        if (mag > static_cast<uint64_t>(INT64_MAX)) return false;
+        out = -static_cast<int64_t>(mag);
+        return true;
+    }
+    if (v.tag == kTagInt16 && v.raw.size() == 2u) {
+        out = static_cast<int16_t>((static_cast<uint16_t>(v.raw[0]) << 8) | v.raw[1]);
+        return true;
+    }
     if (v.tag == kTagFloat) {
         if (v.raw.size() == 4u) {
             const uint32_t bits =
@@ -561,26 +593,52 @@ inline float extract_positive_numeric_hint(const PwValue& v, uint32_t depth = 0u
                 static_cast<uint32_t>(v.raw[3]);
             float f = 0.0f;
             std::memcpy(&f, &bits, sizeof(f));
-            if (std::isfinite(f) && f > 0.0f && f <= 32768.0f) return f;
+            if (std::isfinite(f) && f >= -1e12f && f <= 1e12f) {
+                out = static_cast<int64_t>(std::llround(f));
+                return true;
+            }
         } else if (v.raw.size() == 8u) {
             uint64_t bits = 0;
             for (size_t i = 0; i < 8u; ++i) bits = (bits << 8) | v.raw[i];
             double d = 0.0;
             std::memcpy(&d, &bits, sizeof(d));
-            if (std::isfinite(d) && d > 0.0 && d <= 32768.0) return static_cast<float>(d);
+            if (std::isfinite(d) && d >= -1e12 && d <= 1e12) {
+                out = static_cast<int64_t>(std::llround(d));
+                return true;
+            }
         }
-    } else if (v.tag == kTagInt32 && v.raw.size() == 4u) {
-        const uint32_t u =
-            (static_cast<uint32_t>(v.raw[0]) << 24) |
-            (static_cast<uint32_t>(v.raw[1]) << 16) |
-            (static_cast<uint32_t>(v.raw[2]) << 8) |
-            static_cast<uint32_t>(v.raw[3]);
-        const int32_t s = static_cast<int32_t>(u);
-        if (s > 0 && s <= 32768) return static_cast<float>(s);
-    } else if (v.tag == kTagInt16 && v.raw.size() == 2u) {
-        const int16_t s = static_cast<int16_t>((static_cast<uint16_t>(v.raw[0]) << 8) | v.raw[1]);
-        if (s > 0) return static_cast<float>(s);
-    } else if (v.tag == kTagDict && v.dict) {
+    }
+    return false;
+}
+
+inline void write_pw_int_value(PwValue& v, int64_t val) {
+    v.dict.reset();
+    v.list.reset();
+    v.raw.clear();
+    if (val == 0) {
+        v.tag = kTagInt32;
+        return;
+    }
+    const bool neg = (val < 0);
+    v.tag = neg ? kTagInt64 : kTagInt32;
+    uint64_t mag = neg
+        ? (static_cast<uint64_t>(-(val + 1)) + 1ULL)
+        : static_cast<uint64_t>(val);
+    uint8_t n = 1u;
+    while (n < 8u && (mag >> (n * 8u)) != 0ULL) ++n;
+    v.raw.resize(n);
+    for (uint8_t i = 0; i < n; ++i) {
+        v.raw[i] = static_cast<uint8_t>((mag >> (static_cast<unsigned>(n - 1u - i) * 8u)) & 0xFFu);
+    }
+}
+
+inline float extract_positive_numeric_hint(const PwValue& v, uint32_t depth = 0u) noexcept {
+    if (depth > 4u) return 0.0f;
+    int64_t iv = 0;
+    if (read_pw_int_value(v, iv) && iv > 0 && iv <= 32768) {
+        return static_cast<float>(iv);
+    }
+    if (v.tag == kTagDict && v.dict) {
         for (const auto& kv : v.dict->entries) {
             const float h = extract_positive_numeric_hint(kv.second, depth + 1u);
             if (h > 0.0f) return h;
@@ -589,7 +647,50 @@ inline float extract_positive_numeric_hint(const PwValue& v, uint32_t depth = 0u
     return 0.0f;
 }
 
-inline float extract_dockplace_weight(const PwValue* place_val) noexcept {
+// Reads width or height from place["dockplacebasesize"] (CSP serializes width & height
+// as var-len 0x13/0x14 entries inside dockplacebasesize dict).
+inline int32_t read_dockplace_dim(const PwValue* place_val, bool want_height) noexcept {
+    if (!place_val || place_val->tag != kTagDict || !place_val->dict) return 0;
+    const PwValue* base_sz = place_val->dict->find_entry("dockplacebasesize");
+    if (!base_sz) return 0;
+    if (base_sz->tag == kTagDict && base_sz->dict) {
+        const char* key = want_height ? "height" : "width";
+        if (const PwValue* dim = base_sz->dict->find_entry(key)) {
+            int64_t iv = 0;
+            if (read_pw_int_value(*dim, iv) && iv > 0 && iv <= 32768) {
+                return static_cast<int32_t>(iv);
+            }
+        }
+    }
+    return 0;
+}
+
+inline bool write_dockplace_dim(PwValue& place_val, bool write_height, int32_t px) {
+    if (px <= 0 || place_val.tag != kTagDict || !place_val.dict) return false;
+    PwValue* base_sz = place_val.dict->find_entry_mut("dockplacebasesize");
+    if (!base_sz || base_sz->tag != kTagDict || !base_sz->dict) return false;
+    const char* key = write_height ? "height" : "width";
+    PwValue* dim = base_sz->dict->find_entry_mut(key);
+    if (!dim) return false;
+    if (dim->tag == kTagFloat) {
+        const float f = static_cast<float>(px);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        dim->raw = {
+            static_cast<uint8_t>((bits >> 24) & 0xFFu),
+            static_cast<uint8_t>((bits >> 16) & 0xFFu),
+            static_cast<uint8_t>((bits >> 8) & 0xFFu),
+            static_cast<uint8_t>(bits & 0xFFu)
+        };
+        return true;
+    }
+    write_pw_int_value(*dim, static_cast<int64_t>(px));
+    return true;
+}
+
+inline float extract_dockplace_weight(const PwValue* place_val, ExtractedOrient orient) noexcept {
+    const int32_t dim = read_dockplace_dim(place_val, orient == ExtractedOrient::Vertical);
+    if (dim > 0) return static_cast<float>(dim);
     if (!place_val || place_val->tag != kTagDict || !place_val->dict) return 1.0f;
     if (const PwValue* base_sz = place_val->dict->find_entry("dockplacebasesize")) {
         const float w = extract_positive_numeric_hint(*base_sz);
@@ -610,11 +711,83 @@ inline bool is_pwbooth_value(const PwValue& v) noexcept {
     return v.tag == kTagDict && v.dict && v.dict->type_name() == "PWBooth";
 }
 
-inline bool dock_has_direct_nested_pwdock(const PwDict& dock) noexcept {
+// Stock CSP 5.2.1.0 stores the Command Bar inside center_dock.subviews[0] as a 1-child
+// PWDock wrapping a PWBooth whose sole subview has empty typename ("") and/or a tenant
+// carrying "toolbarreordertype" (zero palettekind* children). We MUST preserve this stock
+// PWDock wrapper untouched, and auto-repair any previously unwrapped bare Command Bar PWBooth
+// so ApplyDockPlacement (0x1C544B9) never creates a phantom duplicate booth that causes
+// center_dock's PWDock::OnDeserialize (0x1C785BA) to bail out!
+inline bool is_command_bar_pwbooth(const PwDict& booth) noexcept {
+    if (booth.type_name() != "PWBooth") return false;
+    if (!extract_booth_palette_kinds(booth).empty()) return false;
+    if (const PwValue* sv = booth.find_entry("subviews"); sv && sv->tag == kTagList && sv->list) {
+        if (!sv->list->items.empty()) {
+            const auto& first = sv->list->items[0];
+            if (first.tag == kTagDict && first.dict && first.dict->type_name().empty()) {
+                return true;
+            }
+        }
+    }
+    if (const PwValue* tn = booth.find_entry("tenants"); tn && tn->tag == kTagList && tn->list) {
+        for (const auto& item : tn->list->items) {
+            if (item.tag == kTagDict && item.dict && item.dict->find_entry("toolbarreordertype") != nullptr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool is_stock_command_bar_pwdock(const PwDict& dock) noexcept {
+    if (dock.type_name() != "PWDock") return false;
+    const PwValue* sv = dock.find_entry("subviews");
+    if (!sv || sv->tag != kTagList || !sv->list || sv->list->items.size() != 1u) return false;
+    const auto& only = sv->list->items[0];
+    return is_pwbooth_value(only) && is_command_bar_pwbooth(*only.dict);
+}
+
+inline PwValue wrap_command_bar_booth_in_stock_pwdock(const PwValue& cmd_booth, const PwValue* slot_place) {
+    auto d = std::make_unique<PwDict>();
+    {
+        PwValue tn;
+        tn.tag = kTagString;
+        const char* s = "PWDock";
+        tn.raw.assign(s, s + 6);
+        d->attrs.emplace_back("typename", std::move(tn));
+    }
+    {
+        PwValue sv;
+        sv.tag = kTagList;
+        sv.list = std::make_unique<PwList>();
+        sv.list->items.push_back(cmd_booth);
+        d->entries.emplace_back("subviews", std::move(sv));
+    }
+    if (slot_place) {
+        PwValue dp;
+        dp.tag = kTagList;
+        dp.list = std::make_unique<PwList>();
+        dp.list->items.push_back(*slot_place);
+        d->entries.emplace_back("dockplaces", std::move(dp));
+    }
+    PwValue out;
+    out.tag = kTagDict;
+    out.dict = std::move(d);
+    return out;
+}
+
+inline bool dock_needs_sanitization(const PwDict& dock, bool is_center_dock) noexcept {
     const PwValue* sv = dock.find_entry("subviews");
     if (!sv || sv->tag != kTagList || !sv->list) return false;
     for (const auto& item : sv->list->items) {
-        if (is_pwdock_value(item)) return true;
+        if (is_pwdock_value(item)) {
+            if (is_center_dock && is_stock_command_bar_pwdock(*item.dict)) {
+                continue; // Stock CSP Command Bar wrapper — MUST stay untouched!
+            }
+            return true;
+        }
+        if (is_center_dock && is_pwbooth_value(item) && is_command_bar_pwbooth(*item.dict)) {
+            return true; // Previously unwrapped bare Command Bar PWBooth — auto-repair!
+        }
     }
     return false;
 }
@@ -658,6 +831,9 @@ inline void flatten_nested_pwdock_recursive(
     spec.orient     = orient;
     spec.host_kind  = host_kind;
     spec.parent_key = parent_key;
+    if (host_kind != ExtractedHostKind::NestedSplit && fallback_place) {
+        spec.outer_extent_px = read_dockplace_dim(fallback_place, true /* height in V host */);
+    }
 
     const ExtractedOrient child_orient =
         (orient == ExtractedOrient::Horizontal) ? ExtractedOrient::Vertical : ExtractedOrient::Horizontal;
@@ -667,7 +843,7 @@ inline void flatten_nested_pwdock_recursive(
         const PwValue* child_place = (dp_list && i < dp_list->items.size())
             ? &dp_list->items[i]
             : fallback_place;
-        const float weight = extract_dockplace_weight(child_place);
+        const float weight = extract_dockplace_weight(child_place, orient);
 
         if (is_pwdock_value(child)) {
             std::string sub_key;
@@ -728,7 +904,8 @@ inline bool flatten_stock_host_dock(
     uint32_t& next_split_idx,
     std::vector<ExtractedSplitSpec>& out_splits
 ) {
-    if (!dock_has_direct_nested_pwdock(host_dock)) return false;
+    const bool is_center_dock = (root_host_kind == ExtractedHostKind::BottomDock);
+    if (!dock_needs_sanitization(host_dock, is_center_dock)) return false;
 
     PwValue* sv_val = host_dock.find_entry_mut("subviews");
     if (!sv_val || sv_val->tag != kTagList || !sv_val->list) return false;
@@ -747,7 +924,26 @@ inline bool flatten_stock_host_dock(
         const PwValue& item = sv_list.items[i];
         const PwValue* place = has_places ? &dp_list->items[i] : nullptr;
 
+        if (is_center_dock && is_pwbooth_value(item) && is_command_bar_pwbooth(*item.dict)) {
+            // Self-heal previously unwrapped bare Command Bar PWBooth back into stock PWDock!
+            new_views.push_back(wrap_command_bar_booth_in_stock_pwdock(item, place));
+            if (has_places && place) {
+                new_places.push_back(*place);
+            }
+            continue;
+        }
+
         if (is_pwdock_value(item)) {
+            if (is_center_dock && is_stock_command_bar_pwdock(*item.dict)) {
+                // Preserve stock CSP Command Bar PWDock verbatim!
+                new_views.push_back(item);
+                if (has_places && place) {
+                    new_places.push_back(*place);
+                }
+                continue;
+            }
+
+            const size_t places_before = new_places.size();
             std::string root_row_key;
             flatten_nested_pwdock_recursive(
                 *item.dict,
@@ -763,6 +959,23 @@ inline bool flatten_stock_host_dock(
                 out_splits,
                 root_row_key
             );
+
+            // Distribute the outer split's true height H_row cleanly across its K flattened
+            // booths so their vertical heights sum to H_row instead of leaking stale inner
+            // horizontal-split heights (118 / 128 / 42 px) and squashing sibling docks!
+            if (has_places && place && new_places.size() > places_before) {
+                const int32_t outer_h = read_dockplace_dim(place, true /* height */);
+                const size_t  k_leaf  = new_places.size() - places_before;
+                if (outer_h > 0 && k_leaf > 0u) {
+                    const int32_t per = std::max<int32_t>(16, outer_h / static_cast<int32_t>(k_leaf));
+                    int32_t rem = outer_h - per * static_cast<int32_t>(k_leaf);
+                    for (size_t j = 0; j < k_leaf; ++j) {
+                        int32_t hj = per;
+                        if (j + 1u == k_leaf && rem > 0) hj += rem;
+                        write_dockplace_dim(new_places[places_before + j], true /* height */, hj);
+                    }
+                }
+            }
         } else {
             new_views.push_back(item);
             if (has_places && place) {
@@ -771,12 +984,12 @@ inline bool flatten_stock_host_dock(
         }
     }
 
+    // Strict PWDock::OnDeserialize invariant (0x1C785BA): verify BEFORE swapping subviews!
+    if (has_places && new_places.size() != new_views.size()) {
+        return false;
+    }
     sv_list.items.swap(new_views);
     if (has_places) {
-        // Strict PWDock::OnDeserialize invariant (0x1C785BA): dockplaces.size() == subviews.size().
-        if (new_places.size() != sv_list.items.size()) {
-            return false;
-        }
         dp_list->items.swap(new_places);
     }
     return true;
