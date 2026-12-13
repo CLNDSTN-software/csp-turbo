@@ -3114,17 +3114,22 @@ private:
         return true;
     }
 
-    // Hash renderer sub-container at [ren+0x40] (verified from 0x1424CB0B0):
-    //   +0x08: weak_ptr target layer ptr
-    //   +0x18: int32 flag
-    //   +0x20: vector<weak_ptr<Layer>> begin (16-byte elements)
-    //   +0x28: vector<weak_ptr<Layer>> end
+    // Hash renderer sub-container at [ren+0x40] (PWLightTableRenderInfoOnLayer, vtable 0x144D283C0):
+    //   +0x08/+0x10: weak_ptr<PWLayer> target_layer
+    //   +0x18:       int32_t is_front
+    //   +0x20/+0x28: vector<weak_ptr<PWLayer>> lt_layers (16-byte elements)
+    //   +0x38/+0x40: vector<weak_ptr<PWLayer>> src_layers (16-byte elements)
     static bool hash_renderer_extra_list(DualHasher128& h, const uint8_t* sub, bool& out_nonempty) noexcept {
-        const auto* beg = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x20);
-        const auto* end = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x28);
-        if (beg && end > beg) {
-            const ptrdiff_t n = end - beg;
-            if (n > 64) return false;
+        const auto* beg  = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x20);
+        const auto* end  = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x28);
+        const auto* sbeg = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x38);
+        const auto* send = *reinterpret_cast<const BoostSharedPtr* const*>(sub + 0x40);
+        const bool has_lt  = (beg && end > beg);
+        const bool has_src = (sbeg && send > sbeg);
+        if (has_lt || has_src) {
+            const ptrdiff_t n  = has_lt  ? (end - beg)   : 0;
+            const ptrdiff_t ns = has_src ? (send - sbeg) : 0;
+            if (n > 64 || ns > 64) return false;
             out_nonempty = true;
             const auto* target = *reinterpret_cast<const void* const*>(sub + 0x08);
             const int32_t flag = *reinterpret_cast<const int32_t*>(sub + 0x18);
@@ -3134,16 +3139,21 @@ private:
             for (ptrdiff_t i = 0; i < n; ++i) {
                 h.add_u64(reinterpret_cast<uintptr_t>(beg[i].ptr));
             }
+            h.add_u64(static_cast<uint64_t>(ns));
+            for (ptrdiff_t i = 0; i < ns; ++i) {
+                h.add_u64(reinterpret_cast<uintptr_t>(sbeg[i].ptr));
+            }
         } else {
             h.add_u64(0);
         }
         return true;
     }
 
-    // Hash renderer sub-container at [ren+0x90] (verified from 0x1424CAEF0!):
-    //   +0x08: vector<Entry40> begin (40-byte elements, imul 0x6666666666666667 / sar 4!)
-    //   +0x10: vector<Entry40> end
-    //   (Previously reading +0x20/+0x28 read [ren+0xB0]=256 and [ren+0xB8]=0!)
+    // Hash renderer sub-container at [ren+0x90] (PWLightTableRenderInfoOnCanvas, vtable 0x144D283D0):
+    //   +0x08/+0x10: vector<Entry40> (40-byte elements, verified @ 0x1425AA410 / 0x1425665B2):
+    //     +0x00/+0x08: weak_ptr<PWLayer> target_layer
+    //     +0x10:       int32_t is_front (+ 4 bytes uninitialized padding at +0x14!)
+    //     +0x18/+0x20: weak_ptr<PWLayer> lt_layer
     static bool hash_renderer_extra_list2(DualHasher128& h, const uint8_t* sub, bool& out_nonempty) noexcept {
         const auto* beg = *reinterpret_cast<const uint8_t* const*>(sub + 0x08);
         const auto* end = *reinterpret_cast<const uint8_t* const*>(sub + 0x10);
@@ -3156,10 +3166,9 @@ private:
             h.add_u64(static_cast<uint64_t>(n));
             for (ptrdiff_t i = 0; i < n; ++i) {
                 const uint8_t* e = beg + i * 40;
-                // Hash the two layer ptrs + flag inside each 40-byte entry
-                h.add_u64(*reinterpret_cast<const uint64_t*>(e + 0x00));
-                h.add_u64(*reinterpret_cast<const uint64_t*>(e + 0x10));
-                h.add_u32(*reinterpret_cast<const uint32_t*>(e + 0x20));
+                h.add_u64(*reinterpret_cast<const uint64_t*>(e + 0x00)); // target_layer.px
+                h.add_u32(*reinterpret_cast<const uint32_t*>(e + 0x10)); // int32_t is_front (skip +0x14 uninit pad)
+                h.add_u64(*reinterpret_cast<const uint64_t*>(e + 0x18)); // lt_layer.px
             }
         } else {
             h.add_u64(0);
@@ -3259,15 +3268,13 @@ private:
             if (!hash_renderer_extra_list(h, ren + 0x40, extra_nonempty))  { unc_reason |= (1u << 8); return false; }
             if (!hash_renderer_extra_list2(h, ren + 0x90, extra_nonempty)) { unc_reason |= (1u << 8); return false; }
             if (extra_nonempty) {
-                if (!allow_flag10_cache &&
-                    (timeline_3d_state().is_actively_drawing_non_playback() ||
-                     timeline_3d_state().is_active_brush_stroke(250ULL))) {
-                    unc_reason |= (1u << 8);
-                    return false;
-                }
-                // Hash onion-skin/light-table tint & opacity parameters [ren+0x1C..+0x30] and [ren+0xB0]
-                h.add_bytes(ren + 0x1C, 0x18);
-                h.add_u32(*reinterpret_cast<const uint32_t*>(ren + 0xB0));
+                // Issue #86: Off-tree Light Table proxy layers mutate PropID 0x0064 / 0x02BC in place
+                // on the same lt_layer pointer, and referenced off-frame cels (flags & 0x310000) are
+                // skipped by hash_layer_recursive. Bypass root caching unconditionally whenever
+                // Light Table lists are non-empty (matching Onion Skin, E25, and E82) so ghost
+                // frames never display in stale positions between cels.
+                unc_reason |= (1u << 8);
+                return false;
             }
         }
         h.add_u32(*reinterpret_cast<const uint32_t*>(ren + 0xB8)); // render mode / quality flag
@@ -3824,6 +3831,96 @@ private:
     }
 
 public:
+    // Issue #86: version-independent MSVC x64 RTTI substring check on any polymorphic object.
+    // Used by detour_undo_notify_single so PWLightTable* commands always trigger a FULL epoch bump.
+    static bool is_rtti_name_containing_seh(const void* obj, const char* needle) noexcept {
+        if (!obj || !needle || !needle[0]) return false;
+        __try {
+            const auto* vtbl = *reinterpret_cast<const uintptr_t* const*>(obj);
+            if (!vtbl || reinterpret_cast<uintptr_t>(vtbl) < 0x10000ULL) return false;
+            const auto* col = reinterpret_cast<const uint8_t*>(vtbl[-1]);
+            if (!col || reinterpret_cast<uintptr_t>(col) < 0x10000ULL) return false;
+            const uint32_t sig = *reinterpret_cast<const uint32_t*>(col + 0x00);
+            if (sig != 1u) return false; // MSVC x64 COL_SIG_REV1
+            const uint32_t p_self = *reinterpret_cast<const uint32_t*>(col + 0x14);
+            if (p_self == 0u) return false;
+            const uintptr_t img_base = reinterpret_cast<uintptr_t>(col) - static_cast<uintptr_t>(p_self);
+            const uint32_t td_rva = *reinterpret_cast<const uint32_t*>(col + 0x0C);
+            if (td_rva == 0u || td_rva > 0x20000000u) return false;
+            const auto* name = reinterpret_cast<const char*>(img_base + td_rva + 0x10);
+            char buf[160]{};
+            for (size_t i = 0; i + 1u < sizeof(buf); ++i) {
+                const char c = name[i];
+                buf[i] = c;
+                if (c == '\0') break;
+            }
+            return std::strstr(buf, needle) != nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool is_light_table_undo_action_seh(const void* act_px) noexcept {
+        return is_rtti_name_containing_seh(act_px, "LightTable");
+    }
+
+    // Pure classification rule for PWUndoModel::NotifySingle (Issue #86):
+    // Requires an actual raster tool commit (in_c || rtool) on a pure tile-backed layer, NEVER
+    // bare outside-write rbrush alone, and never any PWLightTable* command.
+    static constexpr bool classify_single_undo_pure_raster(
+        bool is_do_commit,
+        bool in_c,
+        bool rtool,
+        bool is_pure_layer,
+        bool is_light_table_cmd
+    ) noexcept {
+        return is_do_commit && (in_c || rtool) && is_pure_layer && !is_light_table_cmd;
+    }
+
+    // Test hooks (static, zero layout impact) for Issue #86 Light Table renderer checks.
+    static bool test_hash_renderer_extra_list(DualHasher128& h, const uint8_t* sub, bool& out_nonempty) noexcept {
+        return hash_renderer_extra_list(h, sub, out_nonempty);
+    }
+    static bool test_hash_renderer_extra_list2(DualHasher128& h, const uint8_t* sub, bool& out_nonempty) noexcept {
+        return hash_renderer_extra_list2(h, sub, out_nonempty);
+    }
+    static bool test_renderer_has_extra_lists_seh(const void* renderer) noexcept {
+        return renderer_has_extra_lists_seh(renderer);
+    }
+    static bool test_renderer_extra_disjoint_from_folder_seh(const uint8_t* ren, const void* folder, bool& out_seh_fault) noexcept {
+        out_seh_fault = false;
+        __try {
+            return renderer_extra_disjoint_from_folder(ren, folder);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_seh_fault = true;
+            return false;
+        }
+    }
+    bool test_build_key_seh_for_light_table(
+        void*      renderer,
+        void*      root_layer,
+        const int32_t* tile_rect,
+        void*      dst_offscreen,
+        bool       allow_flag10_cache,
+        bool       is_subfolder,
+        uint32_t&  out_unc_reason
+    ) const noexcept {
+        CompositeKey128 k{};
+        CompositeKeySubHashes sub{};
+        uint64_t cb20_rva = 0;
+        bool ufm = false, uhd = false, nkf = false;
+        uint32_t sp = 0;
+        uint64_t fb = 0;
+        out_unc_reason = 0;
+        return build_key_seh(
+            renderer, root_layer, tile_rect, dst_offscreen, 1.0,
+            0, nullptr, 0, 0, 0, 0,
+            allow_flag10_cache, false, false, is_subfolder,
+            k, sub, out_unc_reason, cb20_rva, ufm, uhd, nkf, sp, fb
+        );
+    }
+
+public:
     struct DirectRenderOp {
         enum Kind : uint8_t {
             kLeafRaster     = 0,
@@ -4369,6 +4466,7 @@ private:
             return false;
         }
         if (*reinterpret_cast<const void* const*>(ren + 0x40 + 0x20) != *reinterpret_cast<const void* const*>(ren + 0x40 + 0x28) ||
+            *reinterpret_cast<const void* const*>(ren + 0x40 + 0x38) != *reinterpret_cast<const void* const*>(ren + 0x40 + 0x40) ||
             *reinterpret_cast<const void* const*>(ren + 0x90 + 0x08) != *reinterpret_cast<const void* const*>(ren + 0x90 + 0x10)) {
             reject_bit |= (1u << 18);
             return false;
@@ -4677,6 +4775,8 @@ private:
             const auto* ren = reinterpret_cast<const uint8_t*>(renderer);
             return (*reinterpret_cast<const void* const*>(ren + 0x40 + 0x20) !=
                     *reinterpret_cast<const void* const*>(ren + 0x40 + 0x28)) ||
+                   (*reinterpret_cast<const void* const*>(ren + 0x40 + 0x38) !=
+                    *reinterpret_cast<const void* const*>(ren + 0x40 + 0x40)) ||
                    (*reinterpret_cast<const void* const*>(ren + 0x90 + 0x08) !=
                     *reinterpret_cast<const void* const*>(ren + 0x90 + 0x10));
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -4795,7 +4895,7 @@ private:
 
     static bool renderer_extra_disjoint_from_folder(const uint8_t* ren, const void* folder) noexcept {
         if (!ren || !folder) return false;
-        // Check [ren+0x40]: +0x08 target, +0x20/+0x28 weak_ptr vector
+        // Check [ren+0x40] (PWLightTableRenderInfoOnLayer): +0x08 target, +0x20/+0x28 lt_layers, +0x38/+0x40 src_layers
         const uint8_t* s1 = ren + 0x40;
         if (layer_has_ancestor(*reinterpret_cast<const void* const*>(s1 + 0x08), folder)) return false;
         const auto* b1 = *reinterpret_cast<const BoostSharedPtr* const*>(s1 + 0x20);
@@ -4807,8 +4907,17 @@ private:
                 if (layer_has_ancestor(b1[i].ptr, folder)) return false;
             }
         }
-        // Check [ren+0x90]: verified @ 0x1424CAEF0 -> +0x08 beg, +0x10 end of 40-byte entries
-        // containing two layer ptrs at entry+0x00 and entry+0x10.
+        const auto* sb1 = *reinterpret_cast<const BoostSharedPtr* const*>(s1 + 0x38);
+        const auto* se1 = *reinterpret_cast<const BoostSharedPtr* const*>(s1 + 0x40);
+        if (sb1 && se1 > sb1) {
+            const ptrdiff_t ns1 = se1 - sb1;
+            if (ns1 > 64) return false;
+            for (ptrdiff_t i = 0; i < ns1; ++i) {
+                if (layer_has_ancestor(sb1[i].ptr, folder)) return false;
+            }
+        }
+        // Check [ren+0x90] (PWLightTableRenderInfoOnCanvas): verified @ 0x1425AA410 / 0x1425665B2 ->
+        // +0x08 beg, +0x10 end of 40-byte entries: +0x00 target_layer.px, +0x10 int32 is_front, +0x18 lt_layer.px.
         const uint8_t* s2 = ren + 0x90;
         const auto* b2 = *reinterpret_cast<const uint8_t* const*>(s2 + 0x08);
         const auto* e2 = *reinterpret_cast<const uint8_t* const*>(s2 + 0x10);
@@ -4820,7 +4929,7 @@ private:
             for (ptrdiff_t i = 0; i < n2; ++i) {
                 const uint8_t* ent = b2 + i * 40;
                 if (layer_has_ancestor(*reinterpret_cast<const void* const*>(ent + 0x00), folder)) return false;
-                if (layer_has_ancestor(*reinterpret_cast<const void* const*>(ent + 0x10), folder)) return false;
+                if (layer_has_ancestor(*reinterpret_cast<const void* const*>(ent + 0x18), folder)) return false;
             }
         }
         return true;

@@ -20306,6 +20306,136 @@ static int run_e82_lower_seam_tests() {
     return fails;
 }
 
+// ============================================================================
+// Issue #86: Light Table Ghost Frame Position, [ren+0x90] Entry40 Layout,
+// [ren+0x40]+0x38 src_layers, and Undo Classification Regression Tests
+// ============================================================================
+struct MockPWLightTableReferDoCommand {
+    virtual ~MockPWLightTableReferDoCommand() = default;
+    int dummy = 0;
+};
+struct MockPWBrushStrokeDoCommand {
+    virtual ~MockPWBrushStrokeDoCommand() = default;
+    int dummy = 0;
+};
+
+static int run_light_table_cache_and_undo_tests() {
+    using namespace csp_turbo;
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] Issue #86 Light Table: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Mock 40-byte PWLightTableRenderInfoOnCanvas Entry40:
+    //    +0x00/+0x08 weak_ptr target_layer, +0x10 int32 is_front (+0x14 uninit pad), +0x18/+0x20 weak_ptr lt_layer
+    alignas(16) uint8_t mock_folder[0x200]{};
+    alignas(16) uint8_t mock_child[0x200]{};
+    alignas(16) uint8_t mock_other[0x200]{};
+    alignas(16) uint8_t mock_lt_a[0x200]{};
+    alignas(16) uint8_t mock_lt_b[0x200]{};
+    const uint32_t par_off = g_csp_structs.pwlayer_parent_px ? g_csp_structs.pwlayer_parent_px : 0x1C8u;
+    *reinterpret_cast<void**>(mock_child + par_off) = mock_folder;
+    *reinterpret_cast<void**>(mock_lt_b  + par_off) = mock_folder;
+
+    alignas(16) uint8_t ren[0x200]{};
+    alignas(16) uint8_t dst[0x200]{};
+    *reinterpret_cast<int32_t*>(dst + 0x60) = 256;
+    *reinterpret_cast<int32_t*>(dst + 0x64) = 256;
+
+    // 1a. Entry40 with is_front=1 at +0x10 (would crash old code dereferencing ent+0x10 as PWLayer*!)
+    //     and uninitialized sentinel 0xDEADBEEF at +0x14 + disjoint lt_layer at +0x18.
+    alignas(16) uint8_t ent40_a[40]{};
+    *reinterpret_cast<void**>(ent40_a + 0x00)    = mock_other;
+    *reinterpret_cast<int32_t*>(ent40_a + 0x10)  = 1;
+    *reinterpret_cast<uint32_t*>(ent40_a + 0x14) = 0xDEADBEEFu;
+    *reinterpret_cast<void**>(ent40_a + 0x18)    = mock_lt_a;
+    *reinterpret_cast<void**>(ren + 0x90 + 0x08) = ent40_a;
+    *reinterpret_cast<void**>(ren + 0x90 + 0x10) = ent40_a + 40;
+
+    bool seh_fault = false;
+    const bool disj_a = CompositeTileCache::test_renderer_extra_disjoint_from_folder_seh(ren, mock_folder, seh_fault);
+    chk(!seh_fault, "Entry40 with is_front=1 at +0x10 must NOT trigger SEH Access Violation");
+    chk(disj_a, "Entry40 with disjoint target and lt_layer must report disjoint=true");
+
+    // 1b. Hash stability against +0x14 uninitialized padding & sensitivity to +0x18 lt_layer.px
+    DualHasher128 h1{}, h2{}, h3{};
+    bool ne1 = false, ne2 = false, ne3 = false;
+    chk(CompositeTileCache::test_hash_renderer_extra_list2(h1, ren + 0x90, ne1) && ne1,
+        "hash_renderer_extra_list2 succeeds and sets nonempty");
+    *reinterpret_cast<uint32_t*>(ent40_a + 0x14) = 0x12345678u; // mutate uninit padding only
+    chk(CompositeTileCache::test_hash_renderer_extra_list2(h2, ren + 0x90, ne2) && ne2,
+        "hash_renderer_extra_list2 succeeds after pad change");
+    chk(h1.a == h2.a && h1.b == h2.b, "hash_renderer_extra_list2 must ignore +0x14 padding bytes");
+    *reinterpret_cast<void**>(ent40_a + 0x18) = mock_lt_b; // mutate lt_layer.px (child of mock_folder)
+    chk(CompositeTileCache::test_hash_renderer_extra_list2(h3, ren + 0x90, ne3) && ne3,
+        "hash_renderer_extra_list2 succeeds after lt_layer.px change");
+    chk(h1.a != h3.a || h1.b != h3.b, "hash_renderer_extra_list2 must hash +0x18 lt_layer.px");
+
+    const bool disj_b = CompositeTileCache::test_renderer_extra_disjoint_from_folder_seh(ren, mock_folder, seh_fault);
+    chk(!seh_fault && !disj_b, "renderer_extra_disjoint_from_folder must detect lt_layer at +0x18 inside folder");
+
+    // 2. [ren+0x40] with empty +0x20 and non-empty +0x38 (src_layers)
+    std::memset(ren, 0, sizeof(ren));
+    BoostSharedPtr src_vec[1]{ { mock_child, nullptr } };
+    *reinterpret_cast<void**>(ren + 0x40 + 0x38) = src_vec;
+    *reinterpret_cast<void**>(ren + 0x40 + 0x40) = src_vec + 1;
+    chk(CompositeTileCache::test_renderer_has_extra_lists_seh(ren),
+        "renderer_has_extra_lists_seh must detect [ren+0x40+0x38] src_layers even when +0x20 is empty");
+    DualHasher128 h4{};
+    bool ne4 = false;
+    chk(CompositeTileCache::test_hash_renderer_extra_list(h4, ren + 0x40, ne4) && ne4,
+        "hash_renderer_extra_list must detect +0x38 src_layers");
+    const bool disj_src = CompositeTileCache::test_renderer_extra_disjoint_from_folder_seh(ren, mock_folder, seh_fault);
+    chk(!seh_fault && !disj_src, "renderer_extra_disjoint_from_folder must check +0x38 src_layers");
+
+    // 3. Root build_key_seh must unconditionally bypass caching (unc_reason bit 8, zero SEH bit 15)
+    //    whenever Light Table lists are non-empty, both when idle and during playback/scrubbing!
+    CompositeTileCache cache;
+    const int32_t rc[4]{ 0, 0, 256, 256 };
+    uint32_t unc = 0;
+    const bool ok_src_idle = cache.test_build_key_seh_for_light_table(ren, mock_other, rc, dst, false, false, unc);
+    chk(!ok_src_idle && ((unc & (1u << 8)) != 0u) && ((unc & (1u << 15)) == 0u),
+        "build_key_seh must reject root caching with bit 8 when [ren+0x40+0x38] is active while idle");
+    const bool ok_src_play = cache.test_build_key_seh_for_light_table(ren, mock_other, rc, dst, true, false, unc);
+    chk(!ok_src_play && ((unc & (1u << 8)) != 0u) && ((unc & (1u << 15)) == 0u),
+        "build_key_seh must reject root caching with bit 8 when [ren+0x40+0x38] is active during playback");
+
+    // Also verify [ren+0x90] Entry40 rejects root caching with bit 8 and ZERO SEH fault
+    std::memset(ren, 0, sizeof(ren));
+    *reinterpret_cast<void**>(ent40_a + 0x18)    = mock_lt_a;
+    *reinterpret_cast<void**>(ren + 0x90 + 0x08) = ent40_a;
+    *reinterpret_cast<void**>(ren + 0x90 + 0x10) = ent40_a + 40;
+    const bool ok_c90 = cache.test_build_key_seh_for_light_table(ren, mock_other, rc, dst, false, false, unc);
+    chk(!ok_c90 && ((unc & (1u << 8)) != 0u) && ((unc & (1u << 15)) == 0u),
+        "build_key_seh must reject root caching with bit 8 and zero SEH fault when [ren+0x90] is active");
+
+    // 4. Undo classification & MSVC x64 RTTI Light Table detection
+    MockPWLightTableReferDoCommand lt_cmd;
+    MockPWBrushStrokeDoCommand brush_cmd;
+    chk(CompositeTileCache::is_light_table_undo_action_seh(&lt_cmd),
+        "is_light_table_undo_action_seh must detect *LightTable* RTTI class");
+    chk(!CompositeTileCache::is_light_table_undo_action_seh(&brush_cmd),
+        "is_light_table_undo_action_seh must return false for non-LightTable class");
+    chk(!CompositeTileCache::is_light_table_undo_action_seh(nullptr),
+        "is_light_table_undo_action_seh must safely handle nullptr");
+    chk(!CompositeTileCache::classify_single_undo_pure_raster(true, false, false, true, false),
+        "in_c=0, rtool=0 (bare rbrush) must classify FULL (false)");
+    chk(!CompositeTileCache::classify_single_undo_pure_raster(true, false, true, true, true),
+        "LightTable command within 2.5s of brush stroke (rtool=1) must classify FULL (false)");
+    chk(CompositeTileCache::classify_single_undo_pure_raster(true, false, true, true, false),
+        "normal raster tool commit on pure layer must classify RASTER (true)");
+    chk(CompositeTileCache::classify_single_undo_pure_raster(true, true, false, true, false),
+        "in-commit raster stroke on pure layer must classify RASTER (true)");
+
+    if (fails == 0) {
+        std::printf("  [PASS] Issue #86 Light Table cache bypass, Entry40 layout, src_layers & undo RTTI (ALL PASSED)\n");
+    }
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -20350,6 +20480,7 @@ int main(int argc, char** argv) {
     fails += run_gpu_bicubic_resample_tests();
     fails += run_version_and_trace_host_gate_tests();
     fails += run_composite_cache_drift_policy_tests();
+    fails += run_light_table_cache_and_undo_tests();
     fails += run_gpu_playback_renderer_tests(run_bench);
     fails += run_e82_lower_seam_tests();
     fails += run_resource_optimization_tests();
