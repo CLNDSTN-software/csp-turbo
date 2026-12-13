@@ -375,6 +375,10 @@ struct LayerFacts {
     // --- PR 1D (Header stage) --- Layer Color (PropID 0x0C) on a folder / passthrough folder: CSP's folder
     // layer-color path is not verified (Gate G3) -> Stock via LayerColorTint.
     bool     folder_layer_color = false;
+    // --- PR 2A (Header stage) --- tonal correction layer: PropID 0x21 kind 0x0D with cb20 == Correction::Cb20
+    // (0x1424B6580, Gate G4). Other cb20 kinds (0x0A/0x0B/0x0C/0x0E gradient / fill / tone / pattern) are
+    // spatial fills (SpatialCb20Fill, PR 3A).
+    bool     correction_tonal  = false;
     // --- PR 1D (Final stage) --- resolve_colorize() verdict for a leaf raster (Plain when never resolved).
     ColorizeVerdict colorize_verdict = ColorizeVerdict::Plain;
     bool     colorize_tone     = false; // PropID 0x5DE tone gate set (ExprGrayMono, kill bit 12)
@@ -382,6 +386,17 @@ struct LayerFacts {
     bool     colorize_mono     = false; // PR 1E: alpha-only (Mono rbpp 0) source plane (ExprGrayMono, kill bit 12)
 
     ColorizeSpec colorize{};
+};
+
+// PR 2A: outcome of the UI-thread LUT bake / recheck of one tonal correction layer (LutBaker + LutBank).
+enum class AdjustVerdict : uint8_t {
+    Pending       = 0u, // not probed yet (census / pre-resolve): never rendered
+    Lowered       = 1u, // certified 1D RGB or Luma table resident in a LutBank slot
+    Coupled3D     = 2u, // color-coupled correction (Hue/Saturation, Color Balance): PR 2B
+    Spatial       = 3u, // output depends on position: PR 3A
+    AlphaCoupled  = 4u, // RGB depends on source alpha: not an RGB LUT
+    ProbeFailed   = 5u, // probe refused / faulted / kernel wrote nothing
+    SlotExhausted = 6u, // every LutBank slot referenced within kRetireFrames
 };
 
 enum class PlanAction : uint8_t {
@@ -458,9 +473,18 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 2A capability: 1D per-channel RGB and Luma tonal corrections (Brightness/Contrast, Level, Tone Curve,
+    // Invert, Posterization, Binarization, Gradient Map) lower as OpCode::Adjust over a certified LutBank table
+    // (TonalCorrection, kill bit 14, Rung::Lut). 3D-coupled and spatial cb20 layers stay Stock (PR 2B / 3A).
+    static constexpr FeaturePolicy pr2a_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        FeaturePolicy p = pr1d_default(mask, sandbox_tripped);
+        p.cap[static_cast<uint32_t>(FeatureId::TonalCorrection)] = Rung::Lut;
+        return p;
+    }
+
     // The policy the shipping renderer uses.
     static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
-        return pr1d_default(mask, sandbox_tripped);
+        return pr2a_default(mask, sandbox_tripped);
     }
 
     constexpr bool enabled(FeatureId f) const noexcept {
@@ -475,6 +499,8 @@ struct FeaturePolicy {
         const Rung c = cap[static_cast<uint32_t>(f)];
         const Rung r = (static_cast<uint8_t>(c) > static_cast<uint8_t>(d)) ? c : d;
         if (lazy_disabled && r == Rung::Lazy) return Rung::Stock; // I-SEH-LATCH
+        // I-SEH-LATCH: LUT bakes probe CSP's correction kernel through the same CspSandbox.
+        if (lazy_disabled && f == FeatureId::TonalCorrection) return Rung::Stock;
         return r;
     }
 
@@ -541,8 +567,22 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 if (pol.effective(lz) == Rung::Stock) return plan_reject(lz, kIneligUnmatSpecial, pol);
                 lazy_feat = lz;
             }
-            if (f.is_correction && pol.effective(FeatureId::TonalCorrection) == Rung::Stock) {
-                return plan_reject(FeatureId::TonalCorrection, kIneligCorrectionLayer, pol);
+            if (f.is_correction) {
+                // PR 2A: tonal (kind 0x0D) corrections lower via OpCode::Adjust; spatial cb20 fills stay Stock.
+                const FeatureId cf = f.correction_tonal ? FeatureId::TonalCorrection : FeatureId::SpatialCb20Fill;
+                if (pol.effective(cf) == Rung::Stock) return plan_reject(cf, kIneligCorrectionLayer, pol);
+                // Keyframed corrections, 0x5DE tone/effect and unsupported modes: not verified -> Stock.
+                if (f.has_keyframes || f.has_layer_fx_5de || f.is_folder || f.is_paper) {
+                    return plan_reject(cf, kIneligCorrectionLayer, pol);
+                }
+                if (!f.blend_supported) {
+                    LayerPlan r = plan_reject(FeatureId::None, kIneligUnsupportedMode, pol);
+                    if (f.blend_mode < 64u) r.blend_mask = (1ULL << f.blend_mode);
+                    return r;
+                }
+                out.feature = cf;
+                out.rung    = pol.effective(cf);
+                return out;
             }
             if (f.is_nonvisual) return detail::plan_skip();
             if (lazy_feat != FeatureId::None) {
@@ -610,6 +650,18 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             return out;
         }
         case PlanStage::Final: {
+            if (f.is_correction) {
+                // PR 2A: the corrected image is CSP's own composite of correction(acc) (no layer pixels).
+                // Effects, Layer Color / tone and masks under an inherited transform are not verified -> Stock.
+                const FeatureId cf = f.correction_tonal ? FeatureId::TonalCorrection : FeatureId::SpatialCb20Fill;
+                if (pol.effective(cf) == Rung::Stock || f.leaf_fx_unsupported ||
+                    f.colorize_verdict != ColorizeVerdict::Plain || (f.has_world_xform && f.has_mask_surface)) {
+                    return plan_reject(cf, kIneligCorrectionLayer, pol);
+                }
+                out.feature = cf;
+                out.rung    = pol.effective(cf);
+                return out;
+            }
             // Lazy layers read CSP's canvas-space caches and never take our world transform: one with an
             // inherited (ancestor folder) transform cannot be represented -> Stock with its legacy bit.
             if (f.lazy_feature != FeatureId::None) {
@@ -658,6 +710,17 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
         }
     }
     return plan_reject(FeatureId::None, kIneligSehFault, pol); // unreachable: stage out of range
+}
+
+// PR 2A: UI-thread LUT resolve verdict of a tonal correction layer (sole decision point for its rung).
+constexpr LayerPlan plan_adjust(AdjustVerdict v, const FeaturePolicy& pol) noexcept {
+    if (pol.effective(FeatureId::TonalCorrection) == Rung::Stock || v != AdjustVerdict::Lowered) {
+        return detail::plan_reject(FeatureId::TonalCorrection, kIneligCorrectionLayer, pol);
+    }
+    LayerPlan out{};
+    out.feature = FeatureId::TonalCorrection;
+    out.rung    = pol.effective(FeatureId::TonalCorrection);
+    return out;
 }
 
 // Canvas-level gate (LargeCanvas feature). Legacy limit: 8192 x 8192 (full-canvas frame texture).

@@ -2,6 +2,7 @@
 
 #include "gp_blend_kernels.inl"
 #include "gp_lower.hpp"
+#include "gp_lut.hpp"
 #include "../composite_tile_cache.hpp" // LayerAffine2x3, DualHasher128
 
 #include <algorithm>
@@ -475,8 +476,9 @@ enum class NodeKind : uint8_t {
     FolderInline      = 2u, // Passthrough 100% unmasked unclipped — children flattened directly
     FolderIsolated    = 3u, // Non-passthrough folder (clears scope buffer to transparent)
     FolderPassthrough = 4u, // Passthrough folder with opacity < 256, masks, or clip (copies backdrop, blends via Mode 30)
+    AdjustLut         = 5u, // PR 2A: tonal correction layer = OpCode::Adjust over the running accumulator
 };
-static constexpr uint32_t kNodeKindCount = static_cast<uint32_t>(NodeKind::FolderPassthrough) + 1u;
+static constexpr uint32_t kNodeKindCount = static_cast<uint32_t>(NodeKind::AdjustLut) + 1u;
 
 inline bool is_folder_kind(NodeKind k) noexcept {
     return k == NodeKind::FolderInline ||
@@ -505,7 +507,30 @@ struct LayerState {
     // PR 1D: resolved expression-color tone / Layer Color tint (inactive = plain path). Lowered as
     // OpCode::Colorize right after the layer's source op (I-COLORIZE-ALPHA); hashed into every key.
     ColorizeSpec colorize{};
+    // PR 2A: NodeKind::AdjustLut payload (certified LUT kind / slot / content hash). Inactive = Pending.
+    AdjustSpec   adjust{};
+    uintptr_t    layer_ctrl  = 0u; // PR 2A: AdjustLut boost::shared_ptr control block (UI-thread probes only)
 };
+
+// PR 2A (I-QUAD0 / I-SRC-RESET): OpCode::Adjust encoding. quad[0] stays 0 (never a PageRef / PendingMemo).
+//   blend = LutKind   flags = LumaFn   org_xy = LutBank slot   quad[1..2] = content hash (lo, hi)
+inline TileOp make_adjust_op(const AdjustSpec& a) noexcept {
+    TileOp t = TileOp::make(OpCode::Adjust, static_cast<uint8_t>(a.kind), static_cast<uint8_t>(a.luma), 0u, 256u,
+                            a.slot, 0u, 0u);
+    t.quad[0] = 0u;
+    t.quad[1] = static_cast<uint32_t>(a.content_hash);
+    t.quad[2] = static_cast<uint32_t>(a.content_hash >> 32);
+    t.quad[3] = 0u;
+    return t;
+}
+
+// CPU reference of OpCode::Adjust: reads straight acc, returns the corrected straight src (alpha 255).
+inline uint32_t apply_adjust_op(const TileOp& o, uint32_t acc, const uint32_t* lut_rows, uint32_t lut_slots) noexcept {
+    const uint32_t slot = o.org_x();
+    if (!lut_rows || slot >= lut_slots) return acc | 0xFF000000u; // unreachable in a valid plan
+    return lut_eval(lut_rows + static_cast<size_t>(slot) * 256u, static_cast<LutKind>(o.blend()),
+                    static_cast<LumaFn>(o.flags()), acc);
+}
 
 // PR 1D (I-COLORIZE-ALPHA / I-QUAD0): OpCode::Colorize encoding. quad[0] stays 0 (never a PageRef, never a
 // PendingMemo even when SubColor's top nibble is 0xF); SubColor lives in quad[1], MainColor in solid_bgra.
@@ -565,6 +590,8 @@ struct FrameScene {
     uint32_t                    mask_dups = 0u;  // duplicate mask slots dropped (I-MASK-UNIQ)
     uint8_t                     max_csp_mip = kMaxLod; // deepest native CSP mip level over color surfaces (P1-15 cap)
     uint64_t                    colorize_hash = 0ULL;  // PR 1D: scene_colorize_hash() at build time (I-KEY-COMPLETE)
+    uint64_t                    adjust_hash   = 0ULL;  // PR 2A: scene_adjust_hash() after the UI-thread LUT resolve
+    uint32_t                    adjust_count  = 0u;    // PR 2A: NodeKind::AdjustLut layers in `layers`
 
     void clear() noexcept {
         layers.clear();
@@ -579,6 +606,8 @@ struct FrameScene {
         mask_dups = 0u;
         max_csp_mip = kMaxLod;
         colorize_hash = 0ULL;
+        adjust_hash   = 0ULL;
+        adjust_count  = 0u;
     }
 };
 
@@ -608,7 +637,40 @@ inline bool colorized_clip_base_needs_stock(const FrameScene& s) noexcept {
     return false;
 }
 
+// PR 2A (I-KEY-COMPLETE): order-sensitive hash of every AdjustLut layer's certified LUT content (0 = none).
+// Unresolved (Pending) correction layers hash a distinct marker so they can never alias a resolved scene.
+inline uint64_t scene_adjust_hash(const FrameScene& s) noexcept {
+    uint64_t h = 0ULL;
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        const LayerState& l = s.layers[i];
+        if (l.kind != NodeKind::AdjustLut) continue;
+        const uint64_t k = l.adjust.active() ? l.adjust.key() : 0x50454E44494E4755ULL; // "PENDINGU"
+        h ^= (k + 0x9E3779B97F4A7C15ULL + (static_cast<uint64_t>(i) << 6) + (h >> 2));
+        h *= 0x100000001B3ULL;
+        h ^= l.layer_id * 0xBF58476D1CE4E5B9ULL;
+    }
+    return h;
+}
+// A correction layer as the base of a Clip-to-Layer-Below group (or any AdjustLut that is not resolved):
+// CSP's clip-base path for kind 0x0D is not verified (G4) -> the frame stays Stock.
+inline bool adjust_needs_stock(const FrameScene& s) noexcept {
+    for (size_t i = 0; i < s.layers.size(); ++i) {
+        const LayerState& b = s.layers[i];
+        if (b.kind != NodeKind::AdjustLut) continue;
+        if (!b.adjust.active()) return true;
+        if (i + 1u < s.layers.size() && (s.layers[i + 1u].flags & kNodeClipped) != 0u) return true;
+    }
+    return false;
+}
+
 constexpr uint32_t kReuseMissColorize = 1u << 10;
+constexpr uint32_t kReuseMissAdjust   = 1u << 11;
+constexpr uint32_t adjust_reuse_miss(uint64_t last_rendered_h, uint64_t latest_h) noexcept {
+    return (last_rendered_h != latest_h) ? kReuseMissAdjust : 0u;
+}
+constexpr bool adjust_preplan_ok(uint64_t preplan_h, uint64_t latest_h) noexcept {
+    return preplan_h == latest_h;
+}
 constexpr uint32_t colorize_reuse_miss(uint64_t last_rendered_h, uint64_t latest_scene_h) noexcept {
     return (last_rendered_h != latest_scene_h) ? kReuseMissColorize : 0u;
 }
@@ -1052,9 +1114,10 @@ inline void build_layer_precomp(
     const ViewWindow&            win,
     std::vector<LayerPrecomp>&   out
 ) {
-    // I-PRECOMP-TOTAL: every NodeKind needs a rule below (Paper = full window, Raster = bbox/affine,
-    // folders = no own pixels). Adding a NodeKind must update kNodeKindCount AND this function.
-    static_assert(kNodeKindCount == 5u, "build_layer_precomp: add a precomp rule for the new NodeKind");
+    // I-PRECOMP-TOTAL: every NodeKind needs a rule below (Paper / AdjustLut = full window (AdjustLut
+    // intersected with its mask bboxes), Raster = bbox/affine, folders = union of children).
+    // Adding a NodeKind must update kNodeKindCount AND this function.
+    static_assert(kNodeKindCount == 6u, "build_layer_precomp: add a precomp rule for the new NodeKind");
     const size_t n = scene.layers.size();
     out.assign(n, LayerPrecomp{});
     if (n == 0u || win.empty()) return;
@@ -1074,6 +1137,28 @@ inline void build_layer_precomp(
             lp.dst_ty0 = win.t0.y;
             lp.dst_tx1 = win.t1.x - 1;
             lp.dst_ty1 = win.t1.y - 1;
+            continue;
+        }
+        if (ls.kind == NodeKind::AdjustLut) {
+            // Corrects whatever is below it: every window tile, clipped to each zero-default mask's extent.
+            if (!ls.adjust.active()) continue;
+            int32_t x0 = win.t0.x, y0 = win.t0.y, x1 = win.t1.x - 1, y1 = win.t1.y - 1;
+            for (int m = 0; m < 2; ++m) {
+                if (!ls.mask[m].valid()) continue;
+                const SurfaceDesc* md = surfaces.get(ls.mask[m]);
+                if (!md || md->num_levels == 0u || md->def_fill != 0u) continue;
+                if (md->bbox_x1 <= md->bbox_x0 || md->bbox_y1 <= md->bbox_y0) { x1 = x0 - 1; break; } // all-zero mask
+                const int32_t mx0 = floor_div_pow2(md->bbox_x0 + ls.mox, lod) - 1;
+                const int32_t my0 = floor_div_pow2(md->bbox_y0 + ls.moy, lod) - 1;
+                const int32_t mx1 = ((md->bbox_x1 + ls.mox + (1 << lod) - 1) >> lod) + 1;
+                const int32_t my1 = ((md->bbox_y1 + ls.moy + (1 << lod) - 1) >> lod) + 1;
+                x0 = std::max<int32_t>(x0, floor_div_pow2(mx0, 8));
+                y0 = std::max<int32_t>(y0, floor_div_pow2(my0, 8));
+                x1 = std::min<int32_t>(x1, floor_div_pow2(mx1, 8));
+                y1 = std::min<int32_t>(y1, floor_div_pow2(my1, 8));
+            }
+            lp.dst_tx0 = x0; lp.dst_ty0 = y0; lp.dst_tx1 = x1; lp.dst_ty1 = y1;
+            lp.valid   = (x0 <= x1 && y0 <= y1);
             continue;
         }
         if (ls.kind != NodeKind::Raster) continue;
@@ -1730,6 +1815,7 @@ struct ScopeEmitter {
             tile_ops.push_back(TileOp::make(OpCode::Blend, 0u, 1u, 0u, 256u));
             return true;
         }
+        if (ls.kind == NodeKind::AdjustLut) return false; // never a clip base (adjust_needs_stock -> Stock)
         if (!precomp[idx].overlaps_tile(tile)) return false;
         // Folder as clip base: emit its children into the clip buffer
         const size_t before = tile_ops.size();
@@ -1767,6 +1853,27 @@ struct ScopeEmitter {
 
         if (ls.kind == NodeKind::FolderInline) {
             emit_range(idx + 1u, sub_end, depth, scope_h, /*is_root_scope=*/false);
+            return;
+        }
+
+        if (ls.kind == NodeKind::AdjustLut) {
+            // PR 2A: Adjust (src = LUT(acc), mk1 = mk2 = 255) -> masks -> Blend(mode, opacity, comp_a = 0).
+            // I-ADJ-COMPA: CSP forces composite_alpha = 0 for kind 0x0D (clipped or not), so a transparent
+            // backdrop stays transparent; never an occluder.
+            if (!ls.adjust.active()) return;
+            const size_t ops_before = tile_ops.size();
+            tile_ops.push_back(make_adjust_op(ls.adjust));
+            bool any_mk = false;
+            if (!emit_masks(ls, scope_h, prio, any_mk)) {
+                tile_ops.resize(ops_before);
+                return;
+            }
+            tile_ops.push_back(TileOp::make(OpCode::Blend, ls.blend, /*comp_a=*/0u, 0u, ls.opacity));
+            scope_h.add_u64(0x41444A5553540000ULL | static_cast<uint64_t>(ls.adjust.slot)); // "ADJUST"
+            scope_h.add_u64(ls.adjust.key());
+            scope_h.add_u32(ls.blend);
+            scope_h.add_u32(ls.opacity);
+            (void)comp_a;
             return;
         }
 
@@ -2145,6 +2252,8 @@ inline void compile_frame(
 struct CpuPageStore {
     std::unordered_map<uint32_t, std::vector<uint32_t>> color_pages; // PageRef.bits -> 65536 BGRA32
     std::unordered_map<uint32_t, std::vector<uint8_t>>  mask_pages;  // PageRef.bits -> 65536 A8
+    const uint32_t*                                     lut_rows  = nullptr; // PR 2A: LutBank rows (slot * 256 + i)
+    uint32_t                                            lut_slots = 0u;
 
     uint32_t load_color(PageRef ref, uint32_t lx, uint32_t ly, uint32_t solid_bgra) const noexcept {
         const PageKind k = ref.kind();
@@ -2177,7 +2286,7 @@ struct CpuPageStore {
     }
 };
 
-// Count of opcodes `ref_interpret_tile` refused to execute (reserved Adjust or out-of-table ids).
+// Count of opcodes `ref_interpret_tile` refused to execute (out-of-table ids).
 inline std::atomic<uint64_t> g_ref_unknown_op_total{ 0u };
 
 inline void ref_interpret_tile(
@@ -2262,7 +2371,13 @@ inline void ref_interpret_tile(
                         src = apply_colorize_op(o, src); // straight alpha in, straight alpha out (I-ALPHA)
                         break;
                     }
-                    case OpCode::Adjust:
+                    case OpCode::Adjust: {
+                        // PR 2A: straight acc -> corrected straight src (alpha 255); I-SRC-RESET.
+                        src = apply_adjust_op(o, acc, store.lut_rows, store.lut_slots);
+                        mk1 = 255u;
+                        mk2 = 255u;
+                        break;
+                    }
                     default: {
                         // Reserved / unknown opcode: never silently skipped. Count it (TileVmCS no-ops it)
                         // so tests and telemetry catch a compiler emitting an op the VM cannot execute.

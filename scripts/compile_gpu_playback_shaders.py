@@ -76,6 +76,7 @@ Texture2DArray<uint>       g_src1  : register(t3);
 Texture2DArray<uint>       g_src2  : register(t4);
 Texture2DArray<uint>       g_src3  : register(t5);
 Texture2DArray<uint>       g_mask0 : register(t6);
+Texture2D<uint>            g_lut1d : register(t7); // PR 2A: LutBank atlas, row = slot, 256 x B|G<<8|R<<16
 
 RWTexture2DArray<uint>     g_memo  : register(u0);
 RWTexture2D<unorm float4>  g_frame : register(u1);
@@ -213,6 +214,17 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
             // PR 1D: straight-alpha Expression Color / Layer Color tint (quad0 == 0, SubColor in quad1).
             src = gp_colorize_pixel(src, blend, flags, shift, o.opacity_rsv & 0xFFFFu,
                                     (o.opacity_rsv >> 16) & 0xFFu, o.solid_bgra, o.quad1);
+        } else if (op == GP_OP_ADJUST) {
+            // PR 2A: straight-alpha 1D RGB / Luma LUT over acc (quad0 == 0, slot in org_xy). I-SRC-RESET.
+            int slot = int(o.org_xy & 0xFFFFu);
+            uint li = gp_adjust_luma_index(acc, flags);
+            uint e_b = g_lut1d.Load(int3(int(acc & 0xFFu), slot, 0));
+            uint e_g = g_lut1d.Load(int3(int((acc >> 8) & 0xFFu), slot, 0));
+            uint e_r = g_lut1d.Load(int3(int((acc >> 16) & 0xFFu), slot, 0));
+            uint e_l = g_lut1d.Load(int3(int(li), slot, 0));
+            src = gp_adjust_apply(blend, e_b, e_g, e_r, e_l);
+            mk1 = 255u;
+            mk2 = 255u;
         } else if (op == GP_OP_STORE) {
             if (dst_x < frame_w && dst_y < frame_h) {
                 float b = float(acc & 0xFFu) * (1.0f / 255.0f);
