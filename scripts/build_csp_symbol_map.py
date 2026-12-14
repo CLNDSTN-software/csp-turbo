@@ -206,6 +206,10 @@ SEED_HELPERS = {
     "PWColorTranslation::Convert":     0x1BAEE30,
     "PWString::GetData":               0x21823D0,
     "LayerEffect::Cb50":               0x24C91C0,
+    "LayerEffect::Cb46":               0x24C8390,  # Gate G5B: effect composite (PWLayerEffectInfo::Render)
+    "LayerEffect::Cb52":               0x24C8D10,  # Gate G5B: affected rect / halo (RectI* out, layer sp consumed, in, mip)
+    "LayerEffect::CompositeLayerFx":   0x25B0780,  # PR 3B: unmasked leaf effect tail (cb50 + cb46), consumes layer + chain sps
+    "PWLayerEffectInfo::GetAffectedRect": 0x26228D0,
     "MipLevel::GetScale":              0x252D170,
     "PWToolManager::FindNodeByUuid":   0x2AFB950,
     "PWToolManager::GetMainToolMgr":   0x2B11380,
@@ -264,6 +268,7 @@ RTTI_CLASSES = {
     "PWTimeLine":            b".?AVPWTimeLine@Planeswalker@@",
     "PWTimeLineFrame":       b".?AVPWTimeLineFrame@Planeswalker@@",
     "PWBrushTool":           b".?AVPWBrushTool@Planeswalker@@",
+    "PWLayerEffectInfo":     b".?AVPWLayerEffectInfo@Planeswalker@@",  # PR 3B: PropID 0x12C payload type check
 }
 
 RTTI_HOOK_SLOTS = {

@@ -39,6 +39,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <intrin.h>
+#include <memory>
+#include <new>
 #include <span>
 #include <type_traits>
 #include <unordered_map>
@@ -66,11 +68,11 @@ namespace sandbox_detail {
 // SEH-only (no C++ objects): validates a boost::shared_ptr {ptr, ctrl} and the layer slot the callee is
 // about to read, then takes ONE extra strong reference with a conditional increment (never revives a
 // dying object: use_count <= 0 is refused). The extra reference is the one the callee consumes.
-inline bool seh_validate_and_addref(uintptr_t ptr, uintptr_t ctrl, uint32_t probe_off) noexcept {
+inline bool seh_validate_and_addref(uintptr_t ptr, uintptr_t ctrl, uint32_t probe_off, bool check_obj_vtbl = true) noexcept {
     if (ptr == 0u || ctrl == 0u) return false;
     __try {
         if (*reinterpret_cast<void* const*>(ctrl) == nullptr) return false;          // vtable
-        if (*reinterpret_cast<void* const*>(ptr) == nullptr) return false;           // PWLayer vtable
+        if (check_obj_vtbl && *reinterpret_cast<void* const*>(ptr) == nullptr) return false; // PWLayer vtable
         if (*reinterpret_cast<void* const*>(ptr + probe_off) == nullptr) return false; // cache slot present
         auto* uc = reinterpret_cast<volatile long*>(ctrl + 8u);
         auto* wc = reinterpret_cast<volatile long*>(ctrl + 12u);
@@ -201,6 +203,46 @@ struct TileReleaseFns {
     IsTileAllocFn     is_tile_allocated = nullptr;
     bool ok() const noexcept { return release_tile && release_all_tiles && get_tile_idx && is_tile_allocated; }
 };
+
+// PR 3B (Gate G5B, re-verified for this PR with capstone on CLIPStudioPaint.exe 5.2.1.0): CSP's leaf effect tail.
+//   CompositeLayerFx 0x1425B0780 (called from CompositeSingleLayer at 0x1425AFC4B only when the layer has NO active
+//   mask; masked effect layers take 0x1425B1540). Win64, returns void, CONSUMES both shared_ptr args (every exit
+//   runs the release at 0x1425B1263 / 0x1425B129A; cb46 path 0x1425B0D80 / 0x1425B0D89):
+//     rcx  PWLayerRenderer* (vtbl+0x18 GetLayerColor, [+0xB8]/[+0xBC] -> layer flag 0x1000, EnsureCol 0x1425B3370)
+//     rdx  shared_ptr<PWLayer>*  (consumed copy)        r8 shared_ptr<CanvasMipChain>* (consumed copy) = the layer's
+//          own color chain {[layer+0xB8], [layer+0xC0]} (0x1425AA650 -> 0x1412B3B00; NOT 0x1412B3A50, which is the
+//          [+0xC8]/[+0xD0] mask chain)
+//     r9   source mip LEVEL object = ((sp*)[chain+0x68])[mip].ptr (CSL [rbp-0x50] from GetLevel 0x1425F9AF0); passed to
+//          cb46 as its a7 (PlainComposite source) — NOT the destination
+//     a5   PWVOffscreenAccessor& = TileAcc (Ctor 0x143458CF0 stores the PWVOffscreenAccessor vtable, [+8] = offscreen;
+//          0x1425B1300 reads it back via 0x140002670 `mov rax,[rcx+8]`) locked on the destination
+//     a6   PWBlockRender& (Ctor 0x143484620 / Dtor 0x1434846D0)
+//     a7   const RectI* dst rect (canvas px at mip)  a8 int mip  a9 double zoom % (100 / 2^mip)
+//     a10  opacity  a11 blend (0x1E pass-through -> 0)  a12 comp_a  a13 flags (0 from CSL)
+//     a14  r->vtbl+0x18 arg (nullptr for normal leaf composites)
+//     a15  fx_ctx = 48-byte {3 x boost::shared_ptr} zeroed by 0x1425A66C0 / released by 0x1402B48D0 (null slots ->
+//          cb50 renders into the info's own caches +0x18/+0x90/+0xF8, exactly like CSP's own leaf composite)
+//     a16  early-out (EnsureCol only) = 0
+//   cb52 LayerEffect::Cb52 0x1424C8D10: RectI* (RectI* out, shared_ptr<PWLayer>* consumed, const RectI* in, int mip).
+struct FxRenderFns {
+    using CompositeLayerFxFn = void(__fastcall*)(void* renderer, CspSpRaw* layer_consumed, CspSpRaw* chain_consumed,
+                                                 void* src_level, void* dst_acc, void* block_render, const int32_t* rect4,
+                                                 int32_t mip, double zoom_pct, int32_t opacity, int32_t blend, int32_t comp_a,
+                                                 int32_t flags, void* a14, void* fx_ctx, int32_t early_out);
+    using Cb52Fn   = int32_t*(__fastcall*)(int32_t* out_rect4, CspSpRaw* layer_consumed, const int32_t* in_rect4, int32_t mip);
+    using BrCtorFn = void*(__fastcall*)(void* br);
+    using Void1Fn  = void(__fastcall*)(void*);
+    CompositeLayerFxFn clfx    = nullptr;
+    Cb52Fn             cb52    = nullptr; // optional: halo cross-check (formula is the primary, conservative source)
+    BrCtorFn           br_ctor = nullptr;
+    Void1Fn            br_dtor = nullptr;
+    bool ok() const noexcept { return clfx && br_ctor && br_dtor; }
+};
+static constexpr size_t   kBlockRenderBytes = 0x130u; // PWBlockRender >= 0xC8 (Ctor zeroes 0x00..0xC4)
+static constexpr size_t   kFxCtxBytes       = 0x30u;  // 3 x boost::shared_ptr (0x1425A66C0)
+static constexpr uint32_t kChainLevelsOff   = 0x68u;  // CanvasMipChain level vector {first, last} of 16-byte sps
+static constexpr uint32_t kLayerColorChainCtrlOff = 0xC0u; // {[layer+0xB8], [layer+0xC0]} (0x1412B3B00)
+static constexpr uint32_t kProxyStagingTiles = 64u;   // bounded transient staging (<= 64 tiles, 16 MB)
 
 static constexpr int32_t  kPropCorrection   = 0x2BC;
 static constexpr int32_t  kCb20KindTonal    = 0x0D;
@@ -404,6 +446,123 @@ inline int seh_tile_is_allocated(const TileReleaseFns& f, void* off, int32_t x, 
     }
 }
 
+// PR 3B: one CompositeLayerFx render of `rect` into the sandbox-owned scratch offscreen, then the straight-BGRA
+// read-back of that rect into out_px (256 x 256, stride 256; pixels outside the rect / unallocated = 0). All CSP
+// calls under one SEH frame, POD locals only. `layer` / `chain` are consumed copies (released here when the call
+// is refused before CompositeLayerFx runs, exactly as CompositeLayerFx itself would).
+inline int seh_fx_render_tile(const FxRenderFns& f, const CorrectionProbeFns& p, void* renderer, CspSpRaw* layer,
+                              CspSpRaw* chain, void* src_level, void* scratch_off, const int32_t* rect, int32_t mip,
+                              uint32_t* out_px, bool& out_allocated, uint32_t& code) noexcept {
+    code = 0u;
+    out_allocated = false;
+    __try {
+        alignas(16) uint8_t acc[kAccBytes];
+        alignas(16) uint8_t br[kBlockRenderBytes];
+        alignas(16) uint8_t fxctx[kFxCtxBytes];
+        std::memset(acc, 0, sizeof(acc));
+        std::memset(br, 0, sizeof(br));
+        std::memset(fxctx, 0, sizeof(fxctx)); // == 0x1425A66C0 (three null shared_ptrs)
+        p.acc_ctor(acc, scratch_off);
+        if (p.acc_lock(acc, 1, rect) == 0) {
+            p.acc_dtor(acc);
+            p.sp_dtor(layer);
+            p.sp_dtor(chain);
+            return kProbeRefused;
+        }
+        f.br_ctor(br);
+        const double zoom = 100.0 / static_cast<double>(1u << static_cast<uint32_t>(mip));
+        f.clfx(renderer, layer, chain, src_level, acc, br, rect, mip, zoom, 256, 0, 1, 0, nullptr, fxctx, 0);
+        for (size_t s = 0u; s < kFxCtxBytes; s += sizeof(CspSpRaw)) { // == 0x1402B48D0
+            auto* sp = reinterpret_cast<CspSpRaw*>(fxctx + s);
+            if (sp->ptr || sp->ctrl) p.sp_dtor(sp);
+        }
+        f.br_dtor(br);
+        p.acc_dtor(acc);
+        // Read back the composited rect (straight BGRx plane + separate alpha plane).
+        const int32_t w = rect[2] - rect[0], h = rect[3] - rect[1];
+        std::memset(acc, 0, sizeof(acc));
+        p.acc_ctor(acc, scratch_off);
+        bool read = false;
+        if (p.acc_lock(acc, 0, rect) != 0 && p.acc_seek(acc, rect[0], rect[1]) != 0) {
+            const uint8_t* rgb = *reinterpret_cast<const uint8_t* const*>(acc + kAccRgbPtrOff);
+            const uint8_t* alp = *reinterpret_cast<const uint8_t* const*>(acc + kAccAlphaPtrOff);
+            const int32_t rs = *reinterpret_cast<const int32_t*>(acc + kAccRgbStrideOff);
+            const int32_t as = *reinterpret_cast<const int32_t*>(acc + kAccAlphaStrideOff);
+            if (rgb && alp && rs >= w * 4 && as >= w) {
+                for (int32_t y = 0; y < h; ++y) {
+                    const uint8_t* rr = rgb + static_cast<size_t>(y) * static_cast<size_t>(rs);
+                    const uint8_t* ar = alp + static_cast<size_t>(y) * static_cast<size_t>(as);
+                    uint32_t* dr = out_px + static_cast<size_t>(y) * 256u;
+                    for (int32_t x = 0; x < w; ++x) {
+                        dr[x] = static_cast<uint32_t>(rr[x * 4 + 0]) | (static_cast<uint32_t>(rr[x * 4 + 1]) << 8) |
+                                (static_cast<uint32_t>(rr[x * 4 + 2]) << 16) | (static_cast<uint32_t>(ar[x]) << 24);
+                    }
+                }
+                out_allocated = true;
+            }
+            read = true; // a lockable tile without planes = nothing was composited (transparent)
+        }
+        p.acc_dtor(acc);
+        return read ? kProbeOk : kProbeRefused;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+
+// PR 3B: scratch offscreen of arbitrary size (256 x 256 tiles required: one CompositeLayerFx rect == one tile).
+inline int seh_create_offscreen(const CorrectionProbeFns& f, CspSpRaw& sp, int32_t w, int32_t h, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        f.off_create(&sp);
+        if (!sp.ptr) return kProbeRefused;
+        f.off_init_rgba(sp.ptr, w, h, 1);
+        const int32_t tw = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(sp.ptr) + kOffTileWOff);
+        const int32_t th = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(sp.ptr) + kOffTileHOff);
+        return (tw == 256 && th == 256) ? kProbeOk : kProbeRefused;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+
+// PR 3B: the layer's own color chain shared_ptr {[layer+0xB8], [layer+0xC0]} (0x1412B3B00).
+inline bool seh_read_chain(uintptr_t layer, uintptr_t& chain, uintptr_t& ctrl) noexcept {
+    chain = ctrl = 0u;
+    if (layer == 0u) return false;
+    __try {
+        chain = *reinterpret_cast<const uintptr_t*>(layer + kLayerColorCacheOff);
+        ctrl  = *reinterpret_cast<const uintptr_t*>(layer + kLayerColorChainCtrlOff);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        chain = ctrl = 0u;
+        return false;
+    }
+}
+
+// PR 3B: cb52 affected rect (UI thread; consumes `layer`).
+inline int seh_fx_cb52(const FxRenderFns& f, CspSpRaw* layer, const int32_t* in, int32_t mip, int32_t* out, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        f.cb52(out, layer, in, mip);
+        return kProbeOk;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+
+// PR 3B: the layer's own color chain level `mip` (raw read of CanvasMipChain::GetLevel's vector; the chain keeps it
+// alive while the layer is alive). 0 when the chain has no such level.
+inline uintptr_t seh_chain_level(uintptr_t chain, int32_t mip) noexcept {
+    if (chain == 0u || mip < 0) return 0u;
+    __try {
+        const auto* beg = *reinterpret_cast<const CspSpRaw* const*>(chain + kChainLevelsOff);
+        const auto* end = *reinterpret_cast<const CspSpRaw* const*>(chain + kChainLevelsOff + 8u);
+        if (!beg || end <= beg || (end - beg) > 32 || mip >= (end - beg)) return 0u;
+        return reinterpret_cast<uintptr_t>(beg[mip].ptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
 inline bool seh_layer_alive(uintptr_t layer, uintptr_t ctrl) noexcept {
     if (layer == 0u || ctrl == 0u) return false;
     __try {
@@ -418,14 +577,96 @@ inline bool seh_layer_alive(uintptr_t layer, uintptr_t ctrl) noexcept {
 
 } // namespace sandbox_detail
 
+// ============================================================================
+// PR 3B: canonical PWLayerEffectInfo parameter hash (Gate G5B §4 / §5)
+// ============================================================================
+namespace sandbox_detail {
+struct FxInfoSnapshot {
+    uint8_t  raw[kFxInfoBytes];
+    uint64_t vb0[kFxMaxVecElems];
+    uint64_t v128[kFxMaxVecElems];
+    int32_t  kv[2u * kFxMaxMapNodes];
+    uint32_t n_b0, n_128, n_map;
+};
+
+// SEH-only snapshot of the canonical fields: the 0xA10-byte object, both vector<u64> element ranges and the in-order
+// std::map<int,int> at +0xD8 (MSVC _Tree: head {left = leftmost, parent = root, right = rightmost}, isnil +0x19,
+// pair<const int,int> at +0x1C). Any malformed size / pointer refuses (no partial hash).
+inline bool seh_snapshot_fx_info(const uint8_t* info, uintptr_t expected_vtbl, FxInfoSnapshot& s) noexcept {
+    s.n_b0 = s.n_128 = s.n_map = 0u;
+    if (!info) return false;
+    __try {
+        std::memcpy(s.raw, info, kFxInfoBytes);
+        if (expected_vtbl != 0u && *reinterpret_cast<const uintptr_t*>(s.raw) != expected_vtbl) return false;
+        auto vec = [&](uint32_t off, uint64_t* dst, uint32_t& n) noexcept -> bool {
+            const auto* first = *reinterpret_cast<const uint64_t* const*>(s.raw + off);
+            const auto* last  = *reinterpret_cast<const uint64_t* const*>(s.raw + off + 8u);
+            if (first == nullptr && last == nullptr) { n = 0u; return true; }
+            if (!first || last < first || static_cast<size_t>(last - first) > kFxMaxVecElems) return false;
+            n = static_cast<uint32_t>(last - first);
+            for (uint32_t i = 0u; i < n; ++i) dst[i] = first[i];
+            return true;
+        };
+        if (!vec(kFxVecB0, s.vb0, s.n_b0) || !vec(kFxVec128, s.v128, s.n_128)) return false;
+        const auto* head = *reinterpret_cast<const uint8_t* const*>(s.raw + kFxMapD8);
+        const uint64_t size = *reinterpret_cast<const uint64_t*>(s.raw + kFxMapD8 + 8u);
+        if (size > kFxMaxMapNodes) return false;
+        if (size != 0u) {
+            if (!head) return false;
+            const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(head + 0x00); // leftmost
+            uint32_t n = 0u;
+            while (node && node != head && node[0x19] == 0u) {
+                if (n >= size) return false;
+                s.kv[2u * n]      = *reinterpret_cast<const int32_t*>(node + 0x1C);
+                s.kv[2u * n + 1u] = *reinterpret_cast<const int32_t*>(node + 0x20);
+                ++n;
+                const uint8_t* right = *reinterpret_cast<const uint8_t* const*>(node + 0x10);
+                if (right && right[0x19] == 0u) {
+                    node = right;
+                    for (int g = 0; g < 64; ++g) {
+                        const uint8_t* l = *reinterpret_cast<const uint8_t* const*>(node + 0x00);
+                        if (!l || l[0x19] != 0u) break;
+                        node = l;
+                    }
+                } else {
+                    const uint8_t* par = *reinterpret_cast<const uint8_t* const*>(node + 0x08);
+                    for (int g = 0; g < 64 && par && par[0x19] == 0u &&
+                                    node == *reinterpret_cast<const uint8_t* const*>(par + 0x10); ++g) {
+                        node = par;
+                        par = *reinterpret_cast<const uint8_t* const*>(node + 0x08);
+                    }
+                    node = par;
+                }
+            }
+            if (n != size) return false;
+            s.n_map = n;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+} // namespace sandbox_detail
+
+// fx_param_hash of a live PWLayerEffectInfo (PropID 0x12C payload): hashes ONLY the CopyParams (0x14261D090)
+// fields, never the volatile cache / runtime slots (+0x18/+0x20, +0x90/+0x98, +0xF8/+0x100, +0x190..+0x1DF,
+// +0x9E0/+0x9E8). 0 = unreadable (SEH fault / malformed container / vtable mismatch when `expected_vtbl` != 0).
+inline uint64_t hash_layer_effect_info_seh(const uint8_t* fx_info, FxInfoParams* out_params = nullptr,
+                                           uintptr_t expected_vtbl = 0u) noexcept {
+    std::unique_ptr<sandbox_detail::FxInfoSnapshot> snap(new (std::nothrow) sandbox_detail::FxInfoSnapshot);
+    if (!snap || !sandbox_detail::seh_snapshot_fx_info(fx_info, expected_vtbl, *snap)) return 0ULL;
+    if (out_params) *out_params = fx_info_params_of(snap->raw);
+    return hash_fx_info_canonical(snap->raw, snap->vb0, snap->n_b0, snap->v128, snap->n_128, snap->kv, snap->n_map);
+}
+
 // A fresh, ref-incremented copy of a layer's boost::shared_ptr for a callee that CONSUMES its argument.
 // `make()` validates with SEH reads BEFORE the locking callee runs; once handed to the callee the copy
 // is owned by CSP (never released here).
 class ConsumedSp {
 public:
-    static bool make(uintptr_t ptr, uintptr_t ctrl, uint32_t probe_off, ConsumedSp& out) noexcept {
+    static bool make(uintptr_t ptr, uintptr_t ctrl, uint32_t probe_off, ConsumedSp& out, bool check_obj_vtbl = true) noexcept {
         out.sp_ = CspSpRaw{};
-        if (!sandbox_detail::seh_validate_and_addref(ptr, ctrl, probe_off)) return false;
+        if (!sandbox_detail::seh_validate_and_addref(ptr, ctrl, probe_off, check_obj_vtbl)) return false;
         out.sp_.ptr  = reinterpret_cast<void*>(ptr);
         out.sp_.ctrl = reinterpret_cast<void*>(ctrl);
         return true;
@@ -573,7 +814,7 @@ public:
     uint64_t tile_releases() const noexcept { return tile_releases_; }
     // Only offscreens this sandbox created may have their storage dropped (never a CSP layer cache).
     bool owns_offscreen(const void* off) const noexcept {
-        return off != nullptr && (off == scratch_src_.ptr || off == scratch_dst_.ptr);
+        return off != nullptr && (off == scratch_src_.ptr || off == scratch_dst_.ptr || off == fx_scratch_.ptr);
     }
 
     // Drops the storage of the tile containing pixel (x, y) of a sandbox-owned scratch offscreen (UI thread).
@@ -613,8 +854,9 @@ public:
     // I-TEARDOWN: per-session scratch dies on the UI thread (Idle / SettleBlitDone / DisableOrStockMode).
     // Never called from DllMain; after an I-SEH-LATCH trip the handles are dropped, never released.
     void release_scratch(const UiThreadToken& ui) noexcept {
-        if (!has_scratch()) return;
         if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return;
+        release_fx_scratch(ui); // PR 3B
+        if (!has_scratch()) return;
         if (tripped() || !probe_.sp_dtor) { scratch_src_ = CspSpRaw{}; scratch_dst_ = CspSpRaw{}; return; }
         uint32_t code = 0u;
         const int a = sandbox_detail::seh_release_sp(probe_, scratch_src_, code);
@@ -622,7 +864,126 @@ public:
         if (a == sandbox_detail::kProbeFaulted || b == sandbox_detail::kProbeFaulted) trip("SharedPtr::Dtor (probe scratch)", code);
     }
 
+    // ---------------- PR 3B: ProxyFx (CompositeLayerFx -> transient scratch PWOffscreen) ----------------
+    void bind_fx(const FxRenderFns& f) noexcept { fx_ = f; }
+    bool can_fx() const noexcept { return fx_.ok() && probe_.ok() && tiles_.ok() && !tripped(); }
+    bool has_fx_scratch() const noexcept { return fx_scratch_.ptr != nullptr; }
+    void* fx_scratch_offscreen() const noexcept { return fx_scratch_.ptr; }
+    uint64_t fx_renders() const noexcept { return fx_renders_; }
+    // gp_proxy_scratch_tiles_live: scratch tiles still backed by slab storage after their ReleaseTile (expected 0).
+    uint32_t fx_scratch_tiles_live() const noexcept { return fx_scratch_live_; }
+
+    // Renders ONE ProxyFx tile through CSP's own CompositeLayerFx (opacity 256, Normal, comp_a 1, zeroed fx_ctx, fresh
+    // PWBlockRender) onto the sandbox-owned transparent scratch offscreen (canvas size at `lod`), reads the straight
+    // BGRA back into `out_px` (256 x 256), then immediately ReleaseTile()s the scratch tile (zero slab leak). UI thread
+    // only (UiThreadToken), inside ScopedCspMaterializeOp (I-MAT-CTX); any SEH fault latches the sandbox (I-SEH-LATCH).
+    Status render_fx_tile(const UiThreadToken& ui, void* renderer, const ProxyFxLayerRef& ref, int32_t canvas_w, int32_t canvas_h,
+                          Lod lod, TileXY tile, uint32_t* out_px) noexcept {
+        if (!can_fx() || !out_px || renderer == nullptr || ref.layer_ptr == 0u || ref.layer_ctrl == 0u) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        if (lod.k > kMaxLod) return refuse();
+        int32_t rect[4]{};
+        if (!proxy_fx_tile_rect(canvas_w, canvas_h, lod, tile, rect)) return refuse();
+        const int32_t cw = std::max<int32_t>(1, (canvas_w + (1 << lod.k) - 1) >> lod.k);
+        const int32_t ch = std::max<int32_t>(1, (canvas_h + (1 << lod.k) - 1) >> lod.k);
+        if (const Status s = ensure_fx_scratch(ui, cw, ch); s != Status::Ok) return s;
+        if (!sandbox_detail::seh_layer_alive(ref.layer_ptr, ref.layer_ctrl)) return refuse();
+        // The layer's CURRENT color chain must still be the scene's (a swapped cache needs a scene rebuild).
+        uintptr_t chain = 0u, chain_ctrl = 0u;
+        if (!sandbox_detail::seh_read_chain(ref.layer_ptr, chain, chain_ctrl) || chain != ref.chain_ptr ||
+            chain_ctrl != ref.chain_ctrl || chain == 0u || chain_ctrl == 0u) {
+            return refuse();
+        }
+        const uintptr_t level = sandbox_detail::seh_chain_level(chain, static_cast<int32_t>(lod.k));
+        if (level == 0u) return refuse();
+        bool pre = false; // start from default / transparent (CSP's own 0x1425ACE8E..0x1425ACEAB pattern)
+        if (scratch_tile_allocated(ui, fx_scratch_.ptr, rect[0], rect[1], pre) == Status::Faulted) return Status::Faulted;
+        if (pre && release_scratch_tile(ui, fx_scratch_.ptr, rect[0], rect[1]) == Status::Faulted) return Status::Faulted;
+        ConsumedSp lsp{};
+        if (!ConsumedSp::make(ref.layer_ptr, ref.layer_ctrl, kLayerColorCacheOff, lsp)) return refuse();
+        ConsumedSp csp{};
+        if (!ConsumedSp::make(chain, chain_ctrl, kChainLevelsOff, csp, /*check_obj_vtbl=*/false)) {
+            uint32_t rc = 0u;
+            if (sandbox_detail::seh_release_sp(probe_, *lsp.hand_over(), rc) == sandbox_detail::kProbeFaulted) {
+                return trip("SharedPtr::Dtor (ProxyFx layer ref)", rc);
+            }
+            return refuse();
+        }
+        std::memset(out_px, 0, 256u * 256u * sizeof(uint32_t));
+        uint32_t code = 0u;
+        bool allocated = false;
+        int st = sandbox_detail::kProbeRefused;
+        {
+            ScopedCspMaterializeOp ctx(hooks_); // I-MAT-CTX (never ScopedPureUiOverlayOp)
+            st = sandbox_detail::seh_fx_render_tile(fx_, probe_, renderer, lsp.hand_over(), csp.hand_over(),
+                                                    reinterpret_cast<void*>(level), fx_scratch_.ptr, rect,
+                                                    static_cast<int32_t>(lod.k), out_px, allocated, code);
+        }
+        ++fx_renders_;
+        if (st == sandbox_detail::kProbeFaulted) return trip("LayerEffect::CompositeLayerFx (ProxyFx)", code);
+        // Drop the scratch tile's storage right after the copy-out; verify nothing stays backed.
+        bool backed = false;
+        if (scratch_tile_allocated(ui, fx_scratch_.ptr, rect[0], rect[1], backed) == Status::Faulted) return Status::Faulted;
+        if (backed && release_scratch_tile(ui, fx_scratch_.ptr, rect[0], rect[1]) == Status::Faulted) return Status::Faulted;
+        bool live = false;
+        if (scratch_tile_allocated(ui, fx_scratch_.ptr, rect[0], rect[1], live) == Status::Faulted) return Status::Faulted;
+        if (live) ++fx_scratch_live_;
+        if (st != sandbox_detail::kProbeOk) return refuse();
+        return Status::Ok;
+    }
+
+    // cb52 (LayerEffect::Cb52 0x1424C8D10) affected rect of `in` at `mip` (UI thread; halo cross-check only).
+    Status fx_affected_rect(const UiThreadToken& ui, uintptr_t layer, uintptr_t ctrl, const int32_t in[4], int32_t mip,
+                            int32_t out[4]) noexcept {
+        if (!fx_.cb52 || tripped() || !in || !out) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        ConsumedSp lsp{};
+        if (!ConsumedSp::make(layer, ctrl, kLayerColorCacheOff, lsp)) return refuse();
+        uint32_t code = 0u;
+        int st = sandbox_detail::kProbeRefused;
+        {
+            ScopedCspMaterializeOp ctx(hooks_);
+            st = sandbox_detail::seh_fx_cb52(fx_, lsp.hand_over(), in, mip, out, code);
+        }
+        if (st == sandbox_detail::kProbeFaulted) return trip("LayerEffect::Cb52 (ProxyFx halo)", code);
+        return Status::Ok;
+    }
+
+    // I-TEARDOWN: the ProxyFx scratch dies on the UI thread (Idle / SettleBlitDone / DisableOrStockMode).
+    void release_fx_scratch(const UiThreadToken& ui) noexcept {
+        if (!fx_scratch_.ptr && !fx_scratch_.ctrl) return;
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return;
+        if (tripped() || !probe_.sp_dtor) { fx_scratch_ = CspSpRaw{}; fx_w_ = fx_h_ = 0; fx_scratch_live_ = 0u; return; }
+        if (tiles_.ok()) (void)release_scratch_all_tiles(ui, fx_scratch_.ptr);
+        uint32_t code = 0u;
+        if (!tripped() && sandbox_detail::seh_release_sp(probe_, fx_scratch_, code) == sandbox_detail::kProbeFaulted) {
+            trip("SharedPtr::Dtor (ProxyFx scratch)", code);
+        }
+        fx_scratch_ = CspSpRaw{};
+        fx_w_ = fx_h_ = 0;
+        fx_scratch_live_ = 0u;
+    }
+
 private:
+    // PR 3B: one scratch offscreen (canvas size at the composite LOD); re-created when the size changes.
+    Status ensure_fx_scratch(const UiThreadToken& ui, int32_t w, int32_t h) noexcept {
+        if (fx_scratch_.ptr && fx_w_ == w && fx_h_ == h) return Status::Ok;
+        release_fx_scratch(ui);
+        if (tripped()) return Status::Faulted;
+        uint32_t code = 0u;
+        const int st = sandbox_detail::seh_create_offscreen(probe_, fx_scratch_, w, h, code);
+        if (st == sandbox_detail::kProbeFaulted) { fx_scratch_ = CspSpRaw{}; return trip("PWOffscreen::Create/InitRgba (ProxyFx scratch)", code); }
+        if (st != sandbox_detail::kProbeOk) {
+            uint32_t rc = 0u;
+            if (fx_scratch_.ptr || fx_scratch_.ctrl) (void)sandbox_detail::seh_release_sp(probe_, fx_scratch_, rc);
+            fx_scratch_ = CspSpRaw{};
+            return refuse();
+        }
+        fx_w_ = w;
+        fx_h_ = h;
+        return Status::Ok;
+    }
+
     template <typename Fn>
     static bool pre_call_ok(const UiThreadToken& ui, Fn fn, const int32_t rect4[4], int32_t lod) noexcept {
         if (fn == nullptr || tripped()) return false;
@@ -660,6 +1021,11 @@ private:
     TileReleaseFns   tiles_{};          // PR 3A
     uint64_t         tile_releases_ = 0u;
     uint64_t         proof_probes_ = 0u;
+    FxRenderFns      fx_{};             // PR 3B
+    CspSpRaw         fx_scratch_{};     // PR 3B per-session transient scratch (UI thread only)
+    int32_t          fx_w_ = 0, fx_h_ = 0;
+    uint64_t         fx_renders_ = 0u;
+    uint32_t         fx_scratch_live_ = 0u;
 };
 
 // ============================================================================
@@ -1021,6 +1387,155 @@ MaterializeResult run_lazy_materialize(
     const uint64_t el = now_us() - t0;
     res.elapsed_us = static_cast<uint32_t>(std::min<uint64_t>(el, 0xFFFFFFFFULL));
     return res;
+}
+
+// ============================================================================
+// PR 3B: ProxyFx materialization (PagePool-first, transient scratch, zero persistent CPU tile cache)
+// ============================================================================
+
+struct ProxyFxReq {
+    SurfaceId    sid{};
+    Lod          lod{ 0u };
+    TileXY       tile{ 0, 0 };
+    TileIdentity id{};
+};
+
+struct ProxyFxStats {
+    uint32_t candidates   = 0u; // occupied ProxyFx tiles inside the window
+    uint32_t hits         = 0u; // PagePool hits (zero CSP calls)
+    uint32_t empty        = 0u; // no source pixels within tile (+) halo (transparent, zero CSP calls)
+    uint32_t reqs         = 0u; // PagePool misses -> CompositeLayerFx
+    uint32_t rendered     = 0u;
+    uint32_t committed    = 0u; // uploaded into PagePool
+    uint32_t deferred     = 0u; // budget / refusal: still missing (frame must not display holes)
+    uint32_t rerenders    = 0u; // a (surface, lod, tile) rendered again with a new identity (edit / halo neighbour)
+    uint32_t scratch_live = 0u; // scratch tiles still backed after ReleaseTile (expected 0)
+    uint32_t elapsed_us   = 0u;
+    bool     faulted      = false; // I-SEH-LATCH tripped
+    bool     refused      = false; // wrong thread / census / missing mip level / unbound
+};
+
+// Bounded transient staging (<= kProxyStagingTiles x 256 KB) between the scratch read-back and the PagePool upload;
+// fully drained after every batch (nothing persists across frames except the re-render bookkeeping keys).
+class ProxyFxStaging {
+public:
+    uint32_t* slot(uint32_t i) {
+        if (i >= kProxyStagingTiles) return nullptr;
+        const size_t need = static_cast<size_t>(i + 1u) * 65536u;
+        if (px_.size() < need) px_.resize(need);
+        return px_.data() + static_cast<size_t>(i) * 65536u;
+    }
+    size_t   bytes() const noexcept { return px_.size() * sizeof(uint32_t); }
+    // True when `key` was rendered before with a different identity (a real invalidation, not first use).
+    bool note_render(uint64_t key, uint64_t id_hash) {
+        if (rendered_.size() > 65536u) rendered_.clear();
+        auto [it, inserted] = rendered_.try_emplace(key, id_hash);
+        if (inserted) return false;
+        const bool re = it->second != id_hash;
+        it->second = id_hash;
+        return re;
+    }
+    void release() noexcept {
+        px_.clear();
+        px_.shrink_to_fit();
+        rendered_.clear();
+    }
+private:
+    std::vector<uint32_t>                  px_;
+    std::unordered_map<uint64_t, uint64_t> rendered_;
+};
+
+inline uint64_t proxy_fx_tile_key(uint64_t stable_key, Lod lod, TileXY tile) noexcept {
+    return stable_key ^ (static_cast<uint64_t>(lod.k) << 56) ^
+           (static_cast<uint64_t>(static_cast<uint16_t>(tile.y)) << 24) ^ static_cast<uint64_t>(static_cast<uint16_t>(tile.x));
+}
+
+// PagePool-first scan of every ProxyFx surface inside the visible window: `id_of(sd, lod, tile, TileIdentity&) -> bool`
+// computes TileIdentity(ProxyFx) lock-free (false = no source pixels within the halo: transparent, never rendered);
+// `resident(sd, lod, tile, id) -> bool` is the PagePool probe. Only misses become requests. Census scenes never
+// materialize (I-CENSUS-PURE).
+template <typename IdFn, typename ResidentFn>
+inline void collect_proxy_fx_reqs(const FrameScene& scene, const SurfaceTable& surfaces, const ViewWindow& win,
+                                  IdFn&& id_of, ResidentFn&& resident, std::vector<ProxyFxReq>& out, ProxyFxStats& st) {
+    out.clear();
+    if (scene.census || win.empty()) return;
+    for (const ProxyFxLayerRef& ref : scene.proxy_fx) {
+        const SurfaceDesc* sd = surfaces.get(ref.fx);
+        if (!sd || !sd->is_proxy_fx()) continue;
+        for (int32_t ty = win.t0.y; ty < win.t1.y; ++ty) {
+            for (int32_t tx = win.t0.x; tx < win.t1.x; ++tx) {
+                if (!sd->tile_occupied_at_lod(win.lod.k, tx, ty)) continue;
+                ++st.candidates;
+                const TileXY t{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+                TileIdentity id{};
+                if (!id_of(*sd, win.lod, t, id)) { ++st.empty; continue; }
+                if (resident(*sd, win.lod, t, id)) { ++st.hits; continue; }
+                out.push_back(ProxyFxReq{ ref.fx, win.lod, t, id });
+            }
+        }
+    }
+    st.reqs = static_cast<uint32_t>(out.size());
+}
+
+// UI thread only (I-UI-ORDER / I-UI-TOKEN): renders every request through CspSandbox::render_fx_tile in batches of
+// <= kProxyStagingTiles, uploads each batch straight into PagePool via `commit(sd, lod, tile, meta, px) -> bool` and
+// drains the staging. At least one tile always runs; later ones past `budget_us` are deferred (the caller must not
+// display a frame with deferred ProxyFx tiles: no last pixels exist for them).
+template <typename CommitFn, typename NowUsFn>
+inline void run_proxy_fx_materialize(const UiThreadToken& ui, const FrameScene& scene, const SurfaceTable& surfaces,
+                                     std::span<const ProxyFxReq> reqs, CspSandbox& sandbox, void* renderer,
+                                     ProxyFxStaging& staging, uint32_t budget_us, CommitFn&& commit, NowUsFn&& now_us,
+                                     ProxyFxStats& st) noexcept {
+    if (reqs.empty()) return;
+    if (scene.census || CspSandbox::tripped() || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId()) ||
+        !sandbox.can_fx() || renderer == nullptr) {
+        st.refused  = true;
+        st.deferred += static_cast<uint32_t>(reqs.size());
+        return;
+    }
+    const uint64_t t0 = now_us();
+    const uint32_t live0 = sandbox.fx_scratch_tiles_live();
+    struct Pending { const SurfaceDesc* sd; Lod lod; TileXY tile; TileReadMeta meta; uint32_t slot; };
+    Pending pend[kProxyStagingTiles];
+    size_t i = 0u;
+    bool stop = false;
+    while (i < reqs.size() && !stop) {
+        uint32_t n = 0u;
+        for (; i < reqs.size() && n < kProxyStagingTiles; ++i) {
+            const ProxyFxReq& r = reqs[i];
+            if ((st.rendered > 0u || n > 0u) && (now_us() - t0) >= budget_us) { stop = true; break; }
+            const SurfaceDesc* sd = surfaces.get(r.sid);
+            const ProxyFxLayerRef* ref = nullptr;
+            for (const ProxyFxLayerRef& x : scene.proxy_fx) { if (x.fx == r.sid) { ref = &x; break; } }
+            if (!sd || !ref || r.lod.k >= sd->fx_src_levels) { st.refused = true; ++st.deferred; continue; }
+            uint32_t* px = nullptr;
+            try { px = staging.slot(n); } catch (...) { px = nullptr; }
+            if (!px) { st.refused = true; ++st.deferred; continue; }
+            const CspSandbox::Status s = sandbox.render_fx_tile(ui, renderer, *ref, scene.canvas_w, scene.canvas_h, r.lod, r.tile, px);
+            if (s == CspSandbox::Status::Faulted) { st.faulted = true; ++st.deferred; stop = true; ++i; break; }
+            if (s != CspSandbox::Status::Ok) { st.refused = true; ++st.deferred; continue; }
+            ++st.rendered;
+            Pending& p = pend[n];
+            p.sd = sd; p.lod = r.lod; p.tile = r.tile; p.slot = n;
+            p.meta = TileReadMeta{};
+            p.meta.id = r.id;
+            analyze_bgra_tile_facts(px, 256u, p.meta.all_empty, p.meta.uniform, p.meta.uniform_bgra, p.meta.all_opaque);
+            bool re = false;
+            try { re = staging.note_render(proxy_fx_tile_key(sd->stable_key, r.lod, r.tile), PagePool::hash_identity(r.id)); } catch (...) {}
+            if (re) ++st.rerenders;
+            ++n;
+        }
+        // Upload the batch straight into PagePool, then the staging slots are free again (drained).
+        for (uint32_t k = 0u; k < n; ++k) {
+            const Pending& p = pend[k];
+            uint32_t* px = staging.slot(p.slot);
+            if (commit(*p.sd, p.lod, p.tile, p.meta, static_cast<const uint32_t*>(px))) ++st.committed;
+            else ++st.deferred;
+        }
+    }
+    if (i < reqs.size()) st.deferred += static_cast<uint32_t>(reqs.size() - i);
+    st.scratch_live = sandbox.fx_scratch_tiles_live() - live0;
+    st.elapsed_us = static_cast<uint32_t>(std::min<uint64_t>(now_us() - t0, 0xFFFFFFFFULL));
 }
 
 } // namespace csp_turbo::gp
