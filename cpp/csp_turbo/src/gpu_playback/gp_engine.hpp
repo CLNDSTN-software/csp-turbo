@@ -232,8 +232,10 @@ public:
     // (no mid-session shrinking); a lower cap only stops future growth.
     void set_arena_headroom(uint64_t arena_headroom) noexcept {
         arena_headroom_ = arena_headroom;
-        // ~25% of headroom for the memo arena (32..512 MB = up to 2048 slots) and ~6% for masks
-        const uint64_t memo_cap = std::clamp<uint64_t>(arena_headroom / 4ULL, 32ULL << 20, 512ULL << 20);
+        // Allocate ~33% of headroom to memo when headroom >= 256 MB (handles heavy keyframed resample
+        // bursts + prefix saves without strip bisection), else 25% (32..512 MB), and ~6% to masks.
+        const uint64_t memo_share = (arena_headroom >= (256ULL << 20)) ? (arena_headroom / 3ULL) : (arena_headroom / 4ULL);
+        const uint64_t memo_cap   = std::clamp<uint64_t>(memo_share, 32ULL << 20, 512ULL << 20);
         const uint64_t mask_cap = std::clamp<uint64_t>(arena_headroom / 16ULL, 8ULL << 20, 64ULL << 20);
         // Remaining headroom goes to the source color arenas (4 arenas: 4, 16, 32, rest slices)
         const uint64_t src_cap  = std::max<uint64_t>(32ULL << 20,
@@ -1282,9 +1284,12 @@ public:
     uint64_t              budget_refusals()  const noexcept { return budget_refusals_; }
     const FrameWindowCaps& frame_caps()      const noexcept { return caps_; }
     const FrameWindow&    frame_window()     const noexcept { return fw_; }
-    uint64_t              window_shifts()    const noexcept { return window_shifts_; }
-    uint64_t              window_reallocs()  const noexcept { return window_reallocs_; }
-    uint64_t              window_refusals()  const noexcept { return window_refusals_; }
+    uint64_t              window_shifts()         const noexcept { return window_shifts_; }
+    uint64_t              window_reallocs()       const noexcept { return window_reallocs_; }
+    uint64_t              window_refusals()       const noexcept { return window_refusals_; }
+    uint64_t              pool_exhausted_frames() const noexcept { return pool_exhausted_frames_; }
+    uint64_t              memo_exhausted_frames() const noexcept { return memo_exhausted_frames_; }
+    uint32_t              hint_y_strips()         const noexcept { return hint_y_strips_; }
     ID3D11Texture2D*      debug_frame_tex()  const noexcept { return frame_tex_.get(); }
 
     bool     is_ready()   const noexcept { return ready_; }
@@ -1621,6 +1626,8 @@ public:
             }
 
             pool_.rollback_pending_memos();
+            if (pool_exhausted)       ++pool_exhausted_frames_;
+            if (plan_.memo_exhausted) ++memo_exhausted_frames_;
             const bool need_stream_sub = pool_exhausted;
             const int32_t rows = sw.t1.y - sw.t0.y;
             if (rows > 1) {
@@ -1702,6 +1709,8 @@ public:
             execute_current_plan(pre.sub_win, use_prepped_resamples, strip0_ok);
         } else {
             pool_.rollback_pending_memos();
+            if (strip0_pool_exhausted) ++pool_exhausted_frames_;
+            if (plan_.memo_exhausted)  ++memo_exhausted_frames_;
             const bool need_stream_sub = strip0_pool_exhausted;
             const int32_t rows = pre.sub_win.t1.y - pre.sub_win.t0.y;
             const int32_t cols = pre.sub_win.t1.x - pre.sub_win.t0.x;
@@ -1933,6 +1942,8 @@ public:
 
             // Memo or color pool exhausted -> bisect along Y (or X for single row)
             pool_.rollback_pending_memos();
+            if (pool_exhausted)       ++pool_exhausted_frames_;
+            if (plan_.memo_exhausted) ++memo_exhausted_frames_;
             const bool need_stream_sub = pool_exhausted;
             const int32_t rows = sw.t1.y - sw.t0.y;
             if (rows > 1) {
@@ -2745,9 +2756,11 @@ private:
     int32_t                    frame_h_   = 0;
     FrameWindow                fw_{};
     ViewWindow                 mips_valid_win_{};
-    uint64_t                   window_shifts_   = 0ULL;
-    uint64_t                   window_reallocs_ = 0ULL;
-    uint64_t                   window_refusals_ = 0ULL;
+    uint64_t                   window_shifts_         = 0ULL;
+    uint64_t                   window_reallocs_       = 0ULL;
+    uint64_t                   window_refusals_       = 0ULL;
+    uint64_t                   pool_exhausted_frames_ = 0ULL;
+    uint64_t                   memo_exhausted_frames_ = 0ULL;
 
     PagePool       pool_;
     MemoHistory    history_;

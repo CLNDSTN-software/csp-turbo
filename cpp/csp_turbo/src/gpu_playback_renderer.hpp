@@ -522,10 +522,13 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
     if (in.is_special_lazy) {
         // 3D / Vector / Text: EnsureRendered bakes 0x1423C9910 directly into [+0xB8] whenever 0x083F == 1
         // (or on an inactive cel under an Animation Folder, whose 0x0834 0x1423C9910 reads directly).
-        const bool anim_baked = in.prop_83f || (in.inactive_cel && anc.in_anim_folder && anc.anc_kf_active);
-        res.facts_has_keyframes = kf_active || anc.anc_kf_active || !anc.parent_xf.is_identity();
+        const bool anim_baked  = in.prop_83f || (in.inactive_cel && anc.in_anim_folder && anc.anc_kf_active);
+        const bool anim_active = kf_active || anc.anc_kf_active;
+        res.facts_has_keyframes = anim_active || !anc.parent_xf.is_identity();
         res.clear_lazy_node_xf  = in.kf_from_0834 || anim_baked;
-        res.lazy_always_ensure  = res.facts_has_keyframes;
+        // Static 3D/vector/text layers under a non-keyframed static parent transform do NOT change
+        // per frame; only animated layers (own or ancestor keyframes) need per-frame EnsureRendered.
+        res.lazy_always_ensure  = anim_active;
         res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
         return res;
     }
@@ -686,6 +689,9 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_window_shifts{0};        // FrameWindow origin moved on the same allocation
     std::atomic<uint64_t> gp_window_reallocs{0};      // allocation grew (zoom-in to a finer LOD)
     std::atomic<uint64_t> gp_window_refusals{0};      // visible area + apron above the reserved capacity
+    std::atomic<uint64_t> gp_pool_exhausted_frames{0};
+    std::atomic<uint64_t> gp_memo_exhausted_frames{0};
+    std::atomic<uint32_t> gp_hint_y_strips{1};
     std::atomic<uint64_t> gp_blank_white_frames{0};
     std::atomic<uint64_t> gp_hidpi_frames{0};
     std::atomic<uint64_t> gp_large_canvas_frames{0};
@@ -4758,7 +4764,13 @@ public:
             return PaintVerdict::FallbackStock;
         }
 
-        if (!ensure_engine_ready(presenter) || (just_armed && !rearm_vram_budget(presenter))) {
+        const bool need_cap_grow = engine_.is_ready() && [&]() noexcept {
+            const auto cur = engine_.frame_caps();
+            const auto req = current_frame_caps(snap.canvas_w, snap.canvas_h);
+            return req.cap_w > cur.cap_w || req.cap_h > cur.cap_h;
+        }();
+        if (!ensure_engine_ready(presenter, snap.canvas_w, snap.canvas_h) ||
+            ((just_armed || need_cap_grow) && !rearm_vram_budget(presenter, snap.canvas_w, snap.canvas_h))) {
             fallback_to_stock(doc_id, presenter);
             return PaintVerdict::FallbackStock;
         }
@@ -5506,7 +5518,7 @@ private:
         }
     }
 
-    bool ensure_engine_ready(D3D11FlipPresenter& presenter) noexcept {
+    bool ensure_engine_ready(D3D11FlipPresenter& presenter, int32_t canvas_w = 0, int32_t canvas_h = 0) noexcept {
         if (!presenter.ensure_device()) {
             stats.init_fail_step.store(1u, std::memory_order_relaxed);
             return false;
@@ -5521,7 +5533,7 @@ private:
         }
         const uint64_t pres_bytes = presenter.vram_bytes_estimate();
         gp::EngineVramConfig vcfg{};
-        vcfg.caps     = current_frame_caps();
+        vcfg.caps     = current_frame_caps(canvas_w, canvas_h);
         vcfg.lut_mb   = lut_vram_mb_cfg_;
         vcfg.external = pres_bytes;
         if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, current_vram_budget(presenter), vcfg)) {
@@ -5553,11 +5565,12 @@ private:
         );
     }
 
-    // FrameWindow reservation from the largest monitor (device pixels).
-    static gp::FrameWindowCaps current_frame_caps() noexcept {
+    // FrameWindow reservation from the largest monitor (device pixels), capped to the active document's
+    // snapped LOD-0 canvas bounds so smaller canvases unlock full PagePool headroom inside tight budgets.
+    static gp::FrameWindowCaps current_frame_caps(int32_t canvas_w = 0, int32_t canvas_h = 0) noexcept {
         int32_t mw = 0, mh = 0;
         largest_monitor_px(mw, mh);
-        return gp::frame_window_caps_for_view(mw, mh);
+        return gp::frame_window_caps_for_doc(mw, mh, canvas_w, canvas_h);
     }
 
     static void largest_monitor_px(int32_t& out_w, int32_t& out_h) noexcept {
@@ -5586,16 +5599,16 @@ private:
     }
 
     // Session arm (Idle -> Armed, I-VRAM-ORDER): re-sample non-E82 private usage + presenter bytes and
-    // re-plan the fixed reservations; a monitor change re-reserves the FrameWindow (we are Idle here).
-    bool rearm_vram_budget(D3D11FlipPresenter& presenter) noexcept {
+    // re-plan the fixed reservations; a monitor or canvas-cap change re-reserves the FrameWindow cleanly.
+    bool rearm_vram_budget(D3D11FlipPresenter& presenter, int32_t canvas_w = 0, int32_t canvas_h = 0) noexcept {
         if (!engine_.is_ready()) return false;
-        const gp::FrameWindowCaps caps = current_frame_caps();
+        const gp::FrameWindowCaps caps = current_frame_caps(canvas_w, canvas_h);
         const gp::FrameWindowCaps cur  = engine_.frame_caps();
         if (caps.cap_w != cur.cap_w || caps.cap_h != cur.cap_h) {
             wait_and_cancel_preplan();
             invalidate_same_frame_reuse();
             engine_.release_all();
-            if (!ensure_engine_ready(presenter)) return false;
+            if (!ensure_engine_ready(presenter, canvas_w, canvas_h)) return false;
         }
         const uint64_t pres_bytes = presenter.vram_bytes_estimate();
         stats.gp_vram_presenter_bytes.store(pres_bytes, std::memory_order_relaxed);
@@ -5620,6 +5633,9 @@ private:
         stats.gp_window_shifts.store(engine_.window_shifts(), std::memory_order_relaxed);
         stats.gp_window_reallocs.store(engine_.window_reallocs(), std::memory_order_relaxed);
         stats.gp_window_refusals.store(engine_.window_refusals(), std::memory_order_relaxed);
+        stats.gp_pool_exhausted_frames.store(engine_.pool_exhausted_frames(), std::memory_order_relaxed);
+        stats.gp_memo_exhausted_frames.store(engine_.memo_exhausted_frames(), std::memory_order_relaxed);
+        stats.gp_hint_y_strips.store(engine_.hint_y_strips(), std::memory_order_relaxed);
     }
 
     // Visible tile window at composite LOD `lod_k` through the unified ViewMap (+ edge apron, P2-4).
@@ -6068,7 +6084,9 @@ private:
                 need_full_frame_inval = true;
                 continue;
             }
-            bumps += CspTileDataSource::bump_touched_epochs(*sd, t, epoch_tbl_);
+            const uint64_t layer_bumps = CspTileDataSource::bump_touched_epochs(*sd, t, epoch_tbl_);
+            bumps += layer_bumps;
+            if (layer_bumps == 0u) continue;
             if ((sd->lazy_flags & gp::kLazyFullCanvas) != 0u || sd->is_mask) {
                 need_full_frame_inval = true;
             } else {
@@ -6101,7 +6119,9 @@ private:
         if (need_full_frame_inval) {
             engine_.invalidate_frame_cache();  // affected frame_keys_
         }
-        invalidate_same_frame_reuse();
+        if (bumps > 0u || need_full_frame_inval) {
+            invalidate_same_frame_reuse();
+        }
         return true;
     }
 

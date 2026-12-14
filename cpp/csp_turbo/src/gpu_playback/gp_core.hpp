@@ -919,6 +919,24 @@ constexpr int32_t frame_window_cap_for_dim(int32_t v) noexcept {
 constexpr FrameWindowCaps frame_window_caps_for_view(int32_t max_view_w, int32_t max_view_h) noexcept {
     return FrameWindowCaps{ frame_window_cap_for_dim(max_view_w), frame_window_cap_for_dim(max_view_h) };
 }
+// Cap the monitor-derived FrameWindow reservation to the document's snapped LOD-0 canvas bounds
+// so a 2048x1536 canvas on a 4K monitor reserves ~21.3 MB instead of 256.0 MB (unlocking +235 MB
+// of PagePool headroom inside the same VRAM budget without adding WDDM PrivateUsage).
+constexpr FrameWindowCaps frame_window_caps_for_doc(
+    int32_t max_view_w, int32_t max_view_h,
+    int32_t canvas_w,   int32_t canvas_h
+) noexcept {
+    FrameWindowCaps c = frame_window_caps_for_view(max_view_w, max_view_h);
+    if (canvas_w > 0) {
+        const int32_t cw = std::clamp<int32_t>(snap_up_i32(canvas_w, kWindowSnapPx), kWindowSnapPx, kMaxWindowDim);
+        if (cw < c.cap_w) c.cap_w = cw;
+    }
+    if (canvas_h > 0) {
+        const int32_t ch = std::clamp<int32_t>(snap_up_i32(canvas_h, kWindowSnapPx), kWindowSnapPx, kMaxWindowDim);
+        if (ch < c.cap_h) c.cap_h = ch;
+    }
+    return c;
+}
 
 // RGBA8 + full mip chain (I-VRAM-ORDER frame reservation).
 constexpr uint64_t frame_window_bytes(const FrameWindowCaps& c) noexcept {
@@ -1481,8 +1499,11 @@ struct LayerPrecomp {
     int32_t        sty_tot   = 0;
     double         inv_src_s = 1.0;
     LayerAffine2x3 inv0{};
-    bool           is_homog  = false;      // PR 4: projective keyframe (inv0 unused, hinv0 holds the inverse)
-    bool           nearest   = false;      // PR 4: kNodeResampleNearest
+    bool           is_homog          = false;      // PR 4: projective keyframe (inv0 unused, hinv0 holds the inverse)
+    bool           nearest           = false;      // PR 4: kNodeResampleNearest
+    bool           has_path_b_origin = false;      // Pure integer affine translation routed directly via Path B
+    int32_t        path_b_ox_lod     = 0;
+    int32_t        path_b_oy_lod     = 0;
     LayerHomography3x3 hinv0{};           // PR 4: exact inverse of the forward homography (w-sign preserved)
     int32_t        dst_tx0   =  1;
     int32_t        dst_ty0   =  1;
@@ -1493,6 +1514,38 @@ struct LayerPrecomp {
         return valid && t.x >= dst_tx0 && t.x <= dst_tx1 && t.y >= dst_ty0 && t.y <= dst_ty1;
     }
 };
+
+// Pure helper: detects a pure 2D translation affine whose effective origin (ls.ox + tx, ls.oy + ty)
+// lands on an exact integer pixel at composite LOD `out_lod`. Routing these via Path B produces
+// bit-identical output to ResampleCS with zero resample jobs and zero memo slots.
+inline bool try_affine_exact_int_translate(
+    const LayerAffine2x3& fwd0,
+    int32_t               ls_ox,
+    int32_t               ls_oy,
+    uint8_t               out_lod,
+    int32_t&              out_ox_lod,
+    int32_t&              out_oy_lod
+) noexcept {
+    if (std::abs(fwd0.a - 1.0) > 1e-6 || std::abs(fwd0.d - 1.0) > 1e-6 ||
+        std::abs(fwd0.b)       > 1e-6 || std::abs(fwd0.c)       > 1e-6) {
+        return false;
+    }
+    const double inv_s = 1.0 / static_cast<double>(1 << out_lod);
+    const double eff_x = (static_cast<double>(ls_ox) + fwd0.tx) * inv_s;
+    const double eff_y = (static_cast<double>(ls_oy) + fwd0.ty) * inv_s;
+    if (!std::isfinite(eff_x) || !std::isfinite(eff_y) ||
+        std::abs(eff_x) > 1.0e7 || std::abs(eff_y) > 1.0e7) {
+        return false;
+    }
+    const double rx = std::round(eff_x);
+    const double ry = std::round(eff_y);
+    if (std::abs(eff_x - rx) > 1e-4 || std::abs(eff_y - ry) > 1e-4) {
+        return false;
+    }
+    out_ox_lod = static_cast<int32_t>(rx);
+    out_oy_lod = static_cast<int32_t>(ry);
+    return true;
+}
 
 inline void build_layer_precomp(
     const FrameScene&            scene,
@@ -1625,6 +1678,23 @@ inline void build_layer_precomp(
             }
         } else if ((ls.flags & kNodeHasAffine) != 0u && ls.affine_idx < scene.affines.size()) {
             const LayerAffine2x3& fwd0 = scene.affines[ls.affine_idx];
+            int32_t int_ox_lod = 0, int_oy_lod = 0;
+            if (sd->def_fill == 0u && (lod == 0u || sd->levels[lod].valid) &&
+                try_affine_exact_int_translate(fwd0, ls.ox, ls.oy, lod, int_ox_lod, int_oy_lod)) {
+                lp.has_path_b_origin = true;
+                lp.path_b_ox_lod     = int_ox_lod;
+                lp.path_b_oy_lod     = int_oy_lod;
+                const int32_t px0 = floor_div_pow2(bx0, lod) + int_ox_lod - 1;
+                const int32_t py0 = floor_div_pow2(by0, lod) + int_oy_lod - 1;
+                const int32_t px1 = ((bx1 + (1 << lod) - 1) >> lod) + int_ox_lod + 1;
+                const int32_t py1 = ((by1 + (1 << lod) - 1) >> lod) + int_oy_lod + 1;
+                lp.dst_tx0 = std::max<int32_t>(win.t0.x, floor_div_pow2(px0, 8));
+                lp.dst_ty0 = std::max<int32_t>(win.t0.y, floor_div_pow2(py0, 8));
+                lp.dst_tx1 = std::min<int32_t>(win.t1.x - 1, floor_div_pow2(px1, 8));
+                lp.dst_ty1 = std::min<int32_t>(win.t1.y - 1, floor_div_pow2(py1, 8));
+                lp.valid   = (lp.dst_tx0 <= lp.dst_tx1 && lp.dst_ty0 <= lp.dst_ty1);
+                continue;
+            }
             const double det = fwd0.a * fwd0.d - fwd0.b * fwd0.c;
             if (!std::isfinite(det) || std::abs(det) < 1e-8) continue;
             const double inv_det = 1.0 / det;
@@ -1937,9 +2007,9 @@ struct ScopeEmitter {
             return true;
         }
 
-        // Path B: Direct Integer Translation (99% of layers — zero resample pass!)
-        const int32_t ox_lod = floor_div_pow2(ls.ox, lod);
-        const int32_t oy_lod = floor_div_pow2(ls.oy, lod);
+        // Path B: Direct Integer Translation (99% of layers + exact integer affine translations — zero resample pass!)
+        const int32_t ox_lod = lp.has_path_b_origin ? lp.path_b_ox_lod : floor_div_pow2(ls.ox, lod);
+        const int32_t oy_lod = lp.has_path_b_origin ? lp.path_b_oy_lod : floor_div_pow2(ls.oy, lod);
         const int32_t lx0 = tile_px0_lod - ox_lod;
         const int32_t ly0 = tile_py0_lod - oy_lod;
         const int32_t stx = floor_div_pow2(lx0, 8);
