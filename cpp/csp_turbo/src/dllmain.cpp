@@ -3213,13 +3213,14 @@ static void enforce_mem_pressure(bool force = false) noexcept {
     // 0. Release idle GPU bicubic host prefetch ring RAM under memory pressure before CSP swaps slabs!
     if (b.under_pressure || b.priv_usage_bytes > b.mem_limit_bytes) {
         g_gpu_bicubic.release_ring_host_ram();
+        const size_t target_3d = compute_render3d_cache_target_bytes(b);
+        g_render3d_cache.set_effective_budget_bytes(target_3d);
         const uint64_t cur_3d = g_render3d_cache.bytes_used();
-        if (cur_3d > 0ULL) {
-            const size_t target_3d = compute_render3d_cache_target_bytes(b);
-            if (cur_3d > target_3d + (16ULL * 1024ULL * 1024ULL)) {
-                g_render3d_cache.trim_to_bytes(target_3d);
-            }
+        if (cur_3d > target_3d + (16ULL * 1024ULL * 1024ULL)) {
+            g_render3d_cache.trim_to_bytes(target_3d);
         }
+    } else {
+        g_render3d_cache.set_effective_budget_bytes(g_render3d_cache.budget_bytes());
     }
 
     // 1. Dynamically steer VirtualTileSlabPool (E27) — 100% Gen-0 ABI-safe!
@@ -8693,7 +8694,13 @@ static void empty_eye_post_recheck() noexcept {
 
 // UI thread, from our per-generation message window: re-evaluate the palette and repaint it when
 // an empty <-> non-empty verdict flipped, a clipped thumbnail paint consumed a flip, or work deferred.
+static std::atomic<bool> g_empty_eye_deferred_scrub{ false };
+
 static void empty_eye_run_recheck() noexcept {
+    if (timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
+        g_empty_eye_deferred_scrub.store(true, std::memory_order_release);
+        return;
+    }
     const bool force_inv = g_empty_eye_force_repaint.exchange(false, std::memory_order_acq_rel);
     void* view = g_empty_eye_last_view.load(std::memory_order_acquire);
     if (!view || !empty_eye_live_on() || g_empty_eye_draw_depth > 0) return;
@@ -8717,6 +8724,10 @@ static void empty_eye_run_recheck() noexcept {
 static void empty_eye_on_content_changed() noexcept {
     g_empty_eye_content_seq.fetch_add(1u, std::memory_order_release);
     if (!g_empty_eye_last_view.load(std::memory_order_acquire) || !empty_eye_live_on()) return;
+    if (timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
+        g_empty_eye_deferred_scrub.store(true, std::memory_order_release);
+        return;
+    }
     empty_eye_post_recheck();
 }
 
@@ -8725,6 +8736,10 @@ static void empty_eye_on_tile_write(const void* te, bool brush_down_now) noexcep
     g_empty_eye.on_tile_unlock_write(te);
     g_empty_eye_content_seq.fetch_add(1u, std::memory_order_release);
     if (!g_empty_eye_last_view.load(std::memory_order_acquire) || !empty_eye_live_on()) return;
+    if (timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
+        g_empty_eye_deferred_scrub.store(true, std::memory_order_release);
+        return;
+    }
     if (!brush_down_now) {
         empty_eye_post_recheck();
         return;
@@ -13121,6 +13136,9 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     (msg->message == WM_LBUTTONUP || msg->message == WM_NCLBUTTONUP || msg->message == 0x0247u)) {
                     g_gpu_scrub_burst.arm_immediate(GetTickCount64(), 220ULL);
                 }
+                if (g_empty_eye_deferred_scrub.exchange(false, std::memory_order_acq_rel) && empty_eye_live_on()) {
+                    empty_eye_post_recheck();
+                }
             }
         }
         // Feature 12 (v3.7.0, Experimental): swallow stray Alt-release SC_KEYMENU after Alt+Click on timeline folder
@@ -13289,18 +13307,33 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     }
                 }
             }
-            // 3) Run the snapped scrub move, then immediately flush pending WM_PAINTs (bypassing
-            //    Win32 WM_PAINT starvation!) so the canvas + playhead present immediately on this frame!
+            // 3) Run the snapped scrub move FIRST, then immediately flush pending WM_PAINTs
+            //    through detour_pretranslate_msg (bypassing Win32 WM_PAINT starvation without
+            //    1-frame stale lag or bypassing tl_rf.active / paint-entry telemetry!).
             const int32_t scrub_res = g_orig_pretranslate_msg(msg);
             static thread_local bool t_in_scrub_paint_pump = false;
             if (!t_in_scrub_paint_pump) {
-                MSG pm{};
                 t_in_scrub_paint_pump = true;
+                bool dispatched_move = false;
+                if (scrub_res == 0) {
+                    DispatchMessageW(msg);
+                    dispatched_move = true;
+                }
+                const HWND main_ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
+                MSG pm{};
                 for (int k = 0; k < 4; ++k) {
                     if (!WmTimerStarvationGuard::peek_msg_remove_preserve_quit(&pm, nullptr, WM_PAINT, WM_PAINT)) break;
-                    DispatchMessageW(&pm);
+                    if (detour_pretranslate_msg(&pm) == 0) {
+                        DispatchMessageW(&pm);
+                    }
+                    if (pm.hwnd == main_ch) {
+                        tl_rf.active = false;
+                        g_wmpaint_sampler.set_in_wmpaint(false);
+                        g_fast_canvas_pool.set_in_frame(false);
+                    }
                 }
                 t_in_scrub_paint_pump = false;
+                if (dispatched_move) return 1;
             }
             return scrub_res;
         } else if (msg->message >= WM_KEYFIRST && msg->message <= WM_KEYLAST) {

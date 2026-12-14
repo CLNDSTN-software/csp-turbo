@@ -32775,6 +32775,103 @@ static int run_gpu_viewport_areabox_quality_tests() {
     return fails;
 }
 
+static int run_scrub_playback_3d_vram_lag_tests() {
+    std::printf("=== Scrub/Playback 3D Cache LZ4, E82 VRAM Floor & Tile-Aligned MatBatch Tests ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] Scrub3DVram: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // T1: E82 auto VRAM floor accounts for already-allocated external presenter + E83 VRAM
+    // so rearm_vram_budget() never starves PagePool arena_headroom down to ~224 MB under pressure.
+    {
+        const uint64_t ext_234 = 234ULL << 20;
+        const uint64_t b_tight = compute_e82_auto_vram_budget(
+            0, 12ULL << 30, 9600ULL << 20, 9500ULL << 20, ext_234);
+        chk(b_tight == ((512ULL + 234ULL) << 20),
+            "T1a: tight auto budget includes external presenter+E83 VRAM in 512 MB floor");
+
+        const gp::VramPlan plan = gp::plan_vram_reservations(
+            b_tight, ext_234, 22ULL << 20, 32ULL << 20);
+        chk(plan.ok() && plan.arena_headroom == (458ULL << 20),
+            "T1b: PagePool arena_headroom preserves 458 MB (>=256 MB) instead of collapsing to 224 MB");
+
+        // Cap still obeys dedicated_vram_bytes / 2 on small-VRAM GPUs
+        const uint64_t b_small_gpu = compute_e82_auto_vram_budget(
+            0, 2ULL << 30, 9600ULL << 20, 9500ULL << 20, 800ULL << 20);
+        chk(b_small_gpu == (1024ULL << 20),
+            "T1c: small-VRAM GPU still caps auto budget at base (dedicated/2 floor 1024 MB)");
+    }
+
+    // T2: E51v4 Render3DLayerTileCache enables LZ4 immediately under memory pressure so the
+    // compact 32 MB pressure floor caches 50-100+ sparse 3D frames instead of ~5 uncompressed frames.
+    {
+        constexpr size_t k512 = 512ULL << 20;
+        constexpr size_t k256 = 256ULL << 20;
+        constexpr size_t k32  =  32ULL << 20;
+        constexpr size_t k16  =  16ULL << 20;
+        chk(!Render3DLayerTileCache::should_lz4_compress_3d_tile(true, 0u, k512, k512),
+            "T2a: normal mode keeps Zero-LZ4 hot tier below 50% of budget");
+        chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, k256, k512, k512),
+            "T2b: normal mode enables LZ4 at >= 50% of budget");
+        chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, 0u, k512, k32),
+            "T2c: pressure mode (32 MB < 512 MB) enables LZ4 immediately even at 0 bytes");
+        chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, k16, k512, k32),
+            "T2d: pressure mode enables LZ4 at 16 MB (below 50% of base 512 MB)");
+        chk(!Render3DLayerTileCache::should_lz4_compress_3d_tile(false, k16, k512, k32),
+            "T2e: explicit use_lz4=false is always respected");
+
+        Render3DLayerTileCache cache;
+        cache.set_budget_mb(512u);
+        chk(cache.budget_bytes() == k512 && cache.effective_budget_bytes() == k512,
+            "T2f: set_budget_mb initializes effective_budget_bytes to base budget");
+        cache.set_effective_budget_bytes(k32);
+        chk(cache.effective_budget_bytes() == k32,
+            "T2g: set_effective_budget_bytes tracks 32 MB pressure cap");
+        cache.set_effective_budget_bytes(8ULL << 20);
+        chk(cache.effective_budget_bytes() == k32,
+            "T2h: set_effective_budget_bytes clamps floor at 32 MB");
+        cache.set_effective_budget_bytes(1024ULL << 20);
+        chk(cache.effective_budget_bytes() == k512,
+            "T2i: set_effective_budget_bytes clamps ceiling at base budget");
+    }
+
+    // T3: Zoomed-in 3D materialization rects stay exact 256-px tile-aligned for E51v4 key hits.
+    {
+        gp::SurfaceDesc sd3d{};
+        sd3d.lazy_flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+        sd3d.lazy_ox    = 0;
+        sd3d.lazy_oy    = 0;
+        gp::MatBatch b{};
+        b.lod = gp::Lod{ 0u };
+        b.tx0 = 1; b.ty0 = 1; b.tx1 = 3; b.ty1 = 3;
+        int32_t rc[4]{};
+        chk(gp::mat_batch_canvas_rect(sd3d, b, 1024, 768, rc) &&
+            rc[0] == 256 && rc[1] == 256 && rc[2] == 768 && rc[3] == 768,
+            "T3a: zero-offset 3D MatBatch uses exact 256-px boundaries without +-2 px key drift");
+
+        sd3d.lazy_ox = 5;
+        chk(gp::mat_batch_canvas_rect(sd3d, b, 1024, 768, rc) &&
+            rc[0] == 259 && rc[1] == 254 && rc[2] == 775 && rc[3] == 768,
+            "T3b: non-zero-offset 3D MatBatch keeps +-2 px rounding safety pad");
+
+        gp::SurfaceDesc sd_vec{};
+        sd_vec.origin     = gp::SurfaceOrigin::CspLazy;
+        sd_vec.lazy_flags = 0u;
+        sd_vec.lazy_ox    = 0;
+        sd_vec.lazy_oy    = 0;
+        chk(gp::mat_batch_canvas_rect(sd_vec, b, 1024, 768, rc) &&
+            rc[0] == 254 && rc[1] == 254 && rc[2] == 770 && rc[3] == 768,
+            "T3c: non-3D lazy (vector/text) MatBatch keeps +-2 px rounding safety pad");
+    }
+
+    if (fails == 0) std::printf("  [PASS] Scrub/Playback 3D Cache LZ4, E82 VRAM Floor & Tile-Aligned MatBatch tests\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -32896,6 +32993,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_slow_gpu_render_fix_tests", run_slow_gpu_render_fix_tests());
     fails += report_suite_fails("run_v103_stability_core_tests", run_v103_stability_core_tests());
     fails += report_suite_fails("run_gpu_viewport_areabox_quality_tests", run_gpu_viewport_areabox_quality_tests());
+    fails += report_suite_fails("run_scrub_playback_3d_vram_lag_tests", run_scrub_playback_3d_vram_lag_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

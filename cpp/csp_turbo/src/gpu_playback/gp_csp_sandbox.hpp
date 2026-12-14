@@ -1322,10 +1322,14 @@ inline bool mat_batch_canvas_rect(const SurfaceDesc& sd, const MatBatch& b, int3
     const int32_t oy = floor_div_pow2(sd.lazy_oy, lod);
     const int32_t cw = std::max<int32_t>(1, (canvas_w + (1 << lod) - 1) >> lod);
     const int32_t ch = std::max<int32_t>(1, (canvas_h + (1 << lod) - 1) >> lod);
-    out_rect[0] = std::clamp<int32_t>(b.tx0 * kTileSize + ox - 2, 0, cw);
-    out_rect[1] = std::clamp<int32_t>(b.ty0 * kTileSize + oy - 2, 0, ch);
-    out_rect[2] = std::clamp<int32_t>(b.tx1 * kTileSize + ox + 2, 0, cw);
-    out_rect[3] = std::clamp<int32_t>(b.ty1 * kTileSize + oy + 2, 0, ch);
+    // For full-canvas zero-offset 3D (kLazyFullCanvas) layers there is zero layer-offset
+    // rounding error; keeping exact 256-px tile boundaries lets zoomed-in scrubs/pans hit
+    // E51v4's cached full-tile [dx0,dy0,dx1,dy1] keys instead of missing on +-2 px padding.
+    const int32_t pad = (((sd.lazy_flags & kLazyFullCanvas) != 0u) && sd.lazy_ox == 0 && sd.lazy_oy == 0) ? 0 : 2;
+    out_rect[0] = std::clamp<int32_t>(b.tx0 * kTileSize + ox - pad, 0, cw);
+    out_rect[1] = std::clamp<int32_t>(b.ty0 * kTileSize + oy - pad, 0, ch);
+    out_rect[2] = std::clamp<int32_t>(b.tx1 * kTileSize + ox + pad, 0, cw);
+    out_rect[3] = std::clamp<int32_t>(b.ty1 * kTileSize + oy + pad, 0, ch);
     return out_rect[2] > out_rect[0] && out_rect[3] > out_rect[1];
 }
 
