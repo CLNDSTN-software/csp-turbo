@@ -199,8 +199,16 @@ public:
         paint_epoch_ptr_   = paint_epoch_ptr;
         QueryPerformanceFrequency(&qpc_freq_);
         if (qpc_freq_.QuadPart <= 0) qpc_freq_.QuadPart = 10000000LL;
-        refresh_hz_ = detect_monitor_hz();
-        frame_period_ms_ = std::max<uint32_t>(4u, std::min<uint32_t>(16u, (1000u + refresh_hz_ / 2u) / std::max<uint32_t>(60u, refresh_hz_)));
+        refresh_monitor_hz(nullptr);
+    }
+
+    uint32_t refresh_monitor_hz(HWND hwnd) noexcept {
+        const uint32_t hz = detect_monitor_hz(hwnd);
+        refresh_hz_.store(hz, std::memory_order_relaxed);
+        const uint32_t period_ms = std::max<uint32_t>(
+            2u, std::min<uint32_t>(33u, (1000u + hz / 2u) / std::max<uint32_t>(30u, hz)));
+        frame_period_ms_.store(period_ms, std::memory_order_relaxed);
+        return hz;
     }
 
     // ------------------------------------------------------------------------
@@ -468,7 +476,7 @@ public:
 
         // Execute an immediate first sub-step (~1 frame) for 0ms visual latency!
         last_tick_qpc_ = now_qpc.QuadPart;
-        const double first_dt = static_cast<double>(frame_period_ms_) * 0.001;
+        const double first_dt = 1.0 / static_cast<double>(std::max<uint32_t>(30u, refresh_hz_.load(std::memory_order_relaxed)));
         const bool done = smooth_step_zoom(cur_scale_, target_scale_, speed_, first_dt);
         apply_zoom_now(orig_zoom, cur_scale_, has_anchor_ ? anchor_pt_ : nullptr);
 
@@ -573,7 +581,7 @@ public:
         LARGE_INTEGER now_qpc{};
         QueryPerformanceCounter(&now_qpc);
         last_tick_qpc_ = now_qpc.QuadPart;
-        const double first_dt = static_cast<double>(frame_period_ms_) * 0.001;
+        const double first_dt = 1.0 / static_cast<double>(std::max<uint32_t>(30u, refresh_hz_.load(std::memory_order_relaxed)));
         const bool done = smooth_step_rotation(cur_angle_, target_angle_, speed_, first_dt);
         apply_rotation_now(orig_rot, cur_angle_);
 
@@ -631,7 +639,7 @@ public:
 
         const double dt = (last_tick_qpc_ > 0 && now_qpc.QuadPart > last_tick_qpc_)
                               ? static_cast<double>(now_qpc.QuadPart - last_tick_qpc_) / static_cast<double>(qpc_freq_.QuadPart)
-                              : (static_cast<double>(frame_period_ms_) * 0.001);
+                              : (1.0 / static_cast<double>(std::max<uint32_t>(30u, refresh_hz_.load(std::memory_order_relaxed))));
         last_tick_qpc_ = now_qpc.QuadPart;
 
         if (zoom_active_ && orig_zoom) {
@@ -656,17 +664,32 @@ public:
         }
     }
 
-    uint32_t refresh_hz() const noexcept { return refresh_hz_; }
+    uint32_t refresh_hz() const noexcept { return refresh_hz_.load(std::memory_order_relaxed); }
 
-private:
-    static uint32_t detect_monitor_hz() noexcept {
+    static uint32_t detect_monitor_hz(HWND hwnd = nullptr) noexcept {
+        if (hwnd && IsWindow(hwnd)) {
+            HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (hm && GetMonitorInfoW(hm, &mi)) {
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                    dm.dmDisplayFrequency >= 30u && dm.dmDisplayFrequency <= 540u) {
+                    return dm.dmDisplayFrequency;
+                }
+            }
+        }
         DEVMODEW dm{};
         dm.dmSize = sizeof(dm);
-        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 60 && dm.dmDisplayFrequency <= 480) {
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmDisplayFrequency >= 30u && dm.dmDisplayFrequency <= 540u) {
             return dm.dmDisplayFrequency;
         }
         return 60u;
     }
+
+private:
 
     bool is_newly_seen_view(void* ptr, uint64_t now_ms) noexcept {
         for (size_t i = 0; i < kSeenSlots; ++i) {
@@ -772,7 +795,6 @@ private:
         // without globally changing the OS timer tick!
         constexpr DWORD kHighResFlag = 0x00000002u; // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
         HANDLE htimer = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
-        const int64_t period_ticks = (self->qpc_freq_.QuadPart * static_cast<int64_t>(self->frame_period_ms_)) / 1000LL;
         const int64_t max_paint_wait_ticks = (self->qpc_freq_.QuadPart * 16LL) / 1000LL;
 
         // Sub-millisecond wait interruptible by wake_event_ (never falls back to 15.6ms OS tick!)
@@ -798,6 +820,10 @@ private:
                 continue;
             }
 
+            const uint32_t cur_hz = std::max<uint32_t>(30u, std::min<uint32_t>(540u, self->refresh_hz_.load(std::memory_order_relaxed)));
+            const int64_t period_ticks = self->qpc_freq_.QuadPart / static_cast<int64_t>(cur_hz);
+            const int64_t period_100ns = 10000000LL / static_cast<int64_t>(cur_hz);
+
             // v3.5.9 True High-Res Canvas-Lockstep Pacing:
             // Wait until canvas frame presents through ScreenBlit (or 16ms ceiling) using
             // interruptible high-resolution timer (eliminates 15.6ms-45ms stepped stalls!).
@@ -813,7 +839,7 @@ private:
                     wait_hi_res(std::min<int64_t>(rem_100ns, 30000LL)); // <= 3ms check, instant wake on blit!
                     continue;
                 }
-                // Respect exact monitor frame_period_ms_ spacing since last apply (e.g. 6ms @ 165Hz)
+                // Respect exact monitor refresh period spacing since last apply (e.g. 6.06ms @ 165Hz)
                 if (since_apply >= 0 && since_apply < period_ticks) {
                     const int64_t rem_100ns = ((period_ticks - since_apply) * 10000000LL) / self->qpc_freq_.QuadPart;
                     if (rem_100ns >= 3000LL) {
@@ -829,7 +855,7 @@ private:
                     self->tick_posted_.store(false, std::memory_order_release);
                 }
             }
-            wait_hi_res(static_cast<int64_t>(self->frame_period_ms_) * 10000LL);
+            wait_hi_res(period_100ns);
         }
         if (htimer) CloseHandle(htimer);
         return 0;
@@ -902,8 +928,8 @@ private:
     CanvasScrollByFn              fn_scroll_by_      = nullptr;
     const std::atomic<uint64_t>*  paint_epoch_ptr_   = nullptr;
     LARGE_INTEGER                 qpc_freq_{};
-    uint32_t                      refresh_hz_      = 60u;
-    uint32_t                      frame_period_ms_ = 8u;
+    std::atomic<uint32_t>         refresh_hz_{60u};
+    std::atomic<uint32_t>         frame_period_ms_{8u};
 
     // Feature 7: Orbital Rotate-from-drag-start state (UI thread only)
     bool                          in_rotate_tool_drag_         = false;
