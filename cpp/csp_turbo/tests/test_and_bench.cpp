@@ -17095,6 +17095,28 @@ static int run_vertical_panel_dock_tests() {
                 reparsed[0].host_kind == SplitHostKind::BottomDock,
                 "10l: outer_extent_px=563 survives INI v3 round-trip");
         }
+
+        // 10m. Bottom-dock collapse flag 0x010B (kNestedBottomSplit) vs main shell flags (0x8F/0x109/0x1A3)
+        {
+            chk(dock_flags::is_main_shell_dock_flags(0x008Fu), "10m: OuterHorizShell 0x008F is main shell");
+            chk(dock_flags::is_main_shell_dock_flags(0x0109u), "10m: OuterVertShell 0x0109 is main shell");
+            chk(dock_flags::is_main_shell_dock_flags(0x01A3u), "10m: CenterVertShell 0x01A3 is main shell");
+            chk(!dock_flags::is_main_shell_dock_flags(dock_flags::kNestedSplit), "10m: side split 0x000B is NOT main shell");
+            chk(!dock_flags::is_main_shell_dock_flags(dock_flags::kNestedBottomSplit), "10m: bottom split 0x010B is NOT main shell");
+            chk((dock_flags::kNestedBottomSplit & dock_flags::kBottomCollapsibleBoothHost) != 0u,
+                "10m: kNestedBottomSplit preserves bit 0x0100 for PWBoothDragBar collapse chevron");
+
+            DockChainNode bchain[3]{
+                { DockOrient::Horizontal, dock_flags::kNestedBottomSplit, true, false }, // split_3
+                { DockOrient::Vertical,   0x01A3u,                        true, false }, // CenterVertShell
+                { DockOrient::Horizontal, 0x008Fu,                        true, false }, // OuterHorizShell
+            };
+            const auto nc = classify_nested_split_chain(bchain, 3u);
+            chk(nc.is_managed_split && nc.root_host_kind == SplitHostKind::BottomDock && nc.nesting_depth == 1u,
+                "10m: 0x010B split inside CenterVertShell classifies as managed BottomDock split");
+            chk(!is_bottom_dock_host_node(bchain[0], bchain[1]),
+                "10m: 0x010B split is never mistaken for CenterVertShell bottom host");
+        }
     }
 
     if (fails == 0) {

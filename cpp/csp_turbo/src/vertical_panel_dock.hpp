@@ -150,6 +150,8 @@ inline constexpr uint64_t kHelperBoothDetachTab     = 0x1CA8170ULL;
 inline constexpr uint64_t kHelperBoothWrapInBooth   = 0x1CA95F0ULL;
 inline constexpr uint64_t kHelperBoothGetContentRc  = 0x1CA4160ULL;
 inline constexpr uint64_t kHelperBoothGetTabBarRc   = 0x1CA3E00ULL;
+inline constexpr uint64_t kHelperBoothSetFlags      = 0x1CA7770ULL; // void(PWBooth*, uint32_t flags)
+inline constexpr uint64_t kBoothSetCollapseState    = 0x1CA7340ULL; // Hook: void(PWBooth*, int32_t state)
 
 inline constexpr uint64_t kHelperDockIsPalAttached  = 0x1CA7D60ULL;
 inline constexpr uint64_t kHelperDockCreateFloating = 0x1C50AC0ULL;
@@ -195,6 +197,16 @@ inline constexpr uint8_t kPrologueDockOnChildRemoved[19] = {
     0x41, 0x56,                   // push r14
     0x41, 0x57,                   // push r15
     0x48, 0x83, 0xEC, 0x60        // sub rsp, 60h
+};
+
+inline constexpr uint8_t kPrologueBoothSetCollapseState[19] = {
+    0x4C, 0x8B, 0xDC,                               // mov r11, rsp
+    0x55,                                           // push rbp
+    0x53,                                           // push rbx
+    0x56,                                           // push rsi
+    0x41, 0x56,                                     // push r14
+    0x49, 0x8D, 0x6B, 0xA1,                         // lea rbp, [r11-5Fh]
+    0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00        // sub rsp, 88h
 };
 
 // Verified struct field offsets (CSP 5.2.1.0)
@@ -266,6 +278,8 @@ inline constexpr size_t kBoothTabsEnd            = 0x248;
 inline constexpr size_t kBoothTabBarPx           = 0x268;
 inline constexpr size_t kBoothTabBarCtrl         = 0x270;
 inline constexpr size_t kBoothFlags              = 0x2A8;
+inline constexpr size_t kBoothHoldState          = 0x334; // int32_t: 1=expanded, 2=tab-strip, 3=14px collapsed bar
+inline constexpr size_t kBoothNormalSize         = 0x338; // int32_t: saved expanded height before collapse
 inline constexpr size_t kBoothTabEntrySize       = 0x158;
 
 // Boost sp_counted_base
@@ -289,16 +303,25 @@ enum class DockOrient : int32_t {
 
 // Native PWDock flag bits
 namespace dock_flags {
-inline constexpr uint32_t kResizableDividers     = 0x0001u;
-inline constexpr uint32_t kAcceptsBoothDrops     = 0x0002u;
-inline constexpr uint32_t kAutoHideWhenAllHidden = 0x0008u;
-inline constexpr uint32_t kMainShellMask         = 0x01F0u; // Shell-root flags (0x8F/0x109/0x1A3) never set on palette split docks
-inline constexpr uint32_t kKeepAliveWhenEmpty    = 0x0800u;
-inline constexpr uint32_t kNestedHorizontalSplit =
+inline constexpr uint32_t kResizableDividers          = 0x0001u;
+inline constexpr uint32_t kAcceptsBoothDrops          = 0x0002u;
+inline constexpr uint32_t kAutoHideWhenAllHidden      = 0x0008u;
+inline constexpr uint32_t kMainShellMask              = 0x01F0u; // Legacy constant kept for reference; use is_main_shell_dock_flags()
+inline constexpr uint32_t kBottomCollapsibleBoothHost = 0x0100u; // Checked by PWBooth::OnDockAttached (0x1CAAB4D) to keep PWBoothDragBar chevron
+inline constexpr uint32_t kKeepAliveWhenEmpty         = 0x0800u;
+inline constexpr uint32_t kNestedHorizontalSplit      =
     kResizableDividers | kAcceptsBoothDrops | kAutoHideWhenAllHidden; // 0x000B
-inline constexpr uint32_t kNestedSplit           = kNestedHorizontalSplit; // Used for both H and V nested splits
-inline constexpr uint32_t kBottomHostRequiredMask =
+inline constexpr uint32_t kNestedSplit                = kNestedHorizontalSplit; // Used for side H and V nested splits
+inline constexpr uint32_t kNestedBottomSplit          =
+    kNestedSplit | kBottomCollapsibleBoothHost; // 0x010B: bottom-hosted splits keep bit 0x100 so collapse chevron stays live
+inline constexpr uint32_t kBottomHostRequiredMask     =
     kResizableDividers | kAcceptsBoothDrops; // 0x0003: present on CenterVertShell (0x1A3), absent on OuterVertShell (0x109) & CommandBar/Floating (0x8)
+
+// Main window shells: OuterHorizShell (0x008F), CenterVertShell (0x01A3), OuterVertShell (0x0109).
+// Explicitly excludes managed splits kNestedSplit (0x000B) AND kNestedBottomSplit (0x010B).
+inline constexpr bool is_main_shell_dock_flags(uint32_t flags) noexcept {
+    return ((flags & 0x00F0u) != 0u) || (flags == 0x0109u);
+}
 } // namespace dock_flags
 
 // Native PWBooth flag bits (+0x2A8, verified live in CSP 5.2.1.0)
@@ -2188,9 +2211,9 @@ inline constexpr bool is_nested_split_dock_structure(
     bool       grandparent_is_dock_container
 ) noexcept {
     if (dock_orient != DockOrient::Horizontal) return false;
-    if ((dock_flags & dock_flags::kMainShellMask) != 0u) return false;
+    if (dock_flags::is_main_shell_dock_flags(dock_flags)) return false;
     if (!parent_is_pwdock || parent_orient != DockOrient::Vertical) return false;
-    if ((parent_flags & dock_flags::kMainShellMask) != 0u) return false;
+    if (dock_flags::is_main_shell_dock_flags(parent_flags)) return false;
     return grandparent_is_dock_container;
 }
 
@@ -2219,7 +2242,7 @@ inline constexpr bool is_side_column_host_node(
 ) noexcept {
     return dock.is_pwdock &&
            dock.orient == DockOrient::Vertical &&
-           (dock.flags & dock_flags::kMainShellMask) == 0u &&
+           !dock_flags::is_main_shell_dock_flags(dock.flags) &&
            (dock.flags & dock_flags::kAcceptsBoothDrops) != 0u &&
            parent.is_dock_container;
 }
@@ -2230,16 +2253,16 @@ inline constexpr bool is_bottom_dock_host_node(
 ) noexcept {
     return dock.is_pwdock &&
            dock.orient == DockOrient::Vertical &&
-           (dock.flags & dock_flags::kMainShellMask) != 0u &&
+           dock_flags::is_main_shell_dock_flags(dock.flags) &&
            (dock.flags & dock_flags::kBottomHostRequiredMask) == dock_flags::kBottomHostRequiredMask &&
            parent.is_pwdock &&
            parent.orient == DockOrient::Horizontal &&
-           (parent.flags & dock_flags::kMainShellMask) != 0u;
+           dock_flags::is_main_shell_dock_flags(parent.flags);
 }
 
 inline constexpr bool is_managed_split_node_flags(const DockChainNode& node) noexcept {
     return node.is_pwdock &&
-           (node.flags & dock_flags::kMainShellMask) == 0u &&
+           !dock_flags::is_main_shell_dock_flags(node.flags) &&
            (node.flags & dock_flags::kBottomHostRequiredMask) == dock_flags::kBottomHostRequiredMask;
 }
 
@@ -2804,6 +2827,7 @@ public:
     using FnBoothExecuteDrop    = void(__fastcall*)(void* source_booth, BoostSp* dragged_view_byval,
                                                     const int32_t* drag_rect, const void* drop_result);
     using FnDockOnChildRemoved  = void(__fastcall*)(void* dock_this, BoostSp* removed_child_byval);
+    using FnBoothSetCollapse    = void(__fastcall*)(void* booth_this, int32_t new_state);
     using RawSetClassLongFn     = ULONG_PTR(WINAPI*)(HWND, int, LONG_PTR);
 
     void bind_raw_set_class_long_ptr(RawSetClassLongFn fn) noexcept {
@@ -2871,6 +2895,9 @@ public:
             last_parent_dock_id_   = 0;
             registry_.clear();
             loaded_persisted_.clear();
+            post_restore_resync_entries_.clear();
+            bottom_expanded_h_.clear();
+            post_restore_resync_pending_.store(false, std::memory_order_release);
             base_                  = 0;
             vtable_pwdock_         = 0;
             vtable_dock_container_ = 0;
@@ -3145,14 +3172,25 @@ public:
                 }
                 return false;
             }
-        } else if (is_down || geom_dirty_.load(std::memory_order_acquire) ||
-                   (now_ms - last_geom_refresh_ms_) >= 2500ULL) {
-            refresh_live_split_geometries_ui_thread(false);
-            if (!has_live_splits_.load(std::memory_order_acquire)) {
-                if (hover_active_.load(std::memory_order_relaxed)) {
-                    clear_divider_hover_ui_thread();
+        } else {
+            // One-shot deferred post-window-layout ratio resync after ApplyWorkspace: if the main window
+            // settled/maximized after ApplyWorkspace, re-apply saved ratios top-down so narrow panes
+            // like Tool (palettekindtool) keep their exact saved width & layout mode.
+            if (post_restore_resync_pending_.load(std::memory_order_acquire) &&
+                post_restore_resync_stamp_ms_ > 0ULL &&
+                (now_ms - post_restore_resync_stamp_ms_) >= 350ULL) {
+                post_restore_resync_pending_.store(false, std::memory_order_release);
+                run_post_restore_resync_seh();
+            }
+            if (is_down || geom_dirty_.load(std::memory_order_acquire) ||
+                (now_ms - last_geom_refresh_ms_) >= 2500ULL) {
+                refresh_live_split_geometries_ui_thread(false);
+                if (!has_live_splits_.load(std::memory_order_acquire)) {
+                    if (hover_active_.load(std::memory_order_relaxed)) {
+                        clear_divider_hover_ui_thread();
+                    }
+                    return false;
                 }
-                return false;
             }
         }
 
@@ -3636,6 +3674,41 @@ public:
         reconcile_split_after_removal(dock_this, removed_px);
     }
 
+    // Hook #171: PWBooth::SetCollapseState (0x1CA7340).
+    // Stock CSP cannot collapse a horizontal nested PWDock inside CenterVertShell because
+    // SetCollapseState only shrinks the single PWBooth (never the enclosing split dock), leaving
+    // CenterVertShell::SyncSlotCurrentSizes reading the old row height and stretching the booth back.
+    // Synchronize all leaf booths inside the bottom-hosted root split dock and resize the row + slot!
+    void on_booth_set_collapse_state(
+        FnBoothSetCollapse orig_fn,
+        void* booth,
+        int32_t new_state,
+        bool enabled
+    ) noexcept {
+        if (!orig_fn) return;
+        static thread_local bool tl_in_group_collapse = false;
+        if (tl_in_group_collapse || !enabled || !booth ||
+            !initialized_.load(std::memory_order_acquire) || !base_ ||
+            reconstructing_splits_.load(std::memory_order_acquire)) {
+            orig_fn(booth, new_state);
+            return;
+        }
+
+        BoostSp root_split_sp{};
+        BoostSp center_shell_sp{};
+        if (!find_bottom_root_split_for_booth_seh(booth, root_split_sp, center_shell_sp)) {
+            orig_fn(booth, new_state);
+            return;
+        }
+
+        tl_in_group_collapse = true;
+        sync_bottom_split_group_collapse_seh(orig_fn, booth, new_state, root_split_sp.px, center_shell_sp.px);
+        tl_in_group_collapse = false;
+
+        release_sp_seh(root_split_sp);
+        release_sp_seh(center_shell_sp);
+    }
+
     // Issue #115: Load-side workspace sanitizer (called inside detour_apply_workspace
     // BEFORE g_orig_apply_workspace). If the incoming PWData dockplacement blob contains
     // legacy nested PWDocks, flattens it to 100% stock-CSP-valid PWBooth+dockplaces
@@ -3895,6 +3968,7 @@ private:
         uint32_t   pane_count    = 0;
         uint64_t   pane_ids[kMaxSplitPanesPerRow]{};
         RectI      pane_screen_rcs[kMaxSplitPanesPerRow]{};
+        bool       pane_has_left_dragbar[kMaxSplitPanesPerRow]{};
     };
 
     HCURSOR get_sizewe_cursor() const noexcept {
@@ -4031,7 +4105,7 @@ private:
             uint32_t   flags  = 0;
             uint32_t   slots  = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, orient, flags, slots) ||
-                (flags & dock_flags::kMainShellMask) != 0u ||
+                dock_flags::is_main_shell_dock_flags(flags) ||
                 slots < 2u) {
                 return false;
             }
@@ -4123,8 +4197,16 @@ private:
                 reinterpret_cast<FnToScreen>(cvt[off::kViewVslotRectToScreen / sizeof(void*)])(
                     c.px, &c_screen, &c_local);
                 if (c_screen.empty()) continue;
-                out.pane_ids[out.pane_count]        = reinterpret_cast<uint64_t>(c.px);
-                out.pane_screen_rcs[out.pane_count] = c_screen;
+                out.pane_ids[out.pane_count]              = reinterpret_cast<uint64_t>(c.px);
+                out.pane_screen_rcs[out.pane_count]       = c_screen;
+                bool has_dragbar = false;
+                if (nc.root_host_kind == SplitHostKind::BottomDock && orient == DockOrient::Horizontal &&
+                    vtable_pwbooth_ && seh::validate_pwview_seh(c.px, vtable_pwbooth_)) {
+                    const uint32_t bf = *reinterpret_cast<const uint32_t*>(
+                        reinterpret_cast<const uint8_t*>(c.px) + off::kBoothFlags);
+                    has_dragbar = (bf & booth_flags::kDockedBottomBit) != 0u;
+                }
+                out.pane_has_left_dragbar[out.pane_count] = has_dragbar;
                 ++out.pane_count;
             }
             return out.pane_count >= 2u;
@@ -4154,7 +4236,7 @@ private:
             uint32_t   flags  = 0;
             uint32_t   slots  = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, orient, flags, slots) ||
-                (flags & dock_flags::kMainShellMask) != 0u ||
+                dock_flags::is_main_shell_dock_flags(flags) ||
                 slots < 2u) {
                 return false;
             }
@@ -4194,7 +4276,7 @@ private:
             DockOrient o = DockOrient::Vertical;
             uint32_t   f = 0, slots = 0;
             if (!seh::read_pwdock_info_seh(view, vtable_pwdock_, o, f, slots) ||
-                (f & dock_flags::kMainShellMask) != 0u) {
+                dock_flags::is_main_shell_dock_flags(f)) {
                 return;
             }
             using FnDockVoid = void(__fastcall*)(void*);
@@ -4249,7 +4331,7 @@ private:
             uint32_t   slots  = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, orient, flags, slots) ||
                 orient != expected_orient ||
-                (flags & dock_flags::kMainShellMask) != 0u ||
+                dock_flags::is_main_shell_dock_flags(flags) ||
                 slots < pane_count) {
                 return false;
             }
@@ -4457,6 +4539,13 @@ private:
             const VerticalDividerHit h = hit_test_split_divider(
                 g.dock_screen_rc, pane_rcs, g.orient, screen_pt.x, screen_pt.y, g.half_hit_px, g.split_dock_id);
             if (h.hit && is_cursor_on_host(g.host_hwnd, screen_pt)) {
+                // Do not steal clicks on the right pane's left-edge PWBoothDragBar collapse chevron!
+                if (g.orient == DockOrient::Horizontal &&
+                    h.divider_index + 1u < g.pane_count &&
+                    g.pane_has_left_dragbar[h.divider_index + 1u] &&
+                    screen_pt.x > h.seam_x + 1) {
+                    continue;
+                }
                 if (!found || h.perp_dist < best_dist || (h.perp_dist == best_dist && g.depth > best_depth)) {
                     found      = true;
                     best_dist  = h.perp_dist;
@@ -4756,7 +4845,7 @@ private:
             }
             // Stop before outer shell horizontal/vertical window frames; still lay out
             // nested split docks, side palette columns, and CenterVertShell (0x1A3).
-            if ((f & dock_flags::kMainShellMask) != 0u &&
+            if (dock_flags::is_main_shell_dock_flags(f) &&
                 (o != DockOrient::Vertical ||
                  (f & dock_flags::kBottomHostRequiredMask) != dock_flags::kBottomHostRequiredMask)) {
                 break;
@@ -4770,7 +4859,7 @@ private:
             }
 
             // Once we have laid out a top-level host (SideColumn or CenterVertShell), stop walking up.
-            if ((f & dock_flags::kMainShellMask) != 0u) {
+            if (dock_flags::is_main_shell_dock_flags(f)) {
                 break;
             }
             BoostSp pw{};
@@ -4817,8 +4906,8 @@ private:
 
         // Defense-in-depth: NEVER collapse any main-shell dock (0x8F/0x109/0x1A3)
         // or floating/command-bar dock (0x0008). Both Horizontal and Vertical managed
-        // nested splits (flags 0x000B) are eligible.
-        if ((flags & dock_flags::kMainShellMask) != 0u ||
+        // nested splits (flags 0x000B / 0x010B) are eligible.
+        if (dock_flags::is_main_shell_dock_flags(flags) ||
             (flags & dock_flags::kBottomHostRequiredMask) != dock_flags::kBottomHostRequiredMask) {
             std::lock_guard<std::mutex> lk(mu_);
             registry_.erase_group(dock_id);
@@ -5257,8 +5346,10 @@ private:
 
                 fn_at<FnDockSetOrient>(rva::kHelperDockSetOrientation)(
                     split_dock_sp.px, static_cast<int32_t>(desired_orient));
+                const bool bottom_rooted = is_dock_rooted_in_bottom_shell_seh(parent_dock_sp.px);
                 fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags)(
-                    split_dock_sp.px, dock_flags::kNestedSplit);
+                    split_dock_sp.px,
+                    bottom_rooted ? dock_flags::kNestedBottomSplit : dock_flags::kNestedSplit);
                 fn_at<FnDockSet28C>(rva::kHelperDockSet28C)(split_dock_sp.px, 1);
                 fn_at<FnSetAutoResize>(rva::kHelperViewSetAutoResize)(split_dock_sp.px, 0x0F);
 
@@ -5532,7 +5623,7 @@ private:
             uint32_t   ss = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, so, orig_flags, ss) ||
                 ss != 1u ||
-                (orig_flags & dock_flags::kMainShellMask) != 0u ||
+                dock_flags::is_main_shell_dock_flags(orig_flags) ||
                 (orig_flags & dock_flags::kBottomHostRequiredMask) != dock_flags::kBottomHostRequiredMask) {
                 return false;
             }
@@ -5608,12 +5699,12 @@ private:
             // If rem_child_sp is itself a managed nested split PWDock with the SAME orientation
             // as a non-shell parent_dock_sp (e.g. SubCol(V) promoted back into SideCol(V)),
             // flatten its children directly into parent_dock_sp so no redundant wrapper remains.
-            if ((pf & dock_flags::kMainShellMask) == 0u) {
+            if (!dock_flags::is_main_shell_dock_flags(pf)) {
                 DockOrient ro = DockOrient::Horizontal;
                 uint32_t   rf = 0, rs = 0;
                 if (seh::read_pwdock_info_seh(rem_child_sp.px, vtable_pwdock_, ro, rf, rs) &&
                     ro == po &&
-                    (rf & dock_flags::kMainShellMask) == 0u &&
+                    !dock_flags::is_main_shell_dock_flags(rf) &&
                     (rf & dock_flags::kBottomHostRequiredMask) == dock_flags::kBottomHostRequiredMask &&
                     rs >= 1u && rs <= kMaxSplitPanesPerRow) {
                     BoostSp sub_children[kMaxSplitPanesPerRow]{};
@@ -5749,7 +5840,7 @@ private:
                                             if (!dup && out_snap.split_dock_count < 64u) {
                                                 out_snap.split_docks[out_snap.split_dock_count++] = cur;
                                             }
-                                        } else if (o == DockOrient::Vertical && (f & dock_flags::kMainShellMask) == 0u) {
+                                        } else if (o == DockOrient::Vertical && !dock_flags::is_main_shell_dock_flags(f)) {
                                             // Check if this is a visible, non-collapsed vertical palette column
                                             // hosted inside a visible PWDockContainer.
                                             int32_t col_vis = 0;
@@ -5811,7 +5902,7 @@ private:
             DockOrient o = DockOrient::Vertical;
             uint32_t   f = 0, slots = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, o, f, slots) ||
-                (f & dock_flags::kMainShellMask) != 0u || slots < 2u) {
+                dock_flags::is_main_shell_dock_flags(f) || slots < 2u) {
                 return false;
             }
 
@@ -6062,6 +6153,18 @@ private:
 
                 const SplitDockHealthAction act = classify_split_dock_health(
                     slots, vis != 0, drc, vis_child_rcs, o);
+                const NestedSplitClassification heal_nc = seh::classify_nested_split_dock_seh(
+                    sd_sp.px, vtable_pwdock_, vtable_dock_container_);
+                const bool is_bottom_collapsed =
+                    (heal_nc.is_managed_split && heal_nc.root_host_kind == SplitHostKind::BottomDock &&
+                     is_bottom_split_collapsed_seh(sd_sp.px));
+
+                // Live upgrade: ensure any existing bottom-hosted managed split (e.g. from prior hot-reload gen)
+                // carries kBottomCollapsibleBoothHost (0x0100) and its leaf booths keep PWBoothDragBar (0x04).
+                if (heal_nc.is_managed_split && heal_nc.root_host_kind == SplitHostKind::BottomDock &&
+                    (f & dock_flags::kBottomCollapsibleBoothHost) == 0u) {
+                    upgrade_bottom_split_collapse_flags_seh(sd_sp.px, f);
+                }
 
                 if (act == SplitDockHealthAction::CollapseSinglePane) {
                     reconcile_split_after_removal(sd_sp.px, nullptr);
@@ -6076,7 +6179,7 @@ private:
                     st_degenerate_heals_.fetch_add(1, std::memory_order_relaxed);
                     ++healed_total;
                 } else if (act == SplitDockHealthAction::RepairVisibility ||
-                           act == SplitDockHealthAction::RepairDegenerateGeometry) {
+                           (act == SplitDockHealthAction::RepairDegenerateGeometry && !is_bottom_collapsed)) {
                     ScopedDeferredReconcile defer_guard(this);
                     if (repair_split_dock_seh(sd_sp.px, act)) {
                         st_degenerate_heals_.fetch_add(1, std::memory_order_relaxed);
@@ -6481,17 +6584,27 @@ private:
             out.host_kind = nc.root_host_kind;
 
             // Read live outer height (for top-level splits inside a Vertical host dock).
+            // If a bottom-hosted split is currently collapsed (14-28 px bar), preserve its saved expanded
+            // height rather than clobbering outer_extent_px with the collapsed bar height!
             if (nc.root_host_kind != SplitHostKind::NestedSplit && parent_px) {
-                int32_t vis = 0;
-                RectI sd_rc{};
-                if (seh::read_pwview_visible_seh(split_dock, vis) && vis == 1) {
-                    fn_at<FnGetRectParent>(rva::kHelperViewGetRectParent)(split_dock, &sd_rc);
-                    if (sd_rc.height() > 0) out.outer_extent_px = sd_rc.height();
+                int32_t saved_exp_h = 0;
+                if (nc.root_host_kind == SplitHostKind::BottomDock && is_bottom_split_collapsed_seh(split_dock)) {
+                    saved_exp_h = lookup_bottom_expanded_height_seh(split_dock);
                 }
-                if (out.outer_extent_px <= 0) {
-                    int32_t cur_h = 0;
-                    if (read_child_slot_cur_dim_seh(parent_px, split_dock, true /* height */, cur_h)) {
-                        out.outer_extent_px = cur_h;
+                if (saved_exp_h >= 64) {
+                    out.outer_extent_px = saved_exp_h;
+                } else {
+                    int32_t vis = 0;
+                    RectI sd_rc{};
+                    if (seh::read_pwview_visible_seh(split_dock, vis) && vis == 1) {
+                        fn_at<FnGetRectParent>(rva::kHelperViewGetRectParent)(split_dock, &sd_rc);
+                        if (sd_rc.height() > 0) out.outer_extent_px = sd_rc.height();
+                    }
+                    if (out.outer_extent_px <= 0) {
+                        int32_t cur_h = 0;
+                        if (read_child_slot_cur_dim_seh(parent_px, split_dock, true /* height */, cur_h)) {
+                            out.outer_extent_px = cur_h;
+                        }
                     }
                 }
             }
@@ -6688,7 +6801,7 @@ private:
             DockOrient so = DockOrient::Vertical;
             uint32_t   ss = 0;
             if (!seh::read_pwdock_info_seh(split_dock, vtable_pwdock_, so, orig_flags, ss) ||
-                (orig_flags & dock_flags::kMainShellMask) != 0u ||
+                dock_flags::is_main_shell_dock_flags(orig_flags) ||
                 !seh::is_nested_split_dock_seh(split_dock, vtable_pwdock_, vtable_dock_container_)) {
                 return false;
             }
@@ -6928,12 +7041,18 @@ private:
             fn_at<FnGetShared>(rva::kHelperViewGetSharedSelf)(parent_dock_px, &parent_sp);
             if (!parent_sp.px) return false;
 
-            // Preserve pre-reparent visibility of every child (Issue #115 #3d: never un-hide
-            // hidden/collapsed palettes; PWDock::InsertAt forces visible=1 so we restore below).
-            int32_t child_vis[kMaxSplitPanesPerRow]{};
-            bool any_child_visible = false;
-            int32_t sum_child_h = 0;
-            int32_t max_child_w = 0;
+            // Preserve pre-reparent visibility AND PWBooth holdstate/normalsize/flags of every child
+            // (PWDock::InsertAt forces visible=1 and PWBooth::OnDockEvent resets holdstate=1 if 0x100 absent).
+            int32_t  child_vis[kMaxSplitPanesPerRow]{};
+            int32_t  child_hold[kMaxSplitPanesPerRow]{};
+            int32_t  child_normal_sz[kMaxSplitPanesPerRow]{};
+            bool     child_is_booth[kMaxSplitPanesPerRow]{};
+            bool     any_child_visible = false;
+            bool     all_booths_collapsed = true;
+            int32_t  collapsed_hold_state = 1;
+            uint32_t booth_child_count = 0u;
+            int32_t  sum_child_h = 0;
+            int32_t  max_child_w = 0;
             for (uint32_t i = 0; i < child_count; ++i) {
                 int32_t cv = 1;
                 if (seh::read_pwview_visible_seh(children[i].px, cv)) {
@@ -6942,6 +7061,23 @@ private:
                     child_vis[i] = 1;
                 }
                 if (child_vis[i] != 0) any_child_visible = true;
+
+                child_hold[i] = 1;
+                child_normal_sz[i] = 0;
+                if (vtable_pwbooth_ && seh::validate_pwview_seh(children[i].px, vtable_pwbooth_)) {
+                    child_is_booth[i] = true;
+                    ++booth_child_count;
+                    const auto* bp = reinterpret_cast<const uint8_t*>(children[i].px);
+                    child_hold[i]      = *reinterpret_cast<const int32_t*>(bp + off::kBoothHoldState);
+                    child_normal_sz[i] = *reinterpret_cast<const int32_t*>(bp + off::kBoothNormalSize);
+                    if (child_hold[i] == 2 || child_hold[i] == 3) {
+                        collapsed_hold_state = child_hold[i];
+                    } else {
+                        all_booths_collapsed = false;
+                    }
+                } else {
+                    all_booths_collapsed = false;
+                }
 
                 int32_t ch = 0, cw = 0;
                 RectI crc{};
@@ -6955,6 +7091,7 @@ private:
                 if (ch > 0) sum_child_h += ch;
                 if (cw > max_child_w) max_child_w = cw;
             }
+            if (booth_child_count == 0u) all_booths_collapsed = false;
 
             fn_at<FnDockCreate>(rva::kHelperDockCreate)(&split_sp);
             if (!split_sp.px) {
@@ -6967,8 +7104,11 @@ private:
             auto fn_set_visible = reinterpret_cast<FnSetBool>(svtbl[off::kViewVslotSetVisible / sizeof(void*)]);
             auto fn_set_enabled = reinterpret_cast<FnSetBool>(svtbl[off::kViewVslotSetEnabled / sizeof(void*)]);
 
+            const bool bottom_rooted = is_dock_rooted_in_bottom_shell_seh(parent_sp.px);
             fn_at<FnDockSetOrient>(rva::kHelperDockSetOrientation)(split_sp.px, static_cast<int32_t>(orient));
-            fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags)(split_sp.px, dock_flags::kNestedSplit);
+            fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags)(
+                split_sp.px,
+                bottom_rooted ? dock_flags::kNestedBottomSplit : dock_flags::kNestedSplit);
             fn_at<FnDockSet28C>(rva::kHelperDockSet28C)(split_sp.px, 1);
             fn_at<FnSetAutoResize>(rva::kHelperViewSetAutoResize)(split_sp.px, 0x0F);
 
@@ -7034,8 +7174,13 @@ private:
                 seh::add_ref_strong_seh(children[i], b);
                 fn_at<FnDockAppend>(rva::kHelperDockAppend)(&a, &b);
 
-                // Restore child's pre-reparent visibility (counteracting InsertAt @ 0x1C73108).
+                // Restore child's pre-reparent visibility (counteracting InsertAt @ 0x1C73108)
+                // and preserve saved PWBooth normalsize (+0x338).
                 reinterpret_cast<FnSetBool>(cvt[off::kViewVslotSetVisible / sizeof(void*)])(children[i].px, child_vis[i]);
+                if (child_is_booth[i] && child_normal_sz[i] > 0) {
+                    *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(children[i].px) + off::kBoothNormalSize) =
+                        child_normal_sz[i];
+                }
             }
 
             // Issue #115 #3b: Relax minW/minH FIRST, then apply exact ratio rects + slot curW/curH,
@@ -7049,6 +7194,17 @@ private:
             write_child_slot_cur_dim_seh(parent_sp.px, split_sp.px, true /* height */, row_h);
             fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(parent_sp.px, 0);
             relayout_ancestor_docks_seh(split_sp.px);
+
+            // If this bottom-dock split was saved collapsed (holdstate 2/3), remember its expanded height
+            // and re-apply group collapse cleanly after layout.
+            if (bottom_rooted) {
+                record_bottom_expanded_height(reinterpret_cast<uint64_t>(split_sp.px), row_h);
+                if (all_booths_collapsed && (collapsed_hold_state == 2 || collapsed_hold_state == 3)) {
+                    sync_bottom_split_group_collapse_seh(
+                        fn_at<FnBoothSetCollapse>(rva::kBoothSetCollapseState),
+                        children[0].px, collapsed_hold_state, split_sp.px, parent_sp.px);
+                }
+            }
 
             out_split_sp = split_sp;
             split_sp = {};
@@ -7277,10 +7433,390 @@ private:
         }
         reconstructing_splits_.store(false, std::memory_order_release);
         if (restored_count > 0u) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                post_restore_resync_entries_ = entries;
+            }
+            post_restore_resync_stamp_ms_ = GetTickCount64();
+            post_restore_resync_pending_.store(true, std::memory_order_release);
             geom_dirty_.store(true, std::memory_order_release);
             refresh_live_split_geometries_ui_thread(true);
         }
         return restored_count;
+    }
+
+    // ---- Bottom-Dock Collapse & Post-Restore Resync Helpers ----
+    bool is_dock_rooted_in_bottom_shell_seh(void* dock_px) const noexcept {
+        if (!dock_px || !vtable_pwdock_) return false;
+        __try {
+            void* cur = dock_px;
+            for (int hop = 0; hop < 16 && cur; ++hop) {
+                DockOrient o = DockOrient::Horizontal;
+                uint32_t f = 0, s = 0;
+                if (!seh::read_pwdock_info_seh(cur, vtable_pwdock_, o, f, s)) break;
+                BoostSp pw{};
+                int32_t pu = 0;
+                if (!seh::read_pwview_parent_weak_seh(cur, pw) || !pw.px ||
+                    !seh::read_sp_uses_seh(pw.ctrl, pu) || pu <= 0) {
+                    break;
+                }
+                DockChainNode n_cur{ o, f, true, false };
+                DockChainNode n_par{};
+                if (seh::read_pwdock_info_seh(pw.px, vtable_pwdock_, n_par.orient, n_par.flags, s)) {
+                    n_par.is_pwdock = true;
+                } else if (vtable_dock_container_ && seh::validate_pwview_seh(pw.px, vtable_dock_container_)) {
+                    n_par.is_dock_container = true;
+                }
+                if (is_bottom_dock_host_node(n_cur, n_par)) return true;
+                if (is_side_column_host_node(n_cur, n_par)) return false;
+                cur = pw.px;
+            }
+            return false;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool find_bottom_root_split_for_booth_seh(
+        void* booth,
+        BoostSp& out_root_split,
+        BoostSp& out_center_shell
+    ) const noexcept {
+        out_root_split   = {};
+        out_center_shell = {};
+        if (!base_ || !booth || !vtable_pwdock_) return false;
+        __try {
+            void* cur = booth;
+            void* top_split_px = nullptr;
+            void* center_px    = nullptr;
+            for (int hop = 0; hop < 16 && cur; ++hop) {
+                BoostSp pw{};
+                int32_t pu = 0;
+                if (!seh::read_pwview_parent_weak_seh(cur, pw) || !pw.px ||
+                    !seh::read_sp_uses_seh(pw.ctrl, pu) || pu <= 0) {
+                    break;
+                }
+                const auto nc = seh::classify_nested_split_dock_seh(pw.px, vtable_pwdock_, vtable_dock_container_);
+                if (nc.is_managed_split && nc.root_host_kind == SplitHostKind::BottomDock) {
+                    top_split_px = pw.px;
+                    // Check if pw.px's direct parent is CenterVertShell
+                    BoostSp gpw{};
+                    int32_t gpu = 0;
+                    if (seh::read_pwview_parent_weak_seh(pw.px, gpw) && gpw.px &&
+                        seh::read_sp_uses_seh(gpw.ctrl, gpu) && gpu > 0) {
+                        DockChainNode n_par{}, n_gp{};
+                        uint32_t s = 0;
+                        if (seh::read_pwdock_info_seh(gpw.px, vtable_pwdock_, n_par.orient, n_par.flags, s)) {
+                            n_par.is_pwdock = true;
+                            BoostSp ggpw{};
+                            int32_t ggpu = 0;
+                            if (seh::read_pwview_parent_weak_seh(gpw.px, ggpw) && ggpw.px &&
+                                seh::read_sp_uses_seh(ggpw.ctrl, ggpu) && ggpu > 0 &&
+                                seh::read_pwdock_info_seh(ggpw.px, vtable_pwdock_, n_gp.orient, n_gp.flags, s)) {
+                                n_gp.is_pwdock = true;
+                                if (is_bottom_dock_host_node(n_par, n_gp)) {
+                                    center_px = gpw.px;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = pw.px;
+            }
+            if (!top_split_px || !center_px) return false;
+            if (!get_shared_self_seh(top_split_px, out_root_split)) return false;
+            if (!get_shared_self_seh(center_px, out_center_shell)) {
+                release_sp_seh(out_root_split);
+                return false;
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            release_sp_seh(out_root_split);
+            release_sp_seh(out_center_shell);
+            return false;
+        }
+    }
+
+    void record_bottom_expanded_height(uint64_t split_id, int32_t h) noexcept {
+        if (split_id == 0ULL || h < 64) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        bottom_expanded_h_[split_id] = h;
+    }
+
+    int32_t get_bottom_expanded_height(uint64_t split_id) const noexcept {
+        if (split_id == 0ULL) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = bottom_expanded_h_.find(split_id);
+        return (it != bottom_expanded_h_.end()) ? it->second : 0;
+    }
+
+    void collect_leaf_booths_seh(
+        void* dock_px,
+        BoostSp* out_booths,
+        uint32_t& io_count,
+        uint32_t max_count = 16u,
+        uint32_t depth = 0u
+    ) const noexcept {
+        if (!base_ || !dock_px || !out_booths || !vtable_pwdock_ ||
+            depth > kMaxNestingDepth + 2u || io_count >= max_count) return;
+        __try {
+            DockOrient o = DockOrient::Horizontal;
+            uint32_t f = 0, slots = 0;
+            if (!seh::read_pwdock_info_seh(dock_px, vtable_pwdock_, o, f, slots)) return;
+            for (uint32_t i = 0; i < slots && io_count < max_count; ++i) {
+                BoostSp c{};
+                if (!seh::read_pwdock_slot_sp_seh(dock_px, vtable_pwdock_, i, c) || !c.px) continue;
+                if (vtable_pwbooth_ && seh::validate_pwview_seh(c.px, vtable_pwbooth_)) {
+                    BoostSp strong{};
+                    if (seh::add_ref_strong_seh(c, strong)) {
+                        out_booths[io_count++] = strong;
+                    }
+                } else if (seh::validate_pwdock_seh(c.px, vtable_pwdock_)) {
+                    collect_leaf_booths_seh(c.px, out_booths, io_count, max_count, depth + 1u);
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    bool is_bottom_split_collapsed_seh(void* split_dock) const noexcept {
+        if (!base_ || !split_dock || !vtable_pwbooth_) return false;
+        BoostSp leaves[16]{};
+        uint32_t leaf_n = 0u;
+        collect_leaf_booths_seh(split_dock, leaves, leaf_n, 16u);
+        bool any_collapsed = false;
+        __try {
+            for (uint32_t i = 0; i < leaf_n; ++i) {
+                if (!leaves[i].px) continue;
+                const int32_t hs = *reinterpret_cast<const int32_t*>(
+                    reinterpret_cast<const uint8_t*>(leaves[i].px) + off::kBoothHoldState);
+                if (hs == 2 || hs == 3) {
+                    any_collapsed = true;
+                    break;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        for (uint32_t i = 0; i < leaf_n; ++i) release_sp_seh(leaves[i]);
+        return any_collapsed;
+    }
+
+    int32_t lookup_bottom_expanded_height_seh(void* split_dock) const noexcept {
+        if (!split_dock) return 0;
+        const int32_t cached = get_bottom_expanded_height(reinterpret_cast<uint64_t>(split_dock));
+        if (cached >= 64) return cached;
+        BoostSp leaves[16]{};
+        uint32_t leaf_n = 0u;
+        collect_leaf_booths_seh(split_dock, leaves, leaf_n, 16u);
+        int32_t best_h = 0;
+        __try {
+            for (uint32_t i = 0; i < leaf_n; ++i) {
+                if (!leaves[i].px) continue;
+                const int32_t nh = *reinterpret_cast<const int32_t*>(
+                    reinterpret_cast<const uint8_t*>(leaves[i].px) + off::kBoothNormalSize);
+                if (nh > best_h) best_h = nh;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        for (uint32_t i = 0; i < leaf_n; ++i) release_sp_seh(leaves[i]);
+        return best_h;
+    }
+
+    void upgrade_bottom_split_collapse_flags_seh(void* split_dock, uint32_t cur_flags) const noexcept {
+        if (!base_ || !split_dock || !vtable_pwdock_) return;
+        BoostSp leaves[16]{};
+        uint32_t leaf_n = 0u;
+        __try {
+            using FnDockSetFlags  = void(__fastcall*)(void*, uint32_t);
+            using FnBoothSetFlags = void(__fastcall*)(void*, uint32_t);
+            using FnDockVoid      = void(__fastcall*)(void*);
+
+            fn_at<FnDockSetFlags>(rva::kHelperDockSetFlags)(
+                split_dock, cur_flags | dock_flags::kBottomCollapsibleBoothHost);
+            collect_leaf_booths_seh(split_dock, leaves, leaf_n, 16u);
+            auto fn_bflags = fn_at<FnBoothSetFlags>(rva::kHelperBoothSetFlags);
+            for (uint32_t i = 0; i < leaf_n; ++i) {
+                if (!leaves[i].px) continue;
+                const uint32_t bf = *reinterpret_cast<const uint32_t*>(
+                    reinterpret_cast<const uint8_t*>(leaves[i].px) + off::kBoothFlags);
+                if ((bf & booth_flags::kDockedBottomBit) == 0u) {
+                    fn_bflags(leaves[i].px, bf | booth_flags::kDockedBottomBit);
+                }
+            }
+            fn_at<FnDockVoid>(rva::kHelperDockLayout)(split_dock);
+            fn_at<FnDockVoid>(rva::kHelperViewInvalidate)(split_dock);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        for (uint32_t i = 0; i < leaf_n; ++i) release_sp_seh(leaves[i]);
+    }
+
+    void sync_bottom_split_group_collapse_seh(
+        FnBoothSetCollapse orig_fn,
+        void* trigger_booth,
+        int32_t new_state,
+        void* root_split,
+        void* center_shell
+    ) noexcept {
+        if (!orig_fn || !base_ || !root_split || !center_shell) return;
+        BoostSp leaves[16]{};
+        uint32_t leaf_n = 0u;
+        collect_leaf_booths_seh(root_split, leaves, leaf_n, 16u);
+        if (leaf_n == 0u) {
+            orig_fn(trigger_booth, new_state);
+            return;
+        }
+        const uint64_t root_id = reinterpret_cast<uint64_t>(root_split);
+        const int32_t  cached_exp_h = get_bottom_expanded_height(root_id);
+        int32_t        recorded_exp_h = 0;
+        __try {
+            using FnGetRectParent = void(__fastcall*)(void*, RectI*);
+            using FnGetLocalRect  = void(__fastcall*)(void*, RectI*);
+            using FnSetRect       = void(__fastcall*)(void*, const RectI*);
+            using FnDockUpdateMM  = void(__fastcall*)(void*, int32_t);
+            using FnDockVoid      = void(__fastcall*)(void*);
+
+            int32_t prev_state = 1;
+            if (trigger_booth) {
+                prev_state = *reinterpret_cast<const int32_t*>(
+                    reinterpret_cast<const uint8_t*>(trigger_booth) + off::kBoothHoldState);
+            }
+
+            // Record expanded height before collapsing from expanded (state 1 -> 2/3)
+            if (prev_state == 1 && (new_state == 2 || new_state == 3)) {
+                RectI rrc{};
+                fn_at<FnGetRectParent>(rva::kHelperViewGetRectParent)(root_split, &rrc);
+                int32_t cur_h = rrc.height();
+                if (cur_h < 64) {
+                    read_child_slot_cur_dim_seh(center_shell, root_split, true /* height */, cur_h);
+                }
+                if (cur_h >= 64) {
+                    recorded_exp_h = cur_h;
+                }
+            }
+
+            // Collapse/expand every leaf booth in the bottom split group in lockstep so
+            // PWDock::UpdateMinMax sees uniform policyV and never hits inverted minH > maxH.
+            if (trigger_booth) {
+                orig_fn(trigger_booth, new_state);
+            }
+            for (uint32_t i = 0; i < leaf_n; ++i) {
+                if (leaves[i].px && leaves[i].px != trigger_booth) {
+                    orig_fn(leaves[i].px, new_state);
+                }
+            }
+
+            int32_t target_h = 0;
+            if (new_state == 2 || new_state == 3) {
+                for (uint32_t i = 0; i < leaf_n; ++i) {
+                    if (!leaves[i].px) continue;
+                    RectI lrc{};
+                    fn_at<FnGetLocalRect>(rva::kHelperViewGetLocalRect)(leaves[i].px, &lrc);
+                    if (lrc.height() > target_h) target_h = lrc.height();
+                }
+                target_h = std::clamp<int32_t>(target_h > 0 ? target_h : 16, 12, 120);
+            } else {
+                if (cached_exp_h >= 64) {
+                    target_h = cached_exp_h;
+                } else {
+                    for (uint32_t i = 0; i < leaf_n; ++i) {
+                        if (!leaves[i].px) continue;
+                        const int32_t nh = *reinterpret_cast<const int32_t*>(
+                            reinterpret_cast<const uint8_t*>(leaves[i].px) + off::kBoothNormalSize);
+                        if (nh > target_h) target_h = nh;
+                        RectI lrc{};
+                        fn_at<FnGetLocalRect>(rva::kHelperViewGetLocalRect)(leaves[i].px, &lrc);
+                        if (lrc.height() > target_h) target_h = lrc.height();
+                    }
+                    target_h = std::max<int32_t>(64, target_h > 0 ? target_h : 240);
+                }
+            }
+
+            // Resize root_split + stamp CenterVertShell's slot curH + re-layout CenterVertShell & children!
+            RectI rrc{};
+            fn_at<FnGetRectParent>(rva::kHelperViewGetRectParent)(root_split, &rrc);
+            if (rrc.empty()) seh::read_pwview_rect_seh(root_split, rrc);
+            const RectI new_rrc{ rrc.left, rrc.top, std::max<int32_t>(rrc.left + 64, rrc.right), rrc.top + target_h };
+            void** rvt = *reinterpret_cast<void***>(root_split);
+            reinterpret_cast<FnSetRect>(rvt[off::kViewVslotSetRect / sizeof(void*)])(root_split, &new_rrc);
+
+            write_child_slot_cur_dim_seh(center_shell, root_split, true /* height */, target_h);
+            fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(root_split, 0);
+            fn_at<FnDockUpdateMM>(rva::kHelperDockUpdateMinMax)(center_shell, 0);
+            fn_at<FnDockVoid>(rva::kHelperDockLayout)(center_shell);
+            layout_nested_child_docks_seh(root_split, 0u);
+            fn_at<FnDockVoid>(rva::kHelperViewInvalidate)(center_shell);
+            geom_dirty_.store(true, std::memory_order_release);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            st_seh_guards_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (recorded_exp_h >= 64) {
+            record_bottom_expanded_height(root_id, recorded_exp_h);
+        }
+        for (uint32_t i = 0; i < leaf_n; ++i) release_sp_seh(leaves[i]);
+    }
+
+    void run_post_restore_resync_seh() noexcept {
+        if (!initialized_.load(std::memory_order_acquire) || !base_) return;
+        std::vector<PersistedSplitEntry> entries;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            entries.swap(post_restore_resync_entries_);
+        }
+        if (entries.empty()) return;
+
+        SelfHealSnapshot snap{};
+        if (!collect_palette_health_seh(nullptr, 0ULL, snap) || snap.split_dock_count == 0u) return;
+
+        // Re-apply saved ratios top-down onto matching live splits so startup window-size settling
+        // (e.g. main window maximizing after ApplyWorkspace) preserves exact narrow-pane ratios.
+        std::unordered_map<uint64_t, std::vector<std::string>> booth_kinds;
+        {
+            LivePaletteBoothMapSnap bsnap{};
+            if (collect_live_palette_booths_seh(bsnap)) {
+                for (uint32_t i = 0; i < bsnap.count; ++i) {
+                    booth_kinds[reinterpret_cast<uint64_t>(bsnap.items[i].booth)].emplace_back(bsnap.items[i].kind);
+                }
+            }
+        }
+
+        for (uint32_t i = 0; i < snap.split_dock_count; ++i) {
+            void* sd = snap.split_docks[i];
+            LiveSplitNodeSnap info{};
+            if (!inspect_live_split_node_seh(sd, info) || info.child_count < 2u) continue;
+            if (info.host_kind == SplitHostKind::BottomDock && is_bottom_split_collapsed_seh(sd)) continue;
+
+            for (const auto& e : entries) {
+                if (e.orient != info.orient || e.pane_keys.size() != info.child_count ||
+                    e.ratios.size() != info.child_count) continue;
+                bool matched = true;
+                for (uint32_t ci = 0; ci < info.child_count; ++ci) {
+                    if (e.pane_keys[ci].rfind("pk_", 0) == 0) {
+                        auto it = booth_kinds.find(reinterpret_cast<uint64_t>(info.children[ci]));
+                        const std::string stable = (it != booth_kinds.end())
+                            ? vpanel_codec::make_stable_booth_key(it->second)
+                            : std::string{};
+                        if (stable.empty() || stable != e.pane_keys[ci]) {
+                            matched = false;
+                            break;
+                        }
+                    } else if (e.pane_keys[ci].rfind("splitref_", 0) == 0) {
+                        if (!seh::validate_pwdock_seh(info.children[ci], vtable_pwdock_)) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                if (matched) {
+                    const int32_t min_ext = (e.orient == DockOrient::Vertical)
+                        ? static_cast<int32_t>(min_pane_height_.load(std::memory_order_relaxed))
+                        : static_cast<int32_t>(min_pane_width_.load(std::memory_order_relaxed));
+                    sync_split_children_to_ratios_seh(sd, e.orient, e.ratios.data(), info.child_count, min_ext);
+                    break;
+                }
+            }
+        }
+        geom_dirty_.store(true, std::memory_order_release);
     }
 
     void persist_splits_locked_best_effort() noexcept {
@@ -7339,6 +7875,10 @@ private:
     std::vector<PersistedSplitEntry> loaded_persisted_;
     std::vector<PersistedSplitEntry> pending_legacy_restore_splits_;
     std::vector<PersistedSplitEntry> saved_splits_before_disable_;
+    std::vector<PersistedSplitEntry> post_restore_resync_entries_;
+    std::unordered_map<uint64_t, int32_t> bottom_expanded_h_;
+    std::atomic<bool>                post_restore_resync_pending_{false};
+    uint64_t                         post_restore_resync_stamp_ms_ = 0ULL;
     std::atomic<bool>                reconstructing_splits_{false};
 
     mutable std::mutex             geom_mu_;

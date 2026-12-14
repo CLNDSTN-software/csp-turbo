@@ -388,6 +388,7 @@ def main() -> None:
         ("CanvasRulerView::RebuildCache", 0x2FEF6C0, "kPrologueCanvasRulerRebuild"),
         ("PWBooth::ExecuteDrop", 0x1CA2010, "kPrologueBoothExecuteDrop"),
         ("PWBooth::OnDropView", 0x1CAC4D0, "kPrologueBoothOnDropView"),
+        ("PWBooth::SetCollapseState", 0x1CA7340, "kPrologueBoothSetCollapseState"),
         ("PWDock::OnChildRemoved", 0x1C7A2E0, "kPrologueDockOnChildRemoved"),
         ("PWToolManager::SetParamSLength", 0x04A8190, "kPrologueSetParamSLength"),
         ("PWToolManager::SetParamSLengthOnVData", 0x04A83B0, "kPrologueSetParamSLengthOnVData"),

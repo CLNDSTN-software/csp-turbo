@@ -965,6 +965,7 @@ inline bool flatten_stock_host_dock(
             // horizontal-split heights (118 / 128 / 42 px) and squashing sibling docks!
             if (has_places && place && new_places.size() > places_before) {
                 const int32_t outer_h = read_dockplace_dim(place, true /* height */);
+                const int32_t outer_w = read_dockplace_dim(place, false /* width */);
                 const size_t  k_leaf  = new_places.size() - places_before;
                 if (outer_h > 0 && k_leaf > 0u) {
                     const int32_t per = std::max<int32_t>(16, outer_h / static_cast<int32_t>(k_leaf));
@@ -973,6 +974,9 @@ inline bool flatten_stock_host_dock(
                         int32_t hj = per;
                         if (j + 1u == k_leaf && rem > 0) hj += rem;
                         write_dockplace_dim(new_places[places_before + j], true /* height */, hj);
+                        if (outer_w > 0) {
+                            write_dockplace_dim(new_places[places_before + j], false /* width */, outer_w);
+                        }
                     }
                 }
             }

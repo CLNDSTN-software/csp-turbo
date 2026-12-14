@@ -401,6 +401,11 @@ static constexpr uint8_t  kPrologueDockOnChildRemoved[19] = {
     0x48, 0x89, 0x54, 0x24, 0x10, 0x53, 0x55, 0x56, 0x57,
     0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x60
 };
+static constexpr uint64_t kRvaBoothSetCollapseState = 0x1CA7340ULL;
+static constexpr uint8_t  kPrologueBoothSetCollapseState[19] = {
+    0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x56, 0x41, 0x56, 0x49, 0x8D,
+    0x6B, 0xA1, 0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00
+};
 
 // v3.0 Engine 26: Scanline-Coherent AVX2 Nearest/Affine Viewport Resampler (0x14343AD50) - 15B branch-free, RIP-free
 static constexpr uint64_t kRvaViewportNearest = 0x34CCFB0ULL;
@@ -1202,6 +1207,7 @@ static InlineHookX64       g_tool_opt_do_layout_hook;
 static InlineHookX64       g_booth_ondrop_hook;
 static InlineHookX64       g_booth_execdrop_hook;
 static InlineHookX64       g_dock_childrem_hook;
+static InlineHookX64       g_booth_set_collapse_hook;
 static InlineHookX64       g_viewport_nearest_hook;
 static InlineHookX64       g_virt_alloc_hook;
 static InlineHookX64       g_virt_free_hook;
@@ -1576,9 +1582,10 @@ static SetParamSLengthFn           g_orig_set_param_slength    = nullptr;
 static SetParamSLengthOnVDataFn    g_orig_set_param_slength_vd = nullptr;
 static BrushSizeChangeDragFn       g_orig_brush_size_drag      = nullptr;
 static ToolOptCtrlDoLayoutFn       g_orig_tool_opt_do_layout   = nullptr;
-static VerticalPanelDockEngine::FnBoothOnDropView    g_orig_booth_ondrop   = nullptr;
-static VerticalPanelDockEngine::FnBoothExecuteDrop   g_orig_booth_execdrop = nullptr;
-static VerticalPanelDockEngine::FnDockOnChildRemoved g_orig_dock_childrem  = nullptr;
+static VerticalPanelDockEngine::FnBoothOnDropView    g_orig_booth_ondrop       = nullptr;
+static VerticalPanelDockEngine::FnBoothExecuteDrop   g_orig_booth_execdrop     = nullptr;
+static VerticalPanelDockEngine::FnDockOnChildRemoved g_orig_dock_childrem      = nullptr;
+static VerticalPanelDockEngine::FnBoothSetCollapse   g_orig_booth_set_collapse = nullptr;
 static SetCursorFn           g_orig_SetCursor            = nullptr;
 static TlTrackEffColorFn     g_orig_tl_track_eff_color   = nullptr;
 static TlFindTrackByLayerFn  g_orig_tl_find_track        = nullptr;
@@ -7387,6 +7394,12 @@ static void __fastcall detour_dock_on_child_removed(void* dock_this, vpanel::Boo
     const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
                     g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock;
     g_vertical_panel_dock.on_dock_child_removed(g_orig_dock_childrem, dock_this, removed_child_byval, on);
+}
+
+static void __fastcall detour_booth_set_collapse_state(void* booth_this, int32_t new_state) {
+    const bool on = g_live_enabled.load(std::memory_order_relaxed) &&
+                    g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock;
+    g_vertical_panel_dock.on_booth_set_collapse_state(g_orig_booth_set_collapse, booth_this, new_state, on);
 }
 
 // ============================================================================
@@ -16016,8 +16029,8 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     }
     // Feature 17 (v3.8.5, Experimental): Side-by-Side Panel Docking (Vertical Divider Splits)
     if (g_sym_table.require_engine("Feature 17 (Vertical Panel Docking)",
-            {"PWBooth::OnDropView", "PWBooth::ExecuteDrop", "PWDock::OnChildRemoved"},
-            {"PWDock::Create", "PWDock::InsertBefore", "PWDock::Append"},
+            {"PWBooth::OnDropView", "PWBooth::ExecuteDrop", "PWDock::OnChildRemoved", "PWBooth::SetCollapseState"},
+            {"PWDock::Create", "PWDock::InsertBefore", "PWDock::Append", "PWBooth::SetFlags"},
             {"DropViewEventSymAnchor"},
             {"PWDock.slots_beg", "PWDock.orient", "PWDock.flags"},
             {"PWDock", "PWBooth"},
@@ -16034,9 +16047,15 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         g_orig_booth_ondrop   = reinterpret_cast<VerticalPanelDockEngine::FnBoothOnDropView>(g_booth_ondrop_hook.trampoline());
         g_orig_booth_execdrop = reinterpret_cast<VerticalPanelDockEngine::FnBoothExecuteDrop>(g_booth_execdrop_hook.trampoline());
         g_orig_dock_childrem  = reinterpret_cast<VerticalPanelDockEngine::FnDockOnChildRemoved>(g_dock_childrem_hook.trampoline());
+        if (install_sym_hook(g_booth_set_collapse_hook, base, "PWBooth::SetCollapseState",
+                reinterpret_cast<void*>(&detour_booth_set_collapse_state),
+                kRvaBoothSetCollapseState, kPrologueBoothSetCollapseState, sizeof(kPrologueBoothSetCollapseState))) {
+            g_orig_booth_set_collapse = reinterpret_cast<VerticalPanelDockEngine::FnBoothSetCollapse>(
+                g_booth_set_collapse_hook.trampoline());
+        }
         ++active;
         if (!is_hot_reload) {
-            log_init("[CSP-Turbo v3.8.5] Side-by-Side Panel Docking ACTIVE: PWBooth::OnDropView + ExecuteDrop + PWDock::OnChildRemoved.");
+            log_init("[CSP-Turbo v3.8.5] Side-by-Side Panel Docking ACTIVE: PWBooth::OnDropView + ExecuteDrop + PWDock::OnChildRemoved + PWBooth::SetCollapseState.");
         }
     }
     // Engine 49v2: Universal WM_PAINT partial-row slab-zero guard (PWOffscreen::LockTile @ 0x3455C90)
