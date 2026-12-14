@@ -3041,6 +3041,11 @@ static CanvasSetZoomCoreFn       g_orig_canvas_set_zoom = nullptr;
 static CanvasSetRotationCoreFn   g_orig_canvas_set_rot  = nullptr;
 static RotateToolMouseDownFn     g_orig_rotate_tool_down = nullptr;
 static RotateToolMouseDragFn     g_orig_rotate_tool_drag = nullptr;
+// v1.0.4 Experimental: Wider double-tap to reset rotation (UI thread only: RotateTool input + SetRotationCore)
+static RotateDoubleTapDetector   g_rot_dtap;
+static bool                      g_rot_dtap_in_reset   = false;   // our own SetRotation(0) is in flight
+static void*                     g_rot_dtap_reset_view = nullptr; // CanvasView our last reset targeted (identity only)
+static uint32_t                  g_rot_dtap_log_budget = 8;       // first N events per generation go to the init log
 static ScreenBlitMtEngine        g_screen_blit_mt;
 // Engine 83 PR 1: process-wide DirectComposition owner (Canvas = Engine 82 / 72, Timeline = Engine 83).
 static CompositionHost           g_composition_host;
@@ -3738,6 +3743,9 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
         shift_line_pressure_engine().cancel_deferred();
+    }
+    if (!eff_on || g_cfg_ext.exp_rotate_double_tap_reset == 0) {
+        g_rot_dtap.clear(); // Stock Mode / option OFF: drop any pending tap so re-enabling starts clean
     }
 
     if (!live_on) {
@@ -10231,12 +10239,41 @@ static void __fastcall detour_canvas_set_zoom(
     );
 }
 
+// v1.0.4 Experimental: Wider double-tap to reset rotation. Off, Stock Mode, or Feature 6 missing
+// (no SetRotationCore trampoline) = 100% pass-through with the detector state cleared.
+static bool rot_dtap_enabled() noexcept {
+    return g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
+           g_cfg_ext.exp_rotate_double_tap_reset != 0 && g_orig_canvas_set_rot != nullptr;
+}
+
+static void rot_dtap_log(const char* what, double angle_deg) noexcept {
+    if (g_rot_dtap_log_budget == 0) return;
+    --g_rot_dtap_log_budget;
+    char msg[192]{};
+    std::snprintf(msg, sizeof(msg), "[CSP-Turbo v1.0.4] Rotate double-tap: %s (rotation was %.2f deg, radius %d px, window %d ms).",
+                  what, angle_deg, static_cast<int>(g_cfg_ext.rotate_double_tap_radius_px),
+                  static_cast<int>(g_cfg_ext.rotate_double_tap_window_ms));
+    log_init(msg);
+}
+
 static void __fastcall detour_canvas_set_rot(
     BoostSharedPtr* view_sp,
     double          angle_deg,
     int32_t         is_relative
 ) {
     const uint64_t now_ms = GetTickCount64();
+    // v1.0.4 Experimental: CSP's own tiny-box DoubleClick can fire for the same press our wider
+    // double tap already reset. Swallow that one duplicate SetRotation(0) on the same view.
+    if (is_relative == 0 && std::fabs(angle_deg) < 0.01 && !g_rot_dtap_in_reset && view_sp && rot_dtap_enabled()) {
+        const bool same_view = (view_sp->ptr != nullptr && view_sp->ptr == g_rot_dtap_reset_view);
+        if (g_rot_dtap.on_external_zero_reset(now_ms, g_cfg_ext.rotate_double_tap_window_ms, same_view)) {
+            RTDynamicCastVtableCache::sp_release(view_sp->ctrl); // callee-owned: release what CSP handed us
+            view_sp->ptr  = nullptr;
+            view_sp->ctrl = nullptr;
+            rot_dtap_log("swallowed CSP's duplicate double-click reset", 0.0);
+            return;
+        }
+    }
     g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
     g_gpu_vp_xform_active_until_ms.store(now_ms + 70ULL, std::memory_order_relaxed);
     const bool live = g_live_enabled.load(std::memory_order_relaxed);
@@ -10257,20 +10294,69 @@ static void __fastcall detour_canvas_set_rot(
 // FEATURE 7 DETOURS (v3.5.3): Rotate From Center of Mouse Drag Start
 //   RotateTool::MouseDown (0x1430C2B00) & RotateTool::MouseDrag (0x1430C2DB0)
 // ============================================================================
+// Reset rotation to 0 through the same hooked SetRotationCore path CSP's own DoubleClick uses
+// (0x31581D0 -> 0x2AEA6A0), so Smooth zoom and rotate glides it and OFF snaps it.
+static void rot_dtap_reset_to_zero(const BoostSharedPtr& view) noexcept {
+    if (!view.ptr) return;
+    g_rot_dtap_reset_view = view.ptr;
+    const double cur = g_smooth_viewport.current_rotation_deg(&view);
+    if (std::isfinite(cur) && std::fabs(smooth_wrap_angle_deg(cur)) < 0.01 && !g_smooth_viewport.rotation_glide_active()) {
+        rot_dtap_log("already at 0, nothing to do", cur);
+        return; // already upright: no redundant CSP redraw, no jitter
+    }
+    BoostSharedPtr tmp = view;
+    RTDynamicCastVtableCache::sp_addref(tmp.ctrl); // SetRotationCore consumes its by-value shared_ptr
+    g_rot_dtap_in_reset = true;
+    detour_canvas_set_rot(&tmp, 0.0, 0);
+    g_rot_dtap_in_reset = false;
+    rot_dtap_log("reset to 0", cur);
+}
+
 static void __fastcall detour_rotate_tool_down(
     void*    tool_state,
     void*    event_ctx,
     int32_t* out_handled
 ) {
+    // Double-tap detection runs first; CSP's own MouseDown always runs so its tool state
+    // (start point, start angle, snap prefs, MouseUp bookkeeping) stays coherent.
+    RotateTapVerdict dtap = RotateTapVerdict::PassThrough;
+    BoostSharedPtr   dtap_view{};
+    {
+        bool   on = rot_dtap_enabled() && event_ctx != nullptr;
+        double vx = 0.0, vy = 0.0;
+        if (on) {
+            const auto* ev = reinterpret_cast<const uint8_t*>(event_ctx);
+            dtap_view = *reinterpret_cast<const BoostSharedPtr*>(ev + 0x10);
+            vx = *reinterpret_cast<const double*>(ev + 0x60);
+            vy = *reinterpret_cast<const double*>(ev + 0x68);
+            on = (dtap_view.ptr != nullptr);
+        }
+        dtap = g_rot_dtap.on_down(on, GetTickCount64(), vx, vy,
+                                  g_cfg_ext.rotate_double_tap_radius_px, g_cfg_ext.rotate_double_tap_window_ms);
+    }
     const bool en = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.rotate_from_drag_start;
     g_smooth_viewport.on_rotate_tool_mouse_down(tool_state, event_ctx, en);
     g_orig_rotate_tool_down(tool_state, event_ctx, out_handled);
+    if (dtap == RotateTapVerdict::ResetRotation) {
+        rot_dtap_reset_to_zero(dtap_view); // the event still owns dtap_view: borrowed, not released
+    }
 }
 
 static void __fastcall detour_rotate_tool_drag(
     void* tool_state,
     void* event_ctx
 ) {
+    {
+        // Tap 2 of a double tap: swallow the rest of the press so the stored start angle can never
+        // twitch the canvas back. A real drag on tap 1 disqualifies it (consecutive drags never reset).
+        double vx = std::numeric_limits<double>::quiet_NaN(), vy = vx;
+        if (event_ctx) {
+            const auto* ev = reinterpret_cast<const uint8_t*>(event_ctx);
+            vx = *reinterpret_cast<const double*>(ev + 0x60);
+            vy = *reinterpret_cast<const double*>(ev + 0x68);
+        }
+        if (g_rot_dtap.on_drag(rot_dtap_enabled(), vx, vy)) return;
+    }
     const uint64_t now_ms = GetTickCount64();
     g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
     g_gpu_vp_xform_active_until_ms.store(now_ms + 70ULL, std::memory_order_relaxed);

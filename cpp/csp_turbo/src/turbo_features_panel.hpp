@@ -565,7 +565,7 @@ public:
     // EDIT box never triggers CSP global shortcuts (B/E/P/Space/etc.)!
     bool is_child_edit_hwnd(HWND h) const noexcept {
         if (!h || !panel_hwnd_ || !IsWindow(panel_hwnd_)) return false;
-        return (GetParent(h) == panel_hwnd_) && (GetDlgCtrlID(h) >= kEdtRuleNamePat && GetDlgCtrlID(h) <= kEdtSmoothSpeed);
+        return (GetParent(h) == panel_hwnd_) && (GetDlgCtrlID(h) >= kEdtRuleNamePat && GetDlgCtrlID(h) <= kEdtRotDtapPx);
     }
 
     void return_focus_to_host() const noexcept {
@@ -627,6 +627,7 @@ public:
             SetClassLongPtrW(panel_hwnd_, GCL_STYLE, static_cast<LONG_PTR>(cls_style & ~(CS_HREDRAW | CS_VREDRAW)));
         }
         for (auto& c : edit_cache_) c = {};
+        for (auto& c : s_edit_cache_tail_) c = {};
         refresh_theme_if_changed(true, false);
         sync_edits_from_cfg();
 
@@ -1602,6 +1603,9 @@ private:
         // v1.0.4 Experimental (Performance / Animation playback): render details beside CSP's playback FPS box
         // (control id appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
         kWChkExpFpsRenderDetails,
+        // v1.0.4 Experimental (Performance / Canvas and viewport): Wider double-tap to reset rotation
+        // (control id appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
+        kWChkExpRotDoubleTap,
     };
 
     enum EditId : int {
@@ -1615,6 +1619,7 @@ private:
         kEdtSlabPoolMb   = 9508,
         kEdtPlayTimerMs  = 9509,
         kEdtSmoothSpeed  = 9510,
+        kEdtRotDtapPx    = 9511, // v1.0.4: double-tap radius (px); keep last so is_child_edit_hwnd's range covers it
     };
 
     enum class WKind : uint8_t { GroupBox, CheckBox, DropDown, Button, Label, SubLabel, EditFrame, RuleList };
@@ -1828,6 +1833,7 @@ private:
         // WritePrivateProfileStringW (4.2s UI freeze on load/dock AND overwrote composite_cache_mb!).
         suppress_edit_notify_ = true;
         for (auto& c : edit_cache_) c = {};
+        for (auto& c : s_edit_cache_tail_) c = {};
         auto make_edit = [&](int id, const wchar_t* text, bool numeric) {
             DWORD st = WS_CHILD | WS_CLIPSIBLINGS | ES_AUTOHSCROLL | (numeric ? ES_NUMBER : 0);
             HWND e = CreateWindowExW(0, L"EDIT", text, st, -64, -64, 40, 16,
@@ -1851,6 +1857,7 @@ private:
         make_edit(kEdtSlabPoolMb, L"384", true);
         make_edit(kEdtPlayTimerMs, L"1", true);
         make_edit(kEdtSmoothSpeed, L"11", true);
+        make_edit(kEdtRotDtapPx, L"36", true);
         sync_edits_from_cfg();
         suppress_edit_notify_ = false;
     }
@@ -1919,6 +1926,8 @@ private:
         SetDlgItemTextW(panel_hwnd_, kEdtPlayTimerMs, b);
         std::swprintf(b, 32, L"%u", cfg_.smooth_zoom_speed);
         SetDlgItemTextW(panel_hwnd_, kEdtSmoothSpeed, b);
+        std::swprintf(b, 32, L"%d", static_cast<int>(std::clamp<int32_t>(live_ext().rotate_double_tap_radius_px, 8, 120)));
+        SetDlgItemTextW(panel_hwnd_, kEdtRotDtapPx, b);
         suppress_edit_notify_ = false;
     }
 
@@ -2491,13 +2500,17 @@ private:
             {
                 const int on = (get_checkbox_value(kWChkSmoothViewport) ? 1 : 0) +
                                (get_checkbox_value(kWChkRotDragPivot) ? 1 : 0) +
+                               (get_checkbox_value(kWChkExpRotDoubleTap) ? 1 : 0) +
                                (get_checkbox_value(kWChkFastViewMerged) ? 1 : 0);
-                if (begin_section(kWSecPerfView, L"Canvas and viewport", false, kWNone, on, 3, g0)) {
+                if (begin_section(kWSecPerfView, L"Canvas and viewport", false, kWNone, on, 4, g0)) {
                     add_chk_num(kWChkSmoothViewport, L"Smooth zoom and rotate", kEdtSmoothSpeed, 46, L"speed", 38);
                     add_help(L"Glides between zoom levels. 4 is slow, 11 is quick, 45 is instant.", ix, y, iw, 22, 6);
 
                     add_chk(kWChkRotDragPivot, L"Rotate around where the drag starts", ix, y, iw); y += 20;
                     add_help(L"Turn off to rotate around the canvas center, as CSP does.", ix, y, iw, 22, 6);
+
+                    add_chk_num(kWChkExpRotDoubleTap, L"Wider double-tap to reset rotation", kEdtRotDtapPx, 40, L"px", 20, true /* experimental */);
+                    add_help(L"Widens the tap area (px) when double-tapping with mouse or stylus while rotating (R or Shift+Space).", ix, y, iw, 22, 6);
 
                     add_chk(kWChkFastViewMerged, L"Fast pan, zoom and rotate", ix, y, iw); y += 20;
                     add_help(L"Uses every CPU core to redraw the canvas as it moves. Turn off if guides or overlays flicker.", ix, y, iw, 22, 4);
@@ -2674,11 +2687,11 @@ private:
         static constexpr int kAllEdits[] = {
             kEdtRuleNamePat, kEdtSmartGap, kEdtHistDebounce, kEdtHistIdleSec,
             kEdtHistBudgetMb, kEdtHistRetDays, kEdtCompCacheMb, kEdtSlabPoolMb, kEdtPlayTimerMs,
-            kEdtSmoothSpeed
+            kEdtSmoothSpeed, kEdtRotDtapPx
         };
         bool any_changed = false;
         HDWP hdwp = nullptr;
-        for (size_t idx = 0; idx < 10; ++idx) {
+        for (size_t idx = 0; idx < sizeof(kAllEdits) / sizeof(kAllEdits[0]); ++idx) {
             const int eid = kAllEdits[idx];
             HWND ed = GetDlgItem(panel_hwnd_, eid);
             if (!ed) continue;
@@ -2703,14 +2716,15 @@ private:
                 eh = visible ? std::max(10, sy1 - sy0) : 16;
             }
             // Skip Win32 DeferWindowPos if this edit's visibility & rect are unchanged (kills resize/dock stutter!)
-            auto& prev = edit_cache_[idx];
+            // edit_cache_[10] is Gen-0 member layout: edits past it use the static side cache.
+            auto& prev = (idx < 10) ? edit_cache_[idx] : s_edit_cache_tail_[(idx - 10) % kEditCacheTail];
             if (prev.init && prev.visible == visible &&
                 (!visible || (prev.x == ex && prev.y == ey && prev.w == ew && prev.h == eh))) {
                 continue;
             }
             prev = { true, visible, ex, ey, ew, eh };
             any_changed = true;
-            if (!hdwp) hdwp = BeginDeferWindowPos(10);
+            if (!hdwp) hdwp = BeginDeferWindowPos(static_cast<int>(sizeof(kAllEdits) / sizeof(kAllEdits[0])));
             const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW |
                                (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
             if (hdwp) {
@@ -2779,6 +2793,7 @@ private:
             case kWChkExpGpuPlayback:              return live_ext().exp_gpu_playback;
             case kWChkExpGpuTimeline:              return live_ext().exp_gpu_timeline;
             case kWChkExpFpsRenderDetails:         return live_ext().exp_fps_render_details;
+            case kWChkExpRotDoubleTap:             return live_ext().exp_rotate_double_tap_reset != 0;
             case kWChkExpViewportSuite: {
                 const auto& e = live_ext();
                 return e.exp_viewport_bilinear_scanline || e.exp_viewport_120fps_pacer ||
@@ -2946,6 +2961,7 @@ private:
             case kWChkExpGpuPlayback:              if (auto* e = live_ext_mut()) e->exp_gpu_playback = !e->exp_gpu_playback; break;
             case kWChkExpGpuTimeline:              if (auto* e = live_ext_mut()) e->exp_gpu_timeline = !e->exp_gpu_timeline; break;
             case kWChkExpFpsRenderDetails:         if (auto* e = live_ext_mut()) e->exp_fps_render_details = !e->exp_fps_render_details; break;
+            case kWChkExpRotDoubleTap:             if (auto* e = live_ext_mut()) e->exp_rotate_double_tap_reset = e->exp_rotate_double_tap_reset ? 0u : 1u; break;
             case kWChkExpViewportSuite: {
                 if (auto* e = live_ext_mut()) {
                     const bool nv = !get_checkbox_value(kWChkExpViewportSuite);
@@ -3675,6 +3691,10 @@ private:
         cfg_.tile_slab_pool_mb           = get_edit_u32(kEdtSlabPoolMb,   cfg_.tile_slab_pool_mb,           32,  2048);
         cfg_.playback_timer_ms           = get_edit_u32(kEdtPlayTimerMs,  cfg_.playback_timer_ms,           1,   10);
         cfg_.smooth_zoom_speed           = get_edit_u32(kEdtSmoothSpeed,  cfg_.smooth_zoom_speed,           4,   45);
+        if (auto* e = live_ext_mut()) {
+            const uint32_t cur = static_cast<uint32_t>(std::clamp<int32_t>(e->rotate_double_tap_radius_px, 8, 120));
+            e->rotate_double_tap_radius_px = static_cast<int32_t>(get_edit_u32(kEdtRotDtapPx, cur, 8, 120));
+        }
         commit_live(false);
     }
 
@@ -4518,7 +4538,7 @@ private:
                     if (id == kEdtSmartGap || id == kEdtHistDebounce || id == kEdtHistIdleSec ||
                         id == kEdtHistBudgetMb || id == kEdtHistRetDays ||
                         id == kEdtCompCacheMb || id == kEdtSlabPoolMb || id == kEdtPlayTimerMs ||
-                        id == kEdtSmoothSpeed) {
+                        id == kEdtSmoothSpeed || id == kEdtRotDtapPx) {
                         self->sync_edits_and_commit();
                     }
                 }
@@ -4976,6 +4996,9 @@ private:
     bool                      tools_loaded_   = false;
     struct EditCacheEntry { bool init = false; bool visible = false; int x = 0, y = 0, w = 0, h = 0; };
     EditCacheEntry            edit_cache_[10]{};
+    // Edits beyond the Gen-0 edit_cache_[10] (static: zero TurboFeaturesPanel layout change).
+    static constexpr size_t   kEditCacheTail = 4;
+    static inline EditCacheEntry s_edit_cache_tail_[kEditCacheTail]{};
     HCURSOR                   arrow_cursor_   = nullptr;
     int                       last_wm_size_w_ = 0;
     int                       last_wm_size_h_ = 0;
