@@ -261,7 +261,9 @@ public:
         if (!swap_) return E_UNEXPECTED;
         if (wait_h_) {
             const DWORD w = WaitForSingleObject(wait_h_, allow_skip ? 0u : 100u);
-            if (w == WAIT_TIMEOUT && allow_skip) return DXGI_ERROR_WAS_STILL_DRAWING;
+            if (w != WAIT_OBJECT_0) {
+                return (w == WAIT_TIMEOUT) ? DXGI_ERROR_WAS_STILL_DRAWING : E_FAIL;
+            }
             DXGI_PRESENT_PARAMETERS pp{};
             return swap_->Present1(0u, 0u, &pp);
         }
@@ -371,7 +373,7 @@ private:
             if (SUCCEEDED(hr) && swap_ && (scd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
                 IDXGISwapChain2* sc2 = nullptr;
                 if (SUCCEEDED(swap_->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sc2))) && sc2) {
-                    sc2->SetMaximumFrameLatency(1u);
+                    sc2->SetMaximumFrameLatency(2u);
                     wait_h_ = sc2->GetFrameLatencyWaitableObject();
                     sc2->Release();
                 }

@@ -29588,6 +29588,50 @@ static int run_e83_pr3_timeline_pan_zoom_tests() {
             "T3-6 any new non-null CSP cache (even at the freed overscan's address) forces a re-harvest");
     }
 
+    // ---- T3-7: pan flicker prevention (unmounted exact Frame 0, aligned PanMiss reserve, blit_done filter) ----
+    {
+        tlg::LeaseConfig cfg{};
+        tlg::LeaseState st{};
+        tlg::LiveSample ls = sample(0, 0, 900, 260);
+        ls.body.sx = ls.ruler_key.sx = 3000; ls.body.sy = 200;
+        ls.body.lw = ls.rects.clip.right - ls.rects.clip.left;
+        ls.body.lh = ls.rects.clip.bottom - ls.rects.clip.top;
+        uint64_t now = 80000;
+        tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.scroll = true;
+        tlg::lease_step(st, cfg, n);
+        n.now_ms = now + 8; tlg::lease_step(st, cfg, n);
+        now += 8;
+        // Frame 0 while visual is NOT yet mounted: both Ruler and Body must plan pad=0 (exact viewport) so gc never
+        // receives shifted overscan pixels before DComp covers the claim area.
+        tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = now;
+        d.visual_mounted = false;
+        const tlg::LeaseAction a0 = tlg::lease_step(st, cfg, d);
+        chk(a0.start_lease && a0.harvest && !a0.plan.any(),
+            "T3-7 unmounted Frame 0 Ruler plans exact viewport (pad=0, no shifted gc write)");
+        harvest_sim(st, cfg, ls, View::Ruler, a0);
+        d.view = View::Clip;
+        const tlg::LeaseAction a1 = tlg::lease_step(st, cfg, d);
+        chk(a1.harvest && !a1.plan.any(),
+            "T3-7 unmounted Frame 0 Body plans exact viewport (pad=0, no shifted gc write)");
+        harvest_sim(st, cfg, ls, View::Clip, a1);
+        // Frame 1 once visual IS mounted and pan moves +8px: BOTH views miss together, reserve balanced X overscan,
+        // and plan identical directional padding (pad_r=1024, pad_l=256).
+        now += 8;
+        ls.body.sx += 8; ls.ruler_key.sx += 8;
+        tlg::LeaseEvent d1{}; d1.kind = tlg::EvKind::Draw; d1.view = View::Ruler; d1.sample = &ls; d1.now_ms = now;
+        d1.visual_mounted = true;
+        const tlg::LeaseAction r1 = tlg::lease_step(st, cfg, d1);
+        const tlg::OverscanInput ri1 = tlg::overscan_input(st, cfg, ls, View::Ruler);
+        harvest_sim(st, cfg, ls, View::Ruler, r1);
+        d1.view = View::Clip;
+        const tlg::LeaseAction b1 = tlg::lease_step(st, cfg, d1);
+        harvest_sim(st, cfg, ls, View::Clip, b1);
+        chk(ri1.reserve_other_pad && r1.plan.pad_r == tlg::kOvAheadX && r1.plan.pad_l == tlg::kOvBehindX &&
+            b1.plan.pad_r == tlg::kOvAheadX && b1.plan.pad_l == tlg::kOvBehindX &&
+            st.ruler_ov.base_sx == st.body_ov.base_sx,
+            "T3-7 mounted Frame 1 PanMiss reserves balanced X overscan and aligns Ruler & Body windows");
+    }
+
     if (ctx) ctx->Release();
     if (dev) dev->Release();
     if (fails == 0) std::printf("  [PASS] E83 PR 3: overscan plan / DPI / VRAM, overscan golden (bit-exact), pan lease lifecycle, continuous zoom, present guard, cache-clear safety\n");
