@@ -601,8 +601,11 @@ public:
         out_bgra.clear();
         out_w = out_h = out_canvas_w = out_canvas_h = 0;
         auto ax = get_aux();
+        const bool prev_tm = ax->test_mode.exchange(true, std::memory_order_acq_rel);
         PendingPreviewFrame pf{};
-        if (!capture_live_preview_frame_on_ui_thread(ax.get(), root_layer, doc_id, {}, pf, budget_us)) {
+        const bool ok = capture_live_preview_frame_on_ui_thread(ax.get(), root_layer, doc_id, {}, pf, budget_us);
+        ax->test_mode.store(prev_tm, std::memory_order_release);
+        if (!ok) {
             return false;
         }
         out_w        = pf.w;

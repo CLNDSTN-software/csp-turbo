@@ -4364,7 +4364,7 @@ public:
             return guard;
         }
 
-        if (!ensure_engine_ready(presenter) || !rearm_vram_budget(presenter)) {
+        if (!ensure_engine_ready(presenter, cw, ch) || !rearm_vram_budget(presenter, cw, ch)) {
             return guard;
         }
 
