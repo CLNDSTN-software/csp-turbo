@@ -8868,6 +8868,77 @@ static int run_wave_b_audit_tests() {
                 ov_pres.record_gpu_overlay_line(10.f, 20.f, 300.f, 20.f, clip, 1, 255, 255, 255, 255, ov_off);
                 ov_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 2000, 2000, 256, win_off);
                 ok = ok && (ov_pres.recorded_overlay_lines().size() == 2u);
+
+                // Viewport overlay text capture lifecycle (FPS readout: commit, purge, cache hit, & real D3D11 GPU draw)
+                ov_pres.begin_gpu_vp_overlay_capture();
+                const int32_t fps_clip[4] = { 120, 90, 220, 120 };
+                ok = ok && ov_pres.record_gpu_overlay_text(
+                    130.f, 95.f, fps_clip, L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, ov_off);
+                ok = ok && (ov_pres.recorded_overlay_text_count() == 1u) && (ov_pres.text_sprite_cache_misses() == 1u);
+                // Re-recording the exact same string hits the LRU text sprite cache (0 new misses)
+                ok = ok && ov_pres.record_gpu_overlay_text(
+                    130.f, 95.f, fps_clip, L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, ov_off);
+                ok = ok && (ov_pres.text_sprite_cache_hits() == 1u) && (ov_pres.text_sprite_cache_misses() == 1u);
+                // Commit ov_off -> win_off with offset (+10, +20) & opacity 128 (~50%)
+                ov_pres.commit_gpu_overlay_slot(ov_off, 10, 20, 0, 0, 2000, 2000, 128, win_off);
+                // Purge ov_off removes uncommitted text on ov_off without touching committed text on win_off
+                ok = ok && ov_pres.record_gpu_overlay_text(
+                    10.f, 10.f, clip, L"temp", 4, 0, 0, 0, nullptr, nullptr, 255, 0, 0, 255, ov_off);
+                ov_pres.purge_gpu_overlay_slot(ov_off);
+                ok = ok && (ov_pres.recorded_overlay_text_count() == 2u);
+                if (ov_pres.recorded_overlay_text_count() == 2u) {
+                    const auto& t0 = ov_pres.recorded_overlay_texts()[0];
+                    ok = ok && (t0.target_off == win_off) && (std::fabs(t0.x - 140.f) < 0.01f) &&
+                               (std::fabs(t0.y - 115.f) < 0.01f) && (((t0.rgba >> 24) & 0xFFu) == ((255u * 128u) >> 8));
+                }
+
+                // Real headless D3D11 render: non-zero scope_rc offset (100, 50), bright green guide line across
+                // the box, semi-transparent grey FPS pill drawn directly on window_off (must sit ABOVE the line),
+                // and white "24.0 fps" text clipped cleanly inside the box (must sit ABOVE the grey pill).
+                D3D11FlipPresenter gpu_txt_pres;
+                gpu_txt_pres.begin_gpu_vp_overlay_capture();
+                GpuViewportFrameParams tp{};
+                tp.active = true;
+                tp.all_surround = true;
+                tp.surround_rgb[0] = 32; tp.surround_rgb[1] = 32; tp.surround_rgb[2] = 32;
+                tp.window_off = win_off;
+                tp.clip_x0 = 100; tp.clip_y0 = 50; tp.clip_x1 = 356; tp.clip_y1 = 178;
+                const int32_t pill_rc[4] = { 210, 130, 340, 166 };
+                // Guide line on ov_off (committed to win_off, on_window_off=false) runs horizontally through the pill
+                gpu_txt_pres.record_gpu_overlay_line(110.f, 148.f, 350.f, 148.f, tp.clip_x0 ? pill_rc : clip, 2, 0, 255, 0, 255, ov_off);
+                gpu_txt_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 100, 50, 356, 178, 256, win_off);
+                // Direct window_off grey pill RGBA(0x66, 0x66, 0x66, 0xAA) + white "24.0 fps" text inside pill_rc
+                gpu_txt_pres.record_gpu_overlay_rect(pill_rc[0], pill_rc[1], pill_rc[2], pill_rc[3], 0x66, 0x66, 0x66, 0xAA, win_off, true);
+                gpu_txt_pres.record_gpu_overlay_text(218.f, 138.f, pill_rc, L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
+                // Also test clipping: text positioned outside pill_rc must produce zero white pixels at (110, 60)
+                const int32_t tiny_clip[4] = { 210, 130, 212, 132 };
+                gpu_txt_pres.record_gpu_overlay_text(108.f, 58.f, tiny_clip, L"CLIPPED", 7, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
+                std::vector<uint32_t> fb_bgra;
+                if (gpu_txt_pres.debug_render_gpu_vp_overlays_to_bgra(tp, D3D11FlipRect{ 100, 50, 356, 178 }, fb_bgra)) {
+                    const int32_t fw = 256;
+                    // 1. Background outside pill at RT (10, 10) == window (110, 60) stays dark surround (32,32,32) (clipped text did not leak!)
+                    const uint32_t bg_px = fb_bgra[10u * fw + 10u];
+                    const uint8_t bg_b = bg_px & 0xFFu, bg_g = (bg_px >> 8) & 0xFFu, bg_r = (bg_px >> 16) & 0xFFu;
+                    ok = ok && (bg_r <= 36u && bg_g <= 36u && bg_b <= 36u);
+                    // 2. Inside pill at RT (114..236, 82..114) count bright white glyph pixels (R,G,B >= 180) and grey pill pixels
+                    int white_glyph_px = 0;
+                    int grey_pill_px   = 0;
+                    for (int y = 82; y < 114; ++y) {
+                        for (int x = 114; x < 236; ++x) {
+                            const uint32_t px = fb_bgra[static_cast<size_t>(y) * fw + static_cast<size_t>(x)];
+                            const uint8_t b = px & 0xFFu, g = (px >> 8) & 0xFFu, r = (px >> 16) & 0xFFu;
+                            if (r >= 180u && g >= 180u && b >= 180u) ++white_glyph_px;
+                            else if (r >= 70u && r <= 115u && g >= 70u && g <= 115u && b >= 70u && b <= 115u) ++grey_pill_px;
+                        }
+                    }
+                    // 3. Z-order check on the green guide line row y=98 (window y=148) inside the pill (right side x=230 where no text):
+                    //    green (0,255,0) covered by grey pill (102,102,102,a=170) -> G ~= 102*0.667 + 255*0.333 ~= 153 (< 190, NOT pure 255 green!)
+                    const uint32_t z_px = fb_bgra[98u * fw + 230u];
+                    const uint8_t z_r = (z_px >> 16) & 0xFFu, z_g = (z_px >> 8) & 0xFFu;
+                    ok = ok && (white_glyph_px >= 25) && (grey_pill_px >= 500) && (z_r >= 55u) && (z_g < 190u);
+                    ok = ok && (gpu_txt_pres.gpu_vp_texts_count() >= 1u);
+                }
+                gpu_txt_pres.shutdown(false);
             }
 
             // Engine 75v4 TimelinePanelBBoxGuard: requires strict 2D containment inside visible Timeline!

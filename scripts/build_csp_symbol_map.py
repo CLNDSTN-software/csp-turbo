@@ -65,6 +65,7 @@ SEED_HOOKS = {
     "InvalidateRectInner":             (0x1B6F5A5, 14),
     "ShowWindowInner":                 (0x1B71045, 15),
     "GetMonitorInfoAndDpi":            (0x1B817B0, 15),
+    "PWFont::DrawTextCore":            (0x1B85A50, 15),
     "GDITextRenderInner":              (0x1B89071, 18),
     "GDITextMeasure":                  (0x1B896A0, 20),
     "AddFontResourceExW_Loop":         (0x1B8AAA0, 18),
