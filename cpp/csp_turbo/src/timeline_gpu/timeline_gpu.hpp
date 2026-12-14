@@ -73,6 +73,7 @@ public:
         HWND     (*main_hwnd)(void* ctx) = nullptr;
         bool     (*temp_loop)(void* ctx, const RECT& ruler_dev, double fw, int32_t sx, DpiScale s, TempLoopPrims& out) = nullptr;
         DWORD    (*ui_tid)(void* ctx) = nullptr;
+        bool     (*external_limiter)(void* ctx) = nullptr;                  // true when external Present1 limiter is loaded
         TIMERPROC timer_proc = nullptr;                                     // dllmain proc (enters ScopedPureUiOverlayOp)
     };
     struct Settings {
@@ -199,6 +200,7 @@ public:
         ev.sample = &s;
         ev.now_ms = now;
         ev.gesture_now = gesture;
+        ev.visual_mounted = lease_.mounted() || handoff_.valid();
         if (ev.view == View::Ruler || ev.view == View::Clip) {
             if (st_.phase == tlg::Phase::Leased && s.valid) {
                 if (which == View::Ruler && st_.ruler_valid && !s.ruler_key.matches_harvested(st_.ruler_key, st_.ruler_ov))
@@ -280,6 +282,12 @@ public:
             teardown(/*release_vram=*/false);
             return false;
         }
+        // Unrelated non-Timeline GDI blits (canvas / other panels) must not trigger Timeline renders or consume
+        // waitable swapchain slots when no Timeline draw, dirty frame, or deferred present is pending.
+        if (lease_.mounted() && !pending_present_ && !frame_dirty_ && !paint_skipped_ &&
+            b.has_rc && last_geom_.ok && tlg::rc_empty(tlg::rc_intersect(b.rc, last_geom_.visual))) {
+            return true;
+        }
         // A view CSP did not redraw this paint still has a valid cache of its own: harvest it directly.
         if (has_sample_ && !st_.body_valid && last_sample_.body.cache) harvest(View::Clip, last_sample_.clip);
         if (has_sample_ && !st_.ruler_valid && last_sample_.ruler_cache) harvest(View::Ruler, last_sample_.ruler);
@@ -306,6 +314,7 @@ public:
     // After the GDI blit of the paint completed (handoff finish point, P0-4 b). Also runs the ParityProbe.
     void on_window_blit_done(const WindowBlit& b) noexcept {
         if (!inited_ || st_.phase != tlg::Phase::Handoff || b.hwnd != lease_hwnd_ || !b.has_rc) return;
+        if (handoff_claims_.n > 0u && tlg::rc_empty(tlg::rc_intersect(b.rc, bounds_of(handoff_claims_)))) return;
         if (n_cover_ < 8u) cover_[n_cover_++] = b.rc;
         tlg::LeaseEvent ev{};
         ev.kind = tlg::EvKind::BlitDone;
@@ -346,31 +355,7 @@ public:
             } else {
                 // Flush any deferred backbuffer once the VBlank window opens (or user paused >= 16 ms).
                 if (st_.phase == tlg::Phase::Leased && lease_.mounted() && pending_present_ && renderer_.has_frame()) {
-                    LARGE_INTEGER now_q{}; QueryPerformanceCounter(&now_q);
-                    const uint64_t el_us = qpc_elapsed_us(last_present_qpc_, now_q.QuadPart);
-                    const bool ready_to_flush = (pace_period_us_ == 0ULL) || (el_us + 1500ULL >= pace_period_us_);
-                    if (ready_to_flush) {
-                        in_render_.store(true, std::memory_order_release);
-                        const HRESULT phr = renderer_.present(/*allow_skip=*/true);
-                        in_render_.store(false, std::memory_order_release);
-                        if (SUCCEEDED(phr)) {
-                            LARGE_INTEGER done_q{}; QueryPerformanceCounter(&done_q);
-                            last_present_qpc_ = done_q.QuadPart;
-                            pending_present_ = false;
-                            frame_dirty_ = false;
-                            last_key_ = pending_key_;
-                            last_use_ms_ = now_ms;
-                            stats_.presents.fetch_add(1, std::memory_order_relaxed);
-                            if (tlg::within(now_ms, st_.last_scroll_ms, lcfg_.settle_ms) || last_sample_.pan_drag) {
-                                stats_.pan_presents.fetch_add(1, std::memory_order_relaxed);
-                            }
-                        } else if (phr != DXGI_ERROR_WAS_STILL_DRAWING) {
-                            stats_.present_fails.fetch_add(1, std::memory_order_relaxed);
-                            if (is_device_lost_hr(phr) && deps_.device_lost) deps_.device_lost(deps_.ctx, phr);
-                            else if (deps_.host) deps_.host->report_hr(phr);
-                            force_stock_gate(tlg::kGateDevice, now_ms);
-                        }
-                    }
+                    flush_pending_present(now_ms, /*check_pace=*/true);
                 }
                 if (st_.phase != tlg::Phase::Stock) {
                     tlg::LeaseEvent ev{};
@@ -556,6 +541,16 @@ private:
 
     bool render_and_present(uint64_t now, bool from_overlay) noexcept {
         if (!has_sample_ || !st_.body_valid || !st_.ruler_valid) return false;
+        // Verify BOTH harvested sources cover the live scroll/zoom state before rendering: never clamp a lagging
+        // view's sample window to its old overscan edge and present a sheared Ruler-vs-Body frame!
+        const bool ruler_fresh = last_sample_.ruler_key.matches_harvested(st_.ruler_key, st_.ruler_ov);
+        const bool body_fresh  = last_sample_.body.matches_harvested(st_.body_key, st_.body_ov) &&
+                                 st_.body_key.cache != nullptr;
+        if (!ruler_fresh || !body_fresh) {
+            if (!ruler_fresh) tlg::csp::invalidate_view_seh(helpers_, last_sample_.ruler);
+            if (!body_fresh)  tlg::csp::invalidate_view_seh(helpers_, last_sample_.clip);
+            return !from_overlay && lease_.mounted();
+        }
         int32_t rcw = 0, rch = 0, bcw = 0, bch = 0;
         renderer_.source_dims(tlg::Renderer::Src::Ruler, rcw, rch);
         renderer_.source_dims(tlg::Renderer::Src::Body, bcw, bch);
@@ -600,13 +595,15 @@ private:
         LARGE_INTEGER t0{}, t_c{}, t_p{}, t1{};
         QueryPerformanceCounter(&t0);
         in_render_.store(true, std::memory_order_release);
+        IDXGISwapChain1* const prev_sc = renderer_.swap_chain();
         bool ok = renderer_.ensure_pipeline(d.dev, d.gen) && renderer_.ensure_frame(d.dev, vw, vh, /*want_swapchain=*/true) &&
                   renderer_.render(d.ctx, f) && SUCCEEDED(renderer_.copy_to_backbuffer(d.ctx));
+        const bool sc_changed = (renderer_.swap_chain() != prev_sc);
         QueryPerformanceCounter(&t_c);
         HRESULT hr = S_OK;
         bool reshaped = false;
         if (ok) {
-            if (!lease_.valid()) {
+            if (!lease_.valid() || sc_changed) {
                 RECT claims[8]{};
                 for (uint8_t i = 0; i < g.claims.n; ++i) claims[i] = g.claims.r[i];
                 HRESULT ahr = S_OK;
@@ -614,6 +611,7 @@ private:
                                              g.visual, claims, g.claims.n, &ahr, &TimelineGpu::host_invalidate_cb, this);
                 lease_started_ = lease_.valid();
                 ok = lease_started_;
+                reshaped = ok;
             } else if (!(g == last_geom_)) {
                 RECT claims[8]{};
                 for (uint8_t i = 0; i < g.claims.n; ++i) claims[i] = g.claims.r[i];
@@ -624,11 +622,12 @@ private:
         bool busy_skip = false;
         if (ok) {
             // Once mounted (and not reshaping), avoid calling Present1 inside a known DWM/VBlank blocking window
-            // (e.g. a maximized window whose frame overlaps a 60Hz secondary monitor). The backbuffer already holds
-            // the latest rendered frame; the next paint past the VBlank boundary (or the 16ms tick on pause) submits it.
+            // (e.g. a maximized window whose frame overlaps a 60Hz secondary monitor). Skip artificial pace throttling
+            // when an external Present1 limiter is loaded so DXGI's waitable object alone paces frames cleanly.
             const bool allow_skip = lease_.mounted() && !reshaped;
-            if (pace_period_us_ > 0ULL && now > last_pace_cal_ms_ && (now - last_pace_cal_ms_) > 15000ULL) {
-                pace_period_us_ = 0ULL;   // periodically re-probe in case the window moved off a slower display
+            const bool ext_lim = deps_.external_limiter && deps_.external_limiter(deps_.ctx);
+            if (ext_lim || (pace_period_us_ > 0ULL && now > last_pace_cal_ms_ && (now - last_pace_cal_ms_) > 15000ULL)) {
+                pace_period_us_ = 0ULL;
             }
             const uint64_t since_prev_us = (last_present_qpc_ > 0) ? qpc_elapsed_us(last_present_qpc_, t_c.QuadPart) : UINT64_MAX;
             if (allow_skip && pace_period_us_ > 0ULL && since_prev_us + 250ULL < pace_period_us_) {
@@ -664,10 +663,16 @@ private:
             stats_.present_busy_skips.fetch_add(1, std::memory_order_relaxed);
             pending_present_ = true;
             pending_key_ = key;
+            pending_geom_ = g;
+            pending_cursor_ = last_sample_.cursor;
+            pending_loop_ = loop;
+            pending_frame_ = f;
             frame_dirty_ = true;
         } else {
-            // Self-calibrate the DWM retirement period if Present1 blocked (> 2.5 ms) waiting on VBlank.
-            if (us_p > 2500ULL && last_present_qpc_ > 0) {
+            // Self-calibrate the DWM retirement period if Present1 blocked (> 2.5 ms) waiting on VBlank
+            // (skipped when an external frame limiter is active, which otherwise locks us below display rate).
+            const bool ext_lim = deps_.external_limiter && deps_.external_limiter(deps_.ctx);
+            if (!ext_lim && us_p > 2500ULL && last_present_qpc_ > 0) {
                 const uint64_t period = qpc_elapsed_us(last_present_qpc_, t_p.QuadPart);
                 if (period >= 5000ULL && period <= 25000ULL) {
                     pace_period_us_ = period;
@@ -682,12 +687,12 @@ private:
             pending_present_ = false;
             presented_ = true;
             last_key_ = key;
+            last_geom_ = g;
+            last_cursor_ = last_sample_.cursor;
+            last_loop_ = loop;
+            last_frame_ = f;
             frame_dirty_ = false;
         }
-        last_geom_ = g;
-        last_cursor_ = last_sample_.cursor;
-        last_loop_ = loop;
-        last_frame_ = f;
         last_use_ms_ = now;
         (void)from_overlay;
         report_vram();
@@ -738,7 +743,44 @@ private:
         if (hwnd && IsWindow(hwnd)) InvalidateRect(hwnd, &rc, FALSE);
     }
 
+    void flush_pending_present(uint64_t now_ms, bool check_pace) noexcept {
+        if (!pending_present_ || !lease_.mounted() || !renderer_.has_frame()) return;
+        if (check_pace && pace_period_us_ > 0ULL) {
+            LARGE_INTEGER now_q{}; QueryPerformanceCounter(&now_q);
+            const uint64_t el_us = qpc_elapsed_us(last_present_qpc_, now_q.QuadPart);
+            if (el_us + 1500ULL < pace_period_us_) return;
+        }
+        in_render_.store(true, std::memory_order_release);
+        const HRESULT phr = renderer_.present(/*allow_skip=*/true);
+        in_render_.store(false, std::memory_order_release);
+        if (SUCCEEDED(phr)) {
+            LARGE_INTEGER done_q{}; QueryPerformanceCounter(&done_q);
+            last_present_qpc_ = done_q.QuadPart;
+            pending_present_ = false;
+            frame_dirty_ = false;
+            presented_ = true;
+            last_key_ = pending_key_;
+            last_geom_ = pending_geom_;
+            last_cursor_ = pending_cursor_;
+            last_loop_ = pending_loop_;
+            last_frame_ = pending_frame_;
+            last_use_ms_ = now_ms;
+            stats_.presents.fetch_add(1, std::memory_order_relaxed);
+            if (tlg::within(now_ms, st_.last_scroll_ms, lcfg_.settle_ms) || last_sample_.pan_drag) {
+                stats_.pan_presents.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (phr != DXGI_ERROR_WAS_STILL_DRAWING) {
+            stats_.present_fails.fetch_add(1, std::memory_order_relaxed);
+            if (is_device_lost_hr(phr) && deps_.device_lost) deps_.device_lost(deps_.ctx, phr);
+            else if (deps_.host) deps_.host->report_hr(phr);
+            force_stock_gate(tlg::kGateDevice, now_ms);
+        }
+    }
+
     void do_begin_handoff(uint64_t now) noexcept {
+        if (pending_present_ && lease_.mounted() && renderer_.has_frame()) {
+            flush_pending_present(now, /*check_pace=*/false);
+        }
         pending_present_ = false;
         handoff_claims_ = lease_.valid() ? lease_.claims() : RectSet8{};
         n_cover_ = 0u;
@@ -966,6 +1008,10 @@ private:
     tlg::FrameDesc    last_frame_{};
     tlg::PresentKey   last_key_{};
     tlg::PresentKey   pending_key_{};
+    tlg::Geometry     pending_geom_{};
+    tlg::Cursor       pending_cursor_{};
+    TempLoopPrims     pending_loop_{};
+    tlg::FrameDesc    pending_frame_{};
     CoordModel        model_ = CoordModel::Unknown;
     HWND              lease_hwnd_ = nullptr;
     bool              lease_started_ = false;
