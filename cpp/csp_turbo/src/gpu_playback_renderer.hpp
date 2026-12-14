@@ -4087,7 +4087,7 @@ public:
                 clear_lazy_session_state();
                 return false;
             }
-            if (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_ && (now_ms - stop_stamp_ms_) > 800ULL) {
+            if (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_ && (now_ms - stop_stamp_ms_) > 250ULL) {
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettleTimeout, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
@@ -4135,13 +4135,23 @@ public:
             return false;
         }
         const uint64_t last_ms = interactive_last_ms_.load(std::memory_order_relaxed);
-        const uint64_t grace_ms = (m == static_cast<uint32_t>(InteractiveMode::Scrub))   ? 550ULL :
-                                  (m == static_cast<uint32_t>(InteractiveMode::PanZoom)) ? 350ULL : 300ULL;
+        const uint64_t grace_ms = (m == static_cast<uint32_t>(InteractiveMode::Scrub))   ? 350ULL :
+                                  (m == static_cast<uint32_t>(InteractiveMode::PanZoom)) ? 100ULL : 120ULL;
         if (last_ms == 0ULL || (now_ms >= last_ms && (now_ms - last_ms) >= grace_ms)) {
             interactive_mode_.store(0u, std::memory_order_relaxed);
             on_play_stop(presenter, main_hwnd);
         }
         return false;
+    }
+
+    // Immediately initiate settle out of an interactive PanZoom/Scrub lease (e.g. when the user starts
+    // drawing a brush stroke right after panning so drawing stays 100% native with zero overlay delay!).
+    void force_immediate_settle(D3D11FlipPresenter& presenter, HWND main_hwnd) noexcept {
+        if (session_.phase == gp::SessionPhase::Playing &&
+            interactive_mode_.load(std::memory_order_relaxed) >= static_cast<uint32_t>(InteractiveMode::Scrub)) {
+            interactive_mode_.store(0u, std::memory_order_relaxed);
+            on_play_stop(presenter, main_hwnd);
+        }
     }
 
     gp::SessionPhase phase() const noexcept { return session_.phase; }
@@ -4517,10 +4527,10 @@ public:
                 out_expect_settle_blit = true;
             } else if (snap_ok && snap.is_main_view) {
                 // Partial dirty_cli_rect (cursor ring / ruler strip / hover): keep DComp mounted and
-                // rate-limit full-scope re-invalidation so cursor/hover paints never spin in a 200+ loop!
+                // rate-limit full-scope re-invalidation so cursor/hover paints settle promptly without spinning!
                 stats.settle_partial_skips.fetch_add(1, std::memory_order_relaxed);
                 const uint64_t now_ms = GetTickCount64();
-                if ((now_ms - last_settle_reinv_ms_) >= 200ULL) {
+                if ((now_ms - last_settle_reinv_ms_) >= 50ULL) {
                     last_settle_reinv_ms_ = now_ms;
                     HWND h = presenter.active_hwnd();
                     if (h && IsWindow(h) && !sc.empty()) {
@@ -4746,7 +4756,15 @@ public:
                 const uint64_t now_ms = GetTickCount64();
                 last_active_ms_.store(now_ms, std::memory_order_relaxed);
                 interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
-                if (req_mode >= InteractiveMode::Scrub) interactive_last_ms_.store(now_ms, std::memory_order_relaxed);
+                const bool vp_moved_reuse = !has_last_presented_m6_ ||
+                    (std::memcmp(snap.vp.matrix6, last_presented_m6_, sizeof(last_presented_m6_)) != 0);
+                std::memcpy(last_presented_m6_, snap.vp.matrix6, sizeof(last_presented_m6_));
+                has_last_presented_m6_ = true;
+                // Static cursor-hover WM_PAINTs during PanZoom grace must NOT extend interactive_last_ms_!
+                if (req_mode >= InteractiveMode::Scrub &&
+                    (req_mode != InteractiveMode::PanZoom || vp_moved_reuse)) {
+                    interactive_last_ms_.store(now_ms, std::memory_order_relaxed);
+                }
                 out_vp_params                     = snap.vp;
                 out_vp_params.mip_scale           = lod_mip_scale;
                 out_vp_params.lvl0_w              = lod_w;  // canvas extent at the composite LOD
@@ -5009,6 +5027,8 @@ public:
         const uint64_t now_act_ms = GetTickCount64();
         last_active_ms_.store(now_act_ms, std::memory_order_relaxed);
         interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
+        std::memcpy(last_presented_m6_, snap.vp.matrix6, sizeof(last_presented_m6_));
+        has_last_presented_m6_ = true;
         if (req_mode >= InteractiveMode::Scrub) {
             interactive_last_ms_.store(now_act_ms, std::memory_order_relaxed);
         }
@@ -6331,6 +6351,8 @@ private:
 
     uint64_t                  last_settle_reinv_ms_      = 0ULL;
     WindowInvalidateFn        window_invalidate_fn_      = nullptr;
+    double                    last_presented_m6_[6]{};
+    bool                      has_last_presented_m6_     = false;
     // P1-15 per-document composite LOD cap (deepest native CSP mip over color surfaces).
     uint64_t                  doc_max_mip_doc_           = 0ULL;
     uint8_t                   doc_max_mip_               = gp::kMaxLod;

@@ -8852,6 +8852,22 @@ static int run_wave_b_audit_tests() {
                 ok = ok && !f_settle_clean.set_prev_full && !f_settle_clean.set_dirty_full;
                 ok = ok && !f_gpu_empty.set_prev_full    &&  f_gpu_empty.set_dirty_full;
                 ok = ok && !f_gpu_nonempty.set_prev_full && !f_gpu_nonempty.set_dirty_full;
+
+                // Full-bounds guide view fixup: expands empty prev_rc & partial dirty_rc during active GPU VP
+                const int32_t full_rc[4] = { 0, 0, 1920, 1080 };
+                const auto ff_partial = compute_guide_view_dirty_fixup_full(true, empty_rc, non_empty_rc, 1920, 1080, false, true);
+                const auto ff_full    = compute_guide_view_dirty_fixup_full(true, full_rc,  full_rc,      1920, 1080, false, true);
+                const auto ff_settle  = compute_guide_view_dirty_fixup_full(false, empty_rc, empty_rc,    1920, 1080, true,  true);
+                ok = ok &&  ff_partial.set_prev_full &&  ff_partial.set_dirty_full;
+                ok = ok && !ff_full.set_prev_full    && !ff_full.set_dirty_full;
+                ok = ok &&  ff_settle.set_prev_full  &&  ff_settle.set_dirty_full;
+
+                // Overlapping lines with DIFFERENT RGBA colors at identical endpoints must both be kept
+                ov_pres.begin_gpu_vp_overlay_capture();
+                ov_pres.record_gpu_overlay_line(10.f, 20.f, 300.f, 20.f, clip, 1, 0, 255, 0, 255, ov_off);
+                ov_pres.record_gpu_overlay_line(10.f, 20.f, 300.f, 20.f, clip, 1, 255, 255, 255, 255, ov_off);
+                ov_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 2000, 2000, 256, win_off);
+                ok = ok && (ov_pres.recorded_overlay_lines().size() == 2u);
             }
 
             // Engine 75v4 TimelinePanelBBoxGuard: requires strict 2D containment inside visible Timeline!
