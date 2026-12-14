@@ -425,6 +425,11 @@ public:
         return false;
     }
 
+    // Pure gate helper: Space+LMB / Space+pen / MMB must NEVER be swallowed by playback click/scrub.
+    static constexpr bool should_yield_click_to_pan(bool space_down, uint32_t msg_id) noexcept {
+        return space_down || msg_id == WM_MBUTTONDOWN;
+    }
+
     static bool should_allow_paused_scrub_continue(
         bool     feature_enabled,
         uint32_t trigger_mode,
@@ -1519,6 +1524,10 @@ private:
         if (!is_point_on_canvas(msg->hwnd, pt, turbo_panel_hwnd)) return false;
 
         void* tl     = active_tl_.load(std::memory_order_acquire);
+        const bool space_down = ((GetKeyState(VK_SPACE) & 0x8000) != 0) ||
+                                ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0);
+        if (should_yield_click_to_pan(space_down, msg->message)) return false;
+
         const bool alt_down = ((GetKeyState(VK_MENU) & 0x8000) != 0) ||
                               ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
         const bool ctrl_down  = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
