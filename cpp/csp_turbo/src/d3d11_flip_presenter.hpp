@@ -2812,10 +2812,11 @@ public:
         cb.surround_rgb[0] = static_cast<float>(p.surround_rgb[0]) * (1.0f / 255.0f);
         cb.surround_rgb[1] = static_cast<float>(p.surround_rgb[1]) * (1.0f / 255.0f);
         cb.surround_rgb[2] = static_cast<float>(p.surround_rgb[2]) * (1.0f / 255.0f);
-        // Nearest-neighbor pixel-crisp sampling only when unrotated AND >= 2 client px per canvas px;
-        // rotated zoomed-in views stay smooth trilinear to eliminate staircase jaggies.
+        // Nearest-neighbor pixel-crisp sampling only when unrotated, composite LOD is at least view mip
+        // (ms >= 1.0, so coarser Scrub preview LOD 1 uses smooth bilinear instead of 2x2 blocks),
+        // AND >= 2 client px per canvas px.
         const bool is_unrotated = (std::fabs(vm.du_dy()) < 1e-6 && std::fabs(vm.dv_dx()) < 1e-6);
-        cb.surround_rgb[3] = (is_unrotated && (p.zoom_scale / vm.dpi) >= 2.0) ? 1.0f : 0.0f;
+        cb.surround_rgb[3] = (is_unrotated && vm.ms >= 1.0 && (p.zoom_scale / vm.dpi) >= 2.0) ? 1.0f : 0.0f;
         cb.checker_a[0]    = static_cast<float>(p.checker_a_rgb[0]) * (1.0f / 255.0f);
         cb.checker_a[1]    = static_cast<float>(p.checker_a_rgb[1]) * (1.0f / 255.0f);
         cb.checker_a[2]    = static_cast<float>(p.checker_a_rgb[2]) * (1.0f / 255.0f);

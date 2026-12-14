@@ -256,6 +256,40 @@ inline constexpr uint8_t compute_scrub_preview_lod(
     return base_lod;
 }
 
+// Compute the visible tile window at composite LOD `lod_k` through the unified ViewMap (+ edge apron, P2-4).
+// matrix6 maps view -> CSP's view mip level; composite LOD `lod_k` scales it by 2^(view_mip - lod_k), which
+// is 0.5 when Scrub preview steps coarser (lod_k = 1 > view_mip = 0) and 2^k when P1-15 caps finer (lod_k < view_mip).
+inline void compute_view_window_for_lod(
+    const GpuViewportFrameParams& vp, int32_t canvas_w, int32_t canvas_h,
+    uint8_t view_mip, uint8_t lod_k,
+    int32_t& out_lod_w, int32_t& out_lod_h, double& out_mip_scale, gp::ViewWindow& out_win
+) noexcept {
+    out_lod_w     = std::max<int32_t>(1, (canvas_w + (1 << lod_k) - 1) >> lod_k);
+    out_lod_h     = std::max<int32_t>(1, (canvas_h + (1 << lod_k) - 1) >> lod_k);
+    const int32_t mip_diff = static_cast<int32_t>(view_mip) - static_cast<int32_t>(lod_k);
+    out_mip_scale = std::ldexp(1.0, mip_diff);
+    out_win = gp::ViewWindow{};
+    out_win.lod          = gp::Lod{ lod_k };
+    out_win.canvas_w_lod = out_lod_w;
+    out_win.canvas_h_lod = out_lod_h;
+    if (vp.all_surround) return;
+    GpuViewportFrameParams tmp_vp = vp;
+    tmp_vp.mip_scale = out_mip_scale;
+    tmp_vp.lvl0_w    = out_lod_w;
+    tmp_vp.lvl0_h    = out_lod_h;
+    const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(tmp_vp);
+    if (vis_rc.empty()) return;
+    const uint32_t mips_used = gp::mips_used_for_scale(ViewMap::from(tmp_vp).texels_per_px());
+    out_win = gp::tiles_for_visible_rect(vis_rc.x0, vis_rc.y0, vis_rc.x1, vis_rc.y1, gp::Lod{ lod_k },
+                                         out_lod_w, out_lod_h, gp::window_apron_px(mips_used));
+}
+
+// Presentable-surface invariant: PaintVerdict::BypassCpuPaint must NEVER be returned unless
+// try_present_playback_lease() actually has a valid surface (or solid surround / blank white) to present.
+inline constexpr bool is_vp_params_presentable(const GpuViewportFrameParams& p) noexcept {
+    return p.all_surround || p.blank_white || (p.external_canvas_srv != nullptr);
+}
+
 // 2. Materialize budget per interactive mode: PanZoom gets >= 80ms one-shot (reused across dozens of
 //    pan frames); Scrub at preview LOD >= 1 gets >= 24ms so all active 3D layers materialize in one
 //    frame (0 deferral, exact=true, full reuse/preplan); Playback keeps the user/default budget.
@@ -616,6 +650,7 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_hidpi_frames{0};
     std::atomic<uint64_t> gp_large_canvas_frames{0};
     std::atomic<uint32_t> gp_lod_capped{0};           // last frame: composite LOD reduced by the P1-15 cap
+    std::atomic<uint64_t> gp_scrub_preview_lod_frames{0}; // frames rendered at coarser Scrub preview LOD (lod_k > view_mip)
     // Engine 82 PR 1C: CspSandbox lazy materialization (I-LAZY-OCC / I-MAT-INVAL / I-SEH-LATCH).
     std::atomic<uint64_t> gp_mat_tiles_total{0};      // Stale tiles materialized via EnsureRendered/EnsureMask
     std::atomic<uint64_t> gp_mat_deferred_total{0};   // Stale tiles deferred (budget / refusal) to the next frame
@@ -1084,13 +1119,15 @@ public:
                                         mat_ctx_.mask_renderer, mat_ctx_.budget_us, now_us);
     }
 
-    // I-MAT-INVAL: bump the epoch of every TileEntry at level k >= t.lod.k under a touched tile rect.
-    // EnsureRendered(..., t.lod.k) writes ONLY mip level t.lod.k (coarser levels k > t.lod.k may downsample
-    // from it; finer levels k < t.lod.k are untouched, avoiding 4x unnecessary Level-0 epoch churn).
+    // I-MAT-INVAL: bump the epoch of every TileEntry at level k >= start_k under a touched tile rect.
+    // For kLazyAlwaysEnsure (3D) layers, EnsureRendered(..., t.lod.k) writes ONLY mip level t.lod.k
+    // (coarser levels k > t.lod.k may downsample from it; finer levels k < t.lod.k are untouched).
+    // For non-always-ensure lazy layers (vector/text/gradient), conservatively bump all levels 0..num_levels-1.
     static uint32_t bump_touched_epochs(const gp::SurfaceDesc& sd, const gp::MaterializeResult::Touched& t, GpuTileEpochTable* tbl) noexcept {
         if (!tbl || sd.num_levels == 0u) return 0u;
         uint32_t n = 0u;
-        const uint8_t start_k = (t.lod.k < sd.num_levels) ? t.lod.k : 0u;
+        const bool always_ensure = (sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u;
+        const uint8_t start_k = (always_ensure && t.lod.k < sd.num_levels) ? t.lod.k : 0u;
         for (uint8_t k = start_k; k < sd.num_levels; ++k) {
             const gp::SurfaceLevelInfo& li = sd.levels[k];
             if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
@@ -4945,6 +4982,14 @@ public:
             }
         }
 
+        // Presentable-surface invariant: NEVER return BypassCpuPaint when try_present_playback_lease()
+        // would have no valid canvas SRV (and isn't all_surround / blank_white), otherwise CSP skips
+        // repainting window_off while overlays accumulate onto stale backing pixels!
+        if (!snap.vp.all_surround && !snap.vp.blank_white && fres.canvas_srv == nullptr) {
+            fallback_to_stock(doc_id, presenter, is_playback_req, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
+            return PaintVerdict::FallbackStock;
+        }
+
         const int64_t t_end = qpc_now();
 
         // Optional on-demand straight-alpha parity BMP dump (finish streaming ALL visible tiles via MT pool first!)
@@ -5019,7 +5064,8 @@ public:
         }
         stats.vram_bytes.store(pstats.vram_bytes_allocated, std::memory_order_relaxed);
         stats.last_lod.store(static_cast<uint32_t>(lod_k), std::memory_order_relaxed);
-        stats.gp_lod_capped.store(static_cast<uint32_t>(view_mip - lod_k), std::memory_order_relaxed);
+        stats.gp_lod_capped.store((view_mip > lod_k) ? static_cast<uint32_t>(view_mip - lod_k) : 0u, std::memory_order_relaxed);
+        if (lod_k > view_mip) stats.gp_scrub_preview_lod_frames.fetch_add(1, std::memory_order_relaxed);
         if (snap.dpi_scale != 1.0) stats.gp_hidpi_frames.fetch_add(1, std::memory_order_relaxed);
         if (snap.canvas_w > 8192 || snap.canvas_h > 8192) stats.gp_large_canvas_frames.fetch_add(1, std::memory_order_relaxed);
         note_vram_telemetry();
@@ -5493,23 +5539,8 @@ private:
         const CspSceneReader::ViewSnapshot& snap, uint8_t view_mip, uint8_t lod_k,
         int32_t& out_lod_w, int32_t& out_lod_h, double& out_mip_scale, gp::ViewWindow& out_win
     ) noexcept {
-        out_lod_w     = std::max<int32_t>(1, (snap.canvas_w + (1 << lod_k) - 1) >> lod_k);
-        out_lod_h     = std::max<int32_t>(1, (snap.canvas_h + (1 << lod_k) - 1) >> lod_k);
-        out_mip_scale = static_cast<double>(1 << (view_mip - lod_k));
-        out_win = gp::ViewWindow{};
-        out_win.lod          = gp::Lod{ lod_k };
-        out_win.canvas_w_lod = out_lod_w;
-        out_win.canvas_h_lod = out_lod_h;
-        if (snap.vp.all_surround) return;
-        GpuViewportFrameParams tmp_vp = snap.vp;
-        tmp_vp.mip_scale = out_mip_scale;
-        tmp_vp.lvl0_w    = out_lod_w;
-        tmp_vp.lvl0_h    = out_lod_h;
-        const D3D11FlipRect vis_rc = compute_gpu_vp_canvas_aabb(tmp_vp);
-        if (vis_rc.empty()) return;
-        const uint32_t mips_used = gp::mips_used_for_scale(ViewMap::from(tmp_vp).texels_per_px());
-        out_win = gp::tiles_for_visible_rect(vis_rc.x0, vis_rc.y0, vis_rc.x1, vis_rc.y1, gp::Lod{ lod_k },
-                                             out_lod_w, out_lod_h, gp::window_apron_px(mips_used));
+        compute_view_window_for_lod(snap.vp, snap.canvas_w, snap.canvas_h, view_mip, lod_k,
+                                    out_lod_w, out_lod_h, out_mip_scale, out_win);
     }
 
     // ------------------------------------------------------------------------
