@@ -575,6 +575,38 @@ float4 PSMain(PSIn i) : SV_Target {
 }
 """
 
+HLSL_OVERLAY_TEX_BODY = r"""
+cbuffer LineCB : register(b0) {
+    float inv_w;
+    float inv_h;
+    float pad0;
+    float pad1;
+};
+Texture2D<float4> g_tex : register(t0);
+SamplerState      g_sam : register(s0);
+struct VSIn {
+    float2 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR;
+};
+struct PSIn {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR;
+};
+PSIn VSMain(VSIn i) {
+    PSIn o;
+    o.pos = float4(i.pos.x * inv_w * 2.0 - 1.0, 1.0 - i.pos.y * inv_h * 2.0, 0.0, 1.0);
+    o.uv  = i.uv;
+    o.col = i.col;
+    return o;
+}
+float4 PSMain(PSIn i) : SV_Target {
+    float a = g_tex.Sample(g_sam, i.uv).a * i.col.a;
+    return float4(i.col.rgb, a);
+}
+"""
+
 HLSL_EDGE_MIP_CS_BODY = r"""
 cbuffer CB : register(b0) {
     int vx0; int vy0; int vx1; int vy1;
@@ -671,7 +703,8 @@ def main() -> None:
     vp_hlsl = "#define GP_HLSL 1\n" + kernels_src + "\n" + HLSL_VP_PROOF_PS_BODY
 
     src_hash = hashlib.sha256((kernels_src + HLSL_PAGE_HELPERS + HLSL_TILE_VM_CS_BODY + HLSL_RESAMPLE_AFFINE_CS_BODY +
-                               HLSL_VP_PROOF_PS_BODY + HLSL_VP_STD_BODY + HLSL_LINE_BODY + HLSL_EDGE_MIP_CS_BODY).encode("utf-8")).hexdigest()
+                               HLSL_VP_PROOF_PS_BODY + HLSL_VP_STD_BODY + HLSL_LINE_BODY + HLSL_OVERLAY_TEX_BODY +
+                               HLSL_EDGE_MIP_CS_BODY).encode("utf-8")).hexdigest()
 
     dxbc_vm = compile_hlsl(vm_hlsl, "gp_tile_vm.hlsl", "main", "cs_5_0")
     print(f"  [OK] kDxbcGpTileVmCS (cs_5_0): {len(dxbc_vm)} bytes DXBC")
@@ -687,6 +720,10 @@ def main() -> None:
     print(f"  [OK] kLineVS (vs_5_0): {len(dxbc_ln_vs)} bytes DXBC")
     dxbc_ln_ps = compile_hlsl(HLSL_LINE_BODY, "gp_line.hlsl", "PSMain", "ps_5_0")
     print(f"  [OK] kLinePS (ps_5_0): {len(dxbc_ln_ps)} bytes DXBC")
+    dxbc_ot_vs = compile_hlsl(HLSL_OVERLAY_TEX_BODY, "gp_overlay_tex.hlsl", "VSMain", "vs_5_0")
+    print(f"  [OK] kOverlayTexVS (vs_5_0): {len(dxbc_ot_vs)} bytes DXBC")
+    dxbc_ot_ps = compile_hlsl(HLSL_OVERLAY_TEX_BODY, "gp_overlay_tex.hlsl", "PSMain", "ps_5_0")
+    print(f"  [OK] kOverlayTexPS (ps_5_0): {len(dxbc_ot_ps)} bytes DXBC")
     dxbc_em_cs = compile_hlsl(HLSL_EDGE_MIP_CS_BODY, "gp_edge_mip.hlsl", "CSMain", "cs_5_0")
     print(f"  [OK] kEdgeMipCS (cs_5_0): {len(dxbc_em_cs)} bytes DXBC")
 
@@ -714,6 +751,10 @@ def main() -> None:
         format_c_array("kLineVS", dxbc_ln_vs),
         "",
         format_c_array("kLinePS", dxbc_ln_ps),
+        "",
+        format_c_array("kOverlayTexVS", dxbc_ot_vs),
+        "",
+        format_c_array("kOverlayTexPS", dxbc_ot_ps),
         "",
         format_c_array("kEdgeMipCS", dxbc_em_cs),
         "",

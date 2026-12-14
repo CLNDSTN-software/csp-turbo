@@ -255,6 +255,17 @@ struct GpuRecordedOverlayRect {
     int32_t  x0, y0, x1, y1;
     uint32_t rgba;
     void*    target_off;
+    bool     on_window_off = false;
+};
+
+struct GpuRecordedOverlayText {
+    float    x = 0.0f;
+    float    y = 0.0f;
+    int32_t  cx0 = -100000, cy0 = -100000, cx1 = 100000, cy1 = 100000;
+    uint32_t rgba = 0xFFFFFFFFu; // R | (G<<8) | (B<<16) | (A<<24)
+    uint32_t sprite_idx = 0u;
+    uint64_t sprite_gen = 0ULL;
+    void*    target_off = nullptr;
 };
 
 // Bug K (Issue #113): Decide whether PWCanvasGuideObjectView::Draw's m_dirty_rect (+0x264) and
@@ -1034,9 +1045,10 @@ public:
     void begin_gpu_vp_overlay_capture() noexcept {
         recorded_lines_.clear();
         recorded_rects_.clear();
+        recorded_texts_.clear();
     }
 
-    // Purge any uncommitted lines/rects previously recorded onto an overlay offscreen when CSP re-clears
+    // Purge any uncommitted lines/rects/texts previously recorded onto an overlay offscreen when CSP re-clears
     // that slot within the same WM_PAINT pass, preserving any earlier passes already committed onto window_off.
     void purge_gpu_overlay_slot(void* target_off) noexcept {
         if (!target_off) return;
@@ -1048,6 +1060,10 @@ public:
             std::remove_if(recorded_rects_.begin(), recorded_rects_.end(),
                            [target_off](const GpuRecordedOverlayRect& rc) { return rc.target_off == target_off; }),
             recorded_rects_.end());
+        recorded_texts_.erase(
+            std::remove_if(recorded_texts_.begin(), recorded_texts_.end(),
+                           [target_off](const GpuRecordedOverlayText& tx) { return tx.target_off == target_off; }),
+            recorded_texts_.end());
     }
 
     // Bug J (Issue #113): Bake & commit all uncommitted overlay lines/rects targeting `src_off` onto
@@ -1162,15 +1178,44 @@ public:
             recorded_rects_[w_rect++] = rc;
         }
         recorded_rects_.resize(w_rect);
+
+        // 3. Bake uncommitted texts on src_off onto window_off with offset, clip, and opacity.
+        const size_t n_texts = recorded_texts_.size();
+        size_t w_text = 0u;
+        for (size_t i = 0u; i < n_texts; ++i) {
+            auto tx = recorded_texts_[i];
+            if (tx.target_off != src_off) {
+                recorded_texts_[w_text++] = tx;
+                continue;
+            }
+            const uint32_t a0 = (tx.rgba >> 24) & 0xFFu;
+            const uint32_t a1 = scale_alpha(a0);
+            if (a1 == 0u) continue;
+            const int32_t ncx0 = std::max<int32_t>(tx.cx0 + dx, dst_x0);
+            const int32_t ncy0 = std::max<int32_t>(tx.cy0 + dy, dst_y0);
+            const int32_t ncx1 = std::min<int32_t>(tx.cx1 + dx, dst_x1);
+            const int32_t ncy1 = std::min<int32_t>(tx.cy1 + dy, dst_y1);
+            if (ncx1 <= ncx0 || ncy1 <= ncy0) continue;
+
+            tx.x += static_cast<float>(dx);
+            tx.y += static_cast<float>(dy);
+            tx.cx0 = ncx0; tx.cy0 = ncy0; tx.cx1 = ncx1; tx.cy1 = ncy1;
+            tx.rgba = (tx.rgba & 0x00FFFFFFu) | (a1 << 24);
+            tx.target_off = window_off;
+            recorded_texts_[w_text++] = tx;
+        }
+        recorded_texts_.resize(w_text);
     }
 
     const std::vector<GpuRecordedOverlayLine>& recorded_overlay_lines() const noexcept { return recorded_lines_; }
     const std::vector<GpuRecordedOverlayRect>& recorded_overlay_rects() const noexcept { return recorded_rects_; }
+    const std::vector<GpuRecordedOverlayText>& recorded_overlay_texts() const noexcept { return recorded_texts_; }
 
     bool record_gpu_overlay_rect(
         int32_t x0, int32_t y0, int32_t x1, int32_t y1,
         uint8_t r, uint8_t g, uint8_t b, uint8_t a,
-        void* target_off
+        void* target_off,
+        bool  on_window_off = false
     ) noexcept {
         if (recorded_rects_.size() >= kMaxGpuLines) return false;
         if (a == 0u || x1 <= x0 || y1 <= y0) return true;
@@ -1179,8 +1224,152 @@ public:
         rc.rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
                   (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
         rc.target_off = target_off;
+        rc.on_window_off = on_window_off;
         recorded_rects_.push_back(rc);
         return true;
+    }
+
+    bool record_gpu_overlay_text(
+        float          x,
+        float          y,
+        const int32_t* clip_rc,
+        const wchar_t* text,
+        int32_t        text_len,
+        int32_t        flags1,
+        int32_t        flags2,
+        int32_t        is_vert,
+        void*          gp_font,
+        HFONT          hfont,
+        uint8_t        r,
+        uint8_t        g,
+        uint8_t        b,
+        uint8_t        a,
+        void*          target_off
+    ) noexcept {
+        if (recorded_texts_.size() >= kMaxGpuTexts) return false;
+        if (!text || text_len <= 0 || text_len > 256) return false;
+        if (a == 0u) return true;
+
+        LOGFONTW lf{};
+        const bool has_lf = (hfont != nullptr && GetObjectW(hfont, sizeof(LOGFONTW), &lf) == sizeof(LOGFONTW));
+        const uintptr_t gp_key = has_lf ? 0u : reinterpret_cast<uintptr_t>(gp_font);
+
+        uint64_t h = 14695981039346656037ULL;
+        auto mix_bytes = [&](const void* p, size_t n) noexcept {
+            const auto* bp = reinterpret_cast<const uint8_t*>(p);
+            for (size_t i = 0u; i < n; ++i) { h ^= bp[i]; h *= 1099511628211ULL; }
+        };
+        mix_bytes(text, static_cast<size_t>(text_len) * sizeof(wchar_t));
+        mix_bytes(&flags1, sizeof(flags1));
+        mix_bytes(&flags2, sizeof(flags2));
+        mix_bytes(&is_vert, sizeof(is_vert));
+        mix_bytes(&has_lf, sizeof(has_lf));
+        if (has_lf) mix_bytes(&lf, sizeof(lf));
+        else        mix_bytes(&gp_key, sizeof(gp_key));
+
+        // 1. Check LRU sprite cache (zero GDI+/GDI rasterization on repeat strings like "24.0 fps").
+        uint32_t hit_idx = UINT32_MAX;
+        for (uint32_t i = 0u; i < kTextSpriteCacheCap; ++i) {
+            const auto& sl = text_sprites_[i];
+            if (sl.gen == 0ULL || sl.key_hash != h) continue;
+            if (sl.flags1 != flags1 || sl.flags2 != flags2 || sl.is_vert != is_vert) continue;
+            if (sl.has_lf != has_lf) continue;
+            if (has_lf) {
+                if (std::memcmp(&sl.lf, &lf, sizeof(LOGFONTW)) != 0) continue;
+            } else {
+                if (sl.gp_font_key != gp_key) continue;
+            }
+            if (sl.text.size() != static_cast<size_t>(text_len) ||
+                std::wmemcmp(sl.text.data(), text, static_cast<size_t>(text_len)) != 0) {
+                continue;
+            }
+            hit_idx = i;
+            break;
+        }
+
+        if (hit_idx != UINT32_MAX) {
+            text_sprites_[hit_idx].last_use = ++text_sprite_lru_clock_;
+            text_sprite_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            // 2. Cache miss: rasterize immediately while caller's gp_font / hfont are live!
+            std::vector<uint8_t> pixels;
+            int32_t sw = 0, sh = 0, sox = 0, soy = 0;
+            bool ok = false;
+            if (gp_font != nullptr) {
+                ok = rasterize_text_gdiplus(text, text_len, flags1, flags2, is_vert, gp_font, pixels, sw, sh, sox, soy);
+            }
+            if (!ok) {
+                ok = rasterize_text_gdi(text, text_len, flags1, hfont, pixels, sw, sh, sox, soy);
+            }
+            if (!ok || sw <= 0 || sh <= 0 || pixels.size() < static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4u) {
+                return false;
+            }
+
+            // Pick an empty or LRU slot (avoid evicting slots already referenced in this frame if possible).
+            uint32_t pick = 0u;
+            uint64_t oldest = UINT64_MAX;
+            for (uint32_t i = 0u; i < kTextSpriteCacheCap; ++i) {
+                if (text_sprites_[i].gen == 0ULL) { pick = i; break; }
+                bool in_cur_frame = false;
+                for (const auto& rt : recorded_texts_) {
+                    if (rt.sprite_idx == i && rt.sprite_gen == text_sprites_[i].gen) {
+                        in_cur_frame = true;
+                        break;
+                    }
+                }
+                const uint64_t rank = in_cur_frame ? (text_sprites_[i].last_use | (1ULL << 62)) : text_sprites_[i].last_use;
+                if (rank < oldest) { oldest = rank; pick = i; }
+            }
+
+            auto& sl = text_sprites_[pick];
+            sl.key_hash    = h;
+            sl.gen         = ++text_sprite_gen_clock_;
+            sl.last_use    = ++text_sprite_lru_clock_;
+            sl.w           = sw;
+            sl.h           = sh;
+            sl.ox          = sox;
+            sl.oy          = soy;
+            sl.flags1      = flags1;
+            sl.flags2      = flags2;
+            sl.is_vert     = is_vert;
+            sl.has_lf      = has_lf;
+            sl.lf          = lf;
+            sl.gp_font_key = gp_key;
+            sl.text.assign(text, static_cast<size_t>(text_len));
+            sl.bgra_pixels = std::move(pixels);
+            sl.gpu_dirty   = true;
+            hit_idx = pick;
+            text_sprite_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
+        }
+
+        GpuRecordedOverlayText tx{};
+        tx.x = x;
+        tx.y = y;
+        if (clip_rc) {
+            tx.cx0 = clip_rc[0]; tx.cy0 = clip_rc[1]; tx.cx1 = clip_rc[2]; tx.cy1 = clip_rc[3];
+        } else {
+            tx.cx0 = -100000; tx.cy0 = -100000; tx.cx1 = 100000; tx.cy1 = 100000;
+        }
+        tx.rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                  (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+        tx.sprite_idx = hit_idx;
+        tx.sprite_gen = text_sprites_[hit_idx].gen;
+        tx.target_off = target_off;
+        recorded_texts_.push_back(tx);
+        return true;
+    }
+
+    uint32_t recorded_overlay_text_count() const noexcept {
+        return static_cast<uint32_t>(recorded_texts_.size());
+    }
+    uint64_t text_sprite_cache_hits() const noexcept {
+        return text_sprite_cache_hits_.load(std::memory_order_relaxed);
+    }
+    uint64_t text_sprite_cache_misses() const noexcept {
+        return text_sprite_cache_misses_.load(std::memory_order_relaxed);
+    }
+    uint64_t gpu_vp_texts_count() const noexcept {
+        return gpu_vp_texts_total_.load(std::memory_order_relaxed);
     }
 
     bool record_gpu_overlay_line(
@@ -1772,8 +1961,9 @@ public:
                         last_gpu_vp_up_ = up;
                     }
 
-                    // 2. Render GPU canvas affine quad + GPU overlay guide lines strictly inside `inner`!
+                    // 2. Render GPU canvas affine quad + GPU overlay guide lines/rects/texts strictly inside `inner`!
                     const uint32_t lines_drawn = render_gpu_viewport_to_mirror(*gpu_vp, canvas_srv, inner);
+                    begin_gpu_vp_overlay_capture();
                     LARGE_INTEGER t_after_copy{};
                     if (timings) QueryPerformanceCounter(&t_after_copy);
 
@@ -2546,6 +2736,319 @@ private:
         uint32_t rgba;
     };
 
+    struct GpuTexVert {
+        float    x;
+        float    y;
+        float    u;
+        float    v;
+        uint32_t rgba;
+    };
+
+    static constexpr uint32_t kMaxGpuTexts        = 64u;
+    static constexpr uint32_t kTextSpriteCacheCap = 16u;
+
+    struct GpuTextSpriteSlot {
+        uint64_t                  key_hash = 0ULL;
+        uint64_t                  gen      = 0ULL;
+        uint64_t                  last_use = 0ULL;
+        int32_t                   w        = 0;
+        int32_t                   h        = 0;
+        int32_t                   ox       = 0;
+        int32_t                   oy       = 0;
+        int32_t                   flags1   = 0;
+        int32_t                   flags2   = 0;
+        int32_t                   is_vert  = 0;
+        bool                      has_lf   = false;
+        LOGFONTW                  lf{};
+        uintptr_t                 gp_font_key = 0u;
+        std::wstring              text;
+        std::vector<uint8_t>      bgra_pixels;
+        bool                      gpu_dirty = false;
+        ID3D11Texture2D*          tex       = nullptr;
+        ID3D11ShaderResourceView* srv       = nullptr;
+        int32_t                   tex_w     = 0;
+        int32_t                   tex_h     = 0;
+    };
+
+    struct GdipRectF { float x, y, w, h; };
+    struct GdipFlatApi {
+        using FnCreateFmt    = int(__stdcall*)(int, unsigned short, void**);
+        using FnDeleteFmt    = int(__stdcall*)(void*);
+        using FnSetAlign     = int(__stdcall*)(void*, int);
+        using FnSetLineAlign = int(__stdcall*)(void*, int);
+        using FnSetTrim      = int(__stdcall*)(void*, int);
+        using FnSetHotkey    = int(__stdcall*)(void*, int);
+        using FnGetFmtFlags  = int(__stdcall*)(const void*, int*);
+        using FnSetFmtFlags  = int(__stdcall*)(void*, int);
+        using FnCreateBmp    = int(__stdcall*)(int, int, int, int, uint8_t*, void**);
+        using FnDisposeImg   = int(__stdcall*)(void*);
+        using FnGetGfx       = int(__stdcall*)(void*, void**);
+        using FnDeleteGfx    = int(__stdcall*)(void*);
+        using FnSetTextHint  = int(__stdcall*)(void*, int);
+        using FnMeasureStr   = int(__stdcall*)(void*, const wchar_t*, int, const void*, const GdipRectF*, const void*, GdipRectF*, int*, int*);
+        using FnCreateBrush  = int(__stdcall*)(uint32_t, void**);
+        using FnDeleteBrush  = int(__stdcall*)(void*);
+        using FnDrawStr      = int(__stdcall*)(void*, const wchar_t*, int, const void*, const GdipRectF*, const void*, const void*);
+
+        HMODULE        mod           = nullptr;
+        FnCreateFmt    create_fmt    = nullptr;
+        FnDeleteFmt    delete_fmt    = nullptr;
+        FnSetAlign     set_align     = nullptr;
+        FnSetLineAlign set_line_align= nullptr;
+        FnSetTrim      set_trim      = nullptr;
+        FnSetHotkey    set_hotkey    = nullptr;
+        FnGetFmtFlags  get_fmt_flags = nullptr;
+        FnSetFmtFlags  set_fmt_flags = nullptr;
+        FnCreateBmp    create_bmp    = nullptr;
+        FnDisposeImg   dispose_img   = nullptr;
+        FnGetGfx       get_gfx       = nullptr;
+        FnDeleteGfx    delete_gfx    = nullptr;
+        FnSetTextHint  set_text_hint = nullptr;
+        FnMeasureStr   measure_str   = nullptr;
+        FnCreateBrush  create_brush  = nullptr;
+        FnDeleteBrush  delete_brush  = nullptr;
+        FnDrawStr      draw_str      = nullptr;
+
+        bool ensure() noexcept {
+            if (draw_str) return true;
+            // Only bind when host already loaded/initialized gdiplus.dll (zero static IAT dependency!).
+            HMODULE m = GetModuleHandleW(L"gdiplus.dll");
+            if (!m) return false;
+            mod            = m;
+            create_fmt     = reinterpret_cast<FnCreateFmt>(GetProcAddress(m, "GdipCreateStringFormat"));
+            delete_fmt     = reinterpret_cast<FnDeleteFmt>(GetProcAddress(m, "GdipDeleteStringFormat"));
+            set_align      = reinterpret_cast<FnSetAlign>(GetProcAddress(m, "GdipSetStringFormatAlign"));
+            set_line_align = reinterpret_cast<FnSetLineAlign>(GetProcAddress(m, "GdipSetStringFormatLineAlign"));
+            set_trim       = reinterpret_cast<FnSetTrim>(GetProcAddress(m, "GdipSetStringFormatTrimming"));
+            set_hotkey     = reinterpret_cast<FnSetHotkey>(GetProcAddress(m, "GdipSetStringFormatHotkeyPrefix"));
+            get_fmt_flags  = reinterpret_cast<FnGetFmtFlags>(GetProcAddress(m, "GdipGetStringFormatFlags"));
+            set_fmt_flags  = reinterpret_cast<FnSetFmtFlags>(GetProcAddress(m, "GdipSetStringFormatFlags"));
+            create_bmp     = reinterpret_cast<FnCreateBmp>(GetProcAddress(m, "GdipCreateBitmapFromScan0"));
+            dispose_img    = reinterpret_cast<FnDisposeImg>(GetProcAddress(m, "GdipDisposeImage"));
+            get_gfx        = reinterpret_cast<FnGetGfx>(GetProcAddress(m, "GdipGetImageGraphicsContext"));
+            delete_gfx     = reinterpret_cast<FnDeleteGfx>(GetProcAddress(m, "GdipDeleteGraphics"));
+            set_text_hint  = reinterpret_cast<FnSetTextHint>(GetProcAddress(m, "GdipSetTextRenderingHint"));
+            measure_str    = reinterpret_cast<FnMeasureStr>(GetProcAddress(m, "GdipMeasureString"));
+            create_brush   = reinterpret_cast<FnCreateBrush>(GetProcAddress(m, "GdipCreateSolidFill"));
+            delete_brush   = reinterpret_cast<FnDeleteBrush>(GetProcAddress(m, "GdipDeleteBrush"));
+            draw_str       = reinterpret_cast<FnDrawStr>(GetProcAddress(m, "GdipDrawString"));
+            if (!create_fmt || !delete_fmt || !create_bmp || !dispose_img || !get_gfx ||
+                !delete_gfx || !measure_str || !create_brush || !delete_brush || !draw_str) {
+                draw_str = nullptr;
+                return false;
+            }
+            return true;
+        }
+    };
+
+    static bool rasterize_text_gdiplus(
+        const wchar_t* text, int32_t text_len,
+        int32_t flags1, int32_t flags2, int32_t is_vert,
+        void* gp_font,
+        std::vector<uint8_t>& out_bgra,
+        int32_t& out_w, int32_t& out_h, int32_t& out_ox, int32_t& out_oy
+    ) noexcept {
+        static GdipFlatApi api{};
+        if (!gp_font || !api.ensure()) return false;
+
+        void* fmt = nullptr;
+        if (api.create_fmt(0, 0, &fmt) != 0 || !fmt) return false;
+
+        // Exact mirror of CSP 0x1B88F20 StringFormat configuration
+        if (flags1 != 0) {
+            if (api.set_align) {
+                const int halign = ((flags1 & 3) == 3) ? 2 : (((flags1 & 3) == 2) ? 1 : 0);
+                api.set_align(fmt, halign);
+            }
+            if (api.set_line_align) {
+                const int valign = ((flags1 & 0xC) == 0xC) ? 2 : (((flags1 & 0xC) == 8) ? 1 : 0);
+                api.set_line_align(fmt, valign);
+            }
+        }
+        if (flags2 != 0) {
+            if ((flags2 & 1) && api.set_trim) {
+                const int trim = (flags2 & 2) ? 5 : ((flags2 & 4) ? 4 : 3);
+                api.set_trim(fmt, trim);
+            }
+            if (api.set_hotkey) {
+                if (flags2 & 8)         api.set_hotkey(fmt, 1);
+                else if (flags2 & 0x10) api.set_hotkey(fmt, 2);
+            }
+        }
+        if (api.get_fmt_flags && api.set_fmt_flags) {
+            int sf = 0;
+            api.get_fmt_flags(fmt, &sf);
+            if (is_vert != 0) sf |= 2;       // StringFormatFlagsDirectionVertical
+            sf |= 0x1000;                     // StringFormatFlagsNoWrap
+            api.set_fmt_flags(fmt, sf);
+        }
+
+        // Measure on 1x1 dummy ARGB32 bitmap at layout (0, 0, 0, 0)
+        uint32_t dummy_px = 0u;
+        void* m_bmp = nullptr;
+        void* m_gfx = nullptr;
+        GdipRectF bbox{};
+        bool measured = false;
+        if (api.create_bmp(1, 1, 4, 0x26200A, reinterpret_cast<uint8_t*>(&dummy_px), &m_bmp) == 0 && m_bmp) {
+            if (api.get_gfx(m_bmp, &m_gfx) == 0 && m_gfx) {
+                const GdipRectF zero_rc{ 0.0f, 0.0f, 0.0f, 0.0f };
+                measured = (api.measure_str(m_gfx, text, text_len, gp_font, &zero_rc, fmt, &bbox, nullptr, nullptr) == 0);
+                api.delete_gfx(m_gfx);
+            }
+            api.dispose_img(m_bmp);
+        }
+        if (!measured || bbox.w <= 0.0f || bbox.h <= 0.0f) {
+            api.delete_fmt(fmt);
+            return false;
+        }
+
+        const int32_t ox = static_cast<int32_t>(std::floor(bbox.x));
+        const int32_t oy = static_cast<int32_t>(std::floor(bbox.y));
+        const int32_t w  = static_cast<int32_t>(std::ceil(bbox.x + bbox.w)) - ox + 2;
+        const int32_t h  = static_cast<int32_t>(std::ceil(bbox.y + bbox.h)) - oy + 2;
+        if (w <= 0 || h <= 0 || w > 1024 || h > 256) {
+            api.delete_fmt(fmt);
+            return false;
+        }
+
+        out_bgra.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+        void* bmp = nullptr;
+        void* gfx = nullptr;
+        void* brush = nullptr;
+        bool ok = false;
+        if (api.create_bmp(w, h, w * 4, 0x26200A, out_bgra.data(), &bmp) == 0 && bmp) {
+            if (api.get_gfx(bmp, &gfx) == 0 && gfx) {
+                if (api.set_text_hint) api.set_text_hint(gfx, 4); // TextRenderingHintAntiAlias (clean alpha on ARGB32)
+                if (api.create_brush(0xFFFFFFFFu, &brush) == 0 && brush) {
+                    const GdipRectF draw_rc{ static_cast<float>(-ox), static_cast<float>(-oy), 0.0f, 0.0f };
+                    ok = (api.draw_str(gfx, text, text_len, gp_font, &draw_rc, fmt, brush) == 0);
+                    api.delete_brush(brush);
+                }
+                api.delete_gfx(gfx);
+            }
+            api.dispose_img(bmp);
+        }
+        api.delete_fmt(fmt);
+        if (!ok) {
+            out_bgra.clear();
+            return false;
+        }
+        out_w = w; out_h = h; out_ox = ox; out_oy = oy;
+        return true;
+    }
+
+    static bool rasterize_text_gdi(
+        const wchar_t* text, int32_t text_len,
+        int32_t flags1,
+        HFONT hfont,
+        std::vector<uint8_t>& out_bgra,
+        int32_t& out_w, int32_t& out_h, int32_t& out_ox, int32_t& out_oy
+    ) noexcept {
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!dc) return false;
+        HFONT use_font = hfont ? hfont : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        HGDIOBJ old_font = SelectObject(dc, use_font);
+
+        RECT mrc{ 0, 0, 0, 0 };
+        DrawTextW(dc, text, text_len, &mrc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        const int32_t w = (mrc.right - mrc.left) + 2;
+        const int32_t h = (mrc.bottom - mrc.top) + 2;
+        if (w <= 0 || h <= 0 || w > 1024 || h > 256) {
+            SelectObject(dc, old_font);
+            DeleteDC(dc);
+            return false;
+        }
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth       = w;
+        bmi.bmiHeader.biHeight      = -h; // top-down
+        bmi.bmiHeader.biPlanes      = 1;
+        bmi.bmiHeader.biBitCount    = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0u);
+        if (!dib || !bits) {
+            if (dib) DeleteObject(dib);
+            SelectObject(dc, old_font);
+            DeleteDC(dc);
+            return false;
+        }
+        HGDIOBJ old_bmp = SelectObject(dc, dib);
+        std::memset(bits, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        RECT drc{ 1, 1, w, h };
+        DrawTextW(dc, text, text_len, &drc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        GdiFlush();
+
+        out_bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        const auto* src = reinterpret_cast<const uint8_t*>(bits);
+        for (size_t i = 0u, n = static_cast<size_t>(w) * static_cast<size_t>(h); i < n; ++i) {
+            const uint32_t b = src[i * 4u + 0u];
+            const uint32_t g = src[i * 4u + 1u];
+            const uint32_t r = src[i * 4u + 2u];
+            const uint8_t cov = static_cast<uint8_t>((r * 77u + g * 150u + b * 29u + 128u) >> 8);
+            out_bgra[i * 4u + 0u] = 255u;
+            out_bgra[i * 4u + 1u] = 255u;
+            out_bgra[i * 4u + 2u] = 255u;
+            out_bgra[i * 4u + 3u] = cov;
+        }
+
+        SelectObject(dc, old_bmp);
+        SelectObject(dc, old_font);
+        DeleteObject(dib);
+        DeleteDC(dc);
+
+        const int32_t ox = ((flags1 & 3) == 3) ? -(w - 2) : (((flags1 & 3) == 2) ? -((w - 2) / 2) : 0);
+        const int32_t oy = ((flags1 & 0xC) == 0xC) ? -(h - 2) : (((flags1 & 0xC) == 8) ? -((h - 2) / 2) : 0);
+        out_w = w; out_h = h; out_ox = ox - 1; out_oy = oy - 1;
+        return true;
+    }
+
+    bool ensure_text_sprite_gpu(GpuTextSpriteSlot& sl) noexcept {
+        if (!dev_ || !ctx_ || sl.w <= 0 || sl.h <= 0 ||
+            sl.bgra_pixels.size() < static_cast<size_t>(sl.w) * static_cast<size_t>(sl.h) * 4u) {
+            return false;
+        }
+        if (sl.tex && sl.srv && !sl.gpu_dirty && sl.tex_w == sl.w && sl.tex_h == sl.h) {
+            return true;
+        }
+        if (!sl.tex || sl.tex_w != sl.w || sl.tex_h != sl.h) {
+            if (sl.srv) { sl.srv->Release(); sl.srv = nullptr; }
+            if (sl.tex) { sl.tex->Release(); sl.tex = nullptr; }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width            = static_cast<UINT>(sl.w);
+            td.Height           = static_cast<UINT>(sl.h);
+            td.MipLevels        = 1u;
+            td.ArraySize        = 1u;
+            td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1u;
+            td.Usage            = D3D11_USAGE_DEFAULT;
+            td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{};
+            init.pSysMem     = sl.bgra_pixels.data();
+            init.SysMemPitch = static_cast<UINT>(sl.w) * 4u;
+            if (FAILED(dev_->CreateTexture2D(&td, &init, &sl.tex)) || !sl.tex) return false;
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+            srvd.Format                    = DXGI_FORMAT_B8G8R8A8_UNORM;
+            srvd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvd.Texture2D.MostDetailedMip = 0u;
+            srvd.Texture2D.MipLevels       = 1u;
+            if (FAILED(dev_->CreateShaderResourceView(sl.tex, &srvd, &sl.srv)) || !sl.srv) {
+                sl.tex->Release(); sl.tex = nullptr;
+                return false;
+            }
+            sl.tex_w = sl.w;
+            sl.tex_h = sl.h;
+            sl.gpu_dirty = false;
+            return true;
+        }
+        ctx_->UpdateSubresource(sl.tex, 0u, nullptr, sl.bgra_pixels.data(), static_cast<UINT>(sl.w) * 4u, 0u);
+        sl.gpu_dirty = false;
+        return true;
+    }
+
     void release_gpu_vp_resources() noexcept {
         for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
             if (canvas_slots_[i].srv) { canvas_slots_[i].srv->Release(); canvas_slots_[i].srv = nullptr; }
@@ -2554,6 +3057,13 @@ private:
             canvas_slots_[i].w = 0; canvas_slots_[i].h = 0;
             canvas_slots_[i].content_gen = 0;
             canvas_slots_[i].tiles.clear_all();
+        }
+        for (uint32_t i = 0u; i < kTextSpriteCacheCap; ++i) {
+            if (text_sprites_[i].srv) { text_sprites_[i].srv->Release(); text_sprites_[i].srv = nullptr; }
+            if (text_sprites_[i].tex) { text_sprites_[i].tex->Release(); text_sprites_[i].tex = nullptr; }
+            text_sprites_[i].tex_w = 0;
+            text_sprites_[i].tex_h = 0;
+            text_sprites_[i].gpu_dirty = !text_sprites_[i].bgra_pixels.empty();
         }
         if (vp_vs_)            { vp_vs_->Release();            vp_vs_            = nullptr; }
         if (vp_ps_)            { vp_ps_->Release();            vp_ps_            = nullptr; }
@@ -2566,10 +3076,16 @@ private:
         if (line_il_)          { line_il_->Release();          line_il_          = nullptr; }
         if (line_cb_)          { line_cb_->Release();          line_cb_          = nullptr; }
         if (line_vb_)          { line_vb_->Release();          line_vb_          = nullptr; }
+        if (overlay_tex_vs_)   { overlay_tex_vs_->Release();   overlay_tex_vs_   = nullptr; }
+        if (overlay_tex_ps_)   { overlay_tex_ps_->Release();   overlay_tex_ps_   = nullptr; }
+        if (overlay_tex_il_)   { overlay_tex_il_->Release();   overlay_tex_il_   = nullptr; }
+        if (overlay_tex_vb_)   { overlay_tex_vb_->Release();   overlay_tex_vb_   = nullptr; }
         if (rs_scissor_)       { rs_scissor_->Release();       rs_scissor_       = nullptr; }
         if (bs_alpha_)         { bs_alpha_->Release();         bs_alpha_         = nullptr; }
         if (bs_opaque_)        { bs_opaque_->Release();        bs_opaque_        = nullptr; }
         recorded_lines_.clear();
+        recorded_rects_.clear();
+        recorded_texts_.clear();
         line_verts_scratch_.clear();
     }
 
@@ -2590,6 +3106,30 @@ private:
             ied[1] = { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0 };
             ok = SUCCEEDED(dev_->CreateInputLayout(
                 ied, 2u, csp_turbo::gp::dxbc::kLineVS, sizeof(csp_turbo::gp::dxbc::kLineVS), &line_il_));
+        }
+        if (ok && !overlay_tex_vs_) {
+            const bool tok =
+                SUCCEEDED(dev_->CreateVertexShader(csp_turbo::gp::dxbc::kOverlayTexVS, sizeof(csp_turbo::gp::dxbc::kOverlayTexVS), nullptr, &overlay_tex_vs_)) &&
+                SUCCEEDED(dev_->CreatePixelShader(csp_turbo::gp::dxbc::kOverlayTexPS, sizeof(csp_turbo::gp::dxbc::kOverlayTexPS), nullptr, &overlay_tex_ps_));
+            if (tok) {
+                D3D11_INPUT_ELEMENT_DESC tied[3]{};
+                tied[0] = { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+                tied[1] = { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,   0,  8, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+                tied[2] = { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0 };
+                D3D11_BUFFER_DESC tvbd{};
+                tvbd.ByteWidth      = 6u * sizeof(GpuTexVert);
+                tvbd.Usage          = D3D11_USAGE_DYNAMIC;
+                tvbd.BindFlags      = D3D11_BIND_VERTEX_BUFFER;
+                tvbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                if (FAILED(dev_->CreateInputLayout(
+                        tied, 3u, csp_turbo::gp::dxbc::kOverlayTexVS, sizeof(csp_turbo::gp::dxbc::kOverlayTexVS), &overlay_tex_il_)) ||
+                    FAILED(dev_->CreateBuffer(&tvbd, nullptr, &overlay_tex_vb_))) {
+                    if (overlay_tex_vs_) { overlay_tex_vs_->Release(); overlay_tex_vs_ = nullptr; }
+                    if (overlay_tex_ps_) { overlay_tex_ps_->Release(); overlay_tex_ps_ = nullptr; }
+                    if (overlay_tex_il_) { overlay_tex_il_->Release(); overlay_tex_il_ = nullptr; }
+                    if (overlay_tex_vb_) { overlay_tex_vb_->Release(); overlay_tex_vb_ = nullptr; }
+                }
+            }
         }
         if (ok && !vp_proof_ps_) {
             // PR 2B: precompiled (build-time, WARNINGS_ARE_ERRORS) proof variant of vp_ps_. Optional: when it
@@ -2865,6 +3405,50 @@ public:
                external_layer_vram_.load(std::memory_order_relaxed);
     }
 
+    // Headless unit-test seam: exercises the real D3D11 GPU viewport + overlay rect/line/text pipeline
+    // into an offscreen BGRA8 texture (zero HWND, zero DComp, zero visible window) and reads back pixels.
+    bool debug_render_gpu_vp_overlays_to_bgra(
+        const GpuViewportFrameParams& p,
+        const D3D11FlipRect&          scope_rc,
+        std::vector<uint32_t>&        out_bgra
+    ) noexcept {
+        const int32_t w = scope_rc.width();
+        const int32_t h = scope_rc.height();
+        if (w <= 0 || h <= 0 || !ensure_device() || !init_gpu_vp_shaders()) return false;
+        if (!create_size_resources(w, h, false) || !has_gpu_vp_ready()) return false;
+        const D3D11FlipRect prev_scope = scope_rc_;
+        scope_rc_ = scope_rc;
+        render_gpu_viewport_to_mirror(p, p.external_canvas_srv, scope_rc);
+        scope_rc_ = prev_scope;
+
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = static_cast<UINT>(w); sd.Height = static_cast<UINT>(h);
+        sd.MipLevels = 1u; sd.ArraySize = 1u;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1u;
+        sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ID3D11Texture2D* rb = nullptr;
+        if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &rb)) || !rb) {
+            release_size_resources();
+            return false;
+        }
+        ctx_->CopyResource(rb, tex_mirror_);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        bool ok = false;
+        if (SUCCEEDED(ctx_->Map(rb, 0u, D3D11_MAP_READ, 0u, &m)) && m.pData) {
+            out_bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+            for (int32_t y = 0; y < h; ++y) {
+                std::memcpy(out_bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(w),
+                            reinterpret_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch,
+                            static_cast<size_t>(w) * 4u);
+            }
+            ctx_->Unmap(rb, 0u);
+            ok = true;
+        }
+        rb->Release();
+        release_size_resources();
+        return ok;
+    }
+
     // Engine 83 PR 2 (audit P1-16): VRAM other CompositionHost layers hold on the shared device (the GPU Timeline's
     // swapchain + Body / Ruler / Under / Compose). Counted as "ours" in Engine 82's ledger, never as CSP commit.
     void set_external_layer_vram_bytes(uint64_t bytes) noexcept {
@@ -2936,45 +3520,62 @@ private:
         ctx_->PSSetShaderResources(0u, 2u, null_srvs);
 
         // Draw captured overlay guide rects + lines (exact screen-space quads, alpha-blended, scissored!)
+        // Painter's order: (1) overlay-slot rects, (2) overlay lines, (3) direct window_off rects (e.g. FPS pill),
+        // then (4) captured overlay texts (e.g. "24.0 fps") cleanly above both lines and background pills.
         uint32_t drawn_lines = 0u;
+        bool line_cb_mapped = false;
+        auto ensure_line_cb = [&]() noexcept {
+            if (line_cb_mapped || !line_cb_) return;
+            LineVpCBData lcb{ 1.0f / static_cast<float>(swap_w_), 1.0f / static_cast<float>(swap_h_), 0.f, 0.f };
+            D3D11_MAPPED_SUBRESOURCE lmb{};
+            if (SUCCEEDED(ctx_->Map(line_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &lmb)) && lmb.pData) {
+                std::memcpy(lmb.pData, &lcb, sizeof(lcb));
+                ctx_->Unmap(line_cb_, 0u);
+                line_cb_mapped = true;
+            }
+        };
         if ((!recorded_lines_.empty() || !recorded_rects_.empty()) && line_vs_ && line_ps_ && line_il_ && line_vb_ && line_cb_) {
             line_verts_scratch_.clear();
             line_verts_scratch_.reserve((recorded_lines_.size() + recorded_rects_.size()) * 6u);
-            for (const auto& rc : recorded_rects_) {
-                float ox = 0.0f, oy = 0.0f;
-                uint32_t rc_rgba = rc.rgba;
-                if (rc.target_off == p.window_off) {
-                    ox = 0.0f; oy = 0.0f;
-                } else {
-                    const int32_t sidx = p.find_overlay_slot(rc.target_off);
-                    if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
-                    const auto& slot = p.overlay_slots[sidx];
-                    if (slot.opacity == 0u) continue;
-                    ox = static_cast<float>(slot.dx);
-                    oy = static_cast<float>(slot.dy);
-                    if (slot.opacity < 255u) {
-                        const uint32_t a0 = (rc_rgba >> 24) & 0xFFu;
-                        const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
-                        if (a1 == 0u) continue;
-                        rc_rgba = (rc_rgba & 0x00FFFFFFu) | (a1 << 24);
+            auto emit_rects = [&](bool want_window_off) noexcept {
+                for (const auto& rc : recorded_rects_) {
+                    if (rc.on_window_off != want_window_off) continue;
+                    float ox = 0.0f, oy = 0.0f;
+                    uint32_t rc_rgba = rc.rgba;
+                    if (rc.target_off == p.window_off) {
+                        ox = 0.0f; oy = 0.0f;
+                    } else {
+                        const int32_t sidx = p.find_overlay_slot(rc.target_off);
+                        if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
+                        const auto& slot = p.overlay_slots[sidx];
+                        if (slot.opacity == 0u) continue;
+                        ox = static_cast<float>(slot.dx);
+                        oy = static_cast<float>(slot.dy);
+                        if (slot.opacity < 255u) {
+                            const uint32_t a0 = (rc_rgba >> 24) & 0xFFu;
+                            const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
+                            if (a1 == 0u) continue;
+                            rc_rgba = (rc_rgba & 0x00FFFFFFu) | (a1 << 24);
+                        }
                     }
+                    const float x0 = static_cast<float>(rc.x0 - off_x) + ox;
+                    const float y0 = static_cast<float>(rc.y0 - off_y) + oy;
+                    const float x1 = static_cast<float>(rc.x1 - off_x) + ox;
+                    const float y1 = static_cast<float>(rc.y1 - off_y) + oy;
+                    const GpuLineVert v0{ x0, y0, rc_rgba };
+                    const GpuLineVert v1{ x1, y0, rc_rgba };
+                    const GpuLineVert v2{ x1, y1, rc_rgba };
+                    const GpuLineVert v3{ x0, y1, rc_rgba };
+                    line_verts_scratch_.push_back(v0);
+                    line_verts_scratch_.push_back(v1);
+                    line_verts_scratch_.push_back(v2);
+                    line_verts_scratch_.push_back(v0);
+                    line_verts_scratch_.push_back(v2);
+                    line_verts_scratch_.push_back(v3);
+                    ++drawn_lines;
                 }
-                const float x0 = static_cast<float>(rc.x0 - off_x) + ox;
-                const float y0 = static_cast<float>(rc.y0 - off_y) + oy;
-                const float x1 = static_cast<float>(rc.x1 - off_x) + ox;
-                const float y1 = static_cast<float>(rc.y1 - off_y) + oy;
-                const GpuLineVert v0{ x0, y0, rc_rgba };
-                const GpuLineVert v1{ x1, y0, rc_rgba };
-                const GpuLineVert v2{ x1, y1, rc_rgba };
-                const GpuLineVert v3{ x0, y1, rc_rgba };
-                line_verts_scratch_.push_back(v0);
-                line_verts_scratch_.push_back(v1);
-                line_verts_scratch_.push_back(v2);
-                line_verts_scratch_.push_back(v0);
-                line_verts_scratch_.push_back(v2);
-                line_verts_scratch_.push_back(v3);
-                ++drawn_lines;
-            }
+            };
+            emit_rects(false);
             for (const auto& ln : recorded_lines_) {
                 float ox = 0.0f, oy = 0.0f;
                 uint32_t line_rgba = ln.rgba;
@@ -3041,13 +3642,9 @@ private:
                 line_verts_scratch_.push_back(v3);
                 ++drawn_lines;
             }
+            emit_rects(true);
             if (!line_verts_scratch_.empty()) {
-                LineVpCBData lcb{ 1.0f / static_cast<float>(swap_w_), 1.0f / static_cast<float>(swap_h_), 0.f, 0.f };
-                D3D11_MAPPED_SUBRESOURCE lmb{};
-                if (SUCCEEDED(ctx_->Map(line_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &lmb)) && lmb.pData) {
-                    std::memcpy(lmb.pData, &lcb, sizeof(lcb));
-                    ctx_->Unmap(line_cb_, 0u);
-                }
+                ensure_line_cb();
                 D3D11_MAPPED_SUBRESOURCE vmb{};
                 if (SUCCEEDED(ctx_->Map(line_vb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &vmb)) && vmb.pData) {
                     const size_t nbytes = std::min<size_t>(
@@ -3065,6 +3662,84 @@ private:
                     ctx_->PSSetShader(line_ps_, nullptr, 0u);
                     ctx_->Draw(static_cast<UINT>(nbytes / sizeof(GpuLineVert)), 0u);
                 }
+            }
+        }
+
+        // Draw captured overlay text sprites (e.g. CSP's "%0.1f fps" viewport readout) cleanly above rects & lines.
+        if (!recorded_texts_.empty() && overlay_tex_vs_ && overlay_tex_ps_ && overlay_tex_il_ && overlay_tex_vb_ && line_cb_ && sam_point_) {
+            ensure_line_cb();
+            const UINT stride = sizeof(GpuTexVert), offset = 0u;
+            ctx_->OMSetBlendState(bs_alpha_, bf, 0xFFFFFFFFu);
+            ctx_->IASetInputLayout(overlay_tex_il_);
+            ctx_->IASetVertexBuffers(0u, 1u, &overlay_tex_vb_, &stride, &offset);
+            ctx_->VSSetShader(overlay_tex_vs_, nullptr, 0u);
+            ctx_->VSSetConstantBuffers(0u, 1u, &line_cb_);
+            ctx_->PSSetShader(overlay_tex_ps_, nullptr, 0u);
+            ctx_->PSSetSamplers(0u, 1u, &sam_point_);
+
+            uint32_t drawn_txts = 0u;
+            for (const auto& tx : recorded_texts_) {
+                if (tx.sprite_idx >= kTextSpriteCacheCap) continue;
+                auto& sp = text_sprites_[tx.sprite_idx];
+                if (sp.gen != tx.sprite_gen || sp.w <= 0 || sp.h <= 0) continue;
+
+                float ox = 0.0f, oy = 0.0f;
+                uint32_t tx_rgba = tx.rgba;
+                if (tx.target_off == p.window_off) {
+                    ox = 0.0f; oy = 0.0f;
+                } else {
+                    const int32_t sidx = p.find_overlay_slot(tx.target_off);
+                    if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
+                    const auto& slot = p.overlay_slots[sidx];
+                    if (slot.opacity == 0u) continue;
+                    ox = static_cast<float>(slot.dx);
+                    oy = static_cast<float>(slot.dy);
+                    if (slot.opacity < 255u) {
+                        const uint32_t a0 = (tx_rgba >> 24) & 0xFFu;
+                        const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
+                        if (a1 == 0u) continue;
+                        tx_rgba = (tx_rgba & 0x00FFFFFFu) | (a1 << 24);
+                    }
+                }
+                const int32_t iox = static_cast<int32_t>(ox);
+                const int32_t ioy = static_cast<int32_t>(oy);
+                const int32_t sc_x0 = std::max<int32_t>(rt_sc.x0, tx.cx0 + iox - off_x);
+                const int32_t sc_y0 = std::max<int32_t>(rt_sc.y0, tx.cy0 + ioy - off_y);
+                const int32_t sc_x1 = std::min<int32_t>(rt_sc.x1, tx.cx1 + iox - off_x);
+                const int32_t sc_y1 = std::min<int32_t>(rt_sc.y1, tx.cy1 + ioy - off_y);
+                if (sc_x1 <= sc_x0 || sc_y1 <= sc_y0) continue;
+
+                if (!ensure_text_sprite_gpu(sp) || !sp.srv) continue;
+
+                const float dx0 = std::floor(tx.x) + ox + static_cast<float>(sp.ox - off_x);
+                const float dy0 = std::floor(tx.y) + oy + static_cast<float>(sp.oy - off_y);
+                const float dx1 = dx0 + static_cast<float>(sp.w);
+                const float dy1 = dy0 + static_cast<float>(sp.h);
+
+                const GpuTexVert verts[6] = {
+                    { dx0, dy0, 0.0f, 0.0f, tx_rgba },
+                    { dx1, dy0, 1.0f, 0.0f, tx_rgba },
+                    { dx1, dy1, 1.0f, 1.0f, tx_rgba },
+                    { dx0, dy0, 0.0f, 0.0f, tx_rgba },
+                    { dx1, dy1, 1.0f, 1.0f, tx_rgba },
+                    { dx0, dy1, 0.0f, 1.0f, tx_rgba },
+                };
+                D3D11_MAPPED_SUBRESOURCE tmb{};
+                if (SUCCEEDED(ctx_->Map(overlay_tex_vb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &tmb)) && tmb.pData) {
+                    std::memcpy(tmb.pData, verts, sizeof(verts));
+                    ctx_->Unmap(overlay_tex_vb_, 0u);
+                    D3D11_RECT tsc{ sc_x0, sc_y0, sc_x1, sc_y1 };
+                    ctx_->RSSetScissorRects(1u, &tsc);
+                    ctx_->PSSetShaderResources(0u, 1u, &sp.srv);
+                    ctx_->Draw(6u, 0u);
+                    ++drawn_txts;
+                    ++drawn_lines;
+                }
+            }
+            ID3D11ShaderResourceView* null_srv = nullptr;
+            ctx_->PSSetShaderResources(0u, 1u, &null_srv);
+            if (drawn_txts > 0u) {
+                gpu_vp_texts_total_.fetch_add(drawn_txts, std::memory_order_relaxed);
             }
         }
 
@@ -3378,6 +4053,10 @@ private:
     std::vector<uint32_t>     strip_stage_buf_;
     std::vector<GpuRecordedOverlayLine> recorded_lines_;
     std::vector<GpuRecordedOverlayRect> recorded_rects_;
+    std::vector<GpuRecordedOverlayText> recorded_texts_;
+    GpuTextSpriteSlot                   text_sprites_[kTextSpriteCacheCap]{};
+    uint64_t                            text_sprite_lru_clock_ = 0ULL;
+    uint64_t                            text_sprite_gen_clock_ = 0ULL;
     std::vector<GpuLineVert>  line_verts_scratch_;
     ID3D11VertexShader*       vp_vs_          = nullptr;
     ID3D11PixelShader*        vp_ps_          = nullptr;
@@ -3391,6 +4070,10 @@ private:
     ID3D11InputLayout*        line_il_        = nullptr;
     ID3D11Buffer*             line_cb_        = nullptr;
     ID3D11Buffer*             line_vb_        = nullptr;
+    ID3D11VertexShader*       overlay_tex_vs_ = nullptr;
+    ID3D11PixelShader*        overlay_tex_ps_ = nullptr;
+    ID3D11InputLayout*        overlay_tex_il_ = nullptr;
+    ID3D11Buffer*             overlay_tex_vb_ = nullptr;
     ID3D11RasterizerState*    rs_scissor_     = nullptr;
     ID3D11BlendState*         bs_alpha_       = nullptr;
     ID3D11BlendState*         bs_opaque_      = nullptr;
@@ -3417,6 +4100,9 @@ private:
     std::atomic<uint64_t> gpu_vp_presents_{0};
     std::atomic<uint64_t> gpu_vp_uploads_{0};
     std::atomic<uint64_t> gpu_vp_lines_total_{0};
+    std::atomic<uint64_t> gpu_vp_texts_total_{0};
+    std::atomic<uint64_t> text_sprite_cache_hits_{0};
+    std::atomic<uint64_t> text_sprite_cache_misses_{0};
     std::atomic<uint64_t> stale_vp_guards_{0};
     std::atomic<uint32_t> last_fail_step_{0};
     std::atomic<uint32_t> last_fail_hr_{0};

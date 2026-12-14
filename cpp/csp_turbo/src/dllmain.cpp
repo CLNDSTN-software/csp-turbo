@@ -152,6 +152,12 @@ static constexpr uint8_t  kPrologueGDITextRenderInner[18] = {
     0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xC0, 0x02, 0x00, 0x00
 };
 
+// PWFont::DrawTextCore (0x141B85A50 on 5.2.1.0) - 15B branch-free, RIP-free (captures viewport overlay text like "%0.1f fps")
+static constexpr uint64_t kRvaDrawTextCore = 0x1B85A50ULL;
+static constexpr uint8_t  kPrologueDrawTextCore[15] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
+
 // Right after `test rcx,rcx; je ret` at 0x141B50620 (RSP untouched, exact x64 ABI, RCX guaranteed non-null!)
 static constexpr uint64_t kRvaShowWindowInner = 0x1B71045ULL;
 static constexpr uint8_t  kPrologueShowWindowInner[15] = {
@@ -1193,6 +1199,7 @@ static InlineHookX64       g_bilinear_4px_hook;
 static InlineHookX64       g_viewport_area_box_4px_hook;
 static InlineHookX64       g_bilinear4_helper_hook;
 static InlineHookX64       g_gdi_text_hook;
+static InlineHookX64       g_draw_text_core_hook;
 static InlineHookX64       g_gdi_measure_hook;
 static InlineHookX64       g_show_window_hook;
 static InlineHookX64       g_win_from_pt_hook;
@@ -1402,6 +1409,11 @@ static Bilinear4PxFn        g_orig_bilinear_4px          = nullptr;
 static ViewportAreaBox4PxFn g_orig_viewport_area_box_4px = nullptr;
 static Bilinear4HelperFn    g_orig_bilinear4_helper      = nullptr;
 static GDITextRenderFn     g_orig_gdi_text         = nullptr;
+using PWFontDrawTextCoreFn = void(__fastcall*)(
+    void* font_impl, void* dst_off, float x, float y, const void* pw_str,
+    int32_t flags1, int32_t flags2, const void* rgb_color, const void* alpha_color,
+    const int32_t* clip_rc);
+static PWFontDrawTextCoreFn g_orig_draw_text_core  = nullptr;
 static GDITextMeasureFn    g_orig_gdi_measure      = nullptr;
 static ShowWindowInnerFn   g_orig_show_window      = nullptr;
 static ShowWindowTailFn    g_fn_show_window_tail   = nullptr;
@@ -1564,6 +1576,7 @@ static std::atomic<uint64_t>    g_gpu_vp_ov_clrs{0};
 static std::atomic<uint64_t>    g_gpu_vp_ov_cmps{0};
 static std::atomic<uint64_t>    g_gpu_vp_ov_lns{0};
 static std::atomic<uint64_t>    g_gpu_vp_ov_fills{0};
+static std::atomic<uint64_t>    g_gpu_vp_ov_txts{0};
 static std::atomic<uint64_t>    g_gpu_vp_ov_miss_lns{0};
 static std::atomic<uint64_t>    g_gpu_vp_ruler_skips{0};
 // Track overlay offscreens skipped during GPU VP so their first settle ClearRect wipes full bounds (0 stale trails!)
@@ -10716,7 +10729,7 @@ static int32_t __fastcall detour_pwoff_fill_rect(
             const auto* rc_alp = reinterpret_cast<const uint8_t*>(alpha_color);
             if (g_d3d11_presenter.record_gpu_overlay_rect(
                     rect[0], rect[1], rect[2], rect[3],
-                    rc_rgb[3], rc_rgb[7], rc_rgb[11], rc_alp[3], offscreen)) {
+                    rc_rgb[3], rc_rgb[7], rc_rgb[11], rc_alp[3], offscreen, is_win_in_clip && !is_ov_slot)) {
                 g_gpu_vp_ov_fills.fetch_add(1, std::memory_order_relaxed);
                 return 1; // Engine 72v2: GPU renders guide filled rect directly!
             }
@@ -10743,6 +10756,110 @@ static int32_t __fastcall detour_pwoff_fill_rect(
         );
     }
     return g_orig_pwoff_fill_rect(offscreen, rect, rgb_color, alpha_color);
+}
+
+struct CapturedDrawTextParams {
+    wchar_t text[257]{};
+    int32_t len     = 0;
+    int32_t clip[4]{};
+    bool    has_clip = false;
+    uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
+    int32_t is_vert = 0;
+    void*   gp_font = nullptr;
+    HFONT   hfont   = nullptr;
+};
+
+static bool read_csp_draw_text_params_seh(
+    void* font_impl, const void* pw_str, const void* rgb_color, const void* alpha_color,
+    const int32_t* clip_rc, CapturedDrawTextParams& out
+) noexcept {
+    __try {
+        const auto* s = reinterpret_cast<const uint8_t*>(pw_str);
+        const int32_t len = *reinterpret_cast<const int32_t*>(s + 0x18);
+        if (len <= 0 || len > 256) return false;
+        const wchar_t* ptr = *reinterpret_cast<const wchar_t* const*>(s + 0x08);
+        if (!ptr) ptr = reinterpret_cast<const wchar_t*>(s + 0x20);
+        std::wmemcpy(out.text, ptr, static_cast<size_t>(len));
+        out.text[len] = L'\0';
+        out.len = len;
+
+        const auto* rgb = reinterpret_cast<const uint8_t*>(rgb_color);
+        const auto* alp = reinterpret_cast<const uint8_t*>(alpha_color);
+        out.r = rgb[3]; out.g = rgb[7]; out.b = rgb[11]; out.a = alp[3];
+
+        const auto* f = reinterpret_cast<const uint8_t*>(font_impl);
+        out.hfont   = *reinterpret_cast<const HFONT*>(f);
+        out.is_vert = *reinterpret_cast<const int32_t*>(f + 0x10);
+        void* const gp_wrap = *reinterpret_cast<void* const*>(f + 0x08);
+        if (gp_wrap &&
+            *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(gp_wrap) + 0x08) == 0 &&
+            *reinterpret_cast<const int32_t*>(f + 0x20) == 0) {
+            out.gp_font = *reinterpret_cast<void* const*>(gp_wrap);
+        } else {
+            out.gp_font = nullptr;
+        }
+        if (clip_rc) {
+            out.clip[0] = clip_rc[0]; out.clip[1] = clip_rc[1];
+            out.clip[2] = clip_rc[2]; out.clip[3] = clip_rc[3];
+            out.has_clip = true;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void __fastcall detour_draw_overlay_text(
+    void*          font_impl,
+    void*          dst_off,
+    float          x,
+    float          y,
+    const void*    pw_str,
+    int32_t        flags1,
+    int32_t        flags2,
+    const void*    rgb_color,
+    const void*    alpha_color,
+    const int32_t* clip_rc
+) {
+    if (tl_gpu_vp.active && font_impl && dst_off && pw_str && rgb_color && alpha_color &&
+        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        const bool is_ov_slot = (tl_gpu_vp.find_overlay_slot(dst_off) >= 0);
+        bool is_win_in_clip = false;
+        if (!is_ov_slot && dst_off == tl_gpu_vp.window_off &&
+            tl_gpu_vp.clip_x1 > tl_gpu_vp.clip_x0 && tl_gpu_vp.clip_y1 > tl_gpu_vp.clip_y0) {
+            if (clip_rc) {
+                const bool clip_inside =
+                    clip_rc[0] >= tl_gpu_vp.clip_x0 && clip_rc[1] >= tl_gpu_vp.clip_y0 &&
+                    clip_rc[2] <= tl_gpu_vp.clip_x1 && clip_rc[3] <= tl_gpu_vp.clip_y1;
+                const bool clip_overlaps =
+                    clip_rc[2] > tl_gpu_vp.clip_x0 && clip_rc[0] < tl_gpu_vp.clip_x1 &&
+                    clip_rc[3] > tl_gpu_vp.clip_y0 && clip_rc[1] < tl_gpu_vp.clip_y1;
+                const bool anchor_inside =
+                    x >= static_cast<float>(tl_gpu_vp.clip_x0) && x < static_cast<float>(tl_gpu_vp.clip_x1) &&
+                    y >= static_cast<float>(tl_gpu_vp.clip_y0) && y < static_cast<float>(tl_gpu_vp.clip_y1);
+                is_win_in_clip = clip_inside || (clip_overlaps && anchor_inside);
+            } else {
+                is_win_in_clip =
+                    x >= static_cast<float>(tl_gpu_vp.clip_x0) && x < static_cast<float>(tl_gpu_vp.clip_x1) &&
+                    y >= static_cast<float>(tl_gpu_vp.clip_y0) && y < static_cast<float>(tl_gpu_vp.clip_y1);
+            }
+        }
+        if (is_ov_slot || is_win_in_clip) {
+            ScopedPureUiOverlayOp ui_scope;
+            CapturedDrawTextParams cap{};
+            if (read_csp_draw_text_params_seh(font_impl, pw_str, rgb_color, alpha_color, clip_rc, cap)) {
+                int32_t eff_clip[4] = { tl_gpu_vp.clip_x0, tl_gpu_vp.clip_y0, tl_gpu_vp.clip_x1, tl_gpu_vp.clip_y1 };
+                const int32_t* use_clip = cap.has_clip ? cap.clip : (is_win_in_clip ? eff_clip : nullptr);
+                if (g_d3d11_presenter.record_gpu_overlay_text(
+                        x, y, use_clip, cap.text, cap.len, flags1, flags2, cap.is_vert,
+                        cap.gp_font, cap.hfont, cap.r, cap.g, cap.b, cap.a, dst_off)) {
+                    g_gpu_vp_ov_txts.fetch_add(1, std::memory_order_relaxed);
+                    return; // GPU renders viewport overlay text (e.g. "%0.1f fps") directly above the pill!
+                }
+            }
+        }
+    }
+    g_orig_draw_text_core(font_impl, dst_off, x, y, pw_str, flags1, flags2, rgb_color, alpha_color, clip_rc);
 }
 
 static int32_t __fastcall detour_prop_bag_get_int32(const void* bag, int32_t key, int32_t* out_val) {
@@ -13976,7 +14093,7 @@ static void write_wave_b_stats_file() noexcept {
                 const double r72_all = t72 ? (static_cast<double>(g_e72_present_us.load(std::memory_order_relaxed)) / (static_cast<double>(t72) * 1000.0)) : 0.0;
                 const double c72_lg  = l72 ? (static_cast<double>(g_e72_large_copy_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
                 const double r72_lg  = l72 ? (static_cast<double>(g_e72_large_pres_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
-                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ov_fill=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f\n",
+                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f\n",
                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_d3d11_presenter.active_hwnd())),
                     g_d3d11_presenter.query_dcomp_hz(),
                     static_cast<unsigned long long>(l72), c72_lg, r72_lg, c72_lg + r72_lg,
@@ -13994,6 +14111,7 @@ static void write_wave_b_stats_file() noexcept {
                     static_cast<unsigned long long>(g_gpu_vp_ov_cmps.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ov_lns.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ov_fills.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_gpu_vp_ov_txts.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ov_miss_lns.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ruler_skips.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_d3d11_presenter.stale_vp_guards_count()),
@@ -15577,6 +15695,15 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         log_init("[CSP-Turbo v2.3] Engine 11 ACTIVE: Persistent GDI Scratch DC/DIB + 2048-Entry LRU Text Cache (0x141B69C59).");
     } else {
         log_init("[CSP-Turbo v2.3] Engine 11 SKIPPED: prologue mismatch.");
+    }
+
+    // GPU Viewport Overlay Text Capture: PWFont::DrawTextCore (0x141B85A50 -> renders "%0.1f fps" readout on GPU!)
+    if (install_sym_hook(g_draw_text_core_hook, base, "PWFont::DrawTextCore", reinterpret_cast<void*>(&detour_draw_overlay_text), kRvaDrawTextCore, kPrologueDrawTextCore, sizeof(kPrologueDrawTextCore))) {
+        g_orig_draw_text_core = reinterpret_cast<PWFontDrawTextCoreFn>(g_draw_text_core_hook.trampoline());
+        ++active;
+        log_init("[CSP-Turbo v1.0.3] GPU Viewport Overlay Text Capture ACTIVE (PWFont::DrawTextCore @ 0x141B85A50).");
+    } else {
+        log_init("[CSP-Turbo v1.0.3] GPU Viewport Overlay Text Capture SKIPPED: prologue mismatch.");
     }
 
     // Engine 11b: Persistent GDI memDC + 2048-Entry LRU Text Measure Cache (0x141B6A1F0)
