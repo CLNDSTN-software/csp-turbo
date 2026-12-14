@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -185,6 +186,155 @@ inline bool smooth_step_rotation(double& cur_deg, double target_deg, double spee
     return false;
 }
 
+// ============================================================================
+// v1.0.4 Experimental: Wider double-tap to reset rotation (Rotate tool, R or Shift+Space)
+//
+// CSP 5.2.1.0 PWRotateTool vtable @ RVA 0x4D6D2A0 (verified read-only):
+//   +0x08 MouseDown   0x31582C0  (this, PWEvent&, int* handled)  - records start pos ts+0x60/+0x68,
+//                                 start angle ts+0x70 (GetRotation), snap prefs 0x834/0x835
+//   +0x10 MouseDrag   0x3158410  (this, PWEvent&)                - angle = start angle + atan2 delta
+//                                 around the view center; skips when the point did not move
+//   +0x18 MouseUp     0x3158860  (this, PWEvent&, int* handled)
+//   +0x20 DoubleClick 0x31581D0  (this, PWEvent&, ., ., int* handled) - gated by tool pref 0x83E,
+//                                 then SetRotationCore(view, 0.0, 0) @ 0x2AEA6A0 (= the reset)
+// CSP's own DoubleClick only fires inside the OS double-click box (a few px), which a pen
+// rarely hits. Every input path (mouse, Wintab, Windows Ink) reaches the same PWEvent
+// MouseDown/MouseDrag, so detecting the double tap there covers all three.
+//
+// Units: radius and slop are canvas-view pixels exactly as CSP reports them in
+// PWEvent+0x60/+0x68 (the same space the Rotate tool itself uses); no extra DPI scaling.
+// Timing: measured press-to-press (down to down), like Windows' double-click time.
+// ============================================================================
+inline constexpr int32_t  kRotDtapRadiusMinPx   = 8;
+inline constexpr int32_t  kRotDtapRadiusMaxPx   = 120;
+inline constexpr int32_t  kRotDtapRadiusDefPx   = 36;
+inline constexpr int32_t  kRotDtapWindowMinMs   = 150;
+inline constexpr int32_t  kRotDtapWindowMaxMs   = 900;
+inline constexpr int32_t  kRotDtapWindowDefMs   = 400;
+inline constexpr uint32_t kRotDtapDebounceMs    = 45;   // presses closer than this are one physical tap
+inline constexpr double   kRotDtapTapSlopPx     = 8.0;  // movement beyond this turns tap 1 into a drag
+
+inline int32_t clamp_rotate_double_tap_radius_px(int32_t v) noexcept {
+    return std::clamp(v, kRotDtapRadiusMinPx, kRotDtapRadiusMaxPx);
+}
+inline int32_t clamp_rotate_double_tap_window_ms(int32_t v) noexcept {
+    return std::clamp(v, kRotDtapWindowMinMs, kRotDtapWindowMaxMs);
+}
+
+enum class RotateTapVerdict : uint8_t {
+    PassThrough = 0, // feature off / Stock Mode / bad input: CSP runs untouched
+    FirstTap,        // new press armed as tap 1
+    Duplicate,       // synthetic or bounced copy of a press we already counted
+    ResetRotation,   // genuine double tap: reset rotation to 0 and swallow this press's drags
+};
+
+// Pure, deterministic state machine (unit-tested in test_and_bench.cpp). UI thread only.
+class RotateDoubleTapDetector {
+public:
+    RotateTapVerdict on_down(bool enabled, uint64_t now_ms, double x, double y,
+                             int32_t radius_px, int32_t window_ms) noexcept {
+        if (!enabled || !std::isfinite(x) || !std::isfinite(y)) {
+            clear();
+            return RotateTapVerdict::PassThrough;
+        }
+        const double   radius = static_cast<double>(clamp_rotate_double_tap_radius_px(radius_px));
+        const uint64_t window = static_cast<uint64_t>(clamp_rotate_double_tap_window_ms(window_ms));
+
+        // A copy of the press that just reset (pointer + promoted mouse message, or CSP's own
+        // DoubleClick plus a MouseDown for the same press): same press, never a new tap 1.
+        if (reset_armed_ && now_ms >= reset_ms_ && (now_ms - reset_ms_) < kRotDtapDebounceMs &&
+            (!reset_pos_valid_ || dist(x, y, reset_x_, reset_y_) <= radius)) {
+            return RotateTapVerdict::Duplicate;
+        }
+        if (has_tap1_ && now_ms >= tap1_ms_) {
+            const uint64_t dt   = now_ms - tap1_ms_;
+            const double   d    = dist(x, y, tap1_x_, tap1_y_);
+            if (dt < kRotDtapDebounceMs && d <= radius) {
+                return RotateTapVerdict::Duplicate; // keep tap 1 pending, its press is still live
+            }
+            if (dt <= window && d <= radius) {
+                has_tap1_        = false;
+                suppress_drag_   = true;
+                reset_armed_     = true;
+                swallow_native_  = true;
+                reset_pos_valid_ = true;
+                reset_ms_        = now_ms;
+                reset_x_         = x;
+                reset_y_         = y;
+                return RotateTapVerdict::ResetRotation;
+            }
+        }
+        has_tap1_       = true;
+        tap1_ms_        = now_ms;
+        tap1_x_         = x;
+        tap1_y_         = y;
+        suppress_drag_  = false;
+        swallow_native_ = false; // CSP's duplicate reset belongs to the previous press only
+        return RotateTapVerdict::FirstTap;
+    }
+
+    // Returns true when this drag event must NOT reach CSP (the rest of a reset press).
+    bool on_drag(bool enabled, double x, double y) noexcept {
+        if (!enabled) {
+            clear();
+            return false;
+        }
+        if (suppress_drag_) return true;
+        if (has_tap1_ && (!std::isfinite(x) || !std::isfinite(y) ||
+                          dist(x, y, tap1_x_, tap1_y_) > kRotDtapTapSlopPx)) {
+            has_tap1_ = false; // a rotation drag is never tap 1
+        }
+        return false;
+    }
+
+    // Every absolute SetRotation(0) that is not ours (CSP's DoubleClick, Reset Rotation menu,
+    // a shortcut). Returns true when the call duplicates the reset we just made on the same
+    // view and can be swallowed (one-shot). Otherwise the native reset consumed the pending tap.
+    bool on_external_zero_reset(uint64_t now_ms, int32_t window_ms, bool same_view) noexcept {
+        const uint64_t window = static_cast<uint64_t>(clamp_rotate_double_tap_window_ms(window_ms));
+        if (swallow_native_ && same_view && now_ms >= reset_ms_ && (now_ms - reset_ms_) <= window) {
+            swallow_native_ = false;
+            return true;
+        }
+        swallow_native_ = false;
+        if (has_tap1_) {
+            has_tap1_        = false;
+            reset_armed_     = true;
+            reset_pos_valid_ = false;
+            reset_ms_        = now_ms;
+        }
+        return false;
+    }
+
+    void clear() noexcept {
+        has_tap1_        = false;
+        suppress_drag_   = false;
+        reset_armed_     = false;
+        reset_pos_valid_ = false;
+        swallow_native_  = false;
+    }
+
+    bool has_pending_tap() const noexcept { return has_tap1_; }
+    bool suppressing_drag() const noexcept { return suppress_drag_; }
+
+private:
+    static double dist(double ax, double ay, double bx, double by) noexcept {
+        return std::hypot(ax - bx, ay - by);
+    }
+
+    bool     has_tap1_        = false;
+    bool     suppress_drag_   = false;
+    bool     reset_armed_     = false;
+    bool     reset_pos_valid_ = false;
+    bool     swallow_native_  = false;
+    uint64_t tap1_ms_         = 0;
+    double   tap1_x_          = 0.0;
+    double   tap1_y_          = 0.0;
+    uint64_t reset_ms_        = 0;
+    double   reset_x_         = 0.0;
+    double   reset_y_         = 0.0;
+};
+
 class SmoothViewportEngine {
 public:
     static constexpr UINT kMsgSmoothTick = WM_APP + 0x57u;
@@ -354,6 +504,13 @@ public:
     bool is_animating() const noexcept {
         return anim_running_.load(std::memory_order_relaxed);
     }
+
+    // Live CSP rotation of *view_sp in degrees (NaN if unavailable). view_sp is NOT consumed.
+    double current_rotation_deg(const BoostSharedPtr* view_sp) const noexcept {
+        if (!view_sp || !view_sp->ptr || !fn_get_rot_) return std::numeric_limits<double>::quiet_NaN();
+        return query_rotation(view_sp);
+    }
+    bool rotation_glide_active() const noexcept { return rot_active_; }
 
     // Cancel any active animation cleanly (e.g., if user disables turbo live)
     void cancel_on_ui_thread() noexcept {
