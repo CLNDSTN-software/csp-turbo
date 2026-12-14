@@ -225,6 +225,7 @@ def main() -> None:
 
     hooks = [
         ("URApp::ApplyWorkspace", 0x033D440, "kPrologueApplyWorkspace"),
+        ("URApp::SaveDockPlacementBlob", 0x03DFC30, "kPrologueSaveDockPlacementBlob"),
         ("PWDoCommandStack::~PWDoCommandStack", 0x0596F80, "kPrologueStackDtor"),
         ("URAutoRecoverySaver::OnTimer", 0x0620F40, "kPrologueAutoRecOnTimer"),
         ("PropBag::GetInt32", 0x0623700, "kProloguePropBagGetInt32"),
@@ -387,6 +388,7 @@ def main() -> None:
         ("CanvasRulerView::RebuildCache", 0x2FEF6C0, "kPrologueCanvasRulerRebuild"),
         ("PWBooth::ExecuteDrop", 0x1CA2010, "kPrologueBoothExecuteDrop"),
         ("PWBooth::OnDropView", 0x1CAC4D0, "kPrologueBoothOnDropView"),
+        ("PWBooth::SetCollapseState", 0x1CA7340, "kPrologueBoothSetCollapseState"),
         ("PWDock::OnChildRemoved", 0x1C7A2E0, "kPrologueDockOnChildRemoved"),
         ("PWToolManager::SetParamSLength", 0x04A8190, "kPrologueSetParamSLength"),
         ("PWToolManager::SetParamSLengthOnVData", 0x04A83B0, "kPrologueSetParamSLengthOnVData"),
