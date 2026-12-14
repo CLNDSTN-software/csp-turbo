@@ -16229,6 +16229,7 @@ static void initialize_once() {
     g_redo_recovery.init(base);
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
+    g_redo_recovery.bind_diag_log(&log_init);
     g_temp_loop.init(base, &g_playback_scrub);
     g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
     g_tl_view_memory.init(base);
@@ -18429,6 +18430,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_redo_recovery.init(base);
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
+    g_redo_recovery.bind_diag_log(&log_init);
     g_temp_loop.init(base, &g_playback_scrub);
     g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
     g_tl_view_memory.init(base);
