@@ -66,6 +66,33 @@ struct D3D11FlipRect {
     bool    empty()  const noexcept { return x1 <= x0 || y1 <= y0; }
 };
 
+// Pure monitor-Hz clamping & VBlank pacer period helpers (matches real monitor refresh rate 30..540 Hz
+// without clamping 60/75/100 Hz displays up to 120 Hz or adding +800 us drift onto 165 Hz fallback).
+inline constexpr uint32_t clamp_monitor_refresh_hz(uint32_t mon_hz) noexcept {
+    if (mon_hz < 30u)  return 60u;
+    if (mon_hz > 540u) return 540u;
+    return mon_hz;
+}
+
+inline constexpr uint64_t compute_vblank_pacer_period_us(uint32_t mon_hz) noexcept {
+    return 1000000ULL / static_cast<uint64_t>(clamp_monitor_refresh_hz(mon_hz));
+}
+
+inline constexpr uint64_t compute_vblank_fallback_us(uint32_t mon_hz) noexcept {
+    const uint64_t period_us = compute_vblank_pacer_period_us(mon_hz);
+    return (period_us < 16667ULL) ? period_us : 16667ULL;
+}
+
+// Read-only diagnostic check for known third-party DXGI frame-limiter overlays loaded in-process.
+// Never unhooks or modifies any external module; used strictly for telemetry and diagnostics.
+inline const char* detect_external_frame_limiter_module() noexcept {
+    if (GetModuleHandleW(L"framepacer.dll") != nullptr)  return "framepacer.dll";
+    if (GetModuleHandleW(L"RTSSHooks64.dll") != nullptr) return "RTSSHooks64.dll";
+    if (GetModuleHandleW(L"RTSSHooks.dll") != nullptr)   return "RTSSHooks.dll";
+    if (GetModuleHandleW(L"SpecialK64.dll") != nullptr)  return "SpecialK64.dll";
+    return nullptr;
+}
+
 // Pure testable upload-rect planner: clamps dirty rect to [0, min(ow, cli_w)] x [0, min(oh, cli_h)],
 // expands to full window on initial sync/resize, and unions top HUD erase band when HUD active/expiring.
 inline D3D11FlipRect compute_d3d11_upload_rect(
@@ -1343,6 +1370,17 @@ public:
             detach(AttachOwner::PlaybackLease, true);
             return false;
         }
+        DXGI_FRAME_STATISTICS fs{};
+        HRESULT hr_fs = swap_chain_->GetFrameStatistics(&fs);
+        uint64_t sync_qpc = (SUCCEEDED(hr_fs) && fs.SyncQPCTime.QuadPart > 0)
+            ? static_cast<uint64_t>(fs.SyncQPCTime.QuadPart)
+            : 0ULL;
+        if (sync_qpc == 0ULL) {
+            DCOMPOSITION_FRAME_STATISTICS dfs{};
+            if (SUCCEEDED(composition_host().frame_statistics(&dfs)) && dfs.currentTime.QuadPart > 0) {
+                sync_qpc = static_cast<uint64_t>(dfs.currentTime.QuadPart);
+            }
+        }
 
         presents_.fetch_add(1, std::memory_order_relaxed);
         gpu_vp_presents_.fetch_add(1, std::memory_order_relaxed);
@@ -1359,6 +1397,13 @@ public:
             timings->used_gdi    = false;
             timings->used_gpu_vp = true;
             timings->gpu_vp_lines = lines_drawn;
+            timings->dxgi_hr     = static_cast<uint32_t>(hr_fs);
+            if (SUCCEEDED(hr_fs)) {
+                timings->dxgi_p_cnt = fs.PresentCount;
+                timings->dxgi_p_ref = fs.PresentRefreshCount;
+                timings->dxgi_s_ref = fs.SyncRefreshCount;
+            }
+            timings->dxgi_sqpc = sync_qpc;
         }
         return true;
     }

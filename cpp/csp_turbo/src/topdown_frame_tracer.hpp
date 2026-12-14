@@ -411,6 +411,17 @@ public:
         }
     }
 
+    static const char* topdown_path_name(uint8_t path) noexcept {
+        switch (path) {
+            case 1u: return "E71";
+            case 2u: return "E72";
+            case 3u: return "GPU";
+            case 4u: return "E82";
+            case 5u: return "E83";
+            default: return "GDI";
+        }
+    }
+
     void maybe_flush_log(const char* path, uint64_t qpc_freq, bool force = false) noexcept {
         const uint32_t total = write_idx_.load(std::memory_order_relaxed);
         if (total < 16u) return;
@@ -462,7 +473,7 @@ public:
             for (uint32_t i = 0; i < cnt; ++i) {
                 const auto& r = r_ptr[(start + i) & (kRingSize - 1u)];
                 const double t_ms = (r.t_end_qpc >= t0) ? (static_cast<double>(r.t_end_qpc - t0) * inv_ms) : 0.0;
-                const char* pstr = (r.path == 3) ? "GPU" : ((r.path == 2) ? "E72" : ((r.path == 1) ? "E71" : "GDI"));
+                const char* pstr = topdown_path_name(r.path);
                 std::fprintf(f,
                     "%u,%.2f,%.2f,%s,%u,%u,0x%X,%u,%u,%u,%d,%u,%u,%d,%u,%d:%d:%dx%d,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%d,%d\n",
                     r.seq, t_ms, r.dt_us / 1000.0, pstr, r.live_on, r.e69_driven,
