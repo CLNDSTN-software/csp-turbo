@@ -32,6 +32,7 @@
 #include "timeline_cel_cache.hpp"
 #include "viewport_bilinear_scanline.hpp"
 #include "d3d11_flip_presenter.hpp"
+#include "fps_render_details.hpp"
 #include "gpu_playback_renderer.hpp"
 #include "guide_layer_cache.hpp"
 #include "stylus_input_turbo.hpp"
@@ -11500,7 +11501,10 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, exp_gpu_timeline) == 788u, "exp_gpu_timeline must be appended at the old tail!");
             static_assert(offsetof(TurboConfigExt, gpu_timeline_idle_release_ms) == 812u, "gpu_timeline_* tail offset unexpected!");
             static_assert(offsetof(TurboConfigExt, exp_remember_timeline_view) == 816u, "exp_remember_timeline_view must be appended at the old tail!");
-            static_assert(sizeof(TurboConfigExt) == 820u, "TurboConfigExt size unexpected!");
+            // FPS render details appended after exp_remember_timeline_view.
+            static_assert(offsetof(TurboConfigExt, exp_fps_render_details) == 817u, "exp_fps_render_details must be appended at the tail!");
+            static_assert(offsetof(TurboConfigExt, fps_details_refresh_ms) == 820u, "fps_details_refresh_ms offset unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 824u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -30937,6 +30941,252 @@ static int run_timeline_view_memory_tests() {
     return fails;
 }
 
+// FPS Render Details (v1.0.4, Experimental / Performance -> Animation playback)
+static int run_fps_render_details_tests() {
+    using namespace fps_details;
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] FpsRenderDetails: %s\n", msg);
+            ++fails;
+        }
+    };
+    auto is_fps = [](const wchar_t* s) { return is_csp_fps_readout_text(s, static_cast<int32_t>(std::wcslen(s))); };
+    auto fmt = [](const Display& d, int32_t max_tokens = 99, int32_t max_chars = kDefaultMaxChars) {
+        wchar_t buf[128]{};
+        const int32_t n = format(d, max_tokens, max_chars, buf, 128u);
+        return std::wstring(buf, static_cast<size_t>(std::max(0, n)));
+    };
+    const std::wstring D = L" · ";
+
+    // 1. CSP "%0.1f fps" readout detection
+    chk(is_fps(L"24.0 fps") && is_fps(L"120.0 fps") && is_fps(L"0.0 fps") && is_fps(L"59.9 fps"), "FPS readouts match");
+    chk(!is_fps(L"Layer 1") && !is_fps(L"100%") && !is_fps(L"24 fps") && !is_fps(L"24.00 fps") &&
+        !is_fps(L"fps") && !is_fps(L".0 fps") && !is_fps(L"24.0 FPS") && !is_fps(L"a4.0 fps") &&
+        !is_fps(L"24.0 fps ") && !is_fps(L"-1.0 fps") && !is_csp_fps_readout_text(nullptr, 8),
+        "UI labels never match");
+
+    // 2. Formatter: GPU Play / Scrub (LOD1) / Pan (Reuse) / Proof / CPU
+    Display play{};
+    play.kind = RenderKind::GpuPlay; play.has_ms = true; play.ms = 1.4; play.has_tiles = true; play.tiles = 24u;
+    play.has_lod = true; play.lod = 0u; play.vram_mb = 112u;
+    const std::wstring s_play = fmt(play);
+    chk(s_play == L"GPU Play" + D + L"1.4 ms" + D + L"24 tiles" + D + L"LOD0" + D + L"VRAM 112MB", "GPU Play line");
+    chk(s_play.size() <= static_cast<size_t>(kDefaultMaxChars) && token_count(play) == 5, "GPU Play compact");
+
+    Display scrub = play;
+    scrub.kind = RenderKind::GpuScrub; scrub.ms = 2.0; scrub.tiles = 12u; scrub.lod = 1u; scrub.vram_mb = 0u;
+    chk(fmt(scrub) == L"GPU Scrub" + D + L"2.0 ms" + D + L"12 tiles" + D + L"LOD1", "GPU Scrub LOD1 line");
+
+    Display pan = play;
+    pan.kind = RenderKind::GpuPan; pan.ms = 0.3; pan.reuse = true; pan.vram_mb = 64u;
+    chk(fmt(pan) == L"GPU Pan" + D + L"0.3 ms" + D + L"Reuse" + D + L"LOD0" + D + L"VRAM 64MB", "GPU Pan Reuse line");
+
+    Display proof = play;
+    proof.ms = 1.6; proof.tiles = 30u; proof.proof = true;
+    const std::wstring s_proof = fmt(proof);
+    chk(s_proof == L"GPU Play" + D + L"1.6 ms" + D + L"30 tiles" + D + L"LOD0" + D + L"Proof" + D + L"VRAM 112MB" &&
+        s_proof.size() <= static_cast<size_t>(kDefaultMaxChars), "GPU Proof line");
+    Display mat = proof;
+    mat.mat_ms = 12.0;
+    const std::wstring s_mat = fmt(mat);
+    chk(s_mat == L"GPU Play" + D + L"1.6 ms" + D + L"30 tiles" + D + L"LOD0" + D + L"Proof" + D + L"3D 12 ms" &&
+        s_mat.size() <= static_cast<size_t>(kDefaultMaxChars), "max_chars drops trailing tokens (VRAM) first");
+
+    Display cpu{};
+    cpu.kind = RenderKind::Cpu; cpu.has_ms = true; cpu.ms = 18.2;
+    chk(fmt(cpu) == L"CPU" + D + L"18.2 ms", "CPU line");
+    cpu.ms = 120.0;
+    chk(fmt(cpu) == L"CPU" + D + L"120 ms", "CPU >= 100 ms prints whole ms");
+    Display fb = cpu;
+    fb.kind = RenderKind::CpuFallback; fb.ms = 41.7;
+    chk(fmt(fb) == L"CPU (fallback)" + D + L"41.7 ms", "CPU fallback line");
+    chk(fmt(play, 2) == L"GPU Play" + D + L"1.4 ms" && fmt(play, 0) == L"GPU Play" && fmt(play, 99, 4) == L"GPU Play",
+        "token limit keeps the mode first");
+    Display vp{};
+    vp.kind = RenderKind::GpuVp; vp.has_ms = true; vp.ms = 0.25;
+    chk(fmt(vp) == L"GPU VP" + D + L"0.3 ms" || fmt(vp) == L"GPU VP" + D + L"0.2 ms", "GPU VP line");
+
+    // 3. Smoothing / cadence
+    {
+        Smoother sm;
+        Sample s{};
+        s.kind = RenderKind::GpuPlay; s.frame_ms = 1.0; s.has_tiles = true; s.tiles = 20u; s.has_lod = true;
+        s.vram_bytes = 112ull * 1024ull * 1024ull;
+        chk(sm.update(s, 1000u, 250u) && sm.gen() == 1u && sm.display().ms == 1.0 && sm.display().vram_mb == 112u,
+            "first sample shows immediately");
+        uint64_t changes = 0u;
+        for (int i = 1; i <= 60; ++i) { // 1 s of 60 Hz jitter 1.0 / 2.0 ms
+            s.frame_ms = (i & 1) ? 2.0 : 1.0;
+            s.tiles = (i & 1) ? 28u : 20u;
+            if (sm.update(s, 1000u + static_cast<uint64_t>(i) * 16u, 250u)) ++changes;
+        }
+        chk(changes <= 4u, "display changes at most every 250 ms");
+        chk(sm.display().ms >= 1.2 && sm.display().ms <= 1.8 && sm.display().tiles >= 21u && sm.display().tiles <= 27u,
+            "EMA smooths jittery frame time and tiles");
+        // Mode change shows at once and restarts the EMA (CPU ms never blends with GPU ms).
+        Sample c{};
+        c.kind = RenderKind::Cpu; c.frame_ms = 20.0;
+        chk(sm.update(c, 1970u, 250u) && sm.display().kind == RenderKind::Cpu && sm.display().ms == 20.0 &&
+            !sm.display().has_lod && sm.display().vram_mb == 0u, "mode change latches immediately, EMA restarts");
+        // A pause > 1 s restarts the EMA too.
+        c.frame_ms = 5.0;
+        chk(sm.update(c, 4000u, 250u) && sm.display().ms == 5.0, "stale gap restarts EMA");
+        // Reuse majority inside one window shows "Reuse" and hides tiles.
+        Smoother sr;
+        Sample r{};
+        r.kind = RenderKind::GpuPan; r.frame_ms = 0.2; r.has_lod = true;
+        sr.update(r, 100u, 250u);
+        for (int i = 1; i <= 12; ++i) {
+            r.reuse = (i % 6) != 0;
+            r.has_tiles = !r.reuse; r.tiles = 40u;
+            sr.update(r, 100u + static_cast<uint64_t>(i) * 16u, 250u);
+        }
+        r.reuse = true; r.has_tiles = false;
+        sr.update(r, 520u, 250u);
+        chk(sr.display().reuse && !sr.display().has_tiles, "reuse majority shows Reuse");
+    }
+
+    // 4. Geometry: left-adjacent, padded like CSP's pill, clamped inside the clip, zero overlap
+    {
+        const int32_t fps_pill[4] = { 1800, 1000, 1880, 1024 };
+        const int32_t clip[4]     = { 0, 0, 1920, 1080 };
+        const PillGeom g = place_left_of(fps_pill, 1806.0f, 0, 62, 0, 200, clip);
+        chk(g.ok && g.x1 == 1796 && g.x0 == 1578 && g.y0 == 1000 && g.y1 == 1024 && g.text_x == 1584.0f,
+            "pill sits 4 px left of CSP's pill with CSP's 6 / 12 px padding");
+        chk(g.x1 < fps_pill[0] && g.x1 <= clip[2], "zero overlap with CSP's pill, never past the right edge");
+        const int32_t narrow[4] = { 1700, 0, 1920, 1080 };
+        chk(!place_left_of(fps_pill, 1806.0f, 0, 62, 0, 200, narrow).ok, "narrow clip rejects the wide line");
+        const PillGeom g2 = place_left_of(fps_pill, 1806.0f, 0, 62, 0, 60, narrow);
+        chk(g2.ok && g2.x0 >= narrow[0] && g2.x1 < fps_pill[0], "shorter line fits inside the narrow clip");
+        const int32_t short_clip[4] = { 0, 0, 1920, 1010 };
+        chk(!place_left_of(fps_pill, 1806.0f, 0, 62, 0, 60, short_clip).ok, "pill outside the clip vertically is rejected");
+    }
+
+    // 5. Stock Mode / option OFF suppression + config defaults (experimental = ON)
+    chk(!feature_active(false, true) && !feature_active(true, false) && !feature_active(false, false) &&
+        feature_active(true, true), "Stock Mode and option OFF draw nothing");
+    {
+        const TurboConfigExt def{};
+        chk(def.exp_fps_render_details && def.fps_details_refresh_ms == 250u, "C++ defaults ON / 250 ms");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_fps_details.ini";
+        DeleteFileW(tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"enabled", L"1", tmp_ini.c_str());
+        const TurboConfigExt miss = load_config_ext(tmp_ini.c_str());
+        chk(miss.exp_fps_render_details && miss.fps_details_refresh_ms == 250u, "missing keys load the ON defaults");
+        WritePrivateProfileStringW(L"csp_turbo", L"exp_fps_render_details", L"0", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"fps_details_refresh_ms", L"5", tmp_ini.c_str());
+        const TurboConfigExt off = load_config_ext(tmp_ini.c_str());
+        chk(!off.exp_fps_render_details && off.fps_details_refresh_ms == 50u, "INI OFF + refresh clamps to 50..2000");
+        DeleteFileW(tmp_ini.c_str());
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring root(exe);
+        for (int up = 0; up < 4 && !root.empty(); ++up) root = root.substr(0, root.find_last_of(L"\\/"));
+        const std::wstring repo_ini = root + L"\\csp_turbo.ini";
+        if (GetFileAttributesW(repo_ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            wchar_t buf[32]{};
+            const bool keys =
+                GetPrivateProfileStringW(L"csp_turbo", L"exp_fps_render_details", L"", buf, 32, repo_ini.c_str()) > 0 &&
+                GetPrivateProfileStringW(L"csp_turbo", L"fps_details_refresh_ms", L"", buf, 32, repo_ini.c_str()) > 0;
+            const TurboConfigExt rep = load_config_ext(repo_ini.c_str());
+            chk(keys && rep.exp_fps_render_details && rep.fps_details_refresh_ms == 250u, "repo INI ships the ON defaults");
+        }
+    }
+
+    // 6. Sprite cache stays hot during 60 Hz playback (display cadence 250 ms)
+    {
+        D3D11FlipPresenter mp;
+        Smoother sm;
+        Sample s{};
+        s.kind = RenderKind::GpuPlay; s.has_tiles = true; s.tiles = 24u; s.has_lod = true; s.vram_bytes = 96ull << 20;
+        wchar_t buf[128]{};
+        bool measured = true;
+        for (int i = 0; i < 240; ++i) { // 4 s at 60 Hz with noisy frame times
+            s.frame_ms = 1.0 + 0.37 * static_cast<double>((i * 7) % 11);
+            sm.update(s, 5000u + static_cast<uint64_t>(i) * 16u, 250u);
+            const int32_t n = format(sm.display(), 99, kDefaultMaxChars, buf, 128u);
+            int32_t a = 0, b = 0, c = 0, e = 0;
+            measured = measured && mp.measure_overlay_text(buf, n, 0, 0, 0, nullptr, nullptr, a, b, c, e) && c > a && e > b;
+        }
+        const double hits = static_cast<double>(mp.text_sprite_cache_hits());
+        const double total = hits + static_cast<double>(mp.text_sprite_cache_misses());
+        chk(measured && total == 240.0 && hits / total > 0.90, "text sprite cache hit rate > 90% at 60 Hz");
+        mp.shutdown(false);
+    }
+
+    // 7. Headless D3D11 render: details pill + text left of CSP's "24.0 fps" pill, both clean, no overlap
+    {
+        D3D11FlipPresenter pres;
+        void* const win_off = reinterpret_cast<void*>(0x2000);
+        pres.begin_gpu_vp_overlay_capture();
+        GpuViewportFrameParams tp{};
+        tp.active = true;
+        tp.all_surround = true;
+        tp.surround_rgb[0] = 32; tp.surround_rgb[1] = 32; tp.surround_rgb[2] = 32;
+        tp.window_off = win_off;
+        tp.clip_x0 = 100; tp.clip_y0 = 50; tp.clip_x1 = 356; tp.clip_y1 = 178;
+        const int32_t clip[4] = { tp.clip_x0, tp.clip_y0, tp.clip_x1, tp.clip_y1 };
+        int32_t f0 = 0, fy0 = 0, f1 = 0, fy1 = 0;
+        const bool fm = pres.measure_overlay_text(L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, f0, fy0, f1, fy1);
+        const float fps_x = 290.0f, fps_y = 146.0f;
+        const int32_t fps_pill[4] = { 284, 142, 290 + f1 + 6, 146 + fy1 + 4 };
+        Display d = play;
+        PillGeom g{};
+        std::wstring line;
+        if (fm) {
+            for (int32_t t = token_count(d); t >= 1 && !g.ok; --t) {
+                line = fmt(d, t);
+                int32_t o0 = 0, oy0 = 0, o1 = 0, oy1 = 0;
+                if (!pres.measure_overlay_text(line.c_str(), static_cast<int32_t>(line.size()), 0, 0, 0, nullptr, nullptr, o0, oy0, o1, oy1)) break;
+                g = place_left_of(fps_pill, fps_x, f0, f1, o0, o1, clip);
+            }
+        }
+        chk(fm && g.ok && g.x0 >= clip[0] && g.x1 < fps_pill[0], "fit loop finds a line inside the 256 px viewport");
+        chk(line.size() < s_play.size(), "narrow viewport drops trailing tokens instead of clipping");
+        if (g.ok) {
+            pres.record_gpu_overlay_rect(fps_pill[0], fps_pill[1], fps_pill[2], fps_pill[3], 0x66, 0x66, 0x66, 0xAA, win_off, true);
+            pres.record_gpu_overlay_text(fps_x, fps_y, fps_pill, L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
+            const int32_t det_rc[4] = { g.x0, g.y0, g.x1, g.y1 };
+            pres.record_gpu_overlay_rect(det_rc[0], det_rc[1], det_rc[2], det_rc[3], 0x66, 0x66, 0x66, 0xAA, win_off, true);
+            pres.record_gpu_overlay_text(g.text_x, fps_y, det_rc, line.c_str(), static_cast<int32_t>(line.size()),
+                                         0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
+            std::vector<uint32_t> fb;
+            if (pres.debug_render_gpu_vp_overlays_to_bgra(tp, D3D11FlipRect{ 100, 50, 356, 178 }, fb)) {
+                const int32_t fw = 256;
+                auto px = [&](int32_t wx, int32_t wy) { return fb[static_cast<size_t>(wy - 50) * fw + static_cast<size_t>(wx - 100)]; };
+                auto count = [&](int32_t x0, int32_t x1, int32_t y0, int32_t y1, int& white, int& grey, int& dark) {
+                    white = grey = dark = 0;
+                    for (int32_t y = y0; y < y1; ++y) {
+                        for (int32_t x = x0; x < x1; ++x) {
+                            const uint32_t p = px(x, y);
+                            const uint32_t b = p & 0xFFu, gg = (p >> 8) & 0xFFu, r = (p >> 16) & 0xFFu;
+                            if (r >= 180u && gg >= 180u && b >= 180u) ++white;
+                            else if (r >= 70u && r <= 115u && gg >= 70u && gg <= 115u && b >= 70u && b <= 115u) ++grey;
+                            else if (r <= 36u && gg <= 36u && b <= 36u) ++dark;
+                        }
+                    }
+                };
+                int w1 = 0, g1 = 0, k1 = 0, w2 = 0, g2 = 0, k2 = 0, w3 = 0, g3 = 0, k3 = 0, w4 = 0, g4 = 0, k4 = 0;
+                count(fps_pill[0], fps_pill[2], fps_pill[1], fps_pill[3], w1, g1, k1);   // CSP's pill
+                count(g.x0, g.x1, g.y0, g.y1, w2, g2, k2);                               // details pill
+                count(g.x1, fps_pill[0], g.y0, g.y1, w3, g3, k3);                        // gap between them
+                count(std::max(clip[0], g.x0 - 6), g.x0, g.y0, g.y1, w4, g4, k4);       // left of details pill
+                chk(w1 >= 25 && g1 >= 200 && k1 == 0, "CSP's 24.0 fps pill + text render cleanly");
+                chk(w2 >= 25 && g2 >= 400 && k2 == 0, "details pill + white text render cleanly");
+                chk(w3 == 0 && g3 == 0 && k3 == (fps_pill[0] - g.x1) * (g.y1 - g.y0), "clean gap: zero overlap between pills");
+                chk(w4 == 0 && g4 == 0, "nothing drawn left of the details pill");
+            } else {
+                std::printf("  [SKIP] FpsRenderDetails D3D11 readback: no D3D11 device\n");
+            }
+        }
+        pres.shutdown(false);
+    }
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -31037,6 +31287,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
     fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());
     fails += report_suite_fails("run_timeline_view_memory_tests", run_timeline_view_memory_tests());
+    fails += report_suite_fails("run_fps_render_details_tests", run_fps_render_details_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

@@ -1250,6 +1250,55 @@ public:
         if (!text || text_len <= 0 || text_len > 256) return false;
         if (a == 0u) return true;
 
+        const uint32_t hit_idx = acquire_text_sprite(text, text_len, flags1, flags2, is_vert, gp_font, hfont);
+        if (hit_idx >= kTextSpriteCacheCap) return false;
+
+        GpuRecordedOverlayText tx{};
+        tx.x = x;
+        tx.y = y;
+        if (clip_rc) {
+            tx.cx0 = clip_rc[0]; tx.cy0 = clip_rc[1]; tx.cx1 = clip_rc[2]; tx.cy1 = clip_rc[3];
+        } else {
+            tx.cx0 = -100000; tx.cy0 = -100000; tx.cx1 = 100000; tx.cy1 = 100000;
+        }
+        tx.rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                  (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+        tx.sprite_idx = hit_idx;
+        tx.sprite_gen = text_sprites_[hit_idx].gen;
+        tx.target_off = target_off;
+        recorded_texts_.push_back(tx);
+        return true;
+    }
+
+    // Measures text exactly as record_gpu_overlay_text / CSP's PWFont::DrawTextCore would lay it out
+    // (same GDI+ font + StringFormat, GDI fallback) and returns the drawn ink box relative to the
+    // anchor point. Shares the LRU sprite cache, so measuring a string that is drawn next is free.
+    bool measure_overlay_text(
+        const wchar_t* text, int32_t text_len,
+        int32_t flags1, int32_t flags2, int32_t is_vert,
+        void* gp_font, HFONT hfont,
+        int32_t& out_rel_x0, int32_t& out_rel_y0, int32_t& out_rel_x1, int32_t& out_rel_y1
+    ) noexcept {
+        if (!text || text_len <= 0 || text_len > 256) return false;
+        const uint32_t idx = acquire_text_sprite(text, text_len, flags1, flags2, is_vert, gp_font, hfont);
+        if (idx >= kTextSpriteCacheCap) return false;
+        const auto& sl = text_sprites_[idx];
+        // Sprites carry a 2 px rasterization margin on the right / bottom edge.
+        out_rel_x0 = sl.ox;
+        out_rel_y0 = sl.oy;
+        out_rel_x1 = sl.ox + std::max<int32_t>(1, sl.w - 2);
+        out_rel_y1 = sl.oy + std::max<int32_t>(1, sl.h - 2);
+        return true;
+    }
+
+    // Returns the sprite cache slot holding the rasterized text (cache hit, or rasterize + LRU insert).
+    // UINT32_MAX when the text cannot be rasterized.
+    uint32_t acquire_text_sprite(
+        const wchar_t* text, int32_t text_len,
+        int32_t flags1, int32_t flags2, int32_t is_vert,
+        void* gp_font, HFONT hfont
+    ) noexcept {
+        if (!text || text_len <= 0 || text_len > 256) return UINT32_MAX;
         LOGFONTW lf{};
         const bool has_lf = (hfont != nullptr && GetObjectW(hfont, sizeof(LOGFONTW), &lf) == sizeof(LOGFONTW));
         const uintptr_t gp_key = has_lf ? 0u : reinterpret_cast<uintptr_t>(gp_font);
@@ -1302,7 +1351,7 @@ public:
                 ok = rasterize_text_gdi(text, text_len, flags1, hfont, pixels, sw, sh, sox, soy);
             }
             if (!ok || sw <= 0 || sh <= 0 || pixels.size() < static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4u) {
-                return false;
+                return UINT32_MAX;
             }
 
             // Pick an empty or LRU slot (avoid evicting slots already referenced in this frame if possible).
@@ -1341,22 +1390,7 @@ public:
             hit_idx = pick;
             text_sprite_cache_misses_.fetch_add(1u, std::memory_order_relaxed);
         }
-
-        GpuRecordedOverlayText tx{};
-        tx.x = x;
-        tx.y = y;
-        if (clip_rc) {
-            tx.cx0 = clip_rc[0]; tx.cy0 = clip_rc[1]; tx.cx1 = clip_rc[2]; tx.cy1 = clip_rc[3];
-        } else {
-            tx.cx0 = -100000; tx.cy0 = -100000; tx.cx1 = 100000; tx.cy1 = 100000;
-        }
-        tx.rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
-                  (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
-        tx.sprite_idx = hit_idx;
-        tx.sprite_gen = text_sprites_[hit_idx].gen;
-        tx.target_off = target_off;
-        recorded_texts_.push_back(tx);
-        return true;
+        return hit_idx;
     }
 
     uint32_t recorded_overlay_text_count() const noexcept {
@@ -2745,7 +2779,7 @@ private:
     };
 
     static constexpr uint32_t kMaxGpuTexts        = 64u;
-    static constexpr uint32_t kTextSpriteCacheCap = 16u;
+    static constexpr uint32_t kTextSpriteCacheCap = 24u; // FPS readout + render details strings + guide labels
 
     struct GpuTextSpriteSlot {
         uint64_t                  key_hash = 0ULL;
