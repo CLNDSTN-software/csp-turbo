@@ -21452,10 +21452,12 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                     "is_vp_params_presentable rejects null SRV; build_vp_cb uses bilinear for ms=0.5 and nearest for ms=1.0 @ 250%");
             }
             chk(compute_lazy_mat_budget_ms(2u, false, true, 1u) == 24u &&
+                compute_lazy_mat_budget_ms(2u, false, true, 0u) == 24u &&
                 compute_lazy_mat_budget_ms(2u, true, false, 0u) == 80u &&
-                compute_lazy_mat_budget_ms(2u, false, false, 0u) == 2u &&
+                compute_lazy_mat_budget_ms(2u, false, false, 0u) == 40u &&
+                compute_lazy_mat_budget_ms(60u, false, false, 0u) == 60u &&
                 compute_lazy_mat_budget_ms(40u, false, true, 1u) == 40u,
-                "compute_lazy_mat_budget_ms grants 24ms for Scrub preview LOD >= 1, 80ms for PanZoom");
+                "compute_lazy_mat_budget_ms grants 40ms for Playback, 24ms for Scrub, 80ms for PanZoom");
             chk(!should_shutdown_idle_d3d_device(45000ULL, false, 300000ULL) &&
                 should_shutdown_idle_d3d_device(300000ULL, false, 300000ULL) &&
                 should_shutdown_idle_d3d_device(5000ULL, true, 300000ULL) &&
@@ -25978,6 +25980,198 @@ static int run_e82_1bit_mono_and_blend_tests() {
             "PanZoom lazy: Stale color tile never sets missing_want (no dirty VRAM upload)");
         chk(mf.state == gp::TileState::Stale && !mf.missing_want,
             "PanZoom lazy: Stale mask tile never sets missing_want");
+
+        // GPU Render Flicker fix: Stale lazy color & mask tiles MUST keep their last resident VRAM page
+        // even when CSP clears bit 28 (format_sig mismatch) OR unallocates/frees the tile block (peek == false)!
+        {
+            auto make_tid = [](uintptr_t tb, uint64_t ep, uintptr_t ctrl, uint32_t sig) noexcept {
+                gp::TileIdentity id{};
+                id.tb_ptr = tb; id.epoch = ep; id.tb_ctrl = ctrl; id.format_sig = sig;
+                return id;
+            };
+            struct StaleKeepSrc : gp::TileDataSource {
+                bool stale = false;
+                bool peek_ok = true;
+                uint64_t rev = 1ULL;
+                gp::TileState tile_state(const gp::SurfaceDesc& sd, gp::Lod, gp::TileXY) const noexcept override {
+                    return (sd.is_lazy() && stale) ? gp::TileState::Stale : gp::TileState::Ready;
+                }
+                bool peek_color_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity& out_id) const noexcept override {
+                    if (!peek_ok) return false;
+                    out_id = gp::TileIdentity{};
+                    out_id.tb_ptr = 0x1111u; out_id.epoch = rev; out_id.tb_ctrl = 0x2222u; out_id.format_sig = 1u;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity& out_id) const noexcept override {
+                    if (!peek_ok) return false;
+                    out_id = gp::TileIdentity{};
+                    out_id.tb_ptr = 0x3333u; out_id.epoch = rev; out_id.tb_ctrl = 0x4444u; out_id.format_sig = 2u;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint32_t* dst, uint32_t, gp::TileReadMeta& m) noexcept override {
+                    std::fill_n(dst, 65536u, 0xFF112233u);
+                    m.id = gp::TileIdentity{};
+                    m.id.tb_ptr = 0x1111u; m.id.epoch = rev; m.id.tb_ctrl = 0x2222u; m.id.format_sig = 1u;
+                    m.all_opaque = true; m.all_empty = false; m.uniform = false;
+                    return true;
+                }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t* dst, uint32_t, gp::MaskReadMeta& m) noexcept override {
+                    std::fill_n(dst, 65536u, static_cast<uint8_t>(180u));
+                    m.id = gp::TileIdentity{};
+                    m.id.tb_ptr = 0x3333u; m.id.epoch = rev; m.id.tb_ctrl = 0x4444u; m.id.format_sig = 2u;
+                    m.uniform = false;
+                    return true;
+                }
+            };
+            ID3D11Device* wdev = nullptr;
+            ID3D11DeviceContext* wctx = nullptr;
+            if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+                if (auto fn_c = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                    const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                    D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                    if (FAILED(fn_c(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &wdev, &got, &wctx))) {
+                        wdev = nullptr; wctx = nullptr;
+                    }
+                }
+            }
+            gp::VramLedger l2{};
+            gp::PagePool p2{};
+            if (wdev && wctx) p2.bind_device(wdev, wctx, &l2, 64ULL << 20);
+            gp::SurfaceTable t2{};
+
+            gp::SurfaceDesc lcsd{};
+            lcsd.stable_key = 0xAA01ULL; lcsd.num_levels = 1u;
+            lcsd.origin = gp::SurfaceOrigin::CspLazy; lcsd.lazy_flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+            lcsd.levels[0].valid = true; lcsd.levels[0].w = 256; lcsd.levels[0].h = 256;
+            lcsd.levels[0].tiles_x = 1; lcsd.levels[0].tiles_y = 1;
+            const gp::SurfaceId lcid = t2.upsert(lcsd);
+
+            gp::SurfaceDesc lmsd{};
+            lmsd.stable_key = 0xAA02ULL; lmsd.num_levels = 1u;
+            lmsd.is_mask = true; lmsd.def_fill = 0u;
+            lmsd.origin = gp::SurfaceOrigin::CspLazy; lmsd.lazy_flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+            lmsd.levels[0].valid = true; lmsd.levels[0].w = 256; lmsd.levels[0].h = 256;
+            lmsd.levels[0].tiles_x = 1; lmsd.levels[0].tiles_y = 1;
+            const gp::SurfaceId lmid = t2.upsert(lmsd);
+
+            gp::SurfaceDesc rsd{};
+            rsd.stable_key = 0xAA03ULL; rsd.num_levels = 1u;
+            rsd.origin = gp::SurfaceOrigin::CspEager;
+            rsd.levels[0].valid = true; rsd.levels[0].w = 256; rsd.levels[0].h = 256;
+            rsd.levels[0].tiles_x = 1; rsd.levels[0].tiles_y = 1;
+            const gp::SurfaceId rid = t2.upsert(rsd);
+
+            StaleKeepSrc ssrc{};
+            p2.begin_frame(&t2, &ssrc, 1u);
+            gp::TileReadMeta cm{};
+            cm.id = make_tid(0x1111u, 1ULL, 0x2222u, 1u);
+            cm.uniform = true; cm.uniform_bgra = 0xFF336699u; cm.all_opaque = true; cm.all_empty = false;
+            p2.commit_color_tile(*t2.get(lcid), gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, cm, nullptr);
+            p2.commit_color_tile(*t2.get(rid),  gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, cm, nullptr);
+            bool mask_committed = false;
+            if (wdev && wctx) {
+                gp::MaskReadMeta mm{};
+                mm.id = make_tid(0x3333u, 1ULL, 0x4444u, 2u);
+                mm.uniform = true; mm.uniform_a = 180u;
+                mask_committed = p2.commit_mask_tile(*t2.get(lmid), gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, mm, nullptr);
+            }
+
+            // (a) Lazy tile invalidated with changed rev (simulating bit 28 cleared) -> MUST retain solid page, NOT transparent!
+            ssrc.stale = true; ssrc.rev = 2ULL; ssrc.peek_ok = true;
+            const gp::TilePageFacts c_stale_rev = p2.resolve_color(lcid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+            const gp::TilePageFacts m_stale_rev = p2.resolve_mask(lmid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+            chk(c_stale_rev.state == gp::TileState::Stale && !c_stale_rev.missing_want && !c_stale_rev.is_opaque &&
+                !c_stale_rev.ref.is_transparent() && c_stale_rev.solid_bgra == 0xFF336699u,
+                "Flicker RC1: Stale lazy color retains last resident pixels on rev/bit28 mismatch");
+            if (mask_committed) {
+                chk(m_stale_rev.state == gp::TileState::Stale && !m_stale_rev.missing_want &&
+                    m_stale_rev.ref.bits == gp::PageRef::solid_mask(180u).bits,
+                    "Flicker RC1: Stale lazy mask retains last resident mask on rev mismatch");
+            }
+
+            // (b) Lazy tile unallocated (peek == false, tb == 0) -> MUST STILL retain last resident pixels!
+            ssrc.peek_ok = false;
+            const gp::TilePageFacts c_stale_unalloc = p2.resolve_color(lcid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+            const gp::TilePageFacts m_stale_unalloc = p2.resolve_mask(lmid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+            chk(c_stale_unalloc.state == gp::TileState::Stale && !c_stale_unalloc.missing_want &&
+                !c_stale_unalloc.ref.is_transparent() && c_stale_unalloc.solid_bgra == 0xFF336699u,
+                "Flicker RC1: Stale lazy color retains last resident pixels when CPU tile block is freed");
+            if (mask_committed) {
+                chk(m_stale_unalloc.state == gp::TileState::Stale && !m_stale_unalloc.missing_want &&
+                    m_stale_unalloc.ref.bits == gp::PageRef::solid_mask(180u).bits,
+                    "Flicker RC1: Stale lazy mask retains last resident mask when CPU tile block is freed");
+            }
+
+            // (c) Non-lazy raster tile with changed rev (deferred upload) retains previous pixels with missing_want=true,
+            //     whereas genuinely erased non-lazy raster tile (peek_ok=false) returns transparent immediately!
+            ssrc.stale = false; ssrc.rev = 2ULL; ssrc.peek_ok = true;
+            const gp::TilePageFacts r_def = p2.resolve_color(rid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+            chk(r_def.missing_want && !r_def.is_opaque && !r_def.ref.is_transparent() && r_def.solid_bgra == 0xFF336699u,
+                "Flicker RC2: Deferred raster upload keeps last resident page instead of flashing transparent hole");
+            ssrc.peek_ok = false;
+            const gp::TilePageFacts r_erased = p2.resolve_color(rid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+            chk(!r_erased.missing_want && r_erased.ref.is_transparent(),
+                "Flicker RC2: Genuinely erased non-lazy raster tile still resolves immediately to transparent (0 ghost)");
+            p2.release_all();
+            if (wctx) { wctx->Flush(); wctx->Release(); }
+            if (wdev) { wdev->Release(); }
+
+            // (d) Round-robin fairness in run_lazy_materialize: 3 batches at 12ms each under 5ms budget ->
+            //     3 frames hit batch 0, batch 1, batch 2 in turn with zero permanent starvation;
+            //     under Playback's 40ms budget, all 3 materialize in 1 frame with 0 deferral!
+            auto tok = gp::try_ui_token(static_cast<uint32_t>(GetCurrentThreadId()));
+            if (tok) {
+                static int dummy_vtbl = 1;
+                struct FakeCtrlRR { void* vtbl = &dummy_vtbl; volatile long use = 3; volatile long weak = 1; };
+                struct FakeLayerRR { void* vtbl = &dummy_vtbl; uint8_t pad[0xB0]{}; void* cache = nullptr; uint8_t tail[64]{}; };
+                FakeCtrlRR ctrls[3]{};
+                FakeLayerRR layers[3]{};
+                int dummy_cache = 1;
+                gp::FrameScene sc3{}; sc3.canvas_w = 256; sc3.canvas_h = 256;
+                gp::SurfaceTable t3{};
+                gp::MaterializeReq reqs3[3]{};
+                for (int i = 0; i < 3; ++i) {
+                    layers[i].cache = &dummy_cache;
+                    gp::SurfaceDesc sd{};
+                    sd.stable_key = 0xBB00ULL + static_cast<uint64_t>(i);
+                    sd.layer_ptr  = reinterpret_cast<uintptr_t>(&layers[i]);
+                    sd.layer_ctrl = reinterpret_cast<uintptr_t>(&ctrls[i]);
+                    sd.num_levels = 1u;
+                    sd.origin = gp::SurfaceOrigin::CspLazy; sd.lazy_flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+                    sd.levels[0].valid = true; sd.levels[0].w = 256; sd.levels[0].h = 256;
+                    sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1;
+                    reqs3[i] = gp::MaterializeReq{ t3.upsert(sd), gp::Lod{ 0u }, gp::TileXY{ 0, 0 } };
+                }
+                struct FakeClock { uint64_t us = 0ULL; uint64_t operator()() const noexcept { return us; } } clk{};
+                static FakeClock* s_clk = nullptr;
+                static FakeLayerRR* s_layers = nullptr;
+                static uint32_t s_seen_mask = 0u;
+                s_clk = &clk; s_layers = layers; s_seen_mask = 0u;
+                auto fake_er_rr = +[](gp::CspSpRaw* sp, const int32_t*, int32_t, int32_t) noexcept {
+                    if (sp && sp->ctrl) _InterlockedDecrement(&reinterpret_cast<FakeCtrlRR*>(sp->ctrl)->use);
+                    if (sp && sp->ptr) {
+                        for (uint32_t i = 0u; i < 3u; ++i) {
+                            if (sp->ptr == &s_layers[i]) s_seen_mask |= (1u << i);
+                        }
+                    }
+                    s_clk->us += 12000ULL; // 12ms per 3D batch
+                };
+                gp::CspSandbox sb3{};
+                sb3.bind(fake_er_rr, nullptr, gp::MatCtxHooks{});
+                uint32_t rr = 0u;
+                for (int f = 0; f < 3; ++f) {
+                    gp::run_lazy_materialize(*tok, sc3, t3, std::span<const gp::MaterializeReq>(reqs3), sb3, nullptr, 5000u, clk, &rr);
+                }
+                chk(s_seen_mask == 0x7u && ctrls[0].use == 3 && ctrls[1].use == 3 && ctrls[2].use == 3,
+                    "Flicker RC1B: round-robin cursor visits all 3 over-budget lazy layers fairly (0 starvation, refcount net 0)");
+                s_seen_mask = 0u;
+                const auto r_pb = gp::run_lazy_materialize(
+                    *tok, sc3, t3, std::span<const gp::MaterializeReq>(reqs3), sb3, nullptr,
+                    compute_lazy_mat_budget_ms(2u, false, false, 0u) * 1000u, clk, &rr);
+                chk(r_pb.calls == 3u && r_pb.tiles_deferred == 0u && s_seen_mask == 0x7u,
+                    "Flicker RC1B: Playback 40ms budget materializes all 3x12ms lazy layers in 1 frame (0 deferral)");
+            }
+        }
 
         // Overlay slot purge removes only lines/rects belonging to the cleared offscreen
         D3D11FlipPresenter pres{};

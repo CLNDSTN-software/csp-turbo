@@ -11534,6 +11534,19 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
         (tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || vp_matrix_moved);
     const bool active_pan_zoom_rot = held_pan_zoom_rot || (is_ui && !timeline_3d_state().is_brush_down_active() &&
         (now_gp_ms_pre <= g_gpu_vp_xform_active_until_ms.load(std::memory_order_relaxed)));
+    if (is_ui && self && canvas_dc && dirty_cli_rect && tl_gpu_vp.active) {
+        void* const win_off = g_last_window_backing_off.load(std::memory_order_acquire);
+        if (g_gpu_playback.try_skip_secondary_while_gpu_vp_active(self, canvas_dc, dirty_cli_rect, win_off)) {
+            return;
+        }
+        // Any non-skipped secondary view painting while main canvas already bypassed to GPU must not
+        // corrupt main-canvas overlay capture (ClearRect / FillRect / DrawOverlayLine / DrawTextCore).
+        const bool saved_active = tl_gpu_vp.active;
+        tl_gpu_vp.active = false;
+        g_orig_canvas_view_paint(self, canvas_dc, dirty_cli_rect);
+        tl_gpu_vp.active = saved_active;
+        return;
+    }
     if (is_ui && self && canvas_dc && dirty_cli_rect && !tl_gpu_vp.active) {
         // Keep g_canvas_content_gen advancing across edits even when full-window Engine 72 is OFF.
         g_gpu_canvas_write_dirty.store(false, std::memory_order_release);
