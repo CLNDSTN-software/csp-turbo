@@ -9503,6 +9503,15 @@ static void do_hot_reload_on_ui_thread(PendingHotReload* pending) {
     g_hot_reload_in_flight.store(false, std::memory_order_release);
 }
 
+// Compile-time guardrail: every WM_APP message ID handled by ui_panel_msg_wnd_proc must be unique.
+static_assert(kMsgFeaturesPanelAction != kMsgHotReload, "WM_APP collision: FeaturesPanelAction vs HotReload");
+static_assert(kMsgFeaturesPanelAction != ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild, "WM_APP collision: FeaturesPanelAction vs FlushToolOptRebuild");
+static_assert(kMsgFeaturesPanelAction != SmoothViewportEngine::kMsgSmoothTick, "WM_APP collision: FeaturesPanelAction vs SmoothTick");
+static_assert(kMsgHotReload != ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild, "WM_APP collision: HotReload vs FlushToolOptRebuild");
+static_assert(kMsgHotReload != SmoothViewportEngine::kMsgSmoothTick, "WM_APP collision: HotReload vs SmoothTick");
+static_assert(ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild != SmoothViewportEngine::kMsgSmoothTick, "WM_APP collision: FlushToolOptRebuild vs SmoothTick");
+static_assert(ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild != kMsgEmptyEyeRecheck, "WM_APP collision: FlushToolOptRebuild vs EmptyEyeRecheck");
+
 static LRESULT CALLBACK ui_panel_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == kMsgHotReload) {
         do_hot_reload_on_ui_thread(reinterpret_cast<PendingHotReload*>(lp));
@@ -11234,6 +11243,13 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             const DWORD cur_tid = GetCurrentThreadId();
             if (cur_tid == g_ui_tid.load(std::memory_order_relaxed) ||
                 cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+                // Gen-1+ hot-reload compatibility: Gen-0 WndProc from older builds may not recognize the
+                // reassigned kMsgFlushToolOptRebuild (WM_APP+0x58), so service it right here on the UI thread.
+                if (mm == ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild &&
+                    g_toolopt_coalescer.has_pending()) {
+                    gen_cb_on_flush_toolopt();
+                    return 1;
+                }
                 const int cb_req = g_cold_bench_ui_req.exchange(0, std::memory_order_acq_rel);
                 if (cb_req == 1) {
                     if (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) {
