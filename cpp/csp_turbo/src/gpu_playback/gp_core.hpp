@@ -344,6 +344,21 @@ public:
     static std::shared_ptr<const OccPyramid> all(int32_t tiles_x, int32_t tiles_y) {
         return from_fn(tiles_x, tiles_y, [](int32_t, int32_t) { return true; });
     }
+    // PR 3B: per-level predicate occ(k, tx, ty) (e.g. a halo dilated per LOD), OR-ed with the reduce of the finer
+    // level so the pyramid stays conservative (a coarse tile is occupied whenever any child is).
+    template <typename Pred>
+    static std::shared_ptr<const OccPyramid> from_level_fn(int32_t tiles_x, int32_t tiles_y, Pred&& occ) {
+        auto p = std::make_shared<OccPyramid>(Key{}, tiles_x, tiles_y);
+        for (uint32_t k = 0u; k <= kMaxLod; ++k) {
+            for (int32_t ty = 0; ty < p->h_[k]; ++ty) {
+                for (int32_t tx = 0; tx < p->w_[k]; ++tx) {
+                    if (occ(static_cast<uint8_t>(k), tx, ty)) p->set_bit(k, tx, ty);
+                }
+            }
+        }
+        p->reduce();
+        return p;
+    }
 
     struct Key { explicit Key() = default; };
     OccPyramid(Key, int32_t tiles_x, int32_t tiles_y) {
@@ -422,7 +437,17 @@ struct SurfaceDesc {
     int32_t          lazy_ox    = 0;    // Level-0 canvas origin of this surface (EnsureRendered/EnsureMask rect mapping)
     int32_t          lazy_oy    = 0;
 
+    // PR 3B ProxyFx surfaces (canvas-aligned, origin (0, 0)): pixels exist only in PagePool (never a CSP offscreen);
+    // TileIdentity(ProxyFx) = proxy_fx_tile_identity() over the source color surface `fx_src` (layer-local, Level-0
+    // origin lazy_ox / lazy_oy) within tile (+) fx_halo[lod] px. `occ` = source occupancy dilated by the halo.
+    SurfaceId        fx_src{};
+    std::shared_ptr<const SurfaceDesc> fx_src_desc; // immutable snapshot of the source desc (safe across table copies)
+    uint64_t         fx_key     = 0ULL;  // fx_param_hash ^ layer color props (proxy_fx_key)
+    uint8_t          fx_src_levels = 0u; // native mip levels of the layer's own [layer+0xB8] chain (CompositeLayerFx mip)
+    int16_t          fx_halo[kMaxLod + 1u]{}; // fx_halo_px() per LOD
+
     bool is_lazy() const noexcept { return origin == SurfaceOrigin::CspLazy; }
+    bool is_proxy_fx() const noexcept { return origin == SurfaceOrigin::ProxyFx; }
 
     bool tile_occupied_at_lod(uint8_t lod, int32_t tx, int32_t ty) const noexcept {
         if (def_fill != 0u) return true;
@@ -588,6 +613,17 @@ struct LazyLayerRef {
     uint64_t  fill_key   = 0ULL; // PR 3A: fill_content_key() of a LazyFillLayer (0 for 3D / vector / text / masks)
 };
 
+// PR 3B: one ProxyFx (leaf layer effect) layer of the scene (UI-thread CompositeLayerFx list; handles opaque).
+struct ProxyFxLayerRef {
+    uintptr_t layer_ptr  = 0u;  // PWLayer*
+    uintptr_t layer_ctrl = 0u;  // boost::shared_ptr control block
+    uintptr_t chain_ptr  = 0u;  // [layer+0xB8] CanvasMipChain* (CompositeLayerFx r8, consumed copy)
+    uintptr_t chain_ctrl = 0u;  // [layer+0xC0] (verified 0x1412B3B00 via 0x1425AA650)
+    SurfaceId fx{};             // canvas-aligned ProxyFx surface (PagePool-only pixels)
+    SurfaceId src{};            // the layer's own [layer+0xB8] color surface (identity source)
+    uint64_t  fx_key = 0ULL;    // proxy_fx_key(fx_param_hash, color props)
+};
+
 struct FrameScene {
     std::vector<LayerState>     layers;
     std::vector<LazyLayerRef>   lazy;    // PR 1C: CspLazy layers (materialized on the UI thread only)
@@ -604,10 +640,14 @@ struct FrameScene {
     uint64_t                    adjust_hash   = 0ULL;  // PR 2A: scene_adjust_hash() after the UI-thread LUT resolve
     uint32_t                    adjust_count  = 0u;    // PR 2A: NodeKind::AdjustLut layers in `layers`
     uint64_t                    fill_hash     = 0ULL;  // PR 3A: scene_fill_hash() at build time (folded into colorize_hash)
+    std::vector<ProxyFxLayerRef> proxy_fx;             // PR 3B: ProxyFx leaf effect layers (UI-thread materialize)
+    uint64_t                    fx_hash       = 0ULL;  // PR 3B: scene_fx_hash() at build time (folded into colorize_hash)
 
     void clear() noexcept {
         layers.clear();
         lazy.clear();
+        proxy_fx.clear();
+        fx_hash = 0ULL;
         census = false;
         affines.clear();
         canvas_w = 0;
@@ -1095,6 +1135,203 @@ inline void hash_double(DualHasher128& h, double v) noexcept {
     uint64_t bits = 0ULL;
     std::memcpy(&bits, &v, 8u);
     h.add_u64(bits);
+}
+
+// ============================================================================
+// PR 3B: ProxyFx (leaf layer effects) — pure identity / halo / occupancy helpers
+// ============================================================================
+
+// Order-sensitive hash of every ProxyFx layer's fx_key (0 = none). build_scene folds it into colorize_hash, so any
+// Border / Watercolor / Tone / Extract Line / Layer Color edit forces reuse-miss bit 10 and fails the pre-plan
+// match (I-KEY-COMPLETE); per-tile TileIdentity(ProxyFx) carries the same key, so PagePool pages miss too.
+inline uint64_t scene_fx_hash(const FrameScene& s) noexcept {
+    uint64_t h = 0ULL;
+    for (size_t i = 0; i < s.proxy_fx.size(); ++i) {
+        const uint64_t k = s.proxy_fx[i].fx_key;
+        h ^= (k + 0x9E3779B97F4A7C15ULL + (static_cast<uint64_t>(i) << 6) + (h >> 2));
+        h *= 0x100000001B3ULL;
+        h ^= s.proxy_fx[i].layer_ptr * 0xBF58476D1CE4E5B9ULL;
+    }
+    return h;
+}
+
+// Key of one effect layer: canonical PWLayerEffectInfo parameter hash x layer color props (never 0).
+constexpr uint64_t proxy_fx_key(uint64_t fx_param_hash, uint64_t color_props_key) noexcept {
+    uint64_t h = 0x50524F5859465831ULL; // "PROXYFX1"
+    h ^= fx_param_hash; h *= 0x100000001B3ULL; h ^= h >> 31;
+    h ^= color_props_key; h *= 0x100000001B3ULL; h ^= h >> 29;
+    return h | 1ULL;
+}
+
+// A ProxyFx raster as the base of a Clip-to-Layer-Below group: CSP's clip-base coupling with the effect tail is
+// not verified -> the frame stays Stock (clipped effect layers themselves are refused by classify_leaf_fx).
+inline bool proxy_fx_clip_base_needs_stock(const FrameScene& s, const SurfaceTable& surfaces) noexcept {
+    for (size_t i = 0; i + 1u < s.layers.size(); ++i) {
+        const LayerState& b = s.layers[i];
+        if (b.kind != NodeKind::Raster) continue;
+        const SurfaceDesc* sd = surfaces.get(b.color);
+        if (!sd || !sd->is_proxy_fx()) continue;
+        if ((s.layers[i + 1u].flags & kNodeClipped) != 0u) return true;
+    }
+    return false;
+}
+
+// Source tile range (layer-local, at `lod`, inclusive-exclusive, clamped to the source grid) that can influence
+// canvas tile `tile` of a ProxyFx surface: (tile rect (+) halo) translated by -layer offset.
+struct ProxySrcRange { int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool empty() const noexcept { return x1 <= x0 || y1 <= y0; } };
+inline ProxySrcRange proxy_fx_src_range(const SurfaceDesc& fx, const SurfaceDesc& src, Lod lod, TileXY tile) noexcept {
+    ProxySrcRange r{};
+    const uint8_t k = (lod.k <= kMaxLod) ? lod.k : kMaxLod;
+    const int32_t halo = std::max<int32_t>(0, fx.fx_halo[k]);
+    const int32_t ox = floor_div_pow2(fx.lazy_ox, k);
+    const int32_t oy = floor_div_pow2(fx.lazy_oy, k);
+    const int32_t px0 = static_cast<int32_t>(tile.x) * kTileSize - halo - ox;
+    const int32_t py0 = static_cast<int32_t>(tile.y) * kTileSize - halo - oy;
+    const int32_t px1 = (static_cast<int32_t>(tile.x) + 1) * kTileSize + halo - ox; // exclusive
+    const int32_t py1 = (static_cast<int32_t>(tile.y) + 1) * kTileSize + halo - oy;
+    const int32_t l0w = src.levels[0].w, l0h = src.levels[0].h;
+    const int32_t lw = std::max<int32_t>(1, (l0w + (1 << k) - 1) >> k);
+    const int32_t lh = std::max<int32_t>(1, (l0h + (1 << k) - 1) >> k);
+    const int32_t tx_n = (lw + kTileSize - 1) / kTileSize;
+    const int32_t ty_n = (lh + kTileSize - 1) / kTileSize;
+    r.x0 = std::clamp<int32_t>(floor_div_pow2(px0, 8), 0, tx_n);
+    r.y0 = std::clamp<int32_t>(floor_div_pow2(py0, 8), 0, ty_n);
+    r.x1 = std::clamp<int32_t>(floor_div_pow2(px1 - 1, 8) + 1, r.x0, tx_n);
+    r.y1 = std::clamp<int32_t>(floor_div_pow2(py1 - 1, 8) + 1, r.y0, ty_n);
+    return r;
+}
+
+// TileIdentity(ProxyFx) = H(layer_ptr, fx_key, lod, tile_xy, layer_off, halo, union of source tile identities in
+// tile (+) halo_px). `peek(sid_desc, lod, tile, TileIdentity&) -> bool` is the source's lock-free identity probe
+// (zero CSP calls). Returns false when no source tile in the neighbourhood has pixels (the effect tile is empty).
+template <typename PeekFn>
+inline bool proxy_fx_tile_identity(const SurfaceDesc& fx, const SurfaceDesc& src, Lod lod, TileXY tile,
+                                   PeekFn&& peek, TileIdentity& out) noexcept {
+    out = TileIdentity{};
+    if (!fx.is_proxy_fx() || tile.x < 0 || tile.y < 0) return false;
+    const ProxySrcRange r = proxy_fx_src_range(fx, src, lod, tile);
+    DualHasher128 h;
+    h.add_u64(0x50524F5859494431ULL); // "PROXYID1"
+    h.add_u64(fx.layer_ptr);
+    h.add_u64(fx.fx_key);
+    h.add_u32(lod.k);
+    h.add_u32((static_cast<uint32_t>(static_cast<uint16_t>(tile.y)) << 16) | static_cast<uint16_t>(tile.x));
+    h.add_u32(static_cast<uint32_t>(fx.lazy_ox));
+    h.add_u32(static_cast<uint32_t>(fx.lazy_oy));
+    h.add_u32(static_cast<uint32_t>(fx.fx_halo[(lod.k <= kMaxLod) ? lod.k : kMaxLod]));
+    bool any = false;
+    for (int32_t sy = r.y0; sy < r.y1; ++sy) {
+        for (int32_t sx = r.x0; sx < r.x1; ++sx) {
+            TileIdentity sid{};
+            if (!src.tile_occupied_at_lod(lod.k, sx, sy)) continue;
+            if (!peek(src, lod, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) }, sid)) continue;
+            any = true;
+            h.add_u32((static_cast<uint32_t>(static_cast<uint16_t>(sy)) << 16) | static_cast<uint16_t>(sx));
+            h.add_u64(reinterpret_cast<uintptr_t>(sid.te));
+            h.add_u64(sid.tb_ptr);
+            h.add_u64(sid.tb_ctrl);
+            h.add_u64(sid.epoch);
+            h.add_u32(sid.format_sig);
+        }
+    }
+    if (!any) return false;
+    const ContentKey k = finish_key(h);
+    out.te         = nullptr;
+    out.tb_ptr     = static_cast<uintptr_t>(k.lo);
+    out.tb_ctrl    = static_cast<uintptr_t>(k.hi);
+    out.epoch      = fx.fx_key;
+    out.format_sig = 0x50465831u; // "PFX1"
+    return true;
+}
+
+// Logical occupancy of a ProxyFx surface (canvas grid): at EVERY LOD k, each canvas tile within fx_halo[k] lod-px of
+// an occupied source tile at LOD k (layer offset applied), clamped to the canvas — the halo is dilated per LOD (it is
+// measured in mip pixels), then OR-reduced so coarser levels stay conservative. Halo tiles outside the strokes are
+// therefore never culled at any zoom.
+inline std::shared_ptr<const OccPyramid> build_proxy_fx_occupancy(const SurfaceDesc& src, int32_t ox, int32_t oy,
+                                                                  const int16_t (&halo)[kMaxLod + 1u],
+                                                                  int32_t canvas_w, int32_t canvas_h) {
+    const int32_t ctx = std::max<int32_t>(1, (canvas_w + kTileSize - 1) / kTileSize);
+    const int32_t cty = std::max<int32_t>(1, (canvas_h + kTileSize - 1) / kTileSize);
+    // Per-level canvas bitsets (level k grid = ceil(ctx / 2^k) x ceil(cty / 2^k)).
+    std::vector<std::vector<uint8_t>> lv(kMaxLod + 1u);
+    for (uint32_t k = 0u; k <= kMaxLod; ++k) {
+        const int32_t cw = std::max<int32_t>(1, (ctx + (1 << k) - 1) >> k), ch = std::max<int32_t>(1, (cty + (1 << k) - 1) >> k);
+        lv[k].assign(static_cast<size_t>(cw) * static_cast<size_t>(ch), 0u);
+        const int32_t h  = std::max<int32_t>(0, halo[k]);
+        const int32_t ok = floor_div_pow2(ox, static_cast<int32_t>(k)), okk = floor_div_pow2(oy, static_cast<int32_t>(k));
+        const int32_t sw = std::max<int32_t>(1, (src.levels[0].tiles_x + (1 << k) - 1) >> k);
+        const int32_t sh = std::max<int32_t>(1, (src.levels[0].tiles_y + (1 << k) - 1) >> k);
+        for (int32_t sy = 0; sy < sh; ++sy) {
+            for (int32_t sx = 0; sx < sw; ++sx) {
+                if (!src.tile_occupied_at_lod(static_cast<uint8_t>(k), sx, sy)) continue;
+                const int32_t px0 = sx * kTileSize + ok - h, py0 = sy * kTileSize + okk - h;
+                const int32_t px1 = (sx + 1) * kTileSize + ok + h, py1 = (sy + 1) * kTileSize + okk + h;
+                const int32_t tx0 = std::clamp<int32_t>(floor_div_pow2(px0, 8), 0, cw);
+                const int32_t ty0 = std::clamp<int32_t>(floor_div_pow2(py0, 8), 0, ch);
+                const int32_t tx1 = std::clamp<int32_t>(floor_div_pow2(px1 - 1, 8) + 1, tx0, cw);
+                const int32_t ty1 = std::clamp<int32_t>(floor_div_pow2(py1 - 1, 8) + 1, ty0, ch);
+                for (int32_t y = ty0; y < ty1; ++y) {
+                    for (int32_t x = tx0; x < tx1; ++x) lv[k][static_cast<size_t>(y) * static_cast<size_t>(cw) + static_cast<size_t>(x)] = 1u;
+                }
+            }
+        }
+    }
+    return OccPyramid::from_level_fn(ctx, cty, [&](uint8_t k, int32_t tx, int32_t ty) {
+        const int32_t cw = std::max<int32_t>(1, (ctx + (1 << k) - 1) >> k);
+        return lv[k][static_cast<size_t>(ty) * static_cast<size_t>(cw) + static_cast<size_t>(tx)] != 0u;
+    });
+}
+
+// Build the canvas-aligned ProxyFx SurfaceDesc of an effect layer whose source color surface is `src`.
+inline SurfaceDesc make_proxy_fx_surface(const SurfaceDesc& src, SurfaceId src_sid, uintptr_t layer_ptr, uintptr_t layer_ctrl,
+                                         int32_t ox, int32_t oy, uint64_t fx_key, const FxInfoParams& prm,
+                                         int32_t canvas_w, int32_t canvas_h) {
+    SurfaceDesc sd{};
+    sd.stable_key = (static_cast<uint64_t>(layer_ptr) * 0x9E3779B97F4A7C15ULL) ^ 0x50524F5859465800ULL; // never a CSP ptr
+    sd.is_mask    = false;
+    sd.num_levels = 1u;
+    sd.def_fill   = 0u;
+    sd.levels[0].w       = canvas_w;
+    sd.levels[0].h       = canvas_h;
+    sd.levels[0].tiles_x = std::max<int32_t>(1, (canvas_w + kTileSize - 1) / kTileSize);
+    sd.levels[0].tiles_y = std::max<int32_t>(1, (canvas_h + kTileSize - 1) / kTileSize);
+    sd.levels[0].valid   = true;
+    sd.levels[0].format_sig = 4u; // straight BGRA (rbpp 4) as read back from the scratch offscreen
+    sd.origin     = SurfaceOrigin::ProxyFx;
+    sd.layer_ptr  = layer_ptr;
+    sd.layer_ctrl = layer_ctrl;
+    sd.lazy_ox    = ox;
+    sd.lazy_oy    = oy;
+    sd.fx_src     = src_sid;
+    sd.fx_src_desc = std::make_shared<const SurfaceDesc>(src);
+    sd.fx_key     = fx_key;
+    sd.fx_src_levels = src.num_levels;
+    for (uint32_t k = 0u; k <= kMaxLod; ++k) {
+        sd.fx_halo[k] = static_cast<int16_t>(std::min<int32_t>(fx_halo_px(prm, k), 4096));
+    }
+    sd.occ = build_proxy_fx_occupancy(src, ox, oy, sd.fx_halo, canvas_w, canvas_h);
+    // Level-0 pixel AABB: source AABB + offset, dilated by the halo, clamped to the canvas.
+    const int32_t h = sd.fx_halo[0];
+    if (src.bbox_x1 > src.bbox_x0 && src.bbox_y1 > src.bbox_y0) {
+        sd.bbox_x0 = std::clamp<int32_t>(src.bbox_x0 + ox - h, 0, canvas_w);
+        sd.bbox_y0 = std::clamp<int32_t>(src.bbox_y0 + oy - h, 0, canvas_h);
+        sd.bbox_x1 = std::clamp<int32_t>(src.bbox_x1 + ox + h, sd.bbox_x0, canvas_w);
+        sd.bbox_y1 = std::clamp<int32_t>(src.bbox_y1 + oy + h, sd.bbox_y0, canvas_h);
+    }
+    return sd;
+}
+
+// Canvas-space rect (at `lod`) of one ProxyFx tile, clamped to the canvas at that LOD (CompositeLayerFx a7).
+inline bool proxy_fx_tile_rect(int32_t canvas_w, int32_t canvas_h, Lod lod, TileXY tile, int32_t out_rect[4]) noexcept {
+    const uint8_t k = (lod.k <= kMaxLod) ? lod.k : kMaxLod;
+    const int32_t cw = std::max<int32_t>(1, (canvas_w + (1 << k) - 1) >> k);
+    const int32_t ch = std::max<int32_t>(1, (canvas_h + (1 << k) - 1) >> k);
+    out_rect[0] = std::clamp<int32_t>(static_cast<int32_t>(tile.x) * kTileSize, 0, cw);
+    out_rect[1] = std::clamp<int32_t>(static_cast<int32_t>(tile.y) * kTileSize, 0, ch);
+    out_rect[2] = std::clamp<int32_t>((static_cast<int32_t>(tile.x) + 1) * kTileSize, 0, cw);
+    out_rect[3] = std::clamp<int32_t>((static_cast<int32_t>(tile.y) + 1) * kTileSize, 0, ch);
+    return out_rect[2] > out_rect[0] && out_rect[3] > out_rect[1];
 }
 
 // ============================================================================

@@ -21343,7 +21343,7 @@ static int run_e82_pr1c_tests() {
             chk(p1c.effective(fid) == (lz ? gp::Rung::Lazy : p1b.effective(fid)), "T1 pr1c_default rung table (bits 7..11 Lazy)");
             chk(!lz || (gp::feature_ini_bit(fid) == i && i >= 7u && i <= 11u), "T1 lazy features own kill bits 7..11");
         }
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3a_default().policy_hash(), "T1 current_default == pr3a_default (PR 3A supersedes 2B / 2A / 1D / 1C)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash(), "T1 current_default == pr3b_default (PR 3B supersedes 3A / 2B / 2A / 1D / 1C)");
         chk(p1c.policy_hash() != p1b.policy_hash(), "T1 pr1c policy hash differs from pr1b");
 
         auto header = [](auto&& setup) { gp::LayerFacts f{}; f.stage = gp::PlanStage::Header; setup(f); return f; };
@@ -23231,7 +23231,7 @@ static int run_e82_pr1d_tests() {
     {
         constexpr gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3a_default().policy_hash(), "T1-PR1D current_default == pr3a_default (builds on pr1d)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash(), "T1-PR1D current_default == pr3b_default (builds on pr1d)");
         chk(p1d.effective(gp::FeatureId::ExprGrayMono) == gp::Rung::Native && p1d.effective(gp::FeatureId::LayerColorTint) == gp::Rung::Native,
             "T1-PR1D lifts bits 12 & 13 to Native");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -24639,7 +24639,7 @@ static int run_e82_pr2a_tests() {
     {
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
         constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3a_default().policy_hash() && p2a.policy_hash() != gp::FeaturePolicy::pr2b_default().policy_hash(), "policy current_default == pr3a_default (supersedes pr2a)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash() && p2a.policy_hash() != gp::FeaturePolicy::pr2b_default().policy_hash(), "policy current_default == pr3b_default (supersedes pr2a)");
         chk(p2a.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Lut && p1d.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock,
             "policy pr2a lifts TonalCorrection (bit 14) to Rung::Lut");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -25870,7 +25870,7 @@ static int run_e82_pr2b_tests() {
     {
         constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
         constexpr gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
-        chk(gp::FeaturePolicy::pr3a_default().policy_hash() == gp::FeaturePolicy::current_default().policy_hash() &&
+        chk(gp::FeaturePolicy::pr3b_default().policy_hash() == gp::FeaturePolicy::current_default().policy_hash() &&
             gp::FeaturePolicy::pr2b_default().effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock, "policy current_default == pr3a_default (PR 3A builds on pr2b)");
         chk(p2b.effective(gp::FeatureId::ColorProofView) == gp::Rung::Lut && p2a.effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock &&
             p2b.lut3d_enabled() && !p2a.lut3d_enabled(), "pr2b lifts ColorProofView (bit 15) to Rung::Lut and enables 3D LUTs");
@@ -26509,7 +26509,7 @@ static int run_e82_pr3a_tests() {
     {
         constexpr gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
         constexpr gp::FeaturePolicy p3a = gp::FeaturePolicy::pr3a_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == p3a.policy_hash(), "policy current_default == pr3a_default");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash() && p3a.policy_hash() != gp::FeaturePolicy::pr3b_default().policy_hash(), "policy current_default == pr3b_default (PR 3B builds on pr3a)");
         chk(gp::feature_ini_bit(gp::FeatureId::LazyFillLayer) == 19u && gp::kFeatureCount == 20u, "kill bit 19 = LazyFillLayer (dense)");
         chk(p3a.effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Lazy && p2b.effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock,
             "pr3a lifts LazyFillLayer to Rung::Lazy (ON by default)");
@@ -26766,6 +26766,710 @@ static int run_e82_pr3a_tests() {
     }
 
     std::printf("  E82 PR 3A + 1F: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
+    return fails;
+}
+
+// ============================================================================
+// Engine 82 PR 3B: ProxyFx leaf layer effects (Border / Watercolor Edge / Tone / Extract Line) — T11.
+// Fully headless: CompositeLayerFx / PWOffscreen / TileAcc / PWBlockRender are fakes bound into CspSandbox.
+// ============================================================================
+namespace e82_pr3b {
+
+// ---- Fake PWLayerEffectInfo (0xA10 B) with real-layout vector<u64> x2 and std::map<int,int> (MSVC _Tree) ----
+struct FakeMapNode {
+    alignas(8) uint8_t raw[0x28]{};
+    void link(FakeMapNode* l, FakeMapNode* p, FakeMapNode* r) {
+        *reinterpret_cast<FakeMapNode**>(raw + 0x00) = l;
+        *reinterpret_cast<FakeMapNode**>(raw + 0x08) = p;
+        *reinterpret_cast<FakeMapNode**>(raw + 0x10) = r;
+    }
+};
+struct FakeFxInfo {
+    alignas(16) uint8_t raw[gp::kFxInfoBytes]{};
+    uint64_t vb0[6]{ 0x40, 0x4B, 0x80, 0x32, 0xC0, 0x19 };
+    uint64_t v128[3]{ 7, 11, 13 };
+    FakeMapNode head{}, n1{}, n2{}, n3{};
+    FakeFxInfo() {
+        set_u64(0x00, 0x144D2A858ULL);                                     // vtable
+        set_i32(0x08, 1); set_i32(0x28, 1); set_f64(0x38, 3.0);          // border on, width 3
+        set_i32(0x40, 0x00FFFFFF); set_i32(0x44, -1); set_i32(0x48, -1);
+        set_i32(0x4C, 1); set_i32(0x50, 1); set_f64(0x58, 2.0); set_i32(0x60, 1);
+        set_f64(0x68, 50.0); set_f64(0x70, 20.0); set_f64(0x78, 10.0); set_f64(0x80, 100.0); set_f64(0x88, 50.0);
+        set_i32(0xA4, 1); set_i32(0xA8, static_cast<int32_t>(0xF0F0F0F0u)); set_i32(0xD4, 0x80);
+        set_f64(0xE8, 5.0); set_f64(0xF0, 5.0); set_f64(0x110, 300.0); set_i32(0x118, 1); set_i32(0x120, 0x14);
+        set_f64(0x140, 60.0); set_i32(0x14C, 1); set_i32(0x150, 45); set_i32(0x17C, 0xC8);
+        for (int i = 0; i < 0x400; ++i) { raw[0x1E0 + i] = static_cast<uint8_t>(i * 7); raw[0x5E0 + i] = static_cast<uint8_t>(i * 13 + 1); }
+        set_ptr(0xB0, vb0); set_ptr(0xB8, vb0 + 6); set_ptr(0xC0, vb0 + 6);
+        set_ptr(0x128, v128); set_ptr(0x130, v128 + 3); set_ptr(0x138, v128 + 3);
+        // map {1:10, 2:20, 3:30}: root n2, left n1, right n3; leaves' children = head (nil)
+        head.raw[0x19] = 1;
+        head.link(&n1, &n2, &n3);
+        n2.link(&n1, &head, &n3); n1.link(&head, &n2, &head); n3.link(&head, &n2, &head);
+        kv(n1, 1, 10); kv(n2, 2, 20); kv(n3, 3, 30);
+        set_ptr(0xD8, &head); set_u64(0xE0, 3u);
+        // volatile cache / runtime slots (must never affect the hash)
+        set_u64(0x18, 0x1111); set_u64(0x20, 0x2222); set_u64(0x90, 0x3333); set_u64(0x98, 0x4444);
+        set_u64(0xF8, 0x5555); set_u64(0x100, 0x6666); set_u64(0x1D8, 0x7777); set_u64(0x9E0, 0x8888);
+    }
+    FakeFxInfo(const FakeFxInfo&) = delete;
+    FakeFxInfo& operator=(const FakeFxInfo&) = delete;
+    static void kv(FakeMapNode& n, int32_t k, int32_t v) {
+        std::memcpy(n.raw + 0x1C, &k, 4); std::memcpy(n.raw + 0x20, &v, 4); n.raw[0x19] = 0;
+    }
+    void set_i32(uint32_t o, int32_t v) { std::memcpy(raw + o, &v, 4); }
+    void set_u64(uint32_t o, uint64_t v) { std::memcpy(raw + o, &v, 8); }
+    void set_f64(uint32_t o, double v) { std::memcpy(raw + o, &v, 8); }
+    void set_ptr(uint32_t o, const void* p) { const uint64_t v = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); std::memcpy(raw + o, &v, 8); }
+    uint64_t hash(gp::FxInfoParams* prm = nullptr, uintptr_t vt = static_cast<uintptr_t>(0x144D2A858ULL)) const {
+        return gp::hash_layer_effect_info_seh(raw, prm, vt);
+    }
+};
+
+// ---- Fake CSP scratch offscreen / TileAcc / CompositeLayerFx ----
+struct FakeTile {
+    std::vector<uint8_t> rgb = std::vector<uint8_t>(256u * 256u * 4u, 0xFFu);
+    std::vector<uint8_t> a   = std::vector<uint8_t>(256u * 256u, 0u);
+};
+struct FakeScratch {
+    alignas(16) uint8_t hdr[0x140]{};
+    int32_t w = 0, h = 0;
+    std::map<int32_t, FakeTile> tiles; // allocated tiles by index
+    static int32_t idx(int32_t x, int32_t y) { return (y >> 8) * 4096 + (x >> 8); }
+};
+struct FakeCtrl { void* vt = reinterpret_cast<void*>(0x1); volatile long uc = 1; volatile long wc = 1; };
+
+static int  g_off_creates = 0, g_off_released = 0, g_rel_tile_calls = 0, g_rel_all_calls = 0;
+static int  g_clfx_calls = 0, g_br_ctor = 0, g_br_dtor = 0, g_cb52_calls = 0;
+static bool g_clfx_args_ok = true, g_clfx_fault = false;
+static uintptr_t g_expect_level = 0u;
+static FakeCtrl  g_scratch_ctrl{};
+static std::vector<std::unique_ptr<FakeScratch>> g_scratches;
+
+static uint32_t fx_pattern(int32_t x, int32_t y, int32_t mip) {
+    const uint32_t a = static_cast<uint32_t>((x * 3 + y * 5 + mip * 17) & 0xFF);
+    const uint32_t b = static_cast<uint32_t>((x ^ y) & 0xFF), g = static_cast<uint32_t>((x + 2 * y) & 0xFF), r = static_cast<uint32_t>((7 * x + y) & 0xFF);
+    return b | (g << 8) | (r << 16) | (a << 24);
+}
+
+static gp::CspSpRaw* __fastcall f_off_create(gp::CspSpRaw* out) {
+    g_scratches.push_back(std::make_unique<FakeScratch>());
+    ++g_off_creates;
+    out->ptr = g_scratches.back().get(); out->ctrl = &g_scratch_ctrl;
+    return out;
+}
+static void __fastcall f_off_init(void* off, int32_t w, int32_t h, int32_t) {
+    auto* s = static_cast<FakeScratch*>(off);
+    s->w = w; s->h = h;
+    const int32_t t = 256;
+    std::memcpy(s->hdr + 0xC0, &t, 4); std::memcpy(s->hdr + 0xC4, &t, 4);
+}
+static FakeScratch* acc_off(void* acc) { return *reinterpret_cast<FakeScratch**>(static_cast<uint8_t*>(acc) + 8); }
+static void* __fastcall f_acc_ctor(void* acc, void* off) {
+    std::memset(acc, 0, 0x200);
+    *reinterpret_cast<void**>(acc) = reinterpret_cast<void*>(0x2);
+    *reinterpret_cast<void**>(static_cast<uint8_t*>(acc) + 8) = off; // [acc+8] = offscreen (TileAcc::Ctor)
+    return acc;
+}
+static int32_t __fastcall f_acc_lock(void* acc, int32_t mode, const int32_t rect[4]) {
+    FakeScratch* s = acc_off(acc);
+    if (mode == 1) s->tiles.try_emplace(FakeScratch::idx(rect[0], rect[1]));
+    std::memcpy(static_cast<uint8_t*>(acc) + 0x10, rect, 16);
+    return 1;
+}
+static int32_t __fastcall f_acc_seek(void* acc, int32_t x, int32_t y) {
+    FakeScratch* s = acc_off(acc);
+    auto* b = static_cast<uint8_t*>(acc);
+    auto it = s->tiles.find(FakeScratch::idx(x, y));
+    uint8_t* rgb = nullptr;
+    uint8_t* al  = nullptr;
+    if (it != s->tiles.end()) {
+        rgb = it->second.rgb.data() + (static_cast<size_t>(y & 255) * 256u + static_cast<size_t>(x & 255)) * 4u;
+        al  = it->second.a.data() + static_cast<size_t>(y & 255) * 256u + static_cast<size_t>(x & 255);
+    }
+    *reinterpret_cast<uint8_t**>(b + gp::kAccRgbPtrOff)   = rgb;
+    *reinterpret_cast<uint8_t**>(b + gp::kAccAlphaPtrOff) = al;
+    *reinterpret_cast<int32_t*>(b + gp::kAccRgbStrideOff)   = 1024;
+    *reinterpret_cast<int32_t*>(b + gp::kAccAlphaStrideOff) = 256;
+    return 1;
+}
+static void __fastcall f_acc_dtor(void*) {}
+static void __fastcall f_sp_dtor(void* sp) {
+    auto* s = static_cast<gp::CspSpRaw*>(sp);
+    if (s->ctrl == &g_scratch_ctrl) ++g_off_released;
+    else if (s->ctrl) _InterlockedDecrement(&static_cast<FakeCtrl*>(s->ctrl)->uc);
+    s->ptr = nullptr; s->ctrl = nullptr;
+}
+static int32_t __fastcall f_tile_idx(void*, int32_t x, int32_t y) { return FakeScratch::idx(x, y); }
+static void __fastcall f_rel_tile(void* off, int32_t idx) { ++g_rel_tile_calls; static_cast<FakeScratch*>(off)->tiles.erase(idx); }
+static void __fastcall f_rel_all(void* off) { ++g_rel_all_calls; static_cast<FakeScratch*>(off)->tiles.clear(); }
+static int32_t __fastcall f_is_alloc(void* off, int32_t x, int32_t y) {
+    return static_cast<FakeScratch*>(off)->tiles.count(FakeScratch::idx(x, y)) ? 1 : 0;
+}
+static void* __fastcall f_br_ctor(void* br) { ++g_br_ctor; *static_cast<uint32_t*>(br) = 0xB10Cu; return br; }
+static void __fastcall f_br_dtor(void* br) { ++g_br_dtor; *static_cast<uint32_t*>(br) = 0u; }
+static void __fastcall f_clfx(void* renderer, gp::CspSpRaw* layer, gp::CspSpRaw* chain, void* level, void* acc, void* br,
+                              const int32_t* rect, int32_t mip, double zoom, int32_t op, int32_t blend, int32_t comp_a,
+                              int32_t flags, void* a14, void* fxctx, int32_t early) {
+    ++g_clfx_calls;
+    if (g_clfx_fault) { volatile int* np = nullptr; *np = 1; }
+    const uint8_t* fc = static_cast<const uint8_t*>(fxctx);
+    bool ctx_zero = true;
+    for (int i = 0; i < 0x30; ++i) ctx_zero = ctx_zero && fc[i] == 0u;
+    const bool ok = renderer != nullptr && op == 256 && blend == 0 && comp_a == 1 && flags == 0 && a14 == nullptr && early == 0 &&
+                    ctx_zero && *static_cast<uint32_t*>(br) == 0xB10Cu && reinterpret_cast<uintptr_t>(level) == g_expect_level &&
+                    zoom == 100.0 / static_cast<double>(1 << mip) && rect[2] - rect[0] <= 256 && rect[3] - rect[1] <= 256 &&
+                    layer && layer->ptr && chain && chain->ptr;
+    if (!ok) g_clfx_args_ok = false;
+    // Composite the "effect" into the destination accessor's offscreen (like cb46 through PWBlockRender).
+    FakeScratch* s = acc_off(acc);
+    auto it = s->tiles.find(FakeScratch::idx(rect[0], rect[1]));
+    if (it != s->tiles.end()) {
+        for (int32_t y = rect[1]; y < rect[3]; ++y) {
+            for (int32_t x = rect[0]; x < rect[2]; ++x) {
+                const uint32_t p = fx_pattern(x, y, mip);
+                const size_t o = static_cast<size_t>(y & 255) * 256u + static_cast<size_t>(x & 255);
+                it->second.rgb[o * 4 + 0] = static_cast<uint8_t>(p);
+                it->second.rgb[o * 4 + 1] = static_cast<uint8_t>(p >> 8);
+                it->second.rgb[o * 4 + 2] = static_cast<uint8_t>(p >> 16);
+                it->second.a[o] = static_cast<uint8_t>(p >> 24);
+            }
+        }
+    }
+    f_sp_dtor(layer); // CompositeLayerFx consumes both shared_ptrs (0x1425B1263 / 0x1425B129A)
+    f_sp_dtor(chain);
+}
+static int32_t* __fastcall f_cb52(int32_t* out, gp::CspSpRaw* layer, const int32_t* in, int32_t mip) {
+    ++g_cb52_calls;
+    const int32_t h = 4 >> mip;
+    out[0] = in[0] - h; out[1] = in[1] - h; out[2] = in[2] + h; out[3] = in[3] + h;
+    f_sp_dtor(layer);
+    return out;
+}
+static int32_t __fastcall f_get_corr(void*, int32_t, gp::CspSpRaw*) { return 0; }
+static void __fastcall f_corr_render(gp::CspSpRaw*, void*, const int32_t*, void*) {}
+
+static void bind_fakes(gp::CspSandbox& sb) {
+    gp::CorrectionProbeFns pf{};
+    pf.get_corr_sp = f_get_corr; pf.corr_render = f_corr_render;
+    pf.off_create = f_off_create; pf.off_init_rgba = f_off_init; pf.acc_ctor = f_acc_ctor; pf.acc_lock = f_acc_lock;
+    pf.acc_seek = f_acc_seek; pf.acc_dtor = f_acc_dtor; pf.sp_dtor = f_sp_dtor;
+    sb.bind_probe(pf);
+    gp::TileReleaseFns tf{};
+    tf.release_tile = f_rel_tile; tf.release_all_tiles = f_rel_all; tf.get_tile_idx = f_tile_idx; tf.is_tile_allocated = f_is_alloc;
+    sb.bind_tile_release(tf);
+    gp::FxRenderFns xf{};
+    xf.clfx = f_clfx; xf.cb52 = f_cb52; xf.br_ctor = f_br_ctor; xf.br_dtor = f_br_dtor;
+    sb.bind_fx(xf);
+}
+
+// Fake live layer + its [+0xB8] color chain (level vector at chain+0x68).
+struct FakeLayer {
+    alignas(16) uint8_t raw[0x200]{};
+    alignas(16) uint8_t chain[0x100]{};
+    gp::CspSpRaw levels[4]{};
+    uint8_t level_obj[4][0x80]{};
+    FakeCtrl ctrl{}, chain_ctrl{};
+    FakeLayer() {
+        const uintptr_t vt = 0x1440000u;
+        std::memcpy(raw, &vt, 8);
+        for (int k = 0; k < 4; ++k) levels[k].ptr = level_obj[k];
+        gp::CspSpRaw* b = levels;
+        gp::CspSpRaw* e = levels + 4;
+        std::memcpy(chain + 0x68, &b, 8); std::memcpy(chain + 0x70, &e, 8);
+        const uintptr_t c = reinterpret_cast<uintptr_t>(chain);
+        const uintptr_t cc = reinterpret_cast<uintptr_t>(&chain_ctrl);
+        std::memcpy(raw + 0xB8, &c, 8); std::memcpy(raw + 0xC0, &cc, 8);
+    }
+    FakeLayer(const FakeLayer&) = delete;
+    FakeLayer& operator=(const FakeLayer&) = delete;
+    uintptr_t ptr()  const { return reinterpret_cast<uintptr_t>(raw); }
+    uintptr_t cptr() const { return reinterpret_cast<uintptr_t>(chain); }
+};
+
+// Fake per-tile identities of the source surface (stand-in for CSP TileEntry headers + epochs).
+struct SrcIds {
+    std::map<std::pair<int, int>, uint64_t> epoch;
+    bool peek(const gp::SurfaceDesc& s, gp::Lod, gp::TileXY t, gp::TileIdentity& id) const {
+        auto it = epoch.find({ t.x, t.y });
+        if (it == epoch.end()) return false;
+        id = gp::TileIdentity{};
+        id.tb_ptr = 0x1000u + static_cast<uintptr_t>(t.x) * 16u + static_cast<uintptr_t>(t.y);
+        id.epoch  = it->second;
+        id.format_sig = static_cast<uint32_t>(s.stable_key);
+        return true;
+    }
+};
+
+static gp::SurfaceDesc make_src(int32_t tx, int32_t ty, const std::vector<std::pair<int, int>>& occ_tiles) {
+    gp::SurfaceDesc s{};
+    s.stable_key = 0x5EC0ULL;
+    s.num_levels = 1u;
+    s.levels[0].w = tx * 256; s.levels[0].h = ty * 256; s.levels[0].tiles_x = tx; s.levels[0].tiles_y = ty; s.levels[0].valid = true;
+    s.occ = gp::OccPyramid::from_fn(tx, ty, [&](int32_t x, int32_t y) {
+        for (const auto& p : occ_tiles) if (p.first == x && p.second == y) return true;
+        return false;
+    });
+    int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+    for (const auto& p : occ_tiles) {
+        x0 = std::min(x0, p.first * 256); y0 = std::min(y0, p.second * 256);
+        x1 = std::max(x1, p.first * 256 + 256); y1 = std::max(y1, p.second * 256 + 256);
+    }
+    if (!occ_tiles.empty()) { s.bbox_x0 = x0; s.bbox_y0 = y0; s.bbox_x1 = x1; s.bbox_y1 = y1; }
+    return s;
+}
+
+} // namespace e82_pr3b
+
+static int run_e82_pr3b_proxy_fx_tests() {
+    using namespace e82_pr3b;
+    std::printf("=== ENGINE 82 PR 3B: PROXYFX LEAF LAYER EFFECTS (Border / Watercolor / Tone / Extract Line) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* m) {
+        if (!cond) { std::printf("  [FAIL] E82-3B: %s\n", m); ++fails; }
+    };
+
+    // ---------------- Policy & kill-switch bit 17 ----------------
+    {
+        constexpr gp::FeaturePolicy p3a = gp::FeaturePolicy::pr3a_default();
+        constexpr gp::FeaturePolicy p3b = gp::FeaturePolicy::pr3b_default();
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p3b.policy_hash(), "policy current_default == pr3b_default");
+        chk(gp::feature_ini_bit(gp::FeatureId::LeafLayerFx) == 17u && gp::feature_ini_bit(gp::FeatureId::FolderLayerFx) == 18u &&
+            gp::feature_ini_bit(gp::FeatureId::SpatialCb20Fill) == 16u, "kill bits: 16 SpatialCb20Fill, 17 LeafLayerFx, 18 FolderLayerFx");
+        chk(p3b.effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Proxy && p3a.effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Stock,
+            "pr3b lifts LeafLayerFx to Rung::Proxy (ON by default)");
+        chk(p3b.effective(gp::FeatureId::FolderLayerFx) == gp::Rung::Stock && p3b.effective(gp::FeatureId::SpatialCb20Fill) == gp::Rung::Stock,
+            "FolderLayerFx and SpatialCb20Fill stay Stock in PR 3B");
+        bool others = true;
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto f = static_cast<gp::FeatureId>(i);
+            if (f == gp::FeatureId::LeafLayerFx) continue;
+            others = others && p3b.effective(f) == p3a.effective(f);
+        }
+        chk(others, "pr3b leaves every other rung unchanged");
+        chk(p3b.policy_hash() != p3a.policy_hash(), "pr3b policy hash differs from pr3a");
+        const uint32_t k17 = ~(1u << 17);
+        chk(gp::FeaturePolicy::pr3b_default(k17).effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Stock &&
+            gp::FeaturePolicy::pr3b_default(k17).policy_hash() != p3b.policy_hash(), "kill bit 17 -> LeafLayerFx Stock + new policy hash");
+        chk(gp::FeaturePolicy::pr3b_default(0xFFFFFFFFu, true).effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Stock,
+            "I-SEH-LATCH: tripped sandbox forces LeafLayerFx (Rung::Proxy) to Stock");
+        chk(gp::FeaturePolicy::pr3a_default(0xFFFFFFFFu, true).effective(gp::FeatureId::SpatialCb20Fill) == gp::Rung::Stock &&
+            gp::FeaturePolicy::pr3a_default(0xFFFFFFFFu, true).effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Stock,
+            "latch change leaves pre-PR-3B policies identical (Proxy features already Stock)");
+    }
+
+    // ---------------- classify_leaf_fx gates ----------------
+    {
+        gp::FxProxyInputs base{};
+        base.has_fx_info = true; base.cb50_is_fx = true;
+        gp::FxProxyInputs t = base;
+        chk(gp::classify_leaf_fx(t) == gp::FxProxyVerdict::Proxy && t.reject == gp::FxProxyReject::None, "static unmasked Normal 100% effect leaf -> Proxy");
+        gp::FxProxyInputs none{};
+        chk(gp::classify_leaf_fx(none) == gp::FxProxyVerdict::None, "no PropID 0x12C payload -> None");
+        struct G { const char* m; void (*set)(gp::FxProxyInputs&); gp::FxProxyReject r; };
+        const G gates[] = {
+            { "foreign cb50 (own renderer) -> Stock",              [](gp::FxProxyInputs& x) { x.cb50_is_fx = false; }, gp::FxProxyReject::ForeignCb50 },
+            { "folder effect (FolderLayerFx) -> Stock",            [](gp::FxProxyInputs& x) { x.is_folder = true; },   gp::FxProxyReject::Folder },
+            { "3D / vector / text / correction / fill -> Stock",   [](gp::FxProxyInputs& x) { x.is_special = true; },  gp::FxProxyReject::Special },
+            { "keyframed / 2D-camera transformed -> Stock",        [](gp::FxProxyInputs& x) { x.animated = true; },    gp::FxProxyReject::Animated },
+            { "masked effect leaf (CSP path 0x1425B1540) -> Stock", [](gp::FxProxyInputs& x) { x.has_mask = true; },   gp::FxProxyReject::Masked },
+            { "clipped effect leaf -> Stock",                      [](gp::FxProxyInputs& x) { x.clipped = true; },     gp::FxProxyReject::Clipped },
+            { "opacity < 256 (sequential cb46 composites) -> Stock", [](gp::FxProxyInputs& x) { x.opacity = 255u; },   gp::FxProxyReject::Opacity },
+            { "non-Normal blend -> Stock",                         [](gp::FxProxyInputs& x) { x.blend = 2u; },         gp::FxProxyReject::Blend },
+            { "0x5DE expression tone -> Stock",                    [](gp::FxProxyInputs& x) { x.tone_5de = true; },    gp::FxProxyReject::Tone5DE },
+            { "0x640 -> Stock",                                    [](gp::FxProxyInputs& x) { x.prop_640 = true; },    gp::FxProxyReject::Prop640 },
+            { "unreadable effect info -> Stock",                   [](gp::FxProxyInputs& x) { x.info_readable = false; }, gp::FxProxyReject::Unreadable },
+        };
+        for (const G& g : gates) {
+            gp::FxProxyInputs x = base;
+            g.set(x);
+            chk(gp::classify_leaf_fx(x) == gp::FxProxyVerdict::Stock && x.reject == g.r, g.m);
+        }
+    }
+
+    // ---------------- plan_layer lowering (Leaf / Final / Header 0x5DE guard) ----------------
+    {
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default();
+        gp::LayerFacts l{};
+        l.stage = gp::PlanStage::Leaf;
+        l.leaf_fx_unsupported = true; l.fx_proxy = gp::FxProxyVerdict::Proxy;
+        l.has_color_mipmap = true; l.color_registered = true;
+        const gp::LayerPlan pl = gp::plan_layer(l, pol);
+        chk(pl.accepted() && pl.origin == gp::SurfaceOrigin::ProxyFx && pl.rung == gp::Rung::Proxy && pl.feature == gp::FeatureId::LeafLayerFx,
+            "Leaf: Proxy verdict -> SurfaceOrigin::ProxyFx / Rung::Proxy / LeafLayerFx");
+        const gp::LayerPlan pk = gp::plan_layer(l, gp::FeaturePolicy::current_default(~(1u << 17)));
+        chk(pk.rejected() && pk.feature == gp::FeatureId::LeafLayerFx && pk.inelig == gp::kIneligUnmatSpecial, "Leaf: kill bit 17 -> Stock (legacy kIneligUnmatSpecial)");
+        chk(gp::plan_layer(l, gp::FeaturePolicy::current_default(0xFFFFFFFFu, true)).rejected(), "Leaf: sandbox tripped -> Stock");
+        chk(gp::plan_layer(l, gp::FeaturePolicy::pr3a_default()).rejected(), "Leaf: pr3a policy keeps every effect leaf Stock");
+        gp::LayerFacts ls = l; ls.fx_proxy = gp::FxProxyVerdict::Stock;
+        chk(gp::plan_layer(ls, pol).rejected(), "Leaf: Stock verdict (masked / keyframed / ...) -> Stock");
+        gp::LayerFacts ln = l; ln.fx_proxy = gp::FxProxyVerdict::None;
+        chk(gp::plan_layer(ln, pol).rejected(), "Leaf: unsupported cb50 without a classified effect -> Stock (legacy)");
+        gp::LayerFacts lu = l; lu.color_registered = false;
+        chk(gp::plan_layer(lu, pol).rejected(), "Leaf: unregistered source surface (no identity) -> Stock");
+
+        gp::LayerFacts f = l; f.stage = gp::PlanStage::Final;
+        const gp::LayerPlan pf = gp::plan_layer(f, pol);
+        chk(pf.accepted() && pf.origin == gp::SurfaceOrigin::ProxyFx && pf.rung == gp::Rung::Proxy, "Final: ProxyFx accepted");
+        gp::LayerFacts fx = f; fx.has_world_xform = true;
+        chk(gp::plan_layer(fx, pol).rejected(), "Final: inherited transform (keyframed folder / 2D camera) -> Stock");
+        gp::LayerFacts fm = f; fm.has_mask_surface = true;
+        chk(gp::plan_layer(fm, pol).rejected(), "Final: masked -> Stock (cb46 mask coupling)");
+        gp::LayerFacts ft = f; ft.colorize_tone = true;
+        chk(gp::plan_layer(ft, pol).rejected(), "Final: 0x5DE tone -> Stock");
+
+        gp::LayerFacts h{}; h.stage = gp::PlanStage::Header; h.has_layer_fx_5de = true; h.is_paper = true;
+        chk(gp::plan_layer(h, pol).rejected() && gp::plan_layer(h, pol).inelig == gp::kIneligLayerFx5DE,
+            "Header: 0x5DE on paper stays Stock under pr3b (ProxyFx never renders the expression tone)");
+        h.is_paper = false; h.is_folder = true;
+        chk(gp::plan_layer(h, pol).rejected() && gp::plan_layer(h, pol).feature == gp::FeatureId::FolderLayerFx, "Header: 0x5DE on folder -> FolderLayerFx Stock");
+        h.is_folder = false; h.is_3d = true;
+        chk(gp::plan_layer(h, pol).rejected(), "Header: 0x5DE on a 3D layer stays Stock");
+    }
+
+    // ---------------- hash_layer_effect_info_seh (canonical CopyParams fields only) ----------------
+    {
+        auto fi = std::make_unique<FakeFxInfo>();
+        gp::FxInfoParams prm{};
+        const uint64_t h0 = fi->hash(&prm);
+        chk(h0 != 0ULL && h0 == fi->hash(), "fx hash nonzero + deterministic");
+        chk(prm.border_on == 1 && prm.width == 3.0 && prm.range == 2.0 && prm.blur == 10.0 && prm.water_smooth == 1 && prm.edge_new == 1,
+            "FxInfoParams decoded (+0x28 / +0x38 / +0x58 / +0x78 / +0x60 / +0x50)");
+        struct E { const char* m; uint32_t off; int kind; double v; };
+        const E edits[] = {
+            { "Border width (+0x38) edit changes hash",      0x38, 1, 5.0 },
+            { "Border on/off (+0x28) edit changes hash",     0x28, 0, 0.0 },
+            { "Border colour (+0x40) edit changes hash",     0x40, 0, 255.0 },
+            { "Watercolor mode (+0x2C) edit changes hash",   0x2C, 0, 1.0 },
+            { "Watercolor range (+0x58) edit changes hash",  0x58, 1, 4.0 },
+            { "Watercolor blur (+0x78) edit changes hash",   0x78, 1, 12.0 },
+            { "Tone on (+0x108) edit changes hash",          0x108, 0, 1.0 },
+            { "Tone frequency (+0x140) edit changes hash",   0x140, 1, 85.0 },
+            { "Tone angle (+0x150) edit changes hash",       0x150, 0, 30.0 },
+            { "Tone texture map (+0x180) edit changes hash", 0x180, 0, 2.0 },
+            { "Extract Line on (+0xA0) edit changes hash",   0xA0, 0, 1.0 },
+            { "Extract Line threshold (+0xD4) edit changes hash", 0xD4, 0, 64.0 },
+            { "1 KB table (+0x1E0) byte edit changes hash",  0x1E5, 2, 153.0 },
+            { "1 KB table (+0x5E0) byte edit changes hash",  0x9DF, 2, 66.0 },
+            { "params (+0xA08) edit changes hash",           0xA08, 1, 1.5 },
+        };
+        for (const E& e : edits) {
+            auto x = std::make_unique<FakeFxInfo>();
+            if (e.kind == 0) x->set_i32(e.off, static_cast<int32_t>(e.v));
+            else if (e.kind == 1) x->set_f64(e.off, e.v);
+            else x->raw[e.off] = static_cast<uint8_t>(e.v);
+            chk(x->hash() != h0 && x->hash() != 0ULL, e.m);
+        }
+        { auto x = std::make_unique<FakeFxInfo>(); x->vb0[3] = 0x33; chk(x->hash() != h0, "Extract Line table vector<u64> (+0xB0) element edit changes hash"); }
+        { auto x = std::make_unique<FakeFxInfo>(); x->v128[1] = 12; chk(x->hash() != h0, "Tone posterize vector<u64> (+0x128) element edit changes hash"); }
+        { auto x = std::make_unique<FakeFxInfo>(); FakeFxInfo::kv(x->n2, 2, 21); chk(x->hash() != h0, "std::map<int,int> (+0xD8) value edit changes hash"); }
+        const uint32_t volatile_offs[] = { 0x18, 0x20, 0x90, 0x98, 0xF8, 0x100, 0x160, 0x190, 0x1D8, 0x9E0, 0x9E8 };
+        bool stable = true;
+        for (uint32_t o : volatile_offs) {
+            auto x = std::make_unique<FakeFxInfo>();
+            x->set_u64(o, 0xDEADBEEF00ULL + o);
+            stable = stable && x->hash() == h0;
+        }
+        chk(stable, "volatile cache / runtime slots (+0x18/+0x90/+0xF8/+0x160/+0x190/+0x1D8/+0x9E0) never change the hash");
+        { auto x = std::make_unique<FakeFxInfo>(); x->raw[0x34] = 0x5A; x->raw[0x54] = 0xA5; x->raw[0x64] = 0x11;
+          chk(x->hash() == h0, "struct padding (+0x34/+0x54/+0x64) never changes the hash"); }
+        chk(fi->hash(nullptr, static_cast<uintptr_t>(0x140000000ULL)) == 0ULL, "vtable mismatch (not a PWLayerEffectInfo) -> 0 (unreadable)");
+        chk(gp::hash_layer_effect_info_seh(nullptr) == 0ULL, "null info -> 0");
+        { auto x = std::make_unique<FakeFxInfo>(); x->set_u64(0xE0, 99u); chk(x->hash() == 0ULL, "malformed map size -> 0 (no partial hash)"); }
+        { auto x = std::make_unique<FakeFxInfo>(); x->set_ptr(0xB8, x->vb0 + 100000); chk(x->hash() == 0ULL, "malformed vector range -> 0"); }
+        void* noaccess = VirtualAlloc(nullptr, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        chk(noaccess && gp::hash_layer_effect_info_seh(static_cast<const uint8_t*>(noaccess)) == 0ULL, "SEH: unreadable info -> 0, no crash");
+        if (noaccess) VirtualFree(noaccess, 0, MEM_RELEASE);
+        // Layer colour props fold into the key (Layer Color is not inside the info object).
+        gp::FxColorProps c{};
+        const uint64_t k0 = gp::proxy_fx_key(h0, gp::fx_color_props_key(c));
+        gp::FxColorProps c1 = c; c1.p0c = 1;
+        gp::FxColorProps c2 = c; c2.c0a[1] = 0x80u;
+        gp::FxColorProps c3 = c; c3.renderer_flags = 1u;
+        chk(k0 != gp::proxy_fx_key(h0, gp::fx_color_props_key(c1)) && k0 != gp::proxy_fx_key(h0, gp::fx_color_props_key(c2)) &&
+            k0 != gp::proxy_fx_key(h0, gp::fx_color_props_key(c3)) && k0 != gp::proxy_fx_key(h0 ^ 2u, gp::fx_color_props_key(c)),
+            "fx key: Layer Color (0x0C / 0x0A) / renderer flags / params each change the key");
+        // Scene key (I-KEY-COMPLETE)
+        gp::FrameScene s{};
+        chk(gp::scene_fx_hash(s) == 0ULL, "scene_fx_hash: no effect layers -> 0");
+        gp::ProxyFxLayerRef r{}; r.layer_ptr = 0x1000u; r.fx_key = k0; s.proxy_fx.push_back(r);
+        const uint64_t sh = gp::scene_fx_hash(s);
+        s.proxy_fx[0].fx_key = gp::proxy_fx_key(h0 ^ 2u, gp::fx_color_props_key(c));
+        chk(sh != 0ULL && gp::scene_fx_hash(s) != sh, "scene_fx_hash: effect edit invalidates reuse / pre-plan key");
+        s.fx_hash = 7u; s.clear();
+        chk(s.fx_hash == 0ULL && s.proxy_fx.empty(), "FrameScene::clear resets proxy_fx + fx_hash");
+    }
+
+    // ---------------- Halo formula (Gate G5B §3) ----------------
+    {
+        gp::FxInfoParams p{};
+        chk(gp::fx_halo_px(p, 0u) == 0, "no effect -> halo 0");
+        p.tone_on = 1;
+        chk(gp::fx_halo_px(p, 0u) == 0, "Tone only -> halo 0 (per-pixel)");
+        p = gp::FxInfoParams{}; p.border_on = 1; p.width = 3.0; p.edge_new = 1;
+        chk(gp::fx_halo_px(p, 0u) == 4 && gp::fx_halo_px(p, 1u) == 3 && gp::fx_halo_px(p, 2u) == 2,
+            "Edge w=3: max(new ceil((w+.5)s), legacy ceil(w s)+1) = 4 / 3 / 2 at mip 0 / 1 / 2");
+        p.width = 10.0;
+        chk(gp::fx_halo_px(p, 0u) == 11 && gp::fx_halo_px(p, 3u) == 3, "Edge w=10: 11 @ mip 0, ceil(1.25)+1 = 3 @ mip 3");
+        p = gp::FxInfoParams{}; p.border_on = 1; p.watercolor = 1; p.range = 2.0; p.blur = 10.0; p.water_smooth = 1;
+        chk(gp::fx_halo_px(p, 0u) == 2, "Watercolor smooth: ceil(s*range - 1e-8) = 2");
+        p.water_smooth = 0;
+        chk(gp::fx_halo_px(p, 0u) == 13 && gp::fx_halo_px(p, 1u) == 7, "Watercolor legacy: ceil(s*range+1)+ceil(s*blur) = 13 / 7");
+        p = gp::FxInfoParams{}; p.xline_on = 1;
+        chk(gp::fx_halo_px(p, 0u) == 8 && gp::fx_halo_px(p, 2u) == 8 && gp::fx_halo_px(p, 7u) == 8,
+            "Extract Line: kernel 3 + lock 3 + final 1 at a processing mip never coarser than the composite mip -> 8 px");
+        p.border_on = 1; p.width = 20.0;
+        chk(gp::fx_halo_px(p, 0u) == 21 && gp::fx_halo_px(p, 3u) == 8, "Border + Extract Line: max of both halos");
+    }
+
+    // ---------------- Halo expansion & identity invalidation (T11) ----------------
+    {
+        const gp::SurfaceDesc src = make_src(4, 4, { { 0, 0 }, { 1, 0 }, { 2, 0 }, { 3, 0 }, { 0, 1 }, { 1, 1 }, { 2, 1 }, { 3, 1 },
+                                                     { 0, 2 }, { 1, 2 }, { 2, 2 }, { 3, 2 } });
+        gp::FxInfoParams border{}; border.border_on = 1; border.width = 3.0; border.edge_new = 1;
+        gp::FxInfoParams tone{};   tone.tone_on = 1;
+        const gp::SurfaceDesc fxb = gp::make_proxy_fx_surface(src, gp::SurfaceId{ 1u }, 0xA000u, 0xB000u, 0, 0, 0x1234u, border, 1024, 1024);
+        const gp::SurfaceDesc fxt = gp::make_proxy_fx_surface(src, gp::SurfaceId{ 1u }, 0xA000u, 0xB000u, 0, 0, 0x1234u, tone, 1024, 1024);
+        chk(fxb.is_proxy_fx() && fxb.fx_halo[0] == 4 && fxb.fx_halo[1] == 3 && fxt.fx_halo[0] == 0 && fxb.fx_src_desc != nullptr,
+            "ProxyFx surface carries per-LOD halo + immutable source snapshot");
+        SrcIds ids{};
+        for (int y = 0; y < 3; ++y) for (int x = 0; x < 4; ++x) ids.epoch[{ x, y }] = 1u;
+        auto idof = [&](const gp::SurfaceDesc& fx, int x, int y, gp::TileIdentity& out) {
+            return gp::proxy_fx_tile_identity(fx, *fx.fx_src_desc, gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(x), static_cast<int16_t>(y) },
+                [&](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t, gp::TileIdentity& id) { return ids.peek(s, l, t, id); }, out);
+        };
+        gp::TileIdentity b0{}, t0{}, b1{}, t1{};
+        chk(idof(fxb, 1, 1, b0) && idof(fxt, 1, 1, t0) && b0 != t0, "identity: halo is part of the key");
+        ids.epoch[{ 2, 1 }] = 2u; // neighbour tile edit, within the 4 px border halo
+        chk(idof(fxb, 1, 1, b1) && b1 != b0, "T11: neighbour edit within halo_px changes TileIdentity(ProxyFx) -> re-render");
+        chk(idof(fxt, 1, 1, t1) && t1 == t0, "T11: Tone (halo 0) ignores the neighbour edit -> PagePool hit (0 CSP calls)");
+        gp::TileIdentity b2{};
+        ids.epoch[{ 3, 1 }] = 9u; // two tiles away: outside tile (+) halo
+        chk(idof(fxb, 1, 1, b2) && b2 == b1, "T11: edit outside tile (+) halo_px preserves the PagePool hit (0 CSP calls)");
+        gp::TileIdentity bself{};
+        ids.epoch[{ 1, 1 }] = 3u;
+        chk(idof(fxb, 1, 1, bself) && bself != b2, "T11: editing the tile itself changes the identity");
+        gp::SurfaceDesc fxk = fxb; fxk.fx_key ^= 1u;
+        gp::TileIdentity kk{};
+        chk(idof(fxk, 1, 1, kk) && kk != bself, "fx_key change (parameter edit) changes every tile identity");
+        // Layer offset: canvas tile (1,1) of a layer offset by (300, 0) reads layer-local x in [-44 - h, 212 + h).
+        const gp::SurfaceDesc fxo = gp::make_proxy_fx_surface(src, gp::SurfaceId{ 1u }, 0xA000u, 0xB000u, 300, 0, 0x1234u, border, 2048, 1024);
+        const gp::ProxySrcRange rr = gp::proxy_fx_src_range(fxo, src, gp::Lod{ 0u }, gp::TileXY{ 1, 1 });
+        chk(rr.x0 == 0 && rr.x1 == 1 && rr.y0 == 0 && rr.y1 == 3, "layer offset maps canvas tile (+) halo to layer-local source tiles");
+        // Occupancy: one source tile + 4 px halo dilates to its 8 neighbours; Tone keeps exactly the tile.
+        const gp::SurfaceDesc one = make_src(4, 4, { { 1, 1 } });
+        const gp::SurfaceDesc ob = gp::make_proxy_fx_surface(one, gp::SurfaceId{ 1u }, 0xA000u, 0xB000u, 0, 0, 1u, border, 1024, 1024);
+        const gp::SurfaceDesc ot = gp::make_proxy_fx_surface(one, gp::SurfaceId{ 1u }, 0xA000u, 0xB000u, 0, 0, 1u, tone, 1024, 1024);
+        chk(ob.occ_l0(0, 0) && ob.occ_l0(2, 2) && ob.occ_l0(1, 1) && !ob.occ_l0(3, 3) && ob.occ->count(0u) == 9u,
+            "halo occupancy: border halo tiles outside the stroke tile are never culled");
+        chk(ot.occ->count(0u) == 1u && ot.occ_l0(1, 1), "Tone occupancy == source occupancy");
+        chk(ob.bbox_x0 == 252 && ob.bbox_x1 == 516 && ob.bbox_y0 == 252, "Level-0 AABB dilated by the halo");
+        // Per-LOD halo occupancy: at LOD 3 the 3 px border is 2 mip px wide and crosses the coarse tile boundary even
+        // though the Level-0 dilation (4 px) stays inside the neighbouring Level-0 tile ring.
+        const gp::SurfaceDesc big = make_src(32, 32, { { 15, 8 } }); // L0 tile (15,8) -> LOD-3 tile (1,1), at its right edge
+        const gp::SurfaceDesc ob3 = gp::make_proxy_fx_surface(big, gp::SurfaceId{ 1u }, 0xA000u, 0xB000u, 0, 0, 1u, border, 8192, 8192);
+        chk(ob3.fx_halo[3] == 2 && ob3.tile_occupied_at_lod(3u, 1, 1) && ob3.tile_occupied_at_lod(3u, 2, 1) && ob3.tile_occupied_at_lod(3u, 0, 0) &&
+            !ob3.tile_occupied_at_lod(3u, 3, 1) && ob3.tile_occupied_at_lod(0u, 16, 8) && !ob3.tile_occupied_at_lod(0u, 17, 8),
+            "per-LOD occupancy: LOD-3 halo tiles dilated in mip pixels (never culled when zoomed out); Level 0 keeps one ring");
+        SrcIds none{};
+        gp::TileIdentity em{};
+        chk(!gp::proxy_fx_tile_identity(ob, *ob.fx_src_desc, gp::Lod{ 0u }, gp::TileXY{ 0, 0 },
+                [&](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t, gp::TileIdentity& id) { return none.peek(s, l, t, id); }, em),
+            "no source pixels within tile (+) halo -> empty (transparent, never rendered)");
+        // Clip-base guard
+        gp::FrameScene sc{};
+        gp::SurfaceTable st{};
+        const gp::SurfaceId fs = st.upsert(ob);
+        gp::LayerState base{}; base.kind = gp::NodeKind::Raster; base.color = fs; sc.layers.push_back(base);
+        gp::LayerState above{}; above.kind = gp::NodeKind::Raster; sc.layers.push_back(above);
+        chk(!gp::proxy_fx_clip_base_needs_stock(sc, st), "ProxyFx base without a clipped layer above -> fine");
+        sc.layers[1].flags = gp::kNodeClipped;
+        chk(gp::proxy_fx_clip_base_needs_stock(sc, st), "ProxyFx clip-group base -> Stock (unverified clip coupling)");
+    }
+
+    // ---------------- Mock CompositeLayerFx sandbox: PagePool-first, transient scratch, SEH latch, bit-exact ----------------
+    {
+        gp::CspSandbox::debug_reset_trip_for_tests();
+        const uint32_t me = static_cast<uint32_t>(::GetCurrentThreadId());
+        const std::optional<gp::UiThreadToken> tok = gp::try_ui_token_for(me, me);
+        if (!tok) return fails + 1;
+        const gp::UiThreadToken& ui = *tok;
+        gp::CspSandbox sb{};
+        chk(!sb.can_fx(), "unbound sandbox cannot render ProxyFx");
+        bind_fakes(sb);
+        chk(sb.can_fx(), "bound sandbox can render ProxyFx");
+
+        auto flp = std::make_unique<FakeLayer>();
+        FakeLayer& fl = *flp;
+        gp::SurfaceTable surfaces{};
+        const gp::SurfaceDesc src = make_src(4, 4, { { 1, 1 }, { 2, 1 } });
+        const gp::SurfaceId src_sid = surfaces.upsert(src);
+        gp::FxInfoParams border{}; border.border_on = 1; border.width = 3.0; border.edge_new = 1;
+        const gp::SurfaceDesc fxd = gp::make_proxy_fx_surface(src, src_sid, fl.ptr(), reinterpret_cast<uintptr_t>(&fl.ctrl), 0, 0, 0x77u, border, 1024, 1024);
+        const gp::SurfaceId fx_sid = surfaces.upsert(fxd);
+        gp::FrameScene scene{};
+        scene.canvas_w = 1024; scene.canvas_h = 1024;
+        gp::ProxyFxLayerRef ref{};
+        ref.layer_ptr = fl.ptr(); ref.layer_ctrl = reinterpret_cast<uintptr_t>(&fl.ctrl);
+        ref.chain_ptr = fl.cptr(); ref.chain_ctrl = reinterpret_cast<uintptr_t>(&fl.chain_ctrl);
+        ref.fx = fx_sid; ref.src = src_sid; ref.fx_key = 0x77u;
+        scene.proxy_fx.push_back(ref);
+        g_expect_level = reinterpret_cast<uintptr_t>(fl.level_obj[0]);
+        void* const renderer = reinterpret_cast<void*>(0x5000);
+
+        // Single tile: bit-exact copy-out, transient scratch released, refcounts balanced.
+        std::vector<uint32_t> px(65536u, 0xCDCDCDCDu);
+        const long uc0 = fl.ctrl.uc, cc0 = fl.chain_ctrl.uc;
+        g_clfx_calls = 0; g_clfx_args_ok = true;
+        const gp::CspSandbox::Status s1 = sb.render_fx_tile(ui, renderer, ref, 1024, 1024, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }, px.data());
+        bool exact = true;
+        for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) exact = exact && px[static_cast<size_t>(y) * 256u + x] == fx_pattern(256 + x, 256 + y, 0);
+        chk(s1 == gp::CspSandbox::Status::Ok && g_clfx_calls == 1 && g_clfx_args_ok,
+            "render_fx_tile: CompositeLayerFx(op 256, Normal, comp_a 1, zeroed fx_ctx, fresh PWBlockRender, level[mip], zoom 100/2^mip)");
+        chk(exact, "scratch read-back == CPU reference bit-exact (0 LSB, straight BGRA)");
+        chk(sb.has_fx_scratch() && static_cast<FakeScratch*>(sb.fx_scratch_offscreen())->tiles.empty() && sb.fx_scratch_tiles_live() == 0u,
+            "ReleaseTile right after the copy: gp_proxy_scratch_tiles_live == 0, zero slab leak");
+        chk(fl.ctrl.uc == uc0 && fl.chain_ctrl.uc == cc0, "consumed layer / chain shared_ptr copies balanced (CompositeLayerFx releases both)");
+        chk(g_br_ctor == g_br_dtor && g_br_ctor >= 1, "PWBlockRender Ctor / Dtor paired");
+        chk(sb.owns_offscreen(sb.fx_scratch_offscreen()), "ProxyFx scratch is sandbox-owned");
+        // Edge tile clamp: canvas 600 x 600 -> tile (2,2) rect [512, 600) only (scratch re-created for the new size).
+        std::vector<uint32_t> pe(65536u, 0u);
+        const gp::CspSandbox::Status se = sb.render_fx_tile(ui, renderer, ref, 600, 600, gp::Lod{ 0u }, gp::TileXY{ 2, 2 }, pe.data());
+        chk(se == gp::CspSandbox::Status::Ok && pe[0] == fx_pattern(512, 512, 0) && pe[87] == fx_pattern(599, 512, 0) && pe[88] == 0u &&
+            pe[88u * 256u] == 0u, "canvas-edge tile renders only the clamped rect (rest transparent)");
+        chk(g_rel_all_calls >= 1 && g_off_released >= 1, "scratch re-created on a size change (old one ReleaseAllTiles + released)");
+
+        // PagePool-first collect + materialize with a fake resident store.
+        std::map<uint64_t, gp::TileIdentity> resident; // tile key -> committed identity
+        std::map<uint64_t, std::vector<uint32_t>> pages;
+        SrcIds ids{};
+        ids.epoch[{ 1, 1 }] = 1u; ids.epoch[{ 2, 1 }] = 1u;
+        auto idof = [&](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, gp::TileIdentity& id) {
+            return gp::proxy_fx_tile_identity(sd, *sd.fx_src_desc, l, t,
+                [&](const gp::SurfaceDesc& s, gp::Lod ll, gp::TileXY tt, gp::TileIdentity& o) { return ids.peek(s, ll, tt, o); }, id);
+        };
+        auto is_res = [&](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, const gp::TileIdentity& id) {
+            auto it = resident.find(gp::proxy_fx_tile_key(sd.stable_key, l, t));
+            return it != resident.end() && it->second == id;
+        };
+        auto commit = [&](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, const gp::TileReadMeta& m, const uint32_t* p) {
+            const uint64_t k = gp::proxy_fx_tile_key(sd.stable_key, l, t);
+            resident[k] = m.id;
+            pages[k].assign(p, p + 65536u);
+            return true;
+        };
+        uint64_t fake_now = 0u;
+        auto now_us = [&]() -> uint64_t { return fake_now; };
+        gp::ViewWindow win{}; win.lod = gp::Lod{ 0u }; win.t0 = gp::TileXY{ 0, 0 }; win.t1 = gp::TileXY{ 4, 4 };
+        gp::ProxyFxStaging staging{};
+        std::vector<gp::ProxyFxReq> reqs;
+        auto pass = [&](gp::ProxyFxStats& st) {
+            st = gp::ProxyFxStats{};
+            gp::collect_proxy_fx_reqs(scene, surfaces, win, idof, is_res, reqs, st);
+            gp::run_proxy_fx_materialize(ui, scene, surfaces, std::span<const gp::ProxyFxReq>(reqs), sb, renderer,
+                                         staging, 2000u, commit, now_us, st);
+        };
+        gp::ProxyFxStats a{};
+        g_clfx_calls = 0;
+        pass(a);
+        // occupied: source (1,1),(2,1) + 4 px halo -> canvas tiles x 0..3, y 0..2 = 12 candidates, all with source px in halo
+        chk(a.candidates == 12u && a.reqs == 12u && a.rendered == 12u && a.committed == 12u && a.deferred == 0u && g_clfx_calls == 12,
+            "frame 1: every visible effect tile (incl. halo tiles outside the strokes) rendered once and uploaded");
+        chk(a.scratch_live == 0u && static_cast<FakeScratch*>(sb.fx_scratch_offscreen())->tiles.empty(), "frame 1: no scratch tile left backed");
+        bool pages_exact = false;
+        {
+            const uint64_t k = gp::proxy_fx_tile_key(surfaces.get(fx_sid)->stable_key, gp::Lod{ 0u }, gp::TileXY{ 3, 2 });
+            const auto it = pages.find(k);
+            pages_exact = it != pages.end();
+            for (int y = 0; y < 256 && pages_exact; ++y) for (int x = 0; x < 256; ++x) {
+                if (it->second[static_cast<size_t>(y) * 256u + x] != fx_pattern(768 + x, 512 + y, 0)) { pages_exact = false; break; }
+            }
+        }
+        chk(pages_exact, "PagePool page == CPU reference bit-exact (0 LSB) after staging drain");
+        gp::ProxyFxStats b{};
+        g_clfx_calls = 0;
+        pass(b);
+        chk(b.hits == 12u && b.reqs == 0u && g_clfx_calls == 0, "frame 2: PagePool-first hit -> ZERO CompositeLayerFx calls");
+        ids.epoch[{ 2, 1 }] = 2u; // edit one stroke tile: every effect tile whose tile (+) halo covers it re-renders
+        gp::ProxyFxStats c{};
+        g_clfx_calls = 0;
+        pass(c);
+        chk(c.reqs == 9u && c.rerenders == 9u && g_clfx_calls == 9 && c.hits == 3u,
+            "T11: source edit re-renders exactly its tile (+) halo neighbourhood (x 1..3), other tiles keep PagePool hits");
+        // Budget: only one tile per pass when the clock is already past the budget.
+        ids.epoch[{ 1, 1 }] = 5u;
+        gp::ProxyFxStats d{};
+        g_clfx_calls = 0;
+        gp::collect_proxy_fx_reqs(scene, surfaces, win, idof, is_res, reqs, d);
+        fake_now = 0u;
+        auto late = [&]() -> uint64_t { fake_now += 5000u; return fake_now; };
+        gp::run_proxy_fx_materialize(ui, scene, surfaces, std::span<const gp::ProxyFxReq>(reqs), sb, renderer,
+                                     staging, 2000u, commit, late, d);
+        chk(!reqs.empty() && d.rendered == 1u && d.deferred == static_cast<uint32_t>(reqs.size()) - 1u && g_clfx_calls == 1,
+            "budget: >= 1 tile always runs, the rest are deferred (caller shows Stock, never holes)");
+        // Census scenes never materialize (I-CENSUS-PURE).
+        gp::FrameScene cs = scene; cs.census = true;
+        gp::ProxyFxStats e{};
+        gp::collect_proxy_fx_reqs(cs, surfaces, win, idof, is_res, reqs, e);
+        chk(reqs.empty() && e.candidates == 0u, "census scene: zero ProxyFx requests");
+        // mip level missing from the layer's chain -> refused (Stock)
+        const gp::ProxyFxReq bad{ fx_sid, gp::Lod{ 1u }, gp::TileXY{ 0, 0 }, gp::TileIdentity{} };
+        gp::ProxyFxStats f{};
+        g_clfx_calls = 0;
+        gp::run_proxy_fx_materialize(ui, scene, surfaces, std::span<const gp::ProxyFxReq>(&bad, 1u), sb, renderer,
+                                     staging, 2000u, commit, now_us, f);
+        chk(f.refused && f.deferred == 1u && g_clfx_calls == 0, "LOD beyond the layer's native mip chain -> refused (Stock)");
+        // Wrong thread token / no renderer -> refused, zero CSP calls.
+        const std::optional<gp::UiThreadToken> other = gp::try_ui_token_for(me + 1u, me + 1u);
+        g_clfx_calls = 0;
+        chk(other.has_value() &&
+            sb.render_fx_tile(*other, renderer, ref, 1024, 1024, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }, px.data()) == gp::CspSandbox::Status::Refused &&
+            sb.render_fx_tile(ui, nullptr, ref, 1024, 1024, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }, px.data()) == gp::CspSandbox::Status::Refused &&
+            g_clfx_calls == 0, "I-UI-TOKEN: foreign thread / missing renderer refused with zero CSP calls");
+        // Swapped color chain (layer re-allocated its cache) -> refused until the scene is rebuilt.
+        gp::ProxyFxLayerRef stale = ref; stale.chain_ptr += 8u;
+        chk(sb.render_fx_tile(ui, renderer, stale, 1024, 1024, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }, px.data()) == gp::CspSandbox::Status::Refused,
+            "stale [layer+0xB8] chain -> refused");
+        // cb52 halo cross-check (consumes its layer copy).
+        int32_t in4[4] = { 256, 256, 512, 512 }, out4[4]{};
+        const long uc1 = fl.ctrl.uc;
+        chk(sb.fx_affected_rect(ui, ref.layer_ptr, ref.layer_ctrl, in4, 0, out4) == gp::CspSandbox::Status::Ok &&
+            out4[0] == 252 && out4[2] == 516 && fl.ctrl.uc == uc1 && 256 - out4[0] <= gp::fx_halo_px(border, 0u),
+            "cb52 affected rect <= conservative formula halo; layer ref balanced");
+        // SEH fault inside CompositeLayerFx trips I-SEH-LATCH.
+        g_clfx_fault = true;
+        const gp::CspSandbox::Status sf = sb.render_fx_tile(ui, renderer, ref, 1024, 1024, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }, px.data());
+        g_clfx_fault = false;
+        chk(sf == gp::CspSandbox::Status::Faulted && gp::CspSandbox::tripped(), "SEH fault inside CompositeLayerFx -> Faulted + I-SEH-LATCH");
+        g_clfx_calls = 0;
+        chk(sb.render_fx_tile(ui, renderer, ref, 1024, 1024, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }, px.data()) == gp::CspSandbox::Status::Refused &&
+            g_clfx_calls == 0 && !sb.can_fx(), "after the latch: no CSP callee ever runs again");
+        chk(gp::FeaturePolicy::current_default(0xFFFFFFFFu, gp::CspSandbox::tripped()).effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Stock,
+            "after the latch: LeafLayerFx lowers to Stock");
+        gp::CspSandbox::debug_reset_trip_for_tests();
+        // I-TEARDOWN: scratch dies on the UI thread (ReleaseAllTiles + shared_ptr release).
+        g_rel_all_calls = 0;
+        const int rel0 = g_off_released;
+        sb.release_scratch(ui);
+        chk(!sb.has_fx_scratch() && g_rel_all_calls == 1 && g_off_released == rel0 + 1,
+            "I-TEARDOWN: release_scratch drops the ProxyFx scratch (ReleaseAllTiles + sp release)");
+        staging.release();
+        chk(staging.bytes() == 0u, "staging fully drained at teardown");
+        g_scratches.clear();
+    }
+
+    // ---------------- Symbol map: PR 3B helpers ----------------
+    {
+        CspSymbolTable tbl;
+        const std::wstring map_521 = std::wstring(paths::profiles_dir()) + L"\\csp_7bc7853a.map";
+        const bool loaded = tbl.load_map_file_for_test(map_521.c_str(), "7bc7853a7d059cf523db43dafbf533db8b2c8904f79eec1a4096093a3552dab7");
+        chk(loaded && tbl.helper_rva("LayerEffect::CompositeLayerFx") == 0x25B0780ULL && tbl.helper_rva("LayerEffect::Cb52") == 0x24C8D10ULL &&
+            tbl.helper_rva("LayerEffect::Cb46") == 0x24C8390ULL && tbl.helper_rva("PWBlockRender::Ctor") == 0x3484620ULL &&
+            tbl.helper_rva("PWBlockRender::Dtor") == 0x34846D0ULL && tbl.helper_rva("PWLayerEffectInfo::GetAffectedRect") == 0x26228D0ULL &&
+            tbl.vtable_rva("PWLayerEffectInfo") == 0x4D2A858ULL,
+            "map: CompositeLayerFx / Cb52 / Cb46 / PWBlockRender Ctor+Dtor / GetAffectedRect / PWLayerEffectInfo vtable bound");
+    }
+
+    std::printf("  E82 PR 3B: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails;
 }
 
@@ -27428,6 +28132,12 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--no-bench") == 0) {
             run_bench = false;
         }
+        if (std::strcmp(argv[i], "--e82-pr3b") == 0) { // Engine 82 PR 3B ProxyFx suite alone (fast iteration)
+            std::printf("=== csp_turbo_tests --e82-pr3b ===\n");
+            const int f3b = report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
+            std::printf(f3b == 0 ? "ALL E82 PR 3B TESTS PASSED\n" : "E82 PR 3B: %d failures\n", f3b);
+            return f3b == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pr3a") == 0) { // Engine 82 PR 3A + 1F suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int f3a = report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
@@ -27480,6 +28190,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_1bit_mono_and_blend_tests", run_e82_1bit_mono_and_blend_tests());
     fails += report_suite_fails("run_e82_pr2b_tests", run_e82_pr2b_tests());
     fails += report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
+    fails += report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());

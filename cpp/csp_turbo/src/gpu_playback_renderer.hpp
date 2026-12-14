@@ -568,6 +568,15 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_proof_rebakes_total{0};   // sentinel recheck / key change -> re-bake
     std::atomic<uint32_t> gp_proof_max_err{0};         // certification max error (LSB) of the last bake
     std::atomic<uint64_t> gp_proof_probe_us_last{0};   // last UI-thread proof step (bake chunk / recheck)
+    // Engine 82 PR 3B: ProxyFx leaf layer effects (CompositeLayerFx -> transient scratch -> PagePool).
+    std::atomic<uint64_t> gp_proxy_fx_tiles_total{0};     // tiles rendered through CompositeLayerFx and uploaded
+    std::atomic<uint64_t> gp_proxy_fx_rerenders_total{0}; // same tile re-rendered for a new TileIdentity(ProxyFx)
+    std::atomic<uint64_t> gp_proxy_fx_us_last{0};         // last UI-thread ProxyFx materialize pass
+    std::atomic<uint32_t> gp_proxy_scratch_tiles_live{0}; // scratch tiles still backed after ReleaseTile (expect 0)
+    std::atomic<uint64_t> gp_proxy_fx_hits_total{0};      // PagePool-first hits (zero CSP calls)
+    std::atomic<uint64_t> gp_proxy_fx_deferred_total{0};  // misses left for the next paint (that paint went Stock)
+    std::atomic<uint32_t> gp_proxy_fx_layers_last{0};
+    std::atomic<uint32_t> gp_proxy_fx_reject_last{0};     // gp::FxProxyReject of the last Stock effect layer
     // Separate Play-start rejection latch so subsequent pan/zoom frames never overwrite why Play fell back.
     std::atomic<uint32_t> last_play_reject_mask{0};
     std::atomic<uint32_t> last_play_reject_branch{0};
@@ -881,6 +890,15 @@ public:
     }
 
     bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+        if (sd.is_proxy_fx()) {
+            // PR 3B: TileIdentity(ProxyFx) over the source tiles within tile (+) halo (lock-free, zero CSP calls).
+            out_id = gp::TileIdentity{};
+            if (!sd.fx_src_desc) return false;
+            return gp::proxy_fx_tile_identity(sd, *sd.fx_src_desc, lod, tile,
+                [this](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t, gp::TileIdentity& id) noexcept {
+                    return peek_identity_impl(s, l, t, id);
+                }, out_id);
+        }
         return peek_identity_impl(sd, lod, tile, out_id);
     }
 
@@ -1004,6 +1022,8 @@ public:
         gp::TileReadMeta& out_meta
     ) noexcept override {
         out_meta = gp::TileReadMeta{};
+        // PR 3B: ProxyFx pixels come only from the UI-thread CompositeLayerFx materialize (never streamed).
+        if (sd.is_proxy_fx()) return false;
         if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
         // Never upload un-materialized / dirty CspLazy tiles into VRAM (keep last resident page instead).
         if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
@@ -1672,7 +1692,11 @@ public:
         fn_get_layer_prop_int_ = g_sym_table.helper_fn<GetPropIntFn>("PWLayer::GetPropInt");
         fn_pwstr_data_     = g_sym_table.helper_fn<PwStrDataFn>("PWString::GetData");
         exe_base_          = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        fx_info_vtbl_      = reinterpret_cast<uintptr_t>(g_sym_table.vtable_ptr("PWLayerEffectInfo")); // PR 3B
     }
+
+    // PR 3B: last classify_leaf_fx() rejection reason seen by build_scene (telemetry; UI thread).
+    gp::FxProxyReject last_fx_reject() const noexcept { return last_fx_reject_; }
 
     // PR 2B: set per paint (UI thread) before build_scene(): reject display-only layers (PropBag 0x2E 2 / 3)
     // that CSP re-composites on its secondary (proof) pass when [PWRender+0x132C] & 0xE (Gate G5 C2).
@@ -2097,6 +2121,8 @@ public:
             tile_write_seq != 0ULL, out_surf_cache_hits
         };
         ws.proof_disp_check = proof_disp_check_;
+        ws.renderer_flags   = read_renderer_flags_seh(layer_ren); // PR 3B
+        last_fx_reject_     = gp::FxProxyReject::None;
         const bool ok = walk_root(root_layer, ws);
         if (!ok && !out_scene.ineligible.any()) {
             out_scene.ineligible.feature_mask |= gp::kIneligSehFault;
@@ -2121,6 +2147,16 @@ public:
         out_scene.fill_hash = gp::scene_fill_hash(out_scene);
         if (out_scene.fill_hash != 0ULL) {
             out_scene.colorize_hash ^= (out_scene.fill_hash * 0xBF58476D1CE4E5B9ULL) | 1ULL;
+        }
+        // PR 3B (I-KEY-COMPLETE): every effect parameter / Layer Color edit changes fx_hash -> reuse miss + pre-plan
+        // invalidation. A ProxyFx clip-group base is not verified -> Stock.
+        if (gp::proxy_fx_clip_base_needs_stock(out_scene, out_surfaces)) {
+            out_scene.ineligible.feature_mask  |= gp::kIneligUnmatSpecial;
+            out_scene.ineligible.reject_feature = static_cast<uint8_t>(gp::FeatureId::LeafLayerFx);
+        }
+        out_scene.fx_hash = gp::scene_fx_hash(out_scene);
+        if (out_scene.fx_hash != 0ULL) {
+            out_scene.colorize_hash ^= (out_scene.fx_hash * 0x94D049BB133111EBULL) | 1ULL;
         }
         return !out_scene.ineligible.any();
     }
@@ -2155,7 +2191,9 @@ private:
         bool              allow_surf_cache;
         uint64_t*         surf_cache_hits;
         bool              proof_disp_check = false; // PR 2B (Gate G5 C2)
+        uint32_t          renderer_flags   = 0u;    // PR 3B: [PWLayerRenderer+0xB8] | [+0xBC] << 1 (ProxyFx key)
     };
+
 
     struct LayerPod {
         uint32_t vis         = 0u;
@@ -2227,7 +2265,57 @@ private:
         uint32_t     flags160      = 0u;
         uintptr_t    fill_holder   = 0u; // boost::any holder of PropID 0x320 / 0x64 (swapped on every set)
         uintptr_t    fill_payload0 = 0u; // first qword of that holder's payload (shared_ptr target / blob head)
+        // PR 3B (Gate G5B): PropID 0x12C PWLayerEffectInfo (held alive by the layer) + the layer's own color chain ctrl.
+        const uint8_t* fx_info    = nullptr;
+        uintptr_t      chain_ctrl = 0u;      // [layer+0xC0] (shared_ptr ctrl of [layer+0xB8], 0x1412B3B00)
     };
+
+    // PR 3B (Gate G5B): classify an active PropID 0x12C effect leaf and compute its fx_key (canonical parameter hash
+    // x Layer Color props x renderer flags). Pure reads only (SEH), zero CSP calls.
+    gp::FxProxyVerdict classify_proxy_fx(const LayerPod& lp, bool is_lazy, bool masked, bool clipped, bool animated,
+                                         uint32_t renderer_flags, gp::FxInfoParams& prm, uint64_t& fx_key) const noexcept {
+        fx_key = 0ULL;
+        gp::FxProxyInputs in{};
+        in.has_fx_info = lp.is_fx_prop && lp.fx_info != nullptr;
+        in.cb50_is_fx  = (lp.cb50 != nullptr) && layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_;
+        in.is_folder   = false;
+        in.is_paper    = false;
+        in.is_special  = is_lazy || lp.is_3d || lp.is_vector || lp.is_text || lp.has_flag10 ||
+                         lp.fill_kind != gp::FillKind::None;
+        in.animated    = animated;
+        in.has_mask    = masked;
+        in.clipped     = clipped;
+        in.opacity     = static_cast<uint16_t>(std::min<uint32_t>(lp.opacity, 256u));
+        in.blend       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
+        in.tone_5de    = (lp.prop_5de != 0);
+        in.prop_640    = (lp.prop_640 != 0);
+        uint64_t ph = 0ULL;
+        if (in.has_fx_info) ph = gp::hash_layer_effect_info_seh(lp.fx_info, &prm, fx_info_vtbl_);
+        in.info_readable = (ph != 0ULL);
+        const gp::FxProxyVerdict v = gp::classify_leaf_fx(in);
+        if (v == gp::FxProxyVerdict::Stock) last_fx_reject_ = in.reject;
+        if (v != gp::FxProxyVerdict::Proxy) return v;
+        gp::FxColorProps cp{};
+        cp.p0c  = lp.prop_0c;
+        cp.p5de = lp.prop_5de;
+        cp.p640 = lp.prop_640;
+        for (int k = 0; k < 3; ++k) { cp.c0a[k] = lp.cz.c0a[k]; cp.c0b[k] = lp.cz.c0b[k]; }
+        for (int k = 0; k < 8; ++k) cp.t5dc[k] = lp.cz.tone[k];
+        cp.renderer_flags = renderer_flags;
+        fx_key = gp::proxy_fx_key(ph, gp::fx_color_props_key(cp));
+        return v;
+    }
+
+    static uint32_t read_renderer_flags_seh(const void* layer_ren) noexcept {
+        if (!layer_ren) return 0u;
+        __try {
+            const auto* r = reinterpret_cast<const uint8_t*>(layer_ren);
+            return (*reinterpret_cast<const int32_t*>(r + 0xB8) != 0 ? 1u : 0u) |
+                   (*reinterpret_cast<const int32_t*>(r + 0xBC) != 0 ? 2u : 0u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return 0u;
+        }
+    }
 
     static void read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
         __try {
@@ -2552,6 +2640,7 @@ private:
             p.ch_beg     = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_beg);
             p.ch_end     = *reinterpret_cast<const BoostSharedPtr* const*>(layer + g_csp_structs.pwlayer_children_end);
             p.mipmap     = *reinterpret_cast<const uint8_t* const*>(layer + 0xB8);
+            p.chain_ctrl = *reinterpret_cast<const uintptr_t*>(layer + 0xC0);
             p.off88      = *reinterpret_cast<const void* const*>(layer + 0x88);
             p.mask_98    = *reinterpret_cast<const uint8_t* const*>(layer + 0x98);
             p.mask_c8    = *reinterpret_cast<const uint8_t* const*>(layer + 0xC8);
@@ -2600,6 +2689,7 @@ private:
                 BoostSharedPtr sp_fx{ nullptr, nullptr };
                 const int32_t ok_fx = fn_get_prop_sp_(ml, 0x012C, &sp_fx);
                 p.is_fx_prop = (ok_fx != 0 && sp_fx.ptr != nullptr);
+                if (p.is_fx_prop) p.fx_info = reinterpret_cast<const uint8_t*>(sp_fx.ptr); // the layer keeps its own ref
                 if (sp_fx.ptr || sp_fx.ctrl) fn_sp_dtor_(&sp_fx);
             }
 
@@ -3217,6 +3307,14 @@ private:
                         : ((lp.cb50 != nullptr)
                             ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
                             : lp.is_fx_prop);
+                    if (facts.leaf_fx_unsupported) {
+                        // PR 3B: census eligibility of an effect leaf (pure classification, zero CSP calls).
+                        gp::FxInfoParams prm{};
+                        uint64_t fk = 0ULL;
+                        const bool anim = facts.has_keyframes || facts.fill_animated || !node_xf.is_identity();
+                        facts.fx_proxy = classify_proxy_fx(lp, is_lazy, mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr),
+                                                           (lp.clip_flg & 1u) != 0u, anim, ws.renderer_flags, prm, fk);
+                    }
                     facts.has_color_mipmap = true;
                     facts.color_registered = true;
                     facts.color_format_bad = false;
@@ -3234,7 +3332,9 @@ private:
                         ci.has_mask   = facts.has_mask_surface;
                         ci.multi_mask = mask_on && has_distinct_two_masks_seh(lp.mask_c8, lp.mask_98);
                         gp::ColorizeSpec cz{};
-                        const gp::ColorizeVerdict v = gp::resolve_colorize(ci, cz);
+                        const gp::ColorizeVerdict v = facts.fx_proxy == gp::FxProxyVerdict::Proxy
+                            ? gp::ColorizeVerdict::Plain   // PR 3B: CSP's CompositeLayerFx bakes the Layer Color itself
+                            : gp::resolve_colorize(ci, cz);
                         cz_pack = pack_cz_diag(ci, v, is_lazy);
                         if (is_lazy && v != gp::ColorizeVerdict::Plain) {
                             gp::LayerPlan r{};
@@ -3410,11 +3510,20 @@ private:
                 : ((lp.cb50 != nullptr)
                     ? !(layer_fx_cb50_ && lp.cb50 == layer_fx_cb50_ && !lp.is_fx_prop)
                     : lp.is_fx_prop);
+            // PR 3B (Gate G5B): an active PropID 0x12C effect leaf may lower through the ProxyFx rung.
+            gp::FxInfoParams fx_prm{};
+            uint64_t fx_key = 0ULL;
+            if (facts.leaf_fx_unsupported) {
+                const bool anim = facts.has_keyframes || facts.fill_animated || !node_xf.is_identity();
+                facts.fx_proxy = classify_proxy_fx(lp, is_lazy, mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr),
+                                                   cflag != 0u, anim, ws.renderer_flags, fx_prm, fx_key);
+            }
+            const bool fx_proxy = facts.leaf_fx_unsupported && facts.fx_proxy == gp::FxProxyVerdict::Proxy;
             const uint8_t* color_mip = is_lazy ? lp.cache_mipmap : lp.mipmap;
             facts.has_color_mipmap    = (color_mip != nullptr);
             gp::SurfaceId c_sid{ 0u };
             uint32_t color_bad_fmt = 0u;
-            if (!facts.leaf_fx_unsupported && facts.has_color_mipmap) {
+            if ((!facts.leaf_fx_unsupported || fx_proxy) && facts.has_color_mipmap) {
                 bool fmt_bad = false;
                 if (is_lazy) {
                     LazyReg lr{ reinterpret_cast<uintptr_t>(layer), layer_ctrl, lp.cache_ox, lp.cache_oy, lazy_flags };
@@ -3427,6 +3536,25 @@ private:
             plan = gp::plan_layer(facts, policy_);
             if (plan.rejected()) { apply_plan(plan, 6u, is_lazy, lazy_mask, false, color_bad_fmt, 0u); return false; }
             if (plan.skipped()) continue;
+            const bool is_proxy = (plan.origin == gp::SurfaceOrigin::ProxyFx);
+
+            // PR 3B: canvas-aligned ProxyFx surface over the layer's own (eager) color surface.
+            gp::SurfaceId fx_sid{ 0u };
+            if (is_proxy) {
+                const gp::SurfaceDesc* src_sd = ws.surfaces->get(c_sid);
+                if (!src_sd || lp.mipmap == nullptr || lp.chain_ctrl == 0u || layer_ctrl == 0u) {
+                    gp::LayerPlan r{};
+                    r.action = gp::PlanAction::Reject;
+                    r.feature = gp::FeatureId::LeafLayerFx;
+                    r.inelig = gp::kIneligUnmatSpecial;
+                    apply_plan(r, 6u, false, false, false, 0u, 0u);
+                    return false;
+                }
+                const gp::SurfaceDesc fxd = gp::make_proxy_fx_surface(*src_sd, c_sid, reinterpret_cast<uintptr_t>(layer), layer_ctrl,
+                                                                      lp.layer_ox, lp.layer_oy, fx_key, fx_prm,
+                                                                      ws.scene->canvas_w, ws.scene->canvas_h);
+                fx_sid = ws.surfaces->upsert(fxd);
+            }
 
             gp::LayerState ls{};
             ls.layer_id = reinterpret_cast<uint64_t>(layer);
@@ -3434,11 +3562,11 @@ private:
             ls.blend    = static_cast<uint8_t>(lp.blend_mode);
             ls.opacity  = eff_op;
             ls.flags    = cflag;
-            ls.color    = c_sid;
+            ls.color    = is_proxy ? fx_sid : c_sid;
             ls.mask[0]  = m0_sid;
             ls.mask[1]  = m1_sid;
-            ls.ox       = is_lazy ? lp.cache_ox : (kf_res.use_kf_ox ? kf_res.kf_ox : lp.layer_ox);
-            ls.oy       = is_lazy ? lp.cache_oy : (kf_res.use_kf_ox ? kf_res.kf_oy : lp.layer_oy);
+            ls.ox       = is_proxy ? 0 : (is_lazy ? lp.cache_ox : (kf_res.use_kf_ox ? kf_res.kf_ox : lp.layer_ox));
+            ls.oy       = is_proxy ? 0 : (is_lazy ? lp.cache_oy : (kf_res.use_kf_ox ? kf_res.kf_oy : lp.layer_oy));
             ls.mox      = lazy_mask ? lazy_mox : lp.mask_ox;
             ls.moy      = lazy_mask ? lazy_moy : lp.mask_oy;
             facts.stage            = gp::PlanStage::Final;
@@ -3446,6 +3574,24 @@ private:
             facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
             facts.lazy_feature     = lazy_feat;
             uint32_t cz_pack = 0u;
+            if (is_proxy) {
+                // CSP's CompositeLayerFx bakes the effect + Layer Color: no Colorize op, plan Final directly.
+                facts.colorize_tone = lp.cz.tone_on;
+                plan = gp::plan_layer(facts, policy_);
+                if (plan.rejected()) { apply_plan(plan, 7u, false, false, facts.has_world_xform, 0u, 0u); return false; }
+                ws.scene->rung_mask |= (1u << static_cast<uint32_t>(plan.rung));
+                gp::ProxyFxLayerRef pr{};
+                pr.layer_ptr  = reinterpret_cast<uintptr_t>(layer);
+                pr.layer_ctrl = layer_ctrl;
+                pr.chain_ptr  = reinterpret_cast<uintptr_t>(lp.mipmap);
+                pr.chain_ctrl = lp.chain_ctrl;
+                pr.fx         = fx_sid;
+                pr.src        = c_sid;
+                pr.fx_key     = fx_key;
+                ws.scene->proxy_fx.push_back(pr);
+                ws.scene->layers.push_back(ls);
+                continue;
+            }
             {
                 // PR 1D / 1E / 1F / Issue #109: resolve CSP's PWBlockRender layer-color / tone setup (Gate G3).
                 gp::ColorizeInputs ci = lp.cz;
@@ -3527,6 +3673,8 @@ private:
     const void*    paper_cb20_        = nullptr;
     const void*    layer_fx_cb50_     = nullptr;
     const void*    correction_cb20_   = nullptr; // PR 2A: Correction::Cb20 (0x1424B6580, PropID 0x21 kind 0x0D)
+    uintptr_t      fx_info_vtbl_      = 0u;      // PR 3B: PWLayerEffectInfo vtable (0x144D2A858) for the 0x12C type check
+    mutable gp::FxProxyReject last_fx_reject_ = gp::FxProxyReject::None;
     GetPropIntFn   fn_get_layer_prop_int_ = nullptr; // PR 2A: PWLayer::GetPropInt (0x1423BF300)
     PwStrDataFn    fn_pwstr_data_     = nullptr; // PR 2B: PWString::GetData (0x1421823D0)
     bool           proof_disp_check_  = false;   // PR 2B (Gate G5 C2)
@@ -3623,6 +3771,13 @@ public:
         tf.get_tile_idx      = g_sym_table.helper_fn<gp::TileReleaseFns::GetTileIdxFn>("PWOffscreen::GetTileIdx");
         tf.is_tile_allocated = g_sym_table.helper_fn<gp::TileReleaseFns::IsTileAllocFn>("PWOffscreen::IsTileAllocated");
         sandbox_.bind_tile_release(tf);
+        // PR 3B (Gate G5B): CompositeLayerFx + PWBlockRender for the ProxyFx transient-scratch renders, cb52 halo check.
+        gp::FxRenderFns xf{};
+        xf.clfx    = g_sym_table.helper_fn<gp::FxRenderFns::CompositeLayerFxFn>("LayerEffect::CompositeLayerFx");
+        xf.cb52    = g_sym_table.helper_fn<gp::FxRenderFns::Cb52Fn>("LayerEffect::Cb52");
+        xf.br_ctor = g_sym_table.helper_fn<gp::FxRenderFns::BrCtorFn>("PWBlockRender::Ctor");
+        xf.br_dtor = g_sym_table.helper_fn<gp::FxRenderFns::Void1Fn>("PWBlockRender::Dtor");
+        sandbox_.bind_fx(xf);
     }
 
     // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)
@@ -4539,6 +4694,16 @@ public:
                     return PaintVerdict::FallbackStock;
                 }
             }
+            if (!win.empty() && !scene_scratch_.proxy_fx.empty()) {
+                // PR 3B (I-UI-ORDER): PagePool-first ProxyFx; a still-missing effect tile makes this paint Stock
+                // (never a hole). A budget deferral never latches the document off E82; a permanent refusal does.
+                bool latch = true;
+                if (!materialize_proxy_fx_for_paint(snap, win, req_mode, latch)) {
+                    stats.gp_proxy_fx_reject_last.store(static_cast<uint32_t>(scene_reader_.last_fx_reject()), std::memory_order_relaxed);
+                    fallback_to_stock(doc_id, presenter, latch);
+                    return PaintVerdict::FallbackStock;
+                }
+            }
             // PR 2A (I-UI-ORDER): bake / recheck correction LUTs after the final scene rebuild, before render.
             if (!resolve_adjust_for(scene_scratch_)) {
                 stats.last_reject_mask.store(scene_scratch_.ineligible.feature_mask, std::memory_order_relaxed);
@@ -5114,6 +5279,7 @@ private:
     // PR 1C: UI-thread lazy materialization (I-UI-ORDER / I-UI-TOKEN / I-MAT-INVAL / I-SEH-LATCH)
     // ------------------------------------------------------------------------
     static bool needs_ui_materialize(const gp::FrameScene& sc) noexcept {
+        if (!sc.proxy_fx.empty()) return true; // PR 3B: PagePool-first ProxyFx check runs on the UI thread every paint
         for (const gp::LazyLayerRef& lz : sc.lazy) {
             if ((lz.flags & gp::kLazyAlwaysEnsure) != 0u) return true;
         }
@@ -5149,6 +5315,138 @@ private:
         tile_src_.clear_mat_state();
         mat_reqs_.clear();
         mat_reqs_.shrink_to_fit();
+        proxy_reqs_.clear();          // PR 3B: transient staging never outlives the session (I-TEARDOWN)
+        proxy_reqs_.shrink_to_fit();
+        proxy_staging_.release();
+        proxy_halo_ok_.clear();
+    }
+
+    // ------------------------------------------------------------------------
+    // PR 3B: ProxyFx leaf layer effects (PagePool-first; CompositeLayerFx -> transient scratch -> PagePool)
+    // ------------------------------------------------------------------------
+    // Runs after the lazy materialize (final scene_scratch_, no CSP code in between). Every visible ProxyFx tile whose
+    // TileIdentity(ProxyFx) is resident costs zero CSP calls; misses are rendered through CSP's own CompositeLayerFx
+    // onto the sandbox scratch, read back, ReleaseTile()d and uploaded straight into PagePool. A miss left over (budget /
+    // refusal) has no last pixels to show -> false (this paint is Stock; the rendered tiles stay resident for the next).
+    // `out_latch`: true = a permanent refusal (fault / missing renderer / cb52 halo mismatch / refused callee): latch the
+    // document to Stock like the lazy path; false = only a budget deferral (retry next paint, no latch).
+    bool materialize_proxy_fx_for_paint(const CspSceneReader::ViewSnapshot& snap, const gp::ViewWindow& win,
+                                        InteractiveMode req_mode, bool& out_latch) noexcept {
+        (void)req_mode;
+        out_latch = true;
+        stats.gp_proxy_fx_layers_last.store(static_cast<uint32_t>(scene_scratch_.proxy_fx.size()), std::memory_order_relaxed);
+        if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
+        const auto tok = gp::try_ui_token(ui_tid_);
+        if (!tok || scene_scratch_.census || !engine_.is_ready()) {
+            stats.gp_mat_refusals_total.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        LARGE_INTEGER qf{}, q0{};
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        const int64_t fq = (qf.QuadPart > 0) ? qf.QuadPart : 10000000LL;
+        auto now_us = [&]() noexcept -> uint64_t {
+            LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+            return static_cast<uint64_t>(((q.QuadPart - q0.QuadPart) * 1000000LL) / fq);
+        };
+        gp::ProxyFxStats st{};
+        try {
+            gp::collect_proxy_fx_reqs(scene_scratch_, surf_scratch_, win,
+                [&](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, gp::TileIdentity& id) noexcept {
+                    return tile_src_.peek_color_identity(sd, l, t, id);
+                },
+                [&](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, const gp::TileIdentity& id) noexcept {
+                    return engine_.proxy_color_resident(sd, l, t, id);
+                },
+                proxy_reqs_, st);
+        } catch (...) {
+            return false;
+        }
+        stats.gp_proxy_fx_hits_total.fetch_add(st.hits, std::memory_order_relaxed);
+        for (const gp::ProxyFxLayerRef& r : scene_scratch_.proxy_fx) {
+            if (proxy_halo_bad_.count(r.fx_key) != 0u) return false; // cb52 reported a wider halo than the key covers (latch)
+        }
+        if (proxy_reqs_.empty()) return true; // PagePool-first: every visible effect tile resident -> 0 CSP calls
+        void* renderer = has_composite_renderer(snap.layer_ren) ? snap.layer_ren : nullptr;
+        // Same one-shot policy as the lazy PanZoom path: warm the visible window in one pass where possible.
+        const uint32_t budget_ms = std::max<uint32_t>(std::max<uint32_t>(1u, mat_budget_ms_cfg_), 80u);
+        gp::run_proxy_fx_materialize(*tok, scene_scratch_, surf_scratch_, std::span<const gp::ProxyFxReq>(proxy_reqs_),
+            sandbox_, renderer, proxy_staging_, budget_ms * 1000u,
+            [&](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t, const gp::TileReadMeta& m, const uint32_t* px) noexcept {
+                return engine_.commit_proxy_color_tile(sd, l, t, m, px);
+            },
+            now_us, st);
+        stats.gp_proxy_fx_tiles_total.fetch_add(st.committed, std::memory_order_relaxed);
+        stats.gp_proxy_fx_rerenders_total.fetch_add(st.rerenders, std::memory_order_relaxed);
+        stats.gp_proxy_fx_us_last.store(st.elapsed_us, std::memory_order_relaxed);
+        stats.gp_proxy_scratch_tiles_live.store(sandbox_.fx_scratch_tiles_live(), std::memory_order_relaxed);
+        stats.gp_proxy_fx_deferred_total.fetch_add(st.deferred, std::memory_order_relaxed);
+        stats.gp_mat_calls_total.fetch_add(st.rendered, std::memory_order_relaxed);
+        log_proxy_fx_pass(st);
+        if (st.faulted) { on_sandbox_tripped(); return false; }
+        if (st.committed > 0u && !verify_proxy_halos(*tok)) return false;
+        if (st.committed > 0u) {
+            engine_.invalidate_frame_cache(); // new pages under unchanged frame keys must re-composite
+            invalidate_same_frame_reuse();
+        }
+        if (st.refused) return false;      // latch: the callee path is unavailable for this document
+        out_latch = false;                 // budget deferral only: the rendered tiles are resident, retry next paint
+        return st.deferred == 0u;
+    }
+
+    // Gate G5B halo cross-check: once per effect key per session (after its caches exist, i.e. after a render), CSP's own
+    // cb52 affected rect of one rendered tile must not exceed the conservative fx_halo_px() the identity / occupancy
+    // used; otherwise that key is forced Stock for the session (logged) — a neighbour edit could be missed.
+    bool verify_proxy_halos(const gp::UiThreadToken& ui) noexcept {
+        for (const gp::ProxyFxLayerRef& r : scene_scratch_.proxy_fx) {
+            if (proxy_halo_ok_.count(r.fx_key) != 0u || proxy_halo_bad_.count(r.fx_key) != 0u) continue;
+            const gp::SurfaceDesc* sd = surf_scratch_.get(r.fx);
+            const gp::ProxyFxReq* q = nullptr;
+            for (const gp::ProxyFxReq& x : proxy_reqs_) { if (x.sid == r.fx) { q = &x; break; } }
+            if (!sd || !q) continue;
+            int32_t in4[4]{}, out4[4]{};
+            if (!gp::proxy_fx_tile_rect(scene_scratch_.canvas_w, scene_scratch_.canvas_h, q->lod, q->tile, in4)) continue;
+            const gp::CspSandbox::Status s = sandbox_.fx_affected_rect(ui, r.layer_ptr, r.layer_ctrl, in4, q->lod.k, out4);
+            if (s == gp::CspSandbox::Status::Faulted) { on_sandbox_tripped(); return false; }
+            if (s != gp::CspSandbox::Status::Ok) continue; // cb52 unbound: the formula stays the (conservative) source
+            const int32_t infl = std::max(std::max(in4[0] - out4[0], in4[1] - out4[1]), std::max(out4[2] - in4[2], out4[3] - in4[3]));
+            try {
+                if (infl > sd->fx_halo[q->lod.k]) {
+                    proxy_halo_bad_.insert(r.fx_key);
+                    if (sandbox_log_) {
+                        char buf[200]{};
+                        std::snprintf(buf, sizeof(buf), "[E82-PROXYFX] cb52 halo %d px > formula %d px at lod %u -> layer %p Stock",
+                                      infl, static_cast<int>(sd->fx_halo[q->lod.k]), static_cast<unsigned>(q->lod.k),
+                                      reinterpret_cast<void*>(r.layer_ptr));
+                        sandbox_log_(buf);
+                    }
+                    return false;
+                }
+                proxy_halo_ok_.insert(r.fx_key);
+            } catch (...) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Stats log line (the module-local telemetry is not part of the Gen-0 TurboStats ABI): rate-limited E82 log.
+    void log_proxy_fx_pass(const gp::ProxyFxStats& st) noexcept {
+        if (!sandbox_log_ || (st.rendered == 0u && st.deferred == 0u)) return;
+        const uint64_t now = GetTickCount64();
+        if (proxy_log_count_ >= 64u || (now - proxy_log_ms_) < 2000u) return;
+        proxy_log_ms_ = now;
+        ++proxy_log_count_;
+        char buf[320]{};
+        std::snprintf(buf, sizeof(buf),
+            "[E82-PROXYFX] layers=%u cand=%u hits=%u empty=%u reqs=%u rendered=%u committed=%u deferred=%u rerenders=%u "
+            "us=%u scratch_live=%u tiles_total=%llu rerenders_total=%llu refused=%u",
+            static_cast<unsigned>(scene_scratch_.proxy_fx.size()), st.candidates, st.hits, st.empty, st.reqs, st.rendered,
+            st.committed, st.deferred, st.rerenders, st.elapsed_us, sandbox_.fx_scratch_tiles_live(),
+            static_cast<unsigned long long>(stats.gp_proxy_fx_tiles_total.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(stats.gp_proxy_fx_rerenders_total.load(std::memory_order_relaxed)),
+            st.refused ? 1u : 0u);
+        sandbox_log_(buf);
     }
 
     // PR 2A: UI-thread LUT resolve of every AdjustLut layer of `sc` (probe -> recheck / bake -> LutBank slot).
@@ -5486,6 +5784,10 @@ private:
     void note_lowering_telemetry(const gp::FrameScene& sc) noexcept {
         stats.gp_rung_mask.store(sc.rung_mask, std::memory_order_relaxed);
         if (sc.mask_dups != 0u) stats.gp_mask_dup_total.fetch_add(sc.mask_dups, std::memory_order_relaxed);
+        stats.gp_proxy_fx_layers_last.store(static_cast<uint32_t>(sc.proxy_fx.size()), std::memory_order_relaxed);
+        if (const gp::FxProxyReject r = scene_reader_.last_fx_reject(); r != gp::FxProxyReject::None) {
+            stats.gp_proxy_fx_reject_last.store(static_cast<uint32_t>(r), std::memory_order_relaxed); // PR 3B
+        }
     }
 
     void invalidate_same_frame_reuse() noexcept {
@@ -5640,6 +5942,12 @@ private:
     uint64_t              last_logged_rej_key_ = 0ULL;
     uint32_t              rej_log_count_       = 0u;
     std::vector<gp::MaterializeReq> mat_reqs_;
+    std::vector<gp::ProxyFxReq>     proxy_reqs_;     // PR 3B (UI thread only)
+    gp::ProxyFxStaging              proxy_staging_;  // PR 3B bounded transient staging (<= 64 tiles)
+    uint64_t                        proxy_log_ms_    = 0ULL;
+    uint32_t                        proxy_log_count_ = 0u;
+    std::unordered_set<uint64_t>    proxy_halo_ok_;  // PR 3B: fx keys whose cb52 halo <= formula (per session)
+    std::unordered_set<uint64_t>    proxy_halo_bad_;
     std::atomic<uint64_t> csp_mem_limit_bytes_{0ULL};
     std::atomic<uint64_t> csp_priv_usage_bytes_{0ULL};
 
