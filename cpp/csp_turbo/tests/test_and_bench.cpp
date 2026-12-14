@@ -21343,7 +21343,7 @@ static int run_e82_pr1c_tests() {
             chk(p1c.effective(fid) == (lz ? gp::Rung::Lazy : p1b.effective(fid)), "T1 pr1c_default rung table (bits 7..11 Lazy)");
             chk(!lz || (gp::feature_ini_bit(fid) == i && i >= 7u && i <= 11u), "T1 lazy features own kill bits 7..11");
         }
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2a_default().policy_hash(), "T1 current_default == pr2a_default (PR 2A supersedes 1D / 1C)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2b_default().policy_hash(), "T1 current_default == pr2b_default (PR 2B supersedes 2A / 1D / 1C)");
         chk(p1c.policy_hash() != p1b.policy_hash(), "T1 pr1c policy hash differs from pr1b");
 
         auto header = [](auto&& setup) { gp::LayerFacts f{}; f.stage = gp::PlanStage::Header; setup(f); return f; };
@@ -23231,7 +23231,7 @@ static int run_e82_pr1d_tests() {
     {
         constexpr gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2a_default().policy_hash(), "T1-PR1D current_default == pr2a_default (builds on pr1d)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2b_default().policy_hash(), "T1-PR1D current_default == pr2b_default (builds on pr1d)");
         chk(p1d.effective(gp::FeatureId::ExprGrayMono) == gp::Rung::Native && p1d.effective(gp::FeatureId::LayerColorTint) == gp::Rung::Native,
             "T1-PR1D lifts bits 12 & 13 to Native");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -24490,6 +24490,7 @@ static MockCtrl  g_layer_ctrl{ &g_vt_dummy, 1, 1 };
 static uint64_t  g_layer_obj[16] = { 0x1111ULL };
 static int       g_spec_obj = 0x2BC;
 static CorrParams g_corr{};
+static uint32_t (*g_corr_fn)(uint32_t px) = nullptr; // PR 2B: overrides g_corr when set (3D-coupled kernels)
 static int g_off_live = 0, g_spec_refs = 0, g_acc_live = 0, g_renders = 0;
 
 struct MockOff {
@@ -24547,7 +24548,8 @@ static void __fastcall m_render(gp::CspSpRaw* spec, void* target, const int32_t*
                 if (a == 0u) continue; // CSP span kernels skip src_a == 0 (target keeps its old RGB)
                 const uint32_t px = src->rgb[i * 4u] | (static_cast<uint32_t>(src->rgb[i * 4u + 1u]) << 8) |
                                     (static_cast<uint32_t>(src->rgb[i * 4u + 2u]) << 16) | (a << 24);
-                const uint32_t c = ref_correct(g_corr, px, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+                const uint32_t c = g_corr_fn ? (g_corr_fn(px) & 0x00FFFFFFu) // PR 2B color-coupled kernels
+                                             : ref_correct(g_corr, px, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
                 dst->rgb[i * 4u] = static_cast<uint8_t>(c); dst->rgb[i * 4u + 1u] = static_cast<uint8_t>(c >> 8);
                 dst->rgb[i * 4u + 2u] = static_cast<uint8_t>(c >> 16);
             }
@@ -24637,7 +24639,7 @@ static int run_e82_pr2a_tests() {
     {
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
         constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == p2a.policy_hash(), "policy current_default == pr2a_default");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2b_default().policy_hash() && p2a.policy_hash() != gp::FeaturePolicy::pr2b_default().policy_hash(), "policy current_default == pr2b_default (supersedes pr2a)");
         chk(p2a.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Lut && p1d.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock,
             "policy pr2a lifts TonalCorrection (bit 14) to Rung::Lut");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -25717,6 +25719,686 @@ static int run_e82_1bit_mono_and_blend_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 PR 2B: tetrahedral 3D LUTs (3D-coupled tonal corrections) + Color Profile Proofing in vp_ps_.
+// Reuses the PR 2A mock CSP correction environment (REAL CspSandbox::probe_cb20) with color-coupled kernels,
+// and a mock PWColorTranslation (REAL CspSandbox::proof_convert) for the proof LUT.
+// ============================================================================
+namespace e82_pr2b {
+
+static uint8_t c8(double v) { return static_cast<uint8_t>(v <= 0.0 ? 0 : (v >= 255.0 ? 255 : static_cast<int>(v + 0.5))); }
+static uint32_t pk(uint32_t r, uint32_t g, uint32_t b) { return (b & 0xFFu) | ((g & 0xFFu) << 8) | ((r & 0xFFu) << 16); }
+
+// Hue/Saturation/Luminosity (HSL, hue +30 deg, sat x g_sat_scale, lum + g_lum_shift).
+static double g_lum_shift = 0.0;
+static double g_sat_scale = 1.1;
+static uint32_t hue_sat(uint32_t px) {
+    const double r = ((px >> 16) & 0xFFu) / 255.0, g = ((px >> 8) & 0xFFu) / 255.0, b = (px & 0xFFu) / 255.0;
+    const double mx = std::max({ r, g, b }), mn = std::min({ r, g, b });
+    double h = 0.0, s = 0.0, l = (mx + mn) * 0.5;
+    const double d = mx - mn;
+    if (d > 1e-12) {
+        s = (l > 0.5) ? d / (2.0 - mx - mn) : d / (mx + mn);
+        if (mx == r)      h = (g - b) / d + (g < b ? 6.0 : 0.0);
+        else if (mx == g) h = (b - r) / d + 2.0;
+        else              h = (r - g) / d + 4.0;
+        h /= 6.0;
+    }
+    h = std::fmod(h + 30.0 / 360.0, 1.0);
+    s = std::min(1.0, s * g_sat_scale);
+    l = std::min(1.0, std::max(0.0, l + g_lum_shift));
+    auto hue2 = [](double p, double q, double t) {
+        if (t < 0.0) t += 1.0;
+        if (t > 1.0) t -= 1.0;
+        if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+        if (t < 0.5) return q;
+        if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        return p;
+    };
+    double ro = l, go = l, bo = l;
+    if (s > 1e-12) {
+        const double q = (l < 0.5) ? l * (1.0 + s) : l + s - l * s, p = 2.0 * l - q;
+        ro = hue2(p, q, h + 1.0 / 3.0); go = hue2(p, q, h); bo = hue2(p, q, h - 1.0 / 3.0);
+    }
+    return pk(c8(ro * 255.0), c8(go * 255.0), c8(bo * 255.0));
+}
+// Color Balance (shadows / midtones / highlights weighted by luminance).
+static uint32_t color_balance(uint32_t px) {
+    const double r = (px >> 16) & 0xFFu, g = (px >> 8) & 0xFFu, b = px & 0xFFu;
+    const double l = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+    const double mid = 4.0 * l * (1.0 - l), sh = (1.0 - l) * (1.0 - l), hi = l * l;
+    return pk(c8(r + 28.0 * mid - 12.0 * sh + 6.0 * hi), c8(g - 9.0 * mid + 10.0 * sh), c8(b + 17.0 * mid + 14.0 * sh - 8.0 * hi));
+}
+// Channel Mixer (linear 3x3 + offset, clamped).
+static uint32_t channel_mixer(uint32_t px) {
+    const double r = (px >> 16) & 0xFFu, g = (px >> 8) & 0xFFu, b = px & 0xFFu;
+    return pk(c8(0.8 * r + 0.3 * g - 0.1 * b), c8(0.1 * r + 0.85 * g + 0.05 * b), c8(-0.05 * r + 0.2 * g + 0.9 * b + 4.0));
+}
+// Stepped color-coupled kernel (channel swap + 6-level posterize): no interpolated LUT can certify it.
+static uint32_t stepped_coupled(uint32_t px) {
+    auto q = [](uint32_t c) { return ((c * 5u + 127u) / 255u) * 51u; };
+    return pk(q((px >> 8) & 0xFFu), q(px & 0xFFu), q((px >> 16) & 0xFFu));
+}
+
+static double g_hue_deg = 30.0; // edit knob for I-LUT-EXACT-INVAL
+static uint32_t hue_sat_knob(uint32_t px) {
+    if (g_hue_deg == 30.0) return hue_sat(px);
+    // shift every output by one level on R where the hue edit lands (any edit changes the nodes)
+    const uint32_t o = hue_sat(px);
+    const uint32_t r = std::min<uint32_t>(255u, ((o >> 16) & 0xFFu) + 1u);
+    return (o & 0x00FFFFu) | (r << 16);
+}
+
+// ---- mock PWColorTranslation (IsReady 0x141BAEE00 / Convert 0x141BAEE30) ----
+enum class ConvMode : int { Soft, Cmyk, NotReady, Fault };
+static ConvMode g_conv_mode = ConvMode::Soft;
+static int      g_conv_soft_bias = 3;
+static int      g_conv_calls = 0;
+struct MockConvObj { void* vt; uint8_t body[0x140]; };
+static int         g_conv_vt = 1;
+static MockConvObj g_conv_obj{ &g_conv_vt, {} };
+static e82_pr2a::MockCtrl g_conv_ctrl{ &e82_pr2a::g_vt_dummy, 1, 1 };
+
+static uint32_t soft_proof(uint32_t px) {
+    // smooth gamut compression + gamma, quantized like PWICCColorManagementModule (round(f*65535) >> 8)
+    const double r = ((px >> 16) & 0xFFu) / 255.0, g = ((px >> 8) & 0xFFu) / 255.0, b = (px & 0xFFu) / 255.0;
+    const double l = 0.3 * r + 0.59 * g + 0.11 * b;
+    auto f = [&](double c) {
+        double v = std::pow(0.86 * c + 0.14 * l, 1.1) * 0.95 + g_conv_soft_bias / 255.0;
+        v = std::min(1.0, std::max(0.0, v));
+        return static_cast<uint32_t>(static_cast<int>(v * 65535.0 + 0.5)) >> 8;
+    };
+    return pk(f(r), f(g), f(b));
+}
+static uint32_t cmyk_proof(uint32_t px) {
+    // 8-bit CMYK intermediate + stepped ink curves (40-level steps)
+    auto ink = [](uint32_t c) { const uint32_t i = 255u - c; return 255u - std::min<uint32_t>(255u, (i / 40u) * 40u + ((i % 40u) > 30u ? 9u : 0u)); };
+    return pk(ink((px >> 16) & 0xFFu), ink((px >> 8) & 0xFFu), ink(px & 0xFFu));
+}
+static int32_t __fastcall m_is_ready(void* conv) {
+    if (conv != &g_conv_obj) return 0;
+    return g_conv_mode == ConvMode::NotReady ? 0 : 1;
+}
+static int32_t __fastcall m_convert(void* conv, uint8_t* r, uint8_t* g, uint8_t* b) {
+    if (g_conv_mode == ConvMode::Fault) { volatile int* bad = nullptr; *bad = 2; }
+    ++g_conv_calls;
+    (void)conv;
+    const uint32_t in = pk(*r, *g, *b);
+    const uint32_t o = (g_conv_mode == ConvMode::Cmyk) ? cmyk_proof(in) : soft_proof(in);
+    *r = static_cast<uint8_t>(o >> 16); *g = static_cast<uint8_t>(o >> 8); *b = static_cast<uint8_t>(o);
+    return 1;
+}
+static void __fastcall m_conv_sp_dtor(void* sp_) {
+    auto* sp = static_cast<gp::CspSpRaw*>(sp_);
+    if (sp->ctrl) --static_cast<e82_pr2a::MockCtrl*>(sp->ctrl)->uc;
+    sp->ptr = nullptr; sp->ctrl = nullptr;
+}
+
+// Pure converter (no sandbox) for ProofBaker unit tests.
+static bool pure_conv(void*, const uint32_t* in, uint32_t* out, uint32_t n) noexcept {
+    for (uint32_t i = 0u; i < n; ++i) out[i] = 0xFF000000u | ((g_conv_mode == ConvMode::Cmyk) ? cmyk_proof(in[i]) : soft_proof(in[i]));
+    return true;
+}
+struct SbConvCtx { gp::CspSandbox* sb; const gp::UiThreadToken* ui; };
+static bool sandbox_conv(void* c, const uint32_t* in, uint32_t* out, uint32_t n) noexcept {
+    auto* x = static_cast<SbConvCtx*>(c);
+    return x->sb->proof_convert(*x->ui, reinterpret_cast<uintptr_t>(&g_conv_obj), reinterpret_cast<uintptr_t>(&g_conv_ctrl),
+                                in, out, n) == gp::CspSandbox::Status::Ok;
+}
+
+static uint32_t max_lsb(uint32_t a, uint32_t b) {
+    uint32_t w = 0u;
+    for (uint32_t s = 0u; s < 24u; s += 8u) {
+        const int32_t d = static_cast<int32_t>((a >> s) & 0xFFu) - static_cast<int32_t>((b >> s) & 0xFFu);
+        w = std::max<uint32_t>(w, static_cast<uint32_t>(d < 0 ? -d : d));
+    }
+    return w;
+}
+
+} // namespace e82_pr2b
+
+static int run_e82_pr2b_tests() {
+    using namespace e82_pr2b;
+    std::printf("=== ENGINE 82 PR 2B: TETRAHEDRAL 3D LUTS + COLOR PROFILE PROOFING (vp_ps_) ===\n");
+    int fails = 0;
+    char msg[256];
+    auto chk = [&](bool cond, const char* m) {
+        if (!cond) { std::printf("  [FAIL] E82-2B: %s\n", m); ++fails; }
+    };
+
+    // ---------------- Policy: pr2b_default, kill bits 14 / 15, plan_view / plan_proof ----------------
+    {
+        constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
+        constexpr gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p2b.policy_hash(), "policy current_default == pr2b_default");
+        chk(p2b.effective(gp::FeatureId::ColorProofView) == gp::Rung::Lut && p2a.effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock &&
+            p2b.lut3d_enabled() && !p2a.lut3d_enabled(), "pr2b lifts ColorProofView (bit 15) to Rung::Lut and enables 3D LUTs");
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto f = static_cast<gp::FeatureId>(i);
+            if (f == gp::FeatureId::ColorProofView) continue;
+            chk(p2b.effective(f) == p2a.effective(f), "pr2b leaves every other rung unchanged");
+        }
+        chk(p2b.policy_hash() != p2a.policy_hash(), "pr2b policy hash differs from pr2a (3D capability is keyed)");
+        const uint32_t k15 = ~(1u << 15), k14 = ~(1u << 14);
+        chk(gp::feature_ini_bit(gp::FeatureId::ColorProofView) == 15u, "kill bit 15 = ColorProofView");
+        chk(gp::FeaturePolicy::pr2b_default(k15).effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock &&
+            gp::FeaturePolicy::pr2b_default(k15).policy_hash() != p2b.policy_hash(), "kill bit 15 -> ColorProofView Stock + new policy hash");
+        chk(!gp::FeaturePolicy::pr2b_default(k14).lut3d_enabled(), "kill bit 14 -> no 3D LUTs either");
+        chk(gp::FeaturePolicy::pr2b_default(0xFFFFFFFFu, true).effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock &&
+            !gp::FeaturePolicy::pr2b_default(0xFFFFFFFFu, true).lut3d_enabled(), "I-SEH-LATCH: tripped sandbox forces proof + 3D to Stock");
+        const gp::LayerPlan pv = gp::plan_view(1.0, false, true, p2b);
+        chk(pv.accepted() && pv.feature == gp::FeatureId::ColorProofView && pv.rung == gp::Rung::Lut, "plan_view: active proof -> ColorProofView at Rung::Lut");
+        chk(gp::plan_view(1.0, false, true, gp::FeaturePolicy::pr2b_default(k15)).inelig == gp::kIneligColorProof &&
+            gp::plan_view(1.0, false, true, p2a).inelig == gp::kIneligColorProof, "plan_view: kill bit 15 / pr2a -> kIneligColorProof");
+        chk(gp::plan_view(1.0, true, true, p2b).rejected() && gp::plan_view(1.0, true, false, p2b).accepted(),
+            "plan_view: blank-white + proof stays Stock; blank-white alone still lowers");
+        chk(gp::plan_proof(gp::ProofVerdict::Off, p2b).accepted() && gp::plan_proof(gp::ProofVerdict::Ready, p2b).accepted() &&
+            gp::plan_proof(gp::ProofVerdict::Ready, p2b).rung == gp::Rung::Lut, "plan_proof: Off / Ready accepted");
+        const gp::ProofVerdict bad[] = { gp::ProofVerdict::Baking, gp::ProofVerdict::Uncertified, gp::ProofVerdict::ProbeFailed,
+                                         gp::ProofVerdict::NotSettled, gp::ProofVerdict::Unsupported };
+        bool all = true;
+        for (auto v : bad) all = all && gp::plan_proof(v, p2b).inelig == gp::kIneligColorProof;
+        chk(all && gp::plan_proof(gp::ProofVerdict::Ready, gp::FeaturePolicy::pr2b_default(k15)).rejected(),
+            "plan_proof: baking / uncertified / probe / unsettled / unsupported / kill bit 15 -> kIneligColorProof (Stock)");
+        // Gate G5 C1: proof predicate = +0x138 && [+0x68] && (+0x132C & 1) && [+0x38] (NOT +0x132C alone).
+        chk(gp::proof_predicate(1, 0x1000u, 1u, 0x2000u) && !gp::proof_predicate(0, 0x1000u, 0xFFFFFFFFu, 0x2000u) &&
+            !gp::proof_predicate(1, 0u, 1u, 0x2000u) && !gp::proof_predicate(1, 0x1000u, 0xEu, 0x2000u) &&
+            !gp::proof_predicate(1, 0x1000u, 1u, 0u), "Gate G5 C1 proof predicate (+0x132C != 0 alone is NOT proof)");
+    }
+
+    // ---------------- T-A7 (I-LUT-CLAMP): no node beyond N^3 - 1, channel 255 included ----------------
+    {
+        bool ok = true;
+        for (uint32_t n : { 18u, 52u }) {
+            for (uint32_t x = 0u; x < 256u; ++x) {
+                uint32_t i = 0u, f = 0u;
+                gp_lut3d_axis(x, n, i, f);
+                if (i > n - 2u || f > 255u || (x == 255u && (i != n - 2u || f != 255u))) ok = false;
+                if (((n - 1u) * x) % 255u == 0u && f != 0u && x != 255u) ok = false; // integer nodes: f == 0
+            }
+            uint32_t worst = 0u;
+            for (uint32_t px = 0u; px < (1u << 24); px += (n == 18u ? 1u : 7u)) {
+                uint32_t i0 = 0u, s1 = 0u, s2 = 0u, f1 = 0u, f2 = 0u, f3 = 0u;
+                gp_lut3d_cell(px, n, i0, s1, s2, f1, f2, f3);
+                uint32_t wsum = 0u;
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    worst = std::max(worst, gp_lut3d_vidx(k, n, i0, s1, s2));
+                    wsum += gp_lut3d_vweight(k, f1, f2, f3);
+                }
+                if (wsum != 255u || f1 < f2 || f2 < f3) ok = false;
+            }
+            if (worst != n * n * n - 1u) ok = false; // white reaches exactly the last node, never past it
+        }
+        chk(ok, "T-A7 I-LUT-CLAMP: i <= N-2, f in 0..255, x=255 -> (N-2, 255); max node index == N^3-1 over all inputs; weights sum 255");
+        // identity LUT reproduces every input exactly (integer nodes + exact rounding)
+        for (uint32_t n : { 18u, 52u }) {
+            std::vector<uint32_t> nodes(n * n * n);
+            for (uint32_t i = 0u; i < nodes.size(); ++i) nodes[i] = gp::Lut3DBaker::node_px(i, n) & 0x00FFFFFFu;
+            uint64_t bad = 0u;
+            for (uint32_t px = 0u; px < (1u << 24); ++px) if ((gp::lut3d_eval(nodes.data(), n, px) & 0xFFFFFFu) != px) ++bad;
+            std::snprintf(msg, sizeof(msg), "T-A7 identity %u^3 tetrahedral LUT == input over all 256^3 colors (0 diff)", n);
+            chk(bad == 0u, msg);
+        }
+    }
+
+    // ---------------- Mock CSP correction kernel + real CspSandbox::probe_cb20 ----------------
+    using namespace e82_pr2a;
+    gp::CspSandbox::debug_reset_trip_for_tests();
+    gp::CspSandbox sb;
+    sb.bind(nullptr, nullptr, gp::MatCtxHooks{}, nullptr);
+    sb.bind_probe(mock_fns());
+    const auto tok = gp::try_ui_token(static_cast<uint32_t>(GetCurrentThreadId()));
+    chk(tok.has_value() && sb.can_probe(), "probe bindings + UI token");
+    if (!tok) return fails;
+    ProbeCtx pctx{ &sb, &*tok };
+    g_off_live = g_spec_refs = g_acc_live = g_renders = 0;
+
+    struct Case3D { const char* name; uint32_t (*fn)(uint32_t); };
+    const Case3D cases[] = { { "Hue/Saturation/Luminosity", &hue_sat }, { "Color Balance", &color_balance }, { "Channel Mixer", &channel_mixer } };
+    std::vector<gp::Lut3DBaker::Result> baked;
+    std::vector<uint32_t (*)(uint32_t)> baked_fn; // reference kernel of each certified entry
+    for (const Case3D& c : cases) {
+        g_corr_fn = c.fn;
+        const gp::LutBaker::Result r1 = gp::LutBaker::bake(&probe_thunk, &pctx);
+        gp::Lut3DBaker::Result r = gp::Lut3DBaker::bake(&probe_thunk, &pctx);
+        uint32_t worst = 0u, over2 = 0u, wpx = 0u;
+        for (uint32_t px = 0u; px < (1u << 24) && r.cert.certified; ++px) {
+            const uint32_t e = max_lsb(gp::lut3d_eval(r.table.nodes.data(), r.table.n, px), c.fn(px));
+            if (e > 2u) ++over2;
+            if (e > worst) { worst = e; wpx = px; }
+        }
+        std::printf("  [INFO] %s: 1D class %u, 3D grid %u^3, cert max_err %u LSB over %u probes, all-256^3 max_err %u LSB (%u colors > 2 LSB, worst rgb %u,%u,%u)\n",
+                    c.name, static_cast<unsigned>(r1.cls), r.table.n, static_cast<unsigned>(r.cert.max_err_lsb), r.cert.probes, worst, over2,
+                    (wpx >> 16) & 0xFFu, (wpx >> 8) & 0xFFu, wpx & 0xFFu);
+        std::snprintf(msg, sizeof(msg), "T9 3D %s: 1D model rejects (Coupled3D), tetrahedral LUT certified <= 2 LSB on integer grid", c.name);
+        chk(r1.cls == gp::LutClass::Coupled3D && r.cls == gp::LutClass::Coupled3D && r.cert.certified && r.cert.max_err_lsb <= 2u &&
+            (r.table.n == 18u || r.table.n == 52u) && r.cert.content_hash != 0ULL && r.recheck_ref.size() == gp::Lut3DBaker::kRecheckPx, msg);
+        // Certification is sampled (Gate G5 set + dense corners, <= 2 LSB). Exhaustively, interpolation across
+        // HSL hue-sector creases can reach 3 LSB on a handful of colors: bound the gap, never > 3, <= 0.001%.
+        std::snprintf(msg, sizeof(msg), "T9 3D %s: certified LUT within 3 LSB of the direct reference over all 256^3 colors (<= 168 colors above 2 LSB)", c.name);
+        chk(worst <= 3u && over2 <= 168u, msg);
+        if (r.table.n == 18u) chk(r.cert.max_err_lsb <= 1u, "18^3 accepted only within 1 LSB");
+        if (r.cert.certified) { baked.push_back(std::move(r)); baked_fn.push_back(c.fn); }
+    }
+    {
+        // HSL with a luminosity shift: (0,0,0) -> gray, (0,0,1) -> saturated blue (s jumps 0 -> 1): a
+        // discontinuity no interpolated LUT can follow; certification must reject it (Stock).
+        g_corr_fn = &hue_sat; g_lum_shift = 0.04;
+        const gp::Lut3DBaker::Result rl = gp::Lut3DBaker::bake(&probe_thunk, &pctx);
+        g_lum_shift = 0.0;
+        chk(rl.cls == gp::LutClass::Coupled3D && !rl.cert.certified && rl.cert.max_err_lsb > 2u,
+            "HSL + luminosity shift (discontinuous at black): > 2 LSB on 52^3 -> uncertified (Stock), never shipped approximated");
+        // Saturation x1.25 is steep in the dark corner (3 LSB on 152 of 256^3 colors vs 52^3): the dense
+        // [0, 23]^3 certification block must catch it (a sparse set certified it at 2 LSB).
+        g_sat_scale = 1.25;
+        const gp::Lut3DBaker::Result rs25 = gp::Lut3DBaker::bake(&probe_thunk, &pctx);
+        g_sat_scale = 1.1;
+        uint32_t w25 = 0u;
+        for (uint32_t px = 0u; px < (1u << 24) && rs25.cert.certified; ++px)
+            w25 = std::max(w25, max_lsb(gp::lut3d_eval(rs25.table.nodes.data(), rs25.table.n, px), hue_sat(px)));
+        chk((!rs25.cert.certified && rs25.cert.max_err_lsb > 2u) || w25 <= 3u,
+            "certification soundness: HSL sat x1.25 is either rejected (> 2 LSB) or <= 3 LSB over all 256^3 colors");
+        g_corr_fn = &stepped_coupled;
+        const gp::Lut3DBaker::Result r = gp::Lut3DBaker::bake(&probe_thunk, &pctx);
+        chk(r.cls == gp::LutClass::Coupled3D && !r.cert.certified && r.cert.max_err_lsb > 2u && r.recheck_ref.size() == gp::Lut3DBaker::kRecheckPx,
+            "stepped color-coupled kernel: tried 18^3 then 52^3, > 2 LSB -> uncertified (Stock)");
+        g_corr_fn = &hue_sat_knob; g_hue_deg = 30.0;
+        const gp::Lut3DBaker::Result h0 = gp::Lut3DBaker::bake(&probe_thunk, &pctx);
+        const bool same = gp::Lut3DBaker::recheck(&probe_thunk, &pctx, h0.recheck_ref);
+        g_hue_deg = 31.0;
+        const bool after = gp::Lut3DBaker::recheck(&probe_thunk, &pctx, h0.recheck_ref);
+        const gp::Lut3DBaker::Result h1 = gp::Lut3DBaker::bake(&probe_thunk, &pctx);
+        g_hue_deg = 30.0;
+        chk(same && !after && h1.cert.certified && h1.cert.content_hash != h0.cert.content_hash,
+            "T-A6 (3D) I-LUT-EXACT-INVAL: one-level Hue/Saturation edit caught by the exact 8192-px recheck -> re-bake, new content hash");
+    }
+    chk(g_spec_refs == 0 && g_acc_live == 0, "3D probes consume every PropID 0x2BC spec ref and destroy every TileAcc");
+
+    // ---------------- resolve_adjust_luts with a Lut3DBank ----------------
+    {
+        gp::LutBank bank;
+        gp::Lut3DBank bank3;
+        bank3.reset(4u);
+        std::unordered_map<uint64_t, gp::AdjustCacheEntry> cache;
+        auto probe = [&](uintptr_t layer, uintptr_t ctrl, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept -> bool {
+            return sb.probe_cb20(*tok, layer, ctrl, in, out, n, fill) == gp::CspSandbox::Status::Ok;
+        };
+        auto mk_scene = [&]() {
+            gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x2B00ULL;
+            gp::LayerState ras{}; ras.kind = gp::NodeKind::Raster; ras.layer_id = 1ULL;
+            gp::LayerState adj{}; adj.kind = gp::NodeKind::AdjustLut; adj.layer_id = reinterpret_cast<uint64_t>(g_layer_obj);
+            adj.layer_ctrl = reinterpret_cast<uintptr_t>(&g_layer_ctrl);
+            sc.layers = { ras, adj };
+            sc.adjust_count = 1u;
+            return sc;
+        };
+        const gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
+        g_corr_fn = &hue_sat_knob; g_hue_deg = 30.0;
+        gp::AdjustResolveStats rs{};
+        gp::FrameScene s1 = mk_scene();
+        bank.begin_frame(1u); bank3.begin_frame(1u);
+        const bool ok1 = gp::resolve_adjust_luts(s1, bank, &bank3, p2b, cache, probe, rs);
+        chk(ok1 && s1.layers[1].adjust.active() && s1.layers[1].adjust.is_3d() && rs.lut3d_bakes == 1u && rs.lut3d_lowered == 1u &&
+            bank3.live_slots() == 1u && s1.adjust_hash != 0ULL && (s1.rung_mask & (1u << static_cast<uint32_t>(gp::Rung::Lut))) != 0u,
+            "resolve: Hue/Saturation layer -> certified 3D LUT in a Lut3DBank slot, Rung::Lut, adjust_hash set");
+        gp::FrameScene s2 = mk_scene();
+        bank.begin_frame(2u); bank3.begin_frame(2u);
+        const bool ok2 = gp::resolve_adjust_luts(s2, bank, &bank3, p2b, cache, probe, rs);
+        chk(ok2 && rs.bakes == 0u && rs.lut3d_bakes == 0u && rs.rechecks == 1u && s2.layers[1].adjust.slot == s1.layers[1].adjust.slot &&
+            s2.adjust_hash == s1.adjust_hash, "resolve: next frame = 1 exact 3D recheck, 0 bakes, same slot / hash");
+        uint32_t nre = 0u;
+        chk(gp::recheck_adjust_luts(s2, cache, probe, nre) && nre == 1u, "recheck_adjust_luts (3D): unchanged -> true");
+        g_hue_deg = 31.0;
+        chk(!gp::recheck_adjust_luts(s2, cache, probe, nre), "recheck_adjust_luts (3D): edited Hue/Saturation -> false (reuse / pre-plan miss)");
+        gp::FrameScene s3 = mk_scene();
+        bank.begin_frame(3u); bank3.begin_frame(3u);
+        const bool ok3 = gp::resolve_adjust_luts(s3, bank, &bank3, p2b, cache, probe, rs);
+        chk(ok3 && rs.rebakes == 1u && rs.lut3d_bakes == 1u && s3.adjust_hash != s2.adjust_hash && s3.layers[1].adjust.slot != s2.layers[1].adjust.slot,
+            "resolve: edited 3D correction -> rebake into a fresh slot, new adjust_hash (I-LUT-IMMUTABLE / I-KEY-COMPLETE)");
+        g_hue_deg = 30.0;
+        // stepped (uncertified) kernel: Stock, verdict Uncertified3D, and NOT re-baked while unchanged
+        g_corr_fn = &stepped_coupled;
+        cache.clear();
+        gp::FrameScene u1 = mk_scene();
+        const bool uok = gp::resolve_adjust_luts(u1, bank, &bank3, p2b, cache, probe, rs);
+        const uint32_t ub = rs.lut3d_bakes;
+        gp::FrameScene u2 = mk_scene();
+        const bool uok2 = gp::resolve_adjust_luts(u2, bank, &bank3, p2b, cache, probe, rs);
+        chk(!uok && !uok2 && ub == 1u && rs.lut3d_bakes == 0u && rs.bakes == 0u && rs.first_reject == gp::AdjustVerdict::Uncertified3D &&
+            (u2.ineligible.feature_mask & gp::kIneligCorrectionLayer) != 0u,
+            "resolve: uncertified 3D -> Stock (Uncertified3D) and cached: unchanged kernel is rechecked, not re-baked");
+        g_corr_fn = &hue_sat;
+        cache.clear();
+        gp::FrameScene a1 = mk_scene();
+        chk(!gp::resolve_adjust_luts(a1, bank, &bank3, gp::FeaturePolicy::pr2a_default(), cache, probe, rs) && rs.first_reject == gp::AdjustVerdict::Coupled3D,
+            "resolve: pr2a policy keeps 3D-coupled corrections Stock (Coupled3D)");
+        cache.clear();
+        gp::FrameScene k1 = mk_scene();
+        chk(!gp::resolve_adjust_luts(k1, bank, &bank3, gp::FeaturePolicy::pr2b_default(~(1u << 14)), cache, probe, rs) && !k1.layers[1].adjust.active(),
+            "resolve: kill bit 14 -> 3D correction Stock");
+        cache.clear();
+        gp::Lut3DBank none; none.reset(0u);
+        gp::FrameScene n1 = mk_scene();
+        chk(!gp::resolve_adjust_luts(n1, bank, &none, p2b, cache, probe, rs), "resolve: no 3D slots in the lut reserve -> Stock");
+    }
+
+    // ---------------- ProofBaker (pure) + CspSandbox::proof_convert ----------------
+    std::vector<uint32_t> proof_nodes;
+    uint64_t proof_hash = 0ULL;
+    {
+        g_conv_mode = ConvMode::Soft;
+        gp::ProofBaker pb;
+        uint64_t t = 0ULL;
+        pb.begin(0x51ULL);
+        uint32_t steps = 0u;
+        while (pb.busy() && steps < 100000u) { pb.step(&pure_conv, nullptr, 0u, [&]() noexcept { return t++; }); ++steps; }
+        const uint32_t expect_steps = (gp::ProofBaker::kNodes + gp::ProofBaker::kChunk - 1u) / gp::ProofBaker::kChunk +
+                                      (static_cast<uint32_t>(gp::Lut3DBaker::cert_probe().size()) + gp::ProofBaker::kChunk - 1u) / gp::ProofBaker::kChunk;
+        std::printf("  [INFO] proof LUT 52^3: %u chunked steps (1 chunk per zero-budget step), cert max_err %u LSB\n", steps,
+                    static_cast<unsigned>(pb.cert().max_err_lsb));
+        chk(pb.ready() && steps == expect_steps && pb.cert().certified && pb.cert().max_err_lsb <= 2u && pb.nodes().size() == gp::ProofBaker::kNodes,
+            "T10 ProofBaker: 52^3 smooth proof bakes in budgeted chunks (>= 1 chunk per step) and certifies <= 2 LSB");
+        uint32_t worst = 0u;
+        for (uint32_t px = 0u; px < (1u << 24); px += 3u) worst = std::max(worst, max_lsb(gp::lut3d_eval(pb.nodes().data(), 52u, px), soft_proof(px)));
+        chk(worst <= 2u, "T10 certified proof LUT within 2 LSB of the converter over a 1/3 sample of 256^3");
+        chk(pb.recheck(&pure_conv, nullptr), "T10 proof sentinel recheck: unchanged converter -> true");
+        g_conv_soft_bias = 4;
+        chk(!pb.recheck(&pure_conv, nullptr), "T10 proof sentinel recheck: converter changed under the same key -> false (re-bake)");
+        g_conv_soft_bias = 3;
+        proof_nodes = pb.nodes();
+        proof_hash = pb.cert().content_hash;
+
+        gp::ProofBaker pc;
+        g_conv_mode = ConvMode::Cmyk;
+        const gp::ProofBaker::State cs = pc.bake_all(&pure_conv, nullptr, 0x52ULL);
+        g_conv_mode = ConvMode::Soft;
+        chk(cs == gp::ProofBaker::State::Uncertified && !pc.cert().certified && pc.cert().max_err_lsb > 2u && pc.nodes().empty() &&
+            gp::plan_proof(gp::ProofVerdict::Uncertified, gp::FeaturePolicy::pr2b_default()).inelig == gp::kIneligColorProof,
+            "T10 stepped CMYK proof (8-bit ink curves): > 2 LSB -> Uncertified -> Stock (kIneligColorProof)");
+
+        // REAL CspSandbox::proof_convert over the mock PWColorTranslation (IsReady + in-place Convert, ref held).
+        gp::ProofProbeFns qf{};
+        qf.is_ready = &m_is_ready; qf.convert = &m_convert; qf.sp_dtor = &m_conv_sp_dtor;
+        sb.bind_proof(qf);
+        SbConvCtx sctx{ &sb, &*tok };
+        gp::ProofBaker ps;
+        g_conv_calls = 0;
+        const gp::ProofBaker::State ss = ps.bake_all(&sandbox_conv, &sctx, 0x53ULL);
+        chk(sb.can_proof() && ss == gp::ProofBaker::State::Ready && ps.nodes() == proof_nodes && ps.cert().content_hash == proof_hash &&
+            g_conv_calls == static_cast<int>(gp::ProofBaker::kNodes + gp::Lut3DBaker::cert_probe().size()) && g_conv_ctrl.uc == 1,
+            "T10 CspSandbox::proof_convert: IsReady + per-node Convert == pure bake; converter ref released after every call");
+        g_conv_mode = ConvMode::NotReady;
+        uint32_t in1[1] = { 0xFF102030u }, out1[1]{};
+        chk(sb.proof_convert(*tok, reinterpret_cast<uintptr_t>(&g_conv_obj), reinterpret_cast<uintptr_t>(&g_conv_ctrl), in1, out1, 1u) ==
+            gp::CspSandbox::Status::Refused && g_conv_ctrl.uc == 1, "T10 IsReady == 0 -> Refused (no Convert), ref released");
+        e82_pr2a::MockCtrl dead{ &e82_pr2a::g_vt_dummy, 0, 1 };
+        g_conv_mode = ConvMode::Soft;
+        chk(sb.proof_convert(*tok, reinterpret_cast<uintptr_t>(&g_conv_obj), reinterpret_cast<uintptr_t>(&dead), in1, out1, 1u) ==
+            gp::CspSandbox::Status::Refused, "T10 dead converter control block (use_count 0) -> Refused");
+    }
+
+    // ---------------- GPU: T9 3D DXBC parity, T-A7 edge, keys, T10 vp_ps_ proof ----------------
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* dctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+            // WARP only: deterministic, and never the owner's display GPU.
+            fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
+        }
+    }
+    chk(dev != nullptr && dctx != nullptr, "headless D3D11 WARP device");
+    if (dev && dctx) {
+        MaskSrc src;
+        gp::SurfaceTable tbl;
+        std::mt19937 rng(0x2B2B2B2Bu);
+        gp::SurfaceDesc sd{};
+        sd.stable_key = 0x2B01ULL; sd.num_levels = 1u;
+        sd.levels[0].w = 256; sd.levels[0].h = 256; sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1; sd.levels[0].valid = true;
+        sd.levels[0].format_sig = 0x0104u; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+        e82_occ_set(sd, 0);
+        {
+            std::vector<uint32_t> px(65536u);
+            for (uint32_t i = 0u; i < px.size(); ++i) {
+                uint32_t v = rng();
+                const uint32_t sel = rng() & 7u;
+                if (sel == 0u) v &= 0x00FFFFFFu; else if (sel < 4u) v |= 0xFF000000u;
+                if (i < 256u) v = 0xFF000000u | ((i & 1u) ? 0x00FFFFFFu : (0x00FF0000u >> (8u * (i % 3u)))) ; // channel-255 edge row (T-A7)
+                px[i] = v;
+            }
+            src.color[sd.stable_key][MaskSrc::tkey(0u, 0, 0)] = std::move(px);
+        }
+        const gp::SurfaceId s_ras = tbl.upsert(sd);
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+        auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+        gp::GpuPlaybackEngine eng;
+        gp::EngineVramConfig vc = e82_test_vram();
+        vc.lut_mb = 32u;
+        chk(eng.init(dev, dctx, 0x2B00ULL, e82_legacy_budget(256) + (32ULL << 20), vc), "engine init with a 32 MB LUT reserve");
+        chk(eng.lut3d_bank().slots() == gp::Lut3DBank::kMaxSlots && eng.proof_available() &&
+            eng.ledger().live(gp::VramCat::Lut) == eng.lut_vram_bytes() &&
+            eng.lut_vram_bytes() == gp::LutBank::gpu_bytes() + gp::Lut3DBank::gpu_bytes(gp::Lut3DBank::kMaxSlots + 1u) &&
+            eng.lut_vram_bytes() <= (32ULL << 20),
+            "I-VRAM-ORDER: 1D atlas + proof LUT + 16 3D slots charged to VramCat::Lut inside gpu_playback_lut_vram_mb");
+        {
+            gp::GpuPlaybackEngine eng_small;
+            gp::EngineVramConfig v4 = e82_test_vram(); v4.lut_mb = 1u;
+            chk(eng_small.init(dev, dctx, 0x2B01ULL, e82_legacy_budget(256) + (1ULL << 20), v4) && eng_small.proof_available() &&
+                eng_small.lut3d_bank().slots() == 0u && eng_small.lut_vram_bytes() <= (1ULL << 20),
+                "1 MB LUT reserve -> 1D atlas + proof LUT fit, 0 3D slots (3D corrections Stock): gpu_playback_lut_vram_mb respected");
+            eng_small.release_all();
+        }
+        uint64_t lf = 1u;
+        auto slot3 = [&](const gp::Lut3DBaker::Result& r) {
+            eng.lut3d_bank().begin_frame(++lf); eng.lut_bank().begin_frame(lf);
+            gp::AdjustSpec a{};
+            a.kind = r.cert.kind; a.content_hash = r.cert.content_hash;
+            a.slot = static_cast<uint16_t>(eng.lut3d_bank().acquire(r.table, r.cert.content_hash));
+            return a;
+        };
+        gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00A0C0E0u; paper.layer_id = 1ULL;
+        gp::LayerState ras{}; ras.kind = gp::NodeKind::Raster; ras.color = s_ras; ras.layer_id = 2ULL;
+        auto adj = [&](const gp::AdjustSpec& a, uint8_t blend, uint16_t op, uint64_t id) {
+            gp::LayerState l{}; l.kind = gp::NodeKind::AdjustLut; l.adjust = a; l.blend = blend; l.opacity = op; l.layer_id = id;
+            return l;
+        };
+        auto render_cmp = [&](const gp::FrameScene& sc, std::vector<uint32_t>& cpu) -> uint64_t {
+            gp::CompileOptions opt{ false, false, false, false };
+            gp::FrameResult fr{};
+            for (int k = 0; k < 4; ++k) { fr = eng.render(sc, tbl, win, src, 2000u, opt, false, seq_for); if (!fr.ok || fr.exact) break; }
+            if (!fr.ok) return ~0ULL;
+            std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+            if (!eng.readback_frame_bgra(gpu, rw, rh) || rw < 256 || rh < 256) return ~0ULL;
+            opt.frame_origin = eng.frame_window().t0;
+            gp::FramePlan ref{}; gp::MemoHistory hist{};
+            gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
+            gp::CpuPageStore store{};
+            store.lut_rows = eng.lut_bank().rows(); store.lut_slots = gp::LutBank::kSlots;
+            store.lut3d_words = eng.lut3d_bank().words(); store.lut3d_slots = eng.lut3d_bank().slots();
+            for (const auto& op : ref.ops) {
+                if (op.op() == gp::OpCode::Adjust || op.op() == gp::OpCode::Colorize) continue;
+                for (int q = 0; q < 4; ++q) {
+                    const gp::PageRef pr{ op.quad[q] };
+                    gp::PagePool::PageKey pkk{};
+                    if (pr.kind() == gp::PageKind::Src && !store.color_pages.count(pr.bits)) {
+                        if (!eng.debug_pool().debug_lookup_color_key(pr, pkk)) return ~0ULL - 1u;
+                        store.color_pages[pr.bits] = src.color[pkk.surface_key][MaskSrc::tkey(pkk.lod, pkk.tx, pkk.ty)];
+                    }
+                }
+            }
+            if (ref.programs.empty()) return ~0ULL - 2u;
+            gp::ref_interpret_tile(ref.programs[0], ref.ops, store, cpu);
+            uint64_t bad = 0u;
+            for (uint32_t y = 0u; y < 256u; ++y) for (uint32_t x = 0u; x < 256u; ++x)
+                if (gpu[static_cast<size_t>(y) * rw + x] != cpu[y * 256u + x]) ++bad;
+            return bad;
+        };
+        const uint64_t unknown0 = gp::g_ref_unknown_op_total.load();
+        // T9 3D: paper + raster + Adjust(3D) x blend / opacity -> GPU == CPU == direct reference.
+        {
+            struct BO { uint8_t blend; uint16_t op; };
+            const BO bos[] = { { 0u, 256u }, { 0u, 150u }, { 2u, 256u }, { 8u, 201u }, { 14u, 256u }, { 21u, 177u }, { 30u, 256u } };
+            uint64_t gpu_bad = 0u, ref_bad = 0u, corr_bad = 0u; uint32_t n = 0u;
+            for (size_t ci = 0; ci < baked.size(); ++ci) {
+                const gp::AdjustSpec a = slot3(baked[ci]);
+                if (a.slot == gp::Lut3DBank::kNoSlot) { ++gpu_bad; continue; }
+                for (const BO& bo : bos) {
+                    gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x2B00ULL;
+                    sc.layers = { paper, ras, adj(a, bo.blend, bo.op, 3ULL) };
+                    sc.adjust_count = 1u;
+                    std::vector<uint32_t> cpu;
+                    { const uint64_t rb = render_cmp(sc, cpu); if (rb != 0u) std::printf("  [DBG] T9 3D render ci=%zu blend=%u op=%u -> %llu (cpu=%zu)\n", ci, bo.blend, bo.op, static_cast<unsigned long long>(rb), cpu.size()); gpu_bad += (rb != 0u) ? 1u : 0u; }
+                    if (cpu.size() != 65536u) { ++ref_bad; continue; }
+                    const auto& rp = src.color[0x2B01ULL][MaskSrc::tkey(0u, 0, 0)];
+                    for (uint32_t i = 0u; i < 65536u; ++i) {
+                        uint32_t acc = gp_blend_pixel(0x00FFFFFFu, 0xFF000000u | paper.paper_bgr, 0u, 256u, 255u, 255u, 1u);
+                        acc = gp_blend_pixel(acc, rp[i], 0u, 256u, 255u, 255u, 1u);
+                        const uint32_t lut = gp::lut3d_eval(baked[ci].table.nodes.data(), baked[ci].table.n, acc);
+                        if (cpu[i] != gp_blend_pixel(acc, lut, bo.blend, bo.op, 255u, 255u, 0u)) ++ref_bad;
+                        if (bo.blend == 0u && bo.op == 256u && max_lsb(cpu[i], baked_fn[ci](acc)) > 3u) ++corr_bad;
+                    }
+                    ++n;
+                }
+            }
+            std::snprintf(msg, sizeof(msg), "T9 3D GPU TileVmCS DXBC == C++ ref_interpret_tile (0 diff): %zu 3D corrections x 7 blend/opacity combos", baked.size());
+            if (gpu_bad != 0u) std::printf("  [DBG] T9 3D gpu_bad=%llu n=%u\n", static_cast<unsigned long long>(gpu_bad), n);
+            chk(n == baked.size() * (sizeof(bos) / sizeof(bos[0])) && gpu_bad == 0u, msg);
+            chk(ref_bad == 0u, "T9 3D ref_interpret_tile == direct reference Blend(acc, (tetra(acc), 255), mode, opacity, comp_a = 0) (0 diff)");
+            chk(corr_bad == 0u, "T9 3D Normal 100%: composited result within 3 LSB of the correction itself (Hue/Sat, Color Balance, Channel Mixer)");
+        }
+        // T-A7 GPU: the LAST atlas slot, white / channel-255 pixels (row 0) never read past node N^3 - 1.
+        {
+            gp::Lut3DBaker::Result r = baked[0];
+            for (uint32_t i = 0u; i < r.table.nodes.size(); ++i) r.table.nodes[i] ^= 0x00010203u * ((i % 7u) + 1u); // distinct table
+            r.cert.content_hash = gp::lut3d_content_hash(r.table);
+            uint32_t slot = 0u;
+            for (uint32_t k = 0u; k < 2u * gp::Lut3DBank::kMaxSlots && slot != gp::Lut3DBank::kMaxSlots - 1u; ++k) {
+                gp::Lut3DBaker::Result f = r;
+                f.table.nodes[0] = k + 1u;
+                f.cert.content_hash = gp::lut3d_content_hash(f.table);
+                eng.lut3d_bank().begin_frame(++lf);
+                slot = eng.lut3d_bank().acquire(f.table, f.cert.content_hash);
+                r = f;
+            }
+            gp::AdjustSpec a{}; a.kind = r.cert.kind; a.content_hash = r.cert.content_hash; a.slot = static_cast<uint16_t>(slot);
+            gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x2B00ULL;
+            gp::LayerState op_ras = ras;
+            sc.layers = { op_ras, adj(a, 0u, 256u, 9ULL) };
+            sc.adjust_count = 1u;
+            std::vector<uint32_t> cpu;
+            const uint64_t gb = render_cmp(sc, cpu);
+            uint64_t eb = 0u;
+            const auto& rp = src.color[0x2B01ULL][MaskSrc::tkey(0u, 0, 0)];
+            for (uint32_t i = 0u; i < 256u && cpu.size() == 65536u; ++i) {
+                const uint32_t acc = gp_blend_pixel(0x00FFFFFFu, rp[i], 0u, 256u, 255u, 255u, 1u);
+                if (cpu[i] != gp_blend_pixel(acc, gp::lut3d_eval(r.table.nodes.data(), r.table.n, acc), 0u, 256u, 255u, 255u, 0u)) ++eb;
+            }
+            chk(slot == gp::Lut3DBank::kMaxSlots - 1u && gb == 0u && eb == 0u,
+                "T-A7 GPU: last 3D atlas slot, channel-255 / white edge row: GPU == CPU == clamped tetrahedral reference (no OOB / neighbour-slot read)");
+        }
+        // T-A5 (3D) I-KEY-COMPLETE: the 3D content hash reaches scope_h (root key) and scene_adjust_hash.
+        {
+            auto root_of = [&](const gp::FrameScene& s) {
+                gp::FramePlan pl{}; gp::MemoHistory hist{};
+                gp::CompileOptions o{ true, false, false, false };
+                gp::compile_frame(s, tbl, win, eng.debug_pool(), hist, o, pl);
+                return pl.programs.empty() ? gp::ContentKey{} : pl.programs[0].root_key;
+            };
+            gp::FrameScene a{}; a.canvas_w = 256; a.canvas_h = 256; a.doc_id = 0x2B00ULL;
+            a.layers = { paper, ras, adj(slot3(baked[0]), 0u, 256u, 3ULL) }; a.adjust_count = 1u;
+            gp::FrameScene b = a; b.layers[2].adjust = slot3(baked[1]);
+            chk(root_of(a) != root_of(b) && gp::scene_adjust_hash(a) != gp::scene_adjust_hash(b) &&
+                gp::adjust_reuse_miss(gp::scene_adjust_hash(a), gp::scene_adjust_hash(b)) == gp::kReuseMissAdjust &&
+                !gp::adjust_preplan_ok(gp::scene_adjust_hash(a), gp::scene_adjust_hash(b)),
+                "T-A5 (3D) LUT edit invalidates scope_h / root key, scene_adjust_hash, rmiss bit 11 and preplan_match");
+            const gp::TileOp op3 = gp::make_adjust_op(a.layers[2].adjust);
+            chk(op3.quad[0] == 0u && op3.blend() == static_cast<uint8_t>(a.layers[2].adjust.kind) && gp::lut_kind_is_3d(a.layers[2].adjust.kind),
+                "T-A4 (3D) Adjust encoding: quad[0] == 0, 3D kind in blend, slot in org_xy");
+        }
+        chk(gp::g_ref_unknown_op_total.load() == unknown0, "ref_interpret_tile executed every 3D Adjust op (no unknown-op trap)");
+
+        // T10 GPU: precompiled vp_ps_ proof variant (kVpProofPS) through the REAL presenter path.
+        {
+            chk(eng.upload_proof_lut(proof_nodes.data(), 52u, proof_hash) && eng.proof_srv() != nullptr && eng.proof_n() == 52u &&
+                eng.proof_key() == proof_hash, "T10 proof LUT uploaded into the engine's VramCat::Lut proof slot");
+            uint32_t canvas[256];
+            uint32_t straight[256];
+            uint8_t  alpha[256];
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                const uint32_t c = rng() & 0x00FFFFFFu;
+                const uint32_t a = (i % 4u == 0u) ? 0u : ((i % 4u == 1u) ? 255u : (20u + (rng() % 220u)));
+                straight[i] = c; alpha[i] = static_cast<uint8_t>(a);
+                auto pm = [&](uint32_t v) { return (v * a + 127u) / 255u; };
+                const uint32_t r = (c >> 16) & 0xFFu, g = (c >> 8) & 0xFFu, b = c & 0xFFu;
+                canvas[i] = pm(r) | (pm(g) << 8) | (pm(b) << 16) | (a << 24); // RGBA8, premultiplied (E82 Store)
+            }
+            std::vector<uint32_t> with, without;
+            bool used = false, used0 = true;
+            const bool r1 = D3D11FlipPresenter::debug_render_vp_canvas(dev, dctx, canvas, eng.proof_srv(), 52u, with, used);
+            const bool r0 = D3D11FlipPresenter::debug_render_vp_canvas(dev, dctx, canvas, nullptr, 0u, without, used0);
+            chk(r1 && r0 && used && !used0 && with.size() == 4096u, "T10 kVpProofPS (ps_5_0 DXBC) created and used only when a proof LUT is bound");
+            uint32_t op_bad = 0u, semi_bad = 0u, tr_bad = 0u, wrong_order_hits = 0u;
+            for (uint32_t i = 0u; i < 256u && with.size() == 4096u; ++i) {
+                const uint32_t x = i & 15u, y = i >> 4, px = 16u + x, py = 16u + y;
+                const uint32_t got = with[py * 64u + px] & 0x00FFFFFFu;
+                const uint32_t chk_rgb = ((((px / 4u) ^ (py / 4u)) & 1u) != 0u) ? 180u : 240u;
+                const uint32_t a = alpha[i];
+                if (a == 0u) {
+                    // transparent: pure checkerboard, identical with and without proofing (checker is never proofed)
+                    if (got != chk_rgb * 0x010101u || got != (without[py * 64u + px] & 0x00FFFFFFu)) ++tr_bad;
+                    continue;
+                }
+                // shader math: unpremultiply -> 8-bit straight -> tetrahedral proof -> * a + checker * (1 - a)
+                const uint32_t p = canvas[i];
+                auto unp = [&](uint32_t v) { return std::min<uint32_t>(255u, static_cast<uint32_t>(std::floor((static_cast<double>(v) / a) * 255.0 + 0.5))); };
+                const uint32_t s_r = unp(p & 0xFFu), s_g = unp((p >> 8) & 0xFFu), s_b = unp((p >> 16) & 0xFFu);
+                const uint32_t pr = gp::lut3d_eval(proof_nodes.data(), 52u, pk(s_r, s_g, s_b));
+                auto comp = [&](uint32_t v) { return c8(v * (a / 255.0) + chk_rgb * (1.0 - a / 255.0)); };
+                const uint32_t want = pk(comp((pr >> 16) & 0xFFu), comp((pr >> 8) & 0xFFu), comp(pr & 0xFFu));
+                const uint32_t err = max_lsb(got, want);
+                if (a == 255u) { if (err > 1u) ++op_bad; }
+                else {
+                    if (err > 2u) ++semi_bad; // float vs double unpremultiply rounding may move the LUT input by 1
+                    // wrong (P2-14) order: proof(tex.rgb + chk * (1 - a)) would differ visibly
+                    const uint32_t mixed = pk(c8(((p & 0xFFu) + chk_rgb * (255u - a) / 255.0)), c8((((p >> 8) & 0xFFu) + chk_rgb * (255u - a) / 255.0)),
+                                              c8((((p >> 16) & 0xFFu) + chk_rgb * (255u - a) / 255.0)));
+                    if (max_lsb(gp::lut3d_eval(proof_nodes.data(), 52u, mixed), got) > 3u) ++wrong_order_hits;
+                }
+            }
+            std::snprintf(msg, sizeof(msg), "T10 vp_ps_ proof: opaque == tetrahedral proof LUT (<= 1 LSB, %u bad); semi-transparent straight-RGB-then-checker (<= 2 LSB, %u bad)", op_bad, semi_bad);
+            chk(op_bad == 0u && semi_bad == 0u, msg);
+            chk(tr_bad == 0u, "T10 vp_ps_ proof: transparent canvas = unproofed checkerboard (proof applies to straight canvas RGB only)");
+            chk(wrong_order_hits > 0u, "T10 parity discriminates: proofing the checker-composited color (P2-14 order) would differ by > 3 LSB");
+            uint32_t sur_bad = 0u;
+            for (uint32_t k = 0u; k < 16u; ++k) if ((with[k * 64u + 2u] & 0x00FFFFFFu) != pk(40u, 50u, 60u)) ++sur_bad;
+            chk(sur_bad == 0u, "T10 vp_ps_ proof: surround untouched");
+        }
+        eng.release_all();
+        chk(eng.ledger().residue() == 0u && !eng.proof_available(), "I-TEARDOWN engine release drains the 3D atlas + proof LUT from the VramLedger");
+        dctx->Release();
+        dev->Release();
+    }
+
+    // ---------------- I-SEH-LATCH: a fault inside Convert latches the sandbox ----------------
+    {
+        g_conv_mode = ConvMode::Fault;
+        uint32_t in1[1] = { 0xFF102030u }, out1[1]{};
+        const gp::CspSandbox::Status st = sb.proof_convert(*tok, reinterpret_cast<uintptr_t>(&g_conv_obj), reinterpret_cast<uintptr_t>(&g_conv_ctrl), in1, out1, 1u);
+        const bool tripped = gp::CspSandbox::tripped();
+        g_conv_mode = ConvMode::Soft;
+        chk(st == gp::CspSandbox::Status::Faulted && tripped && !sb.can_proof() &&
+            gp::FeaturePolicy::current_default(0xFFFFFFFFu, tripped).effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock,
+            "I-SEH-LATCH: fault inside PWColorTranslation::Convert latches the sandbox off -> ColorProofView Stock");
+        gp::CspSandbox::debug_reset_trip_for_tests();
+        g_conv_ctrl.uc = 1;
+    }
+    g_corr_fn = nullptr;
+    sb.release_scratch(*tok);
+    g_off_live = 0;
+    if (fails == 0) std::printf("  [PASS] PR 2B: tetrahedral 3D LUTs (Hue/Sat, Color Balance, Channel Mixer) GPU==CPU==ref, T-A7, 3D inval/keys, proof LUT bake/cert/CMYK reject, vp_ps_ proof T10, kill bits 14/15, I-SEH-LATCH\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -25736,6 +26418,12 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--no-bench") == 0) {
             run_bench = false;
+        }
+        if (std::strcmp(argv[i], "--e82-pr2b") == 0) { // Engine 82 PR 2B suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int f2b = report_suite_fails("run_e82_pr2b_tests", run_e82_pr2b_tests());
+            pool.shutdown();
+            return f2b == 0 ? 0 : 1;
         }
     }
 
@@ -25775,6 +26463,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr1e_tests", run_e82_pr1e_tests());
     fails += report_suite_fails("run_e82_pr2a_tests", run_e82_pr2a_tests());
     fails += report_suite_fails("run_e82_1bit_mono_and_blend_tests", run_e82_1bit_mono_and_blend_tests());
+    fails += report_suite_fails("run_e82_pr2b_tests", run_e82_pr2b_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     if (fails != 0) {

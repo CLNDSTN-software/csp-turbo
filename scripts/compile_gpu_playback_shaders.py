@@ -1,7 +1,8 @@
 """Build-time HLSL SM 5.0 -> DXBC compiler for CSP-Turbo Full GPU Playback Renderer.
 
 Reads `cpp/csp_turbo/src/gpu_playback/gp_blend_kernels.inl` (dual-compiled C++/HLSL
-single source of truth), compiles `cs_tile_vm` and `cs_resample_affine` via Windows'
+single source of truth), compiles `cs_tile_vm`, `cs_resample_affine` and the PR 2B
+Color Profile Proofing viewport pixel shader `vp_proof_ps` via Windows'
 built-in `d3dcompiler_47.dll` (`D3DCOMPILE_OPTIMIZATION_LEVEL3 | WARNINGS_ARE_ERRORS`),
 and emits static DXBC bytecode + source SHA-256 into
 `cpp/csp_turbo/src/gpu_playback/gp_shaders_dxbc.hpp`.
@@ -77,6 +78,12 @@ Texture2DArray<uint>       g_src2  : register(t4);
 Texture2DArray<uint>       g_src3  : register(t5);
 Texture2DArray<uint>       g_mask0 : register(t6);
 Texture2D<uint>            g_lut1d : register(t7); // PR 2A: LutBank atlas, row = slot, 256 x B|G<<8|R<<16
+Texture2D<uint>            g_lut3d : register(t8); // PR 2B: Lut3DBank atlas, 4096 wide, GP_LUT3D_SLOT_ROWS rows / slot
+
+uint lut3d_fetch(uint base, uint idx) {
+    uint w = base + idx;
+    return g_lut3d.Load(int3(int(w & (GP_LUT3D_ATLAS_W - 1u)), int(w >> 12), 0));
+}
 
 RWTexture2DArray<uint>     g_memo  : register(u0);
 RWTexture2D<unorm float4>  g_frame : register(u1);
@@ -216,13 +223,27 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                                     (o.opacity_rsv >> 16) & 0xFFu, o.solid_bgra, o.quad1);
         } else if (op == GP_OP_ADJUST) {
             // PR 2A: straight-alpha 1D RGB / Luma LUT over acc (quad0 == 0, slot in org_xy). I-SRC-RESET.
-            int slot = int(o.org_xy & 0xFFFFu);
-            uint li = gp_adjust_luma_index(acc, flags);
-            uint e_b = g_lut1d.Load(int3(int(acc & 0xFFu), slot, 0));
-            uint e_g = g_lut1d.Load(int3(int((acc >> 8) & 0xFFu), slot, 0));
-            uint e_r = g_lut1d.Load(int3(int((acc >> 16) & 0xFFu), slot, 0));
-            uint e_l = g_lut1d.Load(int3(int(li), slot, 0));
-            src = gp_adjust_apply(blend, e_b, e_g, e_r, e_l);
+            // PR 2B: blend = 3D kind -> clamped tetrahedral LUT of Lut3DBank slot org_xy (I-LUT-CLAMP).
+            if (blend == GP_LUT_KIND_3D18 || blend == GP_LUT_KIND_3D52) {
+                uint n3 = gp_lut3d_n_of_kind(blend);
+                uint base = (o.org_xy & 0xFFFFu) * (GP_LUT3D_ATLAS_W * GP_LUT3D_SLOT_ROWS);
+                uint c0, c1, c2, f1, f2, f3;
+                gp_lut3d_cell(acc, n3, c0, c1, c2, f1, f2, f3);
+                uint sb = 0u, sg = 0u, sr = 0u;
+                [loop] for (uint k = 0u; k < 4u; ++k) {
+                    gp_lut3d_accum(sb, sg, sr, lut3d_fetch(base, gp_lut3d_vidx(k, n3, c0, c1, c2)),
+                                   gp_lut3d_vweight(k, f1, f2, f3));
+                }
+                src = gp_lut3d_finish(sb, sg, sr);
+            } else {
+                int slot = int(o.org_xy & 0xFFFFu);
+                uint li = gp_adjust_luma_index(acc, flags);
+                uint e_b = g_lut1d.Load(int3(int(acc & 0xFFu), slot, 0));
+                uint e_g = g_lut1d.Load(int3(int((acc >> 8) & 0xFFu), slot, 0));
+                uint e_r = g_lut1d.Load(int3(int((acc >> 16) & 0xFFu), slot, 0));
+                uint e_l = g_lut1d.Load(int3(int(li), slot, 0));
+                src = gp_adjust_apply(blend, e_b, e_g, e_r, e_l);
+            }
             mk1 = 255u;
             mk2 = 255u;
         } else if (op == GP_OP_STORE) {
@@ -372,6 +393,87 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
 }
 """
 
+HLSL_VP_PROOF_PS_BODY = r"""
+// PR 2B: D3D11FlipPresenter vp_ps_ with Color Profile Proofing (Gate G5 C3 / N-4 order).
+// CanvasVpCB layout == D3D11FlipPresenter::CanvasVpCBData (+ proof). The canvas texture is the E82
+// premultiplied frame; proofing runs on the STRAIGHT 8-bit RGB (CSP's PWColorTranslation::Convert never
+// reads alpha), then the result is composited over the transparency checkerboard by alpha.
+cbuffer CanvasVpCB : register(b0) {
+    float4 m_row0;
+    float4 m_row1;
+    float4 geom;
+    float4 geom2;
+    float4 surround_rgb;
+    float4 checker_a;
+    float4 checker_b;
+    float4 proof;        // x = proof LUT grid N (0 = off)
+};
+Texture2D       g_canvas : register(t0);
+Texture2D<uint> g_proof  : register(t1); // 52^3 tetrahedral nodes, 4096-wide R32_UINT (one Lut3DBank slot)
+SamplerState g_sam_tri : register(s0);
+SamplerState g_sam_pt  : register(s1);
+
+uint proof_fetch(uint idx) {
+    return g_proof.Load(int3(int(idx & (GP_LUT3D_ATLAS_W - 1u)), int(idx >> 12), 0));
+}
+
+// Straight RGB in [0, 1] -> proofed straight RGB (exact integer tetrahedral path == gp::lut3d_eval).
+float3 proof_straight_rgb(float3 c, uint n) {
+    uint r = uint(saturate(c.r) * 255.0f + 0.5f);
+    uint g = uint(saturate(c.g) * 255.0f + 0.5f);
+    uint b = uint(saturate(c.b) * 255.0f + 0.5f);
+    uint px = b | (g << 8) | (r << 16);
+    uint c0, c1, c2, f1, f2, f3;
+    gp_lut3d_cell(px, n, c0, c1, c2, f1, f2, f3);
+    uint sb = 0u, sg = 0u, sr = 0u;
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        gp_lut3d_accum(sb, sg, sr, proof_fetch(gp_lut3d_vidx(k, n, c0, c1, c2)), gp_lut3d_vweight(k, f1, f2, f3));
+    }
+    uint o = gp_lut3d_finish(sb, sg, sr);
+    return float3(float((o >> 16) & 0xFFu), float((o >> 8) & 0xFFu), float(o & 0xFFu)) * (1.0f / 255.0f);
+}
+
+float4 main(float4 pos : SV_Position) : SV_Target {
+    if (geom2.w > 0.5) {
+        return float4(surround_rgb.rgb, 1.0);
+    }
+    float dx = floor(pos.x) - geom.x;
+    float dy = floor(pos.y) - geom.y;
+    float u = m_row0.x * dx + m_row0.y * dy + m_row0.z;
+    float v = m_row1.x * dx + m_row1.y * dy + m_row1.z;
+    if (u < 0.0 || u >= geom2.x || v < 0.0 || v >= geom2.y) {
+        return float4(surround_rgb.rgb, 1.0);
+    }
+    if (checker_b.w > 1.5) {
+        return float4(1.0, 1.0, 1.0, 1.0); // blank-white view (+0x1330)
+    }
+    float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
+    float u_c = clamp(u + checker_a.w, 0.5, max(0.5, geom2.x - 0.5));
+    float v_c = clamp(v + checker_a.w, 0.5, max(0.5, geom2.y - 0.5));
+    float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
+    float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
+    float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
+    float4 tex = (surround_rgb.w > 0.5)
+        ? g_canvas.SampleLevel(g_sam_pt, uv_raw, 0.0)
+        : g_canvas.SampleGrad(g_sam_tri, uv_tri, ddx_uv, ddy_uv);
+    uint pn = uint(proof.x + 0.5f);
+    if (pn >= 2u) {
+        // N-4: unpremultiply (a > 1e-4), proof the straight RGB, re-premultiply by alpha.
+        float3 straight = (tex.a > 1e-4f) ? saturate(tex.rgb / tex.a) : float3(1.0f, 1.0f, 1.0f);
+        tex.rgb = proof_straight_rgb(straight, pn) * tex.a;
+    }
+    if (tex.a < 0.996) {
+        // Same cells as the runtime vp_ps_ ((int)floor(pos) / csz): SV_Position is never negative.
+        uint csz = uint(max(1, (int)geom2.z));
+        uint ix = uint(floor(pos.x)) / csz;
+        uint iy = uint(floor(pos.y)) / csz;
+        float3 chk = (((ix ^ iy) & 1u) != 0u) ? checker_b.rgb : checker_a.rgb;
+        return float4(tex.rgb + chk * (1.0 - tex.a), 1.0);
+    }
+    return float4(tex.rgb, 1.0);
+}
+"""
+
 
 class ID3DBlobVtbl(ctypes.Structure):
     _fields_ = [
@@ -444,13 +546,17 @@ def main() -> None:
     kernels_src = KERNELS_INL.read_text(encoding="utf-8")
     vm_hlsl = "#define GP_HLSL 1\n" + kernels_src + "\n" + HLSL_PAGE_HELPERS + "\n" + HLSL_TILE_VM_CS_BODY
     rs_hlsl = "#define GP_HLSL 1\n" + HLSL_PAGE_HELPERS + "\n" + HLSL_RESAMPLE_AFFINE_CS_BODY
+    vp_hlsl = "#define GP_HLSL 1\n" + kernels_src + "\n" + HLSL_VP_PROOF_PS_BODY
 
-    src_hash = hashlib.sha256((kernels_src + HLSL_PAGE_HELPERS + HLSL_TILE_VM_CS_BODY + HLSL_RESAMPLE_AFFINE_CS_BODY).encode("utf-8")).hexdigest()
+    src_hash = hashlib.sha256((kernels_src + HLSL_PAGE_HELPERS + HLSL_TILE_VM_CS_BODY + HLSL_RESAMPLE_AFFINE_CS_BODY +
+                               HLSL_VP_PROOF_PS_BODY).encode("utf-8")).hexdigest()
 
     dxbc_vm = compile_hlsl(vm_hlsl, "gp_tile_vm.hlsl", "main", "cs_5_0")
     print(f"  [OK] kDxbcGpTileVmCS (cs_5_0): {len(dxbc_vm)} bytes DXBC")
     dxbc_rs = compile_hlsl(rs_hlsl, "gp_resample_affine.hlsl", "main", "cs_5_0")
     print(f"  [OK] kDxbcGpResampleAffineCS (cs_5_0): {len(dxbc_rs)} bytes DXBC")
+    dxbc_vp = compile_hlsl(vp_hlsl, "gp_vp_proof.hlsl", "main", "ps_5_0")
+    print(f"  [OK] kVpProofPS (ps_5_0): {len(dxbc_vp)} bytes DXBC")
 
     parts = [
         "#pragma once",
@@ -464,6 +570,9 @@ def main() -> None:
         format_c_array("kTileVmCS", dxbc_vm),
         "",
         format_c_array("kResampleAffineCS", dxbc_rs),
+        "",
+        "// PR 2B: D3D11FlipPresenter vp_ps_ + Color Profile Proofing (N-4: straight RGB -> proof LUT -> checker)",
+        format_c_array("kVpProofPS", dxbc_vp),
         "",
         "} // namespace csp_turbo::gp::dxbc",
         "",
