@@ -559,7 +559,10 @@ def main() -> None:
         _ksrc = blend_inl.read_text(encoding="utf-8")
         expected_sh = hashlib.sha256(
             (_ksrc + _mod.HLSL_PAGE_HELPERS + _mod.HLSL_TILE_VM_CS_BODY + _mod.HLSL_RESAMPLE_AFFINE_CS_BODY +
-             getattr(_mod, "HLSL_VP_PROOF_PS_BODY", "")).encode("utf-8")
+             getattr(_mod, "HLSL_VP_PROOF_PS_BODY", "") +
+             getattr(_mod, "HLSL_VP_STD_BODY", "") +
+             getattr(_mod, "HLSL_LINE_BODY", "") +
+             getattr(_mod, "HLSL_EDGE_MIP_CS_BODY", "")).encode("utf-8")
         ).hexdigest()
         m_sh = re.search(r'kSourceSha256(?:\[\])?\s*=\s*"([0-9a-fA-F]{64})"', dxbc_hdr.read_text(encoding="utf-8"))
         assert m_sh and m_sh.group(1).lower() == expected_sh, (

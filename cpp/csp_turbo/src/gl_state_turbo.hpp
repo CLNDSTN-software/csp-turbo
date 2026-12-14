@@ -1690,10 +1690,38 @@ private:
 //   4. Any 3D gizmo/camera drag (0x1425D5690) or undo/layer edit (NotifySingle /
 //      NotifyBatch) bumps edit_epoch_3d -> instant invalidation, zero stale 3D!
 // ============================================================================
+inline uint64_t hash_3d_affine_0834_transform(
+    int32_t mode,
+    const double core12[12],
+    double angle,
+    const double submat6[6],
+    int32_t pos_x,
+    int32_t pos_y
+) noexcept {
+    if (!core12 || !submat6 || (mode != 0 && mode != 1) || core12[3] != 0.0) return 0ULL;
+    DualHasher128 h;
+    h.add_u64(0x3D834AFFULL);
+    h.add_u32(static_cast<uint32_t>(mode));
+    h.add_u32(static_cast<uint32_t>(pos_x));
+    h.add_u32(static_cast<uint32_t>(pos_y));
+    const auto add_dbl = [&](double d) noexcept {
+        if (d == 0.0) d = 0.0;
+        uint64_t bits = 0ULL;
+        std::memcpy(&bits, &d, sizeof(bits));
+        h.add_u64(bits);
+    };
+    for (int i = 0; i < 12; ++i) add_dbl(core12[i]);
+    add_dbl(angle);
+    for (int i = 0; i < 6; ++i) add_dbl(submat6[i]);
+    const uint64_t out = h.a ^ (h.b * 0x9E3779B97F4A7C15ULL);
+    return out ? out : 1ULL;
+}
+
 class Render3DLayerTileCache {
 public:
     using Int1Fn       = int32_t(__fastcall*)(void*);
     using GetPropIntFn = int32_t(__fastcall*)(void*, int32_t, int32_t*);
+    using GetPropSpFn  = int32_t(__fastcall*)(void*, int32_t, MacroTile3DRenderer::RawSharedPtr*);
     using IsValidFn    = int32_t(__fastcall*)(void* off, int32_t x, int32_t y);
     using MarkValidFn  = void(__fastcall*)(void* off, const int32_t* rect);
     using LockCtorFn   = void(__fastcall*)(void*, void*);
@@ -1720,6 +1748,8 @@ public:
         fn_get_w_        = g_sym_table.helper_fn<Int1Fn>("PWOffscreen::GetW");
         fn_get_h_        = g_sym_table.helper_fn<Int1Fn>("PWOffscreen::GetH");
         fn_get_prop_int_ = g_sym_table.helper_fn<GetPropIntFn>("PropBag::GetInt32");
+        fn_get_prop_sp_  = g_sym_table.helper_fn<GetPropSpFn>("PWLayer::GetPropSp");
+        fn_sp_dtor_      = g_sym_table.helper_fn<Void1Fn>("SharedPtr::Dtor");
         fn_is_valid_     = g_sym_table.helper_fn<IsValidFn>("PWOffscreen::IsTileValid");
         fn_mark_valid_   = g_sym_table.helper_fn<MarkValidFn>("PWOffscreen::MarkTilesValid");
         fn_lock_ctor_    = g_sym_table.helper_fn<LockCtorFn>("TileAcc::Ctor");
@@ -1905,11 +1935,16 @@ public:
         // Issue #113 (verified against CSP 5.2.1.0 @ 0x142425F00 -> 0x142426EB0 -> 0x14242710E -> 0x1423C9910):
         // Render3DLayerToOffscreen DOES bake active ancestor folder / Animation Folder / 2D Camera 0x0834
         // transforms (indicated by PropID 0x083F != 0 or ancestor 0x0840 != 0) directly into dst_off!
-        // Include frame_bits whenever own 0x0840, 0x083F, or any ancestor 0x0840 is active so animated
-        // parent folders never hit stale Frame-0 3D tiles.
-        const bool is_keyframed = is_layer_keyframed_seh(layer_ptr);
+        // When the 3D layer has NO own 3D keyframes (prop840 == 0) and is transformed solely by an affine
+        // 0x0834 ancestor/inherited transform, key by the evaluated 0x0834 transform hash instead of raw
+        // frame_bits so held plateaus / identical poses across frames hit RAM with 0 OpenGL draws!
+        bool has_own_840 = true;
+        bool has_anc_or_83f = false;
+        uint64_t xf_hash = 0ULL;
+        const bool is_keyframed = inspect_layer_kf_seh(layer_ptr, has_own_840, has_anc_or_83f, xf_hash);
+        const bool use_xf_hash = is_keyframed && !has_own_840 && (xf_hash != 0ULL);
         const uint64_t frame_bits = timeline_3d_state().read_frame_bits_seh(is_playing, true);
-        if (is_keyframed && frame_bits == Timeline3DState::kNoFrame) return;
+        if (is_keyframed && !use_xf_hash && frame_bits == Timeline3DState::kNoFrame) return;
 
         const int32_t tx0 = clip_rc[0] >> 8;
         const int32_t ty0 = clip_rc[1] >> 8;
@@ -1923,7 +1958,7 @@ public:
         std::memcpy(&scale_bits, &scale, sizeof(scale_bits));
 
         DualHasher128 base_h;
-        base_h.add_u64(is_keyframed ? 0x3D51CA01ULL : 0x3D51CA02ULL);
+        base_h.add_u64(use_xf_hash ? 0x3D51CA03ULL : (is_keyframed ? 0x3D51CA01ULL : 0x3D51CA02ULL));
         base_h.add_u64(reinterpret_cast<uintptr_t>(layer_ptr));
         base_h.add_u64(reinterpret_cast<uintptr_t>(scene_ptr));
         base_h.add_u32(static_cast<uint32_t>(dst_w));
@@ -1933,7 +1968,9 @@ public:
         base_h.add_u32(static_cast<uint32_t>(off_y));
         base_h.add_u32(static_cast<uint32_t>(render_id));
         base_h.add_u32(static_cast<uint32_t>(mode_flag));
-        if (is_keyframed) {
+        if (use_xf_hash) {
+            base_h.add_u64(xf_hash);
+        } else if (is_keyframed) {
             base_h.add_u64(frame_bits);
         }
         base_h.add_u64(ep3d);
@@ -2114,7 +2151,51 @@ public:
     }
 
 private:
-    bool is_layer_keyframed_seh(void* layer_ptr) const noexcept {
+    uint64_t read_layer_0834_hash_seh(void* layer_ptr) const noexcept {
+        if (!layer_ptr || !fn_get_prop_sp_ || !fn_sp_dtor_) return 0ULL;
+        uint64_t out_h = 0ULL;
+        __try {
+            void* cur = layer_ptr;
+            for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
+                MacroTile3DRenderer::RawSharedPtr sp_xf{ nullptr, nullptr };
+                const int32_t ok_xf = fn_get_prop_sp_(cur, 0x0834, &sp_xf);
+                if (ok_xf != 0 && sp_xf.ptr) {
+                    const auto* xf = reinterpret_cast<const uint8_t*>(sp_xf.ptr);
+                    const int32_t mode = *reinterpret_cast<const int32_t*>(xf + 0x10);
+                    double core12[12]{};
+                    double angle = 0.0;
+                    double submat6[6]{};
+                    std::memcpy(core12,  xf + 0x40,  sizeof(core12));
+                    std::memcpy(&angle,  xf + 0x258, sizeof(angle));
+                    std::memcpy(submat6, xf + 0x2B0, sizeof(submat6));
+                    const auto* lb = reinterpret_cast<const uint8_t*>(layer_ptr);
+                    const int32_t pos_x = *reinterpret_cast<const int32_t*>(lb + 0x180);
+                    const int32_t pos_y = *reinterpret_cast<const int32_t*>(lb + 0x184);
+                    out_h = hash_3d_affine_0834_transform(mode, core12, angle, submat6, pos_x, pos_y);
+                    fn_sp_dtor_(&sp_xf);
+                    return out_h;
+                }
+                if (sp_xf.ptr || sp_xf.ctrl) fn_sp_dtor_(&sp_xf);
+                const auto* cb  = reinterpret_cast<const uint8_t*>(cur);
+                const auto* rep = *reinterpret_cast<const uint8_t* const*>(cb + g_csp_structs.pwlayer_parent_ctrl);
+                if (!rep || *reinterpret_cast<const int32_t*>(rep + 8) <= 0) break;
+                cur = *reinterpret_cast<void* const*>(cb + g_csp_structs.pwlayer_parent_px);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_h = 0ULL;
+        }
+        return out_h;
+    }
+
+    bool inspect_layer_kf_seh(
+        void*     layer_ptr,
+        bool&     out_has_own_840,
+        bool&     out_has_anc_or_83f,
+        uint64_t& out_xf_hash
+    ) const noexcept {
+        out_has_own_840    = true;
+        out_has_anc_or_83f = false;
+        out_xf_hash        = 0ULL;
         if (!layer_ptr || !fn_get_prop_int_) return true;
         int32_t ret = -1;
         int32_t kf  = -1;
@@ -2155,7 +2236,12 @@ private:
             }
         }
         if (faulted) return true;
-        return (ret != 0 && kf != 0) || (ret83f != 0 && kf83f != 0) || (anc_kf != 0);
+        out_has_own_840    = (ret != 0 && kf != 0);
+        out_has_anc_or_83f = (ret83f != 0 && kf83f != 0) || (anc_kf != 0);
+        if (!out_has_own_840 && out_has_anc_or_83f) {
+            out_xf_hash = read_layer_0834_hash_seh(layer_ptr);
+        }
+        return out_has_own_840 || out_has_anc_or_83f;
     }
 
     void mark_tile_valid_seh(void* dst_off, const int32_t* rc) const noexcept {
@@ -2417,6 +2503,8 @@ private:
     Int1Fn              fn_get_w_        = nullptr;
     Int1Fn              fn_get_h_        = nullptr;
     GetPropIntFn        fn_get_prop_int_ = nullptr;
+    GetPropSpFn         fn_get_prop_sp_  = nullptr;
+    Void1Fn             fn_sp_dtor_      = nullptr;
     IsValidFn           fn_is_valid_     = nullptr;
     MarkValidFn         fn_mark_valid_   = nullptr;
     LockCtorFn          fn_lock_ctor_    = nullptr;

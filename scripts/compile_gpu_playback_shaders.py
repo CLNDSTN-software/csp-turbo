@@ -496,6 +496,107 @@ float4 main(float4 pos : SV_Position) : SV_Target {
 """
 
 
+HLSL_VP_STD_BODY = r"""
+cbuffer CanvasVpCB : register(b0) {
+    float4 m_row0;
+    float4 m_row1;
+    float4 geom;
+    float4 geom2;
+    float4 surround_rgb;
+    float4 checker_a;
+    float4 checker_b;
+};
+Texture2D g_canvas : register(t0);
+SamplerState g_sam_tri : register(s0);
+SamplerState g_sam_pt  : register(s1);
+
+float4 VSMain(uint vid : SV_VertexID) : SV_Position {
+    float2 p = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? -3.0 : 1.0);
+    return float4(p, 0.0, 1.0);
+}
+
+float4 PSMain(float4 pos : SV_Position) : SV_Target {
+    if (geom2.w > 0.5) {
+        return float4(surround_rgb.rgb, 1.0);
+    }
+    float dx = floor(pos.x) - geom.x;
+    float dy = floor(pos.y) - geom.y;
+    float u = m_row0.x * dx + m_row0.y * dy + m_row0.z;
+    float v = m_row1.x * dx + m_row1.y * dy + m_row1.z;
+    if (u < 0.0 || u >= geom2.x || v < 0.0 || v >= geom2.y) {
+        return float4(surround_rgb.rgb, 1.0);
+    }
+    if (checker_b.w > 1.5) {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+    float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
+    float u_c = clamp(u + checker_a.w, 0.5, max(0.5, geom2.x - 0.5));
+    float v_c = clamp(v + checker_a.w, 0.5, max(0.5, geom2.y - 0.5));
+    float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
+    float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
+    float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
+    float4 tex = (surround_rgb.w > 0.5)
+        ? g_canvas.SampleLevel(g_sam_pt, uv_raw, 0.0)
+        : g_canvas.SampleGrad(g_sam_tri, uv_tri, ddx_uv, ddy_uv);
+    if (tex.a < 0.996) {
+        uint csz = uint(max(1, (int)geom2.z));
+        uint ix = uint(floor(pos.x)) / csz;
+        uint iy = uint(floor(pos.y)) / csz;
+        float3 chk = (((ix ^ iy) & 1u) != 0u) ? checker_b.rgb : checker_a.rgb;
+        return float4(tex.rgb + chk * (1.0 - tex.a), 1.0);
+    }
+    return float4(tex.rgb, 1.0);
+}
+"""
+
+HLSL_LINE_BODY = r"""
+cbuffer LineCB : register(b0) {
+    float inv_w;
+    float inv_h;
+    float pad0;
+    float pad1;
+};
+struct VSIn {
+    float2 pos  : POSITION;
+    float4 col  : COLOR;
+};
+struct PSIn {
+    float4 pos  : SV_Position;
+    float4 col  : COLOR;
+};
+PSIn VSMain(VSIn i) {
+    PSIn o;
+    o.pos = float4(i.pos.x * inv_w * 2.0 - 1.0, 1.0 - i.pos.y * inv_h * 2.0, 0.0, 1.0);
+    o.col = i.col;
+    return o;
+}
+float4 PSMain(PSIn i) : SV_Target {
+    return i.col;
+}
+"""
+
+HLSL_EDGE_MIP_CS_BODY = r"""
+cbuffer CB : register(b0) {
+    int vx0; int vy0; int vx1; int vy1;
+    uint dst_w; uint dst_h; uint p0; uint p1;
+};
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<unorm float4> g_dst : register(u0);
+[numthreads(8, 8, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= dst_w || tid.y >= dst_h) return;
+    int2 mn = int2(vx0, vy0);
+    int2 mx = int2(max(vx0, vx1 - 1), max(vy0, vy1 - 1));
+    int2 b = int2(tid.xy) * 2;
+    float4 c00 = g_src.Load(int3(clamp(b + int2(0, 0), mn, mx), 0));
+    float4 c10 = g_src.Load(int3(clamp(b + int2(1, 0), mn, mx), 0));
+    float4 c01 = g_src.Load(int3(clamp(b + int2(0, 1), mn, mx), 0));
+    float4 c11 = g_src.Load(int3(clamp(b + int2(1, 1), mn, mx), 0));
+    g_dst[tid.xy] = 0.25 * (c00 + c10 + c01 + c11);
+}
+"""
+
+
 class ID3DBlobVtbl(ctypes.Structure):
     _fields_ = [
         ("QueryInterface", ctypes.c_void_p),
@@ -570,7 +671,7 @@ def main() -> None:
     vp_hlsl = "#define GP_HLSL 1\n" + kernels_src + "\n" + HLSL_VP_PROOF_PS_BODY
 
     src_hash = hashlib.sha256((kernels_src + HLSL_PAGE_HELPERS + HLSL_TILE_VM_CS_BODY + HLSL_RESAMPLE_AFFINE_CS_BODY +
-                               HLSL_VP_PROOF_PS_BODY).encode("utf-8")).hexdigest()
+                               HLSL_VP_PROOF_PS_BODY + HLSL_VP_STD_BODY + HLSL_LINE_BODY + HLSL_EDGE_MIP_CS_BODY).encode("utf-8")).hexdigest()
 
     dxbc_vm = compile_hlsl(vm_hlsl, "gp_tile_vm.hlsl", "main", "cs_5_0")
     print(f"  [OK] kDxbcGpTileVmCS (cs_5_0): {len(dxbc_vm)} bytes DXBC")
@@ -578,6 +679,16 @@ def main() -> None:
     print(f"  [OK] kDxbcGpResampleAffineCS (cs_5_0): {len(dxbc_rs)} bytes DXBC")
     dxbc_vp = compile_hlsl(vp_hlsl, "gp_vp_proof.hlsl", "main", "ps_5_0")
     print(f"  [OK] kVpProofPS (ps_5_0): {len(dxbc_vp)} bytes DXBC")
+    dxbc_vp_vs = compile_hlsl(HLSL_VP_STD_BODY, "gp_vp_std.hlsl", "VSMain", "vs_5_0")
+    print(f"  [OK] kVpVS (vs_5_0): {len(dxbc_vp_vs)} bytes DXBC")
+    dxbc_vp_ps = compile_hlsl(HLSL_VP_STD_BODY, "gp_vp_std.hlsl", "PSMain", "ps_5_0")
+    print(f"  [OK] kVpPS (ps_5_0): {len(dxbc_vp_ps)} bytes DXBC")
+    dxbc_ln_vs = compile_hlsl(HLSL_LINE_BODY, "gp_line.hlsl", "VSMain", "vs_5_0")
+    print(f"  [OK] kLineVS (vs_5_0): {len(dxbc_ln_vs)} bytes DXBC")
+    dxbc_ln_ps = compile_hlsl(HLSL_LINE_BODY, "gp_line.hlsl", "PSMain", "ps_5_0")
+    print(f"  [OK] kLinePS (ps_5_0): {len(dxbc_ln_ps)} bytes DXBC")
+    dxbc_em_cs = compile_hlsl(HLSL_EDGE_MIP_CS_BODY, "gp_edge_mip.hlsl", "CSMain", "cs_5_0")
+    print(f"  [OK] kEdgeMipCS (cs_5_0): {len(dxbc_em_cs)} bytes DXBC")
 
     parts = [
         "#pragma once",
@@ -594,6 +705,17 @@ def main() -> None:
         "",
         "// PR 2B: D3D11FlipPresenter vp_ps_ + Color Profile Proofing (N-4: straight RGB -> proof LUT -> checker)",
         format_c_array("kVpProofPS", dxbc_vp),
+        "",
+        "// Precompiled D3D11FlipPresenter viewport/overlay shaders + GpuPlaybackEngine edge-mip CS (0 runtime D3DCompile!)",
+        format_c_array("kVpVS", dxbc_vp_vs),
+        "",
+        format_c_array("kVpPS", dxbc_vp_ps),
+        "",
+        format_c_array("kLineVS", dxbc_ln_vs),
+        "",
+        format_c_array("kLinePS", dxbc_ln_ps),
+        "",
+        format_c_array("kEdgeMipCS", dxbc_em_cs),
         "",
         "} // namespace csp_turbo::gp::dxbc",
         "",

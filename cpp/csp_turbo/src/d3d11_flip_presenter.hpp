@@ -2542,120 +2542,20 @@ private:
     bool init_gpu_vp_shaders() noexcept {
         if (!dev_) return false;
         if (vp_vs_ && vp_ps_ && line_vs_ && line_ps_) return true;
-        if (!h_d3dcompiler_) h_d3dcompiler_ = LoadLibraryW(L"d3dcompiler_47.dll");
-        if (!h_d3dcompiler_) return false;
-        auto fn_compile = reinterpret_cast<PFN_D3DCompileFn>(GetProcAddress(h_d3dcompiler_, "D3DCompile"));
-        if (!fn_compile) return false;
 
-        static const char kVpShaderSrc[] = R"HLSL(
-cbuffer CanvasVpCB : register(b0) {
-    float4 m_row0;
-    float4 m_row1;
-    float4 geom;
-    float4 geom2;
-    float4 surround_rgb;
-    float4 checker_a;
-    float4 checker_b;
-};
-Texture2D g_canvas : register(t0);
-SamplerState g_sam_tri : register(s0);
-SamplerState g_sam_pt  : register(s1);
-
-float4 VSMain(uint vid : SV_VertexID) : SV_Position {
-    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);
-    return float4(p, 0.0, 1.0);
-}
-
-float4 PSMain(float4 pos : SV_Position) : SV_Target {
-    if (geom2.w > 0.5) {
-        return float4(surround_rgb.rgb, 1.0);
-    }
-    float dx = floor(pos.x) - geom.x;
-    float dy = floor(pos.y) - geom.y;
-    float u = m_row0.x * dx + m_row0.y * dy + m_row0.z;
-    float v = m_row1.x * dx + m_row1.y * dy + m_row1.z;
-    if (u < 0.0 || u >= geom2.x || v < 0.0 || v >= geom2.y) {
-        return float4(surround_rgb.rgb, 1.0);
-    }
-    if (checker_b.w > 1.5) {
-        return float4(1.0, 1.0, 1.0, 1.0); // blank-white view (+0x1330)
-    }
-    float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
-    // Issue #111 P1-3 + Bug D: bounds check and g_sam_pt use raw CSP canvas coords (u, v);
-    // g_sam_tri adds checker_a.w (D3D11 texel-center / AreaBox midpoint bias when half_px_center == 0)
-    // and clamps to [0.5, canvas - 0.5] with analytical affine gradients so border quads never bleed!
-    float u_c = clamp(u + checker_a.w, 0.5, max(0.5, geom2.x - 0.5));
-    float v_c = clamp(v + checker_a.w, 0.5, max(0.5, geom2.y - 0.5));
-    float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
-    float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
-    float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
-    float4 tex = (surround_rgb.w > 0.5)
-        ? g_canvas.SampleLevel(g_sam_pt, uv_raw, 0.0)
-        : g_canvas.SampleGrad(g_sam_tri, uv_tri, ddx_uv, ddy_uv);
-    if (tex.a < 0.996) {
-        int csz = max(1, (int)geom2.z);
-        int ix = (int)floor(pos.x) / csz;
-        int iy = (int)floor(pos.y) / csz;
-        float3 chk = (((ix ^ iy) & 1) != 0) ? checker_b.rgb : checker_a.rgb;
-        return float4(tex.rgb + chk * (1.0 - tex.a), 1.0);
-    }
-    return float4(tex.rgb, 1.0);
-}
-)HLSL";
-
-        static const char kLineShaderSrc[] = R"HLSL(
-cbuffer LineCB : register(b0) {
-    float inv_w;
-    float inv_h;
-    float pad0;
-    float pad1;
-};
-struct VSIn {
-    float2 pos  : POSITION;
-    float4 col  : COLOR;
-};
-struct PSIn {
-    float4 pos  : SV_Position;
-    float4 col  : COLOR;
-};
-PSIn VSMain(VSIn i) {
-    PSIn o;
-    o.pos = float4(i.pos.x * inv_w * 2.0 - 1.0, 1.0 - i.pos.y * inv_h * 2.0, 0.0, 1.0);
-    o.col = i.col;
-    return o;
-}
-float4 PSMain(PSIn i) : SV_Target {
-    return i.col;
-}
-)HLSL";
-
-        auto compile_stage = [&](const char* src, const char* entry, const char* target, ID3DBlob** out_blob) -> bool {
-            ID3DBlob* err = nullptr;
-            HRESULT hr = fn_compile(src, std::strlen(src), nullptr, nullptr, nullptr, entry, target, 0u, 0u, out_blob, &err);
-            if (err) err->Release();
-            if (FAILED(hr) || !*out_blob) {
-                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                return false;
-            }
-            return true;
-        };
-
-        ID3DBlob *b_vp_vs = nullptr, *b_vp_ps = nullptr, *b_ln_vs = nullptr, *b_ln_ps = nullptr;
-        bool ok = compile_stage(kVpShaderSrc, "VSMain", "vs_5_0", &b_vp_vs) &&
-                  compile_stage(kVpShaderSrc, "PSMain", "ps_5_0", &b_vp_ps) &&
-                  compile_stage(kLineShaderSrc, "VSMain", "vs_5_0", &b_ln_vs) &&
-                  compile_stage(kLineShaderSrc, "PSMain", "ps_5_0", &b_ln_ps);
-        if (ok) {
-            ok = SUCCEEDED(dev_->CreateVertexShader(b_vp_vs->GetBufferPointer(), b_vp_vs->GetBufferSize(), nullptr, &vp_vs_)) &&
-                 SUCCEEDED(dev_->CreatePixelShader(b_vp_ps->GetBufferPointer(), b_vp_ps->GetBufferSize(), nullptr, &vp_ps_)) &&
-                 SUCCEEDED(dev_->CreateVertexShader(b_ln_vs->GetBufferPointer(), b_ln_vs->GetBufferSize(), nullptr, &line_vs_)) &&
-                 SUCCEEDED(dev_->CreatePixelShader(b_ln_ps->GetBufferPointer(), b_ln_ps->GetBufferSize(), nullptr, &line_ps_));
-        }
+        // Precompiled build-time SM 5.0 DXBC (gp_shaders_dxbc.hpp): zero LoadLibrary("d3dcompiler_47.dll")
+        // and zero synchronous runtime D3DCompile() stalls on cold open or after idle reclaim!
+        bool ok =
+            SUCCEEDED(dev_->CreateVertexShader(csp_turbo::gp::dxbc::kVpVS, sizeof(csp_turbo::gp::dxbc::kVpVS), nullptr, &vp_vs_)) &&
+            SUCCEEDED(dev_->CreatePixelShader(csp_turbo::gp::dxbc::kVpPS, sizeof(csp_turbo::gp::dxbc::kVpPS), nullptr, &vp_ps_)) &&
+            SUCCEEDED(dev_->CreateVertexShader(csp_turbo::gp::dxbc::kLineVS, sizeof(csp_turbo::gp::dxbc::kLineVS), nullptr, &line_vs_)) &&
+            SUCCEEDED(dev_->CreatePixelShader(csp_turbo::gp::dxbc::kLinePS, sizeof(csp_turbo::gp::dxbc::kLinePS), nullptr, &line_ps_));
         if (ok) {
             D3D11_INPUT_ELEMENT_DESC ied[2]{};
             ied[0] = { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
             ied[1] = { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0 };
-            ok = SUCCEEDED(dev_->CreateInputLayout(ied, 2u, b_ln_vs->GetBufferPointer(), b_ln_vs->GetBufferSize(), &line_il_));
+            ok = SUCCEEDED(dev_->CreateInputLayout(
+                ied, 2u, csp_turbo::gp::dxbc::kLineVS, sizeof(csp_turbo::gp::dxbc::kLineVS), &line_il_));
         }
         if (ok && !vp_proof_ps_) {
             // PR 2B: precompiled (build-time, WARNINGS_ARE_ERRORS) proof variant of vp_ps_. Optional: when it
@@ -2665,10 +2565,6 @@ float4 PSMain(PSIn i) : SV_Target {
                 vp_proof_ps_ = nullptr;
             }
         }
-        if (b_vp_vs) b_vp_vs->Release();
-        if (b_vp_ps) b_vp_ps->Release();
-        if (b_ln_vs) b_ln_vs->Release();
-        if (b_ln_ps) b_ln_ps->Release();
 
         if (ok) {
             D3D11_BUFFER_DESC cbd{};
