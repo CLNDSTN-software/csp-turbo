@@ -3410,6 +3410,13 @@ public:
         cb.checker_b[2]    = static_cast<float>(p.checker_b_rgb[2]) * (1.0f / 255.0f);
         cb.checker_b[3]    = p.blank_white ? 2.0f : 1.0f;
         cb.proof[0]        = (p.proof_lut_srv != nullptr && p.proof_lut_n >= 2u) ? static_cast<float>(p.proof_lut_n) : 0.0f;
+        // Exact CSP E70/E70b separable Area-Box parameters:
+        //   proof[1] = box width F in composite-LOD texels (keep >= 1.0 when ms < 1.0 so Scrub LOD 1 stays smooth)
+        //   proof[2] = box origin offset (-0.5*F when half_px_center!=0, 0.0 when half_px_center==0)
+        const double eff_f = (vm.ms < 1.0) ? std::max(step_px, 1.0) : std::max(step_px, 1e-4);
+        cb.proof[1]        = static_cast<float>(eff_f);
+        cb.proof[2]        = (p.half_px_center != 0) ? static_cast<float>(-0.5 * eff_f) : 0.0f;
+        cb.proof[3]        = 0.0f;
         return cb;
     }
 
@@ -3494,6 +3501,18 @@ public:
         external_layer_vram_.store(bytes, std::memory_order_relaxed);
     }
     uint64_t external_layer_vram_bytes() const noexcept { return external_layer_vram_.load(std::memory_order_relaxed); }
+
+    // Headless test seam: borrow/unborrow a WARP D3D11 device without owning it.
+    void debug_borrow_device(ID3D11Device* d, ID3D11DeviceContext* c) noexcept {
+        dev_ = d;
+        ctx_ = c;
+    }
+    void debug_unborrow_device() noexcept {
+        release_size_resources();
+        release_gpu_vp_resources();
+        dev_ = nullptr;
+        ctx_ = nullptr;
+    }
 
 private:
     uint32_t render_gpu_viewport_to_mirror(
