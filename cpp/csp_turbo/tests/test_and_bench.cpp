@@ -21161,6 +21161,33 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             chk(gp::plan_layer(fin, gp::FeaturePolicy::pr1c_default()).inelig == gp::kIneligUnmatSpecial,
                 "Issue #93: eager masked raster child under keyframed folder stays Stock");
         }
+        {
+            // Monitor-matched refresh pacing helpers & topdown path labels (165Hz / 60Hz / 240Hz parity)
+            chk(clamp_monitor_refresh_hz(0u) == 60u && clamp_monitor_refresh_hz(29u) == 60u &&
+                clamp_monitor_refresh_hz(60u) == 60u && clamp_monitor_refresh_hz(75u) == 75u &&
+                clamp_monitor_refresh_hz(165u) == 165u && clamp_monitor_refresh_hz(999u) == 540u,
+                "clamp_monitor_refresh_hz preserves 60/75/165Hz without clamping 60Hz up to 120Hz");
+            chk(compute_vblank_pacer_period_us(60u) == 16666ULL &&
+                compute_vblank_pacer_period_us(165u) == 6060ULL &&
+                compute_vblank_pacer_period_us(240u) == 4166ULL,
+                "compute_vblank_pacer_period_us matches exact monitor refresh period");
+            chk(compute_vblank_fallback_us(165u) == 6060ULL &&
+                compute_vblank_fallback_us(240u) == 4166ULL &&
+                compute_vblank_fallback_us(60u) == 16666ULL,
+                "compute_vblank_fallback_us avoids +800us drift (165Hz -> 6060us instead of 145.8Hz)");
+            chk(std::strcmp(TopDownFrameTracer::topdown_path_name(0u), "GDI") == 0 &&
+                std::strcmp(TopDownFrameTracer::topdown_path_name(1u), "E71") == 0 &&
+                std::strcmp(TopDownFrameTracer::topdown_path_name(2u), "E72") == 0 &&
+                std::strcmp(TopDownFrameTracer::topdown_path_name(3u), "GPU") == 0 &&
+                std::strcmp(TopDownFrameTracer::topdown_path_name(4u), "E82") == 0 &&
+                std::strcmp(TopDownFrameTracer::topdown_path_name(5u), "E83") == 0,
+                "TopDownFrameTracer labels path 4=E82 and path 5=E83 instead of GDI");
+            const uint32_t det_hz = SmoothViewportEngine::detect_monitor_hz(nullptr);
+            chk(det_hz >= 30u && det_hz <= 540u,
+                "SmoothViewportEngine::detect_monitor_hz returns valid refresh rate");
+            chk(detect_external_frame_limiter_module() == nullptr,
+                "detect_external_frame_limiter_module returns null in clean test process");
+        }
         std::printf("  [PASS] E82 PlaybackLease UI-occlusion, HWND/offscreen, ScrubBurst, Issue #90 & Issue #93 tests\n");
     }
 

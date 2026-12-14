@@ -2379,7 +2379,10 @@ static std::atomic<bool>        g_cold_bench_reset_gp_vram{false};
 static E82ScrubBurstDetector    g_gpu_scrub_burst{};
 static std::atomic<uint64_t>    g_gpu_last_wheel_zoom_ms{0ULL};
 static std::atomic<uint64_t>    g_gpu_last_pan_zoom_ms{0ULL};
+static std::atomic<uint64_t>    g_gpu_vp_xform_active_until_ms{0ULL};
 static std::atomic<uint64_t>    g_gpu_last_brush_write_ms{0ULL};
+static std::atomic<uint64_t>    g_pacer_mon_refresh_ms{0ULL};
+static std::atomic<bool>        g_e82_ext_limiter_warned{false};
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
 static std::atomic<uint64_t> g_canvas_blit_count{0};
@@ -6188,8 +6191,13 @@ static void __fastcall detour_screen_blit(
     }
     if (is_canvas_blit && blit_hwnd && size_wh) {
         if (is_large_canvas_blit) {
-            g_canvas_last_blit_hwnd.store(reinterpret_cast<uintptr_t>(blit_hwnd), std::memory_order_relaxed);
+            const uintptr_t prev_h = g_canvas_last_blit_hwnd.exchange(
+                reinterpret_cast<uintptr_t>(blit_hwnd), std::memory_order_relaxed);
             g_canvas_blit_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            if (prev_h != reinterpret_cast<uintptr_t>(blit_hwnd)) {
+                const uint32_t hz = g_smooth_viewport.refresh_monitor_hz(blit_hwnd);
+                g_pacer_cached_mon_hz.store(clamp_monitor_refresh_hz(hz), std::memory_order_relaxed);
+            }
             if (dst_pt) {
                 g_layer_select_popup.note_canvas_viewport(blit_hwnd, dst_pt[0], dst_pt[1], size_wh[0], size_wh[1]);
             }
@@ -6562,9 +6570,44 @@ static void __fastcall detour_screen_blit(
                 tl_gpu_vp.is_playback_lease = false;
                 if (gp_pres) {
                     g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
-                    paint_notify.td.path    = 4u;
-                    paint_notify.td.copy_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.copy_us, 999999ULL));
-                    paint_notify.td.pres_us = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.present_us, 999999ULL));
+                    paint_notify.td.path       = 4u;
+                    paint_notify.td.copy_us    = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.copy_us, 999999ULL));
+                    paint_notify.td.pres_us    = static_cast<uint32_t>(std::min<uint64_t>(gp_tm.present_us, 999999ULL));
+                    paint_notify.td.dxgi_hr    = gp_tm.dxgi_hr;
+                    paint_notify.td.dxgi_p_cnt = gp_tm.dxgi_p_cnt;
+                    paint_notify.td.dxgi_p_ref = gp_tm.dxgi_p_ref;
+                    paint_notify.td.dxgi_s_ref = gp_tm.dxgi_s_ref;
+                    paint_notify.td.dxgi_sync_q = gp_tm.dxgi_sqpc;
+                    if (gp_tm.dxgi_sqpc > 0ULL) {
+                        g_pacer_last_vblank_qpc.store(gp_tm.dxgi_sqpc, std::memory_order_relaxed);
+                    }
+                    if (g_stats.playback_active_timers.load(std::memory_order_relaxed) == 0) {
+                        const uint64_t uq = rb_qpc_now();
+                        const uint64_t up = g_exact_pan_prev_qpc.exchange(uq, std::memory_order_relaxed);
+                        if (up > 0 && uq > up) {
+                            const uint64_t ugap = rb_qpc_to_us(uq - up);
+                            if (ugap > 0 && ugap <= 150000ULL) {
+                                const uint32_t uslot = g_exact_pan_ring_wr.fetch_add(1, std::memory_order_relaxed) & 127u;
+                                g_exact_pan_ring[uslot].store(static_cast<uint32_t>(ugap), std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                    if (gp_tm.present_us >= 10000ULL &&
+                        g_pacer_cached_mon_hz.load(std::memory_order_relaxed) >= 100u &&
+                        !g_e82_ext_limiter_warned.load(std::memory_order_relaxed)) {
+                        if (const char* lim = detect_external_frame_limiter_module()) {
+                            if (!g_e82_ext_limiter_warned.exchange(true, std::memory_order_acq_rel)) {
+                                FILE* df = nullptr;
+                                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                                    std::fprintf(df, "[E82-PACE] External frame limiter detected in process: %s (monitor=%uHz, present=%.2fms)\n",
+                                        lim,
+                                        g_pacer_cached_mon_hz.load(std::memory_order_relaxed),
+                                        static_cast<double>(gp_tm.present_us) / 1000.0);
+                                    std::fclose(df);
+                                }
+                            }
+                        }
+                    }
                     const bool wholly_inside_scope =
                         has_blit_rc &&
                         blit_rc.left   >= scope_rc.x0 && blit_rc.top    >= scope_rc.y0 &&
@@ -7047,7 +7090,9 @@ static void __fastcall detour_invalidate_rect_inner(void* pw_win, const int32_t*
     const bool lmb_dn = is_ui_thread ? tl_ui_lmb_dn   : false;
     const bool mmb_dn = is_ui_thread ? tl_ui_mmb_dn   : false;
     const bool spc_dn = is_ui_thread ? tl_ui_space_dn : false;
-    const bool active_pan_drag = (mmb_dn || (lmb_dn && spc_dn));
+    const bool vp_xform_recent = is_ui_thread && !timeline_3d_state().is_brush_down_active() &&
+        (GetTickCount64() <= g_gpu_vp_xform_active_until_ms.load(std::memory_order_relaxed));
+    const bool active_pan_drag = (mmb_dn || (lmb_dn && spc_dn) || g_smooth_viewport.is_animating() || vp_xform_recent);
 
     // Engine 75v3 (v3.7.50, Experimental): Active-Brush & Fast-Hover Ruler-Tick BBox Bloat Guard
     // Defers 1x14 / 14x1 ruler hairline cursor ticks during active brush strokes AND fast canvas hover
@@ -7132,9 +7177,8 @@ static void __fastcall detour_invalidate_rect_inner(void* pw_win, const int32_t*
             inv_qpc_now = rb_qpc_now();
             if (inv_qpc_now > ps_q) {
                 const uint64_t since_start_us = ((inv_qpc_now - ps_q) * 1000000ULL) / s_inv_qpc_freq;
-                uint32_t mon_hz = g_pacer_cached_mon_hz.load(std::memory_order_relaxed);
-                if (mon_hz < 120u) mon_hz = 120u;
-                const uint64_t period_us = 1000000ULL / static_cast<uint64_t>(mon_hz);
+                const uint32_t mon_hz = clamp_monitor_refresh_hz(g_pacer_cached_mon_hz.load(std::memory_order_relaxed));
+                const uint64_t period_us = compute_vblank_pacer_period_us(mon_hz);
                 if (g_vblank_dirty_pacer.should_defer(since_start_us, period_us)) {
                     g_vblank_dirty_pacer.accumulate(rect[0], rect[1], rect[2], rect[3]);
                     deferred_for_vblank = true;
@@ -9933,6 +9977,9 @@ static void __fastcall detour_canvas_set_zoom(
     int32_t         is_relative,
     const int32_t*  anchor_pt
 ) {
+    const uint64_t now_ms = GetTickCount64();
+    g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
+    g_gpu_vp_xform_active_until_ms.store(now_ms + 220ULL, std::memory_order_relaxed);
     g_smooth_viewport.on_set_zoom(
         g_orig_canvas_set_zoom,
         view_sp,
@@ -9951,6 +9998,9 @@ static void __fastcall detour_canvas_set_rot(
     double          angle_deg,
     int32_t         is_relative
 ) {
+    const uint64_t now_ms = GetTickCount64();
+    g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
+    g_gpu_vp_xform_active_until_ms.store(now_ms + 220ULL, std::memory_order_relaxed);
     const bool live = g_live_enabled.load(std::memory_order_relaxed);
     g_smooth_viewport.on_set_rotation(
         g_orig_canvas_set_rot,
@@ -9974,6 +10024,9 @@ static void __fastcall detour_rotate_tool_down(
     void*    event_ctx,
     int32_t* out_handled
 ) {
+    const uint64_t now_ms = GetTickCount64();
+    g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
+    g_gpu_vp_xform_active_until_ms.store(now_ms + 220ULL, std::memory_order_relaxed);
     const bool en = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.rotate_from_drag_start;
     g_smooth_viewport.on_rotate_tool_mouse_down(tool_state, event_ctx, en);
     g_orig_rotate_tool_down(tool_state, event_ctx, out_handled);
@@ -9983,6 +10036,9 @@ static void __fastcall detour_rotate_tool_drag(
     void* tool_state,
     void* event_ctx
 ) {
+    const uint64_t now_ms = GetTickCount64();
+    g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
+    g_gpu_vp_xform_active_until_ms.store(now_ms + 220ULL, std::memory_order_relaxed);
     const bool en = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.rotate_from_drag_start;
     SmoothViewportEngine::ScopedRotateToolDrag drag_guard(&g_smooth_viewport, tool_state, event_ctx, en);
     g_orig_rotate_tool_drag(tool_state, event_ctx);
@@ -11122,7 +11178,10 @@ static void __fastcall detour_canvas_ruler_rebuild(void* self, const void* bg_co
     // Note: CanvasRulerView paints BEFORE CanvasViewRenderer::Paint in the widget tree, so check
     // active pan/zoom/rotate + g_gpu_vp_last_bypass_ms instead of tl_gpu_vp.active!
     const bool is_ui = (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
-    const bool active_pan_zoom_rot = is_ui && ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn);
+    const bool active_pan_zoom_rot = is_ui && !timeline_3d_state().is_brush_down_active() && (
+        (tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn ||
+        g_smooth_viewport.is_animating() ||
+        (GetTickCount64() <= g_gpu_vp_xform_active_until_ms.load(std::memory_order_relaxed)));
     if (active_pan_zoom_rot && self &&
         (g_gpu_vp_last_bypass_ms.load(std::memory_order_relaxed) != 0ULL) &&
         !g_gpu_vp_need_cpu_settle.load(std::memory_order_relaxed) &&
@@ -11277,6 +11336,16 @@ static void capture_smart_fill_viewport_transform_seh(void* self, void* canvas_d
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+static bool read_canvas_view_matrix6_seh(const void* self, double out_m[6]) noexcept {
+    if (!self || !out_m) return false;
+    __try {
+        std::memcpy(out_m, reinterpret_cast<const uint8_t*>(self) + 0xC8, sizeof(double) * 6u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, const int32_t* dirty_cli_rect) {
     g_gpu_vp_calls.fetch_add(1, std::memory_order_relaxed);
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
@@ -11285,9 +11354,30 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
     // Engine 82 (Experimental): Full GPU Playback & Interactive Compositor (Playback, Scrub, Pan/Zoom/Rotate, Live Brush)
     // Tracks the active main CanvasViewRenderer on idle paints, renders eligible frames directly on the GPU
     // (zero CPU compositing), and skips Navigator sub-view paints while active.
-    const bool active_pan_zoom_rot = is_ui && ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn);
+    const uint64_t now_gp_ms_pre = GetTickCount64();
+    bool vp_matrix_moved = false;
+    if (is_ui && self && dirty_cli_rect && !timeline_3d_state().is_brush_down_active()) {
+        const int64_t dw = static_cast<int64_t>(dirty_cli_rect[2]) - static_cast<int64_t>(dirty_cli_rect[0]);
+        const int64_t dh = static_cast<int64_t>(dirty_cli_rect[3]) - static_cast<int64_t>(dirty_cli_rect[1]);
+        if (dw > 0 && dh > 0 && dw * dh >= 262144LL) {
+            double cur_m6[6]{};
+            if (read_canvas_view_matrix6_seh(self, cur_m6)) {
+                static thread_local const void* tl_prev_vp_self = nullptr;
+                static thread_local double      tl_prev_vp_m6[6]{};
+                if (tl_prev_vp_self == self && std::memcmp(cur_m6, tl_prev_vp_m6, sizeof(cur_m6)) != 0) {
+                    vp_matrix_moved = true;
+                }
+                tl_prev_vp_self = self;
+                std::memcpy(tl_prev_vp_m6, cur_m6, sizeof(cur_m6));
+            }
+        }
+    }
+    const bool active_pan_zoom_rot = is_ui && !timeline_3d_state().is_brush_down_active() && (
+        (tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn ||
+        vp_matrix_moved ||
+        (now_gp_ms_pre <= g_gpu_vp_xform_active_until_ms.load(std::memory_order_relaxed)));
     if (is_ui && self && canvas_dc && dirty_cli_rect && !tl_gpu_vp.active) {
-        const uint64_t now_gp_ms = GetTickCount64();
+        const uint64_t now_gp_ms = now_gp_ms_pre;
         const bool pb_active =
             (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 || tl_play_start.active) &&
             !g_playback_scrub.is_dragging() &&
@@ -11299,8 +11389,11 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
             g_gpu_scrub_burst.is_burst_active(now_gp_ms)
         );
-        if (active_pan_zoom_rot) {
+        if (active_pan_zoom_rot && !sf_active && !scrub_active) {
             g_gpu_last_pan_zoom_ms.store(now_gp_ms, std::memory_order_relaxed);
+            if (vp_matrix_moved) {
+                g_gpu_vp_xform_active_until_ms.store(now_gp_ms + 220ULL, std::memory_order_relaxed);
+            }
         }
         const uint64_t last_wheel_ms = g_gpu_last_wheel_zoom_ms.load(std::memory_order_relaxed);
         const uint64_t last_pz_ms    = g_gpu_last_pan_zoom_ms.load(std::memory_order_relaxed);
@@ -11887,8 +11980,17 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             // CSP's native WT_PACKET while dropping OS moves (and resetting at >14ms frames),
             // causing violent cursor ping-pong & canvas jumping during View Zoom & Rotate!
             // Engine 74 (StylusInputUncapper @ PWInputStabilizer::PushPoint) stays 100% active.
-            if (mm == WM_DISPLAYCHANGE || mm == 0x02E0u) {
-                g_wt_motion_bridge.reset_calibration();
+            if (mm == WM_DISPLAYCHANGE || mm == 0x02E0u || mm == WM_EXITSIZEMOVE ||
+                (mm == WM_MOVE && cur_tick_ms >= g_pacer_mon_refresh_ms.load(std::memory_order_relaxed) + 250ULL)) {
+                if (mm == WM_DISPLAYCHANGE || mm == 0x02E0u) {
+                    g_wt_motion_bridge.reset_calibration();
+                }
+                g_pacer_mon_refresh_ms.store(cur_tick_ms, std::memory_order_relaxed);
+                HWND hz_h = canvas_h_cur ? canvas_h_cur : msg->hwnd;
+                if (hz_h && IsWindow(hz_h)) {
+                    const uint32_t hz = g_smooth_viewport.refresh_monitor_hz(hz_h);
+                    g_pacer_cached_mon_hz.store(clamp_monitor_refresh_hz(hz), std::memory_order_relaxed);
+                }
             }
 
             // v3.7.45 / v3.7.50 Engine 69v3 & Engine 75v3: Flush deferred VBlank / ruler-tick / chrome rects cleanly.
@@ -12530,7 +12632,9 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             dm != WM_KEYDOWN && dm != WM_SYSKEYDOWN && dm != WM_KEYUP && dm != WM_SYSKEYUP && dm != WM_CHAR &&
             dm != WM_QUIT && dm != WM_CLOSE && dm != WM_DESTROY && dm != WM_NCDESTROY;
         const bool active_pan_zoom_e69 =
-            (tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || g_smooth_viewport.is_animating();
+            !timeline_3d_state().is_brush_down_active() &&
+            ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || g_smooth_viewport.is_animating() ||
+             (GetTickCount64() <= g_gpu_vp_xform_active_until_ms.load(std::memory_order_relaxed)));
         const bool worth_post =
             safe_msg &&
             active_pan_zoom_e69 &&
@@ -12609,7 +12713,9 @@ static void e69_maybe_flush_after_dispatch(const MSG* msg, bool from_post_dispat
     // and added stylus lag; let Win32 native WM_PAINT + Engine 71 (0.17ms brush / 1.44ms full)
     // handle drawing with zero extra latency, and restrict E69 strictly to active pan/zoom drags.
     const bool active_pan_zoom =
-        (tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || g_smooth_viewport.is_animating();
+        !timeline_3d_state().is_brush_down_active() &&
+        ((tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || g_smooth_viewport.is_animating() ||
+         (GetTickCount64() <= g_gpu_vp_xform_active_until_ms.load(std::memory_order_relaxed)));
     if (!WmTimerStarvationGuard::e69_should_pace_message(active_pan_zoom, pm_id)) {
         return;
     }
@@ -12636,9 +12742,8 @@ static void e69_maybe_flush_after_dispatch(const MSG* msg, bool from_post_dispat
     const uint64_t since_end_us = (pe_q > 0 && now_q > pe_q)
         ? (((now_q - pe_q) * 1000000ULL) / static_cast<uint64_t>(s_e69_qpc_freq))
         : 100000ULL;
-    uint32_t mon_hz = g_pacer_cached_mon_hz.load(std::memory_order_relaxed);
-    if (mon_hz < 120u) mon_hz = 120u;
-    const uint64_t period_us  = 1000000ULL / static_cast<uint64_t>(mon_hz);
+    const uint32_t mon_hz = clamp_monitor_refresh_hz(g_pacer_cached_mon_hz.load(std::memory_order_relaxed));
+    const uint64_t period_us  = compute_vblank_pacer_period_us(mon_hz);
     const uint64_t period_qpc = static_cast<uint64_t>(s_e69_qpc_freq) / static_cast<uint64_t>(mon_hz);
 
     bool new_vblank_cycle = false;
@@ -12658,7 +12763,7 @@ static void e69_maybe_flush_after_dispatch(const MSG* msg, bool from_post_dispat
         (((now_q - last_82_q) * 1000000ULL) / static_cast<uint64_t>(s_e69_qpc_freq)) <= 2000ULL);
     const bool is_vblank_pulse = (pm_id == 0x8002u);
     const uint64_t vblank_target_us = (period_us > 2200ULL) ? (period_us - 1600ULL) : (period_us / 2ULL);
-    const uint64_t fallback_us      = std::min<uint64_t>(period_us + 800ULL, 8000ULL);
+    const uint64_t fallback_us      = compute_vblank_fallback_us(mon_hz);
     const bool should_flush =
         ((is_vblank_pulse || new_vblank_cycle) && since_start_us >= vblank_target_us) ||
         (recent_8002 && since_start_us >= (period_us / 2ULL)) ||
@@ -13350,7 +13455,7 @@ static void write_wave_b_stats_file() noexcept {
                     uint32_t hz = 0u;
                     if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
                         hz = dm.dmDisplayFrequency;
-                        if (hz >= 60u && hz <= 540u) {
+                        if (hz >= 30u && hz <= 540u) {
                             g_pacer_cached_mon_hz.store(hz, std::memory_order_relaxed);
                         }
                     }
@@ -13362,7 +13467,8 @@ static void write_wave_b_stats_file() noexcept {
                 }
             }
         }
-        std::fprintf(f, "v376_canvas_pacing: phys_cores=%u workers=%u l3_mb=%.1f fg_1ms=%d dispatches=%llu warm=%llu cold=%llu inline_c2=%llu blits=%llu avg_blit_ms=%.2f all_fps=%.1f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f last_blit=%dx%d mon=%s\n",
+        const char* ext_lim = detect_external_frame_limiter_module();
+        std::fprintf(f, "v376_canvas_pacing: phys_cores=%u workers=%u l3_mb=%.1f fg_1ms=%d dispatches=%llu warm=%llu cold=%llu inline_c2=%llu blits=%llu avg_blit_ms=%.2f all_fps=%.1f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f last_blit=%dx%d mon=%s ext_limiter=%s\n",
             detect_physical_core_count(),
             g_fast_canvas_pool.worker_count(),
             static_cast<double>(detect_l3_cache_bytes()) / (1024.0 * 1024.0),
@@ -13379,7 +13485,8 @@ static void write_wave_b_stats_file() noexcept {
             nonpb_fps,
             g_canvas_last_blit_w.load(std::memory_order_relaxed),
             g_canvas_last_blit_h.load(std::memory_order_relaxed),
-            mon_tag);
+            mon_tag,
+            ext_lim ? ext_lim : "none");
         {
             const uint64_t t_blits = g_ab_blit_count[1].load(std::memory_order_relaxed);
             const uint64_t t_bus   = g_ab_blit_total_us[1].load(std::memory_order_relaxed);
