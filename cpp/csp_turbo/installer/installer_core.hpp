@@ -33,6 +33,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,6 +49,7 @@ struct CspInstallInfo {
     std::wstring exe_path;
     std::wstring plugin_dir;
     std::wstring plugin_dll_path;
+    std::wstring data_dir;           // where CSP-Turbo keeps csp_turbo.ini/history/actions/logs (mirrors turbo_paths.hpp)
 
     bool         exe_exists = false;
     std::wstring exe_version;
@@ -73,6 +75,16 @@ struct InstallOptions {
     bool         remove_user_data = false;
     bool         is_test_sandbox = false;
     bool         elevated_child_only = false; // only touch privileged PlugIn\PAINT + HKLM Uninstall
+};
+
+// Outcome of a user-data cleanup pass. Every count reflects what is really left on disk.
+struct CleanupReport {
+    size_t       removed = 0;
+    size_t       failed = 0;           // items still on disk that could not be removed or scheduled
+    size_t       reboot_scheduled = 0; // items queued for deletion at next restart (elevated only)
+    bool         refused = false;      // target folder failed the safety check; nothing was touched
+    std::wstring first_failure;
+    std::wstring relocated_self;       // where a running setup exe was moved out of the data folder
 };
 
 struct OperationResult {
@@ -659,6 +671,28 @@ inline bool probe_dir_writable(const std::wstring& dir) {
     return false;
 }
 
+// Same writability test CSP-Turbo itself uses at startup (turbo_paths.hpp dir_is_writable):
+// the folder must already exist and accept a new file. GetTempFileNameW creates a uniquely
+// named probe file which is deleted right away, so no CSP file is ever opened or changed.
+inline bool turbo_dir_is_writable(const std::wstring& dir) {
+    std::wstring d = trim_trailing_slashes(dir);
+    if (d.empty() || !is_directory(d)) return false;
+    wchar_t probe[MAX_PATH] = {};
+    if (GetTempFileNameW(d.c_str(), L"cst", 0, probe) == 0) return false;
+    DeleteFileW(probe);
+    return true;
+}
+
+// Mirrors turbo_paths.hpp: an installed CSP-Turbo.dll keeps its data (csp_turbo.ini, history,
+// actions, logs, DISABLED) inside PlugIn\PAINT whenever that folder is writable for the user,
+// and in the per-user LocalAppData folder otherwise. Call this un-elevated: an elevated process
+// sees Program Files as writable although CSP (un-elevated) does not.
+inline std::wstring resolve_turbo_data_dir(const std::wstring& plugin_dir, const std::wstring& user_data_dir = {}) {
+    std::wstring pd = trim_trailing_slashes(plugin_dir);
+    if (!pd.empty() && turbo_dir_is_writable(pd)) return pd;
+    return user_data_dir.empty() ? get_default_user_data_dir() : trim_trailing_slashes(user_data_dir);
+}
+
 inline CspInstallInfo inspect_csp_target(const std::wstring& dir,
                                          const std::wstring& user_data_dir = {},
                                          bool skip_running_check = false) {
@@ -686,8 +720,13 @@ inline CspInstallInfo inspect_csp_target(const std::wstring& dir,
 
     info.disabled_flag_plugin = path_exists(join_path(info.plugin_dir, L"DISABLED"));
     std::wstring udir = user_data_dir.empty() ? get_default_user_data_dir() : user_data_dir;
-    if (!udir.empty()) {
-        info.disabled_flag_local = path_exists(join_path(udir, L"DISABLED"));
+    info.data_dir = resolve_turbo_data_dir(info.plugin_dir, udir);
+    // CSP-Turbo honours both PlugIn\PAINT\DISABLED and <data_dir>\DISABLED; the per-user folder
+    // is checked too in case the plugin folder's writability changed since the flag was written.
+    if (!udir.empty() && path_exists(join_path(udir, L"DISABLED"))) info.disabled_flag_local = true;
+    if (!info.data_dir.empty() && to_lower_ascii(info.data_dir) != to_lower_ascii(info.plugin_dir) &&
+        path_exists(join_path(info.data_dir, L"DISABLED"))) {
+        info.disabled_flag_local = true;
     }
 
     info.csp_running = skip_running_check ? false : is_clip_studio_paint_running(info.plugin_dll_path);
@@ -922,41 +961,256 @@ inline OperationResult install_payload(HMODULE hMod, const InstallOptions& opt, 
     return res;
 }
 
-inline void remove_user_data_folder(const std::wstring& udir) {
-    if (udir.empty() || !is_directory(udir)) return;
-    std::wstring self_low = to_lower_ascii(get_self_exe_path());
-    std::error_code ec;
-    // Remove everything we can immediately; if this setup EXE itself lives inside udir,
-    // schedule its deletion on next reboot so Windows doesn't fail the whole cleanup.
-    for (auto it = fs::recursive_directory_iterator(fs::path(udir), fs::directory_options::skip_permission_denied, ec);
-         it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        (void)it;
+// ---------------------------------------------------------------------------
+// User-data cleanup (non-throwing, never follows junctions/symlinks)
+// ---------------------------------------------------------------------------
+
+inline bool path_is_reparse_point(const std::wstring& p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+inline void note_cleanup_failure(CleanupReport& rep, const std::wstring& p) {
+    ++rep.failed;
+    if (rep.first_failure.empty()) rep.first_failure = p;
+}
+
+inline bool path_is_inside(const std::wstring& child, const std::wstring& parent) {
+    std::wstring c = to_lower_ascii(trim_trailing_slashes(child));
+    std::wstring p = to_lower_ascii(trim_trailing_slashes(parent));
+    if (p.empty() || c.size() <= p.size()) return false;
+    return c.compare(0, p.size(), p) == 0 && (c[p.size()] == L'\\' || c[p.size()] == L'/');
+}
+
+// A folder that may be wiped wholesale: never a drive root or a top-level folder, never a
+// Clip Studio PlugIn\PAINT folder (other plugins live there) or one containing it, and never
+// a reparse point.
+inline bool is_safe_user_data_dir(const std::wstring& udir, const std::wstring& plugin_dir = {}) {
+    std::wstring u = trim_trailing_slashes(udir);
+    if (u.size() < 4) return false;
+    fs::path up(u);
+    if (!up.is_absolute() || !up.has_relative_path()) return false;
+    if (!up.relative_path().has_parent_path()) return false; // e.g. C:\Users is too shallow
+    std::wstring low = to_lower_ascii(u);
+    const std::wstring tail = L"\\plugin\\paint";
+    if (low.size() >= tail.size() && low.compare(low.size() - tail.size(), tail.size(), tail) == 0) return false;
+    if (!plugin_dir.empty()) {
+        std::wstring pd = trim_trailing_slashes(plugin_dir);
+        if (low == to_lower_ascii(pd) || path_is_inside(pd, u)) return false;
     }
-    // Bottom-up remove
-    std::vector<fs::path> dirs;
-    std::vector<fs::path> files;
-    for (const auto& entry : fs::recursive_directory_iterator(fs::path(udir), fs::directory_options::skip_permission_denied, ec)) {
-        if (entry.is_directory(ec)) dirs.push_back(entry.path());
-        else files.push_back(entry.path());
-    }
-    for (const auto& f : files) {
-        std::wstring wp = f.wstring();
-        if (to_lower_ascii(wp) == self_low) {
-            MoveFileExW(wp.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        } else {
-            SetFileAttributesW(wp.c_str(), FILE_ATTRIBUTE_NORMAL);
-            DeleteFileW(wp.c_str());
+    if (path_is_reparse_point(u)) return false;
+    return true;
+}
+
+inline std::wstring make_relocation_temp_path() {
+    wchar_t temp_dir[MAX_PATH] = {};
+    DWORD n = GetTempPathW(MAX_PATH, temp_dir);
+    if (n == 0 || n >= MAX_PATH) return {};
+    wchar_t name[128];
+    swprintf_s(name, L"CSP-Turbo-Setup.removed.%lu.%llu.exe",
+               static_cast<unsigned long>(GetCurrentProcessId()),
+               static_cast<unsigned long long>(GetTickCount64()));
+    return join_path(temp_dir, name);
+}
+
+// A running setup exe cannot be deleted, but Windows allows renaming it. Move it out of the
+// data folder into %TEMP% (same volume, no copy) so the folder itself can be removed now.
+// Elevated: also queue the moved file for deletion at next restart. Un-elevated: it stays in
+// %TEMP% (cleared by Storage Sense / Disk Cleanup) instead of in the per-user data folder.
+inline bool relocate_running_exe(const std::wstring& exe_path, CleanupReport& rep) {
+    std::wstring tmp = make_relocation_temp_path();
+    if (!tmp.empty() && MoveFileExW(exe_path.c_str(), tmp.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        rep.relocated_self = tmp;
+        ++rep.removed;
+        if (is_process_elevated() && MoveFileExW(tmp.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+            ++rep.reboot_scheduled;
         }
+        return true;
     }
-    std::sort(dirs.begin(), dirs.end(), [](const fs::path& a, const fs::path& b) {
-        return a.wstring().size() > b.wstring().size();
-    });
+    if (is_process_elevated() && MoveFileExW(exe_path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+        ++rep.reboot_scheduled;
+        return true;
+    }
+    return false;
+}
+
+inline void delete_file_for_cleanup(const std::wstring& p, const std::wstring& self_low, CleanupReport& rep) {
+    if (!self_low.empty() && to_lower_ascii(p) == self_low) {
+        if (!relocate_running_exe(p, rep)) note_cleanup_failure(rep, p);
+        return;
+    }
+    SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (DeleteFileW(p.c_str()) || !path_exists(p)) {
+        ++rep.removed;
+    } else {
+        note_cleanup_failure(rep, p);
+    }
+}
+
+inline void remove_link_for_cleanup(const std::wstring& p, CleanupReport& rep) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    BOOL ok = (a & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(p.c_str()) : DeleteFileW(p.c_str());
+    if (ok) ++rep.removed; else note_cleanup_failure(rep, p);
+}
+
+// Removes `root` and everything below it without throwing. Junctions and symlinks are removed
+// as links only: their targets are never entered or deleted.
+inline void remove_tree_for_cleanup(const std::wstring& root, const std::wstring& self_low, CleanupReport& rep) {
+    std::wstring r = trim_trailing_slashes(root);
+    if (r.empty() || GetFileAttributesW(r.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    if (path_is_reparse_point(r)) {
+        remove_link_for_cleanup(r, rep);
+        return;
+    }
+    if (!is_directory(r)) {
+        delete_file_for_cleanup(r, self_low, rep);
+        return;
+    }
+
+    std::vector<std::wstring> files;
+    std::vector<std::wstring> dirs;
+    std::vector<std::wstring> links;
+    std::error_code ec;
+    fs::recursive_directory_iterator it(fs::path(r), fs::directory_options::skip_permission_denied, ec);
+    const fs::recursive_directory_iterator end_it;
+    while (!ec && it != end_it) {
+        std::wstring p = it->path().wstring();
+        if (path_is_reparse_point(p)) {
+            it.disable_recursion_pending();
+            links.push_back(p);
+        } else {
+            std::error_code dec;
+            if (it->is_directory(dec)) dirs.push_back(p);
+            else files.push_back(p);
+        }
+        it.increment(ec);
+    }
+    // If enumeration stopped early, whatever is left makes the final RemoveDirectoryW fail
+    // and is reported below.
+
+    for (const auto& l : links) remove_link_for_cleanup(l, rep);
+    for (const auto& f : files) delete_file_for_cleanup(f, self_low, rep);
+    std::sort(dirs.begin(), dirs.end(), [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
     for (const auto& d : dirs) {
-        RemoveDirectoryW(d.c_str());
+        SetFileAttributesW(d.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+        if (RemoveDirectoryW(d.c_str())) ++rep.removed;
+        // a dir left non-empty here is the consequence of a failure counted above
     }
-    if (!RemoveDirectoryW(udir.c_str())) {
-        MoveFileExW(udir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    SetFileAttributesW(r.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+    if (RemoveDirectoryW(r.c_str()) || !is_directory(r)) {
+        ++rep.removed;
+    } else if (rep.failed == 0 && rep.reboot_scheduled > 0 &&
+               MoveFileExW(r.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+        ++rep.reboot_scheduled; // only reboot-queued items remain; the empty folder follows them
+    } else if (rep.failed == 0) {
+        note_cleanup_failure(rep, r);
     }
+}
+
+// Wipes the whole per-user data folder (LocalAppData\CSP-Turbo or a test override),
+// including the cached setup exe even while it is the running uninstaller.
+inline CleanupReport remove_user_data_folder(const std::wstring& udir,
+                                             const std::wstring& self_path = get_self_exe_path(),
+                                             const std::wstring& plugin_dir = {}) {
+    CleanupReport rep;
+    std::wstring u = trim_trailing_slashes(udir);
+    if (u.empty() || GetFileAttributesW(u.c_str()) == INVALID_FILE_ATTRIBUTES) return rep;
+    if (!is_safe_user_data_dir(u, plugin_dir)) {
+        rep.refused = true;
+        note_cleanup_failure(rep, u);
+        return rep;
+    }
+    remove_tree_for_cleanup(u, to_lower_ascii(self_path), rep);
+    return rep;
+}
+
+// CSP-Turbo's own files inside PlugIn\PAINT (see turbo_paths.hpp). Everything else there
+// belongs to Clip Studio Paint or other plugins and is never touched.
+inline bool is_turbo_owned_plugin_file(const std::wstring& name) {
+    std::wstring n = to_lower_ascii(name);
+    if (n == L"disabled" || n == L"csp-turbo.dll.setup.tmp") return true;
+    const std::wstring prefix = L"csp_turbo";
+    if (n.size() < prefix.size() + 4 || n.compare(0, prefix.size(), prefix) != 0) return false;
+    for (const wchar_t* ext : { L".ini", L".log", L".tmp" }) {
+        size_t el = std::wcslen(ext);
+        if (n.compare(n.size() - el, el, ext) == 0) return true;
+    }
+    return false;
+}
+
+inline const std::array<const wchar_t*, 3>& turbo_owned_plugin_subdirs() {
+    static const std::array<const wchar_t*, 3> k = { L"history", L"actions", L"logs" };
+    return k;
+}
+
+// Symbol maps CSP-Turbo caches in <data_dir>\profiles are named csp_<8 hex>.map.
+inline bool is_turbo_symbol_map_name(const std::wstring& name) {
+    std::wstring n = to_lower_ascii(name);
+    if (n.size() != 16 || n.compare(0, 4, L"csp_") != 0 || n.compare(12, 4, L".map") != 0) return false;
+    for (size_t i = 4; i < 12; ++i) {
+        wchar_t c = n[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+    }
+    return true;
+}
+
+// Surgical removal of CSP-Turbo data from a writable PlugIn\PAINT folder. The folder itself,
+// Clip Studio Paint's files and any other plugin's files stay exactly as they are.
+inline CleanupReport remove_turbo_data_from_plugin_dir(const std::wstring& plugin_dir) {
+    CleanupReport rep;
+    std::wstring pd = trim_trailing_slashes(plugin_dir);
+    if (pd.empty() || !is_directory(pd) || path_is_reparse_point(pd)) return rep;
+
+    std::error_code ec;
+    std::vector<std::wstring> owned_files;
+    for (fs::directory_iterator it(fs::path(pd), fs::directory_options::skip_permission_denied, ec), end_it;
+         !ec && it != end_it; it.increment(ec)) {
+        std::error_code dec;
+        if (it->is_directory(dec)) continue;
+        if (is_turbo_owned_plugin_file(it->path().filename().wstring())) owned_files.push_back(it->path().wstring());
+    }
+    for (const auto& f : owned_files) delete_file_for_cleanup(f, {}, rep);
+
+    for (const wchar_t* sub : turbo_owned_plugin_subdirs()) {
+        remove_tree_for_cleanup(join_path(pd, sub), {}, rep);
+    }
+
+    std::wstring prof = join_path(pd, L"profiles");
+    if (is_directory(prof) && !path_is_reparse_point(prof)) {
+        std::vector<std::wstring> maps;
+        std::error_code pec;
+        for (fs::directory_iterator it(fs::path(prof), fs::directory_options::skip_permission_denied, pec), end_it;
+             !pec && it != end_it; it.increment(pec)) {
+            std::error_code dec;
+            if (!it->is_directory(dec) && is_turbo_symbol_map_name(it->path().filename().wstring())) {
+                maps.push_back(it->path().wstring());
+            }
+        }
+        for (const auto& m : maps) delete_file_for_cleanup(m, {}, rep);
+        if (!maps.empty()) RemoveDirectoryW(prof.c_str()); // only succeeds when nothing else is in it
+    }
+    return rep;
+}
+
+inline void merge_cleanup_report(CleanupReport& into, const CleanupReport& from) {
+    into.removed += from.removed;
+    into.reboot_scheduled += from.reboot_scheduled;
+    into.refused = into.refused || from.refused;
+    if (from.failed) {
+        into.failed += from.failed;
+        if (into.first_failure.empty()) into.first_failure = from.first_failure;
+    }
+    if (into.relocated_self.empty()) into.relocated_self = from.relocated_self;
+}
+
+inline void apply_cleanup_failure(OperationResult& res, const CleanupReport& rep) {
+    res.ok = false;
+    res.error_title = L"CSP-Turbo was removed, but some data was left behind";
+    wchar_t buf[64];
+    swprintf_s(buf, L"Could not delete %zu item(s), e.g. ", rep.failed);
+    res.error_detail = std::wstring(buf) + rep.first_failure + L". Close programs using it and retry.";
 }
 
 inline OperationResult uninstall_payload(const InstallOptions& opt, const ProgressCallback& progress = nullptr) {
@@ -999,10 +1253,28 @@ inline OperationResult uninstall_payload(const InstallOptions& opt, const Progre
         remove_uninstall_entries();
     }
 
-    if (opt.remove_user_data && !opt.elevated_child_only) {
+    if (opt.remove_user_data) {
         report(85, L"Removing settings, Actions+, and Time-Travel data...");
         std::wstring udir = opt.user_data_dir.empty() ? get_default_user_data_dir() : opt.user_data_dir;
-        remove_user_data_folder(udir);
+        // CSP-Turbo data inside PlugIn\PAINT (writable CSP installs). The elevated child does this
+        // part because only it can write there on a Program Files install.
+        CleanupReport rep = remove_turbo_data_from_plugin_dir(plugin_dir);
+        if (!opt.elevated_child_only) {
+            merge_cleanup_report(rep, remove_user_data_folder(udir, get_self_exe_path(), plugin_dir));
+        } else if (!udir.empty()) {
+            // Our image is the cached setup exe inside the user's data folder (launched from
+            // Installed Apps): move it out now so the un-elevated parent can delete the folder,
+            // and queue the moved copy for deletion at restart (we are elevated here).
+            std::wstring self = get_self_exe_path();
+            if (!self.empty() && path_is_inside(self, udir) && path_exists(self)) {
+                if (!relocate_running_exe(self, rep)) note_cleanup_failure(rep, self);
+            }
+        }
+        if (rep.failed) {
+            apply_cleanup_failure(res, rep);
+            res.installed_path = dst_dll;
+            return res;
+        }
     }
 
     report(100, L"CSP-Turbo has been removed.");
@@ -1024,6 +1296,72 @@ inline std::wstring quote_arg(const std::wstring& s) {
     if (!out.empty() && out.back() == L'\\') out.push_back(L'\\');
     out.push_back(L'"');
     return out;
+}
+
+// Command line for the elevated helper. Both DISABLED choices are always spelled out: the
+// child's own default is to clear the flag, so leaving the flag out would ignore an untick.
+inline std::wstring build_elevated_params(bool is_install, const InstallOptions& opt,
+                                          const std::wstring& udir, const std::wstring& res_file) {
+    std::wstring params = is_install ? L"--elevated-op install" : L"--elevated-op uninstall";
+    params += L" --target " + quote_arg(opt.target_dir);
+    if (!udir.empty()) params += L" --user-data-dir " + quote_arg(udir);
+    params += opt.clear_disabled ? L" --clear-disabled" : L" --keep-disabled";
+    if (opt.remove_user_data) params += L" --remove-data";
+    params += L" --result-file " + quote_arg(res_file);
+    return params;
+}
+
+struct CliArgs {
+    bool         self_test = false;
+    bool         render_preview = false;
+    bool         install = false;
+    bool         uninstall = false;
+    bool         uninstall_ui = false;
+    bool         silent = false;
+    bool         clear_disabled = true;
+    bool         remove_data = false;
+    std::wstring elevated_op;
+    std::wstring target_dir;
+    std::wstring user_data_dir;
+    std::wstring result_file;
+    std::wstring preview_dir;
+};
+
+// args excludes argv[0]
+inline CliArgs parse_cli_args(const std::vector<std::wstring>& args) {
+    CliArgs c;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        auto next_val = [&]() -> std::wstring {
+            return (i + 1 < args.size()) ? args[++i] : std::wstring();
+        };
+        if (a == L"--self-test") c.self_test = true;
+        else if (a == L"--render-preview") { c.render_preview = true; c.preview_dir = next_val(); }
+        else if (a == L"--elevated-op") c.elevated_op = next_val();
+        else if (a == L"--target") c.target_dir = next_val();
+        else if (a == L"--user-data-dir") c.user_data_dir = next_val();
+        else if (a == L"--result-file") c.result_file = next_val();
+        else if (a == L"--install") c.install = true;
+        else if (a == L"--uninstall") c.uninstall = true;
+        else if (a == L"--uninstall-ui") c.uninstall_ui = true;
+        else if (a == L"--silent" || a == L"/S" || a == L"/s") c.silent = true;
+        else if (a == L"--clear-disabled") c.clear_disabled = true;
+        else if (a == L"--keep-disabled") c.clear_disabled = false;
+        else if (a == L"--remove-data") c.remove_data = true;
+    }
+    return c;
+}
+
+// Full command line including the program name (as from GetCommandLineW).
+inline CliArgs parse_command_line(const wchar_t* cmdline) {
+    std::vector<std::wstring> args;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(cmdline, &argc);
+    if (argv) {
+        for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+        LocalFree(argv);
+    }
+    return parse_cli_args(args);
 }
 
 inline void write_result_file(const std::wstring& path, const OperationResult& r) {
@@ -1075,12 +1413,7 @@ inline OperationResult run_elevated_operation(bool is_install, const InstallOpti
     DeleteFileW(res_file.c_str());
 
     std::wstring udir = opt.user_data_dir.empty() ? get_default_user_data_dir() : opt.user_data_dir;
-    std::wstring params = is_install ? L"--elevated-op install" : L"--elevated-op uninstall";
-    params += L" --target " + quote_arg(opt.target_dir);
-    if (!udir.empty()) params += L" --user-data-dir " + quote_arg(udir);
-    if (opt.clear_disabled) params += L" --clear-disabled";
-    if (opt.remove_user_data) params += L" --remove-data";
-    params += L" --result-file " + quote_arg(res_file);
+    std::wstring params = build_elevated_params(is_install, opt, udir, res_file);
 
     std::wstring self = get_self_exe_path();
     SHELLEXECUTEINFOW sei{};
@@ -1137,7 +1470,12 @@ inline OperationResult run_elevated_operation(bool is_install, const InstallOpti
         } else {
             RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallRegKey);
             if (opt.remove_user_data) {
-                remove_user_data_folder(udir);
+                std::wstring plugin_dir = join_path(trim_trailing_slashes(opt.target_dir), L"PlugIn\\PAINT");
+                CleanupReport rep = remove_user_data_folder(udir, get_self_exe_path(), plugin_dir);
+                if (rep.failed) {
+                    apply_cleanup_failure(res, rep);
+                    return res;
+                }
             }
         }
     }

@@ -169,12 +169,72 @@ def read_pe_file_version_py(dll_path: Path) -> str | None:
     return None
 
 
+_RELEASE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+
+
+class PayloadVersionError(ValueError):
+    """The DLL about to be packed is not the clean release build for repo VERSION."""
+
+
+def read_repo_version(repo_root: Path) -> str:
+    version_file = repo_root / "VERSION"
+    if not version_file.is_file():
+        raise PayloadVersionError(f"Repo VERSION file not found: {version_file}")
+    ver = version_file.read_text(encoding="utf-8").strip()
+    if not _RELEASE_VERSION_RE.match(ver):
+        raise PayloadVersionError(f"Invalid repo VERSION {ver!r} (expected X.Y.Z)")
+    return ver
+
+
+def resolve_payload_version(
+    dll_version: str | None,
+    override: str | None,
+    repo_version: str,
+    allow_mismatch: bool = False,
+) -> str:
+    """Return the version string to stamp into the installer, or raise PayloadVersionError.
+
+    Guards against packing a stale or development DLL:
+      * the DLL must carry a VERSIONINFO FileVersion (release builds always do);
+      * dev builds ("X.Y.Z_dev_N") are always rejected, even with allow_mismatch;
+      * the version must be a clean "X.Y.Z" equal to repo VERSION;
+      * an explicit --version override must agree with the DLL's own FileVersion.
+    allow_mismatch (tests only) relaxes the VERSION equality and the missing-VERSIONINFO checks.
+    """
+    candidates = [v.strip() for v in (dll_version, override) if v]
+    for v in candidates:
+        if "_dev" in v.lower() or "-dev" in v.lower():
+            raise PayloadVersionError(
+                f"Refusing to pack development build version {v!r}; build with -ReleaseSingleDll"
+            )
+    if dll_version is None and not allow_mismatch:
+        raise PayloadVersionError("Payload DLL has no readable VERSIONINFO FileVersion (not a release build)")
+    ver = (override or dll_version or repo_version).strip()
+    if not _RELEASE_VERSION_RE.match(ver):
+        raise PayloadVersionError(f"Invalid payload version {ver!r} (expected clean X.Y.Z)")
+    if override and dll_version and override.strip() != dll_version.strip() and not allow_mismatch:
+        raise PayloadVersionError(
+            f"--version {override!r} does not match the DLL's FileVersion {dll_version!r}"
+        )
+    if ver != repo_version and not allow_mismatch:
+        raise PayloadVersionError(
+            f"Payload DLL version {ver!r} does not match repo VERSION {repo_version!r} "
+            "(stale DLL? rebuild with -ReleaseSingleDll)"
+        )
+    return ver
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pack CSP-Turbo.dll payload + icon + RC metadata for CSP-Turbo-Setup.exe")
     ap.add_argument("--repo-root", type=Path, required=True)
     ap.add_argument("--build-dir", type=Path, required=True)
     ap.add_argument("--dll", type=Path, required=True, help="Path to standalone release CSP-Turbo.dll")
-    ap.add_argument("--version", type=str, default=None, help="Override version string (defaults to DLL VERSIONINFO or VERSION file)")
+    ap.add_argument("--version", type=str, default=None, help="Override version string (must match the DLL VERSIONINFO and repo VERSION)")
+    ap.add_argument(
+        "--allow-version-mismatch",
+        action="store_true",
+        help="TEST ONLY: allow a payload whose version differs from repo VERSION (dev builds are still rejected)",
+    )
     args = ap.parse_args()
 
     repo_root: Path = args.repo_root.resolve()
@@ -187,11 +247,19 @@ def main() -> None:
     raw = dll_path.read_bytes()
     sha256 = hashlib.sha256(raw).hexdigest()
 
-    # Determine exact payload version (prefer DLL's embedded FileVersion so Setup UI matches DLL 1:1)
-    ver_str = args.version or read_pe_file_version_py(dll_path) or (repo_root / "VERSION").read_text(encoding="utf-8").strip()
-    m_ver = re.match(r"^(\d+)\.(\d+)\.(\d+)", ver_str)
-    if not m_ver:
-        raise ValueError(f"Invalid version string: {ver_str!r}")
+    # Determine exact payload version (DLL's embedded FileVersion so Setup UI matches DLL 1:1),
+    # refusing dev builds and anything that is not the clean release for repo VERSION.
+    try:
+        ver_str = resolve_payload_version(
+            read_pe_file_version_py(dll_path),
+            args.version,
+            read_repo_version(repo_root),
+            allow_mismatch=args.allow_version_mismatch,
+        )
+    except PayloadVersionError as exc:
+        raise SystemExit(f"[PACK] ERROR: {exc}") from None
+    m_ver = _RELEASE_VERSION_RE.match(ver_str)
+    assert m_ver is not None
     v_maj, v_min, v_pat = int(m_ver.group(1)), int(m_ver.group(2)), int(m_ver.group(3))
 
     # Extract supported Clip Studio Paint host SHA-256 from dllmain.cpp

@@ -105,44 +105,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
 
     HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    // Shared, unit-tested parser (installer_core.hpp parse_cli_args): --keep-disabled maps to
+    // clear_disabled=false so the elevated helper honours an unticked "Remove DISABLED flag".
+    const CliArgs cli = parse_command_line(GetCommandLineW());
+    bool mode_self_test = cli.self_test;
+    bool mode_render_preview = cli.render_preview;
+    bool mode_install = cli.install;
+    bool mode_uninstall = cli.uninstall;
+    bool mode_uninstall_ui = cli.uninstall_ui;
+    bool mode_silent = cli.silent;
+    bool clear_disabled = cli.clear_disabled;
+    bool remove_data = cli.remove_data;
 
-    bool mode_self_test = false;
-    bool mode_render_preview = false;
-    bool mode_install = false;
-    bool mode_uninstall = false;
-    bool mode_uninstall_ui = false;
-    bool mode_silent = false;
-    bool clear_disabled = true;
-    bool remove_data = false;
-
-    std::wstring elevated_op;
-    std::wstring target_dir;
-    std::wstring user_data_dir;
-    std::wstring result_file;
-    std::wstring preview_dir;
-
-    for (int i = 1; i < argc; ++i) {
-        std::wstring a = argv[i];
-        auto next_val = [&]() -> std::wstring {
-            return (i + 1 < argc) ? std::wstring(argv[++i]) : L"";
-        };
-        if (a == L"--self-test") mode_self_test = true;
-        else if (a == L"--render-preview") { mode_render_preview = true; preview_dir = next_val(); }
-        else if (a == L"--elevated-op") elevated_op = next_val();
-        else if (a == L"--target") target_dir = next_val();
-        else if (a == L"--user-data-dir") user_data_dir = next_val();
-        else if (a == L"--result-file") result_file = next_val();
-        else if (a == L"--install") mode_install = true;
-        else if (a == L"--uninstall") mode_uninstall = true;
-        else if (a == L"--uninstall-ui") mode_uninstall_ui = true;
-        else if (a == L"--silent" || a == L"/S" || a == L"/s") mode_silent = true;
-        else if (a == L"--clear-disabled") clear_disabled = true;
-        else if (a == L"--keep-disabled") clear_disabled = false;
-        else if (a == L"--remove-data") remove_data = true;
-    }
-    if (argv) LocalFree(argv);
+    std::wstring elevated_op = cli.elevated_op;
+    std::wstring target_dir = cli.target_dir;
+    std::wstring user_data_dir = cli.user_data_dir;
+    std::wstring result_file = cli.result_file;
+    std::wstring preview_dir = cli.preview_dir;
 
     int exit_code = 0;
 
