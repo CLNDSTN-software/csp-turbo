@@ -585,6 +585,7 @@ struct LazyLayerRef {
     SurfaceId mask{};           // [layer+0xC8] mask cache (EnsureMask), keyframed-mask path only
     FeatureId feature    = FeatureId::None;
     uint8_t   flags      = 0u;  // kLazyAlwaysEnsure / kLazyFullCanvas
+    uint64_t  fill_key   = 0ULL; // PR 3A: fill_content_key() of a LazyFillLayer (0 for 3D / vector / text / masks)
 };
 
 struct FrameScene {
@@ -602,6 +603,7 @@ struct FrameScene {
     uint64_t                    colorize_hash = 0ULL;  // PR 1D: scene_colorize_hash() at build time (I-KEY-COMPLETE)
     uint64_t                    adjust_hash   = 0ULL;  // PR 2A: scene_adjust_hash() after the UI-thread LUT resolve
     uint32_t                    adjust_count  = 0u;    // PR 2A: NodeKind::AdjustLut layers in `layers`
+    uint64_t                    fill_hash     = 0ULL;  // PR 3A: scene_fill_hash() at build time (folded into colorize_hash)
 
     void clear() noexcept {
         layers.clear();
@@ -618,6 +620,7 @@ struct FrameScene {
         colorize_hash = 0ULL;
         adjust_hash   = 0ULL;
         adjust_count  = 0u;
+        fill_hash     = 0ULL;
     }
 };
 
@@ -632,6 +635,19 @@ inline uint64_t scene_colorize_hash(const FrameScene& s) noexcept {
         h ^= (k + 0x9E3779B97F4A7C15ULL + (static_cast<uint64_t>(i) << 6) + (h >> 2));
         h *= 0x100000001B3ULL;
         h ^= s.layers[i].layer_id * 0xBF58476D1CE4E5B9ULL;
+    }
+    return h;
+}
+// PR 3A (Gate G5 C8, I-KEY-COMPLETE): order-sensitive hash of every LazyFillLayer's fill_content_key (0 = none).
+// build_scene folds it into FrameScene::colorize_hash, so a fill settings swap forces reuse-miss bit 10 and fails
+// the async pre-plan match exactly like a Layer Color edit (tile validity stays the primary invalidation).
+inline uint64_t scene_fill_hash(const FrameScene& s) noexcept {
+    uint64_t h = 0ULL;
+    for (size_t i = 0; i < s.lazy.size(); ++i) {
+        const uint64_t k = s.lazy[i].fill_key;
+        if (k == 0ULL) continue;
+        h ^= (k + 0x9E3779B97F4A7C15ULL + (static_cast<uint64_t>(i) << 6) + (h >> 2));
+        h *= 0x100000001B3ULL;
     }
     return h;
 }
