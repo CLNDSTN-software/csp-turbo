@@ -776,6 +776,8 @@ struct GpuPlaybackTelemetry {
     uint32_t session_plan_us[kMaxSessionFrames]{};
     uint32_t session_upload_us[kMaxSessionFrames]{};
     uint32_t session_dispatch_us[kMaxSessionFrames]{};
+    // M4: memo slots (pinned + required) the last finished frame needed (appended at the end; internal).
+    std::atomic<uint32_t> gp_memo_need_last{0};
 };
 
 // ============================================================================
@@ -4099,9 +4101,11 @@ public:
         D3D11FlipPresenter& presenter,
         uint32_t            feature_mask = 0xFFFFFFFFu,
         uint32_t            lut_vram_mb  = gp::kDefaultLutMb,
-        uint32_t            mat_budget_ms = 2u
+        uint32_t            mat_budget_ms = 2u,
+        int32_t             memo_share_pct = static_cast<int32_t>(gp::PagePool::kDefaultMemoSharePct)
     ) noexcept {
         vram_mb_cfg_        = vram_mb;
+        memo_share_pct_cfg_ = gp::PagePool::clamp_memo_share_pct(static_cast<uint32_t>(std::max<int32_t>(0, memo_share_pct)));
         first_frame_ms_cfg_ = std::clamp<uint32_t>(first_frame_ms, 40u, 1000u);
         lut_vram_mb_cfg_    = std::clamp<uint32_t>(lut_vram_mb, 8u, 256u);
         mat_budget_ms_cfg_  = std::min<uint32_t>(mat_budget_ms, 16u);
@@ -5560,6 +5564,7 @@ private:
         vcfg.caps     = current_frame_caps(canvas_w, canvas_h);
         vcfg.lut_mb   = lut_vram_mb_cfg_;
         vcfg.external = pres_bytes;
+        vcfg.memo_share_pct = memo_share_pct_cfg_;
         if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, current_vram_budget(presenter), vcfg)) {
             if (engine_.last_plan_status() == gp::VramPlanStatus::BudgetTooSmall) {
                 stats.gp_budget_refusals.fetch_add(1, std::memory_order_relaxed);
@@ -5662,6 +5667,7 @@ private:
         stats.gp_pool_exhausted_frames.store(engine_.pool_exhausted_frames(), std::memory_order_relaxed);
         stats.gp_memo_exhausted_frames.store(engine_.memo_exhausted_frames(), std::memory_order_relaxed);
         stats.gp_hint_y_strips.store(engine_.hint_y_strips(), std::memory_order_relaxed);
+        stats.gp_memo_need_last.store(engine_.memo_need_last(), std::memory_order_relaxed);
     }
 
     // Visible tile window at composite LOD `lod_k` through the unified ViewMap (+ edge apron, P2-4).
@@ -6424,6 +6430,7 @@ private:
     int32_t               vram_mb_cfg_        = 0;
     uint32_t              first_frame_ms_cfg_ = 80u;
     uint32_t              lut_vram_mb_cfg_    = gp::kDefaultLutMb;
+    uint32_t              memo_share_pct_cfg_ = gp::PagePool::kDefaultMemoSharePct;
     uint32_t              mat_budget_ms_cfg_  = 2u;
     uint32_t              feature_mask_cfg_   = 0xFFFFFFFFu;
     // PR 1C CspSandbox state (UI thread; holds no CSP objects -> nothing to tear down in DllMain).
