@@ -28,6 +28,7 @@
 #include "playback_scrub_turbo.hpp"
 #include "redo_recovery_turbo.hpp"
 #include "timeline_temp_loop.hpp"
+#include "timeline_view_memory.hpp"
 #include "timeline_folder_click_turbo.hpp"
 #include "csp_smart_fill.hpp"
 #include "wave_b_turbo.hpp"
@@ -874,6 +875,14 @@ static constexpr uint8_t  kPrologueTlUpdateDirtyFlags[14] = {
     0x55,                                     // push rbp
     0x48, 0x8B, 0xEC                          // mov rbp, rsp
 };
+// PWTimeLineController::OnModelChanged (vtable slot 5 @ 0x2DF3870): 15 B RIP-free prologue.
+static constexpr uint64_t kRvaTlCtrlOnModelChanged = 0x2DF3870ULL;
+static constexpr uint8_t  kPrologueTlCtrlOnModelChanged[15] = {
+    0x48, 0x8B, 0xC4,                         // mov rax, rsp
+    0x48, 0x89, 0x58, 0x10,                   // mov [rax+10h], rbx
+    0x48, 0x89, 0x70, 0x18,                   // mov [rax+18h], rsi
+    0x48, 0x89, 0x78, 0x20                    // mov [rax+20h], rdi
+};
 // v3.5.9 / v3.7.2 Engine 50: Bit-Exact AVX2 Fast ViewportBilinear1Px (CSP 5.2.1.0 @ 0x34B5570, fixed from 6-arg 0x34B60F0!)
 static constexpr uint64_t kRvaViewportBilinear1Px = 0x34B5570ULL;
 static constexpr uint8_t  kPrologueViewportBilinear1Px[16] = {
@@ -1360,6 +1369,7 @@ static void empty_eye_on_settings_changed() noexcept;
 static void empty_eye_on_content_changed() noexcept;
 static void empty_eye_on_tile_write(const void* te, bool brush_down_now) noexcept;
 static TimelineTempLoopEngine g_temp_loop;
+static TimelineViewMemoryEngine g_tl_view_memory;
 static LayerSelectPopup        g_layer_select_popup;
 static CommandBarGroupsEngine  g_cmdbar_groups;
 static BrushSizeLockEngine     g_brush_size_lock;
@@ -1669,10 +1679,13 @@ static TlTrackEffColorFn     g_orig_tl_track_eff_color   = nullptr;
 static TlFindTrackByLayerFn  g_orig_tl_find_track        = nullptr;
 static TlLayerEffColorFn     g_orig_tl_layer_eff_color   = nullptr;
 static TimelineLayoutDrawFn  g_orig_tl_track_clip_draw   = nullptr;
-using TlScrollImplFn       = void(__fastcall*)(void* track_list, int32_t new_sx, int32_t new_sy, int32_t flag);
-using TlUpdateDirtyFlagsFn = void(__fastcall*)(void* timeline_view, uint32_t mask);
-static TlScrollImplFn        g_orig_tl_scroll_impl       = nullptr;
-static TlUpdateDirtyFlagsFn  g_orig_tl_update_dirty      = nullptr;
+using TlScrollImplFn          = void(__fastcall*)(void* track_list, int32_t new_sx, int32_t new_sy, int32_t flag);
+using TlUpdateDirtyFlagsFn    = void(__fastcall*)(void* timeline_view, uint32_t mask);
+using TlCtrlOnModelChangedFn  = void(__fastcall*)(void* tl_controller);
+static TlScrollImplFn         g_orig_tl_scroll_impl        = nullptr;
+static TlUpdateDirtyFlagsFn   g_orig_tl_update_dirty       = nullptr;
+static InlineHookX64          g_tl_ctrl_model_changed_hook;
+static TlCtrlOnModelChangedFn g_orig_tl_ctrl_model_changed = nullptr;
 static std::atomic<uint64_t> g_pacer_last_vblank_qpc{0};
 static std::atomic<uint64_t> g_e69_post_disp_flushes{0};
 static std::atomic<uint64_t> g_e69_drain_skips_total{0};
@@ -3660,6 +3673,7 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     // 4. All native overlay controls
     const bool eff_on = live_on && g_cfg.enabled;
     g_temp_loop.on_settings_changed(eff_on && g_cfg_ext.feature_temp_loop);
+    g_tl_view_memory.on_settings_changed(eff_on && g_cfg_ext.exp_remember_timeline_view);
     e83_sync_settings();
     g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
@@ -5025,6 +5039,28 @@ static void init_timeline_gpu(uint8_t* base) {
     g_temp_loop.set_overlay_changed_cb(&e83_overlay_changed_cb);
 }
 
+static void on_tl_view_memory_after_restore() noexcept {
+    g_tl_scroll_cache.bump_epoch();
+    g_timeline_gpu.invalidate_sources();
+    g_timeline_gpu.notify(Change::Model, 0x05u); // kDirtyPlayheadClear | kDirtyBody: drop stale GPU strips
+    g_timeline_gpu.notify(Change::View);
+}
+
+// PWTimeLineController::OnModelChanged (0x2DF3870): saves outgoing tab's timeline view before CSP
+// swaps the reader, then restores incoming tab's saved scroll/zoom right after CSP's reset.
+static void __fastcall detour_tl_ctrl_on_model_changed(void* tl_controller) {
+    const DWORD ui_tid = g_canvas_blit_tid.load(std::memory_order_relaxed);
+    const bool on_ui = (ui_tid == 0u || GetCurrentThreadId() == ui_tid);
+    if (tl_controller && on_ui) {
+        g_tl_view_memory.on_controller_model_changing(tl_controller);
+    }
+    g_orig_tl_ctrl_model_changed(tl_controller);
+    if (tl_controller && on_ui) {
+        ScopedPureUiOverlayOp ui_op;
+        g_tl_view_memory.on_controller_model_changed(tl_controller);
+    }
+}
+
 // PWTrackListView::ScrollImpl (0x323FC30) - notify-only (P1-5). The original runs FIRST and unconditionally; the
 // hook only flags "view moved" (PR 3: a continuing pan / zoom / v-scroll leases the GPU Timeline). The stolen prologue starts with
 // `mov r11,rsp; mov [r11+20h],r9d`: it relocates safely because the trampoline is CALLED from this detour, so r11
@@ -5032,12 +5068,22 @@ static void init_timeline_gpu(uint8_t* base) {
 static void __fastcall detour_tl_scroll_impl(void* track_list, int32_t new_sx, int32_t new_sy, int32_t flag) {
     g_orig_tl_scroll_impl(track_list, new_sx, new_sy, flag);
     g_timeline_gpu.notify(Change::View);
+    if (track_list) {
+        g_tl_view_memory.on_track_list_scrolled(track_list);
+    }
 }
 // PWTimeLineView::UpdateDirtyFlags (0x2E02BE0) - notify-only (P1-5). Mask passed through untouched; re-entrant
 // notifies (synchronous inside the model observer, or mid-render) only set atomics consumed at the next paint/tick.
 static void __fastcall detour_tl_update_dirty_flags(void* timeline_view, uint32_t mask) {
     g_orig_tl_update_dirty(timeline_view, mask);
     g_timeline_gpu.notify(Change::Model, mask);
+    if (timeline_view) {
+        const DWORD ui_tid = g_canvas_blit_tid.load(std::memory_order_relaxed);
+        if (ui_tid == 0u || GetCurrentThreadId() == ui_tid) {
+            ScopedPureUiOverlayOp ui_op;
+            g_tl_view_memory.on_timeline_view_dirty(timeline_view);
+        }
+    }
 }
 
 static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
@@ -5117,6 +5163,9 @@ static void __fastcall detour_tl_ruler_draw(void* ruler_view, void* gc) {
             timeline_3d_state().set_active_timeline(tl);
         }
     }
+    if (ruler_view) {
+        g_tl_view_memory.on_ruler_draw_observe(ruler_view);
+    }
 }
 
 static void __fastcall detour_tl_layout_draw(void* layout_view, void* gc) {
@@ -5138,6 +5187,7 @@ static void* __fastcall detour_timeline_dtor(void* self, uint32_t flags) {
         if (tl) {
             timeline_3d_state().clear_active_timeline(tl);
             g_temp_loop.on_timeline_destroyed(tl);
+            g_tl_view_memory.on_timeline_destroyed(tl);
         }
         void* timer_key = (off_tl == 0x28u) ? (reinterpret_cast<uint8_t*>(self) + 0x10) : self;
         playback_unregister_timer(timer_key);
@@ -8054,6 +8104,7 @@ static void commit_prefs_from_ui(
         const bool live_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
         g_cmdbar_groups.on_settings_changed(current_cmdbar_groups_cfg());
         g_temp_loop.on_settings_changed(live_on && g_cfg_ext.feature_temp_loop);
+        g_tl_view_memory.on_settings_changed(live_on && g_cfg_ext.exp_remember_timeline_view);
         e83_sync_settings();
         g_brush_size_lock.on_settings_changed(live_on && g_cfg_ext.exp_brush_size_lock);
         g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
@@ -9100,6 +9151,7 @@ static void __fastcall detour_canvas_model_dtor(void* canvas_model) {
     g_last_canvas_model.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     g_redo_recovery.on_canvas_dtor(canvas_model);
     g_temp_loop.on_canvas_model_destroyed(canvas_model);
+    g_tl_view_memory.on_canvas_model_destroyed(canvas_model);
     shift_line_pressure_engine().on_canvas_model_destroyed(canvas_model);
     g_gpu_playback.on_canvas_model_destroyed(canvas_model, g_d3d11_presenter);
     if (g_p_file_history) g_p_file_history->on_canvas_model_destroyed(canvas_model);
@@ -9828,6 +9880,7 @@ static void gen_cb_on_deactivate() {
     g_cel_label_cache.clear();
     g_expanded_actions.deactivate_runtime_only();
     g_temp_loop.shutdown();
+    g_tl_view_memory.shutdown();
     g_cmdbar_groups.shutdown();
     g_brush_size_lock.shutdown(false);
     g_vertical_panel_dock.shutdown();
@@ -14247,6 +14300,24 @@ static void write_wave_b_stats_file() noexcept {
                         static_cast<unsigned long long>(g_wt_prox_guard.skip_extra()),
                         g_wt_prox_guard.last_rec_age_ms(),
                         g_wt_prox_guard.last_rec_flags());
+                    {
+                        const auto& tv = g_tl_view_memory.stats();
+                        std::fprintf(f,
+                            "tl_view_memory: on=%d slots=%llu saves=%llu restores=%llu (zoom=%llu scroll=%llu clamp=%llu) "
+                            "adopts=%llu no_tl=%llu dis_skip=%llu purges=%llu seh=%llu\n",
+                            (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled && g_cfg_ext.exp_remember_timeline_view) ? 1 : 0,
+                            static_cast<unsigned long long>(tv.active_slots.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.saves.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.restores.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.zoom_restores.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.scroll_restores.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.clamped_restores.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.unseen_adopts.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.no_tl_switches.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.disabled_skips.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.purges.load(std::memory_order_relaxed)),
+                            static_cast<unsigned long long>(tv.seh_faults.load(std::memory_order_relaxed)));
+                    }
                     LARGE_INTEGER qf{};
                     QueryPerformanceFrequency(&qf);
                     g_topdown_tracer.maybe_flush_log(paths::topdown_trace_u8(),
@@ -15458,6 +15529,9 @@ static void initialize_once() {
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
     g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
+    g_tl_view_memory.init(base);
+    g_tl_view_memory.bind_callbacks(&query_live_active_canvas_model_for_redo_seh, &on_tl_view_memory_after_restore);
+    g_tl_view_memory.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_remember_timeline_view);
     init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
@@ -16935,6 +17009,7 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         if (ok_sc) g_orig_tl_scroll_impl  = reinterpret_cast<TlScrollImplFn>(g_tl_scroll_impl_hook.trampoline());
         if (ok_df) g_orig_tl_update_dirty = reinterpret_cast<TlUpdateDirtyFlagsFn>(g_tl_update_dirty_hook.trampoline());
         if (ok_sc && ok_df) {
+            g_tl_view_memory.bind_scroll_impl(g_orig_tl_scroll_impl);
             ++active;
             if (!is_hot_reload) {
                 log_init("[CSP-Turbo v1.0.4] Engine 83 ACTIVE (Experimental): GPU Timeline (ScrollImpl 0x323FC30 / UpdateDirtyFlags 0x2E02BE0).");
@@ -16945,6 +17020,34 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
             g_orig_tl_scroll_impl = nullptr;
             g_orig_tl_update_dirty = nullptr;
             if (!is_hot_reload) log_init("[CSP-Turbo v1.0.4] Engine 83 SKIPPED: prologue mismatch.");
+        }
+    }
+    // Experimental (Tools -> Animation and Timeline): Remember Timeline View Between Tabs
+    g_sym_table.resolve_runtime_rtti_vtables({
+        { "PWTimeLineController", ".?AVPWTimeLineController@Planeswalker@@" },
+        { "PWTimeLineView",       ".?AVPWTimeLineView@Planeswalker@@" },
+        { "PWTrackListView",      ".?AVPWTrackListView@Planeswalker@@" },
+    });
+    g_tl_view_memory.rebind_symbols(base);
+    if (g_orig_tl_scroll_impl) g_tl_view_memory.bind_scroll_impl(g_orig_tl_scroll_impl);
+    if (g_sym_table.require_engine("Timeline View Memory",
+            {"PWTimeLineController::OnModelChanged", "PWTrackListView::ScrollImpl"},
+            {"PWTrackListView::SetFrameWidth"},
+            {},
+            {},
+            {"PWTimeLineView", "PWTrackListView"},
+            is_hot_reload ? nullptr : &log_init))
+    {
+        if (install_sym_hook(g_tl_ctrl_model_changed_hook, base, "PWTimeLineController::OnModelChanged",
+                reinterpret_cast<void*>(&detour_tl_ctrl_on_model_changed),
+                kRvaTlCtrlOnModelChanged, kPrologueTlCtrlOnModelChanged, sizeof(kPrologueTlCtrlOnModelChanged))) {
+            g_orig_tl_ctrl_model_changed = reinterpret_cast<TlCtrlOnModelChangedFn>(g_tl_ctrl_model_changed_hook.trampoline());
+            ++active;
+            if (!is_hot_reload) {
+                log_init("[CSP-Turbo v1.0.4] Timeline View Memory ACTIVE (Experimental): per-tab scroll/zoom persistence (OnModelChanged 0x2DF3870 / SetFrameWidth 0x323F730 / ScrollImpl 0x323FC30).");
+            }
+        } else if (!is_hot_reload) {
+            log_init("[CSP-Turbo v1.0.4] Timeline View Memory SKIPPED: prologue mismatch.");
         }
     }
     // Engine 50 (v3.5.9): Zero-Div Fast ViewportBilinear1Px (0x143423AA0)
@@ -17614,6 +17717,9 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
     g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
+    g_tl_view_memory.init(base);
+    g_tl_view_memory.bind_callbacks(&query_live_active_canvas_model_for_redo_seh, &on_tl_view_memory_after_restore);
+    g_tl_view_memory.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_remember_timeline_view);
     init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
@@ -17762,6 +17868,7 @@ static void on_dll_process_detach(bool process_terminating) {
             g_smart_fill.commit_and_clear_session(false);
             sf::fill::smart::clearSmartFillScratchPool();
             g_temp_loop.shutdown();
+            g_tl_view_memory.shutdown();
             g_cmdbar_groups.shutdown();
             g_brush_size_lock.shutdown(false);
             g_vertical_panel_dock.shutdown();
@@ -17801,6 +17908,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_tl_scroll_cache.release_all();
         g_expanded_actions.shutdown();
         g_temp_loop.shutdown();
+        g_tl_view_memory.shutdown();
         g_cmdbar_groups.shutdown();
         g_brush_size_lock.shutdown(false);
         g_vertical_panel_dock.shutdown();

@@ -414,6 +414,7 @@ def main() -> None:
         ("PWTrackClipView::Draw", 0x32B1F10, "kPrologueTlTrackClipDraw"),
         ("PWTrackListView::ScrollImpl", 0x323FC30, "kPrologueTlScrollImpl"),
         ("PWTimeLineView::UpdateDirtyFlags", 0x2E02BE0, "kPrologueTlUpdateDirtyFlags"),
+        ("PWTimeLineController::OnModelChanged", 0x2DF3870, "kPrologueTlCtrlOnModelChanged"),
         ("PWZLibSwapCompressor::Compress", 0x34F02C0, "kPrologueSwapCompress"),
         ("PWZLibSwapCompressor::Decompress", 0x34F0350, "kPrologueSwapDecompress"),
         ("SQLite_winAccess", 0x35040D0, "kPrologueSqliteWinAccess"),
