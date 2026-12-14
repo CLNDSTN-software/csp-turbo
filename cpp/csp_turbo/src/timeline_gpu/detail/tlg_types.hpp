@@ -52,7 +52,7 @@ enum StockGate : uint32_t {
     kGateGraphEditor   = 1u << 1,   // URFunctionCurveView visible
     kGateDragMode      = 1u << 2,   // PWTrackClipView drag_mode != 0
     kGateSplitter      = 1u << 3,   // PWTrackListView drag_active with drag_kind == 2
-    kGatePanDrag       = 1u << 4,   // PWTrackListView drag_active pan
+    kGatePanDrag       = 1u << 4,   // retired in PR 3 (pan drag leases); bit kept so recorded gate masks still decode
     kGateTextFocus     = 1u << 5,   // inline rename / focused text child / caret
     kGateSizeMove      = 1u << 6,   // WM_ENTERSIZEMOVE .. WM_EXITSIZEMOVE
     kGateIconic        = 1u << 7,   // minimized window
@@ -64,10 +64,32 @@ enum StockGate : uint32_t {
     kGateDevice        = 1u << 13,  // no D3D11 device / composition disabled
     kGateDemoted       = 1u << 14,  // ParityProbe demoted Engine 83 for this session
     kGateGeometry      = 1u << 15,  // view tree / rects not readable or degenerate
-    kGateScroll        = 1u << 16,  // pan / zoom / vertical scroll in flight (Stock in PR 2, P0-5)
+    kGateScroll        = 1u << 16,  // retired in PR 3 (pan / zoom / v-scroll lease on the GPU); bit kept for decoding
     kGateBadThread     = 1u << 17,  // not the UI (canvas blit) thread
     kGateLayered       = 1u << 18,  // host HWND is WS_EX_LAYERED
 };
+
+// PR 3: the logical window a harvested source covers. A viewport-only harvest (pad 0) covers exactly one (sx, sy);
+// an overscan harvest covers [base_sx, base_sx + ov_lw) x [base_sy, base_sy + ov_lh), so panning inside it only
+// moves the shader's sample offset (0 CPU draws, 0 uploads).
+struct OverscanRegion {
+    int32_t base_sx = 0, base_sy = 0;   // logical origin of the harvested texture
+    int32_t ov_lw = 0, ov_lh = 0;       // logical extent of the harvested texture
+    int32_t src_cw = 0, src_ch = 0;     // harvested device px (texture dims)
+    int32_t vp_cw = 0, vp_ch = 0;       // viewport device px at harvest time (what CSP's own cache would be)
+    int32_t pad_l = 0, pad_t = 0;       // logical padding the harvest used (0 = viewport-only)
+    bool overscan() const noexcept { return ov_lw > 0 && (src_cw != vp_cw || src_ch != vp_ch || pad_l != 0 || pad_t != 0); }
+    bool covers_x(int32_t sx, int32_t lw) const noexcept {
+        return ov_lw > 0 && sx >= base_sx && static_cast<int64_t>(sx) + lw <= static_cast<int64_t>(base_sx) + ov_lw;
+    }
+    bool covers_y(int32_t sy, int32_t lh) const noexcept {
+        return ov_lh > 0 && sy >= base_sy && static_cast<int64_t>(sy) + lh <= static_cast<int64_t>(base_sy) + ov_lh;
+    }
+};
+
+// Identity of a harvested Body whose CSP slot Engine 83 cleared after an overscan harvest: never a real pointer,
+// so any non-null cache CSP builds afterwards (hover, selection, edit) mismatches and forces a re-harvest.
+inline const void* const kClearedSlotCache = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x1u));
 
 // Everything the lease decisions need from one CSP sample (a POD so the reducer is pure and testable).
 struct BodyKey {
@@ -92,6 +114,15 @@ struct BodyKey {
         if (cache == nullptr) return true;
         return cache == harvested.cache && cw == harvested.cw && ch == harvested.ch;
     }
+    // PR 3: same, but (sx, sy) only has to lie inside the harvested overscan window. A region that was never set
+    // (ov_lw == 0) falls back to the exact PR 2 match.
+    bool matches_harvested(const BodyKey& harvested, const OverscanRegion& ov) const noexcept {
+        if (ov.ov_lw <= 0 || ov.ov_lh <= 0) return matches_harvested(harvested);
+        if (fw != harvested.fw || drag_mode != harvested.drag_mode || lw != harvested.lw || lh != harvested.lh) return false;
+        if (!ov.covers_x(sx, lw) || !ov.covers_y(sy, lh)) return false;
+        if (cache == nullptr) return true;
+        return cache == harvested.cache && cw == harvested.cw && ch == harvested.ch;
+    }
 };
 struct RulerKey {
     int32_t  sx = 0;
@@ -102,10 +133,19 @@ struct RulerKey {
     int32_t  range_drag[4]{};        // [+0x2A0..+0x2B8] range-preview drag state
     uint32_t theme_sig = 0u;
     bool operator==(const RulerKey& o) const noexcept {
-        return sx == o.sx && fw == o.fw && ruler_h == o.ruler_h && lw == o.lw && lh == o.lh &&
+        return sx == o.sx && same_content(o);
+    }
+    // Everything but the scroll position (the ruler never scrolls vertically).
+    bool same_content(const RulerKey& o) const noexcept {
+        return fw == o.fw && ruler_h == o.ruler_h && lw == o.lw && lh == o.lh &&
                start == o.start && end == o.end && theme_sig == o.theme_sig &&
                range_drag[0] == o.range_drag[0] && range_drag[1] == o.range_drag[1] &&
                range_drag[2] == o.range_drag[2] && range_drag[3] == o.range_drag[3];
+    }
+    // PR 3: covered by a harvested overscan ruler (horizontal window only).
+    bool matches_harvested(const RulerKey& harvested, const OverscanRegion& ov) const noexcept {
+        if (ov.ov_lw <= 0) return *this == harvested;
+        return same_content(harvested) && ov.covers_x(sx, lw);
     }
 };
 
@@ -155,9 +195,21 @@ struct LiveSample {
     int32_t   list_sx = 0, list_sy = 0;
     int32_t   title_w = 0;
     int32_t   drag_active = 0, drag_kind = 0;
+    bool      pan_drag   = false;        // PR 3: drag_active with drag_kind != 2 (hand / middle-button pan) leases
     Cursor    cursor{};
     uint32_t  gates = 0u;                // StockGate bits detected while sampling
 };
+
+// Drag state -> gates (pure; the reader calls it after sampling). A cel drag (drag_mode != 0) and the splitter
+// (drag_kind == 2) stay Stock; PR 3: every other list drag is a pan and leases the GPU.
+inline void apply_drag_state(LiveSample& s) noexcept {
+    if (s.body.drag_mode != 0) s.gates |= kGateDragMode;
+    s.pan_drag = false;
+    if (s.drag_active != 0) {
+        if (s.drag_kind == 2) s.gates |= kGateSplitter;
+        else                  s.pan_drag = true;
+    }
+}
 
 // Engine 83 telemetry: module-local (Engine 82 pattern) so TurboStats / HotReloadHostContext stay Gen-0 frozen.
 struct TimelineGpuStats {
@@ -177,6 +229,10 @@ struct TimelineGpuStats {
     std::atomic<uint32_t> dirty_leased_or{0};
     std::atomic<uint64_t> dirty_0e{0}, dirty_other4{0};
     std::atomic<uint64_t> inv_dirty{0}, inv_rkey{0}, inv_bkey{0}, inv_bcache{0};
+    // PR 3: GPU pan / zoom.
+    std::atomic<uint64_t> pan_presents{0}, pan_ov_hits{0}, pan_ov_rebuilds{0}, zoom_rebuilds{0};
+    std::atomic<uint64_t> ov_harvests{0}, ov_mismatch{0}, ov_slot_clears{0};
+    std::atomic<uint64_t> present_busy_skips{0};
 };
 
 } // namespace csp_turbo::tlg

@@ -28645,7 +28645,7 @@ static int run_e83_pr2_timeline_gpu_tests() {
             chk(at.paint == Paint::Run && !at.engaged && st2.phase == tlg::Phase::Stock, "T2-6 Title column always native (PR 2)");
         }
         const uint32_t gates[] = { tlg::kGateDisabled, tlg::kGateGraphEditor, tlg::kGateDragMode, tlg::kGateSplitter,
-                                   tlg::kGatePanDrag, tlg::kGateTextFocus, tlg::kGateSizeMove, tlg::kGateIconic, tlg::kGateHidden,
+                                   tlg::kGateTextFocus, tlg::kGateSizeMove, tlg::kGateIconic, tlg::kGateHidden,
                                    tlg::kGateFloating, tlg::kGateViewportFlip, tlg::kGateNoSource, tlg::kGateVram, tlg::kGateDevice,
                                    tlg::kGateDemoted, tlg::kGateGeometry, tlg::kGateBadThread, tlg::kGateLayered };
         bool start_blocked = true, leased_ends = true;
@@ -28664,20 +28664,22 @@ static int run_e83_pr2_timeline_gpu_tests() {
         }
         chk(start_blocked, "T2-6 every Stock gate blocks a lease (Graph Editor, drag, splitter, rename, size-move, iconic, hidden, floating, Stock Mode, deactivated, no source, VRAM, ...)");
         chk(leased_ends, "T2-6 every Stock gate ends a running lease (Run + handoff)");
-        {   // pan / zoom / vertical scroll -> ScrollImpl notify -> Stock (P0-5)
+        {   // PR 3 retires P0-5: pan / zoom / vertical scroll (ScrollImpl notify) lease the GPU instead of gating Stock
             tlg::LeaseState st{};
             lease_up(st, cfg, ls, 7000);
             tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = 7005; n.scroll = true;
             tlg::lease_step(st, cfg, n);
             tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = 7006; d.gesture_now = true;
             const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
-            chk(a.paint == Paint::Run && a.begin_handoff && (a.gates & tlg::kGateScroll) != 0u, "T2-6 pan / zoom / v-scroll is Stock in PR 2 (P0-5)");
+            chk(!a.begin_handoff && (a.gates & tlg::kGateScroll) == 0u && st.phase == tlg::Phase::Leased,
+                "T2-6 (PR 3) a scroll notify no longer ends a lease: pan / zoom / v-scroll stay on the GPU");
             tlg::LeaseState s2{};
             tlg::lease_step(s2, cfg, n);
-            tlg::LeaseEvent d2 = d; d2.now_ms = 7010;
-            chk(!tlg::lease_step(s2, cfg, d2).start_lease, "T2-6 no lease starts while scroll notifies keep arriving");
-            d2.now_ms = 7005 + cfg.settle_ms + 1;
-            chk(tlg::lease_step(s2, cfg, d2).start_lease, "T2-6 lease resumes once scrolling stopped for one settle window");
+            tlg::LeaseEvent d2 = d; d2.now_ms = 7010; d2.gesture_now = false;
+            chk(!tlg::lease_step(s2, cfg, d2).start_lease, "T2-6 (PR 3) one isolated scroll notify (single wheel notch) stays Stock");
+            n.now_ms = 7030; tlg::lease_step(s2, cfg, n);
+            d2.now_ms = 7031;
+            chk(tlg::lease_step(s2, cfg, d2).start_lease, "T2-6 (PR 3) a continuing scroll leases the GPU");
         }
         {   // settle -> handoff -> covering Run paint finishes; watchdog finishes otherwise; resume on renewed input
             tlg::LeaseState st{};
@@ -28867,7 +28869,7 @@ static int run_e83_pr2_timeline_gpu_tests() {
     // ---- T2-10: config defaults == INI defaults, INI mirror, Gen-0 sizes (static_asserts above) ----
     {
         const TurboConfigExt def{};
-        chk(def.exp_gpu_timeline && def.gpu_timeline_vram_mb == 32u && def.gpu_timeline_settle_ms == 120u &&
+        chk(def.exp_gpu_timeline && def.gpu_timeline_vram_mb == 64u && def.gpu_timeline_settle_ms == 120u &&
             def.gpu_timeline_kind_mask == 0xFFFFFFFFu && def.gpu_timeline_parity_every == 8u &&
             def.gpu_timeline_watchdog_ms == 250u && def.gpu_timeline_idle_release_ms == 45000u,
             "T2-10 C++ defaults (exp ON per the experimental rule)");
@@ -28877,7 +28879,7 @@ static int run_e83_pr2_timeline_gpu_tests() {
         DeleteFileW(tmp_ini.c_str());
         WritePrivateProfileStringW(L"csp_turbo", L"enabled", L"1", tmp_ini.c_str());
         const TurboConfigExt miss = load_config_ext(tmp_ini.c_str());
-        chk(miss.exp_gpu_timeline && miss.gpu_timeline_vram_mb == 32u && miss.gpu_timeline_settle_ms == 120u &&
+        chk(miss.exp_gpu_timeline && miss.gpu_timeline_vram_mb == 64u && miss.gpu_timeline_settle_ms == 120u &&
             miss.gpu_timeline_kind_mask == 0xFFFFFFFFu && miss.gpu_timeline_parity_every == 8u &&
             miss.gpu_timeline_watchdog_ms == 250u && miss.gpu_timeline_idle_release_ms == 45000u,
             "T2-10 an INI without the keys loads the same defaults (hot-reload safe)");
@@ -28885,8 +28887,8 @@ static int run_e83_pr2_timeline_gpu_tests() {
         WritePrivateProfileStringW(L"csp_turbo", L"gpu_timeline_settle_ms", L"1", tmp_ini.c_str());
         WritePrivateProfileStringW(L"csp_turbo", L"gpu_timeline_kind_mask", L"0x5", tmp_ini.c_str());
         const TurboConfigExt cl = load_config_ext(tmp_ini.c_str());
-        chk(cl.gpu_timeline_vram_mb == 64u && cl.gpu_timeline_settle_ms == 40u && cl.gpu_timeline_kind_mask == 5u,
-            "T2-10 INI values clamp (vram 16..64, settle 40..1000) and the mask parses hex");
+        chk(cl.gpu_timeline_vram_mb == 128u && cl.gpu_timeline_settle_ms == 40u && cl.gpu_timeline_kind_mask == 5u,
+            "T2-10 INI values clamp (vram 16..128, settle 40..1000) and the mask parses hex");
         DeleteFileW(tmp_ini.c_str());
         // Repo INI: every key present with the C++ default; bin/ mirror identical when present.
         wchar_t exe[MAX_PATH]{};
@@ -28936,8 +28938,8 @@ static int run_e83_pr2_timeline_gpu_tests() {
     {
         // Live geometry: 2407 x 596 visual, ruler 2265 x 558, Body 2250 x 526 (grounding 1.2).
         const uint64_t live = tlg::vram_plan_bytes(2407, 596, 2250, 526, 2265, 558);
-        chk(tlg::vram_plan_fits(live, 32u), "T2-11 the PR 2 plan fits the default 32 MB at the live 2407 x 596 geometry");
-        chk(!tlg::vram_plan_fits(tlg::vram_plan_bytes(3840, 900, 3700, 860, 3700, 880), 32u), "T2-11 a 4K-wide Timeline is over the 32 MB budget");
+        chk(tlg::vram_plan_fits(live, 64u), "T2-11 the triple-buffered plan fits the default 64 MB at the live 2407 x 596 geometry");
+        chk(!tlg::vram_plan_fits(tlg::vram_plan_bytes(3840, 900, 3700, 860, 3700, 880), 64u), "T2-11 a huge 4K Timeline is over the 64 MB budget");
         tlg::LeaseState st{};
         tlg::LeaseConfig cfg{};
         const tlg::LiveSample ls = sample(0, 0, 600, 200);
@@ -28983,6 +28985,470 @@ static int run_e83_pr2_timeline_gpu_tests() {
     return fails;
 }
 
+// ============================================================================
+// ENGINE 83 PR 3: GPU Timeline instant pan & zoom (T3-1 .. T3-6).
+// ============================================================================
+namespace e83_pr3 {
+
+// Simulated CSP: what TimelineGpu does after an engaged Run (overscan offscreen of exactly the planned DPI dims,
+// harvested, slot emptied). Returns the region the lease now covers.
+static tlg::OverscanRegion harvest_sim(tlg::LeaseState& st, const tlg::LeaseConfig& cfg, const tlg::LiveSample& ls,
+                                       View v, const tlg::LeaseAction& a) {
+    const tlg::OverscanInput in = tlg::overscan_input(st, cfg, ls, v);
+    const int32_t vpw = (v == View::Ruler) ? ls.ruler_cw : tlg::cache_extent(ls.rects.clip.left, ls.rects.clip.right, ls.dpi);
+    const int32_t vph = (v == View::Ruler) ? ls.ruler_ch : tlg::cache_extent(ls.rects.clip.top, ls.rects.clip.bottom, ls.dpi);
+    tlg::OverscanRegion reg{};
+    tlg::region_from_harvest(a.plan, in, a.plan.any() ? a.plan.exp_w : vpw, a.plan.any() ? a.plan.exp_h : vph, reg);
+    tlg::LiveSample after = ls;   // overscan: slot emptied; viewport-only: CSP's own cache stays in the slot
+    if (v == View::Clip) {
+        after.body.cache = a.plan.any() ? nullptr : reinterpret_cast<const void*>(static_cast<uintptr_t>(0xB0D9000u));
+        after.body.cw = a.plan.any() ? 0 : vpw; after.body.ch = a.plan.any() ? 0 : vph;
+    } else {
+        after.ruler_cache = a.plan.any() ? nullptr : reinterpret_cast<const void*>(static_cast<uintptr_t>(0xB0DA000u));
+        after.ruler_cw = a.plan.any() ? 0 : vpw; after.ruler_ch = a.plan.any() ? 0 : vph;
+    }
+    tlg::LeaseEvent h{}; h.kind = tlg::EvKind::HarvestResult; h.view = v; h.sample = &after; h.harvest_ok = true;
+    h.region = &reg; h.cleared_slot = a.plan.any();
+    tlg::lease_step(st, cfg, h);
+    return reg;
+}
+
+// One pan frame: ScrollImpl notify, then the Ruler and Clip draws (CSP empties both slots on scroll).
+struct FrameResult { uint32_t harvests = 0, skips = 0, panmiss = 0, zoom = 0; bool handoff = false; tlg::OverscanPlan last_plan{}; };
+static FrameResult pan_frame(tlg::LeaseState& st, const tlg::LeaseConfig& cfg, tlg::LiveSample& ls, uint64_t now,
+                             bool scroll = true) {
+    FrameResult r{};
+    if (scroll) { tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.scroll = true; tlg::lease_step(st, cfg, n); }
+    ls.body.cache = nullptr; ls.body.cw = ls.body.ch = 0;
+    for (View v : { View::Ruler, View::Clip }) {
+        tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &ls; d.now_ms = now;
+        const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
+        r.handoff |= a.begin_handoff;
+        if (a.paint == Paint::Skip) ++r.skips;
+        if (a.harvest) {
+            ++r.harvests;
+            r.panmiss += (a.why == tlg::HarvestWhy::PanMiss) ? 1u : 0u;
+            r.zoom += (a.why == tlg::HarvestWhy::Zoom) ? 1u : 0u;
+            r.last_plan = a.plan;
+            harvest_sim(st, cfg, ls, v, a);
+        }
+    }
+    return r;
+}
+
+static int  g_t36_dtor_calls = 0;
+static void* g_t36_dtor_ptr = nullptr;
+static void __fastcall t36_sp_dtor(BoostSharedPtr* sp) { ++g_t36_dtor_calls; g_t36_dtor_ptr = sp ? sp->ptr : nullptr; }
+struct T36Seen { int32_t rc2 = 0, rc3 = 0, sx = 0, sy = 0; void* slot = reinterpret_cast<void*>(1); int calls = 0; };
+static T36Seen g_t36_seen{};
+static void __fastcall t36_orig_draw(void* view, void*) {
+    auto* vb = static_cast<uint8_t*>(view);
+    const int32_t* rc = reinterpret_cast<const int32_t*>(vb + 0xB0u);
+    g_t36_seen.rc2 = rc[2]; g_t36_seen.rc3 = rc[3];
+    std::memcpy(&g_t36_seen.sx, vb + 0x270u, 4); std::memcpy(&g_t36_seen.sy, vb + 0x274u, 4);
+    auto* slot = reinterpret_cast<BoostSharedPtr*>(vb + 0x3A8u);
+    g_t36_seen.slot = slot->ptr;
+    ++g_t36_seen.calls;
+    slot->ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(0xC0FFEE00u));       // CSP built the inflated offscreen
+    slot->ctrl = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0xC0FFEE80u));
+}
+
+} // namespace e83_pr3
+
+static int run_e83_pr3_timeline_pan_zoom_tests() {
+    using namespace e83_pr2;
+    using namespace e83_pr3;
+    std::printf("=== ENGINE 83 PR 3: GPU Timeline instant pan & zoom (T3-1..T3-6) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) { if (!cond) { std::printf("  [FAIL] E83 PR3: %s\n", msg); ++fails; } };
+
+    // ---- T3-1: plan_overscan direction bias, clamps, ruler, VRAM budget, DPI extents ----
+    {
+        tlg::OverscanInput in{};
+        in.sx = 2000; in.sy = 500; in.prev_sx = 2000; in.prev_sy = 500;
+        in.x0 = 949; in.y0 = 1322; in.lw = 1500; in.lh = 400; in.s = DpiScale::from_dpi(96u);
+        in.vw = 1700; in.vh = 480; in.other_w = 1500; in.other_h = 430; in.vram_mb = 64u;
+        auto pl = [&](const tlg::OverscanInput& i) { return tlg::plan_overscan(i); };
+        tlg::OverscanPlan p = pl(in);
+        chk(p.pad_l == 512 && p.pad_r == 512 && p.pad_t == 128 && p.pad_b == 128, "T3-1 no direction yet: symmetric Body padding (512 / 128)");
+        tlg::OverscanInput r = in; r.is_ruler = true;
+        p = pl(r);
+        chk(p.pad_l == 512 && p.pad_r == 512 && p.pad_t == 0 && p.pad_b == 0, "T3-1 no direction yet: symmetric ruler padding, never vertical");
+        tlg::OverscanInput t = in; t.prev_sx = 1990;
+        p = pl(t);
+        chk(p.pad_r == 1024 && p.pad_l == 256 && p.pad_t == 0 && p.pad_b == 0, "T3-1 pan right: 1024 ahead (right), 256 behind, no vertical");
+        t.prev_sx = 2010; p = pl(t);
+        chk(p.pad_l == 1024 && p.pad_r == 256, "T3-1 pan left: 1024 ahead (left), 256 behind");
+        t = in; t.prev_sy = 490; p = pl(t);
+        chk(p.pad_b == 256 && p.pad_t == 64 && p.pad_l == 0 && p.pad_r == 0, "T3-1 pan down (Body): 256 ahead, 64 behind, no horizontal");
+        t.prev_sy = 510; p = pl(t);
+        chk(p.pad_t == 256 && p.pad_b == 64, "T3-1 pan up (Body): 256 ahead (up), 64 behind");
+        t = r; t.prev_sy = 400; t.prev_sx = 1990; p = pl(t);
+        chk(p.pad_t == 0 && p.pad_b == 0 && p.pad_r == 1024, "T3-1 ruler ignores vertical pans (pad_t = pad_b = 0)");
+        t = in; t.sx = 0; t.prev_sx = 10; t.sy = 0; t.prev_sy = 10; p = pl(t);
+        chk(p.pad_l == 0 && p.pad_t == 0 && p.pad_r == 256 && p.pad_b == 64, "T3-1 sx = 0 / sy = 0: no negative spoof (pad_l = pad_t = 0)");
+        t.sx = 100; t.sy = 30; t.prev_sx = 110; t.prev_sy = 40; p = pl(t);
+        chk(p.pad_l == 100 && p.pad_t == 30, "T3-1 leading padding clamps to sx / sy");
+        // VRAM: shrink by halving until the whole plan fits; never exceeds the budget; 0 padding at worst.
+        bool fits_all = true, shrank = false;
+        for (uint32_t mb : { 16u, 20u, 24u, 32u, 48u, 64u }) {
+            for (uint32_t dpi : { 96u, 120u, 144u, 192u }) {
+                tlg::OverscanInput v = in; v.vram_mb = mb; v.s = DpiScale::from_dpi(dpi); v.prev_sx = 1990;
+                v.lw = 1800; v.lh = 500;
+                v.vw = tlg::dpi_round_i(2000, v.s); v.vh = tlg::dpi_round_i(560, v.s);
+                v.other_w = tlg::dpi_round_i(1800, v.s); v.other_h = tlg::dpi_round_i(500, v.s);
+                const tlg::OverscanPlan q = pl(v);
+                const uint64_t bytes = tlg::vram_plan_bytes(v.vw, v.vh, q.exp_w, q.exp_h, v.other_w, v.other_h);
+                const bool base_fits = tlg::vram_plan_fits(tlg::vram_plan_bytes(v.vw, v.vh, q.vp_w, q.vp_h, v.other_w, v.other_h), mb);
+                fits_all &= !base_fits || tlg::vram_plan_fits(bytes, mb);
+                fits_all &= q.exp_w <= tlg::kOvMaxTexW && q.exp_h <= tlg::kOvMaxTexH;
+            }
+        }
+        {
+            tlg::OverscanInput v = in; v.prev_sx = 1990; v.vram_mb = 22u;   // full pad ~23.5 MB > 22 MB, half pad fits
+            const tlg::OverscanPlan q = pl(v);
+            shrank = q.halvings == 1u && q.pad_r == 512 && q.pad_l == 128 &&
+                     tlg::vram_plan_fits(tlg::vram_plan_bytes(v.vw, v.vh, q.exp_w, q.exp_h, v.other_w, v.other_h), 22u) &&
+                     !tlg::vram_plan_fits(tlg::vram_plan_bytes(v.vw, v.vh, v.lw + 1280, v.lh, v.other_w, v.other_h), 22u);
+        }
+        chk(fits_all && shrank, "T3-1 VRAM budget: padding halves until the plan fits vram_mb (never exceeds the budget)");
+        tlg::OverscanInput huge = in; huge.vram_mb = 16u; huge.vw = 4000; huge.vh = 1200; huge.other_w = 4000; huge.other_h = 1200;
+        huge.lw = 4000; huge.lh = 1100; p = pl(huge);
+        chk(!p.any() && p.ov_lw == huge.lw && p.exp_w == p.vp_w, "T3-1 over budget even at pad 0: exact viewport plan (never refuses the lease itself)");
+        tlg::OverscanInput wide = in; wide.lw = 7900; wide.vram_mb = 64u; wide.vw = 100; wide.vh = 100; wide.other_w = 1; wide.other_h = 1;
+        p = pl(wide);
+        chk(p.exp_w <= tlg::kOvMaxTexW, "T3-1 inflated offscreen stays <= 8192 x 4096 device px");
+        // Live ultrawide regression: when both caches are null at scroll start, Ruler must reserve Body viewport +
+        // balanced horizontal overscan so Ruler+Body together NEVER trip kGateVram at tight (40 MB) or default (64 MB)!
+        {
+            tlg::LeaseState st_uw{};
+            tlg::LeaseConfig cfg_uw{}; cfg_uw.vram_mb = 40u;
+            tlg::LiveSample uw = sample(0, 0, 2400, 560);
+            uw.body.lw = uw.rects.clip.right - uw.rects.clip.left;
+            uw.body.lh = uw.rects.clip.bottom - uw.rects.clip.top;
+            uw.body.cw = uw.body.ch = 0; uw.body.cache = nullptr;
+            uw.ruler_cw = uw.ruler_ch = 0; uw.ruler_cache = nullptr;
+            st_uw.pan_dsx = 20;
+            const tlg::OverscanInput ri = tlg::overscan_input(st_uw, cfg_uw, uw, View::Ruler);
+            const tlg::OverscanPlan rp = tlg::plan_overscan(ri);
+            st_uw.ruler_valid = true;
+            st_uw.ruler_ov.src_cw = rp.exp_w; st_uw.ruler_ov.src_ch = rp.exp_h;
+            const tlg::OverscanInput bi = tlg::overscan_input(st_uw, cfg_uw, uw, View::Clip);
+            const tlg::OverscanPlan bp = tlg::plan_overscan(bi);
+            const uint64_t total_40 = tlg::vram_plan_bytes(ri.vw, ri.vh, bp.exp_w, bp.exp_h, rp.exp_w, rp.exp_h);
+            chk(tlg::vram_plan_fits(total_40, 40u),
+                "T3-1 both caches null at 40 MB: Ruler reserves Body viewport so combined plan never trips kGateVram");
+            cfg_uw.vram_mb = 64u;
+            st_uw.ruler_valid = false;
+            const tlg::OverscanPlan rp64 = tlg::plan_overscan(tlg::overscan_input(st_uw, cfg_uw, uw, View::Ruler));
+            st_uw.ruler_valid = true; st_uw.ruler_ov.src_cw = rp64.exp_w; st_uw.ruler_ov.src_ch = rp64.exp_h;
+            const tlg::OverscanPlan bp64 = tlg::plan_overscan(tlg::overscan_input(st_uw, cfg_uw, uw, View::Clip));
+            const uint64_t total_64 = tlg::vram_plan_bytes(ri.vw, ri.vh, bp64.exp_w, bp64.exp_h, rp64.exp_w, rp64.exp_h);
+            chk(rp64.any() && bp64.any() && tlg::vram_plan_fits(total_64, 64u),
+                "T3-1 ultrawide 2400x560 at default 64 MB: BOTH Ruler and Body get overscan and fit inside 64 MB");
+        }
+        // DPI extents (integer + fractional) and the harvest validation.
+        bool ext_ok = true, reg_ok = true, mis_ok = true;
+        for (uint32_t dpi : { 96u, 120u, 144u, 168u, 192u }) {
+            tlg::OverscanInput v = in; v.s = DpiScale::from_dpi(dpi); v.prev_sx = 1990; v.prev_sy = 495;
+            const tlg::OverscanPlan q = pl(v);
+            ext_ok &= q.exp_w == tlg::cache_extent(v.x0, v.x0 + q.ov_lw, v.s) && q.exp_h == tlg::cache_extent(v.y0, v.y0 + q.ov_lh, v.s) &&
+                      q.vp_w == tlg::cache_extent(v.x0, v.x0 + v.lw, v.s) && q.vp_h == tlg::cache_extent(v.y0, v.y0 + v.lh, v.s);
+            tlg::OverscanRegion reg{};
+            reg_ok &= tlg::region_from_harvest(q, v, q.exp_w, q.exp_h, reg) && reg.vp_cw == q.vp_w && reg.vp_ch == q.vp_h &&
+                      reg.base_sx == v.sx - q.pad_l && reg.base_sy == v.sy - q.pad_t && reg.ov_lw == q.ov_lw && reg.src_cw == q.exp_w;
+            const int32_t bw = tlg::blit_extent(v.x0, v.x0 + q.ov_lw, v.s), bh = tlg::blit_extent(v.y0, v.y0 + q.ov_lh, v.s);
+            if (bw != q.exp_w || bh != q.exp_h) {
+                reg_ok &= tlg::region_from_harvest(q, v, bw, bh, reg) && reg.vp_cw == tlg::blit_extent(v.x0, v.x0 + v.lw, v.s);
+            }
+            mis_ok &= !tlg::region_from_harvest(q, v, q.exp_w + 3, q.exp_h, reg) && !tlg::region_from_harvest(q, v, q.vp_w, q.vp_h, reg);
+        }
+        chk(ext_ok, "T3-1 expected device dims = cache_extent of the inflated window at 100/125/150/175/200%");
+        chk(reg_ok, "T3-1 harvest validation accepts the planned dims (cache or blit rounding) and reports the viewport extent");
+        chk(mis_ok, "T3-1 unexpected dims are rejected (viewport-only fallback)");
+        tlg::OverscanRegion reg{}; reg.base_sx = 1488; reg.base_sy = 372; reg.src_cw = 3088; reg.src_ch = 656; reg.vp_cw = 1500; reg.vp_ch = 400;
+        const tlg::SrcWindow w1 = tlg::src_window(reg, 2000, 500, DpiScale::from_dpi(96u), false);
+        const tlg::SrcWindow w2 = tlg::src_window(reg, 9000, 9000, DpiScale::from_dpi(96u), false);
+        const tlg::SrcWindow w3 = tlg::src_window(reg, 2000, 500, DpiScale::from_dpi(96u), true);
+        chk(w1.off_x == 512 && w1.off_y == 128 && w1.vp_w == 1500 && w2.off_x == 1588 && w2.off_y == 256 && w3.off_y == 0,
+            "T3-1 shader sample offset = dpi_round(cur - base), clamped inside the texture; ruler y offset 0");
+    }
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const bool warp = make_warp(&dev, &ctx);
+    if (!warp) std::printf("  [SKIP] E83 PR3 WARP tests: no D3D11 WARP device\n");
+
+    // ---- T3-2: WARP golden: overscan source at a non-zero offset == the exact cropped viewport, bit-exact ----
+    if (warp) {
+        bool all = true;
+        uint64_t px_total = 0, bad_total = 0;
+        for (uint32_t dpi : { 96u, 120u, 144u, 192u }) {
+            const DpiScale s = DpiScale::from_dpi(dpi);
+            tlg::LiveSample ls = sample(40, 30, 640, 240, s.s);
+            ls.cursor.frame = 7.0;
+            Rendered r = build_frame(ls, true, 2, 30);   // viewport sources: what CSP's own caches would hold
+            const int32_t offx = 37, offy = 23, padx = 300, pady = 90;
+            const int32_t bw = r.f.body_cw + padx, bh = r.f.body_ch + pady, rw = r.f.ruler_cw + padx, rh = r.f.ruler_ch;
+            std::vector<uint8_t> full_body = make_body(bw, bh), full_ruler = make_ruler(rw, rh);
+            auto crop = [](const std::vector<uint8_t>& src, int32_t sw, int32_t x, int32_t y, int32_t w, int32_t h) {
+                std::vector<uint8_t> o(static_cast<size_t>(w) * h * 4u);
+                for (int32_t yy = 0; yy < h; ++yy)
+                    std::memcpy(&o[static_cast<size_t>(yy) * w * 4u], &src[(static_cast<size_t>(y + yy) * sw + x) * 4u], static_cast<size_t>(w) * 4u);
+                return o;
+            };
+            r.body = crop(full_body, bw, offx, offy, r.f.body_cw, r.f.body_ch);
+            r.ruler = crop(full_ruler, rw, offx, 0, r.f.ruler_cw, r.f.ruler_ch);
+            std::vector<uint8_t> ref, ga, gb;
+            cpu_reference(r, ref);
+            tlg::Renderer ra, rb;
+            int32_t w = 0, h = 0;
+            bool ok = r.g.ok && gpu_render(dev, ctx, ra, r, false) && readback(dev, ctx, ra.compose_texture(), ga, w, h);
+            tlg::FrameDesc f2 = r.f;
+            f2.body_cw = bw; f2.body_ch = bh; f2.ruler_cw = rw; f2.ruler_ch = rh;
+            f2.body_win = tlg::SrcWindow{ offx, offy, r.f.body_cw, r.f.body_ch };
+            f2.ruler_win = tlg::SrcWindow{ offx, 0, r.f.ruler_cw, r.f.ruler_ch };
+            ok = ok && rb.ensure_pipeline(dev, 1ULL) && rb.ensure_frame(dev, f2.w, f2.h, false) &&
+                 rb.upload_source(dev, ctx, tlg::Renderer::Src::Ruler, full_ruler.data(), rw, rh, static_cast<uint32_t>(rw) * 4u) &&
+                 rb.upload_source(dev, ctx, tlg::Renderer::Src::Body, full_body.data(), bw, bh, static_cast<uint32_t>(bw) * 4u) &&
+                 rb.render(ctx, f2) && readback(dev, ctx, rb.compose_texture(), gb, w, h);
+            uint64_t bad = 0;
+            if (ok && gb.size() == ref.size() && ga.size() == ref.size()) {
+                // The spec'd invariant: overscan (B) == exact cropped viewport (A), every pixel, every DPI. Against the
+                // CPU reference, claimed pixels outside the ruler blit rect are skipped: at 125% the claim (per-edge
+                // rounding) is 1 device row taller than CSP's ruler blit (w/h rounding); PR 2 leaves the Under clear
+                // colour there while cpu_reference samples the ruler (pre-existing, path-independent, see known issues).
+                uint64_t ab = 0, bref = 0, edge = 0;
+                for (size_t i = 0; i < ref.size(); i += 4u) {
+                    const int32_t x = static_cast<int32_t>((i / 4u) % static_cast<size_t>(w));
+                    const int32_t y = static_cast<int32_t>((i / 4u) / static_cast<size_t>(w));
+                    bool claimed = false;
+                    for (uint8_t k = 0; k < r.f.claims.n; ++k) {
+                        const RECT& c = r.f.claims.r[k];
+                        claimed |= x >= c.left && x < c.right && y >= c.top && y < c.bottom;
+                    }
+                    const RECT& rd = r.f.ruler_dst;
+                    const bool off_blit = claimed && !(x >= rd.left && x < rd.right && y >= rd.top && y < rd.bottom);
+                    bool d_ab = false, d_ref = false;
+                    for (int c = 0; c < 4; ++c) { d_ab |= ga[i + c] != gb[i + c]; d_ref |= gb[i + c] != ref[i + c]; }
+                    ab += d_ab ? 1u : 0u;
+                    if (off_blit) edge += d_ref ? 1u : 0u;
+                    else          bref += d_ref ? 1u : 0u;
+                }
+                bad = ab + bref;
+                if (edge) std::printf("  [INFO] E83 PR3 T3-2 %u dpi: %llu px of the claim lie outside CSP's ruler blit rect (pre-existing PR 2 edge, excluded)\n",
+                                      dpi, static_cast<unsigned long long>(edge));
+            } else {
+                ok = false;
+            }
+            const bool stretched = r.f.body_cw != (r.f.body_dst.right - r.f.body_dst.left) || r.f.ruler_cw != (r.f.ruler_dst.right - r.f.ruler_dst.left) ||
+                                   r.f.body_ch != (r.f.body_dst.bottom - r.f.body_dst.top) || r.f.ruler_ch != (r.f.ruler_dst.bottom - r.f.ruler_dst.top);
+            std::printf("  [INFO] E83 PR3 T3-2 %u dpi (%s): %zu px, overscan src %dx%d @ (%d,%d), %llu mismatches\n", dpi,
+                        stretched ? "stretched" : "1:1 Q15", ref.size() / 4u, bw, bh, offx, offy, static_cast<unsigned long long>(bad));
+            px_total += ref.size() / 4u;
+            bad_total += bad;
+            all &= ok && bad == 0u;
+        }
+        chk(all && px_total > 0u && bad_total == 0u,
+            "T3-2 overscan Ruler + Body at a non-zero offset render bit-exact vs the cropped viewport (1:1 Q15 + stretched, playhead, Temp Loop, holes)");
+    }
+
+    // ---- T3-3: pan lease lifecycle ----
+    {
+        tlg::LeaseConfig cfg{};
+        tlg::LiveSample base = sample(0, 0, 900, 260);
+        base.body.sx = base.ruler_key.sx = 3000; base.body.sy = 200;
+        base.body.lw = base.rects.clip.right - base.rects.clip.left; base.body.lh = base.rects.clip.bottom - base.rects.clip.top;
+        {
+            tlg::LeaseState st{};
+            tlg::LiveSample ls = base;
+            uint64_t now = 50000;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.scroll = true;
+            tlg::lease_step(st, cfg, n);
+            tlg::LeaseEvent n2 = n; n2.now_ms = now + 8;
+            tlg::lease_step(st, cfg, n2);
+            now += 8;
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = now;
+            const tlg::LeaseAction a0 = tlg::lease_step(st, cfg, d);
+            chk(a0.start_lease && a0.harvest && st.phase == tlg::Phase::Leased && a0.plan.any() &&
+                a0.plan.pad_l == tlg::kOvSymX && a0.plan.pad_r == tlg::kOvSymX && a0.plan.pad_t == 0,
+                "T3-3 ScrollImpl stream enters Phase::Leased; first harvest is a symmetric overscan");
+            harvest_sim(st, cfg, ls, View::Ruler, a0);
+            tlg::LeaseEvent dc = d; dc.view = View::Clip;
+            const tlg::LeaseAction a1 = tlg::lease_step(st, cfg, dc);
+            chk(a1.harvest && a1.plan.pad_t == tlg::kOvSymY && a1.plan.pad_b == tlg::kOvSymY, "T3-3 Body's first harvest pads vertically too");
+            harvest_sim(st, cfg, ls, View::Clip, a1);
+            uint32_t harvests = 0, skips = 0;
+            for (int i = 0; i < 100; ++i) {
+                now += 8;
+                ls.body.sx += 4; ls.ruler_key.sx += 4;
+                const FrameResult fr = pan_frame(st, cfg, ls, now);
+                harvests += fr.harvests; skips += fr.skips;
+            }
+            chk(harvests == 0u && skips == 200u && st.phase == tlg::Phase::Leased,
+                "T3-3 100 pan frames inside the overscan window: 0 re-harvests, 200 Skips");
+            uint32_t rebuild_frames = 0, rebuild_harvests = 0, panmiss = 0, skips2 = 0;
+            bool directional = true;
+            for (int i = 0; i < 120; ++i) {
+                now += 8;
+                ls.body.sx += 4; ls.ruler_key.sx += 4;
+                const FrameResult fr = pan_frame(st, cfg, ls, now);
+                if (fr.harvests) {
+                    ++rebuild_frames; rebuild_harvests += fr.harvests; panmiss += fr.panmiss;
+                    directional &= fr.last_plan.pad_r == tlg::kOvAheadX && fr.last_plan.pad_l == tlg::kOvBehindX;
+                }
+                skips2 += fr.skips;
+            }
+            chk(rebuild_frames == 1u && rebuild_harvests == 2u && panmiss == 2u && directional && skips2 == 238u,
+                "T3-3 panning past the overscan edge: exactly 1 directional rebuild (1024 ahead), then Skips again");
+            // Vertical pan inside the Body window, then past it.
+            uint32_t vh = 0, vs = 0;
+            for (int i = 0; i < 20; ++i) { now += 8; ls.body.sy += 3; const FrameResult fr = pan_frame(st, cfg, ls, now); vh += fr.harvests; vs += fr.skips; }
+            chk(vh == 1u && vs == 39u, "T3-3 vertical pan: ruler untouched, one Body rebuild past the vertical margin");
+        }
+        {   // pan drag (drag_active = 1, drag_kind = 1) leases with no other input
+            tlg::LeaseState st{};
+            tlg::LiveSample ls = base; ls.drag_active = 1; ls.drag_kind = 1; tlg::apply_drag_state(ls);
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Clip; d.sample = &ls; d.now_ms = 60000;
+            const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
+            chk(ls.pan_drag && ls.gates == 0u && a.start_lease && st.phase == tlg::Phase::Leased && a.plan.any(),
+                "T3-3 pan drag (drag_kind 1) enters Phase::Leased with an overscan harvest");
+        }
+        {   // splitter / cel drag stay Stock even with a scroll stream
+            for (int k = 0; k < 2; ++k) {
+                tlg::LeaseState st{};
+                tlg::LiveSample ls = base;
+                if (k == 0) { ls.drag_active = 1; ls.drag_kind = 2; } else { ls.body.drag_mode = 3; }
+                tlg::apply_drag_state(ls);
+                tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = 61000; n.scroll = true;
+                tlg::lease_step(st, cfg, n); n.now_ms = 61008; tlg::lease_step(st, cfg, n);
+                tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Clip; d.sample = &ls; d.now_ms = 61009;
+                const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
+                chk(!a.start_lease && a.paint == Paint::Run && st.phase == tlg::Phase::Stock &&
+                    (ls.gates & (k == 0 ? tlg::kGateSplitter : tlg::kGateDragMode)) != 0u && !ls.pan_drag,
+                    k == 0 ? "T3-3 splitter drag (drag_kind 2) stays Stock" : "T3-3 cel drag (drag_mode != 0) stays Stock");
+            }
+        }
+    }
+
+    // ---- T3-4: continuous zoom stays leased, viewport-only re-harvests, settles cleanly ----
+    {
+        tlg::LeaseConfig cfg{};
+        tlg::LeaseState st{};
+        tlg::LiveSample ls = sample(0, 0, 900, 260);
+        ls.body.sx = ls.ruler_key.sx = 1200;
+        ls.body.lw = ls.rects.clip.right - ls.rects.clip.left; ls.body.lh = ls.rects.clip.bottom - ls.rects.clip.top;
+        uint64_t now = 70000;
+        lease_up(st, cfg, ls, now);
+        const double fws[5] = { 13.0, 14.5, 16.0, 18.0, 20.0 };
+        uint32_t zoom_h = 0, pads = 0, handoffs = 0, skips_after = 0;
+        for (double fw : fws) {
+            now += 16;
+            ls.body.fw = ls.ruler_key.fw = fw;
+            ls.body.sx = ls.ruler_key.sx = static_cast<int32_t>(fw * 100.0);
+            const FrameResult fr = pan_frame(st, cfg, ls, now);
+            zoom_h += fr.zoom; pads += (fr.harvests && fr.last_plan.any()) ? 1u : 0u; handoffs += fr.handoff ? 1u : 0u;
+            now += 8;
+            skips_after += pan_frame(st, cfg, ls, now, /*scroll=*/false).skips;
+        }
+        chk(zoom_h == 10u && pads == 0u && handoffs == 0u && skips_after == 10u && st.phase == tlg::Phase::Leased,
+            "T3-4 5 zoom steps: stays Leased (0 handoffs), each step re-harvests both views with pad 0, then Skips");
+        tlg::LeaseEvent t{}; t.kind = tlg::EvKind::Tick; t.now_ms = now + cfg.settle_ms + 5;
+        const tlg::LeaseAction at = tlg::lease_step(st, cfg, t);
+        for (View v : { View::Ruler, View::Clip }) {
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &ls; d.now_ms = t.now_ms + 2;
+            tlg::lease_step(st, cfg, d);
+        }
+        tlg::LeaseEvent bd{}; bd.kind = tlg::EvKind::BlitDone; bd.covered = true;
+        const tlg::LeaseAction af = tlg::lease_step(st, cfg, bd);
+        chk(at.begin_handoff && af.finish && st.phase == tlg::Phase::Stock, "T3-4 idle after zooming: one settle, handoff finishes cleanly");
+    }
+
+    // ---- T3-5: same-frame skip guard: a scroll change with an unchanged playhead frame re-presents ----
+    {
+        tlg::LiveSample ls = sample(0, 0, 600, 200);
+        const tlg::Geometry g = tlg::build_geometry(ls, CoordModel::Logical);
+        tlg::PresentKey a{ g, ls.cursor, 100, 100, 40, 12.0, tlg::SrcWindow{ 10, 0, 540, 176 }, tlg::SrcWindow{ 10, 5, 524, 162 } };
+        tlg::PresentKey b = a;
+        chk(a == b, "T3-5 identical inputs: frame skipped as same");
+        b.ruler_sx = b.body_sx = 104; b.ruler_win.off_x = b.body_win.off_x = 14;
+        chk(!(a == b), "T3-5 horizontal pan (same cursor frame): fresh render + present");
+        b = a; b.body_sy = 43; b.body_win.off_y = 8;
+        chk(!(a == b), "T3-5 vertical scroll (same cursor frame): fresh render + present");
+        b = a; b.fw = 13.0;
+        chk(!(a == b), "T3-5 zoom (same cursor frame): fresh render + present");
+        b = a; b.body_win.off_x = 11;
+        chk(!(a == b), "T3-5 a moved sample window alone forces a present");
+    }
+
+    // ---- T3-6: overscan cache-clear safety (spoof restore, slot emptied, sentinel identity) ----
+    {
+        alignas(16) uint8_t view[0x400]{};
+        int32_t* rc = reinterpret_cast<int32_t*>(view + 0xB0u);
+        rc[0] = 0; rc[1] = 0; rc[2] = 900; rc[3] = 236;
+        const int32_t sx0 = 3000, sy0 = 200;
+        std::memcpy(view + 0x270u, &sx0, 4); std::memcpy(view + 0x274u, &sy0, 4);
+        auto* slot = reinterpret_cast<BoostSharedPtr*>(view + 0x3A8u);
+        slot->ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(0xABCD0000u));
+        slot->ctrl = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0xABCD0080u));
+        tlg::csp::Helpers h{};
+        h.sp_dtor = &t36_sp_dtor;
+        g_t36_dtor_calls = 0; g_t36_seen = T36Seen{};
+        const bool ran = tlg::csp::run_overscan_draw(h, View::Clip, view, view, &t36_orig_draw, 512, 128, 900 + 1024, 236 + 256, sx0, sy0);
+        int32_t sx_after = 0, sy_after = 0;
+        std::memcpy(&sx_after, view + 0x270u, 4); std::memcpy(&sy_after, view + 0x274u, 4);
+        chk(ran && g_t36_seen.calls == 1 && g_t36_seen.slot == nullptr && g_t36_dtor_calls == 1 &&
+            g_t36_dtor_ptr == reinterpret_cast<void*>(static_cast<uintptr_t>(0xABCD0000u)),
+            "T3-6 the viewport cache is released (SharedPtr::Dtor) and the slot is empty when CSP's Draw runs");
+        chk(g_t36_seen.rc2 == 1924 && g_t36_seen.rc3 == 492 && g_t36_seen.sx == 2488 && g_t36_seen.sy == 72,
+            "T3-6 CSP's Draw sees the inflated rect and sx - pad_l / sy - pad_t");
+        chk(rc[2] == 900 && rc[3] == 236 && sx_after == sx0 && sy_after == sy0, "T3-6 rect / sx / sy restored after the Draw (__finally)");
+        const bool cleared = tlg::csp::clear_slot_seh(h, view, tlg::csp::slot_spec(View::Clip).off_slot);
+        chk(cleared && slot->ptr == nullptr && slot->ctrl == nullptr && g_t36_dtor_calls == 2 &&
+            g_t36_dtor_ptr == reinterpret_cast<void*>(static_cast<uintptr_t>(0xC0FFEE00u)),
+            "T3-6 after the harvest the oversized offscreen is released and CSP's slot is empty");
+        g_t36_seen = T36Seen{};
+        chk(!tlg::csp::run_overscan_draw(h, View::Clip, view, view, &t36_orig_draw, 512, 128, 1924, 492, sx0 + 1, sy0) &&
+            g_t36_seen.calls == 0, "T3-6 a scroll that moved since the plan never runs a spoofed Draw");
+        chk(tlg::csp::slot_spec(View::Ruler).off_slot == 0x318u && tlg::csp::slot_spec(View::Ruler).off_sy == 0u &&
+            tlg::csp::slot_spec(View::Clip).off_slot == 0x3A8u, "T3-6 slot specs: ruler [bar+0x318] (no sy), Body [clip+0x3A8]");
+        // The lease keeps hitting while (sx, sy) stays inside the harvested window.
+        tlg::LeaseConfig cfg{};
+        tlg::LeaseState st{};
+        tlg::LiveSample ls = sample(0, 0, 900, 260);
+        ls.body.sx = sx0; ls.body.sy = sy0; ls.body.lw = 900; ls.body.lh = 236;
+        tlg::OverscanRegion reg{}; reg.base_sx = 2488; reg.base_sy = 72; reg.ov_lw = 1924; reg.ov_lh = 492;
+        reg.src_cw = 1924; reg.src_ch = 492; reg.vp_cw = 900; reg.vp_ch = 236; reg.pad_l = 512; reg.pad_t = 128;
+        tlg::LiveSample after = ls; after.body.cache = nullptr; after.body.cw = after.body.ch = 0;
+        tlg::LeaseEvent hr{}; hr.kind = tlg::EvKind::HarvestResult; hr.view = View::Clip; hr.sample = &after; hr.harvest_ok = true;
+        hr.region = &reg; hr.cleared_slot = true;
+        tlg::lease_step(st, cfg, hr);
+        bool inside = true;
+        for (int32_t x = 2488; x <= 2488 + 1924 - 900; x += 31) for (int32_t y = 72; y <= 72 + 492 - 236; y += 17) {
+            tlg::BodyKey k = after.body; k.sx = x; k.sy = y;
+            inside &= k.matches_harvested(st.body_key, st.body_ov);
+        }
+        tlg::BodyKey k = after.body; k.sx = 2488 + 1924 - 900; k.sy = 72 + 492 - 236;
+        inside &= k.matches_harvested(st.body_key, st.body_ov);
+        tlg::BodyKey o1 = k; o1.sx += 1;
+        tlg::BodyKey o2 = after.body; o2.sx = 2487;
+        tlg::BodyKey o3 = after.body; o3.sy = 72 + 492 - 236 + 1;
+        tlg::BodyKey o4 = after.body; o4.cache = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xC0FFEE00u)); o4.cw = 1924; o4.ch = 492;
+        chk(st.body_valid && st.body_key.cache == tlg::kClearedSlotCache && inside,
+            "T3-6 matches_harvested keeps hitting across [base_sx .. base_sx + ov_lw - lw] x [base_sy .. base_sy + ov_lh - lh]");
+        chk(!o1.matches_harvested(st.body_key, st.body_ov) && !o2.matches_harvested(st.body_key, st.body_ov) &&
+            !o3.matches_harvested(st.body_key, st.body_ov),
+            "T3-6 one logical px outside the window misses (re-harvest)");
+        chk(!o4.matches_harvested(st.body_key, st.body_ov),
+            "T3-6 any new non-null CSP cache (even at the freed overscan's address) forces a re-harvest");
+    }
+
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    if (fails == 0) std::printf("  [PASS] E83 PR 3: overscan plan / DPI / VRAM, overscan golden (bit-exact), pan lease lifecycle, continuous zoom, present guard, cache-clear safety\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -29017,7 +29483,8 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--e83-pr2") == 0) { // Engine 83 PR 2 (GPU Timeline) suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
-            const int f83 = report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
+            int f83 = report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
+            f83 += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());
             pool.shutdown();
             return f83 == 0 ? 0 : 1;
         }
@@ -29072,6 +29539,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
+    fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

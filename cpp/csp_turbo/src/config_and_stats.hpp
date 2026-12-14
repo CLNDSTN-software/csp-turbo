@@ -314,7 +314,7 @@ struct TurboConfigExt {
     // v1.0.4 Experimental (Performance / Animation playback): GPU Timeline renderer (Engine 83 PR 2, Strip rung).
     // Appended strictly at the tail of the Gen-0 headroom (TurboConfigExt is not in the ABI signature).
     bool     exp_gpu_timeline               = true;
-    uint32_t gpu_timeline_vram_mb           = 32u;          // 16..64 MB (swapchain x2 + Body + Ruler + Under + Compose)
+    uint32_t gpu_timeline_vram_mb           = 64u;          // 16..128 MB (swapchain x2 + overscan Body + Ruler + Under + Compose)
     uint32_t gpu_timeline_settle_ms         = 120u;         // 40..1000 ms without scrub input before settling to CPU
     uint32_t gpu_timeline_kind_mask         = 0xFFFFFFFFu;  // bit per TLG_LANE_KINDS (PR 3 procedural rung)
     uint32_t gpu_timeline_parity_every      = 8u;           // ParityProbe every N settles (0 = off)
@@ -1077,7 +1077,7 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"shift_line_snap_deg_x10", 150, ini_path), 10, 900));
     ext.exp_gpu_timeline               = GetPrivateProfileIntW(L"csp_turbo", L"exp_gpu_timeline", 1, ini_path) != 0;
     ext.gpu_timeline_vram_mb           = static_cast<uint32_t>(std::clamp<int>(
-        GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_vram_mb", 32, ini_path), 16, 64));
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_vram_mb", 64, ini_path), 16, 128));
     ext.gpu_timeline_settle_ms         = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_settle_ms", 120, ini_path), 40, 1000));
     {
@@ -1291,7 +1291,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("shift_line_snap_mod",                 std::min<uint32_t>(ext->shift_line_snap_mod, 1u));
         add_u32 ("shift_line_snap_deg_x10",             std::clamp<uint32_t>(ext->shift_line_snap_deg_x10, 10u, 900u));
         add_bool("exp_gpu_timeline",                    ext->exp_gpu_timeline);
-        add_u32 ("gpu_timeline_vram_mb",                std::clamp<uint32_t>(ext->gpu_timeline_vram_mb, 16u, 64u));
+        add_u32 ("gpu_timeline_vram_mb",                std::clamp<uint32_t>(ext->gpu_timeline_vram_mb, 16u, 128u));
         add_u32 ("gpu_timeline_settle_ms",              std::clamp<uint32_t>(ext->gpu_timeline_settle_ms, 40u, 1000u));
         {
             char buf[32]{};

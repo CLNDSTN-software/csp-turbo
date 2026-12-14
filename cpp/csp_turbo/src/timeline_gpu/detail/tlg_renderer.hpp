@@ -19,6 +19,7 @@
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
 
 #include <cstdint>
 #include <cstring>
@@ -35,8 +36,9 @@ struct alignas(16) TlgCBData {
     int32_t  ph[4];
     uint32_t cols[4];
     uint32_t solid[4];
+    int32_t  src_vp[4];   // PR 3: src_off_x, src_off_y, vp_w, vp_h (overscan sample window)
 };
-static_assert(sizeof(TlgCBData) == 96, "TlgCB layout must match tlg_shaders.hlsl");
+static_assert(sizeof(TlgCBData) == 112, "TlgCB layout must match tlg_shaders.hlsl");
 
 inline uint32_t colorref_to_rgb(COLORREF c) noexcept {
     return (static_cast<uint32_t>(GetRValue(c)) << 16) | (static_cast<uint32_t>(GetGValue(c)) << 8) | GetBValue(c);
@@ -255,10 +257,16 @@ public:
         bb->Release();
         return S_OK;
     }
-    HRESULT present() noexcept {
+    HRESULT present(bool allow_skip = false) noexcept {
         if (!swap_) return E_UNEXPECTED;
+        if (wait_h_) {
+            const DWORD w = WaitForSingleObject(wait_h_, allow_skip ? 0u : 100u);
+            if (w == WAIT_TIMEOUT && allow_skip) return DXGI_ERROR_WAS_STILL_DRAWING;
+            DXGI_PRESENT_PARAMETERS pp{};
+            return swap_->Present1(0u, 0u, &pp);
+        }
         DXGI_PRESENT_PARAMETERS pp{};
-        return swap_->Present1(0u, 0u, &pp);
+        return swap_->Present1(0u, allow_skip ? DXGI_PRESENT_DO_NOT_WAIT : 0u, &pp);
     }
     ID3D11Texture2D* backbuffer_for_test() const noexcept {
         if (!swap_) return nullptr;
@@ -312,6 +320,7 @@ public:
     void release_frame() noexcept {
         safe_release(compose_rtv_); safe_release(compose_);
         safe_release(under_srv_); safe_release(under_rtv_); safe_release(under_);
+        if (wait_h_) { CloseHandle(wait_h_); wait_h_ = nullptr; }
         safe_release(swap_);
         safe_release(stage_); stage_w_ = 0; stage_rows_ = 0u;
         w_ = h_ = 0;
@@ -347,9 +356,26 @@ private:
             scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             scd.BufferCount = kSwapBuffers;
             scd.Scaling = DXGI_SCALING_STRETCH;
-            scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;  // triple-buffered discard: ~0.1ms Present1, zero VSync stall
             scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;   // holes are exact (0,0,0,0); opaque pixels A = 255
+            scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
             hr = factory->CreateSwapChainForComposition(dev, &scd, nullptr, &swap_);
+            if (FAILED(hr)) {
+                scd.Flags = 0u;
+                hr = factory->CreateSwapChainForComposition(dev, &scd, nullptr, &swap_);
+            }
+            if (FAILED(hr)) {
+                scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                hr = factory->CreateSwapChainForComposition(dev, &scd, nullptr, &swap_);
+            }
+            if (SUCCEEDED(hr) && swap_ && (scd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+                IDXGISwapChain2* sc2 = nullptr;
+                if (SUCCEEDED(swap_->QueryInterface(__uuidof(IDXGISwapChain2), reinterpret_cast<void**>(&sc2))) && sc2) {
+                    sc2->SetMaximumFrameLatency(1u);
+                    wait_h_ = sc2->GetFrameLatencyWaitableObject();
+                    sc2->Release();
+                }
+            }
         }
         safe_release(factory); safe_release(adapter); safe_release(dxgi_dev);
         return SUCCEEDED(hr) && swap_ != nullptr;
@@ -380,10 +406,16 @@ private:
             ctx->Unmap(cb_, 0u);
         }
     }
-    static TlgCBData cb_for_src(const RECT& dst, int32_t cw, int32_t ch) noexcept {
+    // vp <= 0 (a hand-built FrameDesc / viewport-only source) samples the whole texture from (0, 0).
+    static TlgCBData cb_for_src(const RECT& dst, int32_t cw, int32_t ch, const SrcWindow& win) noexcept {
         TlgCBData cb{};
         cb.dst[0] = dst.left; cb.dst[1] = dst.top; cb.dst[2] = dst.right; cb.dst[3] = dst.bottom;
         cb.src[0] = cw; cb.src[1] = ch;
+        const bool has_vp = win.vp_w > 0 && win.vp_h > 0;
+        cb.src_vp[0] = has_vp ? win.off_x : 0;
+        cb.src_vp[1] = has_vp ? win.off_y : 0;
+        cb.src_vp[2] = has_vp ? win.vp_w : cw;
+        cb.src_vp[3] = has_vp ? win.vp_h : ch;
         return cb;
     }
     template <typename Fn>
@@ -395,14 +427,14 @@ private:
     }
 
     void pass_ruler(ID3D11DeviceContext* ctx, const FrameDesc& f) noexcept {
-        write_cb(ctx, cb_for_src(f.ruler_dst, ruler_w_, ruler_h_));
+        write_cb(ctx, cb_for_src(f.ruler_dst, ruler_w_, ruler_h_, f.ruler_win));
         ctx->OMSetRenderTargets(1u, &under_rtv_, nullptr);
         ctx->PSSetShaderResources(0u, 1u, &ruler_srv_);
         ctx->PSSetShader(ps_ruler_, nullptr, 0u);
         for_each_clip(f, f.ruler_dst, [&](const RECT& r) noexcept { set_scissor(ctx, r); ctx->Draw(3u, 0u); });
     }
     void pass_playhead(ID3D11DeviceContext* ctx, const FrameDesc& f) noexcept {
-        TlgCBData cb = cb_for_src(f.ruler_dst, ruler_w_, ruler_h_);
+        TlgCBData cb = cb_for_src(f.ruler_dst, ruler_w_, ruler_h_, f.ruler_win);
         cb.band[0] = f.ph.band_x0; cb.band[1] = f.ph.band_x1; cb.band[2] = f.ph.line_x0; cb.band[3] = f.ph.line_x1;
         cb.ph[0] = f.ph.y0; cb.ph[1] = f.ph.y1; cb.ph[2] = f.ph.band ? 1 : 0;
         cb.cols[0] = f.ph.band_rgb; cb.cols[1] = f.ph.band_a; cb.cols[2] = f.ph.line_rgb; cb.cols[3] = f.ph.line_a;
@@ -417,7 +449,7 @@ private:
         for_each_clip(f, cols, [&](const RECT& r) noexcept { set_scissor(ctx, r); ctx->Draw(3u, 0u); });
     }
     void pass_composite(ID3D11DeviceContext* ctx, const FrameDesc& f) noexcept {
-        write_cb(ctx, cb_for_src(f.body_dst, body_w_, body_h_));
+        write_cb(ctx, cb_for_src(f.body_dst, body_w_, body_h_, f.body_win));
         ctx->OMSetRenderTargets(1u, &compose_rtv_, nullptr);
         ID3D11ShaderResourceView* srvs[2] = { body_srv_, under_srv_ };
         ctx->PSSetShaderResources(0u, 2u, srvs);
@@ -445,6 +477,7 @@ private:
     uint64_t gen_ = 0ULL, gen_changes_ = 0ULL;
     int32_t  w_ = 0, h_ = 0;
     IDXGISwapChain1*          swap_ = nullptr;
+    HANDLE                    wait_h_ = nullptr;
     ID3D11Texture2D*          under_ = nullptr;
     ID3D11RenderTargetView*   under_rtv_ = nullptr;
     ID3D11ShaderResourceView* under_srv_ = nullptr;

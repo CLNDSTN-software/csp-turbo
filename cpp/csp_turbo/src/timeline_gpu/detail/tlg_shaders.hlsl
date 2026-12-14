@@ -15,6 +15,7 @@ cbuffer TlgCB : register(b0) {
     int4  g_ph;      // y0, y1, band_on, 0
     uint4 g_cols;    // band_rgb (0x00RRGGBB), band_a, line_rgb, line_a
     uint4 g_solid;   // solid_rgb (0x00RRGGBB), 0, 0, 0
+    int4  g_src_vp;  // PR 3 overscan window: src_off_x, src_off_y, vp_w, vp_h (viewport extent inside the source)
 };
 
 Texture2D<float4> t_src   : register(t0);   // ruler cache / Body cache / dim source
@@ -45,9 +46,12 @@ int tlg_nn(int rel, int src_ext, int dst_ext) {
     return min(int((uint(rel) * uint(src_ext)) / uint(dst_ext)), src_ext - 1);
 }
 
+// The destination maps onto the viewport window [off, off + vp) of the (possibly overscan) source exactly as CSP's
+// blit maps it onto its own viewport cache; panning inside the overscan only moves g_src_vp.xy.
 int2 tlg_src_coord(int2 p) {
     const int2 rel = p - g_dst.xy;
-    return int2(tlg_nn(rel.x, g_src.x, g_dst.z - g_dst.x), tlg_nn(rel.y, g_src.y, g_dst.w - g_dst.y));
+    const int2 q = int2(tlg_nn(rel.x, g_src_vp.z, g_dst.z - g_dst.x), tlg_nn(rel.y, g_src_vp.w, g_dst.w - g_dst.y)) + g_src_vp.xy;
+    return clamp(q, int2(0, 0), max(g_src.xy - 1, int2(0, 0)));
 }
 
 bool tlg_inside_dst(int2 p) { return p.x >= g_dst.x && p.y >= g_dst.y && p.x < g_dst.z && p.y < g_dst.w; }
@@ -77,7 +81,8 @@ float4 composite_ps(float4 pos : SV_Position) : SV_Target {
     const float4 b = t_src.Load(int3(tlg_src_coord(p), 0));
     const uint3 s = tlg_u8x3(b.rgb);
     const uint  a = tlg_u8(b.a);
-    const bool is_1to1 = (g_src.x == (g_dst.z - g_dst.x)) && (g_src.y == (g_dst.w - g_dst.y));
+    // 1:1 = the viewport window (not the whole overscan texture) matches the destination: Q15 stays bit-exact.
+    const bool is_1to1 = (g_src_vp.z == (g_dst.z - g_dst.x)) && (g_src_vp.w == (g_dst.w - g_dst.y));
     return tlg_out(is_1to1 ? tlg_blend_q15(d, s, a) : tlg_blend(d, s, a));
 }
 

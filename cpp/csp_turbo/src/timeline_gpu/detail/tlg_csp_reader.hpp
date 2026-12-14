@@ -308,8 +308,7 @@ inline LiveSample sample(const Helpers& h, void* any_view) noexcept {
         return LiveSample{};
     }
     if (graph_editor_visible_seh(h, list)) s.gates |= kGateGraphEditor;
-    if (s.body.drag_mode != 0) s.gates |= kGateDragMode;
-    if (s.drag_active != 0) s.gates |= (s.drag_kind == 2) ? kGateSplitter : kGatePanDrag;
+    apply_drag_state(s);
     s.valid = true;
     return s;
 }
@@ -445,6 +444,86 @@ inline bool read_backing_rows_seh(const Helpers& h, const void* off, int32_t x0,
         __try { h.acc_dtor(acc); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     return ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR 3: overscan harvest. CSP's own Draw renders an inflated offscreen when the view rect [view+0xB0] and the scroll
+// fields are spoofed for the duration of ONE call (the Engine 80 technique, TimelineOverscanScrollCache): rc[2] / rc[3]
+// grow to the overscan extent and sx / sy move back by the leading padding. The slot is emptied first so the Draw
+// builds a fresh offscreen instead of blitting an existing viewport cache, and every spoofed field is restored in
+// __finally even if the Draw faults.
+// ---------------------------------------------------------------------------------------------
+inline constexpr uint32_t kViewRect = 0xB0u;
+
+struct SlotSpec {
+    uint32_t off_sx   = 0u;
+    uint32_t off_sy   = 0u;     // 0 = the view has no vertical scroll (ruler)
+    uint32_t off_slot = 0u;
+};
+inline SlotSpec slot_spec(View v) noexcept {
+    return (v == View::Ruler) ? SlotSpec{ kRulerSx, 0u, kRulerCache } : SlotSpec{ kClipSx, kClipSy, kClipCache };
+}
+
+// Empties [view + off_slot] (releasing CSP's reference through SharedPtr::Dtor). true when a reference was dropped.
+inline bool clear_slot_seh(const Helpers& h, void* view, uint32_t off_slot) noexcept {
+    if (!view || !off_slot || !h.sp_dtor) return false;
+    BoostSharedPtr old{};
+    __try {
+        auto* slot = reinterpret_cast<BoostSharedPtr*>(static_cast<uint8_t*>(view) + off_slot);
+        old = *slot;
+        slot->ptr = nullptr;
+        slot->ctrl = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    if (!old.ptr && !old.ctrl) return false;
+    if (old.ctrl) {
+        __try { h.sp_dtor(&old); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return true;
+}
+
+// The spoof itself (no C++ objects with destructors in this frame: __try / __finally only).
+template <typename DrawFn>
+inline void run_spoofed_draw_seh(DrawFn orig, void* view, void* gc, int32_t* rc, int32_t* p_sx, int32_t* p_sy,
+                                 int32_t new_rc2, int32_t new_rc3, int32_t new_sx, int32_t new_sy) noexcept {
+    const int32_t old_rc2 = rc[2];
+    const int32_t old_rc3 = rc[3];
+    const int32_t old_sx  = *p_sx;
+    const int32_t old_sy  = p_sy ? *p_sy : 0;
+    rc[2] = new_rc2;
+    rc[3] = new_rc3;
+    *p_sx = new_sx;
+    if (p_sy) *p_sy = new_sy;
+    __try {
+        orig(view, gc);
+    } __finally {
+        rc[2] = old_rc2;
+        rc[3] = old_rc3;
+        *p_sx = old_sx;
+        if (p_sy) *p_sy = old_sy;
+    }
+}
+
+// Runs CSP's Draw over an inflated logical window: ov_lw x ov_lh starting pad_l / pad_t before (sx, sy).
+// Returns false (nothing ran) when the live fields disagree with the plan (the caller then runs a plain Draw).
+template <typename DrawFn>
+inline bool run_overscan_draw(const Helpers& h, View v, void* view, void* gc, DrawFn orig, int32_t pad_l, int32_t pad_t,
+                              int32_t ov_lw, int32_t ov_lh, int32_t expect_sx, int32_t expect_sy) noexcept {
+    if (!view || !orig || ov_lw <= 0 || ov_lh <= 0 || pad_l < 0 || pad_t < 0) return false;
+    const SlotSpec sp = slot_spec(v);
+    auto* vb = static_cast<uint8_t*>(view);
+    int32_t* rc = reinterpret_cast<int32_t*>(vb + kViewRect);
+    int32_t* p_sx = reinterpret_cast<int32_t*>(vb + sp.off_sx);
+    int32_t* p_sy = sp.off_sy ? reinterpret_cast<int32_t*>(vb + sp.off_sy) : nullptr;
+    bool ok = false;
+    __try {
+        ok = *p_sx == expect_sx && (!p_sy || *p_sy == expect_sy) && rc[2] > rc[0] && rc[3] > rc[1] &&
+             pad_l <= (std::max)(0, *p_sx) && (!p_sy || pad_t <= (std::max)(0, *p_sy));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    if (!ok) return false;
+    clear_slot_seh(h, view, sp.off_slot);
+    run_spoofed_draw_seh(orig, view, gc, rc, p_sx, p_sy, rc[0] + ov_lw, rc[1] + ov_lh, expect_sx - pad_l,
+                         p_sy ? (expect_sy - pad_t) : 0);
+    return true;
 }
 
 // P0-4 (a): CSP's own view invalidation (PWView::Invalidate 0x19F5F40) so the next paint re-runs the Draws.
