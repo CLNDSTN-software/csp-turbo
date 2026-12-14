@@ -129,7 +129,7 @@ $verHdrRel = Join-Path $build 'turbo_version_release.hpp'
 
 # Compute newest header timestamp per dependency tier so unchanged .objs are skipped cleanly
 $coreHdrTime = (Get-ChildItem "$root\include\*.hpp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
-$allHdrTime  = (Get-ChildItem "$root\include\*.hpp", "$root\src\*.hpp", "$root\src\gpu_playback\*.hpp", "$root\src\gpu_playback\*.inl", $embMapHdr -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+$allHdrTime  = (Get-ChildItem "$root\include\*.hpp", "$root\src\*.hpp", "$root\src\gpu_playback\*.hpp", "$root\src\gpu_playback\*.inl", "$root\src\timeline_gpu\*.hpp", "$root\src\timeline_gpu\detail\*.hpp", $embMapHdr -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
 $hookHdrTime = (Get-Item "$root\src\hook_x64.hpp").LastWriteTimeUtc
 $pchHdrTime  = (Get-Item $pchHdr).LastWriteTimeUtc
 

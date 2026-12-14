@@ -47,6 +47,9 @@
 #include "timeline_temp_loop.hpp"
 #include "version_and_trace.hpp"
 #include "empty_layer_eye.hpp"
+#include "timeline_gpu/timeline_gpu.hpp"
+#include <bit>
+#include <limits>
 #include <cmath>
 
 #include <chrono>
@@ -11405,7 +11408,10 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_feature_mask) == 764u, "gpu_playback_feature_mask must be appended at the end!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_mat_budget_ms) == 768u, "gpu_playback_mat_budget_ms offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_lut_vram_mb) == 772u, "gpu_playback_lut_vram_mb offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 788u, "TurboConfigExt size unexpected!");
+            // Engine 83 PR 2 appended 7 fields at the old 788-byte tail (TurboConfigExt is not in the Gen-0 signature).
+            static_assert(offsetof(TurboConfigExt, exp_gpu_timeline) == 788u, "exp_gpu_timeline must be appended at the old tail!");
+            static_assert(offsetof(TurboConfigExt, gpu_timeline_idle_release_ms) == 812u, "gpu_timeline_* tail offset unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 816u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -14348,7 +14354,9 @@ static int run_shift_line_pressure_tests() {
     ShiftLinePressureEngine eng;
     Env env{ &eng };
     s_env = &env;
-    int canvas1 = 1, canvas2 = 2;
+    // Real fake canvas models: the engine reads [canvas_model + 0x2D8] (prev_pts); a bare stack int made that read
+    // stack garbage and the outcome depend on whatever earlier suites left on the stack (prev_pts = nullptr here).
+    FakeCanvasModel canvas1{}, canvas2{};
 
     auto do_shift = [&](void* cm, double x, double p_ev, double p_prm, int32_t dev, int64_t ts, bool en) {
         auto ed = make_ev(cm, x, 10.0, p_ev, dev, ts);
@@ -14417,7 +14425,7 @@ static int run_shift_line_pressure_tests() {
             }
         };
 
-        int canvas3 = 3;
+        FakeCanvasModel canvas3{};   // real fake model (see canvas1 / canvas2 above)
         draw_freehand_p(&canvas3, 0.10, 700);
         do_shift_cfg(&canvas3, 100.0, 0.95, 0.95, 2, 800, ShiftLinePressureConfig{ true, 30u, 70u });
         chk(approx(env.obs_a, 0.30) && approx(env.obs_b, 0.70), "min/max [30%,70%] clamps A/B");
@@ -28112,6 +28120,869 @@ static int run_e83_pr1_composition_host_tests() {
     return fails;
 }
 
+// ============================================================================
+// ENGINE 83 PR 2: GPU Timeline Strip rung (audit T2-1 .. T2-11). WARP golden tests run the production shaders.
+// ============================================================================
+namespace e83_pr2 {
+
+// T2-10: recorded Gen-0 ABI sizes (main @ 95b2758, probe compiled from `git archive HEAD`). Engine 83 must never
+// change them (module-local TimelineGpuStats; config appended inside TurboConfigExt's pad).
+static_assert(sizeof(TurboStats) == 3584u, "Gen-0 ABI: TurboStats size changed (hot-reload would be refused)");
+static_assert(sizeof(TurboFeaturesPanel) == 1856u, "Gen-0 ABI: TurboFeaturesPanel size changed");
+static_assert(sizeof(HotReloadHostContext) == 200u, "Gen-0 ABI: HotReloadHostContext size changed");
+static_assert(sizeof(TurboConfig) == 828u, "Gen-0 ABI: TurboConfig size changed");
+static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt pad");
+
+static bool make_warp(ID3D11Device** dev, ID3D11DeviceContext** ctx) {
+    *dev = nullptr; *ctx = nullptr;
+    HMODULE h = LoadLibraryW(L"d3d11.dll");
+    if (!h) return false;
+    auto fn = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h, "D3D11CreateDevice"));
+    if (!fn) return false;
+    const D3D_FEATURE_LEVEL fls[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL got{};
+    return SUCCEEDED(fn(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u,
+                        D3D11_SDK_VERSION, dev, &got, ctx)) && *dev && *ctx;
+}
+
+static bool readback(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* src, std::vector<uint8_t>& out,
+                     int32_t& w, int32_t& h) {
+    D3D11_TEXTURE2D_DESC td{};
+    src->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0u;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0u;
+    ID3D11Texture2D* st = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &st))) return false;
+    ctx->CopyResource(st, src);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx->Map(st, 0u, D3D11_MAP_READ, 0u, &m))) { st->Release(); return false; }
+    w = static_cast<int32_t>(td.Width); h = static_cast<int32_t>(td.Height);
+    out.resize(static_cast<size_t>(w) * h * 4u);
+    for (int32_t y = 0; y < h; ++y) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * w * 4u, static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch,
+                    static_cast<size_t>(w) * 4u);
+    }
+    ctx->Unmap(st, 0u);
+    st->Release();
+    return true;
+}
+
+// Literal transcription of FrameToPixelX 0x302A570 (comisd / subsd / addsd / cvttsd2si semantics).
+static int32_t ref_ftp(double frame, double fw) {
+    if (!(fw > 0.0)) return 0;                    // jbe ret0: fw <= 0 or unordered
+    double p = frame * fw;
+    if (0.0 > p) p -= std::bit_cast<double>(0x3FEFFFFFFAA19C47ull);   // 0 vs p: jbe pos when 0 <= p or unordered
+    else         p += std::bit_cast<double>(0x3E45798EE2308C3Aull);
+    if (p != p || p >= 2147483648.0 || p <= -2147483649.0) return INT32_MIN;   // cvttsd2si integer-indefinite
+    return static_cast<int32_t>(p);
+}
+
+// A synthetic Timeline at (x0, y0) of w x h in window coords (the PWTrackListView layout of grounding 2.2).
+static tlg::LiveSample sample(int32_t x0, int32_t y0, int32_t w, int32_t h, double s = 1.0,
+                              int32_t tw = 60, int32_t rh = 24, int32_t vw = 16, int32_t hh = 14) {
+    tlg::LiveSample ls{};
+    ls.valid = true;
+    ls.dpi.s = s;
+    ls.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x7FFE1230u));
+    ls.rects.list    = RECT{ x0, y0, x0 + w, y0 + h };
+    ls.rects.ruler   = RECT{ x0 + tw, y0, x0 + w, y0 + h - hh };
+    ls.rects.clip    = RECT{ x0 + tw, y0 + rh, x0 + w - vw, y0 + h - hh };
+    ls.rects.title   = RECT{ x0, y0 + rh, x0 + tw, y0 + h };
+    ls.rects.corner  = RECT{ x0, y0, x0 + tw, y0 + rh };
+    ls.rects.hscroll = RECT{ x0 + tw, y0 + h - hh, x0 + w - vw, y0 + h };
+    ls.rects.vscroll = RECT{ x0 + w - vw, y0 + rh, x0 + w, y0 + h - hh };
+    ls.client = RECT{ 0, 0, 8000, 4000 };
+    ls.ruler_key.fw = 12.0; ls.ruler_key.sx = 0; ls.ruler_key.ruler_h = rh;
+    ls.ruler_key.lw = w - tw; ls.ruler_key.lh = h - hh; ls.ruler_key.start = 0.0; ls.ruler_key.end = 47.0;
+    ls.body.cache = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xB0D1000u));
+    ls.body.fw = 12.0; ls.body.sx = 0; ls.body.sy = 0;
+    ls.body.cw = tlg::cache_extent(ls.rects.clip.left, ls.rects.clip.right, ls.dpi);
+    ls.body.ch = tlg::cache_extent(ls.rects.clip.top, ls.rects.clip.bottom, ls.dpi);
+    ls.ruler_cw = tlg::cache_extent(ls.rects.ruler.left, ls.rects.ruler.right, ls.dpi);
+    ls.ruler_ch = tlg::cache_extent(ls.rects.ruler.top, ls.rects.ruler.bottom, ls.dpi);
+    ls.cursor.frame = 3.0; ls.cursor.indicator_mode = 1;
+    ls.cursor.band_rgb = 0xC83C3Cu; ls.cursor.line_rgb = 0xFF2020u;
+    return ls;
+}
+
+// Synthetic caches: ruler opaque with tick-like texture, Body with 0x7F rows, 0xBF / 0xFF keys and empty cells.
+static std::vector<uint8_t> make_ruler(int32_t w, int32_t h) {
+    std::vector<uint8_t> v(static_cast<size_t>(w) * h * 4u);
+    for (int32_t y = 0; y < h; ++y) for (int32_t x = 0; x < w; ++x) {
+        uint8_t* p = &v[(static_cast<size_t>(y) * w + x) * 4u];
+        const bool tick = (x % 12) == 0 && y < 20;
+        p[0] = tick ? 0xD0 : static_cast<uint8_t>(0x30 + (y & 7)); p[1] = tick ? 0xD0 : 0x33; p[2] = tick ? 0xD0 : 0x36; p[3] = 0xFF;
+    }
+    return v;
+}
+static std::vector<uint8_t> make_body(int32_t w, int32_t h) {
+    std::vector<uint8_t> v(static_cast<size_t>(w) * h * 4u);
+    for (int32_t y = 0; y < h; ++y) for (int32_t x = 0; x < w; ++x) {
+        uint8_t* p = &v[(static_cast<size_t>(y) * w + x) * 4u];
+        const int32_t row = y / 20;
+        uint8_t a = (row % 3 == 0) ? 0x7F : ((row % 3 == 1) ? 0x00 : 0xBF);
+        if ((x % 37) < 3) a = 0xFF;
+        p[0] = static_cast<uint8_t>(0x50 + (x & 63)); p[1] = static_cast<uint8_t>(0x90 + (y & 31)); p[2] = 0xA0; p[3] = a;
+    }
+    return v;
+}
+
+struct Rendered {
+    tlg::Geometry  g{};
+    tlg::FrameDesc f{};
+    std::vector<uint8_t> ruler, body;
+};
+static Rendered build_frame(const tlg::LiveSample& ls, bool with_loop, int32_t in_f = 2, int32_t out_f = 9) {
+    Rendered r{};
+    r.g = tlg::build_geometry(ls, CoordModel::Logical);
+    const tlg::PlayheadPrims ph = tlg::playhead_prims(ls.cursor, ls.ruler_key, ls.rects.ruler, r.g.ruler_dev, ls.dpi, CoordModel::Logical);
+    TempLoopPrims loop{};
+    if (with_loop) loop = temp_loop_prims(r.g.ruler_dev, in_f, out_f, ls.ruler_key.fw, ls.ruler_key.sx, ls.dpi, false, true, false);
+    r.f = tlg::lower_frame(r.g, ph, loop, ls.ruler_cw, ls.ruler_ch, ls.body.cw, ls.body.ch, 0x2A2A2Au);
+    r.ruler = make_ruler(ls.ruler_cw, ls.ruler_ch);
+    r.body = make_body(ls.body.cw, ls.body.ch);
+    return r;
+}
+
+// CPU reference of CSP's paint order (Gate G-TL / audit P0-1): ruler (opaque) -> playhead band + line -> Body
+// (mode-2 dA == 255 blend) -> Temp Loop (opaque, HDC overlay). Pixels outside the claims are holes (0,0,0,0)
+// unless a Temp Loop primitive covers them.
+static void cpu_reference(const Rendered& r, std::vector<uint8_t>& out) {
+    const tlg::FrameDesc& f = r.f;
+    out.assign(static_cast<size_t>(f.w) * f.h * 4u, 0u);
+    auto in_rect = [](const RECT& c, int32_t x, int32_t y) { return x >= c.left && x < c.right && y >= c.top && y < c.bottom; };
+    for (int32_t y = 0; y < f.h; ++y) for (int32_t x = 0; x < f.w; ++x) {
+        uint8_t* o = &out[(static_cast<size_t>(y) * f.w + x) * 4u];
+        bool claimed = false;
+        for (uint8_t i = 0; i < f.claims.n; ++i) claimed |= in_rect(f.claims.r[i], x, y);
+        if (claimed) {
+            const int32_t rx = tlg::nn_src_index(x - f.ruler_dst.left, f.ruler_cw, f.ruler_dst.right - f.ruler_dst.left);
+            const int32_t ry = tlg::nn_src_index(y - f.ruler_dst.top, f.ruler_ch, f.ruler_dst.bottom - f.ruler_dst.top);
+            const uint8_t* rp = &r.ruler[(static_cast<size_t>(ry) * f.ruler_cw + rx) * 4u];
+            uint32_t c[3] = { rp[0], rp[1], rp[2] };
+            const bool rows = y >= f.ph.y0 && y < f.ph.y1;
+            auto blend3 = [&](uint32_t rgb, uint32_t a) {
+                const uint32_t s3[3] = { rgb & 255u, (rgb >> 8) & 255u, (rgb >> 16) & 255u };   // B, G, R
+                for (int k = 0; k < 3; ++k) c[k] = tlg::blend_opaque(c[k], s3[k], a);
+            };
+            if (rows && f.ph.band && x >= f.ph.band_x0 && x < f.ph.band_x1) blend3(f.ph.band_rgb, f.ph.band_a);
+            if (rows && x >= f.ph.line_x0 && x < f.ph.line_x1) blend3(f.ph.line_rgb, f.ph.line_a);
+            if (in_rect(f.body_dst, x, y)) {
+                const int32_t bx = tlg::nn_src_index(x - f.body_dst.left, f.body_cw, f.body_dst.right - f.body_dst.left);
+                const int32_t by = tlg::nn_src_index(y - f.body_dst.top, f.body_ch, f.body_dst.bottom - f.body_dst.top);
+                const uint8_t* bp = &r.body[(static_cast<size_t>(by) * f.body_cw + bx) * 4u];
+                const bool is_1to1 = (f.body_cw == (f.body_dst.right - f.body_dst.left)) &&
+                                     (f.body_ch == (f.body_dst.bottom - f.body_dst.top));
+                for (int k = 0; k < 3; ++k) {
+                    c[k] = is_1to1 ? tlg::blend_opaque_q15(c[k], bp[k], bp[3])
+                                   : tlg::blend_opaque(c[k], bp[k], bp[3]);
+                }
+            }
+            o[0] = static_cast<uint8_t>(c[0]); o[1] = static_cast<uint8_t>(c[1]); o[2] = static_cast<uint8_t>(c[2]); o[3] = 255u;
+        }
+        const RECT lim = tlg::rc_intersect(f.loop.clip, RECT{ 0, 0, f.w, f.h });
+        for (uint8_t i = 0; i < f.loop.n; ++i) {
+            if (in_rect(tlg::rc_intersect(f.loop.p[i].rc, lim), x, y)) {
+                const COLORREF col = f.loop.p[i].col;
+                o[0] = GetBValue(col); o[1] = GetGValue(col); o[2] = GetRValue(col); o[3] = 255u;
+            }
+        }
+    }
+}
+
+static bool gpu_render(ID3D11Device* dev, ID3D11DeviceContext* ctx, tlg::Renderer& rd, const Rendered& r, bool swapchain) {
+    return rd.ensure_pipeline(dev, 1ULL) && rd.ensure_frame(dev, r.f.w, r.f.h, swapchain) &&
+           rd.upload_source(dev, ctx, tlg::Renderer::Src::Ruler, r.ruler.data(), r.f.ruler_cw, r.f.ruler_ch, static_cast<uint32_t>(r.f.ruler_cw) * 4u) &&
+           rd.upload_source(dev, ctx, tlg::Renderer::Src::Body, r.body.data(), r.f.body_cw, r.f.body_ch, static_cast<uint32_t>(r.f.body_cw) * 4u) &&
+           rd.render(ctx, r.f);
+}
+
+// Drives a fresh LeaseState through "gesture -> both harvests OK" so the next draws are Skip candidates.
+static void lease_up(tlg::LeaseState& st, const tlg::LeaseConfig& cfg, const tlg::LiveSample& ls, uint64_t now) {
+    tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = now; d.gesture_now = true;
+    tlg::lease_step(st, cfg, d);
+    tlg::LeaseEvent h{}; h.kind = tlg::EvKind::HarvestResult; h.sample = &ls; h.harvest_ok = true;
+    h.view = View::Ruler; tlg::lease_step(st, cfg, h);
+    h.view = View::Clip;  tlg::lease_step(st, cfg, h);
+}
+
+struct VramSink { uint64_t last = ~0ULL; int calls = 0; static void cb(void* c, uint64_t b) { auto* s = static_cast<VramSink*>(c); s->last = b; ++s->calls; } };
+struct WarpDeps {
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr; VramSink vram{};
+    DWORD tid = GetCurrentThreadId();
+    static bool device(void* c, TimelineGpu::DeviceRef& o) {
+        auto* s = static_cast<WarpDeps*>(c);
+        o.dev = s->dev; o.ctx = s->ctx; o.gen = 1ULL;
+        return s->dev != nullptr;
+    }
+    static void report(void* c, uint64_t b) { VramSink::cb(&static_cast<WarpDeps*>(c)->vram, b); }
+    static DWORD ui(void* c) { return static_cast<WarpDeps*>(c)->tid; }
+};
+
+} // namespace e83_pr2
+
+static int run_e83_pr2_timeline_gpu_tests() {
+    using namespace e83_pr2;
+    std::printf("=== ENGINE 83 PR 2: GPU Timeline Strip rung (T2-1..T2-11) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) { if (!cond) { std::printf("  [FAIL] E83 PR2: %s\n", msg); ++fails; } };
+
+    // ---- T2-1: frame_to_px / dpi_round / device rects / stretch sizes ----
+    {
+        const double frames[] = { 0.0, -0.0, 1.0, 3.0, 47.0, 0.5, -1.0, -0.5, -3.25, 1e6, -1e6, 1e300, -1e300,
+                                  std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                                  std::numeric_limits<double>::quiet_NaN(), 2.0 / 3.0, 0.24999999999, 178956970.0, 178956971.0 };
+        const double fws[] = { 12.0, 12.5, 3.0, 1.0, 7.33, 0.0, -1.0, std::numeric_limits<double>::quiet_NaN(), 1e-9, 100.0 };
+        bool all = true;
+        for (double f : frames) for (double w : fws) all &= (frame_to_px(f, w) == ref_ftp(f, w));
+        chk(all, "T2-1 frame_to_px bit-exact vs the literal 0x302A570 transcription (signed zero, NaN, inf, huge, fw <= 0)");
+        chk(frame_to_px(1.0, 12.5) == 12 && frame_to_px(-1.0, 12.5) == -13 && frame_to_px(0.5, 3.0) == 1 &&
+            frame_to_px(-0.0, 5.0) == 0 && frame_to_px(std::numeric_limits<double>::quiet_NaN(), 12.0) == INT32_MIN &&
+            frame_to_px(1e300, 12.0) == INT32_MIN && frame_to_px(5.0, 0.0) == 0 && frame_to_px(5.0, -3.0) == 0 &&
+            frame_to_px(0.2499999999995, 12.0) == 3,
+            "T2-1 frame_to_px golden values (floor + 1e-8 epsilon, negative = trunc(p - 0.99999999), NaN -> INT32_MIN)");
+        const DpiScale s100 = DpiScale::from_dpi(96u), s125 = DpiScale::from_dpi(120u), s150 = DpiScale::from_dpi(144u),
+                       s175 = DpiScale::from_dpi(168u), s200 = DpiScale::from_dpi(192u);
+        chk(s100.quarters() == 4u && s125.quarters() == 5u && s150.quarters() == 6u && s175.quarters() == 7u && s200.quarters() == 8u &&
+            s200.is_integer() && !s150.is_integer(), "T2-1 DpiScale quarter units");
+        chk(dpi_round_i(3, s125) == 3 && dpi_round_i(-3, s125) == -4 && dpi_round_i(949, s125) == 1186 &&
+            dpi_round_i(949, s150) == 1423 && dpi_round_i(949, s175) == 1660 && dpi_round_i(949, s200) == 1898 &&
+            dpi_round_i(949, s100) == 949 && dpi_round_i(-949, s100) == -949, "T2-1 dpi_round (round_eps) golden values");
+        chk(tlg::cache_extent(949, 3356, s125) == 3009 && tlg::blit_extent(949, 3356, s125) == 3008 &&
+            tlg::cache_extent(949, 3356, s100) == tlg::blit_extent(949, 3356, s100) &&
+            tlg::cache_extent(949, 3356, s200) == tlg::blit_extent(949, 3356, s200),
+            "T2-1 cache vs blit extent: 1 px stretch at 125%, none at 100% / 200%");
+        bool int_ok = true;
+        for (int32_t a = -300; a < 300; a += 7) for (int32_t b = a; b < a + 400; b += 13) {
+            int_ok &= tlg::cache_extent(a, b, s100) == tlg::blit_extent(a, b, s100) && tlg::cache_extent(a, b, s200) == tlg::blit_extent(a, b, s200);
+        }
+        chk(int_ok, "T2-1 integer DPI: cache and blit extents always agree");
+        chk(tlg::nn_src_index(0, 3009, 3008) == 0 && tlg::nn_src_index(3007, 3009, 3008) == 3007 && tlg::nn_src_index(3007, 3008, 3009) == 3006 &&
+            tlg::nn_src_index(100, 50, 50) == 100, "T2-1 nearest-neighbour stretch index");
+        const RECT dr = rect_to_device(RECT{ 949, 1322, 3356, 1918 }, s150, CoordModel::Logical);
+        chk(dr.left == 1423 && dr.top == 1983 && dr.right == 5034 && dr.bottom == 2877 &&
+            comp_rect_equal(rect_to_device(RECT{ 949, 1322, 3356, 1918 }, s150, CoordModel::Device), RECT{ 949, 1322, 3356, 1918 }),
+            "T2-1 device rect per-edge dpi_round (Logical) / identity (Device)");
+    }
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const bool warp = make_warp(&dev, &ctx);
+    if (!warp) std::printf("  [SKIP] E83 PR2 WARP tests: no D3D11 WARP device\n");
+
+    // ---- T2-2: composite kernel over all 256^3 (s, a, d) per channel + dimming kernel 0x3494690 (WARP) ----
+    if (warp) {
+        constexpr int32_t N = 4096;
+        std::vector<uint8_t> under(static_cast<size_t>(N) * N * 4u), body(static_cast<size_t>(N) * N * 4u);
+        for (int32_t y = 0; y < N; ++y) for (int32_t x = 0; x < N; ++x) {
+            const uint32_t s = static_cast<uint32_t>(x) & 255u, d = static_cast<uint32_t>(y) & 255u;
+            const uint32_t a = (static_cast<uint32_t>(x) >> 8) | ((static_cast<uint32_t>(y) >> 8) << 4);
+            uint8_t* u = &under[(static_cast<size_t>(y) * N + x) * 4u];
+            uint8_t* b = &body[(static_cast<size_t>(y) * N + x) * 4u];
+            u[0] = static_cast<uint8_t>(d); u[1] = static_cast<uint8_t>(255u - d); u[2] = static_cast<uint8_t>(d ^ 0xA5u); u[3] = 255u;
+            b[0] = static_cast<uint8_t>(s); b[1] = static_cast<uint8_t>(255u - s); b[2] = static_cast<uint8_t>(s ^ 0x5Au); b[3] = static_cast<uint8_t>(a);
+        }
+        tlg::Renderer rd;
+        tlg::FrameDesc f{};
+        f.w = N; f.h = N;
+        f.claims.n = 1; f.claims.r[0] = RECT{ 0, 0, N, N };
+        f.body_dst = RECT{ 0, 0, N, N }; f.body_cw = N; f.body_ch = N;
+        bool ok = rd.ensure_pipeline(dev, 1ULL) && rd.ensure_frame(dev, N, N, false) &&
+                  rd.upload_source(dev, ctx, tlg::Renderer::Src::Body, body.data(), N, N, N * 4u) &&
+                  rd.debug_upload_under(ctx, under.data(), N * 4u) && rd.run_composite_only(ctx, f);
+        std::vector<uint8_t> out;
+        int32_t ow = 0, oh = 0;
+        ok = ok && readback(dev, ctx, rd.compose_texture(), out, ow, oh) && ow == N && oh == N;
+        uint64_t bad = 0;
+        if (ok) {
+            for (size_t i = 0; i < static_cast<size_t>(N) * N; ++i) {
+                const uint8_t* u = &under[i * 4u]; const uint8_t* b = &body[i * 4u]; const uint8_t* o = &out[i * 4u];
+                for (int k = 0; k < 3; ++k) bad += (o[k] != tlg::blend_opaque_q15(u[k], b[k], b[3])) ? 1u : 0u;
+                bad += (o[3] != 255u) ? 1u : 0u;
+            }
+        }
+        std::printf("  [INFO] E83 PR2 T2-2 composite (1:1 Q15): %zu px x 3 ch compared on WARP (%dx%d), %llu mismatches\n",
+                    ok ? out.size() / 4u : static_cast<size_t>(0), ow, oh, static_cast<unsigned long long>(bad));
+        chk(ok && bad == 0u, "T2-2 composite PS (1:1) bit-exact vs PWBlockRender Q15 over all 256^3 (s, a, d) per channel, A = 255");
+        // Stretched fractional-DPI path (dst_w != src_w -> 0x1B06350 -> BlendPixel floor(/255)):
+        {
+            constexpr int32_t SW = 256, SH = 256, DW = 257, DH = 256;
+            std::vector<uint8_t> su(static_cast<size_t>(DW) * DH * 4u), sb(static_cast<size_t>(SW) * SH * 4u);
+            for (int32_t y = 0; y < DH; ++y) for (int32_t x = 0; x < DW; ++x) {
+                uint8_t* u = &su[(static_cast<size_t>(y) * DW + x) * 4u];
+                u[0] = static_cast<uint8_t>(y); u[1] = static_cast<uint8_t>(x & 255); u[2] = static_cast<uint8_t>((x ^ y) & 255); u[3] = 255u;
+            }
+            for (int32_t y = 0; y < SH; ++y) for (int32_t x = 0; x < SW; ++x) {
+                uint8_t* b = &sb[(static_cast<size_t>(y) * SW + x) * 4u];
+                b[0] = static_cast<uint8_t>(x); b[1] = static_cast<uint8_t>(255 - y); b[2] = static_cast<uint8_t>((x + y) & 255); b[3] = static_cast<uint8_t>((x * 7 + y * 13) & 255);
+            }
+            tlg::Renderer srd;
+            tlg::FrameDesc sf{};
+            sf.w = DW; sf.h = DH;
+            sf.claims.n = 1; sf.claims.r[0] = RECT{ 0, 0, DW, DH };
+            sf.body_dst = RECT{ 0, 0, DW, DH }; sf.body_cw = SW; sf.body_ch = SH;
+            bool sok = srd.ensure_pipeline(dev, 1ULL) && srd.ensure_frame(dev, DW, DH, false) &&
+                       srd.upload_source(dev, ctx, tlg::Renderer::Src::Body, sb.data(), SW, SH, SW * 4u) &&
+                       srd.debug_upload_under(ctx, su.data(), DW * 4u) && srd.run_composite_only(ctx, sf);
+            std::vector<uint8_t> sout;
+            int32_t sow = 0, soh = 0;
+            sok = sok && readback(dev, ctx, srd.compose_texture(), sout, sow, soh) && sow == DW && soh == DH;
+            uint64_t sbad = 0;
+            if (sok) {
+                for (int32_t y = 0; y < DH; ++y) for (int32_t x = 0; x < DW; ++x) {
+                    const int32_t sx = tlg::nn_src_index(x, SW, DW);
+                    const uint8_t* u = &su[(static_cast<size_t>(y) * DW + x) * 4u];
+                    const uint8_t* b = &sb[(static_cast<size_t>(y) * SW + sx) * 4u];
+                    const uint8_t* o = &sout[(static_cast<size_t>(y) * DW + x) * 4u];
+                    for (int k = 0; k < 3; ++k) sbad += (o[k] != tlg::blend_opaque(u[k], b[k], b[3])) ? 1u : 0u;
+                    sbad += (o[3] != 255u) ? 1u : 0u;
+                }
+            }
+            chk(sok && sbad == 0u, "T2-2 composite PS (stretched fractional DPI) bit-exact vs BlendPixel floor(/255)");
+        }
+        // Dimming kernel: (d, s, sA) over 256^3 with a pseudo-random destination alpha (incl. 0 = skipped cells).
+        for (int32_t y = 0; y < N; ++y) for (int32_t x = 0; x < N; ++x) {
+            const uint32_t s = static_cast<uint32_t>(x) & 255u, d = static_cast<uint32_t>(y) & 255u;
+            const uint32_t sa = (static_cast<uint32_t>(x) >> 8) | ((static_cast<uint32_t>(y) >> 8) << 4);
+            const uint32_t da = ((static_cast<uint32_t>(x) * 7u + static_cast<uint32_t>(y) * 13u) & 255u) * (((x ^ y) & 31) != 0 ? 1u : 0u);
+            uint8_t* u = &under[(static_cast<size_t>(y) * N + x) * 4u];
+            uint8_t* b = &body[(static_cast<size_t>(y) * N + x) * 4u];
+            u[0] = static_cast<uint8_t>(d); u[1] = static_cast<uint8_t>(255u - d); u[2] = static_cast<uint8_t>(d ^ 0xA5u); u[3] = static_cast<uint8_t>(da);
+            b[0] = static_cast<uint8_t>(s); b[1] = static_cast<uint8_t>(255u - s); b[2] = static_cast<uint8_t>(s ^ 0x5Au); b[3] = static_cast<uint8_t>(sa);
+        }
+        ok = rd.upload_source(dev, ctx, tlg::Renderer::Src::Body, body.data(), N, N, N * 4u) &&
+             rd.debug_upload_under(ctx, under.data(), N * 4u) && rd.run_dim_only(ctx) &&
+             readback(dev, ctx, rd.compose_texture(), out, ow, oh);
+        bad = 0;
+        if (ok) {
+            for (size_t i = 0; i < static_cast<size_t>(N) * N; ++i) {
+                const uint8_t* u = &under[i * 4u]; const uint8_t* b = &body[i * 4u]; const uint8_t* o = &out[i * 4u];
+                for (int k = 0; k < 3; ++k) bad += (o[k] != tlg::dim_kernel(u[k], b[k], b[3], u[3])) ? 1u : 0u;
+                bad += (o[3] != u[3]) ? 1u : 0u;
+            }
+        }
+        std::printf("  [INFO] E83 PR2 T2-2 dimming: %zu px compared on WARP, %llu mismatches\n",
+                    ok ? out.size() / 4u : static_cast<size_t>(0), static_cast<unsigned long long>(bad));
+        chk(ok && bad == 0u, "T2-2 dimming PS bit-exact vs kernel 0x3494690 (opacity 127/256, dA preserved, empty cells skipped)");
+        chk(tlg::dim_kernel(200u, 10u, 255u, 255u) == static_cast<uint8_t>((200u * (32768u - 16191u) + 10u * 16191u + 16384u) >> 15) &&
+            tlg::dim_kernel(200u, 10u, 255u, 0u) == 200u && tlg::dim_kernel(200u, 10u, 0u, 255u) == 200u,
+            "T2-2 dimming CPU kernel constants (a = 126, w = 16191)");
+    }
+
+    // ---- T2-3: premultiplied-alpha invariant on the real presented backbuffer (P0-2) ----
+    if (warp) {
+        struct Scene { const char* name; double frame; int32_t in_f, out_f; int32_t x0; };
+        const Scene scenes[] = {
+            { "playhead in vscroll column", 31.6, 2, 9, 40 },    // band at the pane edge / under the vscroll column
+            { "Temp Loop handle over a hole", 5.0, 1, 32, 40 },  // OUT handle lands on the vscroll hole
+            { "Title hole + pane edge", 0.0, 0, 3, 0 },          // playhead at x = ruler left edge (Title hole beside)
+        };
+        bool all = true;
+        uint64_t holes = 0, opaque = 0;
+        for (const Scene& sc : scenes) {
+            tlg::LiveSample ls = sample(sc.x0, 50, 460, 220);
+            ls.cursor.frame = sc.frame;
+            Rendered r = build_frame(ls, true, sc.in_f, sc.out_f);
+            tlg::Renderer rd;
+            bool ok = r.g.ok && gpu_render(dev, ctx, rd, r, /*swapchain=*/true) && SUCCEEDED(rd.copy_to_backbuffer(ctx));
+            ID3D11Texture2D* bb = ok ? rd.backbuffer_for_test() : nullptr;
+            std::vector<uint8_t> px;
+            int32_t w = 0, h = 0;
+            ok = ok && bb && readback(dev, ctx, bb, px, w, h);
+            if (bb) bb->Release();
+            if (ok) {
+                for (size_t i = 0; i < px.size(); i += 4u) {
+                    const uint8_t a = px[i + 3];
+                    if (a == 0u) { ++holes; ok &= (px[i] == 0u && px[i + 1] == 0u && px[i + 2] == 0u); }
+                    else { ++opaque; ok &= (a == 255u); }
+                }
+                ok &= SUCCEEDED(rd.present());
+            }
+            if (!ok) std::printf("  [FAIL] E83 PR2 T2-3 scene: %s\n", sc.name);
+            all &= ok;
+        }
+        std::printf("  [INFO] E83 PR2 T2-3 backbuffer readback: %llu hole px, %llu opaque px over 3 scenes\n",
+                    static_cast<unsigned long long>(holes), static_cast<unsigned long long>(opaque));
+        chk(all && holes > 0u && opaque > 0u, "T2-3 every backbuffer pixel is A == 255 or (0,0,0,0) (vscroll / Temp Loop / Title / pane edge)");
+    }
+
+    // ---- T2-4: layer order golden (playhead UNDER Body, P0-1) ----
+    if (warp) {
+        tlg::LiveSample ls = sample(0, 0, 420, 200);
+        ls.cursor.frame = 4.0;                       // band crosses 0x7F rows, 0xBF rows, empty cells and opaque keys
+        Rendered r = build_frame(ls, true, 1, 12);
+        tlg::Renderer rd;
+        std::vector<uint8_t> gpu, ref;
+        int32_t w = 0, h = 0;
+        const bool ok = r.g.ok && gpu_render(dev, ctx, rd, r, false) && readback(dev, ctx, rd.compose_texture(), gpu, w, h);
+        cpu_reference(r, ref);
+        std::printf("  [INFO] E83 PR2 T2-4 golden: %zu px compared (%dx%d)\n", gpu.size() / 4u, w, h);
+        chk(ok && gpu == ref, "T2-4 GPU frame == CPU reference of CSP's order (ruler, playhead, Body, Temp Loop) bit-exact");
+        // Sanity: drawing the playhead OVER the Body (the pre-audit order) must differ on 0x7F rows.
+        Rendered wrong = r;
+        wrong.f.ph.band = false; wrong.f.ph.line_x0 = wrong.f.ph.line_x1 = -1;
+        std::vector<uint8_t> no_ph;
+        cpu_reference(wrong, no_ph);
+        size_t differs = 0;
+        for (size_t i = 0; i < ref.size(); ++i) differs += (ref[i] != no_ph[i]) ? 1u : 0u;
+        chk(differs > 0u, "T2-4 the playhead shows through the 0x7F Body rows (reference is order-sensitive)");
+        const tlg::Geometry& g = r.g;
+        chk(g.claims.n == 2u && g.claim_px == tlg::rc_area(g.claims.r[0]) + tlg::rc_area(g.claims.r[1]),
+            "T2-4 claims = ruler pane minus vscroll (2 rects); Title / scrollbars / corner are holes");
+    }
+
+    // ---- T2-5: Body + ruler reuse across 200 scrub frames; exactly one invalidation per real change ----
+    {
+        tlg::LeaseConfig cfg{};
+        tlg::LeaseState st{};
+        tlg::LiveSample ls = sample(0, 0, 600, 200);
+        uint64_t now = 10000ULL;
+        lease_up(st, cfg, ls, now);
+        uint32_t harvests = 0, skips = 0;
+        for (int i = 0; i < 200; ++i) {
+            now += 8;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = (i & 1) ? 0x112u : 0x110u;
+            tlg::lease_step(st, cfg, n);
+            ls.cursor.frame = static_cast<double>(i % 48);
+            for (View v : { View::Ruler, View::Clip }) {
+                tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &ls; d.now_ms = now; d.gesture_now = true;
+                const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
+                harvests += a.harvest ? 1u : 0u;
+                skips += (a.paint == Paint::Skip) ? 1u : 0u;
+            }
+        }
+        chk(harvests == 0u && skips == 400u && st.phase == tlg::Phase::Leased,
+            "T2-5 200 scrub frames (mask 0x110 / 0x112): 0 Body and 0 ruler re-harvests, every draw Skip");
+        auto one_change = [&](const char* what, auto&& mutate, uint32_t mask, uint32_t want_harvests) {
+            tlg::LeaseState s2 = st;
+            tlg::LiveSample l2 = ls;
+            mutate(l2);
+            now += 8;
+            if (mask) { tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = mask; tlg::lease_step(s2, cfg, n); }
+            uint32_t h1 = 0;
+            for (View v : { View::Ruler, View::Clip }) {
+                tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &l2; d.now_ms = now; d.gesture_now = true;
+                const tlg::LeaseAction a = tlg::lease_step(s2, cfg, d);
+                if (a.harvest) {
+                    ++h1;
+                    tlg::LeaseEvent hr{}; hr.kind = tlg::EvKind::HarvestResult; hr.view = v; hr.sample = &l2; hr.harvest_ok = true;
+                    tlg::lease_step(s2, cfg, hr);
+                }
+            }
+            uint32_t h2 = 0;
+            now += 8;
+            for (View v : { View::Ruler, View::Clip }) {
+                tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &l2; d.now_ms = now; d.gesture_now = true;
+                h2 += tlg::lease_step(s2, cfg, d).harvest ? 1u : 0u;
+            }
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "T2-5 %s: exactly one invalidation (re-harvest) then reuse", what);
+            chk(h1 == want_harvests && h2 == 0u && s2.phase == tlg::Phase::Leased, msg);
+        };
+        one_change("dirty bit 0x04 (Body edit)", [](tlg::LiveSample&) {}, 0x04u, 1u);
+        one_change("dirty bit 0x01 (Ruler clear)", [](tlg::LiveSample&) {}, 0x01u, 1u);
+        one_change("dirty bit 0x05 (Ruler + Body edit)", [](tlg::LiveSample&) {}, 0x05u, 2u);
+        one_change("dirty bit 0x0E outside gesture (layer select)", [](tlg::LiveSample&) {}, 0x0Eu, 1u);
+        // Active-cel / layer-visibility sync (0x04 / 0x06 / 0x0E without bit 0x01) during an active scrub gesture
+        // (even when CSP drops [clip+0x3A8] to nullptr) must NOT invalidate the retained GPU Body or Ruler RT.
+        for (uint32_t cm : { 0x04u, 0x06u, tlg::kDirtyActiveCelSync }) {
+            tlg::LeaseState s2 = st;
+            tlg::LiveSample l2 = ls;
+            l2.body.cache = nullptr; l2.body.cw = 0; l2.body.ch = 0;
+            now += 8;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = cm; n.gesture_now = true;
+            tlg::lease_step(s2, cfg, n);
+            uint32_t h0 = 0, sk0 = 0;
+            for (View v : { View::Ruler, View::Clip }) {
+                tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &l2; d.now_ms = now; d.gesture_now = true;
+                const tlg::LeaseAction a = tlg::lease_step(s2, cfg, d);
+                h0 += a.harvest ? 1u : 0u;
+                sk0 += (a.paint == Paint::Skip) ? 1u : 0u;
+            }
+            chk(h0 == 0u && sk0 == 2u && s2.phase == tlg::Phase::Leased,
+                "T2-5 scrub cel-switch (0x04/0x06/0x0E) + null CPU cache: 0 re-harvests, both Ruler and Clip Skip");
+        }
+        // Structural edit WITH bit 0x01 (0x05 / 0x105) even during an active gesture MUST still invalidate both!
+        {
+            tlg::LeaseState s2 = st;
+            tlg::LiveSample l2 = ls;
+            now += 8;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.dirty_mask = 0x105u; n.gesture_now = true;
+            tlg::lease_step(s2, cfg, n);
+            uint32_t h1 = 0;
+            for (View v : { View::Ruler, View::Clip }) {
+                tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &l2; d.now_ms = now; d.gesture_now = true;
+                h1 += tlg::lease_step(s2, cfg, d).harvest ? 1u : 0u;
+            }
+            chk(h1 == 2u && s2.phase == tlg::Phase::Leased,
+                "T2-5 structural edit 0x105 during gesture: invalidates both Ruler and Body");
+        }
+        one_change("sx (key)", [](tlg::LiveSample& l) { l.body.sx += 5; l.ruler_key.sx += 5; }, 0u, 2u);
+        one_change("sy (key)", [](tlg::LiveSample& l) { l.body.sy += 5; }, 0u, 1u);
+        one_change("frame width (key)", [](tlg::LiveSample& l) { l.body.fw = 13.0; l.ruler_key.fw = 13.0; }, 0u, 2u);
+        one_change("start / end range", [](tlg::LiveSample& l) { l.ruler_key.end = 60.0; }, 0u, 1u);
+        one_change("hover (Body cache rebuilt)", [](tlg::LiveSample& l) { l.body.cache = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xB0D2000u)); }, 0u, 1u);
+        one_change("selection (Body cache rebuilt)", [](tlg::LiveSample& l) { l.body.cache = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xB0D3000u)); }, 0u, 1u);
+    }
+
+    // ---- T2-6: lease_step reducer: Stock gates, pan / zoom / v-scroll Stock, first lease frame is Run + harvest ----
+    {
+        tlg::LeaseConfig cfg{};
+        const tlg::LiveSample ls = sample(0, 0, 600, 200);
+        {
+            tlg::LeaseState st{};
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = 5000; d.gesture_now = true;
+            const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
+            chk(a.start_lease && a.paint == Paint::Run && a.harvest && a.engaged && st.phase == tlg::Phase::Leased,
+                "T2-6 first lease frame is Run + harvest (P1-15 I1)");
+            tlg::LeaseEvent idle{}; idle.kind = tlg::EvKind::Draw; idle.view = View::Ruler; idle.sample = &ls; idle.now_ms = 5000;
+            tlg::LeaseState st2{};
+            chk(tlg::lease_step(st2, cfg, idle).paint == Paint::Run && st2.phase == tlg::Phase::Stock, "T2-6 no gesture: Stock");
+            tlg::LeaseEvent title{}; title.kind = tlg::EvKind::Draw; title.view = View::Title; title.sample = &ls; title.now_ms = 5000; title.gesture_now = true;
+            const tlg::LeaseAction at = tlg::lease_step(st2, cfg, title);
+            chk(at.paint == Paint::Run && !at.engaged && st2.phase == tlg::Phase::Stock, "T2-6 Title column always native (PR 2)");
+        }
+        const uint32_t gates[] = { tlg::kGateDisabled, tlg::kGateGraphEditor, tlg::kGateDragMode, tlg::kGateSplitter,
+                                   tlg::kGatePanDrag, tlg::kGateTextFocus, tlg::kGateSizeMove, tlg::kGateIconic, tlg::kGateHidden,
+                                   tlg::kGateFloating, tlg::kGateViewportFlip, tlg::kGateNoSource, tlg::kGateVram, tlg::kGateDevice,
+                                   tlg::kGateDemoted, tlg::kGateGeometry, tlg::kGateBadThread, tlg::kGateLayered };
+        bool start_blocked = true, leased_ends = true;
+        for (uint32_t g : gates) {
+            tlg::LeaseState st{};
+            tlg::LiveSample l2 = ls; l2.gates = g;
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Clip; d.sample = &l2; d.now_ms = 6000; d.gesture_now = true;
+            const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
+            start_blocked &= (a.paint == Paint::Run && !a.start_lease && st.phase == tlg::Phase::Stock);
+            tlg::LeaseState s3{};
+            lease_up(s3, cfg, ls, 6000);
+            tlg::LeaseEvent d2{}; d2.kind = tlg::EvKind::Draw; d2.view = View::Clip; d2.sample = &ls; d2.now_ms = 6010; d2.gesture_now = true;
+            d2.host_gates = g;
+            const tlg::LeaseAction a2 = tlg::lease_step(s3, cfg, d2);
+            leased_ends &= (a2.paint == Paint::Run && a2.begin_handoff && s3.phase == tlg::Phase::Handoff);
+        }
+        chk(start_blocked, "T2-6 every Stock gate blocks a lease (Graph Editor, drag, splitter, rename, size-move, iconic, hidden, floating, Stock Mode, deactivated, no source, VRAM, ...)");
+        chk(leased_ends, "T2-6 every Stock gate ends a running lease (Run + handoff)");
+        {   // pan / zoom / vertical scroll -> ScrollImpl notify -> Stock (P0-5)
+            tlg::LeaseState st{};
+            lease_up(st, cfg, ls, 7000);
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = 7005; n.scroll = true;
+            tlg::lease_step(st, cfg, n);
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = 7006; d.gesture_now = true;
+            const tlg::LeaseAction a = tlg::lease_step(st, cfg, d);
+            chk(a.paint == Paint::Run && a.begin_handoff && (a.gates & tlg::kGateScroll) != 0u, "T2-6 pan / zoom / v-scroll is Stock in PR 2 (P0-5)");
+            tlg::LeaseState s2{};
+            tlg::lease_step(s2, cfg, n);
+            tlg::LeaseEvent d2 = d; d2.now_ms = 7010;
+            chk(!tlg::lease_step(s2, cfg, d2).start_lease, "T2-6 no lease starts while scroll notifies keep arriving");
+            d2.now_ms = 7005 + cfg.settle_ms + 1;
+            chk(tlg::lease_step(s2, cfg, d2).start_lease, "T2-6 lease resumes once scrolling stopped for one settle window");
+        }
+        {   // settle -> handoff -> covering Run paint finishes; watchdog finishes otherwise; resume on renewed input
+            tlg::LeaseState st{};
+            lease_up(st, cfg, ls, 8000);
+            tlg::LeaseEvent t{}; t.kind = tlg::EvKind::Tick; t.now_ms = 8000 + cfg.settle_ms + 5;
+            chk(tlg::lease_step(st, cfg, t).begin_handoff && st.phase == tlg::Phase::Handoff, "T2-6 settle after settle_ms without input");
+            tlg::LeaseEvent bd{}; bd.kind = tlg::EvKind::BlitDone; bd.covered = true;
+            chk(!tlg::lease_step(st, cfg, bd).finish, "T2-6 handoff does not finish before both views ran (P0-4 b)");
+            for (View v : { View::Ruler, View::Clip }) {
+                tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = v; d.sample = &ls; d.now_ms = t.now_ms + 5;
+                chk(tlg::lease_step(st, cfg, d).paint == Paint::Run, "T2-6 handoff draws Run");
+            }
+            bd.covered = false;
+            chk(!tlg::lease_step(st, cfg, bd).finish, "T2-6 handoff waits for a covering blit");
+            bd.covered = true;
+            chk(tlg::lease_step(st, cfg, bd).finish && st.phase == tlg::Phase::Stock, "T2-6 covering Run paint finishes the handoff");
+            tlg::LeaseState s2{};
+            lease_up(s2, cfg, ls, 9000);
+            t.now_ms = 9000 + cfg.settle_ms + 5;
+            tlg::lease_step(s2, cfg, t);
+            t.now_ms += cfg.watchdog_ms;
+            const tlg::LeaseAction aw = tlg::lease_step(s2, cfg, t);
+            chk(aw.watchdog && aw.finish && s2.phase == tlg::Phase::Stock, "T2-6 watchdog finishes after watchdog_ms (P0-4 c)");
+            tlg::LeaseState s3{};
+            lease_up(s3, cfg, ls, 10000);
+            t.now_ms = 10000 + cfg.settle_ms + 5;
+            tlg::lease_step(s3, cfg, t);
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = t.now_ms + 1; d.gesture_now = true;
+            const tlg::LeaseAction ar = tlg::lease_step(s3, cfg, d);
+            chk(ar.resume && ar.harvest && s3.phase == tlg::Phase::Leased, "T2-6 renewed input resumes the handoff");
+        }
+        {   // arrow-key stepping: a single cursor notify does not lease, two inside one settle window do
+            tlg::LeaseState st{};
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.dirty_mask = 0x110u; n.now_ms = 11000;
+            tlg::lease_step(st, cfg, n);
+            tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = 11001;
+            chk(!tlg::lease_step(st, cfg, d).start_lease, "T2-6 one arrow-key step stays Stock (no harvest cost)");
+            n.now_ms = 11050; tlg::lease_step(st, cfg, n);
+            d.now_ms = 11051;
+            chk(tlg::lease_step(st, cfg, d).start_lease, "T2-6 repeated steps / audio scrub lease");
+        }
+    }
+
+    // ---- T2-7: ParityProbe ----
+    {
+        constexpr uint32_t n = 1000u;
+        std::vector<uint8_t> a(n * 4u), b(n * 4u), mask(n, 0u);
+        for (uint32_t i = 0; i < n * 4u; ++i) a[i] = b[i] = static_cast<uint8_t>(i * 7u);
+        chk(tlg::ParityProbe::compare(a.data(), b.data(), nullptr, n).mismatch_px == 0u, "T2-7 identical frames give 0");
+        for (uint32_t i = 0; i < n; ++i) b[i * 4u] = static_cast<uint8_t>(a[i * 4u] ^ 1u);
+        const tlg::ParityVerdict v1 = tlg::ParityProbe::compare(a.data(), b.data(), nullptr, n);
+        chk(v1.mismatch_px == 0u && v1.max_lsb == 1u && !v1.gross, "T2-7 a 1-LSB difference is not a mismatch");
+        tlg::ParityProbe p;
+        p.configure(1u);
+        for (int i = 0; i < 5; ++i) p.record(v1, true, false);
+        chk(!p.demoted(), "T2-7 1-LSB differences at fractional DPI never demote");
+        std::vector<uint8_t> c = a;
+        for (uint32_t i = 0; i < 40u; ++i) { c[i * 4u + 2u] = static_cast<uint8_t>(a[i * 4u + 2u] + 90u); mask[i] = 1u; }
+        chk(tlg::ParityProbe::compare(a.data(), c.data(), mask.data(), n).mismatch_px == 0u, "T2-7 Temp Loop region difference is masked");
+        const tlg::ParityVerdict gross = tlg::ParityProbe::compare(a.data(), c.data(), nullptr, n);
+        chk(gross.gross && gross.mismatch_px == 40u, "T2-7 > 1 LSB on > 0.5% of pixels is gross");
+        tlg::ParityProbe frac;
+        for (int i = 0; i < 5; ++i) frac.record(gross, true, false);
+        chk(!frac.demoted(), "T2-7 gross mismatches at fractional DPI never demote");
+        tlg::ParityProbe diff;
+        for (int i = 0; i < 5; ++i) diff.record(gross, false, true);
+        chk(!diff.demoted(), "T2-7 mismatches against a different state never count");
+        tlg::ParityProbe dem;
+        chk(!dem.record(gross, true, true) && !dem.record(gross, true, true) && dem.record(gross, true, true) && dem.demoted(),
+            "T2-7 3 consecutive gross mismatches at integer DPI demote");
+        tlg::ParityProbe reset;
+        reset.record(gross, true, true); reset.record(gross, true, true); reset.record(v1, true, true); reset.record(gross, true, true);
+        chk(!reset.demoted(), "T2-7 a clean settle resets the consecutive count");
+        tlg::ParityProbe due;
+        due.configure(8u);
+        int dues = 0;
+        for (int i = 0; i < 64; ++i) dues += due.due() ? 1 : 0;
+        tlg::ParityProbe off; off.configure(0u);
+        chk(dues == 8 && !off.due(), "T2-7 probe runs every N settles; 0 disables");
+        tlg::PendingReadback rb{};
+        rb.armed = true;
+        int calls = 0;
+        auto still = [&]() noexcept { ++calls; return calls < 3 ? DXGI_ERROR_WAS_STILL_DRAWING : S_OK; };
+        const tlg::ReadbackPoll r1 = rb.poll(still), r2 = rb.poll(still), r3 = rb.poll(still), r4 = rb.poll(still);
+        chk(r1 == tlg::ReadbackPoll::Pending && r2 == tlg::ReadbackPoll::Pending && r3 == tlg::ReadbackPoll::Ready &&
+            r4 == tlg::ReadbackPoll::Idle && calls == 3, "T2-7 DXGI_ERROR_WAS_STILL_DRAWING never blocks; retried on a later paint");
+        int32_t rows[16]{};
+        const uint32_t nr = tlg::parity_rows(RECT{ 0, 100, 10, 600 }, rows, 16u);
+        bool rows_ok = nr == 16u;
+        for (uint32_t i = 0; i < nr; ++i) rows_ok &= rows[i] >= 100 && rows[i] < 600 && (i == 0 || rows[i] > rows[i - 1]);
+        chk(rows_ok, "T2-7 16 distinct sample rows inside the claim bounds");
+        if (warp) {   // real D3D11 staging Map(DO_NOT_WAIT) on WARP
+            tlg::LiveSample ls = sample(0, 0, 300, 120);
+            Rendered r = build_frame(ls, false);
+            tlg::Renderer rd;
+            std::vector<uint8_t> got;
+            const int32_t rrows[4] = { 1, 30, 60, 100 };
+            bool ok = gpu_render(dev, ctx, rd, r, false) && rd.begin_readback(dev, ctx, rrows, 4u);
+            HRESULT hr = DXGI_ERROR_WAS_STILL_DRAWING;
+            for (int i = 0; i < 2000 && hr == DXGI_ERROR_WAS_STILL_DRAWING; ++i) { hr = rd.try_map_readback(ctx, got); if (hr == DXGI_ERROR_WAS_STILL_DRAWING) Sleep(1); }
+            chk(ok && SUCCEEDED(hr) && got.size() == static_cast<size_t>(r.f.w) * 4u * 4u, "T2-7 staging readback of 16-row slices (DO_NOT_WAIT) on WARP");
+        }
+    }
+
+    // ---- T2-8: notify-only hooks: atomics only, re-entrant notifies queued, off-thread flags only ----
+    {
+        e83_pr1::MockCompBackend mb;
+        CompositionHost host(&mb);
+        WarpDeps wd{};
+        TimelineGpu tg;
+        TimelineGpu::Deps d{};
+        d.host = &host; d.ctx = &wd; d.device = &WarpDeps::device; d.ui_tid = &WarpDeps::ui;
+        tg.init(d);
+        tg.on_settings_changed(TimelineGpu::Settings{});
+        const tlg::LeaseState before = tg.debug_state();
+        tg.notify(Change::View);
+        tg.notify(Change::Model, 0x114u);
+        const tlg::LeaseState& mid = tg.debug_state();
+        chk(mid.last_scroll_ms == before.last_scroll_ms && mid.cursor_moves == before.cursor_moves &&
+            tg.stats().notify_scroll.load() == 1u && tg.stats().notify_dirty.load() == 1u,
+            "T2-8 ScrollImpl / UpdateDirtyFlags notifies only set atomics (no state change inside the hook)");
+        tg.debug_set_in_render(true);
+        tg.notify(Change::Model, 0x110u);
+        tg.debug_set_in_render(false);
+        chk(tg.stats().notify_queued.load() == 1u, "T2-8 a notify arriving mid-render is queued, never re-entering lease_step");
+        std::thread th([&] { tg.notify(Change::View); tg.notify(Change::Model, 0x10u); });
+        th.join();
+        chk(tg.stats().notify_offthread.load() == 2u && tg.debug_state().last_scroll_ms == before.last_scroll_ms,
+            "T2-8 off-UI-thread notifies only set the flag");
+        tg.tick(20000ULL);
+        chk(tg.debug_state().last_scroll_ms == 20000ULL && tg.debug_state().cursor_moves >= 1u,
+            "T2-8 queued notifies are consumed at the next tick / paint");
+        tg.shutdown();
+    }
+
+    // ---- T2-9: temp_loop_prims GDI == GPU at s in {1, 1.25, 1.5, 2}; legacy-identical at 100% ----
+    {
+        bool same = true, legacy = true, dpi_ok = true;
+        const uint32_t dpis[] = { 96u, 120u, 144u, 192u };
+        for (uint32_t dpi : dpis) {
+            const DpiScale s = DpiScale::from_dpi(dpi);
+            tlg::LiveSample ls = sample(300, 900, 1400, 300, s.s);
+            ls.ruler_key.fw = 9.5; ls.ruler_key.sx = 37;
+            const tlg::Geometry g = tlg::build_geometry(ls, CoordModel::Logical);
+            g_tlg_view_coord_model.store(static_cast<uint8_t>(CoordModel::Logical));
+            const RECT gdi_rr = temp_loop_ruler_device_rect(ls.rects.ruler, s);
+            for (int32_t in_f = -3; in_f < 40; in_f += 5) {
+                for (int hot = 0; hot < 8; ++hot) {
+                    const TempLoopPrims gpu = temp_loop_prims(g.ruler_dev, in_f, in_f + 17, ls.ruler_key.fw, ls.ruler_key.sx, s, (hot & 1) != 0, (hot & 2) != 0, (hot & 4) != 0);
+                    const TempLoopPrims gdi = temp_loop_prims(gdi_rr, in_f, in_f + 17, ls.ruler_key.fw, ls.ruler_key.sx, s, (hot & 1) != 0, (hot & 2) != 0, (hot & 4) != 0);
+                    same &= gpu.n == gdi.n && comp_rect_equal(gpu.clip, gdi.clip);
+                    for (uint8_t i = 0; i < gpu.n && i < gdi.n; ++i) same &= comp_rect_equal(gpu.p[i].rc, gdi.p[i].rc) && gpu.p[i].col == gdi.p[i].col;
+                    if (gpu.n >= 4u) {   // IN bar left edge = ruler_dev.left + round_eps(local * s)
+                        const int32_t local = frame_to_px(static_cast<double>(in_f), ls.ruler_key.fw) - ls.ruler_key.sx;
+                        const int32_t want = g.ruler_dev.left + round_eps(static_cast<double>(local) * s.s);
+                        bool found = false;
+                        for (uint8_t i = 0; i < gpu.n; ++i) found |= gpu.p[i].rc.left == want && gpu.p[i].rc.bottom == g.ruler_dev.bottom;
+                        dpi_ok &= found || want < g.ruler_dev.left - 10 || want > g.ruler_dev.right + 10;
+                    }
+                    if (dpi == 96u && gpu.n > 0u) {   // pre-PR-2 GDI geometry at 100%: rr.left + legacy frame_to_local_x
+                        const RECT rr = ls.rects.ruler;
+                        const double px_in = static_cast<double>(in_f) * ls.ruler_key.fw;
+                        const int32_t legacy_in = rr.left + ((px_in < 0.0) ? static_cast<int32_t>(px_in - 0.99999999) : static_cast<int32_t>(px_in + 1e-8)) - ls.ruler_key.sx;
+                        bool hit = false;
+                        for (uint8_t i = 0; i < gpu.n; ++i) hit |= gpu.p[i].rc.left == legacy_in || gpu.p[i].rc.left == (std::max)(static_cast<int32_t>(rr.left), legacy_in);
+                        legacy &= hit;
+                    }
+                }
+            }
+        }
+        g_tlg_view_coord_model.store(static_cast<uint8_t>(CoordModel::Unknown));
+        chk(same, "T2-9 temp_loop_prims: GDI and GPU rects identical at 100% / 125% / 150% / 200%");
+        chk(dpi_ok, "T2-9 handles use exact frame_to_px + round_eps device scaling (no (int) casts)");
+        chk(legacy, "T2-9 at 100% the prims reproduce the pre-PR-2 GDI bracket geometry");
+        if (warp) {   // GPU over-pass pixels == CPU FillRect coverage
+            tlg::LiveSample ls = sample(0, 0, 500, 160);
+            Rendered r = build_frame(ls, true, 3, 20);
+            tlg::Renderer rd;
+            std::vector<uint8_t> gpu, ref;
+            int32_t w = 0, h = 0;
+            const bool ok = gpu_render(dev, ctx, rd, r, false) && readback(dev, ctx, rd.compose_texture(), gpu, w, h);
+            cpu_reference(r, ref);
+            chk(ok && r.f.loop.n >= 4u && gpu == ref, "T2-9 GPU over-pass pixels == GDI FillRect coverage of the same prims");
+        }
+    }
+
+    // ---- T2-10: config defaults == INI defaults, INI mirror, Gen-0 sizes (static_asserts above) ----
+    {
+        const TurboConfigExt def{};
+        chk(def.exp_gpu_timeline && def.gpu_timeline_vram_mb == 32u && def.gpu_timeline_settle_ms == 120u &&
+            def.gpu_timeline_kind_mask == 0xFFFFFFFFu && def.gpu_timeline_parity_every == 8u &&
+            def.gpu_timeline_watchdog_ms == 250u && def.gpu_timeline_idle_release_ms == 45000u,
+            "T2-10 C++ defaults (exp ON per the experimental rule)");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_e83_t210.ini";
+        DeleteFileW(tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"enabled", L"1", tmp_ini.c_str());
+        const TurboConfigExt miss = load_config_ext(tmp_ini.c_str());
+        chk(miss.exp_gpu_timeline && miss.gpu_timeline_vram_mb == 32u && miss.gpu_timeline_settle_ms == 120u &&
+            miss.gpu_timeline_kind_mask == 0xFFFFFFFFu && miss.gpu_timeline_parity_every == 8u &&
+            miss.gpu_timeline_watchdog_ms == 250u && miss.gpu_timeline_idle_release_ms == 45000u,
+            "T2-10 an INI without the keys loads the same defaults (hot-reload safe)");
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_timeline_vram_mb", L"500", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_timeline_settle_ms", L"1", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_timeline_kind_mask", L"0x5", tmp_ini.c_str());
+        const TurboConfigExt cl = load_config_ext(tmp_ini.c_str());
+        chk(cl.gpu_timeline_vram_mb == 64u && cl.gpu_timeline_settle_ms == 40u && cl.gpu_timeline_kind_mask == 5u,
+            "T2-10 INI values clamp (vram 16..64, settle 40..1000) and the mask parses hex");
+        DeleteFileW(tmp_ini.c_str());
+        // Repo INI: every key present with the C++ default; bin/ mirror identical when present.
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring root(exe);
+        for (int up = 0; up < 4 && !root.empty(); ++up) root = root.substr(0, root.find_last_of(L"\\/"));
+        const std::wstring repo_ini = root + L"\\csp_turbo.ini";
+        if (GetFileAttributesW(repo_ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const TurboConfigExt rep = load_config_ext(repo_ini.c_str());
+            wchar_t buf[32]{};
+            bool keys = true;
+            for (const wchar_t* k : { L"exp_gpu_timeline", L"gpu_timeline_vram_mb", L"gpu_timeline_settle_ms", L"gpu_timeline_kind_mask",
+                                      L"gpu_timeline_parity_every", L"gpu_timeline_watchdog_ms", L"gpu_timeline_idle_release_ms" }) {
+                keys &= GetPrivateProfileStringW(L"csp_turbo", k, L"", buf, 32, repo_ini.c_str()) > 0;
+            }
+            chk(keys && rep.exp_gpu_timeline == def.exp_gpu_timeline && rep.gpu_timeline_vram_mb == def.gpu_timeline_vram_mb &&
+                rep.gpu_timeline_settle_ms == def.gpu_timeline_settle_ms && rep.gpu_timeline_kind_mask == def.gpu_timeline_kind_mask &&
+                rep.gpu_timeline_parity_every == def.gpu_timeline_parity_every &&
+                rep.gpu_timeline_watchdog_ms == def.gpu_timeline_watchdog_ms &&
+                rep.gpu_timeline_idle_release_ms == def.gpu_timeline_idle_release_ms,
+                "T2-10 csp_turbo.ini carries all 7 Engine 83 keys with the C++ defaults");
+            const std::wstring bin_ini = root + L"\\bin\\csp_turbo.ini";
+            if (GetFileAttributesW(bin_ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                auto slurp = [](const std::wstring& pth) {
+                    std::string s;
+                    FILE* f = nullptr;
+                    if (_wfopen_s(&f, pth.c_str(), L"rb") == 0 && f) {
+                        char b[4096]; size_t n;
+                        while ((n = std::fread(b, 1, sizeof(b), f)) > 0) s.append(b, n);
+                        std::fclose(f);
+                    }
+                    return s;
+                };
+                chk(slurp(repo_ini) == slurp(bin_ini), "T2-10 csp_turbo.ini and bin/csp_turbo.ini identical");
+            }
+        } else {
+            std::printf("  [SKIP] E83 PR2 T2-10 repo INI check: csp_turbo.ini not found next to the build tree\n");
+        }
+        chk(sizeof(TurboStats) == 3584u && sizeof(TurboFeaturesPanel) == 1856u && sizeof(HotReloadHostContext) == 200u,
+            "T2-10 Gen-0 ABI sizes unchanged (TurboStats / TurboFeaturesPanel / HotReloadHostContext)");
+        const TimelineGpu::Settings cs = TimelineGpu::clamp_settings(TimelineGpu::Settings{ true, 1u, 5u, 0u, 5000u, 1u, 10u });
+        chk(cs.vram_mb == 16u && cs.settle_ms == 40u && cs.parity_every == 1000u && cs.watchdog_ms == 50u && cs.idle_release_ms == 5000u,
+            "T2-10 runtime settings clamp");
+    }
+
+    // ---- T2-11: VRAM plan fits the live geometry; over budget -> Stock; idle release -> 0 retained bytes ----
+    {
+        // Live geometry: 2407 x 596 visual, ruler 2265 x 558, Body 2250 x 526 (grounding 1.2).
+        const uint64_t live = tlg::vram_plan_bytes(2407, 596, 2250, 526, 2265, 558);
+        chk(tlg::vram_plan_fits(live, 32u), "T2-11 the PR 2 plan fits the default 32 MB at the live 2407 x 596 geometry");
+        chk(!tlg::vram_plan_fits(tlg::vram_plan_bytes(3840, 900, 3700, 860, 3700, 880), 32u), "T2-11 a 4K-wide Timeline is over the 32 MB budget");
+        tlg::LeaseState st{};
+        tlg::LeaseConfig cfg{};
+        const tlg::LiveSample ls = sample(0, 0, 600, 200);
+        lease_up(st, cfg, ls, 30000);
+        tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Ruler; d.sample = &ls; d.now_ms = 30005; d.gesture_now = true;
+        d.host_gates = tlg::kGateVram;
+        chk(tlg::lease_step(st, cfg, d).begin_handoff, "T2-11 over budget refuses the lease to Stock (never a partial render)");
+        D3D11FlipPresenter pres;
+        pres.set_external_layer_vram_bytes(live);
+        chk(pres.vram_bytes_estimate() == live && pres.external_layer_vram_bytes() == live,
+            "T2-11 Engine 83 bytes are counted in Engine 82's ledger (presenter.vram_bytes_estimate)");
+        if (warp) {
+            e83_pr1::MockCompBackend mb;
+            CompositionHost host(&mb);
+            WarpDeps wd{};
+            wd.dev = dev; wd.ctx = ctx;
+            TimelineGpu tg;
+            TimelineGpu::Deps dp{};
+            dp.host = &host; dp.ctx = &wd; dp.device = &WarpDeps::device; dp.report_vram = &WarpDeps::report; dp.ui_tid = &WarpDeps::ui;
+            tg.init(dp);
+            tg.on_settings_changed(TimelineGpu::Settings{});
+            Rendered r = build_frame(sample(0, 0, 400, 150), false);
+            const bool up = gpu_render(dev, ctx, tg.debug_renderer(), r, true);
+            tg.debug_mark_registered();
+            tg.debug_report_vram();
+            const uint64_t held = tg.vram_bytes();
+            chk(up && held == tlg::vram_plan_bytes(r.f.w, r.f.h, r.f.body_cw, r.f.body_ch, r.f.ruler_cw, r.f.ruler_ch) - static_cast<uint64_t>(r.f.w) * tlg::kParityRows * 4u &&
+                wd.vram.last == held && host.device_user_mask() == composition_user_bit(CompositionDeviceUser::Engine83),
+                "T2-11 live bytes reported to the ledger; Engine 83 registered as a device user while holding VRAM");
+            tg.debug_set_last_use(100000ULL);
+            tg.tick(100000ULL + 1000ULL);
+            chk(tg.vram_bytes() == held, "T2-11 no idle release before gpu_timeline_idle_release_ms");
+            tg.tick(100000ULL + 45000ULL);
+            chk(tg.vram_bytes() == 0u && wd.vram.last == 0u && !host.has_device_users() && tg.stats().idle_releases.load() == 1u,
+                "T2-11 idle release: 0 retained bytes, ledger 0, device user unregistered");
+            tg.shutdown();
+        }
+    }
+
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    if (fails == 0) std::printf("  [PASS] E83 PR 2: frame_to_px / DPI, 256^3 composite + dimming, premultiplied invariant, layer order, Body/ruler reuse, lease_step gates, ParityProbe, notify hooks, temp_loop_prims, config/ABI, VRAM\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -28143,6 +29014,12 @@ int main(int argc, char** argv) {
             const int f3a = report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
             pool.shutdown();
             return f3a == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--e83-pr2") == 0) { // Engine 83 PR 2 (GPU Timeline) suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int f83 = report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
+            pool.shutdown();
+            return f83 == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--e82-pr2b") == 0) { // Engine 82 PR 2B suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -28194,6 +29071,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
+    fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

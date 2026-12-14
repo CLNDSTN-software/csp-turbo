@@ -36,6 +36,7 @@
 #include "expanded_auto_actions.hpp"
 #include "composition_host.hpp"
 #include "d3d11_flip_presenter.hpp"
+#include "timeline_gpu/timeline_gpu.hpp"
 #include "gpu_playback_renderer.hpp"
 #include "guide_layer_cache.hpp"
 #include "stylus_input_turbo.hpp"
@@ -849,6 +850,24 @@ static constexpr uint8_t  kPrologueTlTrackClipDraw[16] = {
     0x55, 0x56, 0x57,                         // push rbp, rsi, rdi
     0x41, 0x54, 0x41, 0x55, 0x41, 0x56        // push r12, r13, r14
 };
+// Engine 83 PR 2 (Gate G-TL Q6): notify-only hooks. Both windows are RIP-relative-free.
+// PWTrackListView::ScrollImpl (0x323FC30): 15 B — a 14 B window would split `mov rbp,rsp`.
+static constexpr uint64_t kRvaTlScrollImpl = 0x323FC30ULL;
+static constexpr uint8_t  kPrologueTlScrollImpl[15] = {
+    0x4C, 0x8B, 0xDC,                         // mov r11, rsp
+    0x45, 0x89, 0x4B, 0x20,                   // mov [r11+20h], r9d
+    0x55, 0x56, 0x57,                         // push rbp, rsi, rdi
+    0x41, 0x56,                               // push r14
+    0x48, 0x8B, 0xEC                          // mov rbp, rsp
+};
+// PWTimeLineView::UpdateDirtyFlags (0x2E02BE0): 14 B, reached synchronously through 0x2E02B30's call rax.
+static constexpr uint64_t kRvaTlUpdateDirtyFlags = 0x2E02BE0ULL;
+static constexpr uint8_t  kPrologueTlUpdateDirtyFlags[14] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+8], rbx
+    0x48, 0x89, 0x7C, 0x24, 0x10,             // mov [rsp+10h], rdi
+    0x55,                                     // push rbp
+    0x48, 0x8B, 0xEC                          // mov rbp, rsp
+};
 // v3.5.9 / v3.7.2 Engine 50: Bit-Exact AVX2 Fast ViewportBilinear1Px (CSP 5.2.1.0 @ 0x34B5570, fixed from 6-arg 0x34B60F0!)
 static constexpr uint64_t kRvaViewportBilinear1Px = 0x34B5570ULL;
 static constexpr uint8_t  kPrologueViewportBilinear1Px[16] = {
@@ -1294,6 +1313,8 @@ static InlineHookX64       g_tl_track_eff_color_hook;
 static InlineHookX64       g_tl_find_track_hook;
 static InlineHookX64       g_tl_layer_eff_color_hook;
 static InlineHookX64       g_tl_track_clip_draw_hook;
+static InlineHookX64       g_tl_scroll_impl_hook;      // Engine 83 PR 2 (notify-only)
+static InlineHookX64       g_tl_update_dirty_hook;     // Engine 83 PR 2 (notify-only)
 static InlineHookX64       g_viewport_bilinear_1px_hook;
 static InlineHookX64       g_mon_dpi_hook;
 static InlineHookX64       g_drag_handler_hook;
@@ -1607,6 +1628,10 @@ static TlTrackEffColorFn     g_orig_tl_track_eff_color   = nullptr;
 static TlFindTrackByLayerFn  g_orig_tl_find_track        = nullptr;
 static TlLayerEffColorFn     g_orig_tl_layer_eff_color   = nullptr;
 static TimelineLayoutDrawFn  g_orig_tl_track_clip_draw   = nullptr;
+using TlScrollImplFn       = void(__fastcall*)(void* track_list, int32_t new_sx, int32_t new_sy, int32_t flag);
+using TlUpdateDirtyFlagsFn = void(__fastcall*)(void* timeline_view, uint32_t mask);
+static TlScrollImplFn        g_orig_tl_scroll_impl       = nullptr;
+static TlUpdateDirtyFlagsFn  g_orig_tl_update_dirty      = nullptr;
 static std::atomic<uint64_t> g_pacer_last_vblank_qpc{0};
 static std::atomic<uint64_t> g_e69_post_disp_flushes{0};
 static std::atomic<uint64_t> g_e69_drain_skips_total{0};
@@ -2922,6 +2947,9 @@ static CompositionHost           g_composition_host;
 static D3D11FlipPresenter        g_d3d11_presenter;
 [[maybe_unused]] static const bool g_composition_host_bound =
     (g_d3d11_presenter.set_composition_host(&g_composition_host), true);
+// Engine 83 PR 2: GPU Timeline (CompositionLayer::Timeline). Module-local stats; zero Gen-0 ABI impact.
+static TimelineGpu               g_timeline_gpu;
+static void e83_sync_settings();
 static TopDownFrameTracer        g_topdown_tracer;
 static SlowPinForensicRecorder   g_slow_pin_rec;
 static WmPaintResidualSampler    g_wmpaint_sampler;
@@ -3588,6 +3616,7 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     // 4. All native overlay controls
     const bool eff_on = live_on && g_cfg.enabled;
     g_temp_loop.on_settings_changed(eff_on && g_cfg_ext.feature_temp_loop);
+    e83_sync_settings();
     g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
     empty_eye_on_settings_changed();
@@ -3665,7 +3694,9 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
                               (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed));
     if (!new_state) {
         if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
-            // P0-3 teardown order: GpuPlayback.release_all -> CompositionHost.unmount_all -> presenter.shutdown
+            // P0-3 teardown order: TimelineGpu.shutdown -> GpuPlayback.release_all -> CompositionHost.unmount_all
+            // -> presenter.shutdown
+            g_timeline_gpu.shutdown();
             g_gpu_playback.release_all(g_d3d11_presenter, true);
             g_composition_host.unmount_all(false);
         }
@@ -4861,11 +4892,124 @@ static inline void ensure_tl_scroll_cache_helpers() noexcept {
     }
 }
 
+// ============================================================================
+// Engine 83 PR 2: GPU Timeline glue (deps callbacks, notify-only hooks, present entry points).
+// Every Engine 83 present entry point (draw detours, window blit, overlay, timer) enters ScopedPureUiOverlayOp
+// (verify_csp_turbo_dll.py lints the e83_* entry points and every g_timeline_gpu present call site).
+// ============================================================================
+static bool e83_dep_device(void*, TimelineGpu::DeviceRef& out) {
+    if (!g_d3d11_presenter.ensure_device()) return false;
+    const auto r = g_d3d11_presenter.device_ref();
+    out.dev = r.dev; out.ctx = r.ctx; out.gen = r.device_gen;
+    return r.dev != nullptr && r.ctx != nullptr;
+}
+static void e83_dep_device_lost(void*, HRESULT hr) { g_d3d11_presenter.handle_device_lost_hr(hr); }
+static void e83_dep_report_vram(void*, uint64_t bytes) { g_d3d11_presenter.set_external_layer_vram_bytes(bytes); }
+static bool e83_dep_gesture_now(void*) {
+    return g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 ||
+           timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
+           g_playback_scrub.is_dragging() || g_temp_loop.is_dragging();
+}
+static uint32_t e83_dep_host_gates(void*) {
+    uint32_t g = 0u;
+    if (!g_live_enabled.load(std::memory_order_relaxed) || !g_cfg.enabled || !g_cfg_ext.exp_gpu_timeline ||
+        g_wave_b_deactivated.load(std::memory_order_relaxed)) {
+        g |= tlg::kGateDisabled;
+    }
+    if (g_d3d11_presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::ViewportFlip) g |= tlg::kGateViewportFlip;
+    if (g_d3d11_presenter.is_permanently_disabled() || g_composition_host.permanently_disabled() ||
+        g_composition_host.in_backoff()) {
+        g |= tlg::kGateDevice;
+    }
+    return g;
+}
+static HWND e83_dep_main_hwnd(void*) {
+    return reinterpret_cast<HWND>(static_cast<uintptr_t>(g_stats.main_hwnd_seen.load(std::memory_order_relaxed)));
+}
+static bool e83_dep_temp_loop(void*, const RECT& ruler_dev, double fw, int32_t sx, DpiScale s, TempLoopPrims& out) {
+    return g_temp_loop.gpu_overlay_prims(ruler_dev, fw, sx, s, out, g_cfg, g_cfg_ext);
+}
+static DWORD e83_dep_ui_tid(void*) { return static_cast<DWORD>(g_canvas_blit_tid.load(std::memory_order_relaxed)); }
+static void CALLBACK e83_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
+    ScopedPureUiOverlayOp ui_op;
+    g_timeline_gpu.tick(GetTickCount64());
+}
+static void e83_tick_from_msg(uint64_t now_ms) {
+    ScopedPureUiOverlayOp ui_op;
+    if (GetCurrentThreadId() != g_canvas_blit_tid.load(std::memory_order_relaxed)) return;
+    e83_sync_settings();
+    if (g_timeline_gpu.engaged() || g_timeline_gpu.holds_vram()) g_timeline_gpu.tick(now_ms);
+}
+// TimelineTempLoopEngine::invalidate_ruler() -> GPU over-pass at display rate while leased.
+static bool e83_overlay_changed_cb() {
+    ScopedPureUiOverlayOp ui_op;
+    return g_timeline_gpu.overlay_changed();
+}
+static TimelineGpu::Settings e83_settings_from_cfg() {
+    TimelineGpu::Settings st{};
+    st.enabled         = g_cfg_ext.exp_gpu_timeline;
+    st.vram_mb         = g_cfg_ext.gpu_timeline_vram_mb;
+    st.settle_ms       = g_cfg_ext.gpu_timeline_settle_ms;
+    st.kind_mask       = g_cfg_ext.gpu_timeline_kind_mask;
+    st.parity_every    = g_cfg_ext.gpu_timeline_parity_every;
+    st.watchdog_ms     = g_cfg_ext.gpu_timeline_watchdog_ms;
+    st.idle_release_ms = g_cfg_ext.gpu_timeline_idle_release_ms;
+    return st;
+}
+static void e83_sync_settings() {
+    TimelineGpu::Settings st = e83_settings_from_cfg();
+    st.enabled = st.enabled && g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+    if (!(TimelineGpu::clamp_settings(st) == g_timeline_gpu.settings())) g_timeline_gpu.on_settings_changed(st);
+}
+static void init_timeline_gpu(uint8_t* base) {
+    TimelineGpu::Deps d{};
+    d.exe_base    = base;
+    d.host        = &g_composition_host;
+    d.device      = &e83_dep_device;
+    d.device_lost = &e83_dep_device_lost;
+    d.report_vram = &e83_dep_report_vram;
+    d.gesture_now = &e83_dep_gesture_now;
+    d.host_gates  = &e83_dep_host_gates;
+    d.main_hwnd   = &e83_dep_main_hwnd;
+    d.temp_loop   = &e83_dep_temp_loop;
+    d.ui_tid      = &e83_dep_ui_tid;
+    d.timer_proc  = &e83_timer_proc;
+    g_timeline_gpu.init(d);
+    e83_sync_settings();
+    g_temp_loop.set_overlay_changed_cb(&e83_overlay_changed_cb);
+}
+
+// PWTrackListView::ScrollImpl (0x323FC30) - notify-only (P1-5). The original runs FIRST and unconditionally; the
+// hook only flags "view moved" (pan / zoom / v-scroll are Stock in PR 2). The stolen prologue starts with
+// `mov r11,rsp; mov [r11+20h],r9d`: it relocates safely because the trampoline is CALLED from this detour, so r11
+// is recomputed from the trampoline's own frame and the r9d spill lands in this call's home space.
+static void __fastcall detour_tl_scroll_impl(void* track_list, int32_t new_sx, int32_t new_sy, int32_t flag) {
+    g_orig_tl_scroll_impl(track_list, new_sx, new_sy, flag);
+    g_timeline_gpu.notify(Change::View);
+}
+// PWTimeLineView::UpdateDirtyFlags (0x2E02BE0) - notify-only (P1-5). Mask passed through untouched; re-entrant
+// notifies (synchronous inside the model observer, or mid-render) only set atomics consumed at the next paint/tick.
+static void __fastcall detour_tl_update_dirty_flags(void* timeline_view, uint32_t mask) {
+    g_orig_tl_update_dirty(timeline_view, mask);
+    g_timeline_gpu.notify(Change::Model, mask);
+}
+
 static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
     // v3.8.7: Mark Timeline UI offscreen drawing as pure UI so TileEntry::UnlockWrite
     // (including worker threads in copy_rect_simple_mt) NEVER falsely trips
     // is_active_brush_stroke(150ms), g_gpu_canvas_write_dirty, or RunningFileHistory!
     ScopedPureUiOverlayOp ui_op;
+    // Engine 83 PR 2 (P1-4): decide BEFORE Engine 80. While leased / harvesting, Engine 80 is bypassed (its
+    // overscan render spoofs rc / sx / sy, which the live sample and the harvest must never see).
+    if (track_view && gc && g_live_enabled.load(std::memory_order_relaxed)) {
+        const Paint e83 = g_timeline_gpu.on_stock_draw(View::Clip, track_view);
+        if (e83 == Paint::Skip) return;
+        if (g_timeline_gpu.engaged()) {
+            g_orig_tl_track_clip_draw(track_view, gc);
+            g_timeline_gpu.after_run_draw(View::Clip, track_view);
+            return;
+        }
+    }
     if (track_view && gc &&
         g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_timeline_ui_turbo &&
@@ -4891,7 +5035,18 @@ static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
 static void __fastcall detour_tl_ruler_draw(void* ruler_view, void* gc) {
     ScopedPureUiOverlayOp ui_op;
     bool handled = false;
-    if (ruler_view && gc &&
+    // Engine 83 PR 2 (P1-4): before Engine 80; Skip still runs the Temp Loop / active-timeline side effects below.
+    if (ruler_view && gc && g_live_enabled.load(std::memory_order_relaxed)) {
+        const Paint e83 = g_timeline_gpu.on_stock_draw(View::Ruler, ruler_view);
+        if (e83 == Paint::Skip) {
+            handled = true;
+        } else if (g_timeline_gpu.engaged()) {
+            g_orig_tl_ruler_draw(ruler_view, gc);
+            g_timeline_gpu.after_run_draw(View::Ruler, ruler_view);
+            handled = true;
+        }
+    }
+    if (!handled && ruler_view && gc &&
         g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_timeline_ui_turbo &&
         g_orig_pwoff_copy_rect &&
@@ -6116,6 +6271,26 @@ static void __fastcall detour_screen_blit(
     const RECT blit_rc = has_blit_rc
         ? RECT{ dst_pt[0], dst_pt[1], dst_pt[0] + size_wh[0], dst_pt[1] + size_wh[1] }
         : RECT{};
+    // Engine 83 PR 2: render + present the GPU Timeline for this paint (UI thread). e83_layer_bits feeds
+    // plan_gdi_blit's presented_layer_mask (I5 / P1-7). The done-guard is constructed BEFORE paint_notify so it is
+    // destroyed AFTER the GDI blit AND the HDC overlays: a settling handoff unmounts only once GDI is fresh (P0-4 b).
+    TimelineGpu::WindowBlit e83_blit{};
+    e83_blit.hwnd    = blit_hwnd;
+    e83_blit.rc      = blit_rc;
+    e83_blit.has_rc  = has_blit_rc;
+    e83_blit.scale   = scale;
+    e83_blit.backing = offscreen;
+    if (has_blit_rc && src_pt) e83_blit.src_off = POINT{ src_pt[0] - dst_pt[0], src_pt[1] - dst_pt[1] };
+    const bool e83_presented = g_timeline_gpu.engaged() &&
+                               GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed) &&
+                               g_timeline_gpu.on_window_blit(e83_blit);
+    const uint32_t e83_layer_bits = e83_presented ? composition_layer_bit(CompositionLayer::Timeline) : 0u;
+    struct ScopedE83BlitDone {
+        const TimelineGpu::WindowBlit* b;
+        ~ScopedE83BlitDone() noexcept {
+            if (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) g_timeline_gpu.on_window_blit_done(*b);
+        }
+    } e83_blit_done{ &e83_blit };
     struct ScopedPaintNotify {
         bool canvas;
         bool large_canvas;
@@ -6407,7 +6582,7 @@ static void __fastcall detour_screen_blit(
                     if (has_blit_rc && src_pt && dc_wrapper && offscreen && std::fabs(scale - 1.0) < 1e-6 &&
                         blit_rc.right > blit_rc.left && blit_rc.bottom > blit_rc.top) {
                         const RectSet8 plan = g_composition_host.plan_gdi_blit(
-                            blit_hwnd, blit_rc, composition_layer_bit(CompositionLayer::Canvas), scale);
+                            blit_hwnd, blit_rc, composition_layer_bit(CompositionLayer::Canvas) | e83_layer_bits, scale);
                         const bool canvas_hole_hit = !(plan.n == 1u && comp_rect_equal(plan.r[0], blit_rc));
                         if (canvas_hole_hit) {
                             ScopedDockedPanelClip panel_clip(dc_wrapper, dst_pt, size_wh, g_stats, g_cfg.enable_stats);
@@ -6430,6 +6605,26 @@ static void __fastcall detour_screen_blit(
                 tl_gpu_vp.active = false;
                 tl_gpu_vp.is_playback_lease = false;
             }
+        }
+    }
+
+    // Engine 83 PR 2 (I5 / P1-7): the Timeline layer shows the frame for THIS paint -> GDI blits only the remainder
+    // outside its claims (ScopedDockedPanelClip and the HDC overlays are preserved). Never at scale != 1.0.
+    if (e83_presented && has_blit_rc && src_pt && dc_wrapper && offscreen && size_wh && std::fabs(scale - 1.0) < 1e-6) {
+        const RectSet8 plan = g_composition_host.plan_gdi_blit(blit_hwnd, blit_rc, e83_layer_bits, scale);
+        const bool tl_hole_hit = !(plan.n == 1u && comp_rect_equal(plan.r[0], blit_rc));
+        if (tl_hole_hit) {
+            ScopedDockedPanelClip panel_clip(dc_wrapper, dst_pt, size_wh, g_stats, g_cfg.enable_stats);
+            for (uint8_t si = 0; si < plan.n; ++si) {
+                const RECT& st_r = plan.r[si];
+                if (comp_rect_empty(st_r)) continue;
+                int32_t s_dst[2] = { st_r.left, st_r.top };
+                int32_t s_src[2] = { src_pt[0] + (st_r.left - dst_pt[0]), src_pt[1] + (st_r.top - dst_pt[1]) };
+                int32_t s_wh[2]  = { st_r.right - st_r.left, st_r.bottom - st_r.top };
+                g_orig_screen_blit(dc_wrapper, s_dst, offscreen, s_src, s_wh, scale);
+            }
+            paint_notify.td.path = 5u;
+            return;
         }
     }
 
@@ -7767,6 +7962,7 @@ static void commit_prefs_from_ui(
         const bool live_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
         g_cmdbar_groups.on_settings_changed(current_cmdbar_groups_cfg());
         g_temp_loop.on_settings_changed(live_on && g_cfg_ext.feature_temp_loop);
+        e83_sync_settings();
         g_brush_size_lock.on_settings_changed(live_on && g_cfg_ext.exp_brush_size_lock);
         g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
         empty_eye_on_settings_changed();
@@ -9499,6 +9695,7 @@ static void gen_cb_on_clear_caches() {
     g_tl_find_track_cache.clear();
     g_tl_layer_color_cache.clear();
     g_tl_scroll_cache.release_all();
+    g_timeline_gpu.invalidate_sources();
     g_gpu_playback.release_all(g_d3d11_presenter, false);
     g_gpu_bicubic.reset_caches();
 }
@@ -9513,7 +9710,9 @@ static void gen_cb_on_deactivate() {
     g_autobench.stop();
     g_wmpaint_sampler.stop_and_wait();
     // Release Engine 82 VRAM BEFORE shutting down D3D11FlipPresenter's shared ID3D11Device!
-    // P0-3 teardown order: GpuPlayback.release_all -> CompositionHost.unmount_all -> presenter.shutdown
+    // P0-3 teardown order: TimelineGpu.shutdown -> GpuPlayback.release_all -> CompositionHost.unmount_all
+    // -> presenter.shutdown
+    g_timeline_gpu.shutdown();
     g_gpu_playback.release_all(g_d3d11_presenter, false);
     g_composition_host.unmount_all(false);
     g_d3d11_presenter.shutdown(false);
@@ -11991,6 +12190,15 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
             }
         }
+        // Engine 83 PR 2: settle / watchdog heartbeat + settings poll, throttled to ~16 ms (thread timer covers idle).
+        {
+            static uint64_t s_e83_last_ms = 0ULL;
+            const uint64_t now_e = GetTickCount64();
+            if (now_e >= s_e83_last_ms + 16ULL) {
+                s_e83_last_ms = now_e;
+                e83_tick_from_msg(now_e);
+            }
+        }
         // Lightweight UI-thread idle VRAM reclaim check (throttled to once every 5s -> ~2ns fast-path!)
         {
             static uint64_t s_last_vram_reclaim_ms = 0ULL;
@@ -12681,6 +12889,7 @@ static BOOL WINAPI iat_DestroyWindow(HWND hWnd) {
     if (hWnd) {
         // P1-10: release every CompositionHost layer + target on this HWND (main frame or a floating
         // Timeline) BEFORE the original DestroyWindow.
+        g_timeline_gpu.on_hwnd_destroy(hWnd);   // forget the lease without touching the dying window's views
         g_composition_host.on_hwnd_destroy(hWnd);
         if (hWnd == g_d3d11_presenter.active_hwnd()) {
             g_gpu_playback.release_all(g_d3d11_presenter, false);
@@ -12749,6 +12958,25 @@ static void write_wave_b_stats_file() noexcept {
         std::fprintf(f, "e65_timeline_strip: strip_hits=%llu full_fallbacks=%llu\n",
             static_cast<unsigned long long>(g_tl_ui_turbo.strip_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_tl_ui_turbo.full_fallbacks.load(std::memory_order_relaxed)));
+        {
+            const TimelineGpuStats& e = g_timeline_gpu.stats();
+            auto L = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+            std::fprintf(f, "e83_gpu_timeline: on=%d phase=%u leases=%llu presents=%llu ovl=%llu skip(r=%llu c=%llu) run(r=%llu c=%llu) harvest(r=%llu b=%llu drop=%llu) uploads(r=%llu b=%llu) settles=%llu finish=%llu resume=%llu watchdog=%llu teardown=%llu notify(s=%llu d=%llu q=%llu off=%llu dirty_or=0x%X d0e=%llu d4=%llu inv(d=%llu rk=%llu bk=%llu bc=%llu)) parity(chk=%llu gross=%llu mismatch_px=%llu demote=%llu retry=%llu) budget_ref=%llu dev_rebuild=%llu pfail=%llu gdi_px_saved=%llu idle_rel=%llu vram=%.1fMB present_us(last=%llu max=%llu) gates=0x%X model=%u\n",
+                g_cfg_ext.exp_gpu_timeline ? 1 : 0, static_cast<unsigned>(g_timeline_gpu.phase()),
+                L(e.leases), L(e.presents), L(e.overlay_presents), L(e.skips_ruler), L(e.skips_clip), L(e.runs_ruler), L(e.runs_clip),
+                L(e.harvests_ruler), L(e.harvests_body), L(e.harvest_drops), L(e.ruler_uploads), L(e.body_uploads),
+                L(e.settles), L(e.handoff_finishes), L(e.handoff_resumes), L(e.watchdog_fires), L(e.teardowns),
+                L(e.notify_scroll), L(e.notify_dirty), L(e.notify_queued), L(e.notify_offthread),
+                static_cast<unsigned>(e.dirty_leased_or.load(std::memory_order_relaxed)),
+                L(e.dirty_0e), L(e.dirty_other4),
+                L(e.inv_dirty), L(e.inv_rkey), L(e.inv_bkey), L(e.inv_bcache),
+                L(e.parity_checks), L(e.parity_gross), L(e.parity_mismatch_px), L(e.parity_demotions), L(e.parity_retries),
+                L(e.budget_refusals), L(e.device_rebuilds), L(e.present_fails), L(e.gdi_px_saved), L(e.idle_releases),
+                static_cast<double>(e.vram_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                L(e.present_us_last), L(e.present_us_max),
+                static_cast<unsigned>(e.last_gates.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(e.coord_model.load(std::memory_order_relaxed)));
+        }
         std::fprintf(f, "e66_icc_trc_cache: hits=%llu misses=%llu\n",
             static_cast<unsigned long long>(g_icc_trc_turbo.hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_icc_trc_turbo.misses.load(std::memory_order_relaxed)));
@@ -14113,6 +14341,12 @@ static void __fastcall detour_mipmap_downsample_8bit(
 
 static void __fastcall detour_tl_playhead_invalidate(void* panel, int32_t update_flag) {
     g_tl_scroll_cache.bump_epoch();
+    if (g_timeline_gpu.engaged()) {
+        // Engine 83 PR 2 (P1-4): no Engine 65 strip invalidation while the GPU Timeline owns the draws.
+        g_tl_ui_turbo.reset_tracking();
+        g_orig_tl_inv_playhead(panel, update_flag);
+        return;
+    }
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_timeline_ui_turbo) {
         const bool is_playing = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
         const uint64_t fbits = timeline_3d_state().read_frame_bits_seh(is_playing, true);
@@ -14917,6 +15151,7 @@ static void initialize_once() {
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
     g_brush_size_lock.init(base);
@@ -16363,6 +16598,39 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     } else {
         log_init("[CSP-Turbo v3.7.51] Engine 80 SKIPPED: prologue mismatch.");
     }
+    // Engine 83 PR 2: notify-only Timeline hooks (Gate G-TL Q6 windows: ScrollImpl 15 B, UpdateDirtyFlags 14 B).
+    if (g_sym_table.require_engine("Engine 83 (GPU Timeline)",
+            {"PWTrackListView::ScrollImpl", "PWTimeLineView::UpdateDirtyFlags", "PWTrackClipView::Draw",
+             "PWTimeControllBarView::Draw"},
+            {"PWView::GetLocalRect", "PWView::ConvertToWindow", "PWView::GetRootView", "PWView::Invalidate",
+             "SharedPtr::Dtor", "TileAcc::Ctor", "TileAcc::Dtor", "TileAcc::LockRect", "TileAcc::Seek",
+             "PWOffscreen::IsTileAllocated", "PWOffscreen::GetDefaultAlpha",
+             "PWTimeLineModelReader::GetCurrentFrame", "PWTimeLineModelReader::GetFrameIndicatorMode",
+             "PWTimeLineModelReader::GetStartFrame", "PWTimeLineModelReader::GetEndFrame"},
+            {"PWApplicationColor"},
+            {"PWSash.win_px", "PWSash.win_ctrl"},
+            {},
+            is_hot_reload ? nullptr : &log_init))
+    {
+        const bool ok_sc = install_sym_hook(g_tl_scroll_impl_hook, base, "PWTrackListView::ScrollImpl",
+            reinterpret_cast<void*>(&detour_tl_scroll_impl), kRvaTlScrollImpl, kPrologueTlScrollImpl, sizeof(kPrologueTlScrollImpl));
+        const bool ok_df = install_sym_hook(g_tl_update_dirty_hook, base, "PWTimeLineView::UpdateDirtyFlags",
+            reinterpret_cast<void*>(&detour_tl_update_dirty_flags), kRvaTlUpdateDirtyFlags, kPrologueTlUpdateDirtyFlags, sizeof(kPrologueTlUpdateDirtyFlags));
+        if (ok_sc) g_orig_tl_scroll_impl  = reinterpret_cast<TlScrollImplFn>(g_tl_scroll_impl_hook.trampoline());
+        if (ok_df) g_orig_tl_update_dirty = reinterpret_cast<TlUpdateDirtyFlagsFn>(g_tl_update_dirty_hook.trampoline());
+        if (ok_sc && ok_df) {
+            ++active;
+            if (!is_hot_reload) {
+                log_init("[CSP-Turbo v1.0.4] Engine 83 ACTIVE (Experimental): GPU Timeline (ScrollImpl 0x323FC30 / UpdateDirtyFlags 0x2E02BE0).");
+            }
+        } else {
+            if (ok_sc) g_tl_scroll_impl_hook.uninstall();
+            if (ok_df) g_tl_update_dirty_hook.uninstall();
+            g_orig_tl_scroll_impl = nullptr;
+            g_orig_tl_update_dirty = nullptr;
+            if (!is_hot_reload) log_init("[CSP-Turbo v1.0.4] Engine 83 SKIPPED: prologue mismatch.");
+        }
+    }
     // Engine 50 (v3.5.9): Zero-Div Fast ViewportBilinear1Px (0x143423AA0)
     if (install_sym_hook(g_viewport_bilinear_1px_hook, base, "ViewportBilinear1Px", reinterpret_cast<void*>(&detour_viewport_bilinear_1px), kRvaViewportBilinear1Px, kPrologueViewportBilinear1Px, sizeof(kPrologueViewportBilinear1Px))) {
         g_orig_viewport_bilinear_1px = reinterpret_cast<ViewportBilinear1PxFn>(g_viewport_bilinear_1px_hook.trampoline());
@@ -17029,6 +17297,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
     g_brush_size_lock.init(base);
@@ -17162,6 +17431,7 @@ static void on_dll_process_detach(bool process_terminating) {
             stop_turbo_sounds_on_unload();
             g_autobench.stop();
             g_wmpaint_sampler.stop_and_wait();
+            g_timeline_gpu.shutdown_under_loader_lock();   // no Commit / no CSP calls under the loader lock
             g_gpu_playback.release_all(g_d3d11_presenter, false);
             comp_host_detach_under_loader_lock();
             g_d3d11_presenter.shutdown(false);
