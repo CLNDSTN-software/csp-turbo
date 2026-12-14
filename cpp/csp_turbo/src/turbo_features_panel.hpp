@@ -1599,6 +1599,9 @@ private:
         kWChkExpGpuTimeline,
         // v1.0.4 Experimental (Tools / Animation and Timeline): Remember timeline view between tabs
         kWChkExpTlViewMemory,
+        // v1.0.4 Experimental (Performance / Animation playback): render details beside CSP's playback FPS box
+        // (control id appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
+        kWChkExpFpsRenderDetails,
     };
 
     enum EditId : int {
@@ -2544,8 +2547,9 @@ private:
                                (get_checkbox_value(kWChkPlayTimer) ? 1 : 0) +
                                (get_checkbox_value(kWChkPlayVsync) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpTimelineUiSuite) ? 1 : 0) +
-                               (get_checkbox_value(kWChkExpGpuTimeline) ? 1 : 0);
-                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, 5, g0)) {
+                               (get_checkbox_value(kWChkExpGpuTimeline) ? 1 : 0) +
+                               (get_checkbox_value(kWChkExpFpsRenderDetails) ? 1 : 0);
+                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, 6, g0)) {
                     add_chk(kWChkExpGpuPlayback, L"GPU playback renderer", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"Composites animation frames on your GPU for instant playback without CPU pre-rendering. Turn off if a layer blends wrong or GPU memory is tight.", ix, y, iw, 22, 6);
 
@@ -2559,7 +2563,10 @@ private:
                     add_help(L"Syncs frames to your monitor. Turn off if playback feels capped with monitors of different refresh rates.", ix, y, iw, 22, 6);
 
                     add_chk(kWChkExpTimelineUiSuite, L"Fast Timeline drawing", ix, y, iw, true /* experimental */); y += 20;
-                    add_help(L"Turn off if ruler ticks or cel names look clipped or stale.", ix, y, iw, 22, 4);
+                    add_help(L"Turn off if ruler ticks or cel names look clipped or stale.", ix, y, iw, 22, 6);
+
+                    add_chk(kWChkExpFpsRenderDetails, L"Show render details next to FPS", ix, y, iw, true /* experimental */); y += 20;
+                    add_help(L"Shows render mode, frame time, and GPU details beside Clip Studio Paint's playback FPS box.", ix, y, iw, 22, 4);
                     end_section(g0);
                 }
             }
@@ -2771,6 +2778,7 @@ private:
             case kWChkExpGpuBicubic:               return live_ext().exp_gpu_bicubic_resample;
             case kWChkExpGpuPlayback:              return live_ext().exp_gpu_playback;
             case kWChkExpGpuTimeline:              return live_ext().exp_gpu_timeline;
+            case kWChkExpFpsRenderDetails:         return live_ext().exp_fps_render_details;
             case kWChkExpViewportSuite: {
                 const auto& e = live_ext();
                 return e.exp_viewport_bilinear_scanline || e.exp_viewport_120fps_pacer ||
@@ -2937,6 +2945,7 @@ private:
             case kWChkExpGpuBicubic:               if (auto* e = live_ext_mut()) e->exp_gpu_bicubic_resample = !e->exp_gpu_bicubic_resample; break;
             case kWChkExpGpuPlayback:              if (auto* e = live_ext_mut()) e->exp_gpu_playback = !e->exp_gpu_playback; break;
             case kWChkExpGpuTimeline:              if (auto* e = live_ext_mut()) e->exp_gpu_timeline = !e->exp_gpu_timeline; break;
+            case kWChkExpFpsRenderDetails:         if (auto* e = live_ext_mut()) e->exp_fps_render_details = !e->exp_fps_render_details; break;
             case kWChkExpViewportSuite: {
                 if (auto* e = live_ext_mut()) {
                     const bool nv = !get_checkbox_value(kWChkExpViewportSuite);

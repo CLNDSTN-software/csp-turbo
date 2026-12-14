@@ -51,6 +51,7 @@
 #include "empty_layer_eye.hpp"
 #include "csp_tool_vdata_resolver.hpp"
 #include "hot_reload.hpp"
+#include "fps_render_details.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10763,6 +10764,208 @@ static int32_t __fastcall detour_pwoff_composite_rect(
                                   blend_mode, opacity, flags, use_color, color_ptr, use_mask, mask_ptr);
 }
 
+// ============================================================================
+// FPS Render Details (v1.0.4, Experimental / Performance -> Animation playback)
+//   PWCanvasView::OnDraw (0x142AD8AC0) draws CSP's playback readout AFTER CanvasViewRenderer::Paint:
+//     1. PWOffscreen::FillRect  grey pill RGBA(0x66, 0x66, 0x66, 0xAA)   -> captured below
+//     2. PWFont::DrawTextCore   white "%0.1f fps" text inside that pill   -> details drawn right after it
+//   The details pill sits flush LEFT of CSP's pill with CSP's own font, colors and padding. GPU frames
+//   record it on the D3D11 overlay (pill above guides, text above pills); CPU frames draw it with CSP's
+//   own FillRect / DrawTextCore trampolines onto window_off. Nothing is drawn when CSP's readout is off,
+//   in Stock Mode, or when the option is unchecked.
+// ============================================================================
+struct FpsPillCapture {
+    void*    off   = nullptr;
+    int32_t  rc[4]{};
+    alignas(16) uint8_t rgb[16]{};   // CSP's own PWRGBColor bytes (R@3, G@7, B@11)
+    alignas(16) uint8_t alp[16]{};   // CSP's own alpha bytes (A@3)
+    uint64_t tick  = 0;
+    bool     valid = false;
+};
+static thread_local FpsPillCapture        tl_fps_pill{};
+static thread_local fps_details::Sample   tl_fps_sample{};
+static thread_local uint64_t              tl_fps_sample_seq       = 0;
+static thread_local uint64_t              tl_fps_sample_tick      = 0;
+static thread_local uint64_t              tl_fps_consumed_seq     = 0;
+static thread_local fps_details::Smoother tl_fps_smoother{};
+static thread_local bool                  tl_in_fps_details       = false;
+static thread_local bool                  tl_fps_cpu_pill_pending = false;
+static thread_local uint64_t              tl_fps_prev_frames      = 0;
+static thread_local uint64_t              tl_fps_prev_reuses      = 0;
+static thread_local uint64_t              tl_fps_prev_tiles       = 0;
+static thread_local uint64_t              tl_fps_prev_mat_calls   = 0;
+static thread_local uint64_t              tl_fps_prev_e82_tick    = 0;
+// Fitted layout cache: re-measure only when the shown text, CSP's pill, font or the clip changes.
+struct FpsDetailsLayout {
+    uint64_t gen = 0;
+    int32_t  fps_rc[4]{};
+    int32_t  clip[4]{};
+    float    fps_x = 0.0f;
+    int32_t  flags1 = 0, flags2 = 0, is_vert = 0;
+    void*    gp_font = nullptr;
+    HFONT    hfont   = nullptr;
+    int32_t  fps_len = 0;
+    bool     valid = false;
+    bool     ok    = false;
+    fps_details::PillGeom geom{};
+    wchar_t  text[96]{};
+    int32_t  len = 0;
+};
+static thread_local FpsDetailsLayout tl_fps_layout{};
+static std::atomic<uint64_t> g_fps_details_gpu_draws{0};
+static std::atomic<uint64_t> g_fps_details_cpu_draws{0};
+static std::atomic<uint64_t> g_fps_details_fit_fails{0};
+static std::atomic<uint64_t> g_fps_details_invalidates{0};
+
+static inline bool fps_details_enabled() noexcept {
+    return fps_details::feature_active(g_live_enabled.load(std::memory_order_relaxed), g_cfg_ext.exp_fps_render_details);
+}
+
+static void fps_details_capture_pill_seh(
+    void* offscreen, const int32_t* rect, const void* rgb_color, const void* alpha_color
+) noexcept {
+    __try {
+        const auto* r = reinterpret_cast<const uint8_t*>(rgb_color);
+        const auto* a = reinterpret_cast<const uint8_t*>(alpha_color);
+        if (r[3] != 0x66u || r[7] != 0x66u || r[11] != 0x66u || a[3] != 0xAAu) return;
+        if (rect[2] <= rect[0] || rect[3] <= rect[1]) return;
+        tl_fps_pill.off = offscreen;
+        tl_fps_pill.rc[0] = rect[0]; tl_fps_pill.rc[1] = rect[1];
+        tl_fps_pill.rc[2] = rect[2]; tl_fps_pill.rc[3] = rect[3];
+        std::memset(tl_fps_pill.rgb, 0, sizeof(tl_fps_pill.rgb));
+        std::memset(tl_fps_pill.alp, 0, sizeof(tl_fps_pill.alp));
+        std::memcpy(tl_fps_pill.rgb, r, 12u);
+        std::memcpy(tl_fps_pill.alp, a, 4u);
+        tl_fps_pill.tick  = GetTickCount64();
+        tl_fps_pill.valid = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        tl_fps_pill.valid = false;
+    }
+}
+
+static fps_details::RenderKind fps_details_kind_for_mode(GpuPlaybackController::InteractiveMode m) noexcept {
+    using M = GpuPlaybackController::InteractiveMode;
+    switch (m) {
+        case M::Scrub:     return fps_details::RenderKind::GpuScrub;
+        case M::PanZoom:   return fps_details::RenderKind::GpuPan;
+        case M::LiveBrush: return fps_details::RenderKind::GpuBrush;
+        case M::Playback:
+        default:           return fps_details::RenderKind::GpuPlay;
+    }
+}
+
+// Called once per main-view CanvasViewRenderer::Paint (UI thread) with how that paint was rendered.
+static void fps_details_note_paint(fps_details::RenderKind kind, uint64_t wall_us, bool proof) noexcept {
+    fps_details::Sample s{};
+    s.kind     = kind;
+    s.frame_ms = static_cast<double>(wall_us) / 1000.0;
+    s.proof    = proof;
+    const uint64_t now = GetTickCount64();
+    if (fps_details::is_gpu_e82(kind)) {
+        auto& st = g_gpu_playback.stats;
+        const uint64_t frames = st.frames_rendered.load(std::memory_order_relaxed);
+        const uint64_t reuses = st.same_frame_reuses.load(std::memory_order_relaxed);
+        const uint64_t tiles  = st.tiles_dispatched.load(std::memory_order_relaxed);
+        const uint64_t matc   = st.gp_mat_calls_total.load(std::memory_order_relaxed);
+        const bool have_base = tl_fps_prev_e82_tick != 0 && now >= tl_fps_prev_e82_tick &&
+                               (now - tl_fps_prev_e82_tick) <= 1000ULL && frames >= tl_fps_prev_frames;
+        if (have_base) {
+            const uint64_t d_frames = frames - tl_fps_prev_frames;
+            const uint64_t d_reuses = (reuses >= tl_fps_prev_reuses) ? (reuses - tl_fps_prev_reuses) : 0ULL;
+            s.reuse = d_reuses > 0ULL && d_frames <= d_reuses;
+            if (!s.reuse && d_frames > 0ULL) {
+                s.has_tiles = true;
+                s.tiles = static_cast<uint32_t>(std::min<uint64_t>(
+                    (tiles >= tl_fps_prev_tiles) ? (tiles - tl_fps_prev_tiles) : 0ULL, 999999ULL));
+                const uint64_t tot_us = st.last_total_us.load(std::memory_order_relaxed);
+                if (tot_us > 0ULL) s.frame_ms = static_cast<double>(tot_us) / 1000.0; // GPU frame build + dispatch
+            }
+            if (matc > tl_fps_prev_mat_calls) {
+                s.mat_ms = static_cast<double>(st.gp_mat_us_last.load(std::memory_order_relaxed)) / 1000.0;
+            }
+        }
+        s.has_lod    = true;
+        s.lod        = st.last_lod.load(std::memory_order_relaxed);
+        s.vram_bytes = st.vram_bytes.load(std::memory_order_relaxed);
+        tl_fps_prev_frames    = frames;
+        tl_fps_prev_reuses    = reuses;
+        tl_fps_prev_tiles     = tiles;
+        tl_fps_prev_mat_calls = matc;
+        tl_fps_prev_e82_tick  = now;
+    }
+    tl_fps_sample      = s;
+    tl_fps_sample_tick = now;
+    ++tl_fps_sample_seq;
+}
+
+// RAII probe around detour_canvas_view_paint: times the paint and records how it was rendered.
+struct FpsPaintProbe {
+    bool                    on   = false;
+    bool                    skip = false;
+    fps_details::RenderKind kind = fps_details::RenderKind::Cpu;
+    uint64_t                t0   = 0;
+    explicit FpsPaintProbe(bool is_ui) noexcept {
+        on = is_ui && fps_details_enabled();
+        if (on) t0 = rb_qpc_now();
+    }
+    ~FpsPaintProbe() noexcept {
+        if (!on || skip) return;
+        const uint64_t t1 = rb_qpc_now();
+        const bool gpu = (kind != fps_details::RenderKind::Cpu && kind != fps_details::RenderKind::CpuFallback);
+        fps_details_note_paint(kind, rb_qpc_to_us(t1 >= t0 ? (t1 - t0) : 0ULL),
+                               gpu && tl_gpu_vp.active && tl_gpu_vp.proof_lut_srv != nullptr);
+    }
+    FpsPaintProbe(const FpsPaintProbe&) = delete;
+    FpsPaintProbe& operator=(const FpsPaintProbe&) = delete;
+};
+
+// UI thread, outside WM_PAINT: after playback stops, one full PWWindow invalidate clears a details
+// pill that a CPU frame drew into window_off (GPU overlays vanish with their own frame).
+static void fps_details_maybe_clear_cpu_pill() noexcept {
+    if (!tl_fps_cpu_pill_pending) return;
+    const bool pb_active = g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 || tl_play_start.active;
+    if (pb_active && fps_details_enabled()) return;
+    tl_fps_cpu_pill_pending = false;
+    HWND const h = g_main_pw_hwnd.load(std::memory_order_acquire);
+    if (h && e82_invalidate_pw_window_seh(h, nullptr)) {
+        g_fps_details_invalidates.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+static bool fps_details_read_off_size_seh(const void* off, int32_t& w, int32_t& h) noexcept {
+    __try {
+        const auto* b = reinterpret_cast<const uint8_t*>(off);
+        w = *reinterpret_cast<const int32_t*>(b + 0x60);
+        h = *reinterpret_cast<const int32_t*>(b + 0x64);
+        return w > 0 && h > 0 && w <= 65536 && h <= 65536;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+using FpsPWStrDefFn   = void*(__fastcall*)(void*);
+using FpsPWStrUtf16Fn = void(__fastcall*)(void*, const wchar_t*, int32_t);
+using FpsPWStrDtorFn  = void(__fastcall*)(void*);
+
+static bool fps_details_cpu_draw_seh(
+    void* font_impl, void* dst_off, const int32_t* pill_rc, const uint8_t* rgb, const uint8_t* alp,
+    float tx, float ty, const wchar_t* text, int32_t len, int32_t flags1, int32_t flags2,
+    const void* text_rgb, const void* text_alpha, const int32_t* text_clip,
+    FpsPWStrDefFn fn_def, FpsPWStrUtf16Fn fn_utf16, FpsPWStrDtorFn fn_dtor
+) noexcept {
+    __try {
+        g_orig_pwoff_fill_rect(dst_off, pill_rc, rgb, alp);
+        alignas(16) uint8_t pw_str[64]{};
+        fn_def(pw_str);
+        fn_utf16(pw_str, text, len);
+        g_orig_draw_text_core(font_impl, dst_off, tx, ty, pw_str, flags1, flags2, text_rgb, text_alpha, text_clip);
+        fn_dtor(pw_str);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static int32_t __fastcall detour_pwoff_fill_rect(
     void*          offscreen,
     const int32_t* rect,
@@ -10771,6 +10974,11 @@ static int32_t __fastcall detour_pwoff_fill_rect(
 ) {
     ScopedRbSubTimer rb_sub(&tl_rf.fill_ticks);
     ScopedCanvasViewportOp vp_guard;
+    // FPS Render Details: remember CSP's grey playback-readout pill (RGBA 66,66,66,AA) for the text hook.
+    if (fps_details_enabled() && !tl_in_fps_details && offscreen && rect && rgb_color && alpha_color &&
+        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        fps_details_capture_pill_seh(offscreen, rect, rgb_color, alpha_color);
+    }
     if (tl_gpu_vp.active && offscreen && rect && rgb_color && alpha_color &&
         GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
         const bool is_ov_slot = (tl_gpu_vp.find_overlay_slot(offscreen) >= 0);
@@ -10862,6 +11070,121 @@ static bool read_csp_draw_text_params_seh(
     }
 }
 
+// FPS Render Details: runs right after CSP's own "NN.N fps" text was drawn (GPU-recorded or CPU).
+// Builds (or reuses) the fitted one-line details string and draws its pill + text left of CSP's pill.
+static void fps_details_after_csp_text(
+    bool on_gpu, void* font_impl, void* dst_off, float x, float y,
+    int32_t flags1, int32_t flags2, const void* rgb_color, const void* alpha_color,
+    const CapturedDrawTextParams& cap
+) noexcept {
+    if (tl_in_fps_details || !tl_fps_pill.valid || tl_fps_pill.off != dst_off) return;
+    if (cap.is_vert != 0 || !fps_details::is_csp_fps_readout_text(cap.text, cap.len)) return;
+    const int32_t prc[4] = { tl_fps_pill.rc[0], tl_fps_pill.rc[1], tl_fps_pill.rc[2], tl_fps_pill.rc[3] };
+    if (!(x >= static_cast<float>(prc[0] - 2) && x <= static_cast<float>(prc[2] + 2) &&
+          y >= static_cast<float>(prc[1] - 2) && y <= static_cast<float>(prc[3] + 2))) {
+        return; // text anchor is not inside the captured grey pill: not CSP's FPS readout
+    }
+    tl_fps_pill.valid = false; // one details pill per CSP readout
+    if (!fps_details_enabled()) return;
+    const uint64_t now = GetTickCount64();
+    if (now < tl_fps_pill.tick || (now - tl_fps_pill.tick) > 1000ULL) return;
+
+    struct ReentryGuard {
+        ReentryGuard() noexcept  { tl_in_fps_details = true; }
+        ~ReentryGuard() noexcept { tl_in_fps_details = false; }
+    } reentry_guard;
+    ScopedPureUiOverlayOp ui_scope;
+
+    // 1. Feed the newest paint sample (once per paint) into the EMA / display cadence.
+    if (tl_fps_sample_seq != tl_fps_consumed_seq && now >= tl_fps_sample_tick && (now - tl_fps_sample_tick) <= 1000ULL) {
+        tl_fps_consumed_seq = tl_fps_sample_seq;
+        tl_fps_smoother.update(tl_fps_sample, now, g_cfg_ext.fps_details_refresh_ms);
+    }
+    if (!tl_fps_smoother.has_display()) return;
+
+    // 2. Viewport clip: GPU frames use the presented canvas clip, CPU frames the window_off bounds
+    //    (narrowed by CSP's own clip when it is wider than the pill, i.e. a view clip).
+    int32_t clip[4]{};
+    if (on_gpu) {
+        clip[0] = tl_gpu_vp.clip_x0; clip[1] = tl_gpu_vp.clip_y0;
+        clip[2] = tl_gpu_vp.clip_x1; clip[3] = tl_gpu_vp.clip_y1;
+    } else {
+        int32_t ow = 0, oh = 0;
+        if (!fps_details_read_off_size_seh(dst_off, ow, oh)) return;
+        clip[0] = 0; clip[1] = 0; clip[2] = ow; clip[3] = oh;
+    }
+    if (cap.has_clip && cap.clip[0] < prc[0] && cap.clip[2] >= prc[2] &&
+        cap.clip[1] <= prc[1] && cap.clip[3] >= prc[3]) {
+        clip[0] = std::max(clip[0], cap.clip[0]); clip[1] = std::max(clip[1], cap.clip[1]);
+        clip[2] = std::min(clip[2], cap.clip[2]); clip[3] = std::min(clip[3], cap.clip[3]);
+    }
+    if (clip[2] <= clip[0] || clip[3] <= clip[1]) return;
+
+    // 3. Fit: drop trailing tokens until the pill fits left of CSP's pill inside the clip.
+    auto& lay = tl_fps_layout;
+    const bool same =
+        lay.valid && lay.gen == tl_fps_smoother.gen() &&
+        std::memcmp(lay.fps_rc, prc, sizeof(prc)) == 0 && std::memcmp(lay.clip, clip, sizeof(clip)) == 0 &&
+        lay.fps_x == x && lay.flags1 == flags1 && lay.flags2 == flags2 && lay.is_vert == cap.is_vert &&
+        lay.gp_font == cap.gp_font && lay.hfont == cap.hfont && lay.fps_len == cap.len;
+    if (!same) {
+        lay.valid = true;
+        lay.ok    = false;
+        lay.gen   = tl_fps_smoother.gen();
+        std::memcpy(lay.fps_rc, prc, sizeof(prc));
+        std::memcpy(lay.clip, clip, sizeof(clip));
+        lay.fps_x = x; lay.flags1 = flags1; lay.flags2 = flags2; lay.is_vert = cap.is_vert;
+        lay.gp_font = cap.gp_font; lay.hfont = cap.hfont; lay.fps_len = cap.len;
+        int32_t f0 = 0, fy0 = 0, f1 = 0, fy1 = 0;
+        if (g_d3d11_presenter.measure_overlay_text(cap.text, cap.len, flags1, flags2, cap.is_vert,
+                                                   cap.gp_font, cap.hfont, f0, fy0, f1, fy1)) {
+            const auto& disp = tl_fps_smoother.display();
+            for (int32_t tokens = fps_details::token_count(disp); tokens >= 1; --tokens) {
+                lay.len = fps_details::format(disp, tokens, fps_details::kDefaultMaxChars, lay.text, 96u);
+                if (lay.len <= 0) break;
+                int32_t o0 = 0, oy0 = 0, o1 = 0, oy1 = 0;
+                if (!g_d3d11_presenter.measure_overlay_text(lay.text, lay.len, flags1, flags2, cap.is_vert,
+                                                            cap.gp_font, cap.hfont, o0, oy0, o1, oy1)) {
+                    break;
+                }
+                lay.geom = fps_details::place_left_of(prc, x, f0, f1, o0, o1, clip);
+                if (lay.geom.ok) { lay.ok = true; break; }
+            }
+        }
+        if (!lay.ok) g_fps_details_fit_fails.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!lay.ok) return;
+
+    const auto& g = lay.geom;
+    const int32_t pill_rc[4] = { g.x0, g.y0, g.x1, g.y1 };
+    const int32_t text_clip[4] = {
+        std::max(g.x0, clip[0]), std::max(g.y0, clip[1]), std::min(g.x1, clip[2]), std::min(g.y1, clip[3])
+    };
+    if (on_gpu) {
+        const bool rect_ok = g_d3d11_presenter.record_gpu_overlay_rect(
+            pill_rc[0], pill_rc[1], pill_rc[2], pill_rc[3],
+            tl_fps_pill.rgb[3], tl_fps_pill.rgb[7], tl_fps_pill.rgb[11], tl_fps_pill.alp[3], dst_off, true);
+        if (rect_ok && g_d3d11_presenter.record_gpu_overlay_text(
+                g.text_x, y, text_clip, lay.text, lay.len, flags1, flags2, cap.is_vert,
+                cap.gp_font, cap.hfont, cap.r, cap.g, cap.b, cap.a, dst_off)) {
+            g_fps_details_gpu_draws.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    const FpsPWStrDefFn   s_fn_def   = g_sym_table.helper_fn<FpsPWStrDefFn>("PWString::CtorDefault");
+    const FpsPWStrUtf16Fn s_fn_utf16 = g_sym_table.helper_fn<FpsPWStrUtf16Fn>("PWString::AssignUtf16");
+    const FpsPWStrDtorFn  s_fn_dtor  = g_sym_table.helper_fn<FpsPWStrDtorFn>("PWString::Dtor");
+    if (!s_fn_def || !s_fn_utf16 || !s_fn_dtor || !g_orig_pwoff_fill_rect || !g_orig_draw_text_core) return;
+    if (fps_details_cpu_draw_seh(font_impl, dst_off, pill_rc, tl_fps_pill.rgb, tl_fps_pill.alp,
+                                 g.text_x, y, lay.text, lay.len, flags1, flags2, rgb_color, alpha_color, text_clip,
+                                 s_fn_def, s_fn_utf16, s_fn_dtor)) {
+        g_fps_details_cpu_draws.fetch_add(1, std::memory_order_relaxed);
+        if (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 || tl_play_start.active) {
+            tl_fps_cpu_pill_pending = true;
+        }
+    }
+}
+
 static void __fastcall detour_draw_overlay_text(
     void*          font_impl,
     void*          dst_off,
@@ -10907,12 +11230,25 @@ static void __fastcall detour_draw_overlay_text(
                         x, y, use_clip, cap.text, cap.len, flags1, flags2, cap.is_vert,
                         cap.gp_font, cap.hfont, cap.r, cap.g, cap.b, cap.a, dst_off)) {
                     g_gpu_vp_ov_txts.fetch_add(1, std::memory_order_relaxed);
+                    if (tl_fps_pill.valid && tl_fps_pill.off == dst_off) {
+                        fps_details_after_csp_text(true, font_impl, dst_off, x, y, flags1, flags2, rgb_color, alpha_color, cap);
+                    }
                     return; // GPU renders viewport overlay text (e.g. "%0.1f fps") directly above the pill!
                 }
             }
         }
     }
     g_orig_draw_text_core(font_impl, dst_off, x, y, pw_str, flags1, flags2, rgb_color, alpha_color, clip_rc);
+    // FPS Render Details (CPU / stock-render frames): CSP's readout went to window_off on the CPU, so
+    // the details pill does too, via the same FillRect / DrawTextCore trampolines (never re-enters this hook).
+    if (tl_fps_pill.valid && tl_fps_pill.off == dst_off && !tl_in_fps_details &&
+        font_impl && pw_str && rgb_color && alpha_color &&
+        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        CapturedDrawTextParams fps_cap{};
+        if (read_csp_draw_text_params_seh(font_impl, pw_str, rgb_color, alpha_color, clip_rc, fps_cap)) {
+            fps_details_after_csp_text(false, font_impl, dst_off, x, y, flags1, flags2, rgb_color, alpha_color, fps_cap);
+        }
+    }
 }
 
 static int32_t __fastcall detour_prop_bag_get_int32(const void* bag, int32_t key, int32_t* out_val) {
@@ -11561,6 +11897,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
     g_gpu_vp_calls.fetch_add(1, std::memory_order_relaxed);
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const bool is_ui = (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
+    FpsPaintProbe fps_probe(is_ui); // FPS Render Details: times this paint & records GPU/CPU mode on exit
 
     // Engine 82 (Experimental): Full GPU Playback & Interactive Compositor (Playback, Scrub, Pan/Zoom/Rotate, Live Brush)
     // Tracks the active main CanvasViewRenderer on idle paints, renders eligible frames directly on the GPU
@@ -11664,6 +12001,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             tl_gp_expect_settle_blit = true;
         }
         if (verdict == GpuPlaybackController::PaintVerdict::BypassCpuPaint) {
+            fps_probe.kind = fps_details_kind_for_mode(req_mode);
             capture_smart_fill_viewport_transform_seh(self, canvas_dc);
             tl_gpu_vp = gp_vp;
             tl_gpu_vp_stamp_ms = GetTickCount64();
@@ -11671,7 +12009,11 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             return;
         }
         if (verdict == GpuPlaybackController::PaintVerdict::SkipSecondary) {
+            fps_probe.skip = true; // Navigator sub-view: never the view that draws the FPS readout
             return;
+        }
+        if (req_mode == GpuPlaybackController::InteractiveMode::Playback && g_gpu_playback.is_enabled()) {
+            fps_probe.kind = fps_details::RenderKind::CpuFallback; // GPU playback asked, scene stayed on CPU
         }
     }
     const bool gpu_ready = g_d3d11_presenter.has_gpu_vp_ready();
@@ -11716,6 +12058,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
                 capture_smart_fill_viewport_transform_seh(self, canvas_dc);
                 release_boost_sp_ctrl_exact(lvl_ctrl);
                 tl_gpu_vp = p;
+                fps_probe.kind = fps_details::RenderKind::GpuVp;
                 g_d3d11_presenter.begin_gpu_vp_overlay_capture();
                 g_gpu_vp_last_bypass_ms.store(GetTickCount64(), std::memory_order_release);
                 g_gpu_vp_last_clip_rc = RECT{ p.clip_x0, p.clip_y0, p.clip_x1, p.clip_y1 };
@@ -12403,6 +12746,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
                 }
             }
+            fps_details_maybe_clear_cpu_pill();
             if (tl_rf.active) {
                 tl_rf.active = false;
                 tl_in_gpu_vp_cpu_frame = false;
@@ -14160,7 +14504,7 @@ static void write_wave_b_stats_file() noexcept {
                 const double r72_all = t72 ? (static_cast<double>(g_e72_present_us.load(std::memory_order_relaxed)) / (static_cast<double>(t72) * 1000.0)) : 0.0;
                 const double c72_lg  = l72 ? (static_cast<double>(g_e72_large_copy_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
                 const double r72_lg  = l72 ? (static_cast<double>(g_e72_large_pres_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
-                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f\n",
+                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f | fps_details: gpu=%llu cpu=%llu fit_fail=%llu inval=%llu txt_cache=%llu/%llu\n",
                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_d3d11_presenter.active_hwnd())),
                     g_d3d11_presenter.query_dcomp_hz(),
                     static_cast<unsigned long long>(l72), c72_lg, r72_lg, c72_lg + r72_lg,
@@ -14184,7 +14528,13 @@ static void write_wave_b_stats_file() noexcept {
                     static_cast<unsigned long long>(g_d3d11_presenter.stale_vp_guards_count()),
                     g_d3d11_presenter.has_gpu_vp_ready() ? 1 : 0,
                     g_gpu_vp_rej_mask.load(std::memory_order_relaxed),
-                    static_cast<double>(g_gpu_vp_last_dpi_x1000.load(std::memory_order_relaxed)) / 1000.0);
+                    static_cast<double>(g_gpu_vp_last_dpi_x1000.load(std::memory_order_relaxed)) / 1000.0,
+                    static_cast<unsigned long long>(g_fps_details_gpu_draws.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_fps_details_cpu_draws.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_fps_details_fit_fails.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_fps_details_invalidates.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_d3d11_presenter.text_sprite_cache_hits()),
+                    static_cast<unsigned long long>(g_d3d11_presenter.text_sprite_cache_hits() + g_d3d11_presenter.text_sprite_cache_misses()));
                 {
                     uint32_t td_un = 0; double td_p50 = 0.0, td_p90 = 0.0;
                     g_topdown_tracer.get_unique_p50_p90(td_un, td_p50, td_p90);
