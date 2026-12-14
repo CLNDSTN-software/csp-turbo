@@ -13289,11 +13289,12 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
                 gs.gp_proof_max_err.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu)\n",
+            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu)\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
                 gs.gp_lod_capped.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_scrub_preview_lod_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_blank_white_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_hidpi_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_large_canvas_frames.load(std::memory_order_relaxed)),

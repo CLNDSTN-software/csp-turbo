@@ -1717,6 +1717,16 @@ inline uint64_t hash_3d_affine_0834_transform(
     return out ? out : 1ULL;
 }
 
+inline uint64_t combine_3d_0834_hashes(uint64_t acc, int hop, uint64_t node_h) noexcept {
+    if (node_h == 0ULL) return 0ULL;
+    DualHasher128 h;
+    h.add_u64(acc ? acc : 0x3D834C4A1ULL);
+    h.add_u32(static_cast<uint32_t>(hop));
+    h.add_u64(node_h);
+    const uint64_t out = h.a ^ (h.b * 0x9E3779B97F4A7C15ULL);
+    return out ? out : 1ULL;
+}
+
 class Render3DLayerTileCache {
 public:
     using Int1Fn       = int32_t(__fastcall*)(void*);
@@ -2153,10 +2163,35 @@ public:
 private:
     uint64_t read_layer_0834_hash_seh(void* layer_ptr) const noexcept {
         if (!layer_ptr || !fn_get_prop_sp_ || !fn_sp_dtor_) return 0ULL;
-        uint64_t out_h = 0ULL;
+        uint64_t acc_h = 0ULL;
+        int      found_count = 0;
+        bool     reached_root = false;
         __try {
+            const auto* lb0 = reinterpret_cast<const uint8_t*>(layer_ptr);
+            const int32_t self_pos_x = *reinterpret_cast<const int32_t*>(lb0 + 0x180);
+            const int32_t self_pos_y = *reinterpret_cast<const int32_t*>(lb0 + 0x184);
+            const uint64_t self_pos_tag =
+                (static_cast<uint64_t>(static_cast<uint32_t>(self_pos_x)) << 32) |
+                static_cast<uint64_t>(static_cast<uint32_t>(self_pos_y));
+            acc_h = combine_3d_0834_hashes(0ULL, -1, self_pos_tag ? self_pos_tag : 1ULL);
+
             void* cur = layer_ptr;
-            for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
+            for (int hop = 0; hop < 16 && cur != nullptr; ++hop) {
+                // Reject if any ancestor is an enabled 2D Camera folder (PropID 0x0A8C, enabled via 0x0AA0 != 0)
+                // so animated 2D camera pans/zooms always fall back to exact per-frame keying.
+                MacroTile3DRenderer::RawSharedPtr sp_cam{ nullptr, nullptr };
+                const int32_t ok_cam = fn_get_prop_sp_(cur, 0x0A8C, &sp_cam);
+                if (ok_cam != 0 && sp_cam.ptr) {
+                    fn_sp_dtor_(&sp_cam);
+                    int32_t cam_en = 1;
+                    if (!fn_get_prop_int_ || fn_get_prop_int_(cur, 0x0AA0, &cam_en) == 0 || cam_en != 0) {
+                        return 0ULL;
+                    }
+                } else if (sp_cam.ptr || sp_cam.ctrl) {
+                    fn_sp_dtor_(&sp_cam);
+                }
+
+                // Fold EVERY 0x0834 transform along the entire ancestor chain (never stop at the first inner folder!).
                 MacroTile3DRenderer::RawSharedPtr sp_xf{ nullptr, nullptr };
                 const int32_t ok_xf = fn_get_prop_sp_(cur, 0x0834, &sp_xf);
                 if (ok_xf != 0 && sp_xf.ptr) {
@@ -2168,23 +2203,34 @@ private:
                     std::memcpy(core12,  xf + 0x40,  sizeof(core12));
                     std::memcpy(&angle,  xf + 0x258, sizeof(angle));
                     std::memcpy(submat6, xf + 0x2B0, sizeof(submat6));
-                    const auto* lb = reinterpret_cast<const uint8_t*>(layer_ptr);
-                    const int32_t pos_x = *reinterpret_cast<const int32_t*>(lb + 0x180);
-                    const int32_t pos_y = *reinterpret_cast<const int32_t*>(lb + 0x184);
-                    out_h = hash_3d_affine_0834_transform(mode, core12, angle, submat6, pos_x, pos_y);
+                    const auto* cb_pos = reinterpret_cast<const uint8_t*>(cur);
+                    const int32_t pos_x = *reinterpret_cast<const int32_t*>(cb_pos + 0x180);
+                    const int32_t pos_y = *reinterpret_cast<const int32_t*>(cb_pos + 0x184);
+                    const uint64_t node_h = hash_3d_affine_0834_transform(mode, core12, angle, submat6, pos_x, pos_y);
                     fn_sp_dtor_(&sp_xf);
-                    return out_h;
+                    if (node_h == 0ULL) return 0ULL; // non-affine (mode 2/3 or perspective) -> exact per-frame key
+                    acc_h = combine_3d_0834_hashes(acc_h, hop, node_h);
+                    ++found_count;
+                } else if (sp_xf.ptr || sp_xf.ctrl) {
+                    fn_sp_dtor_(&sp_xf);
                 }
-                if (sp_xf.ptr || sp_xf.ctrl) fn_sp_dtor_(&sp_xf);
+
                 const auto* cb  = reinterpret_cast<const uint8_t*>(cur);
                 const auto* rep = *reinterpret_cast<const uint8_t* const*>(cb + g_csp_structs.pwlayer_parent_ctrl);
-                if (!rep || *reinterpret_cast<const int32_t*>(rep + 8) <= 0) break;
+                if (!rep || *reinterpret_cast<const int32_t*>(rep + 8) <= 0) {
+                    reached_root = true;
+                    break;
+                }
                 cur = *reinterpret_cast<void* const*>(cb + g_csp_structs.pwlayer_parent_px);
+                if (!cur) {
+                    reached_root = true;
+                    break;
+                }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            out_h = 0ULL;
+            return 0ULL;
         }
-        return out_h;
+        return (reached_root && found_count > 0 && acc_h != 0ULL) ? acc_h : 0ULL;
     }
 
     bool inspect_layer_kf_seh(
@@ -2238,7 +2284,9 @@ private:
         if (faulted) return true;
         out_has_own_840    = (ret != 0 && kf != 0);
         out_has_anc_or_83f = (ret83f != 0 && kf83f != 0) || (anc_kf != 0);
-        if (!out_has_own_840 && out_has_anc_or_83f) {
+        // Only key by ancestor 0x0834 transform hashes when an ancestor actually has 0x0840 keyframes;
+        // if 0x083F is set with anc_kf == 0, fall back to exact per-frame keying.
+        if (!out_has_own_840 && anc_kf != 0) {
             out_xf_hash = read_layer_0834_hash_seh(layer_ptr);
         }
         return out_has_own_840 || out_has_anc_or_83f;
