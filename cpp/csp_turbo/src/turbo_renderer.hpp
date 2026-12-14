@@ -135,6 +135,40 @@ struct ScopedYieldLock {
 
 static_assert(sizeof(ScopedYieldLock) == 16, "ScopedYieldLock must be 16 bytes");
 
+inline std::atomic<uint64_t>& e24_slow_waits_50ms() noexcept {
+    static std::atomic<uint64_t> s_cnt{0ULL};
+    return s_cnt;
+}
+
+inline std::atomic<uint64_t>& e24_max_wait_us() noexcept {
+    static std::atomic<uint64_t> s_max{0ULL};
+    return s_max;
+}
+
+inline uint64_t e24_qpc_now() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return static_cast<uint64_t>(li.QuadPart);
+}
+
+inline uint64_t e24_qpc_to_us(uint64_t dt_ticks) noexcept {
+    static const uint64_t s_freq = []() noexcept {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0) ? static_cast<uint64_t>(f.QuadPart) : 10000000ULL;
+    }();
+    return (dt_ticks * 1000000ULL) / s_freq;
+}
+
+inline void e24_note_slow_wait(uint64_t wait_us) noexcept {
+    if (wait_us < 50000ULL) return;
+    e24_slow_waits_50ms().fetch_add(1ULL, std::memory_order_relaxed);
+    uint64_t prev = e24_max_wait_us().load(std::memory_order_relaxed);
+    while (wait_us > prev &&
+           !e24_max_wait_us().compare_exchange_weak(prev, wait_us, std::memory_order_relaxed)) {
+    }
+}
+
 inline ScopedYieldLock* ttas_spinlock_acquire(
     ScopedYieldLock* self,
     int32_t*         mutex,
@@ -174,6 +208,7 @@ inline ScopedYieldLock* ttas_spinlock_acquire(
     uint32_t backoff = 1;
     uint32_t yields = 0;
     bool yielded = false;
+    uint64_t yield_q0 = 0ULL;
     for (;;) {
         // Spin reading without invalidating the owner's cache line
         while (atom->load(std::memory_order_relaxed) != 0) {
@@ -184,7 +219,10 @@ inline ScopedYieldLock* ttas_spinlock_acquire(
                 spins += n;
                 if (backoff < 64u) backoff <<= 1;
             } else {
-                yielded = true;
+                if (!yielded) {
+                    yielded = true;
+                    yield_q0 = e24_qpc_now();
+                }
                 for (uint32_t p = 0; p < 32u; ++p) _mm_pause();
                 if (atom->load(std::memory_order_relaxed) == 0) break;
                 if (yields < 128u) {
@@ -207,6 +245,13 @@ inline ScopedYieldLock* ttas_spinlock_acquire(
         _mm_pause();
     }
 
+    if (yielded && yield_q0 != 0ULL) {
+        const uint64_t q1 = e24_qpc_now();
+        if (q1 > yield_q0) {
+            e24_note_slow_wait(e24_qpc_to_us(q1 - yield_q0));
+        }
+    }
+
     if (track && stats) {
         if (yielded) {
             stats->spinlock_yield_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -224,14 +269,14 @@ inline ScopedYieldLock* ttas_spinlock_acquire(
 
 // Exact match to CSP 5.2.1.0 SpinLock::LockRetryN (0x218FE00):
 //   Sets self->mutex = mutex, self->locked = 0, self->flag_c = max_retries.
-//   CRITICAL (v3.7.46 fix): Stock 0x14218FE00 calls boost::thread::yield() (Sleep(0))
-//   and NEVER Sleep(1). CSP's global LRU tile swap evictor (0x1434EC810) holds the global
-//   swap-pool mutex [rbp+0x48] and calls LockRetryN(tile_mutex, 1, 4000) across tiles that
-//   may already be locked by the calling thread itself or another worker waiting on [rbp+0x48].
-//   Calling Sleep(1) for attempts 80..3999 turned a ~1-3ms bounded retry failure into a 6.1s
-//   dead-sleep freeze per busy tile (12.2s for 2 tiles, 18.4s for 3 tiles) while holding the
-//   global swap-pool mutex! Never call Sleep(1) here; use brief user-mode TTAS pause only on
-//   the first 16 attempts, then pure SwitchToThread()/Sleep(0) matching stock yield semantics.
+//   CRITICAL (v3.7.46 + v1.0.4 fix): Stock 0x14218FE00 calls boost::thread::yield() (Sleep(0))
+//   and NEVER Sleep(1) or SwitchToThread(). CSP's global LRU tile swap evictor (0x1434EC810) holds
+//   the global swap-pool mutex [rbp+0x48] and calls LockRetryN(tile_mutex, 1, 4000) across tiles
+//   that may already be locked by the calling thread itself or another worker waiting on [rbp+0x48].
+//   Calling SwitchToThread() ~310 times per 4000-retry run yields the UI core to Lowest/Idle
+//   background threads under contention (~30ms x 310 ~= 9s/tile). Use pure Sleep(0) (which only
+//   yields to equal-or-higher priority threads) PLUS a ~3ms wall-time cap so a busy/self-held
+//   tile always exits cleanly with locked=0 inside CSP's bounded-failure contract.
 inline ScopedYieldLock* ttas_spinlock_acquire_retry(
     ScopedYieldLock* self,
     int32_t*         mutex,
@@ -259,8 +304,10 @@ inline ScopedYieldLock* ttas_spinlock_acquire_retry(
         return self;
     }
 
+    static constexpr uint64_t kMaxRetryWallUs = 3000ULL; // ~3ms cap matching stock bounded retry
     const uint32_t fast_spins = (pause_spins >= 16u) ? 16u : (pause_spins > 0u ? pause_spins : 8u);
     bool yielded = false;
+    uint64_t yield_q0 = 0ULL;
     for (int32_t attempt = 1; attempt < max_retries; ++attempt) {
         if (attempt < 16) {
             uint32_t spins = 0;
@@ -274,11 +321,17 @@ inline ScopedYieldLock* ttas_spinlock_acquire_retry(
             }
         }
         if (atom->load(std::memory_order_relaxed) != 0) {
-            yielded = true;
-            if (attempt < 64 || (attempt & 15) == 0) {
-                SwitchToThread();
-            } else {
-                Sleep(0);
+            if (!yielded) {
+                yielded = true;
+                yield_q0 = e24_qpc_now();
+            }
+            // Pure Sleep(0): matches stock 0x14218FE00 and never yields the UI core to Idle/Lowest threads.
+            Sleep(0);
+            if (attempt >= 64 && (attempt & 63) == 0 && yield_q0 != 0ULL) {
+                const uint64_t q1 = e24_qpc_now();
+                if (q1 > yield_q0 && e24_qpc_to_us(q1 - yield_q0) >= kMaxRetryWallUs) {
+                    break;
+                }
             }
             if (atom->load(std::memory_order_relaxed) != 0) {
                 continue;
@@ -288,6 +341,12 @@ inline ScopedYieldLock* ttas_spinlock_acquire_retry(
         if (atom->compare_exchange_strong(
                 expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
             self->locked = 1;
+            if (yielded && yield_q0 != 0ULL) {
+                const uint64_t q1 = e24_qpc_now();
+                if (q1 > yield_q0) {
+                    e24_note_slow_wait(e24_qpc_to_us(q1 - yield_q0));
+                }
+            }
             if (track && stats) {
                 if (yielded) {
                     stats->spinlock_yield_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -302,6 +361,12 @@ inline ScopedYieldLock* ttas_spinlock_acquire_retry(
         }
     }
 
+    if (yielded && yield_q0 != 0ULL) {
+        const uint64_t q1 = e24_qpc_now();
+        if (q1 > yield_q0) {
+            e24_note_slow_wait(e24_qpc_to_us(q1 - yield_q0));
+        }
+    }
     if (track && stats && yielded) {
         stats->spinlock_yield_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
