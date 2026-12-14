@@ -2802,8 +2802,20 @@ static int run_v22_kernel_parity_tests() {
 
         bool ok = (s_view_calls == 1) && (s_opt_calls == 0) &&
                   (coal.pending_view_count() == 1) && (coal.pending_opt_count() == 1) &&
+                  coal.has_pending() &&
+                  (ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild != WM_APP + 0x56u) &&
+                  (ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild != SmoothViewportEngine::kMsgSmoothTick) &&
                   (st.toolopt_rebuild_immediate.load() == 1) &&
                   (st.toolopt_rebuild_coalesced.load() == 7);
+
+        // Verify PostMessageW actually queued the dedicated flush message ID on mh
+        MSG posted_msg{};
+        const bool got_flush_msg = mh && PeekMessageW(
+            &posted_msg, mh,
+            ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild,
+            ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild,
+            PM_REMOVE) != 0;
+        ok = ok && got_flush_msg && (posted_msg.message == ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild);
 
         // Flush runs each pending item ONCE and releases remaining refcounts
         coal.flush_on_ui_thread(+orig_view, +orig_opt, st, true);
@@ -2811,6 +2823,7 @@ static int run_v22_kernel_parity_tests() {
              (s_opt_a2_or == 3) && (s_opt_a3_or == 12) &&
              (st.toolopt_rebuild_flushed.load() == 2) &&
              (ctrl_v.uses == 4) && (ctrl_o.uses == 8) && // 10 - 6 = 4, 10 - 2 = 8 (exact refcount!)
+             !coal.has_pending() &&
              (coal.pending_view_count() == 0) && (coal.pending_opt_count() == 0);
 
         if (mh) DestroyWindow(mh);
