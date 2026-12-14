@@ -4469,6 +4469,18 @@ private:
         if (collect_palette_health_seh(nullptr, preferred_col_id, snap)) {
             fresh.reserve(snap.split_dock_count);
             for (uint32_t i = 0; i < snap.split_dock_count; ++i) {
+                if (enabled_latch_.load(std::memory_order_acquire)) {
+                    DockOrient sd_o = DockOrient::Vertical;
+                    uint32_t   sd_f = 0u, sd_slots = 0u;
+                    if (seh::read_pwdock_info_seh(snap.split_docks[i], vtable_pwdock_, sd_o, sd_f, sd_slots) &&
+                        (sd_f & dock_flags::kBottomCollapsibleBoothHost) == 0u) {
+                        const NestedSplitClassification nc = seh::classify_nested_split_dock_seh(
+                            snap.split_docks[i], vtable_pwdock_, vtable_dock_container_);
+                        if (nc.is_managed_split && nc.root_host_kind == SplitHostKind::BottomDock) {
+                            upgrade_bottom_split_collapse_flags_seh(snap.split_docks[i], sd_f);
+                        }
+                    }
+                }
                 LiveSplitGeometry g{};
                 if (query_live_split_geom_seh(snap.split_docks[i], g)) {
                     if (!have_union) {
