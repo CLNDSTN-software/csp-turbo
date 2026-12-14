@@ -1468,8 +1468,13 @@ public:
     bool ensure_device() noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
         if (dev_ && ctx_) {
-            init_gpu_vp_shaders();
-            return true;
+            const HRESULT rhr = dev_->GetDeviceRemovedReason();
+            if (FAILED(rhr)) {
+                handle_device_lost_hr(rhr);
+            } else {
+                init_gpu_vp_shaders();
+                return true;
+            }
         }
         if (!h_d3d11_) h_d3d11_ = LoadLibraryW(L"d3d11.dll");
         if (!h_d3d11_) {
@@ -3916,7 +3921,8 @@ private:
                 return false;
             }
             if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
-                detach(AttachOwner::None, true);
+                const HRESULT csr_hr = static_cast<HRESULT>(last_fail_hr_.load(std::memory_order_relaxed));
+                if (!handle_device_lost_hr(csr_hr)) detach(AttachOwner::None, true);
                 return false;
             }
             scope_rc_ = (owner == AttachOwner::PlaybackLease) ? req_scope : D3D11FlipRect{};
@@ -3951,6 +3957,7 @@ private:
         if (FAILED(hr) || !dxgi_dev) {
             last_fail_step_.store(4u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            handle_device_lost_hr(hr);
             return false;
         }
 
@@ -3965,6 +3972,7 @@ private:
             last_fail_step_.store(5u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
             dxgi_dev->Release();
+            handle_device_lost_hr(hr);
             return false;
         }
 
@@ -3987,14 +3995,15 @@ private:
             last_fail_step_.store(6u, std::memory_order_relaxed);
             last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
             dxgi_dev->Release();
-            detach(AttachOwner::None, false);
+            if (!handle_device_lost_hr(hr)) detach(AttachOwner::None, false);
             return false;
         }
 
         dxgi_dev->Release();
 
         if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
-            detach(AttachOwner::None, false);
+            const HRESULT csr_hr = static_cast<HRESULT>(last_fail_hr_.load(std::memory_order_relaxed));
+            if (!handle_device_lost_hr(csr_hr)) detach(AttachOwner::None, false);
             return false;
         }
 

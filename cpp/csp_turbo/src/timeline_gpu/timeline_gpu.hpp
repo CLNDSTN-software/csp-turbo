@@ -74,6 +74,7 @@ public:
         bool     (*temp_loop)(void* ctx, const RECT& ruler_dev, double fw, int32_t sx, DpiScale s, TempLoopPrims& out) = nullptr;
         DWORD    (*ui_tid)(void* ctx) = nullptr;
         bool     (*external_limiter)(void* ctx) = nullptr;                  // true when external Present1 limiter is loaded
+        uint32_t (*vis_gates)(void* ctx) = nullptr;                         // optional override for live visibility check (tests)
         TIMERPROC timer_proc = nullptr;                                     // dllmain proc (enters ScopedPureUiOverlayOp)
     };
     struct Settings {
@@ -137,11 +138,18 @@ public:
         st_ = tlg::LeaseState{};
     }
 
+    // Process-terminating DLL_PROCESS_DETACH: disarm static ~Renderer() COM Release() under loader lock.
+    void mark_process_detaching() noexcept {
+        loader_lock_ = true;
+        timer_id_ = 0u;
+        renderer_.mark_process_detaching();
+    }
+
     // iat_DestroyWindow (before the original): forget the lease on that HWND without touching its (dying) views.
     void on_hwnd_destroy(HWND hwnd) noexcept {
         if (!hwnd || hwnd != lease_hwnd_) return;
         dying_hwnd_ = true;
-        teardown(/*release_vram=*/false);
+        teardown(/*release_vram=*/true);
         dying_hwnd_ = false;
         lease_hwnd_ = nullptr;
         has_sample_ = false;
@@ -277,6 +285,10 @@ public:
         if (st_.phase == tlg::Phase::Handoff) return false;
         const uint64_t now = GetTickCount64();
         drain_notifies(now);
+        if (const uint32_t vis_g = live_visibility_gates(); vis_g != 0u) {
+            teardown_on_hidden(vis_g, now);
+            return false;
+        }
         if (!lease_.valid() && lease_started_) {
             // The host force-unmounted us (HWND destroy / device loss): back to Stock, views repaint natively.
             teardown(/*release_vram=*/false);
@@ -335,6 +347,7 @@ public:
         tlg::LeaseEvent ev{};
         ev.kind = tlg::EvKind::Overlay;
         ev.now_ms = now;
+        ev.gesture_now = deps_.gesture_now && deps_.gesture_now(deps_.ctx);
         tlg::lease_step(st_, lcfg_, ev);
         if (st_.phase != tlg::Phase::Leased || !lease_.mounted()) return false;
         if (deps_.ui_tid && GetCurrentThreadId() != deps_.ui_tid(deps_.ctx)) return false;
@@ -350,9 +363,14 @@ public:
         drain_notifies(now_ms);
         poll_probe();
         if (st_.phase != tlg::Phase::Stock) {
-            if (lease_started_ && !lease_.valid() && !handoff_.valid()) {
+            if (st_.phase == tlg::Phase::Leased) {
+                if (const uint32_t vis_g = live_visibility_gates(); vis_g != 0u) {
+                    teardown_on_hidden(vis_g, now_ms);
+                }
+            }
+            if (st_.phase != tlg::Phase::Stock && lease_started_ && !lease_.valid() && !handoff_.valid()) {
                 teardown(/*release_vram=*/false);
-            } else {
+            } else if (st_.phase != tlg::Phase::Stock) {
                 // Flush any deferred backbuffer once the VBlank window opens (or user paused >= 16 ms).
                 if (st_.phase == tlg::Phase::Leased && lease_.mounted() && pending_present_ && renderer_.has_frame()) {
                     flush_pending_present(now_ms, /*check_pace=*/true);
@@ -410,6 +428,33 @@ public:
 
 private:
     static uint32_t idx(View v) noexcept { return static_cast<uint32_t>(v) & 3u; }
+
+    uint32_t live_visibility_gates() const noexcept {
+        uint32_t g = deps_.vis_gates ? deps_.vis_gates(deps_.ctx) : 0u;
+        if (lease_hwnd_ && helpers_.ok()) {
+            const uint32_t wg = tlg::csp::window_gates(lease_hwnd_, deps_.main_hwnd ? deps_.main_hwnd(deps_.ctx) : nullptr);
+            g |= (wg & (tlg::kGateHidden | tlg::kGateIconic | tlg::kGateGeometry));
+        }
+        if (has_sample_ && helpers_.ok()) {
+            if (!tlg::csp::view_tree_visible_seh(helpers_, last_sample_.list, last_sample_.ruler, last_sample_.clip)) {
+                g |= tlg::kGateHidden;
+            }
+        }
+        return g;
+    }
+
+    void teardown_on_hidden(uint32_t gate, uint64_t now) noexcept {
+        stats_.last_gates.store(gate, std::memory_order_relaxed);
+        backoff_gate_ = gate;
+        backoff_ms_ = now ? now : 1ULL;
+        const HWND h = lease_hwnd_;
+        const RECT rc = last_geom_.ok ? last_geom_.visual : RECT{};
+        const bool had_rc = last_geom_.ok;
+        teardown(/*release_vram=*/false);
+        if (h && IsWindow(h)) {
+            InvalidateRect(h, had_rc ? &rc : nullptr, FALSE);
+        }
+    }
 
     uint32_t host_gates(HWND hwnd) const noexcept {
         uint32_t g = deps_.host_gates ? deps_.host_gates(deps_.ctx) : 0u;
