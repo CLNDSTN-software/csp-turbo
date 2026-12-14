@@ -1225,7 +1225,7 @@ public:
             GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
             const int64_t pre_size  = static_cast<int64_t>(history_util::file_size_bytes(path));
             const int64_t pre_mtime = history_util::file_mtime_epoch_sec(path);
-            if (store_.has_matching_checkpoint(did, pre_size, pre_mtime)) {
+            if (store_.has_matching_checkpoint_try_lock(did, pre_size, pre_mtime)) {
                 ClipSaveTurboEngine::s_guard_skipped.fetch_add(1, std::memory_order_relaxed);
             } else {
                 guard_path = store_.atomic_guard_dir() + L"\\" + utf8_to_wide(did) + L".pre_save.clip";
@@ -3565,15 +3565,12 @@ private:
     }
 
     static DWORD WINAPI worker_proc(LPVOID param) {
-        const bool bg_mode = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0);
-        if (!bg_mode) {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
+        // Use BELOW_NORMAL rather than THREAD_MODE_BACKGROUND_BEGIN (IoPriorityVeryLow + IDLE)
+        // so background SQLite WAL commits/checkpoints never suffer multi-second priority-inversion
+        // starvation under disk activity while still yielding CPU to CSP's UI and canvas workers.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         auto* self = reinterpret_cast<RunningFileHistoryEngine*>(param);
         self->worker_loop();
-        if (bg_mode) {
-            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
-        }
         return 0;
     }
 
