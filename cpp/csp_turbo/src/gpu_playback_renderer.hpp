@@ -293,17 +293,52 @@ inline constexpr bool is_vp_params_presentable(const GpuViewportFrameParams& p) 
 // 2. Materialize budget per interactive mode: PanZoom gets >= 80ms one-shot (reused across dozens of
 //    pan frames); Scrub gets >= 24ms so active 3D layers materialize cleanly; Playback gets >= 40ms
 //    (one 24fps frame) so multi-layer 3D scenes materialize all layers without starving layers 2..N
-//    and warm E51v4 so subsequent loop frames hit in <0.2ms.
+//    and warm E51v4 so subsequent loop frames hit in <0.2ms. When active pan/zoom/rotate input is
+//    held during Playback, drop straight to cfg_ms so UI-thread pan responsiveness is never starved.
 inline constexpr uint32_t compute_lazy_mat_budget_ms(
     uint32_t cfg_ms,
     bool     is_pan_zoom,
     bool     is_scrub,
-    uint8_t  lod_k
+    uint8_t  lod_k,
+    bool     input_active = false
 ) noexcept {
     (void)lod_k;
     if (is_pan_zoom) return (cfg_ms > 80u) ? cfg_ms : 80u;
     if (is_scrub)    return (cfg_ms > 24u) ? cfg_ms : 24u;
+    if (input_active) return cfg_ms;
     return (cfg_ms > 40u) ? cfg_ms : 40u;
+}
+
+// Pure viewport-motion helper: CSP pure panning mutates CanvasViewRenderer +0xF8 (scroll_xy ->
+// origin_x/y & view_bias_x/y) without modifying +0xC8 (matrix6). Compare BOTH matrix6 and scroll
+// origin/bias so pure pans are detected while static cursor-hover repaints stay false.
+inline bool has_vp_transform_moved(
+    bool         has_prev,
+    const double prev_m6[6],
+    int32_t      prev_org_x,
+    int32_t      prev_org_y,
+    double       prev_bias_x,
+    double       prev_bias_y,
+    const double cur_m6[6],
+    int32_t      cur_org_x,
+    int32_t      cur_org_y,
+    double       cur_bias_x,
+    double       cur_bias_y
+) noexcept {
+    if (!has_prev) return true;
+    if (cur_org_x != prev_org_x || cur_org_y != prev_org_y) return true;
+    if (cur_bias_x != prev_bias_x || cur_bias_y != prev_bias_y) return true;
+    return std::memcmp(cur_m6, prev_m6, sizeof(double) * 6u) != 0;
+}
+
+// Pure reuse gate for interactive pan/zoom/rotate: when the user is actively panning/zooming on
+// the same (content_gen, tile_write_seq, doc_id), allow re-projecting last_rendered_srv_ even if
+// a lazy tile deferred on the base frame, avoiding 40ms lazy re-materialization on every mousemove.
+inline constexpr bool can_reuse_inexact_frame_for_pan(
+    bool pan_input_active,
+    bool last_rendered_exact
+) noexcept {
+    return last_rendered_exact || pan_input_active;
 }
 
 // 3. Two-tier idle reclaim: heavy VRAM frees at 45s idle (5s under pressure), while the lightweight
@@ -4465,6 +4500,10 @@ public:
         (void)presenter;
     }
 
+    bool is_main_canvas_renderer_ptr(const void* self) const noexcept {
+        return self != nullptr && self == last_main_renderer_.load(std::memory_order_acquire);
+    }
+
     // Skip secondary views (Navigator / Sub View) even when main-canvas BypassCpuPaint already set
     // tl_gpu_vp.active earlier in the same WM_PAINT, preventing secondary CPU paints from polluting
     // active GPU viewport overlay capture.
@@ -4505,7 +4544,8 @@ public:
         GpuViewportFrameParams& out_vp_params,
         bool&                   out_expect_settle_blit,
         uint64_t                content_gen = 0ULL,
-        uint64_t                tile_write_seq = 0ULL
+        uint64_t                tile_write_seq = 0ULL,
+        bool                    pan_input_active = false
     ) noexcept {
         out_expect_settle_blit = false;
         if (in_timeout_redraw_) {
@@ -4800,7 +4840,9 @@ public:
             if (snap.canvas_w != last_rendered_cw_ || snap.canvas_h != last_rendered_ch_) rmiss |= (1u << 3);
             if (snap.hide_draft != last_rendered_hide_draft_)                     rmiss |= (1u << 4);
             if (!last_rendered_win_.contains(win))                                rmiss |= (1u << 5);
-            if (!last_rendered_exact_)                                            rmiss |= (1u << 6);
+            if (!can_reuse_inexact_frame_for_pan(
+                    pan_input_active || req_mode == InteractiveMode::PanZoom,
+                    last_rendered_exact_))                                        rmiss |= (1u << 6);
             if (!engine_.is_ready() || engine_.device_gen() != last_rendered_dev_gen_) rmiss |= (1u << 7);
             if (pre_job_.prepared)                                                rmiss |= (1u << 8);
             if (want_parity_dump_.load(std::memory_order_relaxed))                rmiss |= (1u << 9);
@@ -4823,9 +4865,17 @@ public:
                 const uint64_t now_ms = GetTickCount64();
                 last_active_ms_.store(now_ms, std::memory_order_relaxed);
                 interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
-                const bool vp_moved_reuse = !has_last_presented_m6_ ||
-                    (std::memcmp(snap.vp.matrix6, last_presented_m6_, sizeof(last_presented_m6_)) != 0);
+                const bool vp_moved_reuse = has_vp_transform_moved(
+                    has_last_presented_m6_,
+                    last_presented_m6_, last_presented_org_x_, last_presented_org_y_,
+                    last_presented_bias_x_, last_presented_bias_y_,
+                    snap.vp.matrix6, snap.vp.origin_x, snap.vp.origin_y,
+                    snap.vp.view_bias_x, snap.vp.view_bias_y);
                 std::memcpy(last_presented_m6_, snap.vp.matrix6, sizeof(last_presented_m6_));
+                last_presented_org_x_  = snap.vp.origin_x;
+                last_presented_org_y_  = snap.vp.origin_y;
+                last_presented_bias_x_ = snap.vp.view_bias_x;
+                last_presented_bias_y_ = snap.vp.view_bias_y;
                 has_last_presented_m6_ = true;
                 // Static cursor-hover WM_PAINTs during PanZoom grace must NOT extend interactive_last_ms_!
                 if (req_mode >= InteractiveMode::Scrub &&
@@ -4973,7 +5023,7 @@ public:
 
             if (!win.empty() && !scene_scratch_.lazy.empty()) {
                 // PR 1C (I-UI-ORDER): between wait_preplan_done() above and the next kick_async_preplan().
-                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode)) {
+                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode, pan_input_active)) {
                     fallback_to_stock(doc_id, presenter);
                     return PaintVerdict::FallbackStock;
                 }
@@ -5104,6 +5154,10 @@ public:
         last_active_ms_.store(now_act_ms, std::memory_order_relaxed);
         interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
         std::memcpy(last_presented_m6_, snap.vp.matrix6, sizeof(last_presented_m6_));
+        last_presented_org_x_  = snap.vp.origin_x;
+        last_presented_org_y_  = snap.vp.origin_y;
+        last_presented_bias_x_ = snap.vp.view_bias_x;
+        last_presented_bias_y_ = snap.vp.view_bias_y;
         has_last_presented_m6_ = true;
         if (req_mode >= InteractiveMode::Scrub) {
             interactive_last_ms_.store(now_act_ms, std::memory_order_relaxed);
@@ -5937,7 +5991,8 @@ private:
     // have rewritten and rebuilds the scene from fresh TileEntry tables. Returns false -> Stock frame.
     bool materialize_lazy_for_paint(const CspSceneReader::ViewSnapshot& snap, const gp::ViewWindow& win,
                                     uint64_t content_gen, uint64_t tile_write_seq,
-                                    InteractiveMode req_mode = InteractiveMode::Playback) noexcept {
+                                    InteractiveMode req_mode = InteractiveMode::Playback,
+                                    bool pan_input_active = false) noexcept {
         stats.gp_lazy_frames.fetch_add(1, std::memory_order_relaxed);
         stats.gp_lazy_layers_last.store(static_cast<uint32_t>(scene_scratch_.lazy.size()), std::memory_order_relaxed);
         if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
@@ -5963,7 +6018,8 @@ private:
             mat_budget_ms_cfg_,
             req_mode == InteractiveMode::PanZoom,
             req_mode == InteractiveMode::Scrub,
-            win.lod.k);
+            win.lod.k,
+            pan_input_active);
         mc.budget_us     = budget_ms * 1000u;
         tile_src_.set_mat_context(mc);
         const gp::MaterializeResult res = tile_src_.materialize(*tok, std::span<const gp::MaterializeReq>(mat_reqs_));
@@ -6413,6 +6469,10 @@ private:
     uint64_t                  last_settle_reinv_ms_      = 0ULL;
     WindowInvalidateFn        window_invalidate_fn_      = nullptr;
     double                    last_presented_m6_[6]{};
+    int32_t                   last_presented_org_x_      = 0;
+    int32_t                   last_presented_org_y_      = 0;
+    double                    last_presented_bias_x_     = 0.0;
+    double                    last_presented_bias_y_     = 0.0;
     bool                      has_last_presented_m6_     = false;
     // P1-15 per-document composite LOD cap (deepest native CSP mip over color surfaces).
     uint64_t                  doc_max_mip_doc_           = 0ULL;

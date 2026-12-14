@@ -31367,6 +31367,90 @@ static int run_ui_freeze_prevention_tests() {
     return fails;
 }
 
+static int run_pan_during_gpu_render_tests() {
+    std::printf("\n=== Running Pan During GPU Render Fix Tests ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] PanDuringGpuRender: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. has_vp_transform_moved detects pure panning (origin_x/y or view_bias_x/y) with identical matrix6,
+    //    while returning false on static cursor-hover repaints (preserving hover settle!).
+    {
+        const double m6[6]  = { 1.0, 0.0, 0.0, 1.0, 100.0, 50.0 };
+        const double m6z[6] = { 1.5, 0.0, 0.0, 1.5, 100.0, 50.0 };
+        chk(has_vp_transform_moved(false, m6, 10, 20, 0.0, 0.0, m6, 10, 20, 0.0, 0.0),
+            "first frame (has_prev=false) counts as moved");
+        chk(!has_vp_transform_moved(true, m6, 10, 20, 0.25, 0.5, m6, 10, 20, 0.25, 0.5),
+            "static hover paint (identical matrix6 + origin + bias) returns false");
+        chk(has_vp_transform_moved(true, m6, 10, 20, 0.0, 0.0, m6, 18, 20, 0.0, 0.0),
+            "pure horizontal pan (origin_x changed, matrix6 unchanged) returns true");
+        chk(has_vp_transform_moved(true, m6, 10, 20, 0.0, 0.0, m6, 10, 35, 0.0, 0.0),
+            "pure vertical pan (origin_y changed, matrix6 unchanged) returns true");
+        chk(has_vp_transform_moved(true, m6, 10, 20, 0.0, 0.0, m6, 10, 20, 0.5, 0.0),
+            "subpixel view_bias change returns true");
+        chk(has_vp_transform_moved(true, m6, 10, 20, 0.0, 0.0, m6z, 10, 20, 0.0, 0.0),
+            "zoom/rotate matrix6 change returns true");
+        std::printf("  [PASS] Pure-pan transform motion detection (origin_x/y + bias + matrix6) & static hover rejection\n");
+    }
+
+    // 2. compute_lazy_mat_budget_ms yields UI budget when pan/zoom input is active during Playback
+    {
+        chk(compute_lazy_mat_budget_ms(2u, false, false, 0u, false) == 40u,
+            "hands-off Playback keeps 40ms lazy budget to prevent 3D flicker");
+        chk(compute_lazy_mat_budget_ms(2u, false, false, 0u, true) == 2u,
+            "Playback with active pan/zoom input drops lazy budget to cfg_ms (2ms) so panning is never starved");
+        chk(compute_lazy_mat_budget_ms(2u, true, false, 0u, true) == 80u,
+            "dedicated PanZoom mode keeps 80ms one-shot budget");
+        chk(compute_lazy_mat_budget_ms(2u, false, true, 0u, false) == 24u,
+            "Scrub mode keeps 24ms budget");
+        std::printf("  [PASS] Playback lazy materialize budget yields to active pan input (40ms -> cfg_ms)\n");
+    }
+
+    // 3. can_reuse_inexact_frame_for_pan allows Same-Frame Reuse on active pan even when a lazy tile deferred
+    {
+        chk(can_reuse_inexact_frame_for_pan(false, true),
+            "exact frame always eligible for reuse");
+        chk(!can_reuse_inexact_frame_for_pan(false, false),
+            "hands-off inexact frame still refreshes lazy tiles");
+        chk(can_reuse_inexact_frame_for_pan(true, false),
+            "active pan re-projects inexact base frame immediately instead of re-materializing per mousemove");
+        std::printf("  [PASS] Inexact-frame reuse gate accelerates pan drags during lazy playback\n");
+    }
+
+    // 4. PlaybackScrubEngine never swallows Space+LMB / Space+pen / MMB during playback
+    {
+        chk(PlaybackScrubEngine::should_yield_click_to_pan(true, WM_LBUTTONDOWN),
+            "Space+LMB yields to CSP Hand pan");
+        chk(PlaybackScrubEngine::should_yield_click_to_pan(true, 0x0246u /*WM_POINTERDOWN*/),
+            "Space+pen (WM_POINTERDOWN) yields to CSP Hand pan");
+        chk(PlaybackScrubEngine::should_yield_click_to_pan(false, WM_MBUTTONDOWN),
+            "Middle mouse button yields to CSP Hand pan");
+        chk(!PlaybackScrubEngine::should_yield_click_to_pan(false, WM_LBUTTONDOWN),
+            "plain LMB without Space still reaches PlaybackScrubEngine when configured");
+        std::printf("  [PASS] PlaybackScrubEngine yields Space+LMB, Space+pen, and MMB to CSP panning\n");
+    }
+
+    // 5. GpuPlaybackController::is_main_canvas_renderer_ptr distinguishes main canvas from secondary views
+    {
+        GpuPlaybackController ctrl;
+        int dummy_main = 0, dummy_nav = 0, dummy_model = 0;
+        chk(!ctrl.is_main_canvas_renderer_ptr(&dummy_main), "null before latching main renderer");
+        ctrl.note_main_canvas_renderer(&dummy_main, &dummy_model);
+        chk(ctrl.is_main_canvas_renderer_ptr(&dummy_main), "recognizes latched main CanvasViewRenderer");
+        chk(!ctrl.is_main_canvas_renderer_ptr(&dummy_nav), "rejects secondary Navigator CanvasViewRenderer");
+        chk(!ctrl.is_main_canvas_renderer_ptr(nullptr), "rejects nullptr");
+        std::printf("  [PASS] Main-canvas vs secondary-view re-entry guard identification\n");
+    }
+
+    std::printf(fails == 0 ? "  [PASS] Pan During GPU Render Fix: all checks passed\n"
+                           : "  [FAIL] Pan During GPU Render Fix: %d failures\n", fails);
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -31469,6 +31553,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_timeline_view_memory_tests", run_timeline_view_memory_tests());
     fails += report_suite_fails("run_fps_render_details_tests", run_fps_render_details_tests());
     fails += report_suite_fails("run_ui_freeze_prevention_tests", run_ui_freeze_prevention_tests());
+    fails += report_suite_fails("run_pan_during_gpu_render_tests", run_pan_during_gpu_render_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
