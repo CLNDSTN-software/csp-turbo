@@ -320,6 +320,8 @@ struct TurboConfigExt {
     uint32_t gpu_timeline_parity_every      = 8u;           // ParityProbe every N settles (0 = off)
     uint32_t gpu_timeline_watchdog_ms       = 250u;         // 50..2000 ms settle watchdog (P0-4c)
     uint32_t gpu_timeline_idle_release_ms   = 45000u;       // 5000..600000 ms idle VRAM release
+    // v1.0.4 Experimental (Tools / Animation and Timeline): Remember timeline scroll & zoom per file tab
+    bool     exp_remember_timeline_view     = true;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1093,6 +1095,7 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_watchdog_ms", 250, ini_path), 50, 2000));
     ext.gpu_timeline_idle_release_ms   = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_idle_release_ms", 45000, ini_path), 5000, 600000));
+    ext.exp_remember_timeline_view     = GetPrivateProfileIntW(L"csp_turbo", L"exp_remember_timeline_view", 1, ini_path) != 0;
     return ext;
 }
 
@@ -1301,6 +1304,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("gpu_timeline_parity_every",           std::min<uint32_t>(ext->gpu_timeline_parity_every, 1000u));
         add_u32 ("gpu_timeline_watchdog_ms",            std::clamp<uint32_t>(ext->gpu_timeline_watchdog_ms, 50u, 2000u));
         add_u32 ("gpu_timeline_idle_release_ms",        std::clamp<uint32_t>(ext->gpu_timeline_idle_release_ms, 5000u, 600000u));
+        add_bool("exp_remember_timeline_view",          ext->exp_remember_timeline_view);
     }
 
     std::string existing;

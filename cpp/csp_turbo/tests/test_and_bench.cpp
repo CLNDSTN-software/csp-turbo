@@ -45,6 +45,7 @@
 #include "vertical_panel_dock.hpp"
 #include "running_file_history.hpp"
 #include "timeline_temp_loop.hpp"
+#include "timeline_view_memory.hpp"
 #include "version_and_trace.hpp"
 #include "empty_layer_eye.hpp"
 #include "timeline_gpu/timeline_gpu.hpp"
@@ -11498,7 +11499,8 @@ static int run_smart_fill_retro_unfill_tests() {
             // Engine 83 PR 2 appended 7 fields at the old 788-byte tail (TurboConfigExt is not in the Gen-0 signature).
             static_assert(offsetof(TurboConfigExt, exp_gpu_timeline) == 788u, "exp_gpu_timeline must be appended at the old tail!");
             static_assert(offsetof(TurboConfigExt, gpu_timeline_idle_release_ms) == 812u, "gpu_timeline_* tail offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 816u, "TurboConfigExt size unexpected!");
+            static_assert(offsetof(TurboConfigExt, exp_remember_timeline_view) == 816u, "exp_remember_timeline_view must be appended at the old tail!");
+            static_assert(sizeof(TurboConfigExt) == 820u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -30658,6 +30660,283 @@ static int run_e82_pr4_homography_tests() {
     return fails;
 }
 
+static int run_timeline_view_memory_tests() {
+    std::printf("\n=== Running Remember Timeline View Between Tabs Tests ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. Default ON in TurboConfigExt + INI load/save round-trip in %TEMP%
+    {
+        TurboConfigExt def_ext{};
+        chk(def_ext.exp_remember_timeline_view == true, "exp_remember_timeline_view defaults ON (true)");
+
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        std::wstring ini = std::wstring(tmp_dir) + L"csp_turbo_tl_view_mem_test.ini";
+        DeleteFileW(ini.c_str());
+
+        // Missing key defaults ON
+        TurboConfigExt loaded_def = load_config_ext(ini.c_str());
+        chk(loaded_def.exp_remember_timeline_view == true, "missing INI key defaults ON");
+
+        // Save OFF -> reload OFF -> save ON -> reload ON
+        TurboConfig cfg{};
+        TurboConfigExt ext_off{};
+        ext_off.exp_remember_timeline_view = false;
+        save_config_to_ini(cfg, ini.c_str(), &ext_off);
+        TurboConfigExt reloaded_off = load_config_ext(ini.c_str());
+        chk(reloaded_off.exp_remember_timeline_view == false, "INI round-trip OFF");
+
+        TurboConfigExt ext_on{};
+        ext_on.exp_remember_timeline_view = true;
+        save_config_to_ini(cfg, ini.c_str(), &ext_on);
+        TurboConfigExt reloaded_on = load_config_ext(ini.c_str());
+        chk(reloaded_on.exp_remember_timeline_view == true, "INI round-trip ON");
+        DeleteFileW(ini.c_str());
+        std::printf("  [PASS] Default ON + INI round-trip\n");
+    }
+
+    // Synthetic pointers representing live CSP objects
+    void* list_main = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10000100ULL));
+    void* list_aux  = reinterpret_cast<void*>(static_cast<uintptr_t>(0x10000200ULL));
+    void* tlA       = reinterpret_cast<void*>(static_cast<uintptr_t>(0x20000010ULL));
+    void* tlB       = reinterpret_cast<void*>(static_cast<uintptr_t>(0x20000020ULL));
+    void* tlC       = reinterpret_cast<void*>(static_cast<uintptr_t>(0x20000030ULL));
+    void* ctrlA     = reinterpret_cast<void*>(static_cast<uintptr_t>(0x30000010ULL));
+    void* ctrlB     = reinterpret_cast<void*>(static_cast<uintptr_t>(0x30000020ULL));
+    void* ctrlC     = reinterpret_cast<void*>(static_cast<uintptr_t>(0x30000030ULL));
+    void* cmA       = reinterpret_cast<void*>(static_cast<uintptr_t>(0x40000010ULL));
+    void* cmB       = reinterpret_cast<void*>(static_cast<uintptr_t>(0x40000020ULL));
+    void* cmC       = reinterpret_cast<void*>(static_cast<uintptr_t>(0x40000030ULL));
+
+    auto make_sample = [](void* list, void* tl, void* ctrl, void* cm,
+                          double fw, int32_t sx, int32_t sy,
+                          double min_fw = 2.0, double max_fw = 64.0) {
+        TimelineViewSample s{};
+        s.track_list   = list;
+        s.tl           = tl;
+        s.tl_model     = ctrl;
+        s.canvas_model = cm;
+        s.frame_width  = fw;
+        s.min_fw       = min_fw;
+        s.max_fw       = max_fw;
+        s.scroll_x     = sx;
+        s.scroll_y     = sy;
+        s.valid        = true;
+        return s;
+    };
+
+    // 2. Save & restore across tab switches A -> B -> A -> C -> B -> A + no-op on unseen tabs
+    {
+        TimelineViewMemoryCore core;
+        core.set_enabled(true);
+
+        // Initial passive observation of Tab A (unseen -> no restore)
+        auto p0 = core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 12.0, 0, 0), true);
+        chk(!p0.should_restore, "initial unseen Tab A must not restore");
+        chk(core.stats().unseen_adopts.load() == 1u, "unseen_adopts == 1 after Tab A");
+
+        // User zooms & scrolls Tab A
+        auto p_usrA = core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 24.0, 480, 96), false);
+        chk(!p_usrA.should_restore, "user scroll/zoom on Tab A never fights user");
+
+        // Switch A -> B (unseen tab B: CSP resets sx=12, keeps fw=24.0 and sy=96)
+        core.begin_model_change(make_sample(list_main, tlA, ctrlA, cmA, 24.0, 480, 96));
+        // Mid-switch ScrollImpl from CSP's UpdateScrollBars/ScrollToFrame must be ignored
+        auto p_mid = core.on_live_activity(make_sample(list_main, tlB, ctrlB, cmB, 24.0, 12, 96), false);
+        chk(!p_mid.should_restore, "mid-transition ScrollImpl ignored");
+        auto pAB = core.end_model_change(make_sample(list_main, tlB, ctrlB, cmB, 24.0, 12, 96));
+        chk(!pAB.should_restore, "first visit to unseen Tab B must be a no-op");
+        chk(core.stats().unseen_adopts.load() == 2u, "unseen_adopts == 2 after Tab B");
+
+        // User zooms & scrolls Tab B to (10.5, 1320, 240)
+        auto p_usrB = core.on_live_activity(make_sample(list_main, tlB, ctrlB, cmB, 10.5, 1320, 240), false);
+        chk(!p_usrB.should_restore, "user scroll/zoom on Tab B never fights user");
+
+        // Switch B -> A (CSP clobbers sx=0, leaves fw=10.5 and sy=240)
+        core.begin_model_change(make_sample(list_main, tlB, ctrlB, cmB, 10.5, 1320, 240));
+        auto pBA = core.end_model_change(make_sample(list_main, tlA, ctrlA, cmA, 10.5, 0, 240));
+        chk(pBA.should_restore && pBA.change_fw &&
+            std::fabs(pBA.target_fw - 24.0) < 1e-6 &&
+            pBA.target_sx == 480 && pBA.target_sy == 96,
+            "switching B -> A restores A's exact (fw=24.0, sx=480, sy=96)");
+
+        // Simulate restore execution + verify immediate user scroll after restore is accepted
+        core.enter_restore();
+        auto p_during_rest = core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 24.0, 9999, 9999), false);
+        chk(!p_during_rest.should_restore, "re-entrant scroll during restore ignored");
+        core.leave_restore();
+        TimelineViewSlot slotA{};
+        chk(core.lookup_slot(list_main, tlA, slotA) && slotA.scroll_x == 480 && slotA.scroll_y == 96,
+            "re-entrant scroll during restore did not corrupt Tab A's slot");
+
+        // User immediately scrolls Tab A right after restore -> accepted without fighting
+        auto p_after_usr = core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 24.0, 512, 108), false);
+        chk(!p_after_usr.should_restore, "user scroll immediately after restore is not fought");
+        chk(core.lookup_slot(list_main, tlA, slotA) && slotA.scroll_x == 512 && slotA.scroll_y == 108,
+            "user scroll immediately after restore updates Tab A's saved view");
+
+        // Switch A -> C (unseen)
+        core.begin_model_change(make_sample(list_main, tlA, ctrlA, cmA, 24.0, 512, 108));
+        auto pAC = core.end_model_change(make_sample(list_main, tlC, ctrlC, cmC, 24.0, 0, 108));
+        chk(!pAC.should_restore, "first visit to unseen Tab C must be a no-op");
+        core.on_live_activity(make_sample(list_main, tlC, ctrlC, cmC, 16.0, 64, 12), false);
+
+        // Switch C -> B
+        core.begin_model_change(make_sample(list_main, tlC, ctrlC, cmC, 16.0, 64, 12));
+        auto pCB = core.end_model_change(make_sample(list_main, tlB, ctrlB, cmB, 16.0, 0, 12));
+        chk(pCB.should_restore && pCB.change_fw &&
+            std::fabs(pCB.target_fw - 10.5) < 1e-6 &&
+            pCB.target_sx == 1320 && pCB.target_sy == 240,
+            "switching C -> B restores B's exact (fw=10.5, sx=1320, sy=240)");
+
+        // Switch B -> A (must see the post-restore user update 512, 108!)
+        core.begin_model_change(make_sample(list_main, tlB, ctrlB, cmB, 10.5, 1320, 240));
+        auto pBA2 = core.end_model_change(make_sample(list_main, tlA, ctrlA, cmA, 10.5, 0, 240));
+        chk(pBA2.should_restore &&
+            std::fabs(pBA2.target_fw - 24.0) < 1e-6 &&
+            pBA2.target_sx == 512 && pBA2.target_sy == 108,
+            "switching B -> A restores updated (fw=24.0, sx=512, sy=108)");
+        std::printf("  [PASS] Multi-tab A->B->A->C->B->A save/restore + post-restore user scroll\n");
+    }
+
+    // 3. Bounds clamping when timeline length / track count / zoom range shrink
+    {
+        double  out_fw = 0.0;
+        int32_t out_sx = 0, out_sy = 0;
+        bool    clamped = false;
+        chk(TimelineViewMemoryCore::clamp_view_to_bounds(80.0, 2.0, 64.0, 2500, 900, 1200, 300,
+                                                         out_fw, out_sx, out_sy, clamped),
+            "clamp_view_to_bounds succeeds on valid input");
+        chk(clamped && std::fabs(out_fw - 64.0) < 1e-6 && out_sx == 1200 && out_sy == 300,
+            "shrink clamps fw/sx/sy to max bounds");
+
+        clamped = false;
+        chk(TimelineViewMemoryCore::clamp_view_to_bounds(1.0, 2.0, 64.0, -50, -10, 1200, 300,
+                                                         out_fw, out_sx, out_sy, clamped),
+            "clamp_view_to_bounds clamps negative scrolls and low zoom");
+        chk(clamped && std::fabs(out_fw - 2.0) < 1e-6 && out_sx == 0 && out_sy == 0,
+            "negative scrolls clamp to 0 and low zoom clamps to min_fw");
+
+        chk(!TimelineViewMemoryCore::clamp_view_to_bounds(0.0, 2.0, 64.0, 10, 10, 100, 100,
+                                                          out_fw, out_sx, out_sy, clamped),
+            "invalid zero frame_width rejected");
+
+        // Also test end_model_change clamping saved fw when incoming min/max tightened
+        TimelineViewMemoryCore core;
+        core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 48.0, 600, 150, 2.0, 64.0), true);
+        core.begin_model_change(make_sample(list_main, tlA, ctrlA, cmA, 48.0, 600, 150, 2.0, 64.0));
+        core.end_model_change(make_sample(list_main, tlB, ctrlB, cmB, 12.0, 0, 0, 2.0, 64.0));
+        core.begin_model_change(make_sample(list_main, tlB, ctrlB, cmB, 12.0, 0, 0, 2.0, 64.0));
+        auto pTight = core.end_model_change(make_sample(list_main, tlA, ctrlA, cmA, 12.0, 0, 0, 4.0, 32.0));
+        chk(pTight.should_restore && std::fabs(pTight.target_fw - 32.0) < 1e-6,
+            "restore clamps saved fw to incoming [min_fw, max_fw]");
+        std::printf("  [PASS] Shrunk timeline bounds & zoom clamping\n");
+    }
+
+    // 4. Switching to a no-timeline tab (tl == nullptr) and back + closed-tab purge & address reuse
+    {
+        TimelineViewMemoryCore core;
+        core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 18.0, 320, 44), true);
+
+        // Switch Tab A -> Tab with NO timeline
+        core.begin_model_change(make_sample(list_main, tlA, ctrlA, cmA, 18.0, 320, 44));
+        auto pNoTl = core.end_model_change(make_sample(list_main, nullptr, nullptr, cmC, 18.0, 0, 0));
+        chk(!pNoTl.should_restore, "switching to no-timeline tab is a graceful no-op");
+        chk(core.stats().no_tl_switches.load() == 1u, "no_tl_switches incremented");
+
+        // Switch back No-Timeline Tab -> Tab A
+        core.begin_model_change(make_sample(list_main, nullptr, nullptr, cmC, 18.0, 0, 0));
+        auto pBackA = core.end_model_change(make_sample(list_main, tlA, ctrlA, cmA, 18.0, 0, 0));
+        chk(pBackA.should_restore && pBackA.target_sx == 320 && pBackA.target_sy == 44 && !pBackA.change_fw,
+            "returning from no-timeline tab restores Tab A scroll (change_fw=false when fw unchanged)");
+
+        // Switch A -> B, then CLOSE Tab A (PWCanvasModel::~PWCanvasModel)
+        core.begin_model_change(make_sample(list_main, tlA, ctrlA, cmA, 18.0, 320, 44));
+        core.end_model_change(make_sample(list_main, tlB, ctrlB, cmB, 18.0, 0, 0));
+        const uint32_t purged = core.purge(cmA, ctrlA, tlA);
+        chk(purged == 1u && core.stats().purges.load() == 1u, "closing Tab A purges its saved slot");
+
+        // Re-open a brand new Tab D reusing the exact same heap pointer address tlA!
+        void* cmD   = reinterpret_cast<void*>(static_cast<uintptr_t>(0x40000099ULL));
+        void* ctrlD = reinterpret_cast<void*>(static_cast<uintptr_t>(0x30000099ULL));
+        core.begin_model_change(make_sample(list_main, tlB, ctrlB, cmB, 18.0, 100, 10));
+        auto pReuse = core.end_model_change(make_sample(list_main, tlA, ctrlD, cmD, 18.0, 0, 0));
+        chk(!pReuse.should_restore, "reused PWTimeLine* pointer address after close never resurrects old view");
+
+        // Also test purge by tl only (PWTimeLinePlayer::dtor)
+        chk(core.purge(nullptr, nullptr, tlB) == 1u, "purge by tl pointer erases Tab B");
+        std::printf("  [PASS] No-timeline tab graceful no-op + closed-tab purge & address reuse safety\n");
+    }
+
+    // 5. Stock Mode / Option OFF disables restoration immediately; re-enabling does not jump current tab
+    {
+        TimelineViewMemoryCore core;
+        core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 22.0, 700, 120), true);
+        core.begin_model_change(make_sample(list_main, tlA, ctrlA, cmA, 22.0, 700, 120));
+        core.end_model_change(make_sample(list_main, tlB, ctrlB, cmB, 22.0, 0, 0));
+        core.on_live_activity(make_sample(list_main, tlB, ctrlB, cmB, 14.0, 250, 30), false);
+
+        // Disable feature (Option OFF or Stock Mode ON)
+        core.set_enabled(false);
+        core.begin_model_change(make_sample(list_main, tlB, ctrlB, cmB, 14.0, 999, 999));
+        auto pDis = core.end_model_change(make_sample(list_main, tlA, ctrlA, cmA, 14.0, 0, 0));
+        chk(!pDis.should_restore, "disabled feature never restores on tab switch");
+        chk(core.stats().disabled_skips.load() == 1u, "disabled_skips incremented");
+        TimelineViewSlot slotB{};
+        chk(core.lookup_slot(list_main, tlB, slotB) && slotB.scroll_x == 250 && slotB.scroll_y == 30,
+            "disabled feature does not overwrite saved slots");
+
+        // Re-enable while currently viewing Tab A: staying on Tab A must NOT jump!
+        core.set_enabled(true);
+        auto pStayA = core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 14.0, 0, 0), true);
+        chk(!pStayA.should_restore, "re-enabling does not unexpectedly jump current Tab A");
+
+        // Next switch A -> B immediately restores Tab B!
+        core.begin_model_change(make_sample(list_main, tlA, ctrlA, cmA, 14.0, 0, 0));
+        auto pReEn = core.end_model_change(make_sample(list_main, tlB, ctrlB, cmB, 14.0, 0, 0));
+        chk(pReEn.should_restore && pReEn.target_sx == 250 && pReEn.target_sy == 30,
+            "switching A -> B after re-enabling restores Tab B immediately");
+        std::printf("  [PASS] Stock Mode / Option OFF bypass & clean re-enable\n");
+    }
+
+    // 6. Multi-PWTrackListView isolation + in-document Timeline 1 <-> Timeline 2 switch
+    {
+        TimelineViewMemoryCore core;
+        // Main track list saves (28.0, 800, 160) for tlA; aux track list saves (12.0, 0, 0) for tlA
+        core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 28.0, 800, 160), true);
+        core.on_live_activity(make_sample(list_aux,  tlA, ctrlA, cmA, 12.0, 0,   0),   true);
+        TimelineViewSlot sm{}, sa{};
+        chk(core.lookup_slot(list_main, tlA, sm) && sm.scroll_x == 800 && std::fabs(sm.frame_width - 28.0) < 1e-6,
+            "aux PWTrackListView cannot clobber main PWTrackListView's saved view");
+        chk(core.lookup_slot(list_aux, tlA, sa) && sa.scroll_x == 0 && std::fabs(sa.frame_width - 12.0) < 1e-6,
+            "aux PWTrackListView keeps its own independent slot");
+
+        // In-document Timeline 1 (tlA) -> Timeline 2 (tlB, same cmA/ctrlA) -> Timeline 1 (tlA)
+        // Intermediate ScrollImpl sees cur.tl == tlB while active_tl == tlA: must NOT corrupt tlB!
+        core.on_live_activity(make_sample(list_main, tlB, ctrlA, cmA, 28.0, 800, 160), false);
+        auto pT12 = core.on_live_activity(make_sample(list_main, tlB, ctrlA, cmA, 28.0, 0, 0), true);
+        chk(!pT12.should_restore, "first visit to in-document Timeline 2 is unseen");
+        core.on_live_activity(make_sample(list_main, tlB, ctrlA, cmA, 8.0, 420, 60), false);
+        // Switch back Timeline 2 -> Timeline 1: intermediate ScrollImpl must NOT overwrite tlA's (28.0, 800, 160)!
+        core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 8.0, 420, 60), false);
+        auto pT21 = core.on_live_activity(make_sample(list_main, tlA, ctrlA, cmA, 8.0, 420, 60), true);
+        chk(pT21.should_restore && std::fabs(pT21.target_fw - 28.0) < 1e-6 &&
+            pT21.target_sx == 800 && pT21.target_sy == 160,
+            "in-document Timeline 2 -> Timeline 1 restores Timeline 1's view without ScrollImpl clobber");
+        std::printf("  [PASS] Multi-PWTrackListView isolation + in-document Timeline 1 <-> 2 switch\n");
+    }
+
+    std::printf(fails == 0 ? "  [PASS] Remember Timeline View Between Tabs: all checks passed\n"
+                           : "  [FAIL] Remember Timeline View Between Tabs: %d failures\n", fails);
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -30757,6 +31036,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
     fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());
+    fails += report_suite_fails("run_timeline_view_memory_tests", run_timeline_view_memory_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
