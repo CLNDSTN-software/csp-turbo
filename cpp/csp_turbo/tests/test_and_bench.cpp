@@ -11512,7 +11512,12 @@ static int run_smart_fill_retro_unfill_tests() {
             // Double-Tap Header Bar to Collapse Dock appended after rotate_double_tap_window_ms.
             static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u, "exp_double_tap_header_collapse must be appended at the tail!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_memo_share_pct) == 840u, "gpu_playback_memo_share_pct must be appended at the tail!");
-            static_assert(sizeof(TurboConfigExt) == 844u, "TurboConfigExt size unexpected!");
+            // E82 pose-keyed 3D cache: 4 int32 settings appended after gpu_playback_memo_share_pct.
+            static_assert(offsetof(TurboConfigExt, exp_gpu_playback_pose3d) == 844u, "exp_gpu_playback_pose3d must be appended at the tail!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -33499,7 +33504,7 @@ static int run_double_tap_header_collapse_tests() {
     {
         static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u,
                       "exp_double_tap_header_collapse must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 844u, "TurboConfigExt size unexpected!");
+        static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size unexpected!");
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -34093,6 +34098,908 @@ static int run_e51v4_pose3d_e82_memo_tests() {
 }
 // END run_e51v4_pose3d_e82_memo_tests
 
+// BEGIN run_e82_pose3d_tests
+// ============================================================================
+// Engine 82 pose-keyed 3D tile cache in VRAM (design Sections 4, 5, 8, 10.1: P1-P23 + P3b). Headless: pure key /
+// admission helpers, fake CSP property bags and offscreens, and the real PagePool / GpuPlaybackEngine on WARP.
+// ============================================================================
+namespace e82_pose3d {
+
+// ---- fake CSP property bag (P4): per (layer, prop) int / shared_ptr payloads ----
+struct FakeProps {
+    std::unordered_map<uint64_t, int32_t>     ints;
+    std::unordered_map<uint64_t, const void*> sps;
+    static uint64_t k(const void* l, int32_t p) noexcept {
+        return (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(l)) << 16) ^ static_cast<uint64_t>(static_cast<uint32_t>(p));
+    }
+};
+static FakeProps g_props;
+static int32_t __fastcall fake_get_int(void* layer, int32_t prop, int32_t* out) {
+    auto it = g_props.ints.find(FakeProps::k(layer, prop));
+    if (it == g_props.ints.end()) return 0;
+    *out = it->second;
+    return 1;
+}
+static int32_t __fastcall fake_get_sp(void* layer, int32_t prop, pose3d::RawSharedPtr* out) {
+    auto it = g_props.sps.find(FakeProps::k(layer, prop));
+    if (it == g_props.sps.end()) { out->ptr = nullptr; out->ctrl = nullptr; return 0; }
+    out->ptr = const_cast<void*>(it->second);
+    out->ctrl = nullptr;
+    return 1;
+}
+static void __fastcall fake_sp_dtor(void*) {}
+
+struct FakeLayer {
+    alignas(16) uint8_t b[0x240]{};
+    alignas(16) uint8_t rep[16]{};
+    void set_pos(int32_t x, int32_t y) { std::memcpy(b + 0x180, &x, 4); std::memcpy(b + 0x184, &y, 4); }
+    void set_parent(FakeLayer* p) {
+        uint8_t* r = p ? rep : nullptr;
+        if (p) { const int32_t uc = 1; std::memcpy(rep + 8, &uc, 4); }
+        std::memcpy(b + g_csp_structs.pwlayer_parent_ctrl, &r, sizeof(r));
+        void* pp = p ? static_cast<void*>(p->b) : nullptr;
+        std::memcpy(b + g_csp_structs.pwlayer_parent_px, &pp, sizeof(pp));
+    }
+};
+struct FakeXf {
+    alignas(16) uint8_t b[0x300]{};
+    void set(int32_t mode, const double core8[8], double angle, const double sub6[6]) {
+        std::memcpy(b + 0x10, &mode, 4);
+        std::memcpy(b + 0x40, core8, 64);
+        std::memcpy(b + 0x258, &angle, 8);
+        std::memcpy(b + 0x2B0, sub6, 48);
+    }
+};
+
+// ---- fake CSP offscreens (P20): 1x1 tile grid, BGRX tile payloads ----
+static std::unordered_map<const void*, const uint8_t*> g_tile_raw;
+static const uint8_t* __fastcall fake_lock_read(void* te) {
+    auto it = g_tile_raw.find(te);
+    return (it != g_tile_raw.end()) ? it->second : nullptr;
+}
+static void __fastcall fake_unlock_read(void*) {}
+struct FakeOff {
+    alignas(64) uint8_t off[0x120]{};
+    alignas(64) uint8_t te[0x48 * 4]{};
+    std::vector<uint8_t> raw;
+    FakeOff(int32_t w, int32_t h, bool clean, bool allocated, uint32_t bgr) : raw(256u * 1024u, 0u) {
+        const int32_t one = 1, ts = 256, sh = 8, zero = 0, four = 4;
+        std::memcpy(off + 0x60, &w, 4); std::memcpy(off + 0x64, &h, 4);
+        std::memcpy(off + 0x90, &one, 4); std::memcpy(off + 0x94, &one, 4);
+        std::memcpy(off + 0x9C, &zero, 4); std::memcpy(off + 0xA0, &four, 4);   // abpp 0, rbpp 4 (BGRX)
+        std::memcpy(off + 0xC0, &ts, 4); std::memcpy(off + 0xC4, &ts, 4);
+        std::memcpy(off + 0xC8, &sh, 4); std::memcpy(off + 0xCC, &sh, 4);
+        std::memcpy(off + 0xD0, &zero, 4); std::memcpy(off + 0xD8, &zero, 4);
+        uint8_t* tb = te;
+        uint8_t* te_end = te + 0x48;
+        std::memcpy(off + 0x100, &tb, sizeof(tb));
+        std::memcpy(off + 0x108, &te_end, sizeof(te_end));
+        const uint32_t flags = clean ? (1u << 28) : 0u;
+        std::memcpy(te + 0x14, &flags, 4);
+        if (allocated) {
+            void* blk = raw.data();
+            std::memcpy(te + 0x38, &blk, sizeof(blk));
+            for (size_t i = 0; i < 65536u; ++i) {
+                const uint32_t px = bgr ^ static_cast<uint32_t>((i * 2654435761u) & 0x0000FF00u);
+                std::memcpy(raw.data() + i * 4u, &px, 4);
+            }
+            g_tile_raw[te] = raw.data();
+        }
+    }
+};
+
+// Pose-keyed lazy 3D color surface (full-canvas occupancy, like an animated 3D layer).
+static gp::SurfaceDesc make_pose_sd(uint64_t stable_key, uint64_t pose_key, int32_t tiles_x, int32_t tiles_y,
+                                    uint64_t fallback = 0ULL) {
+    gp::SurfaceDesc sd{};
+    sd.stable_key = stable_key;
+    sd.num_levels = 1u;
+    sd.levels[0].w = tiles_x * 256; sd.levels[0].h = tiles_y * 256;
+    sd.levels[0].tiles_x = tiles_x; sd.levels[0].tiles_y = tiles_y;
+    sd.levels[0].valid = true; sd.levels[0].format_sig = 0x0104u;
+    sd.origin     = gp::SurfaceOrigin::CspLazy;
+    sd.lazy_flags = static_cast<uint8_t>(gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas | gp::kLazyPoseKeyed);
+    sd.layer_ptr  = 0x10000ULL;
+    sd.layer_ctrl = 0x20000ULL;
+    sd.occ        = gp::OccPyramid::all(tiles_x, tiles_y);
+    sd.pose_key   = pose_key;
+    sd.pose_fallback_key = fallback;
+    sd.bbox_x1 = sd.levels[0].w; sd.bbox_y1 = sd.levels[0].h;
+    return sd;
+}
+
+static std::vector<uint32_t> make_tile(uint32_t seed) {
+    std::vector<uint32_t> t(65536u);
+    uint32_t s = seed * 2654435761u + 1u;
+    for (auto& p : t) { s = s * 1664525u + 1013904223u; p = 0x80000000u | (s >> 8); } // alpha 128: non-uniform, not opaque
+    return t;
+}
+
+static gp::TileReadMeta meta_of(const std::vector<uint32_t>& px) {
+    gp::TileReadMeta m{};
+    gp::analyze_bgra_tile_facts(px.data(), 256u, m.all_empty, m.uniform, m.uniform_bgra, m.all_opaque);
+    return m;
+}
+
+struct NullSrc final : public gp::TileDataSource {
+    bool peek_color_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+    bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+    bool read_color_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint32_t*, uint32_t, gp::TileReadMeta&) noexcept override { return false; }
+    bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+};
+
+// Eager cel source for the pool tests (identity per (key, tile)).
+struct CelSrc final : public gp::TileDataSource {
+    static gp::TileIdentity id_of(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t) noexcept {
+        gp::TileIdentity id{};
+        id.te = reinterpret_cast<const void*>(static_cast<uintptr_t>(sd.stable_key ^ 0xCE1u));
+        id.tb_ptr = static_cast<uintptr_t>((static_cast<uint32_t>(static_cast<uint16_t>(t.y)) << 16) | static_cast<uint16_t>(t.x));
+        id.tb_ctrl = lod.k + 1u;
+        id.epoch = 1ULL;
+        id.format_sig = 0x0104u;
+        return id;
+    }
+    bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY t, gp::TileIdentity& out) const noexcept override {
+        out = id_of(sd, lod, t);
+        return true;
+    }
+    bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+    bool read_color_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint32_t*, uint32_t, gp::TileReadMeta&) noexcept override { return false; }
+    bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+};
+
+static gp::SurfaceDesc make_cel_sd(uint64_t key, int32_t tiles_x, int32_t tiles_y) {
+    gp::SurfaceDesc sd{};
+    sd.stable_key = key;
+    sd.num_levels = 1u;
+    sd.levels[0].w = tiles_x * 256; sd.levels[0].h = tiles_y * 256;
+    sd.levels[0].tiles_x = tiles_x; sd.levels[0].tiles_y = tiles_y;
+    sd.levels[0].valid = true; sd.levels[0].format_sig = 0x0104u;
+    sd.occ = gp::OccPyramid::all(tiles_x, tiles_y);
+    return sd;
+}
+
+static bool make_warp(ID3D11Device** dev, ID3D11DeviceContext** ctx) {
+    *dev = nullptr; *ctx = nullptr;
+    HMODULE h11 = LoadLibraryW(L"d3d11.dll");
+    if (!h11) return false;
+    auto fn = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"));
+    if (!fn) return false;
+    const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+    return SUCCEEDED(fn(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, dev, &got, ctx)) && *dev && *ctx;
+}
+
+// One raster layer over `sid` (optionally through an affine) on a canvas of tiles_x x tiles_y.
+static gp::FrameScene make_scene(gp::SurfaceId sid, int32_t tiles_x, int32_t tiles_y, bool affine = false) {
+    gp::FrameScene sc{};
+    sc.canvas_w = tiles_x * 256; sc.canvas_h = tiles_y * 256; sc.doc_id = 0xD0C0ULL;
+    gp::LayerState ls{};
+    ls.layer_id = 0x10000ULL; ls.kind = gp::NodeKind::Raster; ls.opacity = 256u; ls.blend = 0u; ls.color = sid;
+    if (affine) {
+        ls.flags = gp::kNodeHasAffine; ls.affine_idx = 0u;
+        sc.affines.push_back(LayerAffine2x3{ 0.96592582628, -0.2588190451, 40.0, 0.2588190451, 0.96592582628, -20.0 });
+    }
+    sc.layers.push_back(ls);
+    gp::LazyLayerRef lz{};
+    lz.layer_ptr = 0x10000ULL; lz.layer_ctrl = 0x20000ULL; lz.color = sid; lz.flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+    lz.feature = gp::FeatureId::LazyStatic3D;
+    sc.lazy.push_back(lz);
+    return sc;
+}
+
+} // namespace e82_pose3d
+
+static int run_e82_pose3d_tests() {
+    using namespace e82_pose3d;
+    std::printf("=== ENGINE 82 POSE-KEYED 3D CACHE IN VRAM (P1-P23 + P3b) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* m) {
+        if (!cond) { std::printf("  [FAIL] E82-POSE3D: %s\n", m); ++fails; }
+    };
+    auto bits_of = [](double d) { uint64_t b = 0ULL; std::memcpy(&b, &d, sizeof(b)); return b; };
+    constexpr uint64_t kNoFrame = Timeline3DState::kNoFrame;
+
+    gp::PoseKeyInputs base{};
+    base.enabled = true; base.is_3d = true; base.always_ensure = true;
+    base.own_840 = true; base.anc_or_83f = false; base.xf_hash = 0ULL;
+    base.frame_bits = bits_of(14.0); base.frame_valid = true;
+    base.doc_id = 0xD0C0ULL; base.canvas_w = 2048; base.canvas_h = 1536;
+    base.layer_ptr = 0x1000u; base.layer_ctrl = 0x2000u; base.cache_mipmap = 0x3000u; base.chain_ctrl = 0x4000u;
+    base.l0_w = 2048; base.l0_h = 1536; base.format_sig = 0x0104u;
+    base.cache_ox = 3; base.cache_oy = 4; base.off[0] = 1; base.off[1] = 2; base.off[2] = 3; base.off[3] = 4;
+    base.edit_epoch_3d = 7ULL; base.pose_salt = 1ULL;
+    const gp::PoseKeyDecision d0 = gp::decide_pose_key(base);
+
+    // ---------------- P1: every gate ----------------
+    {
+        chk(d0.mode == gp::PoseKeyMode::Frame && d0.pose_key != 0ULL && d0.reject == gp::kPoseRejNone, "P1 base inputs give a Frame key");
+        struct Gate { const char* name; void (*f)(gp::PoseKeyInputs&); uint8_t rej; };
+        const Gate gates[] = {
+            { "disabled",  [](gp::PoseKeyInputs& i) { i.enabled = false; },          gp::kPoseRejDisabled },
+            { "not 3D",    [](gp::PoseKeyInputs& i) { i.is_3d = false; },            gp::kPoseRejNot3d },
+            { "static",    [](gp::PoseKeyInputs& i) { i.always_ensure = false; },    gp::kPoseRejStatic },
+            { "mask",      [](gp::PoseKeyInputs& i) { i.is_mask = true; },           gp::kPoseRejMask },
+            { "bypass",    [](gp::PoseKeyInputs& i) { i.bypass_live_edit = true; },  gp::kPoseRejBypass },
+            { "census",    [](gp::PoseKeyInputs& i) { i.census = true; },            gp::kPoseRejCensus },
+            { "no frame",  [](gp::PoseKeyInputs& i) { i.frame_valid = false; },      gp::kPoseRejNoFrame },
+            { "kNoFrame",  [](gp::PoseKeyInputs& i) { i.frame_bits = Timeline3DState::kNoFrame; }, gp::kPoseRejNoFrame },
+        };
+        for (const Gate& g : gates) {
+            gp::PoseKeyInputs in = base;
+            g.f(in);
+            const gp::PoseKeyDecision d = gp::decide_pose_key(in);
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "P1 gate '%s' -> mode None, key 0, reject %u", g.name, static_cast<unsigned>(g.rej));
+            chk(d.mode == gp::PoseKeyMode::None && d.pose_key == 0ULL && d.reject == g.rej, msg);
+        }
+    }
+
+    // ---------------- P2: Xf only for no own 0x0840 + ancestor + usable hash (Engine 38 rule) ----------------
+    {
+        gp::PoseKeyInputs x = base; x.own_840 = false; x.anc_or_83f = true; x.xf_hash = 0xABCDEF01ULL;
+        chk(gp::decide_pose_key(x).mode == gp::PoseKeyMode::Xf, "P2 no own 0x0840 + ancestor + hash -> Xf");
+        gp::PoseKeyInputs a = x; a.own_840 = true;
+        chk(gp::decide_pose_key(a).mode == gp::PoseKeyMode::Frame, "P2 own 0x0840 -> Frame");
+        gp::PoseKeyInputs b = x; b.xf_hash = 0ULL;
+        chk(gp::decide_pose_key(b).mode == gp::PoseKeyMode::Frame, "P2 unusable (0) hash -> Frame");
+        gp::PoseKeyInputs c = x; c.anc_or_83f = false;
+        chk(gp::decide_pose_key(c).mode == gp::PoseKeyMode::Frame, "P2 no ancestor / 0x083F -> Frame");
+        gp::PoseKeyInputs nf = x; nf.frame_valid = false;
+        chk(gp::decide_pose_key(nf).mode == gp::PoseKeyMode::Xf && gp::decide_pose_key(nf).pose_key != 0ULL,
+            "P2 Xf needs no frame (held transforms key without the timeline)");
+        gp::PoseKeyInputs x2 = x; x2.frame_bits = bits_of(99.0);
+        chk(gp::decide_pose_key(x2).pose_key == gp::decide_pose_key(x).pose_key, "P2 Xf key ignores the frame number");
+    }
+
+    // ---------------- P3: key sensitivity; never 0 ----------------
+    {
+        struct Mut { const char* name; void (*f)(gp::PoseKeyInputs&); };
+        const Mut muts[] = {
+            { "doc_id",        [](gp::PoseKeyInputs& i) { i.doc_id ^= 1ULL; } },
+            { "canvas_w",      [](gp::PoseKeyInputs& i) { i.canvas_w += 1; } },
+            { "canvas_h",      [](gp::PoseKeyInputs& i) { i.canvas_h += 1; } },
+            { "layer_ptr",     [](gp::PoseKeyInputs& i) { i.layer_ptr += 8u; } },
+            { "layer_ctrl",    [](gp::PoseKeyInputs& i) { i.layer_ctrl += 8u; } },
+            { "cache_mipmap",  [](gp::PoseKeyInputs& i) { i.cache_mipmap += 8u; } },
+            { "chain_ctrl",    [](gp::PoseKeyInputs& i) { i.chain_ctrl += 8u; } },
+            { "l0_w",          [](gp::PoseKeyInputs& i) { i.l0_w += 1; } },
+            { "l0_h",          [](gp::PoseKeyInputs& i) { i.l0_h += 1; } },
+            { "format_sig",    [](gp::PoseKeyInputs& i) { i.format_sig ^= 0x10000u; } },
+            { "cache_ox",      [](gp::PoseKeyInputs& i) { i.cache_ox += 1; } },
+            { "cache_oy",      [](gp::PoseKeyInputs& i) { i.cache_oy += 1; } },
+            { "off[0]",        [](gp::PoseKeyInputs& i) { i.off[0] += 1; } },
+            { "off[1]",        [](gp::PoseKeyInputs& i) { i.off[1] += 1; } },
+            { "off[2]",        [](gp::PoseKeyInputs& i) { i.off[2] += 1; } },
+            { "off[3]",        [](gp::PoseKeyInputs& i) { i.off[3] += 1; } },
+            { "frame",         [](gp::PoseKeyInputs& i) { double f = 15.0; std::memcpy(&i.frame_bits, &f, 8); } },
+            { "edit_epoch_3d", [](gp::PoseKeyInputs& i) { i.edit_epoch_3d += 1ULL; } },
+            { "pose_salt",     [](gp::PoseKeyInputs& i) { i.pose_salt += 1ULL; } },
+        };
+        std::unordered_set<uint64_t> seen{ d0.pose_key };
+        for (const Mut& m : muts) {
+            gp::PoseKeyInputs in = base;
+            m.f(in);
+            const uint64_t k = gp::decide_pose_key(in).pose_key;
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "P3 changing %s alone changes the key (never 0, never another input's key)", m.name);
+            chk(k != 0ULL && k != d0.pose_key && seen.insert(k).second, msg);
+        }
+        gp::PoseKeyInputs x = base; x.own_840 = false; x.anc_or_83f = true; x.xf_hash = 0x1111ULL;
+        gp::PoseKeyInputs x2 = x; x2.xf_hash = 0x2222ULL;
+        chk(gp::decide_pose_key(x).pose_key != gp::decide_pose_key(x2).pose_key, "P3 Xf: a new ancestor transform hash changes the key");
+        chk(gp::decide_pose_key(x).pose_key != d0.pose_key, "P3 Xf and Frame keys never alias");
+        std::unordered_set<uint64_t> pages;
+        bool page_ok = true;
+        for (uint64_t pk = 1ULL; pk < 2000ULL; ++pk) {
+            const uint64_t p = gp::pose_page_key(0x7FF612340000ULL, pk * 0x9E3779B97F4A7C15ULL);
+            page_ok = page_ok && p != 0ULL && p != 0x7FF612340000ULL && pages.insert(p).second;
+        }
+        chk(page_ok && gp::pose_page_key(0ULL, 0ULL) != 0ULL, "P3 pose_page_key: never 0, never the stable key, no collision over 2000 poses");
+    }
+
+    // ---------------- P3b: Prefer Speed fractional frames key as the integer frame CSP evaluates ----------------
+    {
+        gp::PoseKeyInputs a = base; a.frame_bits = bits_of(14.0318472);
+        gp::PoseKeyInputs b = base; b.frame_bits = bits_of(14.0842913);
+        gp::PoseKeyInputs c = base; c.frame_bits = bits_of(15.0);
+        gp::PoseKeyInputs e = base; e.frame_bits = bits_of(14.0);
+        const uint64_t ka = gp::decide_pose_key(a).pose_key, kb = gp::decide_pose_key(b).pose_key;
+        const uint64_t kc = gp::decide_pose_key(c).pose_key, ke = gp::decide_pose_key(e).pose_key;
+        chk(ka != 0ULL && ka == kb, "P3b loop 1 (14.0318) and loop 2 (14.0842) give the EXACT same pose_key");
+        chk(ka == ke, "P3b 14.03 / 14.08 key as integer frame 14.0");
+        chk(kc != ka && kc != 0ULL, "P3b frame 15.0 gives a different pose_key");
+        gp::PoseKeyInputs n = base; n.frame_bits = bits_of(std::numeric_limits<double>::quiet_NaN());
+        chk(gp::decide_pose_key(n).mode == gp::PoseKeyMode::None, "P3b NaN frame -> no key (never a garbage key)");
+        (void)kNoFrame;
+    }
+
+    // ---------------- P4: pose3d:: helpers on recorded property fixtures (the readers E38 / E51 / E82 share) ----------------
+    {
+        pose3d::PropFns pf{};
+        pf.get_int = &fake_get_int; pf.get_sp = &fake_get_sp; pf.sp_dtor = &fake_sp_dtor;
+        g_props = FakeProps{};
+        FakeLayer root, folder, own, child, child83f;
+        folder.set_parent(&root); own.set_parent(&folder); child.set_parent(&folder); child83f.set_parent(&root);
+        root.set_parent(nullptr);
+        child.set_pos(10, 20); folder.set_pos(5, 6);
+        FakeXf fxf;
+        const double core8[8] = { 1.0, 1.0, 0.0, 0.0, 120.5, 64.25, 0.0, 0.0 };
+        const double sub6[6]  = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+        fxf.set(0, core8, 0.0, sub6);
+        g_props.ints[FakeProps::k(folder.b, 0x840)] = 3;      // ancestor keyframes
+        g_props.ints[FakeProps::k(own.b, 0x840)]    = 2;      // own keyframes
+        g_props.ints[FakeProps::k(child83f.b, 0x83F)] = 1;    // inherited flag, no keyframed ancestor
+        g_props.sps[FakeProps::k(folder.b, 0x0834)] = fxf.b;  // ancestor affine transform
+
+        bool o = false, a = false; uint64_t h = 0ULL;
+        const bool kf_own = pose3d::inspect_layer_kf_seh(pf, own.b, o, a, h);
+        chk(kf_own && o && a && h == 0ULL, "P4 own 0x0840: animated, own keys, no transform hash (Frame mode)");
+        const bool kf_child = pose3d::inspect_layer_kf_seh(pf, child.b, o, a, h);
+        chk(kf_child && !o && a && h != 0ULL, "P4 keyframed ancestor + affine 0x0834: animated, usable chained hash (Xf mode)");
+        chk(h == pose3d::read_layer_0834_hash_seh(pf, child.b), "P4 inspect hash == read_layer_0834_hash_seh");
+        const uint64_t want = pose3d::combine_3d_0834_hashes(
+            pose3d::combine_3d_0834_hashes(0ULL, -1, (static_cast<uint64_t>(10u) << 32) | 20u), 1,
+            pose3d::hash_3d_affine_0834_transform_core8(0, core8, 0.0, sub6, 5, 6));
+        chk(h == want, "P4 chained hash matches the recorded fixture (self position + ancestor 0x0834 at hop 1)");
+        const bool kf_83f = pose3d::inspect_layer_kf_seh(pf, child83f.b, o, a, h);
+        chk(kf_83f && !o && a && h == 0ULL, "P4 0x083F with no keyframed ancestor: exact per-frame keying (hash 0)");
+        FakeLayer lone; lone.set_parent(nullptr);
+        chk(!pose3d::inspect_layer_kf_seh(pf, lone.b, o, a, h) && !o && !a, "P4 static layer: not animated");
+        // Non-affine ancestor -> 0; enabled 2D camera on the chain -> 0.
+        FakeXf persp; double c8p[8]; std::memcpy(c8p, core8, sizeof(c8p)); c8p[3] = 0.25; persp.set(0, c8p, 0.0, sub6);
+        g_props.sps[FakeProps::k(folder.b, 0x0834)] = persp.b;
+        chk(pose3d::read_layer_0834_hash_seh(pf, child.b) == 0ULL, "P4 perspective ancestor -> hash 0 (Frame mode)");
+        g_props.sps[FakeProps::k(folder.b, 0x0834)] = fxf.b;
+        static uint8_t cam_payload[16]{};
+        g_props.sps[FakeProps::k(root.b, 0x0A8C)] = cam_payload;
+        g_props.ints[FakeProps::k(root.b, 0x0AA0)] = 1;
+        chk(pose3d::read_layer_0834_hash_seh(pf, child.b) == 0ULL, "P4 enabled 2D camera above -> hash 0 (Frame mode)");
+        g_props.ints[FakeProps::k(root.b, 0x0AA0)] = 0;
+        chk(pose3d::read_layer_0834_hash_seh(pf, child.b) == want, "P4 disabled 2D camera is ignored");
+        g_props = FakeProps{};
+    }
+
+    // ---------------- I-POSE-ID / 4.10 pure helpers ----------------
+    {
+        const gp::SurfaceDesc sd = make_pose_sd(0x51AB1E00ULL, 0x1234ULL, 2, 2);
+        const gp::TileIdentity id = gp::pose_tile_identity(sd, gp::Lod{ 1u }, gp::TileXY{ 1, 0 });
+        chk(id.te == nullptr && id.tb_ptr == static_cast<uintptr_t>(sd.stable_key) && id.tb_ctrl == static_cast<uintptr_t>(sd.pose_key),
+            "I-POSE-ID identity holds no TileEntry pointer and both keys in full");
+        chk(id != gp::pose_tile_identity(sd, gp::Lod{ 0u }, gp::TileXY{ 1, 0 }) && id != gp::pose_tile_identity(sd, gp::Lod{ 1u }, gp::TileXY{ 0, 0 }),
+            "I-POSE-ID identity differs per LOD and tile");
+        chk(sd.is_pose_keyed() && sd.page_key() == gp::pose_page_key(sd.stable_key, sd.pose_key), "SurfaceDesc::page_key() of a pose surface");
+        gp::SurfaceDesc m = sd; m.is_mask = true;
+        gp::SurfaceDesc nf = sd; nf.lazy_flags = gp::kLazyAlwaysEnsure;
+        gp::SurfaceDesc ek = sd; ek.origin = gp::SurfaceOrigin::CspEager;
+        chk(!m.is_pose_keyed() && !nf.is_pose_keyed() && !ek.is_pose_keyed() && ek.page_key() == ek.stable_key,
+            "is_pose_keyed(): never a mask, needs kLazyPoseKeyed and CspLazy");
+        chk(gp::pose_uniform_pixel_hash(true, 0x12345678u) == 0ULL &&
+            gp::pose_uniform_pixel_hash(false, 0xFF102030u) == gp::pose_uniform_pixel_hash(false, 0xFF102030u) &&
+            gp::pose_uniform_pixel_hash(false, 0xFF102030u) != gp::pose_uniform_pixel_hash(false, 0xFF102031u) &&
+            gp::pose_uniform_pixel_hash(false, 0u) != 0ULL, "pose_uniform_pixel_hash: content-derived, empty = 0");
+    }
+
+    // ---------------- P16 (pure): thrash guard on a loop 3x the capacity ----------------
+    {
+        const uint32_t cap = 4u, loop = 12u;
+        std::vector<uint32_t> lru; // MRU at the back
+        gp::PoseAdmission adm{};
+        bool froze = false;
+        uint32_t hits_last = 0u;
+        for (uint32_t pass = 0u; pass < 12u; ++pass) {
+            uint32_t hits = 0u;
+            for (uint32_t f = 0u; f < loop; ++f) {
+                auto it = std::find(lru.begin(), lru.end(), f);
+                bool hit = false; uint32_t ev = 0u;
+                if (it != lru.end()) { lru.erase(it); lru.push_back(f); hit = true; ++hits; }
+                else if (lru.size() < cap) lru.push_back(f);
+                else if (gp::pose_admit_evict(adm)) { lru.erase(lru.begin()); lru.push_back(f); ev = 1u; }
+                gp::pose_admission_note(adm, hit, ev, static_cast<uint32_t>(lru.size()));
+                froze = froze || adm.frozen;
+            }
+            hits_last = hits;
+        }
+        chk(froze && adm.frozen, "P16 loop of 3x capacity freezes admission");
+        chk(hits_last == cap, "P16 frozen: the poses that fit hit on every replay");
+        gp::pose_admission_reset(adm);
+        chk(!adm.frozen && gp::pose_admit_evict(adm), "P16 session arm unfreezes");
+        gp::PoseAdmission fit{};
+        for (uint32_t i = 0u; i < 200u; ++i) gp::pose_admission_note(fit, (i % 3u) != 0u, 0u, 3u);
+        chk(!fit.frozen, "P16 a loop that fits (hits, no evictions) never freezes");
+    }
+
+    // ---------------- P17 (pure): key drift across EnsureRendered ----------------
+    {
+        const gp::SurfaceDesc before = make_pose_sd(0x51AB1E00ULL, d0.pose_key, 2, 2);
+        gp::PoseKeyInputs moved = base; moved.edit_epoch_3d += 1ULL; // a 3D drag landed between the two builds
+        const gp::SurfaceDesc after_same  = make_pose_sd(0x51AB1E00ULL, d0.pose_key, 2, 2);
+        const gp::SurfaceDesc after_drift = make_pose_sd(0x51AB1E00ULL, gp::decide_pose_key(moved).pose_key, 2, 2);
+        gp::SurfaceDesc after_plain = after_same; after_plain.lazy_flags = gp::kLazyAlwaysEnsure;
+        chk(gp::pose_commit_allowed(before.pose_key, &after_same), "P17 unchanged key: commit allowed");
+        chk(!gp::pose_commit_allowed(before.pose_key, &after_drift), "P17 key drift: nothing committed");
+        chk(!gp::pose_commit_allowed(before.pose_key, &after_plain) && !gp::pose_commit_allowed(before.pose_key, nullptr) &&
+            !gp::pose_commit_allowed(0ULL, &after_same), "P17 surface no longer pose-keyed / gone / no key: nothing committed");
+        gp::PoseKeyInputs salted = moved; salted.pose_salt += 1ULL;
+        chk(gp::decide_pose_key(salted).pose_key != after_drift.pose_key && gp::decide_pose_key(salted).pose_key != before.pose_key,
+            "P17 the salt bump after a drift moves every key");
+    }
+
+    // ---------------- P11 / P21 / P12 preparation: data source + probes ----------------
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* dctx = nullptr;
+    chk(make_warp(&dev, &dctx), "headless D3D11 WARP device");
+    if (!dev || !dctx) return fails;
+
+    NullSrc nsrc;
+    std::vector<uint32_t> pxA = make_tile(1u), pxB = make_tile(2u), pxA2 = make_tile(3u);
+    const gp::ContentKey ckA = CspTileDataSource::pose_content_hash(pxA.data(), meta_of(pxA));
+    const gp::ContentKey ckB = CspTileDataSource::pose_content_hash(pxB.data(), meta_of(pxB));
+    const uint64_t kStable = 0x7FF6AB120000ULL;
+    const uint64_t kA = 0xA0A0A0A0A0ULL, kB = 0xB0B0B0B0B0ULL, kC = 0xC0C0C0C0C0ULL;
+
+    // ---------------- P5 - P10 on a real PagePool (WARP) ----------------
+    {
+        auto pool = std::make_unique<gp::PagePool>();
+        pool->bind_device(dev, dctx, nullptr, 104ULL << 20);
+        gp::SurfaceTable tbl;
+        const gp::SurfaceDesc sdA = make_pose_sd(kStable, kA, 2, 2);
+        const gp::SurfaceId sid = tbl.upsert(sdA);
+        pool->begin_frame(&tbl, &nsrc, 1ULL);
+        const gp::TileXY t00{ 0, 0 };
+        const uint64_t up0 = pool->stats().color_pages_uploaded;
+        chk(pool->commit_pose_color_tile(sdA, gp::Lod{ 0u }, t00, meta_of(pxA), pxA.data(), ckA, true), "P5 commit pose A tile");
+        const gp::TilePageFacts fA = pool->resolve_color(sid, gp::Lod{ 0u }, t00);
+        chk(fA.state == gp::TileState::Ready && fA.shift == 0u && !fA.missing_want && !fA.missing_resident &&
+            fA.ref.kind() == gp::PageKind::Src, "P5 resolve A: Ready, exact, shift 0, no StreamWant");
+        chk(pool->pose_color_resident(sdA, gp::Lod{ 0u }, t00), "P5 pose_color_resident(A)");
+        gp::ContentKey got{};
+        chk(pool->pose_content(sdA, gp::Lod{ 0u }, t00, got) && got == ckA, "P5 pose_content returns the committed hash");
+
+        // P6: pose B, fallback = A's page.
+        const gp::SurfaceDesc sdB = make_pose_sd(kStable, kB, 2, 2, sdA.page_key());
+        tbl.upsert(sdB);
+        pool->begin_frame(&tbl, &nsrc, 2ULL);
+        const gp::TilePageFacts fB = pool->resolve_color(sid, gp::Lod{ 0u }, t00);
+        chk(fB.state == gp::TileState::Stale && fB.ref.bits == fA.ref.bits && !fB.missing_resident && !fB.missing_want && !fB.is_opaque,
+            "P6 pose B after A only: Stale with A's page (I-POSE-NOHOLE), no StreamWant");
+        chk(fB.pixel_hash != fA.pixel_hash, "P6 the Stale fact never carries the exact pixel_hash (frame stays inexact)");
+
+        // P7: pose C, no fallback.
+        const gp::SurfaceDesc sdC = make_pose_sd(kStable, kC, 2, 2);
+        tbl.upsert(sdC);
+        const gp::TilePageFacts fC = pool->resolve_color(sid, gp::Lod{ 0u }, t00);
+        chk(fC.state == gp::TileState::Stale && fC.ref.is_transparent() && fC.missing_resident && !fC.missing_want,
+            "P7 no pose and no fallback: Stale, transparent, missing_resident");
+
+        // P8: A and B both resident, alternate frames: both hit, different root keys, zero uploads.
+        tbl.upsert(sdB);
+        chk(pool->commit_pose_color_tile(sdB, gp::Lod{ 0u }, t00, meta_of(pxB), pxB.data(), ckB, true), "P8 commit pose B");
+        const uint64_t up1 = pool->stats().color_pages_uploaded;
+        gp::MemoHistory hist{};
+        gp::CompileOptions opt{ false, false, true, true };
+        const gp::FrameScene sc = make_scene(sid, 2, 2);
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 512, 512, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+        gp::ContentKey root[4]{};
+        bool all_exact = true, no_wants = true;
+        for (int f = 0; f < 4; ++f) {
+            tbl.upsert((f & 1) ? sdB : sdA);
+            pool->begin_frame(&tbl, &nsrc, 10ULL + static_cast<uint64_t>(f));
+            gp::FramePlan plan{};
+            gp::compile_frame(sc, tbl, win, *pool, hist, opt, plan);
+            root[f] = plan.programs.empty() ? gp::ContentKey{} : plan.programs[0].root_key;
+            all_exact = all_exact && !plan.has_stale && plan.mat_reqs.empty() && !plan.programs.empty() && plan.programs[0].exact;
+            no_wants = no_wants && plan.wants.empty();
+        }
+        chk(all_exact && no_wants, "P8 alternating resident poses: every frame exact, no Stale, no StreamWant");
+        chk(!root[0].empty() && root[0] == root[2] && root[1] == root[3] && root[0] != root[1], "P8 poses A and B give different, stable root keys");
+        chk(pool->stats().color_pages_uploaded == up1 && up1 == up0 + 2u, "P8 zero uploads while alternating");
+
+        // P9: empty and uniform pose tiles: zero VRAM, empty tile drops the layer, solid tile keeps its key across poses.
+        const uint32_t slots_before = pool->pose_slots_live();
+        std::vector<uint32_t> empty(65536u, 0u), solid(65536u, 0xFF336699u);
+        const gp::TileXY t10{ 1, 0 }, t01{ 0, 1 };
+        chk(pool->commit_pose_color_tile(sdA, gp::Lod{ 0u }, t10, meta_of(empty), empty.data(),
+                                         CspTileDataSource::pose_content_hash(empty.data(), meta_of(empty)), true) &&
+            pool->commit_pose_color_tile(sdA, gp::Lod{ 0u }, t01, meta_of(solid), solid.data(),
+                                         CspTileDataSource::pose_content_hash(solid.data(), meta_of(solid)), true) &&
+            pool->commit_pose_color_tile(sdB, gp::Lod{ 0u }, t01, meta_of(solid), solid.data(),
+                                         CspTileDataSource::pose_content_hash(solid.data(), meta_of(solid)), true),
+            "P9 commit empty + solid pose tiles");
+        chk(pool->pose_slots_live() == slots_before, "P9 uniform / empty pose tiles take 0 color slots");
+        chk(pool->debug_uniform_present(gp::PagePool::pose_page_pk(sdA, gp::Lod{ 0u }, t10)), "P9 stored in the uniform map");
+        tbl.upsert(sdA);
+        pool->begin_frame(&tbl, &nsrc, 20ULL);
+        const gp::TilePageFacts fe = pool->resolve_color(sid, gp::Lod{ 0u }, t10);
+        const gp::TilePageFacts fsA = pool->resolve_color(sid, gp::Lod{ 0u }, t01);
+        tbl.upsert(sdB);
+        const gp::TilePageFacts fsB = pool->resolve_color(sid, gp::Lod{ 0u }, t01);
+        chk(fe.state == gp::TileState::Ready && fe.ref.is_transparent() && fe.pixel_hash == 0ULL,
+            "P9 empty pose tile: transparent, pixel_hash 0 (Path B drops the layer before hashing)");
+        chk(fsA.ref.kind() == gp::PageKind::Solid && fsB.ref.kind() == gp::PageKind::Solid && fsA.solid_bgra == 0xFF336699u &&
+            fsA.pixel_hash == fsB.pixel_hash && fsA.is_opaque, "P9 solid pose tile: Solid page, same pixel_hash across poses");
+        {
+            gp::FramePlan pa{}, pb{};
+            const gp::ViewWindow w2{ gp::Lod{ 0u }, 512, 512, gp::TileXY{ 0, 1 }, gp::TileXY{ 1, 2 } };
+            tbl.upsert(sdA); pool->begin_frame(&tbl, &nsrc, 21ULL); gp::compile_frame(sc, tbl, w2, *pool, hist, opt, pa);
+            tbl.upsert(sdB); pool->begin_frame(&tbl, &nsrc, 22ULL); gp::compile_frame(sc, tbl, w2, *pool, hist, opt, pb);
+            chk(!pa.programs.empty() && !pb.programs.empty() && pa.programs[0].root_key == pb.programs[0].root_key,
+                "P9 a solid tile keeps its root key across poses (root-skip survives the pose change)");
+            gp::FramePlan pe{};
+            const gp::ViewWindow w3{ gp::Lod{ 0u }, 512, 512, gp::TileXY{ 1, 0 }, gp::TileXY{ 2, 1 } };
+            tbl.upsert(sdA); pool->begin_frame(&tbl, &nsrc, 23ULL); gp::compile_frame(sc, tbl, w3, *pool, hist, opt, pe);
+            chk(!pe.programs.empty() && pe.programs[0].op_count <= 1u, "P9 the layer is dropped from an all-empty pose tile");
+        }
+
+        // P10: read_color_tile refuses pose surfaces; a cold pose compiles to Stale + MaterializeReq, never a StreamWant.
+        {
+            CspTileDataSource ts;
+            std::vector<uint32_t> buf(65536u);
+            gp::TileReadMeta m{};
+            chk(!ts.read_color_tile(sdA, gp::Lod{ 0u }, t00, buf.data(), 256u, m), "P10 read_color_tile(pose) == false (I-POSE-NOSTREAM)");
+            const gp::SurfaceDesc cold = make_pose_sd(kStable, 0xC01DULL, 2, 2);
+            tbl.upsert(cold);
+            pool->begin_frame(&tbl, &nsrc, 30ULL);
+            gp::FramePlan pc{};
+            gp::compile_frame(sc, tbl, win, *pool, hist, opt, pc);
+            chk(pc.wants.empty() && pc.has_stale && !pc.mat_reqs.empty(), "P10 cold pose: no StreamWant, Stale + MaterializeReq");
+        }
+
+        // P20: LOD. Pose committed at LOD 1 only -> LOD 0 misses.
+        {
+            gp::SurfaceDesc l2 = make_pose_sd(kStable + 0x100ULL, 0x2020ULL, 2, 2);
+            l2.num_levels = 2u; l2.levels[1].w = 256; l2.levels[1].h = 256; l2.levels[1].tiles_x = 1; l2.levels[1].tiles_y = 1;
+            l2.levels[1].valid = true; l2.levels[1].format_sig = 0x0104u;
+            const gp::SurfaceId sid2 = tbl.upsert(l2);
+            pool->begin_frame(&tbl, &nsrc, 40ULL);
+            chk(pool->commit_pose_color_tile(l2, gp::Lod{ 1u }, t00, meta_of(pxA), pxA.data(), ckA, true), "P20 commit at LOD 1");
+            chk(pool->pose_color_resident(l2, gp::Lod{ 1u }, t00) && !pool->pose_color_resident(l2, gp::Lod{ 0u }, t00),
+                "P20 LOD 1 resident, LOD 0 misses");
+            const gp::TilePageFacts f0 = pool->resolve_color(sid2, gp::Lod{ 0u }, t00);
+            chk(f0.state == gp::TileState::Stale && !f0.missing_want, "P20 LOD 0 miss is Stale, never streamed");
+        }
+    }
+
+    // ---------------- P20 (I-POSE-NATIVE): a clean Level 0 with a dirty LOD 1 commits nothing at LOD 1 ----------------
+    {
+        CspTileDataSource ts;
+        ts.bind(&fake_lock_read, &fake_unlock_read, nullptr);
+        FakeOff l0(256, 256, /*clean=*/true, /*allocated=*/true, 0x00204060u);
+        FakeOff l1(128, 128, /*clean=*/false, /*allocated=*/true, 0x00604020u);
+        FakeOff l1c(128, 128, /*clean=*/true, /*allocated=*/false, 0u);
+        gp::SurfaceDesc sd = make_pose_sd(0x0FF5C2EEULL, 0x5151ULL, 1, 1);
+        sd.num_levels = 2u;
+        sd.levels[0].offscreen = l0.off;
+        sd.levels[1].w = 128; sd.levels[1].h = 128; sd.levels[1].tiles_x = 1; sd.levels[1].tiles_y = 1;
+        sd.levels[1].valid = true; sd.levels[1].format_sig = 0x0104u; sd.levels[1].offscreen = l1.off;
+        std::vector<uint32_t> buf(65536u);
+        gp::TileReadMeta m{}; gp::ContentKey ck{};
+        chk(!ts.read_pose_tile_after_ensure(sd, gp::Lod{ 1u }, gp::TileXY{ 0, 0 }, buf.data(), m, ck),
+            "P20 dirty LOD 1 tile (clean Level 0): nothing read at LOD 1 (no Level-0 downsample)");
+        chk(ts.read_pose_tile_after_ensure(sd, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, buf.data(), m, ck) && !ck.empty() &&
+            !m.uniform && m.all_opaque && m.id == gp::pose_tile_identity(sd, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }),
+            "P20 clean native Level-0 tile is read and hashed");
+        const gp::ContentKey ck0 = ck;
+        chk(ts.read_pose_tile_after_ensure(sd, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, buf.data(), m, ck) && ck == ck0,
+            "P18 the content hash is deterministic");
+        sd.levels[1].offscreen = l1c.off;
+        chk(ts.read_pose_tile_after_ensure(sd, gp::Lod{ 1u }, gp::TileXY{ 0, 0 }, buf.data(), m, ck) && m.all_empty && m.uniform,
+            "4.10 clean unallocated tile (tb == 0) is empty without reading pixels");
+        g_tile_raw.clear();
+    }
+
+    // ---------------- P11 / P12 / P21: one state machine for tile_state, collect_lazy_reqs and the pre-plan gate ----------------
+    {
+        auto pool = std::make_unique<gp::PagePool>();
+        pool->bind_device(dev, dctx, nullptr, 104ULL << 20);
+        gp::SurfaceTable tbl;
+        const gp::SurfaceDesc sd = make_pose_sd(kStable, kA, 2, 2);
+        const gp::SurfaceId sid = tbl.upsert(sd);
+        pool->begin_frame(&tbl, &nsrc, 1ULL);
+        CspTileDataSource ts;
+        const gp::TileXY t00{ 0, 0 }, t11{ 1, 1 };
+        chk(ts.tile_state(sd, gp::Lod{ 0u }, t00) == gp::TileState::Stale, "P11 unbound probe: Stale");
+        struct Ctx { gp::PagePool* p; };
+        Ctx c{ pool.get() };
+        ts.bind_pose_probe([](void* x, const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t) {
+            return static_cast<Ctx*>(x)->p->pose_color_resident(s, l, t);
+        }, &c);
+        chk(ts.tile_state(sd, gp::Lod{ 0u }, t00) == gp::TileState::Stale, "P11 bound probe, cold: Stale");
+        pool->commit_pose_color_tile(sd, gp::Lod{ 0u }, t00, meta_of(pxA), pxA.data(), ckA, true);
+        chk(ts.tile_state(sd, gp::Lod{ 0u }, t00) == gp::TileState::Ready && ts.tile_state(sd, gp::Lod{ 0u }, t11) == gp::TileState::Stale,
+            "P11 bound probe == pool residency");
+        chk(ts.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 5, 5 }) == gp::TileState::Absent, "P11 unoccupied tile: Absent");
+        ts.set_pose_audit(sd.stable_key);
+        chk(ts.tile_state(sd, gp::Lod{ 0u }, t00) == gp::TileState::Stale, "P11 audit forces a resident tile Stale");
+        ts.set_pose_audit(0ULL);
+        gp::TileIdentity pid{};
+        chk(ts.peek_color_identity(sd, gp::Lod{ 0u }, t00, pid) && pid == gp::pose_tile_identity(sd, gp::Lod{ 0u }, t00),
+            "P11 peek_color_identity(pose) = pose_tile_identity, no TileEntry read");
+
+        const gp::FrameScene sc = make_scene(sid, 2, 2);
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 512, 512, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 2 } };
+        std::vector<gp::MaterializeReq> reqs;
+        // Half resident (1 of 4).
+        gp::collect_lazy_reqs(sc, tbl, win, ts, reqs);
+        chk(reqs.size() == 3u, "P12 half-resident pose: only the 3 missing tiles");
+        auto res = [&](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t) noexcept { return pool->pose_color_resident(s, l, t); };
+        chk(GpuPlaybackController::needs_ui_materialize_pure(sc, tbl, win, res), "P21 one missing tile -> UI materialize");
+        for (int16_t y = 0; y < 2; ++y) for (int16_t x = 0; x < 2; ++x)
+            pool->commit_pose_color_tile(sd, gp::Lod{ 0u }, gp::TileXY{ x, y }, meta_of(pxA), pxA.data(), ckA, true);
+        gp::collect_lazy_reqs(sc, tbl, win, ts, reqs);
+        chk(reqs.empty(), "P12 resident pose: empty (hot path)");
+        chk(!GpuPlaybackController::needs_ui_materialize_pure(sc, tbl, win, res), "P21 all resident -> pre-plan may run");
+        const gp::SurfaceDesc cold = make_pose_sd(kStable, kB, 2, 2);
+        tbl.upsert(cold);
+        gp::collect_lazy_reqs(sc, tbl, win, ts, reqs);
+        chk(reqs.size() == 4u, "P12 cold pose: the full visible rect");
+        tbl.upsert(sd);
+        // A non-pose always-ensure layer and a ProxyFx layer keep the UI path.
+        gp::FrameScene sc2 = sc;
+        gp::SurfaceDesc plain = make_pose_sd(kStable + 7ULL, 0ULL, 2, 2);
+        plain.lazy_flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+        gp::LazyLayerRef lz2 = sc.lazy[0]; lz2.color = tbl.upsert(plain);
+        sc2.lazy.push_back(lz2);
+        chk(GpuPlaybackController::needs_ui_materialize_pure(sc2, tbl, win, res), "P21 non-pose always-ensure layer -> UI materialize");
+        gp::FrameScene sc3 = sc;
+        sc3.proxy_fx.push_back(gp::ProxyFxLayerRef{});
+        chk(GpuPlaybackController::needs_ui_materialize_pure(sc3, tbl, win, res), "P21 ProxyFx layer -> UI materialize");
+    }
+
+    // ---------------- P13 / P15 / P14 / P16 / P18 / P19 on a small pool (2 slices = 128 slots, cap 64) ----------------
+    {
+        auto pool = std::make_unique<gp::PagePool>();
+        pool->bind_device(dev, dctx, nullptr, 72ULL << 20);
+        gp::SurfaceTable tbl;
+        CelSrc csrc;
+        uint64_t frame = 1ULL;
+        pool->begin_frame(&tbl, &csrc, frame);
+        chk(pool->color_slot_capacity() == 128u && pool->pose_cap_slots() == 64u && pool->pose_floor_slots() == 32u &&
+            pool->cel_floor_slots() == 64u, "P14 class split: 128 slots, pose cap 64, pose floor 32, cel floor 64");
+
+        // P13: whole-pose eviction.
+        const gp::SurfaceDesc pa = make_pose_sd(kStable, kA, 8, 8);
+        std::vector<uint32_t> uni(65536u, 0xFF00FF00u);
+        pool->commit_pose_color_tile(pa, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, meta_of(pxA), pxA.data(), ckA, true);
+        pool->commit_pose_color_tile(pa, gp::Lod{ 0u }, gp::TileXY{ 1, 0 }, meta_of(pxB), pxB.data(), ckB, true);
+        pool->commit_pose_color_tile(pa, gp::Lod{ 0u }, gp::TileXY{ 2, 0 }, meta_of(uni), uni.data(),
+                                     CspTileDataSource::pose_content_hash(uni.data(), meta_of(uni)), true);
+        chk(pool->pose_slots_live() == 2u && pool->poses_live() == 1u, "P13 pose with 2 pages + 1 uniform tile");
+        pool->evict_pose(pa.page_key());
+        chk(pool->pose_slots_live() == 0u && pool->poses_live() == 0u && !pool->pose_known(pa.page_key()) &&
+            !pool->debug_uniform_present(gp::PagePool::pose_page_pk(pa, gp::Lod{ 0u }, gp::TileXY{ 2, 0 })) &&
+            !pool->pose_color_resident(pa, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }) && pool->stats().pose_evictions == 1u,
+            "P13 whole-pose eviction: slots freed, uniform entries gone, directory entry gone");
+
+        // P15: a cel upload steals one slot of a pose (poses above their floor, pool full).
+        std::vector<std::vector<uint32_t>> tiles;
+        for (uint32_t i = 0u; i < 8u; ++i) tiles.push_back(make_tile(100u + i));
+        ++frame; pool->begin_frame(&tbl, &csrc, frame);
+        uint32_t ok40 = 0u;
+        for (int32_t i = 0; i < 40; ++i) {
+            const gp::TileXY t{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) };
+            ok40 += pool->commit_pose_color_tile(pa, gp::Lod{ 0u }, t, meta_of(tiles[i & 7]), tiles[i & 7].data(), ckA, true) ? 1u : 0u;
+        }
+        const gp::SurfaceDesc cel = make_cel_sd(0xCE1000ULL, 16, 16);
+        uint32_t cels_ok = 0u;
+        for (int32_t i = 0; i < 88; ++i) {
+            const gp::TileXY t{ static_cast<int16_t>(i % 16), static_cast<int16_t>(i / 16) };
+            gp::TileReadMeta m = meta_of(tiles[i & 7]); m.id = CelSrc::id_of(cel, gp::Lod{ 0u }, t);
+            cels_ok += pool->commit_color_tile(cel, gp::Lod{ 0u }, t, m, tiles[i & 7].data()) ? 1u : 0u;
+        }
+        chk(ok40 == 40u && cels_ok == 88u && pool->pose_slots_live() == 40u && pool->cel_slots_live() == 88u,
+            "P15 setup: 40 pose pages + 88 cel pages fill the pool");
+        const std::vector<uint32_t> pslots = pool->debug_pose_slots(pa.page_key());
+        ++frame; pool->begin_frame(&tbl, &csrc, frame);
+        const gp::TileXY stolen_t{ 0, 6 };
+        gp::TileReadMeta sm = meta_of(tiles[0]); sm.id = CelSrc::id_of(cel, gp::Lod{ 0u }, stolen_t);
+        chk(pool->commit_color_tile(cel, gp::Lod{ 0u }, stolen_t, sm, tiles[0].data()), "P15 cel upload into a full pool");
+        uint32_t lost = 0u, kept = 0u;
+        for (int32_t i = 0; i < 40; ++i) {
+            const gp::TileXY t{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) };
+            if (pool->pose_color_resident(pa, gp::Lod{ 0u }, t)) ++kept; else ++lost;
+        }
+        chk(lost == 1u && kept == 39u, "P15 exactly the stolen tile misses, the pose's other tiles hit");
+        uint32_t stolen_idx = UINT32_MAX;
+        for (uint32_t s : pslots) if (!pool->debug_slot_is_pose(s)) stolen_idx = s;
+        chk(stolen_idx != UINT32_MAX, "P15 the stolen slot now holds a cel page");
+        pool->evict_pose(pa.page_key());
+        chk(pool->color_resident(cel, gp::Lod{ 0u }, stolen_t, sm.id) && pool->pose_slots_live() == 0u && pool->cel_slots_live() == 89u,
+            "P15 evict_pose does not free the cel's slot (slot.key verified)");
+
+        // P14: flood cels with poses resident -> poses never under their floor.
+        ++frame; pool->begin_frame(&tbl, &csrc, frame);
+        const gp::SurfaceDesc pf = make_pose_sd(kStable + 1ULL, 0xF100DULL, 8, 8);
+        for (int32_t i = 0; i < 39; ++i) {
+            const gp::TileXY t{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) };
+            pool->commit_pose_color_tile(pf, gp::Lod{ 0u }, t, meta_of(tiles[i & 7]), tiles[i & 7].data(), ckB, true);
+        }
+        uint32_t min_pose = pool->pose_slots_live();
+        const gp::SurfaceDesc cel2 = make_cel_sd(0xCE2000ULL, 32, 32);
+        for (int32_t i = 0; i < 400; ++i) {
+            ++frame; pool->begin_frame(&tbl, &csrc, frame);
+            const gp::TileXY t{ static_cast<int16_t>(i % 32), static_cast<int16_t>(i / 32) };
+            gp::TileReadMeta m = meta_of(tiles[i & 7]); m.id = CelSrc::id_of(cel2, gp::Lod{ 0u }, t);
+            pool->commit_color_tile(cel2, gp::Lod{ 0u }, t, m, tiles[i & 7].data());
+            min_pose = std::min<uint32_t>(min_pose, pool->pose_slots_live());
+        }
+        chk(min_pose >= pool->pose_floor_slots() && pool->pose_slots_live() == pool->pose_floor_slots(),
+            "P14 a cel flood pushes poses down to their floor (32), never under");
+        // Flood poses with the cel arena full -> cels never under their floor, poses never over their cap.
+        uint32_t min_cel = pool->cel_slots_live(), max_pose = pool->pose_slots_live();
+        for (int32_t p = 0; p < 30; ++p) {
+            ++frame; pool->begin_frame(&tbl, &csrc, frame);
+            const gp::SurfaceDesc ps = make_pose_sd(kStable + 2ULL, 0x900000ULL + static_cast<uint64_t>(p), 8, 8);
+            for (int32_t i = 0; i < 8; ++i) {
+                const gp::TileXY t{ static_cast<int16_t>(i), 0 };
+                pool->commit_pose_color_tile(ps, gp::Lod{ 0u }, t, meta_of(tiles[i]), tiles[i].data(), ckA, true);
+                min_cel  = std::min<uint32_t>(min_cel, pool->cel_slots_live());
+                max_pose = std::max<uint32_t>(max_pose, pool->pose_slots_live());
+            }
+        }
+        chk(min_cel >= pool->cel_floor_slots() && max_pose <= pool->pose_cap_slots() && pool->stats().pose_evictions > 1u,
+            "P14 a pose flood keeps cels at or above their floor (64) and poses at or below their cap (64), evicting whole poses");
+        // Current-frame pages are never evicted.
+        ++frame; pool->begin_frame(&tbl, &csrc, frame);
+        const gp::SurfaceDesc cel3 = make_cel_sd(0xCE3000ULL, 16, 16);
+        uint32_t cur_ok = 0u;
+        for (int32_t i = 0; i < 128; ++i) {
+            const gp::TileXY t{ static_cast<int16_t>(i % 16), static_cast<int16_t>(i / 16) };
+            gp::TileReadMeta m = meta_of(tiles[i & 7]); m.id = CelSrc::id_of(cel3, gp::Lod{ 0u }, t);
+            cur_ok += pool->commit_color_tile(cel3, gp::Lod{ 0u }, t, m, tiles[i & 7].data()) ? 1u : 0u;
+        }
+        chk(cur_ok == 128u - pool->pose_floor_slots() && pool->pose_slots_live() == pool->pose_floor_slots(),
+            "P14 a same-frame cel burst fills everything but the pose floor (current-frame cel pages are not victims)");
+        const gp::SurfaceDesc late = make_pose_sd(kStable + 3ULL, 0x1A7EULL, 8, 8);
+        for (int32_t i = 0; i < 40; ++i) {
+            (void)pool->commit_pose_color_tile(late, gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) },
+                                               meta_of(tiles[i & 7]), tiles[i & 7].data(), ckA, true);
+        }
+        uint32_t still = 0u;
+        for (int32_t i = 0; i < 128; ++i) {
+            const gp::TileXY t{ static_cast<int16_t>(i % 16), static_cast<int16_t>(i / 16) };
+            if (pool->color_resident(cel3, gp::Lod{ 0u }, t, CelSrc::id_of(cel3, gp::Lod{ 0u }, t))) ++still;
+        }
+        uint32_t late_res = 0u;
+        for (int32_t i = 0; i < 40; ++i)
+            late_res += pool->pose_color_resident(late, gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) }) ? 1u : 0u;
+        chk(still == cur_ok && late_res == pool->pose_floor_slots(),
+            "P14 pages touched in the current frame are never evicted (a same-frame pose burst only recycles older pose pages)");
+
+        // P16 (pool): frozen admission never evicts a pose to make room.
+        pool->purge_poses();
+        ++frame; pool->begin_frame(&tbl, &csrc, frame);
+        pool->set_pose_limits(10u, 64u); // cap = 12 slots
+        const gp::SurfaceDesc fz1 = make_pose_sd(kStable + 4ULL, 0xF2001ULL, 8, 8);
+        for (int32_t i = 0; i < 12; ++i)
+            pool->commit_pose_color_tile(fz1, gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) },
+                                         meta_of(tiles[i & 7]), tiles[i & 7].data(), ckA, true);
+        ++frame; pool->begin_frame(&tbl, &csrc, frame);
+        const gp::SurfaceDesc fz2 = make_pose_sd(kStable + 4ULL, 0xF2002ULL, 8, 8);
+        const uint64_t fail0 = pool->stats().pose_commit_fail;
+        const bool frozen_ok = pool->commit_pose_color_tile(fz2, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, meta_of(pxB), pxB.data(), ckB, false);
+        chk(!frozen_ok && pool->pose_known(fz1.page_key()) && pool->pose_slots_live() == 12u && pool->stats().pose_commit_fail == fail0 + 1u,
+            "P16 frozen admission at the cap: the new pose is refused, the resident pose stays");
+        chk(pool->commit_pose_color_tile(fz2, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }, meta_of(pxB), pxB.data(), ckB, true) &&
+            !pool->pose_known(fz1.page_key()), "P16 unfrozen admission evicts the LRU pose whole");
+        pool->set_pose_limits(50u, 2048u);
+
+        // P18: audit. Equal hash -> ok; different hash -> mismatch -> salt bump -> every pose unreachable.
+        const gp::SurfaceDesc au = make_pose_sd(kStable + 5ULL, gp::decide_pose_key(base).pose_key, 8, 8);
+        pool->commit_pose_color_tile(au, gp::Lod{ 0u }, gp::TileXY{ 3, 3 }, meta_of(pxA), pxA.data(), ckA, true);
+        gp::ContentKey stored{};
+        chk(pool->pose_content(au, gp::Lod{ 0u }, gp::TileXY{ 3, 3 }, stored) && stored == ckA &&
+            stored == CspTileDataSource::pose_content_hash(pxA.data(), meta_of(pxA)), "P18 re-rendered identical pixels: audit ok");
+        std::vector<uint32_t> px1 = pxA; px1[777] ^= 0x00010000u;
+        chk(CspTileDataSource::pose_content_hash(px1.data(), meta_of(px1)) != stored, "P18 one changed pixel: audit mismatch");
+        gp::PoseKeyInputs bumped = base; bumped.pose_salt += 1ULL;
+        const gp::SurfaceDesc au2 = make_pose_sd(kStable + 5ULL, gp::decide_pose_key(bumped).pose_key, 8, 8);
+        chk(!pool->pose_color_resident(au2, gp::Lod{ 0u }, gp::TileXY{ 3, 3 }), "P18 after the salt bump the old pose is unreachable");
+
+        // P19: salt bump (doc / device / sandbox / release_all) -> unreachable; release_all empties the directory.
+        gp::PoseKeyInputs doc2 = base; doc2.doc_id ^= 0x55ULL; doc2.pose_salt += 1ULL;
+        chk(gp::decide_pose_key(doc2).pose_key != au.pose_key, "P19 doc change + salt bump: a new key");
+        chk(pool->poses_live() > 0u, "P19 poses resident before release_all");
+        pool->release_all();
+        chk(pool->poses_live() == 0u && pool->pose_slots_live() == 0u && !pool->pose_color_resident(au, gp::Lod{ 0u }, gp::TileXY{ 3, 3 }),
+            "P19 release_all leaves an empty directory");
+    }
+
+    // ---------------- P22 / P23 through the real GpuPlaybackEngine / compiler (WARP) ----------------
+    {
+        gp::GpuPlaybackEngine eng;
+        chk(eng.init(dev, dctx, 77ULL, e82_legacy_budget(128), e82_test_vram()), "P22 GpuPlaybackEngine::init");
+        gp::SurfaceTable tbl;
+        const gp::SurfaceDesc sd = make_pose_sd(kStable, kA, 2, 2);
+        const gp::SurfaceId sid = tbl.upsert(sd);
+        for (int16_t y = 0; y < 2; ++y) for (int16_t x = 0; x < 2; ++x)
+            chk(eng.commit_pose_color_tile(sd, gp::Lod{ 0u }, gp::TileXY{ x, y }, meta_of(pxA), pxA.data(), ckA, true), "P22 commit pose tile");
+        const gp::FrameScene sc = make_scene(sid, 2, 2);
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 512, 512, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 2 } };
+        CspTileDataSource ts;
+        ts.bind_pose_probe([](void* x, const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t) {
+            return static_cast<gp::GpuPlaybackEngine*>(x)->pose_color_resident(s, l, t);
+        }, &eng);
+        std::vector<gp::MaterializeReq> reqs;
+        gp::collect_lazy_reqs(sc, tbl, win, ts, reqs);
+        chk(reqs.empty(), "P22 hot frame: collect_lazy_reqs empty -> zero sandbox calls, zero second builds (Section 4.6 step 1)");
+        gp::CompileOptions opt{ true, true, true, true };
+        auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+        const gp::FrameResult r1 = eng.render(sc, tbl, win, ts, 500u, opt, false, seq);
+        const gp::FrameResult r2 = eng.render(sc, tbl, win, ts, 500u, opt, false, seq);
+        chk(r1.ok && r1.exact && !r1.has_stale && r1.stats.tiles_uploaded == 0u, "P22 first hot frame: exact, no Stale, zero uploads");
+        chk(r2.ok && r2.exact && r2.stats.tiles_uploaded == 0u && r2.stats.tiles_skipped == 4u && r2.stats.tiles_dispatched == 0u,
+            "P22 second hot frame: every tile root-skipped (no frame-key invalidation), zero uploads");
+        // A different resident pose re-composites (new root keys), then root-skips again.
+        const gp::SurfaceDesc sdB = make_pose_sd(kStable, kB, 2, 2);
+        for (int16_t y = 0; y < 2; ++y) for (int16_t x = 0; x < 2; ++x)
+            eng.commit_pose_color_tile(sdB, gp::Lod{ 0u }, gp::TileXY{ x, y }, meta_of(pxB), pxB.data(), ckB, true);
+        tbl.upsert(sdB);
+        const gp::FrameResult r3 = eng.render(sc, tbl, win, ts, 500u, opt, false, seq);
+        tbl.upsert(sd);
+        const gp::FrameResult r4 = eng.render(sc, tbl, win, ts, 500u, opt, false, seq);
+        chk(r3.ok && r3.exact && r3.stats.tiles_dispatched == 4u && r4.ok && r4.exact && r4.stats.tiles_uploaded == 0u,
+            "P8/P22 alternating resident poses re-composite exactly with zero uploads");
+
+        // P23: a pose layer under an affine (Path A): resample key differs per pose; same key (memo hit) when it repeats.
+        gp::PagePool& pool = eng.debug_pool();
+        const gp::FrameScene sca = make_scene(sid, 2, 2, /*affine=*/true);
+        gp::MemoHistory hist{};
+        gp::CompileOptions po{ true, false, false, true };
+        auto plan_keys = [&](const gp::SurfaceDesc& s, uint64_t f) {
+            tbl.upsert(s);
+            pool.begin_frame(&tbl, &ts, f);
+            pool.prepare_parallel_compile(true);
+            gp::FramePlan plan{};
+            gp::compile_frame(sca, tbl, win, pool, hist, po, plan);
+            std::vector<gp::ContentKey> keys;
+            for (const auto& pr : plan.resamples) keys.push_back(pr.key);
+            pool.rollback_pending_memos();
+            return keys;
+        };
+        const auto kA1 = plan_keys(sd, 1000ULL), kB1 = plan_keys(sdB, 1001ULL), kA2 = plan_keys(sd, 1002ULL);
+        chk(!kA1.empty() && kA1.size() == kB1.size() && kA1 != kB1, "P23 resample keys differ per pose (pixel_hash is pose-specific)");
+        chk(kA1 == kA2, "P23 the same pose repeats the same resample keys (memo hit)");
+        eng.release_all();
+    }
+
+    // ---------------- Settings: TurboConfigExt tail, defaults, INI round-trip and clamps ----------------
+    {
+        static_assert(offsetof(TurboConfigExt, exp_gpu_playback_pose3d) == 844u, "exp_gpu_playback_pose3d offset");
+        static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
+        static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
+        static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
+        static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size");
+        TurboConfigExt def{};
+        chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
+            def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring ini = std::wstring(tmp_dir) + L"csp_turbo_pose3d_test.ini";
+        TurboConfig cfg{};
+        TurboConfigExt e{};
+        e.exp_gpu_playback_pose3d = 0; e.gpu_playback_pose3d_vram_pct = 70; e.gpu_playback_pose3d_max_poses = 300;
+        e.gpu_playback_pose3d_audit_every = 25;
+        save_config_to_ini(cfg, ini.c_str(), &e);
+        const TurboConfigExt rt = load_config_ext(ini.c_str());
+        chk(rt.exp_gpu_playback_pose3d == 0 && rt.gpu_playback_pose3d_vram_pct == 70 && rt.gpu_playback_pose3d_max_poses == 300 &&
+            rt.gpu_playback_pose3d_audit_every == 25, "S2 INI round-trip of the 4 pose3d keys");
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_playback_pose3d_vram_pct", L"5", ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_playback_pose3d_max_poses", L"999999", ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_playback_pose3d_audit_every", L"-4", ini.c_str());
+        const TurboConfigExt cl = load_config_ext(ini.c_str());
+        chk(cl.gpu_playback_pose3d_vram_pct == 10 && cl.gpu_playback_pose3d_max_poses == 16384 && cl.gpu_playback_pose3d_audit_every == 0,
+            "S2 INI values are clamped (10..90, 64..16384, 0..100000)");
+        DeleteFileW(ini.c_str());
+    }
+
+    if (dctx) dctx->Release();
+    if (dev) dev->Release();
+    if (fails == 0) std::printf("  [PASS] E82 pose-keyed 3D cache: P1-P23 + P3b + settings\n");
+    return fails;
+}
+// END run_e82_pose3d_tests
+
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -34343,6 +35250,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fm == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--e82-pose3d") == 0) { // Engine 82 pose-keyed 3D cache suite alone (P1-P23 + P3b)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fp = report_suite_fails("run_e82_pose3d_tests", run_e82_pose3d_tests());
+            std::printf(fp == 0 ? "ALL E82 POSE3D TESTS PASSED\n" : "E82 POSE3D: %d failures\n", fp);
+            pool.shutdown();
+            return fp == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pr3b") == 0) { // Engine 82 PR 3B ProxyFx suite alone (fast iteration)
             std::printf("=== csp_turbo_tests --e82-pr3b ===\n");
             const int f3b = report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
@@ -34418,6 +35332,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
     fails += report_suite_fails("run_e82_pr4_homography_tests", run_e82_pr4_homography_tests());
     fails += report_suite_fails("run_e82_solid_palette_tests", run_e82_solid_palette_tests());
+    fails += report_suite_fails("run_e82_pose3d_tests", run_e82_pose3d_tests());
     fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
