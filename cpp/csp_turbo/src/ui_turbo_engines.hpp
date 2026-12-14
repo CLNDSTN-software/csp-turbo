@@ -2146,7 +2146,9 @@ using RebuildToolOptCtrlsFn = void(__fastcall*)(BoostSharedPtr* container_sp_byv
 
 class ToolPropertyRebuildCoalescer {
 public:
-    static constexpr UINT     kMsgFlushToolOptRebuild = WM_APP + 0x56u;
+    // Must remain distinct from kMsgFeaturesPanelAction (0x55), kMsgHotReload (0x56),
+    // SmoothViewportEngine::kMsgSmoothTick (0x57), and kMsgEmptyEyeRecheck (0x7A).
+    static constexpr UINT     kMsgFlushToolOptRebuild = WM_APP + 0x58u;
     static constexpr uint64_t kBurstWindowMs          = 25ULL;
     static constexpr size_t   kMaxPending             = 8u;
 
@@ -2321,6 +2323,7 @@ public:
 
     size_t pending_view_count() const noexcept { return pending_view_count_; }
     size_t pending_opt_count()  const noexcept { return pending_opt_count_; }
+    bool   has_pending()        const noexcept { return pending_view_count_ > 0u || pending_opt_count_ > 0u; }
 
 private:
     struct PendingOpt {
