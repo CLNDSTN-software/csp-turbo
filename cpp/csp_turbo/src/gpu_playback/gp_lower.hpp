@@ -70,7 +70,8 @@ static constexpr uint32_t kRungCount = 5u;
     X(ColorProofView,     kIneligColorProof,      Rung::Lut,    15) \
     X(SpatialCb20Fill,    kIneligCorrectionLayer, Rung::Proxy,  16) \
     X(LeafLayerFx,        kIneligLayerFx5DE,      Rung::Proxy,  17) \
-    X(FolderLayerFx,      kIneligLayerFx5DE,      Rung::Proxy,  18)
+    X(FolderLayerFx,      kIneligLayerFx5DE,      Rung::Proxy,  18) \
+    X(LazyFillLayer,      kIneligUnmatSpecial,    Rung::Lazy,   19)
 
 enum class FeatureId : uint8_t {
 #define GP_FEAT_ENUM(Name, Bit, DefRung, IniBit) Name,
@@ -134,6 +135,62 @@ enum class TileState : uint8_t {
     Ready  = 1u, // resident & clean: safe to read from any thread
     Stale  = 2u, // dirty or unrasterized: needs materialize() on the UI thread
 };
+
+// PR 3A (Gate G5 C7): lazy-raster fill layers. SetDrawToRender (0x1423E3780) stores the generator in PropID
+// 0x1E and its render type in PropID 0x1F; the generator renders into [layer+0xB8] at LOD 0 on demand, exactly
+// like the 3D / vector caches the CspLazy rung already materializes (PWLayer::EnsureRendered + IsTileValid).
+//   0x3C Gradient fill   generator 0x1424BA320, settings PropID 0x320 (shared_ptr<PWGradationFillInfo>)
+//   0x14 Image material  generator 0x14244CC10, settings PropID 0x64 (ResizableImageInfo)
+// NOTE: render type 0x14 (PropID 0x1F) is unrelated to PropID 0x14 (the vector-layer marker) and to the
+// SpecialRenderType (PropID 0x21) kind 0x14 of Paper::Cb20.
+static constexpr int32_t kPropDrawToRenderType = 0x1F;
+static constexpr int32_t kPropGradationFill    = 0x320;
+static constexpr int32_t kPropImageMaterial    = 0x64;
+static constexpr int32_t kDrawTypeGradient     = 0x3C;
+static constexpr int32_t kDrawTypeImageMat     = 0x14;
+
+enum class FillKind : uint8_t {
+    None          = 0u,
+    Gradient      = 1u, // render type 0x3C + PropID 0x320
+    ImageMaterial = 2u, // render type 0x14 + PropID 0x64
+};
+
+// Both the render type AND its settings holder must be present: a stray type without its blob (or a blob
+// without the generator) is not a verified lazy-raster fill -> legacy path.
+constexpr FillKind classify_fill_layer(bool has_type, int32_t render_type, bool has_320, bool has_64) noexcept {
+    if (!has_type) return FillKind::None;
+    if (render_type == kDrawTypeGradient && has_320) return FillKind::Gradient;
+    if (render_type == kDrawTypeImageMat && has_64)  return FillKind::ImageMaterial;
+    return FillKind::None;
+}
+
+// Verified @ 0x1425ACCA3 -> 0x1424E2B70 (0x142465760 / 0x1424656F0):
+// CompositeLayerStackIntoOffscreen skips any layer carrying PropID 0x0708 or 0x0709 (File Object /
+// Light Table / Frame) when PropID 0x07DA != 0, regardless of the view's hide_draft flag.
+constexpr bool is_layer_hidden_by_7da(int32_t prop_7da, int32_t hide_draft, bool has_708, bool has_709) noexcept {
+    return prop_7da != 0 && (hide_draft != 0 || has_708 || has_709);
+}
+
+// Gate G5 C8 (I-KEY-COMPLETE): CSP layers have NO revision counter (prop setters swap a fresh boost::any holder
+// into [layer+0x68] and nothing increments). The fill identity therefore combines every cheap observable that
+// changes on an edit: layer pointer, render type (0x1F), [layer+0x160] flags, the settings holder pointer
+// (cand+0x28 of PropID 0x320 / 0x64) and the shared_ptr payload it holds. Holder addresses can be reused (ABA),
+// so this key is NEVER the only invalidation: pixels are read only from tiles CSP itself reports clean
+// (IsTileValid + content_gen / tile_write_seq epochs), and Stale tiles are re-materialized via EnsureRendered.
+constexpr uint64_t fill_content_key(FillKind kind, uintptr_t layer, int32_t render_type, uint32_t flags160,
+                                    uintptr_t holder, uintptr_t payload0) noexcept {
+    if (kind == FillKind::None) return 0ULL;
+    uint64_t h = 0x46494C4C4B455933ULL; // "FILLKEY3"
+    const uint64_t w[5] = { static_cast<uint64_t>(layer),
+                            static_cast<uint64_t>(static_cast<uint32_t>(render_type)) | (static_cast<uint64_t>(kind) << 32),
+                            static_cast<uint64_t>(flags160), static_cast<uint64_t>(holder), static_cast<uint64_t>(payload0) };
+    for (uint64_t v : w) {
+        h ^= v;
+        h *= 0x100000001B3ULL;
+        h ^= h >> 29;
+    }
+    return h | 1ULL; // never 0 for a fill layer
+}
 
 // PR 1D payload for OpCode::Colorize: the resolved PWBlockRender layer-color / tone fields CSP feeds its
 // layer-color kernels (0x1433F7970 RGB eval, 0x1433F7830 gray eval, ref_tint_from_lum). Built by
@@ -281,6 +338,12 @@ constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpe
             if (in.blend_mode != 0u) return ColorizeVerdict::Stock;        // Gray tone + non-Normal unverified
             if (in.has_mask && !(in.tone[1] == 1 && in.tone[2] == 1)) return ColorizeVerdict::Stock;
         }
+        // PR 1F (Gate G5 §4.1): masked + Layer Color (use_layer_color +0x50) dispatches to 0x1434919A0, whose tone
+        // evaluator 0x143489D80 applies the 0x5DC draw_black / draw_white inks. Only both-inks-on (rgb = sub,
+        // alpha unchanged for g = 0) is verified -> a single-ink tone spec with tint stays Stock.
+        if (in.has_mask && spec && (use_sub || use_main) && !(in.tone[1] == 1 && in.tone[2] == 1)) {
+            return ColorizeVerdict::Stock;
+        }
         out.mode      = 1u;
         out.src_alpha = 1u;
         out.use_sub   = use_sub ? 1u : 0u;
@@ -402,6 +465,10 @@ struct LayerFacts {
     bool     colorize_mono     = false; // PR 1E: alpha-only (Mono rbpp 0) source plane (ExprGrayMono, kill bit 12)
 
     ColorizeSpec colorize{};
+
+    // --- PR 3A (Header stage) --- lazy-raster Gradient / Image Material fill layer (Gate G5 C7).
+    FillKind fill_kind     = FillKind::None;
+    bool     fill_animated = false; // own or inherited keyframes (PropID 0x0840 / 0x083F): legacy path, unverified
 };
 
 // PR 2A: outcome of the UI-thread LUT bake / recheck of one tonal correction layer (LutBaker + LutBank).
@@ -523,9 +590,18 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 3A capability (Gate G5 C7): Gradient (render type 0x3C) and Image Material (0x14) lazy-raster fill
+    // layers lower through the CspLazy rung (EnsureRendered + IsTileValid; LazyFillLayer, kill bit 19). Spatial
+    // cb20 comic-frame kinds (SpatialCb20Fill) and layer effects stay Stock.
+    static constexpr FeaturePolicy pr3a_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        FeaturePolicy p = pr2b_default(mask, sandbox_tripped);
+        p.cap[static_cast<uint32_t>(FeatureId::LazyFillLayer)] = Rung::Lazy;
+        return p;
+    }
+
     // The policy the shipping renderer uses.
     static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
-        return pr2b_default(mask, sandbox_tripped);
+        return pr3a_default(mask, sandbox_tripped);
     }
 
     // PR 2B: may a color-coupled correction bake a 3D LUT under this policy?
@@ -613,6 +689,16 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                                              : FeatureId::LazyVectorText;
                 if (pol.effective(lz) == Rung::Stock) return plan_reject(lz, kIneligUnmatSpecial, pol);
                 lazy_feat = lz;
+            }
+            if (lazy_feat == FeatureId::None && f.fill_kind != FillKind::None && !f.is_folder && !f.is_paper &&
+                !f.is_correction && !f.fill_animated) {
+                // PR 3A: static Gradient / Image Material -> CspLazy ([layer+0xB8] materialized by EnsureRendered,
+                // read only where IsTileValid). Killed (bit 19) or sandbox-tripped -> Stock. Keyframed fills keep
+                // the legacy path (CSP bakes 0x0834 into [+0xB8]; the fill-generator + 0x0848 interplay is unverified).
+                if (pol.effective(FeatureId::LazyFillLayer) == Rung::Stock) {
+                    return plan_reject(FeatureId::LazyFillLayer, kIneligUnmatSpecial, pol);
+                }
+                lazy_feat = FeatureId::LazyFillLayer;
             }
             if (f.is_correction) {
                 // PR 2A: tonal (kind 0x0D) corrections lower via OpCode::Adjust; spatial cb20 fills stay Stock.

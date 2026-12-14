@@ -21343,7 +21343,7 @@ static int run_e82_pr1c_tests() {
             chk(p1c.effective(fid) == (lz ? gp::Rung::Lazy : p1b.effective(fid)), "T1 pr1c_default rung table (bits 7..11 Lazy)");
             chk(!lz || (gp::feature_ini_bit(fid) == i && i >= 7u && i <= 11u), "T1 lazy features own kill bits 7..11");
         }
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2b_default().policy_hash(), "T1 current_default == pr2b_default (PR 2B supersedes 2A / 1D / 1C)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3a_default().policy_hash(), "T1 current_default == pr3a_default (PR 3A supersedes 2B / 2A / 1D / 1C)");
         chk(p1c.policy_hash() != p1b.policy_hash(), "T1 pr1c policy hash differs from pr1b");
 
         auto header = [](auto&& setup) { gp::LayerFacts f{}; f.stage = gp::PlanStage::Header; setup(f); return f; };
@@ -23231,7 +23231,7 @@ static int run_e82_pr1d_tests() {
     {
         constexpr gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2b_default().policy_hash(), "T1-PR1D current_default == pr2b_default (builds on pr1d)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3a_default().policy_hash(), "T1-PR1D current_default == pr3a_default (builds on pr1d)");
         chk(p1d.effective(gp::FeatureId::ExprGrayMono) == gp::Rung::Native && p1d.effective(gp::FeatureId::LayerColorTint) == gp::Rung::Native,
             "T1-PR1D lifts bits 12 & 13 to Native");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -24639,7 +24639,7 @@ static int run_e82_pr2a_tests() {
     {
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
         constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr2b_default().policy_hash() && p2a.policy_hash() != gp::FeaturePolicy::pr2b_default().policy_hash(), "policy current_default == pr2b_default (supersedes pr2a)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3a_default().policy_hash() && p2a.policy_hash() != gp::FeaturePolicy::pr2b_default().policy_hash(), "policy current_default == pr3a_default (supersedes pr2a)");
         chk(p2a.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Lut && p1d.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock,
             "policy pr2a lifts TonalCorrection (bit 14) to Rung::Lut");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -25870,7 +25870,8 @@ static int run_e82_pr2b_tests() {
     {
         constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
         constexpr gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == p2b.policy_hash(), "policy current_default == pr2b_default");
+        chk(gp::FeaturePolicy::pr3a_default().policy_hash() == gp::FeaturePolicy::current_default().policy_hash() &&
+            gp::FeaturePolicy::pr2b_default().effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock, "policy current_default == pr3a_default (PR 3A builds on pr2b)");
         chk(p2b.effective(gp::FeatureId::ColorProofView) == gp::Rung::Lut && p2a.effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock &&
             p2b.lut3d_enabled() && !p2a.lut3d_enabled(), "pr2b lifts ColorProofView (bit 15) to Rung::Lut and enables 3D LUTs");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -26399,6 +26400,376 @@ static int run_e82_pr2b_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 PR 3A (Gradient / Image Material via CspLazy + PWOffscreen tile release) + PR 1F (masked 8-bit
+// alpha-only / gray mono kernels 0x143491540 / 0x1434919A0) — Gate G5 §2 / §4.
+// ============================================================================
+namespace e82_pr3a {
+
+// Exact CSP 5.2.1.0 Normal-blend tail shared by 0x143491540 / 0x1434919A0 / 0x143491D50 (Gate G5 §4.3).
+static uint32_t ref_csp_normal_tail(uint32_t dst, uint32_t eff, uint32_t rgb_bgr, uint32_t comp_a) {
+    uint32_t c[3] = { dst & 0xFFu, (dst >> 8) & 0xFFu, (dst >> 16) & 0xFFu };
+    uint32_t da = dst >> 24;
+    const uint32_t s[3] = { rgb_bgr & 0xFFu, (rgb_bgr >> 8) & 0xFFu, (rgb_bgr >> 16) & 0xFFu };
+    if (eff >= 255u) {
+        if (comp_a) da = 255u;
+        c[0] = s[0]; c[1] = s[1]; c[2] = s[2];
+    } else if (da == 0u) {
+        if (comp_a) { da = eff; c[0] = s[0]; c[1] = s[1]; c[2] = s[2]; }
+    } else {
+        uint32_t t = (eff * 0x101u + 1u) >> 1;
+        if (comp_a && da < 255u) {
+            const uint32_t oa = (t * 255u + (0x8000u - t) * da) >> 15;
+            t = (t * 255u) / oa;
+            da = oa;
+        }
+        for (int k = 0; k < 3; ++k) c[k] = ((t * s[k] + (0x8000u - t) * c[k] + 0x4000u) >> 15) & 0xFFu;
+    }
+    return (c[0] & 0xFFu) | ((c[1] & 0xFFu) << 8) | ((c[2] & 0xFFu) << 16) | ((da & 0xFFu) << 24);
+}
+
+// 0x143491540: masked, 8-bit, no layer colour, tone 0, no alpha / mask threshold (Gate G5 §4.3).
+static uint32_t ref_csp_491540(uint32_t dst, uint32_t a, uint32_t m, uint32_t op, uint32_t sub_bgr, uint32_t comp_a) {
+    if (a == 0u || m == 0u) return dst;
+    uint32_t eff = (a * op) >> 8;
+    eff = static_cast<uint32_t>((static_cast<uint64_t>(m * eff) * 0x80808081ULL) >> 39); // floor(m * eff / 255)
+    return ref_csp_normal_tail(dst, eff, sub_bgr, comp_a);
+}
+
+// 0x1434919A0: masked, layer colour on OR tone 1, both inks on, alpha-only source (g = 0), no thresholds
+// (Gate G5 §4.4): eval folds opacity, mask scales, a == 0 skips the pixel entirely, rgb = sub.
+static uint32_t ref_csp_4919A0(uint32_t dst, uint32_t a, uint32_t m, uint32_t op, uint32_t sub_bgr, uint32_t comp_a) {
+    if (a == 0u || m == 0u) return dst;
+    uint32_t e = (a * op) >> 8;
+    e = (m * e) / 255u;
+    if (e == 0u) return dst;
+    return ref_csp_normal_tail(dst, e, sub_bgr, comp_a);
+}
+
+// Exact except RGB written under a zero output alpha (invisible; documented PR 1E / 1F divergence).
+static bool px_equal_visible(uint32_t a, uint32_t b) {
+    if ((a >> 24) != (b >> 24)) return false;
+    if ((a >> 24) == 0u) return true;
+    return a == b;
+}
+
+static uint32_t vm_masked_mono(const gp::ColorizeSpec& cz, uint32_t dst, uint32_t a, uint32_t m, uint32_t op, uint32_t comp_a) {
+    const uint32_t src_packed = 0x00FFFFFFu | (a << 24); // alpha-only plane: packed white RGB (Issue #93)
+    const uint32_t c_px = gp::apply_colorize_op(gp::make_colorize_op(cz, static_cast<uint16_t>(op)), src_packed);
+    return gp_blend_pixel(dst, c_px, 0u, 256u, m, 255u, comp_a);
+}
+
+// Fake PWOffscreen grid (256 x 256 tiles, TileEntry stride 0x48) for CspLazy tile-validity tests.
+struct FakeOff {
+    std::vector<uint8_t> off = std::vector<uint8_t>(0x140, 0);
+    std::vector<uint8_t> tiles;
+    FakeOff(int32_t tx, int32_t ty) : tiles(static_cast<size_t>(tx * ty) * 0x48u, 0) {
+        *reinterpret_cast<int32_t*>(off.data() + 0x60) = tx * 256;
+        *reinterpret_cast<int32_t*>(off.data() + 0x64) = ty * 256;
+        *reinterpret_cast<int32_t*>(off.data() + 0x90) = tx;
+        *reinterpret_cast<int32_t*>(off.data() + 0x94) = ty;
+        *reinterpret_cast<int32_t*>(off.data() + 0x9C) = 1;
+        *reinterpret_cast<int32_t*>(off.data() + 0xA0) = 4;
+        *reinterpret_cast<int32_t*>(off.data() + 0xC0) = 256;
+        *reinterpret_cast<int32_t*>(off.data() + 0xC4) = 256;
+        *reinterpret_cast<int32_t*>(off.data() + 0xC8) = 8;
+        *reinterpret_cast<int32_t*>(off.data() + 0xCC) = 8;
+        *reinterpret_cast<const uint8_t**>(off.data() + 0x100) = tiles.data();
+        *reinterpret_cast<const uint8_t**>(off.data() + 0x108) = tiles.data() + tiles.size();
+        tx_ = tx;
+    }
+    void set(int32_t x, int32_t y, bool valid, int32_t dx0 = 0, int32_t dy0 = 0, int32_t dx1 = 0, int32_t dy1 = 0) {
+        uint8_t* te = tiles.data() + static_cast<size_t>(y * tx_ + x) * 0x48u;
+        *reinterpret_cast<uint32_t*>(te + 0x14) = valid ? (1u << 28) : 0u;
+        *reinterpret_cast<int32_t*>(te + 0x18) = dx0;
+        *reinterpret_cast<int32_t*>(te + 0x1C) = dy0;
+        *reinterpret_cast<int32_t*>(te + 0x20) = dx1;
+        *reinterpret_cast<int32_t*>(te + 0x24) = dy1;
+    }
+    int32_t tx_ = 0;
+};
+
+static int g_rel_calls = 0;
+static void __fastcall fake_release_tile(void*, int32_t) { ++g_rel_calls; }
+static void __fastcall fake_release_all(void*) { ++g_rel_calls; }
+static int32_t __fastcall fake_tile_idx(void*, int32_t x, int32_t y) { return (y >> 8) * 4 + (x >> 8); }
+static int32_t __fastcall fake_is_alloc(void*, int32_t, int32_t) { return 1; }
+
+} // namespace e82_pr3a
+
+static int run_e82_pr3a_tests() {
+    using namespace e82_pr3a;
+    std::printf("=== ENGINE 82 PR 3A + 1F: GRADIENT / IMAGE MATERIAL (CspLazy) + MASKED MONO KERNELS ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* m) {
+        if (!cond) { std::printf("  [FAIL] E82-3A: %s\n", m); ++fails; }
+    };
+
+    // ---------------- Policy: pr3a_default, kill bit 19 ----------------
+    {
+        constexpr gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
+        constexpr gp::FeaturePolicy p3a = gp::FeaturePolicy::pr3a_default();
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p3a.policy_hash(), "policy current_default == pr3a_default");
+        chk(gp::feature_ini_bit(gp::FeatureId::LazyFillLayer) == 19u && gp::kFeatureCount == 20u, "kill bit 19 = LazyFillLayer (dense)");
+        chk(p3a.effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Lazy && p2b.effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock,
+            "pr3a lifts LazyFillLayer to Rung::Lazy (ON by default)");
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
+            const auto f = static_cast<gp::FeatureId>(i);
+            if (f == gp::FeatureId::LazyFillLayer) continue;
+            chk(p3a.effective(f) == p2b.effective(f), "pr3a leaves every other rung unchanged");
+        }
+        chk(p3a.effective(gp::FeatureId::SpatialCb20Fill) == gp::Rung::Stock, "comic-frame cb20 (SpatialCb20Fill) stays Stock");
+        chk(p3a.policy_hash() != p2b.policy_hash(), "pr3a policy hash differs from pr2b");
+        const uint32_t k19 = ~(1u << 19);
+        chk(gp::FeaturePolicy::pr3a_default(k19).effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock &&
+            gp::FeaturePolicy::pr3a_default(k19).policy_hash() != p3a.policy_hash(), "kill bit 19 -> LazyFillLayer Stock + new policy hash");
+        chk(gp::FeaturePolicy::pr3a_default(0xFFFFFFFFu, true).effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock,
+            "I-SEH-LATCH: tripped sandbox forces LazyFillLayer to Stock");
+    }
+
+    // ---------------- classify_fill_layer ----------------
+    {
+        using gp::FillKind;
+        chk(gp::classify_fill_layer(true, 0x3C, true, false) == FillKind::Gradient, "classify: 0x1F = 0x3C + PropID 0x320 -> Gradient");
+        chk(gp::classify_fill_layer(true, 0x14, false, true) == FillKind::ImageMaterial, "classify: 0x1F = 0x14 + PropID 0x64 -> ImageMaterial");
+        chk(gp::classify_fill_layer(true, 0x3C, false, true) == FillKind::None &&
+            gp::classify_fill_layer(true, 0x14, true, false) == FillKind::None, "classify: render type without its own settings blob -> None");
+        chk(gp::classify_fill_layer(false, 0x3C, true, true) == FillKind::None, "classify: no PropID 0x1F -> None");
+        const int32_t others[] = { 0x0A, 0x0B, 0x1E, 0x28, 0x32, 0x34, 0x3D, 0x46, 0x50, 0 };
+        bool none = true;
+        for (int32_t t : others) none = none && gp::classify_fill_layer(true, t, true, true) == FillKind::None;
+        chk(none, "classify: vector / text / paper / other DrawToRender types are not PR 3A fills");
+    }
+
+    // ---------------- plan_layer lowering ----------------
+    {
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default();
+        for (int k = 0; k < 2; ++k) {
+            gp::LayerFacts h{};
+            h.stage = gp::PlanStage::Header;
+            h.fill_kind = (k == 0) ? gp::FillKind::Gradient : gp::FillKind::ImageMaterial;
+            const gp::LayerPlan p = gp::plan_layer(h, pol);
+            chk(p.accepted() && p.lazy() && p.feature == gp::FeatureId::LazyFillLayer && p.rung == gp::Rung::Lazy &&
+                p.xform == gp::XformKind::Identity,
+                k == 0 ? "Header: Gradient (0x3C) -> CspLazy / LazyFillLayer / Rung::Lazy" : "Header: Image Material (0x14) -> CspLazy / LazyFillLayer");
+            const gp::LayerPlan pk = gp::plan_layer(h, gp::FeaturePolicy::current_default(~(1u << 19)));
+            chk(pk.rejected() && pk.feature == gp::FeatureId::LazyFillLayer && pk.inelig == gp::kIneligUnmatSpecial,
+                "Header: kill bit 19 -> fill layer back to Stock (kIneligUnmatSpecial)");
+            const gp::LayerPlan pt = gp::plan_layer(h, gp::FeaturePolicy::current_default(0xFFFFFFFFu, true));
+            chk(pt.rejected() && pt.feature == gp::FeatureId::LazyFillLayer, "Header: sandbox latch -> fill layer Stock");
+            gp::LayerFacts hb = h; hb.blend_supported = false; hb.blend_mode = 33u;
+            chk(gp::plan_layer(hb, pol).rejected() && gp::plan_layer(hb, pol).inelig == gp::kIneligUnsupportedMode,
+                "Header: fill with unsupported blend -> Stock (kIneligUnsupportedMode)");
+            gp::LayerFacts ha = h; ha.fill_animated = true; ha.has_keyframes = true; ha.kf_affine_ok = true;
+            const gp::LayerPlan pa = gp::plan_layer(ha, pol);
+            chk(pa.accepted() && !pa.lazy() && pa.feature == gp::FeatureId::RasterRgb && pa.xform == gp::XformKind::Affine,
+                "Header: keyframed fill keeps the legacy eager / affine path (never lazy)");
+            gp::LayerFacts hf = h; hf.is_folder = true;
+            chk(!gp::plan_layer(hf, pol).lazy() && gp::plan_layer(hf, pol).feature == gp::FeatureId::Folder, "Header: fill kind on a folder ignored");
+            gp::LayerFacts hv = h; hv.is_vector = true;
+            chk(gp::plan_layer(hv, pol).feature == gp::FeatureId::LazyVectorText, "Header: vector layer keeps LazyVectorText");
+
+            gp::LayerFacts f{};
+            f.stage = gp::PlanStage::Final;
+            f.lazy_feature = gp::FeatureId::LazyFillLayer;
+            const gp::LayerPlan pf = gp::plan_layer(f, pol);
+            chk(pf.accepted() && pf.origin == gp::SurfaceOrigin::CspLazy && pf.rung == gp::Rung::Lazy, "Final: fill lowers as CspLazy");
+            f.has_world_xform = true;
+            const gp::LayerPlan pw = gp::plan_layer(f, pol);
+            chk(pw.rejected() && pw.inelig == gp::kIneligUnmatSpecial, "Final: fill under an inherited transform -> Stock");
+        }
+        // Without the fill kind the legacy plan is unchanged.
+        gp::LayerFacts r{}; r.stage = gp::PlanStage::Header;
+        chk(gp::plan_layer(r, pol).accepted() && !gp::plan_layer(r, pol).lazy() && gp::plan_layer(r, pol).feature == gp::FeatureId::RasterRgb,
+            "Header: plain raster unchanged");
+    }
+
+    // ---------------- Gate G5 C8: fill content key (no revision counter) ----------------
+    {
+        using gp::FillKind;
+        const uint64_t base = gp::fill_content_key(FillKind::Gradient, 0x1000u, 0x3C, 0x1u, 0x2000u, 0x3000u);
+        chk(base != 0ULL && gp::fill_content_key(FillKind::None, 0x1000u, 0x3C, 0x1u, 0x2000u, 0x3000u) == 0ULL, "fill key nonzero; None -> 0");
+        chk(base != gp::fill_content_key(FillKind::Gradient, 0x1000u, 0x3C, 0x1u, 0x2040u, 0x3000u), "fill key: holder swap (prop set) changes key");
+        chk(base != gp::fill_content_key(FillKind::Gradient, 0x1000u, 0x3C, 0x1u, 0x2000u, 0x3040u), "fill key: payload swap changes key");
+        chk(base != gp::fill_content_key(FillKind::Gradient, 0x1000u, 0x3C, 0x3u, 0x2000u, 0x3000u), "fill key: [layer+0x160] flags change key");
+        chk(base != gp::fill_content_key(FillKind::Gradient, 0x1008u, 0x3C, 0x1u, 0x2000u, 0x3000u), "fill key: layer identity changes key");
+        chk(base != gp::fill_content_key(FillKind::ImageMaterial, 0x1000u, 0x14, 0x1u, 0x2000u, 0x3000u), "fill key: render type changes key");
+        chk(base == gp::fill_content_key(FillKind::Gradient, 0x1000u, 0x3C, 0x1u, 0x2000u, 0x3000u), "fill key deterministic");
+
+        gp::FrameScene s{};
+        chk(gp::scene_fill_hash(s) == 0ULL, "scene_fill_hash: no fills -> 0");
+        gp::LazyLayerRef v{}; v.feature = gp::FeatureId::LazyVectorText; s.lazy.push_back(v);
+        chk(gp::scene_fill_hash(s) == 0ULL, "scene_fill_hash: vector lazy layer contributes nothing");
+        gp::LazyLayerRef g{}; g.feature = gp::FeatureId::LazyFillLayer; g.fill_key = base; s.lazy.push_back(g);
+        const uint64_t h1 = gp::scene_fill_hash(s);
+        s.lazy[1].fill_key = gp::fill_content_key(FillKind::Gradient, 0x1000u, 0x3C, 0x1u, 0x2040u, 0x3000u);
+        chk(h1 != 0ULL && gp::scene_fill_hash(s) != h1, "scene_fill_hash: gradient settings edit invalidates the scene key");
+        s.fill_hash = 5u; s.clear();
+        chk(s.fill_hash == 0ULL && s.lazy.empty(), "FrameScene::clear resets fill_hash");
+    }
+
+    // ---------------- Tile-validity invalidation (IsTileValid semantics) ----------------
+    {
+        FakeOff fo(4, 4);
+        for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) fo.set(x, y, true);
+        gp::SurfaceDesc sd{};
+        sd.stable_key = 0xF111ULL;
+        sd.num_levels = 1u;
+        sd.levels[0].w = 1024; sd.levels[0].h = 1024; sd.levels[0].tiles_x = 4; sd.levels[0].tiles_y = 4;
+        sd.levels[0].valid = true;
+        sd.levels[0].offscreen = fo.off.data();
+        sd.levels[0].te_beg = fo.tiles.data();
+        sd.occ = gp::OccPyramid::all(4, 4);
+        sd.origin = gp::SurfaceOrigin::CspLazy;
+        sd.layer_ptr = 0x1000u; sd.layer_ctrl = 0x2000u;
+        CspTileDataSource src{};
+        chk(src.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }) == gp::TileState::Ready, "fill tile clean (IsTileValid) -> Ready, zero CSP calls");
+        fo.set(1, 1, true, 10, 10, 40, 40); // gradient edit: CSP DoCommand marks a dirty rect
+        chk(src.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }) == gp::TileState::Stale, "fill edit (dirty rect) -> Stale -> EnsureRendered");
+        fo.set(2, 1, false);                // unrasterized (bit 28 clear)
+        chk(src.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 2, 1 }) == gp::TileState::Stale, "unrasterized fill tile (bit 28 = 0) -> Stale");
+        chk(src.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }) == gp::TileState::Ready, "untouched fill tile stays Ready");
+        fo.set(1, 1, true);                 // EnsureRendered re-materialized it
+        chk(src.tile_state(sd, gp::Lod{ 0u }, gp::TileXY{ 1, 1 }) == gp::TileState::Ready, "re-materialized fill tile -> Ready");
+        chk(src.tile_state(sd, gp::Lod{ 1u }, gp::TileXY{ 1, 0 }) == gp::TileState::Stale,
+            "LOD 1 tile over a Stale L0 child stays Stale (never downsamples unrendered pixels)");
+    }
+
+    // ---------------- CspSandbox tile-release bindings (Gate G5 C5) ----------------
+    {
+        gp::TileReleaseFns tf{};
+        chk(!tf.ok(), "TileReleaseFns unbound -> !ok");
+        gp::CspSandbox sb{};
+        const uint32_t me = static_cast<uint32_t>(::GetCurrentThreadId());
+        const std::optional<gp::UiThreadToken> tok = gp::try_ui_token_for(me, me);
+        chk(tok.has_value(), "UI token minted on this thread");
+        if (!tok) return fails + 1;
+        const gp::UiThreadToken& ui = *tok;
+        std::vector<uint8_t> foreign(0x140, 0);
+        chk(!sb.can_release_tiles() && sb.release_scratch_tile(ui, foreign.data(), 0, 0) == gp::CspSandbox::Status::Refused,
+            "unbound sandbox refuses tile release");
+        tf.release_tile = fake_release_tile; tf.release_all_tiles = fake_release_all;
+        tf.get_tile_idx = fake_tile_idx; tf.is_tile_allocated = fake_is_alloc;
+        sb.bind_tile_release(tf);
+        g_rel_calls = 0;
+        bool alloc = true;
+        chk(sb.can_release_tiles() &&
+            sb.release_scratch_tile(ui, foreign.data(), 0, 0) == gp::CspSandbox::Status::Refused &&
+            sb.release_scratch_all_tiles(ui, foreign.data()) == gp::CspSandbox::Status::Refused &&
+            sb.scratch_tile_allocated(ui, foreign.data(), 0, 0, alloc) == gp::CspSandbox::Status::Refused && !alloc &&
+            sb.release_scratch_tile(ui, nullptr, 0, 0) == gp::CspSandbox::Status::Refused &&
+            g_rel_calls == 0 && sb.tile_releases() == 0u,
+            "tile release never touches an offscreen the sandbox does not own (CSP layer caches)");
+        chk(!sb.owns_offscreen(nullptr) && !sb.owns_offscreen(foreign.data()), "owns_offscreen: only private scratch");
+    }
+
+    // ---------------- Symbol map: PWOffscreen release helpers ----------------
+    {
+        CspSymbolTable tbl;
+        const std::wstring map_521 = std::wstring(paths::profiles_dir()) + L"\\csp_7bc7853a.map";
+        const bool loaded = tbl.load_map_file_for_test(map_521.c_str(), "7bc7853a7d059cf523db43dafbf533db8b2c8904f79eec1a4096093a3552dab7");
+        chk(loaded && tbl.helper_rva("PWOffscreen::ReleaseTile") == 0x34518D0ULL &&
+            tbl.helper_rva("PWOffscreen::ReleaseAllTiles") == 0x3451A80ULL &&
+            tbl.helper_rva("PWOffscreen::GetTileIdx") == 0x34522A0ULL &&
+            tbl.helper_rva("PWOffscreen::IsTileAllocated") == 0x3454000ULL &&
+            tbl.helper_rva("PWOffscreen::MarkAllDirty") == 0x3468410ULL &&
+            tbl.helper_rva("PWOffscreen::ReleaseUniformTiles") == 0x3468410ULL,
+            "map: ReleaseTile / ReleaseAllTiles / GetTileIdx / IsTileAllocated bound; MarkAllDirty alias kept");
+    }
+
+    // ---------------- PR 1F: golden parity vs 0x143491540 / 0x1434919A0 ----------------
+    {
+        const uint32_t masks[] = { 0u, 1u, 127u, 128u, 254u, 255u };
+        const uint32_t ops[]   = { 0u, 64u, 128u, 255u, 256u };
+        const uint32_t dsts[]  = { 0x00000000u, 0x00FFFFFFu, 0xFF205090u, 0x80C04020u, 0x01336699u, 0xFE10F0A0u, 0xFFFFFFFFu, 0xFF000000u };
+        // alpha: full 0..255 sweep
+        struct Case { const char* name; gp::ColorizeInputs in; bool kernel_9a0; uint32_t sub; };
+        Case cases[3]{};
+        cases[0].name = "0x143491540 plain masked alpha-only";
+        cases[0].in.rbpp = 0u; cases[0].in.has_mask = true; cases[0].kernel_9a0 = false; cases[0].sub = 0x000000u;
+        cases[1].name = "0x1434919A0 Layer Color masked alpha-only";
+        cases[1].in.rbpp = 0u; cases[1].in.has_mask = true; cases[1].in.layer_color_on = true; cases[1].in.has_color_0a = true;
+        cases[1].in.c0a[0] = 35u; cases[1].in.c0a[1] = 110u; cases[1].in.c0a[2] = 215u;
+        cases[1].kernel_9a0 = true; cases[1].sub = 215u | (110u << 8) | (35u << 16);
+        cases[2].name = "0x1434919A0 Gray tone both inks masked alpha-only";
+        cases[2].in.rbpp = 0u; cases[2].in.has_mask = true; cases[2].in.tone_on = true; cases[2].in.has_5dc = true;
+        cases[2].in.tone[0] = 1; cases[2].in.tone[1] = 1; cases[2].in.tone[2] = 1; cases[2].in.flag160_1 = true;
+        cases[2].kernel_9a0 = true; cases[2].sub = 0x000000u;
+        for (const Case& c : cases) {
+            gp::ColorizeSpec cz{};
+            const bool lowered = gp::resolve_colorize(c.in, cz) == gp::ColorizeVerdict::Lowered && cz.src_alpha == 1u &&
+                                 cz.alpha_thr_en == 0u && (cz.sub_bgra & 0xFFFFFFu) == c.sub;
+            uint32_t bad = 0u, total = 0u;
+            for (uint32_t m : masks) for (uint32_t op : ops) for (uint32_t d : dsts) for (uint32_t comp = 0u; comp <= 1u; ++comp) {
+                for (uint32_t a = 0u; a <= 255u; ++a) {
+                    const uint32_t ref = c.kernel_9a0 ? ref_csp_4919A0(d, a, m, op, c.sub, comp) : ref_csp_491540(d, a, m, op, c.sub, comp);
+                    const uint32_t vm  = vm_masked_mono(cz, d, a, m, op, comp);
+                    ++total;
+                    if (!px_equal_visible(ref, vm)) {
+                        if (bad < 3u) std::printf("    %s mismatch m=%u op=%u a=%u dst=%08X comp=%u ref=%08X vm=%08X\n",
+                                                  c.name, m, op, a, d, comp, ref, vm);
+                        ++bad;
+                    }
+                }
+            }
+            char msg[200];
+            std::snprintf(msg, sizeof(msg), "PR 1F %s: Lowered + VM == CSP 0 LSB over %u px (mask x opacity x alpha x dst)", c.name, total);
+            chk(lowered && bad == 0u, msg);
+        }
+
+        // Unsafe cases stay Stock.
+        gp::ColorizeSpec cz{};
+        gp::ColorizeInputs b{}; b.rbpp = 0u; b.has_mask = true;
+        gp::ColorizeInputs at = b; at.tone_on = true; at.has_5dc = true; at.tone[7] = 1;
+        chk(gp::resolve_colorize(at, cz) == gp::ColorizeVerdict::Stock, "PR 1F: masked + alpha threshold (+0x84) -> Stock");
+        gp::ColorizeInputs mt = b; mt.mask_thr_src = true;
+        chk(gp::resolve_colorize(mt, cz) == gp::ColorizeVerdict::Stock, "PR 1F: mask threshold (+0x8C) -> Stock");
+        gp::ColorizeInputs mm = b; mm.multi_mask = true;
+        chk(gp::resolve_colorize(mm, cz) == gp::ColorizeVerdict::Stock, "PR 1F: double mask (layer + 0x98) -> Stock");
+        gp::ColorizeInputs si = b; si.tone_on = true; si.has_5dc = true; si.tone[0] = 1; si.tone[1] = 1; si.tone[2] = 0;
+        chk(gp::resolve_colorize(si, cz) == gp::ColorizeVerdict::Stock, "PR 1F: masked Gray tone single ink (white off) -> Stock");
+        si.tone[1] = 0; si.tone[2] = 1;
+        chk(gp::resolve_colorize(si, cz) == gp::ColorizeVerdict::Stock, "PR 1F: masked Gray tone single ink (black off) -> Stock");
+        gp::ColorizeInputs t2 = b; t2.tone_on = true; t2.has_5dc = true; t2.tone[0] = 2;
+        chk(gp::resolve_colorize(t2, cz) == gp::ColorizeVerdict::Stock, "PR 1F: masked Mono tone 2 -> Stock");
+        gp::ColorizeInputs ts = b; ts.layer_color_on = true; ts.has_color_0a = true; ts.tone_on = true; ts.has_5dc = true;
+        ts.tone[0] = 0; ts.tone[1] = 0; ts.tone[2] = 1;
+        chk(gp::resolve_colorize(ts, cz) == gp::ColorizeVerdict::Stock, "PR 1F: masked Layer Color + single-ink tone spec (0x1434919A0 eval) -> Stock");
+        ts.tone[1] = 1;
+        chk(gp::resolve_colorize(ts, cz) == gp::ColorizeVerdict::Lowered, "PR 1F: masked Layer Color + both-ink tone spec -> Lowered");
+        gp::ColorizeInputs nm = ts; nm.has_mask = false; nm.tone[1] = 0;
+        chk(gp::resolve_colorize(nm, cz) == gp::ColorizeVerdict::Lowered, "PR 1F: unmasked single-ink tone 0 unchanged (0x143491D50 ignores inks)");
+        chk(!is_e82_color_format_supported(2, 0, 0) && !is_e82_color_format_supported(2, 1, 0),
+            "PR 1F: 16-bit alpha-only / gray planes stay rejected at the format guard (Stock)");
+    }
+
+    // ---------------- PR 3A live regression guards: 0x1424E2B70 skip + 2D-camera fill_animated ----------------
+    {
+        chk(!gp::is_layer_hidden_by_7da(0, 0, false, false), "0x7DA=0 never hidden");
+        chk(!gp::is_layer_hidden_by_7da(0, 1, true,  true),  "0x7DA=0 never hidden even with 0x708/0x709/hide_draft");
+        chk(!gp::is_layer_hidden_by_7da(1, 0, false, false), "plain draft layer visible when hide_draft=0");
+        chk( gp::is_layer_hidden_by_7da(1, 1, false, false), "plain draft layer hidden when hide_draft=1");
+        chk( gp::is_layer_hidden_by_7da(1, 0, true,  false), "0x708 + 0x7DA!=0 skipped unconditionally (0x1424E2B70)");
+        chk( gp::is_layer_hidden_by_7da(1, 0, false, true),  "0x709 + 0x7DA!=0 skipped unconditionally (0x1424E2B70)");
+        chk( gp::is_layer_hidden_by_7da(1, 0, true,  true),  "0x708+0x709 + 0x7DA!=0 skipped unconditionally");
+        // Fill layer under a 2D Camera (non-identity node_xf sets fill_animated=true) stays off CspLazy.
+        gp::LayerFacts cf{};
+        cf.stage = gp::PlanStage::Header;
+        cf.blend_supported = true;
+        cf.fill_kind = gp::FillKind::ImageMaterial;
+        cf.fill_animated = true;
+        cf.has_keyframes = true;
+        cf.kf_affine_ok  = true;
+        const gp::LayerPlan cpl = gp::plan_layer(cf, gp::FeaturePolicy::pr3a_default());
+        chk(!cpl.rejected() && !cpl.lazy() && cpl.xform == gp::XformKind::Affine,
+            "PR 3A: 2D-camera-transformed ImageMaterial stays on legacy affine path (fill_animated=true)");
+    }
+
+    std::printf("  E82 PR 3A + 1F: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
+    return fails;
+}
+
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -26418,6 +26789,12 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--no-bench") == 0) {
             run_bench = false;
+        }
+        if (std::strcmp(argv[i], "--e82-pr3a") == 0) { // Engine 82 PR 3A + 1F suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int f3a = report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
+            pool.shutdown();
+            return f3a == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--e82-pr2b") == 0) { // Engine 82 PR 2B suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -26464,6 +26841,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr2a_tests", run_e82_pr2a_tests());
     fails += report_suite_fails("run_e82_1bit_mono_and_blend_tests", run_e82_1bit_mono_and_blend_tests());
     fails += report_suite_fails("run_e82_pr2b_tests", run_e82_pr2b_tests());
+    fails += report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     if (fails != 0) {
