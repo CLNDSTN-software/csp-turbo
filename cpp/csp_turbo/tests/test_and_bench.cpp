@@ -17198,6 +17198,40 @@ static int run_vertical_panel_dock_tests() {
             chk(!is_bottom_dock_host_node(bchain[0], bchain[1]),
                 "10m: 0x010B split is never mistaken for CenterVertShell bottom host");
         }
+
+        // 10n. Collapsed bottom-split stock height sizing & SSize normalHeight ABI
+        {
+            chk(off::kBoothNormalWidth == 0x338u && off::kBoothNormalHeight == 0x348u,
+                "10n: PWBooth SSize normalWidth @ +0x338, normalHeight @ +0x348 (16-byte SLength each)");
+            int32_t fix_max = 0;
+            // State 3 @ 100% DPI (16px) and 150% DPI (23px): must NOT inflate to 120px!
+            chk(resolve_bottom_collapsed_height(3, 16, 16, 16, fix_max) == 16 && fix_max == 0,
+                "10n: state 3 collapsed bottom split @ 100% DPI uses exact stock 16px");
+            chk(resolve_bottom_collapsed_height(3, 23, 23, 23, fix_max) == 23 && fix_max == 0,
+                "10n: state 3 collapsed bottom split @ 150% DPI uses exact stock 23px");
+            // State 2 tab-strip (~30px @ 100% DPI, ~44px @ 150% DPI)
+            chk(resolve_bottom_collapsed_height(2, 30, 30, 30, fix_max) == 30 && fix_max == 0,
+                "10n: state 2 tab-strip bottom split uses exact stock 30px");
+            // Fallback when slot minH is 0 uses prefH or state-specific fallback
+            chk(resolve_bottom_collapsed_height(3, 0, 20, 20, fix_max) == 20 && fix_max == 0,
+                "10n: falls back to slot prefH when minH == 0");
+            chk(resolve_bottom_collapsed_height(3, 0, 0, 0, fix_max) == 16 && fix_max == 0,
+                "10n: state 3 empty-slot fallback is 16px");
+            chk(resolve_bottom_collapsed_height(2, 0, 0, 0, fix_max) == 28 && fix_max == 0,
+                "10n: state 2 empty-slot fallback is 28px");
+            // Nested V-in-H bottom split: minH (32) > maxH (16) sets fix_max_h = 32
+            chk(resolve_bottom_collapsed_height(3, 32, 32, 16, fix_max) == 32 && fix_max == 32,
+                "10n: inverted minH > maxH on nested bottom split produces fix_max_h == target_h");
+            // Ratio sync floor preserves collapsed height (< 64px) while keeping 64px floor when expanded
+            chk(compute_split_ratio_height_floor(DockOrient::Horizontal, true, true, 16) == 16,
+                "10n: ratio sync preserves 16px collapsed bottom-split height (never inflates to 64px)");
+            chk(compute_split_ratio_height_floor(DockOrient::Horizontal, true, true, 30) == 30,
+                "10n: ratio sync preserves 30px tab-strip collapsed height");
+            chk(compute_split_ratio_height_floor(DockOrient::Horizontal, true, false, 30) == 64,
+                "10n: expanded bottom split still enforces 64px floor");
+            chk(compute_split_ratio_height_floor(DockOrient::Vertical, true, true, 30) == 64,
+                "10n: vertical split keeps 64px floor");
+        }
     }
 
     if (fails == 0) {
