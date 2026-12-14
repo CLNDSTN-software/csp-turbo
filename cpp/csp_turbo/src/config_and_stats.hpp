@@ -326,11 +326,14 @@ struct TurboConfigExt {
     // (render mode, frame time, LOD / tiles / Proof / VRAM). Appended strictly at the tail (not in the Gen-0 signature).
     bool     exp_fps_render_details         = true;
     uint32_t fps_details_refresh_ms         = 250u;         // 50..2000 ms display update cadence (keeps text readable)
-    // v1.0.4 Experimental (Performance / Canvas and viewport): Wider double-tap to reset rotation while the
+    // v1.0.3 Experimental (Performance / Canvas and viewport): Wider double-tap to reset rotation while the
     // Rotate tool is active (R or Shift+Space). Appended strictly at the tail (not in the Gen-0 signature).
     uint8_t  exp_rotate_double_tap_reset    = 1;            // 1=ON (experimental default), 0=OFF
     int32_t  rotate_double_tap_radius_px    = 36;           // 8..120 canvas-view px between the two taps
     int32_t  rotate_double_tap_window_ms    = 400;          // 150..900 ms press-to-press
+    // v1.0.3 Experimental (General / Docks): double-tap a docked panel's header bar to collapse or expand it.
+    // Appended strictly at the tail (not in the Gen-0 signature).
+    uint8_t  exp_double_tap_header_collapse = 1;
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1113,6 +1116,8 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"rotate_double_tap_radius_px", 36, ini_path)), 8, 120);
     ext.rotate_double_tap_window_ms    = std::clamp<int>(static_cast<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"rotate_double_tap_window_ms", 400, ini_path)), 150, 900);
+    ext.exp_double_tap_header_collapse = GetPrivateProfileIntW(
+        L"csp_turbo", L"exp_double_tap_header_collapse", 1, ini_path) != 0 ? 1u : 0u;
     return ext;
 }
 
@@ -1327,6 +1332,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_bool("exp_rotate_double_tap_reset",         ext->exp_rotate_double_tap_reset != 0);
         add_u32 ("rotate_double_tap_radius_px",         static_cast<uint32_t>(std::clamp<int32_t>(ext->rotate_double_tap_radius_px, 8, 120)));
         add_u32 ("rotate_double_tap_window_ms",         static_cast<uint32_t>(std::clamp<int32_t>(ext->rotate_double_tap_window_ms, 150, 900)));
+        add_bool("exp_double_tap_header_collapse",      ext->exp_double_tap_header_collapse != 0);
     }
 
     std::string existing;

@@ -92,6 +92,7 @@ CSP-Turbo stores settings, backups, actions, and logs automatically in `%LOCALAP
 
 - **Command Bar Groups:** Save and switch between multiple Command Bar presets from a native pill dropdown on the Command Bar or via hotkey. Your stock default Command Bar stays protected and restores automatically when you switch back to Stock Mode.
 - **Side-by-side panel docking:** Drag a docked palette onto the left or right edge of another docked palette to dock them side by side with a draggable vertical resize divider, including recursive nested splits and bottom-panel vertical splits.
+- **Double-Tap Header Bar to Collapse Dock (experimental):** Double-tap the header bar at the top of a left or right palette dock, or the bar on the left edge of a bottom-docked palette, to collapse it the same way Clip Studio Paint's own collapse arrow does. Double-tap the collapsed bar to expand it again. Works with mouse, Wintab pens, and Windows Ink; dragging the bar still moves the palette as before. Toggle it in **Window -> CSP Turbo -> General**.
 
 ### Animation and timeline
 

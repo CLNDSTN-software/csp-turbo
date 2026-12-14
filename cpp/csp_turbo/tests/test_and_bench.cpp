@@ -49,6 +49,7 @@
 #include "timeline_view_memory.hpp"
 #include "version_and_trace.hpp"
 #include "empty_layer_eye.hpp"
+#include "dock_header_double_tap.hpp"
 #include "timeline_gpu/timeline_gpu.hpp"
 #include <bit>
 #include <limits>
@@ -11508,7 +11509,9 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, exp_rotate_double_tap_reset) == 824u, "exp_rotate_double_tap_reset must be appended at the tail!");
             static_assert(offsetof(TurboConfigExt, rotate_double_tap_radius_px) == 828u, "rotate_double_tap_radius_px offset unexpected!");
             static_assert(offsetof(TurboConfigExt, rotate_double_tap_window_ms) == 832u, "rotate_double_tap_window_ms offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 836u, "TurboConfigExt size unexpected!");
+            // Double-Tap Header Bar to Collapse Dock appended after rotate_double_tap_window_ms.
+            static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u, "exp_double_tap_header_collapse must be appended at the tail!");
+            static_assert(sizeof(TurboConfigExt) == 840u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -32876,6 +32879,279 @@ static int run_scrub_playback_3d_vram_lag_tests() {
     return fails;
 }
 
+// Experimental: Double-Tap Header Bar to Collapse Dock (dock_header_double_tap.hpp)
+static int run_double_tap_header_collapse_tests() {
+    using namespace csp_turbo::dock_dbltap;
+    using csp_turbo::vpanel::RectI;
+    std::printf("=== DOUBLE-TAP HEADER BAR: collapse / expand docks ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] DblTapHeader: %s\n", msg); ++fails; }
+    };
+
+    // Synthetic screen layout: left dock column header (PWDockDragBar, 20 px tall), an adjacent
+    // second column header, and a bottom-docked palette's vertical PWBoothDragBar strip.
+    auto make_column = [](uint64_t id, int32_t l, int32_t r, int32_t state) {
+        HeaderCandidate c{};
+        c.id = id; c.kind = HeaderKind::DockColumn; c.state = state;
+        c.bar = RectI{ l, 0, r, 20 };
+        c.btn[0] = RectI{ l, 0, l + 14, 20 };       c.btn_vis[0] = true;  // collapse chevron (1 <-> 3)
+        c.btn[1] = RectI{ l + 29, 0, l + 43, 20 };  c.btn_vis[1] = true;  // icon button (1 <-> 2)
+        c.btn[2] = RectI{ r - 28, 0, r - 14, 20 };  c.btn_vis[2] = false; // alt icon button (hidden)
+        return c;
+    };
+    auto make_bottom = [](uint64_t id, int32_t state) {
+        HeaderCandidate c{};
+        c.id = id; c.kind = HeaderKind::BoothBar; c.state = state;
+        c.bar = RectI{ 0, 500, 20, 1122 };
+        c.btn[0] = RectI{ 0, 1107, 20, 1121 }; c.btn_vis[0] = true;  // collapse (bottom of strip)
+        c.btn[1] = RectI{ 0, 1077, 20, 1091 }; c.btn_vis[1] = true;  // icon
+        c.btn[2] = RectI{ 0, 516, 20, 530 };   c.btn_vis[2] = false;
+        return c;
+    };
+    HeaderCandidate cands[3] = { make_column(0xA000, 100, 400, 1), make_column(0xB000, 400, 700, 1), make_bottom(0xC000, 1) };
+    constexpr size_t kN = 3;
+    using K = InputKind;
+
+    // T1: valid double tap collapses (1 -> 3), the collapsed bar expands again (3 -> 1)
+    {
+        DoubleTapHeaderCore core;
+        CoreDecision d1 = core.on_input(K::Down, 200, 10, 1000, cands, kN, true);
+        chk(!d1.fire && !d1.consume, "T1 first tap passes through to CSP");
+        core.on_input(K::Up, 200, 10, 1060, cands, kN, true);
+        CoreDecision d2 = core.on_input(K::Down, 203, 11, 1250, cands, kN, true);
+        chk(d2.fire && d2.consume && d2.cand_index == 0, "T1 second tap on same header fires and is consumed");
+        chk(d2.toggle.button == HeaderButton::Collapse && d2.toggle.new_state == 3, "T1 expanded column collapses via chevron path (1 -> 3)");
+        core.on_fire_result(true, 1250);
+        // synthetic duplicate of the second press (pointer + mouse) and its release are swallowed
+        chk(core.on_input(K::Down, 203, 11, 1262, cands, kN, true).consume, "T1 duplicate second press swallowed");
+        chk(core.on_input(K::Up, 203, 11, 1300, cands, kN, true).consume, "T1 second release swallowed");
+        chk(core.on_input(K::Up, 203, 11, 1310, cands, kN, true).consume, "T1 duplicate release swallowed");
+        // third tap starts a fresh pair: no re-toggle
+        cands[0].state = 3;
+        CoreDecision d3 = core.on_input(K::Down, 200, 10, 1420, cands, kN, true);
+        chk(!d3.fire && !d3.consume && !core.swallowing(), "T1 third tap does not re-toggle");
+        core.on_input(K::Up, 200, 10, 1470, cands, kN, true);
+        CoreDecision d4 = core.on_input(K::Down, 201, 10, 1600, cands, kN, true);
+        chk(d4.fire && d4.toggle.button == HeaderButton::Collapse && d4.toggle.new_state == 1,
+            "T1 double tap on collapsed bar expands (3 -> 1)");
+        core.on_fire_result(true, 1600);
+        chk(core.toggles() == 2u && core.fires() == 2u, "T1 exactly two toggles");
+        cands[0].state = 1;
+    }
+    // T1b: bottom dock strip and icon-strip state
+    {
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 10, 700, 5000, cands, kN, true);
+        core.on_input(K::Up, 10, 700, 5040, cands, kN, true);
+        CoreDecision d = core.on_input(K::Down, 10, 705, 5200, cands, kN, true);
+        chk(d.fire && d.cand_index == 2 && d.toggle.new_state == 3, "T1b bottom dock strip collapses (1 -> 3)");
+        HeaderCandidate icons = make_column(0xD000, 100, 400, 2);
+        DoubleTapHeaderCore c2;
+        c2.on_input(K::Down, 250, 10, 100, &icons, 1, true);
+        CoreDecision e = c2.on_input(K::Down, 250, 10, 300, &icons, 1, true);
+        chk(e.fire && e.toggle.button == HeaderButton::Iconize && e.toggle.new_state == 1, "T1b icon strip expands via icon path (2 -> 1)");
+    }
+    // T1c: a collapsed side column is a 14 px strip whose 20 px header is all chevron button;
+    // the whole strip below it is the collapsed bar that a double tap expands.
+    {
+        const RectI hdr{ 5, 0, 19, 20 };
+        const RectI strip{ 5, 0, 19, 1871 };
+        chk(expand_collapsed_strip(hdr, strip), "T1c thin collapsed column strip accepted");
+        chk(!expand_collapsed_strip(RectI{ 19, 0, 514, 20 }, RectI{ 19, 0, 514, 1871 }), "T1c expanded (wide) column keeps header-only rect");
+        chk(!expand_collapsed_strip(hdr, RectI{ 40, 0, 54, 1871 }), "T1c misaligned strip rejected");
+        HeaderCandidate col{};
+        col.id = 0xF000; col.kind = HeaderKind::DockColumn; col.state = 3;
+        col.bar = strip;
+        col.btn[0] = hdr; col.btn_vis[0] = true;
+        chk(classify_header_point(col, 12, 10) == HeaderHit::Button, "T1c the 20 px chevron itself stays excluded");
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 12, 600, 7000, &col, 1, true);
+        CoreDecision d = core.on_input(K::Down, 12, 604, 7180, &col, 1, true);
+        chk(d.fire && d.toggle.button == HeaderButton::Collapse && d.toggle.new_state == 1,
+            "T1c double tap on the collapsed strip expands the column (3 -> 1)");
+    }
+    // T2: outside radius, expired window, hardware bounce
+    {
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 200, 10, 10000, cands, kN, true);
+        chk(!core.on_input(K::Down, 230, 10, 10150, cands, kN, true).fire, "T2 second tap 30 px away ignored (> 24 px)");
+        DoubleTapHeaderCore c2;
+        c2.on_input(K::Down, 200, 10, 20000, cands, kN, true);
+        chk(!c2.on_input(K::Down, 200, 10, 20401, cands, kN, true).fire, "T2 second tap after 401 ms ignored (> 400 ms)");
+        DoubleTapHeaderCore c3;
+        c3.on_input(K::Down, 200, 10, 30000, cands, kN, true);
+        chk(c3.on_input(K::Down, 200, 10, 30400, cands, kN, true).fire, "T2 second tap at exactly 400 ms fires");
+        DoubleTapHeaderCore c4;
+        c4.on_input(K::Down, 200, 10, 40000, cands, kN, true);
+        CoreDecision b = c4.on_input(K::Down, 200, 10, 40020, cands, kN, true);
+        chk(!b.fire && !b.consume && c4.bounces() == 1u, "T2 hardware bounce < 45 ms ignored (not a double tap)");
+        chk(c4.on_input(K::Down, 200, 10, 40200, cands, kN, true).fire, "T2 real second tap after a bounce still fires");
+        DoubleTapHeaderCore c5;
+        c5.on_input(K::Down, 200, 10, 50000, cands, kN, true);
+        chk(c5.on_input(K::Down, 224, 10, 50150, cands, kN, true).fire, "T2 second tap exactly 24 px away fires");
+    }
+    // T3: dragging on Tap 1 cancels it (dragging a dock never collapses it)
+    {
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 200, 10, 60000, cands, kN, true);
+        core.on_input(K::Move, 209, 10, 60030, cands, kN, true);
+        core.on_input(K::Up, 209, 10, 60080, cands, kN, true);
+        chk(!core.on_input(K::Down, 200, 10, 60200, cands, kN, true).fire, "T3 Tap 1 moved 9 px (> 8 px) is a drag: no collapse");
+        DoubleTapHeaderCore c2;
+        c2.on_input(K::Down, 200, 10, 61000, cands, kN, true);
+        c2.on_input(K::Move, 208, 10, 61030, cands, kN, true);
+        c2.on_input(K::Up, 208, 10, 61080, cands, kN, true);
+        chk(c2.on_input(K::Down, 200, 10, 61200, cands, kN, true).fire, "T3 Tap 1 jitter of 8 px still counts as a tap");
+        DoubleTapHeaderCore c3;
+        c3.on_input(K::Down, 200, 10, 62000, cands, kN, true);
+        c3.on_input(K::Up, 230, 10, 62060, cands, kN, true); // released far away (Wintab: no moves seen)
+        chk(!c3.on_input(K::Down, 200, 10, 62200, cands, kN, true).fire, "T3 release far from press cancels Tap 1");
+    }
+    // T4: Tap 1 on dock A then Tap 2 on adjacent dock B never collapses B
+    {
+        // Right-side column: its chevrons sit at the far edge, so x=405 is plain header bar.
+        HeaderCandidate pair[2] = { cands[0], cands[1] };
+        pair[1].btn[0] = RectI{ 686, 0, 700, 20 };
+        pair[1].btn[1] = RectI{ 657, 0, 671, 20 };
+        chk(classify_header_point(pair[1], 405, 10) == HeaderHit::Bar, "T4 setup: x=405 is dock B header bar");
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 395, 10, 70000, pair, 2, true);
+        CoreDecision d = core.on_input(K::Down, 405, 10, 70150, pair, 2, true);
+        chk(!d.fire && !d.consume, "T4 taps on two different headers do not fire");
+        chk(core.detector().pending_target() == 0xB000u, "T4 second header becomes the new pending Tap 1");
+    }
+    // T5: the collapse chevron button itself is excluded (no double toggle)
+    {
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 107, 10, 80000, cands, kN, true);
+        CoreDecision d = core.on_input(K::Down, 107, 10, 80150, cands, kN, true);
+        chk(!d.fire && !d.consume && core.button_rejects() == 2u, "T5 double click on chevron button passes through to CSP");
+        chk(classify_header_point(cands[0], 115, 10) == HeaderHit::Button, "T5 2 px padding around chevron is excluded");
+        chk(classify_header_point(cands[0], 117, 10) == HeaderHit::Bar, "T5 bar beside the padding is a header hit");
+        DoubleTapHeaderCore c2;
+        c2.on_input(K::Down, 200, 10, 81000, cands, kN, true);
+        chk(!c2.on_input(K::Down, 135, 10, 81150, cands, kN, true).fire, "T5 Tap 2 on icon button never fires");
+        chk(classify_header_point(cands[0], 380, 10) == HeaderHit::Bar, "T5 hidden alt button area is plain header bar");
+    }
+    // T6: non-collapsible / floating / unknown docks are ignored
+    {
+        HeaderCandidate none = make_column(0xE000, 100, 400, 1);
+        none.btn_vis[0] = none.btn_vis[1] = none.btn_vis[2] = false;
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 200, 10, 90000, &none, 1, true);
+        chk(!core.on_input(K::Down, 200, 10, 90150, &none, 1, true).fire, "T6 header without any visible chevron is ignored");
+        HeaderCandidate kind_none = make_column(0xE100, 100, 400, 1);
+        kind_none.kind = HeaderKind::None;
+        DoubleTapHeaderCore c2;
+        c2.on_input(K::Down, 200, 10, 91000, &kind_none, 1, true);
+        chk(!c2.on_input(K::Down, 200, 10, 91150, &kind_none, 1, true).fire, "T6 non-dock view is ignored");
+        DoubleTapHeaderCore c3;
+        c3.on_input(K::Down, 200, 10, 92000, nullptr, 0, true);
+        chk(!c3.on_input(K::Down, 200, 10, 92150, nullptr, 0, true).fire, "T6 floating window (no candidates) is ignored");
+        chk(!resolve_header_toggle(HeaderKind::DockColumn, 3, false, true, false).valid(), "T6 collapsed bar without chevron cannot expand");
+        chk(!resolve_header_toggle(HeaderKind::DockColumn, 0, true, true, true).valid() &&
+            !resolve_header_toggle(HeaderKind::BoothBar, 4, true, true, true).valid(), "T6 unknown state ignored");
+        chk(!resolve_header_toggle(HeaderKind::DockColumn, 1, false, false, true).valid(), "T6 column alt-only button has no native body: ignored");
+        const HeaderToggle alt = resolve_header_toggle(HeaderKind::BoothBar, 1, false, false, true);
+        chk(alt.button == HeaderButton::IconizeAlt && alt.new_state == 2, "T6 bottom strip alt icon button supported");
+        const HeaderToggle ico = resolve_header_toggle(HeaderKind::BoothBar, 1, false, true, false);
+        chk(ico.button == HeaderButton::Iconize && ico.new_state == 2, "T6 narrow strip without chevron falls back to icon path");
+    }
+    // T7: disabled / Stock Mode is a 100% pass-through and clears pending state
+    {
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 200, 10, 100000, cands, kN, true);
+        chk(core.armed(), "T7 Tap 1 armed while enabled");
+        CoreDecision off = core.on_input(K::Down, 200, 10, 100150, cands, kN, false);
+        chk(!off.fire && !off.consume && !core.armed(), "T7 disabled: no fire, no consume, pending tap cleared");
+        chk(!core.on_input(K::Down, 200, 10, 100300, cands, kN, true).fire, "T7 re-enabled: needs a fresh pair");
+        DoubleTapHeaderCore c2;
+        c2.on_input(K::Down, 200, 10, 101000, cands, kN, true);
+        c2.on_input(K::Cancel, 0, 0, 101050, cands, kN, true);
+        chk(!c2.on_input(K::Down, 200, 10, 101150, cands, kN, true).fire, "T7 right click / Esc between taps cancels");
+        DoubleTapHeaderCore c3;
+        c3.on_input(K::Down, 200, 10, 102000, cands, kN, true);
+        chk(!c3.on_input(K::Down, 200, 10, 102150, cands, 0, true).fire, "T7 canvas / covered-window press between taps cancels");
+        // swallow never outlives its cap, even if the release is lost
+        DoubleTapHeaderCore c4;
+        c4.on_input(K::Down, 200, 10, 103000, cands, kN, true);
+        c4.on_input(K::Down, 200, 10, 103150, cands, kN, true);
+        c4.on_fire_result(true, 103150);
+        chk(!c4.on_input(K::Down, 600, 10, 103150 + kSwallowMaxMs + 1, cands, kN, true).consume, "T7 swallow window is capped");
+        DoubleTapHeaderCore c5;
+        c5.on_input(K::Down, 200, 10, 104000, cands, kN, true);
+        CoreDecision f = c5.on_input(K::Down, 200, 10, 104150, cands, kN, true);
+        c5.on_fire_result(false, 104150);
+        chk(f.fire && !c5.swallowing() && c5.fire_failures() == 1u, "T7 failed native toggle never swallows input");
+    }
+    // T8: message classification (mouse, Windows Ink, Wintab)
+    {
+        InputKind k = K::Move;
+        chk(classify_input_msg(WM_LBUTTONDOWN, 0, k) && k == K::Down, "T8 WM_LBUTTONDOWN is a press");
+        chk(classify_input_msg(WM_LBUTTONDBLCLK, 0, k) && k == K::Down, "T8 WM_LBUTTONDBLCLK is a press");
+        chk(classify_input_msg(0x0246u, 0, k) && k == K::Down, "T8 WM_POINTERDOWN is a press");
+        chk(classify_input_msg(0x0247u, 0, k) && k == K::Up, "T8 WM_POINTERUP is a release");
+        chk(classify_input_msg(WM_LBUTTONUP, 0, k) && k == K::Up, "T8 WM_LBUTTONUP is a release");
+        chk(classify_input_msg(0x7FF0u, 0, k) && k == K::Move, "T8 WT_PACKET is a move");
+        chk(classify_input_msg(0x0245u, 0, k) && k == K::Move, "T8 WM_POINTERUPDATE is a move");
+        chk(classify_input_msg(WM_RBUTTONDOWN, 0, k) && k == K::Cancel, "T8 right press cancels");
+        chk(classify_input_msg(WM_KEYDOWN, VK_ESCAPE, k) && k == K::Cancel, "T8 Esc cancels");
+        chk(!classify_input_msg(WM_KEYDOWN, 'A', k) && !classify_input_msg(WM_PAINT, 0, k), "T8 other messages ignored");
+    }
+    // T9: live engine without a verified CSP binary stays fully stock
+    {
+        auto eng = std::make_unique<csp_turbo::DockHeaderDoubleTapEngine>();
+        eng->init(0);
+        eng->on_settings_changed(true);
+        MSG m{};
+        m.message = WM_LBUTTONDOWN; m.pt = POINT{ 200, 10 };
+        bool any = eng->handle_pretranslate_msg(&m, true);
+        any = eng->handle_pretranslate_msg(&m, true) || any;
+        chk(!any && !eng->verified() && eng->stats().fires == 0u, "T9 unverified engine is a pure pass-through");
+        eng->on_settings_changed(false);
+        chk(!eng->handle_pretranslate_msg(&m, false) && !eng->stats().enabled, "T9 OFF engine is a pure pass-through");
+        eng->shutdown();
+    }
+    // T10: config default ON, INI round-trip, ABI tail placement, repo INI default
+    {
+        static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u,
+                      "exp_double_tap_header_collapse must be appended at the tail!");
+        static_assert(sizeof(TurboConfigExt) == 840u, "TurboConfigExt size unexpected!");
+        TurboConfig def_cfg{};
+        TurboConfigExt def_ext{};
+        chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_dbltap_header_test.ini";
+        def_ext.exp_double_tap_header_collapse = 0u;
+        save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
+        const uint8_t off_loaded = load_config_ext(tmp_ini.c_str()).exp_double_tap_header_collapse;
+        def_ext.exp_double_tap_header_collapse = 1u;
+        save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
+        const uint8_t on_loaded = load_config_ext(tmp_ini.c_str()).exp_double_tap_header_collapse;
+        DeleteFileW(tmp_ini.c_str());
+        chk(off_loaded == 0u && on_loaded == 1u, "T10 INI round-trip exp_double_tap_header_collapse 0/1");
+        const std::wstring missing = std::wstring(tmp_dir) + L"csp_turbo_dbltap_header_missing.ini";
+        DeleteFileW(missing.c_str());
+        chk(load_config_ext(missing.c_str()).exp_double_tap_header_collapse == 1u, "T10 missing key loads ON");
+        // Repo INI ships the ON default (located from this source file: <repo>/cpp/csp_turbo/tests/).
+        std::string src(__FILE__);
+        for (int up = 0; up < 4 && !src.empty(); ++up) src = src.substr(0, src.find_last_of("\\/"));
+        const std::wstring repo_ini = std::wstring(src.begin(), src.end()) + L"\\csp_turbo.ini";
+        if (GetFileAttributesW(repo_ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            wchar_t buf[16]{};
+            const DWORD got = GetPrivateProfileStringW(L"csp_turbo", L"exp_double_tap_header_collapse", L"", buf, 16, repo_ini.c_str());
+            chk(got > 0 && std::wcscmp(buf, L"1") == 0, "T10 repo csp_turbo.ini ships exp_double_tap_header_collapse=1");
+        } else {
+            std::printf("  [INFO] DblTapHeader: repo csp_turbo.ini not found beside sources; INI default check skipped\n");
+        }
+    }
+
+    if (fails == 0) std::printf("  [PASS] Double-Tap Header Bar to Collapse Dock tests\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -33188,6 +33464,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_solid_palette_tests", run_e82_solid_palette_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
+    fails += report_suite_fails("run_double_tap_header_collapse_tests", run_double_tap_header_collapse_tests());
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
     fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());

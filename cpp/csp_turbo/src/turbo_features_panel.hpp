@@ -1603,9 +1603,13 @@ private:
         // v1.0.4 Experimental (Performance / Animation playback): render details beside CSP's playback FPS box
         // (control id appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
         kWChkExpFpsRenderDetails,
-        // v1.0.4 Experimental (Performance / Canvas and viewport): Wider double-tap to reset rotation
+        // v1.0.3 Experimental (Performance / Canvas and viewport): Wider double-tap to reset rotation
         // (control id appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
         kWChkExpRotDoubleTap,
+        // v1.0.3 Experimental (General / Docks): double-tap a dock header bar to collapse or expand it
+        // (ids appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
+        kWSecHeaderDblTapCollapse,
+        kWChkExpDoubleTapHeaderCollapse,
     };
 
     enum EditId : int {
@@ -1659,7 +1663,8 @@ private:
                id == kWSecShiftLinePressure ||
                id == kWSecBrushSizeLock ||
                id == kWSecVerticalPanelDock ||
-               id == kWSecLayerEye;
+               id == kWSecLayerEye ||
+               id == kWSecHeaderDblTapCollapse;
     }
 
     static constexpr uint32_t section_mask_bit(WidgetId sec_id) noexcept {
@@ -1669,6 +1674,7 @@ private:
         if (sec_id == kWSecBrushSizeLock)     return 1u << 16u;
         if (sec_id == kWSecVerticalPanelDock) return 1u << 17u;
         if (sec_id == kWSecLayerEye)          return 1u << 18u;
+        if (sec_id == kWSecHeaderDblTapCollapse) return 1u << 19u;
         return 1u << static_cast<uint32_t>(sec_id - kWSecSmartFill);
     }
 
@@ -2651,6 +2657,13 @@ private:
                 end_section(g0);
             }
 
+            // 3b. Double-tap a dock header bar to collapse or expand it (experimental)
+            if (begin_section(kWSecHeaderDblTapCollapse, L"Double-Tap Header Bar to Collapse Dock", true,
+                              kWChkExpDoubleTapHeaderCollapse, 0, 0, g0)) {
+                add_help(L"Double-tap any docked panel's header bar with mouse or stylus to collapse or expand it.", ix, y, iw, 0, 4);
+                end_section(g0);
+            }
+
             // 4. Layer palette: dim eye icon on empty layers (experimental)
             if (begin_section(kWSecLayerEye, L"Dim Eye on Empty Layers", true, kWChkExpDimEmptyLayerEye, 0, 0, g0)) {
                 add_help(L"Dims the eye icon in the Layer palette for layers with no pixels. Folders dim when everything inside is empty.", ix, y, iw, 0, 4);
@@ -2845,6 +2858,7 @@ private:
             case kWChkExpBrushSizeLock:        return live_ext().exp_brush_size_lock;
             case kWChkExpVerticalPanelDock:    return live_ext().exp_vertical_panel_dock;
             case kWChkExpDimEmptyLayerEye:     return live_ext().exp_dim_empty_layer_eye;
+            case kWChkExpDoubleTapHeaderCollapse: return live_ext().exp_double_tap_header_collapse != 0;
             case kWChkFastViewMerged: {
                 const auto& e = live_ext();
                 return cfg_.accel_screen_blit_mt || cfg_.accel_viewport_nearest ||
@@ -3038,6 +3052,9 @@ private:
             case kWChkExpBrushSizeLock:        if (auto* e = live_ext_mut()) e->exp_brush_size_lock = !e->exp_brush_size_lock; break;
             case kWChkExpVerticalPanelDock:    if (auto* e = live_ext_mut()) e->exp_vertical_panel_dock = !e->exp_vertical_panel_dock; break;
             case kWChkExpDimEmptyLayerEye:     if (auto* e = live_ext_mut()) e->exp_dim_empty_layer_eye = !e->exp_dim_empty_layer_eye; break;
+            case kWChkExpDoubleTapHeaderCollapse:
+                if (auto* e = live_ext_mut()) e->exp_double_tap_header_collapse = e->exp_double_tap_header_collapse ? 0u : 1u;
+                break;
             case kWChkFastViewMerged: {
                 const bool nv = !get_checkbox_value(kWChkFastViewMerged);
                 cfg_.accel_screen_blit_mt     = nv;
@@ -4144,7 +4161,8 @@ private:
                                    wg.id == kWSecActionsPlus || wg.id == kWSecBackup ||
                                    wg.id == kWSecLayerPopup || wg.id == kWSecCmdBarGroups ||
                                    wg.id == kWSecShiftLinePressure || wg.id == kWSecBrushSizeLock ||
-                                   wg.id == kWSecVerticalPanelDock || wg.id == kWSecLayerEye) {
+                                   wg.id == kWSecVerticalPanelDock || wg.id == kWSecLayerEye ||
+                                   wg.id == kWSecHeaderDblTapCollapse) {
                             right_limit = r.right - 26;
                         }
 
