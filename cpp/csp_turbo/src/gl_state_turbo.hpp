@@ -1755,6 +1755,7 @@ public:
 
     void init(uint8_t* /*exe_base*/, uint32_t budget_mb = 1024u) noexcept {
         lru_.set_budget_mb(budget_mb);
+        effective_budget_bytes_.store(lru_.budget_bytes(), std::memory_order_relaxed);
         fn_get_w_        = g_sym_table.helper_fn<Int1Fn>("PWOffscreen::GetW");
         fn_get_h_        = g_sym_table.helper_fn<Int1Fn>("PWOffscreen::GetH");
         fn_get_prop_int_ = g_sym_table.helper_fn<GetPropIntFn>("PropBag::GetInt32");
@@ -1776,6 +1777,38 @@ public:
 
     void set_budget_mb(uint32_t mb) {
         lru_.set_budget_mb(mb);
+        effective_budget_bytes_.store(lru_.budget_bytes(), std::memory_order_relaxed);
+    }
+
+    size_t budget_bytes() const noexcept {
+        return lru_.budget_bytes();
+    }
+
+    void set_effective_budget_bytes(size_t bytes) noexcept {
+        constexpr size_t kMinEff = 32ULL * 1024ULL * 1024ULL;
+        const size_t base = lru_.budget_bytes();
+        size_t clamped = (bytes < kMinEff) ? kMinEff : bytes;
+        if (base > 0u && clamped > base) clamped = base;
+        effective_budget_bytes_.store(clamped, std::memory_order_relaxed);
+    }
+
+    size_t effective_budget_bytes() const noexcept {
+        return effective_budget_bytes_.load(std::memory_order_relaxed);
+    }
+
+    // Decide whether newly cached 3D tiles should be LZ4-compressed.
+    // Normal mode keeps the Zero-LZ4 Hot Tier below 50% of budget (pure memcpy).
+    // Under memory pressure (effective budget shrunk below base budget), ALWAYS compress so the
+    // compact 32 MB pressure floor holds ~50-100+ sparse 3D animation frames instead of ~5!
+    static inline bool should_lz4_compress_3d_tile(
+        bool   use_lz4,
+        size_t cur_bytes,
+        size_t base_budget_bytes,
+        size_t eff_budget_bytes
+    ) noexcept {
+        if (!use_lz4) return false;
+        if (eff_budget_bytes > 0u && eff_budget_bytes < base_budget_bytes) return true;
+        return cur_bytes >= (base_budget_bytes >> 1);
     }
 
     size_t bytes_used() const noexcept {
@@ -2116,9 +2149,15 @@ public:
 
         const int32_t n_valid = static_cast<int32_t>(valid_tiles.size());
         if (n_valid > 0) {
-            // v3.5.12 Zero-LZ4 Hot Tier: skip LZ4 compression while below 50% of 1 GB budget
-            // (eliminates 14.3% lz4_decompress_block CPU on hot frames -> pure 25+ GB/s memcpy!)
-            const bool should_compress = use_lz4 && (lru_.total_bytes() >= (lru_.budget_bytes() >> 1));
+            // v3.5.12 Zero-LZ4 Hot Tier in normal mode; under memory pressure (effective budget
+            // shrunk below base budget), enable LZ4 immediately so the compact pressure floor
+            // caches 10-20x more 3D animation frames instead of thrashing every ~5 frames!
+            const bool should_compress = should_lz4_compress_3d_tile(
+                use_lz4,
+                lru_.total_bytes(),
+                lru_.budget_bytes(),
+                effective_budget_bytes_.load(std::memory_order_relaxed)
+            );
 
             struct PostPassJob {
                 Render3DLayerTileCache* self;
@@ -2548,6 +2587,7 @@ private:
     std::vector<MacroTile3DRenderer::RawSharedPtr>  tracked_3d_offs_;
 
     ShardedCompositeLRU lru_;
+    std::atomic<size_t> effective_budget_bytes_{ 512ULL * 1024ULL * 1024ULL };
     Int1Fn              fn_get_w_        = nullptr;
     Int1Fn              fn_get_h_        = nullptr;
     GetPropIntFn        fn_get_prop_int_ = nullptr;
