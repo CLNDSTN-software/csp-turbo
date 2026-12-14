@@ -11511,7 +11511,8 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, rotate_double_tap_window_ms) == 832u, "rotate_double_tap_window_ms offset unexpected!");
             // Double-Tap Header Bar to Collapse Dock appended after rotate_double_tap_window_ms.
             static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u, "exp_double_tap_header_collapse must be appended at the tail!");
-            static_assert(sizeof(TurboConfigExt) == 840u, "TurboConfigExt size unexpected!");
+            static_assert(offsetof(TurboConfigExt, gpu_playback_memo_share_pct) == 840u, "gpu_playback_memo_share_pct must be appended at the tail!");
+            static_assert(sizeof(TurboConfigExt) == 844u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -33201,10 +33202,10 @@ static int run_scrub_playback_3d_vram_lag_tests() {
         constexpr size_t k256 = 256ULL << 20;
         constexpr size_t k32  =  32ULL << 20;
         constexpr size_t k16  =  16ULL << 20;
-        chk(!Render3DLayerTileCache::should_lz4_compress_3d_tile(true, 0u, k512, k512),
-            "T2a: normal mode keeps Zero-LZ4 hot tier below 50% of budget");
+        chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, 0u, k512, k512),
+            "T2a: LZ4 on -> 3D tiles compress from the first byte (no raw hot tier: 320 KB raw vs 12-60 KB packed)");
         chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, k256, k512, k512),
-            "T2b: normal mode enables LZ4 at >= 50% of budget");
+            "T2b: LZ4 on -> compress at >= 50% of budget too");
         chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, 0u, k512, k32),
             "T2c: pressure mode (32 MB < 512 MB) enables LZ4 immediately even at 0 bytes");
         chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, k16, k512, k32),
@@ -33498,7 +33499,7 @@ static int run_double_tap_header_collapse_tests() {
     {
         static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u,
                       "exp_double_tap_header_collapse must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 840u, "TurboConfigExt size unexpected!");
+        static_assert(sizeof(TurboConfigExt) == 844u, "TurboConfigExt size unexpected!");
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -33532,6 +33533,565 @@ static int run_double_tap_header_collapse_tests() {
     if (fails == 0) std::printf("  [PASS] Double-Tap Header Bar to Collapse Dock tests\n");
     return fails;
 }
+
+// BEGIN run_e51v4_pose3d_e82_memo_tests
+// ============================================================================
+// Engine 51v4 zero-hit fix (shared pose3d keys, SLRU effective budget, always-LZ4) and Engine 82 memo
+// exhaustion fixes M1..M4 + gpu_playback_memo_share_pct (S1). Headless: pure helpers, a memo-model resolver
+// that mirrors PagePool's pin / recency rules for the planner tests, and the real PagePool on WARP.
+// ============================================================================
+namespace e82_memo_m {
+
+// Planner-side mirror of PagePool's memo rules (I-MEMO-PIN): recency (last) vs pin, victim order
+// free -> untouched -> touched-but-unpinned, never pinned this frame.
+struct MemoModel final : public gp::PageResolver {
+    struct Slot { gp::ContentKey key{}; bool occ = false; bool committed = false; uint64_t last = 0ULL; uint64_t pin = 0ULL; };
+    mutable std::vector<Slot> slots;
+    std::unordered_map<gp::ContentKey, uint32_t, gp::ContentKeyHash> map;
+    std::vector<uint32_t> pending;
+    std::unordered_set<uint32_t> skip; // packed (ty << 16 | tx) tiles that root-skip
+    mutable std::vector<gp::ContentKey> peeked;
+    uint64_t cur = 1ULL;
+    uint32_t clock = 0u;
+    mutable uint32_t reserve_calls = 0u, peek_calls = 0u, pin_calls = 0u;
+
+    explicit MemoModel(uint32_t n) : slots(n) {}
+    static gp::PageRef ref_of(uint32_t i) noexcept { return gp::PageRef::make_memo(i / 64u, i % 8u, (i / 8u) % 8u); }
+    static uint32_t idx_of(gp::PageRef r) noexcept { return r.slice() * 64u + r.slot_y() * 8u + r.slot_x(); }
+    static uint32_t pack(gp::TileXY t) noexcept {
+        return (static_cast<uint32_t>(static_cast<uint16_t>(t.y)) << 16) | static_cast<uint16_t>(t.x);
+    }
+
+    gp::TilePageFacts resolve_color(gp::SurfaceId sid, gp::Lod, gp::TileXY t) const noexcept override {
+        gp::TilePageFacts f{};
+        f.ref        = gp::PageRef::make_src(0u, 1u + (sid.v & 7u), static_cast<uint32_t>(t.x) & 7u, static_cast<uint32_t>(t.y) & 7u);
+        f.pixel_hash = 0xC0105EED00000000ULL ^ (static_cast<uint64_t>(sid.v) << 40) ^ (static_cast<uint64_t>(pack(t)) + 1ULL);
+        f.is_opaque  = false;
+        return f;
+    }
+    gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override {
+        gp::TilePageFacts f{};
+        f.ref = gp::PageRef::solid_mask(255u);
+        return f;
+    }
+    const Slot* lookup(gp::ContentKey k) const noexcept {
+        auto it = map.find(k);
+        if (it == map.end()) return nullptr;
+        const Slot& s = slots[it->second];
+        return (s.occ && s.committed && s.key == k) ? &s : nullptr;
+    }
+    gp::PageRef find_memo(gp::ContentKey k) const noexcept override {
+        const Slot* s = lookup(k);
+        if (!s) return gp::PageRef::transparent();
+        const_cast<Slot*>(s)->last = cur;
+        return ref_of(static_cast<uint32_t>(s - slots.data()));
+    }
+    gp::PageRef peek_memo(gp::ContentKey k) const noexcept override {
+        ++peek_calls;
+        peeked.push_back(k);
+        const Slot* s = lookup(k);
+        return s ? ref_of(static_cast<uint32_t>(s - slots.data())) : gp::PageRef::transparent();
+    }
+    void pin_memo(gp::PageRef r) noexcept override {
+        ++pin_calls;
+        const uint32_t i = idx_of(r);
+        if (r.kind() != gp::PageKind::Memo || i >= slots.size() || !slots[i].occ) return;
+        slots[i].pin = cur;
+        slots[i].last = cur;
+    }
+    uint32_t memo_evictable() const noexcept override {
+        uint32_t n = 0u;
+        for (const Slot& s : slots) if (!s.occ || s.pin != cur) ++n;
+        return n;
+    }
+    gp::PageRef reserve_memo(gp::ContentKey k) noexcept override {
+        ++reserve_calls;
+        auto it = map.find(k);
+        if (it != map.end()) { slots[it->second].pin = cur; slots[it->second].last = cur; return ref_of(it->second); }
+        const uint32_t n = static_cast<uint32_t>(slots.size());
+        uint32_t chosen = UINT32_MAX;
+        for (uint32_t i = 0u; i < n && chosen == UINT32_MAX; ++i) if (!slots[i].occ) chosen = i;
+        for (int pass = 0; pass < 2 && chosen == UINT32_MAX; ++pass) {
+            for (uint32_t t = 0u; t < n; ++t) {
+                const uint32_t i = (clock + t) % n;
+                const bool unpinned = slots[i].pin < cur;
+                if (pass == 0 ? (unpinned && slots[i].last < cur) : unpinned) { chosen = i; clock = (i + 1u) % n; break; }
+            }
+        }
+        if (chosen == UINT32_MAX) return gp::PageRef::transparent();
+        Slot& s = slots[chosen];
+        if (s.occ) map.erase(s.key);
+        s = Slot{ k, true, false, cur, cur };
+        map[k] = chosen;
+        pending.push_back(chosen);
+        return ref_of(chosen);
+    }
+    bool frame_tile_matches(gp::TileXY t, gp::Lod, gp::ContentKey root) const noexcept override {
+        return !root.empty() && skip.count(pack(t)) != 0u;
+    }
+    void begin(uint64_t f) noexcept { cur = f; pending.clear(); peeked.clear(); reserve_calls = peek_calls = pin_calls = 0u; }
+    void commit_pending() noexcept { for (uint32_t i : pending) slots[i].committed = true; pending.clear(); }
+    void rollback_pending() noexcept {
+        for (uint32_t i : pending) {
+            if (slots[i].occ && !slots[i].committed) { map.erase(slots[i].key); slots[i] = Slot{}; }
+        }
+        pending.clear();
+    }
+    uint32_t seed(gp::ContentKey k) {
+        for (uint32_t i = 0u; i < slots.size(); ++i) {
+            if (!slots[i].occ) { slots[i] = Slot{ k, true, true, 0ULL, 0ULL }; map[k] = i; return i; }
+        }
+        return UINT32_MAX;
+    }
+};
+
+} // namespace e82_memo_m
+
+static int run_e51v4_pose3d_e82_memo_tests() {
+    using e82_memo_m::MemoModel;
+    std::printf("=== E51v4 POSE KEYS / SLRU / LZ4 + ENGINE 82 MEMO M1-M4, STRIP HINT, MEMO SHARE ===\n");
+    int fails = 0;
+    char msg[320];
+    auto chk = [&](bool cond, const char* m) {
+        if (!cond) { std::printf("  [FAIL] E51v4/E82-MEMO: %s\n", m); ++fails; }
+    };
+    auto bits_of = [](double d) { uint64_t b = 0ULL; std::memcpy(&b, &d, sizeof(b)); return b; };
+    constexpr uint64_t kNoFrame = Timeline3DState::kNoFrame;
+
+    // ---------------- P-A1: canonical_frame_key_from_bits (Prefer Speed fractional frames) ----------------
+    {
+        const auto key = [&](double f) { return pose3d::canonical_frame_key_from_bits(bits_of(f), kNoFrame); };
+        const uint64_t k14 = key(14.0);
+        chk(k14 == bits_of(14.0), "P-A1 integer frame 14.0 keeps its own IEEE bits");
+        chk(key(14.03184729) == k14 && key(14.08429183) == k14 && key(14.9999) == k14,
+            "P-A1 14.0318 / 14.0843 / 14.9999 (loop 1 vs loop 2 wall-clock frames) all key as frame 14");
+        chk(key(15.0) != k14 && key(15.0) == bits_of(15.0), "P-A1 frame 15.0 keys differently");
+        chk(key(-0.0) == key(0.0) && key(0.0) == bits_of(0.0), "P-A1 -0.0 and +0.0 share one key");
+        chk(key(-0.01) == bits_of(-1.0) && key(-1.0) == bits_of(-1.0), "P-A1 negative frames floor like CSP (-0.01 -> -1, -1.0 -> -1)");
+        chk(key(13.99999999) == bits_of(13.0) || key(13.99999999) == k14, "P-A1 epsilon edge stays on an integer frame");
+        chk(pose3d::canonical_frame_key_from_bits(kNoFrame, kNoFrame) == kNoFrame, "P-A1 kNoFrame passes through");
+        chk(key(std::numeric_limits<double>::quiet_NaN()) == kNoFrame && key(std::numeric_limits<double>::infinity()) == kNoFrame &&
+            key(-std::numeric_limits<double>::infinity()) == kNoFrame, "P-A1 NaN / +Inf / -Inf -> kNoFrame");
+        chk(key(1.0e17) == bits_of(1.0e17) && key(1.0e17) != kNoFrame, "P-A1 huge finite frame stays finite (no int64 overflow)");
+    }
+
+    // ---------------- P-A2: hash_3d_affine_0834_transform_core8 (quantized, core[8] only) ----------------
+    {
+        const double core8[8]  = { 1.0, 1.0, 0.0, 0.0, 888.59, 512.25, 100.0, 50.0 };
+        const double sub6[6]   = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+        const uint64_t h0 = pose3d::hash_3d_affine_0834_transform_core8(0, core8, 0.0, sub6, 10, 20);
+        chk(h0 != 0ULL, "P-A2 affine transform hashes non-zero");
+        double c12a[12]{}, c12b[12]{};
+        std::memcpy(c12a, core8, sizeof(core8));
+        std::memcpy(c12b, core8, sizeof(core8));
+        const uint64_t garbage[4] = { 0x0000000100000002ULL, 0x0000000000000003ULL, 0x00000004FFFFFFFFULL, 0x7ULL };
+        std::memcpy(&c12b[8], garbage, sizeof(garbage)); // the int32 filter/flag fields at +0x80..+0x9F, read as doubles
+        chk(hash_3d_affine_0834_transform(0, c12a, 0.0, sub6, 10, 20) == h0 &&
+            hash_3d_affine_0834_transform(0, c12b, 0.0, sub6, 10, 20) == h0,
+            "P-A2 legacy core12 wrapper ignores [8..11] (int32 flags seen as subnormal doubles)");
+        double jit[8]; std::memcpy(jit, core8, sizeof(jit));
+        jit[4] = 888.5904; jit[5] = 512.2503; jit[0] = 1.0 + 3.0e-6;
+        chk(pose3d::hash_3d_affine_0834_transform_core8(0, jit, 1.0e-6, sub6, 10, 20) == h0,
+            "P-A2 sub-0.001 px / sub-1e-5 float drift (888.5900 vs 888.5904) hashes identically");
+        double mv[8]; std::memcpy(mv, core8, sizeof(mv)); mv[4] = 889.59;
+        chk(pose3d::hash_3d_affine_0834_transform_core8(0, mv, 0.0, sub6, 10, 20) != h0, "P-A2 a 1 px move hashes differently");
+        double sc[8]; std::memcpy(sc, core8, sizeof(sc)); sc[0] = 1.01;
+        chk(pose3d::hash_3d_affine_0834_transform_core8(0, sc, 0.0, sub6, 10, 20) != h0, "P-A2 a scale change hashes differently");
+        double rt[8]; std::memcpy(rt, core8, sizeof(rt)); rt[2] = 5.0;
+        chk(pose3d::hash_3d_affine_0834_transform_core8(0, rt, 0.0, sub6, 10, 20) != h0, "P-A2 a rotation change hashes differently");
+        chk(pose3d::hash_3d_affine_0834_transform_core8(0, core8, 0.0, sub6, 11, 20) != h0, "P-A2 a layer position change hashes differently");
+        const double sub_mv[6] = { 1.0, 0.0, 3.0, 0.0, 1.0, 0.0 };
+        chk(pose3d::hash_3d_affine_0834_transform_core8(0, core8, 0.0, sub_mv, 10, 20) != h0, "P-A2 a sub-matrix translation hashes differently");
+        double persp[8]; std::memcpy(persp, core8, sizeof(persp)); persp[3] = 0.5;
+        chk(pose3d::hash_3d_affine_0834_transform_core8(2, core8, 0.0, sub6, 10, 20) == 0ULL &&
+            pose3d::hash_3d_affine_0834_transform_core8(3, core8, 0.0, sub6, 10, 20) == 0ULL &&
+            pose3d::hash_3d_affine_0834_transform_core8(0, persp, 0.0, sub6, 10, 20) == 0ULL,
+            "P-A2 non-affine (mode 2/3 or core[3] != 0) returns 0 (exact per-frame key)");
+        double bad[8]; std::memcpy(bad, core8, sizeof(bad)); bad[6] = std::numeric_limits<double>::quiet_NaN();
+        chk(pose3d::hash_3d_affine_0834_transform_core8(0, bad, 0.0, sub6, 10, 20) == 0ULL &&
+            pose3d::hash_3d_affine_0834_transform_core8(0, core8, std::numeric_limits<double>::infinity(), sub6, 10, 20) == 0ULL &&
+            pose3d::hash_3d_affine_0834_transform_core8(0, nullptr, 0.0, sub6, 10, 20) == 0ULL,
+            "P-A2 non-finite or null input returns 0");
+        double huge[8]; std::memcpy(huge, core8, sizeof(huge)); huge[4] = 5.0e13;
+        double huge2[8]; std::memcpy(huge2, huge, sizeof(huge2)); huge2[4] = 5.0e13 + 1024.0;
+        const uint64_t hh = pose3d::hash_3d_affine_0834_transform_core8(0, huge, 0.0, sub6, 10, 20);
+        chk(hh != 0ULL && hh != pose3d::hash_3d_affine_0834_transform_core8(0, huge2, 0.0, sub6, 10, 20),
+            "P-A2 huge finite values (> 1e12) hash exactly, without llround overflow");
+        chk(combine_3d_0834_hashes(0ULL, 0, h0) == pose3d::combine_3d_0834_hashes(0ULL, 0, h0) &&
+            pose3d::combine_3d_0834_hashes(5ULL, 1, 0ULL) == 0ULL, "P-A2 chain combine forwards and propagates 0");
+        pose3d::PropFns none{};
+        bool own = false, anc = true; uint64_t xh = 7ULL;
+        chk(pose3d::read_layer_0834_hash_seh(none, nullptr) == 0ULL &&
+            pose3d::inspect_layer_kf_seh(none, nullptr, own, anc, xh) && own && !anc && xh == 0ULL,
+            "P-A2 SEH readers with no CSP functions fail safe (exact per-frame keying)");
+    }
+
+    // ---------------- P-A3: ShardedCompositeLRU::set_effective_budget_bytes keeps SLRU in lockstep ----------------
+    {
+        constexpr size_t kMB = 1024ULL * 1024ULL;
+        ShardedCompositeLRU lru;
+        lru.set_budget_mb(64u);
+        chk(lru.budget_bytes() == 64u * kMB && lru.effective_budget_bytes() == 64u * kMB, "P-A3 base == effective after set_budget_mb");
+        auto mk_tile = []() {
+            CachedCompositeTile t{};
+            t.w = 256; t.h = 256; t.rgb_bpp = 3; t.alpha_bpp = 1; t.alpha_kind = 2;
+            t.rgb.resize(48u * 1024u);
+            t.alpha.resize(12u * 1024u);
+            return t;
+        };
+        const size_t tb = mk_tile().mem_bytes();
+        // Every key lands in shard 0: (h1 ^ (h2 >> 17)) & 63 == 0.
+        auto key_of = [](uint64_t frame) { return CompositeKey128{ (frame + 1ULL) * 64ULL, 0ULL }; };
+        lru.set_effective_budget_bytes(32u * kMB);
+        chk(lru.effective_budget_bytes() == 32u * kMB && lru.budget_bytes() == 64u * kMB,
+            "P-A3 shrink: effective 32 MB, base unchanged");
+        const size_t shard_eff  = (32u * kMB) / ShardedCompositeLRU::kNumShards;
+        const size_t cap_tiles  = shard_eff / tb;
+        const size_t prot_tiles = ((shard_eff * 85u) / 100u) / tb;
+        const size_t loop_len   = cap_tiles + 5u; // a sequential loop longer than the shrunk capacity
+        for (uint64_t f = 0u; f < loop_len; ++f) lru.put(key_of(f), mk_tile());
+        lru.trim_to_bytes(32u * kMB); // what enforce_mem_pressure does under pressure
+        std::snprintf(msg, sizeof(msg), "P-A3 cold fill stops at the effective budget (shard %zu <= %zu bytes, %zu tiles of %zu)",
+                      lru.total_bytes(), shard_eff, lru.total_entries(), static_cast<size_t>(loop_len));
+        chk(lru.total_bytes() <= shard_eff && lru.total_entries() <= cap_tiles, msg);
+        bool first_kept = true;
+        for (uint64_t f = 0u; f < prot_tiles; ++f) first_kept = first_kept && lru.contains_key(key_of(f));
+        std::snprintf(msg, sizeof(msg), "P-A3 frames 0..%zu stay pinned in the protected segment (no Belady loop thrash)",
+                      prot_tiles ? prot_tiles - 1u : 0u);
+        chk(prot_tiles >= 2u && first_kept, msg);
+        for (int pass = 0; pass < 3; ++pass) {
+            for (uint64_t f = 0u; f < loop_len; ++f) {
+                if (!lru.with_cached(key_of(f), [](const CachedCompositeTile&) noexcept { return true; })) lru.put(key_of(f), mk_tile());
+            }
+        }
+        uint32_t hits = 0u;
+        for (uint64_t f = 0u; f < loop_len; ++f) {
+            if (lru.with_cached(key_of(f), [](const CachedCompositeTile&) noexcept { return true; })) ++hits;
+        }
+        std::snprintf(msg, sizeof(msg), "P-A3 loop replay still hits the pinned head (%u hits of %zu frames, >= %zu)",
+                      hits, static_cast<size_t>(loop_len), prot_tiles);
+        chk(hits >= prot_tiles, msg);
+        lru.set_effective_budget_bytes(4096u * kMB);
+        chk(lru.effective_budget_bytes() == 64u * kMB, "P-A3 restore clamps to the base budget");
+        const size_t before = lru.total_entries();
+        for (uint64_t f = 1000u; f < 1000u + cap_tiles; ++f) lru.put(key_of(f), mk_tile());
+        chk(lru.total_entries() == before + cap_tiles, "P-A3 restored budget restores capacity (no evictions)");
+        lru.set_effective_budget_bytes(1u);
+        chk(lru.effective_budget_bytes() == ShardedCompositeLRU::kMinEffectiveBudgetBytes, "P-A3 effective budget floor clamps at 32 MB");
+    }
+
+    // ---------------- P-A4: E51v4 always LZ4-compresses 3D tiles when LZ4 is on ----------------
+    {
+        constexpr size_t k512 = 512ULL << 20, k32 = 32ULL << 20;
+        chk(Render3DLayerTileCache::should_lz4_compress_3d_tile(true, 0u, k512, k512) &&
+            Render3DLayerTileCache::should_lz4_compress_3d_tile(true, k512, k512, k512) &&
+            Render3DLayerTileCache::should_lz4_compress_3d_tile(true, 0u, k512, k32),
+            "P-A4 use_lz4 -> every 3D tile is compressed (no raw hot tier)");
+        chk(!Render3DLayerTileCache::should_lz4_compress_3d_tile(false, 0u, k512, k512) &&
+            !Render3DLayerTileCache::should_lz4_compress_3d_tile(false, k512, k512, k32),
+            "P-A4 use_lz4 == false never compresses");
+    }
+
+    // ---------------- Planner fixtures (memo model) ----------------
+    gp::SurfaceTable tbl;
+    auto make_surf = [&](uint64_t key, int32_t tx_n, int32_t ty_n) {
+        gp::SurfaceDesc sd{};
+        sd.stable_key = key; sd.num_levels = 1u;
+        sd.levels[0].w = tx_n * 256; sd.levels[0].h = ty_n * 256;
+        sd.levels[0].tiles_x = tx_n; sd.levels[0].tiles_y = ty_n; sd.levels[0].valid = true;
+        sd.levels[0].format_sig = 0x0104u; sd.bbox_x1 = tx_n * 256; sd.bbox_y1 = ty_n * 256;
+        for (int32_t i = 0; i < tx_n * ty_n; ++i) e82_occ_set(sd, i);
+        return tbl.upsert(sd);
+    };
+    gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00D0E0F0u; paper.layer_id = 1ULL;
+    auto raster = [](gp::SurfaceId sid, uint64_t id) {
+        gp::LayerState l{}; l.kind = gp::NodeKind::Raster; l.color = sid; l.layer_id = id; l.opacity = 200u; return l;
+    };
+    auto count_resample_reqs = [](const gp::CompileScratch& sc, size_t n, uint32_t& req, uint32_t& opt) {
+        req = opt = 0u;
+        for (size_t i = 0u; i < n; ++i) {
+            if (sc.per_tile[i].skipped_root_hit) continue;
+            for (const auto& d : sc.per_tile[i].deferred_memos) (d.resample_idx != UINT32_MAX ? req : opt)++;
+        }
+    };
+    gp::CompileOptions mopt{}; mopt.enable_memo = true; mopt.enable_occlusion = false; mopt.enable_root_skip = true; mopt.premul_output = false;
+
+    // ---------------- M1: prefix scan pins and touches only the prefix memo it uses ----------------
+    {
+        const gp::SurfaceId s1 = make_surf(0xE1A1ULL, 1, 1), s2 = make_surf(0xE1A2ULL, 1, 1);
+        const gp::SurfaceId s3 = make_surf(0xE1A3ULL, 1, 1), s4 = make_surf(0xE1A4ULL, 1, 1);
+        gp::FrameScene sc{}; sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xE1A0ULL;
+        sc.layers = { paper, raster(s1, 2ULL), raster(s2, 3ULL), raster(s3, 4ULL), raster(s4, 5ULL) };
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+        MemoModel mm(64u);
+        gp::MemoHistory hist{}; gp::FramePlan plan{};
+        mm.begin(1ULL); gp::compile_frame(sc, tbl, win, mm, hist, mopt, plan); mm.rollback_pending();
+        mm.begin(2ULL); gp::compile_frame(sc, tbl, win, mm, hist, mopt, plan); mm.rollback_pending();
+        const std::vector<gp::ContentKey> depth_keys = mm.peeked;
+        std::snprintf(msg, sizeof(msg), "M1 setup: frame 2 peeks %zu stable prefix depths (need >= 3)", depth_keys.size());
+        chk(depth_keys.size() >= 3u, msg);
+        if (depth_keys.size() >= 3u) {
+            uint32_t seeded[3]{};
+            for (int d = 0; d < 3; ++d) seeded[d] = mm.seed(depth_keys[static_cast<size_t>(d)]);
+            mm.begin(3ULL); gp::compile_frame(sc, tbl, win, mm, hist, mopt, plan);
+            uint32_t pinned = 0u, touched = 0u;
+            for (uint32_t i : seeded) { pinned += (mm.slots[i].pin == 3ULL) ? 1u : 0u; touched += (mm.slots[i].last == 3ULL) ? 1u : 0u; }
+            bool load_deepest = false;
+            for (const auto& op : plan.ops) {
+                if (op.op() == gp::OpCode::LoadAcc && gp::PageRef{ op.quad[0] } == MemoModel::ref_of(seeded[2])) load_deepest = true;
+            }
+            std::snprintf(msg, sizeof(msg), "M1 three resident prefix depths: %u pinned and %u touched (want 1 / 1), peeks=%u",
+                          pinned, touched, mm.peek_calls);
+            chk(pinned == 1u && touched == 1u && mm.peek_calls >= 3u, msg);
+            chk(load_deepest && mm.slots[seeded[2]].pin == 3ULL, "M1 the one pinned memo is the deepest hit, used by LoadAcc");
+            chk(!plan.memo_exhausted && plan.tiles_prefix_memo_hit == 1u, "M1 plan uses the prefix hit without exhaustion");
+            mm.rollback_pending();
+        }
+    }
+
+    // Transformed fixture: 2048 x 1536 (8 x 6 = 48 tiles), a half-pixel translated layer -> 1 resample per tile.
+    const gp::SurfaceId s_big = make_surf(0xE2B1ULL, 8, 6);
+    const gp::ViewWindow win48{ gp::Lod{ 0u }, 2048, 1536, gp::TileXY{ 0, 0 }, gp::TileXY{ 8, 6 } };
+    auto tile_of = [](int32_t i) { return gp::TileXY{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) }; };
+
+    // ---------------- M2: root-skipped tiles' memos are evictable; live tiles' memos are pinned first ----------------
+    {
+        gp::FrameScene sc{}; sc.canvas_w = 2048; sc.canvas_h = 1536; sc.doc_id = 0xE2B0ULL;
+        sc.affines.push_back(LayerAffine2x3{ 1.0, 0.0, 0.5, 0.0, 1.0, 0.5 });
+        gp::LayerState l = raster(s_big, 2ULL); l.flags = gp::kNodeHasAffine; l.affine_idx = 0u;
+        sc.layers = { paper, l };
+        MemoModel mm(8u); // memo pool sized for 8 live tiles
+        gp::MemoHistory hist{}; gp::FramePlan plan{}; gp::CompileScratch scr{};
+        auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+        // Frame A: tiles 0..7 live, 40 root-skipped -> 8 resample memos reserved and committed.
+        mm.begin(1ULL);
+        for (int32_t i = 8; i < 48; ++i) mm.skip.insert(MemoModel::pack(tile_of(i)));
+        gp::compile_frame_parallel(sc, tbl, win48, mm, hist, mopt, plan, seq_for, &scr);
+        std::snprintf(msg, sizeof(msg), "M2 frame A: 8 live tiles reserve 8 resample memos (resamples=%zu exh=%d skipped=%u)",
+                      plan.resamples.size(), plan.memo_exhausted ? 1 : 0, plan.tiles_skipped_root_hit);
+        chk(!plan.memo_exhausted && plan.resamples.size() == 8u && plan.tiles_skipped_root_hit == 40u, msg);
+        mm.commit_pending();
+        gp::PageRef keep[4]{};
+        // Frame B: tiles 0..3 live (memo hits), tiles 8..11 live (new resamples), tiles 4..7 and 12..47 skipped.
+        mm.begin(2ULL);
+        mm.skip.clear();
+        for (int32_t i = 0; i < 48; ++i) if (!(i < 4 || (i >= 8 && i < 12))) mm.skip.insert(MemoModel::pack(tile_of(i)));
+        gp::compile_frame_parallel(sc, tbl, win48, mm, hist, mopt, plan, seq_for, &scr);
+        uint32_t live_memo_srcs = 0u;
+        for (size_t i = 0u; i < 4u; ++i) {
+            for (const auto& op : scr.per_tile[i].ops) {
+                const gp::PageRef q0{ op.quad[0] };
+                if (op.op() == gp::OpCode::Src && q0.kind() == gp::PageKind::Memo) { keep[live_memo_srcs < 4u ? live_memo_srcs : 3u] = q0; ++live_memo_srcs; }
+            }
+        }
+        std::snprintf(msg, sizeof(msg), "M2 frame B (48 tiles, 40 skipped, pool of 8): exh=%d resamples=%zu reserves=%u skipped=%u",
+                      plan.memo_exhausted ? 1 : 0, plan.resamples.size(), mm.reserve_calls, plan.tiles_skipped_root_hit);
+        chk(!plan.memo_exhausted && plan.resamples.size() == 4u && plan.tiles_skipped_root_hit == 40u, msg);
+        chk(live_memo_srcs == 4u, "M2 live tiles 0..3 read their committed resample memos (Src(memo))");
+        bool kept = true;
+        for (const gp::PageRef r : keep) {
+            const auto& s = mm.slots[MemoModel::idx_of(r)];
+            kept = kept && s.occ && s.committed && s.pin == 2ULL;
+        }
+        chk(kept, "M2 memos read by live tiles were pinned before any reserve and never evicted");
+        bool new_in_skipped_slots = true;
+        for (const auto& pr : plan.resamples) {
+            const uint32_t idx = MemoModel::idx_of(pr.dst_memo);
+            for (const gp::PageRef r : keep) new_in_skipped_slots = new_in_skipped_slots && (MemoModel::idx_of(r) != idx);
+        }
+        chk(new_in_skipped_slots, "M2 new resamples took the slots of root-skipped tiles 4..7 (looked up, not pinned)");
+        chk(plan.memo_need_slots == 8u, "M2 memo_need_slots = 4 pinned + 4 required");
+        mm.rollback_pending();
+    }
+
+    // M3 / M4 fixture: 2 x 2 tiles, three plain layers (stable 6+ op prefix -> optional SaveAcc) plus a
+    // half-pixel translated layer on top (required resample) in every tile.
+    const gp::SurfaceId s_m3a = make_surf(0xE3A1ULL, 2, 2), s_m3b = make_surf(0xE3A2ULL, 2, 2);
+    const gp::SurfaceId s_m3c = make_surf(0xE3A3ULL, 2, 2), s_m3x = make_surf(0xE3A4ULL, 2, 2);
+    gp::FrameScene sc34{}; sc34.canvas_w = 512; sc34.canvas_h = 512; sc34.doc_id = 0xE3A0ULL;
+    sc34.affines.push_back(LayerAffine2x3{ 1.0, 0.0, 0.5, 0.0, 1.0, 0.25 });
+    {
+        gp::LayerState lx = raster(s_m3x, 5ULL); lx.flags = gp::kNodeHasAffine; lx.affine_idx = 0u;
+        sc34.layers = { paper, raster(s_m3a, 2ULL), raster(s_m3b, 3ULL), raster(s_m3c, 4ULL), lx };
+    }
+    const gp::ViewWindow win4{ gp::Lod{ 0u }, 512, 512, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 2 } };
+    auto seq_for4 = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+    // ---------------- M3: required resamples fill the pool exactly; every tile also wants a save ----------------
+    {
+        MemoModel mm(4u);
+        gp::MemoHistory hist{}; gp::FramePlan plan{}; gp::CompileScratch scr{};
+        mm.begin(1ULL); gp::compile_frame_parallel(sc34, tbl, win4, mm, hist, mopt, plan, seq_for4, &scr); mm.rollback_pending();
+        mm.begin(2ULL); gp::compile_frame_parallel(sc34, tbl, win4, mm, hist, mopt, plan, seq_for4, &scr);
+        uint32_t req = 0u, optl = 0u;
+        count_resample_reqs(scr, 4u, req, optl);
+        std::snprintf(msg, sizeof(msg), "M3 setup: every tile asks a required resample and an optional save (req=%u opt=%u)", req, optl);
+        chk(req == 4u && optl == 4u, msg);
+        uint32_t saves = 0u;
+        for (const auto& op : plan.ops) if (op.op() == gp::OpCode::SaveAcc || op.op() == gp::OpCode::SaveSrc) ++saves;
+        std::snprintf(msg, sizeof(msg), "M3 required == pool: exh=%d resamples=%zu saves_dropped=%u saves_kept=%u reserves=%u",
+                      plan.memo_exhausted ? 1 : 0, plan.resamples.size(), plan.memo_saves_dropped, saves, mm.reserve_calls);
+        chk(!plan.memo_exhausted && plan.resamples.size() == 4u && plan.programs.size() == 4u, msg);
+        chk(plan.memo_saves_dropped == 4u && saves == 0u && mm.reserve_calls == 4u,
+            "M3 optional saves are dropped instead of stealing a later tile's required slot");
+        mm.rollback_pending();
+        // With one spare slot, exactly one save survives (room exceeds the required part only once).
+        MemoModel mm5(5u);
+        gp::MemoHistory hist5{};
+        mm5.begin(1ULL); gp::compile_frame_parallel(sc34, tbl, win4, mm5, hist5, mopt, plan, seq_for4, &scr); mm5.rollback_pending();
+        mm5.begin(2ULL); gp::compile_frame_parallel(sc34, tbl, win4, mm5, hist5, mopt, plan, seq_for4, &scr);
+        chk(!plan.memo_exhausted && plan.resamples.size() == 4u && plan.memo_saves_dropped == 3u,
+            "M3 one spare slot admits exactly one optional save");
+        mm5.rollback_pending();
+    }
+
+    // ---------------- M4: required resamples exceed the pool -> exhausted at once, no partial reserve ----------------
+    {
+        MemoModel mm(3u);
+        gp::MemoHistory hist{}; gp::FramePlan plan{}; gp::CompileScratch scr{};
+        mm.begin(1ULL); gp::compile_frame_parallel(sc34, tbl, win4, mm, hist, mopt, plan, seq_for4, &scr); mm.rollback_pending();
+        chk(plan.memo_exhausted && mm.reserve_calls == 0u, "M4 frame 1: 4 required > 3 slots -> exhausted with zero reserve calls");
+        mm.begin(2ULL); gp::compile_frame_parallel(sc34, tbl, win4, mm, hist, mopt, plan, seq_for4, &scr);
+        std::snprintf(msg, sizeof(msg), "M4 required > pool: exh=%d reserves=%u pending=%zu map=%zu resamples=%zu ops=%zu need=%u",
+                      plan.memo_exhausted ? 1 : 0, mm.reserve_calls, mm.pending.size(), mm.map.size(),
+                      plan.resamples.size(), plan.ops.size(), plan.memo_need_slots);
+        chk(plan.memo_exhausted && mm.reserve_calls == 0u && mm.pending.empty() && mm.map.empty() &&
+            plan.resamples.empty() && plan.ops.empty() && plan.memo_need_slots == 4u, msg);
+    }
+
+    // ---------------- M5: next_strip_hint (demand-driven, no oscillation) ----------------
+    {
+        using gp::StripHintIn; using gp::next_strip_hint;
+        chk(next_strip_hint(StripHintIn{ 1u, 6u, 0u, true, 900u, 576u }).hint == 2u &&
+            next_strip_hint(StripHintIn{ 2u, 6u, 0u, true, 900u, 576u }).hint == 4u &&
+            next_strip_hint(StripHintIn{ 4u, 6u, 0u, true, 900u, 576u }).hint == 6u &&
+            next_strip_hint(StripHintIn{ 6u, 6u, 0u, true, 900u, 576u }).hint == 6u,
+            "M5 exhaustion doubles 1 -> 2 -> 4 -> 6 (capped at window rows)");
+        const auto hold = next_strip_hint(StripHintIn{ 2u, 6u, 10u, false, 100u, 576u });
+        chk(hold.hint == 2u && hold.probe_cnt == 11u, "M5 between probes the hint holds and the probe counts");
+        // Constant demand above the half-strip line (need 600 on a 576-slot cap at 2 strips): 600 frames, no change.
+        uint32_t hint = 2u, probe = 0u, changes = 0u;
+        for (int f = 0; f < 600; ++f) {
+            const auto o = next_strip_hint(StripHintIn{ hint, 6u, probe, false, 600u, 576u });
+            changes += (o.hint != hint) ? 1u : 0u; hint = o.hint; probe = o.probe_cnt;
+        }
+        chk(hint == 2u && changes == 0u, "M5 demand near the cap holds 2 strips (no 2 -> 1 -> exhaust -> 2 cycle)");
+        // Demand that fits with 15% spare: 4 -> 2 after one probe interval, then 2 -> 1 after the next.
+        hint = 4u; probe = 0u;
+        uint32_t frames_to_2 = 0u, frames_to_1 = 0u;
+        for (uint32_t f = 1u; f <= 200u && hint > 1u; ++f) {
+            const auto o = next_strip_hint(StripHintIn{ hint, 6u, probe, false, 200u, 576u });
+            if (o.hint == 2u && hint == 4u) frames_to_2 = f;
+            if (o.hint == 1u && hint == 2u) frames_to_1 = f;
+            hint = o.hint; probe = o.probe_cnt;
+        }
+        chk(frames_to_2 == gp::kStripProbeFrames && frames_to_1 == 2u * gp::kStripProbeFrames && hint == 1u,
+            "M5 demand well below the cap halves 4 -> 2 -> 1, once per probe interval");
+        chk(next_strip_hint(StripHintIn{ 4u, 6u, gp::kStripProbeFrames - 1u, false, 1003u, 576u }).hint == 4u &&
+            next_strip_hint(StripHintIn{ 4u, 6u, gp::kStripProbeFrames - 1u, false, 1001u, 576u }).hint == 2u,
+            "M5 halving threshold: need * 115 <= cap * 100 * (cur / 2)");
+        chk(next_strip_hint(StripHintIn{ 1u, 6u, 59u, false, 5000u, 576u }).hint == 1u, "M5 one strip never halves");
+    }
+
+    // ---------------- S1: gpu_playback_memo_share_pct slices at 458.7 MB headroom ----------------
+    {
+        const uint64_t h = static_cast<uint64_t>(458.7 * 1048576.0);
+        struct Row { uint32_t pct, memo, mask, src; };
+        const Row rows[] = { { 15u, 4u, 7u, 22u }, { 33u, 9u, 7u, 17u }, { 60u, 17u, 7u, 9u } };
+        for (const Row& r : rows) {
+            auto pool = std::make_unique<gp::PagePool>();
+            pool->set_arena_headroom(h, r.pct);
+            std::snprintf(msg, sizeof(msg), "S1 share %u%% at 458.7 MB -> memo/mask/src slices %u/%u/%u (want %u/%u/%u)",
+                          r.pct, pool->memo_slice_cap(), pool->mask_slice_cap(), pool->src_slice_cap(), r.memo, r.mask, r.src);
+            chk(pool->memo_slice_cap() == r.memo && pool->mask_slice_cap() == r.mask && pool->src_slice_cap() == r.src, msg);
+        }
+        auto pool = std::make_unique<gp::PagePool>();
+        pool->set_arena_headroom(h);
+        chk(pool->memo_slice_cap() == 9u && pool->mask_slice_cap() == 7u && pool->src_slice_cap() == 17u &&
+            pool->memo_slot_cap() == 576u && pool->memo_share_pct() == 33u,
+            "S1 default share reproduces the logged 9 / 7 / 17 slices (576 memo slots)");
+        pool->set_arena_headroom(h, 5u);
+        const uint32_t lo = pool->memo_share_pct();
+        pool->set_arena_headroom(h, 99u);
+        chk(lo == 15u && pool->memo_share_pct() == 60u, "S1 share clamps to 15..60");
+        pool->set_arena_headroom(128ULL << 20);
+        chk(pool->memo_slice_cap() == 2u, "S1 below 256 MB the default keeps one quarter (32 MB floor -> 2 slices)");
+        TurboConfigExt ext{};
+        chk(ext.gpu_playback_memo_share_pct == 33, "S1 TurboConfigExt default gpu_playback_memo_share_pct = 33");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_memo_share_test.ini";
+        TurboConfig cfg{};
+        ext.gpu_playback_memo_share_pct = 47;
+        save_config_to_ini(cfg, tmp_ini.c_str(), &ext);
+        const int32_t rt = load_config_ext(tmp_ini.c_str()).gpu_playback_memo_share_pct;
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_playback_memo_share_pct", L"99", tmp_ini.c_str());
+        const int32_t hi = load_config_ext(tmp_ini.c_str()).gpu_playback_memo_share_pct;
+        WritePrivateProfileStringW(L"csp_turbo", L"gpu_playback_memo_share_pct", L"3", tmp_ini.c_str());
+        const int32_t lo2 = load_config_ext(tmp_ini.c_str()).gpu_playback_memo_share_pct;
+        DeleteFileW(tmp_ini.c_str());
+        chk(rt == 47 && hi == 60 && lo2 == 15, "S1 INI round-trip 47, clamps 99 -> 60 and 3 -> 15");
+    }
+
+    // ---------------- E1: real PagePool memo pin / recency / evictable rules (WARP) ----------------
+    {
+        ID3D11Device* dev = nullptr; ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
+            }
+        }
+        chk(dev != nullptr && dctx != nullptr, "E1 headless D3D11 WARP device");
+        if (dev && dctx) {
+            auto pool = std::make_unique<gp::PagePool>();
+            pool->bind_device(dev, dctx, nullptr, 64ULL << 20); // 2 memo slices = 128 slots
+            const uint32_t n = pool->memo_slot_cap();
+            auto key = [](uint32_t i) { return gp::ContentKey{ 0x4D454D4F00000000ULL | i, 0xE1ULL }; };
+            pool->begin_frame(nullptr, nullptr, 1ULL);
+            chk(n == 128u && pool->memo_evictable() == n, "E1 unallocated memo arena counts its full cap as evictable");
+            gp::FramePlan commit{};
+            std::vector<gp::PageRef> refs(n);
+            for (uint32_t i = 0u; i < n; ++i) {
+                refs[i] = pool->reserve_memo(key(i));
+                gp::PlannedResample pr{}; pr.dst_memo = refs[i];
+                commit.resamples.push_back(pr);
+            }
+            chk(pool->memo_evictable() == 0u, "E1 every slot reserved this frame is pinned (evictable 0)");
+            chk(pool->reserve_memo(key(9999u)).is_transparent(), "E1 a full frame refuses a reserve (never evicts a pinned slot)");
+            pool->commit_dispatched_memos(commit);
+            pool->begin_frame(nullptr, nullptr, 2ULL);
+            chk(pool->memo_evictable() == n, "E1 next frame: nothing pinned, every slot evictable");
+            chk(pool->peek_memo(key(0u)) == refs[0] && pool->find_memo(key(1u)) == refs[1] && pool->memo_evictable() == n,
+                "E1 peek and find return the memo but do not pin it");
+            pool->pin_memo(refs[2]);
+            chk(pool->memo_evictable() == n - 1u, "E1 pin_memo removes exactly that slot from the evictable count");
+            pool->pin_memo(gp::PageRef::make_memo(77u, 0u, 0u)); // out of range: ignored
+            chk(pool->memo_evictable() == n - 1u, "E1 pin_memo ignores an out-of-range ref");
+            // n - 2 new keys: untouched slots go first; touched (k1) and pinned (k2) survive.
+            for (uint32_t i = 0u; i < n - 2u; ++i) (void)pool->reserve_memo(key(1000u + i));
+            chk(pool->peek_memo(key(1u)) == refs[1] && pool->peek_memo(key(2u)) == refs[2] && pool->peek_memo(key(0u)).is_transparent(),
+                "E1 victim order: untouched slots before the touched one; pinned slot kept (peek does not protect k0)");
+            chk(pool->memo_evictable() == 1u, "E1 only the touched-but-unpinned slot is left evictable");
+            const gp::PageRef r_last = pool->reserve_memo(key(5000u));
+            chk(r_last == refs[1] && pool->peek_memo(key(1u)).is_transparent() && pool->memo_evictable() == 0u,
+                "E1 a touched slot is evicted only after every untouched slot (tier 3)");
+            chk(pool->reserve_memo(key(5001u)).is_transparent() && pool->peek_memo(key(2u)) == refs[2],
+                "E1 the pinned slot is never evicted, even when the pool is full");
+            pool->rollback_pending_memos();
+            chk(pool->memo_evictable() == n - 1u && pool->peek_memo(key(2u)) == refs[2],
+                "E1 rollback frees every pending slot; the pinned committed memo stays resident and pinned");
+            pool->begin_frame(nullptr, nullptr, 3ULL);
+            chk(pool->memo_evictable() == n, "E1 pins expire with the frame");
+            pool->release_all();
+        }
+        if (dctx) dctx->Release();
+        if (dev) dev->Release();
+    }
+    return fails;
+}
+// END run_e51v4_pose3d_e82_memo_tests
 
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
@@ -33776,6 +34336,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fsp == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--e82-memo") == 0) { // E51v4 pose keys + Engine 82 memo M1-M4 suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fm = report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
+            std::printf(fm == 0 ? "ALL E51v4 / E82 MEMO TESTS PASSED\n" : "E51v4 / E82 MEMO: %d failures\n", fm);
+            pool.shutdown();
+            return fm == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pr3b") == 0) { // Engine 82 PR 3B ProxyFx suite alone (fast iteration)
             std::printf("=== csp_turbo_tests --e82-pr3b ===\n");
             const int f3b = report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
@@ -33851,6 +34418,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
     fails += report_suite_fails("run_e82_pr4_homography_tests", run_e82_pr4_homography_tests());
     fails += report_suite_fails("run_e82_solid_palette_tests", run_e82_solid_palette_tests());
+    fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_double_tap_header_collapse_tests", run_double_tap_header_collapse_tests());

@@ -974,14 +974,34 @@ public:
         if (mb < 64) mb = 64;
         if (mb > 4096) mb = 4096;
         const size_t total = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+        base_budget_bytes_.store((total / kNumShards) * kNumShards, std::memory_order_relaxed);
         shard_budget_bytes_.store(total / kNumShards, std::memory_order_relaxed);
+    }
+
+    // Floor of the pressure-shrunk effective budget (512 KB per shard: one raw 256x256 tile still fits).
+    static constexpr size_t kMinEffectiveBudgetBytes = 32ULL * 1024ULL * 1024ULL;
+
+    // Memory pressure: shrink (or restore) the ACTIVE budget that put() and with_cached() use for the
+    // per-shard eviction limit and the 85% protected-segment cap, so the SLRU segments stay in lockstep
+    // with the caller's trim_to_bytes() target. Clamped to [kMinEffectiveBudgetBytes, budget_bytes()].
+    void set_effective_budget_bytes(size_t bytes) noexcept {
+        const size_t base = base_budget_bytes_.load(std::memory_order_relaxed);
+        size_t eff = (bytes < kMinEffectiveBudgetBytes) ? kMinEffectiveBudgetBytes : bytes;
+        if (eff > base) eff = base;
+        shard_budget_bytes_.store(eff / kNumShards, std::memory_order_relaxed);
     }
 
     size_t total_bytes() const noexcept {
         return total_bytes_.load(std::memory_order_relaxed);
     }
 
+    // Configured (base) budget from set_budget_mb(); unaffected by set_effective_budget_bytes().
     size_t budget_bytes() const noexcept {
+        return base_budget_bytes_.load(std::memory_order_relaxed);
+    }
+
+    // Active budget (base, or the pressure-shrunk value from set_effective_budget_bytes()).
+    size_t effective_budget_bytes() const noexcept {
         return shard_budget_bytes_.load(std::memory_order_relaxed) * kNumShards;
     }
 
@@ -1203,6 +1223,7 @@ private:
 
     Shard                 shards_[kNumShards];
     std::atomic<size_t>   shard_budget_bytes_{ (1024ULL * 1024ULL * 1024ULL) / kNumShards };
+    std::atomic<size_t>   base_budget_bytes_{ 1024ULL * 1024ULL * 1024ULL };
     std::atomic<size_t>   total_bytes_{ 0 };
     std::atomic<size_t>   total_entries_{ 0 };
 };

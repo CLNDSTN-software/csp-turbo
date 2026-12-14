@@ -3741,7 +3741,8 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
         g_d3d11_presenter,
         g_cfg_ext.gpu_playback_feature_mask,
         g_cfg_ext.gpu_playback_lut_vram_mb,
-        g_cfg_ext.gpu_playback_mat_budget_ms
+        g_cfg_ext.gpu_playback_mat_budget_ms,
+        g_cfg_ext.gpu_playback_memo_share_pct
     );
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
@@ -3831,7 +3832,8 @@ static void request_gp_configure_on_ui_thread() noexcept {
             g_d3d11_presenter,
             g_cfg_ext.gpu_playback_feature_mask,
             g_cfg_ext.gpu_playback_lut_vram_mb,
-            g_cfg_ext.gpu_playback_mat_budget_ms
+            g_cfg_ext.gpu_playback_mat_budget_ms,
+            g_cfg_ext.gpu_playback_memo_share_pct
         );
     } else {
         g_pending_ui_gp_reconfig.store(true, std::memory_order_release);
@@ -8263,7 +8265,8 @@ static void commit_prefs_from_ui(
             g_d3d11_presenter,
             g_cfg_ext.gpu_playback_feature_mask,
             g_cfg_ext.gpu_playback_lut_vram_mb,
-            g_cfg_ext.gpu_playback_mat_budget_ms
+            g_cfg_ext.gpu_playback_mat_budget_ms,
+            g_cfg_ext.gpu_playback_memo_share_pct
         );
         refresh_title_tag();
     }
@@ -10707,11 +10710,14 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
         }
     }
     if (r3d_ctx.active) {
-        g_render3d_cache.post_pass(
+        const uint32_t r3d_inserted = g_render3d_cache.post_pass(
             r3d_ctx, g_cfg.composite_cache_lz4,
             &g_fast_canvas_pool, g_cfg.parallel_for_threads,
             g_stats, g_cfg.enable_stats
         );
+        // E51v4 must track live memory pressure even while Engine 82 bypasses the CPU composite hooks that
+        // normally call this (rate-limited inside MemoryPressureMonitor::maybe_refresh).
+        if (r3d_inserted > 0u) enforce_mem_pressure(false);
     }
     --t_in_composite_or_3d;
     return ret;
@@ -13081,7 +13087,8 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     g_d3d11_presenter,
                     g_cfg_ext.gpu_playback_feature_mask,
                     g_cfg_ext.gpu_playback_lut_vram_mb,
-                    g_cfg_ext.gpu_playback_mat_budget_ms
+                    g_cfg_ext.gpu_playback_mat_budget_ms,
+                    g_cfg_ext.gpu_playback_memo_share_pct
                 );
             }
             const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
@@ -14164,7 +14171,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
                 gs.gp_proof_max_err.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu strips=%u\n",
+            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
@@ -14179,6 +14186,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.settle_partial_skips.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_pool_exhausted_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_memo_exhausted_frames.load(std::memory_order_relaxed)),
+                gs.gp_memo_need_last.load(std::memory_order_relaxed),
                 gs.gp_hint_y_strips.load(std::memory_order_relaxed));
         }
         {
@@ -16264,7 +16272,8 @@ static void initialize_once() {
         g_d3d11_presenter,
         g_cfg_ext.gpu_playback_feature_mask,
         g_cfg_ext.gpu_playback_lut_vram_mb,
-        g_cfg_ext.gpu_playback_mat_budget_ms
+        g_cfg_ext.gpu_playback_mat_budget_ms,
+        g_cfg_ext.gpu_playback_memo_share_pct
     );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
@@ -18477,7 +18486,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
         g_d3d11_presenter,
         g_cfg_ext.gpu_playback_feature_mask,
         g_cfg_ext.gpu_playback_lut_vram_mb,
-        g_cfg_ext.gpu_playback_mat_budget_ms
+        g_cfg_ext.gpu_playback_mat_budget_ms,
+        g_cfg_ext.gpu_playback_memo_share_pct
     );
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);

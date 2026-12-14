@@ -214,27 +214,45 @@ public:
     struct MemoSlot {
         PageRef           ref = PageRef::transparent();
         ContentKey        key{};
-        RelaxedFrameStamp last_frame{};
+        RelaxedFrameStamp last_frame{}; // recency (find_memo / pin / reserve)
+        RelaxedFrameStamp pin_frame{};  // I-MEMO-PIN: read or reserved by the plan being merged (never evicted)
         bool              occupied   = false;
         bool              committed  = false;
     };
 
     // Arena step of the fixed reservation order (I-VRAM-ORDER): the pool only ever sizes itself from the
     // headroom left after the FrameWindow and LUT reservations.
-    void bind_device(ID3D11Device* dev, ID3D11DeviceContext* ctx, VramLedger* ledger, uint64_t arena_headroom) noexcept {
+    void bind_device(ID3D11Device* dev, ID3D11DeviceContext* ctx, VramLedger* ledger, uint64_t arena_headroom,
+                     uint32_t memo_share_pct = kDefaultMemoSharePct) noexcept {
         dev_ = dev;
         ctx_ = ctx;
         led_ = ledger ? ledger : &null_ledger_;
-        set_arena_headroom(arena_headroom);
+        set_arena_headroom(arena_headroom, memo_share_pct);
+    }
+
+    static constexpr uint32_t kDefaultMemoSharePct = 33u;
+    static constexpr uint32_t kMinMemoSharePct     = 15u;
+    static constexpr uint32_t kMaxMemoSharePct     = 60u;
+    static constexpr uint32_t clamp_memo_share_pct(uint32_t pct) noexcept {
+        return (pct < kMinMemoSharePct) ? kMinMemoSharePct : ((pct > kMaxMemoSharePct) ? kMaxMemoSharePct : pct);
     }
 
     // Recompute arena growth caps from a new headroom. Never shrinks an arena that is already allocated
-    // (no mid-session shrinking); a lower cap only stops future growth.
-    void set_arena_headroom(uint64_t arena_headroom) noexcept {
+    // (no mid-session shrinking); a lower cap only stops future growth. The memo arena is one texture array
+    // allocated at its full cap on first use, so a new memo_share_pct takes effect at the next engine init.
+    void set_arena_headroom(uint64_t arena_headroom, uint32_t memo_share_pct = kDefaultMemoSharePct) noexcept {
         arena_headroom_ = arena_headroom;
-        // Allocate ~33% of headroom to memo when headroom >= 256 MB (handles heavy keyframed resample
-        // bursts + prefix saves without strip bisection), else 25% (32..512 MB), and ~6% to masks.
-        const uint64_t memo_share = (arena_headroom >= (256ULL << 20)) ? (arena_headroom / 3ULL) : (arena_headroom / 4ULL);
+        memo_share_pct_ = clamp_memo_share_pct(memo_share_pct);
+        // gpu_playback_memo_share_pct (default 33 = exactly one third) of headroom to memo when headroom >= 256 MB
+        // (heavy keyframed resample bursts + prefix saves without strip bisection), three quarters of that share
+        // below 256 MB (33 -> exactly one quarter), clamped to 32..512 MB; ~6% to masks.
+        const uint64_t big_share = (memo_share_pct_ == kDefaultMemoSharePct)
+            ? (arena_headroom / 3ULL)
+            : (arena_headroom * memo_share_pct_) / 100ULL;
+        const uint64_t small_share = (memo_share_pct_ == kDefaultMemoSharePct)
+            ? (arena_headroom / 4ULL)
+            : (arena_headroom * memo_share_pct_ * 3ULL) / 400ULL;
+        const uint64_t memo_share = (arena_headroom >= (256ULL << 20)) ? big_share : small_share;
         const uint64_t memo_cap   = std::clamp<uint64_t>(memo_share, 32ULL << 20, 512ULL << 20);
         const uint64_t mask_cap = std::clamp<uint64_t>(arena_headroom / 16ULL, 8ULL << 20, 64ULL << 20);
         // Remaining headroom goes to the source color arenas (4 arenas: 4, 16, 32, rest slices)
@@ -256,6 +274,8 @@ public:
     uint64_t arena_headroom() const noexcept { return arena_headroom_; }
     uint32_t src_slice_cap()  const noexcept { return src_max_slices_total_; }
     uint32_t memo_slice_cap() const noexcept { return memo_max_slices_; }
+    uint32_t memo_slot_cap()  const noexcept { return memo_max_slices_ * kTilesPerSlice; }
+    uint32_t memo_share_pct() const noexcept { return memo_share_pct_; }
     uint32_t mask_slice_cap() const noexcept { return mask_max_slices_; }
 
     void begin_frame(const SurfaceTable* surfaces, const TileDataSource* src, uint64_t frame_no) noexcept {
@@ -524,14 +544,42 @@ public:
     }
 
     // Lock-free read-only lookup during parallel compile_one (reserve_memo only runs in sequential merge pass #3!)
+    // Touches recency (last_frame) only: a found memo is pinned by the merge pass only if a live op reads it.
     PageRef find_memo(ContentKey key) const noexcept override {
-        if (key.empty() || memo_map_.empty()) return PageRef::transparent();
-        auto it = memo_map_.find(key);
-        if (it == memo_map_.end()) return PageRef::transparent();
-        MemoSlot& ms = memo_slots_[it->second];
-        if (!ms.occupied || !ms.committed || ms.key != key) return PageRef::transparent();
+        MemoSlot* ms = lookup_committed_memo(key);
+        if (!ms) return PageRef::transparent();
+        ms->last_frame.touch(cur_frame_);
+        return ms->ref;
+    }
+
+    // M1: read-only lookup; touches neither last_frame nor pin_frame.
+    PageRef peek_memo(ContentKey key) const noexcept override {
+        MemoSlot* ms = lookup_committed_memo(key);
+        return ms ? ms->ref : PageRef::transparent();
+    }
+
+    // M2 (I-MEMO-PIN), sequential merge only: stamp a memo an op of the plan reads so no reserve evicts it.
+    void pin_memo(PageRef ref) noexcept override {
+        const uint32_t idx = memo_slot_index(ref);
+        if (idx >= memo_slots_.size()) return;
+        MemoSlot& ms = memo_slots_[idx];
+        if (!ms.occupied || ms.ref != ref) return;
+        ms.pin_frame.touch(cur_frame_);
         ms.last_frame.touch(cur_frame_);
-        return ms.ref;
+    }
+
+    // M3: slots a reserve_memo may still take this frame: never-used slots (the arena is allocated at its full
+    // cap on first use) plus every slot not pinned in the current frame.
+    uint32_t memo_evictable() const noexcept override {
+        if (!memo_tex_ || !memo_uav_ || memo_slots_.empty()) return memo_slot_cap();
+        const uint32_t n = static_cast<uint32_t>(memo_slots_.size());
+        uint32_t free_cnt = (memo_free_next_ < n) ? (n - memo_free_next_) : 0u;
+        const uint32_t used = (memo_free_next_ < n) ? memo_free_next_ : n;
+        for (uint32_t i = 0u; i < used; ++i) {
+            const MemoSlot& ms = memo_slots_[i];
+            if (!ms.occupied || ms.pin_frame.load() != cur_frame_) ++free_cnt;
+        }
+        return free_cnt;
     }
 
     // Called sequentially in merge pass #3 after all parallel compile_one workers finish!
@@ -543,21 +591,29 @@ public:
         auto it = memo_map_.find(key);
         if (it != memo_map_.end()) {
             MemoSlot& ms = memo_slots_[it->second];
+            ms.pin_frame.touch(cur_frame_);
             ms.last_frame.touch(cur_frame_);
             return ms.ref;
         }
-        // Find free or LRU slot (never evict a page used in THIS frame!)
+        // Victim order: (1) never-used slot; (2) clock over slots untouched this frame; (3) clock over slots only
+        // looked up this frame (root-skipped tiles) but not pinned. Never a slot pinned this frame (I-MEMO-PIN).
         uint32_t chosen = UINT32_MAX;
         if (memo_free_next_ < memo_slots_.size()) {
             chosen = memo_free_next_++;
         } else {
             const uint32_t n = static_cast<uint32_t>(memo_slots_.size());
-            for (uint32_t tries = 0u; tries < n; ++tries) {
-                const uint32_t idx = (memo_clock_ + tries) % n;
-                if (!memo_slots_[idx].occupied || memo_slots_[idx].last_frame.load() < cur_frame_) {
-                    chosen = idx;
-                    memo_clock_ = (idx + 1u) % n;
-                    break;
+            for (int pass = 0; pass < 2 && chosen == UINT32_MAX; ++pass) {
+                for (uint32_t tries = 0u; tries < n; ++tries) {
+                    const uint32_t idx = (memo_clock_ + tries) % n;
+                    const MemoSlot& cand = memo_slots_[idx];
+                    const bool unpinned = cand.pin_frame.load() < cur_frame_;
+                    const bool ok = !cand.occupied ||
+                                    (pass == 0 ? (unpinned && cand.last_frame.load() < cur_frame_) : unpinned);
+                    if (ok) {
+                        chosen = idx;
+                        memo_clock_ = (idx + 1u) % n;
+                        break;
+                    }
                 }
             }
         }
@@ -573,6 +629,7 @@ public:
         ms.committed  = false;
         ms.key        = key;
         ms.last_frame = cur_frame_;
+        ms.pin_frame  = cur_frame_;
         memo_map_[key] = chosen;
         pending_memo_slots_.push_back(chosen);
         return ms.ref;
@@ -587,6 +644,7 @@ public:
                     ms.occupied   = false;
                     ms.committed  = false;
                     ms.last_frame = 0ULL;
+                    ms.pin_frame  = 0ULL;
                     if (stats_.memo_pages_resident > 0u) --stats_.memo_pages_resident;
                 }
             }
@@ -627,6 +685,7 @@ public:
                 ms.occupied   = false;
                 ms.committed  = false;
                 ms.last_frame = 0ULL;
+                ms.pin_frame  = 0ULL;
                 if (stats_.memo_pages_resident > 0u) --stats_.memo_pages_resident;
             }
         }
@@ -1037,6 +1096,21 @@ private:
         return true;
     }
 
+    MemoSlot* lookup_committed_memo(ContentKey key) const noexcept { // memo_slots_ is mutable (atomic stamps)
+        if (key.empty() || memo_map_.empty()) return nullptr;
+        auto it = memo_map_.find(key);
+        if (it == memo_map_.end()) return nullptr;
+        MemoSlot& ms = memo_slots_[it->second];
+        if (!ms.occupied || !ms.committed || ms.key != key) return nullptr;
+        return &ms;
+    }
+
+    // Slot index of a Memo PageRef (ensure_memo_arena lays slots out slice-major, then row, then column).
+    static uint32_t memo_slot_index(PageRef ref) noexcept {
+        if (ref.kind() != PageKind::Memo) return UINT32_MAX;
+        return ref.slice() * kTilesPerSlice + ref.slot_y() * 8u + ref.slot_x();
+    }
+
     bool ensure_memo_arena() noexcept {
         if (memo_tex_ && memo_uav_) return true;
         if (!dev_) return false;
@@ -1078,6 +1152,7 @@ private:
     VramLedger           null_ledger_{};
     VramLedger*          led_ = &null_ledger_;
     uint64_t             arena_headroom_       = 0ULL;
+    uint32_t             memo_share_pct_       = kDefaultMemoSharePct;
     uint32_t             src_max_slices_total_ = 48u;
     uint32_t             memo_max_slices_      = 12u;
     uint32_t             mask_max_slices_      = 4u;
@@ -1158,6 +1233,7 @@ struct EngineVramConfig {
     FrameWindowCaps caps{};
     uint32_t        lut_mb   = kDefaultLutMb;
     uint64_t        external = 0ULL;
+    uint32_t        memo_share_pct = PagePool::kDefaultMemoSharePct; // gpu_playback_memo_share_pct (15..60)
 };
 
 class GpuPlaybackEngine {
@@ -1217,7 +1293,7 @@ public:
             release_all();
             return false;
         }
-        pool_.bind_device(dev_, ctx_, &ledger_, plan.arena_headroom);
+        pool_.bind_device(dev_, ctx_, &ledger_, plan.arena_headroom, vcfg_.memo_share_pct);
         ready_ = true;
         return true;
     }
@@ -1269,7 +1345,7 @@ public:
         }
         vcfg_.external = external_bytes;
         ledger_.set_plan(plan);
-        pool_.set_arena_headroom(plan.arena_headroom);
+        pool_.set_arena_headroom(plan.arena_headroom, vcfg_.memo_share_pct);
         return true;
     }
 
@@ -1294,6 +1370,8 @@ public:
     const std::vector<uint32_t>& debug_resample_page_table() const noexcept { return pt_cpu_; }
     const std::vector<uint32_t>& debug_resample_palette()    const noexcept { return rpal_cpu_; }
     uint32_t              hint_y_strips()         const noexcept { return hint_y_strips_; }
+    // M4: memo slots (pinned + required) the last finished frame needed, summed over its strips / sub-windows.
+    uint32_t              memo_need_last()        const noexcept { return memo_need_last_; }
     ID3D11Texture2D*      debug_frame_tex()  const noexcept { return frame_tex_.get(); }
 
     bool     is_ready()   const noexcept { return ready_; }
@@ -1394,10 +1472,10 @@ public:
             hint_win_rows_  = win_rows;
             hint_y_strips_  = 1u;
             hint_probe_cnt_ = 0u;
-        } else if (hint_y_strips_ > 1u && ++hint_probe_cnt_ >= 60u) {
-            hint_probe_cnt_ = 0u;
-            hint_y_strips_  = std::max<uint32_t>(1u, hint_y_strips_ / 2u);
+        } else {
+            step_strip_hint(win_rows, /*exhausted=*/false);
         }
+        memo_need_acc_ = 0u;
 
         const uint32_t n_strips = std::clamp<uint32_t>(hint_y_strips_, 1u, static_cast<uint32_t>(win_rows));
         out.full_win         = win;
@@ -1574,6 +1652,7 @@ public:
                 }
             }
             pool_.commit_dispatched_memos(plan_);
+            memo_need_acc_ += plan_.memo_need_slots;
             disp_acc_qpc += (now_qpc() - td0);
             tot_disp     += static_cast<uint32_t>(plan_.programs.size());
             tot_skip     += plan_.tiles_skipped_root_hit;
@@ -1774,9 +1853,8 @@ public:
                 if (frame_no_ > fb) split_further = true;
             }
         }
-        if (split_further && hint_y_strips_ < static_cast<uint32_t>(win_rows)) {
-            hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), std::max<uint32_t>(2u, hint_y_strips_ * 2u));
-        }
+        if (split_further) step_strip_hint(win_rows, /*exhausted=*/true);
+        memo_need_last_ = memo_need_acc_;
 
         if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
@@ -1854,10 +1932,10 @@ public:
             hint_win_rows_ = win_rows;
             hint_y_strips_ = 1u;
             hint_probe_cnt_ = 0u;
-        } else if (hint_y_strips_ > 1u && ++hint_probe_cnt_ >= 60u) {
-            hint_probe_cnt_ = 0u;
-            hint_y_strips_  = std::max<uint32_t>(1u, hint_y_strips_ / 2u);
+        } else {
+            step_strip_hint(win_rows, /*exhausted=*/false);
         }
+        memo_need_acc_ = 0u;
 
         uint32_t uploaded_cnt = 0u;
         uint32_t deferred_cnt = 0u;
@@ -1889,6 +1967,7 @@ public:
                 }
             }
             pool_.commit_dispatched_memos(plan_);
+            memo_need_acc_ += plan_.memo_need_slots;
             disp_acc_qpc += (now_qpc() - td0);
             tot_disp     += static_cast<uint32_t>(plan_.programs.size());
             tot_skip     += plan_.tiles_skipped_root_hit;
@@ -1993,9 +2072,7 @@ public:
         if (n_strips == 1u) {
             const uint64_t f_before = frame_no_;
             if (!run_sub_window(run_sub_window, win, true, remaining_upload_ms())) return res;
-            if (frame_no_ > f_before && hint_y_strips_ < static_cast<uint32_t>(win_rows)) {
-                hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), std::max<uint32_t>(2u, hint_y_strips_ * 2u));
-            }
+            if (frame_no_ > f_before) step_strip_hint(win_rows, /*exhausted=*/true);
         } else {
             bool split_further = false;
             for (uint32_t s = 0u; s < n_strips; ++s) {
@@ -2013,10 +2090,9 @@ public:
                 if (!run_sub_window(run_sub_window, sw, true, remaining_upload_ms())) return res;
                 if (frame_no_ > f_before) split_further = true;
             }
-            if (split_further && hint_y_strips_ < static_cast<uint32_t>(win_rows)) {
-                hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), hint_y_strips_ * 2u);
-            }
+            if (split_further) step_strip_hint(win_rows, /*exhausted=*/true);
         }
+        memo_need_last_ = memo_need_acc_;
         if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
             generate_frame_mips(win);
@@ -2137,6 +2213,8 @@ public:
         hint_win_rows_  = 0;
         hint_y_strips_  = 1u;
         hint_probe_cnt_ = 0u;
+        memo_need_acc_  = 0u;
+        memo_need_last_ = 0u;
         hdrs_cpu_.clear();           hdrs_cpu_.shrink_to_fit();
         rjobs_cpu_.clear();          rjobs_cpu_.shrink_to_fit();
         pt_bases_cpu_.clear();       pt_bases_cpu_.shrink_to_fit();
@@ -2173,6 +2251,20 @@ public:
     }
 
 private:
+    // M4: one strip-hint step from the last finished frame's measured memo demand (next_strip_hint).
+    void step_strip_hint(int32_t win_rows, bool exhausted) noexcept {
+        StripHintIn in{};
+        in.cur        = hint_y_strips_;
+        in.win_rows   = static_cast<uint32_t>(std::max<int32_t>(1, win_rows));
+        in.probe_cnt  = hint_probe_cnt_;
+        in.exhausted  = exhausted;
+        in.need_slots = memo_need_last_;
+        in.cap_slots  = pool_.memo_slot_cap();
+        const StripHintOut out = next_strip_hint(in);
+        hint_y_strips_  = out.hint;
+        hint_probe_cnt_ = out.probe_cnt;
+    }
+
     bool create_lut_texture() noexcept {
         D3D11_TEXTURE2D_DESC td{};
         td.Width            = 256u;
@@ -2828,6 +2920,8 @@ private:
     int32_t                     hint_win_rows_  = 0;
     uint32_t                    hint_y_strips_  = 1u;
     uint32_t                    hint_probe_cnt_ = 0u;
+    uint32_t                    memo_need_acc_  = 0u; // M4: this frame's memo demand, summed over sub-windows
+    uint32_t                    memo_need_last_ = 0u; // M4: last finished frame's demand (strip hint input)
 
     std::vector<TileHdr>        hdrs_cpu_;
     std::vector<ResampleJobGpu> rjobs_cpu_;

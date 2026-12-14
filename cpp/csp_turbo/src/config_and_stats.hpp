@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -334,7 +335,13 @@ struct TurboConfigExt {
     // v1.0.3 Experimental (General / Docks): double-tap a docked panel's header bar to collapse or expand it.
     // Appended strictly at the tail (not in the Gen-0 signature).
     uint8_t  exp_double_tap_header_collapse = 1;
+    // v1.0.4 (Performance / Engine 82): memo arena share of the PagePool headroom, percent (15..60, default 33 =
+    // one third). Takes effect at the next engine init. Appended strictly at the tail (not in the Gen-0 signature).
+    int32_t  gpu_playback_memo_share_pct    = 33;
 };
+static_assert(offsetof(TurboConfigExt, gpu_playback_memo_share_pct) == 840u,
+              "gpu_playback_memo_share_pct must be appended at the TurboConfigExt tail");
+static_assert(sizeof(TurboConfigExt) == 844u, "TurboConfigExt size unexpected");
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
 
@@ -1083,6 +1090,8 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_mat_budget_ms", 2, ini_path), 0, 16));
     ext.gpu_playback_lut_vram_mb       = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_lut_vram_mb", 32, ini_path), 8, 256));
+    ext.gpu_playback_memo_share_pct    = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_memo_share_pct", 33, ini_path), 15, 60));
     ext.exp_dim_empty_layer_eye        = GetPrivateProfileIntW(L"csp_turbo", L"exp_dim_empty_layer_eye", 1, ini_path) != 0;
     ext.shift_line_angle_snap          = GetPrivateProfileIntW(L"csp_turbo", L"shift_line_angle_snap", 1, ini_path) != 0;
     ext.shift_line_snap_mod            = static_cast<uint32_t>(std::clamp<int>(
@@ -1311,6 +1320,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         }
         add_u32 ("gpu_playback_mat_budget_ms",          std::min<uint32_t>(ext->gpu_playback_mat_budget_ms, 16u));
         add_u32 ("gpu_playback_lut_vram_mb",            std::clamp<uint32_t>(ext->gpu_playback_lut_vram_mb, 8u, 256u));
+        add_u32 ("gpu_playback_memo_share_pct",         static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_memo_share_pct, 15, 60)));
         add_bool("exp_dim_empty_layer_eye",             ext->exp_dim_empty_layer_eye);
         add_bool("shift_line_angle_snap",               ext->shift_line_angle_snap);
         add_u32 ("shift_line_snap_mod",                 std::min<uint32_t>(ext->shift_line_snap_mod, 1u));
