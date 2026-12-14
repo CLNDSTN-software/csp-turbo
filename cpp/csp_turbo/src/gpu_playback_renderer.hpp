@@ -778,6 +778,26 @@ struct GpuPlaybackTelemetry {
     uint32_t session_dispatch_us[kMaxSessionFrames]{};
     // M4: memo slots (pinned + required) the last finished frame needed (appended at the end; internal).
     std::atomic<uint32_t> gp_memo_need_last{0};
+    // E82 pose-keyed 3D cache (appended at the end; internal). Logged as the `e82_pose3d:` stats line.
+    std::atomic<uint32_t> gp_pose_layers_last{0};      // pose-keyed 3D layers in the last scene
+    std::atomic<uint32_t> gp_pose_mode_frame_last{0};  // ... keyed per timeline frame
+    std::atomic<uint32_t> gp_pose_mode_xf_last{0};     // ... keyed by the ancestor 0x0834 transform hash
+    std::atomic<uint64_t> gp_pose_hit_frames{0};       // frames whose pose layers were all VRAM-resident (0 CSP calls)
+    std::atomic<uint64_t> gp_pose_miss_frames{0};      // frames that had to EnsureRendered >= 1 pose tile
+    std::atomic<uint64_t> gp_pose_tiles_hit{0};
+    std::atomic<uint64_t> gp_pose_tiles_commit{0};     // pose tiles uploaded after EnsureRendered
+    std::atomic<uint64_t> gp_pose_tiles_uniform{0};    // ... of which uniform / empty (zero VRAM)
+    std::atomic<uint32_t> gp_pose_poses_live{0};
+    std::atomic<uint32_t> gp_pose_slots_live{0};
+    std::atomic<uint32_t> gp_pose_slots_cap{0};
+    std::atomic<uint64_t> gp_pose_evictions{0};
+    std::atomic<uint32_t> gp_pose_frozen{0};           // 1 = thrash guard froze pose admission
+    std::atomic<uint64_t> gp_pose_commit_fail{0};
+    std::atomic<uint64_t> gp_pose_key_drift{0};        // pose key changed across EnsureRendered (nothing committed)
+    std::atomic<uint64_t> gp_pose_audit_ok{0};
+    std::atomic<uint64_t> gp_pose_audit_bad{0};
+    std::atomic<uint64_t> gp_pose_bypass{0};           // builds where the live-edit bypass forced the always-ensure path
+    std::atomic<uint64_t> gp_pose_salt{1};
 };
 
 // ============================================================================
@@ -997,6 +1017,79 @@ public:
         epoch_tbl_         = epoch_tbl;
     }
 
+    // ---- E82 pose cache (Section 4.6 / 4.14) ----
+    // Residency probe of a pose tile in PagePool (UI thread, quiet pool). Unbound (headless) = always Stale.
+    using PoseResidentFn = bool (*)(void* ctx, const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile);
+    void bind_pose_probe(PoseResidentFn fn, void* ctx) noexcept { pose_probe_ = fn; pose_probe_ctx_ = ctx; }
+    // Audit (Section 4.8): forces every tile of that surface Stale for this paint (0 = none).
+    void set_pose_audit(uint64_t stable_key_or_zero) noexcept { pose_audit_key_ = stable_key_or_zero; }
+    uint64_t pose_audit_key() const noexcept { return pose_audit_key_; }
+
+    // 128-bit content hash of one packed pose tile (uniform tiles hash their colour, never their memory).
+    static gp::ContentKey pose_content_hash(const uint32_t* px, const gp::TileReadMeta& meta) noexcept {
+        gp::ContentKey k{};
+        if (meta.all_empty || meta.uniform || !px) {
+            const uint64_t c = meta.all_empty ? 0ULL : static_cast<uint64_t>(meta.uniform_bgra);
+            k.lo = smix64(0x504F5345554E4946ULL ^ c ^ (meta.all_empty ? 0x100000000ULL : 0ULL));
+            k.hi = smix64(k.lo ^ 0x9E3779B97F4A7C15ULL);
+        } else {
+            uint64_t a0 = 0x243F6A8885A308D3ULL, a1 = 0x13198A2E03707344ULL;
+            uint64_t a2 = 0xA4093822299F31D0ULL, a3 = 0x082EFA98EC4E6C89ULL;
+            const uint64_t* w = reinterpret_cast<const uint64_t*>(px);
+            for (size_t i = 0u; i < 32768u; i += 4u) {
+                a0 = ((a0 ^ w[i + 0u]) * 0x9E3779B97F4A7C15ULL); a0 = (a0 << 31) | (a0 >> 33);
+                a1 = ((a1 ^ w[i + 1u]) * 0xBF58476D1CE4E5B9ULL); a1 = (a1 << 29) | (a1 >> 35);
+                a2 = ((a2 ^ w[i + 2u]) * 0x94D049BB133111EBULL); a2 = (a2 << 27) | (a2 >> 37);
+                a3 = ((a3 ^ w[i + 3u]) * 0xD6E8FEB86659FD93ULL); a3 = (a3 << 33) | (a3 >> 31);
+            }
+            k.lo = smix64(a0 ^ smix64(a1 ^ 0x504F5345ULL));
+            k.hi = smix64(a2 ^ smix64(a3 ^ 0x50495853ULL));
+        }
+        if (k.empty()) k.lo = 1ULL;
+        return k;
+    }
+
+    // I-POSE-NATIVE: one pose tile straight after EnsureRendered, read from the LOD that was ensured and only from
+    // a clean native tile (never a Level-0 downsample: Level 0 may hold another frame). A clean unallocated tile
+    // (tb == 0) is the default fill / empty without reading pixels (zero VRAM). Returns false when the tile is not
+    // clean yet (retried next frame) or cannot be read.
+    bool read_pose_tile_after_ensure(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst_bgra,
+                                     gp::TileReadMeta& out_meta, gp::ContentKey& out_content) noexcept {
+        out_meta    = gp::TileReadMeta{};
+        out_content = gp::ContentKey{};
+        if (!sd.is_pose_keyed() || !dst_bgra || tile.x < 0 || tile.y < 0) return false;
+        const uint8_t lk = lod.k;
+        if (lk >= sd.num_levels || !sd.levels[lk].valid || sd.levels[lk].offscreen == nullptr) return false;
+        int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
+        const uint8_t* te_beg = nullptr;
+        size_t n_tiles = 0u;
+        if (!read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) return false;
+        out_meta.id = gp::pose_tile_identity(sd, lod, tile);
+        bool fill_only = (tile.x >= tx_n || tile.y >= ty_n); // outside the native grid: no pixels exist there
+        const uint8_t* te = nullptr;
+        if (!fill_only) {
+            te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
+            uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+            if (!read_te_header_seh(te, tb, ctrl, sig, clean) || !clean) return false;
+            fill_only = (tb == 0u);
+        }
+        if (fill_only) {
+            const uint32_t fill = (sd.def_fill != 0u) ? ((static_cast<uint32_t>(sd.def_fill) << 24) | 0x00FFFFFFu) : 0u;
+            fill_bgra_256(dst_bgra, 256u, fill);
+            out_meta.uniform      = true;
+            out_meta.uniform_bgra = fill;
+            out_meta.all_empty    = (sd.def_fill == 0u);
+            out_meta.all_opaque   = (sd.def_fill == 255u);
+        } else {
+            if (!fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+            if (!pack_single_color_tile_seh(te, abpp, rbpp, bit1, dst_bgra, 256u)) return false;
+            gp::analyze_bgra_tile_facts(dst_bgra, 256u, out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra,
+                                        out_meta.all_opaque);
+        }
+        out_content = pose_content_hash(dst_bgra, out_meta);
+        return true;
+    }
+
     static bool read_offscreen_grid_seh(
         const void*     off_ptr,
         int32_t&        out_w,
@@ -1071,6 +1164,11 @@ public:
     }
 
     bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+        if (sd.is_pose_keyed()) {
+            // E82 pose cache (I-POSE-ID): synthetic identity, reads no TileEntry; true when logically occupied.
+            out_id = gp::pose_tile_identity(sd, lod, tile);
+            return tile.x >= 0 && tile.y >= 0 && sd.tile_occupied_at_lod(lod.k, tile.x, tile.y);
+        }
         if (sd.is_proxy_fx()) {
             // PR 3B: TileIdentity(ProxyFx) over the source tiles within tile (+) halo (lock-free, zero CSP calls).
             out_id = gp::TileIdentity{};
@@ -1094,6 +1192,12 @@ public:
     // for the current (content_gen, tile_write_seq) covering THIS (stable_key, lod, tile) — never
     // trusting a whole-layer bit across LOD switches or newly panned-in tiles.
     gp::TileState tile_state(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile) const noexcept override {
+        if (sd.is_pose_keyed()) {
+            // E82 pose cache: one state machine (Section 4.6). Never consults is_ensured() or lazy_tile_clean().
+            if (tile.x < 0 || tile.y < 0 || !sd.tile_occupied_at_lod(lod.k, tile.x, tile.y)) return gp::TileState::Absent;
+            if (pose_audit_key_ != 0ULL && pose_audit_key_ == sd.stable_key) return gp::TileState::Stale;
+            return (pose_probe_ && pose_probe_(pose_probe_ctx_, sd, lod, tile)) ? gp::TileState::Ready : gp::TileState::Stale;
+        }
         if (!sd.is_lazy()) return gp::TileDataSource::tile_state(sd, lod, tile);
         if (tile.x < 0 || tile.y < 0 || !sd.tile_occupied_at_lod(lod.k, tile.x, tile.y)) return gp::TileState::Absent;
         if ((sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u && !is_ensured(sd.stable_key, lod.k, tile)) return gp::TileState::Stale;
@@ -1211,6 +1315,8 @@ public:
         out_meta = gp::TileReadMeta{};
         // PR 3B: ProxyFx pixels come only from the UI-thread CompositeLayerFx materialize (never streamed).
         if (sd.is_proxy_fx()) return false;
+        // E82 pose cache (I-POSE-NOSTREAM): a worker can never attach another frame's pixels to a pose.
+        if (sd.is_pose_keyed()) return false;
         if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
         // Never upload un-materialized / dirty CspLazy tiles into VRAM (keep last resident page instead).
         if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
@@ -1839,6 +1945,9 @@ private:
     uint64_t                 ensured_tile_seq_  = 0ULL;
     uint32_t                 mat_rr_cursor_     = 0u;
     MatContext               mat_ctx_{};
+    PoseResidentFn           pose_probe_        = nullptr; // E82 pose cache (UI thread)
+    void*                    pose_probe_ctx_    = nullptr;
+    uint64_t                 pose_audit_key_    = 0ULL;
 };
 
 // ============================================================================
@@ -1881,7 +1990,28 @@ public:
         fn_pwstr_data_     = g_sym_table.helper_fn<PwStrDataFn>("PWString::GetData");
         exe_base_          = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         fx_info_vtbl_      = reinterpret_cast<uintptr_t>(g_sym_table.vtable_ptr("PWLayerEffectInfo")); // PR 3B
+        pose_pf_           = pose3d::PropFns::from_symbols(); // E82 pose cache (independent of E38 / E51)
     }
+
+    // ---- E82 pose cache (Section 4.14). Set by the renderer before each build_scene (UI thread); both builds of
+    // one paint use the same context. ----
+    struct PoseCtx {
+        bool     enabled          = false;
+        bool     playing          = false;
+        bool     bypass_live_edit = false;
+        uint64_t frame_bits       = Timeline3DState::kNoFrame; // raw (decide_pose_key canonicalizes)
+        uint64_t edit_epoch_3d    = 0ULL;
+        uint64_t pose_salt        = 0ULL;
+        const std::unordered_map<uint64_t, uint64_t>* last_good = nullptr; // stable_key -> page_key
+    };
+    struct PoseBuildStats {
+        uint32_t layers = 0u, mode_frame = 0u, mode_xf = 0u, bypass = 0u;
+    };
+    void set_pose_ctx(const PoseCtx& ctx) noexcept { pose_ctx_ = ctx; }
+    const PoseCtx& pose_ctx() const noexcept { return pose_ctx_; }
+    const PoseBuildStats& pose_build_stats() const noexcept { return pose_stats_; }
+    // Test seam: PropBag / GetPropSp bindings used for pose keying.
+    void set_pose_prop_fns(const pose3d::PropFns& pf) noexcept { pose_pf_ = pf; }
 
     // PR 3B: last classify_leaf_fx() rejection reason seen by build_scene (telemetry; UI thread).
     gp::FxProxyReject last_fx_reject() const noexcept { return last_fx_reject_; }
@@ -2310,6 +2440,7 @@ public:
         };
         ws.proof_disp_check = proof_disp_check_;
         ws.renderer_flags   = read_renderer_flags_seh(layer_ren); // PR 3B
+        pose_stats_         = PoseBuildStats{};                   // E82 pose cache (per build)
         last_fx_reject_     = gp::FxProxyReject::None;
         const bool ok = walk_root(root_layer, ws);
         if (!ok && !out_scene.ineligible.any()) {
@@ -3026,7 +3157,25 @@ private:
         uintptr_t layer_ctrl = 0u;
         int32_t   ox = 0, oy = 0;
         uint8_t   flags = 0u;
+        // E82 pose cache: pose_in (layer-level key inputs) is completed with the Level-0 facts and decided inside
+        // register_surface_seh; a pre-decided pose_key / pose_fallback_key is copied as is.
+        uint64_t  pose_key          = 0ULL;
+        uint64_t  pose_fallback_key = 0ULL;
+        const gp::PoseKeyInputs* pose_in = nullptr;
     };
+
+public:
+    // E82 pose cache: register one lazy color surface (test seam for the LazyReg -> SurfaceDesc pose copy).
+    bool debug_register_lazy(const uint8_t* mipmap, gp::SurfaceTable& table, gp::SurfaceId& out_sid,
+                             uintptr_t layer_ptr, uintptr_t layer_ctrl, uint8_t flags,
+                             const gp::PoseKeyInputs* pose_in) const noexcept {
+        LazyReg lr{ layer_ptr, layer_ctrl, 0, 0, flags };
+        lr.pose_in = pose_in;
+        bool fb = false;
+        pose_stats_ = PoseBuildStats{};
+        return register_surface_seh(mipmap, true, false, table, out_sid, fb, false, nullptr, &lr, nullptr);
+    }
+private:
 
     // SEH-only half of surface registration: fills the POD level table + Level-0 occupancy bits into a
     // caller-provided buffer. Holds no C++ object with a destructor (MSVC forbids __try there), so the
@@ -3246,6 +3395,33 @@ private:
             sd.layer_ctrl = lazy->layer_ctrl;
             sd.lazy_ox    = lazy->ox;
             sd.lazy_oy    = lazy->oy;
+            // E82 pose cache (Section 4.1 / 4.2): animated 3D color caches get a pose key from the layer-level
+            // inputs plus the Level-0 facts read above; the fallback is the last pose fully shown for this surface.
+            uint64_t pk = lazy->pose_key;
+            uint64_t fk = lazy->pose_fallback_key;
+            if (lazy->pose_in && !is_mask) {
+                gp::PoseKeyInputs in = *lazy->pose_in;
+                in.cache_mipmap = reinterpret_cast<uintptr_t>(mipmap_or_off);
+                in.l0_w         = sd.levels[0].w;
+                in.l0_h         = sd.levels[0].h;
+                in.format_sig   = sd.levels[0].format_sig;
+                const gp::PoseKeyDecision dec = gp::decide_pose_key(in);
+                pk = dec.pose_key;
+                if (dec.mode == gp::PoseKeyMode::Frame) ++pose_stats_.mode_frame;
+                if (dec.mode == gp::PoseKeyMode::Xf)    ++pose_stats_.mode_xf;
+                if (dec.reject == gp::kPoseRejBypass)  ++pose_stats_.bypass;
+                fk = 0ULL;
+                if (pk != 0ULL && pose_ctx_.last_good) {
+                    auto it = pose_ctx_.last_good->find(sd.stable_key);
+                    if (it != pose_ctx_.last_good->end()) fk = it->second;
+                }
+            }
+            if (pk != 0ULL && !is_mask) {
+                sd.pose_key          = pk;
+                sd.pose_fallback_key = (fk != gp::pose_page_key(sd.stable_key, pk)) ? fk : 0ULL;
+                sd.lazy_flags        = static_cast<uint8_t>(sd.lazy_flags | gp::kLazyPoseKeyed);
+                ++pose_stats_.layers;
+            }
         }
         const int32_t tx0 = sd.levels[0].tiles_x;
         const int32_t ty0 = sd.levels[0].tiles_y;
@@ -3785,6 +3961,33 @@ private:
                 bool fmt_bad = false;
                 if (is_lazy) {
                     LazyReg lr{ reinterpret_cast<uintptr_t>(layer), layer_ctrl, lp.cache_ox, lp.cache_oy, lazy_flags };
+                    // E82 pose cache (Section 4.1): animated 3D CspLazy color caches only (static 3D keeps the
+                    // clean-bit path; vector / text / fill / masks are never pose-keyed in this version).
+                    gp::PoseKeyInputs pin{};
+                    if (pose_ctx_.enabled && lp.is_3d && kf_res.lazy_always_ensure && !ws.census_all_cels && !fx_proxy) {
+                        pin.enabled          = true;
+                        pin.is_3d            = true;
+                        pin.always_ensure    = true;
+                        pin.is_mask          = false;
+                        pin.census           = ws.census_all_cels;
+                        pin.bypass_live_edit = pose_ctx_.bypass_live_edit;
+                        (void)pose3d::inspect_layer_kf_seh(pose_pf_, const_cast<void*>(static_cast<const void*>(layer)),
+                                                           pin.own_840, pin.anc_or_83f, pin.xf_hash);
+                        pin.frame_bits    = pose_ctx_.frame_bits;
+                        pin.frame_valid   = (pose_ctx_.frame_bits != Timeline3DState::kNoFrame);
+                        pin.doc_id        = ws.scene->doc_id;
+                        pin.canvas_w      = ws.scene->canvas_w;
+                        pin.canvas_h      = ws.scene->canvas_h;
+                        pin.layer_ptr     = reinterpret_cast<uintptr_t>(layer);
+                        pin.layer_ctrl    = layer_ctrl;
+                        pin.chain_ctrl    = lp.chain_ctrl;
+                        pin.cache_ox      = lp.cache_ox;
+                        pin.cache_oy      = lp.cache_oy;
+                        for (int k = 0; k < 4; ++k) pin.off[k] = lp.off[k];
+                        pin.edit_epoch_3d = pose_ctx_.edit_epoch_3d;
+                        pin.pose_salt     = pose_ctx_.pose_salt;
+                        lr.pose_in        = &pin;
+                    }
                     facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, false, nullptr, &lr, &color_bad_fmt);
                 } else {
                     facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits, nullptr, &color_bad_fmt);
@@ -3947,6 +4150,10 @@ private:
     mutable uint64_t surface_cache_seq_         = 0ULL;
     mutable uint64_t surface_cache_content_gen_ = 0ULL;
     mutable std::vector<uint64_t> occ_scratch_; // Level-0 occupancy bits (UI thread only: build_scene)
+    // E82 pose cache (UI thread only).
+    PoseCtx                pose_ctx_{};
+    pose3d::PropFns        pose_pf_{};
+    mutable PoseBuildStats pose_stats_{};
 };
 
 // ============================================================================
@@ -4023,6 +4230,7 @@ public:
             g_sym_table.helper_fn<CspTileDataSource::TeUnlockReadFn>("TileEntry::UnlockRead"),
             epoch_tbl_
         );
+        tile_src_.bind_pose_probe(&GpuPlaybackController::pose_probe_thunk, this); // E82 pose cache
         sandbox_.bind(
             g_sym_table.helper_fn<gp::EnsureRenderedFn>("PWLayer::EnsureRendered"),
             g_sym_table.helper_fn<gp::EnsureMaskFn>("PWLayer::EnsureMask"),
@@ -4126,6 +4334,16 @@ public:
             release_all(presenter, true);
         }
     }
+
+    // E82 pose-keyed 3D cache settings (any thread). Applied on the UI thread at the next paint / pre-plan kick
+    // (after the pre-plan worker is quiet): turning it off purges every pose page and bumps the pose salt.
+    void configure_pose3d(bool enabled, int32_t vram_pct, int32_t max_poses, int32_t audit_every) noexcept {
+        pose_vram_pct_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(vram_pct, 10, 90)), std::memory_order_relaxed);
+        pose_max_poses_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(max_poses, 64, 16384)), std::memory_order_relaxed);
+        pose_audit_every_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(audit_every, 0, 100000)), std::memory_order_relaxed);
+        pose_enabled_cfg_.store(enabled, std::memory_order_release);
+    }
+    bool pose3d_configured() const noexcept { return pose_enabled_cfg_.load(std::memory_order_acquire); }
 
     bool is_enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
 
@@ -4300,6 +4518,7 @@ public:
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
             presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
             engine_.release_all();
+            bump_pose_salt(); // E82 pose cache: every pose page died with the arenas
             presenter.release_idle_canvas_slots();
             stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
             last_rendered_doc_id_ = 0ULL;
@@ -4384,6 +4603,7 @@ public:
         session_.doc_id = reinterpret_cast<uint64_t>(model);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         stats.play_starts_armed.fetch_add(1, std::memory_order_relaxed);
+        pose_arm_pending_ = true; // E82 pose cache: arm audit + admission reset at the next paint
 
         if (play_settings) {
             int32_t saved = 0;
@@ -4455,6 +4675,8 @@ public:
         if (!ren) return;
 
         wait_and_cancel_preplan();
+        apply_pose_config_ui();   // E82 pose cache (I-UI-ORDER: no worker running)
+        fill_pose_ctx(true);
 
         void* model = nullptr; void* model_ctrl = nullptr;
         void* root  = nullptr; void* layer_ren  = nullptr;
@@ -4481,7 +4703,9 @@ public:
         // PR 4 (I-UI-ORDER): the previous pre-plan was cancelled above and the worker is not running yet;
         // pre_scene_'s handles come from this build_scene.
         maybe_materialize_ahead(pre_scene_, last_rendered_win_);
-        if (!eligible || needs_ui_materialize(pre_scene_)) {
+        // Section 4.11: with every pose tile of the window resident the worker compiles the frame and the UI thread
+        // only finishes it; a cold pose, a pending audit, a non-pose always-ensure layer or ProxyFx stays on the UI.
+        if (!eligible || needs_ui_materialize(pre_scene_, pre_surfaces_, last_rendered_win_) || pose_audit_due(pre_scene_, pre_surfaces_)) {
             // I-UI-ORDER: animated lazy caches must be EnsureRendered on the UI thread first; a pre-plan
             // could only ever fail preplan_match, so do not spend the worker on it.
             release_model_sp(model, model_ctrl);
@@ -4519,6 +4743,7 @@ public:
         pre_tile_seq_    = tile_write_seq;
         pre_colorize_h_  = pre_scene_.colorize_hash;
         pre_adjust_h_    = pre_scene_.adjust_hash;
+        pre_pose_sig_    = pose_ctx_sig();
         pre_layers_tot_  = l_tot;
         pre_layers_vis_  = l_vis;
         pre_pool_ctx_    = &leaf_pool;
@@ -4786,6 +5011,7 @@ public:
             session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartEligible, eff);
             session_.doc_id = doc_id;
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+            if (just_armed) pose_arm_pending_ = true; // E82 pose cache: session arm
         } else if (session_.doc_id != 0ULL && session_.doc_id != doc_id) {
             clear_lazy_session_state();
             fallback_to_stock(doc_id, presenter);
@@ -4946,6 +5172,8 @@ public:
 
         // Wait for any in-flight background pre-plan job before touching engine_/PagePool!
         wait_preplan_done();
+        apply_pose_config_ui();   // E82 pose cache: settings / salt / arm (pool is quiet here)
+        fill_pose_ctx(req_mode == InteractiveMode::Playback);
         last_frame_mat_deferred_ = 0u; // PR 4: refreshed by materialize_lazy_for_paint (0 = clean frame)
         last_frame_mat_us_       = 0u;
 
@@ -4988,6 +5216,7 @@ public:
             !pre_job_.has_stale &&            // I-UI-ORDER: Stale lazy tile -> materialize() first
             gp::colorize_preplan_ok(pre_colorize_h_, latest_colorize_h_) && // I-KEY-COMPLETE (PR 1D)
             gp::adjust_preplan_ok(pre_adjust_h_, latest_adjust_h_) &&       // I-KEY-COMPLETE (PR 2A)
+            pre_pose_sig_ == pose_ctx_sig() &&                              // E82 pose cache: same pose keys
             !win.empty() &&
             !want_parity_dump_.load(std::memory_order_relaxed);
 
@@ -4997,6 +5226,7 @@ public:
 
         if (preplan_match) {
             stats.async_preplan_hits.fetch_add(1, std::memory_order_relaxed);
+            note_pose_frame(pre_scene_, pre_surfaces_, win, /*missed=*/false, 0u, 0u); // E82 pose cache: hit frame
             stats.last_layers_total.store(pre_layers_tot_, std::memory_order_relaxed);
             stats.last_layers_visible.store(pre_layers_vis_, std::memory_order_relaxed);
             stats.last_reject_mask.store(0u, std::memory_order_relaxed);
@@ -5311,6 +5541,7 @@ public:
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint_hwnd);
         engine_.release_all();
+        bump_pose_salt(); // E82 pose cache: every pose page died with the arenas
         presenter.composition_host().unregister_device_user(CompositionDeviceUser::Engine82); // P0-3 registry
         note_vram_telemetry();
         pre_job_.release_buffers();
@@ -5366,6 +5597,7 @@ public:
             clear_doc_te_bloom();
             scene_reader_.clear_surface_cache();
             engine_.release_all();
+            bump_pose_salt(); // E82 pose cache: every pose page died with the arenas
             note_vram_telemetry();
             pre_job_.release_buffers();
             pre_scene_     = gp::FrameScene{};
@@ -5639,6 +5871,7 @@ private:
             wait_and_cancel_preplan();
             invalidate_same_frame_reuse();
             engine_.release_all();
+            bump_pose_salt(); // E82 pose cache: every pose page died with the arenas
             if (!ensure_engine_ready(presenter, canvas_w, canvas_h)) return false;
         }
         const uint64_t pres_bytes = presenter.vram_bytes_estimate();
@@ -5683,12 +5916,264 @@ private:
     // ------------------------------------------------------------------------
     // PR 1C: UI-thread lazy materialization (I-UI-ORDER / I-UI-TOKEN / I-MAT-INVAL / I-SEH-LATCH)
     // ------------------------------------------------------------------------
-    static bool needs_ui_materialize(const gp::FrameScene& sc) noexcept {
+public:
+    // Section 4.11 (pure): true when the UI thread must run before the frame can be compiled: any ProxyFx layer,
+    // any always-ensure lazy surface that is not pose-keyed (color or mask), or any pose-keyed surface with a
+    // non-resident occupied tile inside `win` (collect_lazy_reqs would be non-empty).
+    template <typename PoseResidentT>
+    static bool needs_ui_materialize_pure(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces,
+                                          const gp::ViewWindow& win, PoseResidentT&& pose_resident) noexcept {
         if (!sc.proxy_fx.empty()) return true; // PR 3B: PagePool-first ProxyFx check runs on the UI thread every paint
         for (const gp::LazyLayerRef& lz : sc.lazy) {
+            const gp::SurfaceDesc* cd = surfaces.get(lz.color);
+            if (lz.mask.valid()) {
+                const gp::SurfaceDesc* md = surfaces.get(lz.mask);
+                if (!md || (md->lazy_flags & gp::kLazyAlwaysEnsure) != 0u) return true; // keyframed mask: not pose-keyed
+            }
+            if (cd && cd->is_pose_keyed()) {
+                if (!pose_window_resident(*cd, win, pose_resident)) return true;
+                continue;
+            }
             if ((lz.flags & gp::kLazyAlwaysEnsure) != 0u) return true;
         }
         return false;
+    }
+
+    // Every occupied tile of a pose surface inside `win` (at the window LOD) is resident.
+    template <typename PoseResidentT>
+    static bool pose_window_resident(const gp::SurfaceDesc& sd, const gp::ViewWindow& win, PoseResidentT&& pose_resident,
+                                     uint32_t* out_total = nullptr, uint32_t* out_resident = nullptr) noexcept {
+        uint32_t total = 0u, res = 0u;
+        int32_t tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+        if (gp::lazy_surface_tile_rect(sd, win, tx0, ty0, tx1, ty1)) {
+            for (int32_t ty = ty0; ty < ty1; ++ty) {
+                for (int32_t tx = tx0; tx < tx1; ++tx) {
+                    if (!sd.tile_occupied_at_lod(win.lod.k, tx, ty)) continue;
+                    ++total;
+                    if (pose_resident(sd, win.lod, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })) ++res;
+                    else if (!out_total) return false;
+                }
+            }
+        }
+        if (out_total) *out_total = total;
+        if (out_resident) *out_resident = res;
+        return res == total;
+    }
+private:
+
+    bool needs_ui_materialize(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces, const gp::ViewWindow& win) const noexcept {
+        return needs_ui_materialize_pure(sc, surfaces, win,
+            [this](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t) noexcept { return engine_.pose_color_resident(sd, l, t); });
+    }
+
+    // ------------------------------------------------------------------------
+    // E82 pose-keyed 3D cache (Sections 4.4 - 4.9). UI thread only.
+    // ------------------------------------------------------------------------
+    static bool pose_probe_thunk(void* ctx, const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile) {
+        return static_cast<const GpuPlaybackController*>(ctx)->engine_.pose_color_resident(sd, lod, tile);
+    }
+
+    // Makes every pose page unreachable (doc / device change, release_all, sandbox trip, audit mismatch, key drift).
+    // LRU reclaims the old pages; the fallback map and the thrash guard start over.
+    void bump_pose_salt() noexcept {
+        ++pose_salt_;
+        pose_last_good_.clear();
+        gp::pose_admission_reset(pose_admission_);
+        stats.gp_pose_salt.store(pose_salt_, std::memory_order_relaxed);
+    }
+
+    // After wait_preplan_done() / wait_and_cancel_preplan(): applies the pose settings, purges on disable and bumps
+    // the salt on a document or device change; a pending session arm re-arms the audit and resets admission.
+    void apply_pose_config_ui() noexcept {
+        const bool want = pose_enabled_cfg_.load(std::memory_order_acquire) && is_enabled() && !gp::CspSandbox::tripped();
+        if (want != pose_enabled_applied_) {
+            if (!want && engine_.is_ready()) engine_.purge_poses();
+            bump_pose_salt();
+            pose_enabled_applied_ = want;
+        }
+        engine_.set_pose_limits(pose_vram_pct_cfg_.load(std::memory_order_relaxed), pose_max_poses_cfg_.load(std::memory_order_relaxed));
+        if (engine_.is_ready() && engine_.device_gen() != pose_dev_gen_) {
+            pose_dev_gen_ = engine_.device_gen();
+            bump_pose_salt();
+        }
+        if (session_.doc_id != 0ULL && session_.doc_id != pose_doc_id_) {
+            pose_doc_id_ = session_.doc_id;
+            bump_pose_salt();
+        }
+        if (pose_arm_pending_) {
+            pose_arm_pending_    = false;
+            pose_audit_armed_    = pose_enabled_applied_;
+            pose_audit_arm_age_  = 0u;
+            pose_audited_.clear();
+            gp::pose_admission_reset(pose_admission_);
+        }
+    }
+
+    void fill_pose_ctx(bool playing) noexcept {
+        CspSceneReader::PoseCtx c{};
+        Timeline3DState& t3 = timeline_3d_state();
+        c.enabled          = pose_enabled_applied_ && !gp::CspSandbox::tripped();
+        c.playing          = playing;
+        // Section 4.4 guard 2: live 3D edit outside playback -> today's always-ensure path for this paint.
+        c.bypass_live_edit = !playing && t3.is_actively_drawing_non_playback();
+        c.frame_bits       = t3.read_frame_bits_seh(playing, /*is_post_render=*/true);
+        c.edit_epoch_3d    = t3.edit_epoch_3d.load(std::memory_order_acquire);
+        c.pose_salt        = pose_salt_;
+        c.last_good        = &pose_last_good_;
+        scene_reader_.set_pose_ctx(c);
+    }
+
+    // Everything the pose keys of one build depend on beyond the layer itself (pre-plan match).
+    uint64_t pose_ctx_sig() const noexcept {
+        const CspSceneReader::PoseCtx& c = scene_reader_.pose_ctx();
+        if (!c.enabled) return 0ULL;
+        pose3d::PoseMix h;
+        h.add_u32(c.bypass_live_edit ? 1u : 0u);
+        h.add_u64(pose3d::canonical_frame_key_from_bits(c.frame_bits, Timeline3DState::kNoFrame));
+        h.add_u64(c.edit_epoch_3d);
+        h.add_u64(c.pose_salt);
+        return h.finish_nonzero();
+    }
+
+    // Arm audit / periodic audit pending for a scene that has pose layers.
+    bool pose_audit_due(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces) const noexcept {
+        if (!pose_enabled_applied_ || (!pose_audit_armed_ && !pose_audit_periodic_)) return false;
+        for (const gp::LazyLayerRef& lz : sc.lazy) {
+            const gp::SurfaceDesc* sd = surfaces.get(lz.color);
+            if (sd && sd->is_pose_keyed()) return true;
+        }
+        return false;
+    }
+
+    // Section 4.8: one pose layer per paint (round robin) whose current pose is fully resident is forced Stale,
+    // re-rendered and compared before replacing (arm audit: once per layer after each session arm).
+    uint64_t pick_pose_audit_target(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces, const gp::ViewWindow& win) noexcept {
+        if (!pose_enabled_applied_ || (!pose_audit_armed_ && !pose_audit_periodic_)) return 0ULL;
+        if (pose_audit_armed_ && ++pose_audit_arm_age_ > 2u * gp::kPoseAdmissionWindow) pose_audit_armed_ = false; // never fully resident
+        const size_t n = sc.lazy.size();
+        bool any_unaudited = false;
+        for (size_t k = 0u; k < n; ++k) {
+            const size_t i = (pose_audit_cursor_ + k) % n;
+            const gp::SurfaceDesc* sd = surfaces.get(sc.lazy[i].color);
+            if (!sd || !sd->is_pose_keyed()) continue;
+            const bool audited = pose_audited_.count(sd->stable_key) != 0u;
+            if (audited && !pose_audit_periodic_) continue;
+            any_unaudited = any_unaudited || !audited;
+            auto res = [this](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t) noexcept { return engine_.pose_color_resident(s, l, t); };
+            if (!pose_window_resident(*sd, win, res)) continue;
+            pose_audit_cursor_ = static_cast<uint32_t>((i + 1u) % n);
+            return sd->stable_key;
+        }
+        if (pose_audit_armed_ && !any_unaudited) pose_audit_armed_ = false;
+        return 0ULL;
+    }
+
+    // Per-frame bookkeeping: last good pose per surface, hit / miss frames, thrash guard, telemetry snapshot.
+    void note_pose_frame(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces, const gp::ViewWindow& win,
+                         bool missed, uint32_t tiles_total_hint, uint32_t tiles_missed_hint) noexcept {
+        const CspSceneReader::PoseBuildStats& bs = scene_reader_.pose_build_stats();
+        stats.gp_pose_mode_frame_last.store(bs.mode_frame, std::memory_order_relaxed);
+        stats.gp_pose_mode_xf_last.store(bs.mode_xf, std::memory_order_relaxed);
+        if (bs.bypass != 0u) stats.gp_pose_bypass.fetch_add(bs.bypass, std::memory_order_relaxed);
+        uint32_t layers = 0u, tiles_total = 0u, tiles_res = 0u;
+        auto res = [this](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t) noexcept { return engine_.pose_color_resident(s, l, t); };
+        for (const gp::LazyLayerRef& lz : sc.lazy) {
+            const gp::SurfaceDesc* sd = surfaces.get(lz.color);
+            if (!sd || !sd->is_pose_keyed()) continue;
+            ++layers;
+            uint32_t tot = 0u, r = 0u;
+            if (pose_window_resident(*sd, win, res, &tot, &r) && pose_last_good_.size() < 4096u) {
+                pose_last_good_[sd->stable_key] = sd->page_key(); // Section 4.7: fallback for later deferred frames
+            }
+            tiles_total += tot;
+            tiles_res   += r;
+        }
+        stats.gp_pose_layers_last.store(layers, std::memory_order_relaxed);
+        if (layers == 0u) return;
+        const bool hit = !missed;
+        if (hit) stats.gp_pose_hit_frames.fetch_add(1, std::memory_order_relaxed);
+        else     stats.gp_pose_miss_frames.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t tot_h = tiles_total_hint ? tiles_total_hint : tiles_total;
+        stats.gp_pose_tiles_hit.fetch_add(tot_h - std::min<uint32_t>(tot_h, hit ? 0u : tiles_missed_hint), std::memory_order_relaxed);
+        if (win != pose_adm_win_) { // window or LOD change: the thrash guard starts over
+            pose_adm_win_ = win;
+            gp::pose_admission_reset(pose_admission_);
+        }
+        const gp::PoolStats ps = engine_.pool_stats();
+        const uint64_t ev = ps.pose_evictions;
+        const uint32_t ev_delta = static_cast<uint32_t>(std::min<uint64_t>(ev - std::min<uint64_t>(ev, pose_evict_seen_), 0xFFFFFFFFULL));
+        pose_evict_seen_ = ev;
+        gp::pose_admission_note(pose_admission_, hit, ev_delta, static_cast<uint32_t>(ps.poses_live));
+        if (hit && pose_enabled_applied_) {
+            const uint32_t every = pose_audit_every_cfg_.load(std::memory_order_relaxed);
+            if (every != 0u && ++pose_hits_since_audit_ >= every) {
+                pose_hits_since_audit_ = 0u;
+                pose_audit_periodic_   = true;
+            }
+        }
+        stats.gp_pose_poses_live.store(static_cast<uint32_t>(ps.poses_live), std::memory_order_relaxed);
+        stats.gp_pose_slots_live.store(static_cast<uint32_t>(ps.pose_pages_resident), std::memory_order_relaxed);
+        stats.gp_pose_slots_cap.store(static_cast<uint32_t>(ps.pose_cap_slots), std::memory_order_relaxed);
+        stats.gp_pose_evictions.store(ps.pose_evictions, std::memory_order_relaxed);
+        stats.gp_pose_commit_fail.store(ps.pose_commit_fail, std::memory_order_relaxed);
+        stats.gp_pose_frozen.store(pose_admission_.frozen ? 1u : 0u, std::memory_order_relaxed);
+    }
+
+    // Section 4.6 steps 4-5 for one touched pose surface (UI thread, straight after the second build_scene; no CSP
+    // code ran since EnsureRendered). Returns false on key drift.
+    bool commit_pose_touched(const gp::SurfaceDesc& sd, const gp::MaterializeResult::Touched& t, uint64_t pose_key_before) noexcept {
+        if (!gp::pose_commit_allowed(pose_key_before, &sd)) {
+            stats.gp_pose_key_drift.fetch_add(1, std::memory_order_relaxed); // I-POSE-UI: commit nothing
+            pose_salt_bump_pending_ = true;
+            return false;
+        }
+        if (pose_px_.size() < 65536u) pose_px_.resize(65536u);
+        const bool audit = (pose_audit_cur_ != 0ULL && sd.stable_key == pose_audit_cur_);
+        bool mismatch = false;
+        uint32_t compared = 0u, committed = 0u, uniform = 0u;
+        const bool allow_evict = gp::pose_admit_evict(pose_admission_);
+        for (int32_t ty = t.ty0; ty < t.ty1 && !mismatch; ++ty) {
+            for (int32_t tx = t.tx0; tx < t.tx1; ++tx) {
+                if (!sd.tile_occupied_at_lod(t.lod.k, tx, ty)) continue;
+                const gp::TileXY tile{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+                gp::TileReadMeta meta{};
+                gp::ContentKey ck{};
+                // I-POSE-NATIVE: a tile that is not clean at the ensured LOD stays Stale and is retried next frame.
+                if (!tile_src_.read_pose_tile_after_ensure(sd, t.lod, tile, pose_px_.data(), meta, ck)) continue;
+                if (audit) {
+                    gp::ContentKey old{};
+                    if (engine_.pose_content(sd, t.lod, tile, old)) {
+                        ++compared;
+                        if (old != ck) { mismatch = true; break; }
+                    }
+                    continue; // equal pixels: the resident page stays
+                }
+                if (engine_.commit_pose_color_tile(sd, t.lod, tile, meta, pose_px_.data(), ck, allow_evict)) {
+                    ++committed;
+                    if (meta.uniform || meta.all_empty) ++uniform;
+                }
+            }
+        }
+        if (audit) {
+            pose_audited_.insert(sd.stable_key);
+            pose_audit_periodic_ = false;
+            if (mismatch) {
+                stats.gp_pose_audit_bad.fetch_add(1, std::memory_order_relaxed);
+                pose_salt_bump_pending_ = true;
+                if (!pose_audit_logged_ && sandbox_log_) {
+                    pose_audit_logged_ = true;
+                    char buf[192]{};
+                    std::snprintf(buf, sizeof(buf), "[E82-POSE] audit mismatch layer=%p lod=%u: pose salt bumped (all poses unreachable)",
+                                  reinterpret_cast<void*>(sd.layer_ptr), static_cast<unsigned>(t.lod.k));
+                    sandbox_log_(buf);
+                }
+            } else if (compared > 0u) {
+                stats.gp_pose_audit_ok.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        stats.gp_pose_tiles_commit.fetch_add(committed, std::memory_order_relaxed);
+        stats.gp_pose_tiles_uniform.fetch_add(uniform, std::memory_order_relaxed);
+        return true;
     }
 
     void update_mask_materializer(void* view_layer_ren) noexcept {
@@ -6036,6 +6521,7 @@ private:
         invalidate_same_frame_reuse();
         engine_.invalidate_frame_cache();
         clear_lazy_session_state();
+        bump_pose_salt(); // E82 pose cache
     }
 
     // Runs right after this paint's build_scene (no CSP code ran in between, so every layer handle in
@@ -6057,9 +6543,30 @@ private:
             return false;
         }
         tile_src_.begin_mat_frame(content_gen, tile_write_seq);
+        // E82 pose cache: an audit target (if any) is forced Stale for this paint only.
+        struct PoseAuditScope {
+            CspTileDataSource& src; uint64_t& cur;
+            ~PoseAuditScope() noexcept { src.set_pose_audit(0ULL); cur = 0ULL; }
+        } pose_audit_scope{ tile_src_, pose_audit_cur_ };
+        pose_audit_cur_ = pick_pose_audit_target(scene_scratch_, surf_scratch_, win);
+        tile_src_.set_pose_audit(pose_audit_cur_);
         gp::collect_lazy_reqs(scene_scratch_, surf_scratch_, win, tile_src_, mat_reqs_);
+        // Section 4.6 step 2: remember each pose surface's key before EnsureRendered (key-drift check).
+        pose_before_.clear();
+        uint32_t pose_reqs = 0u;
+        for (const gp::MaterializeReq& r : mat_reqs_) {
+            const gp::SurfaceDesc* sd = surf_scratch_.get(r.sid);
+            if (!sd || !sd->is_pose_keyed()) continue;
+            ++pose_reqs;
+            bool seen = false;
+            for (const auto& pb : pose_before_) { if (pb.first == sd->stable_key) { seen = true; break; } }
+            if (!seen) pose_before_.emplace_back(sd->stable_key, sd->pose_key);
+        }
         if (mat_reqs_.empty()) {
+            // Section 4.6 step 1 (hot path): no CSP call, no second build_scene, no invalidate_frame_cache(),
+            // no invalidate_same_frame_reuse().
             stats.gp_lazy_clean_frames.fetch_add(1, std::memory_order_relaxed); // clean fast path: 0 CSP calls
+            note_pose_frame(scene_scratch_, surf_scratch_, win, /*missed=*/false, 0u, 0u);
             return true;
         }
         CspTileDataSource::MatContext mc{};
@@ -6088,7 +6595,10 @@ private:
             stats.gp_mat_refusals_total.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (res.touched.empty()) return true; // everything deferred: Stale tiles show last pixels, frame inexact
+        if (res.touched.empty()) { // everything deferred: Stale tiles show last pixels, frame inexact
+            note_pose_frame(scene_scratch_, surf_scratch_, win, /*missed=*/pose_reqs != 0u, 0u, pose_reqs);
+            return true;
+        }
 
         // I-MAT-INVAL: evict touched surfaces from surface_cache_, record exact (key, lod, rect) ensured
         // coverage, rebuild the scene from fresh TileEntry tables, and bump touched entry epochs.
@@ -6106,7 +6616,25 @@ private:
         uint64_t bumps = 0u;
         bool need_full_frame_inval = false;
         for (const auto& t : res.touched) {
+            const auto pbit = std::find_if(pose_before_.begin(), pose_before_.end(),
+                                           [&](const std::pair<uint64_t, uint64_t>& pb) { return pb.first == t.stable_key; });
             auto it = surf_scratch_.by_key.find(t.stable_key);
+            if (pbit != pose_before_.end()) {
+                // E82 pose cache (Section 4.6 steps 4-6): commit the pose pages; no frame-key invalidation and no
+                // same-frame-reuse invalidation for a pose surface (its pages are found by key; frame keys follow the
+                // page refs). The TileEntry epochs are still bumped (pose identities hold no epoch, so this costs no
+                // pose hit) so a cel-path page of the same cache uploaded before this EnsureRendered can never be
+                // reused if the layer later leaves the pose path (live-edit bypass / setting off) in this content_gen.
+                const gp::SurfaceDesc* psd = (it != surf_scratch_.by_key.end()) ? surf_scratch_.get(it->second) : nullptr;
+                if (psd) {
+                    (void)commit_pose_touched(*psd, t, pbit->second);
+                    stats.gp_mat_epoch_bumps.fetch_add(CspTileDataSource::bump_touched_epochs(*psd, t, epoch_tbl_), std::memory_order_relaxed);
+                } else {
+                    stats.gp_pose_key_drift.fetch_add(1, std::memory_order_relaxed);
+                    pose_salt_bump_pending_ = true;
+                }
+                continue;
+            }
             if (it == surf_scratch_.by_key.end()) {
                 need_full_frame_inval = true;
                 continue;
@@ -6152,6 +6680,12 @@ private:
             engine_.invalidate_frame_cache();  // affected frame_keys_
         }
         if (bumps > 0u || need_full_frame_inval) {
+            invalidate_same_frame_reuse();
+        }
+        note_pose_frame(scene_scratch_, surf_scratch_, win, /*missed=*/pose_reqs != 0u, 0u, pose_reqs);
+        if (pose_salt_bump_pending_) { // key drift / audit mismatch: every current pose key becomes unreachable
+            pose_salt_bump_pending_ = false;
+            bump_pose_salt();
             invalidate_same_frame_reuse();
         }
         return true;
@@ -6572,6 +7106,33 @@ private:
     std::atomic<bool>                  doc_te_active_{false};
     uint64_t                           doc_te_doc_id_     = 0ULL;
     uint64_t                           doc_te_sig_        = 0ULL;
+
+    // E82 pose-keyed 3D cache (UI thread only, except the *_cfg_ atomics).
+    std::atomic<bool>                  pose_enabled_cfg_{true};
+    std::atomic<uint32_t>              pose_vram_pct_cfg_{50u};
+    std::atomic<uint32_t>              pose_max_poses_cfg_{2048u};
+    std::atomic<uint32_t>              pose_audit_every_cfg_{0u};
+    bool                               pose_enabled_applied_   = false;
+    bool                               pose_arm_pending_       = false;
+    bool                               pose_audit_armed_       = false;
+    bool                               pose_audit_periodic_    = false;
+    bool                               pose_audit_logged_      = false;
+    bool                               pose_salt_bump_pending_ = false;
+    uint32_t                           pose_audit_arm_age_     = 0u;
+    uint32_t                           pose_audit_cursor_      = 0u;
+    uint32_t                           pose_hits_since_audit_  = 0u;
+    uint64_t                           pose_audit_cur_         = 0ULL;
+    uint64_t                           pose_salt_              = 1ULL;
+    uint64_t                           pose_doc_id_            = 0ULL;
+    uint64_t                           pose_dev_gen_           = 0ULL;
+    uint64_t                           pose_evict_seen_        = 0ULL;
+    uint64_t                           pre_pose_sig_           = 0ULL;
+    gp::ViewWindow                     pose_adm_win_{};
+    gp::PoseAdmission                  pose_admission_{};
+    std::unordered_map<uint64_t, uint64_t> pose_last_good_;   // stable_key -> page_key of the last fully shown pose
+    std::unordered_set<uint64_t>       pose_audited_;
+    std::vector<std::pair<uint64_t, uint64_t>> pose_before_;  // (stable_key, pose_key) before EnsureRendered
+    std::vector<uint32_t>              pose_px_;              // one 256x256 staging tile
 };
 
 } // namespace csp_turbo

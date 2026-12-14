@@ -135,7 +135,18 @@ struct PoolStats {
     uint64_t memo_pages_resident  = 0u;
     uint64_t memo_pages_evicted   = 0u;
     uint64_t vram_bytes_allocated = 0u;
+    // E82 pose cache (live values are filled by PagePool::stats()).
+    uint64_t pose_pages_resident  = 0u; // non-uniform pose pages in color slots
+    uint64_t pose_pages_uniform   = 0u; // uniform / empty pose tiles stored at zero VRAM (cumulative commits)
+    uint64_t poses_live           = 0u; // pose directory entries
+    uint64_t pose_evictions       = 0u; // whole poses evicted (LRU / directory cap)
+    uint64_t pose_commit_fail     = 0u; // pose tiles that found no slot (pool full / frozen admission)
+    uint64_t pose_cap_slots       = 0u; // gpu_playback_pose3d_vram_pct of the color slot capacity
+    uint64_t cel_pages_resident   = 0u; // non-uniform cel (2D / lazy / ProxyFx) pages in color slots
 };
+
+// E82 pose cache (Section 4.9): each color slot holds a cel page or a pose page; both are caches with a floor.
+enum class SlotClass : uint8_t { Cel = 0u, Pose = 1u };
 
 class PagePool final : public PageResolver {
 public:
@@ -198,6 +209,18 @@ public:
         bool              all_opaque  = false;
         bool              is_uniform  = false;
         bool              is_empty    = false;
+        SlotClass         klass       = SlotClass::Cel; // E82 pose cache: owner class (Section 4.9 floors)
+        ContentKey        content{};                    // pose pages: 128-bit hash of the committed pixels (audit)
+    };
+
+    // E82 pose cache: one directory entry per resident pose (UI thread mutates; workers find + touch last_frame).
+    struct PoseRec {
+        uint64_t              page_key   = 0ULL;
+        uint64_t              stable_key = 0ULL;
+        uint64_t              pose_key   = 0ULL;
+        RelaxedFrameStamp     last_frame{};   // touched by compile workers (relaxed atomic), read on the UI thread
+        std::vector<uint32_t> slots;          // color slot indices (slot.key is verified before freeing: a cel may steal one)
+        std::vector<PageKey>  uniform_keys;   // zero-VRAM uniform / empty tiles of this pose
     };
 
     struct MaskSlot {
@@ -363,6 +386,9 @@ public:
     // Check if (sid, lod, tile) is resident and valid against live TileIdentity!
     TilePageFacts resolve_color(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
         const SurfaceDesc* sd = cur_surfaces_ ? cur_surfaces_->get(sid) : nullptr;
+        // E82 pose cache (I-POSE-NOSTREAM / I-POSE-NOHOLE): exact pose page, or Stale with the last good pose.
+        // Never sets missing_want, so the compiler never emits a StreamWant for a pose surface.
+        if (sd && sd->is_pose_keyed()) return resolve_color_pose(*sd, want_lod, tile);
         // CspLazy Stale tiles: look up the last resident VRAM/uniform page by PageKey BEFORE probing live
         // TileIdentity (CSP clears bit 28 / frees tile blocks before EnsureRendered runs, so live_id mismatches
         // or peek_color_identity() returns false). Never flash transparent holes on deferred lazy tiles!
@@ -406,6 +432,174 @@ public:
             if (itu != uniform_map_.end() && itu->second.id == id) return true;
         }
         return false;
+    }
+
+    // ---- E82 pose cache (Section 4.13). UI thread only, no compile worker running (I-UI-ORDER). ----
+    static constexpr uint32_t kMinPoseVramPct  = 10u, kMaxPoseVramPct  = 90u,    kDefaultPoseVramPct  = 50u;
+    static constexpr uint32_t kMinPoseMaxPoses = 64u, kMaxPoseMaxPoses = 16384u, kDefaultPoseMaxPoses = 2048u;
+
+    static PageKey pose_page_pk(const SurfaceDesc& sd, Lod lod, TileXY tile) noexcept {
+        return PageKey{ pose_page_key(sd.stable_key, sd.pose_key), lod.k, 0u, tile.x, tile.y };
+    }
+
+    // Is the exact page of this pose tile resident? No LRU touch.
+    bool pose_color_resident(const SurfaceDesc& sd, Lod lod, TileXY tile) const noexcept {
+        if (!sd.is_pose_keyed()) return false;
+        const TileIdentity id = pose_tile_identity(sd, lod, tile);
+        TilePageFacts f{};
+        return try_hit_color_key(pose_page_pk(sd, lod, tile), &id, false, f);
+    }
+
+    // Audit (Section 4.8): the content hash stored with the resident pose page.
+    bool pose_content(const SurfaceDesc& sd, Lod lod, TileXY tile, ContentKey& out) const noexcept {
+        out = ContentKey{};
+        if (!sd.is_pose_keyed()) return false;
+        const TileIdentity id = pose_tile_identity(sd, lod, tile);
+        const PageKey pk = pose_page_pk(sd, lod, tile);
+        if (!color_map_.empty()) {
+            auto it = color_map_.find(pk);
+            if (it != color_map_.end()) {
+                const ColorSlot& cs = color_slots_[it->second];
+                if (cs.occupied && cs.klass == SlotClass::Pose && cs.id == id) { out = cs.content; return true; }
+            }
+        }
+        if (!uniform_map_.empty()) {
+            auto itu = uniform_map_.find(pk);
+            if (itu != uniform_map_.end() && itu->second.pose && itu->second.id == id) { out = itu->second.content; return true; }
+        }
+        return false;
+    }
+
+    // I-POSE-UI: commit one pose tile read right after EnsureRendered. Uniform / empty tiles cost no VRAM.
+    // allow_evict_pose = false (frozen admission): free room only, never evicts another pose.
+    bool commit_pose_color_tile(const SurfaceDesc& sd, Lod lod, TileXY tile, const TileReadMeta& meta,
+                                const uint32_t* bgra_256x256, ContentKey content, bool allow_evict_pose) noexcept {
+        if (!sd.is_pose_keyed() || !bgra_256x256) return false;
+        const uint64_t pgk = pose_page_key(sd.stable_key, sd.pose_key);
+        const PageKey pk{ pgk, lod.k, 0u, tile.x, tile.y };
+        const TileIdentity id = pose_tile_identity(sd, lod, tile);
+        const bool known = pose_dir_.find(pgk) != pose_dir_.end();
+        PoseRec* rec = find_or_add_pose(pgk, sd, allow_evict_pose);
+        if (!rec) { ++stats_.pose_commit_fail; return false; }
+        rec->last_frame = cur_frame_;
+        // A pose created by this call and left without a page (no slot) leaves the directory again.
+        auto drop_if_empty = [&]() noexcept {
+            if (known) return;
+            auto it_rec = pose_dir_.find(pgk);
+            if (it_rec != pose_dir_.end() && it_rec->second.slots.empty() && it_rec->second.uniform_keys.empty()) pose_dir_.erase(it_rec);
+        };
+
+        if (meta.all_empty || meta.uniform) {
+            auto it_old = color_map_.find(pk);
+            if (it_old != color_map_.end()) release_color_slot(it_old->second);
+            UniformEntry ue{};
+            ue.id           = id;
+            ue.uniform_bgra = meta.all_empty ? 0u : meta.uniform_bgra;
+            ue.id_hash      = pose_uniform_pixel_hash(meta.all_empty, ue.uniform_bgra);
+            ue.all_empty    = meta.all_empty;
+            ue.all_opaque   = !meta.all_empty && ((meta.uniform_bgra >> 24) == 255u);
+            ue.pose         = true;
+            ue.content      = content;
+            const bool fresh = (uniform_map_.find(pk) == uniform_map_.end());
+            uniform_map_[pk] = ue;
+            if (fresh) rec->uniform_keys.push_back(pk);
+            ++stats_.color_pages_uniform;
+            ++stats_.pose_pages_uniform;
+            return true;
+        }
+
+        uniform_map_.erase(pk);
+        uint32_t slot_idx = UINT32_MAX;
+        auto it = color_map_.find(pk);
+        if (it != color_map_.end() && color_slots_[it->second].occupied) {
+            slot_idx = it->second;
+        } else {
+            slot_idx = alloc_color_slot(SlotClass::Pose, allow_evict_pose);
+            if (slot_idx == UINT32_MAX) { ++stats_.pose_commit_fail; drop_if_empty(); return false; }
+        }
+        ColorSlot& cs = color_slots_[slot_idx];
+        if (!upload_color_slot(cs, bgra_256x256)) {
+            if (cs.occupied) release_color_slot(slot_idx);
+            ++stats_.pose_commit_fail;
+            drop_if_empty();
+            return false;
+        }
+        if (!cs.occupied) {
+            ++stats_.color_pages_resident;
+            ++pose_slots_live_;
+            rec->slots.push_back(slot_idx);
+        }
+        cs.occupied   = true;
+        cs.klass      = SlotClass::Pose;
+        cs.key        = pk;
+        cs.id         = id;
+        cs.content    = content;
+        cs.id_hash    = content.empty() ? hash_identity(id) : pose_content_pixel_hash(content);
+        cs.last_frame = cur_frame_;
+        cs.all_opaque = meta.all_opaque;
+        cs.is_uniform = false;
+        cs.is_empty   = false;
+        color_map_[pk] = slot_idx;
+        ++stats_.color_pages_uploaded;
+        return true;
+    }
+
+    void set_pose_limits(uint32_t vram_pct, uint32_t max_poses) noexcept {
+        pose_cap_pct_ = std::clamp<uint32_t>(vram_pct, kMinPoseVramPct, kMaxPoseVramPct);
+        max_poses_    = std::clamp<uint32_t>(max_poses, kMinPoseMaxPoses, kMaxPoseMaxPoses);
+    }
+    uint32_t pose_cap_pct()   const noexcept { return pose_cap_pct_; }
+    uint32_t pose_max_poses() const noexcept { return max_poses_; }
+    // Color slot capacity at the current headroom (allocated or not) and the class split of Section 4.9.
+    uint32_t color_slot_capacity() const noexcept {
+        return std::max<uint32_t>(static_cast<uint32_t>(color_slots_.size()), src_max_slices_total_ * kTilesPerSlice);
+    }
+    uint32_t pose_cap_slots()   const noexcept { return static_cast<uint32_t>((static_cast<uint64_t>(color_slot_capacity()) * pose_cap_pct_) / 100u); }
+    uint32_t pose_floor_slots() const noexcept { return pose_cap_slots() / 2u; }
+    uint32_t cel_floor_slots()  const noexcept { return color_slot_capacity() - pose_cap_slots(); }
+    uint32_t pose_slots_live()  const noexcept { return pose_slots_live_; }
+    uint32_t cel_slots_live()   const noexcept { return cel_slots_live_; }
+    size_t   poses_live()       const noexcept { return pose_dir_.size(); }
+    bool     pose_known(uint64_t page_key) const noexcept { return pose_dir_.find(page_key) != pose_dir_.end(); }
+    // Test seam: slot indices recorded for a pose (empty when unknown).
+    std::vector<uint32_t> debug_pose_slots(uint64_t page_key) const {
+        auto it = pose_dir_.find(page_key);
+        return (it != pose_dir_.end()) ? it->second.slots : std::vector<uint32_t>{};
+    }
+    bool debug_slot_is_pose(uint32_t idx) const noexcept {
+        return idx < color_slots_.size() && color_slots_[idx].occupied && color_slots_[idx].klass == SlotClass::Pose;
+    }
+    bool debug_uniform_present(const PageKey& k) const noexcept { return uniform_map_.find(k) != uniform_map_.end(); }
+
+    // I-POSE-EVICT: a pose leaves whole (its slots, each verified by slot.key, and every uniform entry).
+    void evict_pose(uint64_t page_key) noexcept {
+        auto it = pose_dir_.find(page_key);
+        if (it == pose_dir_.end()) return;
+        for (const uint32_t idx : it->second.slots) {
+            if (idx >= color_slots_.size()) continue;
+            const ColorSlot& cs = color_slots_[idx];
+            // A cel upload (or another pose) may have taken this slot since: free it only if it is still ours.
+            if (cs.occupied && cs.klass == SlotClass::Pose && cs.key.surface_key == page_key) release_color_slot(idx);
+        }
+        for (const PageKey& k : it->second.uniform_keys) {
+            auto itu = uniform_map_.find(k);
+            if (itu != uniform_map_.end() && itu->second.pose) uniform_map_.erase(itu);
+        }
+        pose_dir_.erase(it);
+        ++stats_.pose_evictions;
+    }
+
+    // Drops every pose page and pose uniform entry (feature off, teardown, tests). Cel pages stay.
+    void purge_poses() noexcept {
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(color_slots_.size()); ++i) {
+            if (color_slots_[i].occupied && color_slots_[i].klass == SlotClass::Pose) release_color_slot(i);
+        }
+        for (auto it = uniform_map_.begin(); it != uniform_map_.end();) {
+            if (it->second.pose) it = uniform_map_.erase(it);
+            else ++it;
+        }
+        pose_dir_.clear();
+        pose_slots_live_ = 0u;
     }
 
     TilePageFacts resolve_color_resident(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept {
@@ -705,9 +899,7 @@ public:
             // Release any old VRAM slot held by this key first
             auto it_old = color_map_.find(pk);
             if (it_old != color_map_.end()) {
-                color_slots_[it_old->second].occupied = false;
-                color_map_.erase(it_old);
-                if (stats_.color_pages_resident > 0u) --stats_.color_pages_resident;
+                release_color_slot(it_old->second);
             }
             UniformEntry ue{};
             ue.id           = meta.id;
@@ -728,32 +920,25 @@ public:
         if (it != color_map_.end()) {
             slot_idx = it->second;
         } else {
-            slot_idx = alloc_color_slot();
+            slot_idx = alloc_color_slot(SlotClass::Cel, true);
             if (slot_idx == UINT32_MAX) return false;
         }
 
         ColorSlot& cs = color_slots_[slot_idx];
-        const uint32_t arena = cs.ref.arena();
-        const uint32_t slice = cs.ref.slice();
-        const uint32_t sx    = cs.ref.slot_x();
-        const uint32_t sy    = cs.ref.slot_y();
-        if (arena >= kMaxSrcArenas || !src_tex_[arena] || !ctx_) return false;
-
-        D3D11_BOX box{};
-        box.left   = sx * 256u;
-        box.top    = sy * 256u;
-        box.front  = 0u;
-        box.right  = box.left + 256u;
-        box.bottom = box.top + 256u;
-        box.back   = 1u;
-        const UINT subres = D3D11CalcSubresource(0u, slice, 1u);
-        ctx_->UpdateSubresource(src_tex_[arena].get(), subres, &box, bgra_256x256, 256u * 4u, 0u);
+        if (!upload_color_slot(cs, bgra_256x256)) return false;
 
         if (!cs.occupied) {
             ++stats_.color_pages_resident;
+            ++cel_slots_live_;
         } else if (cs.key != pk) {
             color_map_.erase(cs.key);
         }
+        if (cs.occupied && cs.klass == SlotClass::Pose) { // defensive: a cel never reuses a live pose key
+            if (pose_slots_live_ > 0u) --pose_slots_live_;
+            ++cel_slots_live_;
+        }
+        cs.klass        = SlotClass::Cel;
+        cs.content      = ContentKey{};
         cs.occupied     = true;
         cs.key          = pk;
         cs.id           = meta.id;
@@ -827,7 +1012,14 @@ public:
         return memo_uav_;
     }
 
-    PoolStats stats() const noexcept { return stats_; }
+    PoolStats stats() const noexcept {
+        PoolStats s = stats_;
+        s.pose_pages_resident = pose_slots_live_;
+        s.cel_pages_resident  = cel_slots_live_;
+        s.poses_live          = pose_dir_.size();
+        s.pose_cap_slots      = pose_cap_slots();
+        return s;
+    }
 
     bool debug_lookup_color_key(PageRef ref, PageKey& out) const noexcept {
         for (const auto& cs : color_slots_) {
@@ -864,6 +1056,9 @@ public:
         uniform_map_.clear();
         color_free_next_ = 0u;
         color_clock_     = 0u;
+        pose_dir_.clear();      // E82 pose cache: every pose page died with the arenas
+        pose_slots_live_ = 0u;
+        cel_slots_live_  = 0u;
         mask_slots_.clear();
         mask_map_.clear();
         mask_free_next_  = 0u;
@@ -885,7 +1080,149 @@ private:
         uint32_t     uniform_bgra = 0u;
         bool         all_empty    = false;
         bool         all_opaque   = false;
+        bool         pose         = false; // E82 pose cache: owned by a PoseRec (evicted with its pose)
+        ContentKey   content{};            // pose tiles: content hash (audit)
     };
+
+    // Shared by cel and pose lookups. id == nullptr = any identity (stale lookup: is_opaque forced false).
+    bool try_hit_color_key(const PageKey& pk, const TileIdentity* id, bool touch, TilePageFacts& out) const noexcept {
+        if (!color_map_.empty()) {
+            auto it = color_map_.find(pk);
+            if (it != color_map_.end()) {
+                ColorSlot& cs = color_slots_[it->second];
+                if (cs.occupied && (!id || cs.id == *id)) {
+                    if (touch) cs.last_frame.touch(cur_frame_);
+                    out.ref        = cs.ref;
+                    out.is_opaque  = id ? cs.all_opaque : false;
+                    out.pixel_hash = cs.id_hash;
+                    return true;
+                }
+            }
+        }
+        if (!uniform_map_.empty()) {
+            auto itu = uniform_map_.find(pk);
+            if (itu != uniform_map_.end() && (!id || itu->second.id == *id)) {
+                const auto& ue = itu->second;
+                out.ref        = ue.all_empty ? PageRef::transparent() : PageRef::solid();
+                out.solid_bgra = ue.uniform_bgra;
+                out.is_uniform = true;
+                out.is_opaque  = id ? ue.all_opaque : false;
+                out.pixel_hash = ue.id_hash;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void touch_pose(uint64_t page_key) const noexcept {
+        auto it = pose_dir_.find(page_key);
+        if (it != pose_dir_.end()) const_cast<PoseRec&>(it->second).last_frame.touch(cur_frame_);
+    }
+
+    // I-POSE-NOSTREAM / I-POSE-NOHOLE: hit -> exact Ready fact; miss -> Stale with (in order) the last good pose at
+    // the same LOD, the last good pose at a coarser LOD, then transparent with missing_resident (first frame only).
+    TilePageFacts resolve_color_pose(const SurfaceDesc& sd, Lod want_lod, TileXY tile) const noexcept {
+        TilePageFacts out{};
+        const uint64_t pgk = pose_page_key(sd.stable_key, sd.pose_key);
+        const TileIdentity id = pose_tile_identity(sd, want_lod, tile);
+        if (try_hit_color_key(PageKey{ pgk, want_lod.k, 0u, tile.x, tile.y }, &id, true, out)) {
+            touch_pose(pgk);
+            out.state = TileState::Ready;
+            return out;
+        }
+        out = TilePageFacts{};
+        const uint64_t fbk = sd.pose_fallback_key;
+        if (fbk != 0ULL && fbk != pgk) {
+            if (try_hit_color_key(PageKey{ fbk, want_lod.k, 0u, tile.x, tile.y }, nullptr, true, out)) {
+                touch_pose(fbk);
+                out.pixel_hash      ^= 0x5354414C45504F53ULL; // "STALEPOS": never equal to an exact key
+                out.state            = TileState::Stale;
+                out.missing_want     = false;
+                out.missing_resident = false;
+                out.is_opaque        = false;
+                return out;
+            }
+            for (uint8_t s = 1u; static_cast<uint32_t>(want_lod.k) + s <= kMaxLod; ++s) {
+                const TileXY ct{ static_cast<int16_t>(tile.x >> s), static_cast<int16_t>(tile.y >> s) };
+                TilePageFacts anc{};
+                if (try_hit_color_key(PageKey{ fbk, static_cast<uint8_t>(want_lod.k + s), 0u, ct.x, ct.y }, nullptr, true, anc)) {
+                    touch_pose(fbk);
+                    anc.pixel_hash      ^= 0x5354414C45504F53ULL;
+                    anc.shift            = s;
+                    anc.state            = TileState::Stale;
+                    anc.missing_want     = false;
+                    anc.missing_resident = true;
+                    anc.is_opaque        = false;
+                    return anc;
+                }
+            }
+        }
+        out.state            = TileState::Stale;
+        out.missing_want     = false;
+        out.missing_resident = true;
+        out.is_opaque        = false;
+        return out;
+    }
+
+    bool upload_color_slot(const ColorSlot& cs, const uint32_t* bgra_256x256) noexcept {
+        const uint32_t arena = cs.ref.arena();
+        if (arena >= kMaxSrcArenas || !src_tex_[arena] || !ctx_) return false;
+        D3D11_BOX box{};
+        box.left   = cs.ref.slot_x() * 256u;
+        box.top    = cs.ref.slot_y() * 256u;
+        box.front  = 0u;
+        box.right  = box.left + 256u;
+        box.bottom = box.top + 256u;
+        box.back   = 1u;
+        const UINT subres = D3D11CalcSubresource(0u, cs.ref.slice(), 1u);
+        ctx_->UpdateSubresource(src_tex_[arena].get(), subres, &box, bgra_256x256, 256u * 4u, 0u);
+        return true;
+    }
+
+    // Frees one occupied color slot (map entry + class counters). The slot keeps its PageRef.
+    void release_color_slot(uint32_t idx) noexcept {
+        if (idx >= color_slots_.size()) return;
+        ColorSlot& cs = color_slots_[idx];
+        if (!cs.occupied) return;
+        auto it = color_map_.find(cs.key);
+        if (it != color_map_.end() && it->second == idx) color_map_.erase(it);
+        if (cs.klass == SlotClass::Pose) { if (pose_slots_live_ > 0u) --pose_slots_live_; }
+        else                             { if (cel_slots_live_ > 0u) --cel_slots_live_; }
+        if (stats_.color_pages_resident > 0u) --stats_.color_pages_resident;
+        cs.occupied = false;
+        cs.klass    = SlotClass::Cel;
+        cs.content  = ContentKey{};
+    }
+
+    // Directory entry of a pose, created on its first commit (capped at max_poses_: the LRU pose that was not
+    // touched this frame is evicted first; with frozen admission a full directory refuses).
+    PoseRec* find_or_add_pose(uint64_t page_key, const SurfaceDesc& sd, bool allow_evict_pose) noexcept {
+        auto it = pose_dir_.find(page_key);
+        if (it != pose_dir_.end()) return &it->second;
+        if (pose_dir_.size() >= max_poses_) {
+            if (!allow_evict_pose || !evict_lru_pose()) return nullptr;
+        }
+        PoseRec r{};
+        r.page_key   = page_key;
+        r.stable_key = sd.stable_key;
+        r.pose_key   = sd.pose_key;
+        r.last_frame = cur_frame_;
+        auto ins = pose_dir_.emplace(page_key, std::move(r));
+        return &ins.first->second;
+    }
+
+    // Evicts the least recently used pose whose pages were not touched in the current frame (I-POSE-EVICT).
+    bool evict_lru_pose() noexcept {
+        uint64_t best_key = 0ULL, best_frame = UINT64_MAX;
+        for (const auto& kv : pose_dir_) {
+            const uint64_t lf = kv.second.last_frame.load();
+            if (lf >= cur_frame_) continue;
+            if (lf < best_frame) { best_frame = lf; best_key = kv.first; }
+        }
+        if (best_frame == UINT64_MAX) return false;
+        evict_pose(best_key);
+        return true;
+    }
 
     bool try_hit_color_lod(const SurfaceDesc& sd, Lod lod, TileXY tile, TilePageFacts& out) const noexcept {
         TileIdentity live_id{};
@@ -902,66 +1239,15 @@ private:
             out.pixel_hash = 0x534F4C4944000000ULL ^ out.solid_bgra;
             return true;
         }
-        const PageKey pk{ sd.stable_key, lod.k, 0u, tile.x, tile.y };
-        // Check VRAM color atlas first (99%+ of occupied non-uniform tiles hit on first lookup!)
-        if (!color_map_.empty()) {
-            auto it = color_map_.find(pk);
-            if (it != color_map_.end()) {
-                ColorSlot& cs = color_slots_[it->second];
-                if (cs.occupied && cs.id == live_id) {
-                    cs.last_frame.touch(cur_frame_);
-                    out.ref        = cs.ref;
-                    out.is_opaque  = cs.all_opaque;
-                    out.pixel_hash = cs.id_hash;
-                    return true;
-                }
-            }
-        }
-        // Check zero-VRAM uniform cache only when populated
-        if (!uniform_map_.empty()) {
-            auto itu = uniform_map_.find(pk);
-            if (itu != uniform_map_.end() && itu->second.id == live_id) {
-                const auto& ue = itu->second;
-                out.ref        = ue.all_empty ? PageRef::transparent() : PageRef::solid();
-                out.solid_bgra = ue.uniform_bgra;
-                out.is_uniform = true;
-                out.is_opaque  = ue.all_opaque;
-                out.pixel_hash = ue.id_hash;
-                return true;
-            }
-        }
-        return false;
+        // VRAM color atlas first (99%+ of occupied non-uniform tiles hit on first lookup), then the uniform cache.
+        return try_hit_color_key(PageKey{ sd.stable_key, lod.k, 0u, tile.x, tile.y }, &live_id, true, out);
     }
 
     // Lookup last resident color page by PageKey alone (ignoring live TileIdentity mismatch or released CPU tile).
     bool try_hit_color_lod_stale(const SurfaceDesc& sd, Lod lod, TileXY tile, TilePageFacts& out) const noexcept {
-        const PageKey pk{ sd.stable_key, lod.k, 0u, tile.x, tile.y };
-        if (!color_map_.empty()) {
-            auto it = color_map_.find(pk);
-            if (it != color_map_.end()) {
-                ColorSlot& cs = color_slots_[it->second];
-                if (cs.occupied) {
-                    cs.last_frame.touch(cur_frame_);
-                    out.ref        = cs.ref;
-                    out.is_opaque  = false;
-                    out.pixel_hash = cs.id_hash ^ 0x5354414C454C4F44ULL;
-                    return true;
-                }
-            }
-        }
-        if (!uniform_map_.empty()) {
-            auto itu = uniform_map_.find(pk);
-            if (itu != uniform_map_.end()) {
-                const auto& ue = itu->second;
-                out.ref        = ue.all_empty ? PageRef::transparent() : PageRef::solid();
-                out.solid_bgra = ue.uniform_bgra;
-                out.is_uniform = true;
-                out.is_opaque  = false;
-                out.pixel_hash = ue.id_hash ^ 0x5354414C454C4F44ULL;
-                return true;
-            }
-        }
-        return false;
+        if (!try_hit_color_key(PageKey{ sd.stable_key, lod.k, 0u, tile.x, tile.y }, nullptr, true, out)) return false;
+        out.pixel_hash ^= 0x5354414C454C4F44ULL;
+        return true;
     }
 
     bool try_hit_mask_lod_stale(const SurfaceDesc& sd, Lod lod, TileXY tile, TilePageFacts& out) const noexcept {
@@ -1036,7 +1322,20 @@ private:
         return true;
     }
 
-    uint32_t alloc_color_slot() noexcept {
+    // Section 4.9 (I-POSE-EVICT): returns a free (unoccupied) slot for class `want`.
+    //   Pose: at pose_cap, evict the LRU pose whole (unless admission is frozen); then free slot, grow, and the
+    //         clock over unoccupied slots, untouched pose slots (not when frozen) and untouched cel slots while
+    //         cel slots exceed cel_floor.
+    //   Cel:  free slot, grow, then the clock over unoccupied slots, untouched cel slots and untouched pose slots
+    //         while pose slots exceed pose_floor.
+    // A page touched in the current frame is never evicted.
+    uint32_t alloc_color_slot(SlotClass want, bool allow_evict_pose) noexcept {
+        if (want == SlotClass::Pose) {
+            const uint32_t cap = pose_cap_slots();
+            while (pose_slots_live_ >= cap) {
+                if (!allow_evict_pose || !evict_lru_pose()) return UINT32_MAX;
+            }
+        }
         if (color_free_next_ < color_slots_.size()) {
             return color_free_next_++;
         }
@@ -1046,15 +1345,26 @@ private:
         // Budget reached -> Clock-LRU eviction (never evict a page touched in the current frame!)
         const uint32_t n = static_cast<uint32_t>(color_slots_.size());
         if (n == 0u) return UINT32_MAX;
+        const uint32_t cel_floor  = cel_floor_slots();
+        const uint32_t pose_floor = pose_floor_slots();
         for (uint32_t tries = 0u; tries < n; ++tries) {
             const uint32_t idx = (color_clock_ + tries) % n;
-            if (!color_slots_[idx].occupied || color_slots_[idx].last_frame.load() < cur_frame_) {
-                color_clock_ = (idx + 1u) % n;
-                if (color_slots_[idx].occupied) {
-                    ++stats_.color_pages_evicted;
+            const ColorSlot& cs = color_slots_[idx];
+            bool ok = !cs.occupied;
+            if (!ok && cs.last_frame.load() < cur_frame_) {
+                if (want == SlotClass::Pose) {
+                    ok = (cs.klass == SlotClass::Pose) ? allow_evict_pose : (cel_slots_live_ > cel_floor);
+                } else {
+                    ok = (cs.klass == SlotClass::Cel) || (pose_slots_live_ > pose_floor);
                 }
-                return idx;
             }
+            if (!ok) continue;
+            color_clock_ = (idx + 1u) % n;
+            if (cs.occupied) {
+                ++stats_.color_pages_evicted;
+                release_color_slot(idx);
+            }
+            return idx;
         }
         return UINT32_MAX;
     }
@@ -1169,6 +1479,12 @@ private:
     std::unordered_map<PageKey, UniformEntry, PageKeyHash> uniform_map_;
     uint32_t                  color_free_next_ = 0u;
     uint32_t                  color_clock_     = 0u;
+    // E82 pose cache (Section 4.9 / 4.13): directory mutated on the UI thread only; class counters.
+    std::unordered_map<uint64_t, PoseRec> pose_dir_;
+    uint32_t                  pose_slots_live_ = 0u;
+    uint32_t                  cel_slots_live_  = 0u;
+    uint32_t                  pose_cap_pct_    = kDefaultPoseVramPct;
+    uint32_t                  max_poses_       = kDefaultPoseMaxPoses;
 
     GpuTex                    mask_tex_{};
     ID3D11ShaderResourceView* mask_srv_ = nullptr;
@@ -1398,6 +1714,23 @@ public:
         if (!ready_ || !bgra_256x256 || !sd.is_proxy_fx()) return false;
         return pool_.commit_color_tile(sd, lod, tile, meta, bgra_256x256);
     }
+
+    // E82 pose cache (UI thread between wait_preplan_done() and kick_async_preplan(), I-UI-ORDER / I-POSE-UI).
+    bool pose_color_resident(const SurfaceDesc& sd, Lod lod, TileXY tile) const noexcept {
+        return ready_ && pool_.pose_color_resident(sd, lod, tile);
+    }
+    bool pose_content(const SurfaceDesc& sd, Lod lod, TileXY tile, ContentKey& out) const noexcept {
+        out = ContentKey{};
+        return ready_ && pool_.pose_content(sd, lod, tile, out);
+    }
+    bool commit_pose_color_tile(const SurfaceDesc& sd, Lod lod, TileXY tile, const TileReadMeta& meta,
+                                const uint32_t* bgra_256x256, ContentKey content, bool allow_evict_pose) noexcept {
+        if (!ready_ || !bgra_256x256 || !sd.is_pose_keyed()) return false;
+        return pool_.commit_pose_color_tile(sd, lod, tile, meta, bgra_256x256, content, allow_evict_pose);
+    }
+    void set_pose_limits(uint32_t vram_pct, uint32_t max_poses) noexcept { pool_.set_pose_limits(vram_pct, max_poses); }
+    void purge_poses() noexcept { pool_.purge_poses(); }
+    uint32_t pose_cap_slots() const noexcept { return pool_.pose_cap_slots(); }
 
     struct PreplannedFrame {
         struct StagedTile {

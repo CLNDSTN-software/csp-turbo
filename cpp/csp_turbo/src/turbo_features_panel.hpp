@@ -1610,6 +1610,9 @@ private:
         // (ids appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
         kWSecHeaderDblTapCollapse,
         kWChkExpDoubleTapHeaderCollapse,
+        // v1.0.4 Experimental (Performance / Animation playback): Engine 82 pose-keyed 3D cache in GPU memory
+        // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
+        kWChkExpGpuPlaybackPose3d,
     };
 
     enum EditId : int {
@@ -2563,14 +2566,18 @@ private:
             // 3. Animation playback
             {
                 const int on = (get_checkbox_value(kWChkExpGpuPlayback) ? 1 : 0) +
+                               (get_checkbox_value(kWChkExpGpuPlaybackPose3d) ? 1 : 0) +
                                (get_checkbox_value(kWChkPlayTimer) ? 1 : 0) +
                                (get_checkbox_value(kWChkPlayVsync) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpTimelineUiSuite) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpGpuTimeline) ? 1 : 0) +
                                (get_checkbox_value(kWChkExpFpsRenderDetails) ? 1 : 0);
-                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, 6, g0)) {
+                if (begin_section(kWSecPerfPlay, L"Animation playback", false, kWNone, on, 7, g0)) {
                     add_chk(kWChkExpGpuPlayback, L"GPU playback renderer", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"Composites animation frames on your GPU for instant playback without CPU pre-rendering. Turn off if a layer blends wrong or GPU memory is tight.", ix, y, iw, 22, 6);
+
+                    add_chk(kWChkExpGpuPlaybackPose3d, L"Keep 3D poses in GPU memory", ix, y, iw, true /* experimental */); y += 20;
+                    add_help(L"Replays animated 3D layers from GPU memory on later loops instead of re-rendering them. Turn off if a 3D layer shows an old pose.", ix, y, iw, 22, 6);
 
                     add_chk(kWChkExpGpuTimeline, L"GPU Timeline", ix, y, iw, true /* experimental */); y += 20;
                     add_help(L"Draws the Timeline on your GPU while you scrub, play, pan, zoom, or drag loop points. Turn off if the Timeline flickers or looks stale.", ix, y, iw, 22, 6);
@@ -2804,6 +2811,7 @@ private:
             case kWChkExpBicubicAvx2:              return live_ext().exp_bicubic_resample_avx2;
             case kWChkExpGpuBicubic:               return live_ext().exp_gpu_bicubic_resample;
             case kWChkExpGpuPlayback:              return live_ext().exp_gpu_playback;
+            case kWChkExpGpuPlaybackPose3d:        return live_ext().exp_gpu_playback_pose3d != 0;
             case kWChkExpGpuTimeline:              return live_ext().exp_gpu_timeline;
             case kWChkExpFpsRenderDetails:         return live_ext().exp_fps_render_details;
             case kWChkExpRotDoubleTap:             return live_ext().exp_rotate_double_tap_reset != 0;
@@ -2973,6 +2981,7 @@ private:
             case kWChkExpBicubicAvx2:              if (auto* e = live_ext_mut()) e->exp_bicubic_resample_avx2 = !e->exp_bicubic_resample_avx2; break;
             case kWChkExpGpuBicubic:               if (auto* e = live_ext_mut()) e->exp_gpu_bicubic_resample = !e->exp_gpu_bicubic_resample; break;
             case kWChkExpGpuPlayback:              if (auto* e = live_ext_mut()) e->exp_gpu_playback = !e->exp_gpu_playback; break;
+            case kWChkExpGpuPlaybackPose3d:        if (auto* e = live_ext_mut()) e->exp_gpu_playback_pose3d = e->exp_gpu_playback_pose3d ? 0 : 1; break;
             case kWChkExpGpuTimeline:              if (auto* e = live_ext_mut()) e->exp_gpu_timeline = !e->exp_gpu_timeline; break;
             case kWChkExpFpsRenderDetails:         if (auto* e = live_ext_mut()) e->exp_fps_render_details = !e->exp_fps_render_details; break;
             case kWChkExpRotDoubleTap:             if (auto* e = live_ext_mut()) e->exp_rotate_double_tap_reset = e->exp_rotate_double_tap_reset ? 0u : 1u; break;

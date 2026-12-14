@@ -5,6 +5,7 @@
 #include "gp_lut.hpp"
 #include "gp_homography.hpp"            // PR 4: LayerHomography3x3
 #include "../composite_tile_cache.hpp" // LayerAffine2x3, DualHasher128
+#include "../pose3d_key.hpp"           // E82 pose cache: canonical_frame_key_from_bits, PoseMix
 
 #include <algorithm>
 #include <cstddef>
@@ -517,6 +518,19 @@ private:
 static constexpr uint8_t kLazyAlwaysEnsure = 1u; // animated cache (keyframes / animated 3D): clean bits may lag
                                                  // the current frame -> EnsureRendered every frame (CSP decides)
 static constexpr uint8_t kLazyFullCanvas   = 2u; // dirty bounds unknown (3D): logical occupancy = full grid
+static constexpr uint8_t kLazyPoseKeyed    = 4u; // E82 pose cache: color pixels are a function of pose_key (VRAM pages)
+
+// E82 pose cache (I-POSE-ID): PagePool surface key of one pose of one surface. Mixed, never 0.
+inline uint64_t pose_page_key(uint64_t stable_key, uint64_t pose_key) noexcept {
+    uint64_t z = stable_key ^ 0x504F534550414745ULL; // "POSEPAGE"
+    z ^= (pose_key << 21) | (pose_key >> 43);
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    z ^= pose_key * 0xD6E8FEB86659FD93ULL;
+    return z ? z : 1ULL;
+}
 
 struct SurfaceDesc {
     uint64_t         stable_key = 0ULL; // mipmap ptr or offscreen ptr
@@ -547,8 +561,18 @@ struct SurfaceDesc {
     uint8_t          fx_src_levels = 0u; // native mip levels of the layer's own [layer+0xB8] chain (CompositeLayerFx mip)
     int16_t          fx_halo[kMaxLod + 1u]{}; // fx_halo_px() per LOD
 
+    // E82 pose cache (animated 3D CspLazy color surfaces): pixels are a pure function of pose_key and live only
+    // in PagePool (never streamed). pose_fallback_key = page key of the last pose fully shown (Stale display).
+    uint64_t         pose_key          = 0ULL; // 0 = not pose-keyed
+    uint64_t         pose_fallback_key = 0ULL;
+
     bool is_lazy() const noexcept { return origin == SurfaceOrigin::CspLazy; }
     bool is_proxy_fx() const noexcept { return origin == SurfaceOrigin::ProxyFx; }
+    bool is_pose_keyed() const noexcept {
+        return origin == SurfaceOrigin::CspLazy && !is_mask && pose_key != 0ULL && (lazy_flags & kLazyPoseKeyed) != 0u;
+    }
+    // PagePool surface key: a pose page is found by (stable_key, pose_key); every other surface by stable_key.
+    uint64_t page_key() const noexcept { return is_pose_keyed() ? pose_page_key(stable_key, pose_key) : stable_key; }
 
     bool tile_occupied_at_lod(uint8_t lod, int32_t tx, int32_t ty) const noexcept {
         if (def_fill != 0u) return true;
@@ -595,6 +619,153 @@ struct SurfaceTable {
         return &descs[id.v];
     }
 };
+
+// ============================================================================
+// E82 pose-keyed 3D cache (pure; Section 4 of the pose cache design)
+// ============================================================================
+
+// I-POSE-ID: synthetic identity of one pose tile. No TileEntry pointer, no epoch: independent of CSP tile state.
+// Holds stable_key and pose_key in full, so a page-key collision between two poses is caught by the compare.
+inline TileIdentity pose_tile_identity(const SurfaceDesc& sd, Lod lod, TileXY t) noexcept {
+    TileIdentity id{};
+    id.te         = nullptr;
+    id.tb_ptr     = static_cast<uintptr_t>(sd.stable_key);
+    id.tb_ctrl    = static_cast<uintptr_t>(sd.pose_key);
+    id.epoch      = 0x504F534500000000ULL ^ (static_cast<uint64_t>(lod.k) << 40) ^
+                    (static_cast<uint64_t>(static_cast<uint16_t>(t.y)) << 16) ^ static_cast<uint64_t>(static_cast<uint16_t>(t.x));
+    id.format_sig = sd.levels[0].format_sig ^ 0x33444C59u; // "3DLY"
+    return id;
+}
+
+// Section 4.10: a uniform pose tile's pixel_hash comes from its colour (never the pose), so an empty or solid tile
+// keeps its root / scope key across poses and stays root-skipped. Empty tiles hash 0 (same as an absent tile).
+inline uint64_t pose_uniform_pixel_hash(bool all_empty, uint32_t bgra) noexcept {
+    if (all_empty) return 0ULL;
+    uint64_t z = 0x504F5345554E4900ULL ^ static_cast<uint64_t>(bgra); // "POSEUNI"
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    return z ? z : 1ULL;
+}
+
+// pixel_hash of a non-uniform pose page: derived from the 128-bit content hash of its committed pixels.
+inline uint64_t pose_content_pixel_hash(const ContentKey& c) noexcept {
+    uint64_t z = c.lo ^ (c.hi * 0x9E3779B97F4A7C15ULL) ^ 0x504F534550495850ULL; // "POSEPIXP"
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    return z ? z : 1ULL;
+}
+
+enum class PoseKeyMode : uint8_t { None = 0u, Frame = 1u, Xf = 2u };
+
+// decide_pose_key() rejection reasons (PoseKeyDecision::reject).
+enum PoseKeyReject : uint8_t {
+    kPoseRejNone     = 0u,
+    kPoseRejDisabled = 1u,
+    kPoseRejNot3d    = 2u,
+    kPoseRejStatic   = 3u,
+    kPoseRejMask     = 4u,
+    kPoseRejBypass   = 5u,
+    kPoseRejCensus   = 6u,
+    kPoseRejNoFrame  = 7u,
+};
+
+struct PoseKeyInputs {
+    bool      enabled = false, is_3d = false, always_ensure = false, is_mask = false;
+    bool      bypass_live_edit = false, census = false;
+    bool      own_840 = true, anc_or_83f = false;
+    uint64_t  xf_hash = 0ULL;                 // 0 = not usable
+    uint64_t  frame_bits = 0ULL; bool frame_valid = false; // raw timeline frame bits (canonicalized by decide_pose_key)
+    uint64_t  doc_id = 0ULL; int32_t canvas_w = 0, canvas_h = 0;
+    uintptr_t layer_ptr = 0u, layer_ctrl = 0u, cache_mipmap = 0u, chain_ctrl = 0u;
+    int32_t   l0_w = 0, l0_h = 0; uint32_t format_sig = 0u;
+    int32_t   cache_ox = 0, cache_oy = 0, off[4]{};
+    uint64_t  edit_epoch_3d = 0ULL, pose_salt = 0ULL;
+};
+
+struct PoseKeyDecision {
+    PoseKeyMode mode     = PoseKeyMode::None;
+    uint64_t    pose_key = 0ULL;
+    uint8_t     reject   = kPoseRejNone;
+};
+
+// Pure and total. Key mode follows Engine 38 exactly: Xf when the layer has no own 0x0840, an ancestor / 0x083F
+// keys it and the chained 0x0834 hash is usable; Frame otherwise. Prefer Speed playback hands CSP raw wall-clock
+// fractional frames (14.0318 on one loop, 14.0842 on the next): frame_bits is snapped to the integer frame CSP
+// evaluates (pose3d::canonical_frame_key_from_bits) BEFORE hashing, so loop replays produce the same pose_key.
+inline PoseKeyDecision decide_pose_key(const PoseKeyInputs& in) noexcept {
+    PoseKeyDecision d{};
+    if (!in.enabled)          { d.reject = kPoseRejDisabled; return d; }
+    if (!in.is_3d)            { d.reject = kPoseRejNot3d;    return d; }
+    if (!in.always_ensure)    { d.reject = kPoseRejStatic;   return d; }
+    if (in.is_mask)           { d.reject = kPoseRejMask;     return d; }
+    if (in.census)            { d.reject = kPoseRejCensus;   return d; }
+    if (in.bypass_live_edit)  { d.reject = kPoseRejBypass;   return d; }
+    const bool use_xf = !in.own_840 && in.anc_or_83f && in.xf_hash != 0ULL;
+    uint64_t frame_key = Timeline3DState::kNoFrame;
+    if (!use_xf) {
+        frame_key = pose3d::canonical_frame_key_from_bits(in.frame_valid ? in.frame_bits : Timeline3DState::kNoFrame,
+                                                          Timeline3DState::kNoFrame);
+        if (frame_key == Timeline3DState::kNoFrame) { d.reject = kPoseRejNoFrame; return d; }
+    }
+    d.mode = use_xf ? PoseKeyMode::Xf : PoseKeyMode::Frame;
+    pose3d::PoseMix h;
+    h.add_u64(0x504F534533444B31ULL); // "POSE3DK1" (key version)
+    h.add_u32(static_cast<uint32_t>(d.mode));
+    h.add_u64(in.doc_id);
+    h.add_u32(static_cast<uint32_t>(in.canvas_w));
+    h.add_u32(static_cast<uint32_t>(in.canvas_h));
+    h.add_u64(static_cast<uint64_t>(in.layer_ptr));
+    h.add_u64(static_cast<uint64_t>(in.layer_ctrl));
+    h.add_u64(static_cast<uint64_t>(in.cache_mipmap));
+    h.add_u64(static_cast<uint64_t>(in.chain_ctrl));
+    h.add_u32(static_cast<uint32_t>(in.l0_w));
+    h.add_u32(static_cast<uint32_t>(in.l0_h));
+    h.add_u32(in.format_sig);
+    h.add_u32(static_cast<uint32_t>(in.cache_ox));
+    h.add_u32(static_cast<uint32_t>(in.cache_oy));
+    for (int i = 0; i < 4; ++i) h.add_u32(static_cast<uint32_t>(in.off[i]));
+    h.add_u64(use_xf ? in.xf_hash : frame_key);
+    h.add_u64(in.edit_epoch_3d);
+    h.add_u64(in.pose_salt);
+    d.pose_key = h.finish_nonzero();
+    return d;
+}
+
+// I-POSE-UI (Section 4.6 step 4): pages of a pose may be committed after EnsureRendered only when the rebuilt
+// surface is still pose-keyed with the key remembered before the call. Anything else is a key drift.
+inline bool pose_commit_allowed(uint64_t pose_key_before, const SurfaceDesc* after) noexcept {
+    return after != nullptr && after->is_pose_keyed() && pose_key_before != 0ULL && after->pose_key == pose_key_before;
+}
+
+// Section 4.9 thrash guard. When a loop is longer than the cache, LRU evicts exactly the pose needed next and
+// nothing ever hits: over a sliding window of frames with high pose evictions and a hit ratio under 25%,
+// admission freezes (new poses only take free room, never evict a pose), so the frames that fit hit on every
+// replay. Unfrozen by pose_admission_reset() on session arm, salt bump, or a window / LOD change.
+struct PoseAdmission {
+    uint32_t window      = 0u; // frames noted in the current window
+    uint32_t hit_frames  = 0u;
+    uint32_t miss_frames = 0u;
+    uint32_t evictions   = 0u;
+    bool     frozen      = false;
+};
+static constexpr uint32_t kPoseAdmissionWindow = 32u;
+
+constexpr bool pose_admit_evict(const PoseAdmission& a) noexcept { return !a.frozen; }
+
+inline void pose_admission_note(PoseAdmission& a, bool frame_hit, uint32_t evicted, uint32_t poses_live) noexcept {
+    ++a.window;
+    if (frame_hit) ++a.hit_frames; else ++a.miss_frames;
+    a.evictions += evicted;
+    if (a.window < kPoseAdmissionWindow) return;
+    const uint32_t total = a.hit_frames + a.miss_frames;
+    const uint32_t evict_high = std::max<uint32_t>(4u, poses_live / 2u);
+    if (!a.frozen && a.evictions >= evict_high && a.hit_frames * 4u < total) a.frozen = true;
+    a.window = a.hit_frames = a.miss_frames = a.evictions = 0u; // slide (frozen stays until an explicit reset)
+}
+
+inline void pose_admission_reset(PoseAdmission& a) noexcept { a = PoseAdmission{}; }
 
 enum class NodeKind : uint8_t {
     Raster            = 0u,

@@ -338,10 +338,21 @@ struct TurboConfigExt {
     // v1.0.4 (Performance / Engine 82): memo arena share of the PagePool headroom, percent (15..60, default 33 =
     // one third). Takes effect at the next engine init. Appended strictly at the tail (not in the Gen-0 signature).
     int32_t  gpu_playback_memo_share_pct    = 33;
+    // v1.0.4 Experimental (Performance / Animation playback): Engine 82 pose-keyed 3D cache in GPU memory.
+    // Appended strictly at the tail (not in the Gen-0 signature).
+    int32_t  exp_gpu_playback_pose3d         = 1;    // 1=ON (experimental default), 0=OFF
+    int32_t  gpu_playback_pose3d_vram_pct    = 50;   // 10..90: share of the GPU color pages 3D poses may use (half is their floor)
+    int32_t  gpu_playback_pose3d_max_poses   = 2048; // 64..16384: pose directory cap
+    int32_t  gpu_playback_pose3d_audit_every = 0;    // 0..100000: extra audit every N hit frames (0 = arm audit only)
 };
 static_assert(offsetof(TurboConfigExt, gpu_playback_memo_share_pct) == 840u,
               "gpu_playback_memo_share_pct must be appended at the TurboConfigExt tail");
-static_assert(sizeof(TurboConfigExt) == 844u, "TurboConfigExt size unexpected");
+static_assert(offsetof(TurboConfigExt, exp_gpu_playback_pose3d) == 844u,
+              "exp_gpu_playback_pose3d must be appended at the TurboConfigExt tail");
+static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected");
+static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size unexpected");
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
 
@@ -1092,6 +1103,14 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_lut_vram_mb", 32, ini_path), 8, 256));
     ext.gpu_playback_memo_share_pct    = static_cast<int32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_memo_share_pct", 33, ini_path), 15, 60));
+    ext.exp_gpu_playback_pose3d        =
+        (GetPrivateProfileIntW(L"csp_turbo", L"exp_gpu_playback_pose3d", 1, ini_path) != 0) ? 1 : 0;
+    ext.gpu_playback_pose3d_vram_pct   = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_pose3d_vram_pct", 50, ini_path), 10, 90));
+    ext.gpu_playback_pose3d_max_poses  = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_pose3d_max_poses", 2048, ini_path), 64, 16384));
+    ext.gpu_playback_pose3d_audit_every = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_pose3d_audit_every", 0, ini_path), 0, 100000));
     ext.exp_dim_empty_layer_eye        = GetPrivateProfileIntW(L"csp_turbo", L"exp_dim_empty_layer_eye", 1, ini_path) != 0;
     ext.shift_line_angle_snap          = GetPrivateProfileIntW(L"csp_turbo", L"shift_line_angle_snap", 1, ini_path) != 0;
     ext.shift_line_snap_mod            = static_cast<uint32_t>(std::clamp<int>(
@@ -1321,6 +1340,10 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("gpu_playback_mat_budget_ms",          std::min<uint32_t>(ext->gpu_playback_mat_budget_ms, 16u));
         add_u32 ("gpu_playback_lut_vram_mb",            std::clamp<uint32_t>(ext->gpu_playback_lut_vram_mb, 8u, 256u));
         add_u32 ("gpu_playback_memo_share_pct",         static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_memo_share_pct, 15, 60)));
+        add_u32 ("exp_gpu_playback_pose3d",             ext->exp_gpu_playback_pose3d != 0 ? 1u : 0u);
+        add_u32 ("gpu_playback_pose3d_vram_pct",        static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_pose3d_vram_pct, 10, 90)));
+        add_u32 ("gpu_playback_pose3d_max_poses",       static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_pose3d_max_poses, 64, 16384)));
+        add_u32 ("gpu_playback_pose3d_audit_every",     static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_pose3d_audit_every, 0, 100000)));
         add_bool("exp_dim_empty_layer_eye",             ext->exp_dim_empty_layer_eye);
         add_bool("shift_line_angle_snap",               ext->shift_line_angle_snap);
         add_u32 ("shift_line_snap_mod",                 std::min<uint32_t>(ext->shift_line_snap_mod, 1u));

@@ -3744,6 +3744,9 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
         g_cfg_ext.gpu_playback_mat_budget_ms,
         g_cfg_ext.gpu_playback_memo_share_pct
     );
+    g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
+        g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
+        g_cfg_ext.gpu_playback_pose3d_audit_every);
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
         shift_line_pressure_engine().cancel_deferred();
@@ -3835,6 +3838,9 @@ static void request_gp_configure_on_ui_thread() noexcept {
             g_cfg_ext.gpu_playback_mat_budget_ms,
             g_cfg_ext.gpu_playback_memo_share_pct
         );
+        g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
+            g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
+            g_cfg_ext.gpu_playback_pose3d_audit_every);
     } else {
         g_pending_ui_gp_reconfig.store(true, std::memory_order_release);
         wake_ui_thread_for_pending_sync();
@@ -4055,6 +4061,10 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     if (prev_gpu_playback != g_cfg_ext.exp_gpu_playback) {
         request_gp_configure_on_ui_thread();
     }
+    // E82 pose cache settings are atomics applied on the UI thread at the next paint (any thread may set them).
+    g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
+        g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
+        g_cfg_ext.gpu_playback_pose3d_audit_every);
     if (prev_pan_cache != g_cfg.exp_panning_folder_cache) {
         g_comp_cache.clear();
         request_clear_caches_on_ui_thread();
@@ -8268,6 +8278,9 @@ static void commit_prefs_from_ui(
             g_cfg_ext.gpu_playback_mat_budget_ms,
             g_cfg_ext.gpu_playback_memo_share_pct
         );
+        g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
+            g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
+            g_cfg_ext.gpu_playback_pose3d_audit_every);
         refresh_title_tag();
     }
 
@@ -13090,6 +13103,9 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     g_cfg_ext.gpu_playback_mat_budget_ms,
                     g_cfg_ext.gpu_playback_memo_share_pct
                 );
+                g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
+                    g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
+                    g_cfg_ext.gpu_playback_pose3d_audit_every);
             }
             const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
             const uint64_t tog_now  = g_stats.toggle_count.load(std::memory_order_acquire);
@@ -14188,6 +14204,26 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_memo_exhausted_frames.load(std::memory_order_relaxed)),
                 gs.gp_memo_need_last.load(std::memory_order_relaxed),
                 gs.gp_hint_y_strips.load(std::memory_order_relaxed));
+            std::fprintf(f, "e82_pose3d: layers=%u mode(frame=%u xf=%u) hit_frames=%llu miss_frames=%llu tiles(hit=%llu commit=%llu uniform=%llu) poses=%u slots=%u/%u evict=%llu frozen=%u commit_fail=%llu key_drift=%llu audit(ok=%llu bad=%llu) bypass=%llu salt=%llu\n",
+                gs.gp_pose_layers_last.load(std::memory_order_relaxed),
+                gs.gp_pose_mode_frame_last.load(std::memory_order_relaxed),
+                gs.gp_pose_mode_xf_last.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_pose_hit_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_miss_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_tiles_hit.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_tiles_commit.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_tiles_uniform.load(std::memory_order_relaxed)),
+                gs.gp_pose_poses_live.load(std::memory_order_relaxed),
+                gs.gp_pose_slots_live.load(std::memory_order_relaxed),
+                gs.gp_pose_slots_cap.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_pose_evictions.load(std::memory_order_relaxed)),
+                gs.gp_pose_frozen.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_pose_commit_fail.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_key_drift.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_audit_ok.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_audit_bad.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_bypass.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_salt.load(std::memory_order_relaxed)));
         }
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
@@ -16275,6 +16311,9 @@ static void initialize_once() {
         g_cfg_ext.gpu_playback_mat_budget_ms,
         g_cfg_ext.gpu_playback_memo_share_pct
     );
+    g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
+        g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
+        g_cfg_ext.gpu_playback_pose3d_audit_every);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
     g_smart_fill.init(base);
@@ -18489,6 +18528,9 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
         g_cfg_ext.gpu_playback_mat_budget_ms,
         g_cfg_ext.gpu_playback_memo_share_pct
     );
+    g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
+        g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
+        g_cfg_ext.gpu_playback_pose3d_audit_every);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
     g_unpremul_3d.init(base);
