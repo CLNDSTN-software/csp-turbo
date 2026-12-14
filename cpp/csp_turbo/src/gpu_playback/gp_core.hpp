@@ -1879,7 +1879,7 @@ struct ScopeEmitter {
                     if (f.state == TileState::Stale) {
                         note_stale(plan, ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) });
                         tile_exact = false;
-                        if (f.ref.is_transparent()) any_missing_src = true;
+                        if (f.ref.is_transparent() || f.shift > 0u) any_missing_src = true;
                     } else if (f.missing_want) {
                         plan.wants.push_back(StreamWant{ ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) }, prio });
                         tile_exact = false;

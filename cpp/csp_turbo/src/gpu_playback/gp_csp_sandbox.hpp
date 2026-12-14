@@ -1331,6 +1331,8 @@ inline bool mat_batch_canvas_rect(const SurfaceDesc& sd, const MatBatch& b, int3
 
 // Coalesced, budgeted UI-thread materialization (I-UI-ORDER). At least one batch always runs for the
 // current paint; later batches past `budget_us` are deferred (Stale -> retried next frame).
+// When `rr_cursor` is supplied, iteration starts at `(*rr_cursor) % batches.size()` and advances by
+// `batches_run` so multi-layer scenes that exceed the budget rotate fairly instead of starving batches[1..N].
 template <typename NowUsFn>
 MaterializeResult run_lazy_materialize(
     const UiThreadToken&            ui,
@@ -1340,7 +1342,8 @@ MaterializeResult run_lazy_materialize(
     CspSandbox&                     sandbox,
     void*                           mask_renderer,
     uint32_t                        budget_us,
-    NowUsFn&&                       now_us
+    NowUsFn&&                       now_us,
+    uint32_t*                       rr_cursor = nullptr
 ) noexcept {
     MaterializeResult res{};
     if (reqs.empty()) return res;
@@ -1352,9 +1355,12 @@ MaterializeResult run_lazy_materialize(
     }
     std::vector<MatBatch> batches;
     coalesce_mat_reqs(reqs, batches);
+    const size_t n_batches = batches.size();
+    const size_t start_idx = (rr_cursor && n_batches > 1u) ? (static_cast<size_t>(*rr_cursor) % n_batches) : 0u;
     const uint64_t t0 = now_us();
     uint32_t batches_run = 0u;
-    for (const MatBatch& b : batches) {
+    for (size_t k = 0u; k < n_batches; ++k) {
+        const MatBatch& b = batches[(start_idx + k) % n_batches];
         const SurfaceDesc* sd = surfaces.get(b.sid);
         const bool over = batches_run > 0u && (now_us() - t0) >= budget_us;
         int32_t rect[4]{};
@@ -1381,6 +1387,9 @@ MaterializeResult run_lazy_materialize(
         ++res.calls;
         res.tiles_done += b.tiles;
         res.touched.push_back(MaterializeResult::Touched{ b.sid, sd->stable_key, b.lod, b.tx0, b.ty0, b.tx1, b.ty1 });
+    }
+    if (rr_cursor && n_batches > 1u && batches_run > 0u) {
+        *rr_cursor = static_cast<uint32_t>((start_idx + batches_run) % n_batches);
     }
     // Everything not materialized (budget, refusal, fault) stays Stale and is retried next frame.
     res.tiles_deferred = static_cast<uint32_t>(reqs.size()) - std::min<uint32_t>(res.tiles_done, static_cast<uint32_t>(reqs.size()));

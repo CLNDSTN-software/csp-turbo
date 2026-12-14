@@ -291,17 +291,19 @@ inline constexpr bool is_vp_params_presentable(const GpuViewportFrameParams& p) 
 }
 
 // 2. Materialize budget per interactive mode: PanZoom gets >= 80ms one-shot (reused across dozens of
-//    pan frames); Scrub at preview LOD >= 1 gets >= 24ms so all active 3D layers materialize in one
-//    frame (0 deferral, exact=true, full reuse/preplan); Playback keeps the user/default budget.
+//    pan frames); Scrub gets >= 24ms so active 3D layers materialize cleanly; Playback gets >= 40ms
+//    (one 24fps frame) so multi-layer 3D scenes materialize all layers without starving layers 2..N
+//    and warm E51v4 so subsequent loop frames hit in <0.2ms.
 inline constexpr uint32_t compute_lazy_mat_budget_ms(
     uint32_t cfg_ms,
     bool     is_pan_zoom,
     bool     is_scrub,
     uint8_t  lod_k
 ) noexcept {
+    (void)lod_k;
     if (is_pan_zoom) return (cfg_ms > 80u) ? cfg_ms : 80u;
-    if (is_scrub && lod_k >= 1u) return (cfg_ms > 24u) ? cfg_ms : 24u;
-    return (cfg_ms >= 1u) ? cfg_ms : 1u;
+    if (is_scrub)    return (cfg_ms > 24u) ? cfg_ms : 24u;
+    return (cfg_ms > 40u) ? cfg_ms : 40u;
 }
 
 // 3. Two-tier idle reclaim: heavy VRAM frees at 45s idle (5s under pressure), while the lightweight
@@ -1090,6 +1092,7 @@ public:
         ensured_rects_.shrink_to_fit();
         ensured_gen_      = 0ULL;
         ensured_tile_seq_ = 0ULL;
+        mat_rr_cursor_    = 0u;
         mat_ctx_          = MatContext{};
     }
 
@@ -1116,7 +1119,7 @@ public:
             return static_cast<uint64_t>((q.QuadPart * 1000000LL) / s_freq);
         };
         return gp::run_lazy_materialize(ui, *mat_ctx_.scene, *mat_ctx_.surfaces, reqs, *mat_ctx_.sandbox,
-                                        mat_ctx_.mask_renderer, mat_ctx_.budget_us, now_us);
+                                        mat_ctx_.mask_renderer, mat_ctx_.budget_us, now_us, &mat_rr_cursor_);
     }
 
     // I-MAT-INVAL: bump the epoch of every TileEntry at level k >= start_k under a touched tile rect.
@@ -1782,6 +1785,7 @@ private:
     std::vector<EnsuredRect> ensured_rects_;
     uint64_t                 ensured_gen_       = 0ULL;
     uint64_t                 ensured_tile_seq_  = 0ULL;
+    uint32_t                 mat_rr_cursor_     = 0u;
     MatContext               mat_ctx_{};
 };
 
@@ -4459,6 +4463,32 @@ public:
         preplan_cv_.notify_one();
         stats.async_preplan_kicks.fetch_add(1, std::memory_order_relaxed);
         (void)presenter;
+    }
+
+    // Skip secondary views (Navigator / Sub View) even when main-canvas BypassCpuPaint already set
+    // tl_gpu_vp.active earlier in the same WM_PAINT, preventing secondary CPU paints from polluting
+    // active GPU viewport overlay capture.
+    bool try_skip_secondary_while_gpu_vp_active(
+        void* self, void* canvas_dc, const int32_t* dirty_cli_rect, void* win_off
+    ) noexcept {
+        if (!self || !canvas_dc || !dirty_cli_rect || !scene_reader_.ready() || !is_playing_or_armed()) return false;
+        CspSceneReader::ViewSnapshot snap{};
+        uint32_t snap_fail = 0u;
+        const bool snap_ok = scene_reader_.capture_view_snapshot_seh(self, canvas_dc, dirty_cli_rect, win_off, snap, snap_fail);
+        struct SnapGuard {
+            const CspSceneReader* r;
+            CspSceneReader::ViewSnapshot* s;
+            ~SnapGuard() noexcept { r->release_snapshot(*s); }
+        } sguard{ &scene_reader_, &snap };
+        const uint64_t doc_id = snap_ok ? reinterpret_cast<uint64_t>(snap.canvas_model) : 0ULL;
+        if (should_e82_skip_secondary(
+                snap_ok, snap.is_main_view, true,
+                doc_id, session_.doc_id, win_off, self,
+                last_main_renderer_.load(std::memory_order_acquire))) {
+            stats.navigator_skips.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
     }
 
     template <typename PoolT>
