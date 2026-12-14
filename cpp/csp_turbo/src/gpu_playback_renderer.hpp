@@ -14,16 +14,19 @@
 #include "d3d11_flip_presenter.hpp"
 #include "gpu_bicubic_resample.hpp"
 #include "gpu_playback/gp_csp_sandbox.hpp"
+#include "gpu_playback/gp_mat_ahead.hpp"
 #include "gpu_playback/gp_engine.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -324,6 +327,8 @@ struct E82NodeKfInputs {
     int32_t        cache_off_x           = 0;     // [layer+0x188]
     int32_t        cache_off_y           = 0;     // [layer+0x18C]
     LayerAffine2x3 local_xf              = LayerAffine2x3::identity();
+    bool           kf_is_homography      = false; // PR 4: decoded projective (mode 2/3) xf, local_h valid
+    gp::LayerHomography3x3 local_h{};             // PR 4: forward projective map of the 0x0834 / 0x0064 xf
 };
 
 struct E82NodeKfResult {
@@ -337,6 +342,10 @@ struct E82NodeKfResult {
     int32_t         kf_oy                = 0;
     LayerAffine2x3  node_xf              = LayerAffine2x3::identity();
     E82AncKfContext child_ctx{};
+    // PR 4: projective leaf (XformKind::Homography). node_xf is identity while has_node_h is set.
+    bool                   facts_kf_homography_ok = false;
+    bool                   has_node_h             = false;
+    gp::LayerHomography3x3 node_h{};
 };
 
 inline E82NodeKfResult resolve_e82_node_kf_state(
@@ -455,6 +464,30 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
             } else {
                 res.node_xf = LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
             }
+        } else if (in.has_kf_xf && in.kf_is_homography && (in.kf_from_0834 || in.kf_from_0064)) {
+            // PR 4: projective (mode 2/3) keyframe over the untransformed 0x0848 source. Same placement as the
+            // affine Bug A path: canvas = H_0834(p + ox_854 - ox_852_self) + [layer+0x180] (0x0834 is cumulative);
+            // Image Material 0x0064 composes with the ancestor affine like the affine 0x0064 path.
+            const gp::LayerHomography3x3 parent_h = gp::LayerHomography3x3::from_affine(anc.parent_xf);
+            if (in.kf_from_0834) {
+                res.node_h    = gp::LayerHomography3x3::compose(
+                    gp::LayerHomography3x3::scale_translate(1.0, 1.0, static_cast<double>(in.pos_x), static_cast<double>(in.pos_y)), in.local_h);
+                res.use_kf_ox = true;
+                res.kf_ox     = base_ox - (in.has_0852 ? in.ox_852 : 0);
+                res.kf_oy     = base_oy - (in.has_0852 ? in.oy_852 : 0);
+            } else {
+                res.node_h = gp::LayerHomography3x3::compose(parent_h, in.local_h);
+            }
+            gp::LayerHomography3x3 probe{};
+            res.facts_kf_homography_ok = res.node_h.finite() && res.node_h.invert(probe) && !res.node_h.is_affine();
+            res.has_node_h             = res.facts_kf_homography_ok;
+            res.node_xf                = res.has_node_h ? LayerAffine2x3::identity() : anc.parent_xf;
+            if (!res.has_node_h) {
+                // Degenerate / singular decode: keep the verified CspLazy RenderCache route.
+                res.clear_lazy_node_xf = in.kf_from_0834 || in.prop_83f;
+                res.node_xf            = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+                res.use_kf_ox          = false;
+            }
         } else if (in.has_kf_xf && !in.kf_is_affine) {
             res.clear_lazy_node_xf = in.kf_from_0834 || in.prop_83f;
             res.node_xf            = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
@@ -543,6 +576,14 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_lazy_clean_frames{0};    // ... whose lazy tiles were all clean (0 CSP calls)
     std::atomic<uint32_t> gp_lazy_layers_last{0};
     std::atomic<uint32_t> gp_sandbox_tripped{0};      // 1 = I-SEH-LATCH tripped (Lazy features forced to Stock)
+    // PR 4: materialize-ahead (static CspLazy layers of inactive cels) + projective keyframes.
+    std::atomic<uint64_t> gp_ahead_kicks_total{0};    // gated kicks (playback, clean frame)
+    std::atomic<uint64_t> gp_ahead_calls_total{0};    // EnsureRendered micro-batches actually run
+    std::atomic<uint64_t> gp_ahead_backoffs_total{0}; // kicks that overran kAheadCapUs (-> backoff)
+    std::atomic<uint32_t> gp_ahead_us_last{0};        // UI time of the last micro-batch
+    std::atomic<uint32_t> gp_ahead_skip_last{0};      // gp::AheadSkip of the last kick
+    std::atomic<uint32_t> gp_ahead_cands_last{0};     // candidates in the last scene
+    std::atomic<uint32_t> gp_homog_layers_last{0};    // XformKind::Homography layers in the last scene
     std::atomic<uint32_t> gp_mask_renderer_ok{0};     // 1 = EnsureMask renderer latched and == [CanvasViewRenderer+8]
     // Engine 82 PR 2A: certified 1D / Luma tonal-correction LUTs (OpCode::Adjust).
     std::atomic<uint64_t> gp_lut_bakes_total{0};       // full classify + certify probe runs
@@ -2236,6 +2277,9 @@ private:
         uint8_t  paper_r = 255u, paper_g = 255u, paper_b = 255u;
         bool     has_kf_xf      = false;
         bool     kf_is_affine   = false;
+        bool     kf_is_homography = false; // PR 4: mode 2 xf decoded into kf_h (forward, layer-local -> layer space)
+        bool     kf_h_nearest     = false; // PR 4: CSP samples this projective xf with nearest (else Keys bicubic)
+        double   kf_h[9]{};
         bool     kf_from_0834   = false;
         bool     kf_from_0064   = false;
         bool     kf_from_0a8c   = false;
@@ -2728,6 +2772,36 @@ private:
                     p.kf_from_0a8c = from_0a8c;
                     if ((mode == 0 || mode == 1) && p.kf_core[3] == 0.0) {
                         p.kf_is_affine = true;
+                    } else if (mode == 2 && !p.is_3d) {
+                        // PR 4 (verified read-only, CSP 5.2.1.0 per-tile dispatch 0x1425702F0): mode 2 with
+                        // [xf+0xC0] != 0 rasterizes as a true dst->src homography (0x142570750 -> 0x14270FAE0)
+                        // between the 2x2 grid [xf+0x28] ([0]=TL [1]=TR [2]=BL [3]=BR) and the source quad at
+                        // +0x260/+0x270/+0x280/+0x290 (TL, TR, BR, BL). Mode 3 (B-spline grid) and bilinear /
+                        // area filters keep the CspLazy RenderCache.
+                        const int32_t c0   = *reinterpret_cast<const int32_t*>(xf + 0xC0);
+                        const int32_t cols = *reinterpret_cast<const int32_t*>(xf + 0x1C);
+                        const int32_t rows = *reinterpret_cast<const int32_t*>(xf + 0x20);
+                        const uint8_t* gb  = *reinterpret_cast<const uint8_t* const*>(xf + 0x28);
+                        const uint8_t* ge  = *reinterpret_cast<const uint8_t* const*>(xf + 0x30);
+                        const gp::KfResampleFilter filt = gp::kf_resample_filter(
+                            *reinterpret_cast<const int32_t*>(xf + 0x80), *reinterpret_cast<const int32_t*>(xf + 0x90));
+                        if (c0 != 0 && cols == 2 && rows == 2 && gb && ge == gb + 4 * 24 &&
+                            filt != gp::KfResampleFilter::Unsupported) {
+                            const int grid_of[4] = { 0, 1, 3, 2 }; // TL, TR, BR, BL
+                            double dqx[4], dqy[4], sqx[4], sqy[4];
+                            for (int k = 0; k < 4; ++k) {
+                                std::memcpy(&dqx[k], gb + grid_of[k] * 24 + 0, sizeof(double));
+                                std::memcpy(&dqy[k], gb + grid_of[k] * 24 + 8, sizeof(double));
+                                std::memcpy(&sqx[k], xf + 0x260 + k * 0x10 + 0, sizeof(double));
+                                std::memcpy(&sqy[k], xf + 0x260 + k * 0x10 + 8, sizeof(double));
+                            }
+                            gp::LayerHomography3x3 hf{};
+                            if (gp::homography_from_quads(sqx, sqy, dqx, dqy, hf) && !hf.is_affine()) {
+                                std::memcpy(p.kf_h, hf.m, sizeof(p.kf_h));
+                                p.kf_is_homography = true;
+                                p.kf_h_nearest     = (filt == gp::KfResampleFilter::Nearest);
+                            }
+                        }
                     }
                 }
                 if (sp_xf.ptr || sp_xf.ctrl) fn_sp_dtor_(&sp_xf);
@@ -3067,6 +3141,34 @@ private:
         }
     }
 
+    // PR 4 (I-AHEAD-STATIC): records a STATIC CspLazy leaf of an inactive cel as a materialize-ahead candidate.
+    // Pure (zero CSP calls). Anything frame-dependent -- own / inherited keyframes (0x0840 / 0x083F / ancestor
+    // keyframes / 2D camera / Animation Folder transform), masks, effects, corrections, 0x5DE -- is never recorded,
+    // because CSP's EnsureRendered bakes those for the ACTIVE frame only.
+    void collect_ahead_candidate(const uint8_t* layer, uintptr_t layer_ctrl, const LayerPod& lp,
+                                 const E82AncKfContext& anc_kf, WalkState& ws) const noexcept {
+        if (!policy_.materialize_ahead_enabled() || ws.census_all_cels) return;
+        if (ws.scene->ahead.size() >= gp::kAheadMaxCandidates) return;
+        const bool leaf = !(lp.ch_beg && lp.ch_end > lp.ch_beg) && (lp.is_fld & 1u) == 0u;
+        if (!leaf || layer_ctrl == 0u || lp.cache_mipmap == nullptr) return;
+        if (lp.prop_840 != 0 || lp.prop_83f != 0 || anc_kf.anc_kf_active || !anc_kf.parent_xf.is_identity()) return;
+        if (lp.is_disabled_2d_camera || lp.has_flag10 || lp.cb50 != nullptr || lp.is_fx_prop || lp.prop_5de != 0) return;
+        if (gp::is_mask_enabled(lp.vis, lp.flags) && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr)) return;
+        gp::FeatureId f = gp::FeatureId::None;
+        if (lp.is_3d)                                   f = gp::FeatureId::LazyStatic3D;
+        else if (lp.is_vector || lp.is_text)            f = gp::FeatureId::LazyVectorText;
+        else if (lp.fill_kind != gp::FillKind::None)    f = gp::FeatureId::LazyFillLayer;
+        if (f == gp::FeatureId::None || policy_.effective(f) != gp::Rung::Lazy) return;
+        for (const auto& e : ws.scene->ahead) if (e.layer_ptr == reinterpret_cast<uintptr_t>(layer)) return;
+        gp::LazyLayerRef r{};
+        r.layer_ptr  = reinterpret_cast<uintptr_t>(layer);
+        r.layer_ctrl = layer_ctrl;
+        r.cache_ptr  = reinterpret_cast<uintptr_t>(lp.cache_mipmap);
+        r.feature    = f;
+        r.flags      = 0u; // static by construction (kLazyAlwaysEnsure never set here)
+        ws.scene->ahead.push_back(r);
+    }
+
     bool walk_sibling_list(
         const std::vector<BoostSharedPtr>& siblings,
         const E82AncKfContext&             anc_kf,
@@ -3117,7 +3219,10 @@ private:
             if (gp::is_layer_hidden_by_7da(lp.prop_7da, ws.hide_draft, lp.has_prop_708, lp.has_prop_709)) continue;
 
             const bool inactive_cel = in_inactive_cel || ((lp.flags & 0x310000u) != 0u);
-            if (inactive_cel && !ws.census_all_cels) continue;
+            if (inactive_cel && !ws.census_all_cels) {
+                collect_ahead_candidate(layer, layer_ctrl, lp, anc_kf, ws); // PR 4 (pure: zero CSP calls)
+                continue;
+            }
 
             const ptrdiff_t nch = (lp.ch_beg && lp.ch_end > lp.ch_beg) ? (lp.ch_end - lp.ch_beg) : 0;
             const bool is_folder = (nch > 0) || ((lp.is_fld & 1u) != 0u);
@@ -3140,6 +3245,8 @@ private:
             kf_in.kf_from_0064          = lp.kf_from_0064;
             kf_in.kf_from_0a8c          = lp.kf_from_0a8c;
             kf_in.kf_is_affine          = lp.kf_is_affine;
+            kf_in.kf_is_homography      = lp.kf_is_homography && !lp.kf_from_0a8c && policy_.homography_enabled();
+            if (kf_in.kf_is_homography) std::memcpy(kf_in.local_h.m, lp.kf_h, sizeof(lp.kf_h));
             kf_in.has_0848              = lp.has_0848;
             kf_in.has_0852              = lp.has_0852;
             kf_in.ox_852                = lp.ox_852;
@@ -3194,11 +3301,12 @@ private:
                                      !lp.has_flag10 && lp.cb50 == nullptr && !lp.is_fx_prop;
             facts.has_keyframes    = kf_res.facts_has_keyframes;
             facts.kf_affine_ok     = kf_res.facts_kf_affine_ok;
+            facts.kf_homography_ok = kf_res.facts_kf_homography_ok; // PR 4
             facts.blend_supported  = gp::is_blend_mode_supported(lp.blend_mode);
             facts.blend_mode       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
             facts.has_enabled_mask = kf_in.mask_on;
             facts.fill_kind        = lp.fill_kind;                               // PR 3A
-            facts.fill_animated    = (lp.prop_840 != 0) || (lp.prop_83f != 0) || !kf_res.node_xf.is_identity(); // own / inherited keyframes or 2D camera
+            facts.fill_animated    = (lp.prop_840 != 0) || (lp.prop_83f != 0) || !kf_res.node_xf.is_identity() || kf_res.has_node_h; // own / inherited keyframes or 2D camera
             auto pack_rej_flags = [&](bool is_lz, bool lz_mask, bool wxf) noexcept -> uint32_t {
                 uint32_t fl = 0u;
                 if (ws.census_all_cels)      fl |= (1u << 0);
@@ -3264,8 +3372,10 @@ private:
                 apply_plan(r, branch, is_lazy, lz_mask, false);
                 return false;
             };
-            if (plan.xform == gp::XformKind::Homography || (plan.xform == gp::XformKind::RenderCache && !is_lazy)) {
-                // Homography: PR 4. RenderCache is only representable through a CspLazy surface.
+            if ((plan.xform == gp::XformKind::Homography && (!kf_res.has_node_h || is_lazy)) ||
+                (plan.xform == gp::XformKind::RenderCache && !is_lazy)) {
+                // PR 4: Homography only with a decoded, invertible projective node map on an eager leaf.
+                // RenderCache is only representable through a CspLazy surface.
                 gp::LayerPlan r{};
                 r.action  = gp::PlanAction::Reject;
                 r.feature = gp::FeatureId::NonAffineKeyframe;
@@ -3323,6 +3433,7 @@ private:
 
                     facts.stage            = gp::PlanStage::Final;
                     facts.has_world_xform  = !node_xf.is_identity();
+                    facts.has_world_homography = kf_res.has_node_h; // PR 4
                     facts.has_mask_surface = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
                     facts.lazy_feature     = lazy_feat;
                     uint32_t cz_pack = 0u;
@@ -3571,6 +3682,7 @@ private:
             ls.moy      = lazy_mask ? lazy_moy : lp.mask_oy;
             facts.stage            = gp::PlanStage::Final;
             facts.has_world_xform  = !node_xf.is_identity();
+            facts.has_world_homography = kf_res.has_node_h && !is_lazy; // PR 4
             facts.has_mask_surface = m0_sid.valid() || m1_sid.valid();
             facts.lazy_feature     = lazy_feat;
             uint32_t cz_pack = 0u;
@@ -3635,7 +3747,12 @@ private:
                 }
                 ws.scene->lazy.push_back(lz);
             }
-            if (facts.has_world_xform) {
+            if (kf_res.has_node_h && !is_lazy && plan.xform == gp::XformKind::Homography) {
+                // PR 4: projective keyframe -> ResampleCS projective jobs (FrameScene::homographies).
+                ls.flags      = static_cast<uint8_t>(ls.flags | gp::kNodeHasHomography | (lp.kf_h_nearest ? gp::kNodeResampleNearest : 0u));
+                ls.homog_idx  = static_cast<uint32_t>(ws.scene->homographies.size());
+                ws.scene->homographies.push_back(kf_res.node_h);
+            } else if (facts.has_world_xform) {
                 ls.flags     |= gp::kNodeHasAffine;
                 ls.affine_idx = static_cast<uint32_t>(ws.scene->affines.size());
                 ws.scene->affines.push_back(node_xf);
@@ -4184,6 +4301,9 @@ public:
             tile_write_seq, &surf_hits, content_gen
         );
         if (surf_hits > 0ULL) stats.surface_cache_hits.fetch_add(surf_hits, std::memory_order_relaxed);
+        // PR 4 (I-UI-ORDER): the previous pre-plan was cancelled above and the worker is not running yet;
+        // pre_scene_'s handles come from this build_scene.
+        maybe_materialize_ahead(pre_scene_, last_rendered_win_);
         if (!eligible || needs_ui_materialize(pre_scene_)) {
             // I-UI-ORDER: animated lazy caches must be EnsureRendered on the UI thread first; a pre-plan
             // could only ever fail preplan_match, so do not spend the worker on it.
@@ -4443,7 +4563,7 @@ public:
                     light_brush_scene_gen_ = content_gen;
                     return PaintVerdict::FallbackStock;
                 }
-                if (probe_vis < 16u && scene_scratch_.affines.empty()) {
+                if (probe_vis < 16u && scene_scratch_.affines.empty() && scene_scratch_.homographies.empty()) {
                     light_brush_doc_id_    = doc_id;
                     light_brush_scene_gen_ = content_gen;
                     return PaintVerdict::FallbackStock;
@@ -4588,6 +4708,8 @@ public:
 
         // Wait for any in-flight background pre-plan job before touching engine_/PagePool!
         wait_preplan_done();
+        last_frame_mat_deferred_ = 0u; // PR 4: refreshed by materialize_lazy_for_paint (0 = clean frame)
+        last_frame_mat_us_       = 0u;
 
         const int64_t t0 = qpc_now();
         int64_t t_scene = t0;
@@ -4720,6 +4842,9 @@ public:
                     fallback_to_stock(doc_id, presenter);
                     return PaintVerdict::FallbackStock;
                 }
+                // PR 4 (I-UI-ORDER): still between wait_preplan_done() and the next kick_async_preplan(); every
+                // handle in scene_scratch_ came from this paint's build_scene.
+                maybe_materialize_ahead(scene_scratch_, win);
             } else {
                 fres.ok = true;
             }
@@ -5312,6 +5437,9 @@ private:
     }
 
     void clear_lazy_session_state() noexcept {
+        ahead_state_.reset();         // PR 4: materialize-ahead done-set / backoff never outlive the session
+        ahead_cands_.clear();
+        ahead_cands_.shrink_to_fit();
         tile_src_.clear_mat_state();
         mat_reqs_.clear();
         mat_reqs_.shrink_to_fit();
@@ -5670,6 +5798,8 @@ private:
         stats.gp_mat_tiles_total.fetch_add(res.tiles_done, std::memory_order_relaxed);
         stats.gp_mat_deferred_total.fetch_add(res.tiles_deferred, std::memory_order_relaxed);
         stats.gp_mat_us_last.store(res.elapsed_us, std::memory_order_relaxed);
+        last_frame_mat_deferred_ = res.tiles_deferred; // PR 4 materialize-ahead gate
+        last_frame_mat_us_       = res.elapsed_us;
         stats.gp_mat_calls_total.fetch_add(res.calls, std::memory_order_relaxed);
         if (res.faulted) { on_sandbox_tripped(); return false; }
         if (res.refused) {
@@ -5703,6 +5833,54 @@ private:
         engine_.invalidate_frame_cache();  // affected frame_keys_
         invalidate_same_frame_reuse();
         return true;
+    }
+
+    // PR 4: one bounded materialize-ahead kick (gp_mat_ahead.hpp: I-AHEAD-STATIC / I-AHEAD-BUDGET /
+    // I-AHEAD-SANDBOX). Never touches the active frame's layers: candidates are static CspLazy leaves of
+    // inactive cels only, warmed through CspSandbox::ensure_rendered (ScopedCspMaterializeOp + SEH latch).
+    void maybe_materialize_ahead(const gp::FrameScene& sc, const gp::ViewWindow& win) noexcept {
+        stats.gp_ahead_cands_last.store(static_cast<uint32_t>(sc.ahead.size()), std::memory_order_relaxed);
+        stats.gp_homog_layers_last.store(static_cast<uint32_t>(sc.homographies.size()), std::memory_order_relaxed);
+        if (sc.ahead.empty() || win.empty()) return;
+        const auto tok = gp::try_ui_token(ui_tid_);
+        gp::AheadGate g{};
+        g.policy_enabled  = scene_reader_.policy().materialize_ahead_enabled();
+        g.playing         = (session_.phase == gp::SessionPhase::Playing);
+        g.sandbox_tripped = gp::CspSandbox::tripped();
+        g.has_token       = tok.has_value();
+        g.census          = sc.census;
+        g.cur_deferred    = last_frame_mat_deferred_;
+        g.cur_mat_us      = last_frame_mat_us_;
+        ahead_cands_.clear();
+        for (const gp::LazyLayerRef& lz : sc.ahead) {
+            gp::AheadCandidate c{};
+            c.layer_ptr       = lz.layer_ptr;
+            c.layer_ctrl      = lz.layer_ctrl;
+            c.cache_key       = lz.cache_ptr;
+            c.feature         = lz.feature;
+            c.frame_dependent = (lz.flags & gp::kLazyAlwaysEnsure) != 0u;
+            ahead_cands_.push_back(c);
+        }
+        auto ensure = [&](const gp::AheadCandidate& c, const int32_t* rect, int32_t lod) noexcept {
+            return sandbox_.ensure_rendered(*tok, c.layer_ptr, c.layer_ctrl, rect, lod); // only reached with a token
+        };
+        auto now_us = []() noexcept -> uint64_t {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        const gp::AheadResult r = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(ahead_cands_), win,
+                                                            sc.canvas_w, sc.canvas_h, g, ahead_state_, ensure, now_us);
+        stats.gp_ahead_skip_last.store(static_cast<uint32_t>(r.skip), std::memory_order_relaxed);
+        if (r.skip == gp::AheadSkip::Disabled || r.skip == gp::AheadSkip::NotPlaying) return;
+        stats.gp_ahead_kicks_total.fetch_add(1, std::memory_order_relaxed);
+        if (r.skip == gp::AheadSkip::Faulted) { on_sandbox_tripped(); return; } // I-SEH-LATCH
+        if (!r.ran) return;
+        stats.gp_ahead_calls_total.fetch_add(r.calls, std::memory_order_relaxed);
+        stats.gp_ahead_us_last.store(r.elapsed_us, std::memory_order_relaxed);
+        if (r.elapsed_us > gp::kAheadCapUs) stats.gp_ahead_backoffs_total.fetch_add(1, std::memory_order_relaxed);
+        // I-MAT-INVAL: the warmed cache is not part of this scene; drop any stale surface_cache_ entry so the
+        // cel's next appearance re-registers fresh TileEntry tables (tile-write hooks stay armed: I-MAT-CTX).
+        scene_reader_.evict_surface_cache_key(static_cast<uint64_t>(r.cache_key));
     }
 
     static void dwm_flush_safe() noexcept {
@@ -5933,6 +6111,10 @@ private:
     uint32_t              feature_mask_cfg_   = 0xFFFFFFFFu;
     // PR 1C CspSandbox state (UI thread; holds no CSP objects -> nothing to tear down in DllMain).
     gp::CspSandbox        sandbox_{};
+    gp::AheadState        ahead_state_{};                 // PR 4 materialize-ahead (UI thread only)
+    std::vector<gp::AheadCandidate> ahead_cands_;
+    uint32_t              last_frame_mat_deferred_ = 0u;  // PR 4: this paint's lazy materialize outcome
+    uint32_t              last_frame_mat_us_       = 0u;
     gp::MatCtxHooks       mat_hooks_{};
     gp::CspSandbox::LogFn sandbox_log_        = nullptr;
     uint32_t              ui_tid_             = 0u;

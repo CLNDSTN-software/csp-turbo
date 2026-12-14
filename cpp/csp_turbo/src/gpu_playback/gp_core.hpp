@@ -3,9 +3,11 @@
 #include "gp_blend_kernels.inl"
 #include "gp_lower.hpp"
 #include "gp_lut.hpp"
+#include "gp_homography.hpp"            // PR 4: LayerHomography3x3
 #include "../composite_tile_cache.hpp" // LayerAffine2x3, DualHasher128
 
 #include <algorithm>
+#include <cstddef>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -261,17 +263,105 @@ struct ResampleJobGpu {
     int32_t  src_tiles_x     = 0;
     int32_t  src_tiles_y     = 0;
     uint32_t src_solid_bgra  = 0u;
-    uint32_t flags           = 0u; // bit 0 = nearest
+    uint32_t flags           = 0u; // kResampleFlag* (bit 0 = nearest, bit 1 = projective, bit 2 = w negated)
     float    inv_m0          = 1.0f;
     float    inv_m1          = 0.0f;
     float    inv_m2          = 0.0f;
     float    inv_m3          = 0.0f;
     float    inv_m4          = 1.0f;
     float    inv_m5          = 0.0f;
-    float    pad0            = 0.0f;
-    float    pad1            = 0.0f;
+    float    inv_m6          = 0.0f; // PR 4 (was pad0): projective row, 0 for affine jobs
+    float    inv_m7          = 0.0f; // PR 4 (was pad1): projective row, 0 for affine jobs
 };
 static_assert(sizeof(ResampleJobGpu) == 64u, "ResampleJobGpu must be 64 bytes");
+static_assert(offsetof(ResampleJobGpu, inv_m6) == 56u && offsetof(ResampleJobGpu, inv_m7) == 60u,
+              "PR 4: inv_m6 / inv_m7 reuse the old pad0 / pad1 slots (HLSL ResampleJob layout)");
+
+// ResampleJobGpu::flags (mirrors ResampleCS in compile_gpu_playback_shaders.py).
+static constexpr uint32_t kResampleFlagNearest    = 1u << 0;
+static constexpr uint32_t kResampleFlagProjective = 1u << 1; // normalized inverse 3x3 homography, inv_m8 == 1
+static constexpr uint32_t kResampleFlagWNeg       = 1u << 2; // projective: visible iff -w > kResampleHorizonEps
+static constexpr float    kResampleHorizonEps     = 1e-6f;   // sign-corrected w at/below this -> transparent
+
+// CPU reference of ResampleCS for ONE output pixel, in the HLSL float expression order (each product
+// rounded separately: no FMA contraction). `fetch(x, y)` returns the straight BGRA source pixel (0 when
+// outside / transparent) exactly like fetch_src_xy. Used by T13-2 (WARP GPU vs CPU parity).
+inline float resample_keys_w(float f, int i) noexcept {
+    const volatile float f2 = f * f;
+    const volatile float f3 = f2 * f;
+    switch (i) {
+        case 0:  return -f3 + 2.0f * f2 - f;
+        case 1:  return f3 - 2.0f * f2 + 1.0f;
+        case 2:  return -f3 + f2 + f;
+        default: return f3 - f2;
+    }
+}
+
+template <typename FetchFn>
+inline uint32_t resample_pixel_ref(const ResampleJobGpu& jb, uint32_t px_x, uint32_t px_y, FetchFn&& fetch) noexcept {
+    const float dx = static_cast<float>(px_x) + 0.5f;
+    const float dy = static_cast<float>(px_y) + 0.5f;
+    const volatile float t0 = jb.inv_m0 * dx, t1 = jb.inv_m1 * dy;
+    const volatile float t3 = jb.inv_m3 * dx, t4 = jb.inv_m4 * dy;
+    float fx = (t0 + t1) + jb.inv_m2;
+    float fy = (t3 + t4) + jb.inv_m5;
+    if ((jb.flags & kResampleFlagProjective) != 0u) {
+        const volatile float t6 = jb.inv_m6 * dx, t7 = jb.inv_m7 * dy;
+        const float w  = (t6 + t7) + 1.0f;
+        const float ws = ((jb.flags & kResampleFlagWNeg) != 0u) ? -w : w;
+        if (!(ws > kResampleHorizonEps)) return 0x00FFFFFFu; // past the horizon: transparent, never NaN
+        fx = fx / w;
+        fy = fy / w;
+    }
+    if ((jb.flags & kResampleFlagNearest) != 0u) {
+        const float flx = std::floor(fx), fly = std::floor(fy);
+        if (!(std::abs(flx) < 1.0e9f) || !(std::abs(fly) < 1.0e9f)) return 0x00FFFFFFu;
+        const uint32_t p = fetch(static_cast<int32_t>(flx), static_cast<int32_t>(fly));
+        return ((p >> 24) == 0u) ? 0x00FFFFFFu : p;
+    }
+    const float sx = fx - 0.5f, sy = fy - 0.5f;
+    const float flx = std::floor(sx), fly = std::floor(sy);
+    if (!(std::abs(flx) < 1.0e9f) || !(std::abs(fly) < 1.0e9f)) return 0x00FFFFFFu;
+    const int32_t ix = static_cast<int32_t>(flx), iy = static_cast<int32_t>(fly);
+    if (!(ix + 2 >= 0 && iy + 2 >= 0 && ix - 1 < jb.src_w && iy - 1 < jb.src_h)) return 0x00FFFFFFu;
+    float wx[4], wy[4];
+    for (int k = 0; k < 4; ++k) { wx[k] = resample_keys_w(sx - flx, k); wy[k] = resample_keys_w(sy - fly, k); }
+    float a_sum = 0.0f, b_sum = 0.0f, g_sum = 0.0f, r_sum = 0.0f;
+    bool any_nz = false;
+    for (int j = 0; j < 4; ++j) {
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t p = fetch(ix - 1 + i, iy - 1 + j);
+            const uint32_t a = (p >> 24) & 0xFFu;
+            if (a == 0u) continue;
+            any_nz = true;
+            const volatile float w  = wy[j] * wx[i];
+            const volatile float wa = w * static_cast<float>(a);
+            a_sum += wa;
+            b_sum += static_cast<float>(p & 0xFFu) * wa;
+            g_sum += static_cast<float>((p >> 8) & 0xFFu) * wa;
+            r_sum += static_cast<float>((p >> 16) & 0xFFu) * wa;
+        }
+    }
+    if (!(any_nz && a_sum > 0.5f)) return 0x00FFFFFFu;
+    const float inv_a = 1.0f / a_sum;
+    auto q = [](float v) noexcept { return static_cast<uint32_t>(std::clamp(std::floor(v + 0.5f), 0.0f, 255.0f)); };
+    return q(b_sum * inv_a) | (q(g_sum * inv_a) << 8) | (q(r_sum * inv_a) << 16) | (q(a_sum) << 24);
+}
+
+// PR 4 (I-KEY-COMPLETE): every float the GPU sees for a resample job, plus its transform-kind flags, is
+// folded into the derived memo page key, so a change of inv_m6 / inv_m7 (or projective-ness) can never
+// alias a cached affine page.
+inline void hash_resample_xform(DualHasher128& h, const ResampleJobGpu& jb) noexcept {
+    h.add_u32(0x48504A42u); // 'HPJB'
+    h.add_u32(jb.flags & (kResampleFlagNearest | kResampleFlagProjective | kResampleFlagWNeg));
+    const float f[8] = { jb.inv_m0, jb.inv_m1, jb.inv_m2, jb.inv_m3, jb.inv_m4, jb.inv_m5, jb.inv_m6, jb.inv_m7 };
+    for (float v : f) {
+        uint32_t b = 0u;
+        const float z = (v == 0.0f) ? 0.0f : v; // -0 == +0
+        std::memcpy(&b, &z, sizeof(b));
+        h.add_u32(b);
+    }
+}
 
 // ============================================================================
 // Scene Graph & Surface Metadata
@@ -513,6 +603,8 @@ inline bool is_folder_kind(NodeKind k) noexcept {
 
 static constexpr uint8_t kNodeClipped   = 1u << 0;
 static constexpr uint8_t kNodeHasAffine = 1u << 1;
+static constexpr uint8_t kNodeHasHomography = 1u << 2; // PR 4: FrameScene::homographies[homog_idx] (unmasked leaf raster)
+static constexpr uint8_t kNodeResampleNearest = 1u << 3; // PR 4: CSP samples the projective xf with nearest (else Keys)
 
 struct LayerState {
     uint64_t  layer_id    = 0ULL;
@@ -528,6 +620,7 @@ struct LayerState {
     uint8_t   flags       = 0u;   // kNodeClipped | kNodeHasAffine
     uint32_t  subtree_end = 0u;   // exclusive index in FrameScene::layers (for Folder*)
     uint32_t  affine_idx  = 0u;   // index into FrameScene::affines when kNodeHasAffine
+    uint32_t  homog_idx   = 0u;   // PR 4: index into FrameScene::homographies when kNodeHasHomography
     uint32_t  paper_bgr   = 0x00FFFFFFu; // packed B | (G<<8) | (R<<16)
     // PR 1D: resolved expression-color tone / Layer Color tint (inactive = plain path). Lowered as
     // OpCode::Colorize right after the layer's source op (I-COLORIZE-ALPHA); hashed into every key.
@@ -611,6 +704,7 @@ struct LazyLayerRef {
     FeatureId feature    = FeatureId::None;
     uint8_t   flags      = 0u;  // kLazyAlwaysEnsure / kLazyFullCanvas
     uint64_t  fill_key   = 0ULL; // PR 3A: fill_content_key() of a LazyFillLayer (0 for 3D / vector / text / masks)
+    uintptr_t cache_ptr  = 0u;   // PR 4: [layer+0xB8] mipmap (materialize-ahead surface_cache_ eviction key)
 };
 
 // PR 3B: one ProxyFx (leaf layer effect) layer of the scene (UI-thread CompositeLayerFx list; handles opaque).
@@ -627,8 +721,10 @@ struct ProxyFxLayerRef {
 struct FrameScene {
     std::vector<LayerState>     layers;
     std::vector<LazyLayerRef>   lazy;    // PR 1C: CspLazy layers (materialized on the UI thread only)
+    std::vector<LazyLayerRef>   ahead;   // PR 4: static CspLazy leaves of INACTIVE cels (materialize-ahead only, never composited)
     bool                        census = false; // built with census_all_cels (I-CENSUS-PURE: never materialized)
     std::vector<LayerAffine2x3> affines; // composed world-space affine (canvas_0 = M * local_0)
+    std::vector<LayerHomography3x3> homographies; // PR 4: forward projective maps (canvas_0 ~ H * (local_0 + o))
     int32_t                     canvas_w = 0;
     int32_t                     canvas_h = 0;
     uint64_t                    doc_id   = 0ULL; // PWCanvasModel*
@@ -646,10 +742,12 @@ struct FrameScene {
     void clear() noexcept {
         layers.clear();
         lazy.clear();
+        ahead.clear();
         proxy_fx.clear();
         fx_hash = 0ULL;
         census = false;
         affines.clear();
+        homographies.clear();
         canvas_w = 0;
         canvas_h = 0;
         doc_id   = 0ULL;
@@ -1044,7 +1142,26 @@ struct PlannedResample {
     int32_t        src_tiles_x = 0, src_tiles_y = 0;
     LayerAffine2x3 inv_local{}; // dst tile local pixel (px+0.5, py+0.5) -> src_lod offscreen pixel
     bool           use_nearest = false;
+    // PR 4: projective row of the normalized inverse homography (inv_local holds rows 0..1, inv_m8 == 1).
+    bool           projective  = false;
+    bool           w_neg       = false;
+    double         inv_m6 = 0.0, inv_m7 = 0.0;
 };
+
+// The GPU job transform fields of a planned resample (ResampleJobGpu flags + inv_m0..inv_m7).
+inline void fill_resample_job_xform(const PlannedResample& pr, ResampleJobGpu& jg) noexcept {
+    jg.flags  = (pr.use_nearest ? kResampleFlagNearest : 0u) |
+                (pr.projective ? kResampleFlagProjective : 0u) |
+                ((pr.projective && pr.w_neg) ? kResampleFlagWNeg : 0u);
+    jg.inv_m0 = static_cast<float>(pr.inv_local.a);
+    jg.inv_m1 = static_cast<float>(pr.inv_local.b);
+    jg.inv_m2 = static_cast<float>(pr.inv_local.tx);
+    jg.inv_m3 = static_cast<float>(pr.inv_local.c);
+    jg.inv_m4 = static_cast<float>(pr.inv_local.d);
+    jg.inv_m5 = static_cast<float>(pr.inv_local.ty);
+    jg.inv_m6 = pr.projective ? static_cast<float>(pr.inv_m6) : 0.0f;
+    jg.inv_m7 = pr.projective ? static_cast<float>(pr.inv_m7) : 0.0f;
+}
 
 struct TileProgram {
     TileXY     tile{ 0, 0 };
@@ -1361,6 +1478,9 @@ struct LayerPrecomp {
     int32_t        sty_tot   = 0;
     double         inv_src_s = 1.0;
     LayerAffine2x3 inv0{};
+    bool           is_homog  = false;      // PR 4: projective keyframe (inv0 unused, hinv0 holds the inverse)
+    bool           nearest   = false;      // PR 4: kNodeResampleNearest
+    LayerHomography3x3 hinv0{};           // PR 4: exact inverse of the forward homography (w-sign preserved)
     int32_t        dst_tx0   =  1;
     int32_t        dst_ty0   =  1;
     int32_t        dst_tx1   = -1;
@@ -1439,7 +1559,68 @@ inline void build_layer_precomp(
         const int32_t by1 = (sd->def_fill != 0u) ? l0_h : sd->bbox_y1;
         if (bx1 <= bx0 || by1 <= by0) continue;
 
-        if ((ls.flags & kNodeHasAffine) != 0u && ls.affine_idx < scene.affines.size()) {
+        if ((ls.flags & kNodeHasHomography) != 0u) {
+            // PR 4: projective keyframe. Exact inverse keeps the w-sign (visible <=> w_inv > 0).
+            if (ls.homog_idx >= scene.homographies.size()) continue;
+            const LayerHomography3x3& fwd = scene.homographies[ls.homog_idx];
+            LayerHomography3x3 inv{};
+            if (!fwd.invert(inv)) continue; // degenerate: contributes nothing (lowering rejected it already)
+            lp.hinv0 = inv;
+            // P2-15: source LOD from the inverse Jacobian at the projected footprint center (per layer).
+            double step = 1.0;
+            {
+                const double scx = 0.5 * static_cast<double>(bx0 + bx1) + ls.ox, scy = 0.5 * static_cast<double>(by0 + by1) + ls.oy;
+                double ccx = 0.0, ccy = 0.0, ccw = 0.0;
+                if (fwd.map_point(scx, scy, ccx, ccy, ccw)) step = inv.jacobian_step(ccx, ccy) * out_scale;
+            }
+            uint8_t src_lod = 0u;
+            if (std::isfinite(step) && step >= 1.95) {
+                int32_t sl = static_cast<int32_t>(std::floor(std::log2(step)));
+                const int32_t max_sl = static_cast<int32_t>(std::min<uint8_t>(kMaxLod, sd->num_levels - 1u));
+                src_lod = static_cast<uint8_t>(std::clamp<int32_t>(sl, 0, max_sl));
+            }
+            lp.src_lod   = src_lod;
+            lp.inv_src_s = 1.0 / static_cast<double>(1 << src_lod);
+            const auto& slvl = sd->levels[src_lod];
+            lp.sw      = (slvl.valid && slvl.w > 0) ? slvl.w : std::max<int32_t>(1, (l0_w + (1 << src_lod) - 1) >> src_lod);
+            lp.sh      = (slvl.valid && slvl.h > 0) ? slvl.h : std::max<int32_t>(1, (l0_h + (1 << src_lod) - 1) >> src_lod);
+            lp.stx_tot = (lp.sw + kTileSize - 1) / kTileSize;
+            lp.sty_tot = (lp.sh + kTileSize - 1) / kTileSize;
+            lp.is_homog = true;
+            lp.nearest  = (ls.flags & kNodeResampleNearest) != 0u;
+            // Forward-project the conservative Level-0 occupied bbox (+4 src_lod px Keys bicubic margin).
+            const double pad = static_cast<double>(4 << src_lod);
+            const double xs[2] = { static_cast<double>(bx0 + ls.ox) - pad, static_cast<double>(bx1 + ls.ox) + pad };
+            const double ys[2] = { static_cast<double>(by0 + ls.oy) - pad, static_cast<double>(by1 + ls.oy) + pad };
+            double min_cx = 1e30, min_cy = 1e30, max_cx = -1e30, max_cy = -1e30;
+            bool all_front = true;
+            for (int iy = 0; iy < 2 && all_front; ++iy) {
+                for (int ix = 0; ix < 2; ++ix) {
+                    double cx = 0.0, cy = 0.0, cw = 0.0;
+                    if (!fwd.map_point(xs[ix], ys[iy], cx, cy, cw)) { all_front = false; break; }
+                    min_cx = std::min(min_cx, cx); max_cx = std::max(max_cx, cx);
+                    min_cy = std::min(min_cy, cy); max_cy = std::max(max_cy, cy);
+                }
+            }
+            if (!all_front || !std::isfinite(min_cx) || !std::isfinite(max_cx) || !std::isfinite(min_cy) || !std::isfinite(max_cy)) {
+                // A padded corner crosses the horizon: conservative full window (per-tile w test culls).
+                lp.dst_tx0 = win.t0.x; lp.dst_ty0 = win.t0.y;
+                lp.dst_tx1 = win.t1.x - 1; lp.dst_ty1 = win.t1.y - 1;
+                lp.valid = true;
+            } else {
+                min_cx *= inv_out_scale; max_cx *= inv_out_scale; min_cy *= inv_out_scale; max_cy *= inv_out_scale;
+                const double lim = 1.0e8;
+                const int32_t tx0 = floor_div_pow2(static_cast<int32_t>(std::floor(std::clamp(min_cx, -lim, lim))) - 2, 8);
+                const int32_t ty0 = floor_div_pow2(static_cast<int32_t>(std::floor(std::clamp(min_cy, -lim, lim))) - 2, 8);
+                const int32_t tx1 = floor_div_pow2(static_cast<int32_t>(std::ceil(std::clamp(max_cx, -lim, lim))) + 2, 8);
+                const int32_t ty1 = floor_div_pow2(static_cast<int32_t>(std::ceil(std::clamp(max_cy, -lim, lim))) + 2, 8);
+                lp.dst_tx0 = std::max<int32_t>(win.t0.x, tx0);
+                lp.dst_ty0 = std::max<int32_t>(win.t0.y, ty0);
+                lp.dst_tx1 = std::min<int32_t>(win.t1.x - 1, tx1);
+                lp.dst_ty1 = std::min<int32_t>(win.t1.y - 1, ty1);
+                lp.valid   = (lp.dst_tx0 <= lp.dst_tx1 && lp.dst_ty0 <= lp.dst_ty1);
+            }
+        } else if ((ls.flags & kNodeHasAffine) != 0u && ls.affine_idx < scene.affines.size()) {
             const LayerAffine2x3& fwd0 = scene.affines[ls.affine_idx];
             const double det = fwd0.a * fwd0.d - fwd0.b * fwd0.c;
             if (!std::isfinite(det) || std::abs(det) < 1e-8) continue;
@@ -1587,44 +1768,83 @@ struct ScopeEmitter {
         const int32_t tile_px0_lod = static_cast<int32_t>(tile.x) * kTileSize;
         const int32_t tile_py0_lod = static_cast<int32_t>(tile.y) * kTileSize;
 
-        // Path A: 2D Affine Keyframe Transform -> Derived Memo Page via cs_resample_affine
-        if (lp.is_affine) {
-            const LayerAffine2x3& inv0 = lp.inv0;
+        // Path A: 2D Affine / PR 4 projective keyframe -> Derived Memo Page via ResampleCS
+        if (lp.is_affine || lp.is_homog) {
             const double out_scale = static_cast<double>(1 << lod);
             const uint8_t src_lod  = lp.src_lod;
             const double inv_src_s = lp.inv_src_s;
-
-            // Map output tile pixel (px + 0.5, py + 0.5) -> Level-0 canvas -> Layer local_0 -> src_lod offscreen
-            LayerAffine2x3 tile_inv{};
-            tile_inv.a  = inv0.a * out_scale * inv_src_s;
-            tile_inv.b  = inv0.b * out_scale * inv_src_s;
-            tile_inv.c  = inv0.c * out_scale * inv_src_s;
-            tile_inv.d  = inv0.d * out_scale * inv_src_s;
-            tile_inv.tx = (inv0.a * (tile_px0_lod * out_scale) + inv0.b * (tile_py0_lod * out_scale) + inv0.tx - static_cast<double>(ls.ox)) * inv_src_s;
-            tile_inv.ty = (inv0.c * (tile_px0_lod * out_scale) + inv0.d * (tile_py0_lod * out_scale) + inv0.ty - static_cast<double>(ls.oy)) * inv_src_s;
-
-            // Compute source footprint AABB in src_lod pixels (+2 px Keys bicubic margin!)
-            double min_x = 1e30, min_y = 1e30, max_x = -1e30, max_y = -1e30;
-            const double cs[2] = { 0.5, 255.5 };
-            for (int iy = 0; iy < 2; ++iy) {
-                for (int ix = 0; ix < 2; ++ix) {
-                    const double lx = tile_inv.a * cs[ix] + tile_inv.b * cs[iy] + tile_inv.tx;
-                    const double ly = tile_inv.c * cs[ix] + tile_inv.d * cs[iy] + tile_inv.ty;
-                    if (lx < min_x) min_x = lx;
-                    if (lx > max_x) max_x = lx;
-                    if (ly < min_y) min_y = ly;
-                    if (ly > max_y) max_y = ly;
-                }
-            }
             const int32_t sw      = lp.sw;
             const int32_t sh      = lp.sh;
             const int32_t stx_tot = lp.stx_tot;
             const int32_t sty_tot = lp.sty_tot;
 
-            const int32_t ix0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_x)) - 2);
-            const int32_t iy0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(min_y)) - 2);
-            const int32_t ix1 = std::min<int32_t>(sw, static_cast<int32_t>(std::ceil(max_x)) + 2);
-            const int32_t iy1 = std::min<int32_t>(sh, static_cast<int32_t>(std::ceil(max_y)) + 2);
+            PlannedResample xf{}; // transform fields of this tile's job
+            double min_x = 1e30, min_y = 1e30, max_x = -1e30, max_y = -1e30;
+            bool full_src = false;
+            const double cs[2] = { 0.5, 255.5 };
+            if (lp.is_homog) {
+                // tile_inv = T_src * H^-1 * T_dst. Both T_* have a positive w-scale, so the visible
+                // half-plane (w > 0) of the exact inverse survives composition (see gp_homography.hpp).
+                const LayerHomography3x3 t_dst = LayerHomography3x3::scale_translate(
+                    out_scale, out_scale, tile_px0_lod * out_scale, tile_py0_lod * out_scale);
+                const LayerHomography3x3 t_src = LayerHomography3x3::scale_translate(
+                    inv_src_s, inv_src_s, -static_cast<double>(ls.ox) * inv_src_s, -static_cast<double>(ls.oy) * inv_src_s);
+                const LayerHomography3x3 tile_inv = LayerHomography3x3::compose(t_src, LayerHomography3x3::compose(lp.hinv0, t_dst));
+                HomographyTileJob hj{};
+                if (!normalize_tile_homography(tile_inv, hj)) { tile_exact = false; return false; }
+                if (hj.corners_front == 0u) return false; // whole tile past the horizon: layer adds nothing here
+                xf.projective  = true;
+                xf.use_nearest = lp.nearest;
+                xf.w_neg       = hj.w_neg;
+                xf.inv_local  = LayerAffine2x3{ hj.c[0], hj.c[1], hj.c[2], hj.c[3], hj.c[4], hj.c[5] };
+                xf.inv_m6     = hj.c[6];
+                xf.inv_m7     = hj.c[7];
+                if (hj.corners_front == 4u) {
+                    // w > 0 on the whole (convex) tile: the footprint is the hull of the 4 mapped corners.
+                    for (int iy = 0; iy < 2 && !full_src; ++iy) {
+                        for (int ix = 0; ix < 2; ++ix) {
+                            double lx = 0.0, ly = 0.0, lw = 0.0;
+                            if (!tile_inv.map_point(cs[ix], cs[iy], lx, ly, lw)) { full_src = true; break; }
+                            min_x = std::min(min_x, lx); max_x = std::max(max_x, lx);
+                            min_y = std::min(min_y, ly); max_y = std::max(max_y, ly);
+                        }
+                    }
+                } else {
+                    full_src = true; // horizon crosses this tile: unbounded footprint -> whole source (clipped)
+                }
+            } else {
+                const LayerAffine2x3& inv0 = lp.inv0;
+                // Map output tile pixel (px + 0.5, py + 0.5) -> Level-0 canvas -> Layer local_0 -> src_lod offscreen
+                LayerAffine2x3 tile_inv{};
+                tile_inv.a  = inv0.a * out_scale * inv_src_s;
+                tile_inv.b  = inv0.b * out_scale * inv_src_s;
+                tile_inv.c  = inv0.c * out_scale * inv_src_s;
+                tile_inv.d  = inv0.d * out_scale * inv_src_s;
+                tile_inv.tx = (inv0.a * (tile_px0_lod * out_scale) + inv0.b * (tile_py0_lod * out_scale) + inv0.tx - static_cast<double>(ls.ox)) * inv_src_s;
+                tile_inv.ty = (inv0.c * (tile_px0_lod * out_scale) + inv0.d * (tile_py0_lod * out_scale) + inv0.ty - static_cast<double>(ls.oy)) * inv_src_s;
+                xf.inv_local = tile_inv;
+                // Compute source footprint AABB in src_lod pixels (+2 px Keys bicubic margin!)
+                for (int iy = 0; iy < 2; ++iy) {
+                    for (int ix = 0; ix < 2; ++ix) {
+                        const double lx = tile_inv.a * cs[ix] + tile_inv.b * cs[iy] + tile_inv.tx;
+                        const double ly = tile_inv.c * cs[ix] + tile_inv.d * cs[iy] + tile_inv.ty;
+                        if (lx < min_x) min_x = lx;
+                        if (lx > max_x) max_x = lx;
+                        if (ly < min_y) min_y = ly;
+                        if (ly > max_y) max_y = ly;
+                    }
+                }
+            }
+            const LayerAffine2x3& tile_inv = xf.inv_local;
+
+            int32_t ix0 = 0, iy0 = 0, ix1 = sw, iy1 = sh;
+            if (!full_src) {
+                const double lim = 1.0e8; // keep the int conversions defined for extreme projective footprints
+                ix0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(std::clamp(min_x, -lim, lim))) - 2);
+                iy0 = std::max<int32_t>(0, static_cast<int32_t>(std::floor(std::clamp(min_y, -lim, lim))) - 2);
+                ix1 = std::min<int32_t>(sw, static_cast<int32_t>(std::ceil(std::clamp(max_x, -lim, lim))) + 2);
+                iy1 = std::min<int32_t>(sh, static_cast<int32_t>(std::ceil(std::clamp(max_y, -lim, lim))) + 2);
+            }
             if (ix0 >= ix1 || iy0 >= iy1) return false;
 
             const int32_t stx0 = ix0 >> 8;
@@ -1643,6 +1863,13 @@ struct ScopeEmitter {
             rkey_h.add_u32(win.lod.k);
             hash_double(rkey_h, tile_inv.a); hash_double(rkey_h, tile_inv.b); hash_double(rkey_h, tile_inv.tx);
             hash_double(rkey_h, tile_inv.c); hash_double(rkey_h, tile_inv.d); hash_double(rkey_h, tile_inv.ty);
+            if (xf.projective) {
+                // PR 4 (I-KEY-COMPLETE): projective row, w-sign flag and the exact GPU floats.
+                hash_double(rkey_h, xf.inv_m6); hash_double(rkey_h, xf.inv_m7);
+                ResampleJobGpu kj{};
+                fill_resample_job_xform(xf, kj);
+                hash_resample_xform(rkey_h, kj);
+            }
 
             for (int32_t sy = sty0; sy <= sty1; ++sy) {
                 for (int32_t sx = stx0; sx <= stx1; ++sx) {
@@ -1687,7 +1914,11 @@ struct ScopeEmitter {
                 pr.src_tiles_x = stx_tot;
                 pr.src_tiles_y = sty_tot;
                 pr.inv_local   = tile_inv;
-                pr.use_nearest = false;
+                pr.use_nearest = xf.use_nearest;
+                pr.projective  = xf.projective;
+                pr.w_neg       = xf.w_neg;
+                pr.inv_m6      = xf.inv_m6;
+                pr.inv_m7      = xf.inv_m7;
                 plan.resamples.push_back(pr);
             }
 

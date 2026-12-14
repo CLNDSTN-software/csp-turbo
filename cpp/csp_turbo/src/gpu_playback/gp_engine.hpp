@@ -1234,7 +1234,7 @@ public:
         ++frame_no_;
         pool_.begin_frame(&surfaces, &src, frame_no_);
 
-        const bool need_memo = opt.enable_memo || !scene.affines.empty();
+        const bool need_memo = opt.enable_memo || !scene.affines.empty() || !scene.homographies.empty();
         pool_.prepare_parallel_compile(need_memo);
 
         const int32_t win_rows = std::max<int32_t>(1, win.t1.y - win.t0.y);
@@ -1637,7 +1637,7 @@ public:
         ++frame_no_;
         pool_.begin_frame(&surfaces, &src, frame_no_);
 
-        const bool need_memo = opt.enable_memo || !scene.affines.empty();
+        const bool need_memo = opt.enable_memo || !scene.affines.empty() || !scene.homographies.empty();
         pool_.prepare_parallel_compile(need_memo);
 
         // Reset adaptive strip hint whenever document/LOD/window rows change, or probe down every 60 frames
@@ -2366,13 +2366,7 @@ private:
             jg.src_tiles_x     = pr.src_tiles_x;
             jg.src_tiles_y     = pr.src_tiles_y;
             jg.src_solid_bgra  = solid_bgra;
-            jg.flags           = pr.use_nearest ? 1u : 0u;
-            jg.inv_m0          = static_cast<float>(pr.inv_local.a);
-            jg.inv_m1          = static_cast<float>(pr.inv_local.b);
-            jg.inv_m2          = static_cast<float>(pr.inv_local.tx);
-            jg.inv_m3          = static_cast<float>(pr.inv_local.c);
-            jg.inv_m4          = static_cast<float>(pr.inv_local.d);
-            jg.inv_m5          = static_cast<float>(pr.inv_local.ty);
+            fill_resample_job_xform(pr, jg); // flags + inv_m0..inv_m7 (PR 4: projective jobs carry inv_m6/inv_m7)
             rjobs_cpu_[i]      = jg;
         };
 
