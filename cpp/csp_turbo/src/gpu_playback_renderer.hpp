@@ -287,10 +287,14 @@ inline constexpr bool should_e82_clear_surface_cache(
 //      enclosing Animation Folder's 0x0834; outside, every active node owns its cumulative 0x0834.
 //    - Disabled 2D Camera folders (HasProp(0x0A8C) && PropInt(0x0AA0) == 0) leave 0x083F = 0.
 struct E82AncKfContext {
-    LayerAffine2x3 parent_xf      = LayerAffine2x3::identity();
-    bool           anc_kf_active  = false;
-    bool           in_anim_folder = false;
-    bool           anc_kf_non_aff = false;
+    LayerAffine2x3 parent_xf         = LayerAffine2x3::identity();
+    bool           anc_kf_active     = false;
+    bool           in_anim_folder    = false;
+    bool           anc_kf_non_aff    = false;
+    // Bug A (verified @ KF_RenderL0 0x1423C7AF0..0x1423C7C24): Animation Folder's PropID 0x0852 topLeft.
+    bool           anim_xf_from_0834 = false;
+    int32_t        anim_ox_852       = 0;
+    int32_t        anim_oy_852       = 0;
 };
 
 struct E82NodeKfInputs {
@@ -305,8 +309,20 @@ struct E82NodeKfInputs {
     bool           prop_83f              = false;
     bool           has_kf_xf             = false;
     bool           kf_from_0834          = false;
+    bool           kf_from_0064          = false; // Image Material PropID 0x0064
+    bool           kf_from_0a8c          = false; // Enabled 2D Camera PropID 0x0A8C (already inverted + 0x0A96)
     bool           kf_is_affine          = false;
     bool           has_0848              = false; // untransformed raster source swapped into mipmap
+    bool           has_0852              = false; // PropID 0x0852 keyframe bbox origin
+    int32_t        ox_852                = 0;
+    int32_t        oy_852                = 0;
+    bool           has_0854              = false; // PropID 0x0854 untransformed source offset
+    int32_t        ox_854                = 0;
+    int32_t        oy_854                = 0;
+    int32_t        pos_x                 = 0;     // [layer+0x180]
+    int32_t        pos_y                 = 0;     // [layer+0x184]
+    int32_t        cache_off_x           = 0;     // [layer+0x188]
+    int32_t        cache_off_y           = 0;     // [layer+0x18C]
     LayerAffine2x3 local_xf              = LayerAffine2x3::identity();
 };
 
@@ -316,6 +332,9 @@ struct E82NodeKfResult {
     bool            facts_folder_kf_mask = false;
     bool            clear_lazy_node_xf   = false;
     bool            lazy_always_ensure   = false;
+    bool            use_kf_ox            = false;
+    int32_t         kf_ox                = 0;
+    int32_t         kf_oy                = 0;
     LayerAffine2x3  node_xf              = LayerAffine2x3::identity();
     E82AncKfContext child_ctx{};
 };
@@ -335,14 +354,24 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
         res.facts_kf_affine_ok   = in.has_kf_xf && in.kf_is_affine;
         LayerAffine2x3 folder_xf = anc.parent_xf;
         if (kf_active && in.has_kf_xf && in.kf_is_affine) {
-            folder_xf = in.kf_from_0834 ? in.local_xf : LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+            if (in.kf_from_0834) {
+                folder_xf = in.local_xf;
+            } else if (in.kf_from_0a8c) {
+                // Bug B (Cam2D_1 0x1424F6610): camera view applies AFTER child/parent transform.
+                folder_xf = LayerAffine2x3::mul(in.local_xf, anc.parent_xf);
+            } else {
+                folder_xf = LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+            }
         }
         res.child_ctx.in_anim_folder = anc.in_anim_folder || in.is_anim_folder;
         res.child_ctx.anc_kf_active  = anc.anc_kf_active || (kf_active && !in.is_disabled_2d_camera);
         if (in.is_anim_folder) {
             // 0x1423C9910: Animation Folder's 0x0834 governs all descendants regardless of child 0x0834.
-            res.child_ctx.parent_xf      = folder_xf;
-            res.child_ctx.anc_kf_non_aff = (kf_active && in.has_kf_xf && !in.kf_is_affine);
+            res.child_ctx.parent_xf         = folder_xf;
+            res.child_ctx.anc_kf_non_aff    = (kf_active && in.has_kf_xf && !in.kf_is_affine);
+            res.child_ctx.anim_xf_from_0834 = (kf_active && in.has_kf_xf && in.kf_is_affine && in.kf_from_0834);
+            res.child_ctx.anim_ox_852       = (res.child_ctx.anim_xf_from_0834 && in.has_0852) ? in.ox_852 : 0;
+            res.child_ctx.anim_oy_852       = (res.child_ctx.anim_xf_from_0834 && in.has_0852) ? in.oy_852 : 0;
         } else if (!anc.in_anim_folder) {
             res.child_ctx.parent_xf      = folder_xf;
             res.child_ctx.anc_kf_non_aff = anc.anc_kf_non_aff || (kf_active && in.has_kf_xf && !in.kf_is_affine);
@@ -379,7 +408,9 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
             res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
             return res;
         }
-        if (!in.has_0848) {
+        // Bug C: Image Material (0x0064) inside an Animation Folder combines 0x0064 + AnimFolder 0x0834 inside
+        // CSP's [+0xB8] cache (0x1423C7C4C); route via RenderCache so 0x0064 scale/rotation/pos is never dropped!
+        if (!in.has_0848 || (anc.in_anim_folder && in.kf_from_0064)) {
             // Safety invariant: [+0xB8] is already transformed by CSP (no untransformed 0x0848 source).
             // Route via NonAffineKeyframe RenderCache so we NEVER double-transform [+0xB8]!
             res.facts_has_keyframes = true;
@@ -389,6 +420,8 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
             return res;
         }
         // Unmasked raster with untransformed 0x0848/0x0854 source -> 1x GPU AffineResample (or RenderCache if non-affine).
+        const int32_t base_ox = in.has_0854 ? in.ox_854 : in.cache_off_x;
+        const int32_t base_oy = in.has_0854 ? in.oy_854 : in.cache_off_y;
         if (anc.in_anim_folder) {
             if (anc.anc_kf_non_aff) {
                 res.facts_has_keyframes = true;
@@ -396,20 +429,40 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
                 res.clear_lazy_node_xf  = in.prop_83f;
                 res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
             } else {
+                // Bug A (verified @ 0x1423C7AF0..0x1423C7C24): inside AnimFolder, CSP adds [layer+0x180]
+                // to both src_off (ox_854 - anim_ox_852) and dst_off so canvas = M_anim(p + ox_854 - anim_ox_852 + pos).
                 res.facts_has_keyframes = false;
                 res.node_xf             = anc.parent_xf;
+                res.use_kf_ox           = true;
+                res.kf_ox               = base_ox - anc.anim_ox_852 + in.pos_x;
+                res.kf_oy               = base_oy - anc.anim_oy_852 + in.pos_y;
             }
             return res;
         }
         res.facts_has_keyframes = in.has_kf_xf;
         res.facts_kf_affine_ok  = in.has_kf_xf && in.kf_is_affine;
         if (in.has_kf_xf && in.kf_is_affine) {
-            res.node_xf = in.kf_from_0834 ? in.local_xf : LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+            if (in.kf_from_0834) {
+                // Bug A (verified @ 0x1423C7AF0..0x1423C7C29): outside AnimFolder, CSP renders
+                // M_0834(p + ox_854 - ox_852_self) at [layer+0x188] and composites [+0xB8] at [+0x180]+[+0x188],
+                // yielding canvas = M_0834(p + ox_854 - ox_852_self) + [layer+0x180].
+                res.node_xf    = in.local_xf;
+                res.node_xf.tx += static_cast<double>(in.pos_x);
+                res.node_xf.ty += static_cast<double>(in.pos_y);
+                res.use_kf_ox  = true;
+                res.kf_ox      = base_ox - (in.has_0852 ? in.ox_852 : 0);
+                res.kf_oy      = base_oy - (in.has_0852 ? in.oy_852 : 0);
+            } else {
+                res.node_xf = LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+            }
         } else if (in.has_kf_xf && !in.kf_is_affine) {
             res.clear_lazy_node_xf = in.kf_from_0834 || in.prop_83f;
             res.node_xf            = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
         } else {
-            res.node_xf = anc.parent_xf;
+            res.node_xf   = anc.parent_xf;
+            res.use_kf_ox = true;
+            res.kf_ox     = base_ox + in.pos_x;
+            res.kf_oy     = base_oy + in.pos_y;
         }
         return res;
     }
@@ -2060,6 +2113,17 @@ private:
         bool     has_kf_xf      = false;
         bool     kf_is_affine   = false;
         bool     kf_from_0834   = false;
+        bool     kf_from_0064   = false;
+        bool     kf_from_0a8c   = false;
+        bool     has_0852       = false;
+        int32_t  ox_852         = 0;
+        int32_t  oy_852         = 0;
+        bool     has_0854       = false;
+        int32_t  ox_854         = 0;
+        int32_t  oy_854         = 0;
+        bool     has_cam_0a96   = false;
+        double   cam_0a96_x     = 0.0;
+        double   cam_0a96_y     = 0.0;
         double   kf_core[8]{};
         double   kf_angle       = 0.0;
         double   kf_submat[6]{};
@@ -2155,6 +2219,21 @@ private:
         __try {
             out_x = *reinterpret_cast<const int32_t*>(payload + 0);
             out_y = *reinterpret_cast<const int32_t*>(payload + 4);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_prop_point2d_seh(const uint8_t* layer, int32_t prop_id, double& out_x, double& out_y) noexcept {
+        const uint8_t* payload = nullptr;
+        if (!find_prop_payload_seh(layer, prop_id, payload) || !payload) return false;
+        __try {
+            const double x = *reinterpret_cast<const double*>(payload + 0);
+            const double y = *reinterpret_cast<const double*>(payload + 8);
+            if (!std::isfinite(x) || !std::isfinite(y)) return false;
+            out_x = x;
+            out_y = y;
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -2421,6 +2500,7 @@ private:
                 int32_t ok_xf = fn_get_prop_sp_(ml, 0x0834, &sp_xf);
                 const bool from_0834 = (ok_xf != 0 && sp_xf.ptr != nullptr);
                 bool from_0064 = false;
+                bool from_0a8c = false;
                 if (!from_0834 && !p.is_3d) {
                     if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
                     ok_xf = fn_get_prop_sp_(ml, 0x0064, &sp_xf);
@@ -2429,6 +2509,7 @@ private:
                 if (!from_0834 && !from_0064 && !p.is_3d && !p.is_disabled_2d_camera) {
                     if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
                     ok_xf = fn_get_prop_sp_(ml, 0x0A8C, &sp_xf);
+                    from_0a8c = (ok_xf != 0 && sp_xf.ptr != nullptr);
                 }
                 if (ok_xf != 0 && sp_xf.ptr) {
                     const auto* xf = reinterpret_cast<const uint8_t*>(sp_xf.ptr);
@@ -2438,11 +2519,21 @@ private:
                     std::memcpy(p.kf_submat, xf + 0x2B0, sizeof(p.kf_submat));
                     p.has_kf_xf    = true;
                     p.kf_from_0834 = from_0834;
+                    p.kf_from_0064 = from_0064;
+                    p.kf_from_0a8c = from_0a8c;
                     if ((mode == 0 || mode == 1) && p.kf_core[3] == 0.0) {
                         p.kf_is_affine = true;
                     }
                 }
                 if (sp_xf.ptr || sp_xf.ctrl) fn_sp_dtor_(&sp_xf);
+
+                // Bug A (KF_RenderL0 0x1423C7AF0..0x1423C7C24): PropID 0x0852 holds the keyframe bbox origin
+                // (Rect4i topLeft) subtracted from PropID 0x0854 before applying 0x0834!
+                p.has_0852 = read_prop_point2i_seh(layer, 0x0852, p.ox_852, p.oy_852);
+                if (from_0a8c) {
+                    // Bug B (Cam2D_1 0x1424F667F): PropID 0x0A96 holds the 2D Camera center offset (Point2d).
+                    p.has_cam_0a96 = read_prop_point2d_seh(layer, 0x0A96, p.cam_0a96_x, p.cam_0a96_y);
+                }
 
                 // Verified @ 0x1423C3DC0 / 0x1423C3270 -> 0x1423C0E30 & KF_RenderL0/Mip (0x1423C78D0/0x1423C69B0):
                 // when PropID 0x083F != 0, [layer + 0xB8] is CSP's disposable transformed render cache,
@@ -2456,6 +2547,9 @@ private:
                         p.has_0848 = true;
                         int32_t orig_ox = 0, orig_oy = 0;
                         if (read_prop_point2i_seh(layer, 0x0854, orig_ox, orig_oy)) {
+                            p.has_0854 = true;
+                            p.ox_854   = orig_ox;
+                            p.oy_854   = orig_oy;
                             p.layer_ox = orig_ox;
                             p.layer_oy = orig_oy;
                         }
@@ -2827,10 +2921,38 @@ private:
             kf_in.prop_83f              = (lp.prop_83f != 0);
             kf_in.has_kf_xf             = lp.has_kf_xf;
             kf_in.kf_from_0834          = lp.kf_from_0834;
+            kf_in.kf_from_0064          = lp.kf_from_0064;
+            kf_in.kf_from_0a8c          = lp.kf_from_0a8c;
             kf_in.kf_is_affine          = lp.kf_is_affine;
             kf_in.has_0848              = lp.has_0848;
+            kf_in.has_0852              = lp.has_0852;
+            kf_in.ox_852                = lp.ox_852;
+            kf_in.oy_852                = lp.oy_852;
+            kf_in.has_0854              = lp.has_0854;
+            kf_in.ox_854                = lp.ox_854;
+            kf_in.oy_854                = lp.oy_854;
+            kf_in.pos_x                 = lp.off[0];
+            kf_in.pos_y                 = lp.off[1];
+            kf_in.cache_off_x           = lp.off[2];
+            kf_in.cache_off_y           = lp.off[3];
             if (lp.has_kf_xf && lp.kf_is_affine) {
-                kf_in.local_xf = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
+                const LayerAffine2x3 raw_xf = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
+                if (lp.kf_from_0a8c) {
+                    // Bug B (Cam2D_1 0x1424F6610): 2D Camera 0x0A8C is camera->canvas; invert to canvas->camera
+                    // and add (PropID(0x0A96) - 0.5 * canvas_wh) when 0x0A96 is present.
+                    LayerAffine2x3 cam_inv{};
+                    if (raw_xf.invert(cam_inv)) {
+                        if (lp.has_cam_0a96) {
+                            cam_inv.tx += lp.cam_0a96_x - 0.5 * static_cast<double>(ws.scene->canvas_w);
+                            cam_inv.ty += lp.cam_0a96_y - 0.5 * static_cast<double>(ws.scene->canvas_h);
+                        }
+                        kf_in.local_xf = cam_inv;
+                    } else {
+                        kf_in.kf_is_affine = false;
+                    }
+                } else {
+                    kf_in.local_xf = raw_xf;
+                }
             }
             const E82NodeKfResult kf_res = resolve_e82_node_kf_state(kf_in, anc_kf);
 
@@ -3186,8 +3308,8 @@ private:
             ls.color    = c_sid;
             ls.mask[0]  = m0_sid;
             ls.mask[1]  = m1_sid;
-            ls.ox       = is_lazy ? lp.cache_ox : lp.layer_ox;
-            ls.oy       = is_lazy ? lp.cache_oy : lp.layer_oy;
+            ls.ox       = is_lazy ? lp.cache_ox : (kf_res.use_kf_ox ? kf_res.kf_ox : lp.layer_ox);
+            ls.oy       = is_lazy ? lp.cache_oy : (kf_res.use_kf_ox ? kf_res.kf_oy : lp.layer_oy);
             ls.mox      = lazy_mask ? lazy_mox : lp.mask_ox;
             ls.moy      = lazy_mask ? lazy_moy : lp.mask_oy;
             facts.stage            = gp::PlanStage::Final;
@@ -3691,7 +3813,8 @@ public:
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-        stop_stamp_ms_ = GetTickCount64();
+        stop_stamp_ms_        = GetTickCount64();
+        last_settle_reinv_ms_ = stop_stamp_ms_;
         if (eff.invalidate_canvas && main_hwnd && IsWindow(main_hwnd)) {
             const D3D11FlipRect sc = presenter.scope_rect();
             if (!sc.empty()) {
@@ -3902,14 +4025,18 @@ public:
                 }
                 expected_settle_off_   = snap.vp.window_off;
                 out_expect_settle_blit = true;
-            } else if (snap.is_main_view) {
+            } else if (snap_ok && snap.is_main_view) {
                 // Partial dirty_cli_rect (cursor ring / ruler strip / hover): keep DComp mounted and
-                // ensure the full scope is invalidated so stale pre-gesture pixels are never exposed!
+                // rate-limit full-scope re-invalidation so cursor/hover paints never spin in a 200+ loop!
                 stats.settle_partial_skips.fetch_add(1, std::memory_order_relaxed);
-                HWND h = presenter.active_hwnd();
-                if (h && IsWindow(h) && !sc.empty()) {
-                    RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                    ::InvalidateRect(h, &r, FALSE);
+                const uint64_t now_ms = GetTickCount64();
+                if ((now_ms - last_settle_reinv_ms_) >= 200ULL) {
+                    last_settle_reinv_ms_ = now_ms;
+                    HWND h = presenter.active_hwnd();
+                    if (h && IsWindow(h) && !sc.empty()) {
+                        RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
+                        ::InvalidateRect(h, &r, FALSE);
+                    }
                 }
             }
             return PaintVerdict::FallbackStock;
@@ -4251,21 +4378,6 @@ public:
                 if (!fres.ok) {
                     fallback_to_stock(doc_id, presenter);
                     return PaintVerdict::FallbackStock;
-                }
-                // In PanZoom mode, if lazy deferral left this frame inexact while we already hold an exact
-                // texture covering `win`, keep presenting the exact texture rather than flashing stale tiles.
-                if (req_mode == InteractiveMode::PanZoom && !fres.exact &&
-                    last_rendered_exact_ && last_rendered_srv_ != nullptr &&
-                    last_rendered_doc_id_ == doc_id &&
-                    last_rendered_content_gen_ == content_gen &&
-                    last_rendered_tile_seq_ == tile_write_seq &&
-                    last_rendered_win_.contains(win)) {
-                    fres.canvas_srv = last_rendered_srv_;
-                    fres.w          = last_rendered_w_;
-                    fres.h          = last_rendered_h_;
-                    fres.org_x      = last_rendered_org_x_;
-                    fres.org_y      = last_rendered_org_y_;
-                    fres.exact      = true;
                 }
             } else {
                 fres.ok = true;

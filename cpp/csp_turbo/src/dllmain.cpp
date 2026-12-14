@@ -1516,6 +1516,9 @@ static std::atomic<uint64_t>    g_gpu_vp_ruler_skips{0};
 static constexpr uint32_t       kGpuVpDirtyOvCap = 16u;
 static void*                    g_gpu_vp_dirty_ov_offs[kGpuVpDirtyOvCap]{};
 static uint32_t                 g_gpu_vp_dirty_ov_cnt = 0u;
+// Bug H: only skip ClearRect on offscreens proven to be RGBA viewport overlays composited onto window_off!
+static void*                    g_gpu_vp_known_ov_offs[kGpuVpDirtyOvCap]{};
+static uint32_t                 g_gpu_vp_known_ov_cnt = 0u;
 struct GpuVpRulerSlot { void* self = nullptr; uint64_t last_rebuild_ms = 0ULL; bool deferred = false; };
 static GpuVpRulerSlot           g_gpu_vp_ruler_slots[4]{};
 static thread_local bool        tl_gpu_vp_ruler_rebuilt = false;
@@ -6299,7 +6302,28 @@ static void __fastcall detour_screen_blit(
                         paint_notify.skip_gdi_overlays = true;
                         return;
                     }
-                    // If this invalidation also includes rulers/timeline outside scope_rc, let GDI update them cleanly behind the visual!
+                    // Bug G: If blit_rc surrounds scope_rc (rulers/timeline outside the DComp canvas visual),
+                    // blit ONLY the <=4 perimeter strips via GDI instead of copying 2.5 MPix behind DComp!
+                    if (has_blit_rc && src_pt && dc_wrapper && offscreen && std::fabs(scale - 1.0) < 1e-6) {
+                        const D3D11FlipRect up_rc{ blit_rc.left, blit_rc.top, blit_rc.right, blit_rc.bottom };
+                        D3D11FlipRect strips[4]{};
+                        D3D11FlipRect inner{};
+                        const int n_strips = compute_d3d11_perimeter_strips(up_rc, scope_rc, strips, inner);
+                        if (!inner.empty()) {
+                            ScopedDockedPanelClip panel_clip(dc_wrapper, dst_pt, size_wh, g_stats, g_cfg.enable_stats);
+                            for (int si = 0; si < n_strips; ++si) {
+                                const auto& st_r = strips[si];
+                                if (st_r.empty()) continue;
+                                int32_t s_dst[2] = { st_r.x0, st_r.y0 };
+                                int32_t s_src[2] = { src_pt[0] + (st_r.x0 - dst_pt[0]), src_pt[1] + (st_r.y0 - dst_pt[1]) };
+                                int32_t s_wh[2]  = { st_r.width(), st_r.height() };
+                                g_orig_screen_blit(dc_wrapper, s_dst, offscreen, s_src, s_wh, scale);
+                            }
+                            paint_notify.skip_canvas_overlays = true;
+                            return;
+                        }
+                    }
+                    // Fallback (e.g. non-1.0 scale): let GDI update rulers/timeline cleanly behind the visual.
                 }
             } else if (is_primary_frame_hwnd && offscreen && offscreen == tl_gpu_vp.window_off) {
                 // Issue #111 P1-2: clear unconsumed PlaybackLease flag on matching primary blit even if gate refused.
@@ -10095,10 +10119,15 @@ static int32_t __fastcall detour_pwoff_clear_rect(void* offscreen, const int32_t
     if (tl_gpu_vp.active && is_ui_tid && offscreen && rect && offscreen != tl_gpu_vp.window_off) {
         const int32_t vp_w = tl_gpu_vp.clip_x1 - tl_gpu_vp.clip_x0;
         const int32_t vp_h = tl_gpu_vp.clip_y1 - tl_gpu_vp.clip_y0;
+        // Bug H: only skip ClearRect on offscreens confirmed as viewport overlays (composited onto window_off)!
+        bool known_ov = false;
+        for (uint32_t i = 0; i < g_gpu_vp_known_ov_cnt; ++i) {
+            if (g_gpu_vp_known_ov_offs[i] == offscreen) { known_ov = true; break; }
+        }
         // Check the OFFSCREEN's own dimensions (not dirty rect, which shrinks below vp/2 when zoomed out!)
         const int32_t ow = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(offscreen) + 0x60);
         const int32_t oh = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(offscreen) + 0x64);
-        if (ow >= (vp_w - 64) && oh >= (vp_h - 64) && ow <= 8192 && oh <= 8192) {
+        if (known_ov && ow >= (vp_w - 64) && oh >= (vp_h - 64) && ow <= 8192 && oh <= 8192) {
             const bool already_registered = (tl_gpu_vp.find_overlay_slot(offscreen) >= 0);
             if (tl_gpu_vp.add_overlay_slot(offscreen) >= 0) {
                 if (already_registered) {
@@ -10216,9 +10245,29 @@ static int32_t __fastcall detour_pwoff_composite_rect(
     if (blend_mode == 0 && flags == 0 && use_color != 0 && g_smart_fill.should_use_behind_blend()) {
         blend_mode = 29;
     }
+    const bool is_ui_tid_cmp = (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
+    if (is_ui_tid_cmp && dst_off && src_off && src_off != dst_off &&
+        blend_mode == 0 && use_color == 0 && use_mask == 0) {
+        void* const win_off_ref = tl_gpu_vp.active
+            ? tl_gpu_vp.window_off
+            : g_last_window_backing_off.load(std::memory_order_relaxed);
+        if (win_off_ref && dst_off == win_off_ref && src_off != tl_gpu_vp.src_lvl0_off) {
+            const auto* sb = reinterpret_cast<const uint8_t*>(src_off);
+            const int32_t s_abpp = *reinterpret_cast<const int32_t*>(sb + 0x9C);
+            const int32_t s_rbpp = *reinterpret_cast<const int32_t*>(sb + 0xA0);
+            if (s_abpp == 1 && s_rbpp == 4) {
+                bool known = false;
+                for (uint32_t i = 0; i < g_gpu_vp_known_ov_cnt; ++i) {
+                    if (g_gpu_vp_known_ov_offs[i] == src_off) { known = true; break; }
+                }
+                if (!known && g_gpu_vp_known_ov_cnt < kGpuVpDirtyOvCap) {
+                    g_gpu_vp_known_ov_offs[g_gpu_vp_known_ov_cnt++] = src_off;
+                }
+            }
+        }
+    }
     if (tl_gpu_vp.active && dst_off == tl_gpu_vp.window_off &&
-        blend_mode == 0 && use_color == 0 && use_mask == 0 &&
-        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        blend_mode == 0 && use_color == 0 && use_mask == 0 && is_ui_tid_cmp) {
         const int32_t sidx = tl_gpu_vp.find_overlay_slot(src_off);
         if (sidx >= 0) {
             auto& slot = tl_gpu_vp.overlay_slots[sidx];

@@ -1510,9 +1510,10 @@ public:
             hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), std::max<uint32_t>(2u, hint_y_strips_ * 2u));
         }
 
-        if (tot_disp > 0u && generate_mips && frame_srv_) {
+        if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
             generate_frame_mips(win);
+            mips_valid_win_ = win;
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
@@ -1720,9 +1721,10 @@ public:
                 hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), hint_y_strips_ * 2u);
             }
         }
-        if (tot_disp > 0u && generate_mips && frame_srv_) {
+        if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
             generate_frame_mips(win);
+            mips_valid_win_ = win;
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
@@ -1949,6 +1951,7 @@ private:
         frame_tex_.reset();
         frame_w_ = 0; frame_h_ = 0;
         fw_ = FrameWindow{};
+        mips_valid_win_ = ViewWindow{};
         pool_.set_frame_window(fw_);
     }
 
@@ -2122,6 +2125,7 @@ private:
         }
         if (origin_changed) {
             if (fw_.valid()) ++window_shifts_;
+            mips_valid_win_ = ViewWindow{};
             const float zero[4] = { 0.f, 0.f, 0.f, 0.f };
             ctx_->ClearUnorderedAccessViewFloat(frame_uav_, zero);
         }
@@ -2412,6 +2416,7 @@ private:
     int32_t                    frame_w_   = 0;
     int32_t                    frame_h_   = 0;
     FrameWindow                fw_{};
+    ViewWindow                 mips_valid_win_{};
     uint64_t                   window_shifts_   = 0ULL;
     uint64_t                   window_reallocs_ = 0ULL;
     uint64_t                   window_refusals_ = 0ULL;

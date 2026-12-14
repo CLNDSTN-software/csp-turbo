@@ -283,7 +283,11 @@ struct ViewMap {
         for (int i = 0; i < 6; ++i) vm.m[i] = p.matrix6[i];
         vm.ms        = p.mip_scale;
         vm.hc        = (p.half_px_center != 0) ? 0.5 : 0.0;
-        vm.post      = (p.half_px_center != 0) ? 0.0 : 0.5;
+        // Bug D (verified @ CSP CVR_Ctor 0x142506B62 & ViewportBilinearResample 0x1434C4A80):
+        // ViewMap always produces exact CSP canvas coords (post = 0.0) so bounds checks and
+        // nearest-neighbor floor(u) never shift by 0.5 canvas px; D3D11 linear texel-center
+        // bias is applied strictly to g_sam_tri via cb.checker_a[3]!
+        vm.post      = 0.0;
         vm.dpi       = (p.dpi_scale > 0.0 && std::isfinite(p.dpi_scale)) ? p.dpi_scale : 1.0;
         vm.bias_x    = p.view_bias_x;
         vm.bias_y    = p.view_bias_y;
@@ -2264,10 +2268,11 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         return float4(1.0, 1.0, 1.0, 1.0); // blank-white view (+0x1330)
     }
     float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
-    // Issue #111 P1-3: clamp interior UV + use analytical affine gradients so early-return border
-    // quads never corrupt 2x2 ddx/ddy mip selection and linear taps never pull (0,0,0,0) padding!
-    float u_c = clamp(u, 0.5, max(0.5, geom2.x - 0.5));
-    float v_c = clamp(v, 0.5, max(0.5, geom2.y - 0.5));
+    // Issue #111 P1-3 + Bug D: bounds check and g_sam_pt use raw CSP canvas coords (u, v);
+    // g_sam_tri adds checker_a.w (D3D11 texel-center / AreaBox midpoint bias when half_px_center == 0)
+    // and clamps to [0.5, canvas - 0.5] with analytical affine gradients so border quads never bleed!
+    float u_c = clamp(u + checker_a.w, 0.5, max(0.5, geom2.x - 0.5));
+    float v_c = clamp(v + checker_a.w, 0.5, max(0.5, geom2.y - 0.5));
     float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
     float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
     float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
@@ -2556,12 +2561,19 @@ public:
         cb.surround_rgb[0] = static_cast<float>(p.surround_rgb[0]) * (1.0f / 255.0f);
         cb.surround_rgb[1] = static_cast<float>(p.surround_rgb[1]) * (1.0f / 255.0f);
         cb.surround_rgb[2] = static_cast<float>(p.surround_rgb[2]) * (1.0f / 255.0f);
-        // Nearest-neighbor pixel-crisp sampling when >= 2 client px per canvas px, smooth trilinear otherwise
-        cb.surround_rgb[3] = ((p.zoom_scale / vm.dpi) >= 2.0) ? 1.0f : 0.0f;
+        // Nearest-neighbor pixel-crisp sampling only when unrotated AND >= 2 client px per canvas px;
+        // rotated zoomed-in views stay smooth trilinear to eliminate staircase jaggies.
+        const bool is_unrotated = (std::fabs(vm.du_dy()) < 1e-6 && std::fabs(vm.dv_dx()) < 1e-6);
+        cb.surround_rgb[3] = (is_unrotated && (p.zoom_scale / vm.dpi) >= 2.0) ? 1.0f : 0.0f;
         cb.checker_a[0]    = static_cast<float>(p.checker_a_rgb[0]) * (1.0f / 255.0f);
         cb.checker_a[1]    = static_cast<float>(p.checker_a_rgb[1]) * (1.0f / 255.0f);
         cb.checker_a[2]    = static_cast<float>(p.checker_a_rgb[2]) * (1.0f / 255.0f);
-        cb.checker_a[3]    = 1.0f;
+        // Bug D: D3D11 linear texel-center / AreaBox midpoint bias for g_sam_tri when half_px_center == 0.
+        const double step_px = vm.texels_per_px();
+        const double lin_bias = (p.half_px_center != 0)
+            ? 0.0
+            : std::max(0.5 * vm.ms, 0.5 * step_px);
+        cb.checker_a[3]    = static_cast<float>(lin_bias);
         cb.checker_b[0]    = static_cast<float>(p.checker_b_rgb[0]) * (1.0f / 255.0f);
         cb.checker_b[1]    = static_cast<float>(p.checker_b_rgb[1]) * (1.0f / 255.0f);
         cb.checker_b[2]    = static_cast<float>(p.checker_b_rgb[2]) * (1.0f / 255.0f);

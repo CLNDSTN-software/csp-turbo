@@ -22139,14 +22139,13 @@ static int run_e82_pr1b_tests() {
     // T3: unified ViewMap parity (DPI 1.0/1.25/1.5/2.0, rotation/flip, window origin, blank-white)
     // ------------------------------------------------------------------------
     {
-        // Legacy (pre-PR-1B) math, copied verbatim, for the 1.0-DPI bit-exactness check.
+        // Exact CSP CVR mapping (post = 0.0; D3D11 linear bias applied strictly in g_sam_tri via checker_a[3]).
         auto legacy_map = [](const GpuViewportFrameParams& p, double wx, double wy, double& u, double& v) {
-            const double hc   = (p.half_px_center != 0) ? 0.5 : 0.0;
-            const double post = (p.half_px_center != 0) ? 0.0 : 0.5;
+            const double hc = (p.half_px_center != 0) ? 0.5 : 0.0;
             const double vx = wx - static_cast<double>(p.origin_x) + hc;
             const double vy = wy - static_cast<double>(p.origin_y) + hc;
-            u = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + post) * p.mip_scale;
-            v = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + post) * p.mip_scale;
+            u = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2]) * p.mip_scale;
+            v = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5]) * p.mip_scale;
         };
         const double dpis[4] = { 1.0, 1.25, 1.5, 2.0 };
         const double angs[4] = { 0.0, 0.5235987755982988, 1.5707963267948966, 2.5 };
@@ -22170,14 +22169,14 @@ static int run_e82_pr1b_tests() {
                         p.ext_w = 6144; p.ext_h = 4096; p.ext_org_x = 1024; p.ext_org_y = 768;
                         const ViewMap vm = ViewMap::from(p);
                         ++cases;
-                        // client -> canvas against the closed form; bit-exact legacy at 1.0 DPI
+                        // client -> canvas against the closed form; bit-exact at 1.0 DPI (no +0.5 shift when hpc==0!)
                         for (int k = 0; k < 16; ++k) {
                             const double wx = p.clip_x0 + 97.0 * k, wy = p.clip_y0 + 53.0 * k;
                             double u = 0, v = 0; vm.client_to_canvas(wx, wy, u, v);
                             const double vx = (wx - p.origin_x) * dpi + p.view_bias_x + (hpc ? 0.5 : 0.0);
                             const double vy = (wy - p.origin_y) * dpi + p.view_bias_y + (hpc ? 0.5 : 0.0);
-                            const double eu = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + (hpc ? 0.0 : 0.5)) * p.mip_scale;
-                            const double ev = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + (hpc ? 0.0 : 0.5)) * p.mip_scale;
+                            const double eu = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2]) * p.mip_scale;
+                            const double ev = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5]) * p.mip_scale;
                             if (std::fabs(u - eu) > 1e-9 || std::fabs(v - ev) > 1e-9) ++legacy_diff;
                             if (dpi == 1.0) {
                                 double lu = 0, lv = 0; legacy_map(p, wx, wy, lu, lv);
@@ -25111,6 +25110,87 @@ static int run_e82_1bit_mono_and_blend_tests() {
         pres.purge_gpu_overlay_slot(ovA);
         chk(pres.recorded_overlay_line_count() == 1u,
             "PanZoom overlay: purge_gpu_overlay_slot removes only re-cleared slot lines");
+    }
+
+    // ---- 9. Round 2 Pan/Zoom/Rotate fixes (Bugs A/B/C/D): 0x0852, 2D Camera inverse, 0x0064 AnimFolder, ViewMap post=0 ----
+    {
+        // Bug A (outside AnimFolder): identity 0x0834 has tx=ox_852, ty=oy_852; canvas = M_0834(p + ox_854 - ox_852) + pos
+        const int32_t ox_852 = 240, oy_852 = 160, ox_854 = 300, oy_854 = 190, pos_x = 12, pos_y = -8;
+        const double core_id[8] = { 1.0, 1.0, 0.0, 0.0, ox_852 + 128.0, oy_852 + 64.0, 128.0, 64.0 };
+        const double sub_id[6]  = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+        const LayerAffine2x3 m_id = LayerAffine2x3::from_csp_resizable_info(core_id, 0.0, sub_id);
+        E82NodeKfInputs r_out{};
+        r_out.prop_83f = true; r_out.prop_840 = true; r_out.has_0848 = true;
+        r_out.has_kf_xf = true; r_out.kf_from_0834 = true; r_out.kf_is_affine = true; r_out.local_xf = m_id;
+        r_out.has_0852 = true; r_out.ox_852 = ox_852; r_out.oy_852 = oy_852;
+        r_out.has_0854 = true; r_out.ox_854 = ox_854; r_out.oy_854 = oy_854;
+        r_out.pos_x = pos_x; r_out.pos_y = pos_y;
+        const E82NodeKfResult res_out = resolve_e82_node_kf_state(r_out, E82AncKfContext{});
+        const double px = 17.0, py = 23.0;
+        const double cx_out = res_out.node_xf.a * (px + res_out.kf_ox) + res_out.node_xf.b * (py + res_out.kf_oy) + res_out.node_xf.tx;
+        const double cy_out = res_out.node_xf.c * (px + res_out.kf_ox) + res_out.node_xf.d * (py + res_out.kf_oy) + res_out.node_xf.ty;
+        chk(res_out.use_kf_ox && res_out.kf_ox == (ox_854 - ox_852) && res_out.kf_oy == (oy_854 - oy_852) &&
+            std::fabs(cx_out - (px + ox_854 + pos_x)) < 1e-9 && std::fabs(cy_out - (py + oy_854 + pos_y)) < 1e-9,
+            "Bug A (outside AnimFolder): identity 0x0834 + 0x0852 + [layer+0x180] maps p -> p + ox_854 + pos");
+
+        // Bug A (inside AnimFolder): scaled/rotated AnimFolder 0x0834 with 0x0852 -> M_anim(p + ox_854 - anim_ox_852 + pos)
+        const double core_s[8] = { 2.0, 2.0, 90.0, 0.0, ox_852 + 128.0, oy_852 + 64.0, 128.0, 64.0 };
+        const LayerAffine2x3 m_anim = LayerAffine2x3::from_csp_resizable_info(core_s, 0.0, sub_id);
+        E82NodeKfInputs af{};
+        af.is_folder = true; af.is_anim_folder = true; af.prop_83f = true; af.prop_840 = true;
+        af.has_kf_xf = true; af.kf_from_0834 = true; af.kf_is_affine = true; af.local_xf = m_anim;
+        af.has_0852 = true; af.ox_852 = ox_852; af.oy_852 = oy_852;
+        const E82NodeKfResult af_r = resolve_e82_node_kf_state(af, E82AncKfContext{});
+        E82NodeKfInputs cel{};
+        cel.prop_83f = true; cel.has_0848 = true; cel.has_0854 = true;
+        cel.ox_854 = ox_854; cel.oy_854 = oy_854; cel.pos_x = pos_x; cel.pos_y = pos_y;
+        const E82NodeKfResult cel_r = resolve_e82_node_kf_state(cel, af_r.child_ctx);
+        chk(cel_r.use_kf_ox && cel_r.kf_ox == (ox_854 - ox_852 + pos_x) && cel_r.kf_oy == (oy_854 - oy_852 + pos_y) &&
+            std::fabs(cel_r.node_xf.a - m_anim.a) < 1e-9 && std::fabs(cel_r.node_xf.tx - m_anim.tx) < 1e-9,
+            "Bug A (inside AnimFolder): cel uses anim_ox_852 + [layer+0x180] inside M_anim");
+
+        // Bug B: LayerAffine2x3::invert exact inverse (2D Camera 0x0A8C + 0x0A96 offset)
+        const double cam_core[8] = { 0.5, 0.5, 30.0, 0.0, 1100.0, 700.0, 960.0, 540.0 };
+        const LayerAffine2x3 cam_fwd = LayerAffine2x3::from_csp_resizable_info(cam_core, 0.0, sub_id);
+        LayerAffine2x3 cam_inv{};
+        const bool inv_ok = cam_fwd.invert(cam_inv);
+        const LayerAffine2x3 comp_id = LayerAffine2x3::mul(cam_inv, cam_fwd);
+        chk(inv_ok && comp_id.is_identity(1e-9) && std::fabs(std::hypot(cam_inv.a, cam_inv.c) - 2.0) < 1e-9,
+            "Bug B: LayerAffine2x3::invert produces exact 2D Camera canvas->camera inverse (0.5x box -> 2x zoom)");
+        LayerAffine2x3 sing{ 0.0, 0.0, 5.0, 0.0, 0.0, 6.0 };
+        chk(!sing.invert(cam_inv), "Bug B: singular matrix rejected cleanly by invert()");
+
+        // Bug C: Image Material (0x0064) inside Animation Folder routes via RenderCache instead of dropping 0x0064
+        E82NodeKfInputs im{};
+        im.prop_83f = true; im.has_0848 = true; im.kf_from_0064 = true;
+        const E82NodeKfResult im_r = resolve_e82_node_kf_state(im, af_r.child_ctx);
+        chk(im_r.facts_has_keyframes && !im_r.facts_kf_affine_ok && im_r.node_xf.is_identity(),
+            "Bug C: Image Material (0x0064) inside AnimFolder routes via RenderCache identity");
+
+        // Bug D: ViewMap post=0.0, lin_bias in checker_a[3], rotated zoom>=200% stays trilinear
+        GpuViewportFrameParams vp0{};
+        vp0.active = true; vp0.half_px_center = 0; vp0.mip_scale = 1.0; vp0.zoom_scale = 2.0; vp0.dpi_scale = 1.0;
+        vp0.matrix6[0] = 0.5; vp0.matrix6[4] = 0.5; vp0.lvl0_w = 1920; vp0.lvl0_h = 1080;
+        vp0.clip_x1 = 1920; vp0.clip_y1 = 1080;
+        double u0 = 0.0, v0 = 0.0;
+        ViewMap::from(vp0).client_to_canvas(0.0, 0.0, u0, v0);
+        const auto cb200 = D3D11FlipPresenter::build_vp_cb(vp0, 960.0, 540.0, 960.0, 540.0);
+        chk(u0 == 0.0 && v0 == 0.0 && cb200.surround_rgb[3] == 1.0f && std::fabs(cb200.checker_a[3] - 0.5f) < 1e-6f,
+            "Bug D: half_px_center=0 at 200% unrotated -> u=0.0 (zero shift), point-sampled, lin_bias=0.5");
+
+        // 50% zoom (step=2.0) -> lin_bias=1.0; rotated 200% -> trilinear (surround_rgb[3]==0)
+        GpuViewportFrameParams vp50 = vp0;
+        vp50.zoom_scale = 0.5; vp50.matrix6[0] = 2.0; vp50.matrix6[4] = 2.0;
+        const auto cb50 = D3D11FlipPresenter::build_vp_cb(vp50, 960.0, 540.0, 960.0, 540.0);
+        GpuViewportFrameParams vprot = vp0;
+        vprot.matrix6[0] = 0.35355339; vprot.matrix6[1] = -0.35355339;
+        vprot.matrix6[3] = 0.35355339; vprot.matrix6[4] =  0.35355339;
+        const auto cbrot = D3D11FlipPresenter::build_vp_cb(vprot, 960.0, 540.0, 960.0, 540.0);
+        GpuViewportFrameParams vphc1 = vp0; vphc1.half_px_center = 1;
+        const auto cbhc1 = D3D11FlipPresenter::build_vp_cb(vphc1, 960.0, 540.0, 960.0, 540.0);
+        chk(std::fabs(cb50.checker_a[3] - 1.0f) < 1e-6f && cb50.surround_rgb[3] == 0.0f &&
+            cbrot.surround_rgb[3] == 0.0f && cbhc1.checker_a[3] == 0.0f,
+            "Bug D: 50% lin_bias=1.0, rotated 200% uses trilinear, half_px_center=1 has lin_bias=0.0");
     }
 
     if (fails == 0) std::printf("  [PASS] E82 Issue #109/111/113: 1-bit mono, mixed mips, Colorize, settle coverage, 0x083F ancestor KF, PanZoom CspLazy\n");
