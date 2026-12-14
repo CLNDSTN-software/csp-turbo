@@ -1062,8 +1062,9 @@ struct TilePageFacts {
     bool     is_opaque    = false; // every pixel has alpha == 255
     bool     is_uniform   = false;
     bool     missing_want = false; // requested LOD was not resident (caller should stream)
-    uint64_t pixel_hash   = 0ULL;  // stable hash of the resident tile's TileIdentity (for ContentKey)
-    TileState state       = TileState::Ready; // Stale => tile_exact = false + MaterializeReq (PR 1C)
+    uint64_t pixel_hash       = 0ULL;  // stable hash of the resident tile's TileIdentity (for ContentKey)
+    TileState state           = TileState::Ready; // Stale => tile_exact = false + MaterializeReq (PR 1C)
+    bool     missing_resident = false; // Stale fallback had no same-LOD resident page (hole / coarser / default mask)
 };
 
 // ============================================================================
@@ -1181,7 +1182,8 @@ struct FramePlan {
     std::vector<StreamWant>      wants;
     std::vector<PlannedResample> resamples;
     std::vector<MaterializeReq>  mat_reqs;   // PR 1C: Stale CspLazy tiles seen by the compiler (I-LAZY-OCC)
-    bool                         has_stale = false;
+    bool                         has_stale           = false;
+    bool                         has_missing_content = false; // deferred wants, missing/coarser stale tiles, or memo exhaustion
     uint32_t                     tiles_skipped_root_hit = 0u;
     uint32_t                     tiles_prefix_memo_hit  = 0u;
     uint32_t                     tiles_folder_memo_hit  = 0u;
@@ -1196,6 +1198,7 @@ struct FramePlan {
         resamples.clear();
         mat_reqs.clear();
         has_stale              = false;
+        has_missing_content    = false;
         tiles_skipped_root_hit = 0u;
         tiles_prefix_memo_hit  = 0u;
         tiles_folder_memo_hit  = 0u;
@@ -1879,11 +1882,15 @@ struct ScopeEmitter {
                     if (f.state == TileState::Stale) {
                         note_stale(plan, ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) });
                         tile_exact = false;
+                        if (f.missing_resident || f.shift > 0u) plan.has_missing_content = true;
                         if (f.ref.is_transparent() || f.shift > 0u) any_missing_src = true;
                     } else if (f.missing_want) {
                         plan.wants.push_back(StreamWant{ ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) }, prio });
                         tile_exact = false;
-                        any_missing_src = true;
+                        plan.has_missing_content = true;
+                        // Use a valid same-LOD stale resident page (shift==0) if available instead of
+                        // dropping the transformed layer as a 256x256 transparent hole when uploads defer.
+                        if (f.ref.is_transparent() || f.shift > 0u) any_missing_src = true;
                     }
                     rkey_h.add_u32(static_cast<uint32_t>(sx));
                     rkey_h.add_u32(static_cast<uint32_t>(sy));
@@ -1985,9 +1992,11 @@ struct ScopeEmitter {
                 if (qf[qi].state == TileState::Stale) {
                     note_stale(plan, ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
                     tile_exact = false;
+                    if (qf[qi].missing_resident || qf[qi].shift > 0u) plan.has_missing_content = true;
                 } else if (qf[qi].missing_want) {
                     plan.wants.push_back(StreamWant{ ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
                     tile_exact = false;
+                    plan.has_missing_content = true;
                 }
                 if (qf[qi].shift > max_shift) max_shift = qf[qi].shift;
                 if (!qf[qi].ref.is_transparent()) {
@@ -2093,10 +2102,12 @@ struct ScopeEmitter {
                     if (mf.state == TileState::Stale) {
                         note_stale(plan, ls.mask[slot], Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
                         tile_exact = false;
+                        if (mf.missing_resident) plan.has_missing_content = true;
                     } else if (mf.missing_want) {
                         plan.wants.push_back(StreamWant{ ls.mask[slot], Lod{ lod },
                             TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
                         tile_exact = false;
+                        plan.has_missing_content = true;
                     }
                     mop.quad[qi] = mf.ref.bits;
                     if (mf.ref.kind() == PageKind::SolidMask) {
@@ -2642,7 +2653,11 @@ inline void compile_frame_parallel(
     for (size_t ti = 0u; ti < num_tiles; ++ti) {
         auto& po = sc.per_tile[ti];
         if (!po.tile_exact) out_plan.all_exact = false;
-        if (po.plan.memo_exhausted) out_plan.memo_exhausted = true;
+        if (po.plan.has_missing_content || !po.plan.wants.empty()) out_plan.has_missing_content = true;
+        if (po.plan.memo_exhausted) {
+            out_plan.memo_exhausted      = true;
+            out_plan.has_missing_content = true;
+        }
         out_plan.tiles_prefix_memo_hit += po.plan.tiles_prefix_memo_hit;
         out_plan.tiles_folder_memo_hit += po.plan.tiles_folder_memo_hit;
         out_plan.tiles_occluded_ops    += po.plan.tiles_occluded_ops;
@@ -2680,8 +2695,9 @@ inline void compile_frame_parallel(
                     const PageRef real_ref = resolver.reserve_memo(req.key);
                     if (real_ref.is_transparent()) {
                         if (req.resample_idx != UINT32_MAX) {
-                            out_plan.memo_exhausted = true;
-                            out_plan.all_exact      = false;
+                            out_plan.memo_exhausted      = true;
+                            out_plan.all_exact           = false;
+                            out_plan.has_missing_content = true;
                             break;
                         }
                         // Optional SaveAcc / SaveSrc when memo pool is full -> simply omit save op

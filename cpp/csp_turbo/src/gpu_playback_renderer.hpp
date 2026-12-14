@@ -332,13 +332,16 @@ inline bool has_vp_transform_moved(
 }
 
 // Pure reuse gate for interactive pan/zoom/rotate: when the user is actively panning/zooming on
-// the same (content_gen, tile_write_seq, doc_id), allow re-projecting last_rendered_srv_ even if
-// a lazy tile deferred on the base frame, avoiding 40ms lazy re-materialization on every mousemove.
+// the same (content_gen, tile_write_seq, doc_id), allow re-projecting last_rendered_srv_ ONLY when
+// the frame is exact OR has zero missing/deferred/holey tiles (i.e. only clean same-LOD resident
+// stale lazy tiles deferred). Frames with deferred uploads, missing tiles, coarser fallbacks, or
+// transparent holes must NEVER be frozen across a pan/zoom/rotate gesture.
 inline constexpr bool can_reuse_inexact_frame_for_pan(
     bool pan_input_active,
-    bool last_rendered_exact
+    bool last_rendered_exact,
+    bool last_rendered_pan_reusable
 ) noexcept {
-    return last_rendered_exact || pan_input_active;
+    return last_rendered_exact || (pan_input_active && last_rendered_pan_reusable);
 }
 
 // 3. Two-tier idle reclaim: heavy VRAM frees at 45s idle (5s under pressure), while the lightweight
@@ -4842,7 +4845,8 @@ public:
             if (!last_rendered_win_.contains(win))                                rmiss |= (1u << 5);
             if (!can_reuse_inexact_frame_for_pan(
                     pan_input_active || req_mode == InteractiveMode::PanZoom,
-                    last_rendered_exact_))                                        rmiss |= (1u << 6);
+                    last_rendered_exact_,
+                    last_rendered_pan_reusable_))                                 rmiss |= (1u << 6);
             if (!engine_.is_ready() || engine_.device_gen() != last_rendered_dev_gen_) rmiss |= (1u << 7);
             if (pre_job_.prepared)                                                rmiss |= (1u << 8);
             if (want_parity_dump_.load(std::memory_order_relaxed))                rmiss |= (1u << 9);
@@ -5195,7 +5199,8 @@ public:
         last_rendered_h_           = fres.h;
         last_rendered_org_x_       = fres.org_x;
         last_rendered_org_y_       = fres.org_y;
-        last_rendered_exact_       = fres.exact && (fres.canvas_srv != nullptr);
+        last_rendered_exact_        = fres.exact && (fres.canvas_srv != nullptr);
+        last_rendered_pan_reusable_ = (fres.canvas_srv != nullptr) && !fres.has_missing_content;
 
         last_scope_rc_ = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
         return PaintVerdict::BypassCpuPaint;
@@ -6234,9 +6239,10 @@ private:
     }
 
     void invalidate_same_frame_reuse() noexcept {
-        last_rendered_srv_   = nullptr;
-        last_rendered_exact_ = false;
-        last_rendered_content_gen_ = 0ULL;
+        last_rendered_srv_          = nullptr;
+        last_rendered_exact_        = false;
+        last_rendered_pan_reusable_ = false;
+        last_rendered_content_gen_  = 0ULL;
     }
 
     static void release_model_sp(void* model, void* model_ctrl) noexcept {
@@ -6450,7 +6456,8 @@ private:
     int32_t                   last_rendered_h_           = 0;
     int32_t                   last_rendered_org_x_       = 0; // FrameWindow origin of last_rendered_srv_
     int32_t                   last_rendered_org_y_       = 0;
-    bool                      last_rendered_exact_       = false;
+    bool                      last_rendered_exact_        = false;
+    bool                      last_rendered_pan_reusable_ = false;
     void invalidate_canvas_window(HWND h, const D3D11FlipRect& sc) const noexcept {
         if (!h || !IsWindow(h)) return;
         RECT r{};

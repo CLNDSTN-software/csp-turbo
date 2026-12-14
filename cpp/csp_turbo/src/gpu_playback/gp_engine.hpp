@@ -438,9 +438,10 @@ public:
     TilePageFacts resolve_color_stale_resident(const SurfaceDesc& sd, Lod want_lod, TileXY tile) const noexcept {
         TilePageFacts out{};
         if (try_hit_color_lod_stale(sd, want_lod, tile, out)) {
-            out.state        = TileState::Stale;
-            out.missing_want = false;
-            out.is_opaque    = false;
+            out.state            = TileState::Stale;
+            out.missing_want     = false;
+            out.missing_resident = false;
+            out.is_opaque        = false;
             return out;
         }
         for (uint8_t s = 1u; static_cast<uint32_t>(want_lod.k) + s <= kMaxLod; ++s) {
@@ -448,30 +449,34 @@ public:
             const TileXY ct{ static_cast<int16_t>(tile.x >> s), static_cast<int16_t>(tile.y >> s) };
             TilePageFacts anc{};
             if (try_hit_color_lod_stale(sd, clod, ct, anc)) {
-                anc.shift        = s;
-                anc.state        = TileState::Stale;
-                anc.missing_want = false;
-                anc.is_opaque    = false;
+                anc.shift            = s;
+                anc.state            = TileState::Stale;
+                anc.missing_want     = false;
+                anc.missing_resident = true;
+                anc.is_opaque        = false;
                 return anc;
             }
         }
-        out.state        = TileState::Stale;
-        out.missing_want = false;
-        out.is_opaque    = false;
+        out.state            = TileState::Stale;
+        out.missing_want     = false;
+        out.missing_resident = true;
+        out.is_opaque        = false;
         return out;
     }
 
     TilePageFacts resolve_mask_stale_resident(const SurfaceDesc& sd, Lod want_lod, TileXY tile) const noexcept {
         TilePageFacts out{};
         if (try_hit_mask_lod_stale(sd, want_lod, tile, out)) {
-            out.state        = TileState::Stale;
-            out.missing_want = false;
+            out.state            = TileState::Stale;
+            out.missing_want     = false;
+            out.missing_resident = false;
             return out;
         }
-        out.state        = TileState::Stale;
-        out.missing_want = false;
-        out.ref          = PageRef::solid_mask(sd.def_fill);
-        out.pixel_hash   = 0x4D41534B5354414CULL ^ sd.def_fill;
+        out.state            = TileState::Stale;
+        out.missing_want     = false;
+        out.missing_resident = true;
+        out.ref              = PageRef::solid_mask(sd.def_fill);
+        out.pixel_hash       = 0x4D41534B5354414CULL ^ sd.def_fill;
         return out;
     }
 
@@ -1139,8 +1144,9 @@ struct FrameResult {
     int32_t                   org_y      = 0;
     FrameWindow               window{};
     Lod                       lod{ 0u };
-    bool                      exact      = true;
-    bool                      has_stale  = false; // PR 1C: a Stale CspLazy tile was displayed (retry next frame)
+    bool                      exact               = true;
+    bool                      has_stale           = false; // PR 1C: a Stale CspLazy tile was displayed (retry next frame)
+    bool                      has_missing_content = false; // deferred uploads, missing/coarser stale tiles, or pool/memo drop
     FrameRenderStats          stats{};
 };
 
@@ -1532,6 +1538,7 @@ public:
         uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
         bool all_exact = true;
         bool any_stale = false;
+        bool any_missing_content = false;
         int64_t plan_acc_qpc = 0LL;
         int64_t upload_acc_qpc = 0LL;
         int64_t disp_acc_qpc = 0LL;
@@ -1568,6 +1575,9 @@ public:
             tot_occ      += plan_.tiles_occluded_ops;
             if (!plan_.all_exact) all_exact = false;
             if (plan_.has_stale) any_stale = true;
+            if (plan_.has_missing_content || !plan_.wants.empty() || plan_.memo_exhausted) {
+                any_missing_content = true;
+            }
             out_ok = true;
         };
 
@@ -1637,9 +1647,16 @@ public:
                 return self_fn(self_fn, rgt_w, need_stream_sub, need_stream_sub ? remaining_upload_ms() : 0u);
             }
             if (pool_exhausted && !plan_.memo_exhausted) {
-                bool ok = false;
-                execute_current_plan(sw, false, ok);
-                return ok;
+                // Recompile after rollback_pending_memos so any tiles uploaded in up_now are bound
+                // and fresh valid memo slots are reserved before executing the 1x1 base tile.
+                const int64_t tp_re = now_qpc();
+                compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
+                plan_acc_qpc += (now_qpc() - tp_re);
+                if (!plan_.memo_exhausted) {
+                    bool ok = false;
+                    execute_current_plan(sw, false, ok);
+                    return ok;
+                }
             }
             return false;
         };
@@ -1687,6 +1704,7 @@ public:
             pool_.rollback_pending_memos();
             const bool need_stream_sub = strip0_pool_exhausted;
             const int32_t rows = pre.sub_win.t1.y - pre.sub_win.t0.y;
+            const int32_t cols = pre.sub_win.t1.x - pre.sub_win.t0.x;
             if (rows > 1) {
                 const int32_t mid = pre.sub_win.t0.y + (rows / 2);
                 ViewWindow top_w = pre.sub_win; top_w.t1.y = static_cast<int16_t>(mid);
@@ -1699,8 +1717,25 @@ public:
                     pool_.begin_frame(&surfaces, &src, frame_no_);
                     strip0_ok = run_sub_window(run_sub_window, bot_w, need_stream_sub, need_stream_sub ? remaining_upload_ms() : 0u);
                 }
+            } else if (cols > 1) {
+                const int32_t mid = pre.sub_win.t0.x + (cols / 2);
+                ViewWindow lft_w = pre.sub_win; lft_w.t1.x = static_cast<int16_t>(mid);
+                ViewWindow rgt_w = pre.sub_win; rgt_w.t0.x = static_cast<int16_t>(mid);
+                ++frame_no_;
+                pool_.begin_frame(&surfaces, &src, frame_no_);
+                strip0_ok = run_sub_window(run_sub_window, lft_w, need_stream_sub, need_stream_sub ? remaining_upload_ms() : 0u);
+                if (strip0_ok) {
+                    ++frame_no_;
+                    pool_.begin_frame(&surfaces, &src, frame_no_);
+                    strip0_ok = run_sub_window(run_sub_window, rgt_w, need_stream_sub, need_stream_sub ? remaining_upload_ms() : 0u);
+                }
             } else if (strip0_pool_exhausted && !plan_.memo_exhausted) {
-                execute_current_plan(pre.sub_win, false, strip0_ok);
+                const int64_t tp_re = now_qpc();
+                compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
+                plan_acc_qpc += (now_qpc() - tp_re);
+                if (!plan_.memo_exhausted) {
+                    execute_current_plan(pre.sub_win, false, strip0_ok);
+                }
             }
         }
         const bool strip0_split = (frame_no_ > pre.f_before);
@@ -1746,6 +1781,7 @@ public:
         res.lod                  = win.lod;
         res.exact                = all_exact && !any_stale;
         res.has_stale            = any_stale;
+        res.has_missing_content  = any_missing_content || (deferred_cnt > 0u);
         res.stats.plan_us        = to_us(plan_acc_qpc);
         res.stats.upload_us      = to_us(upload_acc_qpc);
         res.stats.dispatch_us    = to_us(disp_acc_qpc);
@@ -1814,6 +1850,7 @@ public:
         uint32_t tot_pre_hits = 0u, tot_fld_hits = 0u, tot_occ = 0u;
         bool all_exact = true;
         bool any_stale = false;
+        bool any_missing_content = false;
         int64_t plan_acc_qpc = 0LL;
         int64_t upload_acc_qpc = 0LL;
         int64_t disp_acc_qpc = 0LL;
@@ -1847,6 +1884,9 @@ public:
             tot_occ      += plan_.tiles_occluded_ops;
             if (!plan_.all_exact) all_exact = false;
             if (plan_.has_stale) any_stale = true;
+            if (plan_.has_missing_content || !plan_.wants.empty() || plan_.memo_exhausted) {
+                any_missing_content = true;
+            }
             out_ok = true;
         };
 
@@ -1919,9 +1959,14 @@ public:
                 return self_fn(self_fn, rgt_w, need_stream_sub, need_stream_sub ? remaining_upload_ms() : 0u);
             }
             if (pool_exhausted && !plan_.memo_exhausted) {
-                bool ok = false;
-                execute_current_plan(sw, ok);
-                return ok;
+                const int64_t tp_re = now_qpc();
+                compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
+                plan_acc_qpc += (now_qpc() - tp_re);
+                if (!plan_.memo_exhausted) {
+                    bool ok = false;
+                    execute_current_plan(sw, ok);
+                    return ok;
+                }
             }
             return false;
         };
@@ -1972,6 +2017,7 @@ public:
         res.lod                  = win.lod;
         res.exact                = all_exact && !any_stale;
         res.has_stale            = any_stale;
+        res.has_missing_content  = any_missing_content || (deferred_cnt > 0u);
         res.stats.plan_us        = to_us(plan_acc_qpc);
         res.stats.upload_us      = to_us(upload_acc_qpc);
         res.stats.dispatch_us    = to_us(disp_acc_qpc);
