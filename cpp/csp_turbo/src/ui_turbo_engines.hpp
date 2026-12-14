@@ -2700,6 +2700,36 @@ public:
     static constexpr uint64_t kThresholdUs    = 50000ULL;    // >= 50ms
     static constexpr uint64_t kMaxCaptureUs   = 60000000ULL; // up to 60s
 
+    static constexpr uint8_t kPhaseDisp      = 1u; // E69v5 post-dispatch DispatchMessageW
+    static constexpr uint8_t kPhaseE69Flush  = 2u; // E69v5 post-dispatch flush
+    static constexpr uint8_t kPhasePretrans  = 3u; // g_orig_pretranslate_msg (shortcuts, Ctrl+Z, etc.)
+    static constexpr uint8_t kPhasePumpGap   = 4u; // inter-message DispatchMessageW stall (queued msg age >= 50ms or busy CPU)
+    static constexpr uint8_t kPhaseUndoHook  = 5u; // detour_undo_notify_batch post-hook
+
+    static constexpr const char* phase_name(uint8_t phase) noexcept {
+        switch (phase) {
+            case kPhaseE69Flush: return "E69P";
+            case kPhasePretrans: return "PRETR";
+            case kPhasePumpGap:  return "PUMP";
+            case kPhaseUndoHook: return "UNDO";
+            case kPhaseDisp:
+            default:             return "DISP";
+        }
+    }
+
+    // Distinguishes a real UI-thread freeze during DispatchMessageW from a normal idle sleep
+    // inside GetMessageW: idle sleep has incoming_msg_age_ms ~ 0 and cpu_us ~ 0, whereas a
+    // blocked UI thread leaves queued input/timer messages aging >= 50ms or burns >= 50ms CPU.
+    static constexpr bool should_record_pump_gap(
+        uint64_t gap_us,
+        uint32_t incoming_msg_age_ms,
+        uint64_t cpu_us
+    ) noexcept {
+        if (gap_us < kThresholdUs || gap_us > kMaxCaptureUs) return false;
+        return (incoming_msg_age_ms >= 50u && incoming_msg_age_ms <= 600000u) ||
+               (cpu_us >= kThresholdUs);
+    }
+
     void record(
         uint64_t  tick_ms,
         uint32_t  msg_id,

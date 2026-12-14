@@ -31187,6 +31187,186 @@ static int run_fps_render_details_tests() {
     return fails;
 }
 
+static int run_ui_freeze_prevention_tests() {
+    std::printf("\n=== Running UI Freeze Prevention & Stall Telemetry Tests ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] UiFreezePrevention: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // 1. HistoryJournalStore::is_open() & has_matching_checkpoint_try_lock() must NEVER block on mtx_
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring root = std::wstring(tmp_dir) + L"csp_turbo_freeze_test_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        HistoryJournalStore store;
+        std::string err;
+        chk(!store.is_open(), "store starts closed");
+        chk(store.open(root, err), "store opens cleanly in %TEMP%");
+        chk(store.is_open(), "store.is_open() returns true after open()");
+
+        std::atomic<bool> locked_flag{false};
+        std::atomic<bool> release_flag{false};
+        std::thread holder([&]() {
+            auto lk = store.lock_for_test();
+            locked_flag.store(true, std::memory_order_release);
+            while (!release_flag.load(std::memory_order_acquire)) {
+                Sleep(5);
+            }
+        });
+        while (!locked_flag.load(std::memory_order_acquire)) {
+            Sleep(1);
+        }
+
+        const uint64_t q0 = e24_qpc_now();
+        const bool open_now = store.is_open();
+        const bool match_now = store.has_matching_checkpoint_try_lock("doc_a", 4096, 1700000000);
+        const uint64_t elapsed_us = e24_qpc_to_us(e24_qpc_now() - q0);
+
+        release_flag.store(true, std::memory_order_release);
+        holder.join();
+
+        chk(open_now, "is_open() still returns true while mtx_ is held by background thread");
+        chk(!match_now, "has_matching_checkpoint_try_lock() returns false immediately when mtx_ is contended");
+        chk(elapsed_us < 10000ULL, "is_open() + has_matching_checkpoint_try_lock() completed in <10ms under contention");
+
+        store.close(true);
+        chk(!store.is_open(), "is_open() returns false immediately after close()");
+
+        // Cleanup temp dir
+        DeleteFileW((root + L"\\history.db").c_str());
+        DeleteFileW((root + L"\\history.db-wal").c_str());
+        DeleteFileW((root + L"\\history.db-shm").c_str());
+        RemoveDirectoryW((root + L"\\checkpoints").c_str());
+        RemoveDirectoryW((root + L"\\recovered").c_str());
+        RemoveDirectoryW((root + L"\\atomic_guard").c_str());
+        RemoveDirectoryW(root.c_str());
+        std::printf("  [PASS] HistoryJournalStore lock-free is_open() + try_lock under mtx_ contention (%.2fms)\n",
+            static_cast<double>(elapsed_us) / 1000.0);
+    }
+
+    // 2. RunningFileHistoryEngine UI-thread entry points must NEVER block when store_.mtx_ is held
+    {
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring root = std::wstring(tmp_dir) + L"csp_turbo_rfh_freeze_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        TurboConfig hcfg{};
+        hcfg.enabled                            = true;
+        hcfg.feature_file_history               = true;
+        hcfg.history_replace_stock_autorecovery = true;
+        wcsncpy_s(hcfg.history_dir, 260, root.c_str(), _TRUNCATE);
+        TurboStats hstats{};
+        auto eng = std::make_unique<RunningFileHistoryEngine>();
+        eng->init(nullptr, hcfg, &hstats);
+        chk(eng->is_ready(), "RunningFileHistoryEngine initializes ready in temp dir");
+
+        std::atomic<bool> locked_flag{false};
+        std::atomic<bool> release_flag{false};
+        std::thread holder([&]() {
+            auto lk = eng->store().lock_for_test();
+            locked_flag.store(true, std::memory_order_release);
+            while (!release_flag.load(std::memory_order_acquire)) {
+                Sleep(5);
+            }
+        });
+        while (!locked_flag.load(std::memory_order_acquire)) {
+            Sleep(1);
+        }
+
+        const uint64_t q0 = e24_qpc_now();
+        const bool rdy = eng->is_ready();
+        const bool sup = eng->should_suppress_stock_autorecovery();
+        eng->on_undo_commit(nullptr, 3, GetCurrentThreadId(), false);
+        eng->on_canvas_view_painted(nullptr, nullptr, 1ULL);
+        const uint64_t elapsed_us = e24_qpc_to_us(e24_qpc_now() - q0);
+
+        release_flag.store(true, std::memory_order_release);
+        holder.join();
+        eng->shutdown(false);
+        eng.reset();
+
+        chk(rdy, "eng->is_ready() stays true under store_.mtx_ contention");
+        chk(sup, "should_suppress_stock_autorecovery() succeeds non-blocking under store_.mtx_ contention");
+        chk(elapsed_us < 15000ULL, "UI-thread RunningFileHistory hooks returned in <15ms while store_.mtx_ was held");
+
+        DeleteFileW((root + L"\\history.db").c_str());
+        DeleteFileW((root + L"\\history.db-wal").c_str());
+        DeleteFileW((root + L"\\history.db-shm").c_str());
+        RemoveDirectoryW((root + L"\\checkpoints").c_str());
+        RemoveDirectoryW((root + L"\\recovered").c_str());
+        RemoveDirectoryW((root + L"\\atomic_guard").c_str());
+        RemoveDirectoryW(root.c_str());
+        std::printf("  [PASS] RunningFileHistoryEngine UI hooks non-blocking under store_.mtx_ contention (%.2fms)\n",
+            static_cast<double>(elapsed_us) / 1000.0);
+    }
+
+    // 3. E24 ttas_spinlock_acquire_retry: bounded ~3ms wall-time cap on self-held lock + normal release acquire
+    {
+        int32_t self_held = 1;
+        ScopedYieldLock yl{};
+        const uint64_t q0 = e24_qpc_now();
+        ttas_spinlock_acquire_retry(&yl, &self_held, 1, 4000, 16u, nullptr, false);
+        const uint64_t elapsed_us = e24_qpc_to_us(e24_qpc_now() - q0);
+        chk(yl.locked == 0, "self-held LockRetryN returns locked=0");
+        chk(elapsed_us < 40000ULL, "self-held LockRetryN(4000) returns cleanly within bounded wall-time cap (<40ms)");
+
+        int32_t contended = 1;
+        std::thread releaser([&]() {
+            Sleep(1);
+            reinterpret_cast<std::atomic<int32_t>*>(&contended)->store(0, std::memory_order_release);
+        });
+        ScopedYieldLock yl2{};
+        ttas_spinlock_acquire_retry(&yl2, &contended, 1, 4000, 16u, nullptr, false);
+        releaser.join();
+        // Either acquired cleanly if releaser ran before cap, or safely returned locked=0 without hanging
+        if (yl2.locked == 1) {
+            chk(contended == 1, "acquired LockRetryN holds mutex=1");
+            reinterpret_cast<std::atomic<int32_t>*>(&contended)->store(0, std::memory_order_release);
+        } else {
+            chk(contended == 0, "unacquired LockRetryN leaves released mutex=0");
+        }
+        std::printf("  [PASS] E24 ttas_spinlock_acquire_retry bounded cap (%.2fms) + contended handoff\n",
+            static_cast<double>(elapsed_us) / 1000.0);
+    }
+
+    // 4. FreezeSpikeRing: PRETR / PUMP / UNDO phases + idle GetMessageW non-false-positive filter
+    {
+        chk(FreezeSpikeRing::should_record_pump_gap(18328000ULL, 18203u, 0ULL),
+            "18.3s queued-age UI hang is recorded as PUMP spike");
+        chk(!FreezeSpikeRing::should_record_pump_gap(5000000ULL, 0u, 0ULL),
+            "5s idle GetMessageW sleep with age=0 and cpu=0 is NOT false-positived");
+        chk(FreezeSpikeRing::should_record_pump_gap(120000ULL, 0u, 90000ULL),
+            "120ms CPU-bound stall is recorded as PUMP spike");
+        chk(!FreezeSpikeRing::should_record_pump_gap(20000ULL, 100u, 20000ULL),
+            "sub-50ms gap is below FreezeSpikeRing threshold");
+
+        FreezeSpikeRing ring;
+        ring.record(1000ULL, WM_KEYDOWN, static_cast<uintptr_t>('Z'), 0x1234u, 18328000ULL, 12000ULL, FreezeSpikeRing::kPhasePretrans);
+        ring.record(2000ULL, WM_PAINT,   0u, 0x1234u, 250000ULL, 5000ULL, FreezeSpikeRing::kPhasePumpGap);
+        ring.record(3000ULL, 3u,         1u, 0x5678u, 75000ULL,  0ULL,    FreezeSpikeRing::kPhaseUndoHook);
+
+        FreezeSpikeEntry snap[8]{};
+        uint64_t tot = 0ULL;
+        uint32_t max_us = 0u;
+        const uint32_t n = ring.snapshot(snap, 8u, tot, max_us);
+        chk(n == 3u && tot == 3ULL && max_us == 18328000u, "FreezeSpikeRing captures PRETR/PUMP/UNDO spikes + max");
+        chk(snap[0].msg_id == WM_KEYDOWN && snap[0].wparam == static_cast<uintptr_t>('Z') &&
+            std::strcmp(FreezeSpikeRing::phase_name(snap[0].phase), "PRETR") == 0, "PRETR phase label & key details");
+        chk(std::strcmp(FreezeSpikeRing::phase_name(snap[1].phase), "PUMP") == 0, "PUMP phase label");
+        chk(std::strcmp(FreezeSpikeRing::phase_name(snap[2].phase), "UNDO") == 0, "UNDO phase label");
+        std::printf("  [PASS] FreezeSpikeRing PRETR/PUMP/UNDO capture & idle-sleep rejection\n");
+    }
+
+    std::printf(fails == 0 ? "  [PASS] UI Freeze Prevention & Stall Telemetry: all checks passed\n"
+                           : "  [FAIL] UI Freeze Prevention & Stall Telemetry: %d failures\n", fails);
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -31288,6 +31468,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());
     fails += report_suite_fails("run_timeline_view_memory_tests", run_timeline_view_memory_tests());
     fails += report_suite_fails("run_fps_render_details_tests", run_fps_render_details_tests());
+    fails += report_suite_fails("run_ui_freeze_prevention_tests", run_ui_freeze_prevention_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

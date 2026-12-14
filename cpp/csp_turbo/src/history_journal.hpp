@@ -788,6 +788,7 @@ public:
             sq.step(st);
             sq.finalize(st);
         }
+        WriteRelease64(reinterpret_cast<volatile LONG64*>(&db_), reinterpret_cast<LONG64>(db_));
         return true;
     }
 
@@ -847,25 +848,34 @@ public:
 
     void close(bool clean_exit) {
         std::lock_guard<std::mutex> lk(mtx_);
-        if (!db_) return;
+        void* closing_db = db_;
+        if (!closing_db) return;
+        // Publish closed state atomically before teardown so UI-thread is_open() sees false immediately.
+        WriteRelease64(reinterpret_cast<volatile LONG64*>(&db_), 0LL);
         const auto& sq = WinSqlite3Api::get();
         if (clean_exit && !session_id_.empty()) {
             void* st = nullptr;
-            if (sq.prepare_v2(db_, "UPDATE sessions SET clean_exit = 1, last_heartbeat_epoch = ?1 WHERE session_id = ?2;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            if (sq.prepare_v2(closing_db, "UPDATE sessions SET clean_exit = 1, last_heartbeat_epoch = ?1 WHERE session_id = ?2;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
                 sq.bind_int64(st, 1, history_util::utc_now_epoch_sec());
                 sq.bind_text(st, 2, session_id_.c_str(), -1, WinSqlite3Api::transient_dtor());
                 sq.step(st);
                 sq.finalize(st);
             }
-            sq.exec(db_, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+            sq.exec(closing_db, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
         }
-        sq.close_v2(db_);
-        db_ = nullptr;
+        sq.close_v2(closing_db);
     }
 
+    // Lock-free & Gen-0 ABI-preserving: reads db_ atomically without acquiring mtx_
+    // (which the background SQLite worker holds during WAL I/O).
     bool is_open() const noexcept {
-        std::lock_guard<std::mutex> lk(mtx_);
-        return db_ != nullptr;
+        static_assert(sizeof(void*) == sizeof(LONG64), "64-bit pointer required for ReadAcquire64");
+        return ReadAcquire64(reinterpret_cast<const volatile LONG64*>(&db_)) != 0LL;
+    }
+
+    // Test seam for contention verification in csp_turbo_tests.exe.
+    std::unique_lock<std::mutex> lock_for_test() const {
+        return std::unique_lock<std::mutex>(mtx_);
     }
 
     // Safe, idempotent schema upgrade for preview_blobs + preview_hash columns
@@ -1003,13 +1013,11 @@ public:
     // Issue #92: O(1) check whether an intact checkpoint already exists for this exact
     // (doc_id, file_size, source_mtime), avoiding redundant 100+ MB copies on atomic save guards
     // and post-save read-only reopens.
-    bool has_matching_checkpoint(
+    bool has_matching_checkpoint_locked(
         const std::string& doc_id,
         int64_t            file_size,
         int64_t            source_mtime_epoch
     ) {
-        if (doc_id.empty() || file_size <= 0 || source_mtime_epoch <= 0) return false;
-        std::lock_guard<std::mutex> lk(mtx_);
         if (!db_) return false;
         const auto& sq = WinSqlite3Api::get();
         void* st = nullptr;
@@ -1031,6 +1039,29 @@ public:
             sq.finalize(st);
         }
         return found;
+    }
+
+    bool has_matching_checkpoint(
+        const std::string& doc_id,
+        int64_t            file_size,
+        int64_t            source_mtime_epoch
+    ) {
+        if (doc_id.empty() || file_size <= 0 || source_mtime_epoch <= 0) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        return has_matching_checkpoint_locked(doc_id, file_size, source_mtime_epoch);
+    }
+
+    // Non-blocking UI-thread variant: if the background worker currently holds mtx_, returns false
+    // immediately so Ctrl+S falls back to the <0.2ms NTFS hard-link guard instead of stalling UI.
+    bool has_matching_checkpoint_try_lock(
+        const std::string& doc_id,
+        int64_t            file_size,
+        int64_t            source_mtime_epoch
+    ) {
+        if (doc_id.empty() || file_size <= 0 || source_mtime_epoch <= 0) return false;
+        std::unique_lock<std::mutex> lk(mtx_, std::try_to_lock);
+        if (!lk.owns_lock()) return false;
+        return has_matching_checkpoint_locked(doc_id, file_size, source_mtime_epoch);
     }
 
     int64_t append_tile_commit(
@@ -1923,6 +1954,8 @@ public:
     HistoryPruneStats prune_to_budget(uint64_t budget_bytes, uint32_t retention_days) {
         HistoryPruneStats st_out{};
         st_out.total_bytes_before = measure_total_bytes();
+        std::vector<std::wstring> files_to_delete;
+        {
         std::lock_guard<std::mutex> lk(mtx_);
         if (!db_) return st_out;
         const auto& sq = WinSqlite3Api::get();
@@ -1948,7 +1981,7 @@ public:
                 if (sq.changes) st_out.checkpoints_pruned += static_cast<uint64_t>(sq.changes(db_));
                 sq.finalize(s);
             }
-            if (!cp_file.empty()) DeleteFileW(cp_file.c_str());
+            if (!cp_file.empty()) files_to_delete.push_back(cp_file);
         };
 
         // 1. Retention pruning (expired checkpoints older than retention_days)
@@ -2015,7 +2048,7 @@ public:
             }
         }
 
-        // 3. Garbage-collect unreferenced tile_blobs & preview_blobs + incremental vacuum + WAL truncate
+        // 3. Garbage-collect unreferenced tile_blobs & preview_blobs + bounded incremental vacuum + passive WAL checkpoint
         if (st_out.commits_pruned > 0 || st_out.checkpoints_pruned > 0) {
             sq.exec(db_, "DELETE FROM tile_blobs WHERE hash NOT IN (SELECT DISTINCT tile_hash FROM commit_tiles WHERE tile_hash IS NOT NULL);", nullptr, nullptr, nullptr);
             if (sq.changes) st_out.blobs_pruned = static_cast<uint64_t>(sq.changes(db_));
@@ -2025,8 +2058,8 @@ public:
                 "  AND hash NOT IN (SELECT DISTINCT preview_hash FROM checkpoints WHERE preview_hash IS NOT NULL);",
                 nullptr, nullptr, nullptr);
             if (sq.changes) st_out.blobs_pruned += static_cast<uint64_t>(sq.changes(db_));
-            sq.exec(db_, "PRAGMA incremental_vacuum(512);", nullptr, nullptr, nullptr);
-            sq.exec(db_, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+            sq.exec(db_, "PRAGMA incremental_vacuum(64);", nullptr, nullptr, nullptr);
+            sq.exec(db_, "PRAGMA wal_checkpoint(PASSIVE);", nullptr, nullptr, nullptr);
         }
 
         // Compute final size without re-locking mtx_
@@ -2040,6 +2073,11 @@ public:
             }
         }
         st_out.total_bytes_after = after;
+        }
+        // Delete unlinked checkpoint files outside mtx_ so disk I/O never stalls other callers.
+        for (const auto& f : files_to_delete) {
+            if (!f.empty()) DeleteFileW(f.c_str());
+        }
         return st_out;
     }
 

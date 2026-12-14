@@ -8996,16 +8996,6 @@ static void __fastcall detour_undo_notify_single(void* self, int32_t op_type, in
     const bool is_lt_cmd = is_do_commit && CompositeTileCache::is_light_table_undo_action_seh(act_px);
     const bool pure_raster_edit = CompositeTileCache::classify_single_undo_pure_raster(
         is_do_commit, in_c, rtool, is_pure_layer, is_lt_cmd);
-    static std::atomic<int> s_undo_cls_logs{0};
-    if (s_undo_cls_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
-        FILE* df = nullptr;
-        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-            std::fprintf(df, "[UNDO-CLASS] single op=%d merged=%d in_c=%d rtool=%d rbrush=%d pure_l=%d lt=%d -> %s act=%p delay=%d\n",
-                op_type, merged, in_c ? 1 : 0, rtool ? 1 : 0, rbrush ? 1 : 0, is_pure_layer ? 1 : 0, is_lt_cmd ? 1 : 0,
-                pure_raster_edit ? "RASTER" : "FULL", g_comp_cache.active_layer_ptr(), delay_ms);
-            std::fclose(df);
-        }
-    }
     if (op_type == 0) {
         g_pure_raster_undo_set.clear();
     } else if (pure_raster_edit && act_px) {
@@ -9082,8 +9072,11 @@ static size_t extract_undo_batch_actions_seh(void* vec_actions, const void** out
     }
 }
 
+static FreezeSpikeRing g_freeze_spikes;
+
 static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, void* vec_actions) {
     g_orig_undo_notifyb(self, op_type, vec_actions);
+    const uint64_t undo_post_q0 = rb_qpc_now();
     if (op_type == 3 || op_type == 4) {
         const void* slp_batch_ptrs[256]{};
         const size_t slp_batch_n = extract_undo_batch_actions_seh(vec_actions, slp_batch_ptrs, 256u);
@@ -9101,15 +9094,6 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
     size_t batch_cnt = 0;
     const bool all_pure_raster =
         (op_type == 3 || op_type == 4) && is_undo_batch_all_pure_raster_seh(vec_actions, batch_cnt);
-    static std::atomic<int> s_batch_cls_logs{0};
-    if (s_batch_cls_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
-        FILE* df = nullptr;
-        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-            std::fprintf(df, "[UNDO-CLASS] batch op=%d count=%zu all_raster=%d -> %s\n",
-                op_type, batch_cnt, all_pure_raster ? 1 : 0, all_pure_raster ? "RASTER" : "FULL");
-            std::fclose(df);
-        }
-    }
     if (all_pure_raster) {
         timeline_3d_state().bump_raster_edit_epoch();
         g_undo_pure_raster_edits.fetch_add(1, std::memory_order_relaxed);
@@ -9126,6 +9110,15 @@ static void __fastcall detour_undo_notify_batch(void* self, int32_t op_type, voi
     }
     if (g_live_enabled.load(std::memory_order_relaxed)) {
         g_file_history.on_undo_commit(self, op_type, g_ui_tid.load(std::memory_order_relaxed), !all_pure_raster);
+    }
+    const uint64_t undo_post_q1 = rb_qpc_now();
+    if (undo_post_q1 > undo_post_q0) {
+        const uint64_t undo_us = rb_qpc_to_us(undo_post_q1 - undo_post_q0);
+        if (undo_us >= FreezeSpikeRing::kThresholdUs) {
+            g_freeze_spikes.record(GetTickCount64(), static_cast<uint32_t>(op_type),
+                static_cast<uintptr_t>(batch_cnt), reinterpret_cast<uintptr_t>(self),
+                undo_us, 0ULL, FreezeSpikeRing::kPhaseUndoHook);
+        }
     }
 }
 
@@ -9615,7 +9608,6 @@ struct ToolSwitchTraceRing {
     }
 };
 static ToolSwitchTraceRing g_tool_switch_trace;
-static FreezeSpikeRing     g_freeze_spikes;
 
 static int32_t __fastcall detour_select_subtool(void* tool_mgr, BoostSharedPtr* node_byval) {
     const bool has_node = (tool_mgr && node_byval && node_byval->ptr);
@@ -12472,6 +12464,24 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 if (tl_prev_msg_id == 0x7FF0u) {
                     g_last_wt_dispatch_cpu_us.store(prev_cpu_us_rec, std::memory_order_relaxed);
                 }
+                if (dt_us >= FreezeSpikeRing::kThresholdUs && dt_us <= FreezeSpikeRing::kMaxCaptureUs) {
+                    uint64_t gap_cpu_us = prev_cpu_us_rec;
+                    if (dt_us > 150000ULL && tl_prev_msg_end_cyc != 0ULL) {
+                        ULONG64 now_cyc = 0ULL;
+                        QueryThreadCycleTime(GetCurrentThread(), &now_cyc);
+                        const ULONG64 gap_d_cyc = (now_cyc > tl_prev_msg_end_cyc) ? (now_cyc - tl_prev_msg_end_cyc) : 0ULL;
+                        gap_cpu_us = std::min<uint64_t>(static_cast<uint64_t>(gap_d_cyc / 4500ULL), dt_us);
+                    }
+                    const uint32_t msg_age_ms = (msg && msg->time != 0u)
+                        ? static_cast<uint32_t>(GetTickCount() - msg->time)
+                        : 0u;
+                    if (FreezeSpikeRing::should_record_pump_gap(dt_us, msg_age_ms, gap_cpu_us)) {
+                        g_freeze_spikes.record(GetTickCount64(), tl_prev_msg_id,
+                            static_cast<uintptr_t>(tl_prev_msg_wp),
+                            reinterpret_cast<uintptr_t>(tl_prev_msg_hwnd),
+                            dt_us, gap_cpu_us, FreezeSpikeRing::kPhasePumpGap);
+                    }
+                }
                 if (!prev_is_canvas_paint &&
                     g_live_enabled.load(std::memory_order_relaxed) &&
                     g_pacer_first_input_qpc.load(std::memory_order_relaxed) != 0ULL &&
@@ -13139,7 +13149,33 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             }
         }
     }
+    const bool track_pretr_ui =
+        (msg && GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
+    const uint64_t pretr_q0 = track_pretr_ui ? rb_qpc_now() : 0ULL;
+    ULONG64 pretr_c0 = 0ULL;
+    if (track_pretr_ui && !timeline_3d_state().is_brush_down_active()) {
+        QueryThreadCycleTime(GetCurrentThread(), &pretr_c0);
+    }
     const int32_t res = g_orig_pretranslate_msg(msg);
+    if (track_pretr_ui && pretr_q0 != 0ULL) {
+        const uint64_t pretr_q1 = rb_qpc_now();
+        if (pretr_q1 > pretr_q0) {
+            const uint64_t pretr_us = rb_qpc_to_us(pretr_q1 - pretr_q0);
+            if (pretr_us >= FreezeSpikeRing::kThresholdUs) {
+                uint64_t cpu_us = 0ULL;
+                if (pretr_c0 != 0ULL) {
+                    ULONG64 pretr_c1 = 0ULL;
+                    QueryThreadCycleTime(GetCurrentThread(), &pretr_c1);
+                    if (pretr_c1 > pretr_c0) {
+                        cpu_us = std::min<uint64_t>((pretr_c1 - pretr_c0) / 4500ULL, pretr_us);
+                    }
+                }
+                g_freeze_spikes.record(GetTickCount64(), msg->message,
+                    static_cast<uintptr_t>(msg->wParam), reinterpret_cast<uintptr_t>(msg->hwnd),
+                    pretr_us, cpu_us, FreezeSpikeRing::kPhasePretrans);
+            }
+        }
+    }
     if (msg) {
         // Feature 13 (v3.7.31/v3.7.32, Experimental): Timeline <-> Layer Cel Selection Parity
         // CRITICAL (v3.7.32): PreTranslateMessage runs BEFORE DispatchMessageW(msg)!
@@ -14623,13 +14659,15 @@ static void write_wave_b_stats_file() noexcept {
                         uint64_t sp_tot = 0ULL;
                         uint32_t sp_max_us = 0u;
                         const uint32_t sp_n = g_freeze_spikes.snapshot(sp, 8u, sp_tot, sp_max_us);
-                        std::fprintf(f, "v3760_freeze_spikes(>=50ms): total=%llu max=%.1fms",
+                        std::fprintf(f, "v3760_freeze_spikes(>=50ms): total=%llu max=%.1fms e24_slow50=%llu(max=%.1fms)",
                             static_cast<unsigned long long>(sp_tot),
-                            static_cast<double>(sp_max_us) / 1000.0);
+                            static_cast<double>(sp_max_us) / 1000.0,
+                            static_cast<unsigned long long>(e24_slow_waits_50ms().load(std::memory_order_relaxed)),
+                            static_cast<double>(e24_max_wait_us().load(std::memory_order_relaxed)) / 1000.0);
                         for (uint32_t i = 0; i < sp_n; ++i) {
                             std::fprintf(f, " | [t=%llu %s msg=0x%X wp=0x%llX w=%.1f c=%.1f]",
                                 static_cast<unsigned long long>(sp[i].tick_ms),
-                                (sp[i].phase == 2u) ? "E69P" : "DISP",
+                                FreezeSpikeRing::phase_name(sp[i].phase),
                                 sp[i].msg_id,
                                 static_cast<unsigned long long>(sp[i].wparam),
                                 static_cast<double>(sp[i].wall_us) / 1000.0,
