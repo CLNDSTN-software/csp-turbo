@@ -144,6 +144,27 @@ inline bool view_shown_seh(const void* v) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+inline uintptr_t vtbl_of_seh(const void* p) noexcept {
+    if (!p) return 0u;
+    __try {
+        return vtbl_of(p);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0u; }
+}
+
+inline bool view_tree_visible_seh(const Helpers& h, void* list, void* ruler, void* clip) noexcept {
+    if (!h.ok() || !list || !ruler || !clip) return false;
+    __try {
+        if (vtbl_of(list) != h.vt(kVtblTrackListRva) ||
+            vtbl_of(ruler) != h.vt(kVtblRulerRva) ||
+            vtbl_of(clip) != h.vt(kVtblTrackClipRva)) {
+            return false;
+        }
+        if (!view_shown_seh(list) || !view_shown_seh(ruler) || !view_shown_seh(clip)) return false;
+        if (h.tree_visible && h.tree_visible(list) == 0) return false;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
 inline void* parent_seh(const void* v) noexcept {
     __try {
         void* p = rd_ptr(v, kViewParentPtr);
@@ -227,7 +248,7 @@ inline LiveSample sample(const Helpers& h, void* any_view) noexcept {
     LiveSample s{};
     if (!h.ok() || !any_view) return s;
     void* list = parent_seh(any_view);
-    if (!list || vtbl_of(list) != h.vt(kVtblTrackListRva)) return s;
+    if (!list || vtbl_of_seh(list) != h.vt(kVtblTrackListRva)) return s;
     __try {
         s.list    = list;
         s.title   = rd_ptr(list, kListTitle);

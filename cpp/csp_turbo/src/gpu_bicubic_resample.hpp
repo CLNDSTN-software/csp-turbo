@@ -661,7 +661,13 @@ public:
     GpuTileEpochTable epoch_table;
 
     ~GpuBicubicResampleEngine() noexcept {
-        shutdown(false);
+        shutdown(process_detaching_.load(std::memory_order_acquire));
+    }
+
+    // I-TEARDOWN: called on DLL_PROCESS_DETACH(process_terminating=true) so static destruction never
+    // joins prewarm_thread_ or calls D3D11 COM Release() under the loader lock.
+    void mark_process_detaching() noexcept {
+        process_detaching_.store(true, std::memory_order_release);
     }
 
     // Called from detour_tile_unlock_write BEFORE releasing CSP's per-tile lock!
@@ -1751,6 +1757,7 @@ private:
     std::thread                          prewarm_thread_;
     std::atomic<bool>                    prewarm_running_{false};
     std::atomic<bool>                    shutting_down_{false};
+    std::atomic<bool>                    process_detaching_{false};
     std::atomic<bool>                    initialized_atomic_{false};
     std::atomic<uint64_t>                last_active_ms_{0ULL};
     std::atomic<bool>                    session_thrash_bypass_{false};

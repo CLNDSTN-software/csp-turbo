@@ -1916,7 +1916,11 @@ private:
 
     void invalidate_ruler() const noexcept {
         // Engine 83: while the GPU Timeline is leased the bracket animates on the GPU at display rate.
-        if (overlay_changed_cb_ && overlay_changed_cb_()) return;
+        // Only notify Engine 83 if Temp Loop is active OR was active on the previous notify (so turning
+        // Temp Loop off still erases the bracket, while tab switches/hovers while OFF never wake Engine 83).
+        const bool loop_now = loop_on_.load(std::memory_order_acquire);
+        const bool prev_on  = last_overlay_notified_on_.exchange(loop_now, std::memory_order_acq_rel);
+        if ((loop_now || prev_on) && overlay_changed_cb_ && overlay_changed_cb_()) return;
         HWND host = ruler_host_hwnd_.load(std::memory_order_acquire);
         if (host && IsWindow(host) && ruler_valid_.load(std::memory_order_acquire)) {
             InvalidateRect(host, &ruler_rect_, FALSE);
@@ -2584,6 +2588,7 @@ private:
     int32_t              drag_tl_cur_      = 0;
     double               drag_tl_fps_      = 24.0;
     std::vector<int32_t> drag_cel_stops_;
+    mutable std::atomic<bool> last_overlay_notified_on_{false};
 };
 
 } // namespace csp_turbo

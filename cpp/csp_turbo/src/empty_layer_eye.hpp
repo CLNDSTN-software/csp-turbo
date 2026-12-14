@@ -681,9 +681,15 @@ public:
                         EmptyLayerEyeEngine::PassBudget& budget, bool apply) noexcept {
         PassResult r{};
         patches_.clear();
+        patched_view_      = nullptr;
+        patched_items_beg_ = nullptr;
+        patched_items_cnt_ = 0u;
         uint8_t* items = nullptr;
         size_t n = 0u;
         if (!read_items_seh(view, items, n) || !items) return r;
+        patched_view_      = view;
+        patched_items_beg_ = items;
+        patched_items_cnt_ = n;
         auto& st = eng.stats();
         for (size_t i = 0u; i < n; ++i) {
             uint8_t* item = items + i * empty_eye_abi::kItemStride;
@@ -719,10 +725,23 @@ public:
 
     // Restore every patched item state (call right after CSP's Draw returns, or on unwind).
     void restore() noexcept {
-        for (auto it = patches_.rbegin(); it != patches_.rend(); ++it) {
-            write_state_seh(it->item, it->state);
+        if (!patches_.empty()) {
+            uint8_t* cur_items = nullptr;
+            size_t cur_n = 0u;
+            const bool same_vec = patched_view_ &&
+                                  read_items_seh(patched_view_, cur_items, cur_n) &&
+                                  cur_items == patched_items_beg_ &&
+                                  cur_n == patched_items_cnt_;
+            if (same_vec) {
+                for (auto it = patches_.rbegin(); it != patches_.rend(); ++it) {
+                    write_state_seh(it->item, it->state);
+                }
+            }
+            patches_.clear();
         }
-        patches_.clear();
+        patched_view_      = nullptr;
+        patched_items_beg_ = nullptr;
+        patched_items_cnt_ = 0u;
     }
 
     size_t pending_patches() const noexcept { return patches_.size(); }
@@ -763,6 +782,9 @@ private:
     std::vector<KeyEntry>       keys_;
     std::vector<const uint8_t*> stack_;
     std::vector<Patch>          patches_;
+    const uint8_t*              patched_view_      = nullptr;
+    const uint8_t*              patched_items_beg_ = nullptr;
+    size_t                      patched_items_cnt_ = 0u;
 };
 
 // Pure recheck invalidation predicate (Issue #102): also triggers when a prior clipped thumbnail
@@ -781,9 +803,18 @@ public:
     static constexpr uint64_t kStuckPostResetMs = 250u;
 
     EmptyEyeMsgHost() noexcept = default;
-    ~EmptyEyeMsgHost() noexcept { destroy(); }
+    ~EmptyEyeMsgHost() noexcept {
+        if (!process_detaching_.load(std::memory_order_acquire)) {
+            destroy();
+        }
+    }
     EmptyEyeMsgHost(const EmptyEyeMsgHost&) = delete;
     EmptyEyeMsgHost& operator=(const EmptyEyeMsgHost&) = delete;
+
+    // I-TEARDOWN: skip DestroyWindow/UnregisterClassW during process-terminating static destruction.
+    void mark_process_detaching() noexcept {
+        process_detaching_.store(true, std::memory_order_release);
+    }
 
     bool ensure_created_on_ui_thread(RecheckFn cb) noexcept {
         cb_.store(cb, std::memory_order_release);
@@ -882,6 +913,7 @@ private:
     std::atomic<RecheckFn> cb_{nullptr};
     std::atomic<bool>      posted_{false};
     std::atomic<uint64_t>  last_post_ms_{0u};
+    std::atomic<bool>      process_detaching_{false};
     HINSTANCE              hinst_ = nullptr;
     wchar_t                class_name_[64]{};
 };

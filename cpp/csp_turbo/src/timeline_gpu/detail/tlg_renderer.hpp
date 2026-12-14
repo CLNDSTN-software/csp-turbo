@@ -51,7 +51,15 @@ public:
     Renderer() = default;
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
-    ~Renderer() { release_all(); }
+    ~Renderer() {
+        if (!process_detaching_) release_all();
+    }
+
+    // I-TEARDOWN: called on DLL_PROCESS_DETACH(process_terminating=true) so static destruction never
+    // calls COM Release() / CloseHandle() under the Windows loader lock after d3d11/dxgi detach.
+    void mark_process_detaching() noexcept {
+        process_detaching_ = true;
+    }
 
     uint64_t device_gen() const noexcept { return gen_; }
     bool     has_frame() const noexcept { return compose_ != nullptr; }
@@ -477,6 +485,7 @@ private:
     }
 
     uint64_t gen_ = 0ULL, gen_changes_ = 0ULL;
+    bool     process_detaching_ = false;
     int32_t  w_ = 0, h_ = 0;
     IDXGISwapChain1*          swap_ = nullptr;
     HANDLE                    wait_h_ = nullptr;
