@@ -45,6 +45,11 @@
 //        clamps pane widths safely (>= 64px hard floor), updates child rects +
 //        SDockSlot::minW/curW + PWView::Invalidate in real time, and persists
 //        the dragged ratios to SplitRegistry / csp_turbo_panel_splits.ini.
+//        Honors CSP's "Fix width / Fix height of palette dock" exactly like stock
+//        PWDock separators: while Fix width is on, every horizontal-row seam
+//        (pane widths) is inert (no hover, no resize cursor, no drag); while Fix
+//        height is on, every vertical-column seam is. Read live from CSP's globals,
+//        so toggling the menu item applies and releases immediately.
 //
 // Safety invariants:
 //   - Every live CSP memory access is guarded by __try/__except leaf helpers
@@ -103,7 +108,18 @@ inline constexpr uint64_t kVtablePWView             = 0x4CC59B0ULL;
 // Globals & lookup tables (verified against binary + live CSP 5.2.1.0 memory)
 inline constexpr uint64_t kGlobalDropViewSymAnchor  = 0x5F8B2A0ULL;
 inline constexpr uint64_t kGlobalAppContextPtr      = 0x5F860D0ULL;
+// "Window -> Palette Dock -> Fix width / Fix height of palette dock" are two process-wide
+// int32_t globals (NOT per-dock PWDock+0x25C bits). Verified CSP 5.2.1.0:
+//   setter  0x1C76850 bool(int32 fix_w /*ecx*/, int32 fix_h /*edx*/) stores both, returns changed
+//           (called from the menu command 0x1CF3CD0, which then relayouts every dock).
+//   PWDock hit-inset rebuild 0x1C7BB40 / layout 0x1C7C1E0 give separators a grab inset only when
+//           (PWDock+0x25C & 1) && orient(+0x258)==1 && fix_w==0   (0x1C7BCF6 / 0x1C7C504)
+//           (PWDock+0x25C & 1) && orient(+0x258)==2 && fix_h==0   (0x1C7BEE9 / 0x1C7C912)
+//   separator-drag thunks 0x1C73A60/0x1C73A70/0x1C74AE0/0x1C74AF0 early-out when fix_w != 0,
+//           0x1C746D0/0x1C74BC0 early-out when fix_h != 0.
 inline constexpr uint64_t kGlobalFixDockWidth       = 0x5F8BA20ULL; // int32_t: "Fix Width of Palette Dock"
+inline constexpr uint64_t kGlobalFixDockHeight      = 0x5F8BA24ULL; // int32_t: "Fix Height of Palette Dock"
+inline constexpr uint64_t kHelperSetFixDockSize     = 0x1C76850ULL; // int32_t(int32_t fix_w, int32_t fix_h)
 inline constexpr uint64_t kGlobalTouchDragLock      = 0x5F7F810ULL; // int32_t: touch-mode separator drag lock
 inline constexpr uint64_t kTableDockMgrPrimes       = 0x4B55CA0ULL;
 
@@ -1176,6 +1192,48 @@ inline LPCTSTR resolve_divider_cursor_id(bool hovered, bool dragging, DockOrient
 
 inline LPCTSTR resolve_divider_cursor_id(bool hovered, bool dragging) noexcept {
     return resolve_divider_cursor_id(hovered, dragging, DockOrient::Horizontal);
+}
+
+// CSP's native "Fix width / Fix height of palette dock" lock state (see rva::kGlobalFixDockWidth).
+struct PaletteDockLockState {
+    bool fix_width  = false;
+    bool fix_height = false;
+};
+
+// Decodes the raw CSP globals exactly like 0x1C7BCF6 / 0x1C7BEE9 (`cmp dword ptr [g], 0`).
+inline PaletteDockLockState decode_palette_dock_lock(int32_t raw_fix_w, int32_t raw_fix_h) noexcept {
+    PaletteDockLockState s{};
+    s.fix_width  = (raw_fix_w != 0);
+    s.fix_height = (raw_fix_h != 0);
+    return s;
+}
+
+// Mirrors stock PWDock: a horizontal row (orient 1, vertical seam) resizes widths and is frozen by
+// Fix width; a vertical column (orient 2, horizontal seam) resizes heights and is frozen by Fix height.
+inline bool is_split_divider_locked(DockOrient orient, const PaletteDockLockState& lock) noexcept {
+    return (orient == DockOrient::Vertical) ? lock.fix_height : lock.fix_width;
+}
+
+// A locked seam is not a grab target at all: no hover highlight, no resize cursor, no drag.
+inline VerticalDividerHit gate_divider_hit_by_lock(
+    const VerticalDividerHit& hit,
+    const PaletteDockLockState& lock
+) noexcept {
+    if (!hit.hit || !is_split_divider_locked(hit.orient, lock)) return hit;
+    VerticalDividerHit none{};
+    none.split_dock_id = hit.split_dock_id;
+    none.orient        = hit.orient;
+    return none;
+}
+
+inline LPCTSTR resolve_divider_cursor_id(
+    bool hovered,
+    bool dragging,
+    DockOrient orient,
+    const PaletteDockLockState& lock
+) noexcept {
+    if (is_split_divider_locked(orient, lock)) return nullptr;
+    return resolve_divider_cursor_id(hovered, dragging, orient);
 }
 
 inline COLORREF resolve_divider_theme_color(
@@ -2855,6 +2913,7 @@ struct VerticalPanelDockStats {
     uint64_t splits_restored         = 0;
     uint64_t splits_flattened_off    = 0;
     uint64_t splits_dropped_save     = 0;
+    uint64_t divider_lock_blocks     = 0; // Seam hover/press/drag refused by Fix width/height of palette dock
 };
 
 // ============================================================================
@@ -2986,6 +3045,7 @@ public:
         s.splits_restored         = st_splits_restored_.load(std::memory_order_relaxed);
         s.splits_flattened_off    = st_splits_flattened_off_.load(std::memory_order_relaxed);
         s.splits_dropped_save     = st_splits_dropped_save_.load(std::memory_order_relaxed);
+        s.divider_lock_blocks     = st_divider_lock_blocks_.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(mu_);
             s.active_split_rows = static_cast<uint64_t>(registry_.size());
@@ -3056,6 +3116,35 @@ public:
         return divider_dragging_.load(std::memory_order_acquire);
     }
 
+    // Live CSP "Fix width / Fix height of palette dock" state. Read straight from CSP's globals on
+    // every query (no caching), so toggling the menu item locks/unlocks sub-divided seams immediately.
+    PaletteDockLockState palette_dock_lock_state() const noexcept {
+        const uint32_t ovr = lock_override_for_test_.load(std::memory_order_acquire);
+        if ((ovr & 0x80000000u) != 0u) {
+            return decode_palette_dock_lock(static_cast<int32_t>(ovr & 1u), static_cast<int32_t>((ovr >> 1) & 1u));
+        }
+        const uintptr_t b = base_;
+        if (!b) return {};
+        int32_t raw_w = 0;
+        int32_t raw_h = 0;
+        if (!seh::read_i32_seh(reinterpret_cast<const void*>(b + rva::kGlobalFixDockWidth), raw_w)) raw_w = 0;
+        if (!seh::read_i32_seh(reinterpret_cast<const void*>(b + rva::kGlobalFixDockHeight), raw_h)) raw_h = 0;
+        return decode_palette_dock_lock(raw_w, raw_h);
+    }
+
+    bool is_divider_orient_locked(DockOrient orient) const noexcept {
+        return is_split_divider_locked(orient, palette_dock_lock_state());
+    }
+
+    void set_palette_dock_lock_for_test(bool fix_width, bool fix_height) noexcept {
+        lock_override_for_test_.store(0x80000000u | (fix_width ? 1u : 0u) | (fix_height ? 2u : 0u),
+                                      std::memory_order_release);
+    }
+
+    void clear_palette_dock_lock_for_test() noexcept {
+        lock_override_for_test_.store(0u, std::memory_order_release);
+    }
+
     // Queried by BOTH iat_SetClassLongPtrW(GCLP_HCURSOR) and iat_SetCursor via
     // resolve_overlay_desired_cursor() so CSP never stomps IDC_SIZEWE / IDC_SIZENS
     // back to IDC_ARROW while hovering or dragging any horizontal or vertical split divider.
@@ -3068,6 +3157,7 @@ public:
             HWND dh = drag_host_hwnd_.load(std::memory_order_acquire);
             if (dh && (!hwnd || hwnd == dh || IsChild(dh, hwnd))) {
                 const DockOrient d_ori = static_cast<DockOrient>(drag_orient_.load(std::memory_order_acquire));
+                if (is_divider_orient_locked(d_ori)) return nullptr;
                 return get_cursor_for_orient(d_ori);
             }
         }
@@ -3086,6 +3176,7 @@ public:
         DockOrient best_ori   = DockOrient::Horizontal;
         int32_t    best_dist  = INT32_MAX;
         uint32_t   best_depth = 0u;
+        const PaletteDockLockState lock = palette_dock_lock_state();
         {
             std::lock_guard<std::mutex> glk(geom_mu_);
             if (!cached_union_screen_rc_.contains(spt.x, spt.y)) {
@@ -3093,6 +3184,8 @@ public:
             }
             for (const auto& g : cached_splits_) {
                 if (!g.host_hwnd || g.pane_count < 2u) continue;
+                // Fix width/height of palette dock: locked seams show CSP's normal cursor, never a resize one.
+                if (is_split_divider_locked(g.orient, lock)) continue;
                 if (hwnd && hwnd != g.host_hwnd && !IsChild(g.host_hwnd, hwnd)) continue;
                 if (!g.dock_screen_rc.contains(spt.x, spt.y)) continue;
                 const int32_t hh = std::clamp<int32_t>(g.half_hit_px, kMinDividerHalfHitPx, kMaxDividerHalfHitPx);
@@ -3146,6 +3239,12 @@ public:
             if (m == WM_MOUSEMOVE || m == 0x0245u /*WM_POINTERUPDATE*/ || m == 0x7FF0u /*WT_PACKET*/) {
                 if (m == WM_MOUSEMOVE && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
                     finish_divider_drag_ui_thread(false);
+                    return false;
+                }
+                // Fix width/height switched on while a seam drag was live: put the widths back.
+                if (is_divider_orient_locked(drag_session_.orient())) {
+                    st_divider_lock_blocks_.fetch_add(1, std::memory_order_relaxed);
+                    finish_divider_drag_ui_thread(true /* cancel & revert */);
                     return false;
                 }
                 POINT spt{};
@@ -3325,6 +3424,9 @@ public:
         if (!active) return false;
         HWND h = hover_host_hwnd_.load(std::memory_order_acquire);
         if (blit_hwnd != h) return false;
+        if (is_divider_orient_locked(static_cast<DockOrient>(hover_orient_.load(std::memory_order_relaxed)))) {
+            return false;
+        }
         const int32_t l = hover_client_left_.load(std::memory_order_relaxed);
         const int32_t t = hover_client_top_.load(std::memory_order_relaxed);
         const int32_t r = hover_client_right_.load(std::memory_order_relaxed);
@@ -4573,6 +4675,8 @@ private:
         bool     found      = false;
         int32_t  best_dist  = INT32_MAX;
         uint32_t best_depth = 0u;
+        const PaletteDockLockState lock = palette_dock_lock_state();
+        bool     lock_refused = false;
 
         for (const auto& g : snapshot) {
             if (!g.host_hwnd || g.pane_count < 2u) continue;
@@ -4587,8 +4691,12 @@ private:
             for (uint32_t k = 0; k < g.pane_count; ++k) {
                 pane_rcs.push_back(g.pane_screen_rcs[k]);
             }
-            const VerticalDividerHit h = hit_test_split_divider(
+            const VerticalDividerHit raw_h = hit_test_split_divider(
                 g.dock_screen_rc, pane_rcs, g.orient, screen_pt.x, screen_pt.y, g.half_hit_px, g.split_dock_id);
+            // Fix width/height of palette dock: a locked seam is inert, exactly like CSP's own
+            // separators (0x1C7BCF6 / 0x1C7BEE9), so CSP keeps the click and shows its normal cursor.
+            const VerticalDividerHit h = gate_divider_hit_by_lock(raw_h, lock);
+            if (raw_h.hit && !h.hit) lock_refused = true;
             if (h.hit && is_cursor_on_host(g.host_hwnd, screen_pt)) {
                 // Do not steal clicks on the right pane's left-edge PWBoothDragBar collapse chevron!
                 if (g.orient == DockOrient::Horizontal &&
@@ -4606,6 +4714,9 @@ private:
                 }
             }
         }
+        if (!found && lock_refused) {
+            st_divider_lock_blocks_.fetch_add(1, std::memory_order_relaxed);
+        }
         return found;
     }
 
@@ -4615,6 +4726,10 @@ private:
         int32_t start_screen_pos
     ) noexcept {
         if (!geom.split_dock || !geom.host_hwnd || !IsWindow(geom.host_hwnd) || geom.pane_count < 2u) {
+            return false;
+        }
+        if (is_divider_orient_locked(geom.orient)) {
+            st_divider_lock_blocks_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         BoostSp pinned_sp{};
@@ -8187,6 +8302,10 @@ private:
     std::atomic<uint64_t> st_divider_drags_started_{0};
     std::atomic<uint64_t> st_divider_drags_completed_{0};
     std::atomic<uint64_t> st_divider_drags_canceled_{0};
+    mutable std::atomic<uint64_t> st_divider_lock_blocks_{0};
+    // Test-only override of CSP's Fix width/height globals: bit31 = override active,
+    // bit0 = fix width, bit1 = fix height. 0 => read the live CSP globals.
+    std::atomic<uint32_t> lock_override_for_test_{0u};
     std::atomic<uint64_t> st_blobs_sanitized_load_{0};
     std::atomic<uint64_t> st_blobs_sanitized_save_{0};
     std::atomic<uint64_t> st_splits_restored_{0};
