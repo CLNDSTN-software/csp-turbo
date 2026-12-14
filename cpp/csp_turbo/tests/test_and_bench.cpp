@@ -21351,7 +21351,7 @@ static int run_e82_pr1c_tests() {
             chk(p1c.effective(fid) == (lz ? gp::Rung::Lazy : p1b.effective(fid)), "T1 pr1c_default rung table (bits 7..11 Lazy)");
             chk(!lz || (gp::feature_ini_bit(fid) == i && i >= 7u && i <= 11u), "T1 lazy features own kill bits 7..11");
         }
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash(), "T1 current_default == pr3b_default (PR 3B supersedes 3A / 2B / 2A / 1D / 1C)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr4_default().policy_hash(), "T1 current_default == pr3b_default (PR 3B supersedes 3A / 2B / 2A / 1D / 1C)");
         chk(p1c.policy_hash() != p1b.policy_hash(), "T1 pr1c policy hash differs from pr1b");
 
         auto header = [](auto&& setup) { gp::LayerFacts f{}; f.stage = gp::PlanStage::Header; setup(f); return f; };
@@ -23239,7 +23239,7 @@ static int run_e82_pr1d_tests() {
     {
         constexpr gp::FeaturePolicy p1c = gp::FeaturePolicy::pr1c_default();
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash(), "T1-PR1D current_default == pr3b_default (builds on pr1d)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr4_default().policy_hash(), "T1-PR1D current_default == pr3b_default (builds on pr1d)");
         chk(p1d.effective(gp::FeatureId::ExprGrayMono) == gp::Rung::Native && p1d.effective(gp::FeatureId::LayerColorTint) == gp::Rung::Native,
             "T1-PR1D lifts bits 12 & 13 to Native");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -24647,7 +24647,7 @@ static int run_e82_pr2a_tests() {
     {
         constexpr gp::FeaturePolicy p1d = gp::FeaturePolicy::pr1d_default();
         constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash() && p2a.policy_hash() != gp::FeaturePolicy::pr2b_default().policy_hash(), "policy current_default == pr3b_default (supersedes pr2a)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr4_default().policy_hash() && p2a.policy_hash() != gp::FeaturePolicy::pr2b_default().policy_hash(), "policy current_default == pr3b_default (supersedes pr2a)");
         chk(p2a.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Lut && p1d.effective(gp::FeatureId::TonalCorrection) == gp::Rung::Stock,
             "policy pr2a lifts TonalCorrection (bit 14) to Rung::Lut");
         for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) {
@@ -25878,7 +25878,7 @@ static int run_e82_pr2b_tests() {
     {
         constexpr gp::FeaturePolicy p2a = gp::FeaturePolicy::pr2a_default();
         constexpr gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
-        chk(gp::FeaturePolicy::pr3b_default().policy_hash() == gp::FeaturePolicy::current_default().policy_hash() &&
+        chk(gp::FeaturePolicy::pr4_default().policy_hash() == gp::FeaturePolicy::current_default().policy_hash() &&
             gp::FeaturePolicy::pr2b_default().effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock, "policy current_default == pr3a_default (PR 3A builds on pr2b)");
         chk(p2b.effective(gp::FeatureId::ColorProofView) == gp::Rung::Lut && p2a.effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock &&
             p2b.lut3d_enabled() && !p2a.lut3d_enabled(), "pr2b lifts ColorProofView (bit 15) to Rung::Lut and enables 3D LUTs");
@@ -26517,7 +26517,7 @@ static int run_e82_pr3a_tests() {
     {
         constexpr gp::FeaturePolicy p2b = gp::FeaturePolicy::pr2b_default();
         constexpr gp::FeaturePolicy p3a = gp::FeaturePolicy::pr3a_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr3b_default().policy_hash() && p3a.policy_hash() != gp::FeaturePolicy::pr3b_default().policy_hash(), "policy current_default == pr3b_default (PR 3B builds on pr3a)");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr4_default().policy_hash() && p3a.policy_hash() != gp::FeaturePolicy::pr3b_default().policy_hash(), "policy current_default == pr3b_default (PR 3B builds on pr3a)");
         chk(gp::feature_ini_bit(gp::FeatureId::LazyFillLayer) == 19u && gp::kFeatureCount == 20u, "kill bit 19 = LazyFillLayer (dense)");
         chk(p3a.effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Lazy && p2b.effective(gp::FeatureId::LazyFillLayer) == gp::Rung::Stock,
             "pr3a lifts LazyFillLayer to Rung::Lazy (ON by default)");
@@ -27040,7 +27040,7 @@ static int run_e82_pr3b_proxy_fx_tests() {
     {
         constexpr gp::FeaturePolicy p3a = gp::FeaturePolicy::pr3a_default();
         constexpr gp::FeaturePolicy p3b = gp::FeaturePolicy::pr3b_default();
-        chk(gp::FeaturePolicy::current_default().policy_hash() == p3b.policy_hash(), "policy current_default == pr3b_default");
+        chk(gp::FeaturePolicy::current_default().policy_hash() == gp::FeaturePolicy::pr4_default().policy_hash(), "policy current_default == pr4_default (PR 4 builds on pr3b)");
         chk(gp::feature_ini_bit(gp::FeatureId::LeafLayerFx) == 17u && gp::feature_ini_bit(gp::FeatureId::FolderLayerFx) == 18u &&
             gp::feature_ini_bit(gp::FeatureId::SpatialCb20Fill) == 16u, "kill bits: 16 SpatialCb20Fill, 17 LeafLayerFx, 18 FolderLayerFx");
         chk(p3b.effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Proxy && p3a.effective(gp::FeatureId::LeafLayerFx) == gp::Rung::Stock,
@@ -29449,6 +29449,523 @@ static int run_e83_pr3_timeline_pan_zoom_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 PR 4 (T13): Projective Homography (XformKind::Homography) + Materialize-Ahead
+// ============================================================================
+namespace e82_pr4 {
+
+struct HomogMockSrc final : public gp::TileDataSource {
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::vector<uint32_t>>> tiles; // stable_key -> tkey -> px
+    static uint64_t tkey(gp::Lod lod, gp::TileXY t) noexcept {
+        return (static_cast<uint64_t>(lod.k) << 32) | (static_cast<uint64_t>(static_cast<uint16_t>(t.y)) << 16) | static_cast<uint16_t>(t.x);
+    }
+    bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+        auto it = tiles.find(sd.stable_key);
+        if (it == tiles.end()) return false;
+        auto tit = it->second.find(tkey(lod, tile));
+        if (tit == it->second.end()) return false;
+        out_id.te = reinterpret_cast<const void*>(sd.stable_key ^ tkey(lod, tile));
+        out_id.tb_ptr = reinterpret_cast<uintptr_t>(tit->second.data());
+        out_id.tb_ctrl = static_cast<uintptr_t>(tkey(lod, tile));
+        out_id.epoch = 1ULL;
+        out_id.format_sig = 0x0104u;
+        return true;
+    }
+    bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+    bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride,
+                         gp::TileReadMeta& out_meta) noexcept override {
+        out_meta = gp::TileReadMeta{};
+        if (!peek_color_identity(sd, lod, tile, out_meta.id)) {
+            for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + y * stride, 0, 1024u);
+            out_meta.all_empty = true; out_meta.uniform = true;
+            return true;
+        }
+        const auto& v = tiles[sd.stable_key][tkey(lod, tile)];
+        for (uint32_t y = 0u; y < 256u; ++y) std::memcpy(dst + y * stride, v.data() + y * 256u, 1024u);
+        gp::analyze_bgra_tile_facts(dst, stride, out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra, out_meta.all_opaque);
+        return true;
+    }
+    bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t* dst, uint32_t stride, gp::MaskReadMeta& m) noexcept override {
+        m = gp::MaskReadMeta{};
+        for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst + y * stride, 0, 256u);
+        m.uniform = true; m.uniform_a = 0u;
+        return true;
+    }
+};
+
+// Smooth straight-alpha gradient source (step <= 1 LSB / px) with a semi-transparent band and a hole.
+inline uint32_t src_px(int32_t x, int32_t y) noexcept {
+    const uint32_t b = static_cast<uint32_t>((x * 255) / 1023);
+    const uint32_t g = static_cast<uint32_t>((y * 255) / 1023);
+    const uint32_t r = static_cast<uint32_t>(((x + y) * 255) / 2046);
+    uint32_t a = 255u;
+    if (x >= 600 && x < 856) a = 255u - static_cast<uint32_t>((x - 600) / 2);       // ramp 255 -> 128
+    if (x >= 300 && x < 340 && y >= 300 && y < 340) a = 0u;                          // hole
+    return a == 0u ? 0u : (b | (g << 8) | (r << 16) | (a << 24));
+}
+
+} // namespace e82_pr4
+
+static int run_e82_pr4_homography_tests() {
+    using namespace e82_pr4;
+    std::printf("=== ENGINE 82 PR 4: PROJECTIVE HOMOGRAPHY (XformKind::Homography) + MATERIALIZE-AHEAD (T13) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* m) {
+        if (!cond) { std::printf("  [FAIL] E82-4: %s\n", m); ++fails; }
+    };
+
+    // ---------------- T13-1: LayerHomography3x3 math ----------------
+    {
+        static_assert(sizeof(gp::ResampleJobGpu) == 64u, "ResampleJobGpu ABI");
+        static_assert(sizeof(gp::TileOp) == 32u && sizeof(gp::TileHdr) == 16u, "TileOp / TileHdr ABI");
+        chk(offsetof(gp::ResampleJobGpu, inv_m6) == 56u && offsetof(gp::ResampleJobGpu, inv_m7) == 60u, "inv_m6/inv_m7 reuse pad0/pad1");
+        const double sx[4] = { 0.0, 1000.0, 1000.0, 0.0 }, sy[4] = { 0.0, 0.0, 800.0, 800.0 };
+        const double dx[4] = { 120.0, 900.0, 1010.0, 40.0 }, dy[4] = { 60.0, 140.0, 720.0, 650.0 };
+        gp::LayerHomography3x3 h{};
+        chk(gp::homography_from_quads(sx, sy, dx, dy, h), "homography_from_quads (perspective quad)");
+        double max_err = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            double ox = 0.0, oy = 0.0, ow = 0.0;
+            const bool ok = h.map_point(sx[i], sy[i], ox, oy, ow);
+            chk(ok && ow > 0.0, "corner maps in front of the horizon (w > 0)");
+            max_err = std::max(max_err, std::max(std::abs(ox - dx[i]), std::abs(oy - dy[i])));
+        }
+        chk(max_err < 1e-7, "corner projection exact (< 1e-7 px)");
+        gp::LayerHomography3x3 hi{};
+        chk(h.invert(hi), "invert");
+        const gp::LayerHomography3x3 id = gp::LayerHomography3x3::compose(hi, h);
+        double id_err = 0.0;
+        for (int i = 0; i < 9; ++i) id_err = std::max(id_err, std::abs(id.m[i] / id.m[8] - ((i % 4 == 0) ? 1.0 : 0.0)));
+        chk(id_err < 1e-9, "compose(inverse, H) == identity");
+        chk(!h.is_affine() && gp::LayerHomography3x3::from_affine(LayerAffine2x3{ 0.9, -0.2, 5.0, 0.2, 0.9, 3.0 }).is_affine(),
+            "is_affine: perspective false, from_affine true");
+        // Inverse keeps the w-sign convention: a visible dst point (inside the quad) has w_inv > 0.
+        chk(hi.w_at(500.0, 400.0) > 0.0, "inverse w > 0 inside the destination quad");
+        // Horizon detection: a strongly converging quad puts its vanishing line inside a 256 px page.
+        const double cx[4] = { 100.0, 156.0, 200.0, 56.0 }, cy[4] = { 200.0, 200.0, 250.0, 250.0 };
+        gp::LayerHomography3x3 hc{}, hci{};
+        chk(gp::homography_from_quads(sx, sy, cx, cy, hc) && hc.invert(hci), "converging quad");
+        chk(hci.w_at(128.0, 10.0) < 0.0 && hci.w_at(128.0, 230.0) > 0.0, "w <= 0 past the horizon, > 0 on the visible side");
+        gp::HomographyTileJob tj{};
+        chk(gp::normalize_tile_homography(hci, tj) && tj.w_neg && tj.corners_front == 2u,
+            "tile origin past the horizon -> kResampleFlagWNeg, 2/4 corners in front");
+        // Degenerate inputs are rejected cleanly.
+        const double bx[4] = { 0.0, 100.0, 0.0, 100.0 }, by[4] = { 0.0, 0.0, 100.0, 100.0 }; // bow-tie
+        gp::LayerHomography3x3 hb{};
+        chk(!gp::homography_from_quads(sx, sy, bx, by, hb), "non-convex (bow-tie) quad rejected");
+        gp::LayerHomography3x3 sing{}; sing.m[0] = 1.0; sing.m[1] = 2.0; sing.m[3] = 2.0; sing.m[4] = 4.0; sing.m[8] = 1.0; sing.m[2] = 0.0; sing.m[5] = 0.0;
+        gp::LayerHomography3x3 tmp{};
+        chk(!sing.invert(tmp), "singular 3x3 not invertible");
+        // Jacobian LOD step: 2x minification -> step ~2.
+        const gp::LayerHomography3x3 s2 = gp::LayerHomography3x3::scale_translate(2.0, 2.0, 0.0, 0.0);
+        chk(std::abs(s2.jacobian_step(10.0, 10.0) - 2.0) < 1e-12, "jacobian_step of 2x scale == 2");
+        // Filter decode (CSP [xf+0x80] / [xf+0x90]).
+        chk(gp::kf_resample_filter(2, 1) == gp::KfResampleFilter::Bicubic && gp::kf_resample_filter(4, 1) == gp::KfResampleFilter::Bicubic &&
+            gp::kf_resample_filter(1, 1) == gp::KfResampleFilter::Nearest && gp::kf_resample_filter(2, 0) == gp::KfResampleFilter::Nearest &&
+            gp::kf_resample_filter(0, 1) == gp::KfResampleFilter::Unsupported && gp::kf_resample_filter(5, 1) == gp::KfResampleFilter::Unsupported,
+            "kf_resample_filter: 2/4 bicubic, 1/off nearest, 0/3/5 RenderCache");
+        if (fails == 0) std::printf("  [PASS] T13-1 LayerHomography3x3 math (invert/compose/is_affine/corners/horizon/degenerate/filter)\n");
+    }
+
+    // ---------------- T13-2: WARP ResampleCS vs CPU reference ----------------
+    {
+        const int f0 = fails;
+        ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                fn(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 1u, D3D11_SDK_VERSION, &dev, &got, &ctx);
+            }
+        }
+        chk(dev && ctx, "WARP device");
+        if (dev && ctx) {
+            constexpr int32_t kSrc = 1024; // 4 x 4 source tiles in src slice 0
+            auto make_tex = [&](bool uav, ID3D11Texture2D** t) {
+                D3D11_TEXTURE2D_DESC d{}; d.Width = 2048; d.Height = 2048; d.MipLevels = 1; d.ArraySize = 1;
+                d.Format = DXGI_FORMAT_R32_UINT; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+                d.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+                return SUCCEEDED(dev->CreateTexture2D(&d, nullptr, t));
+            };
+            ID3D11Texture2D* src_tex = nullptr; ID3D11Texture2D* memo_tex = nullptr;
+            chk(make_tex(false, &src_tex) && make_tex(true, &memo_tex), "src / memo arrays");
+            std::vector<uint32_t> slice(2048u * 2048u, 0u);
+            std::vector<uint32_t> page_table;
+            for (int32_t ty = 0; ty < 4; ++ty) {
+                for (int32_t tx = 0; tx < 4; ++tx) {
+                    page_table.push_back(gp::PageRef::make_src(0u, 0u, static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).bits);
+                    for (int32_t y = 0; y < 256; ++y)
+                        for (int32_t x = 0; x < 256; ++x)
+                            slice[static_cast<size_t>(ty * 256 + y) * 2048u + static_cast<size_t>(tx * 256 + x)] = src_px(tx * 256 + x, ty * 256 + y);
+                }
+            }
+            if (src_tex) ctx->UpdateSubresource(src_tex, 0u, nullptr, slice.data(), 2048u * 4u, 0u);
+            auto fetch = [&](int32_t x, int32_t y) -> uint32_t {
+                if (x < 0 || y < 0 || x >= kSrc || y >= kSrc) return 0u;
+                return src_px(x, y);
+            };
+
+            // Jobs: forward src rect -> dst page quad, inverse normalized per page (tile origin 0,0).
+            struct JobSpec { double qx[4], qy[4]; bool nearest; };
+            const JobSpec specs[] = {
+                { { 20.0, 230.0, 250.0, 5.0 },   { 30.0, 10.0, 240.0, 200.0 },  false }, // tilt + rotation + scale
+                { { 20.0, 230.0, 250.0, 5.0 },   { 30.0, 10.0, 240.0, 200.0 },  true  },
+                { { 100.0, 156.0, 200.0, 56.0 }, { 200.0, 200.0, 250.0, 250.0 }, false }, // horizon inside the page
+                { { 100.0, 156.0, 200.0, 56.0 }, { 200.0, 200.0, 250.0, 250.0 }, true  },
+                { { -300.0, 600.0, 400.0, -120.0 }, { -50.0, 40.0, 300.0, 260.0 }, false }, // magnified perspective
+                { { 60.0, 190.0, 215.0, 30.0 },  { 80.0, 60.0, 200.0, 230.0 },  false }, // minified (LOD-ish) perspective
+            };
+            const double sqx[4] = { 0.0, static_cast<double>(kSrc), static_cast<double>(kSrc), 0.0 };
+            const double sqy[4] = { 0.0, 0.0, static_cast<double>(kSrc), static_cast<double>(kSrc) };
+            std::vector<gp::ResampleJobGpu> jobs;
+            std::vector<gp::LayerHomography3x3> invs;
+            for (size_t j = 0; j < std::size(specs); ++j) {
+                gp::LayerHomography3x3 fwd{}, inv{};
+                const bool ok = gp::homography_from_quads(sqx, sqy, specs[j].qx, specs[j].qy, fwd) && fwd.invert(inv);
+                chk(ok, "T13-2 job homography");
+                gp::HomographyTileJob hj{};
+                chk(ok && gp::normalize_tile_homography(inv, hj), "T13-2 normalize");
+                gp::PlannedResample pr{};
+                pr.projective = true; pr.w_neg = hj.w_neg; pr.use_nearest = specs[j].nearest;
+                pr.inv_local = LayerAffine2x3{ hj.c[0], hj.c[1], hj.c[2], hj.c[3], hj.c[4], hj.c[5] };
+                pr.inv_m6 = hj.c[6]; pr.inv_m7 = hj.c[7];
+                gp::ResampleJobGpu jg{};
+                gp::fill_resample_job_xform(pr, jg);
+                jg.dst_page_ref = gp::PageRef::make_memo(0u, static_cast<uint32_t>(j % 8u), static_cast<uint32_t>(j / 8u)).bits;
+                jg.page_table_base = 0u; jg.src_w = kSrc; jg.src_h = kSrc; jg.src_tiles_x = 4; jg.src_tiles_y = 4;
+                jobs.push_back(jg);
+                invs.push_back(inv);
+            }
+            // Affine regression jobs: the same affine map with and without the projective flag (m6 = m7 = 0).
+            {
+                gp::ResampleJobGpu ja{};
+                ja.inv_m0 = 3.7f; ja.inv_m1 = -0.9f; ja.inv_m2 = 120.25f; ja.inv_m3 = 0.8f; ja.inv_m4 = 3.1f; ja.inv_m5 = 33.5f;
+                ja.dst_page_ref = gp::PageRef::make_memo(0u, 6u, 0u).bits;
+                ja.src_w = kSrc; ja.src_h = kSrc; ja.src_tiles_x = 4; ja.src_tiles_y = 4;
+                gp::ResampleJobGpu jp = ja;
+                jp.flags = gp::kResampleFlagProjective;
+                jp.dst_page_ref = gp::PageRef::make_memo(0u, 7u, 0u).bits;
+                jobs.push_back(ja); jobs.push_back(jp);
+            }
+            auto make_sbuf = [&](const void* data, uint32_t stride, uint32_t n, ID3D11Buffer** b, ID3D11ShaderResourceView** v) {
+                D3D11_BUFFER_DESC d{}; d.ByteWidth = stride * n; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; d.StructureByteStride = stride;
+                D3D11_SUBRESOURCE_DATA sd{}; sd.pSysMem = data;
+                if (FAILED(dev->CreateBuffer(&d, &sd, b))) return false;
+                D3D11_SHADER_RESOURCE_VIEW_DESC vd{}; vd.Format = DXGI_FORMAT_UNKNOWN; vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                vd.Buffer.NumElements = n;
+                return SUCCEEDED(dev->CreateShaderResourceView(*b, &vd, v));
+            };
+            ID3D11Buffer* jb = nullptr; ID3D11Buffer* pb = nullptr;
+            ID3D11ShaderResourceView* jv = nullptr; ID3D11ShaderResourceView* pv = nullptr;
+            ID3D11ShaderResourceView* sv = nullptr; ID3D11UnorderedAccessView* mu = nullptr;
+            ID3D11ComputeShader* cs = nullptr;
+            bool okr = make_sbuf(jobs.data(), sizeof(gp::ResampleJobGpu), static_cast<uint32_t>(jobs.size()), &jb, &jv) &&
+                       make_sbuf(page_table.data(), 4u, static_cast<uint32_t>(page_table.size()), &pb, &pv);
+            if (okr && src_tex && memo_tex) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC vd{}; vd.Format = DXGI_FORMAT_R32_UINT; vd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                vd.Texture2DArray.MipLevels = 1; vd.Texture2DArray.ArraySize = 1;
+                D3D11_UNORDERED_ACCESS_VIEW_DESC ud{}; ud.Format = DXGI_FORMAT_R32_UINT; ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+                ud.Texture2DArray.ArraySize = 1;
+                okr = SUCCEEDED(dev->CreateShaderResourceView(src_tex, &vd, &sv)) &&
+                      SUCCEEDED(dev->CreateUnorderedAccessView(memo_tex, &ud, &mu)) &&
+                      SUCCEEDED(dev->CreateComputeShader(gp::dxbc::kResampleAffineCS, sizeof(gp::dxbc::kResampleAffineCS), nullptr, &cs));
+            }
+            chk(okr, "T13-2 D3D11 resources + ResampleCS");
+            std::vector<uint32_t> memo(2048u * 2048u, 0xDEADBEEFu);
+            if (okr) {
+                const UINT clr[4] = { 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu };
+                ctx->ClearUnorderedAccessViewUint(mu, clr);
+                ID3D11ShaderResourceView* srvs[6] = { jv, pv, sv, sv, sv, sv };
+                ctx->CSSetShader(cs, nullptr, 0u);
+                ctx->CSSetShaderResources(0u, 6u, srvs);
+                ctx->CSSetUnorderedAccessViews(0u, 1u, &mu, nullptr);
+                ctx->Dispatch(16u, 16u, static_cast<UINT>(jobs.size()));
+                ID3D11ShaderResourceView* nulls[6]{}; ID3D11UnorderedAccessView* nu = nullptr;
+                ctx->CSSetShaderResources(0u, 6u, nulls);
+                ctx->CSSetUnorderedAccessViews(0u, 1u, &nu, nullptr);
+                D3D11_TEXTURE2D_DESC d{}; memo_tex->GetDesc(&d);
+                d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                ID3D11Texture2D* st = nullptr;
+                if (SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &st))) {
+                    ctx->CopyResource(st, memo_tex);
+                    D3D11_MAPPED_SUBRESOURCE mp{};
+                    if (SUCCEEDED(ctx->Map(st, 0u, D3D11_MAP_READ, 0u, &mp))) {
+                        for (uint32_t y = 0u; y < 2048u; ++y)
+                            std::memcpy(memo.data() + y * 2048u, static_cast<const uint8_t*>(mp.pData) + y * mp.RowPitch, 2048u * 4u);
+                        ctx->Unmap(st, 0u);
+                    }
+                    st->Release();
+                }
+            }
+            uint64_t total = 0, exact = 0, flips = 0, bad_transparent = 0, horizon_px = 0, max_diff = 0, beyond_1lsb = 0;
+            for (size_t j = 0; j < jobs.size() && okr; ++j) {
+                const uint32_t px0 = (static_cast<uint32_t>(j) % 8u) * 256u, py0 = (static_cast<uint32_t>(j) / 8u) * 256u;
+                for (uint32_t y = 0u; y < 256u; ++y) {
+                    for (uint32_t x = 0u; x < 256u; ++x) {
+                        const uint32_t g = memo[static_cast<size_t>(py0 + y) * 2048u + px0 + x];
+                        const uint32_t c = gp::resample_pixel_ref(jobs[j], x, y, fetch);
+                        ++total;
+                        if ((g >> 24) == 0u && g != 0x00FFFFFFu) ++bad_transparent; // NaN / garbage guard
+                        if (j < invs.size()) {
+                            const double w = invs[j].w_at(x + 0.5, y + 0.5);
+                            if (w <= 0.0) {
+                                ++horizon_px;
+                                if (std::abs(w) > 1e-6 * std::abs(invs[j].m[8]) + 1e-12 && g != 0x00FFFFFFu) ++bad_transparent;
+                            }
+                        }
+                        if (g == c) { ++exact; continue; }
+                        if (((g >> 24) == 0u) != ((c >> 24) == 0u)) { ++flips; continue; }
+                        uint32_t md = 0u;
+                        for (int k = 0; k < 4; ++k) {
+                            const int32_t a = static_cast<int32_t>((g >> (8 * k)) & 0xFFu), b = static_cast<int32_t>((c >> (8 * k)) & 0xFFu);
+                            md = std::max<uint32_t>(md, static_cast<uint32_t>(std::abs(a - b)));
+                        }
+                        max_diff = std::max<uint64_t>(max_diff, md);
+                        if (md > 1u) ++beyond_1lsb;
+                    }
+                }
+            }
+            // The two affine regression pages must be bit-identical to each other (flag-only difference).
+            uint64_t aff_diff = 0;
+            for (uint32_t y = 0u; y < 256u && okr; ++y)
+                for (uint32_t x = 0u; x < 256u; ++x)
+                    if (memo[static_cast<size_t>(y) * 2048u + 6u * 256u + x] != memo[static_cast<size_t>(y) * 2048u + 7u * 256u + x]) ++aff_diff;
+            std::printf("  [INFO] T13-2 WARP vs CPU: %llu px, exact %llu (%.4f%%), sub-LSB(<=1) %llu, >1 LSB %llu (max %llu), alpha flips %llu, horizon px %llu, bad transparent %llu\n",
+                        static_cast<unsigned long long>(total), static_cast<unsigned long long>(exact),
+                        total ? 100.0 * static_cast<double>(exact) / static_cast<double>(total) : 0.0,
+                        static_cast<unsigned long long>(total - exact - flips - beyond_1lsb), static_cast<unsigned long long>(beyond_1lsb),
+                        static_cast<unsigned long long>(max_diff), static_cast<unsigned long long>(flips),
+                        static_cast<unsigned long long>(horizon_px), static_cast<unsigned long long>(bad_transparent));
+            chk(okr && total > 0, "T13-2 ran");
+            chk(bad_transparent == 0u, "past-horizon / transparent pixels are exactly 0x00FFFFFF (zero NaN / Inf / mirrored samples)");
+            chk(horizon_px > 1000u, "horizon cases actually exercise w <= 0 pixels");
+            chk(beyond_1lsb == 0u, "GPU vs CPU reference within 1 LSB per channel");
+            chk(flips * 1000u <= total, "alpha-coverage flips (fx rounding at the source edge) <= 0.1%");
+            chk(exact * 100u >= total * 99u, ">= 99% of pixels bit-exact");
+            chk(aff_diff == 0u, "affine job with projective flag (m6 = m7 = 0) is bit-identical to the affine fast path");
+            if (cs) cs->Release(); if (mu) mu->Release(); if (sv) sv->Release(); if (jv) jv->Release(); if (pv) pv->Release();
+            if (jb) jb->Release(); if (pb) pb->Release(); if (src_tex) src_tex->Release(); if (memo_tex) memo_tex->Release();
+        }
+
+        // End-to-end lowering through GpuPlaybackEngine: a projective layer lands where the forward map says.
+        if (dev && ctx) {
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, ctx, 4040ULL, e82_legacy_budget(256), e82_test_vram()), "engine init (WARP)");
+            gp::SurfaceTable tbl;
+            HomogMockSrc msrc;
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 77001ULL; sd.num_levels = 1u;
+            sd.levels[0].w = 1024; sd.levels[0].h = 1024; sd.levels[0].tiles_x = 4; sd.levels[0].tiles_y = 4; sd.levels[0].valid = true;
+            sd.bbox_x1 = 1024; sd.bbox_y1 = 1024;
+            for (int ty = 0; ty < 4; ++ty) {
+                for (int tx = 0; tx < 4; ++tx) {
+                    e82_occ_set(sd, ty * 4 + tx);
+                    std::vector<uint32_t> px(65536u);
+                    for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) px[static_cast<size_t>(y) * 256u + x] = src_px(tx * 256 + x, ty * 256 + y) | 0xFF000000u;
+                    msrc.tiles[sd.stable_key][HomogMockSrc::tkey(gp::Lod{ 0u }, gp::TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) })] = px;
+                }
+            }
+            const gp::SurfaceId sid = tbl.upsert(sd);
+            const double sqx[4] = { 0.0, 1024.0, 1024.0, 0.0 }, sqy[4] = { 0.0, 0.0, 1024.0, 1024.0 };
+            const double dqx[4] = { 180.0, 860.0, 990.0, 60.0 }, dqy[4] = { 120.0, 90.0, 900.0, 760.0 };
+            gp::LayerHomography3x3 fwd{};
+            chk(gp::homography_from_quads(sqx, sqy, dqx, dqy, fwd), "e2e homography");
+            gp::FrameScene sc{};
+            sc.canvas_w = 1024; sc.canvas_h = 1024; sc.doc_id = 4041ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.opacity = 256u; paper.paper_bgr = 0x00101010u; paper.layer_id = 1ULL;
+            gp::LayerState hl{}; hl.kind = gp::NodeKind::Raster; hl.opacity = 256u; hl.color = sid; hl.layer_id = 2ULL;
+            hl.flags = gp::kNodeHasHomography; hl.homog_idx = 0u;
+            sc.homographies.push_back(fwd);
+            sc.layers = { paper, hl };
+            gp::ViewWindow win{ gp::Lod{ 0u }, 1024, 1024, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 4 } };
+            gp::CompileOptions opt{ true, true, true, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+            auto r1 = eng.render(sc, tbl, win, msrc, 2000u, opt, false, seq);
+            std::vector<uint32_t> fb; int32_t fw = 0, fh = 0;
+            chk(r1.ok && r1.stats.resample_jobs > 0u && eng.readback_frame_bgra(fb, fw, fh) && fw == 1024 && fh == 1024,
+                "e2e: projective layer renders through ResampleCS (resample jobs > 0)");
+            if (fw == 1024 && fh == 1024) {
+                // Independent placement check: forward-map source sample points, compare against src_px (opaque).
+                uint32_t worst = 0u, checked = 0u;
+                const double pts[5][2] = { { 512.0, 512.0 }, { 200.5, 700.5 }, { 800.5, 150.5 }, { 900.5, 900.5 }, { 100.5, 100.5 } };
+                for (const auto& p : pts) {
+                    double cx = 0.0, cy = 0.0, cw = 0.0;
+                    if (!fwd.map_point(p[0], p[1], cx, cy, cw)) continue;
+                    const int32_t ix = static_cast<int32_t>(std::floor(cx)), iy = static_cast<int32_t>(std::floor(cy));
+                    if (ix < 0 || iy < 0 || ix >= 1024 || iy >= 1024) continue;
+                    // Inverse-map the pixel center actually sampled, then compare with the source there.
+                    gp::LayerHomography3x3 inv{}; fwd.invert(inv);
+                    double sxp = 0.0, syp = 0.0, sw = 0.0;
+                    inv.map_point(ix + 0.5, iy + 0.5, sxp, syp, sw);
+                    const uint32_t want = src_px(static_cast<int32_t>(std::floor(sxp)), static_cast<int32_t>(std::floor(syp))) | 0xFF000000u;
+                    const uint32_t got = fb[static_cast<size_t>(iy) * 1024u + static_cast<size_t>(ix)];
+                    for (int k = 0; k < 3; ++k) {
+                        const int32_t a = static_cast<int32_t>((got >> (8 * k)) & 0xFFu), b = static_cast<int32_t>((want >> (8 * k)) & 0xFFu);
+                        worst = std::max<uint32_t>(worst, static_cast<uint32_t>(std::abs(a - b)));
+                    }
+                    ++checked;
+                }
+                chk(checked >= 4u && worst <= 3u, "e2e: projected samples land at H(p) (<= 3 LSB on a 1 LSB/px gradient)");
+                const uint32_t outside = fb[static_cast<size_t>(10) * 1024u + 1000u]; // far outside the quad -> paper
+                chk((outside & 0x00FFFFFFu) == 0x101010u, "e2e: pixels outside the projected quad show the paper");
+                // Memo reuse with an identical transform; a different projective row re-resamples (I-KEY-COMPLETE).
+                auto r2 = eng.render(sc, tbl, win, msrc, 2000u, opt, false, seq);
+                gp::FrameScene sc2 = sc;
+                sc2.homographies[0].m[6] += 1e-5;
+                auto r3 = eng.render(sc2, tbl, win, msrc, 2000u, opt, false, seq);
+                std::vector<uint32_t> fb3; int32_t w3 = 0, h3 = 0;
+                chk(r2.ok && r3.ok && r3.stats.resample_jobs > 0u && eng.readback_frame_bgra(fb3, w3, h3) && fb3 != fb,
+                    "e2e: changing inv_m6 re-resamples (new memo keys) and changes the frame");
+            }
+        }
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+        if (fails == f0) std::printf("  [PASS] T13-2 WARP ResampleCS projective (nearest + bicubic, horizon) vs CPU reference + e2e placement\n");
+    }
+
+    // ---------------- T13-3: key completeness + plan_layer routing ----------------
+    {
+        const int f0 = fails;
+        gp::ResampleJobGpu a{};
+        a.flags = gp::kResampleFlagProjective; a.inv_m6 = 1e-3f; a.inv_m7 = -2e-3f;
+        auto key = [](const gp::ResampleJobGpu& j) { DualHasher128 h; gp::hash_resample_xform(h, j); return std::make_pair(h.a, h.b); };
+        gp::ResampleJobGpu b = a; b.inv_m6 = 1.0001e-3f;
+        gp::ResampleJobGpu c = a; c.inv_m7 = -2.0001e-3f;
+        gp::ResampleJobGpu d = a; d.flags = 0u;
+        gp::ResampleJobGpu e = a; e.flags |= gp::kResampleFlagWNeg;
+        gp::ResampleJobGpu n = a; n.flags |= gp::kResampleFlagNearest;
+        gp::ResampleJobGpu z = a; z.inv_m6 = -0.0f; gp::ResampleJobGpu z2 = a; z2.inv_m6 = 0.0f;
+        chk(key(a) != key(b) && key(a) != key(c) && key(a) != key(d) && key(a) != key(e) && key(a) != key(n),
+            "I-KEY-COMPLETE: inv_m6 / inv_m7 / projective / w-sign / filter changes give distinct keys");
+        chk(key(z) == key(z2), "-0 and +0 hash identically");
+
+        constexpr gp::FeaturePolicy p4 = gp::FeaturePolicy::pr4_default();
+        constexpr gp::FeaturePolicy p3b = gp::FeaturePolicy::pr3b_default();
+        chk(gp::FeaturePolicy::current_default().policy_hash() == p4.policy_hash(), "current_default == pr4_default");
+        chk(p4.policy_hash() != p3b.policy_hash() && p4.homography_enabled() && !p3b.homography_enabled(), "pr4 lifts homography (new policy hash)");
+        bool same = true;
+        for (uint32_t i = 0u; i < gp::kFeatureCount; ++i) same = same && p4.effective(static_cast<gp::FeatureId>(i)) == p3b.effective(static_cast<gp::FeatureId>(i));
+        chk(same, "pr4 leaves every feature rung unchanged");
+        gp::LayerFacts f{};
+        f.stage = gp::PlanStage::Header; f.has_keyframes = true; f.kf_affine_ok = false; f.kf_homography_ok = true;
+        gp::LayerPlan pl = gp::plan_layer(f, p4);
+        chk(pl.accepted() && pl.xform == gp::XformKind::Homography && pl.origin == gp::SurfaceOrigin::CspEager && pl.rung == gp::Rung::Native,
+            "plan Header: projective keyframe -> XformKind::Homography (eager, Native)");
+        pl = gp::plan_layer(f, p3b);
+        chk(pl.accepted() && pl.xform == gp::XformKind::RenderCache && pl.lazy(), "pr3b policy: projective keyframe keeps RenderCache");
+        f.has_enabled_mask = true;
+        pl = gp::plan_layer(f, p4);
+        chk(pl.accepted() && pl.xform == gp::XformKind::RenderCache && pl.lazy(), "masked projective keyframe -> CspLazy RenderCache");
+        f.has_enabled_mask = false;
+        const gp::FeaturePolicy k11 = gp::FeaturePolicy::pr4_default(~(1u << 11));
+        pl = gp::plan_layer(f, k11);
+        chk(pl.rejected() && pl.inelig == gp::kIneligMeshKeyframe && !k11.homography_enabled(),
+            "kill bit 11 (NonAffineKeyframe) -> clean Stock fallback");
+        gp::LayerFacts ff{};
+        ff.stage = gp::PlanStage::Final; ff.has_world_homography = true;
+        pl = gp::plan_layer(ff, p4);
+        chk(pl.accepted() && pl.xform == gp::XformKind::Homography, "plan Final: world homography accepted");
+        ff.has_mask_surface = true;
+        chk(gp::plan_layer(ff, p4).rejected(), "plan Final: masked world homography -> Stock");
+        ff.has_mask_surface = false;
+        chk(gp::plan_layer(ff, k11).rejected(), "plan Final: killed homography -> Stock");
+        ff.lazy_feature = gp::FeatureId::LazyVectorText;
+        chk(gp::plan_layer(ff, p4).rejected(), "plan Final: lazy layer under a projective world transform -> Stock");
+
+        // resolve_e82_node_kf_state: projective 0x0834 leaf (unmasked, untransformed source) -> node_h.
+        E82NodeKfInputs in{};
+        in.prop_840 = true; in.prop_83f = true; in.has_kf_xf = true; in.kf_from_0834 = true; in.has_0848 = true;
+        in.kf_is_affine = false; in.kf_is_homography = true; in.pos_x = 7; in.pos_y = -3;
+        in.has_0854 = true; in.ox_854 = 40; in.oy_854 = 20; in.has_0852 = true; in.ox_852 = 10; in.oy_852 = 5;
+        const double sx4[4] = { 0.0, 300.0, 300.0, 0.0 }, sy4[4] = { 0.0, 0.0, 200.0, 200.0 };
+        const double dx4[4] = { 10.0, 280.0, 320.0, -5.0 }, dy4[4] = { 20.0, 5.0, 230.0, 190.0 };
+        chk(gp::homography_from_quads(sx4, sy4, dx4, dy4, in.local_h), "kf local homography");
+        const E82NodeKfResult kr = resolve_e82_node_kf_state(in, E82AncKfContext{});
+        double px = 0.0, py = 0.0, pw = 0.0;
+        chk(kr.facts_has_keyframes && !kr.facts_kf_affine_ok && kr.facts_kf_homography_ok && kr.has_node_h &&
+            kr.node_xf.is_identity() && kr.use_kf_ox && kr.kf_ox == 30 && kr.kf_oy == 15 &&
+            kr.node_h.map_point(0.0, 0.0, px, py, pw) && std::abs(px - 17.0) < 1e-9 && std::abs(py - 17.0) < 1e-9,
+            "resolve_e82_node_kf_state: projective 0x0834 -> node_h = T(pos) * H, kf_ox = ox_854 - ox_852");
+        E82NodeKfInputs inm = in; inm.mask_on = true;
+        const E82NodeKfResult km = resolve_e82_node_kf_state(inm, E82AncKfContext{});
+        chk(!km.has_node_h && !km.facts_kf_affine_ok && !km.facts_kf_homography_ok, "masked projective leaf keeps RenderCache");
+        E82NodeKfInputs ind = in; ind.local_h = gp::LayerHomography3x3::from_affine(LayerAffine2x3{ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 });
+        ind.local_h.m[6] = 0.0; ind.local_h.m[0] = 0.0; ind.local_h.m[1] = 0.0; ind.local_h.m[3] = 0.0; ind.local_h.m[4] = 0.0; // singular
+        const E82NodeKfResult kd = resolve_e82_node_kf_state(ind, E82AncKfContext{});
+        chk(!kd.has_node_h && !kd.facts_kf_homography_ok && kd.clear_lazy_node_xf, "singular projective decode -> RenderCache, never NaN");
+        if (fails == f0) std::printf("  [PASS] T13-3 I-KEY-COMPLETE (inv_m6/inv_m7/projective/w-sign) + plan_layer Homography routing + kill bit 11\n");
+    }
+
+    // ---------------- T13-4: materialize-ahead guard ----------------
+    {
+        const int f0 = fails;
+        gp::AheadGate g{};
+        g.policy_enabled = true; g.playing = true; g.has_token = true;
+        chk(gp::ahead_gate(g, 0u) == gp::AheadSkip::None, "gate open on a clean playback frame");
+        { gp::AheadGate t = g; t.policy_enabled = false; chk(gp::ahead_gate(t, 0u) == gp::AheadSkip::Disabled, "policy off -> Disabled"); }
+        { gp::AheadGate t = g; t.sandbox_tripped = true; chk(gp::ahead_gate(t, 0u) == gp::AheadSkip::SandboxTripped, "I-SEH-LATCH tripped -> never runs"); }
+        { gp::AheadGate t = g; t.playing = false; chk(gp::ahead_gate(t, 0u) == gp::AheadSkip::NotPlaying, "not playing -> skip"); }
+        { gp::AheadGate t = g; t.has_token = false; chk(gp::ahead_gate(t, 0u) == gp::AheadSkip::NoToken, "no UI token -> skip"); }
+        { gp::AheadGate t = g; t.census = true; chk(gp::ahead_gate(t, 0u) == gp::AheadSkip::Census, "census scene -> skip (I-CENSUS-PURE)"); }
+        { gp::AheadGate t = g; t.cur_deferred = 3u; chk(gp::ahead_gate(t, 0u) == gp::AheadSkip::FrameDirty, "current frame deferred tiles -> skip"); }
+        { gp::AheadGate t = g; t.cur_mat_us = gp::kAheadCleanUs; chk(gp::ahead_gate(t, 0u) == gp::AheadSkip::FrameBusy, "current frame spent >= 0.5 ms -> skip"); }
+        chk(!gp::FeaturePolicy::pr4_default(0xFFFFFFFFu, /*sandbox_tripped=*/true).materialize_ahead_enabled() &&
+            gp::FeaturePolicy::pr4_default().materialize_ahead_enabled() && !gp::FeaturePolicy::pr3b_default().materialize_ahead_enabled(),
+            "policy: pr4 enables materialize-ahead; a tripped sandbox disables it");
+
+        gp::AheadCandidate dyn{}; dyn.layer_ptr = 0x1000u; dyn.layer_ctrl = 0x2000u; dyn.cache_key = 0x3000u;
+        dyn.feature = gp::FeatureId::LazyAnimated3D;
+        gp::AheadCandidate kf{}; kf = dyn; kf.layer_ptr = 0x1100u; kf.feature = gp::FeatureId::LazyVectorText; kf.frame_dependent = true;
+        gp::AheadCandidate st{}; st = dyn; st.layer_ptr = 0x1200u; st.feature = gp::FeatureId::LazyStatic3D;
+        chk(!gp::ahead_candidate_static(dyn) && !gp::ahead_candidate_static(kf) && gp::ahead_candidate_static(st),
+            "I-AHEAD-STATIC: animated 3D and keyframed cels are never candidates");
+        const std::vector<gp::AheadCandidate> cands = { dyn, kf, st };
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 2000, 1500, gp::TileXY{ 0, 0 }, gp::TileXY{ 8, 6 } };
+        gp::AheadState s{};
+        uint32_t calls = 0u; uintptr_t last_layer = 0u; int32_t last_rect[4]{};
+        uint64_t fake_now = 0u, step_us = 300u;
+        auto now = [&]() noexcept { return fake_now; };
+        auto ensure = [&](const gp::AheadCandidate& c, const int32_t* rect, int32_t) noexcept {
+            ++calls; last_layer = c.layer_ptr; std::memcpy(last_rect, rect, sizeof(last_rect)); fake_now += step_us;
+            return gp::CspSandbox::Status::Ok;
+        };
+        gp::AheadResult r = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(cands), win, 2000, 1500, g, s, ensure, now);
+        chk(r.ran && calls == 1u && last_layer == st.layer_ptr && r.cache_key == st.cache_key, "one micro-batch on the static candidate only");
+        chk(last_rect[2] - last_rect[0] <= gp::kAheadMaxTiles * 256 && last_rect[3] - last_rect[1] <= gp::kAheadMaxTiles * 256 &&
+            last_rect[0] >= 0 && last_rect[2] <= 2000 && last_rect[3] <= 1500, "micro-batch rect capped to 4x4 tiles and the canvas");
+        // Walk all 4 blocks (2x2 of 4x4 tiles over an 8x6 window), then nothing is left: done-set prevents repeats.
+        for (int i = 0; i < 6; ++i) r = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(cands), win, 2000, 1500, g, s, ensure, now);
+        chk(calls == 4u && r.skip == gp::AheadSkip::NoCandidate, "each block warmed exactly once (done-set), then NoCandidate");
+        // Budget: an overrun call (> 1 ms) arms the backoff, skipping the next kAheadBackoffFrames kicks with zero calls.
+        gp::AheadState s2{}; step_us = 1500u; calls = 0u;
+        r = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(cands), win, 2000, 1500, g, s2, ensure, now);
+        chk(r.ran && r.elapsed_us > gp::kAheadCapUs && s2.backoff == gp::kAheadBackoffFrames, "I-AHEAD-BUDGET: overrun arms the backoff");
+        uint32_t skipped = 0u;
+        for (uint32_t i = 0u; i < gp::kAheadBackoffFrames; ++i) {
+            r = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(cands), win, 2000, 1500, g, s2, ensure, now);
+            if (r.skip == gp::AheadSkip::Backoff) ++skipped;
+        }
+        chk(calls == 1u && skipped == gp::kAheadBackoffFrames && s2.backoff == 0u, "backoff kicks make zero CSP calls");
+        // Gated kicks never call CSP.
+        gp::AheadState s3{}; calls = 0u;
+        gp::AheadGate tg = g; tg.sandbox_tripped = true;
+        r = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(cands), win, 2000, 1500, tg, s3, ensure, now);
+        gp::AheadGate dg = g; dg.cur_deferred = 1u;
+        gp::AheadResult r2 = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(cands), win, 2000, 1500, dg, s3, ensure, now);
+        chk(calls == 0u && r.skip == gp::AheadSkip::SandboxTripped && r2.skip == gp::AheadSkip::FrameDirty, "tripped / dirty frame -> zero calls");
+        // A fault is reported (caller latches I-SEH-LATCH) and does not mark the block done.
+        auto faulty = [&](const gp::AheadCandidate&, const int32_t*, int32_t) noexcept { ++calls; return gp::CspSandbox::Status::Faulted; };
+        gp::AheadState s4{};
+        r = gp::run_materialize_ahead(std::span<const gp::AheadCandidate>(cands), win, 2000, 1500, g, s4, faulty, now);
+        chk(r.skip == gp::AheadSkip::Faulted && !r.ran && s4.done.empty(), "fault -> Faulted (latched by the caller), block not marked done");
+        if (fails == f0) std::printf("  [PASS] T13-4 Materialize-ahead guard (static-only, 1 micro-batch, budget backoff, sandbox latch, done-set)\n");
+    }
+
+    std::printf(fails == 0 ? "  [PASS] Engine 82 PR 4 (T13) all checks\n" : "  [FAIL] Engine 82 PR 4: %d failures\n", fails);
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -29468,6 +29985,13 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--no-bench") == 0) {
             run_bench = false;
+        }
+        if (std::strcmp(argv[i], "--e82-pr4") == 0) { // Engine 82 PR 4 (T13) suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int f4 = report_suite_fails("run_e82_pr4_homography_tests", run_e82_pr4_homography_tests());
+            std::printf(f4 == 0 ? "ALL E82 PR 4 TESTS PASSED\n" : "E82 PR 4: %d failures\n", f4);
+            pool.shutdown();
+            return f4 == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--e82-pr3b") == 0) { // Engine 82 PR 3B ProxyFx suite alone (fast iteration)
             std::printf("=== csp_turbo_tests --e82-pr3b ===\n");
@@ -29535,6 +30059,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr2b_tests", run_e82_pr2b_tests());
     fails += report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
     fails += report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
+    fails += report_suite_fails("run_e82_pr4_homography_tests", run_e82_pr4_homography_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());

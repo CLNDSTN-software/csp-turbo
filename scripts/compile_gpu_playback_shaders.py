@@ -274,17 +274,21 @@ struct ResampleJob {
     int   src_tiles_y;
     uint  src_solid_bgra;   // fallback for GP_PAGE_SOLID entries
     uint  flags;            // bit 0 = nearest instead of Keys bicubic
-    // Inverse affine: dst tile pixel (px, py) -> source offscreen pixel (sx, sy)
-    //   sx = inv_m0 * (px + 0.5) + inv_m1 * (py + 0.5) + inv_m2
-    //   sy = inv_m3 * (px + 0.5) + inv_m4 * (py + 0.5) + inv_m5
+                            // bit 1 = projective (PR 4): normalized inverse 3x3 homography (inv_m8 = 1)
+                            // bit 2 = projective w sign is negated (tile origin lies past the horizon)
+    // Inverse map: dst tile pixel (px, py) -> source offscreen pixel (sx, sy), dx = px + 0.5, dy = py + 0.5
+    //   affine:     sx = inv_m0 * dx + inv_m1 * dy + inv_m2
+    //               sy = inv_m3 * dx + inv_m4 * dy + inv_m5
+    //   projective: w  = inv_m6 * dx + inv_m7 * dy + 1      (visible iff sign-corrected w > 1e-6)
+    //               sx = (inv_m0 * dx + inv_m1 * dy + inv_m2) / w,  sy = (inv_m3 * dx + inv_m4 * dy + inv_m5) / w
     float inv_m0;
     float inv_m1;
     float inv_m2;
     float inv_m3;
     float inv_m4;
     float inv_m5;
-    float pad0;
-    float pad1;
+    float inv_m6;           // PR 4 (was pad0): 0 for affine jobs
+    float inv_m7;           // PR 4 (was pad1): 0 for affine jobs
 };
 
 StructuredBuffer<ResampleJob> g_rjobs      : register(t0);
@@ -338,9 +342,26 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
     float dy = float(p.y) + 0.5f;
     float fx = jb.inv_m0 * dx + jb.inv_m1 * dy + jb.inv_m2;
     float fy = jb.inv_m3 * dx + jb.inv_m4 * dy + jb.inv_m5;
+    bool  vis = true;
+    if ((jb.flags & 2u) != 0u) {
+        // PR 4: projective homography. Past the horizon (w <= 1e-6 after the sign fix) -> transparent,
+        // never a NaN / Inf / mirrored "behind the camera" sample.
+        float w  = jb.inv_m6 * dx + jb.inv_m7 * dy + 1.0f;
+        float ws = ((jb.flags & 4u) != 0u) ? -w : w;
+        if (ws > 1e-6f) {
+            fx = fx / w;
+            fy = fy / w;
+        } else {
+            vis = false;
+            fx = -16.0f;
+            fy = -16.0f;
+        }
+    }
 
     uint out_px = 0x00FFFFFFu;
-    if ((jb.flags & 1u) != 0u) {
+    if (!vis) {
+        out_px = 0x00FFFFFFu;
+    } else if ((jb.flags & 1u) != 0u) {
         uint px = fetch_src_xy(jb, int(floor(fx)), int(floor(fy)));
         out_px = ((px >> 24) == 0u) ? 0x00FFFFFFu : px;
     } else {

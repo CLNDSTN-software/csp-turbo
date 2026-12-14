@@ -631,6 +631,7 @@ struct LayerFacts {
     bool     is_nonvisual      = false; // audio / guide track: no pixels at all
     bool     has_keyframes     = false; // PropID 0x840 != 0
     bool     kf_affine_ok      = false; // keyframe transform decoded and affine
+    bool     kf_homography_ok  = false; // PR 4: decoded projective (mode 2/3) map, unmasked, invertible, all w > 0
     bool     blend_supported   = true;
     uint8_t  blend_mode        = 0u;
 
@@ -645,6 +646,7 @@ struct LayerFacts {
 
     // --- Final stage ---
     bool     has_world_xform   = false; // composed world transform is not identity
+    bool     has_world_homography = false; // PR 4: the composed world transform is projective (XformKind::Homography)
     bool     has_mask_surface  = false;
 
     // --- PR 1C (Header stage) ---
@@ -732,6 +734,11 @@ struct FeaturePolicy {
     bool     lazy_disabled = false;
     // PR 2B: color-coupled tonal corrections may bake tetrahedral 3D LUTs (TonalCorrection, kill bit 14).
     bool     lut3d = false;
+    // PR 4: projective (mode 2/3) keyframes resample natively in ResampleCS (XformKind::Homography) instead of
+    // the CspLazy RenderCache; still gated by NonAffineKeyframe (kill bit 11).
+    bool     homography = false;
+    // PR 4: bounded materialize-ahead of static CspLazy layers on inactive cels during playback.
+    bool     materialize_ahead = false;
 
     // Today's capability: the four native features run natively, everything else is Stock.
     static constexpr FeaturePolicy pr1a_default(uint32_t mask = 0xFFFFFFFFu) noexcept {
@@ -818,10 +825,28 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 4 capability: projective keyframes (Free Transform / Perspective, ResizableImageInfo mode 2/3) on unmasked
+    // leaf rasters lower as XformKind::Homography (ResampleCS projective jobs, still NonAffineKeyframe kill bit 11:
+    // killed -> Stock); masked / inherited / degenerate ones keep the CspLazy RenderCache. Materialize-ahead pre-warms
+    // static CspLazy layers of inactive cels inside a <= 1 ms leftover budget (never while sandbox-tripped).
+    static constexpr FeaturePolicy pr4_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        FeaturePolicy p = pr3b_default(mask, sandbox_tripped);
+        p.homography        = true;
+        p.materialize_ahead = true;
+        return p;
+    }
+
     // The policy the shipping renderer uses.
     static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
-        return pr3b_default(mask, sandbox_tripped);
+        return pr4_default(mask, sandbox_tripped);
     }
+
+    // PR 4: may a projective keyframe lower natively under this policy?
+    constexpr bool homography_enabled() const noexcept {
+        return homography && effective(FeatureId::NonAffineKeyframe) != Rung::Stock;
+    }
+    // PR 4: may the renderer pre-materialize static CspLazy layers ahead of playback (I-SEH-LATCH respected)?
+    constexpr bool materialize_ahead_enabled() const noexcept { return materialize_ahead && !lazy_disabled; }
 
     // PR 2B: may a color-coupled correction bake a 3D LUT under this policy?
     constexpr bool lut3d_enabled() const noexcept { return lut3d && effective(FeatureId::TonalCorrection) != Rung::Stock; }
@@ -854,6 +879,8 @@ struct FeaturePolicy {
         h ^= kFeatureCount;
         h *= 0x100000001B3ULL;
         h ^= lut3d_enabled() ? 0x3DULL : 0ULL; // PR 2B: 3D LUT capability changes what a correction lowers to
+        h *= 0x100000001B3ULL;
+        h ^= homography_enabled() ? 0x4F4DULL : 0ULL; // PR 4: projective keyframes lower natively vs RenderCache
         h *= 0x100000001B3ULL;
         return h;
     }
@@ -949,6 +976,12 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                     if (pol.effective(FeatureId::NonAffineKeyframe) == Rung::Stock) {
                         return plan_reject(FeatureId::NonAffineKeyframe, kIneligMeshKeyframe, pol);
                     }
+                }
+                if (!f.kf_affine_ok && f.kf_homography_ok && !f.has_enabled_mask && !f.is_folder && !f.is_paper &&
+                    pol.homography_enabled()) {
+                    // PR 4: native projective resample of the untransformed 0x0848 source (eager origin).
+                    out.xform = XformKind::Homography;
+                } else if (!f.kf_affine_ok) {
                     lazy_feat  = FeatureId::NonAffineKeyframe;
                     out.xform  = XformKind::RenderCache;
                     out.origin = SurfaceOrigin::CspLazy;
@@ -1019,7 +1052,7 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 // Effects, Layer Color / tone and masks under an inherited transform are not verified -> Stock.
                 const FeatureId cf = f.correction_tonal ? FeatureId::TonalCorrection : FeatureId::SpatialCb20Fill;
                 if (pol.effective(cf) == Rung::Stock || f.leaf_fx_unsupported ||
-                    f.colorize_verdict != ColorizeVerdict::Plain || (f.has_world_xform && f.has_mask_surface)) {
+                    f.colorize_verdict != ColorizeVerdict::Plain || ((f.has_world_xform || f.has_world_homography) && f.has_mask_surface)) {
                     return plan_reject(cf, kIneligCorrectionLayer, pol);
                 }
                 out.feature = cf;
@@ -1031,7 +1064,7 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             // clip / non-proxy verdict is Stock (classify_leaf_fx already gates them; re-checked here).
             if (f.leaf_fx_unsupported) {
                 if (f.fx_proxy != FxProxyVerdict::Proxy || pol.effective(FeatureId::LeafLayerFx) != Rung::Proxy ||
-                    f.has_world_xform || f.has_mask_surface || f.lazy_feature != FeatureId::None ||
+                    (f.has_world_xform || f.has_world_homography) || f.has_mask_surface || f.lazy_feature != FeatureId::None ||
                     f.has_layer_fx_5de || f.colorize_tone) {
                     return plan_reject(FeatureId::LeafLayerFx, kIneligUnmatSpecial, pol);
                 }
@@ -1043,14 +1076,20 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             // Lazy layers read CSP's canvas-space caches and never take our world transform: one with an
             // inherited (ancestor folder) transform cannot be represented -> Stock with its legacy bit.
             if (f.lazy_feature != FeatureId::None) {
-                if (f.has_world_xform) return plan_reject(f.lazy_feature, feature_inelig_bit(f.lazy_feature), pol);
+                if ((f.has_world_xform || f.has_world_homography)) return plan_reject(f.lazy_feature, feature_inelig_bit(f.lazy_feature), pol);
                 out.feature = f.lazy_feature;
                 out.rung    = pol.effective(f.lazy_feature);
                 out.origin  = SurfaceOrigin::CspLazy;
                 if (out.rung == Rung::Stock) return plan_reject(f.lazy_feature, feature_inelig_bit(f.lazy_feature), pol);
                 return out;
             }
-            if (f.has_world_xform) {
+            if (f.has_world_homography) {
+                // PR 4: projective world transform. Eager raster masks are never projectively resampled, so a
+                // masked one (cannot come from plan Header, which routes masked keyframes to RenderCache) is Stock.
+                if (!pol.homography_enabled()) return plan_reject(FeatureId::NonAffineKeyframe, kIneligMeshKeyframe, pol);
+                if (f.has_mask_surface) return plan_reject(FeatureId::KeyframedMask, kIneligUnmatSpecial, pol);
+                out.xform = XformKind::Homography;
+            } else if (f.has_world_xform) {
                 out.xform = XformKind::Affine;
                 // Eager raster path only affine-transforms color, never masks: until KeyframedMask is Native,
                 // any masked non-RenderCache child inheriting a parent folder transform stays Stock.
