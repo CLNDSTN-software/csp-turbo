@@ -16,7 +16,12 @@ struct LeaseConfig {
     bool     enabled         = true;
     uint32_t settle_ms       = 120u;
     uint32_t watchdog_ms     = 250u;
+    uint32_t vram_mb         = 64u;    // PR 3: overscan plans shrink to fit this budget
+    bool     overscan        = true;   // PR 3: pan harvests inflate CSP's offscreen (false = viewport-only)
 };
+
+// Why a view is re-harvested (telemetry: pan_ov_rebuilds / zoom_rebuilds).
+enum class HarvestWhy : uint8_t { None = 0, Start, Invalid, PanMiss, Zoom, Resume };
 
 inline constexpr uint8_t view_bit(View v) noexcept { return static_cast<uint8_t>(1u << static_cast<uint32_t>(v)); }
 inline constexpr uint8_t kRanRuler = view_bit(View::Ruler);
@@ -38,6 +43,16 @@ struct LeaseState {
     uint8_t  skipped_this_paint = 0u;
     bool     demoted          = false;
     uint32_t last_gates       = 0u;
+    // PR 3: GPU pan / zoom.
+    OverscanRegion ruler_ov{};           // window the harvested ruler covers
+    OverscanRegion body_ov{};            // window the harvested Body covers
+    uint32_t scroll_moves     = 0u;      // ScrollImpl notifies inside one settle window
+    bool     seen             = false;   // seen_* hold the last sampled Body scroll / zoom
+    int32_t  seen_sx = 0, seen_sy = 0;
+    double   seen_fw          = 0.0;
+    int32_t  pan_dsx = 0, pan_dsy = 0;   // last scroll step while panning (0, 0 = no direction yet)
+    uint64_t last_zoom_ms     = 0ULL;
+    uint8_t  ov_disabled      = 0u;      // view bits: overscan dims mismatched once -> viewport-only harvests
 };
 
 enum class EvKind : uint8_t { Draw, Notify, Tick, Overlay, HarvestResult, BlitDone };
@@ -52,12 +67,18 @@ struct LeaseEvent {
     bool              gesture_now = false;   // playback / ruler LMB scrub / canvas Alt-scrub / Temp Loop drag
     uint32_t          host_gates  = 0u;      // StockGate bits the host adds (Stock Mode, E72, floating, ...)
     bool              harvest_ok  = false;   // HarvestResult
+    const OverscanRegion* region  = nullptr; // HarvestResult: window the harvest covers (nullptr = exact viewport)
+    bool              cleared_slot = false;  // HarvestResult: Engine 83 emptied CSP's slot after an overscan harvest
     bool              covered     = false;   // BlitDone: the blits since handoff cover the former claims
 };
 
 struct LeaseAction {
     Paint    paint            = Paint::Run;
     bool     harvest          = false;   // harvest this view's cache right after the Run
+    OverscanPlan plan{};                 // PR 3: logical padding for that harvest (none = viewport-only)
+    HarvestWhy why            = HarvestWhy::None;
+    bool     pan              = false;   // a pan / v-scroll is in flight
+    bool     zoom             = false;   // frame width changed inside one settle window
     bool     engaged          = false;   // bypass Engine 80 / Engine 65 for this view
     bool     start_lease      = false;
     bool     begin_handoff    = false;   // VisualLease::begin_handoff + PWView::Invalidate on the 3 views
@@ -79,21 +100,90 @@ inline uint32_t eval_gates(const LeaseState& st, const LeaseConfig& cfg, const L
         if (!ev.sample->valid) g |= kGateGeometry;
         g |= ev.sample->gates;
     }
-    if (within(ev.now_ms, st.last_scroll_ms, cfg.settle_ms)) g |= kGateScroll;   // pan / zoom / v-scroll: Stock (P0-5)
+    // PR 3: pan / zoom / v-scroll (kGateScroll) and pan drags (kGatePanDrag) no longer gate: they lease the GPU.
     return g;
 }
 
 // A lease is wanted while a scrub-class gesture is live, or the cursor kept moving inside one settle window
-// (>= 2 cursor-moving model notifies: arrow-key repeat, audio scrub, playback), or the Temp Loop overlay moved.
+// (>= 2 cursor-moving model notifies: arrow-key repeat, audio scrub, playback), or the Temp Loop overlay moved,
+// or (PR 3) the view kept scrolling / zooming / pan-dragging.
 inline bool gesture_recent(const LeaseState& st, const LeaseConfig& cfg, const LeaseEvent& ev) noexcept {
     return ev.gesture_now || within(ev.now_ms, st.last_gesture_ms, cfg.settle_ms);
+}
+
+// PR 3: a pan / v-scroll is in flight (ScrollImpl inside one settle window, or a pan drag right now).
+inline bool pan_active(const LeaseState& st, const LeaseConfig& cfg, const LeaseEvent& ev) noexcept {
+    return within(ev.now_ms, st.last_scroll_ms, cfg.settle_ms) || (ev.sample && ev.sample->valid && ev.sample->pan_drag);
+}
+
+// The pure overscan input for one view of a sample (also used by TimelineGpu to validate the built offscreen).
+inline OverscanInput overscan_input(const LeaseState& st, const LeaseConfig& cfg, const LiveSample& s, View v) noexcept {
+    OverscanInput in{};
+    const bool ruler = (v == View::Ruler);
+    in.is_ruler = ruler;
+    in.sx = ruler ? s.ruler_key.sx : s.body.sx;
+    in.sy = ruler ? 0 : s.body.sy;
+    in.prev_sx = in.sx - st.pan_dsx;
+    in.prev_sy = in.sy - (ruler ? 0 : st.pan_dsy);
+    const RECT& r = ruler ? s.rects.ruler : s.rects.clip;
+    in.x0 = r.left;
+    in.y0 = r.top;
+    in.lw = ruler ? s.ruler_key.lw : s.body.lw;
+    in.lh = ruler ? s.ruler_key.lh : s.body.lh;
+    in.s = s.dpi;
+    visual_dims_estimate(s, in.vw, in.vh);
+    const int32_t body_vp_w  = cache_extent(s.rects.clip.left,  s.rects.clip.right,  s.dpi);
+    const int32_t body_vp_h  = cache_extent(s.rects.clip.top,   s.rects.clip.bottom, s.dpi);
+    const int32_t ruler_vp_w = cache_extent(s.rects.ruler.left, s.rects.ruler.right, s.dpi);
+    const int32_t ruler_vp_h = cache_extent(s.rects.ruler.top,  s.rects.ruler.bottom, s.dpi);
+    if (ruler) {
+        in.other_w = st.body_valid ? st.body_ov.src_cw : (std::max)(s.body.cw, body_vp_w);
+        in.other_h = st.body_valid ? st.body_ov.src_ch : (std::max)(s.body.ch, body_vp_h);
+        in.reserve_other_pad = !st.body_valid;
+    } else {
+        in.other_w = st.ruler_valid ? st.ruler_ov.src_cw : (std::max)(s.ruler_cw, ruler_vp_w);
+        in.other_h = st.ruler_valid ? st.ruler_ov.src_ch : (std::max)(s.ruler_ch, ruler_vp_h);
+        in.reserve_other_pad = !st.ruler_valid;
+    }
+    in.vram_mb = cfg.vram_mb;
+    return in;
+}
+
+// Overscan only while panning; a zoom (frame width moved inside one settle window) renders the exact viewport so
+// the new zoom level is fast and sharp; a view whose overscan dims once mismatched stays viewport-only.
+inline OverscanPlan lease_plan(const LeaseState& st, const LeaseConfig& cfg, const LeaseEvent& ev, View v) noexcept {
+    if (!cfg.overscan || !ev.sample || !ev.sample->valid || (v != View::Ruler && v != View::Clip)) return OverscanPlan{};
+    if ((st.ov_disabled & view_bit(v)) != 0u || within(ev.now_ms, st.last_zoom_ms, cfg.settle_ms)) return OverscanPlan{};
+    if (!pan_active(st, cfg, ev)) return OverscanPlan{};
+    return plan_overscan(overscan_input(st, cfg, *ev.sample, v));
+}
+
+// Region of an exact (viewport-only) harvest of this sample.
+inline OverscanRegion exact_region(const LiveSample& s, View v) noexcept {
+    OverscanRegion r{};
+    const bool ruler = (v == View::Ruler);
+    r.base_sx = ruler ? s.ruler_key.sx : s.body.sx;
+    r.base_sy = ruler ? 0 : s.body.sy;
+    r.ov_lw = ruler ? s.ruler_key.lw : s.body.lw;
+    r.ov_lh = ruler ? s.ruler_key.lh : s.body.lh;
+    r.src_cw = r.vp_cw = ruler ? s.ruler_cw : s.body.cw;
+    r.src_ch = r.vp_ch = ruler ? s.ruler_ch : s.body.ch;
+    return r;
 }
 
 inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const LeaseEvent& ev) noexcept {
     LeaseAction a{};
     switch (ev.kind) {
     case EvKind::Notify: {
-        if (ev.scroll) st.last_scroll_ms = ev.now_ms ? ev.now_ms : 1ULL;
+        if (ev.scroll) {
+            // PR 3: pan / zoom / v-scroll lease the GPU. One isolated ScrollImpl (a single wheel notch) stays Stock
+            // like a single arrow-key step; a second one inside the settle window (a continuing pan, scrollbar drag,
+            // wheel stream) leases, and every further one extends a running lease.
+            const uint64_t t = ev.now_ms ? ev.now_ms : 1ULL;
+            st.scroll_moves = within(t, st.last_scroll_ms, cfg.settle_ms) ? (st.scroll_moves + 1u) : 1u;
+            st.last_scroll_ms = t;
+            if (st.scroll_moves >= 2u || st.phase != Phase::Stock) st.last_gesture_ms = t;
+        }
         // 0x01 clears [bar+0x318] (Ruler); 0x04 clears [clip+0x3A8] (Body); 0x08 only updates Select-Cut button (hole).
         // During an active scrub/playback gesture, CSP fires 0x04/0x06/0x0E (~12x/frame, never bit 0x01) as animation
         // folders switch their active cel, leaving Timeline Body pixels unchanged (0.000% diff). Real structural edits
@@ -119,13 +209,41 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
         if (ev.view == View::Ruler) st.ruler_valid = ev.harvest_ok;
         if (ev.view == View::Clip)  st.body_valid  = ev.harvest_ok;
         if (ev.harvest_ok && ev.sample) {
-            if (ev.view == View::Ruler) st.ruler_key = ev.sample->ruler_key;
-            if (ev.view == View::Clip)  st.body_key  = ev.sample->body;
+            const OverscanRegion r = ev.region ? *ev.region : exact_region(*ev.sample, ev.view);
+            if (ev.view == View::Ruler) { st.ruler_key = ev.sample->ruler_key; st.ruler_ov = r; }
+            if (ev.view == View::Clip)  {
+                st.body_key = ev.sample->body;
+                st.body_ov  = r;
+                // The slot was emptied after an overscan harvest: any cache CSP builds from now on is new content.
+                if (ev.cleared_slot) st.body_key.cache = kClearedSlotCache;
+            }
         }
         return a;
     }
     case EvKind::Draw: {
         if (ev.gesture_now) st.last_gesture_ms = ev.now_ms;
+        // PR 3: track the pan direction / zoom from the live scroll state (pure, from the sample).
+        if (ev.sample && ev.sample->valid && (ev.view == View::Ruler || ev.view == View::Clip)) {
+            const LiveSample& s = *ev.sample;
+            if (s.pan_drag) {
+                st.last_scroll_ms = ev.now_ms ? ev.now_ms : 1ULL;
+                st.last_gesture_ms = ev.now_ms;
+            }
+            const bool panning = pan_active(st, cfg, ev);
+            if (st.seen && st.phase != Phase::Stock) {
+                const int32_t dx = s.body.sx - st.seen_sx, dy = s.body.sy - st.seen_sy;
+                if (dx != 0 || dy != 0) { st.pan_dsx = dx; st.pan_dsy = dy; }   // axis-selective (Engine 80 rule)
+                if (s.body.fw != st.seen_fw) {   // continuous zoom: stay leased, viewport-only re-harvests
+                    st.last_zoom_ms = ev.now_ms ? ev.now_ms : 1ULL;
+                    st.last_gesture_ms = ev.now_ms;
+                }
+            }
+            if (!panning) { st.pan_dsx = 0; st.pan_dsy = 0; }
+            st.seen = true;
+            st.seen_sx = s.body.sx; st.seen_sy = s.body.sy; st.seen_fw = s.body.fw;
+            a.pan  = panning;
+            a.zoom = within(ev.now_ms, st.last_zoom_ms, cfg.settle_ms);
+        }
         const uint32_t gates = eval_gates(st, cfg, ev);
         st.last_gates = gates;
         a.gates = gates;
@@ -140,8 +258,12 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
                 st.body_valid = false;
                 st.ruler_valid = false;
                 st.skipped_this_paint = 0u;
+                st.pan_dsx = st.pan_dsy = 0;  // no direction yet: symmetric overscan for the first pan step
+                st.last_zoom_ms = 0ULL;
                 a.start_lease = true;
                 a.harvest = true;             // first lease frame is Run + harvest (P1-15)
+                a.why = HarvestWhy::Start;
+                a.plan = lease_plan(st, cfg, ev, ev.view);
                 a.engaged = true;
             }
             return a;
@@ -155,9 +277,10 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
                 return a;
             }
             // Skip only while BOTH sources are harvested and current: the GPU frame must be presentable, otherwise
-            // a skipped view would leave stale backing pixels with nothing covering them.
-            const bool ruler_ok = st.ruler_valid && ev.sample && ev.sample->ruler_key == st.ruler_key;
-            const bool body_ok  = st.body_valid && ev.sample && ev.sample->body.matches_harvested(st.body_key) &&
+            // a skipped view would leave stale backing pixels with nothing covering them. PR 3: "current" = the
+            // live (sx, sy) lies inside the harvested overscan window (panning only moves the sample offset).
+            const bool ruler_ok = st.ruler_valid && ev.sample && ev.sample->ruler_key.matches_harvested(st.ruler_key, st.ruler_ov);
+            const bool body_ok  = st.body_valid && ev.sample && ev.sample->body.matches_harvested(st.body_key, st.body_ov) &&
                                   st.body_key.cache != nullptr;
             const bool mine_ok  = (ev.view == View::Ruler) ? ruler_ok : body_ok;
             const bool other_ok = (ev.view == View::Ruler) ? st.body_valid : st.ruler_valid;
@@ -166,16 +289,28 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
                 st.skipped_this_paint |= bit;
             } else if (!mine_ok) {
                 a.harvest = true;             // this view's cache changed (or never harvested): Run + re-harvest
+                const bool valid = (ev.view == View::Ruler) ? st.ruler_valid : st.body_valid;
+                const double hfw = (ev.view == View::Ruler) ? st.ruler_key.fw : st.body_key.fw;
+                const double sfw = ev.sample ? ((ev.view == View::Ruler) ? ev.sample->ruler_key.fw : ev.sample->body.fw) : hfw;
+                if (valid && ev.sample && sfw != hfw)  a.why = HarvestWhy::Zoom;
+                else if (valid && a.pan)               a.why = HarvestWhy::PanMiss;
+                else                                   a.why = HarvestWhy::Invalid;
+                a.plan = lease_plan(st, cfg, ev, ev.view);
             }                                 // else: Run, waiting for the other view's source (no re-harvest)
             return a;
         }
         case Phase::Handoff:
             a.engaged = true;
-            if (gates == 0u && ev.gesture_now) {
-                st.phase = Phase::Leased;   // input resumed before settle completed
+            // Renewed input resumes before settle completed: a scrub-class gesture, or (PR 3) a pan / v-scroll that
+            // arrived after the handoff began.
+            if (gates == 0u && (ev.gesture_now || (st.last_scroll_ms > st.handoff_start_ms && pan_active(st, cfg, ev)) ||
+                                (ev.sample && ev.sample->valid && ev.sample->pan_drag))) {
+                st.phase = Phase::Leased;
                 st.ran_since_handoff = 0u;
                 a.resume = true;
                 a.harvest = true;
+                a.why = HarvestWhy::Resume;
+                a.plan = lease_plan(st, cfg, ev, ev.view);
                 return a;
             }
             st.ran_since_handoff |= bit;
