@@ -230,6 +230,22 @@ def verify_source_guardrails(repo_root: Path) -> None:
             "README.md is missing user-facing feature sections from turbo_features_panel.hpp:\n  "
             + "\n  ".join(missing_readme_features)
         )
+        # Also verify key experimental sub-features inside multi-control sections stay documented in README.md.
+        required_readme_keywords = [
+            "gpu animation playback",
+            "gpu timeline",
+            "remember timeline view between tabs",
+            "render details beside fps",
+            "dim eye on empty layers",
+            "angle snap",
+            "wider double-tap to reset rotation",
+            "double-tap header bar to collapse dock",
+        ]
+        missing_kw = [kw for kw in required_readme_keywords if kw not in readme_lower]
+        assert not missing_kw, (
+            "README.md is missing documentation for shipped experimental features:\n  "
+            + "\n  ".join(missing_kw)
+        )
         assert not local_path_re.search(readme_text), "Hardcoded local user/dev path forbidden in README.md"
 
     print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws + {e83_entries} E83 entries / {e83_calls} E83 present calls, 0 timeline_gpu/detail includes outside the module, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger)")
