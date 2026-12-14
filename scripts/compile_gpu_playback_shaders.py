@@ -21,6 +21,7 @@ OUT_HEADER = GP_DIR / "gp_shaders_dxbc.hpp"
 HLSL_PAGE_HELPERS = r"""
 // Unified 32-bit PageRef layout:
 //   bits 28..31: kind (0=Transparent, 1=Solid, 2=SrcArena, 3=MemoArena, 4=MaskArena, 5=SolidMask)
+//   Solid:       bits 0..27 = index into g_solid_palette (I-SOLID-PAL: per-dispatch BGRA palette)
 //   bits 24..25: arena index (0..3 for SrcArena)
 //   bits  6..17: slice index inside 2048x2048 Texture2DArray (0..4095)
 //   bits  3.. 5: tile row inside slice (0..7)
@@ -32,6 +33,8 @@ static const uint GP_PAGE_SRC         = 2u;
 static const uint GP_PAGE_MEMO        = 3u;
 static const uint GP_PAGE_MASK        = 4u;
 static const uint GP_PAGE_SOLID_MASK  = 5u;
+
+uint gp_solid_idx(uint ref) { return ref & 0x0FFFFFFFu; }
 
 int3 gp_page_coord(uint ref, uint2 lp) {
     uint tx = ref & 7u;
@@ -56,7 +59,7 @@ struct TileOp {
     uint op_blend_flags_shift; // [0..7] op, [8..15] blend, [16..23] flags, [24..31] shift
     uint opacity_rsv;          // [0..15] opacity (0..256)
     uint org_xy;               // [0..15] org_x, [16..31] org_y (0..511 inside 2x2 quad)
-    uint solid_bgra;           // used when PageRef kind == GP_PAGE_SOLID
+    uint solid_bgra;           // GP_OP_COLORIZE MainColor only (Solid pages read g_solid_palette)
     uint quad0;
     uint quad1;
     uint quad2;
@@ -79,6 +82,7 @@ Texture2DArray<uint>       g_src3  : register(t5);
 Texture2DArray<uint>       g_mask0 : register(t6);
 Texture2D<uint>            g_lut1d : register(t7); // PR 2A: LutBank atlas, row = slot, 256 x B|G<<8|R<<16
 Texture2D<uint>            g_lut3d : register(t8); // PR 2B: Lut3DBank atlas, 4096 wide, GP_LUT3D_SLOT_ROWS rows / slot
+StructuredBuffer<uint>     g_solid_palette : register(t9); // I-SOLID-PAL: FramePlan::solid_palette (BGRA)
 
 uint lut3d_fetch(uint base, uint idx) {
     uint w = base + idx;
@@ -88,10 +92,10 @@ uint lut3d_fetch(uint base, uint idx) {
 RWTexture2DArray<uint>     g_memo  : register(u0);
 RWTexture2D<unorm float4>  g_frame : register(u1);
 
-uint load_color_page(uint ref, uint2 lp, uint solid_bgra) {
+uint load_color_page(uint ref, uint2 lp) {
     uint kind = (ref >> 28) & 0xFu;
     if (kind == GP_PAGE_TRANSPARENT) return 0u;
-    if (kind == GP_PAGE_SOLID) return solid_bgra;
+    if (kind == GP_PAGE_SOLID) return g_solid_palette[gp_solid_idx(ref)];
     int3 c = gp_page_coord(ref, lp);
     if (kind == GP_PAGE_MEMO) {
         return g_memo[c];
@@ -143,7 +147,7 @@ uint fetch_color_quad(TileOp o, uint2 p, uint shift) {
     uint sy = (oy + p.y) >> shift;
     uint qidx = (((sy >> 8) & 1u) << 1) | ((sx >> 8) & 1u);
     uint ref = pick_quad_ref(o, qidx);
-    return load_color_page(ref, uint2(sx & 255u, sy & 255u), o.solid_bgra);
+    return load_color_page(ref, uint2(sx & 255u, sy & 255u));
 }
 
 uint fetch_mask_quad(TileOp o, uint2 p, uint shift) {
@@ -208,7 +212,7 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
                 mk2 = 255u;
             }
         } else if (op == GP_OP_LOAD_ACC) {
-            acc = load_color_page(o.quad0, p, o.solid_bgra);
+            acc = load_color_page(o.quad0, p);
         } else if (op == GP_OP_SAVE_ACC) {
             if (((o.quad0 >> 28) & 0xFu) == GP_PAGE_MEMO) {
                 g_memo[gp_page_coord(o.quad0, p)] = acc;
@@ -272,7 +276,7 @@ struct ResampleJob {
     int   src_h;
     int   src_tiles_x;
     int   src_tiles_y;
-    uint  src_solid_bgra;   // fallback for GP_PAGE_SOLID entries
+    uint  reserved0;        // was src_solid_bgra: Solid page-table entries index g_solid_palette
     uint  flags;            // bit 0 = nearest instead of Keys bicubic
                             // bit 1 = projective (PR 4): normalized inverse 3x3 homography (inv_m8 = 1)
                             // bit 2 = projective w sign is negated (tile origin lies past the horizon)
@@ -297,6 +301,7 @@ Texture2DArray<uint>          g_src0       : register(t2);
 Texture2DArray<uint>          g_src1       : register(t3);
 Texture2DArray<uint>          g_src2       : register(t4);
 Texture2DArray<uint>          g_src3       : register(t5);
+StructuredBuffer<uint>        g_solid_palette : register(t6); // I-SOLID-PAL: resample palette (BGRA)
 
 RWTexture2DArray<uint>        g_memo       : register(u0);
 
@@ -308,7 +313,7 @@ uint fetch_src_xy(ResampleJob jb, int x, int y) {
     uint ref = g_page_table[jb.page_table_base + uint(ty * jb.src_tiles_x + tx)];
     uint kind = (ref >> 28) & 0xFu;
     if (kind == GP_PAGE_TRANSPARENT) return 0u;
-    if (kind == GP_PAGE_SOLID) return jb.src_solid_bgra;
+    if (kind == GP_PAGE_SOLID) return g_solid_palette[gp_solid_idx(ref)];
     int3 c = gp_page_coord(ref, uint2(uint(x & 255), uint(y & 255)));
     if (kind == GP_PAGE_MEMO) {
         return g_memo[c];

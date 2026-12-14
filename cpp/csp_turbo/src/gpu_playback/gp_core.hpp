@@ -93,6 +93,10 @@ struct TileIdentity {
 
 // Unified 32-bit GPU PageRef matching gp_shaders_dxbc.hpp bit-for-bit:
 //   bits 28..31: PageKind
+//   Solid: bits 0..27 = index into the per-dispatch solid-colour palette (I-SOLID-PAL: FramePlan::solid_palette
+//          for TileVmCS ops, the engine's resample palette for ResampleCS page tables). A Solid page never
+//          carries its colour in a per-op / per-job field, so any number of differently coloured uniform tiles
+//          may meet in one 2x2 quad or one resample footprint.
 //   bits 24..25: arena index (0..3 for Src)
 //   bits  6..17: slice index inside 2048x2048 Texture2DArray (0..4095)
 //   bits  3.. 5: tile row inside slice (0..7)
@@ -111,8 +115,8 @@ struct PageRef {
     uint32_t bits = 0u;
 
     static constexpr PageRef transparent() noexcept { return PageRef{ 0u }; }
-    static constexpr PageRef solid() noexcept {
-        return PageRef{ static_cast<uint32_t>(PageKind::Solid) << 28 };
+    static constexpr PageRef solid(uint32_t idx = 0u) noexcept {
+        return PageRef{ (static_cast<uint32_t>(PageKind::Solid) << 28) | (idx & 0x0FFFFFFFu) };
     }
     static constexpr PageRef solid_mask(uint8_t a) noexcept {
         return PageRef{ (static_cast<uint32_t>(PageKind::SolidMask) << 28) | static_cast<uint32_t>(a) };
@@ -152,11 +156,18 @@ struct PageRef {
     constexpr uint32_t slot_x()const noexcept { return bits & 7u; }
     constexpr uint32_t slot_y()const noexcept { return (bits >> 3) & 7u; }
     constexpr uint32_t pending_idx() const noexcept { return bits & 0x0FFFFFFFu; }
+    constexpr uint32_t solid_idx()   const noexcept { return bits & 0x0FFFFFFFu; }
     constexpr uint8_t  solid_alpha() const noexcept { return static_cast<uint8_t>(bits & 0xFFu); }
     constexpr bool     is_transparent() const noexcept { return kind() == PageKind::Transparent; }
     constexpr bool     operator==(const PageRef& o) const noexcept { return bits == o.bits; }
     constexpr bool     operator!=(const PageRef& o) const noexcept { return bits != o.bits; }
 };
+
+// I-SOLID-PAL: per-dispatch palette cap (BGRA u32 entries). A FramePlan whose merged palette would exceed it
+// is refused like memo exhaustion (memo_exhausted + solid_palette_exhausted), so the engine splits the window
+// into smaller sub-windows (each with its own, smaller palette) instead of ever aliasing two colours.
+static constexpr uint32_t kMaxSolidPalette = 1u << 16;
+static_assert(kMaxSolidPalette <= 0x0FFFFFFFu, "Solid palette index must fit PageRef bits 0..27");
 
 inline bool is_blend_mode_supported(uint32_t csp_mode) noexcept {
     switch (csp_mode) {
@@ -228,7 +239,7 @@ struct TileOp {
     uint32_t op_blend_flags_shift = 0u;
     uint32_t opacity_rsv          = 0u;
     uint32_t org_xy               = 0u;
-    uint32_t solid_bgra           = 0u;
+    uint32_t solid_bgra           = 0u; // Colorize MainColor only; Solid pages read FramePlan::solid_palette
     uint32_t quad[4]{};
 
     static TileOp make(OpCode op, uint8_t blend = 0u, uint8_t flags = 0u, uint8_t shift = 0u,
@@ -262,7 +273,7 @@ struct ResampleJobGpu {
     int32_t  src_h           = 0;
     int32_t  src_tiles_x     = 0;
     int32_t  src_tiles_y     = 0;
-    uint32_t src_solid_bgra  = 0u;
+    uint32_t reserved0       = 0u; // was src_solid_bgra: Solid page-table entries index the resample palette (I-SOLID-PAL)
     uint32_t flags           = 0u; // kResampleFlag* (bit 0 = nearest, bit 1 = projective, bit 2 = w negated)
     float    inv_m0          = 1.0f;
     float    inv_m1          = 0.0f;
@@ -1085,6 +1096,38 @@ struct TilePageFacts {
     bool     missing_resident = false; // Stale fallback had no same-LOD resident page (hole / coarser / default mask)
 };
 
+// I-SOLID-PAL key stability: a Solid page is keyed by its COLOUR, never by its palette index (indices are
+// assigned per tile / per dispatch and may differ from frame to frame), so root-skip, prefix and folder memo
+// and resample keys hit across frames exactly as before.
+inline void hash_color_page_fact(DualHasher128& h, const TilePageFacts& f) noexcept {
+    if (f.ref.kind() == PageKind::Solid) {
+        h.add_u32(PageRef::solid().bits);
+        h.add_u32(f.solid_bgra);
+    } else {
+        h.add_u32(f.ref.bits);
+    }
+}
+
+// Appends `bgra` to a small palette (dedup against the most recent entries only: exact dedup happens in the
+// sequential merge) and returns its index.
+inline uint32_t intern_solid_recent(std::vector<uint32_t>& pal, uint32_t bgra) {
+    const size_t n = pal.size();
+    const size_t lo = (n > 8u) ? (n - 8u) : 0u;
+    for (size_t i = n; i > lo; --i) {
+        if (pal[i - 1u] == bgra) return static_cast<uint32_t>(i - 1u);
+    }
+    pal.push_back(bgra);
+    return static_cast<uint32_t>(n);
+}
+
+// Ops whose quads carry colour PageRefs (Solid may appear): Src (quad[0..3]) and LoadAcc (quad[0]).
+// Every other op's quads are masks (SolidMask), memo destinations or raw data (Colorize SubColor).
+inline uint32_t op_color_quad_count(OpCode op) noexcept {
+    if (op == OpCode::Src)     return 4u;
+    if (op == OpCode::LoadAcc) return 1u;
+    return 0u;
+}
+
 // ============================================================================
 // UI-thread capability token + materialize seam (I-UI-TOKEN; no-op until PR 1C)
 // ============================================================================
@@ -1200,6 +1243,7 @@ struct FramePlan {
     std::vector<StreamWant>      wants;
     std::vector<PlannedResample> resamples;
     std::vector<MaterializeReq>  mat_reqs;   // PR 1C: Stale CspLazy tiles seen by the compiler (I-LAZY-OCC)
+    std::vector<uint32_t>        solid_palette; // I-SOLID-PAL: BGRA of every PageKind::Solid index in `ops`
     bool                         has_stale           = false;
     bool                         has_missing_content = false; // deferred wants, missing/coarser stale tiles, or memo exhaustion
     uint32_t                     tiles_skipped_root_hit = 0u;
@@ -1208,6 +1252,7 @@ struct FramePlan {
     uint32_t                     tiles_occluded_ops     = 0u;
     bool                         all_exact              = true;
     bool                         memo_exhausted         = false;
+    bool                         solid_palette_exhausted = false; // implies memo_exhausted (split the window)
 
     void clear() noexcept {
         ops.clear();
@@ -1215,6 +1260,7 @@ struct FramePlan {
         wants.clear();
         resamples.clear();
         mat_reqs.clear();
+        solid_palette.clear();
         has_stale              = false;
         has_missing_content    = false;
         tiles_skipped_root_hit = 0u;
@@ -1223,6 +1269,7 @@ struct FramePlan {
         tiles_occluded_ops     = 0u;
         all_exact              = true;
         memo_exhausted         = false;
+        solid_palette_exhausted = false;
     }
 };
 
@@ -1822,6 +1869,12 @@ struct ScopeEmitter {
     std::vector<ContentKey>*         new_folder_keys = nullptr;
     const std::vector<ContentKey>*   prev_folder_keys = nullptr;
 
+    // I-SOLID-PAL: tile-local palette index for a uniform colour (remapped to the frame palette in the merge).
+    PageRef solid_ref(uint32_t bgra) { return PageRef::solid(intern_solid_recent(plan.solid_palette, bgra)); }
+    PageRef color_quad_ref(const TilePageFacts& f) {
+        return (f.ref.kind() == PageKind::Solid) ? solid_ref(f.solid_bgra) : f.ref;
+    }
+
     // Emit a Src op for a raster layer (either direct/shifted quad or affine-resampled memo page)
     bool emit_raster_src(
         const LayerState& ls,
@@ -1965,7 +2018,7 @@ struct ScopeEmitter {
                     rkey_h.add_u32(static_cast<uint32_t>(sx));
                     rkey_h.add_u32(static_cast<uint32_t>(sy));
                     rkey_h.add_u64(f.pixel_hash);
-                    rkey_h.add_u32(f.ref.bits);
+                    hash_color_page_fact(rkey_h, f);
                 }
             }
             if (!any_occ || any_missing_src) return false;
@@ -2045,8 +2098,6 @@ struct ScopeEmitter {
         bool any_non_trans = false;
         bool all_quad_opaque = (nx == 1 && ny == 1) && (tile_px0_lod + kTileSize <= lw + ox_lod) &&
                                (tile_py0_lod + kTileSize <= lh + oy_lod) && (lx0 >= 0) && (ly0 >= 0);
-        uint32_t solid_color = 0u;
-
         for (int32_t dy = 0; dy < ny; ++dy) {
             for (int32_t dx = 0; dx < nx; ++dx) {
                 const int32_t qtx = stx + dx;
@@ -2069,10 +2120,7 @@ struct ScopeEmitter {
                     plan.has_missing_content = true;
                 }
                 if (qf[qi].shift > max_shift) max_shift = qf[qi].shift;
-                if (!qf[qi].ref.is_transparent()) {
-                    any_non_trans = true;
-                    if (qf[qi].ref.kind() == PageKind::Solid) solid_color = qf[qi].solid_bgra;
-                }
+                if (!qf[qi].ref.is_transparent()) any_non_trans = true;
                 if (!qf[qi].is_opaque) all_quad_opaque = false;
             }
         }
@@ -2082,8 +2130,8 @@ struct ScopeEmitter {
         TileOp sop{};
         if (max_shift == 0u) {
             sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u,
-                               static_cast<uint16_t>(org_x0), static_cast<uint16_t>(org_y0), solid_color);
-            for (int i = 0; i < 4; ++i) sop.quad[i] = qf[i].ref.bits;
+                               static_cast<uint16_t>(org_x0), static_cast<uint16_t>(org_y0));
+            for (int i = 0; i < 4; ++i) sop.quad[i] = color_quad_ref(qf[i]).bits; // I-SOLID-PAL: per-slot colour
         } else {
             const uint8_t eff_lod = static_cast<uint8_t>(std::min<int32_t>(kMaxLod, static_cast<int32_t>(lod) + max_shift));
             const uint8_t s = static_cast<uint8_t>(eff_lod - lod);
@@ -2091,14 +2139,13 @@ struct ScopeEmitter {
             const int32_t aty = floor_div_pow2(ly0, 8 + s);
             const uint16_t aox = static_cast<uint16_t>(lx0 - (atx << (8 + s)));
             const uint16_t aoy = static_cast<uint16_t>(ly0 - (aty << (8 + s)));
-            sop = TileOp::make(OpCode::Src, 0u, 0u, s, 256u, aox, aoy, solid_color);
+            sop = TileOp::make(OpCode::Src, 0u, 0u, s, 256u, aox, aoy);
             for (int dy = 0; dy < 2; ++dy) {
                 for (int dx = 0; dx < 2; ++dx) {
                     TilePageFacts af = resolver.resolve_color(ls.color, Lod{ eff_lod },
                         TileXY{ static_cast<int16_t>(atx + dx), static_cast<int16_t>(aty + dy) });
                     if (af.shift > 0u) af.ref = PageRef::transparent();
-                    sop.quad[dy * 2 + dx] = af.ref.bits;
-                    if (af.ref.kind() == PageKind::Solid) sop.solid_bgra = af.solid_bgra;
+                    sop.quad[dy * 2 + dx] = color_quad_ref(af).bits; // I-SOLID-PAL: per-slot colour
                 }
             }
             all_quad_opaque = false; // never aggressively occlusion-cull on fallback LOD
@@ -2113,7 +2160,7 @@ struct ScopeEmitter {
         scope_h.add_u32(max_shift);
         for (int i = 0; i < 4; ++i) {
             scope_h.add_u64(qf[i].pixel_hash);
-            scope_h.add_u32(qf[i].ref.bits);
+            hash_color_page_fact(scope_h, qf[i]); // colour, never the per-tile palette index
         }
         return true;
     }
@@ -2380,8 +2427,8 @@ struct ScopeEmitter {
     ) {
         if (ls.kind == NodeKind::Paper) {
             const uint32_t bgra = (ls.paper_bgr & 0x00FFFFFFu) | 0xFF000000u;
-            TileOp sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, bgra);
-            sop.quad[0] = PageRef::solid().bits;
+            TileOp sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u);
+            sop.quad[0] = sop.quad[1] = sop.quad[2] = sop.quad[3] = solid_ref(bgra).bits;
             tile_ops.push_back(sop);
             tile_ops.push_back(TileOp::make(OpCode::Blend, 0u, 1u, 0u, 256u));
             grp_h.add_u32(bgra);
@@ -2413,8 +2460,8 @@ struct ScopeEmitter {
 
         if (ls.kind == NodeKind::Paper) {
             const uint32_t bgra = (ls.paper_bgr & 0x00FFFFFFu) | 0xFF000000u;
-            TileOp sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u, bgra);
-            sop.quad[0] = PageRef::solid().bits;
+            TileOp sop = TileOp::make(OpCode::Src, 0u, 0u, 0u, 256u, 0u, 0u);
+            sop.quad[0] = sop.quad[1] = sop.quad[2] = sop.quad[3] = solid_ref(bgra).bits;
             tile_ops.push_back(sop);
             bool any_mk = false;
             if (!emit_masks(ls, scope_h, prio, any_mk)) {
@@ -2599,8 +2646,12 @@ struct CompileScratch {
     std::vector<detail::LayerPrecomp>   precomp;
     std::vector<MemoHistory::TileHist*> tile_hists;
     std::vector<PerTileOut>             per_tile;
+    std::unordered_map<uint32_t, uint32_t> solid_lookup; // I-SOLID-PAL merge: BGRA -> frame palette index
+    std::vector<uint32_t>                  solid_remap;  // tile-local palette index -> frame palette index
 
     void release() noexcept {
+        solid_lookup.clear(); solid_lookup.rehash(0u);
+        solid_remap.clear();  solid_remap.shrink_to_fit();
         precomp.clear();    precomp.shrink_to_fit();
         tile_hists.clear(); tile_hists.shrink_to_fit();
         per_tile.clear();   per_tile.shrink_to_fit();
@@ -2702,6 +2753,8 @@ inline void compile_frame_parallel(
         for (size_t ti = 0u; ti < num_tiles; ++ti) compile_one(ti);
     }
 
+    sc.solid_lookup.clear();
+
     // 3. Deterministic row-major (ty, tx) merge + lock-free sequential memo reservation!
     //    Only ops that survived occlusion/root_skip/empty-folder pruning reserve memo slots or
     //    emit PlannedResample GPU jobs — zero mutexes in workers and zero wasted memo slots!
@@ -2753,11 +2806,45 @@ inline void compile_frame_parallel(
             continue;
         }
 
+        // I-SOLID-PAL: dedup this tile's palette into the frame palette BEFORE any memo is reserved for it.
+        if (!po.plan.solid_palette.empty()) {
+            sc.solid_remap.resize(po.plan.solid_palette.size());
+            bool pal_full = false;
+            for (size_t k = 0u; k < po.plan.solid_palette.size(); ++k) {
+                const uint32_t bgra = po.plan.solid_palette[k];
+                auto it = sc.solid_lookup.find(bgra);
+                if (it == sc.solid_lookup.end()) {
+                    if (out_plan.solid_palette.size() >= kMaxSolidPalette) { pal_full = true; break; }
+                    it = sc.solid_lookup.emplace(bgra, static_cast<uint32_t>(out_plan.solid_palette.size())).first;
+                    out_plan.solid_palette.push_back(bgra);
+                }
+                sc.solid_remap[k] = it->second;
+            }
+            if (pal_full) {
+                out_plan.solid_palette_exhausted = true;
+                out_plan.memo_exhausted          = true;
+                out_plan.all_exact               = false;
+                out_plan.has_missing_content     = true;
+                continue;
+            }
+        }
+        auto remap_solid = [&](TileOp& op) noexcept {
+            const uint32_t nq = op_color_quad_count(op.op());
+            for (uint32_t q = 0u; q < nq; ++q) {
+                const PageRef r{ op.quad[q] };
+                if (r.kind() == PageKind::Solid) op.quad[q] = PageRef::solid(sc.solid_remap[r.solid_idx()]).bits;
+            }
+        };
+
         const size_t ops_beg = out_plan.ops.size();
         if (po.deferred_memos.empty()) {
             out_plan.ops.insert(out_plan.ops.end(), po.ops.begin(), po.ops.end());
+            if (!po.plan.solid_palette.empty()) {
+                for (size_t k = ops_beg; k < out_plan.ops.size(); ++k) remap_solid(out_plan.ops[k]);
+            }
         } else {
             for (TileOp op : po.ops) {
+                if (!po.plan.solid_palette.empty()) remap_solid(op);
                 const PageRef q0{ op.quad[0] };
                 if (op_quad0_is_pageref(op.op()) && q0.kind() == PageKind::PendingMemo) { // I-QUAD0
                     const uint32_t pidx = q0.pending_idx();
@@ -2842,11 +2929,15 @@ struct CpuPageStore {
     uint32_t                                            lut_slots = 0u;
     const uint32_t*                                     lut3d_words = nullptr; // PR 2B: Lut3DBank words (slot * kSlotWords + node)
     uint32_t                                            lut3d_slots = 0u;
+    std::vector<uint32_t>                               solid_palette; // I-SOLID-PAL: FramePlan::solid_palette
 
-    uint32_t load_color(PageRef ref, uint32_t lx, uint32_t ly, uint32_t solid_bgra) const noexcept {
+    uint32_t load_color(PageRef ref, uint32_t lx, uint32_t ly) const noexcept {
         const PageKind k = ref.kind();
         if (k == PageKind::Transparent) return 0u;
-        if (k == PageKind::Solid)       return solid_bgra;
+        if (k == PageKind::Solid) {
+            const uint32_t idx = ref.solid_idx();
+            return (idx < solid_palette.size()) ? solid_palette[idx] : 0u; // out of range == D3D11 OOB SRV read
+        }
         auto it = color_pages.find(ref.bits);
         if (it == color_pages.end() || it->second.size() < 65536u) return 0u;
         return it->second[(ly & 255u) * 256u + (lx & 255u)];
@@ -2903,7 +2994,7 @@ inline void ref_interpret_tile(
                         const uint32_t sx = (static_cast<uint32_t>(o.org_x()) + px) >> shift;
                         const uint32_t sy = (static_cast<uint32_t>(o.org_y()) + py) >> shift;
                         const uint32_t qi = (((sy >> 8) & 1u) << 1) | ((sx >> 8) & 1u);
-                        src = store.load_color(PageRef{ o.quad[qi] }, sx & 255u, sy & 255u, o.solid_bgra);
+                        src = store.load_color(PageRef{ o.quad[qi] }, sx & 255u, sy & 255u);
                         mk1 = 255u;
                         mk2 = 255u;
                         break;
@@ -2940,7 +3031,7 @@ inline void ref_interpret_tile(
                         break;
                     }
                     case OpCode::LoadAcc: {
-                        acc = store.load_color(PageRef{ o.quad[0] }, px, py, o.solid_bgra);
+                        acc = store.load_color(PageRef{ o.quad[0] }, px, py);
                         break;
                     }
                     case OpCode::SaveAcc: {
