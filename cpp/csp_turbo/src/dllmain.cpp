@@ -5122,7 +5122,10 @@ static void* __fastcall detour_timeline_dtor(void* self, uint32_t flags) {
         const uint32_t off_tl = g_csp_structs.tl_player_timeline;
         g_playback_scrub.on_player_dtor(self);
         void* tl = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + off_tl);
-        if (tl) timeline_3d_state().clear_active_timeline(tl);
+        if (tl) {
+            timeline_3d_state().clear_active_timeline(tl);
+            g_temp_loop.on_timeline_destroyed(tl);
+        }
         void* timer_key = (off_tl == 0x28u) ? (reinterpret_cast<uint8_t*>(self) + 0x10) : self;
         playback_unregister_timer(timer_key);
     }
@@ -9083,6 +9086,7 @@ static void __fastcall detour_canvas_model_dtor(void* canvas_model) {
     void* expected = canvas_model;
     g_last_canvas_model.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
     g_redo_recovery.on_canvas_dtor(canvas_model);
+    g_temp_loop.on_canvas_model_destroyed(canvas_model);
     shift_line_pressure_engine().on_canvas_model_destroyed(canvas_model);
     g_gpu_playback.on_canvas_model_destroyed(canvas_model, g_d3d11_presenter);
     if (g_p_file_history) g_p_file_history->on_canvas_model_destroyed(canvas_model);
@@ -9150,8 +9154,8 @@ static void on_ui_redo_status(wchar_t* out_buf, size_t cap) {
     }
 }
 
-static bool query_temp_loop_for_scrub(int32_t& out_in, int32_t& out_out, uint32_t& out_scrub_mode) {
-    return g_temp_loop.query_active_loop(g_cfg, g_cfg_ext, out_in, out_out, out_scrub_mode);
+static bool query_temp_loop_for_scrub(void* tl, int32_t& out_in, int32_t& out_out, uint32_t& out_scrub_mode) {
+    return g_temp_loop.query_active_loop_for_timeline(tl, g_cfg, g_cfg_ext, out_in, out_out, out_scrub_mode);
 }
 
 static bool query_timeline_layout_rect_for_scrub(RECT& out_client_rc) {
@@ -15321,6 +15325,7 @@ static void initialize_once() {
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
     init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
@@ -17467,6 +17472,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_redo_recovery.bind_live_ext_ptr(&g_cfg_ext);
     g_redo_recovery.bind_active_model_query(&query_live_active_canvas_model_for_redo_seh);
     g_temp_loop.init(base, &g_playback_scrub);
+    g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
     init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
