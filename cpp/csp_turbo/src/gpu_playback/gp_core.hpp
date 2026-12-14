@@ -2253,8 +2253,10 @@ struct ScopeEmitter {
         }
 
         // Apply best prefix memoization at root scope (hit and save tracked separately so a
-        // longer unsaved prefix can never overwrite best_hit_op_pos and drop intermediate ops!):
-        if (opt.enable_memo && is_root_scope && tile_exact && new_prefix_keys) {
+        // longer unsaved prefix can never overwrite best_hit_op_pos and drop intermediate ops!).
+        // Any recorded best_hit_* / best_save_* came from a prefix where tile_exact was still true,
+        // so applying it remains bit-exact even if a higher layer in the stack later became Stale.
+        if (opt.enable_memo && is_root_scope && new_prefix_keys) {
             size_t save_pos = best_save_op_pos;
             const bool have_hit = (!best_hit_memo.is_transparent() && best_hit_op_pos >= 2u && best_hit_op_pos <= tile_ops.size());
             if (have_hit) {

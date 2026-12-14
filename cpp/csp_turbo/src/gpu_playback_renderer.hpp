@@ -220,6 +220,15 @@ struct E82ScrubBurstDetector {
         }
     }
 
+    // Immediate Frame-1 scrub engagement (Timeline click, keyboard step, or Wintab drag) so the very
+    // first non-playback frame change renders on GPU instead of falling through to CPU.
+    void arm_immediate(uint64_t now_ms, uint64_t tail_ms = kSustainTailMs) noexcept {
+        last_set_ms.store(now_ms, std::memory_order_release);
+        const uint64_t target = now_ms + tail_ms;
+        uint64_t cur = burst_until_ms.load(std::memory_order_relaxed);
+        while (cur < target && !burst_until_ms.compare_exchange_weak(cur, target, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+
     bool is_burst_active(uint64_t now_ms) const noexcept {
         const uint64_t until = burst_until_ms.load(std::memory_order_acquire);
         return (until != 0ULL) && (now_ms <= until);
@@ -230,6 +239,48 @@ struct E82ScrubBurstDetector {
         burst_until_ms.store(0ULL, std::memory_order_release);
     }
 };
+
+// Pure scrub responsiveness helpers:
+// 1. When scrubbing at LOD 0 on a scene with heavy full-canvas keyframed lazy (3D) layers, step down
+//    to native LOD 1 during active scrub motion (~12 tiles / ~4.8 ms vs ~48 tiles / ~85 ms), refining
+//    back to full crisp LOD 0 automatically as soon as scrubbing pauses/settles.
+inline constexpr uint8_t compute_scrub_preview_lod(
+    bool    is_scrub_mode,
+    uint8_t base_lod,
+    uint8_t doc_max_mip,
+    bool    has_heavy_always_ensure_lazy
+) noexcept {
+    if (is_scrub_mode && base_lod == 0u && doc_max_mip >= 1u && has_heavy_always_ensure_lazy) {
+        return 1u;
+    }
+    return base_lod;
+}
+
+// 2. Materialize budget per interactive mode: PanZoom gets >= 80ms one-shot (reused across dozens of
+//    pan frames); Scrub at preview LOD >= 1 gets >= 24ms so all active 3D layers materialize in one
+//    frame (0 deferral, exact=true, full reuse/preplan); Playback keeps the user/default budget.
+inline constexpr uint32_t compute_lazy_mat_budget_ms(
+    uint32_t cfg_ms,
+    bool     is_pan_zoom,
+    bool     is_scrub,
+    uint8_t  lod_k
+) noexcept {
+    if (is_pan_zoom) return (cfg_ms > 80u) ? cfg_ms : 80u;
+    if (is_scrub && lod_k >= 1u) return (cfg_ms > 24u) ? cfg_ms : 24u;
+    return (cfg_ms >= 1u) ? cfg_ms : 1u;
+}
+
+// 3. Two-tier idle reclaim: heavy VRAM frees at 45s idle (5s under pressure), while the lightweight
+//    D3D11 device + precompiled shaders stay warm for 300s (5 min) when memory is not under pressure
+//    so resuming scrubbing after a short drawing break has 0 ms device-creation overhead.
+inline constexpr bool should_shutdown_idle_d3d_device(
+    uint64_t idle_ms,
+    bool     under_pressure,
+    uint64_t dev_idle_timeout_ms = 300000ULL
+) noexcept {
+    const uint64_t eff = under_pressure ? 5000ULL : dev_idle_timeout_ms;
+    return idle_ms >= eff;
+}
 
 // 4. Issue #93 / PR 1E / Issue #109 format & mip guards:
 //    - Accept both 8-bit ([off+0xD0] == 0) and 1-bit packed monochrome ([off+0xD0] == 1, MSB-first
@@ -1033,11 +1084,14 @@ public:
                                         mat_ctx_.mask_renderer, mat_ctx_.budget_us, now_us);
     }
 
-    // I-MAT-INVAL: bump the epoch of every TileEntry (all native levels) under a touched tile rect.
+    // I-MAT-INVAL: bump the epoch of every TileEntry at level k >= t.lod.k under a touched tile rect.
+    // EnsureRendered(..., t.lod.k) writes ONLY mip level t.lod.k (coarser levels k > t.lod.k may downsample
+    // from it; finer levels k < t.lod.k are untouched, avoiding 4x unnecessary Level-0 epoch churn).
     static uint32_t bump_touched_epochs(const gp::SurfaceDesc& sd, const gp::MaterializeResult::Touched& t, GpuTileEpochTable* tbl) noexcept {
         if (!tbl || sd.num_levels == 0u) return 0u;
         uint32_t n = 0u;
-        for (uint8_t k = 0u; k < sd.num_levels; ++k) {
+        const uint8_t start_k = (t.lod.k < sd.num_levels) ? t.lod.k : 0u;
+        for (uint8_t k = start_k; k < sd.num_levels; ++k) {
             const gp::SurfaceLevelInfo& li = sd.levels[k];
             if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
             // touched rect at t.lod -> level k tiles (conservative cover)
@@ -4648,8 +4702,13 @@ public:
 
         // P1-15: composite at CSP's view mip, capped to the scene's deepest native mip + 1 (cached per doc
         // from the last scene build; refreshed below once this frame's scene is built).
+        // During active Scrub on scenes with heavy full-canvas always-ensure lazy (3D) layers, step down
+        // from LOD 0 -> LOD 1 for instant ~5ms scrubbing, settling cleanly to full LOD 0 on pause.
         const uint8_t view_mip = static_cast<uint8_t>(std::clamp<int32_t>(snap.cur_mip, 0, static_cast<int32_t>(gp::kMaxLod)));
+        const uint8_t known_max_mip = (doc_max_mip_doc_ == doc_id) ? doc_max_mip_ : view_mip;
         uint8_t lod_k = (doc_max_mip_doc_ == doc_id) ? gp::cap_composite_lod(view_mip, doc_max_mip_) : view_mip;
+        const bool known_heavy_lazy = (doc_has_heavy_lazy_doc_ == doc_id) && doc_has_heavy_lazy_;
+        lod_k = compute_scrub_preview_lod(req_mode == InteractiveMode::Scrub, lod_k, known_max_mip, known_heavy_lazy);
         int32_t lod_w = 0, lod_h = 0;
         double  lod_mip_scale = 1.0;
         gp::ViewWindow win{};
@@ -4804,7 +4863,25 @@ public:
             latest_colorize_h_ = scene_scratch_.colorize_hash; // PR 1D (I-KEY-COMPLETE)
             doc_max_mip_doc_ = doc_id;
             doc_max_mip_     = scene_scratch_.max_csp_mip;
-            if (const uint8_t capped = gp::cap_composite_lod(view_mip, doc_max_mip_); capped != lod_k) {
+            bool scene_heavy_lazy = false;
+            const bool large_canvas = static_cast<int64_t>(snap.canvas_w) * static_cast<int64_t>(snap.canvas_h) >= 1000000LL;
+            for (const gp::LazyLayerRef& lz : scene_scratch_.lazy) {
+                const gp::SurfaceDesc* sd = surf_scratch_.get(lz.color);
+                if (sd && (sd->lazy_flags & gp::kLazyAlwaysEnsure) != 0u &&
+                    (sd->lazy_flags & gp::kLazyFullCanvas) != 0u &&
+                    large_canvas) {
+                    scene_heavy_lazy = true;
+                    break;
+                }
+            }
+            doc_has_heavy_lazy_doc_ = doc_id;
+            doc_has_heavy_lazy_     = scene_heavy_lazy;
+            const uint8_t capped = compute_scrub_preview_lod(
+                req_mode == InteractiveMode::Scrub,
+                gp::cap_composite_lod(view_mip, doc_max_mip_),
+                doc_max_mip_,
+                scene_heavy_lazy);
+            if (capped != lod_k) {
                 lod_k = capped;
                 compute_view_window(snap, view_mip, lod_k, lod_w, lod_h, lod_mip_scale, win);
             }
@@ -5061,39 +5138,54 @@ public:
         return (now_ms - last_ms) >= eff;
     }
 
-    // Must be called on the UI thread! Frees idle Engine 82 VRAM (~1-2 GB) + 10 MB scratch RAM after
-    // playback stays idle >= 45s (or >= 5s under memory pressure), flushes+trims WDDM PrivateUsage, and
-    // shuts down the idle D3D11 device (reclaiming ~54 driver threads) when full-window flip is OFF!
+    // Must be called on the UI thread! Two-tier idle reclaim:
+    //   Tier 1 (45s normal / 5s under memory pressure): frees 100% of heavy Engine 82 VRAM (~1-2 GB) +
+    //           scratch RAM and flushes/trims WDDM PrivateUsage, keeping the lightweight D3D11 device +
+    //           precompiled shaders warm so resuming scrubbing after a short break has 0 ms cold setup!
+    //   Tier 2 (300s normal / 5s under memory pressure): shuts down the idle D3D11 device (reclaiming
+    //           driver threads) when full-window flip is OFF and no other engine uses the device.
     bool maybe_reclaim_idle_vram(
         uint64_t            now_ms,
         D3D11FlipPresenter& presenter,
         bool                under_pressure,
         uint64_t            idle_timeout_ms = 45000ULL,
-        bool                keep_device = false
+        bool                keep_device = false,
+        uint64_t            device_idle_timeout_ms = 300000ULL
     ) noexcept {
         if (session_.phase != gp::SessionPhase::Idle) return false;
+        const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
+        if (last_ms == 0ULL || now_ms < last_ms) return false;
+        const uint64_t idle_ms = now_ms - last_ms;
         // P0-3: never count the shared device as idle while another CompositionHost layer is mounted or another
-        // engine (72 / 83) still holds resources on it; Engine 82's own registration is released just below.
-        const bool idle_dev = !keep_device && presenter.has_live_device() &&
-                              (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None) &&
-                              !presenter.composition_host().any_layer_mounted() &&
-                              !presenter.composition_host().has_device_users_except(CompositionDeviceUser::Engine82);
-        if (!needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms, idle_dev)) return false;
-        wait_and_cancel_preplan();
-        invalidate_same_frame_reuse();
-        clear_doc_te_bloom();
-        scene_reader_.clear_surface_cache();
-        engine_.release_all();
-        note_vram_telemetry();
-        pre_job_.release_buffers();
-        pre_scene_     = gp::FrameScene{};
-        pre_surfaces_  = gp::SurfaceTable{};
-        scene_scratch_ = gp::FrameScene{};
-        surf_scratch_  = gp::SurfaceTable{};
-        clear_lazy_session_state(); // I-TEARDOWN: Idle (UI thread)
-        presenter.composition_host().unregister_device_user(CompositionDeviceUser::Engine82); // P0-3 registry
-        presenter.shutdown_if_idle(keep_device);
-        stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
+        // engine (72 / 83) still holds resources on it; Engine 82's own registration is released only on Tier 2.
+        const bool can_drop_dev = !keep_device && presenter.has_live_device() &&
+                                  (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None) &&
+                                  !presenter.composition_host().any_layer_mounted() &&
+                                  !presenter.composition_host().has_device_users_except(CompositionDeviceUser::Engine82);
+        const bool drop_dev_now = can_drop_dev && should_shutdown_idle_d3d_device(idle_ms, under_pressure, device_idle_timeout_ms);
+        const bool drop_vram_now = needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms, false);
+        if (!drop_vram_now && !drop_dev_now) return false;
+        if (drop_vram_now) {
+            wait_and_cancel_preplan();
+            invalidate_same_frame_reuse();
+            clear_doc_te_bloom();
+            scene_reader_.clear_surface_cache();
+            engine_.release_all();
+            note_vram_telemetry();
+            pre_job_.release_buffers();
+            pre_scene_     = gp::FrameScene{};
+            pre_surfaces_  = gp::SurfaceTable{};
+            scene_scratch_ = gp::FrameScene{};
+            surf_scratch_  = gp::SurfaceTable{};
+            clear_lazy_session_state(); // I-TEARDOWN: Idle (UI thread)
+            stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
+        }
+        if (drop_dev_now) {
+            presenter.composition_host().unregister_device_user(CompositionDeviceUser::Engine82); // P0-3 registry
+            presenter.shutdown_if_idle(keep_device);
+        } else {
+            presenter.trim_device_memory();
+        }
         return true;
     }
 
@@ -5786,11 +5878,11 @@ private:
         mc.scene         = &scene_scratch_;
         mc.surfaces      = &surf_scratch_;
         mc.mask_renderer = has_composite_renderer(snap.layer_ren) ? snap.layer_ren : nullptr;
-        // Static PanZoom frames are cached and reused across dozens/hundreds of gesture frames: grant a
-        // generous one-shot budget so all visible lazy layers materialize cleanly on Frame 1 (0 deferral).
-        const uint32_t budget_ms = (req_mode == InteractiveMode::PanZoom)
-            ? std::max<uint32_t>(mat_budget_ms_cfg_, 80u)
-            : std::max<uint32_t>(1u, mat_budget_ms_cfg_);
+        const uint32_t budget_ms = compute_lazy_mat_budget_ms(
+            mat_budget_ms_cfg_,
+            req_mode == InteractiveMode::PanZoom,
+            req_mode == InteractiveMode::Scrub,
+            win.lod.k);
         mc.budget_us     = budget_ms * 1000u;
         tile_src_.set_mat_context(mc);
         const gp::MaterializeResult res = tile_src_.materialize(*tok, std::span<const gp::MaterializeReq>(mat_reqs_));
@@ -5822,15 +5914,51 @@ private:
             return false;
         }
         uint64_t bumps = 0u;
+        bool need_full_frame_inval = false;
         for (const auto& t : res.touched) {
             auto it = surf_scratch_.by_key.find(t.stable_key);
-            if (it == surf_scratch_.by_key.end()) continue;
-            if (const gp::SurfaceDesc* sd = surf_scratch_.get(it->second)) {
-                bumps += CspTileDataSource::bump_touched_epochs(*sd, t, epoch_tbl_);
+            if (it == surf_scratch_.by_key.end()) {
+                need_full_frame_inval = true;
+                continue;
+            }
+            const gp::SurfaceDesc* sd = surf_scratch_.get(it->second);
+            if (!sd) {
+                need_full_frame_inval = true;
+                continue;
+            }
+            bumps += CspTileDataSource::bump_touched_epochs(*sd, t, epoch_tbl_);
+            if ((sd->lazy_flags & gp::kLazyFullCanvas) != 0u || sd->is_mask) {
+                need_full_frame_inval = true;
+            } else {
+                bool any_xform = false;
+                for (const gp::LayerState& ls : scene_scratch_.layers) {
+                    if (ls.color == it->second &&
+                        (ls.flags & (gp::kNodeHasAffine | gp::kNodeHasHomography)) != 0u) {
+                        any_xform = true;
+                        break;
+                    }
+                }
+                if (any_xform) {
+                    need_full_frame_inval = true;
+                } else {
+                    const int32_t ox_lod = gp::floor_div_pow2(sd->lazy_ox, t.lod.k);
+                    const int32_t oy_lod = gp::floor_div_pow2(sd->lazy_oy, t.lod.k);
+                    const int32_t px0 = t.tx0 * gp::kTileSize + ox_lod;
+                    const int32_t py0 = t.ty0 * gp::kTileSize + oy_lod;
+                    const int32_t px1 = t.tx1 * gp::kTileSize + ox_lod;
+                    const int32_t py1 = t.ty1 * gp::kTileSize + oy_lod;
+                    const int32_t ctx0 = gp::floor_div_pow2(px0, 8u);
+                    const int32_t cty0 = gp::floor_div_pow2(py0, 8u);
+                    const int32_t ctx1 = gp::floor_div_pow2(px1 + gp::kTileSize - 1, 8u);
+                    const int32_t cty1 = gp::floor_div_pow2(py1 + gp::kTileSize - 1, 8u);
+                    engine_.invalidate_frame_tiles(t.lod, ctx0, cty0, ctx1, cty1);
+                }
             }
         }
         stats.gp_mat_epoch_bumps.fetch_add(bumps, std::memory_order_relaxed);
-        engine_.invalidate_frame_cache();  // affected frame_keys_
+        if (need_full_frame_inval) {
+            engine_.invalidate_frame_cache();  // affected frame_keys_
+        }
         invalidate_same_frame_reuse();
         return true;
     }
@@ -6206,6 +6334,8 @@ private:
     // P1-15 per-document composite LOD cap (deepest native CSP mip over color surfaces).
     uint64_t                  doc_max_mip_doc_           = 0ULL;
     uint8_t                   doc_max_mip_               = gp::kMaxLod;
+    uint64_t                  doc_has_heavy_lazy_doc_    = 0ULL;
+    bool                      doc_has_heavy_lazy_        = false;
 
     // Phase 2C: Dedicated Background Async Pre-Planner
     using LeafDispatchFn = void (*)(void*, int32_t, void (*)(void*, int32_t), void*, uint32_t) noexcept;

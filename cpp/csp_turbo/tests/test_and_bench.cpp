@@ -21188,6 +21188,74 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             chk(detect_external_frame_limiter_module() == nullptr,
                 "detect_external_frame_limiter_module returns null in clean test process");
         }
+        {
+            // Cold-open instant GPU scrubbing fixes: precompiled DXBC shaders, Frame-1 arming,
+            // 3D 0x0834 affine transform hashing, scrub preview LOD/budget, two-tier idle device keep,
+            // and scoped frame-tile invalidation.
+            ID3D11VertexShader* vs_vp = nullptr;
+            ID3D11PixelShader*  ps_vp = nullptr;
+            ID3D11VertexShader* vs_ln = nullptr;
+            ID3D11PixelShader*  ps_ln = nullptr;
+            ID3D11ComputeShader* cs_em = nullptr;
+            chk(SUCCEEDED(dev->CreateVertexShader(gp::dxbc::kVpVS, sizeof(gp::dxbc::kVpVS), nullptr, &vs_vp)) && vs_vp &&
+                SUCCEEDED(dev->CreatePixelShader(gp::dxbc::kVpPS, sizeof(gp::dxbc::kVpPS), nullptr, &ps_vp)) && ps_vp &&
+                SUCCEEDED(dev->CreateVertexShader(gp::dxbc::kLineVS, sizeof(gp::dxbc::kLineVS), nullptr, &vs_ln)) && vs_ln &&
+                SUCCEEDED(dev->CreatePixelShader(gp::dxbc::kLinePS, sizeof(gp::dxbc::kLinePS), nullptr, &ps_ln)) && ps_ln &&
+                SUCCEEDED(dev->CreateComputeShader(gp::dxbc::kEdgeMipCS, sizeof(gp::dxbc::kEdgeMipCS), nullptr, &cs_em)) && cs_em,
+                "Precompiled kVpVS/kVpPS/kLineVS/kLinePS/kEdgeMipCS create cleanly without d3dcompiler_47");
+            if (vs_vp) vs_vp->Release();
+            if (ps_vp) ps_vp->Release();
+            if (vs_ln) vs_ln->Release();
+            if (ps_ln) ps_ln->Release();
+            if (cs_em) cs_em->Release();
+
+            E82ScrubBurstDetector imm{};
+            imm.arm_immediate(5000ULL, 220ULL);
+            chk(imm.is_burst_active(5000ULL) && imm.is_burst_active(5220ULL) && !imm.is_burst_active(5221ULL),
+                "E82ScrubBurstDetector::arm_immediate engages GPU on Frame 1 and expires cleanly");
+
+            double c1[12] = { 1.0, 0.0, 0.0, 0.0, 984.55, 695.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0 };
+            double c2[12] = { 1.0, -0.0, 0.0, 0.0, 984.55, 695.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0 };
+            double c3[12] = { 1.0, 0.0, 0.0, 0.0, 853.55, 695.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0 };
+            double sm[6]  = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 };
+            const uint64_t h1 = hash_3d_affine_0834_transform(0, c1, 0.0, sm, 10, 20);
+            const uint64_t h2 = hash_3d_affine_0834_transform(0, c2, -0.0, sm, 10, 20);
+            const uint64_t h3 = hash_3d_affine_0834_transform(0, c3, 0.0, sm, 10, 20);
+            const uint64_t h_proj = hash_3d_affine_0834_transform(2, c1, 0.0, sm, 10, 20);
+            chk(h1 != 0ULL && h1 == h2 && h1 != h3 && h_proj == 0ULL,
+                "hash_3d_affine_0834_transform matches held poses, canonicalizes -0.0, differentiates motion, rejects mode 2");
+
+            chk(compute_scrub_preview_lod(true, 0u, 3u, true) == 1u &&
+                compute_scrub_preview_lod(true, 0u, 0u, true) == 0u &&
+                compute_scrub_preview_lod(true, 0u, 3u, false) == 0u &&
+                compute_scrub_preview_lod(false, 0u, 3u, true) == 0u &&
+                compute_scrub_preview_lod(true, 2u, 3u, true) == 2u,
+                "compute_scrub_preview_lod drops LOD 0->1 only during Scrub with heavy lazy layers and mip >= 1");
+            chk(compute_lazy_mat_budget_ms(2u, false, true, 1u) == 24u &&
+                compute_lazy_mat_budget_ms(2u, true, false, 0u) == 80u &&
+                compute_lazy_mat_budget_ms(2u, false, false, 0u) == 2u &&
+                compute_lazy_mat_budget_ms(40u, false, true, 1u) == 40u,
+                "compute_lazy_mat_budget_ms grants 24ms for Scrub preview LOD >= 1, 80ms for PanZoom");
+            chk(!should_shutdown_idle_d3d_device(45000ULL, false, 300000ULL) &&
+                should_shutdown_idle_d3d_device(300000ULL, false, 300000ULL) &&
+                should_shutdown_idle_d3d_device(5000ULL, true, 300000ULL) &&
+                !should_shutdown_idle_d3d_device(4999ULL, true, 300000ULL),
+                "should_shutdown_idle_d3d_device keeps device warm at 45s idle and shuts down at 300s or 5s pressure");
+
+            gp::PagePool pool_t;
+            gp::FrameWindow fw_t{};
+            fw_t.lod = gp::Lod{ 1u };
+            fw_t.t0 = gp::TileXY{ 0, 0 };
+            fw_t.tiles_x = 4; fw_t.tiles_y = 4;
+            pool_t.set_frame_window(fw_t);
+            const gp::ContentKey ck_a{ 0x1111ULL, 0x2222ULL };
+            pool_t.record_frame_tile_key(gp::TileXY{ 0, 0 }, ck_a);
+            pool_t.record_frame_tile_key(gp::TileXY{ 3, 3 }, ck_a);
+            pool_t.invalidate_frame_tiles(gp::Lod{ 1u }, 0, 0, 2, 2);
+            chk(!pool_t.frame_tile_matches(gp::TileXY{ 0, 0 }, gp::Lod{ 1u }, ck_a) &&
+                pool_t.frame_tile_matches(gp::TileXY{ 3, 3 }, gp::Lod{ 1u }, ck_a),
+                "PagePool::invalidate_frame_tiles clears touched tiles while preserving untouched root-skip keys");
+        }
         std::printf("  [PASS] E82 PlaybackLease UI-occlusion, HWND/offscreen, ScrubBurst, Issue #90 & Issue #93 tests\n");
     }
 
