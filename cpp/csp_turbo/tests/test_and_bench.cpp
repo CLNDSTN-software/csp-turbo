@@ -17321,6 +17321,111 @@ static int run_vertical_panel_dock_tests() {
         }
     }
 
+    // 11. CSP "Fix width / Fix height of palette dock" locks sub-divided seams too.
+    //     Verified CSP 5.2.1.0: two int32 globals (not PWDock+0x25C bits) written by 0x1C76850;
+    //     stock PWDock gates orient==1 seams on fix_w (0x1C7BCF6) and orient==2 seams on fix_h (0x1C7BEE9).
+    {
+        chk(rva::kGlobalFixDockWidth == 0x5F8BA20ULL && rva::kGlobalFixDockHeight == 0x5F8BA24ULL &&
+            rva::kGlobalFixDockHeight == rva::kGlobalFixDockWidth + 4u && rva::kHelperSetFixDockSize == 0x1C76850ULL,
+            "11a: Fix width/height globals + setter RVAs match verified CSP 5.2.1.0 layout");
+
+        const PaletteDockLockState none = decode_palette_dock_lock(0, 0);
+        const PaletteDockLockState fw   = decode_palette_dock_lock(1, 0);
+        const PaletteDockLockState fh   = decode_palette_dock_lock(0, 1);
+        const PaletteDockLockState both = decode_palette_dock_lock(-1, 7);
+        chk(!none.fix_width && !none.fix_height && fw.fix_width && !fw.fix_height &&
+            !fh.fix_width && fh.fix_height && both.fix_width && both.fix_height,
+            "11b: lock decode is any-nonzero, matching CSP's `cmp dword ptr [g], 0`");
+
+        // Horizontal row (vertical seam, pane widths) <- Fix width; vertical column (pane heights) <- Fix height.
+        chk(!is_split_divider_locked(DockOrient::Horizontal, none) &&
+            is_split_divider_locked(DockOrient::Horizontal, fw) &&
+            !is_split_divider_locked(DockOrient::Horizontal, fh) &&
+            !is_split_divider_locked(DockOrient::Vertical, fw) &&
+            is_split_divider_locked(DockOrient::Vertical, fh) &&
+            is_split_divider_locked(DockOrient::Horizontal, both) && is_split_divider_locked(DockOrient::Vertical, both),
+            "11c: Fix width locks only horizontal-row seams, Fix height only vertical-column seams");
+
+        const RectI dock_rc{ 100, 50, 336, 450 };
+        const std::vector<RectI> panes2 = { { 100, 50, 218, 450 }, { 218, 50, 336, 450 } };
+        const auto raw_h = hit_test_split_divider(dock_rc, panes2, DockOrient::Horizontal, 218, 200, 5, 0xE001);
+        chk(raw_h.hit, "11d: unlocked horizontal-row seam is a grab target");
+        chk(!gate_divider_hit_by_lock(raw_h, fw).hit && !gate_divider_hit_by_lock(raw_h, both).hit,
+            "11d: Fix width makes the sub-divided width seam inert (no hover / no drag start)");
+        const auto relocked = gate_divider_hit_by_lock(raw_h, none);
+        chk(relocked.hit && relocked.divider_index == raw_h.divider_index && relocked.seam_x == raw_h.seam_x &&
+            relocked.split_dock_id == 0xE001,
+            "11d: releasing Fix width restores the exact same seam hit");
+        chk(gate_divider_hit_by_lock(raw_h, fh).hit, "11d: Fix height alone leaves width seams draggable");
+
+        const std::vector<RectI> stack2 = { { 100, 50, 336, 250 }, { 100, 250, 336, 450 } };
+        const auto raw_v = hit_test_split_divider(dock_rc, stack2, DockOrient::Vertical, 200, 250, 5, 0xE002);
+        chk(raw_v.hit && raw_v.orient == DockOrient::Vertical, "11e: unlocked vertical-column seam is a grab target");
+        chk(gate_divider_hit_by_lock(raw_v, fw).hit && !gate_divider_hit_by_lock(raw_v, fh).hit,
+            "11e: Fix width leaves height seams alone; Fix height freezes them");
+        chk(!gate_divider_hit_by_lock(VerticalDividerHit{}, none).hit, "11e: a miss stays a miss");
+
+        chk(resolve_divider_cursor_id(true, false, DockOrient::Horizontal, none) == IDC_SIZEWE &&
+            resolve_divider_cursor_id(true, true, DockOrient::Vertical, none) == IDC_SIZENS,
+            "11f: unlocked seams keep IDC_SIZEWE / IDC_SIZENS");
+        chk(resolve_divider_cursor_id(true, false, DockOrient::Horizontal, fw) == nullptr &&
+            resolve_divider_cursor_id(false, true, DockOrient::Horizontal, fw) == nullptr &&
+            resolve_divider_cursor_id(true, false, DockOrient::Vertical, fh) == nullptr,
+            "11f: locked seams never show a resize cursor");
+        chk(resolve_divider_cursor_id(true, false, DockOrient::Vertical, fw) == IDC_SIZENS &&
+            resolve_divider_cursor_id(true, false, DockOrient::Horizontal, fh) == IDC_SIZEWE,
+            "11f: the other orientation keeps its cursor");
+
+        // Engine: lock is read live from CSP's globals through SEH (fake image base with only the
+        // globals' page committed), so toggling applies and releases immediately with no restart.
+        auto eng = std::make_unique<VerticalPanelDockEngine>();
+        chk(!eng->palette_dock_lock_state().fix_width && !eng->palette_dock_lock_state().fix_height,
+            "11g: un-initialized engine reports unlocked");
+        const SIZE_T fake_span = static_cast<SIZE_T>(rva::kGlobalFixDockHeight + 0x1000u);
+        uint8_t* fake_base = static_cast<uint8_t*>(VirtualAlloc(nullptr, fake_span, MEM_RESERVE, PAGE_NOACCESS));
+        chk(fake_base != nullptr, "11g: reserve fake CSP image span");
+        if (fake_base) {
+            uint8_t* page = fake_base + (rva::kGlobalFixDockWidth & ~static_cast<uint64_t>(0xFFF));
+            const bool committed = VirtualAlloc(page, 0x1000, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+            chk(committed, "11g: commit fake globals page");
+            if (committed) {
+                auto* g_w = reinterpret_cast<volatile int32_t*>(fake_base + rva::kGlobalFixDockWidth);
+                auto* g_h = reinterpret_cast<volatile int32_t*>(fake_base + rva::kGlobalFixDockHeight);
+                *g_w = 0;
+                *g_h = 0;
+                eng->init(reinterpret_cast<uintptr_t>(fake_base), nullptr);
+                chk(!eng->is_divider_orient_locked(DockOrient::Horizontal) &&
+                    !eng->is_divider_orient_locked(DockOrient::Vertical), "11g: both globals 0 -> unlocked");
+                *g_w = 1;
+                chk(eng->is_divider_orient_locked(DockOrient::Horizontal) &&
+                    !eng->is_divider_orient_locked(DockOrient::Vertical),
+                    "11g: live Fix width toggle-on locks width seams immediately");
+                *g_h = 1;
+                chk(eng->is_divider_orient_locked(DockOrient::Vertical), "11g: live Fix height locks height seams");
+                *g_w = 0;
+                *g_h = 0;
+                chk(!eng->is_divider_orient_locked(DockOrient::Horizontal) &&
+                    !eng->is_divider_orient_locked(DockOrient::Vertical),
+                    "11g: live toggle-off unlocks immediately");
+                *g_w = 1;
+                eng->set_palette_dock_lock_for_test(false, true);
+                chk(!eng->is_divider_orient_locked(DockOrient::Horizontal) &&
+                    eng->is_divider_orient_locked(DockOrient::Vertical), "11g: test override wins over live globals");
+                eng->clear_palette_dock_lock_for_test();
+                chk(eng->is_divider_orient_locked(DockOrient::Horizontal), "11g: clearing override reads live globals again");
+                // Unreadable globals (page gone) must fail open to unlocked, never fault.
+                VirtualFree(page, 0x1000, MEM_DECOMMIT);
+                chk(!eng->is_divider_orient_locked(DockOrient::Horizontal) &&
+                    !eng->is_divider_orient_locked(DockOrient::Vertical),
+                    "11g: faulting globals read via SEH reports unlocked");
+                chk(eng->stats().divider_lock_blocks == 0u, "11g: no seam refusals counted without input");
+                eng->shutdown();
+                chk(!eng->palette_dock_lock_state().fix_width, "11g: shutdown engine reports unlocked");
+            }
+            VirtualFree(fake_base, 0, MEM_RELEASE);
+        }
+    }
+
     if (fails == 0) {
         std::printf("  [PASS] Side-by-Side Panel Docking tests (zones/DPI/drag/lifecycle)   (ALL PASSED)\n");
     }
