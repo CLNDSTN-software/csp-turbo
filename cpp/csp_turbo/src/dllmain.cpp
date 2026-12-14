@@ -4980,7 +4980,7 @@ static void init_timeline_gpu(uint8_t* base) {
 }
 
 // PWTrackListView::ScrollImpl (0x323FC30) - notify-only (P1-5). The original runs FIRST and unconditionally; the
-// hook only flags "view moved" (pan / zoom / v-scroll are Stock in PR 2). The stolen prologue starts with
+// hook only flags "view moved" (PR 3: a continuing pan / zoom / v-scroll leases the GPU Timeline). The stolen prologue starts with
 // `mov r11,rsp; mov [r11+20h],r9d`: it relocates safely because the trampoline is CALLED from this detour, so r11
 // is recomputed from the trampoline's own frame and the r9d spill lands in this call's home space.
 static void __fastcall detour_tl_scroll_impl(void* track_list, int32_t new_sx, int32_t new_sy, int32_t flag) {
@@ -5005,8 +5005,8 @@ static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
         const Paint e83 = g_timeline_gpu.on_stock_draw(View::Clip, track_view);
         if (e83 == Paint::Skip) return;
         if (g_timeline_gpu.engaged()) {
-            g_orig_tl_track_clip_draw(track_view, gc);
-            g_timeline_gpu.after_run_draw(View::Clip, track_view);
+            // PR 3: CSP's own Draw (overscan-inflated under SEH __finally when a pan harvest is planned) + harvest.
+            g_timeline_gpu.run_engaged_draw(View::Clip, track_view, gc, g_orig_tl_track_clip_draw);
             return;
         }
     }
@@ -5041,8 +5041,7 @@ static void __fastcall detour_tl_ruler_draw(void* ruler_view, void* gc) {
         if (e83 == Paint::Skip) {
             handled = true;
         } else if (g_timeline_gpu.engaged()) {
-            g_orig_tl_ruler_draw(ruler_view, gc);
-            g_timeline_gpu.after_run_draw(View::Ruler, ruler_view);
+            g_timeline_gpu.run_engaged_draw(View::Ruler, ruler_view, gc, g_orig_tl_ruler_draw);
             handled = true;
         }
     }
@@ -12961,7 +12960,7 @@ static void write_wave_b_stats_file() noexcept {
         {
             const TimelineGpuStats& e = g_timeline_gpu.stats();
             auto L = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
-            std::fprintf(f, "e83_gpu_timeline: on=%d phase=%u leases=%llu presents=%llu ovl=%llu skip(r=%llu c=%llu) run(r=%llu c=%llu) harvest(r=%llu b=%llu drop=%llu) uploads(r=%llu b=%llu) settles=%llu finish=%llu resume=%llu watchdog=%llu teardown=%llu notify(s=%llu d=%llu q=%llu off=%llu dirty_or=0x%X d0e=%llu d4=%llu inv(d=%llu rk=%llu bk=%llu bc=%llu)) parity(chk=%llu gross=%llu mismatch_px=%llu demote=%llu retry=%llu) budget_ref=%llu dev_rebuild=%llu pfail=%llu gdi_px_saved=%llu idle_rel=%llu vram=%.1fMB present_us(last=%llu max=%llu) gates=0x%X model=%u\n",
+            std::fprintf(f, "e83_gpu_timeline: on=%d phase=%u leases=%llu presents=%llu ovl=%llu skip(r=%llu c=%llu) run(r=%llu c=%llu) harvest(r=%llu b=%llu drop=%llu) uploads(r=%llu b=%llu) settles=%llu finish=%llu resume=%llu watchdog=%llu teardown=%llu notify(s=%llu d=%llu q=%llu off=%llu dirty_or=0x%X d0e=%llu d4=%llu inv(d=%llu rk=%llu bk=%llu bc=%llu)) parity(chk=%llu gross=%llu mismatch_px=%llu demote=%llu retry=%llu) budget_ref=%llu dev_rebuild=%llu pfail=%llu busy=%llu gdi_px_saved=%llu idle_rel=%llu vram=%.1fMB present_us(last=%llu max=%llu) gates=0x%X model=%u pan(p=%llu hit=%llu reb=%llu zoom=%llu ovh=%llu mis=%llu clr=%llu)\n",
                 g_cfg_ext.exp_gpu_timeline ? 1 : 0, static_cast<unsigned>(g_timeline_gpu.phase()),
                 L(e.leases), L(e.presents), L(e.overlay_presents), L(e.skips_ruler), L(e.skips_clip), L(e.runs_ruler), L(e.runs_clip),
                 L(e.harvests_ruler), L(e.harvests_body), L(e.harvest_drops), L(e.ruler_uploads), L(e.body_uploads),
@@ -12971,11 +12970,13 @@ static void write_wave_b_stats_file() noexcept {
                 L(e.dirty_0e), L(e.dirty_other4),
                 L(e.inv_dirty), L(e.inv_rkey), L(e.inv_bkey), L(e.inv_bcache),
                 L(e.parity_checks), L(e.parity_gross), L(e.parity_mismatch_px), L(e.parity_demotions), L(e.parity_retries),
-                L(e.budget_refusals), L(e.device_rebuilds), L(e.present_fails), L(e.gdi_px_saved), L(e.idle_releases),
+                L(e.budget_refusals), L(e.device_rebuilds), L(e.present_fails), L(e.present_busy_skips), L(e.gdi_px_saved), L(e.idle_releases),
                 static_cast<double>(e.vram_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
                 L(e.present_us_last), L(e.present_us_max),
                 static_cast<unsigned>(e.last_gates.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(e.coord_model.load(std::memory_order_relaxed)));
+                static_cast<unsigned>(e.coord_model.load(std::memory_order_relaxed)),
+                L(e.pan_presents), L(e.pan_ov_hits), L(e.pan_ov_rebuilds), L(e.zoom_rebuilds),
+                L(e.ov_harvests), L(e.ov_mismatch), L(e.ov_slot_clears));
         }
         std::fprintf(f, "e66_icc_trc_cache: hits=%llu misses=%llu\n",
             static_cast<unsigned long long>(g_icc_trc_turbo.hits.load(std::memory_order_relaxed)),

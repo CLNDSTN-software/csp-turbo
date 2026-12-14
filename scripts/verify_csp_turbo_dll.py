@@ -126,7 +126,7 @@ def verify_source_guardrails(repo_root: Path) -> None:
     # GPU dirty flags or RunningFileHistory. Checks (1) every e83_* timer / overlay / tick entry function and (2) every
     # g_timeline_gpu present call site's enclosing top-level function.
     e83_entry_re = re.compile(r"^static\s+[\w:<>\s\*&]*?\b(e83_(?:timer_proc|overlay_changed_cb|tick_from_msg))\s*\(")
-    e83_call_re = re.compile(r"g_timeline_gpu\.(on_stock_draw|after_run_draw|on_window_blit|on_window_blit_done|overlay_changed|tick)\s*\(")
+    e83_call_re = re.compile(r"g_timeline_gpu\.(on_stock_draw|after_run_draw|run_engaged_draw|on_window_blit|on_window_blit_done|overlay_changed|tick)\s*\(")
     fn_start_re = re.compile(r"^static\s+[^=;]*\([^;]*$")
     missing_e83_scope: list[str] = []
     e83_entries = 0
