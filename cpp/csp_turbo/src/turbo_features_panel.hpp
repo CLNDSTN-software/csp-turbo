@@ -2573,7 +2573,7 @@ private:
                     add_help(L"Composites animation frames on your GPU for instant playback without CPU pre-rendering. Turn off if a layer blends wrong or GPU memory is tight.", ix, y, iw, 22, 6);
 
                     add_chk(kWChkExpGpuTimeline, L"GPU Timeline", ix, y, iw, true /* experimental */); y += 20;
-                    add_help(L"Draws the Timeline on your GPU while you scrub, play or drag loop points. Panning and zooming still draw normally. Turn off if the Timeline flickers or looks stale.", ix, y, iw, 22, 6);
+                    add_help(L"Draws the Timeline on your GPU while you scrub, play, pan, zoom, or drag loop points. Turn off if the Timeline flickers or looks stale.", ix, y, iw, 22, 6);
 
                     add_chk_num(kWChkPlayTimer, L"Precise playback timer", kEdtPlayTimerMs, 46, L"ms", 22);
                     add_help(L"Steadier frame pacing. 1 ms works best.", ix, y, iw, 22, 6);

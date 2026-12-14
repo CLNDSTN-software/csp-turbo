@@ -2,6 +2,37 @@
 
 All notable changes to CSP-Turbo are documented in this file.
 
+## [1.0.3] - 2026-12-14
+
+Full GPU animation playback and interactive GPU canvas compositing, GPU Timeline rendering, exact GPU area-box viewport filtering, standalone 1-click GUI installer, Dim Eye on Empty Layers, Shift-Line angle snapping, wider double-tap rotation reset, double-tap dock header collapse, per-tab timeline view memory, and comprehensive stability hardening for Clip Studio Paint `5.2.1.0` (Windows x64).
+
+### Full GPU Playback and interactive GPU canvas
+- **Full GPU Playback and interactive GPU compositor (#73, #75, #76, #77, #78, #81, #83, #84, #88, #89, #91, #94, #141):** Composites eligible animation frames and pan/zoom/rotate/scrub frames directly on Direct3D 11 (`Texture2DArray` sparse tile pool, single-dispatch compute compositor, lock-free multi-threaded tile planner, same-frame reuse, and async pre-planning), supporting all 30 integer blend modes, depth-64 folder nesting, masks, clip-to-below groups, canvas-capped VRAM headroom, and automatic idle VRAM reclaim.
+- **Broad layer-type and effect coverage (#96, #100, #106, #109, #110, #114, #119, #120, #122, #125):** Adds GPU support for 8-bit alpha-only and 1-bit monochrome layers and masks, Layer Color and Expression Color colorization, 1D/luma tonal correction layers, 3D tetrahedral LUTs (Hue/Saturation, Color Balance, Channel Mixer) and Color Profile Proofing, ProxyFx leaf layer effects (Border, Watercolor, Tone, Extract Line), Gradient and Image Material layers, 3D/Vector/Text lazy materialization with playback materialize-ahead, and projective/perspective keyframe transforms.
+- **Exact GPU area-box viewport filtering (#145):** Replaces hardware trilinear, plain bilinear, and point sampling during GPU pan, zoom, and rotate with an analytic separable area-box filter matching Clip Studio Paint's settled high-quality display across all zoom levels and rotation angles (eliminating thin-line shimmer, downscale washout, and rotated edge blur).
+- **Render details beside playback FPS, VRAM headroom, and visual parity fixes (#112, #127, #128, #129, #131, #133, #134, #137, #139, #140, #144, #146, #149):** Adds live render mode and per-frame timing beside Clip Studio Paint's playback FPS readout, preserves full GPU tile-pool VRAM headroom on Play start and under memory pressure, enables immediate LZ4 compression in the 3D tile cache under memory pressure with 256 px tile alignment, eliminates one-frame stale lag during fast timeline scrubbing, fixes blank playback FPS readouts and per-frame multi-solid flat-color tile preservation, eliminates layer flicker, brush/ruler overlay disappearance, scrub preview scaling bugs, cold-open 3D lazy stalls, and monitor refresh-rate pacing issues, and fixes panning during active GPU playback.
+
+### GPU Timeline and animation workflow
+- **Shared DirectComposition host and GPU Timeline (#121, #123, #124, #128, #130, #142):** Hosts Canvas and Timeline layers independently on a shared DirectComposition compositor for instant Timeline scrubbing, playback, horizontal/vertical panning, continuous zoom, and Temp Loop bracket dragging with automatic pixel-parity checking, immediate unmount when palettes are hidden, and no spurious wakeups on tab switch or hover.
+- **Remember timeline view between tabs (#136):** Saves and restores each file tab's timeline scroll position and zoom level automatically when switching tabs.
+- **Per-document Temp Loop scoping and streamlined ruler (#85, #132):** Keeps Temporary Timeline Loop Points scoped per document/timeline across file tabs and removes the legacy Loop Range dropdown and pill-over-header options.
+
+### Drawing tools, layer palette, and workspace
+- **Dim Eye on Empty Layers (#97, #105):** Dims the Layer palette eye icon on empty raster layers and folders containing only empty layers using Clip Studio Paint's native dimmed-eye style, updating immediately after strokes and erasures.
+- **Shift-Line angle snap and pressure fixes (#98, #103, #104, #108):** Adds configurable modifier-held angle snapping (`Shift+Ctrl` by default, or `Shift+Alt`, 1° to 90° steps) with snapped straight-line preview guides, resolves tool modifier bindings cleanly via Clip Studio Paint's tool manager, and preserves initial-point thickness across undo and redo.
+- **Wider double-tap to reset rotation (#147):** Adds a stylus- and mouse-friendly configurable double-tap radius (default `36 px`, `8` to `120 px` in **Performance -> Canvas and viewport**) and `400 ms` press-to-press window while rotating with `R` or `Shift+Space`, with drag-slop cancellation so rotation drags never falsely reset.
+- **Double-Tap Header Bar to Collapse Dock (#148):** Adds double-tapping left, right, or bottom dock header bars (and collapsed side strips) with mouse, Wintab stylus, or Windows Ink to collapse or expand docks via Clip Studio Paint's native chevron actions, without interfering with dock dragging or floating panels.
+- **Side-by-side panel docking hardening (#116, #126, #135, #142):** Prevents workspace resets on load, fixes oversized collapsed bottom split panels, honors Clip Studio Paint's **Fix width/height of palette dock** on split dividers, respects Stock Mode on startup, and preserves saved splits across disabled saves and exits.
+
+### Standalone 1-click installer, core performance, and stability
+- **Standalone 1-click GUI installer (`CSP-Turbo-Setup.exe`, #70, #143):** Compresses `CSP-Turbo.dll` with native Windows LZMS, auto-detects Clip Studio Paint, verifies SHA-256, unblocks the DLL, registers an Installed Apps entry, prevents stale or dev DLL packaging, respects `--keep-disabled` across UAC elevation, and cleanly removes user data on both Program Files and writable installs.
+- **Core performance and freeze elimination (#72, #74, #79, #87, #95, #118, #138, #142):** Lifts the CPU compositor to depth-64 folders and all 30 blend modes, trims RAM/VRAM/thread/handle/idle-CPU footprint, fixes slow `.clip` saves and cache memory flapping, bypasses the composite cache on active Light Table views, fixes Smart Fill underflow and Tool Property message ID collisions, eliminates multi-second UI freezes during undo/save/lock contention, improves Running File History preview retries, and hardens exit teardown, GPU driver-reset recovery, UI-thread cache reloads, and overlay clear safety.
+
+### Verification
+- `csp_turbo_tests.exe --no-bench`: `ALL TESTS PASSED BIT-EXACT!`
+- `installer_core_tests.exe`: `48/48` C++ installer tests passed; `test_pack_installer_payload.py`: `13/13` packer tests passed.
+- `verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --isolated --release-check`: `176/176` 5.2.1.0 hooks, shader SHA-256 verification, release docs, static guardrails, OS-only imports, PE metadata, and isolated single-file `LoadLibrary` smoke test passed.
+
 ## [1.0.2] - 2026-12-12
 
 Smart Fill drag-to-fill and centerline gap dams, Shift-Line peak endpoint pressure, nested panel docking, full-canvas recovery thumbnails, AVX2 viewport downscaling, and Windows Defender false-positive hardening for Clip Studio Paint `5.2.1.0` (Windows x64).
