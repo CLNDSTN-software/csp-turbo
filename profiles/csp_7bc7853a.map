@@ -328,6 +328,7 @@ PWView::GetRootView=0x19F1330
 PWView::IsTreeVisible=0x19F3EE0
 PWView::Invalidate=0x19F5F40
 PWWindow::ClampToMonitorWorkArea=0x1A196A0
+PWWindow::InvalidateRect=0x1A32D70
 Paper::Cb20=0x24C25D0
 Correction::Cb20=0x24B6580
 Correction::RenderTarget=0x24B6370

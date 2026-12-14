@@ -3479,6 +3479,11 @@ public:
 
     // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)
     // and the log sink for I-SEH-LATCH trips.
+    using WindowInvalidateFn = void (*)(HWND, const RECT*) noexcept;
+    void set_window_invalidate_fn(WindowInvalidateFn fn) noexcept {
+        window_invalidate_fn_ = fn;
+    }
+
     void set_materialize_ctx_hooks(gp::MatCtxHooks hooks, gp::CspSandbox::LogFn log) noexcept {
         mat_hooks_   = hooks;
         sandbox_log_ = log;
@@ -3608,7 +3613,7 @@ public:
                 clear_lazy_session_state();
                 return false;
             }
-            if (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_ && (now_ms - stop_stamp_ms_) > 250ULL) {
+            if (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_ && (now_ms - stop_stamp_ms_) > 800ULL) {
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettleTimeout, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
@@ -3619,13 +3624,15 @@ public:
                 clear_lazy_session_state();
 
                 // Paint a fresh full-scope stock CPU frame BEHIND the still-mounted DComp overlay,
-                // flush GDI + DWM, then detach cleanly with zero stale-canvas flash!
+                // inserting `sc` into CSP's internal PWWindow dirty rect list (+0x238) BEFORE RedrawWindow
+                // so PWWindow::OnPaint actually invokes CanvasViewRenderer::Paint over the full scope!
                 HWND h = presenter.active_hwnd();
                 if (!h || !IsWindow(h)) h = main_hwnd;
                 const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
                 bool repainted_behind = false;
                 if (h && IsWindow(h)) {
                     in_timeout_redraw_ = true;
+                    invalidate_canvas_window(h, sc);
                     if (!sc.empty()) {
                         RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
                         repainted_behind = (::RedrawWindow(h, &r, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE) != FALSE);
@@ -3816,13 +3823,8 @@ public:
         stop_stamp_ms_        = GetTickCount64();
         last_settle_reinv_ms_ = stop_stamp_ms_;
         if (eff.invalidate_canvas && main_hwnd && IsWindow(main_hwnd)) {
-            const D3D11FlipRect sc = presenter.scope_rect();
-            if (!sc.empty()) {
-                RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                InvalidateRect(main_hwnd, &r, FALSE);
-            } else {
-                InvalidateRect(main_hwnd, nullptr, FALSE);
-            }
+            const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+            invalidate_canvas_window(main_hwnd, sc);
         } else if (eff.release_lease) {
             presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
         }
@@ -4034,8 +4036,7 @@ public:
                     last_settle_reinv_ms_ = now_ms;
                     HWND h = presenter.active_hwnd();
                     if (h && IsWindow(h) && !sc.empty()) {
-                        RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                        ::InvalidateRect(h, &r, FALSE);
+                        invalidate_canvas_window(h, sc);
                     }
                 }
             }
@@ -4526,6 +4527,9 @@ public:
                 // Issue #111 P0: defer detach until AFTER EndPaint + GdiFlush() + DwmFlush()!
                 pending_settle_repaint_ = false;
                 pending_settle_detach_.store(true, std::memory_order_release);
+                if (blit_hwnd && IsWindow(blit_hwnd)) {
+                    ::PostMessageW(blit_hwnd, WM_NULL, 0, 0);
+                }
             }
             return;
         }
@@ -4537,14 +4541,16 @@ public:
                 // Emergency ceiling: never leave the DComp overlay stuck forever if CSP stopped painting.
                 pending_settle_repaint_ = true;
                 pending_settle_detach_.store(true, std::memory_order_release);
+                if (blit_hwnd && IsWindow(blit_hwnd)) {
+                    ::PostMessageW(blit_hwnd, WM_NULL, 0, 0);
+                }
             } else if (elapsed > 250ULL && (now_ms - last_settle_reinv_ms_) >= 200ULL) {
-                // Keep DComp mounted while re-invalidating the full scope so CSP paints fresh pixels
-                // over its pre-pan window buffer before we ever detach.
+                // Keep DComp mounted while re-invalidating the full scope via PWWindow::InvalidateRect
+                // so CSP paints fresh pixels over its pre-pan window buffer before we ever detach.
                 last_settle_reinv_ms_ = now_ms;
                 HWND h = presenter.active_hwnd();
                 if (h && IsWindow(h) && !sc.empty()) {
-                    RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                    ::InvalidateRect(h, &r, FALSE);
+                    invalidate_canvas_window(h, sc);
                 }
             }
         }
@@ -5174,12 +5180,7 @@ private:
                     HWND h = presenter.active_hwnd();
                     const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
                     if (h && IsWindow(h)) {
-                        if (!sc.empty()) {
-                            RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                            ::InvalidateRect(h, &r, FALSE);
-                        } else {
-                            ::InvalidateRect(h, nullptr, FALSE);
-                        }
+                        invalidate_canvas_window(h, sc);
                     }
                 }
             } else {
@@ -5420,7 +5421,23 @@ private:
     int32_t                   last_rendered_org_x_       = 0; // FrameWindow origin of last_rendered_srv_
     int32_t                   last_rendered_org_y_       = 0;
     bool                      last_rendered_exact_       = false;
+    void invalidate_canvas_window(HWND h, const D3D11FlipRect& sc) const noexcept {
+        if (!h || !IsWindow(h)) return;
+        RECT r{};
+        const RECT* rp = nullptr;
+        if (!sc.empty()) {
+            r = RECT{ sc.x0, sc.y0, sc.x1, sc.y1 };
+            rp = &r;
+        }
+        if (window_invalidate_fn_) {
+            window_invalidate_fn_(h, rp);
+        } else {
+            ::InvalidateRect(h, rp, FALSE);
+        }
+    }
+
     uint64_t                  last_settle_reinv_ms_      = 0ULL;
+    WindowInvalidateFn        window_invalidate_fn_      = nullptr;
     // P1-15 per-document composite LOD cap (deepest native CSP mip over color surfaces).
     uint64_t                  doc_max_mip_doc_           = 0ULL;
     uint8_t                   doc_max_mip_               = gp::kMaxLod;

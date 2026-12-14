@@ -1494,6 +1494,9 @@ static std::atomic<bool>        g_gpu_canvas_write_dirty{false};
 static std::atomic<int32_t>     g_in_gpu_vp_cpu_paint_depth{0};
 static std::atomic<bool>        g_gpu_vp_cpu_paint_composited{false};
 static std::atomic<void*>       g_last_window_backing_off{nullptr};
+static std::atomic<void*>       g_main_pw_window{nullptr};
+static std::atomic<void*>       g_main_pw_os_window{nullptr};
+static std::atomic<HWND>        g_main_pw_hwnd{nullptr};
 static std::atomic<uint64_t>    g_gpu_vp_last_bypass_ms{0};
 static std::atomic<bool>        g_gpu_vp_need_cpu_settle{false};
 static std::atomic<bool>        g_gpu_vp_prev_unsupported{false};
@@ -3169,6 +3172,52 @@ static void e82_sandbox_log(const char* msg) noexcept {
         std::fprintf(df, "%s\n", msg);
         std::fclose(df);
     }
+}
+
+// Bug I (Issue #113): CSP's PWWindow::OnPaint drains its internal std::list<SRect> at [pw_window + 0x238].
+// Raw Win32 InvalidateRect/RedrawWindow leaves that list empty, so PWWindow::OnPaint skips
+// CanvasViewRenderer::Paint and blits stale pre-pan window_off straight to screen!
+// Calling PWWindow::InvalidateRect (0x1A32D70) inserts `rc` into [pw_window + 0x238] AND calls
+// PWOSWindow::InvalidateRect so CSP performs a genuine full-scope settle paint before DComp detaches.
+static bool e82_invalidate_pw_window_seh(HWND h, const RECT* rc) noexcept {
+    using PWWinInvFn = void(__fastcall*)(void* pw_win, const int32_t* rect4);
+    auto fn_inv = g_sym_table.helper_fn<PWWinInvFn>("PWWindow::InvalidateRect");
+    if (!fn_inv || !h) return false;
+    void* const pw_win    = g_main_pw_window.load(std::memory_order_acquire);
+    void* const os_win    = g_main_pw_os_window.load(std::memory_order_acquire);
+    HWND  const cached_hw = g_main_pw_hwnd.load(std::memory_order_acquire);
+    if (!pw_win || !os_win || cached_hw != h) return false;
+    int32_t rect4[4]{};
+    if (rc && rc->right > rc->left && rc->bottom > rc->top) {
+        rect4[0] = rc->left; rect4[1] = rc->top; rect4[2] = rc->right; rect4[3] = rc->bottom;
+    } else {
+        RECT cr{};
+        if (!GetClientRect(h, &cr) || cr.right <= cr.left || cr.bottom <= cr.top) return false;
+        rect4[0] = cr.left; rect4[1] = cr.top; rect4[2] = cr.right; rect4[3] = cr.bottom;
+    }
+    bool ok = false;
+    __try {
+        const auto* pw_b = reinterpret_cast<const uint8_t*>(pw_win);
+        const auto* os_b = reinterpret_cast<const uint8_t*>(os_win);
+        if (*reinterpret_cast<void* const*>(pw_b + 0x20) == os_win &&
+            *reinterpret_cast<HWND const*>(os_b + 0xD0) == h) {
+            fn_inv(pw_win, rect4);
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    return ok;
+}
+
+static void e82_invalidate_main_window(HWND h, const RECT* rc) noexcept {
+    if (!h || !IsWindow(h)) return;
+    if (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        if (e82_invalidate_pw_window_seh(h, rc)) {
+            return;
+        }
+    }
+    ::InvalidateRect(h, rc, FALSE);
 }
 
 static void playback_register_timer(void* timer_ptr) {
@@ -5900,8 +5949,19 @@ static void __fastcall detour_screen_blit(
         is_primary_frame_hwnd &&
         (blit_hwnd != nullptr &&
          blit_hwnd == reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)));
-    // Always track the primary canvas window's backing offscreen regardless of exp_viewport_d3d11_flip
+    // Always track the primary canvas window's backing offscreen and PWWindow* regardless of exp_viewport_d3d11_flip
     // (even on small first blits after hot-reload) so Engine 82 & Smart Fill recognize the main view when E72 is OFF.
+    if (is_primary_frame_hwnd && dc_wrapper && blit_hwnd) {
+        const auto* os_win = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(dc_wrapper) + 0x50);
+        if (os_win) {
+            void* const pw_win = *reinterpret_cast<void* const*>(os_win + 0xC8);
+            if (pw_win) {
+                g_main_pw_window.store(pw_win, std::memory_order_release);
+                g_main_pw_os_window.store(const_cast<uint8_t*>(os_win), std::memory_order_release);
+                g_main_pw_hwnd.store(blit_hwnd, std::memory_order_release);
+            }
+        }
+    }
     if (offscreen && is_primary_frame_hwnd &&
         (is_large_canvas_blit || is_tracked_canvas_hwnd ||
          g_last_window_backing_off.load(std::memory_order_relaxed) == nullptr)) {
@@ -10273,8 +10333,14 @@ static int32_t __fastcall detour_pwoff_composite_rect(
             auto& slot = tl_gpu_vp.overlay_slots[sidx];
             slot.dx = dst_x - src_x;
             slot.dy = dst_y - src_y;
-            slot.opacity = static_cast<uint8_t>((opacity <= 0) ? 0 : ((opacity >= 255) ? 255 : opacity));
-            slot.composited = true;
+            slot.opacity = static_cast<uint8_t>((opacity <= 0) ? 0 : ((opacity >= 256) ? 255 : ((opacity * 255 + 128) >> 8)));
+            // Bug J (Issue #113): Bake & commit this pass onto window_off immediately so reusing src_off
+            // in a second ClearRect -> Draw -> CompositeRect pass in the same frame preserves Pass 1's lines & opacity!
+            g_d3d11_presenter.commit_gpu_overlay_slot(
+                src_off, dst_x - src_x, dst_y - src_y,
+                dst_x, dst_y, dst_x + w, dst_y + h,
+                opacity, tl_gpu_vp.window_off);
+            slot.composited = false;
             g_gpu_vp_ov_cmps.fetch_add(1, std::memory_order_relaxed);
             return 1; // Engine 72v2: Skip CPU overlay composite — GPU renders captured guide lines directly!
         }
@@ -14686,6 +14752,7 @@ static void initialize_once() {
     g_resample_rect.init(base);
     g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
     g_gpu_playback.set_materialize_ctx_hooks(gp::MatCtxHooks{ &e82_mat_ctx_enter, &e82_mat_ctx_leave }, &e82_sandbox_log);
+    g_gpu_playback.set_window_invalidate_fn(&e82_invalidate_main_window);
     g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
     g_gpu_playback.configure(
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
@@ -16795,6 +16862,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_resample_rect.init(base);
     g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
     g_gpu_playback.set_materialize_ctx_hooks(gp::MatCtxHooks{ &e82_mat_ctx_enter, &e82_mat_ctx_leave }, &e82_sandbox_log);
+    g_gpu_playback.set_window_invalidate_fn(&e82_invalidate_main_window);
     g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
     g_gpu_playback.configure(
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,

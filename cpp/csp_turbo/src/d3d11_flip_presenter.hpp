@@ -945,8 +945,8 @@ public:
         recorded_rects_.clear();
     }
 
-    // Purge any lines/rects previously recorded onto an overlay offscreen when CSP re-clears that slot
-    // within the same WM_PAINT pass, preventing stale ghost overlays.
+    // Purge any uncommitted lines/rects previously recorded onto an overlay offscreen when CSP re-clears
+    // that slot within the same WM_PAINT pass, preserving any earlier passes already committed onto window_off.
     void purge_gpu_overlay_slot(void* target_off) noexcept {
         if (!target_off) return;
         recorded_lines_.erase(
@@ -958,6 +958,121 @@ public:
                            [target_off](const GpuRecordedOverlayRect& rc) { return rc.target_off == target_off; }),
             recorded_rects_.end());
     }
+
+    // Bug J (Issue #113): Bake & commit all uncommitted overlay lines/rects targeting `src_off` onto
+    // `window_off` at the moment CSP calls PWOffscreen::CompositeRect(window_off, ..., src_off, ..., opacity).
+    // 1. Deduplicates identical uncommitted segments on `src_off` (keeping the latest) to match CSP's
+    //    overwrite rasterization onto its scratch overlay buffer instead of double-blending overlapping edges.
+    // 2. Bakes (dx, dy), composite dst clip rect, and exact CSP 0..256 opacity (`(a * op) >> 8`), and
+    //    reassigns `target_off = window_off` so reusing `src_off` in a subsequent ClearRect/CompositeRect
+    //    pass within the same frame neither erases this pass nor overwrites its opacity!
+    void commit_gpu_overlay_slot(
+        void*   src_off,
+        int32_t dx,
+        int32_t dy,
+        int32_t dst_x0,
+        int32_t dst_y0,
+        int32_t dst_x1,
+        int32_t dst_y1,
+        int32_t opacity_256,
+        void*   window_off
+    ) noexcept {
+        if (!src_off || !window_off || src_off == window_off) return;
+        if (opacity_256 <= 0 || dst_x1 <= dst_x0 || dst_y1 <= dst_y0) {
+            purge_gpu_overlay_slot(src_off);
+            return;
+        }
+        auto scale_alpha = [opacity_256](uint32_t a0) noexcept -> uint32_t {
+            if (opacity_256 >= 256) return a0;
+            return (a0 * static_cast<uint32_t>(opacity_256)) >> 8;
+        };
+
+        // 1. Deduplicate identical uncommitted lines on src_off (keep the LAST occurrence).
+        auto same_seg = [](const GpuRecordedOverlayLine& a, const GpuRecordedOverlayLine& b) noexcept -> bool {
+            if (std::fabs(a.half_w - b.half_w) > 0.05f) return false;
+            if (a.cx0 != b.cx0 || a.cy0 != b.cy0 || a.cx1 != b.cx1 || a.cy1 != b.cy1) return false;
+            const bool fwd = (std::fabs(a.x0 - b.x0) < 0.25f && std::fabs(a.y0 - b.y0) < 0.25f &&
+                              std::fabs(a.x1 - b.x1) < 0.25f && std::fabs(a.y1 - b.y1) < 0.25f);
+            const bool rev = (std::fabs(a.x0 - b.x1) < 0.25f && std::fabs(a.y0 - b.y1) < 0.25f &&
+                              std::fabs(a.x1 - b.x0) < 0.25f && std::fabs(a.y1 - b.y0) < 0.25f);
+            return fwd || rev;
+        };
+        const size_t n_lines = recorded_lines_.size();
+        size_t w_line = 0u;
+        for (size_t i = 0u; i < n_lines; ++i) {
+            auto ln = recorded_lines_[i];
+            if (ln.target_off != src_off) {
+                recorded_lines_[w_line++] = ln;
+                continue;
+            }
+            bool shadowed = false;
+            for (size_t j = i + 1u; j < n_lines; ++j) {
+                if (recorded_lines_[j].target_off == src_off && same_seg(ln, recorded_lines_[j])) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (shadowed) continue;
+
+            const uint32_t a0 = (ln.rgba >> 24) & 0xFFu;
+            const uint32_t a1 = scale_alpha(a0);
+            if (a1 == 0u) continue;
+            const int32_t ncx0 = std::max<int32_t>(ln.cx0 + dx, dst_x0);
+            const int32_t ncy0 = std::max<int32_t>(ln.cy0 + dy, dst_y0);
+            const int32_t ncx1 = std::min<int32_t>(ln.cx1 + dx, dst_x1);
+            const int32_t ncy1 = std::min<int32_t>(ln.cy1 + dy, dst_y1);
+            if (ncx1 <= ncx0 || ncy1 <= ncy0) continue;
+
+            ln.x0 += static_cast<float>(dx);
+            ln.y0 += static_cast<float>(dy);
+            ln.x1 += static_cast<float>(dx);
+            ln.y1 += static_cast<float>(dy);
+            ln.cx0 = ncx0; ln.cy0 = ncy0; ln.cx1 = ncx1; ln.cy1 = ncy1;
+            ln.rgba = (ln.rgba & 0x00FFFFFFu) | (a1 << 24);
+            ln.target_off = window_off;
+            recorded_lines_[w_line++] = ln;
+        }
+        recorded_lines_.resize(w_line);
+
+        // 2. Deduplicate identical uncommitted rects on src_off (keep the LAST occurrence) and bake.
+        const size_t n_rects = recorded_rects_.size();
+        size_t w_rect = 0u;
+        for (size_t i = 0u; i < n_rects; ++i) {
+            auto rc = recorded_rects_[i];
+            if (rc.target_off != src_off) {
+                recorded_rects_[w_rect++] = rc;
+                continue;
+            }
+            bool shadowed = false;
+            for (size_t j = i + 1u; j < n_rects; ++j) {
+                const auto& o = recorded_rects_[j];
+                if (o.target_off == src_off &&
+                    o.x0 == rc.x0 && o.y0 == rc.y0 && o.x1 == rc.x1 && o.y1 == rc.y1) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (shadowed) continue;
+
+            const uint32_t a0 = (rc.rgba >> 24) & 0xFFu;
+            const uint32_t a1 = scale_alpha(a0);
+            if (a1 == 0u) continue;
+            const int32_t nx0 = std::max<int32_t>(rc.x0 + dx, dst_x0);
+            const int32_t ny0 = std::max<int32_t>(rc.y0 + dy, dst_y0);
+            const int32_t nx1 = std::min<int32_t>(rc.x1 + dx, dst_x1);
+            const int32_t ny1 = std::min<int32_t>(rc.y1 + dy, dst_y1);
+            if (nx1 <= nx0 || ny1 <= ny0) continue;
+
+            rc.x0 = nx0; rc.y0 = ny0; rc.x1 = nx1; rc.y1 = ny1;
+            rc.rgba = (rc.rgba & 0x00FFFFFFu) | (a1 << 24);
+            rc.target_off = window_off;
+            recorded_rects_[w_rect++] = rc;
+        }
+        recorded_rects_.resize(w_rect);
+    }
+
+    const std::vector<GpuRecordedOverlayLine>& recorded_overlay_lines() const noexcept { return recorded_lines_; }
+    const std::vector<GpuRecordedOverlayRect>& recorded_overlay_rects() const noexcept { return recorded_rects_; }
 
     bool record_gpu_overlay_rect(
         int32_t x0, int32_t y0, int32_t x1, int32_t y1,

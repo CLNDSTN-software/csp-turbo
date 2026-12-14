@@ -8778,6 +8778,54 @@ static int run_wave_b_audit_tests() {
             const int n_tl = compute_d3d11_perimeter_strips(tl_up, main_vp, strips, inner);
             ok = ok && (n_tl == 1) && inner.empty();
 
+            // Bug J (Issue #113): Multi-pass reused overlay_off commit, exact 0..256 opacity baking,
+            // duplicate-segment dedup, and purge preserving previously committed passes.
+            {
+                D3D11FlipPresenter ov_pres;
+                void* const win_off = reinterpret_cast<void*>(0x1000);
+                void* const ov_off  = reinterpret_cast<void*>(0x2000);
+                const int32_t clip[4] = { 0, 0, 1000, 1000 };
+
+                ov_pres.begin_gpu_vp_overlay_capture();
+                // Pass 1 on ov_off: draw vertical line x=114 twice (duplicate edge) + line x=65,
+                // then CompositeRect onto win_off at opacity=85 (~33%), shifted by (+10, +20).
+                ov_pres.record_gpu_overlay_line(114.f, 0.f, 114.f, 500.f, clip, 1, 13, 77, 69, 255, ov_off);
+                ov_pres.record_gpu_overlay_line(114.f, 500.f, 114.f, 0.f, clip, 1, 13, 77, 69, 255, ov_off); // reverse dup!
+                ov_pres.record_gpu_overlay_line(65.f, 0.f, 65.f, 500.f, clip, 1, 122, 122, 122, 255, ov_off);
+                ov_pres.record_gpu_overlay_rect(20, 30, 60, 70, 10, 20, 30, 255, ov_off);
+                ov_pres.commit_gpu_overlay_slot(ov_off, 10, 20, 0, 0, 2000, 2000, 85, win_off);
+
+                // Pass 2 reuses the SAME ov_off: ClearRect (purge) + draw new line + CompositeRect at opacity=256!
+                ov_pres.purge_gpu_overlay_slot(ov_off);
+                ov_pres.record_gpu_overlay_line(200.f, 10.f, 200.f, 400.f, clip, 1, 255, 0, 0, 255, ov_off);
+                ov_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 2000, 2000, 256, win_off);
+
+                // Uncommitted scratch pass on ov_off (never composited) + purge must NOT erase Pass 1 or Pass 2!
+                ov_pres.record_gpu_overlay_line(300.f, 0.f, 300.f, 100.f, clip, 1, 0, 255, 0, 255, ov_off);
+                ov_pres.purge_gpu_overlay_slot(ov_off);
+
+                const auto& lns = ov_pres.recorded_overlay_lines();
+                const auto& rcs = ov_pres.recorded_overlay_rects();
+                // Expect 3 lines total: 2 deduplicated from Pass 1 (alpha = (255*85)>>8 = 84) + 1 from Pass 2 (alpha = 255)
+                ok = ok && (lns.size() == 3u) && (rcs.size() == 1u);
+                if (lns.size() == 3u && rcs.size() == 1u) {
+                    const uint32_t expected_a85 = (255u * 85u) >> 8;
+                    ok = ok && (lns[0].target_off == win_off) && (std::fabs(lns[0].x0 - 124.f) < 0.01f) &&
+                               (((lns[0].rgba >> 24) & 0xFFu) == expected_a85);
+                    ok = ok && (lns[1].target_off == win_off) && (std::fabs(lns[1].x0 - 75.f) < 0.01f) &&
+                               (((lns[1].rgba >> 24) & 0xFFu) == expected_a85);
+                    ok = ok && (lns[2].target_off == win_off) && (std::fabs(lns[2].x0 - 200.f) < 0.01f) &&
+                               (((lns[2].rgba >> 24) & 0xFFu) == 255u);
+                    ok = ok && (rcs[0].target_off == win_off) && (rcs[0].x0 == 30) && (rcs[0].y0 == 50) &&
+                               (((rcs[0].rgba >> 24) & 0xFFu) == expected_a85);
+                }
+
+                // Opacity 0 composite drops uncommitted lines on ov_off without touching committed ones!
+                ov_pres.record_gpu_overlay_line(400.f, 0.f, 400.f, 50.f, clip, 1, 255, 255, 255, 255, ov_off);
+                ov_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 2000, 2000, 0, win_off);
+                ok = ok && (ov_pres.recorded_overlay_lines().size() == 3u);
+            }
+
             // Engine 75v4 TimelinePanelBBoxGuard: requires strict 2D containment inside visible Timeline!
             TimelinePanelBBoxGuard tbg;
             const RECT tl_lay{ 536, 1491, 3356, 1918 };
