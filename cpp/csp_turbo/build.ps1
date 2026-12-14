@@ -177,10 +177,15 @@ function Wait-ClJobs([array]$jobs) {
     if ($failed) { throw "One or more cl.exe compile jobs failed." }
 }
 
-if ($BuildInstaller -and -not $InstallerDll -and -not $ReleaseSingleDll -and -not (Test-Path "$bindir\CSP-Turbo.dll")) {
+# -BuildInstaller packs ONLY a fresh release DLL: installer-only mode requires an explicit
+# -InstallerDll <path>. Without it, always (re)build bin\CSP-Turbo.dll as the release single DLL
+# first, so a stale DLL already sitting in bin\ can never be packaged by accident.
+$hasInstallerDll = $PSBoundParameters.ContainsKey('InstallerDll') -and -not [string]::IsNullOrWhiteSpace($InstallerDll)
+if ($BuildInstaller -and -not $hasInstallerDll -and -not $ReleaseSingleDll) {
+    Write-Host "=== -BuildInstaller without -InstallerDll: building fresh release CSP-Turbo.dll first (-ReleaseSingleDll) ==="
     $ReleaseSingleDll = $true
 }
-$installerOnly = $BuildInstaller -and (-not $ReleaseSingleDll) -and ($InstallerDll -ne '' -or (Test-Path "$bindir\CSP-Turbo.dll"))
+$installerOnly = $BuildInstaller -and (-not $ReleaseSingleDll) -and $hasInstallerDll
 
 # 2. Build static smart_fill.lib if missing or any source/header changed
 $sfSrcNewest = (Get-ChildItem "$sfSrc\*.cpp","$sfSrc\*.hpp","$sfInc\sf\*\*.hpp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
@@ -434,7 +439,7 @@ if ($needShim) {
 
 # 7. Build standalone 1-click GUI installer (bin\CSP-Turbo-Setup.exe) when -BuildInstaller is set
 if ($BuildInstaller) {
-    $payloadDll = if ($InstallerDll) { (Resolve-Path $InstallerDll).Path } else { Join-Path $bindir 'CSP-Turbo.dll' }
+    $payloadDll = if ($hasInstallerDll) { (Resolve-Path $InstallerDll).Path } else { Join-Path $bindir 'CSP-Turbo.dll' }
     if (-not (Test-Path $payloadDll)) {
         throw "Installer payload DLL not found: $payloadDll (pass -ReleaseSingleDll or -InstallerDll <path>)"
     }
@@ -468,6 +473,23 @@ if ($BuildInstaller) {
     if ($LASTEXITCODE -ne 0) { throw "CSP-Turbo-Setup.exe link failed" }
     $instMb = [math]::Round((Get-Item $instExe).Length / 1MB, 2)
     Write-Host "=== Built $instExe ($instMb MB) ==="
+
+    # Headless installer-core unit tests (sandboxed under the temp folder; stub payload metadata)
+    $instTestExe = Join-Path $build 'installer_core_tests.exe'
+    $instTestSrc = Join-Path $root 'tests\installer_core_tests_main.cpp'
+    $instTestHdrs = (Get-ChildItem "$root\installer\*.hpp", "$root\tests\installer_core_tests.hpp", "$root\tests\installer_stub\*.hpp" -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+    if (Test-NeedBuild $instTestExe @($instTestSrc) $instTestHdrs) {
+        Write-Host "=== Compiling installer_core_tests.exe ==="
+        $instTestJob = Start-ClJob 'installer_core_tests' @(
+            '/nologo','/utf-8','/std:c++20','/O1','/MT','/EHsc','/W3','/DUNICODE','/D_UNICODE','/DNOMINMAX',
+            "`"/I$root\tests\installer_stub`"","`"/I$root\installer`"",
+            "`"$instTestSrc`"","`"/Fo$build\installer_core_tests.obj`"","`"/Fe$instTestExe`"",
+            '/link','/SUBSYSTEM:CONSOLE','shell32.lib','ole32.lib','advapi32.lib','user32.lib','bcrypt.lib','version.lib','cabinet.lib'
+        )
+        Wait-ClJobs @($instTestJob)
+    }
+    & $instTestExe
+    if ($LASTEXITCODE -ne 0) { throw "installer_core_tests.exe failed ($LASTEXITCODE)" }
 }
 
 $swTotal.Stop()
