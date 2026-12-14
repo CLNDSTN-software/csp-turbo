@@ -31410,15 +31410,18 @@ static int run_pan_during_gpu_render_tests() {
         std::printf("  [PASS] Playback lazy materialize budget yields to active pan input (40ms -> cfg_ms)\n");
     }
 
-    // 3. can_reuse_inexact_frame_for_pan allows Same-Frame Reuse on active pan even when a lazy tile deferred
+    // 3. can_reuse_inexact_frame_for_pan allows Same-Frame Reuse on active pan ONLY when the frame
+    //    has no missing/deferred/holey content (e.g. only clean same-LOD resident stale lazy tiles).
     {
-        chk(can_reuse_inexact_frame_for_pan(false, true),
+        chk(can_reuse_inexact_frame_for_pan(false, true, true),
             "exact frame always eligible for reuse");
-        chk(!can_reuse_inexact_frame_for_pan(false, false),
+        chk(!can_reuse_inexact_frame_for_pan(false, false, true),
             "hands-off inexact frame still refreshes lazy tiles");
-        chk(can_reuse_inexact_frame_for_pan(true, false),
-            "active pan re-projects inexact base frame immediately instead of re-materializing per mousemove");
-        std::printf("  [PASS] Inexact-frame reuse gate accelerates pan drags during lazy playback\n");
+        chk(can_reuse_inexact_frame_for_pan(true, false, true),
+            "active pan re-projects inexact base frame when all tiles have valid same-LOD resident pixels");
+        chk(!can_reuse_inexact_frame_for_pan(true, false, false),
+            "active pan REFUSES to reuse frames with deferred uploads, missing tiles, or holes");
+        std::printf("  [PASS] Inexact-frame reuse gate accelerates clean lazy pans while rejecting missing-content frames\n");
     }
 
     // 4. PlaybackScrubEngine never swallows Space+LMB / Space+pen / MMB during playback
@@ -31448,6 +31451,204 @@ static int run_pan_during_gpu_render_tests() {
 
     std::printf(fails == 0 ? "  [PASS] Pan During GPU Render Fix: all checks passed\n"
                            : "  [FAIL] Pan During GPU Render Fix: %d failures\n", fails);
+    return fails;
+}
+
+static int run_pan_zoom_rotate_artifacts_r3_tests() {
+    std::printf("\n=== Running Pan/Zoom/Rotate Artifacts R3 Tests ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] PanArtifactsR3: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // T1: Transformed (affine) layer with missing_want=true + valid same-LOD stale resident page (shift=0)
+    //     MUST emit PlannedResample + OpCode::Src instead of dropping the layer as a 256x256 hole!
+    {
+        gp::SurfaceTable tbl{};
+        gp::SurfaceDesc sd{};
+        sd.stable_key = 0xAA01ULL;
+        sd.num_levels = 1u;
+        sd.levels[0].valid   = true;
+        sd.levels[0].w       = 256;
+        sd.levels[0].h       = 256;
+        sd.levels[0].tiles_x = 1;
+        sd.levels[0].tiles_y = 1;
+        sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+        sd.occ = gp::OccPyramid::from_fn(1, 1, [](int32_t, int32_t) { return true; });
+        const gp::SurfaceId sid = tbl.upsert(sd);
+
+        gp::FrameScene sc{};
+        sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0x7701ULL;
+        gp::LayerState paper{};
+        paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+        gp::LayerState aff{};
+        aff.kind = gp::NodeKind::Raster; aff.color = sid; aff.opacity = 256u; aff.layer_id = 2ULL;
+        aff.flags = gp::kNodeHasAffine;
+        aff.affine_idx = 0u;
+        sc.affines.push_back(LayerAffine2x3{ 1.0, 0.0, 12.5, 0.0, 1.0, 8.25 });
+        sc.layers = { paper, aff };
+
+        struct StaleWantResolver final : gp::PageResolver {
+            bool return_transparent = false;
+            uint8_t shift_val       = 0u;
+            gp::TilePageFacts resolve_color(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override {
+                gp::TilePageFacts f{};
+                f.missing_want = true;
+                f.shift        = shift_val;
+                f.ref          = return_transparent ? gp::PageRef::transparent() : gp::PageRef::make_src(0u, 0u, 0u, 0u);
+                f.pixel_hash   = 0x12345678ULL ^ 0x5354414C45ULL;
+                return f;
+            }
+            gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override { return {}; }
+            gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+            gp::PageRef reserve_memo(gp::ContentKey) noexcept override { return gp::PageRef::make_memo(0u, 0u, 0u); }
+            bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+        } res;
+
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+        const gp::CompileOptions opt{ true, false, false, true };
+        gp::MemoHistory hist{};
+        gp::FramePlan plan{};
+        gp::compile_frame(sc, tbl, win, res, hist, opt, plan);
+
+        chk(plan.resamples.size() == 1u,
+            "T1: affine layer with missing_want=true & valid shift=0 resident page MUST emit PlannedResample (no 256px hole!)");
+        chk(plan.wants.size() == 1u && !plan.all_exact && plan.has_missing_content,
+            "T1: affine stale-resident fallback queues StreamWant, marks tile_exact=false, and flags has_missing_content");
+
+        // T1b: when ref IS transparent (no resident page), dropping is correct and flags has_missing_content
+        res.return_transparent = true;
+        gp::FramePlan plan_tr{};
+        gp::compile_frame(sc, tbl, win, res, hist, opt, plan_tr);
+        chk(plan_tr.resamples.empty() && plan_tr.wants.size() == 1u && plan_tr.has_missing_content,
+            "T1b: affine layer with missing_want=true & transparent ref drops resample and flags has_missing_content");
+
+        // T2: Stale lazy tile with valid same-LOD resident page (missing_resident=false) keeps has_missing_content=false,
+        //     whereas missing_resident=true (transparent / coarser fallback) flags has_missing_content=true!
+        struct StaleLazyResolver final : gp::PageResolver {
+            bool missing_res = false;
+            gp::TilePageFacts resolve_color(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override {
+                gp::TilePageFacts f{};
+                f.state            = gp::TileState::Stale;
+                f.missing_resident = missing_res;
+                f.ref              = missing_res ? gp::PageRef::transparent() : gp::PageRef::make_src(0u, 0u, 0u, 0u);
+                f.pixel_hash       = 0xAABBCCDDULL;
+                return f;
+            }
+            gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override { return {}; }
+            gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+            gp::PageRef reserve_memo(gp::ContentKey) noexcept override { return gp::PageRef::make_memo(0u, 0u, 0u); }
+            bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+        } sres;
+        gp::FramePlan plan_stale_ok{};
+        gp::compile_frame(sc, tbl, win, sres, hist, opt, plan_stale_ok);
+        chk(!plan_stale_ok.all_exact && plan_stale_ok.has_stale && !plan_stale_ok.has_missing_content,
+            "T2a: Stale lazy tile with valid same-LOD resident pixels keeps has_missing_content=false (safe for pan reuse)");
+
+        sres.missing_res = true;
+        gp::FramePlan plan_stale_hole{};
+        gp::compile_frame(sc, tbl, win, sres, hist, opt, plan_stale_hole);
+        chk(!plan_stale_hole.all_exact && plan_stale_hole.has_stale && plan_stale_hole.has_missing_content,
+            "T2b: Stale lazy tile without resident pixels sets has_missing_content=true (never frozen during pan)");
+        std::printf("  [PASS] T1/T2: Affine stale-resident fallback & has_missing_content tracking\n");
+    }
+
+    // T3: End-to-end headless D3D11 deferred-upload & recovery convergence check
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct DeferredOnceSource final : gp::TileDataSource {
+                bool defer_uploads = true;
+                uint32_t color_bgra = 0xFF3366CCu;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x < 0 || tile.y < 0 || tile.x >= 2 || tile.y >= 1) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = 1ULL + static_cast<uint64_t>(lod.k) * 10ULL + static_cast<uint64_t>(tile.x);
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* out_bgra, uint32_t dst_stride_px, gp::TileReadMeta& out_meta) noexcept override {
+                    if (defer_uploads) return false;
+                    if (!peek_color_identity(sd, lod, tile, out_meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = out_bgra + static_cast<size_t>(y) * dst_stride_px;
+                        for (int x = 0; x < 256; ++x) row[x] = color_bgra;
+                    }
+                    out_meta.uniform    = false;
+                    out_meta.all_opaque = true;
+                    out_meta.all_empty  = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xDD01ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid   = true;
+            sd.levels[0].w       = 512;
+            sd.levels[0].h       = 256;
+            sd.levels[0].tiles_x = 2;
+            sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 512; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(2, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 512; sc.canvas_h = 256; sc.doc_id = 0x7702ULL;
+            gp::LayerState paper{};
+            paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState aff{};
+            aff.kind = gp::NodeKind::Raster; aff.color = sid; aff.opacity = 256u; aff.layer_id = 2ULL;
+            aff.flags = gp::kNodeHasAffine; aff.affine_idx = 0u;
+            sc.affines.push_back(LayerAffine2x3{ 1.0, 0.0, 0.5, 0.0, 1.0, 0.0 });
+            sc.layers = { paper, aff };
+
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 101ULL, e82_legacy_budget(64), e82_test_vram()), "T3: WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 512, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 1 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            // Frame 1: uploads fail/defer -> has_missing_content MUST be true (so pan reuse is rejected!)
+            const auto r1 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r1.ok && !r1.exact && r1.has_missing_content,
+                "T3a: deferred frame sets has_missing_content=true (never frozen during pan)");
+            chk(!can_reuse_inexact_frame_for_pan(true, r1.exact, !r1.has_missing_content),
+                "T3a: pan reuse refuses deferred frame");
+
+            // Frame 2: uploads succeed -> exact=true, has_missing_content=false, pixels converge to 0xFF3366CC
+            src.defer_uploads = false;
+            const auto r2 = eng.render(sc, tbl, win, src, 500u, opt, true, seq);
+            std::vector<uint32_t> px; int32_t rw = 0, rh = 0;
+            chk(r2.ok && r2.exact && !r2.has_missing_content,
+                "T3b: second frame finishes uploading cleanly (exact=true, has_missing_content=false)");
+            chk(eng.readback_frame_bgra(px, rw, rh) && rw == 512 && rh == 256 && px[256 * 128 + 100] == 0xFF3366CCu,
+                "T3b: converged affine layer pixels match expected color (zero hole)");
+
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+            std::printf("  [PASS] T3: Headless WARP deferred-upload rejection & Frame-2 exact convergence\n");
+        }
+    }
+
+    std::printf(fails == 0 ? "  [PASS] Pan/Zoom/Rotate Artifacts R3: all checks passed\n"
+                           : "  [FAIL] Pan/Zoom/Rotate Artifacts R3: %d failures\n", fails);
     return fails;
 }
 
@@ -31503,6 +31704,12 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return f2b == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--e82-pan-art") == 0) { // Pan/Zoom/Rotate Artifacts R3 suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fpa = report_suite_fails("run_pan_zoom_rotate_artifacts_r3_tests", run_pan_zoom_rotate_artifacts_r3_tests());
+            pool.shutdown();
+            return fpa == 0 ? 0 : 1;
+        }
     }
 
     int fails = report_suite_fails("run_exhaustive_parity_tests", run_exhaustive_parity_tests(pool));
@@ -31554,6 +31761,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_fps_render_details_tests", run_fps_render_details_tests());
     fails += report_suite_fails("run_ui_freeze_prevention_tests", run_ui_freeze_prevention_tests());
     fails += report_suite_fails("run_pan_during_gpu_render_tests", run_pan_during_gpu_render_tests());
+    fails += report_suite_fails("run_pan_zoom_rotate_artifacts_r3_tests", run_pan_zoom_rotate_artifacts_r3_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
