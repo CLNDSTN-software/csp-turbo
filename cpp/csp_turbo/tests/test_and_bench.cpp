@@ -25048,7 +25048,72 @@ static int run_e82_1bit_mono_and_blend_tests() {
             "Issue #113: keyframed folder with enabled mask safely falls back to Stock");
     }
 
-    if (fails == 0) std::printf("  [PASS] E82 Issue #109/111/113: 1-bit mono, mixed mips, Colorize, settle coverage, 0x083F ancestor KF\n");
+    // ---- 8. Pan/Zoom/Rotate CspLazy residency, per-(key,lod,rect) ensured tracking & overlay purge ----
+    {
+        CspTileDataSource src{};
+        src.begin_mat_frame(10ULL, 100ULL);
+        src.mark_ensured(0x1234ULL, /*lod_k=*/1u, 0, 0, 2, 2);
+        chk(src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 0 }) && src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 1, 1 }),
+            "PanZoom lazy: ensured rect covers materialized (lod=1, tile) coordinates");
+        chk(!src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 2, 0 }) && !src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 2 }),
+            "PanZoom lazy: newly panned-in tiles outside materialized rect stay Stale");
+        chk(!src.is_ensured(0x1234ULL, 0u, gp::TileXY{ 0, 0 }),
+            "PanZoom lazy: zooming across LOD boundary (1 -> 0) stays Stale until ensured at LOD 0");
+        src.begin_mat_frame(10ULL, 100ULL); // unchanged (content_gen, tile_write_seq) preserves ensured coverage
+        chk(src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 0 }),
+            "PanZoom lazy: unchanged (content_gen, tile_write_seq) preserves ensured coverage");
+        src.begin_mat_frame(10ULL, 101ULL); // tile_write_seq change invalidates ensured coverage
+        chk(!src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 0 }),
+            "PanZoom lazy: tile_write_seq bump invalidates ensured coverage");
+
+        // Stale lazy tiles must NEVER emit missing_want (prevents streaming un-materialized dirty bytes)
+        struct AlwaysStaleSource final : gp::TileDataSource {
+            bool peek_color_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity& out) const noexcept override {
+                out.tb_ptr = 0x1000u; out.epoch = 1u; return true;
+            }
+            bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity& out) const noexcept override {
+                out.tb_ptr = 0x2000u; out.epoch = 1u; return true;
+            }
+            bool read_color_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint32_t*, uint32_t, gp::TileReadMeta&) noexcept override {
+                return false;
+            }
+            bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override {
+                return false;
+            }
+            gp::TileState tile_state(const gp::SurfaceDesc&, gp::Lod, gp::TileXY) const noexcept override {
+                return gp::TileState::Stale;
+            }
+        } stale_src;
+        gp::SurfaceTable stbl{};
+        gp::SurfaceDesc lsd{};
+        lsd.stable_key = 0x9999ULL; lsd.num_levels = 1u; lsd.def_fill = 255u;
+        lsd.levels[0].valid = true; lsd.levels[0].w = 256; lsd.levels[0].h = 256;
+        lsd.levels[0].tiles_x = 1; lsd.levels[0].tiles_y = 1;
+        lsd.origin     = gp::SurfaceOrigin::CspLazy;
+        lsd.lazy_flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+        const gp::SurfaceId lsid = stbl.upsert(lsd);
+        gp::PagePool pool{};
+        pool.begin_frame(&stbl, &stale_src, 1ULL);
+        const gp::TilePageFacts cf = pool.resolve_color(lsid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+        const gp::TilePageFacts mf = pool.resolve_mask(lsid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+        chk(cf.state == gp::TileState::Stale && !cf.missing_want && !cf.is_opaque,
+            "PanZoom lazy: Stale color tile never sets missing_want (no dirty VRAM upload)");
+        chk(mf.state == gp::TileState::Stale && !mf.missing_want,
+            "PanZoom lazy: Stale mask tile never sets missing_want");
+
+        // Overlay slot purge removes only lines/rects belonging to the cleared offscreen
+        D3D11FlipPresenter pres{};
+        pres.begin_gpu_vp_overlay_capture();
+        void* const ovA = reinterpret_cast<void*>(0x1000);
+        void* const ovB = reinterpret_cast<void*>(0x2000);
+        pres.record_gpu_overlay_line(0.f, 0.f, 10.f, 10.f, nullptr, 1, 255, 0, 0, 255, ovA);
+        pres.record_gpu_overlay_line(0.f, 0.f, 20.f, 20.f, nullptr, 1, 0, 255, 0, 255, ovB);
+        pres.purge_gpu_overlay_slot(ovA);
+        chk(pres.recorded_overlay_line_count() == 1u,
+            "PanZoom overlay: purge_gpu_overlay_slot removes only re-cleared slot lines");
+    }
+
+    if (fails == 0) std::printf("  [PASS] E82 Issue #109/111/113: 1-bit mono, mixed mips, Colorize, settle coverage, 0x083F ancestor KF, PanZoom CspLazy\n");
     return fails;
 }
 

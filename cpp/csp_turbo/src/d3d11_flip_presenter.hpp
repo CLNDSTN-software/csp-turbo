@@ -941,6 +941,20 @@ public:
         recorded_rects_.clear();
     }
 
+    // Purge any lines/rects previously recorded onto an overlay offscreen when CSP re-clears that slot
+    // within the same WM_PAINT pass, preventing stale ghost overlays.
+    void purge_gpu_overlay_slot(void* target_off) noexcept {
+        if (!target_off) return;
+        recorded_lines_.erase(
+            std::remove_if(recorded_lines_.begin(), recorded_lines_.end(),
+                           [target_off](const GpuRecordedOverlayLine& ln) { return ln.target_off == target_off; }),
+            recorded_lines_.end());
+        recorded_rects_.erase(
+            std::remove_if(recorded_rects_.begin(), recorded_rects_.end(),
+                           [target_off](const GpuRecordedOverlayRect& rc) { return rc.target_off == target_off; }),
+            recorded_rects_.end());
+    }
+
     bool record_gpu_overlay_rect(
         int32_t x0, int32_t y0, int32_t x1, int32_t y1,
         uint8_t r, uint8_t g, uint8_t b, uint8_t a,

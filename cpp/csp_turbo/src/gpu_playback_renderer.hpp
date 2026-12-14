@@ -826,33 +826,60 @@ public:
     // Ready ONLY when every TileEntry backing the tile is clean (PWOffscreen::IsTileValid: empty dirty rect
     // AND [te+0x14] bit 28) at ANY LOD -> lock-free, zero CSP calls for clean static 3D/vector/text tiles.
     // kLazyAlwaysEnsure caches (keyframed / animated 3D) are additionally Stale until EnsureRendered ran
-    // for the current content generation (their clean bits may describe the previous frame).
+    // for the current (content_gen, tile_write_seq) covering THIS (stable_key, lod, tile) — never
+    // trusting a whole-layer bit across LOD switches or newly panned-in tiles.
     gp::TileState tile_state(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile) const noexcept override {
         if (!sd.is_lazy()) return gp::TileDataSource::tile_state(sd, lod, tile);
         if (tile.x < 0 || tile.y < 0 || !sd.tile_occupied_at_lod(lod.k, tile.x, tile.y)) return gp::TileState::Absent;
-        if ((sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u && !is_ensured(sd.stable_key)) return gp::TileState::Stale;
+        if ((sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u && !is_ensured(sd.stable_key, lod.k, tile)) return gp::TileState::Stale;
         return lazy_tile_clean(sd, lod.k, tile) ? gp::TileState::Ready : gp::TileState::Stale;
     }
 
     // UI thread only (between wait_preplan_done() and the next kick_async_preplan()).
-    void begin_mat_frame(uint64_t content_gen) noexcept {
-        if (content_gen == 0ULL || content_gen != ensured_gen_) {
-            ensured_keys_.clear();
-            ensured_gen_ = content_gen;
+    void begin_mat_frame(uint64_t content_gen, uint64_t tile_write_seq = 0ULL) noexcept {
+        if (content_gen == 0ULL || content_gen != ensured_gen_ ||
+            (tile_write_seq != 0ULL && tile_write_seq != ensured_tile_seq_)) {
+            ensured_rects_.clear();
+            ensured_gen_      = content_gen;
+            ensured_tile_seq_ = tile_write_seq;
         }
     }
+    void mark_ensured(uint64_t stable_key, uint8_t lod_k, int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1) noexcept {
+        if (tx1 <= tx0 || ty1 <= ty0) return;
+        for (const auto& r : ensured_rects_) {
+            if (r.key == stable_key && r.lod == lod_k &&
+                r.tx0 <= tx0 && r.ty0 <= ty0 && r.tx1 >= tx1 && r.ty1 >= ty1) {
+                return;
+            }
+        }
+        ensured_rects_.push_back(EnsuredRect{ stable_key, lod_k, tx0, ty0, tx1, ty1 });
+    }
+    // Wildcard overload (used by unit tests that ensure a whole surface).
     void mark_ensured(uint64_t stable_key) noexcept {
-        if (!is_ensured(stable_key)) ensured_keys_.push_back(stable_key);
+        mark_ensured(stable_key, 0xFFu, INT32_MIN / 2, INT32_MIN / 2, INT32_MAX / 2, INT32_MAX / 2);
+    }
+    bool is_ensured(uint64_t stable_key, uint8_t lod_k, gp::TileXY tile) const noexcept {
+        if (ensured_gen_ == 0ULL) return false;
+        for (const auto& r : ensured_rects_) {
+            if (r.key != stable_key) continue;
+            if (r.lod != 0xFFu && r.lod != lod_k) continue;
+            if (tile.x >= r.tx0 && tile.x < r.tx1 && tile.y >= r.ty0 && tile.y < r.ty1) return true;
+        }
+        return false;
     }
     bool is_ensured(uint64_t stable_key) const noexcept {
-        return ensured_gen_ != 0ULL &&
-               std::find(ensured_keys_.begin(), ensured_keys_.end(), stable_key) != ensured_keys_.end();
+        if (ensured_gen_ == 0ULL) return false;
+        for (const auto& r : ensured_rects_) {
+            if (r.key == stable_key) return true;
+        }
+        return false;
     }
     void clear_mat_state() noexcept {
-        ensured_keys_.clear();
-        ensured_keys_.shrink_to_fit();
-        ensured_gen_ = 0ULL;
-        mat_ctx_     = MatContext{};
+        ensured_rects_.clear();
+        ensured_rects_.shrink_to_fit();
+        ensured_gen_      = 0ULL;
+        ensured_tile_seq_ = 0ULL;
+        mat_ctx_          = MatContext{};
     }
 
     struct MatContext {
@@ -912,6 +939,8 @@ public:
     ) noexcept override {
         out_meta = gp::TileReadMeta{};
         if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+        // Never upload un-materialized / dirty CspLazy tiles into VRAM (keep last resident page instead).
+        if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
         uint8_t ds_src = 0u;
         if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) {
             fill_bgra_256(dst_bgra, dst_stride_px, 0u);
@@ -976,6 +1005,8 @@ public:
     ) noexcept override {
         out_meta = gp::MaskReadMeta{};
         if (!dst_a8 || dst_stride < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+        // Never upload un-materialized / dirty CspLazy mask tiles into VRAM.
+        if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
         uint8_t ds_src = 0u;
         if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) {
             const uint8_t da = sd.def_fill;
@@ -1524,9 +1555,15 @@ private:
     TeLockReadFn             fn_te_lock_read_   = nullptr;
     TeUnlockReadFn           fn_te_unlock_read_ = nullptr;
     const GpuTileEpochTable* epoch_tbl_         = nullptr;
+    struct EnsuredRect {
+        uint64_t key = 0ULL;
+        uint8_t  lod = 0u;
+        int32_t  tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+    };
     // PR 1C (UI thread writes only while no pre-plan worker runs; workers read):
-    std::vector<uint64_t>    ensured_keys_;
+    std::vector<EnsuredRect> ensured_rects_;
     uint64_t                 ensured_gen_       = 0ULL;
+    uint64_t                 ensured_tile_seq_  = 0ULL;
     MatContext               mat_ctx_{};
 };
 
@@ -2598,7 +2635,9 @@ private:
             const size_t total_t = static_cast<size_t>(l0.tiles_x) * static_cast<size_t>(l0.tiles_y);
             const size_t avail_t = (te_end && te_end >= l0.te_beg) ? (static_cast<size_t>(te_end - l0.te_beg) / 0x48u) : 0u;
             int32_t min_tx = l0.tiles_x, min_ty = l0.tiles_y, max_tx = -1, max_ty = -1;
-            if (sd.def_fill != 0u) {
+            // kLazyAlwaysEnsure layers (keyframed / ancestor-keyframed 3D, vector, text) may move into tiles
+            // whose Level-0 entry is still unallocated+clean from an earlier frame -> never cull via L0 occ.
+            if (sd.def_fill != 0u || (lazy && (sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u)) {
                 sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = l0.w; sd.bbox_y1 = l0.h;
                 out_occ = OccScan::All;
             } else if (avail_t >= total_t && occ_bits && total_t <= occ_cap_bits) {
@@ -2670,6 +2709,7 @@ private:
         gp::SurfaceDesc sd{};
         sd.stable_key = reinterpret_cast<uint64_t>(mipmap_or_off);
         sd.is_mask    = is_mask;
+        if (lazy) sd.lazy_flags = lazy->flags;
 
         // Size the bit scratch from the offscreen grid lazily: 64K tiles covers a 65535 px square canvas.
         static constexpr size_t kOccCapBits = 65536u;
@@ -3642,7 +3682,8 @@ public:
         clear_doc_te_bloom();
         session_fallback_doc_ = 0ULL;
         interactive_mode_.store(0u, std::memory_order_relaxed);
-        clear_lazy_session_state();
+        // Keep ensured_rects_ keyed by (content_gen, tile_write_seq) across idle/settle so chained
+        // pan/zoom/rotate strokes on an unchanged frame skip redundant EnsureRendered calls!
         release_adjust_session_state(); // PR 2A I-TEARDOWN: probe scratch dies on the UI thread
         last_logged_rej_key_ = 0ULL;
         rej_log_count_       = 0u;
@@ -3886,7 +3927,6 @@ public:
                 clear_doc_te_bloom();
                 session_fallback_doc_ = 0ULL;
                 interactive_mode_.store(0u, std::memory_order_relaxed);
-                clear_lazy_session_state();
                 release_adjust_session_state();
                 last_logged_rej_key_ = 0ULL;
                 rej_log_count_       = 0u;
@@ -3977,6 +4017,7 @@ public:
             session_.doc_id = doc_id;
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         } else if (session_.doc_id != 0ULL && session_.doc_id != doc_id) {
+            clear_lazy_session_state();
             fallback_to_stock(doc_id, presenter);
             return PaintVerdict::FallbackStock;
         }
@@ -4190,7 +4231,7 @@ public:
 
             if (!win.empty() && !scene_scratch_.lazy.empty()) {
                 // PR 1C (I-UI-ORDER): between wait_preplan_done() above and the next kick_async_preplan().
-                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq)) {
+                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode)) {
                     fallback_to_stock(doc_id, presenter);
                     return PaintVerdict::FallbackStock;
                 }
@@ -4210,6 +4251,21 @@ public:
                 if (!fres.ok) {
                     fallback_to_stock(doc_id, presenter);
                     return PaintVerdict::FallbackStock;
+                }
+                // In PanZoom mode, if lazy deferral left this frame inexact while we already hold an exact
+                // texture covering `win`, keep presenting the exact texture rather than flashing stale tiles.
+                if (req_mode == InteractiveMode::PanZoom && !fres.exact &&
+                    last_rendered_exact_ && last_rendered_srv_ != nullptr &&
+                    last_rendered_doc_id_ == doc_id &&
+                    last_rendered_content_gen_ == content_gen &&
+                    last_rendered_tile_seq_ == tile_write_seq &&
+                    last_rendered_win_.contains(win)) {
+                    fres.canvas_srv = last_rendered_srv_;
+                    fres.w          = last_rendered_w_;
+                    fres.h          = last_rendered_h_;
+                    fres.org_x      = last_rendered_org_x_;
+                    fres.org_y      = last_rendered_org_y_;
+                    fres.exact      = true;
                 }
             } else {
                 fres.ok = true;
@@ -4362,9 +4418,23 @@ public:
             return;
         }
         if ((session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit) &&
-            stop_stamp_ms_ > 0ULL && (GetTickCount64() - stop_stamp_ms_) > 250ULL) {
-            pending_settle_repaint_ = true;
-            pending_settle_detach_.store(true, std::memory_order_release);
+            stop_stamp_ms_ > 0ULL) {
+            const uint64_t now_ms  = GetTickCount64();
+            const uint64_t elapsed = (now_ms >= stop_stamp_ms_) ? (now_ms - stop_stamp_ms_) : 0ULL;
+            if (elapsed >= 1500ULL) {
+                // Emergency ceiling: never leave the DComp overlay stuck forever if CSP stopped painting.
+                pending_settle_repaint_ = true;
+                pending_settle_detach_.store(true, std::memory_order_release);
+            } else if (elapsed > 250ULL && (now_ms - last_settle_reinv_ms_) >= 200ULL) {
+                // Keep DComp mounted while re-invalidating the full scope so CSP paints fresh pixels
+                // over its pre-pan window buffer before we ever detach.
+                last_settle_reinv_ms_ = now_ms;
+                HWND h = presenter.active_hwnd();
+                if (h && IsWindow(h) && !sc.empty()) {
+                    RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
+                    ::InvalidateRect(h, &r, FALSE);
+                }
+            }
         }
     }
 
@@ -4876,7 +4946,8 @@ private:
     // within gpu_playback_mat_budget_ms (>= 1 coalesced call), then invalidates everything the callee may
     // have rewritten and rebuilds the scene from fresh TileEntry tables. Returns false -> Stock frame.
     bool materialize_lazy_for_paint(const CspSceneReader::ViewSnapshot& snap, const gp::ViewWindow& win,
-                                    uint64_t content_gen, uint64_t tile_write_seq) noexcept {
+                                    uint64_t content_gen, uint64_t tile_write_seq,
+                                    InteractiveMode req_mode = InteractiveMode::Playback) noexcept {
         stats.gp_lazy_frames.fetch_add(1, std::memory_order_relaxed);
         stats.gp_lazy_layers_last.store(static_cast<uint32_t>(scene_scratch_.lazy.size()), std::memory_order_relaxed);
         if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
@@ -4887,7 +4958,7 @@ private:
             stats.gp_mat_refusals_total.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        tile_src_.begin_mat_frame(content_gen);
+        tile_src_.begin_mat_frame(content_gen, tile_write_seq);
         gp::collect_lazy_reqs(scene_scratch_, surf_scratch_, win, tile_src_, mat_reqs_);
         if (mat_reqs_.empty()) {
             stats.gp_lazy_clean_frames.fetch_add(1, std::memory_order_relaxed); // clean fast path: 0 CSP calls
@@ -4898,7 +4969,12 @@ private:
         mc.scene         = &scene_scratch_;
         mc.surfaces      = &surf_scratch_;
         mc.mask_renderer = has_composite_renderer(snap.layer_ren) ? snap.layer_ren : nullptr;
-        mc.budget_us     = std::max<uint32_t>(1u, mat_budget_ms_cfg_) * 1000u;
+        // Static PanZoom frames are cached and reused across dozens/hundreds of gesture frames: grant a
+        // generous one-shot budget so all visible lazy layers materialize cleanly on Frame 1 (0 deferral).
+        const uint32_t budget_ms = (req_mode == InteractiveMode::PanZoom)
+            ? std::max<uint32_t>(mat_budget_ms_cfg_, 80u)
+            : std::max<uint32_t>(1u, mat_budget_ms_cfg_);
+        mc.budget_us     = budget_ms * 1000u;
         tile_src_.set_mat_context(mc);
         const gp::MaterializeResult res = tile_src_.materialize(*tok, std::span<const gp::MaterializeReq>(mat_reqs_));
         tile_src_.set_mat_context(CspTileDataSource::MatContext{});
@@ -4913,11 +4989,11 @@ private:
         }
         if (res.touched.empty()) return true; // everything deferred: Stale tiles show last pixels, frame inexact
 
-        // I-MAT-INVAL: evict touched surfaces from surface_cache_, then rebuild the scene so every level /
-        // TileEntry table is re-read after CSP (re)rendered, and bump the epoch of every touched entry.
+        // I-MAT-INVAL: evict touched surfaces from surface_cache_, record exact (key, lod, rect) ensured
+        // coverage, rebuild the scene from fresh TileEntry tables, and bump touched entry epochs.
         for (const auto& t : res.touched) {
             scene_reader_.evict_surface_cache_key(t.stable_key);
-            tile_src_.mark_ensured(t.stable_key);
+            tile_src_.mark_ensured(t.stable_key, t.lod.k, t.tx0, t.ty0, t.tx1, t.ty1);
         }
         uint32_t l_tot = 0u, l_vis = 0u;
         if (!scene_reader_.build_scene(snap.canvas_model, snap.root_layer, snap.layer_ren,
@@ -5232,6 +5308,7 @@ private:
     int32_t                   last_rendered_org_x_       = 0; // FrameWindow origin of last_rendered_srv_
     int32_t                   last_rendered_org_y_       = 0;
     bool                      last_rendered_exact_       = false;
+    uint64_t                  last_settle_reinv_ms_      = 0ULL;
     // P1-15 per-document composite LOD cap (deepest native CSP mip over color surfaces).
     uint64_t                  doc_max_mip_doc_           = 0ULL;
     uint8_t                   doc_max_mip_               = gp::kMaxLod;

@@ -2316,6 +2316,7 @@ static thread_local bool        tl_gp_expect_settle_blit = false;
 static std::atomic<bool>        g_cold_bench_reset_gp_vram{false};
 static E82ScrubBurstDetector    g_gpu_scrub_burst{};
 static std::atomic<uint64_t>    g_gpu_last_wheel_zoom_ms{0ULL};
+static std::atomic<uint64_t>    g_gpu_last_pan_zoom_ms{0ULL};
 static std::atomic<uint64_t>    g_gpu_last_brush_write_ms{0ULL};
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
@@ -10098,7 +10099,11 @@ static int32_t __fastcall detour_pwoff_clear_rect(void* offscreen, const int32_t
         const int32_t ow = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(offscreen) + 0x60);
         const int32_t oh = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(offscreen) + 0x64);
         if (ow >= (vp_w - 64) && oh >= (vp_h - 64) && ow <= 8192 && oh <= 8192) {
+            const bool already_registered = (tl_gpu_vp.find_overlay_slot(offscreen) >= 0);
             if (tl_gpu_vp.add_overlay_slot(offscreen) >= 0) {
+                if (already_registered) {
+                    g_d3d11_presenter.purge_gpu_overlay_slot(offscreen);
+                }
                 // Record for full-bounds clear on settle so m_prev_drawn_bbox never leaves stale Frame-0 pixels!
                 bool seen = false;
                 for (uint32_t i = 0; i < g_gpu_vp_dirty_ov_cnt; ++i) {
@@ -10862,16 +10867,23 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
             g_gpu_scrub_burst.is_burst_active(now_gp_ms)
         );
+        if (active_pan_zoom_rot) {
+            g_gpu_last_pan_zoom_ms.store(now_gp_ms, std::memory_order_relaxed);
+        }
         const uint64_t last_wheel_ms = g_gpu_last_wheel_zoom_ms.load(std::memory_order_relaxed);
-        const bool pan_zoom_active = !sf_active && (
-            active_pan_zoom_rot ||
-            g_smooth_viewport.is_animating() ||
-            (last_wheel_ms != 0ULL && now_gp_ms >= last_wheel_ms && (now_gp_ms - last_wheel_ms) <= 350ULL)
-        );
+        const uint64_t last_pz_ms    = g_gpu_last_pan_zoom_ms.load(std::memory_order_relaxed);
         const uint64_t last_brush_w_ms = g_gpu_last_brush_write_ms.load(std::memory_order_relaxed);
         const bool brush_active = !sf_active && !active_pan_zoom_rot && (
             timeline_3d_state().is_brush_down_active() ||
             (last_brush_w_ms != 0ULL && now_gp_ms >= last_brush_w_ms && (now_gp_ms - last_brush_w_ms) <= 250ULL)
+        );
+        // Keep PanZoom active across brief (<=350ms) LMB/Space releases between chained pan/zoom/rotate
+        // strokes (matching wheel zoom grace), yielding immediately if a brush stroke starts.
+        const bool pan_zoom_active = !sf_active && !brush_active && (
+            active_pan_zoom_rot ||
+            g_smooth_viewport.is_animating() ||
+            (last_wheel_ms != 0ULL && now_gp_ms >= last_wheel_ms && (now_gp_ms - last_wheel_ms) <= 350ULL) ||
+            (last_pz_ms    != 0ULL && now_gp_ms >= last_pz_ms    && (now_gp_ms - last_pz_ms)    <= 350ULL)
         );
         const bool full_flip = live_on && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt;
         const bool e72_handles_pan = full_flip && g_cfg_ext.exp_viewport_120fps_pacer &&
