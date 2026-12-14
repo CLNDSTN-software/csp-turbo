@@ -26,7 +26,7 @@ enum IneligibleBit : uint32_t {
     kIneligCustomProp640   = 1u << 3,
     kIneligMeshKeyframe    = 1u << 4,
     kIneligUnmatSpecial    = 1u << 5, // unmaterialized 3D/Vector/Text/CustomCB
-    kIneligColorProof      = 1u << 6, // +0x132C / +0x138 / +0x1330
+    kIneligColorProof      = 1u << 6, // PWRender proof predicate (+0x138/+0x68/+0x132C&1/+0x38), +0x1338 subset, +0x1330
     kIneligNonRgb8         = 1u << 7,
     kIneligDeepNesting     = 1u << 8, // tree depth > 64 or isolated/clip stack depth >= 32
     kIneligTooLarge        = 1u << 9, // > 8192x8192
@@ -413,6 +413,18 @@ enum class AdjustVerdict : uint8_t {
     AlphaCoupled  = 4u, // RGB depends on source alpha: not an RGB LUT
     ProbeFailed   = 5u, // probe refused / faulted / kernel wrote nothing
     SlotExhausted = 6u, // every LutBank slot referenced within kRetireFrames
+    Uncertified3D = 7u, // PR 2B: 3D LUT (18^3 / 52^3) exceeded the 2 LSB certification bound
+};
+
+// PR 2B: Color Profile Proofing LUT state of the current view (UI-thread ProofBaker, Gate G5 §1).
+enum class ProofVerdict : uint8_t {
+    Off         = 0u, // proof predicate false: nothing to apply
+    Ready       = 1u, // certified 52^3 LUT resident for the live PWRender proof key
+    Baking      = 2u, // chunked bake in progress (Stock until certified)
+    Uncertified = 3u, // tetrahedral model > 2 LSB (stepped CMYK ink curves) -> Stock for this key
+    ProbeFailed = 4u, // IsReady / Convert refused or faulted
+    NotSettled  = 5u, // [r+0x78] / [r+0x7C] dirty: CSP has not pushed the new settings yet
+    Unsupported = 6u, // restricted layer subset (+0x1338), display-only re-composite, blank-white + proof
 };
 
 enum class PlanAction : uint8_t {
@@ -442,6 +454,8 @@ struct FeaturePolicy {
     // I-SEH-LATCH: once CspSandbox faulted inside a CSP callee, every Rung::Lazy feature is Stock for
     // the rest of the process (no further EnsureRendered / EnsureMask calls).
     bool     lazy_disabled = false;
+    // PR 2B: color-coupled tonal corrections may bake tetrahedral 3D LUTs (TonalCorrection, kill bit 14).
+    bool     lut3d = false;
 
     // Today's capability: the four native features run natively, everything else is Stock.
     static constexpr FeaturePolicy pr1a_default(uint32_t mask = 0xFFFFFFFFu) noexcept {
@@ -498,10 +512,24 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 2B capability: 3D-coupled tonal corrections (Hue/Saturation/Luminosity, Color Balance, Channel Mixer,
+    // ...) lower as OpCode::Adjust over a certified tetrahedral Lut3DBank table (still TonalCorrection, kill
+    // bit 14), and Color Profile Proofing runs in vp_ps_ over a certified 52^3 proof LUT (ColorProofView, kill
+    // bit 15, Rung::Lut). Spatial cb20 fills and layer effects stay Stock (PR 3A / 3B).
+    static constexpr FeaturePolicy pr2b_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        FeaturePolicy p = pr2a_default(mask, sandbox_tripped);
+        p.cap[static_cast<uint32_t>(FeatureId::ColorProofView)] = Rung::Lut;
+        p.lut3d = true;
+        return p;
+    }
+
     // The policy the shipping renderer uses.
     static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
-        return pr2a_default(mask, sandbox_tripped);
+        return pr2b_default(mask, sandbox_tripped);
     }
+
+    // PR 2B: may a color-coupled correction bake a 3D LUT under this policy?
+    constexpr bool lut3d_enabled() const noexcept { return lut3d && effective(FeatureId::TonalCorrection) != Rung::Stock; }
 
     constexpr bool enabled(FeatureId f) const noexcept {
         return f != FeatureId::None && static_cast<uint32_t>(f) < kFeatureCount &&
@@ -515,8 +543,8 @@ struct FeaturePolicy {
         const Rung c = cap[static_cast<uint32_t>(f)];
         const Rung r = (static_cast<uint8_t>(c) > static_cast<uint8_t>(d)) ? c : d;
         if (lazy_disabled && r == Rung::Lazy) return Rung::Stock; // I-SEH-LATCH
-        // I-SEH-LATCH: LUT bakes probe CSP's correction kernel through the same CspSandbox.
-        if (lazy_disabled && f == FeatureId::TonalCorrection) return Rung::Stock;
+        // I-SEH-LATCH: LUT bakes probe CSP's correction kernel / color converter through the same CspSandbox.
+        if (lazy_disabled && (f == FeatureId::TonalCorrection || f == FeatureId::ColorProofView)) return Rung::Stock;
         return r;
     }
 
@@ -529,6 +557,8 @@ struct FeaturePolicy {
             h *= 0x100000001B3ULL;
         }
         h ^= kFeatureCount;
+        h *= 0x100000001B3ULL;
+        h ^= lut3d_enabled() ? 0x3DULL : 0ULL; // PR 2B: 3D LUT capability changes what a correction lowers to
         h *= 0x100000001B3ULL;
         return h;
     }
@@ -757,12 +787,18 @@ constexpr LayerPlan plan_canvas(int32_t canvas_w, int32_t canvas_h, const Featur
     return out;
 }
 
-// View-level gate (HiDpiView / BlankWhiteView / ColorProofView). `color_proof` = renderer +0x132C or
-// +0x138 set; `blank_white` = renderer +0x1330 set. Color proofing stays Stock until PR 2B.
+// View-level gate (HiDpiView / BlankWhiteView / ColorProofView). `color_proof` = the Gate G5 C1 PWRender
+// proof predicate ([r+0x138] && [r+0x68] && ([r+0x132C] & 1) && [r+0x38]); `blank_white` = renderer +0x1330.
+// PR 2B: an active proof lowers to ColorProofView (Rung::Lut, vp_ps_ proof LUT) unless killed (bit 15);
+// the LUT itself is resolved on the UI thread (plan_proof). Blank-white + proof stays Stock (unverified).
 constexpr LayerPlan plan_view(double dpi_scale, bool blank_white, bool color_proof, const FeaturePolicy& pol) noexcept {
     LayerPlan out{};
-    if (color_proof && pol.effective(FeatureId::ColorProofView) == Rung::Stock) {
+    if (color_proof && (pol.effective(FeatureId::ColorProofView) == Rung::Stock || blank_white)) {
         return detail::plan_reject(FeatureId::ColorProofView, kIneligColorProof, pol);
+    }
+    if (color_proof) {
+        out.feature = FeatureId::ColorProofView;
+        out.rung    = pol.effective(FeatureId::ColorProofView);
     }
     if (blank_white) {
         if (pol.effective(FeatureId::BlankWhiteView) == Rung::Stock) {
@@ -783,6 +819,23 @@ constexpr LayerPlan plan_view(double dpi_scale, bool blank_white, bool color_pro
         }
     }
     return out;
+}
+
+// PR 2B: UI-thread proof LUT verdict (sole decision point): only a certified, resident LUT renders.
+constexpr LayerPlan plan_proof(ProofVerdict v, const FeaturePolicy& pol) noexcept {
+    if (v == ProofVerdict::Off) return LayerPlan{};
+    if (pol.effective(FeatureId::ColorProofView) == Rung::Stock || v != ProofVerdict::Ready) {
+        return detail::plan_reject(FeatureId::ColorProofView, kIneligColorProof, pol);
+    }
+    LayerPlan out{};
+    out.feature = FeatureId::ColorProofView;
+    out.rung    = pol.effective(FeatureId::ColorProofView);
+    return out;
+}
+
+// Gate G5 C1: the effective "proof is on screen" predicate over raw PWRender fields.
+constexpr bool proof_predicate(int32_t f138, uintptr_t conv68, uint32_t mask132c, uintptr_t chain38) noexcept {
+    return f138 != 0 && conv68 != 0u && (mask132c & 1u) != 0u && chain38 != 0u;
 }
 
 // [layer+0xC8] canvas origin as EnsureMask (0x1425B2DB0) places it (verified disassembly):

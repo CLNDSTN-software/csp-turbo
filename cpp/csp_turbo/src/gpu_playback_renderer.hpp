@@ -555,6 +555,19 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint32_t> gp_lut_slots_live{0};
     std::atomic<uint32_t> gp_lut_last_reject{0};       // gp::AdjustVerdict of the last rejected layer
     std::atomic<uint64_t> gp_lut_uploads{0};           // LutBank rows uploaded to the GPU atlas
+    // Engine 82 PR 2B: tetrahedral 3D LUTs + Color Profile Proofing (vp_ps_).
+    std::atomic<uint64_t> gp_lut3d_bakes_total{0};     // 3D correction bakes (18^3, then 52^3 when > 1 LSB)
+    std::atomic<uint64_t> gp_lut3d_uncert_total{0};    // 3D corrections left on Stock (> 2 LSB)
+    std::atomic<uint32_t> gp_lut3d_layers_last{0};     // layers lowered through a 3D LUT (last resolve)
+    std::atomic<uint32_t> gp_lut3d_slots_live{0};
+    std::atomic<uint32_t> gp_proof_active{0};          // 1 = Gate G5 C1 proof predicate true on the main view
+    std::atomic<uint32_t> gp_proof_state{0};           // gp::ProofVerdict of the last paint
+    std::atomic<uint64_t> gp_proof_bakes_total{0};     // 52^3 proof LUT bakes started
+    std::atomic<uint64_t> gp_proof_uncert_total{0};    // proof LUTs that failed certification (CMYK -> Stock)
+    std::atomic<uint64_t> gp_proof_frames{0};          // E82 frames presented with the proof LUT
+    std::atomic<uint64_t> gp_proof_rebakes_total{0};   // sentinel recheck / key change -> re-bake
+    std::atomic<uint32_t> gp_proof_max_err{0};         // certification max error (LSB) of the last bake
+    std::atomic<uint64_t> gp_proof_probe_us_last{0};   // last UI-thread proof step (bake chunk / recheck)
     // Separate Play-start rejection latch so subsequent pan/zoom frames never overwrite why Play fell back.
     std::atomic<uint32_t> last_play_reject_mask{0};
     std::atomic<uint32_t> last_play_reject_branch{0};
@@ -1630,6 +1643,7 @@ public:
     using Int1Fn         = int32_t(__fastcall*)(void*);
     using Int2Fn         = int32_t(__fastcall*)(void*, int32_t);
     using GetPropIntFn   = int32_t(__fastcall*)(void*, int32_t, int32_t*);
+    using PwStrDataFn    = const wchar_t*(__fastcall*)(const void*); // PR 2B: PWString::GetData
     using GetPropPtrFn   = int32_t(__fastcall*)(void*, int32_t, void**);
     using GetPropSpFn    = int32_t(__fastcall*)(void*, int32_t, BoostSharedPtr*);
     using HasPropFn      = int32_t(__fastcall*)(void*, int32_t);
@@ -1656,8 +1670,13 @@ public:
         layer_fx_cb50_     = g_sym_table.helper_fn<const void*>("LayerEffect::Cb50");
         correction_cb20_   = g_sym_table.helper_fn<const void*>("Correction::Cb20");
         fn_get_layer_prop_int_ = g_sym_table.helper_fn<GetPropIntFn>("PWLayer::GetPropInt");
+        fn_pwstr_data_     = g_sym_table.helper_fn<PwStrDataFn>("PWString::GetData");
         exe_base_          = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     }
+
+    // PR 2B: set per paint (UI thread) before build_scene(): reject display-only layers (PropBag 0x2E 2 / 3)
+    // that CSP re-composites on its secondary (proof) pass when [PWRender+0x132C] & 0xE (Gate G5 C2).
+    void set_proof_disp_check(bool on) noexcept { proof_disp_check_ = on; }
 
     // Engine 82 lowering policy (gp_lower.hpp). Set from the UI thread via GpuPlaybackRenderer::configure()
     // while no pre-plan is in flight; build_scene() reads it on the same thread.
@@ -1692,6 +1711,17 @@ public:
         int32_t  hide_draft   = 0;
         bool     is_main_view = false;
         bool     blank_white  = false;   // +0x1330 blank-white view (BlankWhiteView)
+        // PR 2B (Gate G5 C1 / C2): PWRender Color Profile Proofing facts.
+        struct ProofFacts {
+            bool      requested = false; // [r+0x138] != 0
+            bool      active    = false; // [r+0x138] && [r+0x68] && ([r+0x132C] & 1) && [r+0x38]
+            bool      settled   = false; // [r+0x78] == 0 && [r+0x7C] == 0 (settings pushed into the converter)
+            bool      subset    = false; // [r+0x1338] != 0 (restricted layer subset view)
+            uint32_t  mask132c  = 0u;
+            uintptr_t conv      = 0u;    // PWColorTranslation* [r+0x68]
+            uintptr_t conv_ctrl = 0u;    // its control block [r+0x70]
+            uint64_t  key       = 0ULL;  // content hash of every proof field (0 = unavailable)
+        } proof{};
         double   dpi_scale    = 1.0;     // dst_dc GetDpiScale() (HiDpiView)
         uint32_t view_inelig  = 0u;      // IneligibleBit when the view itself forces Stock
         int32_t  eff_cli_rc[4]{ 0, 0, 0, 0 }; // Issue #111: effective painted client rect = intersect(wrc, dirty, dc_clip) + dc_org
@@ -1705,6 +1735,44 @@ public:
         }
         snap.canvas_model = nullptr;
         snap.model_ctrl   = nullptr;
+    }
+
+    // PR 2B (Gate G5 §0 C1 / §3): PWRender proof predicate + content key. Plain reads plus PWString::GetData
+    // (0x1421823D0) for the three profile strings; runs inside the caller's SEH frame (UI thread).
+    // Key = H(conv, +0x130, +0x134, str +0x140 / +0x170 / +0x13F8, +0x1A0, bytes +0x1A4..+0x1324, +0x138,
+    //         +0x132C & 1, [conv+0xB0]). 0 when the string accessor is unavailable (proof -> Stock).
+    void read_proof_facts(const uint8_t* r, CspSceneReader::ViewSnapshot::ProofFacts& pf) const {
+        pf = {};
+        const int32_t f138 = *reinterpret_cast<const int32_t*>(r + 0x138);
+        pf.requested = (f138 != 0);
+        pf.mask132c  = *reinterpret_cast<const uint32_t*>(r + 0x132C);
+        pf.subset    = (*reinterpret_cast<const void* const*>(r + 0x1338) != nullptr);
+        pf.conv      = *reinterpret_cast<const uintptr_t*>(r + 0x68);
+        pf.conv_ctrl = *reinterpret_cast<const uintptr_t*>(r + 0x70);
+        pf.active    = gp::proof_predicate(f138, pf.conv, pf.mask132c, *reinterpret_cast<const uintptr_t*>(r + 0x38));
+        pf.settled   = (*reinterpret_cast<const uint8_t*>(r + 0x78) == 0u) && (*reinterpret_cast<const uint8_t*>(r + 0x7C) == 0u);
+        if (!pf.active || !fn_pwstr_data_) return;
+        uint64_t h = 0xCBF29CE484222325ULL;
+        auto mix_b = [&](uint8_t b) noexcept { h ^= b; h *= 0x100000001B3ULL; };
+        auto mix_u64 = [&](uint64_t v) noexcept { for (int i = 0; i < 8; ++i) mix_b(static_cast<uint8_t>(v >> (8 * i))); };
+        auto mix_str = [&](uint32_t off) {
+            const wchar_t* d = fn_pwstr_data_(r + off);
+            uint32_t len = 0u;
+            if (d) { for (; len < 1024u && d[len] != 0; ++len) { mix_b(static_cast<uint8_t>(d[len])); mix_b(static_cast<uint8_t>(d[len] >> 8)); } }
+            mix_u64(0x5354520000000000ULL | len); // "STR" + length terminator
+        };
+        mix_u64(pf.conv);
+        mix_u64(*reinterpret_cast<const uint32_t*>(r + 0x130));
+        mix_u64(*reinterpret_cast<const uint32_t*>(r + 0x134));
+        mix_str(0x140);
+        mix_str(0x170);
+        mix_str(0x13F8);
+        mix_u64(*reinterpret_cast<const uint32_t*>(r + 0x1A0));
+        for (uint32_t o = 0x1A4u; o < 0x1324u; ++o) mix_b(r[o]);
+        mix_u64(static_cast<uint64_t>(static_cast<uint32_t>(f138)));
+        mix_u64(pf.mask132c & 1u);
+        mix_u64(*reinterpret_cast<const uintptr_t*>(pf.conv + 0xB0));
+        pf.key = h | 1ULL;
     }
 
     bool capture_view_snapshot_seh(
@@ -1759,11 +1827,15 @@ public:
             out.is_main_view = is_e82_main_view(widget_w, widget_h, dc_tgt_off, win_off);
             if (!out.is_main_view) return true;
 
-            // Blank-white view (+0x1330) is lifted by BlankWhiteView unless color proofing (+0x132C) is on.
+            // PR 2B (Gate G5 C1): the effective proof predicate on PWRender (not +0x132C alone).
+            read_proof_facts(r, out.proof);
+            // Gate G5 C2: a restricted layer-subset view renders through 0x1425B2A30, not the document composite.
+            if (out.proof.subset) { out.view_inelig = gp::kIneligColorProof; out_fail_step = 120u; return false; }
+            // Blank-white view (+0x1330) is lifted by BlankWhiteView; an active proof lowers to ColorProofView
+            // (vp_ps_ proof LUT) unless killed; blank-white + proof stays Stock.
             const bool blank_white = (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0);
-            const bool proof_on    = (*reinterpret_cast<const int32_t*>(r + 0x132C) != 0);
-            if (blank_white) {
-                const gp::LayerPlan vb = gp::plan_view(1.0, true, proof_on, policy_);
+            if (blank_white || out.proof.active) {
+                const gp::LayerPlan vb = gp::plan_view(1.0, blank_white, out.proof.active, policy_);
                 if (vb.rejected()) { out.view_inelig = vb.inelig; out_fail_step = 105u; return false; }
             }
             out.blank_white = blank_white;
@@ -1916,8 +1988,13 @@ public:
         if (!ready() || !renderer) return false;
         __try {
             const auto* r = reinterpret_cast<const uint8_t*>(renderer);
-            if (*reinterpret_cast<const int32_t*>(r + 0x1330) != 0 &&
-                gp::plan_view(1.0, true, *reinterpret_cast<const int32_t*>(r + 0x132C) != 0, policy_).rejected()) {
+            const bool proof_on = gp::proof_predicate(*reinterpret_cast<const int32_t*>(r + 0x138),
+                                                      *reinterpret_cast<const uintptr_t*>(r + 0x68),
+                                                      *reinterpret_cast<const uint32_t*>(r + 0x132C),
+                                                      *reinterpret_cast<const uintptr_t*>(r + 0x38));
+            if (*reinterpret_cast<const void* const*>(r + 0x1338) != nullptr) return false; // Gate G5 C2
+            if ((*reinterpret_cast<const int32_t*>(r + 0x1330) != 0 || proof_on) &&
+                gp::plan_view(1.0, *reinterpret_cast<const int32_t*>(r + 0x1330) != 0, proof_on, policy_).rejected()) {
                 return false;
             }
             void* m_ptr  = nullptr;
@@ -2019,6 +2096,7 @@ public:
             census_all_cels, &node_budget, &out_layers_total, &out_layers_visible,
             tile_write_seq != 0ULL, out_surf_cache_hits
         };
+        ws.proof_disp_check = proof_disp_check_;
         const bool ok = walk_root(root_layer, ws);
         if (!ok && !out_scene.ineligible.any()) {
             out_scene.ineligible.feature_mask |= gp::kIneligSehFault;
@@ -2071,6 +2149,7 @@ private:
         uint32_t*         layers_visible;
         bool              allow_surf_cache;
         uint64_t*         surf_cache_hits;
+        bool              proof_disp_check = false; // PR 2B (Gate G5 C2)
     };
 
     struct LayerPod {
@@ -2897,6 +2976,14 @@ private:
             for (int k = 0; k < ws.excl_count; ++k) {
                 if (lp.prop_2e == ws.excl_keys[k]) { excluded = true; break; }
             }
+            if (excluded && ws.proof_disp_check && (lp.prop_2e == 2 || lp.prop_2e == 3)) {
+                // PR 2B (Gate G5 C2): CSP re-composites this display-only layer on its proof pass.
+                ws.scene->ineligible.feature_mask  |= gp::kIneligColorProof;
+                ws.scene->ineligible.first_layer    = reinterpret_cast<uint64_t>(layer);
+                ws.scene->ineligible.reject_branch  = 11u;
+                ws.scene->ineligible.reject_feature = static_cast<uint8_t>(gp::FeatureId::ColorProofView);
+                return false;
+            }
             if (excluded) continue;
             if (lp.prop_7da != 0 && ws.hide_draft != 0) continue;
 
@@ -3395,6 +3482,8 @@ private:
     const void*    layer_fx_cb50_     = nullptr;
     const void*    correction_cb20_   = nullptr; // PR 2A: Correction::Cb20 (0x1424B6580, PropID 0x21 kind 0x0D)
     GetPropIntFn   fn_get_layer_prop_int_ = nullptr; // PR 2A: PWLayer::GetPropInt (0x1423BF300)
+    PwStrDataFn    fn_pwstr_data_     = nullptr; // PR 2B: PWString::GetData (0x1421823D0)
+    bool           proof_disp_check_  = false;   // PR 2B (Gate G5 C2)
     uintptr_t      exe_base_          = 0u;
     mutable std::unordered_map<SurfaceCacheKey, gp::SurfaceDesc, SurfaceCacheKeyHash> surface_cache_;
     mutable uint64_t surface_cache_seq_         = 0ULL;
@@ -3475,6 +3564,12 @@ public:
         pf.acc_dtor      = g_sym_table.helper_fn<gp::CorrectionProbeFns::Void1Fn>("TileAcc::Dtor");
         pf.sp_dtor       = g_sym_table.helper_fn<gp::CorrectionProbeFns::Void1Fn>("SharedPtr::Dtor");
         sandbox_.bind_probe(pf);
+        // PR 2B (Gate G5 §1): CSP's own color-proof converter (missing symbol -> can_proof() false -> Stock).
+        gp::ProofProbeFns qf{};
+        qf.is_ready = g_sym_table.helper_fn<gp::ProofProbeFns::IsReadyFn>("PWColorTranslation::IsReady");
+        qf.convert  = g_sym_table.helper_fn<gp::ProofProbeFns::ConvertFn>("PWColorTranslation::Convert");
+        qf.sp_dtor  = g_sym_table.helper_fn<gp::ProofProbeFns::Void1Fn>("SharedPtr::Dtor");
+        sandbox_.bind_proof(qf);
     }
 
     // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)
@@ -4005,6 +4100,17 @@ public:
             return sc;
         };
 
+        // PR 2B: Color Profile Proofing. The 52^3 LUT bakes in budgeted chunks on EVERY main-view paint
+        // (stock paints included), so a proofed view is ready by the next GPU session; display-only layers
+        // re-composited by CSP's proof pass force Stock during the walk (Gate G5 C2).
+        scene_reader_.set_proof_disp_check(snap.is_main_view && snap.proof.active && (snap.proof.mask132c & 0xEu) != 0u);
+        const gp::ProofVerdict proof_v = (snap.is_main_view && snap.proof.active) ? step_proof_bake(snap.proof)
+                                                                                    : gp::ProofVerdict::Off;
+        if (snap.is_main_view) {
+            stats.gp_proof_active.store(snap.proof.active ? 1u : 0u, std::memory_order_relaxed);
+            stats.gp_proof_state.store(static_cast<uint32_t>(proof_v), std::memory_order_relaxed);
+        }
+
         // If a new GPU gesture (Playback/Scrub/PanZoom/LiveBrush) starts during SettlePaint/SettleBlit,
         // immediately re-engage GPU instead of stalling on a multi-second CPU settle!
         if (!want_gpu && (session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit)) {
@@ -4153,6 +4259,22 @@ public:
         if (!ensure_engine_ready(presenter) || (just_armed && !rearm_vram_budget(presenter))) {
             fallback_to_stock(doc_id, presenter);
             return PaintVerdict::FallbackStock;
+        }
+
+        // PR 2B: an active proof renders only through a certified, resident proof LUT (plan_proof is the sole
+        // decision point); every out_vp_params copy of snap.vp below carries it into vp_ps_.
+        if (snap.proof.active) {
+            const gp::ProofVerdict pv = use_proof_lut(snap.proof, proof_v, presenter);
+            const gp::LayerPlan pp = gp::plan_proof(pv, policy_for_proof());
+            if (pp.rejected()) {
+                stats.gp_proof_state.store(static_cast<uint32_t>(pv), std::memory_order_relaxed);
+                stats.last_reject_mask.store(pp.inelig, std::memory_order_relaxed);
+                fallback_to_stock(doc_id, presenter);
+                return PaintVerdict::FallbackStock;
+            }
+            snap.vp.proof_lut_srv = engine_.proof_srv();
+            snap.vp.proof_lut_n   = engine_.proof_n();
+            snap.vp.proof_key     = engine_.proof_key();
         }
 
         // Blank-white view (+0x1330, BlankWhiteView): CSP shows a plain white canvas, so the presenter
@@ -4488,6 +4610,7 @@ public:
         last_rendered_content_gen_ = content_gen;
         last_rendered_colorize_h_  = active_scene->colorize_hash;
         last_rendered_adjust_h_    = active_scene->adjust_hash;
+        if (snap.vp.proof_lut_srv) stats.gp_proof_frames.fetch_add(1, std::memory_order_relaxed);
         snapshot_adjust_layers(*active_scene);
         if (active_scene->adjust_count > 0u) stats.gp_lut_frames.fetch_add(1, std::memory_order_relaxed);
         stats.gp_lut_uploads.store(engine_.lut_uploads(), std::memory_order_relaxed);
@@ -4983,13 +5106,14 @@ private:
         LARGE_INTEGER q0{}, q1{}, qf{};
         QueryPerformanceCounter(&q0);
         engine_.lut_bank().begin_frame(++lut_frame_no_);
+        engine_.lut3d_bank().begin_frame(lut_frame_no_); // PR 2B
         auto probe = [&](uintptr_t layer, uintptr_t ctrl, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t fill) noexcept -> bool {
             return sandbox_.probe_cb20(*tok, layer, ctrl, in, out, n, fill) == gp::CspSandbox::Status::Ok;
         };
         gp::AdjustResolveStats rs{};
         bool ok = false;
         try {
-            ok = gp::resolve_adjust_luts(sc, engine_.lut_bank(), scene_reader_.policy(), adjust_cache_, probe, rs);
+            ok = gp::resolve_adjust_luts(sc, engine_.lut_bank(), &engine_.lut3d_bank(), scene_reader_.policy(), adjust_cache_, probe, rs);
         } catch (...) {
             ok = false;
             sc.ineligible.feature_mask |= gp::kIneligCorrectionLayer;
@@ -5005,6 +5129,10 @@ private:
         stats.gp_lut_rechecks_total.fetch_add(rs.rechecks, std::memory_order_relaxed);
         stats.gp_lut_uncertified_total.fetch_add(rs.uncertified, std::memory_order_relaxed);
         stats.gp_lut_slots_live.store(engine_.lut_bank().live_slots(), std::memory_order_relaxed);
+        stats.gp_lut3d_bakes_total.fetch_add(rs.lut3d_bakes, std::memory_order_relaxed);
+        stats.gp_lut3d_uncert_total.fetch_add(rs.lut3d_uncertified, std::memory_order_relaxed);
+        stats.gp_lut3d_layers_last.store(rs.lut3d_lowered, std::memory_order_relaxed);
+        stats.gp_lut3d_slots_live.store(engine_.lut3d_bank().live_slots(), std::memory_order_relaxed);
         if (rs.uncertified > 0u) stats.gp_lut_last_reject.store(static_cast<uint32_t>(rs.first_reject), std::memory_order_relaxed);
         if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; } // I-SEH-LATCH
         return ok;
@@ -5025,7 +5153,10 @@ private:
         if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
         if (ok) {
             for (const gp::LayerState& l : sc.layers) {
-                if (l.kind == gp::NodeKind::AdjustLut && engine_.lut_bank().touch(l.adjust.content_hash) != l.adjust.slot) return false;
+                if (l.kind != gp::NodeKind::AdjustLut) continue;
+                const uint32_t s = l.adjust.is_3d() ? engine_.lut3d_bank().touch(l.adjust.content_hash)
+                                                    : engine_.lut_bank().touch(l.adjust.content_hash);
+                if (s != l.adjust.slot) return false;
             }
         }
         return ok;
@@ -5039,6 +5170,88 @@ private:
             if (l.kind == gp::NodeKind::AdjustLut) last_adjust_scene_.layers.push_back(l);
         }
         last_adjust_scene_.adjust_count = static_cast<uint32_t>(last_adjust_scene_.layers.size());
+    }
+
+    // PR 2B: policy used for proof decisions (scene reader holds the live, kill-mask aware policy).
+    const gp::FeaturePolicy& policy_for_proof() const noexcept { return scene_reader_.policy(); }
+
+    // PR 2B: one budgeted UI-thread step of the proof LUT bake for the live PWRender proof key (Gate G5 §1/§5).
+    // Never calls CSP when the feature is killed, the sandbox tripped, the converter has unsettled dirty flags,
+    // or the key is unavailable. A certified / uncertified result is cached per key (no re-bake every paint).
+    gp::ProofVerdict step_proof_bake(const CspSceneReader::ViewSnapshot::ProofFacts& pf) noexcept {
+        if (policy_for_proof().effective(gp::FeatureId::ColorProofView) == gp::Rung::Stock) return gp::ProofVerdict::Unsupported;
+        if (pf.key == 0ULL || !sandbox_.can_proof()) return gp::ProofVerdict::ProbeFailed;
+        if (!pf.settled) return gp::ProofVerdict::NotSettled;
+        const auto tok = gp::try_ui_token(ui_tid_);
+        if (!tok) return gp::ProofVerdict::ProbeFailed;
+        if (proof_baker_.key() != pf.key || proof_baker_.state() == gp::ProofBaker::State::Idle) {
+            if (proof_baker_.key() != 0ULL) stats.gp_proof_rebakes_total.fetch_add(1, std::memory_order_relaxed);
+            try { proof_baker_.begin(pf.key); } catch (...) { proof_baker_.reset(); return gp::ProofVerdict::ProbeFailed; }
+            stats.gp_proof_bakes_total.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (proof_baker_.busy()) {
+            struct Ctx { gp::CspSandbox* sb; const gp::UiThreadToken* ui; uintptr_t conv; uintptr_t ctrl; } ctx{ &sandbox_, &*tok, pf.conv, pf.conv_ctrl };
+            const gp::ProofConvertFn fn = [](void* c, const uint32_t* in, uint32_t* out, uint32_t n) noexcept -> bool {
+                auto* x = static_cast<Ctx*>(c);
+                return x->sb->proof_convert(*x->ui, x->conv, x->ctrl, in, out, n) == gp::CspSandbox::Status::Ok;
+            };
+            LARGE_INTEGER f{}, q0{}, q1{};
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&q0);
+            const int64_t fq = (f.QuadPart > 0) ? f.QuadPart : 10000000LL;
+            auto now_us = [&]() noexcept -> uint64_t {
+                LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+                return static_cast<uint64_t>(((q.QuadPart - q0.QuadPart) * 1000000LL) / fq);
+            };
+            const uint32_t budget_us = std::max<uint32_t>(1u, mat_budget_ms_cfg_) * 1000u;
+            gp::ProofBaker::State st = gp::ProofBaker::State::Failed;
+            try { st = proof_baker_.step(fn, &ctx, budget_us, now_us); } catch (...) { st = gp::ProofBaker::State::Failed; }
+            QueryPerformanceCounter(&q1);
+            stats.gp_proof_probe_us_last.store(static_cast<uint64_t>(((q1.QuadPart - q0.QuadPart) * 1000000LL) / fq), std::memory_order_relaxed);
+            if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return gp::ProofVerdict::ProbeFailed; }
+            if (st == gp::ProofBaker::State::Uncertified) {
+                stats.gp_proof_uncert_total.fetch_add(1, std::memory_order_relaxed);
+                stats.gp_proof_max_err.store(proof_baker_.cert().max_err_lsb, std::memory_order_relaxed);
+            } else if (st == gp::ProofBaker::State::Ready) {
+                stats.gp_proof_max_err.store(proof_baker_.cert().max_err_lsb, std::memory_order_relaxed);
+            }
+        }
+        switch (proof_baker_.state()) {
+            case gp::ProofBaker::State::Ready:       return gp::ProofVerdict::Ready;
+            case gp::ProofBaker::State::Uncertified: return gp::ProofVerdict::Uncertified;
+            case gp::ProofBaker::State::Failed:      return gp::ProofVerdict::ProbeFailed;
+            default:                                 return gp::ProofVerdict::Baking;
+        }
+    }
+
+    // PR 2B: make the certified proof LUT resident for this GPU frame: exact 125-node sentinel recheck against
+    // the live converter (I-LUT-EXACT-INVAL; a mismatch restarts the bake), then upload into the engine's
+    // VramCat::Lut proof slot (only when the content hash changed). Ready only if vp_ps_'s proof variant exists.
+    gp::ProofVerdict use_proof_lut(const CspSceneReader::ViewSnapshot::ProofFacts& pf, gp::ProofVerdict v,
+                                   D3D11FlipPresenter& presenter) noexcept {
+        if (v != gp::ProofVerdict::Ready) return v;
+        if (!presenter.proof_ps_ready() || !engine_.proof_available()) return gp::ProofVerdict::Unsupported;
+        const auto tok = gp::try_ui_token(ui_tid_);
+        if (!tok || proof_baker_.key() != pf.key) return gp::ProofVerdict::ProbeFailed;
+        struct Ctx { gp::CspSandbox* sb; const gp::UiThreadToken* ui; uintptr_t conv; uintptr_t ctrl; } ctx{ &sandbox_, &*tok, pf.conv, pf.conv_ctrl };
+        const gp::ProofConvertFn fn = [](void* c, const uint32_t* in, uint32_t* out, uint32_t n) noexcept -> bool {
+            auto* x = static_cast<Ctx*>(c);
+            return x->sb->proof_convert(*x->ui, x->conv, x->ctrl, in, out, n) == gp::CspSandbox::Status::Ok;
+        };
+        bool same = false;
+        try { same = proof_baker_.recheck(fn, &ctx); } catch (...) { same = false; }
+        if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return gp::ProofVerdict::ProbeFailed; }
+        if (!same) {
+            proof_baker_.reset(); // converter changed under the same key: re-bake from scratch next paint
+            stats.gp_proof_rebakes_total.fetch_add(1, std::memory_order_relaxed);
+            return gp::ProofVerdict::Baking;
+        }
+        const std::vector<uint32_t>& nodes = proof_baker_.nodes();
+        if (nodes.size() != gp::ProofBaker::kNodes ||
+            !engine_.upload_proof_lut(nodes.data(), gp::ProofBaker::kN, proof_baker_.cert().content_hash)) {
+            return gp::ProofVerdict::ProbeFailed;
+        }
+        return gp::ProofVerdict::Ready;
     }
 
     void release_adjust_session_state() noexcept {
@@ -5409,6 +5622,8 @@ private:
     gp::FrameScene            last_adjust_scene_{};
     std::unordered_map<uint64_t, gp::AdjustCacheEntry> adjust_cache_;
     uint64_t                  lut_frame_no_              = 1ULL;
+    // PR 2B: chunked Color Profile Proofing LUT bake (UI thread; keyed by the PWRender proof content hash).
+    gp::ProofBaker            proof_baker_{};
     uint64_t                  last_rendered_tile_seq_    = 0ULL;
     uint64_t                  last_rendered_dev_gen_     = 0ULL;
     int32_t                   last_rendered_cw_          = 0;

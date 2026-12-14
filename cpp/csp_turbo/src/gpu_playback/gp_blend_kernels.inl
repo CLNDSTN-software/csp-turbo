@@ -75,7 +75,7 @@
 // X-macro VM opcode table: GP_OPCODES(X) -> X(CppName, HlslName, Id, ProducesSrc, Quad0IsPageRef)
 // Single source of truth for `gp::OpCode` (C++), the `GP_OP_*` HLSL constants used by `cs_tile_vm`,
 // `op_produces_src()` and `op_quad0_is_pageref()` (I-QUAD0: only Quad0IsPageRef ops may carry a
-// PendingMemo/PageRef in quad[0]). Colorize (PR 1D) and Adjust (PR 2A) keep quad[0] == 0.
+// PendingMemo/PageRef in quad[0]). Colorize (PR 1D) and Adjust (PR 2A 1D/Luma, PR 2B 3D) keep quad[0] == 0.
 #ifndef GP_OPCODES
 #define GP_OPCODES(X) \
     X(Src,      GP_OP_SRC,       0, 1, 1) \
@@ -794,6 +794,88 @@ GP_INLINE GP_U32 gp_adjust_apply(GP_U32 kind, GP_U32 ent_b, GP_U32 ent_g, GP_U32
         return (ent_l & 0x00FFFFFFu) | 0xFF000000u;
     }
     return gp_pack_bgra(ent_b & 0xFFu, (ent_g >> 8) & 0xFFu, (ent_r >> 16) & 0xFFu, 255u);
+}
+
+// ============================================================================
+// PR 2B: exact clamped tetrahedral 3D LUTs (3D-coupled tonal corrections + Color Profile Proofing).
+// ============================================================================
+//
+// Gate G5 C4: CSP's probes (correction kernel 0x1424B6370, PWColorTranslation::Convert 0x141BAEE30)
+// take 8-bit integer RGB, so every grid node must be an integer: (N - 1) | 255 -> N in {18, 52}
+// (step 15 / step 5). Nodes are packed B | G<<8 | R<<16 (CSP's own 8-bit outputs, no node quantization),
+// node (ir, ig, ib) at index (ir * N + ig) * N + ib.
+//
+// I-LUT-CLAMP (T-A7): per axis i = min((x * (N - 1)) / 255, N - 2), f = x * (N - 1) - i * 255 (0..255),
+// so the highest node read is i + 1 <= N - 1 for every x in 0..255 (x == 255 -> i = N - 2, f = 255).
+// Weights are integers summing to 255; each channel = (sum(w_k * node_k) + 127) / 255 (exact at nodes).
+
+#ifdef GP_HLSL
+static const uint GP_LUT_KIND_3D18 = 3u;
+static const uint GP_LUT_KIND_3D52 = 4u;
+static const uint GP_LUT3D_ATLAS_W = 4096u; // atlas texel (x, y) = (word & 4095, word >> 12)
+static const uint GP_LUT3D_SLOT_ROWS = 35u; // ceil(52^3 / 4096) rows per slot
+#else
+static constexpr GP_U32 GP_LUT_KIND_3D18 = 3u;
+static constexpr GP_U32 GP_LUT_KIND_3D52 = 4u;
+static constexpr GP_U32 GP_LUT3D_ATLAS_W = 4096u;
+static constexpr GP_U32 GP_LUT3D_SLOT_ROWS = 35u;
+#endif
+
+GP_INLINE GP_U32 gp_lut3d_n_of_kind(GP_U32 kind) {
+    return (kind == GP_LUT_KIND_3D52) ? 52u : 18u;
+}
+
+GP_INLINE void gp_lut3d_axis(GP_U32 x, GP_U32 n, GP_OUT(GP_U32) i, GP_OUT(GP_U32) f) {
+    GP_U32 s = (x & 0xFFu) * (n - 1u);
+    i = GP_MIN(s / 255u, n - 2u);
+    f = s - i * 255u;
+}
+
+// Tetrahedron holding straight BGRA pixel `px` (alpha ignored): base node index `i0` (relative to the LUT
+// base), node strides of the two leading axes `s1`, `s2` (descending fraction order; ties broken
+// identically on CPU and GPU) and the ordered fractions f1 >= f2 >= f3 (0..255).
+GP_INLINE void gp_lut3d_cell(GP_U32 px, GP_U32 n, GP_OUT(GP_U32) i0, GP_OUT(GP_U32) s1, GP_OUT(GP_U32) s2,
+                             GP_OUT(GP_U32) f1, GP_OUT(GP_U32) f2, GP_OUT(GP_U32) f3) {
+    GP_U32 ib = 0u, ig = 0u, ir = 0u, fb = 0u, fg = 0u, fr = 0u;
+    gp_lut3d_axis(px & 0xFFu, n, ib, fb);
+    gp_lut3d_axis((px >> 8) & 0xFFu, n, ig, fg);
+    gp_lut3d_axis((px >> 16) & 0xFFu, n, ir, fr);
+    GP_U32 sr = n * n;
+    i0 = (ir * n + ig) * n + ib;
+    if (fr >= fg) {
+        if (fg >= fb)      { s1 = sr; s2 = n;  f1 = fr; f2 = fg; f3 = fb; }
+        else if (fr >= fb) { s1 = sr; s2 = 1u; f1 = fr; f2 = fb; f3 = fg; }
+        else               { s1 = 1u; s2 = sr; f1 = fb; f2 = fr; f3 = fg; }
+    } else {
+        if (fr >= fb)      { s1 = n;  s2 = sr; f1 = fg; f2 = fr; f3 = fb; }
+        else if (fg >= fb) { s1 = n;  s2 = 1u; f1 = fg; f2 = fb; f3 = fr; }
+        else               { s1 = 1u; s2 = n;  f1 = fb; f2 = fg; f3 = fr; }
+    }
+}
+
+// Vertex k (0..3) of the tetrahedron: node index and integer weight (the four weights sum to 255).
+// Highest index i0 + n*n + n + 1 <= (n - 1) * (n*n + n + 1) = n^3 - 1 (I-LUT-CLAMP).
+GP_INLINE GP_U32 gp_lut3d_vidx(GP_U32 k, GP_U32 n, GP_U32 i0, GP_U32 s1, GP_U32 s2) {
+    if (k == 0u) return i0;
+    if (k == 1u) return i0 + s1;
+    if (k == 2u) return i0 + s1 + s2;
+    return i0 + n * n + n + 1u;
+}
+GP_INLINE GP_U32 gp_lut3d_vweight(GP_U32 k, GP_U32 f1, GP_U32 f2, GP_U32 f3) {
+    if (k == 0u) return 255u - f1;
+    if (k == 1u) return f1 - f2;
+    if (k == 2u) return f2 - f3;
+    return f3;
+}
+
+// Accumulate one weighted node (packed B | G<<8 | R<<16), then round: channel = (sum + 127) / 255.
+GP_INLINE void gp_lut3d_accum(GP_INOUT(GP_U32) sb, GP_INOUT(GP_U32) sg, GP_INOUT(GP_U32) sr, GP_U32 node, GP_U32 w) {
+    sb += w * (node & 0xFFu);
+    sg += w * ((node >> 8) & 0xFFu);
+    sr += w * ((node >> 16) & 0xFFu);
+}
+GP_INLINE GP_U32 gp_lut3d_finish(GP_U32 sb, GP_U32 sg, GP_U32 sr) {
+    return gp_pack_bgra((sb + 127u) / 255u, (sg + 127u) / 255u, (sr + 127u) / 255u, 255u);
 }
 
 // Composite one straight-alpha source pixel onto destination pixel `dst_px`
