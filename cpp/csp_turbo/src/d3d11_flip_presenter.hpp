@@ -283,6 +283,36 @@ inline GuideViewDirtyFixup compute_guide_view_dirty_fixup(
     return out;
 }
 
+// Full-bounds guide view fixup: during active GPU VP, force empty m_prev_drawn_bbox to full (so CSP
+// executes ClearRect and registers the overlay slot) AND expand partial m_dirty_rect to full offscreen
+// bounds (so perspective ruler lines outside a partial dirty rect are never culled!).
+inline GuideViewDirtyFixup compute_guide_view_dirty_fixup_full(
+    bool          gpu_vp_active,
+    const int32_t prev_rc[4],
+    const int32_t dirty_rc[4],
+    int32_t       ow,
+    int32_t       oh,
+    bool          matches_dirty_ov,
+    bool          matches_known_ov
+) noexcept {
+    GuideViewDirtyFixup out{};
+    if (!gpu_vp_active) {
+        if (matches_dirty_ov) {
+            out.set_prev_full  = true;
+            out.set_dirty_full = true;
+        }
+    } else if (matches_known_ov && ow > 0 && oh > 0) {
+        if (!prev_rc || prev_rc[0] >= prev_rc[2] || prev_rc[1] >= prev_rc[3]) {
+            out.set_prev_full = true;
+        }
+        if (!dirty_rc || dirty_rc[0] >= dirty_rc[2] || dirty_rc[1] >= dirty_rc[3] ||
+            dirty_rc[0] > 0 || dirty_rc[1] > 0 || dirty_rc[2] < ow || dirty_rc[3] < oh) {
+            out.set_dirty_full = true;
+        }
+    }
+    return out;
+}
+
 // Pure testable 4-strip perimeter splitter for `up \setminus inner`.
 // Returns count of non-empty strips in [0..4].
 inline int compute_d3d11_perimeter_strips(
@@ -1049,7 +1079,9 @@ public:
         };
 
         // 1. Deduplicate identical uncommitted lines on src_off (keep the LAST occurrence).
+        // Include RGBA color so contrasting outline + core segments at identical endpoints are preserved.
         auto same_seg = [](const GpuRecordedOverlayLine& a, const GpuRecordedOverlayLine& b) noexcept -> bool {
+            if (a.rgba != b.rgba) return false;
             if (std::fabs(a.half_w - b.half_w) > 0.05f) return false;
             if (a.cx0 != b.cx0 || a.cy0 != b.cy0 || a.cx1 != b.cx1 || a.cy1 != b.cy1) return false;
             const bool fwd = (std::fabs(a.x0 - b.x0) < 0.25f && std::fabs(a.y0 - b.y0) < 0.25f &&
@@ -1351,6 +1383,8 @@ public:
 
         const D3D11FlipRect inner{ scope_rc.x0, scope_rc.y0, scope_rc.x1, scope_rc.y1 };
         const uint32_t lines_drawn = render_gpu_viewport_to_mirror(p, p.external_canvas_srv, inner);
+        // Clear captured overlays immediately after rendering so lines/rects can never accumulate across frames.
+        begin_gpu_vp_overlay_capture();
 
         LARGE_INTEGER t_draw{};
         if (timings) QueryPerformanceCounter(&t_draw);
@@ -2475,7 +2509,7 @@ private:
         ID3DBlob** ppCode, ID3DBlob** ppErrorMsgs);
 
     static constexpr uint32_t kCanvasCacheSlots = 6u;
-    static constexpr uint32_t kMaxGpuLines      = 4096u;
+    static constexpr uint32_t kMaxGpuLines      = 16384u;
 
     struct GpuCanvasTexSlot {
         void*                     src_off     = nullptr;
