@@ -4961,6 +4961,7 @@ static bool e83_dep_temp_loop(void*, const RECT& ruler_dev, double fw, int32_t s
     return g_temp_loop.gpu_overlay_prims(ruler_dev, fw, sx, s, out, g_cfg, g_cfg_ext);
 }
 static DWORD e83_dep_ui_tid(void*) { return static_cast<DWORD>(g_canvas_blit_tid.load(std::memory_order_relaxed)); }
+static bool e83_dep_external_limiter(void*) { return detect_external_frame_limiter_module() != nullptr; }
 static void CALLBACK e83_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
     ScopedPureUiOverlayOp ui_op;
     g_timeline_gpu.tick(GetTickCount64());
@@ -5004,6 +5005,7 @@ static void init_timeline_gpu(uint8_t* base) {
     d.main_hwnd   = &e83_dep_main_hwnd;
     d.temp_loop   = &e83_dep_temp_loop;
     d.ui_tid      = &e83_dep_ui_tid;
+    d.external_limiter = &e83_dep_external_limiter;
     d.timer_proc  = &e83_timer_proc;
     g_timeline_gpu.init(d);
     e83_sync_settings();

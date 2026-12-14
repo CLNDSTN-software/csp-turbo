@@ -70,6 +70,7 @@ struct LeaseEvent {
     const OverscanRegion* region  = nullptr; // HarvestResult: window the harvest covers (nullptr = exact viewport)
     bool              cleared_slot = false;  // HarvestResult: Engine 83 emptied CSP's slot after an overscan harvest
     bool              covered     = false;   // BlitDone: the blits since handoff cover the former claims
+    bool              visual_mounted = true; // Draw: true once the DComp visual covers claims (safe to overscan-draw)
 };
 
 struct LeaseAction {
@@ -136,14 +137,18 @@ inline OverscanInput overscan_input(const LeaseState& st, const LeaseConfig& cfg
     const int32_t body_vp_h  = cache_extent(s.rects.clip.top,   s.rects.clip.bottom, s.dpi);
     const int32_t ruler_vp_w = cache_extent(s.rects.ruler.left, s.rects.ruler.right, s.dpi);
     const int32_t ruler_vp_h = cache_extent(s.rects.ruler.top,  s.rects.ruler.bottom, s.dpi);
+    const bool body_also_rebuilding =
+        !st.body_valid || (st.body_ov.ov_lw > 0 && !s.body.matches_harvested(st.body_key, st.body_ov));
+    const bool ruler_also_rebuilding =
+        !st.ruler_valid || (st.ruler_ov.ov_lw > 0 && !s.ruler_key.matches_harvested(st.ruler_key, st.ruler_ov));
     if (ruler) {
-        in.other_w = st.body_valid ? st.body_ov.src_cw : (std::max)(s.body.cw, body_vp_w);
-        in.other_h = st.body_valid ? st.body_ov.src_ch : (std::max)(s.body.ch, body_vp_h);
-        in.reserve_other_pad = !st.body_valid;
+        in.other_w = body_also_rebuilding ? (std::max)(s.body.cw, body_vp_w) : st.body_ov.src_cw;
+        in.other_h = body_also_rebuilding ? (std::max)(s.body.ch, body_vp_h) : st.body_ov.src_ch;
+        in.reserve_other_pad = body_also_rebuilding;
     } else {
-        in.other_w = st.ruler_valid ? st.ruler_ov.src_cw : (std::max)(s.ruler_cw, ruler_vp_w);
-        in.other_h = st.ruler_valid ? st.ruler_ov.src_ch : (std::max)(s.ruler_ch, ruler_vp_h);
-        in.reserve_other_pad = !st.ruler_valid;
+        in.other_w = ruler_also_rebuilding ? (std::max)(s.ruler_cw, ruler_vp_w) : st.ruler_ov.src_cw;
+        in.other_h = ruler_also_rebuilding ? (std::max)(s.ruler_ch, ruler_vp_h) : st.ruler_ov.src_ch;
+        in.reserve_other_pad = ruler_also_rebuilding;
     }
     in.vram_mb = cfg.vram_mb;
     return in;
@@ -152,7 +157,9 @@ inline OverscanInput overscan_input(const LeaseState& st, const LeaseConfig& cfg
 // Overscan only while panning; a zoom (frame width moved inside one settle window) renders the exact viewport so
 // the new zoom level is fast and sharp; a view whose overscan dims once mismatched stays viewport-only.
 inline OverscanPlan lease_plan(const LeaseState& st, const LeaseConfig& cfg, const LeaseEvent& ev, View v) noexcept {
-    if (!cfg.overscan || !ev.sample || !ev.sample->valid || (v != View::Ruler && v != View::Clip)) return OverscanPlan{};
+    if (!cfg.overscan || !ev.visual_mounted || !ev.sample || !ev.sample->valid || (v != View::Ruler && v != View::Clip)) {
+        return OverscanPlan{};
+    }
     if ((st.ov_disabled & view_bit(v)) != 0u || within(ev.now_ms, st.last_zoom_ms, cfg.settle_ms)) return OverscanPlan{};
     if (!pan_active(st, cfg, ev)) return OverscanPlan{};
     return plan_overscan(overscan_input(st, cfg, *ev.sample, v));
