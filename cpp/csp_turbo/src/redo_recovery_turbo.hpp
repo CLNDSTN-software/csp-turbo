@@ -173,6 +173,93 @@ public:
         std::wstring label;
     };
 
+    // Hover dwell for the live-preview branch picker: a row is live-previewed only after the pointer has
+    // rested on it for kDwellMs, so sweeping across rows (e.g. over "Current Canvas" while entering the
+    // popup) never swaps the canvas. Pure state machine; the Win32 one-shot timer lives in picker_wnd_proc.
+    enum class HoverAction : uint8_t { None = 0, Arm = 1, Cancel = 2 };
+
+    struct PickerHoverDwell {
+        static constexpr UINT_PTR kTimerId = 0x5202u;
+        static constexpr UINT     kDwellMs = 90u;
+
+        int pending_row = -1;
+
+        HoverAction on_hover(int row, int sel_row) noexcept {
+            if (row < 0 || row == sel_row) {
+                if (pending_row < 0) return HoverAction::None;
+                pending_row = -1;
+                return HoverAction::Cancel;
+            }
+            if (row == pending_row) return HoverAction::None; // keep the running dwell
+            pending_row = row;
+            return HoverAction::Arm;
+        }
+
+        // Dwell elapsed: returns the row to preview, or -1 when the pointer is no longer on the pending row.
+        int on_timer(int pointer_row) noexcept {
+            const int r = pending_row;
+            pending_row = -1;
+            return (r >= 0 && r == pointer_row) ? r : -1;
+        }
+
+        bool cancel() noexcept {
+            const bool had = (pending_row >= 0);
+            pending_row = -1;
+            return had;
+        }
+
+        bool armed() const noexcept { return pending_row >= 0; }
+    };
+
+    // Popup origin: Row 1 (the auto-previewed newest branch) opens vertically centred beside the cursor,
+    // so moving straight into the popup lands on it instead of sweeping across "0. Current Canvas".
+    static POINT compute_picker_popup_origin(
+        POINT       cursor,
+        int         win_w,
+        int         win_h,
+        int         row_count,
+        const RECT* work
+    ) noexcept {
+        const int anchor_row = (row_count > 1) ? 1 : 0;
+        int x = cursor.x + 12;
+        int y = cursor.y - (LivePickerContext::kHeaderH + anchor_row * LivePickerContext::kRowH +
+                            LivePickerContext::kRowH / 2);
+        if (work) {
+            if (x + win_w > work->right)  x = std::max<int>(work->left, cursor.x - win_w - 12);
+            if (y + win_h > work->bottom) y = std::max<int>(work->top,  work->bottom - win_h - 8);
+            if (x < work->left)           x = work->left + 8;
+            if (y < work->top)            y = work->top + 8;
+        }
+        return POINT{ x, y };
+    }
+
+    using DiagLogFn     = void (*)(const char*);
+    using RepaintHookFn = void (*)(void* user) noexcept;
+
+    void bind_diag_log(DiagLogFn fn) noexcept { diag_log_fn_ = fn; }
+
+    // Test seam (tests only): inject fake CSP undo-stack primitives and observe canvas repaints.
+    void test_bind_stack_ops(
+        UndoStepCountFn   undo,
+        UndoStepCountFn   redo,
+        StackListInsertFn insert,
+        StackEraseRangeFn erase
+    ) noexcept {
+        fn_undo_count_    = undo;
+        fn_redo_count_    = redo;
+        fn_list_insert_   = insert;
+        orig_erase_range_ = erase;
+    }
+
+    void test_set_repaint_hook(RepaintHookFn fn, void* user) noexcept {
+        repaint_hook_      = fn;
+        repaint_hook_user_ = user;
+    }
+
+    uint64_t test_hud_until_ms() const noexcept {
+        return hud_until_ms_.load(std::memory_order_acquire);
+    }
+
     void init(uint8_t* exe_base) noexcept {
         exe_base_           = exe_base;
         canvas_vtable_va_   = reinterpret_cast<uint64_t>(g_sym_table.vtable_ptr("PWCanvasModel"));
@@ -1819,12 +1906,24 @@ private:
     }
 
     void repaint_canvas_now() const noexcept {
+        if (repaint_hook_) {
+            repaint_hook_(repaint_hook_user_);
+            return;
+        }
         HWND ch = canvas_hwnd_.load(std::memory_order_acquire);
         if (ch && IsWindow(ch)) {
             InvalidateRect(ch, nullptr, FALSE);
             UpdateWindow(ch);
         }
     }
+
+    struct InternalSpliceScope {
+        bool prev;
+        InternalSpliceScope() noexcept : prev(tls_in_internal_splice()) { tls_in_internal_splice() = true; }
+        ~InternalSpliceScope() noexcept { tls_in_internal_splice() = prev; }
+        InternalSpliceScope(const InternalSpliceScope&) = delete;
+        InternalSpliceScope& operator=(const InternalSpliceScope&) = delete;
+    };
 
     struct LivePickerContext {
         RedoRecoveryEngine*               engine               = nullptr;
@@ -1854,6 +1953,7 @@ private:
         bool                              done                 = false;
         bool                              confirmed            = false;
         uint64_t                          chosen_id            = 0;
+        PickerHoverDwell                  hover{};
         CspThemePalette                   theme{};
 
         static constexpr int kHeaderH        = 30;
@@ -1871,71 +1971,217 @@ private:
         }
     };
 
-    bool picker_restore_baseline(LivePickerContext& ctx) noexcept {
-        if (ctx.previewed_id == 0) return true;
+    enum class PickerInitResult : uint8_t { Ok = 0, NoSnapshot = 1, BadBranchPoint = 2, CaptureFailed = 3 };
 
+public:
+    // Test seam: drives the real live-preview picker state machine (no popup window) against whatever
+    // undo-stack primitives are bound, so tests can run it on a fake in-memory PWDoCommandStack.
+    class PickerTestSession {
+    public:
+        explicit PickerTestSession(RedoRecoveryEngine& eng) noexcept : eng_(eng) {}
+        ~PickerTestSession() {
+            for (auto& sp : ctx_.baseline_cmds) release_sp_seh(sp);
+            ctx_.baseline_cmds.clear();
+        }
+        PickerTestSession(const PickerTestSession&) = delete;
+        PickerTestSession& operator=(const PickerTestSession&) = delete;
+
+        bool begin(void* model, void* stack, const std::vector<BranchPreview>& previews, const TurboConfigExt& ext) {
+            previews_ = previews;
+            return eng_.picker_init_ctx(ctx_, model, stack, previews_, ext) == PickerInitResult::Ok;
+        }
+        void        preview_row(int row) noexcept             { eng_.picker_preview_row(ctx_, row); }
+        HoverAction hover(int row) noexcept                   { return eng_.picker_on_hover_row(ctx_, row); }
+        bool        hover_timer(int pointer_row) noexcept     { return eng_.picker_on_hover_timer(ctx_, pointer_row); }
+        bool        nav_key(uint32_t vk) noexcept             { return eng_.picker_on_nav_key(ctx_, vk); }
+        void        click_row(int row) noexcept               { eng_.picker_on_click_row(ctx_, row); }
+        bool        finish(bool confirmed, uint64_t chosen_id, const TurboConfigExt& ext) noexcept {
+            ctx_.confirmed = confirmed;
+            ctx_.chosen_id = chosen_id;
+            ctx_.done      = true;
+            return eng_.picker_finish(ctx_, ext);
+        }
+        bool        finish_as_chosen(const TurboConfigExt& ext) noexcept { return eng_.picker_finish(ctx_, ext); }
+
+        int      sel_row() const noexcept           { return ctx_.sel_row; }
+        int      row_count() const noexcept         { return ctx_.row_count; }
+        int      pending_hover_row() const noexcept { return ctx_.hover.pending_row; }
+        uint64_t previewed_id() const noexcept      { return ctx_.previewed_id; }
+        uint64_t chosen_id() const noexcept         { return ctx_.chosen_id; }
+        bool     confirmed() const noexcept         { return ctx_.confirmed; }
+        bool     done() const noexcept              { return ctx_.done; }
+        int32_t  orig_cur_pos() const noexcept      { return ctx_.orig_cur_pos; }
+        int32_t  min_bp_pos() const noexcept        { return ctx_.min_bp_pos; }
+        uint64_t row_id(int row) const noexcept {
+            return (row >= 1 && static_cast<size_t>(row) <= previews_.size()) ? previews_[static_cast<size_t>(row - 1)].id : 0;
+        }
+
+    private:
+        RedoRecoveryEngine&        eng_;
+        std::vector<BranchPreview> previews_;
+        LivePickerContext          ctx_{};
+    };
+
+private:
+    void diag_log(const char* msg) const noexcept {
+        if (diag_log_fn_ && msg) diag_log_fn_(msg);
+    }
+
+    static void picker_clear_preview_state(LivePickerContext& ctx) noexcept {
+        ctx.previewed_id     = 0;
+        ctx.previewed_bp_cmd = nullptr;
+        ctx.previewed_bp_pos = 0;
+        ctx.previewed_prefix = 0;
+        ctx.previewed_steps  = 0;
+        ctx.previewed_total  = 0;
+        ctx.previewed_label.clear();
+        ctx.previewed_ancestors.clear();
+    }
+
+    // Moves CSP's undo cursor between two absolute stack positions, in either direction (0 steps when equal).
+    void picker_move_cursor(void* model, int32_t from_pos, int32_t to_pos) noexcept {
+        if (to_pos > from_pos) {
+            redo_n_steps_seh(model, to_pos - from_pos);
+        } else if (to_pos < from_pos) {
+            undo_n_steps_seh(model, from_pos - to_pos);
+        }
+    }
+
+    // Splices the captured baseline trunk back into CSP's stack, with no cursor walk to orig_cur_pos and no
+    // repaint. Anchors at the previewed branch's root when it still sits at its recorded trunk position
+    // (shortest undo walk, baseline_cmds[previewed_bp_pos - min_bp_pos ..] re-linked above it), otherwise at
+    // the lowest branch point captured at open (full baseline). Each anchor is verified at its exact position
+    // before anything is erased. On success the cursor sits at the anchor (out_anchor_pos).
+    bool picker_splice_baseline(LivePickerContext& ctx, bool allow_previewed_anchor, int32_t& out_anchor_pos) noexcept {
+        out_anchor_pos = 0;
         int32_t cur_pos = 0, bp_pos = 0;
-        if (!find_branch_positions_seh(ctx.stack, ctx.min_bp_cmd, cur_pos, bp_pos)) {
-            return false;
+        size_t  offset  = 0;
+        bool    anchored = false;
+
+        if (allow_previewed_anchor && ctx.previewed_id != 0) {
+            const int32_t off = ctx.previewed_bp_pos - ctx.min_bp_pos;
+            if (off >= 0 && static_cast<size_t>(off) <= ctx.baseline_cmds.size() &&
+                find_branch_positions_seh(ctx.stack, ctx.previewed_bp_cmd, cur_pos, bp_pos) &&
+                bp_pos == ctx.previewed_bp_pos) {
+                offset   = static_cast<size_t>(off);
+                anchored = true;
+            }
+        }
+        if (!anchored) {
+            if (!find_branch_positions_seh(ctx.stack, ctx.min_bp_cmd, cur_pos, bp_pos) || bp_pos != ctx.min_bp_pos) {
+                return false;
+            }
+            offset = 0;
         }
 
         bool ok = false;
         {
-            struct SpliceGuard {
-                bool prev;
-                SpliceGuard() noexcept : prev(tls_in_internal_splice()) { tls_in_internal_splice() = true; }
-                ~SpliceGuard() noexcept { tls_in_internal_splice() = prev; }
-            } guard;
-
+            InternalSpliceScope scope;
             PWDoCommandListNode* list_head = nullptr;
             PWDoCommandListNode* cursor    = nullptr;
             if (navigate_to_bp_and_read_tail_seh(ctx.model, ctx.stack, cur_pos, bp_pos, list_head, cursor)) {
-                if (ctx.baseline_cmds.empty()) {
-                    ok = erase_tail_only_seh(ctx.stack, list_head, cursor);
-                } else {
-                    ok = erase_and_splice_seh(ctx.stack, list_head, cursor,
-                                              ctx.baseline_cmds.data(), ctx.baseline_cmds.size());
-                }
-            }
-            if (ok && ctx.orig_cur_pos > bp_pos) {
-                redo_n_steps_seh(ctx.model, ctx.orig_cur_pos - bp_pos);
+                const size_t n = ctx.baseline_cmds.size() - offset;
+                ok = (n == 0)
+                    ? erase_tail_only_seh(ctx.stack, list_head, cursor)
+                    : erase_and_splice_seh(ctx.stack, list_head, cursor, ctx.baseline_cmds.data() + offset, n);
             }
         }
-
-        if (ok) {
-            ctx.previewed_id     = 0;
-            ctx.previewed_bp_cmd = nullptr;
-            ctx.previewed_bp_pos = 0;
-            ctx.previewed_prefix = 0;
-            ctx.previewed_steps  = 0;
-            ctx.previewed_total  = 0;
-            ctx.previewed_label.clear();
-            ctx.previewed_ancestors.clear();
-            hud_until_ms_.store(0, std::memory_order_release);
-            repaint_canvas_now();
-        }
+        if (ok) out_anchor_pos = bp_pos;
         return ok;
     }
 
+    // restore_cursor_to_orig=false / repaint_now=false is the stack-only restore used between two branch
+    // previews: the canvas is never redrawn as "Current Canvas" and the baseline tail above the anchor is
+    // never redone. Row 0, Esc and cancel use the full restore (cursor back to orig, HUD cleared, 1 repaint).
+    bool picker_restore_baseline(LivePickerContext& ctx, bool restore_cursor_to_orig = true, bool repaint_now = true) noexcept {
+        if (ctx.previewed_id == 0) return true;
+
+        int32_t anchor_pos = 0;
+        if (!picker_splice_baseline(ctx, true, anchor_pos)) return false;
+
+        picker_clear_preview_state(ctx);
+        if (restore_cursor_to_orig) {
+            picker_move_cursor(ctx.model, anchor_pos, ctx.orig_cur_pos);
+        }
+        if (repaint_now) {
+            hud_until_ms_.store(0, std::memory_order_release);
+            repaint_canvas_now();
+        }
+        return true;
+    }
+
+    static int picker_row_of_id(const LivePickerContext& ctx, uint64_t id) noexcept {
+        if (!id || !ctx.previews) return -1;
+        for (size_t i = 0; i < ctx.previews->size(); ++i) {
+            if ((*ctx.previews)[i].id == id) return static_cast<int>(i + 1);
+        }
+        return -1;
+    }
+
+    // Brings canvas, stack and picker UI back to "Current Canvas" after a failed branch switch or commit.
+    // stack_dirty=true re-splices the full baseline at the lowest branch point first (idempotent when the
+    // stack already holds it); otherwise only the cursor is walked back to orig_cur_pos. Repaints once.
+    void picker_recover_failed_switch(LivePickerContext& ctx, const char* stage, bool stack_dirty, bool clear_hud = true) noexcept {
+        bool restored = false;
+        if (stack_dirty) {
+            int32_t anchor_pos = 0;
+            if (picker_splice_baseline(ctx, false, anchor_pos)) {
+                picker_move_cursor(ctx.model, anchor_pos, ctx.orig_cur_pos);
+                restored = true;
+            }
+        } else {
+            int32_t cur_pos = 0, unused_bp = 0;
+            if (find_branch_positions_seh(ctx.stack, nullptr, cur_pos, unused_bp)) {
+                picker_move_cursor(ctx.model, cur_pos, ctx.orig_cur_pos);
+                restored = true;
+            }
+        }
+        if (restored) picker_clear_preview_state(ctx);
+        ctx.hover.cancel();
+        ctx.sel_row = restored ? 0 : std::max(0, picker_row_of_id(ctx, ctx.previewed_id));
+        ctx.ensure_sel_visible();
+        if (clear_hud && restored) hud_until_ms_.store(0, std::memory_order_release);
+
+        if (picker_fail_logs_.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+            char buf[192]{};
+            std::snprintf(buf, sizeof(buf),
+                          "[RedoRecovery] live preview: branch switch failed at '%s'; %s",
+                          stage ? stage : "?",
+                          restored ? "restored Current Canvas" : "stack unreadable, kept last preview");
+            diag_log(buf);
+        }
+        repaint_canvas_now();
+    }
+
     void picker_preview_row(LivePickerContext& ctx, int row) noexcept {
-        if (row < 0) row = 0;
-        if (row >= ctx.row_count) row = ctx.row_count - 1;
+        if (!ctx.previews || ctx.row_count <= 0) return;
+        row = std::clamp(row, 0, ctx.row_count - 1);
         ctx.sel_row = row;
         ctx.ensure_sel_visible();
 
         if (row == 0) {
-            picker_restore_baseline(ctx);
+            if (!picker_restore_baseline(ctx, true, true)) {
+                picker_recover_failed_switch(ctx, "restore-current", true);
+            }
             return;
         }
 
         const uint64_t target_id = (*ctx.previews)[static_cast<size_t>(row - 1)].id;
         if (target_id == ctx.previewed_id) return;
 
-        // Always restore baseline first so target's root anchor is guaranteed in stack!
-        if (!picker_restore_baseline(ctx)) return;
+        // 1. Stack-only restore: re-link the baseline trunk so the target's root anchor is in the stack,
+        //    without redoing to orig_cur_pos and without repainting (no "Current Canvas" flash).
+        if (!picker_restore_baseline(ctx, false, false)) {
+            picker_recover_failed_switch(ctx, "restore", true);
+            return;
+        }
 
+        // 2. Resolve the target against the restored trunk (linked list only; cursor position is irrelevant).
         StackSnapshot snap{};
-        if (!snapshot_stack_seh(ctx.stack, nullptr, snap) || !snap.valid) return;
+        if (!snapshot_stack_seh(ctx.stack, nullptr, snap) || !snap.valid) {
+            picker_recover_failed_switch(ctx, "snapshot", false);
+            return;
+        }
 
         SplicePlan plan{};
         {
@@ -1945,7 +2191,11 @@ private:
                 build_splice_plan_locked(dit->second, snap, target_id, plan);
             }
         }
-        if (!plan.valid || plan.combined_cmds.empty()) return;
+        if (!plan.valid || plan.combined_cmds.empty()) {
+            release_cmd_vec(plan.combined_cmds);
+            picker_recover_failed_switch(ctx, "plan", false);
+            return;
+        }
 
         struct PlanCleanup {
             std::vector<BoostSharedPtr>& v;
@@ -1953,16 +2203,16 @@ private:
         } plan_guard{ plan.combined_cmds };
 
         int32_t cur_pos = 0, bp_pos = 0;
-        if (!find_branch_positions_seh(ctx.stack, plan.root_bp_cmd, cur_pos, bp_pos)) return;
+        if (!find_branch_positions_seh(ctx.stack, plan.root_bp_cmd, cur_pos, bp_pos) || bp_pos != plan.root_bp_pos) {
+            picker_recover_failed_switch(ctx, "position", false);
+            return;
+        }
 
+        // 3. Walk the cursor straight from the restore anchor to the target's root (undo or redo), splice the
+        //    target chain and redo to its tip; the canvas is repainted exactly once, showing the new branch.
         bool splice_ok = false;
         {
-            struct SpliceGuard {
-                bool prev;
-                SpliceGuard() noexcept : prev(tls_in_internal_splice()) { tls_in_internal_splice() = true; }
-                ~SpliceGuard() noexcept { tls_in_internal_splice() = prev; }
-            } guard;
-
+            InternalSpliceScope scope;
             PWDoCommandListNode* list_head = nullptr;
             PWDoCommandListNode* cursor    = nullptr;
             if (navigate_to_bp_and_read_tail_seh(ctx.model, ctx.stack, cur_pos, bp_pos, list_head, cursor)) {
@@ -1970,34 +2220,90 @@ private:
                                                  plan.combined_cmds.data(), plan.combined_cmds.size());
             }
             if (splice_ok) {
-                // Show full branch tip on canvas so user sees the exact branch artwork live!
                 redo_n_steps_seh(ctx.model, static_cast<int32_t>(plan.combined_cmds.size()));
             }
         }
-
-        if (splice_ok) {
-            ctx.previewed_id        = target_id;
-            ctx.previewed_bp_cmd    = plan.root_bp_cmd;
-            ctx.previewed_bp_pos    = bp_pos;
-            ctx.previewed_prefix    = plan.prefix_steps;
-            ctx.previewed_steps     = plan.target_steps;
-            ctx.previewed_total     = plan.combined_cmds.size();
-            ctx.previewed_label     = plan.label;
-            ctx.previewed_ancestors = std::move(plan.ancestors);
-
-            wchar_t toast[160]{};
-            std::swprintf(toast, 160, L"Live Preview  \u2022  +%zu %ls (%.*ls)",
-                          ctx.previewed_steps, (ctx.previewed_steps == 1 ? L"step" : L"steps"),
-                          36, ctx.previewed_label.c_str());
-            if (ctx.ext && ctx.ext->redo_recovery_hud) {
-                {
-                    std::lock_guard<std::mutex> lk(hud_mu_);
-                    wcsncpy_s(hud_text_, toast, _TRUNCATE);
-                }
-                hud_until_ms_.store(GetTickCount64() + 30000ULL, std::memory_order_release);
-            }
-            repaint_canvas_now();
+        if (!splice_ok) {
+            picker_recover_failed_switch(ctx, "splice", true);
+            return;
         }
+
+        ctx.previewed_id        = target_id;
+        ctx.previewed_bp_cmd    = plan.root_bp_cmd;
+        ctx.previewed_bp_pos    = bp_pos;
+        ctx.previewed_prefix    = plan.prefix_steps;
+        ctx.previewed_steps     = plan.target_steps;
+        ctx.previewed_total     = plan.combined_cmds.size();
+        ctx.previewed_label     = plan.label;
+        ctx.previewed_ancestors = std::move(plan.ancestors);
+
+        wchar_t toast[160]{};
+        std::swprintf(toast, 160, L"Live Preview  \u2022  +%zu %ls (%.*ls)",
+                      ctx.previewed_steps, (ctx.previewed_steps == 1 ? L"step" : L"steps"),
+                      36, ctx.previewed_label.c_str());
+        if (ctx.ext && ctx.ext->redo_recovery_hud) {
+            {
+                std::lock_guard<std::mutex> lk(hud_mu_);
+                wcsncpy_s(hud_text_, toast, _TRUNCATE);
+            }
+            hud_until_ms_.store(GetTickCount64() + 30000ULL, std::memory_order_release);
+        }
+        repaint_canvas_now();
+    }
+
+    HoverAction picker_on_hover_row(LivePickerContext& ctx, int row) noexcept {
+        if (row >= ctx.row_count) row = -1;
+        return ctx.hover.on_hover(row, ctx.sel_row);
+    }
+
+    bool picker_on_hover_timer(LivePickerContext& ctx, int pointer_row) noexcept {
+        const int r = ctx.hover.on_timer(pointer_row);
+        if (r < 0 || r >= ctx.row_count || r == ctx.sel_row) return false;
+        picker_preview_row(ctx, r);
+        return true;
+    }
+
+    // Keyboard navigation previews immediately and cancels any pending hover dwell.
+    bool picker_on_nav_key(LivePickerContext& ctx, uint32_t vk) noexcept {
+        if (ctx.row_count <= 0) return false;
+        int target = -1;
+        switch (vk) {
+            case VK_DOWN:
+            case VK_TAB:   target = (ctx.sel_row + 1) % ctx.row_count; break;
+            case VK_UP:    target = (ctx.sel_row - 1 + ctx.row_count) % ctx.row_count; break;
+            case VK_PRIOR: target = std::max(0, ctx.sel_row - ctx.visible_rows); break;
+            case VK_NEXT:  target = std::min(ctx.row_count - 1, ctx.sel_row + ctx.visible_rows); break;
+            case VK_HOME:  target = 0; break;
+            case VK_END:   target = ctx.row_count - 1; break;
+            default:       return false;
+        }
+        ctx.hover.cancel();
+        picker_preview_row(ctx, target);
+        return true;
+    }
+
+    // Click commits the clicked row immediately (no dwell) and cancels any pending hover dwell.
+    static void picker_on_click_row(LivePickerContext& ctx, int row) noexcept {
+        ctx.hover.cancel();
+        if (row < 0 || row >= ctx.row_count || !ctx.previews) return;
+        ctx.sel_row   = row;
+        ctx.confirmed = (row > 0);
+        ctx.chosen_id = (row > 0) ? (*ctx.previews)[static_cast<size_t>(row - 1)].id : 0;
+        ctx.done      = true;
+    }
+
+    static int picker_row_at_client(const LivePickerContext& ctx, HWND hwnd, int x, int y) noexcept {
+        RECT cr{};
+        if (hwnd && GetClientRect(hwnd, &cr) && (x < cr.left || x >= cr.right)) return -1;
+        const int rel = y - LivePickerContext::kHeaderH;
+        if (rel < 0 || rel >= ctx.visible_rows * LivePickerContext::kRowH) return -1;
+        const int row = ctx.scroll_row + (rel / LivePickerContext::kRowH);
+        return (row >= 0 && row < ctx.row_count) ? row : -1;
+    }
+
+    static void picker_cancel_hover(HWND hwnd, LivePickerContext* ctx) noexcept {
+        KillTimer(hwnd, PickerHoverDwell::kTimerId);
+        if (ctx && ctx->hover.cancel()) InvalidateRect(hwnd, nullptr, FALSE);
     }
 
     static LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2012,6 +2318,7 @@ private:
                 return 1;
             case WM_MOUSEWHEEL: {
                 if (!ctx) return 0;
+                picker_cancel_hover(hwnd, ctx);
                 const int max_sr = std::max(0, ctx->row_count - ctx->visible_rows);
                 if (max_sr > 0) {
                     const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -2085,7 +2392,7 @@ private:
                         const bool is_sel = (r == ctx->sel_row);
                         if (is_sel) {
                             FillRect(hdc, &rrc, sel_br);
-                        } else if (r == 0) {
+                        } else if (r == 0 || r == ctx->hover.pending_row) {
                             FillRect(hdc, &rrc, cur_br);
                         }
 
@@ -2178,20 +2485,37 @@ private:
             }
             case WM_MOUSEMOVE: {
                 if (!ctx) return 0;
-                const int my = static_cast<int>(static_cast<int16_t>(HIWORD(lParam)));
-                const int rel = my - LivePickerContext::kHeaderH;
-                if (rel >= 0 && rel < ctx->visible_rows * LivePickerContext::kRowH) {
-                    const int row = ctx->scroll_row + (rel / LivePickerContext::kRowH);
-                    if (row >= 0 && row < ctx->row_count && row != ctx->sel_row) {
-                        ctx->engine->picker_preview_row(*ctx, row);
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                    }
+                const int mx  = static_cast<int>(static_cast<int16_t>(LOWORD(lParam)));
+                const int my  = static_cast<int>(static_cast<int16_t>(HIWORD(lParam)));
+                const int row = picker_row_at_client(*ctx, hwnd, mx, my);
+                // Hover only arms a short dwell; the canvas swaps when the pointer rests on the row.
+                const HoverAction act = ctx->engine->picker_on_hover_row(*ctx, row);
+                if (act == HoverAction::Arm) {
+                    SetTimer(hwnd, PickerHoverDwell::kTimerId, PickerHoverDwell::kDwellMs, nullptr);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (act == HoverAction::Cancel) {
+                    KillTimer(hwnd, PickerHoverDwell::kTimerId);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
+                return 0;
+            }
+            case WM_TIMER: {
+                if (wParam != PickerHoverDwell::kTimerId) break;
+                KillTimer(hwnd, PickerHoverDwell::kTimerId); // one-shot
+                if (!ctx) return 0;
+                int pointer_row = -1;
+                POINT cp{};
+                if (GetCursorPos(&cp) && ScreenToClient(hwnd, &cp)) {
+                    pointer_row = picker_row_at_client(*ctx, hwnd, cp.x, cp.y);
+                }
+                ctx->engine->picker_on_hover_timer(*ctx, pointer_row);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             case WM_LBUTTONUP:
             case WM_LBUTTONDOWN: {
                 if (!ctx) return 0;
+                picker_cancel_hover(hwnd, ctx);
                 const int mx = static_cast<int>(static_cast<int16_t>(LOWORD(lParam)));
                 const int my = static_cast<int>(static_cast<int16_t>(HIWORD(lParam)));
                 RECT cr{};
@@ -2205,22 +2529,15 @@ private:
                     return 0;
                 }
                 if (msg == WM_LBUTTONUP) {
-                    const int rel = my - LivePickerContext::kHeaderH;
-                    if (rel >= 0 && rel < ctx->visible_rows * LivePickerContext::kRowH) {
-                        const int row = ctx->scroll_row + (rel / LivePickerContext::kRowH);
-                        if (row >= 0 && row < ctx->row_count) {
-                            ctx->sel_row   = row;
-                            ctx->confirmed = (row > 0);
-                            ctx->chosen_id = (row > 0) ? (*ctx->previews)[static_cast<size_t>(row - 1)].id : 0;
-                            ctx->done      = true;
-                        }
-                    }
+                    const int row = picker_row_at_client(*ctx, hwnd, mx, my);
+                    if (row >= 0) picker_on_click_row(*ctx, row);
                 }
                 return 0;
             }
             case WM_RBUTTONDOWN:
             case WM_MBUTTONDOWN: {
                 if (ctx) {
+                    picker_cancel_hover(hwnd, ctx);
                     ctx->confirmed = false;
                     ctx->chosen_id = 0;
                     ctx->done      = true;
@@ -2230,6 +2547,7 @@ private:
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN: {
                 if (!ctx) return 0;
+                picker_cancel_hover(hwnd, ctx);
                 if (wParam == VK_ESCAPE) {
                     ctx->confirmed = false;
                     ctx->chosen_id = 0;
@@ -2244,37 +2562,7 @@ private:
                     ctx->done = true;
                     return 0;
                 }
-                if (wParam == VK_DOWN || wParam == VK_TAB) {
-                    const int next = (ctx->sel_row + 1) % ctx->row_count;
-                    ctx->engine->picker_preview_row(*ctx, next);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (wParam == VK_UP) {
-                    const int prev = (ctx->sel_row - 1 + ctx->row_count) % ctx->row_count;
-                    ctx->engine->picker_preview_row(*ctx, prev);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (wParam == VK_PRIOR) {
-                    const int target = std::max(0, ctx->sel_row - ctx->visible_rows);
-                    ctx->engine->picker_preview_row(*ctx, target);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (wParam == VK_NEXT) {
-                    const int target = std::min(ctx->row_count - 1, ctx->sel_row + ctx->visible_rows);
-                    ctx->engine->picker_preview_row(*ctx, target);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (wParam == VK_HOME) {
-                    ctx->engine->picker_preview_row(*ctx, 0);
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (wParam == VK_END) {
-                    ctx->engine->picker_preview_row(*ctx, ctx->row_count - 1);
+                if (ctx->engine->picker_on_nav_key(*ctx, static_cast<uint32_t>(wParam))) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -2292,11 +2580,17 @@ private:
             }
             case WM_ACTIVATE: {
                 if (LOWORD(wParam) == WA_INACTIVE && ctx && !ctx->done) {
+                    picker_cancel_hover(hwnd, ctx);
                     ctx->confirmed = false;
                     ctx->chosen_id = 0;
                     ctx->done      = true;
                 }
                 return 0;
+            }
+            case WM_DESTROY: {
+                KillTimer(hwnd, PickerHoverDwell::kTimerId);
+                if (ctx) ctx->hover.cancel();
+                break;
             }
             default:
                 break;
@@ -2304,156 +2598,50 @@ private:
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    bool run_live_preview_branch_picker(
+    PickerInitResult picker_init_ctx(
+        LivePickerContext&                ctx,
         void*                             model,
         void*                             stack,
         const std::vector<BranchPreview>& previews,
-        HWND                              owner_hwnd,
         const TurboConfigExt&             ext
     ) noexcept {
-        if (previews.empty()) return false;
-
-        HWND host = (owner_hwnd && IsWindow(owner_hwnd)) ? owner_hwnd : canvas_hwnd_.load(std::memory_order_acquire);
-        if (!host || !IsWindow(host)) host = GetForegroundWindow();
-
-        // 1. Compute lowest root branch-point position across all reachable branches (including nested children!)
+        // Lowest root branch-point position across all reachable branches (including nested children!)
         StackSnapshot snap{};
-        if (!snapshot_stack_seh(stack, nullptr, snap) || !snap.valid) {
-            return execute_branch_swap(model, stack, previews[0].id, ext);
-        }
-        const int32_t orig_cur_pos = snap.cur_pos;
+        if (!snapshot_stack_seh(stack, nullptr, snap) || !snap.valid) return PickerInitResult::NoSnapshot;
         int32_t min_bp_pos = INT32_MAX;
         for (const auto& p : previews) {
             if (p.root_bp_pos < min_bp_pos) min_bp_pos = p.root_bp_pos;
         }
-        if (min_bp_pos == INT32_MAX || min_bp_pos < 0) return false;
+        if (min_bp_pos == INT32_MAX || min_bp_pos < 0) return PickerInitResult::BadBranchPoint;
 
-        LivePickerContext ctx{};
         ctx.engine       = this;
         ctx.model        = model;
         ctx.stack        = stack;
         ctx.ext          = &ext;
         ctx.previews     = &previews;
         ctx.min_bp_pos   = min_bp_pos;
-        ctx.orig_cur_pos = orig_cur_pos;
+        ctx.orig_cur_pos = snap.cur_pos;
         ctx.row_count    = 1 + static_cast<int>(previews.size());
         ctx.visible_rows = std::min(ctx.row_count, LivePickerContext::kMaxVisibleRows);
         ctx.scroll_row   = 0;
-        ctx.theme        = query_csp_theme(exe_base_);
+        ctx.sel_row      = 0;
 
         if (!capture_from_pos_seh(stack, min_bp_pos, ctx.min_bp_cmd, ctx.baseline_cmds, ctx.baseline_names)) {
-            return execute_branch_swap(model, stack, previews[0].id, ext);
+            return PickerInitResult::CaptureFailed;
         }
+        return PickerInitResult::Ok;
+    }
 
-        struct BaselineGuard {
-            LivePickerContext& c;
-            ~BaselineGuard() noexcept {
-                for (auto& sp : c.baseline_cmds) release_sp_seh(sp);
-                c.baseline_cmds.clear();
-            }
-        } base_guard{ ctx };
+    // Commit or revert once the picker closes.
+    bool picker_finish(LivePickerContext& ctx, const TurboConfigExt& ext) noexcept {
+        ctx.hover.cancel();
+        void* const model = ctx.model;
+        void* const stack = ctx.stack;
 
-        // 2. Register per-generation popup class and open CSP-styled picker near the cursor
-        static bool cls_reg = false;
-        static wchar_t kCls[64]{};
-        HMODULE hmod = nullptr;
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&picker_wnd_proc),
-            &hmod
-        );
-        if (!cls_reg) {
-            std::swprintf(kCls, 64, L"CspTurboRedoBranchPicker_%p", reinterpret_cast<const void*>(&picker_wnd_proc));
-            WNDCLASSEXW wc{};
-            wc.cbSize        = sizeof(wc);
-            wc.style         = CS_DROPSHADOW;
-            wc.lpfnWndProc   = &picker_wnd_proc;
-            wc.hInstance     = hmod;
-            wc.hCursor       = LoadCursorA(nullptr, IDC_ARROW);
-            wc.lpszClassName = kCls;
-            RegisterClassExW(&wc);
-            cls_reg = true;
-        }
-
-        const int win_w = LivePickerContext::kWinW;
-        const int win_h = LivePickerContext::kHeaderH + ctx.visible_rows * LivePickerContext::kRowH + LivePickerContext::kFooterH;
-
-        POINT pt{};
-        GetCursorPos(&pt);
-        int x = pt.x + 12;
-        int y = pt.y + 12;
-        HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{ sizeof(mi) };
-        if (hmon && GetMonitorInfoW(hmon, &mi)) {
-            if (x + win_w > mi.rcWork.right)  x = std::max<int>(mi.rcWork.left, pt.x - win_w - 12);
-            if (y + win_h > mi.rcWork.bottom) y = std::max<int>(mi.rcWork.top,  mi.rcWork.bottom - win_h - 8);
-            if (x < mi.rcWork.left)           x = mi.rcWork.left + 8;
-            if (y < mi.rcWork.top)            y = mi.rcWork.top + 8;
-        }
-
-        HWND popup = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            kCls, L"", WS_POPUP,
-            x, y, win_w, win_h,
-            host, nullptr, hmod, &ctx
-        );
-        if (!popup) {
-            return execute_branch_swap(model, stack, previews[0].id, ext);
-        }
-
-        apply_csp_window_chrome(popup, ctx.theme);
-        ShowWindow(popup, SW_SHOWNOACTIVATE);
-        UpdateWindow(popup);
-
-        // Immediately live-preview Branch #1 so the user sees the latest overwritten branch on open!
-        if (ctx.row_count > 1) {
-            picker_preview_row(ctx, 1);
-            InvalidateRect(popup, nullptr, FALSE);
-        }
-
-        // 3. Local modal message loop (keeps CSP foreground so canvas live-renders smoothly!)
-        MSG msg{};
-        while (!ctx.done && IsWindow(popup)) {
-            const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
-            if (r <= 0) {
-                if (r == 0) PostQuitMessage(static_cast<int>(msg.wParam));
-                ctx.confirmed = false;
-                ctx.chosen_id = 0;
-                break;
-            }
-            if (msg.message == WM_MOUSEWHEEL) {
-                picker_wnd_proc(popup, msg.message, msg.wParam, msg.lParam);
-                continue;
-            }
-            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
-                const WPARAM vk = msg.wParam;
-                if (vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE ||
-                    vk == VK_UP || vk == VK_DOWN || vk == VK_TAB ||
-                    vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME || vk == VK_END ||
-                    (vk >= '0' && vk <= '9')) {
-                    picker_wnd_proc(popup, msg.message, msg.wParam, msg.lParam);
-                    continue;
-                }
-            }
-            if ((msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN) &&
-                msg.hwnd != popup) {
-                // Click anywhere outside popup -> revert & close cleanly!
-                ctx.confirmed = false;
-                ctx.chosen_id = 0;
-                ctx.done      = true;
-                break;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        if (IsWindow(popup)) {
-            DestroyWindow(popup);
-        }
-
-        // 4. Commit or Revert!
         if (!ctx.confirmed || ctx.chosen_id == 0) {
-            picker_restore_baseline(ctx);
+            if (!picker_restore_baseline(ctx, true, true)) {
+                picker_recover_failed_switch(ctx, "revert", true);
+            }
             return false;
         }
 
@@ -2508,9 +2696,145 @@ private:
             return true;
         }
 
-        // Fallback if user selected a branch that wasn't previewed yet
-        picker_restore_baseline(ctx);
-        return execute_branch_swap(model, stack, ctx.chosen_id, ext);
+        // Fallback: the chosen branch was not previewed yet (clicked before the hover dwell elapsed, or
+        // after a wheel scroll). Stack-only restore so "Current Canvas" is never painted in between, then
+        // swap straight to the chosen branch.
+        if (!picker_restore_baseline(ctx, false, false)) {
+            picker_recover_failed_switch(ctx, "commit-restore", true);
+            return false;
+        }
+        if (execute_branch_swap(model, stack, ctx.chosen_id, ext)) {
+            return true;
+        }
+        // Swap failed: finish the restore (cursor back to orig_cur_pos, one repaint). Keep the swap's own
+        // failure toast on the HUD.
+        picker_recover_failed_switch(ctx, "commit-swap", true, /*clear_hud=*/false);
+        return false;
+    }
+
+    bool run_live_preview_branch_picker(
+        void*                             model,
+        void*                             stack,
+        const std::vector<BranchPreview>& previews,
+        HWND                              owner_hwnd,
+        const TurboConfigExt&             ext
+    ) noexcept {
+        if (previews.empty()) return false;
+
+        HWND host = (owner_hwnd && IsWindow(owner_hwnd)) ? owner_hwnd : canvas_hwnd_.load(std::memory_order_acquire);
+        if (!host || !IsWindow(host)) host = GetForegroundWindow();
+
+        // 1. Capture baseline trunk from the lowest branch point (see picker_init_ctx)
+        LivePickerContext ctx{};
+        const PickerInitResult init = picker_init_ctx(ctx, model, stack, previews, ext);
+        if (init == PickerInitResult::BadBranchPoint) return false;
+        if (init != PickerInitResult::Ok) {
+            return execute_branch_swap(model, stack, previews[0].id, ext);
+        }
+        ctx.theme = query_csp_theme(exe_base_);
+
+        struct BaselineGuard {
+            LivePickerContext& c;
+            ~BaselineGuard() noexcept {
+                for (auto& sp : c.baseline_cmds) release_sp_seh(sp);
+                c.baseline_cmds.clear();
+            }
+        } base_guard{ ctx };
+
+        // 2. Register per-generation popup class and open CSP-styled picker near the cursor
+        static bool cls_reg = false;
+        static wchar_t kCls[64]{};
+        HMODULE hmod = nullptr;
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&picker_wnd_proc),
+            &hmod
+        );
+        if (!cls_reg) {
+            std::swprintf(kCls, 64, L"CspTurboRedoBranchPicker_%p", reinterpret_cast<const void*>(&picker_wnd_proc));
+            WNDCLASSEXW wc{};
+            wc.cbSize        = sizeof(wc);
+            wc.style         = CS_DROPSHADOW;
+            wc.lpfnWndProc   = &picker_wnd_proc;
+            wc.hInstance     = hmod;
+            wc.hCursor       = LoadCursorA(nullptr, IDC_ARROW);
+            wc.lpszClassName = kCls;
+            RegisterClassExW(&wc);
+            cls_reg = true;
+        }
+
+        const int win_w = LivePickerContext::kWinW;
+        const int win_h = LivePickerContext::kHeaderH + ctx.visible_rows * LivePickerContext::kRowH + LivePickerContext::kFooterH;
+
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMONITOR hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        const bool have_work = (hmon && GetMonitorInfoW(hmon, &mi));
+        const POINT origin = compute_picker_popup_origin(pt, win_w, win_h, ctx.row_count, have_work ? &mi.rcWork : nullptr);
+
+        HWND popup = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            kCls, L"", WS_POPUP,
+            origin.x, origin.y, win_w, win_h,
+            host, nullptr, hmod, &ctx
+        );
+        if (!popup) {
+            return execute_branch_swap(model, stack, previews[0].id, ext);
+        }
+
+        apply_csp_window_chrome(popup, ctx.theme);
+
+        // Live-preview Branch #1 while the popup is still hidden, so its very first paint already shows
+        // Row 1 selected (no Row-0 highlight flash) and the canvas swaps exactly once on open.
+        if (ctx.row_count > 1) {
+            picker_preview_row(ctx, 1);
+        }
+        ShowWindow(popup, SW_SHOWNOACTIVATE);
+        UpdateWindow(popup);
+
+        // 3. Local modal message loop (keeps CSP foreground so canvas live-renders smoothly!)
+        MSG msg{};
+        while (!ctx.done && IsWindow(popup)) {
+            const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
+            if (r <= 0) {
+                if (r == 0) PostQuitMessage(static_cast<int>(msg.wParam));
+                ctx.confirmed = false;
+                ctx.chosen_id = 0;
+                break;
+            }
+            if (msg.message == WM_MOUSEWHEEL) {
+                picker_wnd_proc(popup, msg.message, msg.wParam, msg.lParam);
+                continue;
+            }
+            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+                const WPARAM vk = msg.wParam;
+                if (vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE ||
+                    vk == VK_UP || vk == VK_DOWN || vk == VK_TAB ||
+                    vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME || vk == VK_END ||
+                    (vk >= '0' && vk <= '9')) {
+                    picker_wnd_proc(popup, msg.message, msg.wParam, msg.lParam);
+                    continue;
+                }
+            }
+            if ((msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN) &&
+                msg.hwnd != popup) {
+                // Click anywhere outside popup -> revert & close cleanly!
+                ctx.confirmed = false;
+                ctx.chosen_id = 0;
+                ctx.done      = true;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (IsWindow(popup)) {
+            DestroyWindow(popup);
+        }
+
+        // 4. Commit or Revert!
+        return picker_finish(ctx, ext);
     }
 
     bool navigate_to_bp_and_read_tail_seh(
@@ -2549,20 +2873,26 @@ private:
     ) noexcept {
         if (!stack || !list_head || !cmds || cmd_count == 0) return false;
         __try {
+            auto* sb = reinterpret_cast<uint8_t*>(stack);
             if (cursor && cursor != list_head) {
                 PWDoCommandListNode* tmp_it = nullptr;
                 orig_erase_range_(stack, &tmp_it, cursor, list_head);
             }
+            // Never leave cursor/last_iter pointing into the erased range, even if an insert fails below.
+            *reinterpret_cast<PWDoCommandListNode**>(sb + 0x18) = list_head;
+            *reinterpret_cast<PWDoCommandListNode**>(sb + 0x20) = list_head;
             PWDoCommandListNode* first_inserted = nullptr;
+            size_t inserted = 0;
             for (size_t i = 0; i < cmd_count; ++i) {
                 PWDoCommandListNode* node = fn_list_insert_(stack, list_head, &cmds[i]);
-                if (i == 0) first_inserted = node;
+                if (!node) break;
+                if (!first_inserted) first_inserted = node;
+                ++inserted;
             }
             if (!first_inserted) return false;
-            auto* sb = reinterpret_cast<uint8_t*>(stack);
             *reinterpret_cast<PWDoCommandListNode**>(sb + 0x18) = first_inserted; // last_iter
             *reinterpret_cast<PWDoCommandListNode**>(sb + 0x20) = first_inserted; // cursor -> first restored redo!
-            return true;
+            return inserted == cmd_count;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
@@ -3240,6 +3570,11 @@ private:
 
     CspNativePaletteHost                           palette_host_{};
     const TurboConfigExt*                          live_ext_ptr_ = nullptr;
+
+    DiagLogFn                                      diag_log_fn_       = nullptr;
+    RepaintHookFn                                  repaint_hook_      = nullptr; // tests only
+    void*                                          repaint_hook_user_ = nullptr;
+    std::atomic<uint32_t>                          picker_fail_logs_{0};
 };
 
 } // namespace csp_turbo
