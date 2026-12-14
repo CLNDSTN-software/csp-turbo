@@ -328,15 +328,19 @@ public:
     TilePageFacts resolve_color(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
         TilePageFacts out = resolve_color_resident(sid, want_lod, tile);
         if (lazy_tile_state(sid, want_lod, tile) == TileState::Stale) {
-            out.state     = TileState::Stale;
-            out.is_opaque = false;
+            out.state        = TileState::Stale;
+            out.missing_want = false; // Never stream dirty/unmaterialized CSP pixels into VRAM
+            out.is_opaque    = false;
         }
         return out;
     }
 
     TilePageFacts resolve_mask(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
         TilePageFacts out = resolve_mask_resident(sid, want_lod, tile);
-        if (lazy_tile_state(sid, want_lod, tile) == TileState::Stale) out.state = TileState::Stale;
+        if (lazy_tile_state(sid, want_lod, tile) == TileState::Stale) {
+            out.state        = TileState::Stale;
+            out.missing_want = false; // Never stream dirty/unmaterialized CSP mask pixels into VRAM
+        }
         return out;
     }
 
@@ -1035,6 +1039,13 @@ public:
             release_all();
             return false;
         }
+        D3D11_BUFFER_DESC mcbd{};
+        mcbd.ByteWidth      = 32u;
+        mcbd.Usage          = D3D11_USAGE_DYNAMIC;
+        mcbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+        mcbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        (void)edge_mip_cb_.create(dev_, mcbd, nullptr, ledger_, VramCat::Buffer);
+        init_edge_mip_cs();
         // I-VRAM-ORDER step 2: the LutBank atlas lives inside the fixed `lut_reserve` (charged VramCat::Lut).
         if (!create_lut_texture()) {
             release_all();
@@ -1499,9 +1510,10 @@ public:
             hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), std::max<uint32_t>(2u, hint_y_strips_ * 2u));
         }
 
-        if (tot_disp > 0u && generate_mips && frame_srv_) {
+        if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
-            ctx_->GenerateMips(frame_srv_);
+            generate_frame_mips(win);
+            mips_valid_win_ = win;
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
@@ -1709,9 +1721,10 @@ public:
                 hint_y_strips_ = std::min<uint32_t>(static_cast<uint32_t>(win_rows), hint_y_strips_ * 2u);
             }
         }
-        if (tot_disp > 0u && generate_mips && frame_srv_) {
+        if (generate_mips && frame_srv_ && (tot_disp > 0u || !mips_valid_win_.contains(win))) {
             const int64_t tm0 = now_qpc();
-            ctx_->GenerateMips(frame_srv_);
+            generate_frame_mips(win);
+            mips_valid_win_ = win;
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
@@ -1800,7 +1813,9 @@ public:
         history_ = MemoHistory{};
         if (cs_tile_vm_)  { cs_tile_vm_->Release();  cs_tile_vm_  = nullptr; }
         if (cs_resample_) { cs_resample_->Release(); cs_resample_ = nullptr; }
+        if (cs_edge_mip_) { cs_edge_mip_->Release(); cs_edge_mip_ = nullptr; }
         frame_cb_.reset();
+        edge_mip_cb_.reset();
         if (lut_srv_) { lut_srv_->Release(); lut_srv_ = nullptr; }
         lut_tex_.reset();
         lut_bank_.reset();
@@ -1926,12 +1941,111 @@ private:
     }
 
     void release_frame_texture() noexcept {
+        for (uint32_t m = 0u; m < kMaxFrameMips; ++m) {
+            if (frame_mip_srvs_[m]) { frame_mip_srvs_[m]->Release(); frame_mip_srvs_[m] = nullptr; }
+            if (frame_mip_uavs_[m]) { frame_mip_uavs_[m]->Release(); frame_mip_uavs_[m] = nullptr; }
+        }
+        frame_mip_count_ = 0u;
         if (frame_uav_) { frame_uav_->Release(); frame_uav_ = nullptr; }
         if (frame_srv_) { frame_srv_->Release(); frame_srv_ = nullptr; }
         frame_tex_.reset();
         frame_w_ = 0; frame_h_ = 0;
         fw_ = FrameWindow{};
+        mips_valid_win_ = ViewWindow{};
         pool_.set_frame_window(fw_);
+    }
+
+    void init_edge_mip_cs() noexcept {
+        if (!dev_ || cs_edge_mip_) return;
+        HMODULE hComp = GetModuleHandleA("d3dcompiler_47.dll");
+        if (!hComp) hComp = LoadLibraryA("d3dcompiler_47.dll");
+        if (!hComp) return;
+        using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        auto fn = reinterpret_cast<D3DCompileFn>(GetProcAddress(hComp, "D3DCompile"));
+        if (!fn) return;
+        static const char kEdgeMipHlsl[] =
+            "cbuffer CB : register(b0) {\n"
+            "  int vx0; int vy0; int vx1; int vy1;\n"
+            "  uint dst_w; uint dst_h; uint p0; uint p1;\n"
+            "};\n"
+            "Texture2D<float4> g_src : register(t0);\n"
+            "RWTexture2D<unorm float4> g_dst : register(u0);\n"
+            "[numthreads(8,8,1)]\n"
+            "void CSMain(uint3 tid : SV_DispatchThreadID) {\n"
+            "  if (tid.x >= dst_w || tid.y >= dst_h) return;\n"
+            "  int2 mn = int2(vx0, vy0);\n"
+            "  int2 mx = int2(max(vx0, vx1 - 1), max(vy0, vy1 - 1));\n"
+            "  int2 b = int2(tid.xy) * 2;\n"
+            "  float4 c00 = g_src.Load(int3(clamp(b + int2(0,0), mn, mx), 0));\n"
+            "  float4 c10 = g_src.Load(int3(clamp(b + int2(1,0), mn, mx), 0));\n"
+            "  float4 c01 = g_src.Load(int3(clamp(b + int2(0,1), mn, mx), 0));\n"
+            "  float4 c11 = g_src.Load(int3(clamp(b + int2(1,1), mn, mx), 0));\n"
+            "  g_dst[tid.xy] = 0.25 * (c00 + c10 + c01 + c11);\n"
+            "}\n";
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* err  = nullptr;
+        if (SUCCEEDED(fn(kEdgeMipHlsl, sizeof(kEdgeMipHlsl) - 1u, "EdgeMipCS", nullptr, nullptr,
+                         "CSMain", "cs_5_0", 0u, 0u, &blob, &err)) && blob) {
+            (void)dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs_edge_mip_);
+        }
+        if (blob) blob->Release();
+        if (err)  err->Release();
+    }
+
+    // Edge-clamped mipmap generation over [valid_x0..valid_x1) x [valid_y0..valid_y1) inside frame_tex_
+    // so (0,0,0,0) padding beyond canvas_w_lod / canvas_h_lod or partial FrameWindow never bleeds into
+    // mips 1..N during zoom-out or rotation. Falls back to GenerateMips if the CS is unavailable.
+    void generate_frame_mips(const ViewWindow& win) noexcept {
+        if (!ctx_ || !frame_srv_) return;
+        if (!cs_edge_mip_ || !edge_mip_cb_ || frame_mip_count_ <= 1u || frame_w_ <= 0 || frame_h_ <= 0) {
+            ctx_->GenerateMips(frame_srv_);
+            return;
+        }
+        const int32_t ox = fw_.org_px_x();
+        const int32_t oy = fw_.org_px_y();
+        int32_t vx0 = std::clamp<int32_t>(static_cast<int32_t>(win.t0.x) * kTileSize - ox, 0, frame_w_ - 1);
+        int32_t vy0 = std::clamp<int32_t>(static_cast<int32_t>(win.t0.y) * kTileSize - oy, 0, frame_h_ - 1);
+        int32_t vx1 = std::clamp<int32_t>(
+            std::min<int32_t>(win.canvas_w_lod, static_cast<int32_t>(win.t1.x) * kTileSize) - ox,
+            vx0 + 1, frame_w_);
+        int32_t vy1 = std::clamp<int32_t>(
+            std::min<int32_t>(win.canvas_h_lod, static_cast<int32_t>(win.t1.y) * kTileSize) - oy,
+            vy0 + 1, frame_h_);
+
+        struct EdgeMipCB {
+            int32_t  vx0, vy0, vx1, vy1;
+            uint32_t dst_w, dst_h, p0, p1;
+        };
+        ID3D11Buffer* cb = edge_mip_cb_.get();
+        ID3D11ShaderResourceView*  null_srv = nullptr;
+        ID3D11UnorderedAccessView* null_uav = nullptr;
+
+        ctx_->CSSetShader(cs_edge_mip_, nullptr, 0u);
+        ctx_->CSSetConstantBuffers(0u, 1u, &cb);
+        for (uint32_t m = 1u; m < frame_mip_count_; ++m) {
+            if (!frame_mip_srvs_[m - 1u] || !frame_mip_uavs_[m]) break;
+            const uint32_t dw = static_cast<uint32_t>(std::max<int32_t>(1, frame_w_ >> m));
+            const uint32_t dh = static_cast<uint32_t>(std::max<int32_t>(1, frame_h_ >> m));
+            D3D11_MAPPED_SUBRESOURCE map{};
+            if (SUCCEEDED(ctx_->Map(cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &map)) && map.pData) {
+                EdgeMipCB data{ vx0, vy0, vx1, vy1, dw, dh, 0u, 0u };
+                std::memcpy(map.pData, &data, sizeof(data));
+                ctx_->Unmap(cb, 0u);
+            }
+            ctx_->CSSetShaderResources(0u, 1u, &frame_mip_srvs_[m - 1u]);
+            ctx_->CSSetUnorderedAccessViews(0u, 1u, &frame_mip_uavs_[m], nullptr);
+            ctx_->Dispatch((dw + 7u) / 8u, (dh + 7u) / 8u, 1u);
+            ctx_->CSSetShaderResources(0u, 1u, &null_srv);
+            ctx_->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+
+            const int32_t nvx0 = vx0 >> 1;
+            const int32_t nvy0 = vy0 >> 1;
+            vx1 = std::max<int32_t>(nvx0 + 1, (vx1 + 1) >> 1);
+            vy1 = std::max<int32_t>(nvy0 + 1, (vy1 + 1) >> 1);
+            vx0 = nvx0;
+            vy0 = nvy0;
+        }
+        ctx_->CSSetShader(nullptr, nullptr, 0u);
     }
 
     // Allocation for `win`'s grid: min(reserved capacity, canvas at this LOD) snapped to 1024 px. It only
@@ -1976,6 +2090,22 @@ private:
         }
         frame_w_ = w;
         frame_h_ = h;
+        D3D11_TEXTURE2D_DESC actual_td{};
+        frame_tex_.get()->GetDesc(&actual_td);
+        frame_mip_count_ = std::min<uint32_t>(kMaxFrameMips, std::max<uint32_t>(1u, actual_td.MipLevels));
+        for (uint32_t m = 0u; m < frame_mip_count_; ++m) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC msd{};
+            msd.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
+            msd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+            msd.Texture2D.MostDetailedMip = m;
+            msd.Texture2D.MipLevels       = 1u;
+            (void)dev_->CreateShaderResourceView(frame_tex_.get(), &msd, &frame_mip_srvs_[m]);
+            D3D11_UNORDERED_ACCESS_VIEW_DESC mud{};
+            mud.Format             = DXGI_FORMAT_R8G8B8A8_UNORM;
+            mud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
+            mud.Texture2D.MipSlice = m;
+            (void)dev_->CreateUnorderedAccessView(frame_tex_.get(), &mud, &frame_mip_uavs_[m]);
+        }
         if (had) ++window_reallocs_;
         pool_.invalidate_frame_keys();
         return true;
@@ -1995,6 +2125,7 @@ private:
         }
         if (origin_changed) {
             if (fw_.valid()) ++window_shifts_;
+            mips_valid_win_ = ViewWindow{};
             const float zero[4] = { 0.f, 0.f, 0.f, 0.f };
             ctx_->ClearUnorderedAccessViewFloat(frame_uav_, zero);
         }
@@ -2247,7 +2378,9 @@ private:
 
     ID3D11ComputeShader* cs_tile_vm_  = nullptr;
     ID3D11ComputeShader* cs_resample_ = nullptr;
+    ID3D11ComputeShader* cs_edge_mip_ = nullptr;
     GpuBuf               frame_cb_{};
+    GpuBuf               edge_mip_cb_{};
 
     // PR 2A: LutBank atlas (256 x LutBank::kSlots R32_UINT, VramCat::Lut) + its CPU-side slot store.
     GpuTex                    lut_tex_{};
@@ -2273,12 +2406,17 @@ private:
     uint32_t                  pt_cap_    = 0u;
 
     // Fixed-capacity FrameWindow (I-WINDOW): allocation <= caps_, origin fw_.t0 at the composite LOD.
+    static constexpr uint32_t  kMaxFrameMips = 15u;
     GpuTex                     frame_tex_{};
     ID3D11ShaderResourceView*  frame_srv_ = nullptr;
     ID3D11UnorderedAccessView* frame_uav_ = nullptr;
+    ID3D11ShaderResourceView*  frame_mip_srvs_[kMaxFrameMips]{};
+    ID3D11UnorderedAccessView* frame_mip_uavs_[kMaxFrameMips]{};
+    uint32_t                   frame_mip_count_ = 0u;
     int32_t                    frame_w_   = 0;
     int32_t                    frame_h_   = 0;
     FrameWindow                fw_{};
+    ViewWindow                 mips_valid_win_{};
     uint64_t                   window_shifts_   = 0ULL;
     uint64_t                   window_reallocs_ = 0ULL;
     uint64_t                   window_refusals_ = 0ULL;

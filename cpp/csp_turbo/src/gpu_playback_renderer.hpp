@@ -277,6 +277,200 @@ inline constexpr bool should_e82_clear_surface_cache(
     return false;
 }
 
+// 5. Issue #113: pure CSP 5.2.1.0 ancestor-keyframe propagation & leaf lowering resolver.
+//    Verified against CSP 5.2.1.0 disassembly (0x1425FD800 -> 0x1423C8160, 0x1423C9910, 0x1424F71D0):
+//    - CSP has NO folder-level transform step in its compositor; instead every descendant of an
+//      active keyframed folder / Animation Folder / enabled 2D Camera receives PropID 0x083F = 1
+//      (while PropID 0x0840 remains 0 on forced children) and bakes the effective 0x0834 matrix
+//      directly into its own [+0xB8] / [+0xC8] render cache during EnsureRendered / EnsureMask.
+//    - Inside an Animation Folder (PropID 0x07D0 != 0), 0x1423C9910 ALWAYS resolves to the
+//      enclosing Animation Folder's 0x0834; outside, every active node owns its cumulative 0x0834.
+//    - Disabled 2D Camera folders (HasProp(0x0A8C) && PropInt(0x0AA0) == 0) leave 0x083F = 0.
+struct E82AncKfContext {
+    LayerAffine2x3 parent_xf         = LayerAffine2x3::identity();
+    bool           anc_kf_active     = false;
+    bool           in_anim_folder    = false;
+    bool           anc_kf_non_aff    = false;
+    // Bug A (verified @ KF_RenderL0 0x1423C7AF0..0x1423C7C24): Animation Folder's PropID 0x0852 topLeft.
+    bool           anim_xf_from_0834 = false;
+    int32_t        anim_ox_852       = 0;
+    int32_t        anim_oy_852       = 0;
+};
+
+struct E82NodeKfInputs {
+    bool           is_folder             = false;
+    bool           is_paper              = false;
+    bool           is_special_lazy       = false; // is_3d || is_vector || is_text
+    bool           is_anim_folder        = false; // PropID 0x07D0 != 0
+    bool           is_disabled_2d_camera = false; // HasProp(0x0A8C) && PropInt(0x0AA0) == 0
+    bool           inactive_cel          = false;
+    bool           mask_on               = false;
+    bool           prop_840              = false;
+    bool           prop_83f              = false;
+    bool           has_kf_xf             = false;
+    bool           kf_from_0834          = false;
+    bool           kf_from_0064          = false; // Image Material PropID 0x0064
+    bool           kf_from_0a8c          = false; // Enabled 2D Camera PropID 0x0A8C (already inverted + 0x0A96)
+    bool           kf_is_affine          = false;
+    bool           has_0848              = false; // untransformed raster source swapped into mipmap
+    bool           has_0852              = false; // PropID 0x0852 keyframe bbox origin
+    int32_t        ox_852                = 0;
+    int32_t        oy_852                = 0;
+    bool           has_0854              = false; // PropID 0x0854 untransformed source offset
+    int32_t        ox_854                = 0;
+    int32_t        oy_854                = 0;
+    int32_t        pos_x                 = 0;     // [layer+0x180]
+    int32_t        pos_y                 = 0;     // [layer+0x184]
+    int32_t        cache_off_x           = 0;     // [layer+0x188]
+    int32_t        cache_off_y           = 0;     // [layer+0x18C]
+    LayerAffine2x3 local_xf              = LayerAffine2x3::identity();
+};
+
+struct E82NodeKfResult {
+    bool            facts_has_keyframes  = false;
+    bool            facts_kf_affine_ok   = false;
+    bool            facts_folder_kf_mask = false;
+    bool            clear_lazy_node_xf   = false;
+    bool            lazy_always_ensure   = false;
+    bool            use_kf_ox            = false;
+    int32_t         kf_ox                = 0;
+    int32_t         kf_oy                = 0;
+    LayerAffine2x3  node_xf              = LayerAffine2x3::identity();
+    E82AncKfContext child_ctx{};
+};
+
+inline E82NodeKfResult resolve_e82_node_kf_state(
+    const E82NodeKfInputs& in,
+    const E82AncKfContext& anc
+) noexcept {
+    E82NodeKfResult res{};
+    res.node_xf   = anc.parent_xf;
+    res.child_ctx = anc;
+    const bool kf_active = in.prop_83f || (in.prop_840 && !in.is_disabled_2d_camera);
+
+    if (in.is_folder) {
+        res.facts_folder_kf_mask = kf_active && in.mask_on;
+        res.facts_has_keyframes  = kf_active && in.has_kf_xf;
+        res.facts_kf_affine_ok   = in.has_kf_xf && in.kf_is_affine;
+        LayerAffine2x3 folder_xf = anc.parent_xf;
+        if (kf_active && in.has_kf_xf && in.kf_is_affine) {
+            if (in.kf_from_0834) {
+                folder_xf = in.local_xf;
+            } else if (in.kf_from_0a8c) {
+                // Bug B (Cam2D_1 0x1424F6610): camera view applies AFTER child/parent transform.
+                folder_xf = LayerAffine2x3::mul(in.local_xf, anc.parent_xf);
+            } else {
+                folder_xf = LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+            }
+        }
+        res.child_ctx.in_anim_folder = anc.in_anim_folder || in.is_anim_folder;
+        res.child_ctx.anc_kf_active  = anc.anc_kf_active || (kf_active && !in.is_disabled_2d_camera);
+        if (in.is_anim_folder) {
+            // 0x1423C9910: Animation Folder's 0x0834 governs all descendants regardless of child 0x0834.
+            res.child_ctx.parent_xf         = folder_xf;
+            res.child_ctx.anc_kf_non_aff    = (kf_active && in.has_kf_xf && !in.kf_is_affine);
+            res.child_ctx.anim_xf_from_0834 = (kf_active && in.has_kf_xf && in.kf_is_affine && in.kf_from_0834);
+            res.child_ctx.anim_ox_852       = (res.child_ctx.anim_xf_from_0834 && in.has_0852) ? in.ox_852 : 0;
+            res.child_ctx.anim_oy_852       = (res.child_ctx.anim_xf_from_0834 && in.has_0852) ? in.oy_852 : 0;
+        } else if (!anc.in_anim_folder) {
+            res.child_ctx.parent_xf      = folder_xf;
+            res.child_ctx.anc_kf_non_aff = anc.anc_kf_non_aff || (kf_active && in.has_kf_xf && !in.kf_is_affine);
+        }
+        res.node_xf = res.child_ctx.parent_xf;
+        return res;
+    }
+
+    if (in.is_paper) {
+        res.node_xf = LayerAffine2x3::identity();
+        return res;
+    }
+
+    if (in.is_special_lazy) {
+        // 3D / Vector / Text: EnsureRendered bakes 0x1423C9910 directly into [+0xB8] whenever 0x083F == 1
+        // (or on an inactive cel under an Animation Folder, whose 0x0834 0x1423C9910 reads directly).
+        const bool anim_baked = in.prop_83f || (in.inactive_cel && anc.in_anim_folder && anc.anc_kf_active);
+        res.facts_has_keyframes = kf_active || anc.anc_kf_active || !anc.parent_xf.is_identity();
+        res.clear_lazy_node_xf  = in.kf_from_0834 || anim_baked;
+        res.lazy_always_ensure  = res.facts_has_keyframes;
+        res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+        return res;
+    }
+
+    // Leaf raster layer
+    if (kf_active) {
+        res.lazy_always_ensure = true;
+        if (in.mask_on) {
+            // Masked keyframed raster (own or inherited 0x083F): route via KeyframedMask / NonAffineKeyframe RenderCache.
+            const bool non_aff = (in.has_kf_xf && !in.kf_is_affine) || (anc.in_anim_folder && anc.anc_kf_non_aff);
+            res.facts_has_keyframes = true;
+            res.facts_kf_affine_ok  = !non_aff;
+            res.clear_lazy_node_xf  = in.kf_from_0834 || in.prop_83f;
+            res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+            return res;
+        }
+        // Bug C: Image Material (0x0064) inside an Animation Folder combines 0x0064 + AnimFolder 0x0834 inside
+        // CSP's [+0xB8] cache (0x1423C7C4C); route via RenderCache so 0x0064 scale/rotation/pos is never dropped!
+        if (!in.has_0848 || (anc.in_anim_folder && in.kf_from_0064)) {
+            // Safety invariant: [+0xB8] is already transformed by CSP (no untransformed 0x0848 source).
+            // Route via NonAffineKeyframe RenderCache so we NEVER double-transform [+0xB8]!
+            res.facts_has_keyframes = true;
+            res.facts_kf_affine_ok  = false;
+            res.clear_lazy_node_xf  = in.kf_from_0834 || in.prop_83f;
+            res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+            return res;
+        }
+        // Unmasked raster with untransformed 0x0848/0x0854 source -> 1x GPU AffineResample (or RenderCache if non-affine).
+        const int32_t base_ox = in.has_0854 ? in.ox_854 : in.cache_off_x;
+        const int32_t base_oy = in.has_0854 ? in.oy_854 : in.cache_off_y;
+        if (anc.in_anim_folder) {
+            if (anc.anc_kf_non_aff) {
+                res.facts_has_keyframes = true;
+                res.facts_kf_affine_ok  = false;
+                res.clear_lazy_node_xf  = in.prop_83f;
+                res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+            } else {
+                // Bug A (verified @ 0x1423C7AF0..0x1423C7C24): inside AnimFolder, CSP adds [layer+0x180]
+                // to both src_off (ox_854 - anim_ox_852) and dst_off so canvas = M_anim(p + ox_854 - anim_ox_852 + pos).
+                res.facts_has_keyframes = false;
+                res.node_xf             = anc.parent_xf;
+                res.use_kf_ox           = true;
+                res.kf_ox               = base_ox - anc.anim_ox_852 + in.pos_x;
+                res.kf_oy               = base_oy - anc.anim_oy_852 + in.pos_y;
+            }
+            return res;
+        }
+        res.facts_has_keyframes = in.has_kf_xf;
+        res.facts_kf_affine_ok  = in.has_kf_xf && in.kf_is_affine;
+        if (in.has_kf_xf && in.kf_is_affine) {
+            if (in.kf_from_0834) {
+                // Bug A (verified @ 0x1423C7AF0..0x1423C7C29): outside AnimFolder, CSP renders
+                // M_0834(p + ox_854 - ox_852_self) at [layer+0x188] and composites [+0xB8] at [+0x180]+[+0x188],
+                // yielding canvas = M_0834(p + ox_854 - ox_852_self) + [layer+0x180].
+                res.node_xf    = in.local_xf;
+                res.node_xf.tx += static_cast<double>(in.pos_x);
+                res.node_xf.ty += static_cast<double>(in.pos_y);
+                res.use_kf_ox  = true;
+                res.kf_ox      = base_ox - (in.has_0852 ? in.ox_852 : 0);
+                res.kf_oy      = base_oy - (in.has_0852 ? in.oy_852 : 0);
+            } else {
+                res.node_xf = LayerAffine2x3::mul(anc.parent_xf, in.local_xf);
+            }
+        } else if (in.has_kf_xf && !in.kf_is_affine) {
+            res.clear_lazy_node_xf = in.kf_from_0834 || in.prop_83f;
+            res.node_xf            = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+        } else {
+            res.node_xf   = anc.parent_xf;
+            res.use_kf_ox = true;
+            res.kf_ox     = base_ox + in.pos_x;
+            res.kf_oy     = base_oy + in.pos_y;
+        }
+        return res;
+    }
+
+    res.node_xf = anc.parent_xf;
+    return res;
+}
+
 // ============================================================================
 // Live Telemetry Snapshot for Engine 82
 // ============================================================================
@@ -685,33 +879,60 @@ public:
     // Ready ONLY when every TileEntry backing the tile is clean (PWOffscreen::IsTileValid: empty dirty rect
     // AND [te+0x14] bit 28) at ANY LOD -> lock-free, zero CSP calls for clean static 3D/vector/text tiles.
     // kLazyAlwaysEnsure caches (keyframed / animated 3D) are additionally Stale until EnsureRendered ran
-    // for the current content generation (their clean bits may describe the previous frame).
+    // for the current (content_gen, tile_write_seq) covering THIS (stable_key, lod, tile) — never
+    // trusting a whole-layer bit across LOD switches or newly panned-in tiles.
     gp::TileState tile_state(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile) const noexcept override {
         if (!sd.is_lazy()) return gp::TileDataSource::tile_state(sd, lod, tile);
         if (tile.x < 0 || tile.y < 0 || !sd.tile_occupied_at_lod(lod.k, tile.x, tile.y)) return gp::TileState::Absent;
-        if ((sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u && !is_ensured(sd.stable_key)) return gp::TileState::Stale;
+        if ((sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u && !is_ensured(sd.stable_key, lod.k, tile)) return gp::TileState::Stale;
         return lazy_tile_clean(sd, lod.k, tile) ? gp::TileState::Ready : gp::TileState::Stale;
     }
 
     // UI thread only (between wait_preplan_done() and the next kick_async_preplan()).
-    void begin_mat_frame(uint64_t content_gen) noexcept {
-        if (content_gen == 0ULL || content_gen != ensured_gen_) {
-            ensured_keys_.clear();
-            ensured_gen_ = content_gen;
+    void begin_mat_frame(uint64_t content_gen, uint64_t tile_write_seq = 0ULL) noexcept {
+        if (content_gen == 0ULL || content_gen != ensured_gen_ ||
+            (tile_write_seq != 0ULL && tile_write_seq != ensured_tile_seq_)) {
+            ensured_rects_.clear();
+            ensured_gen_      = content_gen;
+            ensured_tile_seq_ = tile_write_seq;
         }
     }
+    void mark_ensured(uint64_t stable_key, uint8_t lod_k, int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1) noexcept {
+        if (tx1 <= tx0 || ty1 <= ty0) return;
+        for (const auto& r : ensured_rects_) {
+            if (r.key == stable_key && r.lod == lod_k &&
+                r.tx0 <= tx0 && r.ty0 <= ty0 && r.tx1 >= tx1 && r.ty1 >= ty1) {
+                return;
+            }
+        }
+        ensured_rects_.push_back(EnsuredRect{ stable_key, lod_k, tx0, ty0, tx1, ty1 });
+    }
+    // Wildcard overload (used by unit tests that ensure a whole surface).
     void mark_ensured(uint64_t stable_key) noexcept {
-        if (!is_ensured(stable_key)) ensured_keys_.push_back(stable_key);
+        mark_ensured(stable_key, 0xFFu, INT32_MIN / 2, INT32_MIN / 2, INT32_MAX / 2, INT32_MAX / 2);
+    }
+    bool is_ensured(uint64_t stable_key, uint8_t lod_k, gp::TileXY tile) const noexcept {
+        if (ensured_gen_ == 0ULL) return false;
+        for (const auto& r : ensured_rects_) {
+            if (r.key != stable_key) continue;
+            if (r.lod != 0xFFu && r.lod != lod_k) continue;
+            if (tile.x >= r.tx0 && tile.x < r.tx1 && tile.y >= r.ty0 && tile.y < r.ty1) return true;
+        }
+        return false;
     }
     bool is_ensured(uint64_t stable_key) const noexcept {
-        return ensured_gen_ != 0ULL &&
-               std::find(ensured_keys_.begin(), ensured_keys_.end(), stable_key) != ensured_keys_.end();
+        if (ensured_gen_ == 0ULL) return false;
+        for (const auto& r : ensured_rects_) {
+            if (r.key == stable_key) return true;
+        }
+        return false;
     }
     void clear_mat_state() noexcept {
-        ensured_keys_.clear();
-        ensured_keys_.shrink_to_fit();
-        ensured_gen_ = 0ULL;
-        mat_ctx_     = MatContext{};
+        ensured_rects_.clear();
+        ensured_rects_.shrink_to_fit();
+        ensured_gen_      = 0ULL;
+        ensured_tile_seq_ = 0ULL;
+        mat_ctx_          = MatContext{};
     }
 
     struct MatContext {
@@ -771,6 +992,8 @@ public:
     ) noexcept override {
         out_meta = gp::TileReadMeta{};
         if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+        // Never upload un-materialized / dirty CspLazy tiles into VRAM (keep last resident page instead).
+        if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
         uint8_t ds_src = 0u;
         if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) {
             fill_bgra_256(dst_bgra, dst_stride_px, 0u);
@@ -835,6 +1058,8 @@ public:
     ) noexcept override {
         out_meta = gp::MaskReadMeta{};
         if (!dst_a8 || dst_stride < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+        // Never upload un-materialized / dirty CspLazy mask tiles into VRAM.
+        if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
         uint8_t ds_src = 0u;
         if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) {
             const uint8_t da = sd.def_fill;
@@ -1383,9 +1608,15 @@ private:
     TeLockReadFn             fn_te_lock_read_   = nullptr;
     TeUnlockReadFn           fn_te_unlock_read_ = nullptr;
     const GpuTileEpochTable* epoch_tbl_         = nullptr;
+    struct EnsuredRect {
+        uint64_t key = 0ULL;
+        uint8_t  lod = 0u;
+        int32_t  tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+    };
     // PR 1C (UI thread writes only while no pre-plan worker runs; workers read):
-    std::vector<uint64_t>    ensured_keys_;
+    std::vector<EnsuredRect> ensured_rects_;
     uint64_t                 ensured_gen_       = 0ULL;
+    uint64_t                 ensured_tile_seq_  = 0ULL;
     MatContext               mat_ctx_{};
 };
 
@@ -1863,8 +2094,12 @@ private:
         int32_t  prop_2e     = 0;
         int32_t  prop_5de    = 0;
         int32_t  prop_640    = 0;
+        int32_t  prop_7d0    = 0; // Issue #113: Animation Folder flag (0x1424F3D50)
         int32_t  prop_7da    = 0;
+        int32_t  prop_83f    = 0; // Issue #113: CSP active keyframe rendering flag (own OR inherited ancestor)
         int32_t  prop_840    = 0;
+        bool     is_disabled_2d_camera = false; // 0x1424F71D0: HasProp(0x0A8C) && PropInt(0x0AA0) == 0
+        bool     has_0848    = false;           // untransformed raster source swapped from PropID 0x0848 / 0x006E
         bool     is_passthrough = false;
         bool     has_flag10     = false;
         void*    cb20           = nullptr;
@@ -1878,6 +2113,17 @@ private:
         bool     has_kf_xf      = false;
         bool     kf_is_affine   = false;
         bool     kf_from_0834   = false;
+        bool     kf_from_0064   = false;
+        bool     kf_from_0a8c   = false;
+        bool     has_0852       = false;
+        int32_t  ox_852         = 0;
+        int32_t  oy_852         = 0;
+        bool     has_0854       = false;
+        int32_t  ox_854         = 0;
+        int32_t  oy_854         = 0;
+        bool     has_cam_0a96   = false;
+        double   cam_0a96_x     = 0.0;
+        double   cam_0a96_y     = 0.0;
         double   kf_core[8]{};
         double   kf_angle       = 0.0;
         double   kf_submat[6]{};
@@ -1973,6 +2219,21 @@ private:
         __try {
             out_x = *reinterpret_cast<const int32_t*>(payload + 0);
             out_y = *reinterpret_cast<const int32_t*>(payload + 4);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool read_prop_point2d_seh(const uint8_t* layer, int32_t prop_id, double& out_x, double& out_y) noexcept {
+        const uint8_t* payload = nullptr;
+        if (!find_prop_payload_seh(layer, prop_id, payload) || !payload) return false;
+        __try {
+            const double x = *reinterpret_cast<const double*>(payload + 0);
+            const double y = *reinterpret_cast<const double*>(payload + 8);
+            if (!std::isfinite(x) || !std::isfinite(y)) return false;
+            out_x = x;
+            out_y = y;
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
@@ -2193,8 +2454,14 @@ private:
             fn_get_prop_int_(ml, 0x2E,  &p.prop_2e);
             fn_get_prop_int_(ml, 0x5DE, &p.prop_5de);
             fn_get_prop_int_(ml, 0x640, &p.prop_640);
+            fn_get_prop_int_(ml, 0x7D0, &p.prop_7d0);
             fn_get_prop_int_(ml, 0x7DA, &p.prop_7da);
+            fn_get_prop_int_(ml, 0x83F, &p.prop_83f);
             fn_get_prop_int_(ml, 0x840, &p.prop_840);
+            if (fn_has_prop_(ml, 0x0A8C) != 0) {
+                int32_t v_aa0 = 0;
+                p.is_disabled_2d_camera = (fn_get_prop_int_(ml, 0x0AA0, &v_aa0) == 0 || v_aa0 == 0);
+            }
             p.is_passthrough = (fn_is_passthrough_(ml) != 0);
             p.has_flag10     = (fn_has_flag_(ml, 0x10) != 0);
             if (p.has_flag10) {
@@ -2221,17 +2488,28 @@ private:
                 if (sp_fx.ptr || sp_fx.ctrl) fn_sp_dtor_(&sp_fx);
             }
 
-            if (p.prop_840 != 0 && !p.is_3d) {
+            // Issue #113 (verified @ 0x1425FD800 -> 0x1423C8160, 0x1423C9910, 0x1424F71D0):
+            // CSP sets PropID 0x083F = 1 on every active keyframed node AND on every descendant of an
+            // active keyframed folder / Animation Folder / enabled 2D Camera (leaving 0x0840 == 0 on forced
+            // children, and leaving 0x083F == 0 on disabled 2D Cameras). Read 0x0834 on 3D layers too,
+            // and swap raster source to untransformed 0x0848/0x0854 whenever 0x083F != 0 so children of
+            // keyframed folders are never double-transformed!
+            const bool read_kf_props = (p.prop_83f != 0) || (p.prop_840 != 0 && !p.is_disabled_2d_camera);
+            if (read_kf_props) {
                 BoostSharedPtr sp_xf{ nullptr, nullptr };
                 int32_t ok_xf = fn_get_prop_sp_(ml, 0x0834, &sp_xf);
                 const bool from_0834 = (ok_xf != 0 && sp_xf.ptr != nullptr);
-                if (!from_0834) {
+                bool from_0064 = false;
+                bool from_0a8c = false;
+                if (!from_0834 && !p.is_3d) {
                     if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
                     ok_xf = fn_get_prop_sp_(ml, 0x0064, &sp_xf);
+                    from_0064 = (ok_xf != 0 && sp_xf.ptr != nullptr);
                 }
-                if (ok_xf == 0 || !sp_xf.ptr) {
+                if (!from_0834 && !from_0064 && !p.is_3d && !p.is_disabled_2d_camera) {
                     if (sp_xf.ptr || sp_xf.ctrl) { fn_sp_dtor_(&sp_xf); sp_xf = { nullptr, nullptr }; }
                     ok_xf = fn_get_prop_sp_(ml, 0x0A8C, &sp_xf);
+                    from_0a8c = (ok_xf != 0 && sp_xf.ptr != nullptr);
                 }
                 if (ok_xf != 0 && sp_xf.ptr) {
                     const auto* xf = reinterpret_cast<const uint8_t*>(sp_xf.ptr);
@@ -2241,24 +2519,40 @@ private:
                     std::memcpy(p.kf_submat, xf + 0x2B0, sizeof(p.kf_submat));
                     p.has_kf_xf    = true;
                     p.kf_from_0834 = from_0834;
+                    p.kf_from_0064 = from_0064;
+                    p.kf_from_0a8c = from_0a8c;
                     if ((mode == 0 || mode == 1) && p.kf_core[3] == 0.0) {
                         p.kf_is_affine = true;
                     }
                 }
                 if (sp_xf.ptr || sp_xf.ctrl) fn_sp_dtor_(&sp_xf);
 
-                // Verified @ 0x1423C1EA4 & 0x14244F9D7: on 2D-keyframed layers (prop_840 != 0),
-                // [layer + 0xB8] is CSP's disposable transformed render cache, whereas PropID 0x0848
-                // (or 0x006E for Image Material) holds the immutable untransformed source PWOffscreenMipmap,
-                // and PropID 0x0854 holds its untransformed Point2i offset!
-                const uint8_t* orig_mip = nullptr;
-                if (read_prop_mipmap_seh(layer, 0x0848, orig_mip) ||
-                    read_prop_mipmap_seh(layer, 0x006E, orig_mip)) {
-                    p.mipmap = orig_mip;
-                    int32_t orig_ox = 0, orig_oy = 0;
-                    if (read_prop_point2i_seh(layer, 0x0854, orig_ox, orig_oy)) {
-                        p.layer_ox = orig_ox;
-                        p.layer_oy = orig_oy;
+                // Bug A (KF_RenderL0 0x1423C7AF0..0x1423C7C24): PropID 0x0852 holds the keyframe bbox origin
+                // (Rect4i topLeft) subtracted from PropID 0x0854 before applying 0x0834!
+                p.has_0852 = read_prop_point2i_seh(layer, 0x0852, p.ox_852, p.oy_852);
+                if (from_0a8c) {
+                    // Bug B (Cam2D_1 0x1424F667F): PropID 0x0A96 holds the 2D Camera center offset (Point2d).
+                    p.has_cam_0a96 = read_prop_point2d_seh(layer, 0x0A96, p.cam_0a96_x, p.cam_0a96_y);
+                }
+
+                // Verified @ 0x1423C3DC0 / 0x1423C3270 -> 0x1423C0E30 & KF_RenderL0/Mip (0x1423C78D0/0x1423C69B0):
+                // when PropID 0x083F != 0, [layer + 0xB8] is CSP's disposable transformed render cache,
+                // whereas PropID 0x0848 (or 0x006E when transforming via 0x0064) holds the untransformed
+                // source PWOffscreenMipmap, and PropID 0x0854 holds its untransformed Point2i offset!
+                if (!p.is_3d) {
+                    const uint8_t* orig_mip = nullptr;
+                    if (read_prop_mipmap_seh(layer, 0x0848, orig_mip) ||
+                        (from_0064 && read_prop_mipmap_seh(layer, 0x006E, orig_mip))) {
+                        p.mipmap   = orig_mip;
+                        p.has_0848 = true;
+                        int32_t orig_ox = 0, orig_oy = 0;
+                        if (read_prop_point2i_seh(layer, 0x0854, orig_ox, orig_oy)) {
+                            p.has_0854 = true;
+                            p.ox_854   = orig_ox;
+                            p.oy_854   = orig_oy;
+                            p.layer_ox = orig_ox;
+                            p.layer_oy = orig_oy;
+                        }
                     }
                 }
             }
@@ -2435,7 +2729,9 @@ private:
             const size_t total_t = static_cast<size_t>(l0.tiles_x) * static_cast<size_t>(l0.tiles_y);
             const size_t avail_t = (te_end && te_end >= l0.te_beg) ? (static_cast<size_t>(te_end - l0.te_beg) / 0x48u) : 0u;
             int32_t min_tx = l0.tiles_x, min_ty = l0.tiles_y, max_tx = -1, max_ty = -1;
-            if (sd.def_fill != 0u) {
+            // kLazyAlwaysEnsure layers (keyframed / ancestor-keyframed 3D, vector, text) may move into tiles
+            // whose Level-0 entry is still unallocated+clean from an earlier frame -> never cull via L0 occ.
+            if (sd.def_fill != 0u || (lazy && (sd.lazy_flags & gp::kLazyAlwaysEnsure) != 0u)) {
                 sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = l0.w; sd.bbox_y1 = l0.h;
                 out_occ = OccScan::All;
             } else if (avail_t >= total_t && occ_bits && total_t <= occ_cap_bits) {
@@ -2507,6 +2803,7 @@ private:
         gp::SurfaceDesc sd{};
         sd.stable_key = reinterpret_cast<uint64_t>(mipmap_or_off);
         sd.is_mask    = is_mask;
+        if (lazy) sd.lazy_flags = lazy->flags;
 
         // Size the bit scratch from the offscreen grid lazily: 64K tiles covers a 65535 px square canvas.
         static constexpr size_t kOccCapBits = 65536u;
@@ -2549,8 +2846,8 @@ private:
         std::vector<BoostSharedPtr> children;
         if (!copy_children_seh(rp.ch_beg, nch, children)) return false;
 
-        const LayerAffine2x3 id_xf = LayerAffine2x3::identity();
-        return walk_sibling_list(children, id_xf, 1, 0, ws);
+        E82AncKfContext root_anc{};
+        return walk_sibling_list(children, root_anc, 1, 0, ws);
     }
 
     static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<BoostSharedPtr>& out) noexcept {
@@ -2567,7 +2864,7 @@ private:
 
     bool walk_sibling_list(
         const std::vector<BoostSharedPtr>& siblings,
-        const LayerAffine2x3&              parent_xf,
+        const E82AncKfContext&             anc_kf,
         int                                depth,
         int                                scope_depth,
         WalkState&                         ws,
@@ -2610,6 +2907,55 @@ private:
             const bool is_folder = (nch > 0) || ((lp.is_fld & 1u) != 0u);
             const bool is_paper  = lp.has_flag10 && paper_cb20_ && (lp.cb20 == paper_cb20_);
 
+            const bool mask_on     = gp::is_mask_enabled(lp.vis, lp.flags);
+            const bool is_anim_fld = is_folder && (lp.prop_7d0 != 0);
+            E82NodeKfInputs kf_in{};
+            kf_in.is_folder             = is_folder;
+            kf_in.is_paper              = is_paper;
+            kf_in.is_special_lazy       = (lp.is_3d || lp.is_vector || lp.is_text);
+            kf_in.is_anim_folder        = is_anim_fld;
+            kf_in.is_disabled_2d_camera = lp.is_disabled_2d_camera;
+            kf_in.inactive_cel          = inactive_cel;
+            kf_in.mask_on               = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
+            kf_in.prop_840              = (lp.prop_840 != 0);
+            kf_in.prop_83f              = (lp.prop_83f != 0);
+            kf_in.has_kf_xf             = lp.has_kf_xf;
+            kf_in.kf_from_0834          = lp.kf_from_0834;
+            kf_in.kf_from_0064          = lp.kf_from_0064;
+            kf_in.kf_from_0a8c          = lp.kf_from_0a8c;
+            kf_in.kf_is_affine          = lp.kf_is_affine;
+            kf_in.has_0848              = lp.has_0848;
+            kf_in.has_0852              = lp.has_0852;
+            kf_in.ox_852                = lp.ox_852;
+            kf_in.oy_852                = lp.oy_852;
+            kf_in.has_0854              = lp.has_0854;
+            kf_in.ox_854                = lp.ox_854;
+            kf_in.oy_854                = lp.oy_854;
+            kf_in.pos_x                 = lp.off[0];
+            kf_in.pos_y                 = lp.off[1];
+            kf_in.cache_off_x           = lp.off[2];
+            kf_in.cache_off_y           = lp.off[3];
+            if (lp.has_kf_xf && lp.kf_is_affine) {
+                const LayerAffine2x3 raw_xf = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
+                if (lp.kf_from_0a8c) {
+                    // Bug B (Cam2D_1 0x1424F6610): 2D Camera 0x0A8C is camera->canvas; invert to canvas->camera
+                    // and add (PropID(0x0A96) - 0.5 * canvas_wh) when 0x0A96 is present.
+                    LayerAffine2x3 cam_inv{};
+                    if (raw_xf.invert(cam_inv)) {
+                        if (lp.has_cam_0a96) {
+                            cam_inv.tx += lp.cam_0a96_x - 0.5 * static_cast<double>(ws.scene->canvas_w);
+                            cam_inv.ty += lp.cam_0a96_y - 0.5 * static_cast<double>(ws.scene->canvas_h);
+                        }
+                        kf_in.local_xf = cam_inv;
+                    } else {
+                        kf_in.kf_is_affine = false;
+                    }
+                } else {
+                    kf_in.local_xf = raw_xf;
+                }
+            }
+            const E82NodeKfResult kf_res = resolve_e82_node_kf_state(kf_in, anc_kf);
+
             // ---- Single rejection site: gp::plan_layer (gp_lower.hpp) ----
             gp::LayerFacts facts{};
             facts.stage            = gp::PlanStage::Header;
@@ -2618,6 +2964,7 @@ private:
             facts.inactive_cel     = inactive_cel;
             facts.has_layer_fx_5de   = (lp.prop_5de != 0);
             facts.folder_layer_color = is_folder && lp.cz.layer_color_on; // PR 1D: folder Layer Color -> Stock
+            facts.folder_kf_mask     = kf_res.facts_folder_kf_mask;       // Issue #113: keyframed folder mask -> Stock
             facts.has_prop_640     = (lp.prop_640 != 0);
             facts.is_3d            = lp.is_3d;
             facts.is_vector        = lp.is_vector;
@@ -2629,12 +2976,11 @@ private:
             // Skip non-visual Audio/Guide tracks BEFORE checking keyframes/blend!
             facts.is_nonvisual     = !is_folder && !is_paper && !lp.mipmap && !lp.off88 && !lp.mask_98 && !lp.mask_c8 &&
                                      !lp.has_flag10 && lp.cb50 == nullptr && !lp.is_fx_prop;
-            facts.has_keyframes    = (lp.prop_840 != 0);
-            facts.kf_affine_ok     = lp.has_kf_xf && lp.kf_is_affine;
+            facts.has_keyframes    = kf_res.facts_has_keyframes;
+            facts.kf_affine_ok     = kf_res.facts_kf_affine_ok;
             facts.blend_supported  = gp::is_blend_mode_supported(lp.blend_mode);
             facts.blend_mode       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
-            const bool mask_on     = gp::is_mask_enabled(lp.vis, lp.flags);
-            facts.has_enabled_mask = mask_on && (lp.mask_c8 != nullptr || lp.mask_98 != nullptr);
+            facts.has_enabled_mask = kf_in.mask_on;
             auto pack_rej_flags = [&](bool is_lz, bool lz_mask, bool wxf) noexcept -> uint32_t {
                 uint32_t fl = 0u;
                 if (ws.census_all_cels)      fl |= (1u << 0);
@@ -2660,8 +3006,13 @@ private:
                 if (lz_mask)                 fl |= (1u << 20);
                 if (mask_materializer_ok_)   fl |= (1u << 21);
                 if (wxf)                     fl |= (1u << 22);
-                if (!parent_xf.is_identity()) fl |= (1u << 23);
+                if (!anc_kf.parent_xf.is_identity()) fl |= (1u << 23);
                 if (is_lz)                   fl |= (1u << 24);
+                if (lp.prop_83f != 0)        fl |= (1u << 25);
+                if (lp.has_0848)             fl |= (1u << 26);
+                if (anc_kf.in_anim_folder || is_anim_fld) fl |= (1u << 27);
+                if (lp.is_disabled_2d_camera) fl |= (1u << 28);
+                if (anc_kf.anc_kf_active)    fl |= (1u << 29);
                 return fl;
             };
             auto apply_plan = [&](const gp::LayerPlan& pl, uint8_t branch, bool is_lz = false, bool lz_mask = false, bool wxf = false,
@@ -2715,19 +3066,10 @@ private:
                 return reject_lazy(3u, lazy_mask);
             }
 
-            LayerAffine2x3 node_xf = parent_xf;
-            if (plan.xform == gp::XformKind::Affine && !is_lazy) {
-                const LayerAffine2x3 la = LayerAffine2x3::from_csp_resizable_info(lp.kf_core, lp.kf_angle, lp.kf_submat);
-                if (lp.kf_from_0834) {
-                    // CSP PropID 0x0834 already holds the cumulative world-space keyframe matrix
-                    // (ancestor keyframed folders composed with this layer's local transform).
-                    node_xf = la;
-                } else if (!la.is_identity()) {
-                    node_xf = LayerAffine2x3::mul(parent_xf, la);
-                }
-            } else if (is_lazy && plan.xform == gp::XformKind::RenderCache && lp.kf_from_0834) {
-                // PropID 0x0834 is cumulative world-space, so CSP's [+0xB8]/[+0xC8] RenderCache already
-                // incorporates ancestor folder transforms — no residual world transform to apply.
+            LayerAffine2x3 node_xf = kf_res.node_xf;
+            if (is_lazy && plan.xform == gp::XformKind::RenderCache && kf_res.clear_lazy_node_xf) {
+                // CSP's 0x1423C9910 bakes either this layer's cumulative 0x0834 or the enclosing Animation
+                // Folder's 0x0834 directly into [+0xB8]/[+0xC8] during EnsureRendered/EnsureMask.
                 node_xf = LayerAffine2x3::identity();
             }
 
@@ -2735,7 +3077,7 @@ private:
                 if (is_folder && nch > 0) {
                     std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, scope_depth, ws, /*in_inactive_cel=*/true)) return false;
+                    if (!walk_sibling_list(sub_ch, kf_res.child_ctx, depth + 1, scope_depth, ws, /*in_inactive_cel=*/true)) return false;
                 } else if (!is_folder && !is_paper) {
                     // Static leaf eligibility check for inactive cels / children of inactive cel folders
                     // without registering surfaces or inflating layers_visible (I-CENSUS-PURE).
@@ -2793,7 +3135,7 @@ private:
             bool mask_fmt_bad = false;
             uint32_t mask_bad_fmt = 0u;
             int32_t lazy_mox = lp.mask_ox, lazy_moy = lp.mask_oy;
-            const uint8_t lazy_flags = (lp.prop_840 != 0) ? gp::kLazyAlwaysEnsure : 0u;
+            const uint8_t lazy_flags = kf_res.lazy_always_ensure ? gp::kLazyAlwaysEnsure : 0u;
             if (lazy_mask) {
                 // [layer+0xC8] placed exactly where EnsureMask puts it ([+0x180] + [+0x190] + [+0x198]).
                 lazy_mox = gp::lazy_mask_origin(lp.off[0], lp.off[2], lp.off[4], lp.off[6]);
@@ -2888,7 +3230,7 @@ private:
                     std::vector<BoostSharedPtr> sub_ch;
                     if (!copy_children_seh(lp.ch_beg, nch, sub_ch)) return false;
                     const int next_scope = pushes_scope ? (scope_depth + 1) : scope_depth;
-                    if (!walk_sibling_list(sub_ch, node_xf, depth + 1, next_scope, ws, /*in_inactive_cel=*/false)) return false;
+                    if (!walk_sibling_list(sub_ch, kf_res.child_ctx, depth + 1, next_scope, ws, /*in_inactive_cel=*/false)) return false;
                 }
                 ws.scene->layers[fidx].subtree_end = static_cast<uint32_t>(ws.scene->layers.size());
                 continue;
@@ -2966,8 +3308,8 @@ private:
             ls.color    = c_sid;
             ls.mask[0]  = m0_sid;
             ls.mask[1]  = m1_sid;
-            ls.ox       = is_lazy ? lp.cache_ox : lp.layer_ox;
-            ls.oy       = is_lazy ? lp.cache_oy : lp.layer_oy;
+            ls.ox       = is_lazy ? lp.cache_ox : (kf_res.use_kf_ox ? kf_res.kf_ox : lp.layer_ox);
+            ls.oy       = is_lazy ? lp.cache_oy : (kf_res.use_kf_ox ? kf_res.kf_oy : lp.layer_oy);
             ls.mox      = lazy_mask ? lazy_mox : lp.mask_ox;
             ls.moy      = lazy_mask ? lazy_moy : lp.mask_oy;
             facts.stage            = gp::PlanStage::Final;
@@ -3137,6 +3479,11 @@ public:
 
     // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)
     // and the log sink for I-SEH-LATCH trips.
+    using WindowInvalidateFn = void (*)(HWND, const RECT*) noexcept;
+    void set_window_invalidate_fn(WindowInvalidateFn fn) noexcept {
+        window_invalidate_fn_ = fn;
+    }
+
     void set_materialize_ctx_hooks(gp::MatCtxHooks hooks, gp::CspSandbox::LogFn log) noexcept {
         mat_hooks_   = hooks;
         sandbox_log_ = log;
@@ -3266,7 +3613,7 @@ public:
                 clear_lazy_session_state();
                 return false;
             }
-            if (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_ && (now_ms - stop_stamp_ms_) > 250ULL) {
+            if (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_ && (now_ms - stop_stamp_ms_) > 800ULL) {
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettleTimeout, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
@@ -3277,13 +3624,15 @@ public:
                 clear_lazy_session_state();
 
                 // Paint a fresh full-scope stock CPU frame BEHIND the still-mounted DComp overlay,
-                // flush GDI + DWM, then detach cleanly with zero stale-canvas flash!
+                // inserting `sc` into CSP's internal PWWindow dirty rect list (+0x238) BEFORE RedrawWindow
+                // so PWWindow::OnPaint actually invokes CanvasViewRenderer::Paint over the full scope!
                 HWND h = presenter.active_hwnd();
                 if (!h || !IsWindow(h)) h = main_hwnd;
                 const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
                 bool repainted_behind = false;
                 if (h && IsWindow(h)) {
                     in_timeout_redraw_ = true;
+                    invalidate_canvas_window(h, sc);
                     if (!sc.empty()) {
                         RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
                         repainted_behind = (::RedrawWindow(h, &r, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE) != FALSE);
@@ -3462,7 +3811,8 @@ public:
         clear_doc_te_bloom();
         session_fallback_doc_ = 0ULL;
         interactive_mode_.store(0u, std::memory_order_relaxed);
-        clear_lazy_session_state();
+        // Keep ensured_rects_ keyed by (content_gen, tile_write_seq) across idle/settle so chained
+        // pan/zoom/rotate strokes on an unchanged frame skip redundant EnsureRendered calls!
         release_adjust_session_state(); // PR 2A I-TEARDOWN: probe scratch dies on the UI thread
         last_logged_rej_key_ = 0ULL;
         rej_log_count_       = 0u;
@@ -3470,15 +3820,11 @@ public:
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-        stop_stamp_ms_ = GetTickCount64();
+        stop_stamp_ms_        = GetTickCount64();
+        last_settle_reinv_ms_ = stop_stamp_ms_;
         if (eff.invalidate_canvas && main_hwnd && IsWindow(main_hwnd)) {
-            const D3D11FlipRect sc = presenter.scope_rect();
-            if (!sc.empty()) {
-                RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                InvalidateRect(main_hwnd, &r, FALSE);
-            } else {
-                InvalidateRect(main_hwnd, nullptr, FALSE);
-            }
+            const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+            invalidate_canvas_window(main_hwnd, sc);
         } else if (eff.release_lease) {
             presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
         }
@@ -3681,14 +4027,17 @@ public:
                 }
                 expected_settle_off_   = snap.vp.window_off;
                 out_expect_settle_blit = true;
-            } else if (snap.is_main_view) {
+            } else if (snap_ok && snap.is_main_view) {
                 // Partial dirty_cli_rect (cursor ring / ruler strip / hover): keep DComp mounted and
-                // ensure the full scope is invalidated so stale pre-gesture pixels are never exposed!
+                // rate-limit full-scope re-invalidation so cursor/hover paints never spin in a 200+ loop!
                 stats.settle_partial_skips.fetch_add(1, std::memory_order_relaxed);
-                HWND h = presenter.active_hwnd();
-                if (h && IsWindow(h) && !sc.empty()) {
-                    RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                    ::InvalidateRect(h, &r, FALSE);
+                const uint64_t now_ms = GetTickCount64();
+                if ((now_ms - last_settle_reinv_ms_) >= 200ULL) {
+                    last_settle_reinv_ms_ = now_ms;
+                    HWND h = presenter.active_hwnd();
+                    if (h && IsWindow(h) && !sc.empty()) {
+                        invalidate_canvas_window(h, sc);
+                    }
                 }
             }
             return PaintVerdict::FallbackStock;
@@ -3706,7 +4055,6 @@ public:
                 clear_doc_te_bloom();
                 session_fallback_doc_ = 0ULL;
                 interactive_mode_.store(0u, std::memory_order_relaxed);
-                clear_lazy_session_state();
                 release_adjust_session_state();
                 last_logged_rej_key_ = 0ULL;
                 rej_log_count_       = 0u;
@@ -3797,6 +4145,7 @@ public:
             session_.doc_id = doc_id;
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         } else if (session_.doc_id != 0ULL && session_.doc_id != doc_id) {
+            clear_lazy_session_state();
             fallback_to_stock(doc_id, presenter);
             return PaintVerdict::FallbackStock;
         }
@@ -4010,7 +4359,7 @@ public:
 
             if (!win.empty() && !scene_scratch_.lazy.empty()) {
                 // PR 1C (I-UI-ORDER): between wait_preplan_done() above and the next kick_async_preplan().
-                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq)) {
+                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode)) {
                     fallback_to_stock(doc_id, presenter);
                     return PaintVerdict::FallbackStock;
                 }
@@ -4178,13 +4527,32 @@ public:
                 // Issue #111 P0: defer detach until AFTER EndPaint + GdiFlush() + DwmFlush()!
                 pending_settle_repaint_ = false;
                 pending_settle_detach_.store(true, std::memory_order_release);
+                if (blit_hwnd && IsWindow(blit_hwnd)) {
+                    ::PostMessageW(blit_hwnd, WM_NULL, 0, 0);
+                }
             }
             return;
         }
         if ((session_.phase == gp::SessionPhase::SettlePaint || session_.phase == gp::SessionPhase::SettleBlit) &&
-            stop_stamp_ms_ > 0ULL && (GetTickCount64() - stop_stamp_ms_) > 250ULL) {
-            pending_settle_repaint_ = true;
-            pending_settle_detach_.store(true, std::memory_order_release);
+            stop_stamp_ms_ > 0ULL) {
+            const uint64_t now_ms  = GetTickCount64();
+            const uint64_t elapsed = (now_ms >= stop_stamp_ms_) ? (now_ms - stop_stamp_ms_) : 0ULL;
+            if (elapsed >= 1500ULL) {
+                // Emergency ceiling: never leave the DComp overlay stuck forever if CSP stopped painting.
+                pending_settle_repaint_ = true;
+                pending_settle_detach_.store(true, std::memory_order_release);
+                if (blit_hwnd && IsWindow(blit_hwnd)) {
+                    ::PostMessageW(blit_hwnd, WM_NULL, 0, 0);
+                }
+            } else if (elapsed > 250ULL && (now_ms - last_settle_reinv_ms_) >= 200ULL) {
+                // Keep DComp mounted while re-invalidating the full scope via PWWindow::InvalidateRect
+                // so CSP paints fresh pixels over its pre-pan window buffer before we ever detach.
+                last_settle_reinv_ms_ = now_ms;
+                HWND h = presenter.active_hwnd();
+                if (h && IsWindow(h) && !sc.empty()) {
+                    invalidate_canvas_window(h, sc);
+                }
+            }
         }
     }
 
@@ -4696,7 +5064,8 @@ private:
     // within gpu_playback_mat_budget_ms (>= 1 coalesced call), then invalidates everything the callee may
     // have rewritten and rebuilds the scene from fresh TileEntry tables. Returns false -> Stock frame.
     bool materialize_lazy_for_paint(const CspSceneReader::ViewSnapshot& snap, const gp::ViewWindow& win,
-                                    uint64_t content_gen, uint64_t tile_write_seq) noexcept {
+                                    uint64_t content_gen, uint64_t tile_write_seq,
+                                    InteractiveMode req_mode = InteractiveMode::Playback) noexcept {
         stats.gp_lazy_frames.fetch_add(1, std::memory_order_relaxed);
         stats.gp_lazy_layers_last.store(static_cast<uint32_t>(scene_scratch_.lazy.size()), std::memory_order_relaxed);
         if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
@@ -4707,7 +5076,7 @@ private:
             stats.gp_mat_refusals_total.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        tile_src_.begin_mat_frame(content_gen);
+        tile_src_.begin_mat_frame(content_gen, tile_write_seq);
         gp::collect_lazy_reqs(scene_scratch_, surf_scratch_, win, tile_src_, mat_reqs_);
         if (mat_reqs_.empty()) {
             stats.gp_lazy_clean_frames.fetch_add(1, std::memory_order_relaxed); // clean fast path: 0 CSP calls
@@ -4718,7 +5087,12 @@ private:
         mc.scene         = &scene_scratch_;
         mc.surfaces      = &surf_scratch_;
         mc.mask_renderer = has_composite_renderer(snap.layer_ren) ? snap.layer_ren : nullptr;
-        mc.budget_us     = std::max<uint32_t>(1u, mat_budget_ms_cfg_) * 1000u;
+        // Static PanZoom frames are cached and reused across dozens/hundreds of gesture frames: grant a
+        // generous one-shot budget so all visible lazy layers materialize cleanly on Frame 1 (0 deferral).
+        const uint32_t budget_ms = (req_mode == InteractiveMode::PanZoom)
+            ? std::max<uint32_t>(mat_budget_ms_cfg_, 80u)
+            : std::max<uint32_t>(1u, mat_budget_ms_cfg_);
+        mc.budget_us     = budget_ms * 1000u;
         tile_src_.set_mat_context(mc);
         const gp::MaterializeResult res = tile_src_.materialize(*tok, std::span<const gp::MaterializeReq>(mat_reqs_));
         tile_src_.set_mat_context(CspTileDataSource::MatContext{});
@@ -4733,11 +5107,11 @@ private:
         }
         if (res.touched.empty()) return true; // everything deferred: Stale tiles show last pixels, frame inexact
 
-        // I-MAT-INVAL: evict touched surfaces from surface_cache_, then rebuild the scene so every level /
-        // TileEntry table is re-read after CSP (re)rendered, and bump the epoch of every touched entry.
+        // I-MAT-INVAL: evict touched surfaces from surface_cache_, record exact (key, lod, rect) ensured
+        // coverage, rebuild the scene from fresh TileEntry tables, and bump touched entry epochs.
         for (const auto& t : res.touched) {
             scene_reader_.evict_surface_cache_key(t.stable_key);
-            tile_src_.mark_ensured(t.stable_key);
+            tile_src_.mark_ensured(t.stable_key, t.lod.k, t.tx0, t.ty0, t.tx1, t.ty1);
         }
         uint32_t l_tot = 0u, l_vis = 0u;
         if (!scene_reader_.build_scene(snap.canvas_model, snap.root_layer, snap.layer_ren,
@@ -4806,12 +5180,7 @@ private:
                     HWND h = presenter.active_hwnd();
                     const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
                     if (h && IsWindow(h)) {
-                        if (!sc.empty()) {
-                            RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
-                            ::InvalidateRect(h, &r, FALSE);
-                        } else {
-                            ::InvalidateRect(h, nullptr, FALSE);
-                        }
+                        invalidate_canvas_window(h, sc);
                     }
                 }
             } else {
@@ -5052,6 +5421,23 @@ private:
     int32_t                   last_rendered_org_x_       = 0; // FrameWindow origin of last_rendered_srv_
     int32_t                   last_rendered_org_y_       = 0;
     bool                      last_rendered_exact_       = false;
+    void invalidate_canvas_window(HWND h, const D3D11FlipRect& sc) const noexcept {
+        if (!h || !IsWindow(h)) return;
+        RECT r{};
+        const RECT* rp = nullptr;
+        if (!sc.empty()) {
+            r = RECT{ sc.x0, sc.y0, sc.x1, sc.y1 };
+            rp = &r;
+        }
+        if (window_invalidate_fn_) {
+            window_invalidate_fn_(h, rp);
+        } else {
+            ::InvalidateRect(h, rp, FALSE);
+        }
+    }
+
+    uint64_t                  last_settle_reinv_ms_      = 0ULL;
+    WindowInvalidateFn        window_invalidate_fn_      = nullptr;
     // P1-15 per-document composite LOD cap (deepest native CSP mip over color surfaces).
     uint64_t                  doc_max_mip_doc_           = 0ULL;
     uint8_t                   doc_max_mip_               = gp::kMaxLod;

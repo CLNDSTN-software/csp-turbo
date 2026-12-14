@@ -222,6 +222,32 @@ struct GpuRecordedOverlayRect {
     void*    target_off;
 };
 
+// Bug K (Issue #113): Decide whether PWCanvasGuideObjectView::Draw's m_dirty_rect (+0x264) and
+// m_prev_drawn_bbox (+0x254) must be forced to full offscreen bounds.
+struct GuideViewDirtyFixup {
+    bool set_prev_full  = false;
+    bool set_dirty_full = false;
+};
+
+inline GuideViewDirtyFixup compute_guide_view_dirty_fixup(
+    bool          gpu_vp_active,
+    const int32_t dirty_rc[4],
+    bool          matches_dirty_ov,
+    bool          matches_known_ov
+) noexcept {
+    GuideViewDirtyFixup out{};
+    if (!gpu_vp_active) {
+        if (matches_dirty_ov) {
+            out.set_prev_full  = true;
+            out.set_dirty_full = true;
+        }
+    } else if (matches_known_ov && dirty_rc &&
+               (dirty_rc[0] >= dirty_rc[2] || dirty_rc[1] >= dirty_rc[3])) {
+        out.set_dirty_full = true;
+    }
+    return out;
+}
+
 // Pure testable 4-strip perimeter splitter for `up \setminus inner`.
 // Returns count of non-empty strips in [0..4].
 inline int compute_d3d11_perimeter_strips(
@@ -283,7 +309,11 @@ struct ViewMap {
         for (int i = 0; i < 6; ++i) vm.m[i] = p.matrix6[i];
         vm.ms        = p.mip_scale;
         vm.hc        = (p.half_px_center != 0) ? 0.5 : 0.0;
-        vm.post      = (p.half_px_center != 0) ? 0.0 : 0.5;
+        // Bug D (verified @ CSP CVR_Ctor 0x142506B62 & ViewportBilinearResample 0x1434C4A80):
+        // ViewMap always produces exact CSP canvas coords (post = 0.0) so bounds checks and
+        // nearest-neighbor floor(u) never shift by 0.5 canvas px; D3D11 linear texel-center
+        // bias is applied strictly to g_sam_tri via cb.checker_a[3]!
+        vm.post      = 0.0;
         vm.dpi       = (p.dpi_scale > 0.0 && std::isfinite(p.dpi_scale)) ? p.dpi_scale : 1.0;
         vm.bias_x    = p.view_bias_x;
         vm.bias_y    = p.view_bias_y;
@@ -940,6 +970,135 @@ public:
         recorded_lines_.clear();
         recorded_rects_.clear();
     }
+
+    // Purge any uncommitted lines/rects previously recorded onto an overlay offscreen when CSP re-clears
+    // that slot within the same WM_PAINT pass, preserving any earlier passes already committed onto window_off.
+    void purge_gpu_overlay_slot(void* target_off) noexcept {
+        if (!target_off) return;
+        recorded_lines_.erase(
+            std::remove_if(recorded_lines_.begin(), recorded_lines_.end(),
+                           [target_off](const GpuRecordedOverlayLine& ln) { return ln.target_off == target_off; }),
+            recorded_lines_.end());
+        recorded_rects_.erase(
+            std::remove_if(recorded_rects_.begin(), recorded_rects_.end(),
+                           [target_off](const GpuRecordedOverlayRect& rc) { return rc.target_off == target_off; }),
+            recorded_rects_.end());
+    }
+
+    // Bug J (Issue #113): Bake & commit all uncommitted overlay lines/rects targeting `src_off` onto
+    // `window_off` at the moment CSP calls PWOffscreen::CompositeRect(window_off, ..., src_off, ..., opacity).
+    // 1. Deduplicates identical uncommitted segments on `src_off` (keeping the latest) to match CSP's
+    //    overwrite rasterization onto its scratch overlay buffer instead of double-blending overlapping edges.
+    // 2. Bakes (dx, dy), composite dst clip rect, and exact CSP 0..256 opacity (`(a * op) >> 8`), and
+    //    reassigns `target_off = window_off` so reusing `src_off` in a subsequent ClearRect/CompositeRect
+    //    pass within the same frame neither erases this pass nor overwrites its opacity!
+    void commit_gpu_overlay_slot(
+        void*   src_off,
+        int32_t dx,
+        int32_t dy,
+        int32_t dst_x0,
+        int32_t dst_y0,
+        int32_t dst_x1,
+        int32_t dst_y1,
+        int32_t opacity_256,
+        void*   window_off
+    ) noexcept {
+        if (!src_off || !window_off || src_off == window_off) return;
+        if (opacity_256 <= 0 || dst_x1 <= dst_x0 || dst_y1 <= dst_y0) {
+            purge_gpu_overlay_slot(src_off);
+            return;
+        }
+        auto scale_alpha = [opacity_256](uint32_t a0) noexcept -> uint32_t {
+            if (opacity_256 >= 256) return a0;
+            return (a0 * static_cast<uint32_t>(opacity_256)) >> 8;
+        };
+
+        // 1. Deduplicate identical uncommitted lines on src_off (keep the LAST occurrence).
+        auto same_seg = [](const GpuRecordedOverlayLine& a, const GpuRecordedOverlayLine& b) noexcept -> bool {
+            if (std::fabs(a.half_w - b.half_w) > 0.05f) return false;
+            if (a.cx0 != b.cx0 || a.cy0 != b.cy0 || a.cx1 != b.cx1 || a.cy1 != b.cy1) return false;
+            const bool fwd = (std::fabs(a.x0 - b.x0) < 0.25f && std::fabs(a.y0 - b.y0) < 0.25f &&
+                              std::fabs(a.x1 - b.x1) < 0.25f && std::fabs(a.y1 - b.y1) < 0.25f);
+            const bool rev = (std::fabs(a.x0 - b.x1) < 0.25f && std::fabs(a.y0 - b.y1) < 0.25f &&
+                              std::fabs(a.x1 - b.x0) < 0.25f && std::fabs(a.y1 - b.y0) < 0.25f);
+            return fwd || rev;
+        };
+        const size_t n_lines = recorded_lines_.size();
+        size_t w_line = 0u;
+        for (size_t i = 0u; i < n_lines; ++i) {
+            auto ln = recorded_lines_[i];
+            if (ln.target_off != src_off) {
+                recorded_lines_[w_line++] = ln;
+                continue;
+            }
+            bool shadowed = false;
+            for (size_t j = i + 1u; j < n_lines; ++j) {
+                if (recorded_lines_[j].target_off == src_off && same_seg(ln, recorded_lines_[j])) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (shadowed) continue;
+
+            const uint32_t a0 = (ln.rgba >> 24) & 0xFFu;
+            const uint32_t a1 = scale_alpha(a0);
+            if (a1 == 0u) continue;
+            const int32_t ncx0 = std::max<int32_t>(ln.cx0 + dx, dst_x0);
+            const int32_t ncy0 = std::max<int32_t>(ln.cy0 + dy, dst_y0);
+            const int32_t ncx1 = std::min<int32_t>(ln.cx1 + dx, dst_x1);
+            const int32_t ncy1 = std::min<int32_t>(ln.cy1 + dy, dst_y1);
+            if (ncx1 <= ncx0 || ncy1 <= ncy0) continue;
+
+            ln.x0 += static_cast<float>(dx);
+            ln.y0 += static_cast<float>(dy);
+            ln.x1 += static_cast<float>(dx);
+            ln.y1 += static_cast<float>(dy);
+            ln.cx0 = ncx0; ln.cy0 = ncy0; ln.cx1 = ncx1; ln.cy1 = ncy1;
+            ln.rgba = (ln.rgba & 0x00FFFFFFu) | (a1 << 24);
+            ln.target_off = window_off;
+            recorded_lines_[w_line++] = ln;
+        }
+        recorded_lines_.resize(w_line);
+
+        // 2. Deduplicate identical uncommitted rects on src_off (keep the LAST occurrence) and bake.
+        const size_t n_rects = recorded_rects_.size();
+        size_t w_rect = 0u;
+        for (size_t i = 0u; i < n_rects; ++i) {
+            auto rc = recorded_rects_[i];
+            if (rc.target_off != src_off) {
+                recorded_rects_[w_rect++] = rc;
+                continue;
+            }
+            bool shadowed = false;
+            for (size_t j = i + 1u; j < n_rects; ++j) {
+                const auto& o = recorded_rects_[j];
+                if (o.target_off == src_off &&
+                    o.x0 == rc.x0 && o.y0 == rc.y0 && o.x1 == rc.x1 && o.y1 == rc.y1) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (shadowed) continue;
+
+            const uint32_t a0 = (rc.rgba >> 24) & 0xFFu;
+            const uint32_t a1 = scale_alpha(a0);
+            if (a1 == 0u) continue;
+            const int32_t nx0 = std::max<int32_t>(rc.x0 + dx, dst_x0);
+            const int32_t ny0 = std::max<int32_t>(rc.y0 + dy, dst_y0);
+            const int32_t nx1 = std::min<int32_t>(rc.x1 + dx, dst_x1);
+            const int32_t ny1 = std::min<int32_t>(rc.y1 + dy, dst_y1);
+            if (nx1 <= nx0 || ny1 <= ny0) continue;
+
+            rc.x0 = nx0; rc.y0 = ny0; rc.x1 = nx1; rc.y1 = ny1;
+            rc.rgba = (rc.rgba & 0x00FFFFFFu) | (a1 << 24);
+            rc.target_off = window_off;
+            recorded_rects_[w_rect++] = rc;
+        }
+        recorded_rects_.resize(w_rect);
+    }
+
+    const std::vector<GpuRecordedOverlayLine>& recorded_overlay_lines() const noexcept { return recorded_lines_; }
+    const std::vector<GpuRecordedOverlayRect>& recorded_overlay_rects() const noexcept { return recorded_rects_; }
 
     bool record_gpu_overlay_rect(
         int32_t x0, int32_t y0, int32_t x1, int32_t y1,
@@ -2250,10 +2409,11 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         return float4(1.0, 1.0, 1.0, 1.0); // blank-white view (+0x1330)
     }
     float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
-    // Issue #111 P1-3: clamp interior UV + use analytical affine gradients so early-return border
-    // quads never corrupt 2x2 ddx/ddy mip selection and linear taps never pull (0,0,0,0) padding!
-    float u_c = clamp(u, 0.5, max(0.5, geom2.x - 0.5));
-    float v_c = clamp(v, 0.5, max(0.5, geom2.y - 0.5));
+    // Issue #111 P1-3 + Bug D: bounds check and g_sam_pt use raw CSP canvas coords (u, v);
+    // g_sam_tri adds checker_a.w (D3D11 texel-center / AreaBox midpoint bias when half_px_center == 0)
+    // and clamps to [0.5, canvas - 0.5] with analytical affine gradients so border quads never bleed!
+    float u_c = clamp(u + checker_a.w, 0.5, max(0.5, geom2.x - 0.5));
+    float v_c = clamp(v + checker_a.w, 0.5, max(0.5, geom2.y - 0.5));
     float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
     float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
     float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
@@ -2542,12 +2702,19 @@ public:
         cb.surround_rgb[0] = static_cast<float>(p.surround_rgb[0]) * (1.0f / 255.0f);
         cb.surround_rgb[1] = static_cast<float>(p.surround_rgb[1]) * (1.0f / 255.0f);
         cb.surround_rgb[2] = static_cast<float>(p.surround_rgb[2]) * (1.0f / 255.0f);
-        // Nearest-neighbor pixel-crisp sampling when >= 2 client px per canvas px, smooth trilinear otherwise
-        cb.surround_rgb[3] = ((p.zoom_scale / vm.dpi) >= 2.0) ? 1.0f : 0.0f;
+        // Nearest-neighbor pixel-crisp sampling only when unrotated AND >= 2 client px per canvas px;
+        // rotated zoomed-in views stay smooth trilinear to eliminate staircase jaggies.
+        const bool is_unrotated = (std::fabs(vm.du_dy()) < 1e-6 && std::fabs(vm.dv_dx()) < 1e-6);
+        cb.surround_rgb[3] = (is_unrotated && (p.zoom_scale / vm.dpi) >= 2.0) ? 1.0f : 0.0f;
         cb.checker_a[0]    = static_cast<float>(p.checker_a_rgb[0]) * (1.0f / 255.0f);
         cb.checker_a[1]    = static_cast<float>(p.checker_a_rgb[1]) * (1.0f / 255.0f);
         cb.checker_a[2]    = static_cast<float>(p.checker_a_rgb[2]) * (1.0f / 255.0f);
-        cb.checker_a[3]    = 1.0f;
+        // Bug D: D3D11 linear texel-center / AreaBox midpoint bias for g_sam_tri when half_px_center == 0.
+        const double step_px = vm.texels_per_px();
+        const double lin_bias = (p.half_px_center != 0)
+            ? 0.0
+            : std::max(0.5 * vm.ms, 0.5 * step_px);
+        cb.checker_a[3]    = static_cast<float>(lin_bias);
         cb.checker_b[0]    = static_cast<float>(p.checker_b_rgb[0]) * (1.0f / 255.0f);
         cb.checker_b[1]    = static_cast<float>(p.checker_b_rgb[1]) * (1.0f / 255.0f);
         cb.checker_b[2]    = static_cast<float>(p.checker_b_rgb[2]) * (1.0f / 255.0f);
