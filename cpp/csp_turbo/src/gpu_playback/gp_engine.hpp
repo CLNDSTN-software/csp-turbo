@@ -327,6 +327,16 @@ public:
     // Check if (sid, lod, tile) is resident and valid against live TileIdentity!
     TilePageFacts resolve_color(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
         TilePageFacts out = resolve_color_resident(sid, want_lod, tile);
+        // PR 3B (PagePool-first): a ProxyFx page is valid iff its TileIdentity(ProxyFx) matches (zero CSP calls).
+        // A miss is Stale (never streamed: only the UI-thread CompositeLayerFx materialize produces its pixels).
+        if (const SurfaceDesc* psd = cur_surfaces_ ? cur_surfaces_->get(sid) : nullptr; psd && psd->is_proxy_fx()) {
+            if (out.missing_want) {
+                out.state        = TileState::Stale;
+                out.missing_want = false;
+                out.is_opaque    = false;
+            }
+            return out;
+        }
         if (lazy_tile_state(sid, want_lod, tile) == TileState::Stale) {
             out.state        = TileState::Stale;
             out.missing_want = false; // Never stream dirty/unmaterialized CSP pixels into VRAM
@@ -342,6 +352,23 @@ public:
             out.missing_want = false; // Never stream dirty/unmaterialized CSP mask pixels into VRAM
         }
         return out;
+    }
+
+    // PR 3B: UI-thread PagePool-first probe (between frames, no workers): is the exact page for `id` resident?
+    bool color_resident(const SurfaceDesc& sd, Lod lod, TileXY tile, const TileIdentity& id) const noexcept {
+        const PageKey pk{ sd.stable_key, lod.k, 0u, tile.x, tile.y };
+        if (!color_map_.empty()) {
+            auto it = color_map_.find(pk);
+            if (it != color_map_.end()) {
+                const ColorSlot& cs = color_slots_[it->second];
+                if (cs.occupied && cs.id == id) return true;
+            }
+        }
+        if (!uniform_map_.empty()) {
+            auto itu = uniform_map_.find(pk);
+            if (itu != uniform_map_.end() && itu->second.id == id) return true;
+        }
+        return false;
     }
 
     TilePageFacts resolve_color_resident(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept {
@@ -1131,6 +1158,17 @@ public:
 
     void invalidate_frame_cache() noexcept {
         pool_.invalidate_frame_keys();
+    }
+
+    // PR 3B (ProxyFx, UI thread between wait_preplan_done() and kick_async_preplan(), I-UI-ORDER): PagePool-first
+    // probe and direct upload of a CompositeLayerFx tile read back from the transient scratch offscreen.
+    bool proxy_color_resident(const SurfaceDesc& sd, Lod lod, TileXY tile, const TileIdentity& id) const noexcept {
+        return ready_ && pool_.color_resident(sd, lod, tile, id);
+    }
+    bool commit_proxy_color_tile(const SurfaceDesc& sd, Lod lod, TileXY tile, const TileReadMeta& meta,
+                                 const uint32_t* bgra_256x256) noexcept {
+        if (!ready_ || !bgra_256x256 || !sd.is_proxy_fx()) return false;
+        return pool_.commit_color_tile(sd, lod, tile, meta, bgra_256x256);
     }
 
     struct PreplannedFrame {

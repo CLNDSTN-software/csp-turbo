@@ -11,6 +11,7 @@
 // PR 1A contract: `FeaturePolicy::pr1a_default()` caps every not-yet-implemented feature to
 // `Rung::Stock`, so `plan_layer` reproduces the legacy walker's IneligibleBit mask exactly.
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -402,6 +403,209 @@ constexpr ColorizeVerdict resolve_colorize(const ColorizeInputs& in, ColorizeSpe
     return ColorizeVerdict::Lowered;
 }
 
+// ============================================================================
+// PR 3B: ProxyFx leaf layer effects (Border / Watercolor Edge / Tone / Extract Line), Gate G5B
+// ============================================================================
+//
+// CompositeSingleLayer (0x1425AE920) reaches the effect tail CompositeLayerFx (0x1425B0780, call 0x1425AFC4B)
+// ONLY when the layer has no active mask (renderer vtbl+0x20 = 0x1425A70B0 == 0 at 0x1425AF892); masked effect
+// layers take the separate path 0x1425B1540 (EnsureMask + its own cb50 / cb46 calls with the mask threaded into
+// cb46). cb46 (0x1424C8390 -> PWLayerEffectInfo::Render 0x142620C80) composites the effect pieces SEQUENTIALLY onto
+// the destination with the layer's own opacity / blend (legacy edge UNDER, then the layer re-composited on top),
+// so only opacity 256 + Normal is separable into "render the effect onto a transparent scratch at (256, Normal,
+// comp_a 1), then Blend in TileVmCS". Everything else stays Stock in PR 3B (documented, never approximated).
+
+// Canonical PWLayerEffectInfo parameter scalars needed for the halo (Gate G5B §3 / §4).
+struct FxInfoParams {
+    int32_t border_on    = 0;   // +0x28 EffectEdge
+    int32_t watercolor   = 0;   // +0x2C EffectWaterEdge (1 = watercolor edge)
+    int32_t edge_new     = 0;   // +0x50 LayerEffectEdgeNewRender
+    int32_t water_smooth = 0;   // +0x60 smooth-algorithm flag
+    int32_t xline_on     = 0;   // +0xA0 EffectLine
+    int32_t tone_on      = 0;   // +0x108 EffectTone
+    int32_t suppress     = 0;   // +0x14 Render: nonzero suppresses Border
+    double  width        = 0.0; // +0x38 edge width (px @ 100 %)
+    double  range        = 0.0; // +0x58 watercolor range (px)
+    double  blur         = 0.0; // +0x78 watercolor blur width (px)
+};
+
+namespace detail {
+constexpr int32_t ceil_pos(double v) noexcept {
+    if (!(v > 0.0)) return 0;              // NaN / <= 0 -> 0
+    if (v > 1.0e6) return 1000000;
+    const int32_t t = static_cast<int32_t>(v);
+    return (static_cast<double>(t) < v) ? t + 1 : t;
+}
+} // namespace detail
+
+// Conservative halo (px at mip `mip`) >= CSP's own cb52 / GetAffectedRect (0x1426228D0) and every cb50 prep read
+// (Gate G5B §3): s = 1 / 2^mip; Edge new ceil((w + 0.5) s), legacy ceil(w s) + 1; Watercolor smooth ceil(s range),
+// legacy ceil(s range + 1) + ceil(s blur); Extract Line: kernel radius max(2, ceil(3 s')) + source lock +3 + final
+// inflate +1 at its processing mip s', which is never coarser than the composite mip (0x1426236FC converts rects by
+// <</>> delta-mip), so <= 7 px at the composite mip -> 8 (processing-mip choice r14d still UNVERIFIED); Tone 0. The
+// max of the new / legacy edge formulas is used so the (expression-mode dependent) EdgeNew gate never under-reports.
+constexpr int32_t fx_halo_px(const FxInfoParams& p, uint32_t mip) noexcept {
+    if (mip > 7u) mip = 7u;
+    const double s = 1.0 / static_cast<double>(1u << mip);
+    int32_t halo = 0;
+    if (p.border_on != 0) {
+        if (p.watercolor == 1) {
+            const int32_t smooth = detail::ceil_pos(s * p.range - 1e-8);
+            const int32_t legacy = detail::ceil_pos(s * p.range + 1.0) + detail::ceil_pos(s * p.blur);
+            halo = (p.water_smooth == 1) ? smooth : ((p.water_smooth == 0) ? legacy : 0);
+            if (halo < smooth) halo = smooth;
+        } else {
+            const int32_t nw = detail::ceil_pos((p.width + 0.5) * s);
+            const int32_t lg = detail::ceil_pos(p.width * s) + 1;
+            halo = (nw > lg) ? nw : lg;
+        }
+    }
+    if (p.xline_on != 0) {
+        constexpr int32_t xl = 8;      // <= 3 + 3 + 1 px at a processing mip never coarser than `mip`
+        if (halo < xl) halo = xl;
+    }
+    return halo;
+}
+
+enum class FxProxyVerdict : uint8_t {
+    None  = 0u, // no active PropID 0x12C PWLayerEffectInfo: not an effect layer
+    Proxy = 1u, // static unmasked unclipped Normal 100 % leaf raster: CompositeLayerFx -> scratch -> PagePool
+    Stock = 2u, // effect layer whose CSP path is not separable / not verified: whole frame Stock
+};
+
+enum class FxProxyReject : uint8_t {
+    None = 0u, ForeignCb50, Folder, Special, Animated, Masked, Clipped, Opacity, Blend, Tone5DE, Prop640, Unreadable,
+};
+
+struct FxProxyInputs {
+    bool     has_fx_info     = false; // PropID 0x12C shared_ptr<PWLayerEffectInfo> non-null
+    bool     cb50_is_fx      = false; // PropID 0x50 == LayerEffect::Cb50 (0x1424C91C0)
+    bool     is_folder       = false; // FolderLayerFx (kill bit 18) stays Stock in PR 3B
+    bool     is_paper        = false;
+    bool     is_special      = false; // 3D / vector / text / correction / fill layer (own cb50 / lazy cache)
+    bool     animated        = false; // own or inherited keyframes / 2D camera (transform x halo unverified)
+    bool     has_mask        = false; // active mask -> CSP takes 0x1425B1540 (mask threaded into cb46)
+    bool     clipped         = false; // Clip to Layer Below (clip coupling with the effect tail unverified)
+    uint16_t opacity         = 256u;
+    uint8_t  blend           = 0u;
+    bool     tone_5de        = false; // PropID 0x5DE expression tone (0x1425A7180 interplay with cb46 unverified)
+    bool     prop_640        = false;
+    bool     info_readable   = true;  // canonical parameter hash read without an SEH fault
+    FxProxyReject reject     = FxProxyReject::None; // out: first failing gate (telemetry)
+};
+
+constexpr FxProxyVerdict classify_leaf_fx(FxProxyInputs& in) noexcept {
+    in.reject = FxProxyReject::None;
+    if (!in.has_fx_info) return FxProxyVerdict::None;
+    FxProxyReject r = FxProxyReject::None;
+    if (!in.cb50_is_fx)               r = FxProxyReject::ForeignCb50;
+    else if (in.is_folder)            r = FxProxyReject::Folder;
+    else if (in.is_paper || in.is_special) r = FxProxyReject::Special;
+    else if (in.animated)             r = FxProxyReject::Animated;
+    else if (in.has_mask)             r = FxProxyReject::Masked;
+    else if (in.clipped)              r = FxProxyReject::Clipped;
+    else if (in.opacity != 256u)      r = FxProxyReject::Opacity;
+    else if (in.blend != 0u)          r = FxProxyReject::Blend;
+    else if (in.tone_5de)             r = FxProxyReject::Tone5DE;
+    else if (in.prop_640)             r = FxProxyReject::Prop640;
+    else if (!in.info_readable)       r = FxProxyReject::Unreadable;
+    in.reject = r;
+    return (r == FxProxyReject::None) ? FxProxyVerdict::Proxy : FxProxyVerdict::Stock;
+}
+
+// ---- Canonical PWLayerEffectInfo parameter hash (Gate G5B §4 / §5, CopyParams 0x14261D090) ----
+// Exactly the fields CopyParams copies (verified field-by-field in this PR): every volatile cache / runtime slot
+// (+0x18/+0x20 Edge chain, +0x90/+0x98 Extract-Line chain, +0xF8/+0x100 Tone chain, +0x160, +0x190..+0x1DF,
+// +0x9E0/+0x9E8) and all struct padding are excluded, so a cache rebuild never changes the key while ANY Border /
+// Watercolor / Tone / Extract Line parameter edit does.
+//   vector<u64> at +0xB0 and +0x128 ({first, last, end}); std::map<int,int> at +0xD8 ({head, size}, MSVC node:
+//   left +0, parent +8, right +0x10, isnil +0x19, pair<const int,int> at +0x1C; OperatorNew(0x28) in the ctor).
+static constexpr uint32_t kFxInfoBytes = 0xA10u;
+static constexpr uint16_t kFxCanonI32[] = {
+    0x08, 0x0C, 0x10, 0x14, 0x28, 0x2C, 0x30, 0x48, 0x4C, 0x50, 0x60, 0xA0, 0xA4, 0xA8, 0xAC, 0xC8, 0xCC, 0xD0, 0xD4,
+    0x108, 0x118, 0x11C, 0x120, 0x124, 0x148, 0x14C, 0x150, 0x168, 0x16C, 0x17C, 0x180, 0x184, 0x188,
+};
+static constexpr uint16_t kFxCanonI64[] = {
+    0x38, 0x40, 0x58, 0x68, 0x70, 0x78, 0x80, 0x88, 0xE8, 0xF0, 0x110, 0x140, 0x158, 0x170, 0x9F0, 0x9F8, 0xA00, 0xA08,
+};
+static constexpr uint16_t kFxTableOff[2] = { 0x1E0, 0x5E0 }; // 2 x 1 KB tables (memcpy 0x400 in CopyParams)
+static constexpr uint32_t kFxTableBytes  = 0x400u;
+static constexpr uint32_t kFxVecB0   = 0xB0u;
+static constexpr uint32_t kFxVec128  = 0x128u;
+static constexpr uint32_t kFxMapD8   = 0xD8u;
+static constexpr uint32_t kFxMaxVecElems = 512u;
+static constexpr uint32_t kFxMaxMapNodes = 256u;
+
+struct FxHash64 {
+    uint64_t h = 0x46585041524D5331ULL; // "FXPARMS1"
+    constexpr void add(uint64_t v) noexcept {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h *= 0x100000001B3ULL;
+        h ^= h >> 29;
+    }
+};
+
+namespace detail {
+inline uint64_t load_le(const uint8_t* p, uint32_t n) noexcept {
+    uint64_t v = 0ULL;
+    for (uint32_t i = 0u; i < n; ++i) v |= static_cast<uint64_t>(p[i]) << (8u * i);
+    return v;
+}
+} // namespace detail
+
+// Pure hash over an already-captured snapshot: `raw` = the 0xA10-byte object, `vec_b0` / `vec_128` = the vector
+// elements, `map_kv` = in-order (key, value) pairs. Called by hash_layer_effect_info_seh (gp_csp_sandbox.hpp).
+inline uint64_t hash_fx_info_canonical(const uint8_t* raw, const uint64_t* vec_b0, uint32_t n_b0,
+                                       const uint64_t* vec_128, uint32_t n_128,
+                                       const int32_t* map_kv, uint32_t n_map) noexcept {
+    FxHash64 h{};
+    for (uint16_t o : kFxCanonI32) h.add(detail::load_le(raw + o, 4u) | (static_cast<uint64_t>(o) << 40));
+    for (uint16_t o : kFxCanonI64) h.add(detail::load_le(raw + o, 8u) ^ (static_cast<uint64_t>(o) * 0xBF58476D1CE4E5B9ULL));
+    for (uint16_t t : kFxTableOff) {
+        h.add(0x5441424C45000000ULL | t);
+        for (uint32_t i = 0u; i < kFxTableBytes; i += 8u) h.add(detail::load_le(raw + t + i, 8u));
+    }
+    h.add(0x5645434230000000ULL | n_b0);
+    for (uint32_t i = 0u; i < n_b0; ++i) h.add(vec_b0[i]);
+    h.add(0x5645433132380000ULL | n_128);
+    for (uint32_t i = 0u; i < n_128; ++i) h.add(vec_128[i]);
+    h.add(0x4D41504438000000ULL | n_map);
+    for (uint32_t i = 0u; i < n_map; ++i) {
+        h.add(static_cast<uint64_t>(static_cast<uint32_t>(map_kv[2u * i])) |
+              (static_cast<uint64_t>(static_cast<uint32_t>(map_kv[2u * i + 1u])) << 32));
+    }
+    return h.h | 1ULL; // never 0 for a readable effect info
+}
+
+// Halo-relevant scalars of a captured snapshot.
+inline FxInfoParams fx_info_params_of(const uint8_t* raw) noexcept {
+    FxInfoParams p{};
+    auto i32 = [&](uint32_t o) noexcept { return static_cast<int32_t>(detail::load_le(raw + o, 4u)); };
+    auto f64 = [&](uint32_t o) noexcept { return std::bit_cast<double>(detail::load_le(raw + o, 8u)); };
+    p.suppress = i32(0x14); p.border_on = i32(0x28); p.watercolor = i32(0x2C); p.edge_new = i32(0x50);
+    p.water_smooth = i32(0x60); p.xline_on = i32(0xA0); p.tone_on = i32(0x108);
+    p.width = f64(0x38); p.range = f64(0x58); p.blur = f64(0x78);
+    return p;
+}
+
+// Layer Color / expression props CSP's cb50 / cb46 read (PropID 0x0C on, 0x0A / 0x0B colors, 0x5DC / 0x5DE tone,
+// 0x640) folded into the ProxyFx key (Gate G5B §4: Layer Colour is NOT inside the info object).
+struct FxColorProps {
+    int32_t  p0c = 0, p5de = 0, p640 = 0;
+    uint32_t c0a[3]{}, c0b[3]{};
+    int32_t  t5dc[8]{};
+    uint32_t renderer_flags = 0u; // [PWLayerRenderer+0xB8] | [+0xBC] << 1 (layer flag 0x1000 inside CompositeLayerFx)
+};
+constexpr uint64_t fx_color_props_key(const FxColorProps& c) noexcept {
+    FxHash64 h{};
+    h.h = 0x4658434F4C4F5253ULL; // "FXCOLORS"
+    h.add(static_cast<uint32_t>(c.p0c)); h.add(static_cast<uint32_t>(c.p5de)); h.add(static_cast<uint32_t>(c.p640));
+    for (int k = 0; k < 3; ++k) { h.add(c.c0a[k]); h.add(c.c0b[k]); }
+    for (int k = 0; k < 8; ++k) h.add(static_cast<uint32_t>(c.t5dc[k]));
+    h.add(c.renderer_flags);
+    return h.h;
+}
+
 // The walker evaluates a layer in stages because later facts (mask / color surface registration)
 // are only gathered once the header checks pass, and the legacy rejection order must be preserved.
 enum class PlanStage : uint8_t {
@@ -469,6 +673,11 @@ struct LayerFacts {
     // --- PR 3A (Header stage) --- lazy-raster Gradient / Image Material fill layer (Gate G5 C7).
     FillKind fill_kind     = FillKind::None;
     bool     fill_animated = false; // own or inherited keyframes (PropID 0x0840 / 0x083F): legacy path, unverified
+
+    // --- PR 3B (Leaf / Final stage) --- classify_leaf_fx() verdict of an active PropID 0x12C layer effect.
+    // Proxy -> the leaf lowers as SurfaceOrigin::ProxyFx (LeafLayerFx, kill bit 17); never consulted unless
+    // leaf_fx_unsupported is set.
+    FxProxyVerdict fx_proxy = FxProxyVerdict::None;
 };
 
 // PR 2A: outcome of the UI-thread LUT bake / recheck of one tonal correction layer (LutBaker + LutBank).
@@ -599,9 +808,19 @@ struct FeaturePolicy {
         return p;
     }
 
+    // PR 3B capability (Gate G5B): static, unmasked, unclipped Normal 100 % leaf rasters carrying an active PropID
+    // 0x12C PWLayerEffectInfo (cb50 == LayerEffect::Cb50) lower through the transient-scratch ProxyFx rung
+    // (CompositeLayerFx -> scratch PWOffscreen -> PagePool; LeafLayerFx, kill bit 17, Rung::Proxy). Folder effects
+    // (FolderLayerFx, bit 18) and spatial cb20 fills (SpatialCb20Fill, bit 16) stay Stock.
+    static constexpr FeaturePolicy pr3b_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
+        FeaturePolicy p = pr3a_default(mask, sandbox_tripped);
+        p.cap[static_cast<uint32_t>(FeatureId::LeafLayerFx)] = Rung::Proxy;
+        return p;
+    }
+
     // The policy the shipping renderer uses.
     static constexpr FeaturePolicy current_default(uint32_t mask = 0xFFFFFFFFu, bool sandbox_tripped = false) noexcept {
-        return pr3a_default(mask, sandbox_tripped);
+        return pr3b_default(mask, sandbox_tripped);
     }
 
     // PR 2B: may a color-coupled correction bake a 3D LUT under this policy?
@@ -618,7 +837,7 @@ struct FeaturePolicy {
         const Rung d = feature_default_rung(f);
         const Rung c = cap[static_cast<uint32_t>(f)];
         const Rung r = (static_cast<uint8_t>(c) > static_cast<uint8_t>(d)) ? c : d;
-        if (lazy_disabled && r == Rung::Lazy) return Rung::Stock; // I-SEH-LATCH
+        if (lazy_disabled && (r == Rung::Lazy || r == Rung::Proxy)) return Rung::Stock; // I-SEH-LATCH (PR 3B: Proxy too)
         // I-SEH-LATCH: LUT bakes probe CSP's correction kernel / color converter through the same CspSandbox.
         if (lazy_disabled && (f == FeatureId::TonalCorrection || f == FeatureId::ColorProofView)) return Rung::Stock;
         return r;
@@ -677,7 +896,9 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 const bool defer = !f.is_folder && !f.is_paper && !f.is_3d && !f.is_vector && !f.is_text &&
                                    pol.effective(FeatureId::ExprGrayMono) != Rung::Stock;
                 const FeatureId fx = f.is_folder ? FeatureId::FolderLayerFx : FeatureId::LeafLayerFx;
-                if (!defer && pol.effective(fx) == Rung::Stock) return plan_reject(fx, kIneligLayerFx5DE, pol);
+                // PR 3B: the ProxyFx rung (LeafLayerFx = Proxy) renders PropID 0x12C effects, never the 0x5DE
+                // expression tone, so a non-deferred 0x5DE layer stays Stock whatever LeafLayerFx lowers to.
+                if (!defer) return plan_reject(fx, kIneligLayerFx5DE, pol);
             }
             if (f.folder_layer_color) return plan_reject(FeatureId::LayerColorTint, kIneligLayerFx5DE, pol);
             if (f.folder_kf_mask)     return plan_reject(FeatureId::KeyframedMask, kIneligUnmatSpecial, pol);
@@ -771,8 +992,18 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
             return out;
         }
         case PlanStage::Leaf: {
-            if (f.leaf_fx_unsupported && pol.effective(FeatureId::LeafLayerFx) == Rung::Stock) {
-                return plan_reject(FeatureId::LeafLayerFx, kIneligUnmatSpecial, pol);
+            if (f.leaf_fx_unsupported) {
+                // PR 3B: only a classify_leaf_fx() Proxy verdict under a live LeafLayerFx rung is representable.
+                if (f.fx_proxy != FxProxyVerdict::Proxy || pol.effective(FeatureId::LeafLayerFx) != Rung::Proxy) {
+                    return plan_reject(FeatureId::LeafLayerFx, kIneligUnmatSpecial, pol);
+                }
+                if (!f.has_color_mipmap) return detail::plan_skip();
+                if (f.color_format_bad) return plan_reject(FeatureId::LeafLayerFx, kIneligUnmatSpecial, pol);
+                if (!f.color_registered) return plan_reject(FeatureId::LeafLayerFx, kIneligUnmatSpecial, pol); // identity needs the source
+                out.feature = FeatureId::LeafLayerFx;
+                out.rung    = Rung::Proxy;
+                out.origin  = SurfaceOrigin::ProxyFx;
+                return out;
             }
             if (!f.has_color_mipmap) return detail::plan_skip();
             // Unsupported color plane layout: no rung represents it (PR 1D lifts tone/tint only).
@@ -793,6 +1024,20 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 }
                 out.feature = cf;
                 out.rung    = pol.effective(cf);
+                return out;
+            }
+            // PR 3B: ProxyFx leaf. CSP's CompositeLayerFx bakes the effect AND the Layer Color (renderer vtbl+0x18
+            // inside cb46) into the scratch render, so no Colorize op is ever applied on top; any transform / mask /
+            // clip / non-proxy verdict is Stock (classify_leaf_fx already gates them; re-checked here).
+            if (f.leaf_fx_unsupported) {
+                if (f.fx_proxy != FxProxyVerdict::Proxy || pol.effective(FeatureId::LeafLayerFx) != Rung::Proxy ||
+                    f.has_world_xform || f.has_mask_surface || f.lazy_feature != FeatureId::None ||
+                    f.has_layer_fx_5de || f.colorize_tone) {
+                    return plan_reject(FeatureId::LeafLayerFx, kIneligUnmatSpecial, pol);
+                }
+                out.feature = FeatureId::LeafLayerFx;
+                out.rung    = Rung::Proxy;
+                out.origin  = SurfaceOrigin::ProxyFx;
                 return out;
             }
             // Lazy layers read CSP's canvas-space caches and never take our world transform: one with an
