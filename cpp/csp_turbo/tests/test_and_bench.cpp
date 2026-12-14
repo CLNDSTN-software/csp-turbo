@@ -17834,6 +17834,102 @@ static int run_backup_and_custom_ui_fix_tests() {
                 chk(!panel->test_exposes_temp_loop_btn_loc_dropdown(), "TempLoop toggle-button location dropdown removed from panel");
             }
 
+            // Per-document / per-timeline Temp Loop tab-switch isolation, playback range clamping, and dtor cleanup
+            {
+                TimelineTempLoopEngine tlp;
+                tlp.init(nullptr, nullptr);
+                TurboConfig cfg_on{}; cfg_on.enabled = true;
+                TurboConfigExt ext_on{}; ext_on.feature_temp_loop = true; ext_on.tool_sounds_enabled = false;
+                ext_on.temp_loop_init_mode = 1u; ext_on.temp_loop_default_radius = 6u;
+
+                // Fake PWTimeLine buffers (fps @ +0x08, start @ +0x10, end @ +0x18, cur @ +0x20)
+                alignas(16) uint8_t tl_a[0x40]{};
+                alignas(16) uint8_t tl_b[0x40]{};
+                auto init_fake_tl = [](uint8_t* b, double fps, double s, double e, double c) {
+                    std::memcpy(b + 0x08, &fps, 8);
+                    std::memcpy(b + 0x10, &s,   8);
+                    std::memcpy(b + 0x18, &e,   8);
+                    std::memcpy(b + 0x20, &c,   8);
+                };
+                init_fake_tl(tl_a, 24.0, 0.0, 99.0, 40.0); // 100 frames, playhead @ 40 -> loop 34..46
+                init_fake_tl(tl_b, 24.0, 0.0, 23.0,  5.0); // 24 frames, shorter than A's loop!
+
+                // Fake PWTimeLinePlayer buffers (+0xD0 tl, +0xE0 use_range, +0xE8 start, +0xF0 end)
+                alignas(16) uint8_t pl_a[0x120]{};
+                alignas(16) uint8_t pl_b[0x120]{};
+                auto init_fake_player = [](uint8_t* p, void* tl_ptr, double s, double e) {
+                    std::memcpy(p + g_csp_structs.tl_player_timeline,    &tl_ptr, sizeof(void*));
+                    *(p + g_csp_structs.tl_player_use_range) = 0;
+                    std::memcpy(p + g_csp_structs.tl_player_range_start, &s, 8);
+                    std::memcpy(p + g_csp_structs.tl_player_range_end,   &e, 8);
+                };
+                init_fake_player(pl_a, tl_a, 0.0, 99.0);
+                init_fake_player(pl_b, tl_b, 0.0, 23.0);
+
+                // Fake PWCanvasModel -> PWTimeLineController -> PWTimeLineMgr -> PWTimeLine chain for dtor purge
+                alignas(16) uint8_t mgr_a[0x100]{};
+                alignas(16) uint8_t ctrl_a[0x80]{};
+                alignas(16) uint8_t cm_a[0x200]{};
+                void* p_tl_a = tl_a; void* p_mgr_a = mgr_a; void* p_ctrl_a = ctrl_a;
+                std::memcpy(mgr_a  + 0xB0,  &p_tl_a,   sizeof(void*));
+                std::memcpy(ctrl_a + 0x58,  &p_mgr_a,  sizeof(void*));
+                std::memcpy(cm_a   + 0x1B8, &p_ctrl_a, sizeof(void*));
+
+                // 1. Activate Temp Loop on Tab A
+                tlp.set_active_timeline_for_test(tl_a, ctrl_a, cm_a);
+                tlp.toggle_temp_loop(cfg_on, ext_on);
+                int32_t qin = -1, qout = -1; uint32_t qm = 99;
+                TempLoopPrims gprims{};
+                const RECT rdev{ 100, 500, 900, 540 };
+                chk(tlp.is_loop_active(cfg_on, ext_on) &&
+                    tlp.query_active_loop_for_timeline(tl_a, cfg_on, ext_on, qin, qout, qm) &&
+                    qin == 34 && qout == 46 &&
+                    tlp.gpu_overlay_prims(rdev, 12.0, 0, DpiScale::from_dpi(96u), gprims, cfg_on, ext_on) &&
+                    gprims.n > 0u,
+                    "TempLoop Tab A activates loop 34..46 and emits GPU overlay prims");
+
+                // 2. Switch to Tab B: loop MUST be OFF on Tab B, GPU prims empty, player B untouched!
+                tlp.set_active_timeline_for_test(tl_b);
+                chk(!tlp.is_loop_active(cfg_on, ext_on) &&
+                    !tlp.query_active_loop_for_timeline(tl_b, cfg_on, ext_on, qin, qout, qm) &&
+                    !tlp.gpu_overlay_prims(rdev, 12.0, 0, DpiScale::from_dpi(96u), gprims, cfg_on, ext_on) &&
+                    gprims.n == 0u,
+                    "TempLoop Tab A -> Tab B deactivates loop, clears GPU prims, and isolates scrub query");
+                const auto ov_b = tlp.begin_player_override(pl_b, cfg_on, ext_on);
+                chk(!ov_b.applied && *(pl_b + g_csp_structs.tl_player_use_range) == 0,
+                    "TempLoop Tab B player is never overridden by Tab A's loop");
+
+                // 3. Player A still gets Tab A's loop (and restores byte-exact), while Tab B has independent loop
+                const auto ov_a = tlp.begin_player_override(pl_a, cfg_on, ext_on);
+                double p_s = 0.0, p_e = 0.0;
+                std::memcpy(&p_s, pl_a + g_csp_structs.tl_player_range_start, 8);
+                std::memcpy(&p_e, pl_a + g_csp_structs.tl_player_range_end,   8);
+                chk(ov_a.applied && *(pl_a + g_csp_structs.tl_player_use_range) == 1 && p_s == 34.0 && p_e == 46.0,
+                    "TempLoop Player A receives Tab A's exact loop 34..46");
+                tlp.end_player_override(ov_a);
+                std::memcpy(&p_s, pl_a + g_csp_structs.tl_player_range_start, 8);
+                std::memcpy(&p_e, pl_a + g_csp_structs.tl_player_range_end,   8);
+                chk(*(pl_a + g_csp_structs.tl_player_use_range) == 0 && p_s == 0.0 && p_e == 99.0,
+                    "TempLoop end_player_override restores player A range byte-exact");
+
+                // 4. Switch to non-animation tab (nullptr): inactive and clears ruler_tl_, toggle stays OFF
+                tlp.set_active_timeline_for_test(nullptr);
+                tlp.toggle_temp_loop(cfg_on, ext_on);
+                chk(!tlp.is_loop_active(cfg_on, ext_on) && tlp.get_ruler_timeline() == nullptr,
+                    "TempLoop non-animation tab (nullptr) clears ruler_tl_ and refuses phantom loop");
+
+                // 5. Switch back to Tab A: restores Tab A's loop 34..46; then destroy Tab A -> heap reuse starts OFF
+                tlp.set_active_timeline_for_test(tl_a, ctrl_a, cm_a);
+                chk(tlp.is_loop_active(cfg_on, ext_on) &&
+                    tlp.query_active_loop_for_timeline(tl_a, cfg_on, ext_on, qin, qout, qm) &&
+                    qin == 34 && qout == 46,
+                    "TempLoop Tab B/null -> Tab A restores Tab A's saved loop 34..46");
+                tlp.on_canvas_model_destroyed(cm_a);
+                tlp.set_active_timeline_for_test(tl_a); // simulated address reuse by a newly opened document
+                chk(!tlp.is_loop_active(cfg_on, ext_on),
+                    "TempLoop on_canvas_model_destroyed purges slot so address reuse never resurrects loop");
+            }
+
             BrushSizeLockEngine bsl;
             bsl.init(nullptr);
             const auto k = brush_lock_util::SubToolUuidKey{ 0x1111ULL, 0x2222ULL };

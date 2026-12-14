@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -98,18 +99,22 @@ public:
     using PWViewIsVisFn     = int32_t(__fastcall*)(void* view);
     using SpDtorFn3         = void(__fastcall*)(BoostSharedPtr* sp);
     using TlEndFrameFn      = double(__fastcall*)(void* tl);
-    using GdiAlphaBlendFn   = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
-    using RawSetClassLongFn = ULONG_PTR(WINAPI*)(HWND, int, LONG_PTR);
+    using GdiAlphaBlendFn     = BOOL(WINAPI*)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
+    using RawSetClassLongFn   = ULONG_PTR(WINAPI*)(HWND, int, LONG_PTR);
+    using ActiveCanvasQueryFn = bool(*)(void*& out_model) noexcept;
 
     void init(uint8_t* exe_base, PlaybackScrubEngine* scrub_engine) noexcept {
         exe_base_     = exe_base;
         scrub_engine_ = scrub_engine;
+        persist_ini_  = (exe_base != nullptr);
         cur_sizewe_   = LoadCursorA(nullptr, IDC_SIZEWE);
         cur_sizeall_  = LoadCursorA(nullptr, IDC_SIZEALL);
         cur_hand_     = LoadCursorA(nullptr, IDC_HAND);
 
         // Destroy any legacy floating Win32 CspTurboTempLoopBtn HWND from an older generation!
-        cleanup_all_orphan_buttons_in_process();
+        if (exe_base) {
+            cleanup_all_orphan_buttons_in_process();
+        }
 
         if (exe_base) {
             // Resolved via CspSymbolTable (zero hardcoded per-version RVAs!)
@@ -132,12 +137,37 @@ public:
             fn_alpha_blend_ = reinterpret_cast<GdiAlphaBlendFn>(GetProcAddress(gdi, "GdiAlphaBlend"));
         }
 
-        // Restore last moved IN/OUT range persisted across hot-reloads & restarts
-        load_saved_range_from_ini();
+        // Restore last moved IN/OUT range persisted across hot-reloads & restarts (live mode only)
+        if (persist_ini_) {
+            load_saved_range_from_ini();
+        }
     }
 
     void bind_raw_set_class_long_ptr(RawSetClassLongFn fn) noexcept {
         fn_raw_set_class_long_ = fn;
+    }
+
+    void bind_active_canvas_query(ActiveCanvasQueryFn fn) noexcept {
+        fn_active_canvas_query_ = fn;
+    }
+
+    // Purge per-timeline state when a document tab is closed (prevents stale pointers & heap-reuse resurrection).
+    void on_canvas_model_destroyed(void* canvas_model) noexcept {
+        if (!canvas_model) return;
+        void* ctrl = nullptr;
+        void* tl   = nullptr;
+        resolve_timeline_from_canvas_seh(canvas_model, ctrl, tl);
+        purge_slots(canvas_model, ctrl, tl);
+    }
+
+    void on_timeline_destroyed(void* tl) noexcept {
+        if (!tl) return;
+        purge_slots(nullptr, nullptr, tl);
+    }
+
+    // Headless test seam: simulate switching active document/timeline tab without live CSP pointers.
+    void set_active_timeline_for_test(void* tl, void* ctrl = nullptr, void* cm = nullptr) noexcept {
+        sync_active_timeline(tl, ctrl, cm, false);
     }
 
     // Queried by BOTH iat_SetClassLongPtrW(GCLP_HCURSOR) and iat_SetCursor so CSP's own
@@ -253,13 +283,32 @@ public:
 
     bool is_loop_active(const TurboConfig& cfg, const TurboConfigExt& ext) const noexcept {
         if (!cfg.enabled || !ext.feature_temp_loop) return false;
-        if (!loop_on_.load(std::memory_order_acquire)) return false;
-        const int32_t a = in_frame_.load(std::memory_order_relaxed);
-        const int32_t b = out_frame_.load(std::memory_order_relaxed);
-        return b > a;
+        void* live_tl = resolve_live_timeline_const();
+        if (!live_tl) return false;
+        int32_t a = 0, b = 0;
+        return lookup_active_range_for_timeline(live_tl, a, b) && (b > a);
     }
 
-    // Query for PlaybackScrubEngine integration (scrub wrap/clamp + Jump to Loop Start)
+    // Query for PlaybackScrubEngine integration (strictly scoped to `tl` when provided!)
+    bool query_active_loop_for_timeline(
+        void*                 tl,
+        const TurboConfig&    cfg,
+        const TurboConfigExt& ext,
+        int32_t&              out_in,
+        int32_t&              out_out,
+        uint32_t&             out_scrub_mode
+    ) const noexcept {
+        if (!cfg.enabled || !ext.feature_temp_loop) return false;
+        void* key_tl = tl ? tl : resolve_live_timeline_const();
+        if (!key_tl) return false;
+        int32_t lo = 0, hi = 0;
+        if (!lookup_active_range_for_timeline(key_tl, lo, hi) || hi <= lo) return false;
+        out_in         = lo;
+        out_out        = hi;
+        out_scrub_mode = ext.temp_loop_scrub_mode;
+        return true;
+    }
+
     bool query_active_loop(
         const TurboConfig&    cfg,
         const TurboConfigExt& ext,
@@ -267,21 +316,17 @@ public:
         int32_t&              out_out,
         uint32_t&             out_scrub_mode
     ) const noexcept {
-        if (!is_loop_active(cfg, ext)) return false;
-        out_in         = in_frame_.load(std::memory_order_relaxed);
-        out_out        = out_frame_.load(std::memory_order_relaxed);
-        out_scrub_mode = ext.temp_loop_scrub_mode;
-        return out_out > out_in;
+        return query_active_loop_for_timeline(nullptr, cfg, ext, out_in, out_out, out_scrub_mode);
     }
 
     void get_status_text(wchar_t* out_buf, size_t cap) const noexcept {
         if (!out_buf || cap == 0) return;
-        if (!loop_on_.load(std::memory_order_acquire)) {
+        void* live_tl = resolve_live_timeline_const();
+        int32_t a = 0, b = 0;
+        if (!live_tl || !lookup_active_range_for_timeline(live_tl, a, b) || b <= a) {
             wcsncpy_s(out_buf, cap, L"Temp Loop: OFF (click toolbar button or press hotkey)", _TRUNCATE);
             return;
         }
-        const int32_t a = in_frame_.load(std::memory_order_relaxed);
-        const int32_t b = out_frame_.load(std::memory_order_relaxed);
         std::swprintf(out_buf, cap, L"Temp Loop: ON  \x00B7  Frames %d \x2192 %d (%df)",
                       a + 1, b + 1, (b - a + 1));
     }
@@ -294,7 +339,7 @@ public:
     void on_ruler_draw(void* ruler_view, const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
         if (!ruler_view) return;
         ruler_view_.store(ruler_view, std::memory_order_release);
-        update_ruler_metrics_seh(ruler_view);
+        update_ruler_metrics_seh(ruler_view, true);
         refresh_live_geometry(cfg, ext, false);
     }
 
@@ -302,6 +347,7 @@ public:
     void on_layout_draw(void* layout_view, const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
         if (!layout_view) return;
         layout_view_.store(layout_view, std::memory_order_release);
+        sync_from_live_context(true);
         // v3.8.7: Never force two 256-384 node SEH view-tree walks on every Timeline pan frame!
         // refresh_live_geometry() already rescans immediately whenever layout_rect_/ruler_rect_
         // changes, btn_valid_ is false, or 1000ms has elapsed.
@@ -325,32 +371,27 @@ public:
         const TurboConfigExt& ext
     ) const noexcept {
         SavedPlayerLoopState st{};
-        if (!player || !is_loop_active(cfg, ext)) return st;
-        const int32_t lo = in_frame_.load(std::memory_order_relaxed);
-        const int32_t hi = out_frame_.load(std::memory_order_relaxed);
-        if (hi <= lo) return st;
+        if (!player || !cfg.enabled || !ext.feature_temp_loop) return st;
 
-        __try {
-            auto* p = reinterpret_cast<uint8_t*>(player);
-            st.player     = player;
-            st.orig_use   = *(p + g_csp_structs.tl_player_use_range);
-            st.orig_start = *reinterpret_cast<const double*>(p + g_csp_structs.tl_player_range_start);
-            st.orig_end   = *reinterpret_cast<const double*>(p + g_csp_structs.tl_player_range_end);
-
-            *(p + g_csp_structs.tl_player_use_range)                            = 1;
-            *reinterpret_cast<double*>(p + g_csp_structs.tl_player_range_start) = static_cast<double>(lo);
-            *reinterpret_cast<double*>(p + g_csp_structs.tl_player_range_end)   = static_cast<double>(hi);
-
-            if (p_g_loop_play_) {
-                st.orig_glb_loop = *p_g_loop_play_;
-                *p_g_loop_play_  = 1;
-                st.restored_glb  = true;
-            }
-            st.applied = true;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            st.applied = false;
+        void*   player_tl  = nullptr;
+        bool    has_bounds = false;
+        int32_t tl_start   = 0;
+        int32_t tl_end     = 0;
+        if (!read_player_timeline_and_bounds_seh(player, player_tl, has_bounds, tl_start, tl_end) || !player_tl) {
+            return st;
         }
-        return st;
+
+        int32_t lo = 0, hi = 0;
+        if (!lookup_active_range_for_timeline(player_tl, lo, hi) || hi <= lo) {
+            return st;
+        }
+        if (has_bounds) {
+            if (tl_end <= tl_start) return st;
+            lo = std::clamp(lo, tl_start, std::max(tl_start, tl_end - 1));
+            hi = std::clamp(hi, lo + 1, tl_end);
+            if (hi <= lo) return st;
+        }
+        return apply_player_override_seh(player, lo, hi);
     }
 
     void end_player_override(const SavedPlayerLoopState& st) const noexcept {
@@ -402,41 +443,65 @@ public:
     }
 
     void toggle_temp_loop(const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
-        if (!cfg.enabled || !ext.feature_temp_loop) {
+        sync_from_live_context(false);
+        void* tl   = active_tl_.load(std::memory_order_acquire);
+        void* ctrl = active_ctrl_.load(std::memory_order_acquire);
+        void* cm   = active_cm_.load(std::memory_order_acquire);
+        if (!cfg.enabled || !ext.feature_temp_loop || !tl) {
+            abort_drag();
+            restore_hover_cursor();
             loop_on_.store(false, std::memory_order_release);
+            if (tl) {
+                upsert_slot_state(tl, ctrl, cm, false,
+                                  in_frame_.load(std::memory_order_relaxed),
+                                  out_frame_.load(std::memory_order_relaxed), false);
+            }
             invalidate_all_overlays();
             return;
         }
 
-        const bool next_on = !loop_on_.load(std::memory_order_acquire);
+        bool    slot_active    = false;
+        int32_t slot_in        = 0;
+        int32_t slot_out       = 24;
+        bool    slot_has_range = false;
+        lookup_slot_for_timeline(tl, slot_active, slot_in, slot_out, slot_has_range);
+
+        const bool next_on = !slot_active;
         if (next_on) {
             int32_t tl_start = 0, tl_end = 47, cur_f = 0;
             double fps = 24.0;
             read_current_timeline_bounds(tl_start, tl_end, cur_f, fps);
 
-            if (ext.temp_loop_init_mode == 1 || !has_saved_range_) {
+            const bool use_existing = (ext.temp_loop_init_mode == 0) && (slot_has_range || has_saved_range_);
+            int32_t lo = 0, hi = 0;
+            if (!use_existing) {
                 const int32_t rad = static_cast<int32_t>(std::clamp<uint32_t>(ext.temp_loop_default_radius, 2u, 240u));
-                int32_t lo = std::max(tl_start, cur_f - rad);
-                int32_t hi = std::min(tl_end,   cur_f + rad);
+                lo = std::max(tl_start, cur_f - rad);
+                hi = std::min(tl_end,   cur_f + rad);
                 if (hi <= lo) {
                     lo = tl_start;
                     hi = std::max(tl_start + 1, tl_end);
                 }
-                in_frame_.store(lo, std::memory_order_relaxed);
-                out_frame_.store(hi, std::memory_order_relaxed);
                 has_saved_range_ = true;
+                global_saved_in_ = lo;
+                global_saved_out_ = hi;
                 save_saved_range_to_ini(lo, hi);
             } else {
-                // Remember Last Handles: preserve exact last moved IN/OUT range (clamp only if timeline shrunk)
-                int32_t lo = std::clamp(in_frame_.load(std::memory_order_relaxed), tl_start, std::max(tl_start, tl_end - 1));
-                int32_t hi = std::clamp(out_frame_.load(std::memory_order_relaxed), lo + 1, std::max(lo + 1, tl_end));
-                in_frame_.store(lo, std::memory_order_relaxed);
-                out_frame_.store(hi, std::memory_order_relaxed);
+                const int32_t seed_in  = slot_has_range ? slot_in  : global_saved_in_;
+                const int32_t seed_out = slot_has_range ? slot_out : global_saved_out_;
+                lo = std::clamp(seed_in,  tl_start, std::max(tl_start, tl_end - 1));
+                hi = std::clamp(seed_out, lo + 1,   std::max(lo + 1,   tl_end));
             }
+            in_frame_.store(lo, std::memory_order_relaxed);
+            out_frame_.store(hi, std::memory_order_relaxed);
+            upsert_slot_state(tl, ctrl, cm, true, lo, hi, true);
             loop_on_.store(true, std::memory_order_release);
         } else {
             abort_drag();
             restore_hover_cursor();
+            upsert_slot_state(tl, ctrl, cm, false,
+                              in_frame_.load(std::memory_order_relaxed),
+                              out_frame_.load(std::memory_order_relaxed), slot_has_range);
             loop_on_.store(false, std::memory_order_release);
         }
 
@@ -449,13 +514,23 @@ public:
     // Explicit Action+ control: mode 0 = around_playhead (+/- radius), mode 1 = cel_range (or radius), mode 2 = clear
     bool apply_action_mode(int mode, int radius_frames, const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
         if (!cfg.enabled || !ext.feature_temp_loop) return false;
+        sync_from_live_context(false);
+        void* tl   = active_tl_.load(std::memory_order_acquire);
+        void* ctrl = active_ctrl_.load(std::memory_order_acquire);
+        void* cm   = active_cm_.load(std::memory_order_acquire);
         if (mode == 2) {
             abort_drag();
             restore_hover_cursor();
+            if (tl) {
+                upsert_slot_state(tl, ctrl, cm, false,
+                                  in_frame_.load(std::memory_order_relaxed),
+                                  out_frame_.load(std::memory_order_relaxed), false);
+            }
             loop_on_.store(false, std::memory_order_release);
             invalidate_all_overlays();
             return true;
         }
+        if (!tl) return false;
         int32_t tl_start = 0, tl_end = 47, cur_f = 0;
         double fps = 24.0;
         read_current_timeline_bounds(tl_start, tl_end, cur_f, fps);
@@ -482,7 +557,10 @@ public:
         in_frame_.store(lo, std::memory_order_relaxed);
         out_frame_.store(hi, std::memory_order_relaxed);
         has_saved_range_ = true;
+        global_saved_in_ = lo;
+        global_saved_out_ = hi;
         save_saved_range_to_ini(lo, hi);
+        upsert_slot_state(tl, ctrl, cm, true, lo, hi, true);
         loop_on_.store(true, std::memory_order_release);
         invalidate_all_overlays();
         return true;
@@ -729,7 +807,15 @@ public:
         }
 
         if (void* rv = ruler_view_.load(std::memory_order_acquire)) {
-            update_ruler_metrics_seh(rv);
+            update_ruler_metrics_seh(rv, true);
+        }
+        if (!loop_on_.load(std::memory_order_acquire)) {
+            if (hover_part_ != kDragNone) {
+                hover_part_ = kDragNone;
+                restore_hover_cursor();
+                invalidate_ruler();
+            }
+            return false;
         }
 
         const DragMode hit = hit_test_ruler(rpt.x, rpt.y, ext);
@@ -831,6 +917,10 @@ public:
             return;
         }
 
+        // Sync active document/timeline BEFORE Pass 1 so the toggle button, bracket, and readout
+        // reflect a newly selected tab immediately on the very first paint!
+        sync_from_live_context(false);
+
         // Refresh live PWView coordinates on this paint frame so button, outline, and frame-range
         // readout track Timeline moves/resizes/docks/undocks/collapses with ZERO lag!
         refresh_live_geometry(cfg, ext, false);
@@ -903,14 +993,14 @@ private:
         const int in_f  = static_cast<int>(GetPrivateProfileIntW(L"temp_loop", L"in_frame",  -1, ini));
         const int out_f = static_cast<int>(GetPrivateProfileIntW(L"temp_loop", L"out_frame", -1, ini));
         if (in_f >= 0 && out_f > in_f && out_f <= 1000000) {
-            in_frame_.store(in_f, std::memory_order_relaxed);
-            out_frame_.store(out_f, std::memory_order_relaxed);
-            has_saved_range_ = true;
+            global_saved_in_  = in_f;
+            global_saved_out_ = out_f;
+            has_saved_range_  = true;
         }
     }
 
     void save_saved_range_to_ini(int32_t lo, int32_t hi) const noexcept {
-        if (hi <= lo || lo < 0) return;
+        if (!persist_ini_ || hi <= lo || lo < 0) return;
         const wchar_t* ini = state_ini_path();
         wchar_t tmp_path[MAX_PATH]{};
         std::swprintf(tmp_path, MAX_PATH, L"%ls.tmp", ini);
@@ -1069,8 +1159,9 @@ private:
 
     void draw_ruler_outline_only(HDC hdc, const RECT& clip_rc, int32_t in_f, int32_t out_f) noexcept {
         if (void* rv = ruler_view_.load(std::memory_order_acquire)) {
-            update_ruler_metrics_seh(rv);
+            update_ruler_metrics_seh(rv, false);
         }
+        if (!loop_on_.load(std::memory_order_acquire)) return;
         const double  fw = frame_width_.load(std::memory_order_relaxed);
         const int32_t sx = scroll_x_.load(std::memory_order_relaxed);
         if (fw <= 0.1 || fw > 1000.0) return;
@@ -1107,9 +1198,10 @@ public:
     bool gpu_overlay_prims(const RECT& ruler_dev, double fw, int32_t sx, DpiScale s, TempLoopPrims& out,
                            const TurboConfig& cfg, const TurboConfigExt& ext) const noexcept {
         out = TempLoopPrims{};
-        if (!is_loop_active(cfg, ext)) return false;
-        const int32_t in_f  = in_frame_.load(std::memory_order_relaxed);
-        const int32_t out_f = out_frame_.load(std::memory_order_relaxed);
+        if (!cfg.enabled || !ext.feature_temp_loop) return false;
+        void* live_tl = resolve_live_timeline_const();
+        int32_t in_f = 0, out_f = 0;
+        if (!live_tl || !lookup_active_range_for_timeline(live_tl, in_f, out_f) || out_f <= in_f) return false;
         out = temp_loop_prims(ruler_dev, in_f, out_f, fw, sx, s,
                               drag_mode_ == kDragBand || hover_part_ == kDragBand,
                               drag_mode_ == kDragIn   || hover_part_ == kDragIn,
@@ -1250,8 +1342,9 @@ private:
 
     void update_drag_from_client_x(int32_t client_x, const TurboConfigExt& ext) noexcept {
         if (void* rv = ruler_view_.load(std::memory_order_acquire)) {
-            update_ruler_metrics_seh(rv);
+            update_ruler_metrics_seh(rv, true);
         }
+        if (drag_mode_ == kDragNone) return;
         const double fw = frame_width_.load(std::memory_order_relaxed);
         const int32_t sx = scroll_x_.load(std::memory_order_relaxed);
         if (fw <= 0.1) return;
@@ -1272,6 +1365,7 @@ private:
             f = std::clamp(f, lo_bound, cur_out - 1);
             if (f != cur_in) {
                 in_frame_.store(f, std::memory_order_relaxed);
+                update_slot_range_if_exists(active_tl_.load(std::memory_order_acquire), f, cur_out, true);
                 invalidate_ruler();
                 invalidate_frame_data();
             }
@@ -1282,6 +1376,7 @@ private:
             f = std::clamp(f, cur_in + 1, hi_bound);
             if (f != cur_out) {
                 out_frame_.store(f, std::memory_order_relaxed);
+                update_slot_range_if_exists(active_tl_.load(std::memory_order_acquire), cur_in, f, true);
                 invalidate_ruler();
                 invalidate_frame_data();
             }
@@ -1295,6 +1390,7 @@ private:
             if (new_in != cur_in || new_out != cur_out) {
                 in_frame_.store(new_in, std::memory_order_relaxed);
                 out_frame_.store(new_out, std::memory_order_relaxed);
+                update_slot_range_if_exists(active_tl_.load(std::memory_order_acquire), new_in, new_out, true);
                 invalidate_ruler();
                 invalidate_frame_data();
             }
@@ -1303,14 +1399,19 @@ private:
 
     void end_drag(bool cancel) noexcept {
         if (drag_mode_ == kDragNone) return;
+        void* tl = active_tl_.load(std::memory_order_acquire);
         if (cancel) {
             in_frame_.store(drag_orig_in_, std::memory_order_relaxed);
             out_frame_.store(drag_orig_out_, std::memory_order_relaxed);
+            update_slot_range_if_exists(tl, drag_orig_in_, drag_orig_out_, true);
         } else {
             const int32_t lo = in_frame_.load(std::memory_order_relaxed);
             const int32_t hi = out_frame_.load(std::memory_order_relaxed);
             if (hi > lo && lo >= 0) {
-                has_saved_range_ = true;
+                has_saved_range_  = true;
+                global_saved_in_  = lo;
+                global_saved_out_ = hi;
+                update_slot_range_if_exists(tl, lo, hi, true);
                 save_saved_range_to_ini(lo, hi);
             }
         }
@@ -1399,37 +1500,387 @@ private:
         return nullptr;
     }
 
-    void update_ruler_metrics_seh(void* ruler_view) noexcept {
-        if (!ruler_view) return;
+    struct TimelineLoopSlot {
+        void*    tl           = nullptr;
+        void*    tl_ctrl      = nullptr;
+        void*    canvas_model = nullptr;
+        bool     active       = false;
+        int32_t  in_frame     = 0;
+        int32_t  out_frame    = 24;
+        bool     has_range    = false;
+        uint64_t last_use     = 0;
+    };
+    static constexpr size_t kMaxTimelineSlots = 64u;
+
+    static bool resolve_timeline_from_canvas_seh(void* cm, void*& out_ctrl, void*& out_tl) noexcept {
+        out_ctrl = nullptr;
+        out_tl   = nullptr;
+        if (!cm) return false;
+        __try {
+            const auto* cb = reinterpret_cast<const uint8_t*>(cm);
+            void* ctrl = *reinterpret_cast<void* const*>(cb + 0x1B8);
+            if (!ctrl) return true;
+            out_ctrl = ctrl;
+            const auto* mgr = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(ctrl) + 0x58);
+            if (!mgr) return true;
+            out_tl = *reinterpret_cast<void* const*>(mgr + 0xB0);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_ctrl = nullptr;
+            out_tl   = nullptr;
+            return false;
+        }
+    }
+
+    bool read_ruler_metrics_and_tl_seh(
+        void*    ruler_view,
+        double&  out_fw,
+        bool&    out_has_fw,
+        int32_t& out_sx,
+        bool&    out_has_sx,
+        void*&   out_ctrl,
+        void*&   out_tl
+    ) const noexcept {
+        out_fw = 0.0; out_has_fw = false;
+        out_sx = 0;   out_has_sx = false;
+        out_ctrl = nullptr;
+        out_tl   = nullptr;
+        if (!ruler_view) return false;
         __try {
             if (vtbl_ruler_ != 0 && *reinterpret_cast<const uint64_t*>(ruler_view) != vtbl_ruler_) {
-                return;
+                return false;
             }
             const auto* r = reinterpret_cast<const uint8_t*>(ruler_view);
             const double  fw = *reinterpret_cast<const double*>(r + g_csp_structs.tl_ruler_frame_width);
             const int32_t sx = *reinterpret_cast<const int32_t*>(r + g_csp_structs.tl_ruler_scroll_x);
             if (std::isfinite(fw) && fw > 0.1 && fw <= 1000.0) {
-                frame_width_.store(fw, std::memory_order_relaxed);
+                out_fw = fw;
+                out_has_fw = true;
             }
-            scroll_x_.store(sx, std::memory_order_relaxed);
+            out_sx = sx;
+            out_has_sx = true;
 
-            // Capture live PWTimeLine* via PWTimeLineModelReader ([+tl_ruler_reader])
+            // Capture live PWTimeLine* via PWTimeLineModelReader ([+tl_ruler_reader]); nullptr when unattached!
             const auto* reader = *reinterpret_cast<const uint8_t* const*>(r + g_csp_structs.tl_ruler_reader);
             if (reader) {
                 const auto* m_ctrl = *reinterpret_cast<const uint8_t* const*>(reader + 0x10);
                 if (m_ctrl && *reinterpret_cast<const int32_t*>(m_ctrl + 8) > 0) {
-                    const auto* model = *reinterpret_cast<const uint8_t* const*>(reader + 0x08);
+                    void* model = *reinterpret_cast<void* const*>(reader + 0x08);
                     if (model) {
-                        const auto* container = *reinterpret_cast<const uint8_t* const*>(model + 0x58);
+                        out_ctrl = model;
+                        const auto* container = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(model) + 0x58);
                         if (container) {
-                            void* tl = *reinterpret_cast<void* const*>(container + 0xB0);
-                            if (tl) ruler_tl_.store(tl, std::memory_order_release);
+                            out_tl = *reinterpret_cast<void* const*>(container + 0xB0);
                         }
                     }
                 }
             }
+            return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_ctrl = nullptr;
+            out_tl   = nullptr;
+            return false;
         }
+    }
+
+    bool read_player_timeline_and_bounds_seh(
+        void*    player,
+        void*&   out_tl,
+        bool&    out_has_bounds,
+        int32_t& out_start,
+        int32_t& out_end
+    ) const noexcept {
+        out_tl = nullptr;
+        out_has_bounds = false;
+        out_start = 0;
+        out_end = 0;
+        if (!player) return false;
+        __try {
+            const auto* p = reinterpret_cast<const uint8_t*>(player);
+            void* tl = *reinterpret_cast<void* const*>(p + g_csp_structs.tl_player_timeline);
+            out_tl = tl;
+            if (!tl) return false;
+            const auto* t = reinterpret_cast<const uint8_t*>(tl);
+            const double s = *reinterpret_cast<const double*>(t + 0x10);
+            const double e = fn_tl_end_frame_ ? fn_tl_end_frame_(tl) : *reinterpret_cast<const double*>(t + 0x18);
+            if (std::isfinite(s) && std::isfinite(e) && e > s && s >= -100000.0 && e <= 10000000.0) {
+                out_start = static_cast<int32_t>(std::llround(s));
+                out_end   = static_cast<int32_t>(std::llround(e));
+                out_has_bounds = (out_end > out_start);
+            }
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_tl = nullptr;
+            out_has_bounds = false;
+            return false;
+        }
+    }
+
+    SavedPlayerLoopState apply_player_override_seh(void* player, int32_t lo, int32_t hi) const noexcept {
+        SavedPlayerLoopState st{};
+        if (!player || hi <= lo) return st;
+        __try {
+            auto* p = reinterpret_cast<uint8_t*>(player);
+            st.player     = player;
+            st.orig_use   = *(p + g_csp_structs.tl_player_use_range);
+            st.orig_start = *reinterpret_cast<const double*>(p + g_csp_structs.tl_player_range_start);
+            st.orig_end   = *reinterpret_cast<const double*>(p + g_csp_structs.tl_player_range_end);
+
+            *(p + g_csp_structs.tl_player_use_range)                            = 1;
+            *reinterpret_cast<double*>(p + g_csp_structs.tl_player_range_start) = static_cast<double>(lo);
+            *reinterpret_cast<double*>(p + g_csp_structs.tl_player_range_end)   = static_cast<double>(hi);
+
+            if (p_g_loop_play_) {
+                st.orig_glb_loop = *p_g_loop_play_;
+                *p_g_loop_play_  = 1;
+                st.restored_glb  = true;
+            }
+            st.applied = true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            st.applied = false;
+        }
+        return st;
+    }
+
+    bool lookup_active_range_for_timeline(void* tl, int32_t& out_in, int32_t& out_out) const noexcept {
+        if (!tl) return false;
+        std::lock_guard<std::mutex> lk(slots_mtx_);
+        for (const auto& s : slots_) {
+            if (s.tl == tl) {
+                if (!s.active || s.out_frame <= s.in_frame) return false;
+                out_in  = s.in_frame;
+                out_out = s.out_frame;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool lookup_slot_for_timeline(
+        void*    tl,
+        bool&    out_active,
+        int32_t& out_in,
+        int32_t& out_out,
+        bool&    out_has_range
+    ) const noexcept {
+        out_active = false; out_in = 0; out_out = 24; out_has_range = false;
+        if (!tl) return false;
+        std::lock_guard<std::mutex> lk(slots_mtx_);
+        for (const auto& s : slots_) {
+            if (s.tl == tl) {
+                out_active    = s.active;
+                out_in        = s.in_frame;
+                out_out       = s.out_frame;
+                out_has_range = s.has_range;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void upsert_slot_state(
+        void*   tl,
+        void*   ctrl,
+        void*   cm,
+        bool    active,
+        int32_t in_f,
+        int32_t out_f,
+        bool    has_range
+    ) noexcept {
+        if (!tl) return;
+        std::lock_guard<std::mutex> lk(slots_mtx_);
+        const uint64_t tick = ++slot_clock_;
+        for (auto& s : slots_) {
+            if (s.tl == tl) {
+                if (ctrl) s.tl_ctrl = ctrl;
+                if (cm)   s.canvas_model = cm;
+                s.active    = active;
+                s.in_frame  = in_f;
+                s.out_frame = out_f;
+                s.has_range = has_range || s.has_range;
+                s.last_use  = tick;
+                return;
+            }
+        }
+        if (slots_.size() >= kMaxTimelineSlots) {
+            auto oldest = std::min_element(slots_.begin(), slots_.end(),
+                [](const TimelineLoopSlot& a, const TimelineLoopSlot& b) noexcept { return a.last_use < b.last_use; });
+            if (oldest != slots_.end()) slots_.erase(oldest);
+        }
+        slots_.push_back(TimelineLoopSlot{ tl, ctrl, cm, active, in_f, out_f, has_range, tick });
+    }
+
+    void update_slot_range_if_exists(void* tl, int32_t in_f, int32_t out_f, bool mark_has_range) noexcept {
+        if (!tl) return;
+        std::lock_guard<std::mutex> lk(slots_mtx_);
+        for (auto& s : slots_) {
+            if (s.tl == tl) {
+                s.in_frame  = in_f;
+                s.out_frame = out_f;
+                if (mark_has_range) s.has_range = true;
+                s.last_use = ++slot_clock_;
+                return;
+            }
+        }
+    }
+
+    void purge_slots(void* cm, void* ctrl, void* tl) noexcept {
+        bool cleared_active = false;
+        {
+            std::lock_guard<std::mutex> lk(slots_mtx_);
+            slots_.erase(
+                std::remove_if(slots_.begin(), slots_.end(), [&](const TimelineLoopSlot& s) noexcept {
+                    return (cm && s.canvas_model == cm) || (ctrl && s.tl_ctrl == ctrl) || (tl && s.tl == tl);
+                }),
+                slots_.end());
+        }
+        void* cur_tl   = active_tl_.load(std::memory_order_acquire);
+        void* cur_ctrl = active_ctrl_.load(std::memory_order_acquire);
+        void* cur_cm   = active_cm_.load(std::memory_order_acquire);
+        if ((cm && cur_cm == cm) || (ctrl && cur_ctrl == ctrl) || (tl && cur_tl == tl)) {
+            cleared_active = true;
+            abort_drag();
+            hover_part_ = kDragNone;
+            restore_hover_cursor();
+            active_tl_.store(nullptr, std::memory_order_release);
+            active_ctrl_.store(nullptr, std::memory_order_release);
+            active_cm_.store(nullptr, std::memory_order_release);
+            ruler_tl_.store(nullptr, std::memory_order_release);
+            loop_on_.store(false, std::memory_order_release);
+        }
+        if (cleared_active) {
+            invalidate_all_overlays();
+        }
+    }
+
+    void* resolve_live_timeline_const() const noexcept {
+        if (fn_active_canvas_query_) {
+            void* cm = nullptr;
+            if (fn_active_canvas_query_(cm)) {
+                if (!cm) return nullptr;
+                void* ctrl = nullptr;
+                void* tl   = nullptr;
+                if (resolve_timeline_from_canvas_seh(cm, ctrl, tl)) {
+                    return tl;
+                }
+            }
+        }
+        return active_tl_.load(std::memory_order_acquire);
+    }
+
+    void sync_active_timeline(void* new_tl, void* new_ctrl, void* new_cm, bool notify_overlays) noexcept {
+        void* old_tl = active_tl_.load(std::memory_order_acquire);
+        if (new_tl == old_tl) {
+            if (new_ctrl) active_ctrl_.store(new_ctrl, std::memory_order_release);
+            if (new_cm)   active_cm_.store(new_cm, std::memory_order_release);
+            ruler_tl_.store(new_tl, std::memory_order_release);
+            if (new_tl && (new_ctrl || new_cm)) {
+                std::lock_guard<std::mutex> lk(slots_mtx_);
+                for (auto& s : slots_) {
+                    if (s.tl == new_tl) {
+                        if (new_ctrl && !s.tl_ctrl) s.tl_ctrl = new_ctrl;
+                        if (new_cm && !s.canvas_model) s.canvas_model = new_cm;
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Active document or timeline switched! Abort any in-progress handle drag on the outgoing tab.
+        abort_drag();
+        hover_part_ = kDragNone;
+        restore_hover_cursor();
+
+        active_tl_.store(new_tl, std::memory_order_release);
+        active_ctrl_.store(new_ctrl, std::memory_order_release);
+        active_cm_.store(new_cm, std::memory_order_release);
+        ruler_tl_.store(new_tl, std::memory_order_release);
+
+        bool    next_on        = false;
+        int32_t next_in        = 0;
+        int32_t next_out       = 24;
+        bool    next_has_range = false;
+        if (new_tl && lookup_slot_for_timeline(new_tl, next_on, next_in, next_out, next_has_range)) {
+            in_frame_.store(next_in, std::memory_order_relaxed);
+            out_frame_.store(next_out, std::memory_order_relaxed);
+            loop_on_.store(next_on, std::memory_order_release);
+            if (new_ctrl || new_cm) {
+                std::lock_guard<std::mutex> lk(slots_mtx_);
+                for (auto& s : slots_) {
+                    if (s.tl == new_tl) {
+                        if (new_ctrl && !s.tl_ctrl) s.tl_ctrl = new_ctrl;
+                        if (new_cm && !s.canvas_model) s.canvas_model = new_cm;
+                        break;
+                    }
+                }
+            }
+        } else {
+            loop_on_.store(false, std::memory_order_release);
+        }
+
+        if (persist_ini_) {
+            static std::atomic<uint32_t> s_sw_log{0};
+            if (s_sw_log.fetch_add(1, std::memory_order_relaxed) < 32u) {
+                FILE* df = nullptr;
+                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
+                    std::fprintf(df, "[TempLoop] tl switch %p -> %p (cm=%p) active=%d range=%d..%d\n",
+                                 old_tl, new_tl, new_cm, next_on ? 1 : 0, next_in, next_out);
+                    std::fclose(df);
+                }
+            }
+        }
+
+        if (notify_overlays) {
+            invalidate_all_overlays();
+        } else {
+            invalidate_button();
+            invalidate_frame_data();
+        }
+    }
+
+    void sync_from_live_context(bool notify_overlays) noexcept {
+        if (fn_active_canvas_query_) {
+            void* cm = nullptr;
+            if (fn_active_canvas_query_(cm)) {
+                void* ctrl = nullptr;
+                void* tl   = nullptr;
+                if (cm) resolve_timeline_from_canvas_seh(cm, ctrl, tl);
+                sync_active_timeline(tl, ctrl, cm, notify_overlays);
+                return;
+            }
+        }
+        if (void* rv = ruler_view_.load(std::memory_order_acquire)) {
+            update_ruler_metrics_seh(rv, notify_overlays);
+        }
+    }
+
+    void update_ruler_metrics_seh(void* ruler_view, bool notify_overlays = true) noexcept {
+        if (!ruler_view) return;
+        double  fw = 0.0;
+        bool    has_fw = false;
+        int32_t sx = 0;
+        bool    has_sx = false;
+        void*   ctrl = nullptr;
+        void*   tl   = nullptr;
+        if (!read_ruler_metrics_and_tl_seh(ruler_view, fw, has_fw, sx, has_sx, ctrl, tl)) {
+            return;
+        }
+        if (has_fw) frame_width_.store(fw, std::memory_order_relaxed);
+        if (has_sx) scroll_x_.store(sx, std::memory_order_relaxed);
+
+        void* matched_cm = nullptr;
+        if (tl && fn_active_canvas_query_) {
+            void* cm = nullptr;
+            if (fn_active_canvas_query_(cm) && cm) {
+                void* cm_ctrl = nullptr;
+                void* cm_tl   = nullptr;
+                if (resolve_timeline_from_canvas_seh(cm, cm_ctrl, cm_tl) && cm_tl == tl) {
+                    matched_cm = cm;
+                }
+            }
+        }
+        sync_active_timeline(tl, ctrl, matched_cm, notify_overlays);
     }
 
     bool read_current_timeline_bounds(int32_t& out_start, int32_t& out_end, int32_t& out_cur, double& out_fps) const noexcept {
@@ -2076,6 +2527,16 @@ private:
     std::atomic<int32_t> in_frame_{0};
     std::atomic<int32_t> out_frame_{24};
     bool                 has_saved_range_  = false;
+    int32_t              global_saved_in_  = 0;
+    int32_t              global_saved_out_ = 24;
+    bool                 persist_ini_      = false;
+    ActiveCanvasQueryFn  fn_active_canvas_query_ = nullptr;
+    mutable std::mutex   slots_mtx_;
+    std::vector<TimelineLoopSlot> slots_;
+    uint64_t             slot_clock_       = 0ULL;
+    std::atomic<void*>   active_tl_{nullptr};
+    std::atomic<void*>   active_ctrl_{nullptr};
+    std::atomic<void*>   active_cm_{nullptr};
 
     std::atomic<void*>   ruler_view_{nullptr};
     std::atomic<void*>   layout_view_{nullptr};
