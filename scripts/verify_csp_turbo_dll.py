@@ -25,6 +25,9 @@ def verify_source_guardrails(repo_root: Path) -> None:
     inst_dir = repo_root / "cpp" / "csp_turbo" / "installer"
     test_dir = repo_root / "cpp" / "csp_turbo" / "tests"
     src_files = sorted(list(src_dir.glob("*.hpp")) + list(src_dir.glob("*.cpp")))
+    tlg_dir = src_dir / "timeline_gpu"
+    if tlg_dir.exists():
+        src_files += sorted(f for f in tlg_dir.rglob("*") if f.suffix in (".hpp", ".cpp", ".inl"))
     if inst_dir.exists():
         src_files += sorted(list(inst_dir.glob("*.hpp")) + list(inst_dir.glob("*.cpp")))
 
@@ -118,6 +121,56 @@ def verify_source_guardrails(repo_root: Path) -> None:
         + "\n  ".join(missing_ui_scope)
     )
 
+    # Guardrail 4a (Engine 83, audit P1-4): every Engine 83 present entry point runs inside ScopedPureUiOverlayOp so
+    # a GPU Timeline render / present driven from a hook, timer or overlay change never poisons is_active_brush_stroke(),
+    # GPU dirty flags or RunningFileHistory. Checks (1) every e83_* timer / overlay / tick entry function and (2) every
+    # g_timeline_gpu present call site's enclosing top-level function.
+    e83_entry_re = re.compile(r"^static\s+[\w:<>\s\*&]*?\b(e83_(?:timer_proc|overlay_changed_cb|tick_from_msg))\s*\(")
+    e83_call_re = re.compile(r"g_timeline_gpu\.(on_stock_draw|after_run_draw|on_window_blit|on_window_blit_done|overlay_changed|tick)\s*\(")
+    fn_start_re = re.compile(r"^static\s+[^=;]*\([^;]*$")
+    missing_e83_scope: list[str] = []
+    e83_entries = 0
+    e83_calls = 0
+    for i, raw_ln in enumerate(dll_lines, 1):
+        m = e83_entry_re.match(raw_ln)
+        if m:
+            e83_entries += 1
+            if "ScopedPureUiOverlayOp" not in "\n".join(dll_lines[i : min(len(dll_lines), i + 6)]):
+                missing_e83_scope.append(f"dllmain.cpp:{i} ({m.group(1)}) missing ScopedPureUiOverlayOp")
+        code_ln = strip_line_comment(raw_ln)
+        if e83_call_re.search(code_ln):
+            e83_calls += 1
+            j = i - 1
+            while j > 0 and not fn_start_re.match(dll_lines[j - 1]):
+                j -= 1
+            head = "\n".join(dll_lines[j - 1 : min(len(dll_lines), j + 12)]) if j > 0 else ""
+            if "ScopedPureUiOverlayOp" not in head:
+                missing_e83_scope.append(f"dllmain.cpp:{i} g_timeline_gpu present call outside a ScopedPureUiOverlayOp function")
+    assert e83_entries >= 3 and e83_calls >= 6, (
+        f"Engine 83 present entry points not found (entries={e83_entries}, calls={e83_calls}); lint would be vacuous"
+    )
+    assert not missing_e83_scope, (
+        "Engine 83 present entry points must enter ScopedPureUiOverlayOp:\n  " + "\n  ".join(missing_e83_scope)
+    )
+
+    # Guardrail 4c (Engine 83 module layout): timeline_gpu/timeline_gpu.hpp is the ONLY header includable outside
+    # timeline_gpu/; nothing outside may include timeline_gpu/detail/*.
+    detail_inc_re = re.compile(r'#\s*include\s*[<"][^">]*timeline_gpu/detail/')
+    bad_detail_inc: list[str] = []
+    cpp_root = repo_root / "cpp" / "csp_turbo"
+    for f in sorted(list(cpp_root.rglob("*.hpp")) + list(cpp_root.rglob("*.cpp")) + list(cpp_root.rglob("*.inl"))):
+        if "build" in f.relative_to(cpp_root).parts[:1]:
+            continue
+        if tlg_dir in f.parents:
+            continue
+        for i, raw_ln in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            if detail_inc_re.search(strip_line_comment(raw_ln)):
+                bad_detail_inc.append(f"{f.relative_to(repo_root)}:{i}: {raw_ln.strip()}")
+    assert not bad_detail_inc, (
+        "Only timeline_gpu/timeline_gpu.hpp may be included outside timeline_gpu/ (internal detail include):\n  "
+        + "\n  ".join(bad_detail_inc)
+    )
+
     # Guardrail 4b (Engine 82 I-VRAM-ORDER): every GPU allocation under gpu_playback/ goes through the
     # VramLedger RAII wrappers in gp_vram.hpp; raw CreateTexture2D / CreateTexture3D / CreateBuffer
     # anywhere else in that directory would escape the ledger, the fence-tracked frees and the budget floor.
@@ -179,7 +232,7 @@ def verify_source_guardrails(repo_root: Path) -> None:
         )
         assert not local_path_re.search(readme_text), "Hardcoded local user/dev path forbidden in README.md"
 
-    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger)")
+    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws + {e83_entries} E83 entries / {e83_calls} E83 present calls, 0 timeline_gpu/detail includes outside the module, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger)")
 
 
 def verify_release_docs(repo_root: Path) -> None:
@@ -358,6 +411,8 @@ def main() -> None:
         ("PWTimeLine::FindTrackByLayer", 0x37B5430, "kPrologueTlFindTrackByLayer"),
         ("PWTimeLine::GetLayerEffectiveLabelColor", 0x3028CC0, "kPrologueTlLayerEffColor"),
         ("PWTrackClipView::Draw", 0x32B1F10, "kPrologueTlTrackClipDraw"),
+        ("PWTrackListView::ScrollImpl", 0x323FC30, "kPrologueTlScrollImpl"),
+        ("PWTimeLineView::UpdateDirtyFlags", 0x2E02BE0, "kPrologueTlUpdateDirtyFlags"),
         ("PWZLibSwapCompressor::Compress", 0x34F02C0, "kPrologueSwapCompress"),
         ("PWZLibSwapCompressor::Decompress", 0x34F0350, "kPrologueSwapDecompress"),
         ("SQLite_winAccess", 0x35040D0, "kPrologueSqliteWinAccess"),
@@ -512,6 +567,24 @@ def main() -> None:
             f"(expected {expected_sh[:12]}, got {m_sh.group(1)[:12] if m_sh else 'missing'})"
         )
         print(f"[PASS] gp_shaders_dxbc.hpp precompiled SM 5.0 DXBC matches sources (sha={expected_sh[:12]})")
+
+    # Verify precompiled Engine 83 GPU Timeline DXBC header matches tlg_shaders.hlsl byte-for-byte
+    tlg_hdr = repo_root / "cpp" / "csp_turbo" / "src" / "timeline_gpu" / "detail" / "tlg_shaders_dxbc.hpp"
+    tlg_gen = repo_root / "scripts" / "compile_timeline_gpu_shaders.py"
+    if tlg_hdr.exists() or tlg_gen.exists():
+        assert tlg_hdr.exists() and tlg_gen.exists(), "Missing Engine 83 shader header or compile script!"
+        import importlib.util
+        _tspec = importlib.util.spec_from_file_location("_tlg_shader_gen", str(tlg_gen))
+        assert _tspec is not None and _tspec.loader is not None
+        _tmod = importlib.util.module_from_spec(_tspec)
+        _tspec.loader.exec_module(_tmod)
+        tlg_sha = _tmod.source_sha256()
+        m_tsh = re.search(r'kSourceSha256\s*=\s*"([0-9a-fA-F]{64})"', tlg_hdr.read_text(encoding="utf-8"))
+        assert m_tsh and m_tsh.group(1).lower() == tlg_sha, (
+            f"tlg_shaders_dxbc.hpp is STALE! Re-run: py -3 scripts/compile_timeline_gpu_shaders.py "
+            f"(expected {tlg_sha[:12]}, got {m_tsh.group(1)[:12] if m_tsh else 'missing'})"
+        )
+        print(f"[PASS] tlg_shaders_dxbc.hpp precompiled SM 5.0 DXBC matches tlg_shaders.hlsl (sha={tlg_sha[:12]})")
 
     if is_release_dll:
         assert rel_exact in dll_bytes, f"Release {dll_file.name} missing clean version '{base_ver}'"

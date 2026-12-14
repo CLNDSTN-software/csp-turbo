@@ -2885,8 +2885,16 @@ public:
         uint32_t staging = 0u;
         for (uint32_t i = 0; i < kStagingCount; ++i) staging += upload_tex_[i] ? 1u : 0u;
         return estimate_vram_bytes(swap_w_, swap_h_, swap_chain_ ? 3u : 0u, tex_mirror_ != nullptr,
-                                   staging, strip_h_tex_ != nullptr || strip_v_tex_ != nullptr, kStripBandMax, slots);
+                                   staging, strip_h_tex_ != nullptr || strip_v_tex_ != nullptr, kStripBandMax, slots) +
+               external_layer_vram_.load(std::memory_order_relaxed);
     }
+
+    // Engine 83 PR 2 (audit P1-16): VRAM other CompositionHost layers hold on the shared device (the GPU Timeline's
+    // swapchain + Body / Ruler / Under / Compose). Counted as "ours" in Engine 82's ledger, never as CSP commit.
+    void set_external_layer_vram_bytes(uint64_t bytes) noexcept {
+        external_layer_vram_.store(bytes, std::memory_order_relaxed);
+    }
+    uint64_t external_layer_vram_bytes() const noexcept { return external_layer_vram_.load(std::memory_order_relaxed); }
 
 private:
     uint32_t render_gpu_viewport_to_mirror(
@@ -3362,6 +3370,7 @@ private:
     AccMoveFn fn_acc_move_   = nullptr;
     AccRgbFn  fn_acc_rgb_    = nullptr;
     AccRgbFn  fn_acc_alpha_  = nullptr;
+    std::atomic<uint64_t> external_layer_vram_{0ULL};
 
     HMODULE              h_d3d11_         = nullptr;
     HMODULE              h_d3dcompiler_   = nullptr;

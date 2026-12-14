@@ -7,6 +7,7 @@
 #include "playback_scrub_turbo.hpp"
 #include "redo_recovery_turbo.hpp"
 #include "turbo_sounds.hpp"
+#include "timeline_gpu/timeline_gpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +41,54 @@ namespace csp_turbo {
 
 using TimelineRulerDrawFn  = void(__fastcall*)(void* ruler_view, void* gc);
 using TimelineLayoutDrawFn = void(__fastcall*)(void* layout_view, void* gc);
+
+// Engine 83 PR 2 (audit P1-6): the Temp Loop bracket and handles as solid device-pixel primitives, shared by the GDI
+// overlay (draw_ruler_outline_only) and the GPU over-pass so both place them identically at every DPI scale.
+// `ruler_dev` is the ruler view rect in client (device) pixels; frame offsets use CSP's exact FrameToPixelX and
+// round_eps scaling (_mm_cvttsd_si32, never an (int) cast). Order and shapes match the pre-PR-2 GDI drawing exactly
+// at 100%: top / bottom band edges, then IN bar + cap, then OUT bar + cap. `clip` is the ruler rect.
+inline TempLoopPrims temp_loop_prims(const RECT& ruler_dev, int32_t in_f, int32_t out_f, double fw, int32_t sx,
+                                     DpiScale s, bool band_hot, bool in_hot, bool out_hot) noexcept {
+    TempLoopPrims out{};
+    if (!(fw > 0.1) || fw > 1000.0 || out_f <= in_f) return out;
+    const RECT rr = ruler_dev;
+    if (rr.right <= rr.left + 8 || rr.bottom <= rr.top + 8) return out;
+    const int32_t x_in  = rr.left + dpi_round_i(frame_to_px(static_cast<double>(in_f), fw) - sx, s);
+    const int32_t x_out = rr.left + dpi_round_i(frame_to_px(static_cast<double>(out_f) + 1.0, fw) - sx, s);
+    if (x_out < rr.left - 16 || x_in > rr.right + 16) return out;
+    out.clip = rr;
+    auto push = [&](LONG l, LONG t, LONG r, LONG b, COLORREF c) noexcept {
+        if (r <= l || b <= t || out.n >= 8u) return;
+        out.p[out.n++] = SolidPrim{ RECT{ l, t, r, b }, c };
+    };
+    const int32_t vis_x0 = (std::max)(static_cast<int32_t>(rr.left), x_in);
+    const int32_t vis_x1 = (std::min)(static_cast<int32_t>(rr.right), x_out);
+    if (vis_x1 > vis_x0) {
+        const COLORREF edge_col = band_hot ? RGB(145, 215, 255) : RGB(74, 168, 255);
+        const LONG top_h = band_hot ? 3 : 2;
+        const LONG bot_h = band_hot ? 2 : 1;
+        push(vis_x0, rr.top, vis_x1, (std::min)(rr.bottom, rr.top + top_h), edge_col);
+        push(vis_x0, (std::max)(rr.top, rr.bottom - bot_h), vis_x1, rr.bottom, edge_col);
+    }
+    auto edge_handle = [&](int32_t hx, bool is_in, bool hot) noexcept {
+        if (hx < rr.left - 10 || hx > rr.right + 10) return;
+        const COLORREF col = hot ? RGB(165, 226, 255) : RGB(74, 168, 255);
+        const int32_t line_w = hot ? 3 : 2;
+        push(is_in ? hx : (hx - line_w), rr.top, is_in ? (hx + line_w) : hx, rr.bottom, col);
+        const int32_t cap_w = hot ? 7 : 6;
+        const int32_t cap_h = hot ? 6 : 5;
+        push(is_in ? hx : (hx - cap_w), rr.top, is_in ? (hx + cap_w) : hx, (std::min)(rr.bottom, rr.top + cap_h), col);
+    };
+    edge_handle(x_in, true, in_hot);
+    edge_handle(x_out, false, out_hot);
+    return out;
+}
+
+// Ruler rect (as ConvertToWindow reports it) -> client pixels, using the coordinate model Engine 83 proved from
+// CSP's own cache sizes (identity until proven, i.e. the pre-PR-2 behaviour).
+inline RECT temp_loop_ruler_device_rect(const RECT& ruler_win, DpiScale s) noexcept {
+    return rect_to_device(ruler_win, s, static_cast<CoordModel>(g_tlg_view_coord_model.load(std::memory_order_acquire)));
+}
 
 class TimelineTempLoopEngine {
 public:
@@ -893,21 +942,15 @@ private:
 
     static inline int32_t frame_to_local_x(double frame, double frame_width, int32_t scroll_x) noexcept {
         if (frame_width <= 0.0) return -scroll_x;
-        const double px = frame * frame_width;
-        const int32_t cx = (px < 0.0) ? static_cast<int32_t>(px - 0.99999999)
-                                      : static_cast<int32_t>(px + 1e-8);
-        return cx - scroll_x;
+        return frame_to_px(frame, frame_width) - scroll_x;   // bit-exact 0x302A570, cvttsd2si (no UB on NaN)
     }
 
     static inline int32_t local_x_to_frame(int32_t local_x, double frame_width, int32_t scroll_x, bool round_nearest) noexcept {
         if (frame_width <= 0.0) return 0;
         const double f = static_cast<double>(local_x + scroll_x) / frame_width;
-        if (round_nearest) {
-            return (f < 0.0) ? static_cast<int32_t>(f - 0.50000001)
-                             : static_cast<int32_t>(f + 0.50000001);
-        }
-        return (f < 0.0) ? static_cast<int32_t>(f - 0.99999999)
-                         : static_cast<int32_t>(f + 1e-8);
+        const double r = round_nearest ? ((f < 0.0) ? (f - 0.50000001) : (f + 0.50000001))
+                                       : ((f < 0.0) ? (f - 0.99999999) : (f + 1e-8));
+        return _mm_cvttsd_si32(_mm_set_sd(r));   // P2-10: NaN / overflow -> INT32_MIN, never UB
     }
 
     void draw_translucent_rect(HDC hdc, int x, int y, int w, int h, COLORREF col, uint8_t alpha) const noexcept {
@@ -1032,63 +1075,52 @@ private:
         const int32_t sx = scroll_x_.load(std::memory_order_relaxed);
         if (fw <= 0.1 || fw > 1000.0) return;
 
-        const RECT rr = ruler_rect_;
-        if (rr.right <= rr.left + 8 || rr.bottom <= rr.top + 8) return;
-
-        const int32_t x_in  = rr.left + frame_to_local_x(static_cast<double>(in_f), fw, sx);
-        const int32_t x_out = rr.left + frame_to_local_x(static_cast<double>(out_f + 1), fw, sx);
-        if (x_out < rr.left - 16 || x_in > rr.right + 16) return;
+        // Engine 83 PR 2 (P1-6): the same device-pixel primitives the GPU over-pass draws.
+        const TempLoopPrims prims = current_prims(fw, sx, in_f, out_f);
+        if (prims.n == 0u) return;
 
         const int saved = SaveDC(hdc);
         if (!saved) return;
         IntersectClipRect(hdc, clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom);
-
-        const int32_t vis_x0 = std::max<int32_t>(rr.left, x_in);
-        const int32_t vis_x1 = std::min<int32_t>(rr.right, x_out);
-
-        const bool band_hot = (drag_mode_ == kDragBand || hover_part_ == kDragBand);
-        const bool in_hot   = (drag_mode_ == kDragIn   || hover_part_ == kDragIn);
-        const bool out_hot  = (drag_mode_ == kDragOut  || hover_part_ == kDragOut);
-
         // Outline ONLY (zero translucent fill wash -> CSP's frame ticks & numbers stay 100% clear!)
-        if (vis_x1 > vis_x0) {
-            const COLORREF edge_col = band_hot ? RGB(145, 215, 255) : RGB(74, 168, 255);
-            HBRUSH edge_br = CreateSolidBrush(edge_col);
-            const LONG top_h = band_hot ? 3 : 2;
-            const LONG bot_h = band_hot ? 2 : 1;
-            RECT top_rc{ vis_x0, rr.top, vis_x1, std::min<LONG>(rr.bottom, rr.top + top_h) };
-            RECT bot_rc{ vis_x0, std::max<LONG>(rr.top, rr.bottom - bot_h), vis_x1, rr.bottom };
-            FillRect(hdc, &top_rc, edge_br);
-            FillRect(hdc, &bot_rc, edge_br);
-            DeleteObject(edge_br);
-        }
-
-        // Crisp slim IN & OUT vertical bracket outlines + subtle 6x5 top inward corner ticks
-        auto draw_edge_handle = [&](int32_t hx, bool is_in, bool hot) {
-            if (hx < rr.left - 10 || hx > rr.right + 10) return;
-            const COLORREF col = hot ? RGB(165, 226, 255) : RGB(74, 168, 255);
-            HBRUSH br = CreateSolidBrush(col);
-            const int32_t line_w = hot ? 3 : 2;
-            const int32_t bx0 = is_in ? hx : (hx - line_w);
-            const int32_t bx1 = is_in ? (hx + line_w) : hx;
-            RECT vrc{ bx0, rr.top, bx1, rr.bottom };
-            FillRect(hdc, &vrc, br);
-
-            // Compact top inward bracket cap (6px wide, 5px tall)
-            const int32_t cap_w = hot ? 7 : 6;
-            const int32_t cap_h = hot ? 6 : 5;
-            const int32_t fx0 = is_in ? hx : (hx - cap_w);
-            const int32_t fx1 = is_in ? (hx + cap_w) : hx;
-            RECT crc{ fx0, rr.top, fx1, std::min<LONG>(rr.bottom, rr.top + cap_h) };
-            FillRect(hdc, &crc, br);
+        for (uint8_t i = 0; i < prims.n; ++i) {
+            HBRUSH br = CreateSolidBrush(prims.p[i].col);
+            FillRect(hdc, &prims.p[i].rc, br);
             DeleteObject(br);
-        };
-
-        draw_edge_handle(x_in,  true,  in_hot);
-        draw_edge_handle(x_out, false, out_hot);
-
+        }
         RestoreDC(hdc, saved);
     }
+
+    TempLoopPrims current_prims(double fw, int32_t sx, int32_t in_f, int32_t out_f) const noexcept {
+        HWND host = ruler_host_hwnd_.load(std::memory_order_acquire);
+        const UINT dpi = (host && IsWindow(host)) ? GetDpiForWindow(host) : 96u;
+        const DpiScale s = DpiScale::from_dpi(dpi ? dpi : 96u);
+        return temp_loop_prims(temp_loop_ruler_device_rect(ruler_rect_, s), in_f, out_f, fw, sx, s,
+                               drag_mode_ == kDragBand || hover_part_ == kDragBand,
+                               drag_mode_ == kDragIn   || hover_part_ == kDragIn,
+                               drag_mode_ == kDragOut  || hover_part_ == kDragOut);
+    }
+
+public:
+    // Engine 83 GPU over-pass: the current bracket primitives for `ruler_dev` (the GPU's own ruler device rect, so
+    // GDI and GPU agree once the coordinate model is proven). Returns false when no bracket is visible.
+    bool gpu_overlay_prims(const RECT& ruler_dev, double fw, int32_t sx, DpiScale s, TempLoopPrims& out,
+                           const TurboConfig& cfg, const TurboConfigExt& ext) const noexcept {
+        out = TempLoopPrims{};
+        if (!is_loop_active(cfg, ext)) return false;
+        const int32_t in_f  = in_frame_.load(std::memory_order_relaxed);
+        const int32_t out_f = out_frame_.load(std::memory_order_relaxed);
+        out = temp_loop_prims(ruler_dev, in_f, out_f, fw, sx, s,
+                              drag_mode_ == kDragBand || hover_part_ == kDragBand,
+                              drag_mode_ == kDragIn   || hover_part_ == kDragIn,
+                              drag_mode_ == kDragOut  || hover_part_ == kDragOut);
+        return out.n != 0u;
+    }
+    // Engine 83: invalidate_ruler() first offers the change to the GPU Timeline (true = presented on the GPU).
+    void set_overlay_changed_cb(bool (*cb)()) noexcept { overlay_changed_cb_ = cb; }
+
+private:
+    bool (*overlay_changed_cb_)() = nullptr;
 
     void draw_frame_data_range_text(HDC hdc, const RECT& clip_rc, int32_t in_f, int32_t out_f) const noexcept {
         const RECT fd = frame_data_rc_;
@@ -1170,8 +1202,11 @@ private:
         const int32_t out_f = out_frame_.load(std::memory_order_relaxed);
         if (out_f <= in_f) return kDragNone;
 
-        const int32_t x_in  = ruler_rect_.left + frame_to_local_x(static_cast<double>(in_f), fw, sx);
-        const int32_t x_out = ruler_rect_.left + frame_to_local_x(static_cast<double>(out_f + 1), fw, sx);
+        // P1-6 / P2-10: the same device-pixel mapping as temp_loop_prims() (no (int) casts, DPI-correct).
+        const DpiScale s = host_dpi_scale();
+        const RECT rr = temp_loop_ruler_device_rect(ruler_rect_, s);
+        const int32_t x_in  = rr.left + dpi_round_i(frame_to_px(static_cast<double>(in_f), fw) - sx, s);
+        const int32_t x_out = rr.left + dpi_round_i(frame_to_px(static_cast<double>(out_f) + 1.0, fw) - sx, s);
 
         const int32_t d_in  = std::abs(client_x - x_in);
         const int32_t d_out = std::abs(client_x - x_out);
@@ -1181,11 +1216,17 @@ private:
         if (allow_band && client_x > x_in + 8 && client_x < x_out - 8) {
             // Top 10px edge strip OR Shift+drag inside the loop range slides both handles!
             const bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            if ((client_y - ruler_rect_.top) <= 10 || shift_down) {
+            if ((client_y - rr.top) <= 10 || shift_down) {
                 return kDragBand;
             }
         }
         return kDragNone;
+    }
+
+    DpiScale host_dpi_scale() const noexcept {
+        HWND host = ruler_host_hwnd_.load(std::memory_order_acquire);
+        const UINT dpi = (host && IsWindow(host)) ? GetDpiForWindow(host) : 96u;
+        return DpiScale::from_dpi(dpi ? dpi : 96u);
     }
 
     DragMode hit_test_ruler(int32_t client_x, int32_t client_y, const TurboConfigExt& ext) const noexcept {
@@ -1217,7 +1258,10 @@ private:
 
         const int32_t lo_bound = drag_tl_start_;
         const int32_t hi_bound = std::max(lo_bound + 1, drag_tl_end_);
-        const int32_t local_x  = client_x - ruler_rect_.left;
+        const DpiScale s = host_dpi_scale();
+        const RECT rr_dev = temp_loop_ruler_device_rect(ruler_rect_, s);
+        const int32_t local_x  = s.is_one() ? (client_x - rr_dev.left)
+                                            : static_cast<int32_t>(std::lround(static_cast<double>(client_x - rr_dev.left) / s.s));
 
         int32_t cur_in  = in_frame_.load(std::memory_order_relaxed);
         int32_t cur_out = out_frame_.load(std::memory_order_relaxed);
@@ -1420,6 +1464,8 @@ private:
     }
 
     void invalidate_ruler() const noexcept {
+        // Engine 83: while the GPU Timeline is leased the bracket animates on the GPU at display rate.
+        if (overlay_changed_cb_ && overlay_changed_cb_()) return;
         HWND host = ruler_host_hwnd_.load(std::memory_order_acquire);
         if (host && IsWindow(host) && ruler_valid_.load(std::memory_order_acquire)) {
             InvalidateRect(host, &ruler_rect_, FALSE);
