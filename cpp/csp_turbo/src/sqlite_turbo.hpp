@@ -373,16 +373,27 @@ public:
         if (!filename) return false;
         if (ends_with_ci(filename, ".todb") ||
             ends_with_ci(filename, ".cmdb") ||
-            ends_with_ci(filename, ".cat")) {
+            ends_with_ci(filename, ".cat") ||
+            ends_with_ci(filename, ".spws") ||
+            ends_with_ci(filename, ".spwi") ||
+            ends_with_ci(filename, ".tlbr")) {
             return true;
         }
         return contains_ci(filename, "clipstudiocommon") ||
                contains_ci(filename, "\\tool\\") ||
                contains_ci(filename, "/tool/") ||
+               contains_ci(filename, "\\toolbar\\") ||
+               contains_ci(filename, "/toolbar/") ||
                contains_ci(filename, "\\material\\") ||
                contains_ci(filename, "/material/") ||
                contains_ci(filename, "\\catalog\\") ||
                contains_ci(filename, "/catalog/") ||
+               contains_ci(filename, "\\workspace\\") ||
+               contains_ci(filename, "/workspace/") ||
+               contains_ci(filename, "\\placement\\") ||
+               contains_ci(filename, "/placement/") ||
+               contains_ci(filename, "\\applicationstate\\") ||
+               contains_ci(filename, "/applicationstate/") ||
                contains_ci(filename, "preference") ||
                contains_ci(filename, "layout");
     }
@@ -425,6 +436,39 @@ public:
             return false;
         }
         return from_db_chunk_open || (zVfs != nullptr && zVfs[0] != '\0') || is_temp_working_db(filename);
+    }
+
+    static bool is_tool_or_app_db(const char* filename) {
+        // NEVER touch synchronous/WAL mode on user artwork files (.clip / .cmc / .lip)
+        // or on CSP workspace/placement/toolbar/application-state DBs (Issue #115).
+        if (!filename || is_user_artwork_file(filename)) {
+            return false;
+        }
+        if (ends_with_ci(filename, ".spws") ||
+            ends_with_ci(filename, ".spwi") ||
+            ends_with_ci(filename, ".tlbr") ||
+            contains_ci(filename, "\\workspace\\") ||
+            contains_ci(filename, "/workspace/") ||
+            contains_ci(filename, "\\placement\\") ||
+            contains_ci(filename, "/placement/") ||
+            contains_ci(filename, "\\applicationstate\\") ||
+            contains_ci(filename, "/applicationstate/") ||
+            contains_ci(filename, "\\toolbar\\") ||
+            contains_ci(filename, "/toolbar/")) {
+            return false;
+        }
+        if (ends_with_ci(filename, ".todb") ||
+            ends_with_ci(filename, ".cmdb") ||
+            ends_with_ci(filename, ".db") ||
+            ends_with_ci(filename, ".sqlite") ||
+            ends_with_ci(filename, ".cat")) {
+            return true;
+        }
+        return contains_ci(filename, "tool") ||
+               contains_ci(filename, "material") ||
+               contains_ci(filename, "catalog") ||
+               contains_ci(filename, "preference") ||
+               contains_ci(filename, "layout");
     }
 
 private:
@@ -494,25 +538,6 @@ private:
             if (ok) return true;
         }
         return false;
-    }
-
-    static bool is_tool_or_app_db(const char* filename) {
-        // NEVER touch synchronous mode on user artwork files (.clip / .cmc / .lip)!
-        if (is_user_artwork_file(filename)) {
-            return false;
-        }
-        if (ends_with_ci(filename, ".todb") ||
-            ends_with_ci(filename, ".cmdb") ||
-            ends_with_ci(filename, ".db") ||
-            ends_with_ci(filename, ".sqlite") ||
-            ends_with_ci(filename, ".cat")) {
-            return true;
-        }
-        return contains_ci(filename, "tool") ||
-               contains_ci(filename, "material") ||
-               contains_ci(filename, "catalog") ||
-               contains_ci(filename, "preference") ||
-               contains_ci(filename, "layout");
     }
 
     SqlitePrepare16V2Fn fn_prepare16_v2_ = nullptr;

@@ -47,6 +47,7 @@ SEED_521_SHA256 = "7bc7853a7d059cf523db43dafbf533db8b2c8904f79eec1a4096093a3552d
 # Canonical Hook Registry: canonical_name -> (5.2.1.0 RVA, prologue_len, dllmain_rva_const)
 SEED_HOOKS = {
     "URApp::ApplyWorkspace":           (0x033D440, 19),
+    "URApp::SaveDockPlacementBlob":    (0x03DFC30, 20),
     "PWDoCommandStack::~PWDoCommandStack": (0x0596F80, 15),
     "URAutoRecoverySaver::OnTimer":    (0x0620F40, 15),
     "PropBag::GetInt32":               (0x0623700, 15),
@@ -180,6 +181,10 @@ SEED_HELPERS = {
     "PWString::CtorAscii":             0x2181C80,
     "PWString::Dtor":                  0x2181E90,
     "PWString::Equals":                0x2187EB0,
+    "PWData::CtorDefault":             0x218C7A0,
+    "PWData::Dtor":                    0x218C7D0,
+    "PWData::Clear":                   0x218CB40,
+    "PWData::Append":                  0x218C920,
     "PWByteBuf::Resize":               0x218D7F0,
     "PWStream::Read":                  0x218ECE0,
     "PWStream::ReadBE64":              0x218F2A0,
