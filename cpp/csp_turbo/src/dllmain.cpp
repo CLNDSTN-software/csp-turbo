@@ -5180,7 +5180,7 @@ static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
             g_stats.timeline_frame_sets.fetch_add(1, std::memory_order_relaxed);
         }
         if (!playing_now && frame_changed) {
-            g_gpu_scrub_burst.record_set_frame(GetTickCount64());
+            g_gpu_scrub_burst.arm_immediate(GetTickCount64());
             if (g_live_enabled.load(std::memory_order_relaxed) &&
                 g_gpu_playback.is_playing_or_armed() &&
                 GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
@@ -12344,7 +12344,12 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (msg->message == WM_LBUTTONUP || msg->message == WM_NCLBUTTONUP ||
                 msg->message == 0x0247u /*WM_POINTERUP*/ || msg->message == WM_CAPTURECHANGED ||
                 msg->message == WM_CANCELMODE) {
-                timeline_3d_state().lmb_scrub_hold.store(false, std::memory_order_relaxed);
+                const bool was_scrub_hold =
+                    timeline_3d_state().lmb_scrub_hold.exchange(false, std::memory_order_relaxed);
+                if (was_scrub_hold &&
+                    (msg->message == WM_LBUTTONUP || msg->message == WM_NCLBUTTONUP || msg->message == 0x0247u)) {
+                    g_gpu_scrub_burst.arm_immediate(GetTickCount64(), 220ULL);
+                }
             }
         }
         // Feature 12 (v3.7.0, Experimental): swallow stray Alt-release SC_KEYMENU after Alt+Click on timeline folder

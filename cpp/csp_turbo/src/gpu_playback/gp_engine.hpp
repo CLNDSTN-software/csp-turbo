@@ -291,6 +291,20 @@ public:
         std::fill(frame_keys_.begin(), frame_keys_.end(), ContentKey{});
     }
 
+    void invalidate_frame_tiles(Lod lod, int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1) noexcept {
+        if (lod != frame_win_.lod || frame_keys_.empty() || tx1 <= tx0 || ty1 <= ty0) return;
+        const int32_t rx0 = std::clamp<int32_t>(tx0 - frame_win_.t0.x, 0, frame_win_.tiles_x);
+        const int32_t ry0 = std::clamp<int32_t>(ty0 - frame_win_.t0.y, 0, frame_win_.tiles_y);
+        const int32_t rx1 = std::clamp<int32_t>(tx1 - frame_win_.t0.x, rx0, frame_win_.tiles_x);
+        const int32_t ry1 = std::clamp<int32_t>(ty1 - frame_win_.t0.y, ry0, frame_win_.tiles_y);
+        for (int32_t ry = ry0; ry < ry1; ++ry) {
+            const size_t row = static_cast<size_t>(ry) * static_cast<size_t>(frame_win_.tiles_x);
+            for (int32_t rx = rx0; rx < rx1; ++rx) {
+                frame_keys_[row + static_cast<size_t>(rx)] = ContentKey{};
+            }
+        }
+    }
+
     void record_frame_tile_key(TileXY tile, ContentKey key) noexcept {
         const int32_t rx = static_cast<int32_t>(tile.x) - frame_win_.t0.x;
         const int32_t ry = static_cast<int32_t>(tile.y) - frame_win_.t0.y;
@@ -1158,6 +1172,10 @@ public:
 
     void invalidate_frame_cache() noexcept {
         pool_.invalidate_frame_keys();
+    }
+
+    void invalidate_frame_tiles(Lod lod, int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1) noexcept {
+        pool_.invalidate_frame_tiles(lod, tx0, ty0, tx1, ty1);
     }
 
     // PR 3B (ProxyFx, UI thread between wait_preplan_done() and kick_async_preplan(), I-UI-ORDER): PagePool-first
@@ -2069,39 +2087,8 @@ private:
 
     void init_edge_mip_cs() noexcept {
         if (!dev_ || cs_edge_mip_) return;
-        HMODULE hComp = GetModuleHandleA("d3dcompiler_47.dll");
-        if (!hComp) hComp = LoadLibraryA("d3dcompiler_47.dll");
-        if (!hComp) return;
-        using D3DCompileFn = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
-        auto fn = reinterpret_cast<D3DCompileFn>(GetProcAddress(hComp, "D3DCompile"));
-        if (!fn) return;
-        static const char kEdgeMipHlsl[] =
-            "cbuffer CB : register(b0) {\n"
-            "  int vx0; int vy0; int vx1; int vy1;\n"
-            "  uint dst_w; uint dst_h; uint p0; uint p1;\n"
-            "};\n"
-            "Texture2D<float4> g_src : register(t0);\n"
-            "RWTexture2D<unorm float4> g_dst : register(u0);\n"
-            "[numthreads(8,8,1)]\n"
-            "void CSMain(uint3 tid : SV_DispatchThreadID) {\n"
-            "  if (tid.x >= dst_w || tid.y >= dst_h) return;\n"
-            "  int2 mn = int2(vx0, vy0);\n"
-            "  int2 mx = int2(max(vx0, vx1 - 1), max(vy0, vy1 - 1));\n"
-            "  int2 b = int2(tid.xy) * 2;\n"
-            "  float4 c00 = g_src.Load(int3(clamp(b + int2(0,0), mn, mx), 0));\n"
-            "  float4 c10 = g_src.Load(int3(clamp(b + int2(1,0), mn, mx), 0));\n"
-            "  float4 c01 = g_src.Load(int3(clamp(b + int2(0,1), mn, mx), 0));\n"
-            "  float4 c11 = g_src.Load(int3(clamp(b + int2(1,1), mn, mx), 0));\n"
-            "  g_dst[tid.xy] = 0.25 * (c00 + c10 + c01 + c11);\n"
-            "}\n";
-        ID3DBlob* blob = nullptr;
-        ID3DBlob* err  = nullptr;
-        if (SUCCEEDED(fn(kEdgeMipHlsl, sizeof(kEdgeMipHlsl) - 1u, "EdgeMipCS", nullptr, nullptr,
-                         "CSMain", "cs_5_0", 0u, 0u, &blob, &err)) && blob) {
-            (void)dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs_edge_mip_);
-        }
-        if (blob) blob->Release();
-        if (err)  err->Release();
+        // Precompiled build-time SM 5.0 DXBC (gp_shaders_dxbc.hpp): zero runtime d3dcompiler_47.dll load!
+        (void)dev_->CreateComputeShader(dxbc::kEdgeMipCS, sizeof(dxbc::kEdgeMipCS), nullptr, &cs_edge_mip_);
     }
 
     // Edge-clamped mipmap generation over [valid_x0..valid_x1) x [valid_y0..valid_y1) inside frame_tex_
