@@ -116,7 +116,7 @@ public:
         kRmbPauseStepPrevCel= 3,
     };
 
-    using TempLoopQueryFn = bool(*)(int32_t& out_in, int32_t& out_out, uint32_t& out_scrub_mode);
+    using TempLoopQueryFn = bool(*)(void* tl, int32_t& out_in, int32_t& out_out, uint32_t& out_scrub_mode);
 
     void init(uint8_t* exe_base) noexcept {
         exe_base_           = exe_base;
@@ -385,6 +385,16 @@ public:
         paused_by_scrub_.store(false, std::memory_order_release);
         void* expected = player;
         active_player_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        void* ptl = nullptr;
+        __try {
+            ptl = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(player) + g_csp_structs.tl_player_timeline);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ptl = nullptr;
+        }
+        if (ptl) {
+            void* exp_tl = ptl;
+            active_tl_.compare_exchange_strong(exp_tl, nullptr, std::memory_order_acq_rel);
+        }
     }
 
     void on_current_layer_changed(void* layer_ptr) noexcept {
@@ -1371,7 +1381,7 @@ private:
 
         int32_t loop_in = r_start, loop_out = r_end;
         uint32_t loop_scrub = 2;
-        const bool has_temp_loop = (temp_loop_query_ && temp_loop_query_(loop_in, loop_out, loop_scrub) && loop_out >= loop_in);
+        const bool has_temp_loop = (temp_loop_query_ && temp_loop_query_(tl, loop_in, loop_out, loop_scrub) && loop_out >= loop_in);
         if (has_temp_loop) {
             loop_in  = std::clamp(loop_in, r_start, r_end);
             loop_out = std::clamp(loop_out, loop_in, r_end);
@@ -1610,7 +1620,7 @@ private:
         drag_edge_mode_     = cfg.playback_scrub_edge;
         int32_t loop_in = 0, loop_out = 0;
         uint32_t loop_scrub_mode = 2;
-        if (temp_loop_query_ && temp_loop_query_(loop_in, loop_out, loop_scrub_mode)) {
+        if (temp_loop_query_ && temp_loop_query_(tl, loop_in, loop_out, loop_scrub_mode)) {
             if (loop_scrub_mode == 0 || loop_scrub_mode == 1) {
                 const int32_t clamped_in  = std::clamp(loop_in, r_start, r_end);
                 const int32_t clamped_out = std::clamp(loop_out, clamped_in, r_end);
