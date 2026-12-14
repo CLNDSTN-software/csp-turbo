@@ -166,6 +166,20 @@ struct CorrectionProbeFns {
     }
 };
 
+// PR 2B (Gate G5 §1): CSP's own color-proof converter. IsReady (0x141BAEE00) lazily Builds the converter
+// (UI thread only, not thread-safe); Convert (0x141BAEE30) maps straight 8-bit R, G, B in place (alpha is
+// never read). Both take the PWColorTranslation* ([PWRender+0x68]) in rcx.
+struct ProofProbeFns {
+    using IsReadyFn = int32_t(__fastcall*)(void* conv);
+    using ConvertFn = int32_t(__fastcall*)(void* conv, uint8_t* r, uint8_t* g, uint8_t* b);
+    using Void1Fn   = void(__fastcall*)(void*);
+    IsReadyFn is_ready = nullptr;
+    ConvertFn convert  = nullptr;
+    Void1Fn   sp_dtor  = nullptr;
+    bool ok() const noexcept { return is_ready && convert && sp_dtor; }
+};
+static constexpr uint32_t kProofProbeMaxPx = 8192u;
+
 static constexpr int32_t  kPropCorrection   = 0x2BC;
 static constexpr int32_t  kCb20KindTonal    = 0x0D;
 static constexpr uint32_t kCorrProbeMaxRows = 32u;   // >= LutBaker::kFullRows
@@ -307,6 +321,36 @@ inline int seh_probe_run(const CorrectionProbeFns& f, void* layer, void* src_off
     }
 }
 
+// PR 2B: IsReady (Build if needed) once, then Convert per pixel (in place, straight RGB). Convert's return
+// value is not relied on (its hit / miss paths are not verified); IsReady == 0 -> refused.
+inline int seh_proof_run(const ProofProbeFns& f, void* conv, const uint32_t* in, uint32_t* out, uint32_t n, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        if (f.is_ready(conv) == 0) return kProbeRefused;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint32_t p = in[i];
+            uint8_t b = static_cast<uint8_t>(p), g = static_cast<uint8_t>(p >> 8), r = static_cast<uint8_t>(p >> 16);
+            (void)f.convert(conv, &r, &g, &b);
+            out[i] = 0xFF000000u | static_cast<uint32_t>(b) | (static_cast<uint32_t>(g) << 8) | (static_cast<uint32_t>(r) << 16);
+        }
+        return kProbeOk;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+
+inline int seh_release_raw_sp(ProofProbeFns::Void1Fn dtor, CspSpRaw& sp, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        dtor(&sp);
+        sp = CspSpRaw{};
+        return kProbeOk;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        sp = CspSpRaw{};
+        return kProbeFaulted;
+    }
+}
+
 inline bool seh_layer_alive(uintptr_t layer, uintptr_t ctrl) noexcept {
     if (layer == 0u || ctrl == 0u) return false;
     __try {
@@ -444,6 +488,32 @@ public:
         return Status::Ok;
     }
 
+    // ---------------- PR 2B: color-proof converter probe ----------------
+    void bind_proof(const ProofProbeFns& f) noexcept { proof_ = f; }
+    bool can_proof() const noexcept { return proof_.ok() && !tripped(); }
+    uint64_t proof_probes() const noexcept { return proof_probes_; }
+
+    // Runs CSP's PWColorTranslation::IsReady + Convert on `n` straight pixels (out = converted RGB, a = 255).
+    // UI thread only (UiThreadToken), never while CSP's render fn runs (we are inside the Paint detour, before
+    // the original). Holds a ref on the converter's control block ([PWRender+0x70]) for the call; any SEH
+    // fault latches the sandbox off (I-SEH-LATCH).
+    Status proof_convert(const UiThreadToken& ui, uintptr_t conv, uintptr_t ctrl,
+                         const uint32_t* in, uint32_t* out, uint32_t n) noexcept {
+        if (!proof_.ok() || tripped() || !in || !out || n == 0u || n > kProofProbeMaxPx) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        ConsumedSp sp{};
+        if (!ConsumedSp::make(conv, ctrl, 0u, sp)) return refuse();
+        uint32_t code = 0u;
+        const int st = sandbox_detail::seh_proof_run(proof_, reinterpret_cast<void*>(conv), in, out, n, code);
+        uint32_t rcode = 0u;
+        const int rst = sandbox_detail::seh_release_raw_sp(proof_.sp_dtor, *sp.hand_over(), rcode);
+        ++proof_probes_;
+        if (st == sandbox_detail::kProbeFaulted) return trip("PWColorTranslation::IsReady/Convert (proof)", code);
+        if (rst == sandbox_detail::kProbeFaulted) return trip("SharedPtr::Dtor (proof converter ref)", rcode);
+        if (st != sandbox_detail::kProbeOk) return refuse();
+        return Status::Ok;
+    }
+
     // I-TEARDOWN: per-session scratch dies on the UI thread (Idle / SettleBlitDone / DisableOrStockMode).
     // Never called from DllMain; after an I-SEH-LATCH trip the handles are dropped, never released.
     void release_scratch(const UiThreadToken& ui) noexcept {
@@ -490,6 +560,8 @@ private:
     CspSpRaw         scratch_src_{};   // PR 2A per-session probe scratch (UI thread only)
     CspSpRaw         scratch_dst_{};
     uint64_t         probes_ = 0u;
+    ProofProbeFns    proof_{};          // PR 2B
+    uint64_t         proof_probes_ = 0u;
 };
 
 // ============================================================================
@@ -502,6 +574,11 @@ struct AdjustCacheEntry {
     LutCert  cert{};
     LutClass cls = LutClass::ProbeFailed;
     uint64_t last_frame = 0ULL;
+    // PR 2B: 3D-coupled correction (cls == Coupled3D). `recheck3` = exact recheck_probe() RGB at bake time,
+    // kept for uncertified tables too (an unchanged kernel is never re-baked every frame).
+    Lut3DTable            t3{};
+    LutCert               c3{};
+    std::vector<uint32_t> recheck3;
 };
 
 struct AdjustResolveStats {
@@ -511,6 +588,9 @@ struct AdjustResolveStats {
     uint32_t rebakes     = 0u;   // full bakes triggered by a failed ramp recheck (I-LUT-EXACT-INVAL)
     uint32_t rechecks    = 0u;   // exact 256-step ramp + sentinel checks
     uint32_t uncertified = 0u;   // 3D / spatial / alpha-coupled / probe failure / no slot
+    uint32_t lut3d_bakes = 0u;   // PR 2B: tetrahedral 3D bakes (18^3, then 52^3 if needed)
+    uint32_t lut3d_lowered = 0u; // PR 2B: layers lowered through a 3D LUT this pass
+    uint32_t lut3d_uncertified = 0u;
     AdjustVerdict first_reject = AdjustVerdict::Pending;
 };
 
@@ -529,8 +609,10 @@ inline AdjustVerdict adjust_verdict_of(LutClass c) noexcept {
 // bake it, then place it in a LutBank slot. `probe(layer_ptr, layer_ctrl, in, out, n, fill)` -> bool.
 // Returns false (and sets scene.ineligible) if any layer cannot be lowered: the frame goes Stock.
 // Census scenes are never probed (I-CENSUS-PURE).
+// PR 2B: `bank3d` (nullptr / 0 slots = no 3D) receives certified tetrahedral tables of Coupled3D layers
+// when pol.lut3d_enabled().
 template <typename ProbeFn>
-bool resolve_adjust_luts(FrameScene& scene, LutBank& bank, const FeaturePolicy& pol,
+bool resolve_adjust_luts(FrameScene& scene, LutBank& bank, Lut3DBank* bank3d, const FeaturePolicy& pol,
                          std::unordered_map<uint64_t, AdjustCacheEntry>& cache, ProbeFn&& probe,
                          AdjustResolveStats& st) {
     st = AdjustResolveStats{};
@@ -550,24 +632,63 @@ bool resolve_adjust_luts(FrameScene& scene, LutBank& bank, const FeaturePolicy& 
         if (pol.effective(FeatureId::TonalCorrection) != Rung::Stock) {
             Ctx ctx{ &probe, ls.layer_id, ls.layer_ctrl };
             AdjustCacheEntry& ce = cache[ls.layer_id];
+            const bool can3d = pol.lut3d_enabled() && bank3d != nullptr && bank3d->slots() > 0u;
             bool ok = false;
+            bool known = false; // recheck proved the cached verdict still holds
             if (ce.cert.certified) {
                 ++st.rechecks;
                 ok = LutBaker::recheck(thunk, &ctx, ce.table, ce.cert);
+                known = ok;
                 if (!ok) ++st.rebakes;
+            } else if (ce.cls == LutClass::Coupled3D && !ce.recheck3.empty() && can3d) {
+                ++st.rechecks; // I-LUT-EXACT-INVAL: one exact 8192-px probe (all 18^3 nodes + sentinels)
+                known = Lut3DBaker::recheck(thunk, &ctx, ce.recheck3);
+                ok = known && ce.c3.certified;
+                if (!known) ++st.rebakes;
             }
-            if (!ok) {
+            if (!known) {
                 ++st.bakes;
                 const LutBaker::Result r = LutBaker::bake(thunk, &ctx);
                 ce.table = r.table;
                 ce.cert  = r.cert;
                 ce.cls   = r.cls;
+                ce.t3    = Lut3DTable{};
+                ce.c3    = LutCert{};
+                ce.recheck3.clear();
                 ok = r.cert.certified;
+                if (!ok && r.cls == LutClass::Coupled3D && can3d) {
+                    ++st.lut3d_bakes;
+                    Lut3DBaker::Result r3 = Lut3DBaker::bake(thunk, &ctx);
+                    if (r3.cls == LutClass::Coupled3D) {
+                        ce.t3       = std::move(r3.table);
+                        ce.c3       = r3.cert;
+                        ce.recheck3 = std::move(r3.recheck_ref);
+                        ok = ce.c3.certified;
+                    } else {
+                        ce.cls = LutClass::ProbeFailed;
+                    }
+                }
             }
             ce.last_frame = bank.frame();
             v = adjust_verdict_of(ce.cls);
+            const bool is3d = (ce.cls == LutClass::Coupled3D) && ce.c3.certified && can3d && ok;
+            if (ce.cls == LutClass::Coupled3D && can3d) {
+                v = is3d ? AdjustVerdict::Lowered : AdjustVerdict::Uncertified3D;
+                if (!is3d) ++st.lut3d_uncertified;
+            }
             if (!ok && v == AdjustVerdict::Lowered) v = AdjustVerdict::ProbeFailed;
-            if (v == AdjustVerdict::Lowered) {
+            if (v == AdjustVerdict::Lowered && is3d) {
+                const uint32_t slot = bank3d->acquire(ce.t3, ce.c3.content_hash);
+                if (slot == Lut3DBank::kNoSlot) {
+                    v = AdjustVerdict::SlotExhausted;
+                } else {
+                    ls.adjust.kind         = ce.c3.kind;
+                    ls.adjust.luma         = LumaFn::Trunc;
+                    ls.adjust.slot         = static_cast<uint16_t>(slot);
+                    ls.adjust.content_hash = ce.c3.content_hash;
+                    ++st.lut3d_lowered;
+                }
+            } else if (v == AdjustVerdict::Lowered) {
                 const uint32_t slot = bank.acquire(ce.table, ce.cert.content_hash);
                 if (slot == LutBank::kNoSlot) {
                     v = AdjustVerdict::SlotExhausted;
@@ -610,6 +731,14 @@ bool resolve_adjust_luts(FrameScene& scene, LutBank& bank, const FeaturePolicy& 
     return all_ok;
 }
 
+// PR 2A signature (no 3D bank): color-coupled corrections stay Stock.
+template <typename ProbeFn>
+bool resolve_adjust_luts(FrameScene& scene, LutBank& bank, const FeaturePolicy& pol,
+                         std::unordered_map<uint64_t, AdjustCacheEntry>& cache, ProbeFn&& probe,
+                         AdjustResolveStats& st) {
+    return resolve_adjust_luts(scene, bank, static_cast<Lut3DBank*>(nullptr), pol, cache, std::forward<ProbeFn>(probe), st);
+}
+
 // I-LUT-EXACT-INVAL for frames that are NOT rebuilt (Same-Frame Reuse / async pre-plan): re-probe every
 // resolved AdjustLut layer's full ramp + sentinels against its cached table. False = something changed.
 template <typename ProbeFn>
@@ -625,8 +754,16 @@ bool recheck_adjust_luts(const FrameScene& scene, const std::unordered_map<uint6
     for (const LayerState& ls : scene.layers) {
         if (ls.kind != NodeKind::AdjustLut) continue;
         auto it = cache.find(ls.layer_id);
-        if (!ls.adjust.active() || it == cache.end() || it->second.cert.content_hash != ls.adjust.content_hash) return false;
+        if (!ls.adjust.active() || it == cache.end()) return false;
         Ctx ctx{ &probe, ls.layer_id, ls.layer_ctrl };
+        if (ls.adjust.is_3d()) {
+            // PR 2B: exact 18^3-node + sentinel probe against the bake-time reference.
+            if (it->second.c3.content_hash != ls.adjust.content_hash || !it->second.c3.certified) return false;
+            ++rechecks;
+            if (!Lut3DBaker::recheck(thunk, &ctx, it->second.recheck3)) return false;
+            continue;
+        }
+        if (it->second.cert.content_hash != ls.adjust.content_hash) return false;
         ++rechecks;
         if (!LutBaker::recheck(thunk, &ctx, it->second.table, it->second.cert)) return false;
     }

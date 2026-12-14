@@ -12853,7 +12853,7 @@ static void write_wave_b_stats_file() noexcept {
                 gs.gp_sandbox_tripped.load(std::memory_order_relaxed),
                 gs.gp_mask_renderer_ok.load(std::memory_order_relaxed),
                 static_cast<unsigned>(g_cfg_ext.gpu_playback_mat_budget_ms));
-            std::fprintf(f, "e82_lut: frames=%llu layers_last=%u bakes=%llu rebakes=%llu rechecks=%llu uncertified=%llu last_reject=%u slots_live=%u uploads=%llu probe_us_last=%llu\n",
+            std::fprintf(f, "e82_lut: frames=%llu layers_last=%u bakes=%llu rebakes=%llu rechecks=%llu uncertified=%llu last_reject=%u slots_live=%u uploads=%llu probe_us_last=%llu lut3d_bakes=%llu lut3d_uncert=%llu lut3d_layers_last=%u lut3d_slots_live=%u proof_active=%u proof_state=%u proof_bakes=%llu proof_uncert=%llu proof_rebakes=%llu proof_frames=%llu proof_max_err=%u proof_step_us_last=%llu\n",
                 static_cast<unsigned long long>(gs.gp_lut_frames.load(std::memory_order_relaxed)),
                 gs.gp_lut_layers_last.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_lut_bakes_total.load(std::memory_order_relaxed)),
@@ -12863,7 +12863,20 @@ static void write_wave_b_stats_file() noexcept {
                 gs.gp_lut_last_reject.load(std::memory_order_relaxed),
                 gs.gp_lut_slots_live.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_lut_uploads.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(gs.gp_lut_probe_us_last.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(gs.gp_lut_probe_us_last.load(std::memory_order_relaxed)),
+                // Engine 82 PR 2B: tetrahedral 3D correction LUTs + Color Profile Proofing (vp_ps_).
+                static_cast<unsigned long long>(gs.gp_lut3d_bakes_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_lut3d_uncert_total.load(std::memory_order_relaxed)),
+                gs.gp_lut3d_layers_last.load(std::memory_order_relaxed),
+                gs.gp_lut3d_slots_live.load(std::memory_order_relaxed),
+                gs.gp_proof_active.load(std::memory_order_relaxed),
+                gs.gp_proof_state.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_proof_bakes_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_proof_uncert_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_proof_rebakes_total.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
+                gs.gp_proof_max_err.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
             std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu)\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),

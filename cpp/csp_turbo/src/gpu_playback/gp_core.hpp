@@ -513,7 +513,8 @@ struct LayerState {
 };
 
 // PR 2A (I-QUAD0 / I-SRC-RESET): OpCode::Adjust encoding. quad[0] stays 0 (never a PageRef / PendingMemo).
-//   blend = LutKind   flags = LumaFn   org_xy = LutBank slot   quad[1..2] = content hash (lo, hi)
+//   blend = LutKind   flags = LumaFn   org_xy = LutBank slot (Lut3DBank slot for 3D kinds, PR 2B)
+//   quad[1..2] = content hash (lo, hi)
 inline TileOp make_adjust_op(const AdjustSpec& a) noexcept {
     TileOp t = TileOp::make(OpCode::Adjust, static_cast<uint8_t>(a.kind), static_cast<uint8_t>(a.luma), 0u, 256u,
                             a.slot, 0u, 0u);
@@ -525,8 +526,15 @@ inline TileOp make_adjust_op(const AdjustSpec& a) noexcept {
 }
 
 // CPU reference of OpCode::Adjust: reads straight acc, returns the corrected straight src (alpha 255).
-inline uint32_t apply_adjust_op(const TileOp& o, uint32_t acc, const uint32_t* lut_rows, uint32_t lut_slots) noexcept {
+// PR 2B: 3D kinds (Lut3D_18 / Lut3D_52) evaluate the clamped tetrahedral LUT of Lut3DBank slot `org_x`.
+inline uint32_t apply_adjust_op(const TileOp& o, uint32_t acc, const uint32_t* lut_rows, uint32_t lut_slots,
+                                const uint32_t* lut3d_words = nullptr, uint32_t lut3d_slots = 0u) noexcept {
     const uint32_t slot = o.org_x();
+    const LutKind kind = static_cast<LutKind>(o.blend());
+    if (lut_kind_is_3d(kind)) {
+        if (!lut3d_words || slot >= lut3d_slots) return acc | 0xFF000000u; // unreachable in a valid plan
+        return lut3d_eval(lut3d_words + static_cast<size_t>(slot) * Lut3DBank::kSlotWords, lut3d_n(kind), acc);
+    }
     if (!lut_rows || slot >= lut_slots) return acc | 0xFF000000u; // unreachable in a valid plan
     return lut_eval(lut_rows + static_cast<size_t>(slot) * 256u, static_cast<LutKind>(o.blend()),
                     static_cast<LumaFn>(o.flags()), acc);
@@ -2260,6 +2268,8 @@ struct CpuPageStore {
     std::unordered_map<uint32_t, std::vector<uint8_t>>  mask_pages;  // PageRef.bits -> 65536 A8
     const uint32_t*                                     lut_rows  = nullptr; // PR 2A: LutBank rows (slot * 256 + i)
     uint32_t                                            lut_slots = 0u;
+    const uint32_t*                                     lut3d_words = nullptr; // PR 2B: Lut3DBank words (slot * kSlotWords + node)
+    uint32_t                                            lut3d_slots = 0u;
 
     uint32_t load_color(PageRef ref, uint32_t lx, uint32_t ly, uint32_t solid_bgra) const noexcept {
         const PageKind k = ref.kind();
@@ -2379,7 +2389,7 @@ inline void ref_interpret_tile(
                     }
                     case OpCode::Adjust: {
                         // PR 2A: straight acc -> corrected straight src (alpha 255); I-SRC-RESET.
-                        src = apply_adjust_op(o, acc, store.lut_rows, store.lut_slots);
+                        src = apply_adjust_op(o, acc, store.lut_rows, store.lut_slots, store.lut3d_words, store.lut3d_slots);
                         mk1 = 255u;
                         mk2 = 255u;
                         break;

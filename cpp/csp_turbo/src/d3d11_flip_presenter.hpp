@@ -19,6 +19,7 @@
 #include "canvas_mt_turbo.hpp"
 #include "csp_symbol_table.hpp"
 #include "topdown_frame_tracer.hpp"
+#include "gpu_playback/gp_shaders_dxbc.hpp" // PR 2B: precompiled vp_ps_ + Color Profile Proofing (kVpProofPS)
 
 namespace csp_turbo {
 
@@ -189,6 +190,12 @@ struct GpuViewportFrameParams {
     int32_t                   ext_org_x           = 0;    // composite-LOD pixel of external texel (0, 0)
     int32_t                   ext_org_y           = 0;    // (= FrameWindow origin of the rendered frame)
     bool                      blank_white         = false; // renderer +0x1330: canvas area is plain white
+    // Engine 82 PR 2B: Color Profile Proofing LUT (52^3 tetrahedral nodes, owned by the E82 engine's
+    // VramLedger) applied by the precompiled vp_ps_ proof shader to the straight canvas RGB before the
+    // checkerboard composite (Gate G5 C3 / N-4). Null = no proofing.
+    ID3D11ShaderResourceView* proof_lut_srv       = nullptr;
+    uint32_t                  proof_lut_n         = 0u;
+    uint64_t                  proof_key           = 0ULL;  // certified LUT content hash (telemetry / parity)
 
     int32_t find_overlay_slot(const void* off) const noexcept {
         if (!off) return -1;
@@ -2040,6 +2047,83 @@ public:
 
     // Headless unit-test smoke check: verifies D3D11 device + staging upload + GDI-compatible
     // mirror + CopySubresourceRegion + IDXGISurface1::GetDC without opening ANY visible window!
+    // PR 2B: proofed views need the precompiled proof variant of vp_ps_ (E82 keeps them Stock otherwise).
+    bool     proof_ps_ready() const noexcept { return vp_proof_ps_ != nullptr; }
+    uint64_t proof_draws() const noexcept { return gpu_vp_proof_draws_.load(std::memory_order_relaxed); }
+
+    // PR 2B (T10): renders a 16x16 canvas texture (`canvas_rgba` = R | G<<8 | B<<16 | A<<24, premultiplied like
+    // the E82 frame) at client (16, 16) of a 64x64 target through the REAL vp_ps_ path (build_vp_cb +
+    // render_gpu_viewport_to_mirror, checker 4 px: A = 240, B = 180, surround 40/50/60), with the proof LUT
+    // `proof_srv` (grid `proof_n`, nullptr = no proofing). Returns the 64x64 BGRA readback.
+    static bool debug_render_vp_canvas(ID3D11Device* dev, ID3D11DeviceContext* ctx, const uint32_t* canvas_rgba,
+                                       ID3D11ShaderResourceView* proof_srv, uint32_t proof_n,
+                                       std::vector<uint32_t>& out_bgra64, bool& out_used_proof) noexcept {
+        out_bgra64.clear();
+        out_used_proof = false;
+        if (!dev || !ctx || !canvas_rgba) return false;
+        D3D11FlipPresenter tmp;
+        tmp.dev_ = dev;
+        tmp.ctx_ = ctx;
+        bool ok = tmp.init_gpu_vp_shaders();
+        ID3D11Texture2D* rt_tex = nullptr; ID3D11RenderTargetView* rt_view = nullptr;
+        ID3D11Texture2D* src_tex = nullptr; ID3D11ShaderResourceView* src_srv = nullptr;
+        ID3D11Texture2D* rb_tex = nullptr;
+        if (ok) {
+            D3D11_TEXTURE2D_DESC rtd{};
+            rtd.Width = 64; rtd.Height = 64; rtd.MipLevels = 1; rtd.ArraySize = 1;
+            rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; rtd.SampleDesc.Count = 1;
+            rtd.Usage = D3D11_USAGE_DEFAULT; rtd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            ok = SUCCEEDED(dev->CreateTexture2D(&rtd, nullptr, &rt_tex)) && SUCCEEDED(dev->CreateRenderTargetView(rt_tex, nullptr, &rt_view));
+            D3D11_TEXTURE2D_DESC sd2{};
+            sd2.Width = 16; sd2.Height = 16; sd2.MipLevels = 1; sd2.ArraySize = 1;
+            sd2.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd2.SampleDesc.Count = 1;
+            sd2.Usage = D3D11_USAGE_DEFAULT; sd2.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init_d{ canvas_rgba, 16 * 4, 0 };
+            ok = ok && SUCCEEDED(dev->CreateTexture2D(&sd2, &init_d, &src_tex)) && SUCCEEDED(dev->CreateShaderResourceView(src_tex, nullptr, &src_srv));
+            D3D11_TEXTURE2D_DESC rbd = rtd;
+            rbd.Usage = D3D11_USAGE_STAGING; rbd.BindFlags = 0; rbd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ok = ok && SUCCEEDED(dev->CreateTexture2D(&rbd, nullptr, &rb_tex));
+        }
+        if (ok) {
+            tmp.tex_mirror_rtv_ = rt_view;
+            tmp.swap_w_ = 64; tmp.swap_h_ = 64;
+            GpuViewportFrameParams p{};
+            p.active = true;
+            p.clip_x0 = 0; p.clip_y0 = 0; p.clip_x1 = 64; p.clip_y1 = 64;
+            p.origin_x = 16; p.origin_y = 16;
+            p.matrix6[0] = 1.0; p.matrix6[4] = 1.0;
+            p.mip_scale = 1.0; p.zoom_scale = 1.0; p.half_px_center = 1; p.checker_sz = 4;
+            p.surround_rgb[0] = 40; p.surround_rgb[1] = 50; p.surround_rgb[2] = 60;
+            p.checker_a_rgb[0] = p.checker_a_rgb[1] = p.checker_a_rgb[2] = 240;
+            p.checker_b_rgb[0] = p.checker_b_rgb[1] = p.checker_b_rgb[2] = 180;
+            p.lvl0_w = 16; p.lvl0_h = 16;
+            p.external_canvas_srv = src_srv; p.ext_w = 16; p.ext_h = 16;
+            p.proof_lut_srv = proof_srv; p.proof_lut_n = proof_n;
+            const uint64_t d0 = tmp.proof_draws();
+            tmp.render_gpu_viewport_to_mirror(p, src_srv, D3D11FlipRect{ 0, 0, 64, 64 });
+            out_used_proof = tmp.proof_draws() != d0;
+            ctx->CopyResource(rb_tex, rt_tex);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(ctx->Map(rb_tex, 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+                out_bgra64.resize(64u * 64u);
+                for (uint32_t y = 0u; y < 64u; ++y)
+                    std::memcpy(out_bgra64.data() + y * 64u, static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, 256u);
+                ctx->Unmap(rb_tex, 0);
+            } else {
+                ok = false;
+            }
+            tmp.tex_mirror_rtv_ = nullptr;
+        }
+        if (rb_tex)  rb_tex->Release();
+        if (src_srv) src_srv->Release();
+        if (src_tex) src_tex->Release();
+        if (rt_view) rt_view->Release();
+        if (rt_tex)  rt_tex->Release();
+        tmp.release_gpu_vp_resources();
+        tmp.dev_ = nullptr; tmp.ctx_ = nullptr;
+        return ok;
+    }
+
     static bool run_headless_smoke_test(uint32_t& out_fail_step, uint32_t& out_hr) noexcept {
         out_fail_step = 0; out_hr = 0;
         HMODULE h11 = LoadLibraryW(L"d3d11.dll");
@@ -2326,6 +2410,7 @@ private:
         float surround_rgb[4]; // r, g, b, use_point
         float checker_a[4];    // r, g, b, 1.0
         float checker_b[4];    // r, g, b, 1.0
+        float proof[4];        // PR 2B: proof LUT grid N (0 = off), 0, 0, 0
     };
 
     struct alignas(16) LineVpCBData {
@@ -2352,6 +2437,7 @@ private:
         }
         if (vp_vs_)            { vp_vs_->Release();            vp_vs_            = nullptr; }
         if (vp_ps_)            { vp_ps_->Release();            vp_ps_            = nullptr; }
+        if (vp_proof_ps_)      { vp_proof_ps_->Release();      vp_proof_ps_      = nullptr; }
         if (vp_cb_)            { vp_cb_->Release();            vp_cb_            = nullptr; }
         if (sam_trilinear_)    { sam_trilinear_->Release();    sam_trilinear_    = nullptr; }
         if (sam_point_)        { sam_point_->Release();        sam_point_        = nullptr; }
@@ -2484,6 +2570,14 @@ float4 PSMain(PSIn i) : SV_Target {
             ied[0] = { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,   0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0 };
             ied[1] = { "COLOR",    0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0 };
             ok = SUCCEEDED(dev_->CreateInputLayout(ied, 2u, b_ln_vs->GetBufferPointer(), b_ln_vs->GetBufferSize(), &line_il_));
+        }
+        if (ok && !vp_proof_ps_) {
+            // PR 2B: precompiled (build-time, WARNINGS_ARE_ERRORS) proof variant of vp_ps_. Optional: when it
+            // cannot be created, proof_ps_ready() stays false and E82 keeps proofed views on Stock.
+            if (FAILED(dev_->CreatePixelShader(csp_turbo::gp::dxbc::kVpProofPS, sizeof(csp_turbo::gp::dxbc::kVpProofPS),
+                                               nullptr, &vp_proof_ps_))) {
+                vp_proof_ps_ = nullptr;
+            }
         }
         if (b_vp_vs) b_vp_vs->Release();
         if (b_vp_ps) b_vp_ps->Release();
@@ -2719,6 +2813,7 @@ public:
         cb.checker_b[1]    = static_cast<float>(p.checker_b_rgb[1]) * (1.0f / 255.0f);
         cb.checker_b[2]    = static_cast<float>(p.checker_b_rgb[2]) * (1.0f / 255.0f);
         cb.checker_b[3]    = p.blank_white ? 2.0f : 1.0f;
+        cb.proof[0]        = (p.proof_lut_srv != nullptr && p.proof_lut_n >= 2u) ? static_cast<float>(p.proof_lut_n) : 0.0f;
         return cb;
     }
 
@@ -2800,16 +2895,20 @@ private:
         ctx_->IASetInputLayout(nullptr);
         ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx_->VSSetShader(vp_vs_, nullptr, 0u);
-        ctx_->PSSetShader(vp_ps_, nullptr, 0u);
+        // PR 2B: Color Profile Proofing -> precompiled proof variant (t1 = proof LUT). Same CB / samplers.
+        const bool use_proof = (cb.proof[0] >= 2.0f) && vp_proof_ps_ != nullptr && canvas_srv != nullptr;
+        ctx_->PSSetShader(use_proof ? vp_proof_ps_ : vp_ps_, nullptr, 0u);
         ctx_->PSSetConstantBuffers(0u, 1u, &vp_cb_);
         ID3D11SamplerState* sams[2] = { sam_trilinear_, sam_point_ };
         ctx_->PSSetSamplers(0u, 2u, sams);
-        ctx_->PSSetShaderResources(0u, 1u, &canvas_srv);
+        ID3D11ShaderResourceView* ps_srvs[2] = { canvas_srv, use_proof ? p.proof_lut_srv : nullptr };
+        ctx_->PSSetShaderResources(0u, 2u, ps_srvs);
         ctx_->Draw(3u, 0u);
+        if (use_proof) gpu_vp_proof_draws_.fetch_add(1u, std::memory_order_relaxed);
 
-        // Unbind SRV cleanly so future UpdateSubresource/GenerateMips never sees hazard
-        ID3D11ShaderResourceView* null_srv = nullptr;
-        ctx_->PSSetShaderResources(0u, 1u, &null_srv);
+        // Unbind SRVs cleanly so future UpdateSubresource/GenerateMips never sees hazard
+        ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };
+        ctx_->PSSetShaderResources(0u, 2u, null_srvs);
 
         // Draw captured overlay guide rects + lines (exact screen-space quads, alpha-blended, scissored!)
         uint32_t drawn_lines = 0u;
@@ -3246,6 +3345,8 @@ private:
     std::vector<GpuLineVert>  line_verts_scratch_;
     ID3D11VertexShader*       vp_vs_          = nullptr;
     ID3D11PixelShader*        vp_ps_          = nullptr;
+    ID3D11PixelShader*        vp_proof_ps_    = nullptr; // PR 2B: precompiled vp_ps_ + proof LUT (kVpProofPS)
+    std::atomic<uint64_t>     gpu_vp_proof_draws_{0};
     ID3D11Buffer*             vp_cb_          = nullptr;
     ID3D11SamplerState*       sam_trilinear_  = nullptr;
     ID3D11SamplerState*       sam_point_      = nullptr;

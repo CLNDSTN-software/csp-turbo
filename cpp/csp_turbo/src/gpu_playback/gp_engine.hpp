@@ -1062,6 +1062,31 @@ public:
     LutBank&       lut_bank() noexcept { return lut_bank_; }
     const LutBank& lut_bank() const noexcept { return lut_bank_; }
     uint64_t       lut_uploads() const noexcept { return lut_uploads_; }
+    // PR 2B: tetrahedral 3D LUT atlas (t8). Slot count sized from the lut reserve (0 = 3D LUTs disabled).
+    Lut3DBank&       lut3d_bank() noexcept { return lut3d_bank_; }
+    const Lut3DBank& lut3d_bank() const noexcept { return lut3d_bank_; }
+    uint64_t         lut_vram_bytes() const noexcept { return lut_tex_.bytes() + lut3d_tex_.bytes() + proof_tex_.bytes(); }
+
+    // PR 2B: Color Profile Proofing LUT (52^3 tetrahedral nodes, VramCat::Lut) sampled by the presenter's
+    // vp_ps_ proof pass. Uploaded on the D3D11 owner / UI thread; `proof_key()` = content hash resident.
+    bool proof_available() const noexcept { return proof_srv_ != nullptr; }
+    bool upload_proof_lut(const uint32_t* nodes, uint32_t n, uint64_t content_hash) noexcept {
+        if (!ctx_ || !proof_tex_ || !nodes || n < 2u || static_cast<uint64_t>(n) * n * n > Lut3DBank::kSlotWords) return false;
+        if (content_hash == 0ULL) return false;
+        if (proof_key_ == content_hash && proof_n_ == n) return true;
+        std::vector<uint32_t> words(Lut3DBank::kSlotWords, 0u);
+        std::memcpy(words.data(), nodes, static_cast<size_t>(n) * n * n * sizeof(uint32_t));
+        ctx_->UpdateSubresource(proof_tex_.get(), 0u, nullptr, words.data(), GP_LUT3D_ATLAS_W * sizeof(uint32_t), 0u);
+        proof_key_ = content_hash;
+        proof_n_   = n;
+        ++proof_uploads_;
+        return true;
+    }
+    void     clear_proof() noexcept { proof_key_ = 0ULL; proof_n_ = 0u; }
+    uint64_t proof_key() const noexcept { return proof_key_; }
+    uint32_t proof_n() const noexcept { return proof_n_; }
+    uint64_t proof_uploads() const noexcept { return proof_uploads_; }
+    ID3D11ShaderResourceView* proof_srv() const noexcept { return (proof_key_ != 0ULL) ? proof_srv_ : nullptr; }
 
     // Session arm (Idle -> Armed): re-plan the budget against a freshly sampled non-E82 private usage
     // and the presenter's live bytes. Never frees or shrinks arenas that already exist; returns false
@@ -1820,6 +1845,13 @@ public:
         lut_tex_.reset();
         lut_bank_.reset();
         lut_dirty_scratch_.clear(); lut_dirty_scratch_.shrink_to_fit();
+        if (lut3d_srv_) { lut3d_srv_->Release(); lut3d_srv_ = nullptr; }
+        lut3d_tex_.reset();
+        lut3d_bank_.reset(0u);
+        if (proof_srv_) { proof_srv_->Release(); proof_srv_ = nullptr; }
+        proof_tex_.reset();
+        proof_key_ = 0ULL;
+        proof_n_   = 0u;
         release_dyn_buf(hdr_buf_, hdr_srv_, hdr_cap_);
         release_dyn_buf(ops_buf_, ops_srv_, ops_cap_);
         release_dyn_buf(rjobs_buf_, rjobs_srv_, rjobs_cap_);
@@ -1880,6 +1912,36 @@ private:
         sd.Texture2D.MipLevels = 1u;
         if (FAILED(dev_->CreateShaderResourceView(lut_tex_.get(), &sd, &lut_srv_)) || !lut_srv_) return false;
         lut_bank_.reset();
+        // PR 2B (I-VRAM-ORDER step 2, same lut_reserve): the proof LUT (one 3D slot), then as many 3D
+        // correction slots as the remaining reservation holds (<= Lut3DBank::kMaxSlots; 0 -> 3D Stock).
+        const uint64_t reserve = static_cast<uint64_t>(vcfg_.lut_mb) << 20;
+        uint64_t used = lut_tex_.bytes();
+        auto make_3d_atlas = [&](GpuTex& tex, ID3D11ShaderResourceView*& srv, uint32_t slots) -> bool {
+            D3D11_TEXTURE2D_DESC t3{};
+            t3.Width            = GP_LUT3D_ATLAS_W;
+            t3.Height           = GP_LUT3D_SLOT_ROWS * slots;
+            t3.MipLevels        = 1u;
+            t3.ArraySize        = 1u;
+            t3.Format           = DXGI_FORMAT_R32_UINT;
+            t3.SampleDesc.Count = 1u;
+            t3.Usage            = D3D11_USAGE_DEFAULT;
+            t3.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+            if (!tex.create(dev_, t3, nullptr, ledger_, VramCat::Lut)) return false;
+            if (FAILED(dev_->CreateShaderResourceView(tex.get(), &sd, &srv)) || !srv) { tex.reset(); return false; }
+            return true;
+        };
+        if (used + Lut3DBank::slot_bytes() <= reserve && make_3d_atlas(proof_tex_, proof_srv_, 1u)) {
+            used += proof_tex_.bytes();
+        }
+        const uint64_t left = (reserve > used) ? reserve - used : 0ULL;
+        const uint32_t slots3d = static_cast<uint32_t>(std::min<uint64_t>(Lut3DBank::kMaxSlots, left / Lut3DBank::slot_bytes()));
+        if (slots3d > 0u && make_3d_atlas(lut3d_tex_, lut3d_srv_, slots3d)) {
+            lut3d_bank_.reset(slots3d);
+        } else {
+            lut3d_bank_.reset(0u);
+        }
+        proof_key_ = 0ULL;
+        proof_n_   = 0u;
         return true;
     }
 
@@ -1895,6 +1957,18 @@ private:
             ++lut_uploads_;
         }
         lut_dirty_scratch_.clear();
+        // PR 2B: whole 3D slots written since the last dispatch (in-flight slots never change).
+        if (lut3d_tex_) {
+            lut3d_bank_.take_dirty(lut_dirty_scratch_);
+            for (uint32_t slot : lut_dirty_scratch_) {
+                const uint32_t* w = lut3d_bank_.slot_words(slot);
+                if (!w) continue;
+                D3D11_BOX box{ 0u, slot * GP_LUT3D_SLOT_ROWS, 0u, GP_LUT3D_ATLAS_W, (slot + 1u) * GP_LUT3D_SLOT_ROWS, 1u };
+                ctx_->UpdateSubresource(lut3d_tex_.get(), 0u, &box, w, GP_LUT3D_ATLAS_W * sizeof(uint32_t), 0u);
+                ++lut_uploads_;
+            }
+            lut_dirty_scratch_.clear();
+        }
     }
 
     static void release_dyn_buf(GpuBuf& buf, ID3D11ShaderResourceView*& srv, uint32_t& cap) noexcept {
@@ -2339,25 +2413,25 @@ private:
             ctx_->Unmap(frame_cb_.get(), 0u);
         }
 
-        sync_lut_gpu(); // PR 2A: rows of newly baked LutBank slots (t7)
-        ID3D11ShaderResourceView* srvs[8] = {
+        sync_lut_gpu(); // PR 2A: rows of newly baked LutBank slots (t7); PR 2B: 3D slots (t8)
+        ID3D11ShaderResourceView* srvs[9] = {
             hdr_srv_, ops_srv_,
             pool_.src_srv(0u), pool_.src_srv(1u), pool_.src_srv(2u), pool_.src_srv(3u),
-            pool_.mask_srv(), lut_srv_
+            pool_.mask_srv(), lut_srv_, lut3d_srv_
         };
         ID3D11UnorderedAccessView* uavs[2] = { memo_uav, frame_uav_ };
 
         ID3D11Buffer* cb = frame_cb_.get();
         ctx_->CSSetShader(cs_tile_vm_, nullptr, 0u);
         ctx_->CSSetConstantBuffers(0u, 1u, &cb);
-        ctx_->CSSetShaderResources(0u, 8u, srvs);
+        ctx_->CSSetShaderResources(0u, 9u, srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, uavs, nullptr);
         ctx_->Dispatch(16u, 16u, static_cast<UINT>(hdrs_cpu_.size()));
 
         // CRITICAL: Unbind ALL SRVs & UAVs immediately so D3D11FlipPresenter never hits SRV/UAV hazard!
-        ID3D11ShaderResourceView* null_srvs[8]{};
+        ID3D11ShaderResourceView* null_srvs[9]{};
         ID3D11UnorderedAccessView* null_uavs[2]{};
-        ctx_->CSSetShaderResources(0u, 8u, null_srvs);
+        ctx_->CSSetShaderResources(0u, 9u, null_srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
         ctx_->CSSetShader(nullptr, nullptr, 0u);
         return true;
@@ -2388,6 +2462,15 @@ private:
     LutBank                   lut_bank_{};
     std::vector<uint32_t>     lut_dirty_scratch_;
     uint64_t                  lut_uploads_ = 0ULL;
+    // PR 2B: 3D LUT atlas (GP_LUT3D_ATLAS_W x slots * GP_LUT3D_SLOT_ROWS R32_UINT) + proof LUT (one slot).
+    GpuTex                    lut3d_tex_{};
+    ID3D11ShaderResourceView* lut3d_srv_     = nullptr;
+    Lut3DBank                 lut3d_bank_{};
+    GpuTex                    proof_tex_{};
+    ID3D11ShaderResourceView* proof_srv_     = nullptr;
+    uint64_t                  proof_key_     = 0ULL;
+    uint32_t                  proof_n_       = 0u;
+    uint64_t                  proof_uploads_ = 0ULL;
 
     GpuBuf                    hdr_buf_{};
     ID3D11ShaderResourceView* hdr_srv_   = nullptr;
