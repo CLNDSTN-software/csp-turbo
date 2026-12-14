@@ -311,6 +311,15 @@ struct TurboConfigExt {
     bool     shift_line_angle_snap          = true;
     uint32_t shift_line_snap_mod            = 0u;   // 0 = Ctrl, 1 = Alt
     uint32_t shift_line_snap_deg_x10        = 150u; // tenths of a degree, 10..900 (default 15.0 deg)
+    // v1.0.4 Experimental (Performance / Animation playback): GPU Timeline renderer (Engine 83 PR 2, Strip rung).
+    // Appended strictly at the tail of the Gen-0 headroom (TurboConfigExt is not in the ABI signature).
+    bool     exp_gpu_timeline               = true;
+    uint32_t gpu_timeline_vram_mb           = 32u;          // 16..64 MB (swapchain x2 + Body + Ruler + Under + Compose)
+    uint32_t gpu_timeline_settle_ms         = 120u;         // 40..1000 ms without scrub input before settling to CPU
+    uint32_t gpu_timeline_kind_mask         = 0xFFFFFFFFu;  // bit per TLG_LANE_KINDS (PR 3 procedural rung)
+    uint32_t gpu_timeline_parity_every      = 8u;           // ParityProbe every N settles (0 = off)
+    uint32_t gpu_timeline_watchdog_ms       = 250u;         // 50..2000 ms settle watchdog (P0-4c)
+    uint32_t gpu_timeline_idle_release_ms   = 45000u;       // 5000..600000 ms idle VRAM release
 };
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
@@ -1066,6 +1075,24 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"shift_line_snap_mod", 0, ini_path), 0, 1));
     ext.shift_line_snap_deg_x10        = static_cast<uint32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"shift_line_snap_deg_x10", 150, ini_path), 10, 900));
+    ext.exp_gpu_timeline               = GetPrivateProfileIntW(L"csp_turbo", L"exp_gpu_timeline", 1, ini_path) != 0;
+    ext.gpu_timeline_vram_mb           = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_vram_mb", 32, ini_path), 16, 64));
+    ext.gpu_timeline_settle_ms         = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_settle_ms", 120, ini_path), 40, 1000));
+    {
+        wchar_t buf[32]{};
+        GetPrivateProfileStringW(L"csp_turbo", L"gpu_timeline_kind_mask", L"0xFFFFFFFF", buf, 32, ini_path);
+        wchar_t* end = nullptr;
+        const unsigned long v = std::wcstoul(buf, &end, 0);
+        ext.gpu_timeline_kind_mask = (end && end != buf) ? static_cast<uint32_t>(v) : 0xFFFFFFFFu;
+    }
+    ext.gpu_timeline_parity_every      = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_parity_every", 8, ini_path), 0, 1000));
+    ext.gpu_timeline_watchdog_ms       = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_watchdog_ms", 250, ini_path), 50, 2000));
+    ext.gpu_timeline_idle_release_ms   = static_cast<uint32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_timeline_idle_release_ms", 45000, ini_path), 5000, 600000));
     return ext;
 }
 
@@ -1263,6 +1290,17 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_bool("shift_line_angle_snap",               ext->shift_line_angle_snap);
         add_u32 ("shift_line_snap_mod",                 std::min<uint32_t>(ext->shift_line_snap_mod, 1u));
         add_u32 ("shift_line_snap_deg_x10",             std::clamp<uint32_t>(ext->shift_line_snap_deg_x10, 10u, 900u));
+        add_bool("exp_gpu_timeline",                    ext->exp_gpu_timeline);
+        add_u32 ("gpu_timeline_vram_mb",                std::clamp<uint32_t>(ext->gpu_timeline_vram_mb, 16u, 64u));
+        add_u32 ("gpu_timeline_settle_ms",              std::clamp<uint32_t>(ext->gpu_timeline_settle_ms, 40u, 1000u));
+        {
+            char buf[32]{};
+            std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(ext->gpu_timeline_kind_mask));
+            kvs.push_back({ "gpu_timeline_kind_mask", buf, false });
+        }
+        add_u32 ("gpu_timeline_parity_every",           std::min<uint32_t>(ext->gpu_timeline_parity_every, 1000u));
+        add_u32 ("gpu_timeline_watchdog_ms",            std::clamp<uint32_t>(ext->gpu_timeline_watchdog_ms, 50u, 2000u));
+        add_u32 ("gpu_timeline_idle_release_ms",        std::clamp<uint32_t>(ext->gpu_timeline_idle_release_ms, 5000u, 600000u));
     }
 
     std::string existing;

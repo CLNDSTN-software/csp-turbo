@@ -97,6 +97,8 @@ SEED_HOOKS = {
     "PWToolManager::UpdateCursor":     (0x2B1C510, 15),
     "PWBrushTool::UpdateStraightLinePreview": (0x2FF8820, 16),
     "PWTimeControllBarView::Draw":     (0x302B820, 16),
+    "PWTrackListView::ScrollImpl":     (0x323FC30, 15),   # Engine 83 PR 2 (Gate G-TL Q6: 14 B would split mov rbp,rsp)
+    "PWTimeLineView::UpdateDirtyFlags": (0x2E02BE0, 14),  # Engine 83 PR 2
     "PWTimeLinePlayer::dtor":          (0x30EEA90, 15),
     "PWTimeLinePlayer::Start":         (0x30EF3B0, 15),
     "PWTimeLinePlayer::EmitFrame":     (0x30EF7B0, 15),
@@ -246,6 +248,10 @@ SEED_HELPERS = {
     "sqlite3_finalize":                0x34F67E0,
     "PWTrack::GetLayer":               0x3796D10,
     "PWTimeLine::GetEndFrame":         0x37BEF00,
+    "PWTimeLineModelReader::GetCurrentFrame":       0x2E35ED0,   # Engine 83 PR 2 (Gate G-TL Q2)
+    "PWTimeLineModelReader::GetEndFrame":           0x2E35F80,
+    "PWTimeLineModelReader::GetFrameIndicatorMode": 0x2E36BC0,
+    "PWTimeLineModelReader::GetStartFrame":         0x2E36B00,
 }
 
 SEED_GLOBALS = {
