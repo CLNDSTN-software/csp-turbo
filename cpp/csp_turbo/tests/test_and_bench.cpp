@@ -26769,6 +26769,644 @@ static int run_e82_pr3a_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 83 PR 1: CompositionHost + D3D11FlipPresenter migration + plan_gdi_blit (audit T1-1..T1-10).
+// Fully headless: a mock ICompositionBackend stands in for DirectComposition; fake HWNDs never reach Win32.
+// ============================================================================
+namespace e83_pr1 {
+
+struct MockCompBackend final : public ICompositionBackend {
+    int create_device_calls = 0, release_device_calls = 0;
+    int create_target_calls = 0, release_target_calls = 0;
+    int create_visual_calls = 0, release_visual_calls = 0;
+    int add_visual_calls = 0, remove_visual_calls = 0, set_root_calls = 0;
+    int commit_calls = 0, gdi_flush_calls = 0, dwm_flush_calls = 0, set_offset_calls = 0;
+    int live_targets = 0, live_visuals = 0;
+    bool device_live = false;
+    int fail_create_target_n = 0;
+    HRESULT fail_create_target_hr = kDcompErrWindowAlreadyComposed;
+    HRESULT next_commit_hr = S_OK;
+    uint64_t now = 1000ULL;
+    uintptr_t next_id = 0x100;
+    std::vector<std::pair<uintptr_t, std::vector<uintptr_t>>> kids;      // parent -> children (back = front-most)
+    std::vector<std::pair<uintptr_t, uintptr_t>> content_of;            // visual -> content
+    std::vector<std::pair<uintptr_t, uintptr_t>> root_of;               // target -> root visual
+
+    template <typename V> static V* find_in(std::vector<std::pair<uintptr_t, V>>& m, uintptr_t k) {
+        for (auto& e : m) if (e.first == k) return &e.second;
+        return nullptr;
+    }
+    std::vector<uintptr_t>& children(uintptr_t p) {
+        if (auto* v = find_in(kids, p)) return *v;
+        kids.emplace_back(p, std::vector<uintptr_t>{});
+        return kids.back().second;
+    }
+    uintptr_t content(uintptr_t v) { auto* c = find_in(content_of, v); return c ? *c : 0; }
+    // Contents of the root children of the target bound to hwnd-less root r, back to front.
+    std::vector<uintptr_t> root_contents(uintptr_t root) {
+        std::vector<uintptr_t> out;
+        for (uintptr_t ch : children(root)) out.push_back(content(ch));
+        return out;
+    }
+    uintptr_t any_root() { for (auto& e : root_of) if (e.second) return e.second; return 0; }
+
+    HRESULT create_device(IUnknown*) noexcept override { ++create_device_calls; device_live = true; return S_OK; }
+    void release_device() noexcept override { ++release_device_calls; device_live = false; }
+    HRESULT create_target(HWND, void** out) noexcept override {
+        ++create_target_calls;
+        if (fail_create_target_n > 0) { --fail_create_target_n; *out = nullptr; return fail_create_target_hr; }
+        const uintptr_t id = next_id++;
+        *out = reinterpret_cast<void*>(id);
+        ++live_targets;
+        root_of.emplace_back(id, 0);
+        return S_OK;
+    }
+    void release_target(void* t) noexcept override {
+        ++release_target_calls; --live_targets;
+        for (auto& e : root_of) if (e.first == reinterpret_cast<uintptr_t>(t)) e.second = 0;
+    }
+    HRESULT create_visual(void** out) noexcept override {
+        ++create_visual_calls; ++live_visuals;
+        *out = reinterpret_cast<void*>(next_id++);
+        return S_OK;
+    }
+    void release_visual(void*) noexcept override { ++release_visual_calls; --live_visuals; }
+    HRESULT set_root(void* t, void* v) noexcept override {
+        ++set_root_calls;
+        if (auto* r = find_in(root_of, reinterpret_cast<uintptr_t>(t))) *r = reinterpret_cast<uintptr_t>(v);
+        return S_OK;
+    }
+    HRESULT add_visual(void* parent, void* child, BOOL above, void* ref) noexcept override {
+        ++add_visual_calls;
+        auto& ch = children(reinterpret_cast<uintptr_t>(parent));
+        const uintptr_t c = reinterpret_cast<uintptr_t>(child);
+        if (!ref) {
+            // DComp: NULL reference + insertAbove FALSE -> in front of all siblings, TRUE -> behind all siblings.
+            if (above) ch.insert(ch.begin(), c); else ch.push_back(c);
+            return S_OK;
+        }
+        for (size_t i = 0; i < ch.size(); ++i) {
+            if (ch[i] == reinterpret_cast<uintptr_t>(ref)) {
+                ch.insert(ch.begin() + static_cast<std::ptrdiff_t>(above ? i + 1 : i), c);
+                return S_OK;
+            }
+        }
+        return E_INVALIDARG;
+    }
+    HRESULT remove_visual(void* parent, void* child) noexcept override {
+        ++remove_visual_calls;
+        auto& ch = children(reinterpret_cast<uintptr_t>(parent));
+        for (size_t i = 0; i < ch.size(); ++i) {
+            if (ch[i] == reinterpret_cast<uintptr_t>(child)) { ch.erase(ch.begin() + static_cast<std::ptrdiff_t>(i)); return S_OK; }
+        }
+        return E_INVALIDARG;
+    }
+    HRESULT set_content(void* v, IUnknown* c) noexcept override {
+        const uintptr_t k = reinterpret_cast<uintptr_t>(v);
+        if (auto* e = find_in(content_of, k)) *e = reinterpret_cast<uintptr_t>(c);
+        else content_of.emplace_back(k, reinterpret_cast<uintptr_t>(c));
+        return S_OK;
+    }
+    HRESULT set_offset(void*, float, float) noexcept override { ++set_offset_calls; return S_OK; }
+    HRESULT commit() noexcept override {
+        ++commit_calls;
+        const HRESULT hr = next_commit_hr;
+        next_commit_hr = S_OK;
+        return hr;
+    }
+    HRESULT frame_statistics(DCOMPOSITION_FRAME_STATISTICS* out) noexcept override {
+        if (out) { *out = DCOMPOSITION_FRAME_STATISTICS{}; out->currentCompositionRate.Numerator = 165; out->currentCompositionRate.Denominator = 1; }
+        return S_OK;
+    }
+    void gdi_flush() noexcept override { ++gdi_flush_calls; }
+    void dwm_flush() noexcept override { ++dwm_flush_calls; }
+    uint64_t now_ms() noexcept override { return now; }
+};
+
+static HWND fake_hwnd(uintptr_t v) { return reinterpret_cast<HWND>(v); }
+static IUnknown* fake_content(uintptr_t v) { return reinterpret_cast<IUnknown*>(v); }
+
+struct InvalidateCounter {
+    int  calls = 0;
+    HWND last_hwnd = nullptr;
+    RECT last_rc{};
+    static void cb(void* ctx, HWND h, const RECT& rc) {
+        auto* self = static_cast<InvalidateCounter*>(ctx);
+        ++self->calls; self->last_hwnd = h; self->last_rc = rc;
+    }
+};
+
+static VisualLease acquire_layer(CompositionHost& host, HWND h, CompositionLayer l, uintptr_t content, RECT place,
+                                 uint64_t key = 7ULL, InvalidateCounter* inv = nullptr, HRESULT* out_hr = nullptr) {
+    return host.acquire(h, l, fake_content(0xD3D0), key, fake_content(content), place, &place, 1u, out_hr,
+                        inv ? &InvalidateCounter::cb : nullptr, inv);
+}
+
+} // namespace e83_pr1
+
+static int run_e83_pr1_composition_host_tests() {
+    using namespace e83_pr1;
+    std::printf("=== ENGINE 83 PR 1: CompositionHost + presenter migration + plan_gdi_blit (T1-1..T1-10) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] E83 PR1: %s\n", msg); ++fails; }
+    };
+    const HWND kMain  = fake_hwnd(0x7FFE1230u);
+    const HWND kFloat = fake_hwnd(0x7FFE5670u);
+    const uint32_t kCanvasBit   = composition_layer_bit(CompositionLayer::Canvas);
+    const uint32_t kTimelineBit = composition_layer_bit(CompositionLayer::Timeline);
+
+    // ---- T1-1: subtract_rects property test (10^5 cases, 64x64 grid, brute-force pixel mask) ----
+    {
+        std::mt19937 rng(0xE83A11u);
+        auto rnd = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+        int bad_subset = 0, bad_cover = 0, bad_n = 0, bad_ovf = 0, bad_disjoint = 0, overflows = 0;
+        static uint8_t mask_exp[64 * 64], mask_got[64 * 64];
+        for (int it = 0; it < 100000; ++it) {
+            RECT from{ rnd(0, 63), rnd(0, 63), 0, 0 };
+            from.right  = rnd(0, 64);
+            from.bottom = rnd(0, 64);
+            if (rnd(0, 9) == 0) std::swap(from.left, from.right);   // occasionally inverted / empty `from`
+            const int nh = rnd(0, 4);
+            RECT holes[4]{};
+            for (int k = 0; k < nh; ++k) {
+                const int kind = rnd(0, 9);
+                RECT h{ rnd(-8, 72), rnd(-8, 72), 0, 0 };
+                h.right  = h.left + rnd(-6, 40);   // negative width -> inverted hole
+                h.bottom = h.top  + rnd(-6, 40);
+                if (kind == 0 && k > 0) {           // adjacent to previous hole
+                    h.left = holes[k - 1].right; h.right = h.left + rnd(1, 20);
+                    h.top = holes[k - 1].top; h.bottom = holes[k - 1].bottom;
+                } else if (kind == 1 && k > 0) {    // overlapping previous hole
+                    h = holes[k - 1]; h.left += rnd(-3, 3); h.right += rnd(-3, 3);
+                }
+                holes[k] = h;
+            }
+            bool ovf = false;
+            const RectSet8 rs = subtract_rects(from, holes, static_cast<size_t>(nh), &ovf);
+            if (rs.n > 8u) ++bad_n;
+            const bool from_empty = from.right <= from.left || from.bottom <= from.top;
+            if (from_empty) { if (rs.n != 0u) ++bad_cover; continue; }
+            std::memset(mask_exp, 0, sizeof(mask_exp));
+            std::memset(mask_got, 0, sizeof(mask_got));
+            for (int y = from.top; y < from.bottom; ++y) {
+                for (int x = from.left; x < from.right; ++x) {
+                    bool in_hole = false;
+                    for (int k = 0; k < nh; ++k) {
+                        const RECT& h = holes[k];
+                        if (h.right > h.left && h.bottom > h.top && x >= h.left && x < h.right && y >= h.top && y < h.bottom) { in_hole = true; break; }
+                    }
+                    mask_exp[y * 64 + x] = in_hole ? 0 : 1;
+                }
+            }
+            for (uint8_t i = 0; i < rs.n; ++i) {
+                const RECT& r = rs.r[i];
+                if (r.left < from.left || r.top < from.top || r.right > from.right || r.bottom > from.bottom ||
+                    r.right <= r.left || r.bottom <= r.top) { ++bad_subset; continue; }
+                for (int y = r.top; y < r.bottom; ++y)
+                    for (int x = r.left; x < r.right; ++x) ++mask_got[y * 64 + x];
+            }
+            if (ovf) {
+                ++overflows;
+                if (!(rs.n == 1u && comp_rect_equal(rs.r[0], from))) ++bad_ovf;
+                continue;
+            }
+            for (int y = from.top; y < from.bottom; ++y) {
+                for (int x = from.left; x < from.right; ++x) {
+                    const uint8_t g = mask_got[y * 64 + x], e = mask_exp[y * 64 + x];
+                    if (g > 1) ++bad_disjoint;
+                    if ((g != 0) != (e != 0)) ++bad_cover;
+                }
+            }
+        }
+        chk(bad_subset == 0, "T1-1 union(result) is a subset of `from` (never blits outside blit_rc)");
+        chk(bad_cover == 0, "T1-1 union(result) == from - holes exactly (brute-force pixel mask, inverted holes ignored)");
+        chk(bad_n == 0, "T1-1 n <= 8");
+        chk(bad_ovf == 0, "T1-1 overflow returns exactly {from}");
+        chk(bad_disjoint == 0, "T1-1 result rects are disjoint (no double GDI blit)");
+        chk(overflows > 0, "T1-1 overflow path exercised");
+        // Deterministic > 8 fragment case (P1-8e): 3 interior pinholes need 10 pieces.
+        const RECT f{ 0, 0, 64, 64 };
+        const RECT ph[3] = { { 5, 5, 8, 8 }, { 20, 20, 23, 23 }, { 40, 40, 43, 43 } };
+        bool ovf = false;
+        const RectSet8 o = subtract_rects(f, ph, 3u, &ovf);
+        chk(ovf && o.n == 1u && comp_rect_equal(o.r[0], f), "T1-1 3 pinholes overflow -> exactly {from}");
+    }
+
+    // ---- T1-2: golden parity with Engine 82 (compute_d3d11_perimeter_strips) ----
+    {
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        std::mt19937 rng(0xE83B22u);
+        auto rnd = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+        RECT scope0{ 100, 80, 900, 700 };
+        VisualLease canvas = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, scope0);
+        chk(canvas.valid(), "T1-2 Canvas lease acquired");
+        // Unpresented (acquired, never presented) Canvas -> full GDI blit even with the Canvas bit (P1-7).
+        const RECT inside{ 200, 200, 300, 300 };
+        RectSet8 p0 = host.plan_gdi_blit(kMain, inside, kCanvasBit, 1.0);
+        chk(p0.n == 1u && comp_rect_equal(p0.r[0], inside), "T1-2 unpresented Canvas frame -> full GDI blit");
+        chk(SUCCEEDED(canvas.present()), "T1-2 first present mounts Canvas");
+        int mism = 0;
+        for (int it = 0; it < 10000; ++it) {
+            RECT sc{ rnd(0, 1500), rnd(0, 1000), 0, 0 };
+            sc.right = sc.left + rnd(1, 900); sc.bottom = sc.top + rnd(1, 700);
+            RECT b{ rnd(-50, 1800), rnd(-50, 1300), 0, 0 };
+            b.right = b.left + rnd(1, 1200); b.bottom = b.top + rnd(1, 900);
+            canvas.reshape(sc, &sc, 1u);
+            canvas.present();
+            const RectSet8 plan = host.plan_gdi_blit(kMain, b, kCanvasBit, 1.0);
+            const D3D11FlipRect up{ b.left, b.top, b.right, b.bottom };
+            const D3D11FlipRect vp{ sc.left, sc.top, sc.right, sc.bottom };
+            D3D11FlipRect strips[4]{}; D3D11FlipRect inner{};
+            const int ns = compute_d3d11_perimeter_strips(up, vp, strips, inner);
+            bool ok;
+            if (inner.empty()) {
+                ok = plan.n == 1u && comp_rect_equal(plan.r[0], b);
+            } else {
+                ok = plan.n == static_cast<uint8_t>(ns);
+                for (int i = 0; ok && i < ns; ++i) {
+                    ok = plan.r[i].left == strips[i].x0 && plan.r[i].top == strips[i].y0 &&
+                         plan.r[i].right == strips[i].x1 && plan.r[i].bottom == strips[i].y1;
+                }
+            }
+            if (!ok) ++mism;
+        }
+        chk(mism == 0, "T1-2 plan_gdi_blit == compute_d3d11_perimeter_strips (same rects, same order) over 10^4 pairs");
+        canvas.reshape(scope0, &scope0, 1u);
+        canvas.present();
+        const RECT straddle{ 50, 50, 500, 500 };
+        RectSet8 pr = host.plan_gdi_blit(kMain, straddle, 0u, 1.0);
+        chk(pr.n == 1u && comp_rect_equal(pr.r[0], straddle), "T1-2 refused Canvas paint (bit clear) -> full GDI blit");
+        RectSet8 ps = host.plan_gdi_blit(kMain, straddle, kCanvasBit, 1.25);
+        chk(ps.n == 1u && comp_rect_equal(ps.r[0], straddle), "T1-2 scale != 1.0 -> full GDI blit");
+        RectSet8 pi = host.plan_gdi_blit(kMain, inside, kCanvasBit, 1.0);
+        chk(pi.n == 0u, "T1-2 blit wholly inside presented Canvas claim -> no GDI");
+        RectSet8 po = host.plan_gdi_blit(kFloat, straddle, kCanvasBit, 1.0);
+        chk(po.n == 1u && comp_rect_equal(po.r[0], straddle), "T1-2 other HWND -> full GDI blit");
+        // ViewportFlip-style full-client claim covers the whole blit -> empty plan (P1-8d).
+        const RECT cli{ 0, 0, 1920, 1080 };
+        canvas.reshape(cli, &cli, 1u);
+        canvas.present();
+        RectSet8 pf = host.plan_gdi_blit(kMain, RECT{ 0, 0, 1920, 1080 }, kCanvasBit, 1.0);
+        chk(pf.n == 0u, "T1-2 full-client claim -> empty plan");
+        // Claim growth only after present (P1-8b): reshape to a bigger rect, plan before present keeps old claim.
+        canvas.reshape(scope0, &scope0, 1u);
+        canvas.present();
+        const RECT bigger{ 0, 0, 1000, 800 };
+        canvas.reshape(bigger, &bigger, 1u);
+        RectSet8 pg = host.plan_gdi_blit(kMain, RECT{ 0, 0, 1000, 800 }, kCanvasBit, 1.0);
+        bool covers_outer = false;
+        for (uint8_t i = 0; i < pg.n; ++i) if (pg.r[i].left == 0 && pg.r[i].top == 0) covers_outer = true;
+        chk(pg.n > 0u && covers_outer, "T1-2/P1-8b claims do not grow before the present that makes pixels opaque");
+        canvas.present();
+        chk(host.plan_gdi_blit(kMain, RECT{ 0, 0, 1000, 800 }, kCanvasBit, 1.0).n == 0u, "T1-2/P1-8b claims grow after present");
+        // Shrink before present: reshape smaller, plan immediately excludes the released area from the claim.
+        const RECT smaller{ 100, 100, 200, 200 };
+        canvas.reshape(smaller, &smaller, 1u);
+        RectSet8 pk = host.plan_gdi_blit(kMain, RECT{ 300, 300, 400, 400 }, kCanvasBit, 1.0);
+        chk(pk.n == 1u, "T1-2/P1-8b claims shrink before the hole-creating present");
+        canvas.release();
+    }
+
+    // ---- T1-3: host topology ----
+    {
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        const RECT cv{ 0, 0, 800, 600 }, tl{ 0, 600, 800, 900 };
+        VisualLease c = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv);
+        VisualLease t = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x71, tl);
+        c.present(); t.present();
+        chk(mb.create_target_calls == 1 && mb.live_targets == 1, "T1-3 Canvas + Timeline on one HWND -> exactly 1 CreateTargetForHwnd");
+        const uintptr_t root = mb.any_root();
+        auto order = mb.root_contents(root);
+        chk(order.size() == 2u && order[0] == 0xC0 && order[1] == 0x71, "T1-3 z-order Canvas below Timeline (Canvas mounted first)");
+        c.release(); t.release();
+        chk(mb.live_targets == 0, "T1-3 target released after both unmount");
+        // Reverse mount order.
+        VisualLease t2 = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x72, tl);
+        t2.present();
+        VisualLease c2 = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC1, cv);
+        c2.present();
+        order = mb.root_contents(mb.any_root());
+        chk(order.size() == 2u && order[0] == 0xC1 && order[1] == 0x72, "T1-3 z-order Canvas below Timeline regardless of mount order");
+        chk(mb.create_target_calls == 2, "T1-3 one target per HWND after remount");
+        c2.release();
+        chk(mb.live_targets == 1 && host.layer_mounted(CompositionLayer::Timeline) && t2.valid(),
+            "T1-3 Canvas unmount keeps target + Timeline visual");
+        order = mb.root_contents(mb.any_root());
+        chk(order.size() == 1u && order[0] == 0x72, "T1-3 only Timeline remains in the tree");
+        t2.release();
+        chk(mb.live_targets == 0 && mb.release_target_calls == 2, "T1-3 Timeline unmount releases the target");
+        VisualLease c3 = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC2, cv);
+        chk(c3.valid() && SUCCEEDED(c3.present()) && host.layer_mounted(CompositionLayer::Canvas), "T1-3 remount OK");
+        // A layer lives in one target at a time (re-dock, P1-10).
+        VisualLease tf = acquire_layer(host, kFloat, CompositionLayer::Timeline, 0x73, tl);
+        tf.present();
+        VisualLease tm = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x74, tl);
+        chk(!tf.valid() && tm.valid() && !host.has_target_for(kFloat), "T1-3 re-dock moves Timeline to the new HWND and frees the old target");
+        tm.release(); c3.release();
+        chk(mb.live_visuals == 0 && mb.live_targets == 0, "T1-3 no leaked visuals or targets");
+    }
+
+    // ---- T1-4: failure isolation (P0-3) with the real presenter on a mock host ----
+    {
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        D3D11FlipPresenter pres;
+        pres.set_composition_host(&host);
+        if (!pres.ensure_device()) {
+            std::printf("  [SKIP] E83 PR1 T1-4: no D3D11 device\n");
+        } else {
+            const auto dref = pres.device_ref();
+            const RECT tl{ 0, 600, 800, 900 };
+            VisualLease t = host.acquire(kMain, CompositionLayer::Timeline, dref.dev, dref.device_gen, fake_content(0x71),
+                                         tl, &tl, 1u, nullptr, nullptr, nullptr);
+            t.present();
+            chk(t.valid() && host.layer_mounted(CompositionLayer::Timeline), "T1-4 Timeline mounted");
+            chk(!pres.is_attached_to(kMain) && pres.active_hwnd() == nullptr &&
+                pres.attach_owner() == D3D11FlipPresenter::AttachOwner::None,
+                "T1-4/P1-9 Timeline-only mount: presenter is_attached_to / active_hwnd / attach_owner stay Canvas-only");
+            const uint64_t gen0 = host.device_gen();
+            const D3D11FlipRect scope{ 0, 0, 256, 256 };
+            chk(pres.debug_attach_and_present_for_test(kMain, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                "T1-4 Canvas PlaybackLease attach + present on mock host");
+            chk(host.layer_mounted(CompositionLayer::Canvas) && mb.create_target_calls == 1,
+                "T1-4 Canvas shares the Timeline's target");
+            const auto order = mb.root_contents(mb.any_root());
+            chk(order.size() == 2u && order[1] == 0x71, "T1-4 Canvas mounted below Timeline");
+            const uint64_t dev_gen_before = pres.device_ref().device_gen;
+            pres.abort_canvas_to_gdi(kMain);
+            chk(!host.layer_acquired(CompositionLayer::Canvas) && host.layer_mounted(CompositionLayer::Timeline) && t.valid(),
+                "T1-4 abort_to_gdi unmounts only Canvas; Timeline stays mounted");
+            chk(pres.has_live_device() && pres.device_ref().device_gen == dev_gen_before && host.device_gen() == gen0 &&
+                mb.release_device_calls == 0 && host.has_dcomp_device(),
+                "T1-4 abort_to_gdi keeps D3D11 device, DComp device and device_gen");
+            // Resize failure.
+            chk(pres.debug_attach_and_present_for_test(kMain, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                "T1-4 Canvas re-attach");
+            pres.debug_fail_next_resize_for_test(E_FAIL);
+            chk(!pres.debug_attach_and_present_for_test(kMain, D3D11FlipRect{ 0, 0, 320, 200 }, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                "T1-4 forced ResizeBuffers failure falls back to GDI");
+            chk(!host.layer_acquired(CompositionLayer::Canvas) && host.layer_mounted(CompositionLayer::Timeline) &&
+                pres.has_live_device() && host.device_gen() == gen0 && mb.release_device_calls == 0,
+                "T1-4 resize failure unmounts only Canvas; Timeline, device and device_gen survive");
+            // shutdown_if_idle(false) while Timeline is mounted.
+            pres.shutdown_if_idle(false);
+            chk(pres.has_live_device() && pres.device_ref().device_gen == dev_gen_before && t.valid() && host.device_gen() == gen0,
+                "T1-4 shutdown_if_idle(false) keeps the device while Timeline is mounted");
+            t.release();
+            host.register_device_user(CompositionDeviceUser::Engine83);
+            pres.shutdown_if_idle(false);
+            chk(pres.has_live_device(), "T1-4 shutdown_if_idle(false) keeps the device while a device user is registered");
+            host.unregister_device_user(CompositionDeviceUser::Engine83);
+            pres.shutdown_if_idle(false);
+            chk(!pres.has_live_device() && !host.has_dcomp_device() && !mb.device_live,
+                "T1-4 shutdown_if_idle(false) releases the D3D11 device AND the idle DComp device once no layer / user remains");
+            host.unmount_all(false);
+        }
+    }
+
+    // ---- T1-5: transient 0x88980801 backoff + recovery ----
+    {
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        const RECT cv{ 0, 0, 640, 480 };
+        mb.fail_create_target_n = 2;
+        HRESULT hr = S_OK;
+        VisualLease a = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv, 7ULL, nullptr, &hr);
+        chk(!a.valid() && hr == kDcompErrWindowAlreadyComposed && host.in_backoff() && !host.permanently_disabled(),
+            "T1-5 0x88980801 -> transient backoff, not disabled");
+        const int calls1 = mb.create_target_calls;
+        VisualLease b = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv);
+        chk(!b.valid() && mb.create_target_calls == calls1, "T1-5 no CreateTargetForHwnd retry inside the backoff window");
+        mb.now += CompositionHost::kBackoffMinMs;
+        VisualLease c = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv);
+        chk(!c.valid() && host.in_backoff() && host.backoff_until_ms() == mb.now + 2ULL * CompositionHost::kBackoffMinMs,
+            "T1-5 repeated failure doubles the backoff");
+        mb.now += 2ULL * CompositionHost::kBackoffMinMs;
+        VisualLease d = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv);
+        chk(d.valid() && SUCCEEDED(d.present()) && !host.in_backoff() && !host.permanently_disabled() && host.transient_failures() == 2u,
+            "T1-5 later success after backoff; never permanently disabled");
+        d.release();
+        // Same through the presenter (permanently_disabled_ never set).
+        D3D11FlipPresenter pres;
+        pres.set_composition_host(&host);
+        if (pres.ensure_device()) {
+            mb.fail_create_target_n = 1;
+            chk(!pres.debug_attach_and_present_for_test(kMain, D3D11FlipRect{ 0, 0, 128, 128 }, D3D11FlipPresenter::AttachOwner::PlaybackLease) &&
+                pres.last_fail_step() == 8u && !pres.is_permanently_disabled(),
+                "T1-5 presenter: 0x88980801 -> GDI fallback (step 8), not disabled");
+            chk(!pres.debug_attach_and_present_for_test(kMain, D3D11FlipRect{ 0, 0, 128, 128 }, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                "T1-5 presenter: still backing off");
+            mb.now += CompositionHost::kBackoffMaxMs;
+            chk(pres.debug_attach_and_present_for_test(kMain, D3D11FlipRect{ 0, 0, 128, 128 }, D3D11FlipPresenter::AttachOwner::PlaybackLease) &&
+                !pres.is_permanently_disabled(),
+                "T1-5 presenter: recovers after the backoff window");
+            pres.shutdown(false);
+        } else {
+            std::printf("  [SKIP] E83 PR1 T1-5 presenter half: no D3D11 device\n");
+        }
+        host.unmount_all(false);
+    }
+
+    // ---- T1-6: HWND destroy releases every layer on that HWND ----
+    {
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        const RECT cv{ 0, 0, 800, 600 }, tl{ 0, 0, 800, 300 };
+        VisualLease c = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv);
+        VisualLease t = acquire_layer(host, kFloat, CompositionLayer::Timeline, 0x71, tl);
+        c.present(); t.present();
+        chk(mb.live_targets == 2, "T1-6 main + floating targets");
+        host.on_hwnd_destroy(kFloat);
+        chk(!t.valid() && c.valid() && mb.live_targets == 1 && !host.has_target_for(kFloat), "T1-6 floating destroy releases only its layers");
+        host.on_hwnd_destroy(kMain);
+        chk(!c.valid() && mb.live_targets == 0 && mb.live_visuals == 0 && !host.any_layer_mounted(), "T1-6 main destroy releases its layers");
+        // Both layers on one HWND.
+        VisualLease c2 = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC1, cv);
+        VisualLease t2 = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x72, tl);
+        c2.present(); t2.present();
+        host.on_hwnd_destroy(kMain);
+        chk(!c2.valid() && !t2.valid() && mb.live_targets == 0 && mb.live_visuals == 0, "T1-6 destroy releases Canvas + Timeline on one HWND");
+        const int commits = mb.commit_calls;
+        c2.reset(); t2.reset();
+        chk(mb.commit_calls == commits, "T1-6 stale leases are no-ops");
+    }
+
+    // ---- T1-7: strict teardown order (Stock Mode / gen_cb_on_deactivate / DLL detach) ----
+    for (int path = 0; path < 3; ++path) {
+        const bool loader_lock = (path == 2);
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        InvalidateCounter inv;
+        D3D11FlipPresenter pres;
+        pres.set_composition_host(&host);
+        const bool have_dev = pres.ensure_device();
+        const auto dref = pres.device_ref();
+        const RECT tl{ 0, 600, 800, 900 };
+        VisualLease t = host.acquire(kMain, CompositionLayer::Timeline, dref.dev ? static_cast<IUnknown*>(dref.dev) : fake_content(0xD3D0),
+                                     dref.device_gen, fake_content(0x71), tl, &tl, 1u, nullptr, &InvalidateCounter::cb, &inv);
+        t.present();
+        host.register_device_user(CompositionDeviceUser::Engine83);
+        host.register_device_user(CompositionDeviceUser::Engine82);
+        if (have_dev) {
+            chk(pres.debug_attach_and_present_for_test(kMain, D3D11FlipRect{ 0, 0, 640, 480 }, D3D11FlipPresenter::AttachOwner::ViewportFlip),
+                "T1-7 Canvas ViewportFlip mounted (registers Engine 72)");
+            chk((host.device_user_mask() & composition_user_bit(CompositionDeviceUser::Engine72)) != 0u, "T1-7 Engine 72 registered");
+        }
+        // TimelineGpu.shutdown -> GpuPlayback.release_all -> CompositionHost.unmount_all -> presenter.shutdown
+        host.unregister_device_user(CompositionDeviceUser::Engine83);
+        host.unregister_device_user(CompositionDeviceUser::Engine82);
+        const int commits_before = mb.commit_calls;
+        host.unmount_all(loader_lock);
+        pres.shutdown(false);
+        const char* names[3] = { "Stock Mode", "gen_cb_on_deactivate", "DLL detach" };
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "T1-7 %s: zero targets, zero visuals, zero device users", names[path]);
+        chk(mb.live_targets == 0 && mb.live_visuals == 0 && host.device_user_mask() == 0u && !host.any_layer_mounted() &&
+            !mb.device_live, msg);
+        std::snprintf(msg, sizeof(msg), "T1-7 %s: view-level invalidate issued for the Timeline (P0-4)", names[path]);
+        chk(inv.calls == 1 && inv.last_hwnd == kMain && comp_rect_equal(inv.last_rc, tl), msg);
+        if (loader_lock) {
+            chk(mb.commit_calls == commits_before, "T1-7 DLL detach: no Commit() under the loader lock");
+            host.mark_process_detaching();
+            const int rel = mb.release_visual_calls;
+            VisualLease dead = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC9, tl);
+            chk(!dead.valid() && mb.release_visual_calls == rel, "T1-7 process detaching: host makes no further backend calls");
+        } else {
+            chk(mb.commit_calls > commits_before, "T1-7 UI-thread teardown commits the unmount");
+        }
+        chk(!t.valid(), "T1-7 Timeline lease stale after teardown");
+    }
+
+    // ---- T1-8: lease types ----
+    {
+        static_assert(!std::is_copy_constructible_v<VisualLease> && !std::is_copy_assignable_v<VisualLease>, "VisualLease move-only");
+        static_assert(!std::is_copy_constructible_v<HandoffLease> && !std::is_copy_assignable_v<HandoffLease>, "HandoffLease move-only");
+        static_assert(std::is_move_constructible_v<VisualLease> && std::is_move_constructible_v<HandoffLease>, "leases movable");
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        InvalidateCounter inv;
+        const RECT tl{ 0, 600, 800, 900 };
+        const RECT probe{ 100, 650, 200, 700 };
+        VisualLease t = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x71, tl, 7ULL, &inv);
+        t.present();
+        chk(host.plan_gdi_blit(kMain, probe, kTimelineBit, 1.0).n == 0u, "T1-8 presented claim skips GDI");
+        VisualLease moved = std::move(t);
+        chk(!t.valid() && moved.valid(), "T1-8 move transfers ownership");
+        HandoffLease h = std::move(moved).begin_handoff();
+        chk(h.valid() && !moved.valid() && host.layer_mounted(CompositionLayer::Timeline) && host.layer_in_handoff(CompositionLayer::Timeline),
+            "T1-8 begin_handoff keeps the visual mounted (I2)");
+        RectSet8 ph = host.plan_gdi_blit(kMain, probe, 0u, 1.0);
+        chk(ph.n == 1u && comp_rect_equal(ph.r[0], probe), "T1-8 begin_handoff clears GDI claims (handoff layer counts as active, claims empty)");
+        VisualLease r = std::move(h).resume();
+        chk(r.valid() && !h.valid() && host.plan_gdi_blit(kMain, probe, kTimelineBit, 1.0).n == 0u, "T1-8 resume restores claims");
+        HandoffLease h2 = std::move(r).begin_handoff();
+        chk(!h2.is_watchdog_expired(mb.now + 100ULL, 250ULL), "T1-8 watchdog not expired before timeout");
+        mb.now += 250ULL;
+        chk(h2.is_watchdog_expired(mb.now, 250ULL), "T1-8 watchdog expires at timeout (P0-4c)");
+        const int dwm0 = mb.dwm_flush_calls;
+        std::move(h2).finish();
+        chk(!host.layer_acquired(CompositionLayer::Timeline) && mb.gdi_flush_calls == 1 && mb.dwm_flush_calls == dwm0 &&
+            mb.live_targets == 0 && mb.live_visuals == 0, "T1-8 finish: GdiFlush + unmount, zero DwmFlush (P1-12)");
+        const int commits = mb.commit_calls, gdi = mb.gdi_flush_calls;
+        std::move(h2).finish();
+        chk(mb.commit_calls == commits && mb.gdi_flush_calls == gdi, "T1-8 double finish is a no-op");
+        chk(inv.calls == 0, "T1-8 normal finish does not run the teardown invalidate");
+        // Teardown via HandoffLease destructor runs the view-invalidate callback.
+        {
+            VisualLease t3 = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x72, tl, 7ULL, &inv);
+            t3.present();
+            HandoffLease h3 = std::move(t3).begin_handoff();
+        }
+        chk(inv.calls == 1 && !host.any_layer_mounted(), "T1-8 ~HandoffLease teardown invalidates + unmounts");
+        {
+            VisualLease t4 = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x73, tl, 7ULL, &inv);
+            t4.present();
+        }
+        chk(inv.calls == 2 && !host.any_layer_mounted() && mb.live_visuals == 0, "T1-8 ~VisualLease teardown invalidates + unmounts");
+        chk(mb.dwm_flush_calls == 0, "T1-8 no DwmFlush anywhere on lease paths");
+    }
+
+    // ---- T1-9: I1 (no AddVisual / Commit before the first successful present) ----
+    {
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        const RECT cv{ 0, 0, 800, 600 }, tl{ 0, 600, 800, 900 };
+        VisualLease c = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv);
+        VisualLease t = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x71, tl);
+        c.reshape(RECT{ 10, 10, 810, 610 }, nullptr, 0u);
+        chk(mb.add_visual_calls == 0 && mb.commit_calls == 0 && !host.layer_mounted(CompositionLayer::Canvas),
+            "T1-9 acquire + reshape before present: zero AddVisual, zero Commit");
+        chk(host.plan_gdi_blit(kMain, RECT{ 0, 0, 100, 100 }, kCanvasBit | kTimelineBit, 1.0).n == 1u,
+            "T1-9 unmounted layers claim nothing");
+        mb.next_commit_hr = E_FAIL;
+        chk(FAILED(c.present()) && !host.layer_mounted(CompositionLayer::Canvas), "T1-9 failed first Commit leaves Canvas unmounted");
+        chk(SUCCEEDED(c.present()) && host.layer_mounted(CompositionLayer::Canvas) && mb.commit_calls == 2,
+            "T1-9 first successful present mounts + commits");
+        chk(mb.add_visual_calls == 2 && !host.layer_mounted(CompositionLayer::Timeline), "T1-9 Timeline still unmounted before its own present");
+        const int commits = mb.commit_calls;
+        c.present();
+        chk(mb.commit_calls == commits, "T1-9 later presents need no Commit");
+        c.release(); t.release();
+    }
+
+    // ---- T1-10: device loss ----
+    {
+        MockCompBackend mb;
+        CompositionHost host(&mb);
+        const RECT cv{ 0, 0, 800, 600 }, tl{ 0, 600, 800, 900 };
+        VisualLease c = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC0, cv);
+        VisualLease t = acquire_layer(host, kFloat, CompositionLayer::Timeline, 0x71, tl);
+        c.present(); t.present();
+        const uint64_t g0 = host.device_gen();
+        chk(host.report_hr(DXGI_ERROR_DEVICE_REMOVED), "T1-10 DEVICE_REMOVED recognised");
+        chk(!c.valid() && !t.valid() && !host.any_layer_mounted() && mb.live_targets == 0 && mb.live_visuals == 0 &&
+            host.device_gen() == g0 + 1u && mb.release_device_calls == 1 && !host.has_dcomp_device(),
+            "T1-10 device loss unmounts all layers, drops DComp device, bumps device_gen");
+        chk(!host.report_hr(E_FAIL), "T1-10 ordinary failure is not a device loss");
+        VisualLease c2 = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC1, cv);
+        chk(c2.valid() && SUCCEEDED(c2.present()) && mb.create_device_calls == 2 && host.layer_mounted(CompositionLayer::Canvas),
+            "T1-10 next mount rebuilds the DComp device lazily");
+        // Commit-time device loss (Present path): DEVICE_RESET from Commit.
+        VisualLease t2 = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x72, tl);
+        mb.next_commit_hr = DXGI_ERROR_DEVICE_RESET;
+        chk(FAILED(t2.present()) && !c2.valid() && host.device_gen() == g0 + 2u, "T1-10 Commit DEVICE_RESET -> device loss");
+        host.unmount_all(false);
+        // Through the presenter: Present1 DEVICE_REMOVED.
+        D3D11FlipPresenter pres;
+        pres.set_composition_host(&host);
+        if (pres.ensure_device()) {
+            const auto dref = pres.device_ref();
+            VisualLease tt = host.acquire(kMain, CompositionLayer::Timeline, dref.dev, dref.device_gen, fake_content(0x75),
+                                          tl, &tl, 1u, nullptr, nullptr, nullptr);
+            tt.present();
+            const D3D11FlipRect scope{ 0, 0, 256, 256 };
+            chk(pres.debug_attach_and_present_for_test(kMain, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease), "T1-10 presenter attached");
+            const uint64_t hg = host.device_gen();
+            const uint64_t pg = pres.device_ref().device_gen;
+            const int cd = mb.create_device_calls;
+            pres.debug_fail_next_present_for_test(DXGI_ERROR_DEVICE_REMOVED);
+            chk(!pres.debug_attach_and_present_for_test(kMain, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                "T1-10 Present1 DEVICE_REMOVED -> GDI fallback");
+            chk(host.device_gen() == hg + 1u && !tt.valid() && !host.any_layer_mounted() && !pres.has_live_device() &&
+                pres.device_ref().device_gen != pg && pres.device_losts_count() == 1u &&
+                pres.attach_owner() == D3D11FlipPresenter::AttachOwner::None,
+                "T1-10 presenter device loss unmounts all layers, bumps device_gen, drops the dead device");
+            chk(pres.debug_attach_and_present_for_test(kMain, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease) &&
+                pres.has_live_device() && mb.create_device_calls == cd + 1 && host.layer_mounted(CompositionLayer::Canvas),
+                "T1-10 presenter rebuilds device + DComp on the next mount");
+            pres.shutdown(false);
+        } else {
+            std::printf("  [SKIP] E83 PR1 T1-10 presenter half: no D3D11 device\n");
+        }
+        host.unmount_all(false);
+    }
+
+    if (fails == 0) std::printf("  [PASS] E83 PR 1: subtract_rects, E82 golden parity, topology, P0-3 isolation, 0x88980801 backoff, HWND destroy, teardown order, leases, I1, device loss\n");
+    return fails;
+}
 
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
@@ -26844,6 +27482,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
+    fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

@@ -4749,6 +4749,7 @@ public:
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, repaint_hwnd);
         engine_.release_all();
+        presenter.composition_host().unregister_device_user(CompositionDeviceUser::Engine82); // P0-3 registry
         note_vram_telemetry();
         pre_job_.release_buffers();
         pre_scene_     = gp::FrameScene{};
@@ -4781,8 +4782,12 @@ public:
         bool                keep_device = false
     ) noexcept {
         if (session_.phase != gp::SessionPhase::Idle) return false;
+        // P0-3: never count the shared device as idle while another CompositionHost layer is mounted or another
+        // engine (72 / 83) still holds resources on it; Engine 82's own registration is released just below.
         const bool idle_dev = !keep_device && presenter.has_live_device() &&
-                              (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None);
+                              (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None) &&
+                              !presenter.composition_host().any_layer_mounted() &&
+                              !presenter.composition_host().has_device_users_except(CompositionDeviceUser::Engine82);
         if (!needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms, idle_dev)) return false;
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
@@ -4796,6 +4801,7 @@ public:
         scene_scratch_ = gp::FrameScene{};
         surf_scratch_  = gp::SurfaceTable{};
         clear_lazy_session_state(); // I-TEARDOWN: Idle (UI thread)
+        presenter.composition_host().unregister_device_user(CompositionDeviceUser::Engine82); // P0-3 registry
         presenter.shutdown_if_idle(keep_device);
         stats.vram_bytes.store(0ULL, std::memory_order_relaxed);
         return true;
@@ -4992,6 +4998,7 @@ private:
             return false;
         }
         note_vram_telemetry();
+        presenter.composition_host().register_device_user(CompositionDeviceUser::Engine82); // P0-3 registry
         stats.init_fail_step.store(0u, std::memory_order_relaxed);
         return true;
     }

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "anim_preview_turbo.hpp"
+#include "composition_host.hpp"
 #include "canvas_mt_turbo.hpp"
 #include "csp_symbol_table.hpp"
 #include "topdown_frame_tracer.hpp"
@@ -1241,34 +1242,21 @@ public:
     // Preserves dev_/ctx_/shaders so Engine 82's VRAM tile pool stays warm across Play/Stop cycles!
     void detach(AttachOwner owner, bool repaint_hwnd = false) noexcept {
         const AttachOwner cur = attach_owner_.load(std::memory_order_acquire);
-        const bool has_partial = (dcomp_target_ != nullptr || dcomp_visual_ != nullptr ||
-                                  swap_chain_ != nullptr || dcomp_dev_ != nullptr ||
-                                  tex_mirror_ != nullptr);
+        const bool has_partial = (canvas_lease_.valid() || swap_chain_ != nullptr || tex_mirror_ != nullptr);
         if (cur == AttachOwner::None && !(owner == AttachOwner::None && has_partial)) return;
         if (owner != AttachOwner::None && cur != owner) return;
         HWND old_h = active_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
         const D3D11FlipRect old_scope = scope_rc_;
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
-        if (dcomp_target_) {
-            dcomp_target_->SetRoot(nullptr);
-            if (dcomp_dev_) dcomp_dev_->Commit();
-            dcomp_target_->Release();
-            dcomp_target_ = nullptr;
-        }
-        if (dcomp_visual_) {
-            dcomp_visual_->SetContent(nullptr);
-            dcomp_visual_->Release();
-            dcomp_visual_ = nullptr;
-        }
+        // Engine 83 PR 1 (P0-3): unmount ONLY CompositionLayer::Canvas. The shared IDCompositionDevice, every
+        // other layer and the shared ID3D11Device stay untouched (the lease is a no-op when already stale).
+        canvas_lease_.release();
+        if (cur == AttachOwner::ViewportFlip) composition_host().unregister_device_user(CompositionDeviceUser::Engine72);
         release_size_resources();
         if (swap_chain_) {
             swap_chain_->Release();
             swap_chain_ = nullptr;
-        }
-        if (dcomp_dev_) {
-            dcomp_dev_->Release();
-            dcomp_dev_ = nullptr;
         }
         if (ctx_) {
             ctx_->ClearState();
@@ -1351,7 +1339,7 @@ public:
 
         DXGI_PRESENT_PARAMETERS pp{};
         HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
-        if (FAILED(hr_pres)) {
+        if (!on_canvas_presented(hr_pres)) {
             detach(AttachOwner::PlaybackLease, true);
             return false;
         }
@@ -1406,6 +1394,8 @@ public:
     // Must be called on the UI thread (or during detach after hooks are drained).
     void shutdown(bool repaint_hwnd = false) noexcept {
         detach(AttachOwner::None, repaint_hwnd);
+        // Engine 83 PR 1 (P0-3): drop the host's idle DComp device bound to dev_ (keeps it when another layer lives).
+        composition_host().release_device_if_idle();
         release_gpu_vp_resources();
         trim_device_memory();
         if (ctx_) {
@@ -1432,12 +1422,67 @@ public:
         strip_stage_buf_.clear();  strip_stage_buf_.shrink_to_fit();
     }
 
+    // ---- Engine 83 PR 1: shared CompositionHost binding (Canvas layer) ----
+    // Binds the process-wide host. Any Canvas lease held on the previous host is released first.
+    void set_composition_host(CompositionHost* h) noexcept {
+        if (h == host_) return;
+        if (canvas_lease_.valid() || attach_owner_.load(std::memory_order_acquire) != AttachOwner::None) {
+            detach(AttachOwner::None, false);
+        }
+        host_ = h;
+    }
+    CompositionHost&       composition_host() noexcept       { return host_ ? *host_ : own_host_; }
+    const CompositionHost& composition_host() const noexcept { return host_ ? *host_ : own_host_; }
+    uint64_t device_losts_count() const noexcept { return device_losts_.load(std::memory_order_relaxed); }
+    bool     is_permanently_disabled() const noexcept { return permanently_disabled_.load(std::memory_order_relaxed); }
+
+    // P1-11: DXGI_ERROR_DEVICE_REMOVED / RESET (or a removed device behind any other failure) unmounts every
+    // CompositionHost layer, bumps the host device_gen, and drops this presenter's dead dev_/ctx_ (its own
+    // device_gen_ bump makes Engine 82 rebuild lazily). Returns true when the failure was a device loss.
+    bool handle_device_lost_hr(HRESULT hr) noexcept {
+        bool lost = is_device_lost_hr(hr);
+        if (!lost && dev_ && FAILED(dev_->GetDeviceRemovedReason())) lost = true;
+        if (!lost) return false;
+        device_losts_.fetch_add(1, std::memory_order_relaxed);
+        composition_host().on_device_lost();
+        shutdown(true);
+        return true;
+    }
+
+    // Shared by every try_present failure path: falls back to GDI by unmounting ONLY the Canvas layer
+    // (dev_/ctx_, the DComp device and any Timeline layer survive, P0-3).
+    bool abort_canvas_to_gdi(HWND hwnd) noexcept {
+        aborts_.fetch_add(1, std::memory_order_relaxed);
+        if (is_attached_to(hwnd)) {
+            detach(AttachOwner::None, true);
+        }
+        return false;
+    }
+
+    // Headless test seams (csp_turbo_tests.exe with a mock CompositionHost backend and a fake HWND).
+    bool debug_attach_and_present_for_test(HWND hwnd, const D3D11FlipRect& scope, AttachOwner owner) noexcept {
+        if (!attach_scoped(hwnd, scope, owner) || !swap_chain_ || !tex_mirror_) return false;
+        ID3D11Texture2D* back_buf = nullptr;
+        if (FAILED(swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf))) || !back_buf) {
+            return false;
+        }
+        ctx_->CopyResource(back_buf, tex_mirror_);
+        back_buf->Release();
+        DXGI_PRESENT_PARAMETERS pp{};
+        return on_canvas_presented(swap_chain_->Present1(0u, 0u, &pp));
+    }
+    void debug_fail_next_resize_for_test(HRESULT hr) noexcept  { debug_resize_hr_ = hr; }
+    void debug_fail_next_present_for_test(HRESULT hr) noexcept { debug_present_hr_ = hr; }
+
     // Reclaims idle GPU canvas slots, flushes/trims WDDM PrivateUsage, and when full-window
     // flip is disabled (`!keep_device`) tears down the idle D3D11 device + driver worker threads.
+    // Engine 83 PR 1 (P0-3): the shared device is released ONLY when no CompositionHost layer is mounted and
+    // no device user (Engine 72 / 82 / 83) is registered; otherwise this only trims driver memory.
     void shutdown_if_idle(bool keep_device) noexcept {
         if (attach_owner_.load(std::memory_order_acquire) != AttachOwner::None) return;
         release_idle_canvas_slots();
-        if (!keep_device) {
+        const CompositionHost& host = host_ ? *host_ : own_host_;
+        if (!keep_device && !host.any_layer_mounted() && !host.has_device_users()) {
             shutdown(false);
         } else {
             trim_device_memory();
@@ -1514,11 +1559,7 @@ public:
         // Helper: if this HWND was already attached to DComp and we must fall back to GDI,
         // detach DComp first (preserving dev_/ctx_ so VRAM caches survive!) so GDI is visible!
         auto abort_to_gdi = [&]() noexcept -> bool {
-            aborts_.fetch_add(1, std::memory_order_relaxed);
-            if (is_attached_to(hwnd)) {
-                detach(AttachOwner::None, true);
-            }
-            return false;
+            return abort_canvas_to_gdi(hwnd);
         };
 
         // Strict compatibility invariants (1:1 scale, same dst/src origin, 8-bit BGRX, non-layered, unlocked)
@@ -1680,7 +1721,7 @@ public:
 
                     DXGI_PRESENT_PARAMETERS pp{};
                     HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
-                    if (FAILED(hr_pres)) {
+                    if (!on_canvas_presented(hr_pres)) {
                         return abort_to_gdi();
                     }
                     maybe_dump_live_gpu_vp_bmp();
@@ -1766,7 +1807,7 @@ public:
 
                 DXGI_PRESENT_PARAMETERS pp{};
                 HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
-                if (FAILED(hr_pres)) {
+                if (!on_canvas_presented(hr_pres)) {
                     return abort_to_gdi();
                 }
                 DXGI_FRAME_STATISTICS fs{};
@@ -1991,7 +2032,7 @@ public:
 
         DXGI_PRESENT_PARAMETERS pp{};
         HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
-        if (FAILED(hr_pres)) {
+        if (!on_canvas_presented(hr_pres)) {
             return abort_to_gdi();
         }
         DXGI_FRAME_STATISTICS fs{};
@@ -2036,9 +2077,10 @@ public:
     uint32_t last_fail_step()     const noexcept { return last_fail_step_.load(std::memory_order_relaxed); }
     uint32_t last_fail_hr()       const noexcept { return last_fail_hr_.load(std::memory_order_relaxed); }
     double   query_dcomp_hz()     const noexcept {
-        if (!dcomp_dev_) return 0.0;
+        const CompositionHost& host = host_ ? *host_ : own_host_;
+        if (!host.has_dcomp_device()) return 0.0;
         DCOMPOSITION_FRAME_STATISTICS dfs{};
-        if (FAILED(dcomp_dev_->GetFrameStatistics(&dfs)) || dfs.currentCompositionRate.Denominator == 0u) {
+        if (FAILED(host.frame_statistics(&dfs)) || dfs.currentCompositionRate.Denominator == 0u) {
             return 0.0;
         }
         return static_cast<double>(dfs.currentCompositionRate.Numerator) /
@@ -2381,7 +2423,6 @@ private:
     using AccLockFn = int32_t(__fastcall*)(void*, int32_t, const int32_t*);
     using AccMoveFn = int32_t(__fastcall*)(void*, int32_t, int32_t);
     using AccRgbFn  = uint8_t*(__fastcall*)(void*);
-    using PFN_DCompCreateDevice = HRESULT(WINAPI*)(IDXGIDevice*, REFIID, void**);
     using PFN_D3DCompileFn = HRESULT(WINAPI*)(
         LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
         const D3D_SHADER_MACRO* pDefines, ID3DInclude* pInclude,
@@ -3150,14 +3191,15 @@ private:
         HWND cur_h = active_hwnd_.load(std::memory_order_acquire);
         const AttachOwner cur_owner = attach_owner_.load(std::memory_order_acquire);
         const bool need_gdi_staging = (owner != AttachOwner::PlaybackLease);
-        if (cur_h == hwnd && cur_owner == owner && dev_ && ctx_ && swap_chain_ && dcomp_dev_ && dcomp_target_ && dcomp_visual_) {
+        // Canvas visual placement == claim: PlaybackLease sits at scope_rc; ViewportFlip covers the full client
+        // (req_scope is {0,0,cli_w,cli_h} there, so the offset stays 0 exactly as before).
+        const RECT place{ req_scope.x0, req_scope.y0, req_scope.x1, req_scope.y1 };
+        if (cur_h == hwnd && cur_owner == owner && dev_ && ctx_ && swap_chain_ && canvas_lease_.valid()) {
             const bool pos_changed = (scope_rc_.x0 != req_scope.x0 || scope_rc_.y0 != req_scope.y0);
             if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && (!need_gdi_staging || upload_tex_[0])) {
                 if (pos_changed) {
                     scope_rc_ = req_scope;
-                    dcomp_visual_->SetOffsetX(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.x0 : 0));
-                    dcomp_visual_->SetOffsetY(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.y0 : 0));
-                    dcomp_dev_->Commit();
+                    canvas_lease_.reshape(place, &place, 1u);
                 }
                 return true;
             }
@@ -3165,14 +3207,19 @@ private:
             ctx_->ClearState();
             ctx_->Flush();
             release_size_resources();
-            HRESULT hr = swap_chain_->ResizeBuffers(
-                3u, static_cast<UINT>(req_w), static_cast<UINT>(req_h),
-                DXGI_FORMAT_B8G8R8A8_UNORM, 0u
-            );
+            HRESULT hr = debug_resize_hr_;
+            debug_resize_hr_ = S_OK;
+            if (SUCCEEDED(hr)) {
+                hr = swap_chain_->ResizeBuffers(
+                    3u, static_cast<UINT>(req_w), static_cast<UINT>(req_h),
+                    DXGI_FORMAT_B8G8R8A8_UNORM, 0u
+                );
+            }
             if (FAILED(hr)) {
                 last_fail_step_.store(9u, std::memory_order_relaxed);
                 last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-                detach(AttachOwner::None, true);
+                if (handle_device_lost_hr(hr)) return false;   // P1-11
+                detach(AttachOwner::None, true);               // P0-3: Canvas layer only
                 return false;
             }
             if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
@@ -3180,9 +3227,7 @@ private:
                 return false;
             }
             scope_rc_ = (owner == AttachOwner::PlaybackLease) ? req_scope : D3D11FlipRect{};
-            dcomp_visual_->SetOffsetX(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.x0 : 0));
-            dcomp_visual_->SetOffsetY(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.y0 : 0));
-            dcomp_dev_->Commit();
+            canvas_lease_.reshape(place, &place, 1u);
             return true;
         }
 
@@ -3191,19 +3236,20 @@ private:
             detach(AttachOwner::None, true);
         }
 
-        if (!ensure_device()) {
-            return false;
-        }
-        if (!h_dcomp_) h_dcomp_ = LoadLibraryW(L"dcomp.dll");
-        if (!h_dcomp_) {
+        CompositionHost& host = composition_host();
+        if (host.permanently_disabled()) {
             last_fail_step_.store(1u, std::memory_order_relaxed);
             permanently_disabled_.store(true, std::memory_order_relaxed);
             return false;
         }
-        auto fn_dcomp = reinterpret_cast<PFN_DCompCreateDevice>(GetProcAddress(h_dcomp_, "DCompositionCreateDevice"));
-        if (!fn_dcomp) {
-            last_fail_step_.store(2u, std::memory_order_relaxed);
-            permanently_disabled_.store(true, std::memory_order_relaxed);
+        // P1-10: 0x88980801 (WINDOW_ALREADY_COMPOSED, e.g. hot-reload overlap) is transient: back off cheaply
+        // without building a swapchain, never permanently disable.
+        if (host.in_backoff()) {
+            last_fail_step_.store(8u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(kDcompErrWindowAlreadyComposed), std::memory_order_relaxed);
+            return false;
+        }
+        if (!ensure_device()) {
             return false;
         }
 
@@ -3252,45 +3298,23 @@ private:
             return false;
         }
 
-        hr = fn_dcomp(dxgi_dev, __uuidof(IDCompositionDevice), reinterpret_cast<void**>(&dcomp_dev_));
         dxgi_dev->Release();
-        if (FAILED(hr) || !dcomp_dev_) {
-            last_fail_step_.store(7u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            detach(AttachOwner::None, false);
-            return false;
-        }
-
-        // topmost = FALSE -> ABOVE hwnd's own GDI surface, BEHIND ALL WS_CHILD HWNDs!
-        hr = dcomp_dev_->CreateTargetForHwnd(hwnd, FALSE, &dcomp_target_);
-        if (FAILED(hr) || !dcomp_target_) {
-            last_fail_step_.store(8u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            detach(AttachOwner::None, false);
-            return false;
-        }
-
-        hr = dcomp_dev_->CreateVisual(&dcomp_visual_);
-        if (FAILED(hr) || !dcomp_visual_) {
-            last_fail_step_.store(13u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            detach(AttachOwner::None, false);
-            return false;
-        }
 
         if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
             detach(AttachOwner::None, false);
             return false;
         }
 
-        dcomp_visual_->SetOffsetX(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.x0 : 0));
-        dcomp_visual_->SetOffsetY(static_cast<float>(owner == AttachOwner::PlaybackLease ? req_scope.y0 : 0));
-        dcomp_visual_->SetContent(swap_chain_);
-        dcomp_target_->SetRoot(dcomp_visual_);
-        hr = dcomp_dev_->Commit();
-        if (FAILED(hr)) {
-            last_fail_step_.store(14u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+        // Engine 83 PR 1: the shared CompositionHost owns the DComp device, the per-HWND target and the
+        // Canvas visual. Nothing is AddVisual'd or Commit()ted until the first successful Present1 (I1).
+        HRESULT ahr = S_OK;
+        canvas_lease_ = host.acquire(hwnd, CompositionLayer::Canvas, dev_, device_gen_.load(std::memory_order_acquire),
+                                     swap_chain_, place, &place, 1u, &ahr);
+        if (!canvas_lease_.valid()) {
+            last_fail_step_.store(host.permanently_disabled() ? 1u
+                                  : (ahr == kDcompErrWindowAlreadyComposed ? 8u : 7u), std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(ahr), std::memory_order_relaxed);
+            if (host.permanently_disabled()) permanently_disabled_.store(true, std::memory_order_relaxed);
             detach(AttachOwner::None, false);
             return false;
         }
@@ -3298,6 +3322,28 @@ private:
         scope_rc_ = (owner == AttachOwner::PlaybackLease) ? req_scope : D3D11FlipRect{};
         attach_owner_.store(owner, std::memory_order_release);
         active_hwnd_.store(hwnd, std::memory_order_release);
+        if (owner == AttachOwner::ViewportFlip) host.register_device_user(CompositionDeviceUser::Engine72);
+        return true;
+    }
+
+    // Every successful Present1 flows through here: the first one mounts the Canvas visual and Commit()s (I1),
+    // later ones activate pending claim growth (P1-8b). Failures route device loss to the host (P1-11).
+    bool on_canvas_presented(HRESULT hr_pres) noexcept {
+        if (FAILED(debug_present_hr_)) {
+            hr_pres = debug_present_hr_;
+            debug_present_hr_ = S_OK;
+        }
+        if (FAILED(hr_pres)) {
+            handle_device_lost_hr(hr_pres);
+            return false;
+        }
+        const HRESULT hr = canvas_lease_.present();
+        if (FAILED(hr)) {
+            last_fail_step_.store(14u, std::memory_order_relaxed);   // first-present AddVisual / Commit failed
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            handle_device_lost_hr(hr);
+            return false;
+        }
         return true;
     }
 
@@ -3318,7 +3364,6 @@ private:
     AccRgbFn  fn_acc_alpha_  = nullptr;
 
     HMODULE              h_d3d11_         = nullptr;
-    HMODULE              h_dcomp_         = nullptr;
     HMODULE              h_d3dcompiler_   = nullptr;
     ID3D11Device*        dev_             = nullptr;
     ID3D11DeviceContext* ctx_             = nullptr;
@@ -3330,9 +3375,15 @@ private:
     ID3D11Texture2D*     upload_tex_[kStagingCount]{};
     ID3D11Texture2D*     strip_h_tex_     = nullptr;
     ID3D11Texture2D*     strip_v_tex_     = nullptr;
-    IDCompositionDevice* dcomp_dev_       = nullptr;
-    IDCompositionTarget* dcomp_target_    = nullptr;
-    IDCompositionVisual* dcomp_visual_    = nullptr;
+    // Engine 83 PR 1: DComp device / targets / visuals live in CompositionHost. own_host_ keeps the presenter
+    // default-constructible for headless tests; dllmain binds the process-wide host via set_composition_host().
+    // Declared before canvas_lease_ so the lease is destroyed first.
+    CompositionHost      own_host_;
+    CompositionHost*     host_            = nullptr;
+    VisualLease          canvas_lease_;
+    HRESULT              debug_resize_hr_  = S_OK;   // test seam: forced ResizeBuffers failure
+    HRESULT              debug_present_hr_ = S_OK;   // test seam: forced Present1 failure
+    std::atomic<uint64_t> device_losts_{0};
 
     // Engine 72v2 GPU Direct Viewport resources
     GpuCanvasTexSlot          canvas_slots_[kCanvasCacheSlots]{};

@@ -34,6 +34,7 @@
 #include "timeline_cel_cache.hpp"
 #include "viewport_bilinear_scanline.hpp"
 #include "expanded_auto_actions.hpp"
+#include "composition_host.hpp"
 #include "d3d11_flip_presenter.hpp"
 #include "gpu_playback_renderer.hpp"
 #include "guide_layer_cache.hpp"
@@ -2916,7 +2917,11 @@ static CanvasSetRotationCoreFn   g_orig_canvas_set_rot  = nullptr;
 static RotateToolMouseDownFn     g_orig_rotate_tool_down = nullptr;
 static RotateToolMouseDragFn     g_orig_rotate_tool_drag = nullptr;
 static ScreenBlitMtEngine        g_screen_blit_mt;
+// Engine 83 PR 1: process-wide DirectComposition owner (Canvas = Engine 82 / 72, Timeline = Engine 83).
+static CompositionHost           g_composition_host;
 static D3D11FlipPresenter        g_d3d11_presenter;
+[[maybe_unused]] static const bool g_composition_host_bound =
+    (g_d3d11_presenter.set_composition_host(&g_composition_host), true);
 static TopDownFrameTracer        g_topdown_tracer;
 static SlowPinForensicRecorder   g_slow_pin_rec;
 static WmPaintResidualSampler    g_wmpaint_sampler;
@@ -3660,7 +3665,9 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
                               (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed));
     if (!new_state) {
         if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+            // P0-3 teardown order: GpuPlayback.release_all -> CompositionHost.unmount_all -> presenter.shutdown
             g_gpu_playback.release_all(g_d3d11_presenter, true);
+            g_composition_host.unmount_all(false);
         }
         if (HWND dh = g_d3d11_presenter.active_hwnd()) {
             if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
@@ -6393,20 +6400,23 @@ static void __fastcall detour_screen_blit(
                         return;
                     }
                     // Bug G: If blit_rc surrounds scope_rc (rulers/timeline outside the DComp canvas visual),
-                    // blit ONLY the <=4 perimeter strips via GDI instead of copying 2.5 MPix behind DComp!
-                    if (has_blit_rc && src_pt && dc_wrapper && offscreen && std::fabs(scale - 1.0) < 1e-6) {
-                        const D3D11FlipRect up_rc{ blit_rc.left, blit_rc.top, blit_rc.right, blit_rc.bottom };
-                        D3D11FlipRect strips[4]{};
-                        D3D11FlipRect inner{};
-                        const int n_strips = compute_d3d11_perimeter_strips(up_rc, scope_rc, strips, inner);
-                        if (!inner.empty()) {
+                    // blit ONLY the GDI-owned remainder instead of copying 2.5 MPix behind DComp!
+                    // Engine 83 PR 1 (I5 / P1-7): CompositionHost::plan_gdi_blit is the single source of truth. Only
+                    // the Canvas layer that presented THIS paint subtracts its claim (== scope_rc); for one hole the
+                    // plan is exactly compute_d3d11_perimeter_strips (same rects, same order, golden test T1-2).
+                    if (has_blit_rc && src_pt && dc_wrapper && offscreen && std::fabs(scale - 1.0) < 1e-6 &&
+                        blit_rc.right > blit_rc.left && blit_rc.bottom > blit_rc.top) {
+                        const RectSet8 plan = g_composition_host.plan_gdi_blit(
+                            blit_hwnd, blit_rc, composition_layer_bit(CompositionLayer::Canvas), scale);
+                        const bool canvas_hole_hit = !(plan.n == 1u && comp_rect_equal(plan.r[0], blit_rc));
+                        if (canvas_hole_hit) {
                             ScopedDockedPanelClip panel_clip(dc_wrapper, dst_pt, size_wh, g_stats, g_cfg.enable_stats);
-                            for (int si = 0; si < n_strips; ++si) {
-                                const auto& st_r = strips[si];
-                                if (st_r.empty()) continue;
-                                int32_t s_dst[2] = { st_r.x0, st_r.y0 };
-                                int32_t s_src[2] = { src_pt[0] + (st_r.x0 - dst_pt[0]), src_pt[1] + (st_r.y0 - dst_pt[1]) };
-                                int32_t s_wh[2]  = { st_r.width(), st_r.height() };
+                            for (uint8_t si = 0; si < plan.n; ++si) {
+                                const RECT& st_r = plan.r[si];
+                                if (comp_rect_empty(st_r)) continue;
+                                int32_t s_dst[2] = { st_r.left, st_r.top };
+                                int32_t s_src[2] = { src_pt[0] + (st_r.left - dst_pt[0]), src_pt[1] + (st_r.top - dst_pt[1]) };
+                                int32_t s_wh[2]  = { st_r.right - st_r.left, st_r.bottom - st_r.top };
                                 g_orig_screen_blit(dc_wrapper, s_dst, offscreen, s_src, s_wh, scale);
                             }
                             paint_notify.skip_canvas_overlays = true;
@@ -9503,7 +9513,9 @@ static void gen_cb_on_deactivate() {
     g_autobench.stop();
     g_wmpaint_sampler.stop_and_wait();
     // Release Engine 82 VRAM BEFORE shutting down D3D11FlipPresenter's shared ID3D11Device!
+    // P0-3 teardown order: GpuPlayback.release_all -> CompositionHost.unmount_all -> presenter.shutdown
     g_gpu_playback.release_all(g_d3d11_presenter, false);
+    g_composition_host.unmount_all(false);
     g_d3d11_presenter.shutdown(false);
     g_gpu_bicubic.shutdown(false);
     g_redo_recovery.shutdown_release_all();
@@ -12667,9 +12679,14 @@ static BOOL WINAPI iat_DestroyWindow(HWND hWnd) {
     g_win_prop_gen.fetch_add(1, std::memory_order_relaxed);
     g_win_capture_gen.fetch_add(1, std::memory_order_relaxed);
     if (hWnd) {
+        // P1-10: release every CompositionHost layer + target on this HWND (main frame or a floating
+        // Timeline) BEFORE the original DestroyWindow.
+        g_composition_host.on_hwnd_destroy(hWnd);
         if (hWnd == g_d3d11_presenter.active_hwnd()) {
             g_gpu_playback.release_all(g_d3d11_presenter, false);
-            g_d3d11_presenter.shutdown(false);
+            // P0-3: Canvas state only; the shared device goes only when no other layer / device user remains.
+            g_d3d11_presenter.detach(D3D11FlipPresenter::AttachOwner::None, false);
+            g_d3d11_presenter.shutdown_if_idle(false);
         }
         if (reinterpret_cast<uintptr_t>(hWnd) == g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)) {
             g_canvas_last_blit_hwnd.store(0, std::memory_order_relaxed);
@@ -17116,9 +17133,18 @@ static void on_triglav_shutdown() {
     // recorded by on_process_atexit(), WM_ENDSESSION, and DLL_PROCESS_DETACH.
 }
 
+static void comp_host_detach_under_loader_lock() noexcept {
+    // P0-3 step 5: gen_cb_on_deactivate / Stock Mode should already have emptied the host on the UI thread.
+    if (g_composition_host.any_layer_mounted() || g_composition_host.target_count() != 0u) {
+        OutputDebugStringA("csp_turbo: CompositionHost not empty at DLL_PROCESS_DETACH; releasing without Commit\n");
+    }
+    g_composition_host.unmount_all(/*under_loader_lock=*/true);
+}
+
 static void on_dll_process_detach(bool process_terminating) {
     // I-TEARDOWN: static destructors that run after this point must not call into D3D11 under the loader lock.
     gp::g_vram_process_detaching.store(true, std::memory_order_release);
+    if (process_terminating) g_composition_host.mark_process_detaching();
     VersionAndTraceManager::uninstall_crash_handlers();
     if (!process_terminating && g_ux_ms_dispose_slot && g_orig_ux_ms_dispose) {
         patch_ux_ms_dispose_slot(g_ux_ms_dispose_slot, reinterpret_cast<void*>(g_orig_ux_ms_dispose));
@@ -17137,6 +17163,7 @@ static void on_dll_process_detach(bool process_terminating) {
             g_autobench.stop();
             g_wmpaint_sampler.stop_and_wait();
             g_gpu_playback.release_all(g_d3d11_presenter, false);
+            comp_host_detach_under_loader_lock();
             g_d3d11_presenter.shutdown(false);
             g_gpu_bicubic.shutdown(false);
             g_guide_layer_cache.clear();
@@ -17179,6 +17206,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_autobench.stop();
         g_wmpaint_sampler.stop_and_wait();
         g_gpu_playback.release_all(g_d3d11_presenter, false);
+        comp_host_detach_under_loader_lock();
         g_d3d11_presenter.shutdown(false);
         g_gpu_bicubic.shutdown(false);
         g_guide_layer_cache.clear();
