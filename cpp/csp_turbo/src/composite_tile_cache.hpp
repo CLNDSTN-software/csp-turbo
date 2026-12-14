@@ -330,6 +330,24 @@ struct LayerAffine2x3 {
                std::abs(c) <= eps && std::abs(d - 1.0) <= eps && std::abs(ty) <= eps;
     }
 
+    inline bool invert(LayerAffine2x3& out) const noexcept {
+        const double det = a * d - b * c;
+        if (!std::isfinite(det) || std::abs(det) < 1e-12) return false;
+        const double inv_det = 1.0 / det;
+        const double ia  =  d * inv_det;
+        const double ib  = -b * inv_det;
+        const double ic  = -c * inv_det;
+        const double id  =  a * inv_det;
+        const double itx = -(ia * tx + ib * ty);
+        const double ity = -(ic * tx + id * ty);
+        if (!std::isfinite(ia) || !std::isfinite(ib) || !std::isfinite(itx) ||
+            !std::isfinite(ic) || !std::isfinite(id) || !std::isfinite(ity)) {
+            return false;
+        }
+        out = LayerAffine2x3{ ia, ib, itx, ic, id, ity };
+        return true;
+    }
+
     inline bool map_canvas_rect_to_local(
         int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1,
         int32_t margin,

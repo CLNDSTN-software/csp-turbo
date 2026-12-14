@@ -1902,11 +1902,11 @@ public:
         }
         if (!layer_ptr || !scene_ptr || !dst_off || dst_w <= 0 || dst_h <= 0) return;
 
-        // v3.5.14 Engine 51v3: Static 3D Layer Deduplication (Layer-Only Keyframe Check)!
-        // Render3DLayerToOffscreen (0x1425D6020) renders ONLY layer_ptr's own local 3D offscreen;
-        // ancestor 2D Camera / folder keyframes (0x840) transform the 2D result AFTER 3D render
-        // and NEVER alter the 3D scene! Checking 0x840 ONLY on layer_ptr itself prevents a parent
-        // 2D Camera folder from forcing 200+ redundant 3D GPU renders!
+        // Issue #113 (verified against CSP 5.2.1.0 @ 0x142425F00 -> 0x142426EB0 -> 0x14242710E -> 0x1423C9910):
+        // Render3DLayerToOffscreen DOES bake active ancestor folder / Animation Folder / 2D Camera 0x0834
+        // transforms (indicated by PropID 0x083F != 0 or ancestor 0x0840 != 0) directly into dst_off!
+        // Include frame_bits whenever own 0x0840, 0x083F, or any ancestor 0x0840 is active so animated
+        // parent folders never hit stale Frame-0 3D tiles.
         const bool is_keyframed = is_layer_keyframed_seh(layer_ptr);
         const uint64_t frame_bits = timeline_3d_state().read_frame_bits_seh(is_playing, true);
         if (is_keyframed && frame_bits == Timeline3DState::kNoFrame) return;
@@ -2118,12 +2118,16 @@ private:
         if (!layer_ptr || !fn_get_prop_int_) return true;
         int32_t ret = -1;
         int32_t kf  = -1;
+        int32_t ret83f = -1;
+        int32_t kf83f  = 0;
         int32_t anc_kf = 0;
         bool faulted = false;
         __try {
-            int32_t v = 0;
-            ret = fn_get_prop_int_(layer_ptr, 0x840, &v);
-            kf  = v;
+            int32_t v = 0, v83f = 0;
+            ret    = fn_get_prop_int_(layer_ptr, 0x840, &v);
+            kf     = v;
+            ret83f = fn_get_prop_int_(layer_ptr, 0x83F, &v83f);
+            kf83f  = v83f;
             void* cur = layer_ptr;
             for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
                 const auto* cb  = reinterpret_cast<const uint8_t*>(cur);
@@ -2145,13 +2149,13 @@ private:
         if (s_diag_logged.fetch_add(1, std::memory_order_relaxed) < 4u) {
             FILE* f = nullptr;
             if (_wfopen_s(&f, paths::diag_log_path(), L"a") == 0 && f) {
-                std::fprintf(f, "[E51v3] layer=%p prop840_ret=%d prop840_val=%d anc_kf=%d fault=%d\n",
-                             layer_ptr, ret, kf, anc_kf, faulted ? 1 : 0);
+                std::fprintf(f, "[E51v3] layer=%p prop840_ret=%d prop840_val=%d prop83f=%d anc_kf=%d fault=%d\n",
+                             layer_ptr, ret, kf, kf83f, anc_kf, faulted ? 1 : 0);
                 std::fclose(f);
             }
         }
         if (faulted) return true;
-        return (ret != 0 && kf != 0);
+        return (ret != 0 && kf != 0) || (ret83f != 0 && kf83f != 0) || (anc_kf != 0);
     }
 
     void mark_tile_valid_seh(void* dst_off, const int32_t* rc) const noexcept {

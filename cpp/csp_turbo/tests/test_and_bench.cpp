@@ -8791,6 +8791,66 @@ static int run_wave_b_audit_tests() {
             const int n_tl = compute_d3d11_perimeter_strips(tl_up, main_vp, strips, inner);
             ok = ok && (n_tl == 1) && inner.empty();
 
+            // Bug J (Issue #113): Multi-pass reused overlay_off commit, exact 0..256 opacity baking,
+            // duplicate-segment dedup, and purge preserving previously committed passes.
+            {
+                D3D11FlipPresenter ov_pres;
+                void* const win_off = reinterpret_cast<void*>(0x1000);
+                void* const ov_off  = reinterpret_cast<void*>(0x2000);
+                const int32_t clip[4] = { 0, 0, 1000, 1000 };
+
+                ov_pres.begin_gpu_vp_overlay_capture();
+                // Pass 1 on ov_off: draw vertical line x=114 twice (duplicate edge) + line x=65,
+                // then CompositeRect onto win_off at opacity=85 (~33%), shifted by (+10, +20).
+                ov_pres.record_gpu_overlay_line(114.f, 0.f, 114.f, 500.f, clip, 1, 13, 77, 69, 255, ov_off);
+                ov_pres.record_gpu_overlay_line(114.f, 500.f, 114.f, 0.f, clip, 1, 13, 77, 69, 255, ov_off); // reverse dup!
+                ov_pres.record_gpu_overlay_line(65.f, 0.f, 65.f, 500.f, clip, 1, 122, 122, 122, 255, ov_off);
+                ov_pres.record_gpu_overlay_rect(20, 30, 60, 70, 10, 20, 30, 255, ov_off);
+                ov_pres.commit_gpu_overlay_slot(ov_off, 10, 20, 0, 0, 2000, 2000, 85, win_off);
+
+                // Pass 2 reuses the SAME ov_off: ClearRect (purge) + draw new line + CompositeRect at opacity=256!
+                ov_pres.purge_gpu_overlay_slot(ov_off);
+                ov_pres.record_gpu_overlay_line(200.f, 10.f, 200.f, 400.f, clip, 1, 255, 0, 0, 255, ov_off);
+                ov_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 2000, 2000, 256, win_off);
+
+                // Uncommitted scratch pass on ov_off (never composited) + purge must NOT erase Pass 1 or Pass 2!
+                ov_pres.record_gpu_overlay_line(300.f, 0.f, 300.f, 100.f, clip, 1, 0, 255, 0, 255, ov_off);
+                ov_pres.purge_gpu_overlay_slot(ov_off);
+
+                const auto& lns = ov_pres.recorded_overlay_lines();
+                const auto& rcs = ov_pres.recorded_overlay_rects();
+                // Expect 3 lines total: 2 deduplicated from Pass 1 (alpha = (255*85)>>8 = 84) + 1 from Pass 2 (alpha = 255)
+                ok = ok && (lns.size() == 3u) && (rcs.size() == 1u);
+                if (lns.size() == 3u && rcs.size() == 1u) {
+                    const uint32_t expected_a85 = (255u * 85u) >> 8;
+                    ok = ok && (lns[0].target_off == win_off) && (std::fabs(lns[0].x0 - 124.f) < 0.01f) &&
+                               (((lns[0].rgba >> 24) & 0xFFu) == expected_a85);
+                    ok = ok && (lns[1].target_off == win_off) && (std::fabs(lns[1].x0 - 75.f) < 0.01f) &&
+                               (((lns[1].rgba >> 24) & 0xFFu) == expected_a85);
+                    ok = ok && (lns[2].target_off == win_off) && (std::fabs(lns[2].x0 - 200.f) < 0.01f) &&
+                               (((lns[2].rgba >> 24) & 0xFFu) == 255u);
+                    ok = ok && (rcs[0].target_off == win_off) && (rcs[0].x0 == 30) && (rcs[0].y0 == 50) &&
+                               (((rcs[0].rgba >> 24) & 0xFFu) == expected_a85);
+                }
+
+                // Opacity 0 composite drops uncommitted lines on ov_off without touching committed ones!
+                ov_pres.record_gpu_overlay_line(400.f, 0.f, 400.f, 50.f, clip, 1, 255, 255, 255, 255, ov_off);
+                ov_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 2000, 2000, 0, win_off);
+                ok = ok && (ov_pres.recorded_overlay_lines().size() == 3u);
+
+                // Bug K (Issue #113): Guide view dirty-rect fixup on settle vs active GPU pan.
+                const int32_t empty_rc[4] = { 0, 0, 0, 0 };
+                const int32_t non_empty_rc[4] = { 0, 0, 100, 100 };
+                const auto f_settle_dirty = compute_guide_view_dirty_fixup(false, empty_rc, true, true);
+                const auto f_settle_clean = compute_guide_view_dirty_fixup(false, empty_rc, false, true);
+                const auto f_gpu_empty    = compute_guide_view_dirty_fixup(true,  empty_rc, false, true);
+                const auto f_gpu_nonempty = compute_guide_view_dirty_fixup(true,  non_empty_rc, false, true);
+                ok = ok &&  f_settle_dirty.set_prev_full &&  f_settle_dirty.set_dirty_full;
+                ok = ok && !f_settle_clean.set_prev_full && !f_settle_clean.set_dirty_full;
+                ok = ok && !f_gpu_empty.set_prev_full    &&  f_gpu_empty.set_dirty_full;
+                ok = ok && !f_gpu_nonempty.set_prev_full && !f_gpu_nonempty.set_dirty_full;
+            }
+
             // Engine 75v4 TimelinePanelBBoxGuard: requires strict 2D containment inside visible Timeline!
             TimelinePanelBBoxGuard tbg;
             const RECT tl_lay{ 536, 1491, 3356, 1918 };
@@ -22598,14 +22658,13 @@ static int run_e82_pr1b_tests() {
     // T3: unified ViewMap parity (DPI 1.0/1.25/1.5/2.0, rotation/flip, window origin, blank-white)
     // ------------------------------------------------------------------------
     {
-        // Legacy (pre-PR-1B) math, copied verbatim, for the 1.0-DPI bit-exactness check.
+        // Exact CSP CVR mapping (post = 0.0; D3D11 linear bias applied strictly in g_sam_tri via checker_a[3]).
         auto legacy_map = [](const GpuViewportFrameParams& p, double wx, double wy, double& u, double& v) {
-            const double hc   = (p.half_px_center != 0) ? 0.5 : 0.0;
-            const double post = (p.half_px_center != 0) ? 0.0 : 0.5;
+            const double hc = (p.half_px_center != 0) ? 0.5 : 0.0;
             const double vx = wx - static_cast<double>(p.origin_x) + hc;
             const double vy = wy - static_cast<double>(p.origin_y) + hc;
-            u = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + post) * p.mip_scale;
-            v = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + post) * p.mip_scale;
+            u = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2]) * p.mip_scale;
+            v = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5]) * p.mip_scale;
         };
         const double dpis[4] = { 1.0, 1.25, 1.5, 2.0 };
         const double angs[4] = { 0.0, 0.5235987755982988, 1.5707963267948966, 2.5 };
@@ -22629,14 +22688,14 @@ static int run_e82_pr1b_tests() {
                         p.ext_w = 6144; p.ext_h = 4096; p.ext_org_x = 1024; p.ext_org_y = 768;
                         const ViewMap vm = ViewMap::from(p);
                         ++cases;
-                        // client -> canvas against the closed form; bit-exact legacy at 1.0 DPI
+                        // client -> canvas against the closed form; bit-exact at 1.0 DPI (no +0.5 shift when hpc==0!)
                         for (int k = 0; k < 16; ++k) {
                             const double wx = p.clip_x0 + 97.0 * k, wy = p.clip_y0 + 53.0 * k;
                             double u = 0, v = 0; vm.client_to_canvas(wx, wy, u, v);
                             const double vx = (wx - p.origin_x) * dpi + p.view_bias_x + (hpc ? 0.5 : 0.0);
                             const double vy = (wy - p.origin_y) * dpi + p.view_bias_y + (hpc ? 0.5 : 0.0);
-                            const double eu = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2] + (hpc ? 0.0 : 0.5)) * p.mip_scale;
-                            const double ev = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5] + (hpc ? 0.0 : 0.5)) * p.mip_scale;
+                            const double eu = (p.matrix6[0] * vx + p.matrix6[1] * vy + p.matrix6[2]) * p.mip_scale;
+                            const double ev = (p.matrix6[3] * vx + p.matrix6[4] * vy + p.matrix6[5]) * p.mip_scale;
                             if (std::fabs(u - eu) > 1e-9 || std::fabs(v - ev) > 1e-9) ++legacy_diff;
                             if (dpi == 1.0) {
                                 double lu = 0, lv = 0; legacy_map(p, wx, wy, lu, lv);
@@ -25433,7 +25492,228 @@ static int run_e82_1bit_mono_and_blend_tests() {
             "Issue #111: wrong HWND / wrong offscreen / partial blit never prematurely detaches PlaybackLease");
     }
 
-    if (fails == 0) std::printf("  [PASS] E82 Issue #109/111: 1-bit MSB-first unpack & downsample, mixed 1-bit/8-bit mips, non-Normal & PR 1F masked Colorize, settle coverage guards\n");
+    // 7. Issue #113: CSP 5.2.1.0 PropID 0x083F ancestor-keyframe lowering for 3D/Vector/Text/Raster/Masks/Folders
+    {
+        const gp::FeaturePolicy pol = gp::FeaturePolicy::current_default();
+        LayerAffine2x3 xf_a = LayerAffine2x3::identity(); xf_a.tx = 120.0; xf_a.ty = -45.0;
+        LayerAffine2x3 xf_b = LayerAffine2x3::identity(); xf_b.tx = 30.0;  xf_b.ty = 80.0;
+
+        // 7a. Keyframed Animation Folder (0x07D0 + 0x083F + 0x0834) -> 3D child (prop_840=0, prop_83f=1, no own 0x0834)
+        E82NodeKfInputs af_in{};
+        af_in.is_folder = true; af_in.is_anim_folder = true; af_in.prop_840 = true; af_in.prop_83f = true;
+        af_in.has_kf_xf = true; af_in.kf_from_0834 = true; af_in.kf_is_affine = true; af_in.local_xf = xf_a;
+        const E82NodeKfResult af_res = resolve_e82_node_kf_state(af_in, E82AncKfContext{});
+        chk(af_res.child_ctx.in_anim_folder && af_res.child_ctx.anc_kf_active && !af_res.child_ctx.parent_xf.is_identity(),
+            "Issue #113: Animation Folder propagates in_anim_folder + anc_kf_active + parent_xf");
+
+        E82NodeKfInputs d3_in{};
+        d3_in.is_special_lazy = true; d3_in.prop_840 = false; d3_in.prop_83f = true;
+        const E82NodeKfResult d3_res = resolve_e82_node_kf_state(d3_in, af_res.child_ctx);
+        gp::LayerFacts f3d{};
+        f3d.stage = gp::PlanStage::Header; f3d.is_3d = true; f3d.has_keyframes = d3_res.facts_has_keyframes;
+        const gp::LayerPlan p3d_h = gp::plan_layer(f3d, pol);
+        f3d.stage = gp::PlanStage::Final; f3d.lazy_feature = p3d_h.feature; f3d.has_world_xform = !d3_res.node_xf.is_identity();
+        const gp::LayerPlan p3d_f = gp::plan_layer(f3d, pol);
+        chk(p3d_h.accepted() && p3d_h.xform == gp::XformKind::RenderCache && p3d_h.feature == gp::FeatureId::LazyAnimated3D &&
+            d3_res.clear_lazy_node_xf && d3_res.node_xf.is_identity() && d3_res.lazy_always_ensure && p3d_f.accepted(),
+            "Issue #113: 3D layer with prop_83f=1 under keyframed Animation Folder lowers as RenderCache identity + kLazyAlwaysEnsure");
+
+        // 7b. Unsynced active 3D child (prop_83f=0 under keyframed ancestor) -> keeps non-identity node_xf -> safe Stock reject
+        E82NodeKfInputs d3_unsync = d3_in; d3_unsync.prop_83f = false;
+        const E82NodeKfResult d3_ur = resolve_e82_node_kf_state(d3_unsync, af_res.child_ctx);
+        f3d.has_world_xform = !d3_ur.node_xf.is_identity();
+        chk(!d3_ur.clear_lazy_node_xf && !d3_ur.node_xf.is_identity() && gp::plan_layer(f3d, pol).rejected(),
+            "Issue #113: active 3D child with unsynced prop_83f=0 under keyframed folder safely rejects to Stock");
+
+        // 7c. Raster under Animation Folder with prop_840=0, prop_83f=1, has_0848=1 -> 1x Animation Folder xf (never double!)
+        E82NodeKfInputs r_af{};
+        r_af.prop_83f = true; r_af.has_0848 = true; r_af.has_kf_xf = true; r_af.kf_from_0834 = true; r_af.kf_is_affine = true; r_af.local_xf = xf_b;
+        const E82NodeKfResult r_af_res = resolve_e82_node_kf_state(r_af, af_res.child_ctx);
+        chk(!r_af_res.facts_has_keyframes && r_af_res.node_xf.tx == xf_a.tx && r_af_res.node_xf.ty == xf_a.ty,
+            "Issue #113: raster inside Animation Folder uses Animation Folder 0x0834 once (per CSP 0x1423C9910)");
+
+        // 7d. Raster with prop_83f=1 and NO 0x0848 (mipmap == already-transformed [+0xB8]) -> RenderCache CspLazy, NO double-transform!
+        E82NodeKfInputs r_no848{}; r_no848.prop_83f = true; r_no848.has_0848 = false;
+        const E82NodeKfResult r_no_res = resolve_e82_node_kf_state(r_no848, af_res.child_ctx);
+        gp::LayerFacts fr{};
+        fr.stage = gp::PlanStage::Header; fr.has_keyframes = r_no_res.facts_has_keyframes; fr.kf_affine_ok = r_no_res.facts_kf_affine_ok;
+        const gp::LayerPlan pr_h = gp::plan_layer(fr, pol);
+        chk(pr_h.accepted() && pr_h.lazy() && pr_h.xform == gp::XformKind::RenderCache && r_no_res.node_xf.is_identity(),
+            "Issue #113: prop_83f=1 raster without 0x0848 routes via RenderCache identity (zero double-transform)");
+
+        // 7e. Masked raster with prop_840=0, prop_83f=1 under keyframed folder -> KeyframedMask RenderCache identity
+        E82NodeKfInputs r_mk{}; r_mk.prop_83f = true; r_mk.mask_on = true; r_mk.has_0848 = true;
+        const E82NodeKfResult r_mk_res = resolve_e82_node_kf_state(r_mk, af_res.child_ctx);
+        gp::LayerFacts fmk{};
+        fmk.stage = gp::PlanStage::Header; fmk.has_keyframes = r_mk_res.facts_has_keyframes; fmk.kf_affine_ok = r_mk_res.facts_kf_affine_ok; fmk.has_enabled_mask = true;
+        const gp::LayerPlan pmk_h = gp::plan_layer(fmk, pol);
+        chk(pmk_h.accepted() && pmk_h.feature == gp::FeatureId::KeyframedMask && pmk_h.xform == gp::XformKind::RenderCache && r_mk_res.node_xf.is_identity(),
+            "Issue #113: masked raster with inherited prop_83f=1 lowers as KeyframedMask RenderCache identity");
+
+        // 7f. Disabled 2D Camera folder (0x0A8C, 0x0AA0==0, prop_83f=0) -> identity, anc_kf_active=false
+        E82NodeKfInputs cam_off{};
+        cam_off.is_folder = true; cam_off.is_disabled_2d_camera = true; cam_off.prop_840 = true; cam_off.prop_83f = false;
+        cam_off.has_kf_xf = true; cam_off.kf_is_affine = true; cam_off.local_xf = xf_a;
+        const E82NodeKfResult cam_res = resolve_e82_node_kf_state(cam_off, E82AncKfContext{});
+        chk(!cam_res.facts_has_keyframes && !cam_res.child_ctx.anc_kf_active && cam_res.child_ctx.parent_xf.is_identity(),
+            "Issue #113: disabled 2D Camera folder applies no transform to children (matches 0x1424F71D0)");
+
+        // 7g. Keyframed folder with enabled mask -> safe Stock reject via folder_kf_mask
+        E82NodeKfInputs fld_mk = af_in; fld_mk.mask_on = true;
+        const E82NodeKfResult fld_mk_res = resolve_e82_node_kf_state(fld_mk, E82AncKfContext{});
+        gp::LayerFacts ffm{}; ffm.stage = gp::PlanStage::Header; ffm.is_folder = true; ffm.folder_kf_mask = fld_mk_res.facts_folder_kf_mask;
+        chk(fld_mk_res.facts_folder_kf_mask && gp::plan_layer(ffm, pol).rejected() &&
+            gp::plan_layer(ffm, pol).inelig == gp::kIneligUnmatSpecial,
+            "Issue #113: keyframed folder with enabled mask safely falls back to Stock");
+    }
+
+    // ---- 8. Pan/Zoom/Rotate CspLazy residency, per-(key,lod,rect) ensured tracking & overlay purge ----
+    {
+        CspTileDataSource src{};
+        src.begin_mat_frame(10ULL, 100ULL);
+        src.mark_ensured(0x1234ULL, /*lod_k=*/1u, 0, 0, 2, 2);
+        chk(src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 0 }) && src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 1, 1 }),
+            "PanZoom lazy: ensured rect covers materialized (lod=1, tile) coordinates");
+        chk(!src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 2, 0 }) && !src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 2 }),
+            "PanZoom lazy: newly panned-in tiles outside materialized rect stay Stale");
+        chk(!src.is_ensured(0x1234ULL, 0u, gp::TileXY{ 0, 0 }),
+            "PanZoom lazy: zooming across LOD boundary (1 -> 0) stays Stale until ensured at LOD 0");
+        src.begin_mat_frame(10ULL, 100ULL); // unchanged (content_gen, tile_write_seq) preserves ensured coverage
+        chk(src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 0 }),
+            "PanZoom lazy: unchanged (content_gen, tile_write_seq) preserves ensured coverage");
+        src.begin_mat_frame(10ULL, 101ULL); // tile_write_seq change invalidates ensured coverage
+        chk(!src.is_ensured(0x1234ULL, 1u, gp::TileXY{ 0, 0 }),
+            "PanZoom lazy: tile_write_seq bump invalidates ensured coverage");
+
+        // Stale lazy tiles must NEVER emit missing_want (prevents streaming un-materialized dirty bytes)
+        struct AlwaysStaleSource final : gp::TileDataSource {
+            bool peek_color_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity& out) const noexcept override {
+                out.tb_ptr = 0x1000u; out.epoch = 1u; return true;
+            }
+            bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity& out) const noexcept override {
+                out.tb_ptr = 0x2000u; out.epoch = 1u; return true;
+            }
+            bool read_color_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint32_t*, uint32_t, gp::TileReadMeta&) noexcept override {
+                return false;
+            }
+            bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override {
+                return false;
+            }
+            gp::TileState tile_state(const gp::SurfaceDesc&, gp::Lod, gp::TileXY) const noexcept override {
+                return gp::TileState::Stale;
+            }
+        } stale_src;
+        gp::SurfaceTable stbl{};
+        gp::SurfaceDesc lsd{};
+        lsd.stable_key = 0x9999ULL; lsd.num_levels = 1u; lsd.def_fill = 255u;
+        lsd.levels[0].valid = true; lsd.levels[0].w = 256; lsd.levels[0].h = 256;
+        lsd.levels[0].tiles_x = 1; lsd.levels[0].tiles_y = 1;
+        lsd.origin     = gp::SurfaceOrigin::CspLazy;
+        lsd.lazy_flags = gp::kLazyAlwaysEnsure | gp::kLazyFullCanvas;
+        const gp::SurfaceId lsid = stbl.upsert(lsd);
+        gp::PagePool pool{};
+        pool.begin_frame(&stbl, &stale_src, 1ULL);
+        const gp::TilePageFacts cf = pool.resolve_color(lsid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+        const gp::TilePageFacts mf = pool.resolve_mask(lsid, gp::Lod{ 0u }, gp::TileXY{ 0, 0 });
+        chk(cf.state == gp::TileState::Stale && !cf.missing_want && !cf.is_opaque,
+            "PanZoom lazy: Stale color tile never sets missing_want (no dirty VRAM upload)");
+        chk(mf.state == gp::TileState::Stale && !mf.missing_want,
+            "PanZoom lazy: Stale mask tile never sets missing_want");
+
+        // Overlay slot purge removes only lines/rects belonging to the cleared offscreen
+        D3D11FlipPresenter pres{};
+        pres.begin_gpu_vp_overlay_capture();
+        void* const ovA = reinterpret_cast<void*>(0x1000);
+        void* const ovB = reinterpret_cast<void*>(0x2000);
+        pres.record_gpu_overlay_line(0.f, 0.f, 10.f, 10.f, nullptr, 1, 255, 0, 0, 255, ovA);
+        pres.record_gpu_overlay_line(0.f, 0.f, 20.f, 20.f, nullptr, 1, 0, 255, 0, 255, ovB);
+        pres.purge_gpu_overlay_slot(ovA);
+        chk(pres.recorded_overlay_line_count() == 1u,
+            "PanZoom overlay: purge_gpu_overlay_slot removes only re-cleared slot lines");
+    }
+
+    // ---- 9. Round 2 Pan/Zoom/Rotate fixes (Bugs A/B/C/D): 0x0852, 2D Camera inverse, 0x0064 AnimFolder, ViewMap post=0 ----
+    {
+        // Bug A (outside AnimFolder): identity 0x0834 has tx=ox_852, ty=oy_852; canvas = M_0834(p + ox_854 - ox_852) + pos
+        const int32_t ox_852 = 240, oy_852 = 160, ox_854 = 300, oy_854 = 190, pos_x = 12, pos_y = -8;
+        const double core_id[8] = { 1.0, 1.0, 0.0, 0.0, ox_852 + 128.0, oy_852 + 64.0, 128.0, 64.0 };
+        const double sub_id[6]  = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0 };
+        const LayerAffine2x3 m_id = LayerAffine2x3::from_csp_resizable_info(core_id, 0.0, sub_id);
+        E82NodeKfInputs r_out{};
+        r_out.prop_83f = true; r_out.prop_840 = true; r_out.has_0848 = true;
+        r_out.has_kf_xf = true; r_out.kf_from_0834 = true; r_out.kf_is_affine = true; r_out.local_xf = m_id;
+        r_out.has_0852 = true; r_out.ox_852 = ox_852; r_out.oy_852 = oy_852;
+        r_out.has_0854 = true; r_out.ox_854 = ox_854; r_out.oy_854 = oy_854;
+        r_out.pos_x = pos_x; r_out.pos_y = pos_y;
+        const E82NodeKfResult res_out = resolve_e82_node_kf_state(r_out, E82AncKfContext{});
+        const double px = 17.0, py = 23.0;
+        const double cx_out = res_out.node_xf.a * (px + res_out.kf_ox) + res_out.node_xf.b * (py + res_out.kf_oy) + res_out.node_xf.tx;
+        const double cy_out = res_out.node_xf.c * (px + res_out.kf_ox) + res_out.node_xf.d * (py + res_out.kf_oy) + res_out.node_xf.ty;
+        chk(res_out.use_kf_ox && res_out.kf_ox == (ox_854 - ox_852) && res_out.kf_oy == (oy_854 - oy_852) &&
+            std::fabs(cx_out - (px + ox_854 + pos_x)) < 1e-9 && std::fabs(cy_out - (py + oy_854 + pos_y)) < 1e-9,
+            "Bug A (outside AnimFolder): identity 0x0834 + 0x0852 + [layer+0x180] maps p -> p + ox_854 + pos");
+
+        // Bug A (inside AnimFolder): scaled/rotated AnimFolder 0x0834 with 0x0852 -> M_anim(p + ox_854 - anim_ox_852 + pos)
+        const double core_s[8] = { 2.0, 2.0, 90.0, 0.0, ox_852 + 128.0, oy_852 + 64.0, 128.0, 64.0 };
+        const LayerAffine2x3 m_anim = LayerAffine2x3::from_csp_resizable_info(core_s, 0.0, sub_id);
+        E82NodeKfInputs af{};
+        af.is_folder = true; af.is_anim_folder = true; af.prop_83f = true; af.prop_840 = true;
+        af.has_kf_xf = true; af.kf_from_0834 = true; af.kf_is_affine = true; af.local_xf = m_anim;
+        af.has_0852 = true; af.ox_852 = ox_852; af.oy_852 = oy_852;
+        const E82NodeKfResult af_r = resolve_e82_node_kf_state(af, E82AncKfContext{});
+        E82NodeKfInputs cel{};
+        cel.prop_83f = true; cel.has_0848 = true; cel.has_0854 = true;
+        cel.ox_854 = ox_854; cel.oy_854 = oy_854; cel.pos_x = pos_x; cel.pos_y = pos_y;
+        const E82NodeKfResult cel_r = resolve_e82_node_kf_state(cel, af_r.child_ctx);
+        chk(cel_r.use_kf_ox && cel_r.kf_ox == (ox_854 - ox_852 + pos_x) && cel_r.kf_oy == (oy_854 - oy_852 + pos_y) &&
+            std::fabs(cel_r.node_xf.a - m_anim.a) < 1e-9 && std::fabs(cel_r.node_xf.tx - m_anim.tx) < 1e-9,
+            "Bug A (inside AnimFolder): cel uses anim_ox_852 + [layer+0x180] inside M_anim");
+
+        // Bug B: LayerAffine2x3::invert exact inverse (2D Camera 0x0A8C + 0x0A96 offset)
+        const double cam_core[8] = { 0.5, 0.5, 30.0, 0.0, 1100.0, 700.0, 960.0, 540.0 };
+        const LayerAffine2x3 cam_fwd = LayerAffine2x3::from_csp_resizable_info(cam_core, 0.0, sub_id);
+        LayerAffine2x3 cam_inv{};
+        const bool inv_ok = cam_fwd.invert(cam_inv);
+        const LayerAffine2x3 comp_id = LayerAffine2x3::mul(cam_inv, cam_fwd);
+        chk(inv_ok && comp_id.is_identity(1e-9) && std::fabs(std::hypot(cam_inv.a, cam_inv.c) - 2.0) < 1e-9,
+            "Bug B: LayerAffine2x3::invert produces exact 2D Camera canvas->camera inverse (0.5x box -> 2x zoom)");
+        LayerAffine2x3 sing{ 0.0, 0.0, 5.0, 0.0, 0.0, 6.0 };
+        chk(!sing.invert(cam_inv), "Bug B: singular matrix rejected cleanly by invert()");
+
+        // Bug C: Image Material (0x0064) inside Animation Folder routes via RenderCache instead of dropping 0x0064
+        E82NodeKfInputs im{};
+        im.prop_83f = true; im.has_0848 = true; im.kf_from_0064 = true;
+        const E82NodeKfResult im_r = resolve_e82_node_kf_state(im, af_r.child_ctx);
+        chk(im_r.facts_has_keyframes && !im_r.facts_kf_affine_ok && im_r.node_xf.is_identity(),
+            "Bug C: Image Material (0x0064) inside AnimFolder routes via RenderCache identity");
+
+        // Bug D: ViewMap post=0.0, lin_bias in checker_a[3], rotated zoom>=200% stays trilinear
+        GpuViewportFrameParams vp0{};
+        vp0.active = true; vp0.half_px_center = 0; vp0.mip_scale = 1.0; vp0.zoom_scale = 2.0; vp0.dpi_scale = 1.0;
+        vp0.matrix6[0] = 0.5; vp0.matrix6[4] = 0.5; vp0.lvl0_w = 1920; vp0.lvl0_h = 1080;
+        vp0.clip_x1 = 1920; vp0.clip_y1 = 1080;
+        double u0 = 0.0, v0 = 0.0;
+        ViewMap::from(vp0).client_to_canvas(0.0, 0.0, u0, v0);
+        const auto cb200 = D3D11FlipPresenter::build_vp_cb(vp0, 960.0, 540.0, 960.0, 540.0);
+        chk(u0 == 0.0 && v0 == 0.0 && cb200.surround_rgb[3] == 1.0f && std::fabs(cb200.checker_a[3] - 0.5f) < 1e-6f,
+            "Bug D: half_px_center=0 at 200% unrotated -> u=0.0 (zero shift), point-sampled, lin_bias=0.5");
+
+        // 50% zoom (step=2.0) -> lin_bias=1.0; rotated 200% -> trilinear (surround_rgb[3]==0)
+        GpuViewportFrameParams vp50 = vp0;
+        vp50.zoom_scale = 0.5; vp50.matrix6[0] = 2.0; vp50.matrix6[4] = 2.0;
+        const auto cb50 = D3D11FlipPresenter::build_vp_cb(vp50, 960.0, 540.0, 960.0, 540.0);
+        GpuViewportFrameParams vprot = vp0;
+        vprot.matrix6[0] = 0.35355339; vprot.matrix6[1] = -0.35355339;
+        vprot.matrix6[3] = 0.35355339; vprot.matrix6[4] =  0.35355339;
+        const auto cbrot = D3D11FlipPresenter::build_vp_cb(vprot, 960.0, 540.0, 960.0, 540.0);
+        GpuViewportFrameParams vphc1 = vp0; vphc1.half_px_center = 1;
+        const auto cbhc1 = D3D11FlipPresenter::build_vp_cb(vphc1, 960.0, 540.0, 960.0, 540.0);
+        chk(std::fabs(cb50.checker_a[3] - 1.0f) < 1e-6f && cb50.surround_rgb[3] == 0.0f &&
+            cbrot.surround_rgb[3] == 0.0f && cbhc1.checker_a[3] == 0.0f,
+            "Bug D: 50% lin_bias=1.0, rotated 200% uses trilinear, half_px_center=1 has lin_bias=0.0");
+    }
+
+    if (fails == 0) std::printf("  [PASS] E82 Issue #109/111/113: 1-bit mono, mixed mips, Colorize, settle coverage, 0x083F ancestor KF, PanZoom CspLazy\n");
     return fails;
 }
 

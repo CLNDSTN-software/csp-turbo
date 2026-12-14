@@ -1391,8 +1391,8 @@ struct ScopeEmitter {
                     if (f.state == TileState::Stale) {
                         note_stale(plan, ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) });
                         tile_exact = false;
-                    }
-                    if (f.missing_want) {
+                        if (f.ref.is_transparent()) any_missing_src = true;
+                    } else if (f.missing_want) {
                         plan.wants.push_back(StreamWant{ ls.color, Lod{ src_lod }, TileXY{ static_cast<int16_t>(sx), static_cast<int16_t>(sy) }, prio });
                         tile_exact = false;
                         any_missing_src = true;
@@ -1493,8 +1493,7 @@ struct ScopeEmitter {
                 if (qf[qi].state == TileState::Stale) {
                     note_stale(plan, ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
                     tile_exact = false;
-                }
-                if (qf[qi].missing_want) {
+                } else if (qf[qi].missing_want) {
                     plan.wants.push_back(StreamWant{ ls.color, Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
                     tile_exact = false;
                 }
@@ -1526,6 +1525,7 @@ struct ScopeEmitter {
                 for (int dx = 0; dx < 2; ++dx) {
                     TilePageFacts af = resolver.resolve_color(ls.color, Lod{ eff_lod },
                         TileXY{ static_cast<int16_t>(atx + dx), static_cast<int16_t>(aty + dy) });
+                    if (af.shift > 0u) af.ref = PageRef::transparent();
                     sop.quad[dy * 2 + dx] = af.ref.bits;
                     if (af.ref.kind() == PageKind::Solid) sop.solid_bgra = af.solid_bgra;
                 }
@@ -1601,8 +1601,7 @@ struct ScopeEmitter {
                     if (mf.state == TileState::Stale) {
                         note_stale(plan, ls.mask[slot], Lod{ lod }, TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) });
                         tile_exact = false;
-                    }
-                    if (mf.missing_want) {
+                    } else if (mf.missing_want) {
                         plan.wants.push_back(StreamWant{ ls.mask[slot], Lod{ lod },
                             TileXY{ static_cast<int16_t>(qtx), static_cast<int16_t>(qty) }, prio });
                         tile_exact = false;

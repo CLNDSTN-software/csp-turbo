@@ -1081,6 +1081,12 @@ static constexpr uint8_t  kPrologueGuideAnimLocusDraw[21] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
     0x48, 0x8D, 0xAC, 0x24, 0x78, 0xFF, 0xFF, 0xFF
 };
+// Bug K (Issue #113): PWCanvasGuideObjectView::Draw (0x142E81E70, 16B clean RIP-free prologue)
+// Forces full guide-overlay redraw on settle when overlay offscreens were skipped during GPU pan/zoom.
+static constexpr uint64_t kRvaGuideViewDraw = 0x2E81E70ULL;
+static constexpr uint8_t  kPrologueGuideViewDraw[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
 // v3.7.45 Engine 74 (Experimental): PWInputStabilizer::PushPoint (0x141B7EB20, 21B clean RIP-free prologue)
 static constexpr uint64_t kRvaInputStabilizerPush = 0x1B7EB20ULL;
 static constexpr uint8_t  kPrologueInputStabilizerPush[21] = {
@@ -1475,6 +1481,8 @@ static InlineHookX64         g_guide_frame_line_draw_hook;
 static InlineHookX64         g_guide_2d_cam_draw_hook;
 static InlineHookX64         g_guide_anim_frame_draw_hook;
 static InlineHookX64         g_guide_anim_locus_draw_hook;
+using PWGuideViewDrawFn      = void(__fastcall*)(void* self, void* paint_dc);
+static InlineHookX64         g_guide_view_draw_hook;
 using LayerPropSetContainsFn = int32_t(__fastcall*)(const void* self, LayerSharedPtrByVal* layer_sp);
 using LayerPropSetCollectFn  = void(__fastcall*)(const void* self, LayerSharedPtrByVal* layer_sp, void* out_vec);
 static InlineHookX64         g_input_stab_push_hook;
@@ -1486,6 +1494,7 @@ static PWGuideDrawFn         g_orig_guide_frame_line_draw = nullptr;
 static PWGuideDrawFn         g_orig_guide_2d_cam_draw     = nullptr;
 static PWGuideDrawFn         g_orig_guide_anim_frame_draw = nullptr;
 static PWGuideDrawFn         g_orig_guide_anim_locus_draw = nullptr;
+static PWGuideViewDrawFn     g_orig_guide_view_draw       = nullptr;
 static PWInputStabilizerPushFn g_orig_input_stab_push     = nullptr;
 static LayerPropSetContainsFn  g_orig_layer_propset_contains = nullptr;
 static LayerPropSetCollectFn   g_orig_layer_propset_collect  = nullptr;
@@ -1514,6 +1523,9 @@ static std::atomic<bool>        g_gpu_canvas_write_dirty{false};
 static std::atomic<int32_t>     g_in_gpu_vp_cpu_paint_depth{0};
 static std::atomic<bool>        g_gpu_vp_cpu_paint_composited{false};
 static std::atomic<void*>       g_last_window_backing_off{nullptr};
+static std::atomic<void*>       g_main_pw_window{nullptr};
+static std::atomic<void*>       g_main_pw_os_window{nullptr};
+static std::atomic<HWND>        g_main_pw_hwnd{nullptr};
 static std::atomic<uint64_t>    g_gpu_vp_last_bypass_ms{0};
 static std::atomic<bool>        g_gpu_vp_need_cpu_settle{false};
 static std::atomic<bool>        g_gpu_vp_prev_unsupported{false};
@@ -1536,6 +1548,9 @@ static std::atomic<uint64_t>    g_gpu_vp_ruler_skips{0};
 static constexpr uint32_t       kGpuVpDirtyOvCap = 16u;
 static void*                    g_gpu_vp_dirty_ov_offs[kGpuVpDirtyOvCap]{};
 static uint32_t                 g_gpu_vp_dirty_ov_cnt = 0u;
+// Bug H: only skip ClearRect on offscreens proven to be RGBA viewport overlays composited onto window_off!
+static void*                    g_gpu_vp_known_ov_offs[kGpuVpDirtyOvCap]{};
+static uint32_t                 g_gpu_vp_known_ov_cnt = 0u;
 struct GpuVpRulerSlot { void* self = nullptr; uint64_t last_rebuild_ms = 0ULL; bool deferred = false; };
 static GpuVpRulerSlot           g_gpu_vp_ruler_slots[4]{};
 static thread_local bool        tl_gpu_vp_ruler_rebuilt = false;
@@ -2337,6 +2352,7 @@ static thread_local bool        tl_gp_expect_settle_blit = false;
 static std::atomic<bool>        g_cold_bench_reset_gp_vram{false};
 static E82ScrubBurstDetector    g_gpu_scrub_burst{};
 static std::atomic<uint64_t>    g_gpu_last_wheel_zoom_ms{0ULL};
+static std::atomic<uint64_t>    g_gpu_last_pan_zoom_ms{0ULL};
 static std::atomic<uint64_t>    g_gpu_last_brush_write_ms{0ULL};
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
@@ -3186,6 +3202,52 @@ static void e82_sandbox_log(const char* msg) noexcept {
         std::fprintf(df, "%s\n", msg);
         std::fclose(df);
     }
+}
+
+// Bug I (Issue #113): CSP's PWWindow::OnPaint drains its internal std::list<SRect> at [pw_window + 0x238].
+// Raw Win32 InvalidateRect/RedrawWindow leaves that list empty, so PWWindow::OnPaint skips
+// CanvasViewRenderer::Paint and blits stale pre-pan window_off straight to screen!
+// Calling PWWindow::InvalidateRect (0x1A32D70) inserts `rc` into [pw_window + 0x238] AND calls
+// PWOSWindow::InvalidateRect so CSP performs a genuine full-scope settle paint before DComp detaches.
+static bool e82_invalidate_pw_window_seh(HWND h, const RECT* rc) noexcept {
+    using PWWinInvFn = void(__fastcall*)(void* pw_win, const int32_t* rect4);
+    auto fn_inv = g_sym_table.helper_fn<PWWinInvFn>("PWWindow::InvalidateRect");
+    if (!fn_inv || !h) return false;
+    void* const pw_win    = g_main_pw_window.load(std::memory_order_acquire);
+    void* const os_win    = g_main_pw_os_window.load(std::memory_order_acquire);
+    HWND  const cached_hw = g_main_pw_hwnd.load(std::memory_order_acquire);
+    if (!pw_win || !os_win || cached_hw != h) return false;
+    int32_t rect4[4]{};
+    if (rc && rc->right > rc->left && rc->bottom > rc->top) {
+        rect4[0] = rc->left; rect4[1] = rc->top; rect4[2] = rc->right; rect4[3] = rc->bottom;
+    } else {
+        RECT cr{};
+        if (!GetClientRect(h, &cr) || cr.right <= cr.left || cr.bottom <= cr.top) return false;
+        rect4[0] = cr.left; rect4[1] = cr.top; rect4[2] = cr.right; rect4[3] = cr.bottom;
+    }
+    bool ok = false;
+    __try {
+        const auto* pw_b = reinterpret_cast<const uint8_t*>(pw_win);
+        const auto* os_b = reinterpret_cast<const uint8_t*>(os_win);
+        if (*reinterpret_cast<void* const*>(pw_b + 0x20) == os_win &&
+            *reinterpret_cast<HWND const*>(os_b + 0xD0) == h) {
+            fn_inv(pw_win, rect4);
+            ok = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    return ok;
+}
+
+static void e82_invalidate_main_window(HWND h, const RECT* rc) noexcept {
+    if (!h || !IsWindow(h)) return;
+    if (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        if (e82_invalidate_pw_window_seh(h, rc)) {
+            return;
+        }
+    }
+    ::InvalidateRect(h, rc, FALSE);
 }
 
 static void playback_register_timer(void* timer_ptr) {
@@ -5917,8 +5979,19 @@ static void __fastcall detour_screen_blit(
         is_primary_frame_hwnd &&
         (blit_hwnd != nullptr &&
          blit_hwnd == reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)));
-    // Always track the primary canvas window's backing offscreen regardless of exp_viewport_d3d11_flip
+    // Always track the primary canvas window's backing offscreen and PWWindow* regardless of exp_viewport_d3d11_flip
     // (even on small first blits after hot-reload) so Engine 82 & Smart Fill recognize the main view when E72 is OFF.
+    if (is_primary_frame_hwnd && dc_wrapper && blit_hwnd) {
+        const auto* os_win = *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(dc_wrapper) + 0x50);
+        if (os_win) {
+            void* const pw_win = *reinterpret_cast<void* const*>(os_win + 0xC8);
+            if (pw_win) {
+                g_main_pw_window.store(pw_win, std::memory_order_release);
+                g_main_pw_os_window.store(const_cast<uint8_t*>(os_win), std::memory_order_release);
+                g_main_pw_hwnd.store(blit_hwnd, std::memory_order_release);
+            }
+        }
+    }
     if (offscreen && is_primary_frame_hwnd &&
         (is_large_canvas_blit || is_tracked_canvas_hwnd ||
          g_last_window_backing_off.load(std::memory_order_relaxed) == nullptr)) {
@@ -6319,7 +6392,28 @@ static void __fastcall detour_screen_blit(
                         paint_notify.skip_gdi_overlays = true;
                         return;
                     }
-                    // If this invalidation also includes rulers/timeline outside scope_rc, let GDI update them cleanly behind the visual!
+                    // Bug G: If blit_rc surrounds scope_rc (rulers/timeline outside the DComp canvas visual),
+                    // blit ONLY the <=4 perimeter strips via GDI instead of copying 2.5 MPix behind DComp!
+                    if (has_blit_rc && src_pt && dc_wrapper && offscreen && std::fabs(scale - 1.0) < 1e-6) {
+                        const D3D11FlipRect up_rc{ blit_rc.left, blit_rc.top, blit_rc.right, blit_rc.bottom };
+                        D3D11FlipRect strips[4]{};
+                        D3D11FlipRect inner{};
+                        const int n_strips = compute_d3d11_perimeter_strips(up_rc, scope_rc, strips, inner);
+                        if (!inner.empty()) {
+                            ScopedDockedPanelClip panel_clip(dc_wrapper, dst_pt, size_wh, g_stats, g_cfg.enable_stats);
+                            for (int si = 0; si < n_strips; ++si) {
+                                const auto& st_r = strips[si];
+                                if (st_r.empty()) continue;
+                                int32_t s_dst[2] = { st_r.x0, st_r.y0 };
+                                int32_t s_src[2] = { src_pt[0] + (st_r.x0 - dst_pt[0]), src_pt[1] + (st_r.y0 - dst_pt[1]) };
+                                int32_t s_wh[2]  = { st_r.width(), st_r.height() };
+                                g_orig_screen_blit(dc_wrapper, s_dst, offscreen, s_src, s_wh, scale);
+                            }
+                            paint_notify.skip_canvas_overlays = true;
+                            return;
+                        }
+                    }
+                    // Fallback (e.g. non-1.0 scale): let GDI update rulers/timeline cleanly behind the visual.
                 }
             } else if (is_primary_frame_hwnd && offscreen && offscreen == tl_gpu_vp.window_off) {
                 // Issue #111 P1-2: clear unconsumed PlaybackLease flag on matching primary blit even if gate refused.
@@ -10130,11 +10224,20 @@ static int32_t __fastcall detour_pwoff_clear_rect(void* offscreen, const int32_t
     if (tl_gpu_vp.active && is_ui_tid && offscreen && rect && offscreen != tl_gpu_vp.window_off) {
         const int32_t vp_w = tl_gpu_vp.clip_x1 - tl_gpu_vp.clip_x0;
         const int32_t vp_h = tl_gpu_vp.clip_y1 - tl_gpu_vp.clip_y0;
+        // Bug H: only skip ClearRect on offscreens confirmed as viewport overlays (composited onto window_off)!
+        bool known_ov = false;
+        for (uint32_t i = 0; i < g_gpu_vp_known_ov_cnt; ++i) {
+            if (g_gpu_vp_known_ov_offs[i] == offscreen) { known_ov = true; break; }
+        }
         // Check the OFFSCREEN's own dimensions (not dirty rect, which shrinks below vp/2 when zoomed out!)
         const int32_t ow = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(offscreen) + 0x60);
         const int32_t oh = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(offscreen) + 0x64);
-        if (ow >= (vp_w - 64) && oh >= (vp_h - 64) && ow <= 8192 && oh <= 8192) {
+        if (known_ov && ow >= (vp_w - 64) && oh >= (vp_h - 64) && ow <= 8192 && oh <= 8192) {
+            const bool already_registered = (tl_gpu_vp.find_overlay_slot(offscreen) >= 0);
             if (tl_gpu_vp.add_overlay_slot(offscreen) >= 0) {
+                if (already_registered) {
+                    g_d3d11_presenter.purge_gpu_overlay_slot(offscreen);
+                }
                 // Record for full-bounds clear on settle so m_prev_drawn_bbox never leaves stale Frame-0 pixels!
                 bool seen = false;
                 for (uint32_t i = 0; i < g_gpu_vp_dirty_ov_cnt; ++i) {
@@ -10247,16 +10350,42 @@ static int32_t __fastcall detour_pwoff_composite_rect(
     if (blend_mode == 0 && flags == 0 && use_color != 0 && g_smart_fill.should_use_behind_blend()) {
         blend_mode = 29;
     }
+    const bool is_ui_tid_cmp = (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed));
+    if (is_ui_tid_cmp && dst_off && src_off && src_off != dst_off &&
+        blend_mode == 0 && use_color == 0 && use_mask == 0) {
+        void* const win_off_ref = tl_gpu_vp.active
+            ? tl_gpu_vp.window_off
+            : g_last_window_backing_off.load(std::memory_order_relaxed);
+        if (win_off_ref && dst_off == win_off_ref && src_off != tl_gpu_vp.src_lvl0_off) {
+            const auto* sb = reinterpret_cast<const uint8_t*>(src_off);
+            const int32_t s_abpp = *reinterpret_cast<const int32_t*>(sb + 0x9C);
+            const int32_t s_rbpp = *reinterpret_cast<const int32_t*>(sb + 0xA0);
+            if (s_abpp == 1 && s_rbpp == 4) {
+                bool known = false;
+                for (uint32_t i = 0; i < g_gpu_vp_known_ov_cnt; ++i) {
+                    if (g_gpu_vp_known_ov_offs[i] == src_off) { known = true; break; }
+                }
+                if (!known && g_gpu_vp_known_ov_cnt < kGpuVpDirtyOvCap) {
+                    g_gpu_vp_known_ov_offs[g_gpu_vp_known_ov_cnt++] = src_off;
+                }
+            }
+        }
+    }
     if (tl_gpu_vp.active && dst_off == tl_gpu_vp.window_off &&
-        blend_mode == 0 && use_color == 0 && use_mask == 0 &&
-        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        blend_mode == 0 && use_color == 0 && use_mask == 0 && is_ui_tid_cmp) {
         const int32_t sidx = tl_gpu_vp.find_overlay_slot(src_off);
         if (sidx >= 0) {
             auto& slot = tl_gpu_vp.overlay_slots[sidx];
             slot.dx = dst_x - src_x;
             slot.dy = dst_y - src_y;
-            slot.opacity = static_cast<uint8_t>((opacity <= 0) ? 0 : ((opacity >= 255) ? 255 : opacity));
-            slot.composited = true;
+            slot.opacity = static_cast<uint8_t>((opacity <= 0) ? 0 : ((opacity >= 256) ? 255 : ((opacity * 255 + 128) >> 8)));
+            // Bug J (Issue #113): Bake & commit this pass onto window_off immediately so reusing src_off
+            // in a second ClearRect -> Draw -> CompositeRect pass in the same frame preserves Pass 1's lines & opacity!
+            g_d3d11_presenter.commit_gpu_overlay_slot(
+                src_off, dst_x - src_x, dst_y - src_y,
+                dst_x, dst_y, dst_x + w, dst_y + h,
+                opacity, tl_gpu_vp.window_off);
+            slot.composited = false;
             g_gpu_vp_ov_cmps.fetch_add(1, std::memory_order_relaxed);
             return 1; // Engine 72v2: Skip CPU overlay composite — GPU renders captured guide lines directly!
         }
@@ -10376,6 +10505,68 @@ static void* __fastcall detour_guide_ruler_draw(void* self, void* out_rect, void
 }
 static void* __fastcall detour_guide_anim_locus_draw(void* self, void* out_rect, void* canvas_sp, void* off_ctx) {
     return run_guide_draw_scoped(GuideKind::AnimLocus, g_orig_guide_anim_locus_draw, self, out_rect, canvas_sp, off_ctx);
+}
+
+// Bug K (Issue #113): During GPU pan/zoom, we skip ClearRect/DrawLine onto PWCanvasGuideObjectView's
+// cached overlay offscreen(s) ([self+0x240] and per-slot [slot+0x30] in [self+0x278]), while CSP
+// still zeros m_dirty_rect ([self+0x264..+0x270]). On settle, PWCanvasGuideObjectView::Draw sees an
+// empty m_dirty_rect and composites the stale pre-pan overlay offscreen! Force full m_prev_drawn_bbox
+// and m_dirty_rect on settle so CSP clears & redraws all guides at the settled camera transform.
+static void e82_sync_guide_view_dirty_seh(void* self, bool gpu_vp_active) noexcept {
+    if (!self) return;
+    if (!gpu_vp_active && g_gpu_vp_dirty_ov_cnt == 0u) return;
+    if (gpu_vp_active  && g_gpu_vp_known_ov_cnt == 0u) return;
+    __try {
+        auto* const b = reinterpret_cast<uint8_t*>(self);
+        void* const base_off = *reinterpret_cast<void* const*>(b + 0x240);
+        if (!base_off) return;
+        const int32_t ow = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(base_off) + 0x60);
+        const int32_t oh = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(base_off) + 0x64);
+        if (ow <= 0 || oh <= 0 || ow > 8192 || oh > 8192) return;
+
+        auto in_list = [](void* p, void* const* arr, uint32_t cnt) noexcept -> bool {
+            if (!p) return false;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (arr[i] == p) return true;
+            }
+            return false;
+        };
+
+        bool match_dirty = in_list(base_off, g_gpu_vp_dirty_ov_offs, g_gpu_vp_dirty_ov_cnt);
+        bool match_known = in_list(base_off, g_gpu_vp_known_ov_offs, g_gpu_vp_known_ov_cnt);
+        const uint8_t* const vec_beg = *reinterpret_cast<const uint8_t* const*>(b + 0x278);
+        const uint8_t* const vec_end = *reinterpret_cast<const uint8_t* const*>(b + 0x280);
+        if (vec_beg && vec_end > vec_beg) {
+            const uintptr_t bytes = static_cast<uintptr_t>(vec_end - vec_beg);
+            if ((bytes & 0x3Fu) == 0u && bytes <= 64u * 0x40u) {
+                const size_t n_slots = static_cast<size_t>(bytes >> 6);
+                for (size_t i = 0u; i < n_slots && (!match_dirty || !match_known); ++i) {
+                    void* const slot_off = *reinterpret_cast<void* const*>(vec_beg + i * 0x40u + 0x30u);
+                    if (!slot_off) continue;
+                    if (!match_dirty && in_list(slot_off, g_gpu_vp_dirty_ov_offs, g_gpu_vp_dirty_ov_cnt)) match_dirty = true;
+                    if (!match_known && in_list(slot_off, g_gpu_vp_known_ov_offs, g_gpu_vp_known_ov_cnt)) match_known = true;
+                }
+            }
+        }
+
+        auto* const prev_rc  = reinterpret_cast<int32_t*>(b + 0x254);
+        auto* const dirty_rc = reinterpret_cast<int32_t*>(b + 0x264);
+        const auto fix = compute_guide_view_dirty_fixup(gpu_vp_active, dirty_rc, match_dirty, match_known);
+        if (fix.set_prev_full) {
+            prev_rc[0] = 0; prev_rc[1] = 0; prev_rc[2] = ow; prev_rc[3] = oh;
+        }
+        if (fix.set_dirty_full) {
+            dirty_rc[0] = 0; dirty_rc[1] = 0; dirty_rc[2] = ow; dirty_rc[3] = oh;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void __fastcall detour_guide_view_draw(void* self, void* paint_dc) {
+    if (self && GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        e82_sync_guide_view_dirty_seh(self, tl_gpu_vp.active);
+    }
+    g_orig_guide_view_draw(self, paint_dc);
 }
 
 // Engine 74 (v3.7.45, Experimental): High-Frequency Stylus Input Uncapper (0x141B7EB20)
@@ -10898,16 +11089,23 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) ||
             g_gpu_scrub_burst.is_burst_active(now_gp_ms)
         );
+        if (active_pan_zoom_rot) {
+            g_gpu_last_pan_zoom_ms.store(now_gp_ms, std::memory_order_relaxed);
+        }
         const uint64_t last_wheel_ms = g_gpu_last_wheel_zoom_ms.load(std::memory_order_relaxed);
-        const bool pan_zoom_active = !sf_active && (
-            active_pan_zoom_rot ||
-            g_smooth_viewport.is_animating() ||
-            (last_wheel_ms != 0ULL && now_gp_ms >= last_wheel_ms && (now_gp_ms - last_wheel_ms) <= 350ULL)
-        );
+        const uint64_t last_pz_ms    = g_gpu_last_pan_zoom_ms.load(std::memory_order_relaxed);
         const uint64_t last_brush_w_ms = g_gpu_last_brush_write_ms.load(std::memory_order_relaxed);
         const bool brush_active = !sf_active && !active_pan_zoom_rot && (
             timeline_3d_state().is_brush_down_active() ||
             (last_brush_w_ms != 0ULL && now_gp_ms >= last_brush_w_ms && (now_gp_ms - last_brush_w_ms) <= 250ULL)
+        );
+        // Keep PanZoom active across brief (<=350ms) LMB/Space releases between chained pan/zoom/rotate
+        // strokes (matching wheel zoom grace), yielding immediately if a brush stroke starts.
+        const bool pan_zoom_active = !sf_active && !brush_active && (
+            active_pan_zoom_rot ||
+            g_smooth_viewport.is_animating() ||
+            (last_wheel_ms != 0ULL && now_gp_ms >= last_wheel_ms && (now_gp_ms - last_wheel_ms) <= 350ULL) ||
+            (last_pz_ms    != 0ULL && now_gp_ms >= last_pz_ms    && (now_gp_ms - last_pz_ms)    <= 350ULL)
         );
         const bool full_flip = live_on && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt;
         const bool e72_handles_pan = full_flip && g_cfg_ext.exp_viewport_120fps_pacer &&
@@ -14705,6 +14903,7 @@ static void initialize_once() {
     g_resample_rect.init(base);
     g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
     g_gpu_playback.set_materialize_ctx_hooks(gp::MatCtxHooks{ &e82_mat_ctx_enter, &e82_mat_ctx_leave }, &e82_sandbox_log);
+    g_gpu_playback.set_window_invalidate_fn(&e82_invalidate_main_window);
     g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
     g_gpu_playback.configure(
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
@@ -16600,14 +16799,18 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
             const bool ok_al = install_sym_hook(g_guide_anim_locus_draw_hook, base, "PWAnimationLocusGuideObject::Draw",
                 reinterpret_cast<void*>(&detour_guide_anim_locus_draw),
                 kRvaGuideAnimLocusDraw, kPrologueGuideAnimLocusDraw, sizeof(kPrologueGuideAnimLocusDraw));
+            const bool ok_gv = install_sym_hook(g_guide_view_draw_hook, base, "PWCanvasGuideObjectView::Draw",
+                reinterpret_cast<void*>(&detour_guide_view_draw),
+                kRvaGuideViewDraw, kPrologueGuideViewDraw, sizeof(kPrologueGuideViewDraw));
             if (ok_li) g_orig_layer_iter_next       = reinterpret_cast<PWLayerIterNextFn>(g_layer_iter_next_hook.trampoline());
             if (ok_ru) g_orig_guide_ruler_draw      = reinterpret_cast<PWGuideDrawFn>(g_guide_ruler_draw_hook.trampoline());
             if (ok_fl) g_orig_guide_frame_line_draw = reinterpret_cast<PWGuideDrawFn>(g_guide_frame_line_draw_hook.trampoline());
             if (ok_2d) g_orig_guide_2d_cam_draw     = reinterpret_cast<PWGuideDrawFn>(g_guide_2d_cam_draw_hook.trampoline());
             if (ok_af) g_orig_guide_anim_frame_draw = reinterpret_cast<PWGuideDrawFn>(g_guide_anim_frame_draw_hook.trampoline());
             if (ok_al) g_orig_guide_anim_locus_draw = reinterpret_cast<PWGuideDrawFn>(g_guide_anim_locus_draw_hook.trampoline());
+            if (ok_gv) g_orig_guide_view_draw       = reinterpret_cast<PWGuideViewDrawFn>(g_guide_view_draw_hook.trampoline());
             if (ok_li && ok_ru && ok_fl && ok_2d && ok_af && ok_al) {
-                active += 6;
+                active += ok_gv ? 7 : 6;
                 log_init("[CSP-Turbo v3.7.44] Engine 73 ACTIVE (Experimental): PWCanvasGuideObjectView Structural Guide-Layer Filter Cache (5 guides).");
             } else {
                 log_init("[CSP-Turbo v3.7.44] Engine 73 PARTIAL/SKIPPED: prologue mismatch.");
@@ -16824,6 +17027,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_resample_rect.init(base);
     g_gpu_bicubic.configure(g_cfg_ext.gpu_resample_adapter_idx, g_cfg_ext.gpu_resample_vram_mb);
     g_gpu_playback.set_materialize_ctx_hooks(gp::MatCtxHooks{ &e82_mat_ctx_enter, &e82_mat_ctx_leave }, &e82_sandbox_log);
+    g_gpu_playback.set_window_invalidate_fn(&e82_invalidate_main_window);
     g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
     g_gpu_playback.configure(
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,

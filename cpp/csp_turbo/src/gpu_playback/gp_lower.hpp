@@ -388,6 +388,9 @@ struct LayerFacts {
     // --- PR 1D (Header stage) --- Layer Color (PropID 0x0C) on a folder / passthrough folder: CSP's folder
     // layer-color path is not verified (Gate G3) -> Stock via LayerColorTint.
     bool     folder_layer_color = false;
+    // --- Issue #113 (Header stage) --- keyframed folder (PropID 0x083F != 0) with an enabled mask:
+    // CSP transforms [folder+0xC8] via KF_RenderMask, which Engine 82 does not yet materialize lazily -> Stock.
+    bool     folder_kf_mask     = false;
     // --- PR 2A (Header stage) --- tonal correction layer: PropID 0x21 kind 0x0D with cb20 == Correction::Cb20
     // (0x1424B6580, Gate G4). Other cb20 kinds (0x0A/0x0B/0x0C/0x0E gradient / fill / tone / pattern) are
     // spatial fills (SpatialCb20Fill, PR 3A).
@@ -571,6 +574,7 @@ constexpr LayerPlan plan_layer(const LayerFacts& f, const FeaturePolicy& pol) no
                 if (!defer && pol.effective(fx) == Rung::Stock) return plan_reject(fx, kIneligLayerFx5DE, pol);
             }
             if (f.folder_layer_color) return plan_reject(FeatureId::LayerColorTint, kIneligLayerFx5DE, pol);
+            if (f.folder_kf_mask)     return plan_reject(FeatureId::KeyframedMask, kIneligUnmatSpecial, pol);
             if (f.has_prop_640) return plan_reject(FeatureId::None, kIneligCustomProp640, pol);
             FeatureId lazy_feat = FeatureId::None;
             if (f.is_3d || f.is_vector || f.is_text) {
