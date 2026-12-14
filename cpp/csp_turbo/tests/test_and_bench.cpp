@@ -31652,6 +31652,186 @@ static int run_pan_zoom_rotate_artifacts_r3_tests() {
     return fails;
 }
 
+static int run_slow_gpu_render_fix_tests() {
+    std::printf("\n=== Running Slow GPU Render Optimization Tests ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] SlowGpuRender: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // S1: Canvas-capped FrameWindow reservation unlocks +234 MB of PagePool headroom inside 512 MB budget
+    {
+        const gp::FrameWindowCaps mon_4k   = gp::frame_window_caps_for_view(3840, 2160);
+        const gp::FrameWindowCaps doc_2k   = gp::frame_window_caps_for_doc(3840, 2160, 2048, 1536);
+        const gp::FrameWindowCaps doc_8k   = gp::frame_window_caps_for_doc(3840, 2160, 12000, 9000);
+        const gp::FrameWindowCaps doc_zero = gp::frame_window_caps_for_doc(3840, 2160, 0, 0);
+
+        chk(mon_4k.cap_w == 8192 && mon_4k.cap_h == 6144, "4K monitor uncapped reservation is 8192x6144");
+        chk(doc_2k.cap_w == 2048 && doc_2k.cap_h == 2048, "2048x1536 canvas caps FrameWindow to 2048x2048");
+        chk(doc_8k.cap_w == mon_4k.cap_w && doc_8k.cap_h == mon_4k.cap_h, "huge canvas stays bounded by monitor cap");
+        chk(doc_zero.cap_w == mon_4k.cap_w && doc_zero.cap_h == mon_4k.cap_h, "0x0 falls back to monitor cap");
+
+        const uint64_t fbytes_4k = gp::frame_window_bytes(mon_4k);
+        const uint64_t fbytes_2k = gp::frame_window_bytes(doc_2k);
+        chk(fbytes_4k > (250ULL << 20) && fbytes_2k < (24ULL << 20),
+            "2048x1536 canvas reservation drops from 256 MB to ~21.3 MB");
+
+        const gp::VramPlan pl = gp::plan_vram_reservations(512ULL << 20, 38ULL << 20, fbytes_2k, 32ULL << 20);
+        chk(pl.ok() && pl.arena_headroom > (410ULL << 20),
+            "512 MB pressure budget unlocks >410 MB real arena_headroom (up from 187 MB)");
+        std::printf("  [PASS] S1: Canvas-capped FrameWindow reservation (%.1f MB -> %.1f MB, headroom %.1f MB in 512 MB)\n",
+            static_cast<double>(fbytes_4k) / (1024.0 * 1024.0),
+            static_cast<double>(fbytes_2k) / (1024.0 * 1024.0),
+            static_cast<double>(pl.arena_headroom) / (1024.0 * 1024.0));
+    }
+
+    // S2: Pure integer affine translation bypasses ResampleCS via Path B bit-exact (while fractional stays Path A)
+    {
+        int32_t ox = 0, oy = 0;
+        chk(gp::detail::try_affine_exact_int_translate(LayerAffine2x3{ 1.0, 0.0, 37.0, 0.0, 1.0, -19.0 }, 10, 5, 0u, ox, oy) &&
+            ox == 47 && oy == -14, "S2a: LOD 0 exact integer translation resolves to Path B origin");
+        chk(gp::detail::try_affine_exact_int_translate(LayerAffine2x3{ 1.0, 0.0, 22.0, 0.0, 1.0, -10.0 }, 10, 2, 1u, ox, oy) &&
+            ox == 16 && oy == -4, "S2b: LOD 1 exact even (ls.ox + tx) resolves to Path B origin");
+        chk(!gp::detail::try_affine_exact_int_translate(LayerAffine2x3{ 1.0, 0.0, 12.5, 0.0, 1.0, 0.0 }, 0, 0, 0u, ox, oy),
+            "S2c: fractional translation stays on Path A (ResampleCS)");
+        chk(!gp::detail::try_affine_exact_int_translate(LayerAffine2x3{ 1.0, 0.0, 3.0, 0.0, 1.0, 0.0 }, 0, 0, 1u, ox, oy),
+            "S2d: odd Level-0 translation at LOD 1 (1.5 px) stays on Path A (ResampleCS)");
+        chk(!gp::detail::try_affine_exact_int_translate(LayerAffine2x3{ 1.25, 0.0, 0.0, 0.0, 1.25, 0.0 }, 0, 0, 0u, ox, oy),
+            "S2e: scale transform stays on Path A");
+
+        // Headless WARP bit-exact parity: integer-translated affine (Path B, 0 resamples) == non-affine direct ox/oy!
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct PatternSrc final : gp::TileDataSource {
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x < 0 || tile.y < 0 || tile.x >= 2 || tile.y >= 1) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = 100ULL + static_cast<uint64_t>(lod.k) * 16ULL + static_cast<uint64_t>(tile.x);
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    const uint32_t base_r = static_cast<uint32_t>((sd.stable_key * 37ULL) & 0xFFu);
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) {
+                            const uint32_t gx = static_cast<uint32_t>(tile.x * 256 + x);
+                            const uint32_t a  = ((gx + y) & 3u) == 0u ? 180u : 255u;
+                            row[x] = (a << 24) | (((base_r + gx) & 0xFFu) << 16) | (((y * 3u) & 0xFFu) << 8) | ((gx ^ y) & 0xFFu);
+                        }
+                    }
+                    meta.uniform = false; meta.all_opaque = false; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } psrc;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xEE01ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 512; sd.levels[0].h = 256;
+            sd.levels[0].tiles_x = 2; sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 512; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(2, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::LayerState paper{};
+            paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+
+            gp::FrameScene sc_aff{};
+            sc_aff.canvas_w = 512; sc_aff.canvas_h = 256; sc_aff.doc_id = 0x8801ULL;
+            gp::LayerState l_aff{};
+            l_aff.kind = gp::NodeKind::Raster; l_aff.color = sid; l_aff.opacity = 256u; l_aff.layer_id = 2ULL;
+            l_aff.ox = 10; l_aff.oy = -5;
+            l_aff.flags = gp::kNodeHasAffine; l_aff.affine_idx = 0u;
+            sc_aff.affines.push_back(LayerAffine2x3{ 1.0, 0.0, 27.0, 0.0, 1.0, 19.0 });
+            sc_aff.layers = { paper, l_aff };
+
+            gp::FrameScene sc_dir{};
+            sc_dir.canvas_w = 512; sc_dir.canvas_h = 256; sc_dir.doc_id = 0x8802ULL;
+            gp::LayerState l_dir = l_aff;
+            l_dir.flags = 0u; l_dir.ox = 37; l_dir.oy = 14;
+            sc_dir.layers = { paper, l_dir };
+
+            gp::EngineVramConfig vcfg{};
+            vcfg.caps = gp::frame_window_caps_for_doc(3840, 2160, 2048, 1536);
+            gp::GpuPlaybackEngine eng1, eng2;
+            chk(eng1.init(dev, dctx, 201ULL, 512ULL << 20, vcfg) && eng2.init(dev, dctx, 202ULL, 512ULL << 20, vcfg),
+                "S2: WARP engines init with 512 MB doc-capped VRAM");
+            chk(eng1.debug_pool().src_slice_cap() >= 14u && eng1.debug_pool().memo_slice_cap() >= 8u,
+                "S1/S2: 512 MB doc-capped pool grants >=14 color slices (896+ slots) & >=8 memo slices (512+ slots)");
+
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 512, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 2, 1 } };
+            const gp::CompileOptions opt{ true, true, true, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            const auto r_aff = eng1.render(sc_aff, tbl, win, psrc, 500u, opt, false, seq);
+            const auto r_dir = eng2.render(sc_dir, tbl, win, psrc, 500u, opt, false, seq);
+            std::vector<uint32_t> px_aff, px_dir;
+            int32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+            chk(r_aff.ok && r_aff.stats.resample_jobs == 0u,
+                "S2: exact integer affine translation emits 0 ResampleCS jobs (Path B bypass)");
+            chk(eng1.readback_frame_bgra(px_aff, w1, h1) && eng2.readback_frame_bgra(px_dir, w2, h2) &&
+                w1 == w2 && h1 == h2 && px_aff == px_dir,
+                "S2: Path B integer-translation affine matches direct translation 0 pixel diff on WARP");
+
+            // S4: Repeat render on eng1 -> 0 uploads, 0 pool/memo exhaustion, strips==1, root-skip hits!
+            const auto r_rep = eng1.render(sc_aff, tbl, win, psrc, 500u, opt, false, seq);
+            chk(r_rep.ok && r_rep.stats.tiles_uploaded == 0u && r_rep.stats.tiles_skipped == 2u &&
+                eng1.pool_exhausted_frames() == 0u && eng1.memo_exhausted_frames() == 0u && eng1.hint_y_strips() == 1u,
+                "S4: steady-state doc-capped pool achieves 0 uploads, root-skip=2, 0 pool/memo exhaustion, strips=1");
+
+            eng1.release_all();
+            eng2.release_all();
+            dctx->Release();
+            dev->Release();
+            std::printf("  [PASS] S2/S4: Integer-translation Path B bit-exact parity (0 resamples) & 512 MB pool non-thrash\n");
+        }
+    }
+
+    // S3: Static 3D layer under non-identity static folder must NOT set lazy_always_ensure
+    {
+        E82AncKfContext static_anc{};
+        static_anc.anc_kf_active = false;
+        static_anc.parent_xf     = LayerAffine2x3{ 1.0, 0.0, 50.0, 0.0, 1.0, 20.0 };
+        E82NodeKfInputs d3_static{};
+        d3_static.is_special_lazy = true;
+        d3_static.prop_840        = false;
+        d3_static.prop_83f        = false;
+        const E82NodeKfResult res_static = resolve_e82_node_kf_state(d3_static, static_anc);
+        chk(!res_static.lazy_always_ensure && res_static.facts_has_keyframes,
+            "S3a: static 3D under non-identity static parent keeps facts_has_keyframes routing but lazy_always_ensure=false");
+
+        E82AncKfContext anim_anc = static_anc;
+        anim_anc.anc_kf_active = true;
+        E82NodeKfInputs d3_anim = d3_static;
+        d3_anim.prop_83f = true;
+        const E82NodeKfResult res_anim = resolve_e82_node_kf_state(d3_anim, anim_anc);
+        chk(res_anim.lazy_always_ensure,
+            "S3b: 3D under keyframed ancestor keeps lazy_always_ensure=true");
+        std::printf("  [PASS] S3: Static 3D layer under non-keyframed folder avoids per-frame EnsureRendered\n");
+    }
+
+    std::printf(fails == 0 ? "  [PASS] Slow GPU Render Optimizations: all checks passed\n"
+                           : "  [FAIL] Slow GPU Render Optimizations: %d failures\n", fails);
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -31762,6 +31942,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_ui_freeze_prevention_tests", run_ui_freeze_prevention_tests());
     fails += report_suite_fails("run_pan_during_gpu_render_tests", run_pan_during_gpu_render_tests());
     fails += report_suite_fails("run_pan_zoom_rotate_artifacts_r3_tests", run_pan_zoom_rotate_artifacts_r3_tests());
+    fails += report_suite_fails("run_slow_gpu_render_fix_tests", run_slow_gpu_render_fix_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

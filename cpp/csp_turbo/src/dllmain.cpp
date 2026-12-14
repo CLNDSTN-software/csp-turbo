@@ -3953,6 +3953,8 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     }
     if (prev_r3d_cache != g_cfg_ext.exp_render3d_tile_cache || !g_cfg_ext.exp_render3d_tile_cache) {
         g_render3d_cache.clear();
+        g_stats.render3d_cache_bytes.store(0, std::memory_order_relaxed);
+        g_stats.render3d_cache_entries.store(0, std::memory_order_relaxed);
     }
     GlStateShadowTurbo::update_config(
         fresh.accel_gl_state_shadow, fresh.accel_gl_readpixels_flush, fresh.enable_stats
@@ -8098,6 +8100,8 @@ static void commit_prefs_from_ui(
     );
     if (!g_cfg_ext.exp_render3d_tile_cache) {
         g_render3d_cache.clear();
+        g_stats.render3d_cache_bytes.store(0, std::memory_order_relaxed);
+        g_stats.render3d_cache_entries.store(0, std::memory_order_relaxed);
     }
     g_smart_fill.on_settings_changed(
         g_cfg.enabled && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
@@ -9409,6 +9413,8 @@ static void trigger_canvas_render_refresh() {
     // 1. Flush EVERY CSP-Turbo render cache instantaneously
     g_comp_cache.clear();
     g_render3d_cache.clear();
+    g_stats.render3d_cache_bytes.store(0, std::memory_order_relaxed);
+    g_stats.render3d_cache_entries.store(0, std::memory_order_relaxed);
     timeline_3d_state().bump_3d_edit_epoch();
     g_ui_cache.release_all();
     g_inv_coalescer.bump_paint_epoch();
@@ -13901,7 +13907,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
                 gs.gp_proof_max_err.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu)\n",
+            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu strips=%u\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
@@ -13913,7 +13919,10 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.settle_detaches_clean.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.settle_detaches_timeout.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.settle_detaches_fallback.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(gs.settle_partial_skips.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(gs.settle_partial_skips.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pool_exhausted_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_memo_exhausted_frames.load(std::memory_order_relaxed)),
+                gs.gp_hint_y_strips.load(std::memory_order_relaxed));
         }
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
