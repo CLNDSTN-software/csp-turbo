@@ -2966,7 +2966,7 @@ public:
         cur_sizens_            = LoadCursorW(nullptr, MAKEINTRESOURCEW(32645) /* IDC_SIZENS */);
         last_geom_refresh_ms_  = 0;
         last_empty_probe_ms_   = 0;
-        enabled_latch_.store(true, std::memory_order_release);
+        enabled_latch_.store(false, std::memory_order_release);
         has_live_splits_.store(false, std::memory_order_release);
         geom_dirty_.store(csp_base != 0, std::memory_order_release);
         needs_startup_heal_.store(csp_base != 0, std::memory_order_release);
@@ -3955,6 +3955,17 @@ public:
                 embedded_ini = serialize_splits_ini(stable_entries);
             }
             persist_splits_locked_best_effort();
+        } else {
+            // Preserve the user's splits across Stock Mode / disabled saves and exits so toggling
+            // Side-by-Side Panel Docking back on after a restart restores their layout intact.
+            std::vector<PersistedSplitEntry> saved_copy;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                saved_copy = saved_splits_before_disable_;
+            }
+            if (!saved_copy.empty()) {
+                embedded_ini = serialize_splits_ini(saved_copy);
+            }
         }
 
         std::vector<uint8_t> raw;
@@ -3998,11 +4009,18 @@ public:
         geom_dirty_.store(true, std::memory_order_release);
         if (initialized_.load(std::memory_order_acquire) && base_) {
             needs_startup_heal_.store(false, std::memory_order_release);
-            if (enabled_latch_.load(std::memory_order_acquire) && !ws_splits.empty()) {
-                const uint32_t restored = reconstruct_persisted_splits_seh(ws_splits);
-                if (restored > 0u) {
-                    persist_splits_locked_best_effort();
+            if (enabled_latch_.load(std::memory_order_acquire)) {
+                if (!ws_splits.empty()) {
+                    const uint32_t restored = reconstruct_persisted_splits_seh(ws_splits);
+                    if (restored > 0u) {
+                        persist_splits_locked_best_effort();
+                    }
                 }
+            } else if (!ws_splits.empty()) {
+                // Loaded a workspace while Stock Mode / docking is off: stash its splits so
+                // re-enabling or saving while disabled does not discard them.
+                std::lock_guard<std::mutex> lk(mu_);
+                saved_splits_before_disable_ = std::move(ws_splits);
             }
             run_self_heal_pass(nullptr);
         }
@@ -8225,7 +8243,7 @@ private:
     }
 
     std::atomic<bool>     initialized_{false};
-    std::atomic<bool>     enabled_latch_{true};
+    std::atomic<bool>     enabled_latch_{false};
     std::atomic<bool>     needs_startup_heal_{false};
     std::atomic<uint32_t> min_pane_width_{kDefaultMinPaneWidthPx};
     std::atomic<uint32_t> min_pane_height_{kDefaultMinPaneHeightPx};

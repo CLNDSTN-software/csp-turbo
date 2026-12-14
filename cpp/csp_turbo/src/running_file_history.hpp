@@ -1683,12 +1683,14 @@ private:
         struct DeferredPreviewPending {
             bool                 active        = false;
             uint8_t              retries       = 0;
+            uint8_t              defer_waits   = 0;
             std::string          doc_id;
             int64_t              checkpoint_id = 0;
             const uint8_t*       root_layer    = nullptr;
             std::vector<int32_t> dirty_boxes_flat;
         };
         DeferredPreviewPending deferred_preview;
+        uint32_t               last_prev_defer_ms = 0u; // non-zero when Tier 2 was transiently deferred (cooldown / active stroke)
 
         // Live composited canvas preview tracking (100% out-of-line -> zero Gen-0 ABI change!)
         std::mutex                                         mip_mtx;
@@ -3369,6 +3371,7 @@ private:
             }
             dp.active        = true;
             dp.retries       = 0u;
+            dp.defer_waits   = 0u;
             dp.doc_id        = doc_id;
             dp.checkpoint_id = cp_id;
             dp.root_layer    = cur_root;
@@ -3411,12 +3414,18 @@ private:
             return;
         }
         PendingPreviewFrame pf{};
+        ax->last_prev_defer_ms = 0u;
         const bool ok = capture_live_preview_frame_on_ui_thread(
             ax.get(), dp.root_layer, dp.doc_id, dp.dirty_boxes_flat, pf, 1800u);
         if (!ok) {
-            if (++dp.retries <= 3u) {
+            const uint32_t defer_ms = ax->last_prev_defer_ms;
+            if (defer_ms > 0u && ++dp.defer_waits <= 6u) {
                 if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
-                    SetTimer(mh, kTimerDeferredPreview, 120u, nullptr);
+                    SetTimer(mh, kTimerDeferredPreview, std::clamp(defer_ms, 80u, 1600u), nullptr);
+                }
+            } else if (++dp.retries <= 3u) {
+                if (HWND mh = msg_hwnd_.load(std::memory_order_acquire); mh && IsWindow(mh)) {
+                    SetTimer(mh, kTimerDeferredPreview, 150u, nullptr);
                 }
             } else {
                 dp.active = false;
@@ -4937,18 +4946,36 @@ private:
         }
 
         const uint64_t now_ms = GetTickCount64();
-        const bool can_tier2 =
+        const bool tier2_ready_syms =
             ax->preview_host_cbs.orig_composite_stack &&
             ax->fn_off_create && ax->fn_off_init_rgba &&
             ax->fn_layer_ren_ctor && ax->fn_layer_ren_dtor &&
             ax->fn_blk_ren_ctor && ax->fn_blk_ren_dtor &&
             lm_px && lm_ctrl &&
-            canvas_w > 0 && canvas_h > 0 &&
-            now_ms >= ax->tier2_cooldown_until_ms &&
-            !is_input_button_down(ax, false) &&
-            !(ax->preview_host_cbs.is_composite_unsafe_now && ax->preview_host_cbs.is_composite_unsafe_now());
+            canvas_w > 0 && canvas_h > 0;
+        const bool tier2_cooldown = (now_ms < ax->tier2_cooldown_until_ms);
+        const bool tier2_input_busy = is_input_button_down(ax, false);
+        const bool tier2_unsafe = (ax->preview_host_cbs.is_composite_unsafe_now &&
+                                   ax->preview_host_cbs.is_composite_unsafe_now());
+        const bool can_tier2 = tier2_ready_syms && !tier2_cooldown && !tier2_input_busy && !tier2_unsafe;
 
-        if (can_tier2 && !has_unrendered_visible_3d_layer_seh(ax, root_layer)) {
+        bool tier2_deferred = false;
+        if (!can_tier2 && tier2_ready_syms) {
+            tier2_deferred = true;
+            uint32_t wait_ms = 160u;
+            if (tier2_unsafe) wait_ms = 420u;
+            if (tier2_cooldown) {
+                const uint64_t rem = (ax->tier2_cooldown_until_ms - now_ms) + 25ULL;
+                const uint32_t rem_u32 = static_cast<uint32_t>(std::min<uint64_t>(rem, 1600ULL));
+                if (rem_u32 > wait_ms) wait_ms = rem_u32;
+            }
+            ax->last_prev_defer_ms = wait_ms;
+        } else if (can_tier2 && has_unrendered_visible_3d_layer_seh(ax, root_layer)) {
+            tier2_deferred = true;
+            ax->last_prev_defer_ms = 200u;
+        }
+
+        if (can_tier2 && !tier2_deferred) {
             if (try_lock_weak_to_strong_seh(lm_ctrl)) {
                 StrongGuard lm_guard{ lm_ctrl };
                 BoostSharedPtr held_root_sp{ nullptr, nullptr };
@@ -5011,7 +5038,7 @@ private:
 
         ax->diag_prev_last_us.store(elapsed_us(), std::memory_order_relaxed);
         ax->diag_prev_fail.fetch_add(1, std::memory_order_relaxed);
-        ax->diag_prev_fail_mask.fetch_or(1u << 4, std::memory_order_relaxed);
+        ax->diag_prev_fail_mask.fetch_or(tier2_deferred ? (1u << 1) : (1u << 4), std::memory_order_relaxed);
         return false;
     }
 

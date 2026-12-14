@@ -3989,6 +3989,24 @@ public:
 
     GpuPlaybackTelemetry stats{};
 
+    GpuPlaybackController() noexcept = default;
+    GpuPlaybackController(const GpuPlaybackController&) = delete;
+    GpuPlaybackController& operator=(const GpuPlaybackController&) = delete;
+    ~GpuPlaybackController() noexcept {
+        if (preplan_thread_.joinable()) {
+            if (gp::g_vram_process_detaching.load(std::memory_order_acquire)) {
+                // Process is exiting under the loader lock: never join/wait or call std::terminate().
+                preplan_thread_.detach();
+            } else {
+                stop_preplan_worker();
+            }
+        }
+    }
+
+    void stop_preplan_worker_for_exit() noexcept {
+        stop_preplan_worker();
+    }
+
     void init(GpuTileEpochTable* epoch_tbl) noexcept {
         epoch_tbl_ = epoch_tbl;
         scene_reader_.init();

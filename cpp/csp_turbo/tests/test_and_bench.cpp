@@ -31832,6 +31832,192 @@ static int run_slow_gpu_render_fix_tests() {
     return fails;
 }
 
+// ============================================================================
+// v1.0.3 Stability Pass Core Unit Tests (Shutdown, E83 Hidden/Spurious Lease,
+// Docking Stock Latch, Empty-Eye Write-Lock & Realloc Restore Safety)
+// ============================================================================
+static int run_v103_stability_core_tests() {
+    std::printf("=== v1.0.3 STABILITY PASS: Core Shutdown, E83, Docking & Empty-Eye Safety ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] V103StabCore: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // S1: Engine 83 EvKind::Overlay while Stock with gesture_now=false must NOT arm a spurious lease
+    {
+        tlg::LeaseState st{};
+        tlg::LeaseConfig cfg{};
+        cfg.enabled = true;
+        cfg.settle_ms = 120u;
+
+        tlg::LeaseEvent ov{};
+        ov.kind = tlg::EvKind::Overlay;
+        ov.now_ms = 5000ULL;
+        ov.gesture_now = false;
+        tlg::lease_step(st, cfg, ov);
+        chk(st.last_gesture_ms == 0ULL && st.phase == tlg::Phase::Stock,
+            "S1a: Overlay while Stock with gesture_now=false must not set last_gesture_ms");
+
+        tlg::LiveSample sample{};
+        sample.valid = true;
+        sample.hwnd = reinterpret_cast<HWND>(0x1234);
+        sample.ruler_key.fw = 12.0; sample.ruler_key.lw = 800; sample.ruler_key.lh = 40;
+        sample.body.fw = 12.0; sample.body.lw = 800; sample.body.lh = 300;
+        tlg::LeaseEvent dr{};
+        dr.kind = tlg::EvKind::Draw;
+        dr.view = tlg::View::Ruler;
+        dr.sample = &sample;
+        dr.now_ms = 5020ULL;
+        dr.gesture_now = false;
+        const auto act = tlg::lease_step(st, cfg, dr);
+        chk(!act.start_lease && st.phase == tlg::Phase::Stock,
+            "S1b: Draw right after idle Overlay must remain Stock (no spurious lease)");
+
+        // While Leased, Overlay DOES keep the lease alive
+        st.phase = tlg::Phase::Leased;
+        ov.now_ms = 6000ULL;
+        tlg::lease_step(st, cfg, ov);
+        chk(st.last_gesture_ms == 6000ULL,
+            "S1c: Overlay while Leased refreshes last_gesture_ms");
+
+        // While Stock with gesture_now=true (active bracket drag), Overlay DOES arm gesture timestamp
+        tlg::LeaseState st2{};
+        ov.now_ms = 7000ULL;
+        ov.gesture_now = true;
+        tlg::lease_step(st2, cfg, ov);
+        chk(st2.last_gesture_ms == 7000ULL,
+            "S1d: Overlay while Stock with gesture_now=true sets last_gesture_ms");
+    }
+
+    // S2: Engine 83 hidden-while-leased tears down immediately on tick() (fixes Tab hide / palette switch ghost)
+    {
+        struct VisCtx {
+            uint32_t vis_gate = 0u;
+            bool gesture = true;
+        } vctx{};
+
+        CompositionHost host;
+        TimelineGpu tg;
+        TimelineGpu::Deps d{};
+        d.host = &host;
+        d.ctx = &vctx;
+        d.device = [](void*, TimelineGpu::DeviceRef&) -> bool { return false; };
+        d.gesture_now = [](void* c) -> bool { return static_cast<VisCtx*>(c)->gesture; };
+        d.vis_gates = [](void* c) -> uint32_t { return static_cast<VisCtx*>(c)->vis_gate; };
+        tg.init(d);
+        tg.on_settings_changed(TimelineGpu::Settings{});
+        tg.debug_state().phase = tlg::Phase::Leased;
+        tg.debug_state().last_gesture_ms = 10000ULL;
+        tg.debug_state().body_valid = true;
+        tg.debug_state().ruler_valid = true;
+
+        // Still visible while playback runs -> stays Leased
+        tg.tick(10050ULL);
+        chk(tg.phase() == tlg::Phase::Leased,
+            "S2a: visible leased Timeline stays Leased during playback");
+
+        // User presses Tab / switches palette tab during playback -> vis_gates reports kGateHidden
+        vctx.vis_gate = tlg::kGateHidden;
+        tg.tick(10066ULL);
+        chk(tg.phase() == tlg::Phase::Stock && tg.stats().last_gates.load() == tlg::kGateHidden,
+            "S2b: hidden Timeline during playback immediately tears down to Stock (no frozen visual over canvas)");
+
+        // Process-detaching disarm must succeed cleanly
+        tg.mark_process_detaching();
+    }
+
+    // S3: VerticalPanelDockEngine starts with enabled_latch_ == false after init() (respects Stock Mode on boot)
+    {
+        VerticalPanelDockEngine vpd;
+        vpd.init(0u, L"");
+        chk(!vpd.is_enabled(),
+            "S3a: VerticalPanelDockEngine::init() must leave enabled_latch_=false until on_settings_changed()");
+        vpd.on_settings_changed(true);
+        chk(vpd.is_enabled(), "S3b: on_settings_changed(true) enables latch");
+        vpd.on_settings_changed(false);
+        chk(!vpd.is_enabled(), "S3c: on_settings_changed(false) disables latch");
+        vpd.shutdown();
+    }
+
+    // S4: EmptyLayerEyeView::restore skips writing into a reallocated item vector, and EmptyEyeMsgHost
+    //     skips DestroyWindow/UnregisterClassW when process_detaching is set.
+    {
+        using namespace empty_eye_test;
+        g_tiles.clear(); g_props.clear(); g_locks = g_unlocks = 0;
+        auto eng_ptr = std::make_unique<EmptyLayerEyeEngine>();
+        EmptyLayerEyeEngine& eng = *eng_ptr;
+        EmptyLayerEyeEngine::Bindings b{};
+        b.te_lock_read = &mock_lock;
+        b.te_unlock_read = &mock_unlock;
+        b.has_prop = &mock_has_prop;
+        b.get_prop_ptr = &mock_get_prop_ptr;
+        eng.bind(b);
+
+        Raster r;
+        r.init(1, 1);
+        r.alloc_tile(0);
+        auto budget = EmptyLayerEyeEngine::make_budget(64u, 1000000ULL);
+        const auto v2 = eng.evaluate(r.L(), 2ULL, budget);
+        chk(v2 == EmptyLayerEyeEngine::Verdict::Empty && g_locks == 1 && g_unlocks == 1,
+            "S4a: empty tile scans and unlocks cleanly");
+
+        // Test EmptyLayerEyeView::restore() skips stale item buffer after item-vector reallocation
+        Folder root;
+        root.set_children({ r.L() });
+        EmptyLayerEyeView ev;
+        ev.rebuild_key_map(root.L(), b);
+
+        std::vector<uint8_t> view(0x400u, 0u);
+        std::vector<uint8_t> items1(empty_eye_abi::kItemStride, 0u);
+        std::vector<uint8_t> items2(empty_eye_abi::kItemStride * 2u, 0u);
+        uint32_t init_state = empty_eye_abi::kEyeVisible;
+        std::memcpy(items1.data() + empty_eye_abi::kItemEyeState, &init_state, 4);
+        const void* rk = r.key.data();
+        std::memcpy(items1.data() + empty_eye_abi::kItemLayerKey, &rk, 8);
+        uint8_t* ib1 = items1.data();
+        uint8_t* ie1 = items1.data() + items1.size();
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsBeg, &ib1, 8);
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsEnd, &ie1, 8);
+
+        const auto pr = ev.run_pass(view.data(), eng, 3ULL, budget, true);
+        uint32_t patched_st = 0u;
+        std::memcpy(&patched_st, items1.data() + empty_eye_abi::kItemEyeState, 4);
+        chk(pr.ok && pr.patched == 1u && patched_st == empty_eye_abi::kEyeOwnVisible,
+            "S4c: EmptyLayerEyeView patches empty eye state 0x10 -> 0x01");
+
+        // Simulate CSP reallocating the URLayerListView item vector during Draw
+        uint32_t sentinel = 0xCAFEBABEu;
+        std::memcpy(items1.data() + empty_eye_abi::kItemEyeState, &sentinel, 4);
+        uint8_t* ib2 = items2.data();
+        uint8_t* ie2 = items2.data() + items2.size();
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsBeg, &ib2, 8);
+        std::memcpy(view.data() + empty_eye_abi::kViewItemsEnd, &ie2, 8);
+        ev.restore();
+        uint32_t after_realloc = 0u;
+        std::memcpy(&after_realloc, items1.data() + empty_eye_abi::kItemEyeState, 4);
+        chk(after_realloc == sentinel && ev.pending_patches() == 0u,
+            "S4d: restore() skips writing to old buffer when item vector was reallocated");
+
+        // EmptyEyeMsgHost process_detaching guard
+        {
+            EmptyEyeMsgHost mh;
+            mh.mark_process_detaching();
+        }
+    }
+
+    // S5: GpuBicubicResampleEngine process-detaching destructor guard
+    {
+        GpuBicubicResampleEngine gbr;
+        gbr.mark_process_detaching();
+    }
+
+    if (fails == 0) std::printf("  [PASS] S1-S5: v1.0.3 Stability Core suite\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -31943,6 +32129,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_pan_during_gpu_render_tests", run_pan_during_gpu_render_tests());
     fails += report_suite_fails("run_pan_zoom_rotate_artifacts_r3_tests", run_pan_zoom_rotate_artifacts_r3_tests());
     fails += report_suite_fails("run_slow_gpu_render_fix_tests", run_slow_gpu_render_fix_tests());
+    fails += report_suite_fails("run_v103_stability_core_tests", run_v103_stability_core_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

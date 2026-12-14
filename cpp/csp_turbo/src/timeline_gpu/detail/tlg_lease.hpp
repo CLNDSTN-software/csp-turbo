@@ -209,7 +209,11 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
         return a;
     }
     case EvKind::Overlay: {
-        st.last_gesture_ms = ev.now_ms;
+        // Only extend an active lease or active gesture: tab switches and Temp Loop handle hovers
+        // while Stock must not arm a spurious GPU Timeline lease + harvest + settle cycle.
+        if (st.phase != Phase::Stock || ev.gesture_now) {
+            st.last_gesture_ms = ev.now_ms;
+        }
         return a;
     }
     case EvKind::HarvestResult: {
