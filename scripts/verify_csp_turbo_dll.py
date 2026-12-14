@@ -377,6 +377,7 @@ def main() -> None:
         ("PWRulerGuideObject::Draw", 0x2E87350, "kPrologueGuideRulerDraw"),
         ("PWFrameLineGuideObject::Draw", 0x2E90BB0, "kPrologueGuideFrameLineDraw"),
         ("PW2DCameraGuideObject::Draw", 0x2E95A90, "kPrologueGuide2DCamDraw"),
+        ("PWCanvasGuideObjectView::Draw", 0x2E81E70, "kPrologueGuideViewDraw"),
         ("PWAnimationAllLayerFrameGuideObject::Draw", 0x2E990B0, "kPrologueGuideAnimFrameDraw"),
         ("PWAnimationLocusGuideObject::Draw", 0x2E961F0, "kPrologueGuideAnimLocusDraw"),
         ("PWInputStabilizer::PushPoint", 0x1B7EB20, "kPrologueInputStabilizerPush"),

@@ -222,6 +222,32 @@ struct GpuRecordedOverlayRect {
     void*    target_off;
 };
 
+// Bug K (Issue #113): Decide whether PWCanvasGuideObjectView::Draw's m_dirty_rect (+0x264) and
+// m_prev_drawn_bbox (+0x254) must be forced to full offscreen bounds.
+struct GuideViewDirtyFixup {
+    bool set_prev_full  = false;
+    bool set_dirty_full = false;
+};
+
+inline GuideViewDirtyFixup compute_guide_view_dirty_fixup(
+    bool          gpu_vp_active,
+    const int32_t dirty_rc[4],
+    bool          matches_dirty_ov,
+    bool          matches_known_ov
+) noexcept {
+    GuideViewDirtyFixup out{};
+    if (!gpu_vp_active) {
+        if (matches_dirty_ov) {
+            out.set_prev_full  = true;
+            out.set_dirty_full = true;
+        }
+    } else if (matches_known_ov && dirty_rc &&
+               (dirty_rc[0] >= dirty_rc[2] || dirty_rc[1] >= dirty_rc[3])) {
+        out.set_dirty_full = true;
+    }
+    return out;
+}
+
 // Pure testable 4-strip perimeter splitter for `up \setminus inner`.
 // Returns count of non-empty strips in [0..4].
 inline int compute_d3d11_perimeter_strips(

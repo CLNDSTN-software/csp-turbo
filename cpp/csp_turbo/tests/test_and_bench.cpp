@@ -8824,6 +8824,18 @@ static int run_wave_b_audit_tests() {
                 ov_pres.record_gpu_overlay_line(400.f, 0.f, 400.f, 50.f, clip, 1, 255, 255, 255, 255, ov_off);
                 ov_pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 2000, 2000, 0, win_off);
                 ok = ok && (ov_pres.recorded_overlay_lines().size() == 3u);
+
+                // Bug K (Issue #113): Guide view dirty-rect fixup on settle vs active GPU pan.
+                const int32_t empty_rc[4] = { 0, 0, 0, 0 };
+                const int32_t non_empty_rc[4] = { 0, 0, 100, 100 };
+                const auto f_settle_dirty = compute_guide_view_dirty_fixup(false, empty_rc, true, true);
+                const auto f_settle_clean = compute_guide_view_dirty_fixup(false, empty_rc, false, true);
+                const auto f_gpu_empty    = compute_guide_view_dirty_fixup(true,  empty_rc, false, true);
+                const auto f_gpu_nonempty = compute_guide_view_dirty_fixup(true,  non_empty_rc, false, true);
+                ok = ok &&  f_settle_dirty.set_prev_full &&  f_settle_dirty.set_dirty_full;
+                ok = ok && !f_settle_clean.set_prev_full && !f_settle_clean.set_dirty_full;
+                ok = ok && !f_gpu_empty.set_prev_full    &&  f_gpu_empty.set_dirty_full;
+                ok = ok && !f_gpu_nonempty.set_prev_full && !f_gpu_nonempty.set_dirty_full;
             }
 
             // Engine 75v4 TimelinePanelBBoxGuard: requires strict 2D containment inside visible Timeline!

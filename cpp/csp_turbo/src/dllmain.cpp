@@ -1065,6 +1065,12 @@ static constexpr uint8_t  kPrologueGuideAnimLocusDraw[21] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
     0x48, 0x8D, 0xAC, 0x24, 0x78, 0xFF, 0xFF, 0xFF
 };
+// Bug K (Issue #113): PWCanvasGuideObjectView::Draw (0x142E81E70, 16B clean RIP-free prologue)
+// Forces full guide-overlay redraw on settle when overlay offscreens were skipped during GPU pan/zoom.
+static constexpr uint64_t kRvaGuideViewDraw = 0x2E81E70ULL;
+static constexpr uint8_t  kPrologueGuideViewDraw[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57
+};
 // v3.7.45 Engine 74 (Experimental): PWInputStabilizer::PushPoint (0x141B7EB20, 21B clean RIP-free prologue)
 static constexpr uint64_t kRvaInputStabilizerPush = 0x1B7EB20ULL;
 static constexpr uint8_t  kPrologueInputStabilizerPush[21] = {
@@ -1455,6 +1461,8 @@ static InlineHookX64         g_guide_frame_line_draw_hook;
 static InlineHookX64         g_guide_2d_cam_draw_hook;
 static InlineHookX64         g_guide_anim_frame_draw_hook;
 static InlineHookX64         g_guide_anim_locus_draw_hook;
+using PWGuideViewDrawFn      = void(__fastcall*)(void* self, void* paint_dc);
+static InlineHookX64         g_guide_view_draw_hook;
 using LayerPropSetContainsFn = int32_t(__fastcall*)(const void* self, LayerSharedPtrByVal* layer_sp);
 using LayerPropSetCollectFn  = void(__fastcall*)(const void* self, LayerSharedPtrByVal* layer_sp, void* out_vec);
 static InlineHookX64         g_input_stab_push_hook;
@@ -1466,6 +1474,7 @@ static PWGuideDrawFn         g_orig_guide_frame_line_draw = nullptr;
 static PWGuideDrawFn         g_orig_guide_2d_cam_draw     = nullptr;
 static PWGuideDrawFn         g_orig_guide_anim_frame_draw = nullptr;
 static PWGuideDrawFn         g_orig_guide_anim_locus_draw = nullptr;
+static PWGuideViewDrawFn     g_orig_guide_view_draw       = nullptr;
 static PWInputStabilizerPushFn g_orig_input_stab_push     = nullptr;
 static LayerPropSetContainsFn  g_orig_layer_propset_contains = nullptr;
 static LayerPropSetCollectFn   g_orig_layer_propset_collect  = nullptr;
@@ -10462,6 +10471,68 @@ static void* __fastcall detour_guide_anim_locus_draw(void* self, void* out_rect,
     return run_guide_draw_scoped(GuideKind::AnimLocus, g_orig_guide_anim_locus_draw, self, out_rect, canvas_sp, off_ctx);
 }
 
+// Bug K (Issue #113): During GPU pan/zoom, we skip ClearRect/DrawLine onto PWCanvasGuideObjectView's
+// cached overlay offscreen(s) ([self+0x240] and per-slot [slot+0x30] in [self+0x278]), while CSP
+// still zeros m_dirty_rect ([self+0x264..+0x270]). On settle, PWCanvasGuideObjectView::Draw sees an
+// empty m_dirty_rect and composites the stale pre-pan overlay offscreen! Force full m_prev_drawn_bbox
+// and m_dirty_rect on settle so CSP clears & redraws all guides at the settled camera transform.
+static void e82_sync_guide_view_dirty_seh(void* self, bool gpu_vp_active) noexcept {
+    if (!self) return;
+    if (!gpu_vp_active && g_gpu_vp_dirty_ov_cnt == 0u) return;
+    if (gpu_vp_active  && g_gpu_vp_known_ov_cnt == 0u) return;
+    __try {
+        auto* const b = reinterpret_cast<uint8_t*>(self);
+        void* const base_off = *reinterpret_cast<void* const*>(b + 0x240);
+        if (!base_off) return;
+        const int32_t ow = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(base_off) + 0x60);
+        const int32_t oh = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(base_off) + 0x64);
+        if (ow <= 0 || oh <= 0 || ow > 8192 || oh > 8192) return;
+
+        auto in_list = [](void* p, void* const* arr, uint32_t cnt) noexcept -> bool {
+            if (!p) return false;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                if (arr[i] == p) return true;
+            }
+            return false;
+        };
+
+        bool match_dirty = in_list(base_off, g_gpu_vp_dirty_ov_offs, g_gpu_vp_dirty_ov_cnt);
+        bool match_known = in_list(base_off, g_gpu_vp_known_ov_offs, g_gpu_vp_known_ov_cnt);
+        const uint8_t* const vec_beg = *reinterpret_cast<const uint8_t* const*>(b + 0x278);
+        const uint8_t* const vec_end = *reinterpret_cast<const uint8_t* const*>(b + 0x280);
+        if (vec_beg && vec_end > vec_beg) {
+            const uintptr_t bytes = static_cast<uintptr_t>(vec_end - vec_beg);
+            if ((bytes & 0x3Fu) == 0u && bytes <= 64u * 0x40u) {
+                const size_t n_slots = static_cast<size_t>(bytes >> 6);
+                for (size_t i = 0u; i < n_slots && (!match_dirty || !match_known); ++i) {
+                    void* const slot_off = *reinterpret_cast<void* const*>(vec_beg + i * 0x40u + 0x30u);
+                    if (!slot_off) continue;
+                    if (!match_dirty && in_list(slot_off, g_gpu_vp_dirty_ov_offs, g_gpu_vp_dirty_ov_cnt)) match_dirty = true;
+                    if (!match_known && in_list(slot_off, g_gpu_vp_known_ov_offs, g_gpu_vp_known_ov_cnt)) match_known = true;
+                }
+            }
+        }
+
+        auto* const prev_rc  = reinterpret_cast<int32_t*>(b + 0x254);
+        auto* const dirty_rc = reinterpret_cast<int32_t*>(b + 0x264);
+        const auto fix = compute_guide_view_dirty_fixup(gpu_vp_active, dirty_rc, match_dirty, match_known);
+        if (fix.set_prev_full) {
+            prev_rc[0] = 0; prev_rc[1] = 0; prev_rc[2] = ow; prev_rc[3] = oh;
+        }
+        if (fix.set_dirty_full) {
+            dirty_rc[0] = 0; dirty_rc[1] = 0; dirty_rc[2] = ow; dirty_rc[3] = oh;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static void __fastcall detour_guide_view_draw(void* self, void* paint_dc) {
+    if (self && GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+        e82_sync_guide_view_dirty_seh(self, tl_gpu_vp.active);
+    }
+    g_orig_guide_view_draw(self, paint_dc);
+}
+
 // Engine 74 (v3.7.45, Experimental): High-Frequency Stylus Input Uncapper (0x141B7EB20)
 static int32_t __fastcall detour_input_stabilizer_push(
     void*         self,
@@ -16638,14 +16709,18 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
             const bool ok_al = install_sym_hook(g_guide_anim_locus_draw_hook, base, "PWAnimationLocusGuideObject::Draw",
                 reinterpret_cast<void*>(&detour_guide_anim_locus_draw),
                 kRvaGuideAnimLocusDraw, kPrologueGuideAnimLocusDraw, sizeof(kPrologueGuideAnimLocusDraw));
+            const bool ok_gv = install_sym_hook(g_guide_view_draw_hook, base, "PWCanvasGuideObjectView::Draw",
+                reinterpret_cast<void*>(&detour_guide_view_draw),
+                kRvaGuideViewDraw, kPrologueGuideViewDraw, sizeof(kPrologueGuideViewDraw));
             if (ok_li) g_orig_layer_iter_next       = reinterpret_cast<PWLayerIterNextFn>(g_layer_iter_next_hook.trampoline());
             if (ok_ru) g_orig_guide_ruler_draw      = reinterpret_cast<PWGuideDrawFn>(g_guide_ruler_draw_hook.trampoline());
             if (ok_fl) g_orig_guide_frame_line_draw = reinterpret_cast<PWGuideDrawFn>(g_guide_frame_line_draw_hook.trampoline());
             if (ok_2d) g_orig_guide_2d_cam_draw     = reinterpret_cast<PWGuideDrawFn>(g_guide_2d_cam_draw_hook.trampoline());
             if (ok_af) g_orig_guide_anim_frame_draw = reinterpret_cast<PWGuideDrawFn>(g_guide_anim_frame_draw_hook.trampoline());
             if (ok_al) g_orig_guide_anim_locus_draw = reinterpret_cast<PWGuideDrawFn>(g_guide_anim_locus_draw_hook.trampoline());
+            if (ok_gv) g_orig_guide_view_draw       = reinterpret_cast<PWGuideViewDrawFn>(g_guide_view_draw_hook.trampoline());
             if (ok_li && ok_ru && ok_fl && ok_2d && ok_af && ok_al) {
-                active += 6;
+                active += ok_gv ? 7 : 6;
                 log_init("[CSP-Turbo v3.7.44] Engine 73 ACTIVE (Experimental): PWCanvasGuideObjectView Structural Guide-Layer Filter Cache (5 guides).");
             } else {
                 log_init("[CSP-Turbo v3.7.44] Engine 73 PARTIAL/SKIPPED: prologue mismatch.");
