@@ -12300,6 +12300,387 @@ static int run_smart_fill_retro_unfill_tests() {
     return fails;
 }
 
+// ---------------------------------------------------------------------------
+// Redo Recovery live preview: switching between branches must never flash "Current Canvas".
+// Drives the real picker state machine against a fake in-memory PWDoCommandStack (same 0x68 layout,
+// same node layout) with injected UndoCount / RedoCount / ListInsertBefore / EraseRange primitives.
+// ---------------------------------------------------------------------------
+namespace redo_flash_fake {
+
+struct FakeCmd { alignas(16) uint8_t bytes[64]; }; // zeroed: name read at +0x10 resolves to ""
+
+struct FakeWorld {
+    alignas(16) uint8_t             stack_raw[0x68]{};
+    PWDoCommandListNode             head{};
+    RedoRecoveryEngine*             eng                = nullptr;
+    int                             repaints           = 0;
+    std::vector<std::vector<void*>> repaint_states;
+    std::vector<void*>              redone;
+    bool                            track_hud          = false;
+    uint64_t                        min_hud_during_ops = UINT64_MAX;
+    int                             insert_count       = 0;
+    int                             fail_insert_at     = -1; // fail the Nth insert (0-based) from now on
+
+    FakeWorld() noexcept {
+        head.next = &head;
+        head.prev = &head;
+        *reinterpret_cast<PWDoCommandListNode**>(stack_raw + 0x00) = &head;
+        cursor() = &head;
+        *reinterpret_cast<PWDoCommandListNode**>(stack_raw + 0x18) = &head;
+    }
+    ~FakeWorld() {
+        PWDoCommandListNode* c = head.next;
+        while (c && c != &head) {
+            PWDoCommandListNode* nx = c->next;
+            delete c;
+            c = nx;
+        }
+    }
+    FakeWorld(const FakeWorld&) = delete;
+    FakeWorld& operator=(const FakeWorld&) = delete;
+
+    void* stack() noexcept { return stack_raw; }
+    PWDoCommandListNode*& cursor() noexcept { return *reinterpret_cast<PWDoCommandListNode**>(stack_raw + 0x20); }
+
+    void build(const std::vector<void*>& cmds, size_t cursor_pos) {
+        PWDoCommandListNode* at = &head;
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            auto* n = new PWDoCommandListNode{ &head, head.prev, cmds[i], nullptr };
+            head.prev->next = n;
+            head.prev = n;
+            if (i == cursor_pos) at = n;
+        }
+        cursor() = (cursor_pos >= cmds.size()) ? &head : at;
+    }
+    std::vector<void*> applied() const {
+        std::vector<void*> out;
+        const PWDoCommandListNode* cur = *reinterpret_cast<PWDoCommandListNode* const*>(stack_raw + 0x20);
+        for (const PWDoCommandListNode* c = head.next; c && c != &head && c != cur; c = c->next) out.push_back(c->cmd_px);
+        return out;
+    }
+    std::vector<void*> full() const {
+        std::vector<void*> out;
+        for (const PWDoCommandListNode* c = head.next; c && c != &head; c = c->next) out.push_back(c->cmd_px);
+        return out;
+    }
+    void reset_telemetry() {
+        repaints = 0;
+        repaint_states.clear();
+        redone.clear();
+        min_hud_during_ops = UINT64_MAX;
+        insert_count = 0;
+        fail_insert_at = -1;
+    }
+    void note_hud() {
+        if (track_hud && eng) min_hud_during_ops = std::min(min_hud_during_ops, eng->test_hud_until_ms());
+    }
+};
+
+static FakeWorld*  g_fw = nullptr;
+static int         g_diag_lines = 0;
+static std::string g_diag_last;
+
+static void __fastcall fk_undo(void*, int32_t n) {
+    FakeWorld& w = *g_fw;
+    for (int32_t i = 0; i < n; ++i) {
+        PWDoCommandListNode* p = w.cursor()->prev;
+        if (p == &w.head) break;
+        w.cursor() = p;
+    }
+    w.note_hud();
+}
+static void __fastcall fk_redo(void*, int32_t n) {
+    FakeWorld& w = *g_fw;
+    for (int32_t i = 0; i < n; ++i) {
+        PWDoCommandListNode* c = w.cursor();
+        if (c == &w.head) break;
+        w.redone.push_back(c->cmd_px);
+        w.cursor() = c->next;
+    }
+    w.note_hud();
+}
+static PWDoCommandListNode* __fastcall fk_insert(void*, PWDoCommandListNode* where, const BoostSharedPtr* sp) {
+    FakeWorld& w = *g_fw;
+    if (w.fail_insert_at >= 0 && w.insert_count++ == w.fail_insert_at) return nullptr;
+    auto* n = new PWDoCommandListNode{ where, where->prev, sp->ptr, sp->ctrl };
+    where->prev->next = n;
+    where->prev = n;
+    return n;
+}
+static void* __fastcall fk_erase(void*, void* out_iter, PWDoCommandListNode* first, PWDoCommandListNode* last) {
+    PWDoCommandListNode* before = first->prev;
+    for (PWDoCommandListNode* c = first; c != last;) {
+        PWDoCommandListNode* nx = c->next;
+        delete c;
+        c = nx;
+    }
+    before->next = last;
+    last->prev   = before;
+    if (out_iter) *reinterpret_cast<PWDoCommandListNode**>(out_iter) = last;
+    return out_iter;
+}
+static void fk_repaint(void* user) noexcept {
+    auto* w = static_cast<FakeWorld*>(user);
+    ++w->repaints;
+    w->repaint_states.push_back(w->applied());
+}
+static void fk_diag(const char* msg) {
+    ++g_diag_lines;
+    g_diag_last = msg ? msg : "";
+}
+
+static void* s_model = reinterpret_cast<void*>(0x5A0000ULL);
+static bool query_model(void*& out_model) noexcept { out_model = s_model; return true; }
+
+static FakeCmd s_pool[64]{};
+static void* T(int i) { return &s_pool[i - 1]; }  // trunk T1..T8
+static void* A(int i) { return &s_pool[19 + i]; } // branch A cmds
+static void* B(int i) { return &s_pool[29 + i]; } // branch B cmds
+
+static bool any_of_redone(const FakeWorld& w, std::initializer_list<void*> cmds) {
+    for (void* r : w.redone) {
+        for (void* c : cmds) if (r == c) return true;
+    }
+    return false;
+}
+
+struct Rig {
+    FakeWorld                                  w;
+    RedoRecoveryEngine                         eng;
+    TurboConfigExt                             ext{};
+    std::vector<void*>                         trunk;
+    std::vector<RedoRecoveryEngine::BranchPreview> pv;
+    uint64_t                                   id_a = 0;
+    uint64_t                                   id_b = 0;
+
+    Rig(size_t cursor_pos, bool with_b) {
+        g_fw = &w;
+        w.eng = &eng;
+        ext.redo_recovery_max_branches = 64;
+        ext.redo_recovery_max_steps    = 500;
+        ext.redo_recovery_max_children = 16;
+        ext.redo_recovery_hud          = true;
+        ext.redo_recovery_action       = RedoRecoveryEngine::kActionApplyAll;
+        ext.tool_sounds_enabled        = false;
+        eng.bind_active_model_query(&query_model);
+        eng.bind_diag_log(&fk_diag);
+        eng.test_bind_stack_ops(&fk_undo, &fk_redo, &fk_insert, &fk_erase);
+        eng.test_set_repaint_hook(&fk_repaint, &w);
+        for (int i = 1; i <= 8; ++i) trunk.push_back(T(i));
+        w.build(trunk, cursor_pos);
+        id_a = eng.test_add_synthetic_branch(s_model, T(5), { A(1), A(2) }, L"BranchA", 100, ext, &trunk);
+        if (with_b) id_b = eng.test_add_synthetic_branch(s_model, T(3), { B(1), B(2), B(3) }, L"BranchB", 200, ext, &trunk);
+        eng.test_query_active_tree(pv, &trunk);
+    }
+    ~Rig() { g_fw = nullptr; }
+    Rig(const Rig&) = delete;
+    Rig& operator=(const Rig&) = delete;
+};
+
+static int row_of(const RedoRecoveryEngine::PickerTestSession& s, uint64_t id) {
+    for (int r = 1; r < s.row_count(); ++r) if (s.row_id(r) == id) return r;
+    return -1;
+}
+
+} // namespace redo_flash_fake
+
+static int run_redo_recovery_preview_flash_tests() {
+    using namespace redo_flash_fake;
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::printf("  [FAIL] Redo preview flash: %s\n", what);
+            ++fails;
+        }
+    };
+    const std::vector<void*> kCurrent  = { T(1), T(2), T(3), T(4), T(5), T(6), T(7), T(8) };
+    const std::vector<void*> kCanvasA  = { T(1), T(2), T(3), T(4), T(5), A(1), A(2) };
+    const std::vector<void*> kCanvasB  = { T(1), T(2), T(3), B(1), B(2), B(3) };
+
+    // 1. Branch A -> Branch B -> Branch A -> Row 0 (Current Canvas)
+    {
+        Rig rig(8, true);
+        RedoRecoveryEngine::PickerTestSession s(rig.eng);
+        check(rig.pv.size() == 2 && s.begin(s_model, rig.w.stack(), rig.pv, rig.ext), "A/B session begin");
+        check(s.orig_cur_pos() == 8 && s.min_bp_pos() == 3, "orig_cur_pos=8, min_bp_pos=3");
+        const int row_a = row_of(s, rig.id_a);
+        const int row_b = row_of(s, rig.id_b);
+        check(row_a > 0 && row_b > 0, "rows for A and B");
+
+        s.preview_row(row_a);
+        check(rig.w.applied() == kCanvasA && rig.w.full() == kCanvasA, "preview A shows A tip");
+        check(rig.w.repaints == 1 && s.previewed_id() == rig.id_a, "preview A repaints once");
+
+        rig.w.reset_telemetry();
+        rig.w.track_hud = true;
+        s.preview_row(row_b);
+        rig.w.track_hud = false;
+        check(rig.w.repaints == 1, "A->B: exactly 1 canvas repaint");
+        check(rig.w.repaint_states.size() == 1 && rig.w.repaint_states[0] == kCanvasB, "A->B: the only repaint shows Branch B (never Current Canvas)");
+        check(!any_of_redone(rig.w, { T(4), T(5), T(6), T(7), T(8) }), "A->B: 0 redos of baseline tail above B's branch point");
+        check(rig.w.min_hud_during_ops != 0 && rig.w.min_hud_during_ops != UINT64_MAX, "A->B: HUD never cleared mid-switch");
+        check(rig.w.applied() == kCanvasB && rig.w.full() == kCanvasB, "A->B: stack holds T1..T3 + B at tip");
+        check(s.previewed_id() == rig.id_b && s.sel_row() == row_b, "A->B: preview state = B");
+
+        rig.w.reset_telemetry();
+        s.preview_row(row_a);
+        check(rig.w.repaints == 1 && rig.w.repaint_states.size() == 1 && rig.w.repaint_states[0] == kCanvasA,
+              "B->A: exactly 1 repaint showing Branch A");
+        check(!any_of_redone(rig.w, { T(6), T(7), T(8) }), "B->A: 0 redos of baseline tail above A's branch point");
+        check(rig.w.applied() == kCanvasA && rig.w.full() == kCanvasA, "B->A: stack holds T1..T5 + A at tip");
+
+        rig.w.reset_telemetry();
+        s.preview_row(0);
+        check(rig.w.repaints == 1 && rig.w.repaint_states[0] == kCurrent, "A->Row 0: 1 repaint showing Current Canvas");
+        check(rig.w.applied() == kCurrent && rig.w.full() == kCurrent, "A->Row 0: baseline restored, cursor at orig_cur_pos");
+        check(rig.eng.test_hud_until_ms() == 0 && s.previewed_id() == 0 && s.sel_row() == 0, "A->Row 0: HUD cleared, preview reset");
+
+        rig.w.reset_telemetry();
+        check(!s.finish(false, 0, rig.ext), "Esc after Row 0 returns false");
+        check(rig.w.repaints == 0 && rig.w.full() == kCurrent && rig.w.applied() == kCurrent, "Esc after Row 0 is a no-op");
+    }
+
+    // 2. orig_cur_pos below the branch point (undo direction on restore)
+    {
+        Rig rig(2, false);
+        RedoRecoveryEngine::PickerTestSession s(rig.eng);
+        check(rig.pv.size() == 1 && s.begin(s_model, rig.w.stack(), rig.pv, rig.ext), "low-cursor session begin");
+        check(s.orig_cur_pos() == 2 && s.min_bp_pos() == 5, "orig_cur_pos=2 < min_bp_pos=5");
+        s.preview_row(1);
+        check(rig.w.applied() == kCanvasA, "low-cursor: preview A redoes up to A's root then A");
+        rig.w.reset_telemetry();
+        s.preview_row(0);
+        const std::vector<void*> kLow = { T(1), T(2) };
+        check(rig.w.applied() == kLow && rig.w.full() == kCurrent, "low-cursor: Row 0 walks cursor back DOWN to orig_cur_pos=2");
+        check(rig.w.repaints == 1 && rig.w.repaint_states[0] == kLow, "low-cursor: Row 0 repaints once at orig");
+
+        s.preview_row(1);
+        rig.w.reset_telemetry();
+        check(!s.finish(false, 0, rig.ext), "low-cursor: Esc returns false");
+        check(rig.w.applied() == kLow && rig.w.full() == kCurrent && rig.w.repaints == 1, "low-cursor: Esc restores cursor=2, one repaint");
+    }
+
+    // 3. Failure mid-switch after the stack-only restore (splice of B fails) and during the restore itself
+    for (int variant = 0; variant < 2; ++variant) {
+        Rig rig(8, true);
+        RedoRecoveryEngine::PickerTestSession s(rig.eng);
+        check(s.begin(s_model, rig.w.stack(), rig.pv, rig.ext), "failure session begin");
+        s.preview_row(row_of(s, rig.id_a));
+        rig.w.reset_telemetry();
+        g_diag_lines = 0;
+        g_diag_last.clear();
+        // Restore anchored at A's root re-links T6..T8 (3 inserts); variant 0 fails B's first insert, variant 1 the restore's.
+        rig.w.fail_insert_at = (variant == 0) ? 3 : 0;
+        s.preview_row(row_of(s, rig.id_b));
+        const char* tag = (variant == 0) ? "splice failure" : "restore failure";
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "%s: cursor back at orig_cur_pos with baseline intact", tag);
+        check(rig.w.applied() == kCurrent && rig.w.full() == kCurrent, msg);
+        std::snprintf(msg, sizeof(msg), "%s: preview state reset (sel_row=0, previewed_id=0, HUD cleared)", tag);
+        check(s.sel_row() == 0 && s.previewed_id() == 0 && rig.eng.test_hud_until_ms() == 0, msg);
+        std::snprintf(msg, sizeof(msg), "%s: exactly 1 repaint (Current Canvas)", tag);
+        check(rig.w.repaints == 1 && rig.w.repaint_states[0] == kCurrent, msg);
+        std::snprintf(msg, sizeof(msg), "%s: logged once to diag", tag);
+        check(g_diag_lines == 1 && g_diag_last.find(variant == 0 ? "'splice'" : "'restore'") != std::string::npos, msg);
+        // Picker keeps working after recovery
+        rig.w.reset_telemetry();
+        s.preview_row(row_of(s, rig.id_b));
+        check(rig.w.applied() == kCanvasB && rig.w.repaints == 1, "after recovery: B previews normally");
+    }
+
+    // 4. Fallback commit of an unpreviewed branch (clicked before the dwell elapsed)
+    {
+        Rig rig(8, true);
+        RedoRecoveryEngine::PickerTestSession s(rig.eng);
+        check(s.begin(s_model, rig.w.stack(), rig.pv, rig.ext), "fallback session begin");
+        s.preview_row(row_of(s, rig.id_a));
+        rig.w.reset_telemetry();
+        const bool ok = s.finish(true, rig.id_b, rig.ext);
+        check(ok, "fallback commit succeeds");
+        check(rig.w.repaints == 0, "fallback commit: 0 intermediate Current Canvas repaints");
+        check(!any_of_redone(rig.w, { T(4), T(5), T(6), T(7), T(8) }), "fallback commit: baseline tail never redone");
+        check(rig.w.applied() == kCanvasB && rig.w.full() == kCanvasB, "fallback commit: B applied at tip");
+        std::vector<RedoRecoveryEngine::BranchPreview> after;
+        rig.eng.test_query_active_tree(after, &kCanvasB);
+        bool b_gone = true;
+        for (const auto& p : after) if (p.id == rig.id_b) b_gone = false;
+        check(after.size() == 2 && b_gone, "fallback commit: B leaves archive, displaced trunk + A archived");
+    }
+    {
+        Rig rig(8, true);
+        RedoRecoveryEngine::PickerTestSession s(rig.eng);
+        check(s.begin(s_model, rig.w.stack(), rig.pv, rig.ext), "fallback-fail session begin");
+        s.preview_row(row_of(s, rig.id_a));
+        rig.w.reset_telemetry();
+        const bool ok = s.finish(true, 0xDEADBEEFULL, rig.ext);
+        check(!ok, "fallback commit of a vanished branch fails");
+        check(rig.w.applied() == kCurrent && rig.w.full() == kCurrent, "fallback failure: restores cursor to orig with baseline intact");
+        check(rig.w.repaints == 1 && rig.w.repaint_states[0] == kCurrent, "fallback failure: exactly 1 repaint (Current Canvas)");
+    }
+
+    // 5. Hover dwell: sweeping over Row 0 never previews it; keyboard / click act immediately
+    {
+        Rig rig(8, true);
+        RedoRecoveryEngine::PickerTestSession s(rig.eng);
+        check(s.begin(s_model, rig.w.stack(), rig.pv, rig.ext), "hover session begin");
+        s.preview_row(1); // auto-preview on open
+        const uint64_t id1 = s.row_id(1);
+        const uint64_t id2 = s.row_id(2);
+        rig.w.reset_telemetry();
+
+        // Entry sweep across Row 0 onto Row 1 within the dwell
+        check(s.hover(0) == RedoRecoveryEngine::HoverAction::Arm && s.pending_hover_row() == 0, "sweep: Row 0 only arms the dwell");
+        check(s.hover(1) == RedoRecoveryEngine::HoverAction::Cancel && s.pending_hover_row() == -1, "sweep: back on selected Row 1 cancels it");
+        check(!s.hover_timer(1) && !s.hover_timer(0), "sweep: late timer previews nothing");
+        check(rig.w.repaints == 0 && s.previewed_id() == id1 && s.sel_row() == 1, "sweep: Row 0 never previewed, canvas untouched");
+
+        // Sweep 0 -> 2 then rest on 2
+        check(s.hover(0) == RedoRecoveryEngine::HoverAction::Arm, "sweep2: arm on Row 0");
+        check(s.hover(2) == RedoRecoveryEngine::HoverAction::Arm && s.pending_hover_row() == 2, "sweep2: re-arm on Row 2");
+        check(s.hover(2) == RedoRecoveryEngine::HoverAction::None, "sweep2: same row keeps the running dwell");
+        check(s.hover_timer(2), "sweep2: dwell on Row 2 previews it");
+        bool saw_current = false;
+        for (const auto& st : rig.w.repaint_states) if (st == kCurrent) saw_current = true;
+        check(rig.w.repaints == 1 && !saw_current && s.previewed_id() == id2 && s.sel_row() == 2, "sweep2: one repaint, never Current Canvas");
+
+        // Pointer left the row before the dwell elapsed
+        rig.w.reset_telemetry();
+        check(s.hover(0) == RedoRecoveryEngine::HoverAction::Arm && !s.hover_timer(-1), "dwell: pointer gone -> no preview");
+        check(rig.w.repaints == 0 && s.previewed_id() == id2, "dwell: canvas untouched");
+
+        // Keyboard cancels the dwell and previews immediately
+        check(s.hover(0) == RedoRecoveryEngine::HoverAction::Arm, "key: arm on Row 0");
+        check(s.nav_key(VK_UP) && s.pending_hover_row() == -1, "key: Up cancels pending dwell");
+        check(rig.w.repaints == 1 && s.sel_row() == 1 && s.previewed_id() == id1, "key: Up previews Row 1 immediately");
+        check(!s.hover_timer(0) && rig.w.repaints == 1, "key: stale timer does nothing");
+
+        // Click cancels the dwell and commits immediately (fallback commit, no Current Canvas repaint)
+        rig.w.reset_telemetry();
+        check(s.hover(0) == RedoRecoveryEngine::HoverAction::Arm, "click: arm on Row 0");
+        s.click_row(2);
+        check(s.pending_hover_row() == -1 && s.done() && s.confirmed() && s.chosen_id() == id2, "click: commits Row 2 immediately");
+        check(!s.hover_timer(0), "click: stale timer does nothing");
+        check(s.finish_as_chosen(rig.ext) && rig.w.repaints == 0, "click: fallback commit without Current Canvas repaint");
+    }
+
+    // 6. Popup opens with Row 1 vertically centred on the cursor (not Row 0)
+    {
+        const RECT work{ 0, 0, 1920, 1080 };
+        const int win_h = 30 + 3 * 28 + 24;
+        const POINT o = RedoRecoveryEngine::compute_picker_popup_origin(POINT{ 1000, 500 }, 460, win_h, 3, &work);
+        check(o.x == 1012 && o.y + 30 + 28 + 14 == 500, "popup origin centres Row 1 on the cursor");
+        const POINT top = RedoRecoveryEngine::compute_picker_popup_origin(POINT{ 1000, 20 }, 460, win_h, 3, &work);
+        check(top.y == 8, "popup origin clamps to the work area top");
+        const POINT right = RedoRecoveryEngine::compute_picker_popup_origin(POINT{ 1900, 500 }, 460, win_h, 3, &work);
+        check(right.x == 1900 - 460 - 12, "popup origin flips left at the work area edge");
+    }
+
+    if (fails == 0) {
+        std::printf("  [PASS] Redo Recovery live preview: atomic branch switch, no Current Canvas flash, hover dwell (ALL OK)\n");
+    }
+    return fails;
+}
+
 static int run_redo_recovery_undo_tree_tests() {
     int fails = 0;
 
@@ -33374,6 +33755,13 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--no-bench") == 0) {
             run_bench = false;
         }
+        if (std::strcmp(argv[i], "--redo-flash") == 0) { // Redo Recovery live-preview flash suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fr = report_suite_fails("run_redo_recovery_preview_flash_tests", run_redo_recovery_preview_flash_tests());
+            std::printf(fr == 0 ? "ALL REDO PREVIEW FLASH TESTS PASSED\n" : "REDO PREVIEW FLASH: %d failures\n", fr);
+            pool.shutdown();
+            return fr == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pr4") == 0) { // Engine 82 PR 4 (T13) suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int f4 = report_suite_fails("run_e82_pr4_homography_tests", run_e82_pr4_homography_tests());
@@ -33436,6 +33824,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_wave_b_audit_tests", run_wave_b_audit_tests());
     fails += report_suite_fails("run_smart_fill_retro_unfill_tests", run_smart_fill_retro_unfill_tests());
     fails += report_suite_fails("run_redo_recovery_undo_tree_tests", run_redo_recovery_undo_tree_tests());
+    fails += report_suite_fails("run_redo_recovery_preview_flash_tests", run_redo_recovery_preview_flash_tests());
     fails += report_suite_fails("run_swap_memory_and_coalesce_tests", run_swap_memory_and_coalesce_tests());
     fails += report_suite_fails("run_layer_select_popup_tests", run_layer_select_popup_tests());
     fails += report_suite_fails("run_play_stop_and_raster_undo_tests", run_play_stop_and_raster_undo_tests());
