@@ -11504,7 +11504,11 @@ static int run_smart_fill_retro_unfill_tests() {
             // FPS render details appended after exp_remember_timeline_view.
             static_assert(offsetof(TurboConfigExt, exp_fps_render_details) == 817u, "exp_fps_render_details must be appended at the tail!");
             static_assert(offsetof(TurboConfigExt, fps_details_refresh_ms) == 820u, "fps_details_refresh_ms offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 824u, "TurboConfigExt size unexpected!");
+            // Wider double-tap to reset rotation appended after fps_details_refresh_ms.
+            static_assert(offsetof(TurboConfigExt, exp_rotate_double_tap_reset) == 824u, "exp_rotate_double_tap_reset must be appended at the tail!");
+            static_assert(offsetof(TurboConfigExt, rotate_double_tap_radius_px) == 828u, "rotate_double_tap_radius_px offset unexpected!");
+            static_assert(offsetof(TurboConfigExt, rotate_double_tap_window_ms) == 832u, "rotate_double_tap_window_ms offset unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 836u, "TurboConfigExt size unexpected!");
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -32877,6 +32881,208 @@ static int report_suite_fails(const char* suite, int n) {
     return n;
 }
 
+// ============================================================================
+// v1.0.4 Experimental: Wider double-tap to reset rotation (Rotate tool, R or Shift+Space)
+// Pure RotateDoubleTapDetector state machine + config clamping + INI defaults.
+// ============================================================================
+static int run_rotate_double_tap_reset_tests() {
+    std::printf("=== ROTATE DOUBLE-TAP RESET (radius / window / debounce / drag slop / Stock Mode) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] RotateDoubleTap: %s\n", msg);
+            ++fails;
+        }
+    };
+    using V = RotateTapVerdict;
+    constexpr int32_t R = 36, W = 400;
+
+    // 1. Valid double tap inside radius + window resets once; the 3rd tap never re-triggers.
+    {
+        RotateDoubleTapDetector d;
+        chk(d.on_down(true, 1000, 100.0, 100.0, R, W) == V::FirstTap, "tap 1 arms");
+        chk(!d.on_drag(true, 103.0, 102.0), "sub-slop jitter on tap 1 passes through to CSP");
+        chk(d.has_pending_tap(), "tap 1 survives sub-slop jitter");
+        chk(d.on_down(true, 1250, 120.0, 110.0, R, W) == V::ResetRotation, "tap 2 22 px / 250 ms away resets");
+        chk(!d.has_pending_tap(), "reset clears the pending tap");
+        chk(d.on_drag(true, 121.0, 111.0) && d.on_drag(true, 160.0, 140.0), "rest of the reset press is swallowed (no twitch)");
+        chk(d.on_down(true, 1270, 121.0, 110.0, R, W) == V::Duplicate, "synthetic copy of tap 2 (< 45 ms) is ignored");
+        chk(d.suppressing_drag(), "duplicate keeps the reset press swallowed");
+        chk(d.on_down(true, 1400, 120.0, 110.0, R, W) == V::FirstTap, "3rd tap only arms a new tap 1");
+        chk(!d.on_drag(true, 121.0, 110.0), "3rd press drags reach CSP again");
+        chk(d.on_down(true, 1500, 400.0, 400.0, R, W) == V::FirstTap, "far tap after the 3rd re-arms, no reset");
+    }
+    // 2. Outside radius / expired window never reset; the window edge is inclusive.
+    {
+        RotateDoubleTapDetector d;
+        d.on_down(true, 1000, 0.0, 0.0, R, W);
+        chk(d.on_down(true, 1200, 37.0, 0.0, R, W) == V::FirstTap, "37 px > 36 px radius: new tap 1");
+        d.clear();
+        d.on_down(true, 1000, 0.0, 0.0, R, W);
+        chk(d.on_down(true, 1401, 0.0, 0.0, R, W) == V::FirstTap, "401 ms > 400 ms window: new tap 1");
+        d.clear();
+        d.on_down(true, 1000, 0.0, 0.0, R, W);
+        chk(d.on_down(true, 1400, 36.0, 0.0, R, W) == V::ResetRotation, "exactly 36 px / 400 ms still resets");
+    }
+    // 3. Bounce / synthetic pointer+mouse duplicate (< 45 ms) is rejected, tap 1 stays armed.
+    {
+        RotateDoubleTapDetector d;
+        d.on_down(true, 1000, 50.0, 50.0, R, W);
+        chk(d.on_down(true, 1003, 50.0, 50.0, R, W) == V::Duplicate, "3 ms pointer/mouse duplicate rejected");
+        chk(d.on_down(true, 1044, 51.0, 50.0, R, W) == V::Duplicate, "44 ms bounce rejected");
+        chk(d.has_pending_tap(), "tap 1 still armed after duplicates");
+        chk(d.on_down(true, 1045, 52.0, 50.0, R, W) == V::ResetRotation, "45 ms is a real second tap");
+        RotateDoubleTapDetector e;
+        e.on_down(true, 1000, 0.0, 0.0, R, W);
+        chk(e.on_down(true, 1010, 200.0, 0.0, R, W) == V::FirstTap, "fast press far away is a new tap, not a duplicate");
+    }
+    // 4. Dragging on tap 1 disqualifies it: consecutive rotation drags never reset.
+    {
+        RotateDoubleTapDetector d;
+        d.on_down(true, 1000, 100.0, 100.0, R, W);
+        chk(!d.on_drag(true, 130.0, 100.0), "rotation drag passes through to CSP");
+        chk(!d.has_pending_tap(), "drag past 8 px slop disqualifies tap 1");
+        chk(d.on_down(true, 1150, 101.0, 100.0, R, W) == V::FirstTap, "next drag start right away never resets");
+        chk(!d.on_drag(true, 60.0, 140.0), "second rotation drag passes through");
+        chk(d.on_down(true, 1300, 100.0, 100.0, R, W) == V::FirstTap, "third drag start never resets either");
+        RotateDoubleTapDetector e;
+        e.on_down(true, 1000, 10.0, 10.0, R, W);
+        e.on_drag(true, std::numeric_limits<double>::quiet_NaN(), 10.0);
+        chk(!e.has_pending_tap(), "unreadable drag point disqualifies tap 1");
+    }
+    // 5. Disabled / Stock Mode: never triggers and clears all state.
+    {
+        RotateDoubleTapDetector d;
+        d.on_down(true, 1000, 0.0, 0.0, R, W);
+        chk(d.on_down(false, 1100, 0.0, 0.0, R, W) == V::PassThrough, "OFF / Stock Mode passes through");
+        chk(!d.has_pending_tap(), "OFF clears the pending tap");
+        chk(d.on_down(true, 1200, 0.0, 0.0, R, W) == V::FirstTap, "re-enabled starts clean (no stale reset)");
+        chk(d.on_down(true, 1300, 0.0, 0.0, R, W) == V::ResetRotation, "re-enabled double tap works");
+        chk(!d.on_drag(false, 0.0, 0.0) && !d.suppressing_drag(), "OFF mid-press releases drag suppression");
+        RotateDoubleTapDetector e;
+        for (int i = 0; i < 6; ++i) {
+            chk(e.on_down(false, 1000u + static_cast<uint64_t>(i) * 100u, 0.0, 0.0, R, W) == V::PassThrough, "OFF never resets");
+        }
+        chk(e.on_down(true, 2000, std::numeric_limits<double>::quiet_NaN(), 0.0, R, W) == V::PassThrough, "NaN point passes through");
+    }
+    // 6. CSP's own tiny-box DoubleClick: duplicate reset swallowed once (same view only);
+    //    a native reset with no reset of ours consumes the pending tap instead.
+    {
+        RotateDoubleTapDetector d;
+        d.on_down(true, 1000, 0.0, 0.0, R, W);
+        d.on_down(true, 1200, 1.0, 1.0, R, W);
+        chk(!d.on_external_zero_reset(1201, W, false), "different view's reset is never swallowed");
+        RotateDoubleTapDetector e;
+        e.on_down(true, 1000, 0.0, 0.0, R, W);
+        e.on_down(true, 1200, 1.0, 1.0, R, W);
+        chk(e.on_external_zero_reset(1201, W, true), "CSP's duplicate reset for the same press is swallowed");
+        chk(!e.on_external_zero_reset(1202, W, true), "swallow is one-shot");
+        RotateDoubleTapDetector f;
+        f.on_down(true, 1000, 0.0, 0.0, R, W);
+        f.on_down(true, 1200, 1.0, 1.0, R, W);
+        chk(!f.on_external_zero_reset(1700, W, true), "menu reset long after the double tap is never swallowed");
+        RotateDoubleTapDetector g;
+        g.on_down(true, 1000, 0.0, 0.0, R, W);
+        g.on_down(true, 1200, 1.0, 1.0, R, W);
+        g.on_down(true, 1300, 1.0, 1.0, R, W); // next press: swallow window belongs to the previous press only
+        chk(!g.on_external_zero_reset(1310, W, true), "snapped R+drag through 0 on a later press is never swallowed");
+        RotateDoubleTapDetector h;
+        h.on_down(true, 1000, 0.0, 0.0, R, W);
+        chk(!h.on_external_zero_reset(1150, W, true), "native DoubleClick reset passes through");
+        chk(!h.has_pending_tap(), "native reset consumes the pending tap");
+        chk(h.on_down(true, 1150, 0.0, 0.0, R, W) == V::Duplicate, "MouseDown of the same press is not a new tap");
+        chk(!h.suppressing_drag(), "native reset press keeps CSP's own drag");
+        chk(h.on_down(true, 1300, 0.0, 0.0, R, W) == V::FirstTap, "a later tap arms fresh, no double reset");
+    }
+    // 7. Radius / window clamping (8..120 px, 150..900 ms) applied inside the detector.
+    {
+        chk(clamp_rotate_double_tap_radius_px(2) == 8 && clamp_rotate_double_tap_radius_px(500) == 120 &&
+            clamp_rotate_double_tap_radius_px(36) == 36, "radius clamps to 8..120");
+        chk(clamp_rotate_double_tap_window_ms(10) == 150 && clamp_rotate_double_tap_window_ms(5000) == 900 &&
+            clamp_rotate_double_tap_window_ms(400) == 400, "window clamps to 150..900");
+        RotateDoubleTapDetector d;
+        d.on_down(true, 1000, 0.0, 0.0, 500, W);
+        chk(d.on_down(true, 1100, 121.0, 0.0, 500, W) == V::FirstTap, "radius 500 acts as 120");
+        d.clear();
+        d.on_down(true, 1000, 0.0, 0.0, 500, W);
+        chk(d.on_down(true, 1100, 120.0, 0.0, 500, W) == V::ResetRotation, "120 px accepted at max radius");
+        d.clear();
+        d.on_down(true, 1000, 0.0, 0.0, 2, W);
+        chk(d.on_down(true, 1100, 9.0, 0.0, 2, W) == V::FirstTap, "radius 2 acts as 8");
+        d.clear();
+        d.on_down(true, 1000, 0.0, 0.0, R, 5000);
+        chk(d.on_down(true, 1901, 0.0, 0.0, R, 5000) == V::FirstTap, "window 5000 acts as 900");
+        d.clear();
+        d.on_down(true, 1000, 0.0, 0.0, R, 10);
+        chk(d.on_down(true, 1150, 0.0, 0.0, R, 10) == V::ResetRotation, "window 10 acts as 150");
+    }
+    // 8. Config defaults (experimental = ON), INI load clamping, save round trip, repo INI defaults.
+    {
+        const TurboConfigExt def{};
+        chk(def.exp_rotate_double_tap_reset == 1 && def.rotate_double_tap_radius_px == 36 &&
+            def.rotate_double_tap_window_ms == 400, "C++ defaults ON / 36 px / 400 ms");
+        wchar_t tmp_dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_dir);
+        const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_rot_dtap.ini";
+        DeleteFileW(tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"enabled", L"1", tmp_ini.c_str());
+        const TurboConfigExt miss = load_config_ext(tmp_ini.c_str());
+        chk(miss.exp_rotate_double_tap_reset == 1 && miss.rotate_double_tap_radius_px == 36 &&
+            miss.rotate_double_tap_window_ms == 400, "missing keys load the ON defaults");
+        WritePrivateProfileStringW(L"csp_turbo", L"exp_rotate_double_tap_reset", L"0", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"rotate_double_tap_radius_px", L"2", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"rotate_double_tap_window_ms", L"50", tmp_ini.c_str());
+        const TurboConfigExt lo = load_config_ext(tmp_ini.c_str());
+        chk(lo.exp_rotate_double_tap_reset == 0 && lo.rotate_double_tap_radius_px == 8 &&
+            lo.rotate_double_tap_window_ms == 150, "INI OFF + low values clamp to 8 px / 150 ms");
+        WritePrivateProfileStringW(L"csp_turbo", L"exp_rotate_double_tap_reset", L"1", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"rotate_double_tap_radius_px", L"999", tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"rotate_double_tap_window_ms", L"5000", tmp_ini.c_str());
+        const TurboConfigExt hi = load_config_ext(tmp_ini.c_str());
+        chk(hi.exp_rotate_double_tap_reset == 1 && hi.rotate_double_tap_radius_px == 120 &&
+            hi.rotate_double_tap_window_ms == 900, "INI high values clamp to 120 px / 900 ms");
+        TurboConfig cfg{};
+        TurboConfigExt ext{};
+        ext.exp_rotate_double_tap_reset = 0;
+        ext.rotate_double_tap_radius_px = 64;
+        ext.rotate_double_tap_window_ms = 550;
+        save_config_to_ini(cfg, tmp_ini.c_str(), &ext);
+        const TurboConfigExt rt = load_config_ext(tmp_ini.c_str());
+        chk(rt.exp_rotate_double_tap_reset == 0 && rt.rotate_double_tap_radius_px == 64 &&
+            rt.rotate_double_tap_window_ms == 550, "save -> load round trip keeps OFF / 64 px / 550 ms");
+        ext.rotate_double_tap_radius_px = 4000;
+        ext.rotate_double_tap_window_ms = -7;
+        save_config_to_ini(cfg, tmp_ini.c_str(), &ext);
+        const TurboConfigExt rc = load_config_ext(tmp_ini.c_str());
+        chk(rc.rotate_double_tap_radius_px == 120 && rc.rotate_double_tap_window_ms == 150, "save clamps out-of-range values");
+        DeleteFileW(tmp_ini.c_str());
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring root(exe);
+        for (int up = 0; up < 4 && !root.empty(); ++up) root = root.substr(0, root.find_last_of(L"\\/"));
+        const std::wstring repo_ini = root + L"\\csp_turbo.ini";
+        if (GetFileAttributesW(repo_ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            wchar_t buf[32]{};
+            const bool keys =
+                GetPrivateProfileStringW(L"csp_turbo", L"exp_rotate_double_tap_reset", L"", buf, 32, repo_ini.c_str()) > 0 &&
+                GetPrivateProfileStringW(L"csp_turbo", L"rotate_double_tap_radius_px", L"", buf, 32, repo_ini.c_str()) > 0 &&
+                GetPrivateProfileStringW(L"csp_turbo", L"rotate_double_tap_window_ms", L"", buf, 32, repo_ini.c_str()) > 0;
+            const TurboConfigExt rep = load_config_ext(repo_ini.c_str());
+            chk(keys && rep.exp_rotate_double_tap_reset == 1 && rep.rotate_double_tap_radius_px == 36 &&
+                rep.rotate_double_tap_window_ms == 400, "repo INI ships the ON defaults");
+            const std::wstring bin_ini = root + L"\\bin\\csp_turbo.ini";
+            if (GetFileAttributesW(bin_ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                const TurboConfigExt bin = load_config_ext(bin_ini.c_str());
+                chk(bin.exp_rotate_double_tap_reset == rep.exp_rotate_double_tap_reset &&
+                    bin.rotate_double_tap_radius_px == rep.rotate_double_tap_radius_px &&
+                    bin.rotate_double_tap_window_ms == rep.rotate_double_tap_window_ms, "bin INI mirrors the repo INI");
+            }
+        }
+    }
+    std::printf("  RotateDoubleTap: %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -32994,6 +33200,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_v103_stability_core_tests", run_v103_stability_core_tests());
     fails += report_suite_fails("run_gpu_viewport_areabox_quality_tests", run_gpu_viewport_areabox_quality_tests());
     fails += report_suite_fails("run_scrub_playback_3d_vram_lag_tests", run_scrub_playback_3d_vram_lag_tests());
+    fails += report_suite_fails("run_rotate_double_tap_reset_tests", run_rotate_double_tap_reset_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
