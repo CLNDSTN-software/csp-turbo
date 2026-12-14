@@ -432,12 +432,96 @@ cbuffer CanvasVpCB : register(b0) {
     float4 surround_rgb;
     float4 checker_a;
     float4 checker_b;
-    float4 proof;        // x = proof LUT grid N (0 = off)
+    float4 proof;        // x = proof LUT grid N (0 = off), y = AreaBox width F (texels/px), z = box origin offset
 };
 Texture2D       g_canvas : register(t0);
 Texture2D<uint> g_proof  : register(t1); // 52^3 tetrahedral nodes, 4096-wide R32_UINT (one Lut3DBank slot)
 SamplerState g_sam_tri : register(s0);
 SamplerState g_sam_pt  : register(s1);
+
+float4 sample_areabox_canvas(float u, float v, float F_in, float box_off) {
+    float F = max(F_in, 1e-4f);
+    float bx = u + box_off;
+    float by = v + box_off;
+    float max_x = max(0.5f, geom2.x - 0.5f);
+    float max_y = max(0.5f, geom2.y - 0.5f);
+
+    // Zoom >= 100% (F <= 1.0): exact CSP E70 sub-texel Area-Box in 1 bilinear tap (unrotated & rotated).
+    float4 result = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (F <= 1.0005f) {
+        float ix = floor(bx);
+        float iy = floor(by);
+        float tx = saturate((bx - ix + F - 1.0f) / F);
+        float ty = saturate((by - iy + F - 1.0f) / F);
+        float sx = clamp(ix + 0.5f + tx, 0.5f, max_x);
+        float sy = clamp(iy + 0.5f + ty, 0.5f, max_y);
+        float2 uv = float2((sx - m_row0.w) * geom.z, (sy - m_row1.w) * geom.w);
+        result = g_canvas.SampleLevel(g_sam_tri, uv, 0.0f);
+    } else {
+        // Downscale (1.0 < F <= 3.0 -> covers 100% of CSP E70b flt=257..512): exact 4x4 separable Area-Box
+        // collapsed into 4 Mip-0 bilinear taps (zero Mip-1 trilinear washout, zero pan shimmer).
+        // Deep zoom-out (F > 3.0, rare LOD-capped): step to discrete integer mip with zero trilinear bleed.
+        float mip = 0.0f;
+        float sc  = 1.0f;
+        float inv_w_m = geom.z;
+        float inv_h_m = geom.w;
+        if (F > 3.0f) {
+            uint mw0 = 1u, mh0 = 1u, n_mips = 1u;
+            g_canvas.GetDimensions(0u, mw0, mh0, n_mips);
+            float max_mip = float(max(1u, n_mips) - 1u);
+            mip = min(floor(log2(F * (1.0f / 1.5f))), max_mip);
+            if (mip > 0.0f) {
+                uint mw = 1u, mh = 1u, nm = 1u;
+                g_canvas.GetDimensions(uint(mip), mw, mh, nm);
+                sc = exp2(-mip);
+                inv_w_m = 1.0f / float(max(1u, mw));
+                inv_h_m = 1.0f / float(max(1u, mh));
+            }
+        }
+        float Fm = min(F * sc, 3.0f);
+        float bxm = (bx - m_row0.w) * sc;
+        float bym = (by - m_row1.w) * sc;
+        float lo_x = (0.0f - m_row0.w) * sc + 0.5f;
+        float lo_y = (0.0f - m_row1.w) * sc + 0.5f;
+        float hi_x = max(lo_x, (geom2.x - m_row0.w) * sc - 0.5f);
+        float hi_y = max(lo_y, (geom2.y - m_row1.w) * sc - 0.5f);
+
+        float ix = floor(bxm);
+        float wx0 = 1.0f - (bxm - ix);
+        float rx1 = Fm - wx0;
+        float wx1 = min(1.0f, rx1);
+        float rx2 = rx1 - wx1;
+        float wx2 = min(1.0f, rx2);
+        float wx3 = max(0.0f, rx2 - wx2);
+        float Wa = wx0 + wx1;
+        float Wb = wx2 + wx3;
+        float xa = clamp(ix + 0.5f + wx1 / max(Wa, 1e-6f), lo_x, hi_x);
+        float xb = clamp(ix + 2.5f + ((Wb > 1e-6f) ? (wx3 / Wb) : 0.0f), lo_x, hi_x);
+
+        float iy = floor(bym);
+        float wy0 = 1.0f - (bym - iy);
+        float ry1 = Fm - wy0;
+        float wy1 = min(1.0f, ry1);
+        float ry2 = ry1 - wy1;
+        float wy2 = min(1.0f, ry2);
+        float wy3 = max(0.0f, ry2 - wy2);
+        float Ha = wy0 + wy1;
+        float Hb = wy2 + wy3;
+        float ya = clamp(iy + 0.5f + wy1 / max(Ha, 1e-6f), lo_y, hi_y);
+        float yb = clamp(iy + 2.5f + ((Hb > 1e-6f) ? (wy3 / Hb) : 0.0f), lo_y, hi_y);
+
+        float ua = xa * inv_w_m;
+        float ub = xb * inv_w_m;
+        float va = ya * inv_h_m;
+        float vb = yb * inv_h_m;
+        float4 s00 = g_canvas.SampleLevel(g_sam_tri, float2(ua, va), mip);
+        float4 s10 = g_canvas.SampleLevel(g_sam_tri, float2(ub, va), mip);
+        float4 s01 = g_canvas.SampleLevel(g_sam_tri, float2(ua, vb), mip);
+        float4 s11 = g_canvas.SampleLevel(g_sam_tri, float2(ub, vb), mip);
+        result = (s00 * (Wa * Ha) + s10 * (Wb * Ha) + s01 * (Wa * Hb) + s11 * (Wb * Hb)) * (1.0f / (Fm * Fm));
+    }
+    return result;
+}
 
 uint proof_fetch(uint idx) {
     return g_proof.Load(int3(int(idx & (GP_LUT3D_ATLAS_W - 1u)), int(idx >> 12), 0));
@@ -473,15 +557,7 @@ float4 main(float4 pos : SV_Position) : SV_Target {
     if (checker_b.w > 1.5) {
         return float4(1.0, 1.0, 1.0, 1.0); // blank-white view (+0x1330)
     }
-    float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
-    float u_c = clamp(u + checker_a.w, 0.5, max(0.5, geom2.x - 0.5));
-    float v_c = clamp(v + checker_a.w, 0.5, max(0.5, geom2.y - 0.5));
-    float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
-    float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
-    float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
-    float4 tex = (surround_rgb.w > 0.5)
-        ? g_canvas.SampleLevel(g_sam_pt, uv_raw, 0.0)
-        : g_canvas.SampleGrad(g_sam_tri, uv_tri, ddx_uv, ddy_uv);
+    float4 tex = sample_areabox_canvas(u, v, proof.y, proof.z);
     uint pn = uint(proof.x + 0.5f);
     if (pn >= 2u) {
         // N-4: unpremultiply (a > 1e-4), proof the straight RGB, re-premultiply by alpha.
@@ -510,10 +586,95 @@ cbuffer CanvasVpCB : register(b0) {
     float4 surround_rgb;
     float4 checker_a;
     float4 checker_b;
+    float4 proof;        // y = AreaBox width F (texels/px), z = box origin offset
 };
 Texture2D g_canvas : register(t0);
 SamplerState g_sam_tri : register(s0);
 SamplerState g_sam_pt  : register(s1);
+
+float4 sample_areabox_canvas(float u, float v, float F_in, float box_off) {
+    float F = max(F_in, 1e-4f);
+    float bx = u + box_off;
+    float by = v + box_off;
+    float max_x = max(0.5f, geom2.x - 0.5f);
+    float max_y = max(0.5f, geom2.y - 0.5f);
+
+    // Zoom >= 100% (F <= 1.0): exact CSP E70 sub-texel Area-Box in 1 bilinear tap (unrotated & rotated).
+    float4 result = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (F <= 1.0005f) {
+        float ix = floor(bx);
+        float iy = floor(by);
+        float tx = saturate((bx - ix + F - 1.0f) / F);
+        float ty = saturate((by - iy + F - 1.0f) / F);
+        float sx = clamp(ix + 0.5f + tx, 0.5f, max_x);
+        float sy = clamp(iy + 0.5f + ty, 0.5f, max_y);
+        float2 uv = float2((sx - m_row0.w) * geom.z, (sy - m_row1.w) * geom.w);
+        result = g_canvas.SampleLevel(g_sam_tri, uv, 0.0f);
+    } else {
+        // Downscale (1.0 < F <= 3.0 -> covers 100% of CSP E70b flt=257..512): exact 4x4 separable Area-Box
+        // collapsed into 4 Mip-0 bilinear taps (zero Mip-1 trilinear washout, zero pan shimmer).
+        // Deep zoom-out (F > 3.0, rare LOD-capped): step to discrete integer mip with zero trilinear bleed.
+        float mip = 0.0f;
+        float sc  = 1.0f;
+        float inv_w_m = geom.z;
+        float inv_h_m = geom.w;
+        if (F > 3.0f) {
+            uint mw0 = 1u, mh0 = 1u, n_mips = 1u;
+            g_canvas.GetDimensions(0u, mw0, mh0, n_mips);
+            float max_mip = float(max(1u, n_mips) - 1u);
+            mip = min(floor(log2(F * (1.0f / 1.5f))), max_mip);
+            if (mip > 0.0f) {
+                uint mw = 1u, mh = 1u, nm = 1u;
+                g_canvas.GetDimensions(uint(mip), mw, mh, nm);
+                sc = exp2(-mip);
+                inv_w_m = 1.0f / float(max(1u, mw));
+                inv_h_m = 1.0f / float(max(1u, mh));
+            }
+        }
+        float Fm = min(F * sc, 3.0f);
+        float bxm = (bx - m_row0.w) * sc;
+        float bym = (by - m_row1.w) * sc;
+        float lo_x = (0.0f - m_row0.w) * sc + 0.5f;
+        float lo_y = (0.0f - m_row1.w) * sc + 0.5f;
+        float hi_x = max(lo_x, (geom2.x - m_row0.w) * sc - 0.5f);
+        float hi_y = max(lo_y, (geom2.y - m_row1.w) * sc - 0.5f);
+
+        float ix = floor(bxm);
+        float wx0 = 1.0f - (bxm - ix);
+        float rx1 = Fm - wx0;
+        float wx1 = min(1.0f, rx1);
+        float rx2 = rx1 - wx1;
+        float wx2 = min(1.0f, rx2);
+        float wx3 = max(0.0f, rx2 - wx2);
+        float Wa = wx0 + wx1;
+        float Wb = wx2 + wx3;
+        float xa = clamp(ix + 0.5f + wx1 / max(Wa, 1e-6f), lo_x, hi_x);
+        float xb = clamp(ix + 2.5f + ((Wb > 1e-6f) ? (wx3 / Wb) : 0.0f), lo_x, hi_x);
+
+        float iy = floor(bym);
+        float wy0 = 1.0f - (bym - iy);
+        float ry1 = Fm - wy0;
+        float wy1 = min(1.0f, ry1);
+        float ry2 = ry1 - wy1;
+        float wy2 = min(1.0f, ry2);
+        float wy3 = max(0.0f, ry2 - wy2);
+        float Ha = wy0 + wy1;
+        float Hb = wy2 + wy3;
+        float ya = clamp(iy + 0.5f + wy1 / max(Ha, 1e-6f), lo_y, hi_y);
+        float yb = clamp(iy + 2.5f + ((Hb > 1e-6f) ? (wy3 / Hb) : 0.0f), lo_y, hi_y);
+
+        float ua = xa * inv_w_m;
+        float ub = xb * inv_w_m;
+        float va = ya * inv_h_m;
+        float vb = yb * inv_h_m;
+        float4 s00 = g_canvas.SampleLevel(g_sam_tri, float2(ua, va), mip);
+        float4 s10 = g_canvas.SampleLevel(g_sam_tri, float2(ub, va), mip);
+        float4 s01 = g_canvas.SampleLevel(g_sam_tri, float2(ua, vb), mip);
+        float4 s11 = g_canvas.SampleLevel(g_sam_tri, float2(ub, vb), mip);
+        result = (s00 * (Wa * Ha) + s10 * (Wb * Ha) + s01 * (Wa * Hb) + s11 * (Wb * Hb)) * (1.0f / (Fm * Fm));
+    }
+    return result;
+}
 
 float4 VSMain(uint vid : SV_VertexID) : SV_Position {
     float2 p = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? -3.0 : 1.0);
@@ -534,15 +695,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     if (checker_b.w > 1.5) {
         return float4(1.0, 1.0, 1.0, 1.0);
     }
-    float2 uv_raw = float2((u - m_row0.w) * geom.z, (v - m_row1.w) * geom.w);
-    float u_c = clamp(u + checker_a.w, 0.5, max(0.5, geom2.x - 0.5));
-    float v_c = clamp(v + checker_a.w, 0.5, max(0.5, geom2.y - 0.5));
-    float2 uv_tri = float2((u_c - m_row0.w) * geom.z, (v_c - m_row1.w) * geom.w);
-    float2 ddx_uv = float2(m_row0.x * geom.z, m_row1.x * geom.w);
-    float2 ddy_uv = float2(m_row0.y * geom.z, m_row1.y * geom.w);
-    float4 tex = (surround_rgb.w > 0.5)
-        ? g_canvas.SampleLevel(g_sam_pt, uv_raw, 0.0)
-        : g_canvas.SampleGrad(g_sam_tri, uv_tri, ddx_uv, ddy_uv);
+    float4 tex = sample_areabox_canvas(u, v, proof.y, proof.z);
     if (tex.a < 0.996) {
         uint csz = uint(max(1, (int)geom2.z));
         uint ix = uint(floor(pos.x)) / csz;

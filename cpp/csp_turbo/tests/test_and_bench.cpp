@@ -32560,6 +32560,221 @@ static int run_e82_solid_palette_tests() {
     return fails;
 }
 
+// ============================================================================
+// GPU Viewport Area-Box Line Quality Parity Tests (Pan / Zoom / Rotate)
+// Verifies compiled kVpPS against exact analytic Area-Box integration across
+// downscale (55%, 71%), rotated 100% (45 deg), magnification (150%, 250%),
+// rotated magnification (200% @ 30 deg, half_px_center 0 & 1), and deep zoom-out!
+// ============================================================================
+static int run_gpu_viewport_areabox_quality_tests() {
+    std::printf("=== GPU VIEWPORT AREA-BOX LINE QUALITY PARITY (55%%..250%%, 0/30/45 deg) ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] GpuVpAreaBox: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // Build 64x64 opaque white canvas with crisp 1px vertical, horizontal, and diagonal black ink lines
+    constexpr int32_t kCW = 64, kCH = 64;
+    std::vector<uint32_t> src_px(static_cast<size_t>(kCW) * kCH, 0xFFFFFFFFu);
+    for (int32_t y = 0; y < kCH; ++y) {
+        src_px[static_cast<size_t>(y) * kCW + 20] = 0xFF000000u; // 1px vertical black line at x=20
+        src_px[static_cast<size_t>(y) * kCW + 40] = 0xFF000000u; // 1px vertical black line at x=40
+    }
+    for (int32_t x = 0; x < kCW; ++x) {
+        src_px[static_cast<size_t>(24) * kCW + x] = 0xFF000000u; // 1px horizontal black line at y=24
+        if (x < kCH) src_px[static_cast<size_t>(x) * kCW + x] = 0xFF202020u; // 1px diagonal dark ink
+    }
+
+    auto ref_areabox = [&](double bx, double by, double F) -> std::array<double, 4> {
+        const double x0 = bx, x1 = bx + F;
+        const double y0 = by, y1 = by + F;
+        const int32_t ix0 = static_cast<int32_t>(std::floor(x0));
+        const int32_t ix1 = static_cast<int32_t>(std::floor(x1));
+        const int32_t iy0 = static_cast<int32_t>(std::floor(y0));
+        const int32_t iy1 = static_cast<int32_t>(std::floor(y1));
+        double acc[4]{ 0.0, 0.0, 0.0, 0.0 };
+        double wsum = 0.0;
+        for (int32_t iy = iy0; iy <= iy1; ++iy) {
+            const double wy = std::max(0.0, std::min(y1, static_cast<double>(iy + 1)) - std::max(y0, static_cast<double>(iy)));
+            if (wy <= 0.0) continue;
+            const int32_t cy = std::clamp(iy, 0, kCH - 1);
+            for (int32_t ix = ix0; ix <= ix1; ++ix) {
+                const double wx = std::max(0.0, std::min(x1, static_cast<double>(ix + 1)) - std::max(x0, static_cast<double>(ix)));
+                if (wx <= 0.0) continue;
+                const int32_t cx = std::clamp(ix, 0, kCW - 1);
+                const uint32_t p = src_px[static_cast<size_t>(cy) * kCW + cx];
+                const double w = wx * wy;
+                acc[0] += w * static_cast<double>(p & 0xFFu);
+                acc[1] += w * static_cast<double>((p >> 8) & 0xFFu);
+                acc[2] += w * static_cast<double>((p >> 16) & 0xFFu);
+                acc[3] += w * static_cast<double>((p >> 24) & 0xFFu);
+                wsum += w;
+            }
+        }
+        const double inv = (wsum > 1e-12) ? (1.0 / wsum) : 0.0;
+        return { acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv };
+    };
+
+    HMODULE h11 = LoadLibraryW(L"d3d11.dll");
+    auto fn_create = h11 ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice")) : nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (fn_create) {
+        const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+        if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &ctx))) {
+            dev = nullptr; ctx = nullptr;
+        }
+    }
+    chk(dev && ctx, "WARP D3D11 device created");
+    if (!dev || !ctx) return fails;
+
+    // Create 64x64 canvas texture with full mip chain (for mip-0 vs mip-1 isolation check!)
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kCW; td.Height = kCH; td.MipLevels = 0u; td.ArraySize = 1u;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1u;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    HRESULT hr = dev->CreateTexture2D(&td, nullptr, &tex);
+    if (SUCCEEDED(hr) && tex) {
+        ctx->UpdateSubresource(tex, 0u, nullptr, src_px.data(), kCW * 4u, 0u);
+        hr = dev->CreateShaderResourceView(tex, nullptr, &srv);
+        if (SUCCEEDED(hr) && srv) ctx->GenerateMips(srv);
+    }
+    // Also a 1-mip texture to verify deep zoom-out F>3 safety when n_mips==1
+    D3D11_TEXTURE2D_DESC td1 = td;
+    td1.MipLevels = 1u; td1.BindFlags = D3D11_BIND_SHADER_RESOURCE; td1.MiscFlags = 0u;
+    D3D11_SUBRESOURCE_DATA init1{ src_px.data(), kCW * 4u, 0u };
+    ID3D11Texture2D* tex1 = nullptr;
+    ID3D11ShaderResourceView* srv1 = nullptr;
+    if (SUCCEEDED(dev->CreateTexture2D(&td1, &init1, &tex1)) && tex1) {
+        dev->CreateShaderResourceView(tex1, nullptr, &srv1);
+    }
+    chk(srv && srv1, "test canvas SRVs created");
+
+    if (srv && srv1) {
+        D3D11FlipPresenter pres;
+        pres.debug_borrow_device(dev, ctx);
+
+        struct Case {
+            const char* name;
+            double zoom;
+            double deg;
+            double pan_x;
+            double pan_y;
+            int32_t half_px;
+        };
+        const Case cases[] = {
+            { "55% downscale (E70b flt=465)",          0.55,  0.0,  0.0,  0.0, 1 },
+            { "71% pan phase A (non-pow2 shimmer)",    0.71,  0.0,  0.0,  0.0, 1 },
+            { "71% pan phase B (+0.37px pan)",         0.71,  0.0,  0.37, 0.23, 1 },
+            { "71% pan phase C (+0.73px pan)",         0.71,  0.0,  0.73, 0.61, 1 },
+            { "100% rotated 45 deg (no mip1 bleed)",   1.00, 45.0,  0.0,  0.0, 1 },
+            { "150% magnification (E70 crisp edge)",   1.50,  0.0,  0.0,  0.0, 1 },
+            { "250% magnification (smooth AA edge)",   2.50,  0.0,  0.0,  0.0, 1 },
+            { "200% rotated 30 deg (half_px=1)",       2.00, 30.0,  0.0,  0.0, 1 },
+            { "200% rotated 30 deg (half_px=0)",       2.00, 30.0,  0.0,  0.0, 0 },
+        };
+
+        constexpr int32_t kVW = 64, kVH = 64;
+        const D3D11FlipRect scope{ 0, 0, kVW, kVH };
+        std::vector<uint32_t> gpu_out;
+        double ink_71[3]{};
+        int ink_71_idx = 0;
+
+        for (const auto& c : cases) {
+            const double rad = c.deg * 3.14159265358979323846 / 180.0;
+            const double inv_z = 1.0 / c.zoom;
+            const double cs = std::cos(rad) * inv_z;
+            const double sn = std::sin(rad) * inv_z;
+            GpuViewportFrameParams p{};
+            p.active = true;
+            p.clip_x0 = 0; p.clip_y0 = 0; p.clip_x1 = kVW; p.clip_y1 = kVH;
+            p.origin_x = 0; p.origin_y = 0;
+            p.matrix6[0] =  cs; p.matrix6[1] = -sn; p.matrix6[2] = 32.0 - cs * 32.0 + sn * 32.0 + c.pan_x;
+            p.matrix6[3] =  sn; p.matrix6[4] =  cs; p.matrix6[5] = 32.0 - sn * 32.0 - cs * 32.0 + c.pan_y;
+            p.mip_scale = 1.0; p.zoom_scale = c.zoom; p.dpi_scale = 1.0;
+            p.half_px_center = c.half_px;
+            p.lvl0_w = kCW; p.lvl0_h = kCH;
+            p.ext_w = kCW; p.ext_h = kCH;
+            p.external_canvas_srv = srv;
+            p.surround_rgb[0] = 50; p.surround_rgb[1] = 50; p.surround_rgb[2] = 50;
+
+            const bool ok = pres.debug_render_gpu_vp_overlays_to_bgra(p, scope, gpu_out);
+            chk(ok && gpu_out.size() == static_cast<size_t>(kVW) * kVH, c.name);
+            if (!ok) continue;
+
+            const auto vm = ViewMap::from(p);
+            const double F = vm.texels_per_px();
+            const double box_off = (c.half_px != 0) ? (-0.5 * F) : 0.0;
+            int max_err = 0;
+            int compared = 0;
+            double row_ink = 0.0;
+            for (int32_t py = 4; py < kVH - 4; ++py) {
+                for (int32_t px = 4; px < kVW - 4; ++px) {
+                    double u = 0.0, v = 0.0;
+                    vm.client_to_canvas(static_cast<double>(px), static_cast<double>(py), u, v);
+                    // Interior canvas pixels only (well away from canvas border cutoff)
+                    if (u < 2.0 || u >= kCW - 2.0 || v < 2.0 || v >= kCH - 2.0) continue;
+                    const auto ref = ref_areabox(u + box_off, v + box_off, F);
+                    const uint32_t g = gpu_out[static_cast<size_t>(py) * kVW + px];
+                    const int gb = static_cast<int>(g & 0xFFu);
+                    const int gg = static_cast<int>((g >> 8) & 0xFFu);
+                    const int gr = static_cast<int>((g >> 16) & 0xFFu);
+                    max_err = std::max(max_err, std::abs(gb - static_cast<int>(std::lround(ref[0]))));
+                    max_err = std::max(max_err, std::abs(gg - static_cast<int>(std::lround(ref[1]))));
+                    max_err = std::max(max_err, std::abs(gr - static_cast<int>(std::lround(ref[2]))));
+                    ++compared;
+                    if (c.zoom == 0.71 && py == 12 && u >= 15.0 && u <= 25.0) {
+                        row_ink += (255.0 - static_cast<double>(gr)) / 255.0;
+                    }
+                }
+            }
+            if (c.zoom == 0.71 && ink_71_idx < 3) ink_71[ink_71_idx++] = row_ink;
+            chk(compared > 100 && max_err <= 2, c.name);
+            if (max_err > 2) {
+                std::printf("    case '%s': compared=%d max_err=%d\n", c.name, compared, max_err);
+            }
+        }
+        // Ink conservation across pan phases at 71% zoom (proves zero pan shimmer on 1px vertical line!)
+        const double ink_spread = std::max({ ink_71[0], ink_71[1], ink_71[2] }) -
+                                  std::min({ ink_71[0], ink_71[1], ink_71[2] });
+        chk(ink_71[0] > 0.5 && ink_spread < 0.05,
+            "71% pan ink conservation across fractional phases (zero thin-line shimmer)");
+
+        // Deep zoom-out F=5.0 on 1-mip texture must not blow out or crash
+        {
+            GpuViewportFrameParams p{};
+            p.active = true; p.clip_x1 = kVW; p.clip_y1 = kVH;
+            p.matrix6[0] = 5.0; p.matrix6[4] = 5.0;
+            p.mip_scale = 1.0; p.zoom_scale = 0.2; p.dpi_scale = 1.0; p.half_px_center = 1;
+            p.lvl0_w = kCW; p.lvl0_h = kCH; p.ext_w = kCW; p.ext_h = kCH;
+            p.external_canvas_srv = srv1;
+            const bool ok = pres.debug_render_gpu_vp_overlays_to_bgra(p, scope, gpu_out);
+            const uint32_t cpx = ok ? gpu_out[5u * kVW + 5u] : 0u;
+            const int cr = static_cast<int>((cpx >> 16) & 0xFFu);
+            chk(ok && cr >= 180 && cr <= 255, "F=5.0 deep zoom-out on 1-mip texture stays normalized");
+        }
+
+        pres.debug_unborrow_device();
+    }
+
+    if (srv1) srv1->Release();
+    if (tex1) tex1->Release();
+    if (srv) srv->Release();
+    if (tex) tex->Release();
+    ctx->Release();
+    dev->Release();
+    if (fails == 0) std::printf("  [PASS] GPU Viewport Area-Box parity: all 9 zoom/rotation cases <= 2 LSB + zero pan shimmer\n");
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -32680,6 +32895,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_pan_zoom_rotate_artifacts_r3_tests", run_pan_zoom_rotate_artifacts_r3_tests());
     fails += report_suite_fails("run_slow_gpu_render_fix_tests", run_slow_gpu_render_fix_tests());
     fails += report_suite_fails("run_v103_stability_core_tests", run_v103_stability_core_tests());
+    fails += report_suite_fails("run_gpu_viewport_areabox_quality_tests", run_gpu_viewport_areabox_quality_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
