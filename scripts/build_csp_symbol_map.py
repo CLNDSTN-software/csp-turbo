@@ -100,6 +100,7 @@ SEED_HOOKS = {
     "PWTimeControllBarView::Draw":     (0x302B820, 16),
     "PWTrackListView::ScrollImpl":     (0x323FC30, 15),   # Engine 83 PR 2 (Gate G-TL Q6: 14 B would split mov rbp,rsp)
     "PWTimeLineView::UpdateDirtyFlags": (0x2E02BE0, 14),  # Engine 83 PR 2
+    "PWTimeLineController::OnModelChanged": (0x2DF3870, 15),  # Timeline View Memory (vtable slot 5)
     "PWTimeLinePlayer::dtor":          (0x30EEA90, 15),
     "PWTimeLinePlayer::Start":         (0x30EF3B0, 15),
     "PWTimeLinePlayer::EmitFrame":     (0x30EF7B0, 15),
@@ -253,6 +254,7 @@ SEED_HELPERS = {
     "PWTimeLineModelReader::GetEndFrame":           0x2E35F80,
     "PWTimeLineModelReader::GetFrameIndicatorMode": 0x2E36BC0,
     "PWTimeLineModelReader::GetStartFrame":         0x2E36B00,
+    "PWTrackListView::SetFrameWidth":               0x323F730,
 }
 
 SEED_GLOBALS = {
@@ -276,6 +278,9 @@ RTTI_CLASSES = {
     "PWTimeLineFrame":       b".?AVPWTimeLineFrame@Planeswalker@@",
     "PWBrushTool":           b".?AVPWBrushTool@Planeswalker@@",
     "PWLayerEffectInfo":     b".?AVPWLayerEffectInfo@Planeswalker@@",  # PR 3B: PropID 0x12C payload type check
+    "PWTimeLineController":  b".?AVPWTimeLineController@Planeswalker@@",
+    "PWTimeLineView":        b".?AVPWTimeLineView@Planeswalker@@",
+    "PWTrackListView":       b".?AVPWTrackListView@Planeswalker@@",
 }
 
 RTTI_HOOK_SLOTS = {
@@ -284,6 +289,7 @@ RTTI_HOOK_SLOTS = {
     "PWTimeControllBarView::Draw":      ("PWTimeControllBarView", 45, 16),
     "PWTimeLineLayoutView::Draw":       ("PWTimeLineLayoutView", 45, 21),
     "URLayerListView::Draw":            ("URLayerListView", 45, 16),
+    "PWTimeLineController::OnModelChanged": ("PWTimeLineController", 5, 15),
 }
 
 

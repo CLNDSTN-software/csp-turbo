@@ -1597,6 +1597,8 @@ private:
         // v1.0.4 Experimental (Performance / Animation playback): GPU Timeline renderer, Engine 83
         // (control id appended strictly at end — no TurboFeaturesPanel member added, zero ABI impact)
         kWChkExpGpuTimeline,
+        // v1.0.4 Experimental (Tools / Animation and Timeline): Remember timeline view between tabs
+        kWChkExpTlViewMemory,
     };
 
     enum EditId : int {
@@ -2274,8 +2276,9 @@ private:
                     (ext.feature_temp_loop ? 1 : 0) +
                     (cfg_.feature_playback_scrub ? 1 : 0) +
                     (ext.feature_timeline_folder_click ? 1 : 0) +
-                    (ext.exp_timeline_layer_sel_parity ? 1 : 0);
-                if (begin_section(kWSecAnimTimeline, L"Animation and Timeline", true, kWNone, anim_on, 4, g0)) {
+                    (ext.exp_timeline_layer_sel_parity ? 1 : 0) +
+                    (ext.exp_remember_timeline_view ? 1 : 0);
+                if (begin_section(kWSecAnimTimeline, L"Animation and Timeline", true, kWNone, anim_on, 5, g0)) {
                     const int kx = ix + 14;
                     const int kw = std::max(72, iw - 14);
 
@@ -2339,7 +2342,10 @@ private:
                     add_help(L"Alt opens a folder and its subfolders. Ctrl opens every folder at that level. Same as the Layer palette.", ix, y, iw, 22, 6);
 
                     add_chk(kWChkExpTlLayerSelParity, L"Selecting cels selects their layers", ix, y, iw); y += 20;
-                    add_help(L"Pick several cels on the Timeline and layer commands apply to all of them.", ix, y, iw, 22, 4);
+                    add_help(L"Pick several cels on the Timeline and layer commands apply to all of them.", ix, y, iw, 22, 6);
+
+                    add_chk(kWChkExpTlViewMemory, L"Remember timeline view between tabs", ix, y, iw, true /* experimental */); y += 20;
+                    add_help(L"Restores each tab's timeline scroll and zoom when you switch files.", ix, y, iw, 22, 4);
 
                     end_section(g0);
                 }
@@ -2805,6 +2811,7 @@ private:
             case kWChkExpActionsToast: return live_ext().expanded_actions_toast;
             case kWChkTlFolderClick:   return live_ext().feature_timeline_folder_click;
             case kWChkExpTlLayerSelParity: return live_ext().exp_timeline_layer_sel_parity;
+            case kWChkExpTlViewMemory: return live_ext().exp_remember_timeline_view;
             case kWChkExpSmartFillRetroUnfill: return live_ext().exp_smart_fill_retro_unfill;
             case kWChkSmartFillGapSuggestions: return live_ext().smart_fill_gap_suggestions != 0u;
             case kWChkExpSmartFillQuickUnfill: return live_ext().exp_smart_fill_quick_unfill;
@@ -2995,6 +3002,7 @@ private:
             case kWChkExpActionsToast: if (auto* e = live_ext_mut()) e->expanded_actions_toast    = !e->expanded_actions_toast; break;
             case kWChkTlFolderClick:   if (auto* e = live_ext_mut()) e->feature_timeline_folder_click = !e->feature_timeline_folder_click; break;
             case kWChkExpTlLayerSelParity: if (auto* e = live_ext_mut()) e->exp_timeline_layer_sel_parity = !e->exp_timeline_layer_sel_parity; break;
+            case kWChkExpTlViewMemory: if (auto* e = live_ext_mut()) e->exp_remember_timeline_view = !e->exp_remember_timeline_view; break;
             case kWChkExpSmartFillRetroUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_retro_unfill = !e->exp_smart_fill_retro_unfill; break;
             case kWChkSmartFillGapSuggestions: if (auto* e = live_ext_mut()) e->smart_fill_gap_suggestions = (e->smart_fill_gap_suggestions != 0u) ? 0u : 1u; break;
             case kWChkExpSmartFillQuickUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_quick_unfill = !e->exp_smart_fill_quick_unfill; break;
