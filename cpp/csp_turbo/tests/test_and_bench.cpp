@@ -21238,8 +21238,10 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             const uint64_t h2 = hash_3d_affine_0834_transform(0, c2, -0.0, sm, 10, 20);
             const uint64_t h3 = hash_3d_affine_0834_transform(0, c3, 0.0, sm, 10, 20);
             const uint64_t h_proj = hash_3d_affine_0834_transform(2, c1, 0.0, sm, 10, 20);
-            chk(h1 != 0ULL && h1 == h2 && h1 != h3 && h_proj == 0ULL,
-                "hash_3d_affine_0834_transform matches held poses, canonicalizes -0.0, differentiates motion, rejects mode 2");
+            const uint64_t ch1 = combine_3d_0834_hashes(combine_3d_0834_hashes(0ULL, 1, h1), 2, h1);
+            const uint64_t ch2 = combine_3d_0834_hashes(combine_3d_0834_hashes(0ULL, 1, h1), 2, h3);
+            chk(h1 != 0ULL && h1 == h2 && h1 != h3 && h_proj == 0ULL && ch1 != 0ULL && ch1 != ch2,
+                "hash_3d_affine_0834_transform + combine_3d_0834_hashes handle held poses, nested ancestors, and reject mode 2");
 
             chk(compute_scrub_preview_lod(true, 0u, 3u, true) == 1u &&
                 compute_scrub_preview_lod(true, 0u, 0u, true) == 0u &&
@@ -21247,6 +21249,41 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                 compute_scrub_preview_lod(false, 0u, 3u, true) == 0u &&
                 compute_scrub_preview_lod(true, 2u, 3u, true) == 2u,
                 "compute_scrub_preview_lod drops LOD 0->1 only during Scrub with heavy lazy layers and mip >= 1");
+
+            // Regression test: compute_view_window_for_lod when lod_k > view_mip (Scrub preview LOD 1 at view_mip 0)
+            // MUST compute mip_scale = 0.5 (never negative-shift UB) and produce a non-empty visible tile window.
+            {
+                GpuViewportFrameParams vp{};
+                vp.clip_x0 = 0; vp.clip_y0 = 0; vp.clip_x1 = 1920; vp.clip_y1 = 1080;
+                vp.matrix6[0] = 1.0; vp.matrix6[4] = 1.0; // 100% zoom identity
+                vp.dpi_scale = 1.0; vp.zoom_scale = 1.0;
+                int32_t lw = 0, lh = 0;
+                double ms = 0.0;
+                gp::ViewWindow vw{};
+                compute_view_window_for_lod(vp, 1872, 1322, /*view_mip=*/0u, /*lod_k=*/1u, lw, lh, ms, vw);
+                chk(lw == 936 && lh == 661 && ms == 0.5 && !vw.empty() && vw.lod.k == 1u &&
+                    vw.t0.x == 0 && vw.t0.y == 0 && vw.t1.x == 4 && vw.t1.y == 3,
+                    "compute_view_window_for_lod(view_mip=0, lod_k=1) gives mip_scale=0.5 and non-empty 4x3 LOD1 window");
+                // ViewMap round-trip at ms=0.5: client pixel (200, 100) maps to LOD1 canvas (100.25, 50.25).
+                vp.mip_scale = ms; vp.lvl0_w = lw; vp.lvl0_h = lh; vp.half_px_center = 1;
+                double u = 0.0, v = 0.0;
+                ViewMap::from(vp).client_to_canvas(200.0, 100.0, u, v);
+                chk(std::fabs(u - 100.25) < 1e-6 && std::fabs(v - 50.25) < 1e-6,
+                    "ViewMap::client_to_canvas round-trip exact at Scrub preview mip_scale=0.5");
+                // Finer composite cap (view_mip=2, lod_k=0) still gives mip_scale=4.0.
+                compute_view_window_for_lod(vp, 1872, 1322, /*view_mip=*/2u, /*lod_k=*/0u, lw, lh, ms, vw);
+                chk(lw == 1872 && lh == 1322 && ms == 4.0 && !vw.empty(),
+                    "compute_view_window_for_lod(view_mip=2, lod_k=0) preserves mip_scale=4.0");
+                // Presentable-surface invariant & bilinear gating for ms < 1.0 at >=200% zoom.
+                GpuViewportFrameParams p_null{};
+                p_null.zoom_scale = 2.5; p_null.dpi_scale = 1.0; p_null.matrix6[0] = 0.4; p_null.matrix6[4] = 0.4;
+                p_null.mip_scale = 0.5; p_null.lvl0_w = 936; p_null.lvl0_h = 661;
+                const auto cb_lod1 = D3D11FlipPresenter::build_vp_cb(p_null, 500.0, 400.0, 500.0, 400.0);
+                p_null.mip_scale = 1.0; p_null.lvl0_w = 1872; p_null.lvl0_h = 1322;
+                const auto cb_lod0 = D3D11FlipPresenter::build_vp_cb(p_null, 500.0, 400.0, 500.0, 400.0);
+                chk(!is_vp_params_presentable(p_null) && cb_lod1.surround_rgb[3] == 0.0f && cb_lod0.surround_rgb[3] == 1.0f,
+                    "is_vp_params_presentable rejects null SRV; build_vp_cb uses bilinear for ms=0.5 and nearest for ms=1.0 @ 250%");
+            }
             chk(compute_lazy_mat_budget_ms(2u, false, true, 1u) == 24u &&
                 compute_lazy_mat_budget_ms(2u, true, false, 0u) == 80u &&
                 compute_lazy_mat_budget_ms(2u, false, false, 0u) == 2u &&
