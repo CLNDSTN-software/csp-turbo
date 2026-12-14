@@ -1289,6 +1289,10 @@ public:
     uint64_t              window_refusals()       const noexcept { return window_refusals_; }
     uint64_t              pool_exhausted_frames() const noexcept { return pool_exhausted_frames_; }
     uint64_t              memo_exhausted_frames() const noexcept { return memo_exhausted_frames_; }
+    uint64_t              solid_palette_overflows() const noexcept { return solid_palette_overflows_; }
+    // I-SOLID-PAL test seams: the last built ResampleCS page table + palette.
+    const std::vector<uint32_t>& debug_resample_page_table() const noexcept { return pt_cpu_; }
+    const std::vector<uint32_t>& debug_resample_palette()    const noexcept { return rpal_cpu_; }
     uint32_t              hint_y_strips()         const noexcept { return hint_y_strips_; }
     ID3D11Texture2D*      debug_frame_tex()  const noexcept { return frame_tex_.get(); }
 
@@ -1628,6 +1632,7 @@ public:
             pool_.rollback_pending_memos();
             if (pool_exhausted)       ++pool_exhausted_frames_;
             if (plan_.memo_exhausted) ++memo_exhausted_frames_;
+            if (plan_.solid_palette_exhausted) ++solid_palette_overflows_;
             const bool need_stream_sub = pool_exhausted;
             const int32_t rows = sw.t1.y - sw.t0.y;
             if (rows > 1) {
@@ -1711,6 +1716,7 @@ public:
             pool_.rollback_pending_memos();
             if (strip0_pool_exhausted) ++pool_exhausted_frames_;
             if (plan_.memo_exhausted)  ++memo_exhausted_frames_;
+            if (plan_.solid_palette_exhausted) ++solid_palette_overflows_;
             const bool need_stream_sub = strip0_pool_exhausted;
             const int32_t rows = pre.sub_win.t1.y - pre.sub_win.t0.y;
             const int32_t cols = pre.sub_win.t1.x - pre.sub_win.t0.x;
@@ -1944,6 +1950,7 @@ public:
             pool_.rollback_pending_memos();
             if (pool_exhausted)       ++pool_exhausted_frames_;
             if (plan_.memo_exhausted) ++memo_exhausted_frames_;
+            if (plan_.solid_palette_exhausted) ++solid_palette_overflows_;
             const bool need_stream_sub = pool_exhausted;
             const int32_t rows = sw.t1.y - sw.t0.y;
             if (rows > 1) {
@@ -2121,6 +2128,8 @@ public:
         release_dyn_buf(ops_buf_, ops_srv_, ops_cap_);
         release_dyn_buf(rjobs_buf_, rjobs_srv_, rjobs_cap_);
         release_dyn_buf(pt_buf_, pt_srv_, pt_cap_);
+        release_dyn_buf(rpal_buf_, rpal_srv_, rpal_cap_);
+        release_dyn_buf(tpal_buf_, tpal_srv_, tpal_cap_);
         release_frame_texture();
         plan_ = FramePlan{};
         compile_scratch_.release();
@@ -2132,6 +2141,10 @@ public:
         rjobs_cpu_.clear();          rjobs_cpu_.shrink_to_fit();
         pt_bases_cpu_.clear();       pt_bases_cpu_.shrink_to_fit();
         pt_cpu_.clear();             pt_cpu_.shrink_to_fit();
+        pt_solid_cpu_.clear();       pt_solid_cpu_.shrink_to_fit();
+        rpal_cpu_.clear();           rpal_cpu_.shrink_to_fit();
+        rpal_lookup_.clear();        rpal_lookup_.rehash(0u);
+        rpal_overflow_ = false;
         pack_color_scratch_.clear(); pack_color_scratch_.shrink_to_fit();
         pack_mask_scratch_.clear();  pack_mask_scratch_.shrink_to_fit();
         // Flush deferred D3D11 destructions and trim WDDM backing commit immediately so
@@ -2562,6 +2575,7 @@ private:
             }
         }
         pt_cpu_.assign(std::max<size_t>(1u, total_pt), 0u);
+        pt_solid_cpu_.assign(pt_cpu_.size(), 0u);
 
         auto build_one = [&](size_t i) {
             const auto& pr = jobs[i];
@@ -2572,14 +2586,19 @@ private:
                 return;
             }
             const uint32_t pt_base = pt_bases_cpu_[i];
-            uint32_t solid_bgra = 0u;
             for (int32_t ty = pr.src_ty0; ty <= pr.src_ty1; ++ty) {
                 for (int32_t tx = pr.src_tx0; tx <= pr.src_tx1; ++tx) {
                     if (tx < 0 || ty < 0 || tx >= pr.src_tiles_x || ty >= pr.src_tiles_y) continue;
                     TilePageFacts f = pool_.resolve_color(pr.src_sid, pr.src_lod, TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) });
                     if (f.shift == 0u) {
-                        pt_cpu_[pt_base + static_cast<size_t>(ty * pr.src_tiles_x + tx)] = f.ref.bits;
-                        if (f.ref.kind() == PageKind::Solid) solid_bgra = f.solid_bgra;
+                        const size_t e = pt_base + static_cast<size_t>(ty * pr.src_tiles_x + tx);
+                        // I-SOLID-PAL: per-entry colour; the palette index is assigned in the sequential pass.
+                        if (f.ref.kind() == PageKind::Solid) {
+                            pt_cpu_[e]       = PageRef::solid().bits;
+                            pt_solid_cpu_[e] = f.solid_bgra;
+                        } else {
+                            pt_cpu_[e] = f.ref.bits;
+                        }
                     }
                 }
             }
@@ -2589,7 +2608,6 @@ private:
             jg.src_h           = pr.src_h;
             jg.src_tiles_x     = pr.src_tiles_x;
             jg.src_tiles_y     = pr.src_tiles_y;
-            jg.src_solid_bgra  = solid_bgra;
             fill_resample_job_xform(pr, jg); // flags + inv_m0..inv_m7 (PR 4: projective jobs carry inv_m6/inv_m7)
             rjobs_cpu_[i]      = jg;
         };
@@ -2599,27 +2617,56 @@ private:
         } else {
             for (size_t i = 0u; i < n; ++i) build_one(i);
         }
+
+        // I-SOLID-PAL: sequential dedup of every Solid page-table entry into the resample palette (t6), so a
+        // footprint spanning differently coloured uniform tiles samples each tile's own colour.
+        rpal_cpu_.clear();
+        rpal_lookup_.clear();
+        rpal_overflow_ = false;
+        for (size_t e = 0u; e < pt_cpu_.size(); ++e) {
+            if (PageRef{ pt_cpu_[e] }.kind() != PageKind::Solid) continue;
+            const uint32_t bgra = pt_solid_cpu_[e];
+            auto it = rpal_lookup_.find(bgra);
+            if (it == rpal_lookup_.end()) {
+                if (rpal_cpu_.size() >= kMaxSolidPalette) { rpal_overflow_ = true; break; }
+                it = rpal_lookup_.emplace(bgra, static_cast<uint32_t>(rpal_cpu_.size())).first;
+                rpal_cpu_.push_back(bgra);
+            }
+            pt_cpu_[e] = PageRef::solid(it->second).bits;
+        }
+    }
+
+    // Uploads a solid palette (>= 1 entry so the SRV always exists).
+    bool upload_solid_palette(GpuBuf& buf, ID3D11ShaderResourceView*& srv, uint32_t& cap,
+                              const std::vector<uint32_t>& pal) noexcept {
+        static const uint32_t kZero = 0u;
+        return pal.empty()
+            ? ensure_dyn_sbuf(buf, srv, cap, sizeof(uint32_t), 1u, &kZero)
+            : ensure_dyn_sbuf(buf, srv, cap, sizeof(uint32_t), static_cast<uint32_t>(pal.size()), pal.data());
     }
 
     bool submit_resamples_gpu() noexcept {
         if (rjobs_cpu_.empty()) return true;
+        if (rpal_overflow_) { ++solid_palette_overflows_; return false; } // never alias two colours
         ID3D11UnorderedAccessView* memo_uav = pool_.memo_uav();
         if (!memo_uav) return false;
         if (!ensure_dyn_sbuf(rjobs_buf_, rjobs_srv_, rjobs_cap_, sizeof(ResampleJobGpu), static_cast<uint32_t>(rjobs_cpu_.size()), rjobs_cpu_.data())) return false;
         if (!ensure_dyn_sbuf(pt_buf_, pt_srv_, pt_cap_, sizeof(uint32_t), static_cast<uint32_t>(pt_cpu_.size()), pt_cpu_.data())) return false;
+        if (!upload_solid_palette(rpal_buf_, rpal_srv_, rpal_cap_, rpal_cpu_)) return false;
 
-        ID3D11ShaderResourceView* srvs[6] = {
+        ID3D11ShaderResourceView* srvs[7] = {
             rjobs_srv_, pt_srv_,
-            pool_.src_srv(0u), pool_.src_srv(1u), pool_.src_srv(2u), pool_.src_srv(3u)
+            pool_.src_srv(0u), pool_.src_srv(1u), pool_.src_srv(2u), pool_.src_srv(3u),
+            rpal_srv_
         };
         ctx_->CSSetShader(cs_resample_, nullptr, 0u);
-        ctx_->CSSetShaderResources(0u, 6u, srvs);
+        ctx_->CSSetShaderResources(0u, 7u, srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 1u, &memo_uav, nullptr);
         ctx_->Dispatch(16u, 16u, static_cast<UINT>(rjobs_cpu_.size()));
 
-        ID3D11ShaderResourceView* null_srvs[6]{};
+        ID3D11ShaderResourceView* null_srvs[7]{};
         ID3D11UnorderedAccessView* null_uav = nullptr;
-        ctx_->CSSetShaderResources(0u, 6u, null_srvs);
+        ctx_->CSSetShaderResources(0u, 7u, null_srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
         return true;
     }
@@ -2658,6 +2705,7 @@ private:
 
         if (!ensure_dyn_sbuf(hdr_buf_, hdr_srv_, hdr_cap_, sizeof(TileHdr), static_cast<uint32_t>(hdrs_cpu_.size()), hdrs_cpu_.data())) return false;
         if (!ensure_dyn_sbuf(ops_buf_, ops_srv_, ops_cap_, sizeof(TileOp), static_cast<uint32_t>(plan.ops.size()), plan.ops.data())) return false;
+        if (!upload_solid_palette(tpal_buf_, tpal_srv_, tpal_cap_, plan.solid_palette)) return false; // I-SOLID-PAL (t9)
 
         // Update FrameCB
         D3D11_MAPPED_SUBRESOURCE cb_m{};
@@ -2670,24 +2718,24 @@ private:
         }
 
         sync_lut_gpu(); // PR 2A: rows of newly baked LutBank slots (t7); PR 2B: 3D slots (t8)
-        ID3D11ShaderResourceView* srvs[9] = {
+        ID3D11ShaderResourceView* srvs[10] = {
             hdr_srv_, ops_srv_,
             pool_.src_srv(0u), pool_.src_srv(1u), pool_.src_srv(2u), pool_.src_srv(3u),
-            pool_.mask_srv(), lut_srv_, lut3d_srv_
+            pool_.mask_srv(), lut_srv_, lut3d_srv_, tpal_srv_
         };
         ID3D11UnorderedAccessView* uavs[2] = { memo_uav, frame_uav_ };
 
         ID3D11Buffer* cb = frame_cb_.get();
         ctx_->CSSetShader(cs_tile_vm_, nullptr, 0u);
         ctx_->CSSetConstantBuffers(0u, 1u, &cb);
-        ctx_->CSSetShaderResources(0u, 9u, srvs);
+        ctx_->CSSetShaderResources(0u, 10u, srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, uavs, nullptr);
         ctx_->Dispatch(16u, 16u, static_cast<UINT>(hdrs_cpu_.size()));
 
         // CRITICAL: Unbind ALL SRVs & UAVs immediately so D3D11FlipPresenter never hits SRV/UAV hazard!
-        ID3D11ShaderResourceView* null_srvs[9]{};
+        ID3D11ShaderResourceView* null_srvs[10]{};
         ID3D11UnorderedAccessView* null_uavs[2]{};
-        ctx_->CSSetShaderResources(0u, 9u, null_srvs);
+        ctx_->CSSetShaderResources(0u, 10u, null_srvs);
         ctx_->CSSetUnorderedAccessViews(0u, 2u, null_uavs, nullptr);
         ctx_->CSSetShader(nullptr, nullptr, 0u);
         return true;
@@ -2744,6 +2792,14 @@ private:
     ID3D11ShaderResourceView* pt_srv_    = nullptr;
     uint32_t                  pt_cap_    = 0u;
 
+    // I-SOLID-PAL: ResampleCS palette (t6, rpal_*) and TileVmCS palette (t9, tpal_* = FramePlan::solid_palette).
+    GpuBuf                    rpal_buf_{};
+    ID3D11ShaderResourceView* rpal_srv_  = nullptr;
+    uint32_t                  rpal_cap_  = 0u;
+    GpuBuf                    tpal_buf_{};
+    ID3D11ShaderResourceView* tpal_srv_  = nullptr;
+    uint32_t                  tpal_cap_  = 0u;
+
     // Fixed-capacity FrameWindow (I-WINDOW): allocation <= caps_, origin fw_.t0 at the composite LOD.
     static constexpr uint32_t  kMaxFrameMips = 15u;
     GpuTex                     frame_tex_{};
@@ -2777,6 +2833,11 @@ private:
     std::vector<ResampleJobGpu> rjobs_cpu_;
     std::vector<uint32_t>       pt_bases_cpu_;
     std::vector<uint32_t>       pt_cpu_;
+    std::vector<uint32_t>       pt_solid_cpu_;  // BGRA of Solid pt_cpu_ entries (parallel to pt_cpu_)
+    std::vector<uint32_t>       rpal_cpu_;      // I-SOLID-PAL: resample palette (dedup of pt_solid_cpu_)
+    std::unordered_map<uint32_t, uint32_t> rpal_lookup_;
+    bool                        rpal_overflow_ = false;
+    uint64_t                    solid_palette_overflows_ = 0ULL;
     std::vector<uint32_t>       pack_color_scratch_;
     std::vector<uint8_t>        pack_mask_scratch_;
 };

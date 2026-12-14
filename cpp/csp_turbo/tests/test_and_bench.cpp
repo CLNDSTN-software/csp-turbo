@@ -20349,6 +20349,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             gp::compile_frame(sc, surf_tbl, win, pool_ref, dummy_hist, opt, ref_plan);
 
             gp::CpuPageStore cpu_store{};
+            cpu_store.solid_palette = ref_plan.solid_palette; // I-SOLID-PAL
             for (const auto& op : ref_plan.ops) {
                 for (int q = 0; q < 4; ++q) {
                     gp::PageRef pref{ op.quad[q] };
@@ -20534,6 +20535,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             gp::compile_frame(sc, surf_tbl, win, d_res, d_hist, o_off, d_plan);
 
             gp::CpuPageStore d_store{};
+            d_store.solid_palette = d_plan.solid_palette; // I-SOLID-PAL
             d_store.color_pages[gp::PageRef::make_src(0u, 0u, 0u, 0u).bits] =
                 msrc.map[100ULL].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })];
             d_store.color_pages[gp::PageRef::make_src(0u, 0u, 1u, 0u).bits] =
@@ -20606,6 +20608,7 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
             gp::FramePlan pf_plan{};
             gp::compile_frame(sc, surf_tbl, win, pf_res, pf_hist, o_off, pf_plan);
             gp::CpuPageStore pf_store{};
+            pf_store.solid_palette = pf_plan.solid_palette; // I-SOLID-PAL
             pf_store.color_pages[gp::PageRef::make_src(0u, 0u, 0u, 0u).bits] =
                 msrc.map[100ULL].color_tiles[MockTileDataSource::tkey(gp::Lod{ 0u }, gp::TileXY{ 0, 0 })];
             std::vector<uint32_t> cpu_px;
@@ -21952,6 +21955,7 @@ static int run_e82_pr1c_tests() {
         gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
         if (ref.has_stale) return ~0ULL - 3u;
         gp::CpuPageStore store{};
+        store.solid_palette = ref.solid_palette; // I-SOLID-PAL
         for (const auto& op : ref.ops) {
             for (int q = 0; q < 4; ++q) {
                 const gp::PageRef pr{ op.quad[q] };
@@ -22677,6 +22681,7 @@ static int run_e82_lower_seam_tests() {
         prog.op_begin = 0u;
         prog.op_count = static_cast<uint32_t>(ops.size());
         gp::CpuPageStore store{};
+        store.solid_palette = { 0xFF112233u }; // I-SOLID-PAL: Solid idx 0
         std::vector<uint32_t> px;
         const uint64_t before = gp::g_ref_unknown_op_total.load();
         gp::ref_interpret_tile(prog, ops, store, px);
@@ -23349,6 +23354,7 @@ static int run_e82_pr1b_tests() {
         gp::MemoHistory hist{};
         gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
         gp::CpuPageStore store{};
+        store.solid_palette = ref.solid_palette; // I-SOLID-PAL
         for (const auto& op : ref.ops) {
             for (int q = 0; q < 4; ++q) {
                 const gp::PageRef pr{ op.quad[q] };
@@ -23896,6 +23902,7 @@ static int run_e82_pr1d_tests() {
         gp::FramePlan ref{}; gp::MemoHistory hist{};
         gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
         gp::CpuPageStore store{};
+        store.solid_palette = ref.solid_palette; // I-SOLID-PAL
         for (const auto& op : ref.ops) {
             if (op.op() == gp::OpCode::Colorize) continue; // payload, never page refs (I-QUAD0)
             for (int q = 0; q < 4; ++q) {
@@ -24359,6 +24366,7 @@ static int run_e82_pr1e_tests() {
         gp::FramePlan ref{}; gp::MemoHistory hist{};
         gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
         gp::CpuPageStore store{};
+        store.solid_palette = ref.solid_palette; // I-SOLID-PAL
         for (const auto& op : ref.ops) {
             if (op.op() == gp::OpCode::Colorize) continue;
             for (int q = 0; q < 4; ++q) {
@@ -25396,6 +25404,7 @@ static int run_e82_pr2a_tests() {
             gp::FramePlan ref{}; gp::MemoHistory hist{};
             gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
             gp::CpuPageStore store{};
+            store.solid_palette = ref.solid_palette; // I-SOLID-PAL
             store.lut_rows  = eng.lut_bank().rows();
             store.lut_slots = gp::LutBank::kSlots;
             for (const auto& op : ref.ops) {
@@ -26876,6 +26885,7 @@ static int run_e82_pr2b_tests() {
             gp::FramePlan ref{}; gp::MemoHistory hist{};
             gp::compile_frame(sc, tbl, win, eng.debug_pool(), hist, opt, ref);
             gp::CpuPageStore store{};
+            store.solid_palette = ref.solid_palette; // I-SOLID-PAL
             store.lut_rows = eng.lut_bank().rows(); store.lut_slots = gp::LutBank::kSlots;
             store.lut3d_words = eng.lut3d_bank().words(); store.lut3d_slots = eng.lut3d_bank().slots();
             for (const auto& op : ref.ops) {
@@ -32018,6 +32028,538 @@ static int run_v103_stability_core_tests() {
     return fails;
 }
 
+// ============================================================================
+// Engine 82 Fix A-1: per-frame Solid-colour palette (I-SOLID-PAL)
+// A uniform tile is a zero-VRAM PageKind::Solid page whose colour lives in a per-dispatch palette, so 2+
+// differently coloured uniform tiles in one Path B 2x2 quad or one Path A resample footprint each keep
+// their own colour. Every check compares against a DIRECT reference that reads the source surface pixels
+// (never CpuPageStore / page tables), so a shared single-colour bug in the CPU reference cannot hide.
+// ============================================================================
+namespace e82_solpal {
+
+// Plans against the live pool without touching its memo pool: find_memo always misses (every transformed
+// tile gets a PlannedResample) and reserve_memo hands out unique fake Memo refs, so each PlannedResample
+// maps 1:1 to the Src op that samples it.
+struct PlanOnlyResolver final : public gp::PageResolver {
+    gp::PageResolver& base;
+    uint32_t          next = 0u;
+    explicit PlanOnlyResolver(gp::PageResolver& b) noexcept : base(b) {}
+    gp::TilePageFacts resolve_color(gp::SurfaceId s, gp::Lod l, gp::TileXY t) const noexcept override { return base.resolve_color(s, l, t); }
+    gp::TilePageFacts resolve_mask(gp::SurfaceId s, gp::Lod l, gp::TileXY t) const noexcept override { return base.resolve_mask(s, l, t); }
+    gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+    gp::PageRef reserve_memo(gp::ContentKey) noexcept override {
+        const uint32_t i = next++;
+        return gp::PageRef::make_memo(1u + i / 64u, i % 8u, (i / 8u) % 8u);
+    }
+    bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+};
+
+// Straight BGRA of surface `key` at Level-0 pixel (x, y); 0 outside (== an unoccupied / transparent page).
+inline uint32_t src_px(e82_pr2a::MaskSrc& src, uint64_t key, int32_t w, int32_t h, int32_t x, int32_t y) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return 0u;
+    const auto& v = src.color[key][e82_pr2a::MaskSrc::tkey(0u, static_cast<int16_t>(x >> 8), static_cast<int16_t>(y >> 8))];
+    return v[static_cast<size_t>(y & 255) * 256u + static_cast<size_t>(x & 255)];
+}
+
+} // namespace e82_solpal
+
+static int run_e82_solid_palette_tests() {
+    using e82_pr2a::MaskSrc;
+    using e82_solpal::PlanOnlyResolver;
+    using e82_solpal::src_px;
+    std::printf("=== ENGINE 82 FIX A-1: PER-FRAME SOLID-COLOUR PALETTE (I-SOLID-PAL) ===\n");
+    int fails = 0;
+    char msg[320];
+    auto chk = [&](bool cond, const char* m) {
+        if (!cond) { std::printf("  [FAIL] E82-SOLPAL: %s\n", m); ++fails; }
+    };
+
+    // ---------------- S0: encoding, CPU reference lookup, key stability (pure) ----------------
+    {
+        chk(gp::PageRef::solid().bits == 0x10000000u && gp::PageRef::solid(0x0ABCDEFu).solid_idx() == 0x0ABCDEFu &&
+            gp::PageRef::solid(0x0FFFFFFFu).kind() == gp::PageKind::Solid && gp::PageRef::solid(0x1FFFFFFFu).solid_idx() == 0x0FFFFFFFu,
+            "S0 PageRef::solid(idx) carries a 28-bit palette index under PageKind::Solid");
+        gp::TilePageFacts fa{}, fb{}, fc{};
+        fa.ref = gp::PageRef::solid(0u); fa.solid_bgra = 0xFF336699u;
+        fb.ref = gp::PageRef::solid(7u); fb.solid_bgra = 0xFF336699u;
+        fc.ref = gp::PageRef::solid(0u); fc.solid_bgra = 0xFF336698u;
+        DualHasher128 ha, hb, hc;
+        gp::hash_color_page_fact(ha, fa); gp::hash_color_page_fact(hb, fb); gp::hash_color_page_fact(hc, fc);
+        chk(ha.a == hb.a && ha.b == hb.b, "S0 a Solid page's key ignores its palette index (no index-churn cache misses)");
+        chk(ha.a != hc.a || ha.b != hc.b, "S0 a Solid page's key includes its colour");
+        gp::CpuPageStore st{};
+        st.solid_palette = { 0xFF0000FFu, 0x8000FF00u };
+        chk(st.load_color(gp::PageRef::solid(0u), 3u, 4u) == 0xFF0000FFu && st.load_color(gp::PageRef::solid(1u), 0u, 0u) == 0x8000FF00u &&
+            st.load_color(gp::PageRef::solid(2u), 0u, 0u) == 0u, "S0 CpuPageStore::load_color reads palette[idx] (out of range -> 0)");
+    }
+
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* dctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+            // WARP only: deterministic, and never the owner's display GPU.
+            fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx);
+        }
+    }
+    chk(dev != nullptr && dctx != nullptr, "headless D3D11 WARP device");
+    if (!dev || !dctx) return fails;
+
+    auto seq_for = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+    MaskSrc src;
+    gp::SurfaceTable tbl;
+    std::mt19937 rng(0x50A1u);
+
+    // Surface of tx_n x ty_n tiles; colours[i] (row-major) fills tile i uniformly, 0 = random noise tile.
+    struct Surf { gp::SurfaceId sid{}; uint64_t key = 0ULL; int32_t w = 0, h = 0; };
+    auto make_surface = [&](uint64_t key, int32_t tx_n, int32_t ty_n, const std::vector<uint32_t>& colours) {
+        gp::SurfaceDesc sd{};
+        sd.stable_key = key; sd.num_levels = 1u;
+        sd.levels[0].w = tx_n * 256; sd.levels[0].h = ty_n * 256;
+        sd.levels[0].tiles_x = tx_n; sd.levels[0].tiles_y = ty_n; sd.levels[0].valid = true;
+        sd.levels[0].format_sig = 0x0104u; sd.bbox_x1 = tx_n * 256; sd.bbox_y1 = ty_n * 256;
+        for (int32_t i = 0; i < tx_n * ty_n; ++i) {
+            e82_occ_set(sd, i);
+            std::vector<uint32_t> px(65536u, colours[static_cast<size_t>(i)]);
+            if (colours[static_cast<size_t>(i)] == 0u) {
+                for (auto& v : px) { v = rng(); if ((rng() & 3u) == 0u) v |= 0xFF000000u; }
+            }
+            src.color[key][MaskSrc::tkey(0u, static_cast<int16_t>(i % tx_n), static_cast<int16_t>(i / tx_n))] = std::move(px);
+        }
+        return Surf{ tbl.upsert(sd), key, tx_n * 256, ty_n * 256 };
+    };
+
+    // Opaque + semi-transparent flat colours (BGRA), all distinct.
+    const std::vector<uint32_t> cols_b = { 0xFF2040C0u, 0x80A0E030u, 0xFF10F010u,
+                                           0x40FF8000u, 0xFFC02060u, 0u /* noise */ };
+    const Surf sb = make_surface(0x5A01ULL, 3, 2, cols_b);                   // Path B source (768 x 512)
+    const Surf sa = make_surface(0x5A02ULL, 2, 2, { 0xFF3050D0u, 0xB060F0A0u, 0xFFE0C010u, 0x70208040u }); // Path A
+    const Surf sk = make_surface(0x5A03ULL, 2, 2, { 0xFF808080u, 0xFF101010u, 0x60FFFFFFu, 0xFF0000FFu }); // churn layer
+    const Surf sx = make_surface(0x5A04ULL, 1, 1, { 0xFF00FFFFu });          // toggled single-tile colour
+
+    gp::GpuPlaybackEngine eng;
+    chk(eng.init(dev, dctx, 0x5A00ULL, e82_legacy_budget(256), e82_test_vram()), "engine init (WARP)");
+
+    gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00D0E0F0u; paper.layer_id = 1ULL;
+    const uint32_t paper_acc = gp_blend_pixel(0x00FFFFFFu, 0xFF000000u | paper.paper_bgr, 0u, 256u, 255u, 255u, 1u);
+
+    // Untransformed (Path B) ground truth of the whole canvas: paper + every visible offset raster layer.
+    auto truth_offset = [&](const gp::FrameScene& sc, int32_t cx, int32_t cy) -> uint32_t {
+        uint32_t acc = 0x00FFFFFFu;
+        for (const auto& l : sc.layers) {
+            if (l.kind == gp::NodeKind::Paper) { acc = gp_blend_pixel(acc, 0xFF000000u | l.paper_bgr, 0u, 256u, 255u, 255u, 1u); continue; }
+            if (l.opacity == 0u) continue;
+            const Surf* s = (l.color == sb.sid) ? &sb : (l.color == sk.sid) ? &sk : (l.color == sx.sid) ? &sx : nullptr;
+            if (!s) continue;
+            acc = gp_blend_pixel(acc, src_px(src, s->key, s->w, s->h, cx - l.ox, cy - l.oy), l.blend, l.opacity, 255u, 255u, 1u);
+        }
+        return acc;
+    };
+    auto render_exact = [&](const gp::FrameScene& sc, const gp::ViewWindow& win, const gp::CompileOptions& opt) {
+        gp::FrameResult fr{};
+        for (int k = 0; k < 6; ++k) { fr = eng.render(sc, tbl, win, src, 2000u, opt, false, seq_for); if (!fr.ok || fr.exact) break; }
+        return fr;
+    };
+    // GPU frame vs `truth(cx, cy)` over the canvas part of `win` (LOD 0). Returns mismatching pixels.
+    auto gpu_vs_truth = [&](const gp::ViewWindow& win, auto&& truth) -> uint64_t {
+        std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+        if (!eng.readback_frame_bgra(gpu, rw, rh)) return ~0ULL;
+        const int32_t ox = eng.readback_origin_x(), oy = eng.readback_origin_y();
+        uint64_t bad = 0u;
+        for (int32_t cy = win.t0.y * 256; cy < std::min<int32_t>(win.t1.y * 256, win.canvas_h_lod); ++cy) {
+            for (int32_t cx = win.t0.x * 256; cx < std::min<int32_t>(win.t1.x * 256, win.canvas_w_lod); ++cx) {
+                const int32_t gx = cx - ox, gy = cy - oy;
+                if (gx < 0 || gy < 0 || gx >= rw || gy >= rh) { ++bad; continue; }
+                if (gpu[static_cast<size_t>(gy) * rw + gx] != truth(cx, cy)) ++bad;
+            }
+        }
+        return bad;
+    };
+    // CPU ref_interpret_tile (TileVmCS mirror, palette from the plan) vs `truth` over every program of a fresh plan.
+    auto cpu_vs_truth = [&](const gp::FrameScene& sc, const gp::ViewWindow& win, gp::CompileOptions opt, auto&& truth,
+                            uint32_t& out_quads_multi_solid) -> uint64_t {
+        opt.frame_origin = eng.frame_window().t0;
+        PlanOnlyResolver por(eng.debug_pool());
+        gp::FramePlan ref{}; gp::MemoHistory hist{};
+        gp::compile_frame(sc, tbl, win, por, hist, opt, ref);
+        if (ref.programs.empty() || ref.has_stale) return ~0ULL - 2u;
+        gp::CpuPageStore store{};
+        store.solid_palette = ref.solid_palette;
+        out_quads_multi_solid = 0u;
+        for (const auto& op : ref.ops) {
+            if (op.op() != gp::OpCode::Src) continue;
+            uint32_t cols_in_quad[4]{}; uint32_t n_solid = 0u;
+            for (int q = 0; q < 4; ++q) {
+                const gp::PageRef pr{ op.quad[q] };
+                if (pr.kind() == gp::PageKind::Solid) {
+                    if (pr.solid_idx() >= ref.solid_palette.size()) return ~0ULL - 4u;
+                    const uint32_t c = ref.solid_palette[pr.solid_idx()];
+                    bool seen = false;
+                    for (uint32_t k = 0u; k < n_solid; ++k) seen = seen || (cols_in_quad[k] == c);
+                    if (!seen) cols_in_quad[n_solid++] = c;
+                }
+                gp::PagePool::PageKey pk{};
+                if (pr.kind() == gp::PageKind::Src && !store.color_pages.count(pr.bits)) {
+                    if (!eng.debug_pool().debug_lookup_color_key(pr, pk)) return ~0ULL - 1u;
+                    store.color_pages[pr.bits] = src.color[pk.surface_key][MaskSrc::tkey(pk.lod, pk.tx, pk.ty)];
+                }
+            }
+            if (n_solid >= 2u) ++out_quads_multi_solid;
+        }
+        uint64_t bad = 0u;
+        std::vector<uint32_t> cpu;
+        for (const auto& prog : ref.programs) {
+            gp::ref_interpret_tile(prog, ref.ops, store, cpu);
+            for (uint32_t y = 0u; y < 256u; ++y) {
+                for (uint32_t x = 0u; x < 256u; ++x) {
+                    const int32_t cx = prog.tile.x * 256 + static_cast<int32_t>(x), cy = prog.tile.y * 256 + static_cast<int32_t>(y);
+                    if (cx >= win.canvas_w_lod || cy >= win.canvas_h_lod) continue;
+                    if (cpu[y * 256u + x] != truth(cx, cy)) ++bad;
+                }
+            }
+        }
+        return bad;
+    };
+
+    // ---------------- S1: Path B, non-256-aligned offset, 2..4 solid colours per 2x2 quad ----------------
+    {
+        const gp::ViewWindow win{ gp::Lod{ 0u }, 1024, 768, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 3 } };
+        struct BO { uint8_t blend; uint16_t op; };
+        const BO bos[] = { { 0u, 256u }, { 2u, 180u }, { 0u, 97u } };
+        uint64_t gpu_bad = 0u, cpu_bad = 0u; uint32_t multi = 0u, runs = 0u;
+        for (const BO& bo : bos) {
+            gp::FrameScene sc{}; sc.canvas_w = 1024; sc.canvas_h = 768; sc.doc_id = 0x5A10ULL;
+            gp::LayerState l{}; l.kind = gp::NodeKind::Raster; l.color = sb.sid; l.layer_id = 2ULL;
+            l.ox = 100; l.oy = 60; l.blend = bo.blend; l.opacity = bo.op;
+            sc.layers = { paper, l };
+            const gp::CompileOptions opt{ false, false, false, false };
+            const gp::FrameResult fr = render_exact(sc, win, opt);
+            auto truth = [&](int32_t cx, int32_t cy) { return truth_offset(sc, cx, cy); };
+            const uint64_t g = (fr.ok && fr.exact) ? gpu_vs_truth(win, truth) : ~0ULL;
+            uint32_t m = 0u;
+            const uint64_t c = cpu_vs_truth(sc, win, opt, truth, m);
+            if (g != 0u || c != 0u) std::printf("  [DBG] S1 blend=%u op=%u gpu_bad=%llu cpu_bad=%llu\n", bo.blend, bo.op,
+                                                static_cast<unsigned long long>(g), static_cast<unsigned long long>(c));
+            gpu_bad += (g != 0u) ? 1u : 0u; cpu_bad += (c != 0u) ? 1u : 0u; multi += m; ++runs;
+        }
+        std::snprintf(msg, sizeof(msg), "S1 Path B offset (100, 60): %u quads hold >= 2 different solid colours (the A-1 bug case)", multi);
+        chk(multi >= runs * 2u, msg);
+        chk(gpu_bad == 0u, "S1 Path B GPU TileVmCS == direct per-pixel reference (0 diff, every pixel, 3 blend/opacity combos)");
+        chk(cpu_bad == 0u, "S1 Path B CPU ref_interpret_tile == direct per-pixel reference (0 diff)");
+    }
+
+    // ---------------- S2: Path A affine + projective footprints spanning 2+ solid tiles ----------------
+    {
+        const int32_t cw = 1280, ch = 768;
+        const gp::ViewWindow win{ gp::Lod{ 0u }, cw, ch, gp::TileXY{ 0, 0 }, gp::TileXY{ 5, 3 } };
+        auto fetch_a = [&](int32_t x, int32_t y) -> uint32_t { return src_px(src, sa.key, sa.w, sa.h, x, y); };
+        struct Case { const char* name; bool homog; bool nearest; };
+        const Case cases[] = { { "affine rot90 (Keys)", false, false },
+                               { "projective (Keys)", true, false },
+                               { "projective (nearest)", true, true } };
+        for (const Case& cs : cases) {
+            gp::FrameScene sc{}; sc.canvas_w = cw; sc.canvas_h = ch; sc.doc_id = 0x5A20ULL;
+            gp::LayerState l{}; l.kind = gp::NodeKind::Raster; l.color = sa.sid; l.layer_id = 3ULL; l.opacity = 256u;
+            if (!cs.homog) {
+                // canvas = M * local: 90 degree rotation + half-pixel / quarter-pixel shift (exact floats, Keys mixes tiles).
+                sc.affines.push_back(LayerAffine2x3{ 0.0, -1.0, 600.5, 1.0, 0.0, 100.25 });
+                l.flags = gp::kNodeHasAffine; l.affine_idx = 0u;
+            } else {
+                const double sqx[4] = { 0.0, 512.0, 512.0, 0.0 }, sqy[4] = { 0.0, 0.0, 512.0, 512.0 };
+                const double dqx[4] = { 140.0, 1150.0, 1010.0, 230.0 }, dqy[4] = { 40.0, 110.0, 730.0, 690.0 };
+                gp::LayerHomography3x3 fwd{};
+                chk(gp::homography_from_quads(sqx, sqy, dqx, dqy, fwd), "S2 homography_from_quads");
+                sc.homographies.push_back(fwd);
+                l.flags = static_cast<uint8_t>(gp::kNodeHasHomography | (cs.nearest ? gp::kNodeResampleNearest : 0u));
+                l.homog_idx = 0u;
+            }
+            sc.layers = { paper, l };
+            const gp::CompileOptions opt{ false, false, false, false };
+            const gp::FrameResult fr = render_exact(sc, win, opt);
+
+            // Direct reference: the planned job transform of each tile sampled straight from the source pixels.
+            gp::CompileOptions popt = opt; popt.frame_origin = eng.frame_window().t0;
+            PlanOnlyResolver por(eng.debug_pool());
+            gp::FramePlan pl{}; gp::MemoHistory hist{};
+            gp::compile_frame(sc, tbl, win, por, hist, popt, pl);
+            std::vector<uint32_t> truth(static_cast<size_t>(cw) * ch, paper_acc);
+            uint32_t jobs = 0u, multi_solid_jobs = 0u;
+            for (const auto& prog : pl.programs) {
+                for (uint32_t k = 0u; k < prog.op_count; ++k) {
+                    const gp::TileOp& op = pl.ops[prog.op_begin + k];
+                    const gp::PageRef q0{ op.quad[0] };
+                    if (op.op() != gp::OpCode::Src || q0.kind() != gp::PageKind::Memo) continue;
+                    const gp::PlannedResample* pr = nullptr;
+                    for (const auto& r : pl.resamples) if (r.dst_memo == q0) pr = &r;
+                    if (!pr) continue;
+                    gp::ResampleJobGpu jg{};
+                    gp::fill_resample_job_xform(*pr, jg);
+                    jg.src_w = pr->src_w; jg.src_h = pr->src_h; jg.src_tiles_x = pr->src_tiles_x; jg.src_tiles_y = pr->src_tiles_y;
+                    ++jobs;
+                    uint32_t cset[4]{}; uint32_t nc = 0u;
+                    for (int32_t ty = pr->src_ty0; ty <= pr->src_ty1; ++ty)
+                        for (int32_t tx = pr->src_tx0; tx <= pr->src_tx1; ++tx) {
+                            if (tx < 0 || ty < 0 || tx >= 2 || ty >= 2) continue;
+                            const uint32_t c = fetch_a(tx * 256, ty * 256);
+                            bool seen = false;
+                            for (uint32_t i = 0u; i < nc; ++i) seen = seen || (cset[i] == c);
+                            if (!seen && nc < 4u) cset[nc++] = c;
+                        }
+                    if (nc >= 2u) ++multi_solid_jobs;
+                    for (uint32_t y = 0u; y < 256u; ++y) {
+                        for (uint32_t x = 0u; x < 256u; ++x) {
+                            const int32_t cx = prog.tile.x * 256 + static_cast<int32_t>(x), cy = prog.tile.y * 256 + static_cast<int32_t>(y);
+                            if (cx >= cw || cy >= ch) continue;
+                            const uint32_t res = gp::resample_pixel_ref(jg, x, y, fetch_a);
+                            truth[static_cast<size_t>(cy) * cw + cx] = gp_blend_pixel(paper_acc, res, 0u, 256u, 255u, 255u, 1u);
+                        }
+                    }
+                }
+            }
+            // GPU frame vs reference. Pixels whose sample lies inside ONE uniform tile must be bit-exact (a wrong
+            // palette colour shows up there as a whole-tile error); pixels mixing two tiles' colours may differ by
+            // the WARP-vs-C++ float rounding of the Keys weights (<= 1 LSB, as T13-2).
+            std::vector<uint32_t> gpu; int32_t rw = 0, rh = 0;
+            const bool rb = fr.ok && fr.exact && eng.readback_frame_bgra(gpu, rw, rh);
+            const int32_t gox = eng.readback_origin_x(), goy = eng.readback_origin_y();
+            uint64_t exact = 0u, total = 0u, beyond_1lsb = 0u, interior = 0u, interior_bad = 0u, flips = 0u;
+            const gp::LayerHomography3x3* hf = cs.homog ? &sc.homographies[0] : nullptr;
+            gp::LayerHomography3x3 hinv{};
+            if (hf) hf->invert(hinv);
+            for (int32_t cy = 0; cy < ch && rb; ++cy) {
+                for (int32_t cx = 0; cx < cw; ++cx) {
+                    const int32_t gx = cx - gox, gy = cy - goy;
+                    if (gx < 0 || gy < 0 || gx >= rw || gy >= rh) { ++beyond_1lsb; continue; }
+                    const uint32_t g = gpu[static_cast<size_t>(gy) * rw + gx], t = truth[static_cast<size_t>(cy) * cw + cx];
+                    ++total;
+                    // Source position (double) of this canvas pixel center.
+                    double lx = 0.0, ly = 0.0;
+                    if (hf) { double lw = 0.0; if (!hinv.map_point(cx + 0.5, cy + 0.5, lx, ly, lw) || lw <= 0.0) lx = ly = -1e9; }
+                    else    { lx = (cy + 0.5) - 100.25; ly = 600.5 - (cx + 0.5); }
+                    const double m = cs.nearest ? 1.0 : 3.0; // Keys footprint reaches 2 px beyond the sample
+                    const bool in_src = lx >= m && ly >= m && lx <= 512.0 - m && ly <= 512.0 - m;
+                    const bool near_seam = std::abs(lx - 256.0) < m || std::abs(ly - 256.0) < m;
+                    const bool is_interior = in_src && !near_seam;
+                    if (is_interior) ++interior;
+                    if (g == t) { ++exact; continue; }
+                    if (is_interior) ++interior_bad;
+                    if (((g >> 24) == 0u) != ((t >> 24) == 0u)) { ++flips; continue; }
+                    uint32_t md = 0u;
+                    for (int k = 0; k < 4; ++k) {
+                        const int32_t a = static_cast<int32_t>((g >> (8 * k)) & 0xFFu), b = static_cast<int32_t>((t >> (8 * k)) & 0xFFu);
+                        md = std::max<uint32_t>(md, static_cast<uint32_t>(std::abs(a - b)));
+                    }
+                    if (md > (cs.nearest ? 0u : 1u)) ++beyond_1lsb;
+                }
+            }
+            // CPU reference through the engine's actual ResampleCS page table + palette: every Solid entry must
+            // decode to one of this surface's flat colours, and >= 2 distinct colours must be live in one dispatch.
+            const auto& ptab = eng.debug_resample_page_table();
+            const auto& rpal = eng.debug_resample_palette();
+            uint32_t solid_entries = 0u, bad_entries = 0u;
+            for (uint32_t e : ptab) {
+                const gp::PageRef r{ e };
+                if (r.kind() != gp::PageKind::Solid) continue;
+                ++solid_entries;
+                const uint32_t c = (r.solid_idx() < rpal.size()) ? rpal[r.solid_idx()] : 0xDEADBEEFu;
+                if (c != 0xFF3050D0u && c != 0xB060F0A0u && c != 0xFFE0C010u && c != 0x70208040u) ++bad_entries;
+            }
+            std::printf("  [INFO] S2 %s: %u jobs (%u span >= 2 solid tiles), %llu px exact %llu, interior %llu (bad %llu), "
+                        "boundary >tol %llu, flips %llu, resample palette %zu, solid pt entries %u\n",
+                        cs.name, jobs, multi_solid_jobs, static_cast<unsigned long long>(total), static_cast<unsigned long long>(exact),
+                        static_cast<unsigned long long>(interior), static_cast<unsigned long long>(interior_bad),
+                        static_cast<unsigned long long>(beyond_1lsb), static_cast<unsigned long long>(flips), rpal.size(), solid_entries);
+            std::snprintf(msg, sizeof(msg), "S2 %s: rendered exact, >= 1 resample footprint spans >= 2 differently coloured solid tiles", cs.name);
+            chk(rb && jobs > 0u && multi_solid_jobs > 0u, msg);
+            std::snprintf(msg, sizeof(msg), "S2 %s: GPU == direct reference on every single-tile (interior) pixel (0 diff)", cs.name);
+            chk(rb && interior > 100000u && interior_bad == 0u, msg);
+            std::snprintf(msg, sizeof(msg), "S2 %s: tile-seam pixels within %s of the reference, alpha flips <= 0.1%%", cs.name,
+                          cs.nearest ? "0 LSB (or the neighbour texel)" : "1 LSB");
+            chk(rb && beyond_1lsb * 1000u <= total && flips * 1000u <= total && exact * 100u >= total * 99u, msg);
+            std::snprintf(msg, sizeof(msg), "S2 %s: ResampleCS page table resolves every Solid entry through the palette (%zu colours)", cs.name, rpal.size());
+            chk(solid_entries > 0u && bad_entries == 0u && rpal.size() >= 2u, msg);
+        }
+        // Exact CPU mirror: resample_pixel_ref through a palette page table (emulating fetch_src_xy) == direct.
+        {
+            std::vector<uint32_t> pt(4u), pal;
+            for (int32_t t = 0; t < 4; ++t) {
+                const uint32_t c = fetch_a((t % 2) * 256, (t / 2) * 256);
+                pt[static_cast<size_t>(t)] = gp::PageRef::solid(static_cast<uint32_t>(pal.size())).bits;
+                pal.push_back(c);
+            }
+            auto fetch_pal = [&](int32_t x, int32_t y) -> uint32_t {
+                if (x < 0 || y < 0 || x >= 512 || y >= 512) return 0u;
+                const gp::PageRef r{ pt[static_cast<size_t>((y >> 8) * 2 + (x >> 8))] };
+                return (r.kind() == gp::PageKind::Solid && r.solid_idx() < pal.size()) ? pal[r.solid_idx()] : 0u;
+            };
+            gp::ResampleJobGpu jg{};
+            jg.inv_m0 = 0.83f; jg.inv_m1 = -0.41f; jg.inv_m2 = 180.3f; jg.inv_m3 = 0.37f; jg.inv_m4 = 0.91f; jg.inv_m5 = 40.7f;
+            jg.src_w = 512; jg.src_h = 512; jg.src_tiles_x = 2; jg.src_tiles_y = 2;
+            uint64_t d = 0u;
+            for (uint32_t f = 0u; f < 2u; ++f) {
+                jg.flags = f ? gp::kResampleFlagNearest : 0u;
+                for (uint32_t y = 0u; y < 256u; ++y)
+                    for (uint32_t x = 0u; x < 256u; ++x)
+                        if (gp::resample_pixel_ref(jg, x, y, fetch_pal) != gp::resample_pixel_ref(jg, x, y, fetch_a)) ++d;
+            }
+            chk(d == 0u, "S2 CPU ResampleCS mirror: palette page table == direct source on every pixel (Keys + nearest)");
+        }
+    }
+
+    // ---------------- S3: tile-skip / prefix-memo stability under palette index churn ----------------
+    {
+        const int32_t cw = 1024, ch = 768;
+        const gp::ViewWindow win{ gp::Lod{ 0u }, cw, ch, gp::TileXY{ 0, 0 }, gp::TileXY{ 4, 3 } };
+        // Base stack (identical every frame): 3 offset multi-solid layers -> >= 6 ops per tile (prefix memo).
+        gp::LayerState b1{}; b1.kind = gp::NodeKind::Raster; b1.color = sb.sid; b1.ox = 100; b1.oy = 60;  b1.layer_id = 11ULL;
+        gp::LayerState b2{}; b2.kind = gp::NodeKind::Raster; b2.color = sk.sid; b2.ox = 300; b2.oy = 200; b2.layer_id = 12ULL; b2.opacity = 200u;
+        gp::LayerState b3{}; b3.kind = gp::NodeKind::Raster; b3.color = sb.sid; b3.ox = -37; b3.oy = 170; b3.layer_id = 13ULL; b3.blend = 2u;
+        // Toggled: a unique colour in canvas tile (0, 0) only (shifts every later tile's frame palette indices).
+        gp::LayerState tg{}; tg.kind = gp::NodeKind::Raster; tg.color = sx.sid; tg.ox = 0; tg.oy = 0; tg.layer_id = 14ULL;
+        // Changing top layer over canvas tile (1, 1) only (forces that tile to re-dispatch over a stable prefix).
+        gp::LayerState top{}; top.kind = gp::NodeKind::Raster; top.color = sx.sid; top.ox = 256; top.oy = 256; top.layer_id = 15ULL; top.blend = 2u;
+        auto scene_for = [&](uint32_t f) {
+            gp::FrameScene sc{}; sc.canvas_w = cw; sc.canvas_h = ch; sc.doc_id = 0x5A30ULL;
+            gp::LayerState t = tg;  t.opacity = (f & 1u) ? 256u : 0u;
+            gp::LayerState u = top; u.opacity = static_cast<uint16_t>(120u + (f & 1u));
+            sc.layers = { paper, b1, b2, b3, t, u };
+            return sc;
+        };
+
+        // Planner level: the same tile compiled with and without the toggled colour has identical keys although
+        // its Solid palette indices differ (index churn proven, cache keys unaffected).
+        {
+            const gp::CompileOptions opt{ true, true, true, false };
+            PlanOnlyResolver pa(eng.debug_pool()), pb(eng.debug_pool());
+            gp::FramePlan p_on{}, p_off{}; gp::MemoHistory h_on{}, h_off{};
+            // Warm the pool so every tile is resident (one exact frame).
+            const gp::FrameResult fr0 = render_exact(scene_for(1u), win, gp::CompileOptions{ false, false, false, false });
+            chk(fr0.ok && fr0.exact, "S3 warm-up frame exact");
+            gp::compile_frame(scene_for(1u), tbl, win, pa, h_on, opt, p_on);
+            gp::compile_frame(scene_for(0u), tbl, win, pb, h_off, opt, p_off);
+            uint32_t same_key_tiles = 0u, churned_tiles = 0u, compared = 0u, colour_mismatch = 0u;
+            for (const auto& a : p_on.programs) {
+                if ((a.tile.x == 0 && a.tile.y == 0) || (a.tile.x == 1 && a.tile.y == 1)) continue; // tiles that really change
+                for (const auto& b : p_off.programs) {
+                    if (!(b.tile == a.tile)) continue;
+                    ++compared;
+                    if (a.root_key == b.root_key) ++same_key_tiles;
+                    bool churn = false;
+                    for (uint32_t k = 0u; k < std::min(a.op_count, b.op_count); ++k) {
+                        const gp::TileOp& oa = p_on.ops[a.op_begin + k];
+                        const gp::TileOp& ob = p_off.ops[b.op_begin + k];
+                        for (int q = 0; q < 4 && oa.op() == gp::OpCode::Src; ++q) {
+                            const gp::PageRef ra{ oa.quad[q] }, rb{ ob.quad[q] };
+                            if (ra.kind() == gp::PageKind::Solid && rb.kind() == gp::PageKind::Solid) {
+                                if (ra.solid_idx() != rb.solid_idx()) churn = true;
+                                if (ra.solid_idx() >= p_on.solid_palette.size() || rb.solid_idx() >= p_off.solid_palette.size() ||
+                                    p_on.solid_palette[ra.solid_idx()] != p_off.solid_palette[rb.solid_idx()]) ++colour_mismatch;
+                            }
+                        }
+                    }
+                    if (churn) ++churned_tiles;
+                }
+            }
+            std::snprintf(msg, sizeof(msg), "S3 planner: %u/%u unchanged tiles keep identical root keys; %u of them had their Solid palette indices shifted",
+                          same_key_tiles, compared, churned_tiles);
+            chk(compared >= 8u && same_key_tiles == compared && churned_tiles > 0u, msg);
+            chk(colour_mismatch == 0u, "S3 planner: shifted indices still resolve to the same colours");
+        }
+
+        // Engine level: frames alternate the toggle; every frame is bit-exact, unchanged tiles are root-skipped and
+        // the re-dispatched tile (1, 1) loads its stable prefix from the prefix memo.
+        {
+            const gp::CompileOptions opt{ true, true, true, false };
+            uint64_t bad_frames = 0u;
+            uint32_t late_frames = 0u, late_skip_ok = 0u, late_prefix_hits = 0u;
+            for (uint32_t f = 0u; f < 10u; ++f) {
+                const gp::FrameScene sc = scene_for(f);
+                const gp::FrameResult fr = render_exact(sc, win, opt);
+                auto truth = [&](int32_t cx, int32_t cy) { return truth_offset(sc, cx, cy); };
+                const uint64_t g = (fr.ok && fr.exact) ? gpu_vs_truth(win, truth) : ~0ULL;
+                if (g != 0u) {
+                    ++bad_frames;
+                    std::printf("  [DBG] S3 frame %u: ok=%d exact=%d bad=%llu\n", f, fr.ok ? 1 : 0, fr.exact ? 1 : 0, static_cast<unsigned long long>(g));
+                }
+                if (f >= 4u) {
+                    ++late_frames;
+                    // 12 window tiles: only (0, 0) and (1, 1) change content.
+                    if (fr.stats.tiles_skipped >= 10u && fr.stats.tiles_dispatched <= 2u) ++late_skip_ok;
+                    if (fr.stats.prefix_memo_hits >= 1u) ++late_prefix_hits;
+                }
+            }
+            std::snprintf(msg, sizeof(msg), "S3 engine: %u/%u late frames root-skip every unchanged tile; %u/%u late frames hit the prefix memo",
+                          late_skip_ok, late_frames, late_prefix_hits, late_frames);
+            chk(bad_frames == 0u, "S3 engine: 10 alternating frames (palette indices shift every frame) all bit-exact vs the direct reference");
+            chk(late_frames > 0u && late_skip_ok == late_frames && late_prefix_hits == late_frames, msg);
+            chk(eng.solid_palette_overflows() == 0u, "S3 no solid palette overflow");
+        }
+    }
+
+    // ---------------- S4: palette overflow refuses the plan (never aliases two colours) ----------------
+    {
+        // Pure merge path: kMaxSolidPalette + 1 distinct colours spread over tiles must set
+        // solid_palette_exhausted (=> memo_exhausted) instead of emitting a wrapped index.
+        struct ManySolid final : public gp::PageResolver {
+            gp::TilePageFacts resolve_color(gp::SurfaceId sid, gp::Lod, gp::TileXY t) const noexcept override {
+                const uint32_t sid_v = static_cast<uint32_t>(sid.v);
+                gp::TilePageFacts f{};
+                f.ref = gp::PageRef::solid(); f.is_uniform = true; f.is_opaque = true;
+                // Injective per (layer surface, tile): 6 layers x 110 x 110 touched tiles > kMaxSolidPalette colours.
+                f.solid_bgra = 0xFF000000u | ((sid_v & 0xFu) << 20) |
+                               (static_cast<uint32_t>(static_cast<uint16_t>(t.y)) * 256u + static_cast<uint32_t>(static_cast<uint16_t>(t.x)));
+                f.pixel_hash = 0x5000000000000000ULL ^ f.solid_bgra;
+                return f;
+            }
+            gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override { return gp::TilePageFacts{}; }
+            gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+            gp::PageRef reserve_memo(gp::ContentKey) noexcept override { return gp::PageRef::make_memo(1u, 0u, 0u); }
+            bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+        } many;
+        // Six 112 x 112-tile layers at odd offsets under a 110 x 110-tile window: each window tile touches 6 x 4
+        // source tiles; 6 x 110 x 110 = 72600 distinct colours > kMaxSolidPalette (65536).
+        gp::SurfaceTable big;
+        constexpr int kLayers = 6;
+        gp::SurfaceId bids[kLayers]{};
+        for (int k = 0; k < kLayers; ++k) {
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0x5A40ULL + static_cast<uint64_t>(k); sd.num_levels = 1u;
+            sd.levels[0].w = 112 * 256; sd.levels[0].h = 112 * 256; sd.levels[0].tiles_x = 112; sd.levels[0].tiles_y = 112;
+            sd.levels[0].valid = true; sd.levels[0].format_sig = 0x0104u; sd.bbox_x1 = 112 * 256; sd.bbox_y1 = 112 * 256;
+            sd.occ = gp::OccPyramid::from_fn(112, 112, [](int32_t, int32_t) { return true; });
+            bids[k] = big.upsert(sd);
+        }
+        chk(bids[0].v != bids[kLayers - 1].v, "S4 distinct surfaces");
+        gp::FrameScene sc{}; sc.canvas_w = 110 * 256; sc.canvas_h = 110 * 256; sc.doc_id = 0x5A41ULL;
+        for (int k = 0; k < kLayers; ++k) {
+            gp::LayerState l{}; l.kind = gp::NodeKind::Raster; l.color = bids[k];
+            l.ox = 5 + 7 * k; l.oy = 31 - 3 * k; l.layer_id = 2ULL + static_cast<uint64_t>(k); l.opacity = static_cast<uint16_t>(256 - 10 * k);
+            sc.layers.push_back(l);
+        }
+        const gp::ViewWindow w_big{ gp::Lod{ 0u }, sc.canvas_w, sc.canvas_h, gp::TileXY{ 0, 0 }, gp::TileXY{ 110, 110 } };
+        const gp::ViewWindow w_small{ gp::Lod{ 0u }, sc.canvas_w, sc.canvas_h, gp::TileXY{ 0, 0 }, gp::TileXY{ 8, 8 } };
+        gp::FramePlan pbig{}, psmall{}; gp::MemoHistory h1{}, h2{};
+        const gp::CompileOptions opt{ false, false, false, false };
+        gp::compile_frame(sc, big, w_big, many, h1, opt, pbig);
+        gp::compile_frame(sc, big, w_small, many, h2, opt, psmall);
+        bool idx_ok = !psmall.solid_palette.empty();
+        for (const auto& op : psmall.ops)
+            for (uint32_t q = 0u; q < gp::op_color_quad_count(op.op()); ++q) {
+                const gp::PageRef r{ op.quad[q] };
+                if (r.kind() == gp::PageKind::Solid && r.solid_idx() >= psmall.solid_palette.size()) idx_ok = false;
+            }
+        chk(pbig.solid_palette_exhausted && pbig.memo_exhausted && pbig.solid_palette.size() <= gp::kMaxSolidPalette,
+            "S4 > kMaxSolidPalette distinct colours -> plan refused (memo_exhausted: the engine splits the window)");
+        chk(!psmall.solid_palette_exhausted && !psmall.memo_exhausted && idx_ok,
+            "S4 a smaller sub-window fits the palette and every Solid index is in range");
+    }
+
+    eng.release_all();
+    dctx->Release();
+    dev->Release();
+    return fails;
+}
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -32044,6 +32586,13 @@ int main(int argc, char** argv) {
             std::printf(f4 == 0 ? "ALL E82 PR 4 TESTS PASSED\n" : "E82 PR 4: %d failures\n", f4);
             pool.shutdown();
             return f4 == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--e82-solpal") == 0) { // Engine 82 Fix A-1 solid palette suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fsp = report_suite_fails("run_e82_solid_palette_tests", run_e82_solid_palette_tests());
+            std::printf(fsp == 0 ? "ALL E82 SOLID PALETTE TESTS PASSED\n" : "E82 SOLID PALETTE: %d failures\n", fsp);
+            pool.shutdown();
+            return fsp == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--e82-pr3b") == 0) { // Engine 82 PR 3B ProxyFx suite alone (fast iteration)
             std::printf("=== csp_turbo_tests --e82-pr3b ===\n");
@@ -32118,6 +32667,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr3a_tests", run_e82_pr3a_tests());
     fails += report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
     fails += report_suite_fails("run_e82_pr4_homography_tests", run_e82_pr4_homography_tests());
+    fails += report_suite_fails("run_e82_solid_palette_tests", run_e82_solid_palette_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
