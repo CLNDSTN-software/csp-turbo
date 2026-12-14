@@ -180,6 +180,28 @@ struct ProofProbeFns {
 };
 static constexpr uint32_t kProofProbeMaxPx = 8192u;
 
+// PR 3A (Gate G5 §2a, C5): PWOffscreen tile-storage release helpers. PWOffscreen::ClearRect (0x14345EF40)
+// only memsets allocated tiles and never frees a slab; these are the calls that actually drop storage.
+//   ReleaseTile      0x1434518D0  void (PWOffscreen*, int tile_idx): no-op while another thread's rect lock
+//                                 overlaps the tile; else TileEntry::Release (unlock, reset [te+0x38], Notify).
+//   ReleaseAllTiles  0x143451A80  void (PWOffscreen*): no-op while ANY TileAcc rect lock is live (+0x118 != +0x120).
+//   GetTileIdx       0x1434522A0  int (PWOffscreen*, int x, int y)  pixel coords -> tile index.
+//   IsTileAllocated  0x143454000  int (PWOffscreen*, int x, int y)  [te+0x38] != 0.
+// Bound for the future ProxyCb20 / ProxyFx scratch cleanup. CspSandbox only ever releases tiles of
+// offscreens IT owns (its private scratch): CSP layer caches are never released (undo COW snapshots share
+// tile storage by refcount, and the lazy rung relies on CSP's own tile validity).
+struct TileReleaseFns {
+    using ReleaseTileFn     = void(__fastcall*)(void* off, int32_t tile_idx);
+    using ReleaseAllTilesFn = void(__fastcall*)(void* off);
+    using GetTileIdxFn      = int32_t(__fastcall*)(void* off, int32_t x, int32_t y);
+    using IsTileAllocFn     = int32_t(__fastcall*)(void* off, int32_t x, int32_t y);
+    ReleaseTileFn     release_tile      = nullptr;
+    ReleaseAllTilesFn release_all_tiles = nullptr;
+    GetTileIdxFn      get_tile_idx      = nullptr;
+    IsTileAllocFn     is_tile_allocated = nullptr;
+    bool ok() const noexcept { return release_tile && release_all_tiles && get_tile_idx && is_tile_allocated; }
+};
+
 static constexpr int32_t  kPropCorrection   = 0x2BC;
 static constexpr int32_t  kCb20KindTonal    = 0x0D;
 static constexpr uint32_t kCorrProbeMaxRows = 32u;   // >= LutBaker::kFullRows
@@ -351,6 +373,37 @@ inline int seh_release_raw_sp(ProofProbeFns::Void1Fn dtor, CspSpRaw& sp, uint32_
     }
 }
 
+// PR 3A: SEH wrappers over the PWOffscreen tile-release helpers (kProbeOk / kProbeFaulted).
+inline int seh_tile_release(const TileReleaseFns& f, void* off, int32_t x, int32_t y, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        const int32_t idx = f.get_tile_idx(off, x, y);
+        if (idx < 0) return kProbeRefused;
+        f.release_tile(off, idx);
+        return kProbeOk;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+inline int seh_tile_release_all(const TileReleaseFns& f, void* off, uint32_t& code) noexcept {
+    code = 0u;
+    __try {
+        f.release_all_tiles(off);
+        return kProbeOk;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+inline int seh_tile_is_allocated(const TileReleaseFns& f, void* off, int32_t x, int32_t y, int32_t& out, uint32_t& code) noexcept {
+    code = 0u; out = 0;
+    __try {
+        out = f.is_tile_allocated(off, x, y);
+        return kProbeOk;
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return kProbeFaulted;
+    }
+}
+
 inline bool seh_layer_alive(uintptr_t layer, uintptr_t ctrl) noexcept {
     if (layer == 0u || ctrl == 0u) return false;
     __try {
@@ -514,6 +567,49 @@ public:
         return Status::Ok;
     }
 
+    // ---------------- PR 3A: PWOffscreen tile release (sandbox-owned scratch only) ----------------
+    void bind_tile_release(const TileReleaseFns& f) noexcept { tiles_ = f; }
+    bool can_release_tiles() const noexcept { return tiles_.ok() && !tripped(); }
+    uint64_t tile_releases() const noexcept { return tile_releases_; }
+    // Only offscreens this sandbox created may have their storage dropped (never a CSP layer cache).
+    bool owns_offscreen(const void* off) const noexcept {
+        return off != nullptr && (off == scratch_src_.ptr || off == scratch_dst_.ptr);
+    }
+
+    // Drops the storage of the tile containing pixel (x, y) of a sandbox-owned scratch offscreen (UI thread).
+    Status release_scratch_tile(const UiThreadToken& ui, void* off, int32_t x, int32_t y) noexcept {
+        if (!can_release_tiles() || !owns_offscreen(off) || x < 0 || y < 0) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        uint32_t code = 0u;
+        const int st = sandbox_detail::seh_tile_release(tiles_, off, x, y, code);
+        if (st == sandbox_detail::kProbeFaulted) return trip("PWOffscreen::ReleaseTile (scratch)", code);
+        if (st != sandbox_detail::kProbeOk) return refuse();
+        ++tile_releases_;
+        return Status::Ok;
+    }
+    // Drops every tile of a sandbox-owned scratch offscreen (CSP no-ops it while a TileAcc lock is live).
+    Status release_scratch_all_tiles(const UiThreadToken& ui, void* off) noexcept {
+        if (!can_release_tiles() || !owns_offscreen(off)) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        uint32_t code = 0u;
+        const int st = sandbox_detail::seh_tile_release_all(tiles_, off, code);
+        if (st == sandbox_detail::kProbeFaulted) return trip("PWOffscreen::ReleaseAllTiles (scratch)", code);
+        ++tile_releases_;
+        return Status::Ok;
+    }
+    // Telemetry probe (gp_proxy_scratch_tiles_live): is the tile at pixel (x, y) still backed by storage?
+    Status scratch_tile_allocated(const UiThreadToken& ui, void* off, int32_t x, int32_t y, bool& out) noexcept {
+        out = false;
+        if (!can_release_tiles() || !owns_offscreen(off) || x < 0 || y < 0) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        uint32_t code = 0u;
+        int32_t v = 0;
+        const int st = sandbox_detail::seh_tile_is_allocated(tiles_, off, x, y, v, code);
+        if (st == sandbox_detail::kProbeFaulted) return trip("PWOffscreen::IsTileAllocated (scratch)", code);
+        out = (v != 0);
+        return Status::Ok;
+    }
+
     // I-TEARDOWN: per-session scratch dies on the UI thread (Idle / SettleBlitDone / DisableOrStockMode).
     // Never called from DllMain; after an I-SEH-LATCH trip the handles are dropped, never released.
     void release_scratch(const UiThreadToken& ui) noexcept {
@@ -561,6 +657,8 @@ private:
     CspSpRaw         scratch_dst_{};
     uint64_t         probes_ = 0u;
     ProofProbeFns    proof_{};          // PR 2B
+    TileReleaseFns   tiles_{};          // PR 3A
+    uint64_t         tile_releases_ = 0u;
     uint64_t         proof_probes_ = 0u;
 };
 

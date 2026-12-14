@@ -2117,6 +2117,11 @@ public:
             out_scene.ineligible.feature_mask |= gp::kIneligLayerFx5DE;
         }
         out_scene.colorize_hash = gp::scene_colorize_hash(out_scene);
+        // PR 3A (Gate G5 C8): fill settings identity rides the same reuse / pre-plan key (I-KEY-COMPLETE).
+        out_scene.fill_hash = gp::scene_fill_hash(out_scene);
+        if (out_scene.fill_hash != 0ULL) {
+            out_scene.colorize_hash ^= (out_scene.fill_hash * 0xBF58476D1CE4E5B9ULL) | 1ULL;
+        }
         return !out_scene.ineligible.any();
     }
 
@@ -2188,6 +2193,8 @@ private:
         bool     is_vector      = false;
         bool     is_text        = false;
         bool     is_fx_prop     = false;
+        bool     has_prop_708   = false;
+        bool     has_prop_709   = false;
         uint8_t  paper_r = 255u, paper_g = 255u, paper_b = 255u;
         bool     has_kf_xf      = false;
         bool     kf_is_affine   = false;
@@ -2214,6 +2221,12 @@ private:
         gp::ColorizeInputs cz{};
         // Issue #109: exact rbpp from [layer+0x88]->+0xA0 or mipmap Level-0 ->+0xA0 (default 4, never falsely 0).
         uint32_t inferred_rbpp = 4u;
+        // PR 3A (Gate G5 C7 / C8): lazy-raster fill identity (PropID 0x1F render type + 0x320 / 0x64 holder).
+        gp::FillKind fill_kind     = gp::FillKind::None;
+        int32_t      fill_type     = 0;
+        uint32_t     flags160      = 0u;
+        uintptr_t    fill_holder   = 0u; // boost::any holder of PropID 0x320 / 0x64 (swapped on every set)
+        uintptr_t    fill_payload0 = 0u; // first qword of that holder's payload (shared_ptr target / blob head)
     };
 
     static void read_excl_keys_seh(void* layer_ren, int32_t* keys, int max_keys, int& out_cnt) noexcept {
@@ -2401,6 +2414,25 @@ private:
         c.blend_mode = static_cast<uint8_t>(std::min<uint32_t>(p.blend_mode, 255u));
     }
 
+    // PR 3A (Gate G5 C7): SetDrawToRender (0x1423E3780) render type PropID 0x1F (int) + its settings holder.
+    void read_fill_identity(const uint8_t* layer, LayerPod& p) const noexcept {
+        if (!fn_get_layer_prop_int_) return;
+        auto* ml = const_cast<uint8_t*>(layer);
+        int32_t t = 0;
+        const bool has_t = fn_get_layer_prop_int_(ml, gp::kPropDrawToRenderType, &t) != 0;
+        if (!has_t || (t != gp::kDrawTypeGradient && t != gp::kDrawTypeImageMat)) return;
+        const int32_t pid = (t == gp::kDrawTypeGradient) ? gp::kPropGradationFill : gp::kPropImageMaterial;
+        const uint8_t* payload = nullptr;
+        const bool has_blob = find_prop_payload_seh(layer, pid, payload) && payload;
+        p.fill_kind = gp::classify_fill_layer(true, t, has_blob && pid == gp::kPropGradationFill,
+                                              has_blob && pid == gp::kPropImageMaterial);
+        if (p.fill_kind == gp::FillKind::None) return;
+        p.fill_type   = t;
+        p.fill_holder = reinterpret_cast<uintptr_t>(payload) - 8u; // find_prop_payload_seh returns holder + 8
+        uint64_t q = 0ULL;
+        if (copy_bytes_seh(payload, &q, sizeof(q))) p.fill_payload0 = static_cast<uintptr_t>(q);
+    }
+
     static bool read_mipmap_l0_fmt_seh(const uint8_t* mipmap, uint32_t& out_fmt, uint32_t& out_rbpp) noexcept {
         out_fmt = 0u; out_rbpp = 4u;
         if (!mipmap) return false;
@@ -2555,9 +2587,13 @@ private:
                 }
             }
             fn_get_prop_ptr_(ml, 0x50, &p.cb50);
-            p.is_3d      = (fn_has_prop_(ml, 0x0191) != 0);
-            p.is_vector  = (fn_has_prop_(ml, 0x0014) != 0);
-            p.is_text    = (fn_has_prop_(ml, 0x00C8) != 0);
+            p.is_3d        = (fn_has_prop_(ml, 0x0191) != 0);
+            p.is_vector    = (fn_has_prop_(ml, 0x0014) != 0);
+            p.is_text      = (fn_has_prop_(ml, 0x00C8) != 0);
+            p.has_prop_708 = (fn_has_prop_(ml, 0x0708) != 0);
+            p.has_prop_709 = (fn_has_prop_(ml, 0x0709) != 0);
+            p.flags160     = *reinterpret_cast<const uint32_t*>(layer + 0x160);
+            if (!p.is_3d && !p.is_vector && !p.is_text) read_fill_identity(layer, p);
             // Only treat PropID 0x012C as an active layer effect when its shared_ptr payload is non-null
             // (cleared/toggled-off effects can leave a null 0x012C entry, verified in composite_tile_cache.hpp:2046).
             if (fn_has_prop_(ml, 0x012C) != 0) {
@@ -2985,7 +3021,10 @@ private:
                 return false;
             }
             if (excluded) continue;
-            if (lp.prop_7da != 0 && ws.hide_draft != 0) continue;
+            // Verified @ 0x1425ACCA3 -> 0x1424E2B70: skip File Object / Light Table / Frame layers
+            // with PropID 0x07DA != 0 unconditionally (even when hide_draft == 0) so LazyFillLayer
+            // never materializes CSP-skipped layers onto the canvas.
+            if (gp::is_layer_hidden_by_7da(lp.prop_7da, ws.hide_draft, lp.has_prop_708, lp.has_prop_709)) continue;
 
             const bool inactive_cel = in_inactive_cel || ((lp.flags & 0x310000u) != 0u);
             if (inactive_cel && !ws.census_all_cels) continue;
@@ -3068,6 +3107,8 @@ private:
             facts.blend_supported  = gp::is_blend_mode_supported(lp.blend_mode);
             facts.blend_mode       = static_cast<uint8_t>(std::min<uint32_t>(lp.blend_mode, 255u));
             facts.has_enabled_mask = kf_in.mask_on;
+            facts.fill_kind        = lp.fill_kind;                               // PR 3A
+            facts.fill_animated    = (lp.prop_840 != 0) || (lp.prop_83f != 0) || !kf_res.node_xf.is_identity(); // own / inherited keyframes or 2D camera
             auto pack_rej_flags = [&](bool is_lz, bool lz_mask, bool wxf) noexcept -> uint32_t {
                 uint32_t fl = 0u;
                 if (ws.census_all_cels)      fl |= (1u << 0);
@@ -3100,6 +3141,7 @@ private:
                 if (anc_kf.in_anim_folder || is_anim_fld) fl |= (1u << 27);
                 if (lp.is_disabled_2d_camera) fl |= (1u << 28);
                 if (anc_kf.anc_kf_active)    fl |= (1u << 29);
+                if (lp.fill_kind != gp::FillKind::None) fl |= (1u << 30); // PR 3A fill layer
                 return fl;
             };
             auto apply_plan = [&](const gp::LayerPlan& pl, uint8_t branch, bool is_lz = false, bool lz_mask = false, bool wxf = false,
@@ -3441,6 +3483,10 @@ private:
                 lz.feature    = lazy_feat;
                 const gp::SurfaceDesc* csd = ws.surfaces->get(c_sid);
                 lz.flags      = csd ? csd->lazy_flags : lazy_flags;
+                if (lazy_feat == gp::FeatureId::LazyFillLayer) {
+                    lz.fill_key = gp::fill_content_key(lp.fill_kind, reinterpret_cast<uintptr_t>(layer), lp.fill_type,
+                                                       lp.flags160, lp.fill_holder, lp.fill_payload0);
+                }
                 ws.scene->lazy.push_back(lz);
             }
             if (facts.has_world_xform) {
@@ -3570,6 +3616,13 @@ public:
         qf.convert  = g_sym_table.helper_fn<gp::ProofProbeFns::ConvertFn>("PWColorTranslation::Convert");
         qf.sp_dtor  = g_sym_table.helper_fn<gp::ProofProbeFns::Void1Fn>("SharedPtr::Dtor");
         sandbox_.bind_proof(qf);
+        // PR 3A (Gate G5 C5): PWOffscreen tile-storage release for future ProxyCb20 / ProxyFx scratch cleanup.
+        gp::TileReleaseFns tf{};
+        tf.release_tile      = g_sym_table.helper_fn<gp::TileReleaseFns::ReleaseTileFn>("PWOffscreen::ReleaseTile");
+        tf.release_all_tiles = g_sym_table.helper_fn<gp::TileReleaseFns::ReleaseAllTilesFn>("PWOffscreen::ReleaseAllTiles");
+        tf.get_tile_idx      = g_sym_table.helper_fn<gp::TileReleaseFns::GetTileIdxFn>("PWOffscreen::GetTileIdx");
+        tf.is_tile_allocated = g_sym_table.helper_fn<gp::TileReleaseFns::IsTileAllocFn>("PWOffscreen::IsTileAllocated");
+        sandbox_.bind_tile_release(tf);
     }
 
     // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)

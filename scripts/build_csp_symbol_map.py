@@ -212,6 +212,8 @@ SEED_HELPERS = {
     "PWOffscreen::Resize":             0x344FA70,
     "PWOffscreen::InitRgba":           0x3450930,
     "PWOffscreen::Create":             0x3450DE0,
+    "PWOffscreen::ReleaseTile":        0x34518D0,  # Gate G5 C5: drops one tile's storage (ClearRect never frees)
+    "PWOffscreen::ReleaseAllTiles":    0x3451A80,  # Gate G5 C5: no-op while any TileAcc rect lock is live
     "PWOffscreen::GetTileIdx":         0x34522A0,
     "PWOffscreen::GetDefaultAlpha":    0x3453750,
     "PWOffscreen::IsTileAllocated":    0x3454000,
@@ -223,6 +225,7 @@ SEED_HELPERS = {
     "TileAcc::LockRect":               0x3458F30,
     "TileAcc::LockAll":                0x3459120,
     "PWOffscreen::MarkAllDirty":       0x3468410,
+    "PWOffscreen::ReleaseUniformTiles": 0x3468410,  # Gate G5 C5: true name of the MarkAllDirty alias above
     "Resample::ReadRightCol":          0x346E240,
     "Resample::ReadBotRow":            0x346E410,
     "TileIter::CtorRect":              0x347E230,
