@@ -1191,6 +1191,13 @@ struct PageResolver {
     virtual PageRef       find_memo(ContentKey key) const noexcept = 0;
     virtual PageRef       reserve_memo(ContentKey key) noexcept = 0;
     virtual bool          frame_tile_matches(TileXY tile, Lod lod, ContentKey root_key) const noexcept = 0;
+    // M1/M2/M3 (I-MEMO-PIN, I-MEMO-REQ). Defaults keep headless mocks compiling and behaving as before.
+    // peek_memo: lookup with no recency touch and no pin (prefix scan candidates that may not be used).
+    virtual PageRef       peek_memo(ContentKey key) const noexcept { return find_memo(key); }
+    // pin_memo: the merge pass marks a memo an op of this plan reads, so no reserve_memo of the plan evicts it.
+    virtual void          pin_memo(PageRef ref) noexcept { (void)ref; }
+    // memo_evictable: slots a reserve_memo of this plan may still take (free + not pinned this frame).
+    virtual uint32_t      memo_evictable() const noexcept { return UINT32_MAX; }
     virtual ~PageResolver() = default;
 };
 
@@ -1253,6 +1260,8 @@ struct FramePlan {
     bool                         all_exact              = true;
     bool                         memo_exhausted         = false;
     bool                         solid_palette_exhausted = false; // implies memo_exhausted (split the window)
+    uint32_t                     memo_need_slots        = 0u; // M4: pinned + required memo slots of this plan
+    uint32_t                     memo_saves_dropped     = 0u; // M3: optional saves dropped to keep required room
 
     void clear() noexcept {
         ops.clear();
@@ -1270,8 +1279,50 @@ struct FramePlan {
         all_exact              = true;
         memo_exhausted         = false;
         solid_palette_exhausted = false;
+        memo_need_slots        = 0u;
+        memo_saves_dropped     = 0u;
     }
 };
+
+// M4: adaptive window strip count from measured memo demand.
+//  * exhausted: double (at least 2, at most win_rows).
+//  * otherwise, every kStripProbeFrames frames, halve only when the demand would fit in half as many
+//    strips with 15% to spare: need_slots * 115 <= cap_slots * 100 * (cur / 2). Constant demand above that
+//    line holds the hint, so it never cycles 2 -> 1 -> exhaust -> 2.
+// need_slots is the whole-window demand (pinned + required, summed over strips).
+static constexpr uint32_t kStripProbeFrames = 60u;
+struct StripHintIn {
+    uint32_t cur        = 1u;
+    uint32_t win_rows   = 1u;
+    uint32_t probe_cnt  = 0u;
+    bool     exhausted  = false;
+    uint32_t need_slots = 0u;
+    uint32_t cap_slots  = 0u;
+};
+struct StripHintOut {
+    uint32_t hint      = 1u;
+    uint32_t probe_cnt = 0u;
+};
+constexpr StripHintOut next_strip_hint(const StripHintIn& in) noexcept {
+    const uint32_t rows = (in.win_rows < 1u) ? 1u : in.win_rows;
+    const uint32_t cur  = (in.cur < 1u) ? 1u : ((in.cur > rows) ? rows : in.cur);
+    if (in.exhausted) {
+        const uint64_t dbl  = static_cast<uint64_t>(cur) * 2ULL;
+        const uint64_t want = (dbl < 2ULL) ? 2ULL : dbl;
+        return StripHintOut{ static_cast<uint32_t>((want > rows) ? rows : want), 0u };
+    }
+    if (cur <= 1u) return StripHintOut{ 1u, 0u };
+    const uint32_t probe = in.probe_cnt + 1u;
+    if (probe < kStripProbeFrames) return StripHintOut{ cur, probe };
+    const uint32_t half = cur / 2u;
+    const bool fits_half = static_cast<uint64_t>(in.need_slots) * 115ULL <=
+                           static_cast<uint64_t>(in.cap_slots) * 100ULL * static_cast<uint64_t>(half);
+    return StripHintOut{ fits_half ? ((half < 1u) ? 1u : half) : cur, 0u };
+}
+static_assert(next_strip_hint(StripHintIn{ 1u, 6u, 0u, true, 0u, 576u }).hint == 2u, "M4: exhaustion doubles");
+static_assert(next_strip_hint(StripHintIn{ 4u, 6u, 0u, true, 0u, 576u }).hint == 6u, "M4: capped at win_rows");
+static_assert(next_strip_hint(StripHintIn{ 2u, 6u, 59u, false, 600u, 576u }).hint == 2u, "M4: holds near cap");
+static_assert(next_strip_hint(StripHintIn{ 2u, 6u, 59u, false, 200u, 576u }).hint == 1u, "M4: halves well below");
 
 inline void note_stale(FramePlan& plan, SurfaceId sid, Lod lod, TileXY tile) noexcept {
     plan.has_stale = true;
@@ -2251,6 +2302,7 @@ struct ScopeEmitter {
     void emit_range(uint32_t beg, uint32_t end, uint32_t depth, DualHasher128& scope_h, bool is_root_scope) {
         size_t     best_hit_op_pos  = 0u;
         PageRef    best_hit_memo    = PageRef::transparent();
+        ContentKey best_hit_key{};
         size_t     best_save_op_pos = 0u;
         ContentKey best_save_key{};
 
@@ -2342,6 +2394,7 @@ struct ScopeEmitter {
                 plan.tiles_occluded_ops += static_cast<uint32_t>(ops_before);
                 tile_ops.erase(tile_ops.begin(), tile_ops.begin() + static_cast<ptrdiff_t>(ops_before));
                 best_hit_memo    = PageRef::transparent();
+                best_hit_key     = ContentKey{};
                 best_hit_op_pos  = 0u;
                 best_save_key    = ContentKey{};
                 best_save_op_pos = 0u;
@@ -2364,9 +2417,13 @@ struct ScopeEmitter {
                 if (prev_prefix_keys && top_item_idx < prev_prefix_keys->size() &&
                     (*prev_prefix_keys)[top_item_idx] == pk) {
                     // This prefix has been identical across >= 2 frames!
-                    PageRef existing = resolver.find_memo(pk);
+                    // M1: peek only. Shorter prefix hits are superseded by longer ones; touching each would
+                    // keep every resident depth alive. The hit actually used is touched once below and
+                    // pinned by the merge pass (I-MEMO-PIN).
+                    PageRef existing = resolver.peek_memo(pk);
                     if (!existing.is_transparent()) {
                         best_hit_memo   = existing;
+                        best_hit_key    = pk;
                         best_hit_op_pos = tile_ops.size();
                     } else if (tile_ops.size() >= 6u) {
                         // Worth caching: track longest unsaved stable prefix separately from hit!
@@ -2389,6 +2446,7 @@ struct ScopeEmitter {
             const bool have_hit = (!best_hit_memo.is_transparent() && best_hit_op_pos >= 2u && best_hit_op_pos <= tile_ops.size());
             if (have_hit) {
                 // HIT! Replace all ops [0 .. best_hit_op_pos) with ONE single LoadAcc op!
+                (void)resolver.find_memo(best_hit_key); // recency for the one prefix memo in use (no pin)
                 TileOp load_op = TileOp::make(OpCode::LoadAcc);
                 load_op.quad[0] = best_hit_memo.bits;
                 tile_ops.erase(tile_ops.begin(), tile_ops.begin() + static_cast<ptrdiff_t>(best_hit_op_pos));
@@ -2648,10 +2706,14 @@ struct CompileScratch {
     std::vector<PerTileOut>             per_tile;
     std::unordered_map<uint32_t, uint32_t> solid_lookup; // I-SOLID-PAL merge: BGRA -> frame palette index
     std::vector<uint32_t>                  solid_remap;  // tile-local palette index -> frame palette index
+    std::vector<uint32_t>                  memo_pins;     // M2: Memo PageRef bits read by live tiles' ops
+    std::vector<ContentKey>                memo_required; // M3: distinct keys of required (resample) slots
 
     void release() noexcept {
         solid_lookup.clear(); solid_lookup.rehash(0u);
         solid_remap.clear();  solid_remap.shrink_to_fit();
+        memo_pins.clear();     memo_pins.shrink_to_fit();
+        memo_required.clear(); memo_required.shrink_to_fit();
         precomp.clear();    precomp.shrink_to_fit();
         tile_hists.clear(); tile_hists.shrink_to_fit();
         per_tile.clear();   per_tile.shrink_to_fit();
@@ -2773,6 +2835,52 @@ inline void compile_frame_parallel(
     out_plan.wants.reserve(tot_wants);
     out_plan.programs.reserve(tot_progs);
 
+    // 3a. I-MEMO-PIN (M2): BEFORE the first reserve_memo of this plan, pin every committed memo that an op of a
+    //     live (non root-skipped) tile reads: Src(resample / folder memo), LoadAcc(prefix memo), any color quad.
+    //     A root-skipped tile runs nothing, so the memos it merely looked up stay evictable.
+    // I-MEMO-REQ (M3): count the distinct required slots (deferred resample outputs of live tiles).
+    sc.memo_pins.clear();
+    sc.memo_required.clear();
+    for (size_t ti = 0u; ti < num_tiles; ++ti) {
+        const auto& po = sc.per_tile[ti];
+        if (po.skipped_root_hit) continue;
+        for (const TileOp& op : po.ops) {
+            const OpCode oc = op.op();
+            const uint32_t nq = std::max<uint32_t>(op_quad0_is_pageref(oc) ? 1u : 0u, op_color_quad_count(oc));
+            for (uint32_t q = 0u; q < nq; ++q) {
+                const PageRef r{ op.quad[q] };
+                if (r.kind() == PageKind::Memo) {
+                    sc.memo_pins.push_back(r.bits);
+                } else if (q == 0u && r.kind() == PageKind::PendingMemo) { // I-QUAD0
+                    const uint32_t pidx = r.pending_idx();
+                    if (pidx < po.deferred_memos.size() && po.deferred_memos[pidx].resample_idx != UINT32_MAX) {
+                        sc.memo_required.push_back(po.deferred_memos[pidx].key);
+                    }
+                }
+            }
+        }
+    }
+    std::sort(sc.memo_pins.begin(), sc.memo_pins.end());
+    sc.memo_pins.erase(std::unique(sc.memo_pins.begin(), sc.memo_pins.end()), sc.memo_pins.end());
+    for (uint32_t bits : sc.memo_pins) resolver.pin_memo(PageRef{ bits });
+    std::sort(sc.memo_required.begin(), sc.memo_required.end(), [](const ContentKey& a, const ContentKey& b) {
+        return (a.hi != b.hi) ? (a.hi < b.hi) : (a.lo < b.lo);
+    });
+    sc.memo_required.erase(std::unique(sc.memo_required.begin(), sc.memo_required.end()), sc.memo_required.end());
+    const uint32_t memo_required = static_cast<uint32_t>(sc.memo_required.size());
+    out_plan.memo_need_slots = static_cast<uint32_t>(sc.memo_pins.size()) + memo_required;
+    const uint32_t memo_evictable = resolver.memo_evictable();
+    // Room left for this plan's reservations and the required part still owed. An optional save may only
+    // take a slot while room exceeds what the remaining required resamples need.
+    uint32_t evictable_left = memo_evictable;
+    uint32_t required_left  = memo_required;
+    if (memo_required > memo_evictable) {
+        // Cannot fit even with every save dropped: refuse at once, zero partial reservations (the engine splits).
+        out_plan.memo_exhausted      = true;
+        out_plan.all_exact           = false;
+        out_plan.has_missing_content = true;
+    }
+
     for (size_t ti = 0u; ti < num_tiles; ++ti) {
         auto& po = sc.per_tile[ti];
         if (!po.tile_exact) out_plan.all_exact = false;
@@ -2849,19 +2957,28 @@ inline void compile_frame_parallel(
                 if (op_quad0_is_pageref(op.op()) && q0.kind() == PageKind::PendingMemo) { // I-QUAD0
                     const uint32_t pidx = q0.pending_idx();
                     const auto& req = po.deferred_memos[pidx];
+                    const bool required = (req.resample_idx != UINT32_MAX);
+                    if (!required && evictable_left <= required_left) {
+                        // I-MEMO-REQ: this slot is owed to a later required resample -> omit the optional save
+                        ++out_plan.memo_saves_dropped;
+                        continue;
+                    }
                     const PageRef real_ref = resolver.reserve_memo(req.key);
                     if (real_ref.is_transparent()) {
-                        if (req.resample_idx != UINT32_MAX) {
+                        if (required) {
                             out_plan.memo_exhausted      = true;
                             out_plan.all_exact           = false;
                             out_plan.has_missing_content = true;
                             break;
                         }
                         // Optional SaveAcc / SaveSrc when memo pool is full -> simply omit save op
+                        ++out_plan.memo_saves_dropped;
                         continue;
                     }
+                    if (evictable_left != UINT32_MAX && evictable_left > 0u) --evictable_left;
+                    if (required && required_left > 0u) --required_left;
                     op.quad[0] = real_ref.bits;
-                    if (req.resample_idx != UINT32_MAX) {
+                    if (required) {
                         PlannedResample pr = po.plan.resamples[req.resample_idx];
                         pr.dst_memo = real_ref;
                         out_plan.resamples.push_back(pr);

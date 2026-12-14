@@ -45,6 +45,7 @@
 
 #include "config_and_stats.hpp"
 #include "composite_tile_cache.hpp"
+#include "pose3d_key.hpp"
 #include "worker_pool.hpp"
 
 namespace csp_turbo {
@@ -1690,41 +1691,21 @@ private:
 //   4. Any 3D gizmo/camera drag (0x1425D5690) or undo/layer edit (NotifySingle /
 //      NotifyBatch) bumps edit_epoch_3d -> instant invalidation, zero stale 3D!
 // ============================================================================
+// Source-compatible wrappers over the shared pose3d helpers. Only core12[0..7] is read: the
+// PWResizableImageInfo core is `double core[8]` at +0x40..+0x7F (+0x80.. are int32 filter / flag fields).
 inline uint64_t hash_3d_affine_0834_transform(
-    int32_t mode,
+    int32_t      mode,
     const double core12[12],
-    double angle,
+    double       angle,
     const double submat6[6],
-    int32_t pos_x,
-    int32_t pos_y
+    int32_t      pos_x,
+    int32_t      pos_y
 ) noexcept {
-    if (!core12 || !submat6 || (mode != 0 && mode != 1) || core12[3] != 0.0) return 0ULL;
-    DualHasher128 h;
-    h.add_u64(0x3D834AFFULL);
-    h.add_u32(static_cast<uint32_t>(mode));
-    h.add_u32(static_cast<uint32_t>(pos_x));
-    h.add_u32(static_cast<uint32_t>(pos_y));
-    const auto add_dbl = [&](double d) noexcept {
-        if (d == 0.0) d = 0.0;
-        uint64_t bits = 0ULL;
-        std::memcpy(&bits, &d, sizeof(bits));
-        h.add_u64(bits);
-    };
-    for (int i = 0; i < 12; ++i) add_dbl(core12[i]);
-    add_dbl(angle);
-    for (int i = 0; i < 6; ++i) add_dbl(submat6[i]);
-    const uint64_t out = h.a ^ (h.b * 0x9E3779B97F4A7C15ULL);
-    return out ? out : 1ULL;
+    return pose3d::hash_3d_affine_0834_transform_core8(mode, core12, angle, submat6, pos_x, pos_y);
 }
 
 inline uint64_t combine_3d_0834_hashes(uint64_t acc, int hop, uint64_t node_h) noexcept {
-    if (node_h == 0ULL) return 0ULL;
-    DualHasher128 h;
-    h.add_u64(acc ? acc : 0x3D834C4A1ULL);
-    h.add_u32(static_cast<uint32_t>(hop));
-    h.add_u64(node_h);
-    const uint64_t out = h.a ^ (h.b * 0x9E3779B97F4A7C15ULL);
-    return out ? out : 1ULL;
+    return pose3d::combine_3d_0834_hashes(acc, hop, node_h);
 }
 
 class Render3DLayerTileCache {
@@ -1773,6 +1754,7 @@ public:
         fn_alpha_str_    = g_sym_table.helper_fn<Int1Fn>("TileAcc::GetAlphaStride");
         fn_rgb_bpp_      = g_sym_table.helper_fn<Int1Fn>("TileAcc::GetRgbBpp");
         fn_alpha_bpp_    = g_sym_table.helper_fn<Int1Fn>("TileAcc::GetAlphaBpp");
+        prop_fns_        = pose3d::PropFns::from_symbols();
     }
 
     void set_budget_mb(uint32_t mb) {
@@ -1790,25 +1772,26 @@ public:
         size_t clamped = (bytes < kMinEff) ? kMinEff : bytes;
         if (base > 0u && clamped > base) clamped = base;
         effective_budget_bytes_.store(clamped, std::memory_order_relaxed);
+        // Keep the SLRU protected-segment cap (85% of the effective shard budget) in lockstep with the
+        // trim target, so a sequential loop longer than the shrunk budget stops filling the protected
+        // segment and keeps its first frames resident instead of Belady-evicting them.
+        lru_.set_effective_budget_bytes(clamped);
     }
 
     size_t effective_budget_bytes() const noexcept {
         return effective_budget_bytes_.load(std::memory_order_relaxed);
     }
 
-    // Decide whether newly cached 3D tiles should be LZ4-compressed.
-    // Normal mode keeps the Zero-LZ4 Hot Tier below 50% of budget (pure memcpy).
-    // Under memory pressure (effective budget shrunk below base budget), ALWAYS compress so the
-    // compact 32 MB pressure floor holds ~50-100+ sparse 3D animation frames instead of ~5!
+    // Decide whether newly cached 3D tiles should be LZ4-compressed: always when LZ4 is enabled.
+    // Uncompressed 3D tiles cost ~320 KB against ~12-60 KB compressed, so a pressure-shrunk 32-128 MB
+    // budget only holds a few frames raw; LZ4 unpack is ~30 us per tile against ~15 ms of OpenGL.
     static inline bool should_lz4_compress_3d_tile(
         bool   use_lz4,
-        size_t cur_bytes,
-        size_t base_budget_bytes,
-        size_t eff_budget_bytes
+        size_t /*cur_bytes*/,
+        size_t /*base_budget_bytes*/,
+        size_t /*eff_budget_bytes*/
     ) noexcept {
-        if (!use_lz4) return false;
-        if (eff_budget_bytes > 0u && eff_budget_bytes < base_budget_bytes) return true;
-        return cur_bytes >= (base_budget_bytes >> 1);
+        return use_lz4;
     }
 
     size_t bytes_used() const noexcept {
@@ -1986,7 +1969,10 @@ public:
         uint64_t xf_hash = 0ULL;
         const bool is_keyframed = inspect_layer_kf_seh(layer_ptr, has_own_840, has_anc_or_83f, xf_hash);
         const bool use_xf_hash = is_keyframed && !has_own_840 && (xf_hash != 0ULL);
-        const uint64_t frame_bits = timeline_3d_state().read_frame_bits_seh(is_playing, true);
+        // Prefer Speed playback passes fractional wall-clock frames (14.03.. then 14.08.. on the next loop)
+        // while CSP evaluates tracks on the floored frame: key by that integer frame, never the raw bits.
+        const uint64_t frame_bits = pose3d::canonical_frame_key_from_bits(
+            timeline_3d_state().read_frame_bits_seh(is_playing, true), Timeline3DState::kNoFrame);
         if (is_keyframed && !use_xf_hash && frame_bits == Timeline3DState::kNoFrame) return;
 
         const int32_t tx0 = clip_rc[0] >> 8;
@@ -2127,8 +2113,9 @@ public:
         }
     }
 
+    // Returns the number of freshly rendered tiles offered to the cache (0 when nothing was inserted).
     template <typename PoolT>
-    void post_pass(
+    uint32_t post_pass(
         CallContext&     ctx,
         bool             use_lz4,
         PoolT*           pfor_pool,
@@ -2136,7 +2123,7 @@ public:
         TurboStats&      stats,
         bool             track
     ) {
-        if (!ctx.active) return;
+        if (!ctx.active) return 0u;
 
         // Filter to only tiles that stock 0x1425D6020 actually completed and marked valid
         std::vector<MissedTile> valid_tiles;
@@ -2197,79 +2184,13 @@ public:
         ctx.dst_off    = nullptr;
         ctx.active     = false;
         ctx.missed.clear();
+        return static_cast<uint32_t>(n_valid);
     }
 
 private:
+    // Bodies live in pose3d_key.hpp so Engine 82 can read the same keys without Engine 51.
     uint64_t read_layer_0834_hash_seh(void* layer_ptr) const noexcept {
-        if (!layer_ptr || !fn_get_prop_sp_ || !fn_sp_dtor_) return 0ULL;
-        uint64_t acc_h = 0ULL;
-        int      found_count = 0;
-        bool     reached_root = false;
-        __try {
-            const auto* lb0 = reinterpret_cast<const uint8_t*>(layer_ptr);
-            const int32_t self_pos_x = *reinterpret_cast<const int32_t*>(lb0 + 0x180);
-            const int32_t self_pos_y = *reinterpret_cast<const int32_t*>(lb0 + 0x184);
-            const uint64_t self_pos_tag =
-                (static_cast<uint64_t>(static_cast<uint32_t>(self_pos_x)) << 32) |
-                static_cast<uint64_t>(static_cast<uint32_t>(self_pos_y));
-            acc_h = combine_3d_0834_hashes(0ULL, -1, self_pos_tag ? self_pos_tag : 1ULL);
-
-            void* cur = layer_ptr;
-            for (int hop = 0; hop < 16 && cur != nullptr; ++hop) {
-                // Reject if any ancestor is an enabled 2D Camera folder (PropID 0x0A8C, enabled via 0x0AA0 != 0)
-                // so animated 2D camera pans/zooms always fall back to exact per-frame keying.
-                MacroTile3DRenderer::RawSharedPtr sp_cam{ nullptr, nullptr };
-                const int32_t ok_cam = fn_get_prop_sp_(cur, 0x0A8C, &sp_cam);
-                if (ok_cam != 0 && sp_cam.ptr) {
-                    fn_sp_dtor_(&sp_cam);
-                    int32_t cam_en = 1;
-                    if (!fn_get_prop_int_ || fn_get_prop_int_(cur, 0x0AA0, &cam_en) == 0 || cam_en != 0) {
-                        return 0ULL;
-                    }
-                } else if (sp_cam.ptr || sp_cam.ctrl) {
-                    fn_sp_dtor_(&sp_cam);
-                }
-
-                // Fold EVERY 0x0834 transform along the entire ancestor chain (never stop at the first inner folder!).
-                MacroTile3DRenderer::RawSharedPtr sp_xf{ nullptr, nullptr };
-                const int32_t ok_xf = fn_get_prop_sp_(cur, 0x0834, &sp_xf);
-                if (ok_xf != 0 && sp_xf.ptr) {
-                    const auto* xf = reinterpret_cast<const uint8_t*>(sp_xf.ptr);
-                    const int32_t mode = *reinterpret_cast<const int32_t*>(xf + 0x10);
-                    double core12[12]{};
-                    double angle = 0.0;
-                    double submat6[6]{};
-                    std::memcpy(core12,  xf + 0x40,  sizeof(core12));
-                    std::memcpy(&angle,  xf + 0x258, sizeof(angle));
-                    std::memcpy(submat6, xf + 0x2B0, sizeof(submat6));
-                    const auto* cb_pos = reinterpret_cast<const uint8_t*>(cur);
-                    const int32_t pos_x = *reinterpret_cast<const int32_t*>(cb_pos + 0x180);
-                    const int32_t pos_y = *reinterpret_cast<const int32_t*>(cb_pos + 0x184);
-                    const uint64_t node_h = hash_3d_affine_0834_transform(mode, core12, angle, submat6, pos_x, pos_y);
-                    fn_sp_dtor_(&sp_xf);
-                    if (node_h == 0ULL) return 0ULL; // non-affine (mode 2/3 or perspective) -> exact per-frame key
-                    acc_h = combine_3d_0834_hashes(acc_h, hop, node_h);
-                    ++found_count;
-                } else if (sp_xf.ptr || sp_xf.ctrl) {
-                    fn_sp_dtor_(&sp_xf);
-                }
-
-                const auto* cb  = reinterpret_cast<const uint8_t*>(cur);
-                const auto* rep = *reinterpret_cast<const uint8_t* const*>(cb + g_csp_structs.pwlayer_parent_ctrl);
-                if (!rep || *reinterpret_cast<const int32_t*>(rep + 8) <= 0) {
-                    reached_root = true;
-                    break;
-                }
-                cur = *reinterpret_cast<void* const*>(cb + g_csp_structs.pwlayer_parent_px);
-                if (!cur) {
-                    reached_root = true;
-                    break;
-                }
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return 0ULL;
-        }
-        return (reached_root && found_count > 0 && acc_h != 0ULL) ? acc_h : 0ULL;
+        return pose3d::read_layer_0834_hash_seh(prop_fns_, layer_ptr);
     }
 
     bool inspect_layer_kf_seh(
@@ -2278,57 +2199,7 @@ private:
         bool&     out_has_anc_or_83f,
         uint64_t& out_xf_hash
     ) const noexcept {
-        out_has_own_840    = true;
-        out_has_anc_or_83f = false;
-        out_xf_hash        = 0ULL;
-        if (!layer_ptr || !fn_get_prop_int_) return true;
-        int32_t ret = -1;
-        int32_t kf  = -1;
-        int32_t ret83f = -1;
-        int32_t kf83f  = 0;
-        int32_t anc_kf = 0;
-        bool faulted = false;
-        __try {
-            int32_t v = 0, v83f = 0;
-            ret    = fn_get_prop_int_(layer_ptr, 0x840, &v);
-            kf     = v;
-            ret83f = fn_get_prop_int_(layer_ptr, 0x83F, &v83f);
-            kf83f  = v83f;
-            void* cur = layer_ptr;
-            for (int hop = 0; hop < 8 && cur != nullptr; ++hop) {
-                const auto* cb  = reinterpret_cast<const uint8_t*>(cur);
-                const auto* rep = *reinterpret_cast<const uint8_t* const*>(cb + g_csp_structs.pwlayer_parent_ctrl);
-                if (!rep || *reinterpret_cast<const int32_t*>(rep + 8) <= 0) break;
-                cur = *reinterpret_cast<void* const*>(cb + g_csp_structs.pwlayer_parent_px);
-                if (cur) {
-                    int32_t av = 0;
-                    if (fn_get_prop_int_(cur, 0x840, &av) != 0 && av != 0) {
-                        anc_kf = av;
-                        break;
-                    }
-                }
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            faulted = true;
-        }
-        static std::atomic<uint32_t> s_diag_logged{0};
-        if (s_diag_logged.fetch_add(1, std::memory_order_relaxed) < 4u) {
-            FILE* f = nullptr;
-            if (_wfopen_s(&f, paths::diag_log_path(), L"a") == 0 && f) {
-                std::fprintf(f, "[E51v3] layer=%p prop840_ret=%d prop840_val=%d prop83f=%d anc_kf=%d fault=%d\n",
-                             layer_ptr, ret, kf, kf83f, anc_kf, faulted ? 1 : 0);
-                std::fclose(f);
-            }
-        }
-        if (faulted) return true;
-        out_has_own_840    = (ret != 0 && kf != 0);
-        out_has_anc_or_83f = (ret83f != 0 && kf83f != 0) || (anc_kf != 0);
-        // Only key by ancestor 0x0834 transform hashes when an ancestor actually has 0x0840 keyframes;
-        // if 0x083F is set with anc_kf == 0, fall back to exact per-frame keying.
-        if (!out_has_own_840 && anc_kf != 0) {
-            out_xf_hash = read_layer_0834_hash_seh(layer_ptr);
-        }
-        return out_has_own_840 || out_has_anc_or_83f;
+        return pose3d::inspect_layer_kf_seh(prop_fns_, layer_ptr, out_has_own_840, out_has_anc_or_83f, out_xf_hash);
     }
 
     void mark_tile_valid_seh(void* dst_off, const int32_t* rc) const noexcept {
@@ -2605,6 +2476,7 @@ private:
     Int1Fn              fn_alpha_str_    = nullptr;
     Int1Fn              fn_rgb_bpp_      = nullptr;
     Int1Fn              fn_alpha_bpp_    = nullptr;
+    pose3d::PropFns     prop_fns_{};
 };
 
 } // namespace csp_turbo
