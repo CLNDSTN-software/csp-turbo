@@ -9030,8 +9030,8 @@ static bool get_active_layer_sp_seh(void** out_layer_ptr, void** out_layer_ctrl)
     bool ok = false;
     __try {
         if (cm) {
-            // Refresh cached PWLayerManager + read document root so we NEVER mistake root for a user-selected layer
-            // (e.g. when a Light Table layer is selected and PWLayerManager::current_layer is nullptr or off-tree!)
+            // Refresh cached PWLayerManager + read document root so we NEVER mistake root or a
+            // Light Table proxy child of doc_root (0x1424E2B70) for a regular user-selected layer.
             void* doc_root = nullptr;
             void* doc = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(cm) + 0x100);
             if (doc) {
@@ -9046,7 +9046,8 @@ static bool get_active_layer_sp_seh(void** out_layer_ptr, void** out_layer_ctrl)
             }
             BoostSharedPtr cur_sp{ nullptr, nullptr };
             fn_get_cur(cm, &cur_sp);
-            if (cur_sp.ptr && cur_sp.ctrl && cur_sp.ptr != doc_root) {
+            if (cur_sp.ptr && cur_sp.ctrl && cur_sp.ptr != doc_root &&
+                !is_pw_layer_light_table(reinterpret_cast<const uint8_t*>(cur_sp.ptr))) {
                 // Only report as active regular layer if it actually belongs to the document layer stack!
                 void* cur_root = ExpandedAutoActionsEngine::walk_layer_parent_seh(cur_sp.ptr, 32);
                 if (!doc_root || cur_root == doc_root) {
@@ -9118,7 +9119,14 @@ static bool select_layer_in_csp_seh(void* layer_ptr, void* layer_ctrl) noexcept 
             InterlockedIncrement(use_cnt);
             BoostSharedPtr sp_copy{ layer_ptr, reinterpret_cast<uint8_t*>(layer_ctrl) };
             g_orig_canvas_setcur_layer(cm, &sp_copy, 1, 0);
-            ok = true;
+            if (fn_get_cur && fn_sp_dtor) {
+                BoostSharedPtr after_sp{ nullptr, nullptr };
+                fn_get_cur(cm, &after_sp);
+                ok = (after_sp.ptr == layer_ptr);
+                if (after_sp.ctrl) fn_sp_dtor(&after_sp);
+            } else {
+                ok = true;
+            }
             goto cleanup;
         }
 

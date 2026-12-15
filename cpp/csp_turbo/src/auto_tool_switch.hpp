@@ -330,6 +330,19 @@ inline bool pw_layer_get_ext_int32(const uint8_t* layer, uint32_t prop_id, int32
     return true;
 }
 
+// Canonical CSP 5.2.1.0 PWLightTableReferUtility::IsLightTableLayer (0x1424E2B70):
+//   (HasExtProp(0x0708) || HasExtProp(0x0709)) && (GetExtInt32(0x07DA) != 0)
+// Light Table proxy layers are real PWLayer nodes appended under doc_root (PWLayerManager+0x08)
+// carrying the referenced layer's exact name (e.g. "Black").
+inline bool is_pw_layer_light_table(const uint8_t* layer) noexcept {
+    if (!layer) return false;
+    if (!pw_layer_has_ext_prop(layer, 0x0708u) && !pw_layer_has_ext_prop(layer, 0x0709u)) {
+        return false;
+    }
+    int32_t flag = 0;
+    return pw_layer_get_ext_int32(layer, 0x07DAu, flag) && (flag != 0);
+}
+
 inline CspLayerKind classify_pw_layer_kind(const uint8_t* layer) noexcept {
     if (!layer) return CspLayerKind::Unknown;
     // Dynamic PWLayer folder_flags offset from CspSymbolTable (0x1C4 on CSP 5.2.1.0)

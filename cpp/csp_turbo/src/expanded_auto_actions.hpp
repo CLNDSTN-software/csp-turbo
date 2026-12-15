@@ -3693,6 +3693,17 @@ public:
     void on_layer_selected_event(const BoostSharedPtr* layer_byval, DWORD ui_tid, bool enabled) {
         if (!layer_byval || !layer_byval->ptr) return;
         if (ui_tid != 0 && GetCurrentThreadId() != ui_tid) return;
+        // Never overwrite last_layer_* or fire regular layer triggers for Light Table proxy layers
+        // (children of doc_root matching 0x1424E2B70) or doc_root itself.
+        if (is_light_table_layer_521_seh(layer_byval->ptr)) return;
+        if (custom_cbs_.get_active_doc_root_sp_fn) {
+            void* doc_root = nullptr;
+            void* doc_root_ctrl = nullptr;
+            if (custom_cbs_.get_active_doc_root_sp_fn(&doc_root, &doc_root_ctrl) &&
+                doc_root && layer_byval->ptr == doc_root) {
+                return;
+            }
+        }
 
         LayerSnapshot snap{};
         std::wstring parent_name;
@@ -4149,11 +4160,12 @@ public:
             custom_cbs_.get_active_doc_root_sp_fn(&doc_root, &doc_root_ctrl);
         }
 
-        // First try CSP's live selected regular layer (excludes root & off-tree Light Table proxies!)
+        // First try CSP's live selected regular layer (excludes root & Light Table proxy layers!)
         if (custom_cbs_.get_active_layer_sp_fn) {
             void* lp = nullptr;
             void* lc = nullptr;
-            if (custom_cbs_.get_active_layer_sp_fn(&lp, &lc) && lp && lc && lp != doc_root) {
+            if (custom_cbs_.get_active_layer_sp_fn(&lp, &lc) && lp && lc && lp != doc_root &&
+                !is_light_table_layer_521_seh(lp)) {
                 out_sp.ptr  = lp;
                 out_sp.ctrl = reinterpret_cast<uint8_t*>(lc);
                 read_layer_snapshot_521_safe(reinterpret_cast<const uint8_t*>(lp), out_snap, &out_pname);
@@ -4166,16 +4178,28 @@ public:
         // preserve the LAST selected regular document layer so FindLayer("closest") starts from it!
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (last_layer_ptr_ && last_layer_ptr_ != doc_root) {
-                void* last_root = walk_layer_parent_seh(last_layer_ptr_, 32);
+            BoostSharedPtr last_cand{ last_layer_ptr_, reinterpret_cast<uint8_t*>(last_layer_ctrl_) };
+            if (last_cand.ptr && last_cand.ptr != doc_root &&
+                (!last_cand.ctrl || is_live_sp_521_seh(last_cand)) &&
+                !is_light_table_layer_521_seh(last_cand.ptr)) {
+                void* last_root = walk_layer_parent_seh(last_cand.ptr, 32);
                 if (!doc_root || last_root == doc_root) {
-                    out_sp.ptr  = last_layer_ptr_;
-                    out_sp.ctrl = reinterpret_cast<uint8_t*>(last_layer_ctrl_);
+                    out_sp.ptr  = last_cand.ptr;
+                    out_sp.ctrl = last_cand.ctrl;
                     out_snap    = last_layer_snap_;
                     out_pname   = last_layer_parent_name_;
                     return true;
                 }
             }
+        }
+
+        // Cold-start / hot-reload fallback when a Light Table proxy is selected and last_layer_ptr_
+        // is empty or stale: query CSP's live Light Table editing target cel at PWCanvasModel+0x430.
+        BoostSharedPtr lt_tgt{ nullptr, nullptr };
+        if (query_light_table_target_sp_seh(doc_root, lt_tgt) && lt_tgt.ptr) {
+            out_sp = lt_tgt;
+            read_layer_snapshot_521_safe(reinterpret_cast<const uint8_t*>(lt_tgt.ptr), out_snap, &out_pname);
+            return true;
         }
         return false;
     }
@@ -4656,6 +4680,11 @@ public:
         }
         std::lock_guard<std::mutex> lk(mtx_);
         return last_layer_snap_.name;
+    }
+
+    std::wstring get_last_error_msg() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return last_error_msg_;
     }
 
     static const uint8_t* read_cur_tool_node_seh(void* tm_ptr) noexcept {
@@ -6594,6 +6623,42 @@ private:
         }
     }
 
+    static bool is_light_table_layer_521_seh(const void* layer) noexcept {
+        if (!layer || reinterpret_cast<uintptr_t>(layer) < 0x10000ULL) return false;
+        __try {
+            return is_pw_layer_light_table(reinterpret_cast<const uint8_t*>(layer));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    // Verified CSP 5.2.1.0 PWCanvasModel::GetLightTableTargetLayer (0x142A84A50):
+    // reads the active Light Table target cel/layer weak_ptr<PWLayer> at PWCanvasModel + 0x430/+0x438.
+    bool query_light_table_target_sp_seh(void* doc_root, BoostSharedPtr& out_sp) const noexcept {
+        out_sp = { nullptr, nullptr };
+        BoostSharedPtr cm{ nullptr, nullptr };
+        if (!acquire_active_cm_seh(cm) || !cm.ptr) return false;
+        bool ok = false;
+        __try {
+            void*    px   = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(cm.ptr) + 0x430);
+            uint8_t* ctrl = *reinterpret_cast<uint8_t* const*>(reinterpret_cast<const uint8_t*>(cm.ptr) + 0x438);
+            BoostSharedPtr cand{ px, ctrl };
+            if (is_live_sp_521_seh(cand) && px != doc_root &&
+                !is_pw_layer_light_table(reinterpret_cast<const uint8_t*>(px))) {
+                void* cand_root = walk_layer_parent_seh(px, 32);
+                if (!doc_root || cand_root == doc_root) {
+                    out_sp = cand;
+                    ok = true;
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_sp = { nullptr, nullptr };
+            ok = false;
+        }
+        release_sp_seh(cm);
+        return ok;
+    }
+
     // Zero-call SEH multi-selection walker (CSP 5.2.1.0 PWLayer+0x16C bit 0 == IsSelected).
     // Never invokes CSP's std::vector-allocating GetSelectedLayers (avoids cross-CRT heap mismatch!).
     // Walks children in bottom-to-top stack order (0..N-1 = chronological cel order in Animation Folders).
@@ -6628,7 +6693,7 @@ private:
                 BoostSharedPtr cur = stk.back();
                 stk.pop_back();
                 ++visited;
-                if (!cur.ptr || cur.ptr == doc_root_sp.ptr) continue;
+                if (!cur.ptr || cur.ptr == doc_root_sp.ptr || is_light_table_layer_521_seh(cur.ptr)) continue;
                 if (is_layer_selected_521_seh(cur.ptr)) {
                     if (kf.empty()) {
                         out.push_back(cur);
@@ -9746,11 +9811,17 @@ private:
                 if (custom_cbs_.get_active_doc_root_sp_fn) {
                     custom_cbs_.get_active_doc_root_sp_fn(&doc_root_ptr, &doc_root_ctrl);
                 }
-                void* anchor_primary = (cur_exec_layer_ptr_ && cur_exec_layer_ptr_ != doc_root_ptr) ? cur_exec_layer_ptr_ : nullptr;
+                void* anchor_primary = (cur_exec_layer_ptr_ && cur_exec_layer_ptr_ != doc_root_ptr &&
+                                        !is_light_table_layer_521_seh(cur_exec_layer_ptr_)) ? cur_exec_layer_ptr_ : nullptr;
                 void* anchor_fallback = nullptr;
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
-                    if (last_layer_ptr_ && last_layer_ptr_ != doc_root_ptr) anchor_fallback = last_layer_ptr_;
+                    BoostSharedPtr last_cand{ last_layer_ptr_, reinterpret_cast<uint8_t*>(last_layer_ctrl_) };
+                    if (last_cand.ptr && last_cand.ptr != doc_root_ptr &&
+                        (!last_cand.ctrl || is_live_sp_521_seh(last_cand)) &&
+                        !is_light_table_layer_521_seh(last_cand.ptr)) {
+                        anchor_fallback = last_cand.ptr;
+                    }
                 }
                 void* effective_anchor = anchor_primary ? anchor_primary : anchor_fallback;
 
@@ -10015,20 +10086,27 @@ private:
         if (custom_cbs_.get_active_layer_sp_fn) {
             void* lp = nullptr;
             void* lc = nullptr;
-            if (custom_cbs_.get_active_layer_sp_fn(&lp, &lc) && lp && lc && lp != doc_root_sp.ptr) {
+            if (custom_cbs_.get_active_layer_sp_fn(&lp, &lc) && lp && lc && lp != doc_root_sp.ptr &&
+                !is_light_table_layer_521_seh(lp)) {
                 start_sp.ptr  = lp;
                 start_sp.ctrl = reinterpret_cast<uint8_t*>(lc);
             }
         }
         if (!start_sp.ptr) {
             std::lock_guard<std::mutex> lk(mtx_);
-            if (last_layer_ptr_ && last_layer_ptr_ != doc_root_sp.ptr) {
-                void* last_root = walk_layer_parent_seh(last_layer_ptr_, 32);
+            BoostSharedPtr last_cand{ last_layer_ptr_, reinterpret_cast<uint8_t*>(last_layer_ctrl_) };
+            if (last_cand.ptr && last_cand.ptr != doc_root_sp.ptr &&
+                (!last_cand.ctrl || is_live_sp_521_seh(last_cand)) &&
+                !is_light_table_layer_521_seh(last_cand.ptr)) {
+                void* last_root = walk_layer_parent_seh(last_cand.ptr, 32);
                 if (!doc_root_sp.ptr || last_root == doc_root_sp.ptr) {
-                    start_sp.ptr  = last_layer_ptr_;
-                    start_sp.ctrl = reinterpret_cast<uint8_t*>(last_layer_ctrl_);
+                    start_sp.ptr  = last_cand.ptr;
+                    start_sp.ctrl = last_cand.ctrl;
                 }
             }
+        }
+        if (!start_sp.ptr) {
+            query_light_table_target_sp_seh(doc_root_sp.ptr, start_sp);
         }
         if (!start_sp.ptr) start_sp = doc_root_sp;
         if (!start_sp.ptr) return out;
@@ -10059,10 +10137,14 @@ private:
             stk.pop_back();
             ++visited;
             if (!cur.ptr) continue;
-            LayerSnapshot ls{};
-            if (read_layer_snapshot_521_safe(reinterpret_cast<const uint8_t*>(cur.ptr), ls)) {
-                if (kf.empty() || actions_dsl::lower_w(layer_kind_label(static_cast<int32_t>(ls.kind))) == kf) {
-                    out.push_back(cur);
+            // Skip Light Table proxy nodes appended under doc_root (0x1424E2B70) completely.
+            if (is_light_table_layer_521_seh(cur.ptr)) continue;
+            if (cur.ptr != doc_root_sp.ptr) {
+                LayerSnapshot ls{};
+                if (read_layer_snapshot_521_safe(reinterpret_cast<const uint8_t*>(cur.ptr), ls)) {
+                    if (kf.empty() || actions_dsl::lower_w(layer_kind_label(static_cast<int32_t>(ls.kind))) == kf) {
+                        out.push_back(cur);
+                    }
                 }
             }
             if (recursive || cur.ptr == root.ptr) {
