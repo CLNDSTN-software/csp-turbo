@@ -311,6 +311,39 @@ public:
         out.checked = get_checkbox_value(static_cast<WidgetId>(widget_id));
         return out;
     }
+    // ---- Tab layout test hook (non-virtual: 0 bytes of layout) ----
+    struct TabRectInfo {
+        RECT r0{}, r1{}, r2{};
+        int  last_layout_w = -1;
+        bool all_present   = false;
+        bool all_hittable  = false;
+    };
+    TabRectInfo test_tab_layout(int panel_w, const TurboConfig* live_cfg) {
+        live_cfg_ptr_ = live_cfg;
+        if (live_cfg) cfg_ = *live_cfg;
+        layout_controls(panel_w);
+        TabRectInfo out{};
+        out.last_layout_w = s_last_layout_w_;
+        bool f0 = false, f1 = false, f2 = false;
+        for (const auto& wg : widgets_) {
+            if (wg.id == kWTabFeatures)     { out.r0 = wg.rc; f0 = true; }
+            if (wg.id == kWTabSettings)     { out.r1 = wg.rc; f1 = true; }
+            if (wg.id == kWTabExperimental) { out.r2 = wg.rc; f2 = true; }
+        }
+        out.all_present = f0 && f1 && f2;
+        if (out.all_present && panel_w > 0) {
+            const Widget* h0 = hit_test((out.r0.left + out.r0.right) / 2, 13, panel_w, 400);
+            const Widget* h1 = hit_test((out.r1.left + out.r1.right) / 2, 13, panel_w, 400);
+            const Widget* h2 = hit_test((out.r2.left + out.r2.right) / 2, 13, panel_w, 400);
+            out.all_hittable = (h0 && h0->id == kWTabFeatures) &&
+                               (h1 && h1->id == kWTabSettings) &&
+                               (h2 && h2->id == kWTabExperimental);
+        }
+        return out;
+    }
+    static int test_last_layout_w() noexcept { return s_last_layout_w_; }
+    static int test_scroll_top_y() noexcept  { return s_scroll_top_y_; }
+
     // Simulates a checkbox click exactly like WM_LBUTTONDOWN does (toggle_checkbox).
     void test_toggle_checkbox(int widget_id) { toggle_checkbox(static_cast<WidgetId>(widget_id)); }
     static constexpr int test_widget_id_disable_alt_menu() noexcept { return kWChkExpDisableAltMenu; }
@@ -374,8 +407,17 @@ public:
             s_hotkey_capture_target_.store(0, std::memory_order_release);
             if (self && self->panel_hwnd_ && IsWindow(self->panel_hwnd_)) {
                 RECT cr{};
-                GetClientRect(self->panel_hwnd_, &cr);
-                self->layout_controls(cr.right - cr.left);
+                if (GetClientRect(self->panel_hwnd_, &cr) && (cr.right - cr.left) > 0) {
+                    const int cw = cr.right - cr.left;
+                    const int ch = cr.bottom - cr.top;
+                    self->last_wm_size_w_ = cw;
+                    if (ch > 0) self->last_wm_size_h_ = ch;
+                    self->layout_controls(cw);
+                    if (ch > 0) {
+                        self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - ch));
+                    }
+                    self->reposition_edits();
+                }
                 InvalidateRect(self->panel_hwnd_, nullptr, FALSE);
             }
         };
@@ -542,8 +584,14 @@ public:
         if (panel_hwnd_ && IsWindow(panel_hwnd_)) {
             if (changed) {
                 RECT cr{};
-                if (GetClientRect(panel_hwnd_, &cr) && (cr.right - cr.left) > 0) {
-                    layout_controls(cr.right - cr.left);
+                if (GetClientRect(panel_hwnd_, &cr) && (cr.right - cr.left) > 0 && (cr.bottom - cr.top) > 0) {
+                    const int cw = cr.right - cr.left;
+                    const int ch = cr.bottom - cr.top;
+                    last_wm_size_w_ = cw;
+                    last_wm_size_h_ = ch;
+                    layout_controls(cw);
+                    scroll_y_ = std::clamp(scroll_y_, 0, std::max(0, content_h_ - ch));
+                    reposition_edits();
                 }
             }
             InvalidateRect(panel_hwnd_, nullptr, FALSE);
@@ -751,6 +799,7 @@ public:
         GetClientRect(panel_hwnd_, &cr);
         const int w = cr.right - cr.left;
         const int h = cr.bottom - cr.top;
+        s_last_layout_w_ = -1;
         if (w > 0 && h > 0) {
             last_wm_size_w_ = w;
             last_wm_size_h_ = h;
@@ -1370,7 +1419,7 @@ private:
                     RECT s{ prev_rc.left, std::max<LONG>(win_rc[3], prev_rc.top), prev_rc.right, prev_rc.bottom };
                     InvalidateRect(host_hwnd, &s, FALSE);
                 }
-                if (!size_changed && pos_changed) {
+                if ((!size_changed && pos_changed) || (size_changed && w != s_last_layout_w_)) {
                     RedrawWindow(panel_hwnd_, nullptr, nullptr,
                                  RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
                 }
@@ -2131,6 +2180,8 @@ private:
     }
 
     void layout_controls(int panel_w) {
+        if (panel_w <= 0) return;
+        s_last_layout_w_ = panel_w;
         widgets_.clear();
         ensure_fonts();
         const int sb_w = 14;
@@ -2195,12 +2246,17 @@ private:
         int y = 0;
         active_tab_ = std::clamp(active_tab_, 0, 2);
         {
-            const int tw0 = std::max(40, panel_w / 3);
-            const int tw1 = std::max(40, (panel_w - tw0) / 2);
-            const int tw2 = std::max(40, panel_w - tw0 - tw1);
-            add_btn(kWTabFeatures,     L"Tools",       0,         0, tw0, active_tab_ == 0, 26);
-            add_btn(kWTabSettings,     L"Performance", tw0,       0, tw1, active_tab_ == 1, 26);
-            add_btn(kWTabExperimental, L"General",     tw0 + tw1, 0, tw2, active_tab_ == 2, 26);
+            const int tw0 = panel_w / 3;
+            const int tw1 = (panel_w - tw0) / 2;
+            const int tw2 = panel_w - tw0 - tw1;
+            auto add_tab = [&](WidgetId id, const wchar_t* label, int x, int w, bool active) {
+                Widget wg{ id, WKind::Button, { x, 0, x + std::max(1, w), 26 }, label };
+                wg.accent = active;
+                widgets_.push_back(std::move(wg));
+            };
+            add_tab(kWTabFeatures,     L"Tools",       0,         tw0, active_tab_ == 0);
+            add_tab(kWTabSettings,     L"Performance", tw0,       tw1, active_tab_ == 1);
+            add_tab(kWTabExperimental, L"General",     tw0 + tw1, tw2, active_tab_ == 2);
             y = 26;
         }
         {
@@ -4340,10 +4396,12 @@ private:
                             RECT bar{ r.left, r.bottom - 2, r.right, r.bottom };
                             fill_solid(mdc, bar, s_theme_.accent_bdr);
                         }
-                        if (r.right - r.left > 8) {
-                            RECT tr{ r.left + 4, r.top, r.right - 4, r.bottom - (wg.accent ? 2 : 1) };
+                        if (r.right - r.left > 6) {
+                            HGDIOBJ prev_f = SelectObject(mdc, ((r.right - r.left) < 76) ? sub_font_ : ui_font_);
+                            RECT tr{ r.left + 3, r.top, r.right - 3, r.bottom - (wg.accent ? 2 : 1) };
                             SetTextColor(mdc, wg.accent ? s_theme_.text : s_theme_.subtab_text);
                             DrawTextW(mdc, wg.text.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                            SelectObject(mdc, prev_f);
                         }
                         break;
                     }
@@ -4679,13 +4737,14 @@ private:
         auto* self = reinterpret_cast<TurboFeaturesPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
 
-        // Hold Space to Scroll: Space + drag pans the panel below the pinned tab strip.
+        // Hold Space to Scroll: Space + drag pans the panel (including starts on the top header
+        // strip so a Space-drag near the top never falls through to the master Turbo on/off toggle).
         if (PanelSpacePan::wants(hwnd, msg)) {
             RECT cr{}; GetClientRect(hwnd, &cr);
             const int w = cr.right - cr.left, h = cr.bottom - cr.top;
             const int max_s = std::max(0, self->content_h_ - h);                    // same expression as scroll_to()
             PanRegion reg{};
-            reg.viewport = { 0, s_scroll_top_y_, w - (max_s > 0 ? 14 : 0), h };     // below pinned strip, left of scrollbar
+            reg.viewport = { 0, 0, w - (max_s > 0 ? 14 : 0), h };                   // whole panel left of scrollbar
             reg.pos_y = &self->scroll_y_;
             reg.max_y = max_s;
             reg.apply = &psp_apply;
@@ -4733,11 +4792,15 @@ private:
                             wcsncpy_s(s_last_bug_status_, cur_bl, _TRUNCATE);
                             wcsncpy_s(s_last_bug_button_, cur_btn, _TRUNCATE);
                             RECT bcr{};
-                            GetClientRect(hwnd, &bcr);
-                            self->layout_controls(bcr.right - bcr.left);
-                            self->scroll_y_ = std::clamp(self->scroll_y_, 0,
-                                std::max(0, self->content_h_ - static_cast<int>(bcr.bottom - bcr.top)));
-                            self->reposition_edits();
+                            if (GetClientRect(hwnd, &bcr) && (bcr.right - bcr.left) > 0 && (bcr.bottom - bcr.top) > 0) {
+                                const int bw = bcr.right - bcr.left;
+                                const int bh = bcr.bottom - bcr.top;
+                                self->last_wm_size_w_ = bw;
+                                self->last_wm_size_h_ = bh;
+                                self->layout_controls(bw);
+                                self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - bh));
+                                self->reposition_edits();
+                            }
                             InvalidateRect(hwnd, nullptr, FALSE);
                         }
                     }
@@ -4853,7 +4916,8 @@ private:
                 GetClientRect(hwnd, &cr);
                 const int cw = cr.right - cr.left;
                 const int ch = cr.bottom - cr.top;
-                if (cw > 0 && ch > 0 && (cw != self->last_wm_size_w_ || ch != self->last_wm_size_h_ || self->widgets_.empty())) {
+                if (cw > 0 && ch > 0 &&
+                    (cw != s_last_layout_w_ || cw != self->last_wm_size_w_ || ch != self->last_wm_size_h_ || self->widgets_.empty())) {
                     self->last_wm_size_w_ = cw;
                     self->last_wm_size_h_ = ch;
                     self->layout_controls(cw);
@@ -4921,6 +4985,12 @@ private:
             case WM_LBUTTONDOWN: {
                 self->close_dropdown_popup();
                 const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+                // Even when max_scroll == 0 (no pan started), never let a plain Space+click on the
+                // pinned header accidentally toggle the master "Turbo on" switch or change tabs.
+                if (my < s_scroll_top_y_ &&
+                    PanelSpacePan::plain_space_held(hwnd, is_capturing_hotkey() || self->sb_drag_ || self->shutting_down_)) {
+                    return 0;
+                }
 
                 // If user clicked inside an EditFrame padding area (below pinned strip), focus its child EDIT control directly!
                 if (my >= s_scroll_top_y_) {
@@ -4961,11 +5031,25 @@ private:
                 const Widget* wg = self->hit_test(mx, my, w, h);
                 if (!wg) return 0;
 
+                // Re-query live client bounds after any callback that may synchronously resize the
+                // panel (e.g. toggling Turbo on/off or Side-by-Side Panel Docking flattens/restores
+                // splits and fires WM_SIZE mid-click, invalidating the pre-click `w, h`).
+                auto relayout_live = [&]() {
+                    RECT lcr{};
+                    if (GetClientRect(hwnd, &lcr) && (lcr.right - lcr.left) > 0 && (lcr.bottom - lcr.top) > 0) {
+                        const int cw = lcr.right - lcr.left;
+                        const int ch = lcr.bottom - lcr.top;
+                        self->last_wm_size_w_ = cw;
+                        self->last_wm_size_h_ = ch;
+                        self->layout_controls(cw);
+                        self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - ch));
+                        self->reposition_edits();
+                    }
+                };
+
                 if (wg->kind == WKind::CheckBox) {
                     self->toggle_checkbox(wg->id);
-                    self->layout_controls(w);
-                    self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - h));
-                    self->reposition_edits();
+                    relayout_live();
                     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
                 } else if (wg->kind == WKind::DropDown) {
                     if (wg->id == kWDdRuleTool) {
@@ -4987,18 +5071,14 @@ private:
                             e->panel_open_sections_mask ^= bit;
                             self->commit_live(false);
                         }
-                        self->layout_controls(w);
-                        self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - h));
-                        self->reposition_edits();
+                        relayout_live();
                         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
                         return 0;
                     }
                     if (is_more_toggle(wg->id)) {
                         const uint32_t bit = 1u << static_cast<uint32_t>(wg->id - kWMoreSmart);
                         s_more_open_mask_ ^= bit;
-                        self->layout_controls(w);
-                        self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - h));
-                        self->reposition_edits();
+                        relayout_live();
                         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
                         return 0;
                     }
@@ -5257,9 +5337,7 @@ private:
                             // Save captures the click instant and schedules the dialog; it returns at once.
                             // `wg` dangles after the re-layout below, so it is not touched again.
                             dispatch_bug_log_button(wg->id);
-                            self->layout_controls(w);
-                            self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - h));
-                            self->reposition_edits();
+                            relayout_live();
                             break;
                         default: break;
                     }
@@ -5444,7 +5522,8 @@ private:
     static inline CspThemePalette                 s_theme_{};
     static inline uint32_t                        s_theme_sig_                = 0;
     static inline uint32_t                        s_more_open_mask_           = 0u;
-    static inline int                             s_scroll_top_y_             = 68;
+    static inline int                             s_scroll_top_y_             = 58;
+    static inline int                             s_last_layout_w_            = -1;
     static inline wchar_t                         s_last_redo_status_[160]{};
     // v1.0.3 Bug Reports & Logs (static: 0 bytes added to sizeof(TurboFeaturesPanel))
     static inline TriggerBugLogSaveFn             s_on_bug_log_save_          = nullptr;

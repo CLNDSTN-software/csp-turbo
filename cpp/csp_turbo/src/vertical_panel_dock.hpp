@@ -3081,12 +3081,30 @@ public:
         } else {
             if (!prev_enabled && initialized_.load(std::memory_order_acquire) && base_) {
                 std::vector<PersistedSplitEntry> to_restore;
+                bool from_persisted = false;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     to_restore = saved_splits_before_disable_;
+                    if (to_restore.empty() && !loaded_persisted_.empty()) {
+                        to_restore = loaded_persisted_;
+                        from_persisted = true;
+                    }
                 }
                 if (!to_restore.empty()) {
-                    reconstruct_persisted_splits_seh(to_restore);
+                    bool allow_restore = true;
+                    if (from_persisted) {
+                        // Only reconstruct from disk fallback when no live splits already exist in CSP
+                        // (prevents double-wrapping on normal Turbo-ON hot-reloads while recovering
+                        // splits after a hot-reload or restart that happened in Stock Mode).
+                        if (has_any_live_split_docks_seh()) {
+                            allow_restore = false;
+                        }
+                    }
+                    if (allow_restore) {
+                        reconstruct_persisted_splits_seh(to_restore);
+                    }
+                    std::lock_guard<std::mutex> lk(mu_);
+                    saved_splits_before_disable_.clear();
                 }
             }
             geom_dirty_.store(true, std::memory_order_release);
@@ -3105,6 +3123,23 @@ public:
     std::vector<PersistedSplitEntry> loaded_persisted_splits() const {
         std::lock_guard<std::mutex> lk(mu_);
         return loaded_persisted_;
+    }
+
+    // Headless test helpers verifying Stock-Mode backup/restore fallback across hot-reloads.
+    std::vector<PersistedSplitEntry> test_resolve_disabled_backup_splits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return !saved_splits_before_disable_.empty() ? saved_splits_before_disable_ : loaded_persisted_;
+    }
+
+    std::vector<PersistedSplitEntry> test_resolve_enable_restore_splits(bool has_live_splits) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!saved_splits_before_disable_.empty()) return saved_splits_before_disable_;
+        if (!has_live_splits && !loaded_persisted_.empty()) return loaded_persisted_;
+        return {};
+    }
+
+    void test_persist_splits_best_effort() noexcept {
+        persist_splits_locked_best_effort();
     }
 
     bool has_pending_split() const noexcept {
@@ -3956,12 +3991,15 @@ public:
             }
             persist_splits_locked_best_effort();
         } else {
-            // Preserve the user's splits across Stock Mode / disabled saves and exits so toggling
-            // Side-by-Side Panel Docking back on after a restart restores their layout intact.
+            // Preserve the user's splits across Stock Mode / disabled saves and exits (including
+            // after a hot-reload or CSP restart while disabled, when saved_splits_before_disable_
+            // is empty and the persisted INI copy in loaded_persisted_ is the authoritative backup).
             std::vector<PersistedSplitEntry> saved_copy;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                saved_copy = saved_splits_before_disable_;
+                saved_copy = !saved_splits_before_disable_.empty()
+                    ? saved_splits_before_disable_
+                    : loaded_persisted_;
             }
             if (!saved_copy.empty()) {
                 embedded_ini = serialize_splits_ini(saved_copy);
@@ -5946,6 +5984,11 @@ private:
             release_sp_seh(rem_child_sp);
             return false;
         }
+    }
+
+    bool has_any_live_split_docks_seh() const noexcept {
+        SelfHealSnapshot hs{};
+        return collect_palette_health_seh(nullptr, 0ULL, hs) && hs.split_dock_count > 0u;
     }
 
     // ------------------------------------------------------------------------
@@ -8219,6 +8262,10 @@ private:
             path = ini_path_;
             if (!base_) {
                 entries = export_registry_to_persisted(registry_);
+            }
+            // Never overwrite a non-empty on-disk split backup with an empty snapshot while disabled.
+            if (!enabled_latch_.load(std::memory_order_acquire) && entries.empty() && !loaded_persisted_.empty()) {
+                return;
             }
             loaded_persisted_ = entries;
         }
