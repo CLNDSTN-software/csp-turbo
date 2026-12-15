@@ -34038,6 +34038,72 @@ static int run_double_tap_header_collapse_tests() {
         chk(d.fire && d.toggle.button == HeaderButton::Collapse && d.toggle.new_state == 1,
             "T1d double tap on collapsed bottom strip expands the bottom dock (3 -> 1)");
     }
+    // T1e: bottom palette horizontal PWBoothTabBar (Timeline single-tab + split_0 multi-tab + compact state 2)
+    {
+        // Single-tab expanded Timeline (exact live geometry from split_0): menu (948..967), tab (968..1037), clipped overflow (3356..3380)
+        const RectI tl_bar{ 946, 1296, 3356, 1322 };
+        const RectI tl_menu{ 948, 1296, 967, 1322 };
+        const RectI tl_ovf{ 3356, 1296, 3380, 1322 };
+        const RectI tl_tabs[1] = { RectI{ 968, 1302, 1037, 1321 } };
+        const RectI tl_hit = compute_tabbar_hit_strip(tl_bar, 1, tl_menu, true, tl_ovf, true, tl_tabs, 1);
+        chk(tl_hit.left == 969 && tl_hit.right == 3356 && tl_hit.top == 1296 && tl_hit.bottom == 1322,
+            "T1e Timeline single-tab hit strip excludes menu button and covers title tab + empty bar");
+        // Multi-tab CSP Turbo + Light Table: excludes BOTH tabs so tab switching never collapses
+        const RectI mt_bar{ 530, 1296, 924, 1322 };
+        const RectI mt_menu{ 532, 1296, 551, 1322 };
+        const RectI mt_ovf{ 924, 1296, 948, 1322 };
+        const RectI mt_tabs[2] = { RectI{ 552, 1302, 647, 1321 }, RectI{ 647, 1302, 727, 1321 } };
+        const RectI mt_hit = compute_tabbar_hit_strip(mt_bar, 1, mt_menu, true, mt_ovf, true, mt_tabs, 2);
+        chk(mt_hit.left == 729 && mt_hit.right == 924,
+            "T1e multi-tab bottom bar excludes menu + all tabs, leaving empty horizontal strip");
+        // Compact mode (state == 2) on single-tab Timeline excludes the tab (clicking tab opens popup)
+        const RectI tl_s2 = compute_tabbar_hit_strip(tl_bar, 2, tl_menu, true, tl_ovf, false, tl_tabs, 1);
+        chk(tl_s2.left == 1039 && tl_s2.right == 3356,
+            "T1e compact state-2 bottom tab bar excludes tab so popup clicks stay stock");
+        // Visible in-bounds overflow button shrinks right edge; overflowing bar returns empty; 0 tabs fail-closed
+        const RectI full_tabs[2] = { RectI{ 552, 1302, 750, 1321 }, RectI{ 750, 1302, 905, 1321 } };
+        const RectI in_ovf{ 906, 1296, 924, 1322 };
+        chk(compute_tabbar_hit_strip(mt_bar, 1, mt_menu, true, in_ovf, true, full_tabs, 2).empty(),
+            "T1e overflowing tab bar with visible overflow button yields empty rect");
+        chk(compute_tabbar_hit_strip(tl_bar, 1, tl_menu, true, tl_ovf, false, tl_tabs, 0).empty(),
+            "T1e zero-tab read failure fails closed (empty rect)");
+
+        HeaderCandidate tb_cands[2]{};
+        tb_cands[0].id = 0x7AB1; tb_cands[0].action_bar = 0xD8A1; tb_cands[0].kind = HeaderKind::BoothTabBar;
+        tb_cands[0].state = 1; tb_cands[0].bar = tl_hit;
+        tb_cands[0].btn_vis[0] = true; tb_cands[0].btn_vis[1] = true;
+        tb_cands[1].id = 0x7AB2; tb_cands[1].action_bar = 0xD8A2; tb_cands[1].kind = HeaderKind::BoothTabBar;
+        tb_cands[1].state = 1; tb_cands[1].bar = mt_hit;
+        tb_cands[1].btn_vis[0] = true; tb_cands[1].btn_vis[1] = true;
+
+        // Menu button and multi-tab labels miss (pass through to CSP)
+        chk(find_header_at(tb_cands, 2, 955, 1308).hit == HeaderHit::Miss, "T1e Timeline menu button excluded");
+        chk(find_header_at(tb_cands, 2, 600, 1308).hit == HeaderHit::Miss, "T1e multi-tab label excluded");
+        // Double-tap on Timeline's empty top bar fires Collapse (1 -> 3) targeting drag bar 0xD8A1
+        DoubleTapHeaderCore c1;
+        c1.on_input(K::Down, 1500, 1308, 12000, tb_cands, 2, true);
+        c1.on_input(K::Up, 1500, 1308, 12040, tb_cands, 2, true);
+        CoreDecision d1 = c1.on_input(K::Down, 1504, 1309, 12180, tb_cands, 2, true);
+        chk(d1.fire && d1.cand_index == 0 && tb_cands[d1.cand_index].action_bar == 0xD8A1 &&
+            d1.toggle.button == HeaderButton::Collapse && d1.toggle.new_state == 3,
+            "T1e double tap on Timeline horizontal top bar fires Collapse (1 -> 3)");
+        // Double-tap on Timeline title label also fires in single-tab expanded mode
+        DoubleTapHeaderCore c2;
+        c2.on_input(K::Down, 1000, 1308, 13000, tb_cands, 2, true);
+        CoreDecision d2 = c2.on_input(K::Down, 1002, 1308, 13160, tb_cands, 2, true);
+        chk(d2.fire && d2.cand_index == 0 && d2.toggle.new_state == 3,
+            "T1e double tap on Timeline title tab collapses bottom dock");
+        // State 2 BoothTabBar expands back via Iconize (2 -> 1); alt icon button also supported
+        tb_cands[0].state = 2;
+        tb_cands[0].bar = tl_s2;
+        DoubleTapHeaderCore c3;
+        c3.on_input(K::Down, 1500, 1308, 14000, tb_cands, 2, true);
+        CoreDecision d3 = c3.on_input(K::Down, 1502, 1308, 14160, tb_cands, 2, true);
+        chk(d3.fire && d3.toggle.button == HeaderButton::Iconize && d3.toggle.new_state == 1,
+            "T1e state-2 BoothTabBar expands via Iconize (2 -> 1)");
+        chk(resolve_header_toggle(HeaderKind::BoothTabBar, 1, false, false, true).button == HeaderButton::IconizeAlt,
+            "T1e BoothTabBar supports alt icon button like BoothBar");
+    }
     // T2: outside radius, expired window, hardware bounce
     {
         DoubleTapHeaderCore core;
