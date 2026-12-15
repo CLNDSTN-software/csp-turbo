@@ -32922,7 +32922,7 @@ static int run_v103_stability_core_tests() {
         tg.mark_process_detaching();
     }
 
-    // S3: VerticalPanelDockEngine starts with enabled_latch_ == false after init() (respects Stock Mode on boot)
+    // S3: VerticalPanelDockEngine Stock Mode latch + durable persisted backup/restore across hot-reload
     {
         VerticalPanelDockEngine vpd;
         vpd.init(0u, L"");
@@ -32933,6 +32933,47 @@ static int run_v103_stability_core_tests() {
         vpd.on_settings_changed(false);
         chk(!vpd.is_enabled(), "S3c: on_settings_changed(false) disables latch");
         vpd.shutdown();
+
+        // S3d-S3f: Hot-reload while in Stock Mode must preserve csp_turbo_panel_splits.ini on disabled
+        // saves, restore persisted splits when re-enabled with no live splits, avoid double-wrapping
+        // when live splits already exist, and refuse to overwrite a non-empty INI with empty while off.
+        wchar_t tmp_root[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_root);
+        const std::wstring dir = std::wstring(tmp_root) + L"csp_turbo_vdock_stock_reload_test";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        const std::wstring ini = dir + L"\\csp_turbo_panel_splits.ini";
+        const char* sample_ini =
+            "; CSP-Turbo Panel Splits\r\n"
+            "[vertical_panel_splits]\r\n"
+            "version=3\r\n"
+            "split_0=split_0|pk_palettekindtool:0.4000,pk_palettekindsubtool:0.6000|H|side||320\r\n"
+            "count=1\r\n";
+        HANDLE hf = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(hf, sample_ini, static_cast<DWORD>(std::strlen(sample_ini)), &wr, nullptr);
+            CloseHandle(hf);
+        }
+        VerticalPanelDockEngine vpd2;
+        vpd2.init(0u, dir.c_str()); // Simulates fresh Gen N+1 hot-reload while Stock Mode is ON
+        const auto dis_bak = vpd2.test_resolve_disabled_backup_splits();
+        chk(dis_bak.size() == 1u && dis_bak[0].pane_keys.size() == 2u,
+            "S3d: disabled Stock-Mode save after hot-reload falls back to loaded_persisted_ (never strips splits)");
+        const auto res_empty_live = vpd2.test_resolve_enable_restore_splits(false);
+        chk(res_empty_live.size() == 1u,
+            "S3e: re-enable after Stock-Mode hot-reload restores from loaded_persisted_ when no live splits exist");
+        const auto res_has_live = vpd2.test_resolve_enable_restore_splits(true);
+        chk(res_has_live.empty(),
+            "S3e: Turbo-ON hot-reload with existing live splits does not double-wrap from loaded_persisted_");
+        vpd2.test_persist_splits_best_effort(); // While disabled & empty registry: must NOT wipe INI on disk!
+        vpd2.shutdown();
+        VerticalPanelDockEngine vpd3;
+        vpd3.init(0u, dir.c_str());
+        chk(vpd3.loaded_persisted_splits().size() == 1u,
+            "S3f: disabled persist_splits_locked_best_effort must not overwrite non-empty INI with empty");
+        vpd3.shutdown();
+        DeleteFileW(ini.c_str());
+        RemoveDirectoryW(dir.c_str());
     }
 
     // S4: EmptyLayerEyeView::restore skips writing into a reallocated item vector, and EmptyEyeMsgHost
@@ -33007,7 +33048,32 @@ static int run_v103_stability_core_tests() {
         gbr.mark_process_detaching();
     }
 
-    if (fails == 0) std::printf("  [PASS] S1-S5: v1.0.3 Stability Core suite\n");
+    // S6: TurboFeaturesPanel tab layout stays in-bounds at narrow widths (64..394), ignores 0px layout,
+    //     and tracks s_last_layout_w_ so stale-width re-entrant resizes (2902 -> 394) self-heal cleanly.
+    {
+        struct PaddedTabCfg { TurboConfig val{}; uint8_t pad[1024]{}; } pc;
+        TurboConfigExt* ext = turbo_config_ext_ptr(&pc.val);
+        *ext = TurboConfigExt{};
+        pc.val.enabled = true;
+        auto panel = std::make_unique<TurboFeaturesPanel>();
+        for (int pw : { 64, 80, 96, 120, 180, 394, 2902 }) {
+            const auto ti = panel->test_tab_layout(pw, &pc.val);
+            chk(ti.all_present && ti.all_hittable, "S6a: all 3 main tabs present & hittable");
+            chk(ti.r0.left == 0 && ti.r0.right == ti.r1.left && ti.r1.right == ti.r2.left && ti.r2.right == pw,
+                "S6b: 3 main tabs partition [0, panel_w] with zero overflow or gap");
+            chk(ti.last_layout_w == pw, "S6c: s_last_layout_w_ tracks exact layout width");
+        }
+        // Zero-width layout (minimized / iconic window) must be a no-op and never corrupt valid tabs
+        const auto after_zero = panel->test_tab_layout(0, &pc.val);
+        chk(after_zero.last_layout_w == 2902 && after_zero.r2.right == 2902,
+            "S6d: layout_controls(0) preserves previous valid layout");
+        // Shrinking from 2902 -> 394 (Stock Mode -> split_0 restore) cleanly relayouts all 3 tabs inside 394 px
+        const auto shrunk = panel->test_tab_layout(394, &pc.val);
+        chk(shrunk.all_present && shrunk.all_hittable && shrunk.r2.right == 394 && shrunk.last_layout_w == 394,
+            "S6e: 2902 -> 394 shrink keeps all 3 tabs inside [0, 394]");
+    }
+
+    if (fails == 0) std::printf("  [PASS] S1-S6: v1.0.3+ Stability Core suite\n");
     return fails;
 }
 

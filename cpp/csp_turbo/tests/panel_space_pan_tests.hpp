@@ -710,7 +710,26 @@ static int run_panel_space_pan_tests() {
             SendMessageW(H, WM_KEYDOWN, 'A', 0);
             chk(fk.own_key == 1, "K3 other keys always reach the panel");
         }
-        group("F1-F3 child forwarding, K1-K3 focused-panel key edges", f0);
+        // K4: plain_space_held guards pinned header controls against accidental Space+click toggle
+        {
+            reset_fake(fk);
+            PSP::TestInput in = input_for(H, true);
+            PSP::test_set_input(in);
+            chk(PSP::plain_space_held(H, false), "K4a plain Space held returns true");
+            chk(!PSP::plain_space_held(H, true), "K4b suppressed returns false");
+            in.ctrl = true;
+            PSP::test_set_input(in);
+            chk(!PSP::plain_space_held(H, false), "K4c Ctrl+Space returns false");
+            in.ctrl = false;
+            in.focus = fk.edit;
+            PSP::test_set_input(in);
+            chk(!PSP::plain_space_held(H, false), "K4d EDIT focus returns false");
+            in.focus = H;
+            in.space = false;
+            PSP::test_set_input(in);
+            chk(!PSP::plain_space_held(H, false), "K4e Space up returns false");
+        }
+        group("F1-F3 child forwarding, K1-K4 focused-panel key edges & header guard", f0);
     }
 
     // ======================= Cleanup =======================
