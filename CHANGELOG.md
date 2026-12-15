@@ -2,6 +2,30 @@
 
 All notable changes to CSP-Turbo are documented in this file.
 
+## [1.0.4] - 2026-12-15
+
+Workspace and tool usability release for Clip Studio Paint `5.2.1.0` (Windows x64): disable Alt menu row activation, Hold Space + drag scrolling across CSP-Turbo panels and popups, free-draw Smart Fill gap dam lines, reliable double-tap dock header collapsing across left, right, bottom, and semi-collapsed docks with a configurable collapse target, Actions+ Light Table layer selection fix, and panel tab and side-by-side split stability fixes.
+
+### Drawing tools, workspace, and Actions+
+- **Disable Alt menu row activation (experimental, #163):** Tapping or releasing `Alt` (for example after the Alt eyedropper, an Alt+drag brush resize, or an Alt+click) no longer activates Clip Studio Paint's top menu bar (`File`, `Edit`, and so on) or traps keyboard focus in menu mode, while keeping Alt shortcuts, `Alt+F4`, `Alt+Space`, `F10`, and clicking the menu bar working normally. Configurable under **Window -> CSP Turbo -> General -> Hotkeys**.
+- **Hold Space + drag scrolling in CSP-Turbo panels (#164):** Hold `Space` and drag with mouse or pen to scroll CSP-Turbo panels and dropdown popups (**Window -> CSP Turbo**, **Preferences -> Turbo**, **Actions+ Studio**, **My Actions+**, **Time-Travel History**, and **Redo Recovery**) without accidentally toggling controls or interfering with text inputs, shortcut capture, or `Ctrl`/`Shift`/`Alt` + `Space`.
+- **Smart Fill free-draw gap dam lines (experimental, #166):** `Shift+drag` now draws a curved centerline gap dam following your mouse, Wintab, or Windows Ink stroke with Far-Side Flip support and automatic straight-line fallback for near-straight strokes. Turn off **Free-draw dam lines** under **Tools -> Smart Fill** to use straight dams.
+- **Double-Tap Header Bar to Collapse Dock fixes and Collapse to option (#170, #172, #174, #176, fixes #169, #171, #173, #175):**
+  - Fixed main-frame window filtering so docked headers on left, right, and bottom palettes respond reliably to mouse, Wintab stylus, and Windows Ink, and added bottom-dock horizontal tab bar (`PWBoothTabBar`, such as Timeline) support.
+  - Fixed immediate post-collapse and post-restore double-click re-arming so back-to-back collapse and expand cycles work on the first double-click.
+  - Fixed semi-collapsed (icon-strip) side and bottom headers by removing extra button padding on compact state-2 bars, tolerating slight second-tap drift once Tap 1 lands on the bar (while keeping direct button clicks stock), enabling double-click along the empty vertical icon strip below palette icons on side columns at all DPIs, scanning the main shell dock tree so columns with open flyouts stay active, and reconciling mid-pair touch toggles.
+  - Added the **Collapse to** dropdown under **Window -> CSP Turbo -> General -> Double-Tap Header Bar to Collapse Dock** (`double_tap_header_collapse_mode`) to choose **Fully collapsed (thin bar)** or **Semi-collapsed (icon strip)**.
+- **Actions+ Find & select layer on Light Table layers (#168, fixes #167):** Fixed Actions+ layer selection doing nothing when a Light Table proxy layer is currently selected.
+- **CSP Turbo settings tabs and side-by-side split protection (#165):** Fixed missing **Tools / Performance / General** tabs in **Window -> CSP Turbo** across resizes and toggles, and protected saved side-by-side dock splits from being lost across Stock Mode toggles and reloads.
+
+### Documentation
+- Clarified in `README.md` that CSP-Turbo never writes to or modifies `.clip` project files and affects only the running Clip Studio Paint application and its renderer.
+
+### Verification
+- `csp_turbo_tests.exe --no-bench`: `ALL TESTS PASSED BIT-EXACT!` (including `--alt-menu`, `--smart-fill-freehand`, `--header-collapse` T1-T10 + T1g, `--lt-select`, and the 8-subsystem deterministic fuzz suite across 235 INI keys with 0 failures).
+- `installer_core_tests.exe`: `48/48` C++ installer tests passed; `CSP-Turbo-Setup.exe --self-test`: `19/19` checks passed (`failures=0`); `test_pack_installer_payload.py`: `13/13` packer tests passed.
+- `verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --installer .\bin\CSP-Turbo-Setup.exe --isolated --release-check`: `180/180` 5.2.1.0 hooks, shader SHA-256 verification, release docs, static guardrails, OS-only imports, PE metadata, installer PE hygiene, and isolated 1-file `LoadLibrary` smoke test passed (`result=0`).
+
 ## [1.0.3] - 2026-12-15
 
 Full GPU animation playback and interactive GPU canvas compositing, GPU Timeline rendering, exact GPU area-box viewport filtering, standalone 1-click GUI installer, one-click privacy-redacted Bug Reports & Logs saver, Dim Eye on Empty Layers, Shift-Line angle snapping, wider double-tap rotation reset, double-tap dock header collapse, per-tab timeline view memory, and comprehensive stability hardening for Clip Studio Paint `5.2.1.0` (Windows x64).

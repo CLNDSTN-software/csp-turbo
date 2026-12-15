@@ -25,9 +25,9 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a single reversible ru
 CSP-Turbo stores settings, backups, actions, and logs in `%LOCALAPPDATA%\CSP-Turbo\`.
 
 <details>
-<summary><strong>Manual DLL installation</strong> (<code>CSP-Turbo-v1.0.3-Win64-CSP5.2.1.zip</code>)</summary>
+<summary><strong>Manual DLL installation</strong> (<code>CSP-Turbo-v1.0.4-Win64-CSP5.2.1.zip</code>)</summary>
 
-1. Download `CSP-Turbo-v1.0.3-Win64-CSP5.2.1.zip` from the Releases page and extract `CSP-Turbo.dll`.
+1. Download `CSP-Turbo-v1.0.4-Win64-CSP5.2.1.zip` from the Releases page and extract `CSP-Turbo.dll`.
 2. Right-click `CSP-Turbo.dll`, open **Properties**, and check **Unblock** if Windows shows a security notice at the bottom of the dialog.
 3. Copy `CSP-Turbo.dll` into Clip Studio Paint's plugin folder:
 
@@ -52,7 +52,7 @@ C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\PlugIn\PAINT\CSP-Turbo
 
 Measured on Clip Studio Paint `5.2.1.0` (Windows x64) and `csp_turbo_tests.exe`. Expand any section for full tables and methodology.
 
-| Benchmark | Stock Clip Studio Paint | CSP-Turbo `v1.0.3` | Speedup / Result |
+| Benchmark | Stock Clip Studio Paint | CSP-Turbo `v1.0.4` | Speedup / Result |
 | --- | --- | --- | --- |
 | 8K 2D animation playback (500 layers, 240 frames, 100% zoom) | ~29.6 s pre-render wait | ~3 to 5 ms start, **55 to 58 fps** live | Instant playback without CPU pre-render |
 | Multi-layer + 3D animation playback (2048x1536, ~160 layers, 2 animated 3D, 100% zoom) | ~15 to 20 fps (prior 512 MB VRAM cap) | **22.8 fps** cold / **24.0 fps** warm (**1.40 ms** CPU p50) | **417 fps** uncapped, 0 full 3D re-renders |
