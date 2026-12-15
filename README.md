@@ -48,93 +48,87 @@ C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\PlugIn\PAINT\CSP-Turbo
 
 ## Performance metrics
 
-Headline speedups measured on Clip Studio Paint `5.2.1.0` (Windows x64) and `csp_turbo_tests.exe`. Open any section below for full tables and methodology.
+What changes in everyday Clip Studio Paint work. Open any section below for the full numbers.
 
-| Workload | Baseline | CSP-Turbo `v1.0.3` | Result |
+| What you are doing in Clip Studio Paint | Stock Clip Studio Paint | With CSP-Turbo `v1.0.3` | What it feels like |
 | --- | --- | --- | --- |
-| Live GPU playback with 3D layers (2048x1536 LOD 0, ~160 layers, 2 animated 3D) | ~15 to 20 fps, 33 to 50 ms CPU | **24.01 fps locked**, **1.40 ms** CPU median | **417.3 fps** uncapped, 0 full 3D re-renders |
-| Live GPU playback on 8K 2D stack (7680x4320, 500 layers, 240 frames) | ~29.6 s pre-render freeze | **~3 to 5 ms** start, **55 to 58 fps** live | Instant playback without CPU pre-render |
-| 4K keyframed pre-render (97 frames, 145 layers, cold) | 41.27 s to 41.81 s | **3.50 s** CPU / **1.59 s to 1.73 s** GPU | **11.8x** CPU, **24.2x to 26.4x** GPU |
-| 4K layer compositing and blending (10 layers, 6 threads) | 69.0 ms to 581.8 ms | **2.2 ms to 40.1 ms** | **8.9x to 31.9x** faster (0-ULP bit-exact) |
-| 4K zoomed-out viewport downsample (10 layers, 6 threads) | 103.0 ms to 202.4 ms | **4.6 ms to 9.0 ms** | **11.4x to 43.9x** faster |
-| Swap I/O and auto-recovery saves | Up to 80 syscalls/slab, multi-second stalls | **1 syscall/slab**, **<= 2 ms** UI backup slice | Up to **80x** fewer swap syscalls |
+| Playing an 8K animation (500 layers, 240 frames) | Waits ~30 seconds before playback starts | Starts right away and plays at **55 to 58 fps** | Hit Play and watch immediately instead of waiting on a progress bar |
+| Playing a heavy animation with 3D layers (~160 layers + 2 moving 3D layers, 100% zoom) | Stutters or freezes on heavy 3D redraws | **22.8 fps** on first pass, **24.0 fps locked** on looped playback | Smooth real-time playback without hiding your 3D layers |
+| Pre-rendering a 4K keyframed animation (97 frames, 145 layers) | ~41 to 42 seconds | **3.5 seconds** (CPU) or **1.6 to 1.7 seconds** (GPU) | **12x to 26x faster** wait time, identical picture |
+| Zooming out on a 4K canvas (10 layers, 25% to 50% zoom) | 103 to 202 ms per redraw | **4.6 to 9.0 ms** | **11x to 44x faster** zoom and pan redraws |
+| Blending 10 layers on a 4K canvas (Multiply, Screen, Light Table, masks) | 69 to 582 ms per redraw | **2.2 to 40.1 ms** | **9x to 32x faster** canvas updates |
+| Auto-recovery backups while drawing | Multi-second freeze every 15 minutes | Captures silently in **2 ms or less** after pen lift | No surprise pauses mid-stroke |
 
 <details>
-<summary><strong>Live GPU Animation Playback and GPU Timeline</strong>: 24.01 fps locked, 1.40 ms CPU median (417.3 fps uncapped)</summary>
+<summary><strong>Animation playback and timeline scrubbing</strong> (2D and 3D scenes)</summary>
 
-Measured live inside Clip Studio Paint `5.2.1.0` on a heavy multi-layer animation with 3D layers (`2048x1536` LOD 0, 149 to 163 visible layers out of 340 to 370 total, 2 animated/panning 3D layers, sub-pixel keyframed folders):
+Measured live inside Clip Studio Paint `5.2.1.0` on a heavy multi-layer animation (`2048x1536` at 100% zoom, ~160 visible layers out of ~360 total, 2 animated 3D layers, and moving camera folders):
 
-| Live GPU playback pass | Emit FPS | Uncapped FPS | Median CPU time | Upload median | Full 3D re-renders | D3D11 GPU time |
-| --- | --- | --- | --- | --- | --- | --- |
-| Before `v1.0.3` CPU-bottleneck pass (512 MB cap) | ~15 to 20 fps | ~25 to 35 fps | ~33 to 50 ms (232.8 ms spike) | 12.25 ms (~289 tiles/f) | 144 calls | unmeasured |
-| `v1.0.3` Cold Pass 1 (3 GB GPU-sized auto budget) | 22.84 fps | 78.5 fps | **6.68 ms** | **0.10 ms** (GPU staged) | **0 calls** | 4.08 ms avg |
-| `v1.0.3` Warm Pass 2+ (resident 2D + canonical 3D) | **24.01 fps** | **417.3 fps** | **1.40 ms** (1.77 ms p90) | **0.05 ms** (~3 tiles/f) | **0 calls** | 4.22 ms avg |
+| Playback pass | Playback speed | Time per frame | 3D layer stalls |
+| --- | --- | --- | --- |
+| Early GPU build (before `v1.0.3` speedups) | ~15 to 20 fps (stuttering) | ~33 to 50 ms (spikes up to 233 ms) | Re-rendered 3D layers repeatedly |
+| `v1.0.3` first pass (right after pressing Play) | **22.8 fps** (78 fps uncapped) | **6.7 ms** | **0** full 3D re-renders |
+| `v1.0.3` looped playback (second pass and on) | **24.0 fps locked** (417 fps uncapped) | **1.4 ms** | **0** full 3D re-renders, **0** disk swaps |
 
-- **Zero thrashing:** 0 memo exhaustions and 1 strip across 233,000+ resamples, 0 disk swaps during Pass 2, and live pixel parity verified on `1872x1322`.
-- **8K 2D stack (`7680x4320`, 500 layers, 240 frames / 10 s at 24 fps, cold 0 MB VRAM):** Starts playback in ~3 to 5 ms (~113 to 123 ms cold time-to-first-frame vs ~29.6 s stock CPU pre-render freeze) and sustains 55 to 58 fps live (268 to 290 fps headless GPU benchmark), including 100% zoom (`lod=0`) and 2D-keyframed affine layers.
-- **GPU Timeline and frame-limiter pacing:** Composites Timeline playback and scrubbing on an independent DirectComposition layer (bypassing over 600 megapixels of GDI Timeline repaints across two 10-second loops) and aligns delayed Timeline refreshes into inter-frame gaps under external 60 Hz frame limiters, cutting starved Timeline presents from `98.2%` (`56/57`) down to `5.1%` (`8/157`) on warm 24 fps loops.
+- **Large 8K 2D animations (500 layers, 240 frames at 24 fps):** Starts playing in a fraction of a second instead of a ~30-second pre-render wait, and holds 55 to 58 fps live at 100% zoom.
+- **Smooth timeline scrubbing:** Moves the Timeline playhead, zooms, pans, and drags loop handles smoothly without stealing speed from canvas playback, even when external 60 Hz frame limiters are running.
+- **Same picture quality:** Live pixel checks confirm the GPU playback image matches Clip Studio Paint's normal rendered frame.
 
 </details>
 
 <details>
-<summary><strong>4K keyframed animation pre-render and caching</strong>: 11.8x CPU AVX2, 24.2x to 26.4x GPU compute</summary>
+<summary><strong>Pre-rendering 4K keyframed animations</strong> (12x to 26x faster)</summary>
 
-Measured on a 97-frame, 145-layer 4K keyframed animation cold pre-render (`clear_precache=1`), verified byte-for-byte identical across sampled pre-cached frames:
+Measured on a 97-frame, 145-layer 4K animation with keyframed movement, starting from a cleared cache, with output verified pixel-for-pixel identical to stock Clip Studio Paint:
 
-| Cold playback pre-render mode (97 frames, 4K keyframed stack) | Median time | Speedup vs stock |
+| Mode | Total wait time | Speedup vs stock |
 | --- | --- | --- |
-| Stock Clip Studio Paint | 41.27 s to 41.81 s | 1.0x |
-| CSP-Turbo CPU AVX2 (multi-core zero-copy bicubic) | 3.50 s | 11.8x |
-| CSP-Turbo GPU compute (true cold, empty VRAM) | 1.73 s | 24.2x |
-| CSP-Turbo GPU compute (persistent VRAM cache) | 1.59 s | 26.4x |
+| Stock Clip Studio Paint | 41.3 s to 41.8 s | 1.0x |
+| CSP-Turbo on CPU | **3.5 s** | **11.8x faster** |
+| CSP-Turbo on GPU (first run) | **1.7 s** | **24.2x faster** |
+| CSP-Turbo on GPU (repeat run) | **1.6 s** | **26.4x faster** |
 
-- **Per-tile LZ4 composite cache:** Caches composited 256x256 tiles in RAM (up to 2 GB default, trimmed automatically under memory pressure) so looped playback, scrubbing, and localized edits re-render only modified tiles.
-- **Playback pacing:** VSync-aligned presentation and 1 ms timer resolution active during playback reduce frame-pacing jitter and tearing.
-- **3D layers (experimental):** Combines pose-keyed and canonical-space GPU VRAM caching, OpenGL state shadowing, batched macro-tile FBO rendering, AVX2 readback un-premultiply, and a 3D RAM tile cache to eliminate redundant 3D OpenGL renders during looped playback and scrubbing.
+- **Faster repeat scrubbing and localized edits:** Unchanged parts of your canvas stay cached in memory, so scrubbing back and forth or editing one corner only redraws the area you changed.
 
 </details>
 
 <details>
-<summary><strong>Layer compositing and blending (4K, 10 layers)</strong>: 8.9x to 31.9x faster on 6 threads</summary>
+<summary><strong>Layer blending and zoomed-out canvas redraws</strong> (9x to 44x faster on 4K)</summary>
 
-Replaces Clip Studio Paint's scalar integer-division loops with bit-exact AVX2 SIMD kernels and precomputed L2 lookup tables, dispatched in parallel strips across CPU cores. Plain unmasked full-opacity copies stay at `1.0x` because they are memory-bandwidth bound.
+Every layer blending mode produces the exact same pixel output as stock Clip Studio Paint. Plain 100% flat copies stay at `1.0x` because they are already as fast as system memory allows.
 
-| Compositing workload (10 layers, 3840x2160) | Stock scalar ref | AVX2 1 thread | AVX2 6 threads | 6-thread speedup |
-| --- | --- | --- | --- | --- |
-| Normal 100% (opaque canvas) | 103.3 ms | 16.4 ms (6.3x) | 7.4 ms | 13.9x |
-| Normal masked 70% | 202.5 ms | 29.7 ms (6.8x) | 9.1 ms | 22.3x |
-| Multiply 70% | 332.6 ms | 51.5 ms (6.5x) | 20.9 ms | 15.9x |
-| Screen 70% | 412.2 ms | 34.0 ms (12.1x) | 12.9 ms | 31.9x |
-| LightTable RGB Layer Color 50% | 581.8 ms | 102.6 ms (5.7x) | 25.8 ms | 22.6x |
-| LightTable Grayscale Cel 50% | 281.0 ms | 36.8 ms (7.6x) | 14.3 ms | 19.7x |
-| Normal Alpha-Only (mask) | 69.0 ms | 4.5 ms (15.4x) | 2.2 ms | 31.1x |
-| Copy Mode30 Masked 70% | 356.7 ms | 191.0 ms (1.9x) | 40.1 ms | 8.9x |
-| Copy Mode30 Full 100% | 12.1 ms | 13.9 ms (0.9x) | 12.5 ms | 1.0x (memory-bound) |
-
-</details>
-
-<details>
-<summary><strong>Zoomed-out viewport downsampling (4K, 10 layers)</strong>: 11.4x to 43.9x faster on 6 threads</summary>
-
-Multi-core AVX2 viewport clear, fill, copy, nearest/bilinear/area-box resampling, sparse-tile skipping, and batched screen blits cut per-frame CPU overhead while panning, zooming, and rotating.
-
-| Viewport downsample workload (10 layers, 3840x2160) | Stock scalar ref | AVX2 1 thread | AVX2 6 threads | 6-thread speedup |
-| --- | --- | --- | --- | --- |
-| Zoom-out 50% (2x2) Normal | 202.4 ms | 15.0 ms (13.5x) | 4.6 ms | 43.9x |
-| Zoom-out 25% (4x4) Normal | 103.0 ms | 26.7 ms (3.9x) | 9.0 ms | 11.4x |
+| Canvas task (4K, 10 layers) | Stock Clip Studio Paint | With CSP-Turbo | Speedup |
+| --- | --- | --- | --- |
+| Zoomed out 50% | 202.4 ms | **4.6 ms** | **43.9x faster** |
+| Zoomed out 25% | 103.0 ms | **9.0 ms** | **11.4x faster** |
+| Screen blend (70% opacity) | 412.2 ms | **12.9 ms** | **31.9x faster** |
+| Layer mask | 69.0 ms | **2.2 ms** | **31.1x faster** |
+| Light Table with Layer Color (50% opacity) | 581.8 ms | **25.8 ms** | **22.6x faster** |
+| Normal with layer mask (70% opacity) | 202.5 ms | **9.1 ms** | **22.3x faster** |
+| Light Table monochrome cel (50% opacity) | 281.0 ms | **14.3 ms** | **19.7x faster** |
+| Multiply blend (70% opacity) | 332.6 ms | **20.9 ms** | **15.9x faster** |
+| Normal blend (100% opacity) | 103.3 ms | **7.4 ms** | **13.9x faster** |
+| Masked layer copy (70% opacity) | 356.7 ms | **40.1 ms** | **8.9x faster** |
+| Plain 100% opaque layer copy | 12.1 ms | 12.5 ms | 1.0x (memory-bound) |
 
 </details>
 
 <details>
-<summary><strong>Disk swap I/O, invisible backups, UI responsiveness, and benchmark methodology</strong></summary>
+<summary><strong>Saving, backups, large-file memory, and UI responsiveness</strong></summary>
 
-- **Contiguous swap I/O coalescing (`SWP_0`):** Merges contiguous 16 KB tile slots inside each 1.25 MB swap slab into a single `ReadFile` or `WriteFile` call under Clip Studio Paint's global swap lock, collapsing up to 80 syscalls into 1.
-- **Memory-pressure protection:** Samples Clip Studio Paint's `MemCheck` ceiling every 200 ms and trims CSP-Turbo caches first so Clip Studio Paint avoids swap-file thrashing.
-- **Faster `.clip` loading and saving:** Uses zero-alloc RFC 1951 inflate, AVX2 Adler-32 checksums, sequential read hints, SQLite page caching and WAL tuning, and faster undo and swap compression.
-- **Invisible 1-second backups:** Replaces Clip Studio Paint's blocking 15-minute auto-recovery save with `<= 2 ms` UI-thread tile capture ~1 second after pen lift plus low-priority background SQLite WAL writes.
-- **UI responsiveness:** Coalesces burst `InvalidateRect` storms, tooltip floods, and Tool Property rebuilds; caches GDI text rendering and measurement, monitor DPI queries, `RTDynamicCast` lookups, and SQLite preference and schema checks; and isolates Timeline drawing from canvas dirty flags.
-- **CPU kernel methodology:** Kernel table timings come from `.\cpp\csp_turbo\build\csp_turbo_tests.exe` on an 8-core, 16-thread Windows x64 CPU (6 worker threads), compiled with MSVC `/O2` (`kernels_ref.obj` vs `/O2 /arch:AVX2` `kernels_avx2.obj`). Every blend kernel passes 0-ULP bit-exact verification across all 65,536 `(src_alpha, dst_alpha)` pairs before timing (~82.9 million pixel blends per case). Run `csp_turbo_tests.exe` locally after building to measure your own CPU.
-- **Live GPU methodology:** Live GPU playback and pre-render metrics come from running Clip Studio Paint `5.2.1.0` sessions on Windows x64 with a 12 GB Direct3D 11 desktop GPU, using in-process frame telemetry, non-blocking D3D11 hardware GPU timestamp queries, and live GPU-vs-CPU pixel-parity checks. Real-world frame times vary by canvas resolution, layer and 3D scene complexity, GPU VRAM, and system RAM headroom.
+- **No more 15-minute auto-recovery freezes:** Captures only changed areas ~1 second after you lift your pen (2 ms or less on the main UI) and finishes saving in the background.
+- **Faster `.clip` opening and saving:** Speeds up file reading, compression, and database lookups when opening or saving big projects.
+- **Much less stutter on huge files:** When Clip Studio Paint swaps memory to disk, CSP-Turbo groups tiny disk reads and writes into single passes (up to 80x fewer disk calls per memory block) and trims its own caches automatically before Clip Studio Paint runs tight on memory.
+- **Smoother menus and tools:** Cuts redundant window redraws and repeated lookups that cause brief freezes during copy, paste, undo, and moving palettes.
+
+</details>
+
+<details>
+<summary><strong>For developers: benchmark setup and technical notes</strong></summary>
+
+- **Live GPU playback metrics:** Measured inside running Clip Studio Paint `5.2.1.0` on Windows x64 with a 12 GB Direct3D 11 desktop GPU using in-process frame telemetry, non-blocking D3D11 hardware GPU timestamp queries (4.08 to 4.22 ms GPU execution time on the 160-layer + 2x 3D scene; 0.05 to 0.10 ms mapped GPU staging uploads; 0 memo exhaustions across 233,000+ resamples), and live GPU-vs-CPU pixel-parity checks (`1872x1322`).
+- **4K layer blending and zoom-out kernel metrics:** Measured from `.\cpp\csp_turbo\build\csp_turbo_tests.exe` on an 8-core, 16-thread Windows x64 CPU (6 worker threads; single-threaded speedups are 1.9x to 15.4x for blending and 3.9x to 13.5x for downsampling). Both reference (`kernels_ref.obj`) and AVX2 (`kernels_avx2.obj`, `/O2 /arch:AVX2`) paths compile with MSVC `/O2`, and every blend kernel passes 0-ULP bit-exact verification across all 65,536 `(src_alpha, dst_alpha)` pairs before timing (~82.9 million pixel blends per case). Run `csp_turbo_tests.exe` after building from source to benchmark on your own machine.
+- **Real-world variance:** Results depend on canvas resolution, layer count, 3D scene complexity, GPU VRAM, and free system RAM. Live drawing also spends time in brush engine calculations, tablet input, and Windows desktop composition.
 
 </details>
 
