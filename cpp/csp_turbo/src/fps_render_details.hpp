@@ -7,7 +7,7 @@
 // and CSP's "NN.N fps" text is not drawn; the FPS number is re-drawn by us from CSP's own string, on
 // our own cadence, next to the render mode and frame time:
 //
-//     [3D 12 ms] [112 MB] [Proof] [LOD 0] [24 tiles] | # GPU Play | 1.4 ms | 24.0 fps
+//     [3D 12 ms] [VRAM 112 MB] [Proof] [LOD 0] [24 tiles] | # GPU Play | 1.4 ms | 24.0 fps
 //
 // Everything here is pure and headless-testable (csp_turbo_tests.exe, run_fps_render_details_tests):
 //   * is_csp_fps_readout_text() / parse_csp_fps_tenths() - CSP's "NN.N fps" string (and nothing else)
@@ -315,7 +315,7 @@ inline void fmt_tiles(wchar_t* b, size_t n, const Display& d) noexcept {
     else                    std::swprintf(b, n, L"%u tiles", static_cast<unsigned>(d.tiles));
 }
 inline void fmt_lod(wchar_t* b, size_t n, uint32_t lod) noexcept { std::swprintf(b, n, L"LOD %u", static_cast<unsigned>(lod)); }
-inline void fmt_vram(wchar_t* b, size_t n, uint32_t mb) noexcept { std::swprintf(b, n, L"%u MB", static_cast<unsigned>(mb)); }
+inline void fmt_vram(wchar_t* b, size_t n, uint32_t mb) noexcept { std::swprintf(b, n, L"VRAM %u MB", static_cast<unsigned>(mb)); }
 inline void fmt_mat(wchar_t* b, size_t n, double ms) noexcept {
     std::swprintf(b, n, ms >= 10.0 ? L"3D %.0f ms" : L"3D %.1f ms", ms);
 }
@@ -343,7 +343,7 @@ inline int32_t build_tokens(const Display& d, wchar_t (*tok)[32], int32_t max_to
     if (d.has_lod) { fmt_lod(b, 32, d.lod); push(b); }
     if (d.proof) push(L"Proof");
     if (d.has_mat) { fmt_mat(b, 32, d.mat_ms); push(b); }
-    if (d.vram_mb > 0u) { std::swprintf(b, 32, L"VRAM %u MB", static_cast<unsigned>(d.vram_mb)); push(b); }
+    if (d.vram_mb > 0u) { fmt_vram(b, 32, d.vram_mb); push(b); }
     return n;
 }
 
@@ -558,7 +558,7 @@ inline HudLayout layout_hud(
             wlen(HudFont::Primary, L"88.8"),       wlen(HudFont::Secondary, L"fps"),
             wlen(HudFont::Secondary, L"ms"),       wlen(HudFont::Secondary, L"888 tiles"),
             wlen(HudFont::Secondary, L"Reuse"),    wlen(HudFont::Secondary, L"LOD 8"),
-            wlen(HudFont::Secondary, L"Proof"),    wlen(HudFont::Secondary, L"8888 MB"),
+            wlen(HudFont::Secondary, L"Proof"),    wlen(HudFont::Secondary, L"VRAM 8888 MB"),
             wlen(HudFont::Secondary, L"3D 88 ms") };
         for (int32_t i = 0; i < kTplCount; ++i) if (w[i] <= 0) return L;
         std::memcpy(latch.tpl_w, w, sizeof(w));

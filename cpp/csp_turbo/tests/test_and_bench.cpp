@@ -31635,6 +31635,8 @@ static int run_fps_render_details_tests() {
             ordered = ordered && a && b && a->x < b->x;
         }
         chk(ordered, "order: 3D, VRAM, Proof, LOD, tiles | mode | ms | fps");
+        chk(L.find(HudRole::Vram) && std::wcscmp(L.find(HudRole::Vram)->text, L"VRAM 112 MB") == 0,
+            "VRAM readout is explicitly labeled (VRAM N MB)");
 
         auto xof = [](const HudLayout& l, HudRole r) { const HudText* t = l.find(r); return t ? t->x : -1; };
         auto right_of = [](const HudLayout& l, HudRole r) {
