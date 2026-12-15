@@ -252,17 +252,36 @@ struct E82ScrubBurstDetector {
 // Pure scrub responsiveness helpers:
 // 1. When scrubbing at LOD 0 on a scene with heavy full-canvas keyframed lazy (3D) layers, step down
 //    to native LOD 1 during active scrub motion (~12 tiles / ~4.8 ms vs ~48 tiles / ~85 ms), refining
-//    back to full crisp LOD 0 automatically as soon as scrubbing pauses/settles.
+//    back to full crisp LOD 0 as soon as the scrub is no longer in motion (cursor paused > kScrubMotionMs
+//    while LMB is held, or LMB released): the paused / final frame renders LOD 0 on the GPU, which also
+//    materializes CSP's Level-0 3D offscreens so the post-release CPU settle is cheap.
+inline constexpr uint64_t kScrubMotionMs = 65ULL;        // frame changes closer than this = scrub in motion
+inline constexpr uint64_t kScrubReleaseTailMs = 350ULL;  // GPU Scrub tail after LMB release (final LOD-0 frame)
+
 inline constexpr uint8_t compute_scrub_preview_lod(
     bool    is_scrub_mode,
     uint8_t base_lod,
     uint8_t doc_max_mip,
-    bool    has_heavy_always_ensure_lazy
+    bool    has_heavy_always_ensure_lazy,
+    bool    scrub_in_motion = true
 ) noexcept {
-    if (is_scrub_mode && base_lod == 0u && doc_max_mip >= 1u && has_heavy_always_ensure_lazy) {
+    if (is_scrub_mode && scrub_in_motion && base_lod == 0u && doc_max_mip >= 1u && has_heavy_always_ensure_lazy) {
         return 1u;
     }
     return base_lod;
+}
+
+// A scrub is "in motion" while frame changes keep arriving within kScrubMotionMs and no LMB release happened
+// since the last change (last_release_ms >= last_frame_change_ms = released: refine to LOD 0). 0 = never.
+inline constexpr bool compute_scrub_in_motion(
+    uint64_t now_ms,
+    uint64_t last_frame_change_ms,
+    uint64_t last_release_ms
+) noexcept {
+    if (last_frame_change_ms == 0ULL) return false;
+    if (last_release_ms != 0ULL && last_release_ms >= last_frame_change_ms) return false;
+    const uint64_t age = (now_ms > last_frame_change_ms) ? (now_ms - last_frame_change_ms) : 0ULL;
+    return age <= kScrubMotionMs;
 }
 
 // Compute the visible tile window at composite LOD `lod_k` through the unified ViewMap (+ edge apron, P2-4).
@@ -432,16 +451,30 @@ inline constexpr bool can_reuse_inexact_frame_for_pan(
     return last_rendered_exact || (pan_input_active && last_rendered_pan_reusable);
 }
 
-// 3. Two-tier idle reclaim: heavy VRAM frees at 45s idle (5s under pressure), while the lightweight
-//    D3D11 device + precompiled shaders stay warm for 300s (5 min) when memory is not under pressure
-//    so resuming scrubbing after a short drawing break has 0 ms device-creation overhead.
+// 3. Two-tier idle reclaim: heavy VRAM frees at 45s idle, while the lightweight D3D11 device + precompiled
+//    shaders stay warm for 300s (5 min) when memory is not under pressure so resuming scrubbing after a short
+//    drawing break has 0 ms device-creation overhead. Under pressure: 5s only when it is critical (the
+//    composite cache is paused, pause_comp), 20s under mild pressure so a 6s pause between scrubs / playbacks
+//    keeps the warm GPU poses (no salt bump + ~134 ms cold start).
+inline constexpr uint64_t kIdleReclaimCriticalMs     = 5000ULL;
+inline constexpr uint64_t kIdleReclaimMildPressureMs = 20000ULL;
+inline constexpr uint64_t idle_reclaim_timeout_ms(
+    bool     under_pressure,
+    bool     critical_pressure,
+    uint64_t normal_timeout_ms
+) noexcept {
+    if (critical_pressure) return (normal_timeout_ms < kIdleReclaimCriticalMs) ? normal_timeout_ms : kIdleReclaimCriticalMs;
+    if (under_pressure)    return (normal_timeout_ms < kIdleReclaimMildPressureMs) ? normal_timeout_ms : kIdleReclaimMildPressureMs;
+    return normal_timeout_ms;
+}
+// critical_pressure defaults to true so a caller that only knows "under pressure" keeps the 5s behaviour.
 inline constexpr bool should_shutdown_idle_d3d_device(
     uint64_t idle_ms,
     bool     under_pressure,
-    uint64_t dev_idle_timeout_ms = 300000ULL
+    uint64_t dev_idle_timeout_ms = 300000ULL,
+    bool     critical_pressure = true
 ) noexcept {
-    const uint64_t eff = under_pressure ? 5000ULL : dev_idle_timeout_ms;
-    return idle_ms >= eff;
+    return idle_ms >= idle_reclaim_timeout_ms(under_pressure, under_pressure && critical_pressure, dev_idle_timeout_ms);
 }
 
 // 4. Issue #93 / PR 1E / Issue #109 format & mip guards:
@@ -785,6 +818,8 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_large_canvas_frames{0};
     std::atomic<uint32_t> gp_lod_capped{0};           // last frame: composite LOD reduced by the P1-15 cap
     std::atomic<uint64_t> gp_scrub_preview_lod_frames{0}; // frames rendered at coarser Scrub preview LOD (lod_k > view_mip)
+    std::atomic<uint64_t> gp_scrub_refines{0};            // paused / released scrub re-invalidated for a crisp LOD-0 frame
+    std::atomic<uint64_t> gp_scrub_preplan_skips{0};      // UI-thread pre-plans skipped while an LMB ruler scrub is held
     // Engine 82 PR 1C: CspSandbox lazy materialization (I-LAZY-OCC / I-MAT-INVAL / I-SEH-LATCH).
     std::atomic<uint64_t> gp_mat_tiles_total{0};      // Stale tiles materialized via EnsureRendered/EnsureMask
     std::atomic<uint64_t> gp_mat_deferred_total{0};   // Stale tiles deferred (budget / refusal) to the next frame
@@ -4579,6 +4614,37 @@ public:
         }
     }
 
+    // Motion-gated scrub LOD refine (UI thread): once the scrub stopped moving (cursor paused > kScrubMotionMs with
+    // LMB held, or LMB released) and the last Scrub frame was a coarser preview / partially materialized, invalidate
+    // the canvas so E82 renders the crisp LOD-0 frame on the GPU. Rate-limited (one per 33 ms) and bounded (6 tries
+    // per pending preview) so a frame whose tiles keep deferring can never invalidate forever. true = invalidated.
+    static constexpr uint64_t kScrubRefineMinGapMs  = 33ULL;
+    static constexpr uint32_t kScrubRefineMaxTries  = 6u;
+    bool maybe_refine_paused_scrub(uint64_t now_ms, bool scrub_in_motion, D3D11FlipPresenter& presenter, HWND main_hwnd) noexcept {
+        if (!scrub_refine_pending_ || scrub_in_motion) return false;
+        if (session_.phase != gp::SessionPhase::Playing ||
+            interactive_mode_.load(std::memory_order_relaxed) != static_cast<uint32_t>(InteractiveMode::Scrub)) {
+            scrub_refine_pending_ = false;
+            return false;
+        }
+        if (scrub_refine_attempts_ >= kScrubRefineMaxTries) { scrub_refine_pending_ = false; return false; }
+        if (last_scrub_refine_ms_ != 0ULL && now_ms >= last_scrub_refine_ms_ && (now_ms - last_scrub_refine_ms_) < kScrubRefineMinGapMs) {
+            return false;
+        }
+        HWND h = presenter.active_hwnd();
+        if (!h || !IsWindow(h)) h = main_hwnd;
+        if (!h || !IsWindow(h)) return false;
+        const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+        scrub_refine_pending_ = false;   // the refined paint re-arms it if it is still a preview
+        ++scrub_refine_attempts_;
+        last_scrub_refine_ms_ = now_ms ? now_ms : 1ULL;
+        invalidate_canvas_window(h, sc);
+        stats.gp_scrub_refines.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    bool scrub_refine_pending() const noexcept { return scrub_refine_pending_; }
+    void debug_set_scrub_refine_pending(bool v) noexcept { scrub_refine_pending_ = v; if (v) scrub_refine_attempts_ = 0u; }
+
     gp::SessionPhase phase() const noexcept { return session_.phase; }
 
     void note_main_canvas_renderer(void* renderer, void* canvas_model) noexcept {
@@ -4901,7 +4967,8 @@ public:
         bool&                   out_expect_settle_blit,
         uint64_t                content_gen = 0ULL,
         uint64_t                tile_write_seq = 0ULL,
-        bool                    pan_input_active = false
+        bool                    pan_input_active = false,
+        bool                    scrub_in_motion = true
     ) noexcept {
         out_expect_settle_blit = false;
         if (in_timeout_redraw_) {
@@ -5188,7 +5255,8 @@ public:
         const uint8_t known_max_mip = (doc_max_mip_doc_ == doc_id) ? doc_max_mip_ : view_mip;
         uint8_t lod_k = (doc_max_mip_doc_ == doc_id) ? gp::cap_composite_lod(view_mip, doc_max_mip_) : view_mip;
         const bool known_heavy_lazy = (doc_has_heavy_lazy_doc_ == doc_id) && doc_has_heavy_lazy_;
-        lod_k = compute_scrub_preview_lod(req_mode == InteractiveMode::Scrub, lod_k, known_max_mip, known_heavy_lazy);
+        lod_k = compute_scrub_preview_lod(req_mode == InteractiveMode::Scrub, lod_k, known_max_mip, known_heavy_lazy,
+                                          scrub_in_motion);
         int32_t lod_w = 0, lod_h = 0;
         double  lod_mip_scale = 1.0;
         gp::ViewWindow win{};
@@ -5256,6 +5324,7 @@ public:
                 // Subset Reuse samples the texture rendered with last_rendered_win_'s FrameWindow origin.
                 out_vp_params.ext_org_x           = last_rendered_org_x_;
                 out_vp_params.ext_org_y           = last_rendered_org_y_;
+                out_vp_params.render_seq          = last_rendered_seq_;   // same pixels as the last render
                 out_vp_params.is_playback_lease   = !full_window_flip_on;
                 out_vp_params.active              = true;
                 last_scope_rc_ = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
@@ -5385,7 +5454,8 @@ public:
                 req_mode == InteractiveMode::Scrub,
                 gp::cap_composite_lod(view_mip, doc_max_mip_),
                 doc_max_mip_,
-                scene_heavy_lazy);
+                scene_heavy_lazy,
+                scrub_in_motion);
             if (capped != lod_k) {
                 lod_k = capped;
                 compute_view_window(snap, view_mip, lod_k, lod_w, lod_h, lod_mip_scale, win);
@@ -5516,6 +5586,17 @@ public:
         stats.last_lod.store(static_cast<uint32_t>(lod_k), std::memory_order_relaxed);
         stats.gp_lod_capped.store((view_mip > lod_k) ? static_cast<uint32_t>(view_mip - lod_k) : 0u, std::memory_order_relaxed);
         if (lod_k > view_mip) stats.gp_scrub_preview_lod_frames.fetch_add(1, std::memory_order_relaxed);
+        last_rendered_seq_ = ++render_seq_counter_;   // fresh pixels behind the canvas SRV (Same-Frame Reuse keeps it)
+        // Motion-gated scrub LOD: a preview (coarser than the view mip) or partially materialized Scrub frame is
+        // refined to LOD 0 once the scrub stops moving (maybe_refine_paused_scrub re-invalidates the canvas).
+        if (req_mode == InteractiveMode::Scrub) {
+            const bool preview = (lod_k > view_mip) || (last_frame_mat_deferred_ != 0u) || (fres.stats.tiles_deferred != 0u);
+            scrub_refine_pending_ = preview;
+            if (!preview) scrub_refine_attempts_ = 0u;
+        } else {
+            scrub_refine_pending_ = false;
+            scrub_refine_attempts_ = 0u;
+        }
         if (snap.dpi_scale != 1.0) stats.gp_hidpi_frames.fetch_add(1, std::memory_order_relaxed);
         if (snap.canvas_w > 8192 || snap.canvas_h > 8192) stats.gp_large_canvas_frames.fetch_add(1, std::memory_order_relaxed);
         note_vram_telemetry();
@@ -5570,6 +5651,7 @@ public:
         out_vp_params.ext_h               = fres.h;
         out_vp_params.ext_org_x           = fres.org_x;
         out_vp_params.ext_org_y           = fres.org_y;
+        out_vp_params.render_seq          = last_rendered_seq_;
         out_vp_params.is_playback_lease   = !full_window_flip_on;
         out_vp_params.active              = true;
 
@@ -5679,20 +5761,22 @@ public:
     }
 
     // Lock-free background check: true when playback has been idle long enough to reclaim VRAM or idle D3D11 device.
-    bool needs_idle_reclaim(uint64_t now_ms, bool under_pressure, uint64_t idle_timeout_ms = 45000ULL, bool has_idle_device = false) const noexcept {
+    // critical_pressure (pause_comp) keeps the 5s reclaim; mild pressure waits 20s (idle_reclaim_timeout_ms).
+    bool needs_idle_reclaim(uint64_t now_ms, bool under_pressure, uint64_t idle_timeout_ms = 45000ULL, bool has_idle_device = false,
+                            bool critical_pressure = true) const noexcept {
         if (stats.vram_bytes.load(std::memory_order_relaxed) == 0ULL && !has_idle_device) return false;
         if (stats.last_phase.load(std::memory_order_relaxed) != static_cast<uint32_t>(gp::SessionPhase::Idle)) return false;
         const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
         if (last_ms == 0ULL || now_ms < last_ms) return false;
-        const uint64_t eff = under_pressure ? 5000ULL : idle_timeout_ms;
+        const uint64_t eff = idle_reclaim_timeout_ms(under_pressure, under_pressure && critical_pressure, idle_timeout_ms);
         return (now_ms - last_ms) >= eff;
     }
 
     // Must be called on the UI thread! Two-tier idle reclaim:
-    //   Tier 1 (45s normal / 5s under memory pressure): frees 100% of heavy Engine 82 VRAM (~1-2 GB) +
-    //           scratch RAM and flushes/trims WDDM PrivateUsage, keeping the lightweight D3D11 device +
-    //           precompiled shaders warm so resuming scrubbing after a short break has 0 ms cold setup!
-    //   Tier 2 (300s normal / 5s under memory pressure): shuts down the idle D3D11 device (reclaiming
+    //   Tier 1 (45s normal / 20s mild pressure / 5s critical pressure): frees 100% of heavy Engine 82 VRAM
+    //           (~1-2 GB) + scratch RAM and flushes/trims WDDM PrivateUsage, keeping the lightweight D3D11
+    //           device + precompiled shaders warm so resuming scrubbing after a short break has 0 ms cold setup!
+    //   Tier 2 (300s normal / 20s mild / 5s critical): shuts down the idle D3D11 device (reclaiming
     //           driver threads) when full-window flip is OFF and no other engine uses the device.
     bool maybe_reclaim_idle_vram(
         uint64_t            now_ms,
@@ -5700,7 +5784,8 @@ public:
         bool                under_pressure,
         uint64_t            idle_timeout_ms = 45000ULL,
         bool                keep_device = false,
-        uint64_t            device_idle_timeout_ms = 300000ULL
+        uint64_t            device_idle_timeout_ms = 300000ULL,
+        bool                critical_pressure = true
     ) noexcept {
         if (session_.phase != gp::SessionPhase::Idle) return false;
         const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
@@ -5712,8 +5797,9 @@ public:
                                   (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::None) &&
                                   !presenter.composition_host().any_layer_mounted() &&
                                   !presenter.composition_host().has_device_users_except(CompositionDeviceUser::Engine82);
-        const bool drop_dev_now = can_drop_dev && should_shutdown_idle_d3d_device(idle_ms, under_pressure, device_idle_timeout_ms);
-        const bool drop_vram_now = needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms, false);
+        const bool drop_dev_now = can_drop_dev && should_shutdown_idle_d3d_device(idle_ms, under_pressure, device_idle_timeout_ms,
+                                                                                  critical_pressure);
+        const bool drop_vram_now = needs_idle_reclaim(now_ms, under_pressure, idle_timeout_ms, false, critical_pressure);
         if (!drop_vram_now && !drop_dev_now) return false;
         if (drop_vram_now) {
             wait_and_cancel_preplan();
@@ -7170,6 +7256,11 @@ private:
     int32_t                   last_rendered_org_y_       = 0;
     bool                      last_rendered_exact_        = false;
     bool                      last_rendered_pan_reusable_ = false;
+    uint64_t                  render_seq_counter_         = 0ULL;  // GpuViewportFrameParams::render_seq source
+    uint64_t                  last_rendered_seq_          = 0ULL;
+    bool                      scrub_refine_pending_       = false; // last Scrub frame was a preview (LOD > view / deferred)
+    uint32_t                  scrub_refine_attempts_      = 0u;
+    uint64_t                  last_scrub_refine_ms_       = 0ULL;
     void invalidate_canvas_window(HWND h, const D3D11FlipRect& sc) const noexcept {
         if (!h || !IsWindow(h)) return;
         RECT r{};

@@ -35663,6 +35663,344 @@ static int run_rotate_double_tap_reset_tests() {
     return fails;
 }
 
+// ============================================================================
+// Rapid Timeline scrubbing: E83 negative-sx + reversal overscan, cross-engine external-limiter present
+// coordination, motion-gated scrub LOD, idle VRAM pressure timeouts (--rapid-scrub).
+// ============================================================================
+namespace rapid_scrub {
+
+// Simulated process with an external 60 Hz Present1 limiter: the Canvas (E82) presents every canvas_period_us,
+// the Timeline (E83) gets a new frame on every Canvas blit and flushes deferred frames from a 16 ms tick.
+// sleep_us models the limiter: a Present1 closer than one slot (16.667 ms) to the previous one sleeps the rest.
+struct PaceSim { uint32_t e82 = 0, e83 = 0, defers = 0; uint64_t sleep_us = 0, max_defer_us = 0; };
+static PaceSim simulate_pacing(bool ext, bool coordinate, uint64_t canvas_period_us) {
+    e83_pr1::MockCompBackend mb;
+    CompositionHost host(&mb);
+    const uint64_t f = 10000000ULL, t0 = 1000ULL * f;
+    PaceSim s{};
+    uint64_t last_present = 0, pending_since = 0, next_blit = 0, next_tick = 0;
+    bool pending = false;
+    auto present = [&](uint64_t q, CompositionLayer l) {
+        if (last_present != 0ULL) {
+            const uint64_t gap = comp_qpc_elapsed_us(last_present, q, f);
+            if (ext && gap < 16667ULL) s.sleep_us += 16667ULL - gap;
+        }
+        host.record_present_qpc(q, l);
+        last_present = q;
+    };
+    for (uint64_t t_us = 0; t_us < 1000000ULL; t_us += 250ULL) {
+        const uint64_t q = t0 + t_us * 10ULL;
+        if (t_us >= next_blit) {
+            next_blit += canvas_period_us;
+            pending = true;   // the playhead moved with the canvas frame
+            const bool defer = coordinate &&
+                host.should_pace_layer_present(CompositionLayer::Timeline, q, f, ext, /*canvas_active_this_blit=*/true, pending_since);
+            if (!defer) {
+                if (pending_since) s.max_defer_us = (std::max)(s.max_defer_us, comp_qpc_elapsed_us(pending_since, q, f));
+                present(q, CompositionLayer::Timeline); ++s.e83; pending = false; pending_since = 0;
+            } else {
+                ++s.defers;
+                if (!pending_since) pending_since = q;
+            }
+            present(q + 10ULL, CompositionLayer::Canvas); ++s.e82;
+        } else if (t_us >= next_tick) {
+            next_tick = t_us + 16000ULL;
+            if (pending && !host.should_pace_layer_present(CompositionLayer::Timeline, q, f, ext, false, pending_since)) {
+                if (pending_since) s.max_defer_us = (std::max)(s.max_defer_us, comp_qpc_elapsed_us(pending_since, q, f));
+                present(q, CompositionLayer::Timeline); ++s.e83; pending = false; pending_since = 0;
+            }
+        }
+    }
+    return s;
+}
+
+} // namespace rapid_scrub
+
+static int run_rapid_scrub_e83_pace_tests() {
+    using namespace e83_pr2;
+    using namespace e83_pr3;
+    std::printf("=== RAPID SCRUB: E83 negative-sx / reversal overscan, external-limiter present pacing, scrub LOD ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) { if (!cond) { std::printf("  [FAIL] RapidScrub: %s\n", msg); ++fails; } };
+
+    // ---- R1: negative sx (left margin): ruler.sx == clip.sx == list_sx - 200, list_sx >= 0 ----
+    {
+        tlg::OverscanInput in{};
+        in.x0 = 949; in.y0 = 1322; in.lw = 1500; in.lh = 400; in.s = DpiScale::from_dpi(96u);
+        in.vw = 1700; in.vh = 480; in.other_w = 1500; in.other_h = 430; in.vram_mb = 64u;
+        bool legacy_zero = true, pad_ok = true, base_ok = true, cover_ok = true;
+        for (int32_t sx = -200; sx <= -1; ++sx) {
+            tlg::OverscanInput v = in;
+            v.sx = sx; v.prev_sx = sx + 4;   // panning left
+            const tlg::OverscanPlan legacy = tlg::plan_overscan(v);   // list_sx unset: the old clamp
+            legacy_zero &= legacy.pad_l == 0;
+            v.list_sx = sx + 200;
+            const tlg::OverscanPlan p = tlg::plan_overscan(v);
+            pad_ok &= p.pad_l == (std::min)(tlg::kOvAheadX, v.list_sx) && p.pad_r == tlg::kOvBehindX;
+            tlg::OverscanRegion reg{};
+            const bool got = tlg::region_from_harvest(p, v, p.exp_w, p.exp_h, reg);
+            base_ok &= got && reg.base_sx == sx - p.pad_l && reg.base_sx >= sx - v.list_sx && reg.base_sx >= -200;
+            for (int32_t t = sx; t >= -200; t -= 7) cover_ok &= got && reg.covers_x(t, v.lw);
+            cover_ok &= got && reg.covers_x(-200, v.lw);
+        }
+        chk(legacy_zero, "R1 legacy clamp (list_sx unset): pad_l == 0 for every sx < 0 (the rebuild storm)");
+        chk(pad_ok, "R1 sx in [-200, 0): pad_l == min(1024, list_sx) (left margin padded)");
+        chk(base_ok, "R1 base_sx = sx - pad_l >= sx - list_sx == -200 (never spoofs below CSP's minimum)");
+        chk(cover_ok, "R1 one harvest covers every left pan step down to sx = -200 (covers_x)");
+        tlg::OverscanInput o = in; o.sx = -200; o.prev_sx = -200; o.list_sx = 0;
+        const tlg::OverscanPlan po = tlg::plan_overscan(o);
+        chk(po.pad_l == 0 && po.pad_r == tlg::kOvSymX, "R1 opening view sx = -200 / list_sx = 0: no left pad, symmetric right pad");
+        tlg::OverscanInput bad = in; bad.sx = 300; bad.prev_sx = 310; bad.list_sx = 0;
+        chk(tlg::plan_overscan(bad).pad_l == 300 && tlg::max_pad_left(-50, 5000) == 0 && tlg::max_pad_left(-50, 150) == 150 &&
+            tlg::max_pad_left(100, tlg::kOvNoListSx) == 100,
+            "R1 list_sx outside [sx, sx + 1024] is ignored (legacy max(0, sx) clamp)");
+        // Lease path: overscan_input forwards list_sx; a left pan from -40 down to -200 is covered by the first harvest.
+        auto left_pan = [&](bool with_list, uint32_t& harvests, uint32_t& first, int32_t& base) {
+            tlg::LeaseConfig cfg{};
+            tlg::LeaseState st{};
+            tlg::LiveSample ls = sample(0, 0, 900, 260);
+            ls.body.lw = ls.rects.clip.right - ls.rects.clip.left; ls.body.lh = ls.rects.clip.bottom - ls.rects.clip.top;
+            ls.body.sx = ls.ruler_key.sx = -40; ls.list_sx = with_list ? 160 : 0;
+            uint64_t now = 90000;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.scroll = true;
+            tlg::lease_step(st, cfg, n); n.now_ms = now + 4; tlg::lease_step(st, cfg, n);
+            now += 4;
+            first = pan_frame(st, cfg, ls, now, false).harvests;
+            harvests = 0u;
+            for (int i = 0; i < 40; ++i) {
+                now += 5;
+                ls.body.sx -= 4; ls.ruler_key.sx -= 4;
+                if (with_list) ls.list_sx -= 4;
+                if (ls.body.sx < -200) { ls.body.sx = ls.ruler_key.sx = -200; if (with_list) ls.list_sx = 0; }
+                harvests += pan_frame(st, cfg, ls, now).harvests;
+            }
+            base = st.body_ov.base_sx;
+            return tlg::overscan_input(st, cfg, ls, View::Clip).list_sx == ls.list_sx;
+        };
+        uint32_t h_new = 0, f_new = 0, h_old = 0, f_old = 0;
+        int32_t b_new = 0, b_old = 0;
+        const bool fwd = left_pan(true, h_new, f_new, b_new);
+        left_pan(false, h_old, f_old, b_old);
+        std::printf("  [INFO] RapidScrub R1 left pan -40 -> -200 (40 frames): re-harvests %u with list_sx (legacy clamp: %u)\n", h_new, h_old);
+        chk(fwd && f_new == 2u && h_new == 0u && b_new >= -200 && h_old >= 30u,
+            "R1 lease: left pan in the margin needs 0 re-harvests (legacy clamp rebuilt Ruler + Body on every frame)");
+        // run_overscan_draw: pad_l up to list_sx when sx < 0; spoofs sx - pad_l (>= sx - list_sx), restores after.
+        alignas(16) uint8_t view[0x400]{};
+        int32_t* rc = reinterpret_cast<int32_t*>(view + 0xB0u);
+        rc[0] = 0; rc[1] = 0; rc[2] = 900; rc[3] = 236;
+        const int32_t sx0 = -120, sy0 = 0;
+        std::memcpy(view + 0x270u, &sx0, 4); std::memcpy(view + 0x274u, &sy0, 4);
+        tlg::csp::Helpers h{};
+        h.sp_dtor = &t36_sp_dtor;
+        g_t36_seen = T36Seen{};
+        const bool legacy_ran = tlg::csp::run_overscan_draw(h, View::Clip, view, view, &t36_orig_draw, 80, 0, 900 + 80 + 256, 236, sx0, sy0);
+        chk(!legacy_ran && g_t36_seen.calls == 0, "R1 run_overscan_draw without list_sx refuses pad_l > 0 at sx < 0 (legacy guard)");
+        const bool ran = tlg::csp::run_overscan_draw(h, View::Clip, view, view, &t36_orig_draw, 80, 0, 900 + 80 + 256, 236, sx0, sy0, 80);
+        int32_t sx_after = 0;
+        std::memcpy(&sx_after, view + 0x270u, 4);
+        chk(ran && g_t36_seen.calls == 1 && g_t36_seen.sx == -200 && sx_after == sx0,
+            "R1 run_overscan_draw with list_sx = 80 spoofs sx = -200 (CSP's minimum) and restores it");
+        g_t36_seen = T36Seen{};
+        chk(!tlg::csp::run_overscan_draw(h, View::Clip, view, view, &t36_orig_draw, 81, 0, 900 + 81 + 256, 236, sx0, sy0, 80) &&
+            g_t36_seen.calls == 0, "R1 run_overscan_draw never spoofs below sx - list_sx");
+    }
+
+    // ---- R2: direction reversal -> balanced overscan; +-500 px zigzag stays covered ----
+    {
+        tlg::OverscanInput in{};
+        in.sx = 2000; in.prev_sx = 1990; in.x0 = 949; in.y0 = 1322; in.lw = 1500; in.lh = 400; in.s = DpiScale::from_dpi(96u);
+        in.vw = 1700; in.vh = 480; in.other_w = 1500; in.other_h = 430; in.vram_mb = 64u;
+        tlg::OverscanPlan p = tlg::plan_overscan(in);
+        chk(p.pad_r == tlg::kOvAheadX && p.pad_l == tlg::kOvBehindX, "R2 no reversal: directional 1024 ahead / 256 behind (unchanged)");
+        in.reversal = true;
+        p = tlg::plan_overscan(in);
+        chk(p.pad_l == tlg::kOvRevX && p.pad_r == tlg::kOvRevX && p.pad_l + p.pad_r == tlg::kOvAheadX + tlg::kOvBehindX,
+            "R2 reversal: balanced 640 / 640 (same total width, same VRAM)");
+        auto zigzag = [&](bool balanced, uint32_t& late_panmiss, uint32_t& total_panmiss, uint32_t& reversals) {
+            tlg::LeaseConfig cfg{};
+            cfg.reversal_overscan = balanced;
+            tlg::LeaseState st{};
+            tlg::LiveSample ls = sample(0, 0, 900, 260);
+            ls.body.lw = ls.rects.clip.right - ls.rects.clip.left; ls.body.lh = ls.rects.clip.bottom - ls.rects.clip.top;
+            ls.body.sx = ls.ruler_key.sx = 3000; ls.list_sx = 3200;
+            uint64_t now = 120000;
+            tlg::LeaseEvent n{}; n.kind = tlg::EvKind::Notify; n.now_ms = now; n.scroll = true;
+            tlg::lease_step(st, cfg, n); n.now_ms = now + 4; tlg::lease_step(st, cfg, n);
+            now += 4;
+            pan_frame(st, cfg, ls, now, false);
+            late_panmiss = total_panmiss = 0u;
+            // A pan right until a directional rebuild (1024 ahead / 256 behind of the new harvest), two more steps,
+            // then violent zigzags back across the 256 px "behind" margin.
+            int after_miss = -1;
+            for (int i = 0; i < 400 && after_miss < 2; ++i) {
+                now += 5;
+                ls.body.sx += 20; ls.ruler_key.sx += 20; ls.list_sx += 20;
+                const FrameResult fa = pan_frame(st, cfg, ls, now);
+                if (after_miss >= 0) ++after_miss;
+                else if (fa.panmiss > 0u) after_miss = 0;
+            }
+            const int32_t peak = ls.body.sx;
+            int dir = -1;
+            for (int i = 0; i < 400; ++i) {   // 20 px / 5 ms steps between peak - 500 and peak (8 cycles)
+                now += 5;
+                const int32_t step = 20 * dir;
+                ls.body.sx += step; ls.ruler_key.sx += step; ls.list_sx += step;
+                if (ls.body.sx >= peak) dir = -1;
+                if (ls.body.sx <= peak - 500) dir = 1;
+                const FrameResult fr = pan_frame(st, cfg, ls, now);
+                total_panmiss += fr.panmiss;
+                if (i >= 60) late_panmiss += fr.panmiss;
+            }
+            reversals = st.pan_reversals;
+        };
+        uint32_t late = 0, total = 0, revs = 0, late_d = 0, total_d = 0, revs_d = 0;
+        zigzag(true, late, total, revs);
+        zigzag(false, late_d, total_d, revs_d);
+        std::printf("  [INFO] RapidScrub R2 +-500 px zigzag (8 cycles): PanMiss balanced total=%u late=%u | directional-only total=%u late=%u | reversals=%u\n",
+                    total, late, total_d, late_d, revs);
+        chk(revs >= 14u && late == 0u && total < total_d && late_d > 0u,
+            "R2 +-500 px zigzag: 0 PanMiss rebuilds once balanced (directional-only keeps re-missing on every reversal)");
+        tlg::LeaseConfig cfg{};
+        tlg::LeaseState st{};
+        st.pan_dir_x = 1; st.last_reversal_ms = 5000; st.pan_reversing = true; st.phase = tlg::Phase::Leased; st.seen = true;
+        tlg::LiveSample ls = sample(0, 0, 900, 260);
+        tlg::LeaseEvent d{}; d.kind = tlg::EvKind::Draw; d.view = View::Clip; d.sample = &ls; d.now_ms = 9000;
+        tlg::lease_step(st, cfg, d);
+        chk(!st.pan_reversing && st.pan_dir_x == 0, "R2 reversal state clears once no pan is in flight");
+    }
+
+    // ---- R3: cross-engine present coordination under an external Present1 limiter ----
+    {
+        const uint64_t f = 10000000ULL;   // 10 MHz QPC
+        const uint64_t ms = f / 1000ULL;
+        const uint64_t t0 = 1000ULL * f;
+        chk(!pace_layer_present(CompositionLayer::Timeline, t0, f, false, true, t0 - 1ULL * ms, 0ULL),
+            "R3 no limiter: never paced (full-speed path unchanged), even with the Canvas presenting this blit");
+        chk(!pace_layer_present(CompositionLayer::Canvas, t0, f, true, true, t0 - 1ULL * ms, 0ULL),
+            "R3 limiter: the Canvas layer keeps priority (never paced)");
+        chk(pace_layer_present(CompositionLayer::Timeline, t0, f, true, true, 0ULL, 0ULL),
+            "R3 limiter: the Timeline yields when the Canvas presents on this blit");
+        chk(pace_layer_present(CompositionLayer::Timeline, t0, f, true, false, t0 - 8ULL * ms, 0ULL) &&
+            pace_layer_present(CompositionLayer::Timeline, t0, f, true, false, t0 - 15ULL * ms, 0ULL),
+            "R3 limiter: the Timeline defers while any layer presented < 16 ms ago");
+        chk(!pace_layer_present(CompositionLayer::Timeline, t0, f, true, false, t0 - 16ULL * ms, 0ULL) &&
+            !pace_layer_present(CompositionLayer::Timeline, t0, f, true, false, 0ULL, 0ULL),
+            "R3 limiter: the Timeline presents on a quiet interval (>= 16 ms since any Present1, or none yet)");
+        chk(!pace_layer_present(CompositionLayer::Timeline, t0, f, true, true, t0 - 2ULL * ms, t0 - 100ULL * ms) &&
+            pace_layer_present(CompositionLayer::Timeline, t0, f, true, true, t0 - 2ULL * ms, t0 - 99ULL * ms),
+            "R3 limiter: a frame deferred 100 ms presents anyway (starvation bound)");
+        e83_pr1::MockCompBackend mb;
+        CompositionHost host(&mb);
+        chk(host.last_any_present_qpc() == 0ULL && !host.should_pace_layer_present(CompositionLayer::Timeline, t0, f, true, false),
+            "R3 host: no present recorded yet -> the Timeline presents");
+        host.record_present_qpc(t0 - 5ULL * ms, CompositionLayer::Canvas);
+        chk(host.last_any_present_qpc() == t0 - 5ULL * ms && host.last_layer_present_qpc(CompositionLayer::Canvas) == t0 - 5ULL * ms &&
+            host.last_layer_present_qpc(CompositionLayer::Timeline) == 0ULL &&
+            host.should_pace_layer_present(CompositionLayer::Timeline, t0, f, true, false) &&
+            !host.should_pace_layer_present(CompositionLayer::Timeline, t0, f, false, false),
+            "R3 host: a Canvas Present1 5 ms ago defers the Timeline under the limiter only");
+        host.record_present_qpc(t0, CompositionLayer::Timeline);
+        chk(host.should_pace_layer_present(CompositionLayer::Timeline, t0 + 10ULL * ms, f, true, false) &&
+            !host.should_pace_layer_present(CompositionLayer::Timeline, t0 + 17ULL * ms, f, true, false),
+            "R3 host: no two Timeline presents < 16 ms apart under the limiter");
+        // 1 s simulations: 60 Hz Canvas (scrub / pan / 60 fps playback) and 24 fps playback.
+        const rapid_scrub::PaceSim old60 = rapid_scrub::simulate_pacing(true, false, 16667ULL);
+        const rapid_scrub::PaceSim new60 = rapid_scrub::simulate_pacing(true, true, 16667ULL);
+        const rapid_scrub::PaceSim old24 = rapid_scrub::simulate_pacing(true, false, 41667ULL);
+        const rapid_scrub::PaceSim new24 = rapid_scrub::simulate_pacing(true, true, 41667ULL);
+        const rapid_scrub::PaceSim off60 = rapid_scrub::simulate_pacing(false, true, 16667ULL);
+        std::printf("  [INFO] RapidScrub R3 limiter sleep per 1 s: 60 Hz canvas old=%.0f ms new=%.0f ms (e83 %u/s, max defer %.0f ms) | 24 fps old=%.0f ms new=%.0f ms (e83 %u/%u)\n",
+                    old60.sleep_us / 1000.0, new60.sleep_us / 1000.0, new60.e83, new60.max_defer_us / 1000.0,
+                    old24.sleep_us / 1000.0, new24.sleep_us / 1000.0, new24.e83, new24.e82);
+        chk(new60.sleep_us * 4ULL <= old60.sleep_us && new60.e83 >= 9u && new60.max_defer_us <= 120000ULL,
+            "R3 60 Hz Canvas under the limiter: >= 4x less UI-thread limiter sleep, Timeline still refreshes >= 9 Hz");
+        chk(new24.sleep_us * 8ULL <= old24.sleep_us && new24.e83 + 1u >= new24.e82 && new24.max_defer_us <= 34000ULL,
+            "R3 24 fps playback under the limiter: >= 8x less limiter sleep, every playhead frame still presented (<= 2 ticks late)");
+        chk(off60.e83 == off60.e82 && off60.defers == 0u && off60.sleep_us == 0ULL,
+            "R3 no limiter: the Timeline presents on every blit, nothing deferred (unchanged)");
+        TimelineGpu tg;
+        TimelineGpu::Deps dp{};
+        dp.host = &host;
+        tg.init(dp);
+        chk(tg.debug_coord_should_defer(static_cast<int64_t>(t0 + 10ULL * ms), true, false) &&
+            tg.debug_coord_should_defer(static_cast<int64_t>(t0 + 40ULL * ms), true, true) &&
+            !tg.debug_coord_should_defer(static_cast<int64_t>(t0 + 40ULL * ms), true, false) &&
+            !tg.debug_coord_should_defer(static_cast<int64_t>(t0 + 10ULL * ms), false, true),
+            "R3 TimelineGpu: defers through the shared CompositionHost only with the limiter on");
+        // E82 Same-Frame Reuse: an identical frame key skips the redundant Present1 (limiter only).
+        GpuViewportFrameParams p{};
+        p.active = true; p.is_playback_lease = true; p.render_seq = 7ULL; p.content_gen = 42ULL;
+        p.matrix6[0] = 1.0; p.matrix6[4] = 1.0; p.origin_x = 10; p.origin_y = 20; p.ext_w = 512; p.ext_h = 256;
+        p.external_canvas_srv = reinterpret_cast<ID3D11ShaderResourceView*>(static_cast<uintptr_t>(0x5A0000u));
+        const D3D11FlipRect sc{ 0, 0, 800, 600 };
+        const HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x7FFE1230u));
+        const void* swp = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x5C0000u));
+        const std::vector<GpuRecordedOverlayLine> lines;
+        const std::vector<GpuRecordedOverlayRect> rects;
+        const std::vector<GpuRecordedOverlayText> texts;
+        const uint64_t k0 = D3D11FlipPresenter::playback_lease_frame_key(hw, sc, p, swp, lines, rects, texts);
+        const uint64_t k1 = D3D11FlipPresenter::playback_lease_frame_key(hw, sc, p, swp, lines, rects, texts);
+        GpuViewportFrameParams moved = p; moved.origin_x = 11;
+        GpuViewportFrameParams fresh = p; fresh.render_seq = 8ULL;
+        GpuRecordedOverlayLine ln{}; ln.x0 = 1.0f; ln.y1 = 5.0f; ln.half_w = 0.5f; ln.rgba = 0xFF00FF00u;
+        const std::vector<GpuRecordedOverlayLine> lines2{ ln };
+        chk(k0 == k1 && k0 != D3D11FlipPresenter::playback_lease_frame_key(hw, sc, moved, swp, lines, rects, texts) &&
+            k0 != D3D11FlipPresenter::playback_lease_frame_key(hw, sc, fresh, swp, lines, rects, texts) &&
+            k0 != D3D11FlipPresenter::playback_lease_frame_key(hw, sc, p, swp, lines2, rects, texts),
+            "R3 E82 frame key: stable for an identical frame; changes with the transform, the pixels (render_seq) or an overlay");
+        chk(D3D11FlipPresenter::can_skip_identical_lease_present(true, 7ULL, true, k0, k1, true) &&
+            !D3D11FlipPresenter::can_skip_identical_lease_present(false, 7ULL, true, k0, k1, true) &&
+            !D3D11FlipPresenter::can_skip_identical_lease_present(true, 0ULL, true, k0, k1, true) &&
+            !D3D11FlipPresenter::can_skip_identical_lease_present(true, 7ULL, false, k0, k1, true) &&
+            !D3D11FlipPresenter::can_skip_identical_lease_present(true, 7ULL, true, k0, k0 + 1ULL, true) &&
+            !D3D11FlipPresenter::can_skip_identical_lease_present(true, 7ULL, true, k0, k1, false),
+            "R3 E82 identical-present skip: only with the limiter, a known render_seq, a mounted lease and an identical key");
+    }
+
+    // ---- R4: motion-gated scrub LOD ----
+    {
+        chk(compute_scrub_preview_lod(true, 0u, 3u, true) == 1u && compute_scrub_preview_lod(true, 0u, 3u, true, true) == 1u,
+            "R4 active scrub motion on heavy 3D: LOD 1 preview (default argument keeps the legacy behaviour)");
+        chk(compute_scrub_preview_lod(true, 0u, 3u, true, false) == 0u && compute_scrub_preview_lod(false, 0u, 3u, true, false) == 0u &&
+            compute_scrub_preview_lod(true, 2u, 3u, true, false) == 2u,
+            "R4 scrub not in motion: crisp LOD 0 (other view LODs untouched)");
+        bool motion = true;
+        uint64_t last_change = 0;
+        for (uint64_t t = 10000; t < 10500; t += 5) { last_change = t; motion &= compute_scrub_in_motion(t + 4, last_change, 0ULL); }
+        chk(motion, "R4 200 Hz scrub motion: in motion on every frame (LOD 1)");
+        chk(compute_scrub_in_motion(last_change + 65ULL, last_change, 0ULL) && !compute_scrub_in_motion(last_change + 66ULL, last_change, 0ULL),
+            "R4 cursor paused > 65 ms with LMB held: no longer in motion (LOD 0)");
+        chk(!compute_scrub_in_motion(last_change + 2ULL, last_change, last_change + 1ULL) &&
+            compute_scrub_in_motion(last_change + 2ULL, last_change, last_change - 100ULL) &&
+            !compute_scrub_in_motion(5ULL, 0ULL, 0ULL),
+            "R4 LMB released after the last change: not in motion; an older release does not count; no change yet: not in motion");
+        chk(kScrubReleaseTailMs == 350ULL && kScrubMotionMs == 65ULL, "R4 release tail 350 ms, motion window 65 ms");
+        GpuPlaybackController ctrl;
+        D3D11FlipPresenter pres;
+        chk(!ctrl.maybe_refine_paused_scrub(1000ULL, false, pres, nullptr), "R4 refine: nothing pending -> no invalidate");
+        ctrl.debug_set_scrub_refine_pending(true);
+        chk(!ctrl.maybe_refine_paused_scrub(1000ULL, true, pres, nullptr) && ctrl.scrub_refine_pending(),
+            "R4 refine: still in motion -> keeps waiting");
+        chk(!ctrl.maybe_refine_paused_scrub(1100ULL, false, pres, nullptr) && !ctrl.scrub_refine_pending(),
+            "R4 refine: no Scrub session -> pending dropped (never invalidates outside a scrub)");
+    }
+
+    // ---- R5: idle VRAM reclaim timeouts ----
+    {
+        chk(idle_reclaim_timeout_ms(false, false, 45000ULL) == 45000ULL && idle_reclaim_timeout_ms(true, false, 45000ULL) == 20000ULL &&
+            idle_reclaim_timeout_ms(true, true, 45000ULL) == 5000ULL && idle_reclaim_timeout_ms(true, false, 10000ULL) == 10000ULL,
+            "R5 reclaim timeout: 45 s normal, 20 s under mild pressure, 5 s critical (pause_comp)");
+        chk(!should_shutdown_idle_d3d_device(6000ULL, true, 300000ULL, false) && should_shutdown_idle_d3d_device(20000ULL, true, 300000ULL, false) &&
+            should_shutdown_idle_d3d_device(5000ULL, true, 300000ULL, true) && should_shutdown_idle_d3d_device(5000ULL, true, 300000ULL),
+            "R5 device: a 6 s pause under mild pressure keeps the device warm; critical keeps 5 s (default argument = legacy)");
+        GpuPlaybackController ctrl;
+        chk(!ctrl.needs_idle_reclaim(100000ULL, true, 45000ULL, false, false), "R5 needs_idle_reclaim: nothing held -> false");
+    }
+
+    std::printf("  RapidScrub: %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -35739,6 +36077,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return f83 == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--rapid-scrub") == 0) { // Rapid scrub / E83 overscan / external-limiter pacing suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int frs = report_suite_fails("run_rapid_scrub_e83_pace_tests", run_rapid_scrub_e83_pace_tests());
+            std::printf(frs == 0 ? "ALL RAPID SCRUB TESTS PASSED\n" : "RAPID SCRUB: %d failures\n", frs);
+            pool.shutdown();
+            return frs == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pr2b") == 0) { // Engine 82 PR 2B suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int f2b = report_suite_fails("run_e82_pr2b_tests", run_e82_pr2b_tests());
@@ -35811,6 +36156,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
     fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());
+    fails += report_suite_fails("run_rapid_scrub_e83_pace_tests", run_rapid_scrub_e83_pace_tests());
     fails += report_suite_fails("run_timeline_view_memory_tests", run_timeline_view_memory_tests());
     fails += report_suite_fails("run_fps_render_details_tests", run_fps_render_details_tests());
     fails += report_suite_fails("run_ui_freeze_prevention_tests", run_ui_freeze_prevention_tests());

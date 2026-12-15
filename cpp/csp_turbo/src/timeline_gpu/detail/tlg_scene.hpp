@@ -242,6 +242,23 @@ inline constexpr int32_t kOvSymX     = 512;    // pan start / scrub-then-pan: no
 inline constexpr int32_t kOvSymY     = 128;
 inline constexpr int32_t kOvMaxTexW  = 8192;   // harvest_seh's PWOffscreen limits
 inline constexpr int32_t kOvMaxTexH  = 4096;
+// Reversal-tolerant pan: once the horizontal pan direction flipped inside the current gesture, the 1024 / 256
+// ahead / behind split re-misses on every zigzag; the same total width split evenly covers +-640 either way.
+inline constexpr int32_t kOvRevX     = (kOvAheadX + kOvBehindX) / 2;
+// PWTrackListView::ScrollImpl (0x14323FC30) keeps ruler.sx == clip.sx == list_sx - 200, list_sx >= 0: the views'
+// left margin makes sx legitimately negative (-200 .. -1) in the default opening view. The valid minimum is
+// sx - list_sx; a list_sx that does not sit within [sx, sx + kOvMaxListMargin] is ignored (legacy max(0, sx) clamp).
+inline constexpr int32_t kOvNoListSx       = INT32_MIN;
+inline constexpr int32_t kOvMaxListMargin  = 1024;
+
+// Largest leading (left) padding that never spoofs a scroll below CSP's own minimum (pure).
+inline int32_t max_pad_left(int32_t sx, int32_t list_sx) noexcept {
+    if (list_sx != kOvNoListSx) {
+        const int64_t margin = static_cast<int64_t>(list_sx) - static_cast<int64_t>(sx);
+        if (margin >= 0 && margin <= kOvMaxListMargin) return (std::max)(0, list_sx);
+    }
+    return (std::max)(0, sx);
+}
 
 struct OverscanInput {
     int32_t  sx = 0, sy = 0;              // current scroll (logical)
@@ -254,6 +271,8 @@ struct OverscanInput {
     int32_t  other_w = 0, other_h = 0;    // the other source's device dims (budget)
     bool     reserve_other_pad = false;   // true when the other source is not yet harvested (reserve balanced X overscan)
     uint32_t vram_mb = 64u;
+    int32_t  list_sx = kOvNoListSx;       // PWTrackListView scroll (>= 0); unset = legacy clamp to max(0, sx)
+    bool     reversal = false;            // the horizontal pan direction flipped inside this gesture
 };
 
 struct OverscanPlan {
@@ -278,10 +297,11 @@ inline OverscanPlan plan_dims(const OverscanInput& in, int32_t l, int32_t r, int
 }
 
 // Direction-biased padding: ahead / behind of the most recent pan delta; symmetric when no direction is known yet,
-// so the very first pan step either way is already covered. Never spoofs a negative sx / sy, the ruler never pads
-// vertically, the inflated offscreen stays inside harvest limits, and the VRAM plan (swapchain + Under + Compose +
-// both sources + parity staging) stays within vram_mb: padding halves until it fits (0 = exact viewport, the lease
-// is never refused by the plan itself).
+// so the very first pan step either way is already covered, and balanced (kOvRevX each side) once the horizontal
+// direction reversed inside the gesture. Never spoofs sx below CSP's own minimum (sx - list_sx, which is negative
+// in the left margin) nor a negative sy, the ruler never pads vertically, the inflated offscreen stays inside
+// harvest limits, and the VRAM plan (swapchain + Under + Compose + both sources + parity staging) stays within
+// vram_mb: padding halves until it fits (0 = exact viewport, the lease is never refused by the plan itself).
 inline OverscanPlan plan_overscan(const OverscanInput& in) noexcept {
     if (in.lw <= 0 || in.lh <= 0) return OverscanPlan{};
     const int32_t dsx = in.sx - in.prev_sx;
@@ -291,11 +311,14 @@ inline OverscanPlan plan_overscan(const OverscanInput& in) noexcept {
         l = r = kOvSymX;
         if (!in.is_ruler) t = b = kOvSymY;
     } else {
-        if (dsx != 0) { r = (dsx > 0) ? kOvAheadX : kOvBehindX; l = (dsx < 0) ? kOvAheadX : kOvBehindX; }
+        if (dsx != 0) {
+            if (in.reversal) { l = r = kOvRevX; }
+            else { r = (dsx > 0) ? kOvAheadX : kOvBehindX; l = (dsx < 0) ? kOvAheadX : kOvBehindX; }
+        }
         if (dsy != 0) { b = (dsy > 0) ? kOvAheadY : kOvBehindY; t = (dsy < 0) ? kOvAheadY : kOvBehindY; }
     }
     if (in.is_ruler) { t = 0; b = 0; }
-    l = (std::min)(l, (std::max)(0, in.sx));
+    l = (std::min)(l, max_pad_left(in.sx, in.list_sx));
     t = (std::min)(t, (std::max)(0, in.sy));
     const uint64_t budget = static_cast<uint64_t>(in.vram_mb) * 1024ULL * 1024ULL;
     for (uint32_t k = 0; k < 32u; ++k) {
