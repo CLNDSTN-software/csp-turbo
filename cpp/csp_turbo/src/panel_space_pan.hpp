@@ -155,6 +155,9 @@ public:
     static void shutdown() noexcept;          // generation teardown: release capture, restore arrow, destroy cursors
 
     // ---- activation guard (public for tests) --------------------------------------------
+    // True when plain Space (no Ctrl/Shift/Alt/Win, not tainted, not focused on an EDIT box) is held.
+    static bool plain_space_held(HWND hwnd, bool suppressed = false) noexcept;
+
     // Space down, no Ctrl/Shift/Alt/Win, hold not tainted, host not suppressed, focus not a text input
     // (and == hwnd under kRequireOwnFocus), point inside a region whose max > 0. Returns region or -1.
     static int can_space_pan(HWND hwnd, POINT client_pt, const PanHost& host) noexcept;
@@ -434,14 +437,20 @@ inline bool PanelSpacePan::any_button_down() noexcept {
     return key_down(VK_LBUTTON) || key_down(VK_RBUTTON) || key_down(VK_MBUTTON);
 }
 
-inline int PanelSpacePan::can_space_pan(HWND hwnd, POINT pt, const PanHost& host) noexcept {
-    if (!hwnd || host.suppressed || s_tainted_)                 return -1;
-    if (!key_down(VK_SPACE))                                    return -1;   // real state, checked at the decision
+inline bool PanelSpacePan::plain_space_held(HWND hwnd, bool suppressed) noexcept {
+    if (!hwnd || suppressed || s_tainted_) return false;
+    if (!key_down(VK_SPACE)) return false;
     if (key_down(VK_CONTROL) || key_down(VK_MENU) || key_down(VK_SHIFT) ||
-        key_down(VK_LWIN) || key_down(VK_RWIN))                 return -1;   // Ctrl/Shift/Alt+Space are CSP zoom/rotate
+        key_down(VK_LWIN) || key_down(VK_RWIN)) return false;
+    const HWND f = focus_now();
+    if (f && f != hwnd && is_win32_text_edit_class(f)) return false;
+    return true;
+}
+
+inline int PanelSpacePan::can_space_pan(HWND hwnd, POINT pt, const PanHost& host) noexcept {
+    if (!plain_space_held(hwnd, host.suppressed))               return -1;
     const HWND f = focus_now();
     if ((host.flags & kRequireOwnFocus) && f != hwnd)           return -1;
-    if (f && f != hwnd && is_win32_text_edit_class(f))          return -1;   // Space belongs to the text box
     if (!host.regions)                                          return -1;
     for (int i = 0; i < host.count; ++i) {
         const PanRegion& r = host.regions[i];

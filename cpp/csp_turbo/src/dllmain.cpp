@@ -1663,6 +1663,7 @@ static void*                    g_gpu_vp_known_ov_offs[kGpuVpDirtyOvCap]{};
 static uint32_t                 g_gpu_vp_known_ov_cnt = 0u;
 static std::atomic<bool>        g_pending_ui_clear_caches{false};
 static std::atomic<bool>        g_pending_ui_gp_reconfig{false};
+static std::atomic<bool>        g_pending_ui_feature_sync{false};
 
 static inline void clear_gpu_vp_ov_tracking() noexcept {
     g_gpu_vp_dirty_ov_cnt = 0u;
@@ -4148,6 +4149,9 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     g_cfg.playback_scrub_mute_audio  = fresh.playback_scrub_mute_audio;
     g_cfg.playback_scrub_invert      = fresh.playback_scrub_invert;
     const bool prev_gpu_playback     = g_cfg_ext.exp_gpu_playback;
+    const bool prev_vdock            = g_cfg_ext.exp_vertical_panel_dock;
+    const uint32_t prev_dbltap       = g_cfg_ext.exp_double_tap_header_collapse;
+    const int32_t  prev_alt_menu     = g_cfg_ext.exp_disable_alt_menu;
     g_cfg_ext                        = load_config_ext(ini_path);
     g_smart_fill.on_settings_changed(
         g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
@@ -4200,6 +4204,12 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     if (fresh.enabled != prev_ini_enabled) {
         apply_live_toggle(fresh.enabled, false);
     } else {
+        if (prev_vdock != g_cfg_ext.exp_vertical_panel_dock ||
+            prev_dbltap != g_cfg_ext.exp_double_tap_header_collapse ||
+            prev_alt_menu != g_cfg_ext.exp_disable_alt_menu) {
+            g_pending_ui_feature_sync.store(true, std::memory_order_release);
+            wake_ui_thread_for_pending_sync();
+        }
         refresh_title_tag();
     }
 
@@ -13421,7 +13431,8 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             }
             const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
             const uint64_t tog_now  = g_stats.toggle_count.load(std::memory_order_acquire);
-            if (live_now != g_applied_ui_live_state || tog_now != g_applied_ui_toggle_count) {
+            const bool     ui_sync  = g_pending_ui_feature_sync.exchange(false, std::memory_order_acq_rel);
+            if (ui_sync || live_now != g_applied_ui_live_state || tog_now != g_applied_ui_toggle_count) {
                 sync_all_ui_features_for_state_on_ui_thread(live_now, false);
             }
         }
@@ -14405,7 +14416,7 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
             const TimelineGpuStats& e = g_timeline_gpu.stats();
             auto L = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
             tsink_printf(f, "e83_gpu_timeline: on=%d phase=%u leases=%llu presents=%llu ovl=%llu skip(r=%llu c=%llu) run(r=%llu c=%llu) harvest(r=%llu b=%llu drop=%llu) uploads(r=%llu b=%llu) settles=%llu finish=%llu resume=%llu watchdog=%llu teardown=%llu notify(s=%llu d=%llu q=%llu off=%llu dirty_or=0x%X d0e=%llu d4=%llu inv(d=%llu rk=%llu bk=%llu bc=%llu)) parity(chk=%llu gross=%llu mismatch_px=%llu demote=%llu retry=%llu) budget_ref=%llu dev_rebuild=%llu pfail=%llu busy=%llu gdi_px_saved=%llu idle_rel=%llu vram=%.1fMB present_us(last=%llu max=%llu) gates=0x%X model=%u pan(p=%llu hit=%llu reb=%llu zoom=%llu ovh=%llu mis=%llu clr=%llu)\n",
-                g_cfg_ext.exp_gpu_timeline ? 1 : 0, static_cast<unsigned>(g_timeline_gpu.phase()),
+                (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled && g_cfg_ext.exp_gpu_timeline) ? 1 : 0, static_cast<unsigned>(g_timeline_gpu.phase()),
                 L(e.leases), L(e.presents), L(e.overlay_presents), L(e.skips_ruler), L(e.skips_clip), L(e.runs_ruler), L(e.runs_clip),
                 L(e.harvests_ruler), L(e.harvests_body), L(e.harvest_drops), L(e.ruler_uploads), L(e.body_uploads),
                 L(e.settles), L(e.handoff_finishes), L(e.handoff_resumes), L(e.watchdog_fires), L(e.teardowns),
@@ -17413,16 +17424,17 @@ static void initialize_once() {
     g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
     g_tl_view_memory.init(base);
     g_tl_view_memory.bind_callbacks(&query_live_active_canvas_model_for_redo_seh, &on_tl_view_memory_after_restore);
-    g_tl_view_memory.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_remember_timeline_view);
+    const bool live_on_init = g_live_enabled.load(std::memory_order_acquire) && g_cfg.enabled;
+    g_tl_view_memory.on_settings_changed(live_on_init && g_cfg_ext.exp_remember_timeline_view);
     init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
     g_brush_size_lock.init(base);
     g_vertical_panel_dock.init(reinterpret_cast<uintptr_t>(base), paths::data_dir());
     g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
-    g_vertical_panel_dock.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock);
+    g_vertical_panel_dock.on_settings_changed(live_on_init && g_cfg_ext.exp_vertical_panel_dock);
     g_dock_header_dbltap.init(reinterpret_cast<uintptr_t>(base));
-    g_dock_header_dbltap.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_double_tap_header_collapse != 0);
+    g_dock_header_dbltap.on_settings_changed(live_on_init && g_cfg_ext.exp_double_tap_header_collapse != 0);
     g_layer_select_popup.init(base);
     create_ui_panel_msg_hwnd();
     g_prefs_ui.init(base, &g_auto_tool, &g_file_history, &commit_prefs_from_ui, &open_features_panel_from_prefs);
@@ -19629,8 +19641,11 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     uint8_t* base = ctx->exe_base;
     g_exe_base    = reinterpret_cast<uint64_t>(base);
 
-    // Sync config from INI BEFORE begin_session so verify_host_sha256 / auto_resolve_new_version are current!
+    // Sync config from INI BEFORE begin_session so verify_host_sha256 / auto_resolve_new_version are current,
+    // while keeping the live session's active Stock Mode / Turbo ON toggle authoritative across hot-reloads!
+    const bool live_on_attach = g_live_enabled.load(std::memory_order_acquire);
     g_cfg     = load_config(resolve_ini_path());
+    g_cfg.enabled = live_on_attach;
     g_cfg_ext = load_config_ext(resolve_ini_path());
     g_cfg.feature_turbo_prefs_ui = false;
     // Gen N handles customizable turbo_toggle_hotkey directly on the UI thread; zero toggle_vk so Gen 0's legacy poller doesn't double-toggle!
@@ -19690,16 +19705,17 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_temp_loop.bind_active_canvas_query(&query_live_active_canvas_model_for_redo_seh);
     g_tl_view_memory.init(base);
     g_tl_view_memory.bind_callbacks(&query_live_active_canvas_model_for_redo_seh, &on_tl_view_memory_after_restore);
-    g_tl_view_memory.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_remember_timeline_view);
+    const bool live_on_init = g_live_enabled.load(std::memory_order_acquire) && g_cfg.enabled;
+    g_tl_view_memory.on_settings_changed(live_on_init && g_cfg_ext.exp_remember_timeline_view);
     init_timeline_gpu(base);
     g_cmdbar_groups.init(base);
     g_cmdbar_groups.bind_callbacks(&on_cmdbar_hud_toast, &on_cmdbar_chime, nullptr);
     g_brush_size_lock.init(base);
     g_vertical_panel_dock.init(reinterpret_cast<uintptr_t>(base), paths::data_dir());
     g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
-    g_vertical_panel_dock.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_vertical_panel_dock);
+    g_vertical_panel_dock.on_settings_changed(live_on_init && g_cfg_ext.exp_vertical_panel_dock);
     g_dock_header_dbltap.init(reinterpret_cast<uintptr_t>(base));
-    g_dock_header_dbltap.on_settings_changed(g_cfg.enabled && g_cfg_ext.exp_double_tap_header_collapse != 0);
+    g_dock_header_dbltap.on_settings_changed(live_on_init && g_cfg_ext.exp_double_tap_header_collapse != 0);
     g_layer_select_popup.init(base);
     TurboFeaturesPanel::set_redo_recovery_hooks(&on_ui_redo_recover, &on_ui_redo_status);
     TurboFeaturesPanel::set_temp_loop_hooks(&on_ui_temp_loop_toggle, &on_ui_temp_loop_status);
