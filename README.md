@@ -6,11 +6,8 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a single reversible ru
 
 [Install](#installation) | [Performance](#performance-metrics) | [Features](#features) | [Requirements](#system-requirements) | [Shortcuts & panels](#keyboard-shortcuts-and-panels) | [Build & docs](#documentation-and-building-from-source) | [Safety](#safety-and-privacy)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/project-files-safe-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/project-files-safe-light.svg">
-  <img alt="Important: All .clip project files are safe. CSP-Turbo does not write to or modify .clip project files. It affects only the Clip Studio Paint app and its renderer. All plugin data stays in %LOCALAPPDATA%\CSP-Turbo\." src="docs/assets/project-files-safe-light.svg">
-</picture>
+> [!TIP]
+> **All `.clip` project files are safe:** CSP-Turbo does not write to or modify `.clip` project files. It affects only the running Clip Studio Paint app and its renderer, adds no custom data to saved projects, and keeps all plugin settings, backups, and logs separate in `%LOCALAPPDATA%\CSP-Turbo\`.
 
 > [!WARNING]
 > **Early public release:** CSP-Turbo has not been tested across all hardware, tablet drivers, or workflows, and experimental features may still have bugs. Keep regular backups of important `.clip` files, toggle Turbo off anytime with `Ctrl+Alt+Home`, and report issues using **Window -> CSP Turbo -> General -> Bug Reports & Logs -> Save log...**.
