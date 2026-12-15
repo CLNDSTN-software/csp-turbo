@@ -89,6 +89,39 @@ inline bool seh_validate_and_addref(uintptr_t ptr, uintptr_t ctrl, uint32_t prob
     }
 }
 
+// E82 canonical 3D (canonical design Section 3.4): TileEntry::Invalidate (the helper Engine 51's
+// invalidate_tracked_3d_offscreens uses, 0x14343DC50) on every TileEntry of the tile rect [tx0, tx1) x [ty0, ty1) of one
+// PWOffscreen. SEH-only; an offscreen with a live PWOffscreenLock ([off+0x118] != [off+0x120]) is refused.
+using TileInvalidateFn = void(__fastcall*)(void* te);
+inline int seh_invalidate_tiles(TileInvalidateFn fn, const void* off, int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1,
+                                uint32_t& out_done, uint32_t& out_code) noexcept {
+    out_done = 0u;
+    out_code = 0u;
+    if (!fn || !off) return 1; // kProbeRefused
+    __try {
+        const auto* base = reinterpret_cast<const uint8_t*>(off);
+        if (*reinterpret_cast<void* const*>(base + 0x118) != *reinterpret_cast<void* const*>(base + 0x120)) return 1;
+        const int32_t tx_n = *reinterpret_cast<const int32_t*>(base + 0x90);
+        const int32_t ty_n = *reinterpret_cast<const int32_t*>(base + 0x94);
+        uint8_t* tb = *reinterpret_cast<uint8_t* const*>(base + 0x100);
+        const uint8_t* te_end = *reinterpret_cast<const uint8_t* const*>(base + 0x108);
+        if (!tb || te_end < tb || tx_n <= 0 || ty_n <= 0) return 1;
+        const size_t bytes = static_cast<size_t>(te_end - tb);
+        if ((bytes % 0x48u) != 0u || bytes / 0x48u < static_cast<size_t>(tx_n) * static_cast<size_t>(ty_n)) return 1;
+        const int32_t x0 = std::clamp<int32_t>(tx0, 0, tx_n), x1 = std::clamp<int32_t>(tx1, x0, tx_n);
+        const int32_t y0 = std::clamp<int32_t>(ty0, 0, ty_n), y1 = std::clamp<int32_t>(ty1, y0, ty_n);
+        for (int32_t y = y0; y < y1; ++y) {
+            for (int32_t x = x0; x < x1; ++x) {
+                fn(tb + static_cast<size_t>(y * tx_n + x) * 0x48u);
+                ++out_done;
+            }
+        }
+        return 0; // kProbeOk
+    } __except (out_code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return 2; // kProbeFaulted
+    }
+}
+
 inline long seh_read_use_count(uintptr_t ctrl) noexcept {
     if (ctrl == 0u) return -1;
     __try {
@@ -745,6 +778,29 @@ public:
 
     uint64_t calls()    const noexcept { return calls_; }
     uint64_t refusals() const noexcept { return refusals_; }
+
+    // ---------------- E82 canonical 3D: TileEntry::Invalidate over a tile rect (canonical design Section 3.4) ----------------
+    void bind_tile_invalidate(sandbox_detail::TileInvalidateFn fn) noexcept { tile_inv_ = fn; }
+    bool can_invalidate() const noexcept { return tile_inv_ != nullptr && !tripped(); }
+    uint64_t tiles_invalidated() const noexcept { return tiles_invalidated_; }
+    // SEH-guarded, UI thread (UiThreadToken), inside ScopedCspMaterializeOp (I-MAT-CTX). Invalidates every TileEntry of the
+    // tile rect [tx0, tx1) x [ty0, ty1) of `offscreen` (I-CANON-FRESH before a canonical EnsureRendered, I-CANON-NOLIE after
+    // a phase-locked one, I-CANON-SETTLE on stop). Unbound helper / live lock -> Refused; a fault latches the sandbox.
+    Status invalidate_tiles(const UiThreadToken& ui, const void* offscreen, int32_t tx0, int32_t ty0, int32_t tx1, int32_t ty1) noexcept {
+        if (!can_invalidate() || !offscreen) return refuse();
+        if (ui.tid() == 0u || ui.tid() != static_cast<uint32_t>(::GetCurrentThreadId())) return refuse();
+        if (tx1 <= tx0 || ty1 <= ty0) return Status::Ok;
+        uint32_t done = 0u, code = 0u;
+        int st = 1;
+        {
+            ScopedCspMaterializeOp ctx(hooks_); // I-MAT-CTX
+            st = sandbox_detail::seh_invalidate_tiles(tile_inv_, offscreen, tx0, ty0, tx1, ty1, done, code);
+        }
+        if (st == 2) return trip("TileEntry::Invalidate (canonical 3D)", code);
+        if (st != 0) return refuse();
+        tiles_invalidated_ += done;
+        return Status::Ok;
+    }
     uint32_t last_fault_code() const noexcept { return last_fault_code_; }
 
     // ---------------- PR 2A: correction-kernel probe ----------------
@@ -1012,6 +1068,8 @@ private:
     LogFn            log_   = nullptr;
     uint64_t         calls_    = 0u;
     uint64_t         refusals_ = 0u;
+    sandbox_detail::TileInvalidateFn tile_inv_ = nullptr; // E82 canonical 3D
+    uint64_t         tiles_invalidated_ = 0u;
     uint32_t         last_fault_code_ = 0u;
     CorrectionProbeFns probe_{};
     CspSpRaw         scratch_src_{};   // PR 2A per-session probe scratch (UI thread only)
@@ -1267,7 +1325,8 @@ inline void collect_lazy_reqs(const FrameScene& scene, const SurfaceTable& surfa
     if (scene.census) return;
     auto scan = [&](SurfaceId sid) {
         const SurfaceDesc* sd = surfaces.get(sid);
-        if (!sd || !sd->is_lazy()) return;
+        // E82 canonical 3D: the real cache of a canonical layer is materialized by the canonical strip path only.
+        if (!sd || !sd->is_lazy() || (sd->lazy_flags & kLazyCanonSrc) != 0u) return;
         int32_t tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
         if (!lazy_surface_tile_rect(*sd, win, tx0, ty0, tx1, ty1)) return;
         for (int32_t ty = ty0; ty < ty1; ++ty) {

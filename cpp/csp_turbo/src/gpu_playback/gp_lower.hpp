@@ -129,6 +129,7 @@ enum class SurfaceOrigin : uint8_t {
     CspLazy   = 1u, // PR 1C: 3D / vector / text render cache, materialized on demand
     ProxyCb20 = 2u, // PR 3A: spatial correction fill proxies
     ProxyFx   = 3u, // PR 3B: layer-effect proxies
+    Canon3D   = 4u, // E82 canonical 3D: virtual film-plane surface, pixels only in PagePool (never a CSP offscreen)
 };
 
 enum class TileState : uint8_t {

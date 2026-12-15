@@ -24,6 +24,7 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -278,5 +279,197 @@ inline bool inspect_layer_kf_seh(
     }
     return out_has_own_840 || out_has_anc_or_83f;
 }
+
+
+// ---- E82 canonical-space 3D cache (canonical design Section 3.2 / 3.4) ----
+
+// Like hash_3d_affine_0834_transform_core8 without the translation carriers (pos_x, pos_y, core[4], core[5],
+// submat[2], submat[5]). Returns 0 unless mode is 0/1, core[3] == 0, scale == 1, rotation == 0, angle and the
+// submatrix linear part are the identity (quantized at kLinSteps).
+inline uint64_t hash_3d_0834_shape_core8(int32_t mode, const double core8[8], double angle, const double submat6[6]) noexcept {
+    if (!core8 || !submat6 || (mode != 0 && mode != 1) || core8[3] != 0.0) return 0ULL;
+    for (int i = 0; i < 8; ++i) if (!std::isfinite(core8[i])) return 0ULL;
+    for (int i = 0; i < 6; ++i) if (!std::isfinite(submat6[i])) return 0ULL;
+    if (!std::isfinite(angle)) return 0ULL;
+    auto q = [](double v) noexcept -> int64_t { return (std::fabs(v) <= kQuantMax) ? std::llround(v * kLinSteps) : INT64_MIN; };
+    const int64_t one = static_cast<int64_t>(kLinSteps);
+    if (q(core8[0]) != one || q(core8[1]) != one || q(core8[2]) != 0 || q(angle) != 0) return 0ULL;
+    if (q(submat6[0]) != one || q(submat6[1]) != 0 || q(submat6[3]) != 0 || q(submat6[4]) != one) return 0ULL;
+    PoseMix h;
+    h.add_u64(0x3D834A5E00000001ULL); // shape v1
+    h.add_u32(static_cast<uint32_t>(mode));
+    add_quantized(h, core8[0], kLinSteps);
+    add_quantized(h, core8[1], kLinSteps);
+    add_quantized(h, core8[2], kLinSteps);
+    add_quantized(h, core8[6], kPxSteps);  // pivot x
+    add_quantized(h, core8[7], kPxSteps);  // pivot y
+    add_quantized(h, angle,    kLinSteps);
+    add_quantized(h, submat6[0], kLinSteps);
+    add_quantized(h, submat6[1], kLinSteps);
+    add_quantized(h, submat6[3], kLinSteps);
+    add_quantized(h, submat6[4], kLinSteps);
+    return h.finish_nonzero();
+}
+
+// Same walk as read_layer_0834_hash_seh (2D camera check included); the layer's own [+0x180] pair is not hashed and
+// no translation carrier is. 0 when unusable: an enabled 2D camera, any node whose 0x0834 is not a pure translation,
+// no 0x0834 at all, a broken parent chain, or a fault.
+inline uint64_t read_layer_0834_shape_seh(const PropFns& pf, void* layer_ptr) noexcept {
+    if (!layer_ptr || !pf.get_sp || !pf.sp_dtor) return 0ULL;
+    uint64_t acc_h = 0ULL;
+    int      found_count = 0;
+    bool     reached_root = false;
+    __try {
+        void* cur = layer_ptr;
+        for (int hop = 0; hop < 16 && cur != nullptr; ++hop) {
+            RawSharedPtr sp_cam{ nullptr, nullptr };
+            const int32_t ok_cam = pf.get_sp(cur, 0x0A8C, &sp_cam);
+            if (ok_cam != 0 && sp_cam.ptr) {
+                pf.sp_dtor(&sp_cam);
+                int32_t cam_en = 1;
+                if (!pf.get_int || pf.get_int(cur, 0x0AA0, &cam_en) == 0 || cam_en != 0) return 0ULL;
+            } else if (sp_cam.ptr || sp_cam.ctrl) {
+                pf.sp_dtor(&sp_cam);
+            }
+            RawSharedPtr sp_xf{ nullptr, nullptr };
+            const int32_t ok_xf = pf.get_sp(cur, 0x0834, &sp_xf);
+            if (ok_xf != 0 && sp_xf.ptr) {
+                const auto* xf = reinterpret_cast<const uint8_t*>(sp_xf.ptr);
+                const int32_t mode = *reinterpret_cast<const int32_t*>(xf + 0x10);
+                double core8[8]{};
+                double angle = 0.0;
+                double submat6[6]{};
+                std::memcpy(core8,   xf + 0x40,  sizeof(core8));
+                std::memcpy(&angle,  xf + 0x258, sizeof(angle));
+                std::memcpy(submat6, xf + 0x2B0, sizeof(submat6));
+                const uint64_t node_h = hash_3d_0834_shape_core8(mode, core8, angle, submat6);
+                pf.sp_dtor(&sp_xf);
+                if (node_h == 0ULL) return 0ULL;
+                acc_h = combine_3d_0834_hashes(acc_h, hop, node_h);
+                ++found_count;
+            } else if (sp_xf.ptr || sp_xf.ctrl) {
+                pf.sp_dtor(&sp_xf);
+            }
+            const auto* cb  = reinterpret_cast<const uint8_t*>(cur);
+            const auto* rep = *reinterpret_cast<const uint8_t* const*>(cb + g_csp_structs.pwlayer_parent_ctrl);
+            if (!rep || *reinterpret_cast<const int32_t*>(rep + 8) <= 0) { reached_root = true; break; }
+            cur = *reinterpret_cast<void* const*>(cb + g_csp_structs.pwlayer_parent_px);
+            if (!cur) { reached_root = true; break; }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0ULL;
+    }
+    return (reached_root && found_count > 0 && acc_h != 0ULL) ? acc_h : 0ULL;
+}
+
+// Phase-locked rendering seam (Section 3.4). CSP 5.2.1.0 never forwards Render3DToOffscreen's offset_xy to the 3D
+// camera: it only adds it to the tile rect and truncates it (cvttsd2si) into the destination write rect. The true
+// sub-pixel seam is Cam3DExtract2DSimilarity (RVA 0x4702410): its sole caller (0x14242742A inside 0x142426EB0, reached
+// once per Render3DToOffscreen at 0x1424261CD and only when render_id == 0) passes the camera's 3x3 matrix; on a uniform
+// similarity it returns 1 and writes out[0] = m[6] (tx) and out[1] = m[7] (ty), full-precision destination px of the
+// rendered level. A thread-local armed only around one sandboxed EnsureRendered shifts exactly that translation.
+struct CanonSnapArm {
+    bool      in_canon_render = false; // inside a canonical EnsureRendered (snapped, phase-class or probe): bypass Engine 51
+    bool      armed           = false; // a sub-pixel / probe camera shift is requested for layer_ptr
+    bool      cam_tx_active   = false; // set by detour_render3d_to_offscreen only around the matching original call
+    uintptr_t layer_ptr       = 0u;
+    double    off[2]{};                // shift added to out->tx / out->ty (destination px of level k)
+    uint32_t  calls           = 0u;    // Render3DToOffscreen calls of layer_ptr while armed
+    uint32_t  cam_hits        = 0u;    // camera translations shifted while cam_tx_active (orig returned non-zero)
+};
+inline thread_local CanonSnapArm t_canon_snap;
+// Cam3DExtract2DSimilarity detour installed (dllmain). Without it no render can be phase-locked: the renderer keeps the
+// self-test off (phase classes) and ensure_rendered_snapped reports the contract failure (cam_hits == 0).
+inline std::atomic<bool> g_canon_cam_seam{ false };
+
+inline uintptr_t read_sp_ptr_seh(const void* sp) noexcept {
+    if (!sp) return 0u;
+    __try {
+        return *reinterpret_cast<const uintptr_t*>(sp);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+// Render3DToOffscreen detour half: true (and counted) when this call renders the armed layer. offset_xy is never
+// touched, so dst_rect stays tile-aligned and the Engine 38 macro-tile scope stays armed for snapped strips.
+inline bool canon_snap_match(const void* layer_sp) noexcept {
+    CanonSnapArm& a = t_canon_snap;
+    if (!a.armed || a.layer_ptr == 0u || !layer_sp) return false;
+    if (read_sp_ptr_seh(layer_sp) != a.layer_ptr) return false;
+    ++a.calls;
+    return true;
+}
+
+// Render3DToOffscreen detour half: cam_tx_active == `on` for exactly the original call (a nested render of another
+// layer passes on = false), restored on exit.
+class CanonCamTxScope {
+public:
+    explicit CanonCamTxScope(bool on) noexcept : prev_(t_canon_snap.cam_tx_active) { t_canon_snap.cam_tx_active = on; }
+    ~CanonCamTxScope() noexcept { t_canon_snap.cam_tx_active = prev_; }
+    CanonCamTxScope(const CanonCamTxScope&)            = delete;
+    CanonCamTxScope& operator=(const CanonCamTxScope&) = delete;
+private:
+    bool prev_;
+};
+
+inline bool canon_cam_add_seh(double* out, double ox, double oy) noexcept {
+    __try {
+        const double tx = out[0] + ox, ty = out[1] + oy;
+        if (!std::isfinite(tx) || !std::isfinite(ty)) return false;
+        out[0] = tx;
+        out[1] = ty;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Cam3DExtract2DSimilarity detour half, after the original returned `ret`: shifts out->tx / out->ty by the armed offset
+// only while cam_tx_active (the matching armed Render3DToOffscreen call) and only on a uniform similarity (ret != 0).
+inline bool canon_cam_apply(void* out, uint32_t ret) noexcept {
+    CanonSnapArm& a = t_canon_snap;
+    if (ret == 0u || !a.cam_tx_active || !out) return false;
+    const double ox = a.off[0], oy = a.off[1];
+    if (!std::isfinite(ox) || !std::isfinite(oy)) return false;
+    if (!canon_cam_add_seh(static_cast<double*>(out), ox, oy)) return false;
+    ++a.cam_hits;
+    return true;
+}
+
+// Renderer: marks every canonical EnsureRendered (Engine 51 never caches or LZ4-packs the tiles CanonDriver packs).
+class CanonRenderScope {
+public:
+    CanonRenderScope() noexcept : prev_(t_canon_snap.in_canon_render) { t_canon_snap.in_canon_render = true; }
+    ~CanonRenderScope() noexcept { t_canon_snap.in_canon_render = prev_; }
+    CanonRenderScope(const CanonRenderScope&)            = delete;
+    CanonRenderScope& operator=(const CanonRenderScope&) = delete;
+private:
+    bool prev_;
+};
+
+// Renderer half: arms the camera shift for one phase-locked / probe EnsureRendered of layer_ptr; disarms on scope exit.
+// Contract (honored()): exactly one matching Render3DToOffscreen whose camera translation was shifted once.
+class CanonSnapScope {
+public:
+    CanonSnapScope(uintptr_t layer_ptr, double off_x, double off_y) noexcept : prev_in_(t_canon_snap.in_canon_render) {
+        CanonSnapArm a{};
+        a.in_canon_render = true;
+        a.armed = true; a.layer_ptr = layer_ptr; a.off[0] = off_x; a.off[1] = off_y;
+        t_canon_snap = a;
+    }
+    ~CanonSnapScope() noexcept {
+        CanonSnapArm& a = t_canon_snap;
+        a.armed = false; a.layer_ptr = 0u; a.cam_tx_active = false; a.off[0] = a.off[1] = 0.0;
+        a.in_canon_render = prev_in_;
+    }
+    uint32_t calls()    const noexcept { return t_canon_snap.calls; }
+    uint32_t cam_hits() const noexcept { return t_canon_snap.cam_hits; }
+    bool     honored()  const noexcept { return calls() == 1u && cam_hits() == 1u; }
+    CanonSnapScope(const CanonSnapScope&)            = delete;
+    CanonSnapScope& operator=(const CanonSnapScope&) = delete;
+private:
+    bool prev_in_;
+};
 
 } // namespace csp_turbo::pose3d

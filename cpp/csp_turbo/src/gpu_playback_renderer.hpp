@@ -14,6 +14,7 @@
 #include "d3d11_flip_presenter.hpp"
 #include "gpu_bicubic_resample.hpp"
 #include "gpu_playback/gp_csp_sandbox.hpp"
+#include "gpu_playback/gp_canon3d.hpp"
 #include "gpu_playback/gp_mat_ahead.hpp"
 #include "gpu_playback/gp_engine.hpp"
 
@@ -443,12 +444,30 @@ inline bool should_flush_pending_convergence(
 // the frame is exact OR has zero missing/deferred/holey tiles (i.e. only clean same-LOD resident
 // stale lazy tiles deferred). Frames with deferred uploads, missing tiles, coarser fallbacks, or
 // transparent holes must NEVER be frozen across a pan/zoom/rotate gesture.
+// E82 Pillar 3 (Section 5.3): a frame that cannot improve until the generation changes (last_rendered_final_) is
+// reusable by a duplicate WM_PAINT with the same window.
 inline constexpr bool can_reuse_inexact_frame_for_pan(
     bool pan_input_active,
     bool last_rendered_exact,
-    bool last_rendered_pan_reusable
+    bool last_rendered_pan_reusable,
+    bool last_rendered_final = false
 ) noexcept {
-    return last_rendered_exact || (pan_input_active && last_rendered_pan_reusable);
+    return last_rendered_exact || last_rendered_final || (pan_input_active && last_rendered_pan_reusable);
+}
+
+// E82 Pillar 3 (Section 5.3): an inexact frame is final for its (content_gen, tile_write_seq) when nothing is missing,
+// nothing streams, nothing was deferred, the Stale notes were not capped and every Stale note is a pose tile CSP already
+// rendered for this generation (is_ensured): another paint could only repeat it.
+inline constexpr bool compute_last_rendered_final(
+    bool     exact,
+    bool     has_missing_content,
+    uint32_t stream_wants,
+    uint32_t mat_deferred,
+    size_t   stale_notes,
+    bool     all_stale_ensured_pose
+) noexcept {
+    return !exact && !has_missing_content && stream_wants == 0u && mat_deferred == 0u &&
+           stale_notes < gp::kMaxMatReqs && all_stale_ensured_pose;
 }
 
 // 3. Two-tier idle reclaim: heavy VRAM frees at 45s idle, while the lightweight D3D11 device + precompiled
@@ -458,14 +477,50 @@ inline constexpr bool can_reuse_inexact_frame_for_pan(
 //    keeps the warm GPU poses (no salt bump + ~134 ms cold start).
 inline constexpr uint64_t kIdleReclaimCriticalMs     = 5000ULL;
 inline constexpr uint64_t kIdleReclaimMildPressureMs = 20000ULL;
+// gpu_playback_idle_pressure_ms (5000..60000, default 20000) drives the mild-pressure tier (canonical design 4.5).
+inline constexpr uint64_t kIdlePressureMinMs = 5000ULL;
+inline constexpr uint64_t kIdlePressureMaxMs = 60000ULL;
 inline constexpr uint64_t idle_reclaim_timeout_ms(
     bool     under_pressure,
     bool     critical_pressure,
-    uint64_t normal_timeout_ms
+    uint64_t normal_timeout_ms,
+    uint64_t mild_pressure_ms = kIdleReclaimMildPressureMs
 ) noexcept {
+    const uint64_t mild = (mild_pressure_ms < kIdlePressureMinMs) ? kIdlePressureMinMs
+                        : ((mild_pressure_ms > kIdlePressureMaxMs) ? kIdlePressureMaxMs : mild_pressure_ms);
     if (critical_pressure) return (normal_timeout_ms < kIdleReclaimCriticalMs) ? normal_timeout_ms : kIdleReclaimCriticalMs;
-    if (under_pressure)    return (normal_timeout_ms < kIdleReclaimMildPressureMs) ? normal_timeout_ms : kIdleReclaimMildPressureMs;
+    if (under_pressure)    return (normal_timeout_ms < mild) ? normal_timeout_ms : mild;
     return normal_timeout_ms;
+}
+
+// E82 pose hygiene (canonical design Section 4.4): one apply_pose_config_ui() call bumps the pose salt at most once.
+// The first device and the first document have nothing to invalidate (both are already in every key).
+struct PoseConfigState {
+    bool     applied  = false;
+    uint64_t dev_gen  = 0ULL;
+    uint64_t doc_id   = 0ULL;
+};
+struct PoseConfigStep {
+    bool bump  = false; // bump the pose salt once
+    bool purge = false; // purge every pose page / canonical space (feature turned off)
+};
+inline PoseConfigStep pose_config_transition(PoseConfigState& st, bool want, bool engine_ready, uint64_t dev_gen,
+                                             uint64_t doc_id) noexcept {
+    PoseConfigStep r{};
+    if (want != st.applied) {
+        r.purge   = !want && engine_ready;
+        r.bump    = true;
+        st.applied = want;
+    }
+    if (engine_ready && dev_gen != st.dev_gen) {
+        r.bump = r.bump || (st.dev_gen != 0ULL);
+        st.dev_gen = dev_gen;
+    }
+    if (doc_id != 0ULL && doc_id != st.doc_id) {
+        r.bump = r.bump || (st.doc_id != 0ULL);
+        st.doc_id = doc_id;
+    }
+    return r;
 }
 // critical_pressure defaults to true so a caller that only knows "under pressure" keeps the 5s behaviour.
 inline constexpr bool should_shutdown_idle_d3d_device(
@@ -592,6 +647,11 @@ struct E82NodeKfResult {
     bool                   facts_kf_homography_ok = false;
     bool                   has_node_h             = false;
     gp::LayerHomography3x3 node_h{};
+    // E82 canonical 3D (special-lazy branch only): the affine CSP bakes into [+0xB8]. Inside an Animation Folder whose
+    // 0x0834 is affine it is that folder's parent_xf; otherwise the layer's own affine 0x0834. Anything else (2D camera,
+    // non-affine, 0x0064) is invalid (not canonical). Never changes node_xf or any other output.
+    bool                   baked_xf_valid         = false;
+    LayerAffine2x3         baked_xf               = LayerAffine2x3::identity();
 };
 
 inline E82NodeKfResult resolve_e82_node_kf_state(
@@ -651,6 +711,16 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
         // per frame; only animated layers (own or ancestor keyframes) need per-frame EnsureRendered.
         res.lazy_always_ensure  = anim_active;
         res.node_xf             = res.clear_lazy_node_xf ? LayerAffine2x3::identity() : anc.parent_xf;
+        if (anc.in_anim_folder) {
+            if (anc.anim_xf_from_0834 && !anc.anc_kf_non_aff) {
+                res.baked_xf_valid = true;
+                res.baked_xf       = anc.parent_xf;
+            }
+        } else if (in.has_kf_xf && in.kf_from_0834 && in.kf_is_affine && !in.kf_from_0a8c && !in.kf_from_0064 &&
+                   !in.kf_is_homography) {
+            res.baked_xf_valid = true;
+            res.baked_xf       = in.local_xf;
+        }
         return res;
     }
 
@@ -751,6 +821,79 @@ inline E82NodeKfResult resolve_e82_node_kf_state(
 
     res.node_xf = anc.parent_xf;
     return res;
+}
+
+// E82 pose hygiene (canonical design Section 4.2): the admission verdict of one pose is fixed for a
+// (content_gen, tile_write_seq), so the pre-plan build and both paint builds of one frame agree (no key drift).
+// `can_decide` false (the pre-plan worker may own the pool) returns Admit without memoizing.
+class PoseAdmitMemo {
+public:
+    void begin(uint64_t content_gen, uint64_t tile_write_seq) noexcept {
+        if (content_gen == 0ULL || content_gen != gen_ || tile_write_seq != seq_) {
+            m_.clear();
+            gen_ = content_gen;
+            seq_ = tile_write_seq;
+        }
+    }
+    void clear() noexcept { m_.clear(); }
+    bool find(uint64_t page_key, gp::PoseAdmit& out) const noexcept {
+        auto it = m_.find(page_key);
+        if (it == m_.end()) return false;
+        out = it->second;
+        return true;
+    }
+    void set(uint64_t page_key, gp::PoseAdmit v) {
+        if (m_.size() < 4096u || m_.find(page_key) != m_.end()) m_[page_key] = v;
+    }
+    template <typename DecideFn>
+    gp::PoseAdmit get(uint64_t page_key, bool can_decide, DecideFn&& decide) {
+        gp::PoseAdmit v = gp::PoseAdmit::Admit;
+        if (find(page_key, v)) return v;
+        if (!can_decide) return gp::PoseAdmit::Admit;
+        v = decide();
+        set(page_key, v);
+        return v;
+    }
+    size_t size() const noexcept { return m_.size(); }
+private:
+    std::unordered_map<uint64_t, gp::PoseAdmit> m_;
+    uint64_t gen_ = 0ULL, seq_ = 0ULL;
+};
+
+// E82 pose hygiene (canonical design Section 4.2): one pose's admission against a pool (PagePool or GpuPlaybackEngine).
+// A known pose that can no longer grow leaves whole before it is demoted.
+template <typename PoolT>
+inline gp::PoseAdmit admit_pose_against(PoolT& pool, uint64_t page_key, uint32_t need, bool frozen) noexcept {
+    gp::PoseAdmitIn in{};
+    in.known     = pool.pose_known(page_key);
+    in.frozen    = frozen;
+    in.need      = need;
+    in.free_room = pool.pose_free_room();
+    in.evictable = pool.pose_evictable_slots(page_key);
+    in.pose_cap  = pool.pose_cap_slots();
+    const gp::PoseAdmit v = gp::decide_pose_admit(in);
+    if (v == gp::PoseAdmit::Demote && in.known) pool.evict_pose(page_key);
+    return v;
+}
+
+// E82 Pillar 3 (canonical design Section 5.2): window tiles of a pose surface that are not resident but that CSP already
+// rendered and left clean for this (content_gen, tile_write_seq). Returns their bounding tile rect (false = none).
+template <typename SrcT, typename ResidentFn>
+inline bool collect_recommit_tiles(const gp::SurfaceDesc& sd, const gp::ViewWindow& win, const SrcT& src, ResidentFn&& resident,
+                                   int32_t& bx0, int32_t& by0, int32_t& bx1, int32_t& by1) noexcept {
+    bx0 = by0 = INT32_MAX; bx1 = by1 = INT32_MIN;
+    if (!sd.is_pose_keyed()) return false;
+    int32_t tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+    if (!gp::lazy_surface_tile_rect(sd, win, tx0, ty0, tx1, ty1)) return false;
+    for (int32_t ty = ty0; ty < ty1; ++ty) {
+        for (int32_t tx = tx0; tx < tx1; ++tx) {
+            const gp::TileXY t{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+            if (!sd.tile_occupied_at_lod(win.lod.k, tx, ty) || resident(sd, win.lod, t)) continue;
+            if (!src.is_ensured(sd.stable_key, win.lod.k, t) || !src.lazy_tile_clean_pub(sd, win.lod.k, t)) continue;
+            bx0 = std::min(bx0, tx); by0 = std::min(by0, ty); bx1 = std::max(bx1, tx + 1); by1 = std::max(by1, ty + 1);
+        }
+    }
+    return bx1 > bx0 && by1 > by0;
 }
 
 // ============================================================================
@@ -917,6 +1060,43 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_pose_salt{1};
     std::atomic<uint64_t> gp_converge_posts{0};        // follow-up InvalidateRects for held-still deferred/missing frames
     std::atomic<uint64_t> gp_converge_capped{0};       // gestures that hit the convergence retry cap
+    // E82 pose hygiene + duplicate paints (canonical design Sections 4 / 5; appended at the end; internal).
+    std::atomic<uint64_t> gp_pose_demotes{0};          // poses refused before any CSP call (kPoseRejNoRoom)
+    std::atomic<uint64_t> gp_pose_rollbacks{0};        // new poses removed whole after a partial commit
+    std::atomic<uint64_t> gp_pose_recommits{0};        // pose tiles re-committed from CSP's clean tiles without OpenGL
+    std::atomic<uint64_t> gp_final_reuses{0};          // duplicate paints served by last_rendered_final_
+    std::atomic<uint32_t> gp_pose_dir_ok{1};           // I-POSE-WHOLE checked on the UI thread after each pose frame
+    // E82 canonical 3D (canonical design Section 3.8). Logged as the `e82_canon3d:` stats line.
+    std::atomic<uint32_t> gp_canon_layers_last{0};
+    std::atomic<uint32_t> gp_canon_spaces{0};
+    std::atomic<uint32_t> gp_canon_slots{0};
+    std::atomic<uint64_t> gp_canon_frames_hit{0};
+    std::atomic<uint64_t> gp_canon_frames_strip{0};
+    std::atomic<uint64_t> gp_canon_frames_full{0};
+    std::atomic<uint64_t> gp_canon_frames_stock{0};
+    std::atomic<uint64_t> gp_canon_tiles_er{0};
+    std::atomic<uint64_t> gp_canon_commit_rects{0};
+    std::atomic<uint32_t> gp_canon_snap_state{0};      // gp::CanonSnapState of the last canonical layer
+    std::atomic<uint64_t> gp_canon_snap_calls{0};
+    std::atomic<uint64_t> gp_canon_inval{0};
+    std::atomic<uint64_t> gp_canon_disp_int{0};
+    std::atomic<uint64_t> gp_canon_disp_frac{0};
+    std::atomic<uint64_t> gp_canon_audit_ok{0};
+    std::atomic<uint64_t> gp_canon_audit_bad{0};
+    std::atomic<uint64_t> gp_canon_sentinel_bad{0};
+    std::atomic<uint32_t> gp_canon_last_reject{0};     // bit (1 << CanonReject) of the last build
+    std::atomic<uint32_t> gp_canon_latched{0};
+    std::atomic<int64_t>  gp_canon_t_x_milli{0};       // last canonical layer: t (Level-0 px * 1000)
+    std::atomic<int64_t>  gp_canon_t_y_milli{0};
+    std::atomic<int32_t>  gp_canon_d_x{0};
+    std::atomic<int32_t>  gp_canon_d_y{0};
+    std::atomic<int32_t>  gp_canon_r_x_milli{0};
+    std::atomic<int32_t>  gp_canon_r_y_milli{0};
+    std::atomic<int32_t>  gp_canon_cache_ox{0};
+    std::atomic<int32_t>  gp_canon_cache_oy{0};
+    std::atomic<uint64_t> gp_canon_commit_fail{0};     // canonical rects that found no slot (PagePool)
+    std::atomic<uint64_t> gp_canon_refresh_fail{0};    // CSP cache moved under a canonical call
+    std::atomic<uint64_t> gp_canon_cam_hits{0};        // camera translations shifted by Cam3DExtract2DSimilarity
 };
 
 // ============================================================================
@@ -1174,16 +1354,27 @@ public:
     // clean yet (retried next frame) or cannot be read.
     bool read_pose_tile_after_ensure(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst_bgra,
                                      gp::TileReadMeta& out_meta, gp::ContentKey& out_content) noexcept {
-        out_meta    = gp::TileReadMeta{};
-        out_content = gp::ContentKey{};
-        if (!sd.is_pose_keyed() || !dst_bgra || tile.x < 0 || tile.y < 0) return false;
+        if (!sd.is_pose_keyed()) { out_meta = gp::TileReadMeta{}; out_content = gp::ContentKey{}; return false; }
+        return read_lazy_tile_after_ensure(sd, lod, tile, dst_bgra, out_meta, &out_content, true);
+    }
+
+    // Shared body (pose tiles and canonical strips): one clean native tile of a lazy surface at the ensured LOD, packed
+    // into dst_bgra (256 x 256). want_hash = false skips the 128-bit content hash (canonical strips never hash).
+    // E82 debug counters (headless tests: Z4 counts pack / hash work of a demoted pose).
+    static inline std::atomic<uint64_t> s_dbg_pack_calls{0};
+    static inline std::atomic<uint64_t> s_dbg_hash_calls{0};
+    bool read_lazy_tile_after_ensure(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst_bgra,
+                                     gp::TileReadMeta& out_meta, gp::ContentKey* out_content, bool want_hash) noexcept {
+        out_meta = gp::TileReadMeta{};
+        if (out_content) *out_content = gp::ContentKey{};
+        if (!sd.is_lazy() || sd.is_mask || !dst_bgra || tile.x < 0 || tile.y < 0) return false;
         const uint8_t lk = lod.k;
         if (lk >= sd.num_levels || !sd.levels[lk].valid || sd.levels[lk].offscreen == nullptr) return false;
         int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
         if (!read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) return false;
-        out_meta.id = gp::pose_tile_identity(sd, lod, tile);
+        out_meta.id = sd.is_pose_keyed() ? gp::pose_tile_identity(sd, lod, tile) : gp::TileIdentity{};
         bool fill_only = (tile.x >= tx_n || tile.y >= ty_n); // outside the native grid: no pixels exist there
         const uint8_t* te = nullptr;
         if (!fill_only) {
@@ -1201,13 +1392,38 @@ public:
             out_meta.all_opaque   = (sd.def_fill == 255u);
         } else {
             if (!fn_te_lock_read_ || !fn_te_unlock_read_) return false;
+            s_dbg_pack_calls.fetch_add(1, std::memory_order_relaxed);
             if (!pack_single_color_tile_seh(te, abpp, rbpp, bit1, dst_bgra, 256u)) return false;
             gp::analyze_bgra_tile_facts(dst_bgra, 256u, out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra,
                                         out_meta.all_opaque);
         }
-        out_content = pose_content_hash(dst_bgra, out_meta);
+        if (want_hash && out_content) {
+            s_dbg_hash_calls.fetch_add(1, std::memory_order_relaxed);
+            *out_content = pose_content_hash(dst_bgra, out_meta);
+        }
         return true;
     }
+
+    // Native level tile clean (no Level-0 downsample fallback): canonical strips only read CSP-rendered native tiles.
+    bool native_tile_clean(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept {
+        if (lk >= sd.num_levels || !sd.levels[lk].valid || !sd.levels[lk].offscreen) return false;
+        bool clean = false;
+        return te_clean_at_seh(sd.levels[lk].offscreen, tile.x, tile.y, clean) && clean;
+    }
+    // I-POSE-ADMIT: the tile's TileEntry holds a tile block at the native level (header read only, no packing).
+    bool lazy_tile_has_block(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept {
+        if (lk >= sd.num_levels || !sd.levels[lk].valid || !sd.levels[lk].offscreen || tile.x < 0 || tile.y < 0) return true;
+        int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
+        const uint8_t* te_beg = nullptr;
+        size_t n_tiles = 0u;
+        if (!read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) return true;
+        if (tile.x >= tx_n || tile.y >= ty_n) return false;
+        uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+        if (!read_te_header_seh(te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u, tb, ctrl, sig, clean)) return true;
+        return tb != 0u;
+    }
+    // Pillar 3: lazy_tile_clean for the renderer (re-commit of ensured pose tiles, last_rendered_final_).
+    bool lazy_tile_clean_pub(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept { return lazy_tile_clean(sd, lk, tile); }
 
     static bool read_offscreen_grid_seh(
         const void*     off_ptr,
@@ -1283,6 +1499,16 @@ public:
     }
 
     bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out_id) const noexcept override {
+        if (sd.is_canon()) {
+            // E82 canonical 3D: synthetic identity, never a TileEntry (pixels live only in PagePool).
+            out_id = gp::TileIdentity{};
+            out_id.tb_ptr     = static_cast<uintptr_t>(sd.stable_key);
+            out_id.tb_ctrl    = static_cast<uintptr_t>(0x43414E4F4E334431ULL); // "CANON3D1"
+            out_id.epoch      = (static_cast<uint64_t>(lod.k) << 40) ^ (static_cast<uint64_t>(static_cast<uint16_t>(tile.y)) << 16) ^
+                                static_cast<uint64_t>(static_cast<uint16_t>(tile.x));
+            out_id.format_sig = sd.levels[0].format_sig ^ 0x43414E4Eu;
+            return tile.x >= 0 && tile.y >= 0;
+        }
         if (sd.is_pose_keyed()) {
             // E82 pose cache (I-POSE-ID): synthetic identity, reads no TileEntry; true when logically occupied.
             out_id = gp::pose_tile_identity(sd, lod, tile);
@@ -1312,10 +1538,13 @@ public:
     // trusting a whole-layer bit across LOD switches or newly panned-in tiles.
     gp::TileState tile_state(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile) const noexcept override {
         if (sd.is_pose_keyed()) {
-            // E82 pose cache: one state machine (Section 4.6). Never consults is_ensured() or lazy_tile_clean().
+            // E82 pose cache: one state machine (Section 4.6) plus I-ENSURE-ONCE (canonical design 5.1): a tile CSP already
+            // rendered and left clean for this (content_gen, tile_write_seq) has nothing to materialize.
             if (tile.x < 0 || tile.y < 0 || !sd.tile_occupied_at_lod(lod.k, tile.x, tile.y)) return gp::TileState::Absent;
             if (pose_audit_key_ != 0ULL && pose_audit_key_ == sd.stable_key) return gp::TileState::Stale;
-            return (pose_probe_ && pose_probe_(pose_probe_ctx_, sd, lod, tile)) ? gp::TileState::Ready : gp::TileState::Stale;
+            if (pose_probe_ && pose_probe_(pose_probe_ctx_, sd, lod, tile)) return gp::TileState::Ready;
+            if (is_ensured(sd.stable_key, lod.k, tile) && lazy_tile_clean(sd, lod.k, tile)) return gp::TileState::Ready;
+            return gp::TileState::Stale;
         }
         if (!sd.is_lazy()) return gp::TileDataSource::tile_state(sd, lod, tile);
         if (tile.x < 0 || tile.y < 0 || !sd.tile_occupied_at_lod(lod.k, tile.x, tile.y)) return gp::TileState::Absent;
@@ -1436,6 +1665,8 @@ public:
         if (sd.is_proxy_fx()) return false;
         // E82 pose cache (I-POSE-NOSTREAM): a worker can never attach another frame's pixels to a pose.
         if (sd.is_pose_keyed()) return false;
+        // E82 canonical 3D: pixels exist only in PagePool (committed on the UI thread), never read from a CSP tile.
+        if (sd.is_canon()) return false;
         if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
         // Never upload un-materialized / dirty CspLazy tiles into VRAM (keep last resident page instead).
         if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
@@ -2122,9 +2353,31 @@ public:
         uint64_t edit_epoch_3d    = 0ULL;
         uint64_t pose_salt        = 0ULL;
         const std::unordered_map<uint64_t, uint64_t>* last_good = nullptr; // stable_key -> page_key
+        // E82 pose hygiene (canonical design Section 4.2): admission decided when the pose key is formed, before any
+        // CSP call (nullptr = always admit). The renderer memoizes the verdict per (content_gen, tile_write_seq).
+        using AdmitFn = gp::PoseAdmit (*)(void* ctx, const gp::SurfaceDesc& sd);
+        AdmitFn  admit     = nullptr;
+        void*    admit_ctx = nullptr;
+        // E82 canonical 3D (canonical design Section 3.8).
+        bool     canon_enabled = false;
+        uint8_t  lod_k         = 0u;    // composite LOD of the build (win.lod.k / last_rendered_win_.lod.k)
+        bool     subpixel      = true;  // fractional phase-locked frames displayed at U = t
+        bool     snap_allowed  = true;  // gpu_playback_canon3d_snap=1 and invalidate_tiles bound
+        uint8_t  phase_div     = 4u;
+        uint64_t canon_gen     = 0ULL;  // calibration / latch signature (joins pose_ctx_sig)
+        using CanonStateFn = void (*)(void* ctx, uint64_t real_key, bool& out_latched, bool& out_snap_honored);
+        CanonStateFn canon_state = nullptr;
+        void*        canon_ctx   = nullptr;
     };
     struct PoseBuildStats {
         uint32_t layers = 0u, mode_frame = 0u, mode_xf = 0u, bypass = 0u;
+        uint32_t no_room = 0u;         // poses demoted by admission (kPoseRejNoRoom)
+        uint32_t canon = 0u;           // canonical layers
+        uint32_t canon_rej_mask = 0u;  // bit (1 << CanonReject) of every rejected canonical candidate
+        double   canon_tx = 0.0, canon_ty = 0.0;
+        int32_t  canon_dx = 0, canon_dy = 0;
+        double   canon_rx = 0.0, canon_ry = 0.0;
+        int32_t  canon_cox = 0, canon_coy = 0;
     };
     void set_pose_ctx(const PoseCtx& ctx) noexcept { pose_ctx_ = ctx; }
     const PoseCtx& pose_ctx() const noexcept { return pose_ctx_; }
@@ -2146,6 +2399,35 @@ public:
     // PR 1C: EnsureMask's renderer was latched from CompositeLayerStackIntoOffscreen AND matches this
     // view's [CanvasViewRenderer+0x08]; without it RenderCache layers with masks stay Stock.
     void set_mask_materializer_ok(bool ok) noexcept { mask_materializer_ok_ = ok; }
+    // E82 canonical 3D (Section 3.6 step 5): re-read the level tables of a lazy color surface after EnsureRendered without a
+    // second build_scene. False when [layer+0xB8] no longer holds this cache (the caller then goes Stock).
+    bool refresh_lazy_levels(gp::SurfaceDesc& sd) const noexcept {
+        if (!sd.is_lazy() || sd.is_mask || sd.layer_ptr == 0u) return false;
+        const uint8_t* mip = nullptr;
+        if (!read_ptr_at_seh(reinterpret_cast<const uint8_t*>(sd.layer_ptr) + 0xB8, mip) ||
+            reinterpret_cast<uint64_t>(mip) != sd.stable_key) {
+            return false;
+        }
+        gp::SurfaceDesc tmp{};
+        if (!read_cache_levels(mip, tmp)) return false;
+        sd.num_levels = tmp.num_levels;
+        for (uint32_t j = 0u; j <= gp::kMaxLod; ++j) sd.levels[j] = tmp.levels[j];
+        evict_surface_cache_key(sd.stable_key);
+        return true;
+    }
+    // E82 canonical 3D (I-CANON-SETTLE): level tables of a layer's live [+0xB8] cache, only while the layer is alive and
+    // still holds `real_key`.
+    bool read_real_cache_levels(uintptr_t layer_ptr, uintptr_t layer_ctrl, uint64_t real_key, gp::SurfaceDesc& out) const noexcept {
+        out = gp::SurfaceDesc{};
+        if (layer_ptr == 0u || layer_ctrl == 0u || real_key == 0ULL) return false;
+        if (!gp::sandbox_detail::seh_layer_alive(layer_ptr, layer_ctrl)) return false;
+        const uint8_t* mip = nullptr;
+        if (!read_ptr_at_seh(reinterpret_cast<const uint8_t*>(layer_ptr) + 0xB8, mip) || reinterpret_cast<uint64_t>(mip) != real_key) {
+            return false;
+        }
+        return read_cache_levels(mip, out);
+    }
+
     // I-MAT-INVAL: drop every cached SurfaceDesc of a surface CSP may have rewritten.
     void evict_surface_cache_key(uint64_t stable_key) const noexcept {
         for (auto it = surface_cache_.begin(); it != surface_cache_.end();) {
@@ -3283,6 +3565,17 @@ private:
         const gp::PoseKeyInputs* pose_in = nullptr;
     };
 
+    bool read_cache_levels(const uint8_t* mip, gp::SurfaceDesc& out) const noexcept {
+        static constexpr size_t kOccCapBits = 65536u;
+        if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
+        std::fill(occ_scratch_.begin(), occ_scratch_.end(), 0ULL);
+        OccScan occ = OccScan::None;
+        bool fb = false;
+        out.stable_key = reinterpret_cast<uint64_t>(mip);
+        out.lazy_flags = gp::kLazyAlwaysEnsure;
+        return read_surface_levels_seh(mip, true, false, out, occ_scratch_.data(), kOccCapBits, occ, fb, true, nullptr);
+    }
+
 public:
     // E82 pose cache: register one lazy color surface (test seam for the LazyReg -> SurfaceDesc pose copy).
     bool debug_register_lazy(const uint8_t* mipmap, gp::SurfaceTable& table, gp::SurfaceId& out_sid,
@@ -3548,6 +3841,17 @@ private:
             sd.occ = gp::OccPyramid::all(tx0, ty0);
         } else if (occ == OccScan::Bits) {
             sd.occ = gp::OccPyramid::from_l0_bits(tx0, ty0, occ_scratch_.data());
+        }
+        // E82 pose hygiene (canonical design Section 4.2, I-POSE-DEMOTE): a pose that cannot be admitted is decided None
+        // with kPoseRejNoRoom here, before any CSP call: the surface stays a plain always-ensure lazy surface this frame.
+        if (lazy && lazy->pose_in && sd.is_pose_keyed() && pose_ctx_.admit &&
+            pose_ctx_.admit(pose_ctx_.admit_ctx, sd) == gp::PoseAdmit::Demote) {
+            const gp::PoseKeyDecision dd = gp::demote_pose_decision();
+            sd.pose_key          = dd.pose_key;
+            sd.pose_fallback_key = 0ULL;
+            sd.lazy_flags        = static_cast<uint8_t>(sd.lazy_flags & ~gp::kLazyPoseKeyed);
+            ++pose_stats_.no_room;
+            if (pose_stats_.layers > 0u) --pose_stats_.layers;
         }
 
         if (allow_cache && surface_cache_.size() <= 4096u) {
@@ -4075,6 +4379,7 @@ private:
             const uint8_t* color_mip = is_lazy ? lp.cache_mipmap : lp.mipmap;
             facts.has_color_mipmap    = (color_mip != nullptr);
             gp::SurfaceId c_sid{ 0u };
+            gp::CanonDecision canon_dec{}; // E82 canonical 3D: reject == kCanonOk -> canonical layer (Section 3.8)
             uint32_t color_bad_fmt = 0u;
             if ((!facts.leaf_fx_unsupported || fx_proxy) && facts.has_color_mipmap) {
                 bool fmt_bad = false;
@@ -4083,7 +4388,8 @@ private:
                     // E82 pose cache (Section 4.1): animated 3D CspLazy color caches only (static 3D keeps the
                     // clean-bit path; vector / text / fill / masks are never pose-keyed in this version).
                     gp::PoseKeyInputs pin{};
-                    if (pose_ctx_.enabled && lp.is_3d && kf_res.lazy_always_ensure && !ws.census_all_cels && !fx_proxy) {
+                    const bool pose_elig = pose_ctx_.enabled && lp.is_3d && kf_res.lazy_always_ensure && !ws.census_all_cels && !fx_proxy;
+                    if (pose_elig) {
                         pin.enabled          = true;
                         pin.is_3d            = true;
                         pin.always_ensure    = true;
@@ -4107,7 +4413,55 @@ private:
                         pin.pose_salt     = pose_ctx_.pose_salt;
                         lr.pose_in        = &pin;
                     }
+                    // E82 canonical 3D (canonical design Section 3.1): a candidate registers its real cache without a
+                    // pose key; decide_canon() then decides on the Level-0 facts. A rejection re-registers it pose-keyed
+                    // (today's path, unchanged).
+                    const bool canon_try = pose_elig && pose_ctx_.canon_enabled && !pose_ctx_.bypass_live_edit &&
+                                           kf_res.clear_lazy_node_xf && kf_res.baked_xf_valid && lp.prop_840 == 0 && !lazy_mask;
+                    uint64_t canon_shape = 0ULL;
+                    if (canon_try) {
+                        canon_shape = pose3d::read_layer_0834_shape_seh(pose_pf_, const_cast<void*>(static_cast<const void*>(layer)));
+                        lr.pose_in = nullptr;
+                    }
                     facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, false, nullptr, &lr, &color_bad_fmt);
+                    if (canon_try && facts.color_registered) {
+                        gp::SurfaceDesc* real = ws.surfaces->get_mut(c_sid);
+                        gp::CanonInputs cin{};
+                        cin.enabled       = true;
+                        cin.pose_eligible = true;
+                        cin.own_840       = (lp.prop_840 != 0);
+                        cin.lazy_mask     = lazy_mask;
+                        bool latched = false, honored = false;
+                        if (pose_ctx_.canon_state && real) pose_ctx_.canon_state(pose_ctx_.canon_ctx, real->stable_key, latched, honored);
+                        cin.latched       = latched;
+                        cin.baked_valid   = kf_res.baked_xf_valid;
+                        cin.baked         = kf_res.baked_xf;
+                        cin.shape_hash    = canon_shape;
+                        cin.cache_ox      = lp.cache_ox;
+                        cin.cache_oy      = lp.cache_oy;
+                        cin.canvas_w      = ws.scene->canvas_w;
+                        cin.canvas_h      = ws.scene->canvas_h;
+                        cin.lod_k         = pose_ctx_.lod_k;
+                        cin.num_levels    = real ? real->num_levels : 0u;
+                        cin.snap          = pose_ctx_.snap_allowed && honored;
+                        cin.phase_div     = pose_ctx_.phase_div;
+                        cin.base          = pin;
+                        cin.base.cache_mipmap = reinterpret_cast<uintptr_t>(color_mip);
+                        cin.base.l0_w     = real ? real->levels[0].w : 0;
+                        cin.base.l0_h     = real ? real->levels[0].h : 0;
+                        cin.base.format_sig = real ? real->levels[0].format_sig : 0u;
+                        canon_dec = gp::decide_canon(cin);
+                        if (canon_dec.reject == gp::kCanonOk && real) {
+                            real->lazy_flags = static_cast<uint8_t>(real->lazy_flags | gp::kLazyCanonSrc);
+                        } else {
+                            pose_stats_.canon_rej_mask |= (1u << std::min<uint32_t>(canon_dec.reject, 31u));
+                            canon_dec.reject = (canon_dec.reject == gp::kCanonOk) ? gp::kCanonRejDisabled : canon_dec.reject;
+                            lr.pose_in = &pin; // today's pose-keyed path
+                            facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, false, nullptr, &lr, &color_bad_fmt);
+                        }
+                    } else if (canon_try) {
+                        canon_dec.reject = gp::kCanonRejDisabled;
+                    }
                 } else {
                     facts.color_registered = register_surface_seh(color_mip, true, false, *ws.surfaces, c_sid, fmt_bad, ws.allow_surf_cache, ws.surf_cache_hits, nullptr, &color_bad_fmt);
                 }
@@ -4215,6 +4569,48 @@ private:
                                                        lp.flags160, lp.fill_holder, lp.fill_payload0);
                 }
                 ws.scene->lazy.push_back(lz);
+            }
+            if (is_lazy && canon_dec.reject == gp::kCanonOk && canon_dec.space_key != 0ULL) {
+                // E82 canonical 3D (Section 3.8): the layer reads its virtual canonical surface through a pure translation
+                // (Path B for an integer U, Path A / Keys for U = t). plan_layer facts are untouched (rewrite after Final).
+                const gp::SurfaceDesc* real = ws.surfaces->get(c_sid);
+                if (real && real->num_levels > pose_ctx_.lod_k) {
+                    const uint8_t k = pose_ctx_.lod_k;
+                    gp::CanonLayerRef cr{};
+                    cr.layer_ptr    = reinterpret_cast<uintptr_t>(layer);
+                    cr.layer_ctrl   = layer_ctrl;
+                    cr.real         = c_sid;
+                    cr.real_key     = real->stable_key;
+                    cr.space_key    = canon_dec.space_key;
+                    cr.family_key   = canon_dec.family_key;
+                    cr.split        = canon_dec.split;
+                    cr.lod_k        = k;
+                    cr.phase_locked = canon_dec.phase_locked;
+                    cr.subpixel_disp = pose_ctx_.subpixel && canon_dec.phase_locked && !canon_dec.split.exact();
+                    cr.tx           = canon_dec.tx;
+                    cr.ty           = canon_dec.ty;
+                    cr.cache_ox     = lp.cache_ox;
+                    cr.cache_oy     = lp.cache_oy;
+                    const gp::SurfaceLevelInfo& lk = real->levels[k];
+                    cr.cache_w_lod  = (lk.valid && lk.w > 0) ? lk.w : std::max<int32_t>(1, (real->levels[0].w + (1 << k) - 1) >> k);
+                    cr.cache_h_lod  = (lk.valid && lk.h > 0) ? lk.h : std::max<int32_t>(1, (real->levels[0].h + (1 << k) - 1) >> k);
+                    const gp::SurfaceDesc cd = gp::make_canon_surface(*real, canon_dec.space_key, canon_dec.split, k, lp.cache_ox, lp.cache_oy);
+                    cr.canon        = ws.surfaces->upsert(cd);
+                    ls.color        = cr.canon;
+                    ls.ox           = -gp::kCanonBias0;
+                    ls.oy           = -gp::kCanonBias0;
+                    ls.flags        = static_cast<uint8_t>(ls.flags | gp::kNodeHasAffine);
+                    ls.affine_idx   = static_cast<uint32_t>(ws.scene->affines.size());
+                    ws.scene->affines.push_back(gp::canon_display_affine(cr));
+                    ws.scene->canon.push_back(cr);
+                    ++pose_stats_.canon;
+                    pose_stats_.canon_tx = cr.tx; pose_stats_.canon_ty = cr.ty;
+                    pose_stats_.canon_dx = cr.split.dx; pose_stats_.canon_dy = cr.split.dy;
+                    pose_stats_.canon_rx = cr.split.rx; pose_stats_.canon_ry = cr.split.ry;
+                    pose_stats_.canon_cox = cr.cache_ox; pose_stats_.canon_coy = cr.cache_oy;
+                    ws.scene->layers.push_back(ls);
+                    continue;
+                }
             }
             if (kf_res.has_node_h && !is_lazy && plan.xform == gp::XformKind::Homography) {
                 // PR 4: projective keyframe -> ResampleCS projective jobs (FrameScene::homographies).
@@ -4387,6 +4783,8 @@ public:
         xf.br_ctor = g_sym_table.helper_fn<gp::FxRenderFns::BrCtorFn>("PWBlockRender::Ctor");
         xf.br_dtor = g_sym_table.helper_fn<gp::FxRenderFns::Void1Fn>("PWBlockRender::Dtor");
         sandbox_.bind_fx(xf);
+        // E82 canonical 3D (Section 3.4): TileEntry::Invalidate (missing symbol -> can_invalidate() false -> no phase lock).
+        sandbox_.bind_tile_invalidate(g_sym_table.helper_fn<gp::sandbox_detail::TileInvalidateFn>("TileEntry::Invalidate"));
     }
 
     // PR 1C wiring from dllmain.cpp (call before init()): ScopedCspMaterializeOp enter/leave (I-MAT-CTX)
@@ -4456,12 +4854,24 @@ public:
 
     // E82 pose-keyed 3D cache settings (any thread). Applied on the UI thread at the next paint / pre-plan kick
     // (after the pre-plan worker is quiet): turning it off purges every pose page and bumps the pose salt.
-    void configure_pose3d(bool enabled, int32_t vram_pct, int32_t max_poses, int32_t audit_every) noexcept {
+    void configure_pose3d(bool enabled, int32_t vram_pct, int32_t max_poses, int32_t audit_every,
+                          bool canon3d = true, bool canon_subpixel = true, bool canon_snap = true, int32_t canon_phase_div = 4,
+                          int32_t canon_audit_every = 1, int32_t canon_audit_lsb = 2, int32_t idle_pressure_ms = 20000) noexcept {
         pose_vram_pct_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(vram_pct, 10, 90)), std::memory_order_relaxed);
         pose_max_poses_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(max_poses, 64, 16384)), std::memory_order_relaxed);
         pose_audit_every_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(audit_every, 0, 100000)), std::memory_order_relaxed);
+        // E82 canonical 3D + idle pressure (canonical design Section 6).
+        canon_subpixel_cfg_.store(canon_subpixel, std::memory_order_relaxed);
+        canon_snap_cfg_.store(canon_snap, std::memory_order_relaxed);
+        canon_phase_div_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(canon_phase_div, 1, 8)), std::memory_order_relaxed);
+        canon_audit_every_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(canon_audit_every, 0, 1000)), std::memory_order_relaxed);
+        canon_audit_lsb_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(canon_audit_lsb, 0, 16)), std::memory_order_relaxed);
+        idle_pressure_ms_cfg_.store(static_cast<uint32_t>(std::clamp<int32_t>(idle_pressure_ms, 5000, 60000)), std::memory_order_relaxed);
+        canon_enabled_cfg_.store(canon3d, std::memory_order_relaxed);
         pose_enabled_cfg_.store(enabled, std::memory_order_release);
     }
+    bool     canon3d_configured() const noexcept { return canon_enabled_cfg_.load(std::memory_order_relaxed); }
+    uint32_t idle_pressure_ms() const noexcept { return idle_pressure_ms_cfg_.load(std::memory_order_relaxed); }
     bool pose3d_configured() const noexcept { return pose_enabled_cfg_.load(std::memory_order_acquire); }
 
     bool is_enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
@@ -4502,6 +4912,7 @@ public:
         session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
         session_fallback_doc_ = 0ULL;
+        canon_settle();             // I-CANON-SETTLE: lease release
         clear_lazy_session_state(); // I-TEARDOWN (UI thread)
 
         if (presenter.attach_owner() != D3D11FlipPresenter::AttachOwner::PlaybackLease) {
@@ -4782,6 +5193,7 @@ public:
     void on_play_stop(D3D11FlipPresenter& presenter, HWND main_hwnd) noexcept {
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
+        canon_settle(); // I-CANON-SETTLE: CSP repaints the stopped frame from fresh 3D tiles
         // Issue #93: clear surface_cache_ and doc_te_bloom_ between gestures/sessions so new layers,
         // cel switches, undo/redo, or strokes committed while idle always rescan fresh Level-0 occupancy.
         scene_reader_.clear_surface_cache();
@@ -4836,7 +5248,7 @@ public:
 
         wait_and_cancel_preplan();
         apply_pose_config_ui();   // E82 pose cache (I-UI-ORDER: no worker running)
-        fill_pose_ctx(true);
+        fill_pose_ctx(true, last_rendered_win_, content_gen, tile_write_seq);
 
         void* model = nullptr; void* model_ctrl = nullptr;
         void* root  = nullptr; void* layer_ren  = nullptr;
@@ -4912,6 +5324,7 @@ public:
             static_cast<LeafPoolT*>(pctx)->dispatch_leaf(cnt, inv, pay, nt);
         };
 
+        pose_ctx_quiet_ = false; // E82 pose hygiene: the worker owns the pool from here (no admission eviction)
         {
             std::lock_guard<std::mutex> lk(preplan_mtx_);
             preplan_has_job_ = true;
@@ -5145,6 +5558,7 @@ public:
             // (>=16 visible layers or animated keyframe affines) BEFORE arming/attaching DComp!
             if (req_mode == InteractiveMode::LiveBrush && session_.phase == gp::SessionPhase::Idle) {
                 uint32_t probe_tot = 0u, probe_vis = 0u;
+                pose_ctx_quiet_ = false; // a pre-plan worker may still own the pool: admission never evicts here
                 const bool probe_elig = scene_reader_.build_scene(
                     snap.canvas_model, snap.root_layer, snap.layer_ren,
                     snap.canvas_w, snap.canvas_h, snap.hide_draft,
@@ -5274,7 +5688,8 @@ public:
             if (!can_reuse_inexact_frame_for_pan(
                     pan_input_active || req_mode == InteractiveMode::PanZoom,
                     last_rendered_exact_,
-                    last_rendered_pan_reusable_))                                 rmiss |= (1u << 6);
+                    last_rendered_pan_reusable_,
+                    last_rendered_final_))                                        rmiss |= (1u << 6);
             if (!engine_.is_ready() || engine_.device_gen() != last_rendered_dev_gen_) rmiss |= (1u << 7);
             if (pre_job_.prepared)                                                rmiss |= (1u << 8);
             if (want_parity_dump_.load(std::memory_order_relaxed))                rmiss |= (1u << 9);
@@ -5287,6 +5702,7 @@ public:
             }
             if (rmiss == 0u) {
                 stats.same_frame_reuses.fetch_add(1, std::memory_order_relaxed);
+                if (!last_rendered_exact_ && last_rendered_final_) stats.gp_final_reuses.fetch_add(1, std::memory_order_relaxed);
                 if (win != last_rendered_win_) {
                     stats.subset_reuses.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -5336,7 +5752,7 @@ public:
         // Wait for any in-flight background pre-plan job before touching engine_/PagePool!
         wait_preplan_done();
         apply_pose_config_ui();   // E82 pose cache: settings / salt / arm (pool is quiet here)
-        fill_pose_ctx(req_mode == InteractiveMode::Playback);
+        fill_pose_ctx(req_mode == InteractiveMode::Playback, win, content_gen, tile_write_seq);
         last_frame_mat_deferred_ = 0u; // PR 4: refreshed by materialize_lazy_for_paint (0 = clean frame)
         last_frame_mat_us_       = 0u;
 
@@ -5459,12 +5875,27 @@ public:
             if (capped != lod_k) {
                 lod_k = capped;
                 compute_view_window(snap, view_mip, lod_k, lod_w, lod_h, lod_mip_scale, win);
+                // E82 canonical 3D / pose admission depend on the composite LOD and window: rebuild with the final one
+                // (first frame of a document only).
+                if (!scene_scratch_.canon.empty() || scene_reader_.pose_build_stats().layers != 0u ||
+                    scene_reader_.pose_build_stats().no_room != 0u) {
+                    fill_pose_ctx(req_mode == InteractiveMode::Playback, win, content_gen, tile_write_seq);
+                    uint32_t l_tot2 = 0u, l_vis2 = 0u;
+                    if (!scene_reader_.build_scene(snap.canvas_model, snap.root_layer, snap.layer_ren,
+                                                   snap.canvas_w, snap.canvas_h, snap.hide_draft, /*census_all_cels=*/false,
+                                                   scene_scratch_, surf_scratch_, l_tot2, l_vis2, tile_write_seq, nullptr, content_gen)) {
+                        log_rejection_once("paint", scene_scratch_.ineligible, l_vis2, l_tot2);
+                        fallback_to_stock(doc_id, presenter, is_playback_req, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
+                        return PaintVerdict::FallbackStock;
+                    }
+                }
             }
 
             if (!win.empty() && !scene_scratch_.lazy.empty()) {
                 // PR 1C (I-UI-ORDER): between wait_preplan_done() above and the next kick_async_preplan().
-                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode, pan_input_active)) {
-                    fallback_to_stock(doc_id, presenter);
+                bool latch_doc = true;
+                if (!materialize_lazy_for_paint(snap, win, content_gen, tile_write_seq, req_mode, pan_input_active, &latch_doc)) {
+                    fallback_to_stock(doc_id, presenter, latch_doc);
                     return PaintVerdict::FallbackStock;
                 }
             }
@@ -5677,6 +6108,22 @@ public:
         last_rendered_org_y_       = fres.org_y;
         last_rendered_exact_        = fres.exact && (fres.canvas_srv != nullptr);
         last_rendered_pan_reusable_ = (fres.canvas_srv != nullptr) && !fres.has_missing_content;
+        {
+            // E82 Pillar 3 (Section 5.3): a frame whose only Stale tiles are pose tiles CSP already rendered for this
+            // (content_gen, tile_write_seq) cannot improve: a duplicate WM_PAINT may reuse it.
+            const std::vector<gp::MaterializeReq>& notes = engine_.last_stale_notes();
+            bool all_pose_ensured = true;
+            for (const gp::MaterializeReq& r : notes) {
+                const gp::SurfaceDesc* nsd = active_surfaces->get(r.sid);
+                if (!nsd || !nsd->is_pose_keyed() || !tile_src_.is_ensured(nsd->stable_key, r.lod.k, r.tile)) {
+                    all_pose_ensured = false;
+                    break;
+                }
+            }
+            last_rendered_final_ = (fres.canvas_srv != nullptr) &&
+                compute_last_rendered_final(last_rendered_exact_, fres.has_missing_content, engine_.last_stream_wants(),
+                                            last_frame_mat_deferred_, notes.size(), all_pose_ensured);
+        }
 
         last_scope_rc_ = D3D11FlipRect{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
         return PaintVerdict::BypassCpuPaint;
@@ -5768,7 +6215,8 @@ public:
         if (stats.last_phase.load(std::memory_order_relaxed) != static_cast<uint32_t>(gp::SessionPhase::Idle)) return false;
         const uint64_t last_ms = last_active_ms_.load(std::memory_order_relaxed);
         if (last_ms == 0ULL || now_ms < last_ms) return false;
-        const uint64_t eff = idle_reclaim_timeout_ms(under_pressure, under_pressure && critical_pressure, idle_timeout_ms);
+        const uint64_t eff = idle_reclaim_timeout_ms(under_pressure, under_pressure && critical_pressure, idle_timeout_ms,
+                                                     idle_pressure_ms_cfg_.load(std::memory_order_relaxed));
         return (now_ms - last_ms) >= eff;
     }
 
@@ -6130,11 +6578,18 @@ public:
     // Section 4.11 (pure): true when the UI thread must run before the frame can be compiled: any ProxyFx layer,
     // any always-ensure lazy surface that is not pose-keyed (color or mask), or any pose-keyed surface with a
     // non-resident occupied tile inside `win` (collect_lazy_reqs would be non-empty).
-    template <typename PoseResidentT>
+    // E82 canonical 3D: a canonical layer needs the UI thread only when its coverage of the window is incomplete
+    // (`canon_covered(ref)`); its real cache (kLazyCanonSrc) never does on its own.
+    template <typename PoseResidentT, typename CanonCoveredT>
     static bool needs_ui_materialize_pure(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces,
-                                          const gp::ViewWindow& win, PoseResidentT&& pose_resident) noexcept {
+                                          const gp::ViewWindow& win, PoseResidentT&& pose_resident,
+                                          CanonCoveredT&& canon_covered) noexcept {
         if (!sc.proxy_fx.empty()) return true; // PR 3B: PagePool-first ProxyFx check runs on the UI thread every paint
+        for (const gp::CanonLayerRef& cr : sc.canon) {
+            if (!canon_covered(cr)) return true;
+        }
         for (const gp::LazyLayerRef& lz : sc.lazy) {
+            if ((lz.flags & gp::kLazyCanonSrc) != 0u) continue;
             const gp::SurfaceDesc* cd = surfaces.get(lz.color);
             if (lz.mask.valid()) {
                 const gp::SurfaceDesc* md = surfaces.get(lz.mask);
@@ -6147,6 +6602,11 @@ public:
             if ((lz.flags & gp::kLazyAlwaysEnsure) != 0u) return true;
         }
         return false;
+    }
+    template <typename PoseResidentT>
+    static bool needs_ui_materialize_pure(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces,
+                                          const gp::ViewWindow& win, PoseResidentT&& pose_resident) noexcept {
+        return needs_ui_materialize_pure(sc, surfaces, win, pose_resident, [](const gp::CanonLayerRef&) noexcept { return false; });
     }
 
     // Every occupied tile of a pose surface inside `win` (at the window LOD) is resident.
@@ -6172,8 +6632,18 @@ public:
 private:
 
     bool needs_ui_materialize(const gp::FrameScene& sc, const gp::SurfaceTable& surfaces, const gp::ViewWindow& win) const noexcept {
+        std::vector<gp::TileXY> tmp;
         return needs_ui_materialize_pure(sc, surfaces, win,
-            [this](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t) noexcept { return engine_.pose_color_resident(sd, l, t); });
+            [this](const gp::SurfaceDesc& sd, gp::Lod l, gp::TileXY t) noexcept { return engine_.pose_color_resident(sd, l, t); },
+            [&](const gp::CanonLayerRef& cr) noexcept {
+                const gp::SurfaceDesc* cd = surfaces.get(cr.canon);
+                if (!cd || canon_driver_.is_latched(cr.real_key) || !canon_sentinel_clear(cr.real_key)) return false;
+                try { return engine_.canon_missing_tiles(*cd, cr, win, tmp); } catch (...) { return false; }
+            });
+    }
+    bool canon_sentinel_clear(uint64_t real_key) const noexcept {
+        const gp::CanonLayerState* ls = canon_driver_.find(real_key);
+        return !ls || !ls->sentinel.due;
     }
 
     // ------------------------------------------------------------------------
@@ -6189,6 +6659,10 @@ private:
         ++pose_salt_;
         pose_last_good_.clear();
         gp::pose_admission_reset(pose_admission_);
+        pose_admit_memo_.clear();
+        // E82 canonical 3D (Section 3.10): every space becomes unreachable; CSP's partly refreshed caches are settled first.
+        canon_settle();
+        canon_driver_.clear();
         stats.gp_pose_salt.store(pose_salt_, std::memory_order_relaxed);
     }
 
@@ -6196,21 +6670,26 @@ private:
     // the salt on a document or device change; a pending session arm re-arms the audit and resets admission.
     void apply_pose_config_ui() noexcept {
         const bool want = pose_enabled_cfg_.load(std::memory_order_acquire) && is_enabled() && !gp::CspSandbox::tripped();
-        if (want != pose_enabled_applied_) {
-            if (!want && engine_.is_ready()) engine_.purge_poses();
-            bump_pose_salt();
-            pose_enabled_applied_ = want;
+        // Canonical design Section 4.4: at most one salt bump per call; the first device / document bump nothing.
+        const bool ready = engine_.is_ready();
+        PoseConfigStep step = pose_config_transition(pose_cfg_state_, want, ready, ready ? engine_.device_gen() : 0ULL, session_.doc_id);
+        const bool want_canon = want && canon_enabled_cfg_.load(std::memory_order_relaxed);
+        if (want_canon != canon_applied_) {
+            // Setting off / Stock Mode / disabled (Section 3.10): purge (canonical slots too) and one salt bump.
+            if (!want_canon && ready) step.purge = true;
+            step.bump = true;
+            canon_applied_ = want_canon;
         }
+        if (step.purge) {
+            canon_settle();
+            engine_.purge_poses();
+            canon_driver_.clear();
+        }
+        pose_enabled_applied_ = pose_cfg_state_.applied;
         engine_.set_pose_limits(pose_vram_pct_cfg_.load(std::memory_order_relaxed), pose_max_poses_cfg_.load(std::memory_order_relaxed));
-        if (engine_.is_ready() && engine_.device_gen() != pose_dev_gen_) {
-            pose_dev_gen_ = engine_.device_gen();
-            bump_pose_salt();
-        }
-        if (session_.doc_id != 0ULL && session_.doc_id != pose_doc_id_) {
-            pose_doc_id_ = session_.doc_id;
-            bump_pose_salt();
-        }
+        if (step.bump) bump_pose_salt();
         if (pose_arm_pending_) {
+            canon_driver_.arm_session(); // E82 canonical 3D: sentinel audit on the first paint that shows it
             pose_arm_pending_    = false;
             pose_audit_armed_    = pose_enabled_applied_;
             pose_audit_arm_age_  = 0u;
@@ -6219,7 +6698,12 @@ private:
         }
     }
 
-    void fill_pose_ctx(bool playing) noexcept {
+    void fill_pose_ctx(bool playing, const gp::ViewWindow& win = gp::ViewWindow{}, uint64_t content_gen = 0ULL,
+                       uint64_t tile_write_seq = 0ULL) noexcept {
+        // E82 pose hygiene (Section 4.2): the admit memo lives for one (content_gen, tile_write_seq).
+        pose_admit_memo_.begin(content_gen, tile_write_seq);
+        pose_ctx_win_   = win;
+        pose_ctx_quiet_ = true; // called after wait_preplan_done() / wait_and_cancel_preplan()
         CspSceneReader::PoseCtx c{};
         Timeline3DState& t3 = timeline_3d_state();
         c.enabled          = pose_enabled_applied_ && !gp::CspSandbox::tripped();
@@ -6230,7 +6714,58 @@ private:
         c.edit_epoch_3d    = t3.edit_epoch_3d.load(std::memory_order_acquire);
         c.pose_salt        = pose_salt_;
         c.last_good        = &pose_last_good_;
+        c.admit            = &GpuPlaybackController::admit_thunk;
+        c.admit_ctx        = this;
+        c.canon_enabled    = c.enabled && canon_applied_;
+        c.lod_k            = win.lod.k;
+        c.subpixel         = canon_subpixel_cfg_.load(std::memory_order_relaxed);
+        c.snap_allowed     = canon_snap_cfg_.load(std::memory_order_relaxed) && sandbox_.can_invalidate();
+        c.phase_div        = static_cast<uint8_t>(canon_phase_div_cfg_.load(std::memory_order_relaxed));
+        c.canon_gen        = canon_sig();
+        c.canon_state      = &GpuPlaybackController::canon_state_thunk;
+        c.canon_ctx        = this;
         scene_reader_.set_pose_ctx(c);
+    }
+
+    // ---- E82 pose hygiene (canonical design Section 4.2): admission callback of the scene reader (UI thread). ----
+    static gp::PoseAdmit admit_thunk(void* ctx, const gp::SurfaceDesc& sd) {
+        return static_cast<GpuPlaybackController*>(ctx)->admit_pose(sd);
+    }
+    gp::PoseAdmit admit_pose(const gp::SurfaceDesc& sd) noexcept {
+        const uint64_t pgk = sd.page_key();
+        gp::PoseAdmit memo = gp::PoseAdmit::Admit;
+        if (pose_admit_memo_.find(pgk, memo)) return memo; // Z8: the pre-plan build and both paint builds agree
+        if (!pose_ctx_quiet_ || !engine_.is_ready() || pose_ctx_win_.empty()) return gp::PoseAdmit::Admit; // not memoized
+        uint32_t total = 0u, res = 0u;
+        auto resident = [this](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t) noexcept { return engine_.pose_color_resident(s, l, t); };
+        (void)pose_window_resident(sd, pose_ctx_win_, resident, &total, &res);
+        const gp::PoseAdmit v = admit_pose_against(engine_, pgk, total - std::min(total, res), pose_admission_.frozen);
+        if (v == gp::PoseAdmit::Demote) stats.gp_pose_demotes.fetch_add(1, std::memory_order_relaxed);
+        pose_admit_memo_.set(pgk, v);
+        return v;
+    }
+    static void canon_state_thunk(void* ctx, uint64_t real_key, bool& out_latched, bool& out_honored) {
+        const auto* c = static_cast<const GpuPlaybackController*>(ctx);
+        out_latched = c->canon_driver_.is_latched(real_key);
+        out_honored = c->canon_driver_.snap_honored(real_key);
+    }
+    // Calibration / latch signature of every canonical layer (keys depend on it through decide_canon's snap / latched).
+    uint64_t canon_sig() const noexcept {
+        pose3d::PoseMix h;
+        h.add_u64(canon_applied_ ? 0x43414E4F4EULL : 0ULL);
+        h.add_u32(canon_subpixel_cfg_.load(std::memory_order_relaxed) ? 1u : 0u);
+        h.add_u32(canon_snap_cfg_.load(std::memory_order_relaxed) ? 1u : 0u);
+        h.add_u32(canon_phase_div_cfg_.load(std::memory_order_relaxed));
+        uint64_t acc = 0ULL;
+        for (const auto& kv : canon_driver_.debug_layers()) {
+            pose3d::PoseMix e;
+            e.add_u64(kv.first);
+            e.add_u32(static_cast<uint32_t>(kv.second.cal.state));
+            e.add_u32(kv.second.latched ? 1u : 0u);
+            acc ^= e.finish_nonzero();
+        }
+        h.add_u64(acc);
+        return h.finish_nonzero();
     }
 
     // Everything the pose keys of one build depend on beyond the layer itself (pre-plan match).
@@ -6242,6 +6777,8 @@ private:
         h.add_u64(pose3d::canonical_frame_key_from_bits(c.frame_bits, Timeline3DState::kNoFrame));
         h.add_u64(c.edit_epoch_3d);
         h.add_u64(c.pose_salt);
+        h.add_u32(c.canon_enabled ? (0x100u | c.lod_k) : 0u); // E82 canonical 3D: LOD, settings, calibration
+        h.add_u64(c.canon_enabled ? c.canon_gen : 0ULL);
         return h.finish_nonzero();
     }
 
@@ -6327,11 +6864,13 @@ private:
         stats.gp_pose_evictions.store(ps.pose_evictions, std::memory_order_relaxed);
         stats.gp_pose_commit_fail.store(ps.pose_commit_fail, std::memory_order_relaxed);
         stats.gp_pose_frozen.store(pose_admission_.frozen ? 1u : 0u, std::memory_order_relaxed);
+        stats.gp_pose_dir_ok.store(engine_.debug_pose_dir_consistent() ? 1u : 0u, std::memory_order_relaxed);
     }
 
     // Section 4.6 steps 4-5 for one touched pose surface (UI thread, straight after the second build_scene; no CSP
     // code ran since EnsureRendered). Returns false on key drift.
-    bool commit_pose_touched(const gp::SurfaceDesc& sd, const gp::MaterializeResult::Touched& t, uint64_t pose_key_before) noexcept {
+    bool commit_pose_touched(const gp::SurfaceDesc& sd, const gp::MaterializeResult::Touched& t, uint64_t pose_key_before,
+                             bool only_missing = false) noexcept {
         if (!gp::pose_commit_allowed(pose_key_before, &sd)) {
             stats.gp_pose_key_drift.fetch_add(1, std::memory_order_relaxed); // I-POSE-UI: commit nothing
             pose_salt_bump_pending_ = true;
@@ -6341,8 +6880,58 @@ private:
         const bool audit = (pose_audit_cur_ != 0ULL && sd.stable_key == pose_audit_cur_);
         bool mismatch = false;
         uint32_t compared = 0u, committed = 0u, uniform = 0u;
-        const bool allow_evict = gp::pose_admit_evict(pose_admission_);
-        for (int32_t ty = t.ty0; ty < t.ty1 && !mismatch; ++ty) {
+        const uint64_t pgk = sd.page_key();
+        const bool known_before = engine_.pose_known(pgk);
+        gp::PoseAdmit verdict = gp::PoseAdmit::Admit;
+        (void)pose_admit_memo_.find(pgk, verdict);
+        const bool allow_evict = gp::pose_admit_evict(pose_admission_) && verdict != gp::PoseAdmit::Demote;
+        if (!audit) {
+            // I-POSE-ADMIT (Section 4.2): room is reserved before any pixel is packed or hashed; need counts only tiles
+            // whose TileEntry holds a tile block (header read, no packing).
+            uint32_t need = 0u;
+            for (int32_t ty = t.ty0; ty < t.ty1; ++ty) {
+                for (int32_t tx = t.tx0; tx < t.tx1; ++tx) {
+                    const gp::TileXY tile{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+                    if (!sd.tile_occupied_at_lod(t.lod.k, tx, ty) || engine_.pose_color_resident(sd, t.lod, tile)) continue;
+                    if (only_missing && !tile_src_.is_ensured(sd.stable_key, t.lod.k, tile)) continue;
+                    if (tile_src_.lazy_tile_has_block(sd, t.lod.k, tile)) ++need;
+                }
+            }
+            if (!engine_.pose_reserve(pgk, need, allow_evict)) {
+                if (known_before) engine_.evict_pose(pgk); // a known pose that can no longer grow leaves whole
+                pose_admit_memo_.set(pgk, gp::PoseAdmit::Demote);
+                stats.gp_pose_demotes.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        if (!audit) {
+            pose_batch_tiles_.clear();
+            for (int32_t ty = t.ty0; ty < t.ty1; ++ty) {
+                for (int32_t tx = t.tx0; tx < t.tx1; ++tx) {
+                    if (!sd.tile_occupied_at_lod(t.lod.k, tx, ty)) continue;
+                    const gp::TileXY tile{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+                    // Re-commit mode (Section 5.2): only missing tiles CSP rendered for this (content_gen, tile_write_seq).
+                    if (only_missing && (engine_.pose_color_resident(sd, t.lod, tile) || !tile_src_.is_ensured(sd.stable_key, t.lod.k, tile))) continue;
+                    pose_batch_tiles_.push_back(tile);
+                }
+            }
+            const gp::PagePool::PoseBatchResult br = engine_.commit_pose_batch(sd, t.lod, pose_batch_tiles_.data(), pose_batch_tiles_.size(), allow_evict,
+                [&](gp::TileXY tile, const uint32_t*& px, gp::TileReadMeta& meta, gp::ContentKey& ck) noexcept {
+                    // I-POSE-NATIVE: a tile that is not clean at the ensured LOD stays Stale and is retried next frame.
+                    px = pose_px_.data();
+                    return tile_src_.read_pose_tile_after_ensure(sd, t.lod, tile, pose_px_.data(), meta, ck);
+                });
+            committed = br.committed;
+            uniform   = br.uniform;
+            if (br.failed) {
+                // I-POSE-WHOLE (Section 4.3): a pose this call created left whole; the rest of the frame uses the plain
+                // lazy path (the memo flips to Demote for this (content_gen, tile_write_seq)).
+                if (!known_before && engine_.pose_known(pgk)) engine_.evict_pose(pgk);
+                pose_admit_memo_.set(pgk, gp::PoseAdmit::Demote);
+                if (br.rolled_back || !known_before) stats.gp_pose_rollbacks.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        for (int32_t ty = t.ty0; audit && ty < t.ty1 && !mismatch; ++ty) {
             for (int32_t tx = t.tx0; tx < t.tx1; ++tx) {
                 if (!sd.tile_occupied_at_lod(t.lod.k, tx, ty)) continue;
                 const gp::TileXY tile{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
@@ -6357,10 +6946,6 @@ private:
                         if (old != ck) { mismatch = true; break; }
                     }
                     continue; // equal pixels: the resident page stays
-                }
-                if (engine_.commit_pose_color_tile(sd, t.lod, tile, meta, pose_px_.data(), ck, allow_evict)) {
-                    ++committed;
-                    if (meta.uniform || meta.all_empty) ++uniform;
                 }
             }
         }
@@ -6741,7 +7326,7 @@ private:
     bool materialize_lazy_for_paint(const CspSceneReader::ViewSnapshot& snap, const gp::ViewWindow& win,
                                     uint64_t content_gen, uint64_t tile_write_seq,
                                     InteractiveMode req_mode = InteractiveMode::Playback,
-                                    bool pan_input_active = false) noexcept {
+                                    bool pan_input_active = false, bool* out_latch_doc = nullptr) noexcept {
         stats.gp_lazy_frames.fetch_add(1, std::memory_order_relaxed);
         stats.gp_lazy_layers_last.store(static_cast<uint32_t>(scene_scratch_.lazy.size()), std::memory_order_relaxed);
         if (gp::CspSandbox::tripped()) { on_sandbox_tripped(); return false; }
@@ -6760,6 +7345,19 @@ private:
         } pose_audit_scope{ tile_src_, pose_audit_cur_ };
         pose_audit_cur_ = pick_pose_audit_target(scene_scratch_, surf_scratch_, win);
         tile_src_.set_pose_audit(pose_audit_cur_);
+        // E82 canonical 3D (Section 3.6 step 3): canonical strips run first and are never deferred by the budget; their
+        // time counts against the budget of the other batches. A canonical Stock frame never latches the document.
+        uint32_t canon_us = 0u;
+        if (!scene_scratch_.canon.empty()) {
+            const gp::CanonFrameResult cr = run_canon_strips(*tok, win, canon_us);
+            if (cr == gp::CanonFrameResult::Faulted) { on_sandbox_tripped(); return false; }
+            if (cr == gp::CanonFrameResult::Stock) {
+                if (out_latch_doc) *out_latch_doc = false;
+                return false;
+            }
+        }
+        // Pillar 3 (Section 5.2): repair ensured + clean pose tiles without OpenGL before asking for new ones.
+        recommit_ensured_pose_tiles(win);
         gp::collect_lazy_reqs(scene_scratch_, surf_scratch_, win, tile_src_, mat_reqs_);
         // Section 4.6 step 2: remember each pose surface's key before EnsureRendered (key-drift check).
         pose_before_.clear();
@@ -6790,7 +7388,8 @@ private:
             req_mode == InteractiveMode::Scrub,
             win.lod.k,
             pan_input_active);
-        mc.budget_us     = budget_ms * 1000u;
+        const uint32_t budget_us_all = budget_ms * 1000u;
+        mc.budget_us     = (canon_us >= budget_us_all) ? 0u : (budget_us_all - canon_us); // >= 1 batch always runs
         tile_src_.set_mat_context(mc);
         const gp::MaterializeResult res = tile_src_.materialize(*tok, std::span<const gp::MaterializeReq>(mat_reqs_));
         tile_src_.set_mat_context(CspTileDataSource::MatContext{});
@@ -6901,6 +7500,205 @@ private:
         return true;
     }
 
+    // ------------------------------------------------------------------------
+    // E82 Pillar 3 (canonical design Section 5.2): re-commit ensured + clean pose tiles without OpenGL.
+    // ------------------------------------------------------------------------
+    void recommit_ensured_pose_tiles(const gp::ViewWindow& win) noexcept {
+        if (!engine_.is_ready()) return;
+        for (const gp::LazyLayerRef& lz : scene_scratch_.lazy) {
+            const gp::SurfaceDesc* sd = surf_scratch_.get(lz.color);
+            if (!sd || !sd->is_pose_keyed() || (pose_audit_cur_ != 0ULL && sd->stable_key == pose_audit_cur_)) continue;
+            int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+            if (!collect_recommit_tiles(*sd, win, tile_src_,
+                    [this](const gp::SurfaceDesc& s, gp::Lod l, gp::TileXY t) noexcept { return engine_.pose_color_resident(s, l, t); },
+                    bx0, by0, bx1, by1)) {
+                continue;
+            }
+            const uint64_t before = stats.gp_pose_tiles_commit.load(std::memory_order_relaxed);
+            const gp::MaterializeResult::Touched t{ lz.color, sd->stable_key, win.lod, bx0, by0, bx1, by1 };
+            (void)commit_pose_touched(*sd, t, sd->pose_key, /*only_missing=*/true);
+            const uint64_t after = stats.gp_pose_tiles_commit.load(std::memory_order_relaxed);
+            if (after > before) stats.gp_pose_recommits.fetch_add(after - before, std::memory_order_relaxed);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // E82 canonical 3D (canonical design Section 3): CSP side of the strip driver (CspSandbox + CspTileDataSource).
+    // ------------------------------------------------------------------------
+    struct CanonBackendImpl final : public gp::CanonBackend {
+        GpuPlaybackController&   c;
+        const gp::UiThreadToken& ui;
+        CanonBackendImpl(GpuPlaybackController& cc, const gp::UiThreadToken& u) noexcept : c(cc), ui(u) {}
+        const gp::SurfaceDesc* real(const gp::CanonLayerRef& ref) const noexcept { return c.surf_scratch_.get(ref.real); }
+        // Canvas rect EnsureRendered takes for a cache tile rect, and the cache tiles that rect touches (padding included).
+        bool tile_span(const gp::CanonLayerRef& ref, const gp::CanonTileRect& r, int32_t rect[4], gp::CanonTileRect& span) const noexcept {
+            const gp::SurfaceDesc* sd = real(ref);
+            if (!sd) return false;
+            gp::MatBatch b{};
+            b.sid = ref.real; b.lod = gp::Lod{ ref.lod_k };
+            b.tx0 = r.tx0; b.ty0 = r.ty0; b.tx1 = r.tx1; b.ty1 = r.ty1; b.tiles = r.tiles();
+            if (!gp::mat_batch_canvas_rect(*sd, b, c.scene_scratch_.canvas_w, c.scene_scratch_.canvas_h, rect)) return false;
+            const int32_t ox = gp::floor_div_pow2(sd->lazy_ox, ref.lod_k), oy = gp::floor_div_pow2(sd->lazy_oy, ref.lod_k);
+            span.tx0 = gp::floor_div_pow2(rect[0] - ox, 8);     span.ty0 = gp::floor_div_pow2(rect[1] - oy, 8);
+            span.tx1 = gp::floor_div_pow2(rect[2] - 1 - ox, 8) + 1; span.ty1 = gp::floor_div_pow2(rect[3] - 1 - oy, 8) + 1;
+            return true;
+        }
+        bool can_invalidate() const noexcept override { return c.sandbox_.can_invalidate(); }
+        bool invalidate_rect(const gp::CanonLayerRef& ref, const gp::CanonTileRect& r) noexcept override {
+            const gp::SurfaceDesc* sd = real(ref);
+            if (!sd || ref.lod_k >= sd->num_levels || !sd->levels[ref.lod_k].offscreen) return false;
+            int32_t rect[4]{};
+            gp::CanonTileRect span = r;
+            if (!tile_span(ref, r, rect, span)) span = r;
+            return c.sandbox_.invalidate_tiles(ui, sd->levels[ref.lod_k].offscreen, span.tx0, span.ty0, span.tx1, span.ty1) ==
+                   gp::CspSandbox::Status::Ok;
+        }
+        gp::CspSandbox::Status render_rect(const gp::CanonLayerRef& ref, const gp::CanonTileRect& r, bool snapped,
+                                           double off_x, double off_y, uint32_t& out_calls) noexcept override {
+            out_calls = 0u;
+            const gp::SurfaceDesc* sd = real(ref);
+            int32_t rect[4]{};
+            gp::CanonTileRect span{};
+            if (!sd || !tile_span(ref, r, rect, span)) return gp::CspSandbox::Status::Refused;
+            if (snapped) return c.ensure_rendered_snapped(ui, *sd, rect, ref.lod_k, off_x, off_y, out_calls);
+            pose3d::CanonRenderScope canon_render; // Engine 51 never caches / LZ4-packs tiles CanonDriver packs itself
+            return c.sandbox_.ensure_rendered(ui, sd->layer_ptr, sd->layer_ctrl, rect, ref.lod_k);
+        }
+        bool refresh(const gp::CanonLayerRef& ref) noexcept override {
+            gp::SurfaceDesc* sd = c.surf_scratch_.get_mut(ref.real);
+            return sd && c.scene_reader_.refresh_lazy_levels(*sd);
+        }
+        bool read_tile(const gp::CanonLayerRef& ref, gp::TileXY t, uint32_t* px, bool& out_opaque) noexcept override {
+            out_opaque = false;
+            const gp::SurfaceDesc* sd = real(ref);
+            if (!sd) return false;
+            gp::TileReadMeta m{};
+            const bool ok = c.tile_src_.read_lazy_tile_after_ensure(*sd, gp::Lod{ ref.lod_k }, t, px, m, nullptr, false);
+            out_opaque = m.all_opaque;
+            return ok;
+        }
+        bool tile_clean(const gp::CanonLayerRef& ref, gp::TileXY t) noexcept override {
+            const gp::SurfaceDesc* sd = real(ref);
+            return sd && c.tile_src_.native_tile_clean(*sd, ref.lod_k, t);
+        }
+        void invalidate_all(uintptr_t layer_ptr, uintptr_t layer_ctrl, uint64_t real_key) noexcept override {
+            gp::SurfaceDesc tmp{};
+            if (!c.scene_reader_.read_real_cache_levels(layer_ptr, layer_ctrl, real_key, tmp)) return;
+            for (uint32_t j = 0u; j < tmp.num_levels; ++j) {
+                const gp::SurfaceLevelInfo& li = tmp.levels[j];
+                if (!li.offscreen || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
+                (void)c.sandbox_.invalidate_tiles(ui, li.offscreen, 0, 0, li.tiles_x, li.tiles_y);
+            }
+        }
+    };
+
+    // Section 3.4: one phase-locked EnsureRendered of the real cache. (off_x, off_y) = sign * (-r) in destination px of
+    // level lod_k, added to the 3D camera translation (Cam3DExtract2DSimilarity out->tx / out->ty) for this layer's
+    // Render3DToOffscreen call only (pose3d::t_canon_snap); offset_xy and dst_rect stay untouched. out_calls == 1 only
+    // when exactly one Render3D call of the layer ran with its camera shifted once; with no shift (seam not installed,
+    // render_id != 0, a non-similarity camera) the pixels are true-phase and out_calls is 0. The caller commits nothing
+    // unless out_calls == 1 (calibration Unsupported), and invalidates the rendered tiles afterwards (I-CANON-NOLIE).
+    gp::CspSandbox::Status ensure_rendered_snapped(const gp::UiThreadToken& ui, const gp::SurfaceDesc& real, const int32_t rect[4],
+                                                   uint8_t lod_k, double off_x, double off_y, uint32_t& out_calls) noexcept {
+        out_calls = 0u;
+        if (!real.is_lazy() || real.layer_ptr == 0u) return gp::CspSandbox::Status::Refused;
+        pose3d::CanonSnapScope scope(real.layer_ptr, off_x, off_y);
+        const gp::CspSandbox::Status st = sandbox_.ensure_rendered(ui, real.layer_ptr, real.layer_ctrl, rect, lod_k);
+        const uint32_t calls = scope.calls(), hits = scope.cam_hits();
+        canon_stats_.cam_hits += hits;
+        out_calls = (calls == 1u && hits != 1u) ? 0u : calls;
+        return st;
+    }
+
+    gp::CanonConfig canon_cfg() const noexcept {
+        gp::CanonConfig cfg{};
+        cfg.enabled     = canon_applied_;
+        cfg.subpixel    = canon_subpixel_cfg_.load(std::memory_order_relaxed);
+        cfg.snap        = canon_snap_cfg_.load(std::memory_order_relaxed) && sandbox_.can_invalidate() &&
+                          pose3d::g_canon_cam_seam.load(std::memory_order_relaxed); // no camera seam: phase classes
+        cfg.phase_div   = static_cast<uint8_t>(canon_phase_div_cfg_.load(std::memory_order_relaxed));
+        cfg.audit_every = canon_audit_every_cfg_.load(std::memory_order_relaxed);
+        cfg.audit_lsb   = canon_audit_lsb_cfg_.load(std::memory_order_relaxed);
+        return cfg;
+    }
+
+    // Section 3.6: canonical strips of this paint (UI thread, quiet pool, I-CANON-UI).
+    gp::CanonFrameResult run_canon_strips(const gp::UiThreadToken& ui, const gp::ViewWindow& win, uint32_t& out_us) noexcept {
+        LARGE_INTEGER qf{}, q0{}, q1{};
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        gp::CanonFrameResult r = gp::CanonFrameResult::Stock;
+        if (!engine_.is_ready()) return r;
+        CanonBackendImpl be(*this, ui);
+        const gp::CanonConfig cfg = canon_cfg();
+        if (!cfg.snap) {
+            for (const gp::CanonLayerRef& cr : scene_scratch_.canon) {
+                if (canon_driver_.snap_state(cr.real_key) == gp::CanonSnapState::Unknown) canon_driver_.force_snap_unsupported(cr.real_key);
+            }
+        }
+        try {
+            r = canon_driver_.run(engine_, scene_scratch_, surf_scratch_, win, be, cfg, canon_stats_);
+        } catch (...) {
+            r = gp::CanonFrameResult::Stock;
+        }
+        if (gp::CspSandbox::tripped()) r = gp::CanonFrameResult::Faulted;
+        QueryPerformanceCounter(&q1);
+        const int64_t f = (qf.QuadPart > 0) ? qf.QuadPart : 10000000LL;
+        out_us = static_cast<uint32_t>(std::min<int64_t>(((q1.QuadPart - q0.QuadPart) * 1000000LL) / f, 0x7FFFFFFFLL));
+        publish_canon_telemetry();
+        return r;
+    }
+
+    // I-CANON-SETTLE: play stop, lease release, Stock paint, salt bump. Invalidates every level of each canonical layer
+    // presented since the last settle, so CSP's own paint renders the frame fresh.
+    void canon_settle() noexcept {
+        if (canon_driver_.layers() == 0u || gp::CspSandbox::tripped()) return;
+        if (gp::g_vram_process_detaching.load(std::memory_order_acquire)) return; // never call CSP under the loader lock
+        const auto tok = gp::try_ui_token(ui_tid_);
+        if (!tok) return;
+        CanonBackendImpl be(*this, *tok);
+        if (canon_driver_.settle_all(be, canon_stats_) != 0u) {
+            stats.gp_canon_inval.store(canon_stats_.inval, std::memory_order_relaxed);
+        }
+    }
+
+    void publish_canon_telemetry() noexcept {
+        const CspSceneReader::PoseBuildStats& bs = scene_reader_.pose_build_stats();
+        stats.gp_canon_layers_last.store(bs.canon, std::memory_order_relaxed);
+        stats.gp_canon_spaces.store(engine_.canon_spaces_live(), std::memory_order_relaxed);
+        stats.gp_canon_slots.store(engine_.canon_slots_live(), std::memory_order_relaxed);
+        stats.gp_canon_frames_hit.store(canon_stats_.frames_hit, std::memory_order_relaxed);
+        stats.gp_canon_frames_strip.store(canon_stats_.frames_strip, std::memory_order_relaxed);
+        stats.gp_canon_frames_full.store(canon_stats_.frames_full, std::memory_order_relaxed);
+        stats.gp_canon_frames_stock.store(canon_stats_.frames_stock, std::memory_order_relaxed);
+        stats.gp_canon_tiles_er.store(canon_stats_.tiles_er, std::memory_order_relaxed);
+        stats.gp_canon_commit_rects.store(canon_stats_.commit_rects, std::memory_order_relaxed);
+        stats.gp_canon_snap_calls.store(canon_stats_.snap_calls, std::memory_order_relaxed);
+        stats.gp_canon_inval.store(canon_stats_.inval, std::memory_order_relaxed);
+        stats.gp_canon_disp_int.store(canon_stats_.disp_int, std::memory_order_relaxed);
+        stats.gp_canon_disp_frac.store(canon_stats_.disp_frac, std::memory_order_relaxed);
+        stats.gp_canon_audit_ok.store(canon_stats_.audit_ok, std::memory_order_relaxed);
+        stats.gp_canon_audit_bad.store(canon_stats_.audit_bad, std::memory_order_relaxed);
+        stats.gp_canon_sentinel_bad.store(canon_stats_.sentinel_bad, std::memory_order_relaxed);
+        stats.gp_canon_commit_fail.store(engine_.canon_commit_fail(), std::memory_order_relaxed);
+        stats.gp_canon_refresh_fail.store(canon_stats_.refresh_fail, std::memory_order_relaxed);
+        stats.gp_canon_cam_hits.store(canon_stats_.cam_hits, std::memory_order_relaxed);
+        stats.gp_canon_last_reject.store(bs.canon_rej_mask, std::memory_order_relaxed);
+        stats.gp_canon_latched.store(canon_driver_.latched_count(), std::memory_order_relaxed);
+        if (!scene_scratch_.canon.empty()) {
+            const gp::CanonLayerRef& cr = scene_scratch_.canon.back();
+            stats.gp_canon_snap_state.store(static_cast<uint32_t>(canon_driver_.snap_state(cr.real_key)), std::memory_order_relaxed);
+        }
+        stats.gp_canon_t_x_milli.store(static_cast<int64_t>(std::llround(bs.canon_tx * 1000.0)), std::memory_order_relaxed);
+        stats.gp_canon_t_y_milli.store(static_cast<int64_t>(std::llround(bs.canon_ty * 1000.0)), std::memory_order_relaxed);
+        stats.gp_canon_d_x.store(bs.canon_dx, std::memory_order_relaxed);
+        stats.gp_canon_d_y.store(bs.canon_dy, std::memory_order_relaxed);
+        stats.gp_canon_r_x_milli.store(static_cast<int32_t>(std::lround(bs.canon_rx * 1000.0)), std::memory_order_relaxed);
+        stats.gp_canon_r_y_milli.store(static_cast<int32_t>(std::lround(bs.canon_ry * 1000.0)), std::memory_order_relaxed);
+        stats.gp_canon_cache_ox.store(bs.canon_cox, std::memory_order_relaxed);
+        stats.gp_canon_cache_oy.store(bs.canon_coy, std::memory_order_relaxed);
+    }
+
     // PR 4: one bounded materialize-ahead kick (gp_mat_ahead.hpp: I-AHEAD-STATIC / I-AHEAD-BUDGET /
     // I-AHEAD-SANDBOX). Never touches the active frame's layers: candidates are static CspLazy leaves of
     // inactive cels only, warmed through CspSandbox::ensure_rendered (ScopedCspMaterializeOp + SEH latch).
@@ -6975,6 +7773,7 @@ private:
     ) noexcept {
         wait_and_cancel_preplan();
         invalidate_same_frame_reuse();
+        canon_settle(); // I-CANON-SETTLE: a Stock paint renders every canonical layer fresh
         stats.frames_fallback.fetch_add(1, std::memory_order_relaxed);
         if (latch_for_doc) session_fallback_doc_ = doc_id;
         interactive_mode_.store(0u, std::memory_order_relaxed);
@@ -7038,6 +7837,7 @@ private:
         last_rendered_srv_          = nullptr;
         last_rendered_exact_        = false;
         last_rendered_pan_reusable_ = false;
+        last_rendered_final_        = false;
         last_rendered_content_gen_  = 0ULL;
     }
 
@@ -7339,8 +8139,6 @@ private:
     uint32_t                           pose_hits_since_audit_  = 0u;
     uint64_t                           pose_audit_cur_         = 0ULL;
     uint64_t                           pose_salt_              = 1ULL;
-    uint64_t                           pose_doc_id_            = 0ULL;
-    uint64_t                           pose_dev_gen_           = 0ULL;
     uint64_t                           pose_evict_seen_        = 0ULL;
     uint64_t                           pre_pose_sig_           = 0ULL;
     gp::ViewWindow                     pose_adm_win_{};
@@ -7349,6 +8147,29 @@ private:
     std::unordered_set<uint64_t>       pose_audited_;
     std::vector<std::pair<uint64_t, uint64_t>> pose_before_;  // (stable_key, pose_key) before EnsureRendered
     std::vector<uint32_t>              pose_px_;              // one 256x256 staging tile
+    // E82 pose hygiene + duplicate paints + canonical 3D (canonical design Sections 3 - 5; UI thread only, except the
+    // *_cfg_ atomics).
+    std::atomic<bool>                  canon_enabled_cfg_{true};
+    std::atomic<bool>                  canon_subpixel_cfg_{true};
+    std::atomic<bool>                  canon_snap_cfg_{true};
+    std::atomic<uint32_t>              canon_phase_div_cfg_{4u};
+    std::atomic<uint32_t>              canon_audit_every_cfg_{1u};
+    std::atomic<uint32_t>              canon_audit_lsb_cfg_{2u};
+    std::atomic<uint32_t>              idle_pressure_ms_cfg_{20000u};
+    bool                               canon_applied_      = false;
+    PoseConfigState                    pose_cfg_state_{};
+    PoseAdmitMemo                      pose_admit_memo_{};
+    gp::ViewWindow                     pose_ctx_win_{};
+    bool                               pose_ctx_quiet_     = false;
+    bool                               last_rendered_final_ = false;
+    gp::CanonDriver                    canon_driver_{};
+    std::vector<gp::TileXY>            pose_batch_tiles_;
+    gp::CanonStats                     canon_stats_{};
+public:
+    // Test seams (headless): canonical driver state and the last canonical stats.
+    gp::CanonDriver&       debug_canon_driver() noexcept { return canon_driver_; }
+    const gp::CanonStats&  debug_canon_stats() const noexcept { return canon_stats_; }
+    bool                   debug_last_rendered_final() const noexcept { return last_rendered_final_; }
 };
 
 } // namespace csp_turbo
