@@ -369,6 +369,7 @@ def main() -> None:
         ("SpinLock::LockUnconditional", 0x218FD10, "kPrologueSpinLockUncond"),
         ("SpinLock::Lock", 0x218FD80, "kPrologueSpinLockLock"),
         ("SpinLock::LockRetryN", 0x218FE00, "kPrologueSpinLockRetryN"),
+        ("QuerySystemAndProcessMemory", 0x2193D20, "kPrologueQuerySysProcMem"),
         ("VirtAllocWrap", 0x2193E20, "kPrologueVirtAllocWrap"),
         ("VirtFreeWrap", 0x2193E40, "kPrologueVirtFreeWrap"),
         ("PWFile::CreateFileW_Wrapper", 0x21947D0, "kProloguePWFileCreateWrap"),

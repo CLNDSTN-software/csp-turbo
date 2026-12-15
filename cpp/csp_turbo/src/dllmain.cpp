@@ -435,6 +435,16 @@ static constexpr uint8_t  kPrologueVirtAllocWrap[17] = {
     0x41, 0xB8, 0x00, 0x30, 0x10, 0x00        // mov r8d, 103000h
 };
 
+// E82 dedicated-VRAM exemption: QuerySystemAndProcessMemory (0x142193D20 on 5.2.1.0) - 16B, RIP-relative
+// __security_cookie load at +9 (relocated by install_reloc_rip_mov_rax). void __fastcall (void* out_snap):
+// out+0x08 ullAvailPhys, out+0x20 PrivateUsage (TileSlabManager::MemCheck 0x14349D730 -> 0x14217A2A0 -> here).
+static constexpr uint64_t kRvaQuerySysProcMem = 0x2193D20ULL;
+static constexpr uint8_t  kPrologueQuerySysProcMem[16] = {
+    0x40, 0x53,                               // push rbx
+    0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, // sub rsp, 0C0h
+    0x48, 0x8B, 0x05, 0xD0, 0x59, 0x9F, 0x03  // mov rax, [rip+39F59D0h] (__security_cookie)
+};
+
 // Note: 0x142193E40 is 15B total ending in `jmp [VirtualFree]`; detour calls ::VirtualFree directly (never trampoline!)
 static constexpr uint64_t kRvaVirtFreeWrap = 0x2193E40ULL;
 static constexpr uint8_t  kPrologueVirtFreeWrap[15] = {
@@ -1265,6 +1275,7 @@ static InlineHookX64       g_booth_execdrop_hook;
 static InlineHookX64       g_dock_childrem_hook;
 static InlineHookX64       g_booth_set_collapse_hook;
 static InlineHookX64       g_viewport_nearest_hook;
+static InlineHookX64       g_query_sys_proc_mem_hook;
 static InlineHookX64       g_virt_alloc_hook;
 static InlineHookX64       g_virt_free_hook;
 static InlineHookX64       g_tile_cursor_lock_hook;
@@ -1457,6 +1468,8 @@ using SetClassLongPtrWFn = ULONG_PTR(WINAPI*)(HWND, int, LONG_PTR);
 static SetClassLongPtrWFn    g_orig_SetClassLongPtrW  = nullptr;
 static SqliteWinAccessFn     g_orig_sqlite_winaccess  = nullptr;
 static InvalidateRectInnerFn g_orig_invalidate_rect   = nullptr;
+using QuerySysProcMemFn = void(__fastcall*)(void* out_snap);
+static QuerySysProcMemFn     g_orig_query_sys_proc_mem = nullptr;
 static TooltipAddFn          g_orig_tooltip_add       = nullptr;
 static GetSlateScalingFn     g_orig_get_slate         = nullptr;
 static EnsureTableColsFn     g_orig_ensure_table_cols = nullptr;
@@ -3243,6 +3256,12 @@ static void enforce_mem_pressure(bool force = false) noexcept {
     if (!g_live_enabled.load(std::memory_order_relaxed)) return;
     const uint64_t cur_comp = g_comp_cache.bytes_used();
     const uint64_t cur_slab = g_slab_pool.cached_bytes();
+    // Dedicated-VRAM exemption inputs (all atomics: this runs on any thread): E82 residue minus CPU staging, E83 VRAM
+    // (stored on the UI thread by the E83 tick), presenter bytes; clamped to the last DXGI LOCAL usage sample.
+    g_mem_pressure.set_vram_exempt_enabled(g_cfg.enabled);
+    vram_exempt::update_raw(g_gpu_playback.e82_dedicated_vram_bytes(),
+                            vram_exempt::state().e83_bytes.load(std::memory_order_relaxed),
+                            g_gpu_playback.stats.gp_vram_presenter_bytes.load(std::memory_order_relaxed));
     MemPressureBudgets b{};
     if (!g_mem_pressure.maybe_refresh(
             cur_comp, cur_slab,
@@ -3251,7 +3270,8 @@ static void enforce_mem_pressure(bool force = false) noexcept {
         return;
     }
 
-    g_gpu_playback.set_csp_mem_state(b.mem_limit_bytes, b.priv_usage_bytes);
+    // E82's own budget math subtracts its ledger from the RAW PrivateUsage (never the exempted value: no double count).
+    g_gpu_playback.set_csp_mem_state(b.mem_limit_bytes, b.raw_priv_usage_bytes ? b.raw_priv_usage_bytes : b.priv_usage_bytes);
 
     // 0. Release idle GPU bicubic host prefetch ring RAM under memory pressure before CSP swaps slabs!
     if (b.under_pressure || b.priv_usage_bytes > b.mem_limit_bytes) {
@@ -5171,12 +5191,14 @@ static bool e83_dep_external_limiter(void*) { return ext_frame_limiter_cached();
 static void CALLBACK e83_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
     ScopedPureUiOverlayOp ui_op;
     g_timeline_gpu.tick(GetTickCount64());
+    vram_exempt::state().e83_bytes.store(g_timeline_gpu.vram_bytes(), std::memory_order_relaxed);
 }
 static void e83_tick_from_msg(uint64_t now_ms) {
     ScopedPureUiOverlayOp ui_op;
     if (GetCurrentThreadId() != g_canvas_blit_tid.load(std::memory_order_relaxed)) return;
     e83_sync_settings();
     if (g_timeline_gpu.engaged() || g_timeline_gpu.holds_vram()) g_timeline_gpu.tick(now_ms);
+    vram_exempt::state().e83_bytes.store(g_timeline_gpu.vram_bytes(), std::memory_order_relaxed);
 }
 // TimelineTempLoopEngine::invalidate_ruler() -> GPU over-pass at display rate while leased.
 static bool e83_overlay_changed_cb() {
@@ -8123,6 +8145,26 @@ static void __fastcall detour_viewport_nearest_live(
 // ENGINE 27 DETOURS: Lock-Striped Virtual Memory Tile Slab Pool (0x1420FD360 / 0x1420FD380)
 // Note: detour_virt_free_wrap NEVER calls trampoline (0x1420FD380 ends in RIP-rel jmp)!
 // ============================================================================
+// E82 dedicated-VRAM exemption (see gpu_vram_exempt.hpp): exact passthrough unless live + enabled; then PrivateUsage
+// at out+0x20 drops by the RAM-tapered dedicated-VRAM bytes (never below 0, never a byte of CPU RAM).
+static void apply_vram_exempt_seh(void* out) noexcept {
+    __try {
+        auto* p = static_cast<uint8_t*>(out);
+        const uint64_t avail = *reinterpret_cast<const uint64_t*>(p + vram_exempt::kOffAvailPhys);
+        uint64_t* priv = reinterpret_cast<uint64_t*>(p + vram_exempt::kOffPrivUsage);
+        const uint64_t before = *priv;
+        const uint64_t after  = vram_exempt::apply_private_usage(before, vram_exempt::current_raw(), avail, true);
+        *priv = after;
+        vram_exempt::note_applied(before - after);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+static void __fastcall detour_query_sys_proc_mem(void* out_snap) {
+    g_orig_query_sys_proc_mem(out_snap);
+    if (!out_snap || !g_live_enabled.load(std::memory_order_relaxed) || !g_cfg.enabled) return;
+    apply_vram_exempt_seh(out_snap);
+}
+
 static void* __fastcall detour_virt_alloc_wrap(int32_t size) {
     thread_local uint32_t tl_va_mp_seq = 0;
     if ((++tl_va_mp_seq & 255u) == 0u) enforce_mem_pressure(false);
@@ -14348,7 +14390,7 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
             static_cast<unsigned long long>(g_gpu_bicubic.fallbacks.load(std::memory_order_relaxed)),
             g_gpu_bicubic.is_initialized() ? 1 : 0,
             g_gpu_bicubic.adapter_name()[0] ? g_gpu_bicubic.adapter_name() : "(uninit)");
-        tsink_printf(f, "e82_gpu_playback: starts=%llu/%llu(byp=%llu) frames=%llu(scrub=%llu pan=%llu brush=%llu) fb=%llu nav_skip=%llu reuse=%llu(sub=%llu) tiles(disp=%llu skip=%llu up=%llu def=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X ph=%u fail=%u\n",
+        tsink_printf(f, "e82_gpu_playback: starts=%llu/%llu(byp=%llu) frames=%llu(scrub=%llu pan=%llu brush=%llu) fb=%llu nav_skip=%llu reuse=%llu(sub=%llu) tiles(disp=%llu skip=%llu up=%llu def=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f gpu=%.2f gpu_avg=%.2f) vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X ph=%u fail=%u\n",
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_armed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_seen.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_prerender_bypassed.load(std::memory_order_relaxed)),
@@ -14374,6 +14416,8 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
             static_cast<double>(g_gpu_playback.stats.last_plan_us.load(std::memory_order_relaxed)) / 1000.0,
             static_cast<double>(g_gpu_playback.stats.last_upload_us.load(std::memory_order_relaxed)) / 1000.0,
             static_cast<double>(g_gpu_playback.stats.last_dispatch_us.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.gp_gpu_us_last.load(std::memory_order_relaxed)) / 1000.0,
+            static_cast<double>(g_gpu_playback.stats.gp_gpu_us_avg.load(std::memory_order_relaxed)) / 1000.0,
             static_cast<double>(g_gpu_playback.stats.vram_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
             g_gpu_playback.stats.last_lod.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_frame_ops.load(std::memory_order_relaxed),
@@ -14382,6 +14426,33 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
             g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_phase.load(std::memory_order_relaxed),
             g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed));
+        {
+            const auto& es = vram_exempt::state();
+            const auto& gs2 = g_gpu_playback.stats;
+            tsink_printf(f, "e82_vram_exempt: hook=%u raw=%.1fMB applied(last=%.1fMB max=%.1fMB calls=%llu) mem_pressure_exempt=%.1fMB dxgi(usage=%.1fMB budget=%.1fMB) e83=%.1fMB auto_budget=%.1fMB(gpu_sized=%u) staging=%.1fMB\n",
+                es.hook_active.load(std::memory_order_relaxed),
+                static_cast<double>(es.raw_bytes.load(std::memory_order_relaxed)) / 1048576.0,
+                static_cast<double>(es.applied_last.load(std::memory_order_relaxed)) / 1048576.0,
+                static_cast<double>(es.applied_max.load(std::memory_order_relaxed)) / 1048576.0,
+                static_cast<unsigned long long>(es.calls.load(std::memory_order_relaxed)),
+                static_cast<double>(g_mem_pressure.last_vram_exempt()) / 1048576.0,
+                static_cast<double>(es.dxgi_local_usage.load(std::memory_order_relaxed)) / 1048576.0,
+                static_cast<double>(es.dxgi_local_budget.load(std::memory_order_relaxed)) / 1048576.0,
+                static_cast<double>(es.e83_bytes.load(std::memory_order_relaxed)) / 1048576.0,
+                static_cast<double>(gs2.gp_auto_budget_bytes.load(std::memory_order_relaxed)) / 1048576.0,
+                gs2.gp_auto_budget_gpu_sized.load(std::memory_order_relaxed),
+                static_cast<double>(gs2.gp_vram_staging_bytes.load(std::memory_order_relaxed)) / 1048576.0);
+            tsink_printf(f, "e82_cpu_opt: staged(tiles=%llu batches=%llu fallbacks=%llu) hash_skips=%llu memo_eph_recycled=%llu gpu_ts(frames=%llu skips=%llu) pose(unfreezes=%llu canon_cap=%u)\n",
+                static_cast<unsigned long long>(gs2.gp_staged_tiles.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs2.gp_staged_batches.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs2.gp_staged_fallbacks.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs2.gp_hash_skips.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs2.gp_memo_ephemeral_recycled.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs2.gp_gpu_query_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs2.gp_gpu_query_skips.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs2.gp_pose_unfreezes.load(std::memory_order_relaxed)),
+                gs2.gp_canon_cap_slots.load(std::memory_order_relaxed));
+        }
         tsink_printf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu play_rej=0x%X(br=%u feat=%u flg=0x%X cb50=0x%X d=%u fmt=0x%X cz=0x%X)\n",
             g_gpu_playback.stats.gp_rung_mask.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(g_gpu_playback.stats.gp_mask_dup_total.load(std::memory_order_relaxed)),
@@ -14491,7 +14562,8 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
             tsink_printf(f, "e82_canon3d: layers=%u spaces=%u slots=%u frames(hit=%llu strip=%llu full=%llu stock=%llu) tiles(er=%llu commit_px=%llu) "
                             "snap(state=%u calls=%llu inval=%llu) disp(int=%llu frac=%llu) audit(ok=%llu bad=%llu sentinel=%llu) "
                             "rej=0x%X latch=%u t=(%.3f,%.3f) d=(%d,%d) r=(%.3f,%.3f) cache_o=(%d,%d) "
-                            "commit_fail=%llu refresh_fail=%llu cam_hits=%llu\n",
+                            "commit_fail=%llu refresh_fail=%llu cam_hits=%llu probes=%llu probe_waits=%llu raw_calls=%llu canon_us=%u "
+                            "audit_inconclusive=%llu audit_isolated=%llu\n",
                 gs.gp_canon_layers_last.load(std::memory_order_relaxed),
                 gs.gp_canon_spaces.load(std::memory_order_relaxed),
                 gs.gp_canon_slots.load(std::memory_order_relaxed),
@@ -14521,7 +14593,13 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                 gs.gp_canon_cache_oy.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_canon_commit_fail.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_canon_refresh_fail.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(gs.gp_canon_cam_hits.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(gs.gp_canon_cam_hits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_probes.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_probe_waits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_raw_calls.load(std::memory_order_relaxed)),
+                gs.gp_canon_us_last.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_canon_audit_inconclusive.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_audit_isolated.load(std::memory_order_relaxed)));
         }
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
@@ -17851,6 +17929,19 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
         log_init("[CSP-Turbo v3.7.34] Engine 26b ACTIVE: Live Scanline-Coherent AVX2 Nearest Viewport Resampler (0x34CE130).");
     } else {
         log_init("[CSP-Turbo v3.7.34] Engine 26b SKIPPED: prologue mismatch.");
+    }
+
+    // E82 dedicated-VRAM exemption: QuerySystemAndProcessMemory (CSP MemCheck's PrivateUsage source)
+    if (install_sym_hook_rip(g_query_sys_proc_mem_hook, base, "QuerySystemAndProcessMemory",
+                             reinterpret_cast<void*>(&detour_query_sys_proc_mem), 9,
+                             kRvaQuerySysProcMem, kPrologueQuerySysProcMem, sizeof(kPrologueQuerySysProcMem))) {
+        g_orig_query_sys_proc_mem = reinterpret_cast<QuerySysProcMemFn>(g_query_sys_proc_mem_hook.trampoline());
+        vram_exempt::state().hook_active.store(1u, std::memory_order_relaxed);
+        ++active;
+        log_init("[CSP-Turbo] E82 VRAM exemption ACTIVE: QuerySystemAndProcessMemory (0x142193D20) dedicated-VRAM-aware PrivateUsage.");
+    } else {
+        vram_exempt::state().hook_active.store(0u, std::memory_order_relaxed);
+        log_init("[CSP-Turbo] E82 VRAM exemption SKIPPED: QuerySystemAndProcessMemory prologue mismatch.");
     }
 
     // Engine 27: Lock-Striped Virtual Memory Tile Slab Pool

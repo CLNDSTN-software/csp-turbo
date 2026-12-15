@@ -35323,7 +35323,8 @@ static int run_e82_pose3d_tests() {
         uint64_t frame = 1ULL;
         pool->begin_frame(&tbl, &csrc, frame);
         chk(pool->color_slot_capacity() == 128u && pool->pose_cap_slots() == 64u && pool->pose_floor_slots() == 32u &&
-            pool->cel_floor_slots() == 64u, "P14 class split: 128 slots, pose cap 64, pose floor 32, cel floor 64");
+            pool->canon_cap_slots() == 32u && pool->cel_floor_slots() == 32u,
+            "P14 class split: 128 slots, pose cap 64, pose floor 32, separate canon cap 32, cel floor 32");
 
         // P13: whole-pose eviction.
         const gp::SurfaceDesc pa = make_pose_sd(kStable, kA, 8, 8);
@@ -35407,7 +35408,7 @@ static int run_e82_pose3d_tests() {
             }
         }
         chk(min_cel >= pool->cel_floor_slots() && max_pose <= pool->pose_cap_slots() && pool->stats().pose_evictions > 1u,
-            "P14 a pose flood keeps cels at or above their floor (64) and poses at or below their cap (64), evicting whole poses");
+            "P14 a pose flood keeps cels at or above their floor (32) and poses at or below their cap (64), evicting whole poses");
         // Current-frame pages are never evicted.
         ++frame; pool->begin_frame(&tbl, &csrc, frame);
         const gp::SurfaceDesc cel3 = make_cel_sd(0xCE3000ULL, 16, 16);
@@ -36569,6 +36570,8 @@ static int run_rapid_scrub_e83_pace_tests() {
     return fails;
 }
 
+#include "e82_gpu_cpu_opt_tests.hpp" // E82 CPU-bottleneck / VRAM pass (V1-V7, --gpu-cpu-opt)
+
 int main(int argc, char** argv) {
     init_turbo_luts();
     TurboWorkerPool pool;
@@ -36638,6 +36641,13 @@ int main(int argc, char** argv) {
             const int fbl = report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
             pool.shutdown();
             return fbl == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--gpu-cpu-opt") == 0) { // E82 CPU-bottleneck / VRAM / E83 alignment suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fo = report_suite_fails("run_e82_gpu_cpu_opt_tests", run_e82_gpu_cpu_opt_tests());
+            std::printf(fo == 0 ? "ALL E82 GPU/CPU OPT TESTS PASSED\n" : "E82 GPU/CPU OPT: %d failures\n", fo);
+            pool.shutdown();
+            return fo == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--e82-canon3d") == 0) { // Engine 82 canonical 3D + pose hygiene + duplicate paints suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -36739,6 +36749,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pose3d_tests", run_e82_pose3d_tests());
     fails += report_suite_fails("run_e82_canon3d_tests", run_e82_canon3d_tests());
     fails += report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
+    fails += report_suite_fails("run_e82_gpu_cpu_opt_tests", run_e82_gpu_cpu_opt_tests());
     fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());

@@ -76,6 +76,7 @@ SEED_HOOKS = {
     "PWTimeLine::GetFrame":            (0x2062AF0, 16),
     "PWTimeLine::SetFrame":            (0x2062BB0, 16),
     "SpinLock::Lock":                  (0x218FD80, 16),
+    "QuerySystemAndProcessMemory":     (0x2193D20, 16),
     "VirtAllocWrap":                   (0x2193E20, 17),
     "VirtFreeWrap":                    (0x2193E40, 15),
     "PWFile::CreateFileW_Wrapper":     (0x21947D0, 15),

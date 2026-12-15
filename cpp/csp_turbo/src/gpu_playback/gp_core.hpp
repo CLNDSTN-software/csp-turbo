@@ -1213,19 +1213,27 @@ inline uint32_t canon_px_sad(uint32_t a, uint32_t b) noexcept {
     return s;
 }
 // Texture energy of a packed 256 x 256 tile (stride 256): enough horizontal AND vertical gradient on the interior for the
-// self-test to tell a 1 px shift from a 0.5 px one (< ~0.5 LSB / channel / px along either axis = flat).
+// self-test to tell a 1 px shift from a 0.5 px one (< ~0.5 LSB / channel / px along either axis = flat). Measured over the
+// OCCUPIED interior pixels only (alpha > 0; at least kCanonMinOccupiedPx of them): a sparse 3D pose on a mostly
+// transparent tile is judged by its own pixels, not diluted by 61,504 transparent ones. Only gradients between two
+// occupied pixels count: a flat silhouette against transparency (or the canvas edge) is not texture.
+static constexpr uint64_t kCanonMinOccupiedPx = 512u;
+static constexpr uint64_t kCanonEnergyPerPx   = 2u;   // summed |d| over 4 channels per occupied pixel and axis
 inline bool canon_has_texture_energy(const uint32_t* a) noexcept {
     if (!a) return false;
     constexpr int32_t kB = 4; // interior border
-    uint64_t ex = 0u, ey = 0u;
+    uint64_t ex = 0u, ey = 0u, occ = 0u;
     for (int32_t y = kB; y < 256 - kB; ++y) {
         for (int32_t x = kB; x < 256 - kB; ++x) {
-            ex += canon_px_sad(a[y * 256 + x], a[y * 256 + x + 1]);
-            ey += canon_px_sad(a[y * 256 + x], a[(y + 1) * 256 + x]);
+            const uint32_t p = a[y * 256 + x];
+            if ((p >> 24) == 0u) continue;
+            ++occ;
+            const uint32_t r = a[y * 256 + x + 1], d = a[(y + 1) * 256 + x];
+            if ((r >> 24) != 0u) ex += canon_px_sad(p, r);
+            if ((d >> 24) != 0u) ey += canon_px_sad(p, d);
         }
     }
-    const uint64_t n_int = static_cast<uint64_t>(256 - 2 * kB) * static_cast<uint64_t>(256 - 2 * kB);
-    return ex >= n_int * 2u && ey >= n_int * 2u;
+    return occ >= kCanonMinOccupiedPx && ex >= occ * kCanonEnergyPerPx && ey >= occ * kCanonEnergyPerPx;
 }
 inline SnapProbe classify_snap_probe(const uint32_t* a, const uint32_t* px1, const uint32_t* py1, const uint32_t* ph,
                                      int8_t& out_sign_x, int8_t& out_sign_y) noexcept {
@@ -1283,20 +1291,64 @@ inline CanonAuditResult canon_audit_overlap(const uint32_t* a, uint32_t a_stride
     r.ok = (r.bad * 1000u <= r.compared);
     return r;
 }
-// Phase-class audit: the SAD at the claimed shift must be lower than at +-1 px on both axes. `b` holds a
-// (w + 2) x (h + 2) window around the claimed position (b(1, 1) aligned with a(0, 0)).
+// Phase-class audit (tri-state). The SADs at the claimed shift and at +-1 px on each axis, plus the texture energy of
+// `a` along each axis, are aggregated over EVERY overlapping tile pair of the strip before any verdict:
+//   * no texture on either axis (flat / transparent overlap), or sad_00 == 0 with flat neighbours -> Inconclusive;
+//   * an axis with real texture energy must have sad_00 < min(sad_-1, sad_+1) (strict), else Fail;
+//   * an axis without texture must have sad_00 <= min(sad_-1, sad_+1), else Inconclusive (nothing to judge with);
+//   * otherwise Pass. A Fail latches the layer only after kCanonAuditFailLatch consecutive Fails (gp_canon3d.hpp).
+enum class CanonAuditVerdict : uint8_t { Pass = 0u, Inconclusive = 1u, Fail = 2u };
+static constexpr uint32_t kCanonAuditFailLatch = 2u;
+struct CanonPhaseAudit {
+    uint64_t sad00 = 0u, sad_px = 0u, sad_mx = 0u, sad_py = 0u, sad_my = 0u;
+    uint64_t ex = 0u, ey = 0u, occ = 0u, n = 0u;
+};
+// `b` holds a (w + 2) x (h + 2) window around the claimed position (b(1, 1) aligned with a(0, 0)); `a` must be readable
+// one pixel right of and below its w x h window (the gradient of the last column / row).
+inline void canon_audit_phase_accumulate(CanonPhaseAudit& acc, const uint32_t* a, uint32_t a_stride, const uint32_t* b,
+                                         uint32_t b_stride, int32_t w, int32_t h) noexcept {
+    if (!a || !b || w <= 0 || h <= 0) return;
+    for (int32_t y = 0; y < h; ++y) {
+        const uint32_t* ar  = a + static_cast<size_t>(y) * a_stride;
+        const uint32_t* ar1 = ar + a_stride;
+        const uint32_t* bm  = b + static_cast<size_t>(y) * b_stride;       // row y + 1 - 1
+        const uint32_t* b0  = bm + b_stride;                                // row y + 1
+        const uint32_t* bp  = b0 + b_stride;                                // row y + 1 + 1
+        for (int32_t x = 0; x < w; ++x) {
+            const uint32_t p = ar[x];
+            acc.sad00  += canon_px_sad(p, b0[x + 1]);
+            acc.sad_px += canon_px_sad(p, b0[x + 2]);
+            acc.sad_mx += canon_px_sad(p, b0[x]);
+            acc.sad_py += canon_px_sad(p, bp[x + 1]);
+            acc.sad_my += canon_px_sad(p, bm[x + 1]);
+            if ((p >> 24) != 0u) {
+                ++acc.occ;
+                if ((ar[x + 1] >> 24) != 0u) acc.ex += canon_px_sad(p, ar[x + 1]);
+                if ((ar1[x] >> 24) != 0u)    acc.ey += canon_px_sad(p, ar1[x]);
+            }
+            ++acc.n;
+        }
+    }
+}
+inline CanonAuditVerdict canon_audit_phase_verdict(const CanonPhaseAudit& acc) noexcept {
+    if (acc.n == 0u || acc.occ < 64u) return CanonAuditVerdict::Inconclusive;
+    const bool tex_x = acc.ex >= acc.occ * kCanonEnergyPerPx;
+    const bool tex_y = acc.ey >= acc.occ * kCanonEnergyPerPx;
+    if (!tex_x && !tex_y) return CanonAuditVerdict::Inconclusive;
+    const uint64_t min_x = std::min(acc.sad_px, acc.sad_mx), min_y = std::min(acc.sad_py, acc.sad_my);
+    if (acc.sad00 == 0u && min_x == 0u && min_y == 0u) return CanonAuditVerdict::Inconclusive;
+    if (tex_x && acc.sad00 >= min_x) return CanonAuditVerdict::Fail;
+    if (tex_y && acc.sad00 >= min_y) return CanonAuditVerdict::Fail;
+    if (!tex_x && acc.sad00 > min_x) return CanonAuditVerdict::Inconclusive;
+    if (!tex_y && acc.sad00 > min_y) return CanonAuditVerdict::Inconclusive;
+    return CanonAuditVerdict::Pass;
+}
+// Single-window form (tests / callers with one overlap): false only on a Fail.
 inline bool canon_audit_phase_class(const uint32_t* a, uint32_t a_stride, const uint32_t* b, uint32_t b_stride,
                                     int32_t w, int32_t h) noexcept {
-    if (!a || !b || w <= 0 || h <= 0) return true;
-    auto sad_at = [&](int32_t ox, int32_t oy) noexcept {
-        uint64_t s = 0u;
-        for (int32_t y = 0; y < h; ++y)
-            for (int32_t x = 0; x < w; ++x)
-                s += canon_px_sad(a[static_cast<size_t>(y) * a_stride + x], b[static_cast<size_t>(y + 1 + oy) * b_stride + (x + 1 + ox)]);
-        return s;
-    };
-    const uint64_t c = sad_at(0, 0);
-    return c < sad_at(1, 0) && c < sad_at(-1, 0) && c < sad_at(0, 1) && c < sad_at(0, -1);
+    CanonPhaseAudit acc{};
+    canon_audit_phase_accumulate(acc, a, a_stride, b, b_stride, w, h);
+    return canon_audit_phase_verdict(acc) != CanonAuditVerdict::Fail;
 }
 
 enum class NodeKind : uint8_t {
@@ -1903,6 +1955,9 @@ struct PageResolver {
     virtual void          pin_memo(PageRef ref) noexcept { (void)ref; }
     // memo_evictable: slots a reserve_memo of this plan may still take (free + not pinned this frame).
     virtual uint32_t      memo_evictable() const noexcept { return UINT32_MAX; }
+    // Required ResampleCS outputs (write-once / read-once when the transform animates): the pool recycles these
+    // ephemeral slots first instead of evicting persistent prefix / folder memos. Default: a plain reserve.
+    virtual PageRef       reserve_memo_ephemeral(ContentKey key) noexcept { return reserve_memo(key); }
     virtual ~PageResolver() = default;
 };
 
@@ -3783,7 +3838,7 @@ inline void compile_frame_parallel(
                         ++out_plan.memo_saves_dropped;
                         continue;
                     }
-                    const PageRef real_ref = resolver.reserve_memo(req.key);
+                    const PageRef real_ref = required ? resolver.reserve_memo_ephemeral(req.key) : resolver.reserve_memo(req.key);
                     if (real_ref.is_transparent()) {
                         if (required) {
                             out_plan.memo_exhausted      = true;
