@@ -944,6 +944,7 @@ inline bool flatten_stock_host_dock(
             }
 
             const size_t places_before = new_places.size();
+            const size_t views_before  = new_views.size();
             std::string root_row_key;
             flatten_nested_pwdock_recursive(
                 *item.dict,
@@ -959,6 +960,20 @@ inline bool flatten_stock_host_dock(
                 out_splits,
                 root_row_key
             );
+
+            // A legacy split row in the center dock may have nested the Command Bar booth: flattening lifts it out
+            // bare, which is exactly the phantom-duplicate-booth layout PWDock::OnDeserialize bails on. Re-wrap it
+            // in the stock 1-child PWDock so one pass yields a stock-valid (and idempotent) blob.
+            if (is_center_dock) {
+                for (size_t j = views_before; j < new_views.size(); ++j) {
+                    PwValue& v = new_views[j];
+                    if (is_pwbooth_value(v) && is_command_bar_pwbooth(*v.dict)) {
+                        const size_t pj = places_before + (j - views_before);
+                        const PwValue* slot_place = (has_places && pj < new_places.size()) ? &new_places[pj] : nullptr;
+                        v = wrap_command_bar_booth_in_stock_pwdock(v, slot_place);
+                    }
+                }
+            }
 
             // Distribute the outer split's true height H_row cleanly across its K flattened
             // booths so their vertical heights sum to H_row instead of leaking stale inner

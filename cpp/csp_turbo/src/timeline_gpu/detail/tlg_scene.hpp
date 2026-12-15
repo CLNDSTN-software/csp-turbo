@@ -136,8 +136,15 @@ struct PlayheadPrims {
 inline PlayheadPrims playhead_prims(const Cursor& c, const RulerKey& rk, const RECT& ruler_win, const RECT& ruler_dev,
                                     DpiScale s, CoordModel m) noexcept {
     PlayheadPrims p{};
-    const int32_t x0 = frame_to_px(c.frame, rk.fw) - rk.sx;
-    const int32_t x1 = frame_to_px(c.frame + 1.0, rk.fw) - rk.sx;
+    // FTP(frame) - sx in 64-bit, saturated to +-2^26 logical px (never reached by a real timeline: 100k frames at
+    // 200 px/frame is 2e7): a NaN / Inf / huge frame (FTP -> INT32_MIN) or a garbage sx can never wrap into a
+    // negative-width span, and dpi_round_i() of the result stays in int32 at 1000% DPI.
+    auto sat = [](int64_t v) noexcept {
+        constexpr int64_t kLim = int64_t{ 1 } << 26;
+        return static_cast<int32_t>(v < -kLim ? -kLim : (v > kLim ? kLim : v));
+    };
+    const int32_t x0 = sat(static_cast<int64_t>(frame_to_px(c.frame, rk.fw)) - rk.sx);
+    const int32_t x1 = sat(static_cast<int64_t>(frame_to_px(c.frame + 1.0, rk.fw)) - rk.sx);
     p.y0 = ruler_dev.top;
     p.y1 = ruler_dev.bottom;
     int32_t lx = 0, lw = 0;
