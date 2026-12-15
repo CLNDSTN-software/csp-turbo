@@ -326,7 +326,7 @@ struct TurboConfigExt {
     // v1.0.4 Experimental (Performance / Animation playback): render details pill beside CSP's playback FPS box
     // (render mode, frame time, LOD / tiles / Proof / VRAM). Appended strictly at the tail (not in the Gen-0 signature).
     bool     exp_fps_render_details         = true;
-    uint32_t fps_details_refresh_ms         = 250u;         // 50..2000 ms display update cadence (keeps text readable)
+    uint32_t fps_details_refresh_ms         = 400u;         // 50..2000 ms display update cadence (keeps text readable)
     // v1.0.3 Experimental (Performance / Canvas and viewport): Wider double-tap to reset rotation while the
     // Rotate tool is active (R or Shift+Space). Appended strictly at the tail (not in the Gen-0 signature).
     uint8_t  exp_rotate_double_tap_reset    = 1;            // 1=ON (experimental default), 0=OFF
@@ -1264,7 +1264,7 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.exp_remember_timeline_view     = GetPrivateProfileIntW(L"csp_turbo", L"exp_remember_timeline_view", 1, ini_path) != 0;
     ext.exp_fps_render_details         = GetPrivateProfileIntW(L"csp_turbo", L"exp_fps_render_details", 1, ini_path) != 0;
     ext.fps_details_refresh_ms         = static_cast<uint32_t>(std::clamp<int>(
-        GetPrivateProfileIntW(L"csp_turbo", L"fps_details_refresh_ms", 250, ini_path), 50, 2000));
+        GetPrivateProfileIntW(L"csp_turbo", L"fps_details_refresh_ms", 400, ini_path), 50, 2000));
     ext.exp_rotate_double_tap_reset    = GetPrivateProfileIntW(L"csp_turbo", L"exp_rotate_double_tap_reset", 1, ini_path) != 0 ? 1u : 0u;
     ext.rotate_double_tap_radius_px    = std::clamp<int>(static_cast<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"rotate_double_tap_radius_px", 36, ini_path)), 8, 120);
