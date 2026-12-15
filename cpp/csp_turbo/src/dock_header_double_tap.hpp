@@ -225,13 +225,24 @@ inline HeaderLookup find_header_at(const HeaderCandidate* cands, size_t n, int32
 }
 
 // A collapsed side column's thin strip replaces its header rect only when it is a plausible
-// strip: same left/right edges as the header (within 2 px), no wider than 40 px, and taller.
+// strip: same left/right edges as the header (within 2 px), no wider than 64 px (up to 300%+ DPI), and taller.
 constexpr bool expand_collapsed_strip(const RectI& header, const RectI& strip) noexcept {
     if (strip.empty() || header.empty()) return false;
     const int32_t dl = strip.left - header.left;
     const int32_t dr = strip.right - header.right;
-    return dl >= -2 && dl <= 2 && dr >= -2 && dr <= 2 && strip.width() <= 40 &&
+    return dl >= -2 && dl <= 2 && dr >= -2 && dr <= 2 && strip.width() <= 64 &&
            strip.top <= header.top && strip.bottom > header.bottom;
+}
+
+// A collapsed bottom dock (state 3) shrinks to a thin horizontal strip whose left
+// PWBoothDragBar (~20 px) is covered by its chevron button: expand the hit rect to the
+// whole horizontal strip so double-tapping anywhere along it expands the dock back.
+constexpr bool expand_collapsed_bottom_strip(const RectI& header, const RectI& strip) noexcept {
+    if (strip.empty() || header.empty()) return false;
+    const int32_t dt = strip.top - header.top;
+    const int32_t db = strip.bottom - header.bottom;
+    return dt >= -6 && dt <= 6 && db >= -6 && db <= 6 && strip.height() <= 64 &&
+           strip.left <= header.left + 2 && strip.right > header.right;
 }
 
 constexpr int64_t dist_sq(int32_t ax, int32_t ay, int32_t bx, int32_t by) noexcept {
@@ -431,6 +442,7 @@ public:
 
     bool armed() const noexcept { return det_.armed() || swallow_; }
     bool swallowing() const noexcept { return swallow_; }
+    bool swallow_up_seen() const noexcept { return swallow_up_seen_; }
     const DoubleTapDetector& detector() const noexcept { return det_; }
 
     uint64_t first_taps() const noexcept { return first_taps_; }
@@ -498,6 +510,33 @@ inline bool classify_input_msg(UINT m, WPARAM wp, InputKind& out_kind) noexcept 
     }
 }
 
+// Docked CSP headers are windowless PWViews drawn directly inside CSP's top-level frame
+// (WS_CHILD == 0), while canvas child viewports and docked Turbo panels are WS_CHILD HWNDs.
+// Skipping WS_CHILD keeps canvas strokes zero-cost without blocking main-frame dock headers.
+inline bool should_skip_hwnd_for_headers(HWND hwnd) noexcept {
+    if (!hwnd) return false;
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) != 0;
+}
+
+// Extracts physical screen coordinates for mouse, Windows Ink (WM_POINTER*), and Wintab messages.
+inline POINT extract_msg_screen_point(const MSG* msg, InputKind kind) noexcept {
+    POINT pt = msg->pt;
+    const UINT m = msg->message;
+    if (m == 0x0246u || m == 0x0247u || m == 0x0245u) {
+        const POINT lp{ static_cast<int16_t>(LOWORD(msg->lParam)),
+                        static_cast<int16_t>(HIWORD(msg->lParam)) };
+        if (lp.x != 0 || lp.y != 0) return lp;
+    }
+    if (kind == InputKind::Move && m == 0x7FF0u) {
+        POINT cp{};
+        if (GetCursorPos(&cp)) pt = cp; // WT_PACKET carries no screen point
+    } else if (pt.x == 0 && pt.y == 0) {
+        POINT cp{};
+        if (GetCursorPos(&cp)) pt = cp;
+    }
+    return pt;
+}
+
 // ----------------------------------------------------------------------------
 // 4. Live engine (CSP memory + native calls, UI thread only)
 // ----------------------------------------------------------------------------
@@ -551,8 +590,7 @@ public:
 
     // Called from CSP's PreTranslateMessage on the UI thread. Returns true when the
     // message is consumed (second tap of a double tap and its duplicates only).
-    // canvas_hwnd: CSP's canvas window; presses there skip header lookup entirely.
-    bool handle_pretranslate_msg(const MSG* msg, bool enabled, HWND canvas_hwnd = nullptr) noexcept {
+    bool handle_pretranslate_msg(const MSG* msg, bool enabled) noexcept {
         if (!msg) return false;
         const bool live = enabled && enabled_.load(std::memory_order_acquire) && verified_ && base_ != 0;
         if (!live) {
@@ -567,23 +605,22 @@ public:
         }
         InputKind kind = InputKind::Move;
         if (!classify_input_msg(m, msg->wParam, kind)) return false;
+        // Consume Tap 2's in-flight Wintab packets while the pen is still lifting right after
+        // collapse so they never leave a stray dab on the newly uncovered canvas underneath.
+        if (kind == InputKind::Move && m == 0x7FF0u && core_.swallowing() && !core_.swallow_up_seen()) {
+            return true;
+        }
         // Zero work for moves unless a tap is pending (keeps canvas strokes untouched).
         if (kind == InputKind::Move && !core_.detector().pressed()) return false;
 
-        POINT pt = msg->pt;
-        if (kind == InputKind::Move && m == 0x7FF0u) {
-            POINT cp{};
-            if (GetCursorPos(&cp)) pt = cp; // WT_PACKET carries no screen point
-        } else if (pt.x == 0 && pt.y == 0) {
-            POINT cp{};
-            if (GetCursorPos(&cp)) pt = cp;
-        }
+        const POINT pt = extract_msg_screen_point(msg, kind);
         const uint64_t now = GetTickCount64();
+        const bool is_child_hwnd = should_skip_hwnd_for_headers(msg->hwnd);
 
         size_t usable_n = cand_n_;
         if (kind == InputKind::Down && !core_.swallowing()) {
-            if (canvas_hwnd && msg->hwnd == canvas_hwnd) {
-                usable_n = 0; // canvas press: never a header, no lookup
+            if (is_child_hwnd) {
+                usable_n = 0; // child canvas viewport / docked plugin HWND: never a CSP dock header
             } else {
                 refresh_candidates_for_down(pt, now);
                 usable_n = cand_n_;
@@ -598,7 +635,11 @@ public:
             }
         }
         const CoreDecision d = core_.on_input(kind, pt.x, pt.y, now, cands_, usable_n, true);
-        if (!d.fire) return d.consume;
+        if (!d.fire) {
+            // Invalidate geometry cache after non-child releases (e.g. stock chevron click / dock drag).
+            if (kind == InputKind::Up && !is_child_hwnd) cache_t_ = 0ULL;
+            return d.consume;
+        }
 
         bool ok = false;
         if (d.cand_index >= 0 && static_cast<size_t>(d.cand_index) < cand_n_ && d.toggle.valid()) {
@@ -739,7 +780,7 @@ private:
                                     void* bar = *reinterpret_cast<void* const*>(
                                         reinterpret_cast<const uint8_t*>(booth) + off::kOwnerHeaderSp);
                                     if (vt_is(bar, vt_booth_bar)) {
-                                        add_candidate_seh(bar, nullptr, HeaderKind::BoothBar, out_n);
+                                        add_candidate_seh(bar, booth, HeaderKind::BoothBar, out_n);
                                     }
                                 }
                                 void* up = parent_of(booth);
@@ -817,7 +858,7 @@ private:
         return result;
     }
 
-    // owner: the PWDockContainer for DockColumn headers (nullptr for bottom strips).
+    // owner: PWDockContainer for DockColumn headers, PWBooth for bottom BoothBar strips.
     void add_candidate_seh(void* bar, void* owner, HeaderKind kind, size_t& io_n) noexcept {
         if (io_n >= kMaxCandidates) return;
         const uint64_t id = reinterpret_cast<uint64_t>(bar);
@@ -838,11 +879,14 @@ private:
             c.kind  = kind;
             c.state = state;
             if (!view_screen_rect_seh(bar, c.bar) || c.bar.width() < kMinHeaderPx || c.bar.height() < kMinHeaderPx) return;
-            // A collapsed side column (state 3) is a thin strip whose 20 px header is entirely the
-            // chevron button: the whole strip is its "collapsed bar" (its tab bar is hidden there).
+            // A collapsed side column or collapsed bottom dock (state 3) shrinks to a thin strip
+            // whose drag bar is covered by the chevron button: expand to the whole strip rect.
             RectI strip{};
             if (kind == HeaderKind::DockColumn && state == 3 && owner &&
                 view_screen_rect_seh(owner, strip) && expand_collapsed_strip(c.bar, strip)) {
+                c.bar = strip;
+            } else if (kind == HeaderKind::BoothBar && state == 3 && owner &&
+                       view_screen_rect_seh(owner, strip) && expand_collapsed_bottom_strip(c.bar, strip)) {
                 c.bar = strip;
             }
             for (int i = 0; i < kButtonSlots; ++i) {

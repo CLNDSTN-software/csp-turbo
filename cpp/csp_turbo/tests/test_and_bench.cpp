@@ -34013,6 +34013,30 @@ static int run_double_tap_header_collapse_tests() {
         CoreDecision d = core.on_input(K::Down, 12, 604, 7180, &col, 1, true);
         chk(d.fire && d.toggle.button == HeaderButton::Collapse && d.toggle.new_state == 1,
             "T1c double tap on the collapsed strip expands the column (3 -> 1)");
+        // 300% DPI collapsed side column (~42 px wide) also accepted (<= 64 px)
+        chk(expand_collapsed_strip(RectI{ 5, 0, 47, 60 }, RectI{ 5, 0, 47, 1871 }),
+            "T1c HiDPI 300% collapsed column strip (42 px) accepted");
+    }
+    // T1d: collapsed bottom dock (PWBoothDragBar state 3) expands via its horizontal strip
+    {
+        const RectI hdr{ 0, 1898, 20, 1916 };
+        const RectI bstrip{ 0, 1897, 2400, 1917 };
+        chk(expand_collapsed_bottom_strip(hdr, bstrip), "T1d thin collapsed bottom strip accepted");
+        chk(!expand_collapsed_bottom_strip(RectI{ 0, 1322, 20, 1916 }, RectI{ 0, 1322, 2400, 1916 }),
+            "T1d expanded tall bottom dock rejected");
+        chk(!expand_collapsed_bottom_strip(hdr, RectI{ 0, 1850, 2400, 1870 }),
+            "T1d vertically misaligned bottom strip rejected");
+        HeaderCandidate bot{};
+        bot.id = 0xF100; bot.kind = HeaderKind::BoothBar; bot.state = 3;
+        bot.bar = bstrip;
+        bot.btn[0] = hdr; bot.btn_vis[0] = true;
+        chk(classify_header_point(bot, 10, 1906) == HeaderHit::Button, "T1d left chevron stays excluded");
+        chk(classify_header_point(bot, 600, 1906) == HeaderHit::Bar, "T1d horizontal collapsed bottom strip is hit");
+        DoubleTapHeaderCore core;
+        core.on_input(K::Down, 600, 1906, 7500, &bot, 1, true);
+        CoreDecision d = core.on_input(K::Down, 604, 1907, 7680, &bot, 1, true);
+        chk(d.fire && d.toggle.button == HeaderButton::Collapse && d.toggle.new_state == 1,
+            "T1d double tap on collapsed bottom strip expands the bottom dock (3 -> 1)");
     }
     // T2: outside radius, expired window, hardware bounce
     {
@@ -34141,8 +34165,25 @@ static int run_double_tap_header_collapse_tests() {
         chk(classify_input_msg(WM_RBUTTONDOWN, 0, k) && k == K::Cancel, "T8 right press cancels");
         chk(classify_input_msg(WM_KEYDOWN, VK_ESCAPE, k) && k == K::Cancel, "T8 Esc cancels");
         chk(!classify_input_msg(WM_KEYDOWN, 'A', k) && !classify_input_msg(WM_PAINT, 0, k), "T8 other messages ignored");
+        // T8b: Windows Ink WM_POINTER* lParam screen coordinate extraction (incl. negative multi-monitor coords)
+        MSG pm{};
+        pm.message = 0x0246u; // WM_POINTERDOWN
+        pm.pt = POINT{ 999, 999 }; // stale msg->pt must be overridden by lParam
+        const int16_t neg_x = -320;
+        const int16_t pos_y = 48;
+        pm.lParam = MAKELPARAM(static_cast<uint16_t>(neg_x), static_cast<uint16_t>(pos_y));
+        const POINT extracted = extract_msg_screen_point(&pm, K::Down);
+        chk(extracted.x == -320 && extracted.y == 48, "T8b WM_POINTERDOWN extracts signed screen coords from lParam");
+        // T8c: swallow_up_seen gates post-fire Wintab packet consumption strictly until pen lift
+        DoubleTapHeaderCore swc;
+        swc.on_input(K::Down, 200, 10, 105000, cands, kN, true);
+        swc.on_input(K::Down, 200, 10, 105150, cands, kN, true);
+        swc.on_fire_result(true, 105150);
+        chk(swc.swallowing() && !swc.swallow_up_seen(), "T8c post-fire swallow starts with swallow_up_seen=false");
+        swc.on_input(K::Up, 200, 10, 105200, cands, kN, true);
+        chk(swc.swallow_up_seen(), "T8c swallow_up_seen flips true on Tap 2 release");
     }
-    // T9: live engine without a verified CSP binary stays fully stock
+    // T9: live engine without a verified CSP binary stays fully stock + HWND filter regression check
     {
         auto eng = std::make_unique<csp_turbo::DockHeaderDoubleTapEngine>();
         eng->init(0);
@@ -34155,6 +34196,25 @@ static int run_double_tap_header_collapse_tests() {
         eng->on_settings_changed(false);
         chk(!eng->handle_pretranslate_msg(&m, false) && !eng->stats().enabled, "T9 OFF engine is a pure pass-through");
         eng->shutdown();
+
+        // T9b: Top-level main frame (where all docked headers live) MUST NOT be skipped;
+        // WS_CHILD canvas viewports and docked plugin panels MUST be skipped.
+        wchar_t cls_name[64]{};
+        std::swprintf(cls_name, 64, L"CspTurboDblTapTest_%p", static_cast<const void*>(eng.get()));
+        WNDCLASSW wc{};
+        wc.lpfnWndProc   = DefWindowProcW;
+        wc.hInstance     = GetModuleHandleW(nullptr);
+        wc.lpszClassName = cls_name;
+        const ATOM atom = RegisterClassW(&wc);
+        HWND top_h   = atom ? CreateWindowExW(0, cls_name, L"", WS_POPUP, 0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr) : nullptr;
+        HWND child_h = top_h ? CreateWindowExW(0, cls_name, L"", WS_CHILD, 0, 0, 50, 50, top_h, nullptr, wc.hInstance, nullptr) : nullptr;
+        chk(top_h != nullptr && child_h != nullptr, "T9b created hidden top-level and child test HWNDs");
+        chk(!should_skip_hwnd_for_headers(nullptr), "T9b nullptr HWND not skipped");
+        chk(!should_skip_hwnd_for_headers(top_h), "T9b top-level frame HWND (hosting docked headers) is NOT skipped");
+        chk(should_skip_hwnd_for_headers(child_h), "T9b WS_CHILD canvas/panel HWND IS skipped");
+        if (child_h) DestroyWindow(child_h);
+        if (top_h)   DestroyWindow(top_h);
+        if (atom)    UnregisterClassW(cls_name, wc.hInstance);
     }
     // T10: config default ON, INI round-trip, ABI tail placement, repo INI default
     {
@@ -37074,6 +37134,13 @@ int main(int argc, char** argv) {
             std::printf(flt == 0 ? "ALL LIGHT TABLE SELECT LAYER TESTS PASSED\n" : "LIGHT TABLE SELECT LAYER: %d failures\n", flt);
             pool.shutdown();
             return flt == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--header-collapse") == 0) { // Double-Tap Header Bar Collapse suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fhc = report_suite_fails("run_double_tap_header_collapse_tests", run_double_tap_header_collapse_tests());
+            std::printf(fhc == 0 ? "ALL HEADER COLLAPSE TESTS PASSED\n" : "HEADER COLLAPSE: %d failures\n", fhc);
+            pool.shutdown();
+            return fhc == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--panel-space-pan") == 0) { // Hold Space to Scroll in CSP-Turbo panels suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);

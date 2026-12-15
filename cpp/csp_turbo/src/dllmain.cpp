@@ -13726,8 +13726,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         if (g_dock_header_dbltap.handle_pretranslate_msg(
                 msg,
                 g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
-                    g_cfg_ext.exp_double_tap_header_collapse != 0,
-                reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)))) {
+                    g_cfg_ext.exp_double_tap_header_collapse != 0)) {
             return 1;
         }
         // Feature 8 & 8b (Experimental): Playback Mouse Clicks & Scrubbing on canvas
