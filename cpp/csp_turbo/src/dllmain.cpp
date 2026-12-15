@@ -3732,6 +3732,8 @@ static bool is_csp_foreground() {
 
 static HWND resolve_csp_owner_hwnd() noexcept;
 
+static void fps_hud_release_resources() noexcept; // FPS Render Details readout fonts + glyph runs
+
 // Per-generation Stock Mode UI sync state (ZERO ABI impact on HotReloadHostContext!)
 static uint32_t g_stock_hidden_palettes_mask = 0u; // bit0=Studio, bit1=MyActions, bit2=History, bit3=Redo
 static bool     g_applied_ui_live_state      = true;
@@ -3909,6 +3911,7 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
         if (HWND dh = g_d3d11_presenter.active_hwnd()) {
             if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
                 g_d3d11_presenter.shutdown(true);
+                fps_hud_release_resources(); // Stock Mode: readout fonts + glyph runs (UI thread)
             } else if (IsWindow(dh)) {
                 InvalidateRect(dh, nullptr, FALSE);
             }
@@ -10081,6 +10084,7 @@ static void gen_cb_on_deactivate() {
     g_gpu_playback.release_all(g_d3d11_presenter, false);
     g_composition_host.unmount_all(false);
     g_d3d11_presenter.shutdown(false);
+    fps_hud_release_resources();
     g_gpu_bicubic.shutdown(false);
     g_redo_recovery.shutdown_release_all();
     sf::fill::smart::clearSmartFillScratchPool();
@@ -11101,11 +11105,12 @@ static int32_t __fastcall detour_pwoff_composite_rect(
 // FPS Render Details (v1.0.4, Experimental / Performance -> Animation playback)
 //   PWCanvasView::OnDraw (0x142AD8AC0) draws CSP's playback readout AFTER CanvasViewRenderer::Paint:
 //     1. PWOffscreen::FillRect  grey pill RGBA(0x66, 0x66, 0x66, 0xAA)   -> captured below
-//     2. PWFont::DrawTextCore   white "%0.1f fps" text inside that pill   -> details drawn right after it
-//   The details pill sits flush LEFT of CSP's pill with CSP's own font, colors and padding. GPU frames
-//   record it on the D3D11 overlay (pill above guides, text above pills); CPU frames draw it with CSP's
-//   own FillRect / DrawTextCore trampolines onto window_off. Nothing is drawn when CSP's readout is off,
-//   in Stock Mode, or when the option is unchecked.
+//     2. PWFont::DrawTextCore   white "%0.1f fps" text inside that pill   -> replaced by our readout
+//   While the option is on, one opaque, high-contrast readout ([details] | mode | ms | fps, Segoe UI) is
+//   anchored to the bottom-right corner of CSP's pill and covers it; CSP's own text is not drawn (its FPS
+//   value is parsed and re-drawn on our cadence). GPU frames record rects + text sprites on the D3D11
+//   overlay; CPU frames draw the same rects and cached glyph coverage runs through CSP's own FillRect.
+//   Stock Mode or the option off: nothing is captured or intercepted, CSP's readout is 100 % stock.
 // ============================================================================
 struct FpsPillCapture {
     void*    off   = nullptr;
@@ -11128,30 +11133,45 @@ static thread_local uint64_t              tl_fps_prev_reuses      = 0;
 static thread_local uint64_t              tl_fps_prev_tiles       = 0;
 static thread_local uint64_t              tl_fps_prev_mat_calls   = 0;
 static thread_local uint64_t              tl_fps_prev_e82_tick    = 0;
-// Fitted layout cache: re-measure only when the shown text, CSP's pill, font or the clip changes.
-struct FpsDetailsLayout {
+// Readout layout cache: rebuilt only when the shown values, CSP's pill, the clip, theme or scale change
+// (or a width latch has a shrink due).
+struct FpsHudLayoutKey {
     uint64_t gen = 0;
-    int32_t  fps_rc[4]{};
+    int32_t  pill[4]{};
     int32_t  clip[4]{};
-    float    fps_x = 0.0f;
-    int32_t  flags1 = 0, flags2 = 0, is_vert = 0;
-    void*    gp_font = nullptr;
-    HFONT    hfont   = nullptr;
-    int32_t  fps_len = 0;
+    int32_t  primary_px = 0, secondary_px = 0;
+    bool     dark  = true;
     bool     valid = false;
-    bool     ok    = false;
-    fps_details::PillGeom geom{};
-    wchar_t  text[96]{};
-    int32_t  len = 0;
 };
-static thread_local FpsDetailsLayout tl_fps_layout{};
+static thread_local FpsHudLayoutKey             tl_fps_hud_key{};
+static thread_local fps_details::HudLayout      tl_fps_hud_layout{};
+static thread_local fps_details::HudLatches     tl_fps_hud_latch{};
+static thread_local fps_details::CpuBudget      tl_fps_hud_cpu{};
+static thread_local uint64_t                    tl_fps_hud_last_ms      = 0;
+static thread_local uint64_t                    tl_fps_hud_settings_sig = 0;
+static thread_local bool                        tl_fps_hud_saw_off      = false;
+static thread_local uint64_t                    tl_fps_hud_env_tick     = 0;
+static thread_local bool                        tl_fps_hud_env_dark     = true;
+static thread_local uint32_t                    tl_fps_hud_env_dpi      = 96u;
+// Canvas UI thread only (the only thread that draws CSP's readout); released in teardown after the
+// presenter shut down.
+static fps_details::HudFonts      g_fps_hud_fonts{};
+static fps_details::AlphaRunCache g_fps_hud_runs{};
 static std::atomic<uint64_t> g_fps_details_gpu_draws{0};
 static std::atomic<uint64_t> g_fps_details_cpu_draws{0};
 static std::atomic<uint64_t> g_fps_details_fit_fails{0};
 static std::atomic<uint64_t> g_fps_details_invalidates{0};
+static std::atomic<uint64_t> g_fps_hud_cpu_budget_trips{0};
+static std::atomic<uint64_t> g_fps_hud_cpu_last_us{0};
+static std::atomic<uint64_t> g_fps_hud_cpu_last_fills{0};
 
 static inline bool fps_details_enabled() noexcept {
     return fps_details::feature_active(g_live_enabled.load(std::memory_order_relaxed), g_cfg_ext.exp_fps_render_details);
+}
+
+static void fps_hud_release_resources() noexcept {
+    g_fps_hud_fonts.release();
+    g_fps_hud_runs.clear();
 }
 
 static void fps_details_capture_pill_seh(
@@ -11240,6 +11260,7 @@ struct FpsPaintProbe {
     explicit FpsPaintProbe(bool is_ui) noexcept {
         on = is_ui && fps_details_enabled();
         if (on) t0 = rb_qpc_now();
+        else if (is_ui) tl_fps_hud_saw_off = true; // settings changed: re-enabling starts the readout clean
     }
     ~FpsPaintProbe() noexcept {
         if (!on || skip) return;
@@ -11271,29 +11292,6 @@ static bool fps_details_read_off_size_seh(const void* off, int32_t& w, int32_t& 
         w = *reinterpret_cast<const int32_t*>(b + 0x60);
         h = *reinterpret_cast<const int32_t*>(b + 0x64);
         return w > 0 && h > 0 && w <= 65536 && h <= 65536;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-using FpsPWStrDefFn   = void*(__fastcall*)(void*);
-using FpsPWStrUtf16Fn = void(__fastcall*)(void*, const wchar_t*, int32_t);
-using FpsPWStrDtorFn  = void(__fastcall*)(void*);
-
-static bool fps_details_cpu_draw_seh(
-    void* font_impl, void* dst_off, const int32_t* pill_rc, const uint8_t* rgb, const uint8_t* alp,
-    float tx, float ty, const wchar_t* text, int32_t len, int32_t flags1, int32_t flags2,
-    const void* text_rgb, const void* text_alpha, const int32_t* text_clip,
-    FpsPWStrDefFn fn_def, FpsPWStrUtf16Fn fn_utf16, FpsPWStrDtorFn fn_dtor
-) noexcept {
-    __try {
-        g_orig_pwoff_fill_rect(dst_off, pill_rc, rgb, alp);
-        alignas(16) uint8_t pw_str[64]{};
-        fn_def(pw_str);
-        fn_utf16(pw_str, text, len);
-        g_orig_draw_text_core(font_impl, dst_off, tx, ty, pw_str, flags1, flags2, text_rgb, text_alpha, text_clip);
-        fn_dtor(pw_str);
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -11403,47 +11401,132 @@ static bool read_csp_draw_text_params_seh(
     }
 }
 
-// FPS Render Details: runs right after CSP's own "NN.N fps" text was drawn (GPU-recorded or CPU).
-// Builds (or reuses) the fitted one-line details string and draws its pill + text left of CSP's pill.
-static void fps_details_after_csp_text(
-    bool on_gpu, void* font_impl, void* dst_off, float x, float y,
-    int32_t flags1, int32_t flags2, const void* rgb_color, const void* alpha_color,
-    const CapturedDrawTextParams& cap
-) noexcept {
-    if (tl_in_fps_details || !tl_fps_pill.valid || tl_fps_pill.off != dst_off) return;
-    if (cap.is_vert != 0 || !fps_details::is_csp_fps_readout_text(cap.text, cap.len)) return;
-    const int32_t prc[4] = { tl_fps_pill.rc[0], tl_fps_pill.rc[1], tl_fps_pill.rc[2], tl_fps_pill.rc[3] };
+// True when cap is CSP's "NN.N fps" readout sitting inside the captured grey pill. Consumes the capture.
+static bool fps_hud_match_csp_readout(void* dst_off, float x, float y, const CapturedDrawTextParams& cap) noexcept {
+    if (!tl_fps_pill.valid || tl_fps_pill.off != dst_off) return false;
+    if (cap.is_vert != 0 || !fps_details::is_csp_fps_readout_text(cap.text, cap.len)) return false;
+    const int32_t* prc = tl_fps_pill.rc;
     if (!(x >= static_cast<float>(prc[0] - 2) && x <= static_cast<float>(prc[2] + 2) &&
           y >= static_cast<float>(prc[1] - 2) && y <= static_cast<float>(prc[3] + 2))) {
-        return; // text anchor is not inside the captured grey pill: not CSP's FPS readout
+        return false; // text anchor is not inside the captured grey pill: not CSP's FPS readout
     }
-    tl_fps_pill.valid = false; // one details pill per CSP readout
-    if (!fps_details_enabled()) return;
+    tl_fps_pill.valid = false; // one readout per CSP pill
     const uint64_t now = GetTickCount64();
-    if (now < tl_fps_pill.tick || (now - tl_fps_pill.tick) > 1000ULL) return;
+    return now >= tl_fps_pill.tick && (now - tl_fps_pill.tick) <= 1000ULL;
+}
+
+// CSP theme and the main view's DPI (GetDpiForWindow via GetProcAddress, 96 when unavailable), cached 1 s.
+static void fps_hud_refresh_env() noexcept {
+    const uint64_t now = GetTickCount64();
+    if (tl_fps_hud_env_tick != 0u && now >= tl_fps_hud_env_tick && (now - tl_fps_hud_env_tick) < 1000ULL) return;
+    tl_fps_hud_env_tick = now ? now : 1u;
+    tl_fps_hud_env_dark = query_csp_theme(reinterpret_cast<const uint8_t*>(g_exe_base)).is_dark;
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn s_get_dpi = reinterpret_cast<GetDpiForWindowFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    uint32_t dpi = 96u;
+    HWND const h = g_main_pw_hwnd.load(std::memory_order_acquire);
+    if (s_get_dpi && h) {
+        const UINT d = s_get_dpi(h);
+        if (d >= 96u && d <= 768u) dpi = d;
+    }
+    tl_fps_hud_env_dpi = dpi;
+}
+static bool     fps_hud_is_dark() noexcept { fps_hud_refresh_env(); return tl_fps_hud_env_dark; }
+static uint32_t fps_hud_dpi()     noexcept { fps_hud_refresh_env(); return tl_fps_hud_env_dpi; }
+
+// Settings changed (panel option round trip, Stock Mode toggle, refresh cadence): clear the sticky CPU
+// fallback, the width latches and the layout cache so the next readout starts clean.
+static void fps_hud_check_settings() noexcept {
+    const uint64_t sig = (g_stats.toggle_count.load(std::memory_order_relaxed) << 16) ^
+                         static_cast<uint64_t>(g_cfg_ext.fps_details_refresh_ms);
+    if (sig == tl_fps_hud_settings_sig && !tl_fps_hud_saw_off) return;
+    tl_fps_hud_settings_sig = sig;
+    tl_fps_hud_saw_off      = false;
+    tl_fps_hud_cpu.reset();
+    tl_fps_hud_latch.reset();
+    tl_fps_hud_key.valid    = false;
+}
+
+static bool fps_hud_draw_gpu(const fps_details::HudLayout& L, void* dst_off, const int32_t clip[4]) noexcept {
+    return fps_details::record_hud_gpu(g_d3d11_presenter, L, clip, dst_off,
+                                       g_fps_hud_fonts.primary, g_fps_hud_fonts.secondary);
+}
+
+// Cached glyph coverage runs for one readout text (built once from the presenter's GDI sprite).
+static const fps_details::AlphaRunCache::Entry* fps_hud_runs_for(const fps_details::HudText& t) noexcept {
+    const bool    prim = (t.font == fps_details::HudFont::Primary);
+    HFONT const   f    = prim ? g_fps_hud_fonts.primary : g_fps_hud_fonts.secondary;
+    const int32_t px   = prim ? g_fps_hud_fonts.primary_px : g_fps_hud_fonts.secondary_px;
+    if (!f) return nullptr;
+    return g_fps_hud_runs.get(t.text, t.len, t.font, px,
+        [f](const wchar_t* s, int32_t n, fps_details::HudFont, std::vector<uint8_t>& a8,
+            int32_t& w, int32_t& h, int32_t& ox, int32_t& oy) noexcept {
+            return g_d3d11_presenter.copy_text_sprite_coverage(s, n, f, a8, w, h, ox, oy);
+        });
+}
+
+// SEH leaf: rects + glyph runs through CSP's own FillRect trampoline (straight alpha, like the GPU blend).
+// Colours are stored the way CSP stores them: each channel replicated into a 32-bit lane (R@3, G@7, B@11, A@3).
+static int32_t fps_hud_draw_cpu_seh(const fps_details::HudLayout& L, void* dst_off, const int32_t clip[4],
+                                    const fps_details::AlphaRunCache::Entry* const* ents) noexcept {
+    __try {
+        return fps_details::draw_hud_cpu(L, clip,
+            [dst_off](const int32_t* r, fps_details::Rgb c, uint8_t a) noexcept -> bool {
+                alignas(16) uint32_t rgb[4] = { c.r * 0x01010101u, c.g * 0x01010101u, c.b * 0x01010101u, 0u };
+                alignas(16) uint32_t alp[4] = { a * 0x01010101u, 0u, 0u, 0u };
+                g_orig_pwoff_fill_rect(dst_off, r, rgb, alp);
+                return true;
+            },
+            [&L, ents](const fps_details::HudText& t) noexcept { return ents[&t - L.texts]; });
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// FPS Render Details: replaces CSP's own "NN.N fps" text (GPU-recorded or CPU-drawn) with our readout.
+// Returns true when the readout was drawn and CSP's text must NOT be drawn; any failure returns false so
+// CSP's stock text is drawn exactly as before.
+static bool fps_hud_try_draw(bool on_gpu, void* dst_off, float x, float y, const CapturedDrawTextParams& cap) noexcept {
+    if (tl_in_fps_details) return false;
+    if (!fps_details_enabled()) { tl_fps_hud_saw_off = true; return false; }
+    if (!fps_hud_match_csp_readout(dst_off, x, y, cap)) return false;
+    fps_hud_check_settings();
+    if (!fps_details::hud_should_replace(true, true, true, on_gpu, tl_fps_hud_cpu.tripped)) return false;
 
     struct ReentryGuard {
         ReentryGuard() noexcept  { tl_in_fps_details = true; }
         ~ReentryGuard() noexcept { tl_in_fps_details = false; }
     } reentry_guard;
     ScopedPureUiOverlayOp ui_scope;
+    const uint64_t now = GetTickCount64();
 
-    // 1. Feed the newest paint sample (once per paint) into the EMA / display cadence.
+    // New playback session (no readout for > 1 s): number slots and width latches start fresh.
+    if (tl_fps_hud_last_ms == 0u || now < tl_fps_hud_last_ms || (now - tl_fps_hud_last_ms) > 1000ULL) {
+        tl_fps_hud_latch.reset();
+        tl_fps_hud_key.valid = false;
+    }
+    tl_fps_hud_last_ms = now;
+
+    // 1. Feed the newest paint sample (once per paint) plus CSP's own FPS value into the smoother.
     if (tl_fps_sample_seq != tl_fps_consumed_seq && now >= tl_fps_sample_tick && (now - tl_fps_sample_tick) <= 1000ULL) {
         tl_fps_consumed_seq = tl_fps_sample_seq;
-        tl_fps_smoother.update(tl_fps_sample, now, g_cfg_ext.fps_details_refresh_ms);
+        fps_details::Sample s = tl_fps_sample;
+        s.fps_tenths = fps_details::parse_csp_fps_tenths(cap.text, cap.len);
+        tl_fps_smoother.update(s, now, g_cfg_ext.fps_details_refresh_ms);
     }
-    if (!tl_fps_smoother.has_display()) return;
+    if (!tl_fps_smoother.has_display() || !tl_fps_smoother.display().has_fps) return false;
 
     // 2. Viewport clip: GPU frames use the presented canvas clip, CPU frames the window_off bounds
     //    (narrowed by CSP's own clip when it is wider than the pill, i.e. a view clip).
+    const int32_t prc[4] = { tl_fps_pill.rc[0], tl_fps_pill.rc[1], tl_fps_pill.rc[2], tl_fps_pill.rc[3] };
     int32_t clip[4]{};
     if (on_gpu) {
         clip[0] = tl_gpu_vp.clip_x0; clip[1] = tl_gpu_vp.clip_y0;
         clip[2] = tl_gpu_vp.clip_x1; clip[3] = tl_gpu_vp.clip_y1;
     } else {
         int32_t ow = 0, oh = 0;
-        if (!fps_details_read_off_size_seh(dst_off, ow, oh)) return;
+        if (!fps_details_read_off_size_seh(dst_off, ow, oh)) return false;
         clip[0] = 0; clip[1] = 0; clip[2] = ow; clip[3] = oh;
     }
     if (cap.has_clip && cap.clip[0] < prc[0] && cap.clip[2] >= prc[2] &&
@@ -11451,71 +11534,73 @@ static void fps_details_after_csp_text(
         clip[0] = std::max(clip[0], cap.clip[0]); clip[1] = std::max(clip[1], cap.clip[1]);
         clip[2] = std::min(clip[2], cap.clip[2]); clip[3] = std::min(clip[3], cap.clip[3]);
     }
-    if (clip[2] <= clip[0] || clip[3] <= clip[1]) return;
+    if (clip[2] <= clip[0] || clip[3] <= clip[1]) return false;
 
-    // 3. Fit: drop trailing tokens until the pill fits left of CSP's pill inside the clip.
-    auto& lay = tl_fps_layout;
+    // 3. Scale (max of CSP's pill and the monitor DPI), Segoe UI pair, CSP theme.
+    const fps_details::HudMetrics m = fps_details::hud_metrics(prc[3] - prc[1], fps_hud_dpi());
+    if (!g_fps_hud_fonts.ensure(m.primary_px, m.secondary_px)) return false;
+    const bool dark = fps_hud_is_dark();
+
+    // 4. Layout: rebuilt only when something it depends on changed.
+    auto& k = tl_fps_hud_key;
     const bool same =
-        lay.valid && lay.gen == tl_fps_smoother.gen() &&
-        std::memcmp(lay.fps_rc, prc, sizeof(prc)) == 0 && std::memcmp(lay.clip, clip, sizeof(clip)) == 0 &&
-        lay.fps_x == x && lay.flags1 == flags1 && lay.flags2 == flags2 && lay.is_vert == cap.is_vert &&
-        lay.gp_font == cap.gp_font && lay.hfont == cap.hfont && lay.fps_len == cap.len;
+        k.valid && k.gen == tl_fps_smoother.gen() &&
+        std::memcmp(k.pill, prc, sizeof(prc)) == 0 && std::memcmp(k.clip, clip, sizeof(clip)) == 0 &&
+        k.primary_px == m.primary_px && k.secondary_px == m.secondary_px && k.dark == dark &&
+        !tl_fps_hud_latch.total.shrink_due(now) && !tl_fps_hud_latch.mode.shrink_due(now);
     if (!same) {
-        lay.valid = true;
-        lay.ok    = false;
-        lay.gen   = tl_fps_smoother.gen();
-        std::memcpy(lay.fps_rc, prc, sizeof(prc));
-        std::memcpy(lay.clip, clip, sizeof(clip));
-        lay.fps_x = x; lay.flags1 = flags1; lay.flags2 = flags2; lay.is_vert = cap.is_vert;
-        lay.gp_font = cap.gp_font; lay.hfont = cap.hfont; lay.fps_len = cap.len;
-        int32_t f0 = 0, fy0 = 0, f1 = 0, fy1 = 0;
-        if (g_d3d11_presenter.measure_overlay_text(cap.text, cap.len, flags1, flags2, cap.is_vert,
-                                                   cap.gp_font, cap.hfont, f0, fy0, f1, fy1)) {
-            const auto& disp = tl_fps_smoother.display();
-            for (int32_t tokens = fps_details::token_count(disp); tokens >= 1; --tokens) {
-                lay.len = fps_details::format(disp, tokens, fps_details::kDefaultMaxChars, lay.text, 96u);
-                if (lay.len <= 0) break;
-                int32_t o0 = 0, oy0 = 0, o1 = 0, oy1 = 0;
-                if (!g_d3d11_presenter.measure_overlay_text(lay.text, lay.len, flags1, flags2, cap.is_vert,
-                                                            cap.gp_font, cap.hfont, o0, oy0, o1, oy1)) {
-                    break;
-                }
-                lay.geom = fps_details::place_left_of(prc, x, f0, f1, o0, o1, clip);
-                if (lay.geom.ok) { lay.ok = true; break; }
-            }
-        }
-        if (!lay.ok) g_fps_details_fit_fails.fetch_add(1, std::memory_order_relaxed);
+        k.valid = true;
+        k.gen   = tl_fps_smoother.gen();
+        std::memcpy(k.pill, prc, sizeof(prc));
+        std::memcpy(k.clip, clip, sizeof(clip));
+        k.primary_px = m.primary_px; k.secondary_px = m.secondary_px; k.dark = dark;
+        using MeasureCtx = fps_details::HudPresenterMeasure<D3D11FlipPresenter, HFONT>;
+        MeasureCtx mctx{};
+        mctx.pres     = &g_d3d11_presenter;
+        mctx.fonts[0] = g_fps_hud_fonts.primary;
+        mctx.fonts[1] = g_fps_hud_fonts.secondary;
+        tl_fps_hud_layout = fps_details::layout_hud(
+            tl_fps_smoother.display(), fps_details::hud_theme(dark), m, g_fps_hud_fonts.fp, g_fps_hud_fonts.fs,
+            prc, clip, tl_fps_hud_latch, now, &MeasureCtx::fn, &mctx);
+        if (!tl_fps_hud_layout.ok) g_fps_details_fit_fails.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!lay.ok) return;
+    const fps_details::HudLayout& L = tl_fps_hud_layout;
+    if (!L.ok) return false;
 
-    const auto& g = lay.geom;
-    const int32_t pill_rc[4] = { g.x0, g.y0, g.x1, g.y1 };
-    const int32_t text_clip[4] = {
-        std::max(g.x0, clip[0]), std::max(g.y0, clip[1]), std::min(g.x1, clip[2]), std::min(g.y1, clip[3])
-    };
+    // 5a. GPU frame: overlay rects + text sprites, all or nothing.
     if (on_gpu) {
-        const bool rect_ok = g_d3d11_presenter.record_gpu_overlay_rect(
-            pill_rc[0], pill_rc[1], pill_rc[2], pill_rc[3],
-            tl_fps_pill.rgb[3], tl_fps_pill.rgb[7], tl_fps_pill.rgb[11], tl_fps_pill.alp[3], dst_off, true);
-        if (rect_ok && g_d3d11_presenter.record_gpu_overlay_text(
-                g.text_x, y, text_clip, lay.text, lay.len, flags1, flags2, cap.is_vert,
-                cap.gp_font, cap.hfont, cap.r, cap.g, cap.b, cap.a, dst_off)) {
-            g_fps_details_gpu_draws.fetch_add(1, std::memory_order_relaxed);
-        }
-        return;
+        if (!fps_hud_draw_gpu(L, dst_off, clip)) return false;
+        g_fps_details_gpu_draws.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
-    const FpsPWStrDefFn   s_fn_def   = g_sym_table.helper_fn<FpsPWStrDefFn>("PWString::CtorDefault");
-    const FpsPWStrUtf16Fn s_fn_utf16 = g_sym_table.helper_fn<FpsPWStrUtf16Fn>("PWString::AssignUtf16");
-    const FpsPWStrDtorFn  s_fn_dtor  = g_sym_table.helper_fn<FpsPWStrDtorFn>("PWString::Dtor");
-    if (!s_fn_def || !s_fn_utf16 || !s_fn_dtor || !g_orig_pwoff_fill_rect || !g_orig_draw_text_core) return;
-    if (fps_details_cpu_draw_seh(font_impl, dst_off, pill_rc, tl_fps_pill.rgb, tl_fps_pill.alp,
-                                 g.text_x, y, lay.text, lay.len, flags1, flags2, rgb_color, alpha_color, text_clip,
-                                 s_fn_def, s_fn_utf16, s_fn_dtor)) {
-        g_fps_details_cpu_draws.fetch_add(1, std::memory_order_relaxed);
-        if (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 || tl_play_start.active) {
-            tl_fps_cpu_pill_pending = true;
-        }
+
+    // 5b. CPU frame: cached coverage runs through CSP's FillRect, QPC-timed against the 800 us budget.
+    if (!g_orig_pwoff_fill_rect) return false;
+    const fps_details::AlphaRunCache::Entry* ents[fps_details::kHudMaxTexts]{};
+    for (int32_t i = 0; i < L.n_texts; ++i) {
+        ents[i] = fps_hud_runs_for(L.texts[i]);
+        if (!ents[i]) return false;
     }
+    uint64_t trips = 0u, us = 0u;
+    int32_t  fills = -1;
+    const bool drawn = fps_details::cpu_hud_budgeted_draw(tl_fps_hud_cpu, trips,
+        [&]() noexcept -> bool {
+            const uint64_t t0 = rb_qpc_now();
+            fills = fps_hud_draw_cpu_seh(L, dst_off, clip, ents);
+            const uint64_t t1 = rb_qpc_now();
+            us = rb_qpc_to_us(t1 >= t0 ? (t1 - t0) : 0ULL);
+            return fills >= 0;
+        },
+        [&]() noexcept -> uint64_t { return us; });
+    if (trips) g_fps_hud_cpu_budget_trips.fetch_add(trips, std::memory_order_relaxed);
+    g_fps_hud_cpu_last_us.store(us, std::memory_order_relaxed);
+    g_fps_hud_cpu_last_fills.store(fills >= 0 ? static_cast<uint64_t>(fills) : 0ULL, std::memory_order_relaxed);
+    if (!drawn) return false;
+    g_fps_details_cpu_draws.fetch_add(1, std::memory_order_relaxed);
+    if (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 || tl_play_start.active) {
+        tl_fps_cpu_pill_pending = true;
+    }
+    return true;
 }
 
 static void __fastcall detour_draw_overlay_text(
@@ -11557,30 +11642,36 @@ static void __fastcall detour_draw_overlay_text(
             ScopedPureUiOverlayOp ui_scope;
             CapturedDrawTextParams cap{};
             if (read_csp_draw_text_params_seh(font_impl, pw_str, rgb_color, alpha_color, clip_rc, cap)) {
+                // FPS Render Details: our readout replaces CSP's "NN.N fps" text on this GPU frame.
+                if (is_win_in_clip && tl_fps_pill.valid && tl_fps_pill.off == dst_off &&
+                    fps_hud_try_draw(true, dst_off, x, y, cap)) {
+                    return;
+                }
                 int32_t eff_clip[4] = { tl_gpu_vp.clip_x0, tl_gpu_vp.clip_y0, tl_gpu_vp.clip_x1, tl_gpu_vp.clip_y1 };
                 const int32_t* use_clip = cap.has_clip ? cap.clip : (is_win_in_clip ? eff_clip : nullptr);
                 if (g_d3d11_presenter.record_gpu_overlay_text(
                         x, y, use_clip, cap.text, cap.len, flags1, flags2, cap.is_vert,
                         cap.gp_font, cap.hfont, cap.r, cap.g, cap.b, cap.a, dst_off)) {
                     g_gpu_vp_ov_txts.fetch_add(1, std::memory_order_relaxed);
-                    if (tl_fps_pill.valid && tl_fps_pill.off == dst_off) {
-                        fps_details_after_csp_text(true, font_impl, dst_off, x, y, flags1, flags2, rgb_color, alpha_color, cap);
-                    }
                     return; // GPU renders viewport overlay text (e.g. "%0.1f fps") directly above the pill!
                 }
             }
         }
     }
-    g_orig_draw_text_core(font_impl, dst_off, x, y, pw_str, flags1, flags2, rgb_color, alpha_color, clip_rc);
-    // FPS Render Details (CPU / stock-render frames): CSP's readout went to window_off on the CPU, so
-    // the details pill does too, via the same FillRect / DrawTextCore trampolines (never re-enters this hook).
+    // FPS Render Details (CPU / stock-render frames): CSP's readout goes to window_off on the CPU, so ours
+    // does too, BEFORE (and instead of) CSP's text, via CSP's own FillRect trampoline (never re-enters this
+    // hook). Any failure, Stock Mode or the option off: CSP's own text, exactly as stock.
+    bool hud_drawn = false;
     if (tl_fps_pill.valid && tl_fps_pill.off == dst_off && !tl_in_fps_details &&
-        font_impl && pw_str && rgb_color && alpha_color &&
+        font_impl && pw_str && rgb_color && alpha_color && fps_details_enabled() &&
         GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
         CapturedDrawTextParams fps_cap{};
         if (read_csp_draw_text_params_seh(font_impl, pw_str, rgb_color, alpha_color, clip_rc, fps_cap)) {
-            fps_details_after_csp_text(false, font_impl, dst_off, x, y, flags1, flags2, rgb_color, alpha_color, fps_cap);
+            hud_drawn = fps_hud_try_draw(false, dst_off, x, y, fps_cap);
         }
+    }
+    if (!hud_drawn) {
+        g_orig_draw_text_core(font_impl, dst_off, x, y, pw_str, flags1, flags2, rgb_color, alpha_color, clip_rc);
     }
 }
 
@@ -15091,7 +15182,7 @@ static void write_wave_b_stats_file() noexcept {
                 const double r72_all = t72 ? (static_cast<double>(g_e72_present_us.load(std::memory_order_relaxed)) / (static_cast<double>(t72) * 1000.0)) : 0.0;
                 const double c72_lg  = l72 ? (static_cast<double>(g_e72_large_copy_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
                 const double r72_lg  = l72 ? (static_cast<double>(g_e72_large_pres_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
-                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ln_merge=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f | fps_details: gpu=%llu cpu=%llu fit_fail=%llu inval=%llu txt_cache=%llu/%llu\n",
+                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ln_merge=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f | fps_details: gpu=%llu cpu=%llu fit_fail=%llu inval=%llu cpu_trips=%llu cpu_us=%llu cpu_fills=%llu txt_cache=%llu/%llu\n",
                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_d3d11_presenter.active_hwnd())),
                     g_d3d11_presenter.query_dcomp_hz(),
                     static_cast<unsigned long long>(l72), c72_lg, r72_lg, c72_lg + r72_lg,
@@ -15121,6 +15212,9 @@ static void write_wave_b_stats_file() noexcept {
                     static_cast<unsigned long long>(g_fps_details_cpu_draws.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_fps_details_fit_fails.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_fps_details_invalidates.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_fps_hud_cpu_budget_trips.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_fps_hud_cpu_last_us.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_fps_hud_cpu_last_fills.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_d3d11_presenter.text_sprite_cache_hits()),
                     static_cast<unsigned long long>(g_d3d11_presenter.text_sprite_cache_hits() + g_d3d11_presenter.text_sprite_cache_misses()));
                 {
@@ -18843,6 +18937,7 @@ static void on_dll_process_detach(bool process_terminating) {
             g_gpu_playback.release_all(g_d3d11_presenter, false);
             comp_host_detach_under_loader_lock();
             g_d3d11_presenter.shutdown(false);
+            fps_hud_release_resources();
             g_gpu_bicubic.shutdown(false);
             g_guide_layer_cache.clear();
             g_layer_propset_fast.clear_cache();
@@ -18890,6 +18985,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_gpu_playback.release_all(g_d3d11_presenter, false);
         comp_host_detach_under_loader_lock();
         g_d3d11_presenter.shutdown(false);
+        fps_hud_release_resources();
         g_gpu_bicubic.shutdown(false);
         g_guide_layer_cache.clear();
         g_layer_propset_fast.clear_cache();

@@ -1518,6 +1518,29 @@ public:
         return hit_idx;
     }
 
+    // True when n_rects more rects and n_texts more texts can be recorded this frame (FPS readout HUD:
+    // all of it or nothing, so CSP's own text is recorded instead when the lists are full).
+    bool overlay_capacity(uint32_t n_rects, uint32_t n_texts) const noexcept {
+        return recorded_rects_.size() + n_rects <= kMaxGpuLines && recorded_texts_.size() + n_texts <= kMaxGpuTexts;
+    }
+
+    // 8-bit coverage of the cached GDI text sprite for (text, hfont) with flags 0 (CPU-frame FPS readout).
+    // Shares the LRU sprite cache with record_gpu_overlay_text; needs no D3D device. out_ox / out_oy are the
+    // sprite origin relative to the text anchor (GDI cell top-left).
+    bool copy_text_sprite_coverage(const wchar_t* text, int32_t len, HFONT hfont,
+                                   std::vector<uint8_t>& out_a8, int32_t& out_w, int32_t& out_h,
+                                   int32_t& out_ox, int32_t& out_oy) noexcept {
+        const uint32_t i = acquire_text_sprite(text, len, 0, 0, 0, nullptr, hfont);
+        if (i >= kTextSpriteCacheCap) return false;
+        const auto& sl = text_sprites_[i];
+        const size_t n = static_cast<size_t>(sl.w) * static_cast<size_t>(sl.h);
+        if (sl.w <= 0 || sl.h <= 0 || sl.bgra_pixels.size() < n * 4u) return false;
+        out_w = sl.w; out_h = sl.h; out_ox = sl.ox; out_oy = sl.oy;
+        out_a8.resize(n);
+        for (size_t p = 0u; p < n; ++p) out_a8[p] = sl.bgra_pixels[p * 4u + 3u];
+        return true;
+    }
+
     uint32_t recorded_overlay_text_count() const noexcept {
         return static_cast<uint32_t>(recorded_texts_.size());
     }
@@ -2996,7 +3019,7 @@ private:
     };
 
     static constexpr uint32_t kMaxGpuTexts        = 64u;
-    static constexpr uint32_t kTextSpriteCacheCap = 24u; // FPS readout + render details strings + guide labels
+    static constexpr uint32_t kTextSpriteCacheCap = 40u; // FPS readout HUD (<= 10 live + templates) + guide labels
 
     struct GpuTextSpriteSlot {
         uint64_t                  key_hash = 0ULL;

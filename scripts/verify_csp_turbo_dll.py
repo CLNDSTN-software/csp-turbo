@@ -105,6 +105,13 @@ def verify_source_guardrails(repo_root: Path) -> None:
         + "\n  ".join(local_path_hits)
     )
 
+    # Guardrail 3b: the FPS render readout header stays pure ASCII (no separator glyphs that decode only
+    # under /utf-8; the readout draws 1 px column rules instead).
+    fps_hdr = src_dir / "fps_render_details.hpp"
+    if fps_hdr.exists():
+        bad = [i for i, ln in enumerate(fps_hdr.read_bytes().splitlines(), 1) if any(c >= 0x80 for c in ln)]
+        assert not bad, "fps_render_details.hpp must be pure ASCII (non-ASCII bytes on lines " + ", ".join(map(str, bad[:10])) + ")"
+
     # Guardrail 4: Every Timeline UI draw detour (detour_tl_*_draw) in dllmain.cpp must enter ScopedPureUiOverlayOp
     # so UI offscreen writes never poison is_active_brush_stroke(), GPU dirty flags, or RunningFileHistory.
     dll_lines = (src_dir / "dllmain.cpp").read_text(encoding="utf-8").splitlines()

@@ -31348,10 +31348,15 @@ static int run_timeline_view_memory_tests() {
     return fails;
 }
 
-// FPS Render Details (v1.0.4, Experimental / Performance -> Animation playback)
+// FPS Render Details (v1.0.4, Experimental / Performance -> Animation playback): readable bottom-right
+// FPS / mode / ms readout. Pure unit checks, headless D3D11 WARP pixel readback, CPU run blitter against a
+// mock FillRect, CPU budget fallback and Stock Mode / option-off passthrough. Runs in the default suite
+// (--no-bench) and alone with --fps-hud.
 static int run_fps_render_details_tests() {
     using namespace fps_details;
+    std::printf("\n=== Running FPS Render Details (readable readout) Tests ===\n");
     int fails = 0;
+    int skips = 0;
     auto chk = [&](bool cond, const char* msg) {
         if (!cond) {
             std::printf("  [FAIL] FpsRenderDetails: %s\n", msg);
@@ -31359,238 +31364,798 @@ static int run_fps_render_details_tests() {
         }
     };
     auto is_fps = [](const wchar_t* s) { return is_csp_fps_readout_text(s, static_cast<int32_t>(std::wcslen(s))); };
+    auto parse = [](const wchar_t* s) { return parse_csp_fps_tenths(s, static_cast<int32_t>(std::wcslen(s))); };
     auto fmt = [](const Display& d, int32_t max_tokens = 99, int32_t max_chars = kDefaultMaxChars) {
-        wchar_t buf[128]{};
-        const int32_t n = format(d, max_tokens, max_chars, buf, 128u);
+        wchar_t buf[160]{};
+        const int32_t n = format(d, max_tokens, max_chars, buf, 160u);
         return std::wstring(buf, static_cast<size_t>(std::max(0, n)));
     };
-    const std::wstring D = L" · ";
+    auto ascii_only = [](const wchar_t* s) {
+        for (; s && *s; ++s) if (static_cast<uint32_t>(*s) >= 0x80u) return false;
+        return true;
+    };
+    const std::wstring D = L" | ";
 
-    // 1. CSP "%0.1f fps" readout detection
+    // 1. CSP "%0.1f fps" readout detection + parsing
     chk(is_fps(L"24.0 fps") && is_fps(L"120.0 fps") && is_fps(L"0.0 fps") && is_fps(L"59.9 fps"), "FPS readouts match");
-    chk(!is_fps(L"Layer 1") && !is_fps(L"100%") && !is_fps(L"24 fps") && !is_fps(L"24.00 fps") &&
-        !is_fps(L"fps") && !is_fps(L".0 fps") && !is_fps(L"24.0 FPS") && !is_fps(L"a4.0 fps") &&
-        !is_fps(L"24.0 fps ") && !is_fps(L"-1.0 fps") && !is_csp_fps_readout_text(nullptr, 8),
-        "UI labels never match");
+    const wchar_t* non_readouts[] = { L"Layer 1", L"100%", L"24 fps", L"24.00 fps", L"fps", L".0 fps", L"24.0 FPS",
+                                      L"a4.0 fps", L"24.0 fps ", L"-1.0 fps", L"" };
+    bool none_match = !is_csp_fps_readout_text(nullptr, 8) && parse_csp_fps_tenths(nullptr, 8) == -1;
+    for (const wchar_t* s : non_readouts) none_match = none_match && !is_fps(s) && parse(s) == -1;
+    chk(none_match, "UI labels never match and never parse");
+    chk(parse(L"23.5 fps") == 235 && parse(L"120.0 fps") == 1200 && parse(L"0.0 fps") == 0 && parse(L"59.9 fps") == 599,
+        "parse_csp_fps_tenths: 23.5 -> 235, 120.0 -> 1200");
+    std::printf("  [PASS] CSP readout detection + FPS parsing\n");
 
-    // 2. Formatter: GPU Play / Scrub (LOD1) / Pan (Reuse) / Proof / CPU
-    Display play{};
-    play.kind = RenderKind::GpuPlay; play.has_ms = true; play.ms = 1.4; play.has_tiles = true; play.tiles = 24u;
-    play.has_lod = true; play.lod = 0u; play.vram_mb = 112u;
-    const std::wstring s_play = fmt(play);
-    chk(s_play == L"GPU Play" + D + L"1.4 ms" + D + L"24 tiles" + D + L"LOD0" + D + L"VRAM 112MB", "GPU Play line");
-    chk(s_play.size() <= static_cast<size_t>(kDefaultMaxChars) && token_count(play) == 5, "GPU Play compact");
+    // 2. Labels, ASCII hygiene and the one-line log string (" | ")
+    {
+        chk(std::wstring(kind_label(RenderKind::CpuFallback)) == L"CPU Fallback" &&
+            std::wstring(kind_label(RenderKind::GpuVp)) == L"GPU View" &&
+            std::wstring(kind_label(RenderKind::GpuPlay)) == L"GPU Play" && std::wstring(kind_label(RenderKind::Cpu)) == L"CPU",
+            "mode labels: CPU Fallback / GPU View / GPU Play / CPU");
+        bool ascii = true;
+        for (int k = 0; k <= 6; ++k) ascii = ascii && ascii_only(kind_label(static_cast<RenderKind>(k)));
+        wchar_t b[64]{};
+        const double ms_vals[] = { 0.0, 0.25, 1.4, 9.95, 14.7, 99.9, 120.0, 1234.0 };
+        for (double v : ms_vals) {
+            fmt_ms_num(b, 64, v); ascii = ascii && ascii_only(b);
+            fmt_mat(b, 64, v);    ascii = ascii && ascii_only(b);
+        }
+        for (int32_t t : { 0, 9, 235, 1200, 99999 }) { fmt_fps_num(b, 64, t); ascii = ascii && ascii_only(b); }
+        for (uint32_t v : { 0u, 1u, 8u, 112u, 8888u, 12345u }) {
+            fmt_lod(b, 64, v); ascii = ascii && ascii_only(b);
+            fmt_vram(b, 64, v); ascii = ascii && ascii_only(b);
+            Display td{}; td.kind = RenderKind::GpuPlay; td.has_tiles = true; td.tiles = v;
+            fmt_tiles(b, 64, td); ascii = ascii && ascii_only(b);
+        }
+        Display full{};
+        full.kind = RenderKind::GpuPlay; full.has_ms = true; full.ms = 1.4; full.has_tiles = true; full.tiles = 24u;
+        full.has_lod = true; full.lod = 0u; full.vram_mb = 112u; full.proof = true; full.has_mat = true; full.mat_ms = 12.0;
+        full.has_fps = true; full.fps_tenths = 240;
+        const std::wstring line = fmt(full, 99, 200);
+        ascii = ascii && ascii_only(line.c_str());
+        chk(ascii, "every label, fmt_* output and format() line is pure ASCII");
+        chk(line == L"GPU Play" + D + L"1.4 ms" + D + L"24.0 fps" + D + L"24 tiles" + D + L"LOD 0" + D + L"Proof" + D +
+                    L"3D 12 ms" + D + L"VRAM 112 MB", "log line uses \" | \" separators");
+        chk(fmt(full, 3) == L"GPU Play" + D + L"1.4 ms" + D + L"24.0 fps" && fmt(full, 0) == L"GPU Play" &&
+            fmt(full).size() <= static_cast<size_t>(kDefaultMaxChars) && fmt(full).find(L"VRAM") == std::wstring::npos,
+            "log line keeps the mode first and drops trailing tokens to fit max_chars");
+        Display t1{}; t1.kind = RenderKind::GpuPlay; t1.has_tiles = true;
+        t1.tiles = 1u;     fmt_tiles(b, 64, t1); const std::wstring one(b);
+        t1.tiles = 48u;    fmt_tiles(b, 64, t1); const std::wstring many(b);
+        t1.tiles = 12300u; fmt_tiles(b, 64, t1); const std::wstring kilo(b);
+        t1.reuse = true;   fmt_tiles(b, 64, t1); const std::wstring reuse(b);
+        chk(one == L"1 tile" && many == L"48 tiles" && kilo == L"12.3k tiles" && reuse == L"Reuse", "tiles text");
+        fmt_ms_num(b, 64, 1.4);   const std::wstring m1(b);
+        fmt_ms_num(b, 64, 120.0); const std::wstring m2(b);
+        fmt_mat(b, 64, 4.5);      const std::wstring m3(b);
+        fmt_mat(b, 64, 12.0);     const std::wstring m4(b);
+        chk(m1 == L"1.4" && m2 == L"120" && m3 == L"3D 4.5 ms" && m4 == L"3D 12 ms", "ms / 3D text");
+        std::printf("  [PASS] Labels + ASCII hygiene + log line\n");
+    }
 
-    Display scrub = play;
-    scrub.kind = RenderKind::GpuScrub; scrub.ms = 2.0; scrub.tiles = 12u; scrub.lod = 1u; scrub.vram_mb = 0u;
-    chk(fmt(scrub) == L"GPU Scrub" + D + L"2.0 ms" + D + L"12 tiles" + D + L"LOD1", "GPU Scrub LOD1 line");
+    // 3. Colour tokens: primary / unit / fallback text >= 7:1, secondary >= 4.5:1, accents >= 3:1 (both themes)
+    {
+        bool ok = true;
+        double lowest_primary = 99.0;
+        for (const HudTheme* t : { &kHudDark, &kHudLight }) {
+            for (Rgb c : { t->primary, t->unit, t->fallback_text }) {
+                const double r = wcag_contrast(c, t->surface);
+                lowest_primary = std::min(lowest_primary, r);
+                ok = ok && r >= 7.0;
+            }
+            ok = ok && wcag_contrast(t->secondary, t->surface) >= 4.5;
+            for (Rgb c : { t->acc_gpu, t->acc_vp, t->acc_cpu, t->acc_fallback }) ok = ok && wcag_contrast(c, t->surface) >= 3.0;
+        }
+        chk(ok, "token contrast: text >= 7:1, secondary >= 4.5:1, accents >= 3:1");
+        chk(std::fabs(wcag_contrast(Rgb{255, 255, 255}, Rgb{0, 0, 0}) - 21.0) < 1e-6 &&
+            std::fabs(wcag_contrast(kHudDark.primary, kHudDark.surface) - 17.77) < 0.05, "WCAG contrast formula");
+        chk(&hud_theme(true) == &kHudDark && &hud_theme(false) == &kHudLight && kHudDark.surface == Rgb{0x16, 0x18, 0x1C} &&
+            kHudLight.surface == Rgb{0xF7, 0xF8, 0xFA}, "theme pick + opaque surfaces");
+        chk(accent_for(kHudDark, RenderKind::GpuPlay) == kHudDark.acc_gpu && accent_for(kHudDark, RenderKind::GpuVp) == kHudDark.acc_vp &&
+            accent_for(kHudDark, RenderKind::CpuFallback) == kHudDark.acc_fallback && accent_for(kHudDark, RenderKind::Cpu) == kHudDark.acc_cpu &&
+            mode_text_color(kHudLight, RenderKind::CpuFallback) == kHudLight.fallback_text &&
+            mode_text_color(kHudLight, RenderKind::GpuPlay) == kHudLight.primary, "accent + mode colour per kind");
+        std::printf("  [PASS] Colour tokens (lowest text contrast %.2f:1)\n", lowest_primary);
+    }
 
-    Display pan = play;
-    pan.kind = RenderKind::GpuPan; pan.ms = 0.3; pan.reuse = true; pan.vram_mb = 64u;
-    chk(fmt(pan) == L"GPU Pan" + D + L"0.3 ms" + D + L"Reuse" + D + L"LOD0" + D + L"VRAM 64MB", "GPU Pan Reuse line");
+    // 4. Metrics / scale
+    {
+        const HudMetrics a = hud_metrics(29, 96);
+        const HudMetrics b = hud_metrics(29, 144);
+        const HudMetrics c = hud_metrics(58, 96);
+        const HudMetrics e = hud_metrics(20, 96);
+        const HudMetrics z = hud_metrics(29, 0);
+        chk(a.s == 1.0 && a.h == 29 && a.primary_px == 15 && a.secondary_px == 12 && a.pad_x == 10 && a.border == 1,
+            "(29, 96): s 1, h 29, 15 / 12 px");
+        chk(b.s == 1.5 && b.h == 44 && b.primary_px == 23 && b.secondary_px == 18, "(29, 144): s 1.5, h 44");
+        chk(c.s == 2.0 && c.h == 58 && c.primary_px == 30 && c.border == 2, "(58, 96): s 2");
+        chk(e.s == 1.0 && e.h == 29, "(20, 96): h 29 (taller than CSP's pill, grows upward)");
+        chk(z.s == 1.0 && hud_metrics(400, 96).s == 4.0, "DPI 0 = 96, scale clamps to 4");
+        std::printf("  [PASS] Metrics / scale\n");
+    }
 
-    Display proof = play;
-    proof.ms = 1.6; proof.tiles = 30u; proof.proof = true;
-    const std::wstring s_proof = fmt(proof);
-    chk(s_proof == L"GPU Play" + D + L"1.6 ms" + D + L"30 tiles" + D + L"LOD0" + D + L"Proof" + D + L"VRAM 112MB" &&
-        s_proof.size() <= static_cast<size_t>(kDefaultMaxChars), "GPU Proof line");
-    Display mat = proof;
-    mat.mat_ms = 12.0;
-    const std::wstring s_mat = fmt(mat);
-    chk(s_mat == L"GPU Play" + D + L"1.6 ms" + D + L"30 tiles" + D + L"LOD0" + D + L"Proof" + D + L"3D 12 ms" &&
-        s_mat.size() <= static_cast<size_t>(kDefaultMaxChars), "max_chars drops trailing tokens (VRAM) first");
+    // 5. WidthLatch: grow now, shrink after 2000 ms to the widest value seen during the hold
+    {
+        WidthLatch w;
+        chk(w.update(100, 1000u) == 100 && w.update(140, 1010u) == 140, "grows at once");
+        chk(w.update(90, 2000u) == 140 && w.update(120, 2500u) == 140 && w.update(95, 3999u) == 140 &&
+            !w.shrink_due(3999u) && w.shrink_due(4000u), "holds 1999 ms");
+        chk(w.update(95, 4000u) == 120, "shrinks at 2000 ms to the widest value seen during the hold");
+        w.update(80, 5000u);
+        chk(w.update(130, 6000u) == 130 && w.update(130, 9000u) == 130, "a wider value during the hold cancels it");
+        WidthLatch w2;
+        w2.update(100, 0u);
+        chk(w2.update(50, 0u) == 100 && w2.update(50, 1999u) == 100 && w2.update(50, 2001u) == 50, "works from t = 0");
+        std::printf("  [PASS] WidthLatch\n");
+    }
 
-    Display cpu{};
-    cpu.kind = RenderKind::Cpu; cpu.has_ms = true; cpu.ms = 18.2;
-    chk(fmt(cpu) == L"CPU" + D + L"18.2 ms", "CPU line");
-    cpu.ms = 120.0;
-    chk(fmt(cpu) == L"CPU" + D + L"120 ms", "CPU >= 100 ms prints whole ms");
-    Display fb = cpu;
-    fb.kind = RenderKind::CpuFallback; fb.ms = 41.7;
-    chk(fmt(fb) == L"CPU (fallback)" + D + L"41.7 ms", "CPU fallback line");
-    chk(fmt(play, 2) == L"GPU Play" + D + L"1.4 ms" && fmt(play, 0) == L"GPU Play" && fmt(play, 99, 4) == L"GPU Play",
-        "token limit keeps the mode first");
-    Display vp{};
-    vp.kind = RenderKind::GpuVp; vp.has_ms = true; vp.ms = 0.25;
-    chk(fmt(vp) == L"GPU VP" + D + L"0.3 ms" || fmt(vp) == L"GPU VP" + D + L"0.2 ms", "GPU VP line");
-
-    // 3. Smoothing / cadence
+    // 6. Smoother v2
     {
         Smoother sm;
         Sample s{};
         s.kind = RenderKind::GpuPlay; s.frame_ms = 1.0; s.has_tiles = true; s.tiles = 20u; s.has_lod = true;
-        s.vram_bytes = 112ull * 1024ull * 1024ull;
-        chk(sm.update(s, 1000u, 250u) && sm.gen() == 1u && sm.display().ms == 1.0 && sm.display().vram_mb == 112u,
-            "first sample shows immediately");
+        s.vram_bytes = 112ull * 1024ull * 1024ull; s.fps_tenths = 240;
+        chk(sm.update(s, 1000u, 400u) && sm.gen() == 1u && sm.display().ms == 1.0 && sm.display().vram_mb == 112u &&
+            sm.display().has_fps && sm.display().fps_tenths == 240, "first sample shows immediately");
         uint64_t changes = 0u;
-        for (int i = 1; i <= 60; ++i) { // 1 s of 60 Hz jitter 1.0 / 2.0 ms
+        for (int i = 1; i <= 62; ++i) { // ~1 s of 60 Hz jitter 1.0 / 2.0 ms, tiles 20 / 28, fps 23.8 .. 24.2
             s.frame_ms = (i & 1) ? 2.0 : 1.0;
             s.tiles = (i & 1) ? 28u : 20u;
-            if (sm.update(s, 1000u + static_cast<uint64_t>(i) * 16u, 250u)) ++changes;
+            s.fps_tenths = 238 + (i % 5);
+            if (sm.update(s, 1000u + static_cast<uint64_t>(i) * 16u, 400u)) ++changes;
         }
-        chk(changes <= 4u, "display changes at most every 250 ms");
+        chk(changes <= 3u, "at most 3 display changes per second at 400 ms");
         chk(sm.display().ms >= 1.2 && sm.display().ms <= 1.8 && sm.display().tiles >= 21u && sm.display().tiles <= 27u,
             "EMA smooths jittery frame time and tiles");
-        // Mode change shows at once and restarts the EMA (CPU ms never blends with GPU ms).
-        Sample c{};
-        c.kind = RenderKind::Cpu; c.frame_ms = 20.0;
-        chk(sm.update(c, 1970u, 250u) && sm.display().kind == RenderKind::Cpu && sm.display().ms == 20.0 &&
-            !sm.display().has_lod && sm.display().vram_mb == 0u, "mode change latches immediately, EMA restarts");
-        // A pause > 1 s restarts the EMA too.
-        c.frame_ms = 5.0;
-        chk(sm.update(c, 4000u, 250u) && sm.display().ms == 5.0, "stale gap restarts EMA");
+        chk(sm.display().fps_tenths >= 238 && sm.display().fps_tenths <= 242, "FPS latched on our cadence");
+
+        // FPS is the mean of the window.
+        Smoother sf;
+        Sample f{}; f.kind = RenderKind::GpuPlay; f.frame_ms = 1.0; f.fps_tenths = 200;
+        sf.update(f, 100u, 400u);
+        const int32_t vals[] = { 239, 240, 241, 244 };
+        for (int i = 0; i < 4; ++i) { f.fps_tenths = vals[i]; sf.update(f, 120u + static_cast<uint64_t>(i) * 100u, 400u); }
+        f.fps_tenths = -1;
+        sf.update(f, 520u, 400u); // latch tick without a new FPS value keeps the window mean
+        chk(sf.display().has_fps && sf.display().fps_tenths == 241, "FPS is the window mean (239, 240, 241, 244 -> 24.1)");
+
+        // Mode debounce: alternating GpuPlay / CpuFallback every frame never changes the shown kind,
+        // and the not-adopted CPU frame times stay out of the EMA.
+        Smoother sk;
+        Sample g{}; g.kind = RenderKind::GpuPlay; g.frame_ms = 1.0; g.fps_tenths = 240;
+        Sample c{}; c.kind = RenderKind::CpuFallback; c.frame_ms = 40.0; c.fps_tenths = 240;
+        sk.update(g, 1000u, 400u);
+        bool kind_stable = true;
+        for (int i = 1; i <= 120; ++i) {
+            sk.update((i & 1) ? c : g, 1000u + static_cast<uint64_t>(i) * 16u, 400u);
+            kind_stable = kind_stable && sk.display().kind == RenderKind::GpuPlay;
+        }
+        chk(kind_stable && sk.display().ms == 1.0, "per-frame GPU / CPU flapping never changes the kind or smears ms");
+        uint64_t t = 1000u + 121u * 16u;
+        sk.update(c, t, 400u); t += 16u;
+        const bool after1 = sk.display().kind == RenderKind::GpuPlay;
+        sk.update(c, t, 400u); t += 16u;
+        const bool after2 = sk.display().kind == RenderKind::GpuPlay;
+        const bool changed3 = sk.update(c, t, 400u);
+        chk(after1 && after2 && changed3 && sk.display().kind == RenderKind::CpuFallback && sk.display().ms == 40.0 &&
+            !sk.display().has_lod && sk.display().vram_mb == 0u, "3 consecutive samples adopt the new kind at once, EMA restarts");
+
+        // Stale gap restarts the EMA and adopts the kind at once.
+        Sample st{}; st.kind = RenderKind::Cpu; st.frame_ms = 5.0; st.fps_tenths = 120;
+        chk(sk.update(st, t + 2000u, 400u) && sk.display().kind == RenderKind::Cpu && sk.display().ms == 5.0 &&
+            sk.display().fps_tenths == 120, "stale gap adopts the kind at once and restarts the EMA");
+
+        // 3D hold: shown for 3000 ms after one materialize, gone after.
+        Smoother sm3;
+        Sample m{}; m.kind = RenderKind::GpuPlay; m.frame_ms = 1.0; m.fps_tenths = 240;
+        sm3.update(m, 10000u, 400u);
+        m.mat_ms = 12.0;
+        sm3.update(m, 10016u, 400u);
+        m.mat_ms = 0.0;
+        bool shown_through = true;
+        uint64_t tm = 10016u;
+        for (; tm <= 10016u + 2990u; tm += 16u) {
+            sm3.update(m, tm, 400u);
+            if (tm >= 10400u) shown_through = shown_through && sm3.display().has_mat && sm3.display().mat_ms == 12.0;
+        }
+        for (; tm <= 10016u + 3000u + 450u; tm += 16u) sm3.update(m, tm, 400u);
+        chk(shown_through && !sm3.display().has_mat, "3D slot held 3000 ms after the last materialize, then removed");
+
+        // Deadband: ms 0.2 below 10 ms, 2 % above; tiles 2.
+        Smoother sd;
+        Sample q{}; q.kind = RenderKind::GpuPlay; q.frame_ms = 1.4; q.fps_tenths = 240; q.has_tiles = true; q.tiles = 40u;
+        sd.update(q, 100u, 400u);
+        q.frame_ms = 1.5; q.tiles = 41u;
+        for (uint64_t tt = 116u; tt <= 1400u; tt += 16u) sd.update(q, tt, 400u);
+        const bool held = sd.display().ms == 1.4 && sd.display().tiles == 40u;
+        q.frame_ms = 1.8; q.tiles = 44u;
+        for (uint64_t tt = 1416u; tt <= 3000u; tt += 16u) sd.update(q, tt, 400u);
+        chk(held && sd.display().ms == 1.8 && sd.display().tiles == 44u, "deadband holds 1.4 vs 1.5 ms and 40 vs 41 tiles");
+        chk(ms_within_deadband(1.4, 1.5) && !ms_within_deadband(1.4, 1.6) && ms_within_deadband(50.0, 50.9) &&
+            !ms_within_deadband(50.0, 51.0) && !ms_within_deadband(9.9, 10.2), "ms deadband: 0.2 ms below 10 ms, 2 % above");
+
         // Reuse majority inside one window shows "Reuse" and hides tiles.
         Smoother sr;
-        Sample r{};
-        r.kind = RenderKind::GpuPan; r.frame_ms = 0.2; r.has_lod = true;
-        sr.update(r, 100u, 250u);
-        for (int i = 1; i <= 12; ++i) {
+        Sample r{}; r.kind = RenderKind::GpuPan; r.frame_ms = 0.2; r.has_lod = true; r.fps_tenths = 600;
+        sr.update(r, 100u, 400u);
+        for (int i = 1; i <= 24; ++i) {
             r.reuse = (i % 6) != 0;
             r.has_tiles = !r.reuse; r.tiles = 40u;
-            sr.update(r, 100u + static_cast<uint64_t>(i) * 16u, 250u);
+            sr.update(r, 100u + static_cast<uint64_t>(i) * 16u, 400u);
         }
         r.reuse = true; r.has_tiles = false;
-        sr.update(r, 520u, 250u);
+        sr.update(r, 520u, 400u);
         chk(sr.display().reuse && !sr.display().has_tiles, "reuse majority shows Reuse");
+        std::printf("  [PASS] Smoother v2 (cadence, debounce, 3D hold, deadband, FPS mean)\n");
     }
 
-    // 4. Geometry: left-adjacent, padded like CSP's pill, clamped inside the clip, zero overlap
+    // 7. Layout with a fixed-advance measure: right-anchored, nothing the owner named ever moves
+    struct FakeMeasure {
+        static int32_t fn(void*, HudFont f, const wchar_t*, int32_t len) noexcept {
+            return len * (f == HudFont::Primary ? 9 : 7);
+        }
+    };
+    const HudFontMetrics kFp{ 16, 4, 5 }, kFs{ 12, 3, 3 };
+    Display base{};
+    base.kind = RenderKind::GpuPlay; base.has_ms = true; base.ms = 1.4; base.has_tiles = true; base.tiles = 48u;
+    base.has_lod = true; base.lod = 0u; base.vram_mb = 112u; base.proof = true; base.has_mat = true; base.mat_ms = 12.0;
+    base.has_fps = true; base.fps_tenths = 240;
     {
-        const int32_t fps_pill[4] = { 1800, 1000, 1880, 1024 };
-        const int32_t clip[4]     = { 0, 0, 1920, 1080 };
-        const PillGeom g = place_left_of(fps_pill, 1806.0f, 0, 62, 0, 200, clip);
-        chk(g.ok && g.x1 == 1796 && g.x0 == 1578 && g.y0 == 1000 && g.y1 == 1024 && g.text_x == 1584.0f,
-            "pill sits 4 px left of CSP's pill with CSP's 6 / 12 px padding");
-        chk(g.x1 < fps_pill[0] && g.x1 <= clip[2], "zero overlap with CSP's pill, never past the right edge");
-        const int32_t narrow[4] = { 1700, 0, 1920, 1080 };
-        chk(!place_left_of(fps_pill, 1806.0f, 0, 62, 0, 200, narrow).ok, "narrow clip rejects the wide line");
-        const PillGeom g2 = place_left_of(fps_pill, 1806.0f, 0, 62, 0, 60, narrow);
-        chk(g2.ok && g2.x0 >= narrow[0] && g2.x1 < fps_pill[0], "shorter line fits inside the narrow clip");
-        const int32_t short_clip[4] = { 0, 0, 1920, 1010 };
-        chk(!place_left_of(fps_pill, 1806.0f, 0, 62, 0, 60, short_clip).ok, "pill outside the clip vertically is rejected");
+        const HudMetrics m = hud_metrics(29, 96);
+        const int32_t pill[4] = { 1800, 1000, 1880, 1029 };
+        const int32_t clip[4] = { 0, 0, 1920, 1080 };
+        auto lay = [&](const Display& d, const int32_t* cl, HudLatches& lt, uint64_t now) {
+            return layout_hud(d, kHudDark, m, kFp, kFs, pill, cl, lt, now, &FakeMeasure::fn, nullptr);
+        };
+        HudLatches lt;
+        const HudLayout L = lay(base, clip, lt, 1000u);
+        bool inside = L.ok;
+        for (int32_t i = 0; i < L.n_texts && inside; ++i) {
+            const HudText& t = L.texts[i];
+            const int32_t w = t.len * (t.font == HudFont::Primary ? 9 : 7);
+            const HudFontMetrics& fm = (t.font == HudFont::Primary) ? kFp : kFs;
+            inside = t.x >= L.rc[0] + m.pad_x && t.x + w <= L.rc[2] - m.pad_x && t.y >= L.text_clip[1] &&
+                     t.y + fm.ascent + fm.descent <= L.text_clip[3];
+        }
+        chk(L.ok && L.drop_level == 0 && L.n_texts == 10 && L.rc[2] == pill[2] && L.rc[3] == pill[3] &&
+            L.rc[0] <= pill[0] && L.rc[1] <= pill[1], "readout contains CSP's pill, right and bottom edges equal");
+        chk(inside, "every text inside the readout minus padding / border");
+        chk(L.rc[3] - (L.baseline + kFp.descent) >= 3 && L.baseline == L.rc[1] + 20, "descender clearance >= 3 px at s = 1");
+        chk(L.rects[0].kind == HudRectKind::Surface && L.rects[0].color == kHudDark.surface && L.n_rects == 9,
+            "surface + 4 border edges + 3 rules + accent bar");
+        // Right-anchored order: [3D] [VRAM] [Proof] [LOD] [tiles] | bar mode | ms | fps
+        const HudRole order[] = { HudRole::Mat, HudRole::Vram, HudRole::Proof, HudRole::Lod, HudRole::Tiles,
+                                  HudRole::Mode, HudRole::MsNum, HudRole::MsUnit, HudRole::FpsNum, HudRole::FpsUnit };
+        bool ordered = true;
+        for (int i = 1; i < 10; ++i) {
+            const HudText* a = L.find(order[i - 1]);
+            const HudText* b = L.find(order[i]);
+            ordered = ordered && a && b && a->x < b->x;
+        }
+        chk(ordered, "order: 3D, VRAM, Proof, LOD, tiles | mode | ms | fps");
+
+        auto xof = [](const HudLayout& l, HudRole r) { const HudText* t = l.find(r); return t ? t->x : -1; };
+        auto right_of = [](const HudLayout& l, HudRole r) {
+            const HudText* t = l.find(r);
+            return t ? t->x + t->len * (t->font == HudFont::Primary ? 9 : 7) : -1;
+        };
+        Display d2 = base; d2.ms = 14.7;
+        Display d3 = base; d3.reuse = true; d3.has_tiles = false;
+        Display d4 = base; d4.has_mat = false; d4.proof = false;
+        Display d5 = base; d5.has_mat = false; d5.proof = false; d5.vram_mb = 0u; d5.has_lod = false; d5.has_tiles = false;
+        HudLatches l1, l2, l3, l4, l5;
+        const HudLayout A = lay(base, clip, l1, 1000u), B = lay(d2, clip, l2, 1000u), C = lay(d3, clip, l3, 1000u),
+                        E = lay(d4, clip, l4, 1000u), F = lay(d5, clip, l5, 1000u);
+        chk(xof(A, HudRole::FpsNum) == xof(B, HudRole::FpsNum) && right_of(A, HudRole::MsNum) == right_of(B, HudRole::MsNum) &&
+            xof(A, HudRole::MsUnit) == xof(B, HudRole::MsUnit), "1.4 vs 14.7 ms: FPS x and ms right edge identical");
+        chk(xof(A, HudRole::FpsNum) == xof(C, HudRole::FpsNum) && xof(A, HudRole::MsNum) == xof(C, HudRole::MsNum) &&
+            xof(A, HudRole::Mode) == xof(C, HudRole::Mode), "Reuse vs 48 tiles: FPS, ms and mode x identical");
+        chk(xof(A, HudRole::FpsNum) == xof(E, HudRole::FpsNum) && xof(A, HudRole::FpsNum) == xof(F, HudRole::FpsNum) &&
+            xof(A, HudRole::MsNum) == xof(E, HudRole::MsNum) && xof(A, HudRole::MsNum) == xof(F, HudRole::MsNum) &&
+            xof(A, HudRole::Mode) == xof(F, HudRole::Mode) && F.find(HudRole::Tiles) == nullptr && F.n_rects == 8,
+            "FPS and ms x unchanged when 3D, Proof or the whole secondary cluster go away");
+
+        // Drop order under a shrinking clip: 3D, VRAM, Proof, LOD, tiles, then the mode label; never ms / FPS.
+        const HudRole drop_seq[] = { HudRole::Mat, HudRole::Vram, HudRole::Proof, HudRole::Lod, HudRole::Tiles, HudRole::Mode };
+        int32_t next_drop = 0;
+        bool order_ok = true, core_kept = true;
+        int32_t min_w = 0;
+        for (int32_t x0 = A.rc[0]; x0 <= pill[2]; ++x0) {
+            HudLatches lf;
+            const int32_t cl[4] = { x0, 0, 1920, 1080 };
+            const HudLayout G = lay(base, cl, lf, 1000u);
+            if (!G.ok) { min_w = pill[2] - x0 + 1; break; }
+            core_kept = core_kept && G.find(HudRole::FpsNum) && G.find(HudRole::MsNum) && G.rc[0] >= x0;
+            for (int32_t k = 0; k < 6; ++k) {
+                const bool present = G.find(drop_seq[k]) != nullptr;
+                if (k < next_drop && present) order_ok = false;
+                if (!present && k >= next_drop) {
+                    if (k != next_drop) order_ok = false;
+                    next_drop = k + 1;
+                }
+            }
+        }
+        chk(order_ok && next_drop == 6 && core_kept, "drop order 3D, VRAM, Proof, LOD, tiles, label; ms + FPS always kept");
+        const int32_t expect_min = m.pad_x + (36 + m.unit_gap + 21) + 19 + (36 + m.unit_gap + 14) + 19 + m.bar_w + m.pad_x;
+        chk(min_w == expect_min, "ok == false once even bar | ms | fps does not fit");
+        const int32_t short_clip[4] = { 0, 1005, 1920, 1080 };
+        HudLatches ls;
+        chk(!lay(base, short_clip, ls, 1000u).ok, "readout taller than the clip above the pill is rejected");
+        Display nofps = base; nofps.has_fps = false;
+        HudLatches ln;
+        chk(!lay(nofps, clip, ln, 1000u).ok, "no FPS value yet: no readout (CSP's stock text)");
+
+        // Width latch on the left edge + grow-only number slots: wider shows at once, narrower only after 2 s.
+        HudLatches lw;
+        const HudLayout W0 = lay(base, clip, lw, 5000u);
+        const HudLayout W1 = lay(d5, clip, lw, 5400u);
+        const HudLayout W2 = lay(d5, clip, lw, 7000u);
+        const HudLayout W3 = lay(d5, clip, lw, 7400u);
+        chk(W1.rc[0] == W0.rc[0] && W2.rc[0] == W0.rc[0] && W3.rc[0] > W0.rc[0] && W3.rc[0] == F.rc[0],
+            "left edge shrinks only after 2 s");
+        Display big = base; big.fps_tenths = 1200; big.ms = 123.0;
+        const HudLayout W4 = lay(big, clip, lw, 7500u);
+        const HudLayout W5 = lay(base, clip, lw, 7900u);
+        chk(W4.rc[0] < W0.rc[0] && xof(W5, HudRole::FpsNum) == xof(W4, HudRole::FpsNum) + 9 &&
+            lw.fps_slot == 45 && lw.ms_slot == 36, "FPS slot grows for 120.0 and stays grown (grow-only per session)");
+        std::printf("  [PASS] Layout: right-anchored, fixed FPS / ms slots, drop order, width latch\n");
     }
 
-    // 5. Stock Mode / option OFF suppression + config defaults (experimental = ON)
+    // 8. build_alpha_runs round trip
+    {
+        const int32_t w = 23, h = 7;
+        std::vector<uint8_t> a8(static_cast<size_t>(w * h));
+        for (int32_t i = 0; i < w * h; ++i) a8[static_cast<size_t>(i)] = static_cast<uint8_t>((i * 37 + (i / 5) * 91) & 0xFF);
+        for (int32_t x = 3; x < 11; ++x) a8[static_cast<size_t>(2 * w + x)] = 255u; // a long run
+        std::vector<AlphaRun> runs;
+        build_alpha_runs(a8.data(), w, h, runs);
+        std::vector<int> recon(a8.size(), 0);
+        bool in_bounds = true;
+        for (const AlphaRun& r : runs) {
+            in_bounds = in_bounds && r.len > 0 && r.x >= 0 && r.x + r.len <= w && r.y >= 0 && r.y < h && r.a % 17 == 0;
+            for (int32_t x = r.x; x < r.x + r.len && in_bounds; ++x) recon[static_cast<size_t>(r.y * w + x)] = r.a;
+        }
+        int max_err = 0;
+        for (size_t i = 0; i < a8.size(); ++i) max_err = std::max(max_err, std::abs(static_cast<int>(a8[i]) - recon[i]));
+        bool merged = false;
+        for (const AlphaRun& r : runs) merged = merged || (r.y == 2 && r.x == 3 && r.len == 8 && r.a == 255u);
+        chk(in_bounds && max_err <= 17 && merged, "runs round-trip within one 16-level step and merge equal neighbours");
+        std::vector<uint8_t> empty(64u, 0u);
+        build_alpha_runs(empty.data(), 8, 8, runs);
+        chk(runs.empty(), "zero runs for an empty map");
+        std::printf("  [PASS] AlphaRun builder (max error %d)\n", max_err);
+    }
+
+    // 9. Stock Mode / option OFF + gate truth table + config defaults (experimental = ON, 400 ms)
     chk(!feature_active(false, true) && !feature_active(true, false) && !feature_active(false, false) &&
         feature_active(true, true), "Stock Mode and option OFF draw nothing");
+    chk(hud_should_replace(true, true, true, true, true) && hud_should_replace(true, true, true, false, false) &&
+        !hud_should_replace(true, true, true, false, true) && !hud_should_replace(false, true, true, true, false) &&
+        !hud_should_replace(true, false, true, true, false) && !hud_should_replace(true, true, false, true, false),
+        "replace gate: never in Stock Mode / option off / unmatched text / tripped CPU frames");
     {
         const TurboConfigExt def{};
-        chk(def.exp_fps_render_details && def.fps_details_refresh_ms == 250u, "C++ defaults ON / 250 ms");
+        chk(def.exp_fps_render_details && def.fps_details_refresh_ms == 400u, "C++ defaults ON / 400 ms");
         wchar_t tmp_dir[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tmp_dir);
         const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_fps_details.ini";
         DeleteFileW(tmp_ini.c_str());
         WritePrivateProfileStringW(L"csp_turbo", L"enabled", L"1", tmp_ini.c_str());
         const TurboConfigExt miss = load_config_ext(tmp_ini.c_str());
-        chk(miss.exp_fps_render_details && miss.fps_details_refresh_ms == 250u, "missing keys load the ON defaults");
+        chk(miss.exp_fps_render_details && miss.fps_details_refresh_ms == 400u, "missing keys load the ON defaults (400 ms)");
         WritePrivateProfileStringW(L"csp_turbo", L"exp_fps_render_details", L"0", tmp_ini.c_str());
         WritePrivateProfileStringW(L"csp_turbo", L"fps_details_refresh_ms", L"5", tmp_ini.c_str());
         const TurboConfigExt off = load_config_ext(tmp_ini.c_str());
         chk(!off.exp_fps_render_details && off.fps_details_refresh_ms == 50u, "INI OFF + refresh clamps to 50..2000");
+        WritePrivateProfileStringW(L"csp_turbo", L"fps_details_refresh_ms", L"99999", tmp_ini.c_str());
+        chk(load_config_ext(tmp_ini.c_str()).fps_details_refresh_ms == 2000u, "refresh clamps to 2000");
         DeleteFileW(tmp_ini.c_str());
+        // Repo INI: found next to the test binary (build\..\..\..) or from this source file (tests\..\..\..).
+        std::vector<std::wstring> roots;
         wchar_t exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring root(exe);
-        for (int up = 0; up < 4 && !root.empty(); ++up) root = root.substr(0, root.find_last_of(L"\\/"));
-        const std::wstring repo_ini = root + L"\\csp_turbo.ini";
-        if (GetFileAttributesW(repo_ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring r1(exe);
+        for (int up = 0; up < 4 && !r1.empty(); ++up) r1 = r1.substr(0, r1.find_last_of(L"\\/"));
+        roots.push_back(r1);
+        const char* src = __FILE__;
+        std::wstring r2(src, src + std::strlen(src));
+        for (int up = 0; up < 4 && !r2.empty(); ++up) r2 = r2.substr(0, r2.find_last_of(L"\\/"));
+        roots.push_back(r2);
+        bool found = false;
+        for (const std::wstring& root : roots) {
+            const std::wstring repo_ini = root + L"\\csp_turbo.ini";
+            if (found || root.empty() || GetFileAttributesW(repo_ini.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            found = true;
             wchar_t buf[32]{};
             const bool keys =
                 GetPrivateProfileStringW(L"csp_turbo", L"exp_fps_render_details", L"", buf, 32, repo_ini.c_str()) > 0 &&
                 GetPrivateProfileStringW(L"csp_turbo", L"fps_details_refresh_ms", L"", buf, 32, repo_ini.c_str()) > 0;
             const TurboConfigExt rep = load_config_ext(repo_ini.c_str());
-            chk(keys && rep.exp_fps_render_details && rep.fps_details_refresh_ms == 250u, "repo INI ships the ON defaults");
+            chk(keys && rep.exp_fps_render_details && rep.fps_details_refresh_ms == 400u, "repo INI ships the ON defaults (400 ms)");
         }
+        if (!found) { std::printf("  [SKIP] FpsRenderDetails: repo csp_turbo.ini not found\n"); ++skips; }
+        std::printf("  [PASS] Stock gate + config defaults (400 ms)\n");
     }
 
-    // 6. Sprite cache stays hot during 60 Hz playback (display cadence 250 ms)
-    {
+    // ---- Real Segoe UI pair + presenter-backed measure (shared by the GPU, CPU and sprite-cache checks) ----
+    HudFonts fonts;
+    const HudMetrics m1 = hud_metrics(29, 96);
+    const bool fonts_ok = fonts.ensure(m1.primary_px, m1.secondary_px);
+    chk(fonts_ok && fonts.primary && fonts.secondary && fonts.fp.ascent > 0 && fonts.fs.ascent > 0,
+        "Segoe UI 15 px semibold + 12 px regular created");
+    if (fonts_ok) {
+        std::printf("  [INFO] Segoe UI metrics: primary asc %d desc %d il %d / secondary asc %d desc %d il %d\n",
+                    fonts.fp.ascent, fonts.fp.descent, fonts.fp.internal_leading,
+                    fonts.fs.ascent, fonts.fs.descent, fonts.fs.internal_leading);
+    }
+    using MCtx = HudPresenterMeasure<D3D11FlipPresenter, HFONT>;
+    void* const win_off = reinterpret_cast<void*>(0x2000);
+    const int32_t vclip[4] = { 40, 50, 680, 178 };
+    const int32_t FW = vclip[2] - vclip[0];
+    const int32_t pill[4] = { 580, 140, 660, 169 };
+    Display full = base; // GPU Play | 1.4 ms | 24.0 fps | 48 tiles | LOD 0 | Proof | 3D 12 ms | 112 MB
+
+    // 10. Sprite cache stays hot during 60 Hz playback with guide labels recorded every frame (cap 40)
+    if (fonts_ok) {
         D3D11FlipPresenter mp;
+        MCtx mc{}; mc.pres = &mp; mc.fonts[0] = fonts.primary; mc.fonts[1] = fonts.secondary;
         Smoother sm;
-        Sample s{};
-        s.kind = RenderKind::GpuPlay; s.has_tiles = true; s.tiles = 24u; s.has_lod = true; s.vram_bytes = 96ull << 20;
-        wchar_t buf[128]{};
-        bool measured = true;
-        for (int i = 0; i < 240; ++i) { // 4 s at 60 Hz with noisy frame times
-            s.frame_ms = 1.0 + 0.37 * static_cast<double>((i * 7) % 11);
-            sm.update(s, 5000u + static_cast<uint64_t>(i) * 16u, 250u);
-            const int32_t n = format(sm.display(), 99, kDefaultMaxChars, buf, 128u);
-            int32_t a = 0, b = 0, c = 0, e = 0;
-            measured = measured && mp.measure_overlay_text(buf, n, 0, 0, 0, nullptr, nullptr, a, b, c, e) && c > a && e > b;
+        HudLatches lt;
+        HudLayout L{};
+        wchar_t guide[20][16]{};
+        for (int g = 0; g < 20; ++g) std::swprintf(guide[g], 16, L"Guide %d", g + 1);
+        bool recorded = true;
+        for (int i = 0; i < 240; ++i) { // 4 s at 60 Hz with noisy frame times, tiles and FPS
+            mp.begin_gpu_vp_overlay_capture();
+            for (int g = 0; g < 20; ++g) {
+                recorded = recorded && mp.record_gpu_overlay_text(60.0f, 60.0f + 5.0f * g, nullptr, guide[g],
+                    static_cast<int32_t>(std::wcslen(guide[g])), 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
+            }
+            Sample s{};
+            s.kind = RenderKind::GpuPlay; s.has_tiles = true; s.tiles = 20u + static_cast<uint32_t>((i * 5) % 11);
+            s.has_lod = true; s.vram_bytes = 96ull << 20; s.frame_ms = 1.0 + 0.37 * static_cast<double>((i * 7) % 11);
+            s.fps_tenths = 236 + (i * 7) % 9;
+            const uint64_t now = 5000u + static_cast<uint64_t>(i) * 16u;
+            if (sm.update(s, now, 400u) || !L.ok) {
+                L = layout_hud(sm.display(), kHudDark, m1, fonts.fp, fonts.fs, pill, vclip, lt, now, &MCtx::fn, &mc);
+            }
+            recorded = recorded && L.ok && record_hud_gpu(mp, L, vclip, win_off, fonts.primary, fonts.secondary);
         }
         const double hits = static_cast<double>(mp.text_sprite_cache_hits());
         const double total = hits + static_cast<double>(mp.text_sprite_cache_misses());
-        chk(measured && total == 240.0 && hits / total > 0.90, "text sprite cache hit rate > 90% at 60 Hz");
+        chk(recorded && total > 0.0 && hits / total > 0.90, "text sprite cache hit rate > 90% at 60 Hz");
+        const uint64_t miss_before = mp.text_sprite_cache_misses();
+        for (int g = 0; g < 20; ++g) {
+            int32_t a = 0, b = 0, c = 0, e = 0;
+            mp.measure_overlay_text(guide[g], static_cast<int32_t>(std::wcslen(guide[g])), 0, 0, 0, nullptr, nullptr, a, b, c, e);
+        }
+        chk(mp.text_sprite_cache_misses() == miss_before, "guide label sprites are never evicted by readout churn");
+        std::printf("  [PASS] Sprite cache: %.1f%% hits over %.0f lookups (20 guide labels + readout)\n",
+                    total > 0.0 ? 100.0 * hits / total : 0.0, total);
         mp.shutdown(false);
     }
 
-    // 7. Headless D3D11 render: details pill + text left of CSP's "24.0 fps" pill, both clean, no overlap
-    {
-        D3D11FlipPresenter pres;
-        void* const win_off = reinterpret_cast<void*>(0x2000);
-        pres.begin_gpu_vp_overlay_capture();
-        GpuViewportFrameParams tp{};
-        tp.active = true;
-        tp.all_surround = true;
-        tp.surround_rgb[0] = 32; tp.surround_rgb[1] = 32; tp.surround_rgb[2] = 32;
-        tp.window_off = win_off;
-        tp.clip_x0 = 100; tp.clip_y0 = 50; tp.clip_x1 = 356; tp.clip_y1 = 178;
-        const int32_t clip[4] = { tp.clip_x0, tp.clip_y0, tp.clip_x1, tp.clip_y1 };
-        int32_t f0 = 0, fy0 = 0, f1 = 0, fy1 = 0;
-        const bool fm = pres.measure_overlay_text(L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, f0, fy0, f1, fy1);
-        const float fps_x = 290.0f, fps_y = 146.0f;
-        const int32_t fps_pill[4] = { 284, 142, 290 + f1 + 6, 146 + fy1 + 4 };
-        Display d = play;
-        PillGeom g{};
-        std::wstring line;
-        if (fm) {
-            for (int32_t t = token_count(d); t >= 1 && !g.ok; --t) {
-                line = fmt(d, t);
-                int32_t o0 = 0, oy0 = 0, o1 = 0, oy1 = 0;
-                if (!pres.measure_overlay_text(line.c_str(), static_cast<int32_t>(line.size()), 0, 0, 0, nullptr, nullptr, o0, oy0, o1, oy1)) break;
-                g = place_left_of(fps_pill, fps_x, f0, f1, o0, o1, clip);
+    // 11. Overlay capacity: all of the readout or nothing, then CSP's own text is recorded instead
+    if (fonts_ok) {
+        D3D11FlipPresenter cp;
+        MCtx mc{}; mc.pres = &cp; mc.fonts[0] = fonts.primary; mc.fonts[1] = fonts.secondary;
+        HudLatches lt;
+        const HudLayout L = layout_hud(full, kHudDark, m1, fonts.fp, fonts.fs, pill, vclip, lt, 1000u, &MCtx::fn, &mc);
+        cp.begin_gpu_vp_overlay_capture();
+        for (int i = 0; i < 60; ++i) {
+            cp.record_gpu_overlay_text(0.0f, 0.0f, nullptr, L"x", 1, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
+        }
+        const size_t r0 = cp.recorded_overlay_rects().size();
+        const uint32_t t0 = cp.recorded_overlay_text_count();
+        const bool rec = record_hud_gpu(cp, L, vclip, win_off, fonts.primary, fonts.secondary);
+        chk(L.ok && t0 == 60u && !rec && cp.recorded_overlay_rects().size() == r0 && cp.recorded_overlay_text_count() == 60u,
+            "full overlay lists: the readout records nothing");
+        chk(cp.overlay_capacity(0u, 4u) && !cp.overlay_capacity(0u, 5u) &&
+            cp.record_gpu_overlay_text(600.0f, 150.0f, pill, L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off) &&
+            cp.recorded_overlay_text_count() == 61u, "CSP's own text is recorded instead");
+        cp.shutdown(false);
+        std::printf("  [PASS] Overlay capacity: all or nothing\n");
+    }
+
+    // 12. Headless D3D11 WARP pixel readback: opaque, seam-free, artwork-independent, crisp
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+        if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+            const D3D_FEATURE_LEVEL fls[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got_fl = D3D_FEATURE_LEVEL_11_0;
+            if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u,
+                                 D3D11_SDK_VERSION, &dev, &got_fl, &ctx))) {
+                dev = nullptr; ctx = nullptr;
             }
         }
-        chk(fm && g.ok && g.x0 >= clip[0] && g.x1 < fps_pill[0], "fit loop finds a line inside the 256 px viewport");
-        chk(line.size() < s_play.size(), "narrow viewport drops trailing tokens instead of clipping");
-        if (g.ok) {
-            pres.record_gpu_overlay_rect(fps_pill[0], fps_pill[1], fps_pill[2], fps_pill[3], 0x66, 0x66, 0x66, 0xAA, win_off, true);
-            pres.record_gpu_overlay_text(fps_x, fps_y, fps_pill, L"24.0 fps", 8, 0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
-            const int32_t det_rc[4] = { g.x0, g.y0, g.x1, g.y1 };
-            pres.record_gpu_overlay_rect(det_rc[0], det_rc[1], det_rc[2], det_rc[3], 0x66, 0x66, 0x66, 0xAA, win_off, true);
-            pres.record_gpu_overlay_text(g.text_x, fps_y, det_rc, line.c_str(), static_cast<int32_t>(line.size()),
-                                         0, 0, 0, nullptr, nullptr, 255, 255, 255, 255, win_off);
-            std::vector<uint32_t> fb;
-            if (pres.debug_render_gpu_vp_overlays_to_bgra(tp, D3D11FlipRect{ 100, 50, 356, 178 }, fb)) {
-                const int32_t fw = 256;
-                auto px = [&](int32_t wx, int32_t wy) { return fb[static_cast<size_t>(wy - 50) * fw + static_cast<size_t>(wx - 100)]; };
-                auto count = [&](int32_t x0, int32_t x1, int32_t y0, int32_t y1, int& white, int& grey, int& dark) {
-                    white = grey = dark = 0;
-                    for (int32_t y = y0; y < y1; ++y) {
-                        for (int32_t x = x0; x < x1; ++x) {
-                            const uint32_t p = px(x, y);
-                            const uint32_t b = p & 0xFFu, gg = (p >> 8) & 0xFFu, r = (p >> 16) & 0xFFu;
-                            if (r >= 180u && gg >= 180u && b >= 180u) ++white;
-                            else if (r >= 70u && r <= 115u && gg >= 70u && gg <= 115u && b >= 70u && b <= 115u) ++grey;
-                            else if (r <= 36u && gg <= 36u && b <= 36u) ++dark;
+    }
+    if (!dev || !ctx || !fonts_ok) {
+        std::printf("  [SKIP] FpsRenderDetails: no WARP D3D11 device\n");
+        ++skips;
+    } else {
+        D3D11FlipPresenter pres;
+        pres.debug_borrow_device(dev, ctx);
+        MCtx mc{}; mc.pres = &pres; mc.fonts[0] = fonts.primary; mc.fonts[1] = fonts.secondary;
+        auto render = [&](uint8_t sur, bool with_pill, const HudLayout* L, std::vector<uint32_t>& fb) -> bool {
+            pres.begin_gpu_vp_overlay_capture();
+            if (with_pill) pres.record_gpu_overlay_rect(pill[0], pill[1], pill[2], pill[3], 0x66, 0x66, 0x66, 0xAA, win_off, true);
+            if (L && !record_hud_gpu(pres, *L, vclip, win_off, fonts.primary, fonts.secondary)) return false;
+            GpuViewportFrameParams tp{};
+            tp.active = true;
+            tp.all_surround = true;
+            tp.surround_rgb[0] = sur; tp.surround_rgb[1] = sur; tp.surround_rgb[2] = sur;
+            tp.window_off = win_off;
+            tp.clip_x0 = vclip[0]; tp.clip_y0 = vclip[1]; tp.clip_x1 = vclip[2]; tp.clip_y1 = vclip[3];
+            return pres.debug_render_gpu_vp_overlays_to_bgra(tp, D3D11FlipRect{ vclip[0], vclip[1], vclip[2], vclip[3] }, fb);
+        };
+        auto px = [&](const std::vector<uint32_t>& fb, int32_t x, int32_t y) {
+            return fb[static_cast<size_t>(y - vclip[1]) * static_cast<size_t>(FW) + static_cast<size_t>(x - vclip[0])];
+        };
+        auto rgb_of = [](uint32_t p) {
+            return Rgb{ static_cast<uint8_t>((p >> 16) & 0xFFu), static_cast<uint8_t>((p >> 8) & 0xFFu), static_cast<uint8_t>(p & 0xFFu) };
+        };
+        auto text_w = [&](const HudText& t) { return MCtx::fn(&mc, t.font, t.text, t.len); };
+        std::vector<uint32_t> warp_dark_white; // kept for the CPU blitter comparison
+
+        for (int th = 0; th < 2; ++th) {
+            const bool dark = (th == 0);
+            const HudTheme& T = hud_theme(dark);
+            HudLatches lt;
+            const HudLayout L = layout_hud(full, T, m1, fonts.fp, fonts.fs, pill, vclip, lt, 1000u, &MCtx::fn, &mc);
+            chk(L.ok && L.drop_level == 0 && L.n_texts == 10, dark ? "dark: full readout fits" : "light: full readout fits");
+            if (!L.ok) continue;
+            if (dark) {
+                std::printf("  [INFO] Full readout %d x %d px at 100%% (CSP's pill %d x %d)\n", L.rc[2] - L.rc[0],
+                            L.rc[3] - L.rc[1], pill[2] - pill[0], pill[3] - pill[1]);
+            }
+            std::vector<uint32_t> fb_w, fb_d, fb_np, fb_pill;
+            const bool rendered = render(255, true, &L, fb_w) && render(32, true, &L, fb_d) &&
+                                  render(255, false, &L, fb_np) && render(255, true, nullptr, fb_pill);
+            chk(rendered, "WARP readback of the readout");
+            if (!rendered) continue;
+            if (dark) warp_dark_white = fb_w;
+            const int32_t x0 = L.rc[0], y0 = L.rc[1], x1 = L.rc[2], y1 = L.rc[3];
+            const int32_t b = m1.border;
+            // a. Artwork-independent and CSP's grey pill fully covered: identical over white, dark, and no pill.
+            bool same_inside = true;
+            for (int32_t y = y0; y < y1 && same_inside; ++y) {
+                for (int32_t x = x0; x < x1; ++x) {
+                    if (px(fb_w, x, y) != px(fb_d, x, y) || px(fb_w, x, y) != px(fb_np, x, y)) { same_inside = false; break; }
+                }
+            }
+            chk(same_inside, "inside the readout: identical over white / dark artwork and with / without CSP's pill (seam-free)");
+            // b. Surface exactly the token colour in the top 3 / bottom 3 rows and the side padding.
+            bool surface_ok = true;
+            for (int32_t y = y0 + b; y < y1 - b; ++y) {
+                const bool edge_row = (y < y0 + b + 3) || (y >= y1 - b - 3);
+                for (int32_t x = x0 + b; x < x1 - b; ++x) {
+                    const bool edge_col = (x < x0 + m1.pad_x - 2) || (x >= x1 - (m1.pad_x - 2));
+                    if ((edge_row || edge_col) && !(rgb_of(px(fb_w, x, y)) == T.surface)) surface_ok = false;
+                }
+            }
+            chk(surface_ok, "surface exact (no ink) in the top / bottom 3 rows and within pad_x - 2 of the edges");
+            // c. Border exact on all four edges.
+            bool border_ok = true;
+            for (int32_t x = x0; x < x1; ++x) {
+                border_ok = border_ok && rgb_of(px(fb_w, x, y0)) == T.border && rgb_of(px(fb_w, x, y1 - 1)) == T.border;
+            }
+            for (int32_t y = y0; y < y1; ++y) {
+                border_ok = border_ok && rgb_of(px(fb_w, x0, y)) == T.border && rgb_of(px(fb_w, x1 - 1, y)) == T.border;
+            }
+            chk(border_ok, "1 px border exact on all four edges");
+            // d. Accent bar and column rules exact.
+            bool bar_ok = false, rules_ok = true;
+            for (int32_t i = 0; i < L.n_rects; ++i) {
+                const HudRect& r = L.rects[i];
+                const Rgb c = rgb_of(px(fb_w, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2));
+                if (r.kind == HudRectKind::Bar) bar_ok = (c == T.acc_gpu);
+                if (r.kind == HudRectKind::Rule) rules_ok = rules_ok && (c == T.sep);
+            }
+            chk(bar_ok && rules_ok, "accent bar and column rules exact");
+            // e. Crisp, high-contrast glyphs in the FPS, ms and mode columns; grayscale antialiasing present.
+            auto has_ink = [&](HudRole role, bool& aa) {
+                const HudText* t = L.find(role);
+                if (!t) return false;
+                const int32_t w = text_w(*t);
+                bool strong = false;
+                for (int32_t y = t->y; y < t->y + fonts.fp.ascent + fonts.fp.descent; ++y) {
+                    for (int32_t x = t->x; x < t->x + w; ++x) {
+                        const Rgb c = rgb_of(px(fb_w, x, y));
+                        const int mn = std::min({ int(c.r), int(c.g), int(c.b) }), mx = std::max({ int(c.r), int(c.g), int(c.b) });
+                        if (dark ? (mn >= 200) : (mx <= 60)) strong = true;
+                        if (dark ? (mn > 60 && mn < 180) : (mx > 70 && mx < 200)) aa = true;
+                    }
+                }
+                return strong;
+            };
+            bool aa = false;
+            const bool ink = has_ink(HudRole::FpsNum, aa) && has_ink(HudRole::MsNum, aa) && has_ink(HudRole::Mode, aa);
+            chk(ink, dark ? "bright (>= 200) glyphs in FPS, ms and mode columns" : "dark (<= 60) glyphs in FPS, ms and mode columns");
+            chk(aa, "grayscale antialiased glyph edges present");
+            // f. Pixels outside the readout untouched.
+            bool outside_ok = true;
+            for (int32_t y = vclip[1]; y < vclip[3] && outside_ok; ++y) {
+                for (int32_t x = vclip[0]; x < vclip[2]; ++x) {
+                    if (x >= x0 && x < x1 && y >= y0 && y < y1) continue;
+                    if (px(fb_w, x, y) != px(fb_pill, x, y)) { outside_ok = false; break; }
+                }
+            }
+            chk(outside_ok, "pixels outside the readout untouched");
+            std::printf("  [PASS] WARP %s theme: opaque %02X%02X%02X surface, border, bar, glyphs, seam-free\n",
+                        dark ? "dark" : "light", T.surface.r, T.surface.g, T.surface.b);
+        }
+
+        // 13. Stability on WARP: 1.4 vs 14.4 ms and with / without 3D -> FPS column ink and ms right edge identical.
+        {
+            HudLatches ls;
+            Display a = full; a.ms = 1.4;
+            Display b2 = full; b2.ms = 14.4;
+            Display c = b2; c.has_mat = false;
+            const HudLayout La = layout_hud(a, kHudDark, m1, fonts.fp, fonts.fs, pill, vclip, ls, 1000u, &MCtx::fn, &mc);
+            const HudLayout Lb = layout_hud(b2, kHudDark, m1, fonts.fp, fonts.fs, pill, vclip, ls, 1400u, &MCtx::fn, &mc);
+            const HudLayout Lc = layout_hud(c, kHudDark, m1, fonts.fp, fonts.fs, pill, vclip, ls, 1800u, &MCtx::fn, &mc);
+            std::vector<uint32_t> fa, fb, fc;
+            const bool ok = La.ok && Lb.ok && Lc.ok && render(32, false, &La, fa) && render(32, false, &Lb, fb) && render(32, false, &Lc, fc);
+            chk(ok, "WARP stability renders");
+            if (ok) {
+                auto bbox = [&](const std::vector<uint32_t>& f, const HudLayout& L, int32_t xa, int32_t xb, int32_t out[4]) {
+                    out[0] = INT32_MAX; out[1] = INT32_MAX; out[2] = INT32_MIN; out[3] = INT32_MIN;
+                    for (int32_t y = L.rc[1] + 1; y < L.rc[3] - 1; ++y) {
+                        for (int32_t x = xa; x < xb; ++x) {
+                            if (rgb_of(px(f, x, y)) == kHudDark.surface) continue;
+                            out[0] = std::min(out[0], x); out[1] = std::min(out[1], y);
+                            out[2] = std::max(out[2], x); out[3] = std::max(out[3], y);
                         }
                     }
                 };
-                int w1 = 0, g1 = 0, k1 = 0, w2 = 0, g2 = 0, k2 = 0, w3 = 0, g3 = 0, k3 = 0, w4 = 0, g4 = 0, k4 = 0;
-                count(fps_pill[0], fps_pill[2], fps_pill[1], fps_pill[3], w1, g1, k1);   // CSP's pill
-                count(g.x0, g.x1, g.y0, g.y1, w2, g2, k2);                               // details pill
-                count(g.x1, fps_pill[0], g.y0, g.y1, w3, g3, k3);                        // gap between them
-                count(std::max(clip[0], g.x0 - 6), g.x0, g.y0, g.y1, w4, g4, k4);       // left of details pill
-                chk(w1 >= 25 && g1 >= 200 && k1 == 0, "CSP's 24.0 fps pill + text render cleanly");
-                chk(w2 >= 25 && g2 >= 400 && k2 == 0, "details pill + white text render cleanly");
-                chk(w3 == 0 && g3 == 0 && k3 == (fps_pill[0] - g.x1) * (g.y1 - g.y0), "clean gap: zero overlap between pills");
-                chk(w4 == 0 && g4 == 0, "nothing drawn left of the details pill");
-            } else {
-                std::printf("  [SKIP] FpsRenderDetails D3D11 readback: no D3D11 device\n");
+                const HudText* fa_n = La.find(HudRole::FpsNum);
+                const HudText* ma_u = La.find(HudRole::MsUnit);
+                const HudText* mb_u = Lb.find(HudRole::MsUnit);
+                const HudText* mc_u = Lc.find(HudRole::MsUnit);
+                int32_t A[4], B[4], C[4], MA[4], MB[4], MC[4];
+                bbox(fa, La, fa_n->x - 4, La.rc[2] - 1, A);
+                bbox(fb, Lb, fa_n->x - 4, Lb.rc[2] - 1, B);
+                bbox(fc, Lc, fa_n->x - 4, Lc.rc[2] - 1, C);
+                bbox(fa, La, ma_u->x - 40, ma_u->x, MA);
+                bbox(fb, Lb, mb_u->x - 40, mb_u->x, MB);
+                bbox(fc, Lc, mc_u->x - 40, mc_u->x, MC);
+                chk(std::memcmp(A, B, sizeof(A)) == 0 && std::memcmp(A, C, sizeof(A)) == 0 && A[2] > A[0],
+                    "FPS column ink bounding box identical for 1.4 / 14.4 ms and with / without 3D");
+                chk(ma_u->x == mb_u->x && mb_u->x == mc_u->x && MA[2] == MB[2] && MB[2] == MC[2],
+                    "ms number ink right edge identical");
+                std::printf("  [PASS] WARP stability: FPS / ms columns do not move\n");
             }
         }
-        pres.shutdown(false);
+
+        // 14. CPU frames: the same layout through the run blitter on a mock FillRect matches the WARP image.
+        if (!warp_dark_white.empty()) {
+            HudLatches lt;
+            const HudLayout L = layout_hud(full, kHudDark, m1, fonts.fp, fonts.fs, pill, vclip, lt, 1000u, &MCtx::fn, &mc);
+            const int32_t FH = vclip[3] - vclip[1];
+            std::vector<uint32_t> cpu(static_cast<size_t>(FW) * static_cast<size_t>(FH), 0xFFFFFFFFu);
+            auto fill = [&](const int32_t* r, Rgb c, uint8_t a) -> bool { // straight-alpha fill, like CSP's FillRect
+                for (int32_t y = std::max(r[1], vclip[1]); y < std::min(r[3], vclip[3]); ++y) {
+                    for (int32_t x = std::max(r[0], vclip[0]); x < std::min(r[2], vclip[2]); ++x) {
+                        uint32_t& d = cpu[static_cast<size_t>(y - vclip[1]) * static_cast<size_t>(FW) + static_cast<size_t>(x - vclip[0])];
+                        auto mix = [a](uint32_t s, uint32_t dd) { return (s * a + dd * (255u - a) + 127u) / 255u; };
+                        const uint32_t rr = mix(c.r, (d >> 16) & 0xFFu), gg = mix(c.g, (d >> 8) & 0xFFu), bb = mix(c.b, d & 0xFFu);
+                        d = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+                    }
+                }
+                return true;
+            };
+            const int32_t pill_rc[4] = { pill[0], pill[1], pill[2], pill[3] };
+            fill(pill_rc, Rgb{ 0x66, 0x66, 0x66 }, 0xAAu); // CSP's grey pill, already in window_off
+            AlphaRunCache runs;
+            auto runs_for = [&](const HudText& t) {
+                const bool prim = (t.font == HudFont::Primary);
+                HFONT const f = prim ? fonts.primary : fonts.secondary;
+                return runs.get(t.text, t.len, t.font, prim ? fonts.primary_px : fonts.secondary_px,
+                    [&](const wchar_t* s, int32_t n, HudFont, std::vector<uint8_t>& a8, int32_t& w, int32_t& h, int32_t& ox, int32_t& oy) {
+                        return pres.copy_text_sprite_coverage(s, n, f, a8, w, h, ox, oy);
+                    });
+            };
+            LARGE_INTEGER qf{}, qa{}, qb{};
+            QueryPerformanceFrequency(&qf);
+            QueryPerformanceCounter(&qa);
+            const int32_t calls = draw_hud_cpu(L, vclip, fill, runs_for);
+            QueryPerformanceCounter(&qb);
+            const double cpu_us = qf.QuadPart > 0 ? static_cast<double>(qb.QuadPart - qa.QuadPart) * 1e6 / static_cast<double>(qf.QuadPart) : 0.0;
+            int max_diff = 0;
+            bool rects_exact = true;
+            for (int32_t y = L.rc[1]; y < L.rc[3]; ++y) {
+                for (int32_t x = L.rc[0]; x < L.rc[2]; ++x) {
+                    const Rgb g = rgb_of(px(warp_dark_white, x, y));
+                    const Rgb c = rgb_of(px(cpu, x, y));
+                    max_diff = std::max({ max_diff, std::abs(int(g.r) - int(c.r)), std::abs(int(g.g) - int(c.g)), std::abs(int(g.b) - int(c.b)) });
+                }
+            }
+            for (int32_t i = 0; i < L.n_rects; ++i) {
+                const HudRect& r = L.rects[i];
+                if (r.kind == HudRectKind::Surface) continue;
+                for (int32_t y = r.y0; y < r.y1; ++y) {
+                    for (int32_t x = r.x0; x < r.x1; ++x) rects_exact = rects_exact && rgb_of(px(cpu, x, y)) == rgb_of(px(warp_dark_white, x, y));
+                }
+            }
+            const int32_t sx = L.rc[0] + 2, sy = L.rc[1] + 2;
+            rects_exact = rects_exact && rgb_of(px(warp_dark_white, sx, sy)) == kHudDark.surface && rgb_of(px(cpu, sx, sy)) == kHudDark.surface;
+            bool outside_same = true;
+            for (int32_t y = vclip[1]; y < vclip[3]; ++y) {
+                for (int32_t x = vclip[0]; x < vclip[2]; ++x) {
+                    if (x >= L.rc[0] && x < L.rc[2] && y >= L.rc[1] && y < L.rc[3]) continue;
+                    outside_same = outside_same && rgb_of(px(cpu, x, y)) == rgb_of(px(warp_dark_white, x, y));
+                }
+            }
+            // Second frame: run lists are cached, no new rasterization.
+            const uint64_t miss1 = runs.misses();
+            const int32_t calls2 = draw_hud_cpu(L, vclip, fill, runs_for);
+            chk(calls > L.n_rects && rects_exact && max_diff <= 20 && outside_same,
+                "CPU run blitter: surface / border / rules / bar identical to WARP, glyphs within 20 levels");
+            chk(calls2 == calls && runs.misses() == miss1 && runs.hits() >= static_cast<uint64_t>(L.n_texts), "run lists cached per text");
+            std::printf("  [PASS] CPU run blitter vs WARP: max diff %d, %d FillRect calls, %.0f us on the mock\n",
+                        max_diff, calls, cpu_us);
+
+            // 15. Budget: 3 consecutive frames over 800 us trip the sticky fallback; a settings change clears it.
+            CpuBudget bud;
+            uint64_t trips = 0u;
+            int draws = 0;
+            uint64_t fake_us = 900u;
+            auto draw = [&]() { ++draws; return draw_hud_cpu(L, vclip, fill, runs_for) >= 0; };
+            auto elapsed = [&]() { return fake_us; };
+            const bool f1 = cpu_hud_budgeted_draw(bud, trips, draw, elapsed);
+            const bool f2 = cpu_hud_budgeted_draw(bud, trips, draw, elapsed);
+            const bool f3 = cpu_hud_budgeted_draw(bud, trips, draw, elapsed);
+            const bool f4 = cpu_hud_budgeted_draw(bud, trips, draw, elapsed);
+            chk(f1 && f2 && f3 && !f4 && draws == 3 && trips == 1u && bud.tripped,
+                "900 us three times trips the fallback; the fourth frame returns false without drawing");
+            chk(!hud_should_replace(true, true, true, false, bud.tripped) && hud_should_replace(true, true, true, true, bud.tripped),
+                "tripped: CPU frames show CSP's stock readout, GPU frames keep ours");
+            bud.reset(); // settings change
+            fake_us = 300u;
+            chk(cpu_hud_budgeted_draw(bud, trips, draw, elapsed) && draws == 4 && trips == 1u, "a settings change clears the fallback");
+            CpuBudget b3;
+            uint64_t tr3 = 0u;
+            const uint64_t seq[] = { 900u, 900u, 500u, 900u, 900u };
+            for (uint64_t v : seq) { fake_us = v; cpu_hud_budgeted_draw(b3, tr3, draw, elapsed); }
+            chk(!b3.tripped && tr3 == 0u, "only consecutive over-budget frames trip");
+            std::printf("  [PASS] CPU budget: sticky fallback after 3 frames > 800 us\n");
+
+            // 16. Stock Mode / option off: the FillRect and text trampolines see exactly CSP's two calls.
+            struct Calls { int fills = 0; int texts = 0; std::wstring text; };
+            auto paint = [&](bool live, bool option, Calls& c) {
+                // CSP: FillRect(grey pill) -> forwarded; captured only while the feature is active.
+                ++c.fills;
+                const bool captured = feature_active(live, option);
+                // CSP: DrawTextCore("24.0 fps")
+                const wchar_t* txt = L"24.0 fps";
+                const bool matched = captured && is_csp_fps_readout_text(txt, 8);
+                bool drawn = false;
+                if (hud_should_replace(live, option, matched, false, false)) {
+                    drawn = draw_hud_cpu(L, vclip, [&](const int32_t*, Rgb, uint8_t) { ++c.fills; return true; }, runs_for) >= 0;
+                }
+                if (!drawn) { ++c.texts; c.text = txt; }
+            };
+            Calls s1, s2, s3, on;
+            paint(false, true, s1);
+            paint(true, false, s2);
+            paint(false, false, s3);
+            paint(true, true, on);
+            chk(s1.fills == 1 && s1.texts == 1 && s1.text == L"24.0 fps" && s2.fills == 1 && s2.texts == 1 &&
+                s3.fills == 1 && s3.texts == 1, "Stock Mode / option off: exactly CSP's pill + CSP's text, nothing else");
+            chk(on.texts == 0 && on.fills == 1 + calls, "option on: CSP's text replaced by the readout");
+            std::printf("  [PASS] Stock Mode / option-off passthrough\n");
+        }
+        pres.debug_unborrow_device();
     }
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    fonts.release();
+    chk(fonts.primary == nullptr && fonts.secondary == nullptr, "fonts released in teardown");
+
+    std::printf(fails == 0 ? "  [PASS] FPS Render Details: all checks passed (%d skipped)\n"
+                           : "  [FAIL] FPS Render Details: %d failures\n", fails == 0 ? skips : fails);
     return fails;
 }
 
@@ -36017,6 +36582,13 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--no-bench") == 0) {
             run_bench = false;
+        }
+        if (std::strcmp(argv[i], "--fps-hud") == 0) { // FPS Render Details readable readout suite alone (fast iteration)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int ff = report_suite_fails("run_fps_render_details_tests", run_fps_render_details_tests());
+            std::printf(ff == 0 ? "ALL FPS HUD TESTS PASSED\n" : "FPS HUD: %d failures\n", ff);
+            pool.shutdown();
+            return ff == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--redo-flash") == 0) { // Redo Recovery live-preview flash suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
