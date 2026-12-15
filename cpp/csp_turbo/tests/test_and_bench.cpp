@@ -36657,6 +36657,334 @@ static int run_rapid_scrub_e83_pace_tests() {
     return fails;
 }
 
+static int run_light_table_select_layer_tests() {
+    std::printf("\n=== Light Table Select Layer (FindLayer) Tests ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // Synthetic CSP 5.2.1.0 PWLayer ext-prop RB-tree builder (matches pw_layer_find_ext_holder @ auto_tool_switch.hpp:302)
+    struct FakeExtTree {
+        struct Node { alignas(16) uint8_t b[0x38]{}; };
+        struct Holder { alignas(16) uint8_t b[0x18]{}; };
+        Node head{};
+        std::vector<Node> nodes;
+        std::vector<Holder> holders;
+
+        void build(const std::vector<std::pair<uint32_t, int32_t>>& sorted_props) {
+            head = Node{};
+            head.b[0x19] = 1; // _Isnil = 1
+            nodes.clear();
+            holders.clear();
+            if (sorted_props.empty()) {
+                *reinterpret_cast<uint8_t**>(head.b + 0x08) = head.b;
+                return;
+            }
+            nodes.resize(sorted_props.size());
+            holders.resize(sorted_props.size());
+            for (size_t i = 0; i < sorted_props.size(); ++i) {
+                holders[i] = Holder{};
+                *reinterpret_cast<int32_t*>(holders[i].b + 0x08) = sorted_props[i].second;
+                nodes[i] = Node{};
+                nodes[i].b[0x19] = 0; // _Isnil = 0
+                *reinterpret_cast<uint32_t*>(nodes[i].b + 0x20) = sorted_props[i].first;
+                *reinterpret_cast<uint8_t**>(nodes[i].b + 0x28) = holders[i].b;
+                *reinterpret_cast<uint8_t**>(nodes[i].b + 0x00) = head.b;
+                *reinterpret_cast<uint8_t**>(nodes[i].b + 0x10) = head.b;
+            }
+            // Build balanced BST links so pw_layer_find_ext_holder finds every key in O(log N)
+            auto link = [&](auto& self, int lo, int hi) -> uint8_t* {
+                if (lo > hi) return head.b;
+                const int mid = (lo + hi) / 2;
+                *reinterpret_cast<uint8_t**>(nodes[mid].b + 0x00) = self(self, lo, mid - 1);
+                *reinterpret_cast<uint8_t**>(nodes[mid].b + 0x10) = self(self, mid + 1, hi);
+                return nodes[mid].b;
+            };
+            *reinterpret_cast<uint8_t**>(head.b + 0x08) = link(link, 0, static_cast<int>(sorted_props.size()) - 1);
+        }
+    };
+
+    struct FakePwLayer {
+        alignas(16) uint8_t mem[0x240]{};
+        alignas(16) uint8_t ctrl[0x20]{};
+        std::wstring name_storage;
+        std::vector<BoostSharedPtr> children;
+        FakeExtTree ext;
+
+        void init(uint64_t uuid_lo, const wchar_t* name, bool is_folder,
+                  const std::vector<std::pair<uint32_t, int32_t>>& props = {}) {
+            std::memset(mem, 0, sizeof(mem));
+            std::memset(ctrl, 0, sizeof(ctrl));
+            *reinterpret_cast<int32_t*>(ctrl + 0x08) = 1; // strong use_count
+            *reinterpret_cast<uint64_t*>(mem + g_csp_structs.pwlayer_uuid_lo) = uuid_lo;
+            *reinterpret_cast<uint64_t*>(mem + g_csp_structs.pwlayer_uuid_hi) = 0xCAFE0000ULL + uuid_lo;
+            *reinterpret_cast<uint32_t*>(mem + g_csp_structs.pwlayer_folder_flags) = is_folder ? 1u : 0u;
+            name_storage = name ? name : L"";
+            *reinterpret_cast<const wchar_t**>(mem + 0x130 + 0x08) = name_storage.c_str();
+            *reinterpret_cast<int32_t*>(mem + 0x130 + 0x18) = static_cast<int32_t>(name_storage.size());
+            ext.build(props);
+            *reinterpret_cast<uint8_t**>(mem + 0x68) = ext.head.b;
+            children.clear();
+            sync_children();
+        }
+        void set_parent(FakePwLayer* p) {
+            *reinterpret_cast<void**>(mem + g_csp_structs.pwlayer_parent_px)   = p ? p->mem : nullptr;
+            *reinterpret_cast<void**>(mem + g_csp_structs.pwlayer_parent_ctrl) = p ? p->ctrl : nullptr;
+        }
+        void add_child(FakePwLayer* c) {
+            c->set_parent(this);
+            children.push_back(c->sp());
+            sync_children();
+        }
+        void sync_children() {
+            const BoostSharedPtr* beg = children.empty() ? nullptr : children.data();
+            const BoostSharedPtr* end = children.empty() ? nullptr : (children.data() + children.size());
+            *reinterpret_cast<const BoostSharedPtr**>(mem + g_csp_structs.pwlayer_children_beg) = beg;
+            *reinterpret_cast<const BoostSharedPtr**>(mem + g_csp_structs.pwlayer_children_end) = end;
+        }
+        void set_selected(bool sel) {
+            *reinterpret_cast<uint32_t*>(mem + 0x16C) = sel ? 1u : 0u;
+        }
+        void set_use_count(int32_t cnt) {
+            *reinterpret_cast<int32_t*>(ctrl + 0x08) = cnt;
+        }
+        BoostSharedPtr sp() noexcept { return BoostSharedPtr{ mem, ctrl }; }
+    };
+
+    // ---- T1: is_pw_layer_light_table() matches CSP 5.2.1.0 0x1424E2B70 exact predicate ----
+    {
+        chk(!is_pw_layer_light_table(nullptr), "T1: nullptr is not Light Table");
+        FakePwLayer l;
+        l.init(1, L"Raster", false, {});
+        chk(!is_pw_layer_light_table(l.mem), "T1: plain raster layer is not Light Table");
+        l.init(2, L"FileObj", false, { { 0x0708u, 1 } });
+        chk(!is_pw_layer_light_table(l.mem), "T1: regular FileObject (0x708 without 0x7DA) is not Light Table");
+        l.init(3, L"FrameLine", false, { { 0x0709u, 1 } });
+        chk(!is_pw_layer_light_table(l.mem), "T1: 0x709 without 0x7DA is not Light Table");
+        l.init(4, L"Only7DA", false, { { 0x07DAu, 1 } });
+        chk(!is_pw_layer_light_table(l.mem), "T1: 0x7DA=1 without 0x708/0x709 is not Light Table");
+        l.init(5, L"Zero7DA_708", false, { { 0x0708u, 1 }, { 0x07DAu, 0 } });
+        chk(!is_pw_layer_light_table(l.mem), "T1: 0x708 with 0x7DA=0 is not Light Table");
+        l.init(6, L"Zero7DA_709", false, { { 0x0709u, 1 }, { 0x07DAu, 0 } });
+        chk(!is_pw_layer_light_table(l.mem), "T1: 0x709 with 0x7DA=0 is not Light Table");
+        l.init(7, L"LT_708", false, { { 0x0708u, 1 }, { 0x07DAu, 1 } });
+        chk(is_pw_layer_light_table(l.mem), "T1: 0x708 + 0x7DA=1 IS Light Table proxy");
+        l.init(8, L"LT_709", false, { { 0x0709u, 1 }, { 0x07DAu, 1 } });
+        chk(is_pw_layer_light_table(l.mem), "T1: 0x709 + 0x7DA=1 IS Light Table proxy");
+        l.init(9, L"LT_Both", false, { { 0x0708u, 1 }, { 0x0709u, 1 }, { 0x07DAu, 2 } });
+        chk(is_pw_layer_light_table(l.mem), "T1: 0x708 + 0x709 + 0x7DA!=0 IS Light Table proxy");
+    }
+
+    // Build realistic multi-cel Animation Document with Light Table proxies at tail of doc_root:
+    //   doc_root
+    //     Cel 1 -> Black, G
+    //     Cel 2 -> Black, G
+    //     Cel 3 -> Black, G
+    //     lt_proxy_1 ("Black", {0x0708, 0x07DA=1})  <-- direct child of doc_root at tail!
+    //     lt_proxy_2 ("Black", {0x0709, 0x07DA=1})
+    FakePwLayer doc_root, cel1, cel1_black, cel1_g, cel2, cel2_black, cel2_g, cel3, cel3_black, cel3_g, lt_proxy_1, lt_proxy_2;
+    doc_root.init(100, L"", true);
+    cel1.init(101, L"1", true);       cel1_black.init(102, L"Black", false); cel1_g.init(103, L"G", false);
+    cel2.init(104, L"2", true);       cel2_black.init(105, L"Black", false); cel2_g.init(106, L"G", false);
+    cel3.init(107, L"3", true);       cel3_black.init(108, L"Black", false); cel3_g.init(109, L"G", false);
+    lt_proxy_1.init(110, L"Black", false, { { 0x0708u, 1 }, { 0x07DAu, 1 } });
+    lt_proxy_2.init(111, L"Black", false, { { 0x0709u, 1 }, { 0x07DAu, 1 } });
+
+    cel1.add_child(&cel1_black); cel1.add_child(&cel1_g);
+    cel2.add_child(&cel2_black); cel2.add_child(&cel2_g);
+    cel3.add_child(&cel3_black); cel3.add_child(&cel3_g);
+    doc_root.add_child(&cel1);
+    doc_root.add_child(&cel2);
+    doc_root.add_child(&cel3);
+    doc_root.add_child(&lt_proxy_1);
+    doc_root.add_child(&lt_proxy_2);
+
+    struct MockCspState {
+        BoostSharedPtr doc_root_sp{};
+        BoostSharedPtr live_cur_sp{};
+        bool           raw_get_active_passes_lt = false;
+        bool           fail_select              = false;
+        std::vector<void*> select_calls;
+    };
+    static MockCspState* s_mock = nullptr;
+    MockCspState mock{};
+    mock.doc_root_sp = doc_root.sp();
+    mock.live_cur_sp = cel2_black.sp();
+    s_mock = &mock;
+
+    TurboCustomActionCallbacks cbs{};
+    cbs.get_active_doc_root_sp_fn = [](void** out_p, void** out_c) -> bool {
+        if (!s_mock || !s_mock->doc_root_sp.ptr) return false;
+        *out_p = s_mock->doc_root_sp.ptr;
+        *out_c = s_mock->doc_root_sp.ctrl;
+        return true;
+    };
+    cbs.get_active_layer_sp_fn = [](void** out_p, void** out_c) -> bool {
+        if (!s_mock || !s_mock->live_cur_sp.ptr) return false;
+        if (!s_mock->raw_get_active_passes_lt &&
+            is_pw_layer_light_table(reinterpret_cast<const uint8_t*>(s_mock->live_cur_sp.ptr))) {
+            return false;
+        }
+        *out_p = s_mock->live_cur_sp.ptr;
+        *out_c = s_mock->live_cur_sp.ctrl;
+        return true;
+    };
+    cbs.select_layer_sp_fn = [](void* lp, void* lc) -> bool {
+        if (!s_mock) return false;
+        s_mock->select_calls.push_back(lp);
+        if (s_mock->fail_select) return false;
+        s_mock->live_cur_sp = BoostSharedPtr{ lp, reinterpret_cast<uint8_t*>(lc) };
+        return true;
+    };
+
+    ExpandedAutoActionsEngine eng;
+    eng.init(nullptr, nullptr, &cbs);
+
+    ExpandedAutoAction act_sel_black;
+    act_sel_black.name = L"Select Black Layer";
+    act_sel_black.blocks.push_back(ActionBlock{ ActionBlockKind::FindLayer, 0, L"Black", L"equals", L"document|closest|skip" });
+
+    ExpandedAutoAction act_sel_g;
+    act_sel_g.name = L"Select G Layer";
+    act_sel_g.blocks.push_back(ActionBlock{ ActionBlockKind::FindLayer, 0, L"G", L"equals", L"document|closest|skip" });
+
+    ExpandedAutoAction act_sel_black_folder;
+    act_sel_black_folder.name = L"Select Black Folder";
+    act_sel_black_folder.blocks.push_back(ActionBlock{ ActionBlockKind::FindLayer, 0, L"Black", L"equals", L"folder|closest|skip" });
+
+    ExpandedAutoAction act_foreach_doc;
+    act_foreach_doc.name = L"ForEach Doc";
+    act_foreach_doc.blocks.push_back(ActionBlock{ ActionBlockKind::ForEachLayer, 0, L"", L"document", L"" });
+    act_foreach_doc.blocks.push_back(ActionBlock{ ActionBlockKind::LogNote, 1, L"", L"", L"visit" });
+
+    ExpandedAutoAction act_foreach_sel;
+    act_foreach_sel.name = L"ForEach Selected";
+    act_foreach_sel.blocks.push_back(ActionBlock{ ActionBlockKind::ForEachLayer, 0, L"", L"selected", L"" });
+    act_foreach_sel.blocks.push_back(ActionBlock{ ActionBlockKind::LogNote, 1, L"", L"", L"visit" });
+
+    eng.set_actions_in_memory({ act_sel_black, act_sel_g, act_sel_black_folder, act_foreach_doc, act_foreach_sel });
+
+    // ---- T2: on_layer_selected_event ignores Light Table proxies & doc_root ----
+    {
+        BoostSharedPtr sp_c2b = cel2_black.sp();
+        eng.on_layer_selected_event(&sp_c2b, 0, false);
+        mock.live_cur_sp = lt_proxy_1.sp();
+        BoostSharedPtr sp_lt1 = lt_proxy_1.sp();
+        eng.on_layer_selected_event(&sp_lt1, 0, false);
+        BoostSharedPtr sp_root = doc_root.sp();
+        eng.on_layer_selected_event(&sp_root, 0, false);
+
+        BoostSharedPtr qsp{};
+        LayerSnapshot qsnap{};
+        std::wstring qpn;
+        bool was_reg = true;
+        const bool qok = eng.query_live_active_layer_sp(qsp, qsnap, qpn, &was_reg);
+        chk(qok && qsp.ptr == cel2_black.mem && !was_reg,
+            "T2: selecting LT proxy / doc_root preserves last regular layer (Cel 2 Black) with was_live_regular=false");
+    }
+
+    // ---- T3: Exact user bug repro (LT proxy named "Black" selected -> Select Black Layer switches back to Cel 2 Black) ----
+    {
+        mock.select_calls.clear();
+        mock.live_cur_sp = lt_proxy_1.sp();
+        mock.raw_get_active_passes_lt = false;
+        eng.run_action_by_index(0, false, false);
+        chk(mock.select_calls.size() == 1 && mock.select_calls[0] == cel2_black.mem && mock.live_cur_sp.ptr == cel2_black.mem,
+            "T3a: Select Black Layer while on LT proxy selects Cel 2 Black (not LT proxy!)");
+
+        // Defense-in-depth: even if get_active_layer_sp_fn returned the LT proxy directly
+        mock.select_calls.clear();
+        mock.live_cur_sp = lt_proxy_2.sp();
+        mock.raw_get_active_passes_lt = true;
+        eng.run_action_by_index(0, false, false);
+        chk(mock.select_calls.size() == 1 && mock.select_calls[0] == cel2_black.mem && mock.live_cur_sp.ptr == cel2_black.mem,
+            "T3b: defense-in-depth rejects LT proxy even if callback returned it");
+        mock.raw_get_active_passes_lt = false;
+    }
+
+    // ---- T4: Select G Layer while on LT proxy picks Cel 2 G (not bottom Cel 3 G!) ----
+    {
+        mock.select_calls.clear();
+        mock.live_cur_sp = lt_proxy_2.sp();
+        BoostSharedPtr sp_lt2 = lt_proxy_2.sp();
+        eng.on_layer_selected_event(&sp_lt2, 0, false);
+        eng.run_action_by_index(1, false, false);
+        chk(mock.select_calls.size() == 1 && mock.select_calls[0] == cel2_g.mem && mock.live_cur_sp.ptr == cel2_g.mem,
+            "T4: Select G Layer while on LT proxy stays in Cel 2 (picks Cel 2 G, not Cel 3 G)");
+    }
+
+    // ---- T5: scope=folder while on LT proxy resolves Cel 2 folder (not doc_root!) ----
+    {
+        mock.select_calls.clear();
+        mock.live_cur_sp = lt_proxy_1.sp();
+        eng.run_action_by_index(2, false, false);
+        chk(mock.select_calls.size() == 1 && mock.select_calls[0] == cel2_black.mem && mock.live_cur_sp.ptr == cel2_black.mem,
+            "T5: FindLayer scope=folder from LT proxy anchors on Cel 2 folder and picks Cel 2 Black");
+    }
+
+    // ---- T6: ForEachLayer("document") and ForEachLayer("selected") never visit doc_root or LT proxies ----
+    {
+        lt_proxy_1.set_selected(true);
+        cel2_black.set_selected(false);
+        mock.select_calls.clear();
+        mock.live_cur_sp = cel2_black.sp();
+        eng.run_action_by_index(3, false, false);
+        bool saw_bad = false;
+        for (void* p : mock.select_calls) {
+            if (p == doc_root.mem || p == lt_proxy_1.mem || p == lt_proxy_2.mem) saw_bad = true;
+        }
+        chk(!saw_bad && mock.select_calls.size() >= 9u,
+            "T6a: ForEachLayer(document) visits all 9 regular layers/folders and skips doc_root + LT proxies");
+
+        mock.select_calls.clear();
+        mock.live_cur_sp = lt_proxy_1.sp();
+        eng.run_action_by_index(4, false, false);
+        saw_bad = false;
+        for (void* p : mock.select_calls) {
+            if (p == doc_root.mem || p == lt_proxy_1.mem || p == lt_proxy_2.mem) saw_bad = true;
+        }
+        chk(!saw_bad && !mock.select_calls.empty(),
+            "T6b: ForEachLayer(selected) skips selected LT proxy and falls back safely");
+        lt_proxy_1.set_selected(false);
+    }
+
+    // ---- T7: Dead last_layer_ptr_ (use_count==0) safely skipped without UAF ----
+    {
+        cel2.children.erase(cel2.children.begin()); // remove cel2_black from Cel 2
+        cel2.sync_children();
+        cel2_black.set_use_count(0);
+        mock.select_calls.clear();
+        mock.live_cur_sp = lt_proxy_1.sp();
+        eng.run_action_by_index(0, false, false);
+        chk(mock.select_calls.size() == 1 &&
+            mock.select_calls[0] != cel2_black.mem &&
+            mock.select_calls[0] != lt_proxy_1.mem &&
+            mock.select_calls[0] != lt_proxy_2.mem &&
+            (mock.select_calls[0] == cel1_black.mem || mock.select_calls[0] == cel3_black.mem),
+            "T7: dead last_layer_ptr_ (use_count==0) safely ignored; selects live regular Black, never LT proxy");
+        cel2_black.set_use_count(1);
+    }
+
+    // ---- T8: Honest selection failure reporting ----
+    {
+        mock.select_calls.clear();
+        mock.live_cur_sp = lt_proxy_1.sp();
+        mock.fail_select = true;
+        eng.run_action_by_index(0, false, false);
+        chk(!mock.select_calls.empty() && mock.live_cur_sp.ptr == lt_proxy_1.mem && !eng.get_last_error_msg().empty(),
+            "T8: failed select_layer_sp_fn reports error instead of silently claiming success");
+        mock.fail_select = false;
+    }
+
+    s_mock = nullptr;
+    std::printf("  LightTableSelectLayer: %s\n", fails == 0 ? "PASS" : "FAIL");
+    return fails;
+}
+
 #include "e82_gpu_cpu_opt_tests.hpp" // E82 CPU-bottleneck / VRAM pass (V1-V7, --gpu-cpu-opt)
 
 int main(int argc, char** argv) {
@@ -36739,6 +37067,13 @@ int main(int argc, char** argv) {
             std::printf(fam == 0 ? "ALL ALT MENU TESTS PASSED\n" : "ALT MENU: %d failures\n", fam);
             pool.shutdown();
             return fam == 0 ? 0 : 1;
+        }
+        if (std::strcmp(argv[i], "--lt-select") == 0) { // Light Table Select Layer (FindLayer) suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int flt = report_suite_fails("run_light_table_select_layer_tests", run_light_table_select_layer_tests());
+            std::printf(flt == 0 ? "ALL LIGHT TABLE SELECT LAYER TESTS PASSED\n" : "LIGHT TABLE SELECT LAYER: %d failures\n", flt);
+            pool.shutdown();
+            return flt == 0 ? 0 : 1;
         }
         if (std::strcmp(argv[i], "--panel-space-pan") == 0) { // Hold Space to Scroll in CSP-Turbo panels suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -36844,6 +37179,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_version_and_trace_host_gate_tests", run_version_and_trace_host_gate_tests());
     fails += report_suite_fails("run_composite_cache_drift_policy_tests", run_composite_cache_drift_policy_tests());
     fails += report_suite_fails("run_light_table_cache_and_undo_tests", run_light_table_cache_and_undo_tests());
+    fails += report_suite_fails("run_light_table_select_layer_tests", run_light_table_select_layer_tests());
     fails += report_suite_fails("run_gpu_playback_renderer_tests", run_gpu_playback_renderer_tests(run_bench));
     fails += report_suite_fails("run_e82_lower_seam_tests", run_e82_lower_seam_tests());
     fails += report_suite_fails("run_e82_pr1b_tests", run_e82_pr1b_tests());
