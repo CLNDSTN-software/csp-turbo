@@ -50,6 +50,7 @@
 #include "version_and_trace.hpp"
 #include "empty_layer_eye.hpp"
 #include "dock_header_double_tap.hpp"
+#include "alt_menu_guard.hpp"
 #include "csp_tool_vdata_resolver.hpp"
 #include "hot_reload.hpp"
 #include "fps_render_details.hpp"
@@ -443,6 +444,28 @@ static constexpr uint8_t  kPrologueQuerySysProcMem[16] = {
     0x40, 0x53,                               // push rbx
     0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00, // sub rsp, 0C0h
     0x48, 0x8B, 0x05, 0xD0, 0x59, 0x9F, 0x03  // mov rax, [rip+39F59D0h] (__security_cookie)
+};
+
+// Disable Alt Menu Row Activation (v1.0.4): CSP's custom PWMenuBar Alt-activation entry points on 5.2.1.0.
+// 0x1A36590: int32_t __fastcall PWApp_ActivateMenuBarByAlt(uint16_t ch) - 15B, RIP-free.
+//   Sole two callers: KeyDispatch 0x1AAA763 (Alt+<mnemonic>) and 0x1AAA792 (bare Alt tap ch=0).
+static constexpr uint64_t kRvaPWAppActivateMenuBarByAlt = 0x1A36590ULL;
+static constexpr uint8_t  kProloguePWAppActivateMenuBarByAlt[15] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+8], rbx
+    0x48, 0x89, 0x74, 0x24, 0x18,             // mov [rsp+18h], rsi
+    0x57,                                     // push rdi
+    0x48, 0x83, 0xEC, 0x50                    // sub rsp, 50h
+};
+// 0x1A35230: void __fastcall PWApp_SetAltMenuUnderline(int32_t show, int32_t held) - 18B, RIP-free.
+//   Sole two callers: 0x1AA8D5D (Alt down, show=1) and 0x1AA8D73 (Alt up, show=0).
+static constexpr uint64_t kRvaPWAppSetAltMenuUnderline = 0x1A35230ULL;
+static constexpr uint8_t  kProloguePWAppSetAltMenuUnderline[18] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,             // mov [rsp+8], rbx
+    0x48, 0x89, 0x6C, 0x24, 0x10,             // mov [rsp+10h], rbp
+    0x56,                                     // push rsi
+    0x57,                                     // push rdi
+    0x41, 0x56,                               // push r14
+    0x48, 0x83, 0xEC, 0x60                    // sub rsp, 60h
 };
 
 // Note: 0x142193E40 is 15B total ending in `jmp [VirtualFree]`; detour calls ::VirtualFree directly (never trampoline!)
@@ -1401,6 +1424,13 @@ static CommandBarGroupsEngine  g_cmdbar_groups;
 static BrushSizeLockEngine     g_brush_size_lock;
 static VerticalPanelDockEngine g_vertical_panel_dock;
 static DockHeaderDoubleTapEngine g_dock_header_dbltap;
+static AltMenuGuard            g_alt_menu_guard;   // Experimental: Disable Alt Menu Row Activation (telemetry lives here, not in TurboStats)
+using PWAppActivateMenuBarByAltFn = int32_t(__fastcall*)(uint16_t ch);
+using PWAppSetAltMenuUnderlineFn  = void(__fastcall*)(int32_t show, int32_t held);
+static InlineHookX64               g_pw_activate_menubar_alt_hook;
+static PWAppActivateMenuBarByAltFn g_orig_pw_activate_menubar_alt  = nullptr;
+static InlineHookX64               g_pw_set_alt_menu_underline_hook;
+static PWAppSetAltMenuUnderlineFn  g_orig_pw_set_alt_menu_underline = nullptr;
 static InlineHookX64             g_tl_set_track_open_hook;
 static TimelineSetTrackOpenImplFn g_orig_tl_set_track_open = nullptr;
 static TimelineFolderClickEngine g_tl_folder_click;
@@ -3784,6 +3814,7 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
     g_dock_header_dbltap.on_settings_changed(eff_on && g_cfg_ext.exp_double_tap_header_collapse != 0);
+    if (!eff_on || g_cfg_ext.exp_disable_alt_menu == 0) g_alt_menu_guard.reset();
     empty_eye_on_settings_changed();
     g_smart_fill.on_settings_changed(
         eff_on && g_cfg.feature_smart_fill && g_cfg_ext.exp_smart_fill_retro_unfill,
@@ -8368,6 +8399,7 @@ static void commit_prefs_from_ui(
         g_brush_size_lock.on_settings_changed(live_on && g_cfg_ext.exp_brush_size_lock);
         g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
         g_dock_header_dbltap.on_settings_changed(live_on && g_cfg_ext.exp_double_tap_header_collapse != 0);
+        if (!live_on || g_cfg_ext.exp_disable_alt_menu == 0) g_alt_menu_guard.reset();
         empty_eye_on_settings_changed();
         if (!live_on || !g_cfg_ext.exp_shift_line_pressure) {
             shift_line_pressure_engine().cancel_deferred();
@@ -12828,6 +12860,24 @@ static void __fastcall detour_tl_set_track_open_impl(
     g_orig_tl_set_track_open(ctrl, sp_layer, sp_sub, new_open);
 }
 
+static int32_t __fastcall detour_pw_activate_menubar_alt(uint16_t ch) {
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+    if (g_alt_menu_guard.should_suppress_csp_menubar(ch, live_on, g_cfg_ext.exp_disable_alt_menu != 0)) {
+        return 1;
+    }
+    return g_orig_pw_activate_menubar_alt ? g_orig_pw_activate_menubar_alt(ch) : 0;
+}
+
+static void __fastcall detour_pw_set_alt_menu_underline(int32_t show, int32_t held) {
+    const bool live_on = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled;
+    if (g_alt_menu_guard.should_suppress_csp_underline(show, live_on, g_cfg_ext.exp_disable_alt_menu != 0)) {
+        return;
+    }
+    if (g_orig_pw_set_alt_menu_underline) {
+        g_orig_pw_set_alt_menu_underline(show, held);
+    }
+}
+
 static thread_local bool tl_in_e69_flush = false;
 static void e69_maybe_flush_after_dispatch(const MSG* msg, bool from_post_dispatch) noexcept;
 static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
@@ -13525,6 +13575,14 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         if (g_live_enabled.load(std::memory_order_relaxed) &&
             g_cfg_ext.feature_timeline_folder_click &&
             g_tl_folder_click.consume_post_alt_menu_msg(msg)) {
+            return 1;
+        }
+        // Experimental (General / Hotkeys): Disable Alt Menu Activation. Observes every key message (never swallows
+        // one) and drops only the WM_SYSCOMMAND / SC_KEYMENU that DefWindowProcW posts after a bare Alt tap, or that
+        // carries an unbound Alt+<letter> mnemonic. F10, Alt+Space, Alt+F4 (SC_CLOSE) and menu-row clicks stay stock.
+        if (g_alt_menu_guard.filter(msg->message, msg->wParam, msg->lParam, GetTickCount64(),
+                                    g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled,
+                                    g_cfg_ext.exp_disable_alt_menu != 0)) {
             return 1;
         }
         // Click-to-record Hotkey Picker capture in Settings Panel (must run before CSP shortcuts!)
@@ -14312,6 +14370,16 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
         tsink_printf(f, "e64_mipmap_avx2: calls=%llu out_pixels=%llu\n",
             static_cast<unsigned long long>(g_mipmap_turbo.calls.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_mipmap_turbo.out_pixels.load(std::memory_order_relaxed)));
+        tsink_printf(f, "alt_menu_guard: on=%d hooks(bar=%u ul=%u) csp(bare=%llu mnem=%llu ul=%llu) win(bare=%llu mnem=%llu) passed=%llu\n",
+            (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled && g_cfg_ext.exp_disable_alt_menu != 0) ? 1 : 0,
+            g_alt_menu_guard.menubar_hook_active(),
+            g_alt_menu_guard.underline_hook_active(),
+            static_cast<unsigned long long>(g_alt_menu_guard.suppressed_csp_bare()),
+            static_cast<unsigned long long>(g_alt_menu_guard.suppressed_csp_mnemonic()),
+            static_cast<unsigned long long>(g_alt_menu_guard.suppressed_underline()),
+            static_cast<unsigned long long>(g_alt_menu_guard.suppressed_bare()),
+            static_cast<unsigned long long>(g_alt_menu_guard.suppressed_mnemonic()),
+            static_cast<unsigned long long>(g_alt_menu_guard.passed()));
         tsink_printf(f, "e65_timeline_strip: strip_hits=%llu full_fallbacks=%llu\n",
             static_cast<unsigned long long>(g_tl_ui_turbo.strip_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_tl_ui_turbo.full_fallbacks.load(std::memory_order_relaxed)));
@@ -17942,6 +18010,37 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     } else {
         vram_exempt::state().hook_active.store(0u, std::memory_order_relaxed);
         log_init("[CSP-Turbo] E82 VRAM exemption SKIPPED: QuerySystemAndProcessMemory prologue mismatch.");
+    }
+
+    // Disable Alt Menu Row Activation (v1.0.4): CSP PWMenuBar Alt-activation & underline hooks
+    {
+        const bool ok_bar = install_sym_hook(g_pw_activate_menubar_alt_hook, base, "PWApp_ActivateMenuBarByAlt",
+                                             reinterpret_cast<void*>(&detour_pw_activate_menubar_alt),
+                                             kRvaPWAppActivateMenuBarByAlt, kProloguePWAppActivateMenuBarByAlt,
+                                             sizeof(kProloguePWAppActivateMenuBarByAlt));
+        if (ok_bar) {
+            g_orig_pw_activate_menubar_alt =
+                reinterpret_cast<PWAppActivateMenuBarByAltFn>(g_pw_activate_menubar_alt_hook.trampoline());
+        }
+        const bool ok_ul = install_sym_hook(g_pw_set_alt_menu_underline_hook, base, "PWApp_SetAltMenuUnderline",
+                                            reinterpret_cast<void*>(&detour_pw_set_alt_menu_underline),
+                                            kRvaPWAppSetAltMenuUnderline, kProloguePWAppSetAltMenuUnderline,
+                                            sizeof(kProloguePWAppSetAltMenuUnderline));
+        if (ok_ul) {
+            g_orig_pw_set_alt_menu_underline =
+                reinterpret_cast<PWAppSetAltMenuUnderlineFn>(g_pw_set_alt_menu_underline_hook.trampoline());
+        }
+        g_alt_menu_guard.set_hook_active(ok_bar, ok_ul);
+        if (ok_bar || ok_ul) {
+            ++active;
+            char am_msg[160]{};
+            std::snprintf(am_msg, sizeof(am_msg),
+                          "[CSP-Turbo] Alt menu row guard ACTIVE: PWApp_ActivateMenuBarByAlt=%d PWApp_SetAltMenuUnderline=%d.",
+                          ok_bar ? 1 : 0, ok_ul ? 1 : 0);
+            log_init(am_msg);
+        } else {
+            log_init("[CSP-Turbo] Alt menu row guard SKIPPED: prologue mismatch.");
+        }
     }
 
     // Engine 27: Lock-Striped Virtual Memory Tile Slab Pool

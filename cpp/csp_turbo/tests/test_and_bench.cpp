@@ -68,6 +68,7 @@
 #include "fuzz_edge_tests.hpp"
 #include "e82_canon3d_tests.hpp" // E82 canonical 3D + pose hygiene + duplicate paints (C1-C15, G1-G7, Z1-Z10, D1-D4)
 #include "bug_report_log_tests.hpp" // v1.0.3 Bug Reports & Logs (recorder, slicing, report, privacy, files, COM, panel)
+#include "alt_menu_tests.hpp" // Experimental: Disable Alt Menu Activation (filter, Stock Mode, config, panel)
 
 using namespace csp_turbo;
 
@@ -11521,7 +11522,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 888u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887)
+            static_assert(sizeof(TurboConfigExt) == 892u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -34091,7 +34092,7 @@ static int run_double_tap_header_collapse_tests() {
     {
         static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u,
                       "exp_double_tap_header_collapse must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 888u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887)
+        static_assert(sizeof(TurboConfigExt) == 892u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -35557,7 +35558,7 @@ static int run_e82_pose3d_tests() {
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
-        static_assert(sizeof(TurboConfigExt) == 888u, "TurboConfigExt size"); // + 7 canonical 3D int32 keys (860..887)
+        static_assert(sizeof(TurboConfigExt) == 892u, "TurboConfigExt size"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
             def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
@@ -36654,6 +36655,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fp == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--alt-menu") == 0) { // Disable Alt Menu Activation suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fam = report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
+            std::printf(fam == 0 ? "ALL ALT MENU TESTS PASSED\n" : "ALT MENU: %d failures\n", fam);
+            pool.shutdown();
+            return fam == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--bug-report-log") == 0) { // v1.0.3 Bug Reports & Logs suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fbl = report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
@@ -36772,6 +36780,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_double_tap_header_collapse_tests", run_double_tap_header_collapse_tests());
+    fails += report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
     fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());

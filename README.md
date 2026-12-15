@@ -167,11 +167,12 @@ All settings live in **Window -> CSP Turbo** (`Ctrl+Alt+T`). Open any category b
 </details>
 
 <details>
-<summary><strong>Workspace and navigation</strong> (Command Bar Groups, Side-by-Side Panel Docking, Double-Tap Header Collapse)</summary>
+<summary><strong>Workspace and navigation</strong> (Command Bar Groups, Side-by-Side Panel Docking, Double-Tap Header Collapse, Alt menu)</summary>
 
 - **Command Bar Groups:** Save and switch between multiple Command Bar presets from a native pill dropdown or hotkey while keeping your stock default Command Bar protected and restored in Stock Mode.
 - **Side-by-side panel docking:** Drag a docked palette onto the left or right edge of another docked palette to dock them side by side with a draggable vertical resize divider, including recursive nested splits and bottom-panel vertical splits. Honors Clip Studio Paint's **Fix width/height of palette dock** and survives workspace loads and Stock Mode toggles cleanly.
 - **Double-Tap Header Bar to Collapse Dock (experimental):** Double-tap the header bar of a left, right, or bottom palette dock (or its collapsed side strip) with mouse, Wintab stylus, or Windows Ink to collapse or expand it using Clip Studio Paint's native chevron actions, without affecting dock dragging or floating panels.
+- **Tapping Alt does not open the menu (experimental):** Tapping or releasing `Alt` (for example after the Alt eyedropper, an Alt+drag brush resize, or an Alt+click) no longer activates Clip Studio Paint's top menu row (`File`, `Edit`, and so on), flashes menu underlines, or leaves keyboard focus stuck in menu mode, so your next shortcut works right away. Alt shortcuts, the Alt eyedropper, `Alt+F4`, `Alt+Space`, `F10`, and clicking the menu bar work as before. Find it under **Window -> CSP Turbo -> General -> Hotkeys**.
 
 </details>
 

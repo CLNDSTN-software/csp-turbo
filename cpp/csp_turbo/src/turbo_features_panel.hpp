@@ -284,6 +284,37 @@ public:
         }
         return out;
     }
+    // ---- Generic checkbox test hook (non-virtual: 0 bytes of layout) ----
+    struct CheckboxTestInfo {
+        bool present = false, experimental_tag = false, checked = false;
+        int  section_id = 0;                     // WidgetId of the section header the checkbox sits under
+        RECT rc{};
+        std::wstring label;
+    };
+    CheckboxTestInfo test_checkbox_info(int panel_w, const TurboConfig* live_cfg, int tab, int widget_id) {
+        CheckboxTestInfo out{};
+        live_cfg_ptr_ = live_cfg;
+        if (live_cfg) cfg_ = *live_cfg;
+        active_tab_ = tab;
+        layout_controls(panel_w);
+        int cur_sec = 0;
+        for (const auto& wg : widgets_) {
+            if (is_section_header(wg.id) && wg.kind == WKind::Button) { cur_sec = static_cast<int>(wg.id); continue; }
+            if (wg.kind != WKind::CheckBox || static_cast<int>(wg.id) != widget_id) continue;
+            out.present          = true;
+            out.experimental_tag = wg.caveat;
+            out.section_id       = cur_sec;
+            out.rc               = wg.rc;
+            out.label            = wg.text;
+        }
+        out.checked = get_checkbox_value(static_cast<WidgetId>(widget_id));
+        return out;
+    }
+    // Simulates a checkbox click exactly like WM_LBUTTONDOWN does (toggle_checkbox).
+    void test_toggle_checkbox(int widget_id) { toggle_checkbox(static_cast<WidgetId>(widget_id)); }
+    static constexpr int test_widget_id_disable_alt_menu() noexcept { return kWChkExpDisableAltMenu; }
+    static constexpr int test_widget_id_last_bug_log() noexcept { return kWLblBugLogStatus; }
+    static constexpr int test_section_id_gen_hotkeys() noexcept { return kWSecGenHotkeys; }
     // Simulates a click on the section header exactly like WM_LBUTTONDOWN does (XOR of the section bit).
     void test_bug_log_toggle_section() {
         if (auto* e = live_ext_mut()) e->panel_open_sections_mask ^= section_mask_bit(kWSecBugReport);
@@ -1707,6 +1738,9 @@ private:
         kWBtnSaveBugLog,
         kWBtnOpenBugLogDir,
         kWLblBugLogStatus,
+        // v1.0.4 Experimental (General / Hotkeys): Disable Alt Menu Activation
+        // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
+        kWChkExpDisableAltMenu,
     };
 
     enum EditId : int {
@@ -2747,6 +2781,8 @@ private:
                 add_hk_row(L"Turbo on/off",   4, ext.turbo_toggle_hotkey,   L"None", kWBtnTurboToggleHotkey,   kWBtnTurboToggleReset,   ix, iw);
                 add_hk_row(L"Refresh canvas", 3, ext.refresh_canvas_hotkey, L"None", kWBtnRefreshCanvasHotkey, kWBtnRefreshCanvasReset, ix, iw);
                 add_help(L"Show or hide this panel with Ctrl+Alt+T", ix, y, iw, 0, 4);
+                add_chk(kWChkExpDisableAltMenu, L"Tapping Alt does not open the menu", ix, y, iw, true /* experimental */); y += 20;
+                add_help(L"Alt shortcuts, Alt+F4 and clicking the menu bar still work.", ix, y, iw, 22, 4);
                 end_section(g0);
             }
 
@@ -3007,6 +3043,7 @@ private:
             case kWChkExpVerticalPanelDock:    return live_ext().exp_vertical_panel_dock;
             case kWChkExpDimEmptyLayerEye:     return live_ext().exp_dim_empty_layer_eye;
             case kWChkExpDoubleTapHeaderCollapse: return live_ext().exp_double_tap_header_collapse != 0;
+            case kWChkExpDisableAltMenu:       return live_ext().exp_disable_alt_menu != 0;
             case kWChkFastViewMerged: {
                 const auto& e = live_ext();
                 return cfg_.accel_screen_blit_mt || cfg_.accel_viewport_nearest ||
@@ -3204,6 +3241,9 @@ private:
             case kWChkExpDimEmptyLayerEye:     if (auto* e = live_ext_mut()) e->exp_dim_empty_layer_eye = !e->exp_dim_empty_layer_eye; break;
             case kWChkExpDoubleTapHeaderCollapse:
                 if (auto* e = live_ext_mut()) e->exp_double_tap_header_collapse = e->exp_double_tap_header_collapse ? 0u : 1u;
+                break;
+            case kWChkExpDisableAltMenu:
+                if (auto* e = live_ext_mut()) e->exp_disable_alt_menu = e->exp_disable_alt_menu ? 0 : 1;
                 break;
             case kWChkFastViewMerged: {
                 const bool nv = !get_checkbox_value(kWChkFastViewMerged);
