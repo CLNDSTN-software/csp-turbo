@@ -4,6 +4,7 @@
 #include "config_and_stats.hpp"
 #include "csp_native_palette_host.hpp"
 #include "csp_theme.hpp"
+#include "panel_space_pan.hpp"
 #include "turbo_sounds.hpp"
 
 #include <algorithm>
@@ -3227,6 +3228,20 @@ private:
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         };
+
+        // Hold Space to Scroll: branch list only (the live picker keeps Space as its commit key).
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            PanRegion reg{};
+            reg.viewport = st->rc_list;                                   // set by the last WM_PAINT; empty = inert
+            reg.pos_y    = &st->scroll_y;
+            reg.max_y    = std::max(0, static_cast<int>(st->rows.size()) * kRowH
+                                       - static_cast<int>(st->rc_list.bottom - st->rc_list.top));
+            PanHost host{};
+            host.regions = &reg;
+            host.count   = 1;
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
 
         switch (msg) {
             case WM_ERASEBKGND:
