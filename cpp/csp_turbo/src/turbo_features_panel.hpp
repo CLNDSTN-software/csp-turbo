@@ -1796,6 +1796,9 @@ private:
         // v1.0.4 Experimental (Tools / Smart Fill): free-draw gap dam lines
         // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
         kWChkSmartFillFreehandDam,
+        // v1.0.4 Experimental (General / Docks): double-tap collapse target (Full vs Semi-collapsed)
+        // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
+        kWDdHeaderDblTapTarget,
     };
 
     enum EditId : int {
@@ -2911,7 +2914,12 @@ private:
             // 3b. Double-tap a dock header bar to collapse or expand it (experimental)
             if (begin_section(kWSecHeaderDblTapCollapse, L"Double-Tap Header Bar to Collapse Dock", true,
                               kWChkExpDoubleTapHeaderCollapse, 0, 0, g0)) {
-                add_help(L"Double-tap any docked panel's header bar with mouse or stylus to collapse or expand it.", ix, y, iw, 0, 4);
+                add_help(L"Double-tap any docked panel's header bar or semi-collapsed strip with mouse or stylus to collapse or expand it.", ix, y, iw, 0, 6);
+                if (ext.exp_double_tap_header_collapse) {
+                    add_dd_row(L"Collapse to", kWDdHeaderDblTapTarget, ix, iw);
+                } else {
+                    add_help(L"Off. Tick the box above to enable double-tap dock header collapse.", ix, y, iw, 0, 4);
+                }
                 end_section(g0);
             }
 
@@ -3621,6 +3629,9 @@ private:
                 out_sel = (w <= 96u) ? 0 : (w <= 120u) ? 1 : (w <= 150u) ? 2 : 3;
                 return { L"96 px (compact)", L"120 px (default)", L"150 px (wide)", L"180 px (extra wide)" };
             }
+            case kWDdHeaderDblTapTarget:
+                out_sel = (live_ext().double_tap_header_collapse_mode != 0) ? 1 : 0;
+                return { L"Fully collapsed (thin bar)", L"Semi-collapsed (icon strip)" };
             case kWDdShiftLineMinPressure: {
                 static constexpr uint32_t kPresets[11] = { 1u, 5u, 10u, 15u, 20u, 30u, 40u, 50u, 60u, 75u, 100u };
                 const uint32_t v = std::clamp<uint32_t>(live_ext().shift_line_min_pressure_pct, 1u, 100u);
@@ -3878,6 +3889,10 @@ private:
             case kWDdVerticalDockMinWidth: if (auto* e = live_ext_mut()) {
                 static constexpr uint32_t kChoices[4] = { 96u, 120u, 150u, 180u };
                 e->vertical_panel_dock_min_width = kChoices[std::clamp(idx, 0, 3)];
+                cfg_changed = true;
+            } break;
+            case kWDdHeaderDblTapTarget: if (auto* e = live_ext_mut()) {
+                e->double_tap_header_collapse_mode = (idx == 1) ? 1 : 0;
                 cfg_changed = true;
             } break;
             case kWDdShiftLineMinPressure: {
