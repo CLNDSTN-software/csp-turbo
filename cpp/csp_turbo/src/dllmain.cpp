@@ -14896,13 +14896,15 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
         }
         {
             const auto dt = g_dock_header_dbltap.stats();
-            tsink_printf(f, "dock_header_dbltap: on=%d verified=%d headers=%llu rebuilds=%llu taps=%llu fires=%llu toggles=%llu fail=%llu collapsed=%llu expanded=%llu icons=%llu bounce=%llu swallowed=%llu btn_rej=%llu seh=%llu\n",
+            tsink_printf(f, "dock_header_dbltap: on=%d verified=%d headers=%llu tab_hdrs=%llu rebuilds=%llu taps=%llu fires=%llu tab_fires=%llu toggles=%llu fail=%llu collapsed=%llu expanded=%llu icons=%llu bounce=%llu swallowed=%llu btn_rej=%llu seh=%llu\n",
                 dt.enabled ? 1 : 0,
                 dt.verified ? 1 : 0,
                 static_cast<unsigned long long>(dt.candidates),
+                static_cast<unsigned long long>(dt.tabbar_candidates),
                 static_cast<unsigned long long>(dt.rebuilds),
                 static_cast<unsigned long long>(dt.first_taps),
                 static_cast<unsigned long long>(dt.fires),
+                static_cast<unsigned long long>(dt.tabbar_fires),
                 static_cast<unsigned long long>(dt.toggles),
                 static_cast<unsigned long long>(dt.fire_failures),
                 static_cast<unsigned long long>(dt.to_collapsed),
