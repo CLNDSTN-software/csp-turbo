@@ -29,6 +29,7 @@
 // ============================================================================
 
 #include "ui_turbo_engines.hpp"
+#include "gpu_vram_exempt.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -60,6 +61,10 @@ struct MemPressureBudgets {
     bool     under_pressure        = false;
     bool     pause_slab_pool       = false;
     bool     pause_comp_cache      = false;
+    // Dedicated-VRAM exemption (appended; internal): priv_usage_bytes above is the exempted value CSP's MemCheck
+    // sees; raw_priv_usage_bytes is GetProcessMemoryInfo().PrivateUsage as measured.
+    uint64_t raw_priv_usage_bytes  = 0;
+    uint64_t vram_exempt_bytes     = 0;
 };
 
 inline MemPressureBudgets compute_memory_budgets(
@@ -300,10 +305,18 @@ public:
 
         uint64_t csp_slab_bytes = 0ULL;
         const uint64_t mem_limit  = read_csp_mem_state(csp_slab_bytes);
-        const uint64_t priv_usage = read_process_private_usage();
+        const uint64_t priv_raw   = read_process_private_usage();
+        // Dedicated RTX VRAM charged to PrivateUsage by WDDM is not CSP RAM: subtract the same physical-RAM-guarded
+        // exemption the QuerySystemAndProcessMemory detour applies, so E15 / E27 / E51 never drain on VRAM.
+        const uint64_t avail_phys = read_avail_phys();
+        const uint64_t priv_usage = vram_exempt::apply_private_usage(
+            priv_raw, vram_exempt::current_raw(), avail_phys, exempt_enabled_.load(std::memory_order_relaxed));
         out_budgets = compute_memory_budgets(
             mem_limit, priv_usage, cur_comp_bytes, cur_slab_bytes, cfg_comp_mb, cfg_slab_mb, csp_slab_bytes
         );
+        out_budgets.raw_priv_usage_bytes = priv_raw;
+        out_budgets.vram_exempt_bytes    = priv_raw - priv_usage;
+        last_vram_exempt_.store(out_budgets.vram_exempt_bytes, std::memory_order_relaxed);
 
         // Require 3 consecutive starved samples (>= 600 ms) before allowing a full cache wipe to 0,
         // preventing transient 200 ms RenderPreCache allocation spikes from nuking 8,000+ cached tiles!
@@ -333,6 +346,10 @@ public:
         refreshing_.store(false, std::memory_order_release);
         return true;
     }
+
+    // Stock Mode / live switch off: exact passthrough (no exemption).
+    void set_vram_exempt_enabled(bool on) noexcept { exempt_enabled_.store(on, std::memory_order_relaxed); }
+    uint64_t last_vram_exempt() const noexcept { return last_vram_exempt_.load(std::memory_order_relaxed); }
 
     bool try_begin_drain() noexcept {
         return !draining_.exchange(true, std::memory_order_acquire);
@@ -397,6 +414,12 @@ private:
         return 0ULL;
     }
 
+    static uint64_t read_avail_phys() noexcept {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullAvailPhys) : 0ULL;
+    }
+
     static uint64_t read_process_private_usage() noexcept {
         PROCESS_MEMORY_COUNTERS_EX pmc{};
         pmc.cb = sizeof(pmc);
@@ -422,6 +445,8 @@ private:
     std::atomic<uint64_t> slab_drains_{0};
     std::atomic<uint64_t> comp_trims_{0};
     std::atomic<uint32_t> comp_starved_streak_{0};
+    std::atomic<bool>     exempt_enabled_{true};
+    std::atomic<uint64_t> last_vram_exempt_{0};
 };
 
 // ============================================================================

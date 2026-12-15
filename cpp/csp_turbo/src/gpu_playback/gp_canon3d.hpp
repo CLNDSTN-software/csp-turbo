@@ -31,7 +31,7 @@ struct CanonSnapCal {
 };
 static constexpr uint8_t  kCanonSnapMaxTries = 8u;
 static constexpr uint8_t  kCanonSnapMaxWaits = 64u;  // paints without any textured tile -> Unsupported (phase classes)
-static constexpr uint32_t kCanonProbeScan    = 16u;  // clean candidate tiles read per paint while looking for texture
+static constexpr uint32_t kCanonProbeScan    = 16u;  // legacy cap (no longer applied: every visible clean tile is scanned)
 static constexpr uint32_t kCanonAuditWarmStreak = 8u; // passing overlap audits of a family before audit_every 1 thins out
 static constexpr uint32_t kCanonAuditWarmEvery  = 8u; // then: one overlap audit every 8th strip
 static constexpr uint32_t kCanonRefMaxTiles  = 16u;
@@ -78,6 +78,7 @@ struct CanonLayerState {
     uint8_t               ref_cur      = 0u;
     uint32_t              strip_commits = 0u;
     uint32_t              audit_ok_streak = 0u; // passing overlap audits (with compared pixels) since the family began
+    uint32_t              audit_fail_streak = 0u; // consecutive failed audits (kCanonAuditFailLatch latches the layer)
     CanonSentinel         sentinel{};
     uintptr_t             layer_ptr = 0u, layer_ctrl = 0u;
     uint64_t              real_key  = 0ULL;
@@ -103,6 +104,10 @@ struct CanonStats {
     uint64_t cam_hits = 0u;      // camera translations shifted by the Cam3DExtract2DSimilarity seam (renderer)
     uint64_t probe_waits = 0u;   // paints that found no clean textured tile to probe
     uint64_t audit_skipped = 0u; // strips not overlap-audited (audit_every > 1, or thinned once warm with audit_every 1)
+    uint64_t audit_inconclusive = 0u; // flat / transparent / 1D overlaps (never count toward a latch)
+    uint64_t audit_isolated = 0u;     // failed audits below kCanonAuditFailLatch: the space was dropped, no latch
+    uint64_t raw_calls = 0u;          // Render3D calls seen under phase-locked renders (renderer)
+    uint64_t probe_post = 0u;         // self-tests run after this paint's own strip render (clean LOD tiles)
 };
 
 enum class CanonFrameResult : uint8_t { Hit = 0u, Strip = 1u, Stock = 2u, Faulted = 3u };
@@ -196,6 +201,7 @@ private:
         ls.page_key = ls.space_key = ls.family_key = 0ULL;
         ls.ref[0].n = ls.ref[1].n = 0u;
         ls.audit_ok_streak = 0u;
+        ls.audit_fail_streak = 0u;
         ls.sentinel = CanonSentinel{};
     }
 
@@ -232,11 +238,13 @@ private:
         ly = y0 + floor_div_pow2(ref.cache_oy, k) - ref.split.dy + B;
     }
 
-    // Overlap audit of the strip just committed against the previous strip of the same space.
-    bool audit_overlap(const CanonRefStrip& cur, const CanonRefStrip& prev, uint32_t lsb, CanonStats& st) noexcept {
-        if (prev.n == 0u || prev.space_key != cur.space_key) return true;
+    // Overlap audit of the strip just committed against the previous strip of the same space. Phase-class strips are
+    // judged on SADs and texture energy aggregated over EVERY overlapping tile pair (canon_audit_phase_verdict): one
+    // transparent / flat pair can no longer fail the strip. Pass also when there is nothing to compare.
+    CanonAuditVerdict audit_overlap(const CanonRefStrip& cur, const CanonRefStrip& prev, uint32_t lsb, CanonStats& st) noexcept {
+        if (prev.n == 0u || prev.space_key != cur.space_key) return CanonAuditVerdict::Pass;
         uint64_t compared = 0u, bad = 0u;
-        bool class_ok = true;
+        CanonPhaseAudit acc{};
         bool any = false;
         for (uint32_t i = 0u; i < cur.n; ++i) {
             const CanonRefTile& a = cur.tiles[i];
@@ -254,14 +262,22 @@ private:
                     bad      += r.bad;
                 } else if (ix1 - ix0 > 2 && iy1 - iy0 > 2) {
                     // b window around the claimed position: one px of margin inside b's tile on every side.
-                    class_ok = class_ok && canon_audit_phase_class(pa + 257u, 256u, pb, 256u, ix1 - ix0 - 2, iy1 - iy0 - 2);
+                    canon_audit_phase_accumulate(acc, pa + 257u, 256u, pb, 256u, ix1 - ix0 - 2, iy1 - iy0 - 2);
                 }
             }
         }
-        if (!any) return true;
-        const bool ok = cur.phase_locked ? (bad * 1000u <= compared) : class_ok;
-        if (ok) ++st.audit_ok; else ++st.audit_bad;
-        return ok;
+        if (!any) return CanonAuditVerdict::Pass;
+        CanonAuditVerdict v = CanonAuditVerdict::Pass;
+        if (cur.phase_locked) {
+            if (compared == 0u) return CanonAuditVerdict::Pass;
+            v = (bad * 1000u <= compared) ? CanonAuditVerdict::Pass : CanonAuditVerdict::Fail;
+        } else {
+            v = canon_audit_phase_verdict(acc);
+        }
+        if (v == CanonAuditVerdict::Pass)              ++st.audit_ok;
+        else if (v == CanonAuditVerdict::Fail)         ++st.audit_bad;
+        else                                           ++st.audit_inconclusive;
+        return v;
     }
 
     // Probe tile of the self-test: never a blind corner (an empty corner is flat -> Inconclusive, and burned 8 x 4 renders
@@ -293,11 +309,10 @@ private:
             return a.key != b.key ? a.key < b.key : (a.t.y != b.t.y ? a.t.y < b.t.y : a.t.x < b.t.x);
         });
         probe_px_.resize(4u * 65536u);
-        uint32_t read = 0u;
+        // Every visible clean tile is a candidate (nearest the center first): a sparse pose may only carry texture far
+        // from the center, and the old 16-tile scan then waited forever at LOD 0.
         for (const ProbeCand& c : cand_) {
-            if (read >= kCanonProbeScan) break;
             if (!be.tile_clean(ref, c.t)) continue;
-            ++read;
             bool opq = false;
             if (!be.read_tile(ref, c.t, probe_px_.data(), opq)) continue;
             if (canon_has_texture_energy(probe_px_.data())) { out = c.t; return true; }
@@ -467,11 +482,10 @@ private:
         const uint32_t nr = canon_merge_tile_rects(missing_.data(), missing_.size(), rects, kCanonMaxStripRects);
         if (nr == 0u) return CanonFrameResult::Stock;
 
-        // Self-test on the first strip with r != 0 while the calibration is unknown (this frame stays phase-class).
-        if (cfg.snap && !ref.split.exact() && !ref.phase_locked && ls.cal.state == CanonSnapState::Unknown) {
-            run_probe(ref, win, be, ls, st);
-            if (gp::CspSandbox::tripped()) return CanonFrameResult::Faulted;
-        }
+        // Self-test on a strip with r != 0 while the calibration is unknown (this frame stays phase-class). It runs AFTER
+        // this paint's render_rect() + refresh() + commit (below), so the probe always finds clean native tiles at the
+        // paint's LOD on the very first fractional frame instead of waiting on CSP's still-dirty offscreen.
+        const bool probe_due = cfg.snap && !ref.split.exact() && !ref.phase_locked && ls.cal.state == CanonSnapState::Unknown;
 
         const bool inval_ok = be.can_invalidate();
         uint32_t total_tiles = 0u;
@@ -580,21 +594,45 @@ private:
             return CanonFrameResult::Stock;
         }
 
-        // Overlap audit (every audit_every strip commits; thinned once warm, see above).
+        // Overlap audit (every audit_every strip commits; thinned once warm, see above). Tri-state: Inconclusive never
+        // counts; a Fail drops this space (its pixels are never shown: Stock frame, fresh re-render next paint) and only
+        // kCanonAuditFailLatch consecutive Fails latch the layer off the canonical path.
         ++ls.strip_commits;
         if (audit_now) {
             const uint64_t ok0 = st.audit_ok;
-            if (!audit_overlap(cur, ls.ref[ls.ref_cur ^ 1u], cfg.audit_lsb, st)) {
-                latch(eng, ls, kCanonLatchAudit);
+            const CanonAuditVerdict v = audit_overlap(cur, ls.ref[ls.ref_cur ^ 1u], cfg.audit_lsb, st);
+            if (v == CanonAuditVerdict::Fail) {
+                ls.audit_ok_streak = 0u;
+                if (++ls.audit_fail_streak >= kCanonAuditFailLatch) {
+                    latch(eng, ls, kCanonLatchAudit);
+                } else {
+                    ++st.audit_isolated;
+                    for (const uint64_t pk : ls.pages) eng.evict_canon_space(pk);
+                    ls.pages.clear();
+                    ls.page_key = ls.space_key = 0ULL;
+                    ls.ref[0].n = ls.ref[1].n = 0u;
+                    ls.sentinel = CanonSentinel{};
+                }
                 be.invalidate_all(ref.layer_ptr, ref.layer_ctrl, ref.real_key);
                 ++st.frames_stock;
                 return CanonFrameResult::Stock;
             }
-            if (st.audit_ok > ok0) ++ls.audit_ok_streak;
+            if (v == CanonAuditVerdict::Pass && st.audit_ok > ok0) {
+                ls.audit_fail_streak = 0u;
+                ++ls.audit_ok_streak;
+            }
         } else if (cfg.audit_every != 0u) {
             ++st.audit_skipped;
         }
         if (cur.n > 0u) ls.ref_cur ^= 1u;
+
+        // Post-render self-test (see probe_due): clean tiles of this LOD exist now.
+        if (probe_due && !slot_fail && ls.cal.state == CanonSnapState::Unknown) {
+            const uint64_t probes0 = st.probes;
+            run_probe(ref, win, be, ls, st);
+            if (st.probes > probes0) ++st.probe_post;
+            if (gp::CspSandbox::tripped()) return CanonFrameResult::Faulted;
+        }
 
         // Re-test (Section 3.6 step 8): not covered -> Stock frame; three in a row latch the layer.
         missing_.clear();
