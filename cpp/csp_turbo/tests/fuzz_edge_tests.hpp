@@ -2234,6 +2234,7 @@ static const char* const kFzIniKeys[] = {
     "gpu_timeline_settle_ms", "gpu_timeline_kind_mask", "gpu_timeline_parity_every", "gpu_timeline_watchdog_ms",
     "gpu_timeline_idle_release_ms", "exp_remember_timeline_view", "exp_fps_render_details", "fps_details_refresh_ms",
     "exp_rotate_double_tap_reset", "rotate_double_tap_radius_px", "rotate_double_tap_window_ms", "exp_double_tap_header_collapse",
+    "exp_disable_alt_menu",
 };
 
 inline bool fz_write_file(const std::wstring& path, const std::string& bytes) {
@@ -2494,6 +2495,7 @@ static const FzCfgField kFzCfgFields[] = {
     { "TurboConfigExt.gpu_playback_pose3d_vram_pct", offsetof(FzCfgPair, ext) + offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct), sizeof(TurboConfigExt::gpu_playback_pose3d_vram_pct) },
     { "TurboConfigExt.gpu_playback_pose3d_max_poses", offsetof(FzCfgPair, ext) + offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses), sizeof(TurboConfigExt::gpu_playback_pose3d_max_poses) },
     { "TurboConfigExt.gpu_playback_pose3d_audit_every", offsetof(FzCfgPair, ext) + offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every), sizeof(TurboConfigExt::gpu_playback_pose3d_audit_every) },
+    { "TurboConfigExt.exp_disable_alt_menu", offsetof(FzCfgPair, ext) + offsetof(TurboConfigExt, exp_disable_alt_menu), sizeof(TurboConfigExt::exp_disable_alt_menu) },
 };
 
 inline bool& fz_ini_flush() { static bool v = [] { char b[8]{}; size_t n = 0; getenv_s(&n, b, sizeof(b), "FZ_INI_FLUSH"); return n != 0; }(); return v; }
