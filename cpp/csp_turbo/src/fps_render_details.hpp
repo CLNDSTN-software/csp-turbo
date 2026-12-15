@@ -391,13 +391,16 @@ struct Rgb {
 struct HudTheme {
     Rgb surface, border, sep, primary, unit, secondary;
     Rgb acc_gpu, acc_vp, acc_cpu, acc_fallback, fallback_text;
+    Rgb lbl_3d, lbl_vram, lbl_proof, lbl_lod;   // keyword hues, >= 5:1 on surface
 };
 inline constexpr HudTheme kHudDark{
     {0x16, 0x18, 0x1C}, {0x4A, 0x4F, 0x57}, {0x3A, 0x3F, 0x46}, {0xFF, 0xFF, 0xFF}, {0xC9, 0xCE, 0xD6}, {0xB4, 0xBA, 0xC3},
-    {0x4E, 0xB8, 0x7A}, {0x8F, 0xB4, 0xE8}, {0xA9, 0xAF, 0xB8}, {0xE0, 0xAE, 0x62}, {0xF0, 0xC2, 0x7A} };
+    {0x4E, 0xB8, 0x7A}, {0x8F, 0xB4, 0xE8}, {0xA9, 0xAF, 0xB8}, {0xE0, 0xAE, 0x62}, {0xF0, 0xC2, 0x7A},
+    {0xE6, 0x9D, 0x83}, {0xA9, 0x9A, 0xEA}, {0xEC, 0xA6, 0xC4}, {0x7D, 0xCF, 0xE3} };
 inline constexpr HudTheme kHudLight{
     {0xF7, 0xF8, 0xFA}, {0x8A, 0x90, 0x99}, {0xC5, 0xCA, 0xD1}, {0x10, 0x12, 0x16}, {0x3A, 0x3F, 0x47}, {0x47, 0x4D, 0x56},
-    {0x1B, 0x7A, 0x46}, {0x2A, 0x5D, 0xA8}, {0x5C, 0x63, 0x6D}, {0x9A, 0x5A, 0x00}, {0x7A, 0x46, 0x00} };
+    {0x1B, 0x7A, 0x46}, {0x2A, 0x5D, 0xA8}, {0x5C, 0x63, 0x6D}, {0x9A, 0x5A, 0x00}, {0x7A, 0x46, 0x00},
+    {0x9C, 0x45, 0x25}, {0x5C, 0x44, 0x9E}, {0x8A, 0x34, 0x60}, {0x0C, 0x6C, 0x80} };
 inline const HudTheme& hud_theme(bool is_dark) noexcept { return is_dark ? kHudDark : kHudLight; }
 inline Rgb accent_for(const HudTheme& t, RenderKind k) noexcept {
     if (is_gpu_e82(k))                return t.acc_gpu;
@@ -475,7 +478,9 @@ private:
 };
 
 // ---- Layout -------------------------------------------------------------------------------------------
-enum class HudRole : uint8_t { FpsNum, FpsUnit, MsNum, MsUnit, Mode, Tiles, Lod, Proof, Vram, Mat };
+// Appended roles keep existing enum values; Mat / Vram / Lod name the value run, *Label names the tinted keyword.
+enum class HudRole : uint8_t { FpsNum, FpsUnit, MsNum, MsUnit, Mode, Tiles, Lod, Proof, Vram, Mat,
+                               MatLabel, VramLabel, LodLabel };
 enum class HudRectKind : uint8_t { Surface, Border, Rule, Bar };
 struct HudText {
     HudRole role  = HudRole::FpsNum;
@@ -491,7 +496,7 @@ struct HudRect {
     HudRectKind kind = HudRectKind::Surface;
 };
 static constexpr int32_t kHudMaxRects = 10;
-static constexpr int32_t kHudMaxTexts = 10;
+static constexpr int32_t kHudMaxTexts = 16;   // full readout uses 13 runs (3 split keyword/value pairs)
 static constexpr int32_t kHudDropNoLabel = 6; // drop levels 0..5 drop secondary items, 6 drops the mode label
 struct HudLayout {
     bool     ok = false;
@@ -512,8 +517,9 @@ struct HudLayout {
 // Advance width in px of text in font, < 0 on failure.
 using HudMeasureFn = int32_t (*)(void* ctx, HudFont font, const wchar_t* text, int32_t len);
 
-// Reserved template widths, measured once per font pair.
-enum HudTpl : int32_t { kTplNum = 0, kTplFpsUnit, kTplMsUnit, kTplTiles, kTplReuse, kTplLod, kTplProof, kTplVram, kTplMat, kTplCount };
+// Reserved template widths, measured once per font pair (Pre* = keyword + space advance).
+enum HudTpl : int32_t { kTplNum = 0, kTplFpsUnit, kTplMsUnit, kTplTiles, kTplReuse, kTplLod, kTplProof, kTplVram, kTplMat,
+                        kTplPreMat, kTplPreVram, kTplPreLod, kTplCount };
 
 struct HudLatches {          // one per UI thread, reset with the Smoother (new playback session)
     WidthLatch total, mode;
@@ -554,12 +560,17 @@ inline HudLayout layout_hud(
     // 2. Slot widths.
     const int32_t tkey = m.primary_px * 1000 + m.secondary_px;
     if (latch.tpl_key != tkey) {
+        const int32_t w_d8 = wlen(HudFont::Secondary, L"8");
         const int32_t w[kTplCount] = {
             wlen(HudFont::Primary, L"88.8"),       wlen(HudFont::Secondary, L"fps"),
             wlen(HudFont::Secondary, L"ms"),       wlen(HudFont::Secondary, L"888 tiles"),
             wlen(HudFont::Secondary, L"Reuse"),    wlen(HudFont::Secondary, L"LOD 8"),
             wlen(HudFont::Secondary, L"Proof"),    wlen(HudFont::Secondary, L"VRAM 8888 MB"),
-            wlen(HudFont::Secondary, L"3D 88 ms") };
+            wlen(HudFont::Secondary, L"3D 88 ms"),
+            wlen(HudFont::Secondary, L"3D 8")   - w_d8,
+            wlen(HudFont::Secondary, L"VRAM 8") - w_d8,
+            wlen(HudFont::Secondary, L"LOD 8")  - w_d8 };
+        if (w_d8 <= 0) return L;
         for (int32_t i = 0; i < kTplCount; ++i) if (w[i] <= 0) return L;
         std::memcpy(latch.tpl_w, w, sizeof(w));
         latch.tpl_key = tkey;
@@ -580,14 +591,20 @@ inline HudLayout layout_hud(
     const int32_t fps_slot = latch.fps_slot, ms_slot = latch.ms_slot;
     const int32_t mode_w   = latch.mode.update(w_label, now_ms);
 
-    // Secondary items, leftmost first (= drop order).
-    struct Sec { bool on; HudRole role; bool right; int32_t slot; int32_t w; wchar_t text[24]; };
+    // Secondary items, leftmost first (= drop order). Keyword tinted, numeric value neutral.
+    struct Sec {
+        bool on; HudRole role; HudRole lbl_role; bool right; int32_t slot; int32_t w;
+        int32_t pre_len; int32_t pre_w; Rgb lbl; wchar_t text[24];
+    };
     Sec sec[5]{};
-    sec[0].role = HudRole::Mat;   sec[0].right = true;
-    sec[1].role = HudRole::Vram;  sec[1].right = true;
-    sec[2].role = HudRole::Proof; sec[2].right = false;
-    sec[3].role = HudRole::Lod;   sec[3].right = false;
-    sec[4].role = HudRole::Tiles; sec[4].right = true;
+    sec[0].role = HudRole::Mat;   sec[0].lbl_role = HudRole::MatLabel;  sec[0].right = true;
+    sec[0].pre_len = 3; sec[0].pre_w = tw[kTplPreMat];  sec[0].lbl = t.lbl_3d;
+    sec[1].role = HudRole::Vram;  sec[1].lbl_role = HudRole::VramLabel; sec[1].right = true;
+    sec[1].pre_len = 5; sec[1].pre_w = tw[kTplPreVram]; sec[1].lbl = t.lbl_vram;
+    sec[2].role = HudRole::Proof; sec[2].right = false; sec[2].lbl = t.lbl_proof;
+    sec[3].role = HudRole::Lod;   sec[3].lbl_role = HudRole::LodLabel;  sec[3].right = false;
+    sec[3].pre_len = 4; sec[3].pre_w = tw[kTplPreLod];  sec[3].lbl = t.lbl_lod;
+    sec[4].role = HudRole::Tiles; sec[4].right = true;  sec[4].lbl = t.secondary;
     if (d.has_mat)       { sec[0].on = true; fmt_mat(sec[0].text, 24, d.mat_ms); sec[0].slot = tw[kTplMat]; }
     if (d.vram_mb > 0u)  { sec[1].on = true; fmt_vram(sec[1].text, 24, d.vram_mb); sec[1].slot = tw[kTplVram]; }
     if (d.proof)         { sec[2].on = true; std::swprintf(sec[2].text, 24, L"Proof"); sec[2].slot = tw[kTplProof]; }
@@ -689,7 +706,14 @@ inline HudLayout layout_hud(
         if (first_sec) { add_rule(r); first_sec = false; }
         else           { r -= m.sec_gap; }
         const int32_t tx = sec[i].right ? (r - sec[i].w) : (r - sec[i].slot);
-        add_text(sec[i].role, HudFont::Secondary, t.secondary, tx, sec_y, sec[i].text);
+        if (sec[i].pre_len > 0) {
+            wchar_t kw[8]{};
+            std::wmemcpy(kw, sec[i].text, static_cast<size_t>(sec[i].pre_len - 1));
+            add_text(sec[i].lbl_role, HudFont::Secondary, sec[i].lbl, tx, sec_y, kw);
+            add_text(sec[i].role, HudFont::Secondary, t.secondary, tx + sec[i].pre_w, sec_y, sec[i].text + sec[i].pre_len);
+        } else {
+            add_text(sec[i].role, HudFont::Secondary, sec[i].lbl, tx, sec_y, sec[i].text);
+        }
         r -= sec[i].slot;
     }
     L.ok = (r - m.pad_x >= x0);
