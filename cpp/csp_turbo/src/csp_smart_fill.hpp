@@ -318,6 +318,24 @@ struct SmartFillHostCallbacks {
     FillCommitFn orig_commit_fill = nullptr;
 };
 
+// Telemetry for the last free-draw (Shift+drag) gap dam commit attempt (live check / bug reports).
+struct SmartFillFreehandCommit {
+    uint32_t raw_pts     = 0u;     // captured points before simplification
+    uint32_t pts         = 0u;     // polyline points after simplification
+    double   arc_len     = 0.0;    // canvas px
+    uint32_t cells       = 0u;
+    uint32_t seal_added  = 0u;     // rasterizer Pass C additions (expected 0)
+    uint32_t flank_added = 0u;
+    uint64_t raster_us   = 0ULL;   // last rasterization time
+    int32_t  sigma       = 0;      // final far side: +1 left of travel, -1 right
+    bool     flipped     = false;  // dry-run self-check flipped the vote
+    uint64_t prev        = 0ULL;   // filled pixels before the dam (current traces)
+    uint64_t new_filled  = 0ULL;   // filled pixels with the dam (dry run)
+    uint64_t lost        = 0ULL;   // dam cells that were filled before
+    int64_t  sealed      = 0;      // prev - new_filled - lost
+    bool     accepted    = false;
+};
+
 class CspSmartFillBridge {
 public:
     void init(uint8_t* exe_base) noexcept {
@@ -329,6 +347,9 @@ public:
         stroke_quick_unfill_latched_ = false;
         stroke_quick_unfill_slot_    = kSmartFillColorSlotNone;
         gap_suggestions_enabled_.store(true, std::memory_order_release);
+        drag_cap_.reset();
+        last_freehand_   = SmartFillFreehandCommit{};
+        refill_attempts_ = 0ULL;
         fn_render_ref_rect_        = g_sym_table.helper_fn<RenderRefRectFn>("PWFloodFill::RenderRefRect");
         fn_layer_is_editing_mask_  = g_sym_table.helper_fn<LayerIsEditingMaskFn>("PWLayer::IsEditingMask");
         fn_layer_ensure_rendered_  = g_sym_table.helper_fn<LayerEnsureRenderedFn>("PWLayer::EnsureRendered");
@@ -742,6 +763,46 @@ public:
         return quick_unfill_commits_.load(std::memory_order_relaxed);
     }
 
+    // Free-draw gap dam telemetry (UI thread writer; read for the live check and bug reports)
+    const SmartFillFreehandCommit& last_freehand_commit() const noexcept { return last_freehand_; }
+    uint64_t freehand_commits() const noexcept { return freehand_commits_.load(std::memory_order_relaxed); }
+
+    // Headless test hooks for the free-draw gap dam
+    bool test_apply_manual_dam_polyline(std::vector<SmartFillDamPt> pts, const TurboConfig& cfg, const TurboConfigExt& ext) {
+        const size_t before = active_ ? active_->ops.size() : 0u;
+        const uint32_t raw_cnt = static_cast<uint32_t>(pts.size());
+        apply_manual_dam_polyline(std::move(pts), raw_cnt, cfg, ext);
+        return active_ != nullptr && active_->ops.size() > before;
+    }
+    int test_resolve_polyline_side(const std::vector<SmartFillDamPt>& pts) const noexcept {
+        return resolve_manual_polyline_dam_side(pts);
+    }
+    void test_build_polyline_dam_op(SmartFillVirtualOp& op, int side_sign) const {
+        if (active_) build_polyline_dam_op(op, side_sign, active_->bounds);
+    }
+    std::pair<uint32_t, uint32_t> test_polyline_side_reach(const SmartFillVirtualOp& op) const {
+        std::vector<const sf::fill::smart::SmartFillTrace*> trs;
+        if (active_) for (const auto& pk : active_->pockets) trs.push_back(&pk.trace);
+        const SideReach rc = polyline_side_reach(op, trs);
+        return { rc.near_reached, rc.far_reached };
+    }
+    void test_try_far_side_flip(int32_t x, int32_t y, const TurboConfig& cfg, const TurboConfigExt& ext) {
+        try_far_side_flip(x, y, cfg, ext);
+    }
+    const std::vector<SmartFillVirtualOp>* test_active_ops() const noexcept { return active_ ? &active_->ops : nullptr; }
+    std::vector<SmartFillVirtualOp>* test_active_ops_mut() noexcept { return active_ ? &active_->ops : nullptr; }
+    size_t test_active_hist_size() const noexcept { return active_ ? active_->hist.size() : 0u; }
+    const SmartFillHistSnap* test_active_hist_back() const noexcept {
+        return (active_ && !active_->hist.empty()) ? &active_->hist.back() : nullptr;
+    }
+    uint64_t test_refill_calls() const noexcept { return refill_attempts_; }
+    uint64_t test_count_session_reached() const noexcept { return count_session_reached(); }
+    bool   test_drag_active() const noexcept { return drag_active_; }
+    bool   test_drag_capture_enabled() const noexcept { return drag_cap_.enabled; }
+    size_t test_drag_capture_points() const noexcept { return drag_cap_.pts.size(); }
+    void   test_set_viewport(const CanvasViewportTransform& xf) noexcept { viewport_xf_ = xf; }
+    void   test_clear_active_session_only() noexcept { clear_active_session_only(false); }
+
     const SmartFillLastExecDiag& last_exec_diag() const noexcept {
         return last_exec_diag_;
     }
@@ -835,6 +896,7 @@ public:
         cancel_async_analysis();
         const bool had_cursor_ovr = drag_active_ || pin_drag_.active || (hovered_.kind != SmartFillPinHitKind::None);
         drag_active_     = false;
+        drag_cap_.reset();
         wt_lbtn_was_down_ = false;
         pin_drag_.reset();
         hovered_         = SmartFillPinHit{};
@@ -894,6 +956,7 @@ public:
         cancel_async_analysis();
         const bool had_cursor_ovr = drag_active_ || pin_drag_.active || (hovered_.kind != SmartFillPinHitKind::None);
         drag_active_     = false;
+        drag_cap_.reset();
         wt_lbtn_was_down_ = false;
         pin_drag_.reset();
         hovered_         = SmartFillPinHit{};
@@ -958,7 +1021,8 @@ public:
             now_ms,
             show_pinches,
             pin_drag_.active ? &pin_drag_ : nullptr,
-            &overlay_theme_
+            &overlay_theme_,
+            (drag_active_ && drag_cap_.enabled) ? &drag_cap_.pts : nullptr
         );
     }
 
@@ -1010,7 +1074,7 @@ public:
                 return (m == WM_RBUTTONDOWN);
             }
             if (drag_active_) {
-                drag_active_ = false;
+                reset_manual_drag();
                 notify_cursor_changed();
                 invalidate_canvas();
                 return (m == WM_RBUTTONDOWN);
@@ -1040,7 +1104,7 @@ public:
                     return true;
                 }
                 if (drag_active_) {
-                    drag_active_ = false;
+                    reset_manual_drag();
                     invalidate_canvas();
                     return true;
                 }
@@ -1163,7 +1227,8 @@ public:
                     if (viewport_xf_.client_to_canvas(cl_x, cl_y, cx, cy)) {
                         drag_bx_ = cx;
                         drag_by_ = cy;
-                        if ((now_ms - last_drag_inv_ms_) >= 16ULL) {
+                        const bool app = drag_cap_.add(SmartFillFreehandCapture::Src::Wintab, cl_x, cl_y, cx, cy, now_ms);
+                        if (app || (now_ms - last_drag_inv_ms_) >= 16ULL) {
                             last_drag_inv_ms_ = now_ms;
                             invalidate_canvas();
                         }
@@ -1232,7 +1297,10 @@ public:
                 if (viewport_xf_.client_to_canvas(cl_x, cl_y, cx, cy)) {
                     drag_bx_ = cx;
                     drag_by_ = cy;
-                    if ((now_ms - last_drag_inv_ms_) >= 16ULL) {
+                    const bool app = drag_cap_.add(is_ptr_move ? SmartFillFreehandCapture::Src::Pointer
+                                                               : SmartFillFreehandCapture::Src::Mouse,
+                                                   cl_x, cl_y, cx, cy, now_ms);
+                    if (app || (now_ms - last_drag_inv_ms_) >= 16ULL) {
                         last_drag_inv_ms_ = now_ms;
                         invalidate_canvas();
                     }
@@ -1277,11 +1345,11 @@ public:
         // Press-down handler (WM_LBUTTONDOWN + Windows Ink 0x0246 WM_POINTERDOWN)
         if (is_down_msg) {
             if (!in_canvas) return false;
-            const bool space = (GetKeyState(VK_SPACE)   & 0x8000) != 0;
+            const bool space = key_down(VK_SPACE);
             if (space) return false; // Never hijack Space+Drag canvas pan!
-            const bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;
-            const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            const bool alt   = (GetKeyState(VK_MENU)    & 0x8000) != 0;
+            const bool shift = key_down(VK_SHIFT);
+            const bool ctrl  = key_down(VK_CONTROL);
+            const bool alt   = key_down(VK_MENU);
             if (alt) return false; // Let CSP Eyedropper / Alt work normally
             if (ext.exp_smart_fill_quick_unfill && ctrl && shift) {
                 // Ctrl+Shift+Click starts a fresh Quick Unfill immediately instead of a virtual Dam/Open
@@ -1315,6 +1383,11 @@ public:
                     drag_start_wy_   = cl_y;
                     drag_ax_ = drag_bx_ = cx;
                     drag_ay_ = drag_by_ = cy;
+                    // Free-draw applies to Shift+drag dams only; Ctrl+drag openings stay straight.
+                    drag_cap_.begin(shift && ext.smart_fill_freehand_dam != 0,
+                                    is_ptr_down ? SmartFillFreehandCapture::Src::Pointer
+                                                : SmartFillFreehandCapture::Src::Mouse,
+                                    cl_x, cl_y, cx, cy, now_ms);
                     notify_cursor_changed();
                     last_drag_inv_ms_ = now_ms;
                     invalidate_canvas();
@@ -1344,7 +1417,15 @@ public:
             viewport_xf_.client_to_canvas(cl_x, cl_y, cx, cy);
             drag_bx_ = cx;
             drag_by_ = cy;
-            const double screen_dist = std::hypot(cl_x - drag_start_wx_, cl_y - drag_start_wy_);
+            drag_cap_.finish(cl_x, cl_y, cx, cy);
+            // Mode latched at press; unticking the setting mid-drag forces the straight dam.
+            const bool freehand = drag_cap_.enabled && drag_kind_ == SmartFillOpKind::Dam &&
+                                  ext.smart_fill_freehand_dam != 0;
+            const double end_dist = std::hypot(cl_x - drag_start_wx_, cl_y - drag_start_wy_);
+            // A loop that returns to its start is not a click: free-draw uses the max excursion.
+            const double screen_dist = freehand ? drag_cap_.max_excursion_px : end_dist;
+            std::vector<SmartFillDamPt> fh_pts = std::move(drag_cap_.pts);
+            drag_cap_.reset();
             if (screen_dist < 4.5) {
                 // Short Shift+click: either hit a pin or attempt Far-Side Flip across an existing dam!
                 const SmartFillPinHit hit = hit_test_pins(cl_x, cl_y, 16.0, allow_sugg);
@@ -1352,6 +1433,16 @@ public:
                     handle_pin_click(hit, cfg, ext);
                 } else if (drag_kind_ == SmartFillOpKind::Dam) {
                     try_far_side_flip(static_cast<int32_t>(std::floor(cx)), static_cast<int32_t>(std::floor(cy)), cfg, ext);
+                } else {
+                    invalidate_canvas();
+                }
+            } else if (freehand) {
+                const uint32_t raw_cnt = static_cast<uint32_t>(fh_pts.size());
+                if (smart_fill_finalize_dam_polyline(fh_pts, view_scale_at(cx, cy))) {
+                    apply_manual_dam_polyline(std::move(fh_pts), raw_cnt, cfg, ext);
+                } else if (end_dist >= 4.5) {
+                    // Straight within tolerance: the classic straight dam, exactly as before.
+                    apply_manual_swipe(drag_kind_, drag_ax_, drag_ay_, drag_bx_, drag_by_, cfg, ext);
                 } else {
                     invalidate_canvas();
                 }
@@ -2850,6 +2941,15 @@ private:
         SmartFillVirtualOp& op, double nx, double ny, const PWRect& bounds
     ) {
         if (op.kind != SmartFillOpKind::Dam) return;
+        if (!op.polyline.empty()) {
+            // Free-draw dam: the side is a sign against the left normal at the pin (geometry never rewritten).
+            double px = 0.0, py = 0.0, ux = 1.0, uy = 0.0;
+            const double S = smart_fill_polyline_length(op.polyline.data(), op.polyline.size());
+            smart_fill_polyline_at(op.polyline.data(), op.polyline.size(), 0.5 * S, px, py, ux, uy);
+            const double dot = nx * (-uy) + ny * ux;
+            build_polyline_dam_op(op, dot > 0.0 ? +1 : (dot < 0.0 ? -1 : -static_cast<int>(op.side_sign)), bounds);
+            return;
+        }
         op.dir_x = nx;
         op.dir_y = ny;
         const double depth   = op.upgraded_seal ? 4.5 : 2.6;
@@ -2935,6 +3035,325 @@ private:
         }
     }
 
+    // ---- Free-draw gap dam (Shift+drag follows the stroke) ----
+    static constexpr int64_t kFreehandMinSealedPx = 16;
+
+    struct SideReach {
+        uint32_t near_reached = 0u;
+        uint32_t far_reached  = 0u;
+    };
+
+    void reset_manual_drag() noexcept {
+        drag_active_ = false;
+        drag_cap_.reset();
+    }
+
+    bool key_down(int vk) const noexcept {
+        if (test_use_mock_keys_) {
+            if (vk == VK_CONTROL) return test_ctrl_;
+            if (vk == VK_SHIFT)   return test_shift_;
+            if (vk == VK_MENU)    return test_alt_;
+            if (vk == VK_SPACE)   return test_space_;
+        }
+        return (GetKeyState(vk) & 0x8000) != 0;
+    }
+
+    // Client px per canvas px around (cx, cy); 1.0 on failure.
+    double view_scale_at(double cx, double cy) const noexcept {
+        double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+        if (!viewport_xf_.canvas_to_client(cx, cy, x0, y0) ||
+            !viewport_xf_.canvas_to_client(cx + 1.0, cy, x1, y1)) return 1.0;
+        const double z = std::hypot(x1 - x0, y1 - y0);
+        return (std::isfinite(z) && z > 1e-6) ? z : 1.0;
+    }
+
+    // Min BFS distance at a canvas point across the current pocket traces (kUnreached when none).
+    uint32_t trace_min_dist_at(double sx, double sy) const noexcept {
+        uint32_t best = sf::fill::smart::SmartFillTrace::kUnreached;
+        if (!active_ || !std::isfinite(sx) || !std::isfinite(sy)) return best;
+        const int32_t px = static_cast<int32_t>(std::floor(sx));
+        const int32_t py = static_cast<int32_t>(std::floor(sy));
+        for (const auto& pk : active_->pockets) {
+            const auto& tr = pk.trace;
+            if (tr.width <= 0 || tr.height <= 0 || tr.bfsDist.empty()) continue;
+            const int32_t lx = px - (active_->bounds.left + tr.originX);
+            const int32_t ly = py - (active_->bounds.top  + tr.originY);
+            if (lx < 0 || ly < 0 || lx >= tr.width || ly >= tr.height) continue;
+            const size_t idx = static_cast<size_t>(ly) * static_cast<size_t>(tr.width) + static_cast<size_t>(lx);
+            if (idx < tr.bfsDist.size() && tr.bfsDist[idx] < best) best = tr.bfsDist[idx];
+        }
+        return best;
+    }
+
+    static int polyline_sample_count(double arc_len) noexcept {
+        return std::clamp<int>(static_cast<int>(std::lround(arc_len / 12.0)), 5, 33);
+    }
+
+    // Far side (+1 left of travel / -1 right) by a paired BFS vote along the whole arc.
+    int resolve_manual_polyline_dam_side(const std::vector<SmartFillDamPt>& pts) const noexcept {
+        const size_t n = pts.size();
+        const double S = smart_fill_polyline_length(pts.data(), n);
+        if (!active_ || n < 2u || !(S > 1e-6)) return +1;
+        constexpr uint32_t kUn = sf::fill::smart::SmartFillTrace::kUnreached;
+        const int K = polyline_sample_count(S);
+        int votes = 0;
+        uint32_t min_l = kUn, min_r = kUn;
+        static constexpr double kSs[3] = { 2.0, 4.0, 6.0 };
+        for (int j = 0; j < K; ++j) {
+            const double s = S * (0.1 + 0.8 * (static_cast<double>(j) + 0.5) / static_cast<double>(K));
+            double x = 0.0, y = 0.0, ux = 1.0, uy = 0.0;
+            smart_fill_polyline_at(pts.data(), n, s, x, y, ux, uy);
+            const double mx = -uy, my = ux;
+            uint32_t L = kUn, R = kUn;
+            for (double st : kSs) {
+                for (int side : { +1, -1 }) {
+                    const double qx = x + static_cast<double>(side) * mx * st;
+                    const double qy = y + static_cast<double>(side) * my * st;
+                    const SmartFillPolySide sd = smart_fill_polyline_side(pts.data(), n, qx, qy);
+                    if (sd.sign != side || sd.dist < 0.6 * st) continue;   // landed beyond another arm
+                    const uint32_t d = trace_min_dist_at(qx, qy);
+                    if (side > 0) L = std::min(L, d); else R = std::min(R, d);
+                }
+            }
+            min_l = std::min(min_l, L);
+            min_r = std::min(min_r, R);
+            if (L < R) --votes;        // left is upstream (near) -> far = right
+            else if (R < L) ++votes;   // right is upstream -> far = left
+        }
+        if (votes > 0) return +1;
+        if (votes < 0) return -1;
+        if (min_l < min_r) return -1;
+        if (min_r < min_l) return +1;
+        // Tie / trace-free fallback: the nearest pocket seed to the pin is on the near side.
+        double px = 0.0, py = 0.0, ux = 1.0, uy = 0.0;
+        smart_fill_polyline_at(pts.data(), n, 0.5 * S, px, py, ux, uy);
+        int32_t ref_sx = active_->seed_x;
+        int32_t ref_sy = active_->seed_y;
+        double best_d2 = 1e300;
+        for (const auto& pk : active_->pockets) {
+            const double dx = static_cast<double>(pk.seed_x) - px;
+            const double dy = static_cast<double>(pk.seed_y) - py;
+            if (dx * dx + dy * dy < best_d2) {
+                best_d2 = dx * dx + dy * dy;
+                ref_sx = pk.seed_x;
+                ref_sy = pk.seed_y;
+            }
+        }
+        const SmartFillPolySide sd = smart_fill_polyline_side(pts.data(), n,
+            static_cast<double>(ref_sx) + 0.5, static_cast<double>(ref_sy) + 0.5);
+        return (sd.sign > 0) ? -1 : +1;
+    }
+
+    // Sets side_sign, ends, pin (half arc length), dir (outward normal at the pin) and cells from op.polyline.
+    static void build_polyline_dam_op(SmartFillVirtualOp& op, int side_sign, const PWRect& bounds,
+                                      SmartFillPolyDamStats* stats = nullptr, uint64_t* raster_us = nullptr) {
+        if (op.polyline.size() < 2u) {
+            op.cells.clear();
+            return;
+        }
+        const int sg = (side_sign < 0) ? -1 : +1;
+        op.side_sign = static_cast<int8_t>(sg);
+        op.ax = op.polyline.front().x; op.ay = op.polyline.front().y;
+        op.bx = op.polyline.back().x;  op.by = op.polyline.back().y;
+        const double S = smart_fill_polyline_length(op.polyline.data(), op.polyline.size());
+        double px = 0.0, py = 0.0, ux = 1.0, uy = 0.0;
+        smart_fill_polyline_at(op.polyline.data(), op.polyline.size(), 0.5 * S, px, py, ux, uy);
+        op.pin_x = px;
+        op.pin_y = py;
+        op.dir_x = static_cast<double>(sg) * -uy;
+        op.dir_y = static_cast<double>(sg) *  ux;
+        const double depth   = op.upgraded_seal ? 4.5 : 2.6;
+        const double end_ext = op.upgraded_seal ? 3.5 : 1.0;
+        LARGE_INTEGER qf{}, q0{}, q1{};
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        op.cells = smart_fill_centerline_polyline_dam_cells(
+            op.polyline.data(), op.polyline.size(), sg, depth, end_ext,
+            bounds.left, bounds.top, bounds.right, bounds.bottom, stats);
+        QueryPerformanceCounter(&q1);
+        if (raster_us && qf.QuadPart > 0) {
+            *raster_us = static_cast<uint64_t>((q1.QuadPart - q0.QuadPart) * 1000000LL / qf.QuadPart);
+        }
+    }
+
+    // Dry-run self-check on the preview traces: K arc samples, near probes at 2.5 / 4.0 px on the
+    // -side_sign side, far probes at depth + 1.5 / depth + 3.5 on the +side_sign side. A sample counts once
+    // per side when any valid probe is reached.
+    SideReach polyline_side_reach(const SmartFillVirtualOp& op,
+                                  const std::vector<const sf::fill::smart::SmartFillTrace*>& traces) const noexcept {
+        SideReach rc{};
+        if (!active_ || op.polyline.size() < 2u || op.side_sign == 0) return rc;
+        const SmartFillDamPt* P = op.polyline.data();
+        const size_t n = op.polyline.size();
+        const double S = smart_fill_polyline_length(P, n);
+        if (!(S > 1e-6)) return rc;
+        const int K = polyline_sample_count(S);
+        const double depth = op.upgraded_seal ? 4.5 : 2.6;
+        const double near_s[2] = { 2.5, 4.0 };
+        const double far_s[2]  = { depth + 1.5, depth + 3.5 };
+        const int far_lr = (op.side_sign > 0) ? +1 : -1;
+        auto reached = [&](double qx, double qy) noexcept {
+            const int32_t ix = static_cast<int32_t>(std::floor(qx));
+            const int32_t iy = static_cast<int32_t>(std::floor(qy));
+            for (const auto* tr : traces) {
+                if (tr && is_point_reached_in_trace(*tr, active_->bounds.left, active_->bounds.top, ix, iy)) return true;
+            }
+            return false;
+        };
+        for (int j = 0; j < K; ++j) {
+            const double s = S * (0.1 + 0.8 * (static_cast<double>(j) + 0.5) / static_cast<double>(K));
+            double x = 0.0, y = 0.0, ux = 1.0, uy = 0.0;
+            smart_fill_polyline_at(P, n, s, x, y, ux, uy);
+            const double mx = -uy, my = ux;
+            auto probe_side = [&](int lr, const double* steps) noexcept {
+                for (int k = 0; k < 2; ++k) {
+                    const double st = steps[k];
+                    const double qx = x + static_cast<double>(lr) * mx * st;
+                    const double qy = y + static_cast<double>(lr) * my * st;
+                    const SmartFillPolySide sd = smart_fill_polyline_side(P, n, qx, qy);
+                    if (sd.sign != lr || sd.dist < 0.6 * st) continue;
+                    if (reached(qx, qy)) return true;
+                }
+                return false;
+            };
+            if (probe_side(-far_lr, near_s)) ++rc.near_reached;
+            if (probe_side(+far_lr, far_s))  ++rc.far_reached;
+        }
+        return rc;
+    }
+
+    // Filled pixels in the current pocket traces (same counting rule as preview_session_filled_count).
+    uint64_t count_session_reached() const noexcept {
+        if (!active_) return 0ULL;
+        uint64_t total = 0ULL;
+        std::vector<const sf::fill::smart::SmartFillTrace*> done;
+        for (const auto& pk : active_->pockets) {
+            bool already = false;
+            for (const auto* prev : done) {
+                if (is_point_reached_in_trace(*prev, active_->bounds.left, active_->bounds.top, pk.seed_x, pk.seed_y)) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already || pk.trace.bfsDist.empty()) continue;
+            for (uint32_t d : pk.trace.bfsDist) {
+                if (d != sf::fill::smart::SmartFillTrace::kUnreached) ++total;
+            }
+            done.push_back(&pk.trace);
+        }
+        return total;
+    }
+
+    // Dam cells that are filled in any current pocket trace (exact footprint on previously filled pixels).
+    uint64_t count_op_cells_reached(const SmartFillVirtualOp& op) const noexcept {
+        if (!active_) return 0ULL;
+        uint64_t n = 0ULL;
+        for (const auto& c : op.cells) {
+            for (const auto& pk : active_->pockets) {
+                if (is_point_reached_in_trace(pk.trace, active_->bounds.left, active_->bounds.top, c.x, c.y)) {
+                    ++n;
+                    break;
+                }
+            }
+        }
+        return n;
+    }
+
+    // Builds, orients and dry-runs a free-draw dam. True = accepted and pushed (session history pushed too);
+    // false = nothing changed (CSP Undo is never touched by a rejected or wrongly oriented stroke).
+    bool prepare_manual_dam_polyline(std::vector<SmartFillDamPt> pts, uint32_t raw_pts, const TurboConfigExt& ext) {
+        ensure_async_analysis_ready();
+        SmartFillFreehandCommit tel{};
+        tel.raw_pts = raw_pts;
+        tel.pts     = static_cast<uint32_t>(pts.size());
+        tel.arc_len = smart_fill_polyline_length(pts.data(), pts.size());
+        if (!active_ || pts.size() < 3u) {
+            last_freehand_ = tel;
+            invalidate_canvas();
+            return false;
+        }
+        SmartFillVirtualOp op{};
+        op.kind     = SmartFillOpKind::Dam;
+        op.polyline = std::move(pts);
+        const int sigma = resolve_manual_polyline_dam_side(op.polyline);
+        SmartFillPolyDamStats rs{};
+        uint64_t rus = 0ULL;
+        build_polyline_dam_op(op, sigma, active_->bounds, &rs, &rus);
+        tel.sigma = sigma;
+        if (op.cells.empty()) {
+            last_freehand_ = tel;
+            invalidate_canvas();
+            return false;
+        }
+        const uint64_t prev = count_session_reached();
+        push_session_history();
+        active_->ops.push_back(std::move(op));
+        auto rollback = [&]() {
+            active_->ops.pop_back();
+            if (!active_->hist.empty()) active_->hist.pop_back();
+            invalidate_canvas();
+        };
+
+        std::vector<sf::fill::smart::SmartFillTrace> traces;
+        uint64_t new_filled = 0ULL;
+        if (!preview_session_filled_count(active_->ops, new_filled, &traces)) {
+            rollback();
+            last_freehand_ = tel;
+            return false;
+        }
+        {
+            std::vector<const sf::fill::smart::SmartFillTrace*> trs;
+            trs.reserve(traces.size());
+            for (const auto& t : traces) trs.push_back(&t);
+            const SideReach rc = polyline_side_reach(active_->ops.back(), trs);
+            if (rc.far_reached > rc.near_reached) {
+                // The vote was wrong: flip before anything touches CSP Undo.
+                build_polyline_dam_op(active_->ops.back(), -sigma, active_->bounds, &rs, &rus);
+                tel.flipped = true;
+                tel.sigma   = -sigma;
+                traces.clear();
+                if (!preview_session_filled_count(active_->ops, new_filled, &traces)) {
+                    rollback();
+                    last_freehand_ = tel;
+                    return false;
+                }
+            }
+        }
+        const uint64_t lost   = count_op_cells_reached(active_->ops.back());
+        const int64_t  sealed = static_cast<int64_t>(prev) - static_cast<int64_t>(new_filled) - static_cast<int64_t>(lost);
+        tel.cells       = rs.cells;
+        tel.seal_added  = rs.seal_added;
+        tel.flank_added = rs.flank_added;
+        tel.raster_us   = rus;
+        tel.prev        = prev;
+        tel.new_filled  = new_filled;
+        tel.lost        = lost;
+        tel.sealed      = sealed;
+        if (sealed < std::max<int64_t>(kFreehandMinSealedPx, static_cast<int64_t>(lost / 8ULL))) {
+            rollback();
+            last_freehand_ = tel;
+            show_hud(L"Dam sealed nothing \u2014 Shift+drag from line to line across the gap", 1800ULL);
+            if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::HotReloadFail);
+            return false;
+        }
+        tel.accepted   = true;
+        last_freehand_ = tel;
+        freehand_commits_.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
+
+    void apply_manual_dam_polyline(std::vector<SmartFillDamPt> pts, uint32_t raw_pts,
+                                   const TurboConfig& cfg, const TurboConfigExt& ext) {
+        if (!prepare_manual_dam_polyline(std::move(pts), raw_pts, ext)) return;
+        if (apply_session_refill(cfg, ext)) {
+            show_hud(active_ && active_->leak_pins.empty()
+                         ? L"Closed off \u2014 paint pulled back to the dam"
+                         : L"Closed off \u2014 additional gap(s) still open",
+                     1700ULL);
+            if (ext.tool_sounds_enabled) play_turbo_sound_async(TurboSoundId::Activate);
+        }
+    }
+
     void try_far_side_flip(int32_t click_x, int32_t click_y, const TurboConfig& cfg, const TurboConfigExt& ext) {
         ensure_async_analysis_ready();
         if (!active_) return;
@@ -2997,6 +3416,15 @@ private:
         // ALSO stops paint along the exact center of the dam line!
         for (auto& op : active_->ops) {
             if (op.kind != SmartFillOpKind::Dam) continue;
+            if (!op.polyline.empty()) {
+                // Nearest-feature side of the click (a single normal is wrong inside a U or C).
+                const SmartFillPolySide sd = smart_fill_polyline_side(op.polyline.data(), op.polyline.size(),
+                    static_cast<double>(click_x) + 0.5, static_cast<double>(click_y) + 0.5);
+                if (sd.sign * static_cast<int>(op.side_sign) > 0) {
+                    reorient_dam_op_for_normal(op, -op.dir_x, -op.dir_y, active_->bounds);
+                }
+                continue;
+            }
             const double side = (static_cast<double>(click_x) + 0.5 - op.pin_x) * op.dir_x +
                                 (static_cast<double>(click_y) + 0.5 - op.pin_y) * op.dir_y;
             if (side > 0.0) {
@@ -3011,6 +3439,15 @@ private:
                 const auto& tr = active_->pockets[flip_idx].trace;
                 for (auto& op : active_->ops) {
                     if (op.kind != SmartFillOpKind::Dam) continue;
+                    if (!op.polyline.empty()) {
+                        const std::vector<const sf::fill::smart::SmartFillTrace*> one{ &tr };
+                        const SideReach rc = polyline_side_reach(op, one);
+                        if (rc.far_reached > rc.near_reached) {
+                            reorient_dam_op_for_normal(op, -op.dir_x, -op.dir_y, active_->bounds);
+                            reoriented_any = true;
+                        }
+                        continue;
+                    }
                     bool pos_reached = false;
                     bool neg_reached = false;
                     for (double s : { 3.5, 5.5 }) {
@@ -3098,7 +3535,8 @@ private:
 
     bool preview_session_filled_count(
         const std::vector<SmartFillVirtualOp>& ops,
-        uint64_t& out_count
+        uint64_t& out_count,
+        std::vector<sf::fill::smart::SmartFillTrace>* out_traces = nullptr
     ) const {
         if (!active_ || !active_->snapshot || active_->pockets.empty()) return false;
         active_->snapshot->overrides().rebuild_from_ops(ops, active_->bounds.left, active_->bounds.top);
@@ -3130,6 +3568,7 @@ private:
             done_traces.push_back(std::move(tr));
         }
         out_count = total;
+        if (out_traces) *out_traces = std::move(done_traces);
         return true;
     }
 
@@ -3201,6 +3640,7 @@ private:
     }
 
     bool apply_session_refill(const TurboConfig& /*cfg*/, const TurboConfigExt& ext) {
+        ++refill_attempts_;
         if (!active_ || !active_->snapshot || active_->pockets.empty() || !retro_ready()) return false;
         if (!undo_cursor_matches_session()) {
             commit_and_clear_session(true);
@@ -3841,6 +4281,10 @@ private:
     double                     drag_start_wy_ = 0.0;
     double                     drag_ax_ = 0.0, drag_ay_ = 0.0;
     double                     drag_bx_ = 0.0, drag_by_ = 0.0;
+    SmartFillFreehandCapture   drag_cap_{};                 // free-draw point capture for the active Shift+drag
+    SmartFillFreehandCommit    last_freehand_{};            // telemetry: last free-draw dam commit attempt
+    std::atomic<uint64_t>      freehand_commits_{ 0ULL };
+    uint64_t                   refill_attempts_ = 0ULL;     // apply_session_refill entries (tests / telemetry)
     uint64_t                   last_anim_inv_ms_      = 0ULL;
     uint64_t                   suppress_pen_until_ms_ = 0ULL;
 };

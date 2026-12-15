@@ -70,6 +70,7 @@
 #include "bug_report_log_tests.hpp" // v1.0.3 Bug Reports & Logs (recorder, slicing, report, privacy, files, COM, panel)
 #include "alt_menu_tests.hpp" // Experimental: Disable Alt Menu Activation (filter, Stock Mode, config, panel)
 #include "panel_space_pan_tests.hpp" // Hold Space to Scroll in CSP-Turbo panels and popups (S/G/H/L/C/F/K + ABI lock)
+#include "smart_fill_freehand_tests.hpp" // Experimental: Smart Fill free-draw gap dam line (F1-F22)
 
 using namespace csp_turbo;
 
@@ -11523,7 +11524,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 892u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
+            static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -34159,7 +34160,7 @@ static int run_double_tap_header_collapse_tests() {
     {
         static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u,
                       "exp_double_tap_header_collapse must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 892u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
+        static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -35625,7 +35626,7 @@ static int run_e82_pose3d_tests() {
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
-        static_assert(sizeof(TurboConfigExt) == 892u, "TurboConfigExt size"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
+        static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
             def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
@@ -36722,6 +36723,16 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fp == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--smart-fill-freehand") == 0) { // Smart Fill free-draw gap dam suite alone (--bench asserts timing)
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            bool sffh_bench = false;
+            for (int j = 1; j < argc; ++j) if (std::strcmp(argv[j], "--bench") == 0) sffh_bench = true;
+            const int fsf = report_suite_fails("run_smart_fill_freehand_tests",
+                                               smart_fill_freehand_tests::run_smart_fill_freehand_tests(sffh_bench));
+            std::printf(fsf == 0 ? "ALL SMART FILL FREEHAND TESTS PASSED\n" : "SMART FILL FREEHAND: %d failures\n", fsf);
+            pool.shutdown();
+            return fsf == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--alt-menu") == 0) { // Disable Alt Menu Activation suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fam = report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
@@ -36856,6 +36867,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());
     fails += report_suite_fails("run_double_tap_header_collapse_tests", run_double_tap_header_collapse_tests());
     fails += report_suite_fails("run_alt_menu_tests", run_alt_menu_tests());
+    fails += report_suite_fails("run_smart_fill_freehand_tests", smart_fill_freehand_tests::run_smart_fill_freehand_tests(false));
     fails += report_suite_fails("run_e83_pr1_composition_host_tests", run_e83_pr1_composition_host_tests());
     fails += report_suite_fails("run_e83_pr2_timeline_gpu_tests", run_e83_pr2_timeline_gpu_tests());
     fails += report_suite_fails("run_e83_pr3_timeline_pan_zoom_tests", run_e83_pr3_timeline_pan_zoom_tests());
