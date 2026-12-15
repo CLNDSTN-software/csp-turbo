@@ -2730,6 +2730,13 @@ public:
                (cpu_us >= kThresholdUs);
     }
 
+    // v1.0.3 Bug Reports & Logs: optional mirror of every stored spike (set by the dllmain glue; called after the
+    // lock is released). Per-generation static, cleared on generation deactivate.
+    static inline void (*s_spike_sink)(const FreezeSpikeEntry&) noexcept = nullptr;
+    // Slack around a completed modal pause (OS save dialog): a spike overlapping [begin - slack, end + slack] is the
+    // dialog's own modal loop, not a CSP freeze.
+    static constexpr uint64_t kModalSlackMs = 250ULL;
+
     void record(
         uint64_t  tick_ms,
         uint32_t  msg_id,
@@ -2742,13 +2749,50 @@ public:
         if (wall_us < kThresholdUs || wall_us > kMaxCaptureUs) return;
         const uint32_t w32 = static_cast<uint32_t>(std::min<uint64_t>(wall_us, 0xFFFFFFFFULL));
         const uint32_t c32 = static_cast<uint32_t>(std::min<uint64_t>(cpu_us, wall_us));
+        const uint64_t wall_ms = wall_us / 1000ULL;
+        const uint64_t span_begin = (tick_ms > wall_ms) ? tick_ms - wall_ms : 0ULL;
         AcquireSRWLockExclusive(&lock_);
-        entries_[head_] = FreezeSpikeEntry{ tick_ms, msg_id, w32, c32, phase, wparam, hwnd };
+        const bool overlaps_last_pause =
+            last_modal_end_ms_ != 0ULL &&
+            span_begin <= last_modal_end_ms_ + kModalSlackMs &&
+            tick_ms + kModalSlackMs >= last_modal_begin_ms_;
+        if (modal_active_ || overlaps_last_pause) {
+            ++suppressed_modal_;
+            ReleaseSRWLockExclusive(&lock_);
+            return;
+        }
+        const FreezeSpikeEntry e{ tick_ms, msg_id, w32, c32, phase, wparam, hwnd };
+        entries_[head_] = e;
         head_ = (head_ + 1u) % kCap;
         if (count_ < kCap) ++count_;
         ++total_;
         if (w32 > max_wall_us_) max_wall_us_ = w32;
         ReleaseSRWLockExclusive(&lock_);
+        if (auto sink = s_spike_sink) sink(e);
+    }
+
+    void begin_modal_pause(uint64_t tick_ms) noexcept {
+        AcquireSRWLockExclusive(&lock_);
+        modal_active_   = true;
+        modal_begin_ms_ = tick_ms;
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    void end_modal_pause(uint64_t tick_ms) noexcept {
+        AcquireSRWLockExclusive(&lock_);
+        if (modal_active_) {
+            last_modal_begin_ms_ = modal_begin_ms_;
+            last_modal_end_ms_   = (tick_ms != 0ULL) ? tick_ms : 1ULL;
+        }
+        modal_active_ = false;
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    uint64_t suppressed_modal() const noexcept {
+        AcquireSRWLockShared(&lock_);
+        const uint64_t v = suppressed_modal_;
+        ReleaseSRWLockShared(&lock_);
+        return v;
     }
 
     uint32_t snapshot(
@@ -2786,6 +2830,11 @@ private:
     uint32_t         count_       = 0u;
     uint64_t         total_       = 0ULL;
     uint32_t         max_wall_us_ = 0u;
+    bool             modal_active_        = false;
+    uint64_t         modal_begin_ms_      = 0ULL;
+    uint64_t         last_modal_begin_ms_ = 0ULL;
+    uint64_t         last_modal_end_ms_   = 0ULL;
+    uint64_t         suppressed_modal_    = 0ULL;
 };
 
 } // namespace csp_turbo

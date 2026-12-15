@@ -226,6 +226,90 @@ public:
         s_on_exp_actions_my_list_ = fn_open_my_list;
     }
 
+    // v1.0.3 Bug Reports & Logs (static callbacks only: zero TurboFeaturesPanel instance members added)
+    using TriggerBugLogSaveFn = void(*)(int window_idx);
+    using QueryBugLogButtonFn = void(*)(wchar_t* out_label, size_t cap, bool* out_busy);
+
+    static void set_bug_report_hooks(TriggerBugLogSaveFn fn_save, TriggerTempLoopFn fn_open_dir,
+                                     QueryTempLoopStFn fn_status, QueryBugLogButtonFn fn_button) noexcept {
+        s_on_bug_log_save_     = fn_save;
+        s_on_bug_log_open_dir_ = fn_open_dir;
+        s_on_bug_log_status_   = fn_status;
+        s_on_bug_log_button_   = fn_button;
+    }
+
+    // ---- Bug Reports & Logs test hooks (non-virtual / static: 0 bytes of layout) ----
+    struct BugLogTestLayout {
+        bool section_present = false, section_open = false, experimental_tag = false, dev_section_present = false;
+        bool dropdown_present = false, save_present = false, open_present = false, status_present = false, privacy_present = false;
+        bool save_accent = false;
+        int  gx = 0, gw = 0;
+        RECT section{}, dropdown{}, save{}, open{}, status{}, privacy{};
+        std::wstring save_label;
+        int  section_index = -1;                 // order among General-tab section headers (0-based)
+        std::vector<RECT> interactive;           // every interactive rect inside the Bug Reports & Logs section
+    };
+    BugLogTestLayout test_bug_log_layout(int panel_w, const TurboConfig* live_cfg) {
+        BugLogTestLayout out{};
+        live_cfg_ptr_ = live_cfg;
+        if (live_cfg) cfg_ = *live_cfg;
+        active_tab_ = 2;
+        layout_controls(panel_w);
+        out.gx = (panel_w < 240) ? 4 : 8;
+        out.gw = std::max(120, panel_w - 14 - out.gx * 2);
+        int sec_idx = 0;
+        bool in_bug = false;
+        for (const auto& wg : widgets_) {
+            if (is_section_header(wg.id) && wg.kind == WKind::Button) {
+                if (wg.id == kWSecGenDev) out.dev_section_present = true;
+                in_bug = (wg.id == kWSecBugReport);
+                if (in_bug) {
+                    out.section_present  = true;
+                    out.section          = wg.rc;
+                    out.experimental_tag = wg.caveat;
+                    out.section_index    = sec_idx;
+                    out.section_open     = is_section_open(kWSecBugReport);
+                }
+                ++sec_idx;
+                continue;
+            }
+            if (!in_bug) continue;
+            if (wg.kind == WKind::GroupBox) { in_bug = false; continue; }
+            if (wg.id == kWDdBugLogTimeframe) { out.dropdown_present = true; out.dropdown = wg.rc; }
+            if (wg.id == kWBtnSaveBugLog)     { out.save_present = true; out.save = wg.rc; out.save_label = wg.text; out.save_accent = wg.accent; }
+            if (wg.id == kWBtnOpenBugLogDir)  { out.open_present = true; out.open = wg.rc; }
+            if (wg.id == kWLblBugLogStatus)   { out.status_present = true; out.status = wg.rc; }
+            if (wg.kind == WKind::SubLabel && wg.text.rfind(L"Usernames,", 0) == 0) { out.privacy_present = true; out.privacy = wg.rc; }
+            if (is_interactive_widget(&wg)) out.interactive.push_back(wg.rc);
+        }
+        return out;
+    }
+    // Simulates a click on the section header exactly like WM_LBUTTONDOWN does (XOR of the section bit).
+    void test_bug_log_toggle_section() {
+        if (auto* e = live_ext_mut()) e->panel_open_sections_mask ^= section_mask_bit(kWSecBugReport);
+    }
+    static constexpr uint32_t test_bug_log_section_bit() noexcept { return section_mask_bit(kWSecBugReport); }
+    // Every pre-existing section keeps its bit; the new one takes bit 20 (read inverted).
+    static constexpr bool test_section_bits_unchanged() noexcept {
+        for (int id = kWSecSmartFill; id <= kWSecGenDev; ++id) {
+            if (section_mask_bit(static_cast<WidgetId>(id)) != (1u << static_cast<uint32_t>(id - kWSecSmartFill))) return false;
+            if (section_bit_means_closed(static_cast<WidgetId>(id))) return false;
+        }
+        return section_mask_bit(kWSecLayerPopup) == (1u << 13u) && section_mask_bit(kWSecCmdBarGroups) == (1u << 14u) &&
+               section_mask_bit(kWSecShiftLinePressure) == (1u << 15u) && section_mask_bit(kWSecBrushSizeLock) == (1u << 16u) &&
+               section_mask_bit(kWSecVerticalPanelDock) == (1u << 17u) && section_mask_bit(kWSecLayerEye) == (1u << 18u) &&
+               section_mask_bit(kWSecHeaderDblTapCollapse) == (1u << 19u) && section_mask_bit(kWSecBugReport) == (1u << 20u) &&
+               section_bit_means_closed(kWSecBugReport) && is_section_header(kWSecBugReport) &&
+               static_cast<int>(kWSecBugReport) > static_cast<int>(kWChkExpGpuPlaybackCanon3d) &&
+               static_cast<int>(kWLblBugLogStatus) == static_cast<int>(kWSecBugReport) + 4;
+    }
+    std::vector<std::wstring> test_bug_log_dropdown(int& sel) const { return get_dropdown_items(kWDdBugLogTimeframe, sel); }
+    void test_bug_log_select(int idx) { set_dropdown_selection(kWDdBugLogTimeframe, idx); }
+    static int  test_bug_log_window() noexcept { return s_bug_log_window_; }
+    static void test_bug_log_reset_window() noexcept { s_bug_log_window_ = 1; }
+    // which: 0 = Save log..., 1 = Open folder (same dispatch the WM_LBUTTONDOWN handler uses)
+    static void test_bug_log_click(int which) { dispatch_bug_log_button(which == 0 ? kWBtnSaveBugLog : kWBtnOpenBugLogDir); }
+
     // Flush panel paint immediately AFTER CSP's host_hwnd finishes ScreenBlit (eliminates edge flicker!)
     void flush_pending_resize_paint(HWND blit_hwnd) noexcept {
         if (!s_pending_resize_paint_.load(std::memory_order_relaxed)) return;
@@ -1616,6 +1700,13 @@ private:
         // v1.0.4 Experimental (Performance / Animation playback): Engine 82 canonical-space 3D cache
         // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
         kWChkExpGpuPlaybackCanon3d,
+        // v1.0.3 Experimental (General): Bug Reports & Logs
+        // (ids appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
+        kWSecBugReport,
+        kWDdBugLogTimeframe,
+        kWBtnSaveBugLog,
+        kWBtnOpenBugLogDir,
+        kWLblBugLogStatus,
     };
 
     enum EditId : int {
@@ -1670,7 +1761,8 @@ private:
                id == kWSecBrushSizeLock ||
                id == kWSecVerticalPanelDock ||
                id == kWSecLayerEye ||
-               id == kWSecHeaderDblTapCollapse;
+               id == kWSecHeaderDblTapCollapse ||
+               id == kWSecBugReport;
     }
 
     static constexpr uint32_t section_mask_bit(WidgetId sec_id) noexcept {
@@ -1681,7 +1773,14 @@ private:
         if (sec_id == kWSecVerticalPanelDock) return 1u << 17u;
         if (sec_id == kWSecLayerEye)          return 1u << 18u;
         if (sec_id == kWSecHeaderDblTapCollapse) return 1u << 19u;
+        if (sec_id == kWSecBugReport)            return 1u << 20u;
         return 1u << static_cast<uint32_t>(sec_id - kWSecSmartFill);
+    }
+
+    // Sections added after v1.0.4 store "closed" (bit set) so they are open on every existing INI without a
+    // migration (the 0x0C21 default and the shipped INIs keep bit 20 clear).
+    static constexpr bool section_bit_means_closed(WidgetId sec_id) noexcept {
+        return sec_id == kWSecBugReport;
     }
 
     static constexpr bool is_more_toggle(WidgetId id) noexcept {
@@ -1691,7 +1790,8 @@ private:
     bool is_section_open(WidgetId sec_id) const noexcept {
         if (!is_section_header(sec_id)) return true;
         const uint32_t bit = section_mask_bit(sec_id);
-        return (live_ext().panel_open_sections_mask & bit) != 0u;
+        const bool bit_set = (live_ext().panel_open_sections_mask & bit) != 0u;
+        return section_bit_means_closed(sec_id) ? !bit_set : bit_set;
     }
 
     static bool is_more_open(WidgetId more_id) noexcept {
@@ -2660,6 +2760,38 @@ private:
                 end_section(g0);
             }
 
+            // 2b. Bug Reports & Logs (experimental tag for the first week of drawing time)
+            if (begin_section(kWSecBugReport, L"Bug Reports & Logs", true, kWNone, 0, 0, g0)) {
+                add_help(L"Saves what CSP Turbo recorded just before a problem, ready to attach to a GitHub bug report.",
+                         ix, y, iw, 0, 6);
+                add_dd_row(L"Time frame", kWDdBugLogTimeframe, ix, iw);
+
+                wchar_t save_lbl[40]{};
+                bool    busy = false;
+                if (s_on_bug_log_button_) s_on_bug_log_button_(save_lbl, 40, &busy);   // "Save log..." / "Preparing..." / "Saving..."
+                if (!save_lbl[0]) wcsncpy_s(save_lbl, L"Save log\x2026", _TRUNCATE);
+
+                if (iw >= 206) {                       // panel_w >= 256: side by side
+                    const int bw = ((iw - 6) * 56) / 100;
+                    add_btn(kWBtnSaveBugLog,    save_lbl,       ix,          y, bw,          !busy);
+                    add_btn(kWBtnOpenBugLogDir, L"Open folder", ix + bw + 6, y, iw - bw - 6, false);
+                    y += 28;
+                } else {                               // narrow: stacked, full width
+                    add_btn(kWBtnSaveBugLog,    save_lbl,       ix, y, iw, !busy); y += 26;
+                    add_btn(kWBtnOpenBugLogDir, L"Open folder", ix, y, iw, false); y += 28;
+                }
+
+                wchar_t st[200]{};
+                if (s_on_bug_log_status_) s_on_bug_log_status_(st, 200);
+                if (st[0]) {
+                    add_help(st, ix, y, iw, 0, 4);                        // word-wrapped, measured height
+                    if (!widgets_.empty()) widgets_.back().id = kWLblBugLogStatus;
+                }
+                add_help(L"Usernames, local paths, and artwork filenames are automatically redacted for GitHub.",
+                         ix, y, iw, 0, 4);
+                end_section(g0);
+            }
+
             // 3. Side-by-Side Panel Docking (experimental)
             if (begin_section(kWSecVerticalPanelDock, L"Side-by-Side Panel Docking", true, kWChkExpVerticalPanelDock, 0, 0, g0)) {
                 add_help(L"Drag a panel to the left or right edge of any docked panel to dock them side by side with a vertical divider.", ix, y, iw, 0, 6);
@@ -3141,6 +3273,15 @@ private:
     std::vector<std::wstring> get_dropdown_items(WidgetId id, int& out_sel) const {
         out_sel = 0;
         switch (id) {
+            case kWDdBugLogTimeframe:
+                out_sel = std::clamp(s_bug_log_window_, 0, 4);
+                return {
+                    L"Last 1 minute",
+                    L"Last 5 minutes",
+                    L"Last 15 minutes",
+                    L"Last 1 hour",
+                    L"Entire session"
+                };
             case kWDdAutoMode:
                 out_sel = static_cast<int>(std::min<uint32_t>(cfg_.auto_tool_switch_mode, 3u));
                 return {
@@ -3529,6 +3670,9 @@ private:
         bool cfg_changed = false;
         bool relayout    = false;
         switch (id) {
+            case kWDdBugLogTimeframe:   // no cfg change, no commit_live: resets to "Last 5 minutes" each launch
+                s_bug_log_window_ = std::clamp(idx, 0, 4);
+                break;
             case kWDdAutoMode:     cfg_.auto_tool_switch_mode = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; break;
             case kWDdSmartMode:    cfg_.smart_fill_mode       = static_cast<uint32_t>(std::min(idx, 3)); cfg_changed = true; break;
             case kWDdRuleNameMode: dd_rule_name_mode_ = idx; break;
@@ -4478,6 +4622,24 @@ private:
                             }
                         }
                     }
+                    if (IsWindowVisible(hwnd) && self->active_tab_ == 2 && s_on_bug_log_status_) {
+                        wchar_t cur_bl[200]{};
+                        s_on_bug_log_status_(cur_bl, 200);
+                        wchar_t cur_btn[40]{};
+                        bool cur_busy = false;
+                        if (s_on_bug_log_button_) s_on_bug_log_button_(cur_btn, 40, &cur_busy);
+                        if (std::wcscmp(cur_bl, s_last_bug_status_) != 0 || std::wcscmp(cur_btn, s_last_bug_button_) != 0) {
+                            wcsncpy_s(s_last_bug_status_, cur_bl, _TRUNCATE);
+                            wcsncpy_s(s_last_bug_button_, cur_btn, _TRUNCATE);
+                            RECT bcr{};
+                            GetClientRect(hwnd, &bcr);
+                            self->layout_controls(bcr.right - bcr.left);
+                            self->scroll_y_ = std::clamp(self->scroll_y_, 0,
+                                std::max(0, self->content_h_ - static_cast<int>(bcr.bottom - bcr.top)));
+                            self->reposition_edits();
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                    }
                     if (self->native_registered_ && self->native_view_ptr_) {
                         // Skip fallback poll while user is mid-drag (vfn_view_set_rect already handles live resize/dock!)
                         if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
@@ -4989,6 +5151,15 @@ private:
                         case kWBtnHotReloadNow:
                             if (self->on_trigger_hot_reload_) self->on_trigger_hot_reload_();
                             break;
+                        case kWBtnSaveBugLog:
+                        case kWBtnOpenBugLogDir:
+                            // Save captures the click instant and schedules the dialog; it returns at once.
+                            // `wg` dangles after the re-layout below, so it is not touched again.
+                            dispatch_bug_log_button(wg->id);
+                            self->layout_controls(w);
+                            self->scroll_y_ = std::clamp(self->scroll_y_, 0, std::max(0, self->content_h_ - h));
+                            self->reposition_edits();
+                            break;
                         default: break;
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -5174,6 +5345,26 @@ private:
     static inline uint32_t                        s_more_open_mask_           = 0u;
     static inline int                             s_scroll_top_y_             = 68;
     static inline wchar_t                         s_last_redo_status_[160]{};
+    // v1.0.3 Bug Reports & Logs (static: 0 bytes added to sizeof(TurboFeaturesPanel))
+    static inline TriggerBugLogSaveFn             s_on_bug_log_save_          = nullptr;
+    static inline TriggerTempLoopFn               s_on_bug_log_open_dir_      = nullptr;
+    static inline QueryTempLoopStFn               s_on_bug_log_status_        = nullptr;
+    static inline QueryBugLogButtonFn             s_on_bug_log_button_        = nullptr;
+    static inline int                             s_bug_log_window_           = 1;      // Last 5 minutes
+    static inline wchar_t                         s_last_bug_status_[200]{};
+    static inline wchar_t                         s_last_bug_button_[40]{};
+
+    static void dispatch_bug_log_button(WidgetId id) {
+        if (id == kWBtnSaveBugLog) {
+            if (s_on_bug_log_save_) s_on_bug_log_save_(std::clamp(s_bug_log_window_, 0, 4));
+        } else if (id == kWBtnOpenBugLogDir) {
+            if (s_on_bug_log_open_dir_) s_on_bug_log_open_dir_();
+        }
+    }
 };
+
+static_assert(TurboFeaturesPanel::test_bug_log_section_bit() == (1u << 20u), "Bug Reports & Logs uses section bit 20");
+static_assert(TurboFeaturesPanel::test_section_bits_unchanged(),
+              "existing section bits must not move; bug report widget ids must be appended at the end");
 
 } // namespace csp_turbo

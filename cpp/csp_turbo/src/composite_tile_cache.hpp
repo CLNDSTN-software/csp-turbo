@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config_and_stats.hpp"
+#include "bug_report_log.hpp"
 #include "csp_symbol_table.hpp"
 #include "gpu_playback/gp_blend_kernels.inl"
 #include "gpu_playback/gp_lower.hpp"
@@ -1980,14 +1981,10 @@ public:
         if (!stored_entry) {
             static std::atomic<int> s_e15_store_fail_log{0};
             if (s_e15_store_fail_log.fetch_add(1, std::memory_order_relaxed) < 6) {
-                FILE* df = nullptr;
-                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                    std::fprintf(df, "[E15-STORE-FAIL] depth=%d fill=%d after_ok=%d unc_after=0x%X fchg=%d worth=%d stg=%d tidx=%d rbpp=%d abpp=%d iters=%d rc=(%d,%d,%d,%d)\n",
-                                 t_depth, fill_bg, after_ok ? 1 : 0, unc_after, frame_changed_mid_render ? 1 : 0,
-                                 worth_storing_here ? 1 : 0, read_fail_stage, dbg_tidx, dbg_rbpp, dbg_abpp, dbg_iters,
-                                 tile_rect[0], tile_rect[1], tile_rect[2], tile_rect[3]);
-                    std::fclose(df);
-                }
+                bug_report::diag_printf("[E15-STORE-FAIL] depth=%d fill=%d after_ok=%d unc_after=0x%X fchg=%d worth=%d stg=%d tidx=%d rbpp=%d abpp=%d iters=%d rc=(%d,%d,%d,%d)\n",
+                             t_depth, fill_bg, after_ok ? 1 : 0, unc_after, frame_changed_mid_render ? 1 : 0,
+                             worth_storing_here ? 1 : 0, read_fail_stage, dbg_tidx, dbg_rbpp, dbg_abpp, dbg_iters,
+                             tile_rect[0], tile_rect[1], tile_rect[2], tile_rect[3]);
             }
         }
         if (track) stats.comp_cache_misses.fetch_add(1, std::memory_order_relaxed);
@@ -2773,14 +2770,10 @@ private:
                         }
                         if (s_last_kf_sig.exchange(sig, std::memory_order_relaxed) != sig) {
                             if (s_kf_log_cnt.fetch_add(1, std::memory_order_relaxed) < 12) {
-                                FILE* df = nullptr;
-                                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                                    std::fprintf(df, "[E15v14] prop=0x%X xf_layer=%p depth=%d is_fld=0x%X mode=%d id=%d sx=%.4f sy=%.4f rot=%.4f px=%.2f py=%.2f\n",
-                                                 used_prop, layer, depth, is_fld, kf_xf_mode, kf_is_identity_xf ? 1 : 0,
-                                                 kf_xf_core[0], kf_xf_core[1], kf_xf_core[2],
-                                                 kf_xf_core[4], kf_xf_core[5]);
-                                    std::fclose(df);
-                                }
+                                bug_report::diag_printf("[E15v14] prop=0x%X xf_layer=%p depth=%d is_fld=0x%X mode=%d id=%d sx=%.4f sy=%.4f rot=%.4f px=%.2f py=%.2f\n",
+                                             used_prop, layer, depth, is_fld, kf_xf_mode, kf_is_identity_xf ? 1 : 0,
+                                             kf_xf_core[0], kf_xf_core[1], kf_xf_core[2],
+                                             kf_xf_core[4], kf_xf_core[5]);
                             }
                         }
                     }
@@ -2793,12 +2786,8 @@ private:
                 out_any_keyframed = true;
                 static std::atomic<int> s_kf_fail_cnt{0};
                 if (s_kf_fail_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    FILE* df = nullptr;
-                    if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                        std::fprintf(df, "[E15v13-KF] layer=%p depth=%d is_fld=0x%X is_3d=%d mask=%p flags=0x%X mip=%p\n",
-                                     layer, depth, is_fld, kf_is_3d ? 1 : 0, mask_obj, flags, mipmap);
-                        std::fclose(df);
-                    }
+                    bug_report::diag_printf("[E15v13-KF] layer=%p depth=%d is_fld=0x%X is_3d=%d mask=%p flags=0x%X mip=%p\n",
+                                 layer, depth, is_fld, kf_is_3d ? 1 : 0, mask_obj, flags, mipmap);
                 }
             }
         }
@@ -3080,12 +3069,8 @@ private:
                         if (s_cb_fail_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
                             const uint64_t cb_rva = (exe_base_ && reinterpret_cast<uintptr_t>(custom_cb) > reinterpret_cast<uintptr_t>(exe_base_))
                                 ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(custom_cb) - reinterpret_cast<uintptr_t>(exe_base_)) : 0ULL;
-                            FILE* df = nullptr;
-                            if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                                std::fprintf(df, "[E15v13-CB] layer=%p depth=%d is_fld=0x%X flags=0x%X cb50_rva=0x%llX mip=%p\n",
-                                             layer, depth, is_fld, flags, static_cast<unsigned long long>(cb_rva), mipmap);
-                                std::fclose(df);
-                            }
+                            bug_report::diag_printf("[E15v13-CB] layer=%p depth=%d is_fld=0x%X flags=0x%X cb50_rva=0x%llX mip=%p\n",
+                                         layer, depth, is_fld, flags, static_cast<unsigned long long>(cb_rva), mipmap);
                         }
                     }
                 }
@@ -3125,12 +3110,8 @@ private:
                         if (s_cb_fail_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
                             const uint64_t cb_rva = (exe_base_ && reinterpret_cast<uintptr_t>(custom_cb) > reinterpret_cast<uintptr_t>(exe_base_))
                                 ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(custom_cb) - reinterpret_cast<uintptr_t>(exe_base_)) : 0ULL;
-                            FILE* df = nullptr;
-                            if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                                std::fprintf(df, "[E15v13-CB] layer=%p depth=%d is_fld=0x%X flags=0x%X cb50_rva=0x%llX mip=%p\n",
-                                             layer, depth, is_fld, flags, static_cast<unsigned long long>(cb_rva), mipmap);
-                                std::fclose(df);
-                            }
+                            bug_report::diag_printf("[E15v13-CB] layer=%p depth=%d is_fld=0x%X flags=0x%X cb50_rva=0x%llX mip=%p\n",
+                                         layer, depth, is_fld, flags, static_cast<unsigned long long>(cb_rva), mipmap);
                         }
                     }
                 }
@@ -4934,23 +4915,19 @@ private:
                 if (!(s.key == key)) {
                     const uint32_t dm = s.sub.diff_mask(sub);
                     if (s_revisit_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
-                        FILE* df = nullptr;
-                        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                            std::fprintf(df,
-                                "[E15-REVISIT-MISS] sub=%d root=%p dm=0x%X ep=%llu->%llu fb=0x%llX "
-                                "s0(%llX!=%llX) s1(%llX!=%llX) s2(%llX!=%llX) s3(%llX!=%llX) s4(%llX!=%llX) s5(%llX!=%llX) s6(%llX!=%llX)\n",
-                                is_sub ? 1 : 0, root, dm,
-                                static_cast<unsigned long long>(s.edit_ep), static_cast<unsigned long long>(edit_ep),
-                                static_cast<unsigned long long>(frame_bits),
-                                static_cast<unsigned long long>(s.sub.params_ren),      static_cast<unsigned long long>(sub.params_ren),
-                                static_cast<unsigned long long>(s.sub.layer_hdr),       static_cast<unsigned long long>(sub.layer_hdr),
-                                static_cast<unsigned long long>(s.sub.mask),            static_cast<unsigned long long>(sub.mask),
-                                static_cast<unsigned long long>(s.sub.leaf_nomip),      static_cast<unsigned long long>(sub.leaf_nomip),
-                                static_cast<unsigned long long>(s.sub.tile_flags_rect), static_cast<unsigned long long>(sub.tile_flags_rect),
-                                static_cast<unsigned long long>(s.sub.tile_tb_ptr),     static_cast<unsigned long long>(sub.tile_tb_ptr),
-                                static_cast<unsigned long long>(s.sub.tile_write_gen),  static_cast<unsigned long long>(sub.tile_write_gen));
-                            std::fclose(df);
-                        }
+                        bug_report::diag_printf(
+                            "[E15-REVISIT-MISS] sub=%d root=%p dm=0x%X ep=%llu->%llu fb=0x%llX "
+                            "s0(%llX!=%llX) s1(%llX!=%llX) s2(%llX!=%llX) s3(%llX!=%llX) s4(%llX!=%llX) s5(%llX!=%llX) s6(%llX!=%llX)\n",
+                            is_sub ? 1 : 0, root, dm,
+                            static_cast<unsigned long long>(s.edit_ep), static_cast<unsigned long long>(edit_ep),
+                            static_cast<unsigned long long>(frame_bits),
+                            static_cast<unsigned long long>(s.sub.params_ren),      static_cast<unsigned long long>(sub.params_ren),
+                            static_cast<unsigned long long>(s.sub.layer_hdr),       static_cast<unsigned long long>(sub.layer_hdr),
+                            static_cast<unsigned long long>(s.sub.mask),            static_cast<unsigned long long>(sub.mask),
+                            static_cast<unsigned long long>(s.sub.leaf_nomip),      static_cast<unsigned long long>(sub.leaf_nomip),
+                            static_cast<unsigned long long>(s.sub.tile_flags_rect), static_cast<unsigned long long>(sub.tile_flags_rect),
+                            static_cast<unsigned long long>(s.sub.tile_tb_ptr),     static_cast<unsigned long long>(sub.tile_tb_ptr),
+                            static_cast<unsigned long long>(s.sub.tile_write_gen),  static_cast<unsigned long long>(sub.tile_write_gen));
                     }
                     s.key     = key;
                     s.sub     = sub;
@@ -5077,22 +5054,18 @@ private:
             const bool prev_still_in_lru = lru_.contains_key(s.key);
             const uint32_t dm = s.sub.diff_mask(sub);
             if (s_pr_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                FILE* df = nullptr;
-                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                    std::fprintf(df,
-                        "[PRERENDER-REVISIT-MISS] f=%d same_key=%d prev_in_lru=%d dm=0x%X "
-                        "root(%p->%p) zoom(%.3f->%.3f) dst(%dx%d->%dx%d) fbg(%d->%d) a10(%d->%d) a11(%d->%d) "
-                        "ur(%llu->%llu) e3(%llu->%llu) nr(%llu->%llu) entries=%zu mb=%.1f\n",
-                        fi, same_key ? 1 : 0, prev_still_in_lru ? 1 : 0, dm,
-                        s.root, root, s.zoom, zoom, s.dst_w, s.dst_h, dw, dh,
-                        s.fill_bg, fill_bg, s.arg10, arg10, s.arg11, arg11,
-                        static_cast<unsigned long long>(s.ur_ep), static_cast<unsigned long long>(ur),
-                        static_cast<unsigned long long>(s.ep3d),  static_cast<unsigned long long>(e3),
-                        static_cast<unsigned long long>(s.nr_ep), static_cast<unsigned long long>(nr),
-                        lru_.total_entries(),
-                        static_cast<double>(lru_.total_bytes()) / (1024.0 * 1024.0));
-                    std::fclose(df);
-                }
+                bug_report::diag_printf(
+                    "[PRERENDER-REVISIT-MISS] f=%d same_key=%d prev_in_lru=%d dm=0x%X "
+                    "root(%p->%p) zoom(%.3f->%.3f) dst(%dx%d->%dx%d) fbg(%d->%d) a10(%d->%d) a11(%d->%d) "
+                    "ur(%llu->%llu) e3(%llu->%llu) nr(%llu->%llu) entries=%zu mb=%.1f\n",
+                    fi, same_key ? 1 : 0, prev_still_in_lru ? 1 : 0, dm,
+                    s.root, root, s.zoom, zoom, s.dst_w, s.dst_h, dw, dh,
+                    s.fill_bg, fill_bg, s.arg10, arg10, s.arg11, arg11,
+                    static_cast<unsigned long long>(s.ur_ep), static_cast<unsigned long long>(ur),
+                    static_cast<unsigned long long>(s.ep3d),  static_cast<unsigned long long>(e3),
+                    static_cast<unsigned long long>(s.nr_ep), static_cast<unsigned long long>(nr),
+                    lru_.total_entries(),
+                    static_cast<double>(lru_.total_bytes()) / (1024.0 * 1024.0));
             }
         }
         s.used    = true;

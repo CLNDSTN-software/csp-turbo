@@ -3,6 +3,7 @@
 #include "csp_symbol_table.hpp"
 
 #include "config_and_stats.hpp"
+#include "bug_report_log.hpp"
 #include "csp_theme.hpp"
 #include "playback_scrub_turbo.hpp"
 #include "redo_recovery_turbo.hpp"
@@ -1822,12 +1823,8 @@ private:
         if (persist_ini_) {
             static std::atomic<uint32_t> s_sw_log{0};
             if (s_sw_log.fetch_add(1, std::memory_order_relaxed) < 32u) {
-                FILE* df = nullptr;
-                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                    std::fprintf(df, "[TempLoop] tl switch %p -> %p (cm=%p) active=%d range=%d..%d\n",
-                                 old_tl, new_tl, new_cm, next_on ? 1 : 0, next_in, next_out);
-                    std::fclose(df);
-                }
+                bug_report::diag_printf("[TempLoop] tl switch %p -> %p (cm=%p) active=%d range=%d..%d\n",
+                             old_tl, new_tl, new_cm, next_on ? 1 : 0, next_in, next_out);
             }
         }
 
@@ -2373,25 +2370,21 @@ private:
         if (btn_valid_.load(std::memory_order_acquire) && lay_ok && rul_ok) {
             static std::atomic<int> s_layout_log{0};
             if (s_layout_log.fetch_add(1, std::memory_order_relaxed) < 2) {
-                FILE* df = nullptr;
-                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                    std::fprintf(df,
-                        "[TempLoopLayout] host=%p lay=(%ld,%ld,%ld,%ld) bar=(%ld,%ld,%ld,%ld) btn=(%ld,%ld,%ld,%ld) "
-                        "ruler=(%ld,%ld,%ld,%ld) tc=%d(%ld,%ld,%ld,%ld) set=%d(%ld,%ld,%ld,%ld) fd=%d(%ld,%ld,%ld,%ld) saved=%d(%d..%d)\n",
-                        static_cast<void*>(layout_host_hwnd_.load(std::memory_order_acquire)),
-                        layout_rect_.left, layout_rect_.top, layout_rect_.right, layout_rect_.bottom,
-                        bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom,
-                        btn_rc_.left, btn_rc_.top, btn_rc_.right, btn_rc_.bottom,
-                        ruler_rect_.left, ruler_rect_.top, ruler_rect_.right, ruler_rect_.bottom,
-                        found_tc ? 1 : 0, tc_union.left, tc_union.top, tc_union.right, tc_union.bottom,
-                        found_set ? 1 : 0, set_rc.left, set_rc.top, set_rc.right, set_rc.bottom,
-                        frame_data_valid_.load(std::memory_order_acquire) ? 1 : 0,
-                        frame_data_rc_.left, frame_data_rc_.top, frame_data_rc_.right, frame_data_rc_.bottom,
-                        has_saved_range_ ? 1 : 0,
-                        in_frame_.load(std::memory_order_relaxed),
-                        out_frame_.load(std::memory_order_relaxed));
-                    std::fclose(df);
-                }
+                bug_report::diag_printf(
+                    "[TempLoopLayout] host=%p lay=(%ld,%ld,%ld,%ld) bar=(%ld,%ld,%ld,%ld) btn=(%ld,%ld,%ld,%ld) "
+                    "ruler=(%ld,%ld,%ld,%ld) tc=%d(%ld,%ld,%ld,%ld) set=%d(%ld,%ld,%ld,%ld) fd=%d(%ld,%ld,%ld,%ld) saved=%d(%d..%d)\n",
+                    static_cast<void*>(layout_host_hwnd_.load(std::memory_order_acquire)),
+                    layout_rect_.left, layout_rect_.top, layout_rect_.right, layout_rect_.bottom,
+                    bar_rc.left, bar_rc.top, bar_rc.right, bar_rc.bottom,
+                    btn_rc_.left, btn_rc_.top, btn_rc_.right, btn_rc_.bottom,
+                    ruler_rect_.left, ruler_rect_.top, ruler_rect_.right, ruler_rect_.bottom,
+                    found_tc ? 1 : 0, tc_union.left, tc_union.top, tc_union.right, tc_union.bottom,
+                    found_set ? 1 : 0, set_rc.left, set_rc.top, set_rc.right, set_rc.bottom,
+                    frame_data_valid_.load(std::memory_order_acquire) ? 1 : 0,
+                    frame_data_rc_.left, frame_data_rc_.top, frame_data_rc_.right, frame_data_rc_.bottom,
+                    has_saved_range_ ? 1 : 0,
+                    in_frame_.load(std::memory_order_relaxed),
+                    out_frame_.load(std::memory_order_relaxed));
             }
         }
     }
