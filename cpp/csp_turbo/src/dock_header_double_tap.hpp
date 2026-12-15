@@ -312,20 +312,22 @@ public:
         last_down_t_ = t_ms;
         last_down_x_ = x;
         last_down_y_ = y;
-        pressed_       = true;
         press_x_       = x;
         press_y_       = y;
         press_dragged_ = false;
 
         if (target == 0ULL) {
+            pressed_ = false;
             clear_tap1();
             return DownResult::Ignored;
         }
         if (has_tap1_ && tap1_target_ == target && t_ms >= tap1_t_ && (t_ms - tap1_t_) <= kTapWindowMs &&
             dist_sq(x, y, tap1_x_, tap1_y_) <= int64_t{kTapRadiusPx} * kTapRadiusPx) {
+            pressed_ = false;
             clear_tap1(); // a third tap starts a fresh pair: never re-toggles
             return DownResult::Fire;
         }
+        pressed_     = true;
         has_tap1_    = true;
         tap1_target_ = target;
         tap1_t_      = t_ms;
@@ -404,22 +406,25 @@ public:
             if (t_ms < swallow_start_t_ || (t_ms - swallow_start_t_) > kSwallowMaxMs) {
                 swallow_ = false;
             } else if (kind == InputKind::Down) {
-                if (!swallow_up_seen_ || (t_ms - swallow_up_t_) < kDebounceMs) {
-                    ++swallowed_;
+                if (will_swallow_down(x, y, t_ms)) {
+                    swallowed_.fetch_add(1, std::memory_order_relaxed);
                     d.consume = true;
                     return d;
                 }
                 swallow_ = false;
             } else if (kind == InputKind::Up) {
+                det_.on_up(x, y);
                 if (!swallow_up_seen_) {
                     swallow_up_seen_ = true;
                     swallow_up_t_    = t_ms;
-                    ++swallowed_;
+                    swallow_up_x_    = x;
+                    swallow_up_y_    = y;
+                    swallowed_.fetch_add(1, std::memory_order_relaxed);
                     d.consume = true;
                     return d;
                 }
-                if ((t_ms - swallow_up_t_) < kDebounceMs) {
-                    ++swallowed_;
+                if (t_ms >= swallow_up_t_ && (t_ms - swallow_up_t_) < kDebounceMs) {
+                    swallowed_.fetch_add(1, std::memory_order_relaxed);
                     d.consume = true;
                     return d;
                 }
@@ -438,16 +443,17 @@ public:
                 tg = cands[lk.index].toggle();
                 if (tg.valid()) target = cands[lk.index].id;
             }
-            if (lk.hit == HeaderHit::Button) ++button_rejects_;
+            if (lk.hit == HeaderHit::Button) button_rejects_.fetch_add(1, std::memory_order_relaxed);
             const DoubleTapDetector::DownResult r = det_.on_down(x, y, t_ms, target);
-            if (r == DoubleTapDetector::DownResult::FirstTap) ++first_taps_;
-            if (r == DoubleTapDetector::DownResult::Bounce)   ++bounces_;
+            if (r == DoubleTapDetector::DownResult::FirstTap) first_taps_.fetch_add(1, std::memory_order_relaxed);
+            if (r == DoubleTapDetector::DownResult::Bounce)   bounces_.fetch_add(1, std::memory_order_relaxed);
             if (r == DoubleTapDetector::DownResult::Fire) {
                 d.fire       = true;
                 d.consume    = true;
                 d.cand_index = lk.index;
                 d.toggle     = tg;
-                ++fires_;
+                last_fire_x_ = x;
+                last_fire_y_ = y;
             }
             return d;
         }
@@ -464,14 +470,19 @@ public:
 
     // Caller reports whether the native toggle ran; success starts duplicate swallowing.
     void on_fire_result(bool success, uint64_t t_ms) noexcept {
+        fires_.fetch_add(1, std::memory_order_relaxed);
         if (success) {
             swallow_         = true;
             swallow_start_t_ = t_ms;
+            swallow_x_       = last_fire_x_;
+            swallow_y_       = last_fire_y_;
             swallow_up_seen_ = false;
             swallow_up_t_    = 0ULL;
-            ++toggles_;
+            swallow_up_x_    = 0;
+            swallow_up_y_    = 0;
+            toggles_.fetch_add(1, std::memory_order_relaxed);
         } else {
-            ++fire_failures_;
+            fire_failures_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -481,6 +492,30 @@ public:
         swallow_up_seen_ = false;
         swallow_start_t_ = 0ULL;
         swallow_up_t_    = 0ULL;
+        swallow_x_       = 0;
+        swallow_y_       = 0;
+        swallow_up_x_    = 0;
+        swallow_up_y_    = 0;
+    }
+
+    // Exact predicate shared by the engine wrapper and on_input() so the wrapper never skips
+    // refreshing post-toggle header rectangles on a press that on_input() will process.
+    bool will_swallow_down(int32_t x, int32_t y, uint64_t t_ms) const noexcept {
+        if (!swallow_) return false;
+        if (t_ms < swallow_start_t_ || (t_ms - swallow_start_t_) > kSwallowMaxMs) return false;
+        const int64_t r2 = int64_t{ kTapRadiusPx } * kTapRadiusPx;
+        const bool near_fire = dist_sq(x, y, swallow_x_, swallow_y_) <= r2;
+        if (!swallow_up_seen_) {
+            return near_fire && (t_ms - swallow_start_t_) < kDebounceMs;
+        }
+        const bool near_up = dist_sq(x, y, swallow_up_x_, swallow_up_y_) <= r2;
+        return (near_fire || near_up) && t_ms >= swallow_up_t_ && (t_ms - swallow_up_t_) < kDebounceMs;
+    }
+
+    // Capped Wintab lift-packet swallow gate (prevents indefinite consumption if Tap 2 Up is lost).
+    bool will_swallow_wintab_move(uint64_t t_ms) const noexcept {
+        return swallow_ && !swallow_up_seen_ &&
+               t_ms >= swallow_start_t_ && (t_ms - swallow_start_t_) <= kSwallowMaxMs;
     }
 
     bool armed() const noexcept { return det_.armed() || swallow_; }
@@ -488,13 +523,13 @@ public:
     bool swallow_up_seen() const noexcept { return swallow_up_seen_; }
     const DoubleTapDetector& detector() const noexcept { return det_; }
 
-    uint64_t first_taps() const noexcept { return first_taps_; }
-    uint64_t fires() const noexcept { return fires_; }
-    uint64_t toggles() const noexcept { return toggles_; }
-    uint64_t fire_failures() const noexcept { return fire_failures_; }
-    uint64_t bounces() const noexcept { return bounces_; }
-    uint64_t swallowed() const noexcept { return swallowed_; }
-    uint64_t button_rejects() const noexcept { return button_rejects_; }
+    uint64_t first_taps() const noexcept     { return first_taps_.load(std::memory_order_relaxed); }
+    uint64_t fires() const noexcept          { return fires_.load(std::memory_order_relaxed); }
+    uint64_t toggles() const noexcept        { return toggles_.load(std::memory_order_relaxed); }
+    uint64_t fire_failures() const noexcept  { return fire_failures_.load(std::memory_order_relaxed); }
+    uint64_t bounces() const noexcept        { return bounces_.load(std::memory_order_relaxed); }
+    uint64_t swallowed() const noexcept      { return swallowed_.load(std::memory_order_relaxed); }
+    uint64_t button_rejects() const noexcept { return button_rejects_.load(std::memory_order_relaxed); }
 
 private:
     DoubleTapDetector det_{};
@@ -502,14 +537,26 @@ private:
     bool     swallow_up_seen_ = false;
     uint64_t swallow_start_t_ = 0ULL;
     uint64_t swallow_up_t_    = 0ULL;
-    uint64_t first_taps_      = 0ULL;
-    uint64_t fires_           = 0ULL;
-    uint64_t toggles_         = 0ULL;
-    uint64_t fire_failures_   = 0ULL;
-    uint64_t bounces_         = 0ULL;
-    uint64_t swallowed_       = 0ULL;
-    uint64_t button_rejects_  = 0ULL;
+    int32_t  last_fire_x_     = 0;
+    int32_t  last_fire_y_     = 0;
+    int32_t  swallow_x_       = 0;
+    int32_t  swallow_y_       = 0;
+    int32_t  swallow_up_x_    = 0;
+    int32_t  swallow_up_y_    = 0;
+    std::atomic<uint64_t> first_taps_{ 0 };
+    std::atomic<uint64_t> fires_{ 0 };
+    std::atomic<uint64_t> toggles_{ 0 };
+    std::atomic<uint64_t> fire_failures_{ 0 };
+    std::atomic<uint64_t> bounces_{ 0 };
+    std::atomic<uint64_t> swallowed_{ 0 };
+    std::atomic<uint64_t> button_rejects_{ 0 };
 };
+
+// Pure helper expressing when the live wrapper must refresh header candidates for a Down press.
+inline bool should_refresh_candidates_on_down(
+    const DoubleTapHeaderCore& core, InputKind kind, int32_t x, int32_t y, uint64_t now, bool is_child_hwnd) noexcept {
+    return kind == InputKind::Down && !is_child_hwnd && !core.will_swallow_down(x, y, now);
+}
 
 // Maps a Win32 / Wintab / Windows Ink message onto the core's input kinds.
 // Returns false for messages the feature ignores entirely.
@@ -609,6 +656,7 @@ public:
         base_ = base;
         verified_ = base_ != 0 && verify_targets_seh();
         cand_n_ = 0;
+        cand_n_stat_.store(0, std::memory_order_relaxed);
         tabbar_cand_n_.store(0, std::memory_order_relaxed);
         cache_t_ = 0ULL;
         core_.reset();
@@ -619,6 +667,7 @@ public:
         if (!enabled || was != enabled) {
             core_.reset(); // Stock Mode / OFF: drop any pending tap, never mutate CSP
             cand_n_  = 0;
+            cand_n_stat_.store(0, std::memory_order_relaxed);
             tabbar_cand_n_.store(0, std::memory_order_relaxed);
             cache_t_ = 0ULL;
         }
@@ -628,6 +677,7 @@ public:
         enabled_.store(false, std::memory_order_release);
         core_.reset();
         cand_n_  = 0;
+        cand_n_stat_.store(0, std::memory_order_relaxed);
         tabbar_cand_n_.store(0, std::memory_order_relaxed);
         cache_t_ = 0ULL;
         base_    = 0;
@@ -647,18 +697,20 @@ public:
         }
         const UINT m = msg->message;
         if (m == WM_SIZE || m == WM_MOVE || m == WM_WINDOWPOSCHANGED || m == WM_EXITSIZEMOVE ||
-            m == WM_DISPLAYCHANGE || m == 0x02E0u /*WM_DPICHANGED*/) {
+            m == WM_DISPLAYCHANGE || m == 0x02E0u /*WM_DPICHANGED*/ ||
+            ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && msg->wParam == VK_TAB)) {
             cache_t_ = 0ULL;
             return false;
         }
         InputKind kind = InputKind::Move;
         if (!classify_input_msg(m, msg->wParam, kind)) return false;
         // Consume Tap 2's in-flight Wintab packets while the pen is still lifting right after
-        // collapse so they never leave a stray dab on the newly uncovered canvas underneath.
+        // collapse so they never leave a stray dab on the newly uncovered canvas underneath,
+        // capped at kSwallowMaxMs in case Tap 2's release message is lost.
         if (kind == InputKind::Move && m == 0x7FF0u && core_.swallowing() && !core_.swallow_up_seen()) {
-            return true;
+            if (core_.will_swallow_wintab_move(GetTickCount64())) return true;
         }
-        // Zero work for moves unless a tap is pending (keeps canvas strokes untouched).
+        // Zero work for moves unless Tap 1 is actively held (keeps canvas strokes untouched).
         if (kind == InputKind::Move && !core_.detector().pressed()) return false;
 
         const POINT pt = extract_msg_screen_point(msg, kind);
@@ -666,7 +718,7 @@ public:
         const bool is_child_hwnd = should_skip_hwnd_for_headers(msg->hwnd);
 
         size_t usable_n = cand_n_;
-        if (kind == InputKind::Down && !core_.swallowing()) {
+        if (kind == InputKind::Down && !core_.will_swallow_down(pt.x, pt.y, now)) {
             if (is_child_hwnd) {
                 usable_n = 0; // child canvas viewport / docked plugin HWND: never a CSP dock header
             } else {
@@ -721,7 +773,7 @@ public:
         s.swallowed         = core_.swallowed();
         s.button_rejects    = core_.button_rejects();
         s.rebuilds          = rebuilds_.load(std::memory_order_relaxed);
-        s.candidates        = cand_n_;
+        s.candidates        = cand_n_stat_.load(std::memory_order_relaxed);
         s.tabbar_candidates = tabbar_cand_n_.load(std::memory_order_relaxed);
         s.tabbar_fires      = tabbar_fires_.load(std::memory_order_relaxed);
         s.seh_faults        = seh_faults_.load(std::memory_order_relaxed);
@@ -764,6 +816,7 @@ private:
             n = 0;
         }
         cand_n_  = n;
+        cand_n_stat_.store(n, std::memory_order_relaxed);
         size_t tb_n = 0;
         for (size_t i = 0; i < n; ++i) {
             if (cands_[i].kind == HeaderKind::BoothTabBar) ++tb_n;
@@ -1123,6 +1176,7 @@ private:
     DoubleTapHeaderCore  core_{};
     HeaderCandidate      cands_[kMaxCandidates]{};
     size_t               cand_n_   = 0;
+    std::atomic<size_t>  cand_n_stat_{ 0 };
     uint64_t             cache_t_  = 0ULL;
     std::atomic<size_t>   tabbar_cand_n_{ 0 };
     std::atomic<uint64_t> tabbar_fires_{ 0 };
