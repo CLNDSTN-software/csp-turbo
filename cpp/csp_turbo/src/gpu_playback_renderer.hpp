@@ -337,6 +337,85 @@ inline bool has_vp_transform_moved(
     return std::memcmp(cur_m6, prev_m6, sizeof(double) * 6u) != 0;
 }
 
+// Deferred-tile convergence for a held-still PanZoom / Scrub gesture. A frame that hit the streaming deadline
+// (has_missing_content) or deferred lazy materialization is not pan-reusable, yet nothing repaints it while the
+// cursor pauses with the button still held. One rate-limited follow-up invalidate per paint, capped per gesture,
+// finishes the stream; genuinely full pools (pool / memo exhausted) never retry (no repaint spin).
+struct DeferredConvergenceState {
+    uint64_t last_post_ms = 0ULL;
+    uint32_t retries      = 0u;
+    bool     pending      = false; // rate-limited: the idle tick posts once the interval has elapsed
+    bool     capped       = false; // retry cap reached for this gesture (telemetry edge)
+};
+
+inline constexpr uint64_t kConvergeMinIntervalMs = 16ULL;
+inline constexpr uint32_t kConvergeMaxRetries    = 6u;
+
+inline bool should_request_deferred_convergence(
+    DeferredConvergenceState& st,
+    bool                      interactive_mode,   // PanZoom / Scrub frame of a Playing session
+    bool                      frame_changed,      // new transform, frame, or content since the last present
+    bool                      exact,
+    bool                      has_missing_content,
+    uint32_t                  mat_deferred,
+    bool                      pool_exhausted,
+    bool                      memo_exhausted,
+    uint64_t                  now_ms,
+    uint64_t                  min_interval_ms = kConvergeMinIntervalMs,
+    uint32_t                  max_retries     = kConvergeMaxRetries
+) noexcept {
+    if (frame_changed) {
+        st.retries = 0u;
+        st.capped  = false;
+    }
+    const bool incomplete = has_missing_content || mat_deferred > 0u;
+    if (!incomplete) {
+        if (exact) {
+            st.retries = 0u;
+            st.capped  = false;
+        }
+        st.pending = false;
+        return false;
+    }
+    if (!interactive_mode || pool_exhausted || memo_exhausted) {
+        st.pending = false;
+        return false;
+    }
+    if (st.retries >= max_retries) {
+        st.pending = false;
+        st.capped  = true;
+        return false;
+    }
+    if (st.last_post_ms != 0ULL && now_ms >= st.last_post_ms && (now_ms - st.last_post_ms) < min_interval_ms) {
+        st.pending = true;
+        return false;
+    }
+    st.pending      = false;
+    st.last_post_ms = now_ms;
+    ++st.retries;
+    return true;
+}
+
+// Idle-tick half of the gate: a rate-limited request posts once its interval has elapsed (still held).
+inline bool should_flush_pending_convergence(
+    DeferredConvergenceState& st,
+    bool                      still_held,
+    uint64_t                  now_ms,
+    uint64_t                  min_interval_ms = kConvergeMinIntervalMs,
+    uint32_t                  max_retries     = kConvergeMaxRetries
+) noexcept {
+    if (!st.pending) return false;
+    if (!still_held || st.retries >= max_retries) {
+        st.pending = false;
+        return false;
+    }
+    if (now_ms >= st.last_post_ms && (now_ms - st.last_post_ms) < min_interval_ms) return false;
+    st.pending      = false;
+    st.last_post_ms = now_ms;
+    ++st.retries;
+    return true;
+}
+
 // Pure reuse gate for interactive pan/zoom/rotate: when the user is actively panning/zooming on
 // the same (content_gen, tile_write_seq, doc_id), allow re-projecting last_rendered_srv_ ONLY when
 // the frame is exact OR has zero missing/deferred/holey tiles (i.e. only clean same-LOD resident
@@ -798,6 +877,8 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_pose_audit_bad{0};
     std::atomic<uint64_t> gp_pose_bypass{0};           // builds where the live-edit bypass forced the always-ensure path
     std::atomic<uint64_t> gp_pose_salt{1};
+    std::atomic<uint64_t> gp_converge_posts{0};        // follow-up InvalidateRects for held-still deferred/missing frames
+    std::atomic<uint64_t> gp_converge_capped{0};       // gestures that hit the convergence retry cap
 };
 
 // ============================================================================
@@ -4463,8 +4544,18 @@ public:
         }
         if (any_interactive_held) {
             interactive_last_ms_.store(now_ms, std::memory_order_relaxed);
+            if (should_flush_pending_convergence(converge_, true, now_ms)) {
+                HWND h = presenter.active_hwnd();
+                if (!h || !IsWindow(h)) h = main_hwnd;
+                const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+                if (h && IsWindow(h)) {
+                    invalidate_canvas_window(h, sc);
+                    stats.gp_converge_posts.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             return false;
         }
+        converge_.pending = false;
         const uint64_t last_ms = interactive_last_ms_.load(std::memory_order_relaxed);
         const uint64_t grace_ms = (m == static_cast<uint32_t>(InteractiveMode::Scrub))   ? 350ULL :
                                   (m == static_cast<uint32_t>(InteractiveMode::PanZoom)) ? 100ULL : 120ULL;
@@ -5221,6 +5312,8 @@ public:
             !want_parity_dump_.load(std::memory_order_relaxed);
 
         gp::FrameResult fres{};
+        const uint64_t pool_exh_before = engine_.pool_exhausted_frames();
+        const uint64_t memo_exh_before = engine_.memo_exhausted_frames();
         const gp::FrameScene*   active_scene    = &scene_scratch_;
         const gp::SurfaceTable* active_surfaces = &surf_scratch_;
 
@@ -5427,6 +5520,34 @@ public:
         const uint64_t now_act_ms = GetTickCount64();
         last_active_ms_.store(now_act_ms, std::memory_order_relaxed);
         interactive_mode_.store(static_cast<uint32_t>(req_mode), std::memory_order_relaxed);
+        {
+            // Deferred-tile convergence: re-invalidate a held-still PanZoom / Scrub frame that is still streaming.
+            const bool conv_moved = has_vp_transform_moved(
+                has_last_presented_m6_,
+                last_presented_m6_, last_presented_org_x_, last_presented_org_y_,
+                last_presented_bias_x_, last_presented_bias_y_,
+                snap.vp.matrix6, snap.vp.origin_x, snap.vp.origin_y,
+                snap.vp.view_bias_x, snap.vp.view_bias_y);
+            const bool conv_changed = conv_moved || content_gen != last_rendered_content_gen_ ||
+                                      doc_id != last_rendered_doc_id_ || !(win == last_rendered_win_);
+            const bool conv_mode = session_.phase == gp::SessionPhase::Playing &&
+                                   (req_mode == InteractiveMode::PanZoom || req_mode == InteractiveMode::Scrub);
+            const bool was_capped = converge_.capped;
+            if (should_request_deferred_convergence(
+                    converge_, conv_mode, conv_changed,
+                    fres.exact && fres.canvas_srv != nullptr, fres.has_missing_content, last_frame_mat_deferred_,
+                    engine_.pool_exhausted_frames() != pool_exh_before,
+                    engine_.memo_exhausted_frames() != memo_exh_before,
+                    now_act_ms)) {
+                HWND h = presenter.active_hwnd();
+                const D3D11FlipRect sc{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
+                if (h && IsWindow(h)) {
+                    invalidate_canvas_window(h, sc);
+                    stats.gp_converge_posts.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (converge_.capped && !was_capped) stats.gp_converge_capped.fetch_add(1, std::memory_order_relaxed);
+        }
         std::memcpy(last_presented_m6_, snap.vp.matrix6, sizeof(last_presented_m6_));
         last_presented_org_x_  = snap.vp.origin_x;
         last_presented_org_y_  = snap.vp.origin_y;
@@ -6972,6 +7093,7 @@ private:
     gp::AheadState        ahead_state_{};                 // PR 4 materialize-ahead (UI thread only)
     std::vector<gp::AheadCandidate> ahead_cands_;
     uint32_t              last_frame_mat_deferred_ = 0u;  // PR 4: this paint's lazy materialize outcome
+    DeferredConvergenceState converge_{};                 // held-still deferred-tile follow-up invalidates
     uint32_t              last_frame_mat_us_       = 0u;
     gp::MatCtxHooks       mat_hooks_{};
     gp::CspSandbox::LogFn sandbox_log_        = nullptr;

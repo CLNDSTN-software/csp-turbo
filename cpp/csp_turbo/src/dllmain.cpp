@@ -10247,6 +10247,7 @@ static void __fastcall detour_canvas_set_zoom(
     const uint64_t now_ms = GetTickCount64();
     g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
     g_gpu_vp_xform_active_until_ms.store(now_ms + 70ULL, std::memory_order_relaxed);
+    timeline_3d_state().mark_vp_nav_active(70ULL, now_ms);
     g_smooth_viewport.on_set_zoom(
         g_orig_canvas_set_zoom,
         view_sp,
@@ -10297,6 +10298,7 @@ static void __fastcall detour_canvas_set_rot(
     }
     g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
     g_gpu_vp_xform_active_until_ms.store(now_ms + 70ULL, std::memory_order_relaxed);
+    timeline_3d_state().mark_vp_nav_active(70ULL, now_ms);
     const bool live = g_live_enabled.load(std::memory_order_relaxed);
     g_smooth_viewport.on_set_rotation(
         g_orig_canvas_set_rot,
@@ -10381,6 +10383,7 @@ static void __fastcall detour_rotate_tool_drag(
     const uint64_t now_ms = GetTickCount64();
     g_gpu_last_pan_zoom_ms.store(now_ms, std::memory_order_relaxed);
     g_gpu_vp_xform_active_until_ms.store(now_ms + 70ULL, std::memory_order_relaxed);
+    timeline_3d_state().mark_vp_nav_active(70ULL, now_ms);
     const bool en = g_live_enabled.load(std::memory_order_relaxed) && g_cfg.rotate_from_drag_start;
     SmoothViewportEngine::ScopedRotateToolDrag drag_guard(&g_smooth_viewport, tool_state, event_ctx, en);
     g_orig_rotate_tool_drag(tool_state, event_ctx);
@@ -11803,7 +11806,7 @@ static void __fastcall detour_draw_overlay_int_line(
                     static_cast<float>(x0), static_cast<float>(y0),
                     static_cast<float>(x1), static_cast<float>(y1),
                     clip_rc, thickness,
-                    rgb_color[3], rgb_color[7], rgb_color[11], alpha_color[3], tgt)) {
+                    rgb_color[3], rgb_color[7], rgb_color[11], alpha_color[3], tgt, /*is_int_line=*/true)) {
                 g_gpu_vp_ov_lns.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -12228,6 +12231,7 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             g_gpu_last_pan_zoom_ms.store(now_gp_ms, std::memory_order_relaxed);
             if (vp_matrix_moved) {
                 g_gpu_vp_xform_active_until_ms.store(now_gp_ms + 120ULL, std::memory_order_relaxed);
+                timeline_3d_state().mark_vp_nav_active(120ULL, now_gp_ms);
             }
         }
         const uint64_t last_wheel_ms = g_gpu_last_wheel_zoom_ms.load(std::memory_order_relaxed);
@@ -12835,6 +12839,16 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (mm == 0x8002u) {
                 g_pacer_last_8002_qpc.store(entry_now_q, std::memory_order_relaxed);
             }
+            // Space-held / Space+LMB viewport navigation hints for Timeline3DState (E82 pose, E15, E51v4 caches).
+            {
+                Timeline3DState& t3_nav = timeline_3d_state();
+                if (mm == WM_KILLFOCUS || (mm == WM_ACTIVATEAPP && msg->wParam == 0) || mm == WM_CANCELMODE) {
+                    t3_nav.clear_nav_hints();
+                } else {
+                    t3_nav.set_space_hint(tl_ui_space_dn);
+                    if (mm == WM_KEYUP && msg->wParam == VK_SPACE) t3_nav.clear_vp_nav();
+                }
+            }
             const bool is_space_held_now = tl_ui_space_dn;
             const bool is_lmb_held_now   = tl_ui_lmb_dn;
             const bool is_mmb_held_now   = tl_ui_mmb_dn;
@@ -13211,7 +13225,10 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         // consumed WM_LBUTTONUP / WM_POINTERUP events NEVER leave lmb_down_hint, lmb_scrub_hold, or
         // Engine 57v2 GetCapture cache stale after lifting the mouse!
         if (msg->message == WM_LBUTTONDOWN || msg->message == 0x0246u /*WM_POINTERDOWN*/) {
-            timeline_3d_state().set_lmb_hint(true);
+            // Space+LMB (pan / Ctrl zoom / Shift rotate) or an MMB-held press latches viewport navigation until LMB up.
+            const bool nav_press = timeline_3d_state().space_down_hint.load(std::memory_order_relaxed) ||
+                                   (GetKeyState(VK_SPACE) & 0x8000) != 0 || (GetKeyState(VK_MBUTTON) & 0x8000) != 0;
+            timeline_3d_state().on_lmb_down_with_nav(nav_press);
             g_expanded_actions.clear_last_keydown_hint();
         } else if (msg->message == 0x7FF0u /*WT_PACKET*/) {
             timeline_3d_state().on_wintab_packet();
@@ -13240,6 +13257,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 msg->message == 0x0247u /*WM_POINTERUP*/ || msg->message == WM_MBUTTONUP ||
                 msg->message == WM_CAPTURECHANGED || msg->message == WM_CANCELMODE) {
                 g_gpu_vp_xform_active_until_ms.store(0ULL, std::memory_order_relaxed);
+                timeline_3d_state().clear_vp_nav();
             }
             if (msg->message == WM_LBUTTONUP || msg->message == WM_NCLBUTTONUP ||
                 msg->message == 0x0247u /*WM_POINTERUP*/ || msg->message == WM_CAPTURECHANGED ||
@@ -14187,7 +14205,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
                 gs.gp_proof_max_err.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u\n",
+            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u converge(post=%llu cap=%llu)\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
@@ -14203,7 +14221,9 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_pool_exhausted_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_memo_exhausted_frames.load(std::memory_order_relaxed)),
                 gs.gp_memo_need_last.load(std::memory_order_relaxed),
-                gs.gp_hint_y_strips.load(std::memory_order_relaxed));
+                gs.gp_hint_y_strips.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_converge_posts.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_converge_capped.load(std::memory_order_relaxed)));
             std::fprintf(f, "e82_pose3d: layers=%u mode(frame=%u xf=%u) hit_frames=%llu miss_frames=%llu tiles(hit=%llu commit=%llu uniform=%llu) poses=%u slots=%u/%u evict=%llu frozen=%u commit_fail=%llu key_drift=%llu audit(ok=%llu bad=%llu) bypass=%llu salt=%llu\n",
                 gs.gp_pose_layers_last.load(std::memory_order_relaxed),
                 gs.gp_pose_mode_frame_last.load(std::memory_order_relaxed),
@@ -14914,7 +14934,7 @@ static void write_wave_b_stats_file() noexcept {
                 const double r72_all = t72 ? (static_cast<double>(g_e72_present_us.load(std::memory_order_relaxed)) / (static_cast<double>(t72) * 1000.0)) : 0.0;
                 const double c72_lg  = l72 ? (static_cast<double>(g_e72_large_copy_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
                 const double r72_lg  = l72 ? (static_cast<double>(g_e72_large_pres_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
-                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f | fps_details: gpu=%llu cpu=%llu fit_fail=%llu inval=%llu txt_cache=%llu/%llu\n",
+                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ln_merge=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f | fps_details: gpu=%llu cpu=%llu fit_fail=%llu inval=%llu txt_cache=%llu/%llu\n",
                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_d3d11_presenter.active_hwnd())),
                     g_d3d11_presenter.query_dcomp_hz(),
                     static_cast<unsigned long long>(l72), c72_lg, r72_lg, c72_lg + r72_lg,
@@ -14931,6 +14951,7 @@ static void write_wave_b_stats_file() noexcept {
                     static_cast<unsigned long long>(g_gpu_vp_ov_clrs.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ov_cmps.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ov_lns.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_d3d11_presenter.gpu_vp_line_merges_count()),
                     static_cast<unsigned long long>(g_gpu_vp_ov_fills.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ov_txts.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_gpu_vp_ov_miss_lns.load(std::memory_order_relaxed)),
