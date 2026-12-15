@@ -136,6 +136,16 @@ inline RectSet8 subtract_rects(const RECT& from, const RECT* holes, size_t hole_
 // ---------------------------------------------------------------------------------------------
 constexpr uint64_t kExtLimSlotUs   = 16000ULL;    // 60 Hz limiter slot (16.67 ms) minus scheduling slack
 constexpr uint64_t kExtLimStarveUs = 100000ULL;   // a deferred Timeline frame never waits longer than this
+// Post-Canvas alignment (Engine 82 Canvas playback streaming under the limiter, e.g. 24 fps): a starved Timeline
+// frame no longer fires blindly at the starvation bound (often right before the next Canvas frame, which then slept
+// +16.7 ms inside its own Present1 every ~2.4 frames). It presents in the free post-Canvas window instead: at least one
+// limiter slot after the last Canvas Present1 (so its own Present1 never sleeps) and at least one slot plus
+// kExtLimJitterUs before the predicted next Canvas Present1 (so the Canvas never sleeps). A Canvas cadence with no such
+// window (period < 2 slots, e.g. 60 Hz) or no Canvas present for kExtLimCanvasIdleUs keeps the legacy behaviour;
+// kExtLimStarveHardUs bounds the wait if the window is never hit.
+constexpr uint64_t kExtLimJitterUs     = 2000ULL;
+constexpr uint64_t kExtLimCanvasIdleUs = 100000ULL;
+constexpr uint64_t kExtLimStarveHardUs = 250000ULL;
 
 inline uint64_t comp_qpc_elapsed_us(uint64_t from_qpc, uint64_t to_qpc, uint64_t qpc_freq) noexcept {
     if (from_qpc == 0ULL || qpc_freq == 0ULL || to_qpc <= from_qpc) return 0ULL;
@@ -143,16 +153,39 @@ inline uint64_t comp_qpc_elapsed_us(uint64_t from_qpc, uint64_t to_qpc, uint64_t
     return (d / qpc_freq) * 1000000ULL + ((d % qpc_freq) * 1000000ULL) / qpc_freq;
 }
 
+// Pure: does the Canvas cadence leave a free post-Canvas window (>= 2 slots + jitter between Canvas presents)?
+constexpr bool canvas_has_post_window(uint64_t canvas_period_us) noexcept {
+    return canvas_period_us >= 2ULL * kExtLimSlotUs + kExtLimJitterUs && canvas_period_us < kExtLimCanvasIdleUs;
+}
+// Pure: may a starved Timeline frame present now? last_canvas_present_qpc / canvas_period_us == 0 -> unknown.
+inline bool starved_present_aligned(uint64_t qpc_now, uint64_t qpc_freq, uint64_t pending_since_qpc,
+                                    uint64_t last_canvas_present_qpc, uint64_t canvas_period_us,
+                                    bool canvas_active_this_blit) noexcept {
+    if (pending_since_qpc != 0ULL && qpc_now > pending_since_qpc &&
+        comp_qpc_elapsed_us(pending_since_qpc, qpc_now, qpc_freq) >= kExtLimStarveHardUs) {
+        return true;                                    // hard bound
+    }
+    if (last_canvas_present_qpc == 0ULL || qpc_now <= last_canvas_present_qpc) return true;
+    const uint64_t since_canvas = comp_qpc_elapsed_us(last_canvas_present_qpc, qpc_now, qpc_freq);
+    if (since_canvas >= kExtLimCanvasIdleUs || !canvas_has_post_window(canvas_period_us)) return true; // legacy
+    if (canvas_active_this_blit) return false;          // never two Present1 back to back
+    return since_canvas >= kExtLimSlotUs && since_canvas + kExtLimSlotUs + kExtLimJitterUs <= canvas_period_us;
+}
+
 // true = this layer should NOT call Present1 now (keep the rendered frame pending and flush it later).
 // last_any_present_qpc: the most recent successful Present1 of any layer (0 = none yet).
 // pending_since_qpc: when this layer's current frame was first deferred (0 = not deferred yet).
+// last_canvas_present_qpc / canvas_period_us: the Canvas layer's last Present1 and cadence (0 = unknown -> legacy).
 inline bool pace_layer_present(CompositionLayer layer, uint64_t qpc_now, uint64_t qpc_freq, bool ext_limiter,
                                bool canvas_active_this_blit, uint64_t last_any_present_qpc,
-                               uint64_t pending_since_qpc) noexcept {
+                               uint64_t pending_since_qpc, uint64_t last_canvas_present_qpc = 0ULL,
+                               uint64_t canvas_period_us = 0ULL) noexcept {
     if (!ext_limiter || layer == CompositionLayer::Canvas || qpc_now == 0ULL || qpc_freq == 0ULL) return false;
     if (pending_since_qpc != 0ULL && qpc_now > pending_since_qpc &&
         comp_qpc_elapsed_us(pending_since_qpc, qpc_now, qpc_freq) >= kExtLimStarveUs) {
-        return false;   // starvation bound: present even if it costs one limiter slot
+        // starvation bound: present (legacy, even if it costs one limiter slot) or wait for the post-Canvas window
+        return !starved_present_aligned(qpc_now, qpc_freq, pending_since_qpc, last_canvas_present_qpc, canvas_period_us,
+                                        canvas_active_this_blit);
     }
     if (canvas_active_this_blit) return true;   // the Canvas presents on this blit: never two Present1 back to back
     if (last_any_present_qpc == 0ULL || qpc_now <= last_any_present_qpc) return false;
@@ -608,9 +641,25 @@ public:
     // Every successful Present1 of a layer's swapchain reports here (UI thread; atomics for telemetry readers).
     void record_present_qpc(uint64_t qpc_now, CompositionLayer layer) noexcept {
         if (qpc_now == 0ULL || layer >= CompositionLayer::Count) return;
+        if (layer == CompositionLayer::Canvas) {
+            const uint64_t prev = last_layer_present_qpc_[static_cast<uint32_t>(layer)].load(std::memory_order_acquire);
+            uint64_t f = qpc_freq_.load(std::memory_order_relaxed);
+            if (f == 0ULL) {
+                LARGE_INTEGER lf{};
+                QueryPerformanceFrequency(&lf);
+                f = (lf.QuadPart > 0) ? static_cast<uint64_t>(lf.QuadPart) : 10000000ULL;
+                qpc_freq_.store(f, std::memory_order_relaxed);
+            }
+            canvas_period_us_.store((prev != 0ULL && qpc_now > prev) ? comp_qpc_elapsed_us(prev, qpc_now, f) : 0ULL,
+                                    std::memory_order_release);
+        }
         last_any_present_qpc_.store(qpc_now, std::memory_order_release);
         last_layer_present_qpc_[static_cast<uint32_t>(layer)].store(qpc_now, std::memory_order_release);
     }
+    // Interval between the last two Canvas Present1 calls (us; 0 = fewer than two yet).
+    uint64_t canvas_period_us() const noexcept { return canvas_period_us_.load(std::memory_order_acquire); }
+    // Test seam: QPC frequency used for the Canvas cadence (headless simulations use a 10 MHz clock).
+    void debug_set_qpc_freq(uint64_t f) noexcept { qpc_freq_.store(f, std::memory_order_relaxed); }
     uint64_t last_any_present_qpc() const noexcept { return last_any_present_qpc_.load(std::memory_order_acquire); }
     uint64_t last_layer_present_qpc(CompositionLayer layer) const noexcept {
         return (layer < CompositionLayer::Count)
@@ -619,7 +668,8 @@ public:
     bool should_pace_layer_present(CompositionLayer layer, uint64_t qpc_now, uint64_t qpc_freq, bool ext_limiter,
                                    bool canvas_active_this_blit, uint64_t pending_since_qpc = 0ULL) const noexcept {
         return pace_layer_present(layer, qpc_now, qpc_freq, ext_limiter, canvas_active_this_blit,
-                                  last_any_present_qpc(), pending_since_qpc);
+                                  last_any_present_qpc(), pending_since_qpc,
+                                  last_layer_present_qpc(CompositionLayer::Canvas), canvas_period_us());
     }
 
 private:
@@ -869,6 +919,8 @@ private:
     mutable std::atomic<uint64_t> plan_overflows_{0ULL};
     std::atomic<uint64_t> last_any_present_qpc_{0ULL};
     std::atomic<uint64_t> last_layer_present_qpc_[kCompositionLayerCount]{};
+    std::atomic<uint64_t> canvas_period_us_{0ULL};
+    std::atomic<uint64_t> qpc_freq_{0ULL};
     uint64_t              bound_device_key_ = 0ULL;
     uint64_t              backoff_ms_       = 0ULL;
     uint64_t              backoff_until_ms_ = 0ULL;

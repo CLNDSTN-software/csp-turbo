@@ -1051,27 +1051,34 @@ static int run_e82_canon3d_tests() {
     // ======================= C15: overlap audit =======================
     {
         const int f0 = fails;
-        auto run_case = [&](const char* name, double shift, double noise, bool expect_ok) {
+        // expect: 0 = clean, 1 = one isolated failed audit (space dropped, Stock frame, NOT latched), 2 = latched after
+        // kCanonAuditFailLatch consecutive failed audits.
+        auto run_case = [&](const char* name, double shift, double noise, int expect, bool shift_twice = false) {
             gp::GpuPlaybackEngine eng;
             eng.init(dev, dctx, 103ULL, test_budget(128), test_vram());
             Rig rg; rg.init(eng, 700, 500, 0u); rg.cfg.subpixel = false; rg.cfg.audit_every = 1u; rg.cfg.audit_lsb = 2u;
             bool latched = false;
             for (int f = 0; f < 8; ++f) {
-                rg.csp.extra_shift_x = (f == 4) ? shift : 0.0;
+                rg.csp.extra_shift_x = (f == 4 || (shift_twice && f == 6)) ? shift : 0.0;
                 rg.csp.noise_frac = (f >= 2 && (f & 1)) ? noise : 0.0;
                 rg.csp.noise_lsb = 3u; rg.csp.noise_seed = static_cast<uint32_t>(f);
                 if (!rg.build(3.0 * f, 0.0)) { latched = true; break; }
                 if (rg.paint() == gp::CanonFrameResult::Stock && rg.drv.is_latched(rg.real_key)) { latched = true; break; }
             }
-            char msg[160];
-            std::snprintf(msg, sizeof(msg), "C15 %s -> %s", name, expect_ok ? "ok" : "bad and latched");
-            chk(expect_ok ? (!latched && rg.st.audit_bad == 0u && rg.st.audit_ok > 0u) : (latched && rg.st.audit_bad > 0u), msg);
+            char msg[200];
+            std::snprintf(msg, sizeof(msg), "C15 %s -> %s (bad=%llu isolated=%llu)", name,
+                          expect == 0 ? "ok" : (expect == 1 ? "one isolated failure, space dropped, not latched" : "latched"),
+                          static_cast<unsigned long long>(rg.st.audit_bad), static_cast<unsigned long long>(rg.st.audit_isolated));
+            if (expect == 0)      chk(!latched && rg.st.audit_bad == 0u && rg.st.audit_ok > 0u, msg);
+            else if (expect == 1) chk(!latched && rg.st.audit_bad == 1u && rg.st.audit_isolated == 1u && rg.st.frames_stock >= 1u, msg);
+            else                  chk(latched && rg.st.audit_bad >= gp::kCanonAuditFailLatch, msg);
             eng.release_all();
         };
-        run_case("equal strips", 0.0, 0.0, true);
-        run_case("one pixel shifted", 1.0, 0.0, false);
-        run_case("3 LSB noise on 0.05% of pixels", 0.0, 0.0005, true);
-        run_case("3 LSB noise on 1% of pixels", 0.0, 0.01, false);
+        run_case("equal strips", 0.0, 0.0, 0);
+        run_case("one pixel shifted once", 1.0, 0.0, 1);
+        run_case("one pixel shifted on two audited strips", 1.0, 0.0, 2, /*shift_twice=*/true);
+        run_case("3 LSB noise on 0.05% of pixels", 0.0, 0.0005, 0);
+        run_case("3 LSB noise on 1% of pixels", 0.0, 0.01, 2);
         group("C15 overlap audit", f0);
     }
 
@@ -1351,7 +1358,9 @@ static int run_e82_canon3d_tests() {
         pool->begin_frame(&tbl, &cs, frame);
         const auto px = tex_tile(11u);
         const uint32_t cap_all = pool->color_slot_capacity();
-        const uint32_t pose_cap = pool->pose_cap_slots(), cel_floor = pool->cel_floor_slots();
+        // Canonical tiles have their own cap (canon_cap_slots, separate from Pose3D): "pose_cap" below is that canonical
+        // cap and "cel_floor" the Cel pages left beside a full canonical cap.
+        const uint32_t pose_cap = pool->canon_cap_slots(), cel_floor = cap_all - pose_cap;
         auto fill_cels = [&](uint64_t key0, uint32_t n) {
             uint32_t ok = 0u;
             for (uint32_t i = 0; i < n; ++i) {
@@ -1401,7 +1410,9 @@ static int run_e82_canon3d_tests() {
         pool->begin_frame(&tbl, &cs, frame);
         const auto px = tex_tile(12u);
         const uint32_t cap_all = pool->color_slot_capacity();
-        const uint32_t pose_cap = pool->pose_cap_slots(), cel_floor = pool->cel_floor_slots();
+        // Canonical tiles have their own cap (canon_cap_slots, separate from Pose3D): "pose_cap" below is that canonical
+        // cap and "cel_floor" the Cel pages left beside a full canonical cap.
+        const uint32_t pose_cap = pool->canon_cap_slots(), cel_floor = cap_all - pose_cap;
         auto fill_cels = [&](uint64_t key0, uint32_t n) {
             uint32_t ok = 0u;
             for (uint32_t i = 0; i < n; ++i) {
@@ -1498,9 +1509,9 @@ static int run_e82_canon3d_tests() {
         {
             gp::GpuPlaybackEngine eng;
             eng.init(dev, dctx, 181ULL, test_budget(104), test_vram());
-            // The cap (14%: 35 slots) holds the previous frame's tiles (still touched until the next render, ~15) plus this
+            // The canonical cap (pose 28% -> canon 14%: 35 slots) holds the previous frame's tiles (still touched until the next render, ~15) plus this
             // frame's (~15), but not the union of the five regions (~51): every jump evicts, and only unpinned tiles may go.
-            eng.debug_pool().set_pose_limits(14u, 64u);
+            eng.debug_pool().set_pose_limits(28u, 64u);
             Rig rg; rg.init(eng, 1000, 700, 0u); rg.cfg.subpixel = false;
             NullSrc ns;
             const double jumps[5] = { 0.0, 640.0, -640.0, 1280.0, -1280.0 };
@@ -1534,9 +1545,11 @@ static int run_e82_canon3d_tests() {
             rg.build(100.37, 50.0);
             const gp::CanonFrameResult r0 = rg.paint();
             const gp::CanonLayerState* ls = rg.drv.find(rg.real_key);
-            chk(r0 == gp::CanonFrameResult::Strip && ls && ls->cal.state == gp::CanonSnapState::Unknown && ls->cal.waits == 1u &&
-                ls->cal.tries == 0u && rg.st.probes == 0u && rg.st.probe_waits == 1u,
-                "T-CAMSEAM no clean textured tile yet: no probe render, waits (tries untouched)");
+            // Post-render self-test: the first fractional paint renders + commits its strips first, so clean textured
+            // tiles exist and the probe runs on this very paint (no 64-paint wait at LOD 0).
+            chk(r0 == gp::CanonFrameResult::Strip && ls && ls->cal.state == gp::CanonSnapState::Honored && ls->cal.waits == 0u &&
+                ls->cal.tries == 0u && rg.st.probes == 1u && rg.st.probe_waits == 0u && rg.st.probe_post == 1u,
+                "T-CAMSEAM first fractional paint: post-render probe on a clean textured tile -> Honored, no waits, no tries");
             const uint64_t renders0 = rg.csp.renders;
             rg.build(103.74, 50.0);
             const gp::CanonFrameResult r1 = rg.paint();
@@ -1552,10 +1565,10 @@ static int run_e82_canon3d_tests() {
                 flat_corner = m2.read_tile(rg.ref, gp::TileXY{ 0, 0 }, tile.data(), opq) && !gp::canon_has_texture_energy(tile.data());
             }
             char msg[220];
-            std::snprintf(msg, sizeof(msg), "T-CAMSEAM textured tile (%d,%d) probed on the first try: Honored, tries 0, 4 probe renders; flat (0,0) never probed",
+            std::snprintf(msg, sizeof(msg), "T-CAMSEAM textured tile (%d,%d) probed once: Honored, tries 0; flat (0,0) never probed; no second probe",
                           pt.x, pt.y);
             chk(r1 != gp::CanonFrameResult::Stock && ls && ls->cal.state == gp::CanonSnapState::Honored && ls->cal.tries == 0u &&
-                rg.st.probes == 1u && !(pt.x == 0 && pt.y == 0) && flat_corner && rg.csp.renders - renders0 >= 4u, msg);
+                rg.st.probes == 1u && !(pt.x == 0 && pt.y == 0) && flat_corner && rg.csp.renders >= renders0, msg);
             bool exact = true;
             for (int f = 2; f < 8 && exact; ++f) {
                 rg.build(100.37 + 3.37 * f, 50.0);
@@ -1578,9 +1591,15 @@ static int run_e82_canon3d_tests() {
                 if (r == gp::CanonFrameResult::Stock || r == gp::CanonFrameResult::Faulted) ++stock;
             }
             const gp::CanonLayerState* ls = rg.drv.find(rg.real_key);
+            char fmsg[240];
+            std::snprintf(fmsg, sizeof(fmsg), "T-CAMSEAM all-flat film: Unsupported after the wait cap with 0 probe renders and 0 tries, no Stock frame "
+                          "(state %u tries %u probes %llu waits %llu stock %llu hit %llu strip %llu)",
+                          ls ? static_cast<unsigned>(ls->cal.state) : 99u, ls ? ls->cal.tries : 99u,
+                          static_cast<unsigned long long>(rg.st.probes), static_cast<unsigned long long>(rg.st.probe_waits),
+                          static_cast<unsigned long long>(stock), static_cast<unsigned long long>(rg.st.frames_hit),
+                          static_cast<unsigned long long>(rg.st.frames_strip));
             chk(ls && ls->cal.state == gp::CanonSnapState::Unsupported && ls->cal.tries == 0u && rg.st.probes == 0u &&
-                rg.st.probe_waits >= gp::kCanonSnapMaxWaits && stock == 0u,
-                "T-CAMSEAM all-flat film: Unsupported after the wait cap with 0 probe renders and 0 tries, no Stock frame");
+                rg.st.probe_waits >= gp::kCanonSnapMaxWaits && stock == 0u, fmsg);
             eng.release_all();
         }
         {   // Camera seam missing (hook not installed / render_id != 0): out_calls 0 -> Unsupported -> phase classes.

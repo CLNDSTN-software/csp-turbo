@@ -150,6 +150,7 @@ struct PoolStats {
     uint64_t canon_spaces_live     = 0u; // canonical spaces in the directory
     uint64_t canon_rects_committed = 0u; // canonical rects uploaded (strips + aprons)
     uint64_t canon_commit_fail     = 0u; // canonical rects that found no slot
+    uint64_t canon_cap_slots       = 0u; // dedicated canonical 3D cap (separate from pose_cap_slots)
 };
 
 // E82 pose cache (Section 4.9): each color slot holds a cel page, a pose page or a canonical 3D tile.
@@ -223,6 +224,7 @@ public:
         uint32_t          canon_serial = 0u;            // canonical tiles: bumped on every write (id_hash input)
         bool              canon_opaque = false;         // canonical tiles: every write so far was opaque
         uint64_t          canon_pin    = 0ULL;          // canonical tiles: pin epoch of the last paint that needed it
+        uint64_t          px_hash      = 0ULL;          // cel pages of lazy surfaces: content hash of the resident pixels
     };
 
     // E82 pose cache: one directory entry per resident pose (UI thread mutates; workers find + touch last_frame).
@@ -254,6 +256,8 @@ public:
         RelaxedFrameStamp pin_frame{};  // I-MEMO-PIN: read or reserved by the plan being merged (never evicted)
         bool              occupied   = false;
         bool              committed  = false;
+        bool              ephemeral  = false;  // resample output: recycled first, promoted when read in a later frame
+        uint64_t          born_frame = 0ULL;
     };
 
     // Arena step of the fixed reservation order (I-VRAM-ORDER): the pool only ever sizes itself from the
@@ -266,6 +270,8 @@ public:
         set_arena_headroom(arena_headroom, memo_share_pct);
     }
 
+    static constexpr uint64_t kLargeHeadroomBytes  = 1024ULL << 20;
+    static constexpr uint64_t kLargeMemoCapBytes   = 384ULL << 20;
     static constexpr uint32_t kDefaultMemoSharePct = 33u;
     static constexpr uint32_t kMinMemoSharePct     = 15u;
     static constexpr uint32_t kMaxMemoSharePct     = 60u;
@@ -289,7 +295,10 @@ public:
             ? (arena_headroom / 4ULL)
             : (arena_headroom * memo_share_pct_ * 3ULL) / 400ULL;
         const uint64_t memo_share = (arena_headroom >= (256ULL << 20)) ? big_share : small_share;
-        const uint64_t memo_cap   = std::clamp<uint64_t>(memo_share, 32ULL << 20, 512ULL << 20);
+        // Large (GPU-sized) budgets: resample outputs recycle as ephemeral slots, so Memo never needs more than
+        // kLargeMemoCapBytes; the rest of a 2-3 GB headroom goes to the Color pool (Cel + Pose + Canon).
+        const uint64_t memo_hi    = (arena_headroom >= kLargeHeadroomBytes) ? kLargeMemoCapBytes : (512ULL << 20);
+        const uint64_t memo_cap   = std::clamp<uint64_t>(memo_share, 32ULL << 20, memo_hi);
         const uint64_t mask_cap = std::clamp<uint64_t>(arena_headroom / 16ULL, 8ULL << 20, 64ULL << 20);
         // Remaining headroom goes to the source color arenas (4 arenas: 4, 16, 32, rest slices)
         const uint64_t src_cap  = std::max<uint64_t>(32ULL << 20,
@@ -580,7 +589,24 @@ public:
     }
     uint32_t pose_cap_slots()   const noexcept { return static_cast<uint32_t>((static_cast<uint64_t>(color_slot_capacity()) * pose_cap_pct_) / 100u); }
     uint32_t pose_floor_slots() const noexcept { return pose_cap_slots() / 2u; }
-    uint32_t cel_floor_slots()  const noexcept { return color_slot_capacity() - pose_cap_slots(); }
+    // Canonical 3D has its own cap (never taken out of Pose3D's): half the pose share, at least kMinCanonVramPct, and
+    // never past the pool (pose_pct + canon_pct <= 100).
+    static constexpr uint32_t kMinCanonVramPct = 5u;
+    static constexpr uint32_t canon_pct_for(uint32_t pose_pct) noexcept {
+        const uint32_t half = pose_pct / 2u;
+        const uint32_t room = (pose_pct < 100u) ? (100u - pose_pct) : 0u;
+        const uint32_t want = (half < kMinCanonVramPct) ? kMinCanonVramPct : half;
+        return (want < room) ? want : room;
+    }
+    uint32_t canon_cap_pct()    const noexcept { return canon_pct_for(pose_cap_pct_); }
+    uint32_t canon_cap_slots()  const noexcept { return static_cast<uint32_t>((static_cast<uint64_t>(color_slot_capacity()) * canon_cap_pct()) / 100u); }
+    uint32_t cel_floor_slots()  const noexcept {
+        const uint32_t cap = color_slot_capacity(), three_d = pose_cap_slots() + canon_cap_slots();
+        return (cap > three_d) ? (cap - three_d) : 0u;
+    }
+    // Thrash guard state of the renderer (Section 4.9): while frozen, canonical allocations never evict a pose.
+    void set_pose_frozen(bool frozen) noexcept { pose_frozen_ = frozen; }
+    bool pose_frozen() const noexcept { return pose_frozen_; }
     uint32_t pose_slots_live()  const noexcept { return pose_slots_live_; }
     uint32_t cel_slots_live()   const noexcept { return cel_slots_live_; }
     size_t   poses_live()       const noexcept { return pose_dir_.size(); }
@@ -614,10 +640,10 @@ public:
 
     // ---- E82 pose hygiene (canonical design Section 4). UI thread only, quiet pool. ----
     // Room a new / growing pose may take without evicting another pose:
-    // min(pose_cap - pose - canon, unoccupied + growable + untouched cel above cel_floor).
+    // min(pose_cap - pose, unoccupied + growable + untouched cel above cel_floor). Canonical tiles have their own cap.
     uint32_t pose_free_room() const noexcept {
         const uint32_t cap  = pose_cap_slots();
-        const uint32_t used = pose_slots_live_ + canon_slots_live_;
+        const uint32_t used = pose_slots_live_;
         const uint32_t cap_room = (cap > used) ? (cap - used) : 0u;
         uint32_t unocc = 0u, untouched_cel = 0u;
         for (const ColorSlot& cs : color_slots_) {
@@ -1081,6 +1107,8 @@ public:
         if (!ms.occupied || ms.ref != ref) return;
         ms.pin_frame.touch(cur_frame_);
         ms.last_frame.touch(cur_frame_);
+        // An ephemeral resample output read again in a later frame is a static transform: keep it like any memo.
+        if (ms.ephemeral && ms.born_frame < cur_frame_) ms.ephemeral = false;
     }
 
     // M3: slots a reserve_memo may still take this frame: never-used slots (the arena is allocated at its full
@@ -1098,7 +1126,19 @@ public:
     }
 
     // Called sequentially in merge pass #3 after all parallel compile_one workers finish!
-    PageRef reserve_memo(ContentKey key) noexcept override {
+    PageRef reserve_memo(ContentKey key) noexcept override { return reserve_memo_impl(key, false); }
+    // Required ResampleCS outputs: write-once / read-once for animated transforms. They take recycled ephemeral slots
+    // first and never displace a persistent prefix / folder memo while a stale ephemeral slot exists.
+    PageRef reserve_memo_ephemeral(ContentKey key) noexcept override { return reserve_memo_impl(key, true); }
+    uint64_t memo_ephemeral_recycled() const noexcept { return memo_ephemeral_recycled_; }
+    uint32_t debug_memo_ephemeral_live() const noexcept {
+        uint32_t n = 0u;
+        for (const MemoSlot& ms : memo_slots_) n += (ms.occupied && ms.ephemeral) ? 1u : 0u;
+        return n;
+    }
+    bool debug_memo_resident(ContentKey key) const noexcept { return lookup_committed_memo(key) != nullptr; }
+
+    PageRef reserve_memo_impl(ContentKey key, bool ephemeral) noexcept {
         if (key.empty()) return PageRef::transparent();
         if (!memo_tex_ || !memo_uav_) {
             if (!ensure_memo_arena()) return PageRef::transparent();
@@ -1115,6 +1155,8 @@ public:
         uint32_t chosen = UINT32_MAX;
         if (memo_free_next_ < memo_slots_.size()) {
             chosen = memo_free_next_++;
+        } else if ((chosen = take_stale_ephemeral_memo()) != UINT32_MAX) {
+            ++memo_ephemeral_recycled_;
         } else {
             const uint32_t n = static_cast<uint32_t>(memo_slots_.size());
             for (int pass = 0; pass < 2 && chosen == UINT32_MAX; ++pass) {
@@ -1142,12 +1184,44 @@ public:
         }
         ms.occupied   = true;
         ms.committed  = false;
+        ms.ephemeral  = ephemeral;
+        ms.born_frame = cur_frame_;
         ms.key        = key;
         ms.last_frame = cur_frame_;
         ms.pin_frame  = cur_frame_;
         memo_map_[key] = chosen;
         pending_memo_slots_.push_back(chosen);
         return ms.ref;
+    }
+
+    // Oldest committed ephemeral slot that is neither pinned nor touched in the current frame (O(1) amortized).
+    uint32_t take_stale_ephemeral_memo() noexcept {
+        while (memo_eph_head_ < memo_eph_ring_.size()) {
+            const uint32_t idx = memo_eph_ring_[memo_eph_head_++];
+            if (idx >= memo_slots_.size()) continue;
+            const MemoSlot& c = memo_slots_[idx];
+            if (!c.occupied || !c.committed || !c.ephemeral) continue;
+            if (c.pin_frame.load() >= cur_frame_ || c.last_frame.load() >= cur_frame_) {
+                memo_eph_defer_.push_back(idx); // still live this frame: retry in a later frame
+                continue;
+            }
+            return idx;
+        }
+        return UINT32_MAX;
+    }
+    void compact_ephemeral_ring() noexcept {
+        if (memo_eph_head_ > 0u) {
+            memo_eph_ring_.erase(memo_eph_ring_.begin(), memo_eph_ring_.begin() + static_cast<ptrdiff_t>(memo_eph_head_));
+            memo_eph_head_ = 0u;
+        }
+        if (!memo_eph_defer_.empty()) {
+            memo_eph_ring_.insert(memo_eph_ring_.end(), memo_eph_defer_.begin(), memo_eph_defer_.end());
+            memo_eph_defer_.clear();
+        }
+        const size_t cap = memo_slots_.size() * 2u + 64u;
+        if (memo_eph_ring_.size() > cap) {
+            memo_eph_ring_.erase(memo_eph_ring_.begin(), memo_eph_ring_.begin() + static_cast<ptrdiff_t>(memo_eph_ring_.size() - cap));
+        }
     }
 
     void rollback_pending_memos() noexcept {
@@ -1195,6 +1269,7 @@ public:
             );
             if (written) {
                 ms.committed = true;
+                if (ms.ephemeral) memo_eph_ring_.push_back(idx);
             } else {
                 memo_map_.erase(ms.key);
                 ms.occupied   = false;
@@ -1205,13 +1280,45 @@ public:
             }
         }
         pending_memo_slots_.clear();
+        compact_ephemeral_ring();
     }
 
     // Upload one packed 256x256 color tile (or store as zero-VRAM uniform/empty record!)
     bool commit_color_tile(
         const SurfaceDesc& sd, Lod lod, TileXY tile,
-        const TileReadMeta& meta, const uint32_t* bgra_256x256
+        const TileReadMeta& meta, const uint32_t* bgra_256x256, uint64_t px_hash = 0ULL, bool* out_hash_skip = nullptr
     ) noexcept {
+        if (!bgra_256x256 && !meta.all_empty && !meta.uniform) return false;
+        return commit_color_tile_impl(sd, lod, tile, meta, px_hash, out_hash_skip,
+            [&](const ColorSlot& cs) noexcept { return upload_color_slot(cs, bgra_256x256); });
+    }
+
+    // Same commit, pixels already in a D3D11_USAGE_STAGING R32_UINT texture at (stage_x, stage_y): one GPU-side
+    // CopySubresourceRegion instead of a CPU UpdateSubresource (the workers packed straight into the mapped memory).
+    bool commit_color_tile_staged(
+        const SurfaceDesc& sd, Lod lod, TileXY tile, const TileReadMeta& meta,
+        ID3D11Texture2D* stage, uint32_t stage_x, uint32_t stage_y, uint64_t px_hash = 0ULL, bool* out_hash_skip = nullptr
+    ) noexcept {
+        if (!stage) return false;
+        return commit_color_tile_impl(sd, lod, tile, meta, px_hash, out_hash_skip,
+            [&](const ColorSlot& cs) noexcept { return copy_color_slot_from_staging(cs, stage, stage_x, stage_y); });
+    }
+
+    // Test seam: the content hash stored with a resident cel page (0 = none / not a cel page).
+    uint64_t debug_color_px_hash(const SurfaceDesc& sd, Lod lod, TileXY tile) const noexcept {
+        auto it = color_map_.find(PageKey{ sd.stable_key, lod.k, 0u, tile.x, tile.y });
+        if (it == color_map_.end() || it->second >= color_slots_.size()) return 0ULL;
+        const ColorSlot& cs = color_slots_[it->second];
+        return (cs.occupied && cs.klass == SlotClass::Cel) ? cs.px_hash : 0ULL;
+    }
+    uint64_t hash_skips() const noexcept { return hash_skips_; }
+
+    template <typename UploadFn>
+    bool commit_color_tile_impl(
+        const SurfaceDesc& sd, Lod lod, TileXY tile, const TileReadMeta& meta, uint64_t px_hash, bool* out_hash_skip,
+        UploadFn&& upload
+    ) noexcept {
+        if (out_hash_skip) *out_hash_skip = false;
         const PageKey pk{ sd.stable_key, lod.k, 0u, tile.x, tile.y };
         const uint64_t idh = hash_identity(meta.id);
 
@@ -1240,13 +1347,24 @@ public:
         auto it = color_map_.find(pk);
         if (it != color_map_.end()) {
             slot_idx = it->second;
+            // Unchanged lazy / 3D tile (same 128-bit content hash as the resident page): no VRAM upload and no pixel
+            // identity churn. The new TileIdentity is adopted; id_hash (the pixel identity the frame keys use) stays.
+            ColorSlot& hs = color_slots_[slot_idx];
+            if (px_hash != 0ULL && hs.occupied && hs.klass == SlotClass::Cel && hs.key == pk && hs.px_hash == px_hash &&
+                hs.all_opaque == meta.all_opaque) {
+                hs.id         = meta.id;
+                hs.last_frame = cur_frame_;
+                ++hash_skips_;
+                if (out_hash_skip) *out_hash_skip = true;
+                return true;
+            }
         } else {
             slot_idx = alloc_color_slot(SlotClass::Cel, true);
             if (slot_idx == UINT32_MAX) return false;
         }
 
         ColorSlot& cs = color_slots_[slot_idx];
-        if (!upload_color_slot(cs, bgra_256x256)) return false;
+        if (!upload(cs)) return false;
 
         if (!cs.occupied) {
             ++stats_.color_pages_resident;
@@ -1267,6 +1385,7 @@ public:
         cs.key          = pk;
         cs.id           = meta.id;
         cs.id_hash      = idh;
+        cs.px_hash      = px_hash;
         cs.last_frame   = cur_frame_;
         cs.all_opaque   = meta.all_opaque;
         cs.is_uniform   = false;
@@ -1344,6 +1463,7 @@ public:
         s.pose_cap_slots      = pose_cap_slots();
         s.canon_slots_live    = canon_slots_live_;
         s.canon_spaces_live   = canon_spaces_live();
+        s.canon_cap_slots     = canon_cap_slots();
         return s;
     }
 
@@ -1393,6 +1513,9 @@ public:
         memo_slots_.clear();
         memo_map_.clear();
         pending_memo_slots_.clear();
+        memo_eph_ring_.clear();
+        memo_eph_defer_.clear();
+        memo_eph_head_   = 0u;
         memo_free_next_  = 0u;
         memo_clock_      = 0u;
         frame_keys_.clear();
@@ -1530,6 +1653,17 @@ private:
         return true;
     }
 
+    // GPU-side copy of one 256 x 256 tile from a staging texture into the slot (no CPU memcpy on the UI thread).
+    bool copy_color_slot_from_staging(const ColorSlot& cs, ID3D11Texture2D* stage, uint32_t sx, uint32_t sy) noexcept {
+        const uint32_t arena = cs.ref.arena();
+        if (arena >= kMaxSrcArenas || !src_tex_[arena] || !ctx_ || !stage) return false;
+        D3D11_BOX box{ sx, sy, 0u, sx + 256u, sy + 256u, 1u };
+        const UINT subres = D3D11CalcSubresource(0u, cs.ref.slice(), 1u);
+        ctx_->CopySubresourceRegion(src_tex_[arena].get(), subres, cs.ref.slot_x() * 256u, cs.ref.slot_y() * 256u, 0u,
+                                    stage, 0u, &box);
+        return true;
+    }
+
     // Uploads `rect` of one slot (canonical strips); src points at the rect's top-left pixel.
     bool upload_color_slot_rect(const ColorSlot& cs, CanonRect rect, const uint32_t* src, uint32_t src_stride_px) noexcept {
         const uint32_t arena = cs.ref.arena();
@@ -1564,6 +1698,7 @@ private:
         cs.canon_serial = 0u;
         cs.canon_opaque = false;
         cs.canon_pin    = 0ULL;
+        cs.px_hash      = 0ULL;
     }
 
     // Whole-pose / whole-space removal (slots verified by key and class, uniform entries, directory entry).
@@ -1743,15 +1878,15 @@ private:
 
     // Canonical design Section 3.7 / 4.1 (I-POSE-WHOLE): returns a free (unoccupied) slot for class `want`. A Pose slot
     // is never taken singly by anyone; a pose leaves whole through evict_lru_pose(). A page touched in the current frame
-    // is never evicted.
+    // is never evicted. Pose and Canon each count against their OWN cap (pose_cap_slots / canon_cap_slots).
     // A canonical tile pinned by the current paint (canon_pinned, Bug B) is never taken by any class.
-    //   Cel:   free slot; grow; untouched Cel; untouched Canon while pose + canon > pose_floor; then whole LRU poses
-    //          while pose + canon > pose_floor.
-    //   Pose:  at pose_cap (pose + canon) one whole LRU pose, only when allow_evict_pose; then free slot; grow; untouched
-    //          Cel while cel > cel_floor; with nothing else one whole LRU pose (allow_evict_pose). Never a Canon slot.
-    //   Canon: at pose_cap one whole LRU pose, else an untouched Canon tile; below it free slot; grow; one whole LRU pose;
-    //          untouched Cel while cel > cel_floor (Bug A: before any Canon tile, so Canon reaches pose_cap); untouched
-    //          Canon (clock).
+    //   Cel:   free slot; grow; untouched Cel; untouched Canon while canon > canon_cap / 2; then whole LRU poses while
+    //          pose > pose_floor.
+    //   Pose:  at pose_cap one whole LRU pose, only when allow_evict_pose; then free slot; grow; untouched Cel while
+    //          cel > cel_floor; with nothing else one whole LRU pose (allow_evict_pose). Never a Canon slot.
+    //   Canon: at canon_cap an untouched Canon tile (never a pose); below it free slot; grow; untouched Cel while
+    //          cel > cel_floor (Bug A: excess Cel before anything else); untouched Canon (clock); only then one whole
+    //          LRU pose above pose_floor, and never while the pose thrash guard is frozen.
     uint32_t first_unoccupied_slot() noexcept {
         const uint32_t n = static_cast<uint32_t>(color_slots_.size());
         for (uint32_t tries = 0u; tries < n; ++tries) {
@@ -1784,9 +1919,9 @@ private:
     }
     uint32_t alloc_color_slot(SlotClass want, bool allow_evict_pose) noexcept {
         const uint32_t cap        = pose_cap_slots();
+        const uint32_t ccap       = canon_cap_slots();
         const uint32_t pose_floor = pose_floor_slots();
         const uint32_t cel_floor  = cel_floor_slots();
-        auto pc = [&]() noexcept { return pose_slots_live_ + canon_slots_live_; };
         auto untouched = [&](const ColorSlot& cs) noexcept {
             return cs.occupied && cs.last_frame.load() < cur_frame_ && !canon_pinned(cs);
         };
@@ -1797,7 +1932,7 @@ private:
         };
         uint32_t idx = UINT32_MAX;
         if (want == SlotClass::Pose) {
-            while (pc() >= cap) {
+            while (pose_slots_live_ >= cap) {
                 if (!allow_evict_pose || !evict_lru_pose()) return UINT32_MAX;
             }
             if ((idx = take_free()) != UINT32_MAX) return idx;
@@ -1816,35 +1951,32 @@ private:
             });
             if (idx != UINT32_MAX) return idx;
             idx = clock_take([&](const ColorSlot& cs) noexcept {
-                return untouched(cs) && cs.klass == SlotClass::Canon && pc() > pose_floor;
+                return untouched(cs) && cs.klass == SlotClass::Canon && canon_slots_live_ > ccap / 2u;
             });
             if (idx != UINT32_MAX) return idx;
-            while (pc() > pose_floor) {
+            while (pose_slots_live_ > pose_floor) {
                 if (!evict_lru_pose()) break;
                 if ((idx = first_unoccupied_slot()) != UINT32_MAX) return idx;
             }
             return UINT32_MAX;
         }
-        // SlotClass::Canon
-        if (pc() >= cap) {
-            while (pc() >= cap) {
-                if (!evict_lru_pose()) {
-                    return clock_take([&](const ColorSlot& cs) noexcept { return untouched(cs) && cs.klass == SlotClass::Canon; });
-                }
-            }
-            if ((idx = first_unoccupied_slot()) != UINT32_MAX) return idx;
+        // SlotClass::Canon: its own cap; at the cap it recycles its own untouched tiles only (never a pose).
+        if (canon_slots_live_ >= ccap) {
+            return clock_take([&](const ColorSlot& cs) noexcept { return untouched(cs) && cs.klass == SlotClass::Canon; });
         }
         if ((idx = take_free()) != UINT32_MAX) return idx;
         idx = clock_take([&](const ColorSlot& cs) noexcept { return !canon_pinned(cs) && (!cs.occupied || orphan_pose_slot(cs)); });
         if (idx != UINT32_MAX) return idx;
-        if (evict_lru_pose() && (idx = first_unoccupied_slot()) != UINT32_MAX) return idx;
-        // Bug A: excess untouched Cel pages above cel_floor go before any canonical tile (else Canon stays trapped far
-        // below pose_cap while Cel hogs the slots above its floor).
+        // Bug A: excess untouched Cel pages above cel_floor go first (else Canon stays trapped far below its cap while
+        // Cel hogs the slots above its floor); then untouched canonical tiles; a whole pose only as the last resort.
         idx = clock_take([&](const ColorSlot& cs) noexcept {
             return untouched(cs) && cs.klass == SlotClass::Cel && cel_slots_live_ > cel_floor;
         });
         if (idx != UINT32_MAX) return idx;
-        return clock_take([&](const ColorSlot& cs) noexcept { return untouched(cs) && cs.klass == SlotClass::Canon; });
+        idx = clock_take([&](const ColorSlot& cs) noexcept { return untouched(cs) && cs.klass == SlotClass::Canon; });
+        if (idx != UINT32_MAX) return idx;
+        if (!pose_frozen_ && pose_slots_live_ > pose_floor && evict_lru_pose()) return first_unoccupied_slot();
+        return UINT32_MAX;
     }
 
     bool ensure_mask_arena() noexcept {
@@ -1967,6 +2099,7 @@ private:
     uint32_t                  cel_slots_live_  = 0u;
     uint32_t                  pose_cap_pct_    = kDefaultPoseVramPct;
     uint32_t                  max_poses_       = kDefaultPoseMaxPoses;
+    bool                      pose_frozen_     = false;
 
     GpuTex                    mask_tex_{};
     ID3D11ShaderResourceView* mask_srv_ = nullptr;
@@ -1983,6 +2116,11 @@ private:
     std::vector<uint32_t>                                written_memo_refs_scratch_;
     uint32_t                   memo_free_next_ = 0u;
     uint32_t                   memo_clock_     = 0u;
+    uint64_t                   hash_skips_ = 0ULL;
+    std::vector<uint32_t>      memo_eph_ring_;          // committed ephemeral slots, oldest first
+    std::vector<uint32_t>      memo_eph_defer_;         // popped while still live this frame
+    size_t                     memo_eph_head_  = 0u;
+    uint64_t                   memo_ephemeral_recycled_ = 0ULL;
 
     FrameWindow             frame_win_{};
     std::vector<ContentKey> frame_keys_;
@@ -2223,6 +2361,10 @@ public:
     void set_pose_limits(uint32_t vram_pct, uint32_t max_poses) noexcept { pool_.set_pose_limits(vram_pct, max_poses); }
     void purge_poses() noexcept { pool_.purge_poses(); }
     uint32_t pose_cap_slots() const noexcept { return pool_.pose_cap_slots(); }
+    uint32_t canon_cap_slots() const noexcept { return pool_.canon_cap_slots(); }
+    void     set_pose_frozen(bool frozen) noexcept { pool_.set_pose_frozen(frozen); }
+    uint64_t memo_ephemeral_recycled() const noexcept { return pool_.memo_ephemeral_recycled(); }
+    ID3D11Device* device() const noexcept { return dev_; }
     // E82 pose hygiene (canonical design Section 4; UI thread, quiet pool).
     bool     pose_known(uint64_t page_key) const noexcept { return ready_ && pool_.pose_known(page_key); }
     void     evict_pose(uint64_t page_key) noexcept { if (ready_) pool_.evict_pose(page_key); }
@@ -2484,6 +2626,7 @@ public:
             return (d > 0 && freq.QuadPart > 0) ? static_cast<uint32_t>((d * 1000000LL) / freq.QuadPart) : 0u;
         };
 
+        gpu_timer_begin(); // D3D11 timestamps around this frame's uploads + dispatches (read back 3 frames later)
         const ViewWindow win     = pre.full_win;
         const CompileOptions opt = pre.opt;
         const uint32_t n_strips  = pre.n_strips;
@@ -2734,6 +2877,7 @@ public:
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
+        gpu_timer_end();
         poll_vram();
         res.ok                   = true;
         res.canvas_srv           = frame_srv_;
@@ -2786,6 +2930,7 @@ public:
 
         const int64_t t0 = now_qpc();
         if (!ensure_frame_window(win)) return res;
+        gpu_timer_begin(); // D3D11 timestamps around this frame's uploads + dispatches (read back 3 frames later)
         CompileOptions opt = opt_in;
         opt.frame_origin = fw_.t0; // I-KEY-COMPLETE: window origin in every root key
 
@@ -2974,6 +3119,7 @@ public:
             disp_acc_qpc += (now_qpc() - tm0);
         }
 
+        gpu_timer_end();
         poll_vram();
         res.ok                   = true;
         res.canvas_srv           = frame_srv_;
@@ -3099,6 +3245,9 @@ public:
         rpal_overflow_ = false;
         pack_color_scratch_.clear(); pack_color_scratch_.shrink_to_fit();
         pack_mask_scratch_.clear();  pack_mask_scratch_.shrink_to_fit();
+        bres_.clear();               bres_.shrink_to_fit();
+        release_staging();
+        release_gpu_timers();
         // Flush deferred D3D11 destructions and trim WDDM backing commit immediately so
         // GetProcessMemoryInfo().PrivateUsage drops right away (preventing CSP's MemCheck
         // from crushing SlabMgr_A to 64 MB and thrashing SWP_0 after GPU playback!).
@@ -3421,6 +3570,188 @@ private:
         return true;
     }
 
+public:
+    // Staging-batch upload knobs (UI thread). Off -> every tile goes through UpdateSubresource (the reference path).
+    static constexpr uint32_t kStreamBatch      = 128u; // tiles per fork-join batch (was 32: ~4x fewer worker barriers)
+    static constexpr uint32_t kStageTilesPerTex = 64u;  // 2048 x 2048 R32_UINT staging texture = 8 x 8 tiles (16 MB)
+    static constexpr uint32_t kStageRing        = 2u;   // 2 x 64 = one full batch
+    static constexpr uint32_t kStageMinTiles    = 5u;   // <= 4 color tiles: plain UpdateSubresource
+    void     set_staging_uploads(bool on) noexcept { staging_on_ = on; if (!on) release_staging(); }
+    bool     staging_uploads() const noexcept { return staging_on_; }
+    void     set_hash_skip(bool on) noexcept { hash_skip_on_ = on; }
+    uint64_t staged_tiles() const noexcept { return staged_tiles_; }
+    uint64_t staged_batches() const noexcept { return staged_batches_; }
+    uint64_t staged_fallbacks() const noexcept { return staged_fallbacks_; }
+    uint64_t hash_skips() const noexcept { return pool_.hash_skips(); }
+    uint64_t staging_bytes() const noexcept { return ledger_.live(VramCat::Staging); }
+
+    // 64-bit content hash of one packed 256 x 256 BGRA tile (two independent multiply-mix lanes folded). Never 0.
+    static uint64_t tile_content_hash(const uint32_t* px, uint32_t stride_px) noexcept {
+        uint64_t a = 0x9E3779B97F4A7C15ULL, b = 0xC2B2AE3D27D4EB4FULL;
+        for (uint32_t y = 0u; y < 256u; ++y) {
+            const uint32_t* row = px + static_cast<size_t>(y) * stride_px;
+            for (uint32_t x = 0u; x < 256u; x += 4u) {
+                uint64_t w0 = 0ULL, w1 = 0ULL;
+                std::memcpy(&w0, row + x, 8u);
+                std::memcpy(&w1, row + x + 2u, 8u);
+                a = (a ^ w0) * 0xFF51AFD7ED558CCDULL; a ^= a >> 29;
+                b = (b ^ w1) * 0xC4CEB9FE1A85EC53ULL; b ^= b >> 32;
+            }
+            a ^= static_cast<uint64_t>(y) * 0x94D049BB133111EBULL;
+        }
+        uint64_t h = a ^ (b * 0xBF58476D1CE4E5B9ULL) ^ (b >> 31);
+        h ^= h >> 33; h *= 0xFF51AFD7ED558CCDULL; h ^= h >> 33;
+        return h ? h : 1ULL;
+    }
+
+    // D3D11 GPU timestamps of the engine's work per frame: a ring of 4 (disjoint, start, end) sets, read back only with
+    // D3D11_ASYNC_GETDATA_DONOTFLUSH (never waits; a set that is not ready yet is skipped).
+    uint32_t gpu_us_last() const noexcept { return gpu_us_last_; }
+    uint32_t gpu_us_avg() const noexcept { return gpu_us_avg_; }
+    uint64_t gpu_query_frames() const noexcept { return gpu_query_frames_; }
+    uint64_t gpu_query_skips() const noexcept { return gpu_query_skips_; }
+    void gpu_timer_begin() noexcept {
+        if (!dev_ || !ctx_) return;
+        if (ts_open_) gpu_timer_end(/*valid=*/false);
+        poll_gpu_timers();
+        TsSet& t = ts_[ts_head_];
+        if (t.issued) { ++gpu_query_skips_; t.issued = false; } // 4 frames old and still not ready: dropped, never waited on
+        if (!t.dj || !t.t0 || !t.t1) {
+            D3D11_QUERY_DESC qd{};
+            qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+            if (!t.dj && FAILED(dev_->CreateQuery(&qd, &t.dj))) return;
+            qd.Query = D3D11_QUERY_TIMESTAMP;
+            if (!t.t0 && FAILED(dev_->CreateQuery(&qd, &t.t0))) return;
+            if (!t.t1 && FAILED(dev_->CreateQuery(&qd, &t.t1))) return;
+        }
+        ctx_->Begin(t.dj);
+        ctx_->End(t.t0);
+        ts_open_ = true;
+    }
+    void gpu_timer_end(bool valid = true) noexcept {
+        if (!ts_open_ || !ctx_) return;
+        TsSet& t = ts_[ts_head_];
+        ctx_->End(t.t1);
+        ctx_->End(t.dj);
+        t.issued = true;
+        t.valid  = valid;
+        t.serial = ++ts_serial_;
+        ts_open_ = false;
+        ts_head_ = (ts_head_ + 1u) % kTsRing;
+    }
+    // Reads every issued set, oldest first, without flushing or waiting.
+    void poll_gpu_timers() noexcept {
+        if (!ctx_) return;
+        for (uint32_t k = 0u; k < kTsRing; ++k) {
+            TsSet* oldest = nullptr;
+            for (TsSet& t : ts_) {
+                if (t.issued && (!oldest || t.serial < oldest->serial)) oldest = &t;
+            }
+            if (!oldest) return;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+            if (ctx_->GetData(oldest->dj, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
+            UINT64 a = 0ULL, b = 0ULL;
+            if (ctx_->GetData(oldest->t0, &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+                ctx_->GetData(oldest->t1, &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+                return;
+            }
+            oldest->issued = false;
+            if (!oldest->valid || dj.Disjoint || dj.Frequency == 0ULL || b < a) { ++gpu_query_skips_; continue; }
+            const uint64_t us = ((b - a) * 1000000ULL) / dj.Frequency;
+            gpu_us_last_ = static_cast<uint32_t>(std::min<uint64_t>(us, 0xFFFFFFFFULL));
+            gpu_us_avg_  = (gpu_query_frames_ == 0ULL) ? gpu_us_last_ : static_cast<uint32_t>((static_cast<uint64_t>(gpu_us_avg_) * 7ULL + gpu_us_last_) / 8ULL);
+            ++gpu_query_frames_;
+        }
+    }
+
+private:
+    struct TsSet {
+        ID3D11Query* dj = nullptr;
+        ID3D11Query* t0 = nullptr;
+        ID3D11Query* t1 = nullptr;
+        bool         issued = false;
+        bool         valid  = false;
+        uint64_t     serial = 0ULL;
+    };
+    static constexpr uint32_t kTsRing = 4u;
+    void release_gpu_timers() noexcept {
+        for (TsSet& t : ts_) {
+            if (t.dj) { t.dj->Release(); }
+            if (t.t0) { t.t0->Release(); }
+            if (t.t1) { t.t1->Release(); }
+            t = TsSet{};
+        }
+        ts_open_ = false;
+        ts_head_ = 0u;
+    }
+
+    struct StageTex {
+        GpuTex                   tex{};
+        D3D11_MAPPED_SUBRESOURCE m{};
+        bool                     mapped = false;
+    };
+    void release_staging() noexcept {
+        for (StageTex& st : stage_) {
+            if (st.mapped && ctx_ && st.tex) ctx_->Unmap(st.tex.get(), 0u);
+            st.mapped = false;
+            st.m = D3D11_MAPPED_SUBRESOURCE{};
+            st.tex.reset();
+        }
+    }
+    // Maps the first `count` ring textures for CPU writes (created on first use via gp_vram.hpp's GpuTex). CPU read
+    // access keeps the memory cacheable so the workers' fact analysis / content hash never read write-combined pages.
+    // false -> nothing is left mapped (caller uses UpdateSubresource).
+    bool map_staging(uint32_t count) noexcept {
+        if (!dev_ || !ctx_ || count == 0u || count > kStageRing) return false;
+        for (uint32_t i = 0u; i < count; ++i) {
+            StageTex& st = stage_[i];
+            if (!st.tex) {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width            = 2048u;
+                td.Height           = 2048u;
+                td.MipLevels        = 1u;
+                td.ArraySize        = 1u;
+                td.Format           = DXGI_FORMAT_R32_UINT;
+                td.SampleDesc.Count = 1u;
+                td.Usage            = D3D11_USAGE_STAGING;
+                td.CPUAccessFlags   = D3D11_CPU_ACCESS_WRITE | D3D11_CPU_ACCESS_READ;
+                if (!st.tex.create(dev_, td, nullptr, ledger_, VramCat::Staging)) { unmap_staging(); return false; }
+            }
+            HRESULT hr = ctx_->Map(st.tex.get(), 0u, D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &st.m);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                // The previous batch's copies out of this texture are still queued: wait for them (bounded by one
+                // 16 MB PCIe copy) rather than paying 64 CPU UpdateSubresource memcpys on this thread.
+                ctx_->Flush();
+                hr = ctx_->Map(st.tex.get(), 0u, D3D11_MAP_WRITE, 0u, &st.m);
+            }
+            if (FAILED(hr) || !st.m.pData || st.m.RowPitch < 2048u * 4u) {
+                if (SUCCEEDED(hr)) ctx_->Unmap(st.tex.get(), 0u);
+                st.m = D3D11_MAPPED_SUBRESOURCE{};
+                unmap_staging();
+                return false;
+            }
+            st.mapped = true;
+        }
+        return true;
+    }
+    void unmap_staging() noexcept {
+        for (StageTex& st : stage_) {
+            if (st.mapped && ctx_ && st.tex) ctx_->Unmap(st.tex.get(), 0u);
+            st.mapped = false;
+        }
+    }
+    // Staging slot s (0 .. kStageRing * kStageTilesPerTex - 1) -> mapped pointer + stride (px), texture, texel origin.
+    uint32_t* stage_ptr(uint32_t s, uint32_t& stride_px) const noexcept {
+        const StageTex& st = stage_[s / kStageTilesPerTex];
+        const uint32_t k = s % kStageTilesPerTex;
+        stride_px = st.m.RowPitch / 4u;
+        return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(st.m.pData) +
+               static_cast<size_t>((k / 8u) * 256u) * st.m.RowPitch) + (k % 8u) * 256u;
+    }
+    ID3D11Texture2D* stage_tex(uint32_t s) const noexcept { return stage_[s / kStageTilesPerTex].tex.get(); }
+    static uint32_t stage_x(uint32_t s) noexcept { return ((s % kStageTilesPerTex) % 8u) * 256u; }
+    static uint32_t stage_y(uint32_t s) noexcept { return ((s % kStageTilesPerTex) / 8u) * 256u; }
+
     template <typename ParallelForFn>
     void stream_wants_parallel(
         const std::vector<StreamWant>& wants,
@@ -3446,22 +3777,11 @@ private:
         const int64_t  t_start_qpc = now_qpc();
         const uint64_t deadline_us = static_cast<uint64_t>(deadline_ms) * 1000ULL;
 
-        // Process in fork-join batches of 32 tiles so we check deadline tightly between batches!
-        static constexpr size_t kBatch = 32u;
-        if (pack_color_scratch_.size() < kBatch * 65536u) {
-            pack_color_scratch_.resize(kBatch * 65536u);
-        }
-        if (pack_mask_scratch_.size() < kBatch * 65536u) {
-            pack_mask_scratch_.resize(kBatch * 65536u);
-        }
-
-        struct BatchRes {
-            bool         ok      = false;
-            bool         is_mask = false;
-            TileReadMeta cmeta{};
-            MaskReadMeta mmeta{};
-        };
-        std::array<BatchRes, kBatch> bres{};
+        // Fork-join batches of kStreamBatch tiles (deadline checked between batches). Color tiles are packed by the
+        // workers straight into mapped D3D11 staging memory and reach the arenas through GPU-side
+        // CopySubresourceRegion; masks and tiny batches use the CPU scratch + UpdateSubresource reference path.
+        static constexpr size_t kBatch = kStreamBatch;
+        if (bres_.size() < kBatch) bres_.resize(kBatch);
 
         size_t pos = 0u;
         while (pos < wants.size()) {
@@ -3475,34 +3795,70 @@ private:
             }
             const size_t n = std::min<size_t>(kBatch, wants.size() - pos);
 
-            // Parallel pack + box-downsample on worker threads (zero D3D calls!)
+            // Classify on the UI thread: color tiles get consecutive staging / scratch slots.
+            uint32_t n_color = 0u, n_mask = 0u;
+            for (size_t bi = 0u; bi < n; ++bi) {
+                BatchResLite& r = bres_[bi];
+                r = BatchResLite{};
+                const SurfaceDesc* sd = surfaces.get(wants[pos + bi].sid);
+                r.is_mask = sd && sd->is_mask;
+                r.slot    = r.is_mask ? n_mask++ : n_color++;
+            }
+            const bool staged = staging_on_ && n_color >= kStageMinTiles &&
+                                map_staging((n_color + kStageTilesPerTex - 1u) / kStageTilesPerTex);
+            if (staging_on_ && n_color >= kStageMinTiles) {
+                if (staged) ++staged_batches_; else ++staged_fallbacks_;
+            }
+            if (!staged && pack_color_scratch_.size() < static_cast<size_t>(n_color) * 65536u) {
+                pack_color_scratch_.resize(static_cast<size_t>(n_color) * 65536u);
+            }
+            if (pack_mask_scratch_.size() < static_cast<size_t>(n_mask) * 65536u) {
+                pack_mask_scratch_.resize(static_cast<size_t>(n_mask) * 65536u);
+            }
+            const bool want_hash = hash_skip_on_;
+
+            // Parallel pack + box-downsample (+ content hash of lazy tiles) on worker threads (zero D3D calls!)
             parallel_for_fn(n, [&](size_t bi) {
-                bres[bi] = BatchRes{};
+                BatchResLite& r = bres_[bi];
                 const StreamWant& w = wants[pos + bi];
                 const SurfaceDesc* sd = surfaces.get(w.sid);
                 if (!sd) return;
-                bres[bi].is_mask = sd->is_mask;
-                if (sd->is_mask) {
-                    uint8_t* dst = pack_mask_scratch_.data() + bi * 65536u;
-                    bres[bi].ok = src.read_mask_tile(*sd, w.lod, w.tile, dst, 256u, bres[bi].mmeta);
+                if (r.is_mask) {
+                    uint8_t* dst = pack_mask_scratch_.data() + static_cast<size_t>(r.slot) * 65536u;
+                    r.ok = src.read_mask_tile(*sd, w.lod, w.tile, dst, 256u, r.mmeta);
+                    return;
+                }
+                uint32_t* dst = nullptr;
+                uint32_t stride = 256u;
+                if (staged) {
+                    dst = stage_ptr(r.slot, stride);
+                    r.staged = true;
                 } else {
-                    uint32_t* dst = pack_color_scratch_.data() + bi * 65536u;
-                    bres[bi].ok = src.read_color_tile(*sd, w.lod, w.tile, dst, 256u, bres[bi].cmeta);
+                    dst = pack_color_scratch_.data() + static_cast<size_t>(r.slot) * 65536u;
+                }
+                r.ok = src.read_color_tile(*sd, w.lod, w.tile, dst, stride, r.cmeta);
+                if (r.ok && want_hash && sd->is_lazy() && !r.cmeta.uniform && !r.cmeta.all_empty) {
+                    r.px_hash = tile_content_hash(dst, stride);
                 }
             });
+            if (staged) unmap_staging();
 
-            // UI thread commits packed tiles into VRAM arenas via UpdateSubresource
+            // UI thread commits packed tiles into VRAM arenas (GPU copy from staging, or UpdateSubresource)
             bool exhausted = false;
             for (size_t bi = 0u; bi < n; ++bi) {
-                if (!bres[bi].ok) continue;
+                const BatchResLite& r = bres_[bi];
+                if (!r.ok) continue;
                 const StreamWant& w = wants[pos + bi];
                 const SurfaceDesc* sd = surfaces.get(w.sid);
                 if (!sd) continue;
                 bool ok = false;
-                if (bres[bi].is_mask) {
-                    ok = pool_.commit_mask_tile(*sd, w.lod, w.tile, bres[bi].mmeta, pack_mask_scratch_.data() + bi * 65536u);
+                if (r.is_mask) {
+                    ok = pool_.commit_mask_tile(*sd, w.lod, w.tile, r.mmeta, pack_mask_scratch_.data() + static_cast<size_t>(r.slot) * 65536u);
+                } else if (r.staged) {
+                    ok = pool_.commit_color_tile_staged(*sd, w.lod, w.tile, r.cmeta, stage_tex(r.slot), stage_x(r.slot), stage_y(r.slot), r.px_hash);
+                    if (ok && !r.cmeta.uniform && !r.cmeta.all_empty) ++staged_tiles_;
                 } else {
-                    ok = pool_.commit_color_tile(*sd, w.lod, w.tile, bres[bi].cmeta, pack_color_scratch_.data() + bi * 65536u);
+                    ok = pool_.commit_color_tile(*sd, w.lod, w.tile, r.cmeta, pack_color_scratch_.data() + static_cast<size_t>(r.slot) * 65536u, r.px_hash);
                 }
                 if (ok) {
                     ++out_uploaded;
@@ -3808,6 +4164,30 @@ private:
     uint64_t                    solid_palette_overflows_ = 0ULL;
     std::vector<uint32_t>       pack_color_scratch_;
     std::vector<uint8_t>        pack_mask_scratch_;
+    struct BatchResLite {
+        bool         ok        = false;
+        bool         is_mask   = false;
+        bool         staged    = false;
+        uint32_t     slot      = 0u;   // staging slot (staged) or scratch index
+        uint64_t     px_hash   = 0ULL;
+        TileReadMeta cmeta{};
+        MaskReadMeta mmeta{};
+    };
+    std::vector<BatchResLite>   bres_;
+    StageTex                    stage_[kStageRing]{};
+    bool                        staging_on_   = true;
+    bool                        hash_skip_on_ = true;
+    uint64_t                    staged_tiles_     = 0ULL;
+    uint64_t                    staged_batches_   = 0ULL;
+    uint64_t                    staged_fallbacks_ = 0ULL;
+    TsSet                       ts_[kTsRing]{};
+    uint32_t                    ts_head_   = 0u;
+    bool                        ts_open_   = false;
+    uint64_t                    ts_serial_ = 0ULL;
+    uint32_t                    gpu_us_last_ = 0u;
+    uint32_t                    gpu_us_avg_  = 0u;
+    uint64_t                    gpu_query_frames_ = 0ULL;
+    uint64_t                    gpu_query_skips_  = 0ULL;
 };
 
 } // namespace csp_turbo::gp

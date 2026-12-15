@@ -13,6 +13,7 @@
 #include "csp_symbol_table.hpp"
 #include "d3d11_flip_presenter.hpp"
 #include "gpu_bicubic_resample.hpp"
+#include "gpu_vram_exempt.hpp"
 #include "gpu_playback/gp_csp_sandbox.hpp"
 #include "gpu_playback/gp_canon3d.hpp"
 #include "gpu_playback/gp_mat_ahead.hpp"
@@ -130,6 +131,64 @@ inline uint64_t compute_e82_auto_vram_budget(
         if (capped < base) base = capped;
     }
     return base;
+}
+
+// GPU-sized auto VRAM budget (Engine 82). Inputs beyond the legacy helper: the bound adapter's DXGI LOCAL budget
+// (IDXGIAdapter3::QueryVideoMemoryInfo; 0 = unavailable -> dedicated_vram_bytes), free / total physical RAM, and
+// whether the QuerySystemAndProcessMemory dedicated-VRAM exemption hook is live.
+//   * Hook active (auto): min(gpu_local_budget * 40%, 3072 MB), clamped by avail_phys * 35% (a low-RAM PC never
+//     pages), floored at 512 MB (+ external presenter / E83 VRAM when the GPU share allows it).
+//   * Hook inactive (fallback / headless): the legacy csp_mem_limit clamp, slab-aware with a ceiling of up to
+//     3072 MB when CSP's commit headroom allows it (the base still follows dedicated / 2).
+//   * cfg_mb > 0: explicit, clamped to 256..8192 MB as before.
+struct E82AutoBudgetIn {
+    int32_t  cfg_mb               = 0;
+    uint64_t dedicated_vram_bytes = 0ULL;
+    uint64_t csp_mem_limit_bytes  = 0ULL;
+    uint64_t non_e82_priv_bytes   = 0ULL;
+    uint64_t external_vram_bytes  = 0ULL;
+    uint64_t gpu_local_budget     = 0ULL;
+    uint64_t avail_phys_bytes     = 0ULL;
+    uint64_t total_phys_bytes     = 0ULL;
+    bool     exempt_hook_active   = false;
+};
+static constexpr uint64_t kE82AutoCeilBytes   = 3072ULL << 20;
+static constexpr uint64_t kE82AutoMinBytes    = 512ULL << 20;
+static constexpr uint32_t kE82AutoGpuPct      = 40u;
+static constexpr uint32_t kE82AutoRamPct      = 35u;
+
+inline uint64_t compute_e82_auto_vram_budget_ex(const E82AutoBudgetIn& in) noexcept {
+    if (in.cfg_mb > 0) {
+        return static_cast<uint64_t>(std::clamp<int32_t>(in.cfg_mb, 256, 8192)) << 20;
+    }
+    if (!in.exempt_hook_active) {
+        // Legacy path, slab-aware: dedicated / 2 may reach 3072 MB when CSP's commit headroom (the same 75% safe share
+        // the legacy helper derives) covers it; otherwise the legacy clamp applies unchanged.
+        const uint64_t legacy = compute_e82_auto_vram_budget(in.cfg_mb, in.dedicated_vram_bytes, in.csp_mem_limit_bytes,
+                                                             in.non_e82_priv_bytes, in.external_vram_bytes);
+        if (in.dedicated_vram_bytes == 0ULL || in.csp_mem_limit_bytes < (512ULL << 20)) return legacy;
+        const uint64_t want = std::clamp<uint64_t>(in.dedicated_vram_bytes / 2ULL, 1024ULL << 20, kE82AutoCeilBytes);
+        if (want <= legacy) return legacy;
+        constexpr uint64_t kReserve = 768ULL << 20;
+        const uint64_t avail = (in.non_e82_priv_bytes < in.csp_mem_limit_bytes &&
+                                in.csp_mem_limit_bytes - in.non_e82_priv_bytes > kReserve)
+            ? (in.csp_mem_limit_bytes - in.non_e82_priv_bytes - kReserve) : 0ULL;
+        const uint64_t safe = (avail / 4ULL) * 3ULL + ((avail % 4ULL) * 3ULL) / 4ULL;
+        return std::max<uint64_t>(legacy, std::min<uint64_t>(want, safe));
+    }
+    const uint64_t gpu = (in.gpu_local_budget > 0ULL) ? in.gpu_local_budget : in.dedicated_vram_bytes;
+    if (gpu == 0ULL) return 1024ULL << 20; // unknown adapter: the legacy no-limit base
+    const uint64_t gpu_share = (gpu / 100ULL) * kE82AutoGpuPct + ((gpu % 100ULL) * kE82AutoGpuPct) / 100ULL;
+    uint64_t target = std::min<uint64_t>(gpu_share, kE82AutoCeilBytes);
+    if (in.avail_phys_bytes > 0ULL) {
+        const uint64_t ram_cap = (in.avail_phys_bytes / 100ULL) * kE82AutoRamPct +
+                                 ((in.avail_phys_bytes % 100ULL) * kE82AutoRamPct) / 100ULL;
+        target = std::min<uint64_t>(target, ram_cap);
+    }
+    const uint64_t floor_ext = (in.external_vram_bytes > UINT64_MAX - kE82AutoMinBytes)
+        ? UINT64_MAX : (kE82AutoMinBytes + in.external_vram_bytes);
+    const uint64_t floor_b = (gpu_share >= floor_ext) ? floor_ext : kE82AutoMinBytes;
+    return std::max<uint64_t>(floor_b, target);
 }
 
 // Pure testable UI-occlusion & PlaybackLease safety guards (Engine 82):
@@ -1097,6 +1156,27 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> gp_canon_commit_fail{0};     // canonical rects that found no slot (PagePool)
     std::atomic<uint64_t> gp_canon_refresh_fail{0};    // CSP cache moved under a canonical call
     std::atomic<uint64_t> gp_canon_cam_hits{0};        // camera translations shifted by Cam3DExtract2DSimilarity
+    // E82 CPU-bottleneck / VRAM pass (appended at the end; internal to one DLL generation).
+    std::atomic<uint64_t> gp_canon_probes{0};          // camera-seam self-tests run
+    std::atomic<uint64_t> gp_canon_probe_waits{0};     // paints that found no clean textured tile to probe
+    std::atomic<uint64_t> gp_canon_raw_calls{0};       // Render3D calls seen under a phase-locked render
+    std::atomic<uint32_t> gp_canon_us_last{0};         // canonical strip pass of the last paint (us)
+    std::atomic<uint64_t> gp_canon_audit_inconclusive{0}; // flat / transparent / 1D overlaps (never latch)
+    std::atomic<uint64_t> gp_canon_audit_isolated{0};  // single failed audits that dropped the space without a latch
+    std::atomic<uint64_t> gp_auto_budget_bytes{0};     // last auto (or explicit) Engine 82 VRAM budget
+    std::atomic<uint32_t> gp_auto_budget_gpu_sized{0}; // 1 = GPU-sized (dedicated-VRAM exemption hook live)
+    std::atomic<uint32_t> gp_gpu_us_last{0};           // D3D11 timestamp: GPU time of the frame read back last
+    std::atomic<uint32_t> gp_gpu_us_avg{0};            // ... moving average (1/8)
+    std::atomic<uint64_t> gp_gpu_query_frames{0};      // timestamp sets read back
+    std::atomic<uint64_t> gp_gpu_query_skips{0};       // sets not ready / disjoint (never waited on)
+    std::atomic<uint64_t> gp_staged_tiles{0};          // tiles uploaded through the staging batch (CopySubresourceRegion)
+    std::atomic<uint64_t> gp_staged_batches{0};
+    std::atomic<uint64_t> gp_staged_fallbacks{0};      // batches that fell back to UpdateSubresource
+    std::atomic<uint64_t> gp_hash_skips{0};            // lazy tiles whose content hash matched the resident page
+    std::atomic<uint64_t> gp_memo_ephemeral_recycled{0}; // resample memo slots reused without evicting a persistent memo
+    std::atomic<uint64_t> gp_vram_staging_bytes{0};    // CPU-side staging bytes (never exempted from PrivateUsage)
+    std::atomic<uint64_t> gp_pose_unfreezes{0};        // thrash guard reset because the pose cap grew
+    std::atomic<uint32_t> gp_canon_cap_slots{0};       // dedicated canonical 3D slot cap
 };
 
 // ============================================================================
@@ -1670,16 +1750,54 @@ public:
         if (!dst_bgra || dst_stride_px < 256u || !fn_te_lock_read_ || !fn_te_unlock_read_) return false;
         // Never upload un-materialized / dirty CspLazy tiles into VRAM (keep last resident page instead).
         if (sd.is_lazy() && tile_state(sd, lod, tile) != gp::TileState::Ready) return false;
-        uint8_t ds_src = 0u;
-        if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) {
+        const uint8_t lk = lod.k;
+        auto empty_tile = [&]() noexcept {
             fill_bgra_256(dst_bgra, dst_stride_px, 0u);
             out_meta.all_empty = true;
             out_meta.uniform = true;
             out_meta.uniform_bgra = 0u;
             return true;
+        };
+        // Fast Path 0 (the common streamed tile): the exact-LOD offscreen holds the tile. ONE live grid read and ONE
+        // TileEntry header read build the identity AND feed the pack (peek_identity_impl + Fast Path 1 used to read
+        // both twice per tile). Identical results: anything else falls through to the generic path below.
+        if (tile.x >= 0 && tile.y >= 0 && lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
+            int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
+            const uint8_t* te_beg = nullptr;
+            size_t n_tiles = 0u;
+            if (read_offscreen_grid_seh(sd.levels[lk].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
+                if (tile.x >= tx_n || tile.y >= ty_n) return empty_tile();
+                const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
+                uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
+                if (read_te_header_seh(te, tb, ctrl, sig, clean) && (lk == 0u || (clean && tb != 0u))) {
+                    if (tb == 0u && sd.def_fill == 0u) return empty_tile();
+                    out_meta.id.te         = te;
+                    out_meta.id.tb_ptr     = tb;
+                    out_meta.id.tb_ctrl    = ctrl;
+                    out_meta.id.epoch      = epoch_tbl_ ? epoch_tbl_->read(te) : 0ULL;
+                    out_meta.id.format_sig = sig ^ sd.levels[lk].format_sig;
+                    if (tb == 0u) {
+                        const uint32_t fill = (static_cast<uint32_t>(sd.def_fill) << 24) | 0x00FFFFFFu;
+                        fill_bgra_256(dst_bgra, dst_stride_px, fill);
+                        out_meta.uniform      = true;
+                        out_meta.uniform_bgra = fill;
+                        out_meta.all_empty    = false;
+                        out_meta.all_opaque   = (sd.def_fill == 255u);
+                        return true;
+                    }
+                    if (pack_single_color_tile_seh(te, abpp, rbpp, bit1, dst_bgra, dst_stride_px)) {
+                        gp::analyze_bgra_tile_facts(
+                            dst_bgra, dst_stride_px,
+                            out_meta.all_empty, out_meta.uniform, out_meta.uniform_bgra, out_meta.all_opaque
+                        );
+                        return true;
+                    }
+                    return false;
+                }
+            }
         }
-
-        const uint8_t lk = lod.k;
+        uint8_t ds_src = 0u;
+        if (!peek_identity_impl(sd, lod, tile, out_meta.id, &ds_src)) return empty_tile();
         // Fast Path 1: Exact LOD offscreen exists and tile is clean (or lod == 0)
         if (lk < sd.num_levels && sd.levels[lk].valid && sd.levels[lk].offscreen != nullptr) {
             int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
@@ -5064,6 +5182,13 @@ public:
         if (canvas_model) last_main_model_.store(canvas_model, std::memory_order_release);
     }
 
+    // CPU-side staging is real RAM: never part of the dedicated-VRAM exemption (any thread: atomics only).
+    uint64_t e82_dedicated_vram_bytes() const noexcept {
+        const uint64_t r = stats.gp_vram_residue.load(std::memory_order_relaxed);
+        const uint64_t s = stats.gp_vram_staging_bytes.load(std::memory_order_relaxed);
+        return (r > s) ? (r - s) : 0ULL;
+    }
+
     void set_csp_mem_state(uint64_t mem_limit_bytes, uint64_t priv_usage_bytes) noexcept {
         csp_mem_limit_bytes_.store(mem_limit_bytes, std::memory_order_relaxed);
         csp_priv_usage_bytes_.store(priv_usage_bytes, std::memory_order_relaxed);
@@ -6005,6 +6130,7 @@ public:
         stats.last_upload_us.store(fres.stats.upload_us, std::memory_order_relaxed);
         stats.last_dispatch_us.store(fres.stats.dispatch_us, std::memory_order_relaxed);
         stats.last_total_us.store(tot_us, std::memory_order_relaxed);
+        publish_cpu_opt_telemetry();
         const uint32_t sidx = stats.session_frame_count.fetch_add(1u, std::memory_order_relaxed);
         if (sidx < GpuPlaybackTelemetry::kMaxSessionFrames) {
             stats.session_total_us[sidx]    = static_cast<uint32_t>(std::min<uint64_t>(tot_us, 0xFFFFFFFFULL));
@@ -6473,17 +6599,35 @@ private:
 
     // WDDM backs Engine 82 VRAM in PrivateUsage: everything else the process holds (minus what the
     // engine and presenter already charge to the ledger) is CSP's own commit.
-    uint64_t current_vram_budget(const D3D11FlipPresenter& presenter) const noexcept {
+    uint64_t current_vram_budget(const D3D11FlipPresenter& presenter) noexcept {
         const auto dref = presenter.device_ref();
         const uint64_t pres_bytes = presenter.vram_bytes_estimate();
         const uint64_t ours       = engine_.ledger().residue() + pres_bytes;
         const uint64_t priv_tot   = csp_priv_usage_bytes_.load(std::memory_order_relaxed);
         const uint64_t non_e82    = (priv_tot > ours) ? (priv_tot - ours) : 0ULL;
-        return compute_e82_auto_vram_budget(
-            vram_mb_cfg_, dref.dedicated_vram_bytes,
-            csp_mem_limit_bytes_.load(std::memory_order_relaxed), non_e82,
-            pres_bytes
-        );
+        E82AutoBudgetIn in{};
+        in.cfg_mb               = vram_mb_cfg_;
+        in.dedicated_vram_bytes = dref.dedicated_vram_bytes;
+        in.csp_mem_limit_bytes  = csp_mem_limit_bytes_.load(std::memory_order_relaxed);
+        in.non_e82_priv_bytes   = non_e82;
+        in.external_vram_bytes  = pres_bytes;
+        in.exempt_hook_active   = vram_exempt::hook_active() && is_enabled();
+        uint64_t dxgi_budget = 0ULL, dxgi_usage = 0ULL;
+        if (vram_exempt::query_local_video_memory(dref.dev, dxgi_budget, dxgi_usage)) {
+            vram_exempt::state().dxgi_local_budget.store(dxgi_budget, std::memory_order_relaxed);
+            vram_exempt::state().dxgi_local_usage.store(dxgi_usage, std::memory_order_relaxed);
+        }
+        in.gpu_local_budget = dxgi_budget;
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            in.avail_phys_bytes = ms.ullAvailPhys;
+            in.total_phys_bytes = ms.ullTotalPhys;
+        }
+        const uint64_t b = compute_e82_auto_vram_budget_ex(in);
+        stats.gp_auto_budget_bytes.store(b, std::memory_order_relaxed);
+        stats.gp_auto_budget_gpu_sized.store((in.cfg_mb <= 0 && in.exempt_hook_active) ? 1u : 0u, std::memory_order_relaxed);
+        return b;
     }
 
     // FrameWindow reservation from the largest monitor (device pixels), capped to the active document's
@@ -6534,14 +6678,50 @@ private:
         }
         const uint64_t pres_bytes = presenter.vram_bytes_estimate();
         stats.gp_vram_presenter_bytes.store(pres_bytes, std::memory_order_relaxed);
+        const uint32_t pose_cap0 = engine_.pose_cap_slots();
         if (!engine_.rebudget(current_vram_budget(presenter), pres_bytes)) {
             stats.gp_budget_refusals.fetch_add(1, std::memory_order_relaxed);
             stats.last_reject_mask.store(gp::kIneligBudgetTooSmall, std::memory_order_relaxed);
             stats.init_fail_step.store(4u, std::memory_order_relaxed);
             return false;
         }
+        // The pool grew (a GPU-sized budget): a thrash guard frozen at the old cap would keep Pose3D pinned at it.
+        if (engine_.pose_cap_slots() > pose_cap0) unfreeze_pose_admission();
         note_vram_telemetry();
         return true;
+    }
+
+    void unfreeze_pose_admission() noexcept {
+        if (pose_admission_.frozen) stats.gp_pose_unfreezes.fetch_add(1, std::memory_order_relaxed);
+        gp::pose_admission_reset(pose_admission_);
+        engine_.set_pose_frozen(false);
+        stats.gp_pose_frozen.store(0u, std::memory_order_relaxed);
+    }
+
+    // Per rendered frame (UI thread): GPU timestamps, staging / hash-skip / ephemeral-memo counters, live E82 VRAM for
+    // the dedicated-VRAM exemption, and a 250 ms throttled IDXGIAdapter3 LOCAL usage sample (the exemption's clamp).
+    void publish_cpu_opt_telemetry() noexcept {
+        stats.gp_gpu_us_last.store(engine_.gpu_us_last(), std::memory_order_relaxed);
+        stats.gp_gpu_us_avg.store(engine_.gpu_us_avg(), std::memory_order_relaxed);
+        stats.gp_gpu_query_frames.store(engine_.gpu_query_frames(), std::memory_order_relaxed);
+        stats.gp_gpu_query_skips.store(engine_.gpu_query_skips(), std::memory_order_relaxed);
+        stats.gp_staged_tiles.store(engine_.staged_tiles(), std::memory_order_relaxed);
+        stats.gp_staged_batches.store(engine_.staged_batches(), std::memory_order_relaxed);
+        stats.gp_staged_fallbacks.store(engine_.staged_fallbacks(), std::memory_order_relaxed);
+        stats.gp_hash_skips.store(engine_.hash_skips(), std::memory_order_relaxed);
+        stats.gp_memo_ephemeral_recycled.store(engine_.memo_ephemeral_recycled(), std::memory_order_relaxed);
+        stats.gp_vram_staging_bytes.store(engine_.staging_bytes(), std::memory_order_relaxed);
+        stats.gp_vram_residue.store(engine_.ledger().residue(), std::memory_order_relaxed);
+        stats.gp_canon_cap_slots.store(engine_.canon_cap_slots(), std::memory_order_relaxed);
+        const uint64_t now_ms = GetTickCount64();
+        if (now_ms - dxgi_poll_ms_ >= 250ULL) {
+            dxgi_poll_ms_ = now_ms;
+            uint64_t b = 0ULL, u = 0ULL;
+            if (vram_exempt::query_local_video_memory(engine_.device(), b, u)) {
+                vram_exempt::state().dxgi_local_budget.store(b, std::memory_order_relaxed);
+                vram_exempt::state().dxgi_local_usage.store(u, std::memory_order_relaxed);
+            }
+        }
     }
 
     void note_vram_telemetry() noexcept {
@@ -6659,6 +6839,7 @@ private:
         ++pose_salt_;
         pose_last_good_.clear();
         gp::pose_admission_reset(pose_admission_);
+        engine_.set_pose_frozen(false);
         pose_admit_memo_.clear();
         // E82 canonical 3D (Section 3.10): every space becomes unreachable; CSP's partly refreshed caches are settled first.
         canon_settle();
@@ -6695,6 +6876,7 @@ private:
             pose_audit_arm_age_  = 0u;
             pose_audited_.clear();
             gp::pose_admission_reset(pose_admission_);
+            engine_.set_pose_frozen(false);
         }
     }
 
@@ -6836,7 +7018,11 @@ private:
             tiles_res   += r;
         }
         stats.gp_pose_layers_last.store(layers, std::memory_order_relaxed);
-        if (layers == 0u) return;
+        if (layers == 0u) {
+            // No pose layer in this scene: the pool snapshot is still refreshed (never a stale poses_live / slots_live).
+            publish_pose_pool_telemetry();
+            return;
+        }
         const bool hit = !missed;
         if (hit) stats.gp_pose_hit_frames.fetch_add(1, std::memory_order_relaxed);
         else     stats.gp_pose_miss_frames.fetch_add(1, std::memory_order_relaxed);
@@ -6851,6 +7037,7 @@ private:
         const uint32_t ev_delta = static_cast<uint32_t>(std::min<uint64_t>(ev - std::min<uint64_t>(ev, pose_evict_seen_), 0xFFFFFFFFULL));
         pose_evict_seen_ = ev;
         gp::pose_admission_note(pose_admission_, hit, ev_delta, static_cast<uint32_t>(ps.poses_live));
+        engine_.set_pose_frozen(pose_admission_.frozen); // canonical allocations never evict a pose while frozen
         if (hit && pose_enabled_applied_) {
             const uint32_t every = pose_audit_every_cfg_.load(std::memory_order_relaxed);
             if (every != 0u && ++pose_hits_since_audit_ >= every) {
@@ -6858,12 +7045,18 @@ private:
                 pose_audit_periodic_   = true;
             }
         }
+        publish_pose_pool_telemetry();
+    }
+
+    void publish_pose_pool_telemetry() noexcept {
+        const gp::PoolStats ps = engine_.pool_stats();
         stats.gp_pose_poses_live.store(static_cast<uint32_t>(ps.poses_live), std::memory_order_relaxed);
         stats.gp_pose_slots_live.store(static_cast<uint32_t>(ps.pose_pages_resident), std::memory_order_relaxed);
         stats.gp_pose_slots_cap.store(static_cast<uint32_t>(ps.pose_cap_slots), std::memory_order_relaxed);
         stats.gp_pose_evictions.store(ps.pose_evictions, std::memory_order_relaxed);
         stats.gp_pose_commit_fail.store(ps.pose_commit_fail, std::memory_order_relaxed);
         stats.gp_pose_frozen.store(pose_admission_.frozen ? 1u : 0u, std::memory_order_relaxed);
+        stats.gp_canon_cap_slots.store(static_cast<uint32_t>(ps.canon_cap_slots), std::memory_order_relaxed);
         stats.gp_pose_dir_ok.store(engine_.debug_pose_dir_consistent() ? 1u : 0u, std::memory_order_relaxed);
     }
 
@@ -7456,7 +7649,9 @@ private:
             const uint64_t layer_bumps = CspTileDataSource::bump_touched_epochs(*sd, t, epoch_tbl_);
             bumps += layer_bumps;
             if (layer_bumps == 0u) continue;
-            if ((sd->lazy_flags & gp::kLazyFullCanvas) != 0u || sd->is_mask) {
+            // A full-canvas lazy (3D) layer only rewrote the touched tiles (bump_touched_epochs is just as local), so its
+            // frame keys are invalidated per touched tile like any lazy layer; masks still invalidate the whole window.
+            if (sd->is_mask) {
                 need_full_frame_inval = true;
             } else {
                 bool any_xform = false;
@@ -7606,6 +7801,7 @@ private:
         const gp::CspSandbox::Status st = sandbox_.ensure_rendered(ui, real.layer_ptr, real.layer_ctrl, rect, lod_k);
         const uint32_t calls = scope.calls(), hits = scope.cam_hits();
         canon_stats_.cam_hits += hits;
+        canon_stats_.raw_calls += calls;
         out_calls = (calls == 1u && hits != 1u) ? 0u : calls;
         return st;
     }
@@ -7645,6 +7841,7 @@ private:
         QueryPerformanceCounter(&q1);
         const int64_t f = (qf.QuadPart > 0) ? qf.QuadPart : 10000000LL;
         out_us = static_cast<uint32_t>(std::min<int64_t>(((q1.QuadPart - q0.QuadPart) * 1000000LL) / f, 0x7FFFFFFFLL));
+        stats.gp_canon_us_last.store(out_us, std::memory_order_relaxed);
         publish_canon_telemetry();
         return r;
     }
@@ -7683,6 +7880,11 @@ private:
         stats.gp_canon_commit_fail.store(engine_.canon_commit_fail(), std::memory_order_relaxed);
         stats.gp_canon_refresh_fail.store(canon_stats_.refresh_fail, std::memory_order_relaxed);
         stats.gp_canon_cam_hits.store(canon_stats_.cam_hits, std::memory_order_relaxed);
+        stats.gp_canon_probes.store(canon_stats_.probes, std::memory_order_relaxed);
+        stats.gp_canon_probe_waits.store(canon_stats_.probe_waits, std::memory_order_relaxed);
+        stats.gp_canon_raw_calls.store(canon_stats_.raw_calls, std::memory_order_relaxed);
+        stats.gp_canon_audit_inconclusive.store(canon_stats_.audit_inconclusive, std::memory_order_relaxed);
+        stats.gp_canon_audit_isolated.store(canon_stats_.audit_isolated, std::memory_order_relaxed);
         stats.gp_canon_last_reject.store(bs.canon_rej_mask, std::memory_order_relaxed);
         stats.gp_canon_latched.store(canon_driver_.latched_count(), std::memory_order_relaxed);
         if (!scene_scratch_.canon.empty()) {
@@ -8001,6 +8203,7 @@ private:
     std::unordered_set<uint64_t>    proxy_halo_bad_;
     std::atomic<uint64_t> csp_mem_limit_bytes_{0ULL};
     std::atomic<uint64_t> csp_priv_usage_bytes_{0ULL};
+    uint64_t              dxgi_poll_ms_ = 0ULL;
 
     std::atomic<void*>    last_main_renderer_{nullptr};
     std::atomic<void*>    last_main_model_{nullptr};
