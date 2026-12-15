@@ -60,6 +60,6 @@ body:
     id: logs
     attributes:
       label: Relevant logs or screenshots
-      description: Attach relevant lines from %LOCALAPPDATA%\CSP-Turbo\logs\ (do not include personal artwork you do not want public).
+      description: In Clip Studio Paint open Window -> CSP Turbo -> General -> Bug Reports & Logs, pick a time frame, click Save log..., and attach the saved .txt file. Personal paths and file names are removed automatically.
     validations:
       required: false

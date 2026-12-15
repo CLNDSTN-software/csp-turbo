@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include "turbo_paths.hpp"
+#include "text_sink.hpp"
 
 namespace csp_turbo {
 
@@ -681,6 +682,19 @@ struct TurboStats {
     std::atomic<uint64_t> comp_cache_sparse_skips{0};
 };
 
+// v1.0.3 Bug Reports & Logs: the process-lifetime recorder block pointer lives in the FIRST 8 bytes of the
+// PaddedTurboStats headroom (right after TurboStats), exactly like TurboConfigExt lives in PaddedTurboConfig::abi_pad.
+// sizeof(TurboStats) stays 3584, so the hot-reload ABI signature (_CSPTURBO_GEN0_ABI_SIZES, which includes
+// sizeof(TurboStats)) is unchanged and every running Gen 0 keeps accepting hot reloads. A Gen 0 built before this
+// slot existed has the headroom zeroed, so the slot reads as null and the first generation that needs it allocates.
+inline constexpr size_t kTurboStatsBugReportSlotOffset = sizeof(TurboStats);
+static_assert(sizeof(TurboStats) == 3584u, "Gen-0 ABI: TurboStats size must not change (hot-reload signature)");
+static_assert(kTurboStatsBugReportSlotOffset % alignof(std::atomic<uint64_t>) == 0, "bug report slot must be 8-byte aligned");
+inline std::atomic<uint64_t>* turbo_stats_bug_report_slot(TurboStats* padded_stats, size_t stats_cap_bytes) noexcept {
+    if (!padded_stats || stats_cap_bytes < kTurboStatsBugReportSlotOffset + sizeof(std::atomic<uint64_t>)) return nullptr;
+    return reinterpret_cast<std::atomic<uint64_t>*>(reinterpret_cast<uint8_t*>(padded_stats) + kTurboStatsBugReportSlotOffset);
+}
+
 // save_config_to_ini() writes string values as UTF-8 into a BOM-less file, but GetPrivateProfileStringW decodes such a
 // file through the ANSI code page: a non-ASCII value (e.g. a history folder under a Japanese user name) comes back as
 // mojibake. Re-reads the raw [csp_turbo] line and, when its bytes are valid UTF-8 containing non-ASCII, re-decodes it.
@@ -1278,12 +1292,13 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
 // Fast single-write atomic INI updater: preserves all comments & untouched keys while
 // replacing 50+ slow WritePrivateProfileStringW open/write/close cycles (~2-4s freeze!)
 // with ONE file read + ONE atomic temp-file write + MoveFileExW (<0.5 ms!).
-inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, const TurboConfigExt* ext = nullptr) {
-    if (!ini_path || !ini_path[0]) return;
+// One key/value pair exactly as save_config_to_ini() writes it (is_string marks UTF-8 string values such as paths
+// and hotkeys, so callers that publish settings can withhold them).
+struct ConfigKv { std::string key; std::string val; bool is_string = false; };
 
-    struct Kv { std::string key; std::string val; bool written = false; };
-    std::vector<Kv> kvs;
-    kvs.reserve(64);
+// The single INI serializer: save_config_to_ini() writes these pairs, and the Bug Reports & Logs report prints them.
+inline void serialize_config_kv(const TurboConfig& cfg, const TurboConfigExt* ext, std::vector<ConfigKv>& kvs) {
+    kvs.reserve(kvs.size() + 256);
     auto add_bool = [&](const char* k, bool v) {
         kvs.push_back({ k, v ? "1" : "0", false });
     };
@@ -1297,7 +1312,7 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         if (ws && ws[0]) {
             WideCharToMultiByte(CP_UTF8, 0, ws, -1, u8, static_cast<int>(sizeof(u8)), nullptr, nullptr);
         }
-        kvs.push_back({ k, u8, false });
+        kvs.push_back({ k, u8, true });
     };
 
     add_bool("enabled",                             cfg.enabled);
@@ -1500,6 +1515,19 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("rotate_double_tap_window_ms",         static_cast<uint32_t>(std::clamp<int32_t>(ext->rotate_double_tap_window_ms, 150, 900)));
         add_bool("exp_double_tap_header_collapse",      ext->exp_double_tap_header_collapse != 0);
     }
+}
+
+inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, const TurboConfigExt* ext = nullptr) {
+    if (!ini_path || !ini_path[0]) return;
+
+    struct Kv { std::string key; std::string val; bool written = false; };
+    std::vector<Kv> kvs;
+    {
+        std::vector<ConfigKv> ser;
+        serialize_config_kv(cfg, ext, ser);
+        kvs.reserve(ser.size());
+        for (auto& kv : ser) kvs.push_back({ std::move(kv.key), std::move(kv.val), false });
+    }
 
     std::string existing;
     {
@@ -1616,55 +1644,55 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
     }
 }
 
-inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, const char* version_str = "3.5.17") {
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, log_path, L"w") != 0 || !f) return;
+// Emits the csp_turbo_stats.log text into any TextSink (file or memory). Read-only over `st`: no counter is reset,
+// so a memory emit never changes what the next file emit writes.
+inline void emit_stats_snapshot(TextSink& f, const TurboStats& st, const char* version_str = "3.5.17") {
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
     const double ms_per_tick = (freq.QuadPart > 0) ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
 
-    std::fprintf(f, "# CSP-Turbo v%s Startup + File-Load + Custom Renderer + Live Hot-Reload Telemetry\n",
+    tsink_printf(f, "# CSP-Turbo v%s Startup + File-Load + Custom Renderer + Live Hot-Reload Telemetry\n",
                  (version_str && version_str[0]) ? version_str : "3.5.17");
-    std::fprintf(f, "[status]\n");
-    std::fprintf(f, "live_enabled=%d\n", st.live_enabled.load(std::memory_order_relaxed) ? 1 : 0);
-    std::fprintf(f, "toggle_count=%llu\n", st.toggle_count.load(std::memory_order_relaxed));
-    std::fprintf(f, "hot_reload_gen=%u | hot_reload_count=%llu\n",
+    tsink_printf(f, "[status]\n");
+    tsink_printf(f, "live_enabled=%d\n", st.live_enabled.load(std::memory_order_relaxed) ? 1 : 0);
+    tsink_printf(f, "toggle_count=%llu\n", st.toggle_count.load(std::memory_order_relaxed));
+    tsink_printf(f, "hot_reload_gen=%u | hot_reload_count=%llu\n",
                  st.hot_reload_gen.load(std::memory_order_relaxed),
                  st.hot_reload_count.load(std::memory_order_relaxed));
-    std::fprintf(f, "last_profile_samples=%llu\n", st.last_profile_samples.load(std::memory_order_relaxed));
-    std::fprintf(f, "main_hwnd=0x%llX | main_title=%s\n\n",
+    tsink_printf(f, "last_profile_samples=%llu\n", st.last_profile_samples.load(std::memory_order_relaxed));
+    tsink_printf(f, "main_hwnd=0x%llX | main_title=%s\n\n",
                  st.main_hwnd_seen.load(std::memory_order_relaxed),
                  st.main_title_utf8[0] ? st.main_title_utf8 : "(none)");
 
-    std::fprintf(f, "[v3.3.8_file_load_copy_scrub_turbo]\n");
-    std::fprintf(f, "extchunk_index_cache (E34a): tables=%llu rows=%llu hits=%llu neg_hits=%llu\n",
+    tsink_printf(f, "[v3.3.8_file_load_copy_scrub_turbo]\n");
+    tsink_printf(f, "extchunk_index_cache (E34a): tables=%llu rows=%llu hits=%llu neg_hits=%llu\n",
                  st.extchunk_tables_loaded.load(std::memory_order_relaxed),
                  st.extchunk_rows_indexed.load(std::memory_order_relaxed),
                  st.extchunk_cache_hits.load(std::memory_order_relaxed),
                  st.extchunk_cache_neg_hits.load(std::memory_order_relaxed));
-    std::fprintf(f, "copy_undo_scrub_avx2 (E35): ancestor_walks=%llu bounds_scans=%llu uniform_checks=%llu ui_vis_walks=%llu alpha_to_rgb=%llu\n",
+    tsink_printf(f, "copy_undo_scrub_avx2 (E35): ancestor_walks=%llu bounds_scans=%llu uniform_checks=%llu ui_vis_walks=%llu alpha_to_rgb=%llu\n",
                  st.ancestor_flag_walks.load(std::memory_order_relaxed),
                  st.bounds_scans_avx2.load(std::memory_order_relaxed),
                  st.uniform_tile_checks.load(std::memory_order_relaxed),
                  st.ui_widget_vis_walks.load(std::memory_order_relaxed),
                  st.accel_alpha_only_rgb_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "area_resample_u8 (E34b): calls=%llu pixels=%llu\n",
+    tsink_printf(f, "area_resample_u8 (E34b): calls=%llu pixels=%llu\n",
                  st.area_resample_calls.load(std::memory_order_relaxed),
                  st.area_resample_pixels.load(std::memory_order_relaxed));
-    std::fprintf(f, "bilinear_resample_u8 (E34c): calls=%llu pixels=%llu fallbacks=%llu fb_mask=0x%X\n",
+    tsink_printf(f, "bilinear_resample_u8 (E34c): calls=%llu pixels=%llu fallbacks=%llu fb_mask=0x%X\n",
                  st.bilinear_resample_calls.load(std::memory_order_relaxed),
                  st.bilinear_resample_pixels.load(std::memory_order_relaxed),
                  st.bilinear_resample_fallbacks.load(std::memory_order_relaxed),
                  st.bilinear_fallback_mask.load(std::memory_order_relaxed));
-    std::fprintf(f, "sql_schema_pair_cache (E37): hits=%llu misses=%llu | auto_profile_flushes=%llu\n",
+    tsink_printf(f, "sql_schema_pair_cache (E37): hits=%llu misses=%llu | auto_profile_flushes=%llu\n",
                  st.sql_schema_pair_hits.load(std::memory_order_relaxed),
                  st.sql_schema_pair_misses.load(std::memory_order_relaxed),
                  st.auto_profile_flushes.load(std::memory_order_relaxed));
-    std::fprintf(f, "toolopt_rebuild_coalescer (E36): immediate=%llu coalesced=%llu flushed=%llu\n",
+    tsink_printf(f, "toolopt_rebuild_coalescer (E36): immediate=%llu coalesced=%llu flushed=%llu\n",
                  st.toolopt_rebuild_immediate.load(std::memory_order_relaxed),
                  st.toolopt_rebuild_coalesced.load(std::memory_order_relaxed),
                  st.toolopt_rebuild_flushed.load(std::memory_order_relaxed));
-    std::fprintf(f, "timeline_frame_tracker (E15v10): set_frames=%llu emit_frames=%llu frame_mode_hits=%llu held_dedup_hits=%llu sparse_cel_skips=%llu\n",
+    tsink_printf(f, "timeline_frame_tracker (E15v10): set_frames=%llu emit_frames=%llu frame_mode_hits=%llu held_dedup_hits=%llu sparse_cel_skips=%llu\n",
                  st.timeline_frame_sets.load(std::memory_order_relaxed),
                  st.timeline_emit_frames.load(std::memory_order_relaxed),
                  st.comp_cache_frame_mode_hits.load(std::memory_order_relaxed),
@@ -1673,13 +1701,13 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
     const uint64_t md_h = st.mon_dpi_cache_hits.load(std::memory_order_relaxed);
     const uint64_t md_m = st.mon_dpi_cache_misses.load(std::memory_order_relaxed);
     const double   md_r = (md_h + md_m > 0) ? (100.0 * static_cast<double>(md_h) / static_cast<double>(md_h + md_m)) : 0.0;
-    std::fprintf(f, "window_drag_turbo (v3.5.12 E52-54): drag_coalesced=%llu | mon_dpi_cache: hits=%llu miss=%llu (%.1f%%) | move_win: fast_swp=%llu noop=%llu\n\n",
+    tsink_printf(f, "window_drag_turbo (v3.5.12 E52-54): drag_coalesced=%llu | mon_dpi_cache: hits=%llu miss=%llu (%.1f%%) | move_win: fast_swp=%llu noop=%llu\n\n",
                  st.drag_events_coalesced.load(std::memory_order_relaxed),
                  md_h, md_m, md_r,
                  st.move_win_fast_swp.load(std::memory_order_relaxed),
                  st.move_win_noop_skips.load(std::memory_order_relaxed));
 
-    std::fprintf(f, "[v3.3.5_3d_opengl_turbo]\n");
+    tsink_printf(f, "[v3.3.5_3d_opengl_turbo]\n");
     const uint64_t gl_tex_h = st.gl_is_texture_hits.load(std::memory_order_relaxed);
     const uint64_t gl_prg_h = st.gl_is_program_hits.load(std::memory_order_relaxed);
     const uint64_t gl_fbo_h = st.gl_is_fbo_hits.load(std::memory_order_relaxed);
@@ -1687,14 +1715,14 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
     const uint64_t gl_tot_h = gl_tex_h + gl_prg_h + gl_fbo_h + gl_int_h;
     const uint64_t gl_mis   = st.gl_query_misses.load(std::memory_order_relaxed);
     const double   gl_rate  = (gl_tot_h + gl_mis > 0) ? (100.0 * static_cast<double>(gl_tot_h) / static_cast<double>(gl_tot_h + gl_mis)) : 0.0;
-    std::fprintf(f, "gl_state_shadow (E32): hits=%llu (tex=%llu prog=%llu fbo=%llu geti=%llu) misses=%llu (%.1f%% hit rate) pstore_skips=%llu finish_to_flush=%llu\n",
+    tsink_printf(f, "gl_state_shadow (E32): hits=%llu (tex=%llu prog=%llu fbo=%llu geti=%llu) misses=%llu (%.1f%% hit rate) pstore_skips=%llu finish_to_flush=%llu\n",
                  gl_tot_h, gl_tex_h, gl_prg_h, gl_fbo_h, gl_int_h, gl_mis, gl_rate,
                  st.gl_pixelstore_skips.load(std::memory_order_relaxed),
                  st.gl_finish_downgraded.load(std::memory_order_relaxed));
-    std::fprintf(f, "gl_unpremul_avx2 (E33): calls=%llu pixels=%llu\n",
+    tsink_printf(f, "gl_unpremul_avx2 (E33): calls=%llu pixels=%llu\n",
                  st.gl_unpremul_calls.load(std::memory_order_relaxed),
                  st.gl_unpremul_pixels.load(std::memory_order_relaxed));
-    std::fprintf(f, "gl_3d_macro_tile (E38): renders=%llu stock_tiles=%llu batched_passes=%llu skipped_valid=%llu\n",
+    tsink_printf(f, "gl_3d_macro_tile (E38): renders=%llu stock_tiles=%llu batched_passes=%llu skipped_valid=%llu\n",
                  st.macro3d_renders.load(std::memory_order_relaxed),
                  st.macro3d_stock_tiles.load(std::memory_order_relaxed),
                  st.macro3d_batched_passes.load(std::memory_order_relaxed),
@@ -1702,7 +1730,7 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
     const uint64_t r3d_h = st.render3d_cache_hits.load(std::memory_order_relaxed);
     const uint64_t r3d_m = st.render3d_cache_misses.load(std::memory_order_relaxed);
     const double   r3d_r = (r3d_h + r3d_m > 0) ? (100.0 * static_cast<double>(r3d_h) / static_cast<double>(r3d_h + r3d_m)) : 0.0;
-    std::fprintf(f, "render3d_tile_cache (E51v2): hits=%llu (static=%llu) misses=%llu (%.1f%% hit rate) entries=%llu ram_mb=%.1f\n",
+    tsink_printf(f, "render3d_tile_cache (E51v2): hits=%llu (static=%llu) misses=%llu (%.1f%% hit rate) entries=%llu ram_mb=%.1f\n",
                  r3d_h,
                  st.render3d_static_hits.load(std::memory_order_relaxed),
                  r3d_m, r3d_r,
@@ -1711,28 +1739,28 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
     const uint64_t gl_rp_calls = st.gl_readpixels_calls.load(std::memory_order_relaxed);
     const double   gl_rp_ms    = static_cast<double>(st.gl_readpixels_qpc_ticks.load(std::memory_order_relaxed)) * ms_per_tick;
     const double   gl_rp_avg   = (gl_rp_calls > 0) ? (gl_rp_ms / static_cast<double>(gl_rp_calls)) : 0.0;
-    std::fprintf(f, "gl_readpixels_diag: calls=%llu total_ms=%.1f avg_ms=%.3f | wglMakeCurrent=%llu (skips=%llu)\n\n",
+    tsink_printf(f, "gl_readpixels_diag: calls=%llu total_ms=%.1f avg_ms=%.3f | wglMakeCurrent=%llu (skips=%llu)\n\n",
                  gl_rp_calls, gl_rp_ms, gl_rp_avg,
                  st.gl_wgl_make_current_calls.load(std::memory_order_relaxed),
                  st.gl_wgl_make_current_skips.load(std::memory_order_relaxed));
 
-    std::fprintf(f, "[v3.2_startup_and_file_load]\n");
-    std::fprintf(f, "fast_inflate (E28): calls=%llu mb=%.1f fallbacks=%llu\n",
+    tsink_printf(f, "[v3.2_startup_and_file_load]\n");
+    tsink_printf(f, "fast_inflate (E28): calls=%llu mb=%.1f fallbacks=%llu\n",
                  st.fast_inflate_calls.load(std::memory_order_relaxed),
                  static_cast<double>(st.fast_inflate_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
                  st.fast_inflate_fallbacks.load(std::memory_order_relaxed));
-    std::fprintf(f, "avx2_adler32 (E29): calls=%llu mb=%.1f\n",
+    tsink_printf(f, "avx2_adler32 (E29): calls=%llu mb=%.1f\n",
                  st.avx2_adler32_calls.load(std::memory_order_relaxed),
                  static_cast<double>(st.avx2_adler32_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
-    std::fprintf(f, "seq_file_io (E30): ro_seq_opens=%llu\n",
+    tsink_printf(f, "seq_file_io (E30): ro_seq_opens=%llu\n",
                  st.seq_file_opens.load(std::memory_order_relaxed));
-    std::fprintf(f, "startup_turbo (E31): font_scan_skips=%llu prefetch_files=%llu prefetch_mb=%.1f\n\n",
+    tsink_printf(f, "startup_turbo (E31): font_scan_skips=%llu prefetch_files=%llu prefetch_mb=%.1f\n\n",
                  st.startup_font_skips.load(std::memory_order_relaxed),
                  st.startup_prefetch_files.load(std::memory_order_relaxed),
                  static_cast<double>(st.startup_prefetch_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0));
 
-    std::fprintf(f, "[v3.2_custom_features]\n");
-    std::fprintf(f, "auto_tool_switch: switches=%llu rule_matches=%llu learned_layers=%llu learned_types=%llu posts=%llu execs=%llu retries=%llu drops(busy=%llu same=%llu notm=%llu resolve=%llu empty=%llu exp=%llu rc0=%llu seh=%llu)\n",
+    tsink_printf(f, "[v3.2_custom_features]\n");
+    tsink_printf(f, "auto_tool_switch: switches=%llu rule_matches=%llu learned_layers=%llu learned_types=%llu posts=%llu execs=%llu retries=%llu drops(busy=%llu same=%llu notm=%llu resolve=%llu empty=%llu exp=%llu rc0=%llu seh=%llu)\n",
                  st.auto_tool_switches.load(std::memory_order_relaxed),
                  st.auto_tool_rule_matches.load(std::memory_order_relaxed),
                  st.auto_tool_learned_layers.load(std::memory_order_relaxed),
@@ -1748,20 +1776,20 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                  st.auto_tool_drop_expired.load(std::memory_order_relaxed),
                  st.auto_tool_drop_rc0.load(std::memory_order_relaxed),
                  st.auto_tool_drop_seh.load(std::memory_order_relaxed));
-    std::fprintf(f, "auto_tool_last: layer=[%s] tool=[%s]\n",
+    tsink_printf(f, "auto_tool_last: layer=[%s] tool=[%s]\n",
                  st.auto_tool_last_layer_utf8[0] ? st.auto_tool_last_layer_utf8 : "(none)",
                  st.auto_tool_last_tool_utf8[0] ? st.auto_tool_last_tool_utf8 : "(none)");
     const uint32_t sf_sd = st.smart_fill_last_seed.load(std::memory_order_relaxed);
     const uint32_t sf_md = st.smart_fill_last_mode.load(std::memory_order_relaxed);
-    std::fprintf(f, "smart_fill: calls=%llu tiles=%llu fallbacks=%llu last_seed=(%u,%u,%u,%u) solve=%u out=%u multi=%u gap=%u\n",
+    tsink_printf(f, "smart_fill: calls=%llu tiles=%llu fallbacks=%llu last_seed=(%u,%u,%u,%u) solve=%u out=%u multi=%u gap=%u\n",
                  st.smart_fill_calls.load(std::memory_order_relaxed),
                  st.smart_fill_tiles.load(std::memory_order_relaxed),
                  st.smart_fill_fallbacks.load(std::memory_order_relaxed),
                  sf_sd & 0xFFu, (sf_sd >> 8) & 0xFFu, (sf_sd >> 16) & 0xFFu, (sf_sd >> 24) & 0xFFu,
                  sf_md & 0xFFu, (sf_md >> 8) & 0xFFu, (sf_md >> 16) & 0xFFu, (sf_md >> 24) & 0xFFu);
-    std::fprintf(f, "turbo_preferences_ui: opens=%llu\n",
+    tsink_printf(f, "turbo_preferences_ui: opens=%llu\n",
                  st.turbo_prefs_opens.load(std::memory_order_relaxed));
-    std::fprintf(f, "running_file_history: checkpoints=%llu commits=%llu tiles=%llu deduped=%llu written_mb=%.2f disk_mb=%.1f atomic_guards=%llu autorec_suppressed=%llu recoveries=%llu\n",
+    tsink_printf(f, "running_file_history: checkpoints=%llu commits=%llu tiles=%llu deduped=%llu written_mb=%.2f disk_mb=%.1f atomic_guards=%llu autorec_suppressed=%llu recoveries=%llu\n",
                  st.history_checkpoints.load(std::memory_order_relaxed),
                  st.history_commits.load(std::memory_order_relaxed),
                  st.history_tiles_journaled.load(std::memory_order_relaxed),
@@ -1771,7 +1799,7 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                  st.history_atomic_guards.load(std::memory_order_relaxed),
                  st.history_autorec_suppressed.load(std::memory_order_relaxed),
                  st.history_recoveries.load(std::memory_order_relaxed));
-    std::fprintf(f, "smooth_viewport (v3.5.5): zoom_ev=%llu drag_ev=%llu rot_ev=%llu frames=%llu defer=%llu skip(lbtn=%llu small=%llu new=%llu) | rot_drag_pivot=%llu | blit_direct_skips=%llu blit_mt_batches=%llu clip_saved_mpx=%.2f clip_empty=%llu panel_clip_skips=%llu\n",
+    tsink_printf(f, "smooth_viewport (v3.5.5): zoom_ev=%llu drag_ev=%llu rot_ev=%llu frames=%llu defer=%llu skip(lbtn=%llu small=%llu new=%llu) | rot_drag_pivot=%llu | blit_direct_skips=%llu blit_mt_batches=%llu clip_saved_mpx=%.2f clip_empty=%llu panel_clip_skips=%llu\n",
                  st.smooth_zoom_events.load(std::memory_order_relaxed),
                  st.smooth_zoom_drag_events.load(std::memory_order_relaxed),
                  st.smooth_rotate_events.load(std::memory_order_relaxed),
@@ -1786,7 +1814,7 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                  static_cast<double>(st.screen_blit_clip_saved_px.load(std::memory_order_relaxed)) / 1e6,
                  st.screen_blit_clip_empty_skips.load(std::memory_order_relaxed),
                  st.panel_clip_skips.load(std::memory_order_relaxed));
-    std::fprintf(f, "canvas_mt_turbo (v3.5.4 E39-46): clear_mt=%llu(%llu nt_tiles=%llu) comp_mt=%llu(%llu) fill_mt=%llu(%llu) copy_mt=%llu(%llu) | lines=%llu int_lines=%llu px(fast=%llu sw=%llu clip=%llu) | prop_int: hits=%llu miss=%llu\n\n",
+    tsink_printf(f, "canvas_mt_turbo (v3.5.4 E39-46): clear_mt=%llu(%llu nt_tiles=%llu) comp_mt=%llu(%llu) fill_mt=%llu(%llu) copy_mt=%llu(%llu) | lines=%llu int_lines=%llu px(fast=%llu sw=%llu clip=%llu) | prop_int: hits=%llu miss=%llu\n\n",
                  st.clear_rect_mt_calls.load(std::memory_order_relaxed),
                  st.clear_rect_mt_bands.load(std::memory_order_relaxed),
                  st.clear_rect_nt_tiles.load(std::memory_order_relaxed),
@@ -1804,27 +1832,27 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                  st.prop_bag_int_fast_hits.load(std::memory_order_relaxed),
                  st.prop_bag_int_misses.load(std::memory_order_relaxed));
 
-    std::fprintf(f, "[v3.0_custom_renderer_engines]\n");
-    std::fprintf(f, "ttas_spinlock (E24): fast_spins=%llu yield_fallbacks=%llu\n",
+    tsink_printf(f, "[v3.0_custom_renderer_engines]\n");
+    tsink_printf(f, "ttas_spinlock (E24): fast_spins=%llu yield_fallbacks=%llu\n",
                  st.spinlock_fast_spins.load(std::memory_order_relaxed),
                  st.spinlock_yield_fallbacks.load(std::memory_order_relaxed));
-    std::fprintf(f, "direct_tile_renderer (E25): tiles=%llu pixels=%llu fallbacks=%llu reject_mask=0x%X\n",
+    tsink_printf(f, "direct_tile_renderer (E25): tiles=%llu pixels=%llu fallbacks=%llu reject_mask=0x%X\n",
                  st.direct_render_tiles.load(std::memory_order_relaxed),
                  st.direct_render_pixels.load(std::memory_order_relaxed),
                  st.direct_render_fallbacks.load(std::memory_order_relaxed),
                  st.direct_reject_mask.load(std::memory_order_relaxed));
-    std::fprintf(f, "viewport_nearest_avx2 (E26): calls=%llu pixels=%llu oob_tiles=%llu fallbacks=%llu reject_mask=0x%X\n",
+    tsink_printf(f, "viewport_nearest_avx2 (E26): calls=%llu pixels=%llu oob_tiles=%llu fallbacks=%llu reject_mask=0x%X\n",
                  st.viewport_nearest_calls.load(std::memory_order_relaxed),
                  st.viewport_nearest_pixels.load(std::memory_order_relaxed),
                  st.viewport_nearest_oob_tiles.load(std::memory_order_relaxed),
                  st.viewport_nearest_fallbacks.load(std::memory_order_relaxed),
                  st.viewport_nearest_reject_mask.load(std::memory_order_relaxed));
-    std::fprintf(f, "tile_write_invalidations (E15v4): writes=%llu\n",
+    tsink_printf(f, "tile_write_invalidations (E15v4): writes=%llu\n",
                  st.tile_write_invalidations.load(std::memory_order_relaxed));
     const uint64_t sp_h = st.slab_pool_hits.load(std::memory_order_relaxed);
     const uint64_t sp_m = st.slab_pool_misses.load(std::memory_order_relaxed);
     const double   sp_r = (sp_h + sp_m > 0) ? (100.0 * static_cast<double>(sp_h) / static_cast<double>(sp_h + sp_m)) : 0.0;
-    std::fprintf(f, "tile_slab_pool (E27): hits=%llu (large=%llu) misses=%llu recycled=%llu ram_mb=%.1f (%.1f%% hit rate)\n\n",
+    tsink_printf(f, "tile_slab_pool (E27): hits=%llu (large=%llu) misses=%llu recycled=%llu ram_mb=%.1f (%.1f%% hit rate)\n\n",
                  sp_h,
                  st.slab_large_hits.load(std::memory_order_relaxed),
                  sp_m,
@@ -1832,52 +1860,52 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                  static_cast<double>(st.slab_pool_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
                  sp_r);
 
-    std::fprintf(f, "[v2.7_deep_freeze_killers]\n");
+    tsink_printf(f, "[v2.7_deep_freeze_killers]\n");
     const uint64_t ps_h = st.pref_slate_hits.load(std::memory_order_relaxed);
     const uint64_t ps_m = st.pref_slate_misses.load(std::memory_order_relaxed);
     const double   ps_r = (ps_h + ps_m > 0) ? (100.0 * static_cast<double>(ps_h) / static_cast<double>(ps_h + ps_m)) : 0.0;
-    std::fprintf(f, "pref_slate_cache (E21a): hits=%llu misses=%llu (%.1f%% hit rate)\n", ps_h, ps_m, ps_r);
+    tsink_printf(f, "pref_slate_cache (E21a): hits=%llu misses=%llu (%.1f%% hit rate)\n", ps_h, ps_m, ps_r);
     const uint64_t sc_h = st.schema_cache_hits.load(std::memory_order_relaxed);
     const uint64_t sc_m = st.schema_cache_misses.load(std::memory_order_relaxed);
     const double   sc_r = (sc_h + sc_m > 0) ? (100.0 * static_cast<double>(sc_h) / static_cast<double>(sc_h + sc_m)) : 0.0;
-    std::fprintf(f, "sqlite_schema_fast_skip (E21b): hits=%llu misses=%llu (%.1f%% hit rate)\n", sc_h, sc_m, sc_r);
-    std::fprintf(f, "find_layer_item (E23): calls=%llu items_scanned=%llu\n",
+    tsink_printf(f, "sqlite_schema_fast_skip (E21b): hits=%llu misses=%llu (%.1f%% hit rate)\n", sc_h, sc_m, sc_r);
+    tsink_printf(f, "find_layer_item (E23): calls=%llu items_scanned=%llu\n",
                  st.find_layer_item_calls.load(std::memory_order_relaxed),
                  st.find_layer_item_scanned.load(std::memory_order_relaxed));
-    std::fprintf(f, "descendant_parent_walks (E13v2): walks=%llu\n\n",
+    tsink_printf(f, "descendant_parent_walks (E13v2): walks=%llu\n\n",
                  st.descendant_parent_walks.load(std::memory_order_relaxed));
 
-    std::fprintf(f, "[v2.6_freeze_elimination_engines]\n");
+    tsink_printf(f, "[v2.6_freeze_elimination_engines]\n");
     const uint64_t inv_s = st.invalidate_skipped.load(std::memory_order_relaxed);
     const uint64_t inv_c = st.invalidate_called.load(std::memory_order_relaxed);
     const double   inv_r = (inv_s + inv_c > 0) ? (100.0 * static_cast<double>(inv_s) / static_cast<double>(inv_s + inv_c)) : 0.0;
-    std::fprintf(f, "invalidate_coalesce (E19): skipped=%llu called=%llu (%.1f%% syscalls eliminated)\n", inv_s, inv_c, inv_r);
+    tsink_printf(f, "invalidate_coalesce (E19): skipped=%llu called=%llu (%.1f%% syscalls eliminated)\n", inv_s, inv_c, inv_r);
     const uint64_t tt_s = st.tooltip_add_suppressed.load(std::memory_order_relaxed);
     const uint64_t tt_a = st.tooltip_add_allowed.load(std::memory_order_relaxed);
-    std::fprintf(f, "tooltip_storm_guard (E20): suppressed=%llu allowed=%llu\n\n", tt_s, tt_a);
+    tsink_printf(f, "tooltip_storm_guard (E20): suppressed=%llu allowed=%llu\n\n", tt_s, tt_a);
 
-    std::fprintf(f, "[v2.5_anim_preview_and_toolswitch_engines]\n");
-    std::fprintf(f, "line_alpha_zero (E16): calls=%llu pixels=%llu\n",
+    tsink_printf(f, "[v2.5_anim_preview_and_toolswitch_engines]\n");
+    tsink_printf(f, "line_alpha_zero (E16): calls=%llu pixels=%llu\n",
                  st.line_alpha_zero_calls.load(std::memory_order_relaxed),
                  st.line_alpha_zero_pixels.load(std::memory_order_relaxed));
-    std::fprintf(f, "screen_blit_batch (E17): batches=%llu tiles_batched=%llu bitblts=%llu vsync_flushes=%llu vsync_safe_skips=%llu\n",
+    tsink_printf(f, "screen_blit_batch (E17): batches=%llu tiles_batched=%llu bitblts=%llu vsync_flushes=%llu vsync_safe_skips=%llu\n",
                  st.screen_blit_batches.load(std::memory_order_relaxed),
                  st.screen_blit_tiles_batched.load(std::memory_order_relaxed),
                  st.screen_blit_bitblts.load(std::memory_order_relaxed),
                  st.screen_blit_vsync_flushes.load(std::memory_order_relaxed),
                  st.screen_blit_vsync_skipped_safe.load(std::memory_order_relaxed));
-    std::fprintf(f, "bilinear4_helper (E10b): calls=%llu\n",
+    tsink_printf(f, "bilinear4_helper (E10b): calls=%llu\n",
                  st.bilinear4_helper_calls.load(std::memory_order_relaxed));
     const uint64_t wa_h = st.sqlite_winaccess_hits.load(std::memory_order_relaxed);
     const uint64_t wa_m = st.sqlite_winaccess_misses.load(std::memory_order_relaxed);
     const double   wa_r = (wa_h + wa_m > 0) ? (100.0 * static_cast<double>(wa_h) / static_cast<double>(wa_h + wa_m)) : 0.0;
-    std::fprintf(f, "sqlite_winaccess_neg_cache (E18): hits=%llu misses=%llu (%.1f%% hit rate)\n\n", wa_h, wa_m, wa_r);
+    tsink_printf(f, "sqlite_winaccess_neg_cache (E18): hits=%llu misses=%llu (%.1f%% hit rate)\n\n", wa_h, wa_m, wa_r);
 
-    std::fprintf(f, "[v2.4_measured_engines]\n");
+    tsink_printf(f, "[v2.4_measured_engines]\n");
     const uint64_t cc_h = st.comp_cache_hits.load(std::memory_order_relaxed);
     const uint64_t cc_m = st.comp_cache_misses.load(std::memory_order_relaxed);
     const double   cc_r = (cc_h + cc_m > 0) ? (100.0 * static_cast<double>(cc_h) / static_cast<double>(cc_h + cc_m)) : 0.0;
-    std::fprintf(f, "composite_tile_cache: hits=%llu misses=%llu uncacheable=%llu (unc_mask=0x%X unc_cb20=0x%llX drift=%llu drift_mask=0x%X) evictions=%llu entries=%llu ram_mb=%.1f (%.1f%% hit rate)\n",
+    tsink_printf(f, "composite_tile_cache: hits=%llu misses=%llu uncacheable=%llu (unc_mask=0x%X unc_cb20=0x%llX drift=%llu drift_mask=0x%X) evictions=%llu entries=%llu ram_mb=%.1f (%.1f%% hit rate)\n",
                  cc_h, cc_m,
                  st.comp_cache_uncacheable.load(std::memory_order_relaxed),
                  st.comp_cache_unc_mask.load(std::memory_order_relaxed),
@@ -1888,17 +1916,17 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                  st.comp_cache_entries.load(std::memory_order_relaxed),
                  static_cast<double>(st.comp_cache_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
                  cc_r);
-    std::fprintf(f, "dyncast_fast_loops=%llu | items_scanned=%llu\n",
+    tsink_printf(f, "dyncast_fast_loops=%llu | items_scanned=%llu\n",
                  st.dyn_cast_fast_loops.load(std::memory_order_relaxed),
                  st.dyn_cast_items_scanned.load(std::memory_order_relaxed));
-    std::fprintf(f, "descendant_fast_calls=%llu | nodes_visited=%llu\n",
+    tsink_printf(f, "descendant_fast_calls=%llu | nodes_visited=%llu\n",
                  st.descendant_fast_calls.load(std::memory_order_relaxed),
                  st.descendant_nodes_visited.load(std::memory_order_relaxed));
-    std::fprintf(f, "parallel_for: calls=%llu items=%llu nested_inline=%llu\n",
+    tsink_printf(f, "parallel_for: calls=%llu items=%llu nested_inline=%llu\n",
                  st.parallel_for_calls.load(std::memory_order_relaxed),
                  st.parallel_for_items.load(std::memory_order_relaxed),
                  st.parallel_for_nested_inline.load(std::memory_order_relaxed));
-    std::fprintf(f, "viewport_bilinear_4px_calls=%llu | viewport_area_box_4px_calls (E47)=%llu | tile_fill_avx2_calls (E48)=%llu | tile_slab_nt_zeros (E49)=%llu | viewport_bilinear_1px (E50)=%llu\n",
+    tsink_printf(f, "viewport_bilinear_4px_calls=%llu | viewport_area_box_4px_calls (E47)=%llu | tile_fill_avx2_calls (E48)=%llu | tile_slab_nt_zeros (E49)=%llu | viewport_bilinear_1px (E50)=%llu\n",
                  st.bilinear_4px_calls.load(std::memory_order_relaxed),
                  st.viewport_area_box_4px_calls.load(std::memory_order_relaxed),
                  st.tile_fill_avx2_calls.load(std::memory_order_relaxed),
@@ -1908,15 +1936,15 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
     const uint64_t gdi_m = st.gdi_text_cache_misses.load(std::memory_order_relaxed);
     const double   gdi_r = (gdi_h + gdi_m > 0) ? (100.0 * static_cast<double>(gdi_h) / static_cast<double>(gdi_h + gdi_m)) : 0.0;
     const uint64_t unc_wh = st.gdi_text_last_uncacheable_wh.load(std::memory_order_relaxed);
-    std::fprintf(f, "gdi_text_cache: hits=%llu misses=%llu uncacheable=%llu (%.1f%% hit rate) last_unc=%ux%u(off=%ux%u)\n",
+    tsink_printf(f, "gdi_text_cache: hits=%llu misses=%llu uncacheable=%llu (%.1f%% hit rate) last_unc=%ux%u(off=%ux%u)\n",
                  gdi_h, gdi_m, st.gdi_text_uncacheable.load(std::memory_order_relaxed), gdi_r,
                  static_cast<unsigned>(unc_wh & 0xFFFFu), static_cast<unsigned>((unc_wh >> 16) & 0xFFFFu),
                  static_cast<unsigned>((unc_wh >> 32) & 0xFFFFu), static_cast<unsigned>((unc_wh >> 48) & 0xFFFFu));
     const uint64_t gm_h = st.gdi_measure_hits.load(std::memory_order_relaxed);
     const uint64_t gm_m = st.gdi_measure_misses.load(std::memory_order_relaxed);
     const double   gm_r = (gm_h + gm_m > 0) ? (100.0 * static_cast<double>(gm_h) / static_cast<double>(gm_h + gm_m)) : 0.0;
-    std::fprintf(f, "gdi_measure_cache: hits=%llu misses=%llu (%.1f%% hit rate)\n", gm_h, gm_m, gm_r);
-    std::fprintf(f, "show_window_guard: skipped=%llu called=%llu | cursor_class_guard: skipped=%llu called=%llu\n",
+    tsink_printf(f, "gdi_measure_cache: hits=%llu misses=%llu (%.1f%% hit rate)\n", gm_h, gm_m, gm_r);
+    tsink_printf(f, "show_window_guard: skipped=%llu called=%llu | cursor_class_guard: skipped=%llu called=%llu\n",
                  st.show_window_skipped.load(std::memory_order_relaxed),
                  st.show_window_called.load(std::memory_order_relaxed),
                  st.cursor_class_skipped.load(std::memory_order_relaxed),
@@ -1924,22 +1952,22 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
     const uint64_t wfp_h = st.win_from_pt_hits.load(std::memory_order_relaxed);
     const uint64_t wfp_m = st.win_from_pt_misses.load(std::memory_order_relaxed);
     const double   wfp_r = (wfp_h + wfp_m > 0) ? (100.0 * static_cast<double>(wfp_h) / static_cast<double>(wfp_h + wfp_m)) : 0.0;
-    std::fprintf(f, "win_from_point_cache: hits=%llu misses=%llu (%.1f%% hit rate)\n\n", wfp_h, wfp_m, wfp_r);
+    tsink_printf(f, "win_from_point_cache: hits=%llu misses=%llu (%.1f%% hit rate)\n\n", wfp_h, wfp_m, wfp_r);
 
-    std::fprintf(f, "[compositor]\n");
-    std::fprintf(f, "total_calls=%llu\n", st.total_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "bypass_stock_calls=%llu\n", st.bypass_stock_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_normal_calls=%llu\n", st.accel_normal_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_layer_color_calls=%llu\n", st.accel_layer_color_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_grayscale_calls=%llu\n", st.accel_grayscale_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_copy_calls=%llu\n", st.accel_copy_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_zoomout_calls=%llu\n", st.accel_zoomout_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_alpha_only_calls=%llu\n", st.accel_alpha_only_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_multiply_calls=%llu\n", st.accel_multiply_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "accel_template_calls=%llu\n", st.accel_template_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "mt_dispatches=%llu\n", st.mt_dispatches.load(std::memory_order_relaxed));
-    std::fprintf(f, "fallback_calls=%llu\n", st.fallback_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "fallback_breakdown: dst_fmt_mode=%llu not_rgb=%llu color_tone=%llu bpp=%llu unaligned8=%llu mode_flags=%llu\n",
+    tsink_printf(f, "[compositor]\n");
+    tsink_printf(f, "total_calls=%llu\n", st.total_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "bypass_stock_calls=%llu\n", st.bypass_stock_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_normal_calls=%llu\n", st.accel_normal_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_layer_color_calls=%llu\n", st.accel_layer_color_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_grayscale_calls=%llu\n", st.accel_grayscale_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_copy_calls=%llu\n", st.accel_copy_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_zoomout_calls=%llu\n", st.accel_zoomout_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_alpha_only_calls=%llu\n", st.accel_alpha_only_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_multiply_calls=%llu\n", st.accel_multiply_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "accel_template_calls=%llu\n", st.accel_template_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "mt_dispatches=%llu\n", st.mt_dispatches.load(std::memory_order_relaxed));
+    tsink_printf(f, "fallback_calls=%llu\n", st.fallback_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "fallback_breakdown: dst_fmt_mode=%llu not_rgb=%llu color_tone=%llu bpp=%llu unaligned8=%llu mode_flags=%llu\n",
                  st.fb_dst_fmt_or_mode.load(std::memory_order_relaxed),
                  st.fb_not_rgb.load(std::memory_order_relaxed),
                  st.fb_color_or_tone.load(std::memory_order_relaxed),
@@ -1948,7 +1976,7 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                  st.fb_mode_or_flags.load(std::memory_order_relaxed));
     const uint64_t nrs = st.sample_not_rgb_sig.load(std::memory_order_relaxed);
     if (nrs != 0) {
-        std::fprintf(f, "sample_not_rgb: src_fmt=0x%X dst_fmt=0x%X src_bpp=%u dst_bpp=%u bmode=%u dst_mode=%u flags=0x%X\n",
+        tsink_printf(f, "sample_not_rgb: src_fmt=0x%X dst_fmt=0x%X src_bpp=%u dst_bpp=%u bmode=%u dst_mode=%u flags=0x%X\n",
                      static_cast<unsigned>(nrs & 0xFFFFu),
                      static_cast<unsigned>((nrs >> 16) & 0xFFFFu),
                      static_cast<unsigned>((nrs >> 32) & 0xFFu),
@@ -1957,38 +1985,45 @@ inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, 
                      static_cast<unsigned>((nrs >> 56) & 0xFFu),
                      st.not_rgb_flag_mask.load(std::memory_order_relaxed));
     }
-    std::fprintf(f, "\n");
+    tsink_printf(f, "\n");
 
-    std::fprintf(f, "[sqlite_turbo]\n");
-    std::fprintf(f, "dbs_tuned=%llu\n", st.sqlite_dbs_tuned.load(std::memory_order_relaxed));
-    std::fprintf(f, "tool_sync_normal=%llu\n", st.sqlite_tool_sync_normal.load(std::memory_order_relaxed));
-    std::fprintf(f, "tool_wal_set=%llu\n", st.sqlite_tool_wal_set.load(std::memory_order_relaxed));
-    std::fprintf(f, "clip_chunk_exclusive=%llu\n", st.sqlite_clip_chunk_excl.load(std::memory_order_relaxed));
-    std::fprintf(f, "ro_clip_exclusive=%llu\n", st.sqlite_ro_clip_excl.load(std::memory_order_relaxed));
+    tsink_printf(f, "[sqlite_turbo]\n");
+    tsink_printf(f, "dbs_tuned=%llu\n", st.sqlite_dbs_tuned.load(std::memory_order_relaxed));
+    tsink_printf(f, "tool_sync_normal=%llu\n", st.sqlite_tool_sync_normal.load(std::memory_order_relaxed));
+    tsink_printf(f, "tool_wal_set=%llu\n", st.sqlite_tool_wal_set.load(std::memory_order_relaxed));
+    tsink_printf(f, "clip_chunk_exclusive=%llu\n", st.sqlite_clip_chunk_excl.load(std::memory_order_relaxed));
+    tsink_printf(f, "ro_clip_exclusive=%llu\n", st.sqlite_ro_clip_excl.load(std::memory_order_relaxed));
     if (st.sqlite_last_untuned_db[0]) {
-        std::fprintf(f, "last_untuned_db=%s\n", st.sqlite_last_untuned_db);
+        tsink_printf(f, "last_untuned_db=%s\n", st.sqlite_last_untuned_db);
     }
-    std::fprintf(f, "\n");
+    tsink_printf(f, "\n");
 
-    std::fprintf(f, "[swap_lz4]\n");
-    std::fprintf(f, "compress_calls=%llu\n", st.swap_lz4_compress_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "decompress_calls=%llu\n", st.swap_lz4_decompress_calls.load(std::memory_order_relaxed));
-    std::fprintf(f, "zlib_passthrough=%llu\n\n", st.swap_zlib_decompress_passthrough.load(std::memory_order_relaxed));
+    tsink_printf(f, "[swap_lz4]\n");
+    tsink_printf(f, "compress_calls=%llu\n", st.swap_lz4_compress_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "decompress_calls=%llu\n", st.swap_lz4_decompress_calls.load(std::memory_order_relaxed));
+    tsink_printf(f, "zlib_passthrough=%llu\n\n", st.swap_zlib_decompress_passthrough.load(std::memory_order_relaxed));
 
-    std::fprintf(f, "[timeline_playback]\n");
-    std::fprintf(f, "starts=%llu\n", st.playback_starts.load(std::memory_order_relaxed));
-    std::fprintf(f, "stops=%llu\n", st.playback_stops.load(std::memory_order_relaxed));
-    std::fprintf(f, "active_1ms_boost=%lld\n\n", st.playback_active_timers.load(std::memory_order_relaxed));
+    tsink_printf(f, "[timeline_playback]\n");
+    tsink_printf(f, "starts=%llu\n", st.playback_starts.load(std::memory_order_relaxed));
+    tsink_printf(f, "stops=%llu\n", st.playback_stops.load(std::memory_order_relaxed));
+    tsink_printf(f, "active_1ms_boost=%lld\n\n", st.playback_active_timers.load(std::memory_order_relaxed));
 
-    std::fprintf(f, "mode,calls,pixels,total_ms\n");
+    tsink_printf(f, "mode,calls,pixels,total_ms\n");
     for (int i = 0; i < 40; ++i) {
         const uint64_t c = st.mode_calls[i].load(std::memory_order_relaxed);
         if (c == 0) continue;
         const uint64_t px = st.mode_pixels[i].load(std::memory_order_relaxed);
         const uint64_t tk = st.mode_qpc_ticks[i].load(std::memory_order_relaxed);
-        std::fprintf(f, "%d,%llu,%llu,%.3f\n", i, c, px, static_cast<double>(tk) * ms_per_tick);
+        tsink_printf(f, "%d,%llu,%llu,%.3f\n", i, c, px, static_cast<double>(tk) * ms_per_tick);
     }
-    std::fclose(f);
+}
+
+inline void write_stats_snapshot(const wchar_t* log_path, const TurboStats& st, const char* version_str = "3.5.17") {
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, log_path, L"w") != 0 || !fp) return;
+    TextSink f = make_file_sink(fp);
+    emit_stats_snapshot(f, st, version_str);
+    std::fclose(fp);
 }
 
 } // namespace csp_turbo

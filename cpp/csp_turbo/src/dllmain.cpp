@@ -53,6 +53,8 @@
 #include "csp_tool_vdata_resolver.hpp"
 #include "hot_reload.hpp"
 #include "fps_render_details.hpp"
+#include "text_sink.hpp"
+#include "bug_report_log.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3021,6 +3023,11 @@ static void fg_timer_refresh_throttled(bool force = false) noexcept {
 static uint32_t                   g_my_generation = 0;
 static bool                       g_is_hot_child  = false;
 static void (*g_host_log_init_fn)(const char*) = nullptr;
+// v1.0.3 Bug Reports & Logs glue (defined after flush_wave_b_stats_log)
+static void bug_report_sample_now(const char* reason) noexcept;
+static void bug_report_maybe_sample(uint64_t now) noexcept;
+static void bug_report_on_deactivate() noexcept;
+static void bug_report_apply_tunables() noexcept;
 static ActiveGenCallbacks         g_active_gen_cb{};
 static std::atomic<bool>          g_hot_reload_requested{false};
 static std::atomic<bool>          g_hot_reload_in_flight{false};
@@ -3283,18 +3290,14 @@ static void enforce_mem_pressure(bool force = false) noexcept {
             g_mem_pressure.note_comp_trim();
             static std::atomic<int> s_trim_logs{0};
             if (s_trim_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
-                FILE* df = nullptr;
-                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                    std::fprintf(df, "[MEM-TRIM] ev=%llu cur=%.1f->target=%.1fMB priv=%.1f limit=%.1f slab=%.1f pause=%d\n",
-                        static_cast<unsigned long long>(ev),
-                        static_cast<double>(cur_comp) / (1024.0 * 1024.0),
-                        static_cast<double>(target) / (1024.0 * 1024.0),
-                        static_cast<double>(b.priv_usage_bytes) / (1024.0 * 1024.0),
-                        static_cast<double>(b.mem_limit_bytes) / (1024.0 * 1024.0),
-                        static_cast<double>(b.csp_slab_bytes) / (1024.0 * 1024.0),
-                        b.pause_comp_cache ? 1 : 0);
-                    std::fclose(df);
-                }
+                bug_report::diag_printf("[MEM-TRIM] ev=%llu cur=%.1f->target=%.1fMB priv=%.1f limit=%.1f slab=%.1f pause=%d\n",
+                    static_cast<unsigned long long>(ev),
+                    static_cast<double>(cur_comp) / (1024.0 * 1024.0),
+                    static_cast<double>(target) / (1024.0 * 1024.0),
+                    static_cast<double>(b.priv_usage_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(b.mem_limit_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(b.csp_slab_bytes) / (1024.0 * 1024.0),
+                    b.pause_comp_cache ? 1 : 0);
             }
             if (g_cfg.enable_stats) {
                 g_stats.comp_cache_evictions.fetch_add(ev, std::memory_order_relaxed);
@@ -3344,9 +3347,12 @@ static thread_local int            g_in_db_chunk_open  = 0;
 
 static void log_init(const char* msg) {
     if (g_host_log_init_fn) {
+        // Gen 0 records forwarded lines itself when it has the recorder (terminal sink): never record twice.
+        if (!bug_report::terminal_sink_records()) bug_report::record_line(bug_report::EvtSrc::Init, msg);
         g_host_log_init_fn(msg);
         return;
     }
+    bug_report::record_line(bug_report::EvtSrc::Init, msg);
     FILE* f = nullptr;
     paths::ensure_log_dir();
     if (_wfopen_s(&f, paths::init_log_path(), L"a") == 0 && f) {
@@ -3365,13 +3371,9 @@ static void e82_mat_ctx_leave() noexcept {
     --t_in_composite_or_3d;
 }
 static void e82_sandbox_log(const char* msg) noexcept {
-    log_init(msg);
-    FILE* df = nullptr;
+    log_init(msg);                       // records the line in the bug-report ring once
     paths::ensure_log_dir();
-    if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-        std::fprintf(df, "%s\n", msg);
-        std::fclose(df);
-    }
+    bug_report::diag_file_only(msg);     // same diag-log append as before, without a second ring record
 }
 
 // Bug I (Issue #113): CSP's PWWindow::OnPaint drains its internal std::list<SRect> at [pw_window + 0x238].
@@ -3425,6 +3427,7 @@ static void playback_register_timer(void* timer_ptr) {
     if (g_active_playback_timers.insert(timer_ptr).second) {
         if (g_active_playback_timers.size() == 1) {
             timeBeginPeriod(1);
+            bug_report::record_event(bug_report::EvtSrc::Playback, "playback started");
         }
         g_stats.playback_starts.fetch_add(1, std::memory_order_relaxed);
         g_stats.playback_active_timers.store(static_cast<int64_t>(g_active_playback_timers.size()), std::memory_order_relaxed);
@@ -3436,6 +3439,7 @@ static void playback_unregister_timer(void* timer_ptr) {
     if (g_active_playback_timers.erase(timer_ptr) > 0) {
         if (g_active_playback_timers.empty()) {
             timeEndPeriod(1);
+            bug_report::record_event(bug_report::EvtSrc::Playback, "playback stopped");
         }
         g_stats.playback_stops.fetch_add(1, std::memory_order_relaxed);
         g_stats.playback_active_timers.store(static_cast<int64_t>(g_active_playback_timers.size()), std::memory_order_relaxed);
@@ -3889,6 +3893,9 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
     g_live_enabled.store(new_state, std::memory_order_release);
     g_stats.live_enabled.store(new_state, std::memory_order_relaxed);
     g_stats.toggle_count.fetch_add(1, std::memory_order_release);
+    bug_report::record_event(bug_report::EvtSrc::StockMode, "Turbo %s (%s)", new_state ? "on" : "off (Stock Mode)",
+                             from_hotkey ? "hotkey" : "panel or settings");
+    bug_report_sample_now("turbo toggle");
     g_comp_cache.clear();
     g_render3d_cache.clear();
     request_clear_caches_on_ui_thread();
@@ -3948,6 +3955,7 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     const uint64_t cur = get_file_mtime(ini_path);
     if (cur == 0 || cur == last_mtime) return;
     last_mtime = cur;
+    bug_report_apply_tunables();             // bug_report_* keys are read straight from the INI (no rebuild)
 
     const TurboConfig fresh = load_config(ini_path);
     const bool prev_ini_enabled = g_cfg.enabled;
@@ -4165,6 +4173,9 @@ static void request_hot_reload_from_ui() {
 }
 
 static bool stage_and_post_hot_reload(bool manual_trigger) {
+    if (bug_report::modal_active()) {
+        return false;                        // Bug Reports & Logs save dialog is open: never swap generations under it
+    }
     if (g_hot_reload_in_flight.exchange(true, std::memory_order_acq_rel)) {
         return false;
     }
@@ -4346,8 +4357,12 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
         }
 
 #ifndef CSP_TURBO_SINGLE_DLL
-        // Manual hot-reload request (Ctrl+Alt+R or CSP Turbo panel button)
-        if (g_hot_reload_requested.exchange(false, std::memory_order_acq_rel)) {
+        // Manual hot-reload request (Ctrl+Alt+R or CSP Turbo panel button). While the Bug Reports & Logs save
+        // dialog is open both triggers wait (the request stays pending and is retried on the next poll).
+        const bool bug_report_modal_hold = bug_report::modal_active();
+        if (bug_report_modal_hold) {
+            // deferred: keep g_hot_reload_requested and the auto-watch state untouched
+        } else if (g_hot_reload_requested.exchange(false, std::memory_order_acq_rel)) {
             const uint64_t cur_dll = get_file_mtime(hot_reload_sec::core_src_path());
             if (cur_dll != 0) last_dll_mtime = cur_dll;
             pending_dll_mtime = 0;
@@ -5026,25 +5041,21 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
 
     static std::atomic<int> s_ps_logs{0};
     if (s_ps_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
-        FILE* df = nullptr;
-        if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-            std::fprintf(df,
-                "[PLAY-START] ret=%d clr=%d total=%.2fms (pre=%.2f loop=%.2f post=%.2f ctrl=%.2f) frames=%llu zc_skip=%llu hit=%llu miss=%llu clears=%llu(rva=0x%llX/0x%llX)\n",
-                ret, clear_precache,
-                static_cast<double>(tot_us) / 1000.0,
-                static_cast<double>(pre_us) / 1000.0,
-                static_cast<double>(lp_us) / 1000.0,
-                static_cast<double>(post_us) / 1000.0,
-                static_cast<double>(ctrl_us) / 1000.0,
-                static_cast<unsigned long long>(tl_play_start.frames),
-                static_cast<unsigned long long>(tl_play_start.zc_skips),
-                static_cast<unsigned long long>(tl_play_start.load_hits),
-                static_cast<unsigned long long>(tl_play_start.load_misses),
-                static_cast<unsigned long long>(g_play_start_stats.total_clear_calls.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(g_play_start_stats.last_clear_caller_rva.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(g_play_start_stats.last_clear_caller2_rva.load(std::memory_order_relaxed)));
-            std::fclose(df);
-        }
+        bug_report::diag_printf(
+            "[PLAY-START] ret=%d clr=%d total=%.2fms (pre=%.2f loop=%.2f post=%.2f ctrl=%.2f) frames=%llu zc_skip=%llu hit=%llu miss=%llu clears=%llu(rva=0x%llX/0x%llX)\n",
+            ret, clear_precache,
+            static_cast<double>(tot_us) / 1000.0,
+            static_cast<double>(pre_us) / 1000.0,
+            static_cast<double>(lp_us) / 1000.0,
+            static_cast<double>(post_us) / 1000.0,
+            static_cast<double>(ctrl_us) / 1000.0,
+            static_cast<unsigned long long>(tl_play_start.frames),
+            static_cast<unsigned long long>(tl_play_start.zc_skips),
+            static_cast<unsigned long long>(tl_play_start.load_hits),
+            static_cast<unsigned long long>(tl_play_start.load_misses),
+            static_cast<unsigned long long>(g_play_start_stats.total_clear_calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_play_start_stats.last_clear_caller_rva.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_play_start_stats.last_clear_caller2_rva.load(std::memory_order_relaxed)));
     }
     tl_play_start = prev;
     return ret;
@@ -5125,7 +5136,11 @@ static bool e83_dep_device(void*, TimelineGpu::DeviceRef& out) {
     out.dev = r.dev; out.ctx = r.ctx; out.gen = r.device_gen;
     return r.dev != nullptr && r.ctx != nullptr;
 }
-static void e83_dep_device_lost(void*, HRESULT hr) { g_d3d11_presenter.handle_device_lost_hr(hr); }
+static void e83_dep_device_lost(void*, HRESULT hr) {
+    bug_report::record_event(bug_report::EvtSrc::GpuReset, "gpu device lost hr=0x%08lX", static_cast<unsigned long>(hr));
+    g_d3d11_presenter.handle_device_lost_hr(hr);
+    bug_report_sample_now("gpu reset");
+}
 static void e83_dep_report_vram(void*, uint64_t bytes) { g_d3d11_presenter.set_external_layer_vram_bytes(bytes); }
 static bool e83_dep_gesture_now(void*) {
     return g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0 ||
@@ -6896,14 +6911,10 @@ static void __fastcall detour_screen_blit(
                         !g_e82_ext_limiter_warned.load(std::memory_order_relaxed)) {
                         if (const char* lim = detect_external_frame_limiter_module()) {
                             if (!g_e82_ext_limiter_warned.exchange(true, std::memory_order_acq_rel)) {
-                                FILE* df = nullptr;
-                                if (_wfopen_s(&df, paths::diag_log_path(), L"a") == 0 && df) {
-                                    std::fprintf(df, "[E82-PACE] External frame limiter detected in process: %s (monitor=%uHz, present=%.2fms)\n",
-                                        lim,
-                                        g_pacer_cached_mon_hz.load(std::memory_order_relaxed),
-                                        static_cast<double>(gp_tm.present_us) / 1000.0);
-                                    std::fclose(df);
-                                }
+                                bug_report::diag_printf("[E82-PACE] External frame limiter detected in process: %s (monitor=%uHz, present=%.2fms)\n",
+                                    lim,
+                                    g_pacer_cached_mon_hz.load(std::memory_order_relaxed),
+                                    static_cast<double>(gp_tm.present_us) / 1000.0);
                             }
                         }
                     }
@@ -8268,6 +8279,8 @@ static void commit_prefs_from_ui(
 
     g_cfg = new_cfg;
     g_cfg.toggle_vk = 0; // Keep Gen-0 legacy poller permanently disarmed
+    bug_report::record_event(bug_report::EvtSrc::Ui, "settings committed from the panel (rules_dirty=%d)", rules_dirty ? 1 : 0);
+    bug_report_apply_tunables();
     g_comp_cache.set_budget_mb(g_cfg.composite_cache_mb);
     g_slab_pool.set_budget_mb(g_cfg.tile_slab_pool_mb);
     g_file_history.update_config(g_cfg);
@@ -9609,6 +9622,7 @@ static TurboCustomActionCallbacks make_expanded_action_custom_cbs() noexcept {
 }
 
 static void trigger_canvas_render_refresh() {
+    bug_report::record_event(bug_report::EvtSrc::Ui, "canvas refresh requested");
     // 1. Flush EVERY CSP-Turbo render cache instantaneously
     g_comp_cache.clear();
     g_render3d_cache.clear();
@@ -10070,6 +10084,7 @@ static void gen_cb_on_clear_caches() {
 
 static void gen_cb_on_deactivate() {
     g_wave_b_deactivated.store(true, std::memory_order_release);
+    bug_report_on_deactivate();
     g_empty_eye_msg.destroy();
     g_empty_eye_last_view.store(nullptr, std::memory_order_release);
     g_empty_eye_force_repaint.store(false, std::memory_order_release);
@@ -14224,29 +14239,44 @@ static BOOL WINAPI iat_EnumDisplayMonitors(
 // ============================================================================
 // WAVE B (v3.7.3) DETOURS + LIGHTWEIGHT TELEMETRY SNAPSHOT (Gen-0 ABI Safe!)
 // ============================================================================
-static void write_wave_b_stats_file() noexcept {
-    FILE* f = nullptr;
-    paths::ensure_log_dir();
-    if (_wfopen_s(&f, paths::wave_b_stats_path(), L"w") == 0 && f) {
-        std::fprintf(f, "version=%s gen=%u\n", kTurboVersionStr, g_my_generation);
-        std::fprintf(f, "e63a_brush_merge_avx2: calls=%llu pixels=%llu\n",
+// Emits the csp_wave_b_stats.log text into any TextSink (file or memory). The trailing trace/log flushes run on the
+// file path only (f.to_file), so memory emits for the Bug Reports & Logs recorder never have side effects.
+static void emit_wave_b_stats(TextSink& f) noexcept {
+    {
+        tsink_printf(f, "version=%s gen=%u\n", kTurboVersionStr, g_my_generation);
+        {
+            const bug_report::CounterSnapshot bc = bug_report::counters();
+            tsink_printf(f, "bug_report: on=%d events=%u startup_bytes=%u dropped(contended=%llu rate=%llu) trunc=%llu "
+                            "snaps(stored=%llu dedup=%llu slots=%u/%u) saves(ok=%llu cancel=%llu fallback=%llu fail=%llu) "
+                            "last(build_us=%llu bytes=%llu) modal(depth=%u suppressed_spikes=%llu)\n",
+                (bc.attached && bc.enabled) ? 1 : 0, bc.events, bc.startup_bytes,
+                static_cast<unsigned long long>(bc.dropped_contended), static_cast<unsigned long long>(bc.dropped_rate),
+                static_cast<unsigned long long>(bc.truncated),
+                static_cast<unsigned long long>(bc.snaps_stored), static_cast<unsigned long long>(bc.snaps_deduped),
+                bc.snap_slots, bug_report::kSnapSlots,
+                static_cast<unsigned long long>(bc.saves_ok), static_cast<unsigned long long>(bc.saves_cancelled),
+                static_cast<unsigned long long>(bc.saves_fallback), static_cast<unsigned long long>(bc.saves_failed),
+                static_cast<unsigned long long>(bc.last_build_us), static_cast<unsigned long long>(bc.last_report_bytes),
+                bc.modal_depth, static_cast<unsigned long long>(g_freeze_spikes.suppressed_modal()));
+        }
+        tsink_printf(f, "e63a_brush_merge_avx2: calls=%llu pixels=%llu\n",
             static_cast<unsigned long long>(g_brush_merge_turbo.calls.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_brush_merge_turbo.pixels.load(std::memory_order_relaxed)));
-        std::fprintf(f, "e63b_win_ink_cache: rect_hits=%llu rect_misses=%llu prop_hits=%llu prop_misses=%llu\n",
+        tsink_printf(f, "e63b_win_ink_cache: rect_hits=%llu rect_misses=%llu prop_hits=%llu prop_misses=%llu\n",
             static_cast<unsigned long long>(g_win_ink_cache.rect_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_win_ink_cache.rect_misses.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_win_ink_cache.prop_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_win_ink_cache.prop_misses.load(std::memory_order_relaxed)));
-        std::fprintf(f, "e64_mipmap_avx2: calls=%llu out_pixels=%llu\n",
+        tsink_printf(f, "e64_mipmap_avx2: calls=%llu out_pixels=%llu\n",
             static_cast<unsigned long long>(g_mipmap_turbo.calls.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_mipmap_turbo.out_pixels.load(std::memory_order_relaxed)));
-        std::fprintf(f, "e65_timeline_strip: strip_hits=%llu full_fallbacks=%llu\n",
+        tsink_printf(f, "e65_timeline_strip: strip_hits=%llu full_fallbacks=%llu\n",
             static_cast<unsigned long long>(g_tl_ui_turbo.strip_hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_tl_ui_turbo.full_fallbacks.load(std::memory_order_relaxed)));
         {
             const TimelineGpuStats& e = g_timeline_gpu.stats();
             auto L = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
-            std::fprintf(f, "e83_gpu_timeline: on=%d phase=%u leases=%llu presents=%llu ovl=%llu skip(r=%llu c=%llu) run(r=%llu c=%llu) harvest(r=%llu b=%llu drop=%llu) uploads(r=%llu b=%llu) settles=%llu finish=%llu resume=%llu watchdog=%llu teardown=%llu notify(s=%llu d=%llu q=%llu off=%llu dirty_or=0x%X d0e=%llu d4=%llu inv(d=%llu rk=%llu bk=%llu bc=%llu)) parity(chk=%llu gross=%llu mismatch_px=%llu demote=%llu retry=%llu) budget_ref=%llu dev_rebuild=%llu pfail=%llu busy=%llu gdi_px_saved=%llu idle_rel=%llu vram=%.1fMB present_us(last=%llu max=%llu) gates=0x%X model=%u pan(p=%llu hit=%llu reb=%llu zoom=%llu ovh=%llu mis=%llu clr=%llu)\n",
+            tsink_printf(f, "e83_gpu_timeline: on=%d phase=%u leases=%llu presents=%llu ovl=%llu skip(r=%llu c=%llu) run(r=%llu c=%llu) harvest(r=%llu b=%llu drop=%llu) uploads(r=%llu b=%llu) settles=%llu finish=%llu resume=%llu watchdog=%llu teardown=%llu notify(s=%llu d=%llu q=%llu off=%llu dirty_or=0x%X d0e=%llu d4=%llu inv(d=%llu rk=%llu bk=%llu bc=%llu)) parity(chk=%llu gross=%llu mismatch_px=%llu demote=%llu retry=%llu) budget_ref=%llu dev_rebuild=%llu pfail=%llu busy=%llu gdi_px_saved=%llu idle_rel=%llu vram=%.1fMB present_us(last=%llu max=%llu) gates=0x%X model=%u pan(p=%llu hit=%llu reb=%llu zoom=%llu ovh=%llu mis=%llu clr=%llu)\n",
                 g_cfg_ext.exp_gpu_timeline ? 1 : 0, static_cast<unsigned>(g_timeline_gpu.phase()),
                 L(e.leases), L(e.presents), L(e.overlay_presents), L(e.skips_ruler), L(e.skips_clip), L(e.runs_ruler), L(e.runs_clip),
                 L(e.harvests_ruler), L(e.harvests_body), L(e.harvest_drops), L(e.ruler_uploads), L(e.body_uploads),
@@ -14263,19 +14293,19 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned>(e.coord_model.load(std::memory_order_relaxed)),
                 L(e.pan_presents), L(e.pan_ov_hits), L(e.pan_ov_rebuilds), L(e.zoom_rebuilds),
                 L(e.ov_harvests), L(e.ov_mismatch), L(e.ov_slot_clears));
-            std::fprintf(f, "e83_present_coord: ext_limiter=%d coord_defers=%llu starved=%llu e82_identical_skips=%llu pan_reversals=%llu scrub(refines=%llu preplan_skips=%llu)\n",
+            tsink_printf(f, "e83_present_coord: ext_limiter=%d coord_defers=%llu starved=%llu e82_identical_skips=%llu pan_reversals=%llu scrub(refines=%llu preplan_skips=%llu)\n",
                 ext_frame_limiter_cached() ? 1 : 0, L(e.present_coord_defers), L(e.present_coord_starved),
                 static_cast<unsigned long long>(g_d3d11_presenter.identical_present_skips()), L(e.pan_reversals),
                 L(g_gpu_playback.stats.gp_scrub_refines), L(g_gpu_playback.stats.gp_scrub_preplan_skips));
         }
-        std::fprintf(f, "e66_icc_trc_cache: hits=%llu misses=%llu\n",
+        tsink_printf(f, "e66_icc_trc_cache: hits=%llu misses=%llu\n",
             static_cast<unsigned long long>(g_icc_trc_turbo.hits.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_icc_trc_turbo.misses.load(std::memory_order_relaxed)));
-        std::fprintf(f, "swap_fast_zlib: calls=%llu raw_bytes=%llu comp_bytes=%llu\n",
+        tsink_printf(f, "swap_fast_zlib: calls=%llu raw_bytes=%llu comp_bytes=%llu\n",
             static_cast<unsigned long long>(g_swap_fast_zlib_calls.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_swap_fast_zlib_raw_bytes.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_swap_fast_zlib_comp_bytes.load(std::memory_order_relaxed)));
-        std::fprintf(f, "mem_pressure: limit_mb=%.1f priv_mb=%.1f csp_slab_mb=%.1f eff_comp_mb=%.1f eff_slab_mb=%.1f pressure=%d pause(slab=%d comp=%d) drains=%llu trims=%llu\n",
+        tsink_printf(f, "mem_pressure: limit_mb=%.1f priv_mb=%.1f csp_slab_mb=%.1f eff_comp_mb=%.1f eff_slab_mb=%.1f pressure=%d pause(slab=%d comp=%d) drains=%llu trims=%llu\n",
             static_cast<double>(g_mem_pressure.last_mem_limit()) / (1024.0 * 1024.0),
             static_cast<double>(g_mem_pressure.last_priv_usage()) / (1024.0 * 1024.0),
             static_cast<double>(g_mem_pressure.last_csp_slab_bytes()) / (1024.0 * 1024.0),
@@ -14286,7 +14316,7 @@ static void write_wave_b_stats_file() noexcept {
             g_mem_pressure.pause_comp_cache() ? 1 : 0,
             static_cast<unsigned long long>(g_mem_pressure.slab_drains()),
             static_cast<unsigned long long>(g_mem_pressure.comp_trims()));
-        std::fprintf(f, "swap_io_coalesce: in(slabs=%llu orig_ios=%llu coal_ios=%llu) out(slabs=%llu orig_ios=%llu coal_ios=%llu) fb=%llu\n",
+        tsink_printf(f, "swap_io_coalesce: in(slabs=%llu orig_ios=%llu coal_ios=%llu) out(slabs=%llu orig_ios=%llu coal_ios=%llu) fb=%llu\n",
             static_cast<unsigned long long>(g_swap_io_coalesce.in_slabs()),
             static_cast<unsigned long long>(g_swap_io_coalesce.in_orig_ios()),
             static_cast<unsigned long long>(g_swap_io_coalesce.in_coalesced_ios()),
@@ -14294,7 +14324,7 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_swap_io_coalesce.out_orig_ios()),
             static_cast<unsigned long long>(g_swap_io_coalesce.out_coalesced_ios()),
             static_cast<unsigned long long>(g_swap_io_coalesce.fallbacks()));
-        std::fprintf(f, "e81_resample: e81(c=%llu px=%.1fM fb=%llu) e81b(c=%llu mt=%llu px=%.1fM fb=%llu m=0x%X) e81c(c=%llu d=%llu rh=%llu vh=%llu vu=%llu ev=%llu pool=%u/%u byp=%llu/%llu/%llu/%llu fb=%llu init=%d dev=\"%s\")\n",
+        tsink_printf(f, "e81_resample: e81(c=%llu px=%.1fM fb=%llu) e81b(c=%llu mt=%llu px=%.1fM fb=%llu m=0x%X) e81c(c=%llu d=%llu rh=%llu vh=%llu vu=%llu ev=%llu pool=%u/%u byp=%llu/%llu/%llu/%llu fb=%llu init=%d dev=\"%s\")\n",
             static_cast<unsigned long long>(g_bicubic_resample.calls.load(std::memory_order_relaxed)),
             static_cast<double>(g_bicubic_resample.pixels.load(std::memory_order_relaxed)) / 1e6,
             static_cast<unsigned long long>(g_bicubic_resample.fallbacks.load(std::memory_order_relaxed)),
@@ -14318,7 +14348,7 @@ static void write_wave_b_stats_file() noexcept {
             static_cast<unsigned long long>(g_gpu_bicubic.fallbacks.load(std::memory_order_relaxed)),
             g_gpu_bicubic.is_initialized() ? 1 : 0,
             g_gpu_bicubic.adapter_name()[0] ? g_gpu_bicubic.adapter_name() : "(uninit)");
-        std::fprintf(f, "e82_gpu_playback: starts=%llu/%llu(byp=%llu) frames=%llu(scrub=%llu pan=%llu brush=%llu) fb=%llu nav_skip=%llu reuse=%llu(sub=%llu) tiles(disp=%llu skip=%llu up=%llu def=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X ph=%u fail=%u\n",
+        tsink_printf(f, "e82_gpu_playback: starts=%llu/%llu(byp=%llu) frames=%llu(scrub=%llu pan=%llu brush=%llu) fb=%llu nav_skip=%llu reuse=%llu(sub=%llu) tiles(disp=%llu skip=%llu up=%llu def=%llu) memo(pre=%llu fld=%llu) occ=%llu resamp=%llu ttff=%.2fms last(tot=%.2f sc=%.2f pl=%.2f up=%.2f dp=%.2f) vram=%.1fMB lod=%u ops=%u layers=%u/%u rej=0x%X ph=%u fail=%u\n",
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_armed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_seen.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_gpu_playback.stats.play_starts_prerender_bypassed.load(std::memory_order_relaxed)),
@@ -14352,7 +14382,7 @@ static void write_wave_b_stats_file() noexcept {
             g_gpu_playback.stats.last_reject_mask.load(std::memory_order_relaxed),
             g_gpu_playback.stats.last_phase.load(std::memory_order_relaxed),
             g_gpu_playback.stats.init_fail_step.load(std::memory_order_relaxed));
-        std::fprintf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu play_rej=0x%X(br=%u feat=%u flg=0x%X cb50=0x%X d=%u fmt=0x%X cz=0x%X)\n",
+        tsink_printf(f, "e82_lower: rung_mask=0x%X mask_dup=%llu feature_mask=0x%08X ref_unknown_op=%llu play_rej=0x%X(br=%u feat=%u flg=0x%X cb50=0x%X d=%u fmt=0x%X cz=0x%X)\n",
             g_gpu_playback.stats.gp_rung_mask.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(g_gpu_playback.stats.gp_mask_dup_total.load(std::memory_order_relaxed)),
             static_cast<unsigned>(g_cfg_ext.gpu_playback_feature_mask),
@@ -14368,7 +14398,7 @@ static void write_wave_b_stats_file() noexcept {
         {
             const auto& gs = g_gpu_playback.stats;
             auto mb = [](uint64_t b) noexcept { return static_cast<double>(b) / (1024.0 * 1024.0); };
-            std::fprintf(f, "e82_vram: gp_vram_ledger_bytes=%llu (%.1fMB) gp_vram_frame_bytes=%llu (%.1fMB) gp_vram_lut_bytes=%llu (%.1fMB) gp_vram_residue=%llu presenter=%llu (%.1fMB) arena_headroom=%.1fMB budget_refusals=%llu\n",
+            tsink_printf(f, "e82_vram: gp_vram_ledger_bytes=%llu (%.1fMB) gp_vram_frame_bytes=%llu (%.1fMB) gp_vram_lut_bytes=%llu (%.1fMB) gp_vram_residue=%llu presenter=%llu (%.1fMB) arena_headroom=%.1fMB budget_refusals=%llu\n",
                 static_cast<unsigned long long>(gs.gp_vram_ledger_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_ledger_bytes.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_vram_frame_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_frame_bytes.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_vram_lut_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_lut_bytes.load(std::memory_order_relaxed)),
@@ -14376,7 +14406,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_vram_presenter_bytes.load(std::memory_order_relaxed)), mb(gs.gp_vram_presenter_bytes.load(std::memory_order_relaxed)),
                 mb(gs.gp_vram_arena_headroom.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_budget_refusals.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_lazy: mat_tiles=%llu mat_deferred=%llu mat_us_last=%llu mat_calls=%llu mat_refusals=%llu epoch_bumps=%llu lazy_frames=%llu clean_frames=%llu lazy_layers=%u sandbox_tripped=%u mask_renderer_ok=%u budget_ms=%u\n",
+            tsink_printf(f, "e82_lazy: mat_tiles=%llu mat_deferred=%llu mat_us_last=%llu mat_calls=%llu mat_refusals=%llu epoch_bumps=%llu lazy_frames=%llu clean_frames=%llu lazy_layers=%u sandbox_tripped=%u mask_renderer_ok=%u budget_ms=%u\n",
                 static_cast<unsigned long long>(gs.gp_mat_tiles_total.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_mat_deferred_total.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_mat_us_last.load(std::memory_order_relaxed)),
@@ -14389,7 +14419,7 @@ static void write_wave_b_stats_file() noexcept {
                 gs.gp_sandbox_tripped.load(std::memory_order_relaxed),
                 gs.gp_mask_renderer_ok.load(std::memory_order_relaxed),
                 static_cast<unsigned>(g_cfg_ext.gpu_playback_mat_budget_ms));
-            std::fprintf(f, "e82_lut: frames=%llu layers_last=%u bakes=%llu rebakes=%llu rechecks=%llu uncertified=%llu last_reject=%u slots_live=%u uploads=%llu probe_us_last=%llu lut3d_bakes=%llu lut3d_uncert=%llu lut3d_layers_last=%u lut3d_slots_live=%u proof_active=%u proof_state=%u proof_bakes=%llu proof_uncert=%llu proof_rebakes=%llu proof_frames=%llu proof_max_err=%u proof_step_us_last=%llu\n",
+            tsink_printf(f, "e82_lut: frames=%llu layers_last=%u bakes=%llu rebakes=%llu rechecks=%llu uncertified=%llu last_reject=%u slots_live=%u uploads=%llu probe_us_last=%llu lut3d_bakes=%llu lut3d_uncert=%llu lut3d_layers_last=%u lut3d_slots_live=%u proof_active=%u proof_state=%u proof_bakes=%llu proof_uncert=%llu proof_rebakes=%llu proof_frames=%llu proof_max_err=%u proof_step_us_last=%llu\n",
                 static_cast<unsigned long long>(gs.gp_lut_frames.load(std::memory_order_relaxed)),
                 gs.gp_lut_layers_last.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_lut_bakes_total.load(std::memory_order_relaxed)),
@@ -14413,7 +14443,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
                 gs.gp_proof_max_err.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u converge(post=%llu cap=%llu)\n",
+            tsink_printf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u converge(post=%llu cap=%llu)\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
@@ -14432,7 +14462,7 @@ static void write_wave_b_stats_file() noexcept {
                 gs.gp_hint_y_strips.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_converge_posts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_converge_capped.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_pose3d: layers=%u mode(frame=%u xf=%u) hit_frames=%llu miss_frames=%llu tiles(hit=%llu commit=%llu uniform=%llu) poses=%u slots=%u/%u evict=%llu frozen=%u commit_fail=%llu key_drift=%llu audit(ok=%llu bad=%llu) bypass=%llu salt=%llu\n",
+            tsink_printf(f, "e82_pose3d: layers=%u mode(frame=%u xf=%u) hit_frames=%llu miss_frames=%llu tiles(hit=%llu commit=%llu uniform=%llu) poses=%u slots=%u/%u evict=%llu frozen=%u commit_fail=%llu key_drift=%llu audit(ok=%llu bad=%llu) bypass=%llu salt=%llu\n",
                 gs.gp_pose_layers_last.load(std::memory_order_relaxed),
                 gs.gp_pose_mode_frame_last.load(std::memory_order_relaxed),
                 gs.gp_pose_mode_xf_last.load(std::memory_order_relaxed),
@@ -14452,13 +14482,13 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_pose_audit_bad.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_pose_bypass.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_pose_salt.load(std::memory_order_relaxed)));
-            std::fprintf(f, "e82_pose3d_hygiene: demotes=%llu rollbacks=%llu recommits=%llu final_reuses=%llu pose_dir_ok=%u\n",
+            tsink_printf(f, "e82_pose3d_hygiene: demotes=%llu rollbacks=%llu recommits=%llu final_reuses=%llu pose_dir_ok=%u\n",
                 static_cast<unsigned long long>(gs.gp_pose_demotes.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_pose_rollbacks.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_pose_recommits.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_final_reuses.load(std::memory_order_relaxed)),
                 gs.gp_pose_dir_ok.load(std::memory_order_relaxed));
-            std::fprintf(f, "e82_canon3d: layers=%u spaces=%u slots=%u frames(hit=%llu strip=%llu full=%llu stock=%llu) tiles(er=%llu commit_px=%llu) "
+            tsink_printf(f, "e82_canon3d: layers=%u spaces=%u slots=%u frames(hit=%llu strip=%llu full=%llu stock=%llu) tiles(er=%llu commit_px=%llu) "
                             "snap(state=%u calls=%llu inval=%llu) disp(int=%llu frac=%llu) audit(ok=%llu bad=%llu sentinel=%llu) "
                             "rej=0x%X latch=%u t=(%.3f,%.3f) d=(%d,%d) r=(%.3f,%.3f) cache_o=(%d,%d) "
                             "commit_fail=%llu refresh_fail=%llu cam_hits=%llu\n",
@@ -14499,7 +14529,7 @@ static void write_wave_b_stats_file() noexcept {
             const uint64_t pr_misses = g_prerender_tile_misses.load(std::memory_order_relaxed);
             const uint64_t pr_tot    = pr_hits + pr_misses;
             const double   pr_pct    = (pr_tot > 0ULL) ? (100.0 * static_cast<double>(pr_hits) / static_cast<double>(pr_tot)) : 0.0;
-            std::fprintf(f, "prerender_cache: frames=%llu tile_hits=%llu tile_misses=%llu hit_rate=%.1f%% held=%llu epochs(sc=%llu e3=%llu nr=%llu ur=%llu) undo(raster=%llu batch_raster=%llu full=%llu)\n",
+            tsink_printf(f, "prerender_cache: frames=%llu tile_hits=%llu tile_misses=%llu hit_rate=%.1f%% held=%llu epochs(sc=%llu e3=%llu nr=%llu ur=%llu) undo(raster=%llu batch_raster=%llu full=%llu)\n",
                 static_cast<unsigned long long>(pr_frames),
                 static_cast<unsigned long long>(pr_hits),
                 static_cast<unsigned long long>(pr_misses),
@@ -14512,7 +14542,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(g_undo_pure_raster_edits.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_undo_batch_raster_hits.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_undo_full_epoch_bumps.load(std::memory_order_relaxed)));
-            std::fprintf(f, "play_start_latency: starts=%llu last(tot=%.2fms pre=%.2f loop=%.2f post=%.2f ctrl=%.2f emit=%.2f f=%llu clr=%d zc=%llu hit=%llu miss=%llu) tot(zc=%llu hit=%llu miss=%llu clears=%llu rva=0x%llX/0x%llX) play_stop(ui_pass=%llu mgr_stop=%llu cmd_res=%llu desync=%llu)\n",
+            tsink_printf(f, "play_start_latency: starts=%llu last(tot=%.2fms pre=%.2f loop=%.2f post=%.2f ctrl=%.2f emit=%.2f f=%llu clr=%d zc=%llu hit=%llu miss=%llu) tot(zc=%llu hit=%llu miss=%llu clears=%llu rva=0x%llX/0x%llX) play_stop(ui_pass=%llu mgr_stop=%llu cmd_res=%llu desync=%llu)\n",
                 static_cast<unsigned long long>(g_play_start_stats.starts.load(std::memory_order_relaxed)),
                 static_cast<double>(g_play_start_stats.last_total_us.load(std::memory_order_relaxed)) / 1000.0,
                 static_cast<double>(g_play_start_stats.last_preloop_us.load(std::memory_order_relaxed)) / 1000.0,
@@ -14540,7 +14570,7 @@ static void write_wave_b_stats_file() noexcept {
             const auto lp = g_layer_select_popup.stats();
             char last_lp[128]{};
             g_layer_select_popup.copy_last_layer_utf8(last_lp, sizeof(last_lp));
-            std::fprintf(f, "layer_select_popup: shown=%llu sup_vis=%llu sup_unres=%llu sup_same=%llu sup_unfoc=%llu sup_dis=%llu fail(pid=%llu rd=%llu pr=%llu) thumbs=%llu icons=%llu res=%d panel_vis=%d pos=%u side=%u fade=%u last=\"%s\"\n",
+            tsink_printf(f, "layer_select_popup: shown=%llu sup_vis=%llu sup_unres=%llu sup_same=%llu sup_unfoc=%llu sup_dis=%llu fail(pid=%llu rd=%llu pr=%llu) thumbs=%llu icons=%llu res=%d panel_vis=%d pos=%u side=%u fade=%u last=\"%s\"\n",
                 static_cast<unsigned long long>(lp.popups_shown),
                 static_cast<unsigned long long>(lp.suppressed_panel_visible),
                 static_cast<unsigned long long>(lp.suppressed_unresolved),
@@ -14564,7 +14594,7 @@ static void write_wave_b_stats_file() noexcept {
             g_cmdbar_groups.get_status_text(cbg_w, 128);
             char cbg_u8[256]{};
             WideCharToMultiByte(CP_UTF8, 0, cbg_w, -1, cbg_u8, sizeof(cbg_u8), nullptr, nullptr);
-            std::fprintf(f, "command_bar_groups: enabled=%d pill_pos=%u status=\"%s\"\n",
+            tsink_printf(f, "command_bar_groups: enabled=%d pill_pos=%u status=\"%s\"\n",
                 (g_cfg.enabled && g_cfg_ext.exp_command_bar_groups) ? 1 : 0,
                 g_cfg_ext.cmdbar_group_pill_pos,
                 cbg_u8);
@@ -14572,8 +14602,8 @@ static void write_wave_b_stats_file() noexcept {
         {
             char hist_diag[512]{};
             g_file_history.format_diag_line(hist_diag, sizeof(hist_diag));
-            std::fprintf(f, "running_file_history_diag: %s\n", hist_diag);
-            std::fprintf(f, "clip_save_turbo: saves=%llu last_ms=%llu tot_ms=%llu guard(skip=%llu link=%llu copy=%llu) deflate(uni=%llu/%llu dir=%llu fb=%llu in_mb=%.1f out_mb=%.1f)\n",
+            tsink_printf(f, "running_file_history_diag: %s\n", hist_diag);
+            tsink_printf(f, "clip_save_turbo: saves=%llu last_ms=%llu tot_ms=%llu guard(skip=%llu link=%llu copy=%llu) deflate(uni=%llu/%llu dir=%llu fb=%llu in_mb=%.1f out_mb=%.1f)\n",
                 static_cast<unsigned long long>(ClipSaveTurboEngine::s_save_open_count.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(ClipSaveTurboEngine::s_save_last_ms.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(ClipSaveTurboEngine::s_save_total_ms.load(std::memory_order_relaxed)),
@@ -14589,7 +14619,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto slp = shift_line_pressure_engine().stats();
-            std::fprintf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu prev=%llu/%llu mask_rw=%llu cls_miss=%llu last_kind=%d qu_rw=%llu/%llu) undo_rest=%llu(coord=%llu)\n",
+            tsink_printf(f, "shift_line_pressure: enhanced=%llu pts=%llu clamped=%llu mouse_fb=%llu lift_filt=%llu bypass=%llu rej=%llu def(up=%llu drg=%llu can=%llu smp=%llu drej=0x%X/%d:%d) range=%u..%u%% last=%.3f->%.3f snap(on=%d mod=%u step=%u.%u n=%llu prev=%llu/%llu mask_rw=%llu cls_miss=%llu last_kind=%d qu_rw=%llu/%llu) undo_rest=%llu(coord=%llu)\n",
                 static_cast<unsigned long long>(slp.shift_lines_enhanced),
                 static_cast<unsigned long long>(slp.points_modulated),
                 static_cast<unsigned long long>(slp.bounds_clamped),
@@ -14625,7 +14655,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const EmptyLayerEyeStats ele = g_empty_eye.stats();
-            std::fprintf(f, "empty_layer_eye: on=%d hooked=%d draws=%llu items=%llu dimmed=%llu non_empty=%llu unmapped=%llu cache_hits=%llu tile_scans=%llu tile_memo=%llu deferred=%llu flips=%llu invalidates=%llu faults=%llu pass_us=%llu max_pass_us=%llu keys=%zu\n",
+            tsink_printf(f, "empty_layer_eye: on=%d hooked=%d draws=%llu items=%llu dimmed=%llu non_empty=%llu unmapped=%llu cache_hits=%llu tile_scans=%llu tile_memo=%llu deferred=%llu flips=%llu invalidates=%llu faults=%llu pass_us=%llu max_pass_us=%llu keys=%zu\n",
                 empty_eye_live_on() ? 1 : 0,
                 g_orig_layer_list_draw ? 1 : 0,
                 static_cast<unsigned long long>(ele.draw_calls),
@@ -14646,7 +14676,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto bsl = g_brush_size_lock.stats();
-            std::fprintf(f, "brush_size_lock: locked=%u active=%d vis=%d paints=%llu toggles=%llu blk(sz=%llu drag=%llu sld=%llu)\n",
+            tsink_printf(f, "brush_size_lock: locked=%u active=%d vis=%d paints=%llu toggles=%llu blk(sz=%llu drag=%llu sld=%llu)\n",
                 bsl.locked_tools_count,
                 bsl.active_tool_locked ? 1 : 0,
                 bsl.icon_visible ? 1 : 0,
@@ -14658,7 +14688,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto vd = g_vertical_panel_dock.stats();
-            std::fprintf(f, "vertical_panel_dock: ht=%llu lr=%llu created=%llu appended=%llu collapsed=%llu emptied=%llu active=%llu seh=%llu saves=%llu def=%llu rec=%llu heal=%llu hov=%llu drag=%llu/%llu/%llu ws_san=%llu/%llu ws_res=%llu ws_flat=%llu ws_drop=%llu lock=%llu\n",
+            tsink_printf(f, "vertical_panel_dock: ht=%llu lr=%llu created=%llu appended=%llu collapsed=%llu emptied=%llu active=%llu seh=%llu saves=%llu def=%llu rec=%llu heal=%llu hov=%llu drag=%llu/%llu/%llu ws_san=%llu/%llu ws_res=%llu ws_flat=%llu ws_drop=%llu lock=%llu\n",
                 static_cast<unsigned long long>(vd.hittest_calls),
                 static_cast<unsigned long long>(vd.hittest_lr_hits),
                 static_cast<unsigned long long>(vd.splits_created),
@@ -14684,7 +14714,7 @@ static void write_wave_b_stats_file() noexcept {
         }
         {
             const auto dt = g_dock_header_dbltap.stats();
-            std::fprintf(f, "dock_header_dbltap: on=%d verified=%d headers=%llu rebuilds=%llu taps=%llu fires=%llu toggles=%llu fail=%llu collapsed=%llu expanded=%llu icons=%llu bounce=%llu swallowed=%llu btn_rej=%llu seh=%llu\n",
+            tsink_printf(f, "dock_header_dbltap: on=%d verified=%d headers=%llu rebuilds=%llu taps=%llu fires=%llu toggles=%llu fail=%llu collapsed=%llu expanded=%llu icons=%llu bounce=%llu swallowed=%llu btn_rej=%llu seh=%llu\n",
                 dt.enabled ? 1 : 0,
                 dt.verified ? 1 : 0,
                 static_cast<unsigned long long>(dt.candidates),
@@ -14740,7 +14770,7 @@ static void write_wave_b_stats_file() noexcept {
             }
         }
         const char* ext_lim = detect_external_frame_limiter_module();
-        std::fprintf(f, "v376_canvas_pacing: phys_cores=%u workers=%u l3_mb=%.1f fg_1ms=%d dispatches=%llu warm=%llu cold=%llu inline_c2=%llu blits=%llu avg_blit_ms=%.2f all_fps=%.1f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f last_blit=%dx%d mon=%s ext_limiter=%s\n",
+        tsink_printf(f, "v376_canvas_pacing: phys_cores=%u workers=%u l3_mb=%.1f fg_1ms=%d dispatches=%llu warm=%llu cold=%llu inline_c2=%llu blits=%llu avg_blit_ms=%.2f all_fps=%.1f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f last_blit=%dx%d mon=%s ext_limiter=%s\n",
             detect_physical_core_count(),
             g_fast_canvas_pool.worker_count(),
             static_cast<double>(detect_l3_cache_bytes()) / (1024.0 * 1024.0),
@@ -14774,7 +14804,7 @@ static void write_wave_b_stats_file() noexcept {
             const double s_bms = s_blits ? (static_cast<double>(s_bus) / (static_cast<double>(s_blits) * 1000.0)) : 0.0;
             const double s_nms = s_nint  ? (static_cast<double>(s_nus) / (static_cast<double>(s_nint)  * 1000.0)) : 0.0;
             const double s_fps = (s_nms > 0.05) ? (1000.0 / s_nms) : 0.0;
-            std::fprintf(f, "v3733_ab_pacing: turbo_on(blits=%llu avg_blit_ms=%.2f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f) | stock_off(blits=%llu avg_blit_ms=%.2f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f)\n",
+            tsink_printf(f, "v3733_ab_pacing: turbo_on(blits=%llu avg_blit_ms=%.2f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f) | stock_off(blits=%llu avg_blit_ms=%.2f nonpb_int=%llu nonpb_ms=%.2f nonpb_fps=%.1f)\n",
                 static_cast<unsigned long long>(t_blits), t_bms,
                 static_cast<unsigned long long>(t_nint), t_nms, t_fps,
                 static_cast<unsigned long long>(s_blits), s_bms,
@@ -14792,7 +14822,7 @@ static void write_wave_b_stats_file() noexcept {
                     const double on_bms  = on_n  ? (static_cast<double>(on_b)  / (static_cast<double>(on_n)  * 1000.0)) : 0.0;
                     const double off_rms = off_n ? (static_cast<double>(off_r) / (static_cast<double>(off_n) * 1000.0)) : 0.0;
                     const double off_bms = off_n ? (static_cast<double>(off_b) / (static_cast<double>(off_n) * 1000.0)) : 0.0;
-                    std::fprintf(f, "v386_ab_%s: on(n=%llu rend=%.2fms blit=%.2fms) | off(n=%llu rend=%.2fms blit=%.2fms)\n",
+                    tsink_printf(f, "v386_ab_%s: on(n=%llu rend=%.2fms blit=%.2fms) | off(n=%llu rend=%.2fms blit=%.2fms)\n",
                         kBktNames[bi],
                         static_cast<unsigned long long>(on_n), on_rms, on_bms,
                         static_cast<unsigned long long>(off_n), off_rms, off_bms);
@@ -14802,13 +14832,13 @@ static void write_wave_b_stats_file() noexcept {
         const uint64_t cel_h = g_cel_label_cache.hits();
         const uint64_t cel_m = g_cel_label_cache.misses();
         const double cel_rate = (cel_h + cel_m > 0) ? (100.0 * static_cast<double>(cel_h) / static_cast<double>(cel_h + cel_m)) : 0.0;
-        std::fprintf(f, "e67_cel_label_cache: hits=%llu misses=%llu bypasses=%llu entries=%zu hit_rate=%.1f%%\n",
+        tsink_printf(f, "e67_cel_label_cache: hits=%llu misses=%llu bypasses=%llu entries=%zu hit_rate=%.1f%%\n",
             static_cast<unsigned long long>(cel_h),
             static_cast<unsigned long long>(cel_m),
             static_cast<unsigned long long>(g_cel_label_cache.bypasses()),
             g_cel_label_cache.entries(),
             cel_rate);
-        std::fprintf(f, "e68_viewport_bilinear_scanline: calls=%llu pixels=%llu edge_px=%llu oob_tiles=%llu fallbacks=%llu rej_mask=0x%X last_flt=%d\n",
+        tsink_printf(f, "e68_viewport_bilinear_scanline: calls=%llu pixels=%llu edge_px=%llu oob_tiles=%llu fallbacks=%llu rej_mask=0x%X last_flt=%d\n",
             static_cast<unsigned long long>(g_vp_bilinear_scanline.calls()),
             static_cast<unsigned long long>(g_vp_bilinear_scanline.pixels()),
             static_cast<unsigned long long>(g_vp_bilinear_scanline.edge_pixels()),
@@ -14855,7 +14885,7 @@ static void write_wave_b_stats_file() noexcept {
             const uint64_t ac_us = g_any_canvas_nonpb_us_sum.load(std::memory_order_relaxed);
             const double ac_ms   = ac_n ? (static_cast<double>(ac_us) / (static_cast<double>(ac_n) * 1000.0)) : 0.0;
             const double ac_fps  = (ac_ms > 0.05) ? (1000.0 / ac_ms) : 0.0;
-            std::fprintf(f, "v3734_fps_dist: large(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps b_lt9=%llu b_9_17=%llu b_17_35=%llu b_35_150=%llu) | any(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps avg=%.2fms/%.1ffps) | full_vp(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps) | full_blit(n=%llu ms=%.2f) med_blit(n=%llu ms=%.2f)\n",
+            tsink_printf(f, "v3734_fps_dist: large(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps b_lt9=%llu b_9_17=%llu b_17_35=%llu b_35_150=%llu) | any(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps avg=%.2fms/%.1ffps) | full_vp(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps) | full_blit(n=%llu ms=%.2f) med_blit(n=%llu ms=%.2f)\n",
                 nsamp, p50_ms, p50_fps, p90_ms, p90_fps,
                 static_cast<unsigned long long>(g_nonpb_bucket_lt9.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_nonpb_bucket_9_17.load(std::memory_order_relaxed)),
@@ -14875,7 +14905,7 @@ static void write_wave_b_stats_file() noexcept {
             const double f_wait = fn ? (static_cast<double>(g_full_stage_wait_us_sum.load(std::memory_order_relaxed)) / (static_cast<double>(fn) * 1000.0)) : 0.0;
             const double f_rend = fn ? (static_cast<double>(g_full_stage_render_us_sum.load(std::memory_order_relaxed)) / (static_cast<double>(fn) * 1000.0)) : 0.0;
             const double f_blit = fn ? (static_cast<double>(g_full_stage_blit_us_sum.load(std::memory_order_relaxed)) / (static_cast<double>(fn) * 1000.0)) : 0.0;
-            std::fprintf(f, "v3735_4stage_ms: all(n=%llu idle=%.2f wait=%.2f render=%.2f blit=%.2f) | full_vp(n=%llu idle=%.2f wait=%.2f render=%.2f blit=%.2f)\n",
+            tsink_printf(f, "v3735_4stage_ms: all(n=%llu idle=%.2f wait=%.2f render=%.2f blit=%.2f) | full_vp(n=%llu idle=%.2f wait=%.2f render=%.2f blit=%.2f)\n",
                 static_cast<unsigned long long>(sn), s_idle, s_wait, s_rend, s_blit,
                 static_cast<unsigned long long>(fn), f_idle, f_wait, f_rend, f_blit);
         }
@@ -14887,7 +14917,7 @@ static void write_wave_b_stats_file() noexcept {
             const uint64_t fl_n  = g_e69_flushes.load(std::memory_order_relaxed);
             const uint64_t fl_us = g_e69_flush_us_sum.load(std::memory_order_relaxed);
             const double fl_ms   = fl_n ? (static_cast<double>(fl_us) / (static_cast<double>(fl_n) * 1000.0)) : 0.0;
-            std::fprintf(f, "e69_120fps_pacer: target_us=%llu mon_hz=%u dirty_marks=%llu flushes=%llu avg_flush_ms=%.2f skip_clean=%llu msgs(mouse=%llu m800c=%llu wt=%llu ptr=%llu tmr=%llu oth=%llu last_oth=0x%X) | nonpb_pwtimers(le10=%llu 11_20=%llu 21_40=%llu gt40=%llu)\n",
+            tsink_printf(f, "e69_120fps_pacer: target_us=%llu mon_hz=%u dirty_marks=%llu flushes=%llu avg_flush_ms=%.2f skip_clean=%llu msgs(mouse=%llu m800c=%llu wt=%llu ptr=%llu tmr=%llu oth=%llu last_oth=0x%X) | nonpb_pwtimers(le10=%llu 11_20=%llu 21_40=%llu gt40=%llu)\n",
                 static_cast<unsigned long long>(target_us), mon_hz,
                 static_cast<unsigned long long>(g_e69_dirty_marks.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(fl_n), fl_ms,
@@ -14904,7 +14934,7 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(g_nonpb_pwtimer_21_40.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_nonpb_pwtimer_gt40.load(std::memory_order_relaxed)));
         }
-        std::fprintf(f, "e70_viewport_areabox_scanline: calls=%llu pixels=%llu edge_px=%llu oob_tiles=%llu fallbacks=%llu rej_mask=0x%X last_flt=%d | e26_nearest_live=%llu\n",
+        tsink_printf(f, "e70_viewport_areabox_scanline: calls=%llu pixels=%llu edge_px=%llu oob_tiles=%llu fallbacks=%llu rej_mask=0x%X last_flt=%d | e26_nearest_live=%llu\n",
             static_cast<unsigned long long>(g_vp_areabox_scanline.calls()),
             static_cast<unsigned long long>(g_vp_areabox_scanline.pixels()),
             static_cast<unsigned long long>(g_vp_areabox_scanline.edge_pixels()),
@@ -14913,7 +14943,7 @@ static void write_wave_b_stats_file() noexcept {
             g_vp_areabox_scanline.reject_mask(),
             g_vp_areabox_scanline.last_reject_filter(),
             static_cast<unsigned long long>(g_vp_nearest_live_calls.load(std::memory_order_relaxed)));
-        std::fprintf(f, "e70b_viewport_areabox_downscale: calls=%llu pixels=%llu edge_px=%llu oob_tiles=%llu fallbacks=%llu rej_mask=0x%X flt=%d..%d last_rej_flt=%d\n",
+        tsink_printf(f, "e70b_viewport_areabox_downscale: calls=%llu pixels=%llu edge_px=%llu oob_tiles=%llu fallbacks=%llu rej_mask=0x%X flt=%d..%d last_rej_flt=%d\n",
             static_cast<unsigned long long>(g_vp_areabox_downscale.calls()),
             static_cast<unsigned long long>(g_vp_areabox_downscale.pixels()),
             static_cast<unsigned long long>(g_vp_areabox_downscale.edge_pixels()),
@@ -14928,7 +14958,7 @@ static void write_wave_b_stats_file() noexcept {
             const double p71 = h71 ? (static_cast<double>(g_e71_prep_us.load(std::memory_order_relaxed))   / (static_cast<double>(h71) * 1000.0)) : 0.0;
             const double c71 = h71 ? (static_cast<double>(g_e71_copy_us.load(std::memory_order_relaxed))   / (static_cast<double>(h71) * 1000.0)) : 0.0;
             const double b71 = h71 ? (static_cast<double>(g_e71_bitblt_us.load(std::memory_order_relaxed)) / (static_cast<double>(h71) * 1000.0)) : 0.0;
-            std::fprintf(f, "e71_viewport_fast_blit: hits=%llu prep=%.2fms copy=%.2fms bitblt=%.2fms total=%.2fms | skip_scale=%llu last_scale=%.3f aborts=%llu\n",
+            tsink_printf(f, "e71_viewport_fast_blit: hits=%llu prep=%.2fms copy=%.2fms bitblt=%.2fms total=%.2fms | skip_scale=%llu last_scale=%.3f aborts=%llu\n",
                 static_cast<unsigned long long>(h71), p71, c71, b71, p71 + c71 + b71,
                 static_cast<unsigned long long>(g_e71_skip_scale.load(std::memory_order_relaxed)),
                 static_cast<double>(g_e71_last_scale_milli.load(std::memory_order_relaxed)) / 1000.0,
@@ -14970,7 +15000,7 @@ static void write_wave_b_stats_file() noexcept {
                 const double ar_c   = n ? (static_cast<double>(b.area_off_calls.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
                 const double ch_f   = n ? (static_cast<double>(b.comp_hits.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
                 const double cm_f   = n ? (static_cast<double>(b.comp_misses.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
-                std::fprintf(f, "v3736_render_ms_%s(n=%llu tot=%.2f cpu=%.2f): pfor(c=%.1f cmp=%.2f near=%.2f bil=%.2f box=%.2f mix=%.2f oth=%.2f/0x%llX) top(cmp=%.2f vp=%.2f) mt(clr=%.2f cmpr=%.2f fill=%.2f copy=%.2f) resamp(bil=%.1f/%.2f area=%.1f/%.2f) ov(c=%.1f %.2f) resid=%.2f | cache/f(h=%.1f m=%.1f)\n",
+                tsink_printf(f, "v3736_render_ms_%s(n=%llu tot=%.2f cpu=%.2f): pfor(c=%.1f cmp=%.2f near=%.2f bil=%.2f box=%.2f mix=%.2f oth=%.2f/0x%llX) top(cmp=%.2f vp=%.2f) mt(clr=%.2f cmpr=%.2f fill=%.2f copy=%.2f) resamp(bil=%.1f/%.2f area=%.1f/%.2f) ov(c=%.1f %.2f) resid=%.2f | cache/f(h=%.1f m=%.1f)\n",
                     bi == 0 ? "all" : "full",
                     static_cast<unsigned long long>(n), tot, rcpu,
                     pfor_c, p_cmp, p_nr, p_bil, p_box, p_mix, p_oth,
@@ -14983,7 +15013,7 @@ static void write_wave_b_stats_file() noexcept {
                     const double ux_c = n ? (static_cast<double>(b.ux_draw_calls.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
                     const double dy_c = n ? (static_cast<double>(b.dyncast_calls.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
                     const double iv_c = n ? (static_cast<double>(b.inv_pt_calls.load(std::memory_order_relaxed)) / static_cast<double>(n)) : 0.0;
-                    std::fprintf(f, "v3741_resid_full: gdi_txt=%.1f/%.2fms blk_top=%.1f/%.2fms slab_lk=%.1f/%.2fms ux_draw=%.1f/%.2fms dyncast=%.1f/%.2fms inv_pt=%.1f/%.2fms rem_resid=%.2fms\n",
+                    tsink_printf(f, "v3741_resid_full: gdi_txt=%.1f/%.2fms blk_top=%.1f/%.2fms slab_lk=%.1f/%.2fms ux_draw=%.1f/%.2fms dyncast=%.1f/%.2fms inv_pt=%.1f/%.2fms rem_resid=%.2fms\n",
                         gt_c, gtxt, bt_c, blkt, sl_c, slbl, ux_c, uxdr, dy_c, dync, iv_c, invp, resid);
                 }
             }
@@ -15010,7 +15040,7 @@ static void write_wave_b_stats_file() noexcept {
             const uint64_t ucnt = g_e71_unique_frames.load(std::memory_order_relaxed);
             const uint64_t dcnt = g_e71_dup_frames.load(std::memory_order_relaxed);
             const double dup_pct = (ucnt + dcnt > 0) ? (100.0 * static_cast<double>(dcnt) / static_cast<double>(ucnt + dcnt)) : 0.0;
-            std::fprintf(f, "v3737_unique_fps: unique_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps uniq=%llu dup=%llu dup_pct=%.1f%%) | med_brush(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps)\n",
+            tsink_printf(f, "v3737_unique_fps: unique_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps uniq=%llu dup=%llu dup_pct=%.1f%%) | med_brush(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps)\n",
                 ufn, uf50, (uf50 > 0.05 ? 1000.0 / uf50 : 0.0), uf90, (uf90 > 0.05 ? 1000.0 / uf90 : 0.0),
                 static_cast<unsigned long long>(ucnt), static_cast<unsigned long long>(dcnt), dup_pct,
                 mbn, mb50, (mb50 > 0.05 ? 1000.0 / mb50 : 0.0), mb90, (mb90 > 0.05 ? 1000.0 / mb90 : 0.0));
@@ -15020,7 +15050,7 @@ static void write_wave_b_stats_file() noexcept {
             const uint32_t wtn = calc_pct128(g_in_wintab.ring, wt50, wt90);
             const uint32_t ptn = calc_pct128(g_in_ptr.ring, pt50, pt90);
             const uint32_t m2n = calc_pct128(g_in_8002.ring, m250, m290);
-            std::fprintf(f, "v3737_input_fps: mouse_drag(c=%llu n=%u p50=%.2fms/%.0fHz p90=%.2fms) | wintab(c=%llu n=%u p50=%.2fms/%.0fHz p90=%.2fms) | ptr(c=%llu n=%u p50=%.2fms/%.0fHz) | m8002(c=%llu n=%u p50=%.2fms/%.0fHz p90=%.2fms)\n",
+            tsink_printf(f, "v3737_input_fps: mouse_drag(c=%llu n=%u p50=%.2fms/%.0fHz p90=%.2fms) | wintab(c=%llu n=%u p50=%.2fms/%.0fHz p90=%.2fms) | ptr(c=%llu n=%u p50=%.2fms/%.0fHz) | m8002(c=%llu n=%u p50=%.2fms/%.0fHz p90=%.2fms)\n",
                 static_cast<unsigned long long>(g_in_mouse_drag.count.load(std::memory_order_relaxed)), mdn, md50, (md50 > 0.05 ? 1000.0 / md50 : 0.0), md90,
                 static_cast<unsigned long long>(g_in_wintab.count.load(std::memory_order_relaxed)), wtn, wt50, (wt50 > 0.05 ? 1000.0 / wt50 : 0.0), wt90,
                 static_cast<unsigned long long>(g_in_ptr.count.load(std::memory_order_relaxed)), ptn, pt50, (pt50 > 0.05 ? 1000.0 / pt50 : 0.0),
@@ -15032,13 +15062,13 @@ static void write_wave_b_stats_file() noexcept {
                     return sn ? (static_cast<double>(a.load(std::memory_order_relaxed)) / (static_cast<double>(sn) * 1000.0)) : 0.0;
                 };
                 const double im = sn ? (static_cast<double>(sb.in_msgs.load(std::memory_order_relaxed)) / static_cast<double>(sn)) : 0.0;
-                std::fprintf(f, "v3737_idle_%s(n=%llu): wait_in=%.2f proc_in=%.2f(cpu=%.2f) wait_paint=%.2f render=%.2f blit=%.2f in_msgs/f=%.1f\n",
+                tsink_printf(f, "v3737_idle_%s(n=%llu): wait_in=%.2f proc_in=%.2f(cpu=%.2f) wait_paint=%.2f render=%.2f blit=%.2f in_msgs/f=%.1f\n",
                     tag, static_cast<unsigned long long>(sn),
                     sm(sb.wait_in_us), sm(sb.proc_in_us), sm(sb.proc_in_cpu_us), sm(sb.wait_paint_us), sm(sb.render_us), sm(sb.blit_us), im);
             };
             print_split("full", g_split_full);
             print_split("med",  g_split_med);
-            std::fprintf(f, "v3737_dirty_trig: mouse=%llu wt=%llu ptr=%llu m8002=%llu tmr=%llu oth=%llu last_oth=0x%X\n",
+            tsink_printf(f, "v3737_dirty_trig: mouse=%llu wt=%llu ptr=%llu m8002=%llu tmr=%llu oth=%llu last_oth=0x%X\n",
                 static_cast<unsigned long long>(g_trig_mouse.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_trig_wt.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(g_trig_ptr.load(std::memory_order_relaxed)),
@@ -15096,7 +15126,7 @@ static void write_wave_b_stats_file() noexcept {
                     }
                 }
             }
-            std::fprintf(f, "v3737_dwm_win: canvas=0x%llX cli=%ldx%ld style=0x%llX ex=0x%llX | dwm(hz=%.1f cRef=%llu disp=%llu drop=%llu) | csp_wins(tot=%d hi120=%d lo=%d min_hz=%u)\n",
+            tsink_printf(f, "v3737_dwm_win: canvas=0x%llX cli=%ldx%ld style=0x%llX ex=0x%llX | dwm(hz=%.1f cRef=%llu disp=%llu drop=%llu) | csp_wins(tot=%d hi120=%d lo=%d min_hz=%u)\n",
                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ch)),
                 crc.right - crc.left, crc.bottom - crc.top,
                 static_cast<unsigned long long>(st_w), static_cast<unsigned long long>(ex_w),
@@ -15110,7 +15140,7 @@ static void write_wave_b_stats_file() noexcept {
                 const uint64_t e71n = g_e71_hits.load(std::memory_order_relaxed);
                 const double ch_pct = to_t ? (100.0 * static_cast<double>(ch_t) / static_cast<double>(to_t)) : 0.0;
                 const double avg_bc = e71n ? (static_cast<double>(g_e71_blt_calls_sum.load(std::memory_order_relaxed)) / static_cast<double>(e71n)) : 0.0;
-                std::fprintf(f, "v3738_diff_blit: modes(zero_skip=%llu partial=%llu bbox=%llu full=%llu) bypass(epoch=%llu dirty=%llu clip=%llu fg=%llu tout=%llu motion=%llu) changed_tiles=%.1f%% avg_blts=%.2f\n",
+                tsink_printf(f, "v3738_diff_blit: modes(zero_skip=%llu partial=%llu bbox=%llu full=%llu) bypass(epoch=%llu dirty=%llu clip=%llu fg=%llu tout=%llu motion=%llu) changed_tiles=%.1f%% avg_blts=%.2f\n",
                     static_cast<unsigned long long>(g_e71_zero_skip.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_e71_partial_span.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_e71_bbox_blt.load(std::memory_order_relaxed)),
@@ -15127,7 +15157,7 @@ static void write_wave_b_stats_file() noexcept {
                 const uint32_t eun = calc_pct128(g_exact_uniq_ring, eu50, eu90);
                 const uint32_t epn = calc_pct128(g_exact_pan_ring,  ep50, ep90);
                 const uint32_t ern = calc_pct128(g_exact_part_ring, er50, er90);
-                std::fprintf(f, "v3738_exact_fps: uniq_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps) | pan_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps) | part_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps)\n",
+                tsink_printf(f, "v3738_exact_fps: uniq_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps) | pan_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps) | part_full(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps)\n",
                     eun, eu50, (eu50 > 0.05 ? 1000.0 / eu50 : 0.0), eu90, (eu90 > 0.05 ? 1000.0 / eu90 : 0.0),
                     epn, ep50, (ep50 > 0.05 ? 1000.0 / ep50 : 0.0), ep90, (ep90 > 0.05 ? 1000.0 / ep90 : 0.0),
                     ern, er50, (er50 > 0.05 ? 1000.0 / er50 : 0.0), er90, (er90 > 0.05 ? 1000.0 / er90 : 0.0));
@@ -15138,7 +15168,7 @@ static void write_wave_b_stats_file() noexcept {
                         return sn ? (static_cast<double>(a.load(std::memory_order_relaxed)) / (static_cast<double>(sn) * 1000.0)) : 0.0;
                     };
                     const double im = sn ? (static_cast<double>(sl.in_msgs.load(std::memory_order_relaxed)) / static_cast<double>(sn)) : 0.0;
-                    std::fprintf(f, "v3738_slow_%s(n=%llu gap=%.2f): wait_in=%.2f proc_in=%.2f(cpu=%.2f) wait_paint=%.2f render=%.2f blit=%.2f in_msgs/f=%.1f\n",
+                    tsink_printf(f, "v3738_slow_%s(n=%llu gap=%.2f): wait_in=%.2f proc_in=%.2f(cpu=%.2f) wait_paint=%.2f render=%.2f blit=%.2f in_msgs/f=%.1f\n",
                         tag, static_cast<unsigned long long>(sn), sm(sl.gap_us),
                         sm(sl.wait_in_us), sm(sl.proc_in_us), sm(sl.proc_in_cpu_us), sm(sl.wait_paint_us), sm(sl.render_us), sm(sl.blit_us), im);
                 };
@@ -15152,7 +15182,7 @@ static void write_wave_b_stats_file() noexcept {
                 auto sd_max = [](const SlowDispatchCat& c) -> double {
                     return static_cast<double>(c.max_us.load(std::memory_order_relaxed)) / 1000.0;
                 };
-                std::fprintf(f, "v3738_slow_dispatch(>0.5ms cpu-busy): mouse(n=%llu avg=%.2f max=%.2f) wt(n=%llu avg=%.2f max=%.2f) m8002(n=%llu avg=%.2f max=%.2f) tmr(n=%llu avg=%.2f max=%.2f last=0x%llX/%.2fms) ncpaint(n=%llu avg=%.2f max=%.2f last=0x%llX/%.2fms) oth(n=%llu avg=%.2f max=%.2f last=0x%X/%.2fms)\n",
+                tsink_printf(f, "v3738_slow_dispatch(>0.5ms cpu-busy): mouse(n=%llu avg=%.2f max=%.2f) wt(n=%llu avg=%.2f max=%.2f) m8002(n=%llu avg=%.2f max=%.2f) tmr(n=%llu avg=%.2f max=%.2f last=0x%llX/%.2fms) ncpaint(n=%llu avg=%.2f max=%.2f last=0x%llX/%.2fms) oth(n=%llu avg=%.2f max=%.2f last=0x%X/%.2fms)\n",
                     static_cast<unsigned long long>(g_sdisp_mouse.n.load(std::memory_order_relaxed)), sd_avg(g_sdisp_mouse), sd_max(g_sdisp_mouse),
                     static_cast<unsigned long long>(g_sdisp_wt.n.load(std::memory_order_relaxed)),    sd_avg(g_sdisp_wt),    sd_max(g_sdisp_wt),
                     static_cast<unsigned long long>(g_sdisp_8002.n.load(std::memory_order_relaxed)),  sd_avg(g_sdisp_8002),  sd_max(g_sdisp_8002),
@@ -15165,7 +15195,7 @@ static void write_wave_b_stats_file() noexcept {
                     static_cast<unsigned long long>(g_sdisp_oth.n.load(std::memory_order_relaxed)),   sd_avg(g_sdisp_oth),   sd_max(g_sdisp_oth),
                     g_sdisp_last_oth_msg.load(std::memory_order_relaxed),
                     static_cast<double>(g_sdisp_last_oth_us.load(std::memory_order_relaxed)) / 1000.0);
-                std::fprintf(f, "v3740_diag: out_resamp(bil=%llu/%.2fms area=%llu/%.2fms) blit_rects(full=%d,%d:%dx%d med=%d,%d:%dx%d)\n",
+                tsink_printf(f, "v3740_diag: out_resamp(bil=%llu/%.2fms area=%llu/%.2fms) blit_rects(full=%d,%d:%dx%d med=%d,%d:%dx%d)\n",
                     static_cast<unsigned long long>(g_outside_bil_calls.load(std::memory_order_relaxed)),
                     static_cast<double>(g_outside_bil_us.load(std::memory_order_relaxed)) / 1000.0,
                     static_cast<unsigned long long>(g_outside_area_calls.load(std::memory_order_relaxed)),
@@ -15182,7 +15212,7 @@ static void write_wave_b_stats_file() noexcept {
                 const double r72_all = t72 ? (static_cast<double>(g_e72_present_us.load(std::memory_order_relaxed)) / (static_cast<double>(t72) * 1000.0)) : 0.0;
                 const double c72_lg  = l72 ? (static_cast<double>(g_e72_large_copy_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
                 const double r72_lg  = l72 ? (static_cast<double>(g_e72_large_pres_us.load(std::memory_order_relaxed)) / (static_cast<double>(l72) * 1000.0)) : 0.0;
-                std::fprintf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ln_merge=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f | fps_details: gpu=%llu cpu=%llu fit_fail=%llu inval=%llu cpu_trips=%llu cpu_us=%llu cpu_fills=%llu txt_cache=%llu/%llu\n",
+                tsink_printf(f, "e72_d3d11_flip: active=0x%llX dcHz=%.1f large=%llu(copy=%.2fms pres=%.2fms tot=%.2fms) small=%llu all(prep=%.2fms copy=%.2fms pres=%.2fms) full_syncs=%llu gdi_ovr=%llu aborts=%llu fail=%u/0x%X | e72v2_gpu_vp: calls=%llu elig=%llu pres=%llu up=%llu lines=%llu(ov_clr=%llu ov_cmp=%llu ov_ln=%llu ln_merge=%llu ov_fill=%llu ov_txt=%llu ov_miss=%llu r_sk=%llu st_grd=%llu) ready=%d rej=0x%X dpi=%.3f | fps_details: gpu=%llu cpu=%llu fit_fail=%llu inval=%llu cpu_trips=%llu cpu_us=%llu cpu_fills=%llu txt_cache=%llu/%llu\n",
                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_d3d11_presenter.active_hwnd())),
                     g_d3d11_presenter.query_dcomp_hz(),
                     static_cast<unsigned long long>(l72), c72_lg, r72_lg, c72_lg + r72_lg,
@@ -15223,23 +15253,23 @@ static void write_wave_b_stats_file() noexcept {
                     const uint64_t tu = g_topdown_tracer.unique_count();
                     const uint64_t td = g_topdown_tracer.dup_count();
                     const double tdup = (tu + td > 0) ? (100.0 * static_cast<double>(td) / static_cast<double>(tu + td)) : 0.0;
-                    std::fprintf(f, "v3742_topdown: frames=%u uniq=%llu dup=%llu(%.1f%%) uniq_vp_fps(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps)\n",
+                    tsink_printf(f, "v3742_topdown: frames=%u uniq=%llu dup=%llu(%.1f%%) uniq_vp_fps(n=%u p50=%.2fms/%.1ffps p90=%.2fms/%.1ffps)\n",
                         g_topdown_tracer.total_frames(),
                         static_cast<unsigned long long>(tu), static_cast<unsigned long long>(td), tdup,
                         td_un, td_p50, (td_p50 > 0.05 ? 1000.0 / td_p50 : 0.0),
                         td_p90, (td_p90 > 0.05 ? 1000.0 / td_p90 : 0.0));
-                    std::fprintf(f, "e41v3_sparse: hits=%llu fallbacks=%llu tiles_skipped=%llu tiles_blended=%llu\n",
+                    tsink_printf(f, "e41v3_sparse: hits=%llu fallbacks=%llu tiles_skipped=%llu tiles_blended=%llu\n",
                         static_cast<unsigned long long>(g_canvas_mt.e41v2_sparse_hits()),
                         static_cast<unsigned long long>(g_canvas_mt.e41v2_fallbacks()),
                         static_cast<unsigned long long>(g_canvas_mt.e41v2_tiles_skipped()),
                         static_cast<unsigned long long>(g_canvas_mt.e41v2_tiles_blended()));
-                    std::fprintf(f, "e73_guide_cache: hits=%llu misses=%llu layers_skipped=%llu layers_replayed=%llu weak_aborts=%llu\n",
+                    tsink_printf(f, "e73_guide_cache: hits=%llu misses=%llu layers_skipped=%llu layers_replayed=%llu weak_aborts=%llu\n",
                         static_cast<unsigned long long>(g_guide_layer_cache.hits()),
                         static_cast<unsigned long long>(g_guide_layer_cache.misses()),
                         static_cast<unsigned long long>(g_guide_layer_cache.layers_skipped()),
                         static_cast<unsigned long long>(g_guide_layer_cache.layers_replayed()),
                         static_cast<unsigned long long>(g_guide_layer_cache.weak_aborts()));
-                    std::fprintf(f, "e74_stylus_uncap: calls=%llu unthrottled=%llu heavy_paced=%llu raw_dup_ts=%llu | e75_ruler: def=%llu fl=%llu chrome_def=%llu fl=%llu | e69v4_defer: def=%llu vbl=%llu rel=%llu | e76_prop: lk=%llu emp=%llu tr=%llu col_h=%llu col_m=%llu | slab_zero: calls=%llu mb=%.1f skip=%llu saved_mb=%.1f e27v3_sk=%llu e27v3_mb=%.1f | e15v17_sub=%llu(try=%llu anc=%u rej=0x%X unc=0x%X) | e39_clean: clr_sk=%llu cmp_sk=%llu | lt_new: lt256=%llu ge256=%llu def=%llu\n",
+                    tsink_printf(f, "e74_stylus_uncap: calls=%llu unthrottled=%llu heavy_paced=%llu raw_dup_ts=%llu | e75_ruler: def=%llu fl=%llu chrome_def=%llu fl=%llu | e69v4_defer: def=%llu vbl=%llu rel=%llu | e76_prop: lk=%llu emp=%llu tr=%llu col_h=%llu col_m=%llu | slab_zero: calls=%llu mb=%.1f skip=%llu saved_mb=%.1f e27v3_sk=%llu e27v3_mb=%.1f | e15v17_sub=%llu(try=%llu anc=%u rej=0x%X unc=0x%X) | e39_clean: clr_sk=%llu cmp_sk=%llu | lt_new: lt256=%llu ge256=%llu def=%llu\n",
                         static_cast<unsigned long long>(g_stylus_uncapper.calls()),
                         static_cast<unsigned long long>(g_stylus_uncapper.unthrottled()),
                         static_cast<unsigned long long>(g_stylus_uncapper.heavy_paced()),
@@ -15272,7 +15302,7 @@ static void write_wave_b_stats_file() noexcept {
                         static_cast<unsigned long long>(g_diag_lt_lt256.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(g_diag_lt_ge256.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(g_diag_lt_def_fill.load(std::memory_order_relaxed)));
-                    std::fprintf(f, "e69v5_post: flushes=%llu drain_sk=%llu | e74v2_wt_bridge: pkts=%llu cal=%d(n=%u err=%.1fpx sx=%.4f sy=%.4f) synth=%llu drop=%llu | e77_tl_col: h=%llu m=%llu | e78_find_tr: h=%llu m=%llu | e79_ly_col: h=%llu m=%llu | e80_tl_ov: th=%llu rh=%llu b=%llu neg=%llu(%d,%d) dm=%llu(%d) sl=%llu sm=%llu cx=%llu\n",
+                    tsink_printf(f, "e69v5_post: flushes=%llu drain_sk=%llu | e74v2_wt_bridge: pkts=%llu cal=%d(n=%u err=%.1fpx sx=%.4f sy=%.4f) synth=%llu drop=%llu | e77_tl_col: h=%llu m=%llu | e78_find_tr: h=%llu m=%llu | e79_ly_col: h=%llu m=%llu | e80_tl_ov: th=%llu rh=%llu b=%llu neg=%llu(%d,%d) dm=%llu(%d) sl=%llu sm=%llu cx=%llu\n",
                         static_cast<unsigned long long>(g_e69_post_disp_flushes.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(g_e69_drain_skips_total.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(g_wt_motion_bridge.pkts_peeked()),
@@ -15305,13 +15335,14 @@ static void write_wave_b_stats_file() noexcept {
                         uint64_t sp_tot = 0ULL;
                         uint32_t sp_max_us = 0u;
                         const uint32_t sp_n = g_freeze_spikes.snapshot(sp, 8u, sp_tot, sp_max_us);
-                        std::fprintf(f, "v3760_freeze_spikes(>=50ms): total=%llu max=%.1fms e24_slow50=%llu(max=%.1fms)",
+                        tsink_printf(f, "v3760_freeze_spikes(>=50ms): total=%llu max=%.1fms e24_slow50=%llu(max=%.1fms) modal_suppressed=%llu",
                             static_cast<unsigned long long>(sp_tot),
                             static_cast<double>(sp_max_us) / 1000.0,
                             static_cast<unsigned long long>(e24_slow_waits_50ms().load(std::memory_order_relaxed)),
-                            static_cast<double>(e24_max_wait_us().load(std::memory_order_relaxed)) / 1000.0);
+                            static_cast<double>(e24_max_wait_us().load(std::memory_order_relaxed)) / 1000.0,
+                            static_cast<unsigned long long>(g_freeze_spikes.suppressed_modal()));
                         for (uint32_t i = 0; i < sp_n; ++i) {
-                            std::fprintf(f, " | [t=%llu %s msg=0x%X wp=0x%llX w=%.1f c=%.1f]",
+                            tsink_printf(f, " | [t=%llu %s msg=0x%X wp=0x%llX w=%.1f c=%.1f]",
                                 static_cast<unsigned long long>(sp[i].tick_ms),
                                 FreezeSpikeRing::phase_name(sp[i].phase),
                                 sp[i].msg_id,
@@ -15319,9 +15350,9 @@ static void write_wave_b_stats_file() noexcept {
                                 static_cast<double>(sp[i].wall_us) / 1000.0,
                                 static_cast<double>(sp[i].cpu_us) / 1000.0);
                         }
-                        std::fprintf(f, "\n");
+                        tsink_printf(f, "\n");
                     }
-                    std::fprintf(f,
+                    tsink_printf(f,
                         "v3762_wt_prox_guard: active=%d stale_ms=%u rec_dn=%llu rec_mv=%llu "
                         "skip(fresh=%llu pendn=%llu qwt=%llu extra=%llu) last(age=%ums flags=0x%X)\n",
                         g_wt_prox_guard.is_active() ? 1 : 0,
@@ -15336,7 +15367,7 @@ static void write_wave_b_stats_file() noexcept {
                         g_wt_prox_guard.last_rec_flags());
                     {
                         const auto& tv = g_tl_view_memory.stats();
-                        std::fprintf(f,
+                        tsink_printf(f,
                             "tl_view_memory: on=%d slots=%llu saves=%llu restores=%llu (zoom=%llu scroll=%llu clamp=%llu) "
                             "adopts=%llu no_tl=%llu dis_skip=%llu purges=%llu seh=%llu\n",
                             (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled && g_cfg_ext.exp_remember_timeline_view) ? 1 : 0,
@@ -15352,17 +15383,28 @@ static void write_wave_b_stats_file() noexcept {
                             static_cast<unsigned long long>(tv.purges.load(std::memory_order_relaxed)),
                             static_cast<unsigned long long>(tv.seh_faults.load(std::memory_order_relaxed)));
                     }
-                    LARGE_INTEGER qf{};
-                    QueryPerformanceFrequency(&qf);
-                    g_topdown_tracer.maybe_flush_log(paths::topdown_trace_u8(),
-                        (qf.QuadPart > 0) ? static_cast<uint64_t>(qf.QuadPart) : 10000000ULL, false);
-                    g_slow_pin_rec.maybe_flush_log(paths::slow_pin_trace_u8(), false);
-                    g_tool_switch_trace.flush_if_dirty(false);
-                    ExpandedAutoActionsEngine::flush_pending_action_logs();
+                    if (f.to_file) {   // file path only: memory emits must not flush or reset anything
+                        LARGE_INTEGER qf{};
+                        QueryPerformanceFrequency(&qf);
+                        g_topdown_tracer.maybe_flush_log(paths::topdown_trace_u8(),
+                            (qf.QuadPart > 0) ? static_cast<uint64_t>(qf.QuadPart) : 10000000ULL, false);
+                        g_slow_pin_rec.maybe_flush_log(paths::slow_pin_trace_u8(), false);
+                        g_tool_switch_trace.flush_if_dirty(false);
+                        ExpandedAutoActionsEngine::flush_pending_action_logs();
+                    }
                 }
             }
         }
-        std::fclose(f);
+    }
+}
+
+static void write_wave_b_stats_file() noexcept {
+    FILE* fp = nullptr;
+    paths::ensure_log_dir();
+    if (_wfopen_s(&fp, paths::wave_b_stats_path(), L"w") == 0 && fp) {
+        TextSink f = make_file_sink(fp);
+        emit_wave_b_stats(f);
+        std::fclose(fp);
     }
 }
 
@@ -15379,8 +15421,9 @@ static DWORD WINAPI wave_b_async_flush_proc(LPVOID) {
 }
 
 static void flush_wave_b_stats_log(bool force) noexcept {
-    if (!g_cfg.enable_stats && !force) return;
     const uint64_t now = GetTickCount64();
+    bug_report_maybe_sample(now);            // own 10 s throttle; independent of enable_stats (works in release)
+    if (!g_cfg.enable_stats && !force) return;
     if (!force) {
         if (g_wave_b_deactivated.load(std::memory_order_relaxed)) return;
         const uint64_t prev = g_wave_b_last_flush_ms.load(std::memory_order_relaxed);
@@ -15395,6 +15438,659 @@ static void flush_wave_b_stats_log(bool force) noexcept {
     }
     g_wave_b_last_flush_ms.store(now, std::memory_order_relaxed);
     write_wave_b_stats_file();
+}
+
+// ============================================================================
+// v1.0.3 BUG REPORTS & LOGS glue: recorder plumbing, 10 s telemetry sampler, save flow, panel callbacks.
+// Everything here is per generation; the recorder block itself is process-lifetime (bug_report_log.hpp).
+// ============================================================================
+enum class BugUiPhase : uint8_t { Idle, Preparing, DialogOpen, Saving, Saved, SavedFallback, Cancelled, Failed, Refused };
+
+struct BugReportSaveJob {
+    uint64_t                  click_tick = 0, click_ft = 0;
+    SYSTEMTIME                click_local{};
+    bug_report::Window        window = bug_report::Window::Min5;
+    HANDLE                    built_evt = nullptr;      // manual-reset; set when `report` is final
+    std::string               report;
+    bool                      refused = false;          // sanitizer could not make it safe: nothing is written
+    bool                      failed  = false;          // build threw (out of memory): nothing is written
+    bug_report::BuildStats    stats{};
+    bug_report::DialogResult  dialog = bug_report::DialogResult::Unavailable;
+    std::wstring              chosen;
+    std::atomic<bool>         cancelled{false};
+    ~BugReportSaveJob() { if (built_evt) CloseHandle(built_evt); }
+};
+
+struct BugReportUiState {
+    SRWLOCK                            lock = SRWLOCK_INIT;
+    BugUiPhase                         phase = BugUiPhase::Idle;
+    bug_report::Window                 window = bug_report::Window::Min5;
+    std::wstring                       last_saved_path;
+    uint64_t                           last_bytes = 0;
+    DWORD                              last_error = 0;
+    std::shared_ptr<BugReportSaveJob>  job;
+    UINT_PTR                           dialog_timer = 0;
+};
+
+static BugReportUiState      g_bug_ui;
+static bug_report::Tunables  g_bug_tun;
+static std::atomic<uint64_t> g_bug_snap_last_ms{0};
+static std::atomic<bool>     g_bug_snap_busy{false};
+static std::atomic<uint64_t> g_bug_snap_interval_ms{10000ULL};
+
+static SRWLOCK               g_bug_tun_lock = SRWLOCK_INIT;   // INI reload (flusher) vs save jobs (pool threads)
+
+static void bug_report_apply_tunables() noexcept {
+    const bug_report::Tunables t = bug_report::Tunables::load(resolve_ini_path());
+    AcquireSRWLockExclusive(&g_bug_tun_lock);
+    g_bug_tun = t;
+    ReleaseSRWLockExclusive(&g_bug_tun_lock);
+    g_bug_snap_interval_ms.store(static_cast<uint64_t>(t.snapshot_interval_sec) * 1000ULL, std::memory_order_relaxed);
+    bug_report::set_recorder_enabled(t.recorder);
+}
+
+static bug_report::Tunables bug_report_tunables() noexcept {
+    AcquireSRWLockShared(&g_bug_tun_lock);
+    const bug_report::Tunables t = g_bug_tun;
+    ReleaseSRWLockShared(&g_bug_tun_lock);
+    return t;
+}
+
+static void bug_report_on_freeze_spike(const FreezeSpikeEntry& e) noexcept {
+    bug_report::SpikeRecord sp{};
+    sp.tick_ms = e.tick_ms;
+    sp.wparam  = static_cast<uint64_t>(e.wparam);
+    sp.msg_id  = e.msg_id;
+    sp.wall_us = e.wall_us;
+    sp.cpu_us  = e.cpu_us;
+    sp.phase   = e.phase;
+    strncpy_s(sp.phase_name, FreezeSpikeRing::phase_name(e.phase), _TRUNCATE);
+    bug_report::record_spike(sp);
+}
+
+// Gen 0: first statement of initialize_once(), before the first log_init. The slot is the first 8 bytes of
+// g_stats_storage.abi_pad (sizeof(TurboStats) unchanged: the hot-reload ABI signature stays identical).
+static_assert(offsetof(PaddedTurboStats, abi_pad) == kTurboStatsBugReportSlotOffset, "bug report slot = start of the stats headroom");
+static void bug_report_init_host() noexcept {
+    bug_report::attach(bug_report::TurboStatsSlot{ turbo_stats_bug_report_slot(&g_stats, sizeof(PaddedTurboStats)) },
+                       g_my_generation, true);
+}
+
+// Gen N: in hot_attach_impl() once g_p_stats points at Gen 0's shared stats (capacity from the host context).
+static void bug_report_init_hot(uint32_t gen, size_t stats_cap_bytes) noexcept {
+    bug_report::attach(bug_report::TurboStatsSlot{ turbo_stats_bug_report_slot(&g_stats, stats_cap_bytes) }, gen, false);
+}
+
+// Formats both emitters through the kSnapKeys line filter into `buf` (memory only, no disk writes).
+static void bug_report_emit_filtered(char* buf, size_t cap, size_t& out_len, bool& out_trunc) noexcept {
+    LineFilterSink lf(buf, cap, bug_report::kSnapKeys, bug_report::kSnapKeyCount);
+    TextSink s = lf.sink();
+    emit_wave_b_stats(s);
+    emit_stats_snapshot(s, g_stats, kTurboVersionStr);
+    lf.finish();
+    out_len   = lf.len;
+    out_trunc = lf.truncated;
+}
+
+static DWORD WINAPI bug_report_sample_proc(LPVOID) {
+    if (!g_wave_b_deactivated.load(std::memory_order_acquire) && bug_report::recorder_enabled()) {
+        constexpr size_t kCap = bug_report::kSnapSlotBytes - sizeof(bug_report::SnapSlotHeader);
+        std::unique_ptr<char[]> buf(new (std::nothrow) char[kCap]);
+        if (buf) {
+            size_t len = 0;
+            bool trunc = false;
+            bug_report_emit_filtered(buf.get(), kCap, len, trunc);
+            bug_report::store_snapshot(std::string_view(buf.get(), len), GetTickCount64(), bug_report::detail::ft_now(), trunc);
+        }
+    }
+    g_bug_snap_busy.store(false, std::memory_order_release);
+    return 0;
+}
+
+// Hot side: one atomic load and a compare. Independent of enable_stats, so it samples in release builds too.
+static void bug_report_maybe_sample(uint64_t now) noexcept {
+    if (!bug_report::attached() || g_wave_b_deactivated.load(std::memory_order_relaxed)) return;
+    const uint64_t prev = g_bug_snap_last_ms.load(std::memory_order_relaxed);
+    if (prev != 0 && now >= prev && (now - prev) < g_bug_snap_interval_ms.load(std::memory_order_relaxed)) return;
+    uint64_t exp = prev;
+    if (!g_bug_snap_last_ms.compare_exchange_strong(exp, now, std::memory_order_relaxed)) return;
+    if (g_bug_snap_busy.exchange(true, std::memory_order_acq_rel)) return;
+    if (!QueueUserWorkItem(&bug_report_sample_proc, nullptr, WT_EXECUTEDEFAULT)) {
+        g_bug_snap_busy.store(false, std::memory_order_release);
+    }
+}
+
+// Forced sample (GPU reset, Stock Mode toggle, hot-reload attach): same pool path, throttle bypassed.
+// `reason` is always a string literal, never user content.
+static void bug_report_sample_now(const char* reason) noexcept {
+    if (!bug_report::attached() || g_wave_b_deactivated.load(std::memory_order_relaxed)) return;
+    if (reason) bug_report::record_event(bug_report::EvtSrc::Marker, "telemetry sample forced (%s)", reason);
+    g_bug_snap_last_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    if (g_bug_snap_busy.exchange(true, std::memory_order_acq_rel)) return;
+    if (!QueueUserWorkItem(&bug_report_sample_proc, nullptr, WT_EXECUTEDEFAULT)) {
+        g_bug_snap_busy.store(false, std::memory_order_release);
+    }
+}
+
+// Freeze-spike guard + hot-reload deferral while the OS save dialog runs its modal loop.
+struct ScopedUiModalPause {
+    uint64_t t0_ = 0;
+    ScopedUiModalPause() noexcept {
+        t0_ = GetTickCount64();
+        if (auto* b = bug_report::block()) b->modal_depth.fetch_add(1u, std::memory_order_acq_rel);
+        g_freeze_spikes.begin_modal_pause(t0_);
+        bug_report::record_event(bug_report::EvtSrc::Modal, "save dialog open");
+    }
+    ~ScopedUiModalPause() {
+        const uint64_t t1 = GetTickCount64();
+        g_freeze_spikes.end_modal_pause(t1);
+        if (auto* b = bug_report::block()) {
+            b->modal_pauses.fetch_add(1u, std::memory_order_relaxed);
+            b->modal_pause_ms.fetch_add(t1 >= t0_ ? t1 - t0_ : 0ULL, std::memory_order_relaxed);
+            b->suppressed_spikes.store(g_freeze_spikes.suppressed_modal(), std::memory_order_relaxed);
+            b->modal_depth.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+    ScopedUiModalPause(const ScopedUiModalPause&) = delete;
+    ScopedUiModalPause& operator=(const ScopedUiModalPause&) = delete;
+};
+
+static std::string bug_report_read_tail(const wchar_t* path, size_t max_bytes, uint64_t not_before_ft) {
+    std::string out;
+    if (!path || !path[0]) return out;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    FILETIME wt{};
+    LARGE_INTEGER sz{};
+    if (GetFileTime(h, nullptr, nullptr, &wt) && GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+        const uint64_t wft = (static_cast<uint64_t>(wt.dwHighDateTime) << 32) | wt.dwLowDateTime;
+        if (not_before_ft == 0ULL || wft >= not_before_ft) {
+            const uint64_t take = std::min<uint64_t>(static_cast<uint64_t>(sz.QuadPart), max_bytes);
+            LARGE_INTEGER off{};
+            off.QuadPart = sz.QuadPart - static_cast<LONGLONG>(take);
+            if (SetFilePointerEx(h, off, nullptr, FILE_BEGIN)) {
+                out.resize(static_cast<size_t>(take));
+                DWORD got = 0;
+                if (!ReadFile(h, out.data(), static_cast<DWORD>(take), &got, nullptr)) got = 0;
+                out.resize(got);
+                if (take < static_cast<uint64_t>(sz.QuadPart)) {          // start at a whole line
+                    const size_t nl = out.find('\n');
+                    if (nl != std::string::npos) out.erase(0, nl + 1);
+                }
+            }
+        }
+    }
+    CloseHandle(h);
+    return out;
+}
+
+static std::string bug_report_os_desc() {
+    auto read_sz = [](const wchar_t* name) -> std::wstring {
+        wchar_t buf[128]{};
+        DWORD cb = sizeof(buf);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", name, RRF_RT_REG_SZ,
+                         nullptr, buf, &cb) != ERROR_SUCCESS) return std::wstring();
+        return buf;
+    };
+    DWORD ubr = 0;
+    DWORD cb = sizeof(ubr);
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD,
+                 nullptr, &ubr, &cb);
+    std::wstring product = read_sz(L"ProductName");
+    const std::wstring disp  = read_sz(L"DisplayVersion");
+    const std::wstring build = read_sz(L"CurrentBuildNumber");
+    if (_wtoi(build.c_str()) >= 22000 && product.rfind(L"Windows 10", 0) == 0) product.replace(0, 10, L"Windows 11");
+    wchar_t out[256]{};
+    std::swprintf(out, 256, L"%ls %ls build %ls.%lu", product.c_str(), disp.c_str(), build.c_str(), static_cast<unsigned long>(ubr));
+    return bug_report::detail::w2u8(out);
+}
+
+static BOOL CALLBACK bug_report_monitor_enum_proc(HMONITOR hm, HDC, LPRECT, LPARAM lp) {
+    auto* v = reinterpret_cast<std::vector<bug_report::MonitorInfo>*>(lp);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return TRUE;
+    bug_report::MonitorInfo m{};
+    m.w = mi.rcMonitor.right - mi.rcMonitor.left;
+    m.h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+        m.hz = static_cast<int>(dm.dmDisplayFrequency);
+        if (dm.dmPelsWidth > 0 && m.w > 0) m.w = static_cast<int>(dm.dmPelsWidth);
+        if (dm.dmPelsHeight > 0 && m.h > 0) m.h = static_cast<int>(dm.dmPelsHeight);
+    }
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn s_fn = nullptr;
+    static bool s_resolved = false;
+    if (!s_resolved) {
+        s_resolved = true;
+        if (HMODULE sh = LoadLibraryW(L"shcore.dll")) s_fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(sh, "GetDpiForMonitor"));
+    }
+    UINT dx = 96, dy = 96;
+    if (s_fn && SUCCEEDED(s_fn(hm, 0, &dx, &dy)) && dx > 0) m.scale_pct = static_cast<int>((dx * 100u + 48u) / 96u);
+    v->push_back(m);
+    return v->size() < 16 ? TRUE : FALSE;
+}
+
+// Pool thread: system facts, settings, live (unfiltered) telemetry, crash/boot files.
+static bug_report::ReportInputs bug_report_collect_inputs(uint64_t session_start_ft) {
+    bug_report::ReportInputs in;
+    in.turbo_version = kTurboVersionStr;
+#ifdef CSP_TURBO_SINGLE_DLL
+    in.release_build = true;
+#else
+    in.release_build = false;
+#endif
+    in.generation = g_my_generation;
+    {
+        const HostBinaryInfo& host = VersionAndTraceManager::s_host;
+        in.csp_version = host.file_version;
+        in.host_sha_known = host.sha_ok;
+        in.host_sha_match = host.sha_ok && std::strcmp(host.sha256_lower, kExpectedExeSha256) == 0;
+        in.host_sha_prefix12.assign(host.sha256_lower, strnlen(host.sha256_lower, 12));
+    }
+    in.os_desc = bug_report_os_desc();
+    {
+        int r[4]{};
+        char brand[49]{};
+        __cpuid(r, static_cast<int>(0x80000000u));
+        if (static_cast<unsigned>(r[0]) >= 0x80000004u) {
+            for (int i = 0; i < 3; ++i) {
+                __cpuid(r, static_cast<int>(0x80000002u + i));
+                std::memcpy(brand + i * 16, r, 16);
+            }
+        }
+        std::string b = brand;
+        while (!b.empty() && b.front() == ' ') b.erase(b.begin());
+        while (!b.empty() && b.back() == ' ') b.pop_back();
+        in.cpu_brand = b;
+        __cpuidex(r, 7, 0);
+        in.avx2 = (r[1] & (1 << 5)) != 0;
+        in.cpu_threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+                uint32_t cores = 0;
+                for (DWORD off = 0; off < len;) {
+                    auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                    if (e->Size == 0) break;
+                    ++cores;
+                    off += e->Size;
+                }
+                in.cpu_cores = cores;
+            }
+        }
+    }
+    {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+            if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) { in.gpu_name = bug_report::detail::w2u8(dd.DeviceString); break; }
+            dd = DISPLAY_DEVICEW{};
+            dd.cb = sizeof(dd);
+        }
+        const uint64_t vram = g_d3d11_presenter.device_ref().dedicated_vram_bytes;
+        if (vram > 0ULL) { in.gpu_vram_known = true; in.gpu_vram_mb = vram / (1024ULL * 1024ULL); }
+    }
+    {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            in.ram_total_mb = ms.ullTotalPhys / (1024ULL * 1024ULL);
+            in.ram_free_mb  = ms.ullAvailPhys / (1024ULL * 1024ULL);
+        }
+        in.memcheck_limit_mb = g_mem_pressure.last_mem_limit() / (1024ULL * 1024ULL);
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+            in.csp_private_mb = static_cast<uint64_t>(pmc.PrivateUsage) / (1024ULL * 1024ULL);
+        }
+    }
+    EnumDisplayMonitors(nullptr, nullptr, &bug_report_monitor_enum_proc, reinterpret_cast<LPARAM>(&in.monitors));
+    if (const char* lim = detect_external_frame_limiter_module()) { in.ext_limiter = true; in.ext_limiter_module = lim; }
+    in.turbo_live   = g_live_enabled.load(std::memory_order_relaxed);
+    in.cfg_enabled  = g_cfg.enabled;
+    in.toggle_count = g_stats.toggle_count.load(std::memory_order_relaxed);
+    in.enable_stats = g_cfg.enable_stats;
+    in.recorder_enabled = bug_report::recorder_enabled();
+    {
+        std::vector<ConfigKv> live, def;
+        serialize_config_kv(g_cfg, &g_cfg_ext, live);
+        const TurboConfig def_cfg{};
+        const TurboConfigExt def_ext{};
+        serialize_config_kv(def_cfg, &def_ext, def);
+        for (auto& kv : live) in.cfg_live.push_back({ std::move(kv.key), std::move(kv.val), kv.is_string });
+        for (auto& kv : def)  in.cfg_default.push_back({ std::move(kv.key), std::move(kv.val), kv.is_string });
+    }
+    in.tool_rule_count = g_auto_tool.get_rules().size();
+    {
+        StringSinkCtx wctx{ &in.live_wave_b_full, 256u * 1024u, false };
+        TextSink ws = make_string_sink(wctx);
+        emit_wave_b_stats(ws);
+        StringSinkCtx cctx{ &in.live_core_stats_full, 256u * 1024u, false };
+        TextSink cs = make_string_sink(cctx);
+        emit_stats_snapshot(cs, g_stats, kTurboVersionStr);
+        in.live_snapshot_tick = GetTickCount64();
+        in.live_snapshot_ft   = bug_report::detail::ft_now();
+    }
+    in.crash_trace_tail   = bug_report_read_tail(paths::crash_trace_path(), 8u * 1024u, session_start_ft);
+    in.version_trace_tail = bug_report_read_tail(paths::version_trace_path(), 4u * 1024u, 0ULL);
+    if (GetFileAttributesW(paths::boot_guard_path()) != INVALID_FILE_ATTRIBUTES) {
+        in.boot_guard_present = true;
+        std::string g = bug_report_read_tail(paths::boot_guard_path(), 256u, 0ULL);
+        const size_t nl = g.find_first_of("\r\n");
+        if (nl != std::string::npos) g.resize(nl);
+        in.boot_guard_text = g.substr(0, 120);
+    }
+    if (auto* b = bug_report::block()) {
+        in.modal_pauses   = b->modal_pauses.load(std::memory_order_relaxed);
+        in.modal_pause_ms = b->modal_pause_ms.load(std::memory_order_relaxed);
+    }
+    return in;
+}
+
+// Pool thread: capture (frozen at the click instant), build, sanitize, fail-closed post-check.
+static DWORD WINAPI bug_report_build_proc(LPVOID p) {
+    std::unique_ptr<std::shared_ptr<BugReportSaveJob>> holder(static_cast<std::shared_ptr<BugReportSaveJob>*>(p));
+    std::shared_ptr<BugReportSaveJob> job = *holder;
+    LARGE_INTEGER q0{}, q1{}, qf{};
+    QueryPerformanceCounter(&q0);
+    bug_report_apply_tunables();             // pick up INI edits (size cap, fallback count) at every save
+    try {
+        bug_report::Recorder::Capture cap;
+        if (auto* b = bug_report::block()) {
+            cap = bug_report::Recorder(b).capture(job->click_tick, job->click_ft, job->window);
+        } else {
+            cap.click_tick = job->click_tick;
+            cap.click_ft   = job->click_ft;
+            cap.window     = job->window;
+        }
+        const bug_report::ReportInputs in = bug_report_collect_inputs(cap.session_start_ft);
+        const bug_report::RedactionHints hints = bug_report::collect_redaction_hints();
+        bug_report::BuildOptions opt;
+        opt.max_bytes = static_cast<size_t>(bug_report_tunables().max_kb) * 1024u;
+        bug_report::BuildStats bst{};
+        bug_report::SanitizeStats sst{};
+        std::string clean = bug_report::sanitize_bug_report_text(bug_report::build_bug_report(cap, in, opt, &bst), hints, &sst);
+        if (clean.size() + bug_report::kTrailerReserve > opt.max_bytes) {
+            // Redaction can lengthen lines a little: rebuild once with a proportionally smaller budget.
+            bug_report::BuildOptions o2;
+            o2.max_bytes = std::max<size_t>(16u * 1024u, (opt.max_bytes * opt.max_bytes) / (clean.size() + bug_report::kTrailerReserve) - 4096u);
+            sst = bug_report::SanitizeStats{};
+            clean = bug_report::sanitize_bug_report_text(bug_report::build_bug_report(cap, in, o2, &bst), hints, &sst);
+            if (clean.size() + bug_report::kTrailerReserve > opt.max_bytes) {
+                const size_t cut = clean.rfind('\n', opt.max_bytes - bug_report::kTrailerReserve - 64u);
+                clean.resize(cut == std::string::npos ? 0 : cut + 1);
+                clean += "[... report truncated to the size cap ...]\n";
+            }
+        }
+        bug_report::append_report_trailer(clean, sst.total());
+        if (!bug_report::is_clean_for_publication(clean, hints)) {
+            job->refused = true;
+            clean.clear();
+        }
+        job->report = std::move(clean);
+        job->stats  = bst;
+    } catch (...) {
+        job->failed = true;
+        job->report.clear();
+    }
+    QueryPerformanceCounter(&q1);
+    QueryPerformanceFrequency(&qf);
+    if (auto* b = bug_report::block()) {
+        const uint64_t us = qf.QuadPart > 0 ? static_cast<uint64_t>((q1.QuadPart - q0.QuadPart) * 1000000LL / qf.QuadPart) : 0ULL;
+        b->last_build_us.store(us, std::memory_order_relaxed);
+        b->last_report_bytes.store(job->report.size(), std::memory_order_relaxed);
+    }
+    SetEvent(job->built_evt);
+    return 0;
+}
+
+static void bug_report_finish(const std::shared_ptr<BugReportSaveJob>& job, BugUiPhase phase, const std::wstring& path,
+                              uint64_t bytes, DWORD err) {
+    AcquireSRWLockExclusive(&g_bug_ui.lock);
+    if (g_bug_ui.job == job) g_bug_ui.job.reset();
+    g_bug_ui.phase      = phase;
+    g_bug_ui.last_error = err;
+    if (!path.empty()) {
+        g_bug_ui.last_saved_path = path;
+        g_bug_ui.last_bytes      = bytes;
+    }
+    ReleaseSRWLockExclusive(&g_bug_ui.lock);
+    const char* res = "failed";
+    if (auto* b = bug_report::block()) {
+        switch (phase) {
+            case BugUiPhase::Saved:         b->saves_ok.fetch_add(1, std::memory_order_relaxed);        res = "saved"; break;
+            case BugUiPhase::SavedFallback: b->saves_fallback.fetch_add(1, std::memory_order_relaxed);  res = "saved to logs folder"; break;
+            case BugUiPhase::Cancelled:     b->saves_cancelled.fetch_add(1, std::memory_order_relaxed); res = "cancelled"; break;
+            case BugUiPhase::Refused:       b->saves_failed.fetch_add(1, std::memory_order_relaxed);    res = "refused by privacy filter"; break;
+            default:                        b->saves_failed.fetch_add(1, std::memory_order_relaxed);    break;
+        }
+    }
+    bug_report::record_event(bug_report::EvtSrc::Modal, "bug report %s (%llu bytes, err=%lu)", res,
+                             static_cast<unsigned long long>(bytes), static_cast<unsigned long>(err));
+}
+
+// Pool thread: wait for the build, then write (atomic temp + replace), falling back to the logs folder.
+static DWORD WINAPI bug_report_write_proc(LPVOID p) {
+    std::unique_ptr<std::shared_ptr<BugReportSaveJob>> holder(static_cast<std::shared_ptr<BugReportSaveJob>*>(p));
+    std::shared_ptr<BugReportSaveJob> job = *holder;
+    if (WaitForSingleObject(job->built_evt, 120000) != WAIT_OBJECT_0) {
+        bug_report_finish(job, BugUiPhase::Failed, std::wstring(), 0ULL, ERROR_TIMEOUT);
+        return 0;
+    }
+    if (job->refused) { bug_report_finish(job, BugUiPhase::Refused, std::wstring(), 0ULL, 0); return 0; }
+    if (job->failed || job->report.empty()) { bug_report_finish(job, BugUiPhase::Failed, std::wstring(), 0ULL, ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    try {
+        paths::ensure_log_dir();
+        const std::wstring name = bug_report::default_report_filename(job->click_local, job->window);
+        std::wstring out_path;
+        DWORD err = 0;
+        const auto outcome = bug_report::perform_save(job->dialog, job->chosen, paths::log_dir(), name.c_str(), job->report,
+                                                      bug_report_tunables().keep_fallback_files, out_path, err);
+        const BugUiPhase ph = (outcome == bug_report::SaveOutcome::Saved)         ? BugUiPhase::Saved
+                            : (outcome == bug_report::SaveOutcome::SavedFallback) ? BugUiPhase::SavedFallback
+                            : (outcome == bug_report::SaveOutcome::Cancelled)     ? BugUiPhase::Cancelled
+                                                                                  : BugUiPhase::Failed;
+        bug_report_finish(job, ph, out_path, job->report.size(), err);
+    } catch (...) {
+        bug_report_finish(job, BugUiPhase::Failed, std::wstring(), 0ULL, ERROR_NOT_ENOUGH_MEMORY);
+    }
+    return 0;
+}
+
+static void bug_report_queue_write(const std::shared_ptr<BugReportSaveJob>& job) {
+    AcquireSRWLockExclusive(&g_bug_ui.lock);
+    if (g_bug_ui.job == job) g_bug_ui.phase = BugUiPhase::Saving;
+    ReleaseSRWLockExclusive(&g_bug_ui.lock);
+    auto* ref = new (std::nothrow) std::shared_ptr<BugReportSaveJob>(job);
+    if (!ref || !QueueUserWorkItem(&bug_report_write_proc, ref, WT_EXECUTELONGFUNCTION)) {
+        delete ref;
+        bug_report_finish(job, BugUiPhase::Failed, std::wstring(), 0ULL, ERROR_NOT_ENOUGH_MEMORY);
+    }
+}
+
+// One-shot thread timer (posted by the click handler): runs on the UI thread after the panel click handler has
+// returned, in THIS generation's code (CSP's shared UI message window would route a posted message to Gen 0).
+static void CALLBACK bug_report_dialog_timer_proc(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    std::shared_ptr<BugReportSaveJob> job;
+    AcquireSRWLockExclusive(&g_bug_ui.lock);
+    if (g_bug_ui.dialog_timer == id) {
+        g_bug_ui.dialog_timer = 0;
+        job = g_bug_ui.job;
+        if (job) g_bug_ui.phase = BugUiPhase::DialogOpen;
+    }
+    ReleaseSRWLockExclusive(&g_bug_ui.lock);
+    if (!job) return;
+    if (job->cancelled.load(std::memory_order_acquire) || g_wave_b_deactivated.load(std::memory_order_acquire)) {
+        bug_report_finish(job, BugUiPhase::Cancelled, std::wstring(), 0ULL, 0);
+        return;
+    }
+    std::wstring chosen;
+    bug_report::DialogResult res = bug_report::DialogResult::Unavailable;
+    const uint64_t t0 = GetTickCount64();
+    {
+        ScopedUiModalPause pause;
+        const std::wstring name = bug_report::default_report_filename(job->click_local, job->window);
+        res = bug_report::show_save_dialog(resolve_csp_owner_hwnd(), name.c_str(), chosen);
+    }
+    const uint64_t t1 = GetTickCount64();
+    bug_report::record_event(bug_report::EvtSrc::Modal, "save dialog closed after %.1f s result=%s",
+                             static_cast<double>(t1 >= t0 ? t1 - t0 : 0ULL) / 1000.0,
+                             res == bug_report::DialogResult::Ok ? "ok" : res == bug_report::DialogResult::Cancelled ? "cancel" : "unavailable");
+    if (res == bug_report::DialogResult::Cancelled) {               // user cancel never falls back
+        bug_report_finish(job, BugUiPhase::Cancelled, std::wstring(), 0ULL, 0);
+        return;
+    }
+    job->dialog = res;
+    job->chosen = std::move(chosen);
+    bug_report_queue_write(job);
+}
+
+// ---- panel callbacks (UI thread) ----
+static void on_ui_bug_log_save(int window_idx) {
+    const uint64_t click_tick = GetTickCount64();                    // O(1): the time frame is frozen here
+    const uint64_t click_ft   = bug_report::detail::ft_now();
+    std::shared_ptr<BugReportSaveJob> job;
+    try { job = std::make_shared<BugReportSaveJob>(); } catch (...) { return; }
+    job->click_tick = click_tick;
+    job->click_ft   = click_ft;
+    GetLocalTime(&job->click_local);
+    job->window     = bug_report::window_from_index(std::clamp(window_idx, 0, 4));
+    job->built_evt  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!job->built_evt) return;
+    AcquireSRWLockExclusive(&g_bug_ui.lock);
+    if (g_bug_ui.job) {                                              // a save is already in flight: ignore the click
+        ReleaseSRWLockExclusive(&g_bug_ui.lock);
+        return;
+    }
+    g_bug_ui.job    = job;
+    g_bug_ui.phase  = BugUiPhase::Preparing;
+    g_bug_ui.window = job->window;
+    ReleaseSRWLockExclusive(&g_bug_ui.lock);
+    bug_report::record_event_at(bug_report::EvtSrc::Modal, click_tick, click_ft, "save dialog requested window=%s",
+                                bug_report::window_tag(job->window));
+    auto* ref = new (std::nothrow) std::shared_ptr<BugReportSaveJob>(job);
+    if (!ref || !QueueUserWorkItem(&bug_report_build_proc, ref, WT_EXECUTELONGFUNCTION)) {
+        delete ref;
+        bug_report_finish(job, BugUiPhase::Failed, std::wstring(), 0ULL, ERROR_NOT_ENOUGH_MEMORY);
+        return;
+    }
+    const UINT_PTR t = SetTimer(nullptr, 0, USER_TIMER_MINIMUM, &bug_report_dialog_timer_proc);
+    if (!t) {                                                        // no timer: no dialog, write to the logs folder
+        job->dialog = bug_report::DialogResult::Unavailable;
+        bug_report_queue_write(job);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_bug_ui.lock);
+    g_bug_ui.dialog_timer = t;
+    ReleaseSRWLockExclusive(&g_bug_ui.lock);
+}
+
+static void on_ui_bug_log_open_dir() {
+    std::wstring last;
+    AcquireSRWLockShared(&g_bug_ui.lock);
+    last = g_bug_ui.last_saved_path;
+    ReleaseSRWLockShared(&g_bug_ui.lock);
+    paths::ensure_log_dir();
+    if (!last.empty() && GetFileAttributesW(last.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        bug_report::reveal_in_explorer(last);
+    } else {
+        ShellExecuteW(nullptr, L"open", paths::log_dir(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+// Safety net (UI thread, from the panel's status poll): if CSP's message loop never dispatched the one-shot thread
+// timer within 3 s, skip the dialog and save straight to the logs folder instead of hanging in "Preparing".
+static void bug_report_dialog_watchdog() {
+    std::shared_ptr<BugReportSaveJob> job;
+    AcquireSRWLockExclusive(&g_bug_ui.lock);
+    if (g_bug_ui.dialog_timer != 0 && g_bug_ui.job && GetTickCount64() - g_bug_ui.job->click_tick > 3000ULL) {
+        KillTimer(nullptr, g_bug_ui.dialog_timer);
+        g_bug_ui.dialog_timer = 0;
+        job = g_bug_ui.job;
+    }
+    ReleaseSRWLockExclusive(&g_bug_ui.lock);
+    if (!job) return;
+    bug_report::record_event(bug_report::EvtSrc::Modal, "save dialog timer not dispatched; writing to the logs folder");
+    job->dialog = bug_report::DialogResult::Unavailable;
+    bug_report_queue_write(job);
+}
+
+static void on_ui_bug_log_status(wchar_t* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = L'\0';
+    bug_report_dialog_watchdog();
+    AcquireSRWLockShared(&g_bug_ui.lock);
+    const BugUiPhase ph = g_bug_ui.phase;
+    const bug_report::Window win = g_bug_ui.window;
+    const std::wstring path = g_bug_ui.last_saved_path;
+    const uint64_t bytes = g_bug_ui.last_bytes;
+    const DWORD err = g_bug_ui.last_error;
+    ReleaseSRWLockShared(&g_bug_ui.lock);
+    // Only the file name is shown, never the folder, so a screenshot of the panel does not expose a user path.
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring name = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+    const unsigned long long kb = (bytes + 1023ULL) / 1024ULL;
+    switch (ph) {
+        case BugUiPhase::Idle: break;
+        case BugUiPhase::Preparing:
+            if (win == bug_report::Window::Session) std::swprintf(out, cap, L"Collecting the entire session\x2026");
+            else {
+                const char* t = bug_report::window_title(win);          // "Last 5 minutes" -> "last 5 minutes"
+                wchar_t wt[32]{};
+                for (size_t i = 0; t[i] && i + 1 < 32; ++i) wt[i] = static_cast<wchar_t>(i == 0 ? (t[i] | 0x20) : t[i]);
+                std::swprintf(out, cap, L"Collecting the %ls\x2026", wt);
+            }
+            break;
+        case BugUiPhase::DialogOpen:    std::swprintf(out, cap, L"Choose where to save the log."); break;
+        case BugUiPhase::Saving:        std::swprintf(out, cap, L"Saving\x2026"); break;
+        case BugUiPhase::Saved:         std::swprintf(out, cap, L"Saved (%llu KB)\n%ls", kb, name.c_str()); break;
+        case BugUiPhase::SavedFallback: std::swprintf(out, cap, L"Saved to the logs folder (%llu KB)\n%ls\nOpen folder shows it.", kb, name.c_str()); break;
+        case BugUiPhase::Cancelled:     std::swprintf(out, cap, L"Cancelled. Nothing was saved."); break;
+        case BugUiPhase::Refused:       std::swprintf(out, cap, L"Could not make the log safe to share. Nothing was saved."); break;
+        case BugUiPhase::Failed: {
+            const wchar_t* why = bug_report::describe_save_error(err);
+            if (why) std::swprintf(out, cap, L"Could not save the log (%ls).", why);
+            else     std::swprintf(out, cap, L"Could not save the log (error %lu).", static_cast<unsigned long>(err));
+            break;
+        }
+    }
+}
+
+static void on_ui_bug_log_button(wchar_t* out_label, size_t cap, bool* out_busy) {
+    AcquireSRWLockShared(&g_bug_ui.lock);
+    const BugUiPhase ph = g_bug_ui.phase;
+    ReleaseSRWLockShared(&g_bug_ui.lock);
+    const bool preparing = ph == BugUiPhase::Preparing || ph == BugUiPhase::DialogOpen;
+    const bool saving    = ph == BugUiPhase::Saving;
+    if (out_busy) *out_busy = preparing || saving;
+    if (out_label && cap) {
+        wcsncpy_s(out_label, cap, preparing ? L"Preparing\x2026" : saving ? L"Saving\x2026" : L"Save log\x2026", _TRUNCATE);
+    }
+}
+
+static void bug_report_set_panel_hooks() noexcept {
+    TurboFeaturesPanel::set_bug_report_hooks(&on_ui_bug_log_save, &on_ui_bug_log_open_dir, &on_ui_bug_log_status,
+                                             &on_ui_bug_log_button);
+    FreezeSpikeRing::s_spike_sink = &bug_report_on_freeze_spike;
+}
+
+// Generation deactivate: cancel a pending dialog, stop mirroring spikes. An in-flight pool job finishes on its own
+// (this generation's code stays mapped). The recorder block is NOT detached: Gen 0 keeps recording log_init lines.
+static void bug_report_on_deactivate() noexcept {
+    FreezeSpikeRing::s_spike_sink = nullptr;
+    AcquireSRWLockShared(&g_bug_ui.lock);
+    if (g_bug_ui.job) g_bug_ui.job->cancelled.store(true, std::memory_order_release);
+    ReleaseSRWLockShared(&g_bug_ui.lock);
+    bug_report::record_event(bug_report::EvtSrc::HotReload, "generation %u deactivated", g_my_generation);
 }
 
 struct SmartFillBenchEntry {
@@ -16429,6 +17125,7 @@ static AutoBenchCallbacks make_autobench_callbacks() noexcept {
 static void initialize_once() {
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true)) return;
+    bug_report_init_host();                  // before the first log_init: the session's first lines are recorded
 
     HMODULE self_pin = nullptr;
     GetModuleHandleExW(
@@ -16530,6 +17227,8 @@ static void initialize_once() {
     TurboFeaturesPanel::set_expanded_actions_hooks(
         &on_ui_exp_actions_studio, &on_ui_exp_actions_record, &on_ui_exp_actions_run, &on_ui_exp_actions_status);
     TurboFeaturesPanel::set_expanded_actions_my_list_hook(&on_ui_exp_actions_my_list);
+    bug_report_set_panel_hooks();
+    bug_report_apply_tunables();
     {
         const auto cbs = make_expanded_action_custom_cbs();
         g_expanded_actions.init(base, &g_orig_select_subtool, &cbs);
@@ -18707,6 +19406,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_p_file_history    = reinterpret_cast<RunningFileHistoryEngine*>(ctx->shared_file_history);
     g_p_auto_tool       = reinterpret_cast<AutoToolSwitcher*>(ctx->shared_auto_tool);
     g_ui_panel_msg_hwnd.store(ctx->ui_msg_hwnd, std::memory_order_release);
+    bug_report_init_hot(ctx->generation, ctx->stats_cap_bytes);
+    bug_report::record_event(bug_report::EvtSrc::HotReload, "generation %u attaching", ctx->generation);
     g_ui_tid.store(ctx->ui_tid, std::memory_order_relaxed);
     if (ctx->ui_tid != 0u) {
         g_canvas_blit_tid.store(ctx->ui_tid, std::memory_order_relaxed);
@@ -18800,6 +19501,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     TurboFeaturesPanel::set_expanded_actions_hooks(
         &on_ui_exp_actions_studio, &on_ui_exp_actions_record, &on_ui_exp_actions_run, &on_ui_exp_actions_status);
     TurboFeaturesPanel::set_expanded_actions_my_list_hook(&on_ui_exp_actions_my_list);
+    bug_report_set_panel_hooks();
+    bug_report_apply_tunables();
     {
         const auto cbs = make_expanded_action_custom_cbs();
         g_expanded_actions.init(base, &g_orig_select_subtool, &cbs);
@@ -18888,6 +19591,8 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     if (active > 0) {
         play_turbo_sound(TurboSoundId::HotReloadOk);
     }
+    bug_report::record_event(bug_report::EvtSrc::HotReload, "generation %u attached (%d engines active)", g_my_generation, active);
+    bug_report_sample_now("hot reload attach");
     return active;
 }
 
