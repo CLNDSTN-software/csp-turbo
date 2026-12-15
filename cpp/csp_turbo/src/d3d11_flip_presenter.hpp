@@ -3019,7 +3019,7 @@ private:
     };
 
     static constexpr uint32_t kMaxGpuTexts        = 64u;
-    static constexpr uint32_t kTextSpriteCacheCap = 40u; // FPS readout HUD (<= 10 live + templates) + guide labels
+    static constexpr uint32_t kTextSpriteCacheCap = 48u; // FPS readout HUD (<= 13 live + 12 templates) + guide labels
 
     struct GpuTextSpriteSlot {
         uint64_t                  key_hash = 0ULL;

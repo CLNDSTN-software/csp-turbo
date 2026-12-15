@@ -31446,9 +31446,10 @@ static int run_fps_render_details_tests() {
                 ok = ok && r >= 7.0;
             }
             ok = ok && wcag_contrast(t->secondary, t->surface) >= 4.5;
+            for (Rgb c : { t->lbl_3d, t->lbl_vram, t->lbl_proof, t->lbl_lod }) ok = ok && wcag_contrast(c, t->surface) >= 5.0;
             for (Rgb c : { t->acc_gpu, t->acc_vp, t->acc_cpu, t->acc_fallback }) ok = ok && wcag_contrast(c, t->surface) >= 3.0;
         }
-        chk(ok, "token contrast: text >= 7:1, secondary >= 4.5:1, accents >= 3:1");
+        chk(ok, "token contrast: text >= 7:1, secondary >= 4.5:1, keyword labels >= 5:1, accents >= 3:1");
         chk(std::fabs(wcag_contrast(Rgb{255, 255, 255}, Rgb{0, 0, 0}) - 21.0) < 1e-6 &&
             std::fabs(wcag_contrast(kHudDark.primary, kHudDark.surface) - 17.77) < 0.05, "WCAG contrast formula");
         chk(&hud_theme(true) == &kHudDark && &hud_theme(false) == &kHudLight && kHudDark.surface == Rgb{0x16, 0x18, 0x1C} &&
@@ -31619,24 +31620,36 @@ static int run_fps_render_details_tests() {
             inside = t.x >= L.rc[0] + m.pad_x && t.x + w <= L.rc[2] - m.pad_x && t.y >= L.text_clip[1] &&
                      t.y + fm.ascent + fm.descent <= L.text_clip[3];
         }
-        chk(L.ok && L.drop_level == 0 && L.n_texts == 10 && L.rc[2] == pill[2] && L.rc[3] == pill[3] &&
+        chk(L.ok && L.drop_level == 0 && L.n_texts == 13 && L.rc[2] == pill[2] && L.rc[3] == pill[3] &&
             L.rc[0] <= pill[0] && L.rc[1] <= pill[1], "readout contains CSP's pill, right and bottom edges equal");
         chk(inside, "every text inside the readout minus padding / border");
         chk(L.rc[3] - (L.baseline + kFp.descent) >= 3 && L.baseline == L.rc[1] + 20, "descender clearance >= 3 px at s = 1");
         chk(L.rects[0].kind == HudRectKind::Surface && L.rects[0].color == kHudDark.surface && L.n_rects == 9,
             "surface + 4 border edges + 3 rules + accent bar");
-        // Right-anchored order: [3D] [VRAM] [Proof] [LOD] [tiles] | bar mode | ms | fps
-        const HudRole order[] = { HudRole::Mat, HudRole::Vram, HudRole::Proof, HudRole::Lod, HudRole::Tiles,
+        // Right-anchored order: [3D 12 ms] [VRAM 112 MB] [Proof] [LOD 0] [tiles] | bar mode | ms | fps
+        const HudRole order[] = { HudRole::MatLabel, HudRole::Mat, HudRole::VramLabel, HudRole::Vram, HudRole::Proof,
+                                  HudRole::LodLabel, HudRole::Lod, HudRole::Tiles,
                                   HudRole::Mode, HudRole::MsNum, HudRole::MsUnit, HudRole::FpsNum, HudRole::FpsUnit };
         bool ordered = true;
-        for (int i = 1; i < 10; ++i) {
+        for (int i = 1; i < 13; ++i) {
             const HudText* a = L.find(order[i - 1]);
             const HudText* b = L.find(order[i]);
             ordered = ordered && a && b && a->x < b->x;
         }
         chk(ordered, "order: 3D, VRAM, Proof, LOD, tiles | mode | ms | fps");
-        chk(L.find(HudRole::Vram) && std::wcscmp(L.find(HudRole::Vram)->text, L"VRAM 112 MB") == 0,
-            "VRAM readout is explicitly labeled (VRAM N MB)");
+        const HudText* vl = L.find(HudRole::VramLabel);
+        const HudText* vv = L.find(HudRole::Vram);
+        const HudText* ml = L.find(HudRole::MatLabel);
+        const HudText* ll = L.find(HudRole::LodLabel);
+        const HudText* pr = L.find(HudRole::Proof);
+        const HudText* tl = L.find(HudRole::Tiles);
+        chk(vl && vv && ml && ll && pr && tl &&
+            std::wcscmp(vl->text, L"VRAM") == 0 && std::wcscmp(vv->text, L"112 MB") == 0 &&
+            vl->x + lt.tpl_w[kTplPreVram] == vv->x &&
+            ml->color == kHudDark.lbl_3d && vl->color == kHudDark.lbl_vram &&
+            pr->color == kHudDark.lbl_proof && ll->color == kHudDark.lbl_lod &&
+            vv->color == kHudDark.secondary && tl->color == kHudDark.secondary,
+            "keywords tinted with theme hues, values + tiles stay neutral secondary");
 
         auto xof = [](const HudLayout& l, HudRole r) { const HudText* t = l.find(r); return t ? t->x : -1; };
         auto right_of = [](const HudLayout& l, HudRole r) {
@@ -31669,7 +31682,10 @@ static int run_fps_render_details_tests() {
             const int32_t cl[4] = { x0, 0, 1920, 1080 };
             const HudLayout G = lay(base, cl, lf, 1000u);
             if (!G.ok) { min_w = pill[2] - x0 + 1; break; }
-            core_kept = core_kept && G.find(HudRole::FpsNum) && G.find(HudRole::MsNum) && G.rc[0] >= x0;
+            core_kept = core_kept && G.find(HudRole::FpsNum) && G.find(HudRole::MsNum) && G.rc[0] >= x0 &&
+                        ((G.find(HudRole::Mat) != nullptr) == (G.find(HudRole::MatLabel) != nullptr)) &&
+                        ((G.find(HudRole::Vram) != nullptr) == (G.find(HudRole::VramLabel) != nullptr)) &&
+                        ((G.find(HudRole::Lod) != nullptr) == (G.find(HudRole::LodLabel) != nullptr));
             for (int32_t k = 0; k < 6; ++k) {
                 const bool present = G.find(drop_seq[k]) != nullptr;
                 if (k < next_drop && present) order_ok = false;
@@ -31907,7 +31923,7 @@ static int run_fps_render_details_tests() {
             const HudTheme& T = hud_theme(dark);
             HudLatches lt;
             const HudLayout L = layout_hud(full, T, m1, fonts.fp, fonts.fs, pill, vclip, lt, 1000u, &MCtx::fn, &mc);
-            chk(L.ok && L.drop_level == 0 && L.n_texts == 10, dark ? "dark: full readout fits" : "light: full readout fits");
+            chk(L.ok && L.drop_level == 0 && L.n_texts == 13, dark ? "dark: full readout fits" : "light: full readout fits");
             if (!L.ok) continue;
             if (dark) {
                 std::printf("  [INFO] Full readout %d x %d px at 100%% (CSP's pill %d x %d)\n", L.rc[2] - L.rc[0],
