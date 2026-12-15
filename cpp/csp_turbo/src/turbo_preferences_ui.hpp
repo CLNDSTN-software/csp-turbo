@@ -2,6 +2,7 @@
 
 #include "auto_tool_switch.hpp"
 #include "config_and_stats.hpp"
+#include "panel_space_pan.hpp"
 #include "running_file_history.hpp"
 #include "ui_turbo_engines.hpp"
 
@@ -1159,6 +1160,22 @@ private:
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
 
         constexpr int kRowH = 22;
+        // Hold Space to Scroll: row-quantized pan; the press is consumed so pick-on-down never fires.
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            const int w = cr.right - cr.left, h = cr.bottom - cr.top;
+            const int vis = std::max(1, (h - 2) / kRowH);
+            PanRegion reg{};
+            reg.viewport  = { 1, 1, w - 9, h - 1 };
+            reg.pos_y     = &self->popup_scroll_;
+            reg.max_y     = std::max(0, static_cast<int>(self->popup_items_.size()) - vis);
+            reg.quantum_y = kRowH;
+            PanHost host{};
+            host.regions = &reg;
+            host.count   = 1;
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
         switch (msg) {
             case WM_PAINT: {
                 PAINTSTRUCT ps{};
@@ -1466,6 +1483,11 @@ private:
         return nullptr;
     }
 
+    // Hold Space to Scroll (panel_space_pan.hpp): static, no member added.
+    static void psp_apply(void* ctx, HWND, int /*x*/, int y) noexcept {
+        static_cast<TurboPreferencesUI*>(ctx)->scroll_to(y);   // clamp + close dropdown + reposition_edits + RedrawWindow
+    }
+
     void scroll_to(int new_y) {
         if (!turbo_hwnd_) return;
         RECT cr{};
@@ -1490,6 +1512,26 @@ private:
         }
         auto* self = reinterpret_cast<TurboPreferencesUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+
+        // Hold Space to Scroll. Inside CSP's modal Preferences dialog Space would press a focused native
+        // button, so the page pans only while it owns focus (one click in empty space gives it focus).
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            const int w = cr.right - cr.left, h = cr.bottom - cr.top;
+            PanRegion reg{};
+            reg.viewport = { 0, 0, w - 13, h };
+            reg.pos_y    = &self->scroll_y_;
+            reg.max_y    = std::max(0, self->content_h_ - h);
+            reg.apply    = &psp_apply;
+            PanHost host{};
+            host.regions    = &reg;
+            host.count      = 1;
+            host.ctx        = self;
+            host.flags      = PanelSpacePan::kRequireOwnFocus;
+            host.suppressed = self->sb_dragging_;
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
 
         switch (msg) {
             case WM_ERASEBKGND:

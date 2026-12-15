@@ -8,6 +8,7 @@
 #include "csp_native_palette_host.hpp"
 #include "csp_theme.hpp"
 #include "history_journal.hpp"
+#include "panel_space_pan.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -6175,6 +6176,32 @@ private:
             }
             return nullptr;
         };
+
+        // Hold Space to Scroll: documents and snapshots panes pan independently; the hover preview hides.
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            const Layout L = calc_layout();
+            auto max_of = [](int total_h, const RECT& r) {
+                return std::max(0, total_h - std::max(1, static_cast<int>(r.bottom - r.top)));
+            };
+            PanRegion regs[2]{};
+            regs[0].viewport = { L.rc_docs.left,  L.rc_docs.top,  L.rc_docs_sb.left,  L.rc_docs.bottom };
+            regs[0].pos_y    = &st->scroll_doc;
+            regs[0].max_y    = max_of(static_cast<int>(st->docs.size()) * kDocRowH, L.rc_docs);
+            regs[1].viewport = { L.rc_snaps.left, L.rc_snaps.top, L.rc_snaps_sb.left, L.rc_snaps.bottom };
+            regs[1].pos_y    = &st->scroll_snap;
+            regs[1].max_y    = max_of(st->total_rows_h, L.rc_snaps);
+            PanHost host{};
+            host.regions    = regs;
+            host.count      = 2;
+            host.ctx        = st;
+            host.suppressed = (st->drag_sb_pane != -1);
+            host.on_begin   = [](void* c, HWND h, int) noexcept {
+                KillTimer(h, kTimerPreviewHover);
+                hide_snapshot_preview(static_cast<BrowserState*>(c));
+            };
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
 
         switch (msg) {
             case WM_CREATE:

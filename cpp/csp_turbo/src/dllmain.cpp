@@ -23,6 +23,7 @@
 #include "gl_state_turbo.hpp"
 #include "file_load_turbo.hpp"
 #include "turbo_features_panel.hpp"
+#include "panel_space_pan.hpp"
 #include "smooth_viewport.hpp"
 #include "canvas_mt_turbo.hpp"
 #include "playback_scrub_turbo.hpp"
@@ -1740,6 +1741,7 @@ static std::atomic<uint64_t> g_pacer_last_8002_qpc{0};
 static thread_local bool     tl_ui_lmb_dn         = false;
 static thread_local bool     tl_ui_mmb_dn         = false;
 static thread_local bool     tl_ui_space_dn       = false;
+static thread_local bool     tl_psp_space_raw     = false; // unmasked Space state for Hold Space to Scroll
 static thread_local bool     tl_ui_ctrl_dn        = false;
 static thread_local bool     tl_ui_shift_dn       = false;
 static thread_local uint64_t tl_ui_keys_sync_ms   = 0ULL;
@@ -5877,7 +5879,10 @@ static HCURSOR WINAPI iat_SetCursor(HCURSOR hCursor) {
         // Override CSP's SetCursor(orig_hCur) that executes 2 instructions after SetClassLongPtrW!
         // Never override nullptr (CSP hides cursor intentionally with SetCursor(nullptr)).
         if (hCursor != nullptr) {
-            if (HCURSOR ovr = resolve_overlay_desired_cursor(nullptr)) {
+            if (HCURSOR psp = PanelSpacePan::cursor_override()) {
+                // Hold Space to Scroll: the panel's open / closed hand wins over CSP's Hand-tool cursor change.
+                hCursor = psp;
+            } else if (HCURSOR ovr = resolve_overlay_desired_cursor(nullptr)) {
                 hCursor = ovr;
             }
         }
@@ -13118,6 +13123,17 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (mm == 0x8002u) {
                 g_pacer_last_8002_qpc.store(entry_now_q, std::memory_order_relaxed);
             }
+            // Hold Space to Scroll in CSP-Turbo panels: feed the panel helper the unmasked Space state, and hide
+            // Space from every canvas-navigation consumer below while a Turbo panel owns the LMB press (a panel
+            // pan is never a canvas pan / zoom / rotate, and never wakes the E69 pacer).
+            {
+                const bool space_fresh = need_full_key_sync ||
+                    ((mm == WM_KEYDOWN || mm == WM_KEYUP) && msg->wParam == VK_SPACE);
+                if (space_fresh) tl_psp_space_raw = tl_ui_space_dn;
+                const bool psp_mask = PanelSpacePan::on_ui_msg(msg, tl_psp_space_raw,
+                                                               TurboFeaturesPanel::is_capturing_hotkey());
+                tl_ui_space_dn = psp_mask ? false : tl_psp_space_raw;
+            }
             // Space-held / Space+LMB viewport navigation hints for Timeline3DState (E82 pose, E15, E51v4 caches).
             {
                 Timeline3DState& t3_nav = timeline_3d_state();
@@ -13514,8 +13530,10 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         // Engine 57v2 GetCapture cache stale after lifting the mouse!
         if (msg->message == WM_LBUTTONDOWN || msg->message == 0x0246u /*WM_POINTERDOWN*/) {
             // Space+LMB (pan / Ctrl zoom / Shift rotate) or an MMB-held press latches viewport navigation until LMB up.
-            const bool nav_press = timeline_3d_state().space_down_hint.load(std::memory_order_relaxed) ||
-                                   (GetKeyState(VK_SPACE) & 0x8000) != 0 || (GetKeyState(VK_MBUTTON) & 0x8000) != 0;
+            // A press owned by a CSP-Turbo panel (Hold Space to Scroll) never latches viewport navigation.
+            const bool nav_press = !PanelSpacePan::lmb_owned_by_panel() &&
+                                   (timeline_3d_state().space_down_hint.load(std::memory_order_relaxed) ||
+                                    (GetKeyState(VK_SPACE) & 0x8000) != 0 || (GetKeyState(VK_MBUTTON) & 0x8000) != 0);
             timeline_3d_state().on_lmb_down_with_nav(nav_press);
             g_expanded_actions.clear_last_keydown_hint();
         } else if (msg->message == 0x7FF0u /*WT_PACKET*/) {
@@ -19904,6 +19922,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_extchunk_cache.clear();
         g_cel_label_cache.clear();
         g_features_panel.shutdown();
+        PanelSpacePan::shutdown();   // release a pan capture, restore the arrow, destroy this generation's hand cursors
         if (HWND mh = g_ui_panel_msg_hwnd.exchange(nullptr, std::memory_order_acq_rel)) {
             if (IsWindow(mh)) DestroyWindow(mh);
         }

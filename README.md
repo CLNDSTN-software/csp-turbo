@@ -253,6 +253,8 @@ All shortcuts apply only while Clip Studio Paint has focus and can be changed in
 - **Window -> Actions+ Studio**
 - **Window -> My Actions+**
 
+**Hold Space to scroll:** In any CSP-Turbo panel or dropdown list that scrolls (the CSP Turbo settings panel, the Turbo page in Preferences, Actions+ Studio, My Actions+, Time-Travel History, and Redo Recovery), hold `Space` and drag with the mouse or pen to scroll it, just like panning the canvas. Clicks made while panning never toggle settings or pick items. It does not work while you are typing in a text box or recording a shortcut, and `Ctrl`, `Shift` or `Alt` + `Space` keep their usual Clip Studio Paint meaning. In the Preferences dialog, click an empty spot on the Turbo page first.
+
 </details>
 
 ## Documentation and building from source
