@@ -4,9 +4,10 @@ Performance accelerator and workflow plugin for Clip Studio Paint `5.2.1.0` on W
 
 CSP-Turbo loads from Clip Studio Paint's plugin folder as a single reversible runtime DLL and never modifies `CLIPStudioPaint.exe` on disk. Before attaching any hook, it checks the host binary's SHA-256 hash against an embedded version map and falls back to stock Clip Studio Paint if the binary does not match.
 
-**All `.clip` project files are safe.** CSP-Turbo does not write to or modify `.clip` project files. It affects only the running Clip Studio Paint app and its renderer, adds no custom data to saved projects, and keeps all plugin settings, backups, and logs separate in `%LOCALAPPDATA%\CSP-Turbo\`.
-
 [Install](#installation) | [Performance](#performance-metrics) | [Features](#features) | [Requirements](#system-requirements) | [Shortcuts & panels](#keyboard-shortcuts-and-panels) | [Build & docs](#documentation-and-building-from-source) | [Safety](#safety-and-privacy)
+
+> [!IMPORTANT]
+> **All `.clip` project files are safe:** CSP-Turbo does not write to or modify `.clip` project files. It affects only the running Clip Studio Paint app and its renderer, adds no custom data to saved projects, and keeps all plugin settings, backups, and logs separate in `%LOCALAPPDATA%\CSP-Turbo\`.
 
 > [!WARNING]
 > **Early public release:** CSP-Turbo has not been tested across all hardware, tablet drivers, or workflows, and experimental features may still have bugs. Keep regular backups of important `.clip` files, toggle Turbo off anytime with `Ctrl+Alt+Home`, and report issues using **Window -> CSP Turbo -> General -> Bug Reports & Logs -> Save log...**.
