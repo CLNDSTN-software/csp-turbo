@@ -34104,6 +34104,122 @@ static int run_double_tap_header_collapse_tests() {
         chk(resolve_header_toggle(HeaderKind::BoothTabBar, 1, false, false, true).button == HeaderButton::IconizeAlt,
             "T1e BoothTabBar supports alt icon button like BoothBar");
     }
+    // T1f: immediate post-toggle re-double-click refresh coupling, pressed() lifecycle, and lost-Up recovery
+    {
+        // Model the exact synchronous layout swap of bottom Timeline collapse <-> restore
+        // coupled through handle_pretranslate_msg's refresh gate (will_swallow_down).
+        HeaderCandidate expanded_cands[2]{};
+        expanded_cands[0].id = 0x7AB1; expanded_cands[0].action_bar = 0xD8A1; expanded_cands[0].kind = HeaderKind::BoothTabBar;
+        expanded_cands[0].state = 1; expanded_cands[0].bar = RectI{ 969, 1296, 3356, 1322 };
+        expanded_cands[0].btn_vis[0] = true; expanded_cands[0].btn_vis[1] = true;
+        expanded_cands[1].id = 0xD8A1; expanded_cands[1].kind = HeaderKind::BoothBar;
+        expanded_cands[1].state = 1; expanded_cands[1].bar = RectI{ 926, 1296, 946, 1918 };
+        expanded_cands[1].btn[0] = RectI{ 926, 1904, 946, 1918 }; expanded_cands[1].btn_vis[0] = true;
+
+        HeaderCandidate collapsed_cands[1]{};
+        collapsed_cands[0].id = 0xD8A1; collapsed_cands[0].kind = HeaderKind::BoothBar;
+        collapsed_cands[0].state = 3; collapsed_cands[0].bar = RectI{ 925, 1903, 3357, 1919 };
+        collapsed_cands[0].btn[0] = RectI{ 926, 1904, 946, 1918 }; collapsed_cands[0].btn_vis[0] = true;
+
+        DoubleTapHeaderCore core;
+        bool is_collapsed = false;
+        const HeaderCandidate* cached_cands = expanded_cands;
+        size_t cached_n = 2;
+        uint32_t refresh_count = 0;
+
+        auto feed = [&](InputKind kind, int32_t x, int32_t y, uint64_t t_ms, bool is_child = false) -> CoreDecision {
+            size_t usable_n = cached_n;
+            if (kind == K::Down && !core.will_swallow_down(x, y, t_ms)) {
+                if (is_child) {
+                    usable_n = 0;
+                } else {
+                    ++refresh_count;
+                    cached_cands = is_collapsed ? collapsed_cands : expanded_cands;
+                    cached_n     = is_collapsed ? 1u : 2u;
+                    usable_n     = cached_n;
+                }
+            }
+            CoreDecision d = core.on_input(kind, x, y, t_ms, cached_cands, usable_n, true);
+            if (d.fire) {
+                is_collapsed = (d.toggle.new_state == 3);
+                core.on_fire_result(true, t_ms);
+            }
+            return d;
+        };
+
+        // Cycle 1: collapse Timeline via top tab bar
+        feed(K::Down, 1500, 1308, 20000);
+        chk(core.detector().pressed(), "T1f pressed() is true while Tap 1 is held on header");
+        feed(K::Up, 1500, 1308, 20040);
+        chk(!core.detector().pressed(), "T1f pressed() clears on Tap 1 release");
+        CoreDecision f1 = feed(K::Down, 1502, 1308, 20150);
+        chk(f1.fire && is_collapsed && !core.detector().pressed(), "T1f Cycle 1 collapses immediately and pressed() is false after Fire");
+        CoreDecision u1 = feed(K::Up, 1502, 1308, 20190);
+        chk(u1.consume && !core.detector().pressed(), "T1f Tap 2 release swallowed and pressed() stays false");
+
+        // Cycle 2: IMMEDIATE double-click on collapsed bottom strip only 120 ms later (well within 1500 ms!)
+        const uint32_t rb_before_c2 = refresh_count;
+        CoreDecision c2_t1 = feed(K::Down, 1500, 1910, 20310);
+        chk(!c2_t1.fire && !c2_t1.consume && refresh_count == rb_before_c2 + 1u && core.detector().has_pending_tap(),
+            "T1f Cycle 2 Tap 1 immediately refreshes post-collapse rects and arms FirstTap");
+        feed(K::Up, 1500, 1910, 20350);
+        CoreDecision f2 = feed(K::Down, 1502, 1910, 20460);
+        chk(f2.fire && !is_collapsed && f2.toggle.new_state == 1,
+            "T1f Cycle 2 Tap 2 immediately restores bottom dock on first double-click");
+        feed(K::Up, 1502, 1910, 20500);
+
+        // Cycle 3: IMMEDIATE double-click on restored top Timeline tab bar only 100 ms later!
+        feed(K::Down, 1500, 1308, 20600);
+        feed(K::Up, 1500, 1308, 20640);
+        CoreDecision f3 = feed(K::Down, 1502, 1308, 20750);
+        chk(f3.fire && is_collapsed && f3.toggle.new_state == 3,
+            "T1f Cycle 3 immediately re-collapses restored Timeline tab bar on first double-click");
+        feed(K::Up, 1502, 1308, 20790);
+        chk(core.first_taps() == 3u && core.fires() == 3u && core.toggles() == 3u &&
+            core.fire_failures() == 0u && core.swallowed() == 3u,
+            "T1f 3 rapid collapse/restore cycles: taps == fires == toggles == swallowed == 3");
+
+        // Clicking uncovered WS_CHILD canvas at the exact old tab-bar pixel MUST NOT arm FirstTap or pressed()
+        feed(K::Down, 1500, 1308, 20900, true /*is_child*/);
+        chk(!core.detector().has_pending_tap() && !core.detector().pressed(),
+            "T1f WS_CHILD canvas press at old header pixel neither arms FirstTap nor leaves pressed()=true");
+
+        // Lost Tap 2 Up recovery + Wintab packet swallow cap
+        DoubleTapHeaderCore lost;
+        lost.on_input(K::Down, 1500, 1308, 30000, expanded_cands, 2, true);
+        lost.on_input(K::Up, 1500, 1308, 30040, expanded_cands, 2, true);
+        lost.on_input(K::Down, 1500, 1308, 30150, expanded_cands, 2, true);
+        lost.on_fire_result(true, 30150);
+        // Duplicate Down within 45 ms at same spot IS swallowed; far click or >=45 ms click is NOT swallowed
+        chk(lost.will_swallow_down(1502, 1308, 30165), "T1f lost-Up duplicate Down < 45 ms at same spot swallowed");
+        chk(!lost.will_swallow_down(1500, 1910, 30165), "T1f lost-Up far Down on collapsed strip NOT swallowed");
+        chk(!lost.will_swallow_down(1500, 1308, 30150 + kDebounceMs), "T1f lost-Up same-spot Down at 45 ms NOT swallowed");
+        // Wintab lift-packet swallow stops cleanly at kSwallowMaxMs
+        chk(lost.will_swallow_wintab_move(30150 + kSwallowMaxMs), "T1f Wintab lift swallow active up to kSwallowMaxMs");
+        chk(!lost.will_swallow_wintab_move(30150 + kSwallowMaxMs + 1), "T1f Wintab lift swallow stops past kSwallowMaxMs");
+        // Helper parity check
+        chk(should_refresh_candidates_on_down(lost, K::Down, 1500, 1910, 30165, false),
+            "T1f should_refresh_candidates_on_down refreshes on non-child non-swallowed Down");
+        chk(!should_refresh_candidates_on_down(lost, K::Down, 1500, 1910, 30165, true),
+            "T1f should_refresh_candidates_on_down skips WS_CHILD");
+        chk(!should_refresh_candidates_on_down(lost, K::Down, 1502, 1308, 30165, false),
+            "T1f should_refresh_candidates_on_down skips swallowed duplicate Down");
+
+        // Windows Ink pen-to-mouse promotion: WM_POINTERDOWN -> WM_POINTERUP -> promoted WM_LBUTTONDOWN -> promoted WM_LBUTTONUP -> immediate next pair
+        DoubleTapHeaderCore ink;
+        ink.on_input(K::Down, 1500, 1308, 40000, expanded_cands, 2, true);
+        ink.on_input(K::Up, 1500, 1308, 40040, expanded_cands, 2, true);
+        ink.on_input(K::Down, 1500, 1308, 40150, expanded_cands, 2, true);
+        ink.on_fire_result(true, 40150);
+        chk(ink.on_input(K::Up, 1500, 1308, 40190, expanded_cands, 2, true).consume, "T1f Ink Tap 2 WM_POINTERUP swallowed");
+        chk(ink.on_input(K::Down, 1501, 1308, 40195, expanded_cands, 2, true).consume, "T1f Ink promoted WM_LBUTTONDOWN right after Up swallowed");
+        chk(ink.on_input(K::Up, 1501, 1308, 40196, expanded_cands, 2, true).consume, "T1f Ink promoted WM_LBUTTONUP swallowed");
+        chk(!ink.will_swallow_down(1500, 1910, 40250), "T1f Ink immediate next double-tap 60 ms later not swallowed");
+        chk(ink.on_input(K::Down, 1500, 1910, 40250, collapsed_cands, 1, true).consume == false && ink.detector().has_pending_tap(),
+            "T1f Ink immediate next Tap 1 arms cleanly");
+        chk(ink.on_input(K::Down, 1502, 1910, 40380, collapsed_cands, 1, true).fire,
+            "T1f Ink immediate next Tap 2 fires cleanly");
+    }
     // T2: outside radius, expired window, hardware bounce
     {
         DoubleTapHeaderCore core;
