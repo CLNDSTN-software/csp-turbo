@@ -140,6 +140,41 @@ def verify_source_guardrails(repo_root: Path) -> None:
             + "\n  ".join(bad_brl_incs)
         )
 
+    # Guardrail 3e (Hold Space to Scroll): panel_space_pan.hpp stays a static-only helper (no subclassing, OS hook,
+    # window class, timer or raw message box), and every PanelSpacePan::pre_wndproc call sits behind the cheap
+    # PanelSpacePan::wants gate in the same WndProc (keeps the zero-cost idle hover path).
+    psp_hdr = src_dir / "panel_space_pan.hpp"
+    if psp_hdr.exists():
+        psp_banned_re = re.compile(r"\b(?:SetWindowSubclass|SetWindowsHookEx[AW]?|RegisterClass(?:Ex)?[AW]?|SetTimer|MessageBox[AW]?)\s*\(")
+        psp_bad = []
+        for i, raw_ln in enumerate(psp_hdr.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            code_ln = strip_line_comment(raw_ln)
+            if psp_banned_re.search(code_ln):
+                psp_bad.append(f"panel_space_pan.hpp:{i}: {code_ln.strip()}")
+        assert not psp_bad, (
+            "panel_space_pan.hpp must not subclass, hook, register a class, start a timer or show a message box:\n  "
+            + "\n  ".join(psp_bad)
+        )
+    psp_ungated = []
+    for f in src_files:
+        if f.name == "panel_space_pan.hpp":
+            continue
+        lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for i, raw_ln in enumerate(lines, 1):
+            if "PanelSpacePan::pre_wndproc(" not in strip_line_comment(raw_ln):
+                continue
+            gated = False
+            for j in range(i - 2, max(-1, i - 80), -1):
+                prev = strip_line_comment(lines[j])
+                if "PanelSpacePan::wants(" in prev:
+                    gated = True
+                    break
+                if "CALLBACK" in prev:
+                    break
+            if not gated:
+                psp_ungated.append(f"{f.name}:{i}: PanelSpacePan::pre_wndproc without a preceding PanelSpacePan::wants gate")
+    assert not psp_ungated, "Hold Space to Scroll gate missing:\n  " + "\n  ".join(psp_ungated)
+
     # Guardrail 4: Every Timeline UI draw detour (detour_tl_*_draw) in dllmain.cpp must enter ScopedPureUiOverlayOp
     # so UI offscreen writes never poison is_active_brush_stroke(), GPU dirty flags, or RunningFileHistory.
     dll_lines = (src_dir / "dllmain.cpp").read_text(encoding="utf-8").splitlines()

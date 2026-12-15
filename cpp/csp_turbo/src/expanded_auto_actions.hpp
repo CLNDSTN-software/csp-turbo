@@ -43,6 +43,7 @@
 #include "config_and_stats.hpp"
 #include "csp_native_palette_host.hpp"
 #include "csp_theme.hpp"
+#include "panel_space_pan.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -12796,6 +12797,21 @@ private:
         auto* st = ps->studio_st;
         const int cnt = static_cast<int>(ps->items.size());
 
+        // Hold Space to Scroll: the press and its release are consumed, so pick-on-release never fires.
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+            PanRegion reg{};
+            reg.viewport = { 0, 2, cw, ch - 2 };
+            reg.pos_y    = &ps->scroll_y;
+            reg.max_y    = std::max(0, cnt * kItemH - std::max(1, ch - 4));
+            PanHost host{};
+            host.regions = &reg;
+            host.count   = 1;
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
+
         switch (msg) {
             case WM_ACTIVATE:
                 if (LOWORD(wp) == WA_INACTIVE) PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -13031,6 +13047,21 @@ private:
             const int vh = std::max(1, static_cast<int>(cr.bottom - cr.top) - kHdrH - kFootH - 2);
             ps->scroll_y = std::clamp(ps->scroll_y, 0, std::max(0, n_rows * kRowH - vh));
         };
+
+        // Hold Space to Scroll: the press and its release are consumed, so pick-on-release never fires.
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+            PanRegion reg{};
+            reg.viewport = { 0, kHdrH, cw - kSbW, ch - kFootH };
+            reg.pos_y    = &ps->scroll_y;
+            reg.max_y    = std::max(0, n_rows * kRowH - std::max(1, ch - kHdrH - kFootH - 2));
+            PanHost host{};
+            host.regions = &reg;
+            host.count   = 1;
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
 
         switch (msg) {
             case WM_ACTIVATE:
@@ -14669,6 +14700,51 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::studio_wnd_proc(HWND hwnd, UI
         st->status_banner = L"Renamed action to \"" + next + L"\" (updated in Shortcut Settings)";
         InvalidateRect(hwnd, nullptr, FALSE);
     };
+
+    // Hold Space to Scroll: each of the four panes pans on its own (child EDITs are never panned).
+    if (PanelSpacePan::wants(hwnd, msg)) {
+        const StudioLayout L = calc_layout();
+        int doc_cnt = 0;
+        get_script_docs(doc_cnt);
+        const int n_blk = (st->sel_action >= 0 && st->sel_action < static_cast<int>(st->acts.size()))
+                            ? static_cast<int>(st->acts[st->sel_action].blocks.size()) : 0;
+        auto max_of = [](int count, int row_h, const RECT& r) {
+            return std::max(0, count * row_h - std::max(1, static_cast<int>(r.bottom - r.top)));
+        };
+        auto minus_sb = [](RECT r, const RECT& sb) { r.right = std::min(r.right, sb.left); return r; };
+        PanRegion regs[4]{};
+        int n = 0;
+        regs[n].viewport = minus_sb(L.rc_act_list, L.rc_act_sb);
+        regs[n].pos_y    = &st->scroll_acts;
+        regs[n].max_y    = max_of(static_cast<int>(st->acts.size()), kActRowH, L.rc_act_list);
+        ++n;
+        if (L.pal_visible) {
+            regs[n].viewport = minus_sb(L.rc_pal_list, L.rc_pal_sb);
+            regs[n].pos_y    = st->pal_criteria_tab ? &st->scroll_crit : &st->scroll_pal;
+            regs[n].max_y    = max_of(st->pal_criteria_tab ? kCritRowCount : kPalRowCount, kPalRowH, L.rc_pal_list);
+            ++n;
+        }
+        if (!st->script_mode) {
+            regs[n].viewport = minus_sb(L.rc_canvas, L.rc_canvas_sb);
+            regs[n].pos_y    = &st->scroll_canvas;
+            regs[n].max_y    = max_of(n_blk, kRowH, L.rc_canvas);
+            ++n;
+        }
+        if (L.docs_visible) {
+            regs[n].viewport = minus_sb(L.rc_docs_list, L.rc_docs_sb);
+            regs[n].pos_y    = &st->scroll_docs;
+            regs[n].max_y    = max_of(doc_cnt, kDocCardH, L.rc_docs_list);
+            ++n;
+        }
+        PanHost host{};
+        host.regions    = regs;
+        host.count      = n;
+        host.ctx        = st;
+        host.suppressed = st->dragging || st->drag_act || st->drag_sb_pane != -1;
+        host.on_begin   = [](void* c, HWND, int) noexcept { close_all_studio_popups(static_cast<StudioUiState*>(c)); };
+        LRESULT psp_res = 0;
+        if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+    }
 
     switch (msg) {
         case WM_CREATE: {
@@ -17144,6 +17220,22 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::my_actions_wnd_proc(HWND hwnd
         const int ty  = static_cast<int>(L.rc_sb.top) + ((trk - h) * std::clamp(st->scroll_y, 0, max_sc)) / max_sc;
         return RECT{ L.rc_sb.left + 2, ty + 2, L.rc_sb.right - 2, ty + h - 2 };
     };
+
+    // Hold Space to Scroll: Space + drag pans the list; the press never selects, reorders or runs an action.
+    if (PanelSpacePan::wants(hwnd, msg)) {
+        const MyLayout L = calc_layout();
+        PanRegion reg{};
+        reg.viewport = { L.rc_list.left, L.rc_list.top, L.rc_sb.left, L.rc_list.bottom };
+        reg.pos_y    = &st->scroll_y;
+        reg.max_y    = std::max(0, static_cast<int>(st->acts.size()) * kRowH
+                                   - std::max(1, static_cast<int>(L.rc_list.bottom - L.rc_list.top)));
+        PanHost host{};
+        host.regions    = &reg;
+        host.count      = 1;
+        host.suppressed = st->drag_act || st->drag_sb;
+        LRESULT psp_res = 0;
+        if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+    }
 
     switch (msg) {
         case WM_CREATE:

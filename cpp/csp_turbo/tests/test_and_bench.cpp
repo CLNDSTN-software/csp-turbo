@@ -69,6 +69,7 @@
 #include "e82_canon3d_tests.hpp" // E82 canonical 3D + pose hygiene + duplicate paints (C1-C15, G1-G7, Z1-Z10, D1-D4)
 #include "bug_report_log_tests.hpp" // v1.0.3 Bug Reports & Logs (recorder, slicing, report, privacy, files, COM, panel)
 #include "alt_menu_tests.hpp" // Experimental: Disable Alt Menu Activation (filter, Stock Mode, config, panel)
+#include "panel_space_pan_tests.hpp" // Hold Space to Scroll in CSP-Turbo panels and popups (S/G/H/L/C/F/K + ABI lock)
 
 using namespace csp_turbo;
 
@@ -36662,6 +36663,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fam == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--panel-space-pan") == 0) { // Hold Space to Scroll in CSP-Turbo panels suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fps = report_suite_fails("run_panel_space_pan_tests", run_panel_space_pan_tests());
+            std::printf(fps == 0 ? "ALL HOLD SPACE TO SCROLL TESTS PASSED\n" : "HOLD SPACE TO SCROLL: %d failures\n", fps);
+            pool.shutdown();
+            return fps == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--bug-report-log") == 0) { // v1.0.3 Bug Reports & Logs suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fbl = report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
@@ -36775,6 +36783,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pose3d_tests", run_e82_pose3d_tests());
     fails += report_suite_fails("run_e82_canon3d_tests", run_e82_canon3d_tests());
     fails += report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
+    fails += report_suite_fails("run_panel_space_pan_tests", run_panel_space_pan_tests());
     fails += report_suite_fails("run_e82_gpu_cpu_opt_tests", run_e82_gpu_cpu_opt_tests());
     fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());

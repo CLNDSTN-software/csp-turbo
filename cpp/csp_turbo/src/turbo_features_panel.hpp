@@ -5,6 +5,7 @@
 #include "auto_tool_switch.hpp"
 #include "config_and_stats.hpp"
 #include "csp_theme.hpp"
+#include "panel_space_pan.hpp"
 #include "running_file_history.hpp"
 #include "ui_turbo_engines.hpp"
 
@@ -1938,6 +1939,11 @@ private:
         if (msg == WM_NCDESTROY) {
             RemovePropW(hwnd, L"CSPTurboBufOrig");
             return CallWindowProcW(orig, hwnd, msg, wp, lp);
+        }
+        // Hold Space to Scroll: a Space-press on an unfocused box pans the panel instead of focusing it.
+        if (GetFocus() != hwnd) {
+            LRESULT fr = 0;
+            if (PanelSpacePan::child_forward(hwnd, GetParent(hwnd), msg, wp, lp, fr)) return fr;
         }
         if (msg == WM_ERASEBKGND) return 1;
         if (msg == WM_PAINT) {
@@ -4059,6 +4065,22 @@ private:
         auto* self = reinterpret_cast<TurboFeaturesPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
         constexpr int kRowH = 22;
+        // Hold Space to Scroll: row-quantized pan; the press is consumed so pick-on-down never fires.
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            const int w = cr.right - cr.left, h = cr.bottom - cr.top;
+            const int vis = std::max(1, (h - 2) / kRowH);
+            PanRegion reg{};
+            reg.viewport  = { 1, 1, w - 9, h - 1 };
+            reg.pos_y     = &self->popup_scroll_;
+            reg.max_y     = std::max(0, static_cast<int>(self->popup_items_.size()) - vis);
+            reg.quantum_y = kRowH;
+            PanHost host{};
+            host.regions = &reg;
+            host.count   = 1;
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
         switch (msg) {
             case WM_ERASEBKGND:
                 return 1;
@@ -4617,6 +4639,25 @@ private:
         return nullptr;
     }
 
+    // Hold Space to Scroll (panel_space_pan.hpp). Static member functions only:
+    // 0 bytes added to sizeof(TurboFeaturesPanel), member layout untouched (Gen-0 ABI).
+    static void psp_apply(void* ctx, HWND, int /*x*/, int y) noexcept {
+        static_cast<TurboFeaturesPanel*>(ctx)->scroll_to(y);           // clamp + reposition_edits + RedrawWindow
+    }
+    static void psp_on_begin(void* ctx, HWND, int) noexcept {
+        static_cast<TurboFeaturesPanel*>(ctx)->close_dropdown_popup();  // the popup would float at a stale position
+    }
+
+public:
+    // Gen-0 ABI probes (constexpr, no storage): pinned by static_assert below the class.
+    static constexpr size_t abi_off_content_h() noexcept    { return offsetof(TurboFeaturesPanel, content_h_); }
+    static constexpr size_t abi_off_scroll_y() noexcept     { return offsetof(TurboFeaturesPanel, scroll_y_); }
+    static constexpr size_t abi_off_sb_drag() noexcept      { return offsetof(TurboFeaturesPanel, sb_drag_); }
+    static constexpr size_t abi_off_popup_scroll() noexcept { return offsetof(TurboFeaturesPanel, popup_scroll_); }
+    static constexpr size_t abi_off_panel_hwnd() noexcept   { return offsetof(TurboFeaturesPanel, panel_hwnd_); }
+    static constexpr size_t abi_off_cfg() noexcept          { return offsetof(TurboFeaturesPanel, cfg_); }
+
+private:
     void scroll_to(int new_y) {
         if (!panel_hwnd_) return;
         RECT cr{};
@@ -4637,6 +4678,26 @@ private:
         }
         auto* self = reinterpret_cast<TurboFeaturesPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+
+        // Hold Space to Scroll: Space + drag pans the panel below the pinned tab strip.
+        if (PanelSpacePan::wants(hwnd, msg)) {
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            const int w = cr.right - cr.left, h = cr.bottom - cr.top;
+            const int max_s = std::max(0, self->content_h_ - h);                    // same expression as scroll_to()
+            PanRegion reg{};
+            reg.viewport = { 0, s_scroll_top_y_, w - (max_s > 0 ? 14 : 0), h };     // below pinned strip, left of scrollbar
+            reg.pos_y = &self->scroll_y_;
+            reg.max_y = max_s;
+            reg.apply = &psp_apply;
+            PanHost host{};
+            host.regions    = &reg;
+            host.count      = 1;
+            host.ctx        = self;
+            host.on_begin   = &psp_on_begin;
+            host.suppressed = is_capturing_hotkey() || self->sb_drag_ || self->shutting_down_;
+            LRESULT psp_res = 0;
+            if (PanelSpacePan::pre_wndproc(hwnd, msg, wp, lp, host, psp_res)) return psp_res;
+        }
 
         switch (msg) {
             case WM_CLOSE:
@@ -5406,5 +5467,15 @@ private:
 static_assert(TurboFeaturesPanel::test_bug_log_section_bit() == (1u << 20u), "Bug Reports & Logs uses section bit 20");
 static_assert(TurboFeaturesPanel::test_section_bits_unchanged(),
               "existing section bits must not move; bug report widget ids must be appended at the end");
+
+// Gen-0 ABI lock (values read from the unmodified v1.0.4-dev layout). Hold Space to Scroll keeps all of its
+// state in panel_space_pan.hpp's side table: nothing may add, remove or move a member of this class.
+static_assert(sizeof(TurboFeaturesPanel) == 1856u, "Gen-0 ABI: TurboFeaturesPanel size changed");
+static_assert(TurboFeaturesPanel::abi_off_panel_hwnd()   == 640u,  "Gen-0 ABI: TurboFeaturesPanel::panel_hwnd_ moved");
+static_assert(TurboFeaturesPanel::abi_off_cfg()          == 840u,  "Gen-0 ABI: TurboFeaturesPanel::cfg_ moved");
+static_assert(TurboFeaturesPanel::abi_off_content_h()    == 1752u, "Gen-0 ABI: TurboFeaturesPanel::content_h_ moved");
+static_assert(TurboFeaturesPanel::abi_off_scroll_y()     == 1756u, "Gen-0 ABI: TurboFeaturesPanel::scroll_y_ moved");
+static_assert(TurboFeaturesPanel::abi_off_sb_drag()      == 1772u, "Gen-0 ABI: TurboFeaturesPanel::sb_drag_ moved");
+static_assert(TurboFeaturesPanel::abi_off_popup_scroll() == 1848u, "Gen-0 ABI: TurboFeaturesPanel::popup_scroll_ moved");
 
 } // namespace csp_turbo
