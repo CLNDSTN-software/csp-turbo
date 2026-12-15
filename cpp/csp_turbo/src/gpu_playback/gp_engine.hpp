@@ -1199,7 +1199,9 @@ private:
     PoseRec* find_or_add_pose(uint64_t page_key, const SurfaceDesc& sd, bool allow_evict_pose) noexcept {
         auto it = pose_dir_.find(page_key);
         if (it != pose_dir_.end()) return &it->second;
-        if (pose_dir_.size() >= max_poses_) {
+        // while, not if: after a live set_pose_limits() lowered max_poses, a single eviction per new pose would keep
+        // the directory above the cap forever.
+        while (pose_dir_.size() >= max_poses_) {
             if (!allow_evict_pose || !evict_lru_pose()) return nullptr;
         }
         PoseRec r{};
