@@ -80,6 +80,8 @@ using vpanel::RectI;
 // ----------------------------------------------------------------------------
 namespace rva {
 inline constexpr uint64_t kVtablePWBoothDragBar      = 0x4CF4998ULL;
+inline constexpr uint64_t kVtablePWBoothTabBar       = 0x4CDBC88ULL;
+inline constexpr uint64_t kVtablePWBoothTab          = 0x4CDB840ULL;
 inline constexpr uint64_t kVtablePWDockDragBar       = 0x4CF40E8ULL;
 inline constexpr uint64_t kVtablePWDockContainer     = vpanel::rva::kVtablePWDockContainer; // 0x4CDA7D0
 inline constexpr uint64_t kVtablePWBooth             = vpanel::rva::kVtablePWBooth;         // 0x4CDB378
@@ -93,6 +95,11 @@ inline constexpr uint64_t kSymBoothDragBarCollapse     = 0x5F95618ULL; // event 
 
 namespace off {
 inline constexpr size_t kOwnerHeaderSp          = 0x258; // PWBooth / PWDockContainer -> BoostSp<header drag bar>
+inline constexpr size_t kBoothTabBarSp          = 0x268; // PWBooth -> BoostSp<PWBoothTabBar> (horizontal top strip)
+inline constexpr size_t kTabBarMenuBtnSp        = 0x248; // PWBoothTabBar -> BoostSp<PWMenuButton> left menu button
+inline constexpr size_t kTabBarOverflowBtnSp    = 0x278; // PWBoothTabBar -> BoostSp<PWMenuButton> right overflow button
+inline constexpr size_t kTabBarTabsBegin        = 0x288; // PWBoothTabBar -> BoostSp<PWBoothTab>* begin
+inline constexpr size_t kTabBarTabsEnd          = 0x290; // PWBoothTabBar -> BoostSp<PWBoothTab>* end
 inline constexpr size_t kHeaderButton0          = 0x240; // BoostSp<PWPushButton> collapse chevron (1 <-> 3)
 inline constexpr size_t kHeaderButtonStride     = 0x10;  // +0x250 icon (1 <-> 2), +0x260 alt icon (1 <-> 2)
 inline constexpr size_t kBoothDragBarState      = 0x270; // int32_t 1/2/3
@@ -131,9 +138,10 @@ inline constexpr int      kButtonSlots   = 3;
 // 3. Pure decision model (no CSP memory)
 // ----------------------------------------------------------------------------
 enum class HeaderKind : uint8_t {
-    None       = 0,
-    DockColumn = 1, // PWDockDragBar at the top of a left / right dock column
-    BoothBar   = 2, // PWBoothDragBar on a bottom-docked palette (incl. Side-by-Side bottom rows)
+    None        = 0,
+    DockColumn  = 1, // PWDockDragBar at the top of a left / right dock column
+    BoothBar    = 2, // PWBoothDragBar vertical left strip on a bottom-docked palette
+    BoothTabBar = 3, // PWBoothTabBar horizontal top header strip on a bottom-docked palette (e.g. Timeline)
 };
 
 // Button slot whose stock click the double tap reproduces.
@@ -157,7 +165,7 @@ constexpr HeaderToggle resolve_header_toggle(
     HeaderKind kind, int32_t state, bool vis_collapse, bool vis_iconize, bool vis_iconize_alt) noexcept {
     if (kind == HeaderKind::None) return {};
     // The PWDockDragBar alt button has no standalone body to call; only PWBoothDragBar supports it.
-    const bool alt_ok = vis_iconize_alt && kind == HeaderKind::BoothBar;
+    const bool alt_ok = vis_iconize_alt && (kind == HeaderKind::BoothBar || kind == HeaderKind::BoothTabBar);
     switch (state) {
     case 1:
         if (vis_collapse) return { HeaderButton::Collapse, 3 };
@@ -179,13 +187,14 @@ constexpr HeaderToggle resolve_header_toggle(
 // Screen-space snapshot of one header bar (trivially copyable; filled by the live
 // enumerator or by tests).
 struct HeaderCandidate {
-    uint64_t   id        = 0;              // header view address (identity across taps)
-    HeaderKind kind      = HeaderKind::None;
-    int32_t    state     = 0;              // 1 expanded, 2 icon strip, 3 collapsed bar
-    RectI      bar{};                      // header screen rect
-    RectI      btn[kButtonSlots]{};        // chevron button screen rects
-    bool       btn_vis[kButtonSlots]{};    // chevron button visible flags
-    uint64_t   host_root = 0;              // root HWND of the window hosting the header (0 = unknown)
+    uint64_t   id         = 0;              // header view address (identity across taps)
+    uint64_t   action_bar = 0;              // toggle target view (0 => use id; BoothTabBar => owning PWBoothDragBar)
+    HeaderKind kind       = HeaderKind::None;
+    int32_t    state      = 0;              // 1 expanded, 2 icon strip, 3 collapsed bar
+    RectI      bar{};                       // header screen rect
+    RectI      btn[kButtonSlots]{};         // chevron button screen rects
+    bool       btn_vis[kButtonSlots]{};     // chevron button visible flags
+    uint64_t   host_root  = 0;              // root HWND of the window hosting the header (0 = unknown)
 
     constexpr HeaderToggle toggle() const noexcept {
         return resolve_header_toggle(kind, state, btn_vis[0], btn_vis[1], btn_vis[2]);
@@ -243,6 +252,40 @@ constexpr bool expand_collapsed_bottom_strip(const RectI& header, const RectI& s
     const int32_t db = strip.bottom - header.bottom;
     return dt >= -6 && dt <= 6 && db >= -6 && db <= 6 && strip.height() <= 64 &&
            strip.left <= header.left + 2 && strip.right > header.right;
+}
+
+// Computes the double-tap hit strip on a bottom palette's horizontal PWBoothTabBar:
+// - Always excludes the left menu button (+0x248) and any visible right overflow button (+0x278).
+// - Requires at least 1 visible tab (fail-closed if tab enumeration fails).
+// - For multi-tab palettes (tab_n >= 2) or compact mode (state != 1), excludes every visible tab
+//   so switching tabs or opening compact tab popups never collapses the dock.
+// - For single-tab expanded bottom palettes (such as Timeline), both the single title tab and all
+//   empty horizontal bar space to its right respond to double-tap.
+constexpr RectI compute_tabbar_hit_strip(
+    const RectI& tabbar, int32_t state,
+    const RectI& menu_btn, bool menu_vis,
+    const RectI& overflow_btn, bool overflow_vis,
+    const RectI* tabs, size_t tab_n) noexcept {
+    if (tabbar.empty() || tab_n == 0 || !tabs || tabbar.height() < kMinHeaderPx) return {};
+    int32_t left  = tabbar.left;
+    int32_t right = tabbar.right;
+    if (menu_vis && !menu_btn.empty() && menu_btn.right > left) {
+        const int32_t m_r = menu_btn.right + kButtonPadPx;
+        if (m_r > left) left = m_r;
+    }
+    if (tab_n >= 2 || state != 1) {
+        for (size_t i = 0; i < tab_n; ++i) {
+            if (tabs[i].empty()) continue;
+            const int32_t t_r = tabs[i].right + kButtonPadPx;
+            if (t_r > left) left = t_r;
+        }
+    }
+    if (overflow_vis && !overflow_btn.empty() && overflow_btn.left < right) {
+        const int32_t o_l = overflow_btn.left - kButtonPadPx;
+        if (o_l < right) right = o_l;
+    }
+    if (right - left < kMinHeaderPx) return {};
+    return RectI{ left, tabbar.top, right, tabbar.bottom };
 }
 
 constexpr int64_t dist_sq(int32_t ax, int32_t ay, int32_t bx, int32_t by) noexcept {
@@ -549,8 +592,10 @@ struct DockHeaderDoubleTapStats {
     uint64_t swallowed      = 0;
     uint64_t button_rejects = 0;
     uint64_t rebuilds       = 0;
-    uint64_t candidates     = 0;
-    uint64_t seh_faults     = 0;
+    uint64_t candidates        = 0;
+    uint64_t tabbar_candidates = 0;
+    uint64_t tabbar_fires      = 0;
+    uint64_t seh_faults        = 0;
     uint64_t to_collapsed   = 0;
     uint64_t to_expanded    = 0;
     uint64_t to_icons       = 0;
@@ -564,6 +609,7 @@ public:
         base_ = base;
         verified_ = base_ != 0 && verify_targets_seh();
         cand_n_ = 0;
+        tabbar_cand_n_.store(0, std::memory_order_relaxed);
         cache_t_ = 0ULL;
         core_.reset();
     }
@@ -573,6 +619,7 @@ public:
         if (!enabled || was != enabled) {
             core_.reset(); // Stock Mode / OFF: drop any pending tap, never mutate CSP
             cand_n_  = 0;
+            tabbar_cand_n_.store(0, std::memory_order_relaxed);
             cache_t_ = 0ULL;
         }
     }
@@ -581,6 +628,7 @@ public:
         enabled_.store(false, std::memory_order_release);
         core_.reset();
         cand_n_  = 0;
+        tabbar_cand_n_.store(0, std::memory_order_relaxed);
         cache_t_ = 0ULL;
         base_    = 0;
         verified_ = false;
@@ -652,6 +700,9 @@ public:
         }
         core_.on_fire_result(ok, now);
         if (ok) {
+            if (cands_[d.cand_index].kind == HeaderKind::BoothTabBar) {
+                tabbar_fires_.fetch_add(1, std::memory_order_relaxed);
+            }
             if (d.toggle.new_state == 3)      to_collapsed_.fetch_add(1, std::memory_order_relaxed);
             else if (d.toggle.new_state == 2) to_icons_.fetch_add(1, std::memory_order_relaxed);
             else                              to_expanded_.fetch_add(1, std::memory_order_relaxed);
@@ -662,16 +713,18 @@ public:
 
     DockHeaderDoubleTapStats stats() const noexcept {
         DockHeaderDoubleTapStats s{};
-        s.first_taps     = core_.first_taps();
-        s.fires          = core_.fires();
-        s.toggles        = core_.toggles();
-        s.fire_failures  = core_.fire_failures();
-        s.bounces        = core_.bounces();
-        s.swallowed      = core_.swallowed();
-        s.button_rejects = core_.button_rejects();
-        s.rebuilds       = rebuilds_.load(std::memory_order_relaxed);
-        s.candidates     = cand_n_;
-        s.seh_faults     = seh_faults_.load(std::memory_order_relaxed);
+        s.first_taps        = core_.first_taps();
+        s.fires             = core_.fires();
+        s.toggles           = core_.toggles();
+        s.fire_failures     = core_.fire_failures();
+        s.bounces           = core_.bounces();
+        s.swallowed         = core_.swallowed();
+        s.button_rejects    = core_.button_rejects();
+        s.rebuilds          = rebuilds_.load(std::memory_order_relaxed);
+        s.candidates        = cand_n_;
+        s.tabbar_candidates = tabbar_cand_n_.load(std::memory_order_relaxed);
+        s.tabbar_fires      = tabbar_fires_.load(std::memory_order_relaxed);
+        s.seh_faults        = seh_faults_.load(std::memory_order_relaxed);
         s.to_collapsed   = to_collapsed_.load(std::memory_order_relaxed);
         s.to_expanded    = to_expanded_.load(std::memory_order_relaxed);
         s.to_icons       = to_icons_.load(std::memory_order_relaxed);
@@ -711,6 +764,11 @@ private:
             n = 0;
         }
         cand_n_  = n;
+        size_t tb_n = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (cands_[i].kind == HeaderKind::BoothTabBar) ++tb_n;
+        }
+        tabbar_cand_n_.store(tb_n, std::memory_order_relaxed);
         cache_t_ = now;
         rebuilds_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -780,7 +838,12 @@ private:
                                     void* bar = *reinterpret_cast<void* const*>(
                                         reinterpret_cast<const uint8_t*>(booth) + off::kOwnerHeaderSp);
                                     if (vt_is(bar, vt_booth_bar)) {
+                                        const size_t before = out_n;
                                         add_candidate_seh(bar, booth, HeaderKind::BoothBar, out_n);
+                                        if (out_n > before) {
+                                            const HeaderCandidate drag_copy = cands_[before];
+                                            add_bottom_tabbar_candidate_seh(booth, bar, drag_copy, out_n);
+                                        }
                                     }
                                 }
                                 void* up = parent_of(booth);
@@ -907,9 +970,82 @@ private:
         }
     }
 
+    // Registers the horizontal PWBoothTabBar across the top of a bottom-docked palette
+    // (state 1 expanded or state 2 compact), routing toggles through its owning PWBoothDragBar.
+    void add_bottom_tabbar_candidate_seh(void* booth, void* drag_bar, const HeaderCandidate& drag_cand, size_t& io_n) noexcept {
+        if (io_n >= kMaxCandidates || !booth || !drag_bar) return;
+        if (drag_cand.state != 1 && drag_cand.state != 2) return;
+        if (!drag_cand.toggle().valid()) return;
+        const uintptr_t vt_tabbar = base_ + rva::kVtablePWBoothTabBar;
+        const uintptr_t vt_tab    = base_ + rva::kVtablePWBoothTab;
+        __try {
+            void* tab_bar = *reinterpret_cast<void* const*>(
+                reinterpret_cast<const uint8_t*>(booth) + off::kBoothTabBarSp);
+            if (!vt_is(tab_bar, vt_tabbar)) return;
+            const uint64_t id = reinterpret_cast<uint64_t>(tab_bar);
+            for (size_t i = 0; i < io_n; ++i) {
+                if (cands_[i].id == id) return;
+            }
+            using FnIsTreeVis = int32_t(__fastcall*)(void*);
+            const auto* tb = reinterpret_cast<const uint8_t*>(tab_bar);
+            if (*reinterpret_cast<const int32_t*>(tb + vpanel::off::kViewVisible) != 1) return;
+            if (fn_at<FnIsTreeVis>(vpanel::rva::kHelperViewIsTreeVisible)(tab_bar) == 0) return;
+
+            RectI tb_rc{};
+            if (!view_screen_rect_seh(tab_bar, tb_rc) || tb_rc.width() < kMinHeaderPx || tb_rc.height() < kMinHeaderPx) return;
+
+            auto read_opt_btn = [&](size_t sp_off, RectI& out_r, bool& out_vis) noexcept {
+                out_r = {};
+                out_vis = false;
+                void* btn = *reinterpret_cast<void* const*>(tb + sp_off);
+                if (!vpanel::seh::validate_pwview_seh(btn)) return;
+                int32_t vis = 0;
+                if (!vpanel::seh::read_pwview_visible_seh(btn, vis) || vis != 1) return;
+                if (view_screen_rect_seh(btn, out_r)) out_vis = true;
+            };
+
+            RectI menu_rc{}; bool menu_vis = false;
+            RectI ovf_rc{};  bool ovf_vis  = false;
+            read_opt_btn(off::kTabBarMenuBtnSp, menu_rc, menu_vis);
+            read_opt_btn(off::kTabBarOverflowBtnSp, ovf_rc, ovf_vis);
+
+            const auto* tabs_beg = *reinterpret_cast<const BoostSp* const*>(tb + off::kTabBarTabsBegin);
+            const auto* tabs_end = *reinterpret_cast<const BoostSp* const*>(tb + off::kTabBarTabsEnd);
+            if (!vpanel::seh::is_plausible_ptr(tabs_beg) || !vpanel::seh::is_plausible_ptr(tabs_end) || tabs_end <= tabs_beg) return;
+            const ptrdiff_t raw_n = tabs_end - tabs_beg;
+            if (raw_n <= 0 || raw_n > 64) return;
+
+            RectI tab_rects[64]{};
+            size_t tab_n = 0;
+            for (ptrdiff_t i = 0; i < raw_n && tab_n < 64u; ++i) {
+                void* t = tabs_beg[i].px;
+                if (!vt_is(t, vt_tab)) continue;
+                int32_t vis = 0;
+                if (!vpanel::seh::read_pwview_visible_seh(t, vis) || vis != 1) continue;
+                RectI tr{};
+                if (view_screen_rect_seh(t, tr)) tab_rects[tab_n++] = tr;
+            }
+            const RectI hit_rc = compute_tabbar_hit_strip(
+                tb_rc, drag_cand.state, menu_rc, menu_vis, ovf_rc, ovf_vis, tab_rects, tab_n);
+            if (hit_rc.empty()) return;
+
+            HeaderCandidate c{};
+            c.id         = id;
+            c.action_bar = reinterpret_cast<uint64_t>(drag_bar);
+            c.kind       = HeaderKind::BoothTabBar;
+            c.state      = drag_cand.state;
+            c.bar        = hit_rc;
+            for (int i = 0; i < kButtonSlots; ++i) c.btn_vis[i] = drag_cand.btn_vis[i];
+            c.host_root  = drag_cand.host_root;
+            cands_[io_n++] = c;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            seh_faults_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     // Reproduces the stock chevron click for the chosen button, then confirms the new state.
     bool perform_toggle_seh(const HeaderCandidate& c, HeaderToggle tg) noexcept {
-        void* bar = reinterpret_cast<void*>(c.id);
+        void* bar = reinterpret_cast<void*>(c.action_bar ? c.action_bar : c.id);
         __try {
             auto* b = reinterpret_cast<uint8_t*>(bar);
             if (c.kind == HeaderKind::DockColumn) {
@@ -925,7 +1061,7 @@ private:
                 }
                 return *reinterpret_cast<const int32_t*>(b + off::kDockDragBarState) == tg.new_state;
             }
-            if (c.kind == HeaderKind::BoothBar) {
+            if (c.kind == HeaderKind::BoothBar || c.kind == HeaderKind::BoothTabBar) {
                 if (!vt_is(bar, base_ + rva::kVtablePWBoothDragBar)) return false;
                 auto* st_p = reinterpret_cast<int32_t*>(b + off::kBoothDragBarState);
                 const int32_t st = *st_p;
@@ -988,6 +1124,8 @@ private:
     HeaderCandidate      cands_[kMaxCandidates]{};
     size_t               cand_n_   = 0;
     uint64_t             cache_t_  = 0ULL;
+    std::atomic<size_t>   tabbar_cand_n_{ 0 };
+    std::atomic<uint64_t> tabbar_fires_{ 0 };
     std::atomic<uint64_t> rebuilds_{ 0 };
     std::atomic<uint64_t> seh_faults_{ 0 };
     std::atomic<uint64_t> to_collapsed_{ 0 };
