@@ -66,6 +66,7 @@
 #include <vector>
 
 #include "fuzz_edge_tests.hpp"
+#include "e82_canon3d_tests.hpp" // E82 canonical 3D + pose hygiene + duplicate paints (C1-C15, G1-G7, Z1-Z10, D1-D4)
 
 using namespace csp_turbo;
 
@@ -11519,7 +11520,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size unexpected!");
+            static_assert(sizeof(TurboConfigExt) == 888u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887)
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -33506,7 +33507,7 @@ static int run_double_tap_header_collapse_tests() {
     {
         static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u,
                       "exp_double_tap_header_collapse must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size unexpected!");
+        static_assert(sizeof(TurboConfigExt) == 888u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887)
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
@@ -34772,7 +34773,7 @@ static int run_e82_pose3d_tests() {
             !pool->pose_color_resident(pa, gp::Lod{ 0u }, gp::TileXY{ 0, 0 }) && pool->stats().pose_evictions == 1u,
             "P13 whole-pose eviction: slots freed, uniform entries gone, directory entry gone");
 
-        // P15: a cel upload steals one slot of a pose (poses above their floor, pool full).
+        // P15 (canonical design I-POSE-WHOLE): a cel upload into a full pool never takes a single slot of a pose.
         std::vector<std::vector<uint32_t>> tiles;
         for (uint32_t i = 0u; i < 8u; ++i) tiles.push_back(make_tile(100u + i));
         ++frame; pool->begin_frame(&tbl, &csrc, frame);
@@ -34800,13 +34801,14 @@ static int run_e82_pose3d_tests() {
             const gp::TileXY t{ static_cast<int16_t>(i % 8), static_cast<int16_t>(i / 8) };
             if (pool->pose_color_resident(pa, gp::Lod{ 0u }, t)) ++kept; else ++lost;
         }
-        chk(lost == 1u && kept == 39u, "P15 exactly the stolen tile misses, the pose's other tiles hit");
-        uint32_t stolen_idx = UINT32_MAX;
-        for (uint32_t s : pslots) if (!pool->debug_slot_is_pose(s)) stolen_idx = s;
-        chk(stolen_idx != UINT32_MAX, "P15 the stolen slot now holds a cel page");
+        chk(lost == 0u && kept == 40u && pool->debug_pose_dir_consistent(),
+            "P15 the cel recycles an untouched cel slot: the pose keeps every tile (I-POSE-WHOLE)");
+        bool all_pose = true;
+        for (uint32_t s : pslots) all_pose = all_pose && pool->debug_slot_is_pose(s);
+        chk(all_pose, "P15 no slot of the pose holds a cel page");
         pool->evict_pose(pa.page_key());
-        chk(pool->color_resident(cel, gp::Lod{ 0u }, stolen_t, sm.id) && pool->pose_slots_live() == 0u && pool->cel_slots_live() == 89u,
-            "P15 evict_pose does not free the cel's slot (slot.key verified)");
+        chk(pool->color_resident(cel, gp::Lod{ 0u }, stolen_t, sm.id) && pool->pose_slots_live() == 0u && pool->cel_slots_live() == 88u,
+            "P15 evict_pose frees exactly the pose's own slots (the cel stays)");
 
         // P14: flood cels with poses resident -> poses never under their floor.
         ++frame; pool->begin_frame(&tbl, &csrc, frame);
@@ -34824,8 +34826,8 @@ static int run_e82_pose3d_tests() {
             pool->commit_color_tile(cel2, gp::Lod{ 0u }, t, m, tiles[i & 7].data());
             min_pose = std::min<uint32_t>(min_pose, pool->pose_slots_live());
         }
-        chk(min_pose >= pool->pose_floor_slots() && pool->pose_slots_live() == pool->pose_floor_slots(),
-            "P14 a cel flood pushes poses down to their floor (32), never under");
+        chk(min_pose == 39u && pool->pose_slots_live() == 39u && pool->debug_pose_dir_consistent(),
+            "P14 a cel flood recycles untouched cel pages first: the whole pose (39 pages) stays (I-POSE-WHOLE)");
         // Flood poses with the cel arena full -> cels never under their floor, poses never over their cap.
         uint32_t min_cel = pool->cel_slots_live(), max_pose = pool->pose_slots_live();
         for (int32_t p = 0; p < 30; ++p) {
@@ -34970,7 +34972,7 @@ static int run_e82_pose3d_tests() {
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
-        static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size");
+        static_assert(sizeof(TurboConfigExt) == 888u, "TurboConfigExt size"); // + 7 canonical 3D int32 keys (860..887)
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
             def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
@@ -36058,6 +36060,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fp == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--e82-canon3d") == 0) { // Engine 82 canonical 3D + pose hygiene + duplicate paints suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fc = report_suite_fails("run_e82_canon3d_tests", run_e82_canon3d_tests());
+            std::printf(fc == 0 ? "ALL E82 CANON3D TESTS PASSED\n" : "E82 CANON3D: %d failures\n", fc);
+            pool.shutdown();
+            return fc == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pr3b") == 0) { // Engine 82 PR 3B ProxyFx suite alone (fast iteration)
             std::printf("=== csp_turbo_tests --e82-pr3b ===\n");
             const int f3b = report_suite_fails("run_e82_pr3b_proxy_fx_tests", run_e82_pr3b_proxy_fx_tests());
@@ -36149,6 +36158,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_pr4_homography_tests", run_e82_pr4_homography_tests());
     fails += report_suite_fails("run_e82_solid_palette_tests", run_e82_solid_palette_tests());
     fails += report_suite_fails("run_e82_pose3d_tests", run_e82_pose3d_tests());
+    fails += report_suite_fails("run_e82_canon3d_tests", run_e82_canon3d_tests());
     fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());

@@ -143,10 +143,18 @@ struct PoolStats {
     uint64_t pose_commit_fail     = 0u; // pose tiles that found no slot (pool full / frozen admission)
     uint64_t pose_cap_slots       = 0u; // gpu_playback_pose3d_vram_pct of the color slot capacity
     uint64_t cel_pages_resident   = 0u; // non-uniform cel (2D / lazy / ProxyFx) pages in color slots
+    // E82 pose hygiene + canonical 3D (appended; internal to one DLL generation).
+    uint64_t pose_rollbacks        = 0u; // new poses removed whole after a partial commit (I-POSE-WHOLE)
+    uint64_t pose_orphans          = 0u; // pose slots found with no PoseRec (released; expected 0)
+    uint64_t canon_slots_live      = 0u; // canonical 3D tile pages in color slots
+    uint64_t canon_spaces_live     = 0u; // canonical spaces in the directory
+    uint64_t canon_rects_committed = 0u; // canonical rects uploaded (strips + aprons)
+    uint64_t canon_commit_fail     = 0u; // canonical rects that found no slot
 };
 
-// E82 pose cache (Section 4.9): each color slot holds a cel page or a pose page; both are caches with a floor.
-enum class SlotClass : uint8_t { Cel = 0u, Pose = 1u };
+// E82 pose cache (Section 4.9): each color slot holds a cel page, a pose page or a canonical 3D tile.
+// Cel and Canon slots may be evicted one at a time; Pose slots only leave with their whole pose (I-POSE-WHOLE).
+enum class SlotClass : uint8_t { Cel = 0u, Pose = 1u, Canon = 2u };
 
 class PagePool final : public PageResolver {
 public:
@@ -211,6 +219,10 @@ public:
         bool              is_empty    = false;
         SlotClass         klass       = SlotClass::Cel; // E82 pose cache: owner class (Section 4.9 floors)
         ContentKey        content{};                    // pose pages: 128-bit hash of the committed pixels (audit)
+        CanonCover        cover{};                      // canonical tiles: written coverage (I-CANON-COVER)
+        uint32_t          canon_serial = 0u;            // canonical tiles: bumped on every write (id_hash input)
+        bool              canon_opaque = false;         // canonical tiles: every write so far was opaque
+        uint64_t          canon_pin    = 0ULL;          // canonical tiles: pin epoch of the last paint that needed it
     };
 
     // E82 pose cache: one directory entry per resident pose (UI thread mutates; workers find + touch last_frame).
@@ -221,6 +233,7 @@ public:
         RelaxedFrameStamp     last_frame{};   // touched by compile workers (relaxed atomic), read on the UI thread
         std::vector<uint32_t> slots;          // color slot indices (slot.key is verified before freeing: a cel may steal one)
         std::vector<PageKey>  uniform_keys;   // zero-VRAM uniform / empty tiles of this pose
+        bool                  canon = false;  // canonical space: slots is a superset (verified by key on use)
     };
 
     struct MaskSlot {
@@ -386,6 +399,9 @@ public:
     // Check if (sid, lod, tile) is resident and valid against live TileIdentity!
     TilePageFacts resolve_color(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept override {
         const SurfaceDesc* sd = cur_surfaces_ ? cur_surfaces_->get(sid) : nullptr;
+        // E82 canonical 3D: resident tile -> Ready page; absent -> transparent Ready (I-CANON-COVER guarantees no visible
+        // pixel maps to one). Never sets missing_want: nothing is streamed.
+        if (sd && sd->is_canon()) return resolve_color_canon(*sd, want_lod, tile);
         // E82 pose cache (I-POSE-NOSTREAM / I-POSE-NOHOLE): exact pose page, or Stale with the last good pose.
         // Never sets missing_want, so the compiler never emits a StreamWant for a pose surface.
         if (sd && sd->is_pose_keyed()) return resolve_color_pose(*sd, want_lod, tile);
@@ -482,16 +498,20 @@ public:
         PoseRec* rec = find_or_add_pose(pgk, sd, allow_evict_pose);
         if (!rec) { ++stats_.pose_commit_fail; return false; }
         rec->last_frame = cur_frame_;
-        // A pose created by this call and left without a page (no slot) leaves the directory again.
-        auto drop_if_empty = [&]() noexcept {
+        // I-POSE-WHOLE (Section 4.3): the pose this commit created leaves whole (never a partial pose in the directory).
+        auto rollback = [&]() noexcept {
             if (known) return;
-            auto it_rec = pose_dir_.find(pgk);
-            if (it_rec != pose_dir_.end() && it_rec->second.slots.empty() && it_rec->second.uniform_keys.empty()) pose_dir_.erase(it_rec);
+            if (pose_dir_.find(pgk) != pose_dir_.end()) { evict_pose_impl(pgk, false); ++stats_.pose_rollbacks; }
         };
 
         if (meta.all_empty || meta.uniform) {
             auto it_old = color_map_.find(pk);
-            if (it_old != color_map_.end()) release_color_slot(it_old->second);
+            if (it_old != color_map_.end()) {
+                const uint32_t old_idx = it_old->second;
+                release_color_slot(old_idx);
+                auto& sl = rec->slots;
+                sl.erase(std::remove(sl.begin(), sl.end(), old_idx), sl.end());
+            }
             UniformEntry ue{};
             ue.id           = id;
             ue.uniform_bgra = meta.all_empty ? 0u : meta.uniform_bgra;
@@ -515,13 +535,17 @@ public:
             slot_idx = it->second;
         } else {
             slot_idx = alloc_color_slot(SlotClass::Pose, allow_evict_pose);
-            if (slot_idx == UINT32_MAX) { ++stats_.pose_commit_fail; drop_if_empty(); return false; }
+            if (slot_idx == UINT32_MAX) { ++stats_.pose_commit_fail; rollback(); return false; }
         }
         ColorSlot& cs = color_slots_[slot_idx];
         if (!upload_color_slot(cs, bgra_256x256)) {
-            if (cs.occupied) release_color_slot(slot_idx);
+            if (cs.occupied) {
+                release_color_slot(slot_idx);
+                auto& sl = rec->slots;
+                sl.erase(std::remove(sl.begin(), sl.end(), slot_idx), sl.end());
+            }
             ++stats_.pose_commit_fail;
-            drop_if_empty();
+            rollback();
             return false;
         }
         if (!cs.occupied) {
@@ -572,34 +596,331 @@ public:
     bool debug_uniform_present(const PageKey& k) const noexcept { return uniform_map_.find(k) != uniform_map_.end(); }
 
     // I-POSE-EVICT: a pose leaves whole (its slots, each verified by slot.key, and every uniform entry).
-    void evict_pose(uint64_t page_key) noexcept {
-        auto it = pose_dir_.find(page_key);
-        if (it == pose_dir_.end()) return;
-        for (const uint32_t idx : it->second.slots) {
-            if (idx >= color_slots_.size()) continue;
-            const ColorSlot& cs = color_slots_[idx];
-            // A cel upload (or another pose) may have taken this slot since: free it only if it is still ours.
-            if (cs.occupied && cs.klass == SlotClass::Pose && cs.key.surface_key == page_key) release_color_slot(idx);
-        }
-        for (const PageKey& k : it->second.uniform_keys) {
-            auto itu = uniform_map_.find(k);
-            if (itu != uniform_map_.end() && itu->second.pose) uniform_map_.erase(itu);
-        }
-        pose_dir_.erase(it);
-        ++stats_.pose_evictions;
-    }
+    void evict_pose(uint64_t page_key) noexcept { evict_pose_impl(page_key, true); }
 
-    // Drops every pose page and pose uniform entry (feature off, teardown, tests). Cel pages stay.
+    // Drops every pose page, pose uniform entry and canonical tile (feature off, teardown, tests). Cel pages stay.
     void purge_poses() noexcept {
         for (uint32_t i = 0u; i < static_cast<uint32_t>(color_slots_.size()); ++i) {
-            if (color_slots_[i].occupied && color_slots_[i].klass == SlotClass::Pose) release_color_slot(i);
+            if (color_slots_[i].occupied && color_slots_[i].klass != SlotClass::Cel) release_color_slot(i);
         }
         for (auto it = uniform_map_.begin(); it != uniform_map_.end();) {
             if (it->second.pose) it = uniform_map_.erase(it);
             else ++it;
         }
         pose_dir_.clear();
-        pose_slots_live_ = 0u;
+        pose_slots_live_  = 0u;
+        canon_slots_live_ = 0u;
+    }
+
+    // ---- E82 pose hygiene (canonical design Section 4). UI thread only, quiet pool. ----
+    // Room a new / growing pose may take without evicting another pose:
+    // min(pose_cap - pose - canon, unoccupied + growable + untouched cel above cel_floor).
+    uint32_t pose_free_room() const noexcept {
+        const uint32_t cap  = pose_cap_slots();
+        const uint32_t used = pose_slots_live_ + canon_slots_live_;
+        const uint32_t cap_room = (cap > used) ? (cap - used) : 0u;
+        uint32_t unocc = 0u, untouched_cel = 0u;
+        for (const ColorSlot& cs : color_slots_) {
+            if (!cs.occupied) ++unocc;
+            else if (cs.klass == SlotClass::Cel && cs.last_frame.load() < cur_frame_) ++untouched_cel;
+        }
+        const uint32_t n = static_cast<uint32_t>(color_slots_.size());
+        const uint32_t cap_all = color_slot_capacity();
+        const uint32_t growable = (cap_all > n) ? (cap_all - n) : 0u;
+        const uint32_t cel_floor = cel_floor_slots();
+        const uint32_t cel_above = (cel_slots_live_ > cel_floor) ? std::min<uint32_t>(untouched_cel, cel_slots_live_ - cel_floor) : 0u;
+        return std::min<uint32_t>(cap_room, unocc + growable + cel_above);
+    }
+    // Slots of non-canon poses not touched in the current frame (whole-pose eviction candidates), except `except_key`.
+    uint32_t pose_evictable_slots(uint64_t except_key = 0ULL) const noexcept {
+        uint32_t n = 0u;
+        for (const auto& kv : pose_dir_) {
+            if (kv.second.canon || kv.first == except_key) continue;
+            if (kv.second.last_frame.load() < cur_frame_) n += static_cast<uint32_t>(kv.second.slots.size());
+        }
+        return n;
+    }
+    // Makes room for `need` slots of pose `page_key` by evicting whole LRU poses. Returns false and changes nothing when
+    // it cannot (feasibility is checked first). I-POSE-ADMIT: called before any pixel is packed or hashed.
+    bool pose_reserve(uint64_t page_key, uint32_t need, bool allow_evict) noexcept {
+        if (need == 0u) return true;
+        const uint32_t room = pose_free_room();
+        if (need <= room) return true;
+        if (!allow_evict) return false;
+        if (need > room + pose_evictable_slots(page_key)) return false;
+        while (pose_free_room() < need) {
+            if (!evict_lru_pose(page_key)) return false;
+        }
+        return true;
+    }
+    // Test seam (I-POSE-WHOLE): every slot of every non-canon PoseRec is occupied, of class Pose and keyed by that pose,
+    // and pose_slots_live_ equals the sum.
+    bool debug_pose_dir_consistent() const noexcept {
+        uint64_t sum = 0u;
+        for (const auto& kv : pose_dir_) {
+            if (kv.second.canon) continue;
+            for (const uint32_t idx : kv.second.slots) {
+                if (idx >= color_slots_.size()) return false;
+                const ColorSlot& cs = color_slots_[idx];
+                if (!cs.occupied || cs.klass != SlotClass::Pose || cs.key.surface_key != kv.first) return false;
+            }
+            sum += kv.second.slots.size();
+        }
+        return sum == pose_slots_live_;
+    }
+    // I-POSE-WHOLE (canonical design Section 4.3): commits a batch of tiles of one pose, stopping at the first failed
+    // tile; a pose this call created leaves whole (rollback). `read(tile, px, meta, content)` packs one tile (false =
+    // not clean yet: skipped).
+    struct PoseBatchResult { uint32_t committed = 0u, uniform = 0u; bool failed = false, rolled_back = false; };
+    template <typename ReadFn>
+    PoseBatchResult commit_pose_batch(const SurfaceDesc& sd, Lod lod, const TileXY* tiles, size_t n, bool allow_evict_pose,
+                                      ReadFn&& read) noexcept {
+        PoseBatchResult r{};
+        if (!sd.is_pose_keyed() || !tiles) return r;
+        const uint64_t pgk = pose_page_key(sd.stable_key, sd.pose_key);
+        const bool known_before = pose_dir_.find(pgk) != pose_dir_.end();
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t* px = nullptr;
+            TileReadMeta meta{};
+            ContentKey ck{};
+            if (!read(tiles[i], px, meta, ck) || !px) continue;
+            if (commit_pose_color_tile(sd, lod, tiles[i], meta, px, ck, allow_evict_pose)) {
+                ++r.committed;
+                if (meta.uniform || meta.all_empty) ++r.uniform;
+                continue;
+            }
+            r.failed = true;
+            if (!known_before) {
+                if (pose_dir_.find(pgk) != pose_dir_.end()) { evict_pose_impl(pgk, false); ++stats_.pose_rollbacks; }
+                r.rolled_back = true;
+            }
+            break;
+        }
+        return r;
+    }
+    uint32_t pose_slots_of(uint64_t page_key) const noexcept {
+        auto it = pose_dir_.find(page_key);
+        return (it != pose_dir_.end() && !it->second.canon) ? static_cast<uint32_t>(it->second.slots.size()) : 0u;
+    }
+
+    // ---- E82 canonical 3D cache (canonical design Section 3.7). UI thread only, quiet pool (I-CANON-UI). ----
+    // Writes src rows (BGRA, src_stride_px per row) into `rect` of canonical tile `t`, allocating the slot on first use
+    // (SlotClass::Canon, zero-filled). `cover` (inside rect, may be empty for an apron) is added to the tile's coverage.
+    // Bumps canon_serial and sets id_hash = mix(page_key, lod, t, canon_serial).
+    bool commit_canon_rect(const SurfaceDesc& canon_sd, Lod lod, TileXY t, CanonRect rect, CanonRect cover,
+                           const uint32_t* src, uint32_t src_stride_px, bool all_opaque) noexcept {
+        rect = canon_rect_clamp(rect);
+        if (!canon_sd.is_canon() || !src || rect.empty() || t.x < 0 || t.y < 0) return false;
+        const uint64_t pgk = canon_sd.stable_key;
+        const PageKey pk{ pgk, lod.k, 0u, t.x, t.y };
+        PoseRec* rec = find_or_add_canon(pgk, canon_sd);
+        if (!rec) { ++stats_.canon_commit_fail; return false; }
+        rec->last_frame = cur_frame_;
+        uint32_t slot_idx = UINT32_MAX;
+        bool fresh = false;
+        auto it = color_map_.find(pk);
+        if (it != color_map_.end() && it->second < color_slots_.size() && color_slots_[it->second].occupied &&
+            color_slots_[it->second].klass == SlotClass::Canon) {
+            slot_idx = it->second;
+        } else {
+            slot_idx = alloc_color_slot(SlotClass::Canon, true);
+            if (slot_idx == UINT32_MAX) { ++stats_.canon_commit_fail; return false; }
+            fresh = true;
+        }
+        ColorSlot& cs = color_slots_[slot_idx];
+        if (fresh) {
+            if (canon_zero_.size() < 65536u) canon_zero_.assign(65536u, 0u);
+            if (!upload_color_slot(cs, canon_zero_.data())) { ++stats_.canon_commit_fail; return false; }
+            cs.cover        = CanonCover{};
+            cs.canon_serial = 0u;
+            cs.canon_opaque = true;
+            cs.occupied     = true;
+            cs.klass        = SlotClass::Canon;
+            cs.key          = pk;
+            cs.content      = ContentKey{};
+            cs.id           = TileIdentity{};
+            cs.is_uniform   = false;
+            cs.is_empty     = false;
+            color_map_[pk]  = slot_idx;
+            ++canon_slots_live_;
+            ++stats_.color_pages_resident;
+            if (rec->slots.size() >= 512u && (rec->slots.size() & 255u) == 0u) compact_canon_slots(*rec);
+            rec->slots.push_back(slot_idx);
+        }
+        if (!upload_color_slot_rect(cs, rect, src, src_stride_px)) { ++stats_.canon_commit_fail; return false; }
+        try {
+            canon_cover_add(cs.cover, canon_rect_and(canon_rect_clamp(cover), rect));
+        } catch (...) {
+            ++stats_.canon_commit_fail; // coverage not recorded: the pixels are re-requested, never shown uncovered
+            return false;
+        }
+        ++cs.canon_serial;
+        cs.canon_opaque = cs.canon_opaque && all_opaque;
+        cs.all_opaque   = cs.canon_opaque && canon_cover_full(cs.cover);
+        uint64_t z = pgk ^ (static_cast<uint64_t>(lod.k) << 56) ^ (static_cast<uint64_t>(static_cast<uint16_t>(t.y)) << 40) ^
+                     (static_cast<uint64_t>(static_cast<uint16_t>(t.x)) << 24) ^ (static_cast<uint64_t>(cs.canon_serial) * 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= (z >> 31);
+        cs.id_hash    = z ? z : 1ULL;
+        cs.last_frame = cur_frame_;
+        cs.canon_pin  = canon_pin_epoch_; // Bug B: never evicted again by this paint (other layers, Cel / Pose)
+        ++stats_.canon_rects_committed;
+        ++stats_.color_pages_uploaded;
+        return true;
+    }
+    // Bug B (per-paint pinning, I-CANON-COVER): a canonical tile the current paint verified as covered or just committed
+    // stays resident until the next begin_canon_paint(): through every canonical layer of the paint and through the
+    // engine's own Cel / Pose allocations of the frame that shows it. clock_take never takes a pinned canonical slot
+    // (whole-space eviction, purge and the debug seam still may).
+    void     begin_canon_paint() noexcept { ++canon_pin_epoch_; }
+    uint64_t canon_pin_epoch() const noexcept { return canon_pin_epoch_; }
+    bool pin_canon_tile(const SurfaceDesc& canon_sd, Lod lod, TileXY t) noexcept {
+        if (!canon_sd.is_canon() || color_map_.empty()) return false;
+        auto it = color_map_.find(PageKey{ canon_sd.stable_key, lod.k, 0u, t.x, t.y });
+        if (it == color_map_.end() || it->second >= color_slots_.size()) return false;
+        ColorSlot& cs = color_slots_[it->second];
+        if (!cs.occupied || cs.klass != SlotClass::Canon) return false;
+        cs.canon_pin = canon_pin_epoch_;
+        cs.last_frame.touch(cur_frame_);
+        return true;
+    }
+    bool canon_pinned(const ColorSlot& cs) const noexcept {
+        return cs.occupied && cs.klass == SlotClass::Canon && canon_pin_epoch_ != 0ULL && cs.canon_pin == canon_pin_epoch_;
+    }
+    // Test seam: the canonical tile page exists and is pinned by the current paint.
+    bool debug_canon_tile_pinned(const SurfaceDesc& canon_sd, Lod lod, TileXY t) const noexcept {
+        auto it = color_map_.find(PageKey{ canon_sd.stable_key, lod.k, 0u, t.x, t.y });
+        return it != color_map_.end() && it->second < color_slots_.size() && canon_pinned(color_slots_[it->second]);
+    }
+    // Coverage of a canonical tile; false = no page.
+    bool canon_cover(const SurfaceDesc& canon_sd, Lod lod, TileXY t, CanonCover& out) const noexcept {
+        out = CanonCover{};
+        if (!canon_sd.is_canon() || color_map_.empty()) return false;
+        auto it = color_map_.find(PageKey{ canon_sd.stable_key, lod.k, 0u, t.x, t.y });
+        if (it == color_map_.end() || it->second >= color_slots_.size()) return false;
+        const ColorSlot& cs = color_slots_[it->second];
+        if (!cs.occupied || cs.klass != SlotClass::Canon) return false;
+        out = cs.cover;
+        return true;
+    }
+    // A canonical space leaves whole (epoch / salt / shape change, latch, audit failure).
+    void evict_canon_space(uint64_t page_key) noexcept {
+        auto it = pose_dir_.find(page_key);
+        if (it == pose_dir_.end() || !it->second.canon) return;
+        evict_pose_impl(page_key, false);
+    }
+    bool     canon_space_known(uint64_t page_key) const noexcept {
+        auto it = pose_dir_.find(page_key);
+        return it != pose_dir_.end() && it->second.canon;
+    }
+    uint32_t canon_slots_live() const noexcept { return canon_slots_live_; }
+    uint32_t canon_spaces_live() const noexcept {
+        uint32_t n = 0u;
+        for (const auto& kv : pose_dir_) n += kv.second.canon ? 1u : 0u;
+        return n;
+    }
+    bool debug_slot_is_canon(uint32_t idx) const noexcept {
+        return idx < color_slots_.size() && color_slots_[idx].occupied && color_slots_[idx].klass == SlotClass::Canon;
+    }
+    // Section 3.6 step 6: commits one packed level-k cache tile (256 x 256 BGRA, stride 256) of a canonical layer.
+    // Pieces whose rect is already covered are skipped; nothing is ever resampled (I-CANON-PHASE). With `apron`, the
+    // pieces at the cache edge also write a 2 px replicated apron beyond it, only into canonical pixels nobody covered
+    // yet and never counted as coverage, so the Keys kernel of a fractional frame never reads unwritten texels.
+    // Returns false when a slot could not be found (the paint then goes Stock).
+    bool commit_canon_cache_tile(const SurfaceDesc& canon_sd, const CanonLayerRef& ref, TileXY st, const uint32_t* px,
+                                 bool all_opaque, bool apron, uint32_t* out_rects = nullptr) noexcept {
+        if (out_rects) *out_rects = 0u;
+        if (!canon_sd.is_canon() || !px || st.x < 0 || st.y < 0 || ref.lod_k > kMaxLod) return false;
+        const uint8_t k = ref.lod_k;
+        const Lod lod{ k };
+        const int32_t cox = floor_div_pow2(ref.cache_ox, k), coy = floor_div_pow2(ref.cache_oy, k);
+        uint32_t rects = 0u;
+        CanonPiece pcs[4];
+        const uint32_t n = canon_pieces(st.x, st.y, ref.cache_w_lod, ref.cache_h_lod, cox, coy, ref.split.dx, ref.split.dy, k, pcs);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const CanonPiece& p = pcs[i];
+            const CanonRect r{ p.dx0, p.dy0, p.dx1, p.dy1 };
+            CanonCover cv{};
+            if (canon_cover(canon_sd, lod, p.ctile, cv) && canon_cover_test(cv, r, nullptr)) continue;
+            const uint32_t* src = px + static_cast<size_t>(p.sy0) * 256u + static_cast<size_t>(p.sx0);
+            if (!commit_canon_rect(canon_sd, lod, p.ctile, r, r, src, 256u, all_opaque)) return false;
+            ++rects;
+        }
+        if (apron && n > 0u) {
+            const int32_t x0 = st.x * kTileSize, y0 = st.y * kTileSize;
+            const int32_t x1 = std::min<int32_t>(x0 + kTileSize, ref.cache_w_lod), y1 = std::min<int32_t>(y0 + kTileSize, ref.cache_h_lod);
+            const bool el = (st.x == 0), et = (st.y == 0), er = (x1 == ref.cache_w_lod), eb = (y1 == ref.cache_h_lod);
+            if (el || et || er || eb) {
+                const int32_t ax0 = x0 - (el ? kCanonApronPx : 0), ax1 = x1 + (er ? kCanonApronPx : 0);
+                const int32_t ay0 = y0 - (et ? kCanonApronPx : 0), ay1 = y1 + (eb ? kCanonApronPx : 0);
+                const int32_t aw = ax1 - ax0, ah = ay1 - ay0;
+                canon_apron_.resize(static_cast<size_t>(aw) * static_cast<size_t>(ah));
+                for (int32_t y = 0; y < ah; ++y) {
+                    const int32_t cy = std::clamp<int32_t>(ay0 + y, y0, y1 - 1) - y0;
+                    for (int32_t x = 0; x < aw; ++x) {
+                        const int32_t cx = std::clamp<int32_t>(ax0 + x, x0, x1 - 1) - x0;
+                        canon_apron_[static_cast<size_t>(y) * aw + x] = px[static_cast<size_t>(cy) * 256u + static_cast<size_t>(cx)];
+                    }
+                }
+                const int32_t strips[4][4] = {
+                    { ax0, ay0, x0,  ay1 },   // left (with corners)
+                    { x1,  ay0, ax1, ay1 },   // right (with corners)
+                    { x0,  ay0, x1,  y0  },   // top
+                    { x0,  y1,  x1,  ay1 },   // bottom
+                };
+                for (const auto& sr : strips) {
+                    if (sr[2] <= sr[0] || sr[3] <= sr[1]) continue;
+                    CanonPiece ap[4];
+                    const uint32_t an = canon_pieces_rect(sr[0], sr[1], sr[2], sr[3], cox, coy, ref.split.dx, ref.split.dy, k, ap);
+                    for (uint32_t i = 0u; i < an; ++i) {
+                        const CanonPiece& p = ap[i];
+                        CanonCover cv{};
+                        bool any_cov = false;
+                        if (canon_cover(canon_sd, lod, p.ctile, cv)) {
+                            for (int32_t yy = p.dy0; yy < p.dy1 && !any_cov; ++yy)
+                                for (int32_t xx = p.dx0; xx < p.dx1 && !any_cov; ++xx)
+                                    any_cov = canon_cover_pixel(cv, xx, yy);
+                        }
+                        if (any_cov) continue; // never overwrite a valid canonical pixel with a replicated edge
+                        const uint32_t* src = canon_apron_.data() + static_cast<size_t>(sr[1] - ay0 + p.sy0) * aw +
+                                              static_cast<size_t>(sr[0] - ax0 + p.sx0);
+                        if (!commit_canon_rect(canon_sd, lod, p.ctile, CanonRect{ p.dx0, p.dy0, p.dx1, p.dy1 }, CanonRect{},
+                                               src, static_cast<uint32_t>(aw), false)) {
+                            return false;
+                        }
+                        ++rects;
+                    }
+                }
+            }
+        }
+        if (out_rects) *out_rects = rects;
+        return true;
+    }
+    // Cache tiles (at the layer's lod) holding the uncovered parts of the window's need rect N. True = fully covered.
+    bool canon_missing_tiles(const SurfaceDesc& canon_sd, const CanonLayerRef& ref, const ViewWindow& win, std::vector<TileXY>& out) const {
+        return canon_collect_missing(ref, win, [&](TileXY t, CanonCover& c) noexcept {
+            return canon_cover(canon_sd, Lod{ ref.lod_k }, t, c);
+        }, out);
+    }
+    // Same test, pinning every visible canonical tile that has a page (Bug B): what this paint verified stays resident.
+    bool canon_missing_tiles_pin(const SurfaceDesc& canon_sd, const CanonLayerRef& ref, const ViewWindow& win, std::vector<TileXY>& out) {
+        return canon_collect_missing(ref, win, [&](TileXY t, CanonCover& c) noexcept {
+            if (!canon_cover(canon_sd, Lod{ ref.lod_k }, t, c)) return false;
+            (void)pin_canon_tile(canon_sd, Lod{ ref.lod_k }, t);
+            return true;
+        }, out);
+    }
+
+    // Test seam: evicts one canonical tile page (pool-pressure simulation, G6).
+    bool debug_evict_canon_tile(const SurfaceDesc& canon_sd, Lod lod, TileXY t) noexcept {
+        auto it = color_map_.find(PageKey{ canon_sd.stable_key, lod.k, 0u, t.x, t.y });
+        if (it == color_map_.end()) return false;
+        const uint32_t idx = it->second;
+        if (idx >= color_slots_.size() || !color_slots_[idx].occupied || color_slots_[idx].klass != SlotClass::Canon) return false;
+        release_color_slot(idx);
+        ++stats_.color_pages_evicted;
+        return true;
     }
 
     TilePageFacts resolve_color_resident(SurfaceId sid, Lod want_lod, TileXY tile) const noexcept {
@@ -933,9 +1254,12 @@ public:
         } else if (cs.key != pk) {
             color_map_.erase(cs.key);
         }
-        if (cs.occupied && cs.klass == SlotClass::Pose) { // defensive: a cel never reuses a live pose key
-            if (pose_slots_live_ > 0u) --pose_slots_live_;
+        if (cs.occupied && cs.klass != SlotClass::Cel) { // defensive: a cel never reuses a live pose / canon key
+            if (cs.klass == SlotClass::Pose) { if (pose_slots_live_ > 0u) --pose_slots_live_; }
+            else                             { if (canon_slots_live_ > 0u) --canon_slots_live_; }
             ++cel_slots_live_;
+            cs.cover = CanonCover{};
+            cs.canon_serial = 0u;
         }
         cs.klass        = SlotClass::Cel;
         cs.content      = ContentKey{};
@@ -1016,8 +1340,10 @@ public:
         PoolStats s = stats_;
         s.pose_pages_resident = pose_slots_live_;
         s.cel_pages_resident  = cel_slots_live_;
-        s.poses_live          = pose_dir_.size();
+        s.poses_live          = pose_dir_.size() - canon_spaces_live();
         s.pose_cap_slots      = pose_cap_slots();
+        s.canon_slots_live    = canon_slots_live_;
+        s.canon_spaces_live   = canon_spaces_live();
         return s;
     }
 
@@ -1056,8 +1382,9 @@ public:
         uniform_map_.clear();
         color_free_next_ = 0u;
         color_clock_     = 0u;
-        pose_dir_.clear();      // E82 pose cache: every pose page died with the arenas
+        pose_dir_.clear();      // E82 pose cache: every pose page / canonical space died with the arenas
         pose_slots_live_ = 0u;
+        canon_slots_live_ = 0u;
         cel_slots_live_  = 0u;
         mask_slots_.clear();
         mask_map_.clear();
@@ -1117,6 +1444,30 @@ private:
     void touch_pose(uint64_t page_key) const noexcept {
         auto it = pose_dir_.find(page_key);
         if (it != pose_dir_.end()) const_cast<PoseRec&>(it->second).last_frame.touch(cur_frame_);
+    }
+
+    // E82 canonical 3D (Section 3.7): exact page or transparent; always Ready, never streamed, never a coarser LOD.
+    TilePageFacts resolve_color_canon(const SurfaceDesc& sd, Lod lod, TileXY tile) const noexcept {
+        TilePageFacts out{};
+        out.state = TileState::Ready;
+        if (!color_map_.empty() && tile.x >= 0 && tile.y >= 0) {
+            auto it = color_map_.find(PageKey{ sd.stable_key, lod.k, 0u, tile.x, tile.y });
+            if (it != color_map_.end() && it->second < color_slots_.size()) {
+                ColorSlot& cs = color_slots_[it->second];
+                if (cs.occupied && cs.klass == SlotClass::Canon) {
+                    cs.last_frame.touch(cur_frame_);
+                    touch_pose(sd.stable_key);
+                    out.ref        = cs.ref;
+                    out.is_opaque  = cs.all_opaque;
+                    out.pixel_hash = cs.id_hash;
+                    return out;
+                }
+            }
+        }
+        out.ref        = PageRef::transparent();
+        out.pixel_hash = 0ULL;
+        out.is_opaque  = false;
+        return out;
     }
 
     // I-POSE-NOSTREAM / I-POSE-NOHOLE: hit -> exact Ready fact; miss -> Stale with (in order) the last good pose at
@@ -1179,6 +1530,22 @@ private:
         return true;
     }
 
+    // Uploads `rect` of one slot (canonical strips); src points at the rect's top-left pixel.
+    bool upload_color_slot_rect(const ColorSlot& cs, CanonRect rect, const uint32_t* src, uint32_t src_stride_px) noexcept {
+        const uint32_t arena = cs.ref.arena();
+        if (arena >= kMaxSrcArenas || !src_tex_[arena] || !ctx_ || !src || rect.empty() || src_stride_px == 0u) return false;
+        D3D11_BOX box{};
+        box.left   = cs.ref.slot_x() * 256u + static_cast<UINT>(rect.x0);
+        box.top    = cs.ref.slot_y() * 256u + static_cast<UINT>(rect.y0);
+        box.front  = 0u;
+        box.right  = cs.ref.slot_x() * 256u + static_cast<UINT>(rect.x1);
+        box.bottom = cs.ref.slot_y() * 256u + static_cast<UINT>(rect.y1);
+        box.back   = 1u;
+        const UINT subres = D3D11CalcSubresource(0u, cs.ref.slice(), 1u);
+        ctx_->UpdateSubresource(src_tex_[arena].get(), subres, &box, src, src_stride_px * 4u, 0u);
+        return true;
+    }
+
     // Frees one occupied color slot (map entry + class counters). The slot keeps its PageRef.
     void release_color_slot(uint32_t idx) noexcept {
         if (idx >= color_slots_.size()) return;
@@ -1186,12 +1553,61 @@ private:
         if (!cs.occupied) return;
         auto it = color_map_.find(cs.key);
         if (it != color_map_.end() && it->second == idx) color_map_.erase(it);
-        if (cs.klass == SlotClass::Pose) { if (pose_slots_live_ > 0u) --pose_slots_live_; }
-        else                             { if (cel_slots_live_ > 0u) --cel_slots_live_; }
+        if (cs.klass == SlotClass::Pose)       { if (pose_slots_live_ > 0u) --pose_slots_live_; }
+        else if (cs.klass == SlotClass::Canon) { if (canon_slots_live_ > 0u) --canon_slots_live_; }
+        else                                   { if (cel_slots_live_ > 0u) --cel_slots_live_; }
         if (stats_.color_pages_resident > 0u) --stats_.color_pages_resident;
-        cs.occupied = false;
-        cs.klass    = SlotClass::Cel;
-        cs.content  = ContentKey{};
+        cs.occupied     = false;
+        cs.klass        = SlotClass::Cel;
+        cs.content      = ContentKey{};
+        cs.cover        = CanonCover{};
+        cs.canon_serial = 0u;
+        cs.canon_opaque = false;
+        cs.canon_pin    = 0ULL;
+    }
+
+    // Whole-pose / whole-space removal (slots verified by key and class, uniform entries, directory entry).
+    void evict_pose_impl(uint64_t page_key, bool count_eviction) noexcept {
+        auto it = pose_dir_.find(page_key);
+        if (it == pose_dir_.end()) return;
+        const SlotClass want = it->second.canon ? SlotClass::Canon : SlotClass::Pose;
+        for (const uint32_t idx : it->second.slots) {
+            if (idx >= color_slots_.size()) continue;
+            const ColorSlot& cs = color_slots_[idx];
+            if (cs.occupied && cs.klass == want && cs.key.surface_key == page_key) release_color_slot(idx);
+        }
+        for (const PageKey& k : it->second.uniform_keys) {
+            auto itu = uniform_map_.find(k);
+            if (itu != uniform_map_.end() && itu->second.pose) uniform_map_.erase(itu);
+        }
+        pose_dir_.erase(it);
+        if (count_eviction) ++stats_.pose_evictions;
+    }
+
+    void compact_canon_slots(PoseRec& rec) noexcept {
+        auto& sl = rec.slots;
+        sl.erase(std::remove_if(sl.begin(), sl.end(), [&](uint32_t idx) {
+            return idx >= color_slots_.size() || !color_slots_[idx].occupied || color_slots_[idx].klass != SlotClass::Canon ||
+                   color_slots_[idx].key.surface_key != rec.page_key;
+        }), sl.end());
+        std::sort(sl.begin(), sl.end());
+        sl.erase(std::unique(sl.begin(), sl.end()), sl.end());
+    }
+
+    PoseRec* find_or_add_canon(uint64_t page_key, const SurfaceDesc& sd) noexcept {
+        auto it = pose_dir_.find(page_key);
+        if (it != pose_dir_.end()) return it->second.canon ? &it->second : nullptr;
+        while (pose_dir_.size() >= max_poses_) {
+            if (!evict_lru_pose()) return nullptr;
+        }
+        PoseRec r{};
+        r.page_key   = page_key;
+        r.stable_key = sd.stable_key;
+        r.pose_key   = sd.pose_key;
+        r.last_frame = cur_frame_;
+        r.canon      = true;
+        auto ins = pose_dir_.emplace(page_key, std::move(r));
+        return &ins.first->second;
     }
 
     // Directory entry of a pose, created on its first commit (capped at max_poses_: the LRU pose that was not
@@ -1213,10 +1629,11 @@ private:
         return &ins.first->second;
     }
 
-    // Evicts the least recently used pose whose pages were not touched in the current frame (I-POSE-EVICT).
-    bool evict_lru_pose() noexcept {
+    // Evicts the least recently used (non-canon) pose whose pages were not touched in the current frame (I-POSE-EVICT).
+    bool evict_lru_pose(uint64_t except_key = 0ULL) noexcept {
         uint64_t best_key = 0ULL, best_frame = UINT64_MAX;
         for (const auto& kv : pose_dir_) {
+            if (kv.second.canon || kv.first == except_key) continue;
             const uint64_t lf = kv.second.last_frame.load();
             if (lf >= cur_frame_) continue;
             if (lf < best_frame) { best_frame = lf; best_key = kv.first; }
@@ -1324,51 +1741,110 @@ private:
         return true;
     }
 
-    // Section 4.9 (I-POSE-EVICT): returns a free (unoccupied) slot for class `want`.
-    //   Pose: at pose_cap, evict the LRU pose whole (unless admission is frozen); then free slot, grow, and the
-    //         clock over unoccupied slots, untouched pose slots (not when frozen) and untouched cel slots while
-    //         cel slots exceed cel_floor.
-    //   Cel:  free slot, grow, then the clock over unoccupied slots, untouched cel slots and untouched pose slots
-    //         while pose slots exceed pose_floor.
-    // A page touched in the current frame is never evicted.
-    uint32_t alloc_color_slot(SlotClass want, bool allow_evict_pose) noexcept {
-        if (want == SlotClass::Pose) {
-            const uint32_t cap = pose_cap_slots();
-            while (pose_slots_live_ >= cap) {
-                if (!allow_evict_pose || !evict_lru_pose()) return UINT32_MAX;
-            }
-        }
-        if (color_free_next_ < color_slots_.size()) {
-            return color_free_next_++;
-        }
-        if (grow_src_arena() && color_free_next_ < color_slots_.size()) {
-            return color_free_next_++;
-        }
-        // Budget reached -> Clock-LRU eviction (never evict a page touched in the current frame!)
+    // Canonical design Section 3.7 / 4.1 (I-POSE-WHOLE): returns a free (unoccupied) slot for class `want`. A Pose slot
+    // is never taken singly by anyone; a pose leaves whole through evict_lru_pose(). A page touched in the current frame
+    // is never evicted.
+    // A canonical tile pinned by the current paint (canon_pinned, Bug B) is never taken by any class.
+    //   Cel:   free slot; grow; untouched Cel; untouched Canon while pose + canon > pose_floor; then whole LRU poses
+    //          while pose + canon > pose_floor.
+    //   Pose:  at pose_cap (pose + canon) one whole LRU pose, only when allow_evict_pose; then free slot; grow; untouched
+    //          Cel while cel > cel_floor; with nothing else one whole LRU pose (allow_evict_pose). Never a Canon slot.
+    //   Canon: at pose_cap one whole LRU pose, else an untouched Canon tile; below it free slot; grow; one whole LRU pose;
+    //          untouched Cel while cel > cel_floor (Bug A: before any Canon tile, so Canon reaches pose_cap); untouched
+    //          Canon (clock).
+    uint32_t first_unoccupied_slot() noexcept {
         const uint32_t n = static_cast<uint32_t>(color_slots_.size());
-        if (n == 0u) return UINT32_MAX;
-        const uint32_t cel_floor  = cel_floor_slots();
-        const uint32_t pose_floor = pose_floor_slots();
+        for (uint32_t tries = 0u; tries < n; ++tries) {
+            const uint32_t idx = (color_clock_ + tries) % n;
+            if (!color_slots_[idx].occupied) { color_clock_ = (idx + 1u) % n; return idx; }
+        }
+        return UINT32_MAX;
+    }
+    template <typename Pred>
+    uint32_t clock_take(Pred&& ok) noexcept {
+        const uint32_t n = static_cast<uint32_t>(color_slots_.size());
         for (uint32_t tries = 0u; tries < n; ++tries) {
             const uint32_t idx = (color_clock_ + tries) % n;
             const ColorSlot& cs = color_slots_[idx];
-            bool ok = !cs.occupied;
-            if (!ok && cs.last_frame.load() < cur_frame_) {
-                if (want == SlotClass::Pose) {
-                    ok = (cs.klass == SlotClass::Pose) ? allow_evict_pose : (cel_slots_live_ > cel_floor);
-                } else {
-                    ok = (cs.klass == SlotClass::Cel) || (pose_slots_live_ > pose_floor);
-                }
-            }
-            if (!ok) continue;
+            if (!ok(cs)) continue;
             color_clock_ = (idx + 1u) % n;
             if (cs.occupied) {
+                if (cs.klass == SlotClass::Pose) ++stats_.pose_orphans; // only an orphan pose slot is ever a victim
                 ++stats_.color_pages_evicted;
                 release_color_slot(idx);
             }
             return idx;
         }
         return UINT32_MAX;
+    }
+    bool orphan_pose_slot(const ColorSlot& cs) const noexcept {
+        if (!cs.occupied || cs.klass != SlotClass::Pose) return false;
+        auto it = pose_dir_.find(cs.key.surface_key);
+        return it == pose_dir_.end() || it->second.canon;
+    }
+    uint32_t alloc_color_slot(SlotClass want, bool allow_evict_pose) noexcept {
+        const uint32_t cap        = pose_cap_slots();
+        const uint32_t pose_floor = pose_floor_slots();
+        const uint32_t cel_floor  = cel_floor_slots();
+        auto pc = [&]() noexcept { return pose_slots_live_ + canon_slots_live_; };
+        auto untouched = [&](const ColorSlot& cs) noexcept {
+            return cs.occupied && cs.last_frame.load() < cur_frame_ && !canon_pinned(cs);
+        };
+        auto take_free = [&]() noexcept -> uint32_t {
+            if (color_free_next_ < color_slots_.size()) return color_free_next_++;
+            if (grow_src_arena() && color_free_next_ < color_slots_.size()) return color_free_next_++;
+            return UINT32_MAX;
+        };
+        uint32_t idx = UINT32_MAX;
+        if (want == SlotClass::Pose) {
+            while (pc() >= cap) {
+                if (!allow_evict_pose || !evict_lru_pose()) return UINT32_MAX;
+            }
+            if ((idx = take_free()) != UINT32_MAX) return idx;
+            idx = clock_take([&](const ColorSlot& cs) noexcept {
+                return !canon_pinned(cs) && (!cs.occupied || orphan_pose_slot(cs) ||
+                       (untouched(cs) && cs.klass == SlotClass::Cel && cel_slots_live_ > cel_floor));
+            });
+            if (idx != UINT32_MAX) return idx;
+            if (allow_evict_pose && evict_lru_pose()) return first_unoccupied_slot();
+            return UINT32_MAX;
+        }
+        if (want == SlotClass::Cel) {
+            if ((idx = take_free()) != UINT32_MAX) return idx;
+            idx = clock_take([&](const ColorSlot& cs) noexcept {
+                return !canon_pinned(cs) && (!cs.occupied || orphan_pose_slot(cs) || (untouched(cs) && cs.klass == SlotClass::Cel));
+            });
+            if (idx != UINT32_MAX) return idx;
+            idx = clock_take([&](const ColorSlot& cs) noexcept {
+                return untouched(cs) && cs.klass == SlotClass::Canon && pc() > pose_floor;
+            });
+            if (idx != UINT32_MAX) return idx;
+            while (pc() > pose_floor) {
+                if (!evict_lru_pose()) break;
+                if ((idx = first_unoccupied_slot()) != UINT32_MAX) return idx;
+            }
+            return UINT32_MAX;
+        }
+        // SlotClass::Canon
+        if (pc() >= cap) {
+            while (pc() >= cap) {
+                if (!evict_lru_pose()) {
+                    return clock_take([&](const ColorSlot& cs) noexcept { return untouched(cs) && cs.klass == SlotClass::Canon; });
+                }
+            }
+            if ((idx = first_unoccupied_slot()) != UINT32_MAX) return idx;
+        }
+        if ((idx = take_free()) != UINT32_MAX) return idx;
+        idx = clock_take([&](const ColorSlot& cs) noexcept { return !canon_pinned(cs) && (!cs.occupied || orphan_pose_slot(cs)); });
+        if (idx != UINT32_MAX) return idx;
+        if (evict_lru_pose() && (idx = first_unoccupied_slot()) != UINT32_MAX) return idx;
+        // Bug A: excess untouched Cel pages above cel_floor go before any canonical tile (else Canon stays trapped far
+        // below pose_cap while Cel hogs the slots above its floor).
+        idx = clock_take([&](const ColorSlot& cs) noexcept {
+            return untouched(cs) && cs.klass == SlotClass::Cel && cel_slots_live_ > cel_floor;
+        });
+        if (idx != UINT32_MAX) return idx;
+        return clock_take([&](const ColorSlot& cs) noexcept { return untouched(cs) && cs.klass == SlotClass::Canon; });
     }
 
     bool ensure_mask_arena() noexcept {
@@ -1484,6 +1960,10 @@ private:
     // E82 pose cache (Section 4.9 / 4.13): directory mutated on the UI thread only; class counters.
     std::unordered_map<uint64_t, PoseRec> pose_dir_;
     uint32_t                  pose_slots_live_ = 0u;
+    uint32_t                  canon_slots_live_ = 0u;   // E82 canonical 3D tile pages
+    uint64_t                  canon_pin_epoch_  = 0ULL; // Bug B: bumped once per canonical paint (begin_canon_paint)
+    std::vector<uint32_t>     canon_zero_;              // zero tile for a fresh canonical slot
+    std::vector<uint32_t>     canon_apron_;             // replicated-edge staging for canonical aprons
     uint32_t                  cel_slots_live_  = 0u;
     uint32_t                  pose_cap_pct_    = kDefaultPoseVramPct;
     uint32_t                  max_poses_       = kDefaultPoseMaxPoses;
@@ -1695,7 +2175,17 @@ public:
     bool     is_ready()   const noexcept { return ready_; }
     uint64_t device_gen() const noexcept { return dev_gen_; }
     PoolStats pool_stats() const noexcept { return pool_.stats(); }
+    std::vector<MaterializeReq> last_stale_;   // Section 5.3: Stale notes of the last frame (all strips)
+    uint32_t                    last_wants_ = 0u;
     PagePool& debug_pool() noexcept { return pool_; }
+
+    // Section 5.3: Stale notes / stream wants of the frame being finished (capped like FramePlan::mat_reqs).
+    void note_frame_notes(const FramePlan& pl) noexcept {
+        const size_t room = (last_stale_.size() < kMaxMatReqs) ? (kMaxMatReqs - last_stale_.size()) : 0u;
+        const size_t n = std::min(room, pl.mat_reqs.size());
+        last_stale_.insert(last_stale_.end(), pl.mat_reqs.begin(), pl.mat_reqs.begin() + static_cast<ptrdiff_t>(n));
+        last_wants_ += static_cast<uint32_t>(std::min<size_t>(pl.wants.size(), 0xFFFFFFu));
+    }
     const FramePlan& debug_plan() const noexcept { return plan_; }
 
     void invalidate_frame_cache() noexcept {
@@ -1733,6 +2223,49 @@ public:
     void set_pose_limits(uint32_t vram_pct, uint32_t max_poses) noexcept { pool_.set_pose_limits(vram_pct, max_poses); }
     void purge_poses() noexcept { pool_.purge_poses(); }
     uint32_t pose_cap_slots() const noexcept { return pool_.pose_cap_slots(); }
+    // E82 pose hygiene (canonical design Section 4; UI thread, quiet pool).
+    bool     pose_known(uint64_t page_key) const noexcept { return ready_ && pool_.pose_known(page_key); }
+    void     evict_pose(uint64_t page_key) noexcept { if (ready_) pool_.evict_pose(page_key); }
+    uint32_t pose_free_room() const noexcept { return ready_ ? pool_.pose_free_room() : 0u; }
+    uint32_t pose_evictable_slots(uint64_t except_key = 0ULL) const noexcept { return ready_ ? pool_.pose_evictable_slots(except_key) : 0u; }
+    bool     pose_reserve(uint64_t page_key, uint32_t need, bool allow_evict) noexcept {
+        return ready_ && pool_.pose_reserve(page_key, need, allow_evict);
+    }
+    bool     debug_pose_dir_consistent() const noexcept { return pool_.debug_pose_dir_consistent(); }
+    template <typename ReadFn>
+    PagePool::PoseBatchResult commit_pose_batch(const SurfaceDesc& sd, Lod lod, const TileXY* tiles, size_t n, bool allow_evict,
+                                                ReadFn&& read) noexcept {
+        if (!ready_) return PagePool::PoseBatchResult{};
+        return pool_.commit_pose_batch(sd, lod, tiles, n, allow_evict, read);
+    }
+    // E82 canonical 3D cache (canonical design Section 3; UI thread, quiet pool, I-CANON-UI).
+    bool commit_canon_cache_tile(const SurfaceDesc& canon_sd, const CanonLayerRef& ref, TileXY st, const uint32_t* px,
+                                 bool all_opaque, bool apron, uint32_t* out_rects = nullptr) noexcept {
+        return ready_ && pool_.commit_canon_cache_tile(canon_sd, ref, st, px, all_opaque, apron, out_rects);
+    }
+    bool canon_missing_tiles(const SurfaceDesc& canon_sd, const CanonLayerRef& ref, const ViewWindow& win, std::vector<TileXY>& out) const {
+        out.clear();
+        if (!ready_) { return false; }
+        return pool_.canon_missing_tiles(canon_sd, ref, win, out);
+    }
+    // Bug B: the paint's coverage test pins what it verified (see PagePool::begin_canon_paint).
+    bool canon_missing_tiles_pin(const SurfaceDesc& canon_sd, const CanonLayerRef& ref, const ViewWindow& win, std::vector<TileXY>& out) {
+        out.clear();
+        if (!ready_) { return false; }
+        return pool_.canon_missing_tiles_pin(canon_sd, ref, win, out);
+    }
+    void     begin_canon_paint() noexcept { if (ready_) pool_.begin_canon_paint(); }
+    uint64_t canon_commit_fail() const noexcept { return pool_.stats().canon_commit_fail; }
+    bool     canon_cover(const SurfaceDesc& canon_sd, Lod lod, TileXY t, CanonCover& out) const noexcept {
+        return ready_ && pool_.canon_cover(canon_sd, lod, t, out);
+    }
+    void     evict_canon_space(uint64_t page_key) noexcept { if (ready_) pool_.evict_canon_space(page_key); }
+    bool     canon_space_known(uint64_t page_key) const noexcept { return ready_ && pool_.canon_space_known(page_key); }
+    uint32_t canon_slots_live() const noexcept { return pool_.canon_slots_live(); }
+    uint32_t canon_spaces_live() const noexcept { return pool_.canon_spaces_live(); }
+    // Pillar 3 (Section 5.3): Stale notes and stream wants of the last finished frame (all strips).
+    const std::vector<MaterializeReq>& last_stale_notes() const noexcept { return last_stale_; }
+    uint32_t last_stream_wants() const noexcept { return last_wants_; }
 
     struct PreplannedFrame {
         struct StagedTile {
@@ -1796,6 +2329,8 @@ public:
 
         ++frame_no_;
         pool_.begin_frame(&surfaces, &src, frame_no_);
+        last_stale_.clear();
+        last_wants_ = 0u;
 
         const bool need_memo = opt.enable_memo || !scene.affines.empty() || !scene.homographies.empty();
         pool_.prepare_parallel_compile(need_memo);
@@ -2001,6 +2536,7 @@ public:
             if (plan_.has_missing_content || !plan_.wants.empty() || plan_.memo_exhausted) {
                 any_missing_content = true;
             }
+            note_frame_notes(plan_);
             out_ok = true;
         };
 
@@ -2255,6 +2791,8 @@ public:
 
         ++frame_no_;
         pool_.begin_frame(&surfaces, &src, frame_no_);
+        last_stale_.clear();
+        last_wants_ = 0u;
 
         const bool need_memo = opt.enable_memo || !scene.affines.empty() || !scene.homographies.empty();
         pool_.prepare_parallel_compile(need_memo);
@@ -2316,6 +2854,7 @@ public:
             if (plan_.has_missing_content || !plan_.wants.empty() || plan_.memo_exhausted) {
                 any_missing_content = true;
             }
+            note_frame_notes(plan_);
             out_ok = true;
         };
 

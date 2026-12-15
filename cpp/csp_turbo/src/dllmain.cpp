@@ -678,6 +678,16 @@ static constexpr uint8_t  kPrologueRender3DPreview[21] = {
     0x48, 0x8D, 0xAC, 0x24, 0x98, 0xFB, 0xFF, 0xFF  // lea rbp, [rsp-468h] (CSP 5.2.1.0 verified)
 };
 static constexpr uint64_t kRvaTileIteratorInit = 0x347E410ULL;
+// E82 canonical 3D: sub-pixel camera seam (CSP 5.2.1.0 @ 0x144702410, sole caller 0x14242742A inside 0x142426EB0,
+// reached once per Render3DToOffscreen at 0x1424261CD when render_id == 0). On a uniform similarity it returns 1 and
+// writes out[0] = m[6] (tx), out[1] = m[7] (ty) in destination px; 15-byte prologue, no RIP-relative operand.
+static constexpr uint64_t kRvaCam3DExtract2DSimilarity = 0x4702410ULL;
+static constexpr uint8_t  kPrologueCam3DExtract2DSimilarity[15] = {
+    0x48, 0x8B, 0xC4,                         // mov rax, rsp
+    0x48, 0x89, 0x58, 0x08,                   // mov [rax+8], rbx
+    0x57,                                     // push rdi
+    0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00  // sub rsp, 90h (CSP 5.2.1.0 verified)
+};
 static constexpr uint8_t  kPrologueTileIteratorInit[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x50
 };
@@ -1300,6 +1310,7 @@ static InlineHookX64       g_save_dock_placement_hook;
 static InlineHookX64       g_render3d_offscreen_hook;
 static InlineHookX64       g_render3d_preview_hook;
 static InlineHookX64       g_tile_iter_init_hook;
+static InlineHookX64       g_cam3d_sim_hook;
 static InlineHookX64       g_canvas_set_zoom_hook;
 static InlineHookX64       g_canvas_set_rot_hook;
 static InlineHookX64       g_rotate_tool_down_hook;
@@ -1397,6 +1408,7 @@ using Render3DPreviewFn      = uint64_t(__fastcall*)(
     uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8
 );
 using TileIteratorInitFn     = void(__fastcall*)(void* iter, void* offscreen, const int32_t* rect, int32_t clamp_to_rect);
+using Cam3DExtract2DSimilarityFn = uint32_t(__fastcall*)(void* out_xform, const double* mat3x3);
 
 using Copy3DReadbackFn = int32_t(__fastcall*)(
     const int32_t* mode_obj,
@@ -1500,6 +1512,7 @@ static SaveDockPlacementFn   g_orig_save_dock_placement = nullptr;
 static Render3DToOffscreenFn g_orig_render3d_offscreen  = nullptr;
 static Render3DPreviewFn     g_orig_render3d_preview    = nullptr;
 static TileIteratorInitFn    g_orig_tile_iter_init      = nullptr;
+static Cam3DExtract2DSimilarityFn g_orig_cam3d_sim      = nullptr;
 
 static InlineHookX64         g_pwzlib_deflate_hook;
 static PWZLibDeflateCoreFn   g_orig_pwzlib_deflate      = nullptr;
@@ -3762,7 +3775,10 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     );
     g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
         g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
-        g_cfg_ext.gpu_playback_pose3d_audit_every);
+        g_cfg_ext.gpu_playback_pose3d_audit_every, g_cfg_ext.exp_gpu_playback_canon3d != 0,
+        g_cfg_ext.gpu_playback_canon3d_subpixel != 0, g_cfg_ext.gpu_playback_canon3d_snap != 0,
+        g_cfg_ext.gpu_playback_canon3d_phase_div, g_cfg_ext.gpu_playback_canon3d_audit_every,
+        g_cfg_ext.gpu_playback_canon3d_audit_lsb, g_cfg_ext.gpu_playback_idle_pressure_ms);
 
     if (!eff_on || !g_cfg_ext.exp_shift_line_pressure) {
         shift_line_pressure_engine().cancel_deferred();
@@ -3856,7 +3872,10 @@ static void request_gp_configure_on_ui_thread() noexcept {
         );
         g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
             g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
-            g_cfg_ext.gpu_playback_pose3d_audit_every);
+            g_cfg_ext.gpu_playback_pose3d_audit_every, g_cfg_ext.exp_gpu_playback_canon3d != 0,
+            g_cfg_ext.gpu_playback_canon3d_subpixel != 0, g_cfg_ext.gpu_playback_canon3d_snap != 0,
+            g_cfg_ext.gpu_playback_canon3d_phase_div, g_cfg_ext.gpu_playback_canon3d_audit_every,
+            g_cfg_ext.gpu_playback_canon3d_audit_lsb, g_cfg_ext.gpu_playback_idle_pressure_ms);
     } else {
         g_pending_ui_gp_reconfig.store(true, std::memory_order_release);
         wake_ui_thread_for_pending_sync();
@@ -4080,7 +4099,10 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     // E82 pose cache settings are atomics applied on the UI thread at the next paint (any thread may set them).
     g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
         g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
-        g_cfg_ext.gpu_playback_pose3d_audit_every);
+        g_cfg_ext.gpu_playback_pose3d_audit_every, g_cfg_ext.exp_gpu_playback_canon3d != 0,
+        g_cfg_ext.gpu_playback_canon3d_subpixel != 0, g_cfg_ext.gpu_playback_canon3d_snap != 0,
+        g_cfg_ext.gpu_playback_canon3d_phase_div, g_cfg_ext.gpu_playback_canon3d_audit_every,
+        g_cfg_ext.gpu_playback_canon3d_audit_lsb, g_cfg_ext.gpu_playback_idle_pressure_ms);
     if (prev_pan_cache != g_cfg.exp_panning_folder_cache) {
         g_comp_cache.clear();
         request_clear_caches_on_ui_thread();
@@ -8311,7 +8333,10 @@ static void commit_prefs_from_ui(
         );
         g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
             g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
-            g_cfg_ext.gpu_playback_pose3d_audit_every);
+            g_cfg_ext.gpu_playback_pose3d_audit_every, g_cfg_ext.exp_gpu_playback_canon3d != 0,
+            g_cfg_ext.gpu_playback_canon3d_subpixel != 0, g_cfg_ext.gpu_playback_canon3d_snap != 0,
+            g_cfg_ext.gpu_playback_canon3d_phase_div, g_cfg_ext.gpu_playback_canon3d_audit_every,
+            g_cfg_ext.gpu_playback_canon3d_audit_lsb, g_cfg_ext.gpu_playback_idle_pressure_ms);
         refresh_title_tag();
     }
 
@@ -10651,6 +10676,13 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
         g_render3d_cache.track_3d_offscreen_weak(dst_off_sp);
     }
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
+    // E82 canonical 3D (canonical design Section 3.4): every canonical EnsureRendered (snapped, phase-class or probe)
+    // bypasses the Engine 51 RAM cache (CanonDriver packs those tiles itself: no double pack + LZ4). A phase-locked strip
+    // or probe render arms pose3d::t_canon_snap; for the matching layer's call the 3D camera translation is shifted in
+    // detour_cam3d_extract_2d_similarity. offset_xy stays untouched (CSP only truncates it into the write rect), so
+    // dst_rect stays tile-aligned and the Engine 38 macro-tile scope stays armed for snapped strips.
+    const bool canon_cam    = pose3d::canon_snap_match(layer_sp);
+    const bool canon_render = pose3d::t_canon_snap.in_canon_render;
     // v3.5.50 Engine 32v2 (Hybrid 3D Stage 1): Keep hot-reloaded GL state shadow synced with live config,
     // verify GLEW .bss hook integrity in 1 cycle, and reset per-frame scalar cache on every 3D render!
     GlStateShadowTurbo::update_config(
@@ -10664,7 +10696,7 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
     // Engine 51v4: Compatible with Engine 32v2 (which resets per-frame GL scalars, re-verifies
     // GLEW .bss hooks, and never skips wglMakeCurrent). Previously gated off whenever
     // accel_gl_state_shadow=1, leaving 3D tile caching completely disabled under default config!
-    const bool use_r3d_cache = live_on && g_cfg_ext.exp_render3d_tile_cache;
+    const bool use_r3d_cache = live_on && g_cfg_ext.exp_render3d_tile_cache && !canon_render; // never for canonical renders
     Render3DLayerTileCache::CallContext r3d_ctx;
     if (use_r3d_cache && dst_off_sp && *dst_off_sp) {
         const bool is_playing =
@@ -10698,7 +10730,7 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
     // Pure stock passthrough when both experimental 3D engines (E38 macro-tile & E51 tile cache) are OFF!
     if (live_on && (g_cfg.accel_3d_macro_tile || use_r3d_cache) && dst_off_sp && *dst_off_sp) {
         MacroTile3DRenderer::ThreadScope sc{};
-        sc.armed             = true;
+        sc.armed             = true; // E82 canonical 3D: offset_xy untouched -> tile-aligned, batching stays on
         sc.enable_macro_tile = g_cfg.accel_3d_macro_tile;
         sc.holds_fbo_mutex   = true; // 0x1425D60F2 acquires 0x1455B17F0 mutex BEFORE 0x1433EBF00!
         sc.check_tile_valid  = true;
@@ -10727,9 +10759,13 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
     if (want_diag) {
         QueryPerformanceCounter(&t0);
     }
-    const uint64_t ret = g_orig_render3d_offscreen(
-        layer_sp, scene_sp, dst_off_sp, dirty_rect, offset_xy, a6, scale, render_id, mode_flag, progress_sp
-    );
+    uint64_t ret = 0ULL;
+    {
+        pose3d::CanonCamTxScope cam_tx(canon_cam); // camera shift for exactly this call of the armed layer
+        ret = g_orig_render3d_offscreen(
+            layer_sp, scene_sp, dst_off_sp, dirty_rect, offset_xy, a6, scale, render_id, mode_flag, progress_sp
+        );
+    }
     MacroTile3DRenderer::tl_in_render3d_offscreen_ = prev_in_r3d_off;
     MacroTile3DRenderer::tl_scope_ = prev;
     if (want_diag) {
@@ -10768,6 +10804,14 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
         if (r3d_inserted > 0u) enforce_mem_pressure(false);
     }
     --t_in_composite_or_3d;
+    return ret;
+}
+
+// E82 canonical 3D camera seam (CSP 5.2.1.0 @ 0x144702410): the original first; on a uniform similarity (ret != 0) and
+// only inside the armed layer's Render3DToOffscreen call, out->tx / out->ty get the armed shift (finite + SEH guarded).
+static uint32_t __fastcall detour_cam3d_extract_2d_similarity(void* out_xform, const double* mat3x3) {
+    const uint32_t ret = g_orig_cam3d_sim(out_xform, mat3x3);
+    (void)pose3d::canon_cam_apply(out_xform, ret);
     return ret;
 }
 
@@ -13156,7 +13200,10 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 );
                 g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
                     g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
-                    g_cfg_ext.gpu_playback_pose3d_audit_every);
+                    g_cfg_ext.gpu_playback_pose3d_audit_every, g_cfg_ext.exp_gpu_playback_canon3d != 0,
+                    g_cfg_ext.gpu_playback_canon3d_subpixel != 0, g_cfg_ext.gpu_playback_canon3d_snap != 0,
+                    g_cfg_ext.gpu_playback_canon3d_phase_div, g_cfg_ext.gpu_playback_canon3d_audit_every,
+                    g_cfg_ext.gpu_playback_canon3d_audit_lsb, g_cfg_ext.gpu_playback_idle_pressure_ms);
             }
             const bool     live_now = g_live_enabled.load(std::memory_order_acquire);
             const uint64_t tog_now  = g_stats.toggle_count.load(std::memory_order_acquire);
@@ -14314,6 +14361,46 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned long long>(gs.gp_pose_audit_bad.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_pose_bypass.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_pose_salt.load(std::memory_order_relaxed)));
+            std::fprintf(f, "e82_pose3d_hygiene: demotes=%llu rollbacks=%llu recommits=%llu final_reuses=%llu pose_dir_ok=%u\n",
+                static_cast<unsigned long long>(gs.gp_pose_demotes.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_rollbacks.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_pose_recommits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_final_reuses.load(std::memory_order_relaxed)),
+                gs.gp_pose_dir_ok.load(std::memory_order_relaxed));
+            std::fprintf(f, "e82_canon3d: layers=%u spaces=%u slots=%u frames(hit=%llu strip=%llu full=%llu stock=%llu) tiles(er=%llu commit_px=%llu) "
+                            "snap(state=%u calls=%llu inval=%llu) disp(int=%llu frac=%llu) audit(ok=%llu bad=%llu sentinel=%llu) "
+                            "rej=0x%X latch=%u t=(%.3f,%.3f) d=(%d,%d) r=(%.3f,%.3f) cache_o=(%d,%d) "
+                            "commit_fail=%llu refresh_fail=%llu cam_hits=%llu\n",
+                gs.gp_canon_layers_last.load(std::memory_order_relaxed),
+                gs.gp_canon_spaces.load(std::memory_order_relaxed),
+                gs.gp_canon_slots.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_canon_frames_hit.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_frames_strip.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_frames_full.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_frames_stock.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_tiles_er.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_commit_rects.load(std::memory_order_relaxed)),
+                gs.gp_canon_snap_state.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_canon_snap_calls.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_inval.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_disp_int.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_disp_frac.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_audit_ok.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_audit_bad.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_sentinel_bad.load(std::memory_order_relaxed)),
+                gs.gp_canon_last_reject.load(std::memory_order_relaxed),
+                gs.gp_canon_latched.load(std::memory_order_relaxed),
+                static_cast<double>(gs.gp_canon_t_x_milli.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<double>(gs.gp_canon_t_y_milli.load(std::memory_order_relaxed)) / 1000.0,
+                gs.gp_canon_d_x.load(std::memory_order_relaxed),
+                gs.gp_canon_d_y.load(std::memory_order_relaxed),
+                static_cast<double>(gs.gp_canon_r_x_milli.load(std::memory_order_relaxed)) / 1000.0,
+                static_cast<double>(gs.gp_canon_r_y_milli.load(std::memory_order_relaxed)) / 1000.0,
+                gs.gp_canon_cache_ox.load(std::memory_order_relaxed),
+                gs.gp_canon_cache_oy.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(gs.gp_canon_commit_fail.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_refresh_fail.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_canon_cam_hits.load(std::memory_order_relaxed)));
         }
         {
             const uint64_t pr_frames = g_prerender_frames.load(std::memory_order_relaxed);
@@ -16404,7 +16491,10 @@ static void initialize_once() {
     );
     g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
         g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
-        g_cfg_ext.gpu_playback_pose3d_audit_every);
+        g_cfg_ext.gpu_playback_pose3d_audit_every, g_cfg_ext.exp_gpu_playback_canon3d != 0,
+        g_cfg_ext.gpu_playback_canon3d_subpixel != 0, g_cfg_ext.gpu_playback_canon3d_snap != 0,
+        g_cfg_ext.gpu_playback_canon3d_phase_div, g_cfg_ext.gpu_playback_canon3d_audit_every,
+        g_cfg_ext.gpu_playback_canon3d_audit_lsb, g_cfg_ext.gpu_playback_idle_pressure_ms);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
     g_smart_fill.init(base);
@@ -17403,6 +17493,29 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
             if (ok_iter) g_tile_iter_init_hook.uninstall();
             log_init("[CSP-Turbo v3.7.2] Engine 38/51 SKIPPED: prologue mismatch.");
         }
+    }
+
+    // Engine 82 canonical 3D: sub-pixel camera seam (CSP 5.2.1.0 @ 0x4702410). Needs the Render3DToOffscreen detour,
+    // which scopes the shift to one call. Not installed: canonical layers stay in phase-class mode (no self-test).
+    pose3d::g_canon_cam_seam.store(false, std::memory_order_relaxed);
+    if (g_orig_render3d_offscreen &&
+        g_sym_table.require_engine("Engine 82 (Canonical 3D Camera Seam)",
+            {"Cam3DExtract2DSimilarity"}, {}, {}, {}, {},
+            is_hot_reload ? nullptr : &log_init) &&
+        install_sym_hook(g_cam3d_sim_hook, base, "Cam3DExtract2DSimilarity",
+                         reinterpret_cast<void*>(&detour_cam3d_extract_2d_similarity),
+                         kRvaCam3DExtract2DSimilarity, kPrologueCam3DExtract2DSimilarity, sizeof(kPrologueCam3DExtract2DSimilarity))) {
+        g_orig_cam3d_sim = reinterpret_cast<Cam3DExtract2DSimilarityFn>(g_cam3d_sim_hook.trampoline());
+        if (g_orig_cam3d_sim) {
+            pose3d::g_canon_cam_seam.store(true, std::memory_order_relaxed);
+            ++active;
+            log_init("[CSP-Turbo] Engine 82 camera seam ACTIVE: phase-locked canonical 3D via Cam3DExtract2DSimilarity (0x4702410).");
+        } else {
+            g_cam3d_sim_hook.uninstall();
+            log_init("[CSP-Turbo] Engine 82 camera seam SKIPPED: no trampoline (canonical 3D stays in phase classes).");
+        }
+    } else {
+        log_init("[CSP-Turbo] Engine 82 camera seam SKIPPED: symbol/prologue mismatch (canonical 3D stays in phase classes).");
     }
 
     // Feature 5 (v3.4.1 / v3.7.0 / Issue #115): Native CSP Dockable Palette + Stock-Safe Workspace Load/Save
@@ -18621,7 +18734,10 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     );
     g_gpu_playback.configure_pose3d(g_cfg_ext.exp_gpu_playback_pose3d != 0,
         g_cfg_ext.gpu_playback_pose3d_vram_pct, g_cfg_ext.gpu_playback_pose3d_max_poses,
-        g_cfg_ext.gpu_playback_pose3d_audit_every);
+        g_cfg_ext.gpu_playback_pose3d_audit_every, g_cfg_ext.exp_gpu_playback_canon3d != 0,
+        g_cfg_ext.gpu_playback_canon3d_subpixel != 0, g_cfg_ext.gpu_playback_canon3d_snap != 0,
+        g_cfg_ext.gpu_playback_canon3d_phase_div, g_cfg_ext.gpu_playback_canon3d_audit_every,
+        g_cfg_ext.gpu_playback_canon3d_audit_lsb, g_cfg_ext.gpu_playback_idle_pressure_ms);
     g_macro_3d.init(base);
     g_render3d_cache.init(base, 512u);
     g_unpremul_3d.init(base);
@@ -18698,6 +18814,7 @@ static void comp_host_detach_under_loader_lock() noexcept {
 static void on_dll_process_detach(bool process_terminating) {
     // I-TEARDOWN: static destructors that run after this point must not call into D3D11/USER32 under the loader lock.
     gp::g_vram_process_detaching.store(true, std::memory_order_release);
+    pose3d::g_canon_cam_seam.store(false, std::memory_order_relaxed); // no new phase-locked self-test after detach
     if (process_terminating) {
         g_composition_host.mark_process_detaching();
         g_timeline_gpu.mark_process_detaching();
