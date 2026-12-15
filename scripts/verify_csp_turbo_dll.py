@@ -112,6 +112,34 @@ def verify_source_guardrails(repo_root: Path) -> None:
         bad = [i for i, ln in enumerate(fps_hdr.read_bytes().splitlines(), 1) if any(c >= 0x80 for c in ln)]
         assert not bad, "fps_render_details.hpp must be pure ASCII (non-ASCII bytes on lines " + ", ".join(map(str, bad[:10])) + ")"
 
+    # Guardrail 3c (v1.0.3 Bug Reports & Logs): the only file dialog is the COM IFileSaveDialog (CSP's own Save As
+    # dialog, served by comdlg32.dll through COM at run time). Legacy comdlg32 entry points or <commdlg.h> would add a
+    # static comdlg32.dll import.
+    comdlg_re = re.compile(r"\b(?:GetSaveFileName|GetOpenFileName)[AW]?\s*\(|#\s*include\s*[<\"]commdlg\.h[>\"]", re.I)
+    comdlg_hits: list[str] = []
+    for f in src_files:
+        for i, raw_ln in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            code_ln = strip_line_comment(raw_ln)
+            if comdlg_re.search(code_ln):
+                comdlg_hits.append(f"{f.name}:{i}: {code_ln.strip()}")
+    assert not comdlg_hits, (
+        "Legacy comdlg32 file dialogs forbidden (use bug_report::show_save_dialog / IFileSaveDialog):\n  "
+        + "\n  ".join(comdlg_hits)
+    )
+    # Guardrail 3d: bug_report_log.hpp is a leaf header: from src/ it may include only text_sink.hpp and turbo_paths.hpp.
+    brl = src_dir / "bug_report_log.hpp"
+    if brl.exists():
+        local_inc_re = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+        bad_brl_incs = []
+        for i, raw_ln in enumerate(brl.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            m = local_inc_re.match(raw_ln)
+            if m and m.group(1) not in ("text_sink.hpp", "turbo_paths.hpp"):
+                bad_brl_incs.append(f"bug_report_log.hpp:{i}: {raw_ln.strip()}")
+        assert not bad_brl_incs, (
+            "bug_report_log.hpp must stay a leaf header (only text_sink.hpp and turbo_paths.hpp):\n  "
+            + "\n  ".join(bad_brl_incs)
+        )
+
     # Guardrail 4: Every Timeline UI draw detour (detour_tl_*_draw) in dllmain.cpp must enter ScopedPureUiOverlayOp
     # so UI offscreen writes never poison is_active_brush_stroke(), GPU dirty flags, or RunningFileHistory.
     dll_lines = (src_dir / "dllmain.cpp").read_text(encoding="utf-8").splitlines()
@@ -633,6 +661,9 @@ def main() -> None:
                         "api-ms-win-")
     bad_imports = [d for d in imported_dlls if not d.startswith(allowed_prefixes)]
     assert not bad_imports, f"Unexpected non-OS DLL imports in {dll_file.name}: {bad_imports}"
+    assert "comdlg32.dll" not in imported_dlls, (
+        f"{dll_file.name} statically imports comdlg32.dll; the Bug Reports & Logs save dialog must stay COM-only (IFileSaveDialog)"
+    )
     print(f"[PASS] {dll_file.name} imports only built-in Windows OS DLLs ({len(imported_dlls)} DLLs, {dll_file.stat().st_size / (1024*1024):.2f} MB)")
 
     # Verify PE header CheckSum (/RELEASE) and VS_VERSION_INFO resource directory

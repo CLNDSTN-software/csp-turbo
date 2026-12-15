@@ -67,6 +67,7 @@
 
 #include "fuzz_edge_tests.hpp"
 #include "e82_canon3d_tests.hpp" // E82 canonical 3D + pose hygiene + duplicate paints (C1-C15, G1-G7, Z1-Z10, D1-D4)
+#include "bug_report_log_tests.hpp" // v1.0.3 Bug Reports & Logs (recorder, slicing, report, privacy, files, COM, panel)
 
 using namespace csp_turbo;
 
@@ -36632,6 +36633,12 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fp == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--bug-report-log") == 0) { // v1.0.3 Bug Reports & Logs suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fbl = report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
+            pool.shutdown();
+            return fbl == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-canon3d") == 0) { // Engine 82 canonical 3D + pose hygiene + duplicate paints suite alone
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fc = report_suite_fails("run_e82_canon3d_tests", run_e82_canon3d_tests());
@@ -36731,6 +36738,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_e82_solid_palette_tests", run_e82_solid_palette_tests());
     fails += report_suite_fails("run_e82_pose3d_tests", run_e82_pose3d_tests());
     fails += report_suite_fails("run_e82_canon3d_tests", run_e82_canon3d_tests());
+    fails += report_suite_fails("run_bug_report_log_tests", run_bug_report_log_tests());
     fails += report_suite_fails("run_e51v4_pose3d_e82_memo_tests", run_e51v4_pose3d_e82_memo_tests());
     fails += report_suite_fails("run_resource_optimization_tests", run_resource_optimization_tests());
     fails += report_suite_fails("run_empty_layer_eye_tests", run_empty_layer_eye_tests());

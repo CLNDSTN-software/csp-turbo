@@ -3,6 +3,7 @@
 #include "config_and_stats.hpp"
 #include "csp_symbol_table.hpp"
 #include "ui_turbo_engines.hpp"
+#include "bug_report_log.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1681,6 +1682,7 @@ private:
         }
 
         drag_active_.store(true, std::memory_order_release);
+        bug_report::record_event(bug_report::EvtSrc::Scrub, "scrub drag started");
         SetCapture(drag_hwnd_);
 
         HWND paint_h = (ch && IsWindow(ch)) ? ch : drag_hwnd_;
@@ -1797,6 +1799,7 @@ private:
 
     void finish_drag(const TurboConfig& cfg, bool force_cancel) noexcept {
         if (!drag_active_.exchange(false, std::memory_order_acq_rel)) return;
+        bug_report::record_event(bug_report::EvtSrc::Scrub, "scrub drag ended (cancel=%d)", force_cancel ? 1 : 0);
         log_scrub_diag("[SCRUB] END cancel=%d final_frame=%d was_playing=%d",
                        force_cancel ? 1 : 0, drag_cur_frame_, drag_was_playing_ ? 1 : 0);
         if (GetCapture() == drag_hwnd_) {
@@ -1831,6 +1834,7 @@ private:
 
     void abort_drag() noexcept {
         if (!drag_active_.exchange(false, std::memory_order_acq_rel)) return;
+        bug_report::record_event(bug_report::EvtSrc::Scrub, "scrub drag aborted");
         paused_by_scrub_.store(false, std::memory_order_release);
         if (drag_hwnd_ && GetCapture() == drag_hwnd_) {
             ReleaseCapture();
