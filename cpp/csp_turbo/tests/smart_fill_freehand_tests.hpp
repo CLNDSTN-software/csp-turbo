@@ -1270,7 +1270,7 @@ static int run_smart_fill_freehand_tests(bool bench = false) {
     {
         static_assert(offsetof(TurboConfigExt, exp_disable_alt_menu) == 888u, "exp_disable_alt_menu offset unchanged");
         static_assert(offsetof(TurboConfigExt, smart_fill_freehand_dam) == 892u, "smart_fill_freehand_dam appended at the tail");
-        static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size");
+        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size");
         static_assert(sizeof(TurboStats) == 3584u, "TurboStats size must not change");
         static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "inside PaddedTurboConfig headroom");
         TurboConfig    def_cfg{};

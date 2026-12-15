@@ -361,6 +361,10 @@ struct TurboConfigExt {
     // v1.0.4 Experimental (Tools / Smart Fill): Shift+drag gap dam follows the drawn stroke (free-draw) instead of a
     // straight line. Appended strictly at the tail (not in the Gen-0 signature).
     int32_t  smart_fill_freehand_dam         = 1;     // 1=ON (experimental default), 0=straight-line dams
+    // v1.0.4 Experimental (General / Docks): target collapse state for Double-Tap Header Bar to Collapse Dock.
+    // 0 = Fully collapsed thin bar (state 3, default), 1 = Semi-collapsed icon strip (state 2).
+    // Appended strictly at the tail (not in the Gen-0 signature).
+    int32_t  double_tap_header_collapse_mode = 0;     // 0=full (state 3), 1=semi-collapsed (state 2)
 };
 static_assert(offsetof(TurboConfigExt, gpu_playback_memo_share_pct) == 840u,
               "gpu_playback_memo_share_pct must be appended at the TurboConfigExt tail");
@@ -378,7 +382,8 @@ static_assert(offsetof(TurboConfigExt, gpu_playback_canon3d_audit_lsb) == 880u, 
 static_assert(offsetof(TurboConfigExt, gpu_playback_idle_pressure_ms) == 884u, "gpu_playback_idle_pressure_ms offset unexpected");
 static_assert(offsetof(TurboConfigExt, exp_disable_alt_menu) == 888u, "exp_disable_alt_menu must be appended at the TurboConfigExt tail");
 static_assert(offsetof(TurboConfigExt, smart_fill_freehand_dam) == 892u, "smart_fill_freehand_dam must be appended at the TurboConfigExt tail");
-static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size unexpected");
+static_assert(offsetof(TurboConfigExt, double_tap_header_collapse_mode) == 896u, "double_tap_header_collapse_mode must be appended at the TurboConfigExt tail");
+static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected");
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
 
@@ -1294,6 +1299,8 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"rotate_double_tap_window_ms", 400, ini_path)), 150, 900);
     ext.exp_double_tap_header_collapse = GetPrivateProfileIntW(
         L"csp_turbo", L"exp_double_tap_header_collapse", 1, ini_path) != 0 ? 1u : 0u;
+    ext.double_tap_header_collapse_mode = std::clamp<int>(static_cast<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"double_tap_header_collapse_mode", 0, ini_path)), 0, 1);
     ext.exp_disable_alt_menu           =
         (GetPrivateProfileIntW(L"csp_turbo", L"exp_disable_alt_menu", 1, ini_path) != 0) ? 1 : 0;
     ext.smart_fill_freehand_dam        =
@@ -1526,6 +1533,7 @@ inline void serialize_config_kv(const TurboConfig& cfg, const TurboConfigExt* ex
         add_u32 ("rotate_double_tap_radius_px",         static_cast<uint32_t>(std::clamp<int32_t>(ext->rotate_double_tap_radius_px, 8, 120)));
         add_u32 ("rotate_double_tap_window_ms",         static_cast<uint32_t>(std::clamp<int32_t>(ext->rotate_double_tap_window_ms, 150, 900)));
         add_bool("exp_double_tap_header_collapse",      ext->exp_double_tap_header_collapse != 0);
+        add_u32 ("double_tap_header_collapse_mode",     static_cast<uint32_t>(std::clamp<int32_t>(ext->double_tap_header_collapse_mode, 0, 1)));
         add_bool("exp_disable_alt_menu",                ext->exp_disable_alt_menu != 0);
         add_bool("smart_fill_freehand_dam",             ext->smart_fill_freehand_dam != 0);
     }

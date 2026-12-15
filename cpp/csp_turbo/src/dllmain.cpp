@@ -3816,7 +3816,11 @@ static void sync_all_ui_features_for_state_on_ui_thread(bool live_on, bool prese
     e83_sync_settings();
     g_brush_size_lock.on_settings_changed(eff_on && g_cfg_ext.exp_brush_size_lock);
     g_vertical_panel_dock.on_settings_changed(eff_on && g_cfg_ext.exp_vertical_panel_dock);
-    g_dock_header_dbltap.on_settings_changed(eff_on && g_cfg_ext.exp_double_tap_header_collapse != 0);
+    g_dock_header_dbltap.on_settings_changed(
+        eff_on && g_cfg_ext.exp_double_tap_header_collapse != 0,
+        g_cfg_ext.double_tap_header_collapse_mode != 0
+            ? dock_dbltap::CollapseTarget::SemiCollapsed
+            : dock_dbltap::CollapseTarget::Full);
     if (!eff_on || g_cfg_ext.exp_disable_alt_menu == 0) g_alt_menu_guard.reset();
     empty_eye_on_settings_changed();
     g_smart_fill.on_settings_changed(
@@ -4151,6 +4155,7 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     const bool prev_gpu_playback     = g_cfg_ext.exp_gpu_playback;
     const bool prev_vdock            = g_cfg_ext.exp_vertical_panel_dock;
     const uint32_t prev_dbltap       = g_cfg_ext.exp_double_tap_header_collapse;
+    const int32_t  prev_dbltap_mode  = g_cfg_ext.double_tap_header_collapse_mode;
     const int32_t  prev_alt_menu     = g_cfg_ext.exp_disable_alt_menu;
     g_cfg_ext                        = load_config_ext(ini_path);
     g_smart_fill.on_settings_changed(
@@ -4206,6 +4211,7 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     } else {
         if (prev_vdock != g_cfg_ext.exp_vertical_panel_dock ||
             prev_dbltap != g_cfg_ext.exp_double_tap_header_collapse ||
+            prev_dbltap_mode != g_cfg_ext.double_tap_header_collapse_mode ||
             prev_alt_menu != g_cfg_ext.exp_disable_alt_menu) {
             g_pending_ui_feature_sync.store(true, std::memory_order_release);
             wake_ui_thread_for_pending_sync();
@@ -8413,7 +8419,11 @@ static void commit_prefs_from_ui(
         e83_sync_settings();
         g_brush_size_lock.on_settings_changed(live_on && g_cfg_ext.exp_brush_size_lock);
         g_vertical_panel_dock.on_settings_changed(live_on && g_cfg_ext.exp_vertical_panel_dock);
-        g_dock_header_dbltap.on_settings_changed(live_on && g_cfg_ext.exp_double_tap_header_collapse != 0);
+        g_dock_header_dbltap.on_settings_changed(
+            live_on && g_cfg_ext.exp_double_tap_header_collapse != 0,
+            g_cfg_ext.double_tap_header_collapse_mode != 0
+                ? dock_dbltap::CollapseTarget::SemiCollapsed
+                : dock_dbltap::CollapseTarget::Full);
         if (!live_on || g_cfg_ext.exp_disable_alt_menu == 0) g_alt_menu_guard.reset();
         empty_eye_on_settings_changed();
         if (!live_on || !g_cfg_ext.exp_shift_line_pressure) {
@@ -13726,7 +13736,10 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         if (g_dock_header_dbltap.handle_pretranslate_msg(
                 msg,
                 g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
-                    g_cfg_ext.exp_double_tap_header_collapse != 0)) {
+                    g_cfg_ext.exp_double_tap_header_collapse != 0,
+                g_cfg_ext.double_tap_header_collapse_mode != 0
+                    ? dock_dbltap::CollapseTarget::SemiCollapsed
+                    : dock_dbltap::CollapseTarget::Full)) {
             return 1;
         }
         // Feature 8 & 8b (Experimental): Playback Mouse Clicks & Scrubbing on canvas
@@ -17443,7 +17456,11 @@ static void initialize_once() {
     g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
     g_vertical_panel_dock.on_settings_changed(live_on_init && g_cfg_ext.exp_vertical_panel_dock);
     g_dock_header_dbltap.init(reinterpret_cast<uintptr_t>(base));
-    g_dock_header_dbltap.on_settings_changed(live_on_init && g_cfg_ext.exp_double_tap_header_collapse != 0);
+    g_dock_header_dbltap.on_settings_changed(
+        live_on_init && g_cfg_ext.exp_double_tap_header_collapse != 0,
+        g_cfg_ext.double_tap_header_collapse_mode != 0
+            ? dock_dbltap::CollapseTarget::SemiCollapsed
+            : dock_dbltap::CollapseTarget::Full);
     g_layer_select_popup.init(base);
     create_ui_panel_msg_hwnd();
     g_prefs_ui.init(base, &g_auto_tool, &g_file_history, &commit_prefs_from_ui, &open_features_panel_from_prefs);
@@ -19724,7 +19741,11 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_vertical_panel_dock.set_min_pane_width(g_cfg_ext.vertical_panel_dock_min_width);
     g_vertical_panel_dock.on_settings_changed(live_on_init && g_cfg_ext.exp_vertical_panel_dock);
     g_dock_header_dbltap.init(reinterpret_cast<uintptr_t>(base));
-    g_dock_header_dbltap.on_settings_changed(live_on_init && g_cfg_ext.exp_double_tap_header_collapse != 0);
+    g_dock_header_dbltap.on_settings_changed(
+        live_on_init && g_cfg_ext.exp_double_tap_header_collapse != 0,
+        g_cfg_ext.double_tap_header_collapse_mode != 0
+            ? dock_dbltap::CollapseTarget::SemiCollapsed
+            : dock_dbltap::CollapseTarget::Full);
     g_layer_select_popup.init(base);
     TurboFeaturesPanel::set_redo_recovery_hooks(&on_ui_redo_recover, &on_ui_redo_status);
     TurboFeaturesPanel::set_temp_loop_hooks(&on_ui_temp_loop_toggle, &on_ui_temp_loop_status);

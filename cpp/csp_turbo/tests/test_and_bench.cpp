@@ -11524,7 +11524,7 @@ static int run_smart_fill_retro_unfill_tests() {
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected!");
             static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected!");
-            static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
+            static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!"); // + double_tap_header_collapse_mode (896)
             static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u, "TurboConfigExt exceeds +1KB pad!");
 
             TurboConfig def_cfg{};
@@ -34220,6 +34220,169 @@ static int run_double_tap_header_collapse_tests() {
         chk(ink.on_input(K::Down, 1502, 1910, 40380, collapsed_cands, 1, true).fire,
             "T1f Ink immediate next Tap 2 fires cleanly");
     }
+    // T1g: semi-collapsed (state 2) headers, PWDockTabBar empty strip, Tap-2 drift tolerance,
+    // mid-pair touch reconciliation, and CollapseTarget (Full vs SemiCollapsed)
+    {
+        // 1) Compact 40x20 state-2 side PWDockDragBar: pad=0 recovers the full 12 px middle gap
+        HeaderCandidate sc_col{};
+        sc_col.id         = 0x7000u;
+        sc_col.kind       = HeaderKind::DockColumn;
+        sc_col.state      = 2;
+        sc_col.bar        = RectI{ 0, 0, 40, 20 };
+        sc_col.btn[0]     = RectI{ 0, 3, 14, 17 };
+        sc_col.btn[1]     = RectI{ 26, 3, 40, 17 };
+        sc_col.btn_vis[0] = true;
+        sc_col.btn_vis[1] = true;
+        chk(classify_header_point(sc_col, 14, 10) == HeaderHit::Bar, "T1g state-2 pad=0: pixel immediately right of btn[0] is Bar");
+        chk(classify_header_point(sc_col, 25, 10) == HeaderHit::Bar, "T1g state-2 pad=0: pixel immediately left of btn[1] is Bar");
+        chk(classify_header_point(sc_col, 13, 10) == HeaderHit::Button, "T1g state-2 direct btn[0] click stays Button");
+        chk(classify_header_point(sc_col, 26, 10) == HeaderHit::Button, "T1g state-2 direct btn[1] click stays Button");
+
+        // Direct chevron double-click stays 100% stock (never fires, never arms)
+        DoubleTapHeaderCore btn_only;
+        btn_only.on_input(K::Down, 7, 10, 1000, &sc_col, 1, true);
+        CoreDecision btn_d2 = btn_only.on_input(K::Down, 7, 10, 1150, &sc_col, 1, true);
+        chk(!btn_d2.fire && !btn_d2.consume && btn_only.button_rejects() == 2u && !btn_only.detector().has_pending_tap(),
+            "T1g state-2 direct double-click on chevron stays 100% stock");
+
+        // Armed Tap 1 in the 12 px gap + slight Tap 2 drift onto btn[1] fires cleanly (2 -> 1)
+        DoubleTapHeaderCore drift;
+        drift.on_input(K::Down, 20, 10, 2000, &sc_col, 1, true);
+        drift.on_input(K::Up, 20, 10, 2040, &sc_col, 1, true);
+        CoreDecision dr_f = drift.on_input(K::Down, 28, 10, 2160, &sc_col, 1, true);
+        chk(dr_f.fire && dr_f.consume && !dr_f.noop_success &&
+            dr_f.toggle.button == HeaderButton::Iconize && dr_f.toggle.new_state == 1 &&
+            drift.button_rejects() == 0u,
+            "T1g state-2 armed Tap 1 + Tap 2 drift onto chevron expands 2 -> 1 without button reject");
+
+        // Expired Tap 1 (>400 ms) followed by chevron click MUST stay rejected and never arm on the button
+        DoubleTapHeaderCore exp_btn;
+        exp_btn.on_input(K::Down, 20, 10, 3000, &sc_col, 1, true);
+        exp_btn.on_input(K::Up, 20, 10, 3040, &sc_col, 1, true);
+        CoreDecision exp_d = exp_btn.on_input(K::Down, 28, 10, 3600, &sc_col, 1, true);
+        chk(!exp_d.fire && !exp_d.consume && exp_btn.button_rejects() == 1u && !exp_btn.detector().has_pending_tap(),
+            "T1g expired Tap 1 + chevron click stays rejected and clears pending tap");
+
+        // Compact 20x40 bottom PWBoothDragBar in state 2
+        HeaderCandidate sc_bot{};
+        sc_bot.id         = 0x7100u;
+        sc_bot.kind       = HeaderKind::BoothBar;
+        sc_bot.state      = 2;
+        sc_bot.bar        = RectI{ 0, 900, 20, 940 };
+        sc_bot.btn[0]     = RectI{ 3, 900, 17, 914 };
+        sc_bot.btn[1]     = RectI{ 3, 926, 17, 940 };
+        sc_bot.btn_vis[0] = true;
+        sc_bot.btn_vis[1] = true;
+        DoubleTapHeaderCore bot_c;
+        bot_c.on_input(K::Down, 10, 920, 4000, &sc_bot, 1, true);
+        bot_c.on_input(K::Up, 10, 920, 4040, &sc_bot, 1, true);
+        CoreDecision bot_f = bot_c.on_input(K::Down, 10, 928, 4150, &sc_bot, 1, true);
+        chk(bot_f.fire && bot_f.toggle.button == HeaderButton::Iconize && bot_f.toggle.new_state == 1,
+            "T1g state-2 bottom PWBoothDragBar gap + Tap 2 drift expands 2 -> 1");
+
+        // 2) PWDockTabBar empty vertical strip below icons (no DPI width cap, fail-closed on 0 tabs)
+        const RectI dtb_rc{ 0, 20, 40, 1000 };
+        const RectI dtb_tabs[3] = { { 0, 20, 40, 60 }, { 0, 60, 40, 100 }, { 0, 100, 40, 140 } };
+        const RectI dtb_hit = compute_dock_tabbar_hit_strip(dtb_rc, dtb_tabs, 3);
+        chk(dtb_hit.left == 0 && dtb_hit.top == 142 && dtb_hit.right == 40 && dtb_hit.bottom == 1000,
+            "T1g compute_dock_tabbar_hit_strip covers entire empty vertical strip below last icon");
+        chk(compute_dock_tabbar_hit_strip(dtb_rc, dtb_tabs, 0).empty(),
+            "T1g compute_dock_tabbar_hit_strip fails closed when tab_n == 0");
+        const RectI full_tabs[1] = { { 0, 20, 40, 995 } };
+        chk(compute_dock_tabbar_hit_strip(dtb_rc, full_tabs, 1).empty(),
+            "T1g compute_dock_tabbar_hit_strip returns empty when icons fill the column");
+        const RectI hidpi_tb{ 0, 60, 132, 1800 };
+        const RectI hidpi_tabs[2] = { { 0, 60, 132, 150 }, { 0, 150, 132, 240 } };
+        const RectI hidpi_hit = compute_dock_tabbar_hit_strip(hidpi_tb, hidpi_tabs, 2);
+        chk(hidpi_hit.left == 0 && hidpi_hit.top == 242 && hidpi_hit.right == 132 && hidpi_hit.bottom == 1800,
+            "T1g compute_dock_tabbar_hit_strip has no width cap at 300% DPI (132 px wide)");
+
+        HeaderCandidate dtb_cand{};
+        dtb_cand.id         = 0x7200u;
+        dtb_cand.action_bar = sc_col.id;
+        dtb_cand.kind       = HeaderKind::DockTabBar;
+        dtb_cand.state      = 2;
+        dtb_cand.bar        = dtb_hit;
+        dtb_cand.btn_vis[0] = true;
+        dtb_cand.btn_vis[1] = true;
+        chk(classify_header_point(dtb_cand, 20, 80) == HeaderHit::Miss, "T1g DockTabBar excludes icon area");
+        DoubleTapHeaderCore dtb_core;
+        dtb_core.on_input(K::Down, 20, 500, 5000, &dtb_cand, 1, true);
+        dtb_core.on_input(K::Up, 20, 500, 5035, &dtb_cand, 1, true);
+        CoreDecision dtb_f = dtb_core.on_input(K::Down, 20, 502, 5160, &dtb_cand, 1, true);
+        chk(dtb_f.fire && dtb_f.consume && dtb_f.toggle.button == HeaderButton::Iconize && dtb_f.toggle.new_state == 1,
+            "T1g DockTabBar empty vertical strip double-tap expands 2 -> 1 via owning PWDockDragBar");
+
+        // 3) Mid-pair state reconciliation (e.g. CSP touch hitbox toggling on Tap 1 release)
+        {
+            HeaderCandidate st2 = sc_col;
+            HeaderCandidate st1 = sc_col;
+            st1.state = 1;
+            st1.bar   = RectI{ 0, 0, 280, 20 };
+            DoubleTapHeaderCore touch_ok;
+            touch_ok.on_input(K::Down, 20, 10, 6000, &st2, 1, true);
+            touch_ok.on_input(K::Up, 20, 10, 6040, &st2, 1, true);
+            // CSP already expanded 2 -> 1 on Tap 1 release; Tap 2 sees live state == 1
+            CoreDecision td = touch_ok.on_input(K::Down, 20, 10, 6160, &st1, 1, true);
+            chk(td.fire && td.consume && td.noop_success && td.toggle.button == HeaderButton::None && td.toggle.new_state == 1,
+                "T1g touch-assist already reached state 1 on Tap 1 -> noop_success consumes Tap 2 without double-flipping");
+
+            // CSP collapsed 2 -> 3 on Tap 1 release; Tap 2 reconciles 3 -> 1 via Collapse chevron
+            HeaderCandidate st3 = sc_col;
+            st3.state      = 3;
+            st3.bar        = RectI{ 0, 0, 14, 1000 };
+            st3.btn_vis[0] = true;
+            st3.btn_vis[1] = false;
+            DoubleTapHeaderCore touch_fix;
+            touch_fix.on_input(K::Down, 20, 10, 7000, &st2, 1, true);
+            touch_fix.on_input(K::Up, 20, 10, 7040, &st2, 1, true);
+            CoreDecision tf = touch_fix.on_input(K::Down, 10, 10, 7160, &st3, 1, true);
+            chk(tf.fire && tf.consume && !tf.noop_success && tf.toggle.button == HeaderButton::Collapse && tf.toggle.new_state == 1,
+                "T1g touch-assist flipped 2 -> 3 on Tap 1 -> Tap 2 reconciles 3 -> 1");
+
+            // Unreachable 1-step reconciliation (desired 2, live moved 1 -> 3) cancels cleanly
+            chk(!reconcile_header_toggle(HeaderKind::DockColumn, 3, 2, true, false, false).valid(),
+                "T1g reconcile_header_toggle rejects impossible 3 -> 2 single-step");
+        }
+
+        // 4) CollapseTarget::Full vs CollapseTarget::SemiCollapsed
+        {
+            const HeaderToggle col_full = resolve_header_toggle(HeaderKind::DockColumn, 1, true, true, false, CollapseTarget::Full);
+            const HeaderToggle col_semi = resolve_header_toggle(HeaderKind::DockColumn, 1, true, true, false, CollapseTarget::SemiCollapsed);
+            const HeaderToggle bot_semi = resolve_header_toggle(HeaderKind::BoothTabBar, 1, true, true, false, CollapseTarget::SemiCollapsed);
+            const HeaderToggle alt_semi = resolve_header_toggle(HeaderKind::BoothBar, 1, true, false, true, CollapseTarget::SemiCollapsed);
+            const HeaderToggle fb_semi  = resolve_header_toggle(HeaderKind::DockColumn, 1, true, false, false, CollapseTarget::SemiCollapsed);
+            const HeaderToggle exp2_s   = resolve_header_toggle(HeaderKind::DockColumn, 2, true, true, false, CollapseTarget::SemiCollapsed);
+            const HeaderToggle exp3_s   = resolve_header_toggle(HeaderKind::DockColumn, 3, true, false, false, CollapseTarget::SemiCollapsed);
+            chk(col_full.button == HeaderButton::Collapse && col_full.new_state == 3, "T1g Full target collapses 1 -> 3");
+            chk(col_semi.button == HeaderButton::Iconize  && col_semi.new_state == 2, "T1g SemiCollapsed target collapses side column 1 -> 2");
+            chk(bot_semi.button == HeaderButton::Iconize  && bot_semi.new_state == 2, "T1g SemiCollapsed target collapses bottom tab bar 1 -> 2");
+            chk(alt_semi.button == HeaderButton::IconizeAlt && alt_semi.new_state == 2, "T1g SemiCollapsed target uses alt icon button on bottom bar");
+            chk(fb_semi.button  == HeaderButton::Collapse && fb_semi.new_state  == 3, "T1g SemiCollapsed falls back to 3 when no iconize button exists");
+            chk(exp2_s.button   == HeaderButton::Iconize  && exp2_s.new_state   == 1, "T1g SemiCollapsed still expands state 2 -> 1");
+            chk(exp3_s.button   == HeaderButton::Collapse && exp3_s.new_state   == 1, "T1g SemiCollapsed still expands state 3 -> 1");
+
+            // Full core round-trip in SemiCollapsed mode: 1 -> 2 -> 1
+            HeaderCandidate exp_col = make_column(0x7300u, 100, 400, 1);
+            HeaderCandidate ico_col = sc_col;
+            ico_col.id  = 0x7300u;
+            ico_col.bar = RectI{ 100, 0, 140, 20 };
+            ico_col.btn[0] = RectI{ 100, 3, 114, 17 };
+            ico_col.btn[1] = RectI{ 126, 3, 140, 17 };
+            DoubleTapHeaderCore semi_rt;
+            semi_rt.on_input(K::Down, 200, 10, 8000, &exp_col, 1, true, CollapseTarget::SemiCollapsed);
+            semi_rt.on_input(K::Up, 200, 10, 8035, &exp_col, 1, true, CollapseTarget::SemiCollapsed);
+            CoreDecision s1 = semi_rt.on_input(K::Down, 200, 10, 8150, &exp_col, 1, true, CollapseTarget::SemiCollapsed);
+            semi_rt.on_fire_result(s1.fire, 8150);
+            semi_rt.on_input(K::Up, 200, 10, 8190, &ico_col, 1, true, CollapseTarget::SemiCollapsed);
+            semi_rt.on_input(K::Down, 120, 10, 8300, &ico_col, 1, true, CollapseTarget::SemiCollapsed);
+            semi_rt.on_input(K::Up, 120, 10, 8335, &ico_col, 1, true, CollapseTarget::SemiCollapsed);
+            CoreDecision s2 = semi_rt.on_input(K::Down, 120, 10, 8450, &ico_col, 1, true, CollapseTarget::SemiCollapsed);
+            chk(s1.fire && s1.toggle.button == HeaderButton::Iconize && s1.toggle.new_state == 2 &&
+                s2.fire && s2.toggle.button == HeaderButton::Iconize && s2.toggle.new_state == 1,
+                "T1g SemiCollapsed core round-trip: 1 -> 2 then immediately 2 -> 1");
+        }
+    }
     // T2: outside radius, expired window, hardware bounce
     {
         DoubleTapHeaderCore core;
@@ -34398,29 +34561,44 @@ static int run_double_tap_header_collapse_tests() {
         if (top_h)   DestroyWindow(top_h);
         if (atom)    UnregisterClassW(cls_name, wc.hInstance);
     }
-    // T10: config default ON, INI round-trip, ABI tail placement, repo INI default
+    // T10: config default ON, collapse target default Full (0), INI round-trip, ABI tail placement, repo INI defaults
     {
         static_assert(offsetof(TurboConfigExt, exp_double_tap_header_collapse) == 836u,
                       "exp_double_tap_header_collapse must be appended at the tail!");
-        static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size unexpected!"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
+        static_assert(offsetof(TurboConfigExt, double_tap_header_collapse_mode) == 896u,
+                      "double_tap_header_collapse_mode must be appended at the tail!");
+        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size unexpected!");
         TurboConfig def_cfg{};
         TurboConfigExt def_ext{};
         chk(def_ext.exp_double_tap_header_collapse == 1u, "T10 experimental setting defaults ON");
+        chk(def_ext.double_tap_header_collapse_mode == 0, "T10 collapse target defaults to Fully collapsed (0)");
         wchar_t tmp_dir[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tmp_dir);
         const std::wstring tmp_ini = std::wstring(tmp_dir) + L"csp_turbo_dbltap_header_test.ini";
         def_ext.exp_double_tap_header_collapse = 0u;
+        def_ext.double_tap_header_collapse_mode = 1;
         save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
-        const uint8_t off_loaded = load_config_ext(tmp_ini.c_str()).exp_double_tap_header_collapse;
+        const TurboConfigExt loaded_a = load_config_ext(tmp_ini.c_str());
         def_ext.exp_double_tap_header_collapse = 1u;
+        def_ext.double_tap_header_collapse_mode = 0;
         save_config_to_ini(def_cfg, tmp_ini.c_str(), &def_ext);
-        const uint8_t on_loaded = load_config_ext(tmp_ini.c_str()).exp_double_tap_header_collapse;
+        const TurboConfigExt loaded_b = load_config_ext(tmp_ini.c_str());
+        WritePrivateProfileStringW(L"csp_turbo", L"double_tap_header_collapse_mode", L"7", tmp_ini.c_str());
+        const int32_t clamped_hi = load_config_ext(tmp_ini.c_str()).double_tap_header_collapse_mode;
+        WritePrivateProfileStringW(L"csp_turbo", L"double_tap_header_collapse_mode", L"-3", tmp_ini.c_str());
+        const int32_t clamped_lo = load_config_ext(tmp_ini.c_str()).double_tap_header_collapse_mode;
         DeleteFileW(tmp_ini.c_str());
-        chk(off_loaded == 0u && on_loaded == 1u, "T10 INI round-trip exp_double_tap_header_collapse 0/1");
+        chk(loaded_a.exp_double_tap_header_collapse == 0u && loaded_b.exp_double_tap_header_collapse == 1u,
+            "T10 INI round-trip exp_double_tap_header_collapse 0/1");
+        chk(loaded_a.double_tap_header_collapse_mode == 1 && loaded_b.double_tap_header_collapse_mode == 0 &&
+            clamped_hi == 1 && clamped_lo == 0,
+            "T10 INI round-trip & clamping of double_tap_header_collapse_mode 0/1");
         const std::wstring missing = std::wstring(tmp_dir) + L"csp_turbo_dbltap_header_missing.ini";
         DeleteFileW(missing.c_str());
-        chk(load_config_ext(missing.c_str()).exp_double_tap_header_collapse == 1u, "T10 missing key loads ON");
-        // Repo INI ships the ON default (located from this source file: <repo>/cpp/csp_turbo/tests/).
+        const TurboConfigExt missing_ext = load_config_ext(missing.c_str());
+        chk(missing_ext.exp_double_tap_header_collapse == 1u && missing_ext.double_tap_header_collapse_mode == 0,
+            "T10 missing keys load ON and Fully collapsed (0)");
+        // Repo INI ships the defaults (located from this source file: <repo>/cpp/csp_turbo/tests/).
         std::string src(__FILE__);
         for (int up = 0; up < 4 && !src.empty(); ++up) src = src.substr(0, src.find_last_of("\\/"));
         const std::wstring repo_ini = std::wstring(src.begin(), src.end()) + L"\\csp_turbo.ini";
@@ -34428,6 +34606,9 @@ static int run_double_tap_header_collapse_tests() {
             wchar_t buf[16]{};
             const DWORD got = GetPrivateProfileStringW(L"csp_turbo", L"exp_double_tap_header_collapse", L"", buf, 16, repo_ini.c_str());
             chk(got > 0 && std::wcscmp(buf, L"1") == 0, "T10 repo csp_turbo.ini ships exp_double_tap_header_collapse=1");
+            wchar_t mbuf[16]{};
+            const DWORD mgot = GetPrivateProfileStringW(L"csp_turbo", L"double_tap_header_collapse_mode", L"", mbuf, 16, repo_ini.c_str());
+            chk(mgot > 0 && std::wcscmp(mbuf, L"0") == 0, "T10 repo csp_turbo.ini ships double_tap_header_collapse_mode=0");
         } else {
             std::printf("  [INFO] DblTapHeader: repo csp_turbo.ini not found beside sources; INI default check skipped\n");
         }
@@ -35868,7 +36049,7 @@ static int run_e82_pose3d_tests() {
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset");
-        static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size"); // + 7 canonical 3D int32 keys (860..887) + exp_disable_alt_menu (888)
+        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size"); // + double_tap_header_collapse_mode (896)
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_pose3d == 1 && def.gpu_playback_pose3d_vram_pct == 50 && def.gpu_playback_pose3d_max_poses == 2048 &&
             def.gpu_playback_pose3d_audit_every == 0, "S2 defaults: experimental ON, 50%, 2048 poses, audit 0");
