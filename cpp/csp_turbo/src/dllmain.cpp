@@ -2482,6 +2482,22 @@ static std::atomic<uint64_t>    g_gpu_vp_xform_active_until_ms{0ULL};
 static std::atomic<uint64_t>    g_gpu_last_brush_write_ms{0ULL};
 static std::atomic<uint64_t>    g_pacer_mon_refresh_ms{0ULL};
 static std::atomic<bool>        g_e82_ext_limiter_warned{false};
+// Motion-gated scrub LOD: last non-playback SetFrame change and last LMB release after a ruler scrub hold.
+static std::atomic<uint64_t>    g_scrub_last_change_ms{0ULL};
+static std::atomic<uint64_t>    g_scrub_release_ms{0ULL};
+// External Present1 limiter presence (framepacer.dll / RTSS / Special K), re-probed at most every 2 s: four
+// GetModuleHandleW calls per present would otherwise run on every Timeline and Canvas present.
+static std::atomic<uint64_t>    g_ext_limiter_probe_ms{0ULL};
+static std::atomic<bool>        g_ext_limiter_on{false};
+static bool ext_frame_limiter_cached() noexcept {
+    const uint64_t now = GetTickCount64();
+    const uint64_t last = g_ext_limiter_probe_ms.load(std::memory_order_relaxed);
+    if (last == 0ULL || now < last || (now - last) >= 2000ULL) {
+        g_ext_limiter_probe_ms.store(now ? now : 1ULL, std::memory_order_relaxed);
+        g_ext_limiter_on.store(detect_external_frame_limiter_module() != nullptr, std::memory_order_relaxed);
+    }
+    return g_ext_limiter_on.load(std::memory_order_relaxed);
+}
 static std::atomic<bool>     g_fg_1ms_timer_active{false};
 static std::atomic<uint64_t> g_fg_1ms_last_check_ms{0};
 static std::atomic<uint64_t> g_canvas_blit_count{0};
@@ -5111,7 +5127,7 @@ static bool e83_dep_temp_loop(void*, const RECT& ruler_dev, double fw, int32_t s
     return g_temp_loop.gpu_overlay_prims(ruler_dev, fw, sx, s, out, g_cfg, g_cfg_ext);
 }
 static DWORD e83_dep_ui_tid(void*) { return static_cast<DWORD>(g_canvas_blit_tid.load(std::memory_order_relaxed)); }
-static bool e83_dep_external_limiter(void*) { return detect_external_frame_limiter_module() != nullptr; }
+static bool e83_dep_external_limiter(void*) { return ext_frame_limiter_cached(); }
 static void CALLBACK e83_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
     ScopedPureUiOverlayOp ui_op;
     g_timeline_gpu.tick(GetTickCount64());
@@ -5399,8 +5415,17 @@ static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
             g_stats.timeline_frame_sets.fetch_add(1, std::memory_order_relaxed);
         }
         if (!playing_now && frame_changed) {
-            g_gpu_scrub_burst.arm_immediate(GetTickCount64());
-            if (g_live_enabled.load(std::memory_order_relaxed) &&
+            const uint64_t now_sf = GetTickCount64();
+            g_gpu_scrub_burst.arm_immediate(now_sf);
+            g_scrub_last_change_ms.store(now_sf ? now_sf : 1ULL, std::memory_order_relaxed);
+            // An LMB ruler scrub (Engine 59v4) pumps WM_PAINT right after DispatchMessageW(WM_MOUSEMOVE): a pre-plan
+            // kicked here has zero lead time and only burns a full build_scene on the UI thread. Skip it.
+            const bool lmb_scrub = timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed);
+            if (lmb_scrub && g_gpu_playback.is_playing_or_armed()) {
+                g_gpu_playback.stats.gp_scrub_preplan_skips.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!lmb_scrub &&
+                g_live_enabled.load(std::memory_order_relaxed) &&
                 g_gpu_playback.is_playing_or_armed() &&
                 GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
                 g_gpu_playback.kick_async_preplan(
@@ -6507,6 +6532,10 @@ static void __fastcall detour_screen_blit(
     e83_blit.scale   = scale;
     e83_blit.backing = offscreen;
     if (has_blit_rc && src_pt) e83_blit.src_off = POINT{ src_pt[0] - dst_pt[0], src_pt[1] - dst_pt[1] };
+    // External Present1 limiter: Engine 82's PlaybackLease presents the Canvas later in THIS blit, so Engine 83
+    // defers its own Present1 (CompositionHost::pace_layer_present) instead of costing a second limiter slot.
+    e83_blit.canvas_presenting = tl_gpu_vp.active && tl_gpu_vp.is_playback_lease && is_primary_frame_hwnd &&
+                                 tl_gpu_vp_stamp_ms != 0ULL && GetTickCount64() - tl_gpu_vp_stamp_ms <= 200ULL;
     const bool e83_presented = g_timeline_gpu.engaged() &&
                                GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed) &&
                                g_timeline_gpu.on_window_blit(e83_blit);
@@ -6798,7 +6827,9 @@ static void __fastcall detour_screen_blit(
                     gp_mat_hash ^= tl_gpu_vp.content_gen; gp_mat_hash *= 1099511628211ULL;
                 }
                 D3D11FlipTimings gp_tm{};
-                const bool gp_pres = g_d3d11_presenter.try_present_playback_lease(blit_hwnd, scope_rc, tl_gpu_vp, &gp_tm);
+                // External limiter: an identical Same-Frame Reuse paint skips its redundant Present1 (no 16.7 ms slot).
+                const bool gp_pres = g_d3d11_presenter.try_present_playback_lease(blit_hwnd, scope_rc, tl_gpu_vp, &gp_tm,
+                                                                                  ext_frame_limiter_cached());
                 tl_gpu_vp.active = false;
                 tl_gpu_vp.is_playback_lease = false;
                 if (gp_pres) {
@@ -9959,7 +9990,8 @@ static void gen_cb_on_smooth_tick() {
     const uint64_t now = GetTickCount64();
     const bool mp = g_mem_pressure.under_pressure();
     const bool keep_d3d_dev = (g_cfg_ext.exp_viewport_d3d11_flip != 0);
-    g_gpu_playback.maybe_reclaim_idle_vram(now, g_d3d11_presenter, mp, 45000ULL, keep_d3d_dev);
+    g_gpu_playback.maybe_reclaim_idle_vram(now, g_d3d11_presenter, mp, 45000ULL, keep_d3d_dev, 300000ULL,
+                                          g_mem_pressure.pause_comp_cache());
     g_gpu_bicubic.maybe_reclaim_idle_vram(now, mp);
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.smooth_zoom_rotate) {
         g_smooth_viewport.on_tick_ui_thread(
@@ -12263,6 +12295,10 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
         GpuViewportFrameParams gp_vp{};
         bool expect_settle = false;
         const bool pan_input_active_now = held_pan_zoom_rot || pan_zoom_active;
+        // Motion-gated scrub LOD: LOD-1 preview only while frames keep changing (< 65 ms apart) and LMB is not
+        // released; a paused or released scrub renders LOD 0.
+        const bool scrub_in_motion_now = compute_scrub_in_motion(
+            now_gp_ms, g_scrub_last_change_ms.load(std::memory_order_relaxed), g_scrub_release_ms.load(std::memory_order_relaxed));
         const auto verdict = g_gpu_playback.on_canvas_paint(
             self, canvas_dc, dirty_cli_rect, win_off,
             req_mode, full_flip,
@@ -12271,7 +12307,8 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             gp_vp, expect_settle,
             g_gpu_scene_gen.load(std::memory_order_acquire),
             g_gpu_tile_write_seq.load(std::memory_order_acquire),
-            pan_input_active_now
+            pan_input_active_now,
+            scrub_in_motion_now
         );
         if (expect_settle) {
             tl_gp_expect_settle_blit = true;
@@ -13198,6 +13235,11 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 (full_flip_i && brush_down_i);
             if (g_gpu_playback.on_interactive_idle_tick(now_i, held_now, g_d3d11_presenter, main_ch)) {
                 g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
+            } else if (g_gpu_playback.scrub_refine_pending()) {
+                // Cursor paused > 65 ms while LMB is held (or released): refine the preview scrub frame to LOD 0.
+                const bool in_motion = compute_scrub_in_motion(now_i, g_scrub_last_change_ms.load(std::memory_order_relaxed),
+                                                               g_scrub_release_ms.load(std::memory_order_relaxed));
+                g_gpu_playback.maybe_refine_paused_scrub(now_i, in_motion, g_d3d11_presenter, main_ch);
             }
         }
         // Engine 83 PR 2: settle / watchdog heartbeat + settings poll, throttled to ~16 ms (thread timer covers idle).
@@ -13217,7 +13259,8 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 s_last_vram_reclaim_ms = now_r;
                 const bool mp = g_mem_pressure.under_pressure();
                 const bool keep_d3d_dev = (g_cfg_ext.exp_viewport_d3d11_flip != 0);
-                g_gpu_playback.maybe_reclaim_idle_vram(now_r, g_d3d11_presenter, mp, 45000ULL, keep_d3d_dev);
+                g_gpu_playback.maybe_reclaim_idle_vram(now_r, g_d3d11_presenter, mp, 45000ULL, keep_d3d_dev, 300000ULL,
+                                                      g_mem_pressure.pause_comp_cache());
                 g_gpu_bicubic.maybe_reclaim_idle_vram(now_r, mp);
             }
         }
@@ -13266,7 +13309,17 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     timeline_3d_state().lmb_scrub_hold.exchange(false, std::memory_order_relaxed);
                 if (was_scrub_hold &&
                     (msg->message == WM_LBUTTONUP || msg->message == WM_NCLBUTTONUP || msg->message == 0x0247u)) {
-                    g_gpu_scrub_burst.arm_immediate(GetTickCount64(), 220ULL);
+                    // Motion-gated scrub LOD: the release ends the motion. Keep the GPU Scrub lease 350 ms so the
+                    // final frame renders crisp LOD 0 on the GPU (populating CSP's Level-0 3D offscreens, which makes
+                    // the CPU settle that follows cheap), and repaint now if the last scrub frame was a preview.
+                    const uint64_t now_up = GetTickCount64();
+                    g_scrub_release_ms.store(now_up ? now_up : 1ULL, std::memory_order_relaxed);
+                    g_gpu_scrub_burst.arm_immediate(now_up, kScrubReleaseTailMs);
+                    if (GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
+                        g_gpu_playback.maybe_refine_paused_scrub(
+                            now_up, /*scrub_in_motion=*/false, g_d3d11_presenter,
+                            reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)));
+                    }
                 }
                 if (g_empty_eye_deferred_scrub.exchange(false, std::memory_order_acq_rel) && empty_eye_live_on()) {
                     empty_eye_post_recheck();
@@ -13474,7 +13527,20 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     }
                 }
                 t_in_scrub_paint_pump = false;
-                if (dispatched_move) return 1;
+                if (dispatched_move) {
+                    // FreezeSpikeRing attribution: this scrub WM_MOUSEMOVE (+ the WM_PAINTs it pumped) is the previous
+                    // message now, so the next gap is never charged to whatever preceded the scrub (e.g. 0x8002).
+                    tl_prev_msg_id      = msg->message;
+                    tl_prev_msg_wp      = msg->wParam;
+                    tl_prev_msg_hwnd    = msg->hwnd;
+                    tl_prev_msg_end_qpc = rb_qpc_now();
+                    if (!timeline_3d_state().is_brush_down_active()) {
+                        QueryThreadCycleTime(GetCurrentThread(), &tl_prev_msg_end_cyc);
+                    } else {
+                        tl_prev_msg_end_cyc = 0ULL;
+                    }
+                    return 1;
+                }
             }
             return scrub_res;
         } else if (msg->message >= WM_KEYFIRST && msg->message <= WM_KEYLAST) {
@@ -14059,6 +14125,10 @@ static void write_wave_b_stats_file() noexcept {
                 static_cast<unsigned>(e.coord_model.load(std::memory_order_relaxed)),
                 L(e.pan_presents), L(e.pan_ov_hits), L(e.pan_ov_rebuilds), L(e.zoom_rebuilds),
                 L(e.ov_harvests), L(e.ov_mismatch), L(e.ov_slot_clears));
+            std::fprintf(f, "e83_present_coord: ext_limiter=%d coord_defers=%llu starved=%llu e82_identical_skips=%llu pan_reversals=%llu scrub(refines=%llu preplan_skips=%llu)\n",
+                ext_frame_limiter_cached() ? 1 : 0, L(e.present_coord_defers), L(e.present_coord_starved),
+                static_cast<unsigned long long>(g_d3d11_presenter.identical_present_skips()), L(e.pan_reversals),
+                L(g_gpu_playback.stats.gp_scrub_refines), L(g_gpu_playback.stats.gp_scrub_preplan_skips));
         }
         std::fprintf(f, "e66_icc_trc_cache: hits=%llu misses=%llu\n",
             static_cast<unsigned long long>(g_icc_trc_turbo.hits.load(std::memory_order_relaxed)),

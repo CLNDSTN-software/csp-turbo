@@ -123,6 +123,43 @@ inline RectSet8 subtract_rects(const RECT& from, const RECT* holes, size_t hole_
 }
 
 // ---------------------------------------------------------------------------------------------
+// Cross-engine present coordination under an external Present1 limiter (pure).
+//
+// An in-process DXGI frame limiter (framepacer.dll, RTSS, Special K) caps the TOTAL Present1 rate of the process
+// (~60 Hz = 16.67 ms) across every swapchain. Engine 82 (Canvas) and Engine 83 (Timeline) each own a swapchain, so
+// two presents in one window blit make the limiter sleep ~16.7 ms inside the second one on the UI thread. With a
+// limiter loaded, the Canvas layer keeps priority and is never paced here; the Timeline layer defers its present
+// (the deferred frame is flushed by its tick) when the Canvas presents on this very blit, or when any layer
+// presented less than kExtLimSlotUs ago. A Timeline frame deferred for kExtLimStarveUs presents anyway (bounded
+// cost: at most one limiter slot per kExtLimStarveUs while the Canvas streams at the limiter rate). Without a
+// limiter nothing is paced here (full-speed path unchanged).
+// ---------------------------------------------------------------------------------------------
+constexpr uint64_t kExtLimSlotUs   = 16000ULL;    // 60 Hz limiter slot (16.67 ms) minus scheduling slack
+constexpr uint64_t kExtLimStarveUs = 100000ULL;   // a deferred Timeline frame never waits longer than this
+
+inline uint64_t comp_qpc_elapsed_us(uint64_t from_qpc, uint64_t to_qpc, uint64_t qpc_freq) noexcept {
+    if (from_qpc == 0ULL || qpc_freq == 0ULL || to_qpc <= from_qpc) return 0ULL;
+    const uint64_t d = to_qpc - from_qpc;
+    return (d / qpc_freq) * 1000000ULL + ((d % qpc_freq) * 1000000ULL) / qpc_freq;
+}
+
+// true = this layer should NOT call Present1 now (keep the rendered frame pending and flush it later).
+// last_any_present_qpc: the most recent successful Present1 of any layer (0 = none yet).
+// pending_since_qpc: when this layer's current frame was first deferred (0 = not deferred yet).
+inline bool pace_layer_present(CompositionLayer layer, uint64_t qpc_now, uint64_t qpc_freq, bool ext_limiter,
+                               bool canvas_active_this_blit, uint64_t last_any_present_qpc,
+                               uint64_t pending_since_qpc) noexcept {
+    if (!ext_limiter || layer == CompositionLayer::Canvas || qpc_now == 0ULL || qpc_freq == 0ULL) return false;
+    if (pending_since_qpc != 0ULL && qpc_now > pending_since_qpc &&
+        comp_qpc_elapsed_us(pending_since_qpc, qpc_now, qpc_freq) >= kExtLimStarveUs) {
+        return false;   // starvation bound: present even if it costs one limiter slot
+    }
+    if (canvas_active_this_blit) return true;   // the Canvas presents on this blit: never two Present1 back to back
+    if (last_any_present_qpc == 0ULL || qpc_now <= last_any_present_qpc) return false;
+    return comp_qpc_elapsed_us(last_any_present_qpc, qpc_now, qpc_freq) < kExtLimSlotUs;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Backend seam: opaque handles so a mock can stand in for IDComposition* in headless tests.
 // ---------------------------------------------------------------------------------------------
 struct ICompositionBackend {
@@ -567,6 +604,24 @@ public:
         return backend_->frame_statistics(out);
     }
 
+    // ---- Cross-engine present coordination (external Present1 limiter; see pace_layer_present) ----
+    // Every successful Present1 of a layer's swapchain reports here (UI thread; atomics for telemetry readers).
+    void record_present_qpc(uint64_t qpc_now, CompositionLayer layer) noexcept {
+        if (qpc_now == 0ULL || layer >= CompositionLayer::Count) return;
+        last_any_present_qpc_.store(qpc_now, std::memory_order_release);
+        last_layer_present_qpc_[static_cast<uint32_t>(layer)].store(qpc_now, std::memory_order_release);
+    }
+    uint64_t last_any_present_qpc() const noexcept { return last_any_present_qpc_.load(std::memory_order_acquire); }
+    uint64_t last_layer_present_qpc(CompositionLayer layer) const noexcept {
+        return (layer < CompositionLayer::Count)
+            ? last_layer_present_qpc_[static_cast<uint32_t>(layer)].load(std::memory_order_acquire) : 0ULL;
+    }
+    bool should_pace_layer_present(CompositionLayer layer, uint64_t qpc_now, uint64_t qpc_freq, bool ext_limiter,
+                                   bool canvas_active_this_blit, uint64_t pending_since_qpc = 0ULL) const noexcept {
+        return pace_layer_present(layer, qpc_now, qpc_freq, ext_limiter, canvas_active_this_blit,
+                                  last_any_present_qpc(), pending_since_qpc);
+    }
+
 private:
     friend class VisualLease;
     friend class HandoffLease;
@@ -812,6 +867,8 @@ private:
     std::atomic<uint32_t> device_users_{0u};
     std::atomic<uint64_t> device_gen_{1ULL};
     mutable std::atomic<uint64_t> plan_overflows_{0ULL};
+    std::atomic<uint64_t> last_any_present_qpc_{0ULL};
+    std::atomic<uint64_t> last_layer_present_qpc_[kCompositionLayerCount]{};
     uint64_t              bound_device_key_ = 0ULL;
     uint64_t              backoff_ms_       = 0ULL;
     uint64_t              backoff_until_ms_ = 0ULL;

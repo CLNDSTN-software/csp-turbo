@@ -18,6 +18,7 @@ struct LeaseConfig {
     uint32_t watchdog_ms     = 250u;
     uint32_t vram_mb         = 64u;    // PR 3: overscan plans shrink to fit this budget
     bool     overscan        = true;   // PR 3: pan harvests inflate CSP's offscreen (false = viewport-only)
+    bool     reversal_overscan = true; // balanced X padding after a pan direction reversal (false = always directional)
 };
 
 // Why a view is re-harvested (telemetry: pan_ov_rebuilds / zoom_rebuilds).
@@ -53,7 +54,15 @@ struct LeaseState {
     int32_t  pan_dsx = 0, pan_dsy = 0;   // last scroll step while panning (0, 0 = no direction yet)
     uint64_t last_zoom_ms     = 0ULL;
     uint8_t  ov_disabled      = 0u;      // view bits: overscan dims mismatched once -> viewport-only harvests
+    // Reversal-tolerant overscan: last horizontal pan sign (-1 / 0 / +1) and when it last flipped in this gesture.
+    int8_t   pan_dir_x        = 0;
+    uint64_t last_reversal_ms = 0ULL;
+    bool     pan_reversing    = false;   // a reversal happened within kReversalWindowMs (balanced X padding)
+    uint32_t pan_reversals    = 0u;      // telemetry: reversals seen (monotonic)
 };
+
+// How long after a horizontal pan reversal the overscan stays balanced (a zigzag repeats well inside this).
+inline constexpr uint32_t kReversalWindowMs = 600u;
 
 enum class EvKind : uint8_t { Draw, Notify, Tick, Overlay, HarvestResult, BlitDone };
 
@@ -126,6 +135,8 @@ inline OverscanInput overscan_input(const LeaseState& st, const LeaseConfig& cfg
     in.sy = ruler ? 0 : s.body.sy;
     in.prev_sx = in.sx - st.pan_dsx;
     in.prev_sy = in.sy - (ruler ? 0 : st.pan_dsy);
+    in.list_sx = s.list_sx;            // both views scroll as list_sx - margin: bounds the left padding
+    in.reversal = st.pan_reversing;
     const RECT& r = ruler ? s.rects.ruler : s.rects.clip;
     in.x0 = r.left;
     in.y0 = r.top;
@@ -244,12 +255,21 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
             if (st.seen && st.phase != Phase::Stock) {
                 const int32_t dx = s.body.sx - st.seen_sx, dy = s.body.sy - st.seen_sy;
                 if (dx != 0 || dy != 0) { st.pan_dsx = dx; st.pan_dsy = dy; }   // axis-selective (Engine 80 rule)
+                if (dx != 0) {
+                    const int8_t dir = (dx > 0) ? int8_t{ 1 } : int8_t{ -1 };
+                    if (st.pan_dir_x != 0 && dir != st.pan_dir_x) {
+                        st.last_reversal_ms = ev.now_ms ? ev.now_ms : 1ULL;
+                        ++st.pan_reversals;
+                    }
+                    st.pan_dir_x = dir;
+                }
                 if (s.body.fw != st.seen_fw) {   // continuous zoom: stay leased, viewport-only re-harvests
                     st.last_zoom_ms = ev.now_ms ? ev.now_ms : 1ULL;
                     st.last_gesture_ms = ev.now_ms;
                 }
             }
-            if (!panning) { st.pan_dsx = 0; st.pan_dsy = 0; }
+            if (!panning) { st.pan_dsx = 0; st.pan_dsy = 0; st.pan_dir_x = 0; st.last_reversal_ms = 0ULL; }
+            st.pan_reversing = cfg.reversal_overscan && within(ev.now_ms, st.last_reversal_ms, kReversalWindowMs);
             st.seen = true;
             st.seen_sx = s.body.sx; st.seen_sy = s.body.sy; st.seen_fw = s.body.fw;
             a.pan  = panning;
@@ -270,6 +290,9 @@ inline LeaseAction lease_step(LeaseState& st, const LeaseConfig& cfg, const Leas
                 st.ruler_valid = false;
                 st.skipped_this_paint = 0u;
                 st.pan_dsx = st.pan_dsy = 0;  // no direction yet: symmetric overscan for the first pan step
+                st.pan_dir_x = 0;
+                st.last_reversal_ms = 0ULL;
+                st.pan_reversing = false;
                 st.last_zoom_ms = 0ULL;
                 a.start_lease = true;
                 a.harvest = true;             // first lease frame is Run + harvest (P1-15)

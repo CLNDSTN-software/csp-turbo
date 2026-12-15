@@ -526,9 +526,12 @@ inline void run_spoofed_draw_seh(DrawFn orig, void* view, void* gc, int32_t* rc,
 
 // Runs CSP's Draw over an inflated logical window: ov_lw x ov_lh starting pad_l / pad_t before (sx, sy).
 // Returns false (nothing ran) when the live fields disagree with the plan (the caller then runs a plain Draw).
+// expect_list_sx: the PWTrackListView scroll the plan was made with; the leading pad may reach back to CSP's own
+// minimum sx (sx - list_sx, negative in the left margin) but never below it (max_pad_left).
 template <typename DrawFn>
 inline bool run_overscan_draw(const Helpers& h, View v, void* view, void* gc, DrawFn orig, int32_t pad_l, int32_t pad_t,
-                              int32_t ov_lw, int32_t ov_lh, int32_t expect_sx, int32_t expect_sy) noexcept {
+                              int32_t ov_lw, int32_t ov_lh, int32_t expect_sx, int32_t expect_sy,
+                              int32_t expect_list_sx = kOvNoListSx) noexcept {
     if (!view || !orig || ov_lw <= 0 || ov_lh <= 0 || pad_l < 0 || pad_t < 0) return false;
     const SlotSpec sp = slot_spec(v);
     auto* vb = static_cast<uint8_t*>(view);
@@ -538,7 +541,7 @@ inline bool run_overscan_draw(const Helpers& h, View v, void* view, void* gc, Dr
     bool ok = false;
     __try {
         ok = *p_sx == expect_sx && (!p_sy || *p_sy == expect_sy) && rc[2] > rc[0] && rc[3] > rc[1] &&
-             pad_l <= (std::max)(0, *p_sx) && (!p_sy || pad_t <= (std::max)(0, *p_sy));
+             pad_l <= max_pad_left(*p_sx, expect_list_sx) && (!p_sy || pad_t <= (std::max)(0, *p_sy));
     } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
     if (!ok) return false;
     clear_slot_seh(h, view, sp.off_slot);

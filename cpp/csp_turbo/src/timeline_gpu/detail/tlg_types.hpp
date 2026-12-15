@@ -233,6 +233,8 @@ struct TimelineGpuStats {
     std::atomic<uint64_t> pan_presents{0}, pan_ov_hits{0}, pan_ov_rebuilds{0}, zoom_rebuilds{0};
     std::atomic<uint64_t> ov_harvests{0}, ov_mismatch{0}, ov_slot_clears{0};
     std::atomic<uint64_t> present_busy_skips{0};
+    // Cross-engine present coordination (external Present1 limiter) + reversal-tolerant overscan.
+    std::atomic<uint64_t> present_coord_defers{0}, present_coord_starved{0}, pan_reversals{0};
 };
 
 } // namespace csp_turbo::tlg

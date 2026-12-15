@@ -97,6 +97,7 @@ public:
         double      scale   = 1.0;
         const void* backing = nullptr;   // the window backing PWOffscreen being blitted
         POINT       src_off{};           // src_pt - dst_pt
+        bool        canvas_presenting = false;   // Engine 82 presents the Canvas layer later in this same blit
     };
 
     TimelineGpu() = default;
@@ -219,7 +220,9 @@ public:
                 }
             }
         }
+        const uint32_t rev0 = st_.pan_reversals;
         const tlg::LeaseAction a = tlg::lease_step(st_, lcfg_, ev);
+        if (st_.pan_reversals > rev0) stats_.pan_reversals.fetch_add(st_.pan_reversals - rev0, std::memory_order_relaxed);
         stats_.last_gates.store(a.gates, std::memory_order_relaxed);
         if (s.valid) { last_sample_ = s; has_sample_ = true; }
         if (a.start_lease) { stats_.leases.fetch_add(1, std::memory_order_relaxed); lease_hwnd_ = s.hwnd; ensure_timer(); }
@@ -267,7 +270,7 @@ public:
         pending_harvest_[i] = false;
         const tlg::OverscanInput in = pending_in_[i];
         if (!tlg::csp::run_overscan_draw(helpers_, which, view, gc, orig, plan.pad_l, plan.pad_t, plan.ov_lw, plan.ov_lh,
-                                         in.sx, in.sy)) {
+                                         in.sx, in.sy, in.list_sx)) {
             orig(view, gc);
             harvest(which, view);
             return;
@@ -303,7 +306,9 @@ public:
         // A view CSP did not redraw this paint still has a valid cache of its own: harvest it directly.
         if (has_sample_ && !st_.body_valid && last_sample_.body.cache) harvest(View::Clip, last_sample_.clip);
         if (has_sample_ && !st_.ruler_valid && last_sample_.ruler_cache) harvest(View::Ruler, last_sample_.ruler);
+        canvas_this_blit_ = b.canvas_presenting;
         const bool ok = st_.phase == tlg::Phase::Leased && render_and_present(now, /*from_overlay=*/false);
+        canvas_this_blit_ = false;
         if (!ok && paint_skipped_ && st_.phase == tlg::Phase::Leased) {
             // A skipped view left stale backing pixels and nothing current covers them: repair through a settle.
             st_.phase = tlg::Phase::Handoff;
@@ -416,6 +421,9 @@ public:
     void debug_set_last_use(uint64_t ms) noexcept { last_use_ms_ = ms; }
     void debug_report_vram() noexcept { report_vram(); }
     void debug_mark_registered() noexcept { device_user_ok(); }
+    bool debug_coord_should_defer(int64_t qpc_now, bool ext_lim, bool canvas_this_blit) const noexcept {
+        return coord_should_defer(qpc_now, ext_lim, canvas_this_blit);
+    }
     static Settings clamp_settings(Settings s) noexcept {
         auto cl = [](uint32_t v, uint32_t lo, uint32_t hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); };
         s.vram_mb = cl(s.vram_mb, 16u, 128u);
@@ -667,16 +675,20 @@ private:
         bool busy_skip = false;
         if (ok) {
             // Once mounted (and not reshaping), avoid calling Present1 inside a known DWM/VBlank blocking window
-            // (e.g. a maximized window whose frame overlaps a 60Hz secondary monitor). Skip artificial pace throttling
-            // when an external Present1 limiter is loaded so DXGI's waitable object alone paces frames cleanly.
+            // (e.g. a maximized window whose frame overlaps a 60Hz secondary monitor). With an external Present1
+            // limiter loaded, the self-calibrated DWM period is never learned (the limiter distorts it); instead the
+            // shared CompositionHost coordinator defers this present whenever the Canvas presents on this blit or any
+            // layer presented < one limiter slot ago, so the limiter never sleeps 16.7 ms inside our Present1.
             const bool allow_skip = lease_.mounted() && !reshaped;
-            const bool ext_lim = deps_.external_limiter && deps_.external_limiter(deps_.ctx);
-            if (ext_lim || (pace_period_us_ > 0ULL && now > last_pace_cal_ms_ && (now - last_pace_cal_ms_) > 15000ULL)) {
+            const bool ext_lim = external_limiter_on();
+            if (pace_period_us_ > 0ULL && (ext_lim || (now > last_pace_cal_ms_ && (now - last_pace_cal_ms_) > 15000ULL))) {
                 pace_period_us_ = 0ULL;
             }
             const uint64_t since_prev_us = (last_present_qpc_ > 0) ? qpc_elapsed_us(last_present_qpc_, t_c.QuadPart) : UINT64_MAX;
-            if (allow_skip && pace_period_us_ > 0ULL && since_prev_us + 250ULL < pace_period_us_) {
+            const bool coord_defer = allow_skip && coord_should_defer(t_c.QuadPart, ext_lim, canvas_this_blit_);
+            if (allow_skip && (coord_defer || (pace_period_us_ > 0ULL && since_prev_us + 250ULL < pace_period_us_))) {
                 busy_skip = true;
+                if (coord_defer) note_coord_defer(t_c.QuadPart);
                 QueryPerformanceCounter(&t_p);
             } else {
                 hr = renderer_.present(allow_skip);
@@ -716,7 +728,7 @@ private:
         } else {
             // Self-calibrate the DWM retirement period if Present1 blocked (> 2.5 ms) waiting on VBlank
             // (skipped when an external frame limiter is active, which otherwise locks us below display rate).
-            const bool ext_lim = deps_.external_limiter && deps_.external_limiter(deps_.ctx);
+            const bool ext_lim = external_limiter_on();
             if (!ext_lim && us_p > 2500ULL && last_present_qpc_ > 0) {
                 const uint64_t period = qpc_elapsed_us(last_present_qpc_, t_p.QuadPart);
                 if (period >= 5000ULL && period <= 25000ULL) {
@@ -725,6 +737,7 @@ private:
                 }
             }
             last_present_qpc_ = t_p.QuadPart;
+            note_presented(t_p.QuadPart);
             stats_.presents.fetch_add(1, std::memory_order_relaxed);
             if (tlg::within(now, st_.last_scroll_ms, lcfg_.settle_ms) || last_sample_.pan_drag) {
                 stats_.pan_presents.fetch_add(1, std::memory_order_relaxed);
@@ -790,10 +803,18 @@ private:
 
     void flush_pending_present(uint64_t now_ms, bool check_pace) noexcept {
         if (!pending_present_ || !lease_.mounted() || !renderer_.has_frame()) return;
-        if (check_pace && pace_period_us_ > 0ULL) {
+        if (check_pace) {
             LARGE_INTEGER now_q{}; QueryPerformanceCounter(&now_q);
-            const uint64_t el_us = qpc_elapsed_us(last_present_qpc_, now_q.QuadPart);
-            if (el_us + 1500ULL < pace_period_us_) return;
+            if (pace_period_us_ > 0ULL) {
+                const uint64_t el_us = qpc_elapsed_us(last_present_qpc_, now_q.QuadPart);
+                if (el_us + 1500ULL < pace_period_us_) return;
+            }
+            // External limiter: flush only on a quiet interval (>= one limiter slot since ANY Present1), or once
+            // the deferred frame hit the starvation bound.
+            if (coord_should_defer(now_q.QuadPart, external_limiter_on(), /*canvas_this_blit=*/false)) {
+                stats_.present_coord_defers.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
         }
         in_render_.store(true, std::memory_order_release);
         const HRESULT phr = renderer_.present(/*allow_skip=*/true);
@@ -801,6 +822,7 @@ private:
         if (SUCCEEDED(phr)) {
             LARGE_INTEGER done_q{}; QueryPerformanceCounter(&done_q);
             last_present_qpc_ = done_q.QuadPart;
+            note_presented(done_q.QuadPart);
             pending_present_ = false;
             frame_dirty_ = false;
             presented_ = true;
@@ -1021,10 +1043,34 @@ private:
         }
     }
 
+    static int64_t qpc_freq() noexcept {
+        static const int64_t s_freq = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f.QuadPart > 0 ? f.QuadPart : 10000000LL; }();
+        return s_freq;
+    }
     static uint64_t qpc_elapsed_us(int64_t a, int64_t b) noexcept {
         if (a <= 0 || b <= a) return 0ULL;
-        static const int64_t s_freq = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f.QuadPart > 0 ? f.QuadPart : 10000000LL; }();
-        return static_cast<uint64_t>(((b - a) * 1000000LL) / s_freq);
+        return static_cast<uint64_t>(((b - a) * 1000000LL) / qpc_freq());
+    }
+
+    // ---- Cross-engine present coordination (external Present1 limiter, CompositionHost::pace_layer_present) ----
+    bool external_limiter_on() const noexcept { return deps_.external_limiter && deps_.external_limiter(deps_.ctx); }
+    bool coord_should_defer(int64_t qpc_now, bool ext_lim, bool canvas_this_blit) const noexcept {
+        if (!ext_lim || !deps_.host || qpc_now <= 0) return false;
+        return deps_.host->should_pace_layer_present(CompositionLayer::Timeline, static_cast<uint64_t>(qpc_now),
+                                                     static_cast<uint64_t>(qpc_freq()), ext_lim, canvas_this_blit,
+                                                     pending_present_ ? coord_defer_since_qpc_ : 0ULL);
+    }
+    void note_coord_defer(int64_t qpc_now) noexcept {
+        if (!pending_present_ || coord_defer_since_qpc_ == 0ULL) coord_defer_since_qpc_ = static_cast<uint64_t>(qpc_now);
+        stats_.present_coord_defers.fetch_add(1, std::memory_order_relaxed);
+    }
+    void note_presented(int64_t qpc_done) noexcept {
+        if (coord_defer_since_qpc_ != 0ULL && qpc_done > 0 &&
+            comp_qpc_elapsed_us(coord_defer_since_qpc_, static_cast<uint64_t>(qpc_done), static_cast<uint64_t>(qpc_freq())) >= kExtLimStarveUs) {
+            stats_.present_coord_starved.fetch_add(1, std::memory_order_relaxed);
+        }
+        coord_defer_since_qpc_ = 0ULL;
+        if (deps_.host && qpc_done > 0) deps_.host->record_present_qpc(static_cast<uint64_t>(qpc_done), CompositionLayer::Timeline);
     }
 
     static constexpr uint32_t kBackoffMs = 1500u;
@@ -1082,6 +1128,8 @@ private:
     int64_t           last_present_qpc_ = 0;
     uint64_t          pace_period_us_ = 0ULL;
     uint64_t          last_pace_cal_ms_ = 0ULL;
+    uint64_t          coord_defer_since_qpc_ = 0ULL;   // first coordinator deferral of the pending frame (0 = none)
+    bool              canvas_this_blit_ = false;       // on_window_blit: Engine 82 presents later in this blit
     UINT_PTR          timer_id_ = 0u;
     std::vector<uint8_t> scratch_, cpu_rows_, gpu_rows_;
     std::atomic<bool>     pending_scroll_{false};
