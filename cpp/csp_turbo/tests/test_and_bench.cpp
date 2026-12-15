@@ -65,6 +65,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "fuzz_edge_tests.hpp"
+
 using namespace csp_turbo;
 
 struct TileBuf {
@@ -35743,6 +35745,14 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return f2b == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--fuzz") == 0 || std::strcmp(argv[i], "--fuzz-heavy") == 0) { // seeded edge-case / fuzz suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const uint32_t mult = (std::strcmp(argv[i], "--fuzz-heavy") == 0) ? 10u : 1u;
+            const int ff = report_suite_fails("run_fuzz_edge_tests", fuzz_edge::run_fuzz_edge_tests(mult));
+            std::printf(ff == 0 ? "ALL FUZZ TESTS PASSED\n" : "FUZZ: %d failures\n", ff);
+            pool.shutdown();
+            return ff == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pan-art") == 0) { // Pan/Zoom/Rotate Artifacts R3 suite alone (fast iteration)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fpa = report_suite_fails("run_pan_zoom_rotate_artifacts_r3_tests", run_pan_zoom_rotate_artifacts_r3_tests());
@@ -35812,6 +35822,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_scrub_playback_3d_vram_lag_tests", run_scrub_playback_3d_vram_lag_tests());
     fails += report_suite_fails("run_rotate_double_tap_reset_tests", run_rotate_double_tap_reset_tests());
     fails += report_suite_fails("run_pan_rotate_overlay_nav_tests", run_pan_rotate_overlay_nav_tests());
+    fails += report_suite_fails("run_fuzz_edge_tests", fuzz_edge::run_fuzz_edge_tests(1u)); // fast seeded fuzz pass (--fuzz-heavy = 10x)
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();

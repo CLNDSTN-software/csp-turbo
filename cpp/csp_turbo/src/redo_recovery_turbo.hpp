@@ -2084,6 +2084,8 @@ private:
                 ok = (n == 0)
                     ? erase_tail_only_seh(ctx.stack, list_head, cursor)
                     : erase_and_splice_seh(ctx.stack, list_head, cursor, ctx.baseline_cmds.data() + offset, n);
+                // A failed splice leaves the stack untouched: walk the cursor back so the live preview stays applied.
+                if (!ok) picker_move_cursor(ctx.model, bp_pos, cur_pos);
             }
         }
         if (ok) out_anchor_pos = bp_pos;
@@ -2129,7 +2131,10 @@ private:
                 picker_move_cursor(ctx.model, anchor_pos, ctx.orig_cur_pos);
                 restored = true;
             }
-        } else {
+        }
+        if (!restored && (!stack_dirty || ctx.previewed_id == 0)) {
+            // Splices are transactional: with no live preview the stack still holds the baseline (a failed target
+            // splice never erased anything), so only the cursor has to walk back to orig_cur_pos.
             int32_t cur_pos = 0, unused_bp = 0;
             if (find_branch_positions_seh(ctx.stack, nullptr, cur_pos, unused_bp)) {
                 picker_move_cursor(ctx.model, cur_pos, ctx.orig_cur_pos);
@@ -2874,13 +2879,10 @@ private:
         if (!stack || !list_head || !cmds || cmd_count == 0) return false;
         __try {
             auto* sb = reinterpret_cast<uint8_t*>(stack);
-            if (cursor && cursor != list_head) {
-                PWDoCommandListNode* tmp_it = nullptr;
-                orig_erase_range_(stack, &tmp_it, cursor, list_head);
-            }
-            // Never leave cursor/last_iter pointing into the erased range, even if an insert fails below.
-            *reinterpret_cast<PWDoCommandListNode**>(sb + 0x18) = list_head;
-            *reinterpret_cast<PWDoCommandListNode**>(sb + 0x20) = list_head;
+            // Transactional: append the new chain FIRST (behind the old redo tail), and erase the old tail only
+            // once every insert succeeded. A failed insert (CSP list allocation under memory pressure) unlinks
+            // the partial chain again and leaves the stack exactly as it was, so a failed splice can never drop
+            // undo history the caller still believes is on the stack.
             PWDoCommandListNode* first_inserted = nullptr;
             size_t inserted = 0;
             for (size_t i = 0; i < cmd_count; ++i) {
@@ -2889,10 +2891,20 @@ private:
                 if (!first_inserted) first_inserted = node;
                 ++inserted;
             }
-            if (!first_inserted) return false;
+            if (inserted != cmd_count) {
+                if (first_inserted) {
+                    PWDoCommandListNode* tmp_it = nullptr;
+                    orig_erase_range_(stack, &tmp_it, first_inserted, list_head);
+                }
+                return false;
+            }
+            if (cursor && cursor != list_head) {
+                PWDoCommandListNode* tmp_it = nullptr;
+                orig_erase_range_(stack, &tmp_it, cursor, first_inserted);
+            }
             *reinterpret_cast<PWDoCommandListNode**>(sb + 0x18) = first_inserted; // last_iter
             *reinterpret_cast<PWDoCommandListNode**>(sb + 0x20) = first_inserted; // cursor -> first restored redo!
-            return inserted == cmd_count;
+            return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
@@ -2971,6 +2983,9 @@ private:
                 }
                 splice_ok = erase_and_splice_seh(stack, list_head, cursor,
                                                  plan.combined_cmds.data(), plan.combined_cmds.size());
+                // The splice is transactional (the trunk tail is still on the stack): put the cursor back where
+                // the user left it instead of stranding it at the branch point.
+                if (!splice_ok) picker_move_cursor(model, bp_pos, cur_pos);
             }
         }
 

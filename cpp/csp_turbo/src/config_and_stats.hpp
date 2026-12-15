@@ -664,7 +664,100 @@ struct TurboStats {
     std::atomic<uint64_t> comp_cache_sparse_skips{0};
 };
 
+// save_config_to_ini() writes string values as UTF-8 into a BOM-less file, but GetPrivateProfileStringW decodes such a
+// file through the ANSI code page: a non-ASCII value (e.g. a history folder under a Japanese user name) comes back as
+// mojibake. Re-reads the raw [csp_turbo] line and, when its bytes are valid UTF-8 containing non-ASCII, re-decodes it.
+inline void ini_redecode_utf8_value(const wchar_t* ini_path, const char* key, wchar_t* io, size_t cap) {
+    if (!ini_path || !ini_path[0] || !key || !io || cap == 0) return;
+    HANDLE h = CreateFileW(ini_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string raw;
+    LARGE_INTEGER fsz{};
+    if (GetFileSizeEx(h, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart < 2 * 1024 * 1024) {
+        raw.resize(static_cast<size_t>(fsz.QuadPart));
+        DWORD got = 0;
+        if (!ReadFile(h, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr)) got = 0;
+        raw.resize(got);
+    }
+    CloseHandle(h);
+    if (raw.size() >= 3 && static_cast<uint8_t>(raw[0]) == 0xEF && static_cast<uint8_t>(raw[1]) == 0xBB &&
+        static_cast<uint8_t>(raw[2]) == 0xBF) {
+        raw.erase(0, 3);
+    }
+    bool in_section = false;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        if (nl == std::string::npos) nl = raw.size();
+        size_t b = pos, e = nl;
+        pos = nl + 1;
+        while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+        while (e > b && (raw[e - 1] == '\r' || raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+        if (b >= e) continue;
+        if (raw[b] == '[') {
+            const size_t rb = raw.find(']', b + 1);
+            const std::string sec = (rb != std::string::npos && rb < e) ? raw.substr(b + 1, rb - b - 1) : std::string();
+            in_section = (_stricmp(sec.c_str(), "csp_turbo") == 0);
+            continue;
+        }
+        if (!in_section || raw[b] == ';') continue;
+        const size_t eq = raw.find('=', b);
+        if (eq == std::string::npos || eq >= e) continue;
+        size_t ke = eq;
+        while (ke > b && (raw[ke - 1] == ' ' || raw[ke - 1] == '\t')) --ke;
+        if (_stricmp(raw.substr(b, ke - b).c_str(), key) != 0) continue;
+        size_t vb = eq + 1;
+        while (vb < e && (raw[vb] == ' ' || raw[vb] == '\t')) ++vb;
+        if (e - vb >= 2 && ((raw[vb] == '"' && raw[e - 1] == '"') || (raw[vb] == '\'' && raw[e - 1] == '\''))) { ++vb; --e; }
+        bool high = false;
+        for (size_t i = vb; i < e; ++i) high = high || (static_cast<uint8_t>(raw[i]) >= 0x80u);
+        if (!high) return;   // pure ASCII: the profile API already decoded it exactly
+        const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data() + vb, static_cast<int>(e - vb), nullptr, 0);
+        if (n <= 0 || static_cast<size_t>(n) >= cap) return;   // not UTF-8 (a hand-edited ANSI file): keep the ANSI decode
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data() + vb, static_cast<int>(e - vb), io, n);
+        io[n] = L'\0';
+        return;   // first occurrence wins, like GetPrivateProfileStringW
+    }
+}
+
+// A single NUL byte in a small BOM-less ini (a crash / power-loss tail, a stray editor write) can make the profile
+// API's text-encoding sniffing decide the file is UTF-16: EVERY key then silently reads as its default, and the next
+// save would overwrite the user's real values with those defaults. Strip NUL bytes (atomic tmp + replace) before
+// reading so the user's settings are honoured.
+inline void ini_strip_nul_bytes(const wchar_t* ini_path) {
+    if (!ini_path || !ini_path[0]) return;
+    HANDLE h = CreateFileW(ini_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string raw;
+    LARGE_INTEGER fsz{};
+    if (GetFileSizeEx(h, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart < 2 * 1024 * 1024) {
+        raw.resize(static_cast<size_t>(fsz.QuadPart));
+        DWORD got = 0;
+        if (!ReadFile(h, raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr)) got = 0;
+        raw.resize(got);
+    }
+    CloseHandle(h);
+    if (raw.size() >= 2 && ((static_cast<uint8_t>(raw[0]) == 0xFF && static_cast<uint8_t>(raw[1]) == 0xFE) ||
+                            (static_cast<uint8_t>(raw[0]) == 0xFE && static_cast<uint8_t>(raw[1]) == 0xFF))) {
+        return;   // a real UTF-16 ini: NUL bytes are part of its encoding
+    }
+    if (raw.find('\0') == std::string::npos) return;
+    raw.erase(std::remove(raw.begin(), raw.end(), '\0'), raw.end());
+    wchar_t tmp_path[MAX_PATH]{};
+    std::swprintf(tmp_path, MAX_PATH, L"%s.tmp", ini_path);
+    HANDLE hw = CreateFileW(tmp_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hw == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(hw, raw.data(), static_cast<DWORD>(raw.size()), &written, nullptr) &&
+                    written == static_cast<DWORD>(raw.size());
+    CloseHandle(hw);
+    if (!ok || !MoveFileExW(tmp_path, ini_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) DeleteFileW(tmp_path);
+}
+
 inline TurboConfig load_config(const wchar_t* ini_path) {
+    ini_strip_nul_bytes(ini_path);
     TurboConfig cfg;
     cfg.enabled                  = GetPrivateProfileIntW(L"csp_turbo", L"enabled", 1, ini_path) != 0;
     cfg.accel_normal             = GetPrivateProfileIntW(L"csp_turbo", L"accel_normal", 1, ini_path) != 0;
@@ -815,6 +908,7 @@ inline TurboConfig load_config(const wchar_t* ini_path) {
     cfg.history_crash_prompt               = GetPrivateProfileIntW(L"csp_turbo", L"history_crash_prompt", 1, ini_path) != 0;
     cfg.history_replace_stock_autorecovery = GetPrivateProfileIntW(L"csp_turbo", L"history_replace_stock_autorecovery", 1, ini_path) != 0;
     GetPrivateProfileStringW(L"csp_turbo", L"history_dir", L"", cfg.history_dir, 260, ini_path);
+    ini_redecode_utf8_value(ini_path, "history_dir", cfg.history_dir, 260);
     if (cfg.history_dir[0] == L'\0') {
         wcsncpy_s(cfg.history_dir, paths::history_dir(), _TRUNCATE);
     }
@@ -940,6 +1034,7 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
     ext.magic       = kTurboConfigExtMagic;
     ext.struct_size = sizeof(TurboConfigExt);
     if (!ini_path || !ini_path[0]) return ext;
+    ini_strip_nul_bytes(ini_path);
 
     ext.feature_redo_recovery      = GetPrivateProfileIntW(L"csp_turbo", L"feature_redo_recovery", 1, ini_path) != 0;
     ext.redo_recovery_action       = static_cast<uint32_t>(GetPrivateProfileIntW(L"csp_turbo", L"redo_recovery_action", 1, ini_path));
@@ -1386,6 +1481,10 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
             CloseHandle(hr);
         }
     }
+    // A NUL byte anywhere (e.g. the zero-filled tail NTFS leaves after a power loss mid-write) makes the profile
+    // API treat the whole BOM-less file as UTF-16, so EVERY key reads back as its default. Saving drops them, so
+    // the first save repairs the file instead of writing settings nobody can read.
+    existing.erase(std::remove(existing.begin(), existing.end(), '\0'), existing.end());
 
     auto emit_remaining = [&](std::string& out) {
         for (auto& kv : kvs) {

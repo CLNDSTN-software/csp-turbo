@@ -113,15 +113,18 @@ inline uint64_t compute_e82_auto_vram_budget(
     if (csp_mem_limit_bytes >= (512ULL << 20)) {
         constexpr uint64_t kReserve  = 768ULL << 20;
         constexpr uint64_t kMinAuto  = 512ULL << 20;
-        const uint64_t avail = (csp_mem_limit_bytes > non_e82_priv_bytes + kReserve)
+        // Overflow-safe (no wrap for any 64-bit input): non_e82 + kReserve and avail * 3 must never wrap into a
+        // larger budget than CSP's own commit allows.
+        const uint64_t avail = (non_e82_priv_bytes < csp_mem_limit_bytes && csp_mem_limit_bytes - non_e82_priv_bytes > kReserve)
             ? (csp_mem_limit_bytes - non_e82_priv_bytes - kReserve) : 0ULL;
-        // Account for ~25% WDDM commit + driver overhead above raw texture bytes
-        const uint64_t safe_vram = (avail * 3ULL) / 4ULL;
+        // Account for ~25% WDDM commit + driver overhead above raw texture bytes (exact floor(avail * 3 / 4))
+        const uint64_t safe_vram = (avail / 4ULL) * 3ULL + ((avail % 4ULL) * 3ULL) / 4ULL;
         // External VRAM (presenter swapchain/mirror + Engine 83 GPU Timeline) is already
         // subtracted inside plan_vram_reservations(); include it in the minimum auto floor so
         // presenter/E83 growth never starves E82's PagePool arena headroom below ~450 MB on
         // large monitors under memory pressure (prevents pool_exh/memo_exh upload thrashing).
-        const uint64_t min_floor = std::min<uint64_t>(base, kMinAuto + external_vram_bytes);
+        const uint64_t floor_raw = (external_vram_bytes > UINT64_MAX - kMinAuto) ? UINT64_MAX : (kMinAuto + external_vram_bytes);
+        const uint64_t min_floor = std::min<uint64_t>(base, floor_raw);
         const uint64_t capped = std::max<uint64_t>(min_floor, safe_vram);
         if (capped < base) base = capped;
     }
