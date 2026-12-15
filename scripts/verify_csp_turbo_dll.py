@@ -342,6 +342,7 @@ def main() -> None:
         ("PWLayerManager::SetCurrentLayer", 0x2349C30, "kPrologueLayerMgrSetCur"),
         ("Render3DPreview", 0x2425640, "kPrologueRender3DPreview"),
         ("Render3DToOffscreen", 0x2425F00, "kPrologueRender3DToOffscreen"),
+        ("Cam3DExtract2DSimilarity", 0x4702410, "kPrologueCam3DExtract2DSimilarity"),
         ("CompositeLayerStackIntoOffscreen", 0x25AC550, "kPrologueCompositeStack"),
         ("Copy3DReadback", 0x26C3290, "kPrologueCopy3DReadback"),
         ("C3DReadbackMgr::Begin", 0x26C41F0, "kPrologueReadbackMgrBegin"),

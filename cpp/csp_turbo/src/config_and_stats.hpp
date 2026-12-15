@@ -344,6 +344,16 @@ struct TurboConfigExt {
     int32_t  gpu_playback_pose3d_vram_pct    = 50;   // 10..90: share of the GPU color pages 3D poses may use (half is their floor)
     int32_t  gpu_playback_pose3d_max_poses   = 2048; // 64..16384: pose directory cap
     int32_t  gpu_playback_pose3d_audit_every = 0;    // 0..100000: extra audit every N hit frames (0 = arm audit only)
+    // v1.0.4 Experimental (Performance / Animation playback): Engine 82 canonical-space 3D cache (a 3D layer panned by
+    // its folder is rendered once in film-plane space; each frame only the newly exposed strip) + pose hygiene.
+    // Appended strictly at the tail (not in the Gen-0 signature).
+    int32_t  exp_gpu_playback_canon3d        = 1;     // 1=ON (experimental default), 0=OFF; needs exp_gpu_playback_pose3d
+    int32_t  gpu_playback_canon3d_subpixel   = 1;     // 1: fractional frames shifted by the residual (Keys); 0: nearest pixel
+    int32_t  gpu_playback_canon3d_snap       = 1;     // 1: phase-locked rendering when the self-test passes; 0: phase classes
+    int32_t  gpu_playback_canon3d_phase_div  = 4;     // 1..8 classes per axis in phase-class mode
+    int32_t  gpu_playback_canon3d_audit_every = 1;    // 0..1000 overlap audit every N strip commits (0 = sentinel only)
+    int32_t  gpu_playback_canon3d_audit_lsb  = 2;     // 0..16 audit tolerance per channel
+    int32_t  gpu_playback_idle_pressure_ms   = 20000; // 5000..60000 idle time before E82 VRAM is released under mild pressure
 };
 static_assert(offsetof(TurboConfigExt, gpu_playback_memo_share_pct) == 840u,
               "gpu_playback_memo_share_pct must be appended at the TurboConfigExt tail");
@@ -352,7 +362,14 @@ static_assert(offsetof(TurboConfigExt, exp_gpu_playback_pose3d) == 844u,
 static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_vram_pct) == 848u, "gpu_playback_pose3d_vram_pct offset unexpected");
 static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_max_poses) == 852u, "gpu_playback_pose3d_max_poses offset unexpected");
 static_assert(offsetof(TurboConfigExt, gpu_playback_pose3d_audit_every) == 856u, "gpu_playback_pose3d_audit_every offset unexpected");
-static_assert(sizeof(TurboConfigExt) == 860u, "TurboConfigExt size unexpected");
+static_assert(offsetof(TurboConfigExt, exp_gpu_playback_canon3d) == 860u, "exp_gpu_playback_canon3d must be appended at the TurboConfigExt tail");
+static_assert(offsetof(TurboConfigExt, gpu_playback_canon3d_subpixel) == 864u, "gpu_playback_canon3d_subpixel offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_canon3d_snap) == 868u, "gpu_playback_canon3d_snap offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_canon3d_phase_div) == 872u, "gpu_playback_canon3d_phase_div offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_canon3d_audit_every) == 876u, "gpu_playback_canon3d_audit_every offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_canon3d_audit_lsb) == 880u, "gpu_playback_canon3d_audit_lsb offset unexpected");
+static_assert(offsetof(TurboConfigExt, gpu_playback_idle_pressure_ms) == 884u, "gpu_playback_idle_pressure_ms offset unexpected");
+static_assert(sizeof(TurboConfigExt) == 888u, "TurboConfigExt size unexpected");
 static_assert(kTurboConfigExtOffset + sizeof(TurboConfigExt) <= sizeof(TurboConfig) + 1024u,
               "TurboConfigExt exceeds PaddedTurboConfig +1KB ABI pad");
 
@@ -1206,6 +1223,20 @@ inline TurboConfigExt load_config_ext(const wchar_t* ini_path) {
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_pose3d_max_poses", 2048, ini_path), 64, 16384));
     ext.gpu_playback_pose3d_audit_every = static_cast<int32_t>(std::clamp<int>(
         GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_pose3d_audit_every", 0, ini_path), 0, 100000));
+    ext.exp_gpu_playback_canon3d        =
+        (GetPrivateProfileIntW(L"csp_turbo", L"exp_gpu_playback_canon3d", 1, ini_path) != 0) ? 1 : 0;
+    ext.gpu_playback_canon3d_subpixel   =
+        (GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_canon3d_subpixel", 1, ini_path) != 0) ? 1 : 0;
+    ext.gpu_playback_canon3d_snap       =
+        (GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_canon3d_snap", 1, ini_path) != 0) ? 1 : 0;
+    ext.gpu_playback_canon3d_phase_div  = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_canon3d_phase_div", 4, ini_path), 1, 8));
+    ext.gpu_playback_canon3d_audit_every = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_canon3d_audit_every", 1, ini_path), 0, 1000));
+    ext.gpu_playback_canon3d_audit_lsb  = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_canon3d_audit_lsb", 2, ini_path), 0, 16));
+    ext.gpu_playback_idle_pressure_ms   = static_cast<int32_t>(std::clamp<int>(
+        GetPrivateProfileIntW(L"csp_turbo", L"gpu_playback_idle_pressure_ms", 20000, ini_path), 5000, 60000));
     ext.exp_dim_empty_layer_eye        = GetPrivateProfileIntW(L"csp_turbo", L"exp_dim_empty_layer_eye", 1, ini_path) != 0;
     ext.shift_line_angle_snap          = GetPrivateProfileIntW(L"csp_turbo", L"shift_line_angle_snap", 1, ini_path) != 0;
     ext.shift_line_snap_mod            = static_cast<uint32_t>(std::clamp<int>(
@@ -1439,6 +1470,13 @@ inline void save_config_to_ini(const TurboConfig& cfg, const wchar_t* ini_path, 
         add_u32 ("gpu_playback_pose3d_vram_pct",        static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_pose3d_vram_pct, 10, 90)));
         add_u32 ("gpu_playback_pose3d_max_poses",       static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_pose3d_max_poses, 64, 16384)));
         add_u32 ("gpu_playback_pose3d_audit_every",     static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_pose3d_audit_every, 0, 100000)));
+        add_u32 ("exp_gpu_playback_canon3d",            ext->exp_gpu_playback_canon3d != 0 ? 1u : 0u);
+        add_u32 ("gpu_playback_canon3d_subpixel",       ext->gpu_playback_canon3d_subpixel != 0 ? 1u : 0u);
+        add_u32 ("gpu_playback_canon3d_snap",           ext->gpu_playback_canon3d_snap != 0 ? 1u : 0u);
+        add_u32 ("gpu_playback_canon3d_phase_div",      static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_canon3d_phase_div, 1, 8)));
+        add_u32 ("gpu_playback_canon3d_audit_every",    static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_canon3d_audit_every, 0, 1000)));
+        add_u32 ("gpu_playback_canon3d_audit_lsb",      static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_canon3d_audit_lsb, 0, 16)));
+        add_u32 ("gpu_playback_idle_pressure_ms",       static_cast<uint32_t>(std::clamp<int32_t>(ext->gpu_playback_idle_pressure_ms, 5000, 60000)));
         add_bool("exp_dim_empty_layer_eye",             ext->exp_dim_empty_layer_eye);
         add_bool("shift_line_angle_snap",               ext->shift_line_angle_snap);
         add_u32 ("shift_line_snap_mod",                 std::min<uint32_t>(ext->shift_line_snap_mod, 1u));

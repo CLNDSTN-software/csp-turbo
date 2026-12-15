@@ -519,6 +519,7 @@ static constexpr uint8_t kLazyAlwaysEnsure = 1u; // animated cache (keyframes / 
                                                  // the current frame -> EnsureRendered every frame (CSP decides)
 static constexpr uint8_t kLazyFullCanvas   = 2u; // dirty bounds unknown (3D): logical occupancy = full grid
 static constexpr uint8_t kLazyPoseKeyed    = 4u; // E82 pose cache: color pixels are a function of pose_key (VRAM pages)
+static constexpr uint8_t kLazyCanonSrc     = 8u; // E82 canonical 3D: real cache surface materialized by the canonical path only
 
 // E82 pose cache (I-POSE-ID): PagePool surface key of one pose of one surface. Mixed, never 0.
 inline uint64_t pose_page_key(uint64_t stable_key, uint64_t pose_key) noexcept {
@@ -568,6 +569,8 @@ struct SurfaceDesc {
 
     bool is_lazy() const noexcept { return origin == SurfaceOrigin::CspLazy; }
     bool is_proxy_fx() const noexcept { return origin == SurfaceOrigin::ProxyFx; }
+    // E82 canonical 3D: virtual film-plane surface (offscreen / te_beg null; pixels only in PagePool).
+    bool is_canon() const noexcept { return origin == SurfaceOrigin::Canon3D; }
     bool is_pose_keyed() const noexcept {
         return origin == SurfaceOrigin::CspLazy && !is_mask && pose_key != 0ULL && (lazy_flags & kLazyPoseKeyed) != 0u;
     }
@@ -669,6 +672,7 @@ enum PoseKeyReject : uint8_t {
     kPoseRejBypass   = 5u,
     kPoseRejCensus   = 6u,
     kPoseRejNoFrame  = 7u,
+    kPoseRejNoRoom   = 8u, // E82 pose hygiene (Section 4.2): admission refused before any CSP call -> plain lazy path
 };
 
 struct PoseKeyInputs {
@@ -766,6 +770,534 @@ inline void pose_admission_note(PoseAdmission& a, bool frame_hit, uint32_t evict
 }
 
 inline void pose_admission_reset(PoseAdmission& a) noexcept { a = PoseAdmission{}; }
+
+// ============================================================================
+// E82 pose hygiene (canonical design Section 4.2): admission decided when the pose key is formed, before any CSP call,
+// pack or hash. A refused pose is demoted to the plain always-ensure lazy path for that frame (I-POSE-DEMOTE).
+// ============================================================================
+enum class PoseAdmit : uint8_t { Admit = 0u, AdmitEvict = 1u, Demote = 2u };
+
+struct PoseAdmitIn {
+    bool     known     = false; // pose already in the directory
+    bool     frozen    = false; // thrash guard
+    uint32_t need      = 0u;    // slots this commit may need (window tiles not resident)
+    uint32_t free_room = 0u;    // PagePool::pose_free_room()
+    uint32_t evictable = 0u;    // PagePool::pose_evictable_slots()
+    uint32_t pose_cap  = 0u;
+};
+
+constexpr PoseAdmit decide_pose_admit(const PoseAdmitIn& in) noexcept {
+    if (in.need == 0u)                                        return PoseAdmit::Admit;      // fully resident: a hit
+    if (in.need > in.pose_cap)                                return PoseAdmit::Demote;     // can never fit
+    if (in.need <= in.free_room)                              return PoseAdmit::Admit;
+    if (!in.frozen && in.need <= in.free_room + in.evictable) return PoseAdmit::AdmitEvict;
+    return PoseAdmit::Demote;
+}
+
+// The decision of a demoted pose: no key, reject kPoseRejNoRoom (decide_pose_key's None shape).
+inline PoseKeyDecision demote_pose_decision() noexcept {
+    PoseKeyDecision d{};
+    d.mode   = PoseKeyMode::None;
+    d.reject = kPoseRejNoRoom;
+    return d;
+}
+
+// ============================================================================
+// E82 canonical-space 3D cache (pure; canonical design Section 3). A 3D layer with no keyframes of its own under a
+// translating 0x0834 stores its pixels once, in film-plane ("canonical") coordinates; each frame only the newly
+// exposed sliver is rendered by CSP and the frame is displayed through the existing Path B / Path A compositor.
+// ============================================================================
+static constexpr int32_t  kCanonBias0         = 32768;          // Level-0 px (= 256 * 2^kMaxLod)
+static constexpr int32_t  kCanonSpanPx0       = 65536;          // virtual surface 65536 x 65536 at Level 0
+static constexpr double   kCanonPhaseEps      = 1.0 / 512.0;    // |r| below this is an exact frame
+static constexpr int32_t  kCanonCellPx        = 16;             // coverage cell (16 x 16 cells per tile)
+static constexpr int32_t  kCanonApronPx       = 2;              // replicated apron beyond the cache edge (Keys support)
+static constexpr uint32_t kCanonMaxStripRects = 4u;             // per layer per frame (row-run merge)
+static constexpr uint32_t kCanonCoalesceTiles = 12u;            // several rects whose bounding box is this small: one rect
+static constexpr int32_t  kCanonRangeMax0     = kCanonBias0 - 512;
+static_assert(kCanonBias0 == kTileSize * (1 << kMaxLod), "canonical bias keeps tile grids aligned at every LOD");
+static_assert(kCanonSpanPx0 == 2 * kCanonBias0, "canonical span is twice the bias");
+
+inline int64_t canon_floor_div(int64_t a, int64_t b) noexcept {
+    const int64_t q = a / b;
+    return ((a % b) != 0 && ((a < 0) != (b < 0))) ? (q - 1) : q;
+}
+
+// Split of a baked translation at composite LOD k (I-CANON-SPLIT: commit and display use the same split).
+//   tau = t / 2^k; d = floor(tau + 0.5); r = tau - d (snapped to 0 under kCanonPhaseEps).
+//   phase_div Q > 0 (phase-class mode): m = floor(tau * Q + 0.5); d = floor_div(m, Q); q = m - d * Q; r = tau - d.
+struct CanonSplit {
+    int32_t dx = 0, dy = 0;
+    double  rx = 0.0, ry = 0.0;
+    uint8_t qx = 0u, qy = 0u;
+    bool exact() const noexcept { return rx == 0.0 && ry == 0.0; }
+};
+
+inline CanonSplit canon_split(double tx0, double ty0, uint8_t lod_k, uint8_t phase_div) noexcept {
+    CanonSplit s{};
+    if (!std::isfinite(tx0) || !std::isfinite(ty0) || lod_k > kMaxLod) return s;
+    const double inv = 1.0 / static_cast<double>(1 << lod_k);
+    auto axis = [&](double t, int32_t& d, double& r, uint8_t& q) noexcept {
+        const double tau = t * inv;
+        if (std::fabs(tau) > 1.0e8) return;
+        if (phase_div > 0u) {
+            const int64_t m  = static_cast<int64_t>(std::floor(tau * static_cast<double>(phase_div) + 0.5));
+            const int64_t di = canon_floor_div(m, static_cast<int64_t>(phase_div));
+            d = static_cast<int32_t>(di);
+            q = static_cast<uint8_t>(m - di * static_cast<int64_t>(phase_div));
+            r = tau - static_cast<double>(d);
+        } else {
+            d = static_cast<int32_t>(std::floor(tau + 0.5));
+            q = 0u;
+            r = tau - static_cast<double>(d);
+            if (std::fabs(r) < kCanonPhaseEps) r = 0.0;
+        }
+    };
+    axis(tx0, s.dx, s.rx, s.qx);
+    axis(ty0, s.dy, s.ry, s.qy);
+    return s;
+}
+
+// One piece of a cache-pixel rect inside one canonical tile (at most 2 x 2 pieces per 256 px rect).
+struct CanonPiece {
+    TileXY  ctile{};
+    int16_t dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0; // rect inside the canonical tile (exclusive)
+    int16_t sx0 = 0, sy0 = 0;                   // top-left of the same pixels inside the source rect
+};
+
+// Pieces of the level-k cache-pixel rect [x0, x1) x [y0, y1) (cache coordinates, may extend past the cache for the
+// apron). Local pixel l = x + cache_ox_lod - d + B; pieces outside the virtual surface are dropped.
+inline uint32_t canon_pieces_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t cache_ox_lod, int32_t cache_oy_lod,
+                                  int32_t dx, int32_t dy, uint8_t lod_k, CanonPiece out[4]) noexcept {
+    if (x1 <= x0 || y1 <= y0 || lod_k > kMaxLod || (x1 - x0) > kTileSize + 2 * kCanonApronPx ||
+        (y1 - y0) > kTileSize + 2 * kCanonApronPx) {
+        return 0u;
+    }
+    const int64_t B    = static_cast<int64_t>(kCanonBias0 >> lod_k);
+    const int64_t span = static_cast<int64_t>(kCanonSpanPx0 >> lod_k);
+    const int64_t lx0 = static_cast<int64_t>(x0) + cache_ox_lod - dx + B;
+    const int64_t ly0 = static_cast<int64_t>(y0) + cache_oy_lod - dy + B;
+    const int64_t lx1 = lx0 + (x1 - x0);
+    const int64_t ly1 = ly0 + (y1 - y0);
+    const int64_t cx0 = std::max<int64_t>(lx0, 0), cy0 = std::max<int64_t>(ly0, 0);
+    const int64_t cx1 = std::min<int64_t>(lx1, span), cy1 = std::min<int64_t>(ly1, span);
+    if (cx1 <= cx0 || cy1 <= cy0) return 0u;
+    uint32_t n = 0u;
+    for (int64_t ty = cy0 >> 8; ty <= ((cy1 - 1) >> 8) && n < 4u; ++ty) {
+        for (int64_t tx = cx0 >> 8; tx <= ((cx1 - 1) >> 8) && n < 4u; ++tx) {
+            const int64_t px0 = std::max<int64_t>(cx0, tx << 8), px1 = std::min<int64_t>(cx1, (tx + 1) << 8);
+            const int64_t py0 = std::max<int64_t>(cy0, ty << 8), py1 = std::min<int64_t>(cy1, (ty + 1) << 8);
+            if (px1 <= px0 || py1 <= py0) continue;
+            CanonPiece p{};
+            p.ctile = TileXY{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+            p.dx0 = static_cast<int16_t>(px0 - (tx << 8)); p.dx1 = static_cast<int16_t>(px1 - (tx << 8));
+            p.dy0 = static_cast<int16_t>(py0 - (ty << 8)); p.dy1 = static_cast<int16_t>(py1 - (ty << 8));
+            p.sx0 = static_cast<int16_t>(px0 - lx0);       p.sy0 = static_cast<int16_t>(py0 - ly0);
+            out[n++] = p;
+        }
+    }
+    return n;
+}
+
+// One piece per canonical tile the cache tile (stx, sty) overlaps, clipped to the cache extent.
+inline uint32_t canon_pieces(int32_t stx, int32_t sty, int32_t cache_w_lod, int32_t cache_h_lod, int32_t cache_ox_lod,
+                             int32_t cache_oy_lod, int32_t dx, int32_t dy, uint8_t lod_k, CanonPiece out[4]) noexcept {
+    if (stx < 0 || sty < 0) return 0u;
+    const int32_t x0 = stx * kTileSize, y0 = sty * kTileSize;
+    const int32_t x1 = std::min<int32_t>(x0 + kTileSize, cache_w_lod), y1 = std::min<int32_t>(y0 + kTileSize, cache_h_lod);
+    return canon_pieces_rect(x0, y0, x1, y1, cache_ox_lod, cache_oy_lod, dx, dy, lod_k, out);
+}
+
+// Coverage inside one canonical tile (I-CANON-COVER): 16 x 16 cells of 16 px, plus a pixel-exact 16 x 16 bit mask for
+// each partially written cell. Cells keep L-shaped coverage on diagonal pans and after loop wraps; the cell masks hold the
+// parts of cells cut by a strip / piece boundary or by the canvas edge (1322 is not a multiple of 16), so such a cell is
+// never requested again once every pixel of it was written. (Pieces of one canonical tile come from up to 2 x 2 cache
+// tiles per frame and from many frames, so a fixed number of pixel-exact rects cannot hold their union.)
+struct CanonRect {
+    int16_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool empty() const noexcept { return x1 <= x0 || y1 <= y0; }
+    uint32_t area() const noexcept { return empty() ? 0u : static_cast<uint32_t>(x1 - x0) * static_cast<uint32_t>(y1 - y0); }
+};
+struct CanonCellMask {
+    uint16_t cell = 0u;      // cy * 16 + cx
+    uint16_t rows[16]{};     // bit x of rows[y] = pixel (cx * 16 + x, cy * 16 + y) written
+};
+struct CanonCover {
+    uint64_t                   cells[4]{}; // bit (cy * 16 + cx) set = every pixel of the cell was written
+    std::vector<CanonCellMask> partial;    // pixel-exact coverage of partially written cells
+};
+
+inline CanonRect canon_rect_clamp(CanonRect r) noexcept {
+    r.x0 = std::clamp<int16_t>(r.x0, 0, 256); r.x1 = std::clamp<int16_t>(r.x1, 0, 256);
+    r.y0 = std::clamp<int16_t>(r.y0, 0, 256); r.y1 = std::clamp<int16_t>(r.y1, 0, 256);
+    return r;
+}
+inline CanonRect canon_rect_and(CanonRect a, CanonRect b) noexcept {
+    CanonRect r{ std::max(a.x0, b.x0), std::max(a.y0, b.y0), std::min(a.x1, b.x1), std::min(a.y1, b.y1) };
+    if (r.empty()) r = CanonRect{};
+    return r;
+}
+inline CanonRect canon_rect_union(CanonRect a, CanonRect b) noexcept {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    return CanonRect{ std::min(a.x0, b.x0), std::min(a.y0, b.y0), std::max(a.x1, b.x1), std::max(a.y1, b.y1) };
+}
+inline bool canon_rect_inside(CanonRect in, CanonRect outer) noexcept {
+    return in.empty() || (!outer.empty() && in.x0 >= outer.x0 && in.y0 >= outer.y0 && in.x1 <= outer.x1 && in.y1 <= outer.y1);
+}
+inline bool canon_cell_set(const CanonCover& c, int32_t cx, int32_t cy) noexcept {
+    const uint32_t i = static_cast<uint32_t>(cy * 16 + cx);
+    return ((c.cells[i >> 6] >> (i & 63u)) & 1ULL) != 0ULL;
+}
+inline bool canon_cover_full(const CanonCover& c) noexcept {
+    return (c.cells[0] & c.cells[1] & c.cells[2] & c.cells[3]) == ~0ULL;
+}
+inline const CanonCellMask* canon_cell_mask(const CanonCover& c, uint32_t cell) noexcept {
+    for (const CanonCellMask& m : c.partial) if (m.cell == cell) return &m;
+    return nullptr;
+}
+// True when pixel (x, y) of the tile holds a valid canonical pixel.
+inline bool canon_cover_pixel(const CanonCover& c, int32_t x, int32_t y) noexcept {
+    if (x < 0 || y < 0 || x >= 256 || y >= 256) return false;
+    const int32_t cx = x / kCanonCellPx, cy = y / kCanonCellPx;
+    if (canon_cell_set(c, cx, cy)) return true;
+    const CanonCellMask* m = canon_cell_mask(c, static_cast<uint32_t>(cy * 16 + cx));
+    return m && ((m->rows[y - cy * kCanonCellPx] >> (x - cx * kCanonCellPx)) & 1u) != 0u;
+}
+inline uint16_t canon_row_bits(int32_t x0, int32_t x1) noexcept { // bits [x0, x1) of a 16 px cell row
+    return static_cast<uint16_t>(((1u << x1) - 1u) & ~((1u << x0) - 1u));
+}
+
+// True when every pixel of `need` is covered (cell set, or the cell mask holds every pixel of its part of need).
+// On false, out_missing = bounding rect of the uncovered pixels.
+inline bool canon_cover_test(const CanonCover& c, CanonRect need, CanonRect* out_missing) noexcept {
+    need = canon_rect_clamp(need);
+    if (out_missing) *out_missing = CanonRect{};
+    if (need.empty()) return true;
+    bool ok = true;
+    CanonRect miss{};
+    const int32_t cx0 = need.x0 / kCanonCellPx, cx1 = (need.x1 - 1) / kCanonCellPx;
+    const int32_t cy0 = need.y0 / kCanonCellPx, cy1 = (need.y1 - 1) / kCanonCellPx;
+    for (int32_t cy = cy0; cy <= cy1; ++cy) {
+        for (int32_t cx = cx0; cx <= cx1; ++cx) {
+            if (canon_cell_set(c, cx, cy)) continue;
+            const CanonRect cell{ static_cast<int16_t>(cx * kCanonCellPx), static_cast<int16_t>(cy * kCanonCellPx),
+                                  static_cast<int16_t>((cx + 1) * kCanonCellPx), static_cast<int16_t>((cy + 1) * kCanonCellPx) };
+            const CanonRect part = canon_rect_and(need, cell);
+            const CanonCellMask* m = canon_cell_mask(c, static_cast<uint32_t>(cy * 16 + cx));
+            const uint16_t want = canon_row_bits(part.x0 - cell.x0, part.x1 - cell.x0);
+            for (int32_t y = part.y0; y < part.y1; ++y) {
+                const uint16_t have = m ? m->rows[y - cell.y0] : 0u;
+                const uint16_t lack = static_cast<uint16_t>(want & ~have);
+                if (lack == 0u) continue;
+                ok = false;
+                int32_t lo = 0, hi = 15;
+                while (lo < 16 && ((lack >> lo) & 1u) == 0u) ++lo;
+                while (hi > lo && ((lack >> hi) & 1u) == 0u) --hi;
+                miss = canon_rect_union(miss, CanonRect{ static_cast<int16_t>(cell.x0 + static_cast<int32_t>(lo)), static_cast<int16_t>(y),
+                                                         static_cast<int16_t>(cell.x0 + static_cast<int32_t>(hi) + 1), static_cast<int16_t>(y + 1) });
+            }
+        }
+    }
+    if (out_missing) *out_missing = miss;
+    return ok;
+}
+
+// Records that `written` now holds valid pixels: a cell fully inside it is set; the part of a cell it cuts is OR-ed into
+// that cell's pixel mask, and a mask that becomes full sets its cell.
+inline void canon_cover_add(CanonCover& c, CanonRect w) {
+    w = canon_rect_clamp(w);
+    if (w.empty()) return;
+    const int32_t cx0 = w.x0 / kCanonCellPx, cx1 = (w.x1 - 1) / kCanonCellPx;
+    const int32_t cy0 = w.y0 / kCanonCellPx, cy1 = (w.y1 - 1) / kCanonCellPx;
+    for (int32_t cy = cy0; cy <= cy1; ++cy) {
+        for (int32_t cx = cx0; cx <= cx1; ++cx) {
+            if (canon_cell_set(c, cx, cy)) continue;
+            const uint32_t idx = static_cast<uint32_t>(cy * 16 + cx);
+            const CanonRect cell{ static_cast<int16_t>(cx * kCanonCellPx), static_cast<int16_t>(cy * kCanonCellPx),
+                                  static_cast<int16_t>((cx + 1) * kCanonCellPx), static_cast<int16_t>((cy + 1) * kCanonCellPx) };
+            const CanonRect part = canon_rect_and(w, cell);
+            bool full = canon_rect_inside(cell, w);
+            auto it = std::find_if(c.partial.begin(), c.partial.end(), [&](const CanonCellMask& m) { return m.cell == idx; });
+            if (!full) {
+                if (it == c.partial.end()) {
+                    CanonCellMask m{};
+                    m.cell = static_cast<uint16_t>(idx);
+                    c.partial.push_back(m);
+                    it = c.partial.end() - 1;
+                }
+                const uint16_t bits = canon_row_bits(part.x0 - cell.x0, part.x1 - cell.x0);
+                for (int32_t y = part.y0; y < part.y1; ++y) it->rows[y - cell.y0] = static_cast<uint16_t>(it->rows[y - cell.y0] | bits);
+                full = true;
+                for (int y = 0; y < 16 && full; ++y) full = (it->rows[y] == 0xFFFFu);
+            }
+            if (full) {
+                c.cells[idx >> 6] |= (1ULL << (idx & 63u));
+                if (it != c.partial.end()) c.partial.erase(it);
+            }
+        }
+    }
+}
+
+// Strip planning (Section 3.6 step 2): distinct cache tiles -> at most `max_rects` tile rects. Row runs, then runs with
+// the same x range on consecutive rows merge vertically; more than max_rects collapse to the bounding rect. Several
+// rects whose bounding box holds at most kCanonCoalesceTiles tiles also collapse to it: one EnsureRendered of the small
+// box is one Engine 38 macro-tile pass (~5-7 ms), while 2-4 separate calls each pay the ~3.5 ms OpenGL setup.
+struct CanonTileRect {
+    int32_t tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0; // exclusive
+    uint32_t tiles() const noexcept {
+        return (tx1 > tx0 && ty1 > ty0) ? static_cast<uint32_t>(tx1 - tx0) * static_cast<uint32_t>(ty1 - ty0) : 0u;
+    }
+};
+inline uint32_t canon_merge_tile_rects(const TileXY* tiles, size_t n_tiles, CanonTileRect* out, uint32_t max_rects) {
+    if (!tiles || n_tiles == 0u || !out || max_rects == 0u) return 0u;
+    std::vector<TileXY> v(tiles, tiles + n_tiles);
+    std::sort(v.begin(), v.end(), [](const TileXY& a, const TileXY& b) { return a.y != b.y ? a.y < b.y : a.x < b.x; });
+    v.erase(std::unique(v.begin(), v.end(), [](const TileXY& a, const TileXY& b) { return a.x == b.x && a.y == b.y; }), v.end());
+    std::vector<CanonTileRect> rects;
+    size_t i = 0u;
+    while (i < v.size()) {
+        const int32_t y = v[i].y, x0 = v[i].x;
+        int32_t x1 = x0 + 1;
+        size_t j = i + 1u;
+        while (j < v.size() && v[j].y == y && v[j].x == x1) { ++x1; ++j; }
+        bool merged = false;
+        for (CanonTileRect& r : rects) {
+            if (r.tx0 == x0 && r.tx1 == x1 && r.ty1 == y) { r.ty1 = y + 1; merged = true; break; }
+        }
+        if (!merged) rects.push_back(CanonTileRect{ x0, y, x1, y + 1 });
+        i = j;
+    }
+    if (rects.size() > 1u) {
+        CanonTileRect bb = rects[0];
+        for (const CanonTileRect& r : rects) {
+            bb.tx0 = std::min(bb.tx0, r.tx0); bb.ty0 = std::min(bb.ty0, r.ty0);
+            bb.tx1 = std::max(bb.tx1, r.tx1); bb.ty1 = std::max(bb.ty1, r.ty1);
+        }
+        if (rects.size() > max_rects || bb.tiles() <= kCanonCoalesceTiles) {
+            out[0] = bb;
+            return 1u;
+        }
+    }
+    for (size_t k = 0u; k < rects.size(); ++k) out[k] = rects[k];
+    return static_cast<uint32_t>(rects.size());
+}
+
+// decide_canon() rejection reasons (CanonDecision::reject), in gate order (Section 3.1).
+enum CanonReject : uint8_t {
+    kCanonOk = 0u, kCanonRejDisabled, kCanonRejNotEligiblePose, kCanonRejOwn840, kCanonRejMask,
+    kCanonRejXfUnknown, kCanonRejLinear, kCanonRejShape, kCanonRejOrigin, kCanonRejLod,
+    kCanonRejRange, kCanonRejLatched
+};
+
+struct CanonInputs {
+    bool     enabled = false, pose_eligible = false, own_840 = true, lazy_mask = false, latched = false;
+    bool     baked_valid = false; LayerAffine2x3 baked{};       // from resolve_e82_node_kf_state
+    uint64_t shape_hash = 0ULL;                                  // 0 = unusable
+    int32_t  cache_ox = 0, cache_oy = 0, canvas_w = 0, canvas_h = 0;
+    uint8_t  lod_k = 0u, num_levels = 0u;
+    bool     snap = false; uint8_t phase_div = 4u;               // Section 3.3
+    PoseKeyInputs base{};                                        // doc, layer, cache, format, epoch, salt (xf_hash / frame unused)
+};
+
+struct CanonDecision {
+    uint8_t    reject = kCanonRejDisabled;
+    uint64_t   space_key = 0ULL;     // 0 = not canonical
+    CanonSplit split{};              // at lod_k
+    double     tx = 0.0, ty = 0.0;   // baked translation, Level-0 px
+    bool       phase_locked = false; // false = phase-class space
+    uint64_t   family_key = 0ULL;    // space_key without the phase class (an epoch / salt / shape change moves it)
+};
+
+inline bool canon_linear_identity(const LayerAffine2x3& m) noexcept {
+    return std::fabs(m.a - 1.0) <= 1e-9 && std::fabs(m.d - 1.0) <= 1e-9 && std::fabs(m.b) <= 1e-9 && std::fabs(m.c) <= 1e-9;
+}
+
+// Pure and total (Section 3.1 / 3.2). The key holds no frame number and no translation (I-CANON-KEY).
+inline CanonDecision decide_canon(const CanonInputs& in) noexcept {
+    CanonDecision d{};
+    if (!in.enabled)            { d.reject = kCanonRejDisabled;        return d; }
+    if (!in.pose_eligible)      { d.reject = kCanonRejNotEligiblePose; return d; }
+    if (in.own_840)             { d.reject = kCanonRejOwn840;          return d; }
+    if (in.lazy_mask)           { d.reject = kCanonRejMask;            return d; }
+    if (!in.baked_valid || !std::isfinite(in.baked.tx) || !std::isfinite(in.baked.ty) ||
+        !std::isfinite(in.baked.a) || !std::isfinite(in.baked.b) || !std::isfinite(in.baked.c) || !std::isfinite(in.baked.d)) {
+        d.reject = kCanonRejXfUnknown; return d;
+    }
+    if (!canon_linear_identity(in.baked)) { d.reject = kCanonRejLinear; return d; }
+    if (in.shape_hash == 0ULL)  { d.reject = kCanonRejShape;           return d; }
+    if (in.lod_k > kMaxLod)     { d.reject = kCanonRejLod;             return d; }
+    const int64_t s = static_cast<int64_t>(1) << in.lod_k;
+    if (canon_floor_div(in.cache_ox, s) * s != in.cache_ox || canon_floor_div(in.cache_oy, s) * s != in.cache_oy) {
+        d.reject = kCanonRejOrigin; return d;
+    }
+    if (in.lod_k >= in.num_levels) { d.reject = kCanonRejLod; return d; }
+    const double ext = static_cast<double>(std::max(in.canvas_w, in.canvas_h));
+    if (std::fabs(std::round(in.baked.tx)) + ext >= static_cast<double>(kCanonRangeMax0) ||
+        std::fabs(std::round(in.baked.ty)) + ext >= static_cast<double>(kCanonRangeMax0) ||
+        std::abs(static_cast<int64_t>(in.cache_ox)) + static_cast<int64_t>(ext) >= kCanonRangeMax0 ||
+        std::abs(static_cast<int64_t>(in.cache_oy)) + static_cast<int64_t>(ext) >= kCanonRangeMax0) {
+        d.reject = kCanonRejRange; return d;
+    }
+    if (in.latched)             { d.reject = kCanonRejLatched;         return d; }
+    const CanonSplit s0 = canon_split(in.baked.tx, in.baked.ty, in.lod_k, 0u);
+    d.phase_locked = s0.exact() || in.snap;
+    const uint8_t q = static_cast<uint8_t>(std::clamp<uint32_t>(in.phase_div, 1u, 8u));
+    d.split = d.phase_locked ? s0 : canon_split(in.baked.tx, in.baked.ty, in.lod_k, q);
+    d.tx = in.baked.tx;
+    d.ty = in.baked.ty;
+    pose3d::PoseMix h;
+    h.add_u64(0x43414E4F4E334431ULL); // "CANON3D1" (key version)
+    h.add_u64(in.base.doc_id);
+    h.add_u32(static_cast<uint32_t>(in.canvas_w));
+    h.add_u32(static_cast<uint32_t>(in.canvas_h));
+    h.add_u64(static_cast<uint64_t>(in.base.layer_ptr));
+    h.add_u64(static_cast<uint64_t>(in.base.layer_ctrl));
+    h.add_u64(static_cast<uint64_t>(in.base.cache_mipmap));
+    h.add_u64(static_cast<uint64_t>(in.base.chain_ctrl));
+    h.add_u32(static_cast<uint32_t>(in.base.l0_w));
+    h.add_u32(static_cast<uint32_t>(in.base.l0_h));
+    h.add_u32(in.base.format_sig);
+    h.add_u64(in.shape_hash);
+    h.add_u64(in.base.edit_epoch_3d);
+    h.add_u64(in.base.pose_salt);
+    d.family_key = h.finish_nonzero();
+    if (!d.phase_locked) {
+        h.add_u32(0x50484153u); // "PHAS": phase-class space
+        h.add_u32(in.lod_k);
+        h.add_u32(q);
+        h.add_u32(d.split.qx);
+        h.add_u32(d.split.qy);
+    }
+    d.space_key = h.finish_nonzero();
+    d.reject    = kCanonOk;
+    return d;
+}
+
+// One canonical layer of the scene (renderer strip materialize; handles are opaque).
+struct CanonLayerRef {
+    uintptr_t  layer_ptr = 0u, layer_ctrl = 0u;
+    SurfaceId  real{};  SurfaceId canon{};
+    uint64_t   real_key  = 0ULL;    // real cache surface stable_key ([layer+0xB8] mipmap)
+    uint64_t   space_key = 0ULL;
+    uint64_t   family_key = 0ULL;   // space_key without the phase class
+    CanonSplit split{};             // at the build's lod_k (I-CANON-SPLIT)
+    uint8_t    lod_k = 0u;
+    bool       phase_locked = false;  // false = phase-class space
+    bool       subpixel_disp = false; // this frame is displayed at U = t (Path A) instead of U = s * d
+    double     tx = 0.0, ty = 0.0;    // baked translation, Level-0 px
+    int32_t    cache_ox = 0, cache_oy = 0;          // Level-0 canvas origin of the real cache
+    int32_t    cache_w_lod = 0, cache_h_lod = 0;    // real cache extent at lod_k
+};
+
+// Self-test of fractional offset_xy honouring (Section 3.4): four renders of one 256 x 256 tile at offsets
+// a = (0,0), px1 = (+1,0), py1 = (0,+1), ph = (+0.5,0). Honored when px1 equals a shifted by exactly +-1 px in x
+// (<= 2 LSB on the interior), likewise py1 in y, and ph is neither a nor px1 but closer to their half-shift blend than
+// to either (SAD(ph, blend) * 2 < min(SAD(ph, a), SAD(ph, px1))). A flat tile is Inconclusive.
+enum class SnapProbe : uint8_t { Inconclusive = 0u, Unsupported = 1u, Honored = 2u };
+
+inline uint32_t canon_px_maxdiff(uint32_t a, uint32_t b) noexcept {
+    uint32_t m = 0u;
+    for (int sh = 0; sh < 32; sh += 8) {
+        const int32_t d = static_cast<int32_t>((a >> sh) & 0xFFu) - static_cast<int32_t>((b >> sh) & 0xFFu);
+        m = std::max<uint32_t>(m, static_cast<uint32_t>(d < 0 ? -d : d));
+    }
+    return m;
+}
+inline uint32_t canon_px_sad(uint32_t a, uint32_t b) noexcept {
+    uint32_t s = 0u;
+    for (int sh = 0; sh < 32; sh += 8) {
+        const int32_t d = static_cast<int32_t>((a >> sh) & 0xFFu) - static_cast<int32_t>((b >> sh) & 0xFFu);
+        s += static_cast<uint32_t>(d < 0 ? -d : d);
+    }
+    return s;
+}
+// Texture energy of a packed 256 x 256 tile (stride 256): enough horizontal AND vertical gradient on the interior for the
+// self-test to tell a 1 px shift from a 0.5 px one (< ~0.5 LSB / channel / px along either axis = flat).
+inline bool canon_has_texture_energy(const uint32_t* a) noexcept {
+    if (!a) return false;
+    constexpr int32_t kB = 4; // interior border
+    uint64_t ex = 0u, ey = 0u;
+    for (int32_t y = kB; y < 256 - kB; ++y) {
+        for (int32_t x = kB; x < 256 - kB; ++x) {
+            ex += canon_px_sad(a[y * 256 + x], a[y * 256 + x + 1]);
+            ey += canon_px_sad(a[y * 256 + x], a[(y + 1) * 256 + x]);
+        }
+    }
+    const uint64_t n_int = static_cast<uint64_t>(256 - 2 * kB) * static_cast<uint64_t>(256 - 2 * kB);
+    return ex >= n_int * 2u && ey >= n_int * 2u;
+}
+inline SnapProbe classify_snap_probe(const uint32_t* a, const uint32_t* px1, const uint32_t* py1, const uint32_t* ph,
+                                     int8_t& out_sign_x, int8_t& out_sign_y) noexcept {
+    out_sign_x = 0; out_sign_y = 0;
+    if (!a || !px1 || !py1 || !ph) return SnapProbe::Inconclusive;
+    constexpr int32_t kB = 4; // interior border
+    if (!canon_has_texture_energy(a)) return SnapProbe::Inconclusive;
+    auto shifted_match = [&](const uint32_t* img, int32_t sx, int32_t sy) noexcept {
+        for (int32_t y = kB; y < 256 - kB; ++y) {
+            for (int32_t x = kB; x < 256 - kB; ++x) {
+                if (canon_px_maxdiff(img[y * 256 + x], a[(y - sy) * 256 + (x - sx)]) > 2u) return false;
+            }
+        }
+        return true;
+    };
+    if (shifted_match(px1, 1, 0))       out_sign_x = 1;
+    else if (shifted_match(px1, -1, 0)) out_sign_x = -1;
+    if (shifted_match(py1, 0, 1))       out_sign_y = 1;
+    else if (shifted_match(py1, 0, -1)) out_sign_y = -1;
+    if (out_sign_x == 0 || out_sign_y == 0) { out_sign_x = out_sign_y = 0; return SnapProbe::Unsupported; }
+    uint64_t sad_a = 0u, sad_p = 0u, sad_b = 0u;
+    for (int32_t y = kB; y < 256 - kB; ++y) {
+        for (int32_t x = kB; x < 256 - kB; ++x) {
+            const uint32_t pa = a[y * 256 + x], pp = px1[y * 256 + x], q = ph[y * 256 + x];
+            uint32_t bl = 0u;
+            for (int sh = 0; sh < 32; sh += 8) {
+                const uint32_t ca = (pa >> sh) & 0xFFu, cp = (pp >> sh) & 0xFFu;
+                bl |= (((ca + cp + 1u) >> 1) & 0xFFu) << sh;
+            }
+            sad_a += canon_px_sad(q, pa);
+            sad_p += canon_px_sad(q, pp);
+            sad_b += canon_px_sad(q, bl);
+        }
+    }
+    if (sad_a == 0u || sad_p == 0u || sad_b * 2u >= std::min(sad_a, sad_p)) {
+        out_sign_x = out_sign_y = 0;
+        return SnapProbe::Unsupported; // offset ignored, integer-only, or not a half shift
+    }
+    return SnapProbe::Honored;
+}
+
+// Overlap audit (Section 3.9): compares the overlapping pixels of two strips that map to the same canonical pixels.
+// Phase-locked / exact: at most 0.1% of the overlapping pixels may differ by more than `lsb` on any channel.
+struct CanonAuditResult { uint64_t compared = 0u, bad = 0u; bool ok = true; };
+inline CanonAuditResult canon_audit_overlap(const uint32_t* a, uint32_t a_stride, const uint32_t* b, uint32_t b_stride,
+                                            int32_t w, int32_t h, uint32_t lsb) noexcept {
+    CanonAuditResult r{};
+    if (!a || !b || w <= 0 || h <= 0) return r;
+    for (int32_t y = 0; y < h; ++y) {
+        for (int32_t x = 0; x < w; ++x) {
+            ++r.compared;
+            if (canon_px_maxdiff(a[static_cast<size_t>(y) * a_stride + x], b[static_cast<size_t>(y) * b_stride + x]) > lsb) ++r.bad;
+        }
+    }
+    r.ok = (r.bad * 1000u <= r.compared);
+    return r;
+}
+// Phase-class audit: the SAD at the claimed shift must be lower than at +-1 px on both axes. `b` holds a
+// (w + 2) x (h + 2) window around the claimed position (b(1, 1) aligned with a(0, 0)).
+inline bool canon_audit_phase_class(const uint32_t* a, uint32_t a_stride, const uint32_t* b, uint32_t b_stride,
+                                    int32_t w, int32_t h) noexcept {
+    if (!a || !b || w <= 0 || h <= 0) return true;
+    auto sad_at = [&](int32_t ox, int32_t oy) noexcept {
+        uint64_t s = 0u;
+        for (int32_t y = 0; y < h; ++y)
+            for (int32_t x = 0; x < w; ++x)
+                s += canon_px_sad(a[static_cast<size_t>(y) * a_stride + x], b[static_cast<size_t>(y + 1 + oy) * b_stride + (x + 1 + ox)]);
+        return s;
+    };
+    const uint64_t c = sad_at(0, 0);
+    return c < sad_at(1, 0) && c < sad_at(-1, 0) && c < sad_at(0, 1) && c < sad_at(0, -1);
+}
 
 enum class NodeKind : uint8_t {
     Raster            = 0u,
@@ -919,6 +1451,7 @@ struct FrameScene {
     uint32_t                    adjust_count  = 0u;    // PR 2A: NodeKind::AdjustLut layers in `layers`
     uint64_t                    fill_hash     = 0ULL;  // PR 3A: scene_fill_hash() at build time (folded into colorize_hash)
     std::vector<ProxyFxLayerRef> proxy_fx;             // PR 3B: ProxyFx leaf effect layers (UI-thread materialize)
+    std::vector<CanonLayerRef>  canon;                 // E82 canonical 3D layers (UI-thread strip materialize)
     uint64_t                    fx_hash       = 0ULL;  // PR 3B: scene_fx_hash() at build time (folded into colorize_hash)
 
     void clear() noexcept {
@@ -926,6 +1459,7 @@ struct FrameScene {
         lazy.clear();
         ahead.clear();
         proxy_fx.clear();
+        canon.clear();
         fx_hash = 0ULL;
         census = false;
         affines.clear();
@@ -1532,6 +2066,121 @@ struct MemoHistory {
 inline int32_t floor_div_pow2(int32_t v, int32_t shift) noexcept {
     return v >> shift; // arithmetic shift right in C++20 is exact floor division by 2^shift!
 }
+// N (Section 3.5): the window's canvas rect at LOD k clipped to the canvas and the cache extent, in canonical local px.
+inline bool canon_window_need(const CanonLayerRef& ref, const ViewWindow& win,
+                              int32_t& lx0, int32_t& ly0, int32_t& lx1, int32_t& ly1) noexcept {
+    lx0 = ly0 = lx1 = ly1 = 0;
+    if (win.empty() || win.lod.k != ref.lod_k || ref.lod_k > kMaxLod) return false;
+    const uint8_t k = ref.lod_k;
+    const int32_t B = kCanonBias0 >> k;
+    const int32_t cox = floor_div_pow2(ref.cache_ox, k), coy = floor_div_pow2(ref.cache_oy, k);
+    const int32_t X0 = std::max<int32_t>({ static_cast<int32_t>(win.t0.x) * kTileSize, 0, cox });
+    const int32_t Y0 = std::max<int32_t>({ static_cast<int32_t>(win.t0.y) * kTileSize, 0, coy });
+    const int32_t X1 = std::min<int32_t>({ static_cast<int32_t>(win.t1.x) * kTileSize, win.canvas_w_lod, cox + ref.cache_w_lod });
+    const int32_t Y1 = std::min<int32_t>({ static_cast<int32_t>(win.t1.y) * kTileSize, win.canvas_h_lod, coy + ref.cache_h_lod });
+    if (X1 <= X0 || Y1 <= Y0) return false;
+    lx0 = X0 - ref.split.dx + B; ly0 = Y0 - ref.split.dy + B;
+    lx1 = X1 - ref.split.dx + B; ly1 = Y1 - ref.split.dy + B;
+    const int32_t span = kCanonSpanPx0 >> k;
+    if (lx0 < 0 || ly0 < 0 || lx1 > span || ly1 > span) return false;
+    return true;
+}
+
+// Coverage of N over every canonical tile it touches. `cover_of(TileXY, CanonCover&)` returns false for a tile with no
+// page. Uncovered parts are mapped back to the level-k cache tiles that hold them (out_tiles, distinct). Returns true
+// when N is fully covered (out_tiles empty).
+template <typename CoverFn>
+inline bool canon_collect_missing(const CanonLayerRef& ref, const ViewWindow& win, CoverFn&& cover_of,
+                                  std::vector<TileXY>& out_tiles) {
+    out_tiles.clear();
+    int32_t lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+    if (!canon_window_need(ref, win, lx0, ly0, lx1, ly1)) return true;
+    const uint8_t k = ref.lod_k;
+    const int32_t B = kCanonBias0 >> k;
+    const int32_t cox = floor_div_pow2(ref.cache_ox, k), coy = floor_div_pow2(ref.cache_oy, k);
+    const int32_t ctx_n = (ref.cache_w_lod + kTileSize - 1) / kTileSize, cty_n = (ref.cache_h_lod + kTileSize - 1) / kTileSize;
+    auto add_local_rect = [&](int32_t mx0, int32_t my0, int32_t mx1, int32_t my1) {
+        // local -> cache px: x = l + d - B - cox
+        const int32_t x0 = mx0 + ref.split.dx - B - cox, x1 = mx1 + ref.split.dx - B - cox;
+        const int32_t y0 = my0 + ref.split.dy - B - coy, y1 = my1 + ref.split.dy - B - coy;
+        const int32_t tx0 = std::max<int32_t>(0, floor_div_pow2(x0, 8u)), tx1 = std::min<int32_t>(ctx_n, floor_div_pow2(x1 - 1, 8u) + 1);
+        const int32_t ty0 = std::max<int32_t>(0, floor_div_pow2(y0, 8u)), ty1 = std::min<int32_t>(cty_n, floor_div_pow2(y1 - 1, 8u) + 1);
+        for (int32_t ty = ty0; ty < ty1; ++ty) {
+            for (int32_t tx = tx0; tx < tx1; ++tx) {
+                const TileXY t{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+                if (std::find_if(out_tiles.begin(), out_tiles.end(), [&](const TileXY& e) { return e.x == t.x && e.y == t.y; }) == out_tiles.end()) {
+                    out_tiles.push_back(t);
+                }
+            }
+        }
+    };
+    for (int32_t cty = ly0 >> 8; cty <= ((ly1 - 1) >> 8); ++cty) {
+        for (int32_t ctx = lx0 >> 8; ctx <= ((lx1 - 1) >> 8); ++ctx) {
+            const int32_t tx0p = ctx << 8, ty0p = cty << 8;
+            const CanonRect need{ static_cast<int16_t>(std::max(lx0, tx0p) - tx0p), static_cast<int16_t>(std::max(ly0, ty0p) - ty0p),
+                                  static_cast<int16_t>(std::min(lx1, tx0p + 256) - tx0p), static_cast<int16_t>(std::min(ly1, ty0p + 256) - ty0p) };
+            CanonCover cv{};
+            const bool has = cover_of(TileXY{ static_cast<int16_t>(ctx), static_cast<int16_t>(cty) }, cv);
+            CanonRect miss{};
+            if (has && canon_cover_test(cv, need, &miss)) continue;
+            if (!has) miss = need;
+            add_local_rect(tx0p + miss.x0, ty0p + miss.y0, tx0p + miss.x1, ty0p + miss.y1);
+        }
+    }
+    return out_tiles.empty();
+}
+
+// Virtual canonical surface (Section 3.8): origin Canon3D, num_levels = real.num_levels, levels[j] valid with
+// w = h = kCanonSpanPx0 >> j, offscreen = te_beg = nullptr, format_sig = real's, def_fill = 0, occupancy = the shared
+// full 256 x 256 pyramid, bbox = this frame's cache extent in local Level-0 px, pose_key = space_key.
+inline std::shared_ptr<const OccPyramid> canon_shared_occ() {
+    static const std::shared_ptr<const OccPyramid> s_occ = OccPyramid::all(kCanonSpanPx0 / kTileSize, kCanonSpanPx0 / kTileSize);
+    return s_occ;
+}
+inline SurfaceDesc make_canon_surface(const SurfaceDesc& real, uint64_t space_key, const CanonSplit& split, uint8_t lod_k,
+                                      int32_t cache_ox, int32_t cache_oy) {
+    SurfaceDesc sd{};
+    sd.stable_key = pose_page_key(real.stable_key, space_key); // never a CSP pointer
+    sd.is_mask    = false;
+    sd.num_levels = static_cast<uint8_t>(std::min<uint32_t>(real.num_levels, kMaxLod + 1u));
+    sd.def_fill   = 0u;
+    for (uint32_t j = 0u; j < sd.num_levels; ++j) {
+        SurfaceLevelInfo& li = sd.levels[j];
+        li.offscreen  = nullptr;
+        li.te_beg     = nullptr;
+        li.w          = kCanonSpanPx0 >> j;
+        li.h          = kCanonSpanPx0 >> j;
+        li.tiles_x    = (kCanonSpanPx0 >> j) / kTileSize;
+        li.tiles_y    = (kCanonSpanPx0 >> j) / kTileSize;
+        li.def_fill   = 0u;
+        li.format_sig = real.levels[0].format_sig;
+        li.valid      = true;
+    }
+    sd.occ = canon_shared_occ();
+    const int32_t s = 1 << std::min<uint32_t>(lod_k, kMaxLod);
+    const int32_t l0w = real.levels[0].w, l0h = real.levels[0].h;
+    sd.bbox_x0 = std::clamp<int32_t>(cache_ox - s * split.dx + kCanonBias0, 0, kCanonSpanPx0);
+    sd.bbox_y0 = std::clamp<int32_t>(cache_oy - s * split.dy + kCanonBias0, 0, kCanonSpanPx0);
+    sd.bbox_x1 = std::clamp<int32_t>(cache_ox - s * split.dx + kCanonBias0 + l0w, 0, kCanonSpanPx0);
+    sd.bbox_y1 = std::clamp<int32_t>(cache_oy - s * split.dy + kCanonBias0 + l0h, 0, kCanonSpanPx0);
+    sd.origin     = SurfaceOrigin::Canon3D;
+    sd.lazy_flags = 0u;
+    sd.layer_ptr  = real.layer_ptr;
+    sd.layer_ctrl = real.layer_ctrl;
+    sd.lazy_ox    = 0;
+    sd.lazy_oy    = 0;
+    sd.pose_key   = space_key;
+    return sd;
+}
+
+// Display translation U (Section 3.2): integer U = s * d for exact frames, sub-pixel display off, or phase-class mode;
+// U = t (Path A, Keys) for a fractional phase-locked frame with sub-pixel display on.
+inline LayerAffine2x3 canon_display_affine(const CanonLayerRef& ref) noexcept {
+    const double s = static_cast<double>(1 << std::min<uint32_t>(ref.lod_k, kMaxLod));
+    if (ref.subpixel_disp) return LayerAffine2x3::translation(ref.tx, ref.ty);
+    return LayerAffine2x3::translation(s * static_cast<double>(ref.split.dx), s * static_cast<double>(ref.split.dy));
+}
+
 
 inline ContentKey finish_key(const DualHasher128& h) noexcept {
     return ContentKey{ h.a, h.b };
