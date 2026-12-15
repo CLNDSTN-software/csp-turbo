@@ -416,6 +416,12 @@ struct Timeline3DState {
     std::atomic<uint64_t> last_brush_down_ms{0};
     std::atomic<uint64_t> last_raster_tool_ms{0};
     std::atomic<bool>     lmb_down_hint{false};
+    // Viewport navigation hints: Space held (hand-tool override), an LMB press that began while Space/MMB
+    // navigation was held (latched until LMB up even if Space is released first), and a short grace window
+    // refreshed by every zoom / rotate / scroll viewport transform (Hand / Rotate / Zoom tool drags).
+    std::atomic<bool>     space_down_hint{false};
+    std::atomic<bool>     space_nav_lmb_hold{false};
+    std::atomic<uint64_t> vp_nav_active_until_ms{0};
     void*                 expected_tl_vtable{nullptr};
     void*                 expected_tl_frame_vtable{nullptr};
     using TimelineResolverFn = void*(*)() noexcept;
@@ -437,7 +443,46 @@ struct Timeline3DState {
         lmb_down_hint.store(down, std::memory_order_relaxed);
         if (!down) {
             lmb_scrub_hold.store(false, std::memory_order_relaxed);
+            if (space_nav_lmb_hold.load(std::memory_order_relaxed)) {
+                space_nav_lmb_hold.store(false, std::memory_order_relaxed);
+            }
         }
+    }
+    void set_space_hint(bool down) noexcept {
+        if (space_down_hint.load(std::memory_order_relaxed) != down) {
+            space_down_hint.store(down, std::memory_order_relaxed);
+        }
+    }
+    // LMB press: `space_or_mmb` latches a Space+LMB (pan / Ctrl zoom / Shift rotate) navigation drag until LMB up.
+    void on_lmb_down_with_nav(bool space_or_mmb) noexcept {
+        lmb_down_hint.store(true, std::memory_order_relaxed);
+        space_nav_lmb_hold.store(space_or_mmb, std::memory_order_relaxed);
+    }
+    void mark_vp_nav_active(uint64_t duration_ms, uint64_t now_ms = 0ULL) noexcept {
+        if (now_ms == 0ULL) now_ms = GetTickCount64();
+        vp_nav_active_until_ms.store(now_ms + duration_ms, std::memory_order_relaxed);
+    }
+    void clear_vp_nav() noexcept {
+        if (vp_nav_active_until_ms.load(std::memory_order_relaxed) != 0ULL) {
+            vp_nav_active_until_ms.store(0ULL, std::memory_order_relaxed);
+        }
+    }
+    // Focus loss / cancel: drop every navigation hint (GetKeyState resync restores a still-held Space).
+    void clear_nav_hints() noexcept {
+        set_space_hint(false);
+        space_nav_lmb_hold.store(false, std::memory_order_relaxed);
+        clear_vp_nav();
+    }
+    bool is_vp_nav_active(uint64_t now_ms = 0ULL) const noexcept {
+        const uint64_t until = vp_nav_active_until_ms.load(std::memory_order_relaxed);
+        if (until == 0ULL) return false;
+        if (now_ms == 0ULL) now_ms = GetTickCount64();
+        return now_ms <= until;
+    }
+    bool is_viewport_navigating(uint64_t now_ms = 0ULL) const noexcept {
+        return space_down_hint.load(std::memory_order_relaxed) ||
+               space_nav_lmb_hold.load(std::memory_order_relaxed) ||
+               is_vp_nav_active(now_ms);
     }
     void on_brush_mouse_down() noexcept {
         brush_stroke_depth.fetch_add(1, std::memory_order_acq_rel);
@@ -660,7 +705,12 @@ struct Timeline3DState {
             return false;
         }
         if (is_brush_down_active()) {
-            return true;
+            return true; // a Space tap mid-stroke still bypasses
+        }
+        // Space+LMB pan / Ctrl zoom / Shift rotate and Hand / Rotate / Zoom tool drags move the view,
+        // never the document: keep the 3D pose, E15 composite, and E51v4 3D caches live.
+        if (is_viewport_navigating()) {
+            return false;
         }
         if (is_recently_scrubbed(600ULL)) {
             return false;

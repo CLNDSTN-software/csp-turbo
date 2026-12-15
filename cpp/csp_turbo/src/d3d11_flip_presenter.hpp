@@ -249,7 +249,119 @@ struct GpuRecordedOverlayLine {
     int32_t  cx0, cy0, cx1, cy1; // line's own clip_rc (in target_off coords)
     uint32_t rgba;               // R | (G<<8) | (B<<16) | (A<<24)
     void*    target_off;
+    int32_t  thickness   = 1;     // CSP pixel thickness (plot_thick stamp count)
+    uint32_t commit_pass = 0u;    // 0 = drawn straight onto target_off; else one CompositeRect pass id
+    bool     is_int_line = false; // DrawOverlayIntLine (inclusive Bresenham) vs DrawOverlayLine (floor, end-exclusive)
 };
+
+// Exact pixel geometry of one recorded CSP overlay line in render-target pixels (D3D11 samples k + 0.5).
+// Mirrors DrawOverlayLine (csp_line_floor_eps: pixel = floor(v + eps), end-exclusive major span) and
+// DrawOverlayIntLine (inclusive endpoints, Bresenham ~ floor(v + 0.5)) plus CSP's asymmetric plot_thick stamp
+// {N}, {N, N+1}, {N-1, N, N+1}, {N-1 .. N+2}: thickness t covers [N - (t-1)/2, N - (t-1)/2 + t).
+// Axis-aligned lines resolve to an exact clipped pixel rect; diagonals to a minor-axis parallelogram whose
+// per-column (X-major) / per-row (Y-major) coverage is exactly t pixels.
+struct GpuOverlayLineGeom {
+    bool    axis       = false; // true: [rx0, rx1) x [ry0, ry1) pixel rect
+    bool    horizontal = false; // axis lines: X is the major axis
+    int32_t rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+    float   qx[4]{};            // diagonal parallelogram corners (render-target pixels)
+    float   qy[4]{};
+};
+
+inline int32_t gpu_overlay_floor_eps(double v) noexcept {
+    return static_cast<int32_t>(std::floor(v + 1e-6));
+}
+
+// End-exclusive pixel bound of a [s, e] major-axis run (CSP: ix .. ix_end-1, plus ix_end when e > ix_end).
+inline int32_t gpu_overlay_major_end(double s, double e) noexcept {
+    const int32_t is = gpu_overlay_floor_eps(s);
+    const int32_t ie = gpu_overlay_floor_eps(e);
+    if (ie <= is) return is + 1;
+    return (e - static_cast<double>(ie) > 1e-6) ? (ie + 1) : ie;
+}
+
+inline bool resolve_overlay_line_geom(
+    const GpuRecordedOverlayLine& ln,
+    int32_t                       ox,   // target -> render-target pixel offset (whole pixels)
+    int32_t                       oy,
+    GpuOverlayLineGeom&           out
+) noexcept {
+    out = GpuOverlayLineGeom{};
+    const int32_t t = std::max<int32_t>(1, ln.thickness);
+    const double sh = ln.is_int_line ? 0.5 : 0.0; // int coords name pixel centers
+    double x0 = static_cast<double>(ln.x0) + sh, y0 = static_cast<double>(ln.y0) + sh;
+    double x1 = static_cast<double>(ln.x1) + sh, y1 = static_cast<double>(ln.y1) + sh;
+    const double dx = x1 - x0, dy = y1 - y0;
+    const int32_t lo_off = (t - 1) / 2;
+    if (std::fabs(dy) < 1e-4 || std::fabs(dx) < 1e-4) {
+        const bool horiz = std::fabs(dy) < 1e-4; // degenerate dots stack vertically like CSP's (0, 1) step
+        int32_t a0, a1, b0, b1;                  // a = major axis span, b = minor (thickness) span
+        if (horiz) {
+            a0 = gpu_overlay_floor_eps(std::min(x0, x1));
+            a1 = gpu_overlay_major_end(std::min(x0, x1), std::max(x0, x1));
+            b0 = gpu_overlay_floor_eps(0.5 * (y0 + y1)) - lo_off;
+        } else {
+            a0 = gpu_overlay_floor_eps(std::min(y0, y1));
+            a1 = gpu_overlay_major_end(std::min(y0, y1), std::max(y0, y1));
+            b0 = gpu_overlay_floor_eps(0.5 * (x0 + x1)) - lo_off;
+        }
+        b1 = b0 + t;
+        int32_t rx0 = horiz ? a0 : b0, rx1 = horiz ? a1 : b1;
+        int32_t ry0 = horiz ? b0 : a0, ry1 = horiz ? b1 : a1;
+        rx0 = std::max(rx0, ln.cx0); ry0 = std::max(ry0, ln.cy0);
+        rx1 = std::min(rx1, ln.cx1); ry1 = std::min(ry1, ln.cy1);
+        if (rx1 <= rx0 || ry1 <= ry0) return false;
+        out.axis = true;
+        out.horizontal = horiz;
+        out.rx0 = rx0 + ox; out.rx1 = rx1 + ox;
+        out.ry0 = ry0 + oy; out.ry1 = ry1 + oy;
+        return true;
+    }
+    // Diagonal: Liang-Barsky clip against the clip rect's pixel-edge box.
+    double t0 = 0.0, t1 = 1.0;
+    auto clip_edge = [&](double p_e, double q_e) noexcept -> bool {
+        if (std::fabs(p_e) < 1e-12) return q_e >= 0.0;
+        const double r = q_e / p_e;
+        if (p_e < 0.0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else           { if (r < t0) return false; if (r < t1) t1 = r; }
+        return true;
+    };
+    if (!clip_edge(-dx, x0 - static_cast<double>(ln.cx0)) ||
+        !clip_edge( dx, static_cast<double>(ln.cx1) - x0) ||
+        !clip_edge(-dy, y0 - static_cast<double>(ln.cy0)) ||
+        !clip_edge( dy, static_cast<double>(ln.cy1) - y0) || t1 <= t0) {
+        return false;
+    }
+    const double cx0 = x0 + t0 * dx, cy0 = y0 + t0 * dy;
+    const double cx1 = x0 + t1 * dx, cy1 = y0 + t1 * dy;
+    // Minor-axis band [c - t/2, c + t/2]: c = eps (odd t) or 0.5 + eps (even t) reproduces floor(v + eps) and
+    // the {N, N+1} even stamp; eps survives the rasterizer's 1/256 px vertex snap.
+    constexpr double kBandEps = 1.0 / 128.0;
+    const double c  = kBandEps + ((t & 1) ? 0.0 : 0.5);
+    const double hb = 0.5 * static_cast<double>(t);
+    const bool x_major = std::fabs(cx1 - cx0) >= std::fabs(cy1 - cy0);
+    double sa, sb, ea, eb; // start / end in (major, minor)
+    if (x_major) {
+        if (cx1 >= cx0) { sa = cx0; sb = cy0; ea = cx1; eb = cy1; } else { sa = cx1; sb = cy1; ea = cx0; eb = cy0; }
+    } else {
+        if (cy1 >= cy0) { sa = cy0; sb = cx0; ea = cy1; eb = cx1; } else { sa = cy1; sb = cx1; ea = cy0; eb = cx0; }
+    }
+    const double slope = (ea - sa) > 1e-12 ? (eb - sb) / (ea - sa) : 0.0;
+    const double m0 = static_cast<double>(gpu_overlay_floor_eps(sa));
+    const double m1 = static_cast<double>(gpu_overlay_major_end(sa, ea));
+    const double n0 = sb + (m0 - sa) * slope;
+    const double n1 = sb + (m1 - sa) * slope;
+    const double ma[4] = { m0, m0, m1, m1 };
+    const double mn[4] = { n0 + c - hb, n0 + c + hb, n1 + c + hb, n1 + c - hb };
+    for (int i = 0; i < 4; ++i) {
+        const double px = x_major ? ma[i] : mn[i];
+        const double py = x_major ? mn[i] : ma[i];
+        out.qx[i] = static_cast<float>(px + static_cast<double>(ox));
+        out.qy[i] = static_cast<float>(py + static_cast<double>(oy));
+    }
+    out.axis = false;
+    return true;
+}
 
 struct GpuRecordedOverlayRect {
     int32_t  x0, y0, x1, y1;
@@ -1094,18 +1206,24 @@ public:
             return (a0 * static_cast<uint32_t>(opacity_256)) >> 8;
         };
 
-        // 1. Deduplicate identical uncommitted lines on src_off (keep the LAST occurrence).
+        // 1. Deduplicate identical uncommitted lines on src_off: CSP overwrites its scratch overlay, so a segment
+        // whose clip rect is covered by an identical segment's clip rect (same endpoints, color, thickness, kind)
+        // is dropped regardless of sub-clip; equal clips keep the LAST occurrence. Partially overlapping
+        // collinear spans are unioned at render time (resolve_overlay_lines_for_render) per commit pass.
         // Include RGBA color so contrasting outline + core segments at identical endpoints are preserved.
         auto same_seg = [](const GpuRecordedOverlayLine& a, const GpuRecordedOverlayLine& b) noexcept -> bool {
-            if (a.rgba != b.rgba) return false;
-            if (std::fabs(a.half_w - b.half_w) > 0.05f) return false;
-            if (a.cx0 != b.cx0 || a.cy0 != b.cy0 || a.cx1 != b.cx1 || a.cy1 != b.cy1) return false;
-            const bool fwd = (std::fabs(a.x0 - b.x0) < 0.25f && std::fabs(a.y0 - b.y0) < 0.25f &&
-                              std::fabs(a.x1 - b.x1) < 0.25f && std::fabs(a.y1 - b.y1) < 0.25f);
-            const bool rev = (std::fabs(a.x0 - b.x1) < 0.25f && std::fabs(a.y0 - b.y1) < 0.25f &&
-                              std::fabs(a.x1 - b.x0) < 0.25f && std::fabs(a.y1 - b.y0) < 0.25f);
+            if (a.rgba != b.rgba || a.thickness != b.thickness || a.is_int_line != b.is_int_line) return false;
+            const bool fwd = (std::fabs(a.x0 - b.x0) < 0.01f && std::fabs(a.y0 - b.y0) < 0.01f &&
+                              std::fabs(a.x1 - b.x1) < 0.01f && std::fabs(a.y1 - b.y1) < 0.01f);
+            const bool rev = (std::fabs(a.x0 - b.x1) < 0.01f && std::fabs(a.y0 - b.y1) < 0.01f &&
+                              std::fabs(a.x1 - b.x0) < 0.01f && std::fabs(a.y1 - b.y0) < 0.01f);
             return fwd || rev;
         };
+        auto clip_covers = [](const GpuRecordedOverlayLine& o, const GpuRecordedOverlayLine& in) noexcept -> bool {
+            return o.cx0 <= in.cx0 && o.cy0 <= in.cy0 && o.cx1 >= in.cx1 && o.cy1 >= in.cy1;
+        };
+        uint32_t pass_id = ++overlay_commit_seq_;
+        if (pass_id == 0u) pass_id = ++overlay_commit_seq_;
         const size_t n_lines = recorded_lines_.size();
         size_t w_line = 0u;
         for (size_t i = 0u; i < n_lines; ++i) {
@@ -1115,8 +1233,11 @@ public:
                 continue;
             }
             bool shadowed = false;
-            for (size_t j = i + 1u; j < n_lines; ++j) {
-                if (recorded_lines_[j].target_off == src_off && same_seg(ln, recorded_lines_[j])) {
+            for (size_t j = 0u; j < n_lines; ++j) {
+                if (j == i) continue;
+                const auto& o = recorded_lines_[j];
+                if (o.target_off != src_off || !same_seg(ln, o) || !clip_covers(o, ln)) continue;
+                if (j > i || !clip_covers(ln, o)) {
                     shadowed = true;
                     break;
                 }
@@ -1139,6 +1260,7 @@ public:
             ln.cx0 = ncx0; ln.cy0 = ncy0; ln.cx1 = ncx1; ln.cy1 = ncy1;
             ln.rgba = (ln.rgba & 0x00FFFFFFu) | (a1 << 24);
             ln.target_off = window_off;
+            ln.commit_pass = pass_id;
             recorded_lines_[w_line++] = ln;
         }
         recorded_lines_.resize(w_line);
@@ -1410,13 +1532,16 @@ public:
         float x0, float y0, float x1, float y1,
         const int32_t* clip_rc, int32_t thickness,
         uint8_t r, uint8_t g, uint8_t b, uint8_t a,
-        void* target_off
+        void* target_off,
+        bool is_int_line = false
     ) noexcept {
         if (recorded_lines_.size() >= kMaxGpuLines) return false;
         if (a == 0u) return true;
         GpuRecordedOverlayLine ln{};
         ln.x0 = x0; ln.y0 = y0; ln.x1 = x1; ln.y1 = y1;
-        ln.half_w = std::max(0.5f, 0.5f * static_cast<float>(thickness > 0 ? thickness : 1));
+        ln.thickness = std::clamp<int32_t>(thickness, 1, 64);
+        ln.is_int_line = is_int_line;
+        ln.half_w = 0.5f * static_cast<float>(ln.thickness);
         if (clip_rc) {
             ln.cx0 = clip_rc[0]; ln.cy0 = clip_rc[1]; ln.cx1 = clip_rc[2]; ln.cy1 = clip_rc[3];
         } else {
@@ -2642,6 +2767,9 @@ public:
                     const uint32_t p_grn = px_at(26, 26);
                     // (30,50) = overlay BLUE line (R=0, G=0, B=255)
                     const uint32_t p_blu = px_at(30, 50);
+                    // CSP plot_thick t=2 at y=50.0 stamps rows {50, 51}: row 49 stays surround.
+                    const uint32_t p_b51 = px_at(30, 51);
+                    const uint32_t p_b49 = px_at(30, 49);
                     ctx->Unmap(rb_tex, 0);
 
                     auto near_bgr = [](uint32_t bgra, int r, int g, int b) -> bool {
@@ -2654,7 +2782,9 @@ public:
                             near_bgr(p_chk, 240, 240, 240) &&
                             near_bgr(p_red, 255, 0, 0) &&
                             near_bgr(p_grn, 0, 255, 0) &&
-                            near_bgr(p_blu, 0, 0, 255);
+                            near_bgr(p_blu, 0, 0, 255) &&
+                            near_bgr(p_b51, 0, 0, 255) &&
+                            near_bgr(p_b49, 40, 50, 60);
 
                     // Engine 82 PR 1B: the unified ViewMap on the GPU (vp_ps_) -- FrameWindow origin,
                     // blank-white view and HiDPI must land the same canvas pixels on the same texels.
@@ -3453,6 +3583,19 @@ public:
 
     // Headless unit-test seam: exercises the real D3D11 GPU viewport + overlay rect/line/text pipeline
     // into an offscreen BGRA8 texture (zero HWND, zero DComp, zero visible window) and reads back pixels.
+    // Test seam: the post-merge overlay line geometry render_gpu_viewport_to_mirror would draw (no device needed).
+    std::vector<GpuOverlayLineGeom> debug_resolved_overlay_lines(
+        const GpuViewportFrameParams& p, int32_t off_x = 0, int32_t off_y = 0
+    ) noexcept {
+        resolve_overlay_lines_for_render(p, off_x, off_y);
+        std::vector<GpuOverlayLineGeom> out;
+        for (const auto& rl : ov_resolved_scratch_) {
+            if (!rl.skip) out.push_back(rl.g);
+        }
+        return out;
+    }
+    uint64_t gpu_vp_line_merges_count() const noexcept { return gpu_vp_line_merges_.load(std::memory_order_relaxed); }
+
     bool debug_render_gpu_vp_overlays_to_bgra(
         const GpuViewportFrameParams& p,
         const D3D11FlipRect&          scope_rc,
@@ -3515,6 +3658,102 @@ public:
     }
 
 private:
+    struct ResolvedOverlayLine {
+        GpuOverlayLineGeom g{};
+        uint32_t rgba      = 0u;
+        void*    target_off = nullptr;
+        uint32_t pass      = 0u;
+        bool     mergeable = false;
+        bool     skip      = false;
+    };
+
+    // Resolve every recorded line to exact pixel geometry (slot offset / opacity applied), then union collinear
+    // overlapping axis-aligned spans that share one composite pass (same target slot or commit pass, color,
+    // thickness rows): CSP rasterizes them opaque onto one scratch overlay and composites ONCE, so a pixel
+    // covered by outer / bleed / inner frame borders must blend exactly once. Lines CSP draws straight onto
+    // window_off (commit_pass 0) blend per draw in CSP too and are never merged. The union is emitted at its
+    // earliest member's draw position, preserving painter's order against other colors.
+    void resolve_overlay_lines_for_render(const GpuViewportFrameParams& p, int32_t off_x, int32_t off_y) noexcept {
+        ov_resolved_scratch_.clear();
+        ov_merge_order_scratch_.clear();
+        for (const auto& ln : recorded_lines_) {
+            int32_t ox = 0, oy = 0;
+            uint32_t line_rgba = ln.rgba;
+            if (ln.target_off != p.window_off) {
+                const int32_t sidx = p.find_overlay_slot(ln.target_off);
+                if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
+                const auto& slot = p.overlay_slots[sidx];
+                if (slot.opacity == 0u) continue;
+                ox = slot.dx;
+                oy = slot.dy;
+                if (slot.opacity < 255u) {
+                    const uint32_t a0 = (line_rgba >> 24) & 0xFFu;
+                    const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
+                    if (a1 == 0u) continue;
+                    line_rgba = (line_rgba & 0x00FFFFFFu) | (a1 << 24);
+                }
+            }
+            ResolvedOverlayLine rl{};
+            if (!resolve_overlay_line_geom(ln, ox - off_x, oy - off_y, rl.g)) continue;
+            rl.rgba       = line_rgba;
+            rl.target_off = ln.target_off;
+            rl.pass       = ln.commit_pass;
+            rl.mergeable  = rl.g.axis && (ln.target_off != p.window_off || ln.commit_pass != 0u);
+            if (rl.mergeable) ov_merge_order_scratch_.push_back(static_cast<uint32_t>(ov_resolved_scratch_.size()));
+            ov_resolved_scratch_.push_back(rl);
+        }
+        if (ov_merge_order_scratch_.size() < 2u) return;
+        auto& R = ov_resolved_scratch_;
+        auto minor0 = [](const ResolvedOverlayLine& r) noexcept { return r.g.horizontal ? r.g.ry0 : r.g.rx0; };
+        auto minor1 = [](const ResolvedOverlayLine& r) noexcept { return r.g.horizontal ? r.g.ry1 : r.g.rx1; };
+        auto major0 = [](const ResolvedOverlayLine& r) noexcept { return r.g.horizontal ? r.g.rx0 : r.g.ry0; };
+        auto major1 = [](const ResolvedOverlayLine& r) noexcept { return r.g.horizontal ? r.g.rx1 : r.g.ry1; };
+        auto same_key = [&](const ResolvedOverlayLine& a, const ResolvedOverlayLine& b) noexcept -> bool {
+            return a.target_off == b.target_off && a.pass == b.pass && a.rgba == b.rgba &&
+                   a.g.horizontal == b.g.horizontal && minor0(a) == minor0(b) && minor1(a) == minor1(b);
+        };
+        std::sort(ov_merge_order_scratch_.begin(), ov_merge_order_scratch_.end(),
+                  [&](uint32_t ia, uint32_t ib) noexcept -> bool {
+                      const auto& a = R[ia];
+                      const auto& b = R[ib];
+                      if (a.target_off != b.target_off) return reinterpret_cast<uintptr_t>(a.target_off) < reinterpret_cast<uintptr_t>(b.target_off);
+                      if (a.pass != b.pass) return a.pass < b.pass;
+                      if (a.rgba != b.rgba) return a.rgba < b.rgba;
+                      if (a.g.horizontal != b.g.horizontal) return a.g.horizontal;
+                      if (minor0(a) != minor0(b)) return minor0(a) < minor0(b);
+                      if (minor1(a) != minor1(b)) return minor1(a) < minor1(b);
+                      if (major0(a) != major0(b)) return major0(a) < major0(b);
+                      return ia < ib;
+                  });
+        uint64_t merges = 0ULL;
+        const size_t n = ov_merge_order_scratch_.size();
+        size_t k = 0u;
+        while (k < n) {
+            const uint32_t first = ov_merge_order_scratch_[k];
+            uint32_t keeper = first;
+            int32_t lo = major0(R[first]), hi = major1(R[first]);
+            size_t e = k + 1u;
+            while (e < n) {
+                const uint32_t idx = ov_merge_order_scratch_[e];
+                if (!same_key(R[first], R[idx]) || major0(R[idx]) > hi) break;
+                hi = std::max(hi, major1(R[idx]));
+                keeper = std::min(keeper, idx);
+                ++e;
+            }
+            if (e > k + 1u) {
+                for (size_t m = k; m < e; ++m) {
+                    const uint32_t idx = ov_merge_order_scratch_[m];
+                    if (idx != keeper) { R[idx].skip = true; ++merges; }
+                }
+                GpuOverlayLineGeom& g = R[keeper].g;
+                if (g.horizontal) { g.rx0 = lo; g.rx1 = hi; }
+                else              { g.ry0 = lo; g.ry1 = hi; }
+            }
+            k = e;
+        }
+        if (merges > 0ULL) gpu_vp_line_merges_.fetch_add(merges, std::memory_order_relaxed);
+    }
+
     uint32_t render_gpu_viewport_to_mirror(
         const GpuViewportFrameParams& p,
         ID3D11ShaderResourceView*     canvas_srv,
@@ -3634,70 +3873,27 @@ private:
                 }
             };
             emit_rects(false);
-            for (const auto& ln : recorded_lines_) {
-                float ox = 0.0f, oy = 0.0f;
-                uint32_t line_rgba = ln.rgba;
-                if (ln.target_off == p.window_off) {
-                    ox = 0.0f; oy = 0.0f;
+            resolve_overlay_lines_for_render(p, off_x, off_y);
+            for (const auto& rl : ov_resolved_scratch_) {
+                if (rl.skip) continue;
+                const GpuOverlayLineGeom& g = rl.g;
+                GpuLineVert q[4];
+                if (g.axis) {
+                    const float x0 = static_cast<float>(g.rx0), y0 = static_cast<float>(g.ry0);
+                    const float x1 = static_cast<float>(g.rx1), y1 = static_cast<float>(g.ry1);
+                    q[0] = GpuLineVert{ x0, y0, rl.rgba };
+                    q[1] = GpuLineVert{ x1, y0, rl.rgba };
+                    q[2] = GpuLineVert{ x1, y1, rl.rgba };
+                    q[3] = GpuLineVert{ x0, y1, rl.rgba };
                 } else {
-                    const int32_t sidx = p.find_overlay_slot(ln.target_off);
-                    if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
-                    const auto& slot = p.overlay_slots[sidx];
-                    if (slot.opacity == 0u) continue;
-                    ox = static_cast<float>(slot.dx);
-                    oy = static_cast<float>(slot.dy);
-                    if (slot.opacity < 255u) {
-                        const uint32_t a0 = (line_rgba >> 24) & 0xFFu;
-                        const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
-                        if (a1 == 0u) continue;
-                        line_rgba = (line_rgba & 0x00FFFFFFu) | (a1 << 24);
-                    }
+                    for (int k = 0; k < 4; ++k) q[k] = GpuLineVert{ g.qx[k], g.qy[k], rl.rgba };
                 }
-                // Liang-Barsky clip line against its own clip_rc (in target_off space)
-                float lx0 = ln.x0, ly0 = ln.y0, lx1 = ln.x1, ly1 = ln.y1;
-                const float ddx = lx1 - lx0, ddy = ly1 - ly0;
-                float t0 = 0.0f, t1 = 1.0f;
-                auto clip_edge = [&](float p_e, float q_e) -> bool {
-                    if (std::fabs(p_e) < 1e-6f) return q_e >= 0.0f;
-                    const float r = q_e / p_e;
-                    if (p_e < 0.0f) { if (r > t1) return false; if (r > t0) t0 = r; }
-                    else            { if (r < t0) return false; if (r < t1) t1 = r; }
-                    return true;
-                };
-                if (!clip_edge(-ddx, lx0 - static_cast<float>(ln.cx0)) ||
-                    !clip_edge( ddx, static_cast<float>(ln.cx1 - 1) - lx0) ||
-                    !clip_edge(-ddy, ly0 - static_cast<float>(ln.cy0)) ||
-                    !clip_edge( ddy, static_cast<float>(ln.cy1 - 1) - ly0)) {
-                    continue;
-                }
-                const float ax = lx0 + t0 * ddx + ox - static_cast<float>(off_x) + 0.5f;
-                const float ay = ly0 + t0 * ddy + oy - static_cast<float>(off_y) + 0.5f;
-                const float bx = lx0 + t1 * ddx + ox - static_cast<float>(off_x) + 0.5f;
-                const float by = ly0 + t1 * ddy + oy - static_cast<float>(off_y) + 0.5f;
-                const float vx = bx - ax, vy = by - ay;
-                const float len = std::sqrt(vx * vx + vy * vy);
-                float nx = 0.0f, ny = ln.half_w;
-                if (len > 1e-4f) {
-                    const float s = ln.half_w / len;
-                    nx = -vy * s;
-                    ny =  vx * s;
-                }
-                // Extend endpoints by 0.5px so integer endpoints cover exact start/end pixels
-                const float ex = (len > 1e-4f) ? (vx * (0.5f / len)) : 0.5f;
-                const float ey = (len > 1e-4f) ? (vy * (0.5f / len)) : 0.0f;
-                const float p0x = ax - ex, p0y = ay - ey;
-                const float p1x = bx + ex, p1y = by + ey;
-
-                const GpuLineVert v0{ p0x - nx, p0y - ny, line_rgba };
-                const GpuLineVert v1{ p0x + nx, p0y + ny, line_rgba };
-                const GpuLineVert v2{ p1x + nx, p1y + ny, line_rgba };
-                const GpuLineVert v3{ p1x - nx, p1y - ny, line_rgba };
-                line_verts_scratch_.push_back(v0);
-                line_verts_scratch_.push_back(v1);
-                line_verts_scratch_.push_back(v2);
-                line_verts_scratch_.push_back(v0);
-                line_verts_scratch_.push_back(v2);
-                line_verts_scratch_.push_back(v3);
+                line_verts_scratch_.push_back(q[0]);
+                line_verts_scratch_.push_back(q[1]);
+                line_verts_scratch_.push_back(q[2]);
+                line_verts_scratch_.push_back(q[0]);
+                line_verts_scratch_.push_back(q[2]);
+                line_verts_scratch_.push_back(q[3]);
                 ++drawn_lines;
             }
             emit_rects(true);
@@ -4120,6 +4316,10 @@ private:
     uint64_t                            text_sprite_lru_clock_ = 0ULL;
     uint64_t                            text_sprite_gen_clock_ = 0ULL;
     std::vector<GpuLineVert>  line_verts_scratch_;
+    std::vector<ResolvedOverlayLine> ov_resolved_scratch_;
+    std::vector<uint32_t>     ov_merge_order_scratch_;
+    uint32_t                  overlay_commit_seq_ = 0u;
+    std::atomic<uint64_t>     gpu_vp_line_merges_{0};
     ID3D11VertexShader*       vp_vs_          = nullptr;
     ID3D11PixelShader*        vp_ps_          = nullptr;
     ID3D11PixelShader*        vp_proof_ps_    = nullptr; // PR 2B: precompiled vp_ps_ + proof LUT (kVpProofPS)

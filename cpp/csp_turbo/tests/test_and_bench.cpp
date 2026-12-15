@@ -35000,6 +35000,460 @@ static int run_e82_pose3d_tests() {
 // END run_e82_pose3d_tests
 
 
+// BEGIN run_pan_rotate_overlay_nav_tests
+// ============================================================================
+// GPU Pan/Rotate overlay parity (CSP floor/plot_thick line pixels, single-pass guide blending), held-still
+// deferred-tile convergence, and Space / viewport-tool navigation never counting as a live edit.
+// ============================================================================
+static int run_pan_rotate_overlay_nav_tests() {
+    std::printf("=== PAN/ROTATE OVERLAY PARITY + DEFERRED CONVERGENCE + NAV BYPASS ===\n");
+    int fails = 0;
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) { std::printf("  [FAIL] PAN-OVERLAY: %s\n", msg); ++fails; }
+    };
+    const int32_t big_clip[4] = { -100000, -100000, 100000, 100000 };
+
+    // ---------------- 1. Exact CSP line pixel geometry (pure, no device) ----------------
+    auto mk_line = [&](float x0, float y0, float x1, float y1, int32_t t, bool is_int, const int32_t* clip) {
+        GpuRecordedOverlayLine ln{};
+        ln.x0 = x0; ln.y0 = y0; ln.x1 = x1; ln.y1 = y1;
+        ln.thickness = t; ln.half_w = 0.5f * static_cast<float>(t); ln.is_int_line = is_int;
+        ln.cx0 = clip[0]; ln.cy0 = clip[1]; ln.cx1 = clip[2]; ln.cy1 = clip[3];
+        ln.rgba = 0xFFFF0000u; ln.target_off = nullptr;
+        return ln;
+    };
+    auto rect_is = [](const GpuOverlayLineGeom& g, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        return g.axis && g.rx0 == x0 && g.ry0 == y0 && g.rx1 == x1 && g.ry1 == y1;
+    };
+    {
+        const float ys[4] = { 50.0f, 50.2f, 50.7f, 50.99f };
+        bool all_ok = true;
+        for (float y : ys) {
+            for (int32_t t = 1; t <= 4; ++t) {
+                GpuOverlayLineGeom g{};
+                const bool ok = resolve_overlay_line_geom(mk_line(10.0f, y, 54.0f, y, t, false, big_clip), 0, 0, g);
+                const int32_t lo = 50 - (t - 1) / 2;
+                if (!ok || !rect_is(g, 10, lo, 54, lo + t) || !g.horizontal) {
+                    all_ok = false;
+                    std::printf("    horiz float y=%.2f t=%d -> [%d,%d)x[%d,%d)\n", y, t, g.rx0, g.rx1, g.ry0, g.ry1);
+                }
+                GpuOverlayLineGeom gv{};
+                const bool okv = resolve_overlay_line_geom(mk_line(y, 5.0f, y, 40.0f, t, false, big_clip), 0, 0, gv);
+                if (!okv || !rect_is(gv, lo, 5, lo + t, 40) || gv.horizontal) {
+                    all_ok = false;
+                    std::printf("    vert float x=%.2f t=%d -> [%d,%d)x[%d,%d)\n", y, t, gv.rx0, gv.rx1, gv.ry0, gv.ry1);
+                }
+            }
+        }
+        chk(all_ok, "float axis lines: floor(v) row/col + asymmetric {N},{N,N+1},{N-1..N+1},{N-1..N+2} stamp at .0/.2/.7/.99");
+        // Integer lines: same stamp, INCLUSIVE end pixel (Bresenham total_iters = major + 1).
+        bool int_ok = true;
+        for (int32_t t = 1; t <= 4; ++t) {
+            GpuOverlayLineGeom g{};
+            const int32_t lo = 50 - (t - 1) / 2;
+            int_ok = int_ok && resolve_overlay_line_geom(mk_line(10.0f, 50.0f, 54.0f, 50.0f, t, true, big_clip), 0, 0, g) &&
+                     rect_is(g, 10, lo, 55, lo + t);
+            GpuOverlayLineGeom gv{};
+            int_ok = int_ok && resolve_overlay_line_geom(mk_line(20.0f, 40.0f, 20.0f, 5.0f, t, true, big_clip), 0, 0, gv) &&
+                     rect_is(gv, 20 - (t - 1) / 2, 5, 20 - (t - 1) / 2 + t, 41);
+        }
+        chk(int_ok, "int axis lines: exact {y, y+1} for t=2 (no -1 px shift) and inclusive end pixel");
+        GpuOverlayLineGeom g{};
+        chk(resolve_overlay_line_geom(mk_line(10.5f, 50.0f, 54.5f, 50.0f, 1, false, big_clip), 0, 0, g) && rect_is(g, 10, 50, 55, 51),
+            "float span [10.5, 54.5] -> cols 10..54 (floor start, partial end pixel kept)");
+        chk(resolve_overlay_line_geom(mk_line(54.0f, 50.0f, 10.0f, 50.0f, 1, false, big_clip), 0, 0, g) && rect_is(g, 10, 50, 54, 51),
+            "reversed float span [54 -> 10] -> cols 10..53 (end-exclusive at an integer end)");
+        chk(resolve_overlay_line_geom(mk_line(20.7f, 20.7f, 20.7f, 20.7f, 2, false, big_clip), 0, 0, g) && rect_is(g, 20, 20, 21, 22),
+            "degenerate dot: one column, vertical {N, N+1} stamp like CSP's (0, 1) step");
+        const int32_t clip_r[4] = { 0, 0, 30, 100 };
+        chk(resolve_overlay_line_geom(mk_line(10.0f, 50.0f, 54.0f, 50.0f, 3, false, clip_r), 7, -3, g) && rect_is(g, 17, 46, 37, 49),
+            "clip [0,30) applied in target space, then whole-pixel render-target offset (+7, -3)");
+        const int32_t clip_y[4] = { 0, 50, 100, 100 };
+        chk(resolve_overlay_line_geom(mk_line(10.0f, 50.0f, 54.0f, 50.0f, 3, false, clip_y), 0, 0, g) && rect_is(g, 10, 50, 54, 52),
+            "thickness rows clipped per pixel (row 49 outside clip_rc dropped)");
+        const int32_t clip_out[4] = { 0, 0, 100, 40 };
+        chk(!resolve_overlay_line_geom(mk_line(10.0f, 50.0f, 54.0f, 50.0f, 1, false, clip_out), 0, 0, g),
+            "line fully outside its clip_rc draws nothing");
+    }
+
+    // CPU coverage of a resolved geometry at pixel centers (strict interior, like D3D11's top-left rule here).
+    auto covers = [](const GpuOverlayLineGeom& g, int32_t px, int32_t py) -> bool {
+        const double cx = px + 0.5, cy = py + 0.5;
+        if (g.axis) return px >= g.rx0 && px < g.rx1 && py >= g.ry0 && py < g.ry1;
+        int pos = 0, neg = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int j = (i + 1) & 3;
+            const double cr = (static_cast<double>(g.qx[j]) - g.qx[i]) * (cy - g.qy[i]) -
+                              (static_cast<double>(g.qy[j]) - g.qy[i]) * (cx - g.qx[i]);
+            if (cr > 1e-9) ++pos; else if (cr < -1e-9) ++neg; else return false;
+        }
+        return pos == 4 || neg == 4;
+    };
+    // CSP reference: DrawOverlayLine X-/Y-major interior pixels (floor_eps of the per-pixel midpoint) + plot_thick.
+    auto csp_float_ref = [](double x0, double y0, double x1, double y1, int32_t t, int32_t major_px, bool& found) -> int32_t {
+        found = false;
+        const double dx = x1 - x0, dy = y1 - y0;
+        const bool xm = std::fabs(dx) >= std::fabs(dy);
+        double sa = xm ? x0 : y0, sb = xm ? y0 : x0, ea = xm ? x1 : y1, eb = xm ? y1 : x1;
+        if (ea < sa) { std::swap(sa, ea); std::swap(sb, eb); }
+        const double slope = (eb - sb) / (ea - sa);
+        int32_t ia = static_cast<int32_t>(sa + 1e-8);
+        const int32_t ia_end = static_cast<int32_t>(ea + 1e-8);
+        double cur = sb, next = (static_cast<double>(ia + 1) - sa) * slope + sb;
+        while (ia < ia_end) {
+            if (ia == major_px) {
+                // Skip midpoints within the GPU band epsilon (1/128 px) of a pixel boundary: there CSP's 1e-8
+                // floor epsilon and the rasterizer's 1/256 px vertex snap legitimately disagree.
+                const double mid = (cur + next) * 0.5;
+                const double fr = mid - std::floor(mid);
+                if (fr > 1.0 - 1.0 / 64.0 || fr < 1.0 / 256.0) return 0;
+                found = true;
+                return static_cast<int32_t>(mid + 1e-8) - (t - 1) / 2;
+            }
+            ++ia; cur = next; next += slope;
+        }
+        return 0;
+    };
+    {
+        struct Diag { double x0, y0, x1, y1; };
+        const Diag diags[] = { { 10.3, 20.6, 60.8, 41.2 }, { 60.8, 41.2, 10.3, 20.6 }, { 30.2, 5.4, 47.9, 58.3 }, { 15.7, 50.1, 58.2, 12.9 } };
+        bool diag_ok = true;
+        for (const auto& d : diags) {
+            const bool xm = std::fabs(d.x1 - d.x0) >= std::fabs(d.y1 - d.y0);
+            const int32_t a_lo = static_cast<int32_t>(std::min(xm ? d.x0 : d.y0, xm ? d.x1 : d.y1)) + 1;
+            const int32_t a_hi = static_cast<int32_t>(std::max(xm ? d.x0 : d.y0, xm ? d.x1 : d.y1)) - 1;
+            for (int32_t t = 1; t <= 4; ++t) {
+                GpuOverlayLineGeom g{};
+                if (!resolve_overlay_line_geom(mk_line(static_cast<float>(d.x0), static_cast<float>(d.y0),
+                                                       static_cast<float>(d.x1), static_cast<float>(d.y1), t, false, big_clip), 0, 0, g) || g.axis) {
+                    diag_ok = false;
+                    continue;
+                }
+                for (int32_t a = a_lo; a < a_hi; ++a) {
+                    bool found = false;
+                    const int32_t lo = csp_float_ref(d.x0, d.y0, d.x1, d.y1, t, a, found);
+                    if (!found) continue;
+                    for (int32_t b = lo - 2; b < lo + t + 2; ++b) {
+                        const bool want = (b >= lo && b < lo + t);
+                        const bool got = xm ? covers(g, a, b) : covers(g, b, a);
+                        if (want != got) {
+                            diag_ok = false;
+                            std::printf("    diag (%.1f,%.1f)-(%.1f,%.1f) t=%d major=%d minor=%d want=%d got=%d\n",
+                                        d.x0, d.y0, d.x1, d.y1, t, a, b, want ? 1 : 0, got ? 1 : 0);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        chk(diag_ok, "diagonal float lines (X- and Y-major, both directions, t=1..4) match CSP's per-column/row pixels");
+        // Integer diagonal (slope 1/3, no Bresenham ties): CSP Bresenham rows == ours on every column.
+        bool idiag_ok = true;
+        for (int32_t t = 1; t <= 3; ++t) {
+            GpuOverlayLineGeom g{};
+            idiag_ok = idiag_ok && resolve_overlay_line_geom(mk_line(10.0f, 20.0f, 61.0f, 37.0f, t, true, big_clip), 0, 0, g);
+            int32_t err = 2 * 17 - 51, y = 20;
+            for (int32_t x = 10; x <= 61 && idiag_ok; ++x) {
+                const int32_t lo = y - (t - 1) / 2;
+                for (int32_t b = lo - 1; b <= lo + t; ++b) {
+                    if (covers(g, x, b) != (b >= lo && b < lo + t)) { idiag_ok = false; break; }
+                }
+                if (err >= 0) { ++y; err += 2 * (17 - 51); } else { err += 2 * 17; }
+            }
+        }
+        chk(idiag_ok, "diagonal int line matches CSP's inclusive Bresenham pixels (t=1..3, end pixel included)");
+    }
+
+    // ---------------- 2. Commit dedupe + single-pass merge of collinear guide segments ----------------
+    void* const win_off = reinterpret_cast<void*>(0x1000);
+    void* const ov_off  = reinterpret_cast<void*>(0x2000);
+    GpuViewportFrameParams mp{};
+    mp.active = true; mp.all_surround = true; mp.window_off = win_off;
+    mp.clip_x0 = 0; mp.clip_y0 = 0; mp.clip_x1 = 128; mp.clip_y1 = 96;
+    mp.surround_rgb[0] = 32; mp.surround_rgb[1] = 32; mp.surround_rgb[2] = 32;
+    {
+        D3D11FlipPresenter pres;
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 79.7f, 100.f, 79.7f, big_clip, 2, 0, 255, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(20.f, 79.7f, 80.f, 79.7f, big_clip, 2, 0, 255, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(10.f, 79.7f, 90.f, 79.7f, big_clip, 2, 0, 255, 0, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+        const auto geo = pres.debug_resolved_overlay_lines(mp);
+        chk(pres.recorded_overlay_lines().size() == 3u, "three distinct collinear spans survive commit (not identical)");
+        chk(geo.size() == 1u && rect_is(geo[0], 0, 79, 100, 81),
+            "outer/bleed/inner spans [0..100] [20..80] [10..90] at y=79.7 t=2 merge into ONE [0..100) x [79,81) quad");
+        chk(pres.gpu_vp_line_merges_count() == 2u, "merge telemetry counts the two absorbed spans");
+
+        // Disjoint spans on the same row stay separate; touching spans join.
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 10.f, 20.f, 10.f, big_clip, 1, 0, 255, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(30.f, 10.f, 50.f, 10.f, big_clip, 1, 0, 255, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(50.f, 10.f, 60.f, 10.f, big_clip, 1, 0, 255, 0, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+        const auto geo2 = pres.debug_resolved_overlay_lines(mp);
+        chk(geo2.size() == 2u && rect_is(geo2[0], 0, 10, 20, 11) && rect_is(geo2[1], 30, 10, 60, 11),
+            "disjoint spans stay apart; abutting [30..50) + [50..60) join");
+
+        // Two CompositeRect passes = two blends in CSP too: never merged across passes.
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 10.f, 50.f, 10.f, big_clip, 1, 0, 255, 0, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+        pres.record_gpu_overlay_line(0.f, 10.f, 50.f, 10.f, big_clip, 1, 0, 255, 0, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+        chk(pres.debug_resolved_overlay_lines(mp).size() == 2u, "identical spans from two composite passes both blend");
+
+        // Lines CSP draws straight onto window_off blend per draw: never merged.
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 10.f, 50.f, 10.f, big_clip, 1, 0, 255, 0, 75, win_off);
+        pres.record_gpu_overlay_line(20.f, 10.f, 70.f, 10.f, big_clip, 1, 0, 255, 0, 75, win_off);
+        chk(pres.debug_resolved_overlay_lines(mp).size() == 2u, "direct window_off translucent lines keep CSP's per-draw blending");
+
+        // Outline + core: different colors never merge, and the merged outline keeps its first draw position.
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 30.f, 60.f, 30.f, big_clip, 3, 0, 0, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(0.f, 30.f, 60.f, 30.f, big_clip, 1, 255, 255, 255, 255, ov_off);
+        pres.record_gpu_overlay_line(40.f, 30.f, 90.f, 30.f, big_clip, 3, 0, 0, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(40.f, 30.f, 90.f, 30.f, big_clip, 1, 255, 255, 255, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 256, win_off);
+        const auto geo3 = pres.debug_resolved_overlay_lines(mp);
+        chk(geo3.size() == 2u && rect_is(geo3[0], 0, 29, 90, 32) && rect_is(geo3[1], 0, 30, 90, 31),
+            "outline (t=3) and core (t=1) merge separately; outline still drawn first (under the core)");
+
+        // Identical segment, different sub-clips: covered clip dropped at commit; disjoint clips both kept;
+        // partially overlapping clips both kept at commit and unioned at render (overlap blended once).
+        const int32_t c_full[4] = { 0, 0, 100, 96 }, c_left[4] = { 0, 0, 40, 96 }, c_right[4] = { 60, 0, 100, 96 };
+        const int32_t c_a[4] = { 0, 0, 60, 96 }, c_b[4] = { 30, 0, 100, 96 };
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 40.f, 100.f, 40.f, c_left, 1, 0, 255, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(0.f, 40.f, 100.f, 40.f, c_full, 1, 0, 255, 0, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+        chk(pres.recorded_overlay_lines().size() == 1u && pres.recorded_overlay_lines()[0].cx1 == 100,
+            "identical segment whose clip is covered by another identical segment's clip is dropped (any order)");
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 40.f, 100.f, 40.f, c_left, 1, 0, 255, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(0.f, 40.f, 100.f, 40.f, c_right, 1, 0, 255, 0, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+        const auto geo4 = pres.debug_resolved_overlay_lines(mp);
+        chk(pres.recorded_overlay_lines().size() == 2u && geo4.size() == 2u &&
+            rect_is(geo4[0], 0, 40, 40, 41) && rect_is(geo4[1], 60, 40, 100, 41),
+            "identical segment with disjoint sub-clips draws both disjoint pieces");
+        pres.begin_gpu_vp_overlay_capture();
+        pres.record_gpu_overlay_line(0.f, 40.f, 100.f, 40.f, c_a, 1, 0, 255, 0, 255, ov_off);
+        pres.record_gpu_overlay_line(0.f, 40.f, 100.f, 40.f, c_b, 1, 0, 255, 0, 255, ov_off);
+        pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+        const auto geo5 = pres.debug_resolved_overlay_lines(mp);
+        chk(geo5.size() == 1u && rect_is(geo5[0], 0, 40, 100, 41),
+            "identical segment with overlapping sub-clips unions to one span (overlap blended once)");
+    }
+
+    // ---------------- 3. Headless WARP D3D11 readback ----------------
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        auto make_warp_dev = [](ID3D11Device** d, ID3D11DeviceContext** c) -> bool {
+            *d = nullptr; *c = nullptr;
+            HMODULE h11 = LoadLibraryW(L"d3d11.dll");
+            if (!h11) return false;
+            auto fn = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"));
+            if (!fn) return false;
+            const D3D_FEATURE_LEVEL fls[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+            D3D_FEATURE_LEVEL got{};
+            return SUCCEEDED(fn(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 2u,
+                                D3D11_SDK_VERSION, d, &got, c)) && *d && *c;
+        };
+        if (!make_warp_dev(&dev, &ctx)) {
+            std::printf("  [SKIP] PAN-OVERLAY WARP readback: no WARP device\n");
+        } else {
+            D3D11FlipPresenter pres;
+            pres.debug_borrow_device(dev, ctx);
+            GpuViewportFrameParams p{};
+            p.active = true; p.all_surround = true; p.window_off = win_off;
+            p.clip_x0 = 0; p.clip_y0 = 0; p.clip_x1 = 128; p.clip_y1 = 96;
+            p.surround_rgb[0] = 32; p.surround_rgb[1] = 32; p.surround_rgb[2] = 32;
+            const D3D11FlipRect scope{ 0, 0, 128, 96 };
+            constexpr int32_t kW = 128;
+            std::vector<uint32_t> fb;
+            auto R = [&](int32_t x, int32_t y) { return static_cast<int>((fb[static_cast<size_t>(y) * kW + x] >> 16) & 0xFFu); };
+            auto G = [&](int32_t x, int32_t y) { return static_cast<int>((fb[static_cast<size_t>(y) * kW + x] >> 8) & 0xFFu); };
+            auto B = [&](int32_t x, int32_t y) { return static_cast<int>(fb[static_cast<size_t>(y) * kW + x] & 0xFFu); };
+            auto is_bg   = [&](int32_t x, int32_t y) { return std::abs(R(x, y) - 32) <= 2 && std::abs(G(x, y) - 32) <= 2 && std::abs(B(x, y) - 32) <= 2; };
+            auto is_blue = [&](int32_t x, int32_t y) { return R(x, y) <= 2 && G(x, y) <= 2 && B(x, y) >= 253; };
+            auto render = [&]() -> bool { return pres.debug_render_gpu_vp_overlays_to_bgra(p, scope, fb) && fb.size() == 128u * 96u; };
+
+            bool rendered = true;
+            bool t2_ok = true, t1v_ok = true, t3_ok = true, t1_ok = true, int_ok = true, end_ok = true;
+            const float yv[2] = { 50.0f, 50.7f };
+            for (float y : yv) {
+                pres.begin_gpu_vp_overlay_capture();
+                pres.record_gpu_overlay_line(10.0f, y, 54.0f, y, big_clip, 2, 0, 0, 255, 255, win_off);
+                if (!render()) { rendered = false; break; }
+                t2_ok = t2_ok && is_bg(30, 49) && is_blue(30, 50) && is_blue(30, 51) && is_bg(30, 52);
+                pres.begin_gpu_vp_overlay_capture();
+                pres.record_gpu_overlay_line(10.0f, y, 54.0f, y, big_clip, 3, 0, 0, 255, 255, win_off);
+                if (!render()) { rendered = false; break; }
+                t3_ok = t3_ok && is_bg(30, 48) && is_blue(30, 49) && is_blue(30, 50) && is_blue(30, 51) && is_bg(30, 52);
+                pres.begin_gpu_vp_overlay_capture();
+                pres.record_gpu_overlay_line(10.0f, y, 54.0f, y, big_clip, 1, 0, 0, 255, 255, win_off);
+                if (!render()) { rendered = false; break; }
+                t1_ok = t1_ok && is_bg(30, 49) && is_blue(30, 50) && is_bg(30, 51);
+            }
+            if (rendered) {
+                pres.begin_gpu_vp_overlay_capture();
+                pres.record_gpu_overlay_line(20.7f, 5.0f, 20.7f, 40.0f, big_clip, 1, 0, 0, 255, 255, win_off);
+                rendered = render();
+                t1v_ok = rendered && is_bg(19, 20) && is_blue(20, 20) && is_bg(21, 20);
+            }
+            if (rendered) {
+                // DrawOverlayIntLine t=2 at y=40: rows {40, 41}, inclusive end column 30.
+                pres.begin_gpu_vp_overlay_capture();
+                pres.record_gpu_overlay_line(10.0f, 40.0f, 30.0f, 40.0f, big_clip, 2, 0, 0, 255, 255, win_off, true);
+                // DrawOverlayLine t=1 x 10..30 at y=10: end-exclusive, last column 29.
+                pres.record_gpu_overlay_line(10.0f, 10.0f, 30.0f, 10.0f, big_clip, 1, 0, 0, 255, 255, win_off);
+                rendered = render();
+                int_ok = rendered && is_bg(20, 39) && is_blue(20, 40) && is_blue(20, 41) && is_bg(20, 42) &&
+                         is_blue(30, 40) && is_bg(31, 40) && is_blue(10, 40) && is_bg(9, 40);
+                end_ok = rendered && is_blue(10, 10) && is_blue(29, 10) && is_bg(30, 10) && is_bg(9, 10);
+            }
+            chk(rendered, "WARP overlay render + readback");
+            chk(t2_ok, "WARP t=2 at y=50.0 and y=50.7: (30,49) background, (30,50) + (30,51) line, (30,52) background");
+            chk(t3_ok, "WARP t=3 at y=50.0 and y=50.7: rows 49..51 exactly");
+            chk(t1_ok, "WARP t=1 at y=50.0 and y=50.7: row 50 only (floor, never round)");
+            chk(t1v_ok, "WARP t=1 vertical at x=20.7: ONLY column 20");
+            chk(int_ok, "WARP DrawOverlayIntLine t=2 y=40: rows {40, 41}, inclusive end column 30");
+            chk(end_ok, "WARP DrawOverlayLine 10..30: end-exclusive (column 30 untouched)");
+
+            // Diagonal t=1 float vs CSP reference on interior columns.
+            bool diag_ok = false;
+            if (rendered) {
+                pres.begin_gpu_vp_overlay_capture();
+                pres.record_gpu_overlay_line(10.3f, 20.6f, 60.8f, 41.2f, big_clip, 1, 0, 0, 255, 255, win_off);
+                if (render()) {
+                    diag_ok = true;
+                    for (int32_t x = 12; x < 59 && diag_ok; ++x) {
+                        bool found = false;
+                        const int32_t row = csp_float_ref(10.3, 20.6, 60.8, 41.2, 1, x, found);
+                        if (!found) continue;
+                        if (!is_blue(x, row) || !is_bg(x, row - 1) || !is_bg(x, row + 1)) {
+                            std::printf("    WARP diag col %d row %d: %06X above %06X below %06X\n", x, row,
+                                        fb[static_cast<size_t>(row) * kW + x] & 0xFFFFFFu,
+                                        fb[static_cast<size_t>(row - 1) * kW + x] & 0xFFFFFFu,
+                                        fb[static_cast<size_t>(row + 1) * kW + x] & 0xFFFFFFu);
+                            diag_ok = false;
+                        }
+                    }
+                }
+            }
+            chk(diag_ok, "WARP diagonal t=1 hits CSP's exact pixel in every interior column (no +0.5 px shift)");
+
+            // Single-pass alpha: three overlapping translucent border spans blend exactly once.
+            bool alpha_ok = false;
+            pres.begin_gpu_vp_overlay_capture();
+            pres.record_gpu_overlay_line(0.f, 79.7f, 100.f, 79.7f, big_clip, 2, 0, 255, 0, 255, ov_off);
+            pres.record_gpu_overlay_line(20.f, 79.7f, 80.f, 79.7f, big_clip, 2, 0, 255, 0, 255, ov_off);
+            pres.record_gpu_overlay_line(10.f, 79.7f, 90.f, 79.7f, big_clip, 2, 0, 255, 0, 255, ov_off);
+            pres.commit_gpu_overlay_slot(ov_off, 0, 0, 0, 0, 128, 96, 75, win_off);
+            if (render()) {
+                const int a = static_cast<int>((255u * 75u) >> 8);
+                const int g_exp = (32 * (255 - a) + 255 * a + 127) / 255;
+                const int g_mid = G(50, 80), g_edge = G(5, 80), g_top = G(50, 79);
+                alpha_ok = std::abs(g_mid - g_exp) <= 2 && std::abs(g_edge - g_exp) <= 2 && std::abs(g_top - g_exp) <= 2 &&
+                           is_bg(50, 78) && is_bg(50, 81) && is_bg(100, 80) && G(99, 80) == g_mid;
+                if (!alpha_ok) {
+                    std::printf("    single-pass alpha: expected G~%d got mid=%d edge=%d top=%d\n", g_exp, g_mid, g_edge, g_top);
+                }
+            }
+            chk(alpha_ok, "WARP overlapping translucent guide spans (alpha 75/256) blend ONCE (no 2x-4x darkening)");
+            pres.debug_unborrow_device();
+            ctx->Release();
+            dev->Release();
+        }
+    }
+
+    // ---------------- 4. Held-still deferred-tile convergence gate ----------------
+    {
+        DeferredConvergenceState st{};
+        const uint64_t t0 = 100000ULL;
+        chk(should_request_deferred_convergence(st, true, true, false, true, 0u, false, false, t0) && st.retries == 1u,
+            "fires on has_missing_content (35 ms streaming deadline hit)");
+        chk(!should_request_deferred_convergence(st, true, false, false, true, 0u, false, false, t0 + 5ULL) && st.pending,
+            "rate-limited inside 16 ms: no post, request kept pending");
+        chk(!should_flush_pending_convergence(st, true, t0 + 10ULL), "pending flush waits for the interval");
+        chk(should_flush_pending_convergence(st, true, t0 + 17ULL) && !st.pending && st.retries == 2u,
+            "idle tick posts the pending request once the interval elapsed (still held)");
+        DeferredConvergenceState sd{};
+        chk(should_request_deferred_convergence(sd, true, true, false, false, 3u, false, false, t0),
+            "fires on deferred lazy materialization (mat_deferred > 0)");
+        DeferredConvergenceState sc{};
+        uint32_t posted = 0u;
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            if (should_request_deferred_convergence(sc, true, i == 0u, false, true, 0u, false, false, t0 + 20ULL * i)) ++posted;
+        }
+        chk(posted == kConvergeMaxRetries && sc.capped, "retry cap: at most 6 follow-up invalidates per held-still gesture");
+        chk(should_request_deferred_convergence(sc, true, true, false, true, 0u, false, false, t0 + 400ULL) && sc.retries == 1u && !sc.capped,
+            "a new transform / frame resets the retry budget");
+        DeferredConvergenceState sp{};
+        chk(!should_request_deferred_convergence(sp, true, true, false, true, 0u, true, false, t0) &&
+            !should_request_deferred_convergence(sp, true, true, false, true, 0u, false, true, t0) && sp.retries == 0u,
+            "refuses when the page pool or prefix memo is exhausted (no repaint spin)");
+        DeferredConvergenceState se{};
+        se.retries = 4u;
+        chk(!should_request_deferred_convergence(se, true, false, true, false, 0u, false, false, t0) && se.retries == 0u,
+            "exact complete frame: no post and retry counter resets");
+        DeferredConvergenceState sn{};
+        chk(!should_request_deferred_convergence(sn, false, true, false, true, 0u, false, false, t0),
+            "refuses outside PanZoom / Scrub (Playback / LiveBrush repaint on their own)");
+        sn.pending = true;
+        chk(!should_flush_pending_convergence(sn, false, t0 + 100ULL) && !sn.pending, "released button drops a pending request");
+    }
+
+    // ---------------- 5. Space / viewport-tool navigation is never a live edit ----------------
+    {
+        Timeline3DState pan;
+        pan.set_space_hint(true);
+        pan.on_lmb_down_with_nav(true);
+        chk(!pan.is_actively_drawing_non_playback(), "Space+LMB pan: no live-edit bypass");
+        Timeline3DState zm;
+        zm.set_space_hint(true);
+        zm.on_lmb_down_with_nav(true);
+        zm.mark_vp_nav_active(70ULL);
+        chk(!zm.is_actively_drawing_non_playback(), "Space+Ctrl+LMB zoom / Space+Shift+LMB rotate: no live-edit bypass");
+        Timeline3DState rel;
+        rel.set_space_hint(true);
+        rel.on_lmb_down_with_nav(true);
+        rel.set_space_hint(false);
+        chk(!rel.is_actively_drawing_non_playback(), "Space released before LMB up: latch holds until LMB up");
+        rel.set_lmb_hint(false);
+        chk(!rel.space_nav_lmb_hold.load() && !rel.is_actively_drawing_non_playback(), "LMB up clears the navigation latch");
+        rel.on_lmb_down_with_nav(false);
+        chk(rel.is_actively_drawing_non_playback(), "next plain LMB drag (no Space) counts as live again");
+        Timeline3DState hand;
+        hand.on_lmb_down_with_nav(false);
+        hand.mark_vp_nav_active(120ULL);
+        chk(!hand.is_actively_drawing_non_playback(), "Hand / Rotate / Zoom tool drag (mark_vp_nav_active) is not a live edit");
+        hand.mark_vp_nav_active(10ULL, GetTickCount64() - 1000ULL);
+        chk(hand.is_actively_drawing_non_playback(), "expired viewport-nav grace: held LMB counts as live again");
+        Timeline3DState gizmo;
+        gizmo.on_lmb_down_with_nav(false);
+        chk(gizmo.is_actively_drawing_non_playback(), "genuine LMB 3D gizmo / camera drag still bypasses");
+        Timeline3DState brush;
+        brush.on_brush_mouse_down();
+        brush.set_space_hint(true);
+        chk(brush.is_actively_drawing_non_playback(), "brush stroke with an accidental Space tap still bypasses");
+        brush.on_brush_mouse_up();
+        Timeline3DState clr;
+        clr.set_space_hint(true);
+        clr.on_lmb_down_with_nav(true);
+        clr.mark_vp_nav_active(500ULL);
+        clr.clear_nav_hints();
+        chk(!clr.space_down_hint.load() && !clr.space_nav_lmb_hold.load() && !clr.is_vp_nav_active(),
+            "focus loss / cancel clears every navigation hint");
+    }
+
+    if (fails == 0) std::printf("  [PASS] Pan/Rotate overlay parity, single-pass guides, convergence, nav bypass\n");
+    return fails;
+}
+// END run_pan_rotate_overlay_nav_tests
+
 static int report_suite_fails(const char* suite, int n) {
     if (n != 0) std::printf("  [SUITE FAIL] %s: %d failure(s)\n", suite, n);
     return n;
@@ -35250,6 +35704,13 @@ int main(int argc, char** argv) {
             pool.shutdown();
             return fm == 0 ? 0 : 1;
         }
+        if (std::strcmp(argv[i], "--pan-overlay") == 0) { // GPU pan/rotate overlay parity + convergence + nav suite alone
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fpo = report_suite_fails("run_pan_rotate_overlay_nav_tests", run_pan_rotate_overlay_nav_tests());
+            std::printf(fpo == 0 ? "ALL PAN/ROTATE OVERLAY + NAV TESTS PASSED\n" : "PAN/ROTATE OVERLAY + NAV: %d failures\n", fpo);
+            pool.shutdown();
+            return fpo == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--e82-pose3d") == 0) { // Engine 82 pose-keyed 3D cache suite alone (P1-P23 + P3b)
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fp = report_suite_fails("run_e82_pose3d_tests", run_e82_pose3d_tests());
@@ -35350,6 +35811,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_gpu_viewport_areabox_quality_tests", run_gpu_viewport_areabox_quality_tests());
     fails += report_suite_fails("run_scrub_playback_3d_vram_lag_tests", run_scrub_playback_3d_vram_lag_tests());
     fails += report_suite_fails("run_rotate_double_tap_reset_tests", run_rotate_double_tap_reset_tests());
+    fails += report_suite_fails("run_pan_rotate_overlay_nav_tests", run_pan_rotate_overlay_nav_tests());
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);
         pool.shutdown();
