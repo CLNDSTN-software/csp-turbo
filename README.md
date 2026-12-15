@@ -4,6 +4,8 @@ Performance accelerator and workflow plugin for Clip Studio Paint `5.2.1.0` on W
 
 CSP-Turbo loads from Clip Studio Paint's plugin folder as a single reversible runtime DLL and never modifies `CLIPStudioPaint.exe` on disk. Before attaching any hook, it checks the host binary's SHA-256 hash against an embedded version map and falls back to stock Clip Studio Paint if the binary does not match.
 
+**All `.clip` project files are safe.** CSP-Turbo does not write to or modify `.clip` project files. It affects only the running Clip Studio Paint app and its renderer, adds no custom data to saved projects, and keeps all plugin settings, backups, and logs separate in `%LOCALAPPDATA%\CSP-Turbo\`.
+
 [Install](#installation) | [Performance](#performance-metrics) | [Features](#features) | [Requirements](#system-requirements) | [Shortcuts & panels](#keyboard-shortcuts-and-panels) | [Build & docs](#documentation-and-building-from-source) | [Safety](#safety-and-privacy)
 
 > [!WARNING]
@@ -171,7 +173,7 @@ All settings live in **Window -> CSP Turbo** (`Ctrl+Alt+T`). Open any category b
 
 - **Command Bar Groups:** Save and switch between multiple Command Bar presets from a native pill dropdown or hotkey while keeping your stock default Command Bar protected and restored in Stock Mode.
 - **Side-by-side panel docking:** Drag a docked palette onto the left or right edge of another docked palette to dock them side by side with a draggable vertical resize divider, including recursive nested splits and bottom-panel vertical splits. Honors Clip Studio Paint's **Fix width/height of palette dock** and survives workspace loads and Stock Mode toggles cleanly.
-- **Double-Tap Header Bar to Collapse Dock (experimental):** Double-tap the header bar of a left, right, or bottom palette dock (or its collapsed side strip) with mouse, Wintab stylus, or Windows Ink to collapse or expand it using Clip Studio Paint's native chevron actions, without affecting dock dragging or floating panels.
+- **Double-Tap Header Bar to Collapse Dock (experimental):** Double-tap the header bar of a left, right, or bottom palette dock, a collapsed thin strip, or the empty icon strip of a semi-collapsed dock with mouse, Wintab stylus, or Windows Ink to collapse or expand it using Clip Studio Paint's native actions. Choose **Fully collapsed (thin bar)** or **Semi-collapsed (icon strip)** under **Collapse to** without affecting dock dragging or floating panels.
 - **Tapping Alt does not open the menu (experimental):** Tapping or releasing `Alt` (for example after the Alt eyedropper, an Alt+drag brush resize, or an Alt+click) no longer activates Clip Studio Paint's top menu row (`File`, `Edit`, and so on), flashes menu underlines, or leaves keyboard focus stuck in menu mode, so your next shortcut works right away. Alt shortcuts, the Alt eyedropper, `Alt+F4`, `Alt+Space`, `F10`, and clicking the menu bar work as before. Find it under **Window -> CSP Turbo -> General -> Hotkeys**.
 
 </details>
@@ -329,10 +331,11 @@ py -3 .\scripts\verify_csp_turbo_dll.py
 
 ## Safety and privacy
 
+- **All `.clip` project files are safe:** CSP-Turbo does not write to or modify `.clip` project files. It affects only the running Clip Studio Paint app and its renderer, adds no custom data to saved projects, and stores all plugin data separately in `%LOCALAPPDATA%\CSP-Turbo\`. When you save a project, Clip Studio Paint writes the standard `.clip` format with bit-for-bit identical output, and Time-Travel recovery always writes to a new `.clip` copy rather than overwriting your original file.
 - **Offline only:** CSP-Turbo makes zero network connections and collects zero telemetry.
 - **Bug report logs stay on your PC:** The **Bug Reports & Logs** recorder lives only in memory. A `.txt` file is written only when you click **Save log...**, only where you choose, and with usernames, local paths, and artwork file names redacted automatically.
 - **OS-only imports and strict W^X:** Release builds link only standard Windows system DLLs, strip developer profiler and subprocess APIs, embed `VS_VERSION_INFO` metadata with a valid PE checksum, and lock hook trampolines to `PAGE_EXECUTE_READ`.
-- **Non-destructive with crash-loop protection:** `CLIPStudioPaint.exe` is never modified on disk, Time-Travel recovery always writes to a new `.clip` copy, and a crash within 15 seconds of launch causes the next startup to skip hooks automatically.
+- **Non-destructive with crash-loop protection:** `CLIPStudioPaint.exe` is never modified on disk, and a crash within 15 seconds of launch causes the next startup to skip hooks automatically.
 
 <details>
 <summary><strong>Windows Defender and antivirus false positives</strong></summary>
