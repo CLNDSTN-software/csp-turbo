@@ -347,6 +347,8 @@ public:
     // Simulates a checkbox click exactly like WM_LBUTTONDOWN does (toggle_checkbox).
     void test_toggle_checkbox(int widget_id) { toggle_checkbox(static_cast<WidgetId>(widget_id)); }
     static constexpr int test_widget_id_disable_alt_menu() noexcept { return kWChkExpDisableAltMenu; }
+    static constexpr int test_widget_id_smart_fill_freehand_dam() noexcept { return kWChkSmartFillFreehandDam; }
+    static constexpr int test_section_id_smart_fill() noexcept { return kWSecSmartFill; }
     static constexpr int test_widget_id_last_bug_log() noexcept { return kWLblBugLogStatus; }
     static constexpr int test_section_id_gen_hotkeys() noexcept { return kWSecGenHotkeys; }
     // Simulates a click on the section header exactly like WM_LBUTTONDOWN does (XOR of the section bit).
@@ -1791,6 +1793,9 @@ private:
         // v1.0.4 Experimental (General / Hotkeys): Disable Alt Menu Activation
         // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
         kWChkExpDisableAltMenu,
+        // v1.0.4 Experimental (Tools / Smart Fill): free-draw gap dam lines
+        // (control id appended strictly at end -- no TurboFeaturesPanel member added, zero ABI impact)
+        kWChkSmartFillFreehandDam,
     };
 
     enum EditId : int {
@@ -2414,6 +2419,8 @@ private:
                         if (ext.smart_fill_gap_suggestions != 0u) {
                             add_dd_row(L"Detect gaps up to", kWDdSmartLeakMaxGap, kx, kw);
                         }
+                        add_chk(kWChkSmartFillFreehandDam, L"Free-draw dam lines", kx, y, kw, true /* experimental */); y += 20;
+                        add_help(L"Shift+drag follows your stroke. Turn off for straight dam lines.", kx, y, kw, 22, 6);
                         add_box(ix + 5, ky0, ix + 6, std::max(ky0 + 2, y - 4));
                         y += 4;
                     }
@@ -3096,6 +3103,7 @@ private:
             case kWChkExpTlViewMemory: return live_ext().exp_remember_timeline_view;
             case kWChkExpSmartFillRetroUnfill: return live_ext().exp_smart_fill_retro_unfill;
             case kWChkSmartFillGapSuggestions: return live_ext().smart_fill_gap_suggestions != 0u;
+            case kWChkSmartFillFreehandDam:    return live_ext().smart_fill_freehand_dam != 0;
             case kWChkExpSmartFillQuickUnfill: return live_ext().exp_smart_fill_quick_unfill;
             case kWChkExpLayerSelectPopup:     return live_ext().exp_layer_select_popup;
             case kWChkExpCmdBarGroups:         return live_ext().exp_command_bar_groups;
@@ -3293,6 +3301,7 @@ private:
             case kWChkExpTlViewMemory: if (auto* e = live_ext_mut()) e->exp_remember_timeline_view = !e->exp_remember_timeline_view; break;
             case kWChkExpSmartFillRetroUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_retro_unfill = !e->exp_smart_fill_retro_unfill; break;
             case kWChkSmartFillGapSuggestions: if (auto* e = live_ext_mut()) e->smart_fill_gap_suggestions = (e->smart_fill_gap_suggestions != 0u) ? 0u : 1u; break;
+            case kWChkSmartFillFreehandDam:    if (auto* e = live_ext_mut()) e->smart_fill_freehand_dam = e->smart_fill_freehand_dam ? 0 : 1; break;
             case kWChkExpSmartFillQuickUnfill: if (auto* e = live_ext_mut()) e->exp_smart_fill_quick_unfill = !e->exp_smart_fill_quick_unfill; break;
             case kWChkExpLayerSelectPopup:     if (auto* e = live_ext_mut()) e->exp_layer_select_popup = !e->exp_layer_select_popup; break;
             case kWChkExpCmdBarGroups:         if (auto* e = live_ext_mut()) e->exp_command_bar_groups = !e->exp_command_bar_groups; break;

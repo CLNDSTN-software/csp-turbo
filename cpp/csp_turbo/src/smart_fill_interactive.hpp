@@ -128,14 +128,23 @@ enum class SmartFillOpKind : uint8_t {
     Open = 2, // Virtual opening (Let Through)
 };
 
+// Canvas-space point of a free-draw (Shift+drag) gap dam stroke.
+struct SmartFillDamPt {
+    double x = 0.0;
+    double y = 0.0;
+};
+
 struct SmartFillVirtualOp {
     SmartFillOpKind kind = SmartFillOpKind::Dam;
-    double ax = 0.0, ay = 0.0;
-    double bx = 0.0, by = 0.0;
-    double pin_x = 0.0, pin_y = 0.0;
-    double dir_x = 1.0, dir_y = 0.0;
+    double ax = 0.0, ay = 0.0;          // polyline: first point
+    double bx = 0.0, by = 0.0;          // polyline: last point
+    double pin_x = 0.0, pin_y = 0.0;    // polyline: point at half arc length (the ring sits on the curve)
+    double dir_x = 1.0, dir_y = 0.0;    // polyline: outward (far) unit normal at the pin = side_sign * m_mid
     bool   upgraded_seal = false;
     std::vector<SmartFillPixelCoord> cells;
+    // v1.0.4 free-draw dam (appended). Empty polyline = straight segment, exactly as before.
+    std::vector<SmartFillDamPt> polyline;   // >= 3 points when used
+    int8_t side_sign = 0;                   // +1 far = left normal of travel, -1 far = right, 0 = straight op
 };
 
 struct SmartFillHistSnap {
@@ -283,6 +292,929 @@ inline std::vector<SmartFillPixelCoord> smart_fill_centerline_dam_cells(
     }
     return out;
 }
+
+// ============================================================================
+// Free-draw gap dam (v1.0.4): polyline geometry, watertight one-sided polyline
+// rasterizer, drag capture and release-time simplification. Pure and headless-testable.
+// ============================================================================
+
+struct SmartFillPolySide {
+    double   dist = 1e30;   // distance to the nearest point of the polyline
+    int      sign = 0;      // +1 = left of travel (m = (-uy, ux) side), -1 = right
+    uint32_t seg  = 0;      // nearest segment index (into the input points)
+    double   arc  = 0.0;    // arc length of the nearest point
+};
+
+namespace sf_poly_detail {
+
+// Side (+1 left / -1 right) of a point (qx, qy) relative to vertex v whose nearest feature is v.
+// Such points lie in the vertex normal cone = outside of the turn. Collinear / reversal: line side of ua.
+inline int joint_lr_sign(double uax, double uay, double ubx, double uby, double qx, double qy) noexcept {
+    const double turn = uax * uby - uay * ubx;
+    if (std::fabs(turn) < 1e-9) {
+        return (uax * qy - uay * qx) >= 0.0 ? +1 : -1;
+    }
+    return (turn > 0.0) ? -1 : +1;
+}
+
+struct ClipPoly {
+    double x[12]{};
+    double y[12]{};
+    int    n = 0;
+};
+
+// Sutherland-Hodgman clip of a convex polygon by { q : (q - v) . o <= 0 }.
+inline void clip_halfplane(const ClipPoly& in, ClipPoly& out, double vx, double vy, double ox, double oy) noexcept {
+    out.n = 0;
+    for (int i = 0; i < in.n; ++i) {
+        const int j = (i + 1 == in.n) ? 0 : i + 1;
+        const double di = (in.x[i] - vx) * ox + (in.y[i] - vy) * oy;
+        const double dj = (in.x[j] - vx) * ox + (in.y[j] - vy) * oy;
+        const bool ii = (di <= 0.0);
+        const bool ij = (dj <= 0.0);
+        if (ii && out.n < 12) {
+            out.x[out.n] = in.x[i];
+            out.y[out.n] = in.y[i];
+            ++out.n;
+        }
+        if (ii != ij && out.n < 12) {
+            const double t = di / (di - dj);
+            out.x[out.n] = in.x[i] + (in.x[j] - in.x[i]) * t;
+            out.y[out.n] = in.y[i] + (in.y[j] - in.y[i]) * t;
+            ++out.n;
+        }
+    }
+}
+
+inline double poly_area(const ClipPoly& p) noexcept {
+    if (p.n < 3) return 0.0;
+    double a = 0.0;
+    for (int i = 0; i < p.n; ++i) {
+        const int j = (i + 1 == p.n) ? 0 : i + 1;
+        a += p.x[i] * p.y[j] - p.x[j] * p.y[i];
+    }
+    return 0.5 * std::fabs(a);
+}
+
+// Liang-Barsky: true when segment (ax,ay)-(bx,by) crosses the OPEN pixel square [x,x+1]x[y,y+1]
+// with positive length (a segment running exactly along a pixel edge or through a corner does not count).
+inline bool segment_hits_open_square(double ax, double ay, double bx, double by, int32_t x, int32_t y) noexcept {
+    const double dx = bx - ax;
+    const double dy = by - ay;
+    const double x0 = static_cast<double>(x);
+    const double y0 = static_cast<double>(y);
+    double t0 = 0.0;
+    double t1 = 1.0;
+    const double p[4] = { -dx, dx, -dy, dy };
+    const double q[4] = { ax - x0, x0 + 1.0 - ax, ay - y0, y0 + 1.0 - ay };
+    for (int k = 0; k < 4; ++k) {
+        if (p[k] == 0.0) {
+            if (q[k] < 0.0) return false;
+            continue;
+        }
+        const double r = q[k] / p[k];
+        if (p[k] < 0.0) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+    }
+    if ((t1 - t0) * std::hypot(dx, dy) <= 1e-9) return false;
+    const double tm = 0.5 * (t0 + t1);
+    const double mx = ax + dx * tm;
+    const double my = ay + dy * tm;
+    return mx > x0 + 1e-9 && mx < x0 + 1.0 - 1e-9 && my > y0 + 1e-9 && my < y0 + 1.0 - 1e-9;
+}
+
+inline double point_seg_dist(double px, double py, double ax, double ay, double bx, double by) noexcept {
+    const double dx = bx - ax;
+    const double dy = by - ay;
+    const double l2 = dx * dx + dy * dy;
+    double t = 0.0;
+    if (l2 > 1e-18) t = std::clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0, 1.0);
+    return std::hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
+} // namespace sf_poly_detail
+
+inline double smart_fill_polyline_length(const SmartFillDamPt* pts, size_t n_pts) noexcept {
+    double s = 0.0;
+    if (!pts) return s;
+    for (size_t i = 0; i + 1 < n_pts; ++i) {
+        s += std::hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+    }
+    return s;
+}
+
+// Point and unit tangent at arc length s (clamped to [0, length]).
+inline void smart_fill_polyline_at(const SmartFillDamPt* pts, size_t n_pts, double s,
+                                   double& x, double& y, double& ux, double& uy) noexcept {
+    x = 0.0; y = 0.0; ux = 1.0; uy = 0.0;
+    if (!pts || n_pts == 0) return;
+    x = pts[0].x;
+    y = pts[0].y;
+    double acc = 0.0;
+    for (size_t i = 0; i + 1 < n_pts; ++i) {
+        const double dx = pts[i + 1].x - pts[i].x;
+        const double dy = pts[i + 1].y - pts[i].y;
+        const double len = std::hypot(dx, dy);
+        if (len < 1e-12) continue;
+        ux = dx / len;
+        uy = dy / len;
+        if (s <= acc + len) {
+            const double t = std::clamp(s - acc, 0.0, len);
+            x = pts[i].x + ux * t;
+            y = pts[i].y + uy * t;
+            return;
+        }
+        acc += len;
+        x = pts[i + 1].x;
+        y = pts[i + 1].y;
+    }
+}
+
+// Nearest-feature side of point q: sign +1 = left (m side), -1 = right. O(n).
+// Interior of a segment: line side. Joint: outside of the turn. Free end: the end segment's line side.
+inline SmartFillPolySide smart_fill_polyline_side(const SmartFillDamPt* pts, size_t n_pts, double qx, double qy) noexcept {
+    SmartFillPolySide best{};
+    if (!pts || n_pts == 0) return best;
+    double best_d2 = 1e300;
+    double cum = 0.0;
+    bool   has_prev = false;
+    double pux = 1.0, puy = 0.0;
+    for (size_t i = 0; i + 1 < n_pts; ++i) {
+        const double dx = pts[i + 1].x - pts[i].x;
+        const double dy = pts[i + 1].y - pts[i].y;
+        const double len = std::hypot(dx, dy);
+        if (len < 1e-9) continue;
+        const double ux = dx / len;
+        const double uy = dy / len;
+        const double rx = qx - pts[i].x;
+        const double ry = qy - pts[i].y;
+        const double t  = rx * ux + ry * uy;
+        const double tc = std::clamp(t, 0.0, len);
+        const double ex = rx - ux * tc;
+        const double ey = ry - uy * tc;
+        const double d2 = ex * ex + ey * ey;
+        if (d2 < best_d2) {
+            int s = 0;
+            if (tc > 0.0 && tc < len) {
+                s = (ux * ry - uy * rx) >= 0.0 ? +1 : -1;
+            } else if (tc <= 0.0) {
+                s = has_prev ? sf_poly_detail::joint_lr_sign(pux, puy, ux, uy, rx, ry)
+                             : ((ux * ry - uy * rx) >= 0.0 ? +1 : -1);
+            } else {
+                const double vx = qx - pts[i + 1].x;
+                const double vy = qy - pts[i + 1].y;
+                bool found = false;
+                for (size_t j = i + 1; j + 1 < n_pts; ++j) {
+                    const double ndx = pts[j + 1].x - pts[j].x;
+                    const double ndy = pts[j + 1].y - pts[j].y;
+                    const double nl  = std::hypot(ndx, ndy);
+                    if (nl < 1e-9) continue;
+                    s = sf_poly_detail::joint_lr_sign(ux, uy, ndx / nl, ndy / nl, vx, vy);
+                    found = true;
+                    break;
+                }
+                if (!found) s = (ux * vy - uy * vx) >= 0.0 ? +1 : -1;
+            }
+            best_d2   = d2;
+            best.dist = std::sqrt(d2);
+            best.sign = s;
+            best.seg  = static_cast<uint32_t>(i);
+            best.arc  = cum + tc;
+        }
+        cum += len;
+        has_prev = true;
+        pux = ux;
+        puy = uy;
+    }
+    if (best_d2 == 1e300) {
+        best.dist = std::hypot(qx - pts[0].x, qy - pts[0].y);
+        best.sign = +1;
+    }
+    return best;
+}
+
+// Exact near-side area of pixel [x,x+1)x[y,y+1) at a joint with vertex v and outward unit normals oa, ob:
+// near = Ha intersect Hb (is_union = false) or Ha union Hb (true), Hk = { q : (q - v) . ok <= 0 }.
+inline double smart_fill_pixel_joint_near_area(double x, double y, double vx, double vy,
+                                               double oax, double oay, double obx, double oby, bool is_union) noexcept {
+    sf_poly_detail::ClipPoly sq{};
+    sq.n = 4;
+    sq.x[0] = x;       sq.y[0] = y;
+    sq.x[1] = x + 1.0; sq.y[1] = y;
+    sq.x[2] = x + 1.0; sq.y[2] = y + 1.0;
+    sq.x[3] = x;       sq.y[3] = y + 1.0;
+    sf_poly_detail::ClipPoly a{}, ab{};
+    sf_poly_detail::clip_halfplane(sq, a, vx, vy, oax, oay);
+    sf_poly_detail::clip_halfplane(a, ab, vx, vy, obx, oby);
+    const double a_ab = sf_poly_detail::poly_area(ab);
+    if (!is_union) return std::clamp(a_ab, 0.0, 1.0);
+    sf_poly_detail::ClipPoly b{};
+    sf_poly_detail::clip_halfplane(sq, b, vx, vy, obx, oby);
+    return std::clamp(sf_poly_detail::poly_area(a) + sf_poly_detail::poly_area(b) - a_ab, 0.0, 1.0);
+}
+
+struct SmartFillPolyDamStats {
+    uint32_t cells = 0, solid = 0, strip_exact1 = 0, strip_exact2 = 0, strip_sampled = 0;
+    uint32_t seal_added = 0, flank_added = 0;      // Pass C additions (expected 0 on sane strokes)
+};
+
+namespace sf_poly_detail {
+
+struct PolySeg {
+    double px = 0.0, py = 0.0;   // start vertex
+    double ux = 1.0, uy = 0.0;   // unit tangent
+    double len = 0.0;
+    double ox = 0.0, oy = 1.0;   // outward (far) unit normal = side_sign * (-uy, ux)
+    double depth = 2.6;          // max(far_depth, half_ext + 2)
+};
+
+struct PolyCell {
+    double   d2    = 1e300;      // squared distance to the nearest feature
+    uint32_t seg   = UINT32_MAX; // nearest segment
+    uint32_t hit[3]{};           // segments crossing the open square (index order)
+    int8_t   sign  = 0;          // +1 far, -1 near
+    uint8_t  flags = 0;          // bit0: emitted, bit1: hit overflow, bit2: far end tail, bit3: nearest is a free end
+    uint8_t  n_hit = 0;
+    uint8_t  mode  = 0;          // emitted mode
+};
+
+// Sparse 32x32 tiles allocated on demand (cost follows arc length, not bounding box).
+class PolyCellGrid {
+public:
+    static constexpr int32_t kShift = 5;
+    static constexpr int32_t kSize  = 32;
+
+    PolyCell* get(int32_t x, int32_t y, bool create) {
+        const int32_t tx = x >> kShift;
+        const int32_t ty = y >> kShift;
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ty)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(tx));
+        uint32_t ti = UINT32_MAX;
+        if (has_last_ && key == last_key_) {
+            ti = last_idx_;
+        } else {
+            auto it = index_.find(key);
+            if (it != index_.end()) {
+                ti = it->second;
+            } else if (create) {
+                ti = static_cast<uint32_t>(tiles_.size());
+                tiles_.emplace_back(static_cast<size_t>(kSize * kSize));
+                tile_x_.push_back(tx);
+                tile_y_.push_back(ty);
+                index_.emplace(key, ti);
+            } else {
+                return nullptr;
+            }
+            last_key_ = key;
+            last_idx_ = ti;
+            has_last_ = true;
+        }
+        return &tiles_[ti][static_cast<size_t>(y - (ty << kShift)) * kSize + static_cast<size_t>(x - (tx << kShift))];
+    }
+
+    size_t tile_count() const noexcept { return tiles_.size(); }
+    int32_t tile_x(size_t i) const noexcept { return tile_x_[i]; }
+    int32_t tile_y(size_t i) const noexcept { return tile_y_[i]; }
+    std::vector<PolyCell>& tile(size_t i) noexcept { return tiles_[i]; }
+
+private:
+    std::vector<std::vector<PolyCell>>     tiles_;
+    std::vector<int32_t>                   tile_x_, tile_y_;
+    std::unordered_map<uint64_t, uint32_t> index_;
+    uint64_t last_key_ = 0ULL;
+    uint32_t last_idx_ = 0u;
+    bool     has_last_ = false;
+};
+
+} // namespace sf_poly_detail
+
+// Watertight one-sided virtual dam along a polyline (free-draw Shift+drag gap line).
+// side_sign: +1 -> far (blocked) side is the left normal m = (-uy, ux) of travel; -1 -> the right.
+// One nearest-feature signed-distance pass on a sparse scratch grid (round convex joins, exact union area at
+// concave joins, zero near-side solid bite, far-side end anchor tails) plus an unconditional 4-connected
+// supercover seal. Output cells are unique per pixel and clipped to [min_x, max_x) x [min_y, max_y).
+inline std::vector<SmartFillPixelCoord> smart_fill_centerline_polyline_dam_cells(
+    const SmartFillDamPt* pts, size_t n_pts, int side_sign,
+    double far_depth, double end_extra,
+    int32_t min_x, int32_t min_y, int32_t max_x, int32_t max_y,
+    SmartFillPolyDamStats* stats = nullptr
+) {
+    using namespace sf_poly_detail;
+    SmartFillPolyDamStats st{};
+    std::vector<SmartFillPixelCoord> out;
+    if (!pts || n_pts < 2 || min_x >= max_x || min_y >= max_y) {
+        if (stats) *stats = st;
+        return out;
+    }
+    const double sigma = (side_sign < 0) ? -1.0 : 1.0;
+
+    // Clean consecutive duplicates; build per-segment geometry.
+    std::vector<SmartFillDamPt> v;
+    v.reserve(n_pts);
+    for (size_t i = 0; i < n_pts; ++i) {
+        if (!std::isfinite(pts[i].x) || !std::isfinite(pts[i].y)) continue;
+        if (!v.empty() && std::hypot(pts[i].x - v.back().x, pts[i].y - v.back().y) < 1e-6) continue;
+        v.push_back(pts[i]);
+    }
+    if (v.size() < 2) {
+        const SmartFillDamPt p = v.empty() ? pts[0] : v[0];
+        out = smart_fill_centerline_dam_cells(p.x, p.y, p.x, p.y, 0.0, 1.0, far_depth, end_extra,
+                                              min_x, min_y, max_x, max_y);
+        st.cells = static_cast<uint32_t>(out.size());
+        if (stats) *stats = st;
+        return out;
+    }
+    if (v.size() == 2) {
+        // Two-point case: bit-identical to the straight dam.
+        const double dx = v[1].x - v[0].x;
+        const double dy = v[1].y - v[0].y;
+        const double len = std::hypot(dx, dy);
+        const double mx = -dy / len;
+        const double my =  dx / len;
+        out = smart_fill_centerline_dam_cells(v[0].x, v[0].y, v[1].x, v[1].y, sigma * mx, sigma * my,
+                                              far_depth, end_extra, min_x, min_y, max_x, max_y);
+        st.cells = static_cast<uint32_t>(out.size());
+        for (const auto& c : out) if (c.mode == 1u) ++st.solid;
+        if (stats) *stats = st;
+        return out;
+    }
+
+    const size_t ns = v.size() - 1u;
+    std::vector<PolySeg> segs(ns);
+    for (size_t i = 0; i < ns; ++i) {
+        PolySeg& s = segs[i];
+        const double dx = v[i + 1].x - v[i].x;
+        const double dy = v[i + 1].y - v[i].y;
+        s.len = std::hypot(dx, dy);
+        s.px = v[i].x;
+        s.py = v[i].y;
+        s.ux = dx / s.len;
+        s.uy = dy / s.len;
+        s.ox = sigma * -s.uy;
+        s.oy = sigma *  s.ux;
+        const double half_ext = 0.5 * (std::fabs(s.ox) + std::fabs(s.oy));
+        s.depth = std::max(far_depth, half_ext + 2.0);
+    }
+    // Joint wedge sign per vertex: +1 far ("convex": far side opens a wedge), -1 near ("concave"), 0 collinear/end.
+    std::vector<int8_t> w(ns + 1u, 0);
+    std::vector<uint8_t> reversal(ns + 1u, 0u);
+    for (size_t k = 1; k < ns; ++k) {
+        const double turn = segs[k - 1].ux * segs[k].uy - segs[k - 1].uy * segs[k].ux;
+        const double dot  = segs[k - 1].ux * segs[k].ux + segs[k - 1].uy * segs[k].uy;
+        if (std::fabs(turn) < 1e-9) {
+            w[k] = 0;
+            reversal[k] = (dot < 0.0) ? 1u : 0u;
+        } else {
+            w[k] = (sigma * turn < 0.0) ? int8_t(+1) : int8_t(-1);
+        }
+    }
+    const double eff_end = std::max(0.5, end_extra);
+
+    PolyCellGrid grid;
+
+    // ---- Pass A: nearest feature + hits (per segment capsule) ----
+    for (size_t i = 0; i < ns; ++i) {
+        const PolySeg& s = segs[i];
+        const bool first = (i == 0);
+        const bool last  = (i + 1 == ns);
+        const double lo  = first ? -eff_end : 0.0;
+        const double hi  = last ? s.len + eff_end : s.len;
+        const double hlo = first ? -0.5 : 0.0;
+        const double hhi = last ? s.len + 0.5 : s.len;
+        const double R   = s.depth + 1.0;
+        const double R2  = R * R;
+        const double ax = s.px + s.ux * lo, ay = s.py + s.uy * lo;
+        const double bx = s.px + s.ux * hi, by = s.py + s.uy * hi;
+        const double hax = s.px + s.ux * hlo, hay = s.py + s.uy * hlo;
+        const double hbx = s.px + s.ux * hhi, hby = s.py + s.uy * hhi;
+        const int32_t x0 = std::max(min_x, static_cast<int32_t>(std::floor(std::min(ax, bx) - R - 1.0)));
+        const int32_t x1 = std::min(max_x - 1, static_cast<int32_t>(std::ceil(std::max(ax, bx) + R + 1.0)));
+        const int32_t y0 = std::max(min_y, static_cast<int32_t>(std::floor(std::min(ay, by) - R - 1.0)));
+        const int32_t y1 = std::min(max_y - 1, static_cast<int32_t>(std::ceil(std::max(ay, by) + R + 1.0)));
+        for (int32_t y = y0; y <= y1; ++y) {
+            const double cy = static_cast<double>(y) + 0.5 - s.py;
+            for (int32_t x = x0; x <= x1; ++x) {
+                const double cx = static_cast<double>(x) + 0.5 - s.px;
+                const double t  = cx * s.ux + cy * s.uy;
+                const double d  = cx * s.ox + cy * s.oy;
+                const bool may_hit = (std::fabs(d) <= 0.7072) && (t >= hlo - 0.7072) && (t <= hhi + 0.7072) &&
+                                     segment_hits_open_square(hax, hay, hbx, hby, x, y);
+                // True nearest-feature distance (a free end competes as a point, so a pixel past a square-cut tail
+                // can never borrow a joint's far sign); the far-side end tails are a separate straight-dam rule.
+                const double e = t - std::clamp(t, 0.0, s.len);
+                const double dist2 = d * d + e * e;
+                const bool free_end = (first && e < 0.0) || (last && e > 0.0);
+                const bool tail = free_end && d >= 0.0 && d <= s.depth && t >= lo && t <= hi;
+                const bool in_capsule = (dist2 <= R2) || tail;
+                if (!in_capsule && !may_hit) continue;
+                PolyCell* c = grid.get(x, y, true);
+                if (in_capsule && dist2 < c->d2) {
+                    int8_t sg;
+                    if (e < 0.0 && w[i] != 0)            sg = w[i];
+                    else if (e > 0.0 && w[i + 1] != 0)   sg = w[i + 1];
+                    else                                 sg = (d >= 0.0) ? int8_t(+1) : int8_t(-1);
+                    c->d2    = dist2;
+                    c->seg   = static_cast<uint32_t>(i);
+                    c->sign  = sg;
+                    c->flags = static_cast<uint8_t>((c->flags & ~12u) | (tail ? 4u : 0u) | (free_end ? 8u : 0u));
+                }
+                if (may_hit) {
+                    if (c->n_hit < 3u) {
+                        c->hit[c->n_hit++] = static_cast<uint32_t>(i);
+                    } else {
+                        c->flags |= 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    // Nearest-feature far(+1)/near(-1) sign of a sample point over a candidate segment set.
+    auto local_sign = [&](double qx, double qy, const uint32_t* cand, int nc) noexcept -> int {
+        double bd2 = 1e300;
+        int sg = 0;
+        for (int ci = 0; ci < nc; ++ci) {
+            const uint32_t j = cand[ci];
+            const PolySeg& s = segs[j];
+            const double rx = qx - s.px;
+            const double ry = qy - s.py;
+            const double t  = rx * s.ux + ry * s.uy;
+            const double d  = rx * s.ox + ry * s.oy;
+            const double tc = std::clamp(t, 0.0, s.len);
+            const double e  = t - tc;
+            const double d2 = d * d + e * e;
+            if (d2 < bd2) {
+                bd2 = d2;
+                if (e < 0.0 && w[j] != 0)            sg = w[j];
+                else if (e > 0.0 && w[j + 1] != 0)   sg = w[j + 1];
+                else                                 sg = (d >= 0.0) ? +1 : -1;
+            }
+        }
+        return sg;
+    };
+
+    auto sampled_near_area = [&](int32_t x, int32_t y, const PolyCell& c) noexcept -> double {
+        uint32_t cand[16];
+        int nc = 0;
+        auto add = [&](int64_t j) noexcept {
+            if (j < 0 || j >= static_cast<int64_t>(ns) || nc >= 16) return;
+            for (int k = 0; k < nc; ++k) if (cand[k] == static_cast<uint32_t>(j)) return;
+            cand[nc++] = static_cast<uint32_t>(j);
+        };
+        for (uint8_t h = 0; h < c.n_hit; ++h) {
+            add(static_cast<int64_t>(c.hit[h]));
+            add(static_cast<int64_t>(c.hit[h]) - 1);
+            add(static_cast<int64_t>(c.hit[h]) + 1);
+        }
+        if (c.seg != UINT32_MAX) {
+            add(static_cast<int64_t>(c.seg));
+            add(static_cast<int64_t>(c.seg) - 1);
+            add(static_cast<int64_t>(c.seg) + 1);
+        }
+        if ((c.flags & 2u) != 0u) {
+            // Overflow: more than 3 segments cross this pixel. Scan every segment near it.
+            for (size_t j = 0; j < ns && nc < 16; ++j) {
+                const double dd = point_seg_dist(static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5,
+                                                 segs[j].px, segs[j].py,
+                                                 segs[j].px + segs[j].ux * segs[j].len,
+                                                 segs[j].py + segs[j].uy * segs[j].len);
+                if (dd <= 1.5) add(static_cast<int64_t>(j));
+            }
+        }
+        // 16 rows; each row is split exactly at the candidate segments (and the free-end line extensions)
+        // and every piece is classified at its midpoint by the nearest-feature sign.
+        const double x0 = static_cast<double>(x);
+        double near_len = 0.0;
+        double xs[2 * 16 + 2];
+        for (int r = 0; r < 16; ++r) {
+            const double qy = static_cast<double>(y) + (static_cast<double>(r) + 0.5) / 16.0;
+            int nx = 0;
+            xs[nx++] = x0;
+            xs[nx++] = x0 + 1.0;
+            for (int ci = 0; ci < nc; ++ci) {
+                const PolySeg& s = segs[cand[ci]];
+                const double lo = (cand[ci] == 0u) ? -4.0 : 0.0;
+                const double hi = (cand[ci] + 1u == ns) ? s.len + 4.0 : s.len;
+                const double ay = s.py + s.uy * lo;
+                const double by = s.py + s.uy * hi;
+                if ((ay - qy) * (by - qy) > 0.0 || ay == by) continue;
+                const double t  = (qy - ay) / (by - ay);
+                const double ax = s.px + s.ux * lo;
+                const double bx = s.px + s.ux * hi;
+                const double xi = ax + (bx - ax) * t;
+                if (xi > x0 && xi < x0 + 1.0 && nx < static_cast<int>(sizeof(xs) / sizeof(xs[0]))) xs[nx++] = xi;
+            }
+            std::sort(xs, xs + nx);
+            for (int k = 0; k + 1 < nx; ++k) {
+                const double a = xs[k];
+                const double b = xs[k + 1];
+                if (b - a <= 1e-12) continue;
+                if (local_sign(0.5 * (a + b), qy, cand, nc) < 0) near_len += (b - a);
+            }
+        }
+        return std::clamp(near_len / 16.0, 0.0, 1.0);
+    };
+
+    auto halfplane_area_seg = [&](int32_t x, int32_t y, size_t i) noexcept -> double {
+        const PolySeg& s = segs[i];
+        const double d = (static_cast<double>(x) + 0.5 - s.px) * s.ox + (static_cast<double>(y) + 0.5 - s.py) * s.oy;
+        return smart_fill_pixel_halfplane_area(d, s.ox, s.oy);
+    };
+
+    // Exact joint area at vertex k (between segments k-1 and k), or a negative value when not applicable.
+    auto joint_area = [&](int32_t x, int32_t y, size_t k) noexcept -> double {
+        if (k == 0 || k >= ns) return -1.0;
+        if (reversal[k] != 0u) return -1.0;
+        if (segs[k - 1].len < 1.5 || segs[k].len < 1.5) return -1.0;
+        if (w[k] == 0) return halfplane_area_seg(x, y, k);
+        return smart_fill_pixel_joint_near_area(static_cast<double>(x), static_cast<double>(y),
+                                                v[k].x, v[k].y,
+                                                segs[k - 1].ox, segs[k - 1].oy, segs[k].ox, segs[k].oy,
+                                                w[k] < 0);
+    };
+
+    auto emit = [&](PolyCell& c, uint8_t mode) noexcept {
+        c.flags |= 1u;
+        c.mode = mode;
+    };
+
+    // ---- Pass B: classify and emit (per touched cell) ----
+    for (size_t ti = 0; ti < grid.tile_count(); ++ti) {
+        auto& tile = grid.tile(ti);
+        const int32_t bx0 = grid.tile_x(ti) << PolyCellGrid::kShift;
+        const int32_t by0 = grid.tile_y(ti) << PolyCellGrid::kShift;
+        for (int32_t ly = 0; ly < PolyCellGrid::kSize; ++ly) {
+            for (int32_t lx = 0; lx < PolyCellGrid::kSize; ++lx) {
+                PolyCell& c = tile[static_cast<size_t>(ly) * PolyCellGrid::kSize + static_cast<size_t>(lx)];
+                if (c.n_hit == 0u && c.seg == UINT32_MAX) continue;
+                const int32_t x = bx0 + lx;
+                const int32_t y = by0 + ly;
+                if (c.n_hit > 0u) {
+                    double area = -1.0;
+                    if ((c.flags & 2u) == 0u) {
+                        if (c.n_hit == 1u) {
+                            const size_t i = c.hit[0];
+                            const double pcx = static_cast<double>(x) + 0.5;
+                            const double pcy = static_cast<double>(y) + 0.5;
+                            const double ds = std::hypot(pcx - v[i].x, pcy - v[i].y);
+                            const double de = std::hypot(pcx - v[i + 1].x, pcy - v[i + 1].y);
+                            const bool js = (i > 0) && (ds <= 2.0);          // interior joint near the start
+                            const bool je = (i + 1 < ns) && (de <= 2.0);     // interior joint near the end
+                            if (!js && !je) {
+                                area = halfplane_area_seg(x, y, i);
+                                ++st.strip_exact1;
+                            } else if (js != je) {
+                                area = joint_area(x, y, js ? i : i + 1);
+                                if (area >= 0.0) ++st.strip_exact1;
+                            }
+                        } else if (c.n_hit == 2u && c.hit[1] == c.hit[0] + 1u) {
+                            area = joint_area(x, y, c.hit[1]);
+                            if (area >= 0.0) ++st.strip_exact2;
+                        }
+                    }
+                    if (area < 0.0) {
+                        area = sampled_near_area(x, y, c);
+                        ++st.strip_sampled;
+                    }
+                    const uint8_t mode = (area <= (0.5 / 253.0))
+                        ? uint8_t(1u)
+                        : static_cast<uint8_t>(std::clamp<long>(std::lround(area * 253.0) + 2L, 3L, 254L));
+                    emit(c, mode);
+                } else {
+                    const bool free_end = (c.flags & 8u) != 0u;
+                    const bool tail     = (c.flags & 4u) != 0u;
+                    if (tail || (!free_end && c.sign > 0 && c.d2 <= segs[c.seg].depth * segs[c.seg].depth)) {
+                        emit(c, 1u);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Pass C: unconditional 4-connected supercover seal ----
+    bool    have_prev = false;
+    int32_t prev_x = 0, prev_y = 0;
+    auto in_bounds = [&](int32_t x, int32_t y) noexcept {
+        return x >= min_x && x < max_x && y >= min_y && y < max_y;
+    };
+    auto seal_pixel = [&](int32_t x, int32_t y, bool flank) {
+        if (!in_bounds(x, y)) return;
+        PolyCell* c = grid.get(x, y, true);
+        if ((c->flags & 1u) != 0u) return;
+        if (flank) {
+            emit(*c, 1u);
+            ++st.flank_added;
+        } else {
+            emit(*c, (c->sign > 0) ? uint8_t(1u) : uint8_t(254u));
+            ++st.seal_added;
+        }
+    };
+    auto cell_sign = [&](int32_t x, int32_t y) -> int {
+        if (!in_bounds(x, y)) return 0;
+        const PolyCell* c = grid.get(x, y, false);
+        if (!c) return 0;
+        if ((c->flags & 1u) != 0u) return 2;   // already a barrier: best flank choice
+        return c->sign;
+    };
+    auto visit = [&](int32_t x, int32_t y) {
+        if (have_prev) {
+            if (x == prev_x && y == prev_y) return;
+            // Connect with a 4-connected staircase (diagonal steps at joints / corner crossings).
+            int32_t cx = prev_x, cy = prev_y;
+            int guard = 0;
+            while ((std::abs(x - cx) + std::abs(y - cy)) > 1 && guard++ < 64) {
+                const int32_t sx = (x > cx) ? 1 : ((x < cx) ? -1 : 0);
+                const int32_t sy = (y > cy) ? 1 : ((y < cy) ? -1 : 0);
+                int32_t nx = cx, ny = cy;
+                if (sx != 0 && sy != 0) {
+                    const int a = cell_sign(cx + sx, cy);
+                    const int b = cell_sign(cx, cy + sy);
+                    if (b > a) ny += sy; else nx += sx;
+                } else if (sx != 0) {
+                    nx += sx;
+                } else {
+                    ny += sy;
+                }
+                seal_pixel(nx, ny, true);
+                cx = nx;
+                cy = ny;
+            }
+        }
+        seal_pixel(x, y, false);
+        have_prev = true;
+        prev_x = x;
+        prev_y = y;
+    };
+    for (size_t i = 0; i < ns; ++i) {
+        const PolySeg& s = segs[i];
+        const double slo = (i == 0) ? -0.5 : 0.0;
+        const double shi = (i + 1 == ns) ? s.len + 0.5 : s.len;
+        // Walk strictly inside the segment (a lattice endpoint does not claim the next pixel) and nudge toward the
+        // far side so edge-aligned segments visit the far row. The along-offset dominates the nudge, so a joint's
+        // first cell lies on the segment itself, never on the other segment's near side.
+        const double along = std::min(1e-5, 0.25 * (shi - slo));
+        const double nudge = 1e-7;
+        const double sxp  = s.px + s.ux * (slo + along) + s.ox * nudge;
+        const double syp  = s.py + s.uy * (slo + along) + s.oy * nudge;
+        const double exp_ = s.px + s.ux * (shi - along) + s.ox * nudge;
+        const double eyp  = s.py + s.uy * (shi - along) + s.oy * nudge;
+        int32_t ix = static_cast<int32_t>(std::floor(sxp));
+        int32_t iy = static_cast<int32_t>(std::floor(syp));
+        const int32_t ex = static_cast<int32_t>(std::floor(exp_));
+        const int32_t ey = static_cast<int32_t>(std::floor(eyp));
+        const double dx = exp_ - sxp;
+        const double dy = eyp - syp;
+        const int32_t step_x = (dx > 0.0) ? 1 : -1;
+        const int32_t step_y = (dy > 0.0) ? 1 : -1;
+        const double inf = 1e300;
+        double t_max_x = inf, t_max_y = inf, t_dx = inf, t_dy = inf;
+        if (std::fabs(dx) > 1e-12) {
+            t_dx = 1.0 / std::fabs(dx);
+            t_max_x = ((dx > 0.0) ? (static_cast<double>(ix) + 1.0 - sxp) : (sxp - static_cast<double>(ix))) * t_dx;
+        }
+        if (std::fabs(dy) > 1e-12) {
+            t_dy = 1.0 / std::fabs(dy);
+            t_max_y = ((dy > 0.0) ? (static_cast<double>(iy) + 1.0 - syp) : (syp - static_cast<double>(iy))) * t_dy;
+        }
+        visit(ix, iy);
+        int64_t steps = static_cast<int64_t>(std::abs(ex - ix)) + static_cast<int64_t>(std::abs(ey - iy));
+        while (steps-- > 0) {
+            if (ix == ex) {
+                iy += (ey > iy) ? 1 : -1; t_max_y += t_dy;
+            } else if (iy == ey) {
+                ix += (ex > ix) ? 1 : -1; t_max_x += t_dx;
+            } else if (t_max_x < t_max_y) {
+                ix += step_x; t_max_x += t_dx;
+            } else {
+                iy += step_y; t_max_y += t_dy;
+            }
+            visit(ix, iy);
+        }
+    }
+
+    // ---- Output ----
+    for (size_t ti = 0; ti < grid.tile_count(); ++ti) {
+        auto& tile = grid.tile(ti);
+        const int32_t bx0 = grid.tile_x(ti) << PolyCellGrid::kShift;
+        const int32_t by0 = grid.tile_y(ti) << PolyCellGrid::kShift;
+        for (int32_t ly = 0; ly < PolyCellGrid::kSize; ++ly) {
+            for (int32_t lx = 0; lx < PolyCellGrid::kSize; ++lx) {
+                const PolyCell& c = tile[static_cast<size_t>(ly) * PolyCellGrid::kSize + static_cast<size_t>(lx)];
+                if ((c.flags & 1u) == 0u) continue;
+                const int32_t x = bx0 + lx;
+                const int32_t y = by0 + ly;
+                if (!in_bounds(x, y)) continue;
+                out.push_back(SmartFillPixelCoord{ x, y, c.mode });
+                if (c.mode == 1u) ++st.solid;
+            }
+        }
+    }
+    st.cells = static_cast<uint32_t>(out.size());
+    if (stats) *stats = st;
+    return out;
+}
+
+// Iterative Ramer-Douglas-Peucker with an explicit stack (clamped segment distance, endpoints kept exactly).
+inline std::vector<SmartFillDamPt> smart_fill_rdp_simplify(const std::vector<SmartFillDamPt>& pts, double eps) {
+    const size_t n = pts.size();
+    if (n <= 2u) return pts;
+    std::vector<uint8_t> keep(n, 0u);
+    keep[0] = 1u;
+    keep[n - 1] = 1u;
+    std::vector<std::pair<size_t, size_t>> stack;
+    stack.emplace_back(0u, n - 1);
+    while (!stack.empty()) {
+        const auto [a, b] = stack.back();
+        stack.pop_back();
+        if (b <= a + 1u) continue;
+        double best = -1.0;
+        size_t idx = a;
+        for (size_t k = a + 1; k < b; ++k) {
+            const double d = sf_poly_detail::point_seg_dist(pts[k].x, pts[k].y, pts[a].x, pts[a].y, pts[b].x, pts[b].y);
+            if (d > best) {
+                best = d;
+                idx = k;
+            }
+        }
+        if (best > eps) {
+            keep[idx] = 1u;
+            stack.emplace_back(a, idx);
+            stack.emplace_back(idx, b);
+        }
+    }
+    std::vector<SmartFillDamPt> out;
+    out.reserve(n);
+    for (size_t k = 0; k < n; ++k) if (keep[k]) out.push_back(pts[k]);
+    return out;
+}
+
+// Release-time cleanup of a captured free-draw dam stroke. In: raw captured points (canvas px).
+// Out: cleaned polyline (>= 3 points). Returns false -> the caller uses the classic straight dam.
+// view_scale = client px per canvas px at the stroke.
+inline bool smart_fill_finalize_dam_polyline(std::vector<SmartFillDamPt>& pts, double view_scale) noexcept {
+    try {
+        const double z = (std::isfinite(view_scale) && view_scale > 1e-3) ? view_scale : 1e-3;
+        // 1. Drop non-finite and consecutive near-duplicate points.
+        std::vector<SmartFillDamPt> raw;
+        raw.reserve(pts.size());
+        for (const auto& p : pts) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
+            if (!raw.empty() && std::hypot(p.x - raw.back().x, p.y - raw.back().y) < 1e-3) continue;
+            raw.push_back(p);
+        }
+        if (raw.size() < 3u) return false;
+        // 2. Straight test against the clamped first-last segment (an out-and-back stroke does not pass).
+        const double eps_line = std::clamp(1.5 / z, 0.75, 6.0);
+        bool straight = true;
+        for (const auto& p : raw) {
+            if (sf_poly_detail::point_seg_dist(p.x, p.y, raw.front().x, raw.front().y, raw.back().x, raw.back().y) > eps_line) {
+                straight = false;
+                break;
+            }
+        }
+        if (straight) return false;
+        // 3 + 5. RDP (0.75 client px), capped at 512 points.
+        double eps = std::clamp(0.75 / z, 0.35, 4.0);
+        std::vector<SmartFillDamPt> out = smart_fill_rdp_simplify(raw, eps);
+        for (int round = 0; out.size() > 512u && round < 6; ++round) {
+            eps *= 1.5;
+            out = smart_fill_rdp_simplify(raw, eps);
+        }
+        if (out.size() > 512u) {
+            std::vector<SmartFillDamPt> dec;
+            const size_t stride = (out.size() + 510u) / 511u;
+            for (size_t i = 0; i + 1 < out.size(); i += stride) dec.push_back(out[i]);
+            dec.push_back(out.back());
+            out.swap(dec);
+        }
+        // 4. Spur removal: a turn sharper than 150 deg whose shorter arm is < 3 canvas px.
+        for (bool changed = true; changed && out.size() >= 3u;) {
+            changed = false;
+            for (size_t k = 1; k + 1 < out.size(); ++k) {
+                const double ax = out[k].x - out[k - 1].x, ay = out[k].y - out[k - 1].y;
+                const double bx = out[k + 1].x - out[k].x, by = out[k + 1].y - out[k].y;
+                const double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+                if (la < 1e-9 || lb < 1e-9) {
+                    out.erase(out.begin() + static_cast<std::ptrdiff_t>(k));
+                    changed = true;
+                    break;
+                }
+                const double cs = (ax * bx + ay * by) / (la * lb);
+                if (cs < -0.866 && std::min(la, lb) < 3.0) {
+                    out.erase(out.begin() + static_cast<std::ptrdiff_t>(k));
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        // 6. Auto-close a lasso into a ring.
+        if (out.size() >= 3u) {
+            const double close_tol = std::max(1.5, 6.0 / z);
+            const double gap = std::hypot(out.back().x - out.front().x, out.back().y - out.front().y);
+            const double arc = smart_fill_polyline_length(out.data(), out.size());
+            if (gap <= close_tol && arc > 4.0 * close_tol) {
+                if (gap > 1e-3) out.push_back(out.front());
+                else out.back() = out.front();
+            }
+        }
+        // 7.
+        if (out.size() < 3u) return false;
+        pts.swap(out);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Pure, headless-testable point capture for one free-draw Shift+drag (UI thread only).
+struct SmartFillFreehandCapture {
+    static constexpr size_t   kMaxPts          = 1024;
+    static constexpr double   kMinStepClientPx = 3.0;
+    static constexpr double   kMinStepCanvasPx = 0.75;
+    static constexpr uint64_t kSrcFailoverMs   = 60ULL;
+    enum class Src : uint8_t { None = 0, Wintab = 1, Mouse = 2, Pointer = 3 };   // value = priority
+
+    bool     enabled          = false;   // latched at press: Dam && ext.smart_fill_freehand_dam
+    Src      src              = Src::None;
+    uint64_t src_last_ms      = 0ULL;
+    double   step_client_px   = kMinStepClientPx;   // doubles on every 2:1 compaction
+    double   start_wx = 0.0, start_wy = 0.0;
+    double   last_wx  = 0.0, last_wy  = 0.0;        // client coords of the last accepted point
+    double   max_excursion_px = 0.0;                // max client distance from start (click vs drag)
+    std::vector<SmartFillDamPt> pts;
+
+    void reset() noexcept {
+        enabled          = false;
+        src              = Src::None;
+        src_last_ms      = 0ULL;
+        step_client_px   = kMinStepClientPx;
+        start_wx = start_wy = 0.0;
+        last_wx  = last_wy  = 0.0;
+        max_excursion_px = 0.0;
+        pts.clear();
+    }
+
+    void begin(bool on, Src s, double wx, double wy, double cx, double cy, uint64_t now_ms) {
+        reset();
+        enabled     = on;
+        src         = s;
+        src_last_ms = now_ms;
+        start_wx = last_wx = wx;
+        start_wy = last_wy = wy;
+        if (enabled) {
+            pts.reserve(64);
+            pts.push_back(SmartFillDamPt{ cx, cy });
+        }
+    }
+
+    void compact() {
+        if (pts.size() < 3u) return;
+        std::vector<SmartFillDamPt> k;
+        k.reserve(pts.size() / 2u + 2u);
+        k.push_back(pts.front());
+        for (size_t i = 2; i + 1 < pts.size(); i += 2) k.push_back(pts[i]);
+        k.push_back(pts.back());
+        pts.swap(k);
+        step_client_px *= 2.0;
+    }
+
+    // Returns true when the point was appended.
+    bool add(Src s, double wx, double wy, double cx, double cy, uint64_t now_ms) {
+        max_excursion_px = std::max(max_excursion_px, std::hypot(wx - start_wx, wy - start_wy));
+        if (!enabled || pts.empty()) return false;
+        if (s != src) {
+            if (static_cast<uint8_t>(s) > static_cast<uint8_t>(src) || now_ms - src_last_ms > kSrcFailoverMs) {
+                src = s;   // upgrade, or failover from a silent source
+            } else {
+                return false;   // lower-priority duplicate stream
+            }
+        }
+        src_last_ms = now_ms;
+        if (std::hypot(wx - last_wx, wy - last_wy) < step_client_px) return false;
+        if (std::hypot(cx - pts.back().x, cy - pts.back().y) < kMinStepCanvasPx) return false;
+        if (pts.size() >= kMaxPts) compact();
+        pts.push_back(SmartFillDamPt{ cx, cy });
+        last_wx = wx;
+        last_wy = wy;
+        return true;
+    }
+
+    // Forces the release point in as the final point.
+    void finish(double wx, double wy, double cx, double cy) {
+        max_excursion_px = std::max(max_excursion_px, std::hypot(wx - start_wx, wy - start_wy));
+        if (!enabled || pts.empty()) return;
+        if (std::hypot(cx - pts.back().x, cy - pts.back().y) <= 1e-6) return;
+        if (pts.size() >= kMaxPts) compact();
+        pts.push_back(SmartFillDamPt{ cx, cy });
+        last_wx = wx;
+        last_wy = wy;
+    }
+};
 
 // Sparse tile-backed virtual barrier/opening map (0=untouched, 1=solid dam, 2=open, 3..254=subpixel dam edge)
 class SmartFillOverrideGrid {
@@ -3671,7 +4603,8 @@ inline void draw_smart_fill_overlay_gdi(
     uint64_t now_ms,
     bool show_pinches = false,
     const SmartFillPinDragSelect* pin_drag = nullptr,
-    const SmartFillOverlayTheme* theme = nullptr
+    const SmartFillOverlayTheme* theme = nullptr,
+    const std::vector<SmartFillDamPt>* drag_polyline = nullptr   // live free-draw points; cursor is (drag_bx, drag_by)
 ) noexcept {
     if (!hdc || !xf.valid) return;
     const bool pin_drag_on = (pin_drag != nullptr && pin_drag->active);
@@ -3742,6 +4675,32 @@ inline void draw_smart_fill_overlay_gdi(
         DeleteObject(p);
     };
 
+    // Free-draw dam stroke: same contrast halo and pen recipe as draw_seg, one Polyline call per pen.
+    auto draw_polyline = [&](const SmartFillDamPt* cp, size_t n, const double* tail_xy,
+                             COLORREF col, int pen_style, int width_px) {
+        std::vector<POINT> pl;
+        pl.reserve(n + 1u);
+        auto push = [&](double cx, double cy) {
+            double wx = 0.0, wy = 0.0;
+            if (!xf.canvas_to_client(cx, cy, wx, wy)) return;
+            const POINT p{ static_cast<LONG>(std::lround(wx)), static_cast<LONG>(std::lround(wy)) };
+            if (pl.empty() || pl.back().x != p.x || pl.back().y != p.y) pl.push_back(p);   // collapse when zoomed out
+        };
+        for (size_t i = 0; i < n; ++i) push(cp[i].x, cp[i].y);
+        if (tail_xy) push(tail_xy[0], tail_xy[1]);
+        if (pl.size() < 2u) return;
+        HPEN halo = CreatePen(PS_SOLID, width_px + 2, RGB(248, 248, 250));
+        HGDIOBJ old_p = SelectObject(hdc, halo);
+        Polyline(hdc, pl.data(), static_cast<int>(pl.size()));
+        SelectObject(hdc, old_p);
+        DeleteObject(halo);
+        HPEN p = CreatePen(pen_style, width_px, col);
+        SelectObject(hdc, p);
+        Polyline(hdc, pl.data(), static_cast<int>(pl.size()));
+        SelectObject(hdc, old_p);
+        DeleteObject(p);
+    };
+
     // 0. Multi-gap drag-select sweep trail (drawn beneath pins for clean readability)
     if (pin_drag_on && pin_drag->moved && pin_drag->trail_canvas.size() >= 2u) {
         const COLORREF trail_col =
@@ -3782,7 +4741,13 @@ inline void draw_smart_fill_overlay_gdi(
         const bool is_hov = (is_dam && hovered.kind == SmartFillPinHitKind::ClosedDam && hovered.index == i) ||
                             (!is_dam && hovered.kind == SmartFillPinHitKind::OpenedPinch && hovered.index == i);
         const COLORREF col = is_sel ? RGB(238, 86, 78) : (is_dam ? RGB(230, 148, 36) : RGB(36, 186, 174));
-        draw_seg(op.ax, op.ay, op.bx, op.by, col, is_sel ? PS_DASH : (is_dam ? PS_SOLID : PS_DOT), (is_hov || is_sel) ? 3 : 2);
+        const int op_style = is_sel ? PS_DASH : (is_dam ? PS_SOLID : PS_DOT);
+        const int op_width = (is_hov || is_sel) ? 3 : 2;
+        if (!op.polyline.empty()) {
+            draw_polyline(op.polyline.data(), op.polyline.size(), nullptr, col, op_style, op_width);
+        } else {
+            draw_seg(op.ax, op.ay, op.bx, op.by, col, op_style, op_width);
+        }
         draw_ring(op.pin_x, op.pin_y, (is_hov || is_sel) ? 10 : 7, col, is_dam && !is_sel, is_sel ? 3 : 2);
     }
 
@@ -3832,7 +4797,12 @@ inline void draw_smart_fill_overlay_gdi(
     if (drag_active) {
         const bool is_dam = (drag_kind == SmartFillOpKind::Dam);
         const COLORREF col = is_dam ? RGB(245, 162, 38) : RGB(36, 206, 192);
-        draw_seg(drag_ax, drag_ay, drag_bx, drag_by, col, is_dam ? PS_SOLID : PS_DASH, 3);
+        if (is_dam && drag_polyline && !drag_polyline->empty()) {
+            const double tail[2] = { drag_bx, drag_by };
+            draw_polyline(drag_polyline->data(), drag_polyline->size(), tail, col, PS_SOLID, 3);
+        } else {
+            draw_seg(drag_ax, drag_ay, drag_bx, drag_by, col, is_dam ? PS_SOLID : PS_DASH, 3);
+        }
     }
 
     // 5. Compact CSP-themed pill tooltip (active multi-gap drag count OR hovered pin info)
