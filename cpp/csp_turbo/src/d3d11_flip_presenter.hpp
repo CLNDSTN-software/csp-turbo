@@ -224,6 +224,9 @@ struct GpuViewportFrameParams {
     ID3D11ShaderResourceView* proof_lut_srv       = nullptr;
     uint32_t                  proof_lut_n         = 0u;
     uint64_t                  proof_key           = 0ULL;  // certified LUT content hash (telemetry / parity)
+    // Identity of the pixels behind external_canvas_srv: Engine 82 bumps it on every fresh render and keeps it on a
+    // Same-Frame Reuse (0 = unknown, never treated as identical). Lets the presenter skip a redundant Present1.
+    uint64_t                  render_seq          = 0ULL;
 
     int32_t find_overlay_slot(const void* off) const noexcept {
         if (!off) return -1;
@@ -1661,6 +1664,7 @@ public:
         const D3D11FlipRect old_scope = scope_rc_;
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
+        last_pl_key_valid_ = false;
         // Engine 83 PR 1 (P0-3): unmount ONLY CompositionLayer::Canvas. The shared IDCompositionDevice, every
         // other layer and the shared ID3D11Device stay untouched (the lease is a no-op when already stale).
         canvas_lease_.release();
@@ -1696,11 +1700,68 @@ public:
     // Canvas-scoped DComp presentation for Engine 82 (GPU Playback Renderer) when full-window
     // Engine 72 (`exp_viewport_d3d11_flip`) is OFF! Mounts a DComp visual strictly over `scope_rc`
     // so Timeline, palettes, rulers, and docked panels continue painting natively through GDI.
+    // Identity of one PlaybackLease frame: the canvas pixels (render_seq + SRV + its window), the full ViewMap /
+    // surround / proofing inputs, the scope, and every recorded overlay primitive (field-wise, never padding bytes).
+    // Equal keys => render_gpu_viewport_to_mirror would produce the same mirror pixels.
+    static uint64_t playback_lease_frame_key(
+        HWND hwnd, const D3D11FlipRect& scope_rc, const GpuViewportFrameParams& p, const void* swap_chain,
+        const std::vector<GpuRecordedOverlayLine>& lines, const std::vector<GpuRecordedOverlayRect>& rects,
+        const std::vector<GpuRecordedOverlayText>& texts) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&h](uint64_t v) noexcept { for (int i = 0; i < 8; ++i) { h ^= (v >> (i * 8)) & 0xFFu; h *= 1099511628211ULL; } };
+        auto mixd = [&mix](double d) noexcept { uint64_t b = 0; std::memcpy(&b, &d, sizeof(b)); mix(b); };
+        auto mixf = [&mix](float f) noexcept { uint32_t b = 0; std::memcpy(&b, &f, sizeof(b)); mix(b); };
+        auto mixp = [&mix](const void* q) noexcept { mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q))); };
+        auto mixi = [&mix](int64_t v) noexcept { mix(static_cast<uint64_t>(v)); };
+        mixp(hwnd); mixp(swap_chain);
+        mixi(scope_rc.x0); mixi(scope_rc.y0); mixi(scope_rc.x1); mixi(scope_rc.y1);
+        mix(p.render_seq); mix(p.content_gen); mixp(p.external_canvas_srv);
+        mixi(p.ext_w); mixi(p.ext_h); mixi(p.ext_org_x); mixi(p.ext_org_y);
+        mixi(p.all_surround ? 1 : 0); mixi(p.blank_white ? 1 : 0);
+        mixi(p.clip_x0); mixi(p.clip_y0); mixi(p.clip_x1); mixi(p.clip_y1);
+        mixi(p.origin_x); mixi(p.origin_y);
+        for (double m : p.matrix6) mixd(m);
+        mixd(p.mip_scale); mixd(p.zoom_scale); mixd(p.dpi_scale); mixd(p.view_bias_x); mixd(p.view_bias_y);
+        mixi(p.half_px_center); mixi(p.checker_sz); mixi(p.lvl0_w); mixi(p.lvl0_h);
+        for (int i = 0; i < 3; ++i) { mixi(p.surround_rgb[i]); mixi(p.checker_a_rgb[i]); mixi(p.checker_b_rgb[i]); }
+        mixp(p.proof_lut_srv); mixi(p.proof_lut_n); mix(p.proof_key);
+        const uint32_t n_slots = (p.overlay_slot_count < GpuViewportFrameParams::kMaxOverlayOffs)
+            ? p.overlay_slot_count : GpuViewportFrameParams::kMaxOverlayOffs;
+        mixi(n_slots);
+        for (uint32_t i = 0; i < n_slots; ++i) {
+            const auto& s = p.overlay_slots[i];
+            mixp(s.off); mixi(s.dx); mixi(s.dy); mixi(s.opacity); mixi(s.composited ? 1 : 0);
+        }
+        mixi(static_cast<int64_t>(lines.size()));
+        for (const GpuRecordedOverlayLine& l : lines) {
+            mixf(l.x0); mixf(l.y0); mixf(l.x1); mixf(l.y1); mixf(l.half_w);
+            mixi(l.cx0); mixi(l.cy0); mixi(l.cx1); mixi(l.cy1); mix(l.rgba); mixp(l.target_off);
+        }
+        mixi(static_cast<int64_t>(rects.size()));
+        for (const GpuRecordedOverlayRect& r : rects) {
+            mixi(r.x0); mixi(r.y0); mixi(r.x1); mixi(r.y1); mix(r.rgba); mixp(r.target_off); mixi(r.on_window_off ? 1 : 0);
+        }
+        mixi(static_cast<int64_t>(texts.size()));
+        for (const GpuRecordedOverlayText& t : texts) {
+            mixf(t.x); mixf(t.y); mixi(t.cx0); mixi(t.cy0); mixi(t.cx1); mixi(t.cy1);
+            mix(t.rgba); mix(t.sprite_idx); mix(t.sprite_gen); mixp(t.target_off);
+        }
+        return h;
+    }
+    // Pure gate: the frame already on the swapchain is identical (same render_seq, same key) and redundant presents
+    // are being suppressed (external limiter loaded). render_seq == 0 is "unknown": always present.
+    static bool can_skip_identical_lease_present(bool skip_enabled, uint64_t render_seq, bool last_valid,
+                                                 uint64_t last_key, uint64_t key, bool lease_mounted) noexcept {
+        return skip_enabled && render_seq != 0ULL && last_valid && lease_mounted && key == last_key;
+    }
+    uint64_t identical_present_skips() const noexcept { return identical_present_skips_.load(std::memory_order_relaxed); }
+
     bool try_present_playback_lease(
         HWND                          hwnd,
         const D3D11FlipRect&          scope_rc,
         const GpuViewportFrameParams& p,
-        D3D11FlipTimings*             timings = nullptr
+        D3D11FlipTimings*             timings = nullptr,
+        bool                          skip_identical = false
     ) noexcept {
         if (permanently_disabled_.load(std::memory_order_relaxed)) return false;
         if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || scope_rc.empty()) return false;
@@ -1734,6 +1795,25 @@ public:
         LARGE_INTEGER t_prep{};
         if (timings) QueryPerformanceCounter(&t_prep);
 
+        // External Present1 limiter: a duplicate WM_PAINT of the frame the swapchain already shows (Engine 82
+        // Same-Frame Reuse with the same transform and overlays) needs no Present1 at all; presenting it again only
+        // burns a ~16.7 ms limiter slot on the UI thread. The DComp visual keeps showing the identical pixels.
+        const uint64_t pl_key = playback_lease_frame_key(hwnd, scope_rc, p, swap_chain_, recorded_lines_, recorded_rects_,
+                                                         recorded_texts_);
+        if (can_skip_identical_lease_present(skip_identical, p.render_seq, last_pl_key_valid_, last_pl_key_, pl_key,
+                                             canvas_lease_.mounted())) {
+            begin_gpu_vp_overlay_capture();
+            identical_present_skips_.fetch_add(1, std::memory_order_relaxed);
+            if (timings) {
+                timings->prep_us     = (t_prep.QuadPart > t0.QuadPart) ? static_cast<uint64_t>(((t_prep.QuadPart - t0.QuadPart) * 1000000LL) / s_freq) : 0ULL;
+                timings->copy_us     = 0ULL;
+                timings->present_us  = 0ULL;
+                timings->area_px     = scope_rc.area();
+                timings->used_gpu_vp = true;
+            }
+            return true;
+        }
+
         const D3D11FlipRect inner{ scope_rc.x0, scope_rc.y0, scope_rc.x1, scope_rc.y1 };
         const uint32_t lines_drawn = render_gpu_viewport_to_mirror(p, p.external_canvas_srv, inner);
         // Clear captured overlays immediately after rendering so lines/rects can never accumulate across frames.
@@ -1757,6 +1837,8 @@ public:
             detach(AttachOwner::PlaybackLease, true);
             return false;
         }
+        last_pl_key_       = pl_key;   // on_canvas_presented cleared it; this frame is now what the swapchain shows
+        last_pl_key_valid_ = true;
         DXGI_FRAME_STATISTICS fs{};
         HRESULT hr_fs = swap_chain_->GetFrameStatistics(&fs);
         uint64_t sync_qpc = (SUCCEEDED(hr_fs) && fs.SyncQPCTime.QuadPart > 0)
@@ -4250,9 +4332,16 @@ private:
             hr_pres = debug_present_hr_;
             debug_present_hr_ = S_OK;
         }
+        // Any Canvas Present1 (ViewportFlip or PlaybackLease) replaces what the swapchain shows.
+        last_pl_key_valid_ = false;
         if (FAILED(hr_pres)) {
             handle_device_lost_hr(hr_pres);
             return false;
+        }
+        {
+            LARGE_INTEGER pq{};
+            QueryPerformanceCounter(&pq);
+            composition_host().record_present_qpc(static_cast<uint64_t>(pq.QuadPart), CompositionLayer::Canvas);
         }
         const HRESULT hr = canvas_lease_.present();
         if (FAILED(hr)) {
@@ -4299,6 +4388,9 @@ private:
     CompositionHost      own_host_;
     CompositionHost*     host_            = nullptr;
     VisualLease          canvas_lease_;
+    uint64_t             last_pl_key_       = 0ULL;    // playback_lease_frame_key of the frame last presented
+    bool                 last_pl_key_valid_ = false;   // false after detach / any other Canvas Present1
+    std::atomic<uint64_t> identical_present_skips_{0};
     HRESULT              debug_resize_hr_  = S_OK;   // test seam: forced ResizeBuffers failure
     HRESULT              debug_present_hr_ = S_OK;   // test seam: forced Present1 failure
     std::atomic<uint64_t> device_losts_{0};
