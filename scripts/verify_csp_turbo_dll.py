@@ -370,6 +370,8 @@ def main() -> None:
         ("SpinLock::Lock", 0x218FD80, "kPrologueSpinLockLock"),
         ("SpinLock::LockRetryN", 0x218FE00, "kPrologueSpinLockRetryN"),
         ("QuerySystemAndProcessMemory", 0x2193D20, "kPrologueQuerySysProcMem"),
+        ("PWApp_ActivateMenuBarByAlt", 0x1A36590, "kProloguePWAppActivateMenuBarByAlt"),
+        ("PWApp_SetAltMenuUnderline", 0x1A35230, "kProloguePWAppSetAltMenuUnderline"),
         ("VirtAllocWrap", 0x2193E20, "kPrologueVirtAllocWrap"),
         ("VirtFreeWrap", 0x2193E40, "kPrologueVirtFreeWrap"),
         ("PWFile::CreateFileW_Wrapper", 0x21947D0, "kProloguePWFileCreateWrap"),
