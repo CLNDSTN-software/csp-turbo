@@ -2023,7 +2023,7 @@ static int run_e82_canon3d_tests() {
         const int f0 = fails;
         static_assert(offsetof(TurboConfigExt, exp_gpu_playback_canon3d) == 860u, "exp_gpu_playback_canon3d offset");
         static_assert(offsetof(TurboConfigExt, gpu_playback_idle_pressure_ms) == 884u, "gpu_playback_idle_pressure_ms offset");
-        static_assert(sizeof(TurboConfigExt) == 896u, "TurboConfigExt size");
+        static_assert(sizeof(TurboConfigExt) == 900u, "TurboConfigExt size");
         TurboConfigExt def{};
         chk(def.exp_gpu_playback_canon3d == 1 && def.gpu_playback_canon3d_subpixel == 1 && def.gpu_playback_canon3d_snap == 1 &&
             def.gpu_playback_canon3d_phase_div == 4 && def.gpu_playback_canon3d_audit_every == 1 && def.gpu_playback_canon3d_audit_lsb == 2 &&
