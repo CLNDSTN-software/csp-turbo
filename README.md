@@ -26,9 +26,9 @@ CSP-Turbo loads from Clip Studio Paint's plugin folder as a single reversible ru
 CSP-Turbo stores settings, backups, actions, and logs in `%LOCALAPPDATA%\CSP-Turbo\`.
 
 <details>
-<summary><strong>Manual DLL installation</strong> (<code>CSP-Turbo-v1.0.4-Win64-CSP5.2.1.zip</code>)</summary>
+<summary><strong>Manual DLL installation</strong> (<code>CSP-Turbo-v1.0.5-Win64-CSP5.2.1.zip</code>)</summary>
 
-1. Download `CSP-Turbo-v1.0.4-Win64-CSP5.2.1.zip` from the Releases page and extract `CSP-Turbo.dll`.
+1. Download `CSP-Turbo-v1.0.5-Win64-CSP5.2.1.zip` from the Releases page and extract `CSP-Turbo.dll`.
 2. Right-click `CSP-Turbo.dll`, open **Properties**, and check **Unblock** if Windows shows a security notice at the bottom of the dialog.
 3. Copy `CSP-Turbo.dll` into Clip Studio Paint's plugin folder:
 
