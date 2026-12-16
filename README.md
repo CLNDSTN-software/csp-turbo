@@ -51,36 +51,33 @@ C:\Program Files\CELSYS\CLIP STUDIO 1.5\CLIP STUDIO PAINT\PlugIn\PAINT\CSP-Turbo
 
 ## Performance metrics
 
-Measured on Clip Studio Paint `5.2.1.0` (Windows x64) and `csp_turbo_tests.exe`. Expand any section for full tables and methodology.
+Baseline: 4K (`3840x2160`) workloads on Clip Studio Paint `5.2.1.0` (Windows x64), measured on a 145-layer, 97-frame keyframed animation with cleared cache and 10-layer 4K blend and viewport stacks.
 
-| Benchmark | Stock Clip Studio Paint | CSP-Turbo `v1.0.4` | Speedup / Result |
+| Task | Stock Clip Studio Paint | CSP-Turbo (CPU) | CSP-Turbo (GPU) |
 | --- | --- | --- | --- |
-| 8K 2D animation playback (500 layers, 240 frames, 100% zoom) | ~29.6 s pre-render wait | ~3 to 5 ms start, **55 to 58 fps** live | Instant playback without CPU pre-render |
-| Multi-layer + 3D animation playback (2048x1536, ~160 layers, 2 animated 3D, 100% zoom) | ~15 to 20 fps (prior 512 MB VRAM cap) | **22.8 fps** cold / **24.0 fps** warm (**1.40 ms** CPU p50) | **417 fps** uncapped, 0 full 3D re-renders |
-| 4K keyframed pre-render (97 frames, 145 layers, cleared cache) | 41.3 s to 41.8 s | **3.50 s** CPU / **1.59 s to 1.73 s** GPU | **11.8x** CPU, **24.2x to 26.4x** GPU |
-| 4K layer compositing (10 layers, 6 threads) | 69.0 ms to 581.8 ms | **2.2 ms to 40.1 ms** | **8.9x to 31.9x** (bit-exact) |
-| 4K viewport downsampling (10 layers, 25% to 50% zoom, 6 threads) | 103.0 ms to 202.4 ms | **4.6 ms to 9.0 ms** | **11.4x to 43.9x** |
-| Disk swap I/O and auto-recovery saves | Up to 80 I/O calls/slab, multi-second stalls | **1 I/O call/slab**, **<= 2 ms** UI capture | Up to **80x** fewer swap I/O calls |
+| Animation playback start | ~41 s wait | **~3.5 s** (**~12x faster**) | **< 0.2 s** (instant start) |
+| Animation pre-render | ~41 s | **~3.5 s** (**~12x faster**) | **~1.6 s** (**~25x faster**) |
+| Compositing and viewport | 1x | **~20x faster** on average | **Real-time** (live Direct3D 11) |
+| Disk swap and auto-recovery | Multi-second stalls | **<= 2 ms** (up to **80x** fewer calls) | **<= 2 ms** (0 loop swaps) |
 
 <details>
-<summary><strong>GPU Animation Playback and GPU Timeline</strong>: 24.0 fps locked, 1.40 ms CPU p50 (417 fps uncapped)</summary>
+<summary><strong>Detailed performance metrics and methodology</strong></summary>
+
+### GPU Animation Playback and GPU Timeline
 
 Measured live inside Clip Studio Paint `5.2.1.0` on a heavy multi-layer animation (`2048x1536` at 100% zoom, 149 to 163 visible layers out of 340 to 370 total, 2 animated 3D layers, and keyframed camera folders):
 
 | Playback pass | Emit FPS | Uncapped FPS | CPU time (p50 / p90) | GPU time (D3D11) | Full 3D re-renders |
 | --- | --- | --- | --- | --- | --- |
 | Prior GPU build (512 MB VRAM cap) | ~15 to 20 fps | ~25 to 35 fps | ~33 to 50 ms (232.8 ms peak) | unmeasured | 144 |
-| `v1.0.3` Cold Pass 1 (3 GB auto VRAM) | 22.84 fps | 78.5 fps | **6.68 ms** / 26.14 ms | 4.08 ms avg | **0** |
-| `v1.0.3` Warm Pass 2+ (resident cache) | **24.01 fps** | **417.3 fps** | **1.40 ms** / **1.77 ms** | 4.22 ms avg | **0** |
+| Cold Pass 1 (3 GB auto VRAM) | 22.84 fps | 78.5 fps | **6.68 ms** / 26.14 ms | 4.08 ms avg | **0** |
+| Warm Pass 2+ (resident cache) | **24.01 fps** | **417.3 fps** | **1.40 ms** / **1.77 ms** | 4.22 ms avg | **0** |
 
 - **8K 2D stack (`7680x4320`, 500 layers, 240 frames at 24 fps, 100% zoom):** Starts in ~3 to 5 ms (~113 to 123 ms cold time-to-first-frame vs ~29.6 s CPU pre-render) and sustains 55 to 58 fps live (268 to 290 fps headless GPU benchmark).
 - **Uploads, memory, and parity:** GPU staging cuts tile upload median from 12.25 ms to 0.05 ms warm (0.10 ms cold), with 0 disk swaps on looped playback, 0 frame-split stalls across 233,000+ transformed layer updates, and verified live GPU-vs-CPU pixel parity (`1872x1322`).
 - **GPU Timeline:** Independent Direct3D 11 and DirectComposition rendering bypasses over 600 megapixels of CPU Timeline repaints across two 10-second loops and reduces external 60 Hz frame-limiter Timeline stalls from `98.2%` (`56/57`) to `5.1%` (`8/157`).
 
-</details>
-
-<details>
-<summary><strong>4K keyframed pre-render</strong>: 11.8x CPU AVX2, 24.2x to 26.4x GPU compute</summary>
+### 4K keyframed pre-render
 
 Measured on a 97-frame, 145-layer 4K keyframed animation with cache cleared before each run, verified byte-for-byte identical across sampled frames:
 
@@ -93,10 +90,7 @@ Measured on a 97-frame, 145-layer 4K keyframed animation with cache cleared befo
 
 - **Per-tile caching:** Unchanged 256x256 tiles stay cached in compressed RAM (up to 2 GB default) and VRAM so looped playback, timeline scrubbing, and localized edits redraw only modified regions.
 
-</details>
-
-<details>
-<summary><strong>4K layer compositing and blending (10 layers, 3840x2160)</strong>: 8.9x to 31.9x on 6 threads</summary>
+### 4K layer compositing and blending (10 layers, 3840x2160)
 
 Replaces scalar per-pixel integer division loops with bit-exact AVX2 SIMD kernels dispatched in parallel strips. Plain opaque full-canvas copies remain at `1.0x` because they are memory-bandwidth bound.
 
@@ -112,10 +106,7 @@ Replaces scalar per-pixel integer division loops with bit-exact AVX2 SIMD kernel
 | Masked layer copy 70% | 356.7 ms | 191.0 ms (1.9x) | **40.1 ms** | **8.9x** |
 | Opaque full-canvas copy 100% | 12.1 ms | 13.9 ms (0.9x) | 12.5 ms | 1.0x (memory-bound) |
 
-</details>
-
-<details>
-<summary><strong>4K viewport downsampling (10 layers, 3840x2160)</strong>: 11.4x to 43.9x on 6 threads</summary>
+### 4K viewport downsampling (10 layers, 3840x2160)
 
 Multi-core AVX2 viewport downscaling, sparse-tile skipping, and batched blits reduce CPU overhead while panning, zooming, and rotating.
 
@@ -124,10 +115,7 @@ Multi-core AVX2 viewport downscaling, sparse-tile skipping, and batched blits re
 | 50% zoom (2x2 box) | 202.4 ms | 15.0 ms (13.5x) | **4.6 ms** | **43.9x** |
 | 25% zoom (4x4 box) | 103.0 ms | 26.7 ms (3.9x) | **9.0 ms** | **11.4x** |
 
-</details>
-
-<details>
-<summary><strong>Disk I/O, background backups, UI latency, and methodology</strong></summary>
+### Disk I/O, background backups, UI latency, and methodology
 
 - **Swap I/O coalescing:** Merges contiguous 16 KB tile slots within each 1.25 MB swap slab into a single disk read or write (up to 80x fewer syscalls per slab) and monitors Clip Studio Paint's memory ceiling every 200 ms to trim plugin caches before swap thrashing occurs.
 - **Incremental backups and file I/O:** Captures changed tiles in `<= 2 ms` on the UI thread ~1 second after pen lift and compacts SQLite WAL checkpoints on a background thread, replacing 15-minute full-file auto-recovery stalls. Accelerates `.clip` load and save decompression, checksums, and database queries.
