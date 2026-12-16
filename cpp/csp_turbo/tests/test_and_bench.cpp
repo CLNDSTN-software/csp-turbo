@@ -37409,6 +37409,7 @@ static int run_light_table_select_layer_tests() {
 }
 
 #include "e82_gpu_cpu_opt_tests.hpp" // E82 CPU-bottleneck / VRAM pass (V1-V7, --gpu-cpu-opt)
+#include "cel_flip_flicker_tests.hpp" // Cel-flip PlaybackLease / settle / preplan regression (F1-F6, --cel-flip-flicker)
 #include "crash_hardening_tests.hpp" // CrashShield, FatalCrashLatch, .ctem + child crash suite (T1-T8, C1-C6)
 
 int main(int argc, char** argv) {
@@ -37422,6 +37423,13 @@ int main(int argc, char** argv) {
 
     bool run_bench = true;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--cel-flip-flicker") == 0) {
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fcf = report_suite_fails("run_cel_flip_flicker_tests", cel_flip_flicker_tests::run_cel_flip_flicker_tests());
+            std::printf(fcf == 0 ? "ALL CEL-FLIP FLICKER TESTS PASSED\n" : "CEL-FLIP FLICKER: %d failures\n", fcf);
+            pool.shutdown();
+            return fcf == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--crash-hardening") == 0) {
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             const int fch = report_suite_fails("run_crash_hardening_tests", crash_hardening_tests::run_crash_hardening_tests(argv[0]));
@@ -37661,6 +37669,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_scrub_playback_3d_vram_lag_tests", run_scrub_playback_3d_vram_lag_tests());
     fails += report_suite_fails("run_rotate_double_tap_reset_tests", run_rotate_double_tap_reset_tests());
     fails += report_suite_fails("run_pan_rotate_overlay_nav_tests", run_pan_rotate_overlay_nav_tests());
+    fails += report_suite_fails("run_cel_flip_flicker_tests", cel_flip_flicker_tests::run_cel_flip_flicker_tests());
     fails += report_suite_fails("run_crash_hardening_tests", crash_hardening_tests::run_crash_hardening_tests(argv[0]));
     fails += report_suite_fails("run_fuzz_edge_tests", fuzz_edge::run_fuzz_edge_tests(1u)); // fast seeded fuzz pass (--fuzz-heavy = 10x)
     if (fails != 0) {
