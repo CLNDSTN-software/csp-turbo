@@ -72,6 +72,7 @@
 #include <cstring>
 
 #include "vertical_panel_dock.hpp"
+#include "crash_shield.hpp"
 
 namespace csp_turbo {
 namespace dock_dbltap {
@@ -838,6 +839,21 @@ public:
     // message is consumed (second tap of a double tap and its duplicates only).
     bool handle_pretranslate_msg(const MSG* msg, bool enabled, CollapseTarget target = CollapseTarget::Full) noexcept {
         if (!msg) return false;
+        const bool live = enabled && enabled_.load(std::memory_order_acquire) && verified_ && base_ != 0 &&
+                          !CrashShieldRegistry::get().is_tripped(ShieldEngine::DocksLayout);
+        if (!live) {
+            if (core_.armed()) core_.reset();
+            return false;
+        }
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::DocksLayout, "dock_dbltap_pretranslate", [&]() {
+            consumed = handle_pretranslate_msg_impl(msg, enabled, target);
+        });
+        return consumed;
+    }
+
+    bool handle_pretranslate_msg_impl(const MSG* msg, bool enabled, CollapseTarget target = CollapseTarget::Full) noexcept {
+        if (!msg) return false;
         const bool live = enabled && enabled_.load(std::memory_order_acquire) && verified_ && base_ != 0;
         if (!live) {
             if (core_.armed()) core_.reset();
@@ -983,15 +999,23 @@ private:
     }
 
     static bool vt_is(const void* obj, uintptr_t vt) noexcept {
-        return vpanel::seh::is_plausible_ptr(obj) &&
-               *reinterpret_cast<const uintptr_t*>(obj) == vt;
+        if (!vpanel::seh::is_plausible_ptr(obj)) return false;
+        __try {
+            return *reinterpret_cast<const uintptr_t*>(obj) == vt;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
     }
 
     static void* parent_of(const void* view) noexcept {
         if (!vpanel::seh::is_plausible_ptr(view)) return nullptr;
-        void* p = *reinterpret_cast<void* const*>(
-            reinterpret_cast<const uint8_t*>(view) + vpanel::off::kViewParentWeakPx);
-        return (p != view && vpanel::seh::is_plausible_ptr(p)) ? p : nullptr;
+        __try {
+            void* p = *reinterpret_cast<void* const*>(
+                reinterpret_cast<const uint8_t*>(view) + vpanel::off::kViewParentWeakPx);
+            return (p != view && vpanel::seh::is_plausible_ptr(p)) ? p : nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
+        }
     }
 
     // Fills cands_[0..out_n) from CSP's palette registry plus main shell PWDock slots. SEH-guarded, POD only.

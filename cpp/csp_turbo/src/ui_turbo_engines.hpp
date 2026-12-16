@@ -1333,7 +1333,15 @@ public:
     }
 
 private:
-    static LRESULT CALLBACK settle_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static LRESULT CALLBACK settle_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
+        try {
+            return settle_wndproc_impl(hwnd, msg, wParam, lParam);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+
+    static LRESULT settle_wndproc_impl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (msg == WM_TIMER && wParam == kSettleTimerId) {
             auto* self = reinterpret_cast<PaletteDragCoalescer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
             KillTimer(hwnd, kSettleTimerId);

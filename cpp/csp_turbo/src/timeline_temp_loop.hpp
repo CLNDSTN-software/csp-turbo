@@ -436,6 +436,18 @@ public:
         screen_tl_valid_.store(false, std::memory_order_release);
     }
 
+    void on_workspace_applied() noexcept {
+        abort_drag();
+        restore_hover_cursor();
+        btn_hover_ = false;
+        hover_part_ = kDragNone;
+        invalidate_all_overlays();
+        layout_valid_.store(false, std::memory_order_release);
+        ruler_valid_.store(false, std::memory_order_release);
+        btn_valid_.store(false, std::memory_order_release);
+        screen_tl_valid_.store(false, std::memory_order_release);
+    }
+
     // 0-syscall screen-space proximity test using MSG::pt (works for main_hwnd AND child canvas HWNDs!)
     bool is_screen_pt_near_timeline(POINT spt, int32_t pad = 32) const noexcept {
         if (!screen_tl_valid_.load(std::memory_order_acquire)) return true;
@@ -570,7 +582,8 @@ public:
     // Intercept configured toggle hotkey, native Timeline toolbar button hover/click,
     // and mouse drag on IN/OUT handles & top loop outline bar!
     bool handle_pretranslate_msg(MSG* msg, const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
-        if (!msg || !cfg.enabled || !ext.feature_temp_loop) {
+        if (!msg || !cfg.enabled || !ext.feature_temp_loop ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::TempLoop)) {
             abort_drag();
             if (btn_hover_ || hover_part_ != kDragNone) {
                 btn_hover_ = false;
@@ -580,6 +593,14 @@ public:
             }
             return false;
         }
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::TempLoop, "temp_loop_pretranslate", [&]() {
+            consumed = handle_pretranslate_msg_impl(msg, cfg, ext);
+        });
+        return consumed;
+    }
+
+    bool handle_pretranslate_msg_impl(MSG* msg, const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
 
         const UINT m = msg->message;
 

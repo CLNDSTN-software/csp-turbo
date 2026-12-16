@@ -324,6 +324,13 @@ public:
         }
     }
 
+    bool has_expired_hud_peek(uint64_t now_ms) const noexcept {
+        if (!click_hud_needs_erase_.load(std::memory_order_acquire)) return false;
+        if (drag_active_.load(std::memory_order_acquire)) return false;
+        const uint64_t until = click_hud_until_ms_.load(std::memory_order_acquire);
+        return (until == 0ULL || now_ms >= until);
+    }
+
     // Pure testable expiry state check: returns true exactly once when a previously shown brief
     // HUD pill has expired and needs a top-band repaint to erase cleanly (even with Turbo OFF!).
     bool check_hud_expiry_state(uint64_t now_ms) noexcept {
@@ -404,6 +411,32 @@ public:
         }
     }
 
+    void on_canvas_model_destroyed(void* canvas_model) noexcept {
+        if (!canvas_model) return;
+        void* am = active_model_.load(std::memory_order_acquire);
+        void* ctrl = active_ctrl_.load(std::memory_order_acquire);
+        void* ctrl_model = nullptr;
+        if (!am && ctrl) {
+            __try {
+                ctrl_model = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(ctrl) + 0x58);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                ctrl_model = nullptr;
+            }
+        }
+        if (am == canvas_model || ctrl_model == canvas_model) {
+            abort_drag();
+            paused_by_scrub_.store(false, std::memory_order_release);
+            click_pending_.store(false, std::memory_order_release);
+            swallow_next_rmb_up_.store(false, std::memory_order_release);
+            has_start_args_.store(false, std::memory_order_release);
+            active_model_.store(nullptr, std::memory_order_release);
+            active_ctrl_.store(nullptr, std::memory_order_release);
+            active_player_.store(nullptr, std::memory_order_release);
+            active_tl_.store(nullptr, std::memory_order_release);
+            current_layer_.store(nullptr, std::memory_order_release);
+        }
+    }
+
     // Pure testable helpers (v3.7.6) for canvas HWND hijack protection & post-lift scrub continuity.
     static bool should_replace_canvas_hwnd(
         HWND     prev_hwnd,
@@ -481,11 +514,19 @@ public:
     // Intercept UI thread messages BEFORE CSP's tools & menu bar.
     // Returns true if the message was consumed by Playback Mouse Scrubbing or Playback Click Options.
     bool handle_pretranslate_msg(MSG* msg, const TurboConfig& cfg, const TurboConfigExt& ext, HWND turbo_panel_hwnd) noexcept {
-        if (!msg || !cfg.enabled) {
+        if (!msg || !cfg.enabled || CrashShieldRegistry::get().is_tripped(ShieldEngine::PlaybackScrub)) {
             if (drag_active_.load(std::memory_order_acquire)) abort_drag();
             cancel_pending_click();
             return false;
         }
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::PlaybackScrub, "playback_pretranslate", [&]() {
+            consumed = handle_pretranslate_msg_impl(msg, cfg, ext, turbo_panel_hwnd);
+        });
+        return consumed;
+    }
+
+    bool handle_pretranslate_msg_impl(MSG* msg, const TurboConfig& cfg, const TurboConfigExt& ext, HWND turbo_panel_hwnd) noexcept {
 
         const UINT m = msg->message;
 
@@ -610,7 +651,7 @@ public:
 
     // Draw a crisp compact HUD pill directly onto the canvas DC while dragging or after a playback click.
     void draw_hud_pill(HDC hdc, HWND blit_hwnd, const TurboConfig& cfg, const TurboConfigExt& ext) const noexcept {
-        if (!hdc) return;
+        if (!hdc || (blit_hwnd && !IsWindow(blit_hwnd))) return;
         const bool is_drag = drag_active_.load(std::memory_order_acquire);
         if (!is_drag) {
             if (!ext.playback_click_hud && !click_hud_force_.load(std::memory_order_relaxed)) return;

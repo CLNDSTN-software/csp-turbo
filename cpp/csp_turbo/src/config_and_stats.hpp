@@ -14,6 +14,7 @@
 
 #include "turbo_paths.hpp"
 #include "text_sink.hpp"
+#include "crash_shield.hpp"
 
 namespace csp_turbo {
 
@@ -706,6 +707,15 @@ static_assert(kTurboStatsBugReportSlotOffset % alignof(std::atomic<uint64_t>) ==
 inline std::atomic<uint64_t>* turbo_stats_bug_report_slot(TurboStats* padded_stats, size_t stats_cap_bytes) noexcept {
     if (!padded_stats || stats_cap_bytes < kTurboStatsBugReportSlotOffset + sizeof(std::atomic<uint64_t>)) return nullptr;
     return reinterpret_cast<std::atomic<uint64_t>*>(reinterpret_cast<uint8_t*>(padded_stats) + kTurboStatsBugReportSlotOffset);
+}
+
+inline constexpr size_t kTurboStatsCrashShieldSlotOffset =
+    kTurboStatsBugReportSlotOffset + sizeof(std::atomic<uint64_t>);
+static_assert(kTurboStatsCrashShieldSlotOffset % alignof(std::atomic<uint64_t>) == 0,
+              "crash shield slot must be 8-byte aligned");
+inline std::atomic<uint64_t>* turbo_stats_crash_shield_slot(TurboStats* padded_stats, size_t stats_cap_bytes) noexcept {
+    if (!padded_stats || stats_cap_bytes < kTurboStatsCrashShieldSlotOffset + sizeof(std::atomic<uint64_t>)) return nullptr;
+    return reinterpret_cast<std::atomic<uint64_t>*>(reinterpret_cast<uint8_t*>(padded_stats) + kTurboStatsCrashShieldSlotOffset);
 }
 
 // save_config_to_ini() writes string values as UTF-8 into a BOM-less file, but GetPrivateProfileStringW decodes such a

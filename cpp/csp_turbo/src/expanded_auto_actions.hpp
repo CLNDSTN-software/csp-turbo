@@ -3689,10 +3689,31 @@ public:
         return recording_active_.load(std::memory_order_acquire);
     }
 
+    static bool read_layer_sp_pod_seh(const BoostSharedPtr* sp, BoostSharedPtr& out_sp) noexcept {
+        out_sp = BoostSharedPtr{ nullptr, nullptr };
+        if (!sp) return false;
+        __try {
+            out_sp = *sp;
+            return out_sp.ptr != nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_sp = BoostSharedPtr{ nullptr, nullptr };
+            return false;
+        }
+    }
+
     // Hook callback from PWLayerManager::SetCurrentLayer (CSP 5.2.1.0 @ 0x2349C30)
-    void on_layer_selected_event(const BoostSharedPtr* layer_byval, DWORD ui_tid, bool enabled) {
-        if (!layer_byval || !layer_byval->ptr) return;
+    void on_layer_selected_event(const BoostSharedPtr* layer_byval, DWORD ui_tid, bool enabled) noexcept {
+        BoostSharedPtr safe_sp{ nullptr, nullptr };
+        if (!read_layer_sp_pod_seh(layer_byval, safe_sp)) return;
         if (ui_tid != 0 && GetCurrentThreadId() != ui_tid) return;
+        if (CrashShieldRegistry::get().is_tripped(ShieldEngine::ExpandedActions)) return;
+        (void)crash_shield_call(ShieldEngine::ExpandedActions, "eaa_layer_sel", [&]() {
+            on_layer_selected_event_impl(&safe_sp, enabled);
+        });
+    }
+
+    void on_layer_selected_event_impl(const BoostSharedPtr* layer_byval, bool enabled) {
+        if (!layer_byval || !layer_byval->ptr) return;
         // Never overwrite last_layer_* or fire regular layer triggers for Light Table proxy layers
         // (children of doc_root matching 0x1424E2B70) or doc_root itself.
         if (is_light_table_layer_521_seh(layer_byval->ptr)) return;
@@ -3749,7 +3770,7 @@ public:
 
         ensure_msg_window();
         HWND mh = msg_hwnd_.load(std::memory_order_acquire);
-        if (mh && !pending_layer_trigger_.exchange(true, std::memory_order_acq_rel)) {
+        if (mh && IsWindow(mh) && !pending_layer_trigger_.exchange(true, std::memory_order_acq_rel)) {
             PostMessageW(mh, kMsgFireTrigger, static_cast<WPARAM>(ActionTriggerKind::OnLayerSelected), 0);
         }
     }
@@ -4276,6 +4297,13 @@ public:
 
     // Live Key State Observer called from detour_pretranslate_msg (UI thread, non-blocking, ~10ns fast path!)
     void on_pretranslate_key_msg(const MSG* msg, bool allow_triggers) noexcept {
+        if (!msg || CrashShieldRegistry::get().is_tripped(ShieldEngine::ExpandedActions)) return;
+        try {
+            on_pretranslate_key_msg_impl(msg, allow_triggers);
+        } catch (...) {}
+    }
+
+    void on_pretranslate_key_msg_impl(const MSG* msg, bool allow_triggers) {
         if (!msg) return;
         const UINT m = msg->message;
         if (m == WM_ACTIVATEAPP && msg->wParam == 0) {
@@ -10837,10 +10865,18 @@ private:
         }
     }
 
-    static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return msg_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT msg_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<ExpandedAutoActionsEngine*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -12788,7 +12824,15 @@ private:
         std::vector<FieldPickItem> items;
     };
 
-    static LRESULT CALLBACK hint_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK hint_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return hint_edit_subclass_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT hint_edit_subclass_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* st  = reinterpret_cast<StudioUiState*>(GetPropW(hwnd, L"CSPTurboHintSt"));
         const int idx = static_cast<int>(reinterpret_cast<intptr_t>(GetPropW(hwnd, L"CSPTurboHintIdx")));
         WNDPROC orig = (st && idx >= 0 && idx < 3) ? st->orig_ed_proc[idx] : nullptr;
@@ -12867,12 +12911,20 @@ private:
         return r;
     }
 
-    static LRESULT CALLBACK field_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK field_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return field_popup_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT field_popup_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         static constexpr int kItemH = 22;
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* ps = reinterpret_cast<FieldPopupState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!ps || !ps->studio_st) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -13105,15 +13157,23 @@ private:
         return kOpts;
     }
 
-    static LRESULT CALLBACK criteria_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK criteria_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return criteria_popup_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT criteria_popup_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         static constexpr int kHdrH  = 24;
         static constexpr int kRowH  = 24;
         static constexpr int kFootH = 30;
         static constexpr int kSbW   = 8;
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* ps = reinterpret_cast<CriteriaPopupState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!ps || !ps->studio_st) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -13369,12 +13429,20 @@ private:
         int            hover_idx        = -1;
     };
 
-    static LRESULT CALLBACK op_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK op_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return op_popup_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT op_popup_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         static constexpr int kItemH = 22;
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* ps = reinterpret_cast<OpPopupState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!ps || !ps->studio_st) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -13529,12 +13597,20 @@ private:
         }
     }
 
-    static LRESULT CALLBACK trigger_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK trigger_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return trigger_popup_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT trigger_popup_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         static constexpr int kItemH = 26;
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* ps = reinterpret_cast<TriggerPopupState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!ps || !ps->studio_st) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -13990,11 +14066,13 @@ private:
 
     static HWND create_studio_child(HWND parent_hwnd, void* ctx);
     static void on_studio_show_sync(HWND child_hwnd, void* ctx);
-    static LRESULT CALLBACK studio_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK studio_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
+    static LRESULT          studio_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     static HWND create_my_actions_child(HWND parent_hwnd, void* ctx);
     static void on_my_actions_show_sync(HWND child_hwnd, void* ctx);
-    static LRESULT CALLBACK my_actions_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK my_actions_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
+    static LRESULT          my_actions_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     CspNativePaletteHost palette_host_;
     CspNativePaletteHost my_actions_host_;
@@ -14155,7 +14233,15 @@ inline void ExpandedAutoActionsEngine::open_visual_studio(HWND owner_hwnd) {
     palette_host_.show_or_focus(owner_hwnd);
 }
 
-inline LRESULT CALLBACK ExpandedAutoActionsEngine::studio_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+inline LRESULT CALLBACK ExpandedAutoActionsEngine::studio_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    try {
+        return studio_wnd_proc_impl(hwnd, msg, wp, lp);
+    } catch (...) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+inline LRESULT ExpandedAutoActionsEngine::studio_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     static constexpr int kLeftW     = 232;
     static constexpr int kTopH      = 38;
     static constexpr int kSubHdrH   = 24;
@@ -14178,8 +14264,8 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::studio_wnd_proc(HWND hwnd, UI
 
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return TRUE;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+        return cs != nullptr;
     }
     auto* st = reinterpret_cast<StudioUiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -17247,7 +17333,15 @@ inline void ExpandedAutoActionsEngine::open_my_actions_window(HWND owner_hwnd) {
     my_actions_host_.show_or_focus(owner_hwnd);
 }
 
-inline LRESULT CALLBACK ExpandedAutoActionsEngine::my_actions_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+inline LRESULT CALLBACK ExpandedAutoActionsEngine::my_actions_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    try {
+        return my_actions_wnd_proc_impl(hwnd, msg, wp, lp);
+    } catch (...) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+inline LRESULT ExpandedAutoActionsEngine::my_actions_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     static constexpr int      kTopH        = 34;
     static constexpr int      kSubHdrH     = 24;
     static constexpr int      kRowH        = 26;
@@ -17256,8 +17350,8 @@ inline LRESULT CALLBACK ExpandedAutoActionsEngine::my_actions_wnd_proc(HWND hwnd
 
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return TRUE;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+        return cs != nullptr;
     }
     auto* st = reinterpret_cast<MyActionsUiState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!st) return DefWindowProcW(hwnd, msg, wp, lp);

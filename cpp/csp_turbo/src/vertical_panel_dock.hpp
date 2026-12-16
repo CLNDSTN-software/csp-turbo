@@ -71,6 +71,7 @@
 
 #include "csp_theme.hpp"
 #include "vpanel_workspace_codec.hpp"
+#include "crash_shield.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3255,13 +3256,22 @@ public:
     // dividers (invoked from detour_pretranslate_msg).
     bool handle_pretranslate_msg(MSG* msg, bool enabled) noexcept {
         if (!msg || !enabled || !enabled_latch_.load(std::memory_order_acquire) ||
-            !initialized_.load(std::memory_order_acquire) || !base_) {
+            !initialized_.load(std::memory_order_acquire) || !base_ ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::DocksLayout)) {
             if (divider_dragging_.load(std::memory_order_relaxed) ||
                 hover_active_.load(std::memory_order_relaxed)) {
                 abort_active_drag_and_hover(false);
             }
             return false;
         }
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::DocksLayout, "vpanel_pretranslate", [&]() {
+            consumed = handle_pretranslate_msg_impl(msg, enabled);
+        });
+        return consumed;
+    }
+
+    bool handle_pretranslate_msg_impl(MSG* msg, bool enabled) noexcept {
 
         const UINT m = msg->message;
 
@@ -3523,7 +3533,8 @@ public:
         bool enabled
     ) noexcept {
         if (!enabled || !enabled_latch_.load(std::memory_order_acquire) ||
-            !initialized_.load(std::memory_order_acquire) || !booth_this || !drop_evt) {
+            !initialized_.load(std::memory_order_acquire) || !booth_this || !drop_evt ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::DocksLayout)) {
             if (!enabled) clear_pending();
             return orig_fn(booth_this, drop_evt);
         }
@@ -3532,6 +3543,22 @@ public:
         if (!is_drop_view_event_seh(drop_evt)) {
             return orig_fn(booth_this, drop_evt);
         }
+
+        ScopedBusyOp busy(BusyOpBit::WorkspaceApply);
+        try {
+            return on_booth_drop_view_impl(orig_fn, booth_this, drop_evt, enabled);
+        } catch (...) {
+            clear_pending();
+            return orig_fn(booth_this, drop_evt);
+        }
+    }
+
+    int32_t on_booth_drop_view_impl(
+        FnBoothOnDropView orig_fn,
+        void* booth_this,
+        void* drop_evt,
+        bool enabled
+    ) {
 
         st_hittest_calls_.fetch_add(1, std::memory_order_relaxed);
 
@@ -3824,30 +3851,34 @@ public:
         // Always let CSP erase the slot first (consumes removed_child_byval).
         orig_fn(dock_this, removed_child_byval);
 
-        if (!initialized_.load(std::memory_order_acquire) || !dock_this) {
+        if (!initialized_.load(std::memory_order_acquire) || !dock_this ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::DocksLayout)) {
             return;
         }
-        if (reconstructing_splits_.load(std::memory_order_acquire)) {
-            return;
-        }
+        ScopedBusyOp busy(BusyOpBit::WorkspaceApply);
+        try {
+            if (reconstructing_splits_.load(std::memory_order_acquire)) {
+                return;
+            }
 
-        auto& st = deferred_state();
-        if (dock_this == st.collapsing_dock) {
-            return;
-        }
+            auto& st = deferred_state();
+            if (dock_this == st.collapsing_dock) {
+                return;
+            }
 
-        if (!is_tracked_or_structural_split_dock(dock_this)) {
-            return;
-        }
+            if (!is_tracked_or_structural_split_dock(dock_this)) {
+                return;
+            }
 
-        if (st.depth > 0) {
-            // Defer collapse until ExecuteDrop / active tree mutation completes!
-            // Pin dock_this with a strong BoostSp so it cannot dangle before drain.
-            queue_deferred_reconcile(dock_this, removed_px);
-            return;
-        }
+            if (st.depth > 0) {
+                // Defer collapse until ExecuteDrop / active tree mutation completes!
+                // Pin dock_this with a strong BoostSp so it cannot dangle before drain.
+                queue_deferred_reconcile(dock_this, removed_px);
+                return;
+            }
 
-        reconcile_split_after_removal(dock_this, removed_px);
+            reconcile_split_after_removal(dock_this, removed_px);
+        } catch (...) {}
     }
 
     // Hook #171: PWBooth::SetCollapseState (0x1CA7340).
@@ -4029,6 +4060,13 @@ public:
     // Called on UI thread after URApp::ApplyWorkspace to drop stale pointers
     // from destroyed layouts, restore persisted/legacy splits, and heal orphans.
     void on_workspace_applied() noexcept {
+        ScopedBusyOp busy(BusyOpBit::WorkspaceApply);
+        try {
+            on_workspace_applied_impl();
+        } catch (...) {}
+    }
+
+    void on_workspace_applied_impl() {
         abort_active_drag_and_hover(false);
         std::vector<PersistedSplitEntry> ws_splits;
         {

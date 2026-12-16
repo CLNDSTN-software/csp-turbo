@@ -879,7 +879,10 @@ private:
         if (place_changed) {
             const HRESULT hr = backend_->set_offset(s.visual, static_cast<float>(place.left), static_cast<float>(place.top));
             s.place = place;
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) {
+                if (is_device_lost_hr(hr)) on_device_lost();
+                return hr;
+            }
             if (s.mounted) do_commit();
         }
         return S_OK;

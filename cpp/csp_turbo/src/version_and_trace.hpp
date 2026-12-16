@@ -1,9 +1,10 @@
 #pragma once
 
 // ============================================================================
-// CSP-Turbo Multi-Version Handling, Hook Error Ledger & Crash/VEH Tracer
+// CSP-Turbo Multi-Version Handling, Hook Error Ledger & Hardened Crash Tracer
 //
-// Designed for safe migration across Clip Studio Paint updates:
+// Designed for safe migration across Clip Studio Paint updates & full crash
+// resilience:
 //   1. Reads host CLIPStudioPaint.exe identity (FileVersion, ProductVersion,
 //      PE TimeDateStamp, SizeOfImage, ImageBase, exact SHA-256).
 //   2. Matches against known CspVersionProfile entries; on an unknown/newer
@@ -14,23 +15,34 @@
 //   3. Traces every InlineHookX64 install (pass + exact expected vs actual
 //      prologue hex dump on mismatch) and supports INI-driven RVA blacklisting
 //      (`migration_skip_rvas=0x...,0x...`) for fast per-engine isolation.
-//   4. Registers a zero-allocation UnhandledExceptionFilter + fatal-fault VEH
-//      that attributes crashes to module+RVA, matching hook/trampoline/detour,
-//      register state, 24-frame stack trace, and thread-local hook breadcrumbs,
-//      writing <logs>\csp_turbo_crash_trace.log and flagging boot
-//      crash-loops automatically.
+//   4. Registers hardened crash handlers (SetUnhandledExceptionFilter +
+//      VEH-assisted UEF re-assertion + immediate StackOverflow/HeapCorruption
+//      VEH + CRT terminate/invalid_parameter/purecall/SIGABRT +
+//      SetThreadStackGuarantee):
+//        - Zero big stack locals & loader-lock-free module lookup
+//        - True crash-context RtlVirtualUnwind stack walk (even on RIP=0x0)
+//        - Latches FatalCrashLatch before invoking emergency callbacks
+//          (bug_report tail flush + Time-Travel WAL/sidecar emergency flush)
+//        - Optional dynamic dbghelp.dll minidump (pruned to newest 3)
 //
 // Strictly 100% Gen-0 ABI compatible (zero changes to shared structs).
 // ============================================================================
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <bcrypt.h>
 #include <psapi.h>
 
+#include "crash_shield.hpp"
 #include "csp_symbol_table.hpp"
 
 #include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +97,13 @@ struct MigrationConfig {
     uint32_t skip_rva_count           = 0;
 };
 
+struct CrashShieldIniConfig {
+    bool     enabled            = true;
+    uint32_t trip_threshold     = 1u;
+    bool     minidump_enabled   = true;
+    uint32_t emergency_flush_ms = 750u;
+};
+
 struct RegisteredHookEntry {
     uint64_t target_rva   = 0;
     uint64_t target_va    = 0;
@@ -125,33 +144,90 @@ struct ScopedHookBreadcrumb {
 
 class VersionAndTraceManager {
 public:
-    static const wchar_t* version_trace_path() noexcept  { return paths::version_trace_path(); }
-    static const wchar_t* crash_trace_path() noexcept    { return paths::crash_trace_path(); }
+    using EmergencyCrashCallbackFn = void(__cdecl*)(uint32_t exc_code, HANDLE hTraceFile) noexcept;
+    static constexpr size_t kMaxTrackedHooks       = 256;
+    static constexpr size_t kMaxEmergencyCallbacks = 8;
+
+    static const wchar_t* version_trace_path() noexcept { return paths::version_trace_path(); }
+    static const wchar_t* crash_trace_path() noexcept {
+        return (s_crash_trace_override[0] != L'\0') ? s_crash_trace_override : paths::crash_trace_path();
+    }
     static const wchar_t* pending_update_path() noexcept { return paths::pending_update_path(); }
-    static const wchar_t* boot_guard_path() noexcept     { return paths::boot_guard_path(); }
-    static constexpr size_t  kMaxTrackedHooks      = 256;
+    static const wchar_t* boot_guard_path() noexcept {
+        return (s_boot_guard_override[0] != L'\0') ? s_boot_guard_override : paths::boot_guard_path();
+    }
 
     static inline HostBinaryInfo           s_host{};
     static inline MigrationConfig          s_mcfg{};
+    static inline CrashShieldIniConfig     s_cs_cfg{};
     static inline const CspVersionProfile* s_matched_profile = nullptr;
     static inline char                     s_turbo_ver[32]   = "3.5.56";
     static inline uint32_t                 s_generation      = 0;
     static inline uint64_t                 s_init_tick_ms    = 0;
     static inline uint64_t                 s_dll_base        = 0;
     static inline uint64_t                 s_dll_end         = 0;
-    static inline PVOID                    s_veh_handle      = nullptr;
-    static inline LPTOP_LEVEL_EXCEPTION_FILTER s_prev_uef    = nullptr;
-    static inline std::terminate_handler   s_prev_terminate  = nullptr;
-    static inline _invalid_parameter_handler s_prev_invparam = nullptr;
-    static inline _purecall_handler        s_prev_purecall   = nullptr;
-    static inline bool                     s_crt_handlers_installed = false;
-    static inline std::atomic<uint32_t>    s_crash_dump_lock{0};
+
+    static inline std::atomic<bool>                         s_handlers_installed{false};
+    static inline PVOID                                     s_veh_handle = nullptr;
+    static inline std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> s_prev_uef{nullptr};
+    static inline std::terminate_handler                    s_prev_terminate = nullptr;
+    static inline _invalid_parameter_handler                s_prev_invparam  = nullptr;
+    static inline _purecall_handler                         s_prev_purecall  = nullptr;
+    static inline void(__cdecl* s_prev_sigabrt)(int)                         = nullptr;
+    static inline bool                                      s_crt_handlers_installed = false;
+    static inline std::atomic<uint32_t>                     s_crash_dump_lock{0};
+    static inline std::atomic<uint32_t>                     s_dump_owner_tid{0};
+    static inline uint32_t                                  s_last_dump_tid  = 0;
+    static inline uint32_t                                  s_last_dump_code = 0;
+    static inline uint64_t                                  s_last_dump_ms   = 0;
 
     static inline RegisteredHookEntry      s_hooks[kMaxTrackedHooks]{};
     static inline std::atomic<uint32_t>    s_hook_count{0};
     static inline std::atomic<uint32_t>    s_hooks_ok{0};
     static inline std::atomic<uint32_t>    s_hooks_failed{0};
     static inline std::atomic<uint32_t>    s_hooks_skipped{0};
+
+    static inline wchar_t                  s_crash_trace_override[MAX_PATH]{};
+    static inline wchar_t                  s_boot_guard_override[MAX_PATH]{};
+    static inline std::atomic<bool>        s_minidump_enabled{true};
+
+    static inline EmergencyCrashCallbackFn s_emergency_cbs[kMaxEmergencyCallbacks]{};
+    static inline std::atomic<uint32_t>    s_emergency_cb_count{0};
+
+    // Test overrides (isolated child-process tests keep all artifacts in %TEMP%)
+    static void set_crash_trace_path_override(const wchar_t* trace_path, const wchar_t* boot_guard = nullptr) noexcept {
+        if (trace_path && trace_path[0]) {
+            wcsncpy_s(s_crash_trace_override, trace_path, _TRUNCATE);
+        } else {
+            s_crash_trace_override[0] = L'\0';
+        }
+        if (boot_guard && boot_guard[0]) {
+            wcsncpy_s(s_boot_guard_override, boot_guard, _TRUNCATE);
+        } else {
+            s_boot_guard_override[0] = L'\0';
+        }
+    }
+
+    static void set_minidump_enabled(bool enabled) noexcept {
+        s_minidump_enabled.store(enabled, std::memory_order_release);
+    }
+
+    static void register_emergency_crash_callback(EmergencyCrashCallbackFn fn) noexcept {
+        if (!fn) return;
+        const uint32_t cur = s_emergency_cb_count.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < cur && i < kMaxEmergencyCallbacks; ++i) {
+            if (s_emergency_cbs[i] == fn) return;
+        }
+        if (cur < kMaxEmergencyCallbacks) {
+            s_emergency_cbs[cur] = fn;
+            s_emergency_cb_count.store(cur + 1u, std::memory_order_release);
+        }
+    }
+
+    static void clear_emergency_crash_callbacks() noexcept {
+        s_emergency_cb_count.store(0u, std::memory_order_release);
+        for (auto& cb : s_emergency_cbs) cb = nullptr;
+    }
 
     static void format_utc_now(char* buf, size_t cap) noexcept {
         SYSTEMTIME st{};
@@ -184,6 +260,23 @@ public:
         WriteFile(h, text, static_cast<DWORD>(std::strlen(text)), &w, nullptr);
     }
 
+    static void load_crash_shield_config(const wchar_t* ini_path) noexcept {
+        CrashShieldIniConfig c{};
+        if (ini_path && GetFileAttributesW(ini_path) != INVALID_FILE_ATTRIBUTES) {
+            c.enabled = GetPrivateProfileIntW(L"crash_shield", L"crash_shield_enabled", 1, ini_path) != 0;
+            const int th = static_cast<int>(
+                GetPrivateProfileIntW(L"crash_shield", L"crash_shield_trip_threshold", 1, ini_path));
+            c.trip_threshold = static_cast<uint32_t>((th >= 1 && th <= 100) ? th : 1);
+            c.minidump_enabled = GetPrivateProfileIntW(L"crash_shield", L"crash_minidump_enabled", 1, ini_path) != 0;
+            const int fm = static_cast<int>(
+                GetPrivateProfileIntW(L"crash_shield", L"crash_emergency_flush_ms", 750, ini_path));
+            c.emergency_flush_ms = static_cast<uint32_t>((fm >= 50 && fm <= 5000) ? fm : 750);
+        }
+        s_cs_cfg = c;
+        s_minidump_enabled.store(c.minidump_enabled, std::memory_order_release);
+        CrashShieldRegistry::get().configure(c.enabled, c.trip_threshold);
+    }
+
     static void load_migration_config(const wchar_t* ini_path) noexcept {
         MigrationConfig mc{};
         if (ini_path && GetFileAttributesW(ini_path) != INVALID_FILE_ATTRIBUTES) {
@@ -214,6 +307,7 @@ public:
             }
         }
         s_mcfg = mc;
+        load_crash_shield_config(ini_path);
     }
 
     static bool is_rva_blacklisted(uint64_t rva) noexcept {
@@ -321,7 +415,6 @@ public:
         if (_wfopen_s(&f, pending_update_path(), L"wb") != 0 || !f) return;
         char utc[32]{};
         format_utc_now(utc, sizeof(utc));
-        // Escape backslashes in exe_path_utf8
         char esc[MAX_PATH * 4]{};
         size_t o = 0;
         for (size_t i = 0; info.exe_path_utf8[i] && o + 2 < sizeof(esc); ++i) {
@@ -358,7 +451,44 @@ public:
     }
 
     static bool crash_handlers_installed() noexcept {
-        return s_veh_handle != nullptr || s_prev_uef != nullptr;
+        return s_handlers_installed.load(std::memory_order_acquire) || s_veh_handle != nullptr;
+    }
+
+    static void cache_known_modules(uint32_t generation) noexcept {
+        auto reg_hmod = [](HMODULE hm, const char* fallback_name) noexcept {
+            if (!hm) return;
+            MODULEINFO mi{};
+            if (!GetModuleInformation(GetCurrentProcess(), hm, &mi, sizeof(mi))) return;
+            char path_u8[MAX_PATH]{};
+            const DWORD len = GetModuleFileNameA(hm, path_u8, MAX_PATH);
+            const char* base_name = fallback_name;
+            if (len > 0 && len < MAX_PATH) {
+                base_name = path_u8;
+                for (DWORD i = 0; i < len; ++i) {
+                    if (path_u8[i] == '\\' || path_u8[i] == '/') base_name = path_u8 + i + 1;
+                }
+            }
+            const uint64_t b = reinterpret_cast<uint64_t>(mi.lpBaseOfDll);
+            register_crash_module_range(b, b + mi.SizeOfImage, base_name);
+        };
+
+        reg_hmod(GetModuleHandleW(nullptr), "CLIPStudioPaint.exe");
+        HMODULE hSelf = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&VersionAndTraceManager::cache_known_modules), &hSelf) && hSelf) {
+            MODULEINFO mi{};
+            if (GetModuleInformation(GetCurrentProcess(), hSelf, &mi, sizeof(mi))) {
+                s_dll_base = reinterpret_cast<uint64_t>(mi.lpBaseOfDll);
+                s_dll_end  = s_dll_base + mi.SizeOfImage;
+            }
+            char self_tag[48]{};
+            std::snprintf(self_tag, sizeof(self_tag), "CSP-Turbo_gen%u.dll", generation);
+            reg_hmod(hSelf, self_tag);
+        }
+        reg_hmod(GetModuleHandleW(L"kernel32.dll"), "kernel32.dll");
+        reg_hmod(GetModuleHandleW(L"kernelbase.dll"), "kernelbase.dll");
+        reg_hmod(GetModuleHandleW(L"ntdll.dll"), "ntdll.dll");
+        reg_hmod(GetModuleHandleW(L"user32.dll"), "user32.dll");
     }
 
     // Call once during initialize_once() (or hot_attach_impl()).
@@ -371,10 +501,6 @@ public:
         bool           is_hot_reload,
         void           (*log_init_fn)(const char*)
     ) noexcept {
-        // Fast host-process gate: only attach when hosted by CLIPStudioPaint.exe!
-        // Non-CSP processes (companion launchers, plugin scanners, LoadLibrary smoke tests) must bail
-        // out silently BEFORE touching boot_guard, installing VEH/UEF crash handlers, overwriting
-        // pending_csp_update.json, or writing spurious unknown-version entries to init/trace logs.
         wchar_t host_exe[MAX_PATH]{};
         const DWORD host_len = GetModuleFileNameW(nullptr, host_exe, MAX_PATH);
         if (host_len == 0 || host_len >= MAX_PATH || !is_csp_host_exe_path(host_exe)) {
@@ -387,17 +513,7 @@ public:
         s_generation   = generation;
         s_init_tick_ms = GetTickCount64();
         load_migration_config(ini_path);
-
-        // Cache our own DLL range so crash tracer knows whether RIP / frames are inside CSP-Turbo-Core.dll
-        HMODULE hSelf = nullptr;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(&VersionAndTraceManager::begin_session), &hSelf) && hSelf) {
-            MODULEINFO mi{};
-            if (GetModuleInformation(GetCurrentProcess(), hSelf, &mi, sizeof(mi))) {
-                s_dll_base = reinterpret_cast<uint64_t>(mi.lpBaseOfDll);
-                s_dll_end  = s_dll_base + mi.SizeOfImage;
-            }
-        }
+        cache_known_modules(generation);
 
         s_hook_count.store(0, std::memory_order_relaxed);
         s_hooks_ok.store(0, std::memory_order_relaxed);
@@ -405,6 +521,10 @@ public:
         s_hooks_skipped.store(0, std::memory_order_relaxed);
 
         probe_host_binary(s_host);
+        if (s_host.image_base && s_host.size_of_image) {
+            register_crash_module_range(s_host.image_base, s_host.image_base + s_host.size_of_image,
+                                        "CLIPStudioPaint.exe");
+        }
         s_matched_profile = match_profile(s_host);
 
         // Load Hybrid Self-Healing Symbol & Struct-Offset Map (profiles/csp_<sha8>.map + runtime IAT/RTTI)
@@ -430,7 +550,6 @@ public:
         append_trace_line(version_trace_path(), line);
 
         // Boot crash-loop protection (only on cold boot, never blocks hot-reload):
-        // If previous run crashed inside CSP-Turbo within 15s of startup, abort safely once and clear the flag!
         if (!is_hot_reload && s_mcfg.crash_loop_guard &&
             GetFileAttributesW(boot_guard_path()) != INVALID_FILE_ATTRIBUTES) {
             DeleteFileW(boot_guard_path());
@@ -466,11 +585,9 @@ public:
             append_trace_line(version_trace_path(),
                 "MIGRATION_PARTIAL_MODE: allow_unknown_version=1 -> proceeding with strict byte-for-byte prologue verification per hook.");
         } else {
-            // Known or dynamically-mapped supported version: remove stale pending_csp_update.json if any
             DeleteFileW(pending_update_path());
         }
 
-        // Install crash handlers only after confirming this CLIPStudioPaint.exe session will actually attach.
         if (s_mcfg.enable_crash_tracer) {
             install_crash_handlers();
         }
@@ -484,7 +601,7 @@ public:
         const uint64_t rva = va - s_host.image_base;
         if (rva == 0ULL) {
             s_hooks_skipped.fetch_add(1, std::memory_order_relaxed);
-            return false; // Explicitly deferred/retired hook for this CSP version
+            return false;
         }
         if (is_rva_blacklisted(rva)) {
             s_hooks_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -538,7 +655,6 @@ public:
 
         s_hooks_failed.fetch_add(1, std::memory_order_relaxed);
 
-        // Format exact expected vs actual prologue hex so version drift is immediately diagnosable!
         char exp_hex[96]{}, act_hex[96]{};
         const size_t n = (stolen_len < 32) ? stolen_len : 32;
         if (expected_bytes) {
@@ -584,45 +700,117 @@ public:
             s_hooks_ok.load(std::memory_order_relaxed),
             s_hooks_failed.load(std::memory_order_relaxed),
             s_hooks_skipped.load(std::memory_order_relaxed),
-            (s_veh_handle != nullptr || s_prev_uef != nullptr) ? 1 : 0
+            crash_handlers_installed() ? 1 : 0
         );
         append_trace_line(version_trace_path(), line);
     }
 
+    // Lock-free / alloc-free re-assertion of our UEF at the front of the chain
+    static void ensure_uef_chained() noexcept {
+        if (!s_handlers_installed.load(std::memory_order_acquire)) return;
+        LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(&unhandled_exception_filter);
+        if (prev != &unhandled_exception_filter) {
+            s_prev_uef.store(prev, std::memory_order_release);
+        }
+    }
+
     static void install_crash_handlers() noexcept {
+        if (s_handlers_installed.exchange(true, std::memory_order_acq_rel)) return;
+        install_thread_stack_guarantee(32768u);
+        cache_known_modules(s_generation);
+        if (s_init_tick_ms == 0ULL) s_init_tick_ms = GetTickCount64();
+
+        LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(&unhandled_exception_filter);
+        if (prev != &unhandled_exception_filter) {
+            s_prev_uef.store(prev, std::memory_order_release);
+        }
+        // Append at end of VEH list (First=0): handles StackOverflow/HeapCorruption directly and
+        // re-asserts UEF for other fatal hardware codes without disturbing handled C++/CSP SEH.
         if (!s_veh_handle) {
-            // UnhandledExceptionFilter runs AFTER all SEH handlers decline and catches true crashes.
-            s_prev_uef = SetUnhandledExceptionFilter(&unhandled_exception_filter);
+            s_veh_handle = AddVectoredExceptionHandler(0, &vectored_fatal_prefilter);
         }
         if (!s_crt_handlers_installed) {
             s_prev_terminate = std::set_terminate(&crt_terminate_handler);
             s_prev_invparam  = _set_invalid_parameter_handler(&crt_invalid_param_handler);
             s_prev_purecall  = _set_purecall_handler(&crt_purecall_handler);
+            s_prev_sigabrt   = std::signal(SIGABRT, &crt_abort_signal_handler);
             s_crt_handlers_installed = true;
         }
     }
 
     static void uninstall_crash_handlers() noexcept {
+        if (!s_handlers_installed.exchange(false, std::memory_order_acq_rel)) return;
         if (s_crt_handlers_installed) {
             std::set_terminate(s_prev_terminate);
             _set_invalid_parameter_handler(s_prev_invparam);
             _set_purecall_handler(s_prev_purecall);
+            std::signal(SIGABRT, s_prev_sigabrt ? s_prev_sigabrt : SIG_DFL);
             s_prev_terminate = nullptr;
             s_prev_invparam  = nullptr;
             s_prev_purecall  = nullptr;
+            s_prev_sigabrt   = nullptr;
             s_crt_handlers_installed = false;
         }
         if (s_veh_handle) {
             RemoveVectoredExceptionHandler(s_veh_handle);
             s_veh_handle = nullptr;
         }
-        if (s_prev_uef) {
-            SetUnhandledExceptionFilter(s_prev_uef);
-            s_prev_uef = nullptr;
-        }
+        LPTOP_LEVEL_EXCEPTION_FILTER prev = s_prev_uef.exchange(nullptr, std::memory_order_acq_rel);
+        SetUnhandledExceptionFilter(prev); // Restores even when prev == nullptr!
+        clear_emergency_crash_callbacks();
     }
 
 private:
+    struct CrashScratchBuf {
+        struct DmpEnt { wchar_t name[MAX_PATH]; uint64_t ft; };
+        CONTEXT          ctx_copy{};
+        uint64_t         frames[24]{};
+        char             buf[1024]{};
+        char             mod_buf[192]{};
+        char             hook_buf[128]{};
+        char             shield_buf[320]{};
+        char             utc[32]{};
+        DmpEnt           ents[16]{};
+        WIN32_FIND_DATAW fd{};
+        wchar_t          dump_dir[MAX_PATH]{};
+        wchar_t          dmp_path[MAX_PATH]{};
+        wchar_t          pat[MAX_PATH]{};
+        wchar_t          delp[MAX_PATH]{};
+    };
+    static inline CrashScratchBuf s_scratch{};
+
+    struct MiniDumpExceptionInfoPod {
+        DWORD               ThreadId;
+        PEXCEPTION_POINTERS ExceptionPointers;
+        BOOL                ClientPointers;
+    };
+    using MiniDumpWriteDumpFn = BOOL(WINAPI*)(
+        HANDLE hProcess, DWORD ProcessId, HANDLE hFile, uint32_t DumpType,
+        MiniDumpExceptionInfoPod* ExceptionParam, void* UserStreamParam, void* CallbackParam
+    );
+
+    static bool is_turbo_module_name(const char* name) noexcept {
+        if (!name) return false;
+        for (const char* p = name; *p; ++p) {
+            if (_strnicmp(p, "CSP-Turbo", 9) == 0) return true;
+        }
+        return false;
+    }
+
+    static bool is_addr_in_turbo(uint64_t addr) noexcept {
+        if (addr == 0ULL) return false;
+        if (s_dll_base != 0ULL && addr >= s_dll_base && addr < s_dll_end) return true;
+        const SharedCrashBlock* blk = detail::get_shared_crash_block();
+        const uint32_t cnt = blk->module_count.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < cnt && i < SharedCrashBlock::kMaxMods; ++i) {
+            const auto& m = blk->modules[i];
+            if (m.base != 0ULL && addr >= m.base && addr < m.end && is_turbo_module_name(m.name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static const char* describe_addr_in_hooks(uint64_t addr, char* buf, size_t cap) noexcept {
         const uint32_t cnt = s_hook_count.load(std::memory_order_relaxed);
         const uint32_t lim = (cnt < kMaxTrackedHooks) ? cnt : static_cast<uint32_t>(kMaxTrackedHooks);
@@ -652,66 +840,345 @@ private:
         return buf;
     }
 
+    // Strictly loader-lock-free: consults pre-cached module table first, then VirtualQuery AllocationBase.
     static bool format_module_rva(uint64_t addr, char* out, size_t cap) noexcept {
-        HMODULE hMod = nullptr;
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(addr), &hMod) && hMod) {
-            char mod_path[MAX_PATH]{};
-            DWORD len = GetModuleFileNameA(hMod, mod_path, MAX_PATH);
-            const char* base_name = mod_path;
-            for (DWORD i = 0; i < len; ++i) {
-                if (mod_path[i] == '\\' || mod_path[i] == '/') base_name = mod_path + i + 1;
+        if (addr == 0ULL) {
+            std::snprintf(out, cap, "<null>+0x0");
+            return false;
+        }
+        const SharedCrashBlock* blk = detail::get_shared_crash_block();
+        const uint32_t cnt = blk->module_count.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < cnt && i < SharedCrashBlock::kMaxMods; ++i) {
+            const auto& m = blk->modules[i];
+            if (m.base != 0ULL && addr >= m.base && addr < m.end) {
+                std::snprintf(out, cap, "%s+0x%llX (0x%llX)", m.name,
+                              static_cast<unsigned long long>(addr - m.base),
+                              static_cast<unsigned long long>(addr));
+                return true;
             }
-            const uint64_t rva = addr - reinterpret_cast<uint64_t>(hMod);
-            std::snprintf(out, cap, "%s+0x%llX (0x%llX)", base_name,
-                          static_cast<unsigned long long>(rva), static_cast<unsigned long long>(addr));
+        }
+        if (s_dll_base != 0ULL && addr >= s_dll_base && addr < s_dll_end) {
+            std::snprintf(out, cap, "CSP-Turbo_gen%u.dll+0x%llX (0x%llX)", s_generation,
+                          static_cast<unsigned long long>(addr - s_dll_base),
+                          static_cast<unsigned long long>(addr));
+            return true;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.AllocationBase != nullptr) {
+            const uint64_t alloc_b = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+            std::snprintf(out, cap, "mod@0x%llX+0x%llX (0x%llX)",
+                          static_cast<unsigned long long>(alloc_b),
+                          static_cast<unsigned long long>(addr - alloc_b),
+                          static_cast<unsigned long long>(addr));
             return true;
         }
         std::snprintf(out, cap, "<unbacked>+0x%llX", static_cast<unsigned long long>(addr));
         return false;
     }
 
-    static void log_crt_fatal_event(const char* kind, const char* detail) noexcept {
-        if (s_crash_dump_lock.exchange(1, std::memory_order_acq_rel) != 0) return;
+    static USHORT unwind_from_context_pod(const CONTEXT* src_ctx, uint64_t* out_frames, USHORT max_frames) noexcept {
+        if (!src_ctx || !out_frames || max_frames == 0) return 0;
+        USHORT n = 0;
+        __try {
+            s_scratch.ctx_copy = *src_ctx;
+            CONTEXT& c = s_scratch.ctx_copy;
+            for (USHORT i = 0; i < max_frames; ++i) {
+                out_frames[n++] = c.Rip;
+                if (c.Rip == 0ULL && i > 0) break;
+                DWORD64 img_base = 0;
+                PRUNTIME_FUNCTION rf = (c.Rip != 0ULL) ? RtlLookupFunctionEntry(c.Rip, &img_base, nullptr) : nullptr;
+                if (rf) {
+                    PVOID hdata = nullptr;
+                    DWORD64 estab = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, img_base, c.Rip, rf, &c, &hdata, &estab, nullptr);
+                } else {
+                    if (c.Rsp < 0x10000ULL) break;
+                    const uint64_t ret = *reinterpret_cast<const uint64_t*>(c.Rsp);
+                    c.Rip = ret;
+                    c.Rsp += 8ULL;
+                }
+                if (c.Rip == 0ULL) break;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        return n;
+    }
 
-        void* frames[24]{};
-        const USHORT nframes = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
-        bool turbo_involved = false;
-        for (USHORT i = 0; i < nframes; ++i) {
-            const uint64_t a = reinterpret_cast<uint64_t>(frames[i]);
-            if (a >= s_dll_base && a < s_dll_end) { turbo_involved = true; break; }
+    static void ensure_parent_dir_for_file(const wchar_t* file_path) noexcept {
+        if (!file_path || !file_path[0]) return;
+        wchar_t dir[MAX_PATH]{};
+        wcsncpy_s(dir, file_path, _TRUNCATE);
+        wchar_t* slash = std::wcsrchr(dir, L'\\');
+        if (!slash) slash = std::wcsrchr(dir, L'/');
+        if (slash && slash > dir) {
+            *slash = L'\0';
+            CreateDirectoryW(dir, nullptr);
+        }
+    }
+
+    static void invoke_emergency_cb_pod(EmergencyCrashCallbackFn cb, uint32_t exc_code, HANDLE hTraceFile) noexcept {
+        __try {
+            cb(exc_code, hTraceFile);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    static void run_emergency_callbacks(uint32_t exc_code, HANDLE hTraceFile) noexcept {
+        const uint32_t n = s_emergency_cb_count.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < n && i < kMaxEmergencyCallbacks; ++i) {
+            EmergencyCrashCallbackFn cb = s_emergency_cbs[i];
+            if (cb) invoke_emergency_cb_pod(cb, exc_code, hTraceFile);
+        }
+    }
+
+    static void write_minidump_and_prune(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path) noexcept {
+        if (!s_minidump_enabled.load(std::memory_order_acquire) || !ep) return;
+        // Dynamically loaded only on fatal crash -> zero static dbghelp.dll PE import!
+        HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
+        if (!hDbg) return;
+        auto fn_dump = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump"));
+        if (!fn_dump) {
+            FreeLibrary(hDbg);
+            return;
+        }
+        wchar_t* dump_dir = s_scratch.dump_dir;
+        dump_dir[0] = L'\0';
+        if (trace_file_path && trace_file_path[0]) {
+            wcsncpy_s(dump_dir, MAX_PATH, trace_file_path, _TRUNCATE);
+            wchar_t* slash = std::wcsrchr(dump_dir, L'\\');
+            if (!slash) slash = std::wcsrchr(dump_dir, L'/');
+            if (slash) *slash = L'\0';
+            else dump_dir[0] = L'\0';
+        }
+        if (dump_dir[0] == L'\0') {
+            wcsncpy_s(dump_dir, MAX_PATH, paths::log_dir(), _TRUNCATE);
+        }
+        if (dump_dir[0] == L'\0') {
+            FreeLibrary(hDbg);
+            return;
+        }
+        CreateDirectoryW(dump_dir, nullptr);
+
+        SYSTEMTIME st{};
+        GetSystemTime(&st);
+        wchar_t* dmp_path = s_scratch.dmp_path;
+        std::swprintf(dmp_path, MAX_PATH, L"%s\\csp_turbo_crash_%lu_%04u%02u%02uT%02u%02u%02uZ.dmp",
+                      dump_dir, static_cast<unsigned long>(GetCurrentProcessId()),
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        HANDLE hf = CreateFileW(dmp_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            MiniDumpExceptionInfoPod mei{};
+            mei.ThreadId          = GetCurrentThreadId();
+            mei.ExceptionPointers = ep;
+            mei.ClientPointers    = FALSE;
+            // MiniDumpNormal (0) | MiniDumpWithThreadInfo (0x1000)
+            fn_dump(GetCurrentProcess(), GetCurrentProcessId(), hf, 0x00001000u, &mei, nullptr, nullptr);
+            CloseHandle(hf);
         }
 
-        paths::ensure_log_dir();
-        HANDLE h = CreateFileW(crash_trace_path(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        // Keep newest 3 minidumps
+        wchar_t* pat = s_scratch.pat;
+        std::swprintf(pat, MAX_PATH, L"%s\\csp_turbo_crash_*.dmp", dump_dir);
+        auto* ents = s_scratch.ents;
+        size_t cnt = 0;
+        std::memset(&s_scratch.fd, 0, sizeof(s_scratch.fd));
+        HANDLE hFind = FindFirstFileW(pat, &s_scratch.fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if ((s_scratch.fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                if (cnt < 16u) {
+                    wcsncpy_s(ents[cnt].name, s_scratch.fd.cFileName, _TRUNCATE);
+                    ents[cnt].ft = (static_cast<uint64_t>(s_scratch.fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                                   s_scratch.fd.ftLastWriteTime.dwLowDateTime;
+                    ++cnt;
+                }
+            } while (FindNextFileW(hFind, &s_scratch.fd));
+            FindClose(hFind);
+        }
+        for (size_t i = 0; i < cnt; ++i) {
+            for (size_t j = i + 1u; j < cnt; ++j) {
+                if (ents[j].ft > ents[i].ft) {
+                    const CrashScratchBuf::DmpEnt tmp = ents[i];
+                    ents[i] = ents[j];
+                    ents[j] = tmp;
+                }
+            }
+        }
+        for (size_t i = 3u; i < cnt; ++i) {
+            wchar_t* delp = s_scratch.delp;
+            std::swprintf(delp, MAX_PATH, L"%s\\%s", dump_dir, ents[i].name);
+            DeleteFileW(delp);
+        }
+        FreeLibrary(hDbg);
+    }
+
+    static void write_minidump_and_prune_seh(EXCEPTION_POINTERS* ep, const wchar_t* trace_file_path) noexcept {
+        __try {
+            write_minidump_and_prune(ep, trace_file_path);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    static bool is_hardware_fatal_code(DWORD code) noexcept {
+        switch (code) {
+            case EXCEPTION_ACCESS_VIOLATION:
+            case EXCEPTION_ILLEGAL_INSTRUCTION:
+            case EXCEPTION_PRIV_INSTRUCTION:
+            case EXCEPTION_INT_DIVIDE_BY_ZERO:
+            case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+            case STATUS_STACK_OVERFLOW:
+            case 0xC0000374u: // STATUS_HEAP_CORRUPTION
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static LONG CALLBACK vectored_fatal_prefilter(EXCEPTION_POINTERS* ep) noexcept {
+        if (!s_handlers_installed.load(std::memory_order_acquire)) return EXCEPTION_CONTINUE_SEARCH;
+        if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+        const DWORD code = ep->ExceptionRecord->ExceptionCode;
+        if (!is_hardware_fatal_code(code)) return EXCEPTION_CONTINUE_SEARCH;
+
+        // Inside CrashShield/CSP-Turbo's own SEH guard: let local __except catch cleanly!
+        if (tls_turbo_seh_depth() > 0u) return EXCEPTION_CONTINUE_SEARCH;
+
+        // Re-assert our UEF right before unwinding so even if CSP/CRT/hostile code overwrote
+        // SetUnhandledExceptionFilter earlier, unhandled faults still hit unhandled_exception_filter!
+        ensure_uef_chained();
+
+        // For non-recoverable Stack Overflow / Heap Corruption, flush emergency state right away
+        // because Windows fast-fail or missing frame handlers may terminate before UEF runs.
+        if (code == STATUS_STACK_OVERFLOW || code == 0xC0000374u) {
+            emit_fatal_crash_report(ep, nullptr, nullptr, true);
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static void emit_fatal_crash_report(
+        EXCEPTION_POINTERS* ep,
+        const char*         crt_kind,
+        const char*         crt_detail,
+        bool                is_fatal
+    ) noexcept {
+        const DWORD tid = GetCurrentThreadId();
+        if (s_crash_dump_lock.exchange(1u, std::memory_order_acq_rel) != 0u) {
+            if (s_dump_owner_tid.load(std::memory_order_acquire) == tid) return;
+            for (int iter = 0; iter < 300; ++iter) {
+                if (s_crash_dump_lock.load(std::memory_order_acquire) == 0u) break;
+                Sleep(5);
+            }
+            if (is_fatal) FatalCrashLatch::mark_fatal_crash();
+            return;
+        }
+        s_dump_owner_tid.store(tid, std::memory_order_release);
+
+        const uint32_t code = ep && ep->ExceptionRecord ? static_cast<uint32_t>(ep->ExceptionRecord->ExceptionCode) : 0xE0435254u;
+        const uint64_t now_ms = GetTickCount64();
+        if (s_last_dump_tid == tid && s_last_dump_code == code && now_ms >= s_last_dump_ms && (now_ms - s_last_dump_ms) < 2000ULL) {
+            // Avoid duplicate VEH -> UEF dump for the exact same fatal fault
+            if (is_fatal) FatalCrashLatch::mark_fatal_crash();
+            s_dump_owner_tid.store(0u, std::memory_order_release);
+            s_crash_dump_lock.store(0u, std::memory_order_release);
+            return;
+        }
+        s_last_dump_tid  = tid;
+        s_last_dump_code = code;
+        s_last_dump_ms   = now_ms;
+
+        if (is_fatal) {
+            FatalCrashLatch::mark_fatal_crash();
+        }
+
+        USHORT nframes = 0;
+        if (ep && ep->ContextRecord) {
+            nframes = unwind_from_context_pod(ep->ContextRecord, s_scratch.frames, 24);
+        } else {
+            void* raw_frames[24]{};
+            nframes = RtlCaptureStackBackTrace(1, 24, raw_frames, nullptr);
+            for (USHORT i = 0; i < nframes; ++i) s_scratch.frames[i] = reinterpret_cast<uint64_t>(raw_frames[i]);
+        }
+
+        const uint64_t rip = (ep && ep->ContextRecord) ? ep->ContextRecord->Rip : (nframes > 0 ? s_scratch.frames[0] : 0ULL);
+        bool turbo_involved = is_addr_in_turbo(rip);
+        for (USHORT i = 0; i < nframes && !turbo_involved; ++i) {
+            if (is_addr_in_turbo(s_scratch.frames[i])) turbo_involved = true;
+        }
+
+        const wchar_t* trace_p = crash_trace_path();
+        if (s_crash_trace_override[0] == L'\0') {
+            paths::ensure_log_dir();
+        } else {
+            ensure_parent_dir_for_file(trace_p);
+        }
+
+        HANDLE h = CreateFileW(trace_p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
-            char utc[32]{};
-            format_utc_now(utc, sizeof(utc));
-            char buf[512]{};
-            char mod_buf[192]{};
-            char hook_buf[128]{};
-
+            format_utc_now(s_scratch.utc, sizeof(s_scratch.utc));
             append_raw_crash(h, "========================================================================\r\n");
-            std::snprintf(buf, sizeof(buf),
+            std::snprintf(s_scratch.buf, sizeof(s_scratch.buf),
                           "[%s] UNHANDLED CRASH | CSP=%s (sha=%.16s) | Turbo=v%s gen=%u | pid=%lu tid=%lu | turbo_involved=%d\r\n",
-                          utc, s_host.file_version, s_host.sha256_lower, s_turbo_ver, s_generation,
+                          s_scratch.utc, s_host.file_version, s_host.sha256_lower, s_turbo_ver, s_generation,
                           static_cast<unsigned long>(GetCurrentProcessId()),
-                          static_cast<unsigned long>(GetCurrentThreadId()),
+                          static_cast<unsigned long>(tid),
                           turbo_involved ? 1 : 0);
-            append_raw_crash(h, buf);
+            append_raw_crash(h, s_scratch.buf);
 
-            std::snprintf(buf, sizeof(buf), "Exception=%s Detail=%s\r\n",
-                          kind ? kind : "CRT_FATAL", detail ? detail : "(none)");
-            append_raw_crash(h, buf);
+            if (ep && ep->ExceptionRecord) {
+                const auto* er  = ep->ExceptionRecord;
+                const auto* ctx = ep->ContextRecord;
+                format_module_rva(rip, s_scratch.mod_buf, sizeof(s_scratch.mod_buf));
+                describe_addr_in_hooks(rip, s_scratch.hook_buf, sizeof(s_scratch.hook_buf));
+                std::snprintf(s_scratch.buf, sizeof(s_scratch.buf),
+                              "Exception=0x%08lX Flags=0x%08lX RIP=%s%s\r\n",
+                              static_cast<unsigned long>(er->ExceptionCode),
+                              static_cast<unsigned long>(er->ExceptionFlags),
+                              s_scratch.mod_buf, s_scratch.hook_buf);
+                append_raw_crash(h, s_scratch.buf);
+
+                if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+                    const char* op = (er->ExceptionInformation[0] == 0) ? "READ"
+                                   : (er->ExceptionInformation[0] == 1) ? "WRITE"
+                                   : (er->ExceptionInformation[0] == 8) ? "DEP" : "OTHER";
+                    std::snprintf(s_scratch.buf, sizeof(s_scratch.buf), "AccessViolation: op=%s fault_addr=0x%llX\r\n",
+                                  op, static_cast<unsigned long long>(er->ExceptionInformation[1]));
+                    append_raw_crash(h, s_scratch.buf);
+                }
+
+                if (ctx) {
+                    std::snprintf(s_scratch.buf, sizeof(s_scratch.buf),
+                                  "Regs: RAX=0x%llX RBX=0x%llX RCX=0x%llX RDX=0x%llX\r\n"
+                                  "      RSI=0x%llX RDI=0x%llX RBP=0x%llX RSP=0x%llX\r\n"
+                                  "      R8 =0x%llX R9 =0x%llX R10=0x%llX R11=0x%llX\r\n"
+                                  "      R12=0x%llX R13=0x%llX R14=0x%llX R15=0x%llX\r\n",
+                                  ctx->Rax, ctx->Rbx, ctx->Rcx, ctx->Rdx,
+                                  ctx->Rsi, ctx->Rdi, ctx->Rbp, ctx->Rsp,
+                                  ctx->R8,  ctx->R9,  ctx->R10, ctx->R11,
+                                  ctx->R12, ctx->R13, ctx->R14, ctx->R15);
+                    append_raw_crash(h, s_scratch.buf);
+                }
+            } else {
+                std::snprintf(s_scratch.buf, sizeof(s_scratch.buf), "Exception=%s Detail=%s\r\n",
+                              crt_kind ? crt_kind : "CRT_FATAL", crt_detail ? crt_detail : "(none)");
+                append_raw_crash(h, s_scratch.buf);
+            }
+
+            CrashShieldRegistry::get().format_stats_summary(s_scratch.shield_buf, sizeof(s_scratch.shield_buf));
+            std::snprintf(s_scratch.buf, sizeof(s_scratch.buf), "CrashShield: %s | busy_mask=0x%X\r\n",
+                          s_scratch.shield_buf, BusyOpTracker::current_mask());
+            append_raw_crash(h, s_scratch.buf);
 
             append_raw_crash(h, "Stack Backtrace:\r\n");
             for (USHORT i = 0; i < nframes; ++i) {
-                const uint64_t a = reinterpret_cast<uint64_t>(frames[i]);
-                format_module_rva(a, mod_buf, sizeof(mod_buf));
-                describe_addr_in_hooks(a, hook_buf, sizeof(hook_buf));
-                std::snprintf(buf, sizeof(buf), "  #%02u %s%s\r\n", static_cast<unsigned>(i), mod_buf, hook_buf);
-                append_raw_crash(h, buf);
+                const uint64_t a = s_scratch.frames[i];
+                format_module_rva(a, s_scratch.mod_buf, sizeof(s_scratch.mod_buf));
+                describe_addr_in_hooks(a, s_scratch.hook_buf, sizeof(s_scratch.hook_buf));
+                std::snprintf(s_scratch.buf, sizeof(s_scratch.buf), "  #%02u %s%s\r\n",
+                              static_cast<unsigned>(i), s_scratch.mod_buf, s_scratch.hook_buf);
+                append_raw_crash(h, s_scratch.buf);
             }
 
             const uint32_t cur = tls_hook_breadcrumbs.cursor;
@@ -721,26 +1188,43 @@ private:
                 for (uint32_t k = 0; k < show; ++k) {
                     const uint32_t idx = (cur - 1u - k) & (ThreadHookBreadcrumbs::kCap - 1u);
                     if (!tls_hook_breadcrumbs.names[idx]) continue;
-                    std::snprintf(buf, sizeof(buf), "  -%02u %s (rva=0x%llX qpc=%llu)\r\n",
+                    std::snprintf(s_scratch.buf, sizeof(s_scratch.buf), "  -%02u %s (rva=0x%llX qpc=%llu)\r\n",
                                   k, tls_hook_breadcrumbs.names[idx],
                                   static_cast<unsigned long long>(tls_hook_breadcrumbs.rvas[idx]),
                                   static_cast<unsigned long long>(tls_hook_breadcrumbs.qpc[idx]));
-                    append_raw_crash(h, buf);
+                    append_raw_crash(h, s_scratch.buf);
                 }
             }
+
+            run_emergency_callbacks(code, h);
+            FlushFileBuffers(h);
             CloseHandle(h);
+        } else {
+            run_emergency_callbacks(code, INVALID_HANDLE_VALUE);
+        }
+
+        if (ep && code != 0xC0000374u) {
+            write_minidump_and_prune_seh(ep, trace_p);
         }
 
         const uint64_t uptime_ms = GetTickCount64() - s_init_tick_ms;
         if (s_mcfg.crash_loop_guard && turbo_involved && uptime_ms < 15000ULL) {
-            HANDLE hg = CreateFileW(boot_guard_path(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            const wchar_t* bgp = boot_guard_path();
+            ensure_parent_dir_for_file(bgp);
+            HANDLE hg = CreateFileW(bgp, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hg != INVALID_HANDLE_VALUE) {
                 append_raw_crash(hg, "boot_crash_detected\r\n");
                 CloseHandle(hg);
             }
         }
-        s_crash_dump_lock.store(0, std::memory_order_release);
+
+        s_dump_owner_tid.store(0u, std::memory_order_release);
+        s_crash_dump_lock.store(0u, std::memory_order_release);
+    }
+
+    static void log_crt_fatal_event(const char* kind, const char* detail) noexcept {
+        emit_fatal_crash_report(nullptr, kind, detail, true);
     }
 
     static void crt_terminate_handler() noexcept {
@@ -774,117 +1258,22 @@ private:
         std::abort();
     }
 
+    static void __cdecl crt_abort_signal_handler(int /*sig*/) noexcept {
+        log_crt_fatal_event("CRT_SIGABRT", "SIGABRT abort raised");
+        std::_Exit(3);
+    }
+
     static LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* ep) noexcept {
         if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
-            return s_prev_uef ? s_prev_uef(ep) : EXCEPTION_CONTINUE_SEARCH;
+            LPTOP_LEVEL_EXCEPTION_FILTER prev = s_prev_uef.load(std::memory_order_acquire);
+            return prev ? prev(ep) : EXCEPTION_CONTINUE_SEARCH;
         }
-        // Avoid recursive crash logging
-        if (s_crash_dump_lock.exchange(1, std::memory_order_acq_rel) != 0) {
-            return s_prev_uef ? s_prev_uef(ep) : EXCEPTION_CONTINUE_SEARCH;
+        emit_fatal_crash_report(ep, nullptr, nullptr, true);
+        LPTOP_LEVEL_EXCEPTION_FILTER prev = s_prev_uef.load(std::memory_order_acquire);
+        if (prev && prev != &unhandled_exception_filter) {
+            return prev(ep);
         }
-
-        const auto* er  = ep->ExceptionRecord;
-        const auto* ctx = ep->ContextRecord;
-        const uint64_t rip = ctx->Rip;
-
-        // Check if CSP-Turbo-Core.dll is involved (RIP or stack backtrace)
-        void* frames[24]{};
-        const USHORT nframes = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
-        bool turbo_involved = (rip >= s_dll_base && rip < s_dll_end);
-        for (USHORT i = 0; i < nframes && !turbo_involved; ++i) {
-            const uint64_t a = reinterpret_cast<uint64_t>(frames[i]);
-            if (a >= s_dll_base && a < s_dll_end) turbo_involved = true;
-        }
-
-        // Write full structured crash trace (zero heap allocation!)
-        paths::ensure_log_dir();
-        HANDLE h = CreateFileW(crash_trace_path(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            char utc[32]{};
-            format_utc_now(utc, sizeof(utc));
-            char buf[512]{};
-            char mod_buf[192]{};
-            char hook_buf[128]{};
-
-            append_raw_crash(h, "========================================================================\r\n");
-            std::snprintf(buf, sizeof(buf),
-                          "[%s] UNHANDLED CRASH | CSP=%s (sha=%.16s) | Turbo=v%s gen=%u | pid=%lu tid=%lu | turbo_involved=%d\r\n",
-                          utc, s_host.file_version, s_host.sha256_lower, s_turbo_ver, s_generation,
-                          static_cast<unsigned long>(GetCurrentProcessId()),
-                          static_cast<unsigned long>(GetCurrentThreadId()),
-                          turbo_involved ? 1 : 0);
-            append_raw_crash(h, buf);
-
-            format_module_rva(rip, mod_buf, sizeof(mod_buf));
-            describe_addr_in_hooks(rip, hook_buf, sizeof(hook_buf));
-            std::snprintf(buf, sizeof(buf),
-                          "Exception=0x%08lX Flags=0x%08lX RIP=%s%s\r\n",
-                          static_cast<unsigned long>(er->ExceptionCode),
-                          static_cast<unsigned long>(er->ExceptionFlags),
-                          mod_buf, hook_buf);
-            append_raw_crash(h, buf);
-
-            if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
-                const char* op = (er->ExceptionInformation[0] == 0) ? "READ"
-                               : (er->ExceptionInformation[0] == 1) ? "WRITE"
-                               : (er->ExceptionInformation[0] == 8) ? "DEP" : "OTHER";
-                std::snprintf(buf, sizeof(buf), "AccessViolation: op=%s fault_addr=0x%llX\r\n",
-                              op, static_cast<unsigned long long>(er->ExceptionInformation[1]));
-                append_raw_crash(h, buf);
-            }
-
-            std::snprintf(buf, sizeof(buf),
-                          "Regs: RAX=0x%llX RBX=0x%llX RCX=0x%llX RDX=0x%llX\r\n"
-                          "      RSI=0x%llX RDI=0x%llX RBP=0x%llX RSP=0x%llX\r\n"
-                          "      R8 =0x%llX R9 =0x%llX R10=0x%llX R11=0x%llX\r\n"
-                          "      R12=0x%llX R13=0x%llX R14=0x%llX R15=0x%llX\r\n",
-                          ctx->Rax, ctx->Rbx, ctx->Rcx, ctx->Rdx,
-                          ctx->Rsi, ctx->Rdi, ctx->Rbp, ctx->Rsp,
-                          ctx->R8,  ctx->R9,  ctx->R10, ctx->R11,
-                          ctx->R12, ctx->R13, ctx->R14, ctx->R15);
-            append_raw_crash(h, buf);
-
-            append_raw_crash(h, "Stack Backtrace:\r\n");
-            for (USHORT i = 0; i < nframes; ++i) {
-                const uint64_t a = reinterpret_cast<uint64_t>(frames[i]);
-                format_module_rva(a, mod_buf, sizeof(mod_buf));
-                describe_addr_in_hooks(a, hook_buf, sizeof(hook_buf));
-                std::snprintf(buf, sizeof(buf), "  #%02u %s%s\r\n", static_cast<unsigned>(i), mod_buf, hook_buf);
-                append_raw_crash(h, buf);
-            }
-
-            // Dump thread-local last hook breadcrumbs (most recent first)
-            const uint32_t cur = tls_hook_breadcrumbs.cursor;
-            if (cur > 0) {
-                append_raw_crash(h, "Recent Thread Hook Breadcrumbs (newest first):\r\n");
-                const uint32_t show = (cur < ThreadHookBreadcrumbs::kCap) ? cur : ThreadHookBreadcrumbs::kCap;
-                for (uint32_t k = 0; k < show; ++k) {
-                    const uint32_t idx = (cur - 1u - k) & (ThreadHookBreadcrumbs::kCap - 1u);
-                    if (!tls_hook_breadcrumbs.names[idx]) continue;
-                    std::snprintf(buf, sizeof(buf), "  -%02u %s (rva=0x%llX qpc=%llu)\r\n",
-                                  k, tls_hook_breadcrumbs.names[idx],
-                                  static_cast<unsigned long long>(tls_hook_breadcrumbs.rvas[idx]),
-                                  static_cast<unsigned long long>(tls_hook_breadcrumbs.qpc[idx]));
-                    append_raw_crash(h, buf);
-                }
-            }
-            CloseHandle(h);
-        }
-
-        // If crash happened within 15s of boot and CSP-Turbo was involved, arm the one-shot boot crash-loop guard!
-        const uint64_t uptime_ms = GetTickCount64() - s_init_tick_ms;
-        if (s_mcfg.crash_loop_guard && turbo_involved && uptime_ms < 15000ULL) {
-            HANDLE hg = CreateFileW(boot_guard_path(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hg != INVALID_HANDLE_VALUE) {
-                append_raw_crash(hg, "boot_crash_detected\r\n");
-                CloseHandle(hg);
-            }
-        }
-
-        s_crash_dump_lock.store(0, std::memory_order_release);
-        return s_prev_uef ? s_prev_uef(ep) : EXCEPTION_CONTINUE_SEARCH;
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 };
 

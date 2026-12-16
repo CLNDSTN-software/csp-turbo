@@ -26,6 +26,7 @@
 // ============================================================================
 
 #include "csp_symbol_table.hpp"
+#include "crash_shield.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -582,49 +583,65 @@ public:
     // Hook exit: PWTimeLineController::OnModelChanged (0x2DF3870) — AFTER orig returns.
     // Returns true if a saved view was restored.
     bool on_controller_model_changed(void* tl_controller) noexcept {
-        TimelineViewSample incoming{};
-        void* list = resolve_track_list_from_controller_seh(tl_controller);
-        if (list) {
-            sample_track_list_seh(list, incoming);
-        }
-        const TimelineViewRestorePlan plan = core_.end_model_change(incoming);
-        if (!plan.should_restore || !list) {
-            return false;
-        }
-        return execute_restore_seh(list, plan);
+        if (CrashShieldRegistry::get().is_tripped(ShieldEngine::TimelineUi)) return false;
+        bool restored = false;
+        (void)crash_shield_call(ShieldEngine::TimelineUi, "tl_view_mem_changed", [&]() {
+            TimelineViewSample incoming{};
+            void* list = resolve_track_list_from_controller_seh(tl_controller);
+            if (list) {
+                sample_track_list_seh(list, incoming);
+            }
+            const TimelineViewRestorePlan plan = core_.end_model_change(incoming);
+            if (!plan.should_restore || !list) {
+                return;
+            }
+            restored = execute_restore_seh(list, plan);
+        });
+        return restored;
     }
 
     // Hook: PWTrackListView::ScrollImpl (0x323FC30) — AFTER orig returns.
     // Continuously updates the active tab's saved view on user scroll/zoom.
     void on_track_list_scrolled(void* track_list) noexcept {
-        if (!track_list || !core_.is_enabled() || core_.is_in_transition()) return;
-        TimelineViewSample cur{};
-        if (!sample_track_list_seh(track_list, cur)) return;
-        (void)core_.on_live_activity(cur, /*allow_restore_on_switch=*/false);
+        if (!track_list || !core_.is_enabled() || core_.is_in_transition() ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::TimelineUi)) return;
+        (void)crash_shield_call(ShieldEngine::TimelineUi, "tl_view_mem_scroll", [&]() {
+            TimelineViewSample cur{};
+            if (!sample_track_list_seh(track_list, cur)) return;
+            (void)core_.on_live_activity(cur, /*allow_restore_on_switch=*/false);
+        });
     }
 
     // Hook: PWTimeLineView::UpdateDirtyFlags (0x2E02BE0) — AFTER orig returns.
     // Catches in-document Timeline 1 <-> Timeline 2 switches and startup/hot-reload adoption.
     bool on_timeline_view_dirty(void* timeline_view) noexcept {
-        if (!timeline_view || core_.is_in_transition()) return false;
-        void* list = resolve_track_list_from_tl_view_seh(timeline_view);
-        if (!list) return false;
-        TimelineViewSample cur{};
-        if (!sample_track_list_seh(list, cur)) return false;
-        const TimelineViewRestorePlan plan = core_.on_live_activity(cur, /*allow_restore_on_switch=*/true);
-        if (!plan.should_restore) return false;
-        return execute_restore_seh(list, plan);
+        if (!timeline_view || core_.is_in_transition() ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::TimelineUi)) return false;
+        bool restored = false;
+        (void)crash_shield_call(ShieldEngine::TimelineUi, "tl_view_mem_dirty", [&]() {
+            void* list = resolve_track_list_from_tl_view_seh(timeline_view);
+            if (!list) return;
+            TimelineViewSample cur{};
+            if (!sample_track_list_seh(list, cur)) return;
+            const TimelineViewRestorePlan plan = core_.on_live_activity(cur, /*allow_restore_on_switch=*/true);
+            if (!plan.should_restore) return;
+            restored = execute_restore_seh(list, plan);
+        });
+        return restored;
     }
 
     // Hook: PWTimeControllBarView::Draw (0x302B820) — passive startup/hot-reload adoption.
     void on_ruler_draw_observe(void* ruler_view) noexcept {
-        if (!ruler_view || core_.is_in_transition()) return;
-        void* list = resolve_track_list_from_child_seh(ruler_view);
-        if (!list) return;
-        if (core_.active_timeline_for(list) != nullptr) return; // fast O(1) exit once adopted
-        TimelineViewSample cur{};
-        if (!sample_track_list_seh(list, cur)) return;
-        (void)core_.on_live_activity(cur, /*allow_restore_on_switch=*/true);
+        if (!ruler_view || core_.is_in_transition() ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::TimelineUi)) return;
+        (void)crash_shield_call(ShieldEngine::TimelineUi, "tl_view_mem_ruler", [&]() {
+            void* list = resolve_track_list_from_child_seh(ruler_view);
+            if (!list) return;
+            if (core_.active_timeline_for(list) != nullptr) return; // fast O(1) exit once adopted
+            TimelineViewSample cur{};
+            if (!sample_track_list_seh(list, cur)) return;
+            (void)core_.on_live_activity(cur, /*allow_restore_on_switch=*/true);
+        });
     }
 
     // Hook: PWCanvasModel::~PWCanvasModel (0x2A604E0) — BEFORE orig destroys the model.

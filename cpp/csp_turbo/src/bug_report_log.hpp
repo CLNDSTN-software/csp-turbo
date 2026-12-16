@@ -628,6 +628,92 @@ inline bool recorder_enabled() noexcept {
     return b && b->recorder_enabled.load(std::memory_order_relaxed) != 0u;
 }
 
+namespace detail {
+
+inline void emit_emergency_events_pod(const RecorderBlock* b, HANDLE hFile, size_t max_events) noexcept {
+    const uint8_t* ring = reinterpret_cast<const uint8_t*>(b) + kHeaderBytes + kStartupBytes;
+    const uint32_t count = b->evt_count;
+    if (count == 0u) {
+        static constexpr char kEmpty[] = "BugReportTail: (0 events recorded)\r\n";
+        DWORD w = 0;
+        WriteFile(hFile, kEmpty, static_cast<DWORD>(sizeof(kEmpty) - 1u), &w, nullptr);
+        return;
+    }
+    static constexpr size_t kCap = 64u;
+    const size_t want = (max_events < kCap) ? max_events : kCap;
+    uint32_t ring_offs[kCap]{};
+    size_t collected = 0u;
+    uint32_t off = b->evt_tail_off;
+    for (uint32_t i = 0u; i < count && i < 65536u; ++i) {
+        off = Recorder::norm_offset(ring, off);
+        const auto* h = reinterpret_cast<const EvtHeader*>(ring + off);
+        if (h->rec_bytes < sizeof(EvtHeader) || off + h->rec_bytes > kEvtRingBytes) break;
+        if (h->src != static_cast<uint8_t>(EvtSrc::Pad)) {
+            ring_offs[collected % want] = off;
+            ++collected;
+        }
+        off += h->rec_bytes;
+    }
+    static constexpr char kHdr[] = "Recent BugReport Events (oldest-to-newest tail):\r\n";
+    DWORD w = 0;
+    WriteFile(hFile, kHdr, static_cast<DWORD>(sizeof(kHdr) - 1u), &w, nullptr);
+    const size_t show = (collected < want) ? collected : want;
+    const size_t start = (collected > want) ? (collected - want) : 0u;
+    char line[kMaxLineBytes + 160]{};
+    for (size_t idx = 0u; idx < show; ++idx) {
+        const uint32_t roff = ring_offs[(start + idx) % want];
+        const auto* eh = reinterpret_cast<const EvtHeader*>(ring + roff);
+        if (eh->rec_bytes < sizeof(EvtHeader) || roff + eh->rec_bytes > kEvtRingBytes) continue;
+        FILETIME ft{};
+        ft.dwLowDateTime  = static_cast<DWORD>(eh->ft_utc & 0xFFFFFFFFULL);
+        ft.dwHighDateTime = static_cast<DWORD>(eh->ft_utc >> 32);
+        SYSTEMTIME st{};
+        FileTimeToSystemTime(&ft, &st);
+        const uint8_t* pay = ring + roff + sizeof(EvtHeader);
+        if (eh->src == static_cast<uint8_t>(EvtSrc::Spike) && eh->text_len >= sizeof(SpikeRecord)) {
+            SpikeRecord sr{};
+            std::memcpy(&sr, pay, sizeof(sr));
+            const int n = std::snprintf(
+                line, sizeof(line),
+                "  [%02u:%02u:%02u.%03u gen=%u tid=%u SPIKE] phase=%s msg=0x%X wall=%uus cpu=%uus\r\n",
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                eh->gen, eh->tid, sr.phase_name, sr.msg_id, sr.wall_us, sr.cpu_us);
+            if (n > 0) WriteFile(hFile, line, static_cast<DWORD>(n), &w, nullptr);
+        } else {
+            const uint32_t tlen = (eh->text_len < kMaxLineBytes) ? eh->text_len : kMaxLineBytes;
+            const int n = std::snprintf(
+                line, sizeof(line),
+                "  [%02u:%02u:%02u.%03u gen=%u tid=%u %s] %.*s\r\n",
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                eh->gen, eh->tid, src_tag(static_cast<EvtSrc>(eh->src)),
+                static_cast<int>(tlen), reinterpret_cast<const char*>(pay));
+            if (n > 0) WriteFile(hFile, line, static_cast<DWORD>(n), &w, nullptr);
+        }
+    }
+}
+
+} // namespace detail
+
+// Zero-heap-allocation emergency crash dump of the newest bug_report ring events onto an open trace HANDLE.
+// Never blocks on contended locks (TryAcquireSRWLockShared only). Safe under STATUS_STACK_OVERFLOW headroom.
+inline void dump_recent_events_emergency_noexcept(HANDLE hFile, size_t max_events = 32u) noexcept {
+    if (hFile == INVALID_HANDLE_VALUE || max_events == 0u) return;
+    RecorderBlock* b = block();
+    if (!b || !Recorder::validate_block(b, kBlockBytes)) return;
+    if (!TryAcquireSRWLockShared(&b->evt_lock)) {
+        static constexpr char kContended[] = "BugReportTail: <evt_lock contended during crash>\r\n";
+        DWORD w = 0;
+        WriteFile(hFile, kContended, static_cast<DWORD>(sizeof(kContended) - 1u), &w, nullptr);
+        return;
+    }
+
+    __try {
+        detail::emit_emergency_events_pod(b, hFile, max_events);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    ReleaseSRWLockShared(&b->evt_lock);
+}
+
 struct CounterSnapshot {
     bool     attached = false, enabled = false;
     uint32_t events = 0, startup_bytes = 0, snap_slots = 0, modal_depth = 0;

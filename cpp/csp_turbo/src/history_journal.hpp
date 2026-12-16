@@ -3,6 +3,7 @@
 #include "clip_splicer.hpp"
 #include "swap_lz4.hpp"
 #include "turbo_paths.hpp"
+#include "crash_shield.hpp"
 
 #include <algorithm>
 #include <array>
@@ -643,6 +644,48 @@ inline bool is_pid_alive(uint32_t pid) noexcept {
     return alive;
 }
 
+inline uint32_t crc32_bytes(const void* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (~(crc & 1u) + 1u));
+        }
+    }
+    return ~crc;
+}
+
+inline constexpr uint32_t kCtemMagic        = 0x4D455443u; // 'CTEM'
+inline constexpr uint32_t kCtemVersion      = 1u;
+inline constexpr uint32_t kCtemMaxTileBytes = 512u * 1024u;
+inline constexpr uint32_t kCtemMaxFileBytes = 32u * 1024u * 1024u;
+
+struct CtemHeaderPod {
+    uint32_t magic         = kCtemMagic;
+    uint32_t version       = kCtemVersion;
+    uint32_t pid           = 0u;
+    uint32_t reserved      = 0u;
+    char     doc_id[64]{};
+    int64_t  checkpoint_id = 0;
+    int64_t  epoch_sec     = 0;
+    uint32_t record_count  = 0u;
+    uint32_t header_crc32  = 0u;
+};
+
+struct CtemRecordPod {
+    uint8_t  uuid16[16]{};
+    uint8_t  is_mask       = 0u;
+    uint8_t  pad[3]{};
+    uint32_t tiles_x       = 0u;
+    uint32_t tiles_y       = 0u;
+    uint32_t tile_idx      = 0u;
+    uint32_t tile_w        = 0u;
+    uint32_t tile_h        = 0u;
+    uint32_t raw_len       = 0u;
+    uint32_t payload_crc32 = 0u;
+};
+
 } // namespace history_util
 
 // ============================================================================
@@ -676,6 +719,7 @@ public:
         history_util::ensure_directory_recursive(checkpoints_dir_);
         history_util::ensure_directory_recursive(recovered_dir_);
         history_util::ensure_directory_recursive(atomic_guard_dir_);
+        history_util::ensure_directory_recursive(root_dir_ + L"\\emergency_sidecars");
 
         const std::string db_u8 = wide_to_utf8(db_path_);
         const int rc = sq.open_v2(
@@ -771,10 +815,15 @@ public:
         ensure_preview_schema_locked();
 
         // Start session record (clean_exit = 0 until graceful shutdown!)
+        static std::atomic<uint64_t> s_sid_seq{0u};
+        const uint64_t seq = s_sid_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
         const int64_t now = history_util::utc_now_epoch_sec();
         const DWORD pid = GetCurrentProcessId();
-        char sid[64]{};
-        std::snprintf(sid, sizeof(sid), "s_%llu_%u", static_cast<unsigned long long>(now), static_cast<unsigned>(pid));
+        char sid[80]{};
+        std::snprintf(sid, sizeof(sid), "s_%llu_%u_%llu",
+                      static_cast<unsigned long long>(now),
+                      static_cast<unsigned>(pid),
+                      static_cast<unsigned long long>(seq));
         session_id_ = sid;
         const std::string now_iso = history_util::format_utc_iso(now);
 
@@ -833,6 +882,7 @@ public:
     }
 
     void mark_clean_exit_now() {
+        if (FatalCrashLatch::is_fatal_crash_cross_gen()) return;
         std::unique_lock<std::mutex> lk(mtx_, std::try_to_lock);
         if (!lk.owns_lock() || !db_ || session_id_.empty()) return;
         const auto& sq = WinSqlite3Api::get();
@@ -847,6 +897,7 @@ public:
     }
 
     void close(bool clean_exit) {
+        if (FatalCrashLatch::is_fatal_crash_cross_gen()) clean_exit = false;
         std::lock_guard<std::mutex> lk(mtx_);
         void* closing_db = db_;
         if (!closing_db) return;
@@ -864,6 +915,18 @@ public:
             sq.exec(closing_db, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
         }
         sq.close_v2(closing_db);
+    }
+
+    bool try_checkpoint_wal_passive_nonblocking() noexcept {
+        try {
+            std::unique_lock<std::mutex> lk(mtx_, std::try_to_lock);
+            if (!lk.owns_lock() || !db_) return false;
+            const auto& sq = WinSqlite3Api::get();
+            if (!sq.exec) return false;
+            return sq.exec(db_, "PRAGMA wal_checkpoint(PASSIVE);", nullptr, nullptr, nullptr) == WinSqlite3Api::kOk;
+        } catch (...) {
+            return false;
+        }
     }
 
     // Lock-free & Gen-0 ABI-preserving: reads db_ atomically without acquiring mtx_
@@ -889,6 +952,7 @@ public:
     std::wstring checkpoints_dir() const { return checkpoints_dir_; }
     std::wstring recovered_dir() const { return recovered_dir_; }
     std::wstring atomic_guard_dir() const { return atomic_guard_dir_; }
+    std::wstring emergency_sidecar_dir() const { return root_dir_.empty() ? std::wstring() : (root_dir_ + L"\\emergency_sidecars"); }
 
     void touch_heartbeat() {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -1070,9 +1134,11 @@ public:
         int32_t                              op_kind,
         bool                                 is_structural,
         const std::vector<JournalTileInput>& tiles,
-        uint64_t*                            out_bytes_written = nullptr,
-        uint64_t*                            out_dedup_hits    = nullptr,
-        const PreviewBlobInput*              preview           = nullptr
+        uint64_t*                            out_bytes_written   = nullptr,
+        uint64_t*                            out_dedup_hits      = nullptr,
+        const PreviewBlobInput*              preview             = nullptr,
+        const char*                          override_session_id = nullptr,
+        int64_t                              override_epoch_sec  = 0
     ) {
         if (out_bytes_written) *out_bytes_written = 0;
         if (out_dedup_hits)    *out_dedup_hits    = 0;
@@ -1129,7 +1195,7 @@ public:
         if (!db_) return 0;
         const auto& sq = WinSqlite3Api::get();
 
-        const int64_t now = history_util::utc_now_epoch_sec();
+        const int64_t now = (override_epoch_sec > 0) ? override_epoch_sec : history_util::utc_now_epoch_sec();
         const std::string now_iso = history_util::format_utc_iso(now);
 
         if (sq.exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
@@ -1166,7 +1232,8 @@ public:
                 sq.bind_int(st, 5, op_kind);
                 sq.bind_int(st, 6, static_cast<int>(prepped.size()));
                 sq.bind_int(st, 7, is_structural ? 1 : 0);
-                sq.bind_text(st, 8, session_id_.c_str(), -1, WinSqlite3Api::transient_dtor());
+                const char* eff_sid = (override_session_id && override_session_id[0]) ? override_session_id : session_id_.c_str();
+                sq.bind_text(st, 8, eff_sid, -1, WinSqlite3Api::transient_dtor());
                 if (has_prev) {
                     sq.bind_blob(st, 9, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
                 }
@@ -1270,6 +1337,260 @@ public:
         return commit_id;
     }
 
+    // Next-boot ingestion of emergency .ctem crash sidecars written lock-free during crashes.
+    size_t ingest_emergency_sidecars(bool allow_self_pid_for_test = false) {
+        if (!is_open()) return 0u;
+        const std::wstring dir = emergency_sidecar_dir();
+        if (dir.empty()) return 0u;
+
+        std::vector<std::wstring> files;
+        WIN32_FIND_DATAW fd{};
+        HANDLE hf = FindFirstFileW((dir + L"\\*.ctem").c_str(), &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    files.push_back(dir + L"\\" + fd.cFileName);
+                }
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+        if (files.empty()) return 0u;
+
+        size_t total_ingested_tiles = 0u;
+        const auto& sq = WinSqlite3Api::get();
+
+        struct DecodedCtemTile {
+            std::string          uuid_hex;
+            bool                 is_mask  = false;
+            uint32_t             tiles_x  = 0u;
+            uint32_t             tiles_y  = 0u;
+            uint32_t             tile_idx = 0u;
+            uint32_t             tile_w   = 0u;
+            uint32_t             tile_h   = 0u;
+            std::vector<uint8_t> pixels;
+        };
+
+        for (const auto& full : files) {
+            HANDLE fh = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (fh == INVALID_HANDLE_VALUE) continue;
+            LARGE_INTEGER fsz{};
+            std::vector<uint8_t> buf;
+            if (GetFileSizeEx(fh, &fsz) &&
+                fsz.QuadPart >= static_cast<LONGLONG>(sizeof(history_util::CtemHeaderPod)) &&
+                fsz.QuadPart <= 64LL * 1024LL * 1024LL) {
+                buf.resize(static_cast<size_t>(fsz.QuadPart));
+                size_t got_tot = 0u;
+                while (got_tot < buf.size()) {
+                    const DWORD chunk = static_cast<DWORD>(std::min<size_t>(buf.size() - got_tot, 4u * 1024u * 1024u));
+                    DWORD got = 0u;
+                    if (!ReadFile(fh, buf.data() + got_tot, chunk, &got, nullptr) || got == 0u) break;
+                    got_tot += got;
+                }
+                buf.resize(got_tot);
+            }
+            CloseHandle(fh);
+
+            if (buf.size() < sizeof(history_util::CtemHeaderPod)) {
+                MoveFileExW(full.c_str(), (full + L".corrupt").c_str(), MOVEFILE_REPLACE_EXISTING);
+                continue;
+            }
+            history_util::CtemHeaderPod hdr{};
+            std::memcpy(&hdr, buf.data(), sizeof(hdr));
+            const uint32_t expect_crc = history_util::crc32_bytes(
+                &hdr, offsetof(history_util::CtemHeaderPod, header_crc32));
+            if (hdr.magic != history_util::kCtemMagic ||
+                hdr.version != history_util::kCtemVersion ||
+                hdr.header_crc32 != expect_crc) {
+                MoveFileExW(full.c_str(), (full + L".corrupt").c_str(), MOVEFILE_REPLACE_EXISTING);
+                continue;
+            }
+            if (!allow_self_pid_for_test && hdr.pid != 0u &&
+                hdr.pid != GetCurrentProcessId() && history_util::is_pid_alive(hdr.pid)) {
+                continue;
+            }
+            size_t did_len = 0u;
+            while (did_len < sizeof(hdr.doc_id) && hdr.doc_id[did_len] != '\0') ++did_len;
+            const std::string doc_id(hdr.doc_id, did_len);
+            if (doc_id.empty()) {
+                MoveFileExW(full.c_str(), (full + L".corrupt").c_str(), MOVEFILE_REPLACE_EXISTING);
+                continue;
+            }
+
+            std::vector<DecodedCtemTile> decoded;
+            size_t off = sizeof(history_util::CtemHeaderPod);
+            static constexpr char kHex[] = "0123456789abcdef";
+            for (uint32_t i = 0u; i < hdr.record_count; ++i) {
+                if (off + sizeof(history_util::CtemRecordPod) > buf.size()) break;
+                history_util::CtemRecordPod rec{};
+                std::memcpy(&rec, buf.data() + off, sizeof(rec));
+                off += sizeof(rec);
+                if (rec.raw_len > history_util::kCtemMaxTileBytes ||
+                    rec.tile_w == 0u || rec.tile_w > 1024u ||
+                    rec.tile_h == 0u || rec.tile_h > 1024u ||
+                    off + rec.raw_len > buf.size()) {
+                    break;
+                }
+                const uint32_t pcrc = (rec.raw_len > 0u)
+                    ? history_util::crc32_bytes(buf.data() + off, rec.raw_len)
+                    : 0u;
+                if (rec.raw_len > 0u && pcrc != rec.payload_crc32) {
+                    break; // Keep valid preceding records if tail is torn/corrupt!
+                }
+                DecodedCtemTile dt{};
+                dt.uuid_hex.reserve(32u);
+                for (int b = 0; b < 16; ++b) {
+                    dt.uuid_hex.push_back(kHex[(rec.uuid16[b] >> 4) & 0xFu]);
+                    dt.uuid_hex.push_back(kHex[rec.uuid16[b] & 0xFu]);
+                }
+                dt.is_mask  = (rec.is_mask != 0u);
+                dt.tiles_x  = rec.tiles_x;
+                dt.tiles_y  = rec.tiles_y;
+                dt.tile_idx = rec.tile_idx;
+                dt.tile_w   = rec.tile_w;
+                dt.tile_h   = rec.tile_h;
+                if (rec.raw_len > 0u) {
+                    dt.pixels.assign(buf.data() + off, buf.data() + off + rec.raw_len);
+                }
+                off += rec.raw_len;
+                decoded.push_back(std::move(dt));
+            }
+
+            if (decoded.empty()) {
+                MoveFileExW(full.c_str(), (full + L".corrupt").c_str(), MOVEFILE_REPLACE_EXISTING);
+                continue;
+            }
+
+            int64_t cp_id = hdr.checkpoint_id;
+            std::wstring cp_path;
+            int64_t doc_last_save = 0;
+            bool doc_exists = false;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (!db_) break;
+                if (cp_id > 0) {
+                    void* st = nullptr;
+                    if (sq.prepare_v2(db_, "SELECT file_path FROM checkpoints WHERE checkpoint_id = ?1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                        sq.bind_int64(st, 1, cp_id);
+                        if (sq.step(st) == WinSqlite3Api::kRow) {
+                            const auto* p = sq.column_text(st, 0);
+                            if (p) {
+                                const std::wstring cand = utf8_to_wide(reinterpret_cast<const char*>(p));
+                                if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                    cp_path = cand;
+                                }
+                            }
+                        }
+                        sq.finalize(st);
+                    }
+                }
+                if (cp_path.empty()) {
+                    void* st = nullptr;
+                    if (sq.prepare_v2(db_, "SELECT checkpoint_id, file_path FROM checkpoints WHERE doc_id = ?1 ORDER BY checkpoint_id DESC;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                        sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        while (sq.step(st) == WinSqlite3Api::kRow) {
+                            const auto* p = sq.column_text(st, 1);
+                            if (p) {
+                                const std::wstring cand = utf8_to_wide(reinterpret_cast<const char*>(p));
+                                if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                    cp_id   = sq.column_int64(st, 0);
+                                    cp_path = cand;
+                                    break;
+                                }
+                            }
+                        }
+                        sq.finalize(st);
+                    }
+                }
+                {
+                    void* dst = nullptr;
+                    if (sq.prepare_v2(db_, "SELECT last_save_epoch FROM documents WHERE doc_id = ?1;", -1, &dst, nullptr) == WinSqlite3Api::kOk && dst) {
+                        sq.bind_text(dst, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        if (sq.step(dst) == WinSqlite3Api::kRow) {
+                            doc_exists    = true;
+                            doc_last_save = sq.column_int64(dst, 0);
+                        }
+                        sq.finalize(dst);
+                    }
+                }
+            }
+
+            std::unordered_map<std::string, std::pair<std::string, std::string>> ext_map;
+            if (!cp_path.empty()) {
+                const auto extracted = extract_layer_external_ids_from_clip(cp_path);
+                for (const auto& r : extracted) {
+                    ext_map[r.layer_uuid_hex] = { r.render_ext_id, r.mask_ext_id };
+                }
+            }
+
+            std::vector<JournalTileInput> jtiles;
+            jtiles.reserve(decoded.size());
+            for (auto& dt : decoded) {
+                JournalTileInput jti{};
+                auto eit = ext_map.find(dt.uuid_hex);
+                if (eit != ext_map.end()) {
+                    const std::string& chosen = dt.is_mask ? eit->second.second : eit->second.first;
+                    if (chosen.size() == 40u) {
+                        jti.external_id = chosen;
+                    }
+                }
+                if (jti.external_id.empty()) {
+                    jti.external_id = make_live_layer_external_key(
+                        dt.uuid_hex, dt.is_mask,
+                        std::max<uint32_t>(1u, dt.tiles_x),
+                        std::max<uint32_t>(1u, dt.tiles_y));
+                }
+                jti.tile_index = dt.tile_idx;
+                jti.width      = dt.tile_w;
+                jti.height     = dt.tile_h;
+                jti.raw_len    = static_cast<uint32_t>(dt.pixels.size());
+                jti.is_empty   = dt.pixels.empty();
+                jti.raw_pixels = std::move(dt.pixels);
+                jtiles.push_back(std::move(jti));
+            }
+
+            const int64_t eff_epoch = (hdr.epoch_sec > 0) ? hdr.epoch_sec : history_util::utc_now_epoch_sec();
+            const std::string sid = "ctem_" + std::to_string(eff_epoch) + "_" + std::to_string(hdr.pid);
+            const uint32_t sess_pid = (hdr.pid == GetCurrentProcessId()) ? 0u : hdr.pid;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (!db_) break;
+                if (!doc_exists) {
+                    const std::string iso = history_util::format_utc_iso(eff_epoch);
+                    void* ist = nullptr;
+                    if (sq.prepare_v2(db_, "INSERT OR IGNORE INTO documents(doc_id,file_path,display_name,last_open_utc,last_save_utc,last_save_epoch,last_commit_id) VALUES(?1,?2,?3,?4,'',0,0);", -1, &ist, nullptr) == WinSqlite3Api::kOk && ist) {
+                        sq.bind_text(ist, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        sq.bind_text(ist, 2, "", 0, WinSqlite3Api::transient_dtor());
+                        sq.bind_text(ist, 3, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        sq.bind_text(ist, 4, iso.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        sq.step(ist);
+                        sq.finalize(ist);
+                    }
+                }
+                const std::string siso = history_util::format_utc_iso(eff_epoch);
+                void* sst = nullptr;
+                if (sq.prepare_v2(db_, "INSERT OR REPLACE INTO sessions(session_id,pid,started_utc,started_epoch,last_heartbeat_epoch,clean_exit) VALUES(?1,?2,?3,?4,?5,0);", -1, &sst, nullptr) == WinSqlite3Api::kOk && sst) {
+                    sq.bind_text(sst, 1, sid.c_str(), -1, WinSqlite3Api::transient_dtor());
+                    sq.bind_int64(sst, 2, static_cast<int64_t>(sess_pid));
+                    sq.bind_text(sst, 3, siso.c_str(), -1, WinSqlite3Api::transient_dtor());
+                    sq.bind_int64(sst, 4, eff_epoch);
+                    sq.bind_int64(sst, 5, eff_epoch);
+                    sq.step(sst);
+                    sq.finalize(sst);
+                }
+            }
+            const int64_t commit_epoch = (doc_last_save > 0 && eff_epoch < doc_last_save) ? eff_epoch : eff_epoch;
+            const int64_t cid = append_tile_commit(
+                doc_id, cp_id, /*op_kind=*/13, /*is_structural=*/false, jtiles,
+                nullptr, nullptr, nullptr, sid.c_str(), commit_epoch);
+            if (cid > 0) {
+                total_ingested_tiles += jtiles.size();
+                DeleteFileW(full.c_str());
+            }
+        }
+        return total_ingested_tiles;
+    }
+
     // Attach a deferred live preview PNG to an existing commit whose preview_hash is still NULL.
     // Strictly idempotent: never overwrites a commit that already holds a live preview.
     // When `expected_doc_id` is provided, verifies document ownership (prevents cross-tab bleed)
@@ -1368,10 +1689,13 @@ public:
         int64_t                 target_checkpoint_id, // if 0, inferred from target_commit_id
         const std::wstring&     out_clip_path,
         std::string&            err,
-        const PreviewBlobInput* override_preview           = nullptr,
-        PreviewBlobInput*       out_used_preview           = nullptr,
-        bool                    allow_commit_preview_embed = true
+        const PreviewBlobInput* override_preview            = nullptr,
+        PreviewBlobInput*       out_used_preview            = nullptr,
+        bool                    allow_commit_preview_embed  = true,
+        bool                    best_effort                 = false,
+        size_t*                 out_skipped_corrupt_tiles   = nullptr
     ) {
+        if (out_skipped_corrupt_tiles) *out_skipped_corrupt_tiles = 0u;
         std::wstring base_cp_path;
         std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> latest_tiles;
         std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> live_layer_dims;
@@ -1474,6 +1798,10 @@ public:
                             const auto* b   = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 7));
                             const int bn    = sq.column_bytes(st, 7);
                             if (!b || bn <= 0) {
+                                if (best_effort) {
+                                    if (out_skipped_corrupt_tiles) ++(*out_skipped_corrupt_tiles);
+                                    continue;
+                                }
                                 sq.finalize(st);
                                 err = "Referenced tile blob missing in history.db";
                                 return false;
@@ -1481,6 +1809,10 @@ public:
                             if (codec == 1) {
                                 ov.raw_pixels.resize(ov.raw_len);
                                 if (!lz4_decompress_block(b, static_cast<uint32_t>(bn), ov.raw_pixels.data(), ov.raw_len)) {
+                                    if (best_effort) {
+                                        if (out_skipped_corrupt_tiles) ++(*out_skipped_corrupt_tiles);
+                                        continue;
+                                    }
                                     sq.finalize(st);
                                     err = "LZ4 tile decompression failed";
                                     return false;
@@ -1519,12 +1851,24 @@ public:
                 vec.push_back(std::move(tkv.second));
             }
         }
-        const bool ok = splice_clip_tiles(
+        bool ok = splice_clip_tiles(
             base_cp_path, out_clip_path, by_ext, err,
             have_preview ? &chosen_preview.png_bytes : nullptr,
             have_preview ? chosen_preview.width  : 0,
             have_preview ? chosen_preview.height : 0
         );
+        if (!ok && best_effort) {
+            const std::wstring tmp_fb = out_clip_path + L".tmp";
+            std::string fb_err;
+            if (CopyFileW(base_cp_path.c_str(), tmp_fb.c_str(), FALSE) != 0 &&
+                verify_clip_file(tmp_fb, fb_err, true) &&
+                MoveFileExW(tmp_fb.c_str(), out_clip_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+                err.clear();
+                ok = true;
+            } else {
+                DeleteFileW(tmp_fb.c_str());
+            }
+        }
         if (ok && have_preview && out_used_preview) {
             *out_used_preview = std::move(chosen_preview);
         }
@@ -1608,14 +1952,15 @@ public:
     }
 
     // Detect documents from dead unclean sessions that have unsaved work or atomic pre-save backups
+    // Strictly READ-ONLY: call acknowledge_crash_sessions() / acknowledge_all_dead_crash_sessions() after user acts.
     std::vector<PendingRecoveryItem> find_unclean_crash_recoveries() {
         std::vector<PendingRecoveryItem> out;
         std::lock_guard<std::mutex> lk(mtx_);
         if (!db_) return out;
         const auto& sq = WinSqlite3Api::get();
 
-        // 1. Find dead unclean sessions
-        std::vector<std::string> dead_sessions;
+        // 1. Find dead unclean sessions (ignore currently running CSP PIDs)
+        std::unordered_set<std::string> dead_sessions;
         {
             void* st = nullptr;
             if (sq.prepare_v2(db_, "SELECT session_id, pid FROM sessions WHERE clean_exit = 0 AND session_id != ?1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
@@ -1624,60 +1969,106 @@ public:
                     const auto* s = sq.column_text(st, 0);
                     const uint32_t pid = static_cast<uint32_t>(sq.column_int64(st, 1));
                     if (s && !history_util::is_pid_alive(pid)) {
-                        dead_sessions.emplace_back(reinterpret_cast<const char*>(s));
+                        dead_sessions.emplace(reinterpret_cast<const char*>(s));
                     }
                 }
                 sq.finalize(st);
             }
         }
 
-        // 2. For each document touched by a dead unclean session whose newest commit/checkpoint is newer than last_save_epoch
+        // 2. For each document touched by a dead unclean session whose newest commit/ctem is newer than last_save_epoch
         std::unordered_set<std::string> seen_docs;
         if (!dead_sessions.empty()) {
             const char* q =
                 "SELECT d.doc_id, d.file_path, d.display_name, d.last_save_epoch, "
-                "       MAX(c.commit_id), MAX(c.checkpoint_id), COUNT(c.commit_id), MAX(c.created_utc), MAX(c.created_epoch) "
+                "       c.commit_id, c.checkpoint_id, c.created_utc, c.created_epoch, c.session_id, c.op_kind "
                 "FROM commits c "
                 "JOIN documents d ON d.doc_id = c.doc_id "
                 "JOIN sessions s ON s.session_id = c.session_id "
-                "WHERE s.clean_exit = 0 AND s.session_id != ?1 AND c.created_epoch > d.last_save_epoch "
-                "GROUP BY d.doc_id "
-                "ORDER BY MAX(c.created_epoch) DESC;";
+                "WHERE s.clean_exit = 0 AND s.session_id != ?1 AND (c.created_epoch > d.last_save_epoch OR c.op_kind = 13) "
+                "ORDER BY c.created_epoch DESC, c.commit_id DESC;";
+            struct AggDoc {
+                PendingRecoveryItem item;
+                int64_t             max_epoch = 0;
+                int32_t             max_op    = 0;
+            };
+            std::unordered_map<std::string, AggDoc> agg;
+            std::vector<std::string> order;
+
             void* st = nullptr;
             if (sq.prepare_v2(db_, q, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
                 sq.bind_text(st, 1, session_id_.c_str(), -1, WinSqlite3Api::transient_dtor());
                 while (sq.step(st) == WinSqlite3Api::kRow) {
-                    PendingRecoveryItem item{};
-                    if (const auto* p = sq.column_text(st, 0)) item.doc_id = reinterpret_cast<const char*>(p);
-                    if (const auto* p = sq.column_text(st, 1)) item.original_path = utf8_to_wide(reinterpret_cast<const char*>(p));
-                    if (const auto* p = sq.column_text(st, 2)) item.display_name = utf8_to_wide(reinterpret_cast<const char*>(p));
-                    item.latest_commit_id     = sq.column_int64(st, 4);
-                    item.latest_checkpoint_id = sq.column_int64(st, 5);
-                    item.commits_after_save   = sq.column_int64(st, 6);
-                    if (const auto* p = sq.column_text(st, 7)) item.latest_utc = reinterpret_cast<const char*>(p);
-                    const int64_t commit_epoch = sq.column_int64(st, 8);
-                    // Only flag if newer than current file mtime on disk (user didn't already save it externally)
-                    const int64_t disk_mtime = history_util::file_mtime_epoch_sec(item.original_path);
-                    if (!item.doc_id.empty() && commit_epoch > disk_mtime) {
-                        seen_docs.insert(item.doc_id);
-                        out.push_back(std::move(item));
+                    const auto* sid_p = sq.column_text(st, 8);
+                    if (!sid_p || dead_sessions.find(reinterpret_cast<const char*>(sid_p)) == dead_sessions.end()) {
+                        continue;
+                    }
+                    const auto* did_p = sq.column_text(st, 0);
+                    if (!did_p) continue;
+                    std::string did(reinterpret_cast<const char*>(did_p));
+                    const int64_t cid  = sq.column_int64(st, 4);
+                    const int64_t cpid = sq.column_int64(st, 5);
+                    const int64_t ep   = sq.column_int64(st, 7);
+                    const int32_t op   = sq.column_int(st, 9);
+
+                    auto it = agg.find(did);
+                    if (it == agg.end()) {
+                        AggDoc ad{};
+                        ad.item.doc_id = did;
+                        if (const auto* p = sq.column_text(st, 1)) ad.item.original_path = utf8_to_wide(reinterpret_cast<const char*>(p));
+                        if (const auto* p = sq.column_text(st, 2)) ad.item.display_name = utf8_to_wide(reinterpret_cast<const char*>(p));
+                        ad.item.latest_commit_id     = cid;
+                        ad.item.latest_checkpoint_id = cpid;
+                        ad.item.commits_after_save   = 1;
+                        if (const auto* p = sq.column_text(st, 6)) ad.item.latest_utc = reinterpret_cast<const char*>(p);
+                        ad.max_epoch = ep;
+                        ad.max_op    = op;
+                        agg[did] = std::move(ad);
+                        order.push_back(did);
+                    } else {
+                        it->second.item.commits_after_save += 1;
+                        if (op == 13) it->second.max_op = 13;
                     }
                 }
                 sq.finalize(st);
             }
 
-            // Mark dead sessions as acknowledged so we don't nag endlessly after prompt
-            for (const auto& ds : dead_sessions) {
-                void* ust = nullptr;
-                if (sq.prepare_v2(db_, "UPDATE sessions SET clean_exit = 2 WHERE session_id = ?1;", -1, &ust, nullptr) == WinSqlite3Api::kOk && ust) {
-                    sq.bind_text(ust, 1, ds.c_str(), -1, WinSqlite3Api::transient_dtor());
-                    sq.step(ust);
-                    sq.finalize(ust);
+            for (const auto& did : order) {
+                auto& ad = agg[did];
+                PendingRecoveryItem& item = ad.item;
+                const int64_t disk_mtime = item.original_path.empty() ? 0 : history_util::file_mtime_epoch_sec(item.original_path);
+                const bool newer_than_disk = (ad.max_epoch > disk_mtime) || (ad.max_op == 13 && ad.max_epoch >= disk_mtime);
+                if (!newer_than_disk) continue;
+
+                // Validate base checkpoint exists on disk; fall back to newest existing checkpoint on disk
+                int64_t valid_cp = 0;
+                {
+                    void* cst = nullptr;
+                    const char* cq = "SELECT checkpoint_id, file_path FROM checkpoints WHERE doc_id = ?1 AND (?2 <= 0 OR checkpoint_id <= ?2) ORDER BY checkpoint_id DESC;";
+                    if (sq.prepare_v2(db_, cq, -1, &cst, nullptr) == WinSqlite3Api::kOk && cst) {
+                        sq.bind_text(cst, 1, did.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        sq.bind_int64(cst, 2, item.latest_checkpoint_id);
+                        while (sq.step(cst) == WinSqlite3Api::kRow) {
+                            const auto* cp_p = sq.column_text(cst, 1);
+                            if (cp_p) {
+                                const std::wstring wp = utf8_to_wide(reinterpret_cast<const char*>(cp_p));
+                                if (GetFileAttributesW(wp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                    valid_cp = sq.column_int64(cst, 0);
+                                    break;
+                                }
+                            }
+                        }
+                        sq.finalize(cst);
+                    }
                 }
+                if (valid_cp <= 0) continue;
+                item.latest_checkpoint_id = valid_cp;
+                seen_docs.insert(did);
+                out.push_back(std::move(item));
             }
         }
 
-        // 3. Also check atomic_guard folder for any interrupted Ctrl+S pre-save backups!
+        // 3. Also check atomic_guard folder for any intact interrupted Ctrl+S pre-save backups!
         WIN32_FIND_DATAW fd{};
         const std::wstring pat = atomic_guard_dir_ + L"\\*.pre_save.clip";
         HANDLE hf = FindFirstFileW(pat.c_str(), &fd);
@@ -1685,6 +2076,8 @@ public:
             do {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
                 const std::wstring full = atomic_guard_dir_ + L"\\" + fd.cFileName;
+                std::string ag_err;
+                if (!verify_clip_file(full, ag_err, false)) continue;
                 const std::wstring fname = fd.cFileName;
                 const size_t dot = fname.find(L'.');
                 const std::string did = (dot != std::wstring::npos) ? wide_to_utf8(fname.substr(0, dot)) : "";
@@ -1692,6 +2085,15 @@ public:
                     PendingRecoveryItem item{};
                     item.doc_id = did;
                     item.display_name = fname;
+                    void* dst = nullptr;
+                    if (sq.prepare_v2(db_, "SELECT file_path, display_name FROM documents WHERE doc_id = ?1;", -1, &dst, nullptr) == WinSqlite3Api::kOk && dst) {
+                        sq.bind_text(dst, 1, did.c_str(), -1, WinSqlite3Api::transient_dtor());
+                        if (sq.step(dst) == WinSqlite3Api::kRow) {
+                            if (const auto* p = sq.column_text(dst, 0)) item.original_path = utf8_to_wide(reinterpret_cast<const char*>(p));
+                            if (const auto* p = sq.column_text(dst, 1)) item.display_name  = utf8_to_wide(reinterpret_cast<const char*>(p));
+                        }
+                        sq.finalize(dst);
+                    }
                     item.atomic_backup_path = full;
                     item.latest_utc = history_util::format_utc_iso(history_util::file_mtime_epoch_sec(full));
                     out.push_back(std::move(item));
@@ -1701,6 +2103,48 @@ public:
         }
 
         return out;
+    }
+
+    void acknowledge_crash_sessions(const std::vector<std::string>& session_ids) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!db_ || session_ids.empty()) return;
+        const auto& sq = WinSqlite3Api::get();
+        for (const auto& ds : session_ids) {
+            if (ds.empty() || ds == session_id_) continue;
+            void* ust = nullptr;
+            if (sq.prepare_v2(db_, "UPDATE sessions SET clean_exit = 2 WHERE session_id = ?1 AND clean_exit = 0;", -1, &ust, nullptr) == WinSqlite3Api::kOk && ust) {
+                sq.bind_text(ust, 1, ds.c_str(), -1, WinSqlite3Api::transient_dtor());
+                sq.step(ust);
+                sq.finalize(ust);
+            }
+        }
+    }
+
+    void acknowledge_all_dead_crash_sessions() {
+        std::vector<std::string> dead_sids;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!db_) return;
+        const auto& sq = WinSqlite3Api::get();
+        void* st = nullptr;
+        if (sq.prepare_v2(db_, "SELECT session_id, pid FROM sessions WHERE clean_exit = 0 AND session_id != ?1;", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+            sq.bind_text(st, 1, session_id_.c_str(), -1, WinSqlite3Api::transient_dtor());
+            while (sq.step(st) == WinSqlite3Api::kRow) {
+                const auto* s = sq.column_text(st, 0);
+                const uint32_t pid = static_cast<uint32_t>(sq.column_int64(st, 1));
+                if (s && !history_util::is_pid_alive(pid)) {
+                    dead_sids.emplace_back(reinterpret_cast<const char*>(s));
+                }
+            }
+            sq.finalize(st);
+        }
+        for (const auto& ds : dead_sids) {
+            void* ust = nullptr;
+            if (sq.prepare_v2(db_, "UPDATE sessions SET clean_exit = 2 WHERE session_id = ?1 AND clean_exit = 0;", -1, &ust, nullptr) == WinSqlite3Api::kOk && ust) {
+                sq.bind_text(ust, 1, ds.c_str(), -1, WinSqlite3Api::transient_dtor());
+                sq.step(ust);
+                sq.finalize(ust);
+            }
+        }
     }
 
     // List all tracked documents for the Time-Travel History Browser
