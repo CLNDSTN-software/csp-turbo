@@ -946,7 +946,9 @@ public:
                 }
 
                 const size_t tile_px = static_cast<size_t>(tw) * static_cast<size_t>(th);
-                if (tile_stage_buf_.size() < tile_px) tile_stage_buf_.resize(tile_px);
+                if (tile_stage_buf_.size() < tile_px) {
+            try { tile_stage_buf_.resize(tile_px); } catch (...) { return false; }
+        }
 
                 const int32_t lock_rc[4] = { bx0, by0, bx1, by1 };
                 alignas(16) uint8_t acc[0x180]{};
@@ -1015,7 +1017,7 @@ public:
 
         const size_t need_px = static_cast<size_t>(w) * static_cast<size_t>(h);
         if (canvas_stage_buf_.size() < need_px) {
-            canvas_stage_buf_.resize(need_px);
+            try { canvas_stage_buf_.resize(need_px); } catch (...) { return false; }
         }
         uint32_t* dst_bits = canvas_stage_buf_.data();
 
@@ -1133,7 +1135,10 @@ public:
             td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             td.MiscFlags        = D3D11_RESOURCE_MISC_GENERATE_MIPS;
             HRESULT hr = dev_->CreateTexture2D(&td, nullptr, &slot.tex);
-            if (FAILED(hr) || !slot.tex) return false;
+            if (FAILED(hr) || !slot.tex) {
+                handle_device_lost_hr(hr);
+                return false;
+            }
             D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
             srvd.Format                    = DXGI_FORMAT_B8G8R8A8_UNORM;
             srvd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
@@ -1142,6 +1147,7 @@ public:
             hr = dev_->CreateShaderResourceView(slot.tex, &srvd, &slot.srv);
             if (FAILED(hr) || !slot.srv) {
                 slot.tex->Release(); slot.tex = nullptr;
+                handle_device_lost_hr(hr);
                 return false;
             }
         }
@@ -1350,7 +1356,11 @@ public:
                   (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
         rc.target_off = target_off;
         rc.on_window_off = on_window_off;
-        recorded_rects_.push_back(rc);
+        try {
+            recorded_rects_.push_back(rc);
+        } catch (...) {
+            return false;
+        }
         return true;
     }
 
@@ -1391,7 +1401,11 @@ public:
         tx.sprite_idx = hit_idx;
         tx.sprite_gen = text_sprites_[hit_idx].gen;
         tx.target_off = target_off;
-        recorded_texts_.push_back(tx);
+        try {
+            recorded_texts_.push_back(tx);
+        } catch (...) {
+            return false;
+        }
         return true;
     }
 
@@ -1496,6 +1510,11 @@ public:
             }
 
             auto& sl = text_sprites_[pick];
+            try {
+                sl.text.assign(text, static_cast<size_t>(text_len));
+            } catch (...) {
+                return UINT32_MAX;
+            }
             sl.key_hash    = h;
             sl.gen         = ++text_sprite_gen_clock_;
             sl.last_use    = ++text_sprite_lru_clock_;
@@ -1509,7 +1528,6 @@ public:
             sl.has_lf      = has_lf;
             sl.lf          = lf;
             sl.gp_font_key = gp_key;
-            sl.text.assign(text, static_cast<size_t>(text_len));
             sl.bgra_pixels = std::move(pixels);
             sl.gpu_dirty   = true;
             hit_idx = pick;
@@ -1536,7 +1554,11 @@ public:
         const size_t n = static_cast<size_t>(sl.w) * static_cast<size_t>(sl.h);
         if (sl.w <= 0 || sl.h <= 0 || sl.bgra_pixels.size() < n * 4u) return false;
         out_w = sl.w; out_h = sl.h; out_ox = sl.ox; out_oy = sl.oy;
-        out_a8.resize(n);
+        try {
+            out_a8.resize(n);
+        } catch (...) {
+            return false;
+        }
         for (size_t p = 0u; p < n; ++p) out_a8[p] = sl.bgra_pixels[p * 4u + 3u];
         return true;
     }
@@ -1576,7 +1598,11 @@ public:
         ln.rgba = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
                   (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
         ln.target_off = target_off;
-        recorded_lines_.push_back(ln);
+        try {
+            recorded_lines_.push_back(ln);
+        } catch (...) {
+            return false;
+        }
         return true;
     }
 
@@ -1848,7 +1874,9 @@ public:
         ID3D11Texture2D* back_buf = nullptr;
         HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
         if (FAILED(hr_buf) || !back_buf) {
-            detach(AttachOwner::PlaybackLease, true);
+            if (!handle_device_lost_hr(hr_buf)) {
+                detach(AttachOwner::PlaybackLease, true);
+            }
             return false;
         }
         ctx_->CopyResource(back_buf, tex_mirror_);
@@ -1996,6 +2024,39 @@ public:
         return false;
     }
 
+    static bool read_dc_os_win_handles_seh(
+        const uint8_t* dc_bytes,
+        uint8_t**      out_os_win,
+        HWND*          out_hwnd,
+        HDC*           out_hdc,
+        int32_t*       out_dc_flag,
+        uint8_t*       out_os_win_ac
+    ) noexcept {
+        if (!dc_bytes || !out_os_win || !out_hwnd || !out_hdc || !out_dc_flag || !out_os_win_ac) return false;
+        __try {
+            uint8_t* os_win = *reinterpret_cast<uint8_t* const*>(dc_bytes + 0x50);
+            if (!os_win) return false;
+            *out_os_win    = os_win;
+            *out_hwnd      = *reinterpret_cast<HWND const*>(os_win + 0xD0);
+            *out_hdc       = *reinterpret_cast<HDC const*>(dc_bytes + 0x08);
+            *out_dc_flag   = *reinterpret_cast<const int32_t*>(dc_bytes);
+            *out_os_win_ac = *(os_win + 0xAC);
+            return (*out_hwnd != nullptr && *out_hdc != nullptr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool mark_os_win_painted_seh(uint8_t* os_win) noexcept {
+        if (!os_win) return false;
+        __try {
+            *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     // Headless test seams (csp_turbo_tests.exe with a mock CompositionHost backend and a fake HWND).
     bool debug_attach_and_present_for_test(HWND hwnd, const D3D11FlipRect& scope, AttachOwner owner) noexcept {
         if (!attach_scoped(hwnd, scope, owner) || !swap_chain_ || !tex_mirror_) return false;
@@ -2072,12 +2133,15 @@ public:
             return false;
         }
 
-        auto* dc_bytes = reinterpret_cast<uint8_t*>(dc_wrapper);
-        auto* os_win   = *reinterpret_cast<uint8_t* const*>(dc_bytes + 0x50);
-        if (!os_win) return false;
-        HWND hwnd = *reinterpret_cast<HWND const*>(os_win + 0xD0);
-        HDC  hdc  = *reinterpret_cast<HDC const*>(dc_bytes + 0x08);
-        if (!hwnd || !hdc) return false;
+        auto*    dc_bytes   = reinterpret_cast<uint8_t*>(dc_wrapper);
+        uint8_t* os_win     = nullptr;
+        HWND     hwnd       = nullptr;
+        HDC      hdc        = nullptr;
+        int32_t  dc_flag    = 0;
+        uint8_t  os_win_ac  = 0u;
+        if (!read_dc_os_win_handles_seh(dc_bytes, &os_win, &hwnd, &hdc, &dc_flag, &os_win_ac)) {
+            return false;
+        }
 
         // Never hijack D3D11/DComp away from a still-live attached primary frame onto a
         // secondary window or modal dialog (e.g. Preferences, Shortcut Settings, floating panels)!
@@ -2103,7 +2167,7 @@ public:
         if (scale != 1.0 || dst_pt[0] != src_pt[0] || dst_pt[1] != src_pt[1]) {
             return abort_to_gdi();
         }
-        if (((*(os_win + 0xAC) & 0x80u) != 0u) && (*reinterpret_cast<const int32_t*>(dc_bytes) == 1)) {
+        if (((os_win_ac & 0x80u) != 0u) && (dc_flag == 1)) {
             return abort_to_gdi();
         }
         if ((GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0) {
@@ -2122,7 +2186,7 @@ public:
         }
 
         if (IsIconic(hwnd)) {
-            *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+            mark_os_win_painted_seh(os_win);
             return true;
         }
         RECT cli{};
@@ -2155,7 +2219,7 @@ public:
         RECT clip_rc{};
         const int clip_type = GetClipBox(hdc, &clip_rc);
         if (clip_type == NULLREGION) {
-            *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+            mark_os_win_painted_seh(os_win);
             return true;
         }
         if (clip_type == SIMPLEREGION || clip_type == COMPLEXREGION) {
@@ -2179,7 +2243,7 @@ public:
             was_full_sync, need_top_hud_clean
         );
         if (up.empty()) {
-            *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+            mark_os_win_painted_seh(os_win);
             return true;
         }
 
@@ -2252,6 +2316,7 @@ public:
                     ID3D11Texture2D* back_buf = nullptr;
                     HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
                     if (FAILED(hr_buf) || !back_buf) {
+                        handle_device_lost_hr(hr_buf);
                         return abort_to_gdi();
                     }
                     ctx_->CopyResource(back_buf, tex_mirror_);
@@ -2270,7 +2335,7 @@ public:
                     gpu_vp_presents_.fetch_add(1, std::memory_order_relaxed);
                     gpu_vp_lines_total_.fetch_add(lines_drawn, std::memory_order_relaxed);
                     if (used_gdi) gdi_overlay_hits_.fetch_add(1, std::memory_order_relaxed);
-                    *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+                    mark_os_win_painted_seh(os_win);
 
                     if (timings) {
                         LARGE_INTEGER t_done{};
@@ -2338,6 +2403,7 @@ public:
                 ID3D11Texture2D* back_buf = nullptr;
                 HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
                 if (FAILED(hr_buf) || !back_buf) {
+                    handle_device_lost_hr(hr_buf);
                     return abort_to_gdi();
                 }
                 ctx_->CopyResource(back_buf, tex_mirror_);
@@ -2354,7 +2420,7 @@ public:
                 presents_.fetch_add(1, std::memory_order_relaxed);
                 stale_vp_guards_.fetch_add(1, std::memory_order_relaxed);
                 if (used_gdi) gdi_overlay_hits_.fetch_add(1, std::memory_order_relaxed);
-                *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+                mark_os_win_painted_seh(os_win);
 
                 if (timings) {
                     LARGE_INTEGER t_done{};
@@ -2390,6 +2456,7 @@ public:
         if (FAILED(hr_map) || !mapped.pData || (mapped.RowPitch & 3u) != 0u ||
             mapped.RowPitch < static_cast<UINT>(up.width()) * 4u) {
             if (SUCCEEDED(hr_map)) ctx_->Unmap(stage_tex, 0);
+            handle_device_lost_hr(hr_map);
             return abort_to_gdi();
         }
 
@@ -2563,6 +2630,7 @@ public:
         ID3D11Texture2D* back_buf = nullptr;
         HRESULT hr_buf = swap_chain_->GetBuffer(0u, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf));
         if (FAILED(hr_buf) || !back_buf) {
+            handle_device_lost_hr(hr_buf);
             return abort_to_gdi();
         }
         ctx_->CopyResource(back_buf, tex_mirror_);
@@ -2583,7 +2651,7 @@ public:
         last_gpu_vp_up_ = D3D11FlipRect{};
         presents_.fetch_add(1, std::memory_order_relaxed);
         if (used_gdi) gdi_overlay_hits_.fetch_add(1, std::memory_order_relaxed);
-        *reinterpret_cast<int32_t*>(os_win + 0x198) = 1;
+        mark_os_win_painted_seh(os_win);
 
         if (timings) {
             LARGE_INTEGER t_done{};
@@ -2685,9 +2753,19 @@ public:
             ctx->CopyResource(rb_tex, rt_tex);
             D3D11_MAPPED_SUBRESOURCE m{};
             if (SUCCEEDED(ctx->Map(rb_tex, 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
-                out_bgra64.resize(64u * 64u);
-                for (uint32_t y = 0u; y < 64u; ++y)
-                    std::memcpy(out_bgra64.data() + y * 64u, static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, 256u);
+                bool resized = false;
+                try {
+                    out_bgra64.resize(64u * 64u);
+                    resized = true;
+                } catch (...) {
+                    resized = false;
+                }
+                if (resized) {
+                    for (uint32_t y = 0u; y < 64u; ++y)
+                        std::memcpy(out_bgra64.data() + y * 64u, static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, 256u);
+                } else {
+                    ok = false;
+                }
                 ctx->Unmap(rb_tex, 0);
             } else {
                 ok = false;
@@ -3115,6 +3193,42 @@ private:
         }
     };
 
+    static bool gdiplus_measure_str_seh(
+        GdipFlatApi::FnMeasureStr fn,
+        void*                     gfx,
+        const wchar_t*            text,
+        int32_t                   text_len,
+        const void*               gp_font,
+        const GdipRectF*          rc,
+        const void*               fmt,
+        GdipRectF*                out_bbox
+    ) noexcept {
+        if (!fn || !gfx || !text || !gp_font || !rc || !fmt || !out_bbox) return false;
+        __try {
+            return fn(gfx, text, text_len, gp_font, rc, fmt, out_bbox, nullptr, nullptr) == 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static bool gdiplus_draw_str_seh(
+        GdipFlatApi::FnDrawStr fn,
+        void*                  gfx,
+        const wchar_t*         text,
+        int32_t                text_len,
+        const void*            gp_font,
+        const GdipRectF*       rc,
+        const void*            fmt,
+        const void*            brush
+    ) noexcept {
+        if (!fn || !gfx || !text || !gp_font || !rc || !fmt || !brush) return false;
+        __try {
+            return fn(gfx, text, text_len, gp_font, rc, fmt, brush) == 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     static bool rasterize_text_gdiplus(
         const wchar_t* text, int32_t text_len,
         int32_t flags1, int32_t flags2, int32_t is_vert,
@@ -3166,7 +3280,7 @@ private:
         if (api.create_bmp(1, 1, 4, 0x26200A, reinterpret_cast<uint8_t*>(&dummy_px), &m_bmp) == 0 && m_bmp) {
             if (api.get_gfx(m_bmp, &m_gfx) == 0 && m_gfx) {
                 const GdipRectF zero_rc{ 0.0f, 0.0f, 0.0f, 0.0f };
-                measured = (api.measure_str(m_gfx, text, text_len, gp_font, &zero_rc, fmt, &bbox, nullptr, nullptr) == 0);
+                measured = gdiplus_measure_str_seh(api.measure_str, m_gfx, text, text_len, gp_font, &zero_rc, fmt, &bbox);
                 api.delete_gfx(m_gfx);
             }
             api.dispose_img(m_bmp);
@@ -3185,7 +3299,12 @@ private:
             return false;
         }
 
-        out_bgra.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+        try {
+            out_bgra.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
+        } catch (...) {
+            api.delete_fmt(fmt);
+            return false;
+        }
         void* bmp = nullptr;
         void* gfx = nullptr;
         void* brush = nullptr;
@@ -3195,7 +3314,7 @@ private:
                 if (api.set_text_hint) api.set_text_hint(gfx, 4); // TextRenderingHintAntiAlias (clean alpha on ARGB32)
                 if (api.create_brush(0xFFFFFFFFu, &brush) == 0 && brush) {
                     const GdipRectF draw_rc{ static_cast<float>(-ox), static_cast<float>(-oy), 0.0f, 0.0f };
-                    ok = (api.draw_str(gfx, text, text_len, gp_font, &draw_rc, fmt, brush) == 0);
+                    ok = gdiplus_draw_str_seh(api.draw_str, gfx, text, text_len, gp_font, &draw_rc, fmt, brush);
                     api.delete_brush(brush);
                 }
                 api.delete_gfx(gfx);
@@ -3256,7 +3375,15 @@ private:
         DrawTextW(dc, text, text_len, &drc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         GdiFlush();
 
-        out_bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        try {
+            out_bgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        } catch (...) {
+            SelectObject(dc, old_bmp);
+            SelectObject(dc, old_font);
+            DeleteObject(dib);
+            DeleteDC(dc);
+            return false;
+        }
         const auto* src = reinterpret_cast<const uint8_t*>(bits);
         for (size_t i = 0u, n = static_cast<size_t>(w) * static_cast<size_t>(h); i < n; ++i) {
             const uint32_t b = src[i * 4u + 0u];
@@ -3303,14 +3430,20 @@ private:
             D3D11_SUBRESOURCE_DATA init{};
             init.pSysMem     = sl.bgra_pixels.data();
             init.SysMemPitch = static_cast<UINT>(sl.w) * 4u;
-            if (FAILED(dev_->CreateTexture2D(&td, &init, &sl.tex)) || !sl.tex) return false;
+            const HRESULT hr_tex = dev_->CreateTexture2D(&td, &init, &sl.tex);
+            if (FAILED(hr_tex) || !sl.tex) {
+                handle_device_lost_hr(hr_tex);
+                return false;
+            }
             D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
             srvd.Format                    = DXGI_FORMAT_B8G8R8A8_UNORM;
             srvd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
             srvd.Texture2D.MostDetailedMip = 0u;
             srvd.Texture2D.MipLevels       = 1u;
-            if (FAILED(dev_->CreateShaderResourceView(sl.tex, &srvd, &sl.srv)) || !sl.srv) {
+            const HRESULT hr_srv = dev_->CreateShaderResourceView(sl.tex, &srvd, &sl.srv);
+            if (FAILED(hr_srv) || !sl.srv) {
                 sl.tex->Release(); sl.tex = nullptr;
+                handle_device_lost_hr(hr_srv);
                 return false;
             }
             sl.tex_w = sl.w;
@@ -3552,7 +3685,12 @@ private:
         if (!stage_tex) return false;
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx_->Map(stage_tex, 0u, map_type, 0u, &mapped)) || !mapped.pData) return false;
+        const HRESULT hr_map = ctx_->Map(stage_tex, 0u, map_type, 0u, &mapped);
+        if (FAILED(hr_map) || !mapped.pData) {
+            if (SUCCEEDED(hr_map)) ctx_->Unmap(stage_tex, 0u);
+            handle_device_lost_hr(hr_map);
+            return false;
+        }
         const int32_t dst_stride_px = static_cast<int32_t>(mapped.RowPitch >> 2);
         uint32_t* dst_bits = reinterpret_cast<uint32_t*>(mapped.pData);
 
@@ -3884,10 +4022,14 @@ private:
         const CanvasVpCBData cb = build_vp_cb(p, vp_cx_win, vp_cy_win, vp_cx, vp_cy);
 
         D3D11_MAPPED_SUBRESOURCE mb{};
-        if (SUCCEEDED(ctx_->Map(vp_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mb)) && mb.pData) {
-            std::memcpy(mb.pData, &cb, sizeof(cb));
-            ctx_->Unmap(vp_cb_, 0u);
+        const HRESULT hr_vp = ctx_->Map(vp_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mb);
+        if (FAILED(hr_vp) || !mb.pData) {
+            if (SUCCEEDED(hr_vp)) ctx_->Unmap(vp_cb_, 0u);
+            handle_device_lost_hr(hr_vp);
+            return 0u;
         }
+        std::memcpy(mb.pData, &cb, sizeof(cb));
+        ctx_->Unmap(vp_cb_, 0u);
 
         D3D11_VIEWPORT vp{};
         vp.TopLeftX = 0.0f; vp.TopLeftY = 0.0f;
@@ -3926,20 +4068,32 @@ private:
         // then (4) captured overlay texts (e.g. "24.0 fps") cleanly above both lines and background pills.
         uint32_t drawn_lines = 0u;
         bool line_cb_mapped = false;
-        auto ensure_line_cb = [&]() noexcept {
-            if (line_cb_mapped || !line_cb_) return;
+        auto ensure_line_cb = [&]() noexcept -> bool {
+            if (line_cb_mapped) return true;
+            if (!line_cb_ || !ctx_) return false;
             LineVpCBData lcb{ 1.0f / static_cast<float>(swap_w_), 1.0f / static_cast<float>(swap_h_), 0.f, 0.f };
             D3D11_MAPPED_SUBRESOURCE lmb{};
-            if (SUCCEEDED(ctx_->Map(line_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &lmb)) && lmb.pData) {
-                std::memcpy(lmb.pData, &lcb, sizeof(lcb));
-                ctx_->Unmap(line_cb_, 0u);
-                line_cb_mapped = true;
+            const HRESULT hr_lcb = ctx_->Map(line_cb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &lmb);
+            if (FAILED(hr_lcb) || !lmb.pData) {
+                if (SUCCEEDED(hr_lcb)) ctx_->Unmap(line_cb_, 0u);
+                handle_device_lost_hr(hr_lcb);
+                return false;
             }
+            std::memcpy(lmb.pData, &lcb, sizeof(lcb));
+            ctx_->Unmap(line_cb_, 0u);
+            line_cb_mapped = true;
+            return true;
         };
         if ((!recorded_lines_.empty() || !recorded_rects_.empty()) && line_vs_ && line_ps_ && line_il_ && line_vb_ && line_cb_) {
             line_verts_scratch_.clear();
-            line_verts_scratch_.reserve((recorded_lines_.size() + recorded_rects_.size()) * 6u);
+            bool verts_ok = true;
+            try {
+                line_verts_scratch_.reserve((recorded_lines_.size() + recorded_rects_.size()) * 6u);
+            } catch (...) {
+                verts_ok = false;
+            }
             auto emit_rects = [&](bool want_window_off) noexcept {
+                if (!verts_ok) return;
                 for (const auto& rc : recorded_rects_) {
                     if (rc.on_window_off != want_window_off) continue;
                     float ox = 0.0f, oy = 0.0f;
@@ -3968,18 +4122,24 @@ private:
                     const GpuLineVert v1{ x1, y0, rc_rgba };
                     const GpuLineVert v2{ x1, y1, rc_rgba };
                     const GpuLineVert v3{ x0, y1, rc_rgba };
-                    line_verts_scratch_.push_back(v0);
-                    line_verts_scratch_.push_back(v1);
-                    line_verts_scratch_.push_back(v2);
-                    line_verts_scratch_.push_back(v0);
-                    line_verts_scratch_.push_back(v2);
-                    line_verts_scratch_.push_back(v3);
-                    ++drawn_lines;
+                    try {
+                        line_verts_scratch_.push_back(v0);
+                        line_verts_scratch_.push_back(v1);
+                        line_verts_scratch_.push_back(v2);
+                        line_verts_scratch_.push_back(v0);
+                        line_verts_scratch_.push_back(v2);
+                        line_verts_scratch_.push_back(v3);
+                        ++drawn_lines;
+                    } catch (...) {
+                        verts_ok = false;
+                        break;
+                    }
                 }
             };
             emit_rects(false);
             resolve_overlay_lines_for_render(p, off_x, off_y);
             for (const auto& rl : ov_resolved_scratch_) {
+                if (!verts_ok) break;
                 if (rl.skip) continue;
                 const GpuOverlayLineGeom& g = rl.g;
                 GpuLineVert q[4];
@@ -3993,19 +4153,24 @@ private:
                 } else {
                     for (int k = 0; k < 4; ++k) q[k] = GpuLineVert{ g.qx[k], g.qy[k], rl.rgba };
                 }
-                line_verts_scratch_.push_back(q[0]);
-                line_verts_scratch_.push_back(q[1]);
-                line_verts_scratch_.push_back(q[2]);
-                line_verts_scratch_.push_back(q[0]);
-                line_verts_scratch_.push_back(q[2]);
-                line_verts_scratch_.push_back(q[3]);
-                ++drawn_lines;
+                try {
+                    line_verts_scratch_.push_back(q[0]);
+                    line_verts_scratch_.push_back(q[1]);
+                    line_verts_scratch_.push_back(q[2]);
+                    line_verts_scratch_.push_back(q[0]);
+                    line_verts_scratch_.push_back(q[2]);
+                    line_verts_scratch_.push_back(q[3]);
+                    ++drawn_lines;
+                } catch (...) {
+                    verts_ok = false;
+                    break;
+                }
             }
             emit_rects(true);
-            if (!line_verts_scratch_.empty()) {
-                ensure_line_cb();
+            if (!line_verts_scratch_.empty() && ensure_line_cb()) {
                 D3D11_MAPPED_SUBRESOURCE vmb{};
-                if (SUCCEEDED(ctx_->Map(line_vb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &vmb)) && vmb.pData) {
+                const HRESULT hr_vb = ctx_->Map(line_vb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &vmb);
+                if (SUCCEEDED(hr_vb) && vmb.pData) {
                     const size_t nbytes = std::min<size_t>(
                         line_verts_scratch_.size() * sizeof(GpuLineVert),
                         kMaxGpuLines * 6u * sizeof(GpuLineVert));
@@ -4020,13 +4185,17 @@ private:
                     ctx_->VSSetConstantBuffers(0u, 1u, &line_cb_);
                     ctx_->PSSetShader(line_ps_, nullptr, 0u);
                     ctx_->Draw(static_cast<UINT>(nbytes / sizeof(GpuLineVert)), 0u);
+                } else {
+                    if (SUCCEEDED(hr_vb)) ctx_->Unmap(line_vb_, 0u);
+                    if (handle_device_lost_hr(hr_vb) || !dev_ || !ctx_) return drawn_lines;
                 }
             }
+            if (!dev_ || !ctx_) return drawn_lines;
         }
 
         // Draw captured overlay text sprites (e.g. CSP's "%0.1f fps" viewport readout) cleanly above rects & lines.
         if (!recorded_texts_.empty() && overlay_tex_vs_ && overlay_tex_ps_ && overlay_tex_il_ && overlay_tex_vb_ && line_cb_ && sam_point_) {
-            ensure_line_cb();
+            if (!ensure_line_cb() || !dev_ || !ctx_) return drawn_lines;
             const UINT stride = sizeof(GpuTexVert), offset = 0u;
             ctx_->OMSetBlendState(bs_alpha_, bf, 0xFFFFFFFFu);
             ctx_->IASetInputLayout(overlay_tex_il_);
@@ -4084,7 +4253,8 @@ private:
                     { dx0, dy1, 0.0f, 1.0f, tx_rgba },
                 };
                 D3D11_MAPPED_SUBRESOURCE tmb{};
-                if (SUCCEEDED(ctx_->Map(overlay_tex_vb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &tmb)) && tmb.pData) {
+                const HRESULT hr_tvb = ctx_->Map(overlay_tex_vb_, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &tmb);
+                if (SUCCEEDED(hr_tvb) && tmb.pData) {
                     std::memcpy(tmb.pData, verts, sizeof(verts));
                     ctx_->Unmap(overlay_tex_vb_, 0u);
                     D3D11_RECT tsc{ sc_x0, sc_y0, sc_x1, sc_y1 };
@@ -4093,6 +4263,9 @@ private:
                     ctx_->Draw(6u, 0u);
                     ++drawn_txts;
                     ++drawn_lines;
+                } else {
+                    if (SUCCEEDED(hr_tvb)) ctx_->Unmap(overlay_tex_vb_, 0u);
+                    if (handle_device_lost_hr(hr_tvb) || !dev_ || !ctx_) break;
                 }
             }
             ID3D11ShaderResourceView* null_srv = nullptr;
@@ -4150,7 +4323,14 @@ private:
                 return false;
             }
         }
-        dev_->CreateRenderTargetView(tex_mirror_, nullptr, &tex_mirror_rtv_);
+        hr = dev_->CreateRenderTargetView(tex_mirror_, nullptr, &tex_mirror_rtv_);
+        if (FAILED(hr) || !tex_mirror_rtv_) {
+            last_fail_step_.store(12u, std::memory_order_relaxed);
+            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+            handle_device_lost_hr(hr);
+            release_size_resources();
+            return false;
+        }
         init_gpu_vp_shaders();
 
         // PlaybackLease renders directly from GPU external_canvas_srv -> tex_mirror_ -> swap_chain_,

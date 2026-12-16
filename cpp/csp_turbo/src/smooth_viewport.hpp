@@ -1007,7 +1007,7 @@ private:
             }
 
             const HWND hwnd = self->msg_hwnd_.load(std::memory_order_acquire);
-            if (hwnd && !self->tick_posted_.exchange(true, std::memory_order_acq_rel)) {
+            if (hwnd && IsWindow(hwnd) && !self->tick_posted_.exchange(true, std::memory_order_acq_rel)) {
                 if (!PostMessageW(hwnd, kMsgSmoothTick, 0, 0)) {
                     self->tick_posted_.store(false, std::memory_order_release);
                 }
@@ -1024,14 +1024,30 @@ private:
     };
     static constexpr size_t kSeenSlots = 16;
 
+    template <typename Fn>
+    static bool capture_drag_start_anchor_pod_seh(
+        Fn fn_v2c,
+        const BoostSharedPtr* view_sp,
+        double vx,
+        double vy,
+        double (&out_cpt)[2]
+    ) noexcept {
+        if (!fn_v2c || !view_sp) return false;
+        __try {
+            if (!view_sp->ptr) return false;
+            BoostSharedPtr tmp = *view_sp;
+            RTDynamicCastVtableCache::sp_addref(tmp.ctrl);
+            const double vpt[2] = { vx, vy };
+            fn_v2c(out_cpt, &tmp, vpt); // callee releases tmp
+            return std::isfinite(out_cpt[0]) && std::isfinite(out_cpt[1]);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     void capture_drag_start_anchor(void* tool_state, const BoostSharedPtr* view_sp, double vx, double vy) noexcept {
-        if (!fn_view_to_canvas_ || !view_sp || !view_sp->ptr) return;
-        BoostSharedPtr tmp = *view_sp;
-        RTDynamicCastVtableCache::sp_addref(tmp.ctrl);
-        const double vpt[2] = { vx, vy };
         double cpt[2] = { 0.0, 0.0 };
-        fn_view_to_canvas_(cpt, &tmp, vpt); // callee releases tmp
-        if (std::isfinite(cpt[0]) && std::isfinite(cpt[1])) {
+        if (capture_drag_start_anchor_pod_seh(fn_view_to_canvas_, view_sp, vx, vy, cpt)) {
             rot_drag_anchor_canvas_[0] = cpt[0];
             rot_drag_anchor_canvas_[1] = cpt[1];
             rot_drag_start_view_[0]    = vx;

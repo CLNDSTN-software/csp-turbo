@@ -32,6 +32,7 @@ public:
     static void begin_trampoline_batch() noexcept;
     static void end_trampoline_batch() noexcept;
     static TrampolineSlabStats trampoline_slab_stats() noexcept;
+    static bool write_prologue_atomic(void* target_addr, const uint8_t* bytes, size_t len) noexcept;
 
     bool install(
         void* target_addr,

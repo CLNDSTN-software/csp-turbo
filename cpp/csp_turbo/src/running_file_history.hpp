@@ -3,6 +3,7 @@
 #include "csp_symbol_table.hpp"
 
 #include "auto_tool_switch.hpp"
+#include "bug_report_log.hpp"
 #include "clip_save_turbo.hpp"
 #include "config_and_stats.hpp"
 #include "csp_native_palette_host.hpp"
@@ -89,6 +90,15 @@ public:
         }
         ready_.store(true, std::memory_order_release);
 
+        if (auto ax = get_aux()) {
+            const std::wstring edir = store_.emergency_sidecar_dir();
+            wcsncpy_s(ax->emergency_dir_pod, MAX_PATH, edir.c_str(), _TRUNCATE);
+            history_util::ensure_directory_recursive(ax->emergency_dir_pod);
+            ax->emergency_flushed.store(0u, std::memory_order_release);
+            s_emergency_active_aux_.store(ax.get(), std::memory_order_release);
+        }
+        (void)store_.ingest_emergency_sidecars(false);
+
         // Start low-priority background writer & pruner thread
         stop_worker_.store(false, std::memory_order_release);
         wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -153,6 +163,8 @@ public:
     // preview resources (cached Tier-2 PWOffscreen, weak refs, host callbacks) without touching Gen-0 state!
     void release_generation_preview_resources() noexcept {
         if (auto ax = try_get_aux()) {
+            AuxState* expected = ax.get();
+            s_emergency_active_aux_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
             ax->preview_host_cbs = {};
             release_tier2_offscreen(ax.get());
             release_all_mip_refs(ax.get());
@@ -171,19 +183,235 @@ public:
     }
 
     void mark_clean_exit_fast() noexcept {
-        if (!is_ready()) return;
+        if (!is_ready() || FatalCrashLatch::is_fatal_crash_cross_gen()) return;
         __try {
             store_.mark_clean_exit_now();
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 
+    template <typename Ax, typename SpanT, size_t SpanCap>
+    static bool copy_emergency_header_pod_seh(
+        const Ax*                          ax,
+        wchar_t                            (&out_dir)[MAX_PATH],
+        char                               (&out_doc_id)[64],
+        int64_t&                           out_cp_id,
+        uint32_t&                          out_pid,
+        uint32_t&                          out_span_cnt,
+        SpanT                              (&out_spans)[SpanCap],
+        TileEntryLockReadFn&               out_lock_read,
+        TileEntryUnlockReadFn&             out_unlock_read
+    ) noexcept {
+        if (!ax) return false;
+        __try {
+            std::memcpy(out_dir, ax->emergency_dir_pod, sizeof(out_dir));
+            std::memcpy(out_doc_id, ax->active_doc_id_pod, sizeof(out_doc_id));
+            out_cp_id = ax->active_cp_id_pod.load(std::memory_order_acquire);
+            out_pid   = (ax->emergency_pid_override_pod != 0u) ? ax->emergency_pid_override_pod : GetCurrentProcessId();
+            const uint32_t buf_idx = ax->emergency_span_active.load(std::memory_order_acquire) & 1u;
+            const uint32_t raw_cnt = ax->emergency_span_count[buf_idx].load(std::memory_order_acquire);
+            out_span_cnt = (raw_cnt <= SpanCap) ? raw_cnt : static_cast<uint32_t>(SpanCap);
+            if (out_span_cnt > 0u) {
+                std::memcpy(out_spans, ax->emergency_spans[buf_idx], out_span_cnt * sizeof(SpanT));
+            }
+            out_lock_read   = ax->fn_te_lock_read;
+            out_unlock_read = ax->fn_te_unlock_read;
+            return out_dir[0] != L'\0' && out_doc_id[0] != '\0';
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    void set_emergency_context_for_test(const std::string& doc_id, int64_t cp_id, uint32_t pid_override = 0u) noexcept {
+        if (auto ax = get_aux()) {
+            const std::wstring edir = store_.emergency_sidecar_dir();
+            if (!edir.empty()) {
+                wcsncpy_s(ax->emergency_dir_pod, MAX_PATH, edir.c_str(), _TRUNCATE);
+                history_util::ensure_directory_recursive(ax->emergency_dir_pod);
+            }
+            publish_emergency_doc_pod(ax.get(), doc_id, cp_id);
+            ax->emergency_pid_override_pod = pid_override;
+            ax->emergency_flushed.store(0u, std::memory_order_release);
+            s_emergency_active_aux_.store(ax.get(), std::memory_order_release);
+        }
+    }
+
+    void reset_emergency_flushed_for_test() noexcept {
+        if (auto ax = try_get_aux()) {
+            ax->emergency_flushed.store(0u, std::memory_order_release);
+        }
+    }
+
+    // Allocation-free, lock-free, SQLite-free emergency crash sidecar flush!
+    // Called from VersionAndTraceManager unhandled exception callback under FatalCrashLatch.
+    void emergency_crash_flush_noexcept(HANDLE crash_file) noexcept {
+        if (!is_ready()) return;
+        AuxState* ax = s_emergency_active_aux_.load(std::memory_order_acquire);
+        if (!ax) return;
+        if (ax->emergency_flushed.exchange(1u, std::memory_order_acq_rel) != 0u) return;
+
+        // Static POD scratch avoids large stack frames (critical on stack-overflow crashes!)
+        struct EmergencyScratchPod {
+            wchar_t                    dir[MAX_PATH];
+            wchar_t                    file_path[MAX_PATH];
+            char                       doc_id[64];
+            AuxState::PodOffscreenSpan spans[AuxState::kMaxEmergencySpans];
+            uint8_t                    tile_buf[history_util::kCtemMaxTileBytes];
+        };
+        static EmergencyScratchPod s_sc{};
+        std::memset(&s_sc.dir, 0, sizeof(s_sc.dir));
+        std::memset(&s_sc.file_path, 0, sizeof(s_sc.file_path));
+        std::memset(&s_sc.doc_id, 0, sizeof(s_sc.doc_id));
+
+        int64_t cp_id = 0;
+        uint32_t pid = 0u;
+        uint32_t span_cnt = 0u;
+        TileEntryLockReadFn fn_te_lock = nullptr;
+        TileEntryUnlockReadFn fn_te_unlock = nullptr;
+        if (!copy_emergency_header_pod_seh(
+                ax, s_sc.dir, s_sc.doc_id, cp_id, pid, span_cnt,
+                s_sc.spans, fn_te_lock, fn_te_unlock) ||
+            span_cnt == 0u) {
+            return;
+        }
+
+        // Non-destructively snapshot up to 64 unique dirty TileEntry* addresses
+        static constexpr size_t kMaxEmgDirty = 64u;
+        uintptr_t dirty_addrs[kMaxEmgDirty]{};
+        size_t dirty_cnt = 0u;
+        const uint32_t r0 = dirty_read_idx_.load(std::memory_order_acquire);
+        const uint32_t w0 = dirty_write_idx_.load(std::memory_order_acquire);
+        uint32_t r = (w0 - r0 > kDirtyRingSize) ? (w0 - kDirtyRingSize) : r0;
+        while (r != w0 && dirty_cnt < kMaxEmgDirty) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(
+                dirty_ring_[r & (kDirtyRingSize - 1u)].load(std::memory_order_acquire));
+            ++r;
+            if (addr < 0x10000ULL) continue;
+            bool dup = false;
+            for (size_t k = 0u; k < dirty_cnt; ++k) {
+                if (dirty_addrs[k] == addr) { dup = true; break; }
+            }
+            if (!dup) dirty_addrs[dirty_cnt++] = addr;
+        }
+        if (dirty_cnt == 0u) return;
+
+        history_util::ensure_directory_recursive(s_sc.dir);
+        const ULONGLONG tick = GetTickCount64();
+        std::swprintf(s_sc.file_path, MAX_PATH, L"%s\\crash_%u_%llu.ctem",
+                      s_sc.dir, static_cast<unsigned>(pid), static_cast<unsigned long long>(tick));
+
+        HANDLE fh = CreateFileW(s_sc.file_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fh == INVALID_HANDLE_VALUE) return;
+
+        history_util::CtemHeaderPod hdr{};
+        hdr.magic         = history_util::kCtemMagic;
+        hdr.version       = history_util::kCtemVersion;
+        hdr.pid           = pid;
+        std::memcpy(hdr.doc_id, s_sc.doc_id, sizeof(hdr.doc_id));
+        hdr.checkpoint_id = cp_id;
+        hdr.epoch_sec     = history_util::utc_now_epoch_sec();
+        hdr.record_count  = 0u;
+        hdr.header_crc32  = history_util::crc32_bytes(&hdr, offsetof(history_util::CtemHeaderPod, header_crc32));
+        DWORD wr = 0u;
+        (void)WriteFile(fh, &hdr, sizeof(hdr), &wr, nullptr);
+
+        uint32_t written_recs = 0u;
+        uint64_t total_bytes  = sizeof(hdr);
+        for (size_t i = 0u; i < dirty_cnt; ++i) {
+            const uintptr_t te_addr = dirty_addrs[i];
+            const AuxState::PodOffscreenSpan* matched = nullptr;
+            for (uint32_t s = 0u; s < span_cnt; ++s) {
+                const auto& sp = s_sc.spans[s];
+                if (te_addr >= sp.beg && te_addr < sp.end && ((te_addr - sp.beg) % 0x48u) == 0u) {
+                    matched = &sp;
+                    break;
+                }
+            }
+            if (!matched) continue;
+
+            const auto* te_ptr = reinterpret_cast<const uint8_t*>(te_addr);
+            RawTileSnapshotPod tpod{};
+            if (!read_tile_header_pod_seh(te_ptr, tpod)) continue;
+            if (!tpod.is_empty && (tpod.raw_len == 0u || tpod.raw_len > history_util::kCtemMaxTileBytes)) {
+                continue;
+            }
+            const uint32_t payload_len = tpod.is_empty ? 0u : tpod.raw_len;
+            if (total_bytes + sizeof(history_util::CtemRecordPod) + payload_len > history_util::kCtemMaxFileBytes) {
+                break;
+            }
+            if (payload_len > 0u) {
+                if (!copy_tile_pixels_from_te_seh(
+                        te_ptr, tpod.handle, s_sc.tile_buf, payload_len, fn_te_lock, fn_te_unlock)) {
+                    continue;
+                }
+            }
+
+            const uint32_t span_tiles = static_cast<uint32_t>((matched->end - matched->beg) / 0x48u);
+            const uint32_t eff_tx = (matched->tiles_x > 0u) ? matched->tiles_x : std::max<uint32_t>(1u, span_tiles);
+            const uint32_t eff_ty = (matched->tiles_y > 0u) ? matched->tiles_y : ((span_tiles + eff_tx - 1u) / eff_tx);
+
+            history_util::CtemRecordPod rec{};
+            std::memcpy(rec.uuid16, matched->uuid16, 16u);
+            rec.is_mask       = matched->is_mask ? 1u : 0u;
+            rec.tiles_x       = eff_tx;
+            rec.tiles_y       = eff_ty;
+            rec.tile_idx      = static_cast<uint32_t>((te_addr - matched->beg) / 0x48u);
+            rec.tile_w        = tpod.width;
+            rec.tile_h        = tpod.height;
+            rec.raw_len       = payload_len;
+            rec.payload_crc32 = (payload_len > 0u)
+                ? history_util::crc32_bytes(s_sc.tile_buf, payload_len)
+                : 0u;
+
+            DWORD rwr = 0u;
+            if (!WriteFile(fh, &rec, sizeof(rec), &rwr, nullptr) || rwr != sizeof(rec)) break;
+            if (payload_len > 0u) {
+                DWORD pwr = 0u;
+                if (!WriteFile(fh, s_sc.tile_buf, payload_len, &pwr, nullptr) || pwr != payload_len) break;
+            }
+            total_bytes += sizeof(rec) + payload_len;
+            ++written_recs;
+        }
+
+        if (written_recs > 0u) {
+            LARGE_INTEGER zero{};
+            if (SetFilePointerEx(fh, zero, nullptr, FILE_BEGIN)) {
+                hdr.record_count = written_recs;
+                hdr.header_crc32 = history_util::crc32_bytes(
+                    &hdr, offsetof(history_util::CtemHeaderPod, header_crc32));
+                DWORD hwr = 0u;
+                (void)WriteFile(fh, &hdr, sizeof(hdr), &hwr, nullptr);
+            }
+            FlushFileBuffers(fh);
+            CloseHandle(fh);
+        } else {
+            CloseHandle(fh);
+            DeleteFileW(s_sc.file_path);
+        }
+
+        if (crash_file && crash_file != INVALID_HANDLE_VALUE) {
+            char msg[128]{};
+            const int n = std::snprintf(msg, sizeof(msg),
+                "[emergency_sidecar] flushed %u tile(s)\r\n", static_cast<unsigned>(written_recs));
+            if (n > 0) {
+                DWORD cwr = 0u;
+                (void)WriteFile(crash_file, msg, static_cast<DWORD>(n), &cwr, nullptr);
+            }
+        }
+    }
+
     void shutdown(bool process_terminating = false) {
         stop_worker_.store(true, std::memory_order_release);
         if (wake_event_) SetEvent(wake_event_);
+        const bool clean_ok = !FatalCrashLatch::is_fatal_crash_cross_gen();
         if (process_terminating) {
             // Under Windows Loader Lock (ExitProcess), background threads are already terminated by OS:
             // NEVER block in WaitForSingleObject or call DestroyWindow! Just record clean_exit=1 safely.
-            mark_clean_exit_fast();
+            if (clean_ok) mark_clean_exit_fast();
+            if (auto ax = try_get_aux()) {
+                AuxState* expected = ax.get();
+                s_emergency_active_aux_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            }
             ready_.store(false, std::memory_order_release);
             return;
         }
@@ -205,11 +433,13 @@ public:
             DestroyWindow(mh);
         }
         if (auto ax = try_get_aux()) {
+            AuxState* expected = ax.get();
+            s_emergency_active_aux_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
             ax->preview_host_cbs = {};
             release_tier2_offscreen(ax.get());
             release_all_mip_refs(ax.get());
         }
-        store_.close(true);
+        store_.close(clean_ok);
         ready_.store(false, std::memory_order_release);
         palette_host_.shutdown();
         erase_aux();
@@ -1291,22 +1521,32 @@ public:
             ClipSaveTurboEngine::s_save_total_ms.fetch_add(dt_ms, std::memory_order_relaxed);
         }
 
-        // Clean up atomic guard file now that CSP closed the .clip cleanly!
-        if (!info.atomic_guard_path.empty()) {
-            DeleteFileW(info.atomic_guard_path.c_str());
+        // Defer cleanup of atomic pre-save guard until background verify_clip_file confirms target integrity!
+        const bool enabled_now = enabled_.load(std::memory_order_relaxed);
+        const bool path_exists = (GetFileAttributesW(info.path.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+        if (!enabled_now || !path_exists) {
+            if (!info.atomic_guard_path.empty()) {
+                BgTask vtask{};
+                vtask.kind              = BgTask::Kind::VerifyAtomicGuard;
+                vtask.doc_id            = info.doc_id;
+                vtask.original_path     = info.path;
+                vtask.source_clip       = info.path;
+                vtask.atomic_guard_path = std::move(info.atomic_guard_path);
+                enqueue_bg_task(std::move(vtask));
+            }
+            return;
         }
 
-        if (!enabled_.load(std::memory_order_relaxed)) return;
-        if (GetFileAttributesW(info.path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-
-        // Enqueue background baseline checkpoint + ExternalID extraction!
+        // Enqueue background baseline checkpoint + ExternalID extraction + deferred atomic guard verify!
         // Note: do NOT drop internal RecoveryBackup files when cur_doc_id is empty — unsaved
         // documents carry their own CanvasName in RecoveryInfo and get their own history timeline!
         if (auto ax = get_aux()) {
             ax->last_enqueued_cp_edit_tick.store(last_edit_tick_.load(std::memory_order_relaxed), std::memory_order_release);
         }
         BgTask task{};
-        task.kind = BgTask::Kind::SnapshotCheckpoint;
+        task.kind              = BgTask::Kind::SnapshotCheckpoint;
+        task.atomic_guard_path = std::move(info.atomic_guard_path);
         if (info.is_internal_backup) {
             task.doc_id        = cur_doc_id;
             task.original_path = cur_doc_path;
@@ -1469,6 +1709,22 @@ public:
         return store_.prune_to_budget(cap, ret);
     }
 
+    void index_layer_tree_from_root_for_test(const uint8_t* root) {
+        index_layer_tree_from_root(root);
+    }
+
+    void verify_and_release_atomic_guard_for_test(const std::wstring& source_clip, const std::wstring& guard_path) noexcept {
+        verify_and_release_atomic_guard(source_clip, guard_path);
+    }
+
+    static LRESULT CALLBACK msg_wnd_proc_for_test(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return msg_wnd_proc(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
 private:
     struct OpenChunkInfo {
         std::wstring path;
@@ -1490,11 +1746,12 @@ private:
     };
 
     struct BgTask {
-        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune, LoadLayerMap, CompactCheckpoint, AttachCommitPreview };
+        enum class Kind : uint8_t { SnapshotCheckpoint, WriteTileCommit, Prune, LoadLayerMap, CompactCheckpoint, AttachCommitPreview, VerifyAtomicGuard };
         Kind                          kind = Kind::WriteTileCommit;
         std::string                   doc_id;
         std::wstring                  original_path;
         std::wstring                  source_clip;
+        std::wstring                  atomic_guard_path;
         std::string                   reason;
         int64_t                       checkpoint_id = 0;
         int32_t                       op_kind       = 2;
@@ -1704,7 +1961,40 @@ private:
         std::unordered_map<std::string, LivePreviewCanvas>   live_previews;     // UI-thread running thumbnail
         std::atomic<uint64_t>                              next_prev_token{1};
         std::unordered_map<uint64_t, PendingPreviewFrame>  pending_previews;    // UI -> BG PNG encode handoff
+
+        // Lock-free emergency crash sidecar POD state (0 mutex, 0 heap in crash handler)
+        static constexpr size_t kMaxEmergencySpans = 256u;
+        wchar_t                 emergency_dir_pod[MAX_PATH]{};
+        char                    active_doc_id_pod[64]{};
+        std::atomic<int64_t>    active_cp_id_pod{0};
+        PodOffscreenSpan        emergency_spans[2][kMaxEmergencySpans]{};
+        std::atomic<uint32_t>   emergency_span_count[2]{};
+        std::atomic<uint32_t>   emergency_span_active{0u};
+        std::atomic<uint32_t>   emergency_flushed{0u};
+        uint32_t                emergency_pid_override_pod = 0u;
     };
+
+    inline static std::atomic<AuxState*> s_emergency_active_aux_{nullptr};
+
+    static void publish_emergency_doc_pod(AuxState* ax, const std::string& doc_id, int64_t cp_id) noexcept {
+        if (!ax || doc_id.empty()) return;
+        const size_t n = std::min<size_t>(doc_id.size(), sizeof(ax->active_doc_id_pod) - 1u);
+        std::memcpy(ax->active_doc_id_pod, doc_id.data(), n);
+        ax->active_doc_id_pod[n] = '\0';
+        ax->active_cp_id_pod.store(cp_id, std::memory_order_release);
+    }
+
+    static void publish_emergency_spans_locked(AuxState* ax) noexcept {
+        if (!ax) return;
+        const uint32_t cur  = ax->emergency_span_active.load(std::memory_order_relaxed) & 1u;
+        const uint32_t next = 1u - cur;
+        const uint32_t cnt  = static_cast<uint32_t>(std::min<size_t>(ax->pod_spans.size(), AuxState::kMaxEmergencySpans));
+        if (cnt > 0u) {
+            std::memcpy(ax->emergency_spans[next], ax->pod_spans.data(), cnt * sizeof(AuxState::PodOffscreenSpan));
+        }
+        ax->emergency_span_count[next].store(cnt, std::memory_order_release);
+        ax->emergency_span_active.store(next, std::memory_order_release);
+    }
 
     static std::atomic<uint32_t>& global_flush_epoch() noexcept {
         static std::atomic<uint32_t> s_epoch{1};
@@ -2683,6 +2973,7 @@ private:
         // O(1) vector swap with pre-reserved backing buffer: ZERO heap allocs or frees under state_mtx_!
         ax->pod_spans.swap(ax->scratch_pod_spans);
         if (!offscreen_spans_.empty()) offscreen_spans_.clear();
+        publish_emergency_spans_locked(ax.get());
         ax->doc_map_epoch.fetch_add(1, std::memory_order_release);
     }
 
@@ -2873,6 +3164,7 @@ private:
                 cit != doc_latest_cp_.end() && cit->second > 0) {
                 out_doc_id = ax->cached_match_doc_id;
                 out_cp_id  = cit->second;
+                publish_emergency_doc_pod(ax, out_doc_id, out_cp_id);
                 return;
             }
         }
@@ -2948,6 +3240,7 @@ private:
                 ax->cached_match_doc_id = out_doc_id;
                 ax->cached_match_cp_id  = out_cp_id;
             }
+            if (ax) publish_emergency_doc_pod(ax, out_doc_id, out_cp_id);
         }
     }
 
@@ -3590,6 +3883,7 @@ private:
     void worker_loop() {
         uint64_t last_prune_ms = GetTickCount64();
         uint64_t last_hb_ms    = GetTickCount64();
+        uint64_t last_wal_ms   = GetTickCount64();
 
         while (!stop_worker_.load(std::memory_order_acquire)) {
             if (wake_event_) WaitForSingleObject(wake_event_, 5000);
@@ -3613,6 +3907,10 @@ private:
                 store_.touch_heartbeat();
                 last_hb_ms = now;
             }
+            if (now - last_wal_ms >= 60000ULL) {
+                store_.try_checkpoint_wal_passive_nonblocking();
+                last_wal_ms = now;
+            }
             if (now - last_prune_ms >= 120000ULL) {
                 const uint64_t cap = static_cast<uint64_t>(budget_mb_.load(std::memory_order_relaxed)) * 1024ULL * 1024ULL;
                 store_.prune_to_budget(cap, retention_days_.load(std::memory_order_relaxed));
@@ -3633,6 +3931,23 @@ private:
             if (err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) break;
         }
         return false;
+    }
+
+    void verify_and_release_atomic_guard(const std::wstring& source_clip, const std::wstring& guard_path) noexcept {
+        if (guard_path.empty()) return;
+        if (FatalCrashLatch::is_fatal_crash_cross_gen()) return;
+        if (source_clip.empty() || GetFileAttributesW(source_clip.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            bug_report::record_event(bug_report::EvtSrc::Diag, "Atomic guard preserved: saved clip missing");
+            return;
+        }
+        std::string verr;
+        if (verify_clip_file(source_clip, verr, true)) {
+            if (!FatalCrashLatch::is_fatal_crash_cross_gen()) {
+                DeleteFileW(guard_path.c_str());
+            }
+        } else {
+            bug_report::record_event(bug_report::EvtSrc::Diag, "Atomic guard preserved: verify_clip_file failed: %s", verr.c_str());
+        }
     }
 
     void process_bg_task(const BgTask& task) {
@@ -3767,7 +4082,13 @@ private:
                 }
             }
             if (!finalized) {
+                if (!task.atomic_guard_path.empty()) {
+                    bug_report::record_event(bug_report::EvtSrc::Diag, "Atomic guard preserved: clip not finalized");
+                }
                 return; // Never copy or register an unfinalized/truncated .clip file!
+            }
+            if (!task.atomic_guard_path.empty()) {
+                verify_and_release_atomic_guard(task.source_clip, task.atomic_guard_path);
             }
 
             // Read CHNKSQLi metadata BEFORE copying multi-100MB CHNKExta so we can:
@@ -3856,6 +4177,7 @@ private:
                     ax->last_cp_tick_ms   = now_tick;
                     ax->last_cp_reason    = task.reason;
                 }
+                publish_emergency_doc_pod(ax.get(), eff_doc_id, cp_id);
                 if (task.reason == "open" || task.reason == "save" || task.reason == "idle_structural") {
                     if (task.reason != "open" &&
                         last_edit_tick_.load(std::memory_order_acquire) <= ax->last_enqueued_cp_edit_tick.load(std::memory_order_acquire)) {
@@ -4051,6 +4373,16 @@ private:
                     }
                 }
             }
+        } else if (task.kind == BgTask::Kind::VerifyAtomicGuard) {
+            if (!task.atomic_guard_path.empty() && !task.source_clip.empty()) {
+                static constexpr DWORD kGuardDelaysMs[] = { 0u, 40u, 80u, 150u, 250u, 400u, 600u };
+                for (DWORD d_ms : kGuardDelaysMs) {
+                    if (stop_worker_.load(std::memory_order_acquire)) return;
+                    if (d_ms > 0u) Sleep(d_ms);
+                    if (is_clip_finalized_with_sqli(task.source_clip)) break;
+                }
+                verify_and_release_atomic_guard(task.source_clip, task.atomic_guard_path);
+            }
         }
     }
 
@@ -4124,10 +4456,18 @@ private:
         if (h) msg_hwnd_.store(h, std::memory_order_release);
     }
 
-    static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return msg_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT msg_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<RunningFileHistoryEngine*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -4201,7 +4541,7 @@ private:
                     ok = (CopyFileW(it.atomic_backup_path.c_str(), out_clip.c_str(), FALSE) != 0);
                     if (ok) DeleteFileW(it.atomic_backup_path.c_str());
                 } else {
-                    ok = store_.reconstruct_snapshot_to_clip(it.doc_id, it.latest_commit_id, it.latest_checkpoint_id, out_clip, err);
+                    ok = store_.reconstruct_snapshot_to_clip(it.doc_id, it.latest_commit_id, it.latest_checkpoint_id, out_clip, err, nullptr, nullptr, true, true, nullptr);
                 }
                 if (ok) {
                     recovered_paths.push_back(out_clip);
@@ -4223,6 +4563,7 @@ private:
                 if (!it.atomic_backup_path.empty()) DeleteFileW(it.atomic_backup_path.c_str());
             }
         }
+        store_.acknowledge_all_dead_crash_sessions();
     }
 
     // ------------------------------------------------------------------------
@@ -5647,11 +5988,19 @@ private:
         }
     }
 
-    static LRESULT CALLBACK preview_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK preview_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return preview_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT preview_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* st = reinterpret_cast<BrowserState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -6081,7 +6430,15 @@ private:
         }
     }
 
-    static LRESULT CALLBACK browser_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK browser_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return browser_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT browser_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         static constexpr int kTopBarH = 38;
         static constexpr int kSubHdrH = 24;
         static constexpr int kDocRowH = 44;
@@ -6093,8 +6450,8 @@ private:
 
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* st = reinterpret_cast<BrowserState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!st) return DefWindowProcW(hwnd, msg, wp, lp);

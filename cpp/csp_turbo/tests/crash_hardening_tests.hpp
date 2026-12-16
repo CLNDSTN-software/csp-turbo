@@ -1,0 +1,828 @@
+#pragma once
+
+// ============================================================================
+// Crash Hardening, Fault Circuit Breaker & Guaranteed Recovery Verification
+//
+// In-process chaos suite (T1-T8) + isolated child-process real-crash suite
+// (C1-C6). Every window uses HWND_MESSAGE and every child process spawns with
+// CREATE_NO_WINDOW + SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX.
+// All artifacts are stored under %TEMP%\csp_turbo_crash_tests_<pid>\ and
+// cleaned up on exit.
+// ============================================================================
+
+#include "../src/crash_shield.hpp"
+#include "../src/version_and_trace.hpp"
+#include "../src/running_file_history.hpp"
+#include "../src/history_journal.hpp"
+#include "../src/clip_splicer.hpp"
+#include "../src/empty_layer_eye.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+
+namespace crash_hardening_tests {
+
+using namespace csp_turbo;
+
+inline void del_tree_recursive(const std::wstring& dir) noexcept {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+            const std::wstring child = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                del_tree_recursive(child);
+            } else {
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+inline std::string read_text_file_u8(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER sz{};
+    std::string out;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < 4LL * 1024LL * 1024LL) {
+        out.resize(static_cast<size_t>(sz.QuadPart));
+        DWORD got = 0u;
+        if (!ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &got, nullptr)) {
+            out.clear();
+        } else {
+            out.resize(got);
+        }
+    }
+    CloseHandle(h);
+    return out;
+}
+
+inline bool set_file_mtime_past_sec(const std::wstring& path, int64_t age_sec) noexcept {
+    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui{};
+    ui.LowPart  = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    const uint64_t delta = static_cast<uint64_t>(age_sec) * 10000000ULL;
+    if (ui.QuadPart > delta) ui.QuadPart -= delta;
+    ft.dwLowDateTime  = ui.LowPart;
+    ft.dwHighDateTime = ui.HighPart;
+    const bool ok = (SetFileTime(h, nullptr, nullptr, &ft) != 0);
+    CloseHandle(h);
+    return ok;
+}
+
+inline size_t count_files_with_ext(const std::wstring& dir, const std::wstring& pattern) noexcept {
+    size_t n = 0u;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\" + pattern).c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) ++n;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return n;
+}
+
+__declspec(noinline) inline void trigger_real_null_deref_av() noexcept {
+    volatile int* p = reinterpret_cast<volatile int*>(0x10);
+    *p = 0x5A5A5A5A;
+}
+
+__declspec(noinline) inline uint64_t trigger_real_stack_overflow(uint64_t depth) noexcept {
+    volatile uint8_t scratch[4096]{};
+    scratch[depth & 4095u] = static_cast<uint8_t>(depth & 0xFFu);
+    return scratch[0] + trigger_real_stack_overflow(depth + 1u) + 1u;
+}
+
+static RunningFileHistoryEngine* s_c4_child_eng = nullptr;
+static void __cdecl c4_child_emergency_cb(uint32_t /*exc_code*/, HANDLE crash_file) noexcept {
+    if (s_c4_child_eng) {
+        s_c4_child_eng->emergency_crash_flush_noexcept(crash_file);
+    }
+}
+
+// ============================================================================
+// Child-Process Real-Crash Entry Point (--crash-child=<C1..C6> --crash-dir=<dir>)
+// ============================================================================
+inline int maybe_run_crash_child_from_cmdline() {
+    int n_args = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &n_args);
+    if (!wargv) return -1;
+
+    std::wstring child_case;
+    std::wstring child_dir;
+    for (int i = 1; i < n_args; ++i) {
+        if (std::wcsncmp(wargv[i], L"--crash-child=", 14) == 0) {
+            child_case = wargv[i] + 14;
+        } else if (std::wcsncmp(wargv[i], L"--crash-dir=", 12) == 0) {
+            child_dir = wargv[i] + 12;
+        }
+    }
+    LocalFree(wargv);
+
+    if (child_case.empty()) return -1;
+
+    // Zero dialogs / zero WER hangs / zero abort boxes
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX, nullptr);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+
+    if (child_dir.empty()) {
+        wchar_t td[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, td);
+        child_dir = std::wstring(td) + L"csp_turbo_crash_child_" + std::to_wstring(GetCurrentProcessId());
+    }
+    history_util::ensure_directory_recursive(child_dir);
+
+    const std::wstring trace_path = child_dir + L"\\crash_trace.log";
+    const std::wstring guard_path = child_dir + L"\\boot_guard.flag";
+    VersionAndTraceManager::set_crash_trace_path_override(trace_path.c_str(), guard_path.c_str());
+    VersionAndTraceManager::set_minidump_enabled(false);
+    CrashShieldRegistry::get().configure(true, 1u);
+    FatalCrashLatch::reset_for_tests();
+
+    if (child_case == L"C1") {
+        // Real AV + active HistoryJournalStore keeping clean_exit = 0
+        HistoryJournalStore st;
+        std::string err;
+        if (!st.open(child_dir + L"\\hist_c1", err)) return 2;
+        VersionAndTraceManager::install_crash_handlers();
+        trigger_real_null_deref_av();
+        return 3;
+    }
+
+    if (child_case == L"C2") {
+        // Clobber SetUnhandledExceptionFilter after install -> VEH re-asserts UEF
+        VersionAndTraceManager::install_crash_handlers();
+        auto hostile_uef = [](EXCEPTION_POINTERS*) -> LONG { return EXCEPTION_EXECUTE_HANDLER; };
+        SetUnhandledExceptionFilter(+hostile_uef);
+        trigger_real_null_deref_av();
+        return 3;
+    }
+
+    if (child_case == L"C3") {
+        // Real stack overflow with guaranteed stack preserved
+        VersionAndTraceManager::install_crash_handlers();
+        const uint64_t r = trigger_real_stack_overflow(1u);
+        return (r == 0u) ? 4 : 3;
+    }
+
+    if (child_case == L"C4") {
+        // Real AV mid-edit with dirty tile pending -> .ctem emergency flush
+        const std::wstring hist_dir  = child_dir + L"\\hist_c4";
+        const std::wstring base_clip = child_dir + L"\\base_c4.clip";
+        const std::string  ext_a     = "extrnlidC4C4C4C4C4C4C4C4C4C4C4C4C4C4C4C4";
+        const std::string  uuid_a    = "11223344556677889900AABBCCDDEEFF";
+        std::string err;
+        std::vector<uint8_t> empty_tile(64u * 64u * 5u, 0u);
+        if (!build_synthetic_test_clip(base_clip, ext_a, { empty_tile, empty_tile, empty_tile, empty_tile }, 64u, 64u, err)) {
+            return 2;
+        }
+        set_file_mtime_past_sec(base_clip, 180);
+
+        TurboConfig hcfg{};
+        hcfg.enabled = true;
+        hcfg.feature_file_history = true;
+        wcsncpy_s(hcfg.history_dir, 260, hist_dir.c_str(), _TRUNCATE);
+        TurboStats hstats{};
+        auto eng = std::make_unique<RunningFileHistoryEngine>();
+        eng->init(nullptr, hcfg, &hstats);
+        const std::string doc_id = history_util::doc_id_from_path(base_clip);
+        const int64_t cp1 = eng->store().register_checkpoint(doc_id, base_clip, base_clip, "save", 100);
+        if (cp1 <= 0) return 2;
+
+        eng->set_test_hooks(
+            0x12345678ULL,
+            [](void* slot, int32_t) -> uint8_t* { return slot ? *reinterpret_cast<uint8_t**>(slot) : nullptr; },
+            [](void*) {}
+        );
+        const uint32_t tw = 64u, th = 64u, raw_len = tw * th * 5u;
+        std::vector<uint8_t> dirty_pix(raw_len, 0x5Au);
+        alignas(16) uint8_t tes[4 * 0x48]{};
+        for (int i = 0; i < 4; ++i) {
+            uint8_t* te = tes + i * 0x48;
+            *reinterpret_cast<uint32_t*>(te + 0x08) = raw_len;
+            *reinterpret_cast<uint32_t*>(te + 0x0C) = tw;
+            *reinterpret_cast<uint32_t*>(te + 0x10) = th;
+            *reinterpret_cast<uint32_t*>(te + 0x14) = 0x10000000u;
+        }
+        *reinterpret_cast<void**>(tes + 1 * 0x48 + 0x38) = dirty_pix.data();
+
+        alignas(16) uint8_t off_buf[0x120]{};
+        alignas(16) uint8_t lvl_buf[0x80]{};
+        alignas(16) uint8_t mip_buf[0x80]{};
+        alignas(16) uint8_t root_buf[0x260]{};
+        alignas(16) uint8_t lay_buf[0x260]{};
+        BoostSharedPtr mip_sp{ lvl_buf, nullptr };
+        *reinterpret_cast<uintptr_t*>(off_buf + 0x100) = reinterpret_cast<uintptr_t>(tes);
+        *reinterpret_cast<uintptr_t*>(off_buf + 0x108) = reinterpret_cast<uintptr_t>(tes + 4u * 0x48u);
+        *reinterpret_cast<uint32_t*>(off_buf + 0x90)   = 2u;
+        *reinterpret_cast<uint32_t*>(off_buf + 0x94)   = 2u;
+        *reinterpret_cast<const uint8_t**>(lvl_buf + 0x68) = off_buf;
+        *reinterpret_cast<const BoostSharedPtr**>(mip_buf + 0x68) = &mip_sp;
+        *reinterpret_cast<const BoostSharedPtr**>(mip_buf + 0x70) = &mip_sp + 1;
+        for (int b = 0; b < 16; ++b) {
+            auto hexv = [&](char c) -> uint8_t {
+                if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                return static_cast<uint8_t>(10 + c - 'A');
+            };
+            lay_buf[g_csp_structs.pwlayer_uuid_lo + b] = static_cast<uint8_t>((hexv(uuid_a[b * 2]) << 4) | hexv(uuid_a[b * 2 + 1]));
+        }
+        *reinterpret_cast<const uint8_t**>(lay_buf + 0xB8) = mip_buf;
+        std::vector<BoostSharedPtr> root_ch{ BoostSharedPtr{ lay_buf, nullptr } };
+        *reinterpret_cast<const BoostSharedPtr**>(root_buf + g_csp_structs.pwlayer_children_beg) = root_ch.data();
+        *reinterpret_cast<const BoostSharedPtr**>(root_buf + g_csp_structs.pwlayer_children_end) = root_ch.data() + root_ch.size();
+
+        eng->index_layer_tree_from_root_for_test(root_buf);
+        eng->set_emergency_context_for_test(doc_id, cp1, 0u);
+        eng->on_tile_lock_write(tes + 1 * 0x48);
+
+        s_c4_child_eng = eng.get();
+        VersionAndTraceManager::register_emergency_crash_callback(&c4_child_emergency_cb);
+        VersionAndTraceManager::install_crash_handlers();
+
+        trigger_real_null_deref_av();
+        return 3;
+    }
+
+    if (child_case == L"C5") {
+        // Dual-thread simultaneous AV race -> crash gate serializes cleanly without deadlock
+        VersionAndTraceManager::install_crash_handlers();
+        std::atomic<int> ready{0};
+        std::thread t1([&]() {
+            install_thread_stack_guarantee(32768u);
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            trigger_real_null_deref_av();
+        });
+        std::thread t2([&]() {
+            install_thread_stack_guarantee(32768u);
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 2) {}
+            trigger_real_null_deref_av();
+        });
+        t1.join();
+        t2.join();
+        return 3;
+    }
+
+    if (child_case == L"C6") {
+        // Simulated STATUS_HEAP_CORRUPTION (0xC0000374) -> raw log + FatalCrashLatch
+        VersionAndTraceManager::install_crash_handlers();
+        RaiseException(0xC0000374u, EXCEPTION_NONCONTINUABLE, 0u, nullptr);
+        return 3;
+    }
+
+    return 99;
+}
+
+inline bool spawn_and_wait_crash_child(
+    const wchar_t* self_exe_w,
+    const wchar_t* case_name,
+    const std::wstring& child_dir,
+    DWORD& out_exit_code,
+    DWORD timeout_ms = 12000u
+) {
+    out_exit_code = 0u;
+    history_util::ensure_directory_recursive(child_dir);
+    std::wstring cmd = std::wstring(L"\"") + self_exe_w + L"\" --crash-child=" + case_name +
+                       L" --crash-dir=\"" + child_dir + L"\"";
+    std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
+    cmd_mut.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(self_exe_w, cmd_mut.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, timeout_ms);
+    if (wait_rc != WAIT_OBJECT_0) {
+        TerminateProcess(pi.hProcess, 0xDEAD0001u);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return false;
+    }
+    GetExitCodeProcess(pi.hProcess, &out_exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return out_exit_code != 0u && out_exit_code != STILL_ACTIVE;
+}
+
+inline int run_crash_hardening_tests(const char* argv0) {
+    int fails = 0;
+    wchar_t tmp_base[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp_base);
+    const std::wstring test_root = std::wstring(tmp_base) + L"csp_turbo_crash_tests_" +
+                                   std::to_wstring(GetCurrentProcessId()) + L"_" +
+                                   std::to_wstring(GetTickCount64());
+    history_util::ensure_directory_recursive(test_root);
+
+    wchar_t self_exe[MAX_PATH]{};
+    if (!GetModuleFileNameW(nullptr, self_exe, MAX_PATH) && argv0) {
+        MultiByteToWideChar(CP_ACP, 0, argv0, -1, self_exe, MAX_PATH);
+    }
+
+    auto chk = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("  [FAIL] CrashHardening: %s\n", msg);
+            ++fails;
+        }
+    };
+
+    // T1: CrashShieldRegistry threshold tripping, per-engine isolation, SEH + C++ fault catch
+    {
+        auto& reg = CrashShieldRegistry::get();
+        reg.reset_all();
+        reg.configure(true, 3u);
+
+        int ran_when_tripped = 0;
+        const bool ok1 = crash_shield_call(ShieldEngine::SmartFill, "t1_av", [&]() {
+            volatile int* bad = reinterpret_cast<volatile int*>(0x10);
+            *bad = 1;
+        });
+        const bool ok2 = crash_shield_call(ShieldEngine::SmartFill, "t1_cpp", [&]() {
+            throw std::runtime_error("synthetic stl/cpp fault");
+        });
+        chk(!ok1 && !ok2, "T1 faults 1 & 2 return false");
+        chk(reg.engine_faults(ShieldEngine::SmartFill) == 2u, "T1 fault count == 2");
+        chk(!reg.is_tripped(ShieldEngine::SmartFill), "T1 not tripped below threshold 3");
+
+        const bool ok3 = crash_shield_call(ShieldEngine::SmartFill, "t1_trip", [&]() {
+            volatile int* bad = nullptr;
+            *bad = 2;
+        });
+        chk(!ok3 && reg.is_tripped(ShieldEngine::SmartFill), "T1 tripped at threshold 3");
+        chk(!reg.is_tripped(ShieldEngine::UiInput), "T1 sibling engine stays isolated/healthy");
+
+        const bool ok4 = crash_shield_call(ShieldEngine::SmartFill, "t1_bypassed", [&]() {
+            ++ran_when_tripped;
+        });
+        chk(!ok4 && ran_when_tripped == 0, "T1 tripped engine skips body cleanly");
+
+        reg.reset_all();
+        chk(!reg.is_tripped(ShieldEngine::SmartFill) && reg.total_faults() == 0u, "T1 reset_all clears state");
+        reg.configure(true, 1u);
+    }
+
+    // T2: BusyOpTracker nested & cross-thread mask counting
+    {
+        BusyOpTracker::reset_for_tests();
+        {
+            ScopedBusyOp b_save(BusyOpBit::Save);
+            chk(BusyOpTracker::any_destructive_op_busy(), "T2 Save marks destructive op");
+            chk(BusyOpTracker::hot_reload_blocked(), "T2 hot reload blocked while Save busy");
+            std::thread worker([&]() {
+                ScopedBusyOp b_ws(BusyOpBit::WorkspaceApply);
+                if (!BusyOpTracker::is_busy(BusyOpBit::Save | BusyOpBit::WorkspaceApply)) {
+                    fails += 1;
+                }
+            });
+            worker.join();
+            chk(BusyOpTracker::is_busy(BusyOpBit::Save) && !BusyOpTracker::is_busy(BusyOpBit::WorkspaceApply),
+                "T2 WorkspaceApply cleared after worker join");
+        }
+        chk(!BusyOpTracker::any_destructive_op_busy() && !BusyOpTracker::hot_reload_blocked(),
+            "T2 all masks cleared on scope exit");
+    }
+
+    // T3: ScopedTlsBool / ScopedTlsDepth / ScopedTlsAssign unwind safety
+    {
+        bool flag = false;
+        int  depth = 0;
+        int  val = 7;
+        try {
+            ScopedTlsBool tb(flag, true);
+            ScopedTlsDepth td(depth);
+            ScopedTlsAssign<int> ta(val, 42);
+            chk(flag && depth == 1 && val == 42, "T3 guards active in scope");
+            throw std::runtime_error("unwind check");
+        } catch (...) {}
+        chk(!flag && depth == 0 && val == 7, "T3 guards restored on C++ exception unwind");
+    }
+
+    // T4: FatalCrashLatch blocks mark_clean_exit_fast() and HistoryJournalStore::close(true)
+    {
+        FatalCrashLatch::reset_for_tests();
+        const std::wstring t4_dir = test_root + L"\\t4";
+        {
+            TurboConfig hcfg{};
+            hcfg.enabled = true;
+            hcfg.feature_file_history = true;
+            wcsncpy_s(hcfg.history_dir, 260, t4_dir.c_str(), _TRUNCATE);
+            TurboStats hstats{};
+            RunningFileHistoryEngine eng;
+            eng.init(nullptr, hcfg, &hstats);
+            FatalCrashLatch::mark_fatal_crash();
+            eng.mark_clean_exit_fast();
+            eng.shutdown(false);
+        }
+        {
+            HistoryJournalStore check_st;
+            std::string err;
+            chk(check_st.open(t4_dir, err), "T4 reopen history.db");
+            const auto sessions = check_st.list_sessions(8);
+            bool saw_unclean = false;
+            for (const auto& s : sessions) {
+                if (!s.is_current && s.clean_exit == 0) saw_unclean = true;
+            }
+            chk(saw_unclean, "T4 FatalCrashLatch preserved clean_exit == 0 across mark_clean_exit_fast & close(true)");
+            check_st.close(true);
+        }
+        FatalCrashLatch::reset_for_tests();
+    }
+
+    // T5: find_unclean_crash_recoveries is strictly read-only & falls back past missing checkpoint
+    {
+        FatalCrashLatch::reset_for_tests();
+        const std::wstring t5_dir = test_root + L"\\t5";
+        history_util::ensure_directory_recursive(t5_dir);
+        const std::wstring doc_clip = t5_dir + L"\\art5.clip";
+        const std::wstring cp1_clip = t5_dir + L"\\cp1_alive.clip";
+        const std::wstring cp2_clip = t5_dir + L"\\cp2_dead.clip";
+        const std::string  ext_a    = "extrnlidT5T5T5T5T5T5T5T5T5T5T5T5T5T5T5T5";
+        std::string err;
+        std::vector<uint8_t> empty_tile(64u * 64u * 5u, 0u);
+        chk(build_synthetic_test_clip(doc_clip, ext_a, { empty_tile }, 64u, 64u, err) &&
+            CopyFileW(doc_clip.c_str(), cp1_clip.c_str(), FALSE) != 0 &&
+            CopyFileW(doc_clip.c_str(), cp2_clip.c_str(), FALSE) != 0, "T5 setup clips");
+        set_file_mtime_past_sec(doc_clip, 180);
+
+        const std::string doc_id = history_util::doc_id_from_path(doc_clip);
+        int64_t cp1_id = 0, cp2_id = 0;
+        {
+            HistoryJournalStore s_dead;
+            chk(s_dead.open(t5_dir, err), "T5 dead session open");
+            cp1_id = s_dead.register_checkpoint(doc_id, doc_clip, cp1_clip, "open", 100);
+            cp2_id = s_dead.register_checkpoint(doc_id, doc_clip, cp2_clip, "save", 100);
+            JournalTileInput jti{};
+            jti.external_id = ext_a;
+            jti.tile_index  = 0u;
+            jti.width       = 64u;
+            jti.height      = 64u;
+            jti.raw_len     = 64u * 64u * 5u;
+            jti.raw_pixels.assign(jti.raw_len, 0x22u);
+            chk(cp1_id > 0 && cp2_id > cp1_id &&
+                s_dead.append_tile_commit(
+                    doc_id, cp2_id, 2, false, { jti },
+                    nullptr, nullptr, nullptr, nullptr,
+                    history_util::utc_now_epoch_sec() + 5) > 0, "T5 dead commit");
+            s_dead.close(false);
+        }
+        // Make dead session look dead (set pid=0 on existing clean_exit=0 session row)
+        {
+            const auto& sq = WinSqlite3Api::get();
+            void* rdb = nullptr;
+            const std::string db_u8 = wide_to_utf8(t5_dir + L"\\history.db");
+            if (sq.open_v2(db_u8.c_str(), &rdb, WinSqlite3Api::kOpenRW, nullptr) == WinSqlite3Api::kOk && rdb) {
+                sq.exec(rdb, "UPDATE sessions SET pid = 0 WHERE clean_exit = 0;", nullptr, nullptr, nullptr);
+                sq.close_v2(rdb);
+            }
+        }
+        DeleteFileW(cp2_clip.c_str());
+
+        HistoryJournalStore s_next;
+        chk(s_next.open(t5_dir, err), "T5 next session open");
+        const auto r1 = s_next.find_unclean_crash_recoveries();
+        const auto r2 = s_next.find_unclean_crash_recoveries();
+        const auto r3 = s_next.find_unclean_crash_recoveries();
+        chk(r1.size() == 1u && r2.size() == 1u && r3.size() == 1u, "T5 read-only repeated queries idempotent");
+        if (!r1.empty()) {
+            chk(r1[0].doc_id == doc_id && r1[0].latest_checkpoint_id == cp1_id,
+                "T5 dead checkpoint skipped to intact cp1_id");
+        }
+        s_next.acknowledge_all_dead_crash_sessions();
+        const auto r4 = s_next.find_unclean_crash_recoveries();
+        chk(r4.empty(), "T5 explicit acknowledge clears pending recovery");
+        s_next.close(true);
+    }
+
+    // T6: Corrupt LZ4/missing blob best_effort skip + verified .clip output
+    {
+        const std::wstring t6_dir = test_root + L"\\t6";
+        history_util::ensure_directory_recursive(t6_dir);
+        const std::wstring base_clip = t6_dir + L"\\base6.clip";
+        const std::wstring strict_out = t6_dir + L"\\strict.clip";
+        const std::wstring best_out = t6_dir + L"\\best.clip";
+        const std::string  ext_a = "extrnlidT6T6T6T6T6T6T6T6T6T6T6T6T6T6T6T6";
+        std::string err;
+        std::vector<uint8_t> empty_tile(64u * 64u * 5u, 0u);
+        chk(build_synthetic_test_clip(base_clip, ext_a, { empty_tile, empty_tile }, 64u, 64u, err), "T6 clip");
+
+        HistoryJournalStore st;
+        chk(st.open(t6_dir, err), "T6 store open");
+        const std::string doc_id = history_util::doc_id_from_path(base_clip);
+        const int64_t cp_id = st.register_checkpoint(doc_id, base_clip, base_clip, "save", 100);
+        JournalTileInput t_good{};
+        t_good.external_id = ext_a; t_good.tile_index = 0u; t_good.width = 64u; t_good.height = 64u;
+        t_good.raw_len = 64u * 64u * 5u; t_good.raw_pixels.assign(t_good.raw_len, 0x44u);
+        JournalTileInput t_corrupt{};
+        t_corrupt.external_id = ext_a; t_corrupt.tile_index = 1u; t_corrupt.width = 64u; t_corrupt.height = 64u;
+        t_corrupt.raw_len = 64u * 64u * 5u; t_corrupt.raw_pixels.assign(t_corrupt.raw_len, 0x99u);
+        for (size_t i = 0; i < t_corrupt.raw_pixels.size(); ++i) t_corrupt.raw_pixels[i] = static_cast<uint8_t>(i * 7u);
+        const int64_t cid = st.append_tile_commit(doc_id, cp_id, 2, false, { t_good, t_corrupt });
+        chk(cid > 0, "T6 commit ok");
+        st.close(true);
+
+        // Corrupt the tile blob for tile_index = 1 in SQLite
+        {
+            const auto& sq = WinSqlite3Api::get();
+            void* rdb = nullptr;
+            const std::string db_u8 = wide_to_utf8(t6_dir + L"\\history.db");
+            if (sq.open_v2(db_u8.c_str(), &rdb, WinSqlite3Api::kOpenRW, nullptr) == WinSqlite3Api::kOk && rdb) {
+                sq.exec(rdb,
+                    "UPDATE tile_blobs SET codec = 1, data = X'DEADBEEFCAFEBABE' "
+                    "WHERE hash = (SELECT tile_hash FROM commit_tiles WHERE tile_idx = 1 LIMIT 1);",
+                    nullptr, nullptr, nullptr);
+                sq.close_v2(rdb);
+            }
+        }
+
+        chk(st.open(t6_dir, err), "T6 reopen store");
+        chk(!st.reconstruct_snapshot_to_clip(doc_id, cid, cp_id, strict_out, err, nullptr, nullptr, true, false, nullptr),
+            "T6 strict mode rejects corrupt tile");
+        size_t skipped = 0u;
+        chk(st.reconstruct_snapshot_to_clip(doc_id, cid, cp_id, best_out, err, nullptr, nullptr, true, true, &skipped) &&
+            skipped >= 1u && verify_clip_file(best_out, err, true),
+            "T6 best_effort skips corrupt tile and produces verified .clip");
+        st.close(true);
+    }
+
+    // T7: .ctem lock-free flush + truncated tail tolerance + next-boot ingestion + verified .clip recovery
+    {
+        const std::wstring t7_dir    = test_root + L"\\t7";
+        const std::wstring base_clip = test_root + L"\\t7_base.clip";
+        const std::wstring rec_clip  = test_root + L"\\t7_rec.clip";
+        const std::string  ext_a     = "extrnlidT7T7T7T7T7T7T7T7T7T7T7T7T7T7T7T7";
+        const std::string  uuid_a    = "AABBCCDDEEFF00112233445566778899";
+        std::string err;
+        std::vector<uint8_t> empty_tile(64u * 64u * 5u, 0u);
+        chk(build_synthetic_test_clip(base_clip, ext_a, { empty_tile, empty_tile, empty_tile, empty_tile }, 64u, 64u, err), "T7 clip");
+        set_file_mtime_past_sec(base_clip, 180);
+
+        TurboConfig hcfg{};
+        hcfg.enabled = true;
+        hcfg.feature_file_history = true;
+        wcsncpy_s(hcfg.history_dir, 260, t7_dir.c_str(), _TRUNCATE);
+        const std::string doc_id = history_util::doc_id_from_path(base_clip);
+        int64_t cp1 = 0;
+
+        {
+            TurboStats hstats{};
+            auto eng1 = std::make_unique<RunningFileHistoryEngine>();
+            eng1->init(nullptr, hcfg, &hstats);
+            cp1 = eng1->store().register_checkpoint(doc_id, base_clip, base_clip, "save", 100);
+            chk(cp1 > 0, "T7 register checkpoint");
+
+            eng1->set_test_hooks(
+                0x12345678ULL,
+                [](void* slot, int32_t) -> uint8_t* { return slot ? *reinterpret_cast<uint8_t**>(slot) : nullptr; },
+                [](void*) {}
+            );
+            const uint32_t tw = 64u, th = 64u, raw_len = tw * th * 5u;
+            std::vector<uint8_t> pix_dirty(raw_len, 0x5Au);
+            alignas(16) uint8_t tes[4 * 0x48]{};
+            for (int i = 0; i < 4; ++i) {
+                uint8_t* te = tes + i * 0x48;
+                *reinterpret_cast<uint32_t*>(te + 0x08) = raw_len;
+                *reinterpret_cast<uint32_t*>(te + 0x0C) = tw;
+                *reinterpret_cast<uint32_t*>(te + 0x10) = th;
+                *reinterpret_cast<uint32_t*>(te + 0x14) = 0x10000000u;
+            }
+            *reinterpret_cast<void**>(tes + 1 * 0x48 + 0x38) = pix_dirty.data();
+
+            alignas(16) uint8_t off_buf[0x120]{};
+            alignas(16) uint8_t lvl_buf[0x80]{};
+            alignas(16) uint8_t mip_buf[0x80]{};
+            alignas(16) uint8_t root_buf[0x260]{};
+            alignas(16) uint8_t lay_buf[0x260]{};
+            BoostSharedPtr mip_sp{ lvl_buf, nullptr };
+            *reinterpret_cast<uintptr_t*>(off_buf + 0x100) = reinterpret_cast<uintptr_t>(tes);
+            *reinterpret_cast<uintptr_t*>(off_buf + 0x108) = reinterpret_cast<uintptr_t>(tes + 4u * 0x48u);
+            *reinterpret_cast<uint32_t*>(off_buf + 0x90)   = 2u;
+            *reinterpret_cast<uint32_t*>(off_buf + 0x94)   = 2u;
+            *reinterpret_cast<const uint8_t**>(lvl_buf + 0x68) = off_buf;
+            *reinterpret_cast<const BoostSharedPtr**>(mip_buf + 0x68) = &mip_sp;
+            *reinterpret_cast<const BoostSharedPtr**>(mip_buf + 0x70) = &mip_sp + 1;
+            for (int b = 0; b < 16; ++b) {
+                auto hexv = [&](char c) -> uint8_t {
+                    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+                    return static_cast<uint8_t>(10 + c - 'A');
+                };
+                lay_buf[g_csp_structs.pwlayer_uuid_lo + b] = static_cast<uint8_t>((hexv(uuid_a[b * 2]) << 4) | hexv(uuid_a[b * 2 + 1]));
+            }
+            *reinterpret_cast<const uint8_t**>(lay_buf + 0xB8) = mip_buf;
+            std::vector<BoostSharedPtr> root_ch{ BoostSharedPtr{ lay_buf, nullptr } };
+            *reinterpret_cast<const BoostSharedPtr**>(root_buf + g_csp_structs.pwlayer_children_beg) = root_ch.data();
+            *reinterpret_cast<const BoostSharedPtr**>(root_buf + g_csp_structs.pwlayer_children_end) = root_ch.data() + root_ch.size();
+
+            eng1->index_layer_tree_from_root_for_test(root_buf);
+            eng1->set_emergency_context_for_test(doc_id, cp1, 99999991u);
+            eng1->on_tile_lock_write(tes + 1 * 0x48);
+            eng1->emergency_crash_flush_noexcept(INVALID_HANDLE_VALUE);
+
+            const std::wstring edir = eng1->store().emergency_sidecar_dir();
+            chk(count_files_with_ext(edir, L"*.ctem") == 1u, "T7 .ctem written cleanly");
+
+            // Append truncated/torn tail bytes onto .ctem to test partial-tail resilience
+            WIN32_FIND_DATAW fd{};
+            HANDLE hf = FindFirstFileW((edir + L"\\*.ctem").c_str(), &fd);
+            if (hf != INVALID_HANDLE_VALUE) {
+                const std::wstring ctem_p = edir + L"\\" + fd.cFileName;
+                FindClose(hf);
+                HANDLE af = CreateFileW(ctem_p.c_str(), FILE_APPEND_DATA, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (af != INVALID_HANDLE_VALUE) {
+                    const uint8_t torn[12] = { 1,2,3,4,5,6,7,8,9,10,11,12 };
+                    DWORD wr = 0u;
+                    WriteFile(af, torn, sizeof(torn), &wr, nullptr);
+                    CloseHandle(af);
+                }
+            }
+            eng1->shutdown(false);
+        }
+
+        // Next-boot init auto-ingests .ctem and enables full verified reconstruction
+        {
+            TurboStats hstats2{};
+            auto eng2 = std::make_unique<RunningFileHistoryEngine>();
+            eng2->init(nullptr, hcfg, &hstats2);
+            chk(count_files_with_ext(eng2->store().emergency_sidecar_dir(), L"*.ctem") == 0u,
+                "T7 .ctem consumed on next-boot startup");
+            const auto items = eng2->store().find_unclean_crash_recoveries();
+            chk(items.size() == 1u && items[0].doc_id == doc_id, "T7 crash recovery sees ingested .ctem");
+            if (!items.empty()) {
+                chk(eng2->store().reconstruct_snapshot_to_clip(
+                        doc_id, items[0].latest_commit_id, items[0].latest_checkpoint_id, rec_clip, err,
+                        nullptr, nullptr, true, true, nullptr) &&
+                    verify_clip_file(rec_clip, err, true),
+                    "T7 .ctem reconstructed .clip verified");
+                std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> acc;
+                if (eng2->store().load_accumulated_commit_tiles(doc_id, items[0].latest_commit_id, items[0].latest_checkpoint_id, acc)) {
+                    bool found_5a = false;
+                    for (const auto& kv : acc) {
+                        auto it = kv.second.find(1u);
+                        if (it != kv.second.end() && !it->second.raw_pixels.empty() && it->second.raw_pixels[0] == 0x5Au) {
+                            found_5a = true;
+                        }
+                    }
+                    chk(found_5a, "T7 recovered tile #1 matches 0x5A stroke pixels");
+                }
+            }
+            eng2->shutdown(false);
+        }
+    }
+
+    // T8: Deferred atomic_guard verification + HWND_MESSAGE WndProc null-lp resilience
+    {
+        const std::wstring t8_dir      = test_root + L"\\t8";
+        const std::wstring guard_clip  = t8_dir + L"\\doc.pre_save.clip";
+        const std::wstring bad_target  = t8_dir + L"\\bad_saved.clip";
+        const std::wstring good_target = t8_dir + L"\\good_saved.clip";
+        const std::string  ext_a       = "extrnlidT8T8T8T8T8T8T8T8T8T8T8T8T8T8T8T8";
+        std::string err;
+        std::vector<uint8_t> empty_tile(64u * 64u * 5u, 0u);
+        history_util::ensure_directory_recursive(t8_dir);
+        chk(build_synthetic_test_clip(good_target, ext_a, { empty_tile }, 64u, 64u, err) &&
+            CopyFileW(good_target.c_str(), guard_clip.c_str(), FALSE) != 0, "T8 setup clip");
+        {
+            HANDLE bh = CreateFileW(bad_target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            chk(bh != INVALID_HANDLE_VALUE, "T8 create bad clip");
+            if (bh != INVALID_HANDLE_VALUE) {
+                const char junk[] = "CORRUPT_CLIP_HEADER";
+                DWORD wr = 0u;
+                WriteFile(bh, junk, sizeof(junk), &wr, nullptr);
+                CloseHandle(bh);
+            }
+        }
+
+        TurboConfig hcfg{};
+        hcfg.enabled = true;
+        hcfg.feature_file_history = true;
+        wcsncpy_s(hcfg.history_dir, 260, t8_dir.c_str(), _TRUNCATE);
+        TurboStats hstats{};
+        RunningFileHistoryEngine eng;
+        eng.init(nullptr, hcfg, &hstats);
+        eng.verify_and_release_atomic_guard_for_test(bad_target, guard_clip);
+        chk(GetFileAttributesW(guard_clip.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "T8 preserves .pre_save.clip when saved target is corrupt");
+        eng.verify_and_release_atomic_guard_for_test(good_target, guard_clip);
+        chk(GetFileAttributesW(guard_clip.c_str()) == INVALID_FILE_ATTRIBUTES,
+            "T8 deletes .pre_save.clip only when verify_clip_file passes");
+        eng.shutdown(false);
+
+        // HWND_MESSAGE null CREATESTRUCTW* resilience on hardened WndProc
+        wchar_t kCls[64]{};
+        std::swprintf(kCls, 64, L"CspTurboT8TestMsg_%lu", GetCurrentProcessId());
+        WNDCLASSEXW wc{};
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = &RunningFileHistoryEngine::msg_wnd_proc_for_test;
+        wc.hInstance     = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kCls;
+        RegisterClassExW(&wc);
+        HWND mh = CreateWindowExW(0, kCls, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (mh) {
+            RunningFileHistoryEngine::msg_wnd_proc_for_test(mh, WM_NCCREATE, 0, 0);
+            DestroyWindow(mh);
+        }
+        UnregisterClassW(kCls, GetModuleHandleW(nullptr));
+    }
+
+    // C1-C6: Isolated child-process real crashes (CREATE_NO_WINDOW, zero dialogs)
+    struct ChildSpec {
+        const wchar_t* name;
+        const char*    must_contain;
+    };
+    const ChildSpec specs[] = {
+        { L"C1", "0xC0000005" },
+        { L"C2", "0xC0000005" },
+        { L"C3", "0xC00000FD" },
+        { L"C4", "[emergency_sidecar] flushed 1 tile(s)" },
+        { L"C5", "0xC0000005" },
+        { L"C6", "0xC0000374" },
+    };
+    for (const auto& sp : specs) {
+        const std::wstring cdir = test_root + L"\\child_" + sp.name;
+        DWORD ec = 0u;
+        const bool died_non_zero = spawn_and_wait_crash_child(self_exe, sp.name, cdir, ec);
+        char label[128]{};
+        std::snprintf(label, sizeof(label), "%ls crashed cleanly without hang/zero-exit (exit=0x%08lX)", sp.name, ec);
+        chk(died_non_zero, label);
+
+        const std::string trace = read_text_file_u8(cdir + L"\\crash_trace.log");
+        std::snprintf(label, sizeof(label), "%ls crash_trace.log contains '%s'", sp.name, sp.must_contain);
+        chk(trace.find(sp.must_contain) != std::string::npos, label);
+
+        if (std::wcscmp(sp.name, L"C1") == 0) {
+            HistoryJournalStore st_c1;
+            std::string cerr;
+            chk(st_c1.open(cdir + L"\\hist_c1", cerr), "C1 reopen child history.db");
+            bool found_unclean = false;
+            for (const auto& s : st_c1.list_sessions(8)) {
+                if (!s.is_current && s.clean_exit == 0) found_unclean = true;
+            }
+            chk(found_unclean, "C1 real crash kept clean_exit == 0 in SQLite");
+            st_c1.close(true);
+        }
+        if (std::wcscmp(sp.name, L"C4") == 0) {
+            const std::wstring hist_c4 = cdir + L"\\hist_c4";
+            chk(count_files_with_ext(hist_c4 + L"\\emergency_sidecars", L"*.ctem") >= 1u,
+                "C4 real AV flushed .ctem emergency sidecar");
+            TurboConfig hcfg{};
+            hcfg.enabled = true;
+            hcfg.feature_file_history = true;
+            wcsncpy_s(hcfg.history_dir, 260, hist_c4.c_str(), _TRUNCATE);
+            TurboStats hstats{};
+            RunningFileHistoryEngine eng_rec;
+            eng_rec.init(nullptr, hcfg, &hstats);
+            const auto items = eng_rec.store().find_unclean_crash_recoveries();
+            chk(!items.empty(), "C4 next-boot startup ingested .ctem into crash recovery list");
+            if (!items.empty()) {
+                const std::wstring rec_c4 = cdir + L"\\c4_recovered.clip";
+                std::string cerr;
+                chk(eng_rec.store().reconstruct_snapshot_to_clip(
+                        items[0].doc_id, items[0].latest_commit_id, items[0].latest_checkpoint_id,
+                        rec_c4, cerr, nullptr, nullptr, true, true, nullptr) &&
+                    verify_clip_file(rec_c4, cerr, true),
+                    "C4 reconstructed verified .clip from real crash .ctem");
+            }
+            eng_rec.shutdown(false);
+        }
+    }
+
+    del_tree_recursive(test_root);
+    if (fails == 0) {
+        std::printf("  [PASS] Crash Hardening & Guaranteed Recovery Suite (T1-T8 + C1-C6 ALL 14 OK)\n");
+    } else {
+        std::printf("  [FAIL] Crash Hardening Suite: %d failure(s)\n", fails);
+    }
+    return fails;
+}
+
+} // namespace crash_hardening_tests

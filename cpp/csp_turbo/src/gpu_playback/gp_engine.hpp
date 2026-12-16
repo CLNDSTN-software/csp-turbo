@@ -530,8 +530,15 @@ public:
             ue.pose         = true;
             ue.content      = content;
             const bool fresh = (uniform_map_.find(pk) == uniform_map_.end());
-            uniform_map_[pk] = ue;
-            if (fresh) rec->uniform_keys.push_back(pk);
+            try {
+                uniform_map_[pk] = ue;
+                if (fresh) rec->uniform_keys.push_back(pk);
+            } catch (...) {
+                if (fresh) uniform_map_.erase(pk);
+                ++stats_.pose_commit_fail;
+                rollback();
+                return false;
+            }
             ++stats_.color_pages_uniform;
             ++stats_.pose_pages_uniform;
             return true;
@@ -558,9 +565,24 @@ public:
             return false;
         }
         if (!cs.occupied) {
+            try {
+                rec->slots.push_back(slot_idx);
+                color_map_[pk] = slot_idx;
+            } catch (...) {
+                ++stats_.pose_commit_fail;
+                rollback();
+                return false;
+            }
             ++stats_.color_pages_resident;
             ++pose_slots_live_;
-            rec->slots.push_back(slot_idx);
+        } else {
+            try {
+                color_map_[pk] = slot_idx;
+            } catch (...) {
+                ++stats_.pose_commit_fail;
+                rollback();
+                return false;
+            }
         }
         cs.occupied   = true;
         cs.klass      = SlotClass::Pose;
@@ -572,7 +594,6 @@ public:
         cs.all_opaque = meta.all_opaque;
         cs.is_uniform = false;
         cs.is_empty   = false;
-        color_map_[pk] = slot_idx;
         ++stats_.color_pages_uploaded;
         return true;
     }
@@ -760,6 +781,16 @@ public:
             cs.cover        = CanonCover{};
             cs.canon_serial = 0u;
             cs.canon_opaque = true;
+            if (rec->slots.size() >= 512u && (rec->slots.size() & 255u) == 0u) compact_canon_slots(*rec);
+            try {
+                color_map_[pk] = slot_idx;
+                rec->slots.push_back(slot_idx);
+            } catch (...) {
+                color_map_.erase(pk);
+                release_color_slot(slot_idx);
+                ++stats_.canon_commit_fail;
+                return false;
+            }
             cs.occupied     = true;
             cs.klass        = SlotClass::Canon;
             cs.key          = pk;
@@ -767,11 +798,8 @@ public:
             cs.id           = TileIdentity{};
             cs.is_uniform   = false;
             cs.is_empty     = false;
-            color_map_[pk]  = slot_idx;
             ++canon_slots_live_;
             ++stats_.color_pages_resident;
-            if (rec->slots.size() >= 512u && (rec->slots.size() & 255u) == 0u) compact_canon_slots(*rec);
-            rec->slots.push_back(slot_idx);
         }
         if (!upload_color_slot_rect(cs, rect, src, src_stride_px)) { ++stats_.canon_commit_fail; return false; }
         try {
@@ -881,7 +909,11 @@ public:
                 const int32_t ax0 = x0 - (el ? kCanonApronPx : 0), ax1 = x1 + (er ? kCanonApronPx : 0);
                 const int32_t ay0 = y0 - (et ? kCanonApronPx : 0), ay1 = y1 + (eb ? kCanonApronPx : 0);
                 const int32_t aw = ax1 - ax0, ah = ay1 - ay0;
-                canon_apron_.resize(static_cast<size_t>(aw) * static_cast<size_t>(ah));
+                try {
+                    canon_apron_.resize(static_cast<size_t>(aw) * static_cast<size_t>(ah));
+                } catch (...) {
+                    return false;
+                }
                 for (int32_t y = 0; y < ah; ++y) {
                     const int32_t cy = std::clamp<int32_t>(ay0 + y, y0, y1 - 1) - y0;
                     for (int32_t x = 0; x < aw; ++x) {
@@ -1182,6 +1214,13 @@ public:
         } else {
             ++stats_.memo_pages_resident;
         }
+        try {
+            memo_map_[key] = chosen;
+            pending_memo_slots_.push_back(chosen);
+        } catch (...) {
+            memo_map_.erase(key);
+            return PageRef{};
+        }
         ms.occupied   = true;
         ms.committed  = false;
         ms.ephemeral  = ephemeral;
@@ -1189,8 +1228,6 @@ public:
         ms.key        = key;
         ms.last_frame = cur_frame_;
         ms.pin_frame  = cur_frame_;
-        memo_map_[key] = chosen;
-        pending_memo_slots_.push_back(chosen);
         return ms.ref;
     }
 
@@ -1202,7 +1239,9 @@ public:
             const MemoSlot& c = memo_slots_[idx];
             if (!c.occupied || !c.committed || !c.ephemeral) continue;
             if (c.pin_frame.load() >= cur_frame_ || c.last_frame.load() >= cur_frame_) {
-                memo_eph_defer_.push_back(idx); // still live this frame: retry in a later frame
+                try {
+                    memo_eph_defer_.push_back(idx); // still live this frame: retry in a later frame
+                } catch (...) {}
                 continue;
             }
             return idx;
@@ -1215,7 +1254,9 @@ public:
             memo_eph_head_ = 0u;
         }
         if (!memo_eph_defer_.empty()) {
-            memo_eph_ring_.insert(memo_eph_ring_.end(), memo_eph_defer_.begin(), memo_eph_defer_.end());
+            try {
+                memo_eph_ring_.insert(memo_eph_ring_.end(), memo_eph_defer_.begin(), memo_eph_defer_.end());
+            } catch (...) {}
             memo_eph_defer_.clear();
         }
         const size_t cap = memo_slots_.size() * 2u + 64u;
@@ -1247,17 +1288,22 @@ public:
     void commit_dispatched_memos(const FramePlan& plan) noexcept {
         if (pending_memo_slots_.empty()) return;
         written_memo_refs_scratch_.clear();
-        written_memo_refs_scratch_.reserve(plan.resamples.size() + pending_memo_slots_.size());
-        for (const auto& pr : plan.resamples) {
-            if (pr.dst_memo.kind() == PageKind::Memo) {
-                written_memo_refs_scratch_.push_back(pr.dst_memo.bits);
+        try {
+            written_memo_refs_scratch_.reserve(plan.resamples.size() + pending_memo_slots_.size());
+            for (const auto& pr : plan.resamples) {
+                if (pr.dst_memo.kind() == PageKind::Memo) {
+                    written_memo_refs_scratch_.push_back(pr.dst_memo.bits);
+                }
             }
-        }
-        for (const auto& op : plan.ops) {
-            const OpCode oc = op.op();
-            if (oc == OpCode::SaveAcc || oc == OpCode::SaveSrc) {
-                written_memo_refs_scratch_.push_back(op.quad[0]);
+            for (const auto& op : plan.ops) {
+                const OpCode oc = op.op();
+                if (oc == OpCode::SaveAcc || oc == OpCode::SaveSrc) {
+                    written_memo_refs_scratch_.push_back(op.quad[0]);
+                }
             }
+        } catch (...) {
+            rollback_pending_memos();
+            return;
         }
         std::sort(written_memo_refs_scratch_.begin(), written_memo_refs_scratch_.end());
         for (uint32_t idx : pending_memo_slots_) {
@@ -1269,7 +1315,9 @@ public:
             );
             if (written) {
                 ms.committed = true;
-                if (ms.ephemeral) memo_eph_ring_.push_back(idx);
+                if (ms.ephemeral) {
+                    try { memo_eph_ring_.push_back(idx); } catch (...) {}
+                }
             } else {
                 memo_map_.erase(ms.key);
                 ms.occupied   = false;
@@ -1863,15 +1911,19 @@ private:
         src_arena_slices_[next_arena] = want_slices;
         stats_.vram_bytes_allocated  += static_cast<uint64_t>(want_slices) * kColorSliceBytes;
 
-        color_slots_.reserve(color_slots_.size() + static_cast<size_t>(want_slices) * kTilesPerSlice);
-        for (uint32_t s = 0u; s < want_slices; ++s) {
-            for (uint32_t ty = 0u; ty < 8u; ++ty) {
-                for (uint32_t tx = 0u; tx < 8u; ++tx) {
-                    ColorSlot cs{};
-                    cs.ref = PageRef::make_src(next_arena, s, tx, ty);
-                    color_slots_.push_back(cs);
+        try {
+            color_slots_.reserve(color_slots_.size() + static_cast<size_t>(want_slices) * kTilesPerSlice);
+            for (uint32_t s = 0u; s < want_slices; ++s) {
+                for (uint32_t ty = 0u; ty < 8u; ++ty) {
+                    for (uint32_t tx = 0u; tx < 8u; ++tx) {
+                        ColorSlot cs{};
+                        cs.ref = PageRef::make_src(next_arena, s, tx, ty);
+                        color_slots_.push_back(cs);
+                    }
                 }
             }
+        } catch (...) {
+            return false;
         }
         return true;
     }
@@ -2003,15 +2055,19 @@ private:
         }
         stats_.vram_bytes_allocated += static_cast<uint64_t>(mask_max_slices_) * kMaskSliceBytes;
         mask_slots_.clear();
-        mask_slots_.reserve(static_cast<size_t>(mask_max_slices_) * kTilesPerSlice);
-        for (uint32_t s = 0u; s < mask_max_slices_; ++s) {
-            for (uint32_t ty = 0u; ty < 8u; ++ty) {
-                for (uint32_t tx = 0u; tx < 8u; ++tx) {
-                    MaskSlot ms{};
-                    ms.ref = PageRef::make_mask(s, tx, ty);
-                    mask_slots_.push_back(ms);
+        try {
+            mask_slots_.reserve(static_cast<size_t>(mask_max_slices_) * kTilesPerSlice);
+            for (uint32_t s = 0u; s < mask_max_slices_; ++s) {
+                for (uint32_t ty = 0u; ty < 8u; ++ty) {
+                    for (uint32_t tx = 0u; tx < 8u; ++tx) {
+                        MaskSlot ms{};
+                        ms.ref = PageRef::make_mask(s, tx, ty);
+                        mask_slots_.push_back(ms);
+                    }
                 }
             }
+        } catch (...) {
+            return false;
         }
         return true;
     }
@@ -2054,15 +2110,19 @@ private:
         }
         stats_.vram_bytes_allocated += static_cast<uint64_t>(memo_max_slices_) * kColorSliceBytes;
         memo_slots_.clear();
-        memo_slots_.reserve(static_cast<size_t>(memo_max_slices_) * kTilesPerSlice);
-        for (uint32_t s = 0u; s < memo_max_slices_; ++s) {
-            for (uint32_t ty = 0u; ty < 8u; ++ty) {
-                for (uint32_t tx = 0u; tx < 8u; ++tx) {
-                    MemoSlot ms{};
-                    ms.ref = PageRef::make_memo(s, tx, ty);
-                    memo_slots_.push_back(ms);
+        try {
+            memo_slots_.reserve(static_cast<size_t>(memo_max_slices_) * kTilesPerSlice);
+            for (uint32_t s = 0u; s < memo_max_slices_; ++s) {
+                for (uint32_t ty = 0u; ty < 8u; ++ty) {
+                    for (uint32_t tx = 0u; tx < 8u; ++tx) {
+                        MemoSlot ms{};
+                        ms.ref = PageRef::make_memo(s, tx, ty);
+                        memo_slots_.push_back(ms);
+                    }
                 }
             }
+        } catch (...) {
+            return false;
         }
         return true;
     }
@@ -2160,6 +2220,7 @@ struct FrameResult {
     bool                      exact               = true;
     bool                      has_stale           = false; // PR 1C: a Stale CspLazy tile was displayed (retry next frame)
     bool                      has_missing_content = false; // deferred uploads, missing/coarser stale tiles, or pool/memo drop
+    bool                      device_lost         = false;
     FrameRenderStats          stats{};
 };
 
@@ -2179,6 +2240,8 @@ public:
         if (!dev || !ctx) return false;
         if (ready_ && dev_ == dev && dev_gen_ == dev_gen) return true;
         release_all();
+        device_lost_ = false;
+        last_device_lost_hr_ = S_OK;
         // Fixed reservation order (I-VRAM-ORDER): FrameWindow -> LutBank/ProofLut -> PagePool arenas.
         FrameWindowCaps caps = vcfg.caps;
         caps.cap_w = std::clamp<int32_t>(snap_up_i32(caps.cap_w, kWindowSnapPx), kWindowSnapPx, kMaxWindowDim);
@@ -2252,9 +2315,13 @@ public:
         if (!ctx_ || !proof_tex_ || !nodes || n < 2u || static_cast<uint64_t>(n) * n * n > Lut3DBank::kSlotWords) return false;
         if (content_hash == 0ULL) return false;
         if (proof_key_ == content_hash && proof_n_ == n) return true;
-        std::vector<uint32_t> words(Lut3DBank::kSlotWords, 0u);
-        std::memcpy(words.data(), nodes, static_cast<size_t>(n) * n * n * sizeof(uint32_t));
-        ctx_->UpdateSubresource(proof_tex_.get(), 0u, nullptr, words.data(), GP_LUT3D_ATLAS_W * sizeof(uint32_t), 0u);
+        try {
+            std::vector<uint32_t> words(Lut3DBank::kSlotWords, 0u);
+            std::memcpy(words.data(), nodes, static_cast<size_t>(n) * n * n * sizeof(uint32_t));
+            ctx_->UpdateSubresource(proof_tex_.get(), 0u, nullptr, words.data(), GP_LUT3D_ATLAS_W * sizeof(uint32_t), 0u);
+        } catch (...) {
+            return false;
+        }
         proof_key_ = content_hash;
         proof_n_   = n;
         ++proof_uploads_;
@@ -2312,6 +2379,18 @@ public:
 
     bool     is_ready()   const noexcept { return ready_; }
     uint64_t device_gen() const noexcept { return dev_gen_; }
+    bool     device_lost() const noexcept { return device_lost_; }
+    HRESULT  last_device_lost_hr() const noexcept { return last_device_lost_hr_; }
+    bool     note_d3d_hr(HRESULT hr) noexcept {
+        if (is_device_removed(dev_, hr)) {
+            device_lost_ = true;
+            last_device_lost_hr_ = is_device_lost_hr(hr)
+                ? hr
+                : (dev_ ? dev_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED);
+            return true;
+        }
+        return false;
+    }
     PoolStats pool_stats() const noexcept { return pool_.stats(); }
     std::vector<MaterializeReq> last_stale_;   // Section 5.3: Stale notes of the last frame (all strips)
     uint32_t                    last_wants_ = 0u;
@@ -2321,7 +2400,9 @@ public:
     void note_frame_notes(const FramePlan& pl) noexcept {
         const size_t room = (last_stale_.size() < kMaxMatReqs) ? (kMaxMatReqs - last_stale_.size()) : 0u;
         const size_t n = std::min(room, pl.mat_reqs.size());
-        last_stale_.insert(last_stale_.end(), pl.mat_reqs.begin(), pl.mat_reqs.begin() + static_cast<ptrdiff_t>(n));
+        try {
+            last_stale_.insert(last_stale_.end(), pl.mat_reqs.begin(), pl.mat_reqs.begin() + static_cast<ptrdiff_t>(n));
+        } catch (...) {}
         last_wants_ += static_cast<uint32_t>(std::min<size_t>(pl.wants.size(), 0xFFFFFFu));
     }
     const FramePlan& debug_plan() const noexcept { return plan_; }
@@ -2537,29 +2618,33 @@ public:
             const size_t n = std::min<size_t>(kMaxPreStage, plan_.wants.size());
             pre.staged_had_more = (plan_.wants.size() > n);
             pre.staged.clear();
-            pre.staged.resize(n);
-
             uint32_t c_cnt = 0u, m_cnt = 0u;
-            for (size_t i = 0u; i < n; ++i) {
-                const StreamWant& w = plan_.wants[i];
-                const SurfaceDesc* sd = surfaces.get(w.sid);
-                pre.staged[i].want = w;
-                if (sd && sd->is_mask) {
-                    pre.staged[i].is_mask = true;
-                    pre.staged[i].buf_idx = m_cnt++;
-                } else {
-                    pre.staged[i].is_mask = false;
-                    pre.staged[i].buf_idx = c_cnt++;
+            std::vector<uint8_t> ok_flags;
+            try {
+                pre.staged.resize(n);
+                for (size_t i = 0u; i < n; ++i) {
+                    const StreamWant& w = plan_.wants[i];
+                    const SurfaceDesc* sd = surfaces.get(w.sid);
+                    pre.staged[i].want = w;
+                    if (sd && sd->is_mask) {
+                        pre.staged[i].is_mask = true;
+                        pre.staged[i].buf_idx = m_cnt++;
+                    } else {
+                        pre.staged[i].is_mask = false;
+                        pre.staged[i].buf_idx = c_cnt++;
+                    }
                 }
+                if (pre.color_buf.size() < static_cast<size_t>(c_cnt) * 65536u) {
+                    pre.color_buf.resize(static_cast<size_t>(c_cnt) * 65536u);
+                }
+                if (pre.mask_buf.size() < static_cast<size_t>(m_cnt) * 65536u) {
+                    pre.mask_buf.resize(static_cast<size_t>(m_cnt) * 65536u);
+                }
+                ok_flags.assign(n, 0u);
+            } catch (...) {
+                pre.staged.clear();
+                return;
             }
-            if (pre.color_buf.size() < static_cast<size_t>(c_cnt) * 65536u) {
-                pre.color_buf.resize(static_cast<size_t>(c_cnt) * 65536u);
-            }
-            if (pre.mask_buf.size() < static_cast<size_t>(m_cnt) * 65536u) {
-                pre.mask_buf.resize(static_cast<size_t>(m_cnt) * 65536u);
-            }
-
-            std::vector<uint8_t> ok_flags(n, 0u);
             parallel_for_fn(n, [&](size_t i) {
                 auto& st = pre.staged[i];
                 const SurfaceDesc* sd = surfaces.get(st.want.sid);
@@ -2785,11 +2870,15 @@ public:
                 else { ++deferred_cnt; strip0_pool_exhausted = true; }
             }
             if (pre.staged_had_more && plan_.wants.size() > pre.staged.size() && !strip0_pool_exhausted) {
-                std::vector<StreamWant> rem_wants(plan_.wants.begin() + static_cast<ptrdiff_t>(pre.staged.size()), plan_.wants.end());
-                uint32_t rem_up = 0u, rem_def = 0u;
-                stream_wants_parallel(rem_wants, surfaces, src, remaining_upload_ms(), parallel_for_fn, rem_up, rem_def, &strip0_pool_exhausted);
-                up_now += rem_up;
-                deferred_cnt += rem_def;
+                try {
+                    std::vector<StreamWant> rem_wants(plan_.wants.begin() + static_cast<ptrdiff_t>(pre.staged.size()), plan_.wants.end());
+                    uint32_t rem_up = 0u, rem_def = 0u;
+                    stream_wants_parallel(rem_wants, surfaces, src, remaining_upload_ms(), parallel_for_fn, rem_up, rem_def, &strip0_pool_exhausted);
+                    up_now += rem_up;
+                    deferred_cnt += rem_def;
+                } catch (...) {
+                    strip0_pool_exhausted = true;
+                }
             }
             uploaded_cnt += up_now;
             upload_acc_qpc += (now_qpc() - tu0);
@@ -2848,7 +2937,10 @@ public:
         }
         const bool strip0_split = (frame_no_ > pre.f_before);
         pre.reset_job();
-        if (!strip0_ok) return res;
+        if (!strip0_ok) {
+            res.device_lost = device_lost_ || note_d3d_hr(S_OK);
+            return res;
+        }
 
         // 2. Finish any remaining strips (when hint_y_strips_ > 1 on 8K heavy frames)
         bool split_further = strip0_split;
@@ -2863,7 +2955,10 @@ public:
                 ++frame_no_;
                 pool_.begin_frame(&surfaces, &src, frame_no_);
                 const uint64_t fb = frame_no_;
-                if (!run_sub_window(run_sub_window, sw, true, remaining_upload_ms())) return res;
+                if (!run_sub_window(run_sub_window, sw, true, remaining_upload_ms())) {
+                    res.device_lost = device_lost_ || note_d3d_hr(S_OK);
+                    return res;
+                }
                 if (frame_no_ > fb) split_further = true;
             }
         }
@@ -2929,7 +3024,10 @@ public:
         };
 
         const int64_t t0 = now_qpc();
-        if (!ensure_frame_window(win)) return res;
+        if (!ensure_frame_window(win)) {
+            res.device_lost = device_lost_ || note_d3d_hr(S_OK);
+            return res;
+        }
         gpu_timer_begin(); // D3D11 timestamps around this frame's uploads + dispatches (read back 3 frames later)
         CompileOptions opt = opt_in;
         opt.frame_origin = fw_.t0; // I-KEY-COMPLETE: window origin in every root key
@@ -3090,7 +3188,10 @@ public:
         const uint32_t n_strips = std::clamp<uint32_t>(hint_y_strips_, 1u, static_cast<uint32_t>(win_rows));
         if (n_strips == 1u) {
             const uint64_t f_before = frame_no_;
-            if (!run_sub_window(run_sub_window, win, true, remaining_upload_ms())) return res;
+            if (!run_sub_window(run_sub_window, win, true, remaining_upload_ms())) {
+                res.device_lost = device_lost_ || note_d3d_hr(S_OK);
+                return res;
+            }
             if (frame_no_ > f_before) step_strip_hint(win_rows, /*exhausted=*/true);
         } else {
             bool split_further = false;
@@ -3106,7 +3207,10 @@ public:
                     pool_.begin_frame(&surfaces, &src, frame_no_);
                 }
                 const uint64_t f_before = frame_no_;
-                if (!run_sub_window(run_sub_window, sw, true, remaining_upload_ms())) return res;
+                if (!run_sub_window(run_sub_window, sw, true, remaining_upload_ms())) {
+                    res.device_lost = device_lost_ || note_d3d_hr(S_OK);
+                    return res;
+                }
                 if (frame_no_ > f_before) split_further = true;
             }
             if (split_further) step_strip_hint(win_rows, /*exhausted=*/true);
@@ -3168,7 +3272,10 @@ public:
         sd.Usage          = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         GpuTex stage_tex;
-        if (!stage_tex.create(dev_, sd, nullptr, ledger_, VramCat::Staging)) return false;
+        if (!stage_tex.create(dev_, sd, nullptr, ledger_, VramCat::Staging)) {
+            note_d3d_hr(stage_tex.last_hr());
+            return false;
+        }
         ID3D11Texture2D* stage = stage_tex.get();
 
         D3D11_BOX box{ 0u, 0u, 0u, static_cast<UINT>(rw), static_cast<UINT>(rh), 1u };
@@ -3176,23 +3283,35 @@ public:
 
         D3D11_MAPPED_SUBRESOURCE m{};
         bool ok = false;
-        if (SUCCEEDED(ctx_->Map(stage, 0u, D3D11_MAP_READ, 0u, &m)) && m.pData) {
+        const HRESULT hr_m = ctx_->Map(stage, 0u, D3D11_MAP_READ, 0u, &m);
+        if (SUCCEEDED(hr_m) && m.pData) {
             out_w = rw;
             out_h = rh;
-            out_bgra.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
-            for (int32_t y = 0; y < rh; ++y) {
-                const auto* srow = reinterpret_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
-                uint32_t*   drow = out_bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(rw);
-                for (int32_t x = 0; x < rw; ++x) {
-                    const uint32_t r = srow[x * 4 + 0];
-                    const uint32_t g = srow[x * 4 + 1];
-                    const uint32_t b = srow[x * 4 + 2];
-                    const uint32_t a = srow[x * 4 + 3];
-                    drow[x] = b | (g << 8) | (r << 16) | (a << 24);
+            bool resized = false;
+            try {
+                out_bgra.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+                resized = true;
+            } catch (...) {
+                resized = false;
+            }
+            if (resized) {
+                for (int32_t y = 0; y < rh; ++y) {
+                    const auto* srow = reinterpret_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
+                    uint32_t*   drow = out_bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(rw);
+                    for (int32_t x = 0; x < rw; ++x) {
+                        const uint32_t r = srow[x * 4 + 0];
+                        const uint32_t g = srow[x * 4 + 1];
+                        const uint32_t b = srow[x * 4 + 2];
+                        const uint32_t a = srow[x * 4 + 3];
+                        drow[x] = b | (g << 8) | (r << 16) | (a << 24);
+                    }
                 }
+                ok = true;
             }
             ctx_->Unmap(stage, 0u);
-            ok = true;
+        } else {
+            if (SUCCEEDED(hr_m)) ctx_->Unmap(stage, 0u);
+            note_d3d_hr(hr_m);
         }
         stage_tex.reset();
         return ok;
@@ -3271,6 +3390,8 @@ public:
         ctx_     = nullptr;
         dev_gen_ = 0ULL;
         ready_   = false;
+        device_lost_ = false;
+        last_device_lost_hr_ = S_OK;
     }
 
 private:
@@ -3388,20 +3509,30 @@ private:
             bd.CPUAccessFlags      = D3D11_CPU_ACCESS_WRITE;
             bd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
             bd.StructureByteStride = elem_size;
-            if (!buf.create(dev_, bd, nullptr, ledger_, VramCat::Buffer)) return false;
+            if (!buf.create(dev_, bd, nullptr, ledger_, VramCat::Buffer)) {
+                note_d3d_hr(buf.last_hr());
+                return false;
+            }
             D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
             sd.Format               = DXGI_FORMAT_UNKNOWN;
             sd.ViewDimension        = D3D11_SRV_DIMENSION_BUFFER;
             sd.Buffer.FirstElement  = 0u;
             sd.Buffer.NumElements   = new_cap;
-            if (FAILED(dev_->CreateShaderResourceView(buf.get(), &sd, &srv)) || !srv) {
+            const HRESULT hr_srv = dev_->CreateShaderResourceView(buf.get(), &sd, &srv);
+            if (FAILED(hr_srv) || !srv) {
+                note_d3d_hr(hr_srv);
                 buf.reset();
                 return false;
             }
             cap = new_cap;
         }
         D3D11_MAPPED_SUBRESOURCE m{};
-        if (FAILED(ctx_->Map(buf.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m)) || !m.pData) return false;
+        const HRESULT hr_m = ctx_->Map(buf.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &m);
+        if (FAILED(hr_m) || !m.pData) {
+            if (SUCCEEDED(hr_m)) ctx_->Unmap(buf.get(), 0u);
+            note_d3d_hr(hr_m);
+            return false;
+        }
         std::memcpy(m.pData, data, static_cast<size_t>(need_count) * elem_size);
         ctx_->Unmap(buf.get(), 0u);
         return true;
@@ -3463,11 +3594,15 @@ private:
             const uint32_t dw = static_cast<uint32_t>(std::max<int32_t>(1, frame_w_ >> m));
             const uint32_t dh = static_cast<uint32_t>(std::max<int32_t>(1, frame_h_ >> m));
             D3D11_MAPPED_SUBRESOURCE map{};
-            if (SUCCEEDED(ctx_->Map(cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &map)) && map.pData) {
-                EdgeMipCB data{ vx0, vy0, vx1, vy1, dw, dh, 0u, 0u };
-                std::memcpy(map.pData, &data, sizeof(data));
-                ctx_->Unmap(cb, 0u);
+            const HRESULT hr_cb = ctx_->Map(cb, 0u, D3D11_MAP_WRITE_DISCARD, 0u, &map);
+            if (FAILED(hr_cb) || !map.pData) {
+                if (SUCCEEDED(hr_cb)) ctx_->Unmap(cb, 0u);
+                note_d3d_hr(hr_cb);
+                break;
             }
+            EdgeMipCB data{ vx0, vy0, vx1, vy1, dw, dh, 0u, 0u };
+            std::memcpy(map.pData, &data, sizeof(data));
+            ctx_->Unmap(cb, 0u);
             ctx_->CSSetShaderResources(0u, 1u, &frame_mip_srvs_[m - 1u]);
             ctx_->CSSetUnorderedAccessViews(0u, 1u, &frame_mip_uavs_[m], nullptr);
             ctx_->Dispatch((dw + 7u) / 8u, (dh + 7u) / 8u, 1u);
@@ -3715,7 +3850,11 @@ private:
                 td.SampleDesc.Count = 1u;
                 td.Usage            = D3D11_USAGE_STAGING;
                 td.CPUAccessFlags   = D3D11_CPU_ACCESS_WRITE | D3D11_CPU_ACCESS_READ;
-                if (!st.tex.create(dev_, td, nullptr, ledger_, VramCat::Staging)) { unmap_staging(); return false; }
+                if (!st.tex.create(dev_, td, nullptr, ledger_, VramCat::Staging)) {
+                    note_d3d_hr(st.tex.last_hr());
+                    unmap_staging();
+                    return false;
+                }
             }
             HRESULT hr = ctx_->Map(st.tex.get(), 0u, D3D11_MAP_WRITE, D3D11_MAP_FLAG_DO_NOT_WAIT, &st.m);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
@@ -3726,6 +3865,7 @@ private:
             }
             if (FAILED(hr) || !st.m.pData || st.m.RowPitch < 2048u * 4u) {
                 if (SUCCEEDED(hr)) ctx_->Unmap(st.tex.get(), 0u);
+                note_d3d_hr(hr);
                 st.m = D3D11_MAPPED_SUBRESOURCE{};
                 unmap_staging();
                 return false;
@@ -3951,8 +4091,13 @@ private:
             auto it = rpal_lookup_.find(bgra);
             if (it == rpal_lookup_.end()) {
                 if (rpal_cpu_.size() >= kMaxSolidPalette) { rpal_overflow_ = true; break; }
-                it = rpal_lookup_.emplace(bgra, static_cast<uint32_t>(rpal_cpu_.size())).first;
-                rpal_cpu_.push_back(bgra);
+                try {
+                    it = rpal_lookup_.emplace(bgra, static_cast<uint32_t>(rpal_cpu_.size())).first;
+                    rpal_cpu_.push_back(bgra);
+                } catch (...) {
+                    rpal_overflow_ = true;
+                    break;
+                }
             }
             pt_cpu_[e] = PageRef::solid(it->second).bits;
         }
@@ -4010,19 +4155,23 @@ private:
         if (!memo_uav || !frame_uav_) return false;
 
         hdrs_cpu_.clear();
-        hdrs_cpu_.reserve(plan.programs.size());
-        for (const auto& p : plan.programs) {
-            TileHdr h{};
-            h.op_begin = p.op_begin;
-            h.op_count = p.op_count;
-            // I-WINDOW: window-relative destination (tx - win.t0.x, ty - win.t0.y) in pixels.
-            const int32_t rx = (static_cast<int32_t>(p.tile.x) - fw_.t0.x) * kTileSize;
-            const int32_t ry = (static_cast<int32_t>(p.tile.y) - fw_.t0.y) * kTileSize;
-            if (rx < 0 || ry < 0 || rx >= frame_w_ || ry >= frame_h_) return false;
-            h.dst_xy   = (static_cast<uint32_t>(rx) & 0xFFFFu)
-                       | ((static_cast<uint32_t>(ry) & 0xFFFFu) << 16);
-            h.flags    = premul_output ? 1u : 0u;
-            hdrs_cpu_.push_back(h);
+        try {
+            hdrs_cpu_.reserve(plan.programs.size());
+            for (const auto& p : plan.programs) {
+                TileHdr h{};
+                h.op_begin = p.op_begin;
+                h.op_count = p.op_count;
+                // I-WINDOW: window-relative destination (tx - win.t0.x, ty - win.t0.y) in pixels.
+                const int32_t rx = (static_cast<int32_t>(p.tile.x) - fw_.t0.x) * kTileSize;
+                const int32_t ry = (static_cast<int32_t>(p.tile.y) - fw_.t0.y) * kTileSize;
+                if (rx < 0 || ry < 0 || rx >= frame_w_ || ry >= frame_h_) return false;
+                h.dst_xy   = (static_cast<uint32_t>(rx) & 0xFFFFu)
+                           | ((static_cast<uint32_t>(ry) & 0xFFFFu) << 16);
+                h.flags    = premul_output ? 1u : 0u;
+                hdrs_cpu_.push_back(h);
+            }
+        } catch (...) {
+            return false;
         }
 
         if (!ensure_dyn_sbuf(hdr_buf_, hdr_srv_, hdr_cap_, sizeof(TileHdr), static_cast<uint32_t>(hdrs_cpu_.size()), hdrs_cpu_.data())) return false;
@@ -4031,7 +4180,13 @@ private:
 
         // Update FrameCB
         D3D11_MAPPED_SUBRESOURCE cb_m{};
-        if (SUCCEEDED(ctx_->Map(frame_cb_.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &cb_m)) && cb_m.pData) {
+        const HRESULT hr_cb = ctx_->Map(frame_cb_.get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &cb_m);
+        if (FAILED(hr_cb) || !cb_m.pData) {
+            if (SUCCEEDED(hr_cb)) ctx_->Unmap(frame_cb_.get(), 0u);
+            note_d3d_hr(hr_cb);
+            return false;
+        }
+        {
             // Store bound = window-relative part of the canvas (never writes past the canvas edge).
             (void)win;
             uint32_t cbd[4] = { static_cast<uint32_t>(fw_.limit_w()), static_cast<uint32_t>(fw_.limit_h()), 0u, 0u };
@@ -4066,6 +4221,8 @@ private:
     ID3D11Device*        dev_     = nullptr;
     ID3D11DeviceContext* ctx_     = nullptr;
     uint64_t             dev_gen_ = 0ULL;
+    bool                 device_lost_ = false;
+    HRESULT              last_device_lost_hr_ = S_OK;
     bool                 ready_   = false;
     uint64_t             frame_no_ = 0ULL;
 

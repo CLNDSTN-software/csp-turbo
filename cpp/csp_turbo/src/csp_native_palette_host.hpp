@@ -3,6 +3,7 @@
 #include "csp_symbol_table.hpp"
 #include "csp_theme.hpp"
 #include "ui_turbo_engines.hpp"
+#include "crash_shield.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -218,40 +219,48 @@ public:
         return true;
     }
 
+    template <typename Fn>
+    static void set_pal_vis_pod_seh(Fn fn, uint32_t evt, int32_t vis) noexcept {
+        if (!fn || evt == 0) return;
+        __try {
+            fn(evt, vis);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
     void show_or_focus(HWND owner_hwnd) noexcept {
-        if (owner_hwnd && IsWindow(owner_hwnd)) {
-            owner_hwnd_ = owner_hwnd;
-        }
-        if (!native_registered_) {
-            try_register_native_live_if_needed();
-        } else {
-            ensure_live_native_dock_window_seh(get_ur_app_seh());
-        }
-        if (native_registered_ && fn_set_pal_vis_ && evt_show_id_ != 0) {
-            // If an old fallback frame somehow still owns child_hwnd_, tear it down BEFORE syncing native!
-            if (fallback_frame_hwnd_ && IsWindow(fallback_frame_hwnd_)) {
-                close_fallback_if_open();
+        try {
+            if (owner_hwnd && IsWindow(owner_hwnd)) {
+                owner_hwnd_ = owner_hwnd;
             }
-            __try {
-                fn_set_pal_vis_(evt_show_id_, 1);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            if (native_view_ptr_) {
-                sync_native_view_host(native_view_ptr_);
-                const bool is_native_child =
-                    child_hwnd_ && IsWindow(child_hwnd_) &&
-                    (!fallback_frame_hwnd_ || GetParent(child_hwnd_) != fallback_frame_hwnd_);
-                if (is_native_child) {
-                    if (desc_.on_show_sync) desc_.on_show_sync(child_hwnd_, desc_.ctx);
-                    HWND root = GetAncestor(child_hwnd_, GA_ROOT);
-                    if (root && IsWindow(root)) {
-                        SetWindowPos(root, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            if (!native_registered_) {
+                try_register_native_live_if_needed();
+            } else {
+                ensure_live_native_dock_window_seh(get_ur_app_seh());
+            }
+            if (native_registered_ && fn_set_pal_vis_ && evt_show_id_ != 0) {
+                // If an old fallback frame somehow still owns child_hwnd_, tear it down BEFORE syncing native!
+                if (fallback_frame_hwnd_ && IsWindow(fallback_frame_hwnd_)) {
+                    close_fallback_if_open();
+                }
+                set_pal_vis_pod_seh(fn_set_pal_vis_, evt_show_id_, 1);
+                if (native_view_ptr_) {
+                    sync_native_view_host(native_view_ptr_);
+                    const bool is_native_child =
+                        child_hwnd_ && IsWindow(child_hwnd_) &&
+                        (!fallback_frame_hwnd_ || GetParent(child_hwnd_) != fallback_frame_hwnd_);
+                    if (is_native_child) {
+                        if (desc_.on_show_sync) desc_.on_show_sync(child_hwnd_, desc_.ctx);
+                        HWND root = GetAncestor(child_hwnd_, GA_ROOT);
+                        if (root && IsWindow(root)) {
+                            SetWindowPos(root, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                        }
+                        InvalidateRect(child_hwnd_, nullptr, FALSE);
+                        return;
                     }
-                    InvalidateRect(child_hwnd_, nullptr, FALSE);
-                    return;
                 }
             }
-        }
-        show_frameless_fallback(owner_hwnd);
+            show_frameless_fallback(owner_hwnd);
+        } catch (...) {}
     }
 
     bool is_visible() const noexcept {
@@ -273,16 +282,16 @@ public:
     }
 
     void hide() noexcept {
-        if (native_registered_ && fn_set_pal_vis_ && evt_show_id_ != 0) {
-            __try {
-                fn_set_pal_vis_(evt_show_id_, 0);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        }
-        if (fallback_frame_hwnd_ && IsWindow(fallback_frame_hwnd_)) {
-            ShowWindow(fallback_frame_hwnd_, SW_HIDE);
-        } else if (child_hwnd_ && IsWindow(child_hwnd_)) {
-            ShowWindow(child_hwnd_, SW_HIDE);
-        }
+        try {
+            if (native_registered_ && fn_set_pal_vis_ && evt_show_id_ != 0) {
+                set_pal_vis_pod_seh(fn_set_pal_vis_, evt_show_id_, 0);
+            }
+            if (fallback_frame_hwnd_ && IsWindow(fallback_frame_hwnd_)) {
+                ShowWindow(fallback_frame_hwnd_, SW_HIDE);
+            } else if (child_hwnd_ && IsWindow(child_hwnd_)) {
+                ShowWindow(child_hwnd_, SW_HIDE);
+            }
+        } catch (...) {}
     }
 
     bool get_docked_clip_rect(HWND target_hwnd, RECT& out_rc) const noexcept {
@@ -1256,11 +1265,19 @@ private:
         }
     }
 
-    static LRESULT CALLBACK fallback_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK fallback_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return fallback_frame_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT fallback_frame_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* fs = reinterpret_cast<FallbackFrameState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!fs) return DefWindowProcW(hwnd, msg, wp, lp);

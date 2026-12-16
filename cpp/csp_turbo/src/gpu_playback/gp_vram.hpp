@@ -21,6 +21,16 @@
 
 namespace csp_turbo::gp {
 
+inline bool is_device_lost_hr(HRESULT hr) noexcept {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG    || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+inline bool is_device_removed(ID3D11Device* dev, HRESULT hr = S_OK) noexcept {
+    if (is_device_lost_hr(hr)) return true;
+    return dev != nullptr && FAILED(dev->GetDeviceRemovedReason());
+}
+
 // Set by DLL_PROCESS_DETACH (dllmain on_dll_process_detach) before static destructors run: RAII GPU
 // wrappers then skip COM Release() so nothing calls into D3D11 / the driver under the loader lock
 // (I-TEARDOWN). Normal teardown always runs release_all() on the UI thread first.
@@ -334,9 +344,11 @@ public:
 
     T*       get()   const noexcept { return res_; }
     uint64_t bytes() const noexcept { return bytes_; }
+    HRESULT  last_hr() const noexcept { return last_hr_; }
     explicit operator bool() const noexcept { return res_ != nullptr; }
 
 protected:
+    HRESULT last_hr_ = S_OK;
     void adopt(T* r, uint64_t bytes, VramLedger* led, VramCat cat) noexcept {
         reset();
         res_ = r; bytes_ = bytes; led_ = led; cat_ = cat;
@@ -356,7 +368,9 @@ public:
         reset();
         if (!dev) return false;
         ID3D11Texture2D* t = nullptr;
-        if (FAILED(dev->CreateTexture2D(&d, init, &t)) || !t) return false;
+        const HRESULT hr = dev->CreateTexture2D(&d, init, &t);
+        this->last_hr_ = hr;
+        if (FAILED(hr) || !t) return false;
         const uint64_t b = (d.Usage == D3D11_USAGE_STAGING) ? tex2d_bytes(d.Width, d.Height, 1u, d.ArraySize, d.Format)
                                                             : tex2d_bytes(d);
         adopt(t, b, &led, cat);
@@ -371,7 +385,9 @@ public:
         reset();
         if (!dev) return false;
         ID3D11Texture3D* t = nullptr;
-        if (FAILED(dev->CreateTexture3D(&d, init, &t)) || !t) return false;
+        const HRESULT hr = dev->CreateTexture3D(&d, init, &t);
+        this->last_hr_ = hr;
+        if (FAILED(hr) || !t) return false;
         adopt(t, tex3d_bytes(d), &led, cat);
         return true;
     }
@@ -384,7 +400,9 @@ public:
         reset();
         if (!dev) return false;
         ID3D11Buffer* b = nullptr;
-        if (FAILED(dev->CreateBuffer(&d, init, &b)) || !b) return false;
+        const HRESULT hr = dev->CreateBuffer(&d, init, &b);
+        this->last_hr_ = hr;
+        if (FAILED(hr) || !b) return false;
         adopt(b, d.ByteWidth, &led, cat);
         return true;
     }

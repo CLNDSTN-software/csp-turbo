@@ -413,6 +413,7 @@ public:
     bool is_loaded() const noexcept { return map_loaded_ && map_sha_matched_; }
     bool map_loaded() const noexcept { return map_loaded_; }
     const std::string& loaded_version() const noexcept { return loaded_version_; }
+    const std::string& loaded_sha256() const noexcept { return loaded_sha256_; }
     uint32_t size_of_image() const noexcept { return size_of_image_; }
     size_t hook_count() const noexcept { return hooks_.size(); }
     size_t helper_count() const noexcept { return helpers_.size(); }

@@ -905,6 +905,21 @@ public:
         }
     }
 
+    static bool read_sp_pod_seh(const BoostSharedPtr* sp, void*& out_ptr, void*& out_ctrl) noexcept {
+        out_ptr = nullptr;
+        out_ctrl = nullptr;
+        if (!sp) return false;
+        __try {
+            out_ptr  = sp->ptr;
+            out_ctrl = sp->ctrl;
+            return out_ptr != nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_ptr = nullptr;
+            out_ctrl = nullptr;
+            return false;
+        }
+    }
+
     // Called from layer-selection hooks (0x140AF63D0 & 0x1422B0B50) on UI thread
     void on_layer_selected(
         const BoostSharedPtr* layer_byval,
@@ -913,12 +928,28 @@ public:
         uint32_t              mode,
         TurboStats*           stats,
         bool                  track
-    ) {
-        if (!layer_byval || !layer_byval->ptr) return;
+    ) noexcept {
+        void* layer_ptr = nullptr;
+        void* layer_ctrl = nullptr;
+        if (!read_sp_pod_seh(layer_byval, layer_ptr, layer_ctrl)) return;
         if (ui_tid != 0 && GetCurrentThreadId() != ui_tid) return;
+        if (CrashShieldRegistry::get().is_tripped(ShieldEngine::ExpandedActions)) return;
 
+        try {
+            on_layer_selected_impl(layer_ptr, feature_enabled, mode, stats, track);
+        } catch (...) {}
+    }
+
+    void on_layer_selected_impl(
+        void*       layer_ptr,
+        bool        feature_enabled,
+        uint32_t    mode,
+        TurboStats* stats,
+        bool        track
+    ) {
+        (void)mode;
         LayerSnapshot snap{};
-        if (!read_layer_snapshot_safe(reinterpret_cast<const uint8_t*>(layer_byval->ptr), snap)) {
+        if (!read_layer_snapshot_safe(reinterpret_cast<const uint8_t*>(layer_ptr), snap)) {
             return;
         }
         if (!snap.uuid.valid()) return;
@@ -1878,10 +1909,18 @@ private:
         }
     }
 
-    static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return msg_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT msg_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<AutoToolSwitcher*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));

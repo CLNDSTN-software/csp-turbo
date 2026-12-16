@@ -54,6 +54,7 @@
 #include "csp_symbol_table.hpp"
 #include "csp_theme.hpp"
 #include "turbo_paths.hpp"
+#include "crash_shield.hpp"
 
 namespace csp_turbo {
 
@@ -1737,6 +1738,14 @@ public:
 
     // Called after URApp::ApplyWorkspace completes
     void on_workspace_applied(const CommandBarGroupsConfig& cfg) noexcept {
+        try {
+            (void)crash_shield_call(ShieldEngine::CommandBar, "cmdbar_workspace", [&]() {
+                on_workspace_applied_impl(cfg);
+            });
+        } catch (...) {}
+    }
+
+    void on_workspace_applied_impl(const CommandBarGroupsConfig& cfg) noexcept {
         close_menu();
         screen_bar_valid_.store(false, std::memory_order_release);
         resolve_live_objects_seh();
@@ -1757,6 +1766,26 @@ public:
     // Hook 1: URToolBarView::PlaceButtons (RVA 0x1142690)
     // Reserves crisp left-side space for the Group Switcher pill when Mode == 0.
     // ------------------------------------------------------------------------
+    static bool read_rect4_pod_seh(const int32_t* rc, int32_t out[4]) noexcept {
+        if (!rc) return false;
+        __try {
+            out[0] = rc[0];
+            out[1] = rc[1];
+            out[2] = rc[2];
+            out[3] = rc[3];
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static void add_out_width_pod_seh(int32_t* out_size, int32_t delta) noexcept {
+        if (!out_size) return;
+        __try {
+            out_size[0] += delta;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+
     int32_t* on_place_buttons(
         ToolBarPlaceButtonsFn         orig_fn,
         void*                         view,
@@ -1770,54 +1799,61 @@ public:
     ) noexcept {
         // NOTE: Do NOT write last_cfg_enabled_ / last_cfg_pill_pos_ here! Those belong strictly
         // to on_settings_changed() so a pre-sync PlaceButtons call never clobbers prev_enabled!
-        if (shutting_down_.load(std::memory_order_acquire) || !cfg.enabled || cfg.pill_pos != 0u || !view || !layout_rc) {
+        if (shutting_down_.load(std::memory_order_acquire) || !cfg.enabled || cfg.pill_pos != 0u ||
+            !view || !layout_rc || CrashShieldRegistry::get().is_tripped(ShieldEngine::CommandBar)) {
             if (view && view == live_view_.load(std::memory_order_acquire)) {
                 last_reserved_left_w_.store(0, std::memory_order_release);
             }
             return orig_fn(view, out_size, layout_rc, btn_w, btn_h, apply, arg6);
         }
 
-        void* cmd_view = live_view_.load(std::memory_order_acquire);
-        if (!cmd_view) {
-            resolve_live_objects_seh();
-            cmd_view = live_view_.load(std::memory_order_acquire);
-        }
+        try {
+            void* cmd_view = live_view_.load(std::memory_order_acquire);
+            if (!cmd_view) {
+                resolve_live_objects_seh();
+                cmd_view = live_view_.load(std::memory_order_acquire);
+            }
 
-        if (view != cmd_view) {
+            if (view != cmd_view) {
+                return orig_fn(view, out_size, layout_rc, btn_w, btn_h, apply, arg6);
+            }
+
+            ensure_seeded_from_live_seh();
+
+            int32_t rc_copy[4]{};
+            if (!read_rect4_pod_seh(layout_rc, rc_copy)) {
+                return orig_fn(view, out_size, layout_rc, btn_w, btn_h, apply, arg6);
+            }
+            const int32_t rc_w = rc_copy[2] - rc_copy[0];
+            const int32_t rc_h = rc_copy[3] - rc_copy[1];
+            const uint32_t dpi = query_host_dpi();
+            const int32_t min_bar_w = cmdbar_groups_util::scale_px(cmdbar_groups_util::kMinBarWidthForReserve, dpi);
+
+            // Only reserve horizontal space on a wide horizontal top Command Bar
+            if (rc_w < min_bar_w || rc_w <= rc_h) {
+                last_reserved_left_w_.store(0, std::memory_order_release);
+                return orig_fn(view, out_size, layout_rc, btn_w, btn_h, apply, arg6);
+            }
+
+            const std::wstring active_name = store_.active_group() ? store_.active_group()->name : std::wstring(L"Group 1");
+            int32_t reserve_w = cmdbar_groups_util::compute_left_reserve_width(active_name, dpi);
+            const int32_t max_reserve = rc_w / 3;
+            if (reserve_w > max_reserve) reserve_w = max_reserve;
+
+            int32_t shifted[4] = {
+                rc_copy[0] + reserve_w,
+                rc_copy[1],
+                rc_copy[2],
+                rc_copy[3]
+            };
+
+            int32_t* ret = orig_fn(view, out_size, shifted, btn_w, btn_h, apply, arg6);
+            add_out_width_pod_seh(out_size, reserve_w);
+            last_reserved_left_w_.store(reserve_w, std::memory_order_release);
+            return ret;
+        } catch (...) {
             return orig_fn(view, out_size, layout_rc, btn_w, btn_h, apply, arg6);
         }
-
-        ensure_seeded_from_live_seh();
-
-        const int32_t rc_w = layout_rc[2] - layout_rc[0];
-        const int32_t rc_h = layout_rc[3] - layout_rc[1];
-        const uint32_t dpi = query_host_dpi();
-        const int32_t min_bar_w = cmdbar_groups_util::scale_px(cmdbar_groups_util::kMinBarWidthForReserve, dpi);
-
-        // Only reserve horizontal space on a wide horizontal top Command Bar
-        if (rc_w < min_bar_w || rc_w <= rc_h) {
-            last_reserved_left_w_.store(0, std::memory_order_release);
-            return orig_fn(view, out_size, layout_rc, btn_w, btn_h, apply, arg6);
-        }
-
-        const std::wstring active_name = store_.active_group() ? store_.active_group()->name : std::wstring(L"Group 1");
-        int32_t reserve_w = cmdbar_groups_util::compute_left_reserve_width(active_name, dpi);
-        const int32_t max_reserve = rc_w / 3;
-        if (reserve_w > max_reserve) reserve_w = max_reserve;
-
-        int32_t shifted[4] = {
-            layout_rc[0] + reserve_w,
-            layout_rc[1],
-            layout_rc[2],
-            layout_rc[3]
-        };
-
-        int32_t* ret = orig_fn(view, out_size, shifted, btn_w, btn_h, apply, arg6);
-        if (out_size) {
-            out_size[0] += reserve_w;
-        }
-        last_reserved_left_w_.store(reserve_w, std::memory_order_release);
-        return ret;
     }
 
     // ------------------------------------------------------------------------
@@ -1961,6 +1997,28 @@ public:
     // Input & Hotkey Handler (called from PreTranslateMessage on UI thread)
     // ------------------------------------------------------------------------
     bool handle_pretranslate_msg(
+        MSG*                          msg,
+        const CommandBarGroupsConfig& cfg,
+        bool                          csp_modal_key_blocked
+    ) noexcept {
+        if (!msg || !cfg.enabled || shutting_down_.load(std::memory_order_acquire) ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::CommandBar)) {
+            if (is_menu_open()) close_menu();
+            if (pill_hover_) {
+                pill_hover_ = false;
+                restore_hover_cursor();
+                invalidate_bar();
+            }
+            return false;
+        }
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::CommandBar, "cmdbar_pretranslate", [&]() {
+            consumed = handle_pretranslate_msg_impl(msg, cfg, csp_modal_key_blocked);
+        });
+        return consumed;
+    }
+
+    bool handle_pretranslate_msg_impl(
         MSG*                          msg,
         const CommandBarGroupsConfig& cfg,
         bool                          csp_modal_key_blocked
@@ -3521,11 +3579,19 @@ private:
         DeleteDC(mem);
     }
 
-    static LRESULT CALLBACK menu_wnd_proc_static(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK menu_wnd_proc_static(HWND h, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return menu_wnd_proc_static_impl(h, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+    }
+
+    static LRESULT menu_wnd_proc_static_impl(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* self = reinterpret_cast<CommandBarGroupsEngine*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         if (!self) return DefWindowProcW(h, msg, wp, lp);
@@ -3755,7 +3821,15 @@ private:
         }
     }
 
-    static LRESULT CALLBACK prompt_edit_subclass_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK prompt_edit_subclass_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return prompt_edit_subclass_proc_impl(h, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+    }
+
+    static LRESULT prompt_edit_subclass_proc_impl(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         auto* orig = reinterpret_cast<WNDPROC>(GetPropW(h, L"CspTurboOrigEditProc"));
         if (msg == WM_NCDESTROY) {
             RemovePropW(h, L"CspTurboOrigEditProc");
@@ -3772,16 +3846,17 @@ private:
             const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT)   & 0x8000) != 0;
             const bool alt   = (GetKeyState(VK_MENU)    & 0x8000) != 0;
+            HWND parent = GetParent(h);
             if (wp == VK_RETURN) {
-                PostMessageW(GetParent(h), WM_APP + 1, 1, 0);
+                if (parent && IsWindow(parent)) PostMessageW(parent, WM_APP + 1, 1, 0);
                 return 0;
             }
             if (wp == VK_ESCAPE) {
-                PostMessageW(GetParent(h), WM_APP + 1, 0, 0);
+                if (parent && IsWindow(parent)) PostMessageW(parent, WM_APP + 1, 0, 0);
                 return 0;
             }
             if (wp == VK_TAB && !ctrl && !alt) {
-                PostMessageW(GetParent(h), WM_APP + 2, shift ? 1 : 0, 0);
+                if (parent && IsWindow(parent)) PostMessageW(parent, WM_APP + 2, shift ? 1 : 0, 0);
                 return 0;
             }
             if (ctrl && !alt && !shift && (wp == 'A' || wp == 'a')) {
@@ -3814,11 +3889,19 @@ private:
         return orig ? CallWindowProcW(orig, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
     }
 
-    static LRESULT CALLBACK prompt_wnd_proc_static(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK prompt_wnd_proc_static(HWND h, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return prompt_wnd_proc_static_impl(h, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+    }
+
+    static LRESULT prompt_wnd_proc_static_impl(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* s = reinterpret_cast<NamePromptState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         if (!s) return DefWindowProcW(h, msg, wp, lp);

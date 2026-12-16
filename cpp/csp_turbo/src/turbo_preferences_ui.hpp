@@ -349,7 +349,25 @@ private:
         RedrawWindow(turbo_hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
-    static LRESULT CALLBACK dlg_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    template <typename Fn>
+    static int32_t call_int_fn_pod_seh(Fn fn, void* dlg, int32_t fallback) noexcept {
+        if (!fn || !dlg) return fallback;
+        __try {
+            return fn(dlg);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return fallback;
+        }
+    }
+
+    static LRESULT CALLBACK dlg_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return dlg_subclass_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT dlg_subclass_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto* self = s_active_dlg_ui_;
         WNDPROC orig = self ? self->orig_dlg_wndproc_ : nullptr;
         if (!self || !orig || hwnd != self->subclassed_dlg_hwnd_) {
@@ -377,7 +395,7 @@ private:
         } else if (msg == WM_SHOWWINDOW && wp == TRUE) {
             if (self->pref_dlg_ && self->turbo_index_ >= 0 &&
                 self->fn_get_selected_idx_ &&
-                self->fn_get_selected_idx_(self->pref_dlg_) == self->turbo_index_) {
+                call_int_fn_pod_seh(self->fn_get_selected_idx_, self->pref_dlg_, -1) == self->turbo_index_) {
                 self->sync_turbo_panel(self->pref_dlg_, true);
             }
         }
@@ -1150,10 +1168,18 @@ private:
         }
     }
 
-    static LRESULT CALLBACK popup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK popup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return popup_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT popup_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<TurboPreferencesUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1504,10 +1530,18 @@ private:
         }
     }
 
-    static LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return panel_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT panel_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<TurboPreferencesUI*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));

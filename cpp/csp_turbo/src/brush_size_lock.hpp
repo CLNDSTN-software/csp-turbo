@@ -58,6 +58,7 @@
 #include "turbo_paths.hpp"
 #include "turbo_sounds.hpp"
 #include "ui_turbo_engines.hpp"
+#include "crash_shield.hpp"
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -2146,10 +2147,24 @@ public:
         bool           sounds_enabled,
         const wchar_t* hotkey_str
     ) noexcept {
-        if (!msg || !enabled || shutting_down_.load(std::memory_order_acquire)) {
+        if (!msg || !enabled || shutting_down_.load(std::memory_order_acquire) ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::BrushSizeLock)) {
             clear_hover_and_tooltip();
             return false;
         }
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::BrushSizeLock, "brush_lock_pretranslate", [&]() {
+            consumed = handle_pretranslate_msg_impl(msg, enabled, sounds_enabled, hotkey_str);
+        });
+        return consumed;
+    }
+
+    bool handle_pretranslate_msg_impl(
+        MSG*           msg,
+        bool           enabled,
+        bool           sounds_enabled,
+        const wchar_t* hotkey_str
+    ) noexcept {
 
         const UINT m = msg->message;
 
@@ -3381,13 +3396,17 @@ private:
     // Non-Activating Native CSP-Themed Hover Tooltip
     // ------------------------------------------------------------------------
     static LRESULT CALLBACK tooltip_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
-        if (msg == kMsgDestroyTip) {
-            DestroyWindow(hwnd);
-            return 0;
+        try {
+            if (msg == kMsgDestroyTip) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+            if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
-        if (msg == WM_NCHITTEST) return HTTRANSPARENT;
-        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
     HWND ensure_tooltip_window() noexcept {
@@ -3427,6 +3446,12 @@ private:
     }
 
     void show_tooltip_for_icon(HWND host, const wchar_t* hotkey_str) noexcept {
+        try {
+            show_tooltip_for_icon_impl(host, hotkey_str);
+        } catch (...) {}
+    }
+
+    void show_tooltip_for_icon_impl(HWND host, const wchar_t* hotkey_str) {
         if (!host || !IsWindow(host) || !layout_valid_.load(std::memory_order_acquire)) return;
         HWND fg = GetForegroundWindow();
         if (fg) {

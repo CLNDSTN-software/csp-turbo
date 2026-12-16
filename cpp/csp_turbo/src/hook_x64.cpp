@@ -1,8 +1,10 @@
 #include "hook_x64.hpp"
 #include "hot_reload.hpp"
+#include "crash_shield.hpp"
 
 #include <cstdio>
 #include <cstring>
+#include <intrin.h>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -26,6 +28,60 @@ void InlineHookX64::set_hot_reload_pool(IndirectHookPool* pool, uint32_t generat
 void InlineHookX64::set_trace_callbacks(PreInstallFilterFn pre_filter, InstallTraceFn post_trace) noexcept {
     g_hook_pre_filter = pre_filter;
     g_hook_post_trace = post_trace;
+}
+
+static bool prologue_matches_seh(const uint8_t* cur, const uint8_t* expected, size_t len) noexcept {
+    if (!cur || !expected || len == 0u || len > 32u) return false;
+    __try {
+        return std::memcmp(cur, expected, len) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool write_prologue_atomic_impl(void* target_addr, const uint8_t* bytes, size_t len) noexcept {
+    if (!target_addr || !bytes || len == 0u || len > 32u) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(target_addr);
+    const size_t align_off = addr & 15u;
+    if (align_off + len <= 16u) {
+        auto* aligned_ptr = reinterpret_cast<volatile int64_t*>(addr & ~uintptr_t(15u));
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            alignas(16) int64_t cur16[2]{};
+            alignas(16) int64_t nxt16[2]{};
+            std::memcpy(cur16, const_cast<const int64_t*>(aligned_ptr), 16u);
+            std::memcpy(nxt16, cur16, 16u);
+            std::memcpy(reinterpret_cast<uint8_t*>(nxt16) + align_off, bytes, len);
+            if (_InterlockedCompareExchange128(aligned_ptr, nxt16[1], nxt16[0], cur16) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (align_off == 0u && len > 16u) {
+        std::memcpy(static_cast<uint8_t*>(target_addr) + 16u, bytes + 16u, len - 16u);
+        MemoryBarrier();
+        auto* aligned_ptr = reinterpret_cast<volatile int64_t*>(target_addr);
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            alignas(16) int64_t cur16[2]{};
+            alignas(16) int64_t nxt16[2]{};
+            std::memcpy(cur16, const_cast<const int64_t*>(aligned_ptr), 16u);
+            std::memcpy(nxt16, bytes, 16u);
+            if (_InterlockedCompareExchange128(aligned_ptr, nxt16[1], nxt16[0], cur16) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ((addr & 7u) == 0u && len > 8u) {
+        std::memcpy(static_cast<uint8_t*>(target_addr) + 8u, bytes + 8u, len - 8u);
+        MemoryBarrier();
+        int64_t head8 = 0;
+        std::memcpy(&head8, bytes, 8u);
+        InterlockedExchange64(reinterpret_cast<volatile int64_t*>(target_addr), head8);
+        return true;
+    }
+    std::memcpy(target_addr, bytes, len);
+    return true;
 }
 
 static void write_abs_jmp14(uint8_t* dst, void* target) {
@@ -97,7 +153,10 @@ public:
 
     void queue_batch_patch(const PendingTargetPatch& p) noexcept {
         AcquireSRWLockExclusive(&lock_);
-        pending_patches_.push_back(p);
+        try {
+            pending_patches_.push_back(p);
+        } catch (...) {
+        }
         ReleaseSRWLockExclusive(&lock_);
     }
 
@@ -125,7 +184,7 @@ public:
             FlushInstructionCache(GetCurrentProcess(), pg, kPageBytes);
         }
 
-        // Phase 2: Point each indirect slot at its now-RX trampoline, then patch target -> stub!
+        // Phase 2: Point each indirect slot at its now-RX trampoline, then patch target -> stub atomically!
         for (const auto& p : patches) {
             if (!p.target_addr || !p.stub_addr || !p.tramp || p.stolen_len < 14 || p.stolen_len > 32) continue;
             if (p.slot_target) {
@@ -136,10 +195,14 @@ public:
                 uint8_t patch[32];
                 std::memset(patch, 0x90, p.stolen_len);
                 write_abs_jmp14(patch, p.stub_addr);
-                std::memcpy(p.target_addr, patch, p.stolen_len);
+                write_prologue_atomic_impl(p.target_addr, patch, p.stolen_len);
                 DWORD dummy = 0;
                 VirtualProtect(p.target_addr, p.stolen_len, old_prot, &dummy);
                 FlushInstructionCache(GetCurrentProcess(), p.target_addr, p.stolen_len);
+            } else {
+                CrashShieldRegistry::get().record_fault(
+                    ShieldEngine::UiInput, GetLastError(),
+                    reinterpret_cast<uintptr_t>(p.target_addr), "hook_end_batch_vp");
             }
         }
     }
@@ -189,7 +252,12 @@ private:
             }
             uint8_t* base = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, kSlabBytes, MEM_RESERVE, PAGE_NOACCESS));
             if (!base) return nullptr;
-            slabs_.push_back(Slab{ base, 0u, 0u });
+            try {
+                slabs_.push_back(Slab{ base, 0u, 0u });
+            } catch (...) {
+                VirtualFree(base, 0, MEM_RELEASE);
+                return nullptr;
+            }
             return &slabs_.back();
         };
 
@@ -204,7 +272,10 @@ private:
             s->pages_committed = page_idx + 1u;
             ++total_pages_committed_;
             if (in_batch) {
-                dirty_batch_pages_.push_back(page_ptr);
+                try {
+                    dirty_batch_pages_.push_back(page_ptr);
+                } catch (...) {
+                }
             }
         }
         uint8_t* out = s->base + s->cursor;
@@ -244,6 +315,10 @@ InlineHookX64::TrampolineSlabStats InlineHookX64::trampoline_slab_stats() noexce
     return g_tramp_slab.stats();
 }
 
+bool InlineHookX64::write_prologue_atomic(void* target_addr, const uint8_t* bytes, size_t len) noexcept {
+    return write_prologue_atomic_impl(target_addr, bytes, len);
+}
+
 bool InlineHookX64::install_indirect(
     void* target_addr,
     void* stub_addr,
@@ -255,7 +330,7 @@ bool InlineHookX64::install_indirect(
     if (stolen_len < 14 || stolen_len > sizeof(orig_bytes_)) return false;
 
     const auto* cur = reinterpret_cast<const uint8_t*>(target_addr);
-    if (std::memcmp(cur, expected_bytes, stolen_len) != 0) {
+    if (!prologue_matches_seh(cur, expected_bytes, stolen_len)) {
         return false; // Target bytes do not match verified prologue; abort safely!
     }
 
@@ -283,7 +358,7 @@ bool InlineHookX64::install_indirect(
         uint8_t patch[32];
         std::memset(patch, 0x90, stolen_len);
         write_abs_jmp14(patch, stub_addr);
-        std::memcpy(target_addr, patch, stolen_len);
+        write_prologue_atomic_impl(target_addr, patch, stolen_len);
         DWORD dummy = 0;
         VirtualProtect(target_addr, stolen_len, old_prot, &dummy);
         FlushInstructionCache(GetCurrentProcess(), target_addr, stolen_len);
@@ -347,7 +422,7 @@ bool InlineHookX64::install_reloc_rip_mov_rax_indirect(
     if (rip_mov_offset + 7 > stolen_len) return false;
 
     const auto* cur = reinterpret_cast<const uint8_t*>(target_addr);
-    if (std::memcmp(cur, expected_bytes, stolen_len) != 0) {
+    if (!prologue_matches_seh(cur, expected_bytes, stolen_len)) {
         return false;
     }
     // Verify opcode is strictly 48 8B 05 <disp32> (mov rax, [rip + disp32])
@@ -406,7 +481,7 @@ bool InlineHookX64::install_reloc_rip_mov_rax_indirect(
         uint8_t patch[32];
         std::memset(patch, 0x90, stolen_len);
         write_abs_jmp14(patch, stub_addr);
-        std::memcpy(target_addr, patch, stolen_len);
+        write_prologue_atomic_impl(target_addr, patch, stolen_len);
         DWORD dummy = 0;
         VirtualProtect(target_addr, stolen_len, old_prot, &dummy);
         FlushInstructionCache(GetCurrentProcess(), target_addr, stolen_len);
@@ -469,17 +544,12 @@ void InlineHookX64::uninstall() {
     }
     DWORD old_prot = 0;
     if (VirtualProtect(target_, stolen_len_, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        std::memcpy(target_, orig_bytes_, stolen_len_);
+        write_prologue_atomic_impl(target_, orig_bytes_, stolen_len_);
         DWORD dummy = 0;
         VirtualProtect(target_, stolen_len_, old_prot, &dummy);
         FlushInstructionCache(GetCurrentProcess(), target_, stolen_len_);
     }
-    if (trampoline_) {
-        if (!g_tramp_slab.owns(trampoline_)) {
-            VirtualFree(trampoline_, 0, MEM_RELEASE);
-        }
-        trampoline_ = nullptr;
-    }
+    trampoline_ = nullptr;
     active_ = false;
 }
 

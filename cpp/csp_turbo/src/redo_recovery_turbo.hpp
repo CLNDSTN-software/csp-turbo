@@ -536,21 +536,42 @@ public:
         if (msg->message != WM_KEYDOWN && msg->message != WM_SYSKEYDOWN) return false;
         // Ignore auto-repeat so holding the key doesn't flicker branches
         if ((msg->lParam & (1LL << 30)) != 0) return false;
+        if (CrashShieldRegistry::get().is_tripped(ShieldEngine::RedoRecovery)) return false;
 
-        const ParsedRedoHotkey hk = parse_redo_hotkey(ext.redo_recovery_hotkey);
-        if (static_cast<uint32_t>(msg->wParam) != hk.vk) return false;
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::RedoRecovery, "redo_pretranslate", [&]() {
+            const ParsedRedoHotkey hk = parse_redo_hotkey(ext.redo_recovery_hotkey);
+            if (static_cast<uint32_t>(msg->wParam) != hk.vk) return;
 
-        const bool ctrl_down  = ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
-        const bool shift_down = ((GetKeyState(VK_SHIFT)   & 0x8000) != 0);
-        const bool alt_down   = ((GetKeyState(VK_MENU)    & 0x8000) != 0);
-        if (ctrl_down != hk.ctrl || shift_down != hk.shift || alt_down != hk.alt) return false;
+            const bool ctrl_down  = ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
+            const bool shift_down = ((GetKeyState(VK_SHIFT)   & 0x8000) != 0);
+            const bool alt_down   = ((GetKeyState(VK_MENU)    & 0x8000) != 0);
+            if (ctrl_down != hk.ctrl || shift_down != hk.shift || alt_down != hk.alt) return;
 
-        trigger_recovery_on_ui_thread(ext, owner_hwnd, false);
-        return true;
+            trigger_recovery_on_ui_thread(ext, owner_hwnd, false);
+            consumed = true;
+        });
+        return consumed;
     }
 
     // Callable both from hotkey and from the Experimental tab's "Recover Overwritten Redo" button!
     bool trigger_recovery_on_ui_thread(
+        const TurboConfigExt& ext,
+        HWND                  owner_hwnd,
+        bool                  force_picker
+    ) noexcept {
+        if (!ext.feature_redo_recovery ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::RedoRecovery)) {
+            return false;
+        }
+        bool ok = false;
+        (void)crash_shield_call(ShieldEngine::RedoRecovery, "redo_trigger", [&]() {
+            ok = trigger_recovery_on_ui_thread_impl(ext, owner_hwnd, force_picker);
+        });
+        return ok;
+    }
+
+    bool trigger_recovery_on_ui_thread_impl(
         const TurboConfigExt& ext,
         HWND                  owner_hwnd,
         bool                  force_picker
@@ -2312,13 +2333,21 @@ private:
         if (ctx && ctx->hover.cancel()) InvalidateRect(hwnd, nullptr, FALSE);
     }
 
-    static LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static LRESULT CALLBACK picker_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
+        try {
+            return picker_wnd_proc_impl(hwnd, msg, wParam, lParam);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
+
+    static LRESULT picker_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* ctx = reinterpret_cast<LivePickerContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         switch (msg) {
             case WM_NCCREATE: {
                 auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-                return TRUE;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+                return cs != nullptr;
             }
             case WM_ERASEBKGND:
                 return 1;
@@ -3199,10 +3228,18 @@ private:
     }
 
     static LRESULT CALLBACK palette_child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return palette_child_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT palette_child_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
+            return cs != nullptr;
         }
         auto* st = reinterpret_cast<RedoPanelState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (!st) return DefWindowProcW(hwnd, msg, wp, lp);

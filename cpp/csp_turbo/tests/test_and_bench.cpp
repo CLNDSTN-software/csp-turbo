@@ -37409,14 +37409,26 @@ static int run_light_table_select_layer_tests() {
 }
 
 #include "e82_gpu_cpu_opt_tests.hpp" // E82 CPU-bottleneck / VRAM pass (V1-V7, --gpu-cpu-opt)
+#include "crash_hardening_tests.hpp" // CrashShield, FatalCrashLatch, .ctem + child crash suite (T1-T8, C1-C6)
 
 int main(int argc, char** argv) {
+    {
+        const int child_rc = crash_hardening_tests::maybe_run_crash_child_from_cmdline();
+        if (child_rc >= 0) return child_rc;
+    }
     init_turbo_luts();
     TurboWorkerPool pool;
     pool.init(6);
 
     bool run_bench = true;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--crash-hardening") == 0) {
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            const int fch = report_suite_fails("run_crash_hardening_tests", crash_hardening_tests::run_crash_hardening_tests(argv[0]));
+            std::printf(fch == 0 ? "ALL CRASH HARDENING TESTS PASSED\n" : "CRASH HARDENING: %d failures\n", fch);
+            pool.shutdown();
+            return fch == 0 ? 0 : 1;
+        }
         if (std::strcmp(argv[i], "--bench") == 0) {
             run_4k_benchmarks(pool);
             pool.shutdown();
@@ -37649,6 +37661,7 @@ int main(int argc, char** argv) {
     fails += report_suite_fails("run_scrub_playback_3d_vram_lag_tests", run_scrub_playback_3d_vram_lag_tests());
     fails += report_suite_fails("run_rotate_double_tap_reset_tests", run_rotate_double_tap_reset_tests());
     fails += report_suite_fails("run_pan_rotate_overlay_nav_tests", run_pan_rotate_overlay_nav_tests());
+    fails += report_suite_fails("run_crash_hardening_tests", crash_hardening_tests::run_crash_hardening_tests(argv[0]));
     fails += report_suite_fails("run_fuzz_edge_tests", fuzz_edge::run_fuzz_edge_tests(1u)); // fast seeded fuzz pass (--fuzz-heavy = 10x)
     if (fails != 0) {
         std::printf("\nABORTED: %d failures detected!\n", fails);

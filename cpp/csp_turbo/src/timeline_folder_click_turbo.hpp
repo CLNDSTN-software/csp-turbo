@@ -2,6 +2,7 @@
 
 #include "config_and_stats.hpp"
 #include "csp_symbol_table.hpp"
+#include "crash_shield.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -120,45 +121,58 @@ class TimelineFolderClickEngine {
 public:
     // Called right before stock PWTimeLineController::SetTrackOpenImpl runs.
     // Returns the number of additional sibling/descendant folders updated.
+    static const void* read_sp_ptr_pod_seh(const BoostSharedPtr* sp) noexcept {
+        if (!sp) return nullptr;
+        __try {
+            return sp->ptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
+        }
+    }
+
     uint32_t on_before_set_track_open(
         void*                 ctrl,
         const BoostSharedPtr* sp_layer,
         const BoostSharedPtr* sp_sub,
         int32_t               new_open
     ) noexcept {
-        if (!ctrl) return 0u;
+        if (!ctrl || CrashShieldRegistry::get().is_tripped(ShieldEngine::TimelineUi)) return 0u;
         const bool ctrl_held = ((GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
                                ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
         const bool alt_held  = ((GetKeyState(VK_MENU)    & 0x8000) != 0) ||
                                ((GetAsyncKeyState(VK_MENU)    & 0x8000) != 0);
         if (!ctrl_held && !alt_held) return 0u;
 
-        if (alt_held) {
-            suppress_alt_menu_.store(true, std::memory_order_release);
-        }
+        uint32_t updated_out = 0u;
+        (void)crash_shield_call(ShieldEngine::TimelineUi, "tl_folder_click", [&]() {
+            if (alt_held) {
+                suppress_alt_menu_.store(true, std::memory_order_release);
+            }
 
-        const void* match_sub   = sp_sub   ? sp_sub->ptr   : nullptr;
-        const void* match_layer = sp_layer ? sp_layer->ptr : nullptr;
-        if (!match_sub && !match_layer) return 0u;
+            const void* match_sub   = read_sp_ptr_pod_seh(sp_sub);
+            const void* match_layer = read_sp_ptr_pod_seh(sp_layer);
+            if (!match_sub && !match_layer) return;
 
-        std::vector<int32_t>  depths;
-        std::vector<uint8_t*> tracks;
-        size_t clicked_idx = static_cast<size_t>(-1);
-        if (!collect_layout_items_seh(ctrl, match_layer, match_sub, depths, tracks, clicked_idx)) {
-            return 0u;
-        }
-        if (clicked_idx >= depths.size()) return 0u;
+            std::vector<int32_t>  depths;
+            std::vector<uint8_t*> tracks;
+            size_t clicked_idx = static_cast<size_t>(-1);
+            if (!collect_layout_items_seh(ctrl, match_layer, match_sub, depths, tracks, clicked_idx)) {
+                return;
+            }
+            if (clicked_idx >= depths.size()) return;
 
-        std::vector<size_t> targets;
-        select_timeline_folder_targets(depths.data(), depths.size(), clicked_idx, ctrl_held, alt_held, targets);
-        if (targets.empty()) return 0u;
+            std::vector<size_t> targets;
+            select_timeline_folder_targets(depths.data(), depths.size(), clicked_idx, ctrl_held, alt_held, targets);
+            if (targets.empty()) return;
 
-        const uint32_t updated = apply_open_state_seh(tracks, targets, new_open ? 1 : 0);
-        if (updated > 0u) {
-            ops_count_.fetch_add(1u, std::memory_order_relaxed);
-            folders_toggled_.fetch_add(updated, std::memory_order_relaxed);
-        }
-        return updated;
+            const uint32_t updated = apply_open_state_seh(tracks, targets, new_open ? 1 : 0);
+            if (updated > 0u) {
+                ops_count_.fetch_add(1u, std::memory_order_relaxed);
+                folders_toggled_.fetch_add(updated, std::memory_order_relaxed);
+            }
+            updated_out = updated;
+        });
+        return updated_out;
     }
 
     // Consume the one stray WM_SYSCOMMAND(SC_KEYMENU) Windows emits when releasing Alt

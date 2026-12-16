@@ -658,57 +658,73 @@ public:
         sync_native_view_host(native_view_ptr_);
     }
 
-    void toggle(HWND owner_hwnd, const TurboConfig& current_cfg) {
-        refresh_live_state(current_cfg);
-        if (native_registered_ && fn_cmd_dispatch_ && evt_show_id_ != 0) {
-            __try {
-                fn_cmd_dispatch_(evt_show_id_);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            if (native_view_ptr_) sync_native_view_host(native_view_ptr_);
-            return;
-        }
-        // Fallback standalone mode (if hot-loaded mid-session after startup)
-        if (panel_hwnd_ && IsWindow(panel_hwnd_)) {
-            if (IsWindowVisible(panel_hwnd_)) {
-                close_dropdown_popup();
-                ShowWindow(panel_hwnd_, SW_HIDE);
-            } else {
-                show(owner_hwnd, current_cfg);
-            }
-            return;
-        }
-        show(owner_hwnd, current_cfg);
+    template <typename Fn>
+    static void invoke_u32_pod_seh(Fn fn, uint32_t a) noexcept {
+        if (!fn) return;
+        __try {
+            fn(a);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 
-    void show(HWND owner_hwnd, const TurboConfig& current_cfg) {
-        if (owner_hwnd && IsWindow(owner_hwnd)) {
-            owner_hwnd_ = owner_hwnd;
-        }
-        refresh_live_state(current_cfg);
-        if (native_registered_ && fn_set_pal_vis_ && evt_show_id_ != 0) {
-            __try {
-                fn_set_pal_vis_(evt_show_id_, 1);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            if (native_view_ptr_) sync_native_view_host(native_view_ptr_);
-            return;
-        }
-        dock_mode_ = static_cast<int>(std::min<uint32_t>(cfg_.features_panel_dock, 2u));
+    template <typename Fn>
+    static void invoke_u32_i32_pod_seh(Fn fn, uint32_t a, int32_t b) noexcept {
+        if (!fn) return;
+        __try {
+            fn(a, b);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
 
-        if (!panel_hwnd_ || !IsWindow(panel_hwnd_)) {
-            create_panel_window();
-        } else {
-            sync_edits_from_cfg();
-            RECT cr{};
-            GetClientRect(panel_hwnd_, &cr);
-            layout_controls(std::max(120, static_cast<int>(cr.right - cr.left)));
-            reposition_edits();
-        }
-        if (panel_hwnd_ && IsWindow(panel_hwnd_)) {
-            apply_dock_geometry(true);
-            ShowWindow(panel_hwnd_, SW_SHOWNOACTIVATE);
-            SetWindowPos(panel_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            InvalidateRect(panel_hwnd_, nullptr, FALSE);
-        }
+    void toggle(HWND owner_hwnd, const TurboConfig& current_cfg) noexcept {
+        try {
+            refresh_live_state(current_cfg);
+            if (native_registered_ && fn_cmd_dispatch_ && evt_show_id_ != 0) {
+                invoke_u32_pod_seh(fn_cmd_dispatch_, evt_show_id_);
+                if (native_view_ptr_) sync_native_view_host(native_view_ptr_);
+                return;
+            }
+            // Fallback standalone mode (if hot-loaded mid-session after startup)
+            if (panel_hwnd_ && IsWindow(panel_hwnd_)) {
+                if (IsWindowVisible(panel_hwnd_)) {
+                    close_dropdown_popup();
+                    ShowWindow(panel_hwnd_, SW_HIDE);
+                } else {
+                    show(owner_hwnd, current_cfg);
+                }
+                return;
+            }
+            show(owner_hwnd, current_cfg);
+        } catch (...) {}
+    }
+
+    void show(HWND owner_hwnd, const TurboConfig& current_cfg) noexcept {
+        try {
+            if (owner_hwnd && IsWindow(owner_hwnd)) {
+                owner_hwnd_ = owner_hwnd;
+            }
+            refresh_live_state(current_cfg);
+            if (native_registered_ && fn_set_pal_vis_ && evt_show_id_ != 0) {
+                invoke_u32_i32_pod_seh(fn_set_pal_vis_, evt_show_id_, 1);
+                if (native_view_ptr_) sync_native_view_host(native_view_ptr_);
+                return;
+            }
+            dock_mode_ = static_cast<int>(std::min<uint32_t>(cfg_.features_panel_dock, 2u));
+
+            if (!panel_hwnd_ || !IsWindow(panel_hwnd_)) {
+                create_panel_window();
+            } else {
+                sync_edits_from_cfg();
+                RECT cr{};
+                GetClientRect(panel_hwnd_, &cr);
+                layout_controls(std::max(120, static_cast<int>(cr.right - cr.left)));
+                reposition_edits();
+            }
+            if (panel_hwnd_ && IsWindow(panel_hwnd_)) {
+                apply_dock_geometry(true);
+                ShowWindow(panel_hwnd_, SW_SHOWNOACTIVATE);
+                SetWindowPos(panel_hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                InvalidateRect(panel_hwnd_, nullptr, FALSE);
+            }
+        } catch (...) {}
     }
 
     void hide() noexcept {
@@ -1990,7 +2006,15 @@ private:
     }
 
     // Zero-flicker offscreen double-buffered EDIT subclass (zero WM_ERASEBKGND flash on resize!)
-    static LRESULT CALLBACK buffered_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK buffered_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return buffered_edit_subclass_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT buffered_edit_subclass_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         auto orig = reinterpret_cast<WNDPROC>(GetPropW(hwnd, L"CSPTurboBufOrig"));
         if (!orig) return DefWindowProcW(hwnd, msg, wp, lp);
         if (msg == WM_NCDESTROY) {
@@ -4136,10 +4160,18 @@ private:
         }
     }
 
-    static LRESULT CALLBACK popup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK popup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return popup_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT popup_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<TurboFeaturesPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -4752,10 +4784,18 @@ private:
         RedrawWindow(panel_hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
-    static LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    static LRESULT CALLBACK panel_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return panel_wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT panel_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs ? cs->lpCreateParams : nullptr));
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         auto* self = reinterpret_cast<TurboFeaturesPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));

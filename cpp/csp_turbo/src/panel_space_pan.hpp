@@ -502,7 +502,7 @@ inline void PanelSpacePan::disarm(Slot& s, HWND hwnd, bool post_move) noexcept {
     }
     if (was) {
         notify_csp_cursor_changed();
-        if (post_move && hwnd) {
+        if (post_move && hwnd && IsWindow(hwnd)) {
             // Bring hover highlight back without the user moving the mouse.
             const POINT pt = cursor_client(hwnd);
             PostMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(static_cast<int16_t>(pt.x), static_cast<int16_t>(pt.y)));
@@ -511,7 +511,7 @@ inline void PanelSpacePan::disarm(Slot& s, HWND hwnd, bool post_move) noexcept {
 }
 
 inline void PanelSpacePan::clear_hover_once(Slot& s, HWND hwnd) noexcept {
-    if (s.st.hover_cleared) return;
+    if (s.st.hover_cleared || !hwnd || !IsWindow(hwnd)) return;
     s.st.hover_cleared = true;
     // Clears the panel's hover highlight / hides History's preview through its own WM_MOUSELEAVE code.
     const bool prev = s_sending_leave_;
@@ -521,6 +521,7 @@ inline void PanelSpacePan::clear_hover_once(Slot& s, HWND hwnd) noexcept {
 }
 
 inline void PanelSpacePan::begin_drag(Slot& s, HWND hwnd, int region, POINT pt, const PanHost& host) noexcept {
+    if (!host.regions || region < 0 || region >= host.count) return;
     const PanRegion& r = host.regions[region];
     if (host.on_begin) host.on_begin(host.ctx, hwnd, region);
     s.drag_py = r.pos_y;
@@ -562,7 +563,7 @@ inline void PanelSpacePan::refresh_at(POINT screen_pt, HWND only_for) noexcept {
         const HWND parent = GetParent(h);
         if (parent && find(parent)) panel = parent;
     }
-    if (!panel || (only_for && panel != only_for)) return;
+    if (!panel || (only_for && panel != only_for) || !IsWindow(h)) return;
     notify_csp_cursor_changed();
     // Send to the window under the point: a child EDIT forwards to its panel while Space is held,
     // or shows its own I-beam once Space is released.
@@ -664,7 +665,7 @@ inline bool PanelSpacePan::pre_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 consumed = true;
                 if (!(wp & MK_LBUTTON)) { end_drag(s, hwnd, &host, true); s.eat_up = false; break; }  // missed button-up
                 const int ri = region_of(s, host);
-                if (ri < 0) { end_drag(s, hwnd, &host, true); break; }                       // region vanished
+                if (ri < 0 || !host.regions || ri >= host.count) { end_drag(s, hwnd, &host, true); break; } // region vanished
                 const PanRegion& r = host.regions[ri];
                 const POINT cur{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
                 const int mx = r.pos_x ? std::max(0, r.max_x) * std::max(1, r.quantum_x) : 0;
@@ -753,7 +754,7 @@ inline bool PanelSpacePan::pre_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 }
 
 inline bool PanelSpacePan::child_forward(HWND child, HWND parent, UINT msg, WPARAM wp, LPARAM lp, LRESULT& out) noexcept {
-    if (!child || !parent || s_forwarding_) return false;
+    if (!child || !parent || s_forwarding_ || !IsWindow(child) || !IsWindow(parent)) return false;
     if (msg != WM_LBUTTONDOWN && msg != WM_LBUTTONDBLCLK && msg != WM_SETCURSOR && msg != WM_MOUSEMOVE) return false;
     if (!space_down()) return false;
     if (s_drag_hwnd_.load(std::memory_order_relaxed) != nullptr) return false;

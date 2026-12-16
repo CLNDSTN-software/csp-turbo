@@ -57,6 +57,7 @@
 #include "fps_render_details.hpp"
 #include "text_sink.hpp"
 #include "bug_report_log.hpp"
+#include "crash_shield.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1729,8 +1730,9 @@ static inline void gpu_vp_ov_list_add_lru(void** arr, uint32_t& cnt, uint32_t ca
         arr[cap - 1u] = p;
     }
 }
-struct GpuVpRulerSlot { void* self = nullptr; uint64_t last_rebuild_ms = 0ULL; bool deferred = false; };
+struct GpuVpRulerSlot { void* self = nullptr; uint64_t last_rebuild_ms = 0ULL; uint64_t model_gen = 0ULL; bool deferred = false; };
 static GpuVpRulerSlot           g_gpu_vp_ruler_slots[4]{};
+static std::atomic<uint64_t>    g_canvas_model_gen{1ULL};
 static thread_local bool        tl_gpu_vp_ruler_rebuilt = false;
 static thread_local GpuViewportFrameParams tl_gpu_vp{};
 static thread_local uint64_t               tl_gpu_vp_stamp_ms = 0ULL;
@@ -3011,6 +3013,61 @@ static IndirectHookPool*          g_hot_pool         = &g_hot_pool_storage;
 #define g_file_history   (*g_p_file_history)
 #define g_features_panel (*g_p_features_panel)
 
+static void log_init(const char* msg);
+
+static void register_pe_module_range(HMODULE hmod, const char* name) noexcept {
+    if (!hmod) return;
+    uint64_t base = reinterpret_cast<uint64_t>(hmod);
+    uint64_t end = base + 0x10000ULL;
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hmod);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+                reinterpret_cast<const uint8_t*>(hmod) + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.SizeOfImage > 0u) {
+                end = base + static_cast<uint64_t>(nt->OptionalHeader.SizeOfImage);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    register_crash_module_range(base, end, name);
+}
+
+static void __cdecl on_crash_shield_fault(
+    ShieldEngine /*eng*/,
+    const char*  eng_name,
+    uint32_t     exc_code,
+    uintptr_t    addr,
+    const char*  site,
+    bool         newly_tripped
+) noexcept {
+    bug_report::record_event(
+        bug_report::EvtSrc::Marker,
+        "CrashShield fault engine=%s site=%s code=0x%08X addr=0x%llX tripped=%d",
+        eng_name ? eng_name : "?",
+        site ? site : "?",
+        exc_code,
+        static_cast<unsigned long long>(addr),
+        newly_tripped ? 1 : 0
+    );
+    if (newly_tripped && exc_code != STATUS_STACK_OVERFLOW) {
+        char buf[256]{};
+        std::snprintf(
+            buf, sizeof(buf),
+            "[CSP-Turbo CrashShield] Fallback to Stock CSP for engine=%s at %s (exc=0x%08X).",
+            eng_name ? eng_name : "?", site ? site : "?", exc_code);
+        log_init(buf);
+    }
+}
+
+static void __cdecl on_emergency_crash_callback(uint32_t exc_code, HANDLE crash_file) noexcept {
+    (void)exc_code;
+    bug_report::dump_recent_events_emergency_noexcept(crash_file);
+    if (g_p_file_history) {
+        g_p_file_history->emergency_crash_flush_noexcept(crash_file);
+    }
+}
+
 static inline CommandBarGroupsConfig current_cmdbar_groups_cfg() noexcept {
     CommandBarGroupsConfig c{};
     c.enabled             = g_cfg.enabled && g_cfg_ext.exp_command_bar_groups && g_live_enabled.load(std::memory_order_relaxed);
@@ -3700,9 +3757,12 @@ struct ProfileThreadArgs {
 
 static DWORD WINAPI flight_recorder_proc(LPVOID) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    g_profiler.run_flight_recorder_loop(
-        g_ui_tid, g_stop_flusher, GetCurrentThreadId(), g_fast_canvas_pool.busy_flag_ptr()
-    );
+    install_thread_stack_guarantee(32768u);
+    seh_try_call([]() {
+        g_profiler.run_flight_recorder_loop(
+            g_ui_tid, g_stop_flusher, GetCurrentThreadId(), g_fast_canvas_pool.busy_flag_ptr()
+        );
+    });
     return 0;
 }
 
@@ -3946,7 +4006,26 @@ static void request_gp_configure_on_ui_thread() noexcept {
     }
 }
 
+static constexpr UINT kMsgFeaturesPanelAction = WM_APP + 0x55;
+static constexpr UINT kMsgHotReload           = WM_APP + 0x56;
+static constexpr UINT kMsgEmptyEyeRecheck     = WM_APP + 0x7A;
+static constexpr UINT kMsgReloadIniConfig     = WM_APP + 0x7B;
+static constexpr UINT kMsgApplyLiveToggle     = WM_APP + 0x7C;
+static constexpr UINT kMsgPollHudExpiry       = WM_APP + 0x7D;
+
 static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
+    const DWORD cur_tid = GetCurrentThreadId();
+    const DWORD ui_tid  = g_ui_tid.load(std::memory_order_relaxed);
+    const bool on_ui_thread = (ui_tid != 0 && cur_tid == ui_tid) ||
+                              (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed));
+    if (!on_ui_thread) {
+        HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
+        if (mh && IsWindow(mh) && GetWindowThreadProcessId(mh, nullptr) != cur_tid &&
+            PostMessageW(mh, kMsgApplyLiveToggle, new_state ? 1u : 0u, from_hotkey ? 1u : 0u)) {
+            return;
+        }
+    }
+    ScopedBusyOp toggle_busy(BusyOpBit::StockToggle);
     g_cfg.enabled = new_state;
     g_live_enabled.store(new_state, std::memory_order_release);
     g_stats.live_enabled.store(new_state, std::memory_order_relaxed);
@@ -3961,10 +4040,6 @@ static void apply_live_toggle(bool new_state, bool from_hotkey = false) {
     g_stats.comp_cache_entries.store(0, std::memory_order_relaxed);
     g_stats.render3d_cache_bytes.store(0, std::memory_order_relaxed);
     g_stats.render3d_cache_entries.store(0, std::memory_order_relaxed);
-    const DWORD cur_tid = GetCurrentThreadId();
-    const DWORD ui_tid  = g_ui_tid.load(std::memory_order_relaxed);
-    const bool on_ui_thread = (ui_tid != 0 && cur_tid == ui_tid) ||
-                              (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed));
     if (!new_state) {
         if (cur_tid == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
             // P0-3 teardown order: TimelineGpu.shutdown -> GpuPlayback.release_all -> CompositionHost.unmount_all
@@ -4012,8 +4087,20 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     const wchar_t* ini_path = resolve_ini_path();
     const uint64_t cur = get_file_mtime(ini_path);
     if (cur == 0 || cur == last_mtime) return;
+    if (!is_on_canvas_ui_thread()) {
+        HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
+        if (mh && IsWindow(mh) && GetWindowThreadProcessId(mh, nullptr) != GetCurrentThreadId() &&
+            PostMessageW(mh, kMsgReloadIniConfig, 0, 0)) {
+            last_mtime = cur;
+            return;
+        }
+    }
     last_mtime = cur;
     bug_report_apply_tunables();             // bug_report_* keys are read straight from the INI (no rebuild)
+    VersionAndTraceManager::load_crash_shield_config(ini_path);
+    CrashShieldRegistry::get().configure(
+        VersionAndTraceManager::s_cs_cfg.enabled,
+        VersionAndTraceManager::s_cs_cfg.trip_threshold);
 
     const TurboConfig fresh = load_config(ini_path);
     const bool prev_ini_enabled = g_cfg.enabled;
@@ -4224,10 +4311,6 @@ static void reload_runtime_config_if_changed(uint64_t& last_mtime) {
     }
 }
 
-static constexpr UINT kMsgFeaturesPanelAction = WM_APP + 0x55;
-static constexpr UINT kMsgHotReload           = WM_APP + 0x56;
-static constexpr UINT kMsgEmptyEyeRecheck     = WM_APP + 0x7A;
-
 struct PendingHotReload {
     HMODULE             mod = nullptr;
     CspTurboHotAttachFn fn_attach = nullptr;
@@ -4242,8 +4325,11 @@ static void request_hot_reload_from_ui() {
 }
 
 static bool stage_and_post_hot_reload(bool manual_trigger) {
-    if (bug_report::modal_active()) {
-        return false;                        // Bug Reports & Logs save dialog is open: never swap generations under it
+    if (bug_report::modal_active() || BusyOpTracker::hot_reload_blocked()) {
+        if (manual_trigger && !bug_report::modal_active()) {
+            g_hot_reload_requested.store(true, std::memory_order_release);
+        }
+        return false;                        // Save/stroke/modal/workspace/playback busy: never swap generations under it
     }
     if (g_hot_reload_in_flight.exchange(true, std::memory_order_acq_rel)) {
         return false;
@@ -4342,6 +4428,7 @@ static void request_features_panel_action(int action) noexcept {
 
 static DWORD WINAPI stats_flusher_proc(LPVOID) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    install_thread_stack_guarantee(32768u);
     uint64_t last_ini_mtime = get_file_mtime(resolve_ini_path());
     uint64_t last_dll_mtime = get_file_mtime(hot_reload_sec::core_src_path());
     uint64_t pending_dll_mtime = 0;
@@ -4358,6 +4445,7 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
     uint64_t last_dll_ms         = 0;
     uint64_t last_stats_ms       = 0;
     uint64_t last_idle_check_ms  = 0;
+    uint64_t last_uef_ms         = 0;
     uint64_t last_stats_sig      = 0;
     bool     posted_idle_reclaim = false;
 
@@ -4366,7 +4454,14 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
         const bool hud_active = g_playback_scrub.is_hud_visible(nullptr, g_cfg, g_cfg_ext);
         // Adaptive sleep: 50ms only while HUD pill expires, 100ms foreground idle, 500ms backgrounded (10x fewer wakeups!)
         Sleep(hud_active ? 50u : (is_fg ? 100u : 500u));
+        if (g_stop_flusher.load(std::memory_order_relaxed)) break;
         const uint64_t now = GetTickCount64();
+
+        seh_try_call([&]() {
+        if (now - last_uef_ms >= 2000ULL) {
+            last_uef_ms = now;
+            VersionAndTraceManager::ensure_uef_chained();
+        }
 
         if (!auto_opened_panel && g_cfg.features_panel_open_on_start &&
             !g_features_panel.is_native_registered() &&
@@ -4467,13 +4562,20 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
         (void)last_dll_ms;
 #endif
 
-        // v3.7.54: Always poll brief HUD pill expiry even when CSP is idle or Turbo is OFF,
-        // so "CSP-Turbo: ON / OFF" pills erase cleanly after 1.4s without moving the CSP window!
-        g_playback_scrub.poll_hud_expiry(
-            reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)),
-            now,
-            false
-        );
+        // v3.7.54: Poll brief HUD pill expiry on the UI thread even when CSP is idle or Turbo is OFF,
+        // so "CSP-Turbo: ON / OFF" pills erase cleanly after 1.4s without touching HWNDs off-thread!
+        if (g_playback_scrub.has_expired_hud_peek(now)) {
+            HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
+            if (mh && IsWindow(mh)) {
+                PostMessageW(mh, kMsgPollHudExpiry, 0, 0);
+            } else {
+                g_playback_scrub.poll_hud_expiry(
+                    reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)),
+                    now,
+                    false
+                );
+            }
+        }
 
         const uint64_t ini_interval_ms = is_fg ? 1000ULL : 2500ULL;
         if (now - last_ini_ms >= ini_interval_ms) {
@@ -4532,6 +4634,7 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
                 write_stats_snapshot(paths::stats_path(), g_stats, g_active_gen_cb.version_str ? g_active_gen_cb.version_str : kTurboVersionStr);
             }
         }
+        });
     }
     return 0;
 }
@@ -4830,34 +4933,48 @@ static void __fastcall detour_pw_block_render(PWBlockRender* br) {
 static void* __fastcall detour_swap_compress(
     void* self, void* dst, uint32_t* dst_len_inout, const void* src, uint32_t src_len
 ) {
+    ScopedHookBreadcrumb bc("PWZLibSwapCompressor::Compress");
+    void* fast_ret = nullptr;
+    bool fast_ok = false;
     if (g_live_enabled.load(std::memory_order_relaxed) &&
         self && dst && dst_len_inout && src && src_len >= 64u) {
-        void* zlib_ctx = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + 8);
-        if (zlib_ctx != nullptr && g_cfg_ext.exp_swap_fast_zlib) {
-            const uint32_t cap = *dst_len_inout;
-            // v3.7.2+ Fast RFC-1950 Swap/Undo Zlib (100% standard RFC-1950 zlib readable by stock CSP!)
-            const uint32_t written = swap_fast_zlib_compress_framed(
-                reinterpret_cast<const uint8_t*>(src), src_len,
-                reinterpret_cast<uint8_t*>(dst), cap
-            );
-            if (written > 0 && written <= cap) {
-                *dst_len_inout = written;
-                g_swap_fast_zlib_calls.fetch_add(1, std::memory_order_relaxed);
-                g_swap_fast_zlib_raw_bytes.fetch_add(src_len, std::memory_order_relaxed);
-                g_swap_fast_zlib_comp_bytes.fetch_add(written, std::memory_order_relaxed);
-                return dst;
+        crash_shield_call(ShieldEngine::FileIoSqlite, "SwapCompress", [&]() {
+            void* zlib_ctx = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + 8);
+            if (zlib_ctx != nullptr && g_cfg_ext.exp_swap_fast_zlib) {
+                const uint32_t cap = *dst_len_inout;
+                // v3.7.2+ Fast RFC-1950 Swap/Undo Zlib (100% standard RFC-1950 zlib readable by stock CSP!)
+                const uint32_t written = swap_fast_zlib_compress_framed(
+                    reinterpret_cast<const uint8_t*>(src), src_len,
+                    reinterpret_cast<uint8_t*>(dst), cap
+                );
+                if (written > 0 && written <= cap) {
+                    *dst_len_inout = written;
+                    g_swap_fast_zlib_calls.fetch_add(1, std::memory_order_relaxed);
+                    g_swap_fast_zlib_raw_bytes.fetch_add(src_len, std::memory_order_relaxed);
+                    g_swap_fast_zlib_comp_bytes.fetch_add(written, std::memory_order_relaxed);
+                    fast_ret = dst;
+                    fast_ok = true;
+                }
             }
-        }
+        });
+        if (fast_ok) return fast_ret;
     }
     return g_orig_swap_compress(self, dst, dst_len_inout, src, src_len);
 }
 
 static void __fastcall detour_swap_decompress(void* self, void* dst, uint32_t dst_len, const void* src) {
-    if (self && dst && src && swap_lz4_is_framed(reinterpret_cast<const uint8_t*>(src))) {
-        if (swap_lz4_decompress_framed(reinterpret_cast<const uint8_t*>(src), reinterpret_cast<uint8_t*>(dst), dst_len)) {
-            if (g_cfg.enable_stats) g_stats.swap_lz4_decompress_calls.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
+    ScopedHookBreadcrumb bc("PWZLibSwapCompressor::Decompress");
+    bool fast_ok = false;
+    if (self && dst && src) {
+        crash_shield_call(ShieldEngine::FileIoSqlite, "SwapDecompress", [&]() {
+            if (swap_lz4_is_framed(reinterpret_cast<const uint8_t*>(src))) {
+                if (swap_lz4_decompress_framed(reinterpret_cast<const uint8_t*>(src), reinterpret_cast<uint8_t*>(dst), dst_len)) {
+                    if (g_cfg.enable_stats) g_stats.swap_lz4_decompress_calls.fetch_add(1, std::memory_order_relaxed);
+                    fast_ok = true;
+                }
+            }
+        });
+        if (fast_ok) return;
     }
     if (g_cfg.enable_stats) g_stats.swap_zlib_decompress_passthrough.fetch_add(1, std::memory_order_relaxed);
     g_orig_swap_decompress(self, dst, dst_len, src);
@@ -5039,8 +5156,9 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
         g_comp_cache.clear();
         g_stats.direct_reject_mask.store(0, std::memory_order_relaxed);
     }
-    const PlayStartTraceCtx prev = tl_play_start;
-    tl_play_start = PlayStartTraceCtx{};
+    ScopedBusyOp busy_play(BusyOpBit::Playback);
+    ScopedHookBreadcrumb bc("PlayStartCmd");
+    ScopedTlsAssign<PlayStartTraceCtx> play_ctx_guard(tl_play_start, PlayStartTraceCtx{});
     tl_play_start.active     = true;
     tl_play_start.clear_flag = clear_precache;
     LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
@@ -5052,6 +5170,17 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
             g_gpu_playback.release_all(g_d3d11_presenter, false);
         }
         BoostSharedPtr mgr_ren_sp{ nullptr, nullptr };
+        struct ScopedSpDtor {
+            BoostSharedPtr& sp;
+            ~ScopedSpDtor() noexcept {
+                if (sp.ptr || sp.ctrl) {
+                    using SpDtorFn = void(__fastcall*)(BoostSharedPtr*);
+                    if (auto fn_dtor = g_sym_table.helper_fn<SpDtorFn>("SharedPtr::Dtor")) {
+                        fn_dtor(&sp);
+                    }
+                }
+            }
+        } mgr_sp_guard{ mgr_ren_sp };
         void* fallback_ren = g_last_precache_renderer.load(std::memory_order_acquire);
         if (g_live_enabled.load(std::memory_order_relaxed) &&
             resolve_renderer_from_play_mgr_seh(mgr, mgr_ren_sp) && mgr_ren_sp.ptr) {
@@ -5060,12 +5189,6 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
         auto gp_play_guard = g_live_enabled.load(std::memory_order_relaxed)
             ? g_gpu_playback.on_play_start(play_settings, g_d3d11_presenter, fallback_ren)
             : GpuPlaybackController::PlayStartGuard{};
-        if (mgr_ren_sp.ptr || mgr_ren_sp.ctrl) {
-            using SpDtorFn = void(__fastcall*)(BoostSharedPtr*);
-            if (auto fn_dtor = g_sym_table.helper_fn<SpDtorFn>("SharedPtr::Dtor")) {
-                fn_dtor(&mgr_ren_sp);
-            }
-        }
         ScopedPreRenderPoolWarm pool_warm(g_live_enabled.load(std::memory_order_relaxed));
         ret = g_orig_play_start_cmd(mgr, play_settings, clear_precache);
     }
@@ -5126,7 +5249,6 @@ static int32_t __fastcall detour_play_start_cmd(void* mgr, void* play_settings, 
             static_cast<unsigned long long>(g_play_start_stats.last_clear_caller_rva.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_play_start_stats.last_clear_caller2_rva.load(std::memory_order_relaxed)));
     }
-    tl_play_start = prev;
     return ret;
 }
 
@@ -5150,24 +5272,38 @@ static void __fastcall detour_timeline_player_tick(void* player) {
 }
 
 static void __fastcall detour_timeline_start(void* self, int32_t a2, int32_t a3, int32_t a4) {
+    ScopedBusyOp busy_play(BusyOpBit::Playback);
+    ScopedHookBreadcrumb bc("PWTimeLinePlayer::Start");
     const uint32_t off_tl   = g_csp_structs.tl_player_timeline;
     const uint32_t off_play = (off_tl == 0x28u) ? 0x08u : 0x18u;
     if (self) {
         g_playback_scrub.on_player_start(self);
-        void* tl = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + off_tl);
+        void* tl = nullptr;
+        seh_try_call([&]() {
+            tl = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + off_tl);
+        });
         if (tl) timeline_3d_state().set_active_timeline(tl);
     }
-    const auto loop_guard = g_live_enabled.load(std::memory_order_relaxed)
+    struct ScopedLoopOverride {
+        TimelineTempLoopEngine::SavedPlayerLoopState st;
+        ~ScopedLoopOverride() noexcept { g_temp_loop.end_player_override(st); }
+    } loop_guard{ g_live_enabled.load(std::memory_order_relaxed)
         ? g_temp_loop.begin_player_override(self, g_cfg, g_cfg_ext)
-        : TimelineTempLoopEngine::SavedPlayerLoopState{};
+        : TimelineTempLoopEngine::SavedPlayerLoopState{} };
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_timeline_timer && self) {
         void* timer_key = (off_tl == 0x28u) ? (reinterpret_cast<uint8_t*>(self) + 0x10) : self;
-        const bool was_playing = (*reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + off_play) == 1);
-        g_in_timeline_start = true;
-        g_orig_timeline_start(self, a2, a3, a4);
-        g_in_timeline_start = false;
-        g_temp_loop.end_player_override(loop_guard);
-        const bool now_playing = (*reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + off_play) == 1);
+        bool was_playing = false;
+        seh_try_call([&]() {
+            was_playing = (*reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + off_play) == 1);
+        });
+        {
+            ScopedTlsBool start_guard(g_in_timeline_start, true);
+            g_orig_timeline_start(self, a2, a3, a4);
+        }
+        bool now_playing = false;
+        seh_try_call([&]() {
+            now_playing = (*reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(self) + off_play) == 1);
+        });
         if (!was_playing && now_playing) {
             playback_register_timer(timer_key);
         } else if (was_playing && !now_playing) {
@@ -5176,7 +5312,6 @@ static void __fastcall detour_timeline_start(void* self, int32_t a2, int32_t a3,
         return;
     }
     g_orig_timeline_start(self, a2, a3, a4);
-    g_temp_loop.end_player_override(loop_guard);
 }
 
 static inline void ensure_tl_scroll_cache_helpers() noexcept {
@@ -5341,17 +5476,22 @@ static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
     // (including worker threads in copy_rect_simple_mt) NEVER falsely trips
     // is_active_brush_stroke(150ms), g_gpu_canvas_write_dirty, or RunningFileHistory!
     ScopedPureUiOverlayOp ui_op;
+    ScopedHookBreadcrumb bc("PWTimeLineTrackItemView::Draw");
     // Engine 83 PR 2 (P1-4): decide BEFORE Engine 80. While leased / harvesting, Engine 80 is bypassed (its
     // overscan render spoofs rc / sx / sy, which the live sample and the harvest must never see).
+    bool e83_handled = false;
     if (track_view && gc && g_live_enabled.load(std::memory_order_relaxed)) {
-        const Paint e83 = g_timeline_gpu.on_stock_draw(View::Clip, track_view);
-        if (e83 == Paint::Skip) return;
-        if (g_timeline_gpu.engaged()) {
-            // PR 3: CSP's own Draw (overscan-inflated under SEH __finally when a pan harvest is planned) + harvest.
-            g_timeline_gpu.run_engaged_draw(View::Clip, track_view, gc, g_orig_tl_track_clip_draw);
-            return;
-        }
+        crash_shield_call(ShieldEngine::GpuTimeline, "TlTrackDraw:E83", [&]() {
+            const Paint e83 = g_timeline_gpu.on_stock_draw(View::Clip, track_view);
+            if (e83 == Paint::Skip) {
+                e83_handled = true;
+            } else if (g_timeline_gpu.engaged()) {
+                e83_handled = true; // run_engaged_draw invokes g_orig_tl_track_clip_draw itself
+                g_timeline_gpu.run_engaged_draw(View::Clip, track_view, gc, g_orig_tl_track_clip_draw);
+            }
+        });
     }
+    if (e83_handled) return;
     if (track_view && gc &&
         g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_timeline_ui_turbo &&
@@ -5360,32 +5500,37 @@ static void __fastcall detour_tl_track_clip_draw(void* track_view, void* gc) {
         (g_stats.playback_active_timers.load(std::memory_order_relaxed) == 0) &&
         !g_playback_scrub.is_dragging() &&
         !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
-        ensure_tl_scroll_cache_helpers();
-        static constexpr TimelineOverscanScrollCache::ViewSpec kTrackSpec{
-            0x248u, 0x268u, 0x270u, 0x274u, 0x278u, 0x3A8u, true, false
-        };
-        if (g_tl_scroll_cache.try_draw(
+        bool e80_handled = false;
+        crash_shield_call(ShieldEngine::TimelineUi, "TlTrackDraw:E80", [&]() {
+            ensure_tl_scroll_cache_helpers();
+            static constexpr TimelineOverscanScrollCache::ViewSpec kTrackSpec{
+                0x248u, 0x268u, 0x270u, 0x274u, 0x278u, 0x3A8u, true, false
+            };
+            e80_handled = g_tl_scroll_cache.try_draw(
                 g_orig_tl_track_clip_draw, track_view, gc, kTrackSpec,
                 g_orig_pwoff_copy_rect, g_canvas_mt, g_fast_canvas_pool,
-                g_cfg.parallel_for_threads, g_stats)) {
-            return;
-        }
+                g_cfg.parallel_for_threads, g_stats);
+        });
+        if (e80_handled) return;
     }
     g_orig_tl_track_clip_draw(track_view, gc);
 }
 
 static void __fastcall detour_tl_ruler_draw(void* ruler_view, void* gc) {
     ScopedPureUiOverlayOp ui_op;
+    ScopedHookBreadcrumb bc("PWTimeControllBarView::Draw");
     bool handled = false;
     // Engine 83 PR 2 (P1-4): before Engine 80; Skip still runs the Temp Loop / active-timeline side effects below.
     if (ruler_view && gc && g_live_enabled.load(std::memory_order_relaxed)) {
-        const Paint e83 = g_timeline_gpu.on_stock_draw(View::Ruler, ruler_view);
-        if (e83 == Paint::Skip) {
-            handled = true;
-        } else if (g_timeline_gpu.engaged()) {
-            g_timeline_gpu.run_engaged_draw(View::Ruler, ruler_view, gc, g_orig_tl_ruler_draw);
-            handled = true;
-        }
+        crash_shield_call(ShieldEngine::GpuTimeline, "TlRulerDraw:E83", [&]() {
+            const Paint e83 = g_timeline_gpu.on_stock_draw(View::Ruler, ruler_view);
+            if (e83 == Paint::Skip) {
+                handled = true;
+            } else if (g_timeline_gpu.engaged()) {
+                handled = true;
+                g_timeline_gpu.run_engaged_draw(View::Ruler, ruler_view, gc, g_orig_tl_ruler_draw);
+            }
+        });
     }
     if (!handled && ruler_view && gc &&
         g_live_enabled.load(std::memory_order_relaxed) &&
@@ -5395,37 +5540,46 @@ static void __fastcall detour_tl_ruler_draw(void* ruler_view, void* gc) {
         (g_stats.playback_active_timers.load(std::memory_order_relaxed) == 0) &&
         !g_playback_scrub.is_dragging() &&
         !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
-        ensure_tl_scroll_cache_helpers();
-        static constexpr TimelineOverscanScrollCache::ViewSpec kRulerSpec{
-            0x248u, 0x260u, 0x268u, 0u, 0u, 0x318u, false, true
-        };
-        handled = g_tl_scroll_cache.try_draw(
-            g_orig_tl_ruler_draw, ruler_view, gc, kRulerSpec,
-            g_orig_pwoff_copy_rect, g_canvas_mt, g_fast_canvas_pool,
-            g_cfg.parallel_for_threads, g_stats);
+        crash_shield_call(ShieldEngine::TimelineUi, "TlRulerDraw:E80", [&]() {
+            ensure_tl_scroll_cache_helpers();
+            static constexpr TimelineOverscanScrollCache::ViewSpec kRulerSpec{
+                0x248u, 0x260u, 0x268u, 0u, 0u, 0x318u, false, true
+            };
+            handled = g_tl_scroll_cache.try_draw(
+                g_orig_tl_ruler_draw, ruler_view, gc, kRulerSpec,
+                g_orig_pwoff_copy_rect, g_canvas_mt, g_fast_canvas_pool,
+                g_cfg.parallel_for_threads, g_stats);
+        });
     }
     if (!handled) {
         g_orig_tl_ruler_draw(ruler_view, gc);
     }
     if (ruler_view && g_live_enabled.load(std::memory_order_relaxed)) {
-        g_temp_loop.on_ruler_draw(ruler_view, g_cfg, g_cfg_ext);
-        if (void* tl = g_temp_loop.get_ruler_timeline()) {
-            timeline_3d_state().set_active_timeline(tl);
-        }
+        crash_shield_call(ShieldEngine::TempLoop, "TlRulerDraw:TempLoop", [&]() {
+            g_temp_loop.on_ruler_draw(ruler_view, g_cfg, g_cfg_ext);
+            if (void* tl = g_temp_loop.get_ruler_timeline()) {
+                timeline_3d_state().set_active_timeline(tl);
+            }
+        });
     }
     if (ruler_view) {
-        g_tl_view_memory.on_ruler_draw_observe(ruler_view);
+        crash_shield_call(ShieldEngine::TimelineUi, "TlRulerDraw:ViewMem", [&]() {
+            g_tl_view_memory.on_ruler_draw_observe(ruler_view);
+        });
     }
 }
 
 static void __fastcall detour_tl_layout_draw(void* layout_view, void* gc) {
     ScopedPureUiOverlayOp ui_op;
+    ScopedHookBreadcrumb bc("PWTimeLineLayoutView::Draw");
     g_orig_tl_layout_draw(layout_view, gc);
     if (layout_view && g_live_enabled.load(std::memory_order_relaxed)) {
-        g_temp_loop.on_layout_draw(layout_view, g_cfg, g_cfg_ext);
-        if (void* tl = g_temp_loop.get_ruler_timeline()) {
-            timeline_3d_state().set_active_timeline(tl);
-        }
+        crash_shield_call(ShieldEngine::TempLoop, "TlLayoutDraw:TempLoop", [&]() {
+            g_temp_loop.on_layout_draw(layout_view, g_cfg, g_cfg_ext);
+            if (void* tl = g_temp_loop.get_ruler_timeline()) {
+                timeline_3d_state().set_active_timeline(tl);
+            }
+        });
     }
 }
 
@@ -5636,13 +5790,18 @@ static bool patch_ux_ms_dispose_slot(void** slot, void* new_fn) noexcept {
 }
 
 static int __fastcall detour_sqlite_open_v2(const char* filename, void** ppDb, int flags, const char* zVfs) {
+    ScopedHookBreadcrumb bc("sqlite3_open_v2");
     if ((flags & 1) == 0) {
-        // v2.6: Permanently exclude any writable DB from Engine 18 negative -journal caching!
-        g_winaccess_cache.mark_writable_db(filename);
+        crash_shield_call(ShieldEngine::FileIoSqlite, "SqliteOpen:MarkWritable", [&]() {
+            // v2.6: Permanently exclude any writable DB from Engine 18 negative -journal caching!
+            g_winaccess_cache.mark_writable_db(filename);
+        });
     }
     const int rc = g_orig_sqlite_open(filename, ppDb, flags, zVfs);
     if (rc == 0 && g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_sqlite_turbo && ppDb && *ppDb) {
-        g_sqlite_turbo.tune_opened_db(filename, *ppDb, flags, g_cfg, g_stats, g_in_db_chunk_open > 0, zVfs);
+        crash_shield_call(ShieldEngine::FileIoSqlite, "SqliteOpen:TuneDb", [&]() {
+            g_sqlite_turbo.tune_opened_db(filename, *ppDb, flags, g_cfg, g_stats, g_in_db_chunk_open > 0, zVfs);
+        });
     }
     return rc;
 }
@@ -5758,24 +5917,39 @@ static void __fastcall detour_gdi_text_render(
 // ============================================================================
 // ENGINE 12 DETOURS: Redundant ShowWindow Guard (0x141B50625) + WindowFromPoint Cache (0x141B45090)
 // ============================================================================
-static void __fastcall detour_show_window_inner(void* pw_win, int32_t visible) {
-    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_win32_ui_guards && pw_win) {
+static int try_show_window_inner_fast_pod(void* pw_win, int32_t visible) noexcept {
+    // Returns: 0 = call orig, 1 = return immediately, 2 = tail-shortcut done
+    __try {
         HWND hwnd = *reinterpret_cast<HWND*>(reinterpret_cast<uint8_t*>(pw_win) + 0xD0);
-        if (!hwnd) return;
+        if (!hwnd) return 1;
         const bool currently_visible = (IsWindowVisible(hwnd) != FALSE);
         if (visible == 0) {
             if (!currently_visible) {
                 if (g_cfg.enable_stats) g_stats.show_window_skipped.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return 1;
             }
         } else {
             const int32_t shown_once = *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(pw_win) + 0xD8);
-            if (currently_visible && shown_once != 0) {
+            if (currently_visible && shown_once != 0 && g_fn_show_window_tail != nullptr) {
                 *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(pw_win) + 0x124) = 0;
                 g_fn_show_window_tail(pw_win);
                 if (g_cfg.enable_stats) g_stats.show_window_skipped.fetch_add(1, std::memory_order_relaxed);
-                return;
+                return 2;
             }
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+static void __fastcall detour_show_window_inner(void* pw_win, int32_t visible) {
+    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.accel_win32_ui_guards && pw_win &&
+        !CrashShieldRegistry::get().is_tripped(ShieldEngine::UiInput)) {
+        const int action = try_show_window_inner_fast_pod(pw_win, visible);
+        if (action == 1 || action == 2) return;
+        if (action < 0) {
+            CrashShieldRegistry::get().record_fault(ShieldEngine::UiInput, 0xC0000005u, 0u, "ShowWindowInner");
         }
         g_win_pt_cache.invalidate();
     g_temp_loop.invalidate_screen_rect();
@@ -6034,11 +6208,12 @@ static void __fastcall detour_parallel_for(int32_t count, void* boost_fn) {
             ScopedParallelCtx pctx{ invoke, payload, t_in_composite_or_3d > 0, t_in_pure_ui_overlay_op > 0 };
             auto wrapped_invoke = [](void* p, int32_t idx) {
                 auto* ctx = reinterpret_cast<ScopedParallelCtx*>(p);
-                if (ctx->in_comp) ++t_in_composite_or_3d;
-                if (ctx->in_ov)   ++t_in_pure_ui_overlay_op;
+                struct ScopedOptDepth {
+                    int32_t* ptr;
+                    ScopedOptDepth(int32_t& r, bool on) noexcept : ptr(on ? &r : nullptr) { if (ptr) ++(*ptr); }
+                    ~ScopedOptDepth() noexcept { if (ptr && *ptr > 0) --(*ptr); }
+                } gd_c{ t_in_composite_or_3d, ctx->in_comp }, gd_o{ t_in_pure_ui_overlay_op, ctx->in_ov };
                 ctx->orig_invoke(ctx->orig_payload, idx);
-                if (ctx->in_ov)   --t_in_pure_ui_overlay_op;
-                if (ctx->in_comp) --t_in_composite_or_3d;
             };
             did_parallel = g_fast_canvas_pool.dispatch(count, wrapped_invoke, &pctx, eff_threads);
         } else {
@@ -6189,12 +6364,12 @@ static void __fastcall detour_render_precache_frame(void* sp_canvas_view, double
     }
     struct ScopedPreRender {
         ScopedPreRenderPoolWarm pool_warm{ g_live_enabled.load(std::memory_order_relaxed) };
+        ScopedBusyOp            busy_comp{ BusyOpBit::CompositeOr3D };
+        ScopedTlsDepth          comp_depth{ t_in_composite_or_3d };
         ScopedPreRender() noexcept {
             g_in_playback_prerender.fetch_add(1, std::memory_order_acq_rel);
-            ++t_in_composite_or_3d;
         }
         ~ScopedPreRender() noexcept {
-            --t_in_composite_or_3d;
             g_in_playback_prerender.fetch_sub(1, std::memory_order_release);
         }
     } guard;
@@ -6239,15 +6414,18 @@ static void __fastcall detour_composite_stack(
         // EnsureMask's renderer arg (verified 0x1425AC597 -> 0x1425B17FC): latched for Engine 82 PR 1C.
         g_gpu_playback.note_composite_renderer(renderer);
     }
-    ++t_in_composite_or_3d;
-    const bool prev_b8_zero = t_ren_b8_bc_zero;
+    ScopedBusyOp busy_comp(BusyOpBit::CompositeOr3D);
+    ScopedHookBreadcrumb bc("CompositeLayerStackIntoOffscreen");
+    ScopedTlsDepth comp_depth_guard(t_in_composite_or_3d);
+    bool b8_zero = false;
     if (renderer) {
-        const auto* ren = reinterpret_cast<const uint8_t*>(renderer);
-        t_ren_b8_bc_zero = (*reinterpret_cast<const uint32_t*>(ren + 0xB8) == 0u &&
-                            *reinterpret_cast<const uint32_t*>(ren + 0xBC) == 0u);
-    } else {
-        t_ren_b8_bc_zero = false;
+        seh_try_call([&]() {
+            const auto* ren = reinterpret_cast<const uint8_t*>(renderer);
+            b8_zero = (*reinterpret_cast<const uint32_t*>(ren + 0xB8) == 0u &&
+                       *reinterpret_cast<const uint32_t*>(ren + 0xBC) == 0u);
+        });
     }
+    ScopedTlsBool b8_guard(t_ren_b8_bc_zero, b8_zero);
     if (g_live_enabled.load(std::memory_order_relaxed) && t_e82_mat_bypass_composite_cache == 0 &&
         (g_cfg.accel_composite_cache || g_cfg.accel_direct_renderer)) {
         const bool is_root_comp = (tls_composite_stack_depth() == 0);
@@ -6273,19 +6451,13 @@ static void __fastcall detour_composite_stack(
             if (tile_hit) g_prerender_tile_hits.fetch_add(1, std::memory_order_relaxed);
             else          g_prerender_tile_misses.fetch_add(1, std::memory_order_relaxed);
         }
-        t_ren_b8_bc_zero = prev_b8_zero;
-        --t_in_composite_or_3d;
         return;
     }
-    int& t_depth = tls_composite_stack_depth();
-    ++t_depth;
+    ScopedTlsDepth stack_depth_guard(tls_composite_stack_depth());
     g_orig_composite_stack(
         renderer, sp_root_layer, tile_rect, dst_offscreen, base_offscreen, arg6, zoom,
         fill_bg, bg_color, arg10, arg11, arg12, arg13
     );
-    --t_depth;
-    t_ren_b8_bc_zero = prev_b8_zero;
-    --t_in_composite_or_3d;
 }
 
 // ============================================================================
@@ -7389,7 +7561,7 @@ static inline void flush_vblank_deferred_to_hwnd(HWND ch, bool is_vblank_flush) 
 }
 
 static inline void flush_ruler_ticks_to_hwnd(HWND ch, bool force_flush) noexcept {
-    if (!ch) return;
+    if (!ch || !IsWindow(ch)) return;
     static thread_local bool tl_flushing_ruler = false;
     if (tl_flushing_ruler) return;
     // v3.7.51 FIX: Never let Windows union top_rc + left_rc (or a hairline + canvas brush dab)
@@ -7397,64 +7569,62 @@ static inline void flush_ruler_ticks_to_hwnd(HWND ch, bool force_flush) noexcept
     // then repaint top_rc and left_rc as TWO separate synchronous tiny-strip RedrawWindow calls!
     if (::GetUpdateRect(ch, nullptr, FALSE)) {
         if (!force_flush) return;
-        tl_flushing_ruler = true;
+        ScopedTlsBool guard_ruler(tl_flushing_ruler, true);
         g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::UpdateWindow(ch);
-        tl_flushing_ruler = false;
     }
     RECT top_rc{}, left_rc{};
     bool got_top = false, got_left = false;
     if (g_ruler_tick_guard.take_pending(top_rc, got_top, left_rc, got_left)) {
-        tl_flushing_ruler = true;
-        if (got_top) {
+        ScopedTlsBool guard_ruler(tl_flushing_ruler, true);
+        if (got_top && IsWindow(ch)) {
             g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
             ::RedrawWindow(ch, &top_rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
         }
-        if (got_left) {
+        if (got_left && IsWindow(ch)) {
             g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
             ::RedrawWindow(ch, &left_rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
         }
-        tl_flushing_ruler = false;
     }
 }
 
 static inline void flush_chrome_strip_to_hwnd(HWND ch, bool force_flush) noexcept {
-    if (!ch) return;
+    if (!ch || !IsWindow(ch)) return;
     static thread_local bool tl_flushing_chrome = false;
     if (tl_flushing_chrome) return;
     if (::GetUpdateRect(ch, nullptr, FALSE)) {
         if (!force_flush) return;
-        tl_flushing_chrome = true;
+        ScopedTlsBool guard_chrome(tl_flushing_chrome, true);
         g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::UpdateWindow(ch);
-        tl_flushing_chrome = false;
     }
     RECT rc{};
     if (g_chrome_strip_guard.take_pending(rc)) {
-        tl_flushing_chrome = true;
-        g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
-        ::RedrawWindow(ch, &rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
-        tl_flushing_chrome = false;
+        ScopedTlsBool guard_chrome(tl_flushing_chrome, true);
+        if (IsWindow(ch)) {
+            g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
+            ::RedrawWindow(ch, &rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+        }
     }
 }
 
 static inline void flush_timeline_bbox_to_hwnd(HWND ch, bool force_flush) noexcept {
-    if (!ch) return;
+    if (!ch || !IsWindow(ch)) return;
     static thread_local bool tl_flushing_tl = false;
     if (tl_flushing_tl) return;
     if (::GetUpdateRect(ch, nullptr, FALSE)) {
         if (!force_flush) return;
-        tl_flushing_tl = true;
+        ScopedTlsBool guard_tl(tl_flushing_tl, true);
         g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
         ::UpdateWindow(ch);
-        tl_flushing_tl = false;
     }
     RECT rc{};
     if (g_timeline_bbox_guard.take_pending(rc)) {
-        tl_flushing_tl = true;
-        g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
-        ::RedrawWindow(ch, &rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
-        tl_flushing_tl = false;
+        ScopedTlsBool guard_tl(tl_flushing_tl, true);
+        if (IsWindow(ch)) {
+            g_pacer_wmpaint_entry_qpc.store(rb_qpc_now(), std::memory_order_relaxed);
+            ::RedrawWindow(ch, &rc, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+        }
     }
 }
 
@@ -7853,6 +8023,8 @@ static int32_t replay_deferred_shift_mouse_down(
 }
 
 static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* ev, void* a4) {
+    ScopedBusyOp busy_brush(BusyOpBit::BrushStroke);
+    ScopedHookBreadcrumb bc("PWBrushTool::MouseDown");
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const bool slp_on  = live_on && g_cfg_ext.exp_shift_line_pressure;
     const bool can_defer = slp_on &&
@@ -7878,6 +8050,12 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
     if (slp_on) {
         shift_line_pressure_engine().on_csp_mouse_down(ctx);
     }
+    struct ScopedMouseDownEnd {
+        bool armed;
+        ~ScopedMouseDownEnd() noexcept {
+            if (armed) shift_line_pressure_engine().on_csp_mouse_down_end();
+        }
+    } md_end{ slp_on };
     g_empty_eye_stroke_notified.store(false, std::memory_order_release);
     timeline_3d_state().on_brush_mouse_down();
     if (live_on) g_fast_canvas_pool.set_brush_warm(true);
@@ -7885,14 +8063,12 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
     ensure_active_layer_ancestors_cached();
-    const uint64_t ret = g_orig_brush_mouse_down(self, ctx, ev, a4);
-    if (slp_on) {
-        shift_line_pressure_engine().on_csp_mouse_down_end();
-    }
-    return ret;
+    return g_orig_brush_mouse_down(self, ctx, ev, a4);
 }
 
 static uint64_t __fastcall detour_brush_mouse_drag(void* self, void* ctx, void* ev, void* a4) {
+    ScopedBusyOp busy_brush(BusyOpBit::BrushStroke);
+    ScopedHookBreadcrumb bc("PWBrushTool::MouseDrag");
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
     if (shift_line_pressure_engine().has_deferred()) {
@@ -7927,6 +8103,8 @@ static uint64_t __fastcall detour_brush_mouse_drag(void* self, void* ctx, void* 
 }
 
 static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev, void* a4) {
+    ScopedBusyOp busy_brush(BusyOpBit::BrushStroke);
+    ScopedHookBreadcrumb bc("PWBrushTool::MouseUp");
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
     const auto slp_cfg = current_shift_line_pressure_cfg(live_on);
     if (shift_line_pressure_engine().has_deferred()) {
@@ -7964,9 +8142,11 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
             up_sample.timestamp_ms = ev_patch.saved.timestamp_ms;
             shift_line_pressure_engine().on_mouse_up(up_sample);
 
-            ++t_in_raster_commit_depth;
-            const uint64_t ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
-            --t_in_raster_commit_depth;
+            uint64_t ret = 0ULL;
+            {
+                ScopedTlsDepth raster_depth(t_in_raster_commit_depth);
+                ret = g_orig_brush_mouse_up(self, ctx, ev, a4);
+            }
             shift_line_pressure_engine().on_csp_mouse_up_post(commit.canvas_model);
             g_fast_canvas_pool.set_brush_warm(false);
             timeline_3d_state().on_brush_mouse_up();
@@ -8049,20 +8229,27 @@ static void __fastcall detour_tool_mgr_update_cursor(void* tool_mgr, void* mouse
 static int32_t* __fastcall detour_tb_place_buttons(
     void* view, int32_t* out_size, const int32_t* layout_rc,
     int32_t btn_w, int32_t btn_h, int32_t apply, int32_t arg6
-) noexcept {
+) {
+    ScopedHookBreadcrumb bc("CommandBar::PlaceButtons");
     return g_cmdbar_groups.on_place_buttons(
         g_orig_tb_place_buttons, view, out_size, layout_rc, btn_w, btn_h, apply, arg6,
         current_cmdbar_groups_cfg());
 }
 
-static void __fastcall detour_tb_notify_changed(void* model, int32_t flag, int32_t set_idx) noexcept {
+static void __fastcall detour_tb_notify_changed(void* model, int32_t flag, int32_t set_idx) {
+    ScopedHookBreadcrumb bc("CommandBar::NotifyChanged");
     g_orig_tb_notify_changed(model, flag, set_idx);
-    g_cmdbar_groups.on_model_notify_changed_post(model, current_cmdbar_groups_cfg());
+    crash_shield_call(ShieldEngine::CommandBar, "CommandBar:NotifyChanged", [&]() {
+        g_cmdbar_groups.on_model_notify_changed_post(model, current_cmdbar_groups_cfg());
+    });
 }
 
-static void __fastcall detour_tb_save_default(void* model, int32_t only_if_dirty) noexcept {
+static void __fastcall detour_tb_save_default(void* model, int32_t only_if_dirty) {
+    ScopedHookBreadcrumb bc("CommandBar::SaveDefault");
     g_orig_tb_save_default(model, only_if_dirty);
-    g_cmdbar_groups.on_model_save_default_post(model, current_cmdbar_groups_cfg());
+    crash_shield_call(ShieldEngine::CommandBar, "CommandBar:SaveDefault", [&]() {
+        g_cmdbar_groups.on_model_save_default_post(model, current_cmdbar_groups_cfg());
+    });
 }
 
 static void __fastcall detour_set_param_slength(
@@ -8254,8 +8441,8 @@ static void __fastcall detour_tile_cursor_lock_current(void* cursor, void* offsc
 // Replaces exact 32-byte body (never calls trampoline!) to bump tile write gen
 // on every brush/fill/undo pixel write with ZERO overhead on read-only playback!
 // ============================================================================
-static void __fastcall detour_tile_unlock_write(uint8_t* te) {
-    if (te) {
+static void tile_unlock_write_bookkeeping_pod(uint8_t* te) noexcept {
+    __try {
         // Engine 39v4 (v3.7.47): Maintain O(1) TileCleanClearTable strictly BEFORE releasing
         // CSP's exclusive per-tile RW lock at [te+0x28] -> 100% linearizable, zero race!
         if (te == tl_clean_clear_te) {
@@ -8268,8 +8455,6 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
         }
         // v3.5.16 / v3.8.7: ONLY bump tile_write_gen on real user/tool writes OUTSIDE composite/3D
         // AND outside pure UI/Timeline/WM_PAINT offscreen repaints (including worker threads)!
-        // Lazy Vector/Text/Mipmap/3D writes and Timeline/UI offscreen paints never drift the
-        // write generation or falsely trip is_active_brush_stroke(150ms) during Timeline panning!
         const bool in_pure_ui_op =
             (t_in_pure_ui_overlay_op > 0) ||
             (g_in_parallel_for && g_in_pure_ui_overlay_op_active.load(std::memory_order_relaxed) > 0) ||
@@ -8279,10 +8464,6 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
                 (t_in_canvas_viewport_op > 0) ||
                 (g_in_parallel_for && g_in_canvas_viewport_op_active.load(std::memory_order_relaxed) > 0);
             const bool brush_down_now = timeline_3d_state().is_brush_down_active();
-            // Issue #93: doc_te_ranges_ contains strictly Level-0 document layer TileEntry[] arrays
-            // (never UI/Timeline/window_off/LOD1+ mipmaps), so a confirmed range hit is ALWAYS a real
-            // layer pixel write even when CSP writes via CompositeRect/CopyRectSimple/ClearRect/FillRect
-            // (which enter ScopedCanvasViewportOp).
             if (g_gpu_playback.is_doc_tile_confirmed(te) ||
                 (!in_vp_op && (g_gpu_playback.might_be_doc_tile(te) || brush_down_now))) {
                 g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
@@ -8308,9 +8489,25 @@ static void __fastcall detour_tile_unlock_write(uint8_t* te) {
             }
         }
         g_gpu_bicubic.on_tile_unlock_write(te);
-        g_fn_tb_unlock(te + 0x38);
-        g_fn_rw_unlock(te + 0x28);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        CrashShieldRegistry::get().record_fault(ShieldEngine::Compositor, 0xC0000005u, 0u, "TileEntry::UnlockWrite");
     }
+}
+
+static void unlock_tile_handles_finally_pod(uint8_t* te) noexcept {
+    __try {
+        if (g_fn_tb_unlock) g_fn_tb_unlock(te + 0x38);
+    } __finally {
+        if (g_fn_rw_unlock) g_fn_rw_unlock(te + 0x28);
+    }
+}
+
+static void __fastcall detour_tile_unlock_write(uint8_t* te) {
+    if (!te) return;
+    if (!CrashShieldRegistry::get().is_tripped(ShieldEngine::Compositor)) {
+        tile_unlock_write_bookkeeping_pod(te);
+    }
+    unlock_tile_handles_finally_pod(te);
 }
 
 // ============================================================================
@@ -8321,33 +8518,51 @@ static TurboConfig g_async_ini_pending_cfg{};
 static std::atomic<bool> g_async_ini_dirty{false};
 static TurboConfigExt    g_async_ini_pending_ext{};
 static std::atomic<bool> g_async_ini_running{false};
+static std::atomic<int32_t> g_async_ini_active{0};
 
 static DWORD WINAPI async_ini_save_proc(LPVOID) {
-    while (true) {
-        Sleep(120); // coalesce rapid checkbox/edit changes
-        if (!g_async_ini_dirty.exchange(false, std::memory_order_acq_rel)) {
-            g_async_ini_running.store(false, std::memory_order_release);
-            if (!g_async_ini_dirty.load(std::memory_order_acquire)) break;
-            if (g_async_ini_running.exchange(true, std::memory_order_acq_rel)) break;
-            continue;
+    struct ScopedAsyncActive {
+        ScopedAsyncActive() noexcept  { g_async_ini_active.fetch_add(1, std::memory_order_acq_rel); }
+        ~ScopedAsyncActive() noexcept { g_async_ini_active.fetch_sub(1, std::memory_order_acq_rel); }
+    } active_guard;
+    install_thread_stack_guarantee(32768u);
+    seh_try_call([]() {
+        while (!g_stop_flusher.load(std::memory_order_acquire) &&
+               !gp::g_vram_process_detaching.load(std::memory_order_acquire)) {
+            Sleep(120); // coalesce rapid checkbox/edit changes
+            if (g_stop_flusher.load(std::memory_order_acquire) ||
+                gp::g_vram_process_detaching.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (!g_async_ini_dirty.exchange(false, std::memory_order_acq_rel)) {
+                g_async_ini_running.store(false, std::memory_order_release);
+                if (!g_async_ini_dirty.load(std::memory_order_acquire)) break;
+                if (g_async_ini_running.exchange(true, std::memory_order_acq_rel)) break;
+                continue;
+            }
+            TurboConfig snap{};
+            TurboConfigExt snap_ext{};
+            {
+                std::lock_guard<std::mutex> lk(g_async_ini_mtx);
+                snap     = g_async_ini_pending_cfg;
+                snap_ext = g_async_ini_pending_ext;
+            }
+            save_config_to_ini(snap, paths::ini_primary_path(), &snap_ext);
+            if (_wcsicmp(paths::ini_primary_path(), paths::ini_fallback_path()) != 0 &&
+                GetFileAttributesW(paths::ini_fallback_path()) != INVALID_FILE_ATTRIBUTES) {
+                save_config_to_ini(snap, paths::ini_fallback_path(), &snap_ext);
+            }
         }
-        TurboConfig snap{};
-        TurboConfigExt snap_ext{};
-        {
-            std::lock_guard<std::mutex> lk(g_async_ini_mtx);
-            snap     = g_async_ini_pending_cfg;
-            snap_ext = g_async_ini_pending_ext;
-        }
-        save_config_to_ini(snap, paths::ini_primary_path(), &snap_ext);
-        if (_wcsicmp(paths::ini_primary_path(), paths::ini_fallback_path()) != 0 &&
-            GetFileAttributesW(paths::ini_fallback_path()) != INVALID_FILE_ATTRIBUTES) {
-            save_config_to_ini(snap, paths::ini_fallback_path(), &snap_ext);
-        }
-    }
+    });
+    g_async_ini_running.store(false, std::memory_order_release);
     return 0;
 }
 
 static void schedule_async_ini_save(const TurboConfig& cfg) {
+    if (g_stop_flusher.load(std::memory_order_acquire) ||
+        gp::g_vram_process_detaching.load(std::memory_order_acquire)) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_async_ini_mtx);
         g_async_ini_pending_cfg = cfg;
@@ -9252,9 +9467,13 @@ static void __fastcall detour_layer_mgr_set_cur(
 // FEATURE 4 DETOURS: Crash-Proof Running File History
 // ============================================================================
 static int32_t __fastcall detour_db_chunk_open(void* self, const void* pw_path, int32_t mode) {
+    ScopedHookBreadcrumb bc("PWDBSQLiteChunk::Open");
+    ScopedBusyOp busy_save(BusyOpBit::Save, mode == 0);
     bool is_user_write_save = false;
     if (g_live_enabled.load(std::memory_order_relaxed)) {
-        is_user_write_save = g_file_history.on_db_chunk_open_pre(self, pw_path, mode, g_cfg_ext.exp_fast_clip_save);
+        crash_shield_call(ShieldEngine::FileHistory, "DbChunkOpenPre", [&]() {
+            is_user_write_save = g_file_history.on_db_chunk_open_pre(self, pw_path, mode, g_cfg_ext.exp_fast_clip_save);
+        });
         // Issue #92: on real .clip write-saves (mode == 0) when CSP is near its MemCheck limit,
         // proactively shed Turbo's slab pool and composite cache headroom so CSP reads/writes tiles
         // without thrashing SWP_0 during Ctrl+S!
@@ -9273,16 +9492,18 @@ static int32_t __fastcall detour_db_chunk_open(void* self, const void* pw_path, 
             }
         }
     }
-    ++g_in_db_chunk_open;
-    const int32_t rc = g_orig_db_chunk_open(self, pw_path, mode);
-    --g_in_db_chunk_open;
-    return rc;
+    ScopedTlsDepth db_open_guard(reinterpret_cast<int32_t&>(g_in_db_chunk_open));
+    return g_orig_db_chunk_open(self, pw_path, mode);
 }
 
 static void __fastcall detour_db_chunk_close(void* self) {
+    ScopedHookBreadcrumb bc("PWDBSQLiteChunk::Close");
+    ScopedBusyOp busy_save(BusyOpBit::Save);
     g_orig_db_chunk_close(self);
     if (g_live_enabled.load(std::memory_order_relaxed)) {
-        g_file_history.on_db_chunk_close_post(self);
+        crash_shield_call(ShieldEngine::FileHistory, "DbChunkClosePost", [&]() {
+            g_file_history.on_db_chunk_close_post(self);
+        });
     }
 }
 
@@ -9484,17 +9705,28 @@ static void* __fastcall detour_stack_erase_range(
 }
 
 static void __fastcall detour_canvas_model_dtor(void* canvas_model) {
+    ScopedHookBreadcrumb bc("PWCanvasModel::~PWCanvasModel");
+    g_canvas_model_gen.fetch_add(1, std::memory_order_release);
+    for (auto& s : g_gpu_vp_ruler_slots) {
+        s.self = nullptr;
+        s.last_rebuild_ms = 0ULL;
+        s.model_gen = 0ULL;
+        s.deferred = false;
+    }
     clear_gpu_vp_ov_tracking();
-    g_smart_fill.commit_and_clear_session(false);
-    g_guide_layer_cache.bump_epoch();
     void* expected = canvas_model;
     g_last_canvas_model.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-    g_redo_recovery.on_canvas_dtor(canvas_model);
-    g_temp_loop.on_canvas_model_destroyed(canvas_model);
-    g_tl_view_memory.on_canvas_model_destroyed(canvas_model);
-    shift_line_pressure_engine().on_canvas_model_destroyed(canvas_model);
-    g_gpu_playback.on_canvas_model_destroyed(canvas_model, g_d3d11_presenter);
-    if (g_p_file_history) g_p_file_history->on_canvas_model_destroyed(canvas_model);
+    seh_try_call([&]() {
+        g_smart_fill.commit_and_clear_session(false);
+        g_guide_layer_cache.bump_epoch();
+        g_redo_recovery.on_canvas_dtor(canvas_model);
+        g_playback_scrub.on_canvas_model_destroyed(canvas_model);
+        g_temp_loop.on_canvas_model_destroyed(canvas_model);
+        g_tl_view_memory.on_canvas_model_destroyed(canvas_model);
+        shift_line_pressure_engine().on_canvas_model_destroyed(canvas_model);
+        g_gpu_playback.on_canvas_model_destroyed(canvas_model, g_d3d11_presenter);
+        if (g_p_file_history) g_p_file_history->on_canvas_model_destroyed(canvas_model);
+    });
     g_orig_canvas_model_dtor(canvas_model);
 }
 
@@ -10217,6 +10449,7 @@ static void gen_cb_on_deactivate() {
     shift_line_pressure_engine().disarm_replay_shift_gate();
     flush_wave_b_stats_log(true);
     VersionAndTraceManager::uninstall_crash_handlers();
+    VersionAndTraceManager::clear_emergency_crash_callbacks();
     if (g_ux_ms_dispose_slot && g_orig_ux_ms_dispose) {
         patch_ux_ms_dispose_slot(g_ux_ms_dispose_slot, reinterpret_cast<void*>(g_orig_ux_ms_dispose));
         g_ux_ms_dispose_slot = nullptr;
@@ -10264,11 +10497,40 @@ static int invoke_hot_attach_seh(CspTurboHotAttachFn fn, HotReloadHostContext* c
     }
 }
 
+static constexpr UINT_PTR kTimerHotReloadDefer = 0x7E01u;
+static PendingHotReload*  g_deferred_hot_reload = nullptr;
+static uint32_t           g_deferred_hot_reload_tries = 0u;
+
+static void abort_pending_hot_reload(PendingHotReload* pending, const char* reason_tag) noexcept {
+    if (!pending) return;
+    hot_reload_sec::log_hot_reload_event(
+        reason_tag ? reason_tag : "HOT_ATTACH_DEFER_TIMEOUT",
+        pending->gen, pending->size_bytes, pending->sha256_hex, pending->shadow_path);
+    if (pending->mod) FreeLibrary(pending->mod);
+    if (pending->shadow_path[0]) DeleteFileW(pending->shadow_path);
+    delete pending;
+    g_hot_reload_in_flight.store(false, std::memory_order_release);
+}
+
 static void do_hot_reload_on_ui_thread(PendingHotReload* pending) {
     if (!pending) {
         g_hot_reload_in_flight.store(false, std::memory_order_release);
         return;
     }
+    if (BusyOpTracker::hot_reload_blocked() || bug_report::modal_active()) {
+        HWND mh = g_ui_panel_msg_hwnd.load(std::memory_order_acquire);
+        if (mh && IsWindow(mh) && g_deferred_hot_reload_tries < 100u && g_deferred_hot_reload == nullptr) {
+            g_deferred_hot_reload = pending;
+            ++g_deferred_hot_reload_tries;
+            SetTimer(mh, kTimerHotReloadDefer, 50u, nullptr);
+            return;
+        }
+        g_deferred_hot_reload_tries = 0u;
+        abort_pending_hot_reload(pending, "HOT_RELOAD_DEFERRED_TIMEOUT");
+        return;
+    }
+    g_deferred_hot_reload_tries = 0u;
+    ScopedBusyOp busy_hr(BusyOpBit::HotReload);
 
     // Pause active generation's pacer & free its local tile cache before swapping hooks
     if (g_active_gen_cb.on_deactivate) {
@@ -10336,10 +10598,48 @@ static_assert(kMsgHotReload != ToolPropertyRebuildCoalescer::kMsgFlushToolOptReb
 static_assert(kMsgHotReload != SmoothViewportEngine::kMsgSmoothTick, "WM_APP collision: HotReload vs SmoothTick");
 static_assert(ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild != SmoothViewportEngine::kMsgSmoothTick, "WM_APP collision: FlushToolOptRebuild vs SmoothTick");
 static_assert(ToolPropertyRebuildCoalescer::kMsgFlushToolOptRebuild != kMsgEmptyEyeRecheck, "WM_APP collision: FlushToolOptRebuild vs EmptyEyeRecheck");
+static_assert(kMsgReloadIniConfig != kMsgHotReload && kMsgReloadIniConfig != kMsgApplyLiveToggle && kMsgApplyLiveToggle != kMsgPollHudExpiry && kMsgPollHudExpiry != kMsgEmptyEyeRecheck, "WM_APP collision: ReloadIni/ApplyToggle/PollHud");
 
-static LRESULT CALLBACK ui_panel_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+static LRESULT ui_panel_msg_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+static LRESULT CALLBACK ui_panel_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+    try {
+        return ui_panel_msg_wnd_proc_impl(hwnd, msg, wp, lp);
+    } catch (...) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static LRESULT ui_panel_msg_wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == kMsgHotReload) {
         do_hot_reload_on_ui_thread(reinterpret_cast<PendingHotReload*>(lp));
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kTimerHotReloadDefer) {
+        KillTimer(hwnd, kTimerHotReloadDefer);
+        PendingHotReload* pending = g_deferred_hot_reload;
+        g_deferred_hot_reload = nullptr;
+        if (pending) {
+            do_hot_reload_on_ui_thread(pending);
+        } else {
+            g_hot_reload_in_flight.store(false, std::memory_order_release);
+        }
+        return 0;
+    }
+    if (msg == kMsgReloadIniConfig) {
+        uint64_t forced_mtime = 0ULL;
+        reload_runtime_config_if_changed(forced_mtime);
+        return 0;
+    }
+    if (msg == kMsgApplyLiveToggle) {
+        apply_live_toggle(wp != 0u, lp != 0);
+        return 0;
+    }
+    if (msg == kMsgPollHudExpiry) {
+        g_playback_scrub.poll_hud_expiry(
+            reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed)),
+            GetTickCount64(),
+            false);
         return 0;
     }
     if (msg == kMsgFeaturesPanelAction) {
@@ -10370,7 +10670,9 @@ static LRESULT CALLBACK ui_panel_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LP
         return 0;
     }
     if (msg == WM_ENDSESSION || msg == WM_QUERYENDSESSION) {
-        g_file_history.mark_clean_exit_fast();
+        if (!FatalCrashLatch::is_fatal_crash_cross_gen()) {
+            g_file_history.mark_clean_exit_fast();
+        }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -10502,7 +10804,7 @@ static void __fastcall detour_canvas_set_rot(
 // ============================================================================
 // Reset rotation to 0 through the same hooked SetRotationCore path CSP's own DoubleClick uses
 // (0x31581D0 -> 0x2AEA6A0), so Smooth zoom and rotate glides it and OFF snaps it.
-static void rot_dtap_reset_to_zero(const BoostSharedPtr& view) noexcept {
+static void rot_dtap_reset_to_zero(const BoostSharedPtr& view) {
     if (!view.ptr) return;
     g_rot_dtap_reset_view = view.ptr;
     const double cur = g_smooth_viewport.current_rotation_deg(&view);
@@ -10512,9 +10814,8 @@ static void rot_dtap_reset_to_zero(const BoostSharedPtr& view) noexcept {
     }
     BoostSharedPtr tmp = view;
     RTDynamicCastVtableCache::sp_addref(tmp.ctrl); // SetRotationCore consumes its by-value shared_ptr
-    g_rot_dtap_in_reset = true;
+    ScopedTlsBool reset_guard(g_rot_dtap_in_reset, true);
     detour_canvas_set_rot(&tmp, 0.0, 0);
-    g_rot_dtap_in_reset = false;
     rot_dtap_log("reset to 0", cur);
 }
 
@@ -10573,7 +10874,9 @@ static void __fastcall detour_rotate_tool_drag(
 }
 
 static void __cdecl on_process_atexit() {
-    g_file_history.mark_clean_exit_fast();
+    if (!FatalCrashLatch::is_fatal_crash_cross_gen()) {
+        g_file_history.mark_clean_exit_fast();
+    }
     g_gpu_playback.stop_preplan_worker_for_exit();
     g_empty_eye_msg.destroy();
 }
@@ -10716,11 +11019,9 @@ static int32_t __fastcall detour_resample_rect(
     int32_t       flip_x,
     int32_t       flip_y
 ) {
-    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_bicubic_resample_avx2) {
-        // Gate Engine 81c GPU offload strictly to multi-frame PlayStartCmd pre-renders where
-        // persistent VRAM uploads amortize across dozens/hundreds of frames! Interactive pan/zoom,
-        // drawing, and single-frame repaints run lock-free on 6-thread AVX2 Engine 81b (avoiding
-        // cold-VRAM uploads after zoom mipmap switches, P8 GPU latency, and ParallelFor mutex stalls).
+    ScopedHookBreadcrumb bc("PWOffscreen::ResampleRect");
+    if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_bicubic_resample_avx2 &&
+        !CrashShieldRegistry::get().is_tripped(ShieldEngine::Resamplers)) {
         GpuBicubicResampleEngine* gpu_eng = nullptr;
         if (g_cfg_ext.exp_gpu_bicubic_resample) {
             if (g_in_playback_prerender.load(std::memory_order_relaxed) > 0) {
@@ -10729,11 +11030,17 @@ static int32_t __fastcall detour_resample_rect(
                 g_gpu_bicubic.bypass_interactive.fetch_add(1, std::memory_order_relaxed);
             }
         }
-        g_resample_pool.ensure_init(0, true, 1500u, false);
-        return g_resample_rect.resample_rect(
-            g_orig_resample_rect, &g_resample_pool, self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y,
-            g_cfg.enable_stats, gpu_eng
-        );
+        bool pool_ok = false;
+        crash_shield_call(ShieldEngine::Resamplers, "ResampleRect:PoolInit", [&]() {
+            g_resample_pool.ensure_init(0, true, 1500u, false);
+            pool_ok = true;
+        });
+        if (pool_ok) {
+            return g_resample_rect.resample_rect(
+                g_orig_resample_rect, &g_resample_pool, self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y,
+                g_cfg.enable_stats, gpu_eng
+            );
+        }
     }
     return g_orig_resample_rect(self, dst_bounds_d, dst_clip_rect, mode, flip_x, flip_y);
 }
@@ -10796,21 +11103,22 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
     int32_t        mode_flag,
     void*          progress_sp
 ) {
-    ++t_in_composite_or_3d;
+    ScopedBusyOp busy_3d(BusyOpBit::CompositeOr3D);
+    ScopedHookBreadcrumb bc("Render3DToOffscreen");
+    ScopedTlsDepth comp_depth(t_in_composite_or_3d);
+    void* dst_off_peek = nullptr;
+    seh_try_call([&]() {
+        if (dst_off_sp) dst_off_peek = *dst_off_sp;
+    });
     // Always weak-track active 3D PWOffscreen*s so "Refresh Canvas Render Now" can invalidate them!
-    if (dst_off_sp && *dst_off_sp) {
-        g_render3d_cache.track_3d_offscreen_weak(dst_off_sp);
+    if (dst_off_sp && dst_off_peek) {
+        crash_shield_call(ShieldEngine::Gl3D, "Render3D:TrackWeak", [&]() {
+            g_render3d_cache.track_3d_offscreen_weak(dst_off_sp);
+        });
     }
     const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
-    // E82 canonical 3D (canonical design Section 3.4): every canonical EnsureRendered (snapped, phase-class or probe)
-    // bypasses the Engine 51 RAM cache (CanonDriver packs those tiles itself: no double pack + LZ4). A phase-locked strip
-    // or probe render arms pose3d::t_canon_snap; for the matching layer's call the 3D camera translation is shifted in
-    // detour_cam3d_extract_2d_similarity. offset_xy stays untouched (CSP only truncates it into the write rect), so
-    // dst_rect stays tile-aligned and the Engine 38 macro-tile scope stays armed for snapped strips.
     const bool canon_cam    = pose3d::canon_snap_match(layer_sp);
     const bool canon_render = pose3d::t_canon_snap.in_canon_render;
-    // v3.5.50 Engine 32v2 (Hybrid 3D Stage 1): Keep hot-reloaded GL state shadow synced with live config,
-    // verify GLEW .bss hook integrity in 1 cycle, and reset per-frame scalar cache on every 3D render!
     GlStateShadowTurbo::update_config(
         live_on && g_cfg.accel_gl_state_shadow,
         live_on && g_cfg.accel_gl_readpixels_flush,
@@ -10819,62 +11127,57 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
     if (live_on && g_cfg.accel_gl_state_shadow) {
         GlStateShadowTurbo::on_3d_render_begin();
     }
-    // Engine 51v4: Compatible with Engine 32v2 (which resets per-frame GL scalars, re-verifies
-    // GLEW .bss hooks, and never skips wglMakeCurrent). Previously gated off whenever
-    // accel_gl_state_shadow=1, leaving 3D tile caching completely disabled under default config!
     const bool use_r3d_cache = live_on && g_cfg_ext.exp_render3d_tile_cache && !canon_render; // never for canonical renders
     Render3DLayerTileCache::CallContext r3d_ctx;
-    if (use_r3d_cache && dst_off_sp && *dst_off_sp) {
-        const bool is_playing =
-            (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) ||
-            (g_in_playback_prerender.load(std::memory_order_relaxed) > 0);
-        const bool active_pure_raster = g_comp_cache.is_active_layer_pure_tile_backed_seh();
-        g_render3d_cache.pre_pass(
-            layer_sp, scene_sp, dst_off_sp, dirty_rect, offset_xy,
-            scale, render_id, mode_flag, is_playing,
-            &g_fast_canvas_pool, g_cfg.parallel_for_threads,
-            r3d_ctx, g_stats, g_cfg.enable_stats, active_pure_raster
-        );
+    if (use_r3d_cache && dst_off_sp && dst_off_peek) {
+        crash_shield_call(ShieldEngine::Gl3D, "Render3D:PrePass", [&]() {
+            const bool is_playing =
+                (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0) ||
+                (g_in_playback_prerender.load(std::memory_order_relaxed) > 0);
+            const bool active_pure_raster = g_comp_cache.is_active_layer_pure_tile_backed_seh();
+            g_render3d_cache.pre_pass(
+                layer_sp, scene_sp, dst_off_sp, dirty_rect, offset_xy,
+                scale, render_id, mode_flag, is_playing,
+                &g_fast_canvas_pool, g_cfg.parallel_for_threads,
+                r3d_ctx, g_stats, g_cfg.enable_stats, active_pure_raster
+            );
+        });
     }
 
-    // v3.5.48 Engine 51v4 Zero-OpenGL Fast Return:
-    // If every tile in dirty_rect is already valid (or 100% hit from RAM cache), pass render_id=-1
-    // to stock 0x1425D6020 -> cmp r15d, -1 at 0x1425D60B4 jumps directly to 0x1425D6AF6 (exact stock
-    // shared_ptr release epilogue), skipping 100% of wglMakeCurrent, OpenGL draws, and glReadPixels!
     if (r3d_ctx.all_tiles_valid) {
         if (g_cfg.enable_stats) {
             g_stats.macro3d_skipped_valid.fetch_add(1, std::memory_order_relaxed);
         }
-        const uint64_t ret_fast = g_orig_render3d_offscreen(
+        return g_orig_render3d_offscreen(
             layer_sp, scene_sp, dst_off_sp, dirty_rect, offset_xy, a6, scale, -1, mode_flag, progress_sp
         );
-        --t_in_composite_or_3d;
-        return ret_fast;
     }
 
-    const auto prev = MacroTile3DRenderer::tl_scope_;
+    ScopedTlsAssign<MacroTile3DRenderer::ThreadScope> macro_scope_guard(
+        MacroTile3DRenderer::tl_scope_, MacroTile3DRenderer::tl_scope_);
     // Pure stock passthrough when both experimental 3D engines (E38 macro-tile & E51 tile cache) are OFF!
-    if (live_on && (g_cfg.accel_3d_macro_tile || use_r3d_cache) && dst_off_sp && *dst_off_sp) {
+    if (live_on && (g_cfg.accel_3d_macro_tile || use_r3d_cache) && dst_off_sp && dst_off_peek) {
         MacroTile3DRenderer::ThreadScope sc{};
         sc.armed             = true; // E82 canonical 3D: offset_xy untouched -> tile-aligned, batching stays on
         sc.enable_macro_tile = g_cfg.accel_3d_macro_tile;
         sc.holds_fbo_mutex   = true; // 0x1425D60F2 acquires 0x1455B17F0 mutex BEFORE 0x1433EBF00!
         sc.check_tile_valid  = true;
-        sc.dst_offscreen     = *dst_off_sp;
+        sc.dst_offscreen     = dst_off_peek;
         sc.scale             = scale;
-        if (offset_xy) {
-            const double ox = offset_xy[0];
-            const double oy = offset_xy[1];
-            const int32_t ix = static_cast<int32_t>(ox);
-            const int32_t iy = static_cast<int32_t>(oy);
-            sc.offset_exact = (static_cast<double>(ix) == ox && static_cast<double>(iy) == oy);
-            sc.off_x = ix;
-            sc.off_y = iy;
-        }
+        seh_try_call([&]() {
+            if (offset_xy) {
+                const double ox = offset_xy[0];
+                const double oy = offset_xy[1];
+                const int32_t ix = static_cast<int32_t>(ox);
+                const int32_t iy = static_cast<int32_t>(oy);
+                sc.offset_exact = (static_cast<double>(ix) == ox && static_cast<double>(iy) == oy);
+                sc.off_x = ix;
+                sc.off_y = iy;
+            }
+        });
         MacroTile3DRenderer::tl_scope_ = sc;
     }
-    const bool prev_in_r3d_off = MacroTile3DRenderer::tl_in_render3d_offscreen_;
-    MacroTile3DRenderer::tl_in_render3d_offscreen_ = true;
+    ScopedTlsBool in_r3d_guard(MacroTile3DRenderer::tl_in_render3d_offscreen_, true);
     MacroTile3DRenderer::tl_last_fbo_w_ = 0;
     MacroTile3DRenderer::tl_last_fbo_h_ = 0;
     const uint64_t prev_stock_tiles = g_stats.macro3d_stock_tiles.load(std::memory_order_relaxed);
@@ -10892,8 +11195,6 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
             layer_sp, scene_sp, dst_off_sp, dirty_rect, offset_xy, a6, scale, render_id, mode_flag, progress_sp
         );
     }
-    MacroTile3DRenderer::tl_in_render3d_offscreen_ = prev_in_r3d_off;
-    MacroTile3DRenderer::tl_scope_ = prev;
     if (want_diag) {
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&freq);
@@ -10929,7 +11230,6 @@ static uint64_t __fastcall detour_render3d_to_offscreen(
         // normally call this (rate-limited inside MemoryPressureMonitor::maybe_refresh).
         if (r3d_inserted > 0u) enforce_mem_pressure(false);
     }
-    --t_in_composite_or_3d;
     return ret;
 }
 
@@ -11832,11 +12132,19 @@ static void* __fastcall run_guide_draw_scoped(
     if (g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_guide_layer_cache &&
         tl_guide_scope.kind == GuideKind::None &&
-        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed)) {
-        g_guide_layer_cache.begin_guide(tl_guide_scope, kind);
-        void* ret = orig_fn(self, out_rect, canvas_sp, offscreen_ctx);
-        g_guide_layer_cache.end_guide(tl_guide_scope);
-        return ret;
+        GetCurrentThreadId() == g_canvas_blit_tid.load(std::memory_order_relaxed) &&
+        !CrashShieldRegistry::get().is_tripped(ShieldEngine::Compositor)) {
+        struct ScopedGuideEnd {
+            bool active = false;
+            ~ScopedGuideEnd() noexcept {
+                if (active) g_guide_layer_cache.end_guide(tl_guide_scope);
+            }
+        } guide_end;
+        crash_shield_call(ShieldEngine::Compositor, "GuideDraw:Begin", [&]() {
+            g_guide_layer_cache.begin_guide(tl_guide_scope, kind);
+            guide_end.active = true;
+        });
+        return orig_fn(self, out_rect, canvas_sp, offscreen_ctx);
     }
     return orig_fn(self, out_rect, canvas_sp, offscreen_ctx);
 }
@@ -12280,16 +12588,26 @@ static void __fastcall detour_canvas_ruler_rebuild(void* self, const void* bg_co
         !g_gpu_vp_need_cpu_settle.load(std::memory_order_relaxed) &&
         g_live_enabled.load(std::memory_order_relaxed) &&
         g_cfg_ext.exp_viewport_d3d11_flip && g_cfg_ext.exp_viewport_120fps_pacer) {
-        void* cached_off = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(self) + 0x240);
+        void* cached_off = nullptr;
+        seh_try_call([&]() {
+            cached_off = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8_t*>(self) + 0x240);
+        });
         if (cached_off != nullptr) {
             const uint64_t now_ms = GetTickCount64();
+            const uint64_t mgen   = g_canvas_model_gen.load(std::memory_order_acquire);
             GpuVpRulerSlot* slot = nullptr;
             for (auto& s : g_gpu_vp_ruler_slots) {
+                if (s.self != nullptr && s.model_gen != mgen) {
+                    s.self = nullptr;
+                    s.last_rebuild_ms = 0ULL;
+                    s.model_gen = 0ULL;
+                    s.deferred = false;
+                }
                 if (s.self == self) { slot = &s; break; }
             }
             if (!slot) {
                 for (auto& s : g_gpu_vp_ruler_slots) {
-                    if (s.self == nullptr) { s.self = self; slot = &s; break; }
+                    if (s.self == nullptr) { s.self = self; s.model_gen = mgen; slot = &s; break; }
                 }
             }
             // Stagger top & left rulers (never rebuild BOTH in the same frame!) + pace to 25Hz (40ms) during fast drag;
@@ -12640,15 +12958,17 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             // Frame 0, newly-exposed off-screen tile, mip boundary, or settle:
             // Run stock CPU paint ONCE so CSP composites any dirty visible tiles into GetLevel(mip_lvl),
             // then upload ONLY clean/newly-composited tiles to GPU VRAM stamped with post-paint gen!
-            tl_in_gpu_vp_cpu_frame = true;
+            ScopedTlsBool in_cpu_frame_guard(tl_in_gpu_vp_cpu_frame, true);
             tl_gpu_vp_unsupported_seen = false;
             tl_gpu_vp_cpu_clip[0] = p.clip_x0; tl_gpu_vp_cpu_clip[1] = p.clip_y0;
             tl_gpu_vp_cpu_clip[2] = p.clip_x1; tl_gpu_vp_cpu_clip[3] = p.clip_y1;
             g_gpu_canvas_write_dirty.store(false, std::memory_order_release);
             g_gpu_vp_cpu_paint_composited.store(false, std::memory_order_release);
-            g_in_gpu_vp_cpu_paint_depth.fetch_add(1, std::memory_order_acq_rel);
+            struct ScopedCpuPaintDepth {
+                ScopedCpuPaintDepth() noexcept  { g_in_gpu_vp_cpu_paint_depth.fetch_add(1, std::memory_order_acq_rel); }
+                ~ScopedCpuPaintDepth() noexcept { g_in_gpu_vp_cpu_paint_depth.fetch_sub(1, std::memory_order_acq_rel); }
+            } cpu_paint_depth_guard;
             g_orig_canvas_view_paint(self, canvas_dc, dirty_cli_rect);
-            g_in_gpu_vp_cpu_paint_depth.fetch_sub(1, std::memory_order_acq_rel);
             mark_cpu_canvas_paint_coverage_seh(canvas_dc, dirty_cli_rect);
 
             const uint64_t post_gen = g_canvas_content_gen.load(std::memory_order_acquire);
@@ -12913,6 +13233,11 @@ static void __fastcall detour_pw_set_alt_menu_underline(int32_t show, int32_t he
 
 static thread_local bool tl_in_e69_flush = false;
 static void e69_maybe_flush_after_dispatch(const MSG* msg, bool from_post_dispatch) noexcept;
+static void set_int32_field_pod_seh(void* obj, size_t off, int32_t val) noexcept {
+    __try {
+        *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(obj) + off) = val;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
     static thread_local uint32_t tl_prev_msg_id      = 0u;
     static thread_local WPARAM   tl_prev_msg_wp      = 0u;
@@ -12926,6 +13251,10 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         if (mm == WM_QUIT) {
             return g_orig_pretranslate_msg(msg);
         }
+        if (msg->hwnd && !IsWindow(msg->hwnd)) {
+            return g_orig_pretranslate_msg(msg);
+        }
+        ScopedHookBreadcrumb bc("PreTranslateMessage");
         {
             const DWORD cur_tid = GetCurrentThreadId();
             if (cur_tid == g_ui_tid.load(std::memory_order_relaxed) ||
@@ -12951,13 +13280,17 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     }
                 }
                 if (mm == 0x7FF0u /*WT_PACKET*/ || mm == 0x7FF5u /*WT_PROXIMITY*/) {
-                    g_wt_prox_guard.note_wintab_msg(mm, msg->lParam, msg->pt, rb_now_us());
+                    crash_shield_call(ShieldEngine::UiInput, "PreTranslate:WtProxNote", [&]() {
+                        g_wt_prox_guard.note_wintab_msg(mm, msg->lParam, msg->pt, rb_now_us());
+                    });
                 } else if (mm == WM_LBUTTONDOWN || mm == WM_MOUSEMOVE) {
                     const bool wt_guard_on =
                         g_live_enabled.load(std::memory_order_relaxed) &&
                         g_cfg_ext.exp_brush_draw_turbo;
-                    g_wt_prox_guard.maybe_recover_on_mouse_msg(
-                        msg, rb_now_us(), g_cfg_ext.exp_wt_prox_stale_ms, wt_guard_on);
+                    crash_shield_call(ShieldEngine::UiInput, "PreTranslate:WtProxRecover", [&]() {
+                        g_wt_prox_guard.maybe_recover_on_mouse_msg(
+                            msg, rb_now_us(), g_cfg_ext.exp_wt_prox_stale_ms, wt_guard_on);
+                    });
                 }
             }
         }
@@ -12993,7 +13326,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 t_in_composite_or_3d == 0 && t_in_pure_ui_overlay_op == 0 && !tl_rf.active &&
                 ((GetQueueStatus(QS_KEY) & (QS_KEY | (QS_KEY << 16))) != 0u) &&
                 !is_csp_modal_dialog_blocking_shortcuts(0u)) {
-                tl_pumping_key = true;
+                ScopedTlsBool pump_key_guard(tl_pumping_key, true);
                 MSG km{};
                 for (int kp = 0; kp < 8; ++kp) {
                     if (!WmTimerStarvationGuard::peek_msg_remove_preserve_quit(&km, nullptr, WM_KEYFIRST, WM_KEYLAST)) break;
@@ -13003,7 +13336,6 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                         DispatchMessageW(&km);
                     }
                 }
-                tl_pumping_key = false;
             }
             // v3.7.56: Prevent Win32 WM_TIMER starvation behind high-rate Wintab WT_PACKET / WM_MOUSEMOVE +
             // Engine 69v5 UpdateWindow(), ensuring PWUndoModel's UndoDelayInterval timer fires on time!
@@ -13019,7 +13351,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                         !(pump == WmTimerStarvationGuard::PumpAction::PeekOnly &&
                           timeline_3d_state().is_active_brush_stroke(150ULL)) &&
                         !is_csp_modal_dialog_blocking_shortcuts(0u)) {
-                        tl_pumping_wmtimer = true;
+                        ScopedTlsBool pump_tmr_guard(tl_pumping_wmtimer, true);
                         MSG tm{};
                         if (WmTimerStarvationGuard::peek_msg_remove_preserve_quit(&tm, canvas_h_cur, WM_TIMER, WM_TIMER)) {
                             g_wm_timer_guard.note_timer_dispatched(tmr_now_us);
@@ -13031,7 +13363,6 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                             g_wm_timer_guard.note_urgent_send_dispatched();
                             SendMessageW(canvas_h_cur, WM_TIMER, 1, 0);
                         }
-                        tl_pumping_wmtimer = false;
                     }
                 }
             }
@@ -13273,11 +13604,17 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                             g_gpu_vp_last_clip_rc.bottom > g_gpu_vp_last_clip_rc.top) {
                             // Re-mark any deferred CanvasRulerView dirty and invalidate top+left rulers
                             // (stale_vp_guard guarantees zero stale window_off pixels ever flash in viewport!)
+                            const uint64_t cur_mgen = g_canvas_model_gen.load(std::memory_order_acquire);
                             for (auto& rs : g_gpu_vp_ruler_slots) {
+                                if (rs.self != nullptr && rs.model_gen != cur_mgen) {
+                                    rs.self = nullptr;
+                                    rs.last_rebuild_ms = 0ULL;
+                                    rs.model_gen = 0ULL;
+                                    rs.deferred = false;
+                                    continue;
+                                }
                                 if (rs.self && rs.deferred) {
-                                    __try {
-                                        *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(rs.self) + 0x260) = 1;
-                                    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                                    set_int32_field_pod_seh(rs.self, 0x260, 1);
                                     rs.deferred = false;
                                 }
                                 rs.last_rebuild_ms = 0ULL;
@@ -13653,7 +13990,9 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 g_cfg_ext.feature_expanded_actions &&
                 !csp_modal_key_blocked &&
                 !is_csp_modal_dialog_blocking_shortcuts(1u);
-            g_expanded_actions.on_pretranslate_key_msg(msg, allow_key_triggers);
+            crash_shield_call(ShieldEngine::ExpandedActions, "PreTranslate:KeyTrigger", [&]() {
+                g_expanded_actions.on_pretranslate_key_msg(msg, allow_key_triggers);
+            });
         }
         // Customizable Master CSP-Turbo ON/OFF Toggle Hotkey (default Ctrl+Alt+Home)
         if (!csp_modal_key_blocked && g_cfg.enable_hotkey_toggle && match_configured_hotkey_msg(msg, g_cfg_ext.turbo_toggle_hotkey)) {
@@ -13705,60 +14044,83 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
 
         // Feature 10 (v3.5.34, Experimental): Temporary Timeline Loop Points (hotkey + ruler handle drag)
         const bool temp_loop_skip_brush = overlay_skip_brush && !g_temp_loop.is_dragging();
-        if (!csp_modal_key_blocked && !temp_loop_skip_brush && g_live_enabled.load(std::memory_order_relaxed) &&
-            g_temp_loop.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg, g_cfg_ext)) {
-            return 1;
+        if (!csp_modal_key_blocked && !temp_loop_skip_brush && g_live_enabled.load(std::memory_order_relaxed)) {
+            bool h_loop = false;
+            crash_shield_call(ShieldEngine::TempLoop, "PreTranslate:TempLoop", [&]() {
+                h_loop = g_temp_loop.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg, g_cfg_ext);
+            });
+            if (h_loop) return 1;
         }
         // Feature 15 (v3.8.4, Experimental): Command Bar Groups (switcher pill + dropdown + hotkeys)
         const bool cmdbar_skip_brush = overlay_skip_brush && !g_cmdbar_groups.is_menu_open();
-        if (!cmdbar_skip_brush && g_live_enabled.load(std::memory_order_relaxed) &&
-            g_cmdbar_groups.handle_pretranslate_msg(const_cast<MSG*>(msg), current_cmdbar_groups_cfg(), csp_modal_key_blocked)) {
-            return 1;
+        if (!cmdbar_skip_brush && g_live_enabled.load(std::memory_order_relaxed)) {
+            bool h_cmd = false;
+            crash_shield_call(ShieldEngine::CommandBar, "PreTranslate:CommandBar", [&]() {
+                h_cmd = g_cmdbar_groups.handle_pretranslate_msg(const_cast<MSG*>(msg), current_cmdbar_groups_cfg(), csp_modal_key_blocked);
+            });
+            if (h_cmd) return 1;
         }
         // Feature 16 (v3.8.5, Experimental): Per-Tool Brush Size Lock (lock icon hover/click + hotkey)
         if (!csp_modal_key_blocked && !overlay_skip_brush &&
-            g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
-            g_brush_size_lock.handle_pretranslate_msg(
-                const_cast<MSG*>(msg), g_cfg_ext.exp_brush_size_lock,
-                g_cfg_ext.tool_sounds_enabled, g_cfg_ext.brush_size_lock_hotkey)) {
-            return 1;
+            g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled) {
+            bool h_bsl = false;
+            crash_shield_call(ShieldEngine::BrushSizeLock, "PreTranslate:BrushSizeLock", [&]() {
+                h_bsl = g_brush_size_lock.handle_pretranslate_msg(
+                    const_cast<MSG*>(msg), g_cfg_ext.exp_brush_size_lock,
+                    g_cfg_ext.tool_sounds_enabled, g_cfg_ext.brush_size_lock_hotkey);
+            });
+            if (h_bsl) return 1;
         }
         // Feature 17 (Experimental): Side-by-Side Vertical Divider Drag-to-Resize (mouse + Windows Ink + Wintab)
         const bool vpanel_skip_brush = overlay_skip_brush && !g_vertical_panel_dock.is_dragging_divider();
         if (!csp_modal_key_blocked && !vpanel_skip_brush &&
-            g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
-            g_vertical_panel_dock.handle_pretranslate_msg(
-                const_cast<MSG*>(msg), g_cfg_ext.exp_vertical_panel_dock != 0)) {
-            return 1;
+            g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled) {
+            bool h_vp = false;
+            crash_shield_call(ShieldEngine::DocksLayout, "PreTranslate:VPanelDock", [&]() {
+                h_vp = g_vertical_panel_dock.handle_pretranslate_msg(
+                    const_cast<MSG*>(msg), g_cfg_ext.exp_vertical_panel_dock != 0);
+            });
+            if (h_vp) return 1;
         }
         // Experimental: Double-Tap Header Bar to Collapse Dock (mouse + Windows Ink + Wintab).
-        // Not gated by overlay_skip_brush: Tap 1 drag tracking needs button-held moves (O(1) unless a tap is pending).
-        if (g_dock_header_dbltap.handle_pretranslate_msg(
-                msg,
-                g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
-                    g_cfg_ext.exp_double_tap_header_collapse != 0,
-                g_cfg_ext.double_tap_header_collapse_mode != 0
-                    ? dock_dbltap::CollapseTarget::SemiCollapsed
-                    : dock_dbltap::CollapseTarget::Full)) {
-            return 1;
+        {
+            bool h_dt = false;
+            crash_shield_call(ShieldEngine::DocksLayout, "PreTranslate:HeaderDblTap", [&]() {
+                h_dt = g_dock_header_dbltap.handle_pretranslate_msg(
+                    msg,
+                    g_live_enabled.load(std::memory_order_relaxed) && g_cfg.enabled &&
+                        g_cfg_ext.exp_double_tap_header_collapse != 0,
+                    g_cfg_ext.double_tap_header_collapse_mode != 0
+                        ? dock_dbltap::CollapseTarget::SemiCollapsed
+                        : dock_dbltap::CollapseTarget::Full);
+            });
+            if (h_dt) return 1;
         }
         // Feature 8 & 8b (Experimental): Playback Mouse Clicks & Scrubbing on canvas
-        if (g_live_enabled.load(std::memory_order_relaxed) &&
-            g_playback_scrub.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg, g_cfg_ext, g_features_panel.panel_hwnd())) {
-            return 1;
+        if (g_live_enabled.load(std::memory_order_relaxed)) {
+            bool h_ps = false;
+            crash_shield_call(ShieldEngine::PlaybackScrub, "PreTranslate:PlaybackScrub", [&]() {
+                h_ps = g_playback_scrub.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg, g_cfg_ext, g_features_panel.panel_hwnd());
+            });
+            if (h_ps) return 1;
         }
         // Feature 14 (v3.7.65, Experimental): Smart Fill Interactive Leak Dam / Let Through / Retro-Active Unfill
         if (!csp_modal_key_blocked && g_live_enabled.load(std::memory_order_relaxed) &&
             g_smart_fill.has_active_session()) {
             const HWND sf_ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
-            if (g_smart_fill.handle_pretranslate_msg(msg, sf_ch, g_cfg, g_cfg_ext)) {
-                return 1;
-            }
+            bool h_sf = false;
+            crash_shield_call(ShieldEngine::SmartFill, "PreTranslate:SmartFill", [&]() {
+                h_sf = g_smart_fill.handle_pretranslate_msg(msg, sf_ch, g_cfg, g_cfg_ext);
+            });
+            if (h_sf) return 1;
         }
         // Feature 9 (v3.5.30, Experimental): Redo Recovery hotkey (default Ctrl+Shift+Alt+Z)
-        if (is_key_msg && !csp_modal_key_blocked && g_live_enabled.load(std::memory_order_relaxed) &&
-            g_redo_recovery.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg.enabled, g_cfg_ext, resolve_csp_owner_hwnd())) {
-            return 1;
+        if (is_key_msg && !csp_modal_key_blocked && g_live_enabled.load(std::memory_order_relaxed)) {
+            bool h_rr = false;
+            crash_shield_call(ShieldEngine::RedoRecovery, "PreTranslate:RedoRecovery", [&]() {
+                h_rr = g_redo_recovery.handle_pretranslate_msg(const_cast<MSG*>(msg), g_cfg.enabled, g_cfg_ext, resolve_csp_owner_hwnd());
+            });
+            if (h_rr) return 1;
         }
         // v3.7.27: Check lmb_scrub_hold FIRST (false 99.99% of time!) before any GetAsyncKeyState
         // kernel syscalls -> eliminates 2-3 win32k syscalls on EVERY brush drag move event!
@@ -13809,7 +14171,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             const int32_t scrub_res = g_orig_pretranslate_msg(msg);
             static thread_local bool t_in_scrub_paint_pump = false;
             if (!t_in_scrub_paint_pump) {
-                t_in_scrub_paint_pump = true;
+                ScopedTlsBool scrub_pump_guard(t_in_scrub_paint_pump, true);
                 bool dispatched_move = false;
                 if (scrub_res == 0) {
                     DispatchMessageW(msg);
@@ -13828,7 +14190,6 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                         g_fast_canvas_pool.set_in_frame(false);
                     }
                 }
-                t_in_scrub_paint_pump = false;
                 if (dispatched_move) {
                     // FreezeSpikeRing attribution: this scrub WM_MOUSEMOVE (+ the WM_PAINTs it pumped) is the previous
                     // message now, so the next gap is never charged to whatever preceded the scrub (e.g. 0x8002).
@@ -13893,6 +14254,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         }
     }
     if (msg) {
+        crash_shield_call(ShieldEngine::TimelineParity, "PreTranslate:TimelineParity", [&]() {
         // Feature 13 (v3.7.31/v3.7.32, Experimental): Timeline <-> Layer Cel Selection Parity
         // CRITICAL (v3.7.32): PreTranslateMessage runs BEFORE DispatchMessageW(msg)!
         // For Timeline marquee drag-select (PWTimeLineView::OnLButtonUp @ 0x1432BD2A0 -> 0x142BBAA10)
@@ -13962,6 +14324,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 }
             }
         }
+        });
     }
     // Engine 69v5 (v3.7.49): Verified all 3 CSP callers of PreTranslateMessage (0x1B3EAC1, 0x1B3EBC3, 0x1B41BD9)
     // execute `if (!PreTranslateMessage(&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }`.
@@ -13988,12 +14351,14 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
              dm == WM_MOUSEWHEEL || dm == WM_MOUSEHWHEEL);
         static thread_local int tl_e69_disp_depth = 0;
         if (worth_post && tl_e69_disp_depth == 0) {
-            ++tl_e69_disp_depth;
             const uint64_t disp_q0 = rb_qpc_now();
             ULONG64 disp_c0 = 0ULL;
             QueryThreadCycleTime(GetCurrentThread(), &disp_c0);
-            TranslateMessage(msg);
-            DispatchMessageW(msg);
+            {
+                ScopedTlsDepth disp_depth_guard(reinterpret_cast<int32_t&>(tl_e69_disp_depth));
+                TranslateMessage(msg);
+                DispatchMessageW(msg);
+            }
             const uint64_t disp_q1 = rb_qpc_now();
             const uint64_t disp_us = (disp_q1 > disp_q0) ? rb_qpc_to_us(disp_q1 - disp_q0) : 0ULL;
             if (disp_us >= FreezeSpikeRing::kThresholdUs) {
@@ -14004,7 +14369,6 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                     static_cast<uintptr_t>(msg->wParam), reinterpret_cast<uintptr_t>(msg->hwnd),
                     disp_us, cpu_us, 1u);
             }
-            --tl_e69_disp_depth;
             e69_maybe_flush_after_dispatch(msg, true);
             tl_prev_msg_id      = msg->message;
             tl_prev_msg_wp      = msg->wParam;
@@ -14173,11 +14537,12 @@ static void e69_maybe_flush_after_dispatch(const MSG* msg, bool from_post_dispat
         tl_e69_paint_active = true;
         g_wmpaint_sampler.set_in_wmpaint(true);
         g_fast_canvas_pool.set_in_frame(true);
-        tl_in_e69_flush = true;
         ULONG64 up_c0 = 0ULL;
         QueryThreadCycleTime(GetCurrentThread(), &up_c0);
-        UpdateWindow(ch);
-        tl_in_e69_flush = false;
+        {
+            ScopedTlsBool e69_flush_guard(tl_in_e69_flush, true);
+            UpdateWindow(ch);
+        }
         g_fast_canvas_pool.set_in_frame(false);
         g_wmpaint_sampler.set_in_wmpaint(false);
         tl_e69_paint_active = false;
@@ -15580,6 +15945,11 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                             static_cast<unsigned long long>(tv.purges.load(std::memory_order_relaxed)),
                             static_cast<unsigned long long>(tv.seh_faults.load(std::memory_order_relaxed)));
                     }
+                    {
+                        char cs_buf[256]{};
+                        CrashShieldRegistry::get().format_stats_summary(cs_buf, sizeof(cs_buf));
+                        tsink_printf(f, "crash_shield: %s\n", cs_buf);
+                    }
                     if (f.to_file) {   // file path only: memory emits must not flush or reset anything
                         LARGE_INTEGER qf{};
                         QueryPerformanceFrequency(&qf);
@@ -15771,6 +16141,7 @@ static void bug_report_sample_now(const char* reason) noexcept {
 
 // Freeze-spike guard + hot-reload deferral while the OS save dialog runs its modal loop.
 struct ScopedUiModalPause {
+    ScopedBusyOp busy_modal_{ BusyOpBit::ModalDialog };
     uint64_t t0_ = 0;
     ScopedUiModalPause() noexcept {
         t0_ = GetTickCount64();
@@ -16370,15 +16741,19 @@ static BoostSharedPtr* __fastcall detour_flood_fill_execute(
     uint64_t        seed_packed,
     PWRect*         out_dirty_rect
 ) {
+    ScopedBusyOp busy_fill(BusyOpBit::FloodFill);
+    ScopedHookBreadcrumb bc("PWFloodFill::Execute");
     LARGE_INTEGER t0{}, t1{}, freq{};
     QueryPerformanceCounter(&t0);
     bool used_smart = false;
     BoostSharedPtr* ret = nullptr;
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg.feature_smart_fill) {
-        if (g_smart_fill.try_execute(self, out_sp, seed_packed, out_dirty_rect, g_cfg, g_cfg_ext, g_stats, g_cfg.enable_stats)) {
-            used_smart = true;
-            ret = out_sp;
-        }
+        crash_shield_call(ShieldEngine::SmartFill, "FloodFill:Execute", [&]() {
+            if (g_smart_fill.try_execute(self, out_sp, seed_packed, out_dirty_rect, g_cfg, g_cfg_ext, g_stats, g_cfg.enable_stats)) {
+                used_smart = true;
+                ret = out_sp;
+            }
+        });
     }
     if (!used_smart) {
         ret = g_orig_flood_fill(self, out_sp, seed_packed, out_dirty_rect);
@@ -16544,6 +16919,8 @@ static void __fastcall detour_fill_commit(
     void*                 fill_tool,
     CspFillCommitParams*  params
 ) {
+    ScopedBusyOp busy_fill(BusyOpBit::FloodFill);
+    ScopedHookBreadcrumb bc("PWFillTool::Commit");
     if (!g_comp_cache.has_active_layer_ancestors()) {
         void* cur_layer_px = nullptr;
         void* cur_layer_ctrl = nullptr;
@@ -16553,9 +16930,15 @@ static void __fastcall detour_fill_commit(
     }
     LARGE_INTEGER t0{}, t1{}, freq{};
     QueryPerformanceCounter(&t0);
-    ++t_in_raster_commit_depth;
-    g_smart_fill.on_commit_fill_detour(fill_tool, params, g_cfg, g_cfg_ext, g_live_enabled.load(std::memory_order_relaxed));
-    --t_in_raster_commit_depth;
+    {
+        ScopedTlsDepth commit_depth(t_in_raster_commit_depth);
+        bool shielded_ok = crash_shield_call(ShieldEngine::SmartFill, "FillCommit", [&]() {
+            g_smart_fill.on_commit_fill_detour(fill_tool, params, g_cfg, g_cfg_ext, g_live_enabled.load(std::memory_order_relaxed));
+        });
+        if (!shielded_ok && g_orig_fill_commit) {
+            g_orig_fill_commit(fill_tool, params);
+        }
+    }
     timeline_3d_state().note_raster_tool_commit();
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&freq);
@@ -16602,9 +16985,14 @@ static void __fastcall detour_brush_merge_alpha15to8(
     BoostSharedPtr* dst_off_sp,
     const int32_t*  rect
 ) {
+    ScopedHookBreadcrumb bc("BrushMergeAlpha15to8");
     timeline_3d_state().on_brush_dab_write();
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_brush_engine_avx2) {
-        if (g_brush_merge_turbo.try_run_seh(stroke, dst_off_sp, rect)) {
+        bool handled = false;
+        crash_shield_call(ShieldEngine::Compositor, "BrushMergeAlpha15to8", [&]() {
+            handled = g_brush_merge_turbo.try_run_seh(stroke, dst_off_sp, rect);
+        });
+        if (handled) {
             flush_wave_b_stats_log(false);
             return;
         }
@@ -16634,8 +17022,13 @@ static void __fastcall detour_mipmap_downsample_8bit(
     int32_t shift
 ) {
     ScopedCanvasViewportOp vp_guard;
+    ScopedHookBreadcrumb bc("MipmapDownsample8Bit");
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_mipmap_avx2) {
-        if (g_mipmap_turbo.try_run_seh(dst_acc, src_acc, dst_w, dst_h, shift)) {
+        bool handled = false;
+        crash_shield_call(ShieldEngine::Compositor, "MipmapDownsample", [&]() {
+            handled = g_mipmap_turbo.try_run_seh(dst_acc, src_acc, dst_w, dst_h, shift);
+        });
+        if (handled) {
             flush_wave_b_stats_log(false);
             return;
         }
@@ -16721,10 +17114,12 @@ static void __fastcall detour_vp_bilinear_scanline(
     ScopedRbSubTimer rb_sub(&tl_rf.top_vp_ticks);
     ScopedPureUiOverlayOp vp_guard;
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_viewport_bilinear_scanline) {
-        if (g_vp_bilinear_scanline.try_run(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
-                                           bg_info, filter_size, clamp_mode, half_pixel_center)) {
-            return;
-        }
+        bool handled = false;
+        crash_shield_call(ShieldEngine::Resamplers, "VpBilinearScanline", [&]() {
+            handled = g_vp_bilinear_scanline.try_run(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
+                                                     bg_info, filter_size, clamp_mode, half_pixel_center);
+        });
+        if (handled) return;
     }
     g_orig_vp_bilinear_scanline(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
                                 bg_info, filter_size, clamp_mode, half_pixel_center);
@@ -16745,10 +17140,12 @@ static void __fastcall detour_vp_areabox_scanline(
     ScopedRbSubTimer rb_sub(&tl_rf.top_vp_ticks);
     ScopedPureUiOverlayOp vp_guard;
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_viewport_areabox_scanline) {
-        if (g_vp_areabox_scanline.try_run(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
-                                          bg_info, filter_size, clamp_mode, half_pixel_center)) {
-            return;
-        }
+        bool handled = false;
+        crash_shield_call(ShieldEngine::Resamplers, "VpAreaBoxScanline", [&]() {
+            handled = g_vp_areabox_scanline.try_run(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
+                                                    bg_info, filter_size, clamp_mode, half_pixel_center);
+        });
+        if (handled) return;
     }
     g_orig_vp_areabox_scanline(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
                                bg_info, filter_size, clamp_mode, half_pixel_center);
@@ -16769,16 +17166,20 @@ static void __fastcall detour_vp_areabox_downscale(
     ScopedRbSubTimer rb_sub(&tl_rf.top_vp_ticks);
     ScopedPureUiOverlayOp vp_guard;
     if (g_live_enabled.load(std::memory_order_relaxed) && g_cfg_ext.exp_viewport_areabox_scanline) {
-        if (g_vp_areabox_downscale.try_run(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
-                                           bg_info, filter_size, clamp_mode, half_pixel_center)) {
-            return;
-        }
+        bool handled = false;
+        crash_shield_call(ShieldEngine::Resamplers, "VpAreaBoxDownscale", [&]() {
+            handled = g_vp_areabox_downscale.try_run(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
+                                                     bg_info, filter_size, clamp_mode, half_pixel_center);
+        });
+        if (handled) return;
     }
     g_orig_vp_areabox_downscale(dst_lock, dst_rect, dst_offset, src_lock, matrix6,
                                 bg_info, filter_size, clamp_mode, half_pixel_center);
 }
 
 static uint64_t __fastcall detour_apply_workspace(void* ur_app, void* a2, int32_t a3, void* a4) {
+    ScopedBusyOp busy_ws(BusyOpBit::WorkspaceApply);
+    ScopedHookBreadcrumb bc("URApp::ApplyWorkspace");
     static bool s_first_apply = true;
     const bool is_first_gen0 = s_first_apply && (g_my_generation == 0);
     if (s_first_apply) {
@@ -16836,6 +17237,7 @@ static uint64_t __fastcall detour_apply_workspace(void* ur_app, void* a2, int32_
         g_redo_recovery.on_after_first_workspace_applied();
     }
     g_cmdbar_groups.on_workspace_applied(current_cmdbar_groups_cfg());
+    g_temp_loop.on_workspace_applied();
     g_brush_size_lock.invalidate_screen_rect();
     g_vertical_panel_dock.on_workspace_applied();
     return ret;
@@ -17323,6 +17725,7 @@ static void initialize_once() {
     bool expected = false;
     if (!g_initialized.compare_exchange_strong(expected, true)) return;
     bug_report_init_host();                  // before the first log_init: the session's first lines are recorded
+    attach_shared_crash_block(turbo_stats_crash_shield_slot(&g_stats, sizeof(PaddedTurboStats)));
 
     HMODULE self_pin = nullptr;
     GetModuleHandleExW(
@@ -17353,6 +17756,11 @@ static void initialize_once() {
             g_cfg.verify_host_sha256, false, &log_init)) {
         return;
     }
+    CrashShieldRegistry::get().set_notify_fn(&on_crash_shield_fault);
+    CrashShieldRegistry::get().configure(
+        VersionAndTraceManager::s_cs_cfg.enabled,
+        VersionAndTraceManager::s_cs_cfg.trip_threshold);
+    VersionAndTraceManager::register_emergency_crash_callback(&on_emergency_crash_callback);
     InlineHookX64::set_trace_callbacks(
         &VersionAndTraceManager::on_before_hook_install,
         &VersionAndTraceManager::on_hook_install_result
@@ -17372,6 +17780,8 @@ static void initialize_once() {
     }
     auto* base = reinterpret_cast<uint8_t*>(hMain);
     g_exe_base = reinterpret_cast<uint64_t>(hMain);
+    register_pe_module_range(hMain, "CLIPStudioPaint.exe");
+    register_pe_module_range(self_pin, "CSP-Turbo-Core.dll");
 
     // Allocate permanent 16 KiB indirect hook trampoline pool for zero-restart Live Hot-Reload!
     if (!g_hot_pool_storage.init()) {
@@ -17735,6 +18145,9 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
 
     // Engine 12: Redundant ShowWindow Guard + WindowFromPoint 2ms Spatial Cache
     {
+        if (g_fn_show_window_tail == nullptr) {
+            log_init("[CSP-Turbo v2.3] Engine 12 Note: ShowWindowInner::Tail unresolved; fast-show shortcut disabled.");
+        }
         const bool ok_sw = install_sym_hook(g_show_window_hook, base, "ShowWindowInner", reinterpret_cast<void*>(&detour_show_window_inner), kRvaShowWindowInner, kPrologueShowWindowInner, sizeof(kPrologueShowWindowInner));
         const bool ok_wp = install_sym_hook(g_win_from_pt_hook, base, "WindowFromPoint", reinterpret_cast<void*>(&detour_window_from_point), kRvaWindowFromPoint, kPrologueWindowFromPoint, sizeof(kPrologueWindowFromPoint));
         if (ok_sw) g_orig_show_window = reinterpret_cast<ShowWindowInnerFn>(g_show_window_hook.trampoline());
@@ -18290,12 +18703,16 @@ static int install_all_hooks(HMODULE hMain, uint8_t* base, bool is_hot_reload) {
     // Default OFF in INI / Experimental tab (`accel_gl_state_shadow=0`, `accel_gl_readpixels_flush=0`).
     {
         const bool live_on = g_live_enabled.load(std::memory_order_relaxed);
+        const bool verified_5210 =
+            (VersionAndTraceManager::s_matched_profile != nullptr &&
+             _stricmp(VersionAndTraceManager::s_matched_profile->profile_id, "csp-5.2.1") == 0);
         GlStateShadowTurbo::install(
             base, &g_stats,
             live_on && g_cfg.accel_gl_state_shadow,
             live_on && g_cfg.accel_gl_readpixels_flush,
             g_cfg.enable_stats,
-            is_hot_reload
+            is_hot_reload,
+            verified_5210
         );
         ++active;
         log_init("[CSP-Turbo v3.7.3] Engine 32v2 ACTIVE: 3D OpenGL State Shadowing (5.2.1.0 IAT + GLEW .bss, Experimental toggle).");
@@ -19653,6 +20070,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_p_auto_tool       = reinterpret_cast<AutoToolSwitcher*>(ctx->shared_auto_tool);
     g_ui_panel_msg_hwnd.store(ctx->ui_msg_hwnd, std::memory_order_release);
     bug_report_init_hot(ctx->generation, ctx->stats_cap_bytes);
+    attach_shared_crash_block(turbo_stats_crash_shield_slot(g_p_stats, ctx->stats_cap_bytes));
     bug_report::record_event(bug_report::EvtSrc::HotReload, "generation %u attaching", ctx->generation);
     g_ui_tid.store(ctx->ui_tid, std::memory_order_relaxed);
     if (ctx->ui_tid != 0u) {
@@ -19683,6 +20101,13 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
             g_cfg.verify_host_sha256, true, &log_init)) {
         return 0;
     }
+    CrashShieldRegistry::get().set_notify_fn(&on_crash_shield_fault);
+    CrashShieldRegistry::get().configure(
+        VersionAndTraceManager::s_cs_cfg.enabled,
+        VersionAndTraceManager::s_cs_cfg.trip_threshold);
+    VersionAndTraceManager::register_emergency_crash_callback(&on_emergency_crash_callback);
+    register_pe_module_range(hMain, "CLIPStudioPaint.exe");
+    register_pe_module_range(self_pin, "CSP-Turbo-Core.dll");
     InlineHookX64::set_trace_callbacks(
         &VersionAndTraceManager::on_before_hook_install,
         &VersionAndTraceManager::on_hook_install_result
@@ -19876,6 +20301,7 @@ static void on_dll_process_detach(bool process_terminating) {
         g_gpu_bicubic.shutdown(true);
     }
     VersionAndTraceManager::uninstall_crash_handlers();
+    VersionAndTraceManager::clear_emergency_crash_callbacks();
     if (!process_terminating && g_ux_ms_dispose_slot && g_orig_ux_ms_dispose) {
         patch_ux_ms_dispose_slot(g_ux_ms_dispose_slot, reinterpret_cast<void*>(g_orig_ux_ms_dispose));
         g_ux_ms_dispose_slot = nullptr;
@@ -19928,6 +20354,11 @@ static void on_dll_process_detach(bool process_terminating) {
     g_wave_b_deactivated.store(true, std::memory_order_release);
     g_stop_flusher.store(true, std::memory_order_relaxed);
     g_profile_cancel.store(true, std::memory_order_relaxed);
+    if (!process_terminating) {
+        for (int w = 0; w < 30 && g_async_ini_active.load(std::memory_order_acquire) > 0; ++w) {
+            Sleep(10);
+        }
+    }
     g_file_history.shutdown(process_terminating);
     fg_timer_set(false);
     g_fast_canvas_pool.shutdown(process_terminating);
@@ -19974,6 +20405,7 @@ static void on_dll_process_detach(bool process_terminating) {
         }
         g_prefs_ui.shutdown();
         g_auto_tool.shutdown();
+        detach_shared_crash_block();
     }
 }
 
