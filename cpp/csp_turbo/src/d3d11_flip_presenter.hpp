@@ -193,6 +193,7 @@ struct GpuViewportFrameParams {
     int32_t  lvl0_w         = 0;
     int32_t  lvl0_h         = 0;
     uint64_t content_gen    = 0;
+    uint64_t tile_seq       = 0;
     void*    window_off     = nullptr;
     static constexpr uint32_t kMaxOverlayOffs = 16u;
     struct OverlayOffSlot {
@@ -1737,11 +1738,16 @@ public:
         tile_stage_buf_.clear();   tile_stage_buf_.shrink_to_fit();
         strip_stage_buf_.clear();  strip_stage_buf_.shrink_to_fit();
         if (repaint_hwnd && old_h && IsWindow(old_h)) {
+            RECT r{};
+            const RECT* rp = nullptr;
             if (!old_scope.empty()) {
-                RECT r{ old_scope.x0, old_scope.y0, old_scope.x1, old_scope.y1 };
-                InvalidateRect(old_h, &r, FALSE);
+                r = RECT{ old_scope.x0, old_scope.y0, old_scope.x1, old_scope.y1 };
+                rp = &r;
+            }
+            if (window_invalidate_fn_) {
+                window_invalidate_fn_(old_h, rp);
             } else {
-                InvalidateRect(old_h, nullptr, FALSE);
+                InvalidateRect(old_h, rp, FALSE);
             }
         }
     }
@@ -1764,7 +1770,7 @@ public:
         auto mixi = [&mix](int64_t v) noexcept { mix(static_cast<uint64_t>(v)); };
         mixp(hwnd); mixp(swap_chain);
         mixi(scope_rc.x0); mixi(scope_rc.y0); mixi(scope_rc.x1); mixi(scope_rc.y1);
-        mix(p.render_seq); mix(p.content_gen); mixp(p.external_canvas_srv);
+        mix(p.render_seq); mix(p.content_gen); mix(p.tile_seq); mixp(p.external_canvas_srv);
         mixi(p.ext_w); mixi(p.ext_h); mixi(p.ext_org_x); mixi(p.ext_org_y);
         mixi(p.all_surround ? 1 : 0); mixi(p.blank_white ? 1 : 0);
         mixi(p.clip_x0); mixi(p.clip_y0); mixi(p.clip_x1); mixi(p.clip_y1);
@@ -1985,6 +1991,47 @@ public:
         canvas_stage_buf_.clear(); canvas_stage_buf_.shrink_to_fit();
         tile_stage_buf_.clear();   tile_stage_buf_.shrink_to_fit();
         strip_stage_buf_.clear();  strip_stage_buf_.shrink_to_fit();
+    }
+
+    using WindowInvalidateFn = void (*)(HWND, const RECT*) noexcept;
+    void set_window_invalidate_fn(WindowInvalidateFn fn) noexcept { window_invalidate_fn_ = fn; }
+
+    static bool is_non_primary_monitor_hwnd(HWND hwnd) noexcept {
+        if (!hwnd || !IsWindow(hwnd)) return false;
+        HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!hm) return false;
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hm, &mi)) return false;
+        return (mi.dwFlags & MONITORINFOF_PRIMARY) == 0u;
+    }
+
+    bool wait_target_monitor_vblank(HWND hwnd) noexcept {
+        if (!hwnd || !IsWindow(hwnd) || !dev_ || !is_non_primary_monitor_hwnd(hwnd)) return false;
+        HMONITOR target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!target_mon) return false;
+        IDXGIDevice* dxgi_dev = nullptr;
+        if (FAILED(dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) || !dxgi_dev) {
+            return false;
+        }
+        IDXGIAdapter* adapter = nullptr;
+        const HRESULT hr_adp = dxgi_dev->GetAdapter(&adapter);
+        dxgi_dev->Release();
+        if (FAILED(hr_adp) || !adapter) return false;
+        bool waited = false;
+        for (UINT i = 0u; i < 16u; ++i) {
+            IDXGIOutput* out = nullptr;
+            if (adapter->EnumOutputs(i, &out) == DXGI_ERROR_NOT_FOUND || !out) break;
+            DXGI_OUTPUT_DESC desc{};
+            if (SUCCEEDED(out->GetDesc(&desc)) && desc.Monitor == target_mon) {
+                waited = SUCCEEDED(out->WaitForVBlank());
+                out->Release();
+                break;
+            }
+            out->Release();
+        }
+        adapter->Release();
+        return waited;
     }
 
     // ---- Engine 83 PR 1: shared CompositionHost binding (Canvas layer) ----
@@ -4663,6 +4710,7 @@ private:
     std::atomic<uint64_t> stale_vp_guards_{0};
     std::atomic<uint32_t> last_fail_step_{0};
     std::atomic<uint32_t> last_fail_hr_{0};
+    WindowInvalidateFn    window_invalidate_fn_ = nullptr;
 };
 
 } // namespace csp_turbo
