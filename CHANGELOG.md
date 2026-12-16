@@ -2,6 +2,27 @@
 
 All notable changes to CSP-Turbo are documented in this file.
 
+## [1.0.5] - 2026-12-16
+
+Hotfix release for Clip Studio Paint `5.2.1.0` (Windows x64) fixing cel-flipping flicker and Light Table / overlay scrubbing delays, alongside crash resilience, per-engine circuit breakers, and guaranteed file recovery hardening.
+
+### Fixes and reliability
+- **Cel-flipping flicker and fallback settle delay fix (#179, fixes #178):**
+  - Eliminated stale-frame flicker when stepping between animation cels via keyboard shortcuts or scrubbing by keeping accelerated playback synced with Clip Studio Paint's active-cel visibility changes and preventing stale pre-plans or duplicate hover repaints from holding the prior cel on screen.
+  - Preserved active accelerated frames and overlays across multi-pass partial redraws, added target-monitor VBlank synchronization on secondary displays running at different refresh rates, routed overlay detaches through Clip Studio Paint's native canvas invalidation so toggling Turbo off refreshes immediately, and intersected settled blits against the active GDI clip region.
+  - Fixed a fallback settle deadlock when flipping onto cels with Light Table, onion skin, or other CPU-rendered view modes so CPU fallback settles complete in a single pass instead of looping redraws until the fallback timeout, and prevented synchronous fallback redraws from stalling key presses.
+- **Crash resilience, per-engine circuit breakers, and guaranteed file recovery (#177):**
+  - Added cross-generation `CrashShield` per-engine circuit breakers (21 isolated engine slots), `FatalCrashLatch`, VEH-assisted UEF protection, stack overflow guard headroom, atomic hook rollback, and exception-safe UI window procedures (`T1–T8` and `C1–C6` crash hardening suite).
+  - Guaranteed Time-Travel crash recovery with allocation-free emergency `.ctem` tile sidecar flushes, CRC32-verified next-boot ingestion, deferred save verification, and non-destructive best-effort snapshot reconstruction.
+
+### Documentation
+- Updated `README.md` with the 4K keyframed pre-render, multi-core layer blending, viewport downsampling, and live GPU playback performance metrics tables.
+
+### Verification
+- `csp_turbo_tests.exe --no-bench`: `ALL TESTS PASSED BIT-EXACT!` (including `--cel-flip-flicker` `F1–F9`, `--crash-hardening` `T1–T8` + `C1–C6`, and the 8-subsystem deterministic fuzz suite across 235 INI keys with 0 failures).
+- `installer_core_tests.exe`: `48/48` C++ installer tests passed (`failed=0`); `CSP-Turbo-Setup.exe --self-test`: `19/19` checks passed (`failures=0`); `test_pack_installer_payload.py`: `13/13` packer tests passed.
+- `verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --installer .\bin\CSP-Turbo-Setup.exe --isolated --release-check`: `180/180` 5.2.1.0 hooks, shader SHA-256 verification, release docs, static guardrails, OS-only imports, PE metadata, installer PE hygiene, and isolated 1-file `LoadLibrary` smoke test passed (`result=0`).
+
 ## [1.0.4] - 2026-12-15
 
 Workspace and tool usability release for Clip Studio Paint `5.2.1.0` (Windows x64): disable Alt menu row activation, Hold Space + drag scrolling across CSP-Turbo panels and popups, free-draw Smart Fill gap dam lines, reliable double-tap dock header collapsing across left, right, bottom, and semi-collapsed docks with a configurable collapse target, Actions+ Light Table layer selection fix, and panel tab and side-by-side split stability fixes.
