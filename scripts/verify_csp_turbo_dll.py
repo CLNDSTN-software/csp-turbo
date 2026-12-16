@@ -318,7 +318,36 @@ def verify_source_guardrails(repo_root: Path) -> None:
         )
         assert not local_path_re.search(readme_text), "Hardcoded local user/dev path forbidden in README.md"
 
-    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws + {e83_entries} E83 entries / {e83_calls} E83 present calls, 0 timeline_gpu/detail includes outside the module, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger)")
+    # Guardrail 8: CrashShield fault circuit breaker + FatalCrashLatch integration
+    crash_shield_hdr = src_dir / "crash_shield.hpp"
+    assert crash_shield_hdr.exists(), f"Missing {crash_shield_hdr}"
+    cs_hdr_text = crash_shield_hdr.read_text(encoding="utf-8", errors="ignore")
+    assert "enum class ShieldEngine" in cs_hdr_text and "class FatalCrashLatch" in cs_hdr_text, (
+        "crash_shield.hpp must define ShieldEngine and FatalCrashLatch"
+    )
+    dll_text = (src_dir / "dllmain.cpp").read_text(encoding="utf-8", errors="ignore")
+    rfh_text = (src_dir / "running_file_history.hpp").read_text(encoding="utf-8", errors="ignore")
+    assert "CrashShieldRegistry" in dll_text and "FatalCrashLatch" in rfh_text, (
+        "CrashShieldRegistry must be wired in dllmain.cpp and FatalCrashLatch in running_file_history.hpp"
+    )
+
+    # Guardrail 9: Every LRESULT CALLBACK WndProc definition must declare noexcept and enter a try { ... } guard
+    wndproc_re = re.compile(r"\bLRESULT\s+CALLBACK\s+(\w+)\s*\([^;{)]*\)\s*(?:noexcept\s*)?\{")
+    unguarded_wndprocs: list[str] = []
+    for f in sorted(list(src_dir.glob("*.hpp")) + list(src_dir.glob("*.cpp"))):
+        txt = f.read_text(encoding="utf-8", errors="ignore")
+        for m in wndproc_re.finditer(txt):
+            body_head = txt[m.end() : m.end() + 240]
+            has_noexcept = "noexcept" in m.group(0)
+            if not has_noexcept or "try {" not in body_head:
+                ln = txt.count("\n", 0, m.start()) + 1
+                unguarded_wndprocs.append(f"{f.name}:{ln} ({m.group(1)} noexcept={has_noexcept})")
+    assert not unguarded_wndprocs, (
+        "Every LRESULT CALLBACK WndProc must be noexcept with an outer try/catch guard:\n  "
+        + "\n  ".join(unguarded_wndprocs)
+    )
+
+    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws + {e83_entries} E83 entries / {e83_calls} E83 present calls, 0 timeline_gpu/detail includes outside the module, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger, CrashShield+WndProc guards OK)")
 
 
 def verify_release_docs(repo_root: Path) -> None:

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pw_block_render.hpp"
+#include "crash_shield.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -115,18 +116,26 @@ public:
 
         stop_.store(false, std::memory_order_relaxed);
         generation_.store(0, std::memory_order_relaxed);
-        worker_count_ = want;
 
-        for (uint32_t i = 0; i < worker_count_; ++i) {
-            args_[i].pool = this;
-            args_[i].worker_idx = i;
-            threads_[i] = CreateThread(nullptr, 0, &worker_entry, &args_[i], 0, nullptr);
+        uint32_t created = 0;
+        for (uint32_t i = 0; i < want; ++i) {
+            args_[created].pool = this;
+            args_[created].worker_idx = created;
+            HANDLE ht = CreateThread(nullptr, 0, &worker_entry, &args_[created], 0, nullptr);
+            if (ht) {
+                threads_[created] = ht;
+                ++created;
+            }
         }
-        initialized_.store(true, std::memory_order_release);
+        worker_count_ = created;
+        initialized_.store(created > 0, std::memory_order_release);
     }
 
     void shutdown() {
         if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
+        for (int s = 0; busy_.load(std::memory_order_acquire) && s < 250; ++s) {
+            Sleep(1);
+        }
         stop_.store(true, std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_acq_rel);
         WakeByAddressAll(&generation_);
@@ -142,14 +151,12 @@ public:
 
     // Returns true if executed in parallel across workers; false if run inline.
     bool dispatch(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) {
-        if (count <= 0) return false;
+        if (count <= 0 || !invoke) return false;
         if (count == 1 || max_threads <= 1 || g_in_parallel_for ||
             !initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
-            for (int32_t i = 0; i < count; ++i) {
-                invoke(payload, i);
-            }
+            run_range_seh(count, invoke, payload);
             g_in_parallel_for = prev;
             return false;
         }
@@ -159,9 +166,7 @@ public:
         if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
-            for (int32_t i = 0; i < count; ++i) {
-                invoke(payload, i);
-            }
+            run_range_seh(count, invoke, payload);
             g_in_parallel_for = prev;
             return false;
         }
@@ -188,10 +193,10 @@ public:
         generation_.fetch_add(1, std::memory_order_release);
         WakeByAddressAll(&generation_);
 
-        // Calling thread steals work alongside workers!
+        // Calling thread steals work alongside workers (SEH + C++ exception safe)!
         const bool prev = g_in_parallel_for;
         g_in_parallel_for = true;
-        drain_work();
+        drain_work_seh();
         g_in_parallel_for = prev;
 
         // Wait for ALL workers to check in (signed > 0 guard + 100% barrier before next gen!)
@@ -220,6 +225,7 @@ private:
         const int32_t cnt = job_count_;
         const ParallelForInvokeFn fn = job_invoke_;
         void* const ctx = job_payload_;
+        if (!fn) return;
         while (true) {
             if (next_idx_.load(std::memory_order_relaxed) >= cnt) break;
             const int32_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
@@ -228,13 +234,29 @@ private:
         }
     }
 
+    static void run_range_seh(int32_t count, ParallelForInvokeFn fn, void* ctx) noexcept {
+        if (!fn || count <= 0) return;
+        uint32_t fault_code = 0u;
+        if (!seh_try_call([&]() {
+                for (int32_t i = 0; i < count; ++i) fn(ctx, i);
+            }, &fault_code)) {
+            CrashShieldRegistry::get().record_fault(
+                ShieldEngine::WorkerPool, fault_code, reinterpret_cast<uintptr_t>(fn), "ParallelFor::inline");
+        }
+    }
+
     void drain_work_seh() noexcept {
-        __try {
-            drain_work();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        uint32_t fault_code = 0u;
+        if (!seh_try_call([this]() {
+                drain_work();
+            }, &fault_code)) {
+            CrashShieldRegistry::get().record_fault(
+                ShieldEngine::WorkerPool, fault_code, reinterpret_cast<uintptr_t>(job_invoke_), "ParallelFor::drain");
+        }
     }
 
     static DWORD WINAPI worker_entry(LPVOID param) {
+        install_thread_stack_guarantee(32768u);
         auto* arg = static_cast<WorkerArg*>(param);
         arg->pool->worker_loop(arg->worker_idx);
         return 0;
@@ -308,18 +330,22 @@ public:
 
         stop_.store(false, std::memory_order_relaxed);
         generation_.store(0, std::memory_order_relaxed);
-        worker_count_ = want_workers;
 
-        for (uint32_t i = 0; i < worker_count_; ++i) {
-            args_[i].pool = this;
-            args_[i].worker_idx = i;
-            // Pure AVX2 leaf kernels use <16 KB stack; 256 KB reservation cuts idle stack VA by 75%!
-            threads_[i] = CreateThread(
-                nullptr, 256u * 1024u, &worker_entry, &args_[i],
+        uint32_t created = 0;
+        for (uint32_t i = 0; i < want_workers; ++i) {
+            args_[created].pool = this;
+            args_[created].worker_idx = created;
+            HANDLE ht = CreateThread(
+                nullptr, 256u * 1024u, &worker_entry, &args_[created],
                 STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr
             );
+            if (ht) {
+                threads_[created] = ht;
+                ++created;
+            }
         }
-        initialized_.store(true, std::memory_order_release);
+        worker_count_ = created;
+        initialized_.store(created > 0, std::memory_order_release);
     }
 
     // Thread-safe lazy initialization (preserves exact Gen-0 sizeof(TurboWorkerPool)!)
@@ -335,6 +361,9 @@ public:
 
     void shutdown() {
         if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
+        for (int s = 0; busy_.load(std::memory_order_acquire) && s < 250; ++s) {
+            Sleep(1);
+        }
         stop_.store(true, std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_acq_rel);
         WakeByAddressAll(&generation_);
@@ -350,22 +379,23 @@ public:
 
     // Dispatches fn over horizontal strips of `br`. Returns true if executed multi-threaded.
     bool dispatch_strips(const PWBlockRender* br, KernelFn fn, int32_t min_pixels) {
+        if (!br || !fn) return false;
         if (!initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
-            fn(const_cast<PWBlockRender*>(br));
+            call_kernel_seh(fn, const_cast<PWBlockRender*>(br));
             return false;
         }
         const int32_t step  = (br->dst_mode > 1) ? br->dst_mode : 1;
         const int32_t dst_h = (br->height + step - 1) / step;
         const int64_t pixels = static_cast<int64_t>(br->width) * static_cast<int64_t>(br->height);
         if (pixels < min_pixels || dst_h < 16) {
-            fn(const_cast<PWBlockRender*>(br));
+            call_kernel_seh(fn, const_cast<PWBlockRender*>(br));
             return false;
         }
 
         // Non-blocking ownership: if another CSP thread is currently using the pool, run inline.
         bool expected = false;
         if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-            fn(const_cast<PWBlockRender*>(br));
+            call_kernel_seh(fn, const_cast<PWBlockRender*>(br));
             return false;
         }
 
@@ -374,7 +404,7 @@ public:
         const uint32_t total_lanes = worker_count_ + 1;
         if (dst_h < static_cast<int32_t>(total_lanes * 4u) || total_lanes < 2) {
             busy_.store(false, std::memory_order_release);
-            fn(const_cast<PWBlockRender*>(br));
+            call_kernel_seh(fn, const_cast<PWBlockRender*>(br));
             return false;
         }
         const uint32_t active_lanes = total_lanes;
@@ -388,8 +418,8 @@ public:
         generation_.fetch_add(1, std::memory_order_release);
         WakeByAddressAll(&generation_);
 
-        // Calling thread executes strip 0!
-        run_strip(0, active_lanes, br, fn);
+        // Calling thread executes strip 0 (SEH protected)!
+        run_strip_seh(0, active_lanes, br, fn);
 
         // Wait for workers (short spin for sub-millisecond tiles, then zero-CPU WaitOnAddress)
         uint32_t rem = remaining_.load(std::memory_order_acquire);
@@ -413,6 +443,15 @@ private:
         uint32_t         worker_idx;
     };
 
+    static void call_kernel_seh(KernelFn fn, PWBlockRender* br) noexcept {
+        if (!fn || !br) return;
+        uint32_t fault_code = 0u;
+        if (!seh_try_call([fn, br]() { fn(br); }, &fault_code)) {
+            CrashShieldRegistry::get().record_fault(
+                ShieldEngine::WorkerPool, fault_code, reinterpret_cast<uintptr_t>(fn), "TurboWorkerPool::kernel");
+        }
+    }
+
     static void run_strip(uint32_t lane, uint32_t lanes, const PWBlockRender* src_br, KernelFn fn) {
         const int32_t step  = (src_br->dst_mode > 1) ? src_br->dst_mode : 1;
         const int32_t dst_h = (src_br->height + step - 1) / step;
@@ -435,7 +474,19 @@ private:
         fn(&sub);
     }
 
+    static void run_strip_seh(uint32_t lane, uint32_t lanes, const PWBlockRender* src_br, KernelFn fn) noexcept {
+        if (!src_br || !fn) return;
+        uint32_t fault_code = 0u;
+        if (!seh_try_call([lane, lanes, src_br, fn]() {
+                run_strip(lane, lanes, src_br, fn);
+            }, &fault_code)) {
+            CrashShieldRegistry::get().record_fault(
+                ShieldEngine::WorkerPool, fault_code, reinterpret_cast<uintptr_t>(fn), "TurboWorkerPool::strip");
+        }
+    }
+
     static DWORD WINAPI worker_entry(LPVOID param) {
+        install_thread_stack_guarantee(32768u);
         auto* arg = static_cast<WorkerArg*>(param);
         arg->pool->worker_loop(arg->worker_idx);
         return 0;
@@ -462,7 +513,7 @@ private:
 
             const uint32_t lanes = job_lanes_;
             if (my_lane < lanes) {
-                run_strip(my_lane, lanes, job_br_, job_fn_);
+                run_strip_seh(my_lane, lanes, job_br_, job_fn_);
                 if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     WakeByAddressSingle(&remaining_);
                 }
@@ -541,25 +592,29 @@ public:
         if (want > kMaxWorkers) want = kMaxWorkers;
 
         stop_.store(false, std::memory_order_relaxed);
-        worker_count_ = want;
-
-        for (uint32_t i = 0; i < worker_count_; ++i) {
-            workers_[i].wake_gen.store(0, std::memory_order_relaxed);
-            workers_[i].sleeping.store(false, std::memory_order_relaxed);
-            args_[i].pool = this;
-            args_[i].worker_idx = i;
+        uint32_t created = 0;
+        for (uint32_t i = 0; i < want; ++i) {
+            workers_[created].wake_gen.store(0, std::memory_order_relaxed);
+            workers_[created].sleeping.store(false, std::memory_order_relaxed);
+            args_[created].pool = this;
+            args_[created].worker_idx = created;
             // Pure-SIMD SMT resample workers use <32 KB stack (256 KB reservation saves 75% stack VA);
             // general canvas ParallelFor workers keep default 1 MB stack for arbitrary CSP callbacks.
             const SIZE_T stack_sz = allow_smt ? (256u * 1024u) : 0u;
             const DWORD  flags    = allow_smt ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0u;
-            threads_[i] = CreateThread(nullptr, stack_sz, &worker_entry, &args_[i], flags, nullptr);
-            if (threads_[i] && above_normal_prio) {
-                // Match CSP's high-priority render worker level so background AV/indexers/compilers
-                // never preempt a render worker while the UI thread waits in WaitOnAddress!
-                SetThreadPriority(threads_[i], THREAD_PRIORITY_ABOVE_NORMAL);
+            HANDLE ht = CreateThread(nullptr, stack_sz, &worker_entry, &args_[created], flags, nullptr);
+            if (ht) {
+                threads_[created] = ht;
+                if (above_normal_prio) {
+                    // Match CSP's high-priority render worker level so background AV/indexers/compilers
+                    // never preempt a render worker while the UI thread waits in WaitOnAddress!
+                    SetThreadPriority(ht, THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                ++created;
             }
         }
-        initialized_.store(true, std::memory_order_release);
+        worker_count_ = created;
+        initialized_.store(created > 0, std::memory_order_release);
     }
 
     // Thread-safe lazy initialization for infrequently used secondary pools (e.g. CPU ResampleRect)
@@ -574,6 +629,11 @@ public:
 
     void shutdown(bool process_terminating = false) noexcept {
         if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
+        if (!process_terminating) {
+            for (int s = 0; busy_.load(std::memory_order_acquire) && s < 250; ++s) {
+                Sleep(1);
+            }
+        }
         stop_.store(true, std::memory_order_release);
         for (uint32_t i = 0; i < worker_count_; ++i) {
             workers_[i].wake_gen.fetch_add(1, std::memory_order_seq_cst);
@@ -607,14 +667,12 @@ public:
     void     set_brush_warm(bool active) noexcept { brush_warm_.store(active, std::memory_order_release); }
 
     bool dispatch(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) noexcept {
-        if (count <= 0) return false;
+        if (count <= 0 || !invoke) return false;
         if (count == 1 || max_threads <= 1 || g_in_parallel_for ||
             !initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
-            for (int32_t i = 0; i < count; ++i) {
-                invoke(payload, i);
-            }
+            run_range_seh(count, invoke, payload);
             g_in_parallel_for = prev;
             return false;
         }
@@ -631,8 +689,7 @@ public:
                 QueryPerformanceCounter(&t0);
                 const bool prev = g_in_parallel_for;
                 g_in_parallel_for = true;
-                invoke(payload, 0);
-                invoke(payload, 1);
+                run_range_seh(2, invoke, payload);
                 g_in_parallel_for = prev;
                 QueryPerformanceCounter(&t1);
                 const uint64_t per_item_us = (t1.QuadPart > t0.QuadPart)
@@ -649,9 +706,7 @@ public:
         if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
-            for (int32_t i = 0; i < count; ++i) {
-                invoke(payload, i);
-            }
+            run_range_seh(count, invoke, payload);
             g_in_parallel_for = prev;
             return false;
         }
@@ -665,7 +720,7 @@ public:
             busy_.store(false, std::memory_order_release);
             const bool prev = g_in_parallel_for;
             g_in_parallel_for = true;
-            for (int32_t i = 0; i < count; ++i) invoke(payload, i);
+            run_range_seh(count, invoke, payload);
             g_in_parallel_for = prev;
             return false;
         }
@@ -705,7 +760,7 @@ public:
         if (count == 2) {
             LARGE_INTEGER c2_t0{}, c2_t1{};
             QueryPerformanceCounter(&c2_t0);
-            const int32_t done_here = drain_work_counted();
+            const int32_t done_here = drain_work_counted_seh();
             QueryPerformanceCounter(&c2_t1);
             if (done_here > 0) {
                 const uint64_t elapsed_us = (c2_t1.QuadPart > c2_t0.QuadPart)
@@ -716,7 +771,7 @@ public:
                 ema_c2_item_us_.store((old_ema * 3u + per_item) >> 2, std::memory_order_relaxed);
             }
         } else {
-            drain_work();
+            drain_work_seh();
         }
         g_in_parallel_for = prev;
 
@@ -738,16 +793,16 @@ public:
     // is a separate leaf-only worker set whose tasks perform pure pixel math with zero CSP calls
     // or locks (zero deadlock risk!). Keeps all active_workers warm during back-to-back bursts.
     bool dispatch_leaf(int32_t count, ParallelForInvokeFn invoke, void* payload, uint32_t max_threads) noexcept {
-        if (count <= 0) return false;
+        if (count <= 0 || !invoke) return false;
         if (count == 1 || max_threads <= 1 ||
             !initialized_.load(std::memory_order_acquire) || worker_count_ == 0) {
-            for (int32_t i = 0; i < count; ++i) invoke(payload, i);
+            run_range_seh(count, invoke, payload);
             return false;
         }
 
         bool expected = false;
         if (!busy_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-            for (int32_t i = 0; i < count; ++i) invoke(payload, i);
+            run_range_seh(count, invoke, payload);
             return false;
         }
 
@@ -758,7 +813,7 @@ public:
         if (max_workers < active_workers) active_workers = max_workers;
         if (active_workers == 0) {
             busy_.store(false, std::memory_order_release);
-            for (int32_t i = 0; i < count; ++i) invoke(payload, i);
+            run_range_seh(count, invoke, payload);
             return false;
         }
 
@@ -796,7 +851,7 @@ public:
         if (local_warm) stat_warm_wakes_.fetch_add(local_warm, std::memory_order_relaxed);
         if (local_cold) stat_cold_wakes_.fetch_add(local_cold, std::memory_order_relaxed);
 
-        drain_work();
+        drain_work_seh();
 
         uint32_t rem = remaining_.load(std::memory_order_acquire);
         for (int spin = 0; static_cast<int32_t>(rem) > 0 && spin < 20000; ++spin) {
@@ -821,10 +876,11 @@ private:
         uint32_t        worker_idx;
     };
 
-    inline int32_t drain_work_counted() noexcept {
+    inline int32_t drain_work_counted() {
         const int32_t cnt = job_count_;
         const ParallelForInvokeFn fn = job_invoke_;
         void* const ctx = job_payload_;
+        if (!fn) return 0;
         int32_t done = 0;
         while (true) {
             if (next_idx_.load(std::memory_order_relaxed) >= cnt) break;
@@ -836,17 +892,35 @@ private:
         return done;
     }
 
-    inline void drain_work() noexcept {
-        (void)drain_work_counted();
+    static void run_range_seh(int32_t count, ParallelForInvokeFn fn, void* ctx) noexcept {
+        if (!fn || count <= 0) return;
+        uint32_t fault_code = 0u;
+        if (!seh_try_call([&]() {
+                for (int32_t i = 0; i < count; ++i) fn(ctx, i);
+            }, &fault_code)) {
+            CrashShieldRegistry::get().record_fault(
+                ShieldEngine::WorkerPool, fault_code, reinterpret_cast<uintptr_t>(fn), "FastCanvasPool::inline");
+        }
+    }
+
+    int32_t drain_work_counted_seh() noexcept {
+        int32_t done = 0;
+        uint32_t fault_code = 0u;
+        if (!seh_try_call([this, &done]() {
+                done = drain_work_counted();
+            }, &fault_code)) {
+            CrashShieldRegistry::get().record_fault(
+                ShieldEngine::WorkerPool, fault_code, reinterpret_cast<uintptr_t>(job_invoke_), "FastCanvasPool::drain");
+        }
+        return done;
     }
 
     void drain_work_seh() noexcept {
-        __try {
-            drain_work();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        (void)drain_work_counted_seh();
     }
 
     static DWORD WINAPI worker_entry(LPVOID param) {
+        install_thread_stack_guarantee(32768u);
         auto* arg = static_cast<WorkerArg*>(param);
         arg->pool->worker_loop(arg->worker_idx);
         return 0;

@@ -303,9 +303,11 @@ public:
         bool        enable_shadow,
         bool        enable_post_read_flush,
         bool        track_stats,
-        bool        is_hot_reload = false
+        bool        is_hot_reload = false,
+        bool        verified_5210_profile = false
     ) noexcept {
-        if (!exe_base || s_installed_.exchange(true)) return;
+        if (!exe_base || !verified_5210_profile) return;
+        if (s_installed_.exchange(true)) return;
         s_exe_base_      = exe_base;
         s_stats_         = stats;
         s_is_hot_reload_ = is_hot_reload;
@@ -419,6 +421,7 @@ private:
         void* orig = direct_orig ? direct_orig : *reinterpret_cast<void**>(slot_addr);
         if (orig && orig != replacement) {
             *out_orig = orig;
+            std::atomic_thread_fence(std::memory_order_release);
             InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot_addr), replacement);
         }
         DWORD dummy = 0;
@@ -455,6 +458,7 @@ private:
             orig = cur;
         }
         *out_orig = orig;
+        std::atomic_thread_fence(std::memory_order_release);
         InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot_addr), replacement);
         return true;
     }
@@ -537,7 +541,7 @@ private:
         if (s_track_.load(std::memory_order_relaxed) && s_stats_) {
             s_stats_->gl_wgl_make_current_calls.fetch_add(1, std::memory_order_relaxed);
         }
-        const BOOL ok = s_orig_wglMakeCurrent_(hdc, hglrc);
+        const BOOL ok = s_orig_wglMakeCurrent_ ? s_orig_wglMakeCurrent_(hdc, hglrc) : FALSE;
         if (ok) {
             ensure_glew_hooks_intact();
             t_cur_hdc_     = hglrc ? hdc : nullptr;
@@ -566,7 +570,7 @@ private:
         }
         s_reg_.on_delete_context(hglrc);
         s_ctx_delete_gen_.fetch_add(1, std::memory_order_release);
-        return s_orig_wglDeleteContext_(hglrc);
+        return s_orig_wglDeleteContext_ ? s_orig_wglDeleteContext_(hglrc) : FALSE;
     }
 
     // ---- Texture hooks ----
@@ -588,7 +592,7 @@ private:
                 }
                 return static_cast<uint8_t>(gl_shadow_detail::kGL_TRUE);
             }
-            const uint8_t r = s_orig_glIsTexture_(tex);
+            const uint8_t r = s_orig_glIsTexture_ ? s_orig_glIsTexture_(tex) : 0u;
             if (r != 0 && ctx) {
                 ctx->tex_live.set(tex);
             }
@@ -597,12 +601,12 @@ private:
             }
             return r;
         }
-        return s_orig_glIsTexture_(tex);
+        return s_orig_glIsTexture_ ? s_orig_glIsTexture_(tex) : 0u;
     }
 
     static void WINAPI hk_glBindTexture(uint32_t target, uint32_t tex) noexcept {
         t_just_did_readpixels_ = false;
-        s_orig_glBindTexture_(target, tex);
+        if (s_orig_glBindTexture_) s_orig_glBindTexture_(target, tex);
         if (tex != 0 && gl_shadow_detail::is_valid_tex_target(target)) {
             if (auto* ctx = current_ctx()) {
                 ctx->tex_live.set(tex);
@@ -612,7 +616,7 @@ private:
 
     static void WINAPI hk_glDeleteTextures(int32_t n, const uint32_t* textures) noexcept {
         t_just_did_readpixels_ = false;
-        s_orig_glDeleteTextures_(n, textures);
+        if (s_orig_glDeleteTextures_) s_orig_glDeleteTextures_(n, textures);
         s_reg_.on_delete_textures(n, textures);
     }
 
@@ -631,6 +635,7 @@ private:
                         }
                         return;
                     }
+                    if (!s_orig_glGetIntegerv_) return;
                     s_orig_glGetIntegerv_(pname, params);
                     ctx->cur_prog.store(*params, std::memory_order_relaxed);
                     ctx->cur_prog_valid.store(true, std::memory_order_relaxed);
@@ -648,6 +653,7 @@ private:
                         }
                         return;
                     }
+                    if (!s_orig_glGetIntegerv_) return;
                     s_orig_glGetIntegerv_(pname, params);
                     ctx->pack_align.store(*params, std::memory_order_relaxed);
                     ctx->pack_align_valid.store(true, std::memory_order_relaxed);
@@ -666,6 +672,7 @@ private:
                         }
                         return;
                     }
+                    if (!s_orig_glGetIntegerv_) return;
                     s_orig_glGetIntegerv_(pname, params);
                     if (*params > 0) {
                         ctx->max_tex_size.store(*params, std::memory_order_relaxed);
@@ -678,7 +685,7 @@ private:
                 }
             }
         }
-        s_orig_glGetIntegerv_(pname, params);
+        if (s_orig_glGetIntegerv_) s_orig_glGetIntegerv_(pname, params);
     }
 
     static void WINAPI hk_glPixelStorei(uint32_t pname, int32_t param) noexcept {
@@ -692,6 +699,7 @@ private:
                 }
                 return;
             }
+            if (!s_orig_glPixelStorei_) return;
             s_orig_glPixelStorei_(pname, param);
             if (ctx && (param == 1 || param == 2 || param == 4 || param == 8)) {
                 ctx->pack_align.store(param, std::memory_order_relaxed);
@@ -700,12 +708,12 @@ private:
             return;
         }
         t_just_did_readpixels_ = false;
-        s_orig_glPixelStorei_(pname, param);
+        if (s_orig_glPixelStorei_) s_orig_glPixelStorei_(pname, param);
     }
 
     static void WINAPI hk_glPopClientAttrib() noexcept {
         t_just_did_readpixels_ = false;
-        s_orig_glPopClientAttrib_();
+        if (s_orig_glPopClientAttrib_) s_orig_glPopClientAttrib_();
         if (auto* ctx = current_ctx()) {
             // glPopClientAttrib may restore GL_PACK_ALIGNMENT -> invalidate shadow scalar!
             ctx->pack_align_valid.store(false, std::memory_order_relaxed);
@@ -719,7 +727,7 @@ private:
         const bool track = s_track_.load(std::memory_order_relaxed) && (s_stats_ != nullptr);
         LARGE_INTEGER t0{}, t1{};
         if (track) QueryPerformanceCounter(&t0);
-        s_orig_glReadPixels_(x, y, w, h, format, type, data);
+        if (s_orig_glReadPixels_) s_orig_glReadPixels_(x, y, w, h, format, type, data);
         if (track) {
             QueryPerformanceCounter(&t1);
             s_stats_->gl_readpixels_calls.fetch_add(1, std::memory_order_relaxed);
@@ -748,18 +756,18 @@ private:
             }
             return;
         }
-        s_orig_glFinish_();
+        if (s_orig_glFinish_) s_orig_glFinish_();
     }
 
     static void WINAPI hk_glFlush() noexcept {
         t_just_did_readpixels_ = false;
-        s_orig_glFlush_();
+        if (s_orig_glFlush_) s_orig_glFlush_();
     }
 
     // ---- Shader program extension hooks ----
     static uint32_t WINAPI hk_glCreateProgram() noexcept {
         t_just_did_readpixels_ = false;
-        const uint32_t prog = s_orig_glCreateProgram_();
+        const uint32_t prog = s_orig_glCreateProgram_ ? s_orig_glCreateProgram_() : 0u;
         if (prog != 0) {
             if (auto* ctx = current_ctx()) {
                 ctx->prog_live.set(prog);
@@ -770,7 +778,7 @@ private:
 
     static void WINAPI hk_glDeleteProgram(uint32_t prog) noexcept {
         t_just_did_readpixels_ = false;
-        s_orig_glDeleteProgram_(prog);
+        if (s_orig_glDeleteProgram_) s_orig_glDeleteProgram_(prog);
         s_reg_.on_delete_program(prog);
     }
 
@@ -789,7 +797,7 @@ private:
                 }
                 return static_cast<uint8_t>(gl_shadow_detail::kGL_TRUE);
             }
-            const uint8_t r = s_orig_glIsProgram_(prog);
+            const uint8_t r = s_orig_glIsProgram_ ? s_orig_glIsProgram_(prog) : 0u;
             if (r != 0 && ctx) {
                 ctx->prog_live.set(prog);
             }
@@ -798,12 +806,12 @@ private:
             }
             return r;
         }
-        return s_orig_glIsProgram_(prog);
+        return s_orig_glIsProgram_ ? s_orig_glIsProgram_(prog) : 0u;
     }
 
     static void WINAPI hk_glUseProgram(uint32_t prog) noexcept {
         t_just_did_readpixels_ = false;
-        s_orig_glUseProgram_(prog);
+        if (s_orig_glUseProgram_) s_orig_glUseProgram_(prog);
         if (auto* ctx = current_ctx()) {
             if (prog == 0 || ctx->prog_live.test(prog)) {
                 ctx->cur_prog.store(static_cast<int32_t>(prog), std::memory_order_relaxed);
@@ -831,7 +839,7 @@ private:
                 }
                 return static_cast<uint8_t>(gl_shadow_detail::kGL_TRUE);
             }
-            const uint8_t r = orig(fbo);
+            const uint8_t r = orig ? orig(fbo) : 0u;
             if (r != 0 && ctx) {
                 ctx->fbo_live.set(fbo);
             }
@@ -840,12 +848,12 @@ private:
             }
             return r;
         }
-        return orig(fbo);
+        return orig ? orig(fbo) : 0u;
     }
 
     static void WINAPI hk_glBindFramebuffer_impl(uint32_t target, uint32_t fbo, GlBindFramebufferFn orig) noexcept {
         t_just_did_readpixels_ = false;
-        orig(target, fbo);
+        if (orig) orig(target, fbo);
         if (fbo != 0 && gl_shadow_detail::is_valid_fbo_target(target)) {
             if (auto* ctx = current_ctx()) {
                 ctx->fbo_live.set(fbo);
@@ -855,7 +863,7 @@ private:
 
     static void WINAPI hk_glDeleteFramebuffers_impl(int32_t n, const uint32_t* fbos, GlDeleteFramebuffersFn orig) noexcept {
         t_just_did_readpixels_ = false;
-        orig(n, fbos);
+        if (orig) orig(n, fbos);
         if (n > 0 && fbos) {
             if (auto* ctx = current_ctx()) {
                 for (int32_t i = 0; i < n; ++i) {
@@ -1108,6 +1116,70 @@ public:
     }
 
 private:
+    int32_t run_impl_locked_pod(
+        void*          offscreen,
+        int32_t        src_w,
+        int32_t        src_h,
+        const uint8_t* src_rgba,
+        const int32_t* dst_rect,
+        bool           skip_unpremul,
+        uint64_t&      out_total_px
+    ) const noexcept {
+        alignas(16) uint8_t lock_buf[0x180]{};
+        alignas(16) uint8_t iter_buf[0x80]{};
+        bool lock_constructed = false;
+        uint64_t total_px = 0;
+
+        __try {
+            fn_lock_ctor_(lock_buf, offscreen);
+            lock_constructed = true;
+
+            const int32_t rgb_stride   = fn_rgb_stride_(lock_buf);
+            const int32_t alpha_stride = fn_alpha_str_(lock_buf);
+
+            if (fn_lock_rect_(lock_buf, 1, dst_rect)) {
+                fn_iter_ctor_(iter_buf, lock_buf, 1);
+                int32_t sub_rc[4]{};
+                while (fn_iter_next_(iter_buf, sub_rc)) {
+                    fn_lock_seek_(lock_buf, sub_rc[0], sub_rc[1]);
+                    uint8_t* dst_rgb   = fn_rgb_ptr_(lock_buf);
+                    uint8_t* dst_alpha = fn_alpha_ptr_(lock_buf);
+                    if (!dst_rgb) continue;
+
+                    const int32_t y_end = (sub_rc[3] < src_h) ? sub_rc[3] : src_h;
+                    const int32_t x_w1  = src_w - sub_rc[0];
+                    const int32_t x_w2  = sub_rc[2] - sub_rc[0];
+                    const int32_t w     = (src_w < sub_rc[2]) ? x_w1 : x_w2;
+
+                    if (sub_rc[1] < y_end && w > 0) {
+                        const int32_t rows = y_end - sub_rc[1];
+                        const int64_t src_row_stride = static_cast<int64_t>(src_w) * 4LL;
+                        const uint8_t* src_row = src_rgba
+                            + static_cast<int64_t>(sub_rc[1]) * src_row_stride
+                            + static_cast<int64_t>(sub_rc[0]) * 4LL;
+
+                        for (int32_t r = 0; r < rows; ++r) {
+                            unpremul_3d_readback_row_avx2(src_row, dst_rgb, dst_alpha, w, skip_unpremul);
+                            src_row += src_row_stride;
+                            dst_rgb += rgb_stride;
+                            if (dst_alpha) dst_alpha += alpha_stride;
+                        }
+                        total_px += static_cast<uint64_t>(w) * static_cast<uint64_t>(rows);
+                    }
+                }
+            }
+
+            // Exact stock order @ 0x1426B6EE9..0x1426B6EFA: mark dirty, then destroy lock
+            fn_mark_dirty_(offscreen);
+        } __finally {
+            if (lock_constructed) {
+                fn_lock_dtor_(lock_buf);
+            }
+        }
+        out_total_px = total_px;
+        return 1;
+    }
+
     int32_t run_impl(
         const int32_t* mode_obj,
         void**         dst_offscreen_sp,
@@ -1122,56 +1194,13 @@ private:
         if (!offscreen) return 0;
 
         const bool skip_unpremul = (*mode_obj != 0);
-
-        alignas(16) uint8_t lock_buf[0x180]{};
-        alignas(16) uint8_t iter_buf[0x80]{};
-        fn_lock_ctor_(lock_buf, offscreen);
-
-        const int32_t rgb_stride   = fn_rgb_stride_(lock_buf);
-        const int32_t alpha_stride = fn_alpha_str_(lock_buf);
         uint64_t total_px = 0;
-
-        if (fn_lock_rect_(lock_buf, 1, dst_rect)) {
-            fn_iter_ctor_(iter_buf, lock_buf, 1);
-            int32_t sub_rc[4]{};
-            while (fn_iter_next_(iter_buf, sub_rc)) {
-                fn_lock_seek_(lock_buf, sub_rc[0], sub_rc[1]);
-                uint8_t* dst_rgb   = fn_rgb_ptr_(lock_buf);
-                uint8_t* dst_alpha = fn_alpha_ptr_(lock_buf);
-                if (!dst_rgb) continue;
-
-                const int32_t y_end = (sub_rc[3] < src_h) ? sub_rc[3] : src_h;
-                const int32_t x_w1  = src_w - sub_rc[0];
-                const int32_t x_w2  = sub_rc[2] - sub_rc[0];
-                const int32_t w     = (src_w < sub_rc[2]) ? x_w1 : x_w2;
-
-                if (sub_rc[1] < y_end && w > 0) {
-                    const int32_t rows = y_end - sub_rc[1];
-                    const int64_t src_row_stride = static_cast<int64_t>(src_w) * 4LL;
-                    const uint8_t* src_row = src_rgba
-                        + static_cast<int64_t>(sub_rc[1]) * src_row_stride
-                        + static_cast<int64_t>(sub_rc[0]) * 4LL;
-
-                    for (int32_t r = 0; r < rows; ++r) {
-                        unpremul_3d_readback_row_avx2(src_row, dst_rgb, dst_alpha, w, skip_unpremul);
-                        src_row += src_row_stride;
-                        dst_rgb += rgb_stride;
-                        if (dst_alpha) dst_alpha += alpha_stride;
-                    }
-                    total_px += static_cast<uint64_t>(w) * static_cast<uint64_t>(rows);
-                }
-            }
-        }
-
-        // Exact stock order @ 0x1426B6EE9..0x1426B6EFA: mark dirty, then destroy lock
-        fn_mark_dirty_(*dst_offscreen_sp);
-        fn_lock_dtor_(lock_buf);
-
+        const int32_t rc = run_impl_locked_pod(offscreen, src_w, src_h, src_rgba, dst_rect, skip_unpremul, total_px);
         if (track) {
             stats.gl_unpremul_calls.fetch_add(1, std::memory_order_relaxed);
             stats.gl_unpremul_pixels.fetch_add(total_px, std::memory_order_relaxed);
         }
-        return 1;
+        return rc;
     }
 
     LockCtorFn fn_lock_ctor_  = nullptr;
@@ -1379,21 +1408,26 @@ public:
     };
 
     static inline void sp_addref_raw(uint8_t* ctrl) noexcept {
-        if (ctrl) {
+        if (!ctrl) return;
+        __try {
             _InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 8), 1);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
 
     static inline void sp_release_raw(uint8_t* ctrl) noexcept {
         if (!ctrl) return;
-        if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 8), -1) == 1) {
-            auto** vt = *reinterpret_cast<void***>(ctrl);
-            using VFn = void(__fastcall*)(void*);
-            reinterpret_cast<VFn>(vt[1])(ctrl); // dispose (+0x08)
-            if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 12), -1) == 1) {
-                vt = *reinterpret_cast<void***>(ctrl);
-                reinterpret_cast<VFn>(vt[2])(ctrl); // destroy (+0x10)
+        __try {
+            if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 8), -1) == 1) {
+                auto** vt = *reinterpret_cast<void***>(ctrl);
+                using VFn = void(__fastcall*)(void*);
+                reinterpret_cast<VFn>(vt[1])(ctrl); // dispose (+0x08)
+                if (_InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 12), -1) == 1) {
+                    vt = *reinterpret_cast<void***>(ctrl);
+                    reinterpret_cast<VFn>(vt[2])(ctrl); // destroy (+0x10)
+                }
             }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
 
@@ -1483,6 +1517,23 @@ public:
     // Because 0x1425D664B ignores the return value of C3DReadbackMgr::Begin, any viewport
     // exceeding mgr->max_w/max_h (e.g. 2x AA / supersampling / border padding) previously
     // rendered corrupted 3D tiles. This guard guarantees Begin NEVER fails due to max_w/max_h!
+    static inline bool copy_cam_sp_addref_seh(void* cam_sp_raw, RawSharedPtr& out) noexcept {
+        out = RawSharedPtr{ nullptr, nullptr };
+        if (!cam_sp_raw) return false;
+        __try {
+            auto* cam_sp = reinterpret_cast<const RawSharedPtr*>(cam_sp_raw);
+            if (cam_sp->ptr) {
+                out = *cam_sp;
+                sp_addref_raw(out.ctrl);
+                return true;
+            }
+            return false;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out = RawSharedPtr{ nullptr, nullptr };
+            return false;
+        }
+    }
+
     int32_t guard_readback_begin_seh(
         ReadbackMgrBeginFn orig,
         void*              mgr_raw,
@@ -1492,13 +1543,9 @@ public:
         if (!mgr_raw || !cam_sp_raw || !fn_reset_mgr_ || !fn_init_mgr_) {
             return orig(mgr_raw, cam_sp_raw);
         }
-        auto* mgr    = reinterpret_cast<C3DReadbackMgrLayout*>(mgr_raw);
-        auto* cam_sp = reinterpret_cast<RawSharedPtr*>(cam_sp_raw);
+        auto* mgr = reinterpret_cast<C3DReadbackMgrLayout*>(mgr_raw);
         RawSharedPtr retry_sp{ nullptr, nullptr };
-        if (cam_sp->ptr) {
-            retry_sp = *cam_sp;
-            sp_addref_raw(retry_sp.ctrl);
-        }
+        (void)copy_cam_sp_addref_seh(cam_sp_raw, retry_sp);
 
         int32_t ok = orig(mgr_raw, cam_sp_raw); // consumes *cam_sp
         if (ok == 0 && retry_sp.ptr) {
@@ -1851,8 +1898,12 @@ public:
             sp_weak_release_raw(tracked_3d_offs_.front().ctrl);
             tracked_3d_offs_.erase(tracked_3d_offs_.begin());
         }
-        sp_weak_addref_raw(sp.ctrl);
-        tracked_3d_offs_.push_back(sp);
+        try {
+            sp_weak_addref_raw(sp.ctrl);
+            tracked_3d_offs_.push_back(sp);
+        } catch (...) {
+            sp_weak_release_raw(sp.ctrl);
+        }
     }
 
     // Force-invalidate every valid tile on every live tracked 3D layer PWOffscreen!
@@ -1865,8 +1916,13 @@ public:
             for (size_t i = 0; i < tracked_3d_offs_.size(); ) {
                 auto& e = tracked_3d_offs_[i];
                 if (sp_try_lock_weak_seh(e.ctrl)) {
-                    live_pinned.push_back(e);
-                    ++i;
+                    try {
+                        live_pinned.push_back(e);
+                        ++i;
+                    } catch (...) {
+                        MacroTile3DRenderer::sp_release_raw(e.ctrl);
+                        break;
+                    }
                 } else {
                     sp_weak_release_raw(e.ctrl);
                     tracked_3d_offs_.erase(tracked_3d_offs_.begin() + static_cast<ptrdiff_t>(i));
@@ -1916,7 +1972,7 @@ public:
         ctx.missed.clear();
 
         if (!fn_get_w_ || !fn_get_h_ || !fn_is_valid_ || !fn_mark_valid_ || !fn_lock_ctor_ ||
-            !layer_sp_raw || !scene_sp_raw || !dst_off_sp_raw || !*dst_off_sp_raw || !dirty_rect) {
+            !layer_sp_raw || !scene_sp_raw || !dst_off_sp_raw || !dirty_rect) {
             return;
         }
         if (render_id == -1) return;
@@ -1938,13 +1994,7 @@ public:
         // Require exact integer offset_xy (99.9%+ of calls are (0.0, 0.0))
         int32_t off_x = 0, off_y = 0;
         if (offset_xy) {
-            const double ox = offset_xy[0];
-            const double oy = offset_xy[1];
-            off_x = static_cast<int32_t>(ox);
-            off_y = static_cast<int32_t>(oy);
-            if (static_cast<double>(off_x) != ox || static_cast<double>(off_y) != oy) {
-                return;
-            }
+            if (!read_offset_xy_seh(offset_xy, off_x, off_y)) return;
         }
 
         void* layer_ptr = nullptr;
@@ -2100,11 +2150,13 @@ public:
 
         if (!ctx.missed.empty()) {
             // Pin dst_off so we can safely read newly rendered tiles AFTER stock 0x1425D6020 consumes dst_off_sp!
-            auto* sp = reinterpret_cast<MacroTile3DRenderer::RawSharedPtr*>(dst_off_sp_raw);
-            ctx.pinned_dst = *sp;
-            MacroTile3DRenderer::sp_addref_raw(ctx.pinned_dst.ctrl);
-            ctx.dst_off = dst_off;
-            ctx.active  = true;
+            MacroTile3DRenderer::RawSharedPtr sp{};
+            if (read_raw_sp_seh(dst_off_sp_raw, sp)) {
+                ctx.pinned_dst = sp;
+                MacroTile3DRenderer::sp_addref_raw(ctx.pinned_dst.ctrl);
+                ctx.dst_off = dst_off;
+                ctx.active  = true;
+            }
         } else if (off_x == 0 && off_y == 0) {
             // v3.5.48 Engine 51v4: 100% of dirty_rect tiles hit RAM cache and are marked valid!
             // Caller passes render_id=-1 to 0x1425D6020 -> jumps straight to 0x1425D6AF6 (shared_ptr cleanup)
@@ -2189,6 +2241,18 @@ public:
 
 private:
     // Bodies live in pose3d_key.hpp so Engine 82 can read the same keys without Engine 51.
+    static inline bool read_offset_xy_seh(const double* offset_xy, int32_t& off_x, int32_t& off_y) noexcept {
+        __try {
+            const double ox = offset_xy[0];
+            const double oy = offset_xy[1];
+            off_x = static_cast<int32_t>(ox);
+            off_y = static_cast<int32_t>(oy);
+            return (static_cast<double>(off_x) == ox && static_cast<double>(off_y) == oy);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
     uint64_t read_layer_0834_hash_seh(void* layer_ptr) const noexcept {
         return pose3d::read_layer_0834_hash_seh(prop_fns_, layer_ptr);
     }
@@ -2268,84 +2332,253 @@ private:
         }
     }
 
-    bool read_tile_impl(void* dst_off, const int32_t* rc, CachedCompositeTile& out) const {
-        const int32_t rw = rc[2] - rc[0];
-        const int32_t rh = rc[3] - rc[1];
-        if (rw <= 0 || rh <= 0 || rw > 256 || rh > 256) return false;
+    struct ReadTilePodOut {
+        int32_t w          = 0;
+        int32_t h          = 0;
+        int32_t rgb_bpp    = 0;
+        int32_t alpha_bpp  = 0;
+        uint8_t alpha_kind = 0;
+        size_t  rgb_bytes  = 0u;
+        size_t  alp_bytes  = 0u;
+    };
 
+    bool read_tile_locked_finally(
+        void*           dst_off,
+        const int32_t*  rc,
+        int32_t         rw,
+        int32_t         rh,
+        uint8_t*        rgb_dst,
+        size_t          rgb_cap,
+        uint8_t*        alpha_dst,
+        size_t          alpha_cap,
+        ReadTilePodOut& meta
+    ) const noexcept {
         alignas(16) uint8_t lock_buf[0x180]{};
-        fn_lock_ctor_(lock_buf, dst_off);
+        bool lock_constructed = false;
         bool ok = false;
-        if (fn_lock_rect_(lock_buf, 0, rc) && fn_lock_seek_(lock_buf, rc[0], rc[1])) {
-            const uint8_t* rptr = fn_rgb_ptr_(lock_buf);
-            const uint8_t* aptr = fn_alpha_ptr_(lock_buf);
-            const int32_t  rstr = fn_rgb_stride_(lock_buf);
-            const int32_t  astr = fn_alpha_str_(lock_buf);
-            const int32_t  rbpp = fn_rgb_bpp_(lock_buf);
-            const int32_t  abpp = fn_alpha_bpp_(lock_buf);
-            if (rbpp == 4 && (abpp == 1 || abpp == 0)) {
-                out.w = rw;
-                out.h = rh;
-                out.rgb_bpp = rbpp;
-                out.alpha_bpp = abpp;
-                if (!rptr || (abpp == 1 && !aptr)) {
-                    // Sparse empty 3D tile (all transparent!) -> 0 bytes!
-                    out.alpha_kind = 0;
-                    ok = true;
-                } else {
-                    bool any_nz = (abpp == 0);
-                    bool all_ff = true;
-                    if (abpp == 1) {
-                        for (int32_t r = 0; r < rh; ++r) {
-                            scan_alpha_avx2(aptr + static_cast<size_t>(r) * astr, rw, any_nz, all_ff);
-                        }
-                    }
-                    if (abpp == 1 && !any_nz) {
-                        out.alpha_kind = 0;
+        __try {
+            fn_lock_ctor_(lock_buf, dst_off);
+            lock_constructed = true;
+            if (fn_lock_rect_(lock_buf, 0, rc) && fn_lock_seek_(lock_buf, rc[0], rc[1])) {
+                const uint8_t* rptr = fn_rgb_ptr_(lock_buf);
+                const uint8_t* aptr = fn_alpha_ptr_(lock_buf);
+                const int32_t  rstr = fn_rgb_stride_(lock_buf);
+                const int32_t  astr = fn_alpha_str_(lock_buf);
+                const int32_t  rbpp = fn_rgb_bpp_(lock_buf);
+                const int32_t  abpp = fn_alpha_bpp_(lock_buf);
+                if (rbpp == 4 && (abpp == 1 || abpp == 0)) {
+                    meta.w = rw;
+                    meta.h = rh;
+                    meta.rgb_bpp = rbpp;
+                    meta.alpha_bpp = abpp;
+                    if (!rptr || (abpp == 1 && !aptr)) {
+                        // Sparse empty 3D tile (all transparent!) -> 0 bytes!
+                        meta.alpha_kind = 0;
                         ok = true;
                     } else {
-                        const size_t rbytes = static_cast<size_t>(rw) * 4u;
-                        out.rgb.resize(static_cast<size_t>(rh) * rbytes);
-                        for (int32_t r = 0; r < rh; ++r) {
-                            std::memcpy(out.rgb.data() + static_cast<size_t>(r) * rbytes,
-                                        rptr + static_cast<size_t>(r) * rstr, rbytes);
-                        }
-                        if (all_ff) {
-                            out.alpha_kind = 1;
-                        } else {
-                            out.alpha_kind = 2;
-                            out.alpha.resize(static_cast<size_t>(rw) * static_cast<size_t>(rh));
+                        bool any_nz = (abpp == 0);
+                        bool all_ff = true;
+                        if (abpp == 1) {
                             for (int32_t r = 0; r < rh; ++r) {
-                                std::memcpy(out.alpha.data() + static_cast<size_t>(r) * static_cast<size_t>(rw),
-                                            aptr + static_cast<size_t>(r) * astr, static_cast<size_t>(rw));
+                                scan_alpha_avx2(aptr + static_cast<size_t>(r) * astr, rw, any_nz, all_ff);
                             }
                         }
-                        ok = true;
+                        if (abpp == 1 && !any_nz) {
+                            meta.alpha_kind = 0;
+                            ok = true;
+                        } else {
+                            const size_t rbytes = static_cast<size_t>(rw) * 4u;
+                            const size_t need_rgb = static_cast<size_t>(rh) * rbytes;
+                            if (rgb_dst && rgb_cap >= need_rgb) {
+                                for (int32_t r = 0; r < rh; ++r) {
+                                    std::memcpy(rgb_dst + static_cast<size_t>(r) * rbytes,
+                                                rptr + static_cast<size_t>(r) * rstr, rbytes);
+                                }
+                                meta.rgb_bytes = need_rgb;
+                                if (all_ff) {
+                                    meta.alpha_kind = 1;
+                                    ok = true;
+                                } else {
+                                    const size_t need_alp = static_cast<size_t>(rw) * static_cast<size_t>(rh);
+                                    if (alpha_dst && alpha_cap >= need_alp) {
+                                        meta.alpha_kind = 2;
+                                        meta.alp_bytes = need_alp;
+                                        for (int32_t r = 0; r < rh; ++r) {
+                                            std::memcpy(alpha_dst + static_cast<size_t>(r) * static_cast<size_t>(rw),
+                                                        aptr + static_cast<size_t>(r) * astr, static_cast<size_t>(rw));
+                                        }
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
+        } __finally {
+            if (lock_constructed) {
+                fn_lock_dtor_(lock_buf);
+            }
         }
-        fn_lock_dtor_(lock_buf);
         return ok;
     }
 
-    bool read_tile_seh(void* dst_off, const int32_t* rc, CachedCompositeTile& out) const noexcept {
+    bool read_tile_pod_seh(
+        void*           dst_off,
+        const int32_t*  rc,
+        int32_t         rw,
+        int32_t         rh,
+        uint8_t*        rgb_dst,
+        size_t          rgb_cap,
+        uint8_t*        alpha_dst,
+        size_t          alpha_cap,
+        ReadTilePodOut& meta
+    ) const noexcept {
         __try {
-            return read_tile_impl(dst_off, rc, out);
+            return read_tile_locked_finally(dst_off, rc, rw, rh, rgb_dst, rgb_cap, alpha_dst, alpha_cap, meta);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
     }
 
-    bool write_tile_only_impl(void* dst_off, const int32_t* rc, const CachedCompositeTile& tile) const {
-        const int32_t rw = rc[2] - rc[0];
-        const int32_t rh = rc[3] - rc[1];
+    static bool read_rect_dims_pod_seh(const int32_t* rc, int32_t& rw, int32_t& rh) noexcept {
+        __try {
+            rw = rc[2] - rc[0];
+            rh = rc[3] - rc[1];
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool read_tile_seh(void* dst_off, const int32_t* rc, CachedCompositeTile& out) const noexcept {
+        if (!dst_off || !rc) return false;
+        int32_t rw = 0, rh = 0;
+        if (!read_rect_dims_pod_seh(rc, rw, rh)) {
+            return false;
+        }
+        if (rw <= 0 || rh <= 0 || rw > 256 || rh > 256) return false;
+
+        const size_t max_rgb = static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u;
+        const size_t max_alp = static_cast<size_t>(rw) * static_cast<size_t>(rh);
+        try {
+            out.rgb.resize(max_rgb);
+            out.alpha.resize(max_alp);
+        } catch (...) {
+            out.rgb.clear();
+            out.alpha.clear();
+            return false;
+        }
+
+        ReadTilePodOut meta{};
+        if (!read_tile_pod_seh(dst_off, rc, rw, rh, out.rgb.data(), out.rgb.size(),
+                               out.alpha.data(), out.alpha.size(), meta)) {
+            out.rgb.clear();
+            out.alpha.clear();
+            return false;
+        }
+        out.w          = meta.w;
+        out.h          = meta.h;
+        out.rgb_bpp    = meta.rgb_bpp;
+        out.alpha_bpp  = meta.alpha_bpp;
+        out.alpha_kind = meta.alpha_kind;
+        try {
+            if (meta.rgb_bytes == 0u) out.rgb.clear();
+            else                      out.rgb.resize(meta.rgb_bytes);
+            if (meta.alp_bytes == 0u) out.alpha.clear();
+            else                      out.alpha.resize(meta.alp_bytes);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    bool write_tile_locked_finally(
+        void*          dst_off,
+        const int32_t* rc,
+        int32_t        rw,
+        int32_t        rh,
+        int32_t        tile_rgb_bpp,
+        int32_t        tile_alpha_bpp,
+        uint8_t        tile_alpha_kind,
+        const uint8_t* raw_rgb,
+        const uint8_t* raw_alpha
+    ) const noexcept {
+        alignas(16) uint8_t lock_buf[0x180]{};
+        bool lock_constructed = false;
+        bool ok = false;
+        __try {
+            fn_lock_ctor_(lock_buf, dst_off);
+            lock_constructed = true;
+            if (fn_lock_rect_(lock_buf, 1, rc) && fn_lock_seek_(lock_buf, rc[0], rc[1])) {
+                uint8_t*      rptr = fn_rgb_ptr_(lock_buf);
+                uint8_t*      aptr = fn_alpha_ptr_(lock_buf);
+                const int32_t rstr = fn_rgb_stride_(lock_buf);
+                const int32_t astr = fn_alpha_str_(lock_buf);
+                const int32_t rbpp = fn_rgb_bpp_(lock_buf);
+                const int32_t abpp = fn_alpha_bpp_(lock_buf);
+                if (rbpp == tile_rgb_bpp && abpp == tile_alpha_bpp && rptr) {
+                    const size_t rbytes = static_cast<size_t>(rw) * 4u;
+                    for (int32_t r = 0; r < rh; ++r) {
+                        uint8_t* dr = rptr + static_cast<size_t>(r) * rstr;
+                        if (tile_alpha_kind == 0) {
+                            std::memset(dr, 0xFF, rbytes); // matches stock 0x1426B78B3 empty RGB=0xFF, A=0
+                        } else {
+                            std::memcpy(dr, raw_rgb + static_cast<size_t>(r) * rbytes, rbytes);
+                        }
+                        if (abpp == 1 && aptr) {
+                            uint8_t* da = aptr + static_cast<size_t>(r) * astr;
+                            if (tile_alpha_kind == 0)      std::memset(da, 0, static_cast<size_t>(rw));
+                            else if (tile_alpha_kind == 1) std::memset(da, 0xFF, static_cast<size_t>(rw));
+                            else                           std::memcpy(da, raw_alpha + static_cast<size_t>(r) * static_cast<size_t>(rw), static_cast<size_t>(rw));
+                        }
+                    }
+                    ok = true;
+                }
+            }
+        } __finally {
+            if (lock_constructed) {
+                fn_lock_dtor_(lock_buf);
+            }
+        }
+        return ok;
+    }
+
+    bool write_tile_pod_seh(
+        void*          dst_off,
+        const int32_t* rc,
+        int32_t        rw,
+        int32_t        rh,
+        int32_t        tile_rgb_bpp,
+        int32_t        tile_alpha_bpp,
+        uint8_t        tile_alpha_kind,
+        const uint8_t* raw_rgb,
+        const uint8_t* raw_alpha
+    ) const noexcept {
+        __try {
+            return write_tile_locked_finally(
+                dst_off, rc, rw, rh, tile_rgb_bpp, tile_alpha_bpp, tile_alpha_kind, raw_rgb, raw_alpha);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    bool write_tile_only_seh(void* dst_off, const int32_t* rc, const CachedCompositeTile& tile) const noexcept {
+        if (!dst_off || !rc) return false;
+        int32_t rw = 0, rh = 0;
+        if (!read_rect_dims_pod_seh(rc, rw, rh)) {
+            return false;
+        }
         if (rw != tile.w || rh != tile.h || rw <= 0 || rh <= 0 || rw > 256 || rh > 256) return false;
 
         static thread_local std::vector<uint8_t> t_dec_rgb;
         static thread_local std::vector<uint8_t> t_dec_alpha;
-        if (tile.lz4_rgb && t_dec_rgb.size() < 256u * 256u * 4u) t_dec_rgb.resize(256u * 256u * 4u);
-        if (tile.lz4_alpha && t_dec_alpha.size() < 256u * 256u) t_dec_alpha.resize(256u * 256u);
+        try {
+            if (tile.lz4_rgb && t_dec_rgb.size() < 256u * 256u * 4u) t_dec_rgb.resize(256u * 256u * 4u);
+            if (tile.lz4_alpha && t_dec_alpha.size() < 256u * 256u) t_dec_alpha.resize(256u * 256u);
+        } catch (...) {
+            return false;
+        }
 
         const uint8_t* raw_rgb = nullptr;
         const uint8_t* raw_alpha = nullptr;
@@ -2355,51 +2588,15 @@ private:
                 raw_rgb, raw_alpha)) {
             return false;
         }
-
-        alignas(16) uint8_t lock_buf[0x180]{};
-        fn_lock_ctor_(lock_buf, dst_off);
-        bool ok = false;
-        if (fn_lock_rect_(lock_buf, 1, rc) && fn_lock_seek_(lock_buf, rc[0], rc[1])) {
-            uint8_t*      rptr = fn_rgb_ptr_(lock_buf);
-            uint8_t*      aptr = fn_alpha_ptr_(lock_buf);
-            const int32_t rstr = fn_rgb_stride_(lock_buf);
-            const int32_t astr = fn_alpha_str_(lock_buf);
-            const int32_t rbpp = fn_rgb_bpp_(lock_buf);
-            const int32_t abpp = fn_alpha_bpp_(lock_buf);
-            if (rbpp == tile.rgb_bpp && abpp == tile.alpha_bpp && rptr) {
-                const size_t rbytes = static_cast<size_t>(rw) * 4u;
-                for (int32_t r = 0; r < rh; ++r) {
-                    uint8_t* dr = rptr + static_cast<size_t>(r) * rstr;
-                    if (tile.alpha_kind == 0) {
-                        std::memset(dr, 0xFF, rbytes); // matches stock 0x1426B78B3 empty RGB=0xFF, A=0
-                    } else {
-                        std::memcpy(dr, raw_rgb + static_cast<size_t>(r) * rbytes, rbytes);
-                    }
-                    if (abpp == 1 && aptr) {
-                        uint8_t* da = aptr + static_cast<size_t>(r) * astr;
-                        if (tile.alpha_kind == 0)      std::memset(da, 0, static_cast<size_t>(rw));
-                        else if (tile.alpha_kind == 1) std::memset(da, 0xFF, static_cast<size_t>(rw));
-                        else                           std::memcpy(da, raw_alpha + static_cast<size_t>(r) * static_cast<size_t>(rw), static_cast<size_t>(rw));
-                    }
-                }
-                ok = true;
-            }
-        }
-        fn_lock_dtor_(lock_buf);
-        return ok;
-    }
-
-    bool write_tile_only_seh(void* dst_off, const int32_t* rc, const CachedCompositeTile& tile) const noexcept {
-        __try {
-            return write_tile_only_impl(dst_off, rc, tile);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return false;
-        }
+        return write_tile_pod_seh(
+            dst_off, rc, rw, rh, tile.rgb_bpp, tile.alpha_bpp, tile.alpha_kind, raw_rgb, raw_alpha);
     }
 
     static inline void sp_weak_addref_raw(uint8_t* ctrl) noexcept {
-        if (ctrl) {
+        if (!ctrl) return;
+        __try {
             _InterlockedExchangeAdd(reinterpret_cast<volatile long*>(ctrl + 12), 1);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
 

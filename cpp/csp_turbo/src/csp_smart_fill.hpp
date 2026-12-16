@@ -820,6 +820,7 @@ public:
             host_cbs_.orig_commit_fill(fill_tool, params);
             return;
         }
+        ScopedBusyOp fill_busy(BusyOpBit::FloodFill);
         const int32_t phase = params ? params->commit_phase : 0;
         if ((phase == 1 || phase == 2) && has_active_session()) {
             // Clear only the previous active session so `pending_` just created by PWFloodFill::Execute
@@ -1028,6 +1029,22 @@ public:
 
     // UI-thread PreTranslateMessage interceptor (returns true if message was consumed by live Smart Fill session)
     bool handle_pretranslate_msg(
+        const MSG*            msg,
+        HWND                  canvas_hwnd,
+        const TurboConfig&    cfg,
+        const TurboConfigExt& ext
+    ) noexcept {
+        if (CrashShieldRegistry::get().is_tripped(ShieldEngine::SmartFill)) {
+            return false;
+        }
+        bool consumed = false;
+        (void)crash_shield_call(ShieldEngine::SmartFill, "smart_fill_pretranslate", [&]() {
+            consumed = handle_pretranslate_msg_impl(msg, canvas_hwnd, cfg, ext);
+        });
+        return consumed;
+    }
+
+    bool handle_pretranslate_msg_impl(
         const MSG*            msg,
         HWND                  canvas_hwnd,
         const TurboConfig&    cfg,
@@ -3639,7 +3656,17 @@ private:
         return true;
     }
 
-    bool apply_session_refill(const TurboConfig& /*cfg*/, const TurboConfigExt& ext) {
+    bool apply_session_refill(const TurboConfig& cfg, const TurboConfigExt& ext) noexcept {
+        if (CrashShieldRegistry::get().is_tripped(ShieldEngine::SmartFill)) return false;
+        ScopedBusyOp fill_busy(BusyOpBit::FloodFill);
+        bool ok = false;
+        (void)crash_shield_call(ShieldEngine::SmartFill, "smart_fill_refill", [&]() {
+            ok = apply_session_refill_impl(cfg, ext);
+        });
+        return ok;
+    }
+
+    bool apply_session_refill_impl(const TurboConfig& /*cfg*/, const TurboConfigExt& ext) {
         ++refill_attempts_;
         if (!active_ || !active_->snapshot || active_->pockets.empty() || !retro_ready()) return false;
         if (!undo_cursor_matches_session()) {

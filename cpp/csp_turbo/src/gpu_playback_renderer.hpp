@@ -10,6 +10,7 @@
 // ============================================================================
 
 #include "composite_tile_cache.hpp"
+#include "crash_shield.hpp"
 #include "csp_symbol_table.hpp"
 #include "d3d11_flip_presenter.hpp"
 #include "gpu_bicubic_resample.hpp"
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -1649,7 +1651,10 @@ public:
                 return;
             }
         }
-        ensured_rects_.push_back(EnsuredRect{ stable_key, lod_k, tx0, ty0, tx1, ty1 });
+        if (ensured_rects_.size() >= 4096u) return;
+        try {
+            ensured_rects_.push_back(EnsuredRect{ stable_key, lod_k, tx0, ty0, tx1, ty1 });
+        } catch (...) {}
     }
     // Wildcard overload (used by unit tests that ensure a whole surface).
     void mark_ensured(uint64_t stable_key) noexcept {
@@ -2961,7 +2966,13 @@ public:
         ws.renderer_flags   = read_renderer_flags_seh(layer_ren); // PR 3B
         pose_stats_         = PoseBuildStats{};                   // E82 pose cache (per build)
         last_fx_reject_     = gp::FxProxyReject::None;
-        const bool ok = walk_root(root_layer, ws);
+        const bool ok = [&]() noexcept -> bool {
+            try {
+                return walk_root(root_layer, ws);
+            } catch (...) {
+                return false;
+            }
+        }();
         if (!ok && !out_scene.ineligible.any()) {
             out_scene.ineligible.feature_mask |= gp::kIneligSehFault;
         }
@@ -3685,7 +3696,11 @@ private:
 
     bool read_cache_levels(const uint8_t* mip, gp::SurfaceDesc& out) const noexcept {
         static constexpr size_t kOccCapBits = 65536u;
-        if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
+        try {
+            if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
+        } catch (...) {
+            return false;
+        }
         std::fill(occ_scratch_.begin(), occ_scratch_.end(), 0ULL);
         OccScan occ = OccScan::None;
         bool fb = false;
@@ -3912,7 +3927,11 @@ private:
 
         // Size the bit scratch from the offscreen grid lazily: 64K tiles covers a 65535 px square canvas.
         static constexpr size_t kOccCapBits = 65536u;
-        if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
+        try {
+            if (occ_scratch_.size() < kOccCapBits / 64u) occ_scratch_.resize(kOccCapBits / 64u);
+        } catch (...) {
+            return false;
+        }
         std::fill(occ_scratch_.begin(), occ_scratch_.end(), 0ULL);
         OccScan occ = OccScan::None;
         if (!read_surface_levels_seh(mipmap_or_off, is_mipmap, is_mask, sd, occ_scratch_.data(), kOccCapBits, occ, out_format_bad, lazy != nullptr, out_bad_fmt_pack)) {
@@ -3972,14 +3991,18 @@ private:
             if (pose_stats_.layers > 0u) --pose_stats_.layers;
         }
 
-        if (allow_cache && surface_cache_.size() <= 4096u) {
-            surface_cache_[ckey] = sd;
+        try {
+            if (allow_cache && surface_cache_.size() <= 4096u) {
+                surface_cache_[ckey] = sd;
+            }
+            out_sid = table.upsert(sd);
+        } catch (...) {
+            return false;
         }
-        out_sid = table.upsert(sd);
         return true;
     }
 
-    bool walk_root(void* root_layer, WalkState& ws) const noexcept {
+    bool walk_root(void* root_layer, WalkState& ws) const {
         LayerPod rp{};
         if (!read_layer_pod_seh(reinterpret_cast<const uint8_t*>(root_layer), rp)) return false;
         if (!rp.ch_beg || rp.ch_end <= rp.ch_beg) return true;
@@ -3993,16 +4016,24 @@ private:
         return walk_sibling_list(children, root_anc, 1, 0, ws);
     }
 
-    static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<BoostSharedPtr>& out) noexcept {
-        out.resize(static_cast<size_t>(n), BoostSharedPtr{ nullptr, nullptr });
+    static bool copy_children_pod_seh(const BoostSharedPtr* beg, ptrdiff_t n, BoostSharedPtr* dst) noexcept {
         __try {
             for (ptrdiff_t i = 0; i < n; ++i) {
-                out[static_cast<size_t>(i)] = beg[i]; // ptr + control block (PR 1C ConsumedSp needs the ctrl)
+                dst[i] = beg[i]; // ptr + control block (PR 1C ConsumedSp needs the ctrl)
             }
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             return false;
         }
+    }
+
+    static bool copy_children_seh(const BoostSharedPtr* beg, ptrdiff_t n, std::vector<BoostSharedPtr>& out) noexcept {
+        try {
+            out.resize(static_cast<size_t>(n), BoostSharedPtr{ nullptr, nullptr });
+        } catch (...) {
+            return false;
+        }
+        return copy_children_pod_seh(beg, n, out.data());
     }
 
     // PR 4 (I-AHEAD-STATIC): records a STATIC CspLazy leaf of an inactive cel as a materialize-ahead candidate.
@@ -4040,7 +4071,7 @@ private:
         int                                scope_depth,
         WalkState&                         ws,
         bool                               in_inactive_cel = false
-    ) const noexcept {
+    ) const {
         if (depth > static_cast<int>(gp::kMaxTreeDepth) ||
             scope_depth >= static_cast<int>(gp::kMaxStack) - 1) {
             ws.scene->ineligible.feature_mask |= gp::kIneligDeepNesting;
@@ -4841,9 +4872,18 @@ public:
     GpuPlaybackController(const GpuPlaybackController&) = delete;
     GpuPlaybackController& operator=(const GpuPlaybackController&) = delete;
     ~GpuPlaybackController() noexcept {
+        if (preplan_state_) {
+            preplan_state_->alive.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(preplan_state_->mtx);
+                preplan_state_->stop = true;
+            }
+            preplan_state_->cv.notify_all();
+        }
         if (preplan_thread_.joinable()) {
             if (gp::g_vram_process_detaching.load(std::memory_order_acquire)) {
-                // Process is exiting under the loader lock: never join/wait or call std::terminate().
+                // Process is exiting under the loader lock: worker only sees heap-owned preplan_state_
+                // with alive=false, so detaching never causes UAF or WaitForSingleObject deadlock.
                 preplan_thread_.detach();
             } else {
                 stop_preplan_worker();
@@ -5084,7 +5124,7 @@ public:
                 const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
                 bool repainted_behind = false;
                 if (h && IsWindow(h)) {
-                    in_timeout_redraw_ = true;
+                    ScopedTlsBool redraw_guard(in_timeout_redraw_, true);
                     invalidate_canvas_window(h, sc);
                     if (!sc.empty()) {
                         RECT r{ sc.x0, sc.y0, sc.x1, sc.y1 };
@@ -5092,7 +5132,6 @@ public:
                     } else {
                         repainted_behind = (::RedrawWindow(h, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE) != FALSE);
                     }
-                    in_timeout_redraw_ = false;
                 }
                 ::GdiFlush();
                 dwm_flush_safe();
@@ -5433,6 +5472,11 @@ public:
         const uint32_t n_threads = std::max<uint32_t>(1u, std::min<uint32_t>(max_threads, phys));
 
         ensure_preplan_worker();
+        if (!preplan_thread_.joinable() || !preplan_state_) {
+            engine_.cancel_preplan(pre_job_);
+            release_model_sp(model, model_ctrl);
+            return;
+        }
         pre_model_       = model;
         pre_model_ctrl_  = model_ctrl;
         pre_doc_id_      = doc_id;
@@ -5451,11 +5495,11 @@ public:
 
         pose_ctx_quiet_ = false; // E82 pose hygiene: the worker owns the pool from here (no admission eviction)
         {
-            std::lock_guard<std::mutex> lk(preplan_mtx_);
-            preplan_has_job_ = true;
-            preplan_busy_    = true;
+            std::lock_guard<std::mutex> lk(preplan_state_->mtx);
+            preplan_state_->has_job = true;
+            preplan_state_->busy    = true;
         }
-        preplan_cv_.notify_one();
+        preplan_state_->cv.notify_one();
         stats.async_preplan_kicks.fetch_add(1, std::memory_order_relaxed);
         (void)presenter;
     }
@@ -5944,6 +5988,9 @@ public:
                 deadline_ms, /*generate_mips=*/true, mt_for
             );
             if (!fres.ok) {
+                if (fres.device_lost || engine_.device_lost()) {
+                    presenter.handle_device_lost_hr(engine_.last_device_lost_hr());
+                }
                 fallback_to_stock(doc_id, presenter);
                 return PaintVerdict::FallbackStock;
             }
@@ -6047,6 +6094,9 @@ public:
                     deadline_ms, copt, /*generate_mips=*/true, mt_for
                 );
                 if (!fres.ok) {
+                    if (fres.device_lost || engine_.device_lost()) {
+                        presenter.handle_device_lost_hr(engine_.last_device_lost_hr());
+                    }
                     fallback_to_stock(doc_id, presenter);
                     return PaintVerdict::FallbackStock;
                 }
@@ -6582,6 +6632,10 @@ private:
         vcfg.external = pres_bytes;
         vcfg.memo_share_pct = memo_share_pct_cfg_;
         if (!engine_.init(dref.dev, dref.ctx, dref.device_gen, current_vram_budget(presenter), vcfg)) {
+            if (dref.dev) {
+                const HRESULT rhr = dref.dev->GetDeviceRemovedReason();
+                if (FAILED(rhr)) presenter.handle_device_lost_hr(rhr);
+            }
             if (engine_.last_plan_status() == gp::VramPlanStatus::BudgetTooSmall) {
                 stats.gp_budget_refusals.fetch_add(1, std::memory_order_relaxed);
                 stats.last_reject_mask.store(gp::kIneligBudgetTooSmall, std::memory_order_relaxed);
@@ -7012,7 +7066,9 @@ private:
             ++layers;
             uint32_t tot = 0u, r = 0u;
             if (pose_window_resident(*sd, win, res, &tot, &r) && pose_last_good_.size() < 4096u) {
-                pose_last_good_[sd->stable_key] = sd->page_key(); // Section 4.7: fallback for later deferred frames
+                try {
+                    pose_last_good_[sd->stable_key] = sd->page_key(); // Section 4.7: fallback for later deferred frames
+                } catch (...) {}
             }
             tiles_total += tot;
             tiles_res   += r;
@@ -7069,7 +7125,11 @@ private:
             pose_salt_bump_pending_ = true;
             return false;
         }
-        if (pose_px_.size() < 65536u) pose_px_.resize(65536u);
+        try {
+            if (pose_px_.size() < 65536u) pose_px_.resize(65536u);
+        } catch (...) {
+            return false;
+        }
         const bool audit = (pose_audit_cur_ != 0ULL && sd.stable_key == pose_audit_cur_);
         bool mismatch = false;
         uint32_t compared = 0u, committed = 0u, uniform = 0u;
@@ -7099,14 +7159,18 @@ private:
         }
         if (!audit) {
             pose_batch_tiles_.clear();
-            for (int32_t ty = t.ty0; ty < t.ty1; ++ty) {
-                for (int32_t tx = t.tx0; tx < t.tx1; ++tx) {
-                    if (!sd.tile_occupied_at_lod(t.lod.k, tx, ty)) continue;
-                    const gp::TileXY tile{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
-                    // Re-commit mode (Section 5.2): only missing tiles CSP rendered for this (content_gen, tile_write_seq).
-                    if (only_missing && (engine_.pose_color_resident(sd, t.lod, tile) || !tile_src_.is_ensured(sd.stable_key, t.lod.k, tile))) continue;
-                    pose_batch_tiles_.push_back(tile);
+            try {
+                for (int32_t ty = t.ty0; ty < t.ty1; ++ty) {
+                    for (int32_t tx = t.tx0; tx < t.tx1; ++tx) {
+                        if (!sd.tile_occupied_at_lod(t.lod.k, tx, ty)) continue;
+                        const gp::TileXY tile{ static_cast<int16_t>(tx), static_cast<int16_t>(ty) };
+                        // Re-commit mode (Section 5.2): only missing tiles CSP rendered for this (content_gen, tile_write_seq).
+                        if (only_missing && (engine_.pose_color_resident(sd, t.lod, tile) || !tile_src_.is_ensured(sd.stable_key, t.lod.k, tile))) continue;
+                        pose_batch_tiles_.push_back(tile);
+                    }
                 }
+            } catch (...) {
+                return false;
             }
             const gp::PagePool::PoseBatchResult br = engine_.commit_pose_batch(sd, t.lod, pose_batch_tiles_.data(), pose_batch_tiles_.size(), allow_evict,
                 [&](gp::TileXY tile, const uint32_t*& px, gp::TileReadMeta& meta, gp::ContentKey& ck) noexcept {
@@ -7143,7 +7207,7 @@ private:
             }
         }
         if (audit) {
-            pose_audited_.insert(sd.stable_key);
+            try { pose_audited_.insert(sd.stable_key); } catch (...) {}
             pose_audit_periodic_ = false;
             if (mismatch) {
                 stats.gp_pose_audit_bad.fetch_add(1, std::memory_order_relaxed);
@@ -7401,12 +7465,16 @@ private:
         return ok;
     }
 
-    void snapshot_adjust_layers(const gp::FrameScene& sc) {
+    void snapshot_adjust_layers(const gp::FrameScene& sc) noexcept {
         last_adjust_scene_.layers.clear();
         last_adjust_scene_.adjust_count = 0u;
         if (sc.adjust_count == 0u) return;
-        for (const gp::LayerState& l : sc.layers) {
-            if (l.kind == gp::NodeKind::AdjustLut) last_adjust_scene_.layers.push_back(l);
+        try {
+            for (const gp::LayerState& l : sc.layers) {
+                if (l.kind == gp::NodeKind::AdjustLut) last_adjust_scene_.layers.push_back(l);
+            }
+        } catch (...) {
+            last_adjust_scene_.layers.clear();
         }
         last_adjust_scene_.adjust_count = static_cast<uint32_t>(last_adjust_scene_.layers.size());
     }
@@ -7561,7 +7629,13 @@ private:
             ++pose_reqs;
             bool seen = false;
             for (const auto& pb : pose_before_) { if (pb.first == sd->stable_key) { seen = true; break; } }
-            if (!seen) pose_before_.emplace_back(sd->stable_key, sd->pose_key);
+            if (!seen) {
+                try {
+                    pose_before_.emplace_back(sd->stable_key, sd->pose_key);
+                } catch (...) {
+                    return false;
+                }
+            }
         }
         if (mat_reqs_.empty()) {
             // Section 4.6 step 1 (hot path): no CSP call, no second build_scene, no invalidate_frame_cache(),
@@ -7918,14 +7992,19 @@ private:
         g.cur_deferred    = last_frame_mat_deferred_;
         g.cur_mat_us      = last_frame_mat_us_;
         ahead_cands_.clear();
-        for (const gp::LazyLayerRef& lz : sc.ahead) {
-            gp::AheadCandidate c{};
-            c.layer_ptr       = lz.layer_ptr;
-            c.layer_ctrl      = lz.layer_ctrl;
-            c.cache_key       = lz.cache_ptr;
-            c.feature         = lz.feature;
-            c.frame_dependent = (lz.flags & gp::kLazyAlwaysEnsure) != 0u;
-            ahead_cands_.push_back(c);
+        try {
+            for (const gp::LazyLayerRef& lz : sc.ahead) {
+                gp::AheadCandidate c{};
+                c.layer_ptr       = lz.layer_ptr;
+                c.layer_ctrl      = lz.layer_ctrl;
+                c.cache_key       = lz.cache_ptr;
+                c.feature         = lz.feature;
+                c.frame_dependent = (lz.flags & gp::kLazyAlwaysEnsure) != 0u;
+                ahead_cands_.push_back(c);
+            }
+        } catch (...) {
+            ahead_cands_.clear();
+            return;
         }
         auto ensure = [&](const gp::AheadCandidate& c, const int32_t* rect, int32_t lod) noexcept {
             return sandbox_.ensure_rendered(*tok, c.layer_ptr, c.layer_ctrl, rect, lod); // only reached with a token
@@ -8052,18 +8131,43 @@ private:
         }
     }
 
+    // Phase 2C: Dedicated Background Async Pre-Planner
+    struct PreplanSharedState {
+        std::mutex              mtx;
+        std::condition_variable cv;
+        std::condition_variable done_cv;
+        std::atomic<bool>       alive{true};
+        bool                    stop    = false;
+        bool                    has_job = false;
+        bool                    busy    = false;
+    };
+
     void ensure_preplan_worker() noexcept {
         if (preplan_thread_.joinable()) return;
-        preplan_stop_    = false;
-        preplan_has_job_ = false;
-        preplan_busy_    = false;
-        preplan_thread_  = std::thread([this]() { preplan_worker_loop(); });
+        try {
+            if (!preplan_state_) {
+                preplan_state_ = std::make_shared<PreplanSharedState>();
+            }
+            preplan_state_->alive.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(preplan_state_->mtx);
+                preplan_state_->stop    = false;
+                preplan_state_->has_job = false;
+                preplan_state_->busy    = false;
+            }
+            std::shared_ptr<PreplanSharedState> st = preplan_state_;
+            preplan_thread_ = std::thread([this, st]() { preplan_worker_loop(st); });
+        } catch (...) {
+        }
     }
 
     void wait_preplan_done() noexcept {
-        {
-            std::unique_lock<std::mutex> lk(preplan_mtx_);
-            preplan_done_cv_.wait(lk, [this]() { return !preplan_busy_ && !preplan_has_job_; });
+        if (preplan_state_) {
+            std::unique_lock<std::mutex> lk(preplan_state_->mtx);
+            preplan_state_->done_cv.wait(lk, [&]() {
+                return (!preplan_state_->busy && !preplan_state_->has_job) ||
+                       !preplan_state_->alive.load(std::memory_order_acquire);
+            });
         }
         if (pre_model_ctrl_) {
             release_model_sp(pre_model_, pre_model_ctrl_);
@@ -8084,44 +8188,70 @@ private:
     }
 
     void stop_preplan_worker() noexcept {
-        wait_and_cancel_preplan();
-        if (preplan_thread_.joinable()) {
-            {
-                std::lock_guard<std::mutex> lk(preplan_mtx_);
-                preplan_stop_ = true;
+        if (preplan_state_) {
+            wait_and_cancel_preplan();
+            preplan_state_->alive.store(false, std::memory_order_release);
+            if (preplan_thread_.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(preplan_state_->mtx);
+                    preplan_state_->stop = true;
+                }
+                preplan_state_->cv.notify_all();
+                HANDLE h = reinterpret_cast<HANDLE>(preplan_thread_.native_handle());
+                if (h && WaitForSingleObject(h, 500u) == WAIT_OBJECT_0) {
+                    preplan_thread_.join();
+                } else {
+                    preplan_thread_.detach();
+                }
+                std::lock_guard<std::mutex> lk(preplan_state_->mtx);
+                preplan_state_->stop = false;
             }
-            preplan_cv_.notify_one();
-            preplan_thread_.join();
-            preplan_stop_ = false;
         }
     }
 
-    void preplan_worker_loop() noexcept {
+    void preplan_worker_loop(std::shared_ptr<PreplanSharedState> st) noexcept {
+        install_thread_stack_guarantee(32768u);
         for (;;) {
             {
-                std::unique_lock<std::mutex> lk(preplan_mtx_);
-                preplan_cv_.wait(lk, [this]() { return preplan_stop_ || preplan_has_job_; });
-                if (preplan_stop_ && !preplan_has_job_) break;
-                preplan_has_job_ = false;
-            }
-            auto mt_leaf = [this](size_t count, auto&& fn) {
-                if (count <= 1u || pre_threads_ <= 1u || !pre_dispatch_fn_ || !pre_pool_ctx_) {
-                    for (size_t i = 0u; i < count; ++i) fn(i);
-                    return;
+                std::unique_lock<std::mutex> lk(st->mtx);
+                st->cv.wait(lk, [&]() {
+                    return st->stop || st->has_job || !st->alive.load(std::memory_order_acquire);
+                });
+                if (!st->alive.load(std::memory_order_acquire) || (st->stop && !st->has_job)) {
+                    st->busy = false;
+                    lk.unlock();
+                    st->done_cv.notify_all();
+                    break;
                 }
-                struct DispatchBox { decltype(&fn) fn_ptr; } box{ &fn };
-                pre_dispatch_fn_(
-                    pre_pool_ctx_, static_cast<int32_t>(count),
-                    [](void* p, int32_t idx) { (*reinterpret_cast<DispatchBox*>(p)->fn_ptr)(static_cast<size_t>(idx)); },
-                    &box, pre_threads_
-                );
-            };
-            engine_.run_async_preplan_cpu(pre_job_, pre_scene_, pre_surfaces_, tile_src_, mt_leaf);
-            {
-                std::lock_guard<std::mutex> lk(preplan_mtx_);
-                preplan_busy_ = false;
+                st->has_job = false;
             }
-            preplan_done_cv_.notify_all();
+            if (st->alive.load(std::memory_order_acquire)) {
+                uint32_t fault_code = 0u;
+                const bool ok = seh_try_call([&]() {
+                    auto mt_leaf = [this](size_t count, auto&& fn) {
+                        if (count <= 1u || pre_threads_ <= 1u || !pre_dispatch_fn_ || !pre_pool_ctx_) {
+                            for (size_t i = 0u; i < count; ++i) fn(i);
+                            return;
+                        }
+                        struct DispatchBox { decltype(&fn) fn_ptr; } box{ &fn };
+                        pre_dispatch_fn_(
+                            pre_pool_ctx_, static_cast<int32_t>(count),
+                            [](void* p, int32_t idx) { (*reinterpret_cast<DispatchBox*>(p)->fn_ptr)(static_cast<size_t>(idx)); },
+                            &box, pre_threads_
+                        );
+                    };
+                    engine_.run_async_preplan_cpu(pre_job_, pre_scene_, pre_surfaces_, tile_src_, mt_leaf);
+                }, &fault_code);
+                if (!ok) {
+                    CrashShieldRegistry::get().record_fault(
+                        ShieldEngine::GpuPlayback, fault_code, 0u, "preplan_worker_loop");
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(st->mtx);
+                st->busy = false;
+            }
+            st->done_cv.notify_all();
         }
     }
 
@@ -8293,15 +8423,9 @@ private:
     uint64_t                  doc_has_heavy_lazy_doc_    = 0ULL;
     bool                      doc_has_heavy_lazy_        = false;
 
-    // Phase 2C: Dedicated Background Async Pre-Planner
     using LeafDispatchFn = void (*)(void*, int32_t, void (*)(void*, int32_t), void*, uint32_t) noexcept;
-    std::thread                        preplan_thread_;
-    std::mutex                         preplan_mtx_;
-    std::condition_variable            preplan_cv_;
-    std::condition_variable            preplan_done_cv_;
-    bool                               preplan_stop_    = false;
-    bool                               preplan_has_job_ = false;
-    bool                               preplan_busy_    = false;
+    std::shared_ptr<PreplanSharedState> preplan_state_{ std::make_shared<PreplanSharedState>() };
+    std::thread                         preplan_thread_;
     gp::GpuPlaybackEngine::PreplannedFrame pre_job_{};
     gp::FrameScene                     pre_scene_{};
     gp::SurfaceTable                   pre_surfaces_{};

@@ -44,6 +44,7 @@
 
 #include "auto_tool_switch.hpp"
 #include "csp_theme.hpp"
+#include "crash_shield.hpp"
 
 namespace csp_turbo {
 
@@ -789,6 +790,22 @@ public:
         bool                          live_enabled,
         const LayerSelectPopupConfig& cfg
     ) noexcept {
+        if (!pw_layer || shutting_down_.load(std::memory_order_acquire) ||
+            CrashShieldRegistry::get().is_tripped(ShieldEngine::LayerPopup)) {
+            return;
+        }
+        (void)crash_shield_call(ShieldEngine::LayerPopup, "layer_popup_select", [&]() {
+            on_layer_selected_impl(pw_layer, ui_tid, feature_enabled, live_enabled, cfg);
+        });
+    }
+
+    void on_layer_selected_impl(
+        const void*                   pw_layer,
+        DWORD                         ui_tid,
+        bool                          feature_enabled,
+        bool                          live_enabled,
+        const LayerSelectPopupConfig& cfg
+    ) {
         if (!pw_layer || shutting_down_.load(std::memory_order_acquire)) return;
 
         // 1. Read lightweight layer identity + mask edit state first (even when panel is visible,
@@ -2402,6 +2419,14 @@ private:
     }
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
+        try {
+            return wnd_proc_impl(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+
+    static LRESULT wnd_proc_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         LayerSelectPopup* self = reinterpret_cast<LayerSelectPopup*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (msg == WM_NCCREATE) {
             auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);

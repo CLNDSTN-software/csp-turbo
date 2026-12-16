@@ -2,6 +2,7 @@
 
 #include "csp_symbol_table.hpp"
 #include "ui_turbo_engines.hpp" // BoostSharedPtr
+#include "crash_shield.hpp"
 
 #include <immintrin.h>
 
@@ -889,24 +890,28 @@ public:
 
 private:
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept {
-        if (msg == WM_NCCREATE) {
-            auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
-            if (cs && cs->lpCreateParams) {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        try {
+            if (msg == WM_NCCREATE) {
+                auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+                if (cs && cs->lpCreateParams) {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            if (msg == kMsgRecheck) {
+                auto* self = reinterpret_cast<EmptyEyeMsgHost*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+                if (self) {
+                    self->posted_.store(false, std::memory_order_release);
+                    if (const RecheckFn fn = self->cb_.load(std::memory_order_acquire)) {
+                        fn();
+                    }
+                }
+                return 0;
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
+        } catch (...) {
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
-        if (msg == kMsgRecheck) {
-            auto* self = reinterpret_cast<EmptyEyeMsgHost*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-            if (self) {
-                self->posted_.store(false, std::memory_order_release);
-                if (const RecheckFn fn = self->cb_.load(std::memory_order_acquire)) {
-                    fn();
-                }
-            }
-            return 0;
-        }
-        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
     std::atomic<HWND>      hwnd_{nullptr};
