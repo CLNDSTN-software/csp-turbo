@@ -5377,11 +5377,23 @@ static void CALLBACK e83_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
     g_timeline_gpu.tick(GetTickCount64());
     vram_exempt::state().e83_bytes.store(g_timeline_gpu.vram_bytes(), std::memory_order_relaxed);
 }
+static void CALLBACK e82_settle_latch_timer_proc(HWND, UINT, UINT_PTR, DWORD) {
+    if (g_wave_b_deactivated.load(std::memory_order_acquire)) return;
+    if (GetCurrentThreadId() != g_canvas_blit_tid.load(std::memory_order_relaxed)) return;
+    if (!g_gpu_playback.has_pending_settle_detach()) return;
+    const uint64_t now_ms = GetTickCount64();
+    if (!g_gpu_playback.is_fallback_settle_pending() && g_gpu_scrub_burst.is_burst_active(now_ms)) return;
+    if (g_gpu_playback.flush_pending_settle_detach(g_d3d11_presenter, now_ms, false)) {
+        g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
+    }
+}
 static void e83_tick_from_msg(uint64_t now_ms) {
     ScopedPureUiOverlayOp ui_op;
     if (GetCurrentThreadId() != g_canvas_blit_tid.load(std::memory_order_relaxed)) return;
     e83_sync_settings();
-    if (g_timeline_gpu.engaged() || g_timeline_gpu.holds_vram()) g_timeline_gpu.tick(now_ms);
+    if (g_timeline_gpu.engaged() || g_timeline_gpu.holds_vram() || g_timeline_gpu.has_pending_handoff_finish()) {
+        g_timeline_gpu.tick(now_ms);
+    }
     vram_exempt::state().e83_bytes.store(g_timeline_gpu.vram_bytes(), std::memory_order_relaxed);
 }
 // TimelineTempLoopEngine::invalidate_ruler() -> GPU over-pass at display rate while leased.
@@ -5674,8 +5686,13 @@ static void __fastcall detour_timeline_set_frame(void* tl, double frame) {
         *reinterpret_cast<double*>(reinterpret_cast<uint8_t*>(tl) + 0x20) = frame;
         const bool playing_now = (g_stats.playback_active_timers.load(std::memory_order_relaxed) > 0);
         const bool valid_tl = timeline_3d_state().on_frame_set(tl, frame, playing_now);
-        if (valid_tl && g_cfg.enable_stats) {
-            g_stats.timeline_frame_sets.fetch_add(1, std::memory_order_relaxed);
+        if (valid_tl) {
+            g_gpu_playback.stats.set_frame_valid.fetch_add(1, std::memory_order_relaxed);
+            if (g_cfg.enable_stats) {
+                g_stats.timeline_frame_sets.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            g_gpu_playback.stats.set_frame_invalid.fetch_add(1, std::memory_order_relaxed);
         }
         if (valid_tl) {
             g_canvas_content_gen.fetch_add(1, std::memory_order_release);
@@ -7065,6 +7082,9 @@ static void __fastcall detour_screen_blit(
             RECT hdc_clip{};
             const int clip_type = GetClipBox(blit_hdc, &hdc_clip);
             has_settle_rc = compute_effective_settle_blit_rect(has_blit_rc, blit_rc, clip_type, hdc_clip, settle_rc);
+            if (tl_gp_expect_settle_blit && has_settle_rc && clip_type == COMPLEXREGION) {
+                has_settle_rc = is_clip_region_covering_rect(blit_hdc, settle_rc);
+            }
             if (tl_gp_expect_settle_blit && !has_settle_rc) {
                 g_gpu_playback.stats.settle_clip_rejects.fetch_add(1, std::memory_order_relaxed);
             }
@@ -7259,6 +7279,7 @@ static void __fastcall detour_screen_blit(
                 int32_t s_wh[2]  = { st_r.right - st_r.left, st_r.bottom - st_r.top };
                 g_orig_screen_blit(dc_wrapper, s_dst, offscreen, s_src, s_wh, scale);
             }
+            g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
             paint_notify.td.path = 5u;
             return;
         }
@@ -10472,6 +10493,7 @@ static void gen_cb_on_deactivate() {
     // P0-3 teardown order: TimelineGpu.shutdown -> GpuPlayback.release_all -> CompositionHost.unmount_all
     // -> presenter.shutdown
     g_timeline_gpu.shutdown();
+    g_gpu_playback.set_settle_latch_timer_proc(nullptr);
     g_gpu_playback.release_all(g_d3d11_presenter, false);
     g_composition_host.unmount_all(false);
     g_d3d11_presenter.shutdown(false);
@@ -13927,7 +13949,13 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 if (main_ch && g_vblank_dirty_pacer.has_pending()) {
                     flush_vblank_deferred_to_hwnd(main_ch, false);
                 }
-                g_gpu_playback.force_immediate_settle(g_d3d11_presenter, main_ch);
+                if (g_gpu_playback.has_pending_settle_detach()) {
+                    if (g_gpu_playback.flush_pending_settle_detach(g_d3d11_presenter, now_i, true)) {
+                        g_blit_screen_epoch.fetch_add(1, std::memory_order_release);
+                    }
+                } else {
+                    g_gpu_playback.force_immediate_settle(g_d3d11_presenter, main_ch);
+                }
             }
             const bool held_now =
                 g_playback_scrub.is_dragging() ||
@@ -13951,7 +13979,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
         {
             static uint64_t s_e83_last_ms = 0ULL;
             const uint64_t now_e = GetTickCount64();
-            if (now_e >= s_e83_last_ms + 16ULL) {
+            if (g_timeline_gpu.has_pending_handoff_finish() || now_e >= s_e83_last_ms + 16ULL) {
                 s_e83_last_ms = now_e;
                 e83_tick_from_msg(now_e);
             }
@@ -14782,6 +14810,7 @@ static BOOL WINAPI iat_DestroyWindow(HWND hWnd) {
         // Timeline) BEFORE the original DestroyWindow.
         g_timeline_gpu.on_hwnd_destroy(hWnd);   // forget the lease without touching the dying window's views
         g_composition_host.on_hwnd_destroy(hWnd);
+        g_d3d11_presenter.on_hwnd_destroy(hWnd);
         const bool is_last_canvas_h = (reinterpret_cast<uintptr_t>(hWnd) == g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
         if (hWnd == g_d3d11_presenter.active_hwnd() || is_last_canvas_h) {
             g_gpu_playback.release_all(g_d3d11_presenter, false);
@@ -15074,7 +15103,7 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                 static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
                 gs.gp_proof_max_err.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
-            tsink_printf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u converge(post=%llu cap=%llu) preplan(k=%llu h=%llu) lease_drop(rw=%llu rp=%llu age=%llu gate=%llu pr=%llu np=%llu) kdef=%llu crej=%llu vbl=%llu\n",
+            tsink_printf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u converge(post=%llu cap=%llu) preplan(k=%llu h=%llu) lease_drop(rw=%llu rp=%llu age=%llu gate=%llu pr=%llu np=%llu) kdef=%llu crej=%llu vbl=%llu(%llu/%llu) latch(ok=%llu can=%llu) tgt(c=%llu r=%llu) swp(c=%llu r=%llu) ov_drop(s=%llu c=%llu) sf(v=%llu i=%llu)\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
@@ -15103,7 +15132,19 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                 static_cast<unsigned long long>(gs.lease_drop_nonpaint.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.settle_keydown_defers.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.settle_clip_rejects.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(gs.settle_vblank_waits.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(gs.settle_vblank_waits.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_vblank_ok.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_vblank_fail.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_latch_ok.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_latch_cancelled.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_composition_host.target_creates()),
+                static_cast<unsigned long long>(g_composition_host.target_releases()),
+                static_cast<unsigned long long>(g_d3d11_presenter.swapchain_creates_count()),
+                static_cast<unsigned long long>(g_d3d11_presenter.swapchain_reuses_count()),
+                static_cast<unsigned long long>(g_d3d11_presenter.ov_drop_slot_count()),
+                static_cast<unsigned long long>(g_d3d11_presenter.ov_drop_clip_count()),
+                static_cast<unsigned long long>(gs.set_frame_valid.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.set_frame_invalid.load(std::memory_order_relaxed)));
             tsink_printf(f, "e82_pose3d: layers=%u mode(frame=%u xf=%u) hit_frames=%llu miss_frames=%llu tiles(hit=%llu commit=%llu uniform=%llu) poses=%u slots=%u/%u evict=%llu frozen=%u commit_fail=%llu key_drift=%llu audit(ok=%llu bad=%llu) bypass=%llu salt=%llu\n",
                 gs.gp_pose_layers_last.load(std::memory_order_relaxed),
                 gs.gp_pose_mode_frame_last.load(std::memory_order_relaxed),
@@ -17973,6 +18014,7 @@ static void initialize_once() {
     g_gpu_playback.set_materialize_ctx_hooks(gp::MatCtxHooks{ &e82_mat_ctx_enter, &e82_mat_ctx_leave }, &e82_sandbox_log);
     g_d3d11_presenter.set_window_invalidate_fn(&e82_invalidate_main_window);
     g_gpu_playback.set_window_invalidate_fn(&e82_invalidate_main_window);
+    g_gpu_playback.set_settle_latch_timer_proc(&e82_settle_latch_timer_proc);
     g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
     g_gpu_playback.configure(
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
@@ -20288,6 +20330,7 @@ static int hot_attach_impl(HotReloadHostContext* ctx) {
     g_gpu_playback.set_materialize_ctx_hooks(gp::MatCtxHooks{ &e82_mat_ctx_enter, &e82_mat_ctx_leave }, &e82_sandbox_log);
     g_d3d11_presenter.set_window_invalidate_fn(&e82_invalidate_main_window);
     g_gpu_playback.set_window_invalidate_fn(&e82_invalidate_main_window);
+    g_gpu_playback.set_settle_latch_timer_proc(&e82_settle_latch_timer_proc);
     g_gpu_playback.init(&g_gpu_bicubic.epoch_table);
     g_gpu_playback.configure(
         g_cfg.enabled && g_cfg_ext.exp_gpu_playback,
