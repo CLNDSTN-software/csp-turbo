@@ -28859,22 +28859,23 @@ static int run_e83_pr1_composition_host_tests() {
         auto order = mb.root_contents(root);
         chk(order.size() == 2u && order[0] == 0xC0 && order[1] == 0x71, "T1-3 z-order Canvas below Timeline (Canvas mounted first)");
         c.release(); t.release();
-        chk(mb.live_targets == 0, "T1-3 target released after both unmount");
-        // Reverse mount order.
+        chk(mb.live_targets == 1 && host.target_count() == 1u && mb.release_target_calls == 0,
+            "T1-3 target kept warm after both unmount");
+        // Reverse mount order: reuses warm target cleanly without recreating IDCompositionTarget.
         VisualLease t2 = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x72, tl);
         t2.present();
         VisualLease c2 = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC1, cv);
         c2.present();
         order = mb.root_contents(mb.any_root());
         chk(order.size() == 2u && order[0] == 0xC1 && order[1] == 0x72, "T1-3 z-order Canvas below Timeline regardless of mount order");
-        chk(mb.create_target_calls == 2, "T1-3 one target per HWND after remount");
+        chk(mb.create_target_calls == 1, "T1-3 warm target reused across remount (no CreateTargetForHwnd churn)");
         c2.release();
         chk(mb.live_targets == 1 && host.layer_mounted(CompositionLayer::Timeline) && t2.valid(),
             "T1-3 Canvas unmount keeps target + Timeline visual");
         order = mb.root_contents(mb.any_root());
         chk(order.size() == 1u && order[0] == 0x72, "T1-3 only Timeline remains in the tree");
         t2.release();
-        chk(mb.live_targets == 0 && mb.release_target_calls == 2, "T1-3 Timeline unmount releases the target");
+        chk(mb.live_targets == 1 && mb.release_target_calls == 0, "T1-3 Timeline unmount keeps target warm");
         VisualLease c3 = acquire_layer(host, kMain, CompositionLayer::Canvas, 0xC2, cv);
         chk(c3.valid() && SUCCEEDED(c3.present()) && host.layer_mounted(CompositionLayer::Canvas), "T1-3 remount OK");
         // A layer lives in one target at a time (re-dock, P1-10).
@@ -28883,6 +28884,7 @@ static int run_e83_pr1_composition_host_tests() {
         VisualLease tm = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x74, tl);
         chk(!tf.valid() && tm.valid() && !host.has_target_for(kFloat), "T1-3 re-dock moves Timeline to the new HWND and frees the old target");
         tm.release(); c3.release();
+        chk(host.release_device_if_idle(), "T1-3 release_device_if_idle frees kept-warm empty targets + DComp device");
         chk(mb.live_visuals == 0 && mb.live_targets == 0, "T1-3 no leaked visuals or targets");
     }
 
@@ -29086,7 +29088,7 @@ static int run_e83_pr1_composition_host_tests() {
         const int dwm0 = mb.dwm_flush_calls;
         std::move(h2).finish();
         chk(!host.layer_acquired(CompositionLayer::Timeline) && mb.gdi_flush_calls == 1 && mb.dwm_flush_calls == dwm0 &&
-            mb.live_targets == 0 && mb.live_visuals == 0, "T1-8 finish: GdiFlush + unmount, zero DwmFlush (P1-12)");
+            mb.live_targets == 1 && mb.live_visuals == 1, "T1-8 finish: GdiFlush + unmount keeping target warm, zero DwmFlush (P1-12)");
         const int commits = mb.commit_calls, gdi = mb.gdi_flush_calls;
         std::move(h2).finish();
         chk(mb.commit_calls == commits && mb.gdi_flush_calls == gdi, "T1-8 double finish is a no-op");
@@ -29102,7 +29104,8 @@ static int run_e83_pr1_composition_host_tests() {
             VisualLease t4 = acquire_layer(host, kMain, CompositionLayer::Timeline, 0x73, tl, 7ULL, &inv);
             t4.present();
         }
-        chk(inv.calls == 2 && !host.any_layer_mounted() && mb.live_visuals == 0, "T1-8 ~VisualLease teardown invalidates + unmounts");
+        chk(inv.calls == 2 && !host.any_layer_mounted() && mb.live_visuals == 1 && host.release_device_if_idle() &&
+            mb.live_targets == 0 && mb.live_visuals == 0, "T1-8 ~VisualLease teardown invalidates + unmounts and releases cleanly when idle");
         chk(mb.dwm_flush_calls == 0, "T1-8 no DwmFlush anywhere on lease paths");
     }
 

@@ -4,9 +4,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #include <dxgi.h>
 #include <dcomp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -53,6 +55,97 @@ inline bool is_device_lost_hr(HRESULT hr) noexcept {
     return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
            hr == DXGI_ERROR_DEVICE_HUNG    || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Multi-monitor & DWM composition latch helpers (shared by Engine 82 PlaybackLease & Engine 83).
+// Dynamically resolves DwmGetCompositionTimingInfo so dwmapi.lib need not be statically linked.
+// ---------------------------------------------------------------------------------------------
+inline bool is_non_primary_monitor_hwnd(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return false;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return false;
+    return (mi.dwFlags & MONITORINFOF_PRIMARY) == 0u;
+}
+
+inline uint64_t target_monitor_period_ms(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return 17ULL;
+    HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!hm) return 17ULL;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return 17ULL;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) return 17ULL;
+    if (dm.dmDisplayFrequency >= 20u && dm.dmDisplayFrequency <= 500u) {
+        return (1000ULL + static_cast<uint64_t>(dm.dmDisplayFrequency) - 1ULL) /
+               static_cast<uint64_t>(dm.dmDisplayFrequency);
+    }
+    return 17ULL;
+}
+
+inline bool query_dwm_composition_frame(uint64_t& out_cframe) noexcept {
+    using DwmTimingFn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+    static std::atomic<int>         s_inited{0};
+    static std::atomic<DwmTimingFn> s_fn{nullptr};
+    if (s_inited.load(std::memory_order_acquire) == 0) {
+        HMODULE hm = GetModuleHandleW(L"dwmapi.dll");
+        if (!hm) hm = LoadLibraryW(L"dwmapi.dll");
+        DwmTimingFn fn = hm ? reinterpret_cast<DwmTimingFn>(GetProcAddress(hm, "DwmGetCompositionTimingInfo")) : nullptr;
+        s_fn.store(fn, std::memory_order_release);
+        s_inited.store(1, std::memory_order_release);
+    }
+    DwmTimingFn fn = s_fn.load(std::memory_order_acquire);
+    if (!fn) return false;
+    DWM_TIMING_INFO ti{};
+    ti.cbSize = sizeof(ti);
+    if (FAILED(fn(nullptr, &ti)) || ti.cFrame == 0ULL) return false;
+    out_cframe = static_cast<uint64_t>(ti.cFrame);
+    return true;
+}
+
+// Non-blocking 2-compositor-frame settle latch: keeps the DComp overlay mounted until DWM has
+// latched the settled GDI backing bitmap AND (on mixed-Hz secondary monitors) at least 2 target
+// monitor refresh periods have elapsed so secondary scanout cannot glimpse stale pre-pan GDI tiles.
+struct SettleLatchGate {
+    bool     armed            = false;
+    bool     non_primary      = false;
+    uint64_t start_cframe     = 0ULL;
+    uint64_t start_ms         = 0ULL;
+    uint64_t target_period_ms = 17ULL;
+    uint32_t min_cframes      = 2u;
+    uint64_t max_wait_ms      = 120ULL;
+
+    void arm(uint64_t now_ms, bool has_cframe, uint64_t cframe, bool is_non_primary, uint64_t mon_period_ms) noexcept {
+        armed            = true;
+        non_primary      = is_non_primary;
+        start_cframe     = has_cframe ? cframe : 0ULL;
+        start_ms         = now_ms;
+        target_period_ms = (std::max<uint64_t>)(4ULL, (std::min<uint64_t>)(mon_period_ms, 50ULL));
+    }
+
+    void reset() noexcept {
+        armed        = false;
+        non_primary  = false;
+        start_cframe = 0ULL;
+        start_ms     = 0ULL;
+    }
+
+    bool ready(uint64_t now_ms, bool has_cframe, uint64_t cframe) const noexcept {
+        if (!armed) return false;
+        const uint64_t elapsed = (now_ms >= start_ms) ? (now_ms - start_ms) : 0ULL;
+        if (elapsed >= max_wait_ms) return true;
+        const uint64_t need_ms = non_primary ? (target_period_ms * 2ULL) : target_period_ms;
+        if (start_cframe != 0ULL && has_cframe) {
+            const uint64_t df = (cframe >= start_cframe) ? (cframe - start_cframe) : 0ULL;
+            return df >= static_cast<uint64_t>(min_cframes) && (!non_primary || elapsed >= need_ms);
+        }
+        return elapsed >= (std::max<uint64_t>)(need_ms, 34ULL);
+    }
+};
 
 // ---------------------------------------------------------------------------------------------
 // RectSet8 + subtract_rects (pure)
@@ -453,6 +546,8 @@ public:
     uint64_t transient_failures() const noexcept { return transient_failures_; }
     uint64_t device_losts() const noexcept { return device_losts_; }
     uint64_t commits() const noexcept { return commits_; }
+    uint64_t target_creates() const noexcept { return target_creates_; }
+    uint64_t target_releases() const noexcept { return target_releases_; }
     uint64_t plan_overflows() const noexcept { return plan_overflows_.load(std::memory_order_relaxed); }
     bool     process_detaching() const noexcept { return process_detaching_; }
 
@@ -472,8 +567,12 @@ public:
         if (in_backoff()) return fail(kDcompErrWindowAlreadyComposed);
 
         // One layer lives in at most one target at a time (P1-10 re-dock): drop any previous slot first.
+        // Cross-HWND re-docking frees an orphaned empty target immediately; same-HWND keeps it warm.
         Slot& s = slot(layer);
-        if (s.acquired) unmount_slot(layer, /*invoke_cb=*/false, /*do_commit=*/true);
+        if (s.acquired) {
+            const HWND old_h = (s.target_idx < kMaxTargets) ? targets_[s.target_idx].hwnd : nullptr;
+            unmount_slot(layer, /*invoke_cb=*/false, /*do_commit=*/true, /*release_empty_target=*/(old_h != hwnd));
+        }
 
         if (has_dcomp_device_ && bound_device_key_ != d3d_device_key) {
             unmount_all_impl(/*invoke_cb=*/true, /*do_commit=*/true);
@@ -516,6 +615,7 @@ public:
                 return fail(hr);
             }
             targets_[ti] = Target{ hwnd, t, root, 0u };
+            ++target_creates_;
             new_target = true;
         }
 
@@ -619,12 +719,20 @@ public:
         return true;
     }
 
-    // P0-3 (ii): when the owner of the shared D3D11 device releases it, an idle DComp device (no layer, no
-    // target) must go too, or its IDXGIDevice reference pins the old D3D11 device (Issue #80 PrivateUsage leak).
-    // Returns false (and keeps everything) while any layer or target is still alive.
+    // P0-3 (ii): when the owner of the shared D3D11 device releases it, an idle DComp device (no layer
+    // acquired) releases all kept-warm idle targets and drops the DComp device so its IDXGIDevice reference
+    // never pins the old D3D11 device (Issue #80 PrivateUsage leak). Returns false while any layer is acquired.
     bool release_device_if_idle() noexcept {
         if (process_detaching_) return false;
-        if (any_layer_mounted() || target_count() != 0u) return false;
+        if (any_layer_mounted()) return false;
+        bool released_any = false;
+        for (uint32_t ti = 0; ti < kMaxTargets; ++ti) {
+            if (targets_[ti].target) {
+                release_target_slot(ti, /*do_commit=*/false);
+                released_any = true;
+            }
+        }
+        if (released_any) do_commit();
         release_dcomp_device();
         return true;
     }
@@ -713,8 +821,14 @@ private:
         for (uint32_t i = 0; i < kMaxTargets; ++i) if (targets_[i].target && targets_[i].hwnd == h) return i;
         return kMaxTargets;
     }
-    uint32_t free_target_index() const noexcept {
+    uint32_t free_target_index() noexcept {
         for (uint32_t i = 0; i < kMaxTargets; ++i) if (!targets_[i].target) return i;
+        for (uint32_t i = 0; i < kMaxTargets; ++i) {
+            if (targets_[i].target && targets_[i].layer_mask == 0u) {
+                release_target_slot(i, /*commit_now=*/true);
+                return i;
+            }
+        }
         return kMaxTargets;
     }
 
@@ -797,7 +911,7 @@ private:
         return S_OK;
     }
 
-    void unmount_slot(CompositionLayer l, bool invoke_cb, bool commit_now) noexcept {
+    void unmount_slot(CompositionLayer l, bool invoke_cb, bool commit_now, bool release_empty_target = false) noexcept {
         Slot& s = slot(l);
         if (!s.acquired) return;
         const uint32_t ti = s.target_idx;
@@ -814,7 +928,7 @@ private:
         const uint32_t next_tok = s.token;
         s = Slot{};
         s.token = next_tok;   // stale leases keep their old token but acquired == false
-        if (ti < kMaxTargets && targets_[ti].target && targets_[ti].layer_mask == 0u) {
+        if (release_empty_target && ti < kMaxTargets && targets_[ti].target && targets_[ti].layer_mask == 0u) {
             release_target_slot(ti, /*do_commit=*/false);
         }
         if (commit_now) do_commit();
@@ -823,6 +937,7 @@ private:
 
     void release_target_slot(uint32_t ti, bool commit_now) noexcept {
         Target& t = targets_[ti];
+        if (t.target) ++target_releases_;
         if (t.target) backend_->set_root(t.target, nullptr);
         if (t.root)   backend_->release_visual(t.root);
         if (t.target) backend_->release_target(t.target);
@@ -930,6 +1045,8 @@ private:
     uint64_t              transient_failures_ = 0ULL;
     uint64_t              device_losts_     = 0ULL;
     uint64_t              commits_          = 0ULL;
+    uint64_t              target_creates_   = 0ULL;
+    uint64_t              target_releases_  = 0ULL;
     uint32_t              token_counter_    = 0u;
     bool                  has_dcomp_device_ = false;
     bool                  permanently_disabled_ = false;

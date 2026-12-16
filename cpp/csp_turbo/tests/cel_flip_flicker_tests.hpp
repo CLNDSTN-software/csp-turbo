@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F9)
+// Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F15)
 //
 // Deterministic, popup-free unit + headless WARP/CompositionHost tests covering:
 //   F1: WM_KEYDOWN / WM_NULL settle-detach deferral & cancel on Scrub re-arm
@@ -13,6 +13,12 @@
 //   F7: Light Table (!snap_ok) single-pass fallback settle during active Scrub burst
 //   F8: SettlePaint partial-rect no-spin / no-clock-reset rate-limited invalidation
 //   F9: Fallback postpone-vs-flush & input-message sync timeout gating
+//   F10: Persistent CompositionHost IDCompositionTarget across unmount cycles
+//   F11: Warm PlaybackLease swapchain reuse across park/remount + resize/release
+//   F12: SettleLatchGate mixed-Hz/DWM matrix & mid-latch cancel on re-engage
+//   F13: COMPLEXREGION interior-hole clip rejection via is_clip_region_covering_rect
+//   F14: E83 TimelineGpu post-EndPaint handoff defer + latch + mid-latch resume
+//   F15: Real D3D11 vp_ps_ checkerboard phase parity for scoped PlaybackLease rects
 // ============================================================================
 
 #include "../src/gpu_playback_renderer.hpp"
@@ -277,14 +283,22 @@ inline int run_cel_flip_flicker_tests() {
                     "F7 on_screen_blit_done arms fallback settle detach");
                 chk(!ctrl.cancel_pending_settle_detach() && ctrl.has_pending_settle_detach(),
                     "F7 cancel_pending_settle_detach preserves fallback settle detach");
-                // Simulate WM_NULL even while scrub_burst_active=true (allow_settle_detach_flush=false)
-                chk(ctrl.on_interactive_idle_tick(GetTickCount64(), false, pres, msg_h, false, true),
-                    "F7 fallback settle flushes cleanly during active scrub burst");
+                // Stage 1 arms 2-frame latch (never tears down prematurely at 0ms); Stage 2 completes via park.
+                const uint64_t f7_t0 = GetTickCount64();
+                chk(!ctrl.on_interactive_idle_tick(f7_t0, false, pres, msg_h, false, true),
+                    "F7 Stage 1 arms non-blocking settle latch during active scrub burst");
+                chk(pres.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease &&
+                    ctrl.has_pending_settle_detach(),
+                    "F7 overlay stays mounted while Stage 1 latch waits for DWM");
+                chk(ctrl.on_interactive_idle_tick(f7_t0 + 130ULL, false, pres, msg_h, false, true),
+                    "F7 Stage 2 fallback settle completes cleanly via park once latch is ready");
                 chk(pres.attach_owner() == D3D11FlipPresenter::AttachOwner::None &&
+                    pres.has_warm_playback_swapchain() &&
                     ctrl.phase() == gp::SessionPhase::Idle &&
                     ctrl.stats.settle_detaches_fallback.load(std::memory_order_relaxed) == 1u &&
-                    ctrl.stats.settle_detaches_timeout.load(std::memory_order_relaxed) == 0u,
-                    "F7 fallback detach completes cleanly with zero timeout and single fallback count");
+                    ctrl.stats.settle_detaches_timeout.load(std::memory_order_relaxed) == 0u &&
+                    ctrl.stats.settle_latch_ok.load(std::memory_order_relaxed) == 1u,
+                    "F7 fallback park completes cleanly with zero timeout and single latch/fallback count");
                 pres.shutdown(false);
             } else {
                 std::printf("  [SKIP] F7 presenter half: no D3D11 device\n");
@@ -376,8 +390,327 @@ inline int run_cel_flip_flicker_tests() {
             "F9 sync settle timeout is allowed on idle/timer/VSync messages");
     }
 
+    // F10: Persistent CompositionHost IDCompositionTarget across 10 unmount cycles + full release when idle/destroyed
+    {
+        HeadlessCompBackend mb;
+        CompositionHost host(&mb);
+        const HWND kMain  = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x30010u));
+        const HWND kOther = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x30020u));
+        IUnknown* const kDev     = reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(0xD3D1u));
+        IUnknown* const kContent = reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(0xC001u));
+        const RECT rc{ 0, 0, 640, 480 };
+        for (int i = 0; i < 10; ++i) {
+            VisualLease vl = host.acquire(kMain, CompositionLayer::Canvas, kDev, 1ULL, kContent, rc, &rc, 1u);
+            chk(vl.valid() && SUCCEEDED(vl.present()) && host.layer_mounted(CompositionLayer::Canvas),
+                "F10 acquire+present succeeds on persistent target cycle");
+            vl.release();
+            chk(!host.any_layer_mounted() && host.target_count() == 1u && host.has_target_for(kMain),
+                "F10 release keeps IDCompositionTarget warm on same HWND");
+        }
+        chk(mb.create_target_calls == 1 && host.target_creates() == 1ULL &&
+            mb.release_target_calls == 0 && host.target_releases() == 0ULL,
+            "F10 10 mount/unmount cycles incur only 1 target creation and 0 releases");
+        chk(host.release_device_if_idle() && host.target_count() == 0u && host.target_releases() == 1ULL &&
+            !host.has_dcomp_device(),
+            "F10 release_device_if_idle frees kept-warm empty targets and DComp device");
+
+        VisualLease v2 = host.acquire(kOther, CompositionLayer::Canvas, kDev, 1ULL, kContent, rc, &rc, 1u);
+        v2.present();
+        v2.release();
+        host.on_hwnd_destroy(kOther);
+        chk(!host.has_target_for(kOther) && host.target_count() == 0u && host.target_releases() == 2ULL,
+            "F10 on_hwnd_destroy releases warm empty target for destroyed HWND");
+        host.unmount_all(false);
+    }
+
+    // F11: Warm PlaybackLease swapchain reuse across park_playback_lease() + resize + explicit teardown
+    {
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F11 created invisible offscreen popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect sc1{ 10, 20, 310, 300 };
+                const D3D11FlipRect sc2{ 10, 20, 250, 220 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc1, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F11 initial PlaybackLease attach+present succeeds");
+                chk(pres.swapchain_creates_count() == 1ULL && pres.swapchain_reuses_count() == 0ULL &&
+                    mb.create_target_calls == 1,
+                    "F11 initial attach creates 1 swapchain and 1 target");
+                pres.park_playback_lease();
+                chk(pres.attach_owner() == D3D11FlipPresenter::AttachOwner::None &&
+                    pres.has_warm_playback_swapchain() && host.target_count() == 1u &&
+                    !host.any_layer_mounted() && mb.release_target_calls == 0,
+                    "F11 park_playback_lease keeps target + warm swapchain alive");
+
+                // Remount same HWND & size -> zero new swapchain creation
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc1, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F11 same-size remount succeeds");
+                chk(pres.swapchain_creates_count() == 1ULL && pres.swapchain_reuses_count() == 1ULL &&
+                    !pres.has_warm_playback_swapchain() && mb.create_target_calls == 1,
+                    "F11 same-size remount reuses warm swapchain and target");
+
+                // Park and remount at different size -> ResizeBuffers reuses swapchain
+                pres.park_playback_lease();
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc2, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F11 resized remount succeeds");
+                chk(pres.swapchain_creates_count() == 1ULL && pres.swapchain_reuses_count() == 2ULL &&
+                    mb.create_target_calls == 1,
+                    "F11 resized remount reuses swapchain via ResizeBuffers");
+
+                // Park then release via release_idle_canvas_slots() and separately via on_hwnd_destroy()
+                pres.park_playback_lease();
+                pres.release_idle_canvas_slots();
+                chk(!pres.has_warm_playback_swapchain(), "F11 release_idle_canvas_slots drops warm swapchain");
+
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc1, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F11 fresh attach after idle reclaim creates new swapchain");
+                pres.park_playback_lease();
+                chk(pres.has_warm_playback_swapchain(), "F11 warm swapchain armed before on_hwnd_destroy");
+                pres.on_hwnd_destroy(msg_h);
+                chk(!pres.has_warm_playback_swapchain(), "F11 on_hwnd_destroy releases warm swapchain");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F11 presenter test: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F12: SettleLatchGate mixed-Hz/DWM matrix & mid-latch cancel on re-engage
+    {
+        SettleLatchGate g{};
+        // 60 Hz primary / 90 Hz secondary (12ms): needs >= 2 compositor frames AND >= 24ms elapsed
+        g.arm(1000ULL, true, 500ULL, true, 12ULL);
+        chk(!g.ready(1010ULL, true, 501ULL), "F12 60/90 rejects df=1 dt=10ms");
+        chk(!g.ready(1024ULL, true, 501ULL), "F12 60/90 rejects df=1 even at dt=24ms");
+        chk(!g.ready(1020ULL, true, 502ULL), "F12 60/90 rejects df=2 if < 2*12ms on secondary");
+        chk(g.ready(1024ULL, true, 502ULL),  "F12 60/90 accepts df=2 and dt=24ms");
+
+        // 144 Hz primary / 30 Hz secondary (34ms): needs >= 2 cframes AND >= 68ms elapsed
+        g.arm(2000ULL, true, 100ULL, true, 34ULL);
+        chk(!g.ready(2014ULL, true, 102ULL), "F12 144/30 rejects df=2 at dt=14ms (< 68ms)");
+        chk(g.ready(2068ULL, true, 110ULL),  "F12 144/30 accepts df=10 and dt=68ms");
+
+        // Primary monitor (60/60): needs >= 2 cframes
+        g.arm(3000ULL, true, 200ULL, false, 17ULL);
+        chk(!g.ready(3017ULL, true, 201ULL), "F12 primary rejects df=1");
+        chk(g.ready(3033ULL, true, 202ULL),  "F12 primary accepts df=2");
+
+        // DWM timing unavailable: fallback waits >= 34ms
+        g.arm(4000ULL, false, 0ULL, false, 17ULL);
+        chk(!g.ready(4020ULL, false, 0ULL),  "F12 no-DWM rejects dt=20ms (< 34ms)");
+        chk(g.ready(4034ULL, false, 0ULL),   "F12 no-DWM accepts dt=34ms");
+
+        // Max wait ceiling (120ms) always unblocks
+        g.arm(5000ULL, true, 300ULL, true, 34ULL);
+        chk(!g.ready(5119ULL, true, 300ULL), "F12 max_wait_ms holds at 119ms with stalled cFrame");
+        chk(g.ready(5120ULL, true, 300ULL),  "F12 max_wait_ms unblocks at 120ms ceiling");
+
+        // Controller mid-latch cancel increments settle_latch_cancelled and preserves PlaybackLease
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F12 created invisible popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect scope{ 10, 20, 310, 300 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F12 mounted PlaybackLease");
+                GpuPlaybackController ctrl;
+                ctrl.set_window_invalidate_fn(&test_window_invalidate_cb);
+                ctrl.debug_seed_playing_session_for_test(0xD0C5ULL, scope);
+                ctrl.on_play_stop(pres, msg_h);
+                bool expect_settle = true;
+                const RECT full_blit{ scope.x0, scope.y0, scope.x1, scope.y1 };
+                ctrl.on_screen_blit_done(expect_settle, msg_h, nullptr, true, full_blit, pres);
+                chk(!expect_settle && ctrl.has_pending_settle_detach(), "F12 clean settle blit armed pending detach");
+                const uint64_t t0 = GetTickCount64();
+                chk(!ctrl.flush_pending_settle_detach(pres, t0, false), "F12 Stage 1 arms latch cleanly");
+                chk(ctrl.cancel_pending_settle_detach() && !ctrl.has_pending_settle_detach() &&
+                    ctrl.stats.settle_latch_cancelled.load(std::memory_order_relaxed) == 1ULL &&
+                    pres.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease,
+                    "F12 mid-latch cancel increments settle_latch_cancelled and keeps PlaybackLease mounted");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F12 controller latch cancel: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F13: COMPLEXREGION interior-hole clip rejection via is_clip_region_covering_rect
+    {
+        HDC hdc = ::CreateCompatibleDC(nullptr);
+        HBITMAP bmp = hdc ? ::CreateCompatibleBitmap(hdc, 100, 100) : nullptr;
+        chk(hdc != nullptr && bmp != nullptr, "F13 created memory DC + 100x100 DIB");
+        if (hdc && bmp) {
+            HGDIOBJ old_b = ::SelectObject(hdc, bmp);
+            const RECT full{ 0, 0, 100, 100 };
+
+            HRGN full_rgn = ::CreateRectRgn(0, 0, 100, 100);
+            ::SelectClipRgn(hdc, full_rgn);
+            chk(is_clip_region_covering_rect(hdc, full), "F13 full SIMPLEREGION clip covers 100x100 rect");
+
+            // Punch an interior 30x30 hole -> GetClipBox still reports {0,0,100,100} with COMPLEXREGION
+            ::ExcludeClipRect(hdc, 30, 30, 60, 60);
+            RECT box{};
+            const int ct = ::GetClipBox(hdc, &box);
+            chk(ct == COMPLEXREGION && box.left == 0 && box.top == 0 && box.right == 100 && box.bottom == 100,
+                "F13 holed region still has full GetClipBox COMPLEXREGION");
+            chk(!is_clip_region_covering_rect(hdc, full),
+                "F13 is_clip_region_covering_rect rejects COMPLEXREGION with interior hole");
+
+            // Union of two adjacent halves covers full 100x100 even as COMPLEXREGION
+            HRGN left_rgn  = ::CreateRectRgn(0, 0, 50, 100);
+            HRGN right_rgn = ::CreateRectRgn(50, 0, 100, 100);
+            ::CombineRgn(full_rgn, left_rgn, right_rgn, RGN_OR);
+            ::SelectClipRgn(hdc, full_rgn);
+            chk(is_clip_region_covering_rect(hdc, full),
+                "F13 full two-piece union region covers 100x100 rect");
+
+            ::SelectClipRgn(hdc, nullptr);
+            ::DeleteObject(left_rgn);
+            ::DeleteObject(right_rgn);
+            ::DeleteObject(full_rgn);
+            ::SelectObject(hdc, old_b);
+        }
+        if (bmp) ::DeleteObject(bmp);
+        if (hdc) ::DeleteDC(hdc);
+    }
+
+    // F14: E83 TimelineGpu post-EndPaint handoff defer + latch + mid-latch resume
+    {
+        HeadlessCompBackend mb;
+        CompositionHost host(&mb);
+        TimelineGpu tg;
+        const HWND h_main = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x40010u));
+        const RECT claim{ 0, 600, 800, 900 };
+        IUnknown* const kDev = reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(0xD3D2u));
+        IUnknown* const kCt  = reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(0x7100u));
+
+        VisualLease vl = host.acquire(h_main, CompositionLayer::Timeline, kDev, 1ULL, kCt, claim, &claim, 1u);
+        chk(vl.valid() && SUCCEEDED(vl.present()), "F14 initial Timeline lease mounted");
+        HandoffLease hl = std::move(vl).begin_handoff();
+        tg.debug_seed_handoff_for_test(h_main, std::move(hl), claim);
+
+        TimelineGpu::WindowBlit wb{};
+        wb.hwnd = h_main;
+        wb.rc = claim;
+        wb.has_rc = true;
+        tg.on_window_blit_done(wb);
+        chk(tg.has_pending_handoff_finish() && tg.stats().handoff_finishes.load(std::memory_order_relaxed) == 0ULL &&
+            tg.phase() == tlg::Phase::Handoff && tg.debug_handoff_valid() && host.layer_mounted(CompositionLayer::Timeline),
+            "F14 on_window_blit_done defers finish_handoff out of WM_PAINT keeping visual mounted");
+
+        const uint64_t t0 = 10000ULL;
+        tg.tick(t0);
+        chk(tg.has_pending_handoff_finish() && tg.stats().handoff_finishes.load(std::memory_order_relaxed) == 0ULL &&
+            tg.debug_handoff_valid(),
+            "F14 first tick arms Stage 1 latch cleanly");
+        tg.tick(t0 + 130ULL);
+        chk(!tg.has_pending_handoff_finish() && tg.stats().handoff_finishes.load(std::memory_order_relaxed) == 1ULL &&
+            tg.phase() == tlg::Phase::Stock && !tg.debug_handoff_valid() && !host.layer_mounted(CompositionLayer::Timeline),
+            "F14 Stage 2 tick finishes handoff after latch expires");
+
+        // Second cycle: mid-latch resume cancels pending_handoff_finish_ and restores live VisualLease
+        VisualLease vl2 = host.acquire(h_main, CompositionLayer::Timeline, kDev, 1ULL, kCt, claim, &claim, 1u);
+        vl2.present();
+        tg.debug_seed_handoff_for_test(h_main, std::move(vl2).begin_handoff(), claim);
+        tg.on_window_blit_done(wb);
+        tg.tick(20000ULL);
+        chk(tg.has_pending_handoff_finish(), "F14 second cycle Stage 1 armed");
+        tg.debug_invoke_resume_for_test();
+        chk(!tg.has_pending_handoff_finish() && tg.debug_lease_valid() &&
+            tg.stats().handoff_finishes.load(std::memory_order_relaxed) == 1ULL &&
+            host.layer_mounted(CompositionLayer::Timeline),
+            "F14 mid-latch do_resume restores live VisualLease and cancels pending finish");
+
+        tg.shutdown();
+        host.unmount_all(false);
+    }
+
+    // F15: Real D3D11 vp_ps_ checkerboard phase parity for non-multiple-of-8 scoped PlaybackLease origins
+    {
+        D3D11FlipPresenter pres;
+        if (!pres.ensure_device()) {
+            std::printf("  [SKIP] F15 shader checkerboard test: no D3D11 device\n");
+        } else {
+            const auto dref = pres.device_ref();
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 256u; td.Height = 256u; td.MipLevels = 1u; td.ArraySize = 1u;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1u;
+            td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            std::vector<uint32_t> transparent(256u * 256u, 0x00000000u);
+            D3D11_SUBRESOURCE_DATA init_d{ transparent.data(), 256u * 4u, 0u };
+            ID3D11Texture2D* tex = nullptr;
+            ID3D11ShaderResourceView* srv = nullptr;
+            const HRESULT ht = dref.dev->CreateTexture2D(&td, &init_d, &tex);
+            const HRESULT hs = SUCCEEDED(ht) && tex ? dref.dev->CreateShaderResourceView(tex, nullptr, &srv) : E_FAIL;
+            chk(SUCCEEDED(hs) && srv != nullptr, "F15 created transparent 256x256 D3D11 canvas SRV");
+            if (srv) {
+                GpuViewportFrameParams p{};
+                p.active              = true;
+                p.external_canvas_srv = srv;
+                p.ext_w               = 256;
+                p.ext_h               = 256;
+                p.lvl0_w              = 256;
+                p.lvl0_h              = 256;
+                p.origin_x            = 180;
+                p.origin_y            = 60;
+                p.matrix6[0]          = 1.0;
+                p.matrix6[4]          = 1.0;
+                p.mip_scale           = 1.0;
+                p.zoom_scale          = 1.0;
+                p.dpi_scale           = 1.0;
+                p.half_px_center      = 1;
+                p.checker_sz          = 8;
+                p.checker_a_rgb[0] = p.checker_a_rgb[1] = p.checker_a_rgb[2] = 255;
+                p.checker_b_rgb[0] = p.checker_b_rgb[1] = p.checker_b_rgb[2] = 204;
+
+                std::vector<uint32_t> out_full, out_sub;
+                const D3D11FlipRect sc_full{ 0, 0, 274, 160 };
+                const D3D11FlipRect sc_sub{ 210, 96, 274, 160 }; // exact 210 % 8 = 2px phase offset
+                p.clip_x0 = sc_full.x0; p.clip_y0 = sc_full.y0; p.clip_x1 = sc_full.x1; p.clip_y1 = sc_full.y1;
+                const bool ok_full = pres.debug_render_gpu_vp_overlays_to_bgra(p, sc_full, out_full);
+                p.clip_x0 = sc_sub.x0;  p.clip_y0 = sc_sub.y0;  p.clip_x1 = sc_sub.x1;  p.clip_y1 = sc_sub.y1;
+                const bool ok_sub  = pres.debug_render_gpu_vp_overlays_to_bgra(p, sc_sub, out_sub);
+                chk(ok_full && ok_sub && out_full.size() == 274u * 160u && out_sub.size() == 64u * 64u,
+                    "F15 rendered full and scoped (x0=210,y0=96) checkerboard targets");
+                if (ok_full && ok_sub && out_sub.size() == 64u * 64u) {
+                    int mismatches = 0;
+                    bool saw_a = false, saw_b = false;
+                    for (int y = 0; y < 64; ++y) {
+                        for (int x = 0; x < 64; ++x) {
+                            const uint32_t pf = out_full[static_cast<size_t>(y + 96) * 274u + static_cast<size_t>(x + 210)];
+                            const uint32_t ps = out_sub[static_cast<size_t>(y) * 64u + static_cast<size_t>(x)];
+                            if (pf != ps) ++mismatches;
+                            const uint8_t ch = static_cast<uint8_t>(ps & 0xFFu);
+                            if (ch >= 250u) saw_a = true;
+                            if (ch <= 210u && ch >= 198u) saw_b = true;
+                        }
+                    }
+                    chk(saw_a && saw_b && mismatches == 0,
+                        "F15 scoped vp_ps_ checkerboard matches full-window phase pixel-for-pixel across 64x64 overlap");
+                }
+            }
+            if (srv) srv->Release();
+            if (tex) tex->Release();
+            pres.shutdown(false);
+        }
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F9 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F15 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }
