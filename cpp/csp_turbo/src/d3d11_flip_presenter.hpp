@@ -1615,6 +1615,11 @@ public:
     uint64_t gpu_vp_uploads_count()  const noexcept { return gpu_vp_uploads_.load(std::memory_order_relaxed); }
     uint64_t gpu_vp_lines_count()    const noexcept { return gpu_vp_lines_total_.load(std::memory_order_relaxed); }
     uint64_t stale_vp_guards_count() const noexcept { return stale_vp_guards_.load(std::memory_order_relaxed); }
+    uint64_t swapchain_creates_count() const noexcept { return swapchain_creates_.load(std::memory_order_relaxed); }
+    uint64_t swapchain_reuses_count()  const noexcept { return swapchain_reuses_.load(std::memory_order_relaxed); }
+    uint64_t ov_drop_slot_count()      const noexcept { return ov_drop_slot_.load(std::memory_order_relaxed); }
+    uint64_t ov_drop_clip_count()      const noexcept { return ov_drop_clip_.load(std::memory_order_relaxed); }
+    bool     has_warm_playback_swapchain() const noexcept { return warm_pl_sc_ != nullptr; }
 
     enum class AttachOwner : uint8_t {
         None          = 0,
@@ -1703,9 +1708,71 @@ public:
         return true;
     }
 
+    void release_warm_playback_swapchain() noexcept {
+        if (warm_pl_mirror_surf_) { warm_pl_mirror_surf_->Release(); warm_pl_mirror_surf_ = nullptr; }
+        if (warm_pl_mirror_rtv_)  { warm_pl_mirror_rtv_->Release();  warm_pl_mirror_rtv_  = nullptr; }
+        if (warm_pl_mirror_)      { warm_pl_mirror_->Release();      warm_pl_mirror_      = nullptr; }
+        if (warm_pl_sc_)          { warm_pl_sc_->Release();          warm_pl_sc_          = nullptr; }
+        warm_pl_hwnd_ = nullptr;
+        warm_pl_w_    = 0;
+        warm_pl_h_    = 0;
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+        }
+    }
+
+    // Parks an active PlaybackLease cleanly at settle completion: unmounts ONLY the Canvas visual
+    // from CompositionHost's persistent HWND target (never tearing down IDCompositionTarget or
+    // IDXGISwapChain1), keeping both warm across pan/zoom/scrub cycles so rapid gestures avoid
+    // 80x/min DComp/MPO mode-switching and swapchain recreation.
+    void park_playback_lease() noexcept {
+        if (attach_owner_.load(std::memory_order_acquire) != AttachOwner::PlaybackLease) return;
+        HWND old_h = active_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
+        attach_owner_.store(AttachOwner::None, std::memory_order_release);
+        scope_rc_ = D3D11FlipRect{};
+        last_pl_key_valid_ = false;
+        canvas_lease_.release();
+
+        if (warm_pl_sc_ || warm_pl_mirror_) release_warm_playback_swapchain();
+        if (swap_chain_ && old_h && IsWindow(old_h)) {
+            warm_pl_sc_          = swap_chain_;      swap_chain_      = nullptr;
+            warm_pl_mirror_      = tex_mirror_;      tex_mirror_      = nullptr;
+            warm_pl_mirror_rtv_  = tex_mirror_rtv_;  tex_mirror_rtv_  = nullptr;
+            warm_pl_mirror_surf_ = tex_mirror_surf_; tex_mirror_surf_ = nullptr;
+            warm_pl_hwnd_        = old_h;
+            warm_pl_w_           = swap_w_;
+            warm_pl_h_           = swap_h_;
+        } else {
+            if (swap_chain_) { swap_chain_->Release(); swap_chain_ = nullptr; }
+        }
+        release_size_resources();
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+        }
+        swap_w_ = 0;
+        swap_h_ = 0;
+        stage_slot_ = 0;
+        full_sync_needed_ = true;
+        prev_hud_active_ = false;
+        canvas_stage_buf_.clear(); canvas_stage_buf_.shrink_to_fit();
+        tile_stage_buf_.clear();   tile_stage_buf_.shrink_to_fit();
+        strip_stage_buf_.clear();  strip_stage_buf_.shrink_to_fit();
+    }
+
+    void on_hwnd_destroy(HWND hwnd) noexcept {
+        if (hwnd && warm_pl_hwnd_ == hwnd) {
+            release_warm_playback_swapchain();
+        }
+    }
+
     // Detaches ONLY the DComp visual/target, swapchain, and size-dependent mirror/staging textures.
     // Preserves dev_/ctx_/shaders so Engine 82's VRAM tile pool stays warm across Play/Stop cycles!
     void detach(AttachOwner owner, bool repaint_hwnd = false) noexcept {
+        if (owner == AttachOwner::None || owner == AttachOwner::PlaybackLease) {
+            release_warm_playback_swapchain();
+        }
         const AttachOwner cur = attach_owner_.load(std::memory_order_acquire);
         const bool has_partial = (canvas_lease_.valid() || swap_chain_ != nullptr || tex_mirror_ != nullptr);
         if (cur == AttachOwner::None && !(owner == AttachOwner::None && has_partial)) return;
@@ -1888,8 +1955,14 @@ public:
         ctx_->CopyResource(back_buf, tex_mirror_);
         back_buf->Release();
 
+        const bool first_mount = !canvas_lease_.mounted();
         DXGI_PRESENT_PARAMETERS pp{};
         HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
+        if (SUCCEEDED(hr_pres) && first_mount && ctx_) {
+            // Ensure GPU draw + CopyResource + Present1 command buffer reaches WDDM before
+            // CompositionHost::mount_slot() AddVisual+Commit exposes the visual to DWM.
+            ctx_->Flush();
+        }
         if (!on_canvas_presented(hr_pres)) {
             detach(AttachOwner::PlaybackLease, true);
             return false;
@@ -1982,6 +2055,7 @@ public:
     }
 
     void release_idle_canvas_slots() noexcept {
+        release_warm_playback_swapchain();
         if (attach_owner_.load(std::memory_order_acquire) != AttachOwner::None) return;
         for (uint32_t i = 0; i < kCanvasCacheSlots; ++i) {
             if (canvas_slots_[i].srv) { canvas_slots_[i].srv->Release(); canvas_slots_[i].srv = nullptr; }
@@ -1997,13 +2071,13 @@ public:
     void set_window_invalidate_fn(WindowInvalidateFn fn) noexcept { window_invalidate_fn_ = fn; }
 
     static bool is_non_primary_monitor_hwnd(HWND hwnd) noexcept {
-        if (!hwnd || !IsWindow(hwnd)) return false;
-        HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if (!hm) return false;
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (!GetMonitorInfoW(hm, &mi)) return false;
-        return (mi.dwFlags & MONITORINFOF_PRIMARY) == 0u;
+        return csp_turbo::is_non_primary_monitor_hwnd(hwnd);
+    }
+    static uint64_t target_monitor_period_ms(HWND hwnd) noexcept {
+        return csp_turbo::target_monitor_period_ms(hwnd);
+    }
+    static bool query_dwm_composition_frame(uint64_t& out_cframe) noexcept {
+        return csp_turbo::query_dwm_composition_frame(out_cframe);
     }
 
     bool wait_target_monitor_vblank(HWND hwnd) noexcept {
@@ -2683,8 +2757,14 @@ public:
         ctx_->CopyResource(back_buf, tex_mirror_);
         back_buf->Release();
 
+        const bool first_mount = !canvas_lease_.mounted();
         DXGI_PRESENT_PARAMETERS pp{};
         HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
+        if (SUCCEEDED(hr_pres) && first_mount && ctx_) {
+            // Ensure GPU draw + CopyResource + Present1 command buffer reaches WDDM before
+            // CompositionHost::mount_slot() AddVisual+Commit exposes the visual to DWM.
+            ctx_->Flush();
+        }
         if (!on_canvas_presented(hr_pres)) {
             return abort_to_gdi();
         }
@@ -3836,7 +3916,15 @@ public:
         const double eff_f = (vm.ms < 1.0) ? std::max(step_px, 1.0) : std::max(step_px, 1e-4);
         cb.proof[1]        = static_cast<float>(eff_f);
         cb.proof[2]        = (p.half_px_center != 0) ? static_cast<float>(-0.5 * eff_f) : 0.0f;
-        cb.proof[3]        = 0.0f;
+        const int32_t csz_i  = (p.checker_sz > 0) ? p.checker_sz : 8;
+        const int32_t period = csz_i * 2;
+        const int32_t off_x  = static_cast<int32_t>(std::llround(vp_cx_win - vp_cx));
+        const int32_t off_y  = static_cast<int32_t>(std::llround(vp_cy_win - vp_cy));
+        auto pos_mod = [period](int32_t v) noexcept -> uint32_t {
+            const int32_t r = v % period;
+            return static_cast<uint32_t>((r < 0) ? (r + period) : r) & 4095u;
+        };
+        cb.proof[3]        = static_cast<float>(pos_mod(off_x) | (pos_mod(off_y) << 12u));
         return cb;
     }
 
@@ -3868,6 +3956,8 @@ public:
         for (uint32_t i = 0; i < kStagingCount; ++i) staging += upload_tex_[i] ? 1u : 0u;
         return estimate_vram_bytes(swap_w_, swap_h_, swap_chain_ ? 3u : 0u, tex_mirror_ != nullptr,
                                    staging, strip_h_tex_ != nullptr || strip_v_tex_ != nullptr, kStripBandMax, slots) +
+               estimate_vram_bytes(warm_pl_w_, warm_pl_h_, warm_pl_sc_ ? 3u : 0u, warm_pl_mirror_ != nullptr,
+                                   0u, false, kStripBandMax, 0ULL) +
                external_layer_vram_.load(std::memory_order_relaxed);
     }
 
@@ -3971,20 +4061,32 @@ private:
             uint32_t line_rgba = ln.rgba;
             if (ln.target_off != p.window_off) {
                 const int32_t sidx = p.find_overlay_slot(ln.target_off);
-                if (sidx < 0 || !p.overlay_slots[sidx].composited) continue;
+                if (sidx < 0 || !p.overlay_slots[sidx].composited) {
+                    ov_drop_slot_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 const auto& slot = p.overlay_slots[sidx];
-                if (slot.opacity == 0u) continue;
+                if (slot.opacity == 0u) {
+                    ov_drop_slot_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 ox = slot.dx;
                 oy = slot.dy;
                 if (slot.opacity < 255u) {
                     const uint32_t a0 = (line_rgba >> 24) & 0xFFu;
                     const uint32_t a1 = (a0 * static_cast<uint32_t>(slot.opacity) + 127u) / 255u;
-                    if (a1 == 0u) continue;
+                    if (a1 == 0u) {
+                        ov_drop_slot_.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
                     line_rgba = (line_rgba & 0x00FFFFFFu) | (a1 << 24);
                 }
             }
             ResolvedOverlayLine rl{};
-            if (!resolve_overlay_line_geom(ln, ox - off_x, oy - off_y, rl.g)) continue;
+            if (!resolve_overlay_line_geom(ln, ox - off_x, oy - off_y, rl.g)) {
+                ov_drop_clip_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             rl.rgba       = line_rgba;
             rl.target_off = ln.target_off;
             rl.pass       = ln.commit_pass;
@@ -4499,59 +4601,104 @@ private:
             return false;
         }
 
-        IDXGIDevice* dxgi_dev = nullptr;
-        HRESULT hr = dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
-        if (FAILED(hr) || !dxgi_dev) {
-            last_fail_step_.store(4u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            handle_device_lost_hr(hr);
-            return false;
+        if (owner == AttachOwner::PlaybackLease && warm_pl_sc_ != nullptr && warm_pl_hwnd_ == hwnd) {
+            swap_chain_          = warm_pl_sc_;          warm_pl_sc_          = nullptr;
+            tex_mirror_          = warm_pl_mirror_;      warm_pl_mirror_      = nullptr;
+            tex_mirror_rtv_      = warm_pl_mirror_rtv_;  warm_pl_mirror_rtv_  = nullptr;
+            tex_mirror_surf_     = warm_pl_mirror_surf_; warm_pl_mirror_surf_ = nullptr;
+            swap_w_              = warm_pl_w_;           warm_pl_w_           = 0;
+            swap_h_              = warm_pl_h_;           warm_pl_h_           = 0;
+            warm_pl_hwnd_        = nullptr;
+            if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && tex_mirror_rtv_) {
+                swapchain_reuses_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                if (ctx_) {
+                    ctx_->ClearState();
+                    ctx_->Flush();
+                }
+                release_size_resources();
+                HRESULT hr_r = debug_resize_hr_;
+                debug_resize_hr_ = S_OK;
+                if (SUCCEEDED(hr_r)) {
+                    hr_r = swap_chain_->ResizeBuffers(
+                        3u, static_cast<UINT>(req_w), static_cast<UINT>(req_h),
+                        DXGI_FORMAT_B8G8R8A8_UNORM, 0u
+                    );
+                }
+                if (SUCCEEDED(hr_r) && create_size_resources(req_w, req_h, false)) {
+                    swapchain_reuses_.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    const HRESULT eff_hr = FAILED(hr_r)
+                        ? hr_r
+                        : static_cast<HRESULT>(last_fail_hr_.load(std::memory_order_relaxed));
+                    if (handle_device_lost_hr(eff_hr)) return false;
+                    release_size_resources();
+                    swap_chain_->Release();
+                    swap_chain_ = nullptr;
+                    swap_w_ = 0;
+                    swap_h_ = 0;
+                }
+            }
+        } else {
+            release_warm_playback_swapchain();
         }
 
-        IDXGIAdapter* adapter = nullptr;
-        IDXGIFactory2* factory2 = nullptr;
-        hr = dxgi_dev->GetAdapter(&adapter);
-        if (SUCCEEDED(hr) && adapter) {
-            hr = adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2));
-            adapter->Release();
-        }
-        if (FAILED(hr) || !factory2) {
-            last_fail_step_.store(5u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+        if (!swap_chain_) {
+            IDXGIDevice* dxgi_dev = nullptr;
+            HRESULT hr = dev_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev));
+            if (FAILED(hr) || !dxgi_dev) {
+                last_fail_step_.store(4u, std::memory_order_relaxed);
+                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                handle_device_lost_hr(hr);
+                return false;
+            }
+
+            IDXGIAdapter* adapter = nullptr;
+            IDXGIFactory2* factory2 = nullptr;
+            hr = dxgi_dev->GetAdapter(&adapter);
+            if (SUCCEEDED(hr) && adapter) {
+                hr = adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2));
+                adapter->Release();
+            }
+            if (FAILED(hr) || !factory2) {
+                last_fail_step_.store(5u, std::memory_order_relaxed);
+                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                dxgi_dev->Release();
+                handle_device_lost_hr(hr);
+                return false;
+            }
+
+            DXGI_SWAP_CHAIN_DESC1 scd{};
+            scd.Width              = static_cast<UINT>(req_w);
+            scd.Height             = static_cast<UINT>(req_h);
+            scd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+            scd.Stereo             = FALSE;
+            scd.SampleDesc.Count   = 1u;
+            scd.SampleDesc.Quality = 0u;
+            scd.BufferUsage        = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            scd.BufferCount        = 3u;
+            scd.Scaling            = DXGI_SCALING_STRETCH;
+            scd.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            scd.AlphaMode          = DXGI_ALPHA_MODE_IGNORE;
+            scd.Flags              = 0u;
+            hr = factory2->CreateSwapChainForComposition(dev_, &scd, nullptr, &swap_chain_);
+            factory2->Release();
+            if (FAILED(hr) || !swap_chain_) {
+                last_fail_step_.store(6u, std::memory_order_relaxed);
+                last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+                dxgi_dev->Release();
+                if (!handle_device_lost_hr(hr)) detach(AttachOwner::None, false);
+                return false;
+            }
+
             dxgi_dev->Release();
-            handle_device_lost_hr(hr);
-            return false;
-        }
+            swapchain_creates_.fetch_add(1, std::memory_order_relaxed);
 
-        DXGI_SWAP_CHAIN_DESC1 scd{};
-        scd.Width              = static_cast<UINT>(req_w);
-        scd.Height             = static_cast<UINT>(req_h);
-        scd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
-        scd.Stereo             = FALSE;
-        scd.SampleDesc.Count   = 1u;
-        scd.SampleDesc.Quality = 0u;
-        scd.BufferUsage        = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount        = 3u;
-        scd.Scaling            = DXGI_SCALING_STRETCH;
-        scd.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        scd.AlphaMode          = DXGI_ALPHA_MODE_IGNORE;
-        scd.Flags              = 0u;
-        hr = factory2->CreateSwapChainForComposition(dev_, &scd, nullptr, &swap_chain_);
-        factory2->Release();
-        if (FAILED(hr) || !swap_chain_) {
-            last_fail_step_.store(6u, std::memory_order_relaxed);
-            last_fail_hr_.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
-            dxgi_dev->Release();
-            if (!handle_device_lost_hr(hr)) detach(AttachOwner::None, false);
-            return false;
-        }
-
-        dxgi_dev->Release();
-
-        if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
-            const HRESULT csr_hr = static_cast<HRESULT>(last_fail_hr_.load(std::memory_order_relaxed));
-            if (!handle_device_lost_hr(csr_hr)) detach(AttachOwner::None, false);
-            return false;
+            if (!create_size_resources(req_w, req_h, need_gdi_staging)) {
+                const HRESULT csr_hr = static_cast<HRESULT>(last_fail_hr_.load(std::memory_order_relaxed));
+                if (!handle_device_lost_hr(csr_hr)) detach(AttachOwner::None, false);
+                return false;
+            }
         }
 
         // Engine 83 PR 1: the shared CompositionHost owns the DComp device, the per-HWND target and the
@@ -4628,6 +4775,13 @@ private:
     ID3D11Texture2D*     tex_mirror_      = nullptr;
     ID3D11RenderTargetView* tex_mirror_rtv_ = nullptr;
     IDXGISurface1*       tex_mirror_surf_ = nullptr;
+    HWND                 warm_pl_hwnd_    = nullptr;
+    int32_t              warm_pl_w_       = 0;
+    int32_t              warm_pl_h_       = 0;
+    IDXGISwapChain1*     warm_pl_sc_      = nullptr;
+    ID3D11Texture2D*     warm_pl_mirror_  = nullptr;
+    ID3D11RenderTargetView* warm_pl_mirror_rtv_ = nullptr;
+    IDXGISurface1*       warm_pl_mirror_surf_   = nullptr;
     static constexpr int32_t  kStripBandMax = 256;
     ID3D11Texture2D*     upload_tex_[kStagingCount]{};
     ID3D11Texture2D*     strip_h_tex_     = nullptr;
@@ -4708,6 +4862,10 @@ private:
     std::atomic<uint64_t> text_sprite_cache_hits_{0};
     std::atomic<uint64_t> text_sprite_cache_misses_{0};
     std::atomic<uint64_t> stale_vp_guards_{0};
+    std::atomic<uint64_t> swapchain_creates_{0};
+    std::atomic<uint64_t> swapchain_reuses_{0};
+    std::atomic<uint64_t> ov_drop_slot_{0};
+    std::atomic<uint64_t> ov_drop_clip_{0};
     std::atomic<uint32_t> last_fail_step_{0};
     std::atomic<uint32_t> last_fail_hr_{0};
     WindowInvalidateFn    window_invalidate_fn_ = nullptr;

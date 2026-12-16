@@ -565,10 +565,13 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         tex.rgb = proof_straight_rgb(straight, pn) * tex.a;
     }
     if (tex.a < 0.996) {
-        // Same cells as the runtime vp_ps_ ((int)floor(pos) / csz): SV_Position is never negative.
+        // Align checkerboard phase to window client origin using period-(2*csz) phase packed in proof.w.
         uint csz = uint(max(1, (int)geom2.z));
-        uint ix = uint(floor(pos.x)) / csz;
-        uint iy = uint(floor(pos.y)) / csz;
+        uint chk_pack = (uint)(proof.w + 0.5f);
+        uint chk_ox = chk_pack & 4095u;
+        uint chk_oy = chk_pack >> 12u;
+        uint ix = (uint(floor(pos.x)) + chk_ox) / csz;
+        uint iy = (uint(floor(pos.y)) + chk_oy) / csz;
         float3 chk = (((ix ^ iy) & 1u) != 0u) ? checker_b.rgb : checker_a.rgb;
         return float4(tex.rgb + chk * (1.0 - tex.a), 1.0);
     }
@@ -698,8 +701,11 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
     float4 tex = sample_areabox_canvas(u, v, proof.y, proof.z);
     if (tex.a < 0.996) {
         uint csz = uint(max(1, (int)geom2.z));
-        uint ix = uint(floor(pos.x)) / csz;
-        uint iy = uint(floor(pos.y)) / csz;
+        uint chk_pack = (uint)(proof.w + 0.5f);
+        uint chk_ox = chk_pack & 4095u;
+        uint chk_oy = chk_pack >> 12u;
+        uint ix = (uint(floor(pos.x)) + chk_ox) / csz;
+        uint iy = (uint(floor(pos.y)) + chk_oy) / csz;
         float3 chk = (((ix ^ iy) & 1u) != 0u) ? checker_b.rgb : checker_a.rgb;
         return float4(tex.rgb + chk * (1.0 - tex.a), 1.0);
     }

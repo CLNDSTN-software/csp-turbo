@@ -329,8 +329,10 @@ public:
     }
 
     // After the GDI blit of the paint completed (handoff finish point, P0-4 b). Also runs the ParityProbe.
+    // Defers finish_handoff(false) out of WM_PAINT until EndPaint + GdiFlush + 2 DWM frames complete.
     void on_window_blit_done(const WindowBlit& b) noexcept {
         if (!inited_ || st_.phase != tlg::Phase::Handoff || b.hwnd != lease_hwnd_ || !b.has_rc) return;
+        if (pending_handoff_finish_) return;
         if (handoff_claims_.n > 0u && tlg::rc_empty(tlg::rc_intersect(b.rc, bounds_of(handoff_claims_)))) return;
         if (n_cover_ < 8u) cover_[n_cover_++] = b.rc;
         tlg::LeaseEvent ev{};
@@ -340,9 +342,16 @@ public:
         const tlg::LeaseAction a = tlg::lease_step(st_, lcfg_, ev);
         if (a.finish) {
             maybe_probe(b);
-            finish_handoff(/*watchdog=*/false);
+            // lease_step transitions BlitDone -> Stock immediately; hold Handoff until Stage 1+2 complete.
+            st_.phase = tlg::Phase::Handoff;
+            pending_handoff_finish_ = true;
+            handoff_latch_.reset();
+            ensure_timer();
+            if (lease_hwnd_ && IsWindow(lease_hwnd_)) ::PostMessageW(lease_hwnd_, WM_NULL, 0, 0);
         }
     }
+
+    bool has_pending_handoff_finish() const noexcept { return pending_handoff_finish_; }
 
     // TimelineTempLoopEngine::invalidate_ruler(): present the moved bracket directly on the GPU (true) or let GDI
     // repaint (false). The caller (dllmain) wraps this in ScopedPureUiOverlayOp.
@@ -367,6 +376,29 @@ public:
         if (!inited_) return;
         drain_notifies(now_ms);
         poll_probe();
+        if (pending_handoff_finish_) {
+            if (!handoff_.valid() || st_.phase != tlg::Phase::Handoff) {
+                pending_handoff_finish_ = false;
+                handoff_latch_.reset();
+            } else {
+                uint64_t cframe = 0ULL;
+                const bool has_cf = query_dwm_composition_frame(cframe);
+                if (!handoff_latch_.armed) {
+                    ::GdiFlush();
+                    const bool non_pri = is_non_primary_monitor_hwnd(lease_hwnd_);
+                    const uint64_t period_ms = target_monitor_period_ms(lease_hwnd_);
+                    handoff_latch_.arm(now_ms, has_cf, cframe, non_pri, period_ms);
+                    ensure_timer();
+                    return;
+                }
+                if (!handoff_latch_.ready(now_ms, has_cf, cframe)) return;
+                pending_handoff_finish_ = false;
+                handoff_latch_.reset();
+                finish_handoff(/*watchdog=*/false);
+                if (st_.phase == tlg::Phase::Stock && !pending_rb_.armed) kill_timer();
+                return;
+            }
+        }
         if (st_.phase != tlg::Phase::Stock) {
             if (st_.phase == tlg::Phase::Leased) {
                 if (const uint32_t vis_g = live_visibility_gates(); vis_g != 0u) {
@@ -424,6 +456,23 @@ public:
     bool debug_coord_should_defer(int64_t qpc_now, bool ext_lim, bool canvas_this_blit) const noexcept {
         return coord_should_defer(qpc_now, ext_lim, canvas_this_blit);
     }
+    void debug_seed_handoff_for_test(HWND hwnd, HandoffLease&& hl, const RECT& claim) noexcept {
+        inited_ = true;
+        lease_hwnd_ = hwnd;
+        handoff_ = std::move(hl);
+        handoff_claims_ = RectSet8{};
+        handoff_claims_.r[0] = claim;
+        handoff_claims_.n = 1u;
+        n_cover_ = 0u;
+        st_.phase = tlg::Phase::Handoff;
+        st_.ran_since_handoff = tlg::kRanRuler | tlg::kRanClip;
+        lease_started_ = true;
+        pending_handoff_finish_ = false;
+        handoff_latch_.reset();
+    }
+    void debug_invoke_resume_for_test() noexcept { do_resume(); }
+    bool debug_handoff_valid() const noexcept { return handoff_.valid(); }
+    bool debug_lease_valid() const noexcept { return lease_.valid(); }
     static Settings clamp_settings(Settings s) noexcept {
         auto cl = [](uint32_t v, uint32_t lo, uint32_t hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); };
         s.vram_mb = cl(s.vram_mb, 16u, 128u);
@@ -845,6 +894,8 @@ private:
     }
 
     void do_begin_handoff(uint64_t now) noexcept {
+        pending_handoff_finish_ = false;
+        handoff_latch_.reset();
         if (pending_present_ && lease_.mounted() && renderer_.has_frame()) {
             flush_pending_present(now, /*check_pace=*/false);
         }
@@ -865,6 +916,8 @@ private:
     }
 
     void do_resume() noexcept {
+        pending_handoff_finish_ = false;
+        handoff_latch_.reset();
         if (handoff_.valid()) {
             lease_ = std::move(handoff_).resume();
             stats_.handoff_resumes.fetch_add(1, std::memory_order_relaxed);
@@ -872,6 +925,8 @@ private:
     }
 
     void finish_handoff(bool watchdog) noexcept {
+        pending_handoff_finish_ = false;
+        handoff_latch_.reset();
         if (handoff_.valid()) std::move(handoff_).finish();   // GdiFlush + unmount + Commit, never DwmFlush (P1-12)
         if (lease_.valid()) lease_.release();
         lease_started_ = false;
@@ -905,6 +960,8 @@ private:
     }
 
     void teardown(bool release_vram_now) noexcept {
+        pending_handoff_finish_ = false;
+        handoff_latch_.reset();
         const bool had = lease_.valid() || handoff_.valid();
         if (had) invalidate_views();
         if (handoff_.valid()) { HandoffLease h = std::move(handoff_); }   // teardown dtor: invalidate cb + unmount + Commit
@@ -1108,6 +1165,8 @@ private:
     bool              lease_started_ = false;
     bool              presented_ = false;
     bool              pending_present_ = false;
+    bool              pending_handoff_finish_ = false;
+    SettleLatchGate   handoff_latch_{};
     bool              frame_dirty_ = true;
     bool              paint_skipped_ = false;
     bool              registered_ = false;
