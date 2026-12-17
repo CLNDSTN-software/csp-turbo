@@ -2,6 +2,22 @@
 
 All notable changes to CSP-Turbo are documented in this file.
 
+## [1.0.6] - 2026-12-16
+
+Hotfix release for Clip Studio Paint `5.2.1.0` (Windows x64) eliminating remaining multi-monitor / compositor settle flicker and target/swapchain churn across pan, zoom, and cel-flip navigation.
+
+### Fixes and reliability
+- **Multi-monitor compositor settle & target churn fix (#181, fixes #180):**
+  - Kept per-window `IDCompositionTarget` compositor bindings persistent across idle unmounts and parked `PlaybackLease` swapchains warm between pan, zoom, and cel-flip settles so rapid navigation avoids recreating compositor targets and swapchains dozens of times per minute, and flushed D3D11 GPU commands before exposing newly mounted visuals.
+  - Replaced single-VBlank blocking teardown with a non-blocking two-compositor-frame settle latch (`SettleLatchGate`) aware of the canvas monitor's own refresh period on mixed-Hz multi-monitor setups, added `COMPLEXREGION` clip-region coverage checks (`is_clip_region_covering_rect`) to reject update regions with interior cutouts, and extended the pan/zoom settle grace window cleanly (`350 ms`).
+  - Deferred GPU Timeline handoff completion out of `WM_PAINT` until after `EndPaint`, `GdiFlush`, and the two-frame latch complete cleanly, and added epoch updates on Timeline hole-blits.
+  - Aligned transparent checkerboard square phase on scoped GPU overlays with Clip Studio Paint's window origin across mount and settle boundaries.
+
+### Verification
+- `csp_turbo_tests.exe --no-bench`: `ALL TESTS PASSED BIT-EXACT!` (including `--cel-flip-flicker` `F1–F15` and the 8-subsystem deterministic fuzz suite across 235 INI keys with 0 failures).
+- `installer_core_tests.exe`: `48/48` C++ installer tests passed (`failed=0`); `CSP-Turbo-Setup.exe --self-test`: `19/19` checks passed (`failures=0`); `test_pack_installer_payload.py`: `13/13` packer tests passed.
+- `verify_csp_turbo_dll.py --dll .\bin\CSP-Turbo.dll --installer .\bin\CSP-Turbo-Setup.exe --isolated --release-check --quiet`: `180/180` 5.2.1.0 hooks, shader SHA-256 verification, release docs, static guardrails, OS-only imports, PE/AV hygiene, and isolated 1-file `LoadLibrary` smoke test passed (`result=0`).
+
 ## [1.0.5] - 2026-12-16
 
 Hotfix release for Clip Studio Paint `5.2.1.0` (Windows x64) fixing cel-flipping flicker and Light Table / overlay scrubbing delays, alongside crash resilience, per-engine circuit breakers, and guaranteed file recovery hardening.
