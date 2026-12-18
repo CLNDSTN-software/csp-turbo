@@ -390,6 +390,54 @@ inline bool is_clip_region_covering_rect(HDC hdc, const RECT& rc) noexcept {
     return true;
 }
 
+// Restricts COMPLEXREGION settle-coverage verification to the mounted canvas `scope_rc` when valid,
+// so an uninvalidated gap around an unrelated palette repaint (e.g., Info panel timer) never causes a
+// false clip rejection when 100% of the canvas scope was covered.
+inline bool compute_complex_clip_check_rect(
+    const RECT&          settle_rc,
+    const D3D11FlipRect& scope_rc,
+    RECT&                out_check_rc
+) noexcept {
+    out_check_rc = RECT{};
+    if (!scope_rc.empty()) {
+        if (settle_rc.left > scope_rc.x0 || settle_rc.top > scope_rc.y0 ||
+            settle_rc.right < scope_rc.x1 || settle_rc.bottom < scope_rc.y1) {
+            return false;
+        }
+        out_check_rc = RECT{ scope_rc.x0, scope_rc.y0, scope_rc.x1, scope_rc.y1 };
+        return true;
+    }
+    if (settle_rc.right <= settle_rc.left || settle_rc.bottom <= settle_rc.top) return false;
+    out_check_rc = settle_rc;
+    return true;
+}
+
+// Ensures synchronous settle teardown (`force_sync=true`) waits until an already-armed
+// SettleLatchGate reaches readiness (or bounded max retries) instead of stopping after 1 flush.
+template <typename FlushDwmFn, typename WaitVblankFn, typename QueryStateFn>
+inline void complete_armed_settle_latch_sync(
+    SettleLatchGate& latch,
+    uint64_t&        now_ms,
+    bool&            has_cf,
+    uint64_t&        cframe,
+    bool             non_pri,
+    FlushDwmFn&&     flush_dwm,
+    WaitVblankFn&&   wait_vblank,
+    QueryStateFn&&   query_state
+) noexcept {
+    bool waited_non_pri = false;
+    for (int tries = 0; tries < 3 && !latch.ready(now_ms, has_cf, cframe); ++tries) {
+        flush_dwm();
+        if (non_pri && !waited_non_pri) {
+            waited_non_pri = true;
+            if (!wait_vblank()) {
+                flush_dwm();
+            }
+        }
+        query_state(now_ms, has_cf, cframe);
+    }
+}
+
 inline bool should_preserve_active_playback_lease_on_reentry(
     bool                          vp_active,
     bool                          is_lease,
@@ -5223,6 +5271,7 @@ public:
             clear_pending_settle_latch(/*count_cancel=*/false);
             pending_settle_from_fallback_ = false;
             pending_settle_repaint_       = false;
+            force_settle_reinv_sent_      = false;
             expected_settle_off_          = nullptr;
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
@@ -5260,9 +5309,24 @@ public:
         } else if (!force_sync) {
             if (!settle_latch_.ready(now_ms, has_cf, cframe)) return false;
         } else {
-            if (!settle_latch_.ready(now_ms, has_cf, cframe)) {
-                dwm_flush_safe();
-            }
+            bool sync_has_cf = has_cf;
+            complete_armed_settle_latch_sync(
+                settle_latch_, now_ms, sync_has_cf, cframe, non_pri,
+                [&]() noexcept { dwm_flush_safe(); },
+                [&]() noexcept -> bool {
+                    stats.settle_vblank_waits.fetch_add(1, std::memory_order_relaxed);
+                    if (presenter.wait_target_monitor_vblank(settle_h)) {
+                        stats.settle_vblank_ok.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    }
+                    stats.settle_vblank_fail.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                },
+                [&](uint64_t& q_now, bool& q_has_cf, uint64_t& q_cframe) noexcept {
+                    q_now = GetTickCount64();
+                    q_has_cf = D3D11FlipPresenter::query_dwm_composition_frame(q_cframe);
+                }
+            );
         }
 
         const bool from_fb = pending_settle_from_fallback_;
@@ -5270,6 +5334,7 @@ public:
         clear_pending_settle_latch(/*count_cancel=*/false);
         pending_settle_from_fallback_ = false;
         pending_settle_repaint_       = false;
+        force_settle_reinv_sent_      = false;
         expected_settle_off_          = nullptr;
 
         gp::SessionEffects eff{};
@@ -5311,6 +5376,7 @@ public:
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
                 session_fallback_doc_         = 0ULL;
+                force_settle_reinv_sent_      = false;
                 expected_settle_off_          = nullptr;
                 pending_settle_from_fallback_ = false;
                 clear_lazy_session_state();
@@ -5321,7 +5387,7 @@ public:
                 if (!allow_sync_timeout_redraw) {
                     HWND h = presenter.active_hwnd();
                     if (!h || !IsWindow(h)) h = main_hwnd;
-                    const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+                    const D3D11FlipRect sc = active_settle_scope(presenter);
                     if (h && IsWindow(h)) {
                         if ((now_ms - last_settle_reinv_ms_) >= 50ULL) {
                             last_settle_reinv_ms_ = now_ms;
@@ -5336,6 +5402,7 @@ public:
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
                 session_fallback_doc_         = 0ULL;
                 interactive_mode_.store(0u, std::memory_order_relaxed);
+                force_settle_reinv_sent_      = false;
                 expected_settle_off_          = nullptr;
                 pending_settle_from_fallback_ = false;
                 clear_lazy_session_state();
@@ -5403,7 +5470,7 @@ public:
         converge_.pending = false;
         const uint64_t last_ms = interactive_last_ms_.load(std::memory_order_relaxed);
         const uint64_t grace_ms = (m == static_cast<uint32_t>(InteractiveMode::Scrub))   ? kScrubFlipTailMs :
-                                  (m == static_cast<uint32_t>(InteractiveMode::PanZoom)) ? 350ULL : 120ULL;
+                                  (m == static_cast<uint32_t>(InteractiveMode::PanZoom)) ? 120ULL : 120ULL;
         if (last_ms == 0ULL || (now_ms >= last_ms && (now_ms - last_ms) >= grace_ms)) {
             interactive_mode_.store(0u, std::memory_order_relaxed);
             on_play_stop(presenter, main_hwnd);
@@ -5418,6 +5485,18 @@ public:
             interactive_mode_.load(std::memory_order_relaxed) >= static_cast<uint32_t>(InteractiveMode::Scrub)) {
             interactive_mode_.store(0u, std::memory_order_relaxed);
             on_play_stop(presenter, main_hwnd);
+        } else if ((session_.phase == gp::SessionPhase::SettlePaint ||
+                    session_.phase == gp::SessionPhase::SettleBlit) &&
+                   !pending_settle_detach_.load(std::memory_order_acquire) &&
+                   !force_settle_reinv_sent_) {
+            force_settle_reinv_sent_ = true;
+            last_settle_reinv_ms_    = GetTickCount64();
+            HWND h = presenter.active_hwnd();
+            if (!h || !IsWindow(h)) h = main_hwnd;
+            const D3D11FlipRect sc = active_settle_scope(presenter);
+            if (h && IsWindow(h) && !sc.empty()) {
+                invalidate_canvas_window(h, sc);
+            }
         }
     }
 
@@ -5614,8 +5693,9 @@ public:
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-        stop_stamp_ms_        = GetTickCount64();
-        last_settle_reinv_ms_ = stop_stamp_ms_;
+        stop_stamp_ms_           = GetTickCount64();
+        last_settle_reinv_ms_    = stop_stamp_ms_;
+        force_settle_reinv_sent_ = false;
         if (eff.invalidate_canvas && main_hwnd && IsWindow(main_hwnd)) {
             const D3D11FlipRect sc = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
             invalidate_canvas_window(main_hwnd, sc);
@@ -5866,6 +5946,7 @@ public:
                 session_fallback_doc_         = 0ULL;
                 clear_pending_settle_latch(/*count_cancel=*/false);
                 pending_settle_from_fallback_ = false;
+                force_settle_reinv_sent_      = false;
                 expected_settle_off_          = nullptr;
                 return PaintVerdict::FallbackStock;
             }
@@ -5914,9 +5995,10 @@ public:
                 session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
                 session_ = gp::reduce_session(session_, gp::SessionEvent::SettlePaintDone, eff);
                 stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
-                stop_stamp_ms_         = GetTickCount64();
-                expected_settle_off_   = snap.vp.window_off;
-                out_expect_settle_blit = true;
+                stop_stamp_ms_           = GetTickCount64();
+                force_settle_reinv_sent_ = false;
+                expected_settle_off_     = snap.vp.window_off;
+                out_expect_settle_blit   = true;
                 return PaintVerdict::FallbackStock;
             }
             on_play_stop(presenter, presenter.active_hwnd());
@@ -5995,7 +6077,8 @@ public:
             }
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartEligible, eff);
-            session_.doc_id = doc_id;
+            session_.doc_id          = doc_id;
+            force_settle_reinv_sent_ = false;
             stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
             if (just_armed) pose_arm_pending_ = true; // E82 pose cache: session arm
         } else if (session_.doc_id != 0ULL && session_.doc_id != doc_id) {
@@ -6619,6 +6702,7 @@ public:
         clear_pending_settle_latch(/*count_cancel=*/false);
         pending_settle_from_fallback_ = false;
         pending_settle_repaint_       = false;
+        force_settle_reinv_sent_      = false;
         expected_settle_off_          = nullptr;
         interactive_mode_.store(0u, std::memory_order_relaxed);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
@@ -6724,6 +6808,11 @@ public:
     }
 
     const D3D11FlipRect& last_scope_rect() const noexcept { return last_scope_rc_; }
+
+    D3D11FlipRect active_settle_scope(const D3D11FlipPresenter& presenter) const noexcept {
+        const D3D11FlipRect sc = presenter.scope_rect();
+        return !sc.empty() ? sc : last_scope_rc_;
+    }
 
     // Lock-free O(log N) exact document TileEntry range table (0% false positives AND 0% false negatives!).
     // Rejects all UI/Timeline/window_off TileEntry writes so Same-Frame Reuse & SurfaceDesc cache stay 100% hot!
@@ -8323,7 +8412,8 @@ private:
                 stats.frames_fallback.fetch_add(1, std::memory_order_relaxed);
                 gp::SessionEffects eff{};
                 session_ = gp::reduce_session(session_, gp::SessionEvent::FrameFailed, eff);
-                stop_stamp_ms_ = GetTickCount64();
+                stop_stamp_ms_           = GetTickCount64();
+                force_settle_reinv_sent_ = false;
             }
             pending_settle_from_fallback_ = true;
             if (session_.phase == gp::SessionPhase::SettlePaint ||
@@ -8702,6 +8792,7 @@ private:
     }
 
     uint64_t                  last_settle_reinv_ms_      = 0ULL;
+    bool                      force_settle_reinv_sent_   = false;
     WindowInvalidateFn        window_invalidate_fn_      = nullptr;
     double                    last_presented_m6_[6]{};
     int32_t                   last_presented_org_x_      = 0;
@@ -8804,6 +8895,7 @@ public:
         expected_settle_off_ = nullptr;
         stop_stamp_ms_ = 0ULL;
         last_settle_reinv_ms_ = 0ULL;
+        force_settle_reinv_sent_ = false;
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
     }
     void debug_invoke_fallback_to_stock_for_test(

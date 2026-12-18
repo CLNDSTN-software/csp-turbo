@@ -709,8 +709,225 @@ inline int run_cel_flip_flicker_tests() {
         }
     }
 
+    // F16: Warm swapchain content/state invalidation & persistent IDCompositionTarget preservation
+    {
+        chk(D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 identical warm swapchain state allows reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                true, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 explicitly stale warm swapchain refuses reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 11ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 changed content_gen refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 21ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 changed tile_seq refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 31ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 changed proof_key refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, true, false, false, 40ULL, 40ULL) &&
+            !D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, true, 40ULL, 40ULL),
+            "F16 changed blank_white or all_surround refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 41ULL),
+            "F16 changed overlay hash refuses warm swapchain reuse");
+        chk(D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, false, 10ULL, 99ULL, 20ULL, 88ULL, 30ULL, 77ULL, false, true, false, true, 40ULL, 66ULL),
+            "F16 unstamped headless swapchain stays reusable when not marked stale");
+
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F16 created invisible offscreen popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect sc{ 10, 20, 310, 300 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F16 initial PlaybackLease attach+present succeeds");
+                pres.debug_stamp_last_pl_state_for_test(10ULL, 20ULL);
+                pres.park_playback_lease();
+                chk(pres.has_warm_playback_swapchain() && !pres.debug_warm_stale_for_test() &&
+                    mb.create_target_calls == 1 && mb.release_target_calls == 0,
+                    "F16 park preserves warm swapchain and persistent DComp target");
+
+                pres.mark_warm_playback_swapchain_stale();
+                chk(pres.debug_warm_stale_for_test(), "F16 mark_warm_playback_swapchain_stale marks parked swapchain stale");
+
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F16 remount after stale mark creates fresh swapchain");
+                chk(pres.swapchain_creates_count() == 2ULL && pres.swapchain_reuses_count() == 0ULL &&
+                    pres.swapchain_stale_drops_count() == 1ULL &&
+                    mb.create_target_calls == 1 && mb.release_target_calls == 0,
+                    "F16 stale warm swapchain drops cleanly while persistent DComp target stays untouched");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F16 presenter half: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F17: COMPLEXREGION Info-panel union passes scope_rc check while interior canvas cutout fails
+    {
+        HDC hdc = ::CreateCompatibleDC(nullptr);
+        HBITMAP bmp = hdc ? ::CreateCompatibleBitmap(hdc, 320, 240) : nullptr;
+        chk(hdc != nullptr && bmp != nullptr, "F17 created offscreen memory DC and 320x240 bitmap");
+        if (hdc && bmp) {
+            HGDIOBJ old_bmp = ::SelectObject(hdc, bmp);
+            const D3D11FlipRect scope_rc{ 100, 20, 300, 200 };
+            HRGN r_canvas = ::CreateRectRgn(scope_rc.x0, scope_rc.y0, scope_rc.x1, scope_rc.y1);
+            HRGN r_info   = ::CreateRectRgn(10, 20, 40, 50);
+            HRGN r_union  = ::CreateRectRgn(0, 0, 0, 0);
+            HRGN r_hole   = ::CreateRectRgn(150, 80, 180, 110);
+            HRGN r_diff   = ::CreateRectRgn(0, 0, 0, 0);
+
+            ::CombineRgn(r_union, r_canvas, r_info, RGN_OR);
+            ::SelectClipRgn(hdc, r_union);
+            RECT bbox{};
+            const int clip_type = ::GetClipBox(hdc, &bbox);
+            chk(clip_type == COMPLEXREGION &&
+                bbox.left == 10 && bbox.top == 20 && bbox.right == 300 && bbox.bottom == 200,
+                "F17 union with disjoint Info panel rect produces COMPLEXREGION outer bbox");
+            chk(!is_clip_region_covering_rect(hdc, bbox),
+                "F17 raw outer bbox check falsely fails over gap outside canvas scope");
+
+            RECT check_rc{};
+            chk(compute_complex_clip_check_rect(bbox, scope_rc, check_rc) &&
+                check_rc.left == scope_rc.x0 && check_rc.top == scope_rc.y0 &&
+                check_rc.right == scope_rc.x1 && check_rc.bottom == scope_rc.y1 &&
+                is_clip_region_covering_rect(hdc, check_rc),
+                "F17 scope-restricted COMPLEXREGION check passes when 100% of canvas scope is covered");
+
+            ::CombineRgn(r_diff, r_canvas, r_hole, RGN_DIFF);
+            ::SelectClipRgn(hdc, r_diff);
+            chk(!is_clip_region_covering_rect(hdc, check_rc),
+                "F17 interior hole punched inside canvas scope still fails COMPLEXREGION coverage check");
+
+            RECT partial_check{};
+            const RECT partial_settle{ 110, 20, 300, 200 };
+            chk(!compute_complex_clip_check_rect(partial_settle, scope_rc, partial_check),
+                "F17 partial settle rect smaller than scope_rc is rejected");
+
+            ::SelectClipRgn(hdc, nullptr);
+            ::SelectObject(hdc, old_bmp);
+            ::DeleteObject(r_canvas);
+            ::DeleteObject(r_info);
+            ::DeleteObject(r_union);
+            ::DeleteObject(r_hole);
+            ::DeleteObject(r_diff);
+            ::DeleteObject(bmp);
+            ::DeleteDC(hdc);
+        } else {
+            if (bmp) ::DeleteObject(bmp);
+            if (hdc) ::DeleteDC(hdc);
+        }
+    }
+
+    // F18: complete_armed_settle_latch_sync enforces 2 composition frames & non-primary vblank wait
+    {
+        // Primary 165Hz armed at 0 frames: must flush twice to reach df >= 2
+        SettleLatchGate g1{};
+        uint64_t sim_now = 1000ULL, sim_cf = 100ULL;
+        bool sim_has_cf = true;
+        g1.arm(sim_now, sim_has_cf, sim_cf, false, 6ULL);
+        int flushes = 0, vblanks = 0;
+        complete_armed_settle_latch_sync(
+            g1, sim_now, sim_has_cf, sim_cf, false,
+            [&]() noexcept { ++flushes; sim_cf += 1ULL; sim_now += 6ULL; },
+            [&]() noexcept -> bool { ++vblanks; return true; },
+            [&](uint64_t& qn, bool& qh, uint64_t& qc) noexcept { qn = sim_now; qh = sim_has_cf; qc = sim_cf; }
+        );
+        chk(flushes == 2 && vblanks == 0 && g1.ready(sim_now, sim_has_cf, sim_cf),
+            "F18 primary armed latch flushes twice (not once) to satisfy 2 DWM composition frames");
+
+        // Secondary 83Hz (12ms -> need_ms = 24ms): waits target vblank once and reaches ready
+        SettleLatchGate g2{};
+        sim_now = 1000ULL; sim_cf = 100ULL; sim_has_cf = true;
+        g2.arm(sim_now, sim_has_cf, sim_cf, true, 12ULL);
+        flushes = 0; vblanks = 0;
+        complete_armed_settle_latch_sync(
+            g2, sim_now, sim_has_cf, sim_cf, true,
+            [&]() noexcept { ++flushes; sim_cf += 1ULL; sim_now += 6ULL; },
+            [&]() noexcept -> bool { ++vblanks; sim_now += 12ULL; return true; },
+            [&](uint64_t& qn, bool& qh, uint64_t& qc) noexcept { qn = sim_now; qh = sim_has_cf; qc = sim_cf; }
+        );
+        chk(vblanks == 1 && flushes == 2 && g2.ready(sim_now, sim_has_cf, sim_cf),
+            "F18 non-primary armed latch runs single target vblank wait and waits until ready");
+
+        // Already-ready latch performs zero extra flushes
+        SettleLatchGate g3{};
+        g3.arm(1000ULL, true, 100ULL, false, 6ULL);
+        sim_now = 1012ULL; sim_cf = 102ULL; sim_has_cf = true;
+        flushes = 0; vblanks = 0;
+        complete_armed_settle_latch_sync(
+            g3, sim_now, sim_has_cf, sim_cf, false,
+            [&]() noexcept { ++flushes; },
+            [&]() noexcept -> bool { ++vblanks; return true; },
+            [&](uint64_t& qn, bool& qh, uint64_t& qc) noexcept { qn = sim_now; qh = sim_has_cf; qc = sim_cf; }
+        );
+        chk(flushes == 0 && vblanks == 0, "F18 already-ready armed latch does zero extra DWM flushes");
+    }
+
+    // F19: force_immediate_settle expedites SettlePaint once even inside 50ms throttle window without spinning
+    {
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F19 created invisible offscreen popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect scope{ 10, 20, 310, 300 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F19 mounted PlaybackLease");
+                GpuPlaybackController ctrl;
+                ctrl.set_window_invalidate_fn(&test_window_invalidate_cb);
+                s_inv_calls.store(0, std::memory_order_relaxed);
+                ctrl.debug_seed_playing_session_for_test(0xD0C3ULL, scope);
+                const void* off_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xABCDEF03u));
+                bool expect_settle = false;
+                ctrl.debug_invoke_fallback_to_stock_for_test(0xD0C3ULL, pres, false, false, off_ptr, expect_settle);
+                ctrl.debug_set_last_settle_reinv_ms_for_test(GetTickCount64());
+                const int before = s_inv_calls.load(std::memory_order_relaxed);
+                ctrl.force_immediate_settle(pres, msg_h);
+                ctrl.force_immediate_settle(pres, msg_h);
+                chk(ctrl.phase() == gp::SessionPhase::SettlePaint &&
+                    s_inv_calls.load(std::memory_order_relaxed) == before + 1,
+                    "F19 force_immediate_settle issues single immediate SettlePaint invalidation without spinning");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F19 presenter half: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F20: should_expand_dirty_overlay_clear only expands partial rects on guide draw, settle blit, or full clears
+    {
+        const int32_t dab[4]  = { 100, 100, 164, 164 };
+        const int32_t full[4] = { 0, 0, 2832, 1786 };
+        chk(!should_expand_dirty_overlay_clear(false, false, dab, 2832, 1786),
+            "F20 partial brush-dab ClearRect outside guide draw / settle does not wipe full overlay");
+        chk(should_expand_dirty_overlay_clear(true, false, dab, 2832, 1786),
+            "F20 guide-view ClearRect expands full bounds");
+        chk(should_expand_dirty_overlay_clear(false, true, dab, 2832, 1786),
+            "F20 settle-blit ClearRect expands full bounds");
+        chk(should_expand_dirty_overlay_clear(false, false, full, 2832, 1786),
+            "F20 full-viewport ClearRect remains expanded");
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F15 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F20 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }
