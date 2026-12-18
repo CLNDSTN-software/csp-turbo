@@ -1644,6 +1644,57 @@ public:
     uint64_t diag_reshape_while_mounted() const noexcept {
         return diag_reshape_while_mounted_.load(std::memory_order_relaxed);
     }
+    bool queue_mirror_sample_16(const D3D11FlipRect& /*sc*/) noexcept {
+        if (!dev_ || !ctx_ || !tex_mirror_ || swap_w_ <= 0 || swap_h_ <= 0) return false;
+        if (!bb_stage_) {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width              = 16u;
+            sd.Height             = 1u;
+            sd.MipLevels          = 1u;
+            sd.ArraySize          = 1u;
+            sd.Format             = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count   = 1u;
+            sd.Usage              = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags     = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &bb_stage_)) || !bb_stage_) {
+                bb_stage_ = nullptr;
+                return false;
+            }
+        }
+        int idx = 0;
+        for (int r = 0; r < 4; ++r) {
+            const UINT py = static_cast<UINT>((static_cast<int64_t>(swap_h_) * (2 * r + 1)) / 8);
+            const UINT cy = (py < static_cast<UINT>(swap_h_)) ? py : static_cast<UINT>(swap_h_ - 1);
+            for (int c = 0; c < 4; ++c) {
+                const UINT px = static_cast<UINT>((static_cast<int64_t>(swap_w_) * (2 * c + 1)) / 8);
+                const UINT cx = (px < static_cast<UINT>(swap_w_)) ? px : static_cast<UINT>(swap_w_ - 1);
+                D3D11_BOX box{ cx, cy, 0u, cx + 1u, cy + 1u, 1u };
+                ctx_->CopySubresourceRegion(bb_stage_, 0u, static_cast<UINT>(idx++), 0u, 0u, tex_mirror_, 0u, &box);
+            }
+        }
+        bb_stage_queued_ = true;
+        return true;
+    }
+
+    bool read_mirror_sample_16(uint32_t out_bgra[16], bool wait_gpu = false) noexcept {
+        if (!out_bgra || !ctx_ || !bb_stage_ || !bb_stage_queued_) return false;
+        D3D11_MAPPED_SUBRESOURCE mr{};
+        const UINT flags = wait_gpu ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT;
+        const HRESULT hr = ctx_->Map(bb_stage_, 0u, D3D11_MAP_READ, flags, &mr);
+        if (FAILED(hr) || !mr.pData) return false;
+        std::memcpy(out_bgra, mr.pData, 16u * sizeof(uint32_t));
+        ctx_->Unmap(bb_stage_, 0u);
+        bb_stage_queued_ = false;
+        return true;
+    }
+
+    bool take_s0_sample_16(uint32_t out_bgra[16]) noexcept {
+        if (!out_bgra || !s0_sample_valid_) return false;
+        std::memcpy(out_bgra, s0_sample_bgra_, 16u * sizeof(uint32_t));
+        s0_sample_valid_ = false;
+        return true;
+    }
+
     bool     has_warm_playback_swapchain() const noexcept { return warm_pl_sc_ != nullptr; }
     void     mark_warm_playback_swapchain_stale() noexcept { if (warm_pl_sc_) warm_pl_stale_ = true; }
 
@@ -1766,6 +1817,8 @@ public:
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
         pending_lease_reshape_ = false;
+        s0_sample_valid_ = false;
+        bb_stage_queued_ = false;
         last_pl_key_valid_ = false;
         const bool     had_state    = last_pl_state_valid_;
         const uint64_t parked_cg    = last_pl_content_gen_;
@@ -1833,6 +1886,8 @@ public:
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
         pending_lease_reshape_ = false;
+        s0_sample_valid_ = false;
+        bb_stage_queued_ = false;
         last_pl_key_valid_ = false;
         last_pl_state_valid_ = false;
         // Engine 83 PR 1 (P0-3): unmount ONLY CompositionLayer::Canvas. The shared IDCompositionDevice, every
@@ -2059,8 +2114,14 @@ public:
 
         const bool first_mount = !canvas_lease_.mounted();
         const bool need_sync_reshape = pending_lease_reshape_;
+        if (first_mount) {
+            queue_mirror_sample_16(scope_rc);
+        }
         if (first_mount || need_sync_reshape) {
             wait_first_mount_gpu_ready();
+        }
+        if (first_mount) {
+            s0_sample_valid_ = read_mirror_sample_16(s0_sample_bgra_, false);
         }
         DXGI_PRESENT_PARAMETERS pp{};
         HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
@@ -2154,6 +2215,7 @@ public:
     // Must be called on the UI thread (or during detach after hooks are drained).
     void shutdown(bool repaint_hwnd = false) noexcept {
         detach(AttachOwner::None, repaint_hwnd);
+        if (bb_stage_) { bb_stage_->Release(); bb_stage_ = nullptr; bb_stage_queued_ = false; }
         // Engine 83 PR 1 (P0-3): drop the host's idle DComp device bound to dev_ (keeps it when another layer lives).
         composition_host().release_device_if_idle();
         release_gpu_vp_resources();
@@ -5048,6 +5110,10 @@ private:
     D3D11FlipRect        scope_rc_{};
     bool                 pending_lease_reshape_ = false;
     RECT                 pending_lease_place_{};
+    ID3D11Texture2D*     bb_stage_              = nullptr;
+    bool                 bb_stage_queued_       = false;
+    bool                 s0_sample_valid_       = false;
+    uint32_t             s0_sample_bgra_[16]{};
     std::atomic<uint64_t> diag_reshape_while_mounted_{0};
     uint64_t             dedicated_vram_bytes_ = 0ULL;
     uint64_t             last_dump_check_ms_ = 0ULL;

@@ -561,6 +561,7 @@ struct GpuTileEpochTable {
 
     std::atomic<uint64_t> buckets[kBuckets]{};
     SeqEntry              seq_table[kSeqSets][kSeqWays]{};
+    std::atomic<uint64_t> set_evict_seq[kSeqSets]{};
     std::atomic<uint64_t> global_write_seq{0};
     std::atomic<uint64_t> seq_evictions{0};
     std::atomic<bool>     active{false};
@@ -607,6 +608,11 @@ struct GpuTileEpochTable {
                 }
             }
         }
+        if (min_seq != 0ULL) {
+            uint64_t prev_ev = set_evict_seq[set].load(std::memory_order_relaxed);
+            while (min_seq > prev_ev &&
+                   !set_evict_seq[set].compare_exchange_weak(prev_ev, min_seq, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
         seq_table[set][victim].seq.store(0ULL, std::memory_order_relaxed);
         seq_table[set][victim].tag.store(ptr, std::memory_order_release);
         seq_table[set][victim].seq.store(seq, std::memory_order_release);
@@ -630,6 +636,19 @@ struct GpuTileEpochTable {
             const uint64_t s = seq_table[set][w].seq.load(std::memory_order_acquire);
             const uintptr_t t1 = seq_table[set][w].tag.load(std::memory_order_acquire);
             if (t1 == ptr && s != 0ULL) return s;
+        }
+        return 0ULL;
+    }
+
+    __forceinline uint64_t read_write_seq_or_evict(const void* te, bool& out_from_evict) const noexcept {
+        out_from_evict = false;
+        const uint64_t exact = read_write_seq(te);
+        if (exact != 0ULL || !te) return exact;
+        const size_t set = hash_ptr(te) & kSeqMask;
+        const uint64_t ev = set_evict_seq[set].load(std::memory_order_acquire);
+        if (ev != 0ULL) {
+            out_from_evict = true;
+            return ev;
         }
         return 0ULL;
     }
@@ -731,6 +750,9 @@ public:
     }
     uint64_t seq_evictions() const noexcept {
         return epoch_table.seq_evictions.load(std::memory_order_relaxed);
+    }
+    uint64_t ring_hits_count() const noexcept {
+        return ring_hits.load(std::memory_order_relaxed);
     }
 
     void configure(int32_t adapter_idx, int32_t vram_budget_mb) noexcept {

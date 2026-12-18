@@ -1821,6 +1821,7 @@ public:
     bool lazy_tile_clean_pub(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept { return lazy_tile_clean(sd, lk, tile); }
     uint64_t mip_l0_stale_rejects() const noexcept { return mip_l0_stale_rejects_.load(std::memory_order_relaxed); }
     uint64_t mip_lk4_checks() const noexcept { return mip_lk4_checks_.load(std::memory_order_relaxed); }
+    uint64_t mip_evict_rejects() const noexcept { return mip_evict_rejects_.load(std::memory_order_relaxed); }
 
     static bool read_offscreen_grid_seh(
         const void*     off_ptr,
@@ -2273,15 +2274,21 @@ private:
             return false;
         }
         uint64_t max_child_seq = 0ULL;
+        bool any_evicted = false;
         for (int32_t ly = by0; ly < by1; ++ly) {
             for (int32_t lx = bx0; lx < bx1; ++lx) {
                 const uint8_t* child_te = te_beg + static_cast<size_t>(ly * tx_n + lx) * 0x48u;
-                const uint64_t cseq = epoch_tbl_->read_write_seq(child_te);
+                bool from_ev = false;
+                const uint64_t cseq = epoch_tbl_->read_write_seq_or_evict(child_te, from_ev);
+                if (from_ev) any_evicted = true;
                 if (cseq > max_child_seq) max_child_seq = cseq;
             }
         }
         if (is_native_mip_write_seq_stale(mip_seq, max_child_seq)) {
-            if (count_reject) mip_l0_stale_rejects_.fetch_add(1, std::memory_order_relaxed);
+            if (count_reject) {
+                mip_l0_stale_rejects_.fetch_add(1, std::memory_order_relaxed);
+                if (any_evicted) mip_evict_rejects_.fetch_add(1, std::memory_order_relaxed);
+            }
             return false;
         }
         return true;
@@ -2776,6 +2783,7 @@ private:
     const GpuTileEpochTable* epoch_tbl_         = nullptr;
     mutable std::atomic<uint64_t> mip_l0_stale_rejects_{0};
     mutable std::atomic<uint64_t> mip_lk4_checks_{0};
+    mutable std::atomic<uint64_t> mip_evict_rejects_{0};
     struct EnsuredRect {
         uint64_t key = 0ULL;
         uint8_t  lod = 0u;
@@ -5534,6 +5542,12 @@ public:
         const bool repaint = pending_settle_repaint_;
         const uint64_t settle_dur_ms =
             (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_) ? (now_ms - stop_stamp_ms_) : 0ULL;
+        last_settle_ms_ = static_cast<uint16_t>(std::min<uint64_t>(settle_dur_ms, 65535ULL));
+        last_latch_non_pri_ = non_pri ? 1u : 0u;
+        last_latch_df_ = (settle_latch_.start_cframe != 0ULL && has_cf && cframe >= settle_latch_.start_cframe)
+            ? static_cast<uint16_t>(std::min<uint64_t>(cframe - settle_latch_.start_cframe, 65535ULL)) : 0u;
+        last_latch_ms_ = (settle_latch_.start_ms != 0ULL && now_ms >= settle_latch_.start_ms)
+            ? static_cast<uint16_t>(std::min<uint64_t>(now_ms - settle_latch_.start_ms, 65535ULL)) : 0u;
         uint64_t prev_max = stats.diag_settle_ms_max.load(std::memory_order_relaxed);
         while (settle_dur_ms > prev_max &&
                !stats.diag_settle_ms_max.compare_exchange_weak(prev_max, settle_dur_ms, std::memory_order_relaxed)) {}
@@ -5762,6 +5776,17 @@ public:
     uint64_t stale_tile_fallbacks() const noexcept { return engine_.stale_tile_fallbacks(); }
     uint64_t mip_l0_stale_rejects() const noexcept { return tile_src_.mip_l0_stale_rejects(); }
     uint64_t mip_lk4_checks() const noexcept { return tile_src_.mip_lk4_checks(); }
+    uint64_t mip_evict_rejects() const noexcept { return tile_src_.mip_evict_rejects(); }
+    uint16_t last_settle_ms() const noexcept { return last_settle_ms_; }
+    uint16_t last_latch_df() const noexcept { return last_latch_df_; }
+    uint16_t last_latch_ms() const noexcept { return last_latch_ms_; }
+    uint8_t  last_latch_non_pri() const noexcept { return last_latch_non_pri_; }
+    uint8_t  last_lod_k() const noexcept { return static_cast<uint8_t>(stats.last_lod.load(std::memory_order_relaxed)); }
+    void request_immediate_pan_settle() noexcept {
+        if (interactive_mode_.load(std::memory_order_relaxed) == static_cast<uint32_t>(InteractiveMode::PanZoom)) {
+            interactive_last_ms_.store(0ULL, std::memory_order_release);
+        }
+    }
 
     void set_csp_mem_state(uint64_t mem_limit_bytes, uint64_t priv_usage_bytes) noexcept {
         csp_mem_limit_bytes_.store(mem_limit_bytes, std::memory_order_relaxed);
@@ -5898,8 +5923,9 @@ public:
         canon_settle(); // I-CANON-SETTLE: CSP repaints the stopped frame from fresh 3D tiles
         // Issue #93: clear surface_cache_ and doc_te_bloom_ between gestures/sessions so new layers,
         // cel switches, undo/redo, or strokes committed while idle always rescan fresh Level-0 occupancy.
+        // Keep doc_te_ranges_ valid across idle settles so WM_PAINT writes to window_off/scratch never
+        // pollute seq_table (release_all() and doc-change/rebuild still clear/replace it).
         scene_reader_.clear_surface_cache();
-        clear_doc_te_bloom();
         session_fallback_doc_ = 0ULL;
         interactive_mode_.store(0u, std::memory_order_relaxed);
         // Keep ensured_rects_ keyed by (content_gen, tile_write_seq) across idle/settle so chained
@@ -5908,6 +5934,10 @@ public:
         last_logged_rej_key_ = 0ULL;
         rej_log_count_       = 0u;
         if (session_.phase == gp::SessionPhase::Idle) return;
+        if (presenter.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease) {
+            const D3D11FlipRect sc_q = !presenter.scope_rect().empty() ? presenter.scope_rect() : last_scope_rc_;
+            if (!sc_q.empty()) presenter.queue_mirror_sample_16(sc_q);
+        }
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStop, eff);
         stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
@@ -6241,7 +6271,7 @@ public:
                 wait_and_cancel_preplan();
                 invalidate_same_frame_reuse();
                 scene_reader_.clear_surface_cache();
-                clear_doc_te_bloom();
+                if (!sc.empty()) presenter.queue_mirror_sample_16(sc);
                 session_fallback_doc_ = 0ULL;
                 interactive_mode_.store(0u, std::memory_order_relaxed);
                 release_adjust_session_state();
@@ -7173,12 +7203,16 @@ private:
         for (size_t i = 1u; i < surfaces.descs.size(); ++i) {
             const auto& sd = surfaces.descs[i];
             if (sd.num_levels == 0u) continue;
-            const auto& li = sd.levels[0];
-            if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
-            sig ^= reinterpret_cast<uint64_t>(li.te_beg); sig *= 0x100000001B3ULL;
-            sig ^= (static_cast<uint64_t>(static_cast<uint32_t>(li.tiles_x)) << 32) |
-                    static_cast<uint64_t>(static_cast<uint32_t>(li.tiles_y));
-            sig *= 0x100000001B3ULL;
+            const uint8_t nlv = std::min<uint8_t>(sd.num_levels, static_cast<uint8_t>(gp::kMaxLod + 1u));
+            for (uint8_t lv = 0u; lv < nlv; ++lv) {
+                const auto& li = sd.levels[lv];
+                if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
+                sig ^= reinterpret_cast<uint64_t>(li.te_beg); sig *= 0x100000001B3ULL;
+                sig ^= (static_cast<uint64_t>(lv) << 48) |
+                       (static_cast<uint64_t>(static_cast<uint32_t>(li.tiles_x)) << 24) |
+                        static_cast<uint64_t>(static_cast<uint32_t>(li.tiles_y));
+                sig *= 0x100000001B3ULL;
+            }
         }
         if (doc_te_active_.load(std::memory_order_relaxed) &&
             doc_te_doc_id_ == doc_id &&
@@ -7188,15 +7222,18 @@ private:
         TeRange tmp[kMaxTeRanges];
         uint32_t cnt = 0u;
         bool overflow = false;
-        for (size_t i = 1u; i < surfaces.descs.size(); ++i) {
+        for (size_t i = 1u; i < surfaces.descs.size() && !overflow; ++i) {
             const auto& sd = surfaces.descs[i];
             if (sd.num_levels == 0u) continue;
-            const auto& li = sd.levels[0]; // Level-0 owns all live pixel writes!
-            if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
-            if (cnt >= kMaxTeRanges) { overflow = true; break; }
-            const uintptr_t p0 = reinterpret_cast<uintptr_t>(li.te_beg);
-            const size_t span  = static_cast<size_t>(li.tiles_x) * static_cast<size_t>(li.tiles_y) * 0x48u;
-            tmp[cnt++] = TeRange{ p0, p0 + span };
+            const uint8_t nlv = std::min<uint8_t>(sd.num_levels, static_cast<uint8_t>(gp::kMaxLod + 1u));
+            for (uint8_t lv = 0u; lv < nlv; ++lv) {
+                const auto& li = sd.levels[lv];
+                if (!li.valid || !li.te_beg || li.tiles_x <= 0 || li.tiles_y <= 0) continue;
+                if (cnt >= kMaxTeRanges) { overflow = true; break; }
+                const uintptr_t p0 = reinterpret_cast<uintptr_t>(li.te_beg);
+                const size_t span  = static_cast<size_t>(li.tiles_x) * static_cast<size_t>(li.tiles_y) * 0x48u;
+                tmp[cnt++] = TeRange{ p0, p0 + span };
+            }
         }
         if (overflow || cnt == 0u) {
             clear_doc_te_bloom();
@@ -8993,6 +9030,10 @@ private:
     bool                  pending_settle_from_fallback_ = false;
     bool                  pending_settle_from_ceiling_  = false;
     uint64_t              session_start_mip_l0s_        = 0ULL;
+    uint16_t              last_settle_ms_               = 0u;
+    uint16_t              last_latch_df_                = 0u;
+    uint16_t              last_latch_ms_                = 0u;
+    uint8_t               last_latch_non_pri_           = 0u;
     bool                  in_timeout_redraw_            = false;
     const void*           expected_settle_off_          = nullptr;
 
