@@ -1795,6 +1795,68 @@ public:
         return complex_clip_bypasses_.load(std::memory_order_relaxed);
     }
 
+    // Zero-allocation SEH 4x4 interior pixel probe (<5 us) on a PWOffscreen using already-bound TileAcc helpers.
+    bool sample_16_seh(
+        void*    offscreen,
+        int32_t  x0,
+        int32_t  y0,
+        int32_t  w,
+        int32_t  h,
+        uint32_t out_bgra[16]
+    ) const noexcept {
+        if (!offscreen || !out_bgra || w <= 0 || h <= 0) return false;
+        if (!fn_get_w_ || !fn_get_h_ || !fn_get_bpc_ || !fn_acc_ctor_ || !fn_acc_dtor_ ||
+            !fn_acc_lock_ || !fn_acc_move_ || !fn_acc_rgb_) {
+            return false;
+        }
+        __try {
+            const int32_t ow = fn_get_w_(offscreen);
+            const int32_t oh = fn_get_h_(offscreen);
+            if (ow <= 0 || oh <= 0 || fn_get_bpc_(offscreen) != 1) return false;
+            int32_t cx0 = (x0 > 0) ? x0 : 0;
+            int32_t cy0 = (y0 > 0) ? y0 : 0;
+            int32_t cx1 = (x0 + w < ow) ? (x0 + w) : ow;
+            int32_t cy1 = (y0 + h < oh) ? (y0 + h) : oh;
+            if (cx1 <= cx0 || cy1 <= cy0) return false;
+            alignas(16) uint8_t acc[0x120]{};
+            fn_acc_ctor_(acc, offscreen);
+            const int32_t lrc[4]{ cx0, cy0, cx1, cy1 };
+            if (fn_acc_lock_(acc, 0, lrc) == 0) {
+                fn_acc_dtor_(acc);
+                return false;
+            }
+            const auto* cur = reinterpret_cast<const PWTileCursorView*>(acc + 0x38);
+            bool ok = true;
+            int idx = 0;
+            for (int r = 0; r < 4 && ok; ++r) {
+                int32_t py = y0 + static_cast<int32_t>((static_cast<int64_t>(h) * (2 * r + 1)) / 8);
+                if (py < cy0) py = cy0;
+                if (py >= cy1) py = cy1 - 1;
+                for (int c = 0; c < 4 && ok; ++c) {
+                    int32_t px = x0 + static_cast<int32_t>((static_cast<int64_t>(w) * (2 * c + 1)) / 8);
+                    if (px < cx0) px = cx0;
+                    if (px >= cx1) px = cx1 - 1;
+                    if (fn_acc_move_(acc, px, py) == 0) {
+                        ok = false;
+                        break;
+                    }
+                    const uint8_t* rgb = fn_acc_rgb_(acc);
+                    if (!rgb || cur->rgb_bpp != 4) {
+                        ok = false;
+                        break;
+                    }
+                    uint32_t px_val = 0u;
+                    std::memcpy(&px_val, rgb, 4u);
+                    out_bgra[idx++] = px_val;
+                }
+            }
+            fn_acc_dtor_(acc);
+            return ok && idx == 16;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
 private:
     mutable std::atomic<uint64_t> complex_clip_bypasses_{0};
     using OffIntFn  = int32_t(__fastcall*)(void* offscreen);

@@ -26,6 +26,7 @@
 #include "../src/composition_host.hpp"
 #include "../src/timeline_gpu/timeline_gpu.hpp"
 #include "../src/anim_preview_turbo.hpp"
+#include "../src/flicker_blackbox.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -1412,8 +1413,104 @@ inline int run_cel_flip_flicker_tests() {
             "F35 unchanged transform on tiny dirty rect still preserves lease");
     }
 
+    // F36: GpuTileEpochTable::read_write_seq_or_evict watermark catches evicted L0 child writes
+    {
+        auto* tbl = new GpuTileEpochTable();
+        tbl->active.store(true, std::memory_order_release);
+        const uintptr_t base = 0x20000000ULL;
+        const size_t target_set = GpuTileEpochTable::hash_ptr(reinterpret_cast<const void*>(base)) & GpuTileEpochTable::kSeqMask;
+        const void* ptrs[6]{ reinterpret_cast<const void*>(base), nullptr, nullptr, nullptr, nullptr, nullptr };
+        size_t found = 1u;
+        for (size_t step = 1u; step < 500000u && found < 6u; ++step) {
+            const void* cand = reinterpret_cast<const void*>(base + step * 72u);
+            if ((GpuTileEpochTable::hash_ptr(cand) & GpuTileEpochTable::kSeqMask) == target_set) {
+                ptrs[found++] = cand;
+            }
+        }
+        chk(found == 6u, "F36 found 6 colliding addresses in same seq_table set");
+        if (found == 6u) {
+            for (size_t i = 0u; i < 5u; ++i) tbl->bump(ptrs[i], true); // evicts ptrs[0] (seq=1)
+            bool from_ev = false;
+            const uint64_t ev_seq = tbl->read_write_seq_or_evict(ptrs[0], from_ev);
+            chk(from_ev && ev_seq >= 1ULL, "F36 evicted L0 entry returns watermark with from_ev=true");
+            const uint64_t live_seq = tbl->read_write_seq_or_evict(ptrs[4], from_ev);
+            chk(!from_ev && live_seq >= 5ULL, "F36 resident entry returns exact seq with from_ev=false");
+        }
+        delete tbl;
+    }
+
+    // F37: compute_sample16_diff ignores alpha & LSB jitter, detects real RGB differences
+    {
+        BbSample16 a{}, b{};
+        a.valid = b.valid = true;
+        for (int i = 0; i < 16; ++i) {
+            a.bgra[i] = 0xFF806040u;
+            b.bgra[i] = 0x0082613Fu; // alpha changed + +-2 RGB jitter
+        }
+        const BbDiff d0 = compute_sample16_diff(a, b, 8u);
+        chk(d0.bad_pts == 0u && d0.max_ch == 2u, "F37 ignores alpha and <=2 LSB jitter");
+        b.bgra[3] = 0xFFAA6040u;
+        b.bgra[9] = 0xFF802040u;
+        const BbDiff d1 = compute_sample16_diff(a, b, 8u);
+        chk(d1.bad_pts == 2u && d1.max_ch >= 0x40u, "F37 flags 2 points with large RGB delta");
+    }
+
+    // F38: classify_blackbox_event distinguishes GPU_CPU, M6_DRIFT, FRAME0, POST500, and OK
+    {
+        const BbDiff ok{ 0u, 1u, 0u };
+        const BbDiff bad{ 4u, 40u, 10u };
+        chk(classify_blackbox_event(true, ok, true, true, ok, true, true, ok, true) == BbVerdict::Ok,
+            "F38 clean probes classify OK");
+        chk(classify_blackbox_event(true, ok, true, true, bad, true, false, ok, false) == BbVerdict::GpuCpuMismatch,
+            "F38 settle diff with equal m6 classifies GPU_CPU");
+        chk(classify_blackbox_event(true, ok, true, true, bad, false, false, ok, false) == BbVerdict::M6Drift,
+            "F38 settle diff with changed m6 classifies M6_DRIFT");
+        chk(classify_blackbox_event(true, bad, true, true, ok, true, false, ok, false) == BbVerdict::Frame0Mismatch,
+            "F38 frame0 diff with equal m6 classifies FRAME0");
+        chk(classify_blackbox_event(true, ok, true, true, ok, true, true, bad, true) == BbVerdict::PostSettleRefine,
+            "F38 post-settle diff with unchanged inputs classifies POST500");
+        chk(classify_blackbox_event(true, ok, true, true, ok, true, true, bad, false) == BbVerdict::Ok,
+            "F38 post-settle diff with changed inputs stays OK");
+    }
+
+    // F39: FlickerBlackBox preserves sticky anomalies even after 40 clean settles
+    {
+        FlickerBlackBox bb;
+        BbSample16 wpre{}, s0{}, slast{}, wpost{}, wnext{};
+        wpre.valid = s0.valid = slast.valid = wpost.valid = wnext.valid = true;
+        wpre.has_m6 = s0.has_m6 = slast.has_m6 = wpost.has_m6 = true;
+        wpre.m6[0] = s0.m6[0] = slast.m6[0] = wpost.m6[0] = 1.0;
+        for (int i = 0; i < 16; ++i) {
+            wpre.bgra[i] = s0.bgra[i] = wpost.bgra[i] = wnext.bgra[i] = 0xFF404040u;
+            slast.bgra[i] = 0xFF808080u;
+        }
+        wpost.ts_ms = 1000ULL;
+        bb.on_pan_start(wpre, 0, 0, 0, 0);
+        bb.on_frame0_presented(s0);
+        bb.on_settle_captured(slast, wpost, 1u, 0u, 0u, 0u, 0, 0, 0, 0, 3u, 1u, 100u, 10u, 2u, 16u, 0u);
+        for (int k = 0; k < 40; ++k) {
+            bb.on_pan_start(wpre, 0, 0, 0, 0);
+            bb.on_frame0_presented(s0);
+            bb.on_settle_captured(wpost, wpost, 0u, 0u, 0u, 0u, 0, 0, 0, 0, 3u, static_cast<uint32_t>(k + 2), 100u, 10u, 2u, 16u, 0u);
+        }
+        const BbSnapshot snap = bb.snapshot();
+        chk(snap.settles == 41ULL && snap.gpu_cpu == 1ULL && snap.clean_settles == 40ULL &&
+            snap.anom_n == 1u && snap.anoms[0].verdict == BbVerdict::GpuCpuMismatch,
+            "F39 sticky anomaly ring retains mismatch after 40 clean settles");
+    }
+
+    // F40: bb_m6_equal tolerance
+    {
+        BbSample16 a{}, b{};
+        a.has_m6 = b.has_m6 = true;
+        a.m6[0] = 1.0; b.m6[0] = 1.0005;
+        chk(bb_m6_equal(a, b), "F40 within 1e-3 is equal");
+        b.m6[0] = 1.01;
+        chk(!bb_m6_equal(a, b), "F40 >1e-3 drift is not equal");
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F35 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F40 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }
