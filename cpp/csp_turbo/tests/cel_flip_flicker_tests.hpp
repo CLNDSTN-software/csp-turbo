@@ -926,8 +926,231 @@ inline int run_cel_flip_flicker_tests() {
             "F20 full-viewport ClearRect remains expanded");
     }
 
+    // F21: should_reengage_gpu_during_settle blocks stale grace tails while allowing fresh input
+    {
+        chk(!should_reengage_gpu_during_settle(true, false),
+            "F21 stale grace tail does not re-engage GPU during settle");
+        chk(should_reengage_gpu_during_settle(true, true),
+            "F21 fresh gesture input re-engages GPU during settle");
+        chk(!should_reengage_gpu_during_settle(false, true),
+            "F21 want_gpu=false never re-engages GPU during settle");
+    }
+
+    // F22: should_defer_pan_for_brush_commit guards Idle pan start during post-stroke commit window
+    {
+        chk(should_defer_pan_for_brush_commit(true, 1000ULL, 960ULL, 50ULL),
+            "F22 Idle pan within 50ms of brush write is deferred");
+        chk(should_defer_pan_for_brush_commit(true, 1050ULL, 1000ULL, 50ULL),
+            "F22 Idle pan at exact 50ms boundary is deferred");
+        chk(!should_defer_pan_for_brush_commit(true, 1051ULL, 1000ULL, 50ULL),
+            "F22 Idle pan past 50ms boundary proceeds");
+        chk(!should_defer_pan_for_brush_commit(false, 1000ULL, 990ULL, 50ULL),
+            "F22 already-Playing session is not deferred by brush-commit guard");
+        chk(!should_defer_pan_for_brush_commit(true, 1000ULL, 0ULL, 50ULL),
+            "F22 zero last_brush_write_ms never defers pan");
+        chk(!should_defer_pan_for_brush_commit(true, 990ULL, 1000ULL, 50ULL),
+            "F22 clock behind last_brush_write_ms never defers pan");
+    }
+
+    // F23: Headless WARP read_color_tile failure increments read_failures & tiles_deferred and clears on retry
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct ToggleFailSource final : gp::TileDataSource {
+                bool fail_reads = true;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x != 0 || tile.y != 0) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = 1ULL + static_cast<uint64_t>(lod.k) * 10ULL;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (fail_reads) return false;
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) row[x] = 0xFF2288EEu;
+                    }
+                    meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xF2301ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 256; sd.levels[0].h = 256;
+            sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(1, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xF2302ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState layer{}; layer.kind = gp::NodeKind::Raster; layer.color = sid; layer.opacity = 256u; layer.layer_id = 2ULL;
+            sc.layers = { paper, layer };
+
+            gp::EngineVramConfig vram{};
+            vram.caps   = gp::FrameWindowCaps{ 2048, 2048 };
+            vram.lut_mb = 0u;
+            const uint64_t budget = (104ULL << 20) + gp::frame_window_bytes(vram.caps);
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 201ULL, budget, vram), "F23 WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            const auto r1 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r1.ok && !r1.exact && r1.has_missing_content &&
+                r1.stats.tiles_deferred > 0u && r1.stats.read_failures > 0u,
+                "F23 Frame 1 read failure reports tiles_deferred>0, read_failures>0, !exact, has_missing_content");
+            chk(should_fallback_on_armed_read_failure(true, r1.stats.read_failures) &&
+                !should_fallback_on_armed_read_failure(false, r1.stats.read_failures),
+                "F23 should_fallback_on_armed_read_failure only triggers while Armed");
+
+            src.fail_reads = false;
+            const auto r2 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r2.ok && r2.exact && !r2.has_missing_content && r2.stats.read_failures == 0u,
+                "F23 Frame 2 retry succeeds cleanly with read_failures=0 and exact=true");
+
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+        } else {
+            std::printf("  [SKIP] F23 read failure test: no D3D11 WARP device\n");
+        }
+    }
+
+    // F24: GpuTileEpochTable::read_write_seq monotonic tracking + is_native_mip_write_seq_stale
+    {
+        auto* tbl = new GpuTileEpochTable();
+        tbl->add_extra_user();
+        uint8_t dummy_mip[8]{};
+        uint8_t dummy_l0[8]{};
+        const void* mip_te = &dummy_mip[0];
+        const void* l0_te  = &dummy_l0[0];
+        // Ensure distinct hash buckets for this test
+        if (GpuTileEpochTable::hash_ptr(mip_te) == GpuTileEpochTable::hash_ptr(l0_te)) {
+            l0_te = &dummy_l0[1];
+        }
+
+        chk(tbl->read_write_seq(mip_te) == 0ULL && tbl->read_write_seq(l0_te) == 0ULL &&
+            !is_native_mip_write_seq_stale(0ULL, 0ULL),
+            "F24 untouched tile sequences start at 0 and are not stale");
+        tbl->bump(l0_te);
+        const uint64_t s1 = tbl->read_write_seq(l0_te);
+        chk(s1 > 0ULL && is_native_mip_write_seq_stale(tbl->read_write_seq(mip_te), s1),
+            "F24 L0 bump makes un-bumped mip stale");
+        tbl->bump(mip_te);
+        const uint64_t s2 = tbl->read_write_seq(mip_te);
+        chk(s2 > s1 && !is_native_mip_write_seq_stale(s2, s1),
+            "F24 mip bump after L0 bump marks mip fresh");
+        tbl->bump(l0_te);
+        const uint64_t s3 = tbl->read_write_seq(l0_te);
+        chk(s3 > s2 && is_native_mip_write_seq_stale(s2, s3),
+            "F24 subsequent L0 bump marks mip stale again");
+        tbl->remove_extra_user();
+        delete tbl;
+    }
+
+    // F25: Headless WARP PagePool::stale_tile_fallbacks increments on step-3 stale resident fallback
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct StaleFallbackSrc final : gp::TileDataSource {
+                uint64_t epoch = 1ULL;
+                bool fail_reads = false;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x != 0 || tile.y != 0) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = epoch;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (fail_reads) return false;
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) row[x] = 0xFF44AA55u;
+                    }
+                    meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xF2501ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 256; sd.levels[0].h = 256;
+            sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(1, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xF2502ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState layer{}; layer.kind = gp::NodeKind::Raster; layer.color = sid; layer.opacity = 256u; layer.layer_id = 2ULL;
+            sc.layers = { paper, layer };
+
+            gp::EngineVramConfig vram{};
+            vram.caps   = gp::FrameWindowCaps{ 2048, 2048 };
+            vram.lut_mb = 0u;
+            const uint64_t budget = (104ULL << 20) + gp::frame_window_bytes(vram.caps);
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 202ULL, budget, vram), "F25 WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            const auto r1 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r1.ok && r1.exact && eng.stale_tile_fallbacks() == 0ULL,
+                "F25 Frame 1 uploads epoch 1 cleanly with zero stale fallbacks");
+
+            src.epoch = 2ULL;
+            src.fail_reads = true;
+            const auto r2 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r2.ok && !r2.exact && r2.stats.read_failures > 0u &&
+                r2.stats.tiles_deferred > 0u && eng.stale_tile_fallbacks() > 0ULL,
+                "F25 Frame 2 failing epoch 2 increments stale_tile_fallbacks, read_failures, and tiles_deferred");
+
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+        } else {
+            std::printf("  [SKIP] F25 stale fallback test: no D3D11 WARP device\n");
+        }
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F20 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F25 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }

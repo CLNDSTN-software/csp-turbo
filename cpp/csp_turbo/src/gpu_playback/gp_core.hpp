@@ -369,8 +369,8 @@ inline void hash_resample_xform(DualHasher128& h, const ResampleJobGpu& jb) noex
     const float f[8] = { jb.inv_m0, jb.inv_m1, jb.inv_m2, jb.inv_m3, jb.inv_m4, jb.inv_m5, jb.inv_m6, jb.inv_m7 };
     for (float v : f) {
         uint32_t b = 0u;
-        const float z = (v == 0.0f) ? 0.0f : v; // -0 == +0
-        std::memcpy(&b, &z, sizeof(b));
+        std::memcpy(&b, &v, sizeof(b));
+        if ((b & 0x7FFFFFFFu) == 0u) b = 0u; // -0 == +0 (optimizer-proof under /O2)
         h.add_u32(b);
     }
 }

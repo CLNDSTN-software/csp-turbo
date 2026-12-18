@@ -8117,6 +8117,10 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
         get_shift_line_cursor_screen_pt(sx, sy, nullptr);
     }
     if (shift_line_pressure_engine().try_begin_deferred_shift_down(self, ctx, sx, sy, can_defer)) {
+        g_gpu_vp_xform_active_until_ms.store(0ULL, std::memory_order_relaxed);
+        g_gpu_last_pan_zoom_ms.store(0ULL, std::memory_order_relaxed);
+        g_gpu_last_wheel_zoom_ms.store(0ULL, std::memory_order_relaxed);
+        timeline_3d_state().clear_vp_nav();
         if (g_d3d11_presenter.has_warm_playback_swapchain()) {
             g_d3d11_presenter.mark_warm_playback_swapchain_stale();
         }
@@ -8148,6 +8152,20 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
     } md_end{ slp_on };
     g_empty_eye_stroke_notified.store(false, std::memory_order_release);
     timeline_3d_state().on_brush_mouse_down();
+    g_gpu_vp_xform_active_until_ms.store(0ULL, std::memory_order_relaxed);
+    g_gpu_last_pan_zoom_ms.store(0ULL, std::memory_order_relaxed);
+    g_gpu_last_wheel_zoom_ms.store(0ULL, std::memory_order_relaxed);
+    timeline_3d_state().clear_vp_nav();
+    {
+        const bool full_flip_md = live_on && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt;
+        if (!full_flip_md && !g_playback_scrub.is_dragging() &&
+            !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed) &&
+            g_gpu_playback.has_interactive_lease()) {
+            g_gpu_playback.stats.brush_down_lease_settles.fetch_add(1, std::memory_order_relaxed);
+            const HWND main_ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
+            e82_settle_on_brush_start_ui(main_ch, GetTickCount64());
+        }
+    }
     if (live_on) g_fast_canvas_pool.set_brush_warm(true);
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
@@ -8246,6 +8264,10 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
             g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
             g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
             g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+            g_gpu_last_brush_write_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            if (g_d3d11_presenter.has_warm_playback_swapchain()) {
+                g_d3d11_presenter.mark_warm_playback_swapchain_stale();
+            }
             g_empty_eye_stroke_notified.store(false, std::memory_order_release);
             empty_eye_on_content_changed();
             return ret;
@@ -8268,6 +8290,10 @@ static uint64_t __fastcall detour_brush_mouse_up(void* self, void* ctx, void* ev
     g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
     g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
     g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+    g_gpu_last_brush_write_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    if (g_d3d11_presenter.has_warm_playback_swapchain()) {
+        g_d3d11_presenter.mark_warm_playback_swapchain_stale();
+    }
     g_empty_eye_stroke_notified.store(false, std::memory_order_release);
     empty_eye_on_content_changed();
     return ret;
@@ -8558,9 +8584,9 @@ static void tile_unlock_write_bookkeeping_pod(uint8_t* te) noexcept {
                 (g_in_parallel_for && g_in_canvas_viewport_op_active.load(std::memory_order_relaxed) > 0);
             const bool brush_down_now = timeline_3d_state().is_brush_down_active();
             if (g_gpu_playback.is_doc_tile_confirmed(te) ||
-                (!in_vp_op && (g_gpu_playback.might_be_doc_tile(te) || brush_down_now))) {
+                (!in_vp_op && (g_gpu_playback.might_be_doc_tile(te) || brush_down_now || !g_gpu_playback.is_playing_or_armed()))) {
                 g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
-                if (brush_down_now) {
+                if (brush_down_now || t_in_raster_commit_depth > 0) {
                     g_gpu_last_brush_write_ms.store(GetTickCount64(), std::memory_order_relaxed);
                 }
             }
@@ -12896,7 +12922,8 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             }
         }
     }
-    const bool held_pan_zoom_rot = is_ui && !timeline_3d_state().is_brush_down_active() && (
+    const bool held_pan_zoom_rot = is_ui && !timeline_3d_state().is_brush_down_active() &&
+        !shift_line_pressure_engine().has_deferred() && (
         (tl_ui_space_dn && tl_ui_lmb_dn) || tl_ui_mmb_dn || vp_matrix_moved);
     const bool active_pan_zoom_rot = held_pan_zoom_rot || (is_ui && !timeline_3d_state().is_brush_down_active() &&
         (now_gp_ms_pre <= g_gpu_vp_xform_active_until_ms.load(std::memory_order_relaxed)));
@@ -12983,6 +13010,18 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             else if (pan_zoom_active && !e72_handles_pan) req_mode = GpuPlaybackController::InteractiveMode::PanZoom;
             else if (brush_active && full_flip)           req_mode = GpuPlaybackController::InteractiveMode::LiveBrush;
         }
+        if (req_mode == GpuPlaybackController::InteractiveMode::PanZoom &&
+            should_defer_pan_for_brush_commit(g_gpu_playback.phase() == gp::SessionPhase::Idle, now_gp_ms, last_brush_w_ms, 50ULL)) {
+            req_mode = GpuPlaybackController::InteractiveMode::None;
+            g_gpu_playback.stats.pan_brush_commit_defers.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool wheel_active_now =
+            (last_wheel_ms != 0ULL && now_gp_ms >= last_wheel_ms && (now_gp_ms - last_wheel_ms) <= 100ULL);
+        bool fresh_gesture_input = false;
+        if (req_mode == GpuPlaybackController::InteractiveMode::Playback)       fresh_gesture_input = pb_active;
+        else if (req_mode == GpuPlaybackController::InteractiveMode::Scrub)     fresh_gesture_input = scrub_active;
+        else if (req_mode == GpuPlaybackController::InteractiveMode::PanZoom)   fresh_gesture_input = held_pan_zoom_rot || g_smooth_viewport.is_animating() || wheel_active_now;
+        else if (req_mode == GpuPlaybackController::InteractiveMode::LiveBrush) fresh_gesture_input = brush_active && full_flip;
         void* const win_off = g_last_window_backing_off.load(std::memory_order_acquire);
         GpuViewportFrameParams gp_vp{};
         bool expect_settle = false;
@@ -13000,7 +13039,8 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
             g_gpu_scene_gen.load(std::memory_order_acquire),
             g_gpu_tile_write_seq.load(std::memory_order_acquire),
             pan_input_active_now,
-            scrub_in_motion_now
+            scrub_in_motion_now,
+            fresh_gesture_input
         );
         if (expect_settle) {
             tl_gp_expect_settle_blit = true;
@@ -13616,6 +13656,7 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             } else if (mm == WM_KEYUP && msg->wParam == VK_SPACE) {
                 tl_ui_space_dn = false;
                 g_gpu_vp_xform_active_until_ms.store(0ULL, std::memory_order_relaxed);
+                if (!tl_ui_mmb_dn) g_gpu_last_pan_zoom_ms.store(0ULL, std::memory_order_relaxed);
             }
             if (mm == 0x8002u) {
                 g_pacer_last_8002_qpc.store(entry_now_q, std::memory_order_relaxed);
@@ -13798,7 +13839,14 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
             if (mm == WM_COMMAND || mm == WM_ACTIVATE || mm == WM_SETFOCUS ||
                 mm == WM_RBUTTONDOWN || mm == WM_RBUTTONUP ||
                 mm == WM_SIZE || mm == WM_DISPLAYCHANGE || mm == 0x02E0u) {
-                if (mm == WM_COMMAND) { g_gpu_scene_gen.fetch_add(1, std::memory_order_release); g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release); g_canvas_content_gen.fetch_add(1, std::memory_order_release); }
+                if (mm == WM_COMMAND) {
+                    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+                    g_gpu_tile_write_seq.fetch_add(1, std::memory_order_release);
+                    g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+                    if (g_d3d11_presenter.has_warm_playback_swapchain()) {
+                        g_d3d11_presenter.mark_warm_playback_swapchain_stale();
+                    }
+                }
                 g_guide_layer_cache.bump_epoch();
                 g_tl_track_color_cache.bump_epoch();
                 g_tl_find_track_cache.bump_epoch();
@@ -13819,6 +13867,11 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                              return ScreenToClient(canvas_h_cur, &cpt) &&
                                     cpt.x >= l && cpt.x < r && cpt.y >= t && cpt.y < b;
                          }())) {
+                g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+                g_canvas_content_gen.fetch_add(1, std::memory_order_release);
+                if (g_d3d11_presenter.has_warm_playback_swapchain()) {
+                    g_d3d11_presenter.mark_warm_playback_swapchain_stale();
+                }
                 g_guide_layer_cache.bump_epoch();
                 g_tl_track_color_cache.bump_epoch();
                 g_tl_find_track_cache.bump_epoch();
@@ -13832,8 +13885,9 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 if (vk != VK_SPACE && vk != VK_CONTROL && vk != VK_LCONTROL && vk != VK_RCONTROL &&
                     vk != VK_SHIFT && vk != VK_LSHIFT && vk != VK_RSHIFT &&
                     vk != VK_MENU && vk != VK_LMENU && vk != VK_RMENU) {
-                    if (g_gpu_playback.has_interactive_lease()) {
-                        g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+                    g_gpu_scene_gen.fetch_add(1, std::memory_order_release);
+                    if (g_d3d11_presenter.has_warm_playback_swapchain()) {
+                        g_d3d11_presenter.mark_warm_playback_swapchain_stale();
                     }
                     g_guide_layer_cache.bump_epoch();
                     g_tl_track_color_cache.bump_epoch();
@@ -14080,6 +14134,9 @@ static int32_t __fastcall detour_pretranslate_msg(const MSG* msg) {
                 msg->message == 0x0247u /*WM_POINTERUP*/ || msg->message == WM_MBUTTONUP ||
                 msg->message == WM_CAPTURECHANGED || msg->message == WM_CANCELMODE) {
                 g_gpu_vp_xform_active_until_ms.store(0ULL, std::memory_order_relaxed);
+                if (!(tl_ui_space_dn && tl_ui_lmb_dn) && !tl_ui_mmb_dn) {
+                    g_gpu_last_pan_zoom_ms.store(0ULL, std::memory_order_relaxed);
+                }
                 timeline_3d_state().clear_vp_nav();
             }
             if (msg->message == WM_LBUTTONUP || msg->message == WM_NCLBUTTONUP ||
@@ -15148,7 +15205,7 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                 static_cast<unsigned long long>(gs.gp_proof_frames.load(std::memory_order_relaxed)),
                 gs.gp_proof_max_err.load(std::memory_order_relaxed),
                 static_cast<unsigned long long>(gs.gp_proof_probe_us_last.load(std::memory_order_relaxed)));
-            tsink_printf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u converge(post=%llu cap=%llu) preplan(k=%llu h=%llu) lease_drop(rw=%llu rp=%llu age=%llu gate=%llu pr=%llu np=%llu) kdef=%llu crej=%llu vbl=%llu(%llu/%llu) latch(ok=%llu can=%llu) tgt(c=%llu r=%llu) swp(c=%llu r=%llu d=%llu fmw=%llu) ov_drop(s=%llu c=%llu) sf(v=%llu i=%llu)\n",
+            tsink_printf(f, "e82_window: shifts=%llu reallocs=%llu refusals=%llu lod_capped=%u scrub_lod=%llu blank_white_frames=%llu hidpi_frames=%llu large_canvas_frames=%llu settle(ok=%llu to=%llu fb=%llu part=%llu) pool_exh=%llu memo_exh=%llu memo_need=%u strips=%u converge(post=%llu cap=%llu) preplan(k=%llu h=%llu) lease_drop(rw=%llu rp=%llu age=%llu gate=%llu pr=%llu np=%llu) kdef=%llu crej=%llu vbl=%llu(%llu/%llu) latch(ok=%llu can=%llu) tgt(c=%llu r=%llu) swp(c=%llu r=%llu d=%llu fmw=%llu) ov_drop(s=%llu c=%llu) sf(v=%llu i=%llu) diag(rfail=%llu stfb=%llu lskip=%llu sre=%llu bdl=%llu pcd=%llu mip_l0s=%llu)\n",
                 static_cast<unsigned long long>(gs.gp_window_shifts.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_reallocs.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gs.gp_window_refusals.load(std::memory_order_relaxed)),
@@ -15191,7 +15248,14 @@ static void emit_wave_b_stats(TextSink& f) noexcept {
                 static_cast<unsigned long long>(g_d3d11_presenter.ov_drop_slot_count()),
                 static_cast<unsigned long long>(g_d3d11_presenter.ov_drop_clip_count()),
                 static_cast<unsigned long long>(gs.set_frame_valid.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(gs.set_frame_invalid.load(std::memory_order_relaxed)));
+                static_cast<unsigned long long>(gs.set_frame_invalid.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.gp_tile_read_failures.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_gpu_playback.stale_tile_fallbacks()),
+                static_cast<unsigned long long>(gs.gp_leaf_skips.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.settle_tail_reengage_blocked.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.brush_down_lease_settles.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gs.pan_brush_commit_defers.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_gpu_playback.mip_l0_stale_rejects()));
             tsink_printf(f, "e82_pose3d: layers=%u mode(frame=%u xf=%u) hit_frames=%llu miss_frames=%llu tiles(hit=%llu commit=%llu uniform=%llu) poses=%u slots=%u/%u evict=%llu frozen=%u commit_fail=%llu key_drift=%llu audit(ok=%llu bad=%llu) bypass=%llu salt=%llu\n",
                 gs.gp_pose_layers_last.load(std::memory_order_relaxed),
                 gs.gp_pose_mode_frame_last.load(std::memory_order_relaxed),

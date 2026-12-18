@@ -552,6 +552,8 @@ struct GpuTileEpochTable {
     static constexpr size_t kMask    = kBuckets - 1u;
 
     std::atomic<uint64_t> buckets[kBuckets]{};
+    std::atomic<uint64_t> last_write_seq[kBuckets]{};
+    std::atomic<uint64_t> global_write_seq{0};
     std::atomic<bool>     active{false};
     std::atomic<int32_t>  extra_users{0};
 
@@ -571,12 +573,20 @@ struct GpuTileEpochTable {
 
     __forceinline void bump(const void* te) noexcept {
         if ((!active.load(std::memory_order_relaxed) && extra_users.load(std::memory_order_relaxed) <= 0) || !te) return;
-        buckets[hash_ptr(te)].fetch_add(1u, std::memory_order_release);
+        const size_t idx = hash_ptr(te);
+        const uint64_t seq = global_write_seq.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        buckets[idx].fetch_add(1u, std::memory_order_release);
+        last_write_seq[idx].store(seq, std::memory_order_release);
     }
 
     __forceinline uint64_t read(const void* te) const noexcept {
         if (!te) return 0u;
         return buckets[hash_ptr(te)].load(std::memory_order_acquire);
+    }
+
+    __forceinline uint64_t read_write_seq(const void* te) const noexcept {
+        if (!te) return 0ULL;
+        return last_write_seq[hash_ptr(te)].load(std::memory_order_acquire);
     }
 };
 

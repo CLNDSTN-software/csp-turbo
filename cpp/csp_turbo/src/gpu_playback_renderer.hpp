@@ -799,6 +799,39 @@ inline constexpr bool should_e82_clear_surface_cache(
     return false;
 }
 
+inline constexpr bool should_reengage_gpu_during_settle(
+    bool want_gpu,
+    bool has_fresh_gesture_input
+) noexcept {
+    return want_gpu && has_fresh_gesture_input;
+}
+
+inline constexpr bool should_defer_pan_for_brush_commit(
+    bool     session_is_idle,
+    uint64_t now_ms,
+    uint64_t last_brush_write_ms,
+    uint64_t guard_ms = 50ULL
+) noexcept {
+    return session_is_idle &&
+           last_brush_write_ms != 0ULL &&
+           now_ms >= last_brush_write_ms &&
+           (now_ms - last_brush_write_ms) <= guard_ms;
+}
+
+inline constexpr bool should_fallback_on_armed_read_failure(
+    bool     session_is_armed,
+    uint32_t read_failures
+) noexcept {
+    return session_is_armed && read_failures > 0u;
+}
+
+inline constexpr bool is_native_mip_write_seq_stale(
+    uint64_t mip_write_seq,
+    uint64_t max_child_write_seq
+) noexcept {
+    return max_child_write_seq != 0ULL && max_child_write_seq > mip_write_seq;
+}
+
 // 5. Issue #113: pure CSP 5.2.1.0 ancestor-keyframe propagation & leaf lowering resolver.
 //    Verified against CSP 5.2.1.0 disassembly (0x1425FD800 -> 0x1423C8160, 0x1423C9910, 0x1424F71D0):
 //    - CSP has NO folder-level transform step in its compositor; instead every descendant of an
@@ -1352,6 +1385,11 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> lease_drop_gate{0};
     std::atomic<uint64_t> lease_drop_present{0};
     std::atomic<uint64_t> lease_drop_nonpaint{0};
+    std::atomic<uint64_t> gp_tile_read_failures{0};
+    std::atomic<uint64_t> gp_leaf_skips{0};
+    std::atomic<uint64_t> settle_tail_reengage_blocked{0};
+    std::atomic<uint64_t> brush_down_lease_settles{0};
+    std::atomic<uint64_t> pan_brush_commit_defers{0};
 };
 
 // ============================================================================
@@ -1679,6 +1717,7 @@ public:
     }
     // Pillar 3: lazy_tile_clean for the renderer (re-commit of ensured pose tiles, last_rendered_final_).
     bool lazy_tile_clean_pub(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept { return lazy_tile_clean(sd, lk, tile); }
+    uint64_t mip_l0_stale_rejects() const noexcept { return mip_l0_stale_rejects_.load(std::memory_order_relaxed); }
 
     static bool read_offscreen_grid_seh(
         const void*     off_ptr,
@@ -1947,7 +1986,8 @@ public:
                 if (tile.x >= tx_n || tile.y >= ty_n) return empty_tile();
                 const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
-                if (read_te_header_seh(te, tb, ctrl, sig, clean) && (lk == 0u || (clean && tb != 0u))) {
+                if (read_te_header_seh(te, tb, ctrl, sig, clean) &&
+                    (lk == 0u || (clean && tb != 0u && native_mip_fresh_vs_l0_seh(sd, lk, tile, te, true)))) {
                     if (tb == 0u && sd.def_fill == 0u) return empty_tile();
                     out_meta.id.te         = te;
                     out_meta.id.tb_ptr     = tb;
@@ -1985,7 +2025,8 @@ public:
                 if (tile.x >= 0 && tile.y >= 0 && tile.x < tx_n && tile.y < ty_n) {
                     const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
                     uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
-                    if (read_te_header_seh(te, tb, ctrl, sig, clean) && (lk == 0u || (clean && tb != 0u))) {
+                    if (read_te_header_seh(te, tb, ctrl, sig, clean) &&
+                        (lk == 0u || (clean && tb != 0u && native_mip_fresh_vs_l0_seh(sd, lk, tile, te, false)))) {
                         if (tb == 0u) {
                             const uint32_t fill = (sd.def_fill != 0u) ? ((static_cast<uint32_t>(sd.def_fill) << 24) | 0x00FFFFFFu) : 0u;
                             fill_bgra_256(dst_bgra, dst_stride_px, fill);
@@ -2050,7 +2091,8 @@ public:
                 if (tile.x >= 0 && tile.y >= 0 && tile.x < tx_n && tile.y < ty_n) {
                     const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
                     uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
-                    if (read_te_header_seh(te, tb, ctrl, sig, clean) && (lk == 0u || (clean && tb != 0u))) {
+                    if (read_te_header_seh(te, tb, ctrl, sig, clean) &&
+                        (lk == 0u || (clean && tb != 0u && native_mip_fresh_vs_l0_seh(sd, lk, tile, te, true)))) {
                         if (tb == 0u) {
                             const uint8_t da = sd.def_fill;
                             for (uint32_t y = 0u; y < 256u; ++y) std::memset(dst_a8 + static_cast<size_t>(y) * dst_stride, da, 256u);
@@ -2100,10 +2142,48 @@ private:
         }
     }
 
+    bool native_mip_fresh_vs_l0_seh(
+        const gp::SurfaceDesc& sd,
+        uint8_t                lk,
+        gp::TileXY             tile,
+        const uint8_t*         mip_te,
+        bool                   count_reject
+    ) const noexcept {
+        if (lk == 0u || !epoch_tbl_ || !mip_te || !sd.levels[0].valid || !sd.levels[0].offscreen) return true;
+        const uint64_t mip_seq = epoch_tbl_->read_write_seq(mip_te);
+        const uint8_t check_k = (lk <= 3u) ? 0u : static_cast<uint8_t>(lk - 1u);
+        if (check_k > 0u && (!sd.levels[check_k].valid || !sd.levels[check_k].offscreen)) return false;
+        int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
+        const uint8_t* te_beg = nullptr;
+        size_t n_tiles = 0u;
+        if (!read_offscreen_grid_seh(sd.levels[check_k].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
+            return false;
+        }
+        const int32_t s = 1 << (lk - check_k);
+        const int32_t bx0 = tile.x * s;
+        const int32_t by0 = tile.y * s;
+        const int32_t bx1 = std::min<int32_t>(tx_n, bx0 + s);
+        const int32_t by1 = std::min<int32_t>(ty_n, by0 + s);
+        uint64_t max_child_seq = 0ULL;
+        for (int32_t ly = by0; ly < by1; ++ly) {
+            for (int32_t lx = bx0; lx < bx1; ++lx) {
+                if (!sd.tile_occupied_at_lod(check_k, lx, ly)) continue;
+                const uint8_t* child_te = te_beg + static_cast<size_t>(ly * tx_n + lx) * 0x48u;
+                const uint64_t cseq = epoch_tbl_->read_write_seq(child_te);
+                if (cseq > max_child_seq) max_child_seq = cseq;
+            }
+        }
+        if (is_native_mip_write_seq_stale(mip_seq, max_child_seq)) {
+            if (count_reject) mip_l0_stale_rejects_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+
     // P1-15 / Issue #93: all 2x2 child tiles of `tile` at native level `src_k` must be clean AND
     // (if Level-0 has occupied pixels in that child) actually allocated (`tb != 0`) before that level
     // can feed a 2x box downsample instead of Level-0.
-    static bool children_clean_seh(const gp::SurfaceDesc& sd, uint8_t src_k, const void* lvl_off, int32_t cx0, int32_t cy0) noexcept {
+    bool children_clean_seh(const gp::SurfaceDesc& sd, uint8_t src_k, const void* lvl_off, int32_t cx0, int32_t cy0) const noexcept {
         int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
@@ -2116,6 +2196,9 @@ private:
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean)) return false;
                 const bool occ = sd.tile_occupied_at_lod(src_k, x, y);
                 if (!should_e82_child_tile_be_clean(clean, tb, occ)) return false;
+                if (src_k >= 1u && !native_mip_fresh_vs_l0_seh(sd, src_k, gp::TileXY{ static_cast<int16_t>(x), static_cast<int16_t>(y) }, te, false)) {
+                    return false;
+                }
             }
         }
         return true;
@@ -2148,7 +2231,7 @@ private:
                 const uint8_t* te = te_beg + static_cast<size_t>(tile.y * tx_n + tile.x) * 0x48u;
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                 if (read_te_header_seh(te, tb, ctrl, sig, clean)) {
-                    if (lk == 0u || (clean && tb != 0u)) {
+                    if (lk == 0u || (clean && tb != 0u && native_mip_fresh_vs_l0_seh(sd, lk, tile, te, false))) {
                         if (tb == 0u && sd.def_fill == 0u) return false;
                         out_id.te         = te;
                         out_id.tb_ptr     = tb;
@@ -2580,6 +2663,7 @@ private:
     TeLockReadFn             fn_te_lock_read_   = nullptr;
     TeUnlockReadFn           fn_te_unlock_read_ = nullptr;
     const GpuTileEpochTable* epoch_tbl_         = nullptr;
+    mutable std::atomic<uint64_t> mip_l0_stale_rejects_{0};
     struct EnsuredRect {
         uint64_t key = 0ULL;
         uint8_t  lod = 0u;
@@ -2683,6 +2767,7 @@ public:
 
     // PR 3B: last classify_leaf_fx() rejection reason seen by build_scene (telemetry; UI thread).
     gp::FxProxyReject last_fx_reject() const noexcept { return last_fx_reject_; }
+    uint32_t last_leaf_skips() const noexcept { return last_leaf_skips_; }
 
     // PR 2B: set per paint (UI thread) before build_scene(): reject display-only layers (PropBag 0x2E 2 / 3)
     // that CSP re-composites on its secondary (proof) pass when [PWRender+0x132C] & 0xE (Gate G5 C2).
@@ -3105,6 +3190,7 @@ public:
         out_scene.census   = census_all_cels; // I-CENSUS-PURE: never materialized
         out_layers_total   = 0u;
         out_layers_visible = 0u;
+        last_leaf_skips_   = 0u;
         if (out_surf_cache_hits) *out_surf_cache_hits = 0ULL;
 
         if (!ready() || !root_layer || canvas_w <= 0 || canvas_h <= 0) {
@@ -4063,6 +4149,7 @@ private:
             }
             return true;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out_format_bad = true;
             return false;
         }
     }
@@ -4795,7 +4882,7 @@ private:
             }
             plan = gp::plan_layer(facts, policy_);
             if (plan.rejected()) { apply_plan(plan, 6u, is_lazy, lazy_mask, false, color_bad_fmt, 0u); return false; }
-            if (plan.skipped()) continue;
+            if (plan.skipped()) { ++last_leaf_skips_; continue; }
             const bool is_proxy = (plan.origin == gp::SurfaceOrigin::ProxyFx);
 
             // PR 3B: canvas-aligned ProxyFx surface over the layer's own (eager) color surface.
@@ -4983,6 +5070,7 @@ private:
     const void*    correction_cb20_   = nullptr; // PR 2A: Correction::Cb20 (0x1424B6580, PropID 0x21 kind 0x0D)
     uintptr_t      fx_info_vtbl_      = 0u;      // PR 3B: PWLayerEffectInfo vtable (0x144D2A858) for the 0x12C type check
     mutable gp::FxProxyReject last_fx_reject_ = gp::FxProxyReject::None;
+    mutable uint32_t       last_leaf_skips_   = 0u;
     GetPropIntFn   fn_get_layer_prop_int_ = nullptr; // PR 2A: PWLayer::GetPropInt (0x1423BF300)
     PwStrDataFn    fn_pwstr_data_     = nullptr; // PR 2B: PWString::GetData (0x1421823D0)
     bool           proof_disp_check_  = false;   // PR 2B (Gate G5 C2)
@@ -5546,6 +5634,9 @@ public:
         return (r > s) ? (r - s) : 0ULL;
     }
 
+    uint64_t stale_tile_fallbacks() const noexcept { return engine_.stale_tile_fallbacks(); }
+    uint64_t mip_l0_stale_rejects() const noexcept { return tile_src_.mip_l0_stale_rejects(); }
+
     void set_csp_mem_state(uint64_t mem_limit_bytes, uint64_t priv_usage_bytes) noexcept {
         csp_mem_limit_bytes_.store(mem_limit_bytes, std::memory_order_relaxed);
         csp_priv_usage_bytes_.store(priv_usage_bytes, std::memory_order_relaxed);
@@ -5871,7 +5962,8 @@ public:
         uint64_t                content_gen = 0ULL,
         uint64_t                tile_write_seq = 0ULL,
         bool                    pan_input_active = false,
-        bool                    scrub_in_motion = true
+        bool                    scrub_in_motion = true,
+        bool                    fresh_gesture_input = true
     ) noexcept {
         out_expect_settle_blit = false;
         if (in_timeout_redraw_) {
@@ -5882,7 +5974,15 @@ public:
         }
         // I-UI-TOKEN: CanvasViewRenderer::Paint only runs on CSP's UI thread; latch it once.
         if (ui_tid_ == 0u) ui_tid_ = static_cast<uint32_t>(GetCurrentThreadId());
-        const bool want_gpu = (req_mode != InteractiveMode::None);
+        const bool want_gpu_raw = (req_mode != InteractiveMode::None);
+        const bool in_settle_phase =
+            (session_.phase == gp::SessionPhase::SettlePaint ||
+             session_.phase == gp::SessionPhase::SettleBlit);
+        bool want_gpu = want_gpu_raw;
+        if (in_settle_phase && want_gpu_raw && !should_reengage_gpu_during_settle(want_gpu_raw, fresh_gesture_input)) {
+            want_gpu = false;
+            stats.settle_tail_reengage_blocked.fetch_add(1, std::memory_order_relaxed);
+        }
         if (want_gpu && !pending_settle_from_fallback_) {
             // Re-engaging GPU before a pending settle detach fires: keep DComp visual seamlessly.
             clear_pending_settle_latch(/*count_cancel=*/true);
@@ -6327,6 +6427,13 @@ public:
                 fallback_to_stock(doc_id, presenter);
                 return PaintVerdict::FallbackStock;
             }
+            if (fres.stats.read_failures > 0u) {
+                stats.gp_tile_read_failures.fetch_add(fres.stats.read_failures, std::memory_order_relaxed);
+            }
+            if (should_fallback_on_armed_read_failure(session_.phase == gp::SessionPhase::Armed, fres.stats.read_failures)) {
+                fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
+                return PaintVerdict::FallbackStock;
+            }
         } else {
             if (pre_job_.prepared) {
                 engine_.cancel_preplan(pre_job_);
@@ -6342,6 +6449,9 @@ public:
                 tile_write_seq, &surf_hits, content_gen
             );
             if (surf_hits > 0ULL) stats.surface_cache_hits.fetch_add(surf_hits, std::memory_order_relaxed);
+            if (const uint32_t ls = scene_reader_.last_leaf_skips(); ls > 0u) {
+                stats.gp_leaf_skips.fetch_add(ls, std::memory_order_relaxed);
+            }
             t_scene = qpc_now();
 
             stats.last_layers_total.store(l_tot, std::memory_order_relaxed);
@@ -6431,6 +6541,13 @@ public:
                         presenter.handle_device_lost_hr(engine_.last_device_lost_hr());
                     }
                     fallback_to_stock(doc_id, presenter);
+                    return PaintVerdict::FallbackStock;
+                }
+                if (fres.stats.read_failures > 0u) {
+                    stats.gp_tile_read_failures.fetch_add(fres.stats.read_failures, std::memory_order_relaxed);
+                }
+                if (should_fallback_on_armed_read_failure(session_.phase == gp::SessionPhase::Armed, fres.stats.read_failures)) {
+                    fallback_to_stock(doc_id, presenter, false, this_paint_covers_scope, snap.vp.window_off, out_expect_settle_blit);
                     return PaintVerdict::FallbackStock;
                 }
                 // PR 4 (I-UI-ORDER): still between wait_preplan_done() and the next kick_async_preplan(); every
