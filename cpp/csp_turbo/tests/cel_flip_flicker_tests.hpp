@@ -89,6 +89,32 @@ inline void __cdecl test_window_invalidate_cb(HWND h, const RECT* rp) noexcept {
     else    s_inv_last_rc = RECT{};
 }
 
+struct F41MockAccState {
+    static inline uint8_t  pixel[4]   = { 0x11u, 0x22u, 0x33u, 0xFFu };
+    static inline uint32_t ctor_calls = 0u;
+    static inline uint32_t dtor_calls = 0u;
+    static inline bool     ctor_ok    = false;
+    static inline bool     dtor_ok    = false;
+    static int32_t __fastcall get_w(void*) noexcept { return 64; }
+    static int32_t __fastcall get_h(void*) noexcept { return 64; }
+    static int32_t __fastcall get_bpc(void*) noexcept { return 1; }
+    static void __fastcall acc_ctor(void* acc, void*) noexcept {
+        ++ctor_calls;
+        std::memset(acc, 0xA5, 0x180u);
+        auto* cur = reinterpret_cast<PWTileCursorView*>(static_cast<uint8_t*>(acc) + 0x38);
+        cur->rgb_bpp = 4;
+        ctor_ok = true;
+    }
+    static void __fastcall acc_dtor(void* acc) noexcept {
+        ++dtor_calls;
+        const auto* b = static_cast<const uint8_t*>(acc);
+        dtor_ok = (b[0] == 0xA5u && b[0x17Fu] == 0xA5u);
+    }
+    static int32_t __fastcall acc_lock(void*, int32_t, const int32_t*) noexcept { return 1; }
+    static int32_t __fastcall acc_move(void*, int32_t, int32_t) noexcept { return 1; }
+    static uint8_t* __fastcall acc_rgb(void*) noexcept { return pixel; }
+};
+
 inline int run_cel_flip_flicker_tests() {
     int fails = 0;
     auto chk = [&](bool cond, const char* msg) {
@@ -1509,8 +1535,32 @@ inline int run_cel_flip_flicker_tests() {
         chk(!bb_m6_equal(a, b), "F40 >1e-3 drift is not equal");
     }
 
+    // F41: ScreenBlitMtEngine::sample_16_seh allocates full >=0x180-byte TileAcc buffer under /GS
+    {
+        chk(ScreenBlitMtEngine::kTileAccBufBytes >= 0x180u, "F41 kTileAccBufBytes >= 0x180");
+        F41MockAccState::ctor_calls = 0u;
+        F41MockAccState::dtor_calls = 0u;
+        F41MockAccState::ctor_ok = false;
+        F41MockAccState::dtor_ok = false;
+        ScreenBlitMtEngine eng;
+        eng.bind_test_fns(
+            &F41MockAccState::get_w, &F41MockAccState::get_h, &F41MockAccState::get_bpc,
+            &F41MockAccState::acc_ctor, &F41MockAccState::acc_dtor, &F41MockAccState::acc_lock,
+            &F41MockAccState::acc_move, &F41MockAccState::acc_rgb);
+        uint32_t out[16]{};
+        int dummy_off = 0;
+        const bool ok = eng.sample_16_seh(&dummy_off, 0, 0, 64, 64, out);
+        bool px_ok = ok;
+        for (int i = 0; i < 16; ++i) {
+            if (out[i] != 0xFF332211u) px_ok = false;
+        }
+        chk(px_ok && F41MockAccState::ctor_ok && F41MockAccState::dtor_ok &&
+            F41MockAccState::ctor_calls == 1u && F41MockAccState::dtor_calls == 1u,
+            "F41 sample_16_seh writes full 0x180 TileAcc buffer cleanly with all 16 BGRA pixels");
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F40 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F41 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }

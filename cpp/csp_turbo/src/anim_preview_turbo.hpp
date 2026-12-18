@@ -1570,7 +1570,7 @@ public:
             const int32_t band_y1 = c->by1[idx];
             const int32_t lock_rc[4] = { c->cx0, band_y0, c->cx1, band_y1 };
 
-            alignas(16) uint8_t acc[0x180]{};
+            alignas(16) uint8_t acc[kTileAccBufBytes]{};
             c->fn_ctor(acc, c->offscreen);
             if (c->fn_lock(acc, 0, lock_rc) == 0) {
                 c->abort_flag.store(1, std::memory_order_relaxed);
@@ -1818,7 +1818,7 @@ public:
             int32_t cx1 = (x0 + w < ow) ? (x0 + w) : ow;
             int32_t cy1 = (y0 + h < oh) ? (y0 + h) : oh;
             if (cx1 <= cx0 || cy1 <= cy0) return false;
-            alignas(16) uint8_t acc[0x120]{};
+            alignas(16) uint8_t acc[kTileAccBufBytes]{};
             fn_acc_ctor_(acc, offscreen);
             const int32_t lrc[4]{ cx0, cy0, cx1, cy1 };
             if (fn_acc_lock_(acc, 0, lrc) == 0) {
@@ -1857,6 +1857,9 @@ public:
         }
     }
 
+    static constexpr size_t kTileAccBufBytes = 0x180u;
+    static_assert(kTileAccBufBytes >= 0x180u, "CSP TileAcc requires >= 0x180 bytes on stack");
+
 private:
     mutable std::atomic<uint64_t> complex_clip_bypasses_{0};
     using OffIntFn  = int32_t(__fastcall*)(void* offscreen);
@@ -1865,6 +1868,29 @@ private:
     using AccLockFn = int32_t(__fastcall*)(void* acc, int32_t write_mode, const int32_t* rect);
     using AccMoveFn = int32_t(__fastcall*)(void* acc, int32_t x, int32_t y);
     using AccRgbFn  = uint8_t*(__fastcall*)(void* acc);
+
+public:
+    void bind_test_fns(
+        OffIntFn  get_w,
+        OffIntFn  get_h,
+        OffIntFn  get_bpc,
+        AccCtorFn acc_ctor,
+        AccDtorFn acc_dtor,
+        AccLockFn acc_lock,
+        AccMoveFn acc_move,
+        AccRgbFn  acc_rgb
+    ) noexcept {
+        fn_get_w_    = get_w;
+        fn_get_h_    = get_h;
+        fn_get_bpc_  = get_bpc;
+        fn_acc_ctor_ = acc_ctor;
+        fn_acc_dtor_ = acc_dtor;
+        fn_acc_lock_ = acc_lock;
+        fn_acc_move_ = acc_move;
+        fn_acc_rgb_  = acc_rgb;
+    }
+
+private:
 
     OffIntFn  fn_get_w_      = nullptr;
     OffIntFn  fn_get_h_      = nullptr;

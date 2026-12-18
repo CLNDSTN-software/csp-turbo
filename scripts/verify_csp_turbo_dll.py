@@ -347,7 +347,21 @@ def verify_source_guardrails(repo_root: Path) -> None:
         + "\n  ".join(unguarded_wndprocs)
     )
 
-    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws + {e83_entries} E83 entries / {e83_calls} E83 present calls, 0 timeline_gpu/detail includes outside the module, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger, CrashShield+WndProc guards OK)")
+    # Guardrail 10: CSP TileAcc stack buffers (`uint8_t acc[0x...]`) must be >= 0x180 bytes (prevents 0xC0000409 /GS crash)
+    acc_buf_re = re.compile(r"\buint8_t\s+acc\s*\[\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*\]")
+    small_acc_hits: list[str] = []
+    for f in sorted(list(src_dir.glob("*.hpp")) + list(src_dir.glob("*.cpp"))):
+        txt = f.read_text(encoding="utf-8", errors="ignore")
+        for m in acc_buf_re.finditer(txt):
+            sz = int(m.group(1), 0)
+            if sz < 0x180:
+                ln = txt.count("\n", 0, m.start()) + 1
+                small_acc_hits.append(f"{f.name}:{ln}: acc[{m.group(1)}] < 0x180 bytes")
+    assert not small_acc_hits, (
+        "CSP TileAcc stack buffers must be >= 0x180 bytes:\n  " + "\n  ".join(small_acc_hits)
+    )
+
+    print(f"[PASS] Project guardrails verified (VERSION={base_ver}, 0 raw Win32 dialogs, per-gen RegisterClass, ScopedPureUiOverlayOp on Timeline draws + {e83_entries} E83 entries / {e83_calls} E83 present calls, 0 timeline_gpu/detail includes outside the module, INI mirrored, 0 local dev paths, 0 raw gpu_playback D3D11 allocations outside VramLedger, CrashShield+WndProc+TileAcc guards OK)")
 
 
 def verify_release_docs(repo_root: Path) -> None:
