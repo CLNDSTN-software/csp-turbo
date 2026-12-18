@@ -4574,7 +4574,7 @@ private:
             QueryPerformanceCounter(&now);
             const int64_t elapsed_us = (now.QuadPart > t0.QuadPart)
                 ? ((now.QuadPart - t0.QuadPart) * 1000000LL) / s_freq : 0LL;
-            if (elapsed_us >= 6000LL) break;
+            if (elapsed_us >= 12000LL) break;
             if (elapsed_us >= 500LL) ::SwitchToThread();
             else                     _mm_pause();
         }
