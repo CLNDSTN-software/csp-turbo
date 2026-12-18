@@ -25,6 +25,8 @@
 #include "../src/d3d11_flip_presenter.hpp"
 #include "../src/composition_host.hpp"
 #include "../src/timeline_gpu/timeline_gpu.hpp"
+#include "../src/anim_preview_turbo.hpp"
+#include "../src/flicker_blackbox.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -86,6 +88,32 @@ inline void __cdecl test_window_invalidate_cb(HWND h, const RECT* rp) noexcept {
     if (rp) s_inv_last_rc = *rp;
     else    s_inv_last_rc = RECT{};
 }
+
+struct F41MockAccState {
+    static inline uint8_t  pixel[4]   = { 0x11u, 0x22u, 0x33u, 0xFFu };
+    static inline uint32_t ctor_calls = 0u;
+    static inline uint32_t dtor_calls = 0u;
+    static inline bool     ctor_ok    = false;
+    static inline bool     dtor_ok    = false;
+    static int32_t __fastcall get_w(void*) noexcept { return 64; }
+    static int32_t __fastcall get_h(void*) noexcept { return 64; }
+    static int32_t __fastcall get_bpc(void*) noexcept { return 1; }
+    static void __fastcall acc_ctor(void* acc, void*) noexcept {
+        ++ctor_calls;
+        std::memset(acc, 0xA5, 0x180u);
+        auto* cur = reinterpret_cast<PWTileCursorView*>(static_cast<uint8_t*>(acc) + 0x38);
+        cur->rgb_bpp = 4;
+        ctor_ok = true;
+    }
+    static void __fastcall acc_dtor(void* acc) noexcept {
+        ++dtor_calls;
+        const auto* b = static_cast<const uint8_t*>(acc);
+        dtor_ok = (b[0] == 0xA5u && b[0x17Fu] == 0xA5u);
+    }
+    static int32_t __fastcall acc_lock(void*, int32_t, const int32_t*) noexcept { return 1; }
+    static int32_t __fastcall acc_move(void*, int32_t, int32_t) noexcept { return 1; }
+    static uint8_t* __fastcall acc_rgb(void*) noexcept { return pixel; }
+};
 
 inline int run_cel_flip_flicker_tests() {
     int fails = 0;
@@ -709,8 +737,830 @@ inline int run_cel_flip_flicker_tests() {
         }
     }
 
+    // F16: Warm swapchain content/state invalidation & persistent IDCompositionTarget preservation
+    {
+        chk(D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 identical warm swapchain state allows reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                true, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 explicitly stale warm swapchain refuses reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 11ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 changed content_gen refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 21ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 changed tile_seq refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 31ULL, false, false, false, false, 40ULL, 40ULL),
+            "F16 changed proof_key refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, true, false, false, 40ULL, 40ULL) &&
+            !D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, true, 40ULL, 40ULL),
+            "F16 changed blank_white or all_surround refuses warm swapchain reuse");
+        chk(!D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, true, 10ULL, 10ULL, 20ULL, 20ULL, 30ULL, 30ULL, false, false, false, false, 40ULL, 41ULL),
+            "F16 changed overlay hash refuses warm swapchain reuse");
+        chk(D3D11FlipPresenter::can_reuse_warm_playback_swapchain(
+                false, false, 10ULL, 99ULL, 20ULL, 88ULL, 30ULL, 77ULL, false, true, false, true, 40ULL, 66ULL),
+            "F16 unstamped headless swapchain stays reusable when not marked stale");
+
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F16 created invisible offscreen popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect sc{ 10, 20, 310, 300 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F16 initial PlaybackLease attach+present succeeds");
+                pres.debug_stamp_last_pl_state_for_test(10ULL, 20ULL);
+                pres.park_playback_lease();
+                chk(pres.has_warm_playback_swapchain() && !pres.debug_warm_stale_for_test() &&
+                    mb.create_target_calls == 1 && mb.release_target_calls == 0,
+                    "F16 park preserves warm swapchain and persistent DComp target");
+
+                pres.mark_warm_playback_swapchain_stale();
+                chk(pres.debug_warm_stale_for_test(), "F16 mark_warm_playback_swapchain_stale marks parked swapchain stale");
+
+                chk(pres.debug_attach_and_present_for_test(msg_h, sc, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F16 remount after stale mark creates fresh swapchain");
+                chk(pres.swapchain_creates_count() == 2ULL && pres.swapchain_reuses_count() == 0ULL &&
+                    pres.swapchain_stale_drops_count() == 1ULL &&
+                    mb.create_target_calls == 1 && mb.release_target_calls == 0,
+                    "F16 stale warm swapchain drops cleanly while persistent DComp target stays untouched");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F16 presenter half: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F17: COMPLEXREGION Info-panel union passes scope_rc check while interior canvas cutout fails
+    {
+        HDC hdc = ::CreateCompatibleDC(nullptr);
+        HBITMAP bmp = hdc ? ::CreateCompatibleBitmap(hdc, 320, 240) : nullptr;
+        chk(hdc != nullptr && bmp != nullptr, "F17 created offscreen memory DC and 320x240 bitmap");
+        if (hdc && bmp) {
+            HGDIOBJ old_bmp = ::SelectObject(hdc, bmp);
+            const D3D11FlipRect scope_rc{ 100, 20, 300, 200 };
+            HRGN r_canvas = ::CreateRectRgn(scope_rc.x0, scope_rc.y0, scope_rc.x1, scope_rc.y1);
+            HRGN r_info   = ::CreateRectRgn(10, 20, 40, 50);
+            HRGN r_union  = ::CreateRectRgn(0, 0, 0, 0);
+            HRGN r_hole   = ::CreateRectRgn(150, 80, 180, 110);
+            HRGN r_diff   = ::CreateRectRgn(0, 0, 0, 0);
+
+            ::CombineRgn(r_union, r_canvas, r_info, RGN_OR);
+            ::SelectClipRgn(hdc, r_union);
+            RECT bbox{};
+            const int clip_type = ::GetClipBox(hdc, &bbox);
+            chk(clip_type == COMPLEXREGION &&
+                bbox.left == 10 && bbox.top == 20 && bbox.right == 300 && bbox.bottom == 200,
+                "F17 union with disjoint Info panel rect produces COMPLEXREGION outer bbox");
+            chk(!is_clip_region_covering_rect(hdc, bbox),
+                "F17 raw outer bbox check falsely fails over gap outside canvas scope");
+
+            RECT check_rc{};
+            chk(compute_complex_clip_check_rect(bbox, scope_rc, check_rc) &&
+                check_rc.left == scope_rc.x0 && check_rc.top == scope_rc.y0 &&
+                check_rc.right == scope_rc.x1 && check_rc.bottom == scope_rc.y1 &&
+                is_clip_region_covering_rect(hdc, check_rc),
+                "F17 scope-restricted COMPLEXREGION check passes when 100% of canvas scope is covered");
+
+            ::CombineRgn(r_diff, r_canvas, r_hole, RGN_DIFF);
+            ::SelectClipRgn(hdc, r_diff);
+            chk(!is_clip_region_covering_rect(hdc, check_rc),
+                "F17 interior hole punched inside canvas scope still fails COMPLEXREGION coverage check");
+
+            RECT partial_check{};
+            const RECT partial_settle{ 110, 20, 300, 200 };
+            chk(!compute_complex_clip_check_rect(partial_settle, scope_rc, partial_check),
+                "F17 partial settle rect smaller than scope_rc is rejected");
+
+            ::SelectClipRgn(hdc, nullptr);
+            ::SelectObject(hdc, old_bmp);
+            ::DeleteObject(r_canvas);
+            ::DeleteObject(r_info);
+            ::DeleteObject(r_union);
+            ::DeleteObject(r_hole);
+            ::DeleteObject(r_diff);
+            ::DeleteObject(bmp);
+            ::DeleteDC(hdc);
+        } else {
+            if (bmp) ::DeleteObject(bmp);
+            if (hdc) ::DeleteDC(hdc);
+        }
+    }
+
+    // F18: complete_armed_settle_latch_sync enforces 2 composition frames & non-primary vblank wait
+    {
+        // Primary 165Hz armed at 0 frames: must flush twice to reach df >= 2
+        SettleLatchGate g1{};
+        uint64_t sim_now = 1000ULL, sim_cf = 100ULL;
+        bool sim_has_cf = true;
+        g1.arm(sim_now, sim_has_cf, sim_cf, false, 6ULL);
+        int flushes = 0, vblanks = 0;
+        complete_armed_settle_latch_sync(
+            g1, sim_now, sim_has_cf, sim_cf, false,
+            [&]() noexcept { ++flushes; sim_cf += 1ULL; sim_now += 6ULL; },
+            [&]() noexcept -> bool { ++vblanks; return true; },
+            [&](uint64_t& qn, bool& qh, uint64_t& qc) noexcept { qn = sim_now; qh = sim_has_cf; qc = sim_cf; }
+        );
+        chk(flushes == 2 && vblanks == 0 && g1.ready(sim_now, sim_has_cf, sim_cf),
+            "F18 primary armed latch flushes twice (not once) to satisfy 2 DWM composition frames");
+
+        // Secondary 83Hz (12ms -> need_ms = 24ms): waits target vblank once and reaches ready
+        SettleLatchGate g2{};
+        sim_now = 1000ULL; sim_cf = 100ULL; sim_has_cf = true;
+        g2.arm(sim_now, sim_has_cf, sim_cf, true, 12ULL);
+        flushes = 0; vblanks = 0;
+        complete_armed_settle_latch_sync(
+            g2, sim_now, sim_has_cf, sim_cf, true,
+            [&]() noexcept { ++flushes; sim_cf += 1ULL; sim_now += 6ULL; },
+            [&]() noexcept -> bool { ++vblanks; sim_now += 12ULL; return true; },
+            [&](uint64_t& qn, bool& qh, uint64_t& qc) noexcept { qn = sim_now; qh = sim_has_cf; qc = sim_cf; }
+        );
+        chk(vblanks == 1 && flushes == 2 && g2.ready(sim_now, sim_has_cf, sim_cf),
+            "F18 non-primary armed latch runs single target vblank wait and waits until ready");
+
+        // Already-ready latch performs zero extra flushes
+        SettleLatchGate g3{};
+        g3.arm(1000ULL, true, 100ULL, false, 6ULL);
+        sim_now = 1012ULL; sim_cf = 102ULL; sim_has_cf = true;
+        flushes = 0; vblanks = 0;
+        complete_armed_settle_latch_sync(
+            g3, sim_now, sim_has_cf, sim_cf, false,
+            [&]() noexcept { ++flushes; },
+            [&]() noexcept -> bool { ++vblanks; return true; },
+            [&](uint64_t& qn, bool& qh, uint64_t& qc) noexcept { qn = sim_now; qh = sim_has_cf; qc = sim_cf; }
+        );
+        chk(flushes == 0 && vblanks == 0, "F18 already-ready armed latch does zero extra DWM flushes");
+    }
+
+    // F19: force_immediate_settle expedites SettlePaint once even inside 50ms throttle window without spinning
+    {
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F19 created invisible offscreen popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect scope{ 10, 20, 310, 300 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F19 mounted PlaybackLease");
+                GpuPlaybackController ctrl;
+                ctrl.set_window_invalidate_fn(&test_window_invalidate_cb);
+                s_inv_calls.store(0, std::memory_order_relaxed);
+                ctrl.debug_seed_playing_session_for_test(0xD0C3ULL, scope);
+                const void* off_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0xABCDEF03u));
+                bool expect_settle = false;
+                ctrl.debug_invoke_fallback_to_stock_for_test(0xD0C3ULL, pres, false, false, off_ptr, expect_settle);
+                ctrl.debug_set_last_settle_reinv_ms_for_test(GetTickCount64());
+                const int before = s_inv_calls.load(std::memory_order_relaxed);
+                ctrl.force_immediate_settle(pres, msg_h);
+                ctrl.force_immediate_settle(pres, msg_h);
+                chk(ctrl.phase() == gp::SessionPhase::SettlePaint &&
+                    s_inv_calls.load(std::memory_order_relaxed) == before + 1,
+                    "F19 force_immediate_settle issues single immediate SettlePaint invalidation without spinning");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F19 presenter half: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F20: should_expand_dirty_overlay_clear only expands partial rects on guide draw, settle blit, or full clears
+    {
+        const int32_t dab[4]  = { 100, 100, 164, 164 };
+        const int32_t full[4] = { 0, 0, 2832, 1786 };
+        chk(!should_expand_dirty_overlay_clear(false, false, dab, 2832, 1786),
+            "F20 partial brush-dab ClearRect outside guide draw / settle does not wipe full overlay");
+        chk(should_expand_dirty_overlay_clear(true, false, dab, 2832, 1786),
+            "F20 guide-view ClearRect expands full bounds");
+        chk(should_expand_dirty_overlay_clear(false, true, dab, 2832, 1786),
+            "F20 settle-blit ClearRect expands full bounds");
+        chk(should_expand_dirty_overlay_clear(false, false, full, 2832, 1786),
+            "F20 full-viewport ClearRect remains expanded");
+    }
+
+    // F21: should_reengage_gpu_during_settle blocks stale grace tails while allowing fresh input
+    {
+        chk(!should_reengage_gpu_during_settle(true, false),
+            "F21 stale grace tail does not re-engage GPU during settle");
+        chk(should_reengage_gpu_during_settle(true, true),
+            "F21 fresh gesture input re-engages GPU during settle");
+        chk(!should_reengage_gpu_during_settle(false, true),
+            "F21 want_gpu=false never re-engages GPU during settle");
+    }
+
+    // F22: should_defer_pan_for_brush_commit guards Idle pan start during post-stroke commit window
+    {
+        chk(should_defer_pan_for_brush_commit(true, 1000ULL, 960ULL, 50ULL),
+            "F22 Idle pan within 50ms of brush write is deferred");
+        chk(should_defer_pan_for_brush_commit(true, 1050ULL, 1000ULL, 50ULL),
+            "F22 Idle pan at exact 50ms boundary is deferred");
+        chk(!should_defer_pan_for_brush_commit(true, 1051ULL, 1000ULL, 50ULL),
+            "F22 Idle pan past 50ms boundary proceeds");
+        chk(!should_defer_pan_for_brush_commit(false, 1000ULL, 990ULL, 50ULL),
+            "F22 already-Playing session is not deferred by brush-commit guard");
+        chk(!should_defer_pan_for_brush_commit(true, 1000ULL, 0ULL, 50ULL),
+            "F22 zero last_brush_write_ms never defers pan");
+        chk(!should_defer_pan_for_brush_commit(true, 990ULL, 1000ULL, 50ULL),
+            "F22 clock behind last_brush_write_ms never defers pan");
+    }
+
+    // F23: Headless WARP read_color_tile failure increments read_failures & tiles_deferred and clears on retry
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct ToggleFailSource final : gp::TileDataSource {
+                bool fail_reads = true;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x != 0 || tile.y != 0) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = 1ULL + static_cast<uint64_t>(lod.k) * 10ULL;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (fail_reads) return false;
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) row[x] = 0xFF2288EEu;
+                    }
+                    meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xF2301ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 256; sd.levels[0].h = 256;
+            sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(1, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xF2302ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState layer{}; layer.kind = gp::NodeKind::Raster; layer.color = sid; layer.opacity = 256u; layer.layer_id = 2ULL;
+            sc.layers = { paper, layer };
+
+            gp::EngineVramConfig vram{};
+            vram.caps   = gp::FrameWindowCaps{ 2048, 2048 };
+            vram.lut_mb = 0u;
+            const uint64_t budget = (104ULL << 20) + gp::frame_window_bytes(vram.caps);
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 201ULL, budget, vram), "F23 WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            const auto r1 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r1.ok && !r1.exact && r1.has_missing_content &&
+                r1.stats.tiles_deferred > 0u && r1.stats.read_failures > 0u,
+                "F23 Frame 1 read failure reports tiles_deferred>0, read_failures>0, !exact, has_missing_content");
+            chk(should_fallback_on_armed_read_failure(true, r1.stats.read_failures) &&
+                !should_fallback_on_armed_read_failure(false, r1.stats.read_failures),
+                "F23 should_fallback_on_armed_read_failure only triggers while Armed");
+
+            src.fail_reads = false;
+            const auto r2 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r2.ok && r2.exact && !r2.has_missing_content && r2.stats.read_failures == 0u,
+                "F23 Frame 2 retry succeeds cleanly with read_failures=0 and exact=true");
+
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+        } else {
+            std::printf("  [SKIP] F23 read failure test: no D3D11 WARP device\n");
+        }
+    }
+
+    // F24: GpuTileEpochTable::read_write_seq monotonic tracking + is_native_mip_write_seq_stale
+    {
+        auto* tbl = new GpuTileEpochTable();
+        tbl->add_extra_user();
+        uint8_t dummy_mip[8]{};
+        uint8_t dummy_l0[8]{};
+        const void* mip_te = &dummy_mip[0];
+        const void* l0_te  = &dummy_l0[0];
+        // Ensure distinct hash buckets for this test
+        if (GpuTileEpochTable::hash_ptr(mip_te) == GpuTileEpochTable::hash_ptr(l0_te)) {
+            l0_te = &dummy_l0[1];
+        }
+
+        chk(tbl->read_write_seq(mip_te) == 0ULL && tbl->read_write_seq(l0_te) == 0ULL &&
+            !is_native_mip_write_seq_stale(0ULL, 0ULL),
+            "F24 untouched tile sequences start at 0 and are not stale");
+        tbl->bump(l0_te);
+        const uint64_t s1 = tbl->read_write_seq(l0_te);
+        chk(s1 > 0ULL && is_native_mip_write_seq_stale(tbl->read_write_seq(mip_te), s1),
+            "F24 L0 bump makes un-bumped mip stale");
+        tbl->bump(mip_te);
+        const uint64_t s2 = tbl->read_write_seq(mip_te);
+        chk(s2 > s1 && !is_native_mip_write_seq_stale(s2, s1),
+            "F24 mip bump after L0 bump marks mip fresh");
+        tbl->bump(l0_te);
+        const uint64_t s3 = tbl->read_write_seq(l0_te);
+        chk(s3 > s2 && is_native_mip_write_seq_stale(s2, s3),
+            "F24 subsequent L0 bump marks mip stale again");
+        tbl->remove_extra_user();
+        delete tbl;
+    }
+
+    // F25: Headless WARP PagePool::stale_tile_fallbacks increments on step-3 stale resident fallback
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct StaleFallbackSrc final : gp::TileDataSource {
+                uint64_t epoch = 1ULL;
+                bool fail_reads = false;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x != 0 || tile.y != 0) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = epoch;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (fail_reads) return false;
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) row[x] = 0xFF44AA55u;
+                    }
+                    meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xF2501ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 256; sd.levels[0].h = 256;
+            sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(1, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xF2502ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState layer{}; layer.kind = gp::NodeKind::Raster; layer.color = sid; layer.opacity = 256u; layer.layer_id = 2ULL;
+            sc.layers = { paper, layer };
+
+            gp::EngineVramConfig vram{};
+            vram.caps   = gp::FrameWindowCaps{ 2048, 2048 };
+            vram.lut_mb = 0u;
+            const uint64_t budget = (104ULL << 20) + gp::frame_window_bytes(vram.caps);
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 202ULL, budget, vram), "F25 WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            const auto r1 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r1.ok && r1.exact && eng.stale_tile_fallbacks() == 0ULL,
+                "F25 Frame 1 uploads epoch 1 cleanly with zero stale fallbacks");
+
+            src.epoch = 2ULL;
+            src.fail_reads = true;
+            const auto r2 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r2.ok && !r2.exact && r2.stats.read_failures > 0u &&
+                r2.stats.tiles_deferred > 0u && eng.stale_tile_fallbacks() > 0ULL,
+                "F25 Frame 2 failing epoch 2 increments stale_tile_fallbacks, read_failures, and tiles_deferred");
+
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+        } else {
+            std::printf("  [SKIP] F25 stale fallback test: no D3D11 WARP device\n");
+        }
+    }
+
+    // F26: should_clear_vp_timers_on_space_up keeps timers alive during Space-released-before-LMB drags
+    {
+        chk(!should_clear_vp_timers_on_space_up(true, false, true),
+            "F26 Space up while LMB vp-drag latched keeps timers alive");
+        chk(should_clear_vp_timers_on_space_up(false, false, false),
+            "F26 Space up with nothing held clears timers");
+        chk(!should_clear_vp_timers_on_space_up(false, true, false),
+            "F26 Space up while MMB held keeps timers alive");
+        chk(should_clear_vp_timers_on_space_up(true, false, false),
+            "F26 Space up while non-vp LMB held clears timers");
+    }
+
+    // F27: should_keydown_invalidate_e82_scene filters tool-key auto-repeat while preserving edits/Ctrl shortcuts
+    {
+        chk(!should_keydown_invalidate_e82_scene(VK_SPACE, false, false) &&
+            !should_keydown_invalidate_e82_scene(VK_CONTROL, false, true) &&
+            !should_keydown_invalidate_e82_scene(VK_SHIFT, false, false) &&
+            !should_keydown_invalidate_e82_scene(VK_MENU, false, false),
+            "F27 modifier and Space keys never invalidate E82 scene");
+        chk(should_keydown_invalidate_e82_scene('R', false, false) &&
+            should_keydown_invalidate_e82_scene('Z', false, false) &&
+            should_keydown_invalidate_e82_scene('H', false, false),
+            "F27 initial press of R/Z/H invalidates E82 scene");
+        chk(!should_keydown_invalidate_e82_scene('R', true, false) &&
+            !should_keydown_invalidate_e82_scene('Z', true, false) &&
+            !should_keydown_invalidate_e82_scene('H', true, false),
+            "F27 auto-repeat of held R/Z/H does not thrash E82 scene");
+        chk(should_keydown_invalidate_e82_scene(VK_PRIOR, true, false) &&
+            should_keydown_invalidate_e82_scene(VK_NEXT, true, false) &&
+            should_keydown_invalidate_e82_scene(VK_DELETE, true, false) &&
+            should_keydown_invalidate_e82_scene(VK_LEFT, true, false),
+            "F27 repeatable nav/edit keys invalidate E82 scene");
+        chk(should_keydown_invalidate_e82_scene('Z', true, true),
+            "F27 held Ctrl+Z auto-repeat invalidates E82 scene");
+    }
+
+    // F28: Pointer-tagged 4-way GpuTileEpochTable collision & UI-write isolation
+    {
+        auto* tbl = new GpuTileEpochTable();
+        tbl->add_extra_user();
+        auto* pool = new uint8_t[200000]{};
+        const void* l0_te = &pool[0];
+        const size_t target_set = GpuTileEpochTable::hash_ptr(l0_te) & GpuTileEpochTable::kSeqMask;
+        const void* mip_te = nullptr;
+        const void* ui_te = nullptr;
+        const void* other_te = nullptr;
+        for (size_t i = 1u; i < 200000u; ++i) {
+            const void* cand = &pool[i];
+            if ((GpuTileEpochTable::hash_ptr(cand) & GpuTileEpochTable::kSeqMask) != target_set) continue;
+            if (!mip_te)        mip_te = cand;
+            else if (!ui_te)    ui_te = cand;
+            else if (!other_te) { other_te = cand; break; }
+        }
+        chk(mip_te && ui_te && other_te, "F28 found colliding addresses in same seq_table set");
+        if (mip_te && ui_te && other_te) {
+            tbl->bump(l0_te, true);
+            tbl->bump(ui_te, false);
+            tbl->bump(other_te, true);
+            const uint64_t l0_seq  = tbl->read_write_seq(l0_te);
+            const uint64_t mip_seq = tbl->read_write_seq(mip_te);
+            const uint64_t ui_seq  = tbl->read_write_seq(ui_te);
+            chk(mip_seq == 0ULL && ui_seq == 0ULL && l0_seq > 0ULL &&
+                is_native_mip_write_seq_stale(mip_seq, l0_seq),
+                "F28 tagged 4-way seq_table isolates colliding and UI writes");
+        }
+        tbl->remove_extra_user();
+        delete[] pool;
+        delete tbl;
+    }
+
+    // F29: Headless WARP PagePool::stale_tile_fallbacks counts displayed frames only (no Pass-1 noise)
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct PassIsolateSrc final : gp::TileDataSource {
+                uint64_t epoch = 1ULL;
+                bool fail_reads = false;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x != 0 || tile.y != 0) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = epoch;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (fail_reads) return false;
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) row[x] = 0xFF55BB77u;
+                    }
+                    meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xF2901ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 256; sd.levels[0].h = 256;
+            sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(1, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xF2902ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState layer{}; layer.kind = gp::NodeKind::Raster; layer.color = sid; layer.opacity = 256u; layer.layer_id = 2ULL;
+            sc.layers = { paper, layer };
+
+            gp::EngineVramConfig vram{};
+            vram.caps   = gp::FrameWindowCaps{ 2048, 2048 };
+            vram.lut_mb = 0u;
+            const uint64_t budget = (104ULL << 20) + gp::frame_window_bytes(vram.caps);
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 203ULL, budget, vram), "F29 WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            const auto r1 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r1.ok && r1.exact && eng.stale_tile_fallbacks() == 0ULL,
+                "F29 Frame 1 uploads epoch 1 with stale_tile_fallbacks == 0");
+
+            src.epoch = 2ULL;
+            src.fail_reads = false;
+            const auto r2 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r2.ok && r2.exact && eng.stale_tile_fallbacks() == 0ULL,
+                "F29 Frame 2 Pass-1 stale replaced by Pass-2 keeps stale_tile_fallbacks == 0");
+
+            src.epoch = 3ULL;
+            src.fail_reads = true;
+            const auto r3 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r3.ok && !r3.exact && eng.stale_tile_fallbacks() > 0ULL,
+                "F29 Frame 3 displayed stale fallback increments stale_tile_fallbacks");
+
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+        } else {
+            std::printf("  [SKIP] F29 stale pass isolation test: no D3D11 WARP device\n");
+        }
+    }
+
+    // F30: classify_window_overlay_line_capture handles strict, expanded intersecting, and outside-viewport clips
+    {
+        int32_t out[4]{};
+        const auto c1 = classify_window_overlay_line_capture(
+            524, 116, 3356, 1902, 524, 116, 3356, 1902,
+            600.0f, 200.0f, 900.0f, 500.0f, 2, out);
+        chk(c1 == WinOverlayLineCapture::CaptureAndSwallow,
+            "F30 strict inside clip captures and swallows");
+
+        const auto c2 = classify_window_overlay_line_capture(
+            509, 81, 3356, 1902, 524, 116, 3356, 1902,
+            600.0f, 200.0f, 900.0f, 500.0f, 2, out);
+        chk(c2 == WinOverlayLineCapture::CaptureAndPassThrough &&
+            out[0] == 524 && out[1] == 116 && out[2] == 3356 && out[3] == 1902,
+            "F30 expanded clip with viewport line captures clamped rect and passes through");
+
+        const auto c3 = classify_window_overlay_line_capture(
+            509, 81, 3356, 1902, 524, 116, 3356, 1902,
+            510.0f, 200.0f, 520.0f, 200.0f, 1, out);
+        chk(c3 == WinOverlayLineCapture::PassThroughOnly,
+            "F30 expanded clip with ruler tick outside viewport passes through only");
+    }
+
+    // F31: should_abort_settle_on_scope_change catches panel expand/collapse shifts (>2 px)
+    {
+        const D3D11FlipRect mounted{ 313, 81, 3356, 1872 };
+        const D3D11FlipRect same_jitter{ 315, 81, 3354, 1872 };
+        const D3D11FlipRect shrunk{ 509, 81, 3356, 1872 };
+        const D3D11FlipRect empty_rc{};
+        chk(!should_abort_settle_on_scope_change(mounted, mounted), "F31 identical scope does not abort settle");
+        chk(!should_abort_settle_on_scope_change(mounted, same_jitter), "F31 <=2px jitter does not abort settle");
+        chk(should_abort_settle_on_scope_change(mounted, shrunk), "F31 panel expand x0 313->509 aborts settle");
+        chk(!should_abort_settle_on_scope_change(mounted, empty_rc), "F31 empty clip does not abort settle");
+    }
+
+    // F32: should_defer_mounted_lease_reshape defers reshape only while PlaybackLease is mounted
+    {
+        chk(D3D11FlipPresenter::should_defer_mounted_lease_reshape(true, true, true),
+            "F32 mounted PlaybackLease with geometry change defers reshape");
+        chk(!D3D11FlipPresenter::should_defer_mounted_lease_reshape(true, false, true),
+            "F32 unmounted PlaybackLease reshapes immediately");
+        chk(!D3D11FlipPresenter::should_defer_mounted_lease_reshape(false, true, true),
+            "F32 ViewportFlip reshapes immediately");
+        chk(!D3D11FlipPresenter::should_defer_mounted_lease_reshape(true, true, false),
+            "F32 unchanged geometry does not defer reshape");
+    }
+
+    // F33: should_check_l0_for_native_mip bounds L0 scans & GpuTileEpochTable tracks seq_evictions
+    {
+        chk(!should_check_l0_for_native_mip(0u, 1), "F33 lk=0 skips L0 check");
+        chk(should_check_l0_for_native_mip(1u, 4), "F33 lk=1 valid span checks L0");
+        chk(should_check_l0_for_native_mip(4u, 256), "F33 lk=4 span=256 checks L0");
+        chk(!should_check_l0_for_native_mip(7u, 16384), "F33 huge span>4096 conservatively rejects native mip");
+
+        auto* tbl = new GpuTileEpochTable();
+        tbl->active.store(true, std::memory_order_release);
+        const uintptr_t base = 0x10000000ULL;
+        const size_t target_set = GpuTileEpochTable::hash_ptr(reinterpret_cast<const void*>(base)) & GpuTileEpochTable::kSeqMask;
+        const void* ptrs[5]{ reinterpret_cast<const void*>(base), nullptr, nullptr, nullptr, nullptr };
+        size_t found = 1u;
+        for (size_t step = 1u; step < 500000u && found < 5u; ++step) {
+            const void* cand = reinterpret_cast<const void*>(base + step * 72u);
+            if ((GpuTileEpochTable::hash_ptr(cand) & GpuTileEpochTable::kSeqMask) == target_set) {
+                ptrs[found++] = cand;
+            }
+        }
+        chk(found == 5u, "F33 found 5 colliding addresses in same 4-way set");
+        if (found == 5u) {
+            for (size_t i = 0u; i < 4u; ++i) tbl->bump(ptrs[i], true);
+            chk(tbl->seq_evictions.load(std::memory_order_relaxed) == 0ULL,
+                "F33 first 4 distinct entries fit without eviction");
+            tbl->bump(ptrs[4], true);
+            chk(tbl->seq_evictions.load(std::memory_order_relaxed) == 1ULL,
+                "F33 5th distinct entry in same 4-way set increments seq_evictions");
+        }
+        delete tbl;
+    }
+
+    // F34: ScreenBlitMtEngine::can_diff_scan_for_clip_type allows diff-scan only on SIMPLEREGION
+    {
+        chk(ScreenBlitMtEngine::can_diff_scan_for_clip_type(SIMPLEREGION),
+            "F34 SIMPLEREGION allows diff-scan");
+        chk(!ScreenBlitMtEngine::can_diff_scan_for_clip_type(COMPLEXREGION),
+            "F34 COMPLEXREGION bypasses diff-scan");
+        chk(!ScreenBlitMtEngine::can_diff_scan_for_clip_type(NULLREGION),
+            "F34 NULLREGION bypasses diff-scan");
+        chk(!ScreenBlitMtEngine::can_diff_scan_for_clip_type(ERROR),
+            "F34 ERROR bypasses diff-scan");
+    }
+
+    // F35: should_preserve_active_playback_lease_on_reentry rejects small dirty rect when vp_matrix_moved
+    {
+        GpuViewportFrameParams vp{};
+        vp.active = true;
+        vp.is_playback_lease = true;
+        vp.clip_x0 = 313; vp.clip_y0 = 81; vp.clip_x1 = 3356; vp.clip_y1 = 1872;
+        const int32_t tiny_dirty[4]{ 600, 300, 700, 400 };
+        chk(!should_preserve_active_playback_lease_on_reentry(
+                true, true, true, true, 7ULL, 7ULL, 3ULL, 3ULL, tiny_dirty, vp),
+            "F35 vp_matrix_moved on tiny dirty rect invalidates preserved lease");
+        chk(should_preserve_active_playback_lease_on_reentry(
+                true, true, true, false, 7ULL, 7ULL, 3ULL, 3ULL, tiny_dirty, vp),
+            "F35 unchanged transform on tiny dirty rect still preserves lease");
+    }
+
+    // F36: GpuTileEpochTable::read_write_seq_or_evict watermark catches evicted L0 child writes
+    {
+        auto* tbl = new GpuTileEpochTable();
+        tbl->active.store(true, std::memory_order_release);
+        const uintptr_t base = 0x20000000ULL;
+        const size_t target_set = GpuTileEpochTable::hash_ptr(reinterpret_cast<const void*>(base)) & GpuTileEpochTable::kSeqMask;
+        const void* ptrs[6]{ reinterpret_cast<const void*>(base), nullptr, nullptr, nullptr, nullptr, nullptr };
+        size_t found = 1u;
+        for (size_t step = 1u; step < 500000u && found < 6u; ++step) {
+            const void* cand = reinterpret_cast<const void*>(base + step * 72u);
+            if ((GpuTileEpochTable::hash_ptr(cand) & GpuTileEpochTable::kSeqMask) == target_set) {
+                ptrs[found++] = cand;
+            }
+        }
+        chk(found == 6u, "F36 found 6 colliding addresses in same seq_table set");
+        if (found == 6u) {
+            for (size_t i = 0u; i < 5u; ++i) tbl->bump(ptrs[i], true); // evicts ptrs[0] (seq=1)
+            bool from_ev = false;
+            const uint64_t ev_seq = tbl->read_write_seq_or_evict(ptrs[0], from_ev);
+            chk(from_ev && ev_seq >= 1ULL, "F36 evicted L0 entry returns watermark with from_ev=true");
+            const uint64_t live_seq = tbl->read_write_seq_or_evict(ptrs[4], from_ev);
+            chk(!from_ev && live_seq >= 5ULL, "F36 resident entry returns exact seq with from_ev=false");
+        }
+        delete tbl;
+    }
+
+    // F37: compute_sample16_diff ignores alpha & LSB jitter, detects real RGB differences
+    {
+        BbSample16 a{}, b{};
+        a.valid = b.valid = true;
+        for (int i = 0; i < 16; ++i) {
+            a.bgra[i] = 0xFF806040u;
+            b.bgra[i] = 0x0082613Fu; // alpha changed + +-2 RGB jitter
+        }
+        const BbDiff d0 = compute_sample16_diff(a, b, 8u);
+        chk(d0.bad_pts == 0u && d0.max_ch == 2u, "F37 ignores alpha and <=2 LSB jitter");
+        b.bgra[3] = 0xFFAA6040u;
+        b.bgra[9] = 0xFF802040u;
+        const BbDiff d1 = compute_sample16_diff(a, b, 8u);
+        chk(d1.bad_pts == 2u && d1.max_ch >= 0x40u, "F37 flags 2 points with large RGB delta");
+    }
+
+    // F38: classify_blackbox_event distinguishes GPU_CPU, M6_DRIFT, FRAME0, POST500, and OK
+    {
+        const BbDiff ok{ 0u, 1u, 0u };
+        const BbDiff bad{ 4u, 40u, 10u };
+        chk(classify_blackbox_event(true, ok, true, true, ok, true, true, ok, true) == BbVerdict::Ok,
+            "F38 clean probes classify OK");
+        chk(classify_blackbox_event(true, ok, true, true, bad, true, false, ok, false) == BbVerdict::GpuCpuMismatch,
+            "F38 settle diff with equal m6 classifies GPU_CPU");
+        chk(classify_blackbox_event(true, ok, true, true, bad, false, false, ok, false) == BbVerdict::M6Drift,
+            "F38 settle diff with changed m6 classifies M6_DRIFT");
+        chk(classify_blackbox_event(true, bad, true, true, ok, true, false, ok, false) == BbVerdict::Frame0Mismatch,
+            "F38 frame0 diff with equal m6 classifies FRAME0");
+        chk(classify_blackbox_event(true, ok, true, true, ok, true, true, bad, true) == BbVerdict::PostSettleRefine,
+            "F38 post-settle diff with unchanged inputs classifies POST500");
+        chk(classify_blackbox_event(true, ok, true, true, ok, true, true, bad, false) == BbVerdict::Ok,
+            "F38 post-settle diff with changed inputs stays OK");
+    }
+
+    // F39: FlickerBlackBox preserves sticky anomalies even after 40 clean settles
+    {
+        FlickerBlackBox bb;
+        BbSample16 wpre{}, s0{}, slast{}, wpost{}, wnext{};
+        wpre.valid = s0.valid = slast.valid = wpost.valid = wnext.valid = true;
+        wpre.has_m6 = s0.has_m6 = slast.has_m6 = wpost.has_m6 = true;
+        wpre.m6[0] = s0.m6[0] = slast.m6[0] = wpost.m6[0] = 1.0;
+        for (int i = 0; i < 16; ++i) {
+            wpre.bgra[i] = s0.bgra[i] = wpost.bgra[i] = wnext.bgra[i] = 0xFF404040u;
+            slast.bgra[i] = 0xFF808080u;
+        }
+        wpost.ts_ms = 1000ULL;
+        bb.on_pan_start(wpre, 0, 0, 0, 0);
+        bb.on_frame0_presented(s0);
+        bb.on_settle_captured(slast, wpost, 1u, 0u, 0u, 0u, 0, 0, 0, 0, 3u, 1u, 100u, 10u, 2u, 16u, 0u);
+        for (int k = 0; k < 40; ++k) {
+            bb.on_pan_start(wpre, 0, 0, 0, 0);
+            bb.on_frame0_presented(s0);
+            bb.on_settle_captured(wpost, wpost, 0u, 0u, 0u, 0u, 0, 0, 0, 0, 3u, static_cast<uint32_t>(k + 2), 100u, 10u, 2u, 16u, 0u);
+        }
+        const BbSnapshot snap = bb.snapshot();
+        chk(snap.settles == 41ULL && snap.gpu_cpu == 1ULL && snap.clean_settles == 40ULL &&
+            snap.anom_n == 1u && snap.anoms[0].verdict == BbVerdict::GpuCpuMismatch,
+            "F39 sticky anomaly ring retains mismatch after 40 clean settles");
+    }
+
+    // F40: bb_m6_equal tolerance
+    {
+        BbSample16 a{}, b{};
+        a.has_m6 = b.has_m6 = true;
+        a.m6[0] = 1.0; b.m6[0] = 1.0005;
+        chk(bb_m6_equal(a, b), "F40 within 1e-3 is equal");
+        b.m6[0] = 1.01;
+        chk(!bb_m6_equal(a, b), "F40 >1e-3 drift is not equal");
+    }
+
+    // F41: ScreenBlitMtEngine::sample_16_seh allocates full >=0x180-byte TileAcc buffer under /GS
+    {
+        chk(ScreenBlitMtEngine::kTileAccBufBytes >= 0x180u, "F41 kTileAccBufBytes >= 0x180");
+        F41MockAccState::ctor_calls = 0u;
+        F41MockAccState::dtor_calls = 0u;
+        F41MockAccState::ctor_ok = false;
+        F41MockAccState::dtor_ok = false;
+        ScreenBlitMtEngine eng;
+        eng.bind_test_fns(
+            &F41MockAccState::get_w, &F41MockAccState::get_h, &F41MockAccState::get_bpc,
+            &F41MockAccState::acc_ctor, &F41MockAccState::acc_dtor, &F41MockAccState::acc_lock,
+            &F41MockAccState::acc_move, &F41MockAccState::acc_rgb);
+        uint32_t out[16]{};
+        int dummy_off = 0;
+        const bool ok = eng.sample_16_seh(&dummy_off, 0, 0, 64, 64, out);
+        bool px_ok = ok;
+        for (int i = 0; i < 16; ++i) {
+            if (out[i] != 0xFF332211u) px_ok = false;
+        }
+        chk(px_ok && F41MockAccState::ctor_ok && F41MockAccState::dtor_ok &&
+            F41MockAccState::ctor_calls == 1u && F41MockAccState::dtor_calls == 1u,
+            "F41 sample_16_seh writes full 0x180 TileAcc buffer cleanly with all 16 BGRA pixels");
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F15 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F41 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }
