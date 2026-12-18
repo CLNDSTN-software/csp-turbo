@@ -1012,7 +1012,7 @@ public:
         //    (Genuinely empty/erased non-lazy tiles already returned early in step 1 via peek_color_identity == false.)
         TilePageFacts stale{};
         if (try_hit_color_lod_stale(*sd, want_lod, tile, stale)) {
-            stale_tile_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            stale_tile_fallbacks_pass_.fetch_add(1, std::memory_order_relaxed);
             stale.missing_want = true;
             stale.is_opaque    = false;
             return stale;
@@ -1022,7 +1022,7 @@ public:
             const TileXY ct{ static_cast<int16_t>(tile.x >> s), static_cast<int16_t>(tile.y >> s) };
             TilePageFacts anc{};
             if (try_hit_color_lod_stale(*sd, clod, ct, anc)) {
-                stale_tile_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+                stale_tile_fallbacks_pass_.fetch_add(1, std::memory_order_relaxed);
                 anc.shift        = s;
                 anc.missing_want = true;
                 anc.is_opaque    = false;
@@ -1517,6 +1517,13 @@ public:
         return s;
     }
 
+    void reset_compile_stale_fallbacks() noexcept {
+        stale_tile_fallbacks_pass_.store(0ULL, std::memory_order_relaxed);
+    }
+    void commit_compile_stale_fallbacks() noexcept {
+        const uint64_t n = stale_tile_fallbacks_pass_.exchange(0ULL, std::memory_order_relaxed);
+        if (n > 0ULL) stale_tile_fallbacks_.fetch_add(n, std::memory_order_relaxed);
+    }
     uint64_t stale_tile_fallbacks() const noexcept {
         return stale_tile_fallbacks_.load(std::memory_order_relaxed);
     }
@@ -2193,6 +2200,7 @@ private:
 
     PoolStats               stats_{};
     mutable std::atomic<uint64_t> stale_tile_fallbacks_{0};
+    mutable std::atomic<uint64_t> stale_tile_fallbacks_pass_{0};
 };
 
 // ============================================================================
@@ -2617,6 +2625,7 @@ public:
         };
 
         const int64_t tp0 = now_qpc();
+        pool_.reset_compile_stale_fallbacks();
         compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, pre.opt, plan_, parallel_for_fn, &compile_scratch_);
         pre.plan_us = to_us(now_qpc() - tp0);
         if (plan_.has_stale) pre.has_stale = true; // the UI thread must materialize() before display
@@ -2775,6 +2784,7 @@ public:
                 any_missing_content = true;
             }
             note_frame_notes(plan_);
+            pool_.commit_compile_stale_fallbacks();
             out_ok = true;
         };
 
@@ -2789,6 +2799,7 @@ public:
 
         auto run_sub_window = [&](auto&& self_fn, const ViewWindow& sw, bool do_stream, uint32_t budget_ms) -> bool {
             const int64_t tp0 = now_qpc();
+            pool_.reset_compile_stale_fallbacks();
             compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
             plan_acc_qpc += (now_qpc() - tp0);
 
@@ -2807,6 +2818,7 @@ public:
                 if (up_now > 0u && !pool_exhausted) {
                     pool_.rollback_pending_memos();
                     const int64_t tp1 = now_qpc();
+                    pool_.reset_compile_stale_fallbacks();
                     compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                     plan_acc_qpc += (now_qpc() - tp1);
                 }
@@ -2851,6 +2863,7 @@ public:
                 // Recompile after rollback_pending_memos so any tiles uploaded in up_now are bound
                 // and fresh valid memo slots are reserved before executing the 1x1 base tile.
                 const int64_t tp_re = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp_re);
                 if (!plan_.memo_exhausted) {
@@ -2897,6 +2910,7 @@ public:
             if (up_now > 0u && !strip0_pool_exhausted) {
                 pool_.rollback_pending_memos();
                 const int64_t tp1 = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp1);
                 use_prepped_resamples = false;
@@ -2940,6 +2954,7 @@ public:
                 }
             } else if (strip0_pool_exhausted && !plan_.memo_exhausted) {
                 const int64_t tp_re = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, pre.sub_win, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp_re);
                 if (!plan_.memo_exhausted) {
@@ -3113,6 +3128,7 @@ public:
                 any_missing_content = true;
             }
             note_frame_notes(plan_);
+            pool_.commit_compile_stale_fallbacks();
             out_ok = true;
         };
 
@@ -3129,6 +3145,7 @@ public:
         // and bisects Y (half-viewport -> quarter -> row -> tile) if memo OR color pool saturates!
         auto run_sub_window = [&](auto&& self_fn, const ViewWindow& sw, bool do_stream, uint32_t budget_ms) -> bool {
             const int64_t tp0 = now_qpc();
+            pool_.reset_compile_stale_fallbacks();
             compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
             plan_acc_qpc += (now_qpc() - tp0);
 
@@ -3147,6 +3164,7 @@ public:
                 if (up_now > 0u && !pool_exhausted) {
                     pool_.rollback_pending_memos();
                     const int64_t tp1 = now_qpc();
+                    pool_.reset_compile_stale_fallbacks();
                     compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                     plan_acc_qpc += (now_qpc() - tp1);
                 }
@@ -3190,6 +3208,7 @@ public:
             }
             if (pool_exhausted && !plan_.memo_exhausted) {
                 const int64_t tp_re = now_qpc();
+                pool_.reset_compile_stale_fallbacks();
                 compile_frame_parallel(scene, surfaces, sw, pool_, history_, opt, plan_, parallel_for_fn, &compile_scratch_);
                 plan_acc_qpc += (now_qpc() - tp_re);
                 if (!plan_.memo_exhausted) {

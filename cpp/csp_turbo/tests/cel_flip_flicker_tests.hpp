@@ -1149,8 +1149,188 @@ inline int run_cel_flip_flicker_tests() {
         }
     }
 
+    // F26: should_clear_vp_timers_on_space_up keeps timers alive during Space-released-before-LMB drags
+    {
+        chk(!should_clear_vp_timers_on_space_up(true, false, true),
+            "F26 Space up while LMB vp-drag latched keeps timers alive");
+        chk(should_clear_vp_timers_on_space_up(false, false, false),
+            "F26 Space up with nothing held clears timers");
+        chk(!should_clear_vp_timers_on_space_up(false, true, false),
+            "F26 Space up while MMB held keeps timers alive");
+        chk(should_clear_vp_timers_on_space_up(true, false, false),
+            "F26 Space up while non-vp LMB held clears timers");
+    }
+
+    // F27: should_keydown_invalidate_e82_scene filters tool-key auto-repeat while preserving edits/Ctrl shortcuts
+    {
+        chk(!should_keydown_invalidate_e82_scene(VK_SPACE, false, false) &&
+            !should_keydown_invalidate_e82_scene(VK_CONTROL, false, true) &&
+            !should_keydown_invalidate_e82_scene(VK_SHIFT, false, false) &&
+            !should_keydown_invalidate_e82_scene(VK_MENU, false, false),
+            "F27 modifier and Space keys never invalidate E82 scene");
+        chk(should_keydown_invalidate_e82_scene('R', false, false) &&
+            should_keydown_invalidate_e82_scene('Z', false, false) &&
+            should_keydown_invalidate_e82_scene('H', false, false),
+            "F27 initial press of R/Z/H invalidates E82 scene");
+        chk(!should_keydown_invalidate_e82_scene('R', true, false) &&
+            !should_keydown_invalidate_e82_scene('Z', true, false) &&
+            !should_keydown_invalidate_e82_scene('H', true, false),
+            "F27 auto-repeat of held R/Z/H does not thrash E82 scene");
+        chk(should_keydown_invalidate_e82_scene(VK_PRIOR, true, false) &&
+            should_keydown_invalidate_e82_scene(VK_NEXT, true, false) &&
+            should_keydown_invalidate_e82_scene(VK_DELETE, true, false) &&
+            should_keydown_invalidate_e82_scene(VK_LEFT, true, false),
+            "F27 repeatable nav/edit keys invalidate E82 scene");
+        chk(should_keydown_invalidate_e82_scene('Z', true, true),
+            "F27 held Ctrl+Z auto-repeat invalidates E82 scene");
+    }
+
+    // F28: Pointer-tagged 4-way GpuTileEpochTable collision & UI-write isolation
+    {
+        auto* tbl = new GpuTileEpochTable();
+        tbl->add_extra_user();
+        auto* pool = new uint8_t[200000]{};
+        const void* l0_te = &pool[0];
+        const size_t target_set = GpuTileEpochTable::hash_ptr(l0_te) & GpuTileEpochTable::kSeqMask;
+        const void* mip_te = nullptr;
+        const void* ui_te = nullptr;
+        const void* other_te = nullptr;
+        for (size_t i = 1u; i < 200000u; ++i) {
+            const void* cand = &pool[i];
+            if ((GpuTileEpochTable::hash_ptr(cand) & GpuTileEpochTable::kSeqMask) != target_set) continue;
+            if (!mip_te)        mip_te = cand;
+            else if (!ui_te)    ui_te = cand;
+            else if (!other_te) { other_te = cand; break; }
+        }
+        chk(mip_te && ui_te && other_te, "F28 found colliding addresses in same seq_table set");
+        if (mip_te && ui_te && other_te) {
+            tbl->bump(l0_te, true);
+            tbl->bump(ui_te, false);
+            tbl->bump(other_te, true);
+            const uint64_t l0_seq  = tbl->read_write_seq(l0_te);
+            const uint64_t mip_seq = tbl->read_write_seq(mip_te);
+            const uint64_t ui_seq  = tbl->read_write_seq(ui_te);
+            chk(mip_seq == 0ULL && ui_seq == 0ULL && l0_seq > 0ULL &&
+                is_native_mip_write_seq_stale(mip_seq, l0_seq),
+                "F28 tagged 4-way seq_table isolates colliding and UI writes");
+        }
+        tbl->remove_extra_user();
+        delete[] pool;
+        delete tbl;
+    }
+
+    // F29: Headless WARP PagePool::stale_tile_fallbacks counts displayed frames only (no Pass-1 noise)
+    {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* dctx = nullptr;
+        if (HMODULE h11 = LoadLibraryW(L"d3d11.dll")) {
+            if (auto fn_create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(h11, "D3D11CreateDevice"))) {
+                const D3D_FEATURE_LEVEL fls[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+                D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+                if (FAILED(fn_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2u, D3D11_SDK_VERSION, &dev, &got, &dctx))) {
+                    dev = nullptr; dctx = nullptr;
+                }
+            }
+        }
+        if (dev && dctx) {
+            struct PassIsolateSrc final : gp::TileDataSource {
+                uint64_t epoch = 1ULL;
+                bool fail_reads = false;
+                bool peek_color_identity(const gp::SurfaceDesc& sd, gp::Lod, gp::TileXY tile, gp::TileIdentity& out) const noexcept override {
+                    if (tile.x != 0 || tile.y != 0) return false;
+                    out.tb_ptr = static_cast<uintptr_t>(sd.stable_key);
+                    out.epoch  = epoch;
+                    return true;
+                }
+                bool read_color_tile(const gp::SurfaceDesc& sd, gp::Lod lod, gp::TileXY tile, uint32_t* dst, uint32_t stride, gp::TileReadMeta& meta) noexcept override {
+                    if (fail_reads) return false;
+                    if (!peek_color_identity(sd, lod, tile, meta.id)) return false;
+                    for (int y = 0; y < 256; ++y) {
+                        uint32_t* row = dst + static_cast<size_t>(y) * stride;
+                        for (int x = 0; x < 256; ++x) row[x] = 0xFF55BB77u;
+                    }
+                    meta.uniform = false; meta.all_opaque = true; meta.all_empty = false;
+                    return true;
+                }
+                bool peek_mask_identity(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, gp::TileIdentity&) const noexcept override { return false; }
+                bool read_mask_tile(const gp::SurfaceDesc&, gp::Lod, gp::TileXY, uint8_t*, uint32_t, gp::MaskReadMeta&) noexcept override { return false; }
+            } src;
+
+            gp::SurfaceTable tbl{};
+            gp::SurfaceDesc sd{};
+            sd.stable_key = 0xF2901ULL;
+            sd.num_levels = 1u;
+            sd.levels[0].valid = true; sd.levels[0].w = 256; sd.levels[0].h = 256;
+            sd.levels[0].tiles_x = 1; sd.levels[0].tiles_y = 1;
+            sd.bbox_x0 = 0; sd.bbox_y0 = 0; sd.bbox_x1 = 256; sd.bbox_y1 = 256;
+            sd.occ = gp::OccPyramid::from_fn(1, 1, [](int32_t, int32_t) { return true; });
+            const gp::SurfaceId sid = tbl.upsert(sd);
+
+            gp::FrameScene sc{};
+            sc.canvas_w = 256; sc.canvas_h = 256; sc.doc_id = 0xF2902ULL;
+            gp::LayerState paper{}; paper.kind = gp::NodeKind::Paper; paper.paper_bgr = 0x00FFFFFFu; paper.opacity = 256u; paper.layer_id = 1ULL;
+            gp::LayerState layer{}; layer.kind = gp::NodeKind::Raster; layer.color = sid; layer.opacity = 256u; layer.layer_id = 2ULL;
+            sc.layers = { paper, layer };
+
+            gp::EngineVramConfig vram{};
+            vram.caps   = gp::FrameWindowCaps{ 2048, 2048 };
+            vram.lut_mb = 0u;
+            const uint64_t budget = (104ULL << 20) + gp::frame_window_bytes(vram.caps);
+            gp::GpuPlaybackEngine eng;
+            chk(eng.init(dev, dctx, 203ULL, budget, vram), "F29 WARP eng init");
+            const gp::ViewWindow win{ gp::Lod{ 0u }, 256, 256, gp::TileXY{ 0, 0 }, gp::TileXY{ 1, 1 } };
+            const gp::CompileOptions opt{ true, false, false, false };
+            auto seq = [](size_t n, auto&& fn) { for (size_t i = 0; i < n; ++i) fn(i); };
+
+            const auto r1 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r1.ok && r1.exact && eng.stale_tile_fallbacks() == 0ULL,
+                "F29 Frame 1 uploads epoch 1 with stale_tile_fallbacks == 0");
+
+            src.epoch = 2ULL;
+            src.fail_reads = false;
+            const auto r2 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r2.ok && r2.exact && eng.stale_tile_fallbacks() == 0ULL,
+                "F29 Frame 2 Pass-1 stale replaced by Pass-2 keeps stale_tile_fallbacks == 0");
+
+            src.epoch = 3ULL;
+            src.fail_reads = true;
+            const auto r3 = eng.render(sc, tbl, win, src, 100u, opt, true, seq);
+            chk(r3.ok && !r3.exact && eng.stale_tile_fallbacks() > 0ULL,
+                "F29 Frame 3 displayed stale fallback increments stale_tile_fallbacks");
+
+            eng.release_all();
+            dctx->Release();
+            dev->Release();
+        } else {
+            std::printf("  [SKIP] F29 stale pass isolation test: no D3D11 WARP device\n");
+        }
+    }
+
+    // F30: classify_window_overlay_line_capture handles strict, expanded intersecting, and outside-viewport clips
+    {
+        int32_t out[4]{};
+        const auto c1 = classify_window_overlay_line_capture(
+            524, 116, 3356, 1902, 524, 116, 3356, 1902,
+            600.0f, 200.0f, 900.0f, 500.0f, 2, out);
+        chk(c1 == WinOverlayLineCapture::CaptureAndSwallow,
+            "F30 strict inside clip captures and swallows");
+
+        const auto c2 = classify_window_overlay_line_capture(
+            509, 81, 3356, 1902, 524, 116, 3356, 1902,
+            600.0f, 200.0f, 900.0f, 500.0f, 2, out);
+        chk(c2 == WinOverlayLineCapture::CaptureAndPassThrough &&
+            out[0] == 524 && out[1] == 116 && out[2] == 3356 && out[3] == 1902,
+            "F30 expanded clip with viewport line captures clamped rect and passes through");
+
+        const auto c3 = classify_window_overlay_line_capture(
+            509, 81, 3356, 1902, 524, 116, 3356, 1902,
+            510.0f, 200.0f, 520.0f, 200.0f, 1, out);
+        chk(c3 == WinOverlayLineCapture::PassThroughOnly,
+            "F30 expanded clip with ruler tick outside viewport passes through only");
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F25 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F30 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }

@@ -832,6 +832,84 @@ inline constexpr bool is_native_mip_write_seq_stale(
     return max_child_write_seq != 0ULL && max_child_write_seq > mip_write_seq;
 }
 
+inline constexpr bool should_clear_vp_timers_on_space_up(
+    bool lmb_down,
+    bool mmb_down,
+    bool vp_drag_lmb_hold
+) noexcept {
+    return !mmb_down && !(lmb_down && vp_drag_lmb_hold);
+}
+
+inline constexpr bool should_keydown_invalidate_e82_scene(
+    uint32_t vk,
+    bool     is_auto_repeat,
+    bool     ctrl_down
+) noexcept {
+    if (vk == VK_SPACE || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+        vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+        vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) {
+        return false;
+    }
+    if (!is_auto_repeat || ctrl_down) return true;
+    switch (vk) {
+        case VK_PRIOR:
+        case VK_NEXT:
+        case VK_LEFT:
+        case VK_RIGHT:
+        case VK_UP:
+        case VK_DOWN:
+        case VK_BACK:
+        case VK_DELETE:
+        case VK_OEM_COMMA:
+        case VK_OEM_PERIOD:
+        case VK_ADD:
+        case VK_SUBTRACT:
+        case VK_OEM_PLUS:
+        case VK_OEM_MINUS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+enum class WinOverlayLineCapture : uint8_t {
+    PassThroughOnly      = 0,
+    CaptureAndSwallow    = 1,
+    CaptureAndPassThrough = 2
+};
+
+inline WinOverlayLineCapture classify_window_overlay_line_capture(
+    int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1,
+    int32_t vx0, int32_t vy0, int32_t vx1, int32_t vy1,
+    float x0, float y0, float x1, float y1, int32_t thickness,
+    int32_t out_clamped[4]
+) noexcept {
+    if (cx0 >= vx0 && cy0 >= vy0 && cx1 <= vx1 && cy1 <= vy1) {
+        out_clamped[0] = cx0;
+        out_clamped[1] = cy0;
+        out_clamped[2] = cx1;
+        out_clamped[3] = cy1;
+        return WinOverlayLineCapture::CaptureAndSwallow;
+    }
+    out_clamped[0] = std::max<int32_t>(cx0, vx0);
+    out_clamped[1] = std::max<int32_t>(cy0, vy0);
+    out_clamped[2] = std::min<int32_t>(cx1, vx1);
+    out_clamped[3] = std::min<int32_t>(cy1, vy1);
+    if (out_clamped[2] <= out_clamped[0] || out_clamped[3] <= out_clamped[1]) {
+        return WinOverlayLineCapture::PassThroughOnly;
+    }
+    const int32_t pad = std::max<int32_t>(1, thickness);
+    const int32_t lx0 = static_cast<int32_t>(std::floor(std::min(x0, x1))) - pad;
+    const int32_t ly0 = static_cast<int32_t>(std::floor(std::min(y0, y1))) - pad;
+    const int32_t lx1 = static_cast<int32_t>(std::ceil(std::max(x0, x1))) + pad;
+    const int32_t ly1 = static_cast<int32_t>(std::ceil(std::max(y0, y1))) + pad;
+    if (lx1 <= out_clamped[0] || lx0 >= out_clamped[2] ||
+        ly1 <= out_clamped[1] || ly0 >= out_clamped[3]) {
+        return WinOverlayLineCapture::PassThroughOnly;
+    }
+    return WinOverlayLineCapture::CaptureAndPassThrough;
+}
+
 // 5. Issue #113: pure CSP 5.2.1.0 ancestor-keyframe propagation & leaf lowering resolver.
 //    Verified against CSP 5.2.1.0 disassembly (0x1425FD800 -> 0x1423C8160, 0x1423C9910, 0x1424F71D0):
 //    - CSP has NO folder-level transform step in its compositor; instead every descendant of an
@@ -2167,7 +2245,6 @@ private:
         uint64_t max_child_seq = 0ULL;
         for (int32_t ly = by0; ly < by1; ++ly) {
             for (int32_t lx = bx0; lx < bx1; ++lx) {
-                if (!sd.tile_occupied_at_lod(check_k, lx, ly)) continue;
                 const uint8_t* child_te = te_beg + static_cast<size_t>(ly * tx_n + lx) * 0x48u;
                 const uint64_t cseq = epoch_tbl_->read_write_seq(child_te);
                 if (cseq > max_child_seq) max_child_seq = cseq;
@@ -2418,11 +2495,13 @@ private:
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
                 const int32_t dx_base = (lx - bx0) * sub;
-                downsample_one_l0_color_tile_seh(
-                    te, abpp, rbpp, bit1, step, sub, area, half_area,
-                    dst_bgra + static_cast<size_t>(dy_base) * dst_stride_px + dx_base,
-                    dst_stride_px
-                );
+                if (!downsample_one_l0_color_tile_seh(
+                        te, abpp, rbpp, bit1, step, sub, area, half_area,
+                        dst_bgra + static_cast<size_t>(dy_base) * dst_stride_px + dx_base,
+                        dst_stride_px
+                    )) {
+                    return false;
+                }
             }
         }
         return true;
@@ -2578,11 +2657,13 @@ private:
                 const uint8_t* te = te_beg + static_cast<size_t>(ly * tx0_n + lx) * 0x48u;
                 uintptr_t tb = 0u, ctrl = 0u; uint32_t sig = 0u; bool clean = false;
                 if (!read_te_header_seh(te, tb, ctrl, sig, clean) || tb == 0u) continue;
-                downsample_one_l0_mask_tile_seh(
-                    te, bit1, step, sub, area, half_area,
-                    dst_a8 + static_cast<size_t>(dy_base) * dst_stride + (lx - bx0) * sub,
-                    dst_stride
-                );
+                if (!downsample_one_l0_mask_tile_seh(
+                        te, bit1, step, sub, area, half_area,
+                        dst_a8 + static_cast<size_t>(dy_base) * dst_stride + (lx - bx0) * sub,
+                        dst_stride
+                    )) {
+                    return false;
+                }
             }
         }
         return true;
