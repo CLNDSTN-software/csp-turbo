@@ -25,6 +25,7 @@
 #include "../src/d3d11_flip_presenter.hpp"
 #include "../src/composition_host.hpp"
 #include "../src/timeline_gpu/timeline_gpu.hpp"
+#include "../src/anim_preview_turbo.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -1329,8 +1330,90 @@ inline int run_cel_flip_flicker_tests() {
             "F30 expanded clip with ruler tick outside viewport passes through only");
     }
 
+    // F31: should_abort_settle_on_scope_change catches panel expand/collapse shifts (>2 px)
+    {
+        const D3D11FlipRect mounted{ 313, 81, 3356, 1872 };
+        const D3D11FlipRect same_jitter{ 315, 81, 3354, 1872 };
+        const D3D11FlipRect shrunk{ 509, 81, 3356, 1872 };
+        const D3D11FlipRect empty_rc{};
+        chk(!should_abort_settle_on_scope_change(mounted, mounted), "F31 identical scope does not abort settle");
+        chk(!should_abort_settle_on_scope_change(mounted, same_jitter), "F31 <=2px jitter does not abort settle");
+        chk(should_abort_settle_on_scope_change(mounted, shrunk), "F31 panel expand x0 313->509 aborts settle");
+        chk(!should_abort_settle_on_scope_change(mounted, empty_rc), "F31 empty clip does not abort settle");
+    }
+
+    // F32: should_defer_mounted_lease_reshape defers reshape only while PlaybackLease is mounted
+    {
+        chk(D3D11FlipPresenter::should_defer_mounted_lease_reshape(true, true, true),
+            "F32 mounted PlaybackLease with geometry change defers reshape");
+        chk(!D3D11FlipPresenter::should_defer_mounted_lease_reshape(true, false, true),
+            "F32 unmounted PlaybackLease reshapes immediately");
+        chk(!D3D11FlipPresenter::should_defer_mounted_lease_reshape(false, true, true),
+            "F32 ViewportFlip reshapes immediately");
+        chk(!D3D11FlipPresenter::should_defer_mounted_lease_reshape(true, true, false),
+            "F32 unchanged geometry does not defer reshape");
+    }
+
+    // F33: should_check_l0_for_native_mip bounds L0 scans & GpuTileEpochTable tracks seq_evictions
+    {
+        chk(!should_check_l0_for_native_mip(0u, 1), "F33 lk=0 skips L0 check");
+        chk(should_check_l0_for_native_mip(1u, 4), "F33 lk=1 valid span checks L0");
+        chk(should_check_l0_for_native_mip(4u, 256), "F33 lk=4 span=256 checks L0");
+        chk(!should_check_l0_for_native_mip(7u, 16384), "F33 huge span>4096 conservatively rejects native mip");
+
+        auto* tbl = new GpuTileEpochTable();
+        tbl->active.store(true, std::memory_order_release);
+        const uintptr_t base = 0x10000000ULL;
+        const size_t target_set = GpuTileEpochTable::hash_ptr(reinterpret_cast<const void*>(base)) & GpuTileEpochTable::kSeqMask;
+        const void* ptrs[5]{ reinterpret_cast<const void*>(base), nullptr, nullptr, nullptr, nullptr };
+        size_t found = 1u;
+        for (size_t step = 1u; step < 500000u && found < 5u; ++step) {
+            const void* cand = reinterpret_cast<const void*>(base + step * 72u);
+            if ((GpuTileEpochTable::hash_ptr(cand) & GpuTileEpochTable::kSeqMask) == target_set) {
+                ptrs[found++] = cand;
+            }
+        }
+        chk(found == 5u, "F33 found 5 colliding addresses in same 4-way set");
+        if (found == 5u) {
+            for (size_t i = 0u; i < 4u; ++i) tbl->bump(ptrs[i], true);
+            chk(tbl->seq_evictions.load(std::memory_order_relaxed) == 0ULL,
+                "F33 first 4 distinct entries fit without eviction");
+            tbl->bump(ptrs[4], true);
+            chk(tbl->seq_evictions.load(std::memory_order_relaxed) == 1ULL,
+                "F33 5th distinct entry in same 4-way set increments seq_evictions");
+        }
+        delete tbl;
+    }
+
+    // F34: ScreenBlitMtEngine::can_diff_scan_for_clip_type allows diff-scan only on SIMPLEREGION
+    {
+        chk(ScreenBlitMtEngine::can_diff_scan_for_clip_type(SIMPLEREGION),
+            "F34 SIMPLEREGION allows diff-scan");
+        chk(!ScreenBlitMtEngine::can_diff_scan_for_clip_type(COMPLEXREGION),
+            "F34 COMPLEXREGION bypasses diff-scan");
+        chk(!ScreenBlitMtEngine::can_diff_scan_for_clip_type(NULLREGION),
+            "F34 NULLREGION bypasses diff-scan");
+        chk(!ScreenBlitMtEngine::can_diff_scan_for_clip_type(ERROR),
+            "F34 ERROR bypasses diff-scan");
+    }
+
+    // F35: should_preserve_active_playback_lease_on_reentry rejects small dirty rect when vp_matrix_moved
+    {
+        GpuViewportFrameParams vp{};
+        vp.active = true;
+        vp.is_playback_lease = true;
+        vp.clip_x0 = 313; vp.clip_y0 = 81; vp.clip_x1 = 3356; vp.clip_y1 = 1872;
+        const int32_t tiny_dirty[4]{ 600, 300, 700, 400 };
+        chk(!should_preserve_active_playback_lease_on_reentry(
+                true, true, true, true, 7ULL, 7ULL, 3ULL, 3ULL, tiny_dirty, vp),
+            "F35 vp_matrix_moved on tiny dirty rect invalidates preserved lease");
+        chk(should_preserve_active_playback_lease_on_reentry(
+                true, true, true, false, 7ULL, 7ULL, 3ULL, 3ULL, tiny_dirty, vp),
+            "F35 unchanged transform on tiny dirty rect still preserves lease");
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F30 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F35 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }

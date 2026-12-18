@@ -562,6 +562,7 @@ struct GpuTileEpochTable {
     std::atomic<uint64_t> buckets[kBuckets]{};
     SeqEntry              seq_table[kSeqSets][kSeqWays]{};
     std::atomic<uint64_t> global_write_seq{0};
+    std::atomic<uint64_t> seq_evictions{0};
     std::atomic<bool>     active{false};
     std::atomic<int32_t>  extra_users{0};
 
@@ -609,6 +610,9 @@ struct GpuTileEpochTable {
         seq_table[set][victim].seq.store(0ULL, std::memory_order_relaxed);
         seq_table[set][victim].tag.store(ptr, std::memory_order_release);
         seq_table[set][victim].seq.store(seq, std::memory_order_release);
+        if (min_seq != 0ULL) {
+            seq_evictions.fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 
     __forceinline uint64_t read(const void* te) const noexcept {
@@ -724,6 +728,9 @@ public:
     // Called from detour_tile_unlock_write BEFORE releasing CSP's per-tile lock!
     __forceinline void on_tile_unlock_write(const void* te, bool record_write_seq = true) noexcept {
         epoch_table.bump(te, record_write_seq);
+    }
+    uint64_t seq_evictions() const noexcept {
+        return epoch_table.seq_evictions.load(std::memory_order_relaxed);
     }
 
     void configure(int32_t adapter_idx, int32_t vram_budget_mb) noexcept {
