@@ -242,6 +242,21 @@ inline bool can_present_e82_playback_lease(
 
 // 2b. Settle coverage guards (Issue #111): never advance SettlePaint -> SettleBlit or detach
 //     DirectComposition PlaybackLease on a partial dirty_cli_rect or non-canvas/partial ScreenBlit.
+inline bool should_abort_settle_on_scope_change(
+    const D3D11FlipRect& mounted_sc,
+    const D3D11FlipRect& cur_vp_clip
+) noexcept {
+    if (mounted_sc.empty() || cur_vp_clip.empty()) return false;
+    return (std::abs(mounted_sc.x0 - cur_vp_clip.x0) > 2) ||
+           (std::abs(mounted_sc.y0 - cur_vp_clip.y0) > 2) ||
+           (std::abs(mounted_sc.x1 - cur_vp_clip.x1) > 2) ||
+           (std::abs(mounted_sc.y1 - cur_vp_clip.y1) > 2);
+}
+
+inline bool should_check_l0_for_native_mip(uint8_t lk, int32_t l0_span_tiles) noexcept {
+    return (lk >= 1u) && (l0_span_tiles > 0) && (l0_span_tiles <= 4096);
+}
+
 inline bool is_e82_full_settle_paint(
     const int32_t        eff_cli_rc[4],
     const D3D11FlipRect& scope_rc
@@ -1468,6 +1483,15 @@ struct GpuPlaybackTelemetry {
     std::atomic<uint64_t> settle_tail_reengage_blocked{0};
     std::atomic<uint64_t> brush_down_lease_settles{0};
     std::atomic<uint64_t> pan_brush_commit_defers{0};
+    std::atomic<uint64_t> diag_settle_scope_moved{0};
+    std::atomic<uint64_t> diag_settle_ceiling{0};
+    std::atomic<uint64_t> diag_settle_ms_max{0};
+    std::atomic<uint64_t> diag_settle_mip_stale{0};
+    std::atomic<uint64_t> diag_mip_lk4{0};
+    std::atomic<uint64_t> diag_uw_tlrf_doc{0};
+    std::atomic<uint64_t> diag_rp_xform_changed{0};
+    std::atomic<uint64_t> diag_rw_fallback{0};
+    std::atomic<uint64_t> diag_e71_complex_bypass{0};
 };
 
 // ============================================================================
@@ -1796,6 +1820,7 @@ public:
     // Pillar 3: lazy_tile_clean for the renderer (re-commit of ensured pose tiles, last_rendered_final_).
     bool lazy_tile_clean_pub(const gp::SurfaceDesc& sd, uint8_t lk, gp::TileXY tile) const noexcept { return lazy_tile_clean(sd, lk, tile); }
     uint64_t mip_l0_stale_rejects() const noexcept { return mip_l0_stale_rejects_.load(std::memory_order_relaxed); }
+    uint64_t mip_lk4_checks() const noexcept { return mip_lk4_checks_.load(std::memory_order_relaxed); }
 
     static bool read_offscreen_grid_seh(
         const void*     off_ptr,
@@ -2228,20 +2253,25 @@ private:
         bool                   count_reject
     ) const noexcept {
         if (lk == 0u || !epoch_tbl_ || !mip_te || !sd.levels[0].valid || !sd.levels[0].offscreen) return true;
+        if (lk >= 4u) {
+            mip_lk4_checks_.fetch_add(1ULL, std::memory_order_relaxed);
+        }
         const uint64_t mip_seq = epoch_tbl_->read_write_seq(mip_te);
-        const uint8_t check_k = (lk <= 3u) ? 0u : static_cast<uint8_t>(lk - 1u);
-        if (check_k > 0u && (!sd.levels[check_k].valid || !sd.levels[check_k].offscreen)) return false;
         int32_t w, h, tx_n, ty_n, abpp, rbpp, bit1, df;
         const uint8_t* te_beg = nullptr;
         size_t n_tiles = 0u;
-        if (!read_offscreen_grid_seh(sd.levels[check_k].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
+        if (!read_offscreen_grid_seh(sd.levels[0].offscreen, w, h, tx_n, ty_n, abpp, rbpp, bit1, df, te_beg, n_tiles)) {
             return false;
         }
-        const int32_t s = 1 << (lk - check_k);
+        const int32_t s = 1 << lk;
         const int32_t bx0 = tile.x * s;
         const int32_t by0 = tile.y * s;
         const int32_t bx1 = std::min<int32_t>(tx_n, bx0 + s);
         const int32_t by1 = std::min<int32_t>(ty_n, by0 + s);
+        const int64_t span = static_cast<int64_t>(bx1 - bx0) * static_cast<int64_t>(by1 - by0);
+        if (!should_check_l0_for_native_mip(lk, static_cast<int32_t>(std::min<int64_t>(span, INT32_MAX)))) {
+            return false;
+        }
         uint64_t max_child_seq = 0ULL;
         for (int32_t ly = by0; ly < by1; ++ly) {
             for (int32_t lx = bx0; lx < bx1; ++lx) {
@@ -2745,6 +2775,7 @@ private:
     TeUnlockReadFn           fn_te_unlock_read_ = nullptr;
     const GpuTileEpochTable* epoch_tbl_         = nullptr;
     mutable std::atomic<uint64_t> mip_l0_stale_rejects_{0};
+    mutable std::atomic<uint64_t> mip_lk4_checks_{0};
     struct EnsuredRect {
         uint64_t key = 0ULL;
         uint8_t  lod = 0u;
@@ -5499,9 +5530,16 @@ public:
         }
 
         const bool from_fb = pending_settle_from_fallback_;
+        const bool from_ceiling = pending_settle_from_ceiling_;
         const bool repaint = pending_settle_repaint_;
+        const uint64_t settle_dur_ms =
+            (stop_stamp_ms_ > 0ULL && now_ms >= stop_stamp_ms_) ? (now_ms - stop_stamp_ms_) : 0ULL;
+        uint64_t prev_max = stats.diag_settle_ms_max.load(std::memory_order_relaxed);
+        while (settle_dur_ms > prev_max &&
+               !stats.diag_settle_ms_max.compare_exchange_weak(prev_max, settle_dur_ms, std::memory_order_relaxed)) {}
         clear_pending_settle_latch(/*count_cancel=*/false);
         pending_settle_from_fallback_ = false;
+        pending_settle_from_ceiling_  = false;
         pending_settle_repaint_       = false;
         force_settle_reinv_sent_      = false;
         expected_settle_off_          = nullptr;
@@ -5519,8 +5557,14 @@ public:
             presenter.park_playback_lease();
         }
         stats.settle_latch_ok.fetch_add(1, std::memory_order_relaxed);
-        if (from_fb) stats.settle_detaches_fallback.fetch_add(1, std::memory_order_relaxed);
-        else         stats.settle_detaches_clean.fetch_add(1, std::memory_order_relaxed);
+        if (from_ceiling) {
+            stats.settle_detaches_timeout.fetch_add(1, std::memory_order_relaxed);
+            stats.diag_settle_ceiling.fetch_add(1, std::memory_order_relaxed);
+        } else if (from_fb) {
+            stats.settle_detaches_fallback.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            stats.settle_detaches_clean.fetch_add(1, std::memory_order_relaxed);
+        }
         return true;
     }
 
@@ -5717,6 +5761,7 @@ public:
 
     uint64_t stale_tile_fallbacks() const noexcept { return engine_.stale_tile_fallbacks(); }
     uint64_t mip_l0_stale_rejects() const noexcept { return tile_src_.mip_l0_stale_rejects(); }
+    uint64_t mip_lk4_checks() const noexcept { return tile_src_.mip_lk4_checks(); }
 
     void set_csp_mem_state(uint64_t mem_limit_bytes, uint64_t priv_usage_bytes) noexcept {
         csp_mem_limit_bytes_.store(mem_limit_bytes, std::memory_order_relaxed);
@@ -5825,6 +5870,7 @@ public:
         stats.reuse_miss_mask.store(0u, std::memory_order_relaxed);
         first_frame_recorded_ = false;
         session_fallback_doc_ = 0ULL;
+        session_start_mip_l0s_ = mip_l0_stale_rejects();
         gp::SessionEffects eff{};
         session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartEligible, eff);
         session_.doc_id = reinterpret_cast<uint64_t>(model);
@@ -6132,6 +6178,35 @@ public:
                 return PaintVerdict::FallbackStock;
             }
             const D3D11FlipRect sc = resolve_settle_scope();
+            const D3D11FlipRect cur_sc{ snap.vp.clip_x0, snap.vp.clip_y0, snap.vp.clip_x1, snap.vp.clip_y1 };
+            if (snap.settle_geom_valid && snap.is_main_view && should_abort_settle_on_scope_change(sc, cur_sc)) {
+                stats.diag_settle_scope_moved.fetch_add(1ULL, std::memory_order_relaxed);
+                clear_pending_settle_latch(/*count_cancel=*/false);
+                pending_settle_from_fallback_ = false;
+                pending_settle_from_ceiling_  = false;
+                pending_settle_repaint_       = false;
+                force_settle_reinv_sent_      = false;
+                expected_settle_off_          = nullptr;
+                session_fallback_doc_         = 0ULL;
+                gp::SessionEffects eff{};
+                session_ = gp::reduce_session(session_, gp::SessionEvent::SettleBlitDone, eff);
+                stats.last_phase.store(static_cast<uint32_t>(session_.phase), std::memory_order_relaxed);
+                canon_settle();
+                clear_lazy_session_state();
+                const D3D11FlipRect u{
+                    std::min<int32_t>(sc.x0, cur_sc.x0),
+                    std::min<int32_t>(sc.y0, cur_sc.y0),
+                    std::max<int32_t>(sc.x1, cur_sc.x1),
+                    std::max<int32_t>(sc.y1, cur_sc.y1)
+                };
+                HWND h = presenter.active_hwnd();
+                presenter.detach(D3D11FlipPresenter::AttachOwner::PlaybackLease, true);
+                if (h && IsWindow(h) && !u.empty()) {
+                    invalidate_canvas_window(h, u);
+                }
+                stats.settle_detaches_fallback.fetch_add(1, std::memory_order_relaxed);
+                return PaintVerdict::FallbackStock;
+            }
             if (snap.settle_geom_valid && snap.is_main_view && is_e82_full_settle_paint(snap.eff_cli_rc, sc)) {
                 if (session_.phase == gp::SessionPhase::SettlePaint) {
                     gp::SessionEffects eff{};
@@ -6255,6 +6330,7 @@ public:
                 LARGE_INTEGER q0{}; QueryPerformanceCounter(&q0);
                 play_start_qpc_.store(static_cast<uint64_t>(q0.QuadPart), std::memory_order_release);
                 first_frame_recorded_ = false;
+                session_start_mip_l0s_ = mip_l0_stale_rejects();
             }
             gp::SessionEffects eff{};
             session_ = gp::reduce_session(session_, gp::SessionEvent::PlayStartEligible, eff);
@@ -6856,7 +6932,11 @@ public:
         if (io_expect_settle_blit) {
             if (is_e82_covering_settle_blit(blit_hwnd, presenter.active_hwnd(), offscreen, expected_settle_off_, has_blit_rc, blit_rc, sc)) {
                 io_expect_settle_blit = false;
+                if (mip_l0_stale_rejects() > session_start_mip_l0s_) {
+                    stats.diag_settle_mip_stale.fetch_add(1ULL, std::memory_order_relaxed);
+                }
                 // Issue #111 P0: defer detach until AFTER EndPaint + GdiFlush() + DwmFlush()!
+                pending_settle_from_ceiling_ = false;
                 pending_settle_repaint_ = false;
                 pending_settle_detach_.store(true, std::memory_order_release);
                 if (blit_hwnd && IsWindow(blit_hwnd)) {
@@ -6871,6 +6951,7 @@ public:
             const uint64_t elapsed = (now_ms >= stop_stamp_ms_) ? (now_ms - stop_stamp_ms_) : 0ULL;
             if (elapsed >= 1500ULL) {
                 // Emergency ceiling: never leave the DComp overlay stuck forever if CSP stopped painting.
+                pending_settle_from_ceiling_ = true;
                 pending_settle_repaint_ = true;
                 pending_settle_detach_.store(true, std::memory_order_release);
                 if (blit_hwnd && IsWindow(blit_hwnd)) {
@@ -8910,6 +8991,8 @@ private:
     TIMERPROC             settle_latch_timer_proc_      = nullptr;
     bool                  pending_settle_repaint_       = false;
     bool                  pending_settle_from_fallback_ = false;
+    bool                  pending_settle_from_ceiling_  = false;
+    uint64_t              session_start_mip_l0s_        = 0ULL;
     bool                  in_timeout_redraw_            = false;
     const void*           expected_settle_off_          = nullptr;
 
@@ -8930,6 +9013,7 @@ private:
             stats.settle_latch_cancelled.fetch_add(1, std::memory_order_relaxed);
         }
         settle_latch_.reset();
+        pending_settle_from_ceiling_ = false;
         pending_settle_detach_.store(false, std::memory_order_release);
     }
 

@@ -1516,8 +1516,12 @@ public:
             } else if (!csp_dirty_covers) {
                 bypass_reason = 2;
             } else if (!clip_is_valid || !st.last_clip_valid ||
+                       clip_type != SIMPLEREGION ||
                        !EqualRect(&cur_clip_rc, &st.last_clip_rc) ||
                        child_clip_hash != st.last_child_clip_hash) {
+                if (clip_type == COMPLEXREGION) {
+                    complex_clip_bypasses_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
                 bypass_reason = 3;
             } else if (GetForegroundWindow() != hwnd) {
                 bypass_reason = 5;
@@ -1784,7 +1788,15 @@ public:
         return true;
     }
 
+    static inline bool can_diff_scan_for_clip_type(int clip_type) noexcept {
+        return clip_type == SIMPLEREGION;
+    }
+    uint64_t complex_clip_bypasses() const noexcept {
+        return complex_clip_bypasses_.load(std::memory_order_relaxed);
+    }
+
 private:
+    mutable std::atomic<uint64_t> complex_clip_bypasses_{0};
     using OffIntFn  = int32_t(__fastcall*)(void* offscreen);
     using AccCtorFn = void(__fastcall*)(void* acc, void* offscreen);
     using AccDtorFn = void(__fastcall*)(void* acc);

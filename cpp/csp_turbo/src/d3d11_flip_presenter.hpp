@@ -1636,6 +1636,14 @@ public:
     uint64_t first_mount_gpu_waits_count() const noexcept { return first_mount_gpu_waits_.load(std::memory_order_relaxed); }
     uint64_t ov_drop_slot_count()          const noexcept { return ov_drop_slot_.load(std::memory_order_relaxed); }
     uint64_t ov_drop_clip_count()          const noexcept { return ov_drop_clip_.load(std::memory_order_relaxed); }
+    static bool should_defer_mounted_lease_reshape(
+        bool is_playback_lease, bool lease_mounted, bool geom_or_size_changed
+    ) noexcept {
+        return is_playback_lease && lease_mounted && geom_or_size_changed;
+    }
+    uint64_t diag_reshape_while_mounted() const noexcept {
+        return diag_reshape_while_mounted_.load(std::memory_order_relaxed);
+    }
     bool     has_warm_playback_swapchain() const noexcept { return warm_pl_sc_ != nullptr; }
     void     mark_warm_playback_swapchain_stale() noexcept { if (warm_pl_sc_) warm_pl_stale_ = true; }
 
@@ -1757,6 +1765,7 @@ public:
         HWND old_h = active_hwnd_.exchange(nullptr, std::memory_order_acq_rel);
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
+        pending_lease_reshape_ = false;
         last_pl_key_valid_ = false;
         const bool     had_state    = last_pl_state_valid_;
         const uint64_t parked_cg    = last_pl_content_gen_;
@@ -1823,6 +1832,7 @@ public:
         const D3D11FlipRect old_scope = scope_rc_;
         attach_owner_.store(AttachOwner::None, std::memory_order_release);
         scope_rc_ = D3D11FlipRect{};
+        pending_lease_reshape_ = false;
         last_pl_key_valid_ = false;
         last_pl_state_valid_ = false;
         // Engine 83 PR 1 (P0-3): unmount ONLY CompositionLayer::Canvas. The shared IDCompositionDevice, every
@@ -2013,7 +2023,8 @@ public:
         // burns a ~16.7 ms limiter slot on the UI thread. The DComp visual keeps showing the identical pixels.
         const uint64_t pl_key = playback_lease_frame_key(hwnd, scope_rc, p, swap_chain_, recorded_lines_, recorded_rects_,
                                                          recorded_texts_);
-        if (can_skip_identical_lease_present(skip_identical, p.render_seq, last_pl_key_valid_, last_pl_key_, pl_key,
+        if (!pending_lease_reshape_ &&
+            can_skip_identical_lease_present(skip_identical, p.render_seq, last_pl_key_valid_, last_pl_key_, pl_key,
                                              canvas_lease_.mounted())) {
             begin_gpu_vp_overlay_capture();
             identical_present_skips_.fetch_add(1, std::memory_order_relaxed);
@@ -2047,18 +2058,23 @@ public:
         back_buf->Release();
 
         const bool first_mount = !canvas_lease_.mounted();
-        if (first_mount) {
+        const bool need_sync_reshape = pending_lease_reshape_;
+        if (first_mount || need_sync_reshape) {
             wait_first_mount_gpu_ready();
         }
         DXGI_PRESENT_PARAMETERS pp{};
         HRESULT hr_pres = swap_chain_->Present1(0u, 0u, &pp);
-        if (SUCCEEDED(hr_pres) && first_mount && ctx_) {
+        if (SUCCEEDED(hr_pres) && (first_mount || need_sync_reshape) && ctx_) {
             // Ensure Present1 reaches WDDM before CompositionHost::mount_slot() AddVisual+Commit exposes it to DWM.
             ctx_->Flush();
         }
         if (!on_canvas_presented(hr_pres)) {
             detach(AttachOwner::PlaybackLease, true);
             return false;
+        }
+        if (pending_lease_reshape_) {
+            canvas_lease_.reshape(pending_lease_place_, &pending_lease_place_, 1u);
+            pending_lease_reshape_ = false;
         }
         last_pl_key_          = pl_key;   // on_canvas_presented cleared it; this frame is now what the swapchain shows
         last_pl_key_valid_    = true;
@@ -4697,7 +4713,14 @@ private:
             if (req_w == swap_w_ && req_h == swap_h_ && tex_mirror_ && (!need_gdi_staging || upload_tex_[0])) {
                 if (pos_changed) {
                     scope_rc_ = req_scope;
-                    canvas_lease_.reshape(place, &place, 1u);
+                    last_pl_key_valid_ = false;
+                    if (should_defer_mounted_lease_reshape(owner == AttachOwner::PlaybackLease, canvas_lease_.mounted(), true)) {
+                        pending_lease_reshape_ = true;
+                        pending_lease_place_ = place;
+                        diag_reshape_while_mounted_.fetch_add(1ULL, std::memory_order_relaxed);
+                    } else {
+                        canvas_lease_.reshape(place, &place, 1u);
+                    }
                 }
                 return true;
             }
@@ -4726,7 +4749,14 @@ private:
                 return false;
             }
             scope_rc_ = (owner == AttachOwner::PlaybackLease) ? req_scope : D3D11FlipRect{};
-            canvas_lease_.reshape(place, &place, 1u);
+            last_pl_key_valid_ = false;
+            if (should_defer_mounted_lease_reshape(owner == AttachOwner::PlaybackLease, canvas_lease_.mounted(), true)) {
+                pending_lease_reshape_ = true;
+                pending_lease_place_ = place;
+                diag_reshape_while_mounted_.fetch_add(1ULL, std::memory_order_relaxed);
+            } else {
+                canvas_lease_.reshape(place, &place, 1u);
+            }
             return true;
         }
 
@@ -5016,6 +5046,9 @@ private:
     bool                 prev_full_canvas_overlay_ = false;
     D3D11FlipRect        last_gpu_vp_up_{};
     D3D11FlipRect        scope_rc_{};
+    bool                 pending_lease_reshape_ = false;
+    RECT                 pending_lease_place_{};
+    std::atomic<uint64_t> diag_reshape_while_mounted_{0};
     uint64_t             dedicated_vram_bytes_ = 0ULL;
     uint64_t             last_dump_check_ms_ = 0ULL;
 
