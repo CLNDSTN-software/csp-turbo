@@ -2767,7 +2767,10 @@ static int run_v22_kernel_parity_tests() {
                 "CREATE TABLE MipmapInfo(MainId INTEGER PRIMARY KEY, _PW_ID INTEGER, CanvasId INTEGER, LayerId INTEGER, ThisScale REAL, Offscreen INTEGER, NextIndex INTEGER);"
                 "CREATE TABLE Mipmap(MainId INTEGER PRIMARY KEY, _PW_ID INTEGER, CanvasId INTEGER, LayerId INTEGER, MipmapCount INTEGER, BaseMipmapInfo INTEGER);"
                 "CREATE TABLE TimeLine(MainId INTEGER PRIMARY KEY, TargetLayer INTEGER);"
-                "CREATE TABLE Layer(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerName TEXT, LayerType INTEGER, LayerLock INTEGER, LayerClip INTEGER, LayerMasking INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderOffscrOffsetX INTEGER, LayerRenderOffscrOffsetY INTEGER, LayerMaskOffsetX INTEGER, LayerMaskOffsetY INTEGER, LayerMaskOffscrOffsetX INTEGER, LayerMaskOffscrOffsetY INTEGER, LayerOpacity INTEGER, LayerComposite INTEGER, LayerUsePaletteColor INTEGER, LayerNoticeablePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, LayerFolder INTEGER, LayerVisibility INTEGER, LayerSelect INTEGER, LayerNextIndex INTEGER, LayerFirstChildIndex INTEGER, LayerUuid TEXT, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerRenderThumbnail INTEGER, LayerLayerMaskThumbnail INTEGER, UsePreviewColorType NULL, UsePreviewMaskColorType NULL, EffectRangeType NULL, DraftLayer INTEGER, FilterLayerV132 NULL, FilterLayerColorMixingInfo NULL, GradationFillColorMixingInfo NULL, LayerEffectHas1_0_19 NULL, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorEnable INTEGER, DrawToRenderOffscreenType INTEGER, SpecialRenderType INTEGER, DrawToRenderMipmapType INTEGER, MoveOffsetAndExpandType INTEGER, FixOffsetAndExpandType INTEGER, RenderBoundForLayerMoveType INTEGER, SetRenderThumbnailInfoType INTEGER, DrawRenderThumbnailType INTEGER, MonochromeFillInfo BLOB, LightTableInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, MaterialContentType INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, PreviewColorTypeIndex INTEGER, PreviewColorTypeBlackChecked INTEGER, PreviewColorTypeWhiteChecked INTEGER, PreviewColorTypeColorToAlpha INTEGER, PreviewColorTypeApplyOpacity INTEGER, PreviewColorTypeThresholdImage INTEGER, PreviewColorTypeThresholdAlpha INTEGER, PreviewColorTypeApplyOpacityNewRender INTEGER, RulerRange INTEGER, GuideMove INTEGER, SpecialRulerManager INTEGER);";
+                "CREATE TABLE SpecialRulerManager(MainId INTEGER PRIMARY KEY);"
+                "CREATE TABLE ElemScheme(_PW_ID INTEGER PRIMARY KEY, TableName TEXT, ElemType INTEGER, MaxIndex INTEGER);"
+                "CREATE TABLE LayerThumbnail(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerId INTEGER, ThumbnailSmallerNeedRefresh INTEGER, ThumbnailFixMode INTEGER, ThumbnailUseDrawColor INTEGER, ThumbnailMainColorRed INTEGER, ThumbnailMainColorGreen INTEGER, ThumbnailMainColorBlue INTEGER, ThumbnailSubColorRed INTEGER, ThumbnailSubColorGreen INTEGER, ThumbnailSubColorBlue INTEGER, ThumbnailOffscreen INTEGER, ThumbnailColorTypeIndex INTEGER, ThumbnailColorTypeBlack INTEGER, ThumbnailColorTypeWhite INTEGER);"
+                "CREATE TABLE Layer(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerName TEXT, LayerType INTEGER, LayerLock INTEGER, LayerClip INTEGER, LayerMasking INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderOffscrOffsetX INTEGER, LayerRenderOffscrOffsetY INTEGER, LayerMaskOffsetX INTEGER, LayerMaskOffsetY INTEGER, LayerMaskOffscrOffsetX INTEGER, LayerMaskOffscrOffsetY INTEGER, LayerOpacity INTEGER, LayerComposite INTEGER, LayerUsePaletteColor INTEGER, LayerNoticeablePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, LayerFolder INTEGER, LayerVisibility INTEGER, LayerSelect INTEGER, LayerNextIndex INTEGER, LayerFirstChildIndex INTEGER, LayerUuid TEXT, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerRenderThumbnail INTEGER, LayerLayerMaskThumbnail INTEGER, UsePreviewColorType NULL, UsePreviewMaskColorType NULL, EffectRangeType NULL, DraftLayer INTEGER, FilterLayerV132 NULL, FilterLayerColorMixingInfo NULL, GradationFillColorMixingInfo NULL, LayerEffectHas1_0_19 NULL, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorEnable INTEGER, DrawToRenderOffscreenType INTEGER, SpecialRenderType INTEGER, DrawToRenderMipmapType INTEGER, MoveOffsetAndExpandType INTEGER, FixOffsetAndExpandType INTEGER, RenderBoundForLayerMoveType INTEGER, SetRenderThumbnailInfoType INTEGER, DrawRenderThumbnailType INTEGER, MonochromeFillInfo BLOB, LightTableInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, MaterialContentType INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, PreviewColorTypeIndex INTEGER, PreviewColorTypeBlackChecked INTEGER, PreviewColorTypeWhiteChecked INTEGER, PreviewColorTypeColorToAlpha INTEGER, PreviewColorTypeApplyOpacity INTEGER, PreviewColorTypeThresholdImage INTEGER, PreviewColorTypeThresholdAlpha INTEGER, PreviewColorTypeApplyOpacityNewRender INTEGER, RulerRange INTEGER, GuideMove INTEGER, SpecialRulerManager INTEGER, RulerVectorIndex INTEGER, LayerEffectAttached INTEGER, LayerEffectInfo BLOB, AnimationFolder INTEGER, TimeLineLayerKeyFrameEnabled INTEGER, TimeLineOriginalMipmap INTEGER);";
             sq.exec(db, ddl, nullptr, nullptr, nullptr);
 
             // Hierarchy under Root(2): Paper(3) -> TintedO(10) -> Color5(20) -> DeleteMe(30) -> Vector(40) -> EmptyFolder(50) -> ProtectedFolder(60)[TimeLineCel(61)]
@@ -2775,18 +2778,23 @@ static int run_v22_kernel_parity_tests() {
                                  int nxt, int fc, int rmm, int ctype, int upal, uint32_t pr, uint32_t pg, uint32_t pb,
                                  int dcen, uint32_t dmr, uint32_t dmg, uint32_t dmb) {
                 const std::string fu = format_csp_layer_uuid(u32);
+                const std::string dce_s = dcen ? "1" : "NULL";
+                const std::string dmr_s = dcen ? std::to_string(dmr) : "NULL";
+                const std::string dmg_s = dcen ? std::to_string(dmg) : "NULL";
+                const std::string dmb_s = dcen ? std::to_string(dmb) : "NULL";
+                const std::string dsr_s = dcen ? "0" : "NULL";
                 std::string sql =
                     "INSERT INTO Layer(MainId,CanvasId,LayerName,LayerUuid,LayerType,LayerFolder,LayerMasking,LayerVisibility,LayerLock,LayerClip,"
                     "LayerOffsetX,LayerOffsetY,LayerRenderOffscrOffsetX,LayerRenderOffscrOffsetY,LayerMaskOffsetX,LayerMaskOffsetY,LayerMaskOffscrOffsetX,LayerMaskOffscrOffsetY,"
-                    "LayerOpacity,LayerComposite,LayerSelect,LayerNextIndex,LayerFirstChildIndex,LayerRenderMipmap,LayerLayerMaskMipmap,"
+                    "LayerOpacity,LayerComposite,LayerSelect,LayerNextIndex,LayerFirstChildIndex,LayerRenderMipmap,LayerLayerMaskMipmap,LayerRenderThumbnail,LayerLayerMaskThumbnail,"
                     "LayerColorTypeIndex,LayerColorTypeBlackChecked,LayerColorTypeWhiteChecked,"
                     "LayerUsePaletteColor,LayerNoticeablePaletteColor,LayerPaletteRed,LayerPaletteGreen,LayerPaletteBlue,"
                     "DrawColorEnable,DrawColorMainRed,DrawColorMainGreen,DrawColorMainBlue,DrawColorSubRed,DrawColorSubGreen,DrawColorSubBlue,DraftLayer,RulerRange,SpecialRulerManager) "
                     "VALUES(" + std::to_string(mid) + ",1,'" + name + "','" + fu + "'," + std::to_string(ltype) + "," + std::to_string(lfold) + "," + std::to_string(lmsk) +
-                    ",1,0,0,0,0,0,0,0,0,0,0,256,0,0," + std::to_string(nxt) + "," + std::to_string(fc) + "," + std::to_string(rmm) + ",0," +
+                    ",1,0,0,0,0,0,0,0,0,0,0,256,0,0," + std::to_string(nxt) + "," + std::to_string(fc) + "," + std::to_string(rmm) + ",0,0,0," +
                     std::to_string(ctype) + ",1," + std::to_string(ctype == 1 ? 0 : 1) + "," +
                     std::to_string(upal) + ",1," + std::to_string(pr) + "," + std::to_string(pg) + "," + std::to_string(pb) + "," +
-                    std::to_string(dcen) + "," + std::to_string(dmr) + "," + std::to_string(dmg) + "," + std::to_string(dmb) + ",0,0,0,0,1,1);";
+                    dce_s + "," + dmr_s + "," + dmg_s + "," + dmb_s + "," + dsr_s + "," + dsr_s + "," + dsr_s + ",NULL,NULL,NULL);";
                 sq.exec(db, sql.c_str(), nullptr, nullptr, nullptr);
             };
             auto ins_raster_objs = [&](int64_t lid, int64_t mm, int64_t mi, int64_t oid, const std::string& eid, uint64_t eoff, const std::vector<uint8_t>& attr) {
@@ -2827,6 +2835,28 @@ static int run_v22_kernel_parity_tests() {
             ins_layer(61, "TimelineCel", tcel_uuid_32, 1, 0, 0, 0, 0, 600, 1, 0, 0, 0, 0, 0, 0, 0, 0);
             ins_raster_objs(61, 600, 601, 602, tcel_ext, off_tcel, attr_tcel);
             sq.exec(db, "INSERT INTO TimeLine(MainId,TargetLayer) VALUES(1,61);", nullptr, nullptr, nullptr);
+            sq.exec(db, "INSERT INTO SpecialRulerManager(MainId) VALUES(78);", nullptr, nullptr, nullptr);
+            // Seed hazardous columns on first raster (O, MainId=10) and first folder (EmptyFolder, MainId=50)
+            // plus a tinted row-1 LayerThumbnail to guarantee zero template leakage on synthesized rows.
+            sq.exec(db,
+                "UPDATE Layer SET RulerRange=2, GuideMove=0, SpecialRulerManager=78, RulerVectorIndex=99,"
+                " LayerEffectAttached=1, LayerEffectInfo=X'DEADBEEF', UsePreviewColorType=0, PreviewColorTypeIndex=0,"
+                " TimeLineLayerKeyFrameEnabled=1, TimeLineOriginalMipmap=500,"
+                " LightTableInfo=X'0102030405060708090A0B0C0D0E0F1011121314' WHERE MainId=10;",
+                nullptr, nullptr, nullptr);
+            sq.exec(db,
+                "UPDATE Layer SET AnimationFolder=1, SpecialRulerManager=78, RulerRange=2, TimeLineLayerKeyFrameEnabled=1 WHERE MainId=50;",
+                nullptr, nullptr, nullptr);
+            sq.exec(db,
+                "INSERT INTO LayerThumbnail(MainId,CanvasId,LayerId,ThumbnailSmallerNeedRefresh,ThumbnailFixMode,ThumbnailUseDrawColor,"
+                "ThumbnailMainColorRed,ThumbnailMainColorGreen,ThumbnailMainColorBlue,ThumbnailSubColorRed,ThumbnailSubColorGreen,ThumbnailSubColorBlue,"
+                "ThumbnailOffscreen,ThumbnailColorTypeIndex,ThumbnailColorTypeBlack,ThumbnailColorTypeWhite) "
+                "VALUES(1,1,3,0,0,1,4294967295,4294967295,4294967295,0,0,0,0,0,1,1);",
+                nullptr, nullptr, nullptr);
+            sq.exec(db,
+                "INSERT INTO ElemScheme(_PW_ID,TableName,ElemType,MaxIndex) VALUES"
+                "(1,'Offscreen',0,602),(3,'MipmapInfo',0,601),(4,'Mipmap',0,600),(5,'LayerThumbnail',0,1),(6,'Layer',4,61);",
+                nullptr, nullptr, nullptr);
             sq.close_v2(db);
 
             std::vector<uint8_t> sq_bytes;
@@ -3097,7 +3127,9 @@ static int run_v22_kernel_parity_tests() {
             HistoryJournalStore store;
             t12_ok = store.open(jdir, err);
             const std::string doc_id = "tree_t12_doc";
-            const int64_t cp1 = t12_ok ? store.register_checkpoint(doc_id, full_base, full_base, "open", 1000) : 0;
+            const std::wstring full_base_cp1 = test_root + L"\\full_base_cp1.clip";
+            CopyFileW(full_base.c_str(), full_base_cp1.c_str(), FALSE);
+            const int64_t cp1 = t12_ok ? store.register_checkpoint(doc_id, full_base, full_base_cp1, "open", 1000) : 0;
             std::vector<uint8_t> tb1, tb2;
             ClipLayerTreeSnapshot tr1 = make_t7_tree();
             serialize_layer_tree_snapshot(tr1, tb1);
@@ -3190,6 +3222,299 @@ static int run_v22_kernel_parity_tests() {
         }
         if (!t13_ok) { std::printf("  [FAIL] Recovery #184 T13 (double compact idempotence): %s\n", err.c_str()); ++fails; }
         else { std::printf("  [PASS] Recovery #184 T13 (double compact idempotence)\n"); }
+
+        // Test 14: Synthesized raster & folder nullable PropBag / zero template leakage
+        // Test 17: LayerThumbnail zero draw-color / FixMode leakage from tinted row 1
+        bool t14_ok = t7_ok, t17_ok = t7_ok;
+        if (t7_ok) {
+            std::vector<uint8_t> fbuf;
+            if (read_clip_sqlite_to_temp(out_t7, tmp_inspect_db, fbuf)) {
+                void* db = nullptr;
+                if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                    const char* kNullCols[] = {
+                        "SpecialRulerManager", "RulerRange", "GuideMove", "RulerVectorIndex",
+                        "LayerEffectAttached", "LayerEffectInfo", "UsePreviewColorType", "PreviewColorTypeIndex",
+                        "AnimationFolder", "TimeLineLayerKeyFrameEnabled", "TimeLineOriginalMipmap",
+                        "DraftLayer", "DrawColorEnable", "DrawColorMainRed", "DrawColorSubRed"
+                    };
+                    auto check_synth_row = [&](const char* lname, bool is_folder) -> bool {
+                        std::string q = "SELECT ";
+                        for (size_t i = 0; i < sizeof(kNullCols) / sizeof(kNullCols[0]); ++i) {
+                            if (i > 0) q += ",";
+                            q += kNullCols[i];
+                        }
+                        q += ",LayerLayerMaskMipmap,LayerLayerMaskThumbnail,LightTableInfo";
+                        if (is_folder) q += ",LayerColorTypeIndex";
+                        q += " FROM Layer WHERE LayerName = '";
+                        q += lname;
+                        q += "';";
+                        void* qs = nullptr;
+                        bool row_ok = false;
+                        if (sq.prepare_v2(db, q.c_str(), -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                            if (sq.step(qs) == WinSqlite3Api::kRow) {
+                                row_ok = true;
+                                const int n_null = static_cast<int>(sizeof(kNullCols) / sizeof(kNullCols[0]));
+                                for (int i = 0; i < n_null; ++i) {
+                                    if (!sq.column_type || sq.column_type(qs, i) != WinSqlite3Api::kTypeNull) {
+                                        row_ok = false;
+                                        break;
+                                    }
+                                }
+                                // Core mask cols must remain integer 0 (not NULL) when no mask
+                                if (row_ok && !is_folder && std::strcmp(lname, "CleanPaint") == 0) {
+                                    if (sq.column_type(qs, n_null) == WinSqlite3Api::kTypeNull ||
+                                        sq.column_int64(qs, n_null) != 0 ||
+                                        sq.column_type(qs, n_null + 1) == WinSqlite3Api::kTypeNull ||
+                                        sq.column_int64(qs, n_null + 1) != 0) {
+                                        row_ok = false;
+                                    }
+                                }
+                                // LightTableInfo must be exact 15-byte stock empty blob (not template's 20-byte blob)
+                                const void* ltb = sq.column_blob(qs, n_null + 2);
+                                const int ltn = sq.column_bytes(qs, n_null + 2);
+                                if (row_ok && (!ltb || ltn != static_cast<int>(sizeof(kEmptyLightTableInfo)) ||
+                                               std::memcmp(ltb, kEmptyLightTableInfo, sizeof(kEmptyLightTableInfo)) != 0)) {
+                                    row_ok = false;
+                                }
+                                if (row_ok && is_folder && sq.column_type(qs, n_null + 3) != WinSqlite3Api::kTypeNull) {
+                                    row_ok = false;
+                                }
+                            }
+                            sq.finalize(qs);
+                        }
+                        return row_ok;
+                    };
+                    t14_ok = check_synth_row("CleanLineart", false) &&
+                             check_synth_row("CleanPaint", false) &&
+                             check_synth_row("NewFolder", true);
+                    // Ensure base layer O kept its ruler intact!
+                    {
+                        void* qs = nullptr;
+                        if (sq.prepare_v2(db, "SELECT SpecialRulerManager, RulerRange FROM Layer WHERE MainId = 10;", -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                            t14_ok = t14_ok && (sq.step(qs) == WinSqlite3Api::kRow) &&
+                                     (sq.column_int64(qs, 0) == 78) && (sq.column_int64(qs, 1) == 2);
+                            sq.finalize(qs);
+                        } else {
+                            t14_ok = false;
+                        }
+                    }
+                    // T17: CleanPaint's LayerThumbnail must NOT inherit ThumbnailUseDrawColor=1 or ThumbnailFixMode=0 from row 1
+                    {
+                        void* qs = nullptr;
+                        const char* tq =
+                            "SELECT t.ThumbnailUseDrawColor, t.ThumbnailMainColorRed, t.ThumbnailFixMode, t.ThumbnailSmallerNeedRefresh "
+                            "FROM Layer l JOIN LayerThumbnail t ON t.MainId = l.LayerRenderThumbnail WHERE l.LayerName = 'CleanPaint';";
+                        if (sq.prepare_v2(db, tq, -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                            t17_ok = (sq.step(qs) == WinSqlite3Api::kRow) &&
+                                     (sq.column_int(qs, 0) == 0) &&
+                                     (sq.column_int64(qs, 1) == 0) &&
+                                     (sq.column_int(qs, 2) == -1) &&
+                                     (sq.column_int(qs, 3) == 5);
+                            sq.finalize(qs);
+                        } else {
+                            t17_ok = false;
+                        }
+                    }
+                    sq.close_v2(db);
+                } else {
+                    t14_ok = false;
+                    t17_ok = false;
+                }
+                DeleteFileW(tmp_inspect_db.c_str());
+            } else {
+                t14_ok = false;
+                t17_ok = false;
+            }
+        }
+        if (!t14_ok) { std::printf("  [FAIL] Recovery #184 T14 (nullable PropBag / zero template leakage)\n"); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T14 (nullable PropBag / zero template leakage)\n"); }
+        if (!t17_ok) { std::printf("  [FAIL] Recovery #184 T17 (LayerThumbnail zero draw-color leakage)\n"); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T17 (LayerThumbnail zero draw-color / FixMode leakage)\n"); }
+
+        // Test 15: Self-repair of already-damaged recovered .clip (SpecialRulerManager=0, RulerRange=0,
+        //          RulerVectorIndex=0, dangling SRM=9999, valid SRM=78, valid RulerRange=2 with NULL SRM, stale ElemScheme)
+        bool t15_ok = full_ok;
+        if (t15_ok) {
+            const std::wstring dmg_clip = test_root + L"\\damaged_t15.clip";
+            const std::wstring fix_clip = test_root + L"\\fixed_t15.clip";
+            std::vector<uint8_t> dsrc;
+            t15_ok = read_file_bytes(full_base, dsrc);
+            if (t15_ok) {
+                const uint64_t sqli_off = clip_be::read64(dsrc.data() + 0x30);
+                const uint64_t sqli_len = clip_be::read64(dsrc.data() + sqli_off + 8);
+                const std::wstring dmg_db = test_root + L"\\dmg_t15.sqlite";
+                DeleteFileW(dmg_db.c_str());
+                t15_ok = write_file_bytes(dmg_db, dsrc.data() + sqli_off + 16, static_cast<size_t>(sqli_len));
+                if (t15_ok) {
+                    void* db = nullptr;
+                    if (sq.open_v2(wide_to_utf8(dmg_db).c_str(), &db, WinSqlite3Api::kOpenRW, nullptr) == WinSqlite3Api::kOk && db) {
+                        // Layer 20 (A): broken zero FKs (repro of v1.0.7_dev_4 output)
+                        // Layer 30 (B): dangling SpecialRulerManager=9999
+                        // Layer 10 (C): valid SpecialRulerManager=78, RulerRange=2 (must be preserved!)
+                        // Layer 61 (D): valid stock guide layer with SpecialRulerManager=NULL, RulerRange=2, GuideMove=0 (must be preserved!)
+                        const int rc = sq.exec(db,
+                            "UPDATE Layer SET SpecialRulerManager=0, RulerRange=0, RulerVectorIndex=0 WHERE MainId=20;"
+                            "UPDATE Layer SET SpecialRulerManager=9999 WHERE MainId=30;"
+                            "UPDATE Layer SET SpecialRulerManager=NULL, RulerRange=2, GuideMove=0 WHERE MainId=61;"
+                            "UPDATE ElemScheme SET MaxIndex=1 WHERE TableName IN ('Layer','Offscreen');",
+                            nullptr, nullptr, nullptr);
+                        t15_ok = (rc == WinSqlite3Api::kOk);
+                        sq.close_v2(db);
+                    } else t15_ok = false;
+                }
+                std::vector<uint8_t> new_sq;
+                if (t15_ok) t15_ok = read_file_bytes(dmg_db, new_sq);
+                DeleteFileW(dmg_db.c_str());
+                if (t15_ok) {
+                    std::vector<uint8_t> dout(dsrc.begin(), dsrc.begin() + static_cast<ptrdiff_t>(sqli_off));
+                    const char sqt[8] = { 'C','H','N','K','S','Q','L','i' };
+                    dout.insert(dout.end(), sqt, sqt + 8);
+                    clip_be::append64(dout, static_cast<uint64_t>(new_sq.size()));
+                    dout.insert(dout.end(), new_sq.begin(), new_sq.end());
+                    const char ft[8] = { 'C','H','N','K','F','o','o','t' };
+                    dout.insert(dout.end(), ft, ft + 8);
+                    clip_be::append64(dout, 0u);
+                    clip_be::write64(dout.data() + 0x08, static_cast<uint64_t>(dout.size()));
+                    t15_ok = write_file_bytes(dmg_clip, dout.data(), dout.size());
+                }
+            }
+            std::string verr;
+            std::string t15_why;
+            if (!t15_ok) t15_why = "prep_dmg_clip";
+            const bool rejected_damaged = t15_ok && !verify_clip_file(dmg_clip, verr, true);
+            if (t15_ok && !rejected_damaged) t15_why = "verify_did_not_reject";
+            ClipSpliceStats st15{};
+            const bool sp_ok = rejected_damaged && splice_clip_tiles(dmg_clip, fix_clip, {}, err, nullptr, 0, 0, &st15, nullptr);
+            if (rejected_damaged && !sp_ok) t15_why = "splice_failed:" + err;
+            const bool vr_ok = sp_ok && verify_clip_file(fix_clip, err, true);
+            if (sp_ok && !vr_ok) t15_why = "verify_fixed_failed:" + err;
+            const bool st_ok = vr_ok && (st15.layer_fks_repaired >= 4u) && (st15.elem_scheme_synced >= 2u);
+            if (vr_ok && !st_ok) t15_why = "stats fk=" + std::to_string(st15.layer_fks_repaired) + " es=" + std::to_string(st15.elem_scheme_synced);
+            t15_ok = st_ok;
+            std::vector<uint8_t> fbuf;
+            if (t15_ok && read_clip_sqlite_to_temp(fix_clip, tmp_inspect_db, fbuf)) {
+                void* db = nullptr;
+                if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                    void* qs = nullptr;
+                    if (sq.prepare_v2(db, "SELECT MainId, SpecialRulerManager, RulerRange, RulerVectorIndex, GuideMove FROM Layer WHERE MainId IN (10,20,30,61) ORDER BY MainId;", -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                        int seen = 0;
+                        while (sq.step(qs) == WinSqlite3Api::kRow) {
+                            const int64_t mid = sq.column_int64(qs, 0);
+                            ++seen;
+                            if (mid == 10) {
+                                if (!(sq.column_int64(qs, 1) == 78 && sq.column_int64(qs, 2) == 2)) { t15_ok = false; t15_why = "mid10"; }
+                            } else if (mid == 20) {
+                                if (!(sq.column_type(qs, 1) == WinSqlite3Api::kTypeNull &&
+                                      sq.column_type(qs, 2) == WinSqlite3Api::kTypeNull &&
+                                      sq.column_type(qs, 3) == WinSqlite3Api::kTypeNull)) { t15_ok = false; t15_why = "mid20"; }
+                            } else if (mid == 30) {
+                                if (sq.column_type(qs, 1) != WinSqlite3Api::kTypeNull) { t15_ok = false; t15_why = "mid30"; }
+                            } else if (mid == 61) {
+                                if (!(sq.column_type(qs, 1) == WinSqlite3Api::kTypeNull &&
+                                      sq.column_int64(qs, 2) == 2 && sq.column_type(qs, 4) != WinSqlite3Api::kTypeNull &&
+                                      sq.column_int64(qs, 4) == 0)) { t15_ok = false; t15_why = "mid61"; }
+                            }
+                        }
+                        sq.finalize(qs);
+                        if (seen != 4) { t15_ok = false; t15_why = "seen=" + std::to_string(seen); }
+                    } else { t15_ok = false; t15_why = "prep_sel"; }
+                    sq.close_v2(db);
+                } else { t15_ok = false; t15_why = "open_fix"; }
+                DeleteFileW(tmp_inspect_db.c_str());
+            } else if (t15_ok) { t15_ok = false; t15_why = "read_fix"; }
+            if (!t15_ok && err.empty()) err = t15_why;
+        }
+        if (!t15_ok) { std::printf("  [FAIL] Recovery #184 T15 (self-repair zero/dangling FKs + ElemScheme): %s\n", err.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T15 (self-repair zero/dangling FKs + ElemScheme)\n"); }
+
+        // Test 16: ElemScheme.MaxIndex monotonicity when initial MaxIndex > MAX(MainId)
+        bool t16_ok = full_ok;
+        std::string t16_why;
+        if (t16_ok) {
+            const std::wstring es_base = test_root + L"\\es_base_t16.clip";
+            const std::wstring es_out  = test_root + L"\\es_out_t16.clip";
+            std::vector<uint8_t> dsrc;
+            t16_ok = read_file_bytes(full_base, dsrc);
+            if (!t16_ok) t16_why = "read_full_base";
+            if (t16_ok) {
+                const uint64_t sqli_off = clip_be::read64(dsrc.data() + 0x30);
+                const uint64_t sqli_len = clip_be::read64(dsrc.data() + sqli_off + 8);
+                const std::wstring es_db = test_root + L"\\es_t16.sqlite";
+                DeleteFileW(es_db.c_str());
+                t16_ok = write_file_bytes(es_db, dsrc.data() + sqli_off + 16, static_cast<size_t>(sqli_len));
+                if (t16_ok) {
+                    void* db = nullptr;
+                    if (sq.open_v2(wide_to_utf8(es_db).c_str(), &db, WinSqlite3Api::kOpenRW, nullptr) == WinSqlite3Api::kOk && db) {
+                        t16_ok = (sq.exec(db, "UPDATE ElemScheme SET MaxIndex = 5000 WHERE TableName = 'Offscreen';", nullptr, nullptr, nullptr) == WinSqlite3Api::kOk);
+                        sq.close_v2(db);
+                    } else t16_ok = false;
+                }
+                std::vector<uint8_t> new_sq;
+                if (t16_ok) t16_ok = read_file_bytes(es_db, new_sq);
+                DeleteFileW(es_db.c_str());
+                if (t16_ok) {
+                    std::vector<uint8_t> dout(dsrc.begin(), dsrc.begin() + static_cast<ptrdiff_t>(sqli_off));
+                    const char sqt[8] = { 'C','H','N','K','S','Q','L','i' };
+                    dout.insert(dout.end(), sqt, sqt + 8);
+                    clip_be::append64(dout, static_cast<uint64_t>(new_sq.size()));
+                    dout.insert(dout.end(), new_sq.begin(), new_sq.end());
+                    const char ft[8] = { 'C','H','N','K','F','o','o','t' };
+                    dout.insert(dout.end(), ft, ft + 8);
+                    clip_be::append64(dout, 0u);
+                    clip_be::write64(dout.data() + 0x08, static_cast<uint64_t>(dout.size()));
+                    t16_ok = write_file_bytes(es_base, dout.data(), dout.size());
+                }
+                if (!t16_ok) t16_why = "prep_es_base";
+            }
+            if (t16_ok) {
+                ClipLayerTreeSnapshot tr = make_t7_tree();
+                std::unordered_map<std::string, std::vector<ClipTileOverride>> ov;
+                ov["live:" + f_n1_u + ":r:2x2"] = { ClipTileOverride{ 0u, 256u, 256u, sz1, false, p1 } };
+                ov["live:" + f_n1_u + ":m:2x2"] = { ClipTileOverride{ 0u, 256u, 256u, sz1, false, p1_alt } };
+                ov["live:" + f_n5_u + ":r:2x2"] = { ClipTileOverride{ 1u, 256u, 256u, sz5, false, b5_alt } };
+                ClipSpliceStats st16{};
+                const bool sp16 = splice_clip_tiles(es_base, es_out, ov, err, nullptr, 0, 0, &st16, &tr);
+                const bool vr16 = sp16 && verify_clip_file(es_out, err, true);
+                t16_ok = vr16 && st16.elem_scheme_synced >= 1u;
+                if (!sp16) t16_why = "splice16:" + err;
+                else if (!vr16) t16_why = "verify16:" + err;
+                else if (!t16_ok) t16_why = "es_synced=" + std::to_string(st16.elem_scheme_synced);
+                std::vector<uint8_t> fbuf;
+                if (t16_ok && read_clip_sqlite_to_temp(es_out, tmp_inspect_db, fbuf)) {
+                    void* db = nullptr;
+                    if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                        void* qs = nullptr;
+                        if (sq.prepare_v2(db, "SELECT MainId FROM Layer WHERE LayerName = 'CleanLineart';", -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                            t16_ok = (sq.step(qs) == WinSqlite3Api::kRow) && (sq.column_int64(qs, 0) > 5000);
+                            if (!t16_ok) t16_why = "clean_mid<=5000";
+                            sq.finalize(qs);
+                        } else { t16_ok = false; t16_why = "prep_clean"; }
+                        // Verify zero duplicate MainIds and ElemScheme.MaxIndex >= MAX(MainId) for all 5 tables
+                        for (const char* tbl : { "Layer", "Mipmap", "MipmapInfo", "Offscreen", "LayerThumbnail" }) {
+                            std::string dq = std::string("SELECT COUNT(*) - COUNT(DISTINCT MainId), COALESCE(MAX(MainId), 0) FROM ") + tbl + ";";
+                            int64_t dups = 0, mx = 0, es = 0;
+                            if (sq.prepare_v2(db, dq.c_str(), -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                                if (sq.step(qs) == WinSqlite3Api::kRow) { dups = sq.column_int64(qs, 0); mx = sq.column_int64(qs, 1); }
+                                sq.finalize(qs);
+                            } else { t16_ok = false; t16_why = std::string("prep_dup_") + tbl; }
+                            std::string eq = std::string("SELECT COALESCE(MaxIndex, 0) FROM ElemScheme WHERE TableName = '") + tbl + "';";
+                            if (sq.prepare_v2(db, eq.c_str(), -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                                if (sq.step(qs) == WinSqlite3Api::kRow) es = sq.column_int64(qs, 0);
+                                sq.finalize(qs);
+                            } else { t16_ok = false; t16_why = std::string("prep_es_") + tbl; }
+                            if (!(dups == 0 && es >= mx)) {
+                                t16_ok = false;
+                                t16_why = std::string(tbl) + " dups=" + std::to_string(dups) + " es=" + std::to_string(es) + " mx=" + std::to_string(mx);
+                            }
+                        }
+                        sq.close_v2(db);
+                    } else { t16_ok = false; t16_why = "open_es_out"; }
+                    DeleteFileW(tmp_inspect_db.c_str());
+                } else if (t16_ok) { t16_ok = false; t16_why = "read_es_out"; }
+            }
+        }
+        if (!t16_ok) { std::printf("  [FAIL] Recovery #184 T16 (ElemScheme.MaxIndex monotonicity): %s\n", t16_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T16 (ElemScheme.MaxIndex monotonicity + zero dup MainIds)\n"); }
 
         cleanup_dir_files(em_dir);
         RemoveDirectoryW(em_dir.c_str());

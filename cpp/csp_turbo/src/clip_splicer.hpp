@@ -728,6 +728,27 @@ struct ClipSpliceStats {
     uint32_t tiles_oob_direct      = 0u;
     uint32_t tiles_oob_synth       = 0u;
     uint32_t relink_rollbacks      = 0u;
+    uint32_t layer_fks_repaired    = 0u;
+    uint32_t elem_scheme_synced    = 0u;
+};
+
+// Dynamic PropBag FK / ruler columns in CSP's Layer table (ParamScheme _PW_ID >= 122 + RulerRange).
+// SQLite NULL omits the property from PWLayer's PropBag RB-tree; integer 0 inserts a dangling/null
+// property entry (e.g. SpecialRulerManager=0 -> prop 0x259={0,0} -> crash at +0x248D7CB on ruler drag).
+// Fixed core columns (_PW_ID 91..121, including LayerLayerMaskMipmap/Thumbnail, LayerNextIndex,
+// LayerFirstChildIndex, LayerFolder, LayerSelect) legitimately use 0 when absent in stock CSP.
+inline constexpr const char* kNullableDynamicLayerFkCols[] = {
+    "SpecialRulerManager", "RulerVectorIndex", "FirstLayerObject",
+    "VectorNormalStrokeIndex", "VectorNormalFillIndex", "VectorNormalBalloonIndex",
+    "ResizableOriginalMipmap", "ComicFrameLineMipmap", "Manager3D", "Manager3DOd",
+    "StreamLineIndex", "VoiceSpeakParam",
+    "TimeLineOriginalMipmap", "TimeLineOriginalMaskMipmap",
+    "RulerRange"
+};
+
+// Stock 15-byte empty LightTableInfo blob observed on clean CSP raster/folder Layer rows.
+inline constexpr uint8_t kEmptyLightTableInfo[15] = {
+    0x01, 0x01, 0x01, 0x08, 't', 'y', 'p', 'e', 'n', 'a', 'm', 'e', 0x06, 0x00, 0x00
 };
 
 struct ClipOffscreenAttrInfo {
@@ -1649,6 +1670,80 @@ inline bool verify_clip_file(const std::wstring& clip_path, std::string& err, bo
                             }
                         }
                         sq.finalize(st);
+                    }
+                }
+                // 4. Verify dynamic PropBag FK/ruler columns have no invalid non-positive values,
+                //    no dangling SpecialRulerManager FK, and ElemScheme.MaxIndex >= MAX(MainId).
+                if (ok) {
+                    std::unordered_set<std::string> v_tables;
+                    void* ts = nullptr;
+                    if (sq.prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table';", -1, &ts, nullptr) == WinSqlite3Api::kOk && ts) {
+                        while (sq.step(ts) == WinSqlite3Api::kRow) {
+                            if (const auto* nm = sq.column_text(ts, 0)) v_tables.emplace(reinterpret_cast<const char*>(nm));
+                        }
+                        sq.finalize(ts);
+                    }
+                    auto v_get_cols = [&](const char* tbl) -> std::unordered_set<std::string> {
+                        std::unordered_set<std::string> cols;
+                        if (v_tables.find(tbl) == v_tables.end()) return cols;
+                        std::string q = std::string("PRAGMA table_info(") + tbl + ");";
+                        void* ti = nullptr;
+                        if (sq.prepare_v2(db, q.c_str(), -1, &ti, nullptr) == WinSqlite3Api::kOk && ti) {
+                            while (sq.step(ti) == WinSqlite3Api::kRow) {
+                                if (const auto* cn = sq.column_text(ti, 1)) cols.emplace(reinterpret_cast<const char*>(cn));
+                            }
+                            sq.finalize(ti);
+                        }
+                        return cols;
+                    };
+                    auto v_query_i64 = [&](const std::string& q, int64_t& out_v) -> bool {
+                        out_v = 0;
+                        void* qs = nullptr;
+                        if (sq.prepare_v2(db, q.c_str(), -1, &qs, nullptr) != WinSqlite3Api::kOk || !qs) return false;
+                        const bool got = (sq.step(qs) == WinSqlite3Api::kRow);
+                        if (got) out_v = sq.column_int64(qs, 0);
+                        sq.finalize(qs);
+                        return got;
+                    };
+                    const auto v_layer_cols = v_get_cols("Layer");
+                    if (!v_layer_cols.empty()) {
+                        for (const char* col : kNullableDynamicLayerFkCols) {
+                            if (v_layer_cols.find(col) == v_layer_cols.end()) continue;
+                            int64_t bad_cnt = 0;
+                            std::string q = std::string("SELECT COUNT(*) FROM Layer WHERE ") + col + " IS NOT NULL AND " + col + " <= 0;";
+                            if (v_query_i64(q, bad_cnt) && bad_cnt > 0) {
+                                err = std::string("Layer has invalid non-positive dynamic FK/ruler column: ") + col;
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok && v_layer_cols.find("SpecialRulerManager") != v_layer_cols.end()) {
+                        const auto v_srm_cols = v_get_cols("SpecialRulerManager");
+                        if (v_srm_cols.find("MainId") != v_srm_cols.end()) {
+                            int64_t dang_cnt = 0;
+                            if (v_query_i64("SELECT COUNT(*) FROM Layer WHERE SpecialRulerManager IS NOT NULL AND SpecialRulerManager NOT IN (SELECT MainId FROM SpecialRulerManager);", dang_cnt) && dang_cnt > 0) {
+                                err = "Layer has dangling SpecialRulerManager FK";
+                                ok = false;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        const auto v_es_cols = v_get_cols("ElemScheme");
+                        if (v_es_cols.find("TableName") != v_es_cols.end() && v_es_cols.find("MaxIndex") != v_es_cols.end()) {
+                            for (const char* tbl : { "Layer", "Mipmap", "MipmapInfo", "Offscreen", "LayerThumbnail" }) {
+                                const auto tcols = v_get_cols(tbl);
+                                if (tcols.find("MainId") == tcols.end()) continue;
+                                int64_t mx = 0, es = 0;
+                                if (!v_query_i64(std::string("SELECT COALESCE(MAX(MainId), 0) FROM ") + tbl + ";", mx) || mx <= 0) continue;
+                                std::string eq = std::string("SELECT COALESCE(MaxIndex, 0) FROM ElemScheme WHERE TableName = '") + tbl + "';";
+                                if (v_query_i64(eq, es) && es < mx) {
+                                    err = std::string("ElemScheme.MaxIndex behind MAX(MainId) for ") + tbl;
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 sq.close_v2(db);
@@ -3218,6 +3313,49 @@ inline bool splice_clip_tiles(
                 }
             }
 
+            // A2) Unconditional self-repair for invalid non-positive dynamic PropBag FK/ruler columns
+            //     and dangling SpecialRulerManager FKs (fixes already-recovered .clip files cleanly).
+            if (sql_ok && !layer_cols.empty()) {
+                auto a2_count = [&](const std::string& q) -> int64_t {
+                    int64_t cnt = 0;
+                    void* qs = nullptr;
+                    if (sq.prepare_v2(db, q.c_str(), -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                        if (sq.step(qs) == WinSqlite3Api::kRow) cnt = sq.column_int64(qs, 0);
+                        sq.finalize(qs);
+                    }
+                    return cnt;
+                };
+                for (const char* col : kNullableDynamicLayerFkCols) {
+                    if (!sql_ok || !has_c(layer_cols, col)) continue;
+                    const std::string where = std::string(col) + " IS NOT NULL AND " + col + " <= 0;";
+                    const int64_t cnt = a2_count(std::string("SELECT COUNT(*) FROM Layer WHERE ") + where);
+                    if (cnt > 0) {
+                        const std::string uq = std::string("UPDATE Layer SET ") + col + " = NULL WHERE " + where;
+                        if (sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
+                            sql_ok = false;
+                            break;
+                        }
+                        if (out_stats) out_stats->layer_fks_repaired += static_cast<uint32_t>(cnt);
+                    }
+                }
+                if (sql_ok && has_c(layer_cols, "SpecialRulerManager")) {
+                    const auto srm_cols = get_cols("SpecialRulerManager");
+                    if (has_c(srm_cols, "MainId")) {
+                        static constexpr const char* kDangWhere =
+                            "SpecialRulerManager IS NOT NULL AND SpecialRulerManager NOT IN (SELECT MainId FROM SpecialRulerManager);";
+                        const int64_t cnt = a2_count(std::string("SELECT COUNT(*) FROM Layer WHERE ") + kDangWhere);
+                        if (cnt > 0) {
+                            const std::string uq = std::string("UPDATE Layer SET SpecialRulerManager = NULL WHERE ") + kDangWhere;
+                            if (sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
+                                sql_ok = false;
+                            } else if (out_stats) {
+                                out_stats->layer_fks_repaired += static_cast<uint32_t>(cnt);
+                            }
+                        }
+                    }
+                }
+            }
+
             if (sql_ok && (!synth_layers.empty() || !synth_folders.empty() || !synth_masks.empty() || !extra_mip_attaches.empty() || !replace_mip_chains.empty() || eff_tree != nullptr)) {
                 int64_t next_main_id = 1;
                 auto bump_max = [&](const char* tbl, const char* col) {
@@ -3237,6 +3375,17 @@ inline bool splice_clip_tiles(
                     bump_max("MipmapInfo", "MainId");
                     bump_max("Offscreen", "MainId");
                     if (has_c(th_cols, "MainId")) bump_max("LayerThumbnail", "MainId");
+                    const auto es_cols = get_cols("ElemScheme");
+                    if (has_c(es_cols, "TableName") && has_c(es_cols, "MaxIndex")) {
+                        void* est = nullptr;
+                        if (sq.prepare_v2(db, "SELECT COALESCE(MAX(MaxIndex), 0) FROM ElemScheme WHERE TableName IN ('Layer','Mipmap','MipmapInfo','Offscreen','LayerThumbnail');", -1, &est, nullptr) == WinSqlite3Api::kOk && est) {
+                            if (sq.step(est) == WinSqlite3Api::kRow) {
+                                const int64_t mx = sq.column_int64(est, 0);
+                                if (mx + 1 > next_main_id) next_main_id = mx + 1;
+                            }
+                            sq.finalize(est);
+                        }
+                    }
                 } else {
                     bump_max("Layer", "_PW_ID");
                     bump_max("Mipmap", "_PW_ID");
@@ -3260,38 +3409,53 @@ inline bool splice_clip_tiles(
                     }
                 }
 
-                auto find_tpl_layer = [&](int want_color_idx) -> int64_t {
-                    if (!has_c(layer_cols, "_PW_ID") || !has_c(layer_cols, "LayerType") || !has_c(layer_cols, "LayerFolder")) return 0;
-                    int64_t res = 0;
-                    if (has_c(layer_cols, "LayerColorTypeIndex")) {
-                        std::string q = "SELECT _PW_ID FROM Layer WHERE LayerType = 1 AND LayerFolder = 0 AND LayerRenderMipmap > 0 AND COALESCE(LayerColorTypeIndex, 0) = " +
-                            std::to_string(want_color_idx) + " LIMIT 1;";
-                        void* tst = nullptr;
-                        if (sq.prepare_v2(db, q.c_str(), -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
-                            if (sq.step(tst) == WinSqlite3Api::kRow) res = sq.column_int64(tst, 0);
-                            sq.finalize(tst);
-                        }
-                    }
-                    if (res == 0) {
-                        void* tst = nullptr;
-                        if (sq.prepare_v2(db, "SELECT _PW_ID FROM Layer WHERE LayerType = 1 AND LayerFolder = 0 AND LayerRenderMipmap > 0 LIMIT 1;", -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
-                            if (sq.step(tst) == WinSqlite3Api::kRow) res = sq.column_int64(tst, 0);
-                            sq.finalize(tst);
-                        }
-                    }
-                    return res;
-                };
-                const int64_t tpl_layer_color = find_tpl_layer(0);
-                const int64_t tpl_layer_gray  = find_tpl_layer(1);
-
                 int64_t tpl_thumb_pwid = 0;
                 if (has_c(th_cols, "_PW_ID")) {
-                    void* tst = nullptr;
-                    if (sq.prepare_v2(db, "SELECT _PW_ID FROM LayerThumbnail LIMIT 1;", -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
-                        if (sq.step(tst) == WinSqlite3Api::kRow) tpl_thumb_pwid = sq.column_int64(tst, 0);
-                        sq.finalize(tst);
+                    if (has_c(th_cols, "ThumbnailUseDrawColor")) {
+                        void* tst = nullptr;
+                        if (sq.prepare_v2(db, "SELECT _PW_ID FROM LayerThumbnail WHERE COALESCE(ThumbnailUseDrawColor, 0) = 0 LIMIT 1;", -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
+                            if (sq.step(tst) == WinSqlite3Api::kRow) tpl_thumb_pwid = sq.column_int64(tst, 0);
+                            sq.finalize(tst);
+                        }
+                    }
+                    if (tpl_thumb_pwid == 0) {
+                        void* tst = nullptr;
+                        if (sq.prepare_v2(db, "SELECT _PW_ID FROM LayerThumbnail LIMIT 1;", -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
+                            if (sq.step(tst) == WinSqlite3Api::kRow) tpl_thumb_pwid = sq.column_int64(tst, 0);
+                            sq.finalize(tst);
+                        }
                     }
                 }
+                auto build_thumb_insert_sql = [&](int64_t t_id, int64_t l_id, int64_t t_off_id,
+                                                  bool use_dc, uint32_t dmr, uint32_t dmg, uint32_t dmb,
+                                                  uint32_t dsr, uint32_t dsg, uint32_t dsb,
+                                                  int ctype, int cblk, int cwht) -> std::string {
+                    std::string ins_c, sel_c;
+                    for (const auto& c : th_cols) {
+                        if (c == "_PW_ID") continue;
+                        if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
+                        ins_c += c;
+                        if (c == "MainId")                              sel_c += std::to_string(t_id);
+                        else if (c == "CanvasId")                       sel_c += std::to_string(canvas_id);
+                        else if (c == "LayerId")                        sel_c += std::to_string(l_id);
+                        else if (c == "ThumbnailOffscreen")             sel_c += std::to_string(t_off_id);
+                        else if (c.find("NeedRefresh") != std::string::npos) sel_c += "5";
+                        else if (c == "ThumbnailFixMode")               sel_c += "-1";
+                        else if (c == "ThumbnailUseDrawColor")          sel_c += (use_dc ? "1" : "0");
+                        else if (c == "ThumbnailMainColorRed")          sel_c += (use_dc ? std::to_string(dmr) : "0");
+                        else if (c == "ThumbnailMainColorGreen")        sel_c += (use_dc ? std::to_string(dmg) : "0");
+                        else if (c == "ThumbnailMainColorBlue")         sel_c += (use_dc ? std::to_string(dmb) : "0");
+                        else if (c == "ThumbnailSubColorRed")           sel_c += (use_dc ? std::to_string(dsr) : "0");
+                        else if (c == "ThumbnailSubColorGreen")         sel_c += (use_dc ? std::to_string(dsg) : "0");
+                        else if (c == "ThumbnailSubColorBlue")          sel_c += (use_dc ? std::to_string(dsb) : "0");
+                        else if (c == "ThumbnailColorTypeIndex")        sel_c += std::to_string(ctype);
+                        else if (c == "ThumbnailColorTypeBlack")        sel_c += std::to_string(cblk);
+                        else if (c == "ThumbnailColorTypeWhite")        sel_c += std::to_string(cwht);
+                        else sel_c += c;
+                    }
+                    return "INSERT INTO LayerThumbnail(" + ins_c + ") SELECT " + sel_c +
+                           " FROM LayerThumbnail WHERE _PW_ID = " + std::to_string(tpl_thumb_pwid) + ";";
+                };
 
                 auto insert_external_chunk = [&](const std::string& eid) -> bool {
                     auto oit = new_exta_offsets.find(eid);
@@ -3448,16 +3612,7 @@ inline bool splice_clip_tiles(
                     }
                 }
 
-                int64_t tpl_folder_pwid = 0;
-                if (has_c(layer_cols, "_PW_ID") && has_c(layer_cols, "LayerType") && has_c(layer_cols, "LayerFolder")) {
-                    void* tst = nullptr;
-                    if (sq.prepare_v2(db, "SELECT _PW_ID FROM Layer WHERE LayerType = 0 AND LayerFolder != 0 LIMIT 1;", -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
-                        if (sq.step(tst) == WinSqlite3Api::kRow) tpl_folder_pwid = sq.column_int64(tst, 0);
-                        sq.finalize(tst);
-                    }
-                }
-
-                // C) Insert synthesized new raster layers with sanitized color/palette columns & full metadata!
+                // C) Insert synthesized new raster layers with whitelisted core columns & zero template leakage!
                 for (const auto& sl : synth_layers) {
                     if (!sql_ok) break;
                     const int64_t layer_id = next_main_id++;
@@ -3509,35 +3664,9 @@ inline bool splice_clip_tiles(
                         if (sq.exec(db, sql.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
                     }
 
-                    // Optional LayerThumbnail row (NeedRefresh=5 so CSP regenerates thumbnail!)
-                    if (!sl.thumb_ext_id.empty() && tpl_thumb_pwid > 0 && !th_cols.empty()) {
-                        thumb_id     = next_main_id++;
-                        thumb_off_id = next_main_id++;
-                        if (!insert_external_chunk(sl.thumb_ext_id) ||
-                            !insert_offscreen(thumb_off_id, canvas_id, layer_id, sl.thumb_attr, sl.thumb_ext_id)) {
-                            sql_ok = false; break;
-                        }
-                        std::string ins_c, sel_c;
-                        for (const auto& c : th_cols) {
-                            if (c == "_PW_ID") continue;
-                            if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                            ins_c += c;
-                            if (c == "MainId")                  sel_c += std::to_string(thumb_id);
-                            else if (c == "CanvasId")           sel_c += std::to_string(canvas_id);
-                            else if (c == "LayerId")            sel_c += std::to_string(layer_id);
-                            else if (c == "ThumbnailOffscreen") sel_c += std::to_string(thumb_off_id);
-                            else if (c.find("NeedRefresh") != std::string::npos) sel_c += "5";
-                            else sel_c += c;
-                        }
-                        std::string tsql = "INSERT INTO LayerThumbnail(" + ins_c + ") SELECT " + sel_c +
-                                           " FROM LayerThumbnail WHERE _PW_ID = " + std::to_string(tpl_thumb_pwid) + ";";
-                        if (sq.exec(db, tsql.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
-                    }
-
                     const ClipLayerTreeNode* nd = (eff_tree && sl.tree_node_idx >= 0 && static_cast<size_t>(sl.tree_node_idx) < eff_tree->nodes.size())
                         ? &eff_tree->nodes[static_cast<size_t>(sl.tree_node_idx)] : nullptr;
                     const bool is_gray = (sl.bpp == 1u || sl.bpp == 2u);
-                    const int64_t tpl_layer_pwid = is_gray ? tpl_layer_gray : tpl_layer_color;
                     const std::string layer_name = (nd && !nd->name_utf8.empty()) ? nd->name_utf8 : ("[Recovered] " + sl.uuid_hex.substr(0, 8));
                     const std::string csp_uuid   = format_csp_layer_uuid(sl.uuid_hex);
                     const uint32_t l_vis   = nd ? nd->layer_visibility : 1u;
@@ -3570,98 +3699,91 @@ inline bool splice_clip_tiles(
                         ? nd->expr_index : (is_gray ? 1 : 0);
                     const int32_t  l_cblk  = (nd && (nd->flags & kClipNodeFlagHas5dd)) ? nd->expr_black : 1;
                     const int32_t  l_cwht  = (nd && (nd->flags & kClipNodeFlagHas5dd)) ? nd->expr_white : ((sl.bpp == 1u) ? 0 : 1);
+
+                    // Optional LayerThumbnail row (NeedRefresh=5, zero tinted/Paper draw-color leakage!)
+                    if (!sl.thumb_ext_id.empty() && tpl_thumb_pwid > 0 && !th_cols.empty()) {
+                        thumb_id     = next_main_id++;
+                        thumb_off_id = next_main_id++;
+                        if (!insert_external_chunk(sl.thumb_ext_id) ||
+                            !insert_offscreen(thumb_off_id, canvas_id, layer_id, sl.thumb_attr, sl.thumb_ext_id)) {
+                            sql_ok = false; break;
+                        }
+                        const std::string tsql = build_thumb_insert_sql(
+                            thumb_id, layer_id, thumb_off_id,
+                            l_dcen != 0u, l_dmr, l_dmg, l_dmb, l_dsr, l_dsg, l_dsb,
+                            l_ctype, l_cblk, l_cwht);
+                        if (sq.exec(db, tsql.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                    }
+
                     {
                         std::string ins_c, sel_c;
-                        auto val_for_col = [&](const std::string& c) -> std::string {
-                            if (c == "MainId")                        return std::to_string(layer_id);
-                            if (c == "CanvasId")                      return std::to_string(canvas_id);
-                            if (c == "LayerName")                     return "?1";
-                            if (c == "LayerUuid")                     return "?2";
-                            if (c == "LayerType")                     return "1";
-                            if (c == "LayerColorTypeIndex")           return std::to_string(l_ctype);
-                            if (c == "LayerColorTypeBlackChecked")    return std::to_string(l_cblk);
-                            if (c == "LayerColorTypeWhiteChecked")    return std::to_string(l_cwht);
-                            if (c == "LayerLock")                     return std::to_string(l_lock);
-                            if (c == "LayerClip")                     return std::to_string(l_clip);
-                            if (c == "LayerMasking")                  return std::to_string(l_msk);
-                            if (c == "LayerOffsetX")                  return std::to_string(l_ox);
-                            if (c == "LayerOffsetY")                  return std::to_string(l_oy);
-                            if (c == "LayerRenderOffscrOffsetX")      return std::to_string(l_rox);
-                            if (c == "LayerRenderOffscrOffsetY")      return std::to_string(l_roy);
-                            if (c == "LayerMaskOffsetX")              return std::to_string(l_mox);
-                            if (c == "LayerMaskOffsetY")              return std::to_string(l_moy);
-                            if (c == "LayerMaskOffscrOffsetX")        return std::to_string(l_msox);
-                            if (c == "LayerMaskOffscrOffsetY")        return std::to_string(l_msoy);
-                            if (c == "LayerComposite")                return std::to_string(l_blend);
-                            if (c == "LayerOpacity")                  return std::to_string(l_op);
-                            if (c == "LayerVisibility")               return std::to_string(l_vis);
-                            if (c == "LayerUsePaletteColor")          return std::to_string(l_upal);
-                            if (c == "LayerNoticeablePaletteColor")   return "0";
-                            if (c == "LayerPaletteRed")               return std::to_string(l_pr);
-                            if (c == "LayerPaletteGreen")             return std::to_string(l_pg);
-                            if (c == "LayerPaletteBlue")              return std::to_string(l_pb);
-                            if (c == "DrawColorEnable")               return std::to_string(l_dcen);
-                            if (c == "DrawColorMainRed")              return std::to_string(l_dmr);
-                            if (c == "DrawColorMainGreen")            return std::to_string(l_dmg);
-                            if (c == "DrawColorMainBlue")             return std::to_string(l_dmb);
-                            if (c == "DrawColorSubRed")               return std::to_string(l_dsr);
-                            if (c == "DrawColorSubGreen")             return std::to_string(l_dsg);
-                            if (c == "DrawColorSubBlue")              return std::to_string(l_dsb);
-                            if (c == "DraftLayer")                    return std::to_string(l_draft);
-                            if (c == "RulerRange" || c == "SpecialRulerManager" ||
-                                c == "LayerFolder" || c == "LayerSelect" ||
-                                c == "LayerNextIndex" || c == "LayerFirstChildIndex" ||
-                                c == "LayerLayerMaskMipmap" || c == "LayerLayerMaskThumbnail") return "0";
-                            if (c == "LayerRenderMipmap")             return std::to_string(mm_id);
-                            if (c == "LayerRenderThumbnail")          return std::to_string(thumb_id);
-                            return "";
+                        int b_idx = 1, b_name = 0, b_uuid = 0, b_lt = 0;
+                        auto add_kv = [&](const char* cn, const std::string& expr) {
+                            if (!has_c(layer_cols, cn)) return;
+                            if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
+                            ins_c += cn;
+                            sel_c += expr;
                         };
-                        if (tpl_layer_pwid > 0) {
-                            for (const auto& c : layer_cols) {
-                                if (c == "_PW_ID") continue;
-                                if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                                ins_c += c;
-                                const std::string ov = val_for_col(c);
-                                sel_c += ov.empty() ? c : ov;
-                            }
-                            std::string lsql = "INSERT INTO Layer(" + ins_c + ") SELECT " + sel_c +
-                                               " FROM Layer WHERE _PW_ID = " + std::to_string(tpl_layer_pwid) + ";";
-                            void* lst = nullptr;
-                            if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
-                            sq.bind_text(lst, 1, layer_name.c_str(), static_cast<int>(layer_name.size()), WinSqlite3Api::transient_dtor());
-                            sq.bind_text(lst, 2, csp_uuid.c_str(),   static_cast<int>(csp_uuid.size()),   WinSqlite3Api::transient_dtor());
-                            const bool ok_i = (sq.step(lst) == WinSqlite3Api::kDone);
-                            sq.finalize(lst);
-                            if (!ok_i) { sql_ok = false; break; }
-                        } else {
-                            auto add_v = [&](const char* cn) {
-                                if (!has_c(layer_cols, cn)) return;
-                                if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                                ins_c += cn; sel_c += val_for_col(cn);
-                            };
-                            if (use_main_id) add_v("MainId");
-                            else if (has_c(layer_cols, "_PW_ID")) { ins_c += "_PW_ID"; sel_c += std::to_string(layer_id); }
-                            for (const char* cn : {
-                                "CanvasId","LayerName","LayerUuid","LayerType","LayerColorTypeIndex",
-                                "LayerColorTypeBlackChecked","LayerColorTypeWhiteChecked","LayerLock","LayerClip",
-                                "LayerMasking","LayerOffsetX","LayerOffsetY","LayerRenderOffscrOffsetX","LayerRenderOffscrOffsetY",
-                                "LayerMaskOffsetX","LayerMaskOffsetY","LayerMaskOffscrOffsetX","LayerMaskOffscrOffsetY",
-                                "LayerOpacity","LayerComposite","LayerFolder","LayerVisibility","LayerSelect",
-                                "LayerUsePaletteColor","LayerNoticeablePaletteColor","LayerPaletteRed","LayerPaletteGreen","LayerPaletteBlue",
-                                "DrawColorEnable","DrawColorMainRed","DrawColorMainGreen","DrawColorMainBlue",
-                                "DrawColorSubRed","DrawColorSubGreen","DrawColorSubBlue","DraftLayer",
-                                "LayerNextIndex","LayerFirstChildIndex","LayerRenderMipmap","LayerLayerMaskMipmap",
-                                "LayerRenderThumbnail","LayerLayerMaskThumbnail"
-                            }) add_v(cn);
-                            std::string lsql = "INSERT INTO Layer(" + ins_c + ") VALUES(" + sel_c + ");";
-                            void* lst = nullptr;
-                            if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
-                            if (has_c(layer_cols, "LayerName")) sq.bind_text(lst, 1, layer_name.c_str(), static_cast<int>(layer_name.size()), WinSqlite3Api::transient_dtor());
-                            if (has_c(layer_cols, "LayerUuid")) sq.bind_text(lst, 2, csp_uuid.c_str(),   static_cast<int>(csp_uuid.size()),   WinSqlite3Api::transient_dtor());
-                            const bool ok_i = (sq.step(lst) == WinSqlite3Api::kDone);
-                            sq.finalize(lst);
-                            if (!ok_i) { sql_ok = false; break; }
+                        if (use_main_id) add_kv("MainId", std::to_string(layer_id));
+                        else add_kv("_PW_ID", std::to_string(layer_id));
+                        add_kv("CanvasId", std::to_string(canvas_id));
+                        if (has_c(layer_cols, "LayerName")) { b_name = b_idx++; add_kv("LayerName", "?" + std::to_string(b_name)); }
+                        if (has_c(layer_cols, "LayerUuid")) { b_uuid = b_idx++; add_kv("LayerUuid", "?" + std::to_string(b_uuid)); }
+                        add_kv("LayerType",                   "1");
+                        add_kv("LayerLock",                   std::to_string(l_lock));
+                        add_kv("LayerClip",                   std::to_string(l_clip));
+                        add_kv("LayerMasking",                std::to_string(l_msk));
+                        add_kv("LayerOffsetX",                std::to_string(l_ox));
+                        add_kv("LayerOffsetY",                std::to_string(l_oy));
+                        add_kv("LayerRenderOffscrOffsetX",    std::to_string(l_rox));
+                        add_kv("LayerRenderOffscrOffsetY",    std::to_string(l_roy));
+                        add_kv("LayerMaskOffsetX",            std::to_string(l_mox));
+                        add_kv("LayerMaskOffsetY",            std::to_string(l_moy));
+                        add_kv("LayerMaskOffscrOffsetX",      std::to_string(l_msox));
+                        add_kv("LayerMaskOffscrOffsetY",      std::to_string(l_msoy));
+                        add_kv("LayerOpacity",                std::to_string(l_op));
+                        add_kv("LayerComposite",              std::to_string(l_blend));
+                        add_kv("LayerUsePaletteColor",        std::to_string(l_upal));
+                        add_kv("LayerNoticeablePaletteColor", "0");
+                        add_kv("LayerPaletteRed",             std::to_string(l_pr));
+                        add_kv("LayerPaletteGreen",           std::to_string(l_pg));
+                        add_kv("LayerPaletteBlue",            std::to_string(l_pb));
+                        add_kv("LayerFolder",                 "0");
+                        add_kv("LayerVisibility",             std::to_string(l_vis));
+                        add_kv("LayerSelect",                 "0");
+                        add_kv("LayerNextIndex",              "0");
+                        add_kv("LayerFirstChildIndex",        "0");
+                        add_kv("LayerRenderMipmap",           std::to_string(mm_id));
+                        add_kv("LayerLayerMaskMipmap",        "0");
+                        add_kv("LayerRenderThumbnail",        std::to_string(thumb_id));
+                        add_kv("LayerLayerMaskThumbnail",     "0");
+                        add_kv("LayerColorTypeIndex",         std::to_string(l_ctype));
+                        add_kv("LayerColorTypeBlackChecked",  std::to_string(l_cblk));
+                        add_kv("LayerColorTypeWhiteChecked",  std::to_string(l_cwht));
+                        if (has_c(layer_cols, "LightTableInfo")) { b_lt = b_idx++; add_kv("LightTableInfo", "?" + std::to_string(b_lt)); }
+                        if (l_draft != 0) {
+                            add_kv("DraftLayer", "1");
                         }
+                        if (l_dcen != 0u) {
+                            add_kv("DrawColorEnable",    "1");
+                            add_kv("DrawColorMainRed",   std::to_string(l_dmr));
+                            add_kv("DrawColorMainGreen", std::to_string(l_dmg));
+                            add_kv("DrawColorMainBlue",  std::to_string(l_dmb));
+                            add_kv("DrawColorSubRed",    std::to_string(l_dsr));
+                            add_kv("DrawColorSubGreen",  std::to_string(l_dsg));
+                            add_kv("DrawColorSubBlue",   std::to_string(l_dsb));
+                        }
+                        // All other dynamic PropBag columns (SpecialRulerManager, RulerRange, GuideMove,
+                        // RulerVectorIndex, effects, previews, timeline, 3D, vector, etc.) default to NULL.
+                        const std::string lsql = "INSERT INTO Layer(" + ins_c + ") VALUES(" + sel_c + ");";
+                        void* lst = nullptr;
+                        if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
+                        if (b_name > 0) sq.bind_text(lst, b_name, layer_name.c_str(), static_cast<int>(layer_name.size()), WinSqlite3Api::transient_dtor());
+                        if (b_uuid > 0) sq.bind_text(lst, b_uuid, csp_uuid.c_str(),   static_cast<int>(csp_uuid.size()),   WinSqlite3Api::transient_dtor());
+                        if (b_lt > 0)   sq.bind_blob(lst, b_lt,   kEmptyLightTableInfo, static_cast<int>(sizeof(kEmptyLightTableInfo)), WinSqlite3Api::transient_dtor());
+                        const bool ok_i = (sq.step(lst) == WinSqlite3Api::kDone);
+                        sq.finalize(lst);
+                        if (!ok_i) { sql_ok = false; break; }
                     }
                     final_uuid_to_id[sl.uuid_hex] = layer_id;
 
@@ -3743,100 +3865,91 @@ inline bool splice_clip_tiles(
                         if (has_c(mip_cols, "BaseMipmapInfo")) add_lit("BaseMipmapInfo", std::to_string(mi_id));
                         if (sq.exec(db, ("INSERT INTO Mipmap(" + cols_s + ") VALUES(" + vals_s + ");").c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
                     }
+                    const uint32_t f_dcen = nd ? nd->draw_color_enable : 0u;
+                    const uint32_t f_dmr  = nd ? nd->draw_main_r : 0u;
+                    const uint32_t f_dmg  = nd ? nd->draw_main_g : 0u;
+                    const uint32_t f_dmb  = nd ? nd->draw_main_b : 0u;
+                    const uint32_t f_dsr  = nd ? nd->draw_sub_r  : 0u;
+                    const uint32_t f_dsg  = nd ? nd->draw_sub_g  : 0u;
+                    const uint32_t f_dsb  = nd ? nd->draw_sub_b  : 0u;
                     if (!sf.thumb_ext_id.empty() && tpl_thumb_pwid > 0 && !th_cols.empty()) {
                         thumb_id = next_main_id++; thumb_off_id = next_main_id++;
                         if (!insert_external_chunk(sf.thumb_ext_id) || !insert_offscreen(thumb_off_id, canvas_id, layer_id, sf.thumb_attr, sf.thumb_ext_id)) { sql_ok = false; break; }
-                        std::string ins_c, sel_c;
-                        for (const auto& c : th_cols) {
-                            if (c == "_PW_ID") continue;
-                            if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                            ins_c += c;
-                            if (c == "MainId") sel_c += std::to_string(thumb_id);
-                            else if (c == "CanvasId") sel_c += std::to_string(canvas_id);
-                            else if (c == "LayerId") sel_c += std::to_string(layer_id);
-                            else if (c == "ThumbnailOffscreen") sel_c += std::to_string(thumb_off_id);
-                            else if (c.find("NeedRefresh") != std::string::npos) sel_c += "5";
-                            else sel_c += c;
-                        }
-                        if (sq.exec(db, ("INSERT INTO LayerThumbnail(" + ins_c + ") SELECT " + sel_c + " FROM LayerThumbnail WHERE _PW_ID = " + std::to_string(tpl_thumb_pwid) + ";").c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                        const std::string tsql = build_thumb_insert_sql(
+                            thumb_id, layer_id, thumb_off_id,
+                            f_dcen != 0u, f_dmr, f_dmg, f_dmb, f_dsr, f_dsg, f_dsb,
+                            0, 1, 1);
+                        if (sq.exec(db, tsql.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
                     }
                     const std::string fname = (nd && !nd->name_utf8.empty()) ? nd->name_utf8 : ("[Recovered Folder] " + sf.uuid_hex.substr(0, 8));
                     const std::string fuuid = format_csp_layer_uuid(sf.uuid_hex);
                     const uint32_t f_fld = (nd && nd->layer_folder != 0u) ? nd->layer_folder : 17u;
                     const uint32_t f_msk = (nd ? nd->layer_masking : 0u) | 32u;
-                    const int64_t use_tpl = (tpl_folder_pwid > 0) ? tpl_folder_pwid : tpl_layer_color;
-                    auto fval = [&](const std::string& c) -> std::string {
-                        if (c == "MainId") return std::to_string(layer_id);
-                        if (c == "CanvasId") return std::to_string(canvas_id);
-                        if (c == "LayerName") return "?1";
-                        if (c == "LayerUuid") return "?2";
-                        if (c == "LayerType") return "0";
-                        if (c == "LayerFolder") return std::to_string(f_fld);
-                        if (c == "LayerMasking") return std::to_string(f_msk);
-                        if (c == "LayerVisibility") return std::to_string(nd ? nd->layer_visibility : 1u);
-                        if (c == "LayerLock") return std::to_string(nd ? nd->layer_lock : 0u);
-                        if (c == "LayerClip") return std::to_string(nd ? nd->layer_clip : 0u);
-                        if (c == "LayerOpacity") return std::to_string(nd ? nd->opacity : 256);
-                        if (c == "LayerComposite") return std::to_string(nd ? nd->blend_mode : 0);
-                        if (c == "LayerUsePaletteColor") return std::to_string(nd ? nd->use_palette_color : 0u);
-                        if (c == "LayerNoticeablePaletteColor") return "0";
-                        if (c == "LayerPaletteRed") return std::to_string(nd ? nd->pal_r : 0u);
-                        if (c == "LayerPaletteGreen") return std::to_string(nd ? nd->pal_g : 0u);
-                        if (c == "LayerPaletteBlue") return std::to_string(nd ? nd->pal_b : 0u);
-                        if (c == "DrawColorEnable") return std::to_string(nd ? nd->draw_color_enable : 0u);
-                        if (c == "DrawColorMainRed") return std::to_string(nd ? nd->draw_main_r : 0u);
-                        if (c == "DrawColorMainGreen") return std::to_string(nd ? nd->draw_main_g : 0u);
-                        if (c == "DrawColorMainBlue") return std::to_string(nd ? nd->draw_main_b : 0u);
-                        if (c == "DrawColorSubRed") return std::to_string(nd ? nd->draw_sub_r : 0u);
-                        if (c == "DrawColorSubGreen") return std::to_string(nd ? nd->draw_sub_g : 0u);
-                        if (c == "DrawColorSubBlue") return std::to_string(nd ? nd->draw_sub_b : 0u);
-                        if (c == "DraftLayer") return std::to_string((nd && (nd->flags & kClipNodeFlagIsDraft)) ? 1 : 0);
-                        if (c == "LayerOffsetX" || c == "LayerOffsetY" || c == "LayerRenderOffscrOffsetX" || c == "LayerRenderOffscrOffsetY" ||
-                            c == "LayerMaskOffsetX" || c == "LayerMaskOffsetY" || c == "LayerMaskOffscrOffsetX" || c == "LayerMaskOffscrOffsetY" ||
-                            c == "LayerSelect" || c == "LayerNextIndex" || c == "LayerFirstChildIndex" ||
-                            c == "LayerLayerMaskMipmap" || c == "LayerLayerMaskThumbnail" || c == "RulerRange" || c == "SpecialRulerManager") return "0";
-                        if (c == "LayerRenderMipmap") return std::to_string(mm_id);
-                        if (c == "LayerRenderThumbnail") return std::to_string(thumb_id);
-                        return "";
-                    };
-                    std::string ins_c, sel_c;
-                    if (use_tpl > 0) {
-                        for (const auto& c : layer_cols) {
-                            if (c == "_PW_ID") continue;
-                            if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                            ins_c += c;
-                            const std::string ov = fval(c);
-                            sel_c += ov.empty() ? c : ov;
-                        }
-                        void* lst = nullptr;
-                        std::string lsql = "INSERT INTO Layer(" + ins_c + ") SELECT " + sel_c + " FROM Layer WHERE _PW_ID = " + std::to_string(use_tpl) + ";";
-                        if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
-                        sq.bind_text(lst, 1, fname.c_str(), static_cast<int>(fname.size()), WinSqlite3Api::transient_dtor());
-                        sq.bind_text(lst, 2, fuuid.c_str(), static_cast<int>(fuuid.size()), WinSqlite3Api::transient_dtor());
-                        const bool ok_i = (sq.step(lst) == WinSqlite3Api::kDone);
-                        sq.finalize(lst);
-                        if (!ok_i) { sql_ok = false; break; }
-                    } else {
-                        auto add_fv = [&](const char* cn) {
+                    {
+                        std::string ins_c, sel_c;
+                        int b_idx = 1, b_name = 0, b_uuid = 0, b_lt = 0;
+                        auto add_fv = [&](const char* cn, const std::string& expr) {
                             if (!has_c(layer_cols, cn)) return;
                             if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                            ins_c += cn; sel_c += fval(cn);
+                            ins_c += cn;
+                            sel_c += expr;
                         };
-                        if (use_main_id) add_fv("MainId");
-                        else if (has_c(layer_cols, "_PW_ID")) { ins_c += "_PW_ID"; sel_c += std::to_string(layer_id); }
-                        for (const char* cn : {
-                            "CanvasId","LayerName","LayerUuid","LayerType","LayerFolder","LayerMasking","LayerVisibility",
-                            "LayerLock","LayerClip","LayerOpacity","LayerComposite","LayerNextIndex","LayerFirstChildIndex",
-                            "LayerUsePaletteColor","LayerNoticeablePaletteColor","LayerPaletteRed","LayerPaletteGreen","LayerPaletteBlue",
-                            "DrawColorEnable","DrawColorMainRed","DrawColorMainGreen","DrawColorMainBlue",
-                            "DrawColorSubRed","DrawColorSubGreen","DrawColorSubBlue","DraftLayer",
-                            "LayerRenderMipmap","LayerLayerMaskMipmap","LayerRenderThumbnail","LayerLayerMaskThumbnail"
-                        }) add_fv(cn);
+                        if (use_main_id) add_fv("MainId", std::to_string(layer_id));
+                        else add_fv("_PW_ID", std::to_string(layer_id));
+                        add_fv("CanvasId", std::to_string(canvas_id));
+                        if (has_c(layer_cols, "LayerName")) { b_name = b_idx++; add_fv("LayerName", "?" + std::to_string(b_name)); }
+                        if (has_c(layer_cols, "LayerUuid")) { b_uuid = b_idx++; add_fv("LayerUuid", "?" + std::to_string(b_uuid)); }
+                        add_fv("LayerType",                   "0");
+                        add_fv("LayerLock",                   std::to_string(nd ? nd->layer_lock : 0u));
+                        add_fv("LayerClip",                   std::to_string(nd ? nd->layer_clip : 0u));
+                        add_fv("LayerMasking",                std::to_string(f_msk));
+                        add_fv("LayerOffsetX",                "0");
+                        add_fv("LayerOffsetY",                "0");
+                        add_fv("LayerRenderOffscrOffsetX",    "0");
+                        add_fv("LayerRenderOffscrOffsetY",    "0");
+                        add_fv("LayerMaskOffsetX",            "0");
+                        add_fv("LayerMaskOffsetY",            "0");
+                        add_fv("LayerMaskOffscrOffsetX",      "0");
+                        add_fv("LayerMaskOffscrOffsetY",      "0");
+                        add_fv("LayerOpacity",                std::to_string(nd ? nd->opacity : 256));
+                        add_fv("LayerComposite",              std::to_string(nd ? nd->blend_mode : 0));
+                        add_fv("LayerUsePaletteColor",        std::to_string(nd ? nd->use_palette_color : 0u));
+                        add_fv("LayerNoticeablePaletteColor", "0");
+                        add_fv("LayerPaletteRed",             std::to_string(nd ? nd->pal_r : 0u));
+                        add_fv("LayerPaletteGreen",           std::to_string(nd ? nd->pal_g : 0u));
+                        add_fv("LayerPaletteBlue",            std::to_string(nd ? nd->pal_b : 0u));
+                        add_fv("LayerFolder",                 std::to_string(f_fld));
+                        add_fv("LayerVisibility",             std::to_string(nd ? nd->layer_visibility : 1u));
+                        add_fv("LayerSelect",                 "0");
+                        add_fv("LayerNextIndex",              "0");
+                        add_fv("LayerFirstChildIndex",        "0");
+                        add_fv("LayerRenderMipmap",           std::to_string(mm_id));
+                        add_fv("LayerLayerMaskMipmap",        "0");
+                        add_fv("LayerRenderThumbnail",        std::to_string(thumb_id));
+                        add_fv("LayerLayerMaskThumbnail",     "0");
+                        if (has_c(layer_cols, "LightTableInfo")) { b_lt = b_idx++; add_fv("LightTableInfo", "?" + std::to_string(b_lt)); }
+                        if (nd && (nd->flags & kClipNodeFlagIsDraft)) {
+                            add_fv("DraftLayer", "1");
+                        }
+                        if (f_dcen != 0u) {
+                            add_fv("DrawColorEnable",    "1");
+                            add_fv("DrawColorMainRed",   std::to_string(f_dmr));
+                            add_fv("DrawColorMainGreen", std::to_string(f_dmg));
+                            add_fv("DrawColorMainBlue",  std::to_string(f_dmb));
+                            add_fv("DrawColorSubRed",    std::to_string(f_dsr));
+                            add_fv("DrawColorSubGreen",  std::to_string(f_dsg));
+                            add_fv("DrawColorSubBlue",   std::to_string(f_dsb));
+                        }
+                        if (nd && nd->kind == kClipNodeAnimFolder) {
+                            add_fv("AnimationFolder", "1");
+                        }
+                        // LayerColorType* and all other dynamic PropBag columns default to NULL on folders.
+                        const std::string lsql = "INSERT INTO Layer(" + ins_c + ") VALUES(" + sel_c + ");";
                         void* lst = nullptr;
-                        std::string lsql = "INSERT INTO Layer(" + ins_c + ") VALUES(" + sel_c + ");";
                         if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
-                        if (has_c(layer_cols, "LayerName")) sq.bind_text(lst, 1, fname.c_str(), static_cast<int>(fname.size()), WinSqlite3Api::transient_dtor());
-                        if (has_c(layer_cols, "LayerUuid")) sq.bind_text(lst, 2, fuuid.c_str(), static_cast<int>(fuuid.size()), WinSqlite3Api::transient_dtor());
+                        if (b_name > 0) sq.bind_text(lst, b_name, fname.c_str(), static_cast<int>(fname.size()), WinSqlite3Api::transient_dtor());
+                        if (b_uuid > 0) sq.bind_text(lst, b_uuid, fuuid.c_str(), static_cast<int>(fuuid.size()), WinSqlite3Api::transient_dtor());
+                        if (b_lt > 0)   sq.bind_blob(lst, b_lt,   kEmptyLightTableInfo, static_cast<int>(sizeof(kEmptyLightTableInfo)), WinSqlite3Api::transient_dtor());
                         const bool ok_i = (sq.step(lst) == WinSqlite3Api::kDone);
                         sq.finalize(lst);
                         if (!ok_i) { sql_ok = false; break; }
@@ -3888,19 +4001,11 @@ inline bool splice_clip_tiles(
                         if (!sm.thumb_ext_id.empty() && tpl_thumb_pwid > 0 && !th_cols.empty()) {
                             thumb_id = next_main_id++; thumb_off_id = next_main_id++;
                             if (!insert_external_chunk(sm.thumb_ext_id) || !insert_offscreen(thumb_off_id, canvas_id, tgt_lid, sm.thumb_attr, sm.thumb_ext_id)) { sql_ok = false; break; }
-                            std::string ins_c, sel_c;
-                            for (const auto& c : th_cols) {
-                                if (c == "_PW_ID") continue;
-                                if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                                ins_c += c;
-                                if (c == "MainId") sel_c += std::to_string(thumb_id);
-                                else if (c == "CanvasId") sel_c += std::to_string(canvas_id);
-                                else if (c == "LayerId") sel_c += std::to_string(tgt_lid);
-                                else if (c == "ThumbnailOffscreen") sel_c += std::to_string(thumb_off_id);
-                                else if (c.find("NeedRefresh") != std::string::npos) sel_c += "5";
-                                else sel_c += c;
-                            }
-                            if (sq.exec(db, ("INSERT INTO LayerThumbnail(" + ins_c + ") SELECT " + sel_c + " FROM LayerThumbnail WHERE _PW_ID = " + std::to_string(tpl_thumb_pwid) + ";").c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                            const std::string tsql = build_thumb_insert_sql(
+                                thumb_id, tgt_lid, thumb_off_id,
+                                false, 0u, 0u, 0u, 0u, 0u, 0u,
+                                1, 1, 0);
+                            if (sq.exec(db, tsql.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
                         }
                         std::string uq = std::string("UPDATE Layer SET LayerLayerMaskMipmap = ") + std::to_string(mm_id) +
                             (has_c(layer_cols, "LayerLayerMaskThumbnail") && thumb_id > 0 ? (", LayerLayerMaskThumbnail = " + std::to_string(thumb_id)) : "") +
@@ -3949,7 +4054,7 @@ inline bool splice_clip_tiles(
                         add_set("LayerPaletteRed", std::to_string(nd.pal_r));
                         add_set("LayerPaletteGreen", std::to_string(nd.pal_g));
                         add_set("LayerPaletteBlue", std::to_string(nd.pal_b));
-                        add_set("DrawColorEnable", std::to_string(nd.draw_color_enable));
+                        add_set("DrawColorEnable", nd.draw_color_enable ? "1" : "NULL");
                         if (nd.flags & kClipNodeFlagHasDrawColor) {
                             add_set("DrawColorMainRed", std::to_string(nd.draw_main_r));
                             add_set("DrawColorMainGreen", std::to_string(nd.draw_main_g));
@@ -3958,7 +4063,7 @@ inline bool splice_clip_tiles(
                             add_set("DrawColorSubGreen", std::to_string(nd.draw_sub_g));
                             add_set("DrawColorSubBlue", std::to_string(nd.draw_sub_b));
                         }
-                        add_set("DraftLayer", std::to_string((nd.flags & kClipNodeFlagIsDraft) ? 1 : 0));
+                        add_set("DraftLayer", (nd.flags & kClipNodeFlagIsDraft) ? "1" : "NULL");
                         if (bm.layer_folder != 0 && nd.layer_folder != 0u) {
                             add_set("LayerFolder", std::to_string(nd.layer_folder));
                         }
@@ -4176,6 +4281,49 @@ inline bool splice_clip_tiles(
                     } else {
                         sq.exec(db, "ROLLBACK TO SAVEPOINT tree; RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr);
                         if (out_stats) ++out_stats->relink_rollbacks;
+                    }
+                }
+            }
+
+            // Unconditional ElemScheme.MaxIndex sync so CSP never allocates colliding MainIds on reopen.
+            if (sql_ok && use_main_id) {
+                const auto es_cols = get_cols("ElemScheme");
+                if (has_c(es_cols, "TableName") && has_c(es_cols, "MaxIndex")) {
+                    for (const char* tbl : { "Layer", "Mipmap", "MipmapInfo", "Offscreen", "LayerThumbnail" }) {
+                        const auto tcols = get_cols(tbl);
+                        if (!has_c(tcols, "MainId")) continue;
+                        int64_t mx = 0;
+                        {
+                            void* qst = nullptr;
+                            const std::string q = std::string("SELECT COALESCE(MAX(MainId), 0) FROM ") + tbl + ";";
+                            if (sq.prepare_v2(db, q.c_str(), -1, &qst, nullptr) == WinSqlite3Api::kOk && qst) {
+                                if (sq.step(qst) == WinSqlite3Api::kRow) mx = sq.column_int64(qst, 0);
+                                sq.finalize(qst);
+                            }
+                        }
+                        if (mx <= 0) continue;
+                        bool has_row = false;
+                        int64_t es_val = 0;
+                        {
+                            void* est = nullptr;
+                            const std::string eq = std::string("SELECT COALESCE(MaxIndex, 0) FROM ElemScheme WHERE TableName = '") + tbl + "';";
+                            if (sq.prepare_v2(db, eq.c_str(), -1, &est, nullptr) == WinSqlite3Api::kOk && est) {
+                                if (sq.step(est) == WinSqlite3Api::kRow) {
+                                    has_row = true;
+                                    es_val = sq.column_int64(est, 0);
+                                }
+                                sq.finalize(est);
+                            }
+                        }
+                        if (has_row && es_val < mx) {
+                            const std::string uq = std::string("UPDATE ElemScheme SET MaxIndex = ") + std::to_string(mx) +
+                                " WHERE TableName = '" + tbl + "' AND COALESCE(MaxIndex, 0) < " + std::to_string(mx) + ";";
+                            if (sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
+                                sql_ok = false;
+                                break;
+                            }
+                            if (out_stats) ++out_stats->elem_scheme_synced;
+                        }
                     }
                 }
             }
