@@ -2012,15 +2012,21 @@ public:
             have_tree_snap ? &tree_snap : nullptr
         );
         if (!ok && best_effort) {
-            const std::wstring tmp_fb = out_clip_path + L".tmp";
             std::string fb_err;
-            if (CopyFileW(base_cp_path.c_str(), tmp_fb.c_str(), FALSE) != 0 &&
-                verify_clip_file(tmp_fb, fb_err, true) &&
-                MoveFileExW(tmp_fb.c_str(), out_clip_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            // First try pure base-checkpoint self-repair (handles dup MainId / zero FK / behind ElemScheme)
+            if (splice_clip_tiles(base_cp_path, out_clip_path, {}, fb_err, nullptr, 0, 0, out_splice_stats, nullptr)) {
                 err.clear();
                 ok = true;
             } else {
-                DeleteFileW(tmp_fb.c_str());
+                const std::wstring tmp_fb = out_clip_path + L".tmp";
+                if (CopyFileW(base_cp_path.c_str(), tmp_fb.c_str(), FALSE) != 0 &&
+                    verify_clip_file(tmp_fb, fb_err, true, false) &&
+                    MoveFileExW(tmp_fb.c_str(), out_clip_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+                    err.clear();
+                    ok = true;
+                } else {
+                    DeleteFileW(tmp_fb.c_str());
+                }
             }
         }
         if (ok && have_preview && out_used_preview) {

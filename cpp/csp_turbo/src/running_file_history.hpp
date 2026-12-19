@@ -2537,33 +2537,46 @@ private:
             // CRITICAL: Real CSP .clip files have BOTH `_PW_ID` (1..N row number) AND `MainId`
             // (entity ID referenced by LayerRenderMipmap / BaseMipmapInfo / Offscreen)!
             // Always prefer `MainId` first, falling back to `_PW_ID` only for minimal synthetic schemas.
+            const char* lay_id = has_col("Layer", "MainId")      ? "MainId" : (has_col("Layer", "_PW_ID")      ? "_PW_ID" : nullptr);
             const char* mip_id = has_col("Mipmap", "MainId")     ? "MainId" : (has_col("Mipmap", "_PW_ID")     ? "_PW_ID" : nullptr);
             const char* mi_id  = has_col("MipmapInfo", "MainId") ? "MainId" : (has_col("MipmapInfo", "_PW_ID") ? "_PW_ID" : nullptr);
             const char* off_id = has_col("Offscreen", "MainId")  ? "MainId" : (has_col("Offscreen", "_PW_ID")  ? "_PW_ID" : nullptr);
             const char* msk_col = has_col("Layer", "LayerLayerMaskMipmap") ? "LayerLayerMaskMipmap"
                                 : (has_col("Layer", "LayerMaskMipmap") ? "LayerMaskMipmap" : nullptr);
+            const bool has_mm_lid = has_col("Mipmap", "LayerId");
+            const bool has_mi_lid = has_col("MipmapInfo", "LayerId");
+            const bool has_of_lid = has_col("Offscreen", "LayerId");
+            const auto lid_cond = [&](const char* alias, bool has_lid) -> std::string {
+                if (!has_lid || !lay_id) return std::string();
+                return std::string(" AND (") + alias + ".LayerId IS NULL OR " + alias + ".LayerId = 0 OR " + alias + ".LayerId = l." + lay_id + ")";
+            };
 
             if (mip_id && mi_id && off_id &&
                 has_col("Layer", "LayerUuid") && has_col("Layer", "LayerRenderMipmap") &&
                 has_col("Mipmap", "BaseMipmapInfo") && has_col("Offscreen", "BlockData")) {
                 std::string sql =
                     std::string("SELECT l.LayerUuid, CAST(or1.BlockData AS TEXT), ") +
-                    (msk_col ? "CAST(om1.BlockData AS TEXT) " : "NULL ") +
+                    (msk_col ? "CAST(om1.BlockData AS TEXT), " : "NULL, ") +
+                    "l.rowid "
                     "FROM Layer l "
-                    "LEFT JOIN Mipmap mr ON mr." + mip_id + " = l.LayerRenderMipmap "
-                    "LEFT JOIN MipmapInfo mir ON mir." + mi_id + " = mr.BaseMipmapInfo "
-                    "LEFT JOIN Offscreen or1 ON or1." + off_id + " = mir.Offscreen ";
+                    "LEFT JOIN Mipmap mr ON mr." + mip_id + " = l.LayerRenderMipmap" + lid_cond("mr", has_mm_lid) + " "
+                    "LEFT JOIN MipmapInfo mir ON mir." + mi_id + " = mr.BaseMipmapInfo" + lid_cond("mir", has_mi_lid) + " "
+                    "LEFT JOIN Offscreen or1 ON or1." + off_id + " = mir.Offscreen" + lid_cond("or1", has_of_lid) + " ";
                 if (msk_col) {
-                    sql += std::string("LEFT JOIN Mipmap mm ON mm.") + mip_id + " = l." + msk_col + " "
-                           "LEFT JOIN MipmapInfo mim ON mim." + mi_id + " = mm.BaseMipmapInfo "
-                           "LEFT JOIN Offscreen om1 ON om1." + off_id + " = mim.Offscreen ";
+                    sql += std::string("LEFT JOIN Mipmap mm ON mm.") + mip_id + " = l." + msk_col + lid_cond("mm", has_mm_lid) + " "
+                           "LEFT JOIN MipmapInfo mim ON mim." + mi_id + " = mm.BaseMipmapInfo" + lid_cond("mim", has_mi_lid) + " "
+                           "LEFT JOIN Offscreen om1 ON om1." + off_id + " = mim.Offscreen" + lid_cond("om1", has_of_lid) + " ";
                 }
+                sql += "ORDER BY l.rowid ASC, or1.rowid ASC";
+                if (msk_col) sql += ", om1.rowid ASC";
                 sql += ";";
 
                 void* st = nullptr;
                 if (sq.prepare_v2(db, sql.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
                     static constexpr char kHex[] = "0123456789ABCDEF";
+                    std::unordered_set<int64_t> seen_lrowids;
                     while (sq.step(st) == WinSqlite3Api::kRow) {
+                        if (!seen_lrowids.insert(sq.column_int64(st, 3)).second) continue;
                         ClipLayerExternalMap row{};
                         const int t0 = sq.column_type ? sq.column_type(st, 0) : WinSqlite3Api::kTypeBlob;
                         if (t0 == WinSqlite3Api::kTypeBlob) {
@@ -2854,7 +2867,8 @@ private:
         out_th = (th >= 16u && th <= 1024u) ? th : 256u;
         out_is_1bit_mono = (*reinterpret_cast<const uint32_t*>(os + 0xD0) != 0u) ? 1u : 0u;
         if ((abpp + rbpp) > 0u && (abpp + rbpp) <= 16u) {
-            out_raw_len = out_tw * out_th * (abpp + rbpp);
+            const uint32_t row_1ch = (out_is_1bit_mono != 0u) ? ((out_tw + 7u) / 8u) : out_tw;
+            out_raw_len = row_1ch * out_th * (abpp + rbpp);
         }
     }
 
@@ -4673,7 +4687,7 @@ private:
             return;
         }
         std::string verr;
-        if (verify_clip_file(source_clip, verr, true)) {
+        if (verify_clip_file(source_clip, verr, true, false /* don't hold guard solely for legacy dup MainIds */)) {
             if (!FatalCrashLatch::is_fatal_crash_cross_gen()) {
                 DeleteFileW(guard_path.c_str());
             }
@@ -4967,10 +4981,19 @@ private:
                 existing_png.size() >= 16u;
 
             PreviewBlobInput rec_preview{};
+            ClipSpliceStats cmp_stats{};
             if (!store_.reconstruct_snapshot_to_clip(
                     task.doc_id, target_cid, task.checkpoint_id, dst_cp, err,
-                    nullptr, &rec_preview, has_live_snapshot) ||
+                    nullptr, &rec_preview, has_live_snapshot, false, nullptr, &cmp_stats) ||
                 !is_clip_finalized_with_sqli(dst_cp)) {
+                bug_report::record_event(
+                    bug_report::EvtSrc::Diag,
+                    "History bg_compact failed: doc=%s cid=%lld cp=%lld err=%s (dup=%u fk=%u es=%u)",
+                    task.doc_id.c_str(),
+                    static_cast<long long>(target_cid),
+                    static_cast<long long>(task.checkpoint_id),
+                    err.empty() ? "finalize_check_failed" : err.c_str(),
+                    cmp_stats.dup_main_ids_repaired, cmp_stats.layer_fks_repaired, cmp_stats.elem_scheme_synced);
                 DeleteFileW(dst_cp.c_str());
                 return;
             }
@@ -5281,25 +5304,49 @@ private:
         const int ans = show_csp_modal_dialog(GetActiveWindow(), query_csp_theme(exe_base_), dlg);
         if (ans == 1) {
             std::vector<std::wstring> recovered_paths;
+            size_t failed_count = 0u;
+            std::string first_err;
             for (const auto& it : items) {
                 const int64_t now = history_util::utc_now_epoch_sec();
                 const std::wstring base = history_util::strip_extension(it.display_name.empty() ? L"document" : it.display_name);
-                const std::wstring out_clip = store_.recovered_dir() + L"\\" + base + L"_recovered_" + std::to_wstring(now) + L".clip";
+                const std::wstring out_clip = make_unique_recovered_clip_path(store_.recovered_dir(), base, L"recovered", now);
                 std::string err;
+                ClipSpliceStats sp_stats{};
                 bool ok = false;
                 if (!it.atomic_backup_path.empty()) {
                     ok = (CopyFileW(it.atomic_backup_path.c_str(), out_clip.c_str(), FALSE) != 0);
                     if (ok) DeleteFileW(it.atomic_backup_path.c_str());
+                    else err = "Failed copying pre-save atomic backup";
                 } else {
-                    ok = store_.reconstruct_snapshot_to_clip(it.doc_id, it.latest_commit_id, it.latest_checkpoint_id, out_clip, err, nullptr, nullptr, true, true, nullptr);
+                    ok = store_.reconstruct_snapshot_to_clip(it.doc_id, it.latest_commit_id, it.latest_checkpoint_id, out_clip, err, nullptr, nullptr, true, true, nullptr, &sp_stats);
                 }
                 if (ok) {
                     recovered_paths.push_back(out_clip);
                     if (stats_) stats_->history_recoveries.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    ++failed_count;
+                    if (first_err.empty()) first_err = err.empty() ? "Unknown recovery error" : err;
+                    bug_report::record_event(
+                        bug_report::EvtSrc::Diag,
+                        "Crash recovery failed: doc=%s cid=%lld cp=%lld err=%s (dup=%u fk=%u es=%u)",
+                        it.doc_id.c_str(),
+                        static_cast<long long>(it.latest_commit_id),
+                        static_cast<long long>(it.latest_checkpoint_id),
+                        err.empty() ? "unknown" : err.c_str(),
+                        sp_stats.dup_main_ids_repaired, sp_stats.layer_fks_repaired, sp_stats.elem_scheme_synced);
                 }
             }
             for (const auto& rp : recovered_paths) {
                 open_clip_directly_in_csp(rp);
+            }
+            if (failed_count > 0u) {
+                CspModalDialogDesc fdlg{};
+                fdlg.title   = L"CSP-Turbo Crash Recovery";
+                fdlg.heading = L"Some Files Could Not Be Recovered";
+                fdlg.body    = std::to_wstring(failed_count) + L" file(s) failed automatic recovery.\n\nDetails: " + utf8_to_wide(first_err);
+                fdlg.icon    = CspDialogIcon::Error;
+                fdlg.btn1    = L"OK";
+                show_csp_modal_dialog(GetActiveWindow(), query_csp_theme(exe_base_), fdlg);
             }
         } else if (ans == 2) {
             // User chose to browse history -> clear stale pre_save guards and open Time-Travel History palette
@@ -7135,19 +7182,46 @@ private:
         if (!st->snaps.empty()) st->sel_snap = 0;
     }
 
+    static std::wstring make_unique_recovered_clip_path(
+        const std::wstring& dir,
+        const std::wstring& stem,
+        const wchar_t*      tag,
+        int64_t             epoch_sec
+    ) {
+        const std::wstring prefix = dir + L"\\" + stem + L"_" + tag + L"_" + std::to_wstring(epoch_sec);
+        std::wstring cand = prefix + L".clip";
+        if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) return cand;
+        for (int n = 2; n <= 99; ++n) {
+            cand = prefix + L"_" + std::to_wstring(n) + L".clip";
+            if (GetFileAttributesW(cand.c_str()) == INVALID_FILE_ATTRIBUTES) return cand;
+        }
+        return prefix + L"_" + std::to_wstring(static_cast<unsigned long long>(GetTickCount64())) + L".clip";
+    }
+
     static void browser_export_selected(HWND hwnd, BrowserState* st) {
         if (!st || !st->engine) return;
         if (st->sel_doc < 0 || static_cast<size_t>(st->sel_doc) >= st->docs.size() ||
             st->sel_snap < 0 || static_cast<size_t>(st->sel_snap) >= st->snaps.size()) {
             return;
         }
-        const auto& doc  = st->docs[static_cast<size_t>(st->sel_doc)];
-        const auto& snap = st->snaps[static_cast<size_t>(st->sel_snap)];
+        const auto doc  = st->docs[static_cast<size_t>(st->sel_doc)];
+        const auto snap = st->snaps[static_cast<size_t>(st->sel_snap)];
         const std::wstring base = history_util::strip_extension(doc.display_name.empty() ? L"document" : doc.display_name);
-        const std::wstring out_p = st->engine->store_.recovered_dir() + L"\\" + base + L"_restored_" +
-                                   std::to_wstring(snap.created_epoch) + L".clip";
+        const std::wstring out_p = make_unique_recovered_clip_path(st->engine->store_.recovered_dir(), base, L"restored", snap.created_epoch);
         std::string err;
-        if (st->engine->store_.reconstruct_snapshot_to_clip(doc.doc_id, snap.commit_id, snap.checkpoint_id, out_p, err)) {
+        ClipSpliceStats sp_stats{};
+        if (st->engine->store_.reconstruct_snapshot_to_clip(
+                doc.doc_id, snap.commit_id, snap.checkpoint_id, out_p, err,
+                nullptr, nullptr, true, false, nullptr, &sp_stats)) {
+            if (sp_stats.dup_main_ids_repaired || sp_stats.layer_fks_repaired || sp_stats.elem_scheme_synced || sp_stats.relink_rollbacks) {
+                bug_report::record_event(
+                    bug_report::EvtSrc::Diag,
+                    "History restore repaired: doc=%s cid=%lld cp=%lld (dup=%u fk=%u es=%u roll=%u)",
+                    doc.doc_id.c_str(),
+                    static_cast<long long>(snap.commit_id),
+                    static_cast<long long>(snap.checkpoint_id),
+                    sp_stats.dup_main_ids_repaired, sp_stats.layer_fks_repaired, sp_stats.elem_scheme_synced, sp_stats.relink_rollbacks);
+            }
             if (st->engine->stats_) st->engine->stats_->history_recoveries.fetch_add(1, std::memory_order_relaxed);
             st->toast_text = L"Restored verified .clip -> " + out_p;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -7170,10 +7244,22 @@ private:
                 reveal_file_in_explorer(out_p, st->engine->store_.recovered_dir());
             }
         } else {
+            bug_report::record_event(
+                bug_report::EvtSrc::Diag,
+                "History restore failed: doc=%s cid=%lld cp=%lld err=%s (dup=%u fk=%u es=%u bpp=%u blk=%u)",
+                doc.doc_id.c_str(),
+                static_cast<long long>(snap.commit_id),
+                static_cast<long long>(snap.checkpoint_id),
+                err.empty() ? "unknown" : err.c_str(),
+                sp_stats.dup_main_ids_repaired, sp_stats.layer_fks_repaired, sp_stats.elem_scheme_synced,
+                sp_stats.bpp_repaired, sp_stats.blksize_patched);
+            st->toast_text = L"Snapshot restore failed";
+            InvalidateRect(hwnd, nullptr, FALSE);
+
             CspModalDialogDesc dlg{};
             dlg.title   = L"Time-Travel History";
             dlg.heading = L"Snapshot Restore Failed";
-            dlg.body    = utf8_to_wide(err);
+            dlg.body    = err.empty() ? L"Failed to reconstruct verified .clip snapshot." : utf8_to_wide(err);
             dlg.icon    = CspDialogIcon::Error;
             dlg.btn1    = L"OK";
             show_csp_modal_dialog(hwnd, st->theme, dlg);

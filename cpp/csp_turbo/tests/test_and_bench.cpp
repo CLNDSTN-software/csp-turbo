@@ -3516,6 +3516,658 @@ static int run_v22_kernel_parity_tests() {
         if (!t16_ok) { std::printf("  [FAIL] Recovery #184 T16 (ElemScheme.MaxIndex monotonicity): %s\n", t16_why.c_str()); ++fails; }
         else { std::printf("  [PASS] Recovery #184 T16 (ElemScheme.MaxIndex monotonicity + zero dup MainIds)\n"); }
 
+        // Helper for T18-T22: create a realistic CSP .clip where Offscreen/MipmapInfo/Mipmap/Layer/LayerThumbnail
+        // all use _PW_ID INTEGER PRIMARY KEY AUTOINCREMENT + non-unique MainId (matching real CSP 5.x DDL).
+        auto write_real_dup_clip = [&](
+            const std::wstring& out_path,
+            const std::vector<std::pair<std::string, std::vector<uint8_t>>>& exta_chunks,
+            const std::function<bool(void* db, const std::unordered_map<std::string, uint64_t>& offs)>& populate_sql,
+            std::string& oerr
+        ) -> bool {
+            std::vector<uint8_t> out;
+            const char csf[8] = { 'C','S','F','C','H','U','N','K' };
+            out.insert(out.end(), csf, csf + 8);
+            clip_be::append64(out, 0u);
+            clip_be::append64(out, 24u);
+            const char hd[8] = { 'C','H','N','K','H','e','a','d' };
+            out.insert(out.end(), hd, hd + 8);
+            clip_be::append64(out, 40u);
+            clip_be::append64(out, 0x100u);
+            clip_be::append64(out, 0u);
+            clip_be::append64(out, 16u);
+            out.insert(out.end(), 16u, 0u);
+
+            std::unordered_map<std::string, uint64_t> offs;
+            for (const auto& kv : exta_chunks) {
+                const uint64_t pos = out.size();
+                offs[kv.first] = pos;
+                const char ex[8] = { 'C','H','N','K','E','x','t','a' };
+                out.insert(out.end(), ex, ex + 8);
+                clip_be::append64(out, static_cast<uint64_t>(kv.second.size()) + 56u);
+                clip_be::append64(out, 40u);
+                out.insert(out.end(), kv.first.begin(), kv.first.end());
+                clip_be::append64(out, static_cast<uint64_t>(kv.second.size()));
+                out.insert(out.end(), kv.second.begin(), kv.second.end());
+            }
+
+            const std::wstring tmp_db = out_path + L".dup.sqlite";
+            DeleteFileW(tmp_db.c_str());
+            void* db = nullptr;
+            if (sq.open_v2(wide_to_utf8(tmp_db).c_str(), &db, WinSqlite3Api::kOpenRW | WinSqlite3Api::kOpenCreate, nullptr) != WinSqlite3Api::kOk || !db) {
+                oerr = "Failed opening dup test sqlite"; return false;
+            }
+            const char* ddl =
+                "CREATE TABLE Canvas(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasWidth REAL, CanvasHeight REAL, CanvasRootFolder INTEGER, CanvasCurrentLayer INTEGER);"
+                "CREATE TABLE ExternalChunk(ExternalID BLOB, Offset INTEGER);"
+                "CREATE TABLE Offscreen(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerId INTEGER, Attribute BLOB, BlockData BLOB);"
+                "CREATE TABLE MipmapInfo(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerId INTEGER, ThisScale REAL, Offscreen INTEGER, NextIndex INTEGER);"
+                "CREATE TABLE Mipmap(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerId INTEGER, MipmapCount INTEGER, BaseMipmapInfo INTEGER);"
+                "CREATE TABLE LayerThumbnail(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerId INTEGER, ThumbnailSmallerNeedRefresh INTEGER, ThumbnailFixMode INTEGER, ThumbnailUseDrawColor INTEGER, ThumbnailOffscreen INTEGER, ThumbnailColorTypeIndex INTEGER);"
+                "CREATE TABLE ElemScheme(_PW_ID INTEGER PRIMARY KEY, TableName TEXT, ElemType INTEGER, MaxIndex INTEGER);"
+                "CREATE TABLE Layer(_PW_ID INTEGER PRIMARY KEY AUTOINCREMENT, MainId INTEGER, CanvasId INTEGER, LayerName TEXT, LayerUuid TEXT, LayerType INTEGER, LayerFolder INTEGER, LayerMasking INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerClip INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderOffscrOffsetX INTEGER, LayerRenderOffscrOffsetY INTEGER, LayerMaskOffsetX INTEGER, LayerMaskOffsetY INTEGER, LayerMaskOffscrOffsetX INTEGER, LayerMaskOffscrOffsetY INTEGER, LayerOpacity INTEGER, LayerComposite INTEGER, LayerSelect INTEGER, LayerNextIndex INTEGER, LayerFirstChildIndex INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerRenderThumbnail INTEGER, LayerLayerMaskThumbnail INTEGER, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, LayerUsePaletteColor INTEGER, LayerNoticeablePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER);";
+            bool ok_p = (sq.exec(db, ddl, nullptr, nullptr, nullptr) == WinSqlite3Api::kOk);
+            if (ok_p) ok_p = populate_sql(db, offs);
+            sq.close_v2(db);
+            if (!ok_p) { DeleteFileW(tmp_db.c_str()); oerr = "populate_sql failed"; return false; }
+
+            std::vector<uint8_t> sq_bytes;
+            const bool rq = read_file_bytes(tmp_db, sq_bytes);
+            DeleteFileW(tmp_db.c_str());
+            if (!rq) { oerr = "read dup sqlite failed"; return false; }
+            const uint64_t sqli_off = out.size();
+            const char sqt[8] = { 'C','H','N','K','S','Q','L','i' };
+            out.insert(out.end(), sqt, sqt + 8);
+            clip_be::append64(out, static_cast<uint64_t>(sq_bytes.size()));
+            out.insert(out.end(), sq_bytes.begin(), sq_bytes.end());
+            const char ft[8] = { 'C','H','N','K','F','o','o','t' };
+            out.insert(out.end(), ft, ft + 8);
+            clip_be::append64(out, 0u);
+            clip_be::write64(out.data() + 0x30, sqli_off);
+            clip_be::write64(out.data() + 0x08, static_cast<uint64_t>(out.size()));
+            return write_file_bytes(out_path, out.data(), out.size());
+        };
+        auto make_bd_pay_attr = [&](const std::vector<std::vector<uint8_t>>& tiles, uint32_t tx, uint32_t ty, uint32_t raw_len,
+                                    std::vector<uint8_t>& pay, std::vector<uint8_t>& attr) -> bool {
+            ClipBlockData bd{};
+            bd.tiles.resize(tiles.size());
+            for (size_t i = 0; i < tiles.size(); ++i) {
+                bd.tiles[i].tile_index = static_cast<uint32_t>(i);
+                bd.tiles[i].raw_len    = raw_len;
+                bd.tiles[i].width      = 256u;
+                bd.tiles[i].height     = 256u;
+                if (!tiles[i].empty()) {
+                    bd.tiles[i].has_data = 1u;
+                    if (!encode_tile_zlib_blob(tiles[i].data(), tiles[i].size(), bd.tiles[i].compressed_blob, err)) return false;
+                }
+            }
+            if (!serialize_offscreen_block_data(bd, pay)) return false;
+            attr = build_clip_offscreen_attribute(tx * 256u, ty * 256u, tx, ty, compute_clip_block_sizes(bd), nullptr, raw_len, 256u, 256u);
+            return true;
+        };
+        auto ins_ext_and_off = [&](void* db, int64_t mid, int64_t lid, const std::string& eid, uint64_t eoff, const std::vector<uint8_t>& attr) {
+            void* st = nullptr;
+            if (sq.prepare_v2(db, "INSERT INTO ExternalChunk(ExternalID,Offset) VALUES(?1,?2);", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                sq.bind_blob(st, 1, eid.data(), static_cast<int>(eid.size()), WinSqlite3Api::transient_dtor());
+                sq.bind_int64(st, 2, static_cast<int64_t>(eoff));
+                sq.step(st); sq.finalize(st);
+            }
+            st = nullptr;
+            if (sq.prepare_v2(db, "INSERT INTO Offscreen(MainId,CanvasId,LayerId,Attribute,BlockData) VALUES(?1,1,?2,?3,?4);", -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                sq.bind_int64(st, 1, mid);
+                sq.bind_int64(st, 2, lid);
+                sq.bind_blob(st, 3, attr.data(), static_cast<int>(attr.size()), WinSqlite3Api::transient_dtor());
+                sq.bind_blob(st, 4, eid.data(), static_cast<int>(eid.size()), WinSqlite3Api::transient_dtor());
+                sq.step(st); sq.finalize(st);
+            }
+        };
+        auto ins_dup_layer = [&](void* db, int64_t mid, const char* nm, const std::string& u32, int ltype, int lfold, int lmsk, int64_t nxt, int64_t fc, int64_t rmm, int64_t mmm, int64_t rth, int64_t mth) {
+            const std::string fu = format_csp_layer_uuid(u32);
+            std::string q = "INSERT INTO Layer(MainId,CanvasId,LayerName,LayerUuid,LayerType,LayerFolder,LayerMasking,LayerVisibility,LayerLock,LayerClip,"
+                "LayerOffsetX,LayerOffsetY,LayerRenderOffscrOffsetX,LayerRenderOffscrOffsetY,LayerMaskOffsetX,LayerMaskOffsetY,LayerMaskOffscrOffsetX,LayerMaskOffscrOffsetY,"
+                "LayerOpacity,LayerComposite,LayerSelect,LayerNextIndex,LayerFirstChildIndex,LayerRenderMipmap,LayerLayerMaskMipmap,LayerRenderThumbnail,LayerLayerMaskThumbnail,"
+                "LayerColorTypeIndex,LayerColorTypeBlackChecked,LayerColorTypeWhiteChecked,LayerUsePaletteColor,LayerNoticeablePaletteColor,LayerPaletteRed,LayerPaletteGreen,LayerPaletteBlue) VALUES(" +
+                std::to_string(mid) + ",1,'" + nm + "','" + fu + "'," + std::to_string(ltype) + "," + std::to_string(lfold) + "," + std::to_string(lmsk) +
+                ",1,0,0,0,0,0,0,0,0,0,0,256,0,0," + std::to_string(nxt) + "," + std::to_string(fc) + "," + std::to_string(rmm) + "," + std::to_string(mmm) + "," +
+                std::to_string(rth) + "," + std::to_string(mth) + ",0,1,1,0,0,0,0,0);";
+            sq.exec(db, q.c_str(), nullptr, nullptr, nullptr);
+        };
+
+        // Test 18: Exact cp=610 repro (cross-layer dup Offscreen.MainId + Section A direct splice + empty self-repair + check_dup_ids)
+        // Test 22: Read-only extractors on un-repaired dup-MainId .clip (extract_layer_external_ids_from_clip, extract_clip_preview_layout, extract_clip_metadata_public)
+        const std::wstring dup_t18_clip = test_root + L"\\dup_t18.clip";
+        const std::string d18_u10 = "DD180000000000000000000000000010";
+        const std::string d18_u20 = "DD180000000000000000000000000020";
+        const std::string d18_e10 = "extrnlidD1800000000000000000000000000010";
+        const std::string d18_e20 = "extrnlidD1800000000000000000000000000020";
+        bool t18_ok = false, t22_ok = false;
+        std::string t18_why, t22_why;
+        {
+            std::vector<uint8_t> pay10, attr10, pay20, attr20;
+            bool built = make_bd_pay_attr({ p1, {}, {}, {} }, 2u, 2u, sz1, pay10, attr10) &&
+                         make_bd_pay_attr({ b5 }, 1u, 1u, sz5, pay20, attr20) &&
+                         write_real_dup_clip(dup_t18_clip, { { d18_e10, pay10 }, { d18_e20, pay20 } },
+                             [&](void* db, const std::unordered_map<std::string, uint64_t>& offs) -> bool {
+                                 sq.exec(db, "INSERT INTO Canvas(MainId,CanvasWidth,CanvasHeight,CanvasRootFolder,CanvasCurrentLayer) VALUES(1,512.0,512.0,2,10);", nullptr, nullptr, nullptr);
+                                 ins_dup_layer(db, 2, "", f_root_u, 256, 1, 32, 0, 10, 0, 0, 0, 0);
+                                 ins_dup_layer(db, 10, "LayerA", d18_u10, 1, 0, 0, 20, 0, 100, 0, 0, 0);
+                                 ins_dup_layer(db, 20, "LayerB", d18_u20, 1, 0, 0, 0, 0, 200, 0, 0, 0);
+                                 sq.exec(db, "INSERT INTO Mipmap(MainId,CanvasId,LayerId,MipmapCount,BaseMipmapInfo) VALUES(100,1,10,1,101),(200,1,20,1,201);", nullptr, nullptr, nullptr);
+                                 sq.exec(db, "INSERT INTO MipmapInfo(MainId,CanvasId,LayerId,ThisScale,Offscreen,NextIndex) VALUES(101,1,10,100.0,31520,0),(201,1,20,100.0,31520,0);", nullptr, nullptr, nullptr);
+                                 // Both Layer 10 (2x2 1bpp) and Layer 20 (1x1 5bpp) collide on Offscreen.MainId = 31520!
+                                 ins_ext_and_off(db, 31520, 10, d18_e10, offs.at(d18_e10), attr10);
+                                 ins_ext_and_off(db, 31520, 20, d18_e20, offs.at(d18_e20), attr20);
+                                 sq.exec(db, "INSERT INTO ElemScheme(_PW_ID,TableName,ElemType,MaxIndex) VALUES(1,'Offscreen',0,31520),(3,'MipmapInfo',0,201),(4,'Mipmap',0,200),(5,'LayerThumbnail',0,1),(6,'Layer',4,20);", nullptr, nullptr, nullptr);
+                                 return true;
+                             }, t18_why);
+
+            std::string verr_strict, verr_lax;
+            const bool rej_strict = built && !verify_clip_file(dup_t18_clip, verr_strict, true, true) && (verr_strict.find("Duplicate MainId in Offscreen") != std::string::npos);
+            const bool ok_lax     = rej_strict && verify_clip_file(dup_t18_clip, verr_lax, true, false);
+            if (built && !rej_strict) t18_why = "strict_did_not_reject:" + verr_strict;
+            else if (rej_strict && !ok_lax) t18_why = "lax_failed:" + verr_lax;
+
+            const std::wstring out_t18a = test_root + L"\\out_t18a.clip";
+            const std::wstring out_t18b = test_root + L"\\out_t18b.clip";
+            std::unordered_map<std::string, std::vector<ClipTileOverride>> ov18;
+            ov18[d18_e10] = { ClipTileOverride{ 0u, 256u, 256u, sz1, false, p1_alt } };
+            ClipSpliceStats st18a{}, st18b{};
+            std::string e18a, e18b;
+            const bool sp18a = ok_lax && splice_clip_tiles(dup_t18_clip, out_t18a, ov18, e18a, nullptr, 0, 0, &st18a, nullptr) &&
+                               verify_clip_file(out_t18a, e18a, true, true) && st18a.dup_main_ids_repaired >= 1u;
+            const bool sp18b = sp18a && splice_clip_tiles(dup_t18_clip, out_t18b, {}, e18b, nullptr, 0, 0, &st18b, nullptr) &&
+                               verify_clip_file(out_t18b, e18b, true, true) && st18b.dup_main_ids_repaired >= 1u;
+            if (ok_lax && !sp18a) t18_why = "splice_a:" + e18a;
+            else if (sp18a && !sp18b) t18_why = "splice_b:" + e18b;
+
+            t18_ok = sp18b;
+            std::vector<uint8_t> fbuf;
+            if (t18_ok && read_clip_sqlite_to_temp(out_t18a, tmp_inspect_db, fbuf)) {
+                void* db = nullptr;
+                if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                    void* qs = nullptr;
+                    const char* q =
+                        "SELECT l.MainId, o.MainId, CAST(o.BlockData AS TEXT), o.Attribute, ec.Offset "
+                        "FROM Layer l JOIN Mipmap m ON m.MainId=l.LayerRenderMipmap "
+                        "JOIN MipmapInfo mi ON mi.MainId=m.BaseMipmapInfo "
+                        "JOIN Offscreen o ON o.MainId=mi.Offscreen "
+                        "JOIN ExternalChunk ec ON CAST(ec.ExternalID AS TEXT)=CAST(o.BlockData AS TEXT) "
+                        "WHERE l.MainId IN (10,20) ORDER BY l.MainId;";
+                    int64_t o10 = 0, o20 = 0;
+                    if (sq.prepare_v2(db, q, -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                        while (sq.step(qs) == WinSqlite3Api::kRow) {
+                            const int64_t lid = sq.column_int64(qs, 0);
+                            const int64_t oid = sq.column_int64(qs, 1);
+                            const std::string beid = sq.column_text(qs, 2) ? reinterpret_cast<const char*>(sq.column_text(qs, 2)) : "";
+                            const auto* ab = reinterpret_cast<const uint8_t*>(sq.column_blob(qs, 3));
+                            const int an = sq.column_bytes(qs, 3);
+                            const uint64_t eoff = static_cast<uint64_t>(sq.column_int64(qs, 4));
+                            ClipOffscreenAttrInfo ai{};
+                            ClipBlockData bd{};
+                            std::vector<uint8_t> dec;
+                            if (lid == 10) {
+                                o10 = oid;
+                                if (!(beid == d18_e10 && parse_clip_offscreen_attribute(ab, static_cast<size_t>(an), ai) && ai.tiles_x == 2u && ai.tiles_y == 2u &&
+                                      read_exta_payload(fbuf, eoff, bd) && decode_tile_zlib_blob(bd.tiles[0].compressed_blob, sz1, dec, err) && dec == p1_alt)) {
+                                    t18_ok = false; t18_why = "layer10_mismatch";
+                                }
+                            } else if (lid == 20) {
+                                o20 = oid;
+                                if (!(beid == d18_e20 && parse_clip_offscreen_attribute(ab, static_cast<size_t>(an), ai) && ai.tiles_x == 1u && ai.tiles_y == 1u &&
+                                      read_exta_payload(fbuf, eoff, bd) && decode_tile_zlib_blob(bd.tiles[0].compressed_blob, sz5, dec, err) && dec == b5)) {
+                                    t18_ok = false; t18_why = "layer20_mismatch";
+                                }
+                            }
+                        }
+                        sq.finalize(qs);
+                    } else { t18_ok = false; t18_why = "prep_check"; }
+                    if (t18_ok && !(o10 > 0 && o20 > 0 && o10 != o20)) { t18_ok = false; t18_why = "ids_not_distinct"; }
+                    sq.close_v2(db);
+                } else { t18_ok = false; t18_why = "open_t18a"; }
+                DeleteFileW(tmp_inspect_db.c_str());
+            } else if (t18_ok) { t18_ok = false; t18_why = "read_t18a"; }
+
+            // Test 22: Read-only extractors directly on UN-REPAIRED dup_t18_clip
+            if (built) {
+                std::vector<ClipLayerExternalMap> ex3;
+                std::wstring rf, rc; bool hr = false;
+                ClipPreviewLayout pl{};
+                const auto ex1 = extract_layer_external_ids_from_clip(dup_t18_clip);
+                const bool ok1 = !ex1.empty();
+                const bool ok2 = extract_clip_preview_layout(dup_t18_clip, pl);
+                const bool ok3 = RunningFileHistoryEngine::extract_clip_metadata_public(dup_t18_clip, ex3, rf, rc, hr);
+                auto check_ext_vec = [&](const std::vector<ClipLayerExternalMap>& v) -> bool {
+                    std::string m10, m20;
+                    int c10 = 0, c20 = 0;
+                    for (const auto& r : v) {
+                        if (r.layer_uuid_hex == d18_u10) { ++c10; m10 = r.render_ext_id; }
+                        if (r.layer_uuid_hex == d18_u20) { ++c20; m20 = r.render_ext_id; }
+                    }
+                    return (c10 == 1 && c20 == 1 && m10 == d18_e10 && m20 == d18_e20);
+                };
+                t22_ok = ok1 && ok2 && ok3 && check_ext_vec(ex1) && check_ext_vec(ex3) &&
+                         pl.ext_grids.count(d18_e10) == 1u && pl.ext_grids.count(d18_e20) == 1u &&
+                         pl.ext_grids[d18_e10].tiles_x == 2 && pl.ext_grids[d18_e20].tiles_x == 1;
+                if (!t22_ok) t22_why = "ok1=" + std::to_string(ok1) + " ok2=" + std::to_string(ok2) + " ok3=" + std::to_string(ok3);
+            }
+        }
+        if (!t18_ok) { std::printf("  [FAIL] Recovery #184 T18 (dup Offscreen.MainId cp=610 repro + self-repair): %s\n", t18_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T18 (dup Offscreen.MainId cp=610 repro + self-repair)\n"); }
+        if (!t22_ok) { std::printf("  [FAIL] Recovery #184 T22 (read-only extractors on un-repaired dup .clip): %s\n", t22_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T22 (read-only extractors on un-repaired dup .clip)\n"); }
+
+        // Test 19: Section B2 (ReplaceMipChainPlan) + Pre-Scan #2 lower-mip walk under dup Offscreen + dup MipmapInfo MainId
+        bool t19_ok = false;
+        std::string t19_why;
+        {
+            const std::wstring dup_t19 = test_root + L"\\dup_t19.clip";
+            const std::wstring out_t19 = test_root + L"\\out_t19.clip";
+            const std::string u10 = "DD190000000000000000000000000010", u20 = "DD190000000000000000000000000020";
+            const std::string e10_0 = "extrnlidD1900000000000000000000000000100";
+            const std::string e10_1 = "extrnlidD1900000000000000000000000000101";
+            const std::string e20_0 = "extrnlidD1900000000000000000000000000200";
+            const std::string e20_1 = "extrnlidD1900000000000000000000000000201";
+            std::vector<uint8_t> p10_0, a10_0, p10_1, a10_1, p20_0, a20_0, p20_1, a20_1;
+            bool built = make_bd_pay_attr({ p1, {}, {}, {} }, 2u, 2u, sz1, p10_0, a10_0) &&
+                         make_bd_pay_attr({ p1 }, 1u, 1u, sz1, p10_1, a10_1) &&
+                         make_bd_pay_attr({ b5, {}, {}, {} }, 2u, 2u, sz5, p20_0, a20_0) &&
+                         make_bd_pay_attr({ b5 }, 1u, 1u, sz5, p20_1, a20_1) &&
+                         write_real_dup_clip(dup_t19, { { e10_0, p10_0 }, { e10_1, p10_1 }, { e20_0, p20_0 }, { e20_1, p20_1 } },
+                             [&](void* db, const std::unordered_map<std::string, uint64_t>& offs) -> bool {
+                                 sq.exec(db, "INSERT INTO Canvas(MainId,CanvasWidth,CanvasHeight,CanvasRootFolder,CanvasCurrentLayer) VALUES(1,512.0,512.0,2,10);", nullptr, nullptr, nullptr);
+                                 ins_dup_layer(db, 2, "", f_root_u, 256, 1, 32, 0, 10, 0, 0, 0, 0);
+                                 ins_dup_layer(db, 10, "L10", u10, 1, 0, 0, 20, 0, 100, 0, 0, 0);
+                                 ins_dup_layer(db, 20, "L20", u20, 1, 0, 0, 0, 0, 200, 0, 0, 0);
+                                 // Colliding MipmapInfo.MainId = 31501 (100% base) & 31503 (50% mip) AND Offscreen.MainId = 31502 & 31504!
+                                 sq.exec(db, "INSERT INTO Mipmap(MainId,CanvasId,LayerId,MipmapCount,BaseMipmapInfo) VALUES(100,1,10,2,31501),(200,1,20,2,31501);", nullptr, nullptr, nullptr);
+                                 sq.exec(db, "INSERT INTO MipmapInfo(MainId,CanvasId,LayerId,ThisScale,Offscreen,NextIndex) VALUES"
+                                             "(31501,1,10,100.0,31502,31503),(31503,1,10,50.0,31504,0),"
+                                             "(31501,1,20,100.0,31502,31503),(31503,1,20,50.0,31504,0);", nullptr, nullptr, nullptr);
+                                 ins_ext_and_off(db, 31502, 10, e10_0, offs.at(e10_0), a10_0);
+                                 ins_ext_and_off(db, 31504, 10, e10_1, offs.at(e10_1), a10_1);
+                                 ins_ext_and_off(db, 31502, 20, e20_0, offs.at(e20_0), a20_0);
+                                 ins_ext_and_off(db, 31504, 20, e20_1, offs.at(e20_1), a20_1);
+                                 sq.exec(db, "INSERT INTO ElemScheme(_PW_ID,TableName,ElemType,MaxIndex) VALUES(1,'Offscreen',0,31504),(3,'MipmapInfo',0,31503),(4,'Mipmap',0,200),(5,'LayerThumbnail',0,1),(6,'Layer',4,20);", nullptr, nullptr, nullptr);
+                                 return true;
+                             }, t19_why);
+            std::unordered_map<std::string, std::vector<ClipTileOverride>> ov19;
+            ov19[e10_0] = { ClipTileOverride{ 0u, 256u, 256u, sz1, false, p1_alt } }; // direct override -> Pre-Scan #2 mip regen on L10
+            ov19["live:" + u20 + ":r:3x2"] = { ClipTileOverride{ 5u, 256u, 256u, sz5, false, b5_alt } }; // grid expand -> Section B2 on L20
+            ClipSpliceStats st19{};
+            std::string e19;
+            t19_ok = built && splice_clip_tiles(dup_t19, out_t19, ov19, e19, nullptr, 0, 0, &st19, nullptr) &&
+                     verify_clip_file(out_t19, e19, true, true) && st19.dup_main_ids_repaired >= 4u;
+            if (built && !t19_ok) t19_why = "splice19:" + e19 + " dup=" + std::to_string(st19.dup_main_ids_repaired);
+            std::vector<uint8_t> fbuf;
+            if (t19_ok && read_clip_sqlite_to_temp(out_t19, tmp_inspect_db, fbuf)) {
+                void* db = nullptr;
+                if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                    void* qs = nullptr;
+                    const char* q =
+                        "SELECT l.MainId, o.Attribute, CAST(o.BlockData AS TEXT) "
+                        "FROM Layer l JOIN Mipmap m ON m.MainId=l.LayerRenderMipmap "
+                        "JOIN MipmapInfo mi ON mi.MainId=m.BaseMipmapInfo "
+                        "JOIN Offscreen o ON o.MainId=mi.Offscreen WHERE l.MainId IN (10,20) ORDER BY l.MainId;";
+                    if (sq.prepare_v2(db, q, -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                        int seen = 0;
+                        while (sq.step(qs) == WinSqlite3Api::kRow) {
+                            const int64_t lid = sq.column_int64(qs, 0);
+                            const auto* ab = reinterpret_cast<const uint8_t*>(sq.column_blob(qs, 1));
+                            const int an = sq.column_bytes(qs, 1);
+                            const std::string beid = sq.column_text(qs, 2) ? reinterpret_cast<const char*>(sq.column_text(qs, 2)) : "";
+                            ClipOffscreenAttrInfo ai{};
+                            ++seen;
+                            if (lid == 10 && !(beid == e10_0 && parse_clip_offscreen_attribute(ab, static_cast<size_t>(an), ai) && ai.tiles_x == 2u && ai.tiles_y == 2u)) {
+                                t19_ok = false; t19_why = "l10_attr";
+                            }
+                            if (lid == 20 && !(beid == e20_0 && parse_clip_offscreen_attribute(ab, static_cast<size_t>(an), ai) && ai.tiles_x == 3u && ai.tiles_y == 2u)) {
+                                t19_ok = false; t19_why = "l20_attr";
+                            }
+                        }
+                        sq.finalize(qs);
+                        if (seen != 2) { t19_ok = false; t19_why = "seen=" + std::to_string(seen); }
+                    }
+                    sq.close_v2(db);
+                }
+                DeleteFileW(tmp_inspect_db.c_str());
+            }
+        }
+        if (!t19_ok) { std::printf("  [FAIL] Recovery #184 T19 (B2 + lower-mip walk under dup Offscreen+MipmapInfo): %s\n", t19_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T19 (B2 + lower-mip walk under dup Offscreen+MipmapInfo)\n"); }
+
+        // Test 20: Same-LayerId Offscreen.MainId collisions (render vs thumbnail, and 5bpp render vs 1bpp mask)
+        bool t20_ok = false;
+        std::string t20_why;
+        {
+            const std::wstring dup_t20 = test_root + L"\\dup_t20.clip";
+            const std::wstring out_t20 = test_root + L"\\out_t20.clip";
+            const std::string u10 = "DD200000000000000000000000000010", u20 = "DD200000000000000000000000000020";
+            const std::string e20_r = "extrnlidD2000000000000000000000000000200";
+            const std::string e20_t = "extrnlidD2000000000000000000000000000201";
+            const std::string e10_r = "extrnlidD2000000000000000000000000000100";
+            const std::string e10_m = "extrnlidD2000000000000000000000000000101";
+            std::vector<uint8_t> pr20, ar20, pt20, at20, pr10, ar10, pm10, am10;
+            bool built = make_bd_pay_attr({ b5, {}, {}, {} }, 2u, 2u, sz5, pr20, ar20) &&
+                         make_bd_pay_attr({ b5 }, 1u, 1u, sz5, pt20, at20) &&
+                         make_bd_pay_attr({ b5, {}, {}, {} }, 2u, 2u, sz5, pr10, ar10) &&
+                         make_bd_pay_attr({ p1, {}, {}, {} }, 2u, 2u, sz1, pm10, am10) &&
+                         write_real_dup_clip(dup_t20, { { e20_r, pr20 }, { e20_t, pt20 }, { e10_r, pr10 }, { e10_m, pm10 } },
+                             [&](void* db, const std::unordered_map<std::string, uint64_t>& offs) -> bool {
+                                 sq.exec(db, "INSERT INTO Canvas(MainId,CanvasWidth,CanvasHeight,CanvasRootFolder,CanvasCurrentLayer) VALUES(1,512.0,512.0,2,10);", nullptr, nullptr, nullptr);
+                                 ins_dup_layer(db, 2, "", f_root_u, 256, 1, 32, 0, 10, 0, 0, 0, 0);
+                                 ins_dup_layer(db, 10, "L10Mask", u10, 1, 0, 0, 20, 0, 100, 102, 0, 0);
+                                 ins_dup_layer(db, 20, "L20Thumb", u20, 1, 0, 0, 0, 0, 200, 0, 250, 0);
+                                 sq.exec(db, "INSERT INTO Mipmap(MainId,CanvasId,LayerId,MipmapCount,BaseMipmapInfo) VALUES(100,1,10,1,101),(102,1,10,1,103),(200,1,20,1,201);", nullptr, nullptr, nullptr);
+                                 sq.exec(db, "INSERT INTO MipmapInfo(MainId,CanvasId,LayerId,ThisScale,Offscreen,NextIndex) VALUES(101,1,10,100.0,31521,0),(103,1,10,100.0,31521,0),(201,1,20,100.0,31520,0);", nullptr, nullptr, nullptr);
+                                 sq.exec(db, "INSERT INTO LayerThumbnail(MainId,CanvasId,LayerId,ThumbnailSmallerNeedRefresh,ThumbnailFixMode,ThumbnailUseDrawColor,ThumbnailOffscreen,ThumbnailColorTypeIndex) VALUES(250,1,20,0,-1,0,31520,0);", nullptr, nullptr, nullptr);
+                                 // Same LayerId=20 collision: 1x1 thumbnail inserted FIRST, 2x2 render SECOND (tests scoring, not insertion order!)
+                                 ins_ext_and_off(db, 31520, 20, e20_t, offs.at(e20_t), at20);
+                                 ins_ext_and_off(db, 31520, 20, e20_r, offs.at(e20_r), ar20);
+                                 // Same LayerId=10 collision: 1bpp mask inserted FIRST, 5bpp render SECOND
+                                 ins_ext_and_off(db, 31521, 10, e10_m, offs.at(e10_m), am10);
+                                 ins_ext_and_off(db, 31521, 10, e10_r, offs.at(e10_r), ar10);
+                                 sq.exec(db, "INSERT INTO ElemScheme(_PW_ID,TableName,ElemType,MaxIndex) VALUES(1,'Offscreen',0,31521),(3,'MipmapInfo',0,201),(4,'Mipmap',0,200),(5,'LayerThumbnail',0,250),(6,'Layer',4,20);", nullptr, nullptr, nullptr);
+                                 return true;
+                             }, t20_why);
+            ClipSpliceStats st20{};
+            std::string e20;
+            t20_ok = built && splice_clip_tiles(dup_t20, out_t20, {}, e20, nullptr, 0, 0, &st20, nullptr) &&
+                     verify_clip_file(out_t20, e20, true, true) && st20.dup_main_ids_repaired == 2u;
+            if (built && !t20_ok) t20_why = "splice20:" + e20 + " dup=" + std::to_string(st20.dup_main_ids_repaired);
+            std::vector<uint8_t> fbuf;
+            if (t20_ok && read_clip_sqlite_to_temp(out_t20, tmp_inspect_db, fbuf)) {
+                void* db = nullptr;
+                if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                    auto q_str = [&](const char* q) -> std::string {
+                        std::string r; void* qs = nullptr;
+                        if (sq.prepare_v2(db, q, -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                            if (sq.step(qs) == WinSqlite3Api::kRow && sq.column_text(qs, 0)) r = reinterpret_cast<const char*>(sq.column_text(qs, 0));
+                            sq.finalize(qs);
+                        }
+                        return r;
+                    };
+                    const std::string got20_r = q_str("SELECT CAST(o.BlockData AS TEXT) FROM MipmapInfo mi JOIN Offscreen o ON o.MainId=mi.Offscreen WHERE mi.MainId=201;");
+                    const std::string got20_t = q_str("SELECT CAST(o.BlockData AS TEXT) FROM LayerThumbnail t JOIN Offscreen o ON o.MainId=t.ThumbnailOffscreen WHERE t.MainId=250;");
+                    const std::string got10_r = q_str("SELECT CAST(o.BlockData AS TEXT) FROM MipmapInfo mi JOIN Offscreen o ON o.MainId=mi.Offscreen WHERE mi.MainId=101;");
+                    const std::string got10_m = q_str("SELECT CAST(o.BlockData AS TEXT) FROM MipmapInfo mi JOIN Offscreen o ON o.MainId=mi.Offscreen WHERE mi.MainId=103;");
+                    int th_ref = 0;
+                    void* qs = nullptr;
+                    if (sq.prepare_v2(db, "SELECT ThumbnailSmallerNeedRefresh FROM LayerThumbnail WHERE MainId=250;", -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                        if (sq.step(qs) == WinSqlite3Api::kRow) th_ref = sq.column_int(qs, 0);
+                        sq.finalize(qs);
+                    }
+                    if (!(got20_r == e20_r && got20_t == e20_t && th_ref == 5 && got10_r == e10_r && got10_m == e10_m)) {
+                        t20_ok = false;
+                        t20_why = "20r=" + got20_r + " 20t=" + got20_t + " ref=" + std::to_string(th_ref) + " 10r=" + got10_r + " 10m=" + got10_m;
+                    }
+                    sq.close_v2(db);
+                }
+                DeleteFileW(tmp_inspect_db.c_str());
+            }
+        }
+        if (!t20_ok) { std::printf("  [FAIL] Recovery #184 T20 (same-LayerId render/thumb & render/mask dedup): %s\n", t20_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T20 (same-LayerId render/thumb & render/mask dedup)\n"); }
+
+        // Test 21: Multi-table Mipmap + LayerThumbnail + Layer dup MainIds + Section D safe deletion
+        bool t21_ok = false;
+        std::string t21_why;
+        {
+            const std::wstring dup_t21 = test_root + L"\\dup_t21.clip";
+            const std::wstring out_t21 = test_root + L"\\out_t21.clip";
+            const std::string u_keep = "DD210000000000000000000000000021";
+            const std::string u_del  = "DD210000000000000000000000000022";
+            const std::string e_keep = "extrnlidD2100000000000000000000000000021";
+            const std::string e_del  = "extrnlidD2100000000000000000000000000022";
+            const std::string e_th1  = "extrnlidD2100000000000000000000000000031";
+            const std::string e_th2  = "extrnlidD2100000000000000000000000000032";
+            std::vector<uint8_t> pk, ak, pd, ad, pt1, at1, pt2, at2;
+            bool built = make_bd_pay_attr({ b5, {}, {}, {} }, 2u, 2u, sz5, pk, ak) &&
+                         make_bd_pay_attr({ p1, {}, {}, {} }, 2u, 2u, sz1, pd, ad) &&
+                         make_bd_pay_attr({ b5 }, 1u, 1u, sz5, pt1, at1) &&
+                         make_bd_pay_attr({ p1 }, 1u, 1u, sz1, pt2, at2) &&
+                         write_real_dup_clip(dup_t21, { { e_keep, pk }, { e_del, pd }, { e_th1, pt1 }, { e_th2, pt2 } },
+                             [&](void* db, const std::unordered_map<std::string, uint64_t>& offs) -> bool {
+                                 sq.exec(db, "INSERT INTO Canvas(MainId,CanvasWidth,CanvasHeight,CanvasRootFolder,CanvasCurrentLayer) VALUES(1,512.0,512.0,2,20);", nullptr, nullptr, nullptr);
+                                 ins_dup_layer(db, 2, "", f_root_u, 256, 1, 32, 0, 20, 0, 0, 0, 0);
+                                 // Two distinct layers collide on Layer.MainId=20, Mipmap.MainId=500, LayerThumbnail.MainId=600!
+                                 ins_dup_layer(db, 20, "DelLayer",  u_del,  1, 0, 0, 0, 0, 500, 0, 600, 0);
+                                 ins_dup_layer(db, 20, "KeepLayer", u_keep, 1, 0, 0, 0, 0, 501, 0, 601, 0);
+                                 sq.exec(db, "INSERT INTO Mipmap(MainId,CanvasId,LayerId,MipmapCount,BaseMipmapInfo) VALUES(500,1,20,1,510),(501,1,20,1,511),(500,1,2,1,512);", nullptr, nullptr, nullptr);
+                                 sq.exec(db, "INSERT INTO MipmapInfo(MainId,CanvasId,LayerId,ThisScale,Offscreen,NextIndex) VALUES(510,1,20,100.0,520,0),(511,1,20,100.0,521,0);", nullptr, nullptr, nullptr);
+                                 sq.exec(db, "INSERT INTO LayerThumbnail(MainId,CanvasId,LayerId,ThumbnailSmallerNeedRefresh,ThumbnailFixMode,ThumbnailUseDrawColor,ThumbnailOffscreen,ThumbnailColorTypeIndex) VALUES(600,1,20,0,-1,0,530,0),(601,1,20,0,-1,0,531,0),(600,1,2,0,-1,0,530,0);", nullptr, nullptr, nullptr);
+                                 ins_ext_and_off(db, 520, 20, e_del,  offs.at(e_del),  ad);
+                                 ins_ext_and_off(db, 521, 20, e_keep, offs.at(e_keep), ak);
+                                 ins_ext_and_off(db, 530, 20, e_th1,  offs.at(e_th1),  at1);
+                                 ins_ext_and_off(db, 531, 20, e_th2,  offs.at(e_th2),  at2);
+                                 sq.exec(db, "INSERT INTO ElemScheme(_PW_ID,TableName,ElemType,MaxIndex) VALUES(1,'Offscreen',0,531),(3,'MipmapInfo',0,511),(4,'Mipmap',0,501),(5,'LayerThumbnail',0,601),(6,'Layer',4,20);", nullptr, nullptr, nullptr);
+                                 return true;
+                             }, t21_why);
+            ClipLayerTreeSnapshot tr21{};
+            tr21.canvas_w = 512u; tr21.canvas_h = 512u; tr21.current_layer_uuid = u_keep;
+            ClipLayerTreeNode n_r{}; n_r.uuid_hex = f_root_u; n_r.parent_idx = -1; n_r.kind = kClipNodeFolder; n_r.layer_type = 256u; n_r.layer_folder = 1u;
+            ClipLayerTreeNode n_k{}; n_k.uuid_hex = u_keep;   n_k.parent_idx = 0;  n_k.kind = kClipNodeRaster; n_k.layer_type = 1u; n_k.name_utf8 = "KeepLayer";
+            tr21.nodes = { n_r, n_k }; // u_del omitted -> Section D must delete ONLY DelLayer, preserving KeepLayer!
+            ClipSpliceStats st21{};
+            std::string e21;
+            t21_ok = built && splice_clip_tiles(dup_t21, out_t21, {}, e21, nullptr, 0, 0, &st21, &tr21) &&
+                     verify_clip_file(out_t21, e21, true, true) && st21.dup_main_ids_repaired >= 3u && st21.tree_applied == 1u;
+            if (built && !t21_ok) t21_why = "splice21:" + e21 + " dup=" + std::to_string(st21.dup_main_ids_repaired);
+            std::vector<uint8_t> fbuf;
+            if (t21_ok && read_clip_sqlite_to_temp(out_t21, tmp_inspect_db, fbuf)) {
+                void* db = nullptr;
+                if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                    void* qs = nullptr;
+                    int keep_cnt = 0, del_cnt = 0;
+                    int64_t keep_lid = 0, mm_lid = 0, off_lid = 0;
+                    const char* q =
+                        "SELECT l.LayerName, l.MainId, COALESCE(m.LayerId,0), COALESCE(o.LayerId,0) "
+                        "FROM Layer l LEFT JOIN Mipmap m ON m.MainId=l.LayerRenderMipmap "
+                        "LEFT JOIN MipmapInfo mi ON mi.MainId=m.BaseMipmapInfo "
+                        "LEFT JOIN Offscreen o ON o.MainId=mi.Offscreen WHERE l.LayerType=1;";
+                    if (sq.prepare_v2(db, q, -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                        while (sq.step(qs) == WinSqlite3Api::kRow) {
+                            const std::string nm = sq.column_text(qs, 0) ? reinterpret_cast<const char*>(sq.column_text(qs, 0)) : "";
+                            if (nm == "KeepLayer") {
+                                ++keep_cnt;
+                                keep_lid = sq.column_int64(qs, 1);
+                                mm_lid   = sq.column_int64(qs, 2);
+                                off_lid  = sq.column_int64(qs, 3);
+                            } else if (nm == "DelLayer") {
+                                ++del_cnt;
+                            }
+                        }
+                        sq.finalize(qs);
+                    }
+                    if (!(keep_cnt == 1 && del_cnt == 0 && keep_lid > 0 && mm_lid == keep_lid && off_lid == keep_lid)) {
+                        t21_ok = false;
+                        t21_why = "keep=" + std::to_string(keep_cnt) + " del=" + std::to_string(del_cnt) +
+                                  " lid=" + std::to_string(keep_lid) + " mm_lid=" + std::to_string(mm_lid) + " off_lid=" + std::to_string(off_lid);
+                    }
+                    sq.close_v2(db);
+                }
+                DeleteFileW(tmp_inspect_db.c_str());
+            }
+        }
+        if (!t21_ok) { std::printf("  [FAIL] Recovery #184 T21 (multi-table Mipmap/Thumb/Layer dup dedup + safe delete): %s\n", t21_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T21 (multi-table Mipmap/Thumb/Layer dup dedup + safe delete)\n"); }
+
+        // Test 23: 1-bit Monochrome synthesis (legacy CTLT r_raw_len=65536 normalization + live 8192B/16384B + 8-bit L1..L6 mips)
+        bool t23_ok = false;
+        std::string t23_why;
+        {
+            const std::wstring out_t23 = test_root + L"\\out_t23_mono.clip";
+            const std::string u_legacy_mono = "AA230000000000000000000000000001";
+            const std::string u_live_mono1  = "AA230000000000000000000000000002";
+            const std::string u_live_mono2  = "AA230000000000000000000000000003";
+            ClipLayerTreeSnapshot tree23{};
+            tree23.canvas_w = 512u;
+            tree23.canvas_h = 512u;
+            {
+                ClipLayerTreeNode root{};
+                root.uuid_hex = f_root_u;
+                root.parent_idx = -1;
+                root.kind = kClipNodeFolder;
+                root.layer_type = 256u;
+                root.layer_folder = 1u;
+                tree23.nodes.push_back(root);
+            }
+            {
+                ClipLayerTreeNode base_nd{};
+                base_nd.uuid_hex = f_c5_u;
+                base_nd.parent_idx = 0;
+                base_nd.kind = kClipNodeRaster;
+                base_nd.flags = kClipNodeFlagHasRenderOs;
+                base_nd.layer_type = 1u;
+                base_nd.layer_visibility = 1u;
+                base_nd.opacity = 256;
+                base_nd.name_utf8 = "Base5";
+                tree23.nodes.push_back(base_nd);
+            }
+            {
+                // Exact cp=610 cid=9813 legacy CTLT repro: kClipNodeFlagIs1BitMono set, r_raw_len=65536 (8-bit bug)
+                ClipLayerTreeNode n{};
+                n.uuid_hex = u_legacy_mono;
+                n.parent_idx = 0;
+                n.kind = kClipNodeRaster;
+                n.flags = kClipNodeFlagHasRenderOs | kClipNodeFlagHas5dd | kClipNodeFlagIs1BitMono;
+                n.layer_type = 1u;
+                n.layer_visibility = 1u;
+                n.opacity = 256;
+                n.expr_index = 2;
+                n.expr_black = 0;
+                n.expr_white = 1;
+                n.r_w = 512u; n.r_h = 512u; n.r_tx = 2u; n.r_ty = 2u;
+                n.r_tw = 256u; n.r_th = 256u;
+                n.r_raw_len = 65536u; // legacy CTLT bug: must normalize to 8192B!
+                n.name_utf8 = "LegacyMonoEmpty";
+                tree23.nodes.push_back(n);
+            }
+            {
+                ClipLayerTreeNode n{};
+                n.uuid_hex = u_live_mono1;
+                n.parent_idx = 0;
+                n.kind = kClipNodeRaster;
+                n.flags = kClipNodeFlagHasRenderOs | kClipNodeFlagHas5dd | kClipNodeFlagIs1BitMono;
+                n.layer_type = 1u;
+                n.layer_visibility = 1u;
+                n.opacity = 256;
+                n.expr_index = 2;
+                n.expr_black = 1;
+                n.expr_white = 0;
+                n.r_w = 512u; n.r_h = 512u; n.r_tx = 2u; n.r_ty = 2u;
+                n.r_tw = 256u; n.r_th = 256u;
+                n.r_raw_len = 8192u;
+                n.name_utf8 = "LiveMono1Plane";
+                tree23.nodes.push_back(n);
+            }
+            {
+                ClipLayerTreeNode n{};
+                n.uuid_hex = u_live_mono2;
+                n.parent_idx = 0;
+                n.kind = kClipNodeRaster;
+                n.flags = kClipNodeFlagHasRenderOs | kClipNodeFlagHas5dd | kClipNodeFlagIs1BitMono;
+                n.layer_type = 1u;
+                n.layer_visibility = 1u;
+                n.opacity = 256;
+                n.expr_index = 2;
+                n.expr_black = 1;
+                n.expr_white = 1;
+                n.r_w = 512u; n.r_h = 512u; n.r_tx = 2u; n.r_ty = 2u;
+                n.r_tw = 256u; n.r_th = 256u;
+                n.r_raw_len = 16384u;
+                n.name_utf8 = "LiveMono2Plane";
+                tree23.nodes.push_back(n);
+            }
+            std::unordered_map<std::string, std::vector<ClipTileOverride>> ov23;
+            {
+                ClipTileOverride t{};
+                t.tile_index = 0u; t.width = 256u; t.height = 256u; t.raw_len = 8192u; t.is_empty = false;
+                t.raw_pixels.assign(8192u, 0u);
+                std::memset(t.raw_pixels.data(), 0xFF, 32u * 128u); // top half solid 1s
+                ov23[make_live_layer_external_key(u_live_mono1, false, 2u, 2u)].push_back(std::move(t));
+            }
+            {
+                ClipTileOverride t{};
+                t.tile_index = 0u; t.width = 256u; t.height = 256u; t.raw_len = 16384u; t.is_empty = false;
+                t.raw_pixels.assign(16384u, 0u);
+                std::memset(t.raw_pixels.data(), 0xFF, 32u * 128u);
+                std::memset(t.raw_pixels.data() + 8192u, 0xFF, 32u * 128u);
+                ov23[make_live_layer_external_key(u_live_mono2, false, 2u, 2u)].push_back(std::move(t));
+            }
+            ClipSpliceStats st23{};
+            std::string err23;
+            bool ok_sp = splice_clip_tiles(full_base, out_t23, ov23, err23, nullptr, 0, 0, &st23, &tree23);
+            bool ok_vf = ok_sp && verify_clip_file(out_t23, err23, true, true);
+            if (!ok_sp || !ok_vf) {
+                t23_why = "sp=" + std::to_string(ok_sp) + " vf=" + std::to_string(ok_vf) + " err=" + err23;
+            } else {
+                std::vector<uint8_t> fbuf;
+                if (read_file_bytes(out_t23, fbuf)) {
+                    const uint64_t soff = clip_be::read64(fbuf.data() + 48u);
+                    const uint64_t slen = clip_be::read64(fbuf.data() + soff + 8u);
+                    write_file_bytes(tmp_inspect_db, fbuf.data() + soff + 16u, static_cast<size_t>(slen));
+                    void* db = nullptr;
+                    const auto& sq = WinSqlite3Api::get();
+                    if (sq.open_v2(wide_to_utf8(tmp_inspect_db).c_str(), &db, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db) {
+                        int checked = 0;
+                        t23_ok = true;
+                        void* qs = nullptr;
+                        const char* sql23 =
+                            "SELECT l.LayerName, l.LayerColorTypeIndex, mi0.NextIndex, o0.Attribute, o1.Attribute, ec1.Offset "
+                            "FROM Layer l "
+                            "JOIN Mipmap m ON m.MainId = l.LayerRenderMipmap "
+                            "JOIN MipmapInfo mi0 ON mi0.MainId = m.BaseMipmapInfo "
+                            "JOIN Offscreen o0 ON o0.MainId = mi0.Offscreen "
+                            "JOIN MipmapInfo mi1 ON mi1.MainId = mi0.NextIndex "
+                            "JOIN Offscreen o1 ON o1.MainId = mi1.Offscreen "
+                            "JOIN ExternalChunk ec1 ON CAST(ec1.ExternalID AS TEXT) = CAST(o1.BlockData AS TEXT) "
+                            "WHERE l.LayerName IN ('LegacyMonoEmpty','LiveMono1Plane','LiveMono2Plane');";
+                        if (sq.prepare_v2(db, sql23, -1, &qs, nullptr) == WinSqlite3Api::kOk && qs) {
+                            while (sq.step(qs) == WinSqlite3Api::kRow) {
+                                const std::string nm = sq.column_text(qs, 0) ? reinterpret_cast<const char*>(sq.column_text(qs, 0)) : "";
+                                const int ct = sq.column_int(qs, 1);
+                                const auto* a0 = reinterpret_cast<const uint8_t*>(sq.column_blob(qs, 3));
+                                const int n0   = sq.column_bytes(qs, 3);
+                                const auto* a1 = reinterpret_cast<const uint8_t*>(sq.column_blob(qs, 4));
+                                const int n1   = sq.column_bytes(qs, 4);
+                                const uint64_t e1_off = static_cast<uint64_t>(sq.column_int64(qs, 5));
+                                ClipOffscreenAttrInfo i0{}, i1{};
+                                const bool p0 = a0 && n0 >= 160 && parse_clip_offscreen_attribute(a0, static_cast<size_t>(n0), i0) && i0.valid;
+                                const bool p1 = a1 && n1 >= 160 && parse_clip_offscreen_attribute(a1, static_cast<size_t>(n1), i1) && i1.valid;
+                                const uint32_t exp_planes = (nm == "LiveMono2Plane") ? 2u : 1u;
+                                const uint32_t a0_row_stride = (p0 && n0 >= 16 + 22 + 13 * 4) ? clip_be::read32(a0 + 16u + 22u + 12u * 4u) : 0u;
+                                if (!(ct == 2 && p0 && p1 &&
+                                      i0.is_1bit_mono == 1u && i0.total_bpp == exp_planes && i0.expected_tile_bytes == 8192u * exp_planes && a0_row_stride == 32u &&
+                                      i1.is_1bit_mono == 0u && i1.total_bpp == exp_planes && i1.expected_tile_bytes == 65536u * exp_planes)) {
+                                    t23_ok = false;
+                                    t23_why = nm + "_attr_mismatch";
+                                    break;
+                                }
+                                if (nm == "LiveMono1Plane" || nm == "LiveMono2Plane") {
+                                    ClipBlockData bd1{};
+                                    std::vector<uint8_t> dec1;
+                                    std::string derr;
+                                    if (!(read_exta_payload(fbuf, e1_off, bd1) && !bd1.tiles.empty() && bd1.tiles[0].has_data == 1u &&
+                                          decode_tile_zlib_blob(bd1.tiles[0].compressed_blob, 65536u * exp_planes, dec1, derr) &&
+                                          dec1[0] == 255u && dec1[64u * 256u] == 0u)) {
+                                        t23_ok = false;
+                                        t23_why = nm + "_l1_downsample_mismatch";
+                                        break;
+                                    }
+                                }
+                                ++checked;
+                            }
+                            sq.finalize(qs);
+                        } else { t23_ok = false; t23_why = "prep_t23"; }
+                        if (t23_ok && checked != 3) { t23_ok = false; t23_why = "checked=" + std::to_string(checked); }
+                        sq.close_v2(db);
+                    }
+                    DeleteFileW(tmp_inspect_db.c_str());
+                }
+            }
+        }
+        if (!t23_ok) { std::printf("  [FAIL] Recovery #184 T23 (1-bit Monochrome legacy CTLT + live 8192B/16384B + 8-bit lower mips): %s\n", t23_why.c_str()); ++fails; }
+        else { std::printf("  [PASS] Recovery #184 T23 (1-bit Monochrome legacy CTLT + live 8192B/16384B + 8-bit lower mips)\n"); }
+
         cleanup_dir_files(em_dir);
         RemoveDirectoryW(em_dir.c_str());
         cleanup_dir_files(test_root);
