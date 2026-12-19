@@ -8,6 +8,7 @@
 #include <fstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -314,26 +315,45 @@ struct ClipLayerExternalMap {
     std::string layer_uuid_hex;   // 32 uppercase hex chars
     std::string render_ext_id;    // 40B ASCII "extrnlid..." (or empty)
     std::string mask_ext_id;      // 40B ASCII "extrnlid..." (or empty)
+    uint32_t    render_tx     = 0u;
+    uint32_t    render_ty     = 0u;
+    int32_t     render_off_ox = 0;
+    int32_t     render_off_oy = 0;
+    uint32_t    mask_tx       = 0u;
+    uint32_t    mask_ty       = 0u;
+    int32_t     mask_off_ox   = 0;
+    int32_t     mask_off_oy   = 0;
 };
 
 // ============================================================================
-// Synthetic Live-Layer External Keys (for newly created layers before Ctrl+S)
-// Format: "live:<32HEX>:<r|m>:<tx>x<ty>" (distinct from 40B "extrnlid<32HEX>")
+// Synthetic Live-Layer External Keys (for newly created or resized layers)
+// Format: "live:<32HEX>:<r|m>:<tx>x<ty>[@<ox>,<oy>]" (distinct from 40B "extrnlid...")
 // ============================================================================
 struct LiveLayerExternalKey {
     std::string uuid_hex; // 32 uppercase hex chars
-    bool        is_mask = false;
-    uint32_t    tiles_x = 0;
-    uint32_t    tiles_y = 0;
+    bool        is_mask    = false;
+    uint32_t    tiles_x    = 0;
+    uint32_t    tiles_y    = 0;
+    int32_t     off_ox     = 0;
+    int32_t     off_oy     = 0;
+    bool        has_origin = false;
 };
 
 inline std::string make_live_layer_external_key(
-    const std::string& uuid_hex, bool is_mask, uint32_t tiles_x, uint32_t tiles_y
+    const std::string& uuid_hex, bool is_mask, uint32_t tiles_x, uint32_t tiles_y,
+    int32_t off_ox = 0, int32_t off_oy = 0, bool has_origin = false
 ) {
-    char buf[96]{};
-    std::snprintf(buf, sizeof(buf), "live:%.32s:%c:%ux%u",
-                  uuid_hex.c_str(), is_mask ? 'm' : 'r',
-                  static_cast<unsigned>(tiles_x), static_cast<unsigned>(tiles_y));
+    char buf[128]{};
+    if (has_origin || off_ox != 0 || off_oy != 0) {
+        std::snprintf(buf, sizeof(buf), "live:%.32s:%c:%ux%u@%d,%d",
+                      uuid_hex.c_str(), is_mask ? 'm' : 'r',
+                      static_cast<unsigned>(tiles_x), static_cast<unsigned>(tiles_y),
+                      off_ox, off_oy);
+    } else {
+        std::snprintf(buf, sizeof(buf), "live:%.32s:%c:%ux%u",
+                      uuid_hex.c_str(), is_mask ? 'm' : 'r',
+                      static_cast<unsigned>(tiles_x), static_cast<unsigned>(tiles_y));
+    }
     return std::string(buf);
 }
 
@@ -357,7 +377,293 @@ inline bool parse_live_layer_external_key(const std::string& key, LiveLayerExter
         const size_t x_pos = key.find('x', 40u);
         if (x_pos != std::string::npos && x_pos > 40u && x_pos + 1u < key.size()) {
             out.tiles_x = static_cast<uint32_t>(std::strtoul(key.c_str() + 40u, nullptr, 10));
-            out.tiles_y = static_cast<uint32_t>(std::strtoul(key.c_str() + x_pos + 1u, nullptr, 10));
+            char* end_y = nullptr;
+            out.tiles_y = static_cast<uint32_t>(std::strtoul(key.c_str() + x_pos + 1u, &end_y, 10));
+            if (end_y && *end_y == '@') {
+                char* end_ox = nullptr;
+                const long ox = std::strtol(end_y + 1, &end_ox, 10);
+                if (end_ox && *end_ox == ',') {
+                    const long oy = std::strtol(end_ox + 1, nullptr, 10);
+                    out.off_ox     = static_cast<int32_t>(ox);
+                    out.off_oy     = static_cast<int32_t>(oy);
+                    out.has_origin = true;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Compact Binary Layer-Tree Snapshot ('CTLT' v1) for Full Recovery Parity
+// ============================================================================
+enum ClipLayerNodeKind : uint8_t {
+    kClipNodeUnknown        = 0u,
+    kClipNodeRaster         = 1u,
+    kClipNodeFolder         = 2u,
+    kClipNodeAnimFolder     = 3u,
+    kClipNodePaper          = 4u,
+    kClipNodeVector         = 5u,
+    kClipNodeLayer3D        = 6u,
+    kClipNodeText           = 7u,
+    kClipNodeOtherNonRaster = 8u
+};
+
+inline constexpr uint8_t kClipNodeFlagHasRenderOs  = 1u << 0;
+inline constexpr uint8_t kClipNodeFlagHasMaskOs    = 1u << 1;
+inline constexpr uint8_t kClipNodeFlagHasDrawColor = 1u << 2;
+inline constexpr uint8_t kClipNodeFlagHas5dd       = 1u << 3;
+inline constexpr uint8_t kClipNodeFlagIsDraft      = 1u << 4;
+inline constexpr uint8_t kClipNodeFlagIs1BitMono   = 1u << 5;
+
+struct ClipLayerTreeNode {
+    std::string uuid_hex; // 32 uppercase hex chars
+    int32_t     parent_idx        = -1; // -1 for CanvasRootFolder
+    uint8_t     kind              = kClipNodeUnknown;
+    uint8_t     flags             = 0u;
+    uint32_t    layer_type        = 1u;
+    uint32_t    layer_folder      = 0u;
+    uint32_t    layer_visibility  = 1u;
+    uint32_t    layer_lock        = 0u;
+    uint32_t    layer_clip        = 0u;
+    uint32_t    layer_masking     = 0u;
+    int32_t     opacity           = 256;
+    int32_t     blend_mode        = 0;
+    int32_t     offset_x          = 0;
+    int32_t     offset_y          = 0;
+    int32_t     render_off_x      = 0;
+    int32_t     render_off_y      = 0;
+    int32_t     mask_off_x        = 0;
+    int32_t     mask_off_y        = 0;
+    int32_t     mask_offscr_x     = 0;
+    int32_t     mask_offscr_y     = 0;
+    uint32_t    use_palette_color = 0u;
+    uint32_t    pal_r             = 0u;
+    uint32_t    pal_g             = 0u;
+    uint32_t    pal_b             = 0u;
+    uint32_t    draw_color_enable = 0u;
+    uint32_t    draw_main_r       = 0u;
+    uint32_t    draw_main_g       = 0u;
+    uint32_t    draw_main_b       = 0u;
+    uint32_t    draw_sub_r        = 0u;
+    uint32_t    draw_sub_g        = 0u;
+    uint32_t    draw_sub_b        = 0u;
+    int32_t     expr_index        = 0;
+    int32_t     expr_black        = 1;
+    int32_t     expr_white        = 1;
+    uint32_t    r_w               = 0u;
+    uint32_t    r_h               = 0u;
+    uint32_t    r_tx              = 0u;
+    uint32_t    r_ty              = 0u;
+    uint32_t    r_raw_len         = 0u;
+    uint32_t    r_tw              = 256u;
+    uint32_t    r_th              = 256u;
+    uint32_t    m_w               = 0u;
+    uint32_t    m_h               = 0u;
+    uint32_t    m_tx              = 0u;
+    uint32_t    m_ty              = 0u;
+    uint32_t    m_raw_len         = 0u;
+    uint32_t    m_tw              = 256u;
+    uint32_t    m_th              = 256u;
+    std::string name_utf8;
+};
+
+struct ClipLayerTreeSnapshot {
+    uint32_t                       canvas_w = 0u;
+    uint32_t                       canvas_h = 0u;
+    std::string                    current_layer_uuid; // 32 uppercase hex or empty
+    std::vector<ClipLayerTreeNode> nodes;
+};
+
+namespace clip_tree_le {
+inline void append_u8(std::vector<uint8_t>& out, uint8_t v) { out.push_back(v); }
+inline void append_u16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+inline void append_u32(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+inline void append_i32(std::vector<uint8_t>& out, int32_t v) { append_u32(out, static_cast<uint32_t>(v)); }
+inline bool read_u8(const uint8_t* p, size_t len, size_t& pos, uint8_t& v) noexcept {
+    if (pos + 1u > len) return false;
+    v = p[pos++]; return true;
+}
+inline bool read_u16(const uint8_t* p, size_t len, size_t& pos, uint16_t& v) noexcept {
+    if (pos + 2u > len) return false;
+    v = static_cast<uint16_t>(p[pos]) | (static_cast<uint16_t>(p[pos + 1u]) << 8);
+    pos += 2u; return true;
+}
+inline bool read_u32(const uint8_t* p, size_t len, size_t& pos, uint32_t& v) noexcept {
+    if (pos + 4u > len) return false;
+    v = static_cast<uint32_t>(p[pos])
+      | (static_cast<uint32_t>(p[pos + 1u]) << 8)
+      | (static_cast<uint32_t>(p[pos + 2u]) << 16)
+      | (static_cast<uint32_t>(p[pos + 3u]) << 24);
+    pos += 4u; return true;
+}
+inline bool read_i32(const uint8_t* p, size_t len, size_t& pos, int32_t& v) noexcept {
+    uint32_t u = 0u;
+    if (!read_u32(p, len, pos, u)) return false;
+    v = static_cast<int32_t>(u); return true;
+}
+} // namespace clip_tree_le
+
+inline void serialize_layer_tree_snapshot(const ClipLayerTreeSnapshot& snap, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(32u + snap.nodes.size() * 192u);
+    static constexpr uint32_t kMagic = 0x544C5443u; // 'CTLT'
+    static constexpr uint32_t kVer   = 1u;
+    clip_tree_le::append_u32(out, kMagic);
+    clip_tree_le::append_u32(out, kVer);
+    clip_tree_le::append_u32(out, snap.canvas_w);
+    clip_tree_le::append_u32(out, snap.canvas_h);
+    const uint16_t cur_len = static_cast<uint16_t>(std::min<size_t>(snap.current_layer_uuid.size(), 64u));
+    clip_tree_le::append_u16(out, cur_len);
+    out.insert(out.end(), snap.current_layer_uuid.begin(), snap.current_layer_uuid.begin() + cur_len);
+    const uint32_t ncnt = static_cast<uint32_t>(std::min<size_t>(snap.nodes.size(), 8192u));
+    clip_tree_le::append_u32(out, ncnt);
+    for (uint32_t i = 0u; i < ncnt; ++i) {
+        const auto& n = snap.nodes[i];
+        const uint8_t ulen = static_cast<uint8_t>(std::min<size_t>(n.uuid_hex.size(), 64u));
+        clip_tree_le::append_u8(out, ulen);
+        out.insert(out.end(), n.uuid_hex.begin(), n.uuid_hex.begin() + ulen);
+        clip_tree_le::append_i32(out, n.parent_idx);
+        clip_tree_le::append_u8(out, n.kind);
+        clip_tree_le::append_u8(out, n.flags);
+        clip_tree_le::append_u32(out, n.layer_type);
+        clip_tree_le::append_u32(out, n.layer_folder);
+        clip_tree_le::append_u32(out, n.layer_visibility);
+        clip_tree_le::append_u32(out, n.layer_lock);
+        clip_tree_le::append_u32(out, n.layer_clip);
+        clip_tree_le::append_u32(out, n.layer_masking);
+        clip_tree_le::append_i32(out, n.opacity);
+        clip_tree_le::append_i32(out, n.blend_mode);
+        clip_tree_le::append_i32(out, n.offset_x);
+        clip_tree_le::append_i32(out, n.offset_y);
+        clip_tree_le::append_i32(out, n.render_off_x);
+        clip_tree_le::append_i32(out, n.render_off_y);
+        clip_tree_le::append_i32(out, n.mask_off_x);
+        clip_tree_le::append_i32(out, n.mask_off_y);
+        clip_tree_le::append_i32(out, n.mask_offscr_x);
+        clip_tree_le::append_i32(out, n.mask_offscr_y);
+        clip_tree_le::append_u32(out, n.use_palette_color);
+        clip_tree_le::append_u32(out, n.pal_r);
+        clip_tree_le::append_u32(out, n.pal_g);
+        clip_tree_le::append_u32(out, n.pal_b);
+        clip_tree_le::append_u32(out, n.draw_color_enable);
+        clip_tree_le::append_u32(out, n.draw_main_r);
+        clip_tree_le::append_u32(out, n.draw_main_g);
+        clip_tree_le::append_u32(out, n.draw_main_b);
+        clip_tree_le::append_u32(out, n.draw_sub_r);
+        clip_tree_le::append_u32(out, n.draw_sub_g);
+        clip_tree_le::append_u32(out, n.draw_sub_b);
+        clip_tree_le::append_i32(out, n.expr_index);
+        clip_tree_le::append_i32(out, n.expr_black);
+        clip_tree_le::append_i32(out, n.expr_white);
+        clip_tree_le::append_u32(out, n.r_w);
+        clip_tree_le::append_u32(out, n.r_h);
+        clip_tree_le::append_u32(out, n.r_tx);
+        clip_tree_le::append_u32(out, n.r_ty);
+        clip_tree_le::append_u32(out, n.r_raw_len);
+        clip_tree_le::append_u32(out, n.r_tw);
+        clip_tree_le::append_u32(out, n.r_th);
+        clip_tree_le::append_u32(out, n.m_w);
+        clip_tree_le::append_u32(out, n.m_h);
+        clip_tree_le::append_u32(out, n.m_tx);
+        clip_tree_le::append_u32(out, n.m_ty);
+        clip_tree_le::append_u32(out, n.m_raw_len);
+        clip_tree_le::append_u32(out, n.m_tw);
+        clip_tree_le::append_u32(out, n.m_th);
+        const uint16_t nlen = static_cast<uint16_t>(std::min<size_t>(n.name_utf8.size(), 512u));
+        clip_tree_le::append_u16(out, nlen);
+        out.insert(out.end(), n.name_utf8.begin(), n.name_utf8.begin() + nlen);
+    }
+}
+
+inline bool deserialize_layer_tree_snapshot(const uint8_t* data, size_t len, ClipLayerTreeSnapshot& out) {
+    out = {};
+    if (!data || len < 22u) return false;
+    size_t pos = 0u;
+    uint32_t magic = 0u, ver = 0u, ncnt = 0u;
+    uint16_t cur_len = 0u;
+    if (!clip_tree_le::read_u32(data, len, pos, magic) || magic != 0x544C5443u) return false;
+    if (!clip_tree_le::read_u32(data, len, pos, ver) || ver != 1u) return false;
+    if (!clip_tree_le::read_u32(data, len, pos, out.canvas_w)) return false;
+    if (!clip_tree_le::read_u32(data, len, pos, out.canvas_h)) return false;
+    if (!clip_tree_le::read_u16(data, len, pos, cur_len) || cur_len > 64u || pos + cur_len > len) return false;
+    if (cur_len > 0u) {
+        out.current_layer_uuid.assign(reinterpret_cast<const char*>(data + pos), cur_len);
+        pos += cur_len;
+    }
+    if (!clip_tree_le::read_u32(data, len, pos, ncnt) || ncnt > 8192u) return false;
+    out.nodes.resize(ncnt);
+    for (uint32_t i = 0u; i < ncnt; ++i) {
+        auto& n = out.nodes[i];
+        uint8_t ulen = 0u;
+        uint16_t nlen = 0u;
+        if (!clip_tree_le::read_u8(data, len, pos, ulen) || ulen > 64u || pos + ulen > len) return false;
+        n.uuid_hex.assign(reinterpret_cast<const char*>(data + pos), ulen);
+        pos += ulen;
+        if (!clip_tree_le::read_i32(data, len, pos, n.parent_idx) ||
+            !clip_tree_le::read_u8(data, len, pos, n.kind) ||
+            !clip_tree_le::read_u8(data, len, pos, n.flags) ||
+            !clip_tree_le::read_u32(data, len, pos, n.layer_type) ||
+            !clip_tree_le::read_u32(data, len, pos, n.layer_folder) ||
+            !clip_tree_le::read_u32(data, len, pos, n.layer_visibility) ||
+            !clip_tree_le::read_u32(data, len, pos, n.layer_lock) ||
+            !clip_tree_le::read_u32(data, len, pos, n.layer_clip) ||
+            !clip_tree_le::read_u32(data, len, pos, n.layer_masking) ||
+            !clip_tree_le::read_i32(data, len, pos, n.opacity) ||
+            !clip_tree_le::read_i32(data, len, pos, n.blend_mode) ||
+            !clip_tree_le::read_i32(data, len, pos, n.offset_x) ||
+            !clip_tree_le::read_i32(data, len, pos, n.offset_y) ||
+            !clip_tree_le::read_i32(data, len, pos, n.render_off_x) ||
+            !clip_tree_le::read_i32(data, len, pos, n.render_off_y) ||
+            !clip_tree_le::read_i32(data, len, pos, n.mask_off_x) ||
+            !clip_tree_le::read_i32(data, len, pos, n.mask_off_y) ||
+            !clip_tree_le::read_i32(data, len, pos, n.mask_offscr_x) ||
+            !clip_tree_le::read_i32(data, len, pos, n.mask_offscr_y) ||
+            !clip_tree_le::read_u32(data, len, pos, n.use_palette_color) ||
+            !clip_tree_le::read_u32(data, len, pos, n.pal_r) ||
+            !clip_tree_le::read_u32(data, len, pos, n.pal_g) ||
+            !clip_tree_le::read_u32(data, len, pos, n.pal_b) ||
+            !clip_tree_le::read_u32(data, len, pos, n.draw_color_enable) ||
+            !clip_tree_le::read_u32(data, len, pos, n.draw_main_r) ||
+            !clip_tree_le::read_u32(data, len, pos, n.draw_main_g) ||
+            !clip_tree_le::read_u32(data, len, pos, n.draw_main_b) ||
+            !clip_tree_le::read_u32(data, len, pos, n.draw_sub_r) ||
+            !clip_tree_le::read_u32(data, len, pos, n.draw_sub_g) ||
+            !clip_tree_le::read_u32(data, len, pos, n.draw_sub_b) ||
+            !clip_tree_le::read_i32(data, len, pos, n.expr_index) ||
+            !clip_tree_le::read_i32(data, len, pos, n.expr_black) ||
+            !clip_tree_le::read_i32(data, len, pos, n.expr_white) ||
+            !clip_tree_le::read_u32(data, len, pos, n.r_w) ||
+            !clip_tree_le::read_u32(data, len, pos, n.r_h) ||
+            !clip_tree_le::read_u32(data, len, pos, n.r_tx) ||
+            !clip_tree_le::read_u32(data, len, pos, n.r_ty) ||
+            !clip_tree_le::read_u32(data, len, pos, n.r_raw_len) ||
+            !clip_tree_le::read_u32(data, len, pos, n.r_tw) ||
+            !clip_tree_le::read_u32(data, len, pos, n.r_th) ||
+            !clip_tree_le::read_u32(data, len, pos, n.m_w) ||
+            !clip_tree_le::read_u32(data, len, pos, n.m_h) ||
+            !clip_tree_le::read_u32(data, len, pos, n.m_tx) ||
+            !clip_tree_le::read_u32(data, len, pos, n.m_ty) ||
+            !clip_tree_le::read_u32(data, len, pos, n.m_raw_len) ||
+            !clip_tree_le::read_u32(data, len, pos, n.m_tw) ||
+            !clip_tree_le::read_u32(data, len, pos, n.m_th) ||
+            !clip_tree_le::read_u16(data, len, pos, nlen) ||
+            nlen > 512u || pos + nlen > len) {
+            out = {};
+            return false;
+        }
+        if (nlen > 0u) {
+            n.name_utf8.assign(reinterpret_cast<const char*>(data + pos), nlen);
+            pos += nlen;
+        }
+        if (n.parent_idx >= static_cast<int32_t>(i)) {
+            out = {};
+            return false;
         }
     }
     return true;
@@ -406,11 +712,22 @@ inline std::string make_deterministic_clip_external_id(
 }
 
 struct ClipSpliceStats {
-    uint32_t bpp_repaired         = 0u;
-    uint32_t blksize_patched      = 0u;
-    uint32_t mips_rebuilt         = 0u;
-    uint32_t raw_len_rejected     = 0u;
-    uint32_t synth_layers_created = 0u;
+    uint32_t bpp_repaired          = 0u;
+    uint32_t blksize_patched       = 0u;
+    uint32_t mips_rebuilt          = 0u;
+    uint32_t raw_len_rejected      = 0u;
+    uint32_t synth_layers_created  = 0u;
+    uint32_t tree_applied          = 0u;
+    uint32_t tree_skipped_gate     = 0u;
+    uint32_t layers_updated        = 0u;
+    uint32_t synth_folders_created = 0u;
+    uint32_t synth_masks_created   = 0u;
+    uint32_t deleted_removed       = 0u;
+    uint32_t dropped_not_in_tree   = 0u;
+    uint32_t dropped_all_empty     = 0u;
+    uint32_t tiles_oob_direct      = 0u;
+    uint32_t tiles_oob_synth       = 0u;
+    uint32_t relink_rollbacks      = 0u;
 };
 
 struct ClipOffscreenAttrInfo {
@@ -507,7 +824,8 @@ inline std::vector<uint8_t> build_clip_offscreen_attribute(
     const std::vector<uint8_t>* template_attr = nullptr,
     uint32_t raw_tile_bytes = 0u,
     uint32_t tile_w = 256u,
-    uint32_t tile_h = 256u
+    uint32_t tile_h = 256u,
+    uint32_t is_1bit_mono = 0u
 ) {
     if (tile_w == 0u) tile_w = 256u;
     if (tile_h == 0u) tile_h = 256u;
@@ -521,7 +839,8 @@ inline std::vector<uint8_t> build_clip_offscreen_attribute(
         ClipOffscreenAttrInfo tpl{};
         if (parse_clip_offscreen_attribute(template_attr->data(), template_attr->size(), tpl) && tpl.valid) {
             if (!tpl.init_sec.empty()) init_sec = std::move(tpl.init_sec);
-            if (tpl.expected_tile_bytes == target_raw && tpl.tile_w == tile_w && tpl.tile_h == tile_h) {
+            if (tpl.expected_tile_bytes == target_raw && tpl.tile_w == tile_w && tpl.tile_h == tile_h &&
+                (is_1bit_mono == 0u || tpl.is_1bit_mono == is_1bit_mono)) {
                 const uint32_t h1 = clip_be::read32(template_attr->data() + 4u);
                 param_sec.assign(template_attr->begin() + 16, template_attr->begin() + 16 + h1);
                 clip_be::write32(param_sec.data() + 22u, off_w);
@@ -581,7 +900,7 @@ inline std::vector<uint8_t> build_clip_offscreen_attribute(
         clip_be::append32(param_sec, tile_h);
         clip_be::append32(param_sec, lg_w);
         clip_be::append32(param_sec, lg_h);
-        clip_be::append32(param_sec, 0u); // is_1bit_mono
+        clip_be::append32(param_sec, is_1bit_mono); // is_1bit_mono
         clip_be::append32(param_sec, 0u); // reserved
     }
 
@@ -1079,7 +1398,8 @@ inline bool build_mip_pyramid_plans(
     const std::vector<uint8_t>* tpl_attr,
     std::unordered_map<std::string, uint64_t>& existing_ext_ids,
     std::vector<ClipMipLevelPlan>& out_levels,
-    std::string& err
+    std::string& err,
+    uint32_t is_1bit_mono = 0u
 ) {
     out_levels.clear();
     if (l0_tx <= 1u && l0_ty <= 1u) return true;
@@ -1117,7 +1437,7 @@ inline bool build_mip_pyramid_plans(
         }
         const auto blk = compute_clip_block_sizes(next_bd);
         serialize_offscreen_block_data(next_bd, mp.chunk_pay);
-        mp.attr_blob = build_clip_offscreen_attribute(nw, nh, ntx, nty, blk, tpl_attr, raw_len, tw, th);
+        mp.attr_blob = build_clip_offscreen_attribute(nw, nh, ntx, nty, blk, tpl_attr, raw_len, tw, th, is_1bit_mono);
         out_levels.push_back(std::move(mp));
         prev_storage = std::move(next_bd);
         cur_bd = &prev_storage;
@@ -1353,7 +1673,8 @@ inline bool splice_clip_tiles(
     const std::vector<uint8_t>* override_preview_png = nullptr,
     int32_t override_preview_w = 0,
     int32_t override_preview_h = 0,
-    ClipSpliceStats* out_stats = nullptr
+    ClipSpliceStats* out_stats = nullptr,
+    const ClipLayerTreeSnapshot* target_tree = nullptr
 ) {
     if (out_stats) *out_stats = ClipSpliceStats{};
     const auto& sq = WinSqlite3Api::get();
@@ -1373,7 +1694,7 @@ inline bool splice_clip_tiles(
 
     // Fast path: no tile overrides and no preview update -> clean copy ONLY if base passes strict verification;
     // otherwise fall through into the full self-repair pass (fixes legacy CP 597..608 format/BlockSize/mip bugs!).
-    if (overrides_by_ext_id.empty() && !has_preview_override) {
+    if (overrides_by_ext_id.empty() && !has_preview_override && target_tree == nullptr) {
         std::string v_err;
         if (verify_clip_file(base_clip_path, v_err, true)) {
             const std::wstring tmp_out = out_clip_path + L".tmp";
@@ -1425,16 +1746,22 @@ inline bool splice_clip_tiles(
 
     // Partition overrides into direct 40-char ExternalID overrides vs synthetic "live:<UUID>:<r|m>:<tx>x<ty>" layers
     struct LiveTileEntry {
-        uint32_t         src_x  = 0u;
-        uint32_t         src_y  = 0u;
-        bool             has_xy = false;
+        uint32_t         src_x      = 0u;
+        uint32_t         src_y      = 0u;
+        int32_t          entry_ox   = 0;
+        int32_t          entry_oy   = 0;
+        bool             has_xy     = false;
+        bool             has_origin = false;
         ClipTileOverride ov;
     };
     struct LiveLayerBuildGroup {
         std::string                uuid_hex;
-        bool                       is_mask = false;
-        uint32_t                   tiles_x = 0;
-        uint32_t                   tiles_y = 0;
+        bool                       is_mask    = false;
+        uint32_t                   tiles_x    = 0;
+        uint32_t                   tiles_y    = 0;
+        int32_t                    off_ox     = 0;
+        int32_t                    off_oy     = 0;
+        bool                       has_origin = false;
         std::vector<LiveTileEntry> tiles;
     };
     std::unordered_map<std::string, std::vector<ClipTileOverride>> direct_overrides;
@@ -1453,24 +1780,35 @@ inline bool splice_clip_tiles(
                     LiveLayerBuildGroup g{};
                     g.uuid_hex = lk.uuid_hex;
                     g.is_mask  = lk.is_mask;
-                    g.tiles_x  = lk.tiles_x;
-                    g.tiles_y  = lk.tiles_y;
+                    g.tiles_x    = lk.tiles_x;
+                    g.tiles_y    = lk.tiles_y;
+                    g.off_ox     = lk.off_ox;
+                    g.off_oy     = lk.off_oy;
+                    g.has_origin = lk.has_origin;
                     live_groups.push_back(std::move(g));
                     gp = &live_groups.back();
                 } else {
                     gp = &live_groups[git->second];
                     if (lk.tiles_x > gp->tiles_x) gp->tiles_x = lk.tiles_x;
                     if (lk.tiles_y > gp->tiles_y) gp->tiles_y = lk.tiles_y;
+                    if (lk.has_origin) {
+                        if (!gp->has_origin || lk.off_ox < gp->off_ox) gp->off_ox = lk.off_ox;
+                        if (!gp->has_origin || lk.off_oy < gp->off_oy) gp->off_oy = lk.off_oy;
+                        gp->has_origin = true;
+                    }
                 }
                 for (const auto& ov : kv.second) {
                     LiveTileEntry le{};
                     if (lk.tiles_x > 0u) {
-                        le.src_x = ov.tile_index % lk.tiles_x;
-                        le.src_y = ov.tile_index / lk.tiles_x;
+                        le.src_x  = ov.tile_index % lk.tiles_x;
+                        le.src_y  = ov.tile_index / lk.tiles_x;
                         le.has_xy = true;
                         if (le.src_x + 1u > gp->tiles_x) gp->tiles_x = le.src_x + 1u;
                         if (le.src_y + 1u > gp->tiles_y) gp->tiles_y = le.src_y + 1u;
                     }
+                    le.entry_ox   = lk.off_ox;
+                    le.entry_oy   = lk.off_oy;
+                    le.has_origin = lk.has_origin;
                     le.ov = ov;
                     gp->tiles.push_back(std::move(le));
                 }
@@ -1500,12 +1838,44 @@ inline bool splice_clip_tiles(
         std::string                   uuid_hex;
         std::string                   ext_id;
         std::string                   thumb_ext_id;
+        int32_t                       tree_node_idx = -1;
+        uint32_t                      off_w         = 256u;
+        uint32_t                      off_h         = 256u;
+        uint32_t                      tiles_x       = 1u;
+        uint32_t                      tiles_y       = 1u;
+        uint32_t                      raw_len       = 256u * 256u * 5u;
+        uint32_t                      bpp           = 5u;
+        uint32_t                      is_1bit_mono  = 0u;
+        std::vector<uint8_t>          chunk_pay;
+        std::vector<uint8_t>          attr_blob;
+        std::vector<uint8_t>          thumb_pay;
+        std::vector<uint8_t>          thumb_attr;
+        std::vector<ClipMipLevelPlan> lower_mips;
+    };
+    struct SynthFolderPlan {
+        std::string                   uuid_hex;
+        std::string                   ext_id;
+        std::string                   thumb_ext_id;
+        int32_t                       tree_node_idx = -1;
+        uint32_t                      off_w         = 256u;
+        uint32_t                      off_h         = 256u;
+        uint32_t                      tiles_x       = 1u;
+        uint32_t                      tiles_y       = 1u;
+        std::vector<uint8_t>          chunk_pay;
+        std::vector<uint8_t>          attr_blob;
+        std::vector<uint8_t>          thumb_pay;
+        std::vector<uint8_t>          thumb_attr;
+        std::vector<ClipMipLevelPlan> lower_mips;
+    };
+    struct SynthMaskPlan {
+        std::string                   uuid_hex;
+        int64_t                       target_layer_id = 0; // >0 if attaching to existing base layer
+        std::string                   ext_id;
+        std::string                   thumb_ext_id;
         uint32_t                      off_w   = 256u;
         uint32_t                      off_h   = 256u;
         uint32_t                      tiles_x = 1u;
         uint32_t                      tiles_y = 1u;
-        uint32_t                      raw_len = 256u * 256u * 5u;
-        uint32_t                      bpp     = 5u;
         std::vector<uint8_t>          chunk_pay;
         std::vector<uint8_t>          attr_blob;
         std::vector<uint8_t>          thumb_pay;
@@ -1519,6 +1889,21 @@ inline bool splice_clip_tiles(
         int64_t                       canvas_id  = 1;
         std::vector<ClipMipLevelPlan> lower_mips;
     };
+    struct ReplaceMipChainPlan {
+        int64_t                       mipmap_id   = 0;
+        int64_t                       base_mi_id  = 0;
+        int64_t                       base_off_id = 0;
+        int64_t                       layer_id    = 0;
+        int64_t                       canvas_id   = 1;
+        bool                          is_mask     = false;
+        bool                          has_origin  = false;
+        int32_t                       final_ox    = 0;
+        int32_t                       final_oy    = 0;
+        uint32_t                      new_bpp     = 0u;
+        bool                          bpp_changed = false;
+        std::vector<uint8_t>          base_attr_blob;
+        std::vector<ClipMipLevelPlan> lower_mips;
+    };
     struct RewrittenExtaInfo {
         uint32_t              tw          = 256u;
         uint32_t              th          = 256u;
@@ -1529,9 +1914,37 @@ inline bool splice_clip_tiles(
         std::vector<uint8_t>  new_pay;
         ClipBlockData         bd;
     };
-    std::vector<SynthLayerPlan> synth_layers;
-    std::vector<ExtraMipAttachPlan> extra_mip_attaches;
+    struct BaseLayerMeta {
+        int64_t     main_id       = 0;
+        int64_t     pw_id         = 0;
+        std::string uuid_hex;
+        int32_t     layer_type    = 0;
+        int32_t     layer_folder  = 0;
+        int64_t     render_mm     = 0;
+        int64_t     render_bmi    = 0;
+        int64_t     render_off_id = 0;
+        int64_t     mask_mm       = 0;
+        int64_t     mask_bmi      = 0;
+        int64_t     mask_off_id   = 0;
+        int64_t     first_child   = 0;
+        int64_t     next_idx      = 0;
+        int64_t     parent_id     = 0;
+        std::string render_ext_id;
+        std::string mask_ext_id;
+        uint32_t    render_w = 0u, render_h = 0u, render_tx = 0u, render_ty = 0u, render_raw = 0u, render_tw = 256u, render_th = 256u;
+        uint32_t    mask_w   = 0u, mask_h   = 0u, mask_tx   = 0u, mask_ty   = 0u, mask_raw   = 0u, mask_tw   = 256u, mask_th   = 256u;
+        int32_t     render_off_ox = 0, render_off_oy = 0;
+        int32_t     mask_off_ox   = 0, mask_off_oy   = 0;
+        uint32_t    render_bpp    = 0u;
+    };
+
+    std::vector<SynthLayerPlan>      synth_layers;
+    std::vector<SynthFolderPlan>     synth_folders;
+    std::vector<SynthMaskPlan>       synth_masks;
+    std::vector<ExtraMipAttachPlan>  extra_mip_attaches;
+    std::vector<ReplaceMipChainPlan> replace_mip_chains;
     std::unordered_map<std::string, RewrittenExtaInfo> rewritten_extas;
+    std::unordered_map<std::string, uint8_t> replaced_chain_extas;
     std::unordered_map<std::string, size_t> chunk_by_ext_id;
     for (size_t ci = 0u; ci < chunks.size(); ++ci) {
         if (std::memcmp(chunks[ci].tag, "CHNKExta", 8) == 0 && !chunks[ci].ext_id.empty()) {
@@ -1554,16 +1967,31 @@ inline bool splice_clip_tiles(
         return parse_offscreen_block_data(pay_ptr, static_cast<size_t>(pay_len), out_bd, perr);
     };
 
-    if (!live_groups.empty()) {
+    // Always inspect base CHNKSQLi read-only when live_groups or target_tree is present
+    const ClipLayerTreeSnapshot* eff_tree = nullptr;
+    std::unordered_map<std::string, int32_t> tree_idx_by_uuid;
+    std::unordered_map<int64_t, BaseLayerMeta> base_layers_by_id;
+    std::unordered_map<std::string, int64_t> base_uuid_to_id;
+    std::unordered_map<std::string, std::pair<std::string, std::string>> clip_uuid_map;
+    uint32_t canvas_w = 0u, canvas_h = 0u;
+    int64_t  base_root_id = 0;
+    std::vector<uint8_t> tpl_attr_1bpp, tpl_attr_2bpp, tpl_attr_5bpp, tpl_attr_mask;
+    bool has_thumb_table = false;
+
+    auto norm_uuid_32 = [](const char* s) -> std::string {
+        std::string uhex;
+        if (!s) return uhex;
+        for (const char* p = s; *p; ++p) {
+            if ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+                uhex.push_back(static_cast<char>((*p >= 'a' && *p <= 'f') ? (*p - 32) : *p));
+            }
+        }
+        return uhex;
+    };
+
+    if (!live_groups.empty() || target_tree != nullptr) {
         void* db_ro = nullptr;
         const std::string tmp_u8 = wide_to_utf8(tmp_sq);
-        std::unordered_map<std::string, std::pair<std::string, std::string>> clip_uuid_map;
-        uint32_t canvas_w = 0, canvas_h = 0;
-        std::vector<uint8_t> tpl_attr_1bpp;
-        std::vector<uint8_t> tpl_attr_2bpp;
-        std::vector<uint8_t> tpl_attr_5bpp;
-        bool has_thumb_table = false;
-
         if (sq.open_v2(tmp_u8.c_str(), &db_ro, WinSqlite3Api::kOpenRO, nullptr) == WinSqlite3Api::kOk && db_ro) {
             auto has_col = [&](const char* tbl, const char* col) -> bool {
                 std::string q = std::string("PRAGMA table_info(") + tbl + ");";
@@ -1578,34 +2006,57 @@ inline bool splice_clip_tiles(
                 }
                 return found;
             };
-            const char* mip_id  = has_col("Mipmap", "MainId")     ? "MainId" : (has_col("Mipmap", "_PW_ID")     ? "_PW_ID" : nullptr);
-            const char* mi_id   = has_col("MipmapInfo", "MainId") ? "MainId" : (has_col("MipmapInfo", "_PW_ID") ? "_PW_ID" : nullptr);
-            const char* off_id  = has_col("Offscreen", "MainId")  ? "MainId" : (has_col("Offscreen", "_PW_ID")  ? "_PW_ID" : nullptr);
-            const char* msk_col = has_col("Layer", "LayerLayerMaskMipmap") ? "LayerLayerMaskMipmap"
-                                : (has_col("Layer", "LayerMaskMipmap") ? "LayerMaskMipmap" : nullptr);
-            has_thumb_table = has_col("LayerThumbnail", "ThumbnailOffscreen");
 
-            // 1. Read Canvas dimensions if present
             if (has_col("Canvas", "CanvasWidth") && has_col("Canvas", "CanvasHeight")) {
-                void* cst = nullptr;
-                if (sq.prepare_v2(db_ro, "SELECT CAST(CanvasWidth AS INTEGER), CAST(CanvasHeight AS INTEGER) FROM Canvas LIMIT 1;", -1, &cst, nullptr) == WinSqlite3Api::kOk && cst) {
-                    if (sq.step(cst) == WinSqlite3Api::kRow) {
-                        const int cw = sq.column_int(cst, 0);
-                        const int ch = sq.column_int(cst, 1);
+                std::string cq = std::string("SELECT CAST(CanvasWidth AS INTEGER), CAST(CanvasHeight AS INTEGER), ") +
+                    (has_col("Canvas", "CanvasRootFolder") ? "COALESCE(CanvasRootFolder, 0)" : "0") + " FROM Canvas LIMIT 1;";
+                void* st = nullptr;
+                if (sq.prepare_v2(db_ro, cq.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
+                    if (sq.step(st) == WinSqlite3Api::kRow) {
+                        const int cw = sq.column_int(st, 0);
+                        const int ch = sq.column_int(st, 1);
                         if (cw > 0 && cw <= 65536) canvas_w = static_cast<uint32_t>(cw);
                         if (ch > 0 && ch <= 65536) canvas_h = static_cast<uint32_t>(ch);
+                        base_root_id = sq.column_int64(st, 2);
                     }
-                    sq.finalize(cst);
+                    sq.finalize(st);
                 }
             }
+            has_thumb_table = has_col("LayerThumbnail", "_PW_ID");
 
-            // 2. Read existing LayerUuid -> (render_ext_id, mask_ext_id) for auto-promotion
-            if (mip_id && mi_id && off_id &&
+            const char* lay_id = has_col("Layer", "MainId")      ? "MainId" : (has_col("Layer", "_PW_ID")      ? "_PW_ID" : nullptr);
+            const char* mip_id = has_col("Mipmap", "MainId")     ? "MainId" : (has_col("Mipmap", "_PW_ID")     ? "_PW_ID" : nullptr);
+            const char* mi_id  = has_col("MipmapInfo", "MainId") ? "MainId" : (has_col("MipmapInfo", "_PW_ID") ? "_PW_ID" : nullptr);
+            const char* off_id = has_col("Offscreen", "MainId")  ? "MainId" : (has_col("Offscreen", "_PW_ID")  ? "_PW_ID" : nullptr);
+            const char* msk_col = has_col("Layer", "LayerLayerMaskMipmap") ? "LayerLayerMaskMipmap"
+                                : (has_col("Layer", "LayerMaskMipmap") ? "LayerMaskMipmap" : nullptr);
+            const bool has_attr_c = has_col("Offscreen", "Attribute");
+
+            if (lay_id && mip_id && mi_id && off_id &&
                 has_col("Layer", "LayerUuid") && has_col("Layer", "LayerRenderMipmap") &&
                 has_col("Mipmap", "BaseMipmapInfo") && has_col("Offscreen", "BlockData")) {
                 std::string sql =
-                    std::string("SELECT l.LayerUuid, CAST(or1.BlockData AS TEXT), ") +
-                    (msk_col ? "CAST(om1.BlockData AS TEXT) " : "NULL ") +
+                    std::string("SELECT l.") + lay_id + ", " +
+                    (has_col("Layer", "_PW_ID") ? "l._PW_ID, " : (std::string("l.") + lay_id + ", ")) +
+                    "l.LayerUuid, " +
+                    (has_col("Layer", "LayerType") ? "COALESCE(l.LayerType,0), " : "1, ") +
+                    (has_col("Layer", "LayerFolder") ? "COALESCE(l.LayerFolder,0), " : "0, ") +
+                    "COALESCE(l.LayerRenderMipmap,0), " +
+                    (msk_col ? (std::string("COALESCE(l.") + msk_col + ",0), ") : "0, ") +
+                    "COALESCE(mr.BaseMipmapInfo,0), " +
+                    (msk_col ? "COALESCE(mm.BaseMipmapInfo,0), " : "0, ") +
+                    "COALESCE(mir.Offscreen,0), " +
+                    (msk_col ? "COALESCE(mim.Offscreen,0), " : "0, ") +
+                    (has_col("Layer", "LayerFirstChildIndex") ? "COALESCE(l.LayerFirstChildIndex,0), " : "0, ") +
+                    (has_col("Layer", "LayerNextIndex") ? "COALESCE(l.LayerNextIndex,0), " : "0, ") +
+                    "CAST(or1.BlockData AS TEXT), " +
+                    (msk_col ? "CAST(om1.BlockData AS TEXT), " : "NULL, ") +
+                    (has_attr_c ? "or1.Attribute, " : "NULL, ") +
+                    ((msk_col && has_attr_c) ? "om1.Attribute, " : "NULL, ") +
+                    (has_col("Layer", "LayerRenderOffscrOffsetX") ? "COALESCE(l.LayerRenderOffscrOffsetX,0), " : "0, ") +
+                    (has_col("Layer", "LayerRenderOffscrOffsetY") ? "COALESCE(l.LayerRenderOffscrOffsetY,0), " : "0, ") +
+                    (has_col("Layer", "LayerMaskOffscrOffsetX") ? "COALESCE(l.LayerMaskOffscrOffsetX,0), " : "0, ") +
+                    (has_col("Layer", "LayerMaskOffscrOffsetY") ? "COALESCE(l.LayerMaskOffscrOffsetY,0) " : "0 ") +
                     "FROM Layer l "
                     "LEFT JOIN Mipmap mr ON mr." + mip_id + " = l.LayerRenderMipmap "
                     "LEFT JOIN MipmapInfo mir ON mir." + mi_id + " = mr.BaseMipmapInfo "
@@ -1616,215 +2067,657 @@ inline bool splice_clip_tiles(
                            "LEFT JOIN Offscreen om1 ON om1." + off_id + " = mim.Offscreen ";
                 }
                 sql += ";";
+
                 void* st = nullptr;
                 if (sq.prepare_v2(db_ro, sql.c_str(), -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
                     static constexpr char kHex[] = "0123456789ABCDEF";
                     while (sq.step(st) == WinSqlite3Api::kRow) {
-                        std::string uhex;
-                        const int t0 = sq.column_type ? sq.column_type(st, 0) : WinSqlite3Api::kTypeBlob;
-                        if (t0 == WinSqlite3Api::kTypeBlob) {
-                            const auto* b = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 0));
-                            const int bn  = sq.column_bytes(st, 0);
+                        BaseLayerMeta bm{};
+                        bm.main_id      = sq.column_int64(st, 0);
+                        bm.pw_id        = sq.column_int64(st, 1);
+                        const int t2    = sq.column_type ? sq.column_type(st, 2) : WinSqlite3Api::kTypeBlob;
+                        if (t2 == WinSqlite3Api::kTypeBlob) {
+                            const auto* b = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 2));
+                            const int bn  = sq.column_bytes(st, 2);
                             if (b && bn == 16) {
-                                uhex.reserve(32u);
+                                bm.uuid_hex.reserve(32u);
                                 for (int i = 0; i < 16; ++i) {
-                                    uhex.push_back(kHex[(b[i] >> 4) & 0xFu]);
-                                    uhex.push_back(kHex[b[i] & 0xFu]);
+                                    bm.uuid_hex.push_back(kHex[(b[i] >> 4) & 0xFu]);
+                                    bm.uuid_hex.push_back(kHex[b[i] & 0xFu]);
                                 }
                             }
-                        } else if (t0 != WinSqlite3Api::kTypeNull) {
-                            const auto* s = sq.column_text(st, 0);
-                            if (s) {
-                                for (const char* p = reinterpret_cast<const char*>(s); *p; ++p) {
-                                    if ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
-                                        uhex.push_back(static_cast<char>((*p >= 'a' && *p <= 'f') ? (*p - 32) : *p));
-                                    }
+                        } else if (t2 != WinSqlite3Api::kTypeNull) {
+                            bm.uuid_hex = norm_uuid_32(reinterpret_cast<const char*>(sq.column_text(st, 2)));
+                        }
+                        bm.layer_type    = sq.column_int(st, 3);
+                        bm.layer_folder  = sq.column_int(st, 4);
+                        bm.render_mm     = sq.column_int64(st, 5);
+                        bm.mask_mm       = sq.column_int64(st, 6);
+                        bm.render_bmi    = sq.column_int64(st, 7);
+                        bm.mask_bmi      = sq.column_int64(st, 8);
+                        bm.render_off_id = sq.column_int64(st, 9);
+                        bm.mask_off_id   = sq.column_int64(st, 10);
+                        bm.first_child   = sq.column_int64(st, 11);
+                        bm.next_idx      = sq.column_int64(st, 12);
+                        if (const auto* re = sq.column_text(st, 13)) {
+                            if (std::strlen(reinterpret_cast<const char*>(re)) == 40u) bm.render_ext_id = reinterpret_cast<const char*>(re);
+                        }
+                        if (const auto* me = sq.column_text(st, 14)) {
+                            if (std::strlen(reinterpret_cast<const char*>(me)) == 40u) bm.mask_ext_id = reinterpret_cast<const char*>(me);
+                        }
+                        if (const auto* ra = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 15))) {
+                            const int rn = sq.column_bytes(st, 15);
+                            ClipOffscreenAttrInfo ai{};
+                            if (rn >= 160 && parse_clip_offscreen_attribute(ra, static_cast<size_t>(rn), ai) && ai.valid) {
+                                bm.render_w = ai.off_w; bm.render_h = ai.off_h;
+                                bm.render_tx = ai.tiles_x; bm.render_ty = ai.tiles_y;
+                                bm.render_tw = ai.tile_w; bm.render_th = ai.tile_h;
+                                bm.render_raw = ai.expected_tile_bytes;
+                                bm.render_bpp = ai.total_bpp;
+                                if (bm.layer_type == 1 && bm.layer_folder == 0) {
+                                    if (ai.total_bpp == 1u && tpl_attr_1bpp.empty()) tpl_attr_1bpp.assign(ra, ra + static_cast<size_t>(rn));
+                                    else if (ai.total_bpp == 2u && tpl_attr_2bpp.empty()) tpl_attr_2bpp.assign(ra, ra + static_cast<size_t>(rn));
+                                    else if (ai.total_bpp == 5u && tpl_attr_5bpp.empty()) tpl_attr_5bpp.assign(ra, ra + static_cast<size_t>(rn));
                                 }
                             }
                         }
-                        if (uhex.size() != 32u) continue;
-                        std::string re, me;
-                        const auto* r_ext = sq.column_text(st, 1);
-                        if (r_ext && std::strlen(reinterpret_cast<const char*>(r_ext)) == 40u) re = reinterpret_cast<const char*>(r_ext);
-                        const auto* m_ext = sq.column_text(st, 2);
-                        if (m_ext && std::strlen(reinterpret_cast<const char*>(m_ext)) == 40u) me = reinterpret_cast<const char*>(m_ext);
-                        if (!re.empty() || !me.empty()) clip_uuid_map[uhex] = { std::move(re), std::move(me) };
+                        if (const auto* ma = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 16))) {
+                            const int mn = sq.column_bytes(st, 16);
+                            ClipOffscreenAttrInfo ai{};
+                            if (mn >= 160 && parse_clip_offscreen_attribute(ma, static_cast<size_t>(mn), ai) && ai.valid) {
+                                bm.mask_w = ai.off_w; bm.mask_h = ai.off_h;
+                                bm.mask_tx = ai.tiles_x; bm.mask_ty = ai.tiles_y;
+                                bm.mask_tw = ai.tile_w; bm.mask_th = ai.tile_h;
+                                bm.mask_raw = ai.expected_tile_bytes;
+                                if (ai.total_bpp == 1u && tpl_attr_mask.empty()) tpl_attr_mask.assign(ma, ma + static_cast<size_t>(mn));
+                            }
+                        }
+                        bm.render_off_ox = sq.column_int(st, 17);
+                        bm.render_off_oy = sq.column_int(st, 18);
+                        bm.mask_off_ox   = sq.column_int(st, 19);
+                        bm.mask_off_oy   = sq.column_int(st, 20);
+                        if (bm.uuid_hex.size() == 32u) {
+                            base_uuid_to_id[bm.uuid_hex] = bm.main_id;
+                            if (!bm.render_ext_id.empty() || !bm.mask_ext_id.empty()) {
+                                clip_uuid_map[bm.uuid_hex] = { bm.render_ext_id, bm.mask_ext_id };
+                            }
+                        }
+                        base_layers_by_id[bm.main_id] = std::move(bm);
                     }
                     sq.finalize(st);
                 }
-
-                // 3. Grab format-matched template raster Offscreen.Attribute blobs (1-bpp, 2-bpp, 5-bpp)
-                if (has_col("Offscreen", "Attribute")) {
-                    std::string asql =
-                        std::string("SELECT o.Attribute FROM Layer l ") +
-                        "JOIN Mipmap m ON m." + mip_id + " = l.LayerRenderMipmap " +
-                        "JOIN MipmapInfo mi ON mi." + mi_id + " = m.BaseMipmapInfo " +
-                        "JOIN Offscreen o ON o." + off_id + " = mi.Offscreen " +
-                        (has_col("Layer", "LayerType") && has_col("Layer", "LayerFolder")
-                            ? "WHERE l.LayerType = 1 AND l.LayerFolder = 0 AND length(o.Attribute) >= 160;"
-                            : "WHERE length(o.Attribute) >= 160;");
-                    void* ast = nullptr;
-                    if (sq.prepare_v2(db_ro, asql.c_str(), -1, &ast, nullptr) == WinSqlite3Api::kOk && ast) {
-                        while (sq.step(ast) == WinSqlite3Api::kRow) {
-                            const auto* b = reinterpret_cast<const uint8_t*>(sq.column_blob(ast, 0));
-                            const int bn  = sq.column_bytes(ast, 0);
-                            if (!b || bn < 160) continue;
-                            ClipOffscreenAttrInfo ai{};
-                            if (!parse_clip_offscreen_attribute(b, static_cast<size_t>(bn), ai) || !ai.valid) continue;
-                            if (ai.total_bpp == 1u && tpl_attr_1bpp.empty()) tpl_attr_1bpp.assign(b, b + static_cast<size_t>(bn));
-                            else if (ai.total_bpp == 2u && tpl_attr_2bpp.empty()) tpl_attr_2bpp.assign(b, b + static_cast<size_t>(bn));
-                            else if (ai.total_bpp == 5u && tpl_attr_5bpp.empty()) tpl_attr_5bpp.assign(b, b + static_cast<size_t>(bn));
+                if (base_root_id == 0) {
+                    for (const auto& kv : base_layers_by_id) {
+                        if (kv.second.layer_type == 256) { base_root_id = kv.first; break; }
+                    }
+                }
+                for (const auto& kv : base_layers_by_id) {
+                    if (kv.second.first_child > 0) {
+                        int64_t ch = kv.second.first_child;
+                        for (int g = 0; g < 16384 && ch > 0; ++g) {
+                            auto cit = base_layers_by_id.find(ch);
+                            if (cit == base_layers_by_id.end()) break;
+                            cit->second.parent_id = kv.first;
+                            const int64_t nxt = cit->second.next_idx;
+                            if (nxt == ch) break;
+                            ch = nxt;
                         }
-                        sq.finalize(ast);
                     }
                 }
             }
             sq.close_v2(db_ro);
         }
+    }
 
-        // Resolve each live group: auto-promote if UUID already in base .clip, else synthesize new raster layer!
-        for (auto& g : live_groups) {
-            auto mit = clip_uuid_map.find(g.uuid_hex);
-            if (mit != clip_uuid_map.end()) {
-                const std::string& real_eid = g.is_mask ? mit->second.second : mit->second.first;
-                if (real_eid.size() == 40u) {
+    // Validate document-mismatch gate on target_tree
+    if (target_tree != nullptr) {
+        bool gate_ok = false;
+        if (!target_tree->nodes.empty() && target_tree->nodes[0].parent_idx == -1 && target_tree->nodes[0].uuid_hex.size() == 32u) {
+            std::unordered_set<std::string> tree_uuids;
+            tree_uuids.reserve(target_tree->nodes.size() * 2u);
+            for (const auto& nd : target_tree->nodes) {
+                if (nd.uuid_hex.size() == 32u) tree_uuids.insert(nd.uuid_hex);
+            }
+            bool root_match = false;
+            if (base_root_id > 0 && target_tree->nodes[0].uuid_hex != "00000000000000000000000000000000") {
+                auto rit = base_layers_by_id.find(base_root_id);
+                if (rit != base_layers_by_id.end() && rit->second.uuid_hex == target_tree->nodes[0].uuid_hex) {
+                    root_match = true;
+                }
+            }
+            size_t base_rasters = 0u, matched_rasters = 0u;
+            for (const auto& kv : base_layers_by_id) {
+                const auto& bm = kv.second;
+                if (bm.main_id == base_root_id || bm.layer_type != 1 || bm.layer_folder != 0) continue;
+                ++base_rasters;
+                if (tree_uuids.find(bm.uuid_hex) != tree_uuids.end()) ++matched_rasters;
+            }
+            gate_ok = root_match || (base_rasters == 0u) || (matched_rasters * 2u >= base_rasters);
+        }
+        if (gate_ok) {
+            eff_tree = target_tree;
+            for (size_t ti = 0u; ti < eff_tree->nodes.size(); ++ti) {
+                if (eff_tree->nodes[ti].uuid_hex.size() == 32u) {
+                    tree_idx_by_uuid[eff_tree->nodes[ti].uuid_hex] = static_cast<int32_t>(ti);
+                }
+            }
+        } else {
+            eff_tree = nullptr;
+            if (out_stats) ++out_stats->tree_skipped_gate;
+        }
+    }
+
+    auto make_empty_thumb = [&](const std::string& uuid_hex, bool is_mask_t, uint32_t salt_base,
+                                std::string& out_tid, std::vector<uint8_t>& out_pay, std::vector<uint8_t>& out_attr) {
+        if (!has_thumb_table) return;
+        for (uint32_t salt = salt_base; salt < salt_base + 0x400u; ++salt) {
+            std::string cand = make_deterministic_clip_external_id(uuid_hex, is_mask_t, salt);
+            if (existing_ext_ids.find(cand) == existing_ext_ids.end()) {
+                out_tid = std::move(cand);
+                existing_ext_ids[out_tid] = 1u;
+                break;
+            }
+        }
+        if (out_tid.size() == 40u) {
+            ClipBlockData tbd{};
+            tbd.tiles.resize(1u);
+            tbd.tiles[0].tile_index = 0u;
+            tbd.tiles[0].raw_len    = 256u * 256u * 5u;
+            tbd.tiles[0].width      = 256u;
+            tbd.tiles[0].height     = 256u;
+            tbd.tiles[0].has_data   = 0u;
+            serialize_offscreen_block_data(tbd, out_pay);
+            const std::vector<uint32_t> tbs{ 104u };
+            out_attr = build_clip_offscreen_attribute(
+                256u, 256u, 1u, 1u, tbs, tpl_attr_5bpp.empty() ? nullptr : &tpl_attr_5bpp,
+                256u * 256u * 5u, 256u, 256u);
+        }
+    };
+
+    auto build_mask_plan_from_bd = [&](const std::string& uuid_hex, int64_t target_lid,
+                                       uint32_t off_w, uint32_t off_h, uint32_t tx, uint32_t ty,
+                                       uint32_t tw, uint32_t th, uint32_t def_raw, const ClipBlockData& bd,
+                                       SynthMaskPlan& out_mp) -> bool {
+        out_mp = {};
+        out_mp.uuid_hex        = uuid_hex;
+        out_mp.target_layer_id = target_lid;
+        out_mp.off_w           = off_w;
+        out_mp.off_h           = off_h;
+        out_mp.tiles_x         = tx;
+        out_mp.tiles_y         = ty;
+        for (uint32_t salt = 0x5000u; salt < 0x5400u; ++salt) {
+            std::string cand = make_deterministic_clip_external_id(uuid_hex, true, salt);
+            if (existing_ext_ids.find(cand) == existing_ext_ids.end()) {
+                out_mp.ext_id = std::move(cand);
+                existing_ext_ids[out_mp.ext_id] = 1u;
+                break;
+            }
+        }
+        if (out_mp.ext_id.size() != 40u) return false;
+        const std::vector<uint8_t>* tpl_m = !tpl_attr_mask.empty() ? &tpl_attr_mask
+                                          : (!tpl_attr_1bpp.empty() ? &tpl_attr_1bpp : nullptr);
+        const auto blk_sizes = compute_clip_block_sizes(bd);
+        serialize_offscreen_block_data(bd, out_mp.chunk_pay);
+        out_mp.attr_blob = build_clip_offscreen_attribute(off_w, off_h, tx, ty, blk_sizes, tpl_m, def_raw, tw, th, 0u);
+        if (!build_mip_pyramid_plans(bd, off_w, off_h, tx, ty, tw, th, def_raw,
+                                     uuid_hex, tpl_m, existing_ext_ids, out_mp.lower_mips, err, 0u)) {
+            return false;
+        }
+        if (out_stats) {
+            ++out_stats->synth_masks_created;
+            out_stats->mips_rebuilt += static_cast<uint32_t>(out_mp.lower_mips.size());
+        }
+        make_empty_thumb(uuid_hex, true, 0x5800u, out_mp.thumb_ext_id, out_mp.thumb_pay, out_mp.thumb_attr);
+        return true;
+    };
+
+    std::unordered_set<std::string> synth_render_uuids;
+    std::unordered_set<std::string> synth_mask_uuids;
+
+    // Resolve each live group: filter deleted/transient/non-raster, handle masks, grid resizes, bpp changes & synthesis!
+    for (auto& g : live_groups) {
+        const ClipLayerTreeNode* tnode = nullptr;
+        int32_t tnode_idx = -1;
+        if (eff_tree != nullptr) {
+            auto tit = tree_idx_by_uuid.find(g.uuid_hex);
+            if (tit == tree_idx_by_uuid.end()) {
+                if (out_stats) ++out_stats->dropped_not_in_tree;
+                continue;
+            }
+            tnode_idx = tit->second;
+            tnode = &eff_tree->nodes[static_cast<size_t>(tnode_idx)];
+            if (!g.is_mask && tnode->kind != kClipNodeRaster) {
+                continue;
+            }
+        } else {
+            if (!g.is_mask) {
+                bool any_non_empty = false;
+                for (const auto& le : g.tiles) {
+                    if (!le.ov.is_empty && !le.ov.raw_pixels.empty()) { any_non_empty = true; break; }
+                }
+                if (!any_non_empty) {
+                    if (out_stats) ++out_stats->dropped_all_empty;
+                    continue;
+                }
+            }
+        }
+
+        uint32_t tw = 256u, th = 256u, def_raw = 0u, max_tidx = 0u, is_1bit = 0u;
+        if (tnode != nullptr) {
+            if (!g.is_mask) {
+                if (tnode->r_tw > 0u) tw = tnode->r_tw;
+                if (tnode->r_th > 0u) th = tnode->r_th;
+                if (tnode->r_raw_len > 0u) def_raw = tnode->r_raw_len;
+                if (tnode->flags & kClipNodeFlagIs1BitMono) is_1bit = 1u;
+            } else {
+                if (tnode->m_tw > 0u) tw = tnode->m_tw;
+                if (tnode->m_th > 0u) th = tnode->m_th;
+                if (tnode->m_raw_len > 0u) def_raw = tnode->m_raw_len;
+            }
+        }
+        for (const auto& le : g.tiles) {
+            if (le.ov.width > 0u && le.ov.height > 0u) { tw = le.ov.width; th = le.ov.height; }
+            if (!le.ov.raw_pixels.empty()) def_raw = static_cast<uint32_t>(le.ov.raw_pixels.size());
+            else if (def_raw == 0u && le.ov.raw_len > 0u) def_raw = le.ov.raw_len;
+            if (le.ov.tile_index > max_tidx) max_tidx = le.ov.tile_index;
+        }
+        if (tw == 0u) tw = 256u;
+        if (th == 0u) th = 256u;
+        if (def_raw == 0u) def_raw = g.is_mask ? (tw * th * 1u) : (tw * th * 5u);
+        const uint32_t px_count = tw * th;
+        const uint32_t bpp = (is_1bit != 0u) ? 1u : ((px_count > 0u && def_raw % px_count == 0u) ? (def_raw / px_count) : 5u);
+
+        uint32_t tx = g.tiles_x, ty = g.tiles_y;
+        int32_t final_ox = g.off_ox, final_oy = g.off_oy;
+        bool has_final_origin = g.has_origin;
+        if (tnode != nullptr) {
+            if (!g.is_mask && tnode->r_tx > 0u && tnode->r_ty > 0u) {
+                tx = tnode->r_tx; ty = tnode->r_ty;
+                final_ox = tnode->render_off_x; final_oy = tnode->render_off_y;
+                has_final_origin = true;
+            } else if (g.is_mask && tnode->m_tx > 0u && tnode->m_ty > 0u) {
+                tx = tnode->m_tx; ty = tnode->m_ty;
+                final_ox = tnode->mask_offscr_x; final_oy = tnode->mask_offscr_y;
+                has_final_origin = true;
+            }
+        }
+        if (tx == 0u) tx = (canvas_w > 0u) ? ((canvas_w + tw - 1u) / tw) : 1u;
+        if (ty == 0u) ty = (canvas_h > 0u) ? ((canvas_h + th - 1u) / th) : 1u;
+        if (tx == 0u) tx = 1u;
+        if (ty == 0u) ty = 1u;
+        bool any_xy = false;
+        for (const auto& le : g.tiles) { if (le.has_xy) { any_xy = true; break; } }
+        if (!any_xy && (max_tidx / tx) + 1u > ty) ty = (max_tidx / tx) + 1u;
+        const uint64_t total_tiles_64 = static_cast<uint64_t>(tx) * static_cast<uint64_t>(ty);
+        if (total_tiles_64 == 0ULL || total_tiles_64 > 65536ULL) continue;
+        const uint32_t num_tiles = static_cast<uint32_t>(total_tiles_64);
+
+        uint32_t off_w = (canvas_w > 0u && tx * tw >= canvas_w && (tx - 1u) * tw < canvas_w) ? canvas_w : (tx * tw);
+        uint32_t off_h = (canvas_h > 0u && ty * th >= canvas_h && (ty - 1u) * th < canvas_h) ? canvas_h : (ty * th);
+        if (tnode != nullptr) {
+            if (!g.is_mask && tnode->r_w > 0u && tnode->r_h > 0u) { off_w = tnode->r_w; off_h = tnode->r_h; }
+            else if (g.is_mask && tnode->m_w > 0u && tnode->m_h > 0u) { off_w = tnode->m_w; off_h = tnode->m_h; }
+        }
+
+        auto compute_dst_idx = [&](const LiveTileEntry& le, uint32_t& out_idx) -> bool {
+            if (!le.has_xy) {
+                if (le.ov.tile_index >= num_tiles) return false;
+                out_idx = le.ov.tile_index;
+                return true;
+            }
+            int64_t dx = static_cast<int64_t>(le.src_x);
+            int64_t dy = static_cast<int64_t>(le.src_y);
+            if (has_final_origin || le.has_origin) {
+                const int64_t dpx = static_cast<int64_t>(le.entry_ox) - static_cast<int64_t>(final_ox);
+                const int64_t dpy = static_cast<int64_t>(le.entry_oy) - static_cast<int64_t>(final_oy);
+                if (tw > 0u && (dpx % static_cast<int64_t>(tw)) == 0 &&
+                    th > 0u && (dpy % static_cast<int64_t>(th)) == 0) {
+                    dx += dpx / static_cast<int64_t>(tw);
+                    dy += dpy / static_cast<int64_t>(th);
+                }
+            }
+            if (dx < 0 || dy < 0 || dx >= static_cast<int64_t>(tx) || dy >= static_cast<int64_t>(ty)) {
+                return false;
+            }
+            out_idx = static_cast<uint32_t>(dy * static_cast<int64_t>(tx) + dx);
+            return true;
+        };
+
+        auto bit = base_uuid_to_id.find(g.uuid_hex);
+        if (bit != base_uuid_to_id.end()) {
+            const auto& bm = base_layers_by_id[bit->second];
+            const std::string& real_eid = g.is_mask ? bm.mask_ext_id : bm.render_ext_id;
+            if (real_eid.size() == 40u) {
+                const uint32_t b_tx  = g.is_mask ? bm.mask_tx : bm.render_tx;
+                const uint32_t b_ty  = g.is_mask ? bm.mask_ty : bm.render_ty;
+                const uint32_t b_raw = g.is_mask ? bm.mask_raw : bm.render_raw;
+                const int32_t  b_ox  = g.is_mask ? bm.mask_off_ox : bm.render_off_ox;
+                const int32_t  b_oy  = g.is_mask ? bm.mask_off_oy : bm.render_off_oy;
+                const bool same_grid = (((b_tx == 0u && b_ty == 0u) || (b_tx == tx && b_ty == ty)) && (b_raw == 0u || b_raw == def_raw) &&
+                                        (!has_final_origin || (b_ox == final_ox && b_oy == final_oy)));
+                if (same_grid) {
                     auto& dst = direct_overrides[real_eid];
                     for (auto& le : g.tiles) {
+                        uint32_t di = 0u;
+                        if (!compute_dst_idx(le, di)) {
+                            if (out_stats) ++out_stats->tiles_oob_direct;
+                            continue;
+                        }
+                        le.ov.tile_index = di;
                         dst.push_back(std::move(le.ov));
                     }
                     continue;
                 }
-            }
-            // Synthesize a complete, CSP-native raster layer for unmapped render layers (!is_mask)
-            if (g.is_mask) continue;
-
-            uint32_t tw = 256u, th = 256u, def_raw = 0u, max_tidx = 0u;
-            for (const auto& le : g.tiles) {
-                if (le.ov.width > 0u)   tw = le.ov.width;
-                if (le.ov.height > 0u)  th = le.ov.height;
-                if (le.ov.raw_len > 0u) def_raw = le.ov.raw_len;
-                if (!le.ov.raw_pixels.empty()) def_raw = static_cast<uint32_t>(le.ov.raw_pixels.size());
-                if (le.ov.tile_index > max_tidx) max_tidx = le.ov.tile_index;
-            }
-            if (tw == 0u) tw = 256u;
-            if (th == 0u) th = 256u;
-            if (def_raw == 0u) def_raw = tw * th * 5u;
-            const uint32_t px_count = tw * th;
-            const uint32_t bpp = (px_count > 0u && def_raw % px_count == 0u) ? (def_raw / px_count) : 5u;
-
-            uint32_t tx = g.tiles_x;
-            uint32_t ty = g.tiles_y;
-            if (tx == 0u) tx = (canvas_w > 0u) ? ((canvas_w + tw - 1u) / tw) : 1u;
-            if (ty == 0u) ty = (canvas_h > 0u) ? ((canvas_h + th - 1u) / th) : 1u;
-            if (tx == 0u) tx = 1u;
-            if (ty == 0u) ty = 1u;
-            const uint32_t need_ty = (max_tidx / tx) + 1u;
-            bool any_xy = false;
-            for (const auto& le : g.tiles) { if (le.has_xy) { any_xy = true; break; } }
-            if (!any_xy && need_ty > ty) ty = need_ty;
-            const uint64_t total_tiles_64 = static_cast<uint64_t>(tx) * static_cast<uint64_t>(ty);
-            if (total_tiles_64 == 0ULL || total_tiles_64 > 65536ULL) continue;
-            const uint32_t num_tiles = static_cast<uint32_t>(total_tiles_64);
-
-            const uint32_t off_w = (canvas_w > 0u && tx * tw >= canvas_w && (tx - 1u) * tw < canvas_w) ? canvas_w : (tx * tw);
-            const uint32_t off_h = (canvas_h > 0u && ty * th >= canvas_h && (ty - 1u) * th < canvas_h) ? canvas_h : (ty * th);
-
-            ClipBlockData bd{};
-            bd.tiles.resize(num_tiles);
-            for (uint32_t ti = 0u; ti < num_tiles; ++ti) {
-                bd.tiles[ti].tile_index = ti;
-                bd.tiles[ti].raw_len    = def_raw;
-                bd.tiles[ti].width      = tw;
-                bd.tiles[ti].height     = th;
-                bd.tiles[ti].has_data   = 0u;
-            }
-            for (const auto& le : g.tiles) {
-                const uint32_t dst_idx = le.has_xy ? (le.src_y * tx + le.src_x) : le.ov.tile_index;
-                if (dst_idx >= num_tiles) continue;
-                if (!le.ov.is_empty && !le.ov.raw_pixels.empty() && le.ov.raw_pixels.size() != def_raw) {
-                    if (out_stats) ++out_stats->raw_len_rejected;
-                    continue;
+                ClipBlockData bd{};
+                bd.tiles.resize(num_tiles);
+                for (uint32_t ti = 0u; ti < num_tiles; ++ti) {
+                    bd.tiles[ti].tile_index = ti; bd.tiles[ti].raw_len = def_raw;
+                    bd.tiles[ti].width = tw; bd.tiles[ti].height = th; bd.tiles[ti].has_data = 0u;
                 }
-                auto& dt = bd.tiles[dst_idx];
-                dt.tile_index = dst_idx;
-                dt.width      = tw;
-                dt.height     = th;
-                dt.raw_len    = def_raw;
-                if (le.ov.is_empty || le.ov.raw_pixels.empty()) {
-                    dt.has_data = 0u;
-                    dt.compressed_blob.clear();
-                } else {
-                    dt.has_data = 1u;
-                    if (!encode_tile_zlib_blob(le.ov.raw_pixels.data(), le.ov.raw_pixels.size(), dt.compressed_blob, err)) {
-                        DeleteFileW(tmp_sq.c_str());
-                        return false;
+                if (b_raw == def_raw && b_tx > 0u && b_ty > 0u) {
+                    ClipBlockData src_bd{};
+                    if (try_parse_src_exta(real_eid, src_bd)) {
+                        const int64_t shift_x = has_final_origin ? ((static_cast<int64_t>(b_ox) - static_cast<int64_t>(final_ox)) / static_cast<int64_t>(tw)) : 0;
+                        const int64_t shift_y = has_final_origin ? ((static_cast<int64_t>(b_oy) - static_cast<int64_t>(final_oy)) / static_cast<int64_t>(th)) : 0;
+                        for (size_t si = 0u; si < src_bd.tiles.size(); ++si) {
+                            const auto& st = src_bd.tiles[si];
+                            if (st.has_data == 0u || st.compressed_blob.empty()) continue;
+                            const int64_t sx = static_cast<int64_t>(si % b_tx) + shift_x;
+                            const int64_t sy = static_cast<int64_t>(si / b_tx) + shift_y;
+                            if (sx < 0 || sy < 0 || sx >= static_cast<int64_t>(tx) || sy >= static_cast<int64_t>(ty)) continue;
+                            const uint32_t di = static_cast<uint32_t>(sy * static_cast<int64_t>(tx) + sx);
+                            bd.tiles[di] = st;
+                            bd.tiles[di].tile_index = di;
+                        }
+                    }
+                }
+                for (const auto& le : g.tiles) {
+                    uint32_t di = 0u;
+                    if (!compute_dst_idx(le, di)) { if (out_stats) ++out_stats->tiles_oob_direct; continue; }
+                    if (!le.ov.is_empty && !le.ov.raw_pixels.empty() && le.ov.raw_pixels.size() != def_raw) {
+                        if (out_stats) ++out_stats->raw_len_rejected; continue;
+                    }
+                    auto& dt = bd.tiles[di];
+                    dt.tile_index = di; dt.width = tw; dt.height = th; dt.raw_len = def_raw;
+                    if (le.ov.is_empty || le.ov.raw_pixels.empty()) {
+                        dt.has_data = 0u; dt.compressed_blob.clear();
+                    } else {
+                        dt.has_data = 1u;
+                        if (!encode_tile_zlib_blob(le.ov.raw_pixels.data(), le.ov.raw_pixels.size(), dt.compressed_blob, err)) {
+                            DeleteFileW(tmp_sq.c_str()); return false;
+                        }
+                    }
+                }
+                RewrittenExtaInfo ri{};
+                ri.tw = tw; ri.th = th; ri.raw_len = def_raw; ri.uniform_raw = true;
+                ri.tile_count = num_tiles;
+                ri.blk_sizes = compute_clip_block_sizes(bd);
+                serialize_offscreen_block_data(bd, ri.new_pay);
+                ri.bd = bd;
+                rewritten_extas[real_eid] = std::move(ri);
+                replaced_chain_extas[real_eid] = 1u;
+
+                const std::vector<uint8_t>* tpl_match = g.is_mask
+                    ? (!tpl_attr_mask.empty() ? &tpl_attr_mask : (tpl_attr_1bpp.empty() ? nullptr : &tpl_attr_1bpp))
+                    : ((bpp == 1u && !tpl_attr_1bpp.empty()) ? &tpl_attr_1bpp :
+                       (bpp == 2u && !tpl_attr_2bpp.empty()) ? &tpl_attr_2bpp :
+                       (bpp == 5u && !tpl_attr_5bpp.empty()) ? &tpl_attr_5bpp : nullptr);
+                ReplaceMipChainPlan rcp{};
+                rcp.mipmap_id   = g.is_mask ? bm.mask_mm : bm.render_mm;
+                rcp.base_mi_id  = g.is_mask ? bm.mask_bmi : bm.render_bmi;
+                rcp.base_off_id = g.is_mask ? bm.mask_off_id : bm.render_off_id;
+                rcp.layer_id    = bm.main_id;
+                rcp.canvas_id   = 1;
+                rcp.is_mask     = g.is_mask;
+                rcp.has_origin  = has_final_origin;
+                rcp.final_ox    = final_ox;
+                rcp.final_oy    = final_oy;
+                rcp.new_bpp     = bpp;
+                rcp.bpp_changed = (b_raw != 0u && b_raw != def_raw);
+                rcp.base_attr_blob = build_clip_offscreen_attribute(off_w, off_h, tx, ty, compute_clip_block_sizes(bd), tpl_match, def_raw, tw, th, is_1bit);
+                if (!build_mip_pyramid_plans(bd, off_w, off_h, tx, ty, tw, th, def_raw,
+                                             g.uuid_hex, tpl_match, existing_ext_ids, rcp.lower_mips, err, is_1bit)) {
+                    DeleteFileW(tmp_sq.c_str()); return false;
+                }
+                if (out_stats) {
+                    if (b_raw != def_raw) ++out_stats->bpp_repaired;
+                    out_stats->mips_rebuilt += static_cast<uint32_t>(rcp.lower_mips.size());
+                }
+                replace_mip_chains.push_back(std::move(rcp));
+                continue;
+            } else if (g.is_mask) {
+                ClipBlockData bd{};
+                bd.tiles.resize(num_tiles);
+                for (uint32_t ti = 0u; ti < num_tiles; ++ti) {
+                    bd.tiles[ti].tile_index = ti; bd.tiles[ti].raw_len = def_raw;
+                    bd.tiles[ti].width = tw; bd.tiles[ti].height = th; bd.tiles[ti].has_data = 0u;
+                }
+                for (const auto& le : g.tiles) {
+                    uint32_t di = 0u;
+                    if (!compute_dst_idx(le, di)) { if (out_stats) ++out_stats->tiles_oob_synth; continue; }
+                    if (!le.ov.is_empty && !le.ov.raw_pixels.empty() && le.ov.raw_pixels.size() != def_raw) {
+                        if (out_stats) ++out_stats->raw_len_rejected; continue;
+                    }
+                    auto& dt = bd.tiles[di];
+                    dt.tile_index = di; dt.width = tw; dt.height = th; dt.raw_len = def_raw;
+                    if (le.ov.is_empty || le.ov.raw_pixels.empty()) {
+                        dt.has_data = 0u; dt.compressed_blob.clear();
+                    } else {
+                        dt.has_data = 1u;
+                        if (!encode_tile_zlib_blob(le.ov.raw_pixels.data(), le.ov.raw_pixels.size(), dt.compressed_blob, err)) {
+                            DeleteFileW(tmp_sq.c_str()); return false;
+                        }
+                    }
+                }
+                SynthMaskPlan mp{};
+                if (!build_mask_plan_from_bd(g.uuid_hex, bm.main_id, off_w, off_h, tx, ty, tw, th, def_raw, bd, mp)) {
+                    DeleteFileW(tmp_sq.c_str()); return false;
+                }
+                synth_mask_uuids.insert(g.uuid_hex);
+                synth_masks.push_back(std::move(mp));
+                continue;
+            }
+        }
+
+        ClipBlockData bd{};
+        bd.tiles.resize(num_tiles);
+        for (uint32_t ti = 0u; ti < num_tiles; ++ti) {
+            bd.tiles[ti].tile_index = ti; bd.tiles[ti].raw_len = def_raw;
+            bd.tiles[ti].width = tw; bd.tiles[ti].height = th; bd.tiles[ti].has_data = 0u;
+        }
+        for (const auto& le : g.tiles) {
+            uint32_t di = 0u;
+            if (!compute_dst_idx(le, di)) { if (out_stats) ++out_stats->tiles_oob_synth; continue; }
+            if (!le.ov.is_empty && !le.ov.raw_pixels.empty() && le.ov.raw_pixels.size() != def_raw) {
+                if (out_stats) ++out_stats->raw_len_rejected; continue;
+            }
+            auto& dt = bd.tiles[di];
+            dt.tile_index = di; dt.width = tw; dt.height = th; dt.raw_len = def_raw;
+            if (le.ov.is_empty || le.ov.raw_pixels.empty()) {
+                dt.has_data = 0u; dt.compressed_blob.clear();
+            } else {
+                dt.has_data = 1u;
+                if (!encode_tile_zlib_blob(le.ov.raw_pixels.data(), le.ov.raw_pixels.size(), dt.compressed_blob, err)) {
+                    DeleteFileW(tmp_sq.c_str()); return false;
+                }
+            }
+        }
+
+        if (g.is_mask) {
+            SynthMaskPlan mp{};
+            if (!build_mask_plan_from_bd(g.uuid_hex, 0, off_w, off_h, tx, ty, tw, th, def_raw, bd, mp)) {
+                DeleteFileW(tmp_sq.c_str()); return false;
+            }
+            synth_mask_uuids.insert(g.uuid_hex);
+            synth_masks.push_back(std::move(mp));
+            continue;
+        }
+
+        SynthLayerPlan plan{};
+        plan.uuid_hex      = g.uuid_hex;
+        plan.tree_node_idx = tnode_idx;
+        plan.off_w         = off_w;
+        plan.off_h         = off_h;
+        plan.tiles_x       = tx;
+        plan.tiles_y       = ty;
+        plan.raw_len       = def_raw;
+        plan.bpp           = bpp;
+        plan.is_1bit_mono  = is_1bit;
+        for (uint32_t salt = 0u; salt < 1024u; ++salt) {
+            std::string cand = make_deterministic_clip_external_id(g.uuid_hex, false, salt);
+            if (existing_ext_ids.find(cand) == existing_ext_ids.end()) {
+                plan.ext_id = std::move(cand);
+                existing_ext_ids[plan.ext_id] = 1u;
+                break;
+            }
+        }
+        if (plan.ext_id.size() != 40u) continue;
+        const std::vector<uint8_t>* tpl_match =
+            (bpp == 1u && !tpl_attr_1bpp.empty()) ? &tpl_attr_1bpp :
+            (bpp == 2u && !tpl_attr_2bpp.empty()) ? &tpl_attr_2bpp :
+            (bpp == 5u && !tpl_attr_5bpp.empty()) ? &tpl_attr_5bpp : nullptr;
+        const auto blk_sizes = compute_clip_block_sizes(bd);
+        serialize_offscreen_block_data(bd, plan.chunk_pay);
+        plan.attr_blob = build_clip_offscreen_attribute(off_w, off_h, tx, ty, blk_sizes, tpl_match, def_raw, tw, th, is_1bit);
+        if (!build_mip_pyramid_plans(bd, off_w, off_h, tx, ty, tw, th, def_raw,
+                                     g.uuid_hex, tpl_match, existing_ext_ids, plan.lower_mips, err, is_1bit)) {
+            DeleteFileW(tmp_sq.c_str()); return false;
+        }
+        if (out_stats) {
+            ++out_stats->synth_layers_created;
+            out_stats->mips_rebuilt += static_cast<uint32_t>(plan.lower_mips.size());
+        }
+        make_empty_thumb(g.uuid_hex, true, 0x1000u, plan.thumb_ext_id, plan.thumb_pay, plan.thumb_attr);
+        synth_render_uuids.insert(g.uuid_hex);
+        synth_layers.push_back(std::move(plan));
+    }
+
+    // Synthesize intentional empty new raster layers, new folders & new empty masks present in eff_tree!
+    if (eff_tree != nullptr) {
+        std::vector<uint8_t> has_raster_desc(eff_tree->nodes.size(), 0u);
+        for (size_t i = 0u; i < eff_tree->nodes.size(); ++i) {
+            if (eff_tree->nodes[i].kind != kClipNodeRaster) continue;
+            int32_t p = eff_tree->nodes[i].parent_idx;
+            for (int g = 0; g < 32 && p >= 0 && static_cast<size_t>(p) < eff_tree->nodes.size(); ++g) {
+                has_raster_desc[static_cast<size_t>(p)] = 1u;
+                p = eff_tree->nodes[static_cast<size_t>(p)].parent_idx;
+            }
+        }
+        for (size_t i = 0u; i < eff_tree->nodes.size(); ++i) {
+            const auto& nd = eff_tree->nodes[i];
+            if (nd.parent_idx < 0 || nd.uuid_hex.size() != 32u) continue;
+            const bool in_base = (base_uuid_to_id.find(nd.uuid_hex) != base_uuid_to_id.end());
+            if (!in_base && nd.kind == kClipNodeRaster && synth_render_uuids.find(nd.uuid_hex) == synth_render_uuids.end()) {
+                const uint32_t tw = nd.r_tw ? nd.r_tw : 256u;
+                const uint32_t th = nd.r_th ? nd.r_th : 256u;
+                const uint32_t is_1bit = (nd.flags & kClipNodeFlagIs1BitMono) ? 1u : 0u;
+                const uint32_t def_raw = nd.r_raw_len ? nd.r_raw_len : (tw * th * ((nd.expr_index == 1) ? 1u : 5u));
+                const uint32_t tx = nd.r_tx ? nd.r_tx : ((canvas_w > 0u) ? ((canvas_w + tw - 1u) / tw) : 1u);
+                const uint32_t ty = nd.r_ty ? nd.r_ty : ((canvas_h > 0u) ? ((canvas_h + th - 1u) / th) : 1u);
+                const uint32_t off_w = nd.r_w ? nd.r_w : (canvas_w ? canvas_w : tx * tw);
+                const uint32_t off_h = nd.r_h ? nd.r_h : (canvas_h ? canvas_h : ty * th);
+                const uint64_t ntot = static_cast<uint64_t>(tx) * ty;
+                if (ntot > 0ULL && ntot <= 65536ULL) {
+                    ClipBlockData bd{};
+                    bd.tiles.resize(static_cast<size_t>(ntot));
+                    for (uint32_t ti = 0u; ti < static_cast<uint32_t>(ntot); ++ti) {
+                        bd.tiles[ti].tile_index = ti; bd.tiles[ti].raw_len = def_raw;
+                        bd.tiles[ti].width = tw; bd.tiles[ti].height = th; bd.tiles[ti].has_data = 0u;
+                    }
+                    SynthLayerPlan plan{};
+                    plan.uuid_hex = nd.uuid_hex;
+                    plan.tree_node_idx = static_cast<int32_t>(i);
+                    plan.off_w = off_w; plan.off_h = off_h; plan.tiles_x = tx; plan.tiles_y = ty;
+                    plan.raw_len = def_raw;
+                    plan.bpp = (is_1bit != 0u) ? 1u : ((tw * th > 0u && def_raw % (tw * th) == 0u) ? (def_raw / (tw * th)) : 5u);
+                    plan.is_1bit_mono = is_1bit;
+                    for (uint32_t salt = 0u; salt < 1024u; ++salt) {
+                        std::string cand = make_deterministic_clip_external_id(nd.uuid_hex, false, salt);
+                        if (existing_ext_ids.find(cand) == existing_ext_ids.end()) {
+                            plan.ext_id = std::move(cand); existing_ext_ids[plan.ext_id] = 1u; break;
+                        }
+                    }
+                    if (plan.ext_id.size() == 40u) {
+                        const std::vector<uint8_t>* tpl_match =
+                            (plan.bpp == 1u && !tpl_attr_1bpp.empty()) ? &tpl_attr_1bpp :
+                            (plan.bpp == 2u && !tpl_attr_2bpp.empty()) ? &tpl_attr_2bpp :
+                            (plan.bpp == 5u && !tpl_attr_5bpp.empty()) ? &tpl_attr_5bpp : nullptr;
+                        serialize_offscreen_block_data(bd, plan.chunk_pay);
+                        plan.attr_blob = build_clip_offscreen_attribute(off_w, off_h, tx, ty, compute_clip_block_sizes(bd), tpl_match, def_raw, tw, th, is_1bit);
+                        if (!build_mip_pyramid_plans(bd, off_w, off_h, tx, ty, tw, th, def_raw, nd.uuid_hex, tpl_match, existing_ext_ids, plan.lower_mips, err, is_1bit)) {
+                            DeleteFileW(tmp_sq.c_str()); return false;
+                        }
+                        if (out_stats) { ++out_stats->synth_layers_created; out_stats->mips_rebuilt += static_cast<uint32_t>(plan.lower_mips.size()); }
+                        make_empty_thumb(nd.uuid_hex, true, 0x1000u, plan.thumb_ext_id, plan.thumb_pay, plan.thumb_attr);
+                        synth_render_uuids.insert(nd.uuid_hex);
+                        synth_layers.push_back(std::move(plan));
+                    }
+                }
+            } else if (!in_base && (nd.kind == kClipNodeFolder || (nd.kind == kClipNodeAnimFolder && has_raster_desc[i]))) {
+                const uint32_t tw = 256u, th = 256u, def_raw = tw * th * 5u;
+                const uint32_t tx = (canvas_w > 0u) ? std::max<uint32_t>(1u, (canvas_w + tw - 1u) / tw) : 1u;
+                const uint32_t ty = (canvas_h > 0u) ? std::max<uint32_t>(1u, (canvas_h + th - 1u) / th) : 1u;
+                const uint32_t off_w = canvas_w ? canvas_w : tx * tw;
+                const uint32_t off_h = canvas_h ? canvas_h : ty * th;
+                const uint64_t ntot = static_cast<uint64_t>(tx) * ty;
+                if (ntot > 0ULL && ntot <= 65536ULL) {
+                    ClipBlockData bd{};
+                    bd.tiles.resize(static_cast<size_t>(ntot));
+                    for (uint32_t ti = 0u; ti < static_cast<uint32_t>(ntot); ++ti) {
+                        bd.tiles[ti].tile_index = ti; bd.tiles[ti].raw_len = def_raw;
+                        bd.tiles[ti].width = tw; bd.tiles[ti].height = th; bd.tiles[ti].has_data = 0u;
+                    }
+                    SynthFolderPlan fp{};
+                    fp.uuid_hex = nd.uuid_hex; fp.tree_node_idx = static_cast<int32_t>(i);
+                    fp.off_w = off_w; fp.off_h = off_h; fp.tiles_x = tx; fp.tiles_y = ty;
+                    for (uint32_t salt = 0x7000u; salt < 0x7400u; ++salt) {
+                        std::string cand = make_deterministic_clip_external_id(nd.uuid_hex, false, salt);
+                        if (existing_ext_ids.find(cand) == existing_ext_ids.end()) {
+                            fp.ext_id = std::move(cand); existing_ext_ids[fp.ext_id] = 1u; break;
+                        }
+                    }
+                    if (fp.ext_id.size() == 40u) {
+                        const std::vector<uint8_t>* tpl5 = tpl_attr_5bpp.empty() ? nullptr : &tpl_attr_5bpp;
+                        serialize_offscreen_block_data(bd, fp.chunk_pay);
+                        fp.attr_blob = build_clip_offscreen_attribute(off_w, off_h, tx, ty, compute_clip_block_sizes(bd), tpl5, def_raw, tw, th, 0u);
+                        if (!build_mip_pyramid_plans(bd, off_w, off_h, tx, ty, tw, th, def_raw, nd.uuid_hex, tpl5, existing_ext_ids, fp.lower_mips, err, 0u)) {
+                            DeleteFileW(tmp_sq.c_str()); return false;
+                        }
+                        if (out_stats) ++out_stats->synth_folders_created;
+                        make_empty_thumb(nd.uuid_hex, true, 0x7400u, fp.thumb_ext_id, fp.thumb_pay, fp.thumb_attr);
+                        synth_folders.push_back(std::move(fp));
                     }
                 }
             }
-
-            SynthLayerPlan plan{};
-            plan.uuid_hex = g.uuid_hex;
-            plan.off_w    = off_w;
-            plan.off_h    = off_h;
-            plan.tiles_x  = tx;
-            plan.tiles_y  = ty;
-            plan.raw_len  = def_raw;
-            plan.bpp      = bpp;
-            for (uint32_t salt = 0u; salt < 1024u; ++salt) {
-                std::string cand = make_deterministic_clip_external_id(g.uuid_hex, false, salt);
-                if (existing_ext_ids.find(cand) == existing_ext_ids.end()) {
-                    plan.ext_id = std::move(cand);
-                    existing_ext_ids[plan.ext_id] = 1u;
-                    break;
+            if ((nd.flags & kClipNodeFlagHasMaskOs) && synth_mask_uuids.find(nd.uuid_hex) == synth_mask_uuids.end()) {
+                int64_t existing_lid = 0;
+                if (in_base) {
+                    const auto& bm = base_layers_by_id[base_uuid_to_id[nd.uuid_hex]];
+                    if (bm.mask_mm > 0) continue;
+                    existing_lid = bm.main_id;
                 }
-            }
-            if (plan.ext_id.size() != 40u) continue;
-
-            const std::vector<uint8_t>* tpl_match =
-                (bpp == 1u && !tpl_attr_1bpp.empty()) ? &tpl_attr_1bpp :
-                (bpp == 2u && !tpl_attr_2bpp.empty()) ? &tpl_attr_2bpp :
-                (bpp == 5u && !tpl_attr_5bpp.empty()) ? &tpl_attr_5bpp : nullptr;
-
-            const auto blk_sizes = compute_clip_block_sizes(bd);
-            serialize_offscreen_block_data(bd, plan.chunk_pay);
-            plan.attr_blob = build_clip_offscreen_attribute(off_w, off_h, tx, ty, blk_sizes, tpl_match, def_raw, tw, th);
-
-            if (!build_mip_pyramid_plans(bd, off_w, off_h, tx, ty, tw, th, def_raw,
-                                         g.uuid_hex, tpl_match, existing_ext_ids,
-                                         plan.lower_mips, err)) {
-                DeleteFileW(tmp_sq.c_str());
-                return false;
-            }
-            if (out_stats) {
-                ++out_stats->synth_layers_created;
-                out_stats->mips_rebuilt += static_cast<uint32_t>(plan.lower_mips.size());
-            }
-
-            if (has_thumb_table) {
-                for (uint32_t salt = 0x1000u; salt < 0x1400u; ++salt) {
-                    std::string cand = make_deterministic_clip_external_id(g.uuid_hex, true, salt);
-                    if (existing_ext_ids.find(cand) == existing_ext_ids.end()) {
-                        plan.thumb_ext_id = std::move(cand);
-                        existing_ext_ids[plan.thumb_ext_id] = 1u;
-                        break;
+                const uint32_t mtw = nd.m_tw ? nd.m_tw : 256u;
+                const uint32_t mth = nd.m_th ? nd.m_th : 256u;
+                const uint32_t mtx = nd.m_tx ? nd.m_tx : ((canvas_w > 0u) ? std::max<uint32_t>(1u, (canvas_w + mtw - 1u) / mtw) : 1u);
+                const uint32_t mty = nd.m_ty ? nd.m_ty : ((canvas_h > 0u) ? std::max<uint32_t>(1u, (canvas_h + mth - 1u) / mth) : 1u);
+                const uint32_t mw  = nd.m_w  ? nd.m_w  : (canvas_w ? canvas_w : mtx * mtw);
+                const uint32_t mh  = nd.m_h  ? nd.m_h  : (canvas_h ? canvas_h : mty * mth);
+                const uint32_t mraw = nd.m_raw_len ? nd.m_raw_len : (mtw * mth);
+                const uint64_t mntot = static_cast<uint64_t>(mtx) * mty;
+                if (mntot > 0ULL && mntot <= 65536ULL) {
+                    ClipBlockData mbd{};
+                    mbd.tiles.resize(static_cast<size_t>(mntot));
+                    for (uint32_t ti = 0u; ti < static_cast<uint32_t>(mntot); ++ti) {
+                        mbd.tiles[ti].tile_index = ti; mbd.tiles[ti].raw_len = mraw;
+                        mbd.tiles[ti].width = mtw; mbd.tiles[ti].height = mth; mbd.tiles[ti].has_data = 0u;
+                    }
+                    SynthMaskPlan mp{};
+                    if (build_mask_plan_from_bd(nd.uuid_hex, existing_lid, mw, mh, mtx, mty, mtw, mth, mraw, mbd, mp)) {
+                        synth_mask_uuids.insert(nd.uuid_hex);
+                        synth_masks.push_back(std::move(mp));
                     }
                 }
-                if (plan.thumb_ext_id.size() == 40u) {
-                    ClipBlockData tbd{};
-                    tbd.tiles.resize(1u);
-                    tbd.tiles[0].tile_index = 0u;
-                    tbd.tiles[0].raw_len    = 256u * 256u * 5u;
-                    tbd.tiles[0].width      = 256u;
-                    tbd.tiles[0].height     = 256u;
-                    tbd.tiles[0].has_data   = 0u;
-                    serialize_offscreen_block_data(tbd, plan.thumb_pay);
-                    const std::vector<uint32_t> tbs{ 104u };
-                    plan.thumb_attr = build_clip_offscreen_attribute(
-                        256u, 256u, 1u, 1u, tbs, tpl_attr_5bpp.empty() ? nullptr : &tpl_attr_5bpp,
-                        256u * 256u * 5u, 256u, 256u);
-                }
             }
-            synth_layers.push_back(std::move(plan));
         }
     }
 
@@ -1930,6 +2823,7 @@ inline bool splice_clip_tiles(
                     for (const auto& kv : rewritten_extas) base_keys.push_back(kv.first);
 
                     for (const auto& bkey : base_keys) {
+                        if (replaced_chain_extas.find(bkey) != replaced_chain_extas.end()) continue;
                         int64_t next_mi = 0;
                         std::vector<uint8_t> base_attr;
                         std::string q = std::string("SELECT COALESCE(mi.NextIndex, 0), o.Attribute FROM Offscreen o ") +
@@ -2070,6 +2964,7 @@ inline bool splice_clip_tiles(
                                 off_h = ty * th;
                             }
                             if (tx <= 1u && ty <= 1u) continue;
+                            if (replaced_chain_extas.find(eid) != replaced_chain_extas.end()) continue;
                             ExtraMipAttachPlan emp{};
                             emp.mipmap_id  = mm_k;
                             emp.base_mi_id = bi_k;
@@ -2139,12 +3034,21 @@ inline bool splice_clip_tiles(
     };
     for (const auto& sl : synth_layers) {
         append_new_exta(sl.ext_id, sl.chunk_pay);
-        for (const auto& mp : sl.lower_mips) {
-            append_new_exta(mp.ext_id, mp.chunk_pay);
-        }
-        if (!sl.thumb_ext_id.empty() && !sl.thumb_pay.empty()) {
-            append_new_exta(sl.thumb_ext_id, sl.thumb_pay);
-        }
+        for (const auto& mp : sl.lower_mips) append_new_exta(mp.ext_id, mp.chunk_pay);
+        if (!sl.thumb_ext_id.empty() && !sl.thumb_pay.empty()) append_new_exta(sl.thumb_ext_id, sl.thumb_pay);
+    }
+    for (const auto& sf : synth_folders) {
+        append_new_exta(sf.ext_id, sf.chunk_pay);
+        for (const auto& mp : sf.lower_mips) append_new_exta(mp.ext_id, mp.chunk_pay);
+        if (!sf.thumb_ext_id.empty() && !sf.thumb_pay.empty()) append_new_exta(sf.thumb_ext_id, sf.thumb_pay);
+    }
+    for (const auto& sm : synth_masks) {
+        append_new_exta(sm.ext_id, sm.chunk_pay);
+        for (const auto& mp : sm.lower_mips) append_new_exta(mp.ext_id, mp.chunk_pay);
+        if (!sm.thumb_ext_id.empty() && !sm.thumb_pay.empty()) append_new_exta(sm.thumb_ext_id, sm.thumb_pay);
+    }
+    for (const auto& rc : replace_mip_chains) {
+        for (const auto& mp : rc.lower_mips) append_new_exta(mp.ext_id, mp.chunk_pay);
     }
     for (const auto& emp : extra_mip_attaches) {
         for (const auto& mp : emp.lower_mips) {
@@ -2253,6 +3157,7 @@ inline bool splice_clip_tiles(
                             tile_cnt  = static_cast<uint32_t>(src_bd.tiles.size());
                             blk_sizes = compute_clip_block_sizes(src_bd);
                         }
+                        if (replaced_chain_extas.find(eid) != replaced_chain_extas.end()) continue;
                         if (!uniform || tw == 0u || th == 0u || raw_len == 0u || tile_cnt == 0u) continue;
 
                         std::vector<uint8_t> orig_attr(ab, ab + static_cast<size_t>(an));
@@ -2313,7 +3218,7 @@ inline bool splice_clip_tiles(
                 }
             }
 
-            if (sql_ok && (!synth_layers.empty() || !extra_mip_attaches.empty())) {
+            if (sql_ok && (!synth_layers.empty() || !synth_folders.empty() || !synth_masks.empty() || !extra_mip_attaches.empty() || !replace_mip_chains.empty() || eff_tree != nullptr)) {
                 int64_t next_main_id = 1;
                 auto bump_max = [&](const char* tbl, const char* col) {
                     std::string q = std::string("SELECT COALESCE(MAX(") + col + "), 0) FROM " + tbl + ";";
@@ -2474,7 +3379,85 @@ inline bool splice_clip_tiles(
                     }
                 }
 
-                // C) Insert synthesized new raster layers with exact color format & full mipmap pyramid
+                std::unordered_map<std::string, int64_t> final_uuid_to_id = base_uuid_to_id;
+
+                // B2) Rebuild mipmap chains for resized/origin-shifted/bpp-changed existing layers
+                for (const auto& rc : replace_mip_chains) {
+                    if (!sql_ok || !mi_pk || !mip_pk || !off_pk || rc.base_off_id <= 0 || rc.base_mi_id <= 0 || rc.mipmap_id <= 0) continue;
+                    if (has_c(off_cols, "Attribute")) {
+                        std::string uq = std::string("UPDATE Offscreen SET Attribute = ?1 WHERE ") + off_pk + " = ?2;";
+                        void* ust = nullptr;
+                        if (sq.prepare_v2(db, uq.c_str(), -1, &ust, nullptr) == WinSqlite3Api::kOk && ust) {
+                            sq.bind_blob(ust, 1, rc.base_attr_blob.data(), static_cast<int>(rc.base_attr_blob.size()), WinSqlite3Api::transient_dtor());
+                            sq.bind_int64(ust, 2, rc.base_off_id);
+                            if (sq.step(ust) != WinSqlite3Api::kDone) sql_ok = false;
+                            sq.finalize(ust);
+                        } else sql_ok = false;
+                    }
+                    if (!sql_ok) break;
+                    std::vector<int64_t> mi_ids, off_ids;
+                    for (size_t li = 0u; li < rc.lower_mips.size(); ++li) {
+                        mi_ids.push_back(next_main_id++);
+                        off_ids.push_back(next_main_id++);
+                    }
+                    for (size_t li = 0u; li < rc.lower_mips.size(); ++li) {
+                        const auto& mp = rc.lower_mips[li];
+                        const int64_t nxt = (li + 1u < mi_ids.size()) ? mi_ids[li + 1u] : 0;
+                        if (!insert_external_chunk(mp.ext_id) ||
+                            !insert_offscreen(off_ids[li], rc.canvas_id, rc.layer_id, mp.attr_blob, mp.ext_id) ||
+                            !insert_mipmap_info(mi_ids[li], rc.canvas_id, rc.layer_id, mp.scale, off_ids[li], nxt)) {
+                            sql_ok = false; break;
+                        }
+                    }
+                    if (!sql_ok) break;
+                    const int64_t first_nxt = mi_ids.empty() ? 0 : mi_ids[0];
+                    if (has_c(mi_cols, "NextIndex")) {
+                        std::string umi = std::string("UPDATE MipmapInfo SET NextIndex = ") + std::to_string(first_nxt) +
+                                          " WHERE " + mi_pk + " = " + std::to_string(rc.base_mi_id) + ";";
+                        if (sq.exec(db, umi.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                    }
+                    if (has_c(mip_cols, "MipmapCount")) {
+                        std::string umm = std::string("UPDATE Mipmap SET MipmapCount = ") + std::to_string(1u + rc.lower_mips.size()) +
+                                          " WHERE " + mip_pk + " = " + std::to_string(rc.mipmap_id) + ";";
+                        if (sq.exec(db, umm.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                    }
+                    if (lay_pk && rc.layer_id > 0) {
+                        std::string lsets;
+                        auto add_lset = [&](const char* cn, const std::string& val) {
+                            if (!has_c(layer_cols, cn)) return;
+                            if (!lsets.empty()) lsets += ",";
+                            lsets += cn; lsets += "="; lsets += val;
+                        };
+                        if (rc.has_origin) {
+                            if (rc.is_mask) {
+                                add_lset("LayerMaskOffscrOffsetX", std::to_string(rc.final_ox));
+                                add_lset("LayerMaskOffscrOffsetY", std::to_string(rc.final_oy));
+                            } else {
+                                add_lset("LayerRenderOffscrOffsetX", std::to_string(rc.final_ox));
+                                add_lset("LayerRenderOffscrOffsetY", std::to_string(rc.final_oy));
+                            }
+                        }
+                        if (!rc.is_mask && rc.bpp_changed) {
+                            add_lset("LayerColorTypeIndex", (rc.new_bpp == 5u) ? "0" : "1");
+                            add_lset("LayerColorTypeWhiteChecked", (rc.new_bpp == 1u) ? "0" : "1");
+                        }
+                        if (!lsets.empty()) {
+                            std::string ul = std::string("UPDATE Layer SET ") + lsets + " WHERE " + lay_pk + " = " + std::to_string(rc.layer_id) + ";";
+                            if (sq.exec(db, ul.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                        }
+                    }
+                }
+
+                int64_t tpl_folder_pwid = 0;
+                if (has_c(layer_cols, "_PW_ID") && has_c(layer_cols, "LayerType") && has_c(layer_cols, "LayerFolder")) {
+                    void* tst = nullptr;
+                    if (sq.prepare_v2(db, "SELECT _PW_ID FROM Layer WHERE LayerType = 0 AND LayerFolder != 0 LIMIT 1;", -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
+                        if (sq.step(tst) == WinSqlite3Api::kRow) tpl_folder_pwid = sq.column_int64(tst, 0);
+                        sq.finalize(tst);
+                    }
+                }
+
+                // C) Insert synthesized new raster layers with sanitized color/palette columns & full metadata!
                 for (const auto& sl : synth_layers) {
                     if (!sql_ok) break;
                     const int64_t layer_id = next_main_id++;
@@ -2551,38 +3534,95 @@ inline bool splice_clip_tiles(
                         if (sq.exec(db, tsql.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
                     }
 
+                    const ClipLayerTreeNode* nd = (eff_tree && sl.tree_node_idx >= 0 && static_cast<size_t>(sl.tree_node_idx) < eff_tree->nodes.size())
+                        ? &eff_tree->nodes[static_cast<size_t>(sl.tree_node_idx)] : nullptr;
                     const bool is_gray = (sl.bpp == 1u || sl.bpp == 2u);
                     const int64_t tpl_layer_pwid = is_gray ? tpl_layer_gray : tpl_layer_color;
-                    const std::string layer_name = "[Recovered] " + sl.uuid_hex.substr(0, 8);
+                    const std::string layer_name = (nd && !nd->name_utf8.empty()) ? nd->name_utf8 : ("[Recovered] " + sl.uuid_hex.substr(0, 8));
                     const std::string csp_uuid   = format_csp_layer_uuid(sl.uuid_hex);
+                    const uint32_t l_vis   = nd ? nd->layer_visibility : 1u;
+                    const uint32_t l_lock  = nd ? nd->layer_lock       : 0u;
+                    const uint32_t l_clip  = nd ? nd->layer_clip       : 0u;
+                    const uint32_t l_msk   = nd ? nd->layer_masking    : 0u;
+                    const int32_t  l_op    = nd ? nd->opacity          : 256;
+                    const int32_t  l_blend = nd ? nd->blend_mode       : 0;
+                    const int32_t  l_ox    = nd ? nd->offset_x         : 0;
+                    const int32_t  l_oy    = nd ? nd->offset_y         : 0;
+                    const int32_t  l_rox   = nd ? nd->render_off_x     : 0;
+                    const int32_t  l_roy   = nd ? nd->render_off_y     : 0;
+                    const int32_t  l_mox   = nd ? nd->mask_off_x       : 0;
+                    const int32_t  l_moy   = nd ? nd->mask_off_y       : 0;
+                    const int32_t  l_msox  = nd ? nd->mask_offscr_x    : 0;
+                    const int32_t  l_msoy  = nd ? nd->mask_offscr_y    : 0;
+                    const uint32_t l_upal  = nd ? nd->use_palette_color : 0u;
+                    const uint32_t l_pr    = nd ? nd->pal_r : 0u;
+                    const uint32_t l_pg    = nd ? nd->pal_g : 0u;
+                    const uint32_t l_pb    = nd ? nd->pal_b : 0u;
+                    const uint32_t l_dcen  = nd ? nd->draw_color_enable : 0u;
+                    const uint32_t l_dmr   = nd ? nd->draw_main_r : 0u;
+                    const uint32_t l_dmg   = nd ? nd->draw_main_g : 0u;
+                    const uint32_t l_dmb   = nd ? nd->draw_main_b : 0u;
+                    const uint32_t l_dsr   = nd ? nd->draw_sub_r : 0u;
+                    const uint32_t l_dsg   = nd ? nd->draw_sub_g : 0u;
+                    const uint32_t l_dsb   = nd ? nd->draw_sub_b : 0u;
+                    const int32_t  l_draft = (nd && (nd->flags & kClipNodeFlagIsDraft)) ? 1 : 0;
+                    const int32_t  l_ctype = (nd && (nd->flags & kClipNodeFlagHas5dd) && ((nd->expr_index == 0 && sl.bpp == 5u) || (nd->expr_index == 1 && (sl.bpp == 1u || sl.bpp == 2u)) || (nd->expr_index == 2 && sl.bpp == 1u)))
+                        ? nd->expr_index : (is_gray ? 1 : 0);
+                    const int32_t  l_cblk  = (nd && (nd->flags & kClipNodeFlagHas5dd)) ? nd->expr_black : 1;
+                    const int32_t  l_cwht  = (nd && (nd->flags & kClipNodeFlagHas5dd)) ? nd->expr_white : ((sl.bpp == 1u) ? 0 : 1);
                     {
                         std::string ins_c, sel_c;
+                        auto val_for_col = [&](const std::string& c) -> std::string {
+                            if (c == "MainId")                        return std::to_string(layer_id);
+                            if (c == "CanvasId")                      return std::to_string(canvas_id);
+                            if (c == "LayerName")                     return "?1";
+                            if (c == "LayerUuid")                     return "?2";
+                            if (c == "LayerType")                     return "1";
+                            if (c == "LayerColorTypeIndex")           return std::to_string(l_ctype);
+                            if (c == "LayerColorTypeBlackChecked")    return std::to_string(l_cblk);
+                            if (c == "LayerColorTypeWhiteChecked")    return std::to_string(l_cwht);
+                            if (c == "LayerLock")                     return std::to_string(l_lock);
+                            if (c == "LayerClip")                     return std::to_string(l_clip);
+                            if (c == "LayerMasking")                  return std::to_string(l_msk);
+                            if (c == "LayerOffsetX")                  return std::to_string(l_ox);
+                            if (c == "LayerOffsetY")                  return std::to_string(l_oy);
+                            if (c == "LayerRenderOffscrOffsetX")      return std::to_string(l_rox);
+                            if (c == "LayerRenderOffscrOffsetY")      return std::to_string(l_roy);
+                            if (c == "LayerMaskOffsetX")              return std::to_string(l_mox);
+                            if (c == "LayerMaskOffsetY")              return std::to_string(l_moy);
+                            if (c == "LayerMaskOffscrOffsetX")        return std::to_string(l_msox);
+                            if (c == "LayerMaskOffscrOffsetY")        return std::to_string(l_msoy);
+                            if (c == "LayerComposite")                return std::to_string(l_blend);
+                            if (c == "LayerOpacity")                  return std::to_string(l_op);
+                            if (c == "LayerVisibility")               return std::to_string(l_vis);
+                            if (c == "LayerUsePaletteColor")          return std::to_string(l_upal);
+                            if (c == "LayerNoticeablePaletteColor")   return "0";
+                            if (c == "LayerPaletteRed")               return std::to_string(l_pr);
+                            if (c == "LayerPaletteGreen")             return std::to_string(l_pg);
+                            if (c == "LayerPaletteBlue")              return std::to_string(l_pb);
+                            if (c == "DrawColorEnable")               return std::to_string(l_dcen);
+                            if (c == "DrawColorMainRed")              return std::to_string(l_dmr);
+                            if (c == "DrawColorMainGreen")            return std::to_string(l_dmg);
+                            if (c == "DrawColorMainBlue")             return std::to_string(l_dmb);
+                            if (c == "DrawColorSubRed")               return std::to_string(l_dsr);
+                            if (c == "DrawColorSubGreen")             return std::to_string(l_dsg);
+                            if (c == "DrawColorSubBlue")              return std::to_string(l_dsb);
+                            if (c == "DraftLayer")                    return std::to_string(l_draft);
+                            if (c == "RulerRange" || c == "SpecialRulerManager" ||
+                                c == "LayerFolder" || c == "LayerSelect" ||
+                                c == "LayerNextIndex" || c == "LayerFirstChildIndex" ||
+                                c == "LayerLayerMaskMipmap" || c == "LayerLayerMaskThumbnail") return "0";
+                            if (c == "LayerRenderMipmap")             return std::to_string(mm_id);
+                            if (c == "LayerRenderThumbnail")          return std::to_string(thumb_id);
+                            return "";
+                        };
                         if (tpl_layer_pwid > 0) {
                             for (const auto& c : layer_cols) {
                                 if (c == "_PW_ID") continue;
                                 if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
                                 ins_c += c;
-                                if (c == "MainId")                    sel_c += std::to_string(layer_id);
-                                else if (c == "CanvasId")             sel_c += std::to_string(canvas_id);
-                                else if (c == "LayerName")            sel_c += "?1";
-                                else if (c == "LayerUuid")            sel_c += "?2";
-                                else if (c == "LayerType")            sel_c += "1";
-                                else if (c == "LayerColorTypeIndex")        sel_c += is_gray ? "1" : "0";
-                                else if (c == "LayerColorTypeBlackChecked") sel_c += "1";
-                                else if (c == "LayerColorTypeWhiteChecked") sel_c += (sl.bpp == 1u) ? "0" : "1";
-                                else if (c == "LayerLock" || c == "LayerClip" || c == "LayerMasking" ||
-                                         c == "LayerOffsetX" || c == "LayerOffsetY" ||
-                                         c == "LayerRenderOffscrOffsetX" || c == "LayerRenderOffscrOffsetY" ||
-                                         c == "LayerMaskOffsetX" || c == "LayerMaskOffsetY" ||
-                                         c == "LayerMaskOffscrOffsetX" || c == "LayerMaskOffscrOffsetY" ||
-                                         c == "LayerComposite" || c == "LayerFolder" || c == "LayerSelect" ||
-                                         c == "LayerNextIndex" || c == "LayerFirstChildIndex" ||
-                                         c == "LayerLayerMaskMipmap" || c == "LayerLayerMaskThumbnail") sel_c += "0";
-                                else if (c == "LayerOpacity")         sel_c += "256";
-                                else if (c == "LayerVisibility")      sel_c += "1";
-                                else if (c == "LayerRenderMipmap")    sel_c += std::to_string(mm_id);
-                                else if (c == "LayerRenderThumbnail") sel_c += std::to_string(thumb_id);
-                                else sel_c += c;
+                                const std::string ov = val_for_col(c);
+                                sel_c += ov.empty() ? c : ov;
                             }
                             std::string lsql = "INSERT INTO Layer(" + ins_c + ") SELECT " + sel_c +
                                                " FROM Layer WHERE _PW_ID = " + std::to_string(tpl_layer_pwid) + ";";
@@ -2594,38 +3634,25 @@ inline bool splice_clip_tiles(
                             sq.finalize(lst);
                             if (!ok_i) { sql_ok = false; break; }
                         } else {
-                            auto add_v = [&](const char* cn, const std::string& expr) {
+                            auto add_v = [&](const char* cn) {
                                 if (!has_c(layer_cols, cn)) return;
                                 if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
-                                ins_c += cn; sel_c += expr;
+                                ins_c += cn; sel_c += val_for_col(cn);
                             };
-                            if (use_main_id) add_v("MainId", std::to_string(layer_id));
-                            else add_v("_PW_ID", std::to_string(layer_id));
-                            add_v("CanvasId", std::to_string(canvas_id));
-                            add_v("LayerName", "?1");
-                            add_v("LayerUuid", "?2");
-                            add_v("LayerType", "1");
-                            add_v("LayerColorTypeIndex", is_gray ? "1" : "0");
-                            add_v("LayerColorTypeBlackChecked", "1");
-                            add_v("LayerColorTypeWhiteChecked", (sl.bpp == 1u) ? "0" : "1");
-                            add_v("LayerLock", "0");
-                            add_v("LayerClip", "0");
-                            add_v("LayerMasking", "0");
-                            add_v("LayerOffsetX", "0");
-                            add_v("LayerOffsetY", "0");
-                            add_v("LayerRenderOffscrOffsetX", "0");
-                            add_v("LayerRenderOffscrOffsetY", "0");
-                            add_v("LayerOpacity", "256");
-                            add_v("LayerComposite", "0");
-                            add_v("LayerFolder", "0");
-                            add_v("LayerVisibility", "1");
-                            add_v("LayerSelect", "0");
-                            add_v("LayerNextIndex", "0");
-                            add_v("LayerFirstChildIndex", "0");
-                            add_v("LayerRenderMipmap", std::to_string(mm_id));
-                            add_v("LayerLayerMaskMipmap", "0");
-                            add_v("LayerRenderThumbnail", std::to_string(thumb_id));
-                            add_v("LayerLayerMaskThumbnail", "0");
+                            if (use_main_id) add_v("MainId");
+                            else if (has_c(layer_cols, "_PW_ID")) { ins_c += "_PW_ID"; sel_c += std::to_string(layer_id); }
+                            for (const char* cn : {
+                                "CanvasId","LayerName","LayerUuid","LayerType","LayerColorTypeIndex",
+                                "LayerColorTypeBlackChecked","LayerColorTypeWhiteChecked","LayerLock","LayerClip",
+                                "LayerMasking","LayerOffsetX","LayerOffsetY","LayerRenderOffscrOffsetX","LayerRenderOffscrOffsetY",
+                                "LayerMaskOffsetX","LayerMaskOffsetY","LayerMaskOffscrOffsetX","LayerMaskOffscrOffsetY",
+                                "LayerOpacity","LayerComposite","LayerFolder","LayerVisibility","LayerSelect",
+                                "LayerUsePaletteColor","LayerNoticeablePaletteColor","LayerPaletteRed","LayerPaletteGreen","LayerPaletteBlue",
+                                "DrawColorEnable","DrawColorMainRed","DrawColorMainGreen","DrawColorMainBlue",
+                                "DrawColorSubRed","DrawColorSubGreen","DrawColorSubBlue","DraftLayer",
+                                "LayerNextIndex","LayerFirstChildIndex","LayerRenderMipmap","LayerLayerMaskMipmap",
+                                "LayerRenderThumbnail","LayerLayerMaskThumbnail"
+                            }) add_v(cn);
                             std::string lsql = "INSERT INTO Layer(" + ins_c + ") VALUES(" + sel_c + ");";
                             void* lst = nullptr;
                             if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
@@ -2636,9 +3663,9 @@ inline bool splice_clip_tiles(
                             if (!ok_i) { sql_ok = false; break; }
                         }
                     }
+                    final_uuid_to_id[sl.uuid_hex] = layer_id;
 
-                    // Append new layer to CanvasRootFolder's child list (visible immediately!)
-                    if (use_main_id && root_folder_id > 0 &&
+                    if (eff_tree == nullptr && use_main_id && root_folder_id > 0 &&
                         has_c(layer_cols, "LayerFirstChildIndex") && has_c(layer_cols, "LayerNextIndex")) {
                         int64_t first_child = 0;
                         {
@@ -2675,6 +3702,480 @@ inline bool splice_clip_tiles(
                                 sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr);
                             }
                         }
+                    }
+                }
+
+                // C2) Insert synthesized new Folders (LayerType=0, LayerFolder!=0, LayerMasking|=32)
+                for (const auto& sf : synth_folders) {
+                    if (!sql_ok) break;
+                    const ClipLayerTreeNode* nd = (eff_tree && sf.tree_node_idx >= 0 && static_cast<size_t>(sf.tree_node_idx) < eff_tree->nodes.size())
+                        ? &eff_tree->nodes[static_cast<size_t>(sf.tree_node_idx)] : nullptr;
+                    const int64_t layer_id = next_main_id++;
+                    const int64_t mm_id    = next_main_id++;
+                    const int64_t mi_id    = next_main_id++;
+                    const int64_t off_id   = next_main_id++;
+                    int64_t thumb_id = 0, thumb_off_id = 0;
+                    std::vector<int64_t> lmi_ids, loff_ids;
+                    for (size_t li = 0u; li < sf.lower_mips.size(); ++li) { lmi_ids.push_back(next_main_id++); loff_ids.push_back(next_main_id++); }
+                    const int64_t first_nxt = lmi_ids.empty() ? 0 : lmi_ids[0];
+                    if (!insert_external_chunk(sf.ext_id) ||
+                        !insert_offscreen(off_id, canvas_id, layer_id, sf.attr_blob, sf.ext_id) ||
+                        !insert_mipmap_info(mi_id, canvas_id, layer_id, 100.0, off_id, first_nxt)) { sql_ok = false; break; }
+                    for (size_t li = 0u; li < sf.lower_mips.size(); ++li) {
+                        const auto& mp = sf.lower_mips[li];
+                        const int64_t nxt = (li + 1u < lmi_ids.size()) ? lmi_ids[li + 1u] : 0;
+                        if (!insert_external_chunk(mp.ext_id) ||
+                            !insert_offscreen(loff_ids[li], canvas_id, layer_id, mp.attr_blob, mp.ext_id) ||
+                            !insert_mipmap_info(lmi_ids[li], canvas_id, layer_id, mp.scale, loff_ids[li], nxt)) { sql_ok = false; break; }
+                    }
+                    if (!sql_ok) break;
+                    {
+                        std::string cols_s, vals_s;
+                        auto add_lit = [&](const char* cn, const std::string& expr) {
+                            if (!cols_s.empty()) { cols_s += ","; vals_s += ","; }
+                            cols_s += cn; vals_s += expr;
+                        };
+                        if (use_main_id) add_lit("MainId", std::to_string(mm_id));
+                        else if (has_c(mip_cols, "_PW_ID")) add_lit("_PW_ID", std::to_string(mm_id));
+                        if (has_c(mip_cols, "CanvasId")) add_lit("CanvasId", std::to_string(canvas_id));
+                        if (has_c(mip_cols, "LayerId")) add_lit("LayerId", std::to_string(layer_id));
+                        if (has_c(mip_cols, "MipmapCount")) add_lit("MipmapCount", std::to_string(1u + sf.lower_mips.size()));
+                        if (has_c(mip_cols, "BaseMipmapInfo")) add_lit("BaseMipmapInfo", std::to_string(mi_id));
+                        if (sq.exec(db, ("INSERT INTO Mipmap(" + cols_s + ") VALUES(" + vals_s + ");").c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                    }
+                    if (!sf.thumb_ext_id.empty() && tpl_thumb_pwid > 0 && !th_cols.empty()) {
+                        thumb_id = next_main_id++; thumb_off_id = next_main_id++;
+                        if (!insert_external_chunk(sf.thumb_ext_id) || !insert_offscreen(thumb_off_id, canvas_id, layer_id, sf.thumb_attr, sf.thumb_ext_id)) { sql_ok = false; break; }
+                        std::string ins_c, sel_c;
+                        for (const auto& c : th_cols) {
+                            if (c == "_PW_ID") continue;
+                            if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
+                            ins_c += c;
+                            if (c == "MainId") sel_c += std::to_string(thumb_id);
+                            else if (c == "CanvasId") sel_c += std::to_string(canvas_id);
+                            else if (c == "LayerId") sel_c += std::to_string(layer_id);
+                            else if (c == "ThumbnailOffscreen") sel_c += std::to_string(thumb_off_id);
+                            else if (c.find("NeedRefresh") != std::string::npos) sel_c += "5";
+                            else sel_c += c;
+                        }
+                        if (sq.exec(db, ("INSERT INTO LayerThumbnail(" + ins_c + ") SELECT " + sel_c + " FROM LayerThumbnail WHERE _PW_ID = " + std::to_string(tpl_thumb_pwid) + ";").c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                    }
+                    const std::string fname = (nd && !nd->name_utf8.empty()) ? nd->name_utf8 : ("[Recovered Folder] " + sf.uuid_hex.substr(0, 8));
+                    const std::string fuuid = format_csp_layer_uuid(sf.uuid_hex);
+                    const uint32_t f_fld = (nd && nd->layer_folder != 0u) ? nd->layer_folder : 17u;
+                    const uint32_t f_msk = (nd ? nd->layer_masking : 0u) | 32u;
+                    const int64_t use_tpl = (tpl_folder_pwid > 0) ? tpl_folder_pwid : tpl_layer_color;
+                    auto fval = [&](const std::string& c) -> std::string {
+                        if (c == "MainId") return std::to_string(layer_id);
+                        if (c == "CanvasId") return std::to_string(canvas_id);
+                        if (c == "LayerName") return "?1";
+                        if (c == "LayerUuid") return "?2";
+                        if (c == "LayerType") return "0";
+                        if (c == "LayerFolder") return std::to_string(f_fld);
+                        if (c == "LayerMasking") return std::to_string(f_msk);
+                        if (c == "LayerVisibility") return std::to_string(nd ? nd->layer_visibility : 1u);
+                        if (c == "LayerLock") return std::to_string(nd ? nd->layer_lock : 0u);
+                        if (c == "LayerClip") return std::to_string(nd ? nd->layer_clip : 0u);
+                        if (c == "LayerOpacity") return std::to_string(nd ? nd->opacity : 256);
+                        if (c == "LayerComposite") return std::to_string(nd ? nd->blend_mode : 0);
+                        if (c == "LayerUsePaletteColor") return std::to_string(nd ? nd->use_palette_color : 0u);
+                        if (c == "LayerNoticeablePaletteColor") return "0";
+                        if (c == "LayerPaletteRed") return std::to_string(nd ? nd->pal_r : 0u);
+                        if (c == "LayerPaletteGreen") return std::to_string(nd ? nd->pal_g : 0u);
+                        if (c == "LayerPaletteBlue") return std::to_string(nd ? nd->pal_b : 0u);
+                        if (c == "DrawColorEnable") return std::to_string(nd ? nd->draw_color_enable : 0u);
+                        if (c == "DrawColorMainRed") return std::to_string(nd ? nd->draw_main_r : 0u);
+                        if (c == "DrawColorMainGreen") return std::to_string(nd ? nd->draw_main_g : 0u);
+                        if (c == "DrawColorMainBlue") return std::to_string(nd ? nd->draw_main_b : 0u);
+                        if (c == "DrawColorSubRed") return std::to_string(nd ? nd->draw_sub_r : 0u);
+                        if (c == "DrawColorSubGreen") return std::to_string(nd ? nd->draw_sub_g : 0u);
+                        if (c == "DrawColorSubBlue") return std::to_string(nd ? nd->draw_sub_b : 0u);
+                        if (c == "DraftLayer") return std::to_string((nd && (nd->flags & kClipNodeFlagIsDraft)) ? 1 : 0);
+                        if (c == "LayerOffsetX" || c == "LayerOffsetY" || c == "LayerRenderOffscrOffsetX" || c == "LayerRenderOffscrOffsetY" ||
+                            c == "LayerMaskOffsetX" || c == "LayerMaskOffsetY" || c == "LayerMaskOffscrOffsetX" || c == "LayerMaskOffscrOffsetY" ||
+                            c == "LayerSelect" || c == "LayerNextIndex" || c == "LayerFirstChildIndex" ||
+                            c == "LayerLayerMaskMipmap" || c == "LayerLayerMaskThumbnail" || c == "RulerRange" || c == "SpecialRulerManager") return "0";
+                        if (c == "LayerRenderMipmap") return std::to_string(mm_id);
+                        if (c == "LayerRenderThumbnail") return std::to_string(thumb_id);
+                        return "";
+                    };
+                    std::string ins_c, sel_c;
+                    if (use_tpl > 0) {
+                        for (const auto& c : layer_cols) {
+                            if (c == "_PW_ID") continue;
+                            if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
+                            ins_c += c;
+                            const std::string ov = fval(c);
+                            sel_c += ov.empty() ? c : ov;
+                        }
+                        void* lst = nullptr;
+                        std::string lsql = "INSERT INTO Layer(" + ins_c + ") SELECT " + sel_c + " FROM Layer WHERE _PW_ID = " + std::to_string(use_tpl) + ";";
+                        if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
+                        sq.bind_text(lst, 1, fname.c_str(), static_cast<int>(fname.size()), WinSqlite3Api::transient_dtor());
+                        sq.bind_text(lst, 2, fuuid.c_str(), static_cast<int>(fuuid.size()), WinSqlite3Api::transient_dtor());
+                        const bool ok_i = (sq.step(lst) == WinSqlite3Api::kDone);
+                        sq.finalize(lst);
+                        if (!ok_i) { sql_ok = false; break; }
+                    } else {
+                        auto add_fv = [&](const char* cn) {
+                            if (!has_c(layer_cols, cn)) return;
+                            if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
+                            ins_c += cn; sel_c += fval(cn);
+                        };
+                        if (use_main_id) add_fv("MainId");
+                        else if (has_c(layer_cols, "_PW_ID")) { ins_c += "_PW_ID"; sel_c += std::to_string(layer_id); }
+                        for (const char* cn : {
+                            "CanvasId","LayerName","LayerUuid","LayerType","LayerFolder","LayerMasking","LayerVisibility",
+                            "LayerLock","LayerClip","LayerOpacity","LayerComposite","LayerNextIndex","LayerFirstChildIndex",
+                            "LayerUsePaletteColor","LayerNoticeablePaletteColor","LayerPaletteRed","LayerPaletteGreen","LayerPaletteBlue",
+                            "DrawColorEnable","DrawColorMainRed","DrawColorMainGreen","DrawColorMainBlue",
+                            "DrawColorSubRed","DrawColorSubGreen","DrawColorSubBlue","DraftLayer",
+                            "LayerRenderMipmap","LayerLayerMaskMipmap","LayerRenderThumbnail","LayerLayerMaskThumbnail"
+                        }) add_fv(cn);
+                        void* lst = nullptr;
+                        std::string lsql = "INSERT INTO Layer(" + ins_c + ") VALUES(" + sel_c + ");";
+                        if (sq.prepare_v2(db, lsql.c_str(), -1, &lst, nullptr) != WinSqlite3Api::kOk || !lst) { sql_ok = false; break; }
+                        if (has_c(layer_cols, "LayerName")) sq.bind_text(lst, 1, fname.c_str(), static_cast<int>(fname.size()), WinSqlite3Api::transient_dtor());
+                        if (has_c(layer_cols, "LayerUuid")) sq.bind_text(lst, 2, fuuid.c_str(), static_cast<int>(fuuid.size()), WinSqlite3Api::transient_dtor());
+                        const bool ok_i = (sq.step(lst) == WinSqlite3Api::kDone);
+                        sq.finalize(lst);
+                        if (!ok_i) { sql_ok = false; break; }
+                    }
+                    final_uuid_to_id[sf.uuid_hex] = layer_id;
+                }
+
+                // C3) Insert synthesized Layer Masks and bind LayerLayerMaskMipmap on existing or new layers/folders
+                if (sql_ok && lay_pk && has_c(layer_cols, "LayerLayerMaskMipmap")) {
+                    for (const auto& sm : synth_masks) {
+                        int64_t tgt_lid = sm.target_layer_id;
+                        if (tgt_lid <= 0) {
+                            auto fit = final_uuid_to_id.find(sm.uuid_hex);
+                            if (fit != final_uuid_to_id.end()) tgt_lid = fit->second;
+                        }
+                        if (tgt_lid <= 0) continue;
+                        const int64_t mm_id  = next_main_id++;
+                        const int64_t mi_id  = next_main_id++;
+                        const int64_t off_id = next_main_id++;
+                        int64_t thumb_id = 0, thumb_off_id = 0;
+                        std::vector<int64_t> lmi_ids, loff_ids;
+                        for (size_t li = 0u; li < sm.lower_mips.size(); ++li) { lmi_ids.push_back(next_main_id++); loff_ids.push_back(next_main_id++); }
+                        const int64_t first_nxt = lmi_ids.empty() ? 0 : lmi_ids[0];
+                        if (!insert_external_chunk(sm.ext_id) ||
+                            !insert_offscreen(off_id, canvas_id, tgt_lid, sm.attr_blob, sm.ext_id) ||
+                            !insert_mipmap_info(mi_id, canvas_id, tgt_lid, 100.0, off_id, first_nxt)) { sql_ok = false; break; }
+                        for (size_t li = 0u; li < sm.lower_mips.size(); ++li) {
+                            const auto& mp = sm.lower_mips[li];
+                            const int64_t nxt = (li + 1u < lmi_ids.size()) ? lmi_ids[li + 1u] : 0;
+                            if (!insert_external_chunk(mp.ext_id) ||
+                                !insert_offscreen(loff_ids[li], canvas_id, tgt_lid, mp.attr_blob, mp.ext_id) ||
+                                !insert_mipmap_info(lmi_ids[li], canvas_id, tgt_lid, mp.scale, loff_ids[li], nxt)) { sql_ok = false; break; }
+                        }
+                        if (!sql_ok) break;
+                        {
+                            std::string cols_s, vals_s;
+                            auto add_lit = [&](const char* cn, const std::string& expr) {
+                                if (!cols_s.empty()) { cols_s += ","; vals_s += ","; }
+                                cols_s += cn; vals_s += expr;
+                            };
+                            if (use_main_id) add_lit("MainId", std::to_string(mm_id));
+                            else if (has_c(mip_cols, "_PW_ID")) add_lit("_PW_ID", std::to_string(mm_id));
+                            if (has_c(mip_cols, "CanvasId")) add_lit("CanvasId", std::to_string(canvas_id));
+                            if (has_c(mip_cols, "LayerId")) add_lit("LayerId", std::to_string(tgt_lid));
+                            if (has_c(mip_cols, "MipmapCount")) add_lit("MipmapCount", std::to_string(1u + sm.lower_mips.size()));
+                            if (has_c(mip_cols, "BaseMipmapInfo")) add_lit("BaseMipmapInfo", std::to_string(mi_id));
+                            if (sq.exec(db, ("INSERT INTO Mipmap(" + cols_s + ") VALUES(" + vals_s + ");").c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                        }
+                        if (!sm.thumb_ext_id.empty() && tpl_thumb_pwid > 0 && !th_cols.empty()) {
+                            thumb_id = next_main_id++; thumb_off_id = next_main_id++;
+                            if (!insert_external_chunk(sm.thumb_ext_id) || !insert_offscreen(thumb_off_id, canvas_id, tgt_lid, sm.thumb_attr, sm.thumb_ext_id)) { sql_ok = false; break; }
+                            std::string ins_c, sel_c;
+                            for (const auto& c : th_cols) {
+                                if (c == "_PW_ID") continue;
+                                if (!ins_c.empty()) { ins_c += ","; sel_c += ","; }
+                                ins_c += c;
+                                if (c == "MainId") sel_c += std::to_string(thumb_id);
+                                else if (c == "CanvasId") sel_c += std::to_string(canvas_id);
+                                else if (c == "LayerId") sel_c += std::to_string(tgt_lid);
+                                else if (c == "ThumbnailOffscreen") sel_c += std::to_string(thumb_off_id);
+                                else if (c.find("NeedRefresh") != std::string::npos) sel_c += "5";
+                                else sel_c += c;
+                            }
+                            if (sq.exec(db, ("INSERT INTO LayerThumbnail(" + ins_c + ") SELECT " + sel_c + " FROM LayerThumbnail WHERE _PW_ID = " + std::to_string(tpl_thumb_pwid) + ";").c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                        }
+                        std::string uq = std::string("UPDATE Layer SET LayerLayerMaskMipmap = ") + std::to_string(mm_id) +
+                            (has_c(layer_cols, "LayerLayerMaskThumbnail") && thumb_id > 0 ? (", LayerLayerMaskThumbnail = " + std::to_string(thumb_id)) : "") +
+                            " WHERE " + lay_pk + " = " + std::to_string(tgt_lid) + ";";
+                        if (sq.exec(db, uq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sql_ok = false; break; }
+                    }
+                }
+
+                // D) Full Layer-Tree Reconciliation under SAVEPOINT tree (existing metadata, hierarchy, z-order, deletions!)
+                if (sql_ok && eff_tree != nullptr && lay_pk && use_main_id && root_folder_id > 0 &&
+                    has_c(layer_cols, "LayerFirstChildIndex") && has_c(layer_cols, "LayerNextIndex")) {
+                    sq.exec(db, "SAVEPOINT tree;", nullptr, nullptr, nullptr);
+                    bool sp_ok = true;
+
+                    for (const auto& nd : eff_tree->nodes) {
+                        if (nd.parent_idx < 0 || nd.uuid_hex.size() != 32u) continue;
+                        auto bit = base_uuid_to_id.find(nd.uuid_hex);
+                        if (bit == base_uuid_to_id.end()) continue;
+                        const int64_t lid = bit->second;
+                        if (lid == root_folder_id) continue;
+                        const auto& bm = base_layers_by_id[lid];
+                        std::string sets;
+                        int b_idx = 1;
+                        int b_name = 0;
+                        auto add_set = [&](const char* cn, const std::string& expr) {
+                            if (!has_c(layer_cols, cn)) return;
+                            if (!sets.empty()) sets += ",";
+                            sets += cn; sets += "="; sets += expr;
+                        };
+                        if (has_c(layer_cols, "LayerName") && !nd.name_utf8.empty()) { b_name = b_idx++; add_set("LayerName", "?" + std::to_string(b_name)); }
+                        add_set("LayerVisibility", std::to_string(nd.layer_visibility));
+                        add_set("LayerLock", std::to_string(nd.layer_lock));
+                        add_set("LayerClip", std::to_string(nd.layer_clip));
+                        add_set("LayerMasking", std::to_string(nd.layer_masking));
+                        add_set("LayerOffsetX", std::to_string(nd.offset_x));
+                        add_set("LayerOffsetY", std::to_string(nd.offset_y));
+                        add_set("LayerRenderOffscrOffsetX", std::to_string(nd.render_off_x));
+                        add_set("LayerRenderOffscrOffsetY", std::to_string(nd.render_off_y));
+                        add_set("LayerMaskOffsetX", std::to_string(nd.mask_off_x));
+                        add_set("LayerMaskOffsetY", std::to_string(nd.mask_off_y));
+                        add_set("LayerMaskOffscrOffsetX", std::to_string(nd.mask_offscr_x));
+                        add_set("LayerMaskOffscrOffsetY", std::to_string(nd.mask_offscr_y));
+                        add_set("LayerOpacity", std::to_string(nd.opacity));
+                        add_set("LayerComposite", std::to_string(nd.blend_mode));
+                        add_set("LayerUsePaletteColor", std::to_string(nd.use_palette_color));
+                        add_set("LayerPaletteRed", std::to_string(nd.pal_r));
+                        add_set("LayerPaletteGreen", std::to_string(nd.pal_g));
+                        add_set("LayerPaletteBlue", std::to_string(nd.pal_b));
+                        add_set("DrawColorEnable", std::to_string(nd.draw_color_enable));
+                        if (nd.flags & kClipNodeFlagHasDrawColor) {
+                            add_set("DrawColorMainRed", std::to_string(nd.draw_main_r));
+                            add_set("DrawColorMainGreen", std::to_string(nd.draw_main_g));
+                            add_set("DrawColorMainBlue", std::to_string(nd.draw_main_b));
+                            add_set("DrawColorSubRed", std::to_string(nd.draw_sub_r));
+                            add_set("DrawColorSubGreen", std::to_string(nd.draw_sub_g));
+                            add_set("DrawColorSubBlue", std::to_string(nd.draw_sub_b));
+                        }
+                        add_set("DraftLayer", std::to_string((nd.flags & kClipNodeFlagIsDraft) ? 1 : 0));
+                        if (bm.layer_folder != 0 && nd.layer_folder != 0u) {
+                            add_set("LayerFolder", std::to_string(nd.layer_folder));
+                        }
+                        if (!(nd.flags & kClipNodeFlagHasMaskOs) && bm.mask_mm > 0) {
+                            add_set("LayerLayerMaskMipmap", "0");
+                            add_set("LayerLayerMaskThumbnail", "0");
+                        }
+                        if ((nd.flags & kClipNodeFlagHas5dd) && bm.layer_type == 1 && bm.layer_folder == 0) {
+                            uint32_t eff_bpp = bm.render_bpp;
+                            auto rit = rewritten_extas.find(bm.render_ext_id);
+                            if (rit != rewritten_extas.end() && rit->second.tw * rit->second.th > 0u) {
+                                eff_bpp = rit->second.raw_len / (rit->second.tw * rit->second.th);
+                            }
+                            const bool bpp_ok = (nd.expr_index == 0 && eff_bpp == 5u) ||
+                                                (nd.expr_index == 1 && (eff_bpp == 1u || eff_bpp == 2u)) ||
+                                                (nd.expr_index == 2 && eff_bpp == 1u);
+                            if (bpp_ok) {
+                                add_set("LayerColorTypeIndex", std::to_string(nd.expr_index));
+                                add_set("LayerColorTypeBlackChecked", std::to_string(nd.expr_black));
+                                add_set("LayerColorTypeWhiteChecked", std::to_string(nd.expr_white));
+                            }
+                        }
+                        if (sets.empty()) continue;
+                        std::string usql = "UPDATE Layer SET " + sets + " WHERE MainId = " + std::to_string(lid) + ";";
+                        void* ust = nullptr;
+                        if (sq.prepare_v2(db, usql.c_str(), -1, &ust, nullptr) != WinSqlite3Api::kOk || !ust) { sp_ok = false; break; }
+                        if (b_name > 0) sq.bind_text(ust, b_name, nd.name_utf8.c_str(), static_cast<int>(nd.name_utf8.size()), WinSqlite3Api::transient_dtor());
+                        if (sq.step(ust) != WinSqlite3Api::kDone) sp_ok = false;
+                        sq.finalize(ust);
+                        if (!sp_ok) break;
+                        if (out_stats) ++out_stats->layers_updated;
+                    }
+
+                    std::unordered_set<int64_t> protected_ids;
+                    protected_ids.insert(root_folder_id);
+                    for (const auto& kv : base_layers_by_id) {
+                        const auto& bm = kv.second;
+                        const bool is_paper = (bm.layer_type == 1584) || ((bm.layer_type & 0x200) != 0);
+                        const bool is_plain_raster = (bm.layer_type == 1 && bm.layer_folder == 0);
+                        const bool is_normal_folder = (bm.layer_type == 0 && bm.layer_folder != 0);
+                        if (is_paper || (!is_plain_raster && !is_normal_folder)) {
+                            protected_ids.insert(bm.main_id);
+                        }
+                    }
+                    for (const char* tbl : { "AnimationCutBank", "TimeLine", "Track", "TrackItem", "LayerComp" }) {
+                        const auto tcols = get_cols(tbl);
+                        for (const auto& tc : tcols) {
+                            if (tc.find("Layer") == std::string::npos) continue;
+                            std::string q = std::string("SELECT DISTINCT CAST(") + tc + " AS INTEGER) FROM " + tbl + " WHERE " + tc + " IS NOT NULL;";
+                            void* rst = nullptr;
+                            if (sq.prepare_v2(db, q.c_str(), -1, &rst, nullptr) == WinSqlite3Api::kOk && rst) {
+                                while (sq.step(rst) == WinSqlite3Api::kRow) {
+                                    const int64_t ref_id = sq.column_int64(rst, 0);
+                                    if (ref_id > 0 && base_layers_by_id.find(ref_id) != base_layers_by_id.end()) {
+                                        protected_ids.insert(ref_id);
+                                    }
+                                }
+                                sq.finalize(rst);
+                            }
+                        }
+                    }
+                    std::vector<int64_t> anc_q(protected_ids.begin(), protected_ids.end());
+                    while (!anc_q.empty()) {
+                        const int64_t cur = anc_q.back(); anc_q.pop_back();
+                        auto it = base_layers_by_id.find(cur);
+                        if (it != base_layers_by_id.end() && it->second.parent_id > 0) {
+                            if (protected_ids.insert(it->second.parent_id).second) anc_q.push_back(it->second.parent_id);
+                        }
+                    }
+
+                    if (sp_ok) {
+                        std::vector<int64_t> node_ids(eff_tree->nodes.size(), 0);
+                        node_ids[0] = root_folder_id;
+                        for (size_t i = 1u; i < eff_tree->nodes.size(); ++i) {
+                            auto fit = final_uuid_to_id.find(eff_tree->nodes[i].uuid_hex);
+                            if (fit != final_uuid_to_id.end()) node_ids[i] = fit->second;
+                        }
+                        std::unordered_map<int64_t, std::vector<int64_t>> new_children;
+                        std::unordered_set<int64_t> placed;
+                        placed.insert(root_folder_id);
+                        for (size_t i = 1u; i < eff_tree->nodes.size(); ++i) {
+                            const int64_t cid = node_ids[i];
+                            if (cid <= 0 || placed.find(cid) != placed.end()) continue;
+                            int32_t pidx = eff_tree->nodes[i].parent_idx;
+                            int64_t pid = 0;
+                            size_t hops = 0u;
+                            while (pidx >= 0 && static_cast<size_t>(pidx) < node_ids.size() && hops++ < node_ids.size()) {
+                                if (node_ids[static_cast<size_t>(pidx)] > 0) { pid = node_ids[static_cast<size_t>(pidx)]; break; }
+                                pidx = eff_tree->nodes[static_cast<size_t>(pidx)].parent_idx;
+                            }
+                            if (hops >= node_ids.size() && pid == 0) { sp_ok = false; break; }
+                            if (pid <= 0) pid = root_folder_id;
+                            new_children[pid].push_back(cid);
+                            placed.insert(cid);
+                        }
+                        std::vector<int64_t> prot_sorted(protected_ids.begin(), protected_ids.end());
+                        std::sort(prot_sorted.begin(), prot_sorted.end());
+                        auto place_protected = [&](auto&& self, int64_t pr_id, int depth) -> void {
+                            if (placed.find(pr_id) != placed.end()) return;
+                            auto bit = base_layers_by_id.find(pr_id);
+                            if (depth < 32 && bit != base_layers_by_id.end() && bit->second.parent_id > 0 &&
+                                protected_ids.find(bit->second.parent_id) != protected_ids.end() &&
+                                placed.find(bit->second.parent_id) == placed.end()) {
+                                self(self, bit->second.parent_id, depth + 1);
+                            }
+                            int64_t pid = root_folder_id;
+                            if (bit != base_layers_by_id.end() && bit->second.parent_id > 0 && placed.find(bit->second.parent_id) != placed.end()) {
+                                pid = bit->second.parent_id;
+                            }
+                            new_children[pid].push_back(pr_id);
+                            placed.insert(pr_id);
+                        };
+                        for (int64_t pr_id : prot_sorted) {
+                            place_protected(place_protected, pr_id, 0);
+                        }
+                        for (int64_t pid : placed) {
+                            std::string cq = "UPDATE Layer SET LayerFirstChildIndex = 0, LayerNextIndex = 0 WHERE MainId = " + std::to_string(pid) + ";";
+                            if (sq.exec(db, cq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sp_ok = false; break; }
+                        }
+                        if (sp_ok) {
+                            for (const auto& kv : new_children) {
+                                const auto& chs = kv.second;
+                                if (chs.empty()) continue;
+                                std::string fq = "UPDATE Layer SET LayerFirstChildIndex = " + std::to_string(chs[0]) + " WHERE MainId = " + std::to_string(kv.first) + ";";
+                                if (sq.exec(db, fq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sp_ok = false; break; }
+                                for (size_t ci = 0u; ci + 1u < chs.size(); ++ci) {
+                                    std::string nq = "UPDATE Layer SET LayerNextIndex = " + std::to_string(chs[ci + 1u]) + " WHERE MainId = " + std::to_string(chs[ci]) + ";";
+                                    if (sq.exec(db, nq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sp_ok = false; break; }
+                                }
+                                if (!sp_ok) break;
+                            }
+                        }
+
+                        std::unordered_set<int64_t> deleted_ids;
+                        if (sp_ok) {
+                            for (const auto& kv : base_layers_by_id) {
+                                const int64_t lid = kv.first;
+                                if (placed.find(lid) != placed.end() || protected_ids.find(lid) != protected_ids.end()) continue;
+                                const auto& bm = kv.second;
+                                const bool plain_raster  = (bm.layer_type == 1 && bm.layer_folder == 0);
+                                const bool normal_folder = (bm.layer_type == 0 && bm.layer_folder != 0);
+                                if (!plain_raster && !normal_folder) continue;
+                                std::string dq = "DELETE FROM Layer WHERE MainId = " + std::to_string(lid) + ";";
+                                if (sq.exec(db, dq.c_str(), nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) { sp_ok = false; break; }
+                                deleted_ids.insert(lid);
+                                if (out_stats) ++out_stats->deleted_removed;
+                            }
+                        }
+
+                        if (sp_ok && has_c(cv_cols, "CanvasCurrentLayer")) {
+                            int64_t cur_lid = 0;
+                            if (!eff_tree->current_layer_uuid.empty()) {
+                                auto fit = final_uuid_to_id.find(eff_tree->current_layer_uuid);
+                                if (fit != final_uuid_to_id.end() && deleted_ids.find(fit->second) == deleted_ids.end() && placed.find(fit->second) != placed.end()) {
+                                    cur_lid = fit->second;
+                                }
+                            }
+                            if (cur_lid == 0) {
+                                void* rst = nullptr;
+                                if (sq.prepare_v2(db, "SELECT COALESCE(CanvasCurrentLayer,0) FROM Canvas LIMIT 1;", -1, &rst, nullptr) == WinSqlite3Api::kOk && rst) {
+                                    if (sq.step(rst) == WinSqlite3Api::kRow) cur_lid = sq.column_int64(rst, 0);
+                                    sq.finalize(rst);
+                                }
+                                if (cur_lid <= 0 || deleted_ids.find(cur_lid) != deleted_ids.end() || placed.find(cur_lid) == placed.end()) {
+                                    auto rit = new_children.find(root_folder_id);
+                                    cur_lid = (rit != new_children.end() && !rit->second.empty()) ? rit->second.back() : root_folder_id;
+                                }
+                            }
+                            sq.exec(db, ("UPDATE Canvas SET CanvasCurrentLayer = " + std::to_string(cur_lid) + ";").c_str(), nullptr, nullptr, nullptr);
+                        }
+
+                        if (sp_ok) {
+                            std::unordered_map<int64_t, std::pair<int64_t, int64_t>> links;
+                            void* lst = nullptr;
+                            if (sq.prepare_v2(db, "SELECT MainId, COALESCE(LayerFirstChildIndex,0), COALESCE(LayerNextIndex,0) FROM Layer;", -1, &lst, nullptr) == WinSqlite3Api::kOk && lst) {
+                                while (sq.step(lst) == WinSqlite3Api::kRow) {
+                                    links[sq.column_int64(lst, 0)] = { sq.column_int64(lst, 1), sq.column_int64(lst, 2) };
+                                }
+                                sq.finalize(lst);
+                            }
+                            std::unordered_set<int64_t> visited;
+                            std::vector<int64_t> stk;
+                            stk.push_back(root_folder_id);
+                            bool tree_ok = (links.find(root_folder_id) != links.end());
+                            while (tree_ok && !stk.empty()) {
+                                const int64_t cur = stk.back(); stk.pop_back();
+                                if (!visited.insert(cur).second) { tree_ok = false; break; }
+                                const auto lit = links.find(cur);
+                                if (lit == links.end()) { tree_ok = false; break; }
+                                int64_t ch = lit->second.first;
+                                std::unordered_set<int64_t> sib_seen;
+                                while (ch > 0) {
+                                    if (!sib_seen.insert(ch).second || links.find(ch) == links.end()) { tree_ok = false; break; }
+                                    stk.push_back(ch);
+                                    ch = links[ch].second;
+                                }
+                            }
+                            if (tree_ok) {
+                                for (int64_t pr_id : protected_ids) {
+                                    if (visited.find(pr_id) == visited.end()) { tree_ok = false; break; }
+                                }
+                            }
+                            if (tree_ok) {
+                                for (int64_t pid : placed) {
+                                    if (visited.find(pid) == visited.end()) { tree_ok = false; break; }
+                                }
+                            }
+                            if (!tree_ok) sp_ok = false;
+                        }
+                    }
+
+                    if (sp_ok) {
+                        sq.exec(db, "RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr);
+                        if (out_stats) ++out_stats->tree_applied;
+                    } else {
+                        sq.exec(db, "ROLLBACK TO SAVEPOINT tree; RELEASE SAVEPOINT tree;", nullptr, nullptr, nullptr);
+                        if (out_stats) ++out_stats->relink_rollbacks;
                     }
                 }
             }
@@ -2843,13 +4344,20 @@ inline std::vector<ClipLayerExternalMap> extract_layer_external_ids_from_clip(co
         const char* off_id  = has_col("Offscreen", "MainId")  ? "MainId" : (has_col("Offscreen", "_PW_ID")  ? "_PW_ID" : nullptr);
         const char* msk_col = has_col("Layer", "LayerLayerMaskMipmap") ? "LayerLayerMaskMipmap"
                             : (has_col("Layer", "LayerMaskMipmap") ? "LayerMaskMipmap" : nullptr);
+        const bool has_attr_c = has_col("Offscreen", "Attribute");
+        const bool has_rox_c  = has_col("Layer", "LayerRenderOffscrOffsetX") && has_col("Layer", "LayerRenderOffscrOffsetY");
+        const bool has_mox_c  = has_col("Layer", "LayerMaskOffscrOffsetX") && has_col("Layer", "LayerMaskOffscrOffsetY");
 
         if (mip_id && mi_id && off_id &&
             has_col("Layer", "LayerUuid") && has_col("Layer", "LayerRenderMipmap") &&
             has_col("Mipmap", "BaseMipmapInfo") && has_col("Offscreen", "BlockData")) {
             std::string sql =
                 std::string("SELECT l.LayerUuid, CAST(or1.BlockData AS TEXT), ") +
-                (msk_col ? "CAST(om1.BlockData AS TEXT) " : "NULL ") +
+                (msk_col ? "CAST(om1.BlockData AS TEXT), " : "NULL, ") +
+                (has_attr_c ? "or1.Attribute, " : "NULL, ") +
+                ((msk_col && has_attr_c) ? "om1.Attribute, " : "NULL, ") +
+                (has_rox_c ? "COALESCE(l.LayerRenderOffscrOffsetX,0), COALESCE(l.LayerRenderOffscrOffsetY,0), " : "0, 0, ") +
+                (has_mox_c ? "COALESCE(l.LayerMaskOffscrOffsetX,0), COALESCE(l.LayerMaskOffscrOffsetY,0) " : "0, 0 ") +
                 "FROM Layer l "
                 "LEFT JOIN Mipmap mr ON mr." + mip_id + " = l.LayerRenderMipmap "
                 "LEFT JOIN MipmapInfo mir ON mir." + mi_id + " = mr.BaseMipmapInfo "
@@ -2895,6 +4403,26 @@ inline std::vector<ClipLayerExternalMap> extract_layer_external_ids_from_clip(co
                     if (m_ext && std::strlen(reinterpret_cast<const char*>(m_ext)) == 40u) {
                         row.mask_ext_id = reinterpret_cast<const char*>(m_ext);
                     }
+                    if (const auto* ra = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 3))) {
+                        const int rn = sq.column_bytes(st, 3);
+                        ClipOffscreenAttrInfo ai{};
+                        if (rn >= 160 && parse_clip_offscreen_attribute(ra, static_cast<size_t>(rn), ai) && ai.valid) {
+                            row.render_tx = ai.tiles_x;
+                            row.render_ty = ai.tiles_y;
+                        }
+                    }
+                    if (const auto* ma = reinterpret_cast<const uint8_t*>(sq.column_blob(st, 4))) {
+                        const int mn = sq.column_bytes(st, 4);
+                        ClipOffscreenAttrInfo ai{};
+                        if (mn >= 160 && parse_clip_offscreen_attribute(ma, static_cast<size_t>(mn), ai) && ai.valid) {
+                            row.mask_tx = ai.tiles_x;
+                            row.mask_ty = ai.tiles_y;
+                        }
+                    }
+                    row.render_off_ox = sq.column_int(st, 5);
+                    row.render_off_oy = sq.column_int(st, 6);
+                    row.mask_off_ox   = sq.column_int(st, 7);
+                    row.mask_off_oy   = sq.column_int(st, 8);
                     if (!row.layer_uuid_hex.empty() && (!row.render_ext_id.empty() || !row.mask_ext_id.empty())) {
                         res.push_back(std::move(row));
                     }

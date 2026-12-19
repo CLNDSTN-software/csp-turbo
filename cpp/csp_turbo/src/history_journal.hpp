@@ -813,6 +813,7 @@ public:
         }
 
         ensure_preview_schema_locked();
+        ensure_layer_tree_schema_locked();
 
         // Start session record (clean_exit = 0 until graceful shutdown!)
         static std::atomic<uint64_t> s_sid_seq{0u};
@@ -1128,6 +1129,11 @@ public:
         return has_matching_checkpoint_locked(doc_id, file_size, source_mtime_epoch);
     }
 
+    bool ensure_layer_tree_schema() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return ensure_layer_tree_schema_locked();
+    }
+
     int64_t append_tile_commit(
         const std::string&                   doc_id,
         int64_t                              checkpoint_id,
@@ -1138,16 +1144,36 @@ public:
         uint64_t*                            out_dedup_hits      = nullptr,
         const PreviewBlobInput*              preview             = nullptr,
         const char*                          override_session_id = nullptr,
-        int64_t                              override_epoch_sec  = 0
+        int64_t                              override_epoch_sec  = 0,
+        const std::vector<uint8_t>*          tree_blob           = nullptr
     ) {
         if (out_bytes_written) *out_bytes_written = 0;
         if (out_dedup_hits)    *out_dedup_hits    = 0;
-        if (tiles.empty() && !is_structural) return 0;
+        const bool has_tree = (tree_blob != nullptr && tree_blob->size() >= 22u);
+        if (tiles.empty() && !is_structural && !has_tree) return 0;
 
         bool has_prev = (preview != nullptr && preview->png_bytes.size() >= 16u);
         std::array<uint8_t, 16> prev_hash{};
         if (has_prev) {
             prev_hash = history_util::hash128_bytes(preview->png_bytes.data(), preview->png_bytes.size());
+        }
+
+        std::array<uint8_t, 16> tree_hash{};
+        int32_t tree_codec = 0;
+        std::vector<uint8_t> tree_payload;
+        if (has_tree) {
+            tree_hash = history_util::hash128_bytes(tree_blob->data(), tree_blob->size());
+            const uint32_t raw_n = static_cast<uint32_t>(tree_blob->size());
+            const uint32_t cap = raw_n + (raw_n >> 4) + 64u;
+            std::vector<uint8_t> tcomp(cap);
+            const uint32_t clen = lz4_compress_block(tree_blob->data(), raw_n, tcomp.data(), cap);
+            if (clen > 0u && clen < raw_n) {
+                tree_codec = 1;
+                tree_payload.assign(tcomp.begin(), tcomp.begin() + clen);
+            } else {
+                tree_codec = 0;
+                tree_payload = *tree_blob;
+            }
         }
 
         // Compress + hash tiles OUTSIDE the SQLite lock!
@@ -1216,14 +1242,23 @@ public:
             }
         }
 
+        // 0b. Insert deduplicated layer-tree snapshot blob if supplied
+        bool store_tree_ref = false;
+        if (has_tree && !tree_payload.empty()) {
+            if (store_layer_tree_blob_locked(tree_hash, tree_codec, static_cast<uint32_t>(tree_blob->size()), tree_payload, now)) {
+                store_tree_ref = true;
+                if (out_bytes_written && sq.changes && sq.changes(db_) > 0) {
+                    *out_bytes_written += tree_payload.size();
+                }
+            }
+        }
+
         // 1. Insert commit row
         {
             void* st = nullptr;
-            const char* csql = has_prev
-                ? "INSERT INTO commits(doc_id,checkpoint_id,created_utc,created_epoch,op_kind,dirty_tiles,is_structural,session_id,preview_hash) "
-                  "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9);"
-                : "INSERT INTO commits(doc_id,checkpoint_id,created_utc,created_epoch,op_kind,dirty_tiles,is_structural,session_id) "
-                  "VALUES(?1,?2,?3,?4,?5,?6,?7,?8);";
+            const char* csql =
+                "INSERT INTO commits(doc_id,checkpoint_id,created_utc,created_epoch,op_kind,dirty_tiles,is_structural,session_id,preview_hash,tree_hash) "
+                "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);";
             if (sq.prepare_v2(db_, csql, -1, &st, nullptr) == WinSqlite3Api::kOk && st) {
                 sq.bind_text(st, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
                 sq.bind_int64(st, 2, checkpoint_id);
@@ -1236,6 +1271,17 @@ public:
                 sq.bind_text(st, 8, eff_sid, -1, WinSqlite3Api::transient_dtor());
                 if (has_prev) {
                     sq.bind_blob(st, 9, prev_hash.data(), 16, WinSqlite3Api::transient_dtor());
+                } else if (sq.bind_null) {
+                    sq.bind_null(st, 9);
+                } else {
+                    sq.bind_blob(st, 9, "", 0, WinSqlite3Api::transient_dtor());
+                }
+                if (store_tree_ref) {
+                    sq.bind_blob(st, 10, tree_hash.data(), 16, WinSqlite3Api::transient_dtor());
+                } else if (sq.bind_null) {
+                    sq.bind_null(st, 10);
+                } else {
+                    sq.bind_blob(st, 10, "", 0, WinSqlite3Api::transient_dtor());
                 }
                 if (sq.step(st) == WinSqlite3Api::kDone && sq.last_insert_rowid) {
                     commit_id = sq.last_insert_rowid(db_);
@@ -1698,9 +1744,23 @@ public:
     ) {
         if (out_skipped_corrupt_tiles) *out_skipped_corrupt_tiles = 0u;
         std::wstring base_cp_path;
+        struct LiveWorldAccum {
+            bool     has_any_origin = false;
+            bool     inited         = false;
+            int32_t  base_ox        = 0;
+            int32_t  base_oy        = 0;
+            uint32_t tw_ref         = 256u;
+            uint32_t th_ref         = 256u;
+            int64_t  min_tx_w       = 0;
+            int64_t  min_ty_w       = 0;
+            int64_t  max_rx_w       = 0;
+            int64_t  max_ry_w       = 0;
+            std::unordered_map<uint64_t, ClipTileOverride> tiles;
+        };
         std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> latest_tiles;
-        std::unordered_map<std::string, std::unordered_map<uint64_t, ClipTileOverride>> latest_live_xy;
-        std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> live_layer_dims;
+        std::unordered_map<std::string, LiveWorldAccum> latest_live_xy;
+        ClipLayerTreeSnapshot tree_snap{};
+        bool have_tree_snap = false;
         PreviewBlobInput chosen_preview{};
         bool have_preview = false;
         if (override_preview && override_preview->png_bytes.size() >= 16u) {
@@ -1771,7 +1831,44 @@ public:
                     }
                 }
 
-                // Replay all commit_tiles belonging to cp_id up to target_commit_id in ascending commit_id order!
+                    // Load newest layer-tree snapshot <= target_commit_id for this checkpoint
+                    if (table_has_column_locked("commits", "tree_hash")) {
+                        const char* tq =
+                            "SELECT lt.codec, lt.raw_len, lt.data "
+                            "FROM commits c "
+                            "JOIN layer_tree_blobs lt ON lt.hash = c.tree_hash "
+                            "WHERE c.doc_id = ?1 AND c.checkpoint_id = ?2 AND c.commit_id <= ?3 AND c.tree_hash IS NOT NULL "
+                            "ORDER BY c.commit_id DESC LIMIT 1;";
+                        void* tst = nullptr;
+                        if (sq.prepare_v2(db_, tq, -1, &tst, nullptr) == WinSqlite3Api::kOk && tst) {
+                            sq.bind_text(tst, 1, doc_id.c_str(), -1, WinSqlite3Api::transient_dtor());
+                            sq.bind_int64(tst, 2, cp_id);
+                            sq.bind_int64(tst, 3, target_commit_id);
+                            if (sq.step(tst) == WinSqlite3Api::kRow) {
+                                const int tcodec = sq.column_int(tst, 0);
+                                const uint32_t traw = static_cast<uint32_t>(std::max(0, sq.column_int(tst, 1)));
+                                const auto* tb = reinterpret_cast<const uint8_t*>(sq.column_blob(tst, 2));
+                                const int tn = sq.column_bytes(tst, 2);
+                                if (tb && tn > 0 && traw >= 22u && traw <= (32u << 20)) {
+                                    std::vector<uint8_t> raw_tree;
+                                    bool dec_ok = false;
+                                    if (tcodec == 1) {
+                                        raw_tree.resize(traw);
+                                        dec_ok = lz4_decompress_block(tb, static_cast<uint32_t>(tn), raw_tree.data(), traw);
+                                    } else {
+                                        raw_tree.assign(tb, tb + static_cast<size_t>(tn));
+                                        dec_ok = true;
+                                    }
+                                    if (dec_ok) {
+                                        have_tree_snap = deserialize_layer_tree_snapshot(raw_tree.data(), raw_tree.size(), tree_snap);
+                                    }
+                                }
+                            }
+                            sq.finalize(tst);
+                        }
+                    }
+
+                    // Replay all commit_tiles belonging to cp_id up to target_commit_id in ascending commit_id order!
                 const char* q =
                     "SELECT ct.external_id, ct.tile_idx, ct.tile_w, ct.tile_h, ct.raw_len, ct.is_empty, "
                     "       tb.codec, tb.data "
@@ -1826,16 +1923,46 @@ public:
                         LiveLayerExternalKey lk{};
                         if (parse_live_layer_external_key(eid, lk)) {
                             std::string norm = "live:" + lk.uuid_hex + (lk.is_mask ? ":m" : ":r");
-                            auto& dims = live_layer_dims[norm];
-                            if (lk.tiles_x > dims.first)  dims.first  = lk.tiles_x;
-                            if (lk.tiles_y > dims.second) dims.second = lk.tiles_y;
                             if (lk.tiles_x > 0u) {
-                                const uint32_t lx = ov.tile_index % lk.tiles_x;
-                                const uint32_t ly = ov.tile_index / lk.tiles_x;
-                                if (lx + 1u > dims.first)  dims.first  = lx + 1u;
-                                if (ly + 1u > dims.second) dims.second = ly + 1u;
-                                const uint64_t xy = (static_cast<uint64_t>(ly) << 32) | static_cast<uint64_t>(lx);
-                                latest_live_xy[norm][xy] = std::move(ov);
+                                auto& acc = latest_live_xy[norm];
+                                const uint32_t tw = (ov.width > 0u) ? ov.width : acc.tw_ref;
+                                const uint32_t th = (ov.height > 0u) ? ov.height : acc.th_ref;
+                                acc.tw_ref = tw; acc.th_ref = th;
+                                int64_t ox_t = 0, oy_t = 0;
+                                if (lk.has_origin) {
+                                    if (!acc.has_any_origin) {
+                                        acc.has_any_origin = true;
+                                        acc.base_ox = lk.off_ox;
+                                        acc.base_oy = lk.off_oy;
+                                    }
+                                    const int64_t dx_px = static_cast<int64_t>(lk.off_ox) - static_cast<int64_t>(acc.base_ox);
+                                    const int64_t dy_px = static_cast<int64_t>(lk.off_oy) - static_cast<int64_t>(acc.base_oy);
+                                    if (tw > 0u && (dx_px % static_cast<int64_t>(tw)) == 0) ox_t = dx_px / static_cast<int64_t>(tw);
+                                    if (th > 0u && (dy_px % static_cast<int64_t>(th)) == 0) oy_t = dy_px / static_cast<int64_t>(th);
+                                }
+                                const int64_t lx = static_cast<int64_t>(ov.tile_index % lk.tiles_x);
+                                const int64_t ly = static_cast<int64_t>(ov.tile_index / lk.tiles_x);
+                                const int64_t wx = ox_t + lx;
+                                const int64_t wy = oy_t + ly;
+                                const int64_t rx = ox_t + static_cast<int64_t>(lk.tiles_x);
+                                const int64_t ry = oy_t + static_cast<int64_t>(std::max<uint32_t>(lk.tiles_y, static_cast<uint32_t>(ly + 1)));
+                                if (!acc.inited) {
+                                    acc.min_tx_w = ox_t; acc.min_ty_w = oy_t;
+                                    acc.max_rx_w = rx;   acc.max_ry_w = ry;
+                                    acc.inited   = true;
+                                } else {
+                                    if (ox_t < acc.min_tx_w) acc.min_tx_w = ox_t;
+                                    if (oy_t < acc.min_ty_w) acc.min_ty_w = oy_t;
+                                    if (rx > acc.max_rx_w) acc.max_rx_w = rx;
+                                    if (ry > acc.max_ry_w) acc.max_ry_w = ry;
+                                }
+                                if (wx < acc.min_tx_w) acc.min_tx_w = wx;
+                                if (wy < acc.min_ty_w) acc.min_ty_w = wy;
+                                if (wx + 1 > acc.max_rx_w) acc.max_rx_w = wx + 1;
+                                if (wy + 1 > acc.max_ry_w) acc.max_ry_w = wy + 1;
+                                const uint64_t wkey = (static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(wy))) << 32)
+                                                    | static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(wx)));
+                                acc.tiles[wkey] = std::move(ov);
                             } else {
                                 latest_tiles[norm][ov.tile_index] = std::move(ov);
                             }
@@ -1848,29 +1975,29 @@ public:
             }
         }
 
-        // Flatten map -> splice_clip_tiles (restoring 2D (x, y) coords onto final max tiles_x x tiles_y!)
+        // Flatten map -> splice_clip_tiles (restoring 2D world-space (wx, wy) coords onto bounding grid & origin!)
         std::unordered_map<std::string, std::vector<ClipTileOverride>> by_ext;
         for (auto& kv : latest_live_xy) {
-            auto dit = live_layer_dims.find(kv.first);
-            const uint32_t fx = (dit != live_layer_dims.end() && dit->second.first > 0u) ? dit->second.first : 1u;
-            const uint32_t fy = (dit != live_layer_dims.end() && dit->second.second > 0u) ? dit->second.second : 1u;
+            auto& acc = kv.second;
+            const uint32_t fx = static_cast<uint32_t>(std::max<int64_t>(1, acc.max_rx_w - acc.min_tx_w));
+            const uint32_t fy = static_cast<uint32_t>(std::max<int64_t>(1, acc.max_ry_w - acc.min_ty_w));
+            const int32_t min_ox = acc.base_ox + static_cast<int32_t>(acc.min_tx_w * static_cast<int64_t>(acc.tw_ref));
+            const int32_t min_oy = acc.base_oy + static_cast<int32_t>(acc.min_ty_w * static_cast<int64_t>(acc.th_ref));
             std::string out_key = kv.first + ":" + std::to_string(fx) + "x" + std::to_string(fy);
+            if (acc.has_any_origin || min_ox != 0 || min_oy != 0) {
+                out_key += "@" + std::to_string(min_ox) + "," + std::to_string(min_oy);
+            }
             auto& vec = by_ext[out_key];
-            vec.reserve(kv.second.size());
-            for (auto& xyv : kv.second) {
-                const uint32_t lx = static_cast<uint32_t>(xyv.first & 0xFFFFFFFFULL);
-                const uint32_t ly = static_cast<uint32_t>(xyv.first >> 32);
-                xyv.second.tile_index = ly * fx + lx;
+            vec.reserve(acc.tiles.size());
+            for (auto& xyv : acc.tiles) {
+                const int64_t wx = static_cast<int64_t>(static_cast<int32_t>(xyv.first & 0xFFFFFFFFULL));
+                const int64_t wy = static_cast<int64_t>(static_cast<int32_t>(xyv.first >> 32));
+                xyv.second.tile_index = static_cast<uint32_t>((wy - acc.min_ty_w) * static_cast<int64_t>(fx) + (wx - acc.min_tx_w));
                 vec.push_back(std::move(xyv.second));
             }
         }
         for (auto& kv : latest_tiles) {
-            std::string out_key = kv.first;
-            auto dit = live_layer_dims.find(kv.first);
-            if (dit != live_layer_dims.end() && dit->second.first > 0u && dit->second.second > 0u) {
-                out_key = kv.first + ":" + std::to_string(dit->second.first) + "x" + std::to_string(dit->second.second);
-            }
-            auto& vec = by_ext[out_key];
+            auto& vec = by_ext[kv.first];
             vec.reserve(vec.size() + kv.second.size());
             for (auto& tkv : kv.second) {
                 vec.push_back(std::move(tkv.second));
@@ -1881,7 +2008,8 @@ public:
             have_preview ? &chosen_preview.png_bytes : nullptr,
             have_preview ? chosen_preview.width  : 0,
             have_preview ? chosen_preview.height : 0,
-            out_splice_stats
+            out_splice_stats,
+            have_tree_snap ? &tree_snap : nullptr
         );
         if (!ok && best_effort) {
             const std::wstring tmp_fb = out_clip_path + L".tmp";
@@ -2528,6 +2656,13 @@ public:
                 "  AND hash NOT IN (SELECT DISTINCT preview_hash FROM checkpoints WHERE preview_hash IS NOT NULL);",
                 nullptr, nullptr, nullptr);
             if (sq.changes) st_out.blobs_pruned += static_cast<uint64_t>(sq.changes(db_));
+            if (table_has_column_locked("commits", "tree_hash")) {
+                sq.exec(db_,
+                    "DELETE FROM layer_tree_blobs "
+                    "WHERE hash NOT IN (SELECT DISTINCT tree_hash FROM commits WHERE tree_hash IS NOT NULL);",
+                    nullptr, nullptr, nullptr);
+                if (sq.changes) st_out.blobs_pruned += static_cast<uint64_t>(sq.changes(db_));
+            }
             sq.exec(db_, "PRAGMA incremental_vacuum(64);", nullptr, nullptr, nullptr);
             sq.exec(db_, "PRAGMA wal_checkpoint(PASSIVE);", nullptr, nullptr, nullptr);
         }
@@ -2596,6 +2731,55 @@ private:
         sq.exec(db_, "CREATE INDEX IF NOT EXISTS idx_cm_prev ON commits(preview_hash);", nullptr, nullptr, nullptr);
         sq.exec(db_, "CREATE INDEX IF NOT EXISTS idx_cp_prev ON checkpoints(preview_hash);", nullptr, nullptr, nullptr);
         return true;
+    }
+
+    bool ensure_layer_tree_schema_locked() {
+        if (!db_) return false;
+        const auto& sq = WinSqlite3Api::get();
+        const char* tbl_sql =
+            "CREATE TABLE IF NOT EXISTS layer_tree_blobs ("
+            "  hash BLOB PRIMARY KEY,"
+            "  codec INTEGER NOT NULL,"
+            "  raw_len INTEGER NOT NULL,"
+            "  comp_len INTEGER NOT NULL,"
+            "  data BLOB NOT NULL,"
+            "  last_used_epoch INTEGER NOT NULL"
+            ");";
+        if (sq.exec(db_, tbl_sql, nullptr, nullptr, nullptr) != WinSqlite3Api::kOk) {
+            return false;
+        }
+        if (!table_has_column_locked("commits", "tree_hash")) {
+            sq.exec(db_, "ALTER TABLE commits ADD COLUMN tree_hash BLOB;", nullptr, nullptr, nullptr);
+        }
+        sq.exec(db_, "CREATE INDEX IF NOT EXISTS idx_cm_tree ON commits(tree_hash);", nullptr, nullptr, nullptr);
+        return true;
+    }
+
+    bool store_layer_tree_blob_locked(
+        const std::array<uint8_t, 16>& hash,
+        int32_t                        codec,
+        uint32_t                       raw_len,
+        const std::vector<uint8_t>&    payload,
+        int64_t                        now_epoch
+    ) {
+        if (!db_ || payload.empty()) return false;
+        const auto& sq = WinSqlite3Api::get();
+        void* st = nullptr;
+        const char* sql =
+            "INSERT OR IGNORE INTO layer_tree_blobs(hash,codec,raw_len,comp_len,data,last_used_epoch) "
+            "VALUES(?1,?2,?3,?4,?5,?6);";
+        if (sq.prepare_v2(db_, sql, -1, &st, nullptr) != WinSqlite3Api::kOk || !st) {
+            return false;
+        }
+        sq.bind_blob(st, 1, hash.data(), 16, WinSqlite3Api::transient_dtor());
+        sq.bind_int(st, 2, codec);
+        sq.bind_int(st, 3, static_cast<int>(raw_len));
+        sq.bind_int(st, 4, static_cast<int>(payload.size()));
+        sq.bind_blob(st, 5, payload.data(), static_cast<int>(payload.size()), WinSqlite3Api::transient_dtor());
+        sq.bind_int64(st, 6, now_epoch);
+        const bool ok = (sq.step(st) == WinSqlite3Api::kDone);
+        sq.finalize(st);
+        return ok;
     }
 
     bool store_preview_blob_locked(
