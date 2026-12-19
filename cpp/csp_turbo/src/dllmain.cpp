@@ -4461,6 +4461,7 @@ static DWORD WINAPI stats_flusher_proc(LPVOID) {
         if (now - last_uef_ms >= 2000ULL) {
             last_uef_ms = now;
             VersionAndTraceManager::ensure_uef_chained();
+            VersionAndTraceManager::tick_boot_guard_healthy(now);
         }
 
         if (!auto_opened_panel && g_cfg.features_panel_open_on_start &&
@@ -10934,6 +10935,7 @@ static void __fastcall detour_rotate_tool_drag(
 
 static void __cdecl on_process_atexit() {
     if (!FatalCrashLatch::is_fatal_crash_cross_gen()) {
+        VersionAndTraceManager::on_clean_exit();
         g_file_history.mark_clean_exit_fast();
     }
     g_gpu_playback.stop_preplan_worker_for_exit();

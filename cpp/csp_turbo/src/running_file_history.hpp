@@ -3363,6 +3363,7 @@ private:
             std::string ext_id;
             uint32_t    tile_index = 0;
             uint32_t    tiles_x    = 0;
+            uint32_t    tiles_y    = 0;
             bool        is_live    = false;
             uintptr_t   span_beg   = 0;
             uintptr_t   span_end   = 0;
@@ -3407,7 +3408,7 @@ private:
                     const std::string& ext_id = is_mask ? ext_it->second.second : ext_it->second.first;
                     if (ext_id.size() == 40u) {
                         resolved_tiles.push_back(ResolvedDirtyTile{
-                            te_addr, ext_id, tidx, eff_tx, false, sp_beg, sp_end
+                            te_addr, ext_id, tidx, eff_tx, eff_ty, false, sp_beg, sp_end
                         });
                         return;
                     }
@@ -3419,7 +3420,7 @@ private:
                 resolved_tiles.push_back(ResolvedDirtyTile{
                     te_addr,
                     make_live_layer_external_key(uuid_hex, is_mask, eff_tx, eff_ty),
-                    tidx, eff_tx, true, sp_beg, sp_end
+                    tidx, eff_tx, eff_ty, true, sp_beg, sp_end
                 });
             };
 
@@ -3515,13 +3516,18 @@ private:
         // unmapped layers (queued into pending_dirty_tes -> strictly respects 48-tile / 2ms slices!).
         if (saw_unmapped_real_layer && !resolved_tiles.empty()) {
             if (ax->seeded_live_layers.size() > 512u) ax->seeded_live_layers.clear();
-            uintptr_t seed_buf[512]{};
+            std::vector<uintptr_t> seed_buf(4096u, 0u);
             for (const auto& rt : resolved_tiles) {
                 if (!rt.is_live || rt.span_beg == 0 || rt.span_end <= rt.span_beg) continue;
-                const std::string stag = doc_id + "|" + std::to_string(cp_id) + "|" + rt.ext_id;
+                LiveLayerExternalKey slk{};
+                const std::string stag_key = parse_live_layer_external_key(rt.ext_id, slk)
+                    ? (slk.uuid_hex + (slk.is_mask ? ":m" : ":r"))
+                    : rt.ext_id;
+                const std::string stag = doc_id + "|" + std::to_string(cp_id) + "|" + stag_key +
+                    "|" + std::to_string(rt.tiles_x) + "x" + std::to_string(rt.tiles_y);
                 if (ax->seeded_live_layers.insert(stag).second) {
                     size_t scnt = 0u;
-                    collect_nonempty_span_tiles_seh(rt.span_beg, rt.span_end, seed_buf, 512u, scnt);
+                    collect_nonempty_span_tiles_seh(rt.span_beg, rt.span_end, seed_buf.data(), seed_buf.size(), scnt);
                     for (size_t si = 0u; si < scnt; ++si) {
                         const uintptr_t ste = seed_buf[si];
                         if (!std::binary_search(unique_tes.begin(), unique_tes.end(), ste)) {
