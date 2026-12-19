@@ -34,6 +34,7 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <intrin.h>
 
 namespace crash_hardening_tests {
 
@@ -160,7 +161,8 @@ inline int maybe_run_crash_child_from_cmdline() {
 
     const std::wstring trace_path = child_dir + L"\\crash_trace.log";
     const std::wstring guard_path = child_dir + L"\\boot_guard.flag";
-    VersionAndTraceManager::set_crash_trace_path_override(trace_path.c_str(), guard_path.c_str());
+    const std::wstring vtrace_path = child_dir + L"\\version_trace.log";
+    VersionAndTraceManager::set_crash_trace_path_override(trace_path.c_str(), guard_path.c_str(), vtrace_path.c_str());
     VersionAndTraceManager::set_minidump_enabled(false);
     CrashShieldRegistry::get().configure(true, 1u);
     FatalCrashLatch::reset_for_tests();
@@ -294,6 +296,16 @@ inline int maybe_run_crash_child_from_cmdline() {
         // Simulated STATUS_HEAP_CORRUPTION (0xC0000374) -> raw log + FatalCrashLatch
         VersionAndTraceManager::install_crash_handlers();
         RaiseException(0xC0000374u, EXCEPTION_NONCONTINUABLE, 0u, nullptr);
+        return 3;
+    }
+
+    if (child_case == L"C7") {
+        // Real kernel __fastfail (0xC0000409) during startup bypasses VEH/UEF/CRT -> dead-man's-switch must survive!
+        VersionAndTraceManager::set_core_build_id_for_test(true, 0x6B25BF44u, 0x006A1000u);
+        const bool ok = VersionAndTraceManager::begin_session("1.0.7_test", 0u, nullptr, false, false, nullptr);
+        if (!ok) return 5;
+        if (GetFileAttributesW(guard_path.c_str()) == INVALID_FILE_ATTRIBUTES) return 6;
+        __fastfail(FAST_FAIL_STACK_COOKIE_CHECK_FAILURE);
         return 3;
     }
 
@@ -816,9 +828,64 @@ inline int run_crash_hardening_tests(const char* argv0) {
         }
     }
 
+    // C7: Real __fastfail (0xC0000409) dead-man's-switch boot guard auto-disable & new-build recovery
+    {
+        const std::wstring cdir = test_root + L"\\child_C7";
+        const std::wstring gpath = cdir + L"\\boot_guard.flag";
+        const std::wstring tpath = cdir + L"\\crash_trace.log";
+        const std::wstring vpath = cdir + L"\\version_trace.log";
+        DWORD ec = 0u;
+        const bool died_non_zero = spawn_and_wait_crash_child(self_exe, L"C7", cdir, ec);
+        char label[128]{};
+        std::snprintf(label, sizeof(label), "C7 __fastfail exited with 0xC0000409 (exit=0x%08lX)", ec);
+        chk(died_non_zero && ec == 0xC0000409u, label);
+        chk(GetFileAttributesW(gpath.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "C7 boot_guard.flag survives kernel __fastfail with zero exception handlers");
+
+        VersionAndTraceManager::set_crash_trace_path_override(tpath.c_str(), gpath.c_str(), vpath.c_str());
+        FatalCrashLatch::reset_for_tests();
+
+        // Same crashing build stays safely disabled across repeated launches
+        VersionAndTraceManager::set_core_build_id_for_test(true, 0x6B25BF44u, 0x006A1000u);
+        chk(!VersionAndTraceManager::begin_session("1.0.7_test", 0u, nullptr, false, false, nullptr),
+            "C7 1st post-fastfail launch of same build auto-disables hooks");
+        chk(!VersionAndTraceManager::begin_session("1.0.7_test", 0u, nullptr, false, false, nullptr),
+            "C7 2nd post-fastfail launch of same build stays safely disabled");
+
+        // Updated build clears guard and re-arms cleanly
+        VersionAndTraceManager::set_core_build_id_for_test(true, 0x6B25C999u, 0x006A2000u);
+        chk(VersionAndTraceManager::begin_session("1.0.7_fixed", 0u, nullptr, false, false, nullptr),
+            "C7 updated build auto-clears boot guard and re-enables hooks");
+        chk(VersionAndTraceManager::is_boot_guard_armed_for_test() &&
+            GetFileAttributesW(gpath.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "C7 updated build re-arms boot_guard.flag");
+
+        // Healthy uptime disarm (<15s stays armed, >=15s clears)
+        const uint64_t t0 = 500000ULL;
+        VersionAndTraceManager::set_init_tick_for_test(t0);
+        chk(!VersionAndTraceManager::tick_boot_guard_healthy(t0 + 5000ULL) &&
+            GetFileAttributesW(gpath.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "C7 tick_boot_guard_healthy keeps flag before 15s");
+        chk(VersionAndTraceManager::tick_boot_guard_healthy(t0 + 15000ULL) &&
+            GetFileAttributesW(gpath.c_str()) == INVALID_FILE_ATTRIBUTES,
+            "C7 tick_boot_guard_healthy clears flag at 15s healthy uptime");
+
+        // Clean exit disarm
+        chk(VersionAndTraceManager::begin_session("1.0.7_fixed", 0u, nullptr, false, false, nullptr) &&
+            GetFileAttributesW(gpath.c_str()) != INVALID_FILE_ATTRIBUTES,
+            "C7 re-arm before clean exit check");
+        VersionAndTraceManager::on_clean_exit();
+        chk(GetFileAttributesW(gpath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            !VersionAndTraceManager::is_boot_guard_armed_for_test(),
+            "C7 on_clean_exit clears boot_guard.flag");
+
+        VersionAndTraceManager::set_core_build_id_for_test(false);
+        VersionAndTraceManager::set_crash_trace_path_override(nullptr, nullptr, nullptr);
+    }
+
     del_tree_recursive(test_root);
     if (fails == 0) {
-        std::printf("  [PASS] Crash Hardening & Guaranteed Recovery Suite (T1-T8 + C1-C6 ALL 14 OK)\n");
+        std::printf("  [PASS] Crash Hardening & Guaranteed Recovery Suite (T1-T8 + C1-C7 ALL 15 OK)\n");
     } else {
         std::printf("  [FAIL] Crash Hardening Suite: %d failure(s)\n", fails);
     }
