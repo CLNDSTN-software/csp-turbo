@@ -29,6 +29,7 @@ struct ShimPaths {
     wchar_t core_src[MAX_PATH]{};
     wchar_t shadow_dir[MAX_PATH]{};
     wchar_t kill_switch[MAX_PATH]{};
+    wchar_t load_guard_path[MAX_PATH]{};
     wchar_t log_dir[MAX_PATH]{};
     wchar_t log_path[MAX_PATH]{};
     bool    initialized = false;
@@ -104,6 +105,38 @@ static void init_shim_paths() {
         }
     }
     std::swprintf(g_paths.log_path, MAX_PATH, L"%s\\csp_turbo_shim.log", g_paths.log_dir);
+    std::swprintf(g_paths.load_guard_path, MAX_PATH, L"%s\\csp_turbo_shim_load_guard.flag", g_paths.log_dir);
+}
+
+static bool read_load_guard_contains_sha(const wchar_t* path, const char* sha_hex) {
+    if (!path || !sha_hex || !sha_hex[0]) return false;
+    HANDLE hg = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hg == INVALID_HANDLE_VALUE) return false;
+    char buf[256]{};
+    DWORD rd = 0;
+    const BOOL ok = ReadFile(hg, buf, sizeof(buf) - 1, &rd, nullptr);
+    CloseHandle(hg);
+    if (!ok || rd == 0) return false;
+    buf[rd] = '\0';
+    return std::strstr(buf, sha_hex) != nullptr;
+}
+
+static void write_load_guard(const wchar_t* path, const char* sha_hex) {
+    if (!path || !sha_hex || !sha_hex[0]) return;
+    CreateDirectoryW(g_paths.log_dir, nullptr);
+    HANDLE hg = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (hg == INVALID_HANDLE_VALUE) return;
+    char buf[160]{};
+    const int n = std::snprintf(buf, sizeof(buf), "sha256=%s pid=%lu\r\n",
+                                sha_hex, static_cast<unsigned long>(GetCurrentProcessId()));
+    if (n > 0) {
+        DWORD wr = 0;
+        WriteFile(hg, buf, static_cast<DWORD>(n), &wr, nullptr);
+    }
+    FlushFileBuffers(hg);
+    CloseHandle(hg);
 }
 
 using TriglavPluginCallFn = void(__cdecl*)(int* result, void* data, int selector, void* server);
@@ -406,12 +439,23 @@ static void load_core_impl() {
         return;
     }
 
+    // Dead-man's-switch guard against DllMain / static-init crashes (including __fastfail / 0xC0000409):
+    if (GetFileAttributesW(g_paths.load_guard_path) != INVALID_FILE_ATTRIBUTES) {
+        if (read_load_guard_contains_sha(g_paths.load_guard_path, sha256_hex)) {
+            log_shim_event("SAFE_MODE_SHIM_LOAD_CRASH", core_size, sha256_hex, g_paths.load_guard_path);
+            return;
+        }
+        DeleteFileW(g_paths.load_guard_path);
+    }
+    write_load_guard(g_paths.load_guard_path, sha256_hex);
+
     // Requirement 1: Load ONLY via absolute path + restricted search flags (never relative or PATH).
     HMODULE hCore = LoadLibraryExW(
         load_path,
         nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
     );
+    DeleteFileW(g_paths.load_guard_path);
     if (!hCore) {
         log_shim_event("LOAD_FAILED", core_size, sha256_hex, load_path, GetLastError());
         return;

@@ -1419,7 +1419,7 @@ public:
 
             std::vector<DecodedCtemTile> decoded;
             size_t off = sizeof(history_util::CtemHeaderPod);
-            static constexpr char kHex[] = "0123456789abcdef";
+            static constexpr char kHex[] = "0123456789ABCDEF";
             for (uint32_t i = 0u; i < hdr.record_count; ++i) {
                 if (off + sizeof(history_util::CtemRecordPod) > buf.size()) break;
                 history_util::CtemRecordPod rec{};
@@ -1693,11 +1693,13 @@ public:
         PreviewBlobInput*       out_used_preview            = nullptr,
         bool                    allow_commit_preview_embed  = true,
         bool                    best_effort                 = false,
-        size_t*                 out_skipped_corrupt_tiles   = nullptr
+        size_t*                 out_skipped_corrupt_tiles   = nullptr,
+        ClipSpliceStats*        out_splice_stats            = nullptr
     ) {
         if (out_skipped_corrupt_tiles) *out_skipped_corrupt_tiles = 0u;
         std::wstring base_cp_path;
         std::unordered_map<std::string, std::unordered_map<uint32_t, ClipTileOverride>> latest_tiles;
+        std::unordered_map<std::string, std::unordered_map<uint64_t, ClipTileOverride>> latest_live_xy;
         std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> live_layer_dims;
         PreviewBlobInput chosen_preview{};
         bool have_preview = false;
@@ -1827,7 +1829,16 @@ public:
                             auto& dims = live_layer_dims[norm];
                             if (lk.tiles_x > dims.first)  dims.first  = lk.tiles_x;
                             if (lk.tiles_y > dims.second) dims.second = lk.tiles_y;
-                            latest_tiles[norm][ov.tile_index] = std::move(ov);
+                            if (lk.tiles_x > 0u) {
+                                const uint32_t lx = ov.tile_index % lk.tiles_x;
+                                const uint32_t ly = ov.tile_index / lk.tiles_x;
+                                if (lx + 1u > dims.first)  dims.first  = lx + 1u;
+                                if (ly + 1u > dims.second) dims.second = ly + 1u;
+                                const uint64_t xy = (static_cast<uint64_t>(ly) << 32) | static_cast<uint64_t>(lx);
+                                latest_live_xy[norm][xy] = std::move(ov);
+                            } else {
+                                latest_tiles[norm][ov.tile_index] = std::move(ov);
+                            }
                         } else {
                             latest_tiles[eid][ov.tile_index] = std::move(ov);
                         }
@@ -1837,8 +1848,22 @@ public:
             }
         }
 
-        // Flatten map -> splice_clip_tiles (restoring max tiles_x x tiles_y onto normalized live keys!)
+        // Flatten map -> splice_clip_tiles (restoring 2D (x, y) coords onto final max tiles_x x tiles_y!)
         std::unordered_map<std::string, std::vector<ClipTileOverride>> by_ext;
+        for (auto& kv : latest_live_xy) {
+            auto dit = live_layer_dims.find(kv.first);
+            const uint32_t fx = (dit != live_layer_dims.end() && dit->second.first > 0u) ? dit->second.first : 1u;
+            const uint32_t fy = (dit != live_layer_dims.end() && dit->second.second > 0u) ? dit->second.second : 1u;
+            std::string out_key = kv.first + ":" + std::to_string(fx) + "x" + std::to_string(fy);
+            auto& vec = by_ext[out_key];
+            vec.reserve(kv.second.size());
+            for (auto& xyv : kv.second) {
+                const uint32_t lx = static_cast<uint32_t>(xyv.first & 0xFFFFFFFFULL);
+                const uint32_t ly = static_cast<uint32_t>(xyv.first >> 32);
+                xyv.second.tile_index = ly * fx + lx;
+                vec.push_back(std::move(xyv.second));
+            }
+        }
         for (auto& kv : latest_tiles) {
             std::string out_key = kv.first;
             auto dit = live_layer_dims.find(kv.first);
@@ -1846,7 +1871,7 @@ public:
                 out_key = kv.first + ":" + std::to_string(dit->second.first) + "x" + std::to_string(dit->second.second);
             }
             auto& vec = by_ext[out_key];
-            vec.reserve(kv.second.size());
+            vec.reserve(vec.size() + kv.second.size());
             for (auto& tkv : kv.second) {
                 vec.push_back(std::move(tkv.second));
             }
@@ -1855,7 +1880,8 @@ public:
             base_cp_path, out_clip_path, by_ext, err,
             have_preview ? &chosen_preview.png_bytes : nullptr,
             have_preview ? chosen_preview.width  : 0,
-            have_preview ? chosen_preview.height : 0
+            have_preview ? chosen_preview.height : 0,
+            out_splice_stats
         );
         if (!ok && best_effort) {
             const std::wstring tmp_fb = out_clip_path + L".tmp";
