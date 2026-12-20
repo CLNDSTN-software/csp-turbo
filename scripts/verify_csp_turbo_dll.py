@@ -24,12 +24,16 @@ def verify_source_guardrails(repo_root: Path) -> None:
     src_dir = repo_root / "cpp" / "csp_turbo" / "src"
     inst_dir = repo_root / "cpp" / "csp_turbo" / "installer"
     test_dir = repo_root / "cpp" / "csp_turbo" / "tests"
-    src_files = sorted(list(src_dir.glob("*.hpp")) + list(src_dir.glob("*.cpp")))
     tlg_dir = src_dir / "timeline_gpu"
-    if tlg_dir.exists():
-        src_files += sorted(f for f in tlg_dir.rglob("*") if f.suffix in (".hpp", ".cpp", ".inl"))
+    src_files = sorted(
+        f for f in src_dir.rglob("*")
+        if f.is_file() and f.suffix in (".hpp", ".cpp", ".inl", ".h")
+    )
     if inst_dir.exists():
-        src_files += sorted(list(inst_dir.glob("*.hpp")) + list(inst_dir.glob("*.cpp")))
+        src_files += sorted(
+            f for f in inst_dir.rglob("*")
+            if f.is_file() and f.suffix in (".hpp", ".cpp", ".inl", ".h")
+        )
 
     def strip_line_comment(line: str) -> str:
         # Remove // comments outside string literals
@@ -71,26 +75,30 @@ def verify_source_guardrails(repo_root: Path) -> None:
 
     for f in src_files:
         lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+        rel_f = f.relative_to(repo_root)
         for i, raw_ln in enumerate(lines, 1):
+            if f.name != "paths.hpp" and local_path_re.search(raw_ln):
+                local_path_hits.append(f"{rel_f}:{i}: {raw_ln.strip()}")
             code_ln = strip_line_comment(raw_ln)
             if not code_ln.strip():
                 continue
             if raw_dlg_re.search(code_ln):
-                raw_dlg_hits.append(f"{f.name}:{i}: {code_ln.strip()}")
+                raw_dlg_hits.append(f"{rel_f}:{i}: {code_ln.strip()}")
             if reg_cls_re.search(code_ln):
                 ctx = "\n".join(strip_line_comment(x) for x in lines[max(0, i - 18) : i + 1])
                 uses_def_wndproc = "DefWindowProcW" in ctx or "DefWindowProcA" in ctx
                 if not uses_def_wndproc and (static_cls_re.search(ctx) or static_kcls_re.search(ctx)):
-                    bad_regcls_hits.append(f"{f.name}:{i}: static lpszClassName with custom WndProc (use _%p per-generation name)")
-            if f.name != "paths.hpp" and local_path_re.search(code_ln):
-                local_path_hits.append(f"{f.name}:{i}: {code_ln.strip()}")
+                    bad_regcls_hits.append(f"{rel_f}:{i}: static lpszClassName with custom WndProc (use _%p per-generation name)")
 
     if test_dir.exists():
-        for tf in sorted(test_dir.glob("*.cpp")):
+        for tf in sorted(
+            f for f in test_dir.rglob("*")
+            if f.is_file() and f.suffix in (".hpp", ".cpp", ".inl", ".h")
+        ):
+            rel_tf = tf.relative_to(repo_root)
             for i, raw_ln in enumerate(tf.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-                code_ln = strip_line_comment(raw_ln)
-                if local_path_re.search(code_ln):
-                    local_path_hits.append(f"{tf.name}:{i}: {code_ln.strip()}")
+                if local_path_re.search(raw_ln):
+                    local_path_hits.append(f"{rel_tf}:{i}: {raw_ln.strip()}")
 
     assert not raw_dlg_hits, (
         "Raw Win32 MessageBox/DialogBox forbidden (use show_csp_modal_dialog + query_csp_theme from csp_theme.hpp):\n  "
@@ -263,10 +271,11 @@ def verify_source_guardrails(repo_root: Path) -> None:
         + "\n  ".join(raw_alloc_hits)
     )
 
-    # Guardrail 5: Root csp_turbo.ini and bin/csp_turbo.ini must stay mirrored when both exist.
+    # Guardrail 5: Root csp_turbo.ini must exist, and bin/csp_turbo.ini must stay mirrored when present.
     ini_root = repo_root / "csp_turbo.ini"
     ini_bin = repo_root / "bin" / "csp_turbo.ini"
-    if ini_root.exists() and ini_bin.exists():
+    assert ini_root.exists(), f"Missing tracked root INI file: {ini_root}"
+    if ini_bin.exists():
         assert ini_root.read_text(encoding="utf-8") == ini_bin.read_text(encoding="utf-8"), (
             f"INI drift detected: {ini_root} != {ini_bin}. Mirror all INI changes to both files."
         )
@@ -370,6 +379,8 @@ def verify_release_docs(repo_root: Path) -> None:
 
 
 def main() -> None:
+    if sys.flags.optimize:
+        sys.exit("[FAIL] verify_csp_turbo_dll.py relies on assertions; run without Python -O.")
     parser = argparse.ArgumentParser(description="Verify CSP-Turbo DLL hooks, symbol map, and LoadLibrary smoke test.")
     parser.add_argument("--dll", type=str, default=None, help="Path to DLL to smoke-test (default: bin/CSP-Turbo-Core.dll)")
     parser.add_argument("--isolated", action="store_true", help="Copy DLL to an empty temp folder with no profiles/ or INI before LoadLibrary smoke test")
@@ -657,7 +668,12 @@ def main() -> None:
             )
     print(f"[PASS] Symbol map {map_path.name} verified byte-for-byte (hooks={map_hooks}, helpers={map_helpers}, structs={map_structs}) + all require_engine gates validated")
 
-    dll_file = Path(args.dll) if args.dll else (repo_root / "bin" / "CSP-Turbo-Core.dll")
+    if args.dll:
+        dll_file = Path(args.dll)
+    elif args.release_check:
+        dll_file = repo_root / "bin" / "CSP-Turbo.dll"
+    else:
+        dll_file = repo_root / "bin" / "CSP-Turbo-Core.dll"
     assert dll_file.exists(), f"DLL not found: {dll_file}"
 
     # Verify embedded version matches dev ("X.Y.Z_dev_N") vs release ("X.Y.Z") convention
@@ -666,6 +682,10 @@ def main() -> None:
     dev_prefix = f"{base_ver}_dev_".encode("ascii")
     rel_exact = f"{base_ver}\x00".encode("ascii")
     is_release_dll = (dll_file.name.lower() == "csp-turbo.dll")
+    if args.release_check:
+        assert is_release_dll, f"--release-check requires release CSP-Turbo.dll (got {dll_file.name})"
+        ini_bin = repo_root / "bin" / "csp_turbo.ini"
+        assert ini_bin.exists(), f"--release-check requires mirrored {ini_bin}"
     # Verify precompiled Engine 82 GPU playback DXBC header matches shader sources byte-for-byte
     gp_dir = repo_root / "cpp" / "csp_turbo" / "src" / "gpu_playback"
     dxbc_hdr = gp_dir / "gp_shaders_dxbc.hpp"
@@ -789,7 +809,7 @@ def main() -> None:
     print(f"[PASS] {len(hooks)}/{len(hooks)} 5.2.1.0 hooks + {mode_tag} smoke test passed (result={res.value}, popup-free!)")
 
     inst_exe = Path(args.installer) if args.installer else (repo_root / "bin" / "CSP-Turbo-Setup.exe")
-    if args.installer or inst_exe.exists():
+    if args.installer or args.release_check or inst_exe.exists():
         assert inst_exe.exists(), f"Installer EXE not found: {inst_exe}"
         inst_pe = PE64Analyzer(inst_exe)
         inst_dlls = sorted({v.split("!")[0].lower() for v in inst_pe.iat_map.values()})
