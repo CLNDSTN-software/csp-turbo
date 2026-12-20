@@ -7228,8 +7228,8 @@ static void __fastcall detour_screen_blit(
                 stale_wpre = g_flicker_bb.is_stale_pre_gesture_blit(s_last, w_post);
                 sampled = true;
             }
-            g_gpu_playback.on_screen_blit_done(tl_gp_expect_settle_blit, hwnd, off, has_rc, rc, g_d3d11_presenter, stale_wpre, rend_us, s_last.valid);
-            if (was_expect && !tl_gp_expect_settle_blit && !stale_wpre) {
+            g_gpu_playback.on_screen_blit_done(tl_gp_expect_settle_blit, hwnd, off, has_rc, rc, g_d3d11_presenter, stale_wpre, rend_us, s_last.valid && w_post.valid);
+            if (was_expect && !tl_gp_expect_settle_blit && !stale_wpre && g_gpu_playback.has_pending_settle_detach()) {
                 if (!sampled) {
                     const D3D11FlipRect sc = !tl_bb_settle_sc.empty() ? tl_bb_settle_sc : g_gpu_playback.active_settle_scope(g_d3d11_presenter);
                     s_last.ts_ms  = GetTickCount64();
@@ -8398,14 +8398,14 @@ static uint64_t __fastcall detour_brush_mouse_down(void* self, void* ctx, void* 
     timeline_3d_state().clear_vp_nav();
     {
         const bool full_flip_md = live_on && g_cfg_ext.exp_viewport_d3d11_flip && g_cfg.accel_screen_blit_mt;
-        if (!full_flip_md && !g_playback_scrub.is_dragging() &&
+        if (!g_playback_scrub.is_dragging() &&
             !timeline_3d_state().lmb_scrub_hold.load(std::memory_order_relaxed)) {
             const uint64_t now_bd = GetTickCount64();
             if (g_gpu_scrub_burst.is_burst_active(now_bd)) {
                 g_gpu_scrub_burst.reset();
                 g_gpu_playback.stats.diag_brush_burst_cancel.fetch_add(1ULL, std::memory_order_relaxed);
             }
-            if (g_gpu_playback.has_interactive_lease()) {
+            if (!full_flip_md && g_gpu_playback.has_interactive_lease()) {
                 g_gpu_playback.stats.brush_down_lease_settles.fetch_add(1, std::memory_order_relaxed);
                 const HWND main_ch = reinterpret_cast<HWND>(g_canvas_last_blit_hwnd.load(std::memory_order_relaxed));
                 e82_settle_on_brush_start_ui(main_ch, now_bd);
@@ -13436,12 +13436,11 @@ static void __fastcall detour_canvas_view_paint(void* self, void* canvas_dc, con
                     wpre.scr     = tl_bb_cpu_scr;
                     wpre.has_scr = tl_bb_cpu_has_m6;
                 } else {
-                    wpre.cgen    = bb_cgen_now;
-                    wpre.tseq    = bb_tseq_now;
-                    wpre.has_m6  = tl_bb_e82_has_m6;
-                    if (wpre.has_m6) std::memcpy(wpre.m6, tl_bb_e82_m6, sizeof(wpre.m6));
-                    wpre.scr     = tl_bb_e82_scr;
-                    wpre.has_scr = tl_bb_e82_has_m6;
+                    // F8: Prior CPU backing metadata is unknown; leave has_m6/has_scr false so FRAME0 stays incomparable.
+                    wpre.cgen    = 0ULL;
+                    wpre.tseq    = 0ULL;
+                    wpre.has_m6  = false;
+                    wpre.has_scr = false;
                 }
                 wpre.sc[0] = sc_bb.x0; wpre.sc[1] = sc_bb.y0; wpre.sc[2] = sc_bb.x1; wpre.sc[3] = sc_bb.y1;
                 if (!sc_bb.empty()) {
