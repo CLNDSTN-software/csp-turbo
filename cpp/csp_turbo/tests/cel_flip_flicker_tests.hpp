@@ -1559,8 +1559,125 @@ inline int run_cel_flip_flicker_tests() {
             "F41 sample_16_seh writes full 0x180 TileAcc buffer cleanly with all 16 BGRA pixels");
     }
 
+    // F42: Primary-monitor SettleLatchGate requires elapsed >= target_period_ms even when df >= 2
+    {
+        SettleLatchGate g{};
+        g.arm(3000ULL, true, 200ULL, false, 17ULL);
+        chk(!g.ready(3005ULL, true, 202ULL), "F42 primary rejects df=2 if elapsed=5ms < 17ms");
+        chk(g.ready(3017ULL, true, 202ULL),  "F42 primary accepts df=2 once elapsed >= 17ms");
+        chk(!should_run_sync_settle_timeout_on_msg(WM_PAINT), "F42 WM_PAINT excluded from sync settle timeout");
+        chk(should_run_sync_settle_timeout_on_msg(WM_NULL),   "F42 WM_NULL still allowed for sync settle timeout");
+    }
+
+    // F43: is_stale_pre_gesture_settle_sample catches unchanged w_pre==w_post without false positives
+    {
+        BbSample16 wpre{}, slast{}, wpost_stale{}, wpost_fresh{}, wpost_guides{};
+        wpre.valid = slast.valid = wpost_stale.valid = wpost_fresh.valid = wpost_guides.valid = true;
+        for (int i = 0; i < 16; ++i) {
+            wpre.bgra[i]        = 0xFF202020u;
+            slast.bgra[i]       = (i < 6) ? 0xFFE0E0E0u : 0xFF202020u; // 6 pts moved by +192 levels
+            wpost_stale.bgra[i] = 0xFF202020u; // unchanged pre-pan buffer!
+            wpost_fresh.bgra[i] = (i < 6) ? 0xFFE0E0E0u : 0xFF202020u; // fresh CPU match
+            wpost_guides.bgra[i]= (i < 6) ? 0xFF80A0C0u : 0xFF202020u; // fresh CPU with guide/grid diff vs GPU
+        }
+        chk(is_stale_pre_gesture_settle_sample(wpre, slast, wpost_stale),
+            "F43 detects unchanged w_pre==w_post when GPU visibly moved");
+        chk(!is_stale_pre_gesture_settle_sample(wpre, slast, wpost_fresh),
+            "F43 accepts fresh matching w_post");
+        chk(!is_stale_pre_gesture_settle_sample(wpre, slast, wpost_guides),
+            "F43 zero false positives when w_post genuinely updated with guide/grid differences");
+        // Small gesture (only 2 pts moved) never falsely rejects
+        BbSample16 slast_tiny = wpre;
+        slast_tiny.bgra[0] = 0xFFE0E0E0u; slast_tiny.bgra[1] = 0xFFE0E0E0u;
+        chk(!is_stale_pre_gesture_settle_sample(wpre, slast_tiny, wpost_stale),
+            "F43 does not false-reject when <4 probe points moved");
+    }
+
+    // F44: on_screen_blit_done rejects detach on stale_pre_gesture_pixels and keeps DComp mounted
+    {
+        HWND msg_h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, -32000, -32000, 320, 320,
+                                     nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        chk(msg_h != nullptr && IsWindow(msg_h), "F44 created invisible popup window");
+        if (msg_h) {
+            HeadlessCompBackend mb;
+            CompositionHost host(&mb);
+            D3D11FlipPresenter pres;
+            pres.set_composition_host(&host);
+            if (pres.ensure_device()) {
+                const D3D11FlipRect scope{ 10, 20, 310, 300 };
+                chk(pres.debug_attach_and_present_for_test(msg_h, scope, D3D11FlipPresenter::AttachOwner::PlaybackLease),
+                    "F44 mounted PlaybackLease");
+                GpuPlaybackController ctrl;
+                ctrl.set_window_invalidate_fn(&test_window_invalidate_cb);
+                ctrl.debug_seed_playing_session_for_test(0xD0C6ULL, scope);
+                ctrl.on_play_stop(pres, msg_h);
+                bool expect_settle = true;
+                const RECT full_blit{ scope.x0, scope.y0, scope.x1, scope.y1 };
+                ctrl.on_screen_blit_done(expect_settle, msg_h, nullptr, true, full_blit, pres, /*stale=*/true, /*rend_us=*/0u);
+                chk(!expect_settle && !ctrl.has_pending_settle_detach() &&
+                    ctrl.stats.diag_settle_stale_wpre.load(std::memory_order_relaxed) == 1ULL &&
+                    ctrl.stats.diag_settle_blit_rend0.load(std::memory_order_relaxed) == 1ULL &&
+                    pres.attach_owner() == D3D11FlipPresenter::AttachOwner::PlaybackLease,
+                    "F44 stale pre-gesture blit refuses detach and keeps PlaybackLease mounted");
+                // Subsequent fresh blit succeeds cleanly
+                expect_settle = true;
+                ctrl.on_screen_blit_done(expect_settle, msg_h, nullptr, true, full_blit, pres, /*stale=*/false, /*rend_us=*/4500u);
+                chk(!expect_settle && ctrl.has_pending_settle_detach(),
+                    "F44 subsequent fresh covering blit arms pending settle detach cleanly");
+                pres.shutdown(false);
+            } else {
+                std::printf("  [SKIP] F44 stale settle gate test: no D3D11 device\n");
+            }
+            host.unmount_all(false);
+            DestroyWindow(msg_h);
+        }
+    }
+
+    // F45: complete_armed_settle_latch_sync returns bool and allows 6 retries + 2 non-primary vblank waits
+    {
+        SettleLatchGate g{};
+        g.arm(1000ULL, true, 100ULL, true, 17ULL);
+        uint64_t now = 1005ULL, cf = 100ULL;
+        bool has_cf = true;
+        int flushes = 0, vblanks = 0;
+        const bool ok_ready = complete_armed_settle_latch_sync(
+            g, now, has_cf, cf, true,
+            [&]() noexcept { ++flushes; now += 7ULL; cf += 1ULL; },
+            [&]() noexcept -> bool { ++vblanks; now += 10ULL; return true; },
+            [&](uint64_t&, bool&, uint64_t&) noexcept {});
+        chk(ok_ready && vblanks == 2 && flushes >= 2 && flushes <= 6,
+            "F45 non-primary sync latch reaches readiness with <=2 vblank waits");
+
+        SettleLatchGate g_stall{};
+        g_stall.arm(1000ULL, true, 100ULL, true, 34ULL);
+        now = 1000ULL; cf = 100ULL; flushes = 0; vblanks = 0;
+        const bool ok_stall = complete_armed_settle_latch_sync(
+            g_stall, now, has_cf, cf, true,
+            [&]() noexcept { ++flushes; },
+            [&]() noexcept -> bool { ++vblanks; return true; },
+            [&](uint64_t&, bool&, uint64_t&) noexcept {});
+        chk(!ok_stall && flushes == 6 && vblanks == 2,
+            "F45 stalled sync latch bounds at 6 flushes / 2 vblanks and returns false");
+    }
+
+    // F46: should_clear_vp_timers_on_nav_release unifies LMB/MMB/Space/Z/R release predicate
+    {
+        chk(should_clear_vp_timers_on_nav_release(false, false, false, false, false),
+            "F46 all released clears timers");
+        chk(should_clear_vp_timers_on_nav_release(false, false, true, false, false),
+            "F46 Space held without LMB clears drag timers");
+        chk(!should_clear_vp_timers_on_nav_release(true, false, true, false, false),
+            "F46 active Space+LMB drag keeps timers");
+        chk(!should_clear_vp_timers_on_nav_release(true, false, false, true, false),
+            "F46 active Z/R vp_drag_lmb_hold keeps timers");
+        chk(!should_clear_vp_timers_on_nav_release(false, true, false, false, false),
+            "F46 active MMB drag keeps timers");
+        chk(!should_clear_vp_timers_on_nav_release(false, false, false, false, true),
+            "F46 smooth viewport animation keeps timers");
+    }
+
     if (fails == 0) {
-        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F41 ALL OK)\n");
+        std::printf("  [PASS] Cel-Flip Flicker & Scrub-Delay Regression Suite (F1-F46 ALL OK)\n");
     } else {
         std::printf("  [FAIL] Cel-Flip Flicker & Scrub-Delay Regression Suite: %d failure(s)\n", fails);
     }

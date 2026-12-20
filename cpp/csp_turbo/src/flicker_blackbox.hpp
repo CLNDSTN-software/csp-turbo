@@ -76,6 +76,22 @@ inline bool bb_m6_equal(const BbSample16& a, const BbSample16& b) noexcept {
     return true;
 }
 
+// True ONLY when the gesture visibly moved the canvas (`s_last` differs from `w_pre` across >=4/16
+// points by >=24 levels) while CSP's settled `window_off` (`w_post`) is STILL unchanged from `w_pre`
+// (0 points moved by >=5 levels, max_ch <= 4). Zero false positives on guides/grids/3D/subpixel shifts
+// because any genuine redraw of the new view changes `w_post` relative to `w_pre`.
+inline bool is_stale_pre_gesture_settle_sample(
+    const BbSample16& w_pre,
+    const BbSample16& s_last,
+    const BbSample16& w_post
+) noexcept {
+    if (!w_pre.valid || !s_last.valid || !w_post.valid) return false;
+    const BbDiff d_gpu_moved = compute_sample16_diff(w_pre, s_last, 24u);
+    if (d_gpu_moved.bad_pts < 4u) return false;
+    const BbDiff d_cpu_moved = compute_sample16_diff(w_pre, w_post, 5u);
+    return (d_cpu_moved.bad_pts == 0u && d_cpu_moved.max_ch <= 4u);
+}
+
 inline BbVerdict classify_blackbox_event(
     bool          f0_valid,
     const BbDiff& d_f0,
@@ -179,6 +195,13 @@ public:
             s0_ = s0;
         }
         ReleaseSRWLockExclusive(&lock_);
+    }
+
+    bool is_stale_pre_gesture_blit(const BbSample16& s_last, const BbSample16& w_post) const noexcept {
+        AcquireSRWLockShared(const_cast<SRWLOCK*>(&lock_));
+        const bool stale = is_stale_pre_gesture_settle_sample(w_pre_arm_, s_last, w_post);
+        ReleaseSRWLockShared(const_cast<SRWLOCK*>(&lock_));
+        return stale;
     }
 
     void on_settle_captured(

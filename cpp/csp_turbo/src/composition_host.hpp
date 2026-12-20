@@ -141,7 +141,7 @@ struct SettleLatchGate {
         const uint64_t need_ms = non_primary ? (target_period_ms * 2ULL) : target_period_ms;
         if (start_cframe != 0ULL && has_cframe) {
             const uint64_t df = (cframe >= start_cframe) ? (cframe - start_cframe) : 0ULL;
-            return df >= static_cast<uint64_t>(min_cframes) && (!non_primary || elapsed >= need_ms);
+            return df >= static_cast<uint64_t>(min_cframes) && elapsed >= need_ms;
         }
         return elapsed >= (std::max<uint64_t>)(need_ms, 34ULL);
     }
