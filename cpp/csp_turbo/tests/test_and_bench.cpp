@@ -21026,6 +21026,62 @@ static int run_gpu_playback_renderer_tests(bool run_bench) {
                 std::printf("  [PASS] E82 Nested Passthrough <100%% (PushCopy + Mode 30: GPU == CPU 0 diff, px=0x%08X vs full=0x%08X)\n",
                             sample_px, full_mul);
             }
+
+            // G2 Regression: [A, P50(B)] vs [P50(A, B)] must produce distinct root_key hashes!
+            {
+                gp::SurfaceTable st_g2{};
+                gp::SurfaceDesc da = *surf_tbl.get(sid_base); da.stable_key = 1001ULL;
+                gp::SurfaceDesc db = *surf_tbl.get(sid_base); db.stable_key = 1002ULL;
+                const gp::SurfaceId sid_a = st_g2.upsert(da);
+                const gp::SurfaceId sid_b = st_g2.upsert(db);
+                struct G2Res final : gp::PageResolver {
+                    gp::TilePageFacts resolve_color(gp::SurfaceId s, gp::Lod, gp::TileXY) const noexcept override {
+                        gp::TilePageFacts f{};
+                        f.ref = gp::PageRef::make_src(0u, 0u, static_cast<uint16_t>(s.v & 0xFFFFu), 0u);
+                        f.pixel_hash = s.v * 0x9E3779B97F4A7C15ULL;
+                        return f;
+                    }
+                    gp::TilePageFacts resolve_mask(gp::SurfaceId, gp::Lod, gp::TileXY) const noexcept override { return {}; }
+                    gp::PageRef find_memo(gp::ContentKey) const noexcept override { return gp::PageRef::transparent(); }
+                    gp::PageRef reserve_memo(gp::ContentKey) noexcept override { return gp::PageRef::transparent(); }
+                    bool frame_tile_matches(gp::TileXY, gp::Lod, gp::ContentKey) const noexcept override { return false; }
+                } g2_res;
+
+                auto make_layer = [](uint64_t lid, gp::SurfaceId sid) {
+                    gp::LayerState l{};
+                    l.kind = gp::NodeKind::Raster; l.layer_id = lid; l.color = sid;
+                    l.opacity = 256u; l.blend = 0u; l.subtree_end = 0u;
+                    return l;
+                };
+                gp::LayerState p_base{};
+                p_base.kind = gp::NodeKind::Paper; p_base.opacity = 256u; p_base.paper_bgr = 0x00202020u; p_base.layer_id = 1ULL;
+                gp::LayerState pf50{};
+                pf50.kind = gp::NodeKind::FolderPassthrough; pf50.opacity = 128u; pf50.layer_id = 50ULL;
+
+                // Scene 1: [Paper, A, P50(B)]
+                gp::FrameScene s1{};
+                s1.canvas_w = 256; s1.canvas_h = 256; s1.doc_id = 501ULL;
+                gp::LayerState pf1 = pf50; pf1.subtree_end = 4u;
+                gp::LayerState la1 = make_layer(10ULL, sid_a); la1.subtree_end = 2u;
+                gp::LayerState lb1 = make_layer(20ULL, sid_b); lb1.subtree_end = 4u;
+                s1.layers = { p_base, la1, pf1, lb1 };
+
+                // Scene 2: [Paper, P50(A, B)]
+                gp::FrameScene s2{};
+                s2.canvas_w = 256; s2.canvas_h = 256; s2.doc_id = 501ULL;
+                gp::LayerState pf2 = pf50; pf2.subtree_end = 4u;
+                gp::LayerState la2 = make_layer(10ULL, sid_a); la2.subtree_end = 3u;
+                gp::LayerState lb2 = make_layer(20ULL, sid_b); lb2.subtree_end = 4u;
+                s2.layers = { p_base, pf2, la2, lb2 };
+
+                gp::MemoHistory mh1{}, mh2{};
+                gp::FramePlan pl1{}, pl2{};
+                gp::compile_frame(s1, st_g2, win, g2_res, mh1, o_off, pl1);
+                gp::compile_frame(s2, st_g2, win, g2_res, mh2, o_off, pl2);
+                const bool distinct_keys = (pl1.programs.size() == 1u && pl2.programs.size() == 1u &&
+                                            !(pl1.programs[0].root_key == pl2.programs[0].root_key));
+                chk(distinct_keys, "E82 G2 Passthrough opening boundary distinguishes [A, P50(B)] vs [P50(A, B)]");
+            }
             eng_pf.release_all();
         }
 
